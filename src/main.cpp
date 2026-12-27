@@ -4698,6 +4698,7 @@ int Main(int argc, char **argv) {
     int z3_stats_top = 0;
     unsigned z3_quake = 0;
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
+    auto strict_no_extern_bce = false;
     string verdict_format = "text";
     string verdict_mode;
     string spec_lock_expected;
@@ -4963,6 +4964,7 @@ int Main(int argc, char **argv) {
             jsondiag = how == "json";
         }
         else if (arg == "--no-bce") nobce = true;
+        else if (arg == "--strict-no-extern-bce") strict_no_extern_bce = true;
         else if (arg == "--no-z3") noz3 = true;
         else if (arg == "--contracts=prove") { noz3 = false; contracts_require_proved = true; contracts_off = false; }
         else if (arg == "--contracts=check") { noz3 = true; contracts_require_proved = false; contracts_off = false; }
@@ -6591,12 +6593,31 @@ int Main(int argc, char **argv) {
                 }
             }
         }
+        // S1: Strip contracts BEFORE BCE on `--contracts=off` so BCE never consumes elided `requires` as live abort guards!
+        if (contracts_off) {
+            if (verdict) {
+                fprintf(stderr, "error: --contracts=off cannot be combined with --verdict\n");
+                return 1;
+            }
+            function<void(Node *)> drop_contracts = [&](Node *n) {
+                if (!n) return;
+                if (auto ife = Is<IfExpr>(n); ife && ife->contract && ife->cond) {
+                    auto b = ast.New<BoolLit>(ife->cond->line, true);
+                    b->exprtype = ife->cond->exprtype;
+                    ife->cond = b;
+                }
+                n->Children(drop_contracts);
+            };
+            for (auto sp : ast.fnspecs)
+                if (sp->live && sp->body) drop_contracts(sp->body);
+            ast.ForEachRootTree(drop_contracts);
+        }
         bool defer_cf = (!noz3 && !contracts_off);
         bool bce_ran = (!nobce && need_bce);
         if (bce_ran) {
             auto t_bce = chrono::steady_clock::now();
             bool want_bce_claims = verdict && (verdict_mode == "claims" || verdict_mode == "full");
-            bce = RunBcePass(ast, bcetest, want_bce_claims, defer_cf, opt_limit, &opt_used);
+            bce = RunBcePass(ast, bcetest, want_bce_claims, defer_cf, opt_limit, &opt_used, strict_no_extern_bce);
             st.bce_ms = ms_since(t_bce);
             if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks\n",
                     bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal);
@@ -6643,6 +6664,11 @@ int Main(int argc, char **argv) {
             st.z3_ms = ms_since(t_z3);
         } else if (!ast.spec_badges.empty()) {
             ast.SaveSpecBadges();
+        }
+        // S3: Post-Z3 `#secret` trap check for unproved runtime `assert` & `IfExpr` contracts.
+        if (purity && purity->has_any_secret) {
+            purity->CheckPostZ3SecretTraps();
+            if (!ast.errors.empty()) return 1;
         }
         // Step 42-0 (G3): report any BCE checkfree failures that Z3 did not discharge!
         if (!bce.checkfreefails.empty()) ThrowUnresolvedCheckfree(ast, bce);

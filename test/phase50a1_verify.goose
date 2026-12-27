@@ -210,8 +210,8 @@ fn main() {
     u32_a.resize(64, 0); u32_b.resize(64, 0);
     for _ in 0..8 { u32_out.push(vsimd::u32x8 { v: [0; 8] }); }
     for i in 0..64 { u32_a[i] = (i * 5 + 10) as! u32; u32_b[i] = (i + 3) as! u32; }
+    mem::copy_nt(dst_nt[..], src_nt[..]);
     par for blk in 0..8 {
-        mem::copy_nt(dst_nt.chunk(blk, 8), src_nt.chunk(blk, 8));
         let va = vsimd::load_u32x8(u32_a[..], blk * 8);
         let vb = vsimd::load_u32x8(u32_b[..], blk * 8);
         let vs = vsimd::sub_u32x8(vsimd::add_u32x8(va, vb), vb);

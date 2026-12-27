@@ -82,7 +82,7 @@ pure fn add_u32(a: u32, b: u32) -> u32 = a + b
 pure fn xor_u32(a: u32, b: u32) -> u32 = a ^ b
 
 @monoid(0)
-pure fn add_i32(a: i32, b: i32) -> i32 = a + b
+pure fn add_i32(a: i32, b: i32) -> i32 = ((a as! u32) + (b as! u32)) as! i32
 
 // Non-commutative associative monoid with identity 0: Z3 proves monoid but NOT commutativity,
 // so `gpu_reduce_ptx` emits the order-preserving contiguous chunk reduction path.

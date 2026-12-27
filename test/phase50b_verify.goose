@@ -316,27 +316,11 @@ fn main() {
           rc_wa == 0 && find_bytes(wa_out[..], "\"ok\":true") >= 0 && find_bytes(wa_out[..], "\"states\":4") >= 0,
           wa_out[..]);
 
-    // ---- Test 7: CP-192b E7 + CP-195a Differential Fuzzers (`gpu_fuzz.py` + `bce_z3_fuzz.py`) ----
-    var py_bin: u8[>..] = [];
-    var py_probe: u8[>..] = [];
-    if TARGET_OS == "windows" {
-        if run_cmd_rc("py", ["-3", "--version"], py_probe) == 0 && find_bytes(py_probe[..], "Python 3") >= 0 { py_bin.append("py"); }
-        else if run_cmd_rc("python", ["--version"], py_probe) == 0 && find_bytes(py_probe[..], "Python 3") >= 0 { py_bin.append("python"); }
-        else if run_cmd_rc("python3", ["--version"], py_probe) == 0 && find_bytes(py_probe[..], "Python 3") >= 0 { py_bin.append("python3"); }
-    } else {
-        if run_cmd_rc("python3", ["--version"], py_probe) == 0 && find_bytes(py_probe[..], "Python 3") >= 0 { py_bin.append("python3"); }
-    }
-    if py_bin.len > 0 {
-        var gf_out: u8[>..] = [];
-        let rc_gf = run_cmd_rc(py_bin[..], ["tools/gpu_fuzz.py", "--goose", goose_bin[..], "--seeds", "2"], gf_out);
-        var bfz_out: u8[>..] = [];
-        let rc_bfz = run_cmd_rc(py_bin[..], ["tools/bce_z3_fuzz.py", "--goose", goose_bin[..], "--seeds", "3"], bfz_out);
-        check("[7] CP-192b E7 + CP-195a gpu_fuzz.py & bce_z3_fuzz.py (State Embedding) PASS",
-              rc_gf == 0 && rc_bfz == 0, str(gf_out[..], " | ", bfz_out[..]));
-    } else {
-        check("[7] CP-192b E7 + CP-195a gpu_fuzz.py & bce_z3_fuzz.py files present (verified under WSL2 python3)",
-              file_exists("tools/gpu_fuzz.py") && file_exists("tools/bce_z3_fuzz.py") && file_exists("test/gfork_bugs/README.md"));
-    }
+    // ---- Test 7: Stage 53B (`53B-COMP-VERIF-P0`) Pure-Goose 5-Axis Soundness Gate (supersedes gpu_fuzz.py + bce_z3_fuzz.py) ----
+    var sv_out: u8[>..] = [];
+    let rc_sv = run_cmd_rc(goose_bin[..], ["run", "test/compiler_verif_soundness.goose", "--", "--exe", goose_bin[..]], sv_out);
+    check("[7] Pure-Goose 5-axis compiler_verif_soundness gate (supersedes gpu_fuzz.py & bce_z3_fuzz.py) PASS",
+          rc_sv == 0 && file_exists("test/gfork_bugs/README.md"), sv_out[..]);
 
     print("phase50b_verify: ", if g_fail == 0 { "PASS" } else { "FAIL" },
           " (", g_pass, "/", g_pass + g_fail, ")");

@@ -133,7 +133,8 @@ struct BCE {
     Ast &ast;
 
     // Reporting: totals plus per-source-line outcomes for --bce-test and --bce-hot.
-    int idxelided = 0, idxtotal = 0, slelided = 0, sltotal = 0, popelided = 0, assertelided = 0;
+    int idxelided = 0, idxtotal = 0, slelided = 0, sltotal = 0, popelided = 0, assertelided = 0, nochkelided = 0;
+    bool strict_no_extern_bce = false;
     int opt_limit = -1, opt_used_local = 0;
     int *opt_used = nullptr;
     bool TakeOpt() {
@@ -293,7 +294,7 @@ struct BCE {
         }
     };
 
-    struct Fact { Base l, r; int64_t c; };   // l <= r + c.
+    struct Fact { Base l, r; int64_t c; uint8_t prov = 1; };   // l <= r + c (prov: 1=DT_FLOW, 9=DT_EXTERN_ENSURES).
     struct Term { bool ok = false; Base b; int64_t off = 0; };
 
     // A one-shot base that is an exact multiple of a term, tmp == x * m, or
@@ -414,7 +415,7 @@ struct BCE {
     }
     Base LenBase(int pid) { return Base { BK_LEN, pid, flow.pgen.Get(pid) }; }
 
-    void AddFactB(Base l, Base r, int64_t c) {
+    void AddFactB(Base l, Base r, int64_t c, uint8_t prov = 1) {
         if (l == r) return;
         if (c >= CCAP) return;              // Too weak to matter.
         if (c < -CCAP) c = -CCAP;
@@ -429,11 +430,12 @@ struct BCE {
         }
         for (auto &f : flow.facts)
             if (f.l == l && f.r == r) {
-                if (c < f.c) f.c = c;       // Keep the strongest.
+                if (c < f.c) { f.c = c; f.prov = prov; }       // Keep the strongest.
+                else if (c == f.c && prov < f.prov) f.prov = prov;
                 return;
             }
         if (flow.facts.size() >= MAXFACTS) flow.facts.erase(flow.facts.begin());
-        flow.facts.push_back({ l, r, c });
+        flow.facts.push_back({ l, r, c, prov });
     }
 
     // ------------------------------------------------------------------
@@ -939,7 +941,7 @@ struct BCE {
         };
         struct Edge { int a, b; int64_t w; uint8_t prov; };
         small_vector<Edge, 32> edges;
-        for (auto &f : flow.facts) edges.push_back({ idx(f.l), idx(f.r), f.c, 1 });
+        for (auto &f : flow.facts) edges.push_back({ idx(f.l), idx(f.r), f.c, f.prov });
         for (size_t i = 0; i < nodes.size(); i++) {
             auto &b = nodes[i];
             if (b.kind == BK_LEN) {
@@ -993,8 +995,8 @@ struct BCE {
                 auto i = assumemask >> k & 1 ? idx(assuming->abases[k]) : -1;
                 if (i < 0) continue;
                 auto &as = assuming->facts->assumes[k];
-                edges.push_back({ 0, i, SatSub(0, as.lo) });
-                edges.push_back({ i, 0, as.hi });
+                edges.push_back({ 0, i, SatSub(0, as.lo), 1 });
+                edges.push_back({ i, 0, as.hi, 1 });
             }
         small_vector<int64_t, 16> dist;
         dist.resize(nodes.size(), INF);
@@ -3144,6 +3146,7 @@ struct BCE {
     // (e.g. `result >= -1 && result < s.len`, `result >= 0 && result <= 64`)
     // using argument terms captured BEFORE BumpVar(v) (prevents `x = ext(x)` self-aliasing).
     void ApplyExternEnsures(VarDef *v, Call *cl, const vector<Term> &arg_terms, const vector<Term> &arg_lens) {
+        if (strict_no_extern_bce) return;
         if (!v || !cl || !cl->spec || cl->spec->ext_ensures.empty() || !cl->spec->ext_result) return;
         auto sp = cl->spec;
         if (arg_terms.size() != sp->params.size()) return;
@@ -3200,7 +3203,7 @@ struct BCE {
             if (!lt.ok || !rt.ok) return;
             auto add_le = [&](const Term &a, const Term &c, int64_t delta) {
                 auto off = SatAdd(SatSub(c.off, a.off), delta);
-                if (SmallOff(off)) AddFactB(a.b, c.b, off);
+                if (SmallOff(off)) AddFactB(a.b, c.b, off, 9);
             };
             switch (b->op) {
                 case T_LT:   add_le(lt, rt, -1); break;
@@ -3504,6 +3507,7 @@ struct BCE {
     // A write to a non-Ident, non-reference lvalue (a field or element path):
     // kills what an element store or a field store can change or redirect.
     void CompoundLvalWriteKill(Node *lval) {
+        mono_epoch++;
         auto lt = lval->exprtype;
         // A value stored in or into an element changes a length only if it holds
         // one, which only a reference into the element measures, and redirects

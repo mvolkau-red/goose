@@ -36,17 +36,7 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
             fprintf(stderr, "error: --contracts=off cannot be combined with --verdict\n");
             return 1;
         }
-        function<void(Node *)> drop = [&](Node *n) {
-            if (!n) return;
-            if (auto ife = Is<IfExpr>(n); ife && ife->contract) {
-                auto b = ast.New<BoolLit>(ife->cond->line, true);
-                b->exprtype = ife->cond->exprtype;
-                ife->cond = b;
-            }
-            n->Children(drop);
-        };
-        for (auto sp : ast.fnspecs)
-            if (sp->live && sp->body) drop(sp->body);
+        // Contracts were already stripped across `ast.fnspecs` and root trees before BCE (`src/main.cpp`).
         ast.SaveSpecBadges();
         return 0;
     }

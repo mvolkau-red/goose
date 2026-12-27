@@ -68,7 +68,8 @@ pure fn is_hex64(s: const u8[:]) -> bool {
 pure fn min_subproofs_for_bce_kind(k: const u8[:]) -> i64 {
     if k == "slice" { return 3; }
     if k == "index" || k == "index_cast" || k == "pop_n" || k == "gpu_atomic" { return 2; }
-    if k == "pop" || k == "assert" || k == "requires" { return 1; }
+    if k == "pop" || k == "assert" || k == "requires" ||
+       k == "nochk_cast" || k == "nochk_div" || k == "nochk_arith" { return 1; }
     return -1;
 }
 
@@ -80,17 +81,18 @@ struct Edge {
 }
 
 struct VerifyStats {
-    bce_claims:     i64 = 0,
-    bce_subproofs:  i64 = 0,
-    bce_paths:      i64 = 0,
-    bce_cycles:     i64 = 0,
-    z3_claims:      i64 = 0,
+    bce_claims:      i64 = 0,
+    bce_subproofs:   i64 = 0,
+    bce_paths:       i64 = 0,
+    bce_cycles:      i64 = 0,
+    bce_ext_edges:   i64 = 0,
+    z3_claims:       i64 = 0,
     egraph_claims:   i64 = 0,
     prism_claims:    i64 = 0,
     superopt_claims: i64 = 0,
     gpu_claims:      i64 = 0,
     failures:        i64 = 0,
-    has_claims:     bool = false,
+    has_claims:      bool = false,
 }
 
 fn fail_msg(st: VerifyStats&, errors: u8[>..]&, msg: const u8[:]) {
@@ -109,7 +111,7 @@ fn read_str_into(r: json::Reader&, out: u8[>..]&, scratch: u8[>..]&) {
 
 // Returns true iff this subproof used `"cond_proved"`.
 fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
-                       scratch: u8[>..]&, ctx: const u8[:]) -> bool {
+                       scratch: u8[>..]&, ctx: const u8[:], strict_no_extern_bce: bool = false) -> bool {
     var kind: u8[>..] = [];
     var src: i64 = -1;
     var dst: i64 = -1;
@@ -149,14 +151,18 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
                         else if idx == 3 { e.prov = v; }
                         idx += 1;
                     };
-                    if idx != 4 || e.u < 0 || e.v < 0 || e.prov < 1 || e.prov > 8 {
-                        fail_msg(st, errors, str(ctx, ": malformed edge tuple (expected 4-tuple [u,v,w,prov] with prov in 1..8)"));
+                    if idx != 4 || e.u < 0 || e.v < 0 || e.prov < 1 || e.prov > 9 {
+                        fail_msg(st, errors, str(ctx, ": malformed edge tuple (expected 4-tuple [u,v,w,prov] with prov in 1..9)"));
+                    } else if strict_no_extern_bce && e.prov == 9 {
+                        st.bce_ext_edges += 1;
+                        fail_msg(st, errors, str(ctx, ": extern_ensures edge (prov=9) forbidden under --strict-no-extern-bce"));
                     } else if edges.len >= egraph::MAX_WITNESS_STEPS {
                         if !edge_cap_hit {
                             edge_cap_hit = true;
                             fail_msg(st, errors, str(ctx, ": BCE edge count exceeds MAX_WITNESS_STEPS DoS cap"));
                         }
                     } else {
+                        if e.prov == 9 { st.bce_ext_edges += 1; }
                         edges.push(e);
                     }
                 };
@@ -231,7 +237,8 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
     return false;
 }
 
-fn verify_z3_claim(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&, scratch: u8[>..]&, idx: i64) {
+fn verify_z3_claim(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&, scratch: u8[>..]&, idx: i64,
+                   out_hashes: u8[>..]& ) {
     var kind: u8[>..] = [];
     var smt_hash: u8[>..] = [];
     var pc_total: i64 = -1;
@@ -264,11 +271,15 @@ fn verify_z3_claim(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&, scratch
     };
     st.z3_claims += 1;
     let ctx = str("z3[", idx, "]");
-    if kind[..] != "requires" && kind[..] != "ensures" && kind[..] != "invariant" {
+    if kind[..] != "requires" && kind[..] != "ensures" && kind[..] != "invariant" &&
+       kind[..] != "nochk_cast" && kind[..] != "nochk_div" && kind[..] != "nochk_arith" {
         fail_msg(st, errors, str(ctx[..], ": invalid Z3 claim kind `", kind[..], "`"));
     }
     if !is_hex64(smt_hash[..]) {
         fail_msg(st, errors, str(ctx[..], ": invalid 64-hex smt_hash"));
+    } else {
+        out_hashes.append(smt_hash[..]);
+        out_hashes.push('\n');
     }
     if pc_total < 0 {
         fail_msg(st, errors, str(ctx[..], ": negative pc_total"));
@@ -288,7 +299,8 @@ fn verify_z3_claim(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&, scratch
     }
 }
 
-fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> bool {
+fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
+                      strict_no_extern_bce: bool, z3_hashes_out: u8[>..]&) -> bool {
     // Prefer exact `{"verdict":` anchor when compiler notes precede the JSON object.
     var obj_off = find(payload, "{\"verdict\":");
     if obj_off < 0 { obj_off = find_byte(payload, '{'); }
@@ -342,7 +354,7 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                     has_z3 = true;
                     var zi: i64 = 0;
                     json::each_element(r) {
-                        verify_z3_claim(r, st, errors, scratch, zi);
+                        verify_z3_claim(r, st, errors, scratch, zi, z3_hashes_out);
                         zi += 1;
                     };
                 } else if ck == "bce" {
@@ -360,7 +372,7 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
                             else if bk == "subproofs" {
                                 json::each_element(r) {
                                     let ctx = str("bce[", bi, "](", bfn[..], ":", bline, ")[", nsub, "]");
-                                    let _ = verify_bce_subproof(r, st, errors, scratch, ctx[..]);
+                                    let _ = verify_bce_subproof(r, st, errors, scratch, ctx[..], strict_no_extern_bce);
                                     nsub += 1;
                                 };
                             } else { json::skip(r); }
@@ -704,6 +716,41 @@ fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&) -> 
     return st.failures == 0;
 }
 
+fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
+                   strict_no_extern_bce: bool = false) -> bool {
+    var unused_hashes: u8[>..] = [];
+    return verify_manifest_ex(payload, st, errors, strict_no_extern_bce, unused_hashes);
+}
+
+fn z3_hashes_bound_to_verified(want_hashes: const u8[:], verified_hashes: const u8[:],
+                               missing_out: u8[>..]&) -> bool {
+    missing_out.clear();
+    var p: i64 = 0;
+    while p < want_hashes.len {
+        let nl = find_byte(want_hashes[p..], '\n');
+        let h = trim(if nl >= 0 { want_hashes[p..p + nl] } else { want_hashes[p..] });
+        p = if nl >= 0 { p + nl + 1 } else { want_hashes.len };
+        if h.len == 0 { continue; }
+        if !is_hex64(h) {
+            missing_out.append(h);
+            return false;
+        }
+        var matched = false;
+        var vp: i64 = 0;
+        while vp < verified_hashes.len {
+            let vnl = find_byte(verified_hashes[vp..], '\n');
+            let vh = trim(if vnl >= 0 { verified_hashes[vp..vp + vnl] } else { verified_hashes[vp..] });
+            vp = if vnl >= 0 { vp + vnl + 1 } else { verified_hashes.len };
+            if vh == h { matched = true; break; }
+        }
+        if !matched {
+            missing_out.append(h);
+            return false;
+        }
+    }
+    return true;
+}
+
 // Step 42-0 (G5b): Contract & TCB-only PR diff (`--spec-diff <base-ref>`).
 // Rejects option-injection / range-hijack / JSON-unsafe refs via a strict allowlist and extracts
 // ONLY contract/spec/TCB surface changes (`requires`, `ensures`, `old(`, `sealed`, `invariant`,
@@ -1044,8 +1091,10 @@ fn verify_lrat_proof(cnf_text: const u8[:], lrat_text: const u8[:], err_out: u8[
     return true;
 }
 
-// Stage 48A (`CP-141`): Independent SMT-LIB2 re-check across every `*.smt2` dumped by `--dump-smt=<dir>`.
-fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], as_json: bool) -> i64 {
+// Stage 48A (`CP-141`) + Stage 53B (`53B-COMP-VERIF-P0` S7): Independent SMT-LIB2 re-check across
+// every `*.smt2` dumped by `--dump-smt=<dir>`, with optional 1:1 cryptographic `--manifest` binding!
+fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_path: const u8[:],
+                   strict_no_extern_bce: bool, as_json: bool) -> i64 {
     var solver: u8[>..] = [];
     if solver_override.len > 0 {
         solver.append(solver_override);
@@ -1073,6 +1122,9 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], as_json: 
     var failed:  i64 = 0;
     var p: i64 = 0;
     var fpath: u8[>..] = [];
+    var fbytes: u8[>..] = [];
+    var fhex: u8[>..] = [];
+    var verified_hashes: u8[>..] = [];
     var out_s: u8[>..] = [];
     var err_s: u8[>..] = [];
     var first_err: u8[>..] = [];
@@ -1103,23 +1155,59 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], as_json: 
             unsat_lines += 1;
         }
         if unsat_lines == 0 { is_unsat = false; }
-        if !is_unsat {
+        if is_unsat {
+            if manifest_path.len > 0 {
+                fbytes.clear(); fhex.clear();
+                if read_file(fpath[..], fbytes) {
+                    let dig = blake3::hash(fbytes[..]);
+                    blake3::to_hex(dig, fhex);
+                    verified_hashes.append(fhex[..]);
+                    verified_hashes.push('\n');
+                }
+            }
+        } else {
             failed += 1;
             if first_err.len == 0 {
                 format(first_err, nm, ": rc=", rc, " out=", trim(out_s[..]));
             }
         }
     }
-    let ok = checked > 0 && failed == 0;
+    var manifest_ok = true;
+    var bound_z3: i64 = 0;
+    if manifest_path.len > 0 {
+        var mbuf: u8[>..] = [];
+        if !read_file(manifest_path, mbuf) {
+            eprint("verify_claims --recheck-smt --manifest: cannot read manifest: ", manifest_path);
+            return 2;
+        }
+        var mst = VerifyStats {};
+        var merrs: u8[>..] = [];
+        var want_hashes: u8[>..] = [];
+        if !verify_manifest_ex(mbuf[..], mst, merrs, strict_no_extern_bce, want_hashes) {
+            manifest_ok = false;
+            if first_err.len == 0 { format(first_err, "manifest invalid: ", merrs[..]); }
+        } else {
+            bound_z3 = mst.z3_claims;
+            var missing_h: u8[>..] = [];
+            if !z3_hashes_bound_to_verified(want_hashes[..], verified_hashes[..], missing_h) {
+                manifest_ok = false;
+                if first_err.len == 0 {
+                    format(first_err, "forged or unverified claims.z3 smt_hash not found in unsat .smt2 set: ", missing_h[..]);
+                }
+            }
+        }
+    }
+    let ok = (checked > 0 || (manifest_path.len > 0 && bound_z3 == 0)) && failed == 0 && manifest_ok;
     if as_json {
         var j: u8[>..] = [];
         format(j, "{\"ok\":", if ok { "true" } else { "false" }, ",\"solver\":");
         json::format_string(j, solver[..]);
-        format(j, ",\"checked\":", checked, ",\"failed\":", failed, "}");
+        format(j, ",\"checked\":", checked, ",\"failed\":", failed, ",\"bound_z3\":", bound_z3, "}");
         print(j[..]);
     } else if ok {
-        print("verify_claims --recheck-smt: PASS (solver=", solver[..], ", checked=", checked, ", failed=0)");
-    } else if checked == 0 {
+        print("verify_claims --recheck-smt: PASS (solver=", solver[..], ", checked=", checked,
+              ", bound_z3=", bound_z3, ", failed=0)");
+    } else if checked == 0 && manifest_ok {
         eprint("verify_claims --recheck-smt: FAIL (0 .smt2 files found in ", smt_dir, ")");
     } else {
         eprint("verify_claims --recheck-smt: FAIL (", failed, "/", checked, " failed; first=", first_err[..], ")");
@@ -1355,10 +1443,61 @@ fn run_self_test(as_json: bool) -> i64 {
         return 1;
     }
 
-    if as_json {
-        print("{\"ok\":true,\"killed\":", killed, ",\"total\":12}");
+    // ---- Stage 53B (`53B-COMP-VERIF-P0` S7) Mutants `M-V1..M-V3` (`12/12 -> 15/15`) ----
+    // M-V1: Extern-ensures provenance `prov=9` accepted by default, REJECTED under `--strict-no-extern-bce`!
+    let mv1 =
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":1,\"index_elided\":1,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"index\",\"fn\":\"f\",\"line\":1,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":1,\"bound\":-1,\"edges\":[[0,1,-1,9]]},{\"kind\":\"shortest_path\",\"src\":1,\"dst\":2,\"bound\":0,\"edges\":[[1,2,0,1]]}]}]}}";
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mv1, st, errs, false) || st.bce_ext_edges != 1 {
+        eprint("verify_claims --self-test: FAIL (valid prov=9 baseline rejected: ", errs[..], ")");
+        return 1;
+    }
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mv1, st, errs, true) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-V1 prov=9 under --strict-no-extern-bce survived!)");
+        return 1;
+    }
+
+    // M-V2: Corrupted BCE `nochk_cast` Dual-Farkas bound (`w: 9 > bound: -1`) MUST FAIL CLOSED (while valid passes).
+    let mv2_ok =
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":1},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"nochk_cast\",\"fn\":\"f\",\"line\":2,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":1,\"bound\":255,\"edges\":[[0,1,200,1]]}]}]}}";
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mv2_ok, st, errs) {
+        eprint("verify_claims --self-test: FAIL (valid nochk_cast rejected: ", errs[..], ")");
+        return 1;
+    }
+    let mv2_bad =
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":1},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"nochk_cast\",\"fn\":\"f\",\"line\":2,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":1,\"bound\":-1,\"edges\":[[0,1,9,1]]}]}]}}";
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mv2_bad, st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-V2 corrupted nochk_cast survived!)");
+        return 1;
+    }
+
+    // M-V3: Forged `claims.z3` `smt_hash` unbound to independently re-verified unsat `.smt2` BLAKE3 set MUST FAIL CLOSED!
+    let forged_h = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    let mv3 = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"bce\":[],",
+        "\"z3\":[{\"kind\":\"ensures\",\"file\":\"f.goose\",\"line\":5,\"pc_total\":1,\"smt_hash\":\"", forged_h, "\",\"core\":[0]}]}}");
+    st = VerifyStats {}; errs.clear();
+    var mv3_hashes: u8[>..] = [];
+    if !verify_manifest_ex(mv3[..], st, errs, false, mv3_hashes) {
+        eprint("verify_claims --self-test: FAIL (M-V3 syntactic baseline failed: ", errs[..], ")");
+        return 1;
+    }
+    var miss_h: u8[>..] = [];
+    let verified_set = str(h64_a, "\n");
+    if !z3_hashes_bound_to_verified(mv3_hashes[..], verified_set[..], miss_h) && miss_h[..] == forged_h {
+        killed += 1;
     } else {
-        print("verify_claims --self-test: PASS (", killed, "/12 planted faults rejected)");
+        eprint("verify_claims --self-test: FAIL (M-V3 forged claims.z3 hash survived cryptographic binding!)");
+        return 1;
+    }
+
+    if as_json {
+        print("{\"ok\":true,\"killed\":", killed, ",\"total\":15}");
+    } else {
+        print("verify_claims --self-test: PASS (", killed, "/15 planted faults rejected)");
     }
     return 0;
 }
@@ -1368,12 +1507,14 @@ fn main() {
     var path: u8[>..] = [];
     var spec_diff_ref: u8[>..] = [];
     var recheck_smt_dir: u8[>..] = [];
+    var manifest_path: u8[>..] = [];
     var solver_bin: u8[>..] = [];
     var lrat_cnf: u8[>..] = [];
     var lrat_proof: u8[>..] = [];
     var use_stdin = false;
     var as_json = false;
     var fail_on_change = false;
+    var strict_no_extern_bce = false;
     var do_self_test = false;
     var i: i64 = 1;
     while i < av.len {
@@ -1381,11 +1522,16 @@ fn main() {
         if a == "--stdin" || a == "-" { use_stdin = true; }
         else if a == "--json" || a == "--format=json" { as_json = true; }
         else if a == "--fail-on-change" { fail_on_change = true; }
+        else if a == "--strict-no-extern-bce" { strict_no_extern_bce = true; }
         else if a == "--self-test" || a == "--selftest" { do_self_test = true; }
         else if a == "--recheck-smt" && i + 1 < av.len {
             recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); i += 1;
         } else if a.len >= 14 && a[0..14] == "--recheck-smt=" {
             recheck_smt_dir.clear(); recheck_smt_dir.append(a[14..]);
+        } else if a == "--manifest" && i + 1 < av.len {
+            manifest_path.clear(); manifest_path.append(av[i + 1]); i += 1;
+        } else if a.len >= 11 && a[0..11] == "--manifest=" {
+            manifest_path.clear(); manifest_path.append(a[11..]);
         } else if a == "--solver" && i + 1 < av.len {
             solver_bin.clear(); solver_bin.append(av[i + 1]); i += 1;
         } else if a == "--verify-lrat" && i + 2 < av.len {
@@ -1408,8 +1554,8 @@ fn main() {
             spec_diff_ref.clear();
             spec_diff_ref.append(a[12..]);
         } else if a == "--help" || a == "-h" {
-            print("Usage: verify_claims <manifest.json|--stdin> [--json]");
-            print("       verify_claims --recheck-smt <smt_dir> [--solver <bin>] [--json]");
+            print("Usage: verify_claims <manifest.json|--stdin> [--strict-no-extern-bce] [--json]");
+            print("       verify_claims --recheck-smt <smt_dir> [--manifest <manifest.json>] [--strict-no-extern-bce] [--solver <bin>] [--json]");
             print("       verify_claims --verify-lrat <formula.cnf> <proof.lrat> [--json]");
             print("       verify_claims --self-test [--json]");
             print("       verify_claims --spec-diff <base-ref> [target.goose] [--json] [--fail-on-change]");
@@ -1429,7 +1575,7 @@ fn main() {
         return;
     }
     if recheck_smt_dir.len > 0 {
-        let rc = run_recheck_smt(recheck_smt_dir[..], solver_bin[..], as_json);
+        let rc = run_recheck_smt(recheck_smt_dir[..], solver_bin[..], manifest_path[..], strict_no_extern_bce, as_json);
         if rc != 0 { exit(rc); }
         return;
     }
@@ -1469,7 +1615,7 @@ fn main() {
     var cas_dir: u8[>..] = [];
     cas::discover_base_dir(path[..], cas_dir);
     var ckey: u8[>..] = [];
-    cas::key_hex("claims_ok3", buf[..], ckey);
+    cas::key_hex(if strict_no_extern_bce { "claims_ok4_noext" } else { "claims_ok4" }, buf[..], ckey);
     var rec: u8[>..] = [];
     var st = VerifyStats {};
     var errors: u8[>..] = [];
@@ -1514,7 +1660,7 @@ fn main() {
         }
     }
     if !cache_hit {
-        ok = verify_manifest(buf[..], st, errors);
+        ok = verify_manifest(buf[..], st, errors, strict_no_extern_bce);
         var payload: u8[>..] = [];
         format(payload, "{\"bce_claims\":", st.bce_claims,
                ",\"bce_subproofs\":", st.bce_subproofs,

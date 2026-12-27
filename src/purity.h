@@ -66,9 +66,17 @@ inline void ScanBodyTraps(Node *root, OnTrap &&on_trap, OnNarrow &&on_narrow) {
         } else if (auto cl = Is<Call>(n)) {
             if ((cl->builtin == B_POP || cl->builtin == B_POP_N) && !cl->nobc)
                 on_trap(0, "bounds", cl->line);
-            else if (cl->builtin == B_CHECK_LENGTH)
+            else if (cl->builtin == B_CHECK_LENGTH || cl->builtin == B_MOVE_FROM ||
+                     cl->builtin == B_CHUNK || cl->builtin == B_CHUNK_AT ||
+                     cl->builtin == B_RESIZE || cl->builtin == B_FREE)
                 on_trap(0, "bounds", cl->line);
-            else if ((cl->builtin == B_INDEX_OF || cl->builtin == B_RANGE_INDEX ||
+            else if (cl->builtin == B_PUSH || cl->builtin == B_APPEND) {
+                auto an = cl->ArgNodes();
+                auto rt = (!an.empty() && an[0]) ? an[0]->exprtype : nullptr;
+                if (rt && rt->kind == TY_REF && rt->ref) rt = rt->ref->sub;
+                if (rt && rt->kind == TY_ARRAY && rt->arr && rt->arr->akind == A_LIMITED)
+                    on_trap(0, "bounds", cl->line);
+            } else if ((cl->builtin == B_INDEX_OF || cl->builtin == B_RANGE_INDEX ||
                       cl->builtin == B_FREE_SLICE || cl->builtin == B_REALLOC_SLICE) && cl->poolcheck)
                 on_trap(0, "bounds", cl->line);
             else if (cl->builtin < 0 && cl->spec && Ast::IsGpuAtomic(cl->spec->sf) && !cl->nobc)
@@ -133,6 +141,8 @@ struct Purity {
     int npure = 0, ndeclared = 0, nbodies = 0;
     bool done = false;
     bool traps_refreshed = false;
+    bool has_any_secret = false;
+    bool post_z3_secret_checked = false;
     // A `#run` program may call the compiler's own table and output hooks (comptime.h).
     bool comptimeok = false;
 
@@ -177,9 +187,7 @@ struct Purity {
     static bool IsSimSafePureIntrinsic(string_view cn) {
         if (cn == "gs_mul_wide" || cn == "gs_add_carry" || cn == "gs_sub_borrow" ||
             cn == "gs_find_any" || cn == "gs_byte_mask64" || cn == "gs_byte_set_pair" ||
-            cn == "frexp" || cn == "ldexp" || cn == "gs_f64_digits" || cn == "gs_lut16" ||
-            cn == "gs_copy_nt" || cn == "gs_atomic_load_u64" || cn == "gs_atomic_store_u64" ||
-            cn == "gs_store_le32" || cn == "gs_store_le64")
+            cn == "frexp" || cn == "ldexp" || cn == "gs_f64_digits" || cn == "gs_lut16")
             return true;
         if (cn.rfind("gs_slice_pool_", 0) == 0 || cn.rfind("gs_ct_", 0) == 0 ||
             cn.rfind("gs_v16_", 0) == 0 || cn.rfind("gs_v32_", 0) == 0) return true;
@@ -223,8 +231,8 @@ struct Purity {
             has("tcp_accept") || has("tcp_recv") || has("tcp_connect") || has("tcp_send") ||
             has("udp_") || has("tls_") || has("http_") || has("dns_"))
             m |= EF_BLOCKING;
-        if (has("thread") || has("pin_thread") || has("mail") || has("worker_id"))
-            m |= EF_THREAD;
+        if (has("thread") || has("pin_thread") || has("mail") || has("worker_id") || has("atomic"))
+            m |= EF_THREAD | (has("atomic") ? EF_IMPURE : 0u);
         if ((has("huge") || has("alloc") || has("mmap")) && !has("alloc_prof_"))
             m |= EF_ALLOC;
         // Fail-closed: any unclassified non-pure extern is assumed potentially blocking / OS-effectful.
@@ -596,6 +604,7 @@ struct Purity {
         RunSecretTaint();
     }
     inline void RunSecretTaint();
+    inline void CheckPostZ3SecretTraps();
 
     // Recomputes `EF_ABORT` (and `EF_AS_NARROW`) from post-Optimizer + post-BCE + post-Z3
     // surviving traps and propagates transitively through `callers`.
@@ -673,6 +682,7 @@ struct Purity {
             };
             walk_c(sp->body);
         }
+        if (has_any_secret && !post_z3_secret_checked) CheckPostZ3SecretTraps();
     }
 
     // Evaluates deferred `#requires`/`#assert`/`const assert` conditions containing `effects<F>()`.
@@ -942,7 +952,13 @@ struct Purity {
 namespace goose {
 
 inline void Purity::RunSecretTaint() {
-    SecretTaintChecker { ast, *this }.Run();
+    SecretTaintChecker { ast, *this }.Run(false);
+}
+
+inline void Purity::CheckPostZ3SecretTraps() {
+    if (!has_any_secret || post_z3_secret_checked) return;
+    post_z3_secret_checked = true;
+    SecretTaintChecker { ast, *this }.Run(true);
 }
 
 }  // namespace goose

@@ -30,9 +30,12 @@ inline void AuditCollect(Ast &ast, set<SFunction *> &found, set<FnSpec *> *reach
         RunChildren(n, walk);
     };
     auto mainsf = ast.MainFunction();
-    if (mainsf && !mainsf->specs.empty()) reach(mainsf->specs[0]);
+    if (mainsf)
+        for (auto sp : mainsf->specs) reach(sp);
     for (auto sf : ast.functions)
-        if ((sf->isthread || sf->isexport) && !sf->specs.empty()) reach(sf->specs[0]);
+        if (sf && (sf->isthread || sf->isexport))
+            for (auto sp : sf->specs) reach(sp);
+    for (auto &rq : ast.gpu_reqs) reach(rq.spec);
     ast.ForEachRootTree([&](Node *n) { walk(n); });
 }
 

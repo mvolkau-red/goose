@@ -53,7 +53,7 @@ pure fn monoid_last_nonzero_u64(a: u64, b: u64) -> u64 {
     return if b != 0 { b } else { a };
 }
 
-@monoid(0)
+// Checked signed `+` is NOT a total monoid (`53B-COMP-VERIF-P0` S6); stays sequential in debug mode!
 pure fn monoid_sum_i64(a: i64, b: i64) -> i64 { return a + b; }
 
 fn sum_signed_ilp_loop(xs: const i64[:]) -> i64 {

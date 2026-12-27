@@ -200,9 +200,25 @@ struct SecretTaintChecker {
         return nullptr;
     }
 
+    static bool TypeHasMutableRefOrSlice(const TypeExpr *t, int depth = 0) {
+        if (!t || depth > 12) return false;
+        if (t->kind == TY_REF) return !t->cq || (t->ref && TypeHasMutableRefOrSlice(t->ref->sub, depth + 1));
+        if (t->kind == TY_SLICE) return !t->cq || TypeHasMutableRefOrSlice(t->sub, depth + 1);
+        if (t->kind == TY_ARRAY && t->arr) return TypeHasMutableRefOrSlice(t->arr->sub, depth + 1);
+        if (t->kind == TY_STRUCT && t->struc && t->struc->inst) {
+            for (auto ft : t->struc->inst->ftypes)
+                if (TypeHasMutableRefOrSlice(ft, depth + 1)) return true;
+        }
+        if (t->kind == TY_ENUM && t->enu && t->enu->inst) {
+            for (auto &vf : t->enu->inst->vftypes)
+                for (auto ft : vf)
+                    if (TypeHasMutableRefOrSlice(ft, depth + 1)) return true;
+        }
+        return false;
+    }
+
     static bool IsMutableOutParam(const VarDef *pm) {
-        if (!pm || !pm->type || pm->type->cq) return false;
-        return pm->type->kind == TY_REF || pm->type->kind == TY_SLICE;
+        return pm && pm->type && TypeHasMutableRefOrSlice(pm->type);
     }
 
     static bool IsSecretMaskHelper(const SFunction *sf) {
@@ -213,7 +229,7 @@ struct SecretTaintChecker {
     static constexpr uint64_t DEP_SECRET = 1ULL << 63;
     static constexpr uint64_t PARAM_BITS = ~DEP_SECRET;
 
-    void Run() {
+    void Run(bool post_z3_traps_only = false) {
         unordered_map<const VarDef *, uint64_t> var_deps;
         map<pair<const VarDef *, int>, uint64_t> field_deps;
         unordered_map<const VarDef *, FnSpec *> var_owner;
@@ -221,6 +237,9 @@ struct SecretTaintChecker {
         unordered_map<FnSpec *, vector<uint64_t>> out_deps;
         unordered_map<FnSpec *, uint64_t> caller_secret_params;
         unordered_map<const Node *, uint64_t> fv_ret_deps;
+        unordered_map<const VarDef *, vector<const VarDef *>> alias_targets;
+        bool q_tainted = false;
+        bool m_tainted = false;
         bool any_secret = false;
 
         // Seed globals & all VarDefs with `#secret` note or wholly-`#secret` type.
@@ -378,8 +397,45 @@ struct SecretTaintChecker {
                 add_field_dep(dst_v, it->first.second, cur_sp, fd, changed);
             }
         };
-        auto mark_lval_dep = [&](Node *lv_root, FnSpec *cur_sp, uint64_t d, bool &changed) {
+        auto record_alias_sources = [&](const VarDef *dst_v, Node *init_n) {
+            if (!dst_v || !init_n || !TypeHasMutableRefOrSlice(dst_v->type)) return;
+            auto add_src = [&](const VarDef *src_v) {
+                if (!src_v || src_v == dst_v) return;
+                auto &vec = alias_targets[dst_v];
+                if (std::find(vec.begin(), vec.end(), src_v) == vec.end()) vec.push_back(src_v);
+            };
+            function<void(Node *)> collect_src = [&](Node *x) {
+                if (!x) return;
+                if (auto rv = RootVarOf(x)) { add_src(rv); return; }
+                if (auto sl = Is<StructLit>(x)) {
+                    for (auto &fi : sl->inits) collect_src(fi.val);
+                    return;
+                }
+                if (auto su = Is<StructUpdate>(x)) {
+                    collect_src(su->base);
+                    for (auto &fi : su->inits) collect_src(fi.val);
+                    return;
+                }
+                if (auto cl = Is<Call>(x); cl && cl->builtin == B_ALLOC_REF) {
+                    auto an = cl->ArgNodes();
+                    if (!an.empty()) collect_src(an[0]);
+                    return;
+                }
+            };
+            collect_src(init_n);
+        };
+        function<void(Node *, FnSpec *, uint64_t, bool &)> mark_lval_dep;
+        mark_lval_dep = [&](Node *lv_root, FnSpec *cur_sp, uint64_t d, bool &changed) {
             if (!lv_root || d == 0) return;
+            if (auto sl = Is<StructLit>(lv_root)) {
+                for (auto &fi : sl->inits) mark_lval_dep(fi.val, cur_sp, d, changed);
+                return;
+            }
+            if (auto su = Is<StructUpdate>(lv_root)) {
+                mark_lval_dep(su->base, cur_sp, d, changed);
+                for (auto &fi : su->inits) mark_lval_dep(fi.val, cur_sp, d, changed);
+                return;
+            }
             Node *lv = lv_root;
             while (lv) {
                 if (auto ix = Is<Index>(lv)) { lv = ix->obj; continue; }
@@ -395,15 +451,25 @@ struct SecretTaintChecker {
             }
             auto rv = RootVarOf(lv_root);
             if (!rv) return;
-            add_var_dep(rv, cur_sp, d, changed);
-            // If writing into a mutable ref/slice parameter of cur_sp, record in out_deps[cur_sp][pi]!
-            if (cur_sp) {
-                for (size_t pi = 0; pi < cur_sp->params.size(); pi++) {
-                    auto pm = cur_sp->params[pi];
-                    if (pm == rv && IsMutableOutParam(pm)) {
-                        add_out_dep(cur_sp, pi, d, changed);
-                        break;
+            // Propagate transitively back through local ref/slice/struct-ref aliases!
+            vector<const VarDef *> work = { rv };
+            unordered_set<const VarDef *> vis = { rv };
+            while (!work.empty()) {
+                auto cur_v = work.back();
+                work.pop_back();
+                add_var_dep(cur_v, cur_sp, d, changed);
+                if (cur_sp) {
+                    for (size_t pi = 0; pi < cur_sp->params.size(); pi++) {
+                        auto pm = cur_sp->params[pi];
+                        if (pm == cur_v && IsMutableOutParam(pm)) {
+                            add_out_dep(cur_sp, pi, d, changed);
+                            break;
+                        }
                     }
+                }
+                if (auto ait = alias_targets.find(cur_v); ait != alias_targets.end()) {
+                    for (auto tgt : ait->second)
+                        if (vis.insert(tgt).second) work.push_back(tgt);
                 }
             }
         };
@@ -434,7 +500,8 @@ struct SecretTaintChecker {
                 }
                 if (propagate_args && !an.empty()) {
                     bool is_mut_dst0 = (c->builtin == B_PUSH || c->builtin == B_APPEND ||
-                                        c->builtin == B_MOVE_FROM || c->builtin == B_REPLACE);
+                                        c->builtin == B_MOVE_FROM || c->builtin == B_REPLACE ||
+                                        c->builtin == B_ALLOC_INDEX || c->builtin == B_ALLOC_REF);
                     if (is_mut_dst0) {
                         uint64_t src_d = 0ULL;
                         for (size_t i = 1; i < an.size(); i++) src_d |= ad[i];
@@ -442,7 +509,21 @@ struct SecretTaintChecker {
                     } else if (c->builtin == B_RESIZE && an.size() >= 3 && ad[2]) {
                         mark_lval_dep(an[0], cur_sp, ad[2], changed);
                     }
+                    uint64_t cur_act = active_mask(cur_sp);
+                    if (c->builtin == B_QPUT && (ad[0] & cur_act) != 0) {
+                        if (!q_tainted) { q_tainted = true; changed = true; }
+                    } else if ((c->builtin == B_MPUT && an.size() >= 2 && (ad[1] & cur_act) != 0) ||
+                               (c->builtin == B_MPUT_ALL && (ad[0] & cur_act) != 0)) {
+                        if (!m_tainted) { m_tainted = true; changed = true; }
+                    } else if ((c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED) && c->spec) {
+                        size_t a_off = (an.size() == c->spec->params.size() + 1) ? 1 : 0;
+                        for (size_t pi = 0; pi < c->spec->params.size() && (pi + a_off) < an.size(); pi++) {
+                            if ((ad[pi + a_off] & cur_act) != 0) add_caller_sec(c->spec, pi, changed);
+                        }
+                    }
                 }
+                if ((c->builtin == B_QGET || c->builtin == B_QPOLL) && q_tainted) any |= DEP_SECRET;
+                if ((c->builtin == B_MGET || c->builtin == B_MPOLL) && m_tainted) any |= DEP_SECRET;
                 out.push_back(any);
                 return out;
             }
@@ -690,6 +771,11 @@ struct SecretTaintChecker {
                 return d;
             }
             if (auto ib = Is<InlineBlock>(n)) {
+                if (ib->spec && ib->spec->sf && IsExplicitDeclassify(ib->spec->sf)) return 0ULL;
+                if (ib->spec && ib->spec->sf && IsStdlibSecretInternal(ast, ib->spec->sf)) {
+                    auto it = ret_deps.find(ib->spec);
+                    return (it != ret_deps.end() && !it->second.empty()) ? (it->second[0] & DEP_SECRET) : 0ULL;
+                }
                 return ib->body ? expr_dep(ib->body, cur_sp, changed, prop) : 0ULL;
             }
             if (auto bl = Is<Block>(n)) {
@@ -725,6 +811,7 @@ struct SecretTaintChecker {
                             for (size_t i = 0; i < vd->defs.size(); i++) {
                                 if (dsec) add_var_dep(vd->defs[i], cur_sp, DEP_SECRET, changed);
                                 if (i < vd->inits.size()) {
+                                    record_alias_sources(vd->defs[i], vd->inits[i]);
                                     if (auto id = Is<Ident>(vd->inits[i]); id && id->vdef && vd->defs[i])
                                         copy_var_deps(id->vdef, vd->defs[i], cur_sp, changed);
                                     if (auto sl = Is<StructLit>(vd->inits[i]); sl && vd->defs[i] &&
@@ -747,6 +834,9 @@ struct SecretTaintChecker {
                             }
                         }
                     } else if (auto a = Is<Assign>(n)) {
+                        if (!a->pointee) {
+                            if (auto rv = RootVarOf(a->lval)) record_alias_sources(rv, a->rhs);
+                        }
                         if (auto id = Is<Ident>(a->rhs); id && id->vdef) {
                             if (auto lid = Is<Ident>(a->lval); lid && lid->vdef)
                                 copy_var_deps(id->vdef, lid->vdef, cur_sp, changed);
@@ -779,8 +869,13 @@ struct SecretTaintChecker {
                             }
                             return;
                         }
+                    } else if (auto ib = Is<InlineBlock>(n)) {
+                        if (ib->spec && ib->spec->sf &&
+                            (IsExplicitDeclassify(ib->spec->sf) || IsStdlibSecretInternal(ast, ib->spec->sf)))
+                            return;
                     } else if (auto r = Is<Return>(n)) {
-                        if (cur_sp && !IsExplicitDeclassify(cur_sp->sf) && !IsStdlibSecretInternal(ast, cur_sp->sf)) {
+                        if (cur_sp && (!r->target || r->target == cur_sp->sf) &&
+                            !IsExplicitDeclassify(cur_sp->sf) && !IsStdlibSecretInternal(ast, cur_sp->sf)) {
                             for (size_t ri = 0; ri < r->vals.size(); ri++)
                                 add_ret_dep(cur_sp, ri, expr_dep(r->vals[ri], cur_sp, changed, true), changed);
                         }
@@ -816,6 +911,7 @@ struct SecretTaintChecker {
         }
 
         // Step 2: Enforce sinks & record explicit `secret::expose`/`u64_expose`/`declassify` sites.
+        if (any_secret) purity.has_any_secret = true;
         bool dummy = false;
         set<tuple<int, int, string>> reported;
         auto err_once = [&](Line ln, const string &msg) {
@@ -828,6 +924,29 @@ struct SecretTaintChecker {
             };
             function<void(Node *)> walk = [&](Node *n) {
                 if (!n) return;
+                if (auto ib = Is<InlineBlock>(n)) {
+                    if (ib->spec && ib->spec->sf &&
+                        (IsExplicitDeclassify(ib->spec->sf) || IsStdlibSecretInternal(ast, ib->spec->sf)))
+                        return;
+                }
+                if (post_z3_traps_only) {
+                    if (auto ife = Is<IfExpr>(n); ife && ife->contract != 0) {
+                        auto bl = Is<BoolLit>(ife->cond);
+                        bool proved = (bl && bl->val) || (ife->contract == 1 && ife->nobc);
+                        if (proved) {
+                            walk(ife->thenb);
+                            return;
+                        }
+                        if (is_sec(ife->cond))
+                            err_once(ife->cond->line, "#secret taint violation: secret-dependent unproved runtime contract branch (prove statically with Z3 or use secret::declassify)");
+                    } else if (auto c = Is<Call>(n); c && c->builtin == B_ASSERT && !c->nobc) {
+                        auto an = c->ArgNodes();
+                        if (!an.empty() && is_sec(an[0]))
+                            err_once(an[0]->line, "#secret taint violation: secret-dependent unproved runtime assert (prove statically with Z3 or use secret::declassify)");
+                    }
+                    RunChildren(n, walk);
+                    return;
+                }
                 if (auto ife = Is<IfExpr>(n)) {
                     if (ife->contract == 0 && is_sec(ife->cond))
                         err_once(ife->cond->line, "#secret taint violation: secret-dependent branch condition (use ct_select/u64_select or secret::declassify)");
@@ -840,6 +959,9 @@ struct SecretTaintChecker {
                     for (auto es : me->extra_scrutinees)
                         if (is_sec(es))
                             err_once(es->line, "#secret taint violation: secret-dependent match scrutinee");
+                    for (auto &arm : me->arms)
+                        if (arm.guard && is_sec(arm.guard))
+                            err_once(arm.guard->line, "#secret taint violation: secret-dependent match guard");
                 } else if (auto fl = Is<ForLoop>(n)) {
                     if (auto re = Is<RangeExpr>(fl->iter)) {
                         if ((re->lo && is_sec(re->lo)) || (re->hi && is_sec(re->hi)))
@@ -876,6 +998,13 @@ struct SecretTaintChecker {
                         err_once(an[1]->line, "#secret taint violation: secret-dependent array resize length (timing/length side channel)");
                     } else if (c->builtin == B_EXIT && !an.empty() && is_sec(an[0])) {
                         err_once(an[0]->line, "#secret taint violation: secret-dependent process exit status");
+                    } else if (c->builtin == B_MPUT && !an.empty() && is_sec(an[0])) {
+                        err_once(an[0]->line, "#secret taint violation: secret-dependent mailbox worker id");
+                    } else if ((c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED) && !c->spec) {
+                        for (size_t i = 0; i < an.size(); i++) {
+                            if (is_sec(an[i]) || TypeIsSecret(an[i]->exprtype))
+                                err_once(an[i]->line, "#secret taint violation: cannot pass secret-tainted value to indirect thread_spawn");
+                        }
                     }
                     if (c->spec && c->spec->sf && IsDirectIoSink(c->spec->sf)) {
                         for (size_t i = 0; i < an.size(); i++) {
@@ -905,6 +1034,7 @@ struct SecretTaintChecker {
         for (auto g : ast.globals) check_sinks(nullptr, g);
         for (auto sp : ast.fnspecs) {
             if (!sp || !sp->body) continue;
+            if (post_z3_traps_only && !sp->live) continue;
             if (sp->sf && IsStdlibSecretInternal(ast, sp->sf)) continue;
             check_sinks(sp, sp->body);
         }

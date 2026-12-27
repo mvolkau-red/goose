@@ -75,7 +75,7 @@ struct BceHotCheck {
 struct BceWitnessEdge {
     int from = 0, to = 0;
     int64_t w = 0;
-    uint8_t prov = 1;  // `CP-025`: 1=fact, 2=len_ge0, 3=len_cap, 4=tmp_ival, 5=int_range, 6=ge0, 7=index_bound, 8=lelen
+    uint8_t prov = 1;  // `CP-025`: 1=fact, 2=len_ge0, 3=len_cap, 4=tmp_ival, 5=int_range, 6=ge0, 7=index_bound, 8=lelen, 9=extern_ensures
 };
 
 struct BceSubProof {
@@ -109,7 +109,7 @@ struct BceSummary {
     vector<BceCheckfreeFail> checkfreefails;  // Step 42-0 (G3): deferred for post-Z3 checkfree discharge
     int idxelided = 0, idxtotal = 0;
     int slelided = 0, sltotal = 0;
-    int popelided = 0, assertelided = 0;
+    int popelided = 0, assertelided = 0, nochkelided = 0;
     int annotation_fails = 0;
 };
 
@@ -213,7 +213,8 @@ OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool 
 
 // Bounds-check elimination (tu_bce.cpp)
 BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims = false,
-                      bool defer_checkfree = false, int opt_limit = -1, int *opt_used = nullptr);
+                      bool defer_checkfree = false, int opt_limit = -1, int *opt_used = nullptr,
+                      bool strict_no_extern_bce = false);
 void ThrowUnresolvedCheckfree(Ast &ast, const BceSummary &bce);
 
 // Z3 contract prover (tu_z3.cpp)

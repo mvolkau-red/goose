@@ -48,10 +48,6 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
 
     auto check_body_abortfree = [&](FnSpec *root_sp, const char *label) -> int {
         int errs = 0;
-        // Track statically known non-zero immutable variables (from `if d != 0` / `if d > 0`).
-        set<VarDef *> nonzero_vars;
-        set<VarDef *> pos_vars;
-        set<FnSpec *> visited_helpers;
         auto strip_widen_int_cast = [](Node *n) -> Node * {
             while (auto ca = Is<AsCast>(n)) {
                 auto ct = ca->totype ? ca->totype : ca->exprtype;
@@ -66,21 +62,6 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
                 n = ca->child;
             }
             return n;
-        };
-        auto check_div_rhs = [&](Node *rhs, TypeExpr *ty, Line at) {
-            auto r = strip_widen_int_cast(rhs);
-            auto il = Is<IntLit>(r);
-            auto id = Is<Ident>(r);
-            bool is_u = ty && ty->kind == TY_INT && IsUnsigned(ty->intstorage);
-            bool safe = is_u
-                ? ((il && il->val != 0) || (id && id->vdef && nonzero_vars.count(id->vdef) > 0))
-                : ((il && il->val != 0 && il->val != -1) || (id && id->vdef && pos_vars.count(id->vdef) > 0));
-            if (!safe) {
-                errs++;
-                report_fail(at, cat(label, " `", root_sp->sf->qname,
-                                    is_u ? "` is not abortfree: unsigned division/modulo divisor not proven non-zero"
-                                         : "` is not abortfree: signed division/modulo divisor not proven non-zero and != -1"));
-            }
         };
         // CP-034: Post-optimization thread-divergence taint & static 32-bank SMEM stride check.
         map<VarDef *, int64_t> tid_stride;     // VarDef -> linear coefficient of tid_x/gid_x/warp_lane (0 if unknown/uniform)
@@ -428,14 +409,24 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
         auto in_wg_divergent_cf = [&]() {
             return in_divergent_cf() || wg_div_depth > 0 || wg_div_returned || (!loop_wg_exit.empty() && loop_wg_exit.back());
         };
+        set<tuple<int, int, int, int>> reported_traps;
+        auto scan_traps_for = [&](Node *body_root) {
+            ScanBodyTraps(
+                body_root,
+                [&](int kid, const char *kname, const Line &ln) {
+                    if (reported_traps.insert({ kid, ln.fileidx, ln.line, ln.col }).second) {
+                        errs++;
+                        report_fail(ln, cat(label, " `", root_sp->sf->qname,
+                                            "` is not abortfree: surviving ", kname, " trap"));
+                    }
+                },
+                [](const Line &) {});
+        };
+        scan_traps_for(root_sp->body);
+        set<FnSpec *> scanned_trap_helpers = { root_sp };
         function<void(Node *)> walk = [&](Node *n) {
             if (!n) return;
             if (auto ix = Is<Index>(n)) {
-                if (!ix->nobc) {
-                    errs++;
-                    report_fail(ix->line, cat(label, " `", root_sp->sf->qname,
-                                              "` is not abortfree: unproven bounds check on index access"));
-                }
                 // Static 32-bank SMEM stride check on SharedTile accesses (`(stride * elem_bytes) % 128 == 0`).
                 Node *obj = ix->obj;
                 if (auto d = Is<Dot>(obj)) obj = d->obj;
@@ -455,12 +446,6 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
                         if (report_errors) ast.Warn(LocOf(ix->line), wmsg);
                     }
                 }
-            } else if (auto sl = Is<SliceExpr>(n)) {
-                if (!sl->nobc) {
-                    errs++;
-                    report_fail(sl->line, cat(label, " `", root_sp->sf->qname,
-                                              "` is not abortfree: unproven slice bounds check"));
-                }
             } else if (auto cl = Is<Call>(n)) {
                 bool is_wg_sync = is_gpu_call_name(cl, "workgroup_barrier") || is_gpu_call_name(cl, "warp_alloc_u32");
                 if (is_wg_sync ||
@@ -477,40 +462,21 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
                                                   "() inside or after divergent control flow"));
                     }
                 }
-                if (cl->builtin == B_ABORT || (cl->builtin == B_ASSERT && !cl->nobc)) {
-                    errs++;
-                    report_fail(cl->line, cat(label, " `", root_sp->sf->qname,
-                                              "` is not abortfree: reachable runtime ",
-                                              cl->builtin == B_ABORT ? "abort()" : "assert()"));
-                } else if (cl->builtin < 0 && cl->spec && Ast::IsGpuAtomic(cl->spec->sf)) {
-                    if (!cl->nobc) {
-                        errs++;
-                        report_fail(cl->line, cat(label, " `", root_sp->sf->qname,
-                                                  "` is not abortfree: unproven bounds check on GPU atomic access"));
-                    }
-                } else if (cl->builtin < 0 && cl->spec && cl->spec->body && !cl->spec->sf->isextern &&
-                           cl->spec->sf->ns != "gpu" && cl->spec->sf->ns != "math") {
+                auto visit_helper = [&](FnSpec *hsp) {
+                    if (!hsp || !hsp->body || !hsp->sf || hsp->sf->isextern ||
+                        hsp->sf->ns == "gpu" || hsp->sf->ns == "math") return;
+                    if (scanned_trap_helpers.insert(hsp).second) scan_traps_for(hsp->body);
                     int hmode = (in_divergent_cf() ? 1 : 0) | (in_wg_divergent_cf() ? 2 : 0);
-                    if (visited_helpers_div.insert({ cl->spec, hmode }).second) {
-                        auto saved_nz = std::move(nonzero_vars);
-                        auto saved_pos = std::move(pos_vars);
-                        nonzero_vars.clear();
-                        pos_vars.clear();
+                    if (visited_helpers_div.insert({ hsp, hmode }).second) {
                         inline_depth++;
-                        walk(cl->spec->body);
+                        walk(hsp->body);
                         inline_depth--;
-                        nonzero_vars = std::move(saved_nz);
-                        pos_vars = std::move(saved_pos);
                     }
+                };
+                if (cl->builtin < 0) {
+                    visit_helper(cl->spec);
+                    for (auto ds : cl->dispatch) visit_helper(ds);
                 }
-            } else if (auto bin = Is<Binary>(n); bin && (bin->op == T_DIV || bin->op == T_MOD)) {
-                if (bin->exprtype && bin->exprtype->kind == TY_INT && !bin->nonneg && !bin->nochk)
-                    check_div_rhs(bin->right, bin->exprtype, bin->line);
-            } else if (auto asg = Is<Assign>(n); asg && (asg->op == T_DIVEQ || asg->op == T_MODEQ)) {
-                auto lt = asg->lval ? asg->lval->exprtype : nullptr;
-                if (lt && lt->kind == TY_REF && lt->ref) lt = lt->ref->sub;
-                if (lt && lt->kind == TY_INT && !asg->nochk)
-                    check_div_rhs(asg->rhs, lt, asg->line);
             } else if (auto ib = Is<InlineBlock>(n)) {
                 inline_depth++;
                 walk(ib->body);
@@ -528,23 +494,9 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
                 walk(ie->cond);
                 bool dcond = is_div_expr(ie->cond);
                 bool wcond = !dcond && is_wg_div_expr(ie->cond);
-                VarDef *guarded = nullptr;
-                bool is_gt = false;
-                if (auto b = Is<Binary>(ie->cond); b && (b->op == T_NEQ || b->op == T_GT)) {
-                    auto l = strip_widen_int_cast(b->left), r = strip_widen_int_cast(b->right);
-                    if (auto id = Is<Ident>(l); id && id->vdef && !id->vdef->isvar)
-                        if (auto il = Is<IntLit>(r); il && il->val == 0) {
-                            guarded = id->vdef;
-                            is_gt = (b->op == T_GT);
-                        }
-                }
                 if (dcond) div_depth++;
                 if (wcond) wg_div_depth++;
-                bool ins_nz = guarded && nonzero_vars.insert(guarded).second;
-                bool ins_pos = guarded && is_gt && pos_vars.insert(guarded).second;
                 walk(ie->thenb);
-                if (ins_nz) nonzero_vars.erase(guarded);
-                if (ins_pos) pos_vars.erase(guarded);
                 if (ie->elseb) walk(ie->elseb);
                 if (wcond) wg_div_depth--;
                 if (dcond) div_depth--;

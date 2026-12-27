@@ -826,7 +826,7 @@ inline bool IsTrapFreePureCallee(FnSpec *sp, const Purity &purity,
     bool ok = true;
     ScanBodyTraps(sp->body,
                   [&](int, const char *, const Line &) { ok = false; },
-                  [&](const Line &) {});
+                  [](const Line &) {});
     if (ok) {
         function<void(Node *)> walk = [&](Node *n) {
             if (!n || !ok) return;
@@ -845,7 +845,7 @@ inline bool IsTrapFreePureCallee(FnSpec *sp, const Purity &purity,
             if (auto c = Is<Call>(n)) {
                 if (c->fvbody || !c->dispatch.empty()) { ok = false; return; }
                 if (c->builtin >= 0) {
-                    if (!Purity::BuiltinOk(c->builtin) || c->builtin == B_MOVE_FROM) {
+                    if (!Purity::BuiltinOk(c->builtin)) {
                         ok = false; return;
                     }
                 } else if (!IsTrapFreePureCallee(c->spec, purity, memo)) {

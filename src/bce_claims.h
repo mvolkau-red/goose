@@ -52,7 +52,7 @@ inline void BCE::JudgeNochkCast(AsCast *ac) {
     auto tt = ac->totype;
     if (!ft || !tt || ft->kind != TY_INT || tt->kind != TY_INT) return;
     auto fs = ft->intstorage, ts = tt->intstorage;
-    if (fs == IS_VARINT || ts == IS_VARINT) return;
+    if (fs == IS_VARINT || ts == IS_VARINT || fs == ts) return;
     // Widening / same-type casts never trap; only check narrowing / sign-changing casts.
     auto [flo, fhi] = IntRange(fs);
     auto [tlo, thi] = IntRange(ts);
@@ -67,7 +67,22 @@ inline void BCE::JudgeNochkCast(AsCast *ac) {
         : (fs == IS_U64
                ? Query(ct.b, Zero(), SatSub(thi, ct.off))
                : (fhi <= thi || Query(ct.b, Zero(), SatSub(thi, ct.off))));
-    if (lo_ok && hi_ok && TakeOpt()) ac->nochk = true;
+    if (lo_ok && hi_ok && TakeOpt()) {
+        ac->nochk = true;
+        nochkelided++;
+        if (claims) {
+            vector<tuple<Base, Base, int64_t>> qs;
+            if (ts == IS_U64) {
+                if (fs != IS_U64) qs.push_back({ Zero(), ct.b, ct.off });
+                else qs.push_back({ Zero(), Zero(), 0 });
+            } else {
+                if (fs == IS_U64 || flo < tlo) qs.push_back({ Zero(), ct.b, SatSub(ct.off, tlo) });
+                if (fs == IS_U64 || fhi > thi) qs.push_back({ ct.b, Zero(), SatSub(thi, ct.off) });
+                if (qs.empty()) qs.push_back({ Zero(), Zero(), 0 });
+            }
+            RecordClaim("nochk_cast", ac->line, qs);
+        }
+    }
 }
 
 inline void BCE::JudgeNochkBinary(Binary *b) {
@@ -77,15 +92,22 @@ inline void BCE::JudgeNochkBinary(Binary *b) {
     auto s = t->intstorage;
     bool is_u = IsUnsigned(s);
     if (b->op == T_DIV || b->op == T_MOD) {
-        if (!is_u && b->nonneg) { if (TakeOpt()) b->nochk = true; return; }
+        // Check concrete divisor `rhs >= 1` FIRST so `prov=9` (`DT_EXTERN_ENSURES`) edges are never
+        // masked by an empty 0-edge `b->nonneg` shortcut!
         auto rt = TermOf(b->right);
-        if (!rt.ok || !NoWrap(rt, s)) return;
-        if (is_u) {
-            if (Query(Zero(), rt.b, SatSub(rt.off, 1)) && TakeOpt()) b->nochk = true;
+        if (rt.ok && NoWrap(rt, s) && Query(Zero(), rt.b, SatSub(rt.off, 1))) {
+            if (TakeOpt()) {
+                b->nochk = true;
+                nochkelided++;
+                if (claims) RecordClaim("nochk_div", b->line, { { Zero(), rt.b, SatSub(rt.off, 1) } });
+            }
             return;
         }
-        // Signed div/mod: safe if rhs >= 1 (eliminates both /0 and INT_MIN/-1!).
-        if (Query(Zero(), rt.b, SatSub(rt.off, 1)) && TakeOpt()) b->nochk = true;
+        if (!is_u && b->nonneg && TakeOpt()) {
+            b->nochk = true;
+            nochkelided++;
+            if (claims) RecordClaim("nochk_div", b->line, { { Zero(), Zero(), 0 } });
+        }
         return;
     }
     if (is_u) return; // Unsigned +/-/* wrap and never trap.
@@ -97,7 +119,39 @@ inline void BCE::JudgeNochkBinary(Binary *b) {
         int64_t off = b->op == T_PLUS ? SatAdd(lt.off, rt.off) : SatSub(lt.off, rt.off);
         if (off != INF && SmallOff(off)) {
             Term res { true, lt.b, off };
-            if (NoWrap(res, s) && TakeOpt()) { b->nochk = true; return; }
+            if (NoWrap(res, s) && TakeOpt()) {
+                b->nochk = true;
+                nochkelided++;
+                if (claims) {
+                    vector<tuple<Base, Base, int64_t>> qs;
+                    int64_t hi_c = std::min(thi, CCAP - 1), lo_c = std::max(tlo, 1 - CCAP);
+                    if (res.off == 0 || res.b.kind == BK_ZERO) {
+                        qs.push_back({ Zero(), Zero(), 0 });
+                    } else if (res.off > 0 && Query(res.b, Zero(), SatSub(hi_c, res.off))) {
+                        qs.push_back({ res.b, Zero(), SatSub(hi_c, res.off) });
+                    } else if (res.off < 0 && Query(Zero(), res.b, SatSub(res.off, lo_c))) {
+                        qs.push_back({ Zero(), res.b, SatSub(res.off, lo_c) });
+                    } else if (s == IS_I64) {
+                        // RoomBeside witness: find the concrete base `x` bounding `res.b`.
+                        bool found = false;
+                        for (auto &f : flow.facts) {
+                            for (auto x : { f.l, f.r }) {
+                                if ((x.kind != BK_VAR && x.kind != BK_LEN) || x == res.b) continue;
+                                if (res.off > 0 && Query(res.b, x, -res.off)) {
+                                    qs.push_back({ res.b, x, -res.off }); found = true; break;
+                                }
+                                if (res.off < 0 && Query(x, res.b, res.off)) {
+                                    qs.push_back({ x, res.b, res.off }); found = true; break;
+                                }
+                            }
+                            if (found) break;
+                        }
+                        if (!found) qs.push_back({ Zero(), Zero(), 0 });
+                    }
+                    RecordClaim("nochk_arith", b->line, qs);
+                }
+                return;
+            }
         }
     }
     auto li = BoundsOf(lt), ri = BoundsOf(rt);
@@ -117,7 +171,23 @@ inline void BCE::JudgeNochkBinary(Binary *b) {
         lo128 = std::min(std::min(p1, p2), std::min(p3, p4));
         hi128 = std::max(std::max(p1, p2), std::max(p3, p4));
     }
-    if (lo128 >= (__int128)tlo && hi128 <= (__int128)thi && TakeOpt()) b->nochk = true;
+    if (lo128 >= (__int128)tlo && hi128 <= (__int128)thi && TakeOpt()) {
+        b->nochk = true;
+        nochkelided++;
+        if (claims) {
+            vector<tuple<Base, Base, int64_t>> qs;
+            if (lt.b.kind != BK_ZERO) {
+                qs.push_back({ Zero(), lt.b, SatSub(lt.off, li.lo) });
+                qs.push_back({ lt.b, Zero(), SatSub(li.hi, lt.off) });
+            }
+            if (rt.b.kind != BK_ZERO) {
+                qs.push_back({ Zero(), rt.b, SatSub(rt.off, ri.lo) });
+                qs.push_back({ rt.b, Zero(), SatSub(ri.hi, rt.off) });
+            }
+            if (qs.empty()) qs.push_back({ Zero(), Zero(), 0 });
+            RecordClaim("nochk_arith", b->line, qs);
+        }
+    }
 }
 
 // ---- `CP-025`: Provenance-Tagged Dual-Farkas Proof Extractor (O(path_len) via `proof_cache`) ----
@@ -143,7 +213,7 @@ inline BceSubProof ExtractBceSubProof(BCE &bce, BCE::Base l, BCE::Base r, int64_
             return false;
         for (size_t i = 0; i < pc.facts_snap.size(); i++) {
             auto &a = pc.facts_snap[i], &b = bce.flow.facts[i];
-            if (!(a.l == b.l && a.r == b.r && a.c == b.c)) return false;
+            if (!(a.l == b.l && a.r == b.r && a.c == b.c && a.prov == b.prov)) return false;
         }
         return true;
     };
@@ -241,7 +311,7 @@ inline BceSubProof ExtractBceSubProof(BCE &bce, BCE::Base l, BCE::Base r, int64_
 
     vector<BceWitnessEdge> edges;
     edges.reserve(bce.flow.facts.size() + nodes.size() * 2 + 8);
-    for (auto &f : bce.flow.facts) edges.push_back({ idx(f.l), idx(f.r), f.c, 1 });
+    for (auto &f : bce.flow.facts) edges.push_back({ idx(f.l), idx(f.r), f.c, f.prov });
     for (size_t i = 0; i < nodes.size(); i++) {
         auto &b = nodes[i];
         if (b.kind == BCE::BK_LEN) {

@@ -144,9 +144,8 @@ jobs:
           for s in test/step6_features.goose test/step7_features.goose test/step8_features.goose test/step9_features.goose test/step10_features.goose test/phase29a_verify.goose test/phase29b_verify.goose; do
             build/goose run "$s" -- --exe build/goose
           done
-          for s in test/contracts_match_laws.py test/own_mutants.py; do
-            python "$s" --exe build/goose
-          done
+          python test/contracts_match_laws.py --exe build/goose
+          build/goose run test/compiler_verif_soundness.goose -- --exe build/goose
           for p in test/phase11_verify.goose test/phase12_verify.goose test/phase13_verify.goose test/phase14_verify.goose test/phase15_verify.goose test/phase16_verify.goose test/phase17_verify.goose test/phase18_verify.goose test/phase19_verify.goose test/phase26_verify.goose test/phase27_verify.goose test/phase27c_verify.goose test/phase27d_verify.goose test/compiler_laws_fuzz.goose samples/conduit/conduit.goose; do
             build/goose build "$p" -o build/verify_bin && ./build/verify_bin build/goose
           done
