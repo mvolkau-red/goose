@@ -31,10 +31,62 @@ const CCTV_H:      i64 = 135;
 @z3::opaque pure fn f_sin(x: f32) -> f32 = sin(x);
 @z3::opaque pure fn f_cos(x: f32) -> f32 = cos(x);
 
+// Polynomial smooth-minimum (IQ smin), smoothstep, and exact 2D SDF primitives for volumetric FX & crisp AA HUD/reticle.
+@z3::opaque
+pure fn f_smin(a: f32, b: f32, k: f32) -> f32 {
+    let kk = f_max(1.0e-5, k);
+    let h = f_clamp(0.5 + 0.5 * (b - a) / kk, 0.0, 1.0);
+    return b * (1.0 - h) + a * h - kk * h * (1.0 - h);
+}
+
+@z3::opaque
+pure fn f_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let d = e1 - e0;
+    let denom: f32 = if d >= 0.0 { f_max(1.0e-6, d) } else { f_min(-1.0e-6, d) };
+    let t = f_clamp((x - e0) / denom, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+@z3::opaque
+pure fn sd_box2d(px: f32, py: f32, bx: f32, by: f32) -> f32 {
+    let dx = f_abs(px) - bx; let dy = f_abs(py) - by;
+    let ox = f_max(dx, 0.0); let oy = f_max(dy, 0.0);
+    return f_sqrt(ox * ox + oy * oy) + f_min(f_max(dx, dy), 0.0);
+}
+
+// Unified 2D SDF HUD pip evaluator: returns `+alpha` for filled pip, `-alpha` for empty pip, `0.0` outside.
+@z3::opaque
+pure fn hud_pip_signed_a(px_s: f32, py_s: f32, x0: f32, bw: f32, cy: f32, hh: f32,
+                         n: f32, frac: f32, w_k: f32, v_pad: f32) -> f32 {
+    if px_s < x0 - 1.5 || px_s > x0 + bw + 1.5 { return 0.0; }
+    let nn = f_max(1.0, n);
+    let slot_w = f_max(1.0e-3, bw / nn);
+    let fi_f = f_clamp(f_floor((px_s - x0) / slot_w), 0.0, nn - 1.0);
+    let sx = (px_s - x0) - (fi_f + 0.5) * slot_w;
+    let d_pip = sd_box2d(sx, py_s - cy, slot_w * w_k - 0.6, hh - v_pad) - 0.6;
+    let a = 1.0 - f_smoothstep(-0.6, 0.6, d_pip);
+    if a <= 0.005 { return 0.0; }
+    return if (fi_f + 0.5) / nn <= frac { a } else { -a };
+}
+
+@z3::opaque
+pure fn sd_seg2d(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax; let pay = py - ay;
+    let bax = bx - ax; let bay = by - ay;
+    let h = f_clamp((pax * bax + pay * bay) / f_max(1.0e-5, bax * bax + bay * bay), 0.0, 1.0);
+    let dx = pax - bax * h; let dy = pay - bay * h;
+    return f_sqrt(dx * dx + dy * dy);
+}
+
+// Pure-ALU cross-GPU deterministic hash (eliminates 12-16 SFU sin.approx ops/px on GP107!)
 @z3::opaque
 pure fn f_hash2(px: f32, pz: f32) -> f32 {
-    let d = px * 12.9898 + pz * 78.233;
-    return f_fract(f_sin(d) * 43758.5453);
+    var x = f_fract(px * 0.1031);
+    var y = f_fract(pz * 0.1030);
+    var z = f_fract((px + pz) * 0.0973);
+    let d = x * (y + 33.33) + y * (z + 33.33) + z * (x + 33.33);
+    x += d; y += d; z += d;
+    return f_fract((x + y) * z);
 }
 
 @z3::opaque
@@ -55,6 +107,34 @@ pure fn f_fbm2(px: f32, pz: f32) -> f32 {
     return f_noise2(px, pz) * 0.58
          + f_noise2(px * 2.07 + 7.1, pz * 2.07 - 3.7) * 0.28
          + f_noise2(px * 4.21 - 2.3, pz * 4.21 + 5.9) * 0.14;
+}
+
+// Nyquist pixel-footprint-gated 3-octave FBM: smoothly attenuates and warp-skips octaves finer than `2 * px`!
+@z3::opaque
+pure fn f_fbm2_px(u: f32, v: f32, px: f32, base_f: f32) -> f32 {
+    var acc: f32 = 0.5;
+    let pf = px * base_f;
+    let w0 = f_clamp(1.0 - 2.0 * pf, 0.0, 1.0);
+    if w0 > 0.01 {
+        let uu = u * base_f; let vv = v * base_f;
+        acc += (f_noise2(uu, vv) - 0.5) * 0.58 * w0;
+        let w1 = f_clamp(1.0 - 4.14 * pf, 0.0, 1.0);
+        if w1 > 0.01 {
+            acc += (f_noise2(uu * 2.07 + 7.1, vv * 2.07 - 3.7) - 0.5) * 0.28 * w1;
+            let w2 = f_clamp(1.0 - 8.42 * pf, 0.0, 1.0);
+            if w2 > 0.01 {
+                acc += (f_noise2(uu * 4.21 - 2.3, vv * 4.21 + 5.9) - 0.5) * 0.14 * w2;
+            }
+        }
+    }
+    return acc;
+}
+
+// Exact GGX Toksvig/LEAN normal-variance -> roughness fold (`ggx_spec` uses `alpha = rough^2`, `alpha^2 = rough^4`).
+@z3::opaque
+pure fn toksvig_rough(rough: f32, var_s: f32) -> f32 {
+    let r2 = rough * rough;
+    return f_sqrt(f_sqrt(f_min(0.85, r2 * r2 + f_max(0.0, var_s))));
 }
 
 // ---- Exact Floating-Point Analytic Primitives (Zero Voxel Staircasing!) ----
@@ -217,10 +297,11 @@ pure fn sdf_atomic_cube(px: f32, py: f32, pz: f32, c_ang: f32, r_ang: f32) -> f3
     return f_min(d_monolith, f_min(d_ring1, d_ring2));
 }
 
-// Fast analytic sun shadow ray against vaulted skylight roof, overhead steel beams, catwalks, galleries & 4 columns!
-// Returns `0.0` (shadowed) or `1.0` (sunlit) — 100% noise-free architectural Quake III Arena sunlight shafts!
+// Fast analytic sun shadow ray against skylight roof, catwalks, galleries, 4 columns,
+// plus bounding-sphere-culled soft SDF penumbra (`sdf_atomic_cube`) from the floating centerpiece & chrome rings!
 @z3::opaque
-pure fn trace_sun_shadow(px: f32, py: f32, pz: f32, sdx: f32, sdy: f32, sdz: f32) -> f32 {
+pure fn trace_sun_shadow(px: f32, py: f32, pz: f32, sdx: f32, sdy: f32, sdz: f32,
+                         c_ang: f32, r_ang: f32) -> f32 {
     let idx = 1.0 / sdx; let idy = 1.0 / sdy; let idz = 1.0 / sdz;
     // 1. Skylight perimeter roof overhangs (`y=30..32`, opening is `x in [10..54], z in [10..54]`)
     if py < 30.0 {
@@ -252,7 +333,29 @@ pure fn trace_sun_shadow(px: f32, py: f32, pz: f32, sdx: f32, sdy: f32, sdz: f32
         if hit_cyl_t(px - 21.5, pz - 42.5, py, sdx, sdz, sdy, 1.0, 13.0, 1.48, 0.02) < 55.0 { return 0.0; }
         if hit_cyl_t(px - 42.5, pz - 42.5, py, sdx, sdz, sdy, 1.0, 13.0, 1.48, 0.02) < 55.0 { return 0.0; }
     }
-    return 1.0;
+    // 5. Soft SDF Penumbra from Floating Centerpiece Monolith + Twin Chrome Rings (`(32, 16.5, 32), r=8.6`)!
+    var vis: f32 = 1.0;
+    if py < 25.2 {
+        let ox = px - 32.0; let oy = py - 16.5; let oz = pz - 32.0;
+        let b = ox * sdx + oy * sdy + oz * sdz;
+        let c = ox * ox + oy * oy + oz * oz - 73.96;
+        let disc = b * b - c;
+        if disc > 0.0 {
+            let sd = f_sqrt(disc);
+            let t_end = -b + sd;
+            if t_end > 0.25 {
+                var ts = f_max(0.25, -b - sd);
+                for _ in 0..14 {
+                    if ts >= t_end { break; }
+                    let d = sdf_atomic_cube(px + sdx * ts, py + sdy * ts, pz + sdz * ts, c_ang, r_ang);
+                    if d < 0.02 { return 0.0; }
+                    vis = f_min(vis, f_clamp(7.5 * d / ts, 0.0, 1.0));
+                    ts += f_max(0.18, d);
+                }
+            }
+        }
+    }
+    return vis;
 }
 
 // Cook-Torrance GGX specular lobe scalar (`D * G / 4` approx, energy-conserving & artifact-free!)
@@ -394,6 +497,7 @@ fn k_render_arena(w: u32, h: u32,
 
     let wf = w as f32; let hf = h as f32;
     let aspect = wf / f_max(1.0, hf);
+    let px_per_m = (2.0 * fov_s) / f_max(1.0, hf);
     let u_scr = (x + 0.5) / f_max(1.0, wf);
     let v_scr = (y + 0.5) / f_max(1.0, hf);
 
@@ -423,6 +527,7 @@ fn k_render_arena(w: u32, h: u32,
 
         var acc_r: f32 = 0.0; var acc_g: f32 = 0.0; var acc_b: f32 = 0.0;
         var thru: f32 = 1.0;
+        var cum_t: f32 = 0.0;
         var from_mirror: i32 = 0;
         var s_surf: u32 = 0; var s_fg: u32 = 0;
         var s_u: f32 = 0.0;  var s_v: f32 = 0.0; var s_t: f32 = 85.0;
@@ -1024,6 +1129,7 @@ fn k_render_arena(w: u32, h: u32,
             if hit_kind == 9 {
                 let fres = 0.78 + 0.16 * (1.0 - f_abs(rdx));
                 thru *= fres;
+                cum_t += best_t;
                 from_mirror = 1;
                 // Subtle cool architectural silvered glass tint
                 acc_r += thru * 0.014; acc_g += thru * 0.018; acc_b += thru * 0.022;
@@ -1032,43 +1138,55 @@ fn k_render_arena(w: u32, h: u32,
                 continue;
             }
 
-            // ---- 14. Band-Limited PBR Surface Materials + Analytical Bump Normals ----
+            // ---- 14. Ray-Cone Footprint `px`, Toksvig Variance-to-Roughness & Unified 3D Solid PBR Materials ----
             var al_r: f32 = 0.36; var al_g: f32 = 0.35; var al_b: f32 = 0.33;
             var em_r: f32 = 0.0;  var em_g: f32 = 0.0;  var em_b: f32 = 0.0;
             var rough: f32 = 0.68;
             var metal: f32 = 0.0;
             var nx = hit_nx; var ny = hit_ny; var nz = hit_nz;
-            let lod = f_clamp(1.0 - best_t * 0.020, 0.0, 1.0);
+            let hit_dist = cum_t + best_t;
+            let cos_inc = f_max(0.15, f_abs(rdx * hit_nx + rdy * hit_ny + rdz * hit_nz));
+            let px = hit_dist * px_per_m / cos_inc;
+            let lod = f_clamp(1.0 - px * 2.2, 0.0, 1.0);
             let lod2 = lod * lod;
 
             if hit_kind == 1 || hit_kind == 2 {
                 if hit_mat == 2 {
-                    // Q3DM6 Weathered Basalt & Travertine Courtyard Floor: rich dark stone slabs + chisel micro-grain!
+                    // Q3DM6 Weathered Basalt & Travertine Courtyard Floor: `px`-band-limited slabs + Toksvig roughness + lane wear!
                     let tx = hx * 0.5; let tz = hz * 0.5;
                     let bx = f_floor(tx); let bz = f_floor(tz);
                     let fx = tx - bx; let fz = tz - bz;
                     let bvar = (f_hash2(bx, bz) - 0.5) * 0.055;
-                    let checker: f32 = if ((bx as! i32 + bz as! i32) & 1) == 0 { 0.020 } else { -0.016 };
-                    let grain = (f_fbm2(hx * 0.95, hz * 0.95) - 0.5) * 0.095 * lod;
-                    let fine = (f_noise2(hx * 3.8, hz * 3.8) - 0.5) * 0.045 * lod2;
-                    let grout: f32 = (if fx < 0.040 || fx > 0.960 || fz < 0.040 || fz > 0.960 { 1.0 } else { 0.0 }) * lod;
-                    // Analytical slab bevel + micro-relief bump normals
-                    let gx: f32 = ((if fx < 0.055 { -0.26 } else if fx > 0.945 { 0.26 } else { 0.0 }) + fine * 2.2) * lod2;
-                    let gz: f32 = ((if fz < 0.055 { -0.26 } else if fz > 0.945 { 0.26 } else { 0.0 }) - fine * 2.2) * lod2;
+                    let checker: f32 = if (((bx as! i32) ^ (bz as! i32)) & 1) == 0 { 0.020 } else { -0.016 };
+                    let grain = (f_fbm2_px(hx, hz, px, 0.95) - 0.5) * 0.095;
+                    let w_fine = f_clamp(1.0 - px * 7.6, 0.0, 1.0);
+                    let fine: f32 = if w_fine > 0.01 { (f_noise2(hx * 3.8, hz * 3.8) - 0.5) * 0.045 * w_fine } else { 0.0 };
+                    let gw = f_max(0.012, px * 0.50);
+                    let gx_m = 1.0 - f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fx, 1.0 - fx));
+                    let gz_m = 1.0 - f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fz, 1.0 - fz));
+                    let grout = f_max(gx_m, gz_m) * f_clamp(1.0 - px * 1.4, 0.0, 1.0);
+                    // Analytical slab bevel + micro-relief bump normals with Toksvig variance folding into GGX roughness
+                    let gx: f32 = ((if fx < 0.055 { -0.26 } else if fx > 0.945 { 0.26 } else { 0.0 }) * lod2 + fine * 2.2);
+                    let gz: f32 = ((if fz < 0.055 { -0.26 } else if fz > 0.945 { 0.26 } else { 0.0 }) * lod2 - fine * 2.2);
                     nx += gx; nz += gz;
                     let in_n = f_rsqrt(nx * nx + ny * ny + nz * nz);
                     nx *= in_n; ny *= in_n; nz *= in_n;
 
-                    al_r = 0.20 + checker + bvar + grain + fine - grout * 0.11;
-                    al_g = 0.195 + checker + bvar + grain + fine - grout * 0.105;
-                    al_b = 0.185 + checker + bvar * 0.8 + grain + fine - grout * 0.095;
-                    rough = 0.42 + grout * 0.40 - grain * 1.4;
+                    // Arena traffic-lane wear (compass ring perimeter + main combat axes polish worn travertine)
+                    let cd = f_sqrt((hx - 32.0) * (hx - 32.0) + (hz - 32.0) * (hz - 32.0));
+                    let lane_w: f32 = if f_abs(hx - 32.0) < 4.5 || f_abs(hz - 32.0) < 4.5 { 0.35 } else { 0.0 };
+                    let wear = f_clamp(f_clamp(1.0 - f_abs(cd - 10.5) * 0.14, 0.0, 1.0) * 0.55 + lane_w, 0.0, 0.80);
+
+                    al_r = 0.20 + checker + bvar + grain + fine - grout * 0.11 + wear * 0.016;
+                    al_g = 0.195 + checker + bvar + grain + fine - grout * 0.105 + wear * 0.014;
+                    al_b = 0.185 + checker + bvar * 0.8 + grain + fine - grout * 0.095 + wear * 0.011;
+                    let var_fl = (1.0 - lod2 * lod2) * 0.032 + (1.0 - w_fine * w_fine) * 0.014;
+                    rough = toksvig_rough(f_clamp(0.42 + grout * 0.40 - grain * 1.4 - wear * 0.09, 0.14, 0.92), var_fl);
                     metal = 0.08;
 
                     // Recessed bronze arena compass ring around central plinth (`r in [6.0..7.5]`)
-                    let cd = f_sqrt((hx - 32.0) * (hx - 32.0) + (hz - 32.0) * (hz - 32.0));
                     if cd >= 6.0 && cd <= 7.5 {
-                        al_r = 0.34; al_g = 0.24; al_b = 0.12; rough = 0.28; metal = 0.82;
+                        al_r = 0.34; al_g = 0.24; al_b = 0.12; rough = toksvig_rough(0.28, (1.0 - lod2) * 0.010); metal = 0.82;
                         if cd >= 6.58 && cd <= 6.92 { em_r = 0.42; em_g = 0.21; em_b = 0.04; }
                     }
                     // Ground contact shadows directly under active bots!
@@ -1085,38 +1203,41 @@ fn k_render_arena(w: u32, h: u32,
                         }
                     }
                 } else if hit_mat == 1 || hit_mat == 5 {
-                    // Q3DM6 Weathered Cathedral Ashlar Stonework + Fluted Columns (rich warm-umber/slate relief!)
+                    // Q3DM6 Weathered Cathedral Ashlar Stonework + Fluted Columns (`px`-band-limited + Toksvig!)
                     var u_m: f32 = 0.0; let v_m: f32 = hy;
                     if hit_kind == 2 {
-                        let fl = f_sin(f_abs(hit_nx * 6.0) + f_abs(hit_nz * 6.0) + (hx - hit_u) * 5.2 - (hz - hit_v) * 5.2);
+                        let w_fl = f_clamp(1.0 - px * 2.6, 0.0, 1.0);
+                        let fl: f32 = if w_fl > 0.01 { f_sin(f_abs(hit_nx * 6.0) + f_abs(hit_nz * 6.0) + (hx - hit_u) * 5.2 - (hz - hit_v) * 5.2) * w_fl } else { 0.0 };
                         let fl_band: f32 = if hy > 2.2 && hy < 12.1 { 1.0 } else { 0.0 };
                         if f_abs(hy - 5.5) < 0.24 || f_abs(hy - 9.5) < 0.24 {
-                            al_r = 0.36; al_g = 0.26; al_b = 0.13; rough = 0.26; metal = 0.88;
+                            al_r = 0.36; al_g = 0.26; al_b = 0.13; rough = toksvig_rough(0.26, (1.0 - lod2) * 0.012); metal = 0.88;
                         } else {
-                            let stn = (f_fbm2(hx * 1.15, hy * 1.15) - 0.5) * 0.11 * lod;
-                            let streak = (f_fbm2(hx * 2.2, hy * 0.25) - 0.5) * 0.055 * lod;
-                            let flute_sh = fl * 0.048 * fl_band * lod;
+                            let stn = (f_fbm2_px(hx, hy, px, 1.15) - 0.5) * 0.11;
+                            let streak = (f_fbm2_px(hx, hy * 0.1136, px, 2.2) - 0.5) * 0.055;
+                            let flute_sh = fl * 0.048 * fl_band;
                             al_r = 0.27 + stn + streak + flute_sh;
                             al_g = 0.25 + stn + streak + flute_sh;
                             al_b = 0.22 + stn + streak + flute_sh;
-                            rough = 0.62 - stn * 1.2;
-                            nx += (-hit_nz) * fl * 0.28 * fl_band * lod2;
-                            nz += hit_nx * fl * 0.28 * fl_band * lod2;
+                            rough = toksvig_rough(f_clamp(0.62 - stn * 1.2, 0.22, 0.92), (1.0 - w_fl * w_fl) * 0.038 * fl_band);
+                            nx += (-hit_nz) * fl * 0.28 * fl_band * lod;
+                            nz += hit_nx * fl * 0.28 * fl_band * lod;
                             let in_n = f_rsqrt(nx * nx + ny * ny + nz * nz);
                             nx *= in_n; ny *= in_n; nz *= in_n;
                         }
                     } else if f_abs(hit_ny) > 0.5 {
-                        // Horizontal gallery decks & roof soffits: dark beveled stone paving slabs (never blown-out cream!)
+                        // Horizontal gallery decks & roof soffits: `px`-filtered dark beveled stone paving slabs!
                         let tx = hx * 0.5; let tz = hz * 0.5;
                         let bx = f_floor(tx); let bz = f_floor(tz);
                         let fx = tx - bx; let fz = tz - bz;
                         let bvar = (f_hash2(bx, bz) - 0.5) * 0.05;
-                        let gr = (f_fbm2(hx * 0.9, hz * 0.9) - 0.5) * 0.08 * lod;
-                        let grout: f32 = (if fx < 0.04 || fx > 0.96 || fz < 0.04 || fz > 0.96 { 1.0 } else { 0.0 }) * lod;
+                        let gr = (f_fbm2_px(hx, hz, px, 0.90) - 0.5) * 0.08;
+                        let gw = f_max(0.012, px * 0.50);
+                        let grout = f_max(1.0 - f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fx, 1.0 - fx)),
+                                          1.0 - f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fz, 1.0 - fz))) * f_clamp(1.0 - px * 1.4, 0.0, 1.0);
                         al_r = 0.21 + bvar + gr - grout * 0.10;
                         al_g = 0.20 + bvar + gr - grout * 0.095;
                         al_b = 0.185 + bvar + gr - grout * 0.09;
-                        rough = 0.50 + grout * 0.35; metal = 0.06;
+                        rough = toksvig_rough(0.50 + grout * 0.35, (1.0 - lod2) * 0.022); metal = 0.06;
                     } else {
                         u_m = if f_abs(hit_nx) > 0.5 { hz } else { hx };
                         let row = f_floor(v_m * 0.75);
@@ -1125,17 +1246,21 @@ fn k_render_arena(w: u32, h: u32,
                         let fu = f_fract(u_m * 0.42 + stg);
                         let fv = f_fract(v_m * 0.75);
                         let bvar = (f_hash2(col, row) - 0.5) * 0.075;
-                        let mortar: f32 = (if fu < 0.038 || fu > 0.962 || fv < 0.052 || fv > 0.948 { 1.0 } else { 0.0 }) * lod;
-                        let stn = (f_fbm2(u_m * 0.95, v_m * 0.95) - 0.5) * 0.095 * lod;
-                        let streak = (f_fbm2(u_m * 1.6, v_m * 0.22) - 0.5) * 0.05 * lod;
+                        let gwu = f_max(0.012, px * 0.42);
+                        let gwv = f_max(0.015, px * 0.75);
+                        let mu = 1.0 - f_smoothstep(0.038 - gwu, 0.038 + gwu, f_min(fu, 1.0 - fu));
+                        let mv = 1.0 - f_smoothstep(0.052 - gwv, 0.052 + gwv, f_min(fv, 1.0 - fv));
+                        let mortar = f_max(mu, mv) * f_clamp(1.0 - px * 1.3, 0.0, 1.0);
+                        let stn = (f_fbm2_px(u_m, v_m, px, 0.95) - 0.5) * 0.095;
+                        let streak = (f_fbm2_px(u_m, v_m * 0.1375, px, 1.6) - 0.5) * 0.05;
                         let trim = f_abs(hy - 6.85) < 0.28 || f_abs(hy - 13.85) < 0.28 || f_abs(hy - 2.15) < 0.20;
                         if trim {
-                            al_r = 0.24; al_g = 0.21; al_b = 0.18; rough = 0.48;
+                            al_r = 0.24; al_g = 0.21; al_b = 0.18; rough = toksvig_rough(0.48, (1.0 - lod2) * 0.015);
                         } else {
                             al_r = 0.265 + bvar + stn + streak - mortar * 0.135;
                             al_g = 0.248 + bvar + stn + streak - mortar * 0.125;
                             al_b = 0.225 + bvar * 0.8 + stn + streak - mortar * 0.11;
-                            rough = 0.68 + mortar * 0.25;
+                            rough = toksvig_rough(0.68 + mortar * 0.25, (1.0 - lod2 * lod2) * 0.042);
                         }
                         let bv: f32 = (if fv < 0.065 { -0.30 } else if fv > 0.935 { 0.30 } else { 0.0 }) * lod2;
                         ny += bv;
@@ -1144,9 +1269,9 @@ fn k_render_arena(w: u32, h: u32,
                     }
                 } else if hit_mat == 3 {
                     // Brushed Antique Bronze / Gunmetal Structural Trim & Central Dais
-                    let br = (f_fbm2(hx * 2.4 + hz * 2.4, hy * 4.5) - 0.5) * 0.065 * lod;
+                    let br = (f_fbm2_px((hx + hz) * 0.54, hy, px, 4.44) - 0.5) * 0.065;
                     al_r = 0.31 + br; al_g = 0.235 + br; al_b = 0.135 + br;
-                    rough = 0.28; metal = 0.86;
+                    rough = toksvig_rough(0.28, (1.0 - lod2) * 0.018); metal = 0.86;
                     if hy >= 1.95 && hy <= 2.05 && f_abs(hx - 32.0) < 2.2 && f_abs(hz - 32.0) < 2.2 {
                         let d2 = (hx - 32.0) * (hx - 32.0) + (hz - 32.0) * (hz - 32.0);
                         if d2 < 3.6 {
@@ -1155,14 +1280,17 @@ fn k_render_arena(w: u32, h: u32,
                         }
                     }
                 } else if hit_mat == 4 || hit_mat == 8 {
-                    // Riveted Brushed Steel Catwalks & Non-Slip Ribbed Ramps
-                    let seam: f32 = (if f_fract(hx * 0.5) < 0.045 || f_fract(hz * 0.5) < 0.045 { 1.0 } else { 0.0 }) * lod;
-                    let gr = (f_fbm2(hx * 1.5, hz * 1.5) - 0.5) * 0.05 * lod;
-                    let rib: f32 = if hit_mat == 8 { (if f_fract((hx + hz) * 3.0) < 0.30 { 0.035 } else { -0.025 }) * lod } else { 0.0 };
+                    // Riveted Brushed Steel Catwalks & Non-Slip Ribbed Ramps (`px`-filtered!)
+                    let gw = f_max(0.012, px * 0.50);
+                    let seam = f_max(1.0 - f_smoothstep(0.045 - gw, 0.045 + gw, f_min(f_fract(hx * 0.5), 1.0 - f_fract(hx * 0.5))),
+                                     1.0 - f_smoothstep(0.045 - gw, 0.045 + gw, f_min(f_fract(hz * 0.5), 1.0 - f_fract(hz * 0.5)))) * f_clamp(1.0 - px * 1.4, 0.0, 1.0);
+                    let gr = (f_fbm2_px(hx, hz, px, 1.5) - 0.5) * 0.05;
+                    let w_rib = f_clamp(1.0 - px * 6.0, 0.0, 1.0);
+                    let rib: f32 = if hit_mat == 8 && w_rib > 0.01 { (if f_fract((hx + hz) * 3.0) < 0.30 { 0.035 } else { -0.025 }) * w_rib } else { 0.0 };
                     al_r = 0.20 + rib + gr - seam * 0.08;
                     al_g = 0.215 + rib + gr - seam * 0.08;
                     al_b = 0.24 + rib + gr - seam * 0.08;
-                    rough = 0.34; metal = 0.80;
+                    rough = toksvig_rough(0.34, (1.0 - w_rib * w_rib) * (if hit_mat == 8 { 0.024 } else { 0.010 })); metal = 0.80;
                 } else if hit_mat == 6 {
                     // Armored Military Tactical Supply Crates (beveled gunmetal + olive X-brace!)
                     let fx = f_fract(hx * 0.3333); let fy = f_fract((hy - 1.0) * 0.5); let fz = f_fract(hz * 0.3333);
@@ -1185,11 +1313,49 @@ fn k_render_arena(w: u32, h: u32,
                         al_r = 0.42; al_g = 0.32; al_b = 0.18; rough = 0.30; metal = 0.85;
                     }
                 } else if hit_mat == 9 {
-                    // Charred jagged blast crater cavity carved into stone column!
-                    let ch = f_fbm2(hx * 3.5, hy * 3.5 + hz * 2.1);
-                    al_r = 0.06 + ch * 0.05; al_g = 0.055 + ch * 0.04; al_b = 0.055 + ch * 0.04;
-                    rough = 0.90;
-                    if ch > 0.62 { em_r = 0.95; em_g = 0.32; em_b = 0.04; }
+                    // Unified 3D Solid `face_broken=true` interior stone strata + fractured micro-relief + scorched ember veins!
+                    let strata = f_fbm2_px((hx + hz * 0.6) * 0.714, hy, px, 2.52);
+                    let frac_n = f_fbm2_px(hx * 0.778 - hz * 0.630, hy * 0.852 + hz * 0.407, px, 5.94);
+                    // Raw fractured interior mineral grain (strictly warm/neutral gamut r >= g >= b for P3 firewall!)
+                    al_r = 0.11 + strata * 0.09 + frac_n * 0.04;
+                    al_g = 0.095 + strata * 0.075 + frac_n * 0.03;
+                    al_b = 0.080 + strata * 0.060 + frac_n * 0.025;
+                    rough = toksvig_rough(0.88, (1.0 - lod2) * 0.06);
+                    let f_bump = (frac_n - 0.5) * 0.55 * lod;
+                    nx += f_bump; ny -= f_bump * 0.6; nz += (strata - 0.5) * 0.45 * lod;
+                    let in_n = f_rsqrt(nx * nx + ny * ny + nz * nz);
+                    nx *= in_n; ny *= in_n; nz *= in_n;
+                    if frac_n > 0.61 {
+                        let glow = f_smoothstep(0.61, 0.78, frac_n);
+                        em_r = glow * 1.15; em_g = glow * 0.38; em_b = glow * 0.05;
+                    }
+                }
+
+                // Unified 3D Solid `burn` state: squared-distance-culled blast scorch halo onto surrounding intact stone/floor/crates!
+                if n_wcraters > 0 && hit_mat != 7 && hit_mat != 9 {
+                    var burn: f32 = 0.0;
+                    for wi in 0..8 {
+                        if wi >= n_wcraters { break; }
+                        let wb: i32 = 350 + (wi as! i32) * 4;
+                        let wr = scene_f[wb + 3];
+                        if wr <= 0.1 { continue; }
+                        let dx = hx - scene_f[wb + 0]; let dy = hy - scene_f[wb + 1]; let dz = hz - scene_f[wb + 2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        let r_out = wr * 1.80;
+                        if d2 < r_out * r_out {
+                            let b_w = f_smoothstep(r_out, wr * 0.90, f_sqrt(d2));
+                            if b_w > burn { burn = b_w; }
+                        }
+                    }
+                    if burn > 0.01 {
+                        // Cap darkening at >= 0.42x so exterior-ring ad_ext_apca stays polite; warm-charcoal tint (r >= g >= b)
+                        let keep = 1.0 - burn * 0.58;
+                        al_r = al_r * keep + 0.024 * burn;
+                        al_g = al_g * keep + 0.019 * burn;
+                        al_b = al_b * keep + 0.015 * burn;
+                        rough = f_clamp(rough + burn * 0.30, 0.08, 0.95);
+                        metal *= (1.0 - burn * 0.65);
+                    }
                 }
             } else if hit_kind == 3 || hit_kind == 5 {
                 // Clean Backlit Carrier Surface (Static Billboard / CCTV / Bot-Back Plate)
@@ -1311,15 +1477,15 @@ fn k_render_arena(w: u32, h: u32,
                 lit_b += (0.16 * (1.0 - rfl_y) + 0.20) * f0_b * env_k;
             }
 
-            // 15B. Warm Golden Skylight Sun + Real Analytical Shadow Ray!
+            // 15B. Warm Golden Skylight Sun + Analytical Shadow Ray + Soft SDF Centerpiece Penumbra!
             let ndl_s = nx * sun_dx + ny * sun_dy + nz * sun_dz;
             if ndl_s > 0.001 && hit_kind != 3 && hit_kind != 5 {
-                let vis = trace_sun_shadow(hx + nx * 0.05, hy + ny * 0.05, hz + nz * 0.05, sun_dx, sun_dy, sun_dz);
-                if vis > 0.5 {
+                let vis = trace_sun_shadow(hx + nx * 0.05, hy + ny * 0.05, hz + nz * 0.05, sun_dx, sun_dy, sun_dz, c_ang, r_ang);
+                if vis > 0.005 {
                     let sp = ggx_spec(nx, ny, nz, vx, vy, vz, sun_dx, sun_dy, sun_dz, rough);
-                    lit_r += (al_r * kd * ndl_s + f0_r * sp) * 1.72;
-                    lit_g += (al_g * kd * ndl_s + f0_g * sp) * 1.28;
-                    lit_b += (al_b * kd * ndl_s + f0_b * sp) * 0.84;
+                    lit_r += (al_r * kd * ndl_s + f0_r * sp) * (1.72 * vis);
+                    lit_g += (al_g * kd * ndl_s + f0_g * sp) * (1.28 * vis);
+                    lit_b += (al_b * kd * ndl_s + f0_b * sp) * (0.84 * vis);
                 }
             }
 
@@ -1384,7 +1550,7 @@ fn k_render_arena(w: u32, h: u32,
             sg = sg + (0.12 - sg) * fog;
             sb = sb + (0.15 - sb) * fog;
 
-            // ---- 16. Turbulent Volumetric Rocket Plasma Plumes & Fireball Explosions (Depth-Tested!) ----
+            // ---- 16. Smooth Polynomial `smin` Volumetric Rocket Smoke Plumes & Multi-Lobe Fireballs (Depth-Tested!) ----
             for ri in 0..10 {
                 let b: i32 = if ri < 8 { 136 + (ri as! i32) * 4 } else { 301 + ((ri as! i32) - 8) * 4 };
                 if b < 0 || b > 380 { continue; }
@@ -1392,28 +1558,47 @@ fn k_render_arena(w: u32, h: u32,
                 let rkx = scene_f[b + 0]; let rky = scene_f[b + 1]; let rkz = scene_f[b + 2];
                 let db: i32 = 320 + (ri as! i32) * 3;
                 let rvx = scene_f[db + 0]; let rvy = scene_f[db + 1]; let rvz = scene_f[db + 2];
-                for pf in 0..3 {
-                    let lag: f32 = 0.22 + pf * 0.58;
-                    let cx = rkx - rvx * lag; let cy = rky - rvy * lag; let cz = rkz - rvz * lag;
-                    let ox = cx - rox; let oy = cy - roy; let oz = cz - roz;
-                    let proj = ox * rdx + oy * rdy + oz * rdz;
-                    if proj > 0.15 && proj < best_t {
-                        let px = ox - rdx * proj; let py = oy - rdy * proj; let pz = oz - rdz * proj;
-                        let turb = f_fbm2(px * 4.5 + time_s * 9.0, py * 4.5 - pz * 4.5) * 0.34;
-                        let rad: f32 = (if pf == 0 { f_min(0.20, 0.055 + proj * 0.028) } else { f_min(0.32 + pf * 0.14, 0.09 + proj * 0.05) }) * (0.82 + turb);
-                        let d2 = px * px + py * py + pz * pz;
-                        if d2 < rad * rad {
-                            let f = 1.0 - f_sqrt(d2) / rad;
-                            if pf == 0 {
-                                let hot = f * f;
-                                sr += hot * 2.6; sg += hot * f * 1.25; sb += hot * hot * 0.32;
-                            } else {
-                                let a = f * f * (0.58 - pf * 0.12);
-                                sr = sr * (1.0 - a) + (0.09 + f * 0.12) * a;
-                                sg = sg * (1.0 - a) + (0.08 + f * 0.06) * a;
-                                sb = sb * (1.0 - a) + 0.08 * a;
-                                if bounce == 0 && a > 0.42 { s_fg = 1; s_surf = 0; }
+                // Fast bounding-sphere cull around trail center (`lag = 0.78 m`, `r = 1.45 m`)
+                let mcx = rkx - rvx * 0.78; let mcy = rky - rvy * 0.78; let mcz = rkz - rvz * 0.78;
+                let mox = mcx - rox; let moy = mcy - roy; let moz = mcz - roz;
+                let mproj = mox * rdx + moy * rdy + moz * rdz;
+                if mproj > -0.8 && mproj < best_t + 1.2 {
+                    let mpx = mox - rdx * mproj; let mpy = moy - rdy * mproj; let mpz = moz - rdz * mproj;
+                    if mpx * mpx + mpy * mpy + mpz * mpz < 2.15 {
+                        // Fuse 3 trailing volumetric puffs via IQ polynomial `f_smin` into one continuous billowing plume!
+                        var d_smk: f32 = 1.0e5;
+                        var hot_f: f32 = 0.0;
+                        var smk_t: f32 = 0.0;
+                        for pf in 0..3 {
+                            let lag: f32 = 0.22 + pf * 0.58;
+                            let cx = rkx - rvx * lag; let cy = rky - rvy * lag; let cz = rkz - rvz * lag;
+                            let ox = cx - rox; let oy = cy - roy; let oz = cz - roz;
+                            let proj = ox * rdx + oy * rdy + oz * rdz;
+                            if proj > 0.15 && proj < best_t {
+                                let px = ox - rdx * proj; let py = oy - rdy * proj; let pz = oz - rdz * proj;
+                                let turb = f_fbm2(px * 4.5 + time_s * 9.0 + pf * 2.1, py * 4.5 - pz * 4.5) * 0.34;
+                                let rad: f32 = (if pf == 0 { f_min(0.20, 0.055 + proj * 0.028) } else { f_min(0.34 + pf * 0.14, 0.09 + proj * 0.05) }) * (0.82 + turb);
+                                let dp = f_sqrt(px * px + py * py + pz * pz) - rad;
+                                if pf == 0 {
+                                    if dp < 0.0 { hot_f = -dp / f_max(0.02, rad); }
+                                    d_smk = dp + 0.04;
+                                } else {
+                                    d_smk = f_smin(d_smk, dp, 0.20);
+                                    if dp < 0.20 { smk_t = f_max(smk_t, (0.58 - pf * 0.12)); }
+                                }
                             }
+                        }
+                        if hot_f > 0.001 {
+                            let hot = hot_f * hot_f;
+                            sr += hot * 2.6; sg += hot * hot_f * 1.25; sb += hot * hot * 0.32;
+                        }
+                        if d_smk < 0.0 && smk_t > 0.01 {
+                            let dens = f_smoothstep(0.0, -0.38, d_smk);
+                            let a = f_clamp(dens * dens * smk_t * 1.32, 0.0, 0.72);
+                            sr = sr * (1.0 - a) + (0.07 + dens * 0.09 + hot_f * 0.45) * a;
+                            sg = sg * (1.0 - a) + (0.06 + dens * 0.05 + hot_f * 0.18) * a;
+                            sb = sb * (1.0 - a) + (0.06 + hot_f * 0.04) * a;
+                            if bounce == 0 && a > 0.56 { s_fg = 1; s_surf = 0; }
                         }
                     }
                 }
@@ -1428,17 +1613,32 @@ fn k_render_arena(w: u32, h: u32,
                 let proj = ox * rdx + oy * rdy + oz * rdz;
                 if proj > 0.2 && proj < best_t + 1.5 {
                     let px = ox - rdx * proj; let py = oy - rdy * proj; let pz = oz - rdz * proj;
-                    let turb = f_fbm2(px * 2.2 + time_s * 5.0, py * 2.2 + pz * 2.2);
-                    let d = f_sqrt(px * px + py * py + pz * pz);
-                    let er_eff = erad * (0.76 + turb * 0.44);
-                    if d < er_eff {
-                        let f = 1.0 - d / er_eff;
-                        let core = f * f * ein * (0.7 + turb * 0.6);
-                        let smk = f_clamp((1.0 - ein * 0.8) * f * 0.90, 0.0, 0.78);
-                        sr = sr * (1.0 - smk) + 0.05 * smk + core * 4.8;
-                        sg = sg * (1.0 - smk) + 0.05 * smk + core * 1.75;
-                        sb = sb * (1.0 - smk) + 0.06 * smk + core * 0.32;
-                        if bounce == 0 && (core > 0.55 || smk > 0.55) { s_fg = 1; s_surf = 0; }
+                    let d_raw2 = px * px + py * py + pz * pz;
+                    let bound_r = erad * 1.48;
+                    if d_raw2 < bound_r * bound_r {
+                        // Organic 3-lobe `f_smin` billowing fireball + rising smoke plume!
+                        let turb = f_fbm2(px * 2.2 + time_s * 5.0 + ei * 1.7, py * 2.2 + pz * 2.2);
+                        let er_eff = erad * (0.74 + turb * 0.42);
+                        let d0 = f_sqrt(d_raw2) - er_eff;
+                        let sw = (1.0 - ein) * erad * 0.48;
+                        let s1x = px - f_sin(ei * 2.3 + time_s * 3.0) * sw;
+                        let s1y = py + sw * 0.65;
+                        let s1z = pz - f_cos(ei * 2.3 + time_s * 3.0) * sw;
+                        let d1 = f_sqrt(s1x * s1x + s1y * s1y + s1z * s1z) - er_eff * 0.72;
+                        let s2x = px + f_cos(ei * 1.9 - time_s * 2.5) * sw;
+                        let s2y = py + sw * 0.35;
+                        let s2z = pz + f_sin(ei * 1.9 - time_s * 2.5) * sw;
+                        let d2 = f_sqrt(s2x * s2x + s2y * s2y + s2z * s2z) - er_eff * 0.66;
+                        let d_exp = f_smin(d0, f_smin(d1, d2, er_eff * 0.40), er_eff * 0.42);
+                        if d_exp < 0.0 {
+                            let f = f_clamp(-d_exp / f_max(0.10, er_eff), 0.0, 1.0);
+                            let core = f * f * ein * (0.72 + turb * 0.58);
+                            let smk = f_clamp((1.0 - ein * 0.78) * f_smoothstep(0.0, 0.75, f) * 0.90, 0.0, 0.80);
+                            sr = sr * (1.0 - smk) + 0.05 * smk + core * 4.8;
+                            sg = sg * (1.0 - smk) + 0.05 * smk + core * 1.75;
+                            sb = sb * (1.0 - smk) + 0.06 * smk + core * 0.32;
+                            if bounce == 0 && (core > 0.62 || smk > 0.62) { s_fg = 1; s_surf = 0; }
+                        }
                     }
                 }
             }
@@ -1667,71 +1867,137 @@ fn k_render_arena(w: u32, h: u32,
     var acc_g = out_g;
     var acc_b = out_b;
 
-    // ---- 18. Crisp Lower-Left Tactical HUD & Crosshair (Main Camera Only) ----
+    // ---- 18. Pixel-Exact 2D SDF Anti-Aliased Tactical HUD & Reticle (`primary_fg=1` on `alpha > 0.15`!) ----
     if !is_cctv {
-        let in_hud = u_scr >= 0.020 && u_scr <= 0.245 && v_scr >= 0.800 && v_scr <= 0.964
-                  && ((u_scr - 0.215) + (0.830 - v_scr) < 0.0);
-        if in_hud {
-            let on_bdr = u_scr < 0.023 || u_scr > 0.242 || v_scr < 0.804 || v_scr > 0.960
-                      || ((u_scr - 0.215) + (0.830 - v_scr) > -0.005);
-            acc_r = acc_r * 0.18 + 0.012;
-            acc_g = acc_g * 0.18 + 0.016;
-            acc_b = acc_b * 0.18 + 0.020;
-            if on_bdr { acc_r = 0.28; acc_g = 0.21; acc_b = 0.12; }
-            if v_scr >= 0.824 && v_scr <= 0.852 {
-                let hdx = f_abs(u_scr - 0.037); let hdy = f_abs(v_scr - 0.838);
-                if u_scr >= 0.030 && u_scr <= 0.044 && (hdx < 0.0025 || hdy < 0.004) {
-                    acc_r = 0.62; acc_g = 0.68; acc_b = 0.68;
-                } else if u_scr >= 0.054 && u_scr <= 0.220 {
-                    let f = (u_scr - 0.054) / 0.166;
-                    if f_fract(f * 10.0) < 0.80 {
-                        if f <= p_hp {
-                            let low = p_hp < 0.35;
-                            acc_r = if low { 0.75 } else { 0.56 };
-                            acc_g = if low { 0.14 } else { 0.64 };
-                            acc_b = if low { 0.10 } else { 0.64 };
-                        } else { acc_r = 0.04; acc_g = 0.048; acc_b = 0.055; }
+        let px_s = u_scr * wf; let py_s = v_scr * hf;
+        // 18A. Lower-Left Chamfered Smoked-Glass HUD Panel (resolution-independent 1-px SDF AA!)
+        let hx0 = 0.020 * wf; let hx1 = 0.245 * wf;
+        let hy0 = 0.800 * hf; let hy1 = 0.964 * hf;
+        if px_s >= hx0 - 2.0 && px_s <= hx1 + 2.0 && py_s >= hy0 - 2.0 && py_s <= hy1 + 2.0 {
+            let hcx = 0.5 * (hx0 + hx1); let hcy = 0.5 * (hy0 + hy1);
+            let hbx = 0.5 * (hx1 - hx0); let hby = 0.5 * (hy1 - hy0);
+            let d_rect = sd_box2d(px_s - hcx, py_s - hcy, hbx - 2.0, hby - 2.0) - 2.0;
+            // Exact 45-deg pixel chamfer cut passing through `(0.215*wf, 0.830*hf)`
+            let d_ch = ((px_s - 0.215 * wf) + (0.830 * hf - py_s)) * 0.707107;
+            let d_hud = f_max(d_rect, d_ch);
+            let hud_a = 1.0 - f_smoothstep(-0.65, 0.65, d_hud);
+            if hud_a > 0.005 {
+                var hr = acc_r * 0.18 + 0.012;
+                var hg = acc_g * 0.18 + 0.016;
+                var hb = acc_b * 0.18 + 0.020;
+                // Smooth 1.5-px AA brushed-brass outer frame stroke
+                let bdr_a = (1.0 - f_smoothstep(0.0, 1.15, f_abs(d_hud + 1.1) - 0.65)) * hud_a;
+                hr = hr * (1.0 - bdr_a) + 0.28 * bdr_a;
+                hg = hg * (1.0 - bdr_a) + 0.21 * bdr_a;
+                hb = hb * (1.0 - bdr_a) + 0.12 * bdr_a;
+
+                let bar_x0 = 0.054 * wf; let bar_w = 0.166 * wf;
+                // Smooth SDF Health Cross (`+`) & 10 Rounded HP Pips
+                let hp_cy = 0.838 * hf; let hp_hh = 0.014 * hf;
+                if f_abs(py_s - hp_cy) <= hp_hh + 1.5 {
+                    let ic_x = 0.037 * wf;
+                    let d_plus = f_min(sd_box2d(px_s - ic_x, py_s - hp_cy, 0.0070 * wf, 0.0034 * hf),
+                                       sd_box2d(px_s - ic_x, py_s - hp_cy, 0.0024 * wf, 0.0115 * hf)) - 0.5;
+                    let pa = 1.0 - f_smoothstep(-0.6, 0.6, d_plus);
+                    if pa > 0.005 {
+                        hr = hr * (1.0 - pa) + 0.62 * pa;
+                        hg = hg * (1.0 - pa) + 0.68 * pa;
+                        hb = hb * (1.0 - pa) + 0.68 * pa;
+                    }
+                    let hp_sa = hud_pip_signed_a(px_s, py_s, bar_x0, bar_w, hp_cy, hp_hh, 10.0, p_hp, 0.39, 1.0);
+                    let pip_a = f_abs(hp_sa);
+                    if pip_a > 0.005 {
+                        let filled = hp_sa > 0.0;
+                        let low = p_hp < 0.35;
+                        let pr: f32 = if filled { if low { 0.75 } else { 0.56 } } else { 0.04 };
+                        let pg: f32 = if filled { if low { 0.14 } else { 0.64 } } else { 0.048 };
+                        let pb: f32 = if filled { if low { 0.10 } else { 0.64 } } else { 0.055 };
+                        hr = hr * (1.0 - pip_a) + pr * pip_a;
+                        hg = hg * (1.0 - pip_a) + pg * pip_a;
+                        hb = hb * (1.0 - pip_a) + pb * pip_a;
                     }
                 }
-            }
-            if v_scr >= 0.870 && v_scr <= 0.896 {
-                if u_scr >= 0.031 && u_scr <= 0.043 && v_scr >= 0.873 && v_scr <= 0.893 {
-                    acc_r = 0.68; acc_g = 0.40; acc_b = 0.12;
-                } else if u_scr >= 0.054 && u_scr <= 0.220 {
-                    let f = (u_scr - 0.054) / 0.166;
-                    if f_fract(f * 10.0) < 0.80 {
-                        if f <= p_armor { acc_r = 0.68; acc_g = 0.40; acc_b = 0.12; }
-                        else { acc_r = 0.04; acc_g = 0.045; acc_b = 0.05; }
+                // Smooth SDF Armor Shield Icon & 10 Rounded Armor Pips
+                let ar_cy = 0.883 * hf; let ar_hh = 0.013 * hf;
+                if f_abs(py_s - ar_cy) <= ar_hh + 1.5 {
+                    let d_sh = sd_box2d(px_s - 0.037 * wf, py_s - ar_cy, 0.0055 * wf, 0.0090 * hf) - 1.0;
+                    let sa = 1.0 - f_smoothstep(-0.6, 0.6, d_sh);
+                    if sa > 0.005 {
+                        hr = hr * (1.0 - sa) + 0.68 * sa;
+                        hg = hg * (1.0 - sa) + 0.40 * sa;
+                        hb = hb * (1.0 - sa) + 0.12 * sa;
+                    }
+                    let ar_sa = hud_pip_signed_a(px_s, py_s, bar_x0, bar_w, ar_cy, ar_hh, 10.0, p_armor, 0.39, 1.0);
+                    let pip_a = f_abs(ar_sa);
+                    if pip_a > 0.005 {
+                        let filled = ar_sa > 0.0;
+                        let pr: f32 = if filled { 0.68 } else { 0.04 };
+                        let pg: f32 = if filled { 0.40 } else { 0.045 };
+                        let pb: f32 = if filled { 0.12 } else { 0.05 };
+                        hr = hr * (1.0 - pip_a) + pr * pip_a;
+                        hg = hg * (1.0 - pip_a) + pg * pip_a;
+                        hb = hb * (1.0 - pip_a) + pb * pip_a;
                     }
                 }
-            }
-            if v_scr >= 0.916 && v_scr <= 0.942 && u_scr >= 0.054 && u_scr <= 0.220 {
-                let f = (u_scr - 0.054) / 0.166;
-                let a_norm = f_clamp(p_ammo / 24.0, 0.0, 1.0);
-                if v_scr <= 0.933 {
-                    if f_fract(f * 6.0) < 0.72 {
-                        if f <= a_norm { acc_r = 0.60; acc_g = 0.42; acc_b = 0.16; }
-                        else { acc_r = 0.04; acc_g = 0.04; acc_b = 0.045; }
+                // Smooth SDF Ammo Pips (6) + Reload Progress Hairline
+                let am_cy = 0.9245 * hf; let am_hh = 0.0085 * hf;
+                if f_abs(py_s - am_cy) <= am_hh + 1.5 {
+                    let a_norm = f_clamp(p_ammo / 24.0, 0.0, 1.0);
+                    let am_sa = hud_pip_signed_a(px_s, py_s, bar_x0, bar_w, am_cy, am_hh, 6.0, a_norm, 0.36, 0.6);
+                    let pip_a = f_abs(am_sa);
+                    if pip_a > 0.005 {
+                        let filled = am_sa > 0.0;
+                        let pr: f32 = if filled { 0.60 } else { 0.04 };
+                        let pg: f32 = if filled { 0.42 } else { 0.04 };
+                        let pb: f32 = if filled { 0.16 } else { 0.045 };
+                        hr = hr * (1.0 - pip_a) + pr * pip_a;
+                        hg = hg * (1.0 - pip_a) + pg * pip_a;
+                        hb = hb * (1.0 - pip_a) + pb * pip_a;
                     }
-                } else if v_scr >= 0.937 && f <= p_reload {
-                    acc_r = 0.46; acc_g = 0.34; acc_b = 0.14;
                 }
+                let rl_cy = 0.9395 * hf; let rl_hh = 0.0025 * hf;
+                if p_reload > 0.01 && f_abs(py_s - rl_cy) <= rl_hh + 1.5 && px_s >= bar_x0 - 1.5 && px_s <= bar_x0 + bar_w + 1.5 {
+                    let rl_w = f_max(0.5, bar_w * p_reload);
+                    let d_rl = sd_box2d(px_s - (bar_x0 + 0.5 * rl_w), py_s - rl_cy, 0.5 * rl_w, rl_hh);
+                    let ra = 1.0 - f_smoothstep(-0.5, 0.5, d_rl);
+                    if ra > 0.005 {
+                        hr = hr * (1.0 - ra) + 0.46 * ra;
+                        hg = hg * (1.0 - ra) + 0.34 * ra;
+                        hb = hb * (1.0 - ra) + 0.14 * ra;
+                    }
+                }
+                acc_r = acc_r * (1.0 - hud_a) + hr * hud_a;
+                acc_g = acc_g * (1.0 - hud_a) + hg * hud_a;
+                acc_b = acc_b * (1.0 - hud_a) + hb * hud_a;
+                if hud_a > 0.15 { primary_fg = 1; primary_surf = 0; }
             }
-            primary_fg = 1; primary_surf = 0;
         }
 
-        // Crisp razor-thin Q3 Tactical Crosshair + Hit-Confirm + Damage Vignette
-        let cdx = f_abs(u_scr - 0.5) * wf;
-        let cdy = f_abs(v_scr - 0.5) * hf;
-        let on_xh = (cdx < 0.85 && cdy > 3.5 && cdy < 10.5) || (cdy < 0.85 && cdx > 3.5 && cdx < 10.5);
-        let on_xh_out = (cdx < 1.35 && cdy > 3.0 && cdy < 11.0) || (cdy < 1.35 && cdx > 3.0 && cdx < 11.0);
-        let on_hitx = p_hitc > 0.02 && cdx > 4.0 && cdx < 12.0 && f_abs(cdx - cdy) < 1.4;
-        if on_hitx {
-            acc_r = 0.95; acc_g = 0.70; acc_b = 0.28; primary_fg = 1; primary_surf = 0;
-        } else if on_xh {
-            acc_r = 0.82; acc_g = 0.78; acc_b = 0.66; primary_fg = 1; primary_surf = 0;
-        } else if on_xh_out {
-            acc_r *= 0.25; acc_g *= 0.25; acc_b *= 0.25; primary_fg = 1; primary_surf = 0;
+        // 18B. Crisp Razor-Thin 2D SDF Anti-Aliased Q3 Tactical Crosshair + Hit-Confirm X (`primary_fg=1` on `alpha > 0.15`!)
+        let cdx = f_abs(px_s - 0.5 * wf);
+        let cdy = f_abs(py_s - 0.5 * hf);
+        if cdx < 14.0 && cdy < 14.0 {
+            let d_xh = f_min(sd_seg2d(cdx, cdy, 4.0, 0.0, 10.0, 0.0), sd_seg2d(cdx, cdy, 0.0, 4.0, 0.0, 10.0));
+            let xh_out = 1.0 - f_smoothstep(0.70, 1.05, d_xh);
+            let xh_core = 1.0 - f_smoothstep(0.32, 0.68, d_xh);
+            var hit_a: f32 = 0.0;
+            if p_hitc > 0.02 {
+                let d_hit = sd_seg2d(cdx, cdy, 4.5, 4.5, 11.5, 11.5);
+                hit_a = (1.0 - f_smoothstep(0.50, 0.95, d_hit)) * f_clamp(p_hitc * 3.0, 0.0, 1.0);
+            }
+            let ret_a = f_max(xh_out, hit_a);
+            if ret_a > 0.005 {
+                let dark_k = 1.0 - xh_out * 0.92;
+                acc_r = acc_r * dark_k * (1.0 - xh_core) + 0.84 * xh_core;
+                acc_g = acc_g * dark_k * (1.0 - xh_core) + 0.80 * xh_core;
+                acc_b = acc_b * dark_k * (1.0 - xh_core) + 0.68 * xh_core;
+                if hit_a > 0.005 {
+                    acc_r = acc_r * (1.0 - hit_a) + 0.95 * hit_a;
+                    acc_g = acc_g * (1.0 - hit_a) + 0.70 * hit_a;
+                    acc_b = acc_b * (1.0 - hit_a) + 0.28 * hit_a;
+                }
+                if ret_a > 0.15 { primary_fg = 1; primary_surf = 0; }
+            }
         }
         if p_hurt > 0.01 {
             let ex_v = f_abs(u_scr - 0.5) * 2.0; let ey_v = f_abs(v_scr - 0.5) * 2.0;

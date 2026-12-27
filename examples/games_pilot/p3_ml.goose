@@ -2537,4 +2537,5 @@ fn audit_p3_visual_frame(p3_fb: const u32[:], gt_inst: const u16[:], gt_u8: cons
     }
     let _ = gfork_opt::audit_uv_field_reprojection(gt_inst, gt_u8, gt_v8, p3_st.slot_map[..], fg_m,
                                                    slot_h[..], slot_v[..], w, h, seed, fi, th, rep);
+    let _ = gfork_opt::audit_spectral_aliasing(p3_fb, w, h, seed, fi, th, rep);
 }

@@ -133,7 +133,8 @@ fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
     var tot_ms: f64 = 0.0;
     var pq_sum: f64 = 0.0; var uv_sum: f64 = 0.0;
     var jit_sum: f64 = 0.0; var wob_sum: f64 = 0.0; var und_sum: f64 = 0.0;
-    var eb_sum: f64 = 0.0; var span_tot: i64 = 0; var twist_tot: i64 = 0;
+    var eb_sum: f64 = 0.0; var alias_ov_sum: f64 = 0.0;
+    var span_tot: i64 = 0; var twist_tot: i64 = 0;
     var acc = p3_ml::P3EvalAccum {};
 
     for fi in 0..bank.nf {
@@ -152,6 +153,7 @@ fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
         pq_sum += rep.pq; uv_sum += rep.max_uv_rms;
         jit_sum += rep.max_temp_jitter_px; wob_sum += rep.max_ang_wobble_deg;
         und_sum += rep.max_span_undul; eb_sum += rep.fg_edge_bleed_pct;
+        alias_ov_sum += max(0.0, rep.alias_ratio_db - th.max_alias_db);
         for k in 0..rep.n_findings {
             if rep.findings[k].code == gfork_opt::VDEF_SPAN_MERGE { span_tot += 1; }
             if rep.findings[k].code == gfork_opt::VDEF_QUAD_TWIST { twist_tot += 1; }
@@ -166,13 +168,14 @@ fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
     let avg_wob = wob_sum / nf_f;
     let avg_und = und_sum / nf_f;
     let avg_eb  = eb_sum / nf_f;
+    let avg_al  = alias_ov_sum / nf_f;
     let srec = (acc.hit_static as f64) / max(1, acc.gt_static);
     let brec = (acc.hit_bot as f64) / max(1, acc.gt_bot);
     let bleed = (acc.bleed_fg as f64) / max(1, acc.gt_fg);
 
-    // Objective 0: Visual-VOPR Stability + Native Integration Cost (crushes jitter/wobble/undulation/skew/bleed!)
+    // Objective 0: Visual-VOPR Stability + Native Integration Cost (crushes jitter/wobble/undulation/skew/bleed/aliasing!)
     let j_perc = 1.50 * (1.0 - avg_pq) + 1.80 * avg_uv + 0.08 * avg_jit + 0.025 * avg_wob
-                 + 2.50 * avg_und + 0.04 * avg_eb + 150.0 * bleed + 0.25 * (span_tot + twist_tot);
+                 + 2.50 * avg_und + 0.04 * avg_eb + 0.15 * avg_al + 150.0 * bleed + 0.25 * (span_tot + twist_tot);
     // Objective 1: Generous Stability-First Compute Budget (`<= 12 ms` -> ~65+ E2E FPS!)
     let over = max(0.0, (avg_ms - 12.0) / 6.0);
     let j_perf = (avg_ms / 24.0) + 0.60 * over * over;

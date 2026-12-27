@@ -204,6 +204,7 @@ fn verify_live_blackbox_p3() {
     var uv_rms_sum: f64 = 0.0;
     var max_uv_rms: f64 = 0.0;
     var max_eb_pct: f64 = 0.0;
+    var max_alias_db: f64 = -30.0;
     var v_spans_tot: i64 = 0;
     var v_twists_tot: i64 = 0;
     var last_spans: i64 = 0;
@@ -246,6 +247,7 @@ fn verify_live_blackbox_p3() {
             for k in 0..vrep.n_findings { if vrep.findings[k].code == gfork_opt::VDEF_REPROJ_ERR { worst_uv_inst = vrep.findings[k].inst_id; } }
         }
         if vrep.fg_edge_bleed_pct > max_eb_pct { max_eb_pct = vrep.fg_edge_bleed_pct; }
+        if vrep.alias_ratio_db > max_alias_db { max_alias_db = vrep.alias_ratio_db; }
         last_spans = 0;
         for k in 0..vrep.n_findings {
             if vrep.findings[k].code == gfork_opt::VDEF_SPAN_MERGE { v_spans_tot += 1; last_spans += 1; }
@@ -295,13 +297,14 @@ fn verify_live_blackbox_p3() {
           " avg_uv_rms=", avg_uv_rms, " last_uv_rms=", last_vrep.max_uv_rms,
           " max_uv_rms=", max_uv_rms, " (F", worst_uv_fi, " inst=", worst_uv_inst, ")",
           " max_jit_px=", max_jit_px, " max_wob_deg=", max_wob_deg, " max_undul=", max_undul,
-          " max_ebleed=", max_eb_pct, "% replay_ok=", det_ok,
+          " max_ebleed=", max_eb_pct, "% max_alias_db=", max_alias_db, " replay_ok=", det_ok,
           " ad_ext_apca=", last_vrep.ad_ext_apca, " self_test=", v_self, " pkt_bytes=", v_pkt.len);
     if last_vrep.max_uv_rms >= 0.14 { print(v_pkt[..]); }
     assert(s_rec >= 85.0);
     assert(b_rec >= 45.0);
     assert(bleed < 0.05);
     assert(max_eb_pct < 2.5);
+    assert(max_alias_db <= vth.max_alias_db);
     assert(avg_ms < 12.0);
     assert(aud.pass_all);
     assert(v_self && det_ok && v_pkt.len > 32 && v_pkt.len <= 4096);

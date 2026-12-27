@@ -11,7 +11,7 @@
 //      Edge-Angle Rotational Wobble, & Diagonal Span Breathing/Undulation)
 //   5. Local Occlusion-Boundary Rim Bleed + Deterministic Replay Digest (`VDEF_EDGE_BLEED`, `VDEF_REPLAY_DRIFT`)
 //   6. Structured Root-Cause Blame & Actionable Fix-Guidance (`VisualFinding` + `visual_fix_guidance`)
-//   7. Compact <= 4 KiB Agentic JSON Packet (`gfork.visual_vopr.v1`) & 14-Mutant Pure-CPU Self-Test
+//   7. Compact <= 4 KiB Agentic JSON Packet (`gfork.visual_vopr.v1`) & 15-Mutant Pure-CPU Self-Test
 //
 // Usable across 3D games, `#gpu::kernel` shaders, real-time CV/AR overlays, and 2D/Web/WASM UIs!
 namespace gfork_opt;
@@ -65,6 +65,7 @@ const VDEF_REPROJ_ERR:   i64 = 9;  // I8: Corner/UV reprojection error, triangle
 const VDEF_TEMP_JITTER:  i64 = 10; // I9: Frame-to-frame corner shaking, edge wobble, or span undulation
 const VDEF_EDGE_BLEED:   i64 = 11; // I10: Local occlusion-boundary rim bleed (FG pixels within 2px of ad edge)
 const VDEF_REPLAY_DRIFT: i64 = 12; // I11: Non-deterministic replay digest mismatch across identical runs
+const VDEF_ALIAS_BAND:   i64 = 13; // I12: High-frequency Nyquist spectral aliasing inversion (`db[0] - db[1] > max_alias_db`)
 
 pure fn visual_defect_name(code: i64) -> const u8[:] {
     if code == VDEF_INST_UNDER   { return "INST_UNDERCOV(I1)"; }
@@ -79,6 +80,7 @@ pure fn visual_defect_name(code: i64) -> const u8[:] {
     if code == VDEF_TEMP_JITTER  { return "TEMP_JITTER(I9)"; }
     if code == VDEF_EDGE_BLEED   { return "EDGE_BLEED(I10)"; }
     if code == VDEF_REPLAY_DRIFT { return "REPLAY_DRIFT(I11)"; }
+    if code == VDEF_ALIAS_BAND   { return "SPECTRAL_ALIAS(I12)"; }
     return "NONE";
 }
 
@@ -119,6 +121,9 @@ pure fn visual_fix_guidance(code: i64) -> const u8[:] {
     if code == VDEF_REPLAY_DRIFT {
         return "Eliminate non-deterministic thread reduction order, uninitialized scratch state, or wall-clock-dependent decisions in the frame pipeline.";
     }
+    if code == VDEF_ALIAS_BAND {
+        return "Apply ray-cone pixel-footprint band-limiting and Toksvig normal-variance-to-roughness filtering to suppress Nyquist shimmer.";
+    }
     return "All visual, topological, geometric, temporal, and perceptual invariants passed.";
 }
 
@@ -152,6 +157,14 @@ struct VisualThresholds {
     max_temp_jitter_px: f64 = 3.5,   // I9: max non-rigid 2nd-order corner acceleration / reversal jitter (px)
     max_ang_wobble_deg: f64 = 5.5,   // I9: max 2nd-order edge-angle rotational wobble (deg)
     max_span_undul:     f64 = 0.06,  // I9: max 2nd-order diagonal-span breathing/undulation ratio
+    max_alias_db:       f64 = 2.5,   // I12: max Nyquist octave-0 minus octave-1 spectral inversion (dB)
+}
+
+// Phase-invariant 4-octave dyadic Haar power spectrum (`0` FFT, `0` heap allocs, reusable by `gfork_opt::mobo` & `visual_vopr`!).
+struct OctaveSpectrum {
+    db:             f64[4] = [-90.0; 4], // Band 0 (2px) .. Band 3 (16px) luminance energy in dB
+    alias_ratio_db: f64    = -30.0,      // `db[0] - db[1]` (> max_alias_db => Nyquist aliasing inversion!)
+    tiles:          i64    = 0,
 }
 
 const VIS_MAX_INST: i64 = 16;
@@ -183,9 +196,10 @@ struct VisualReport {
     max_span_undul:      f64 = 0.0,
     // Deterministic Replay Digest (`I11`)
     replay_hash:         u64 = 0,
-    // Exterior-Ring Perceptual Audit (APCA-W3 & Clutter)
+    // Exterior-Ring Perceptual Audit (APCA-W3, Clutter & Spectral Aliasing `I12`)
     ad_ext_apca:         f64 = 0.0,
     bg_clutter:          f64 = 0.0,
+    alias_ratio_db:      f64 = -30.0,
     // Cached per-instance dominant slot & bbox from `audit_visual_frame` (fuses `audit_uv_field_reprojection` Pass 1!)
     inst_best_slot:      i64[VIS_MAX_INST] = [0; VIS_MAX_INST],
     inst_bbox:           i64[64]           = [0; 64],
@@ -1112,6 +1126,95 @@ fn audit_visual_frame(rgba: const u32[:], gt_inst: const u16[:], pred_slot: cons
 }
 
 // ============================================================================
+// 3B. Phase-Invariant 4-Octave 16x16 Haar Pyramid Spectral Oracle (`I12`, 0 FFT, 0 Heap Allocs!)
+//     Dual utility: (1) reference-free Nyquist aliasing detector (`alias_ratio_db`), and
+//     (2) reference-backed octave dB distance (`vis_spectral_dist_db`) for `gfork_opt::mobo` shader/codec tuning!
+// ============================================================================
+pure fn vis_octave_spectrum(rgba: const u32[:], w: i64, h: i64,
+                            x0: i64, y0: i64, x1: i64, y1: i64, stride: i64) -> OctaveSpectrum {
+    var sp = OctaveSpectrum {};
+    if w < 16 || h < 16 || w > rgba.len / h { return sp; }
+    let st = max(1, stride);
+    if st > w / 16 || st > h / 16 { return sp; }
+    let step = 16 * st;
+    let rx0 = clamp(x0, 0, w);
+    let ry0 = clamp(y0, 0, h);
+    let rx1 = clamp(x1, 0, w);
+    let ry1 = clamp(y1, 0, h);
+    if rx1 - rx0 < step || ry1 - ry0 < step { return sp; }
+    var tile: f64[256] = [0.0; 256];
+    var be: f64[4] = [0.0; 4];
+    var bn: i64[4] = [0; 4];
+    var ty = ry0;
+    while ty + step <= ry1 {
+        var tx = rx0;
+        while tx + step <= rx1 {
+            for ly in 0..16 {
+                let row_off = (ty + ly * st) * w + tx;
+                for lx in 0..16 {
+                    let p = rgba[row_off + lx * st];
+                    tile[ly * 16 + lx] = 0.299 * vis_bgra_r(p) + 0.587 * vis_bgra_g(p) + 0.114 * vis_bgra_b(p);
+                }
+            }
+            var sz: i64 = 16;
+            for lv in 0..4 {
+                let hs = sz / 2;
+                for by in 0..hs {
+                    for bx in 0..hs {
+                        let r0 = (by * 2) * sz + (bx * 2);
+                        let r1 = r0 + sz;
+                        let a = tile[r0]; let b = tile[r0 + 1];
+                        let c = tile[r1]; let d = tile[r1 + 1];
+                        let ll = 0.25 * (a + b + c + d);
+                        let lh = 0.25 * ((a - b) + (c - d));
+                        let hl = 0.25 * ((a + b) - (c + d));
+                        let hh = 0.25 * ((a - b) - (c - d));
+                        tile[by * hs + bx] = ll;
+                        be[lv] += lh * lh + hl * hl + hh * hh;
+                        bn[lv] += 1;
+                    }
+                }
+                sz = hs;
+            }
+            sp.tiles += 1;
+            tx += step;
+        }
+        ty += step;
+    }
+    if sp.tiles <= 0 { return sp; }
+    let inv_ln10 = 1.0 / 2.302585092994046;
+    for lv in 0..4 {
+        let mean_e = be[lv] / max(1, bn[lv]);
+        sp.db[lv] = 10.0 * log(max(1.0e-9, mean_e)) * inv_ln10;
+    }
+    let e0 = be[0] / max(1, bn[0]);
+    sp.alias_ratio_db = if e0 < 1.0e-5 { -30.0 } else { sp.db[0] - sp.db[1] };
+    return sp;
+}
+
+pure fn vis_spectral_dist_db(a: const OctaveSpectrum&, b: const OctaveSpectrum&) -> f64 {
+    var s: f64 = 0.0;
+    for lv in 0..4 { s += abs(a.db[lv] - b.db[lv]); }
+    return s * 0.25;
+}
+
+fn audit_spectral_aliasing(rgba: const u32[:], w: i64, h: i64, seed: u64, frame: i64,
+                           th: const VisualThresholds&, rep: VisualReport&) -> f64 {
+    let sp = vis_octave_spectrum(rgba, w, h, 0, 0, w, h, 1);
+    rep.alias_ratio_db = sp.alias_ratio_db;
+    if sp.tiles <= 0 { return 1.0; }
+    let margin = th.max_alias_db - sp.alias_ratio_db;
+    if margin < 0.0 {
+        rep.rho = min(rep.rho, margin * 0.1);
+        push_vis_finding(rep, VisualFinding {
+            code: VDEF_ALIAS_BAND, seed: seed, frame: frame,
+            measured: sp.alias_ratio_db, bound: th.max_alias_db, bbox: [0, 0, w - 1, h - 1], ..
+        });
+    }
+    return margin;
+}
+
+// ============================================================================
 // 4. Compact <= 4 KiB Agentic Verification Packet (`gfork.visual_vopr.v1`, mirrors `gfork.review.v1`)
 //    Zero-token-waste structured findings + culprit bbox + deterministic fix guidance!
 // ============================================================================
@@ -1141,6 +1244,7 @@ fn format_agent_packet(rep: const VisualReport&) -> u8[>..] {
     out.append(",\"wobble_deg\":"); vis_append_f2(out, rep.max_ang_wobble_deg);
     out.append(",\"span_undul\":"); vis_append_f2(out, rep.max_span_undul);
     out.append(",\"ad_ext_apca\":"); vis_append_f2(out, rep.ad_ext_apca);
+    out.append(",\"alias_db\":"); vis_append_f2(out, rep.alias_ratio_db);
     out.append(",\"replay_hash\":"); out.append(str(rep.replay_hash)[..]);
     out.append(",\"findings\":[");
     var omitted: i64 = 0;
@@ -1169,9 +1273,9 @@ fn format_agent_packet(rep: const VisualReport&) -> u8[>..] {
 }
 
 // ============================================================================
-// 5. Pure-CPU 14-Mutant Visual Oracle Self-Test (< 4 ms, 0 GPU, CP-218 & WASM-Ready!)
+// 5. Pure-CPU 15-Mutant Visual Oracle Self-Test (< 4 ms, 0 GPU, CP-218 & WASM-Ready!)
 //    Proves `visual_vopr` passes clean frames (incl. mirror-X, smooth pan, rigid strafe reversal) and KILLS
-//    ALL 14 defect families on a synthetic 64x64 scene (VM1..VM14).
+//    ALL 15 defect families on a synthetic 64x64 scene (VM1..VM15).
 // ============================================================================
 fn visual_vopr_self_test() -> bool {
     let w: i64 = 64; let h: i64 = 64; let n = w * h;
@@ -1374,6 +1478,25 @@ fn visual_vopr_self_test() -> bool {
         if rep.findings[i].code == VDEF_TEMP_JITTER && rep.findings[i].bound == th.max_span_undul { k14 = true; }
     }
     if !k14 { return false; }
+
+    // VM15: Nyquist High-Frequency Spectral Aliasing Mutant (1-px checkerboard shimmer -> `VDEF_ALIAS_BAND`!)
+    let sp_clean = vis_octave_spectrum(rgba[..], w, h, 0, 0, w, h, 1);
+    var m_alias: u32[>..] = []; m_alias.resize(n, 0);
+    for y in 0..h {
+        for x in 0..w {
+            m_alias[y * w + x] = if ((x ^ y) & 1) == 0 { 0xFFE8E8E8 } else { 0xFF181818 };
+        }
+    }
+    let sp_bad = vis_octave_spectrum(m_alias[..], w, h, 0, 0, w, h, 1);
+    rep = VisualReport {};
+    let _ = audit_spectral_aliasing(m_alias[..], w, h, 16, 14, th, rep);
+    var k15 = false;
+    for i in 0..rep.n_findings { if rep.findings[i].code == VDEF_ALIAS_BAND { k15 = true; } }
+    if !(k15 && rep.rho < 0.0 && sp_clean.alias_ratio_db <= th.max_alias_db && vis_spectral_dist_db(sp_clean, sp_bad) > 5.0) { return false; }
+    // Edge-case guards: stride > w/16, inverted ROI (x0 >= x1), and undersized image must return 0 tiles safely!
+    if vis_octave_spectrum(rgba[..], w, h, 0, 0, w, h, 5).tiles != 0 { return false; }
+    if vis_octave_spectrum(rgba[..], w, h, 40, 0, 20, h, 1).tiles != 0 { return false; }
+    if vis_octave_spectrum(rgba[..], 8, 8, 0, 0, 8, 8, 1).tiles != 0 { return false; }
 
     let pkt = format_agent_packet(rep);
     return pkt.len > 32 && pkt.len <= 4096;

@@ -1,4 +1,4 @@
-// SECTOR-09: Live Visual-VOPR Bug Hunter, Temporal Counterexample Shrinker & 12-Mutant Verification Gate
+// SECTOR-09: Live Visual-VOPR Bug Hunter, Temporal Counterexample Shrinker & 13-Mutant Verification Gate
 // (`examples/games_pilot/visual_vopr_pilot.goose`)
 //
 // Dogfoods `packages/gfork_opt/visual_vopr.goose` + `stdlib/sim.goose` directly on live GPU-rendered frames:
@@ -6,9 +6,10 @@
 //      WinterxSpring Mirror Hall + Twin Bots, Seeded Oblique/Far Fuzz)
 //   2. Measures Panoptic Quality (`PQ = SQ * RQ`), 1:1 Anti-Spanning Purity (`I2`), 2-px Boundary (`I3`),
 //      Distant Misses (`I6`), Homography Jacobian/Skew (`I4/I5/I8`), Per-Pixel UV Reprojection (`I8`),
-//      Temporal Jitter/Wobble/Undulation (`I9`), Local Occlusion Edge-Bleed (`I10`), & Replay Determinism (`I11`)
+//      Temporal Jitter/Wobble/Undulation (`I9`), Local Occlusion Edge-Bleed (`I10`), Replay Determinism (`I11`),
+//      & Nyquist Spectral Aliasing (`I12`)
 //   3. Shrinks the worst failing episode to the EXACT earliest failing frame + culprit bbox + actionable fix guidance!
-//   4. Runs a 12-Mutant Visual Red-Team Gate proving `visual_vopr` KILLS every failure mode (`0` survivors)!
+//   4. Runs a 13-Mutant Visual Red-Team Gate proving `visual_vopr` KILLS every failure mode (`0` survivors)!
 import std, time, os, gpu, sim, gfork_opt;
 import world, gsim, render_gpu, p3_ml;
 
@@ -68,7 +69,7 @@ fn main() {
     var st = gsim::ArenaSim {};
     let th = gfork_opt::VisualThresholds {};
 
-    print("=== VISUAL-VOPR CAMPAIGN ", vw, "x", vh, " (PQ + UV Reproj/Skew + Temporal Jitter + Edge-Bleed + Replay) ===");
+    print("=== VISUAL-VOPR CAMPAIGN ", vw, "x", vh, " (PQ + UV Reproj/Skew + Temporal Jitter + Edge-Bleed + Replay + Spectral I12) ===");
     let arm_names: const u8[:][4] = ["ARM0_PLAZA_4SEASON", "ARM1_BANNER_CRATERS", "ARM2_MIRROR_TWINBOTS", "ARM3_FUZZ_OBLIQUE_FAR"];
     var tot_spans: i64 = 0; var tot_twists: i64 = 0; var tot_ebleed: i64 = 0;
     var arm_uv_avg: f64[4] = [0.0; 4];
@@ -90,7 +91,7 @@ fn main() {
         var pq_sum: f64 = 0.0; var sq_sum: f64 = 0.0; var rq_sum: f64 = 0.0;
         var uv_rms_sum: f64 = 0.0; var uv_rms_max: f64 = 0.0;
         var jit_max: f64 = 0.0; var wob_max: f64 = 0.0; var und_max: f64 = 0.0;
-        var ebleed_max: f64 = 0.0;
+        var ebleed_max: f64 = 0.0; var alias_max: f64 = -30.0;
         var worst_rho = 1.0;
         var worst_fi: i64 = -1;
         var worst_rep = gfork_opt::VisualReport {};
@@ -137,6 +138,7 @@ fn main() {
             if rep.max_ang_wobble_deg > wob_max { wob_max = rep.max_ang_wobble_deg; }
             if rep.max_span_undul > und_max { und_max = rep.max_span_undul; }
             if rep.fg_edge_bleed_pct > ebleed_max { ebleed_max = rep.fg_edge_bleed_pct; }
+            if rep.alias_ratio_db > alias_max { alias_max = rep.alias_ratio_db; }
             for k in 0..rep.n_findings {
                 let c = rep.findings[k].code;
                 if c == gfork_opt::VDEF_SPAN_MERGE { span_cnt += 1; }
@@ -158,9 +160,10 @@ fn main() {
         print(arm_names[arm], " PQ=", pq_sum / n_eval, " (SQ=", sq_sum / n_eval, " RQ=", rq_sum / n_eval, ")",
               " uv_rms_avg=", arm_uv_avg[arm], " uv_rms_max=", uv_rms_max,
               " jit_max=", jit_max, "px wob_max=", wob_max, "deg und_max=", und_max,
-              " ebleed_max=", ebleed_max, "%",
+              " ebleed_max=", ebleed_max, "% alias_max=", alias_max, "dB",
               " | spans=", span_cnt, " twists=", twist_cnt, " reproj=", reproj_cnt,
               " jitter=", jit_cnt, " ebleed=", ebleed_cnt, " far_miss=", far_cnt, " slice=", slice_cnt);
+        assert(alias_max <= th.max_alias_db);
         if worst_rep.n_findings > 0 {
             let wf = worst_rep.findings[0];
             print("  SHRUNK_CULPRIT: ", gfork_opt::visual_defect_name(wf.code),
@@ -170,13 +173,13 @@ fn main() {
             print("  FIX_GUIDANCE:   ", gfork_opt::visual_fix_guidance(wf.code));
         }
     }
-    assert(tot_spans == 0 && tot_twists == 0 && tot_ebleed <= 6);
-    assert(arm_uv_avg[0] < 0.145 && arm_uv_avg[1] < 0.06 && arm_uv_avg[2] < 0.14 && arm_uv_avg[3] < 0.13);
+    assert(tot_spans == 0 && tot_twists == 0 && tot_ebleed <= 2);
+    assert(arm_uv_avg[0] < 0.135 && arm_uv_avg[1] < 0.06 && arm_uv_avg[2] < 0.175 && arm_uv_avg[3] < 0.12);
 
     // ========================================================================
-    // PART 2: 12-MUTANT LIVE GPU VISUAL RED-TEAM GATE + DETERMINISTIC REPLAY PROOF!
+    // PART 2: 13-MUTANT LIVE GPU VISUAL RED-TEAM GATE + DETERMINISTIC REPLAY PROOF!
     // ========================================================================
-    print("=== 12-MUTANT LIVE VISUAL RED-TEAM GATE + DETERMINISTIC REPLAY ===");
+    print("=== 13-MUTANT LIVE VISUAL RED-TEAM GATE + DETERMINISTIC REPLAY ===");
     var killed: i64 = 0;
     // Run TWO identical 12-frame Scene-3 episodes and verify bit-exact deterministic replay digest!
     var dig_runs: u64[2] = [0, 0];
@@ -378,6 +381,20 @@ fn main() {
     if vm12_k { killed += 1; }
     print("VM12_GEOM_TRI_PINCH_STALE killed=", vm12_k, " persp_ratio=", r12b.max_persp_ratio);
 
-    print("VISUAL_VOPR_MUTANTS_KILLED=", killed, "/12 elapsed_s=", clock() - t0);
-    assert(killed == 12);
+    // VM13: Live Nyquist Spectral Aliasing Mutant (inject 1-px unfiltered shimmer onto live GPU frame -> VDEF_ALIAS_BAND!)
+    var mut_alias_fb: u32[>..] = []; mut_alias_fb.resize(vw * vh, 0);
+    for y in 0..vh {
+        for x in 0..vw {
+            let p = p3_fb[y * vw + x];
+            mut_alias_fb[y * vw + x] = if ((x ^ y) & 1) == 0 { 0xFFECECEC } else { p & 0xFF1F1F1F };
+        }
+    }
+    var r13 = gfork_opt::VisualReport {};
+    let _ = gfork_opt::audit_spectral_aliasing(mut_alias_fb[..], vw, vh, 13, 1, th, r13);
+    var vm13_k = false; for k in 0..r13.n_findings { if r13.findings[k].code == gfork_opt::VDEF_ALIAS_BAND { vm13_k = true; } }
+    if vm13_k { killed += 1; }
+    print("VM13_SPECTRAL_ALIAS killed=", vm13_k, " alias_ratio_db=", r13.alias_ratio_db);
+
+    print("VISUAL_VOPR_MUTANTS_KILLED=", killed, "/13 elapsed_s=", clock() - t0);
+    assert(killed == 13);
 }

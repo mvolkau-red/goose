@@ -24,18 +24,18 @@
 
 ## Live Gfork Flagship Demo: `SECTOR-09` 3D Q3 Arena + Strictly Black-Box P3 Livestream Ad Translator
 
-A full playable **Quake 3 Arena-style 3D game** (**4-Season Atomic Heart "The Cube" Atrium**: Freezing Snowy Winter × Hot Steamy Summer × Moisty Gloomy Autumn × Fresh Sparkling Sunny Spring, `64×32×64` destructible voxel brickmap + **live 3D parallax blasted rebar banner destruction** + analytic SDF rotating Atomic Cube & chrome rings + 1-bounce mirrors + live Security Drone CCTV Jumbotron + smoked-glass HUD + 5-part brushed-steel rocket launcher + Valve TF2 Fresnel bot rims + critically damped strafe-roll/weapon-sway + 4 articulated AI rocket bots) written from scratch in pure Gfork (`#gpu::kernel` `gpu_bundle` with **1-cycle hardware GPU SFU** running at **`3.3–4.8 ms` kernel / `153–197 FPS` E2E @ 540p, `93 FPS` @ 720p** on Vulkan, plus CUDA & Intel UHD 630 iGPU UMA parity), feeding a **strictly black-box EmbyAd-class P3 ML video-stream engine** (`0` game imports, `0 MiB` dGPU VRAM) featuring **Convex-Hull Visvalingam-Whyatt 4-corner perspective quad fitting**, **gradient-barrier twin-bot separation**, **Koschmieder fog- & warm-sconce-invariant discovery**, **mirror-reflected ad replacement**, **external `dm-style` OKLab/APCA blending (`ad_blend.cfg`)**, and pure-Goose **MF-MOBO** (`gfork_opt`, **`+501.7%` 2D HV**) — achieving **`93.7–95.15%` static recall**, **`87.4%` moving/mirror bot-back recall**, **`0.39–0.70 px` UV drift**, **`LAG 0F` lockstep**, and **`0.0%–0.008%` FG bleed** (`--verdict=full PASS`, `0` unslop). See [examples/games_pilot/README.md](examples/games_pilot/README.md) and [docs/games_pilot/RESEARCH_AND_PLAN.md](docs/games_pilot/RESEARCH_AND_PLAN.md).
+A full playable **Quake III Arena–class 3D game** (smooth floating-point analytic PBR cathedral courtyard + fluted columns w/ live 3D CSG blast craters + **2D SDF anti-aliased HUD & reticle** + **soft SDF centerpiece penumbra** + **IQ `smin` volumetric smoke & rising 3-lobe fireballs** + **ray-cone `px` Nyquist FBM & Toksvig GGX roughness** + 1-bounce chrome mirrors + live CCTV Jumbotron + **muzzle-aligned 3D ray-traced 4-round rotary rocket launcher** + **deterministic `.s09rec` match recorder & interactive replay player** + Futamura compile-time zero-trap menu) written from scratch in pure Gfork (`#gpu::kernel` `gpu_bundle` compiling to Vulkan SPIR-V 1.3 + CUDA PTX 6.0 with Z3 abort-free proofs and `0` diff to `src/`/`stdlib/`), feeding a **strictly black-box EmbyAd-class P3 ML video-stream engine** (`0` game imports, `0 MiB` dGPU VRAM) with **4-supporting-line projective quad fitting**, **direct 1-px edge-normal MAP bezel tracking**, **3-level Jacobian mipmaps**, and a **98/2 `Visual-VOPR` oracle (`I1..I12` incl. Nyquist spectral aliasing `vis_octave_spectrum`, `13/13` live GPU mutants + `15/15` pure-CPU self-test)** — achieving **`97.63%` static recall**, **`99.23%` bot-back recall**, **`0.00011%` FG bleed**, **`1.10°` wobble**, **`1.39 px` max jitter**, **`-2.43 dB` Nyquist margin**, and **`LAG 0F` lockstep** (`0` `--unslop` findings across all 5 targets, `7,851` TLA+ states in `42 ms`). See [examples/games_pilot/README.md](examples/games_pilot/README.md) and [docs/games_pilot/RESEARCH_AND_PLAN.md](docs/games_pilot/RESEARCH_AND_PLAN.md).
 
-**Scenery 1 — Moody Plaza, Smoked-Glass HUD, Brushed-Steel Launcher, Live CCTV & Leaping Bot Occlusion:**
-![SECTOR-09 Scene 1 Stacked Demo — Moody Plaza + HUD + Weapon + CCTV + Leaping Bot](docs/assets/games_pilot_scene1_plaza_hud.webp)
+**Scenery 1 — Quake III Arena Cathedral Plaza, 2D SDF HUD, 3D Rotary Launcher, Soft SDF Penumbra, CCTV & Column Occlusion:**
+![SECTOR-09 Scene 1 Stacked Demo — Cathedral Plaza + 3D Rocket Launcher + CCTV](docs/assets/games_pilot_scene1_plaza_hud.webp)
 
-**Scenery 2 — Destructible Voxel Pillar Breach & Live Rocket Banner Destruction (3D Rebar Holes Excluded with 0% Bleed!):**
-![SECTOR-09 Scene 2 Stacked Demo — Pillar Breach + Live Banner Destruction](docs/assets/games_pilot_scene2_banner_destruction.webp)
+**Scenery 2 — 3D CSG Column Blast Craters, `smin` Fireballs & Live Rocket Banner Destruction (`0.0%` Edge Bleed!):**
+![SECTOR-09 Scene 2 Stacked Demo — 3D CSG Column Craters + Live Banner Destruction](docs/assets/games_pilot_scene2_banner_destruction.webp)
 
-**Scenery 3 — Winter×Spring Mirror Hall & Close-Range Twin-Bot Combat (`87.4%` Bot-Back Recall, Zero Spanning, Mirror Ads Replaced!):**
-![SECTOR-09 Scene 3 Stacked Demo — Mirror Hall + Close Bot-Back Combat](docs/assets/games_pilot_scene3_mirrors_bot_backs.webp)
+**Scenery 3 — Mirror Hall & Close-Range Armored Gladiator Bot-Back Combat (`tot_ebleed=0`, Mirror Ads Replaced!):**
+![SECTOR-09 Scene 3 Stacked Demo — Mirror Hall + Bot-Back Combat](docs/assets/games_pilot_scene3_mirrors_bot_backs.webp)
 
-**Desync & Trail Proof — Gfork Inline `LAG 0F` (`0.0014%` Bleed) vs Simulated 2-Frame Async Overlay `LAG 2F` (`806×` Worse Bleed!):**
+**Desync & Trail Proof — Gfork Inline `LAG 0F` vs Simulated 2-Frame Async Overlay `LAG 2F`:**
 ![SECTOR-09 LAG 0F vs LAG 2F Comparison](docs/assets/games_pilot_lag0_vs_lag2.png)
 
 A memory-safe systems language with no heap allocator, garbage collector, or
