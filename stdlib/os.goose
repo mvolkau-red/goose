@@ -51,6 +51,15 @@ extern fn dir_openat(parent_fd: i64, name: const u8[:]) -> i64 = "gs_os_dir_open
 extern fn dir_close(fd: i64) = "gs_os_dir_close";
 extern fn read_dir_fast_fd(fd: i64, out: u8[>..]&) -> bool = "gs_os_read_dir_fast_fd";
 extern fn read_file_at(parent_fd: i64, name: const u8[:], out: u8[>..]&) -> bool = "gs_os_read_file_at";
+// TOCTOU-free jailed file I/O (`openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` / `O_NOFOLLOW` / `NtCreateFile`).
+extern fn cap_read_file_raw(root: const u8[:], rel: const u8[:], out: u8[>..]&) -> bool = "gs_os_cap_read_file";
+extern fn cap_write_file_raw(root: const u8[:], rel: const u8[:], data: const u8[:]) -> bool = "gs_os_cap_write_file";
+extern fn cap_mmap_shared_raw(root: const u8[:], rel: const u8[:]) -> u64 = "gs_os_cap_mmap_shared";
+trusted fn cap_mmap_shared(root: const u8[:], rel: const u8[:]) -> linear SharedPage<u8>, bool {
+    let h = cap_mmap_shared_raw(root, rel);
+    if h == 0 { return SharedPage<u8> { handle: 0, ptr: 0, count: 0 }, false; }
+    return SharedPage<u8> { handle: h, ptr: shared_page_ptr_raw(h), count: shared_page_len_raw(h) }, true;
+}
 extern fn read_dir_du_fd(fd: i64, dirs_out: u8[>..]&, bytes_out: i64&, disk_out: i64&,
                          files_out: i64&, hardlinks_out: u8[>..]&) -> bool = "gs_os_read_dir_du_fd";
 extern fn temp_dir(out: u8[>..]&) -> bool = "gs_os_temp_dir";

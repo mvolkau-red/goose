@@ -498,20 +498,14 @@ root struct JwkWire {
 }
 
 pure fn rsa_params_safe(nb: const u8[:], eb: const u8[:]) -> bool {
-    // Strip leading zero bytes; RFC 7518 §3.3 requires >= 2048-bit odd RSA modulus (MSB set at 256 B) & odd e >= 3!
-    var ns: i64 = 0;
-    while ns < nb.len && nb[ns] == 0 { ns += 1; }
-    let n_eff = nb.len - ns;
-    if n_eff < 256 || n_eff > 512 { return false; }
-    if n_eff == 256 && (nb[ns] & 0x80) == 0 { return false; }
+    // RFC 7518 §§6.3.1.1-6.3.1.2: minimal Base64urlUInt encoding (NO leading 0x00 bytes -> canonical RFC 7638 jkt!),
+    // >= 2048-bit odd RSA modulus (MSB set at 256 B) and odd exponent e >= 3!
+    if nb.len < 256 || nb.len > 512 || nb[0] == 0 { return false; }
+    if nb.len == 256 && (nb[0] & 0x80) == 0 { return false; }
     if (nb[nb.len - 1] & 1) == 0 { return false; }
-    var es: i64 = 0;
-    while es < eb.len && eb[es] == 0 { es += 1; }
-    let e_eff = eb.len - es;
-    if e_eff <= 0 || e_eff > 8 { return false; }
-    // Exponent must be odd and >= 3.
+    if eb.len <= 0 || eb.len > 8 || eb[0] == 0 { return false; }
     if (eb[eb.len - 1] & 1) == 0 { return false; }
-    if e_eff == 1 && eb[es] < 3 { return false; }
+    if eb.len == 1 && eb[0] < 3 { return false; }
     return true;
 }
 
@@ -647,6 +641,8 @@ root struct OidcClaims {
     jti:                   u8[>..]       = [],
     acr:                   u8[>..]       = [],
     org_id:                u8[>..]       = [],
+    cnf_jkt:               u8[>..]       = [],
+    cnf_x5t_s256:          u8[>..]       = [],
     exp:                   time::WallSec = time::WallSec { sec: 0 },
     nbf:                   time::WallSec = time::WallSec { sec: 0 },
     iat:                   time::WallSec = time::WallSec { sec: 0 },
@@ -694,6 +690,8 @@ fn claims_clear(out: OidcClaims&) {
     out.jti.clear();
     out.acr.clear();
     out.org_id.clear();
+    out.cnf_jkt.clear();
+    out.cnf_x5t_s256.clear();
     out.exp = time::WallSec { sec: 0 };
     out.nbf = time::WallSec { sec: 0 };
     out.iat = time::WallSec { sec: 0 };
@@ -894,6 +892,24 @@ fn parse_claims_json(raw: const u8[:], expected_aud: const u8[:], adapter: IdpAd
                     }
                 }
             },
+            "cnf" => {
+                if mark_seen_bit(seen, 1 << 18, r) {
+                    if json::peek(r) == '{' {
+                        var cseen: u32 = 0;
+                        json::each_member_decoded(r) { ck =>
+                            if ck == "jkt" {
+                                if mark_seen_bit(cseen, 1 << 0, r) { json_set_str(r, scratch, out.cnf_jkt); }
+                            } else if ck == "x5t#S256" {
+                                if mark_seen_bit(cseen, 1 << 1, r) { json_set_str(r, scratch, out.cnf_x5t_s256); }
+                            } else {
+                                json::skip(r);
+                            }
+                        };
+                    } else {
+                        json::fail(r, "cnf must be JSON object");
+                    }
+                }
+            },
             _ => { json::skip(r); },
         };
     };
@@ -1030,11 +1046,14 @@ fn verify_jwt(jwt: const u8[:], snap: const JwksSnapshot&, expected_issuer: cons
     if ok && out_claims.has_iat && out_claims.iat.sec > now_wall.sec &&
        (out_claims.iat.sec - now_wall.sec) > skew { ok = false; }
 
-    // RFC 8966 §2.8 + RFC 7515 §4.1.9 + RFC 9068 Logout / Access / ID Token `typ` separation!
+    // RFC 8966 §2.8 + RFC 7515 §4.1.9 + RFC 9068 + RFC 9449 Logout / Access / ID / DPoP `typ` separation!
     let is_logout_typ = eq_ignore_ascii_case(typ_s[..], "logout+jwt") ||
                         eq_ignore_ascii_case(typ_s[..], "application/logout+jwt");
     let is_at_typ = eq_ignore_ascii_case(typ_s[..], "at+jwt") ||
                     eq_ignore_ascii_case(typ_s[..], "application/at+jwt");
+    let is_dpop_typ = eq_ignore_ascii_case(typ_s[..], "dpop+jwt") ||
+                      eq_ignore_ascii_case(typ_s[..], "application/dpop+jwt");
+    if ok && is_dpop_typ { ok = false; }
     if ok && is_logout_token {
         if !out_claims.is_backchannel_logout || out_claims.has_nonce ||
            out_claims.jti.len == 0 || (out_claims.sid.len == 0 && out_claims.sub.len == 0) {
@@ -1056,6 +1075,284 @@ fn verify_jwt(jwt: const u8[:], snap: const JwksSnapshot&, expected_issuer: cons
         }
     }
     if !ok {
+        claims_clear(out_claims);
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// 4B. FAPI 2.0 Sender-Constrained Tokens: RFC 9449 DPoP & RFC 8705 mTLS `cnf`
+// ============================================================================
+
+// Internal helper assuming `k` already passed `jwk_entry_from_wire` (avoids double decode/SPKI build).
+fn jwk_thumbprint_validated(k: const JwkWire&, out_b64url: u8[>..]&) -> bool {
+    out_b64url.clear();
+    var canon: u8[>..] = [];
+    if k.kty[..] == "EC" {
+        format(canon, "{\"crv\":\"", k.crv[..], "\",\"kty\":\"EC\",\"x\":\"", k.x[..], "\",\"y\":\"", k.y[..], "\"}");
+    } else if k.kty[..] == "OKP" {
+        format(canon, "{\"crv\":\"", k.crv[..], "\",\"kty\":\"OKP\",\"x\":\"", k.x[..], "\"}");
+    } else if k.kty[..] == "RSA" {
+        format(canon, "{\"e\":\"", k.e[..], "\",\"kty\":\"RSA\",\"n\":\"", k.n[..], "\"}");
+    } else {
+        return false;
+    }
+    let d = crypto::sha256(canon[..]);
+    base64::encode_url(out_b64url, d[..]);
+    return out_b64url.len == 43;
+}
+
+// RFC 7638 canonical JWK SHA-256 thumbprint (`jkt`, 43-char base64url).
+// Rejects symmetric (`oct`), weak/non-minimal RSA (<2048-bit or leading 0x00), unsupported curves, or bad base64url!
+fn jwk_thumbprint_s256(k: const JwkWire&, out_b64url: u8[>..]&) -> bool {
+    out_b64url.clear();
+    var kw = JwkWire {};
+    kw.kty.append(k.kty[..]);
+    kw.kid.append("dpop");
+    kw.use.append(k.use[..]);
+    kw.alg.append(k.alg[..]);
+    kw.crv.append(k.crv[..]);
+    kw.n.append(k.n[..]);
+    kw.e.append(k.e[..]);
+    kw.x.append(k.x[..]);
+    kw.y.append(k.y[..]);
+    var ent = JwksKeyEntry {};
+    if !jwk_entry_from_wire(kw, ent) { return false; }
+    return jwk_thumbprint_validated(k, out_b64url);
+}
+
+// RFC 8705 §3.1: Computes base64url(SHA-256(peer DER cert)) (`x5t#S256`) from `tls_crypto::conn_peer_cert_sha256`.
+fn cert_thumbprint_x5t_s256(peer_cert_sha256: const u8[:], out_b64url: u8[>..]&) -> bool {
+    out_b64url.clear();
+    if peer_cert_sha256.len != 32 { return false; }
+    base64::encode_url(out_b64url, peer_cert_sha256);
+    return out_b64url.len == 43;
+}
+
+// RFC 8705 §3: Verifies mTLS certificate-bound access token (`claims.cnf["x5t#S256"] == base64url(peer_sha256)`).
+fn verify_mtls_cnf(claims: const OidcClaims&, peer_cert_sha256: const u8[:]) -> bool {
+    if claims.cnf_x5t_s256.len != 43 || peer_cert_sha256.len != 32 { return false; }
+    var expected: u8[>..] = [];
+    if !cert_thumbprint_x5t_s256(peer_cert_sha256, expected) { return false; }
+    return crypto::ct_eq(claims.cnf_x5t_s256[..], expected[..]);
+}
+
+// 2-generation bounded `RollingSet` preventing RFC 9449 DPoP `jti` proof replay (fails closed on saturation!).
+struct DpopReplayCache {
+    window_ms:      i64                       = 300000,
+    init_window_ms: i64                       = 0,
+    seen:           ilp::RollingSetFixed<256> = ilp::RollingSetFixed<256> { .. },
+}
+
+fn dpop_replay_new(window_ms: i64 = 300000) -> DpopReplayCache {
+    let w = if window_ms < 1000 { 1000 } else { window_ms };
+    return DpopReplayCache { window_ms: w, init_window_ms: 0, .. };
+}
+
+fn parse_dpop_public_jwk(raw_obj: const u8[:], out_kw: JwkWire&) -> bool {
+    var r = json::reader(raw_obj);
+    var scratch: u8[>..] = [];
+    var seen: u32 = 0;
+    var has_priv = false;
+    json::each_member_decoded(r) { key =>
+        match key {
+            "kty" => { if mark_seen_bit(seen, 1 << 0, r) { json_set_str(r, scratch, out_kw.kty); } },
+            "crv" => { if mark_seen_bit(seen, 1 << 1, r) { json_set_str(r, scratch, out_kw.crv); } },
+            "alg" => { if mark_seen_bit(seen, 1 << 2, r) { json_set_str(r, scratch, out_kw.alg); } },
+            "use" => { if mark_seen_bit(seen, 1 << 3, r) { json_set_str(r, scratch, out_kw.use); } },
+            "n"   => { if mark_seen_bit(seen, 1 << 4, r) { json_set_str(r, scratch, out_kw.n); } },
+            "e"   => { if mark_seen_bit(seen, 1 << 5, r) { json_set_str(r, scratch, out_kw.e); } },
+            "x"   => { if mark_seen_bit(seen, 1 << 6, r) { json_set_str(r, scratch, out_kw.x); } },
+            "y"   => { if mark_seen_bit(seen, 1 << 7, r) { json_set_str(r, scratch, out_kw.y); } },
+            // RFC 9449 §4.2: embedded `jwk` MUST NOT contain private key material!
+            "d" | "p" | "q" | "dp" | "dq" | "qi" | "oth" | "k" => {
+                has_priv = true;
+                json::skip(r);
+            },
+            _ => { json::skip(r); },
+        };
+    };
+    return json::finish(r) && !has_priv && out_kw.kty.len > 0;
+}
+
+// RFC 9449 §4.3: Verifies a DPoP proof JWT (`typ: dpop+jwt`, asymmetric `alg` in `allowed_algs`,
+// embedded public `jwk`, JWS sig, `htm`, canonicalized `htu` via `url::normalize_http` rejecting
+// query/fragment in the proof claim, overflow-free `iat` freshness, optional `ath`, optional `nonce`,
+// pre-replay `expected_jkt` check, and fail-closed `jti` replay protection!).
+fn verify_dpop_proof(proof_jwt: const u8[:], expected_htm: const u8[:], expected_htu: const u8[:],
+                     access_token: const u8[:], allowed_algs: u8,
+                     now_wall: time::WallSec, now_mono: time::MonoNs, max_age_sec: i64,
+                     replay: DpopReplayCache&, out_jkt: u8[>..]&,
+                     expected_nonce: const u8[:] = "",
+                     expected_jkt: const u8[:] = "",
+                     clock_skew_sec: i64 = DEFAULT_SKEW_SEC) -> bool {
+    out_jkt.clear();
+    if proof_jwt.len < 16 || proof_jwt.len > MAX_JWT_BYTES ||
+       expected_htm.len == 0 || expected_htu.len == 0 || now_wall.sec < 0 {
+        return false;
+    }
+    var norm_exp_htu: u8[>..] = [];
+    if !url::normalize_http(expected_htu, norm_exp_htu, false) { return false; }
+
+    let d1 = find_byte(proof_jwt, '.');
+    if d1 <= 0 || d1 + 2 >= proof_jwt.len { return false; }
+    let rest = proof_jwt[d1 + 1..];
+    let d2_rel = find_byte(rest, '.');
+    if d2_rel <= 0 || d2_rel + 1 >= rest.len { return false; }
+    let d2 = d1 + 1 + d2_rel;
+    if find_byte(proof_jwt[d2 + 1..], '.') >= 0 { return false; }
+
+    var hdr_raw: u8[>..] = [];
+    if !base64::decode_url(hdr_raw, proof_jwt[..d1]) || hdr_raw.len == 0 || hdr_raw.len > 4096 { return false; }
+
+    var hp = json::reader(hdr_raw[..]);
+    var alg_s: u8[>..] = [];
+    var typ_s: u8[>..] = [];
+    var jwk_obj: u8[>..] = [];
+    var has_crit = false;
+    var hscratch: u8[>..] = [];
+    var hseen: u32 = 0;
+    json::each_member_decoded(hp) { hkey =>
+        if hkey == "alg" {
+            if mark_seen_bit(hseen, 1 << 0, hp) { json_set_str(hp, hscratch, alg_s); }
+        } else if hkey == "typ" {
+            if mark_seen_bit(hseen, 1 << 1, hp) { json_set_str(hp, hscratch, typ_s); }
+        } else if hkey == "jwk" {
+            if mark_seen_bit(hseen, 1 << 2, hp) {
+                if json::peek(hp) != '{' {
+                    json::fail(hp, "jwk must be object");
+                } else {
+                    let s0 = hp.pos;
+                    json::skip(hp);
+                    if hp.error.len == 0 { jwk_obj.append(hdr_raw[s0..hp.pos]); }
+                }
+            }
+        } else if hkey == "crit" {
+            has_crit = true;
+            json::skip(hp);
+        } else {
+            json::skip(hp);
+        }
+    };
+    if !json::finish(hp) || has_crit || jwk_obj.len == 0 { return false; }
+    if !eq_ignore_ascii_case(typ_s[..], "dpop+jwt") && !eq_ignore_ascii_case(typ_s[..], "application/dpop+jwt") {
+        return false;
+    }
+    let alg_kind, alg_ok = parse_jws_alg(alg_s[..]);
+    if !alg_ok || (alg_bit(alg_kind) & allowed_algs) == 0 { return false; }
+
+    var kw = JwkWire {};
+    if !parse_dpop_public_jwk(jwk_obj[..], kw) { return false; }
+    kw.kid.clear(); kw.kid.append("dpop");
+    var kent = JwksKeyEntry {};
+    if !jwk_entry_from_wire(kw, kent) || !key_matches_alg(kent, alg_kind) { return false; }
+    var jkt: u8[>..] = [];
+    if !jwk_thumbprint_validated(kw, jkt) { return false; }
+    // Verify expected `cnf.jkt` BEFORE signature/replay cache mutation (blocks unauthenticated replay-cache DoS!).
+    if expected_jkt.len > 0 && (jkt.len != expected_jkt.len || !crypto::ct_eq(expected_jkt, jkt[..])) {
+        return false;
+    }
+
+    var sig_raw: u8[>..] = [];
+    if !base64::decode_url(sig_raw, proof_jwt[d2 + 1..]) || sig_raw.len == 0 { return false; }
+    if !tls_crypto::jws_verify(alg_to_tls(alg_kind), kent.spki_der[..kent.spki_len],
+                               proof_jwt[..d2], sig_raw[..]) {
+        return false;
+    }
+
+    var pay_raw: u8[>..] = [];
+    if !base64::decode_url(pay_raw, proof_jwt[d1 + 1..d2]) || pay_raw.len == 0 || pay_raw.len > MAX_JWT_BYTES {
+        return false;
+    }
+    var pr = json::reader(pay_raw[..]);
+    var jti: u8[>..] = [];
+    var htm: u8[>..] = [];
+    var htu: u8[>..] = [];
+    var ath: u8[>..] = [];
+    var nonce: u8[>..] = [];
+    var iat: i64 = 0;
+    var has_iat = false;
+    var pseen: u32 = 0;
+    var pscratch: u8[>..] = [];
+    json::each_member_decoded(pr) { pk =>
+        match pk {
+            "jti"   => { if mark_seen_bit(pseen, 1 << 0, pr) { json_set_str(pr, pscratch, jti); } },
+            "htm"   => { if mark_seen_bit(pseen, 1 << 1, pr) { json_set_str(pr, pscratch, htm); } },
+            "htu"   => { if mark_seen_bit(pseen, 1 << 2, pr) { json_set_str(pr, pscratch, htu); } },
+            "ath"   => { if mark_seen_bit(pseen, 1 << 3, pr) { json_set_str(pr, pscratch, ath); } },
+            "nonce" => { if mark_seen_bit(pseen, 1 << 4, pr) { json_set_str(pr, pscratch, nonce); } },
+            "iat"   => { if mark_seen_bit(pseen, 1 << 5, pr) { iat = json::read_int(pr); has_iat = true; } },
+            _       => { json::skip(pr); },
+        };
+    };
+    if !json::finish(pr) || !has_iat || iat <= 0 || jti.len == 0 || jti.len > 256 || htm[..] != expected_htm {
+        return false;
+    }
+    // RFC 9449 §4.2: the proof's `htu` claim MUST NOT contain query or fragment parts!
+    if find_byte(htu[..], '?') >= 0 || find_byte(htu[..], '#') >= 0 { return false; }
+    var norm_htu: u8[>..] = [];
+    if !url::normalize_http(htu[..], norm_htu, false) || norm_htu[..] != norm_exp_htu[..] {
+        return false;
+    }
+    let skew = if clock_skew_sec < 0 { 0 } else if clock_skew_sec > MAX_SKEW_SEC { MAX_SKEW_SEC } else { clock_skew_sec };
+    let max_a = if max_age_sec <= 0 { 60 } else if max_age_sec > 600 { 600 } else { max_age_sec };
+    if iat > now_wall.sec && (iat - now_wall.sec) > skew { return false; }
+    if iat < now_wall.sec && (now_wall.sec - iat) > max_a { return false; }
+    if access_token.len > 0 {
+        let at_h = crypto::sha256(access_token);
+        var exp_ath: u8[>..] = [];
+        base64::encode_url(exp_ath, at_h[..]);
+        if ath.len != exp_ath.len || !crypto::ct_eq(ath[..], exp_ath[..]) { return false; }
+    }
+    if expected_nonce.len > 0 {
+        if nonce.len != expected_nonce.len || !crypto::ct_eq(nonce[..], expected_nonce) { return false; }
+    }
+
+    // Enforce replay retention window >= (max_a + skew) * 1000 ms and FAIL CLOSED on replay or saturation!
+    let min_win_ms = (max_a + skew) * 1000;
+    if replay.seen.st.cap <= 0 {
+        let eff_w = if replay.window_ms < min_win_ms { min_win_ms } else { replay.window_ms };
+        replay.init_window_ms = eff_w;
+        ilp::rolling_fixed_init(replay.seen, eff_w * time::NS_PER_MS, now_mono);
+    } else if replay.init_window_ms < min_win_ms {
+        return false;
+    }
+    var rkey: u8[>..] = [];
+    format(rkey, "dpop-jti\0", jkt[..], "\0", jti[..]);
+    let rh = blake3::hash(rkey[..]);
+    let rtag0 = binary::u64le(rh[..], 0);
+    let rtag = if rtag0 == 0 { 1 as u64 } else { rtag0 };
+    if ilp::rolling_fixed_contains(replay.seen, rtag, now_mono) { return false; }
+    if !ilp::rolling_fixed_insert(replay.seen, rtag, now_mono) { return false; }
+
+    out_jkt.append(jkt[..]);
+    return true;
+}
+
+// End-to-end FAPI 2.0 DPoP-bound access token verification: verifies the JWT access token
+// against `JwksSnapshot`, verifies the DPoP proof (checking `cnf.jkt` BEFORE mutating replay cache!),
+// and fails closed on any mismatch, replay, or cache saturation.
+fn verify_dpop_bound_access_token(access_token: const u8[:], dpop_proof: const u8[:],
+                                  snap: const JwksSnapshot&, expected_issuer: const u8[:],
+                                  expected_aud: const u8[:], expected_htm: const u8[:],
+                                  expected_htu: const u8[:], adapter: IdpAdapter,
+                                  allowed_algs: u8, now_wall: time::WallSec, now_mono: time::MonoNs,
+                                  clock_skew_sec: i64, dpop_max_age_sec: i64,
+                                  replay: DpopReplayCache&, out_claims: OidcClaims&,
+                                  expected_nonce: const u8[:] = "") -> bool {
+    if !verify_jwt(access_token, snap, expected_issuer, expected_aud, "", adapter,
+                   allowed_algs, now_wall, clock_skew_sec, out_claims, false) {
+        return false;
+    }
+    if out_claims.cnf_jkt.len != 43 {
+        claims_clear(out_claims);
+        return false;
+    }
+    var jkt: u8[>..] = [];
+    if !verify_dpop_proof(dpop_proof, expected_htm, expected_htu, access_token,
+                          allowed_algs, now_wall, now_mono, dpop_max_age_sec, replay, jkt,
+                          expected_nonce, out_claims.cnf_jkt[..], clock_skew_sec) {
         claims_clear(out_claims);
         return false;
     }

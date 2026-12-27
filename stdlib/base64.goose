@@ -258,7 +258,7 @@ inline fn decode_impl(out: u8[>..]&, body: const u8[:], tail: const u8[:], url: 
         let b = value(tail[1], url);
         let c = if tail.len == 3 { value(tail[2], url) } else { 0 };
         let unused = if tail.len == 2 { b & 15 } else { c & 3 };
-        if (a | b | c) == INVALID || (url && unused != 0) {
+        if (a | b | c) == INVALID || unused != 0 {
             valid = false;
         } else if o.len >= 1 {
             o[0] = a << 2 | b >> 4;

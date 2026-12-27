@@ -9517,6 +9517,9 @@ GS_API int64_t gs_os_dir_openat(int64_t parent_fd, sl_u8 name);
 GS_API void    gs_os_dir_close(int64_t fd);
 GS_API uint8_t gs_os_read_dir_fast_fd(int64_t fd, gs_rref out);
 GS_API uint8_t gs_os_read_file_at(int64_t parent_fd, sl_u8 name, gs_rref out);
+GS_API uint8_t gs_os_cap_read_file(sl_u8 root, sl_u8 rel, gs_rref out);
+GS_API uint8_t gs_os_cap_write_file(sl_u8 root, sl_u8 rel, sl_u8 data);
+GS_API uint64_t gs_os_cap_mmap_shared(sl_u8 root, sl_u8 rel);
 GS_API uint8_t gs_os_read_dir_du_fd(int64_t fd, gs_rref dirs_out, int64_t *bytes_out,
                                     int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out);
 GS_API uint8_t gs_os_temp_dir(gs_rref out);
@@ -9625,12 +9628,12 @@ GS_API void gs_os_shared_page_advise_willneed(uint64_t h);
 GS_API uint64_t gs_os_shared_page_add_refs(uint64_t h, int64_t n);
 GS_API uint64_t gs_os_shared_page_clone(uint64_t h);
 GS_API void gs_os_shared_page_release(uint64_t h);
-GS_API int64_t gs_os_shared_page_kind(uint64_t h);
+)GSRT"
+R"GSRT(GS_API int64_t gs_os_shared_page_kind(uint64_t h);
 GS_API uint64_t gs_os_shared_page_release_fn(void);
 GS_API uint64_t gs_os_shared_page_ptr(uint64_t h);
 GS_API int64_t gs_os_shared_page_len(uint64_t h);
-)GSRT"
-R"GSRT(GS_API uint64_t gs_os_shared_page_refs(uint64_t h);
+GS_API uint64_t gs_os_shared_page_refs(uint64_t h);
 GS_API uint8_t gs_os_shared_page_read(uint64_t h, int64_t off, sl_u8 dst);
 /* CP-189a: Unprivileged hardware double-mapped VirtualRing (Win10/11 VirtualAlloc2+MapViewOfFile3, Linux memfd+mmap). */
 GS_API uint64_t gs_os_vring_create(int64_t min_bytes);
@@ -11831,6 +11834,340 @@ static uint8_t gs_os_read_dir_du_fd_impl(int fd, gs_rref dirs_out, int64_t *byte
     return (uint8_t)ok;
 }
 #endif
+
+)GSRT"
+R"GSRT(/* `53B-SEC-DPOP-DSSE` (CAP-02): TOCTOU-free jailed file I/O for `cap::Fs`.
+   Linux: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` with
+   component-wise `openat(..., O_NOFOLLOW | O_CLOEXEC)` fallback on pre-5.6 kernels & POSIX.
+   Windows: handle-chained `NtCreateFile(RootDirectory = cur_dir, FILE_OPEN_REPARSE_POINT)`
+   + `GetFileType == FILE_TYPE_DISK` + `GetFileInformationByHandle` (zero TOCTOU, zero DOS device
+   translation, zero UNC escape). */
+static int gs_os_cap_rel_safe(sl_u8 rel) {
+    if (rel.len <= 0 || rel.len >= GS_OS_PATH_MAX) return 0;
+    if (rel.data[0] == '/' || rel.data[0] == '\\') return 0;
+    if (rel.data[rel.len - 1] == '/' || rel.data[rel.len - 1] == '\\') return 0;
+    for (int64_t i = 0; i < rel.len; i++) {
+        uint8_t c = rel.data[i];
+        if (c == 0 || c == ':') return 0;
+        if (c == '.' && i + 1 < rel.len && rel.data[i + 1] == '.') {
+            int p_ok = (i == 0 || rel.data[i - 1] == '/' || rel.data[i - 1] == '\\');
+            int n_ok = (i + 2 == rel.len || rel.data[i + 2] == '/' || rel.data[i + 2] == '\\');
+            if (p_ok && n_ok) return 0;
+        }
+    }
+    return 1;
+}
+
+)GSRT"
+R"GSRT(#ifndef _WIN32
+#if defined(__linux__) && defined(SYS_openat2) && !defined(__TINYC__)
+struct gs_os_open_how { uint64_t flags, mode, resolve; };
+#define GS_RESOLVE_NO_MAGICLINKS 0x02ULL
+#define GS_RESOLVE_NO_SYMLINKS   0x04ULL
+#define GS_RESOLVE_BENEATH       0x08ULL
+#endif
+
+)GSRT"
+R"GSRT(static int gs_os_open_jailed_posix(sl_u8 root, sl_u8 rel, int for_write) {
+    if (!gs_os_cap_rel_safe(rel)) return -1;
+    for (int64_t i = 0; i < rel.len; i++) {
+        if (rel.data[i] == '\\') return -1;
+    }
+    char croot[GS_OS_PATH_MAX + 2], crel[GS_OS_PATH_MAX + 2];
+    if (gs_os_native(root, croot) <= 0 || gs_os_native(rel, crel) <= 0) return -1;
+    int dirfd = open(croot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0) return -1;
+    int fd = -1;
+    int oflags = for_write ? (O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY)
+                           : (O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+#if defined(__linux__) && defined(SYS_openat2) && !defined(__TINYC__)
+    {
+        struct gs_os_open_how how;
+        how.flags = (uint64_t)oflags;
+        how.mode = for_write ? 0666ULL : 0ULL;
+        how.resolve = GS_RESOLVE_BENEATH | GS_RESOLVE_NO_SYMLINKS | GS_RESOLVE_NO_MAGICLINKS;
+        fd = (int)syscall(SYS_openat2, dirfd, crel, &how, (size_t)sizeof(how));
+        if (fd >= 0 || errno != ENOSYS) {
+            close(dirfd);
+            if (fd < 0) return -1;
+            struct stat st;
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+            return fd;
+        }
+    }
+#endif
+    /* Fallback: component-by-component `openat(..., O_NOFOLLOW | O_CLOEXEC)`. */
+    int cur = dirfd;
+    const char *p = crel;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        size_t slen = (size_t)(e - p);
+        const char *look = e;
+        while (*look == '/') look++;
+        int has_more = (*look != '\0');
+        if (slen == 1 && p[0] == '.') { p = look; continue; }
+        if (slen == 0 || slen >= GS_OS_PATH_MAX || (slen == 2 && p[0] == '.' && p[1] == '.')) {
+            close(cur); return -1;
+        }
+        char seg[GS_OS_PATH_MAX + 2];
+        gs_memcpy(seg, p, slen);
+        seg[slen] = 0;
+        if (has_more) {
+            int nxt = openat(cur, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            close(cur);
+            if (nxt < 0) return -1;
+            cur = nxt;
+            p = look;
+        } else {
+            fd = for_write ? openat(cur, seg, oflags, 0666) : openat(cur, seg, oflags);
+            close(cur);
+            if (fd < 0) return -1;
+            struct stat st;
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+            return fd;
+        }
+    }
+    close(cur);
+    return -1;
+}
+#else
+typedef struct {
+    USHORT Length;
+    USHORT MaximumLength;
+    wchar_t *Buffer;
+} gs_nt_ustr;
+
+)GSRT"
+R"GSRT(typedef struct {
+    ULONG Length;
+    HANDLE RootDirectory;
+    gs_nt_ustr *ObjectName;
+    ULONG Attributes;
+    void *SecurityDescriptor;
+    void *SecurityQualityOfService;
+} gs_nt_obj_attr;
+
+)GSRT"
+R"GSRT(typedef LONG (WINAPI *gs_nt_create_file_fn)(
+    HANDLE *FileHandle, ULONG DesiredAccess, gs_nt_obj_attr *ObjectAttributes,
+    gs_nt_iosb *IoStatusBlock, LARGE_INTEGER *AllocationSize, ULONG FileAttributes,
+    ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions,
+    void *EaBuffer, ULONG EaLength);
+
+)GSRT"
+R"GSRT(static gs_nt_create_file_fn gs_os_get_nt_create_file(void) {
+    static volatile LONG state = 0;
+    static gs_nt_create_file_fn fn = NULL;
+    if (InterlockedCompareExchange(&state, 0, 0) == 2) return fn;
+    if (InterlockedCompareExchange(&state, 1, 0) == 0) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        if (nt) fn = (gs_nt_create_file_fn)(void *)GetProcAddress(nt, "NtCreateFile");
+        InterlockedExchange(&state, 2);
+    } else {
+        while (InterlockedCompareExchange(&state, 0, 0) != 2) Sleep(0);
+    }
+    return fn;
+}
+
+)GSRT"
+R"GSRT(static HANDLE gs_os_open_jailed_win32(sl_u8 root, sl_u8 rel, int for_write) {
+    if (!gs_os_cap_rel_safe(rel)) return INVALID_HANDLE_VALUE;
+    gs_nt_create_file_fn nt_create = gs_os_get_nt_create_file();
+    if (!nt_create) return INVALID_HANDLE_VALUE;
+
+)GSRT"
+R"GSRT(    wchar_t wroot[GS_OS_PATH_MAX + 2];
+    int rlen = gs_os_native(root, wroot);
+    if (rlen <= 0) return INVALID_HANDLE_VALUE;
+    /* Reject bare root slashes ("\\" / "/") or drive-relative ("C:") without path. */
+    if ((rlen == 1 && (wroot[0] == L'\\' || wroot[0] == L'/')) ||
+        (rlen == 2 && wroot[1] == L':')) {
+        return INVALID_HANDLE_VALUE;
+    }
+    /* Strip trailing slashes except for drive roots like "C:\\". */
+    while (rlen > 1 && (wroot[rlen - 1] == L'\\' || wroot[rlen - 1] == L'/')) {
+        if (rlen == 3 && wroot[1] == L':') break;
+        wroot[--rlen] = 0;
+    }
+    HANDLE cur = CreateFileW(wroot, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (cur == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION ri;
+    if (!GetFileInformationByHandle(cur, &ri) ||
+        !(ri.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (ri.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(cur);
+        return INVALID_HANDLE_VALUE;
+    }
+
+)GSRT"
+R"GSRT(    wchar_t wrel[GS_OS_PATH_MAX + 2];
+    int qlen = gs_os_native(rel, wrel);
+    if (qlen <= 0) { CloseHandle(cur); return INVALID_HANDLE_VALUE; }
+    int pos = 0;
+    while (pos < qlen) {
+        while (pos < qlen && (wrel[pos] == L'/' || wrel[pos] == L'\\')) pos++;
+        if (pos >= qlen) break;
+        int start = pos;
+        while (pos < qlen && wrel[pos] != L'/' && wrel[pos] != L'\\') pos++;
+        int slen = pos - start;
+        int look = pos;
+        while (look < qlen && (wrel[look] == L'/' || wrel[look] == L'\\')) look++;
+        int has_more = (look < qlen);
+        if (slen == 1 && wrel[start] == L'.') { pos = look; continue; }
+        if (slen <= 0 || slen > 32000 ||
+            (slen == 2 && wrel[start] == L'.' && wrel[start + 1] == L'.') ||
+            wrel[start + slen - 1] == L'.' || wrel[start + slen - 1] == L' ') {
+            CloseHandle(cur);
+            return INVALID_HANDLE_VALUE;
+        }
+        gs_nt_ustr uname;
+        uname.Length = (USHORT)(slen * (int)sizeof(wchar_t));
+        uname.MaximumLength = uname.Length;
+        uname.Buffer = wrel + start;
+        gs_nt_obj_attr oa;
+        oa.Length = (ULONG)sizeof(oa);
+        oa.RootDirectory = cur;
+        oa.ObjectName = &uname;
+        oa.Attributes = 0x00000040UL; /* OBJ_CASE_INSENSITIVE */
+        oa.SecurityDescriptor = NULL;
+        oa.SecurityQualityOfService = NULL;
+        gs_nt_iosb iosb;
+        iosb.Status = 0;
+        iosb.Information = 0;
+        HANDLE nxt = INVALID_HANDLE_VALUE;
+        if (has_more) {
+            /* FILE_OPEN=1, FILE_DIRECTORY_FILE=0x01 | FILE_SYNCHRONOUS_IO_NONALERT=0x20 | FILE_OPEN_REPARSE_POINT=0x00200000 */
+            LONG st = nt_create(&nxt, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                1UL, 0x00200021UL, NULL, 0);
+            CloseHandle(cur);
+            if (st < 0 || nxt == INVALID_HANDLE_VALUE || nxt == NULL) return INVALID_HANDLE_VALUE;
+            BY_HANDLE_FILE_INFORMATION di;
+            if (!GetFileInformationByHandle(nxt, &di) ||
+                !(di.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                (di.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                CloseHandle(nxt);
+                return INVALID_HANDLE_VALUE;
+            }
+            cur = nxt;
+            pos = look;
+        } else {
+            /* FILE_OPEN=1, FILE_OPEN_IF=3; FILE_NON_DIRECTORY_FILE=0x40 | FILE_SYNCHRONOUS_IO_NONALERT=0x20 | FILE_OPEN_REPARSE_POINT=0x00200000 */
+            ULONG access = for_write ? (FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+                                     : (FILE_GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+            ULONG disp = for_write ? 3UL : 1UL;
+            LONG st = nt_create(&nxt, access, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                disp, 0x00200060UL, NULL, 0);
+            CloseHandle(cur);
+            if (st < 0 || nxt == INVALID_HANDLE_VALUE || nxt == NULL) return INVALID_HANDLE_VALUE;
+            BY_HANDLE_FILE_INFORMATION fi;
+            if (GetFileType(nxt) != FILE_TYPE_DISK ||
+                !GetFileInformationByHandle(nxt, &fi) ||
+                (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+                CloseHandle(nxt);
+                return INVALID_HANDLE_VALUE;
+            }
+            if (for_write) {
+                LARGE_INTEGER zero;
+                zero.QuadPart = 0;
+                if (!SetFilePointerEx(nxt, zero, NULL, FILE_BEGIN) || !SetEndOfFile(nxt)) {
+                    CloseHandle(nxt);
+                    return INVALID_HANDLE_VALUE;
+                }
+            }
+            return nxt;
+        }
+    }
+    CloseHandle(cur);
+    return INVALID_HANDLE_VALUE;
+}
+#endif
+
+)GSRT"
+R"GSRT(GS_API uint8_t gs_os_cap_read_file(sl_u8 root, sl_u8 rel, gs_rref out) {
+#ifdef GS_HOSTED_JIT
+    if (gs_jit_hooks.readfile) return 0;
+#endif
+#ifdef _WIN32
+    HANDLE hf = gs_os_open_jailed_win32(root, rel, 0);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    int64_t old_len = out.hdr->len;
+    uint8_t *old_top = out.stk->top;
+    uint8_t buf[GS_OS_IO_BUF];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(hf, buf, (DWORD)sizeof(buf), &got, NULL)) {
+            CloseHandle(hf);
+            out.hdr->len = old_len;
+            out.stk->top = old_top;
+            return 0;
+        }
+        if (got == 0) break;
+        gs_bld_append(out, buf, (int64_t)got);
+    }
+    CloseHandle(hf);
+    return 1;
+#else
+    int fd = gs_os_open_jailed_posix(root, rel, 0);
+    if (fd < 0) return 0;
+    int64_t old_len = out.hdr->len;
+    uint8_t *old_top = out.stk->top;
+    uint8_t buf[GS_OS_IO_BUF];
+    for (;;) {
+        ssize_t got = read(fd, buf, sizeof(buf));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            out.hdr->len = old_len;
+            out.stk->top = old_top;
+            return 0;
+        }
+        if (got == 0) break;
+        gs_bld_append(out, buf, (int64_t)got);
+    }
+    close(fd);
+    return 1;
+#endif
+}
+
+)GSRT"
+R"GSRT(GS_API uint8_t gs_os_cap_write_file(sl_u8 root, sl_u8 rel, sl_u8 data) {
+#ifdef _WIN32
+    HANDLE hf = gs_os_open_jailed_win32(root, rel, 1);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    int64_t off = 0, len = data.len < 0 ? 0 : data.len;
+    int ok = 1;
+    while (off < len) {
+        DWORD chunk = (len - off > 0x40000000LL) ? 0x40000000U : (DWORD)(len - off);
+        DWORD wrote = 0;
+        if (!WriteFile(hf, data.data + off, chunk, &wrote, NULL) || wrote == 0) { ok = 0; break; }
+        off += (int64_t)wrote;
+    }
+    if (!CloseHandle(hf)) ok = 0;
+    return ok ? 1 : 0;
+#else
+    int fd = gs_os_open_jailed_posix(root, rel, 1);
+    if (fd < 0) return 0;
+    if (ftruncate(fd, 0) != 0) { close(fd); return 0; }
+    int64_t off = 0, len = data.len < 0 ? 0 : data.len;
+    int ok = 1;
+    while (off < len) {
+        ssize_t wrote = write(fd, data.data + off, (size_t)(len - off));
+        if (wrote < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        if (wrote == 0) { ok = 0; break; }
+        off += (int64_t)wrote;
+    }
+    if (close(fd) != 0) ok = 0;
+    return ok ? 1 : 0;
+#endif
+}
 
 )GSRT"
 R"GSRT(/* Linux `openat` FD-chaining directory helpers (returns -1 / 0 on non-Linux so callers fall back
@@ -16156,6 +16493,74 @@ R"GSRT(GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager) {
 )GSRT"
 R"GSRT(GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path) {
     return gs_os_mmap_open_shared_ex(path, 1);
+}
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_cap_mmap_shared(sl_u8 root, sl_u8 rel) {
+#ifdef GS_HOSTED_JIT
+    if (gs_jit_hooks.readfile) return 0;
+#endif
+#if defined(__wasi__) || defined(__wasm__)
+    (void)root; (void)rel;
+    return 0;
+#elif defined(_WIN32)
+    HANDLE fh = gs_os_open_jailed_win32(root, rel, 0);
+    if (fh == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER li;
+#ifdef __TINYC__
+    DWORD fhi = 0, flo = GetFileSize(fh, &fhi);
+    if (flo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) { CloseHandle(fh); return 0; }
+    li.LowPart = flo; li.HighPart = (LONG)fhi;
+#else
+    if (!GetFileSizeEx(fh, &li)) { CloseHandle(fh); return 0; }
+#endif
+    if (li.QuadPart < 0 || (uint64_t)li.QuadPart > (uint64_t)(SIZE_MAX >> 1)) { CloseHandle(fh); return 0; }
+    uint64_t base = 0;
+    int64_t sz = (int64_t)li.QuadPart;
+    if (sz == 0) {
+        CloseHandle(fh);
+        base = (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel;
+    } else {
+        HANDLE mh = CreateFileMappingW(fh, NULL, PAGE_READONLY, 0, 0, NULL);
+        CloseHandle(fh);
+        if (!mh) return 0;
+        void *view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(mh);
+        if (!view) return 0;
+        base = (uint64_t)(uintptr_t)view;
+    }
+    gs_shared_page *sp = (gs_shared_page *)calloc(1, sizeof(gs_shared_page));
+    if (!sp) { gs_os_mmap_close(base, sz); return 0; }
+    sp->ptr = (sz > 0 && base != (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel) ? base : 0;
+    sp->bytes = sz;
+    sp->refs = 1;
+    sp->kind = GS_SP_MMAP_RO;
+    return (uint64_t)(uintptr_t)sp;
+#else
+    int fd = gs_os_open_jailed_posix(root, rel, 0);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > (uint64_t)(SIZE_MAX >> 1)) { close(fd); return 0; }
+    uint64_t base = 0;
+    int64_t sz = (int64_t)st.st_size;
+    if (sz == 0) {
+        close(fd);
+        base = (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel;
+    } else {
+        void *view = mmap(NULL, (size_t)sz, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (view == MAP_FAILED) return 0;
+        base = (uint64_t)(uintptr_t)view;
+    }
+    gs_shared_page *sp = (gs_shared_page *)calloc(1, sizeof(gs_shared_page));
+    if (!sp) { gs_os_mmap_close(base, sz); return 0; }
+    sp->ptr = (sz > 0 && base != (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel) ? base : 0;
+    sp->bytes = sz;
+    sp->refs = 1;
+    sp->kind = GS_SP_MMAP_RO;
+    return (uint64_t)(uintptr_t)sp;
+#endif
 }
 
 )GSRT"

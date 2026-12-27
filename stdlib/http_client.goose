@@ -11,6 +11,8 @@ import std;
 import time;
 import crypto;
 import secret;
+import url;
+import cap;
 import log;
 import spec;
 import trace_ir;
@@ -477,24 +479,6 @@ pure fn is_valid_header_value(s: const u8[:]) -> bool {
     return true;
 }
 
-pure fn has_bad_url_chars(s: const u8[:]) -> bool {
-    for b in s {
-        if b <= 0x20 || b >= 0x7f { return true; }
-    }
-    return false;
-}
-
-pure fn parse_port_str(s: const u8[:]) -> i64, bool {
-    if s.len == 0 || s.len > 5 || s[0] == '0' { return 0, false; }
-    var v: i64 = 0;
-    for b in s {
-        if b < '0' || b > '9' { return 0, false; }
-        v = v * 10 + (b - '0');
-    }
-    if v < 1 || v > 65535 { return 0, false; }
-    return v, true;
-}
-
 root struct ParsedUrl {
     is_https: bool    = false,
     host:     u8[>..] = [],
@@ -521,7 +505,7 @@ fn parse_url_any(url: const u8[:], allow_local: bool, out: ParsedUrl&, err: u8[>
     out.host.clear();
     out.path.clear();
     err.clear();
-    if has_bad_url_chars(url) || url.len < 8 {
+    if url::has_ctrl_or_space(url) || url.len < 8 {
         err.append("invalid URL");
         return false;
     }
@@ -542,52 +526,17 @@ fn parse_url_any(url: const u8[:], allow_local: bool, out: ParsedUrl&, err: u8[>
         normalize_wire_path(secret::url_path(su), out.path);
         return true;
     }
-    var rest_off: i64 = 0;
-    if url.len >= 8 && eq_ignore_ascii_case(url[..8], "https://") {
-        out.is_https = true;
-        out.port = 443;
-        rest_off = 8;
-    } else if url.len >= 7 && eq_ignore_ascii_case(url[..7], "http://") {
-        out.is_https = false;
-        out.port = 80;
-        rest_off = 7;
-    } else {
-        err.append("unsupported URL scheme");
+    var p_only: u8[>..] = [];
+    var q_only: u8[>..] = [];
+    if !url::parse_http(url, out.is_https, out.host, out.port, p_only, q_only) {
+        err.append("invalid HTTP/HTTPS URL");
         return false;
     }
-    let rest = url[rest_off..];
-    var slash = rest.len;
-    for i in 0..rest.len {
-        if rest[i] == '/' || rest[i] == '?' || rest[i] == '#' { slash = i; break; }
+    out.path.append(p_only[..]);
+    if q_only.len > 0 {
+        out.path.push('?');
+        out.path.append(q_only[..]);
     }
-    let auth = rest[..slash];
-    if auth.len == 0 { err.append("empty host"); return false; }
-    for b in auth {
-        if b == '@' || b == '\\' { err.append("invalid authority"); return false; }
-    }
-    if auth[0] == '[' {
-        let rb = find_byte(auth, ']');
-        if rb < 2 { err.append("invalid IPv6 host"); return false; }
-        out.host.append(auth[1..rb]);
-        if rb + 1 < auth.len {
-            if auth[rb + 1] != ':' { err.append("invalid port separator"); return false; }
-            let p, pok = parse_port_str(auth[rb + 2..]);
-            if !pok { err.append("invalid port"); return false; }
-            out.port = p;
-        }
-    } else {
-        let col = find_byte(auth, ':');
-        if col >= 0 {
-            out.host.append(auth[..col]);
-            let p, pok = parse_port_str(auth[col + 1..]);
-            if !pok { err.append("invalid port"); return false; }
-            out.port = p;
-        } else {
-            out.host.append(auth);
-        }
-    }
-    if out.host.len == 0 { err.append("empty host"); return false; }
-    normalize_wire_path(if slash < rest.len { rest[slash..] } else { "" }, out.path);
     return true;
 }
 
@@ -1295,8 +1244,10 @@ fn request(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: c
     request_ctx(method, url, hdrs, body, opts, ctx, cache, resp);
 }
 
-fn request_ctx(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
-               opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&, resp: Response&) {
+fn request_ctx_core(use_pool: bool, use_net_cap: bool, net: const cap::Net&,
+                    method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
+                    opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
+                    pool: HttpConnPool&, resp: Response&) {
     var cur_url: u8[>..] = [];
     cur_url.append(url);
     var cur_method: u8[>..] = [];
@@ -1306,13 +1257,26 @@ fn request_ctx(method: const u8[:], url: const u8[:], hdrs: const Header[:], bod
     var orig_pu = ParsedUrl {};
     var orig_err: u8[>..] = [];
     let have_orig = parse_url_any(url, opts.allow_local, orig_pu, orig_err);
+    if use_net_cap && (!have_orig || !cap::net_check(net, orig_pu.host[..], orig_pu.port)) {
+        resp.ok = false;
+        resp.transport_err = false;
+        resp.status = 0;
+        resp.err.clear();
+        resp.err.append(if !have_orig { orig_err[..] } else { "cap::Net denied target host" });
+        return;
+    }
     var cross_origin = false;
     var method_rewritten_get = false;
 
     var hops: i64 = 0;
     loop {
-        send_http_once(cur_method[..], cur_url[..], hdrs, cur_body[..], opts, ctx, cache,
-                       cross_origin, method_rewritten_get, resp);
+        if use_pool {
+            send_http_once_pooled(cur_method[..], cur_url[..], hdrs, cur_body[..], opts, ctx, cache,
+                                  pool, cross_origin, method_rewritten_get, resp);
+        } else {
+            send_http_once(cur_method[..], cur_url[..], hdrs, cur_body[..], opts, ctx, cache,
+                           cross_origin, method_rewritten_get, resp);
+        }
         if !resp.ok { return; }
         let is_redir = resp.status == 301 || resp.status == 302 || resp.status == 303 ||
                        resp.status == 307 || resp.status == 308;
@@ -1341,6 +1305,12 @@ fn request_ctx(method: const u8[:], url: const u8[:], hdrs: const Header[:], bod
             resp.ok = false;
             resp.err.clear();
             resp.err.append(nerr[..]);
+            return;
+        }
+        if use_net_cap && !cap::net_check(net, npu.host[..], npu.port) {
+            resp.ok = false;
+            resp.err.clear();
+            resp.err.append("cap::Net denied redirect host");
             return;
         }
         // `53A-SEC-P0` (WEB-06): NEVER allow public -> local/private redirect even when `allow_local == true`!
@@ -1383,6 +1353,29 @@ fn request_ctx(method: const u8[:], url: const u8[:], hdrs: const Header[:], bod
         cur_url.append(next_url[..]);
         hops += 1;
     }
+}
+
+fn request_ctx(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
+               opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&, resp: Response&) {
+    let empty_net = cap::Net {};
+    var dummy_pool = HttpConnPool {};
+    request_ctx_core(false, false, empty_net, method, url, hdrs, body, opts, ctx, cache, dummy_pool, resp);
+}
+
+// `53B-SEC-DPOP-DSSE` (CAP-02): Capability-gated HTTP/HTTPS request enforcing `cap::net_check`
+// on both initial target and every redirect hop!
+fn request_ctx_cap(net: const cap::Net&, method: const u8[:], url: const u8[:],
+                   hdrs: const Header[:], body: const u8[:], opts: const RequestOpts&,
+                   ctx: const CancelCtx&, cache: DnsCache&, resp: Response&) {
+    var dummy_pool = HttpConnPool {};
+    request_ctx_core(false, true, net, method, url, hdrs, body, opts, ctx, cache, dummy_pool, resp);
+}
+
+fn request_cap(net: const cap::Net&, method: const u8[:], url: const u8[:],
+               hdrs: const Header[:], body: const u8[:], opts: const RequestOpts&,
+               cache: DnsCache&, resp: Response&) {
+    let ctx = cancel_with_timeout(now_mono(), opts.timeout_ms);
+    request_ctx_cap(net, method, url, hdrs, body, opts, ctx, cache, resp);
 }
 
 // Convenience OTLP/HTTP JSON trace exporter (`POST /v1/traces`).
@@ -1872,64 +1865,27 @@ fn is_public_to_local_redirect(cur_url: const u8[:], next_url: const u8[:], allo
 fn request_ctx_pooled(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
                       opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
                       pool: HttpConnPool&, resp: Response&) {
-    var cur_method: u8[>..] = []; cur_method.append(method);
-    var cur_url: u8[>..] = []; cur_url.append(url);
-    var cur_body: u8[>..] = []; cur_body.append(body);
-    var orig_pu = ParsedUrl {};
-    var orig_err: u8[>..] = [];
-    let have_orig = parse_url_any(url, opts.allow_local, orig_pu, orig_err);
-    var cross_origin = false;
-    var method_rewritten_get = false;
-    var hops: i64 = 0;
-    loop {
-        send_http_once_pooled(cur_method[..], cur_url[..], hdrs, cur_body[..], opts, ctx, cache,
-                              pool, cross_origin, method_rewritten_get, resp);
-        if !resp.ok { return; }
-        let is_redir = resp.status == 301 || resp.status == 302 || resp.status == 303 ||
-                       resp.status == 307 || resp.status == 308;
-        if !is_redir { return; }
-        var loc: u8[>..] = [];
-        if !get_header(resp.headers[..], "location", loc) || loc.len == 0 { return; }
-        if hops >= opts.max_redirects {
-            resp.ok = false; resp.err.clear(); resp.err.append("too many redirects"); return;
-        }
-        var cur_pu = ParsedUrl {}; var cur_err: u8[>..] = [];
-        if !parse_url_any(cur_url[..], opts.allow_local, cur_pu, cur_err) {
-            resp.ok = false; resp.err.clear(); resp.err.append(cur_err[..]); return;
-        }
-        var next_url: u8[>..] = [];
-        resolve_redirect_url(cur_pu, loc[..], next_url);
-        var npu = ParsedUrl {}; var nerr: u8[>..] = [];
-        if !parse_url_any(next_url[..], opts.allow_local, npu, nerr) {
-            resp.ok = false; resp.err.clear(); resp.err.append(nerr[..]); return;
-        }
-        if is_public_to_local_redirect(cur_url[..], next_url[..], opts.allow_local) {
-            resp.ok = false; resp.err.clear(); resp.err.append("blocked public-to-local redirect"); return;
-        }
-        if cur_pu.is_https && !npu.is_https {
-            resp.ok = false; resp.err.clear(); resp.err.append("blocked HTTPS to HTTP downgrade redirect"); return;
-        }
-        if have_orig &&
-           (npu.is_https != orig_pu.is_https || npu.port != orig_pu.port ||
-            !eq_ignore_ascii_case(npu.host[..], orig_pu.host[..])) {
-            cross_origin = true;
-        }
-        if resp.status == 303 && cur_method[..] != "GET" && cur_method[..] != "HEAD" {
-            cur_method.clear(); cur_method.append("GET"); cur_body.clear(); method_rewritten_get = true;
-        } else if (resp.status == 301 || resp.status == 302) && cur_method[..] == "POST" {
-            cur_method.clear(); cur_method.append("GET"); cur_body.clear(); method_rewritten_get = true;
-        } else if cross_origin && cur_body.len > 0 {
-            resp.ok = false; resp.err.clear(); resp.err.append("refusing cross-origin body redirect"); return;
-        }
-        cur_url.clear(); cur_url.append(next_url[..]);
-        hops += 1;
-    }
+    let empty_net = cap::Net {};
+    request_ctx_core(true, false, empty_net, method, url, hdrs, body, opts, ctx, cache, pool, resp);
+}
+
+fn request_ctx_pooled_cap(net: const cap::Net&, method: const u8[:], url: const u8[:],
+                          hdrs: const Header[:], body: const u8[:], opts: const RequestOpts&,
+                          ctx: const CancelCtx&, cache: DnsCache&, pool: HttpConnPool&, resp: Response&) {
+    request_ctx_core(true, true, net, method, url, hdrs, body, opts, ctx, cache, pool, resp);
 }
 
 fn request_pooled(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
                   opts: const RequestOpts&, cache: DnsCache&, pool: HttpConnPool&, resp: Response&) {
     let ctx = cancel_with_timeout(now_mono(), opts.timeout_ms);
     request_ctx_pooled(method, url, hdrs, body, opts, ctx, cache, pool, resp);
+}
+
+fn request_pooled_cap(net: const cap::Net&, method: const u8[:], url: const u8[:],
+                      hdrs: const Header[:], body: const u8[:], opts: const RequestOpts&,
+                      cache: DnsCache&, pool: HttpConnPool&, resp: Response&) {
+    let ctx = cancel_with_timeout(now_mono(), opts.timeout_ms);
+    request_ctx_pooled_cap(net, method, url, hdrs, body, opts, ctx, cache, pool, resp);
 }
 
 // Convenience one-liners for common GET/POST requests (populates `resp` with default RequestOpts).

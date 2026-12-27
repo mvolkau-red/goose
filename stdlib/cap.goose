@@ -154,22 +154,18 @@ fn resolve_path(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
 }
 
 fn fs_mmap_shared(fs: const Fs&, rel: const u8[:]) -> linear SharedPage<u8>, bool {
-    var path: u8[>..] = [];
-    if !resolve_path(fs, rel, path) { return shared_empty<u8>(), false; }
-    return mmap_open_shared(path[..]);
+    if fs.root.len == 0 || !is_safe_rel(rel) { return shared_empty<u8>(), false; }
+    return cap_mmap_shared(fs.root[..], rel);
 }
 
 fn fs_read_file(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
-    var path: u8[>..] = [];
-    if !resolve_path(fs, rel, path) { return false; }
-    return read_file(path, out);
+    if fs.root.len == 0 || !is_safe_rel(rel) { return false; }
+    return cap_read_file_raw(fs.root[..], rel, out);
 }
 
 fn fs_write_file(fs: Fs&, rel: const u8[:], data: const u8[:]) -> bool {
-    if fs.root.len == 0 || !fs.allow_write { return false; }
-    var path: u8[>..] = [];
-    if !resolve_path(fs, rel, path) { return false; }
-    return write_file(path, data);
+    if fs.root.len == 0 || !fs.allow_write || !is_safe_rel(rel) { return false; }
+    return cap_write_file_raw(fs.root[..], rel, data);
 }
 
 fn clock_now_ms(c: Clock&) -> i64 {
@@ -188,12 +184,109 @@ fn rng_u64(r: Rng&) -> u64 {
     return splitmix64_next(r.state);
 }
 
-fn net_allowed(n: Net&, host: const u8[:]) -> bool {
-    if n.host_prefix.len == 0 { return false; }
-    if !starts_with(host, n.host_prefix) { return false; }
-    if host.len == n.host_prefix.len { return true; }
-    let next = host[n.host_prefix.len];
-    return next == '/' || next == ':' || next == '?' || next == '#';
+pure fn parse_cap_port(s: const u8[:]) -> i64, bool {
+    if s.len == 0 || s.len > 5 || s[0] == '0' { return -1, false; }
+    var v: i64 = 0;
+    for b in s {
+        if b < '0' || b > '9' { return -1, false; }
+        v = v * 10 + (b - '0');
+    }
+    if v < 1 || v > 65535 { return -1, false; }
+    return v, true;
+}
+
+// Strict authority parser for `cap::Net` (`host`, `host:port`, `[ipv6]`, `[ipv6]:port`, or bare `ipv6`).
+// Rejects control bytes, whitespace, `@`, `\`, `?`, `#`, and (unless `allow_path`) `/`.
+fn parse_cap_authority(raw: const u8[:], allow_path: bool, host_out: u8[>..]&, port_out: i64&) -> bool {
+    host_out.clear();
+    port_out = -1;
+    if raw.len == 0 { return false; }
+    var auth_end = raw.len;
+    for i in 0..raw.len {
+        let c = raw[i];
+        if c <= 0x20 || c >= 0x7f || c == '@' || c == '\\' || c == '?' || c == '#' { return false; }
+        if c == '/' {
+            if !allow_path { return false; }
+            auth_end = i;
+            break;
+        }
+    }
+    let auth = raw[0..auth_end];
+    if auth.len == 0 { return false; }
+    if auth[0] == '[' {
+        let rb = find_byte(auth, ']');
+        if rb < 2 { return false; }
+        let inner = auth[1..rb];
+        if find_byte(inner, ':') < 0 { return false; }
+        for b in inner {
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.';
+            if !ok { return false; }
+        }
+        host_out.append(inner);
+        if rb + 1 < auth.len {
+            if auth[rb + 1] != ':' { return false; }
+            let p, pok = parse_cap_port(auth[rb + 2..]);
+            if !pok { return false; }
+            port_out = p;
+        }
+        return true;
+    }
+    // Count colons to distinguish `host:port` (1 colon) vs bare IPv6 (`>= 2` colons).
+    var col_cnt: i64 = 0;
+    var first_col: i64 = -1;
+    for i in 0..auth.len {
+        if auth[i] == ':' {
+            if first_col < 0 { first_col = i; }
+            col_cnt += 1;
+        }
+    }
+    if col_cnt >= 2 {
+        for b in auth {
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.';
+            if !ok { return false; }
+        }
+        host_out.append(auth);
+        return true;
+    }
+    var hpart = auth;
+    if col_cnt == 1 {
+        hpart = auth[0..first_col];
+        let p, pok = parse_cap_port(auth[first_col + 1..]);
+        if !pok { return false; }
+        port_out = p;
+    }
+    if hpart.len == 0 { return false; }
+    for b in hpart {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-';
+        if !ok { return false; }
+    }
+    host_out.append(hpart);
+    return true;
+}
+
+// `53B-SEC-DPOP-DSSE` (CAP-02): Strict capability check seam for `http_client` & network callers.
+// Parses both capability prefix and target `(host, port)` strictly (blocking `@` userinfo smuggling,
+// IPv6 prefix collapse, and port-override mismatches).
+fn net_check(n: const Net&, host: const u8[:], port: i64 = -1) -> bool {
+    if n.host_prefix.len == 0 || host.len == 0 { return false; }
+    var pfx_h: u8[>..] = []; var pfx_p: i64 = -1;
+    if !parse_cap_authority(n.host_prefix[..], false, pfx_h, pfx_p) { return false; }
+    var tgt_h: u8[>..] = []; var tgt_p: i64 = -1;
+    if !parse_cap_authority(host, false, tgt_h, tgt_p) { return false; }
+    if port > 0 {
+        if port > 65535 || (tgt_p > 0 && tgt_p != port) { return false; }
+        tgt_p = port;
+    }
+    return eq_ignore_ascii_case(tgt_h[..], pfx_h[..]) && (pfx_p < 0 || tgt_p == pfx_p);
+}
+
+fn net_allowed(n: const Net&, host: const u8[:]) -> bool {
+    if n.host_prefix.len == 0 || host.len == 0 { return false; }
+    var pfx_h: u8[>..] = []; var pfx_p: i64 = -1;
+    if !parse_cap_authority(n.host_prefix[..], false, pfx_h, pfx_p) { return false; }
+    var tgt_h: u8[>..] = []; var tgt_p: i64 = -1;
+    if !parse_cap_authority(host, true, tgt_h, tgt_p) { return false; }
+    return eq_ignore_ascii_case(tgt_h[..], pfx_h[..]) && (pfx_p < 0 || tgt_p == pfx_p);
 }
 
 // `53A-SEC-TAINT` (CAP-03): `<32 B` `.rodata` OS Confinement Profile manifest for `54A` Landlock/seccomp activation!
