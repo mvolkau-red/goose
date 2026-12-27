@@ -17,12 +17,13 @@ const BLAME_METAL:       u32 = 32;
 const BLAME_MUTANT:      u32 = 64;
 const BLAME_SPEC_DRIFT:  u32 = 128;
 
-// 1. `KOLMO-UNSLOP` (`16 B`, 3-feat linear consultant predicting slop/verify friction risk)
+// 1. `KOLMO-UNSLOP` (`16 B`, blind-OOD E-MDL winner: `bits_per_loc`, `cond_new_bits`, `prior_churn`,
+//    AUROC 0.7087 / MagSaviW=45.56; replaces OOD-poison `w_cone` pruned by LOO `-0.093`!)
 struct KolmoUnslop16B {
-    w_unslop: f32 = 0.45,
-    w_loc:    f32 = 0.25,
-    w_cone:   f32 = 0.20,
-    bias:     f32 = -0.35,
+    w_bpl:   f32 = 0.45,
+    w_cnb:   f32 = 0.30,
+    w_churn: f32 = 0.25,
+    bias:    f32 = -0.40,
 }
 
 // 2. `SILICON-CROWN` (`68 B`, 8-feature linear metal/DSB/SIMD consultant + human `teach:` anchor count)
@@ -40,24 +41,85 @@ struct MetaIt8B {
     w_gden: f32 = 0.40,
 }
 
+// `53A-NN-ALIGN`: Regime signature `(hw_caps, n_scale, primitives_hash)` scoping dropped ideas so
+// silicon/scale/primitive shifts trigger automatic revival scans instead of permanent dead-end lockouts!
+struct RegimeSig {
+    hw_caps:         u64 = 0,
+    n_scale:         i64 = 0,
+    primitives_hash: u64 = 0,
+}
+
+pure fn regime_sig_changed(old_r: RegimeSig, cur_r: RegimeSig) -> bool {
+    return old_r.hw_caps != cur_r.hw_caps || old_r.n_scale != cur_r.n_scale ||
+           old_r.primitives_hash != cur_r.primitives_hash;
+}
+
 pure fn sigmoid_f64(x: f64) -> f64 {
     if !(x == x) { return 0.5; }
     let c = clamp(x, -20.0, 20.0);
     return 1.0 / (1.0 + exp(-c));
 }
 
-pure fn kolmo_predict(m: const KolmoUnslop16B&, u_cnt: f64, loc_k: f64, cone_n: f64) -> f64 {
-    return sigmoid_f64(m.w_unslop * u_cnt + m.w_loc * loc_k + m.w_cone * cone_n + m.bias);
+// Variant A (`53A-KOLMO-FEATS` + `53A-NN-ALIGN`): blind-OOD E-MDL features + `supersession_yield` bonus!
+pure fn kolmo_predict(m: const KolmoUnslop16B&, bits_per_loc: f64, cond_new_bits: f64,
+                      prior_churn: f64, supersession_yield: f64 = 0.0) -> f64 {
+    return sigmoid_f64(m.w_bpl * bits_per_loc + m.w_cnb * cond_new_bits +
+                       m.w_churn * prior_churn - 0.15 * max(0.0, supersession_yield) + m.bias);
 }
 
-pure fn silicon_crown_predict(m: const SiliconCrown68B&, feats: const f64[8]&) -> f64 {
-    var acc: f64 = m.bias;
+// Variant B (`53A-NN-ALIGN`): metal/DSB/SIMD features + explicit `bench_tricking_penalty` (>=0 penalizes bench-tricking!).
+pure fn silicon_crown_predict(m: const SiliconCrown68B&, feats: const f64[8]&,
+                              bench_tricking_penalty: f64 = 0.0) -> f64 {
+    var acc: f64 = m.bias - 0.50 * max(0.0, bench_tricking_penalty);
     for i in 0..8 { acc += m.w[i] * feats[i]; }
     return sigmoid_f64(acc);
 }
 
-pure fn meta_it_predict(m: const MetaIt8B&, mi_pre_bits: f64, generic_density: f64) -> f64 {
-    return sigmoid_f64(m.w_mi * mi_pre_bits + m.w_gden * generic_density - 0.5);
+// Variant C (`53A-NN-ALIGN`): information-theoretic features + DX 95/5 singularity & revival-detection signals!
+pure fn meta_it_predict(m: const MetaIt8B&, mi_pre_bits: f64, generic_density: f64,
+                        dx_95_5_bonus: f64 = 0.0, revival_signal: f64 = 0.0) -> f64 {
+    return sigmoid_f64(m.w_mi * mi_pre_bits + m.w_gden * generic_density +
+                       0.15 * clamp(dx_95_5_bonus, 0.0, 1.0) +
+                       0.10 * clamp(revival_signal, 0.0, 1.0) - 0.5);
+}
+
+pure fn is_regime_tok_ch(c: u8) -> bool {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') || c == '_' || c == ':' || c == '-';
+}
+
+// Scans DROPPED/KILLED entities whose `summary` encodes a different `regime=<hw_caps>:<n_scale>:<primitives_hash>`,
+// returning indices of revival candidates when silicon/N/primitives change (`53A-NN-ALIGN`)!
+fn sdlc_regime_revival_candidates(st: const SdlcState&, cur_regime: RegimeSig, out_idxs: i64[>..]&) {
+    out_idxs.clear();
+    var cur_tag: u8[>..] = [];
+    format(cur_tag, "regime=", cur_regime.hw_caps, ":", cur_regime.n_scale, ":", cur_regime.primitives_hash);
+    for i in 0..st.entities.len {
+        let e = st.entities[i];
+        let est = sdlc_str(st, e.status);
+        if est != "DROPPED" && est != "KILLED" { continue; }
+        let esum = sdlc_str(st, e.summary);
+        var scan: i64 = 0;
+        var has_regime = false;
+        var matched_cur = false;
+        while scan < esum.len {
+            let rel = find(esum[scan..], "regime=");
+            if rel < 0 { break; }
+            let rpos = scan + rel;
+            let left_ok = rpos == 0 || !is_regime_tok_ch(esum[rpos - 1]);
+            if left_ok {
+                has_regime = true;
+                let end_p = rpos + cur_tag.len;
+                let right_ok = end_p == esum.len || (end_p < esum.len && !is_regime_tok_ch(esum[end_p]));
+                if right_ok && end_p <= esum.len && esum[rpos..end_p] == cur_tag[..] {
+                    matched_cur = true;
+                    break;
+                }
+            }
+            scan = rpos + 7;
+        }
+        if has_regime && !matched_cur { out_idxs.push(i); }
+    }
 }
 
 // CROWN non-forgetting human `teach:` anchor update: clamps weight drift within Frobenius ball `tau_f`

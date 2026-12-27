@@ -413,6 +413,7 @@ def main():
             "tools/conformance_scan.goose", "tools/verify_claims.goose", "tools/verify_hw_leaves.goose",
             "tools/sympathy.goose", "tools/evidence_bundle.goose", "tools/cli/gmem.goose",
             ".agents/skills/gfork-cli/SKILL.md", ".agents/skills/tla-review/SKILL.md",
+            ".agents/hooks.json", ".agents/hooks/gmem_wake_hook.ps1", ".agents/hooks/gmem_wake_hook.sh",
         ):
             if (REPO_ROOT / rel).is_file():
                 copy_file(REPO_ROOT / rel, out / rel)

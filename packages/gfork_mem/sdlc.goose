@@ -100,7 +100,7 @@ pure fn is_valid_sdlc_kind(k: const u8[:]) -> bool {
 pure fn is_valid_sdlc_status(s: const u8[:]) -> bool {
     return s == "PROPOSED" || s == "EXPERIMENT" || s == "DRAFT" || s == "CONTRACTED" ||
            s == "CLAIMED" || s == "IMPL_SUBMITTED" || s == "VERIFIED" || s == "MERGED" ||
-           s == "REJECTED" || s == "KILLED";
+           s == "REJECTED" || s == "KILLED" || s == "DROPPED";
 }
 
 pure fn is_valid_sdlc_edge(e: const u8[:]) -> bool {
@@ -471,7 +471,7 @@ pure fn entity_is_unverified_done(pool: const u8[:], e: const SdlcEntity&) -> bo
 pure fn entity_is_open_friction(pool: const u8[:], e: const SdlcEntity&) -> bool {
     if span_get(pool, e.kind) != "FRICTION" { return false; }
     let s = span_get(pool, e.status);
-    return s != "MERGED" && s != "KILLED";
+    return s != "MERGED" && s != "KILLED" && s != "DROPPED";
 }
 
 // Incremental O(delta) state fold for ONE validated event (strict MVReg head preservation!).
@@ -499,8 +499,9 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
 
     let idx = sdlc_find_entity(st, ev.id[..]);
     if idx < 0 {
-        let init_st: const u8[:] = if ev.kind[..] == "KILL" { "KILLED" }
-                                   else if ev.status.len > 0 { ev.status[..] }
+        let init_st: const u8[:] = if ev.kind[..] == "KILL" {
+                                       if ev.status[..] == "DROPPED" { "DROPPED" } else { "KILLED" }
+                                   } else if ev.status.len > 0 { ev.status[..] }
                                    else { "DRAFT" };
         let sh_s: const u8[:] = if ev.spec_hash.len > 0 { ev.spec_hash[..] }
                                 else if ev.kind[..] == "KILL" { "" }
@@ -553,7 +554,7 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
     let was_claimed = old_st == "CLAIMED";
     let was_vq = old_st == "IMPL_SUBMITTED";
     let was_conf = st.entities[idx].n_heads > 1;
-    let was_killed = old_st == "KILLED";
+    let was_killed = old_st == "KILLED" || old_st == "DROPPED";
 
     // True multi-head MVReg causal tracking:
     //   - `ev.prev == "*"` explicitly resolves all siblings -> single head `{eh}`.
@@ -607,7 +608,13 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
     st.entities[idx].head_hashes = span_put(st.pool, new_heads[..]);
     st.entities[idx].n_heads = new_n_heads;
 
-    if was_killed && ev.status.len > 0 && ev.status[..] != "KILLED" && ev.kind[..] != "KILL" {
+    // `53A-DROP-REVIVE`: Blind or spoofed revival of KILLED/DROPPED trips `killed_revival`;
+    // ONLY strict reason-gated REQ revivals (`PROPOSED`, or `user`-tier `CONTRACTED`, with >=4-char reason) pass!
+    let valid_revival = was_killed && ev.kind[..] == "REQ" &&
+                        (ev.status[..] == "PROPOSED" || (ev.status[..] == "CONTRACTED" && ev.tier[..] == "user")) &&
+                        starts_with(ev.teach[..], "revive:") && trim(ev.teach[7..]).len >= 4;
+    if was_killed && ev.status.len > 0 && ev.status[..] != "KILLED" && ev.status[..] != "DROPPED" &&
+       ev.kind[..] != "KILL" && !valid_revival {
         st.killed_revival += 1;
     }
 
@@ -646,9 +653,12 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
                 st.entities[idx].status = span_put(st.pool, "REJECTED");
             }
         } else if ev.kind[..] == "KILL" {
-            st.entities[idx].status = span_put(st.pool, "KILLED");
+            st.entities[idx].status = span_put(st.pool, if ev.status[..] == "DROPPED" { "DROPPED" } else { "KILLED" });
             if ev.spec_hash.len == 0 { st.entities[idx].spec_hash = StrSpan {}; }
         } else {
+            if valid_revival && sdlc_str(st, st.entities[idx].kind) == "KILL" {
+                st.entities[idx].kind = span_put(st.pool, "REQ");
+            }
             if ev.status.len > 0 { st.entities[idx].status = span_put(st.pool, ev.status[..]); }
             if ev.spec_hash.len > 0 { st.entities[idx].spec_hash = span_put(st.pool, ev.spec_hash[..]); }
         }
@@ -921,14 +931,14 @@ fn sdlc_format_charter_slice(st: const SdlcState&, role: const u8[:], agents_hx:
         let cap = utf8_floor_cut(csum, 400);
         format(tmp, "  ethos: ", csum[..cap], "\n");
     } else {
-        tmp.append("  ethos: synergy, perf-as-enabler (never benchmark-maxxing), 0 keywords, 0 new stdlib, 95/5 one-way, verified by default.\n");
+        tmp.append("  ethos: DX 95/5; synergy/fusion; no bench-tricking; remote_exp=auto-for-metal; 0 kw/0 new stdlib; apply/drop (revivable); run till queue empty.\n");
     }
     if role == "researcher" {
-        tmp.append("  role[researcher]: 3-Spectre Trio + Judge-Call hunting synergy/fusion/emergent-features/supersession (remote_exp=auto-for-metal); NEVER touch locked cones; emit numbered apply/drop Decision Card; pre-fold overlap check via 7-step Auto-Fold.\n");
+        tmp.append("  role[researcher]: 3-Spectre Trio + Judge-Call hunting synergy/fusion/emergent-features/supersession/revivals (remote_exp=auto-for-metal); NEVER touch locked cones; emit numbered apply/drop Decision Card; overlap-guarded apply.\n");
     } else if role == "verifier" {
         tmp.append("  role[verifier]: independent (verifier!=impl), fresh spec_hash/charter_hash, 0 mutants, 0 unwired islands, Layer-0 frozen, emit GEPA blame bits on reject.\n");
     } else {
-        tmp.append("  role[implementor]: claim disjoint cone, log FRICTION on real-metal blocks, run 3-round /ponytails + Semantic Compression + Generalization + 5-10 mutants (0 survivors), then `gmem wake --role=implementor --next`.\n");
+        tmp.append("  role[implementor]: claim disjoint cone, log FRICTION on real-metal blocks, 3-rd /ponytails+Gen+5-10 mutants (0 survivors), run till queue empty via `gmem wake --role=implementor --next`.\n");
     }
     let max_b: i64 = 780;
     if tmp.len > max_b {
@@ -1089,7 +1099,9 @@ fn sdlc_plan_render_str(st: const SdlcState&, out: u8[>..]&) {
     }
     out.append("\n## Active Tombstones (`KILL`)\n");
     for e in st.entities {
-        if sdlc_str(st, e.kind) == "KILL" || sdlc_str(st, e.status) == "KILLED" {
+        let ek = sdlc_str(st, e.kind);
+        let es = sdlc_str(st, e.status);
+        if ek == "KILL" || es == "KILLED" || es == "DROPPED" {
             let tch = sdlc_str(st, e.teach);
             format(out, "- `", sdlc_str(st, e.id), "`: ", sdlc_str(st, e.title));
             if tch.len > 0 { format(out, " [teach: ", tch, "]"); }
@@ -1275,7 +1287,7 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
                 format(res.msg, "invalid --supersede ", sid, " (kind=", sdlc_str(st, st.entities[sidx].kind), ", expected REQ); ");
             } else {
                 let s_st = sdlc_str(st, st.entities[sidx].status);
-                if s_st == "KILLED" || s_st == "MERGED" {
+                if s_st == "KILLED" || s_st == "DROPPED" || s_st == "MERGED" {
                     preflight_err = true;
                     format(res.msg, "invalid --supersede ", sid, " (already ", s_st, "); ");
                 }
@@ -1293,7 +1305,7 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
             let idx = sdlc_find_entity(st, id);
             if idx >= 0 {
                 let cur_s = sdlc_str(st, st.entities[idx].status);
-                if st.entities[idx].n_heads <= 1 && cur_s != "KILLED" && cur_s != "MERGED" &&
+                if st.entities[idx].n_heads <= 1 && cur_s != "KILLED" && cur_s != "DROPPED" && cur_s != "MERGED" &&
                    cur_s != "CONTRACTED" && cur_s != "CLAIMED" && cur_s != "IMPL_SUBMITTED" && cur_s != "VERIFIED" {
                     let cand_cone = sdlc_str(st, st.entities[idx].cone);
                     let cand_sum = sdlc_str(st, st.entities[idx].summary);
@@ -1359,7 +1371,7 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
         }
     };
 
-    // Step 1: `DraftSkip` skipped proposals (apply immediately to in-memory `st` so same-call `--accept` cannot race!).
+    // Step 1: `DraftSkip` / `--drop` parked proposals as `DROPPED` (revivable via `gmem sdlc revive`!).
     each_split(skip_csv, ',') { id_raw =>
         let id = trim(id_raw);
         if id.len > 0 {
@@ -1367,11 +1379,11 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
             sdlc_reset_event(ev);
             ev.kind.append("KILL");
             ev.id.append(id);
-            ev.status.append("KILLED");
+            ev.status.append("DROPPED");
             ev.actor.append(act_s);
             ev.tier.append(tier_s);
             ev.title.append(if idx >= 0 { sdlc_str(st, st.entities[idx].title) } else { id });
-            ev.summary.append("DraftSkip via gmem sdlc fold");
+            ev.summary.append("DraftSkip via gmem sdlc apply/fold");
             ev.teach.append(teach);
             if idx >= 0 { ev.prev.append(sdlc_str(st, st.entities[idx].head_hashes)); }
             if sdlc_emit_inbox(root_dir, ev, eh) {
@@ -1433,9 +1445,9 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
                     res.revival_err += 1;
                     format(res.msg, "unresolved MVReg conflict on ", id, "; ");
                     skip_accept = true;
-                } else if cur_s == "KILLED" {
+                } else if cur_s == "KILLED" || cur_s == "DROPPED" {
                     res.revival_err += 1;
-                    format(res.msg, "blocked killed_revival on ", id, "; ");
+                    format(res.msg, "blocked dropped_revival on ", id, " (use `gmem sdlc revive ", id, " --reason '...'`); ");
                     skip_accept = true;
                 } else if cur_s == "MERGED" || cur_s == "CONTRACTED" || cur_s == "CLAIMED" ||
                           cur_s == "IMPL_SUBMITTED" || cur_s == "VERIFIED" {
@@ -1491,10 +1503,110 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
                                  else if skip_csv.len > 0 { skip_csv }
                                  else { kill_csv };
     let fold_ok = res.revival_err == 0 && res.overlap_blocked == 0 && res.plan_ok;
-    res.episode_ok = sdlc_append_episode(root_dir, "fold", ep_target,
-        "fold", if fold_ok { "PASS" } else { "FAIL" },
+    let ep_op: const u8[:] = if accept_csv.len > 0 { "apply" } else if skip_csv.len > 0 || kill_csv.len > 0 { "drop" } else { "apply" };
+    res.episode_ok = sdlc_append_episode(root_dir, ep_op, ep_target,
+        "apply", if fold_ok { "PASS" } else { "FAIL" },
         steer, teach, st.active_charter.rev, st.mmr_root);
     return fold_ok;
+}
+
+// `53A-DROP-REVIVE`: Park/drop an idea with an explicit reason/unlock condition (revivable via `sdlc_revive`!).
+// Fail-closed: NEVER drops `CHARTER`, `LESSON`, `FRICTION`, `MERGED`, or conflicted (`n_heads > 1`) entities!
+fn sdlc_drop(root_dir: const u8[:], id: const u8[:], reason: const u8[:], actor: const u8[:],
+             is_human: bool, out_hash: u8[>..]&, err_out: u8[>..]&) -> bool {
+    out_hash.clear(); err_out.clear();
+    let r = trim(reason);
+    if id.len == 0 || r.len < 4 {
+        err_out.append("gmem sdlc drop: requires <id> and --reason '<why / unlock condition>' (>= 4 chars)");
+        return false;
+    }
+    var st = SdlcState {};
+    if !sdlc_load_state(root_dir, st) { err_out.append("corrupt ledger"); return false; }
+    let idx = sdlc_find_entity(st, id);
+    if idx >= 0 {
+        let ek = sdlc_str(st, st.entities[idx].kind);
+        let cur_s = sdlc_str(st, st.entities[idx].status);
+        if ek != "REQ" && ek != "KILL" {
+            format(err_out, "gmem sdlc drop: cannot drop kind=", ek, " (", id, ")");
+            return false;
+        }
+        if cur_s == "MERGED" {
+            format(err_out, "gmem sdlc drop: cannot drop MERGED ticket ", id);
+            return false;
+        }
+        if st.entities[idx].n_heads > 1 {
+            format(err_out, "gmem sdlc drop: unresolved MVReg conflict on ", id, " (resolve first)");
+            return false;
+        }
+    }
+    var ev = SdlcEvent { rev: if idx >= 0 { st.entities[idx].rev + 1 } else { 1 } };
+    ev.kind.append("KILL");
+    ev.id.append(id);
+    ev.status.append("DROPPED");
+    ev.actor.append(if actor.len > 0 { actor } else if is_human { "human" } else { "agent" });
+    ev.tier.append(if is_human { "user" } else { "draft" });
+    ev.title.append(if idx >= 0 { sdlc_str(st, st.entities[idx].title) } else { id });
+    ev.summary.append(r);
+    format(ev.teach, "drop:", r);
+    if idx >= 0 { ev.prev.append(sdlc_str(st, st.entities[idx].head_hashes)); }
+    if !sdlc_emit_inbox(root_dir, ev, out_hash) { err_out.append("inbox emit failed"); return false; }
+    if !sdlc_load_state(root_dir, st) { err_out.append("reload failed"); return false; }
+    let _ = sdlc_append_episode(root_dir, "drop", id, "drop", "DROPPED",
+                                if is_human { 3 } else { 0 }, ev.teach[..], st.active_charter.rev, st.mmr_root);
+    return true;
+}
+
+// `53A-DROP-REVIVE`: Reason-gated revival of a DROPPED/KILLED idea (never silently revives without `--reason`!).
+fn sdlc_revive(root_dir: const u8[:], id: const u8[:], reason: const u8[:], actor: const u8[:],
+               is_human: bool, out_hash: u8[>..]&, err_out: u8[>..]&) -> bool {
+    out_hash.clear(); err_out.clear();
+    let r = trim(reason);
+    if id.len == 0 || r.len < 4 {
+        err_out.append("gmem sdlc revive: requires <id> and --reason '<what changed>' (>= 4 chars)");
+        return false;
+    }
+    var st = SdlcState {};
+    if !sdlc_load_state(root_dir, st) { err_out.append("corrupt ledger"); return false; }
+    let idx = sdlc_find_entity(st, id);
+    if idx < 0 { format(err_out, "gmem sdlc revive: unknown id ", id); return false; }
+    let ek = sdlc_str(st, st.entities[idx].kind);
+    if ek != "REQ" && ek != "KILL" {
+        format(err_out, "gmem sdlc revive: cannot revive kind=", ek, " (", id, ")");
+        return false;
+    }
+    if st.entities[idx].n_heads > 1 {
+        format(err_out, "gmem sdlc revive: unresolved MVReg conflict on ", id, " (resolve first)");
+        return false;
+    }
+    let cur_s = sdlc_str(st, st.entities[idx].status);
+    if cur_s != "KILLED" && cur_s != "DROPPED" {
+        format(err_out, "gmem sdlc revive: ", id, " is ", cur_s, " (expected DROPPED|KILLED)");
+        return false;
+    }
+    var ev = SdlcEvent { rev: st.entities[idx].rev + 1 };
+    ev.kind.append("REQ");
+    ev.id.append(id);
+    ev.status.append(if is_human { "CONTRACTED" } else { "PROPOSED" });
+    ev.actor.append(if actor.len > 0 { actor } else if is_human { "human" } else { "agent" });
+    ev.tier.append(if is_human { "user" } else { "draft" });
+    ev.stage.append(sdlc_str(st, st.entities[idx].stage));
+    ev.cone.append(sdlc_str(st, st.entities[idx].cone));
+    ev.title.append(sdlc_str(st, st.entities[idx].title));
+    let old_sum = sdlc_str(st, st.entities[idx].summary);
+    if old_sum.len > 0 { format(ev.summary, old_sum, " [revived: ", r, "]"); }
+    else { format(ev.summary, "[revived: ", r, "]"); }
+    ev.deps.append(sdlc_str(st, st.entities[idx].deps));
+    ev.prev.append(sdlc_str(st, st.entities[idx].head_hashes));
+    format(ev.teach, "revive:", r);
+    var sh: u8[>..] = [];
+    sdlc_compute_ev_hash(ev, sh);
+    if sh.len >= 16 { ev.spec_hash.append(sh[..16]); }
+    if !sdlc_emit_inbox(root_dir, ev, out_hash) { err_out.append("inbox emit failed"); return false; }
+    if !sdlc_load_state(root_dir, st) { err_out.append("reload failed"); return false; }
+    let _ = sdlc_append_episode(root_dir, "revive", id, sdlc_str(st, st.entities[idx].stage),
+                                ev.status[..], if is_human { 3 } else { 0 },
+                                ev.teach[..], st.active_charter.rev, st.mmr_root);
+    return true;
 }
 
 // Shared entity status rollup helper (`sdlc_format_status` + `sdlc_format_stats`).
@@ -1516,7 +1628,7 @@ fn sdlc_count_entities(st: const SdlcState&) -> SdlcEntityCounts {
         let s = sdlc_str(st, e.status);
         if s == "MERGED" { c.done += 1; }
         else if s == "CLAIMED" || s == "IMPL_SUBMITTED" || s == "VERIFIED" { c.in_prog += 1; }
-        else if s == "KILLED" { c.killed += 1; }
+        else if s == "KILLED" || s == "DROPPED" { c.killed += 1; }
         else { c.planned += 1; }
         if e.mutants > 0 { c.mut_surv += e.mutants; }
     }
@@ -1563,7 +1675,7 @@ fn sdlc_format_status(st: const SdlcState&, as_json: bool, out: u8[>..]&) {
         if shown >= 10 { break; }
         if sdlc_str(st, e.kind) != "REQ" { continue; }
         let es = sdlc_str(st, e.status);
-        if es == "MERGED" || es == "KILLED" { continue; }
+        if es == "MERGED" || es == "KILLED" || es == "DROPPED" { continue; }
         format(out, "  - ", sdlc_str(st, e.id), " [", es, "] ", sdlc_str(st, e.title), "\n");
         shown += 1;
     }

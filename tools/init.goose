@@ -5,10 +5,11 @@ import std, os, fs, cli, cas;
 #import_file "../.agents/skills/tla-review/SKILL.md" as EMBED_SKILL_TLA_REVIEW;
 
 fn print_usage() {
-    print("usage: goose init [dir] [--name NAME] [--force] [--agentic] [--skills] [--global-skills]\n\n",
+    print("usage: goose init [dir] [--name NAME] [--force] [--agentic] [--ide antigravity|claude] [--skills] [--global-skills]\n\n",
           "Scaffolds lib.goose, main.goose, test/main_test.goose, and build.goose in `dir` (default `.`).\n",
-          "With `--agentic`, adds minimalist 3-root-entry agentic scaffold: AGENTS.md sentinel, .mcp.json,\n",
-          "and self-contained .gfork/{.gitignore,.gitattributes,store.v1,sdlc.jsonl} (NO root spam).\n");
+          "With `--agentic`, adds minimalist agentic scaffold: AGENTS.md sentinel, .mcp.json,\n",
+          "self-contained .gfork/{.gitignore,.gitattributes,store.v1,sdlc.jsonl}, and portable pure-Goose wake hooks\n",
+          "(`.agents/hooks.json` for Antigravity or `.claude/settings.json` with `--ide claude`).\n");
 }
 
 fn write_if_new(path: const u8[:], content: const u8[:], force: bool) -> bool, bool {
@@ -103,7 +104,10 @@ fn merge_mcp_json(path: const u8[:], force: bool) -> bool {
     return write_file(path, fresh[..]);
 }
 
-fn init_agentic_scaffold(dir: const u8[:], with_skills: bool, global_skills: bool, force: bool) -> i64, bool {
+const HOOKS_ANTIGRAVITY_JSON: const u8[:] = "{\n  \"gmem-auto-wake\": {\n    \"SessionStart\": [{\"type\": \"command\", \"command\": \"gmem sdlc hook\", \"timeout\": 10}],\n    \"PreInvocation\": [{\"type\": \"command\", \"command\": \"gmem sdlc hook\", \"timeout\": 10}]\n  }\n}\n";
+const HOOKS_CLAUDE_JSON: const u8[:] = "{\n  \"hooks\": {\n    \"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"gmem sdlc hook\", \"timeout\": 10}]}],\n    \"PostCompact\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"gmem sdlc hook\", \"timeout\": 10}]}]\n  }\n}\n";
+
+fn init_agentic_scaffold(dir: const u8[:], ide: const u8[:], with_skills: bool, global_skills: bool, force: bool) -> i64, bool {
     var created: i64 = 0;
     var gdir: u8[>..] = []; fs::join(gdir, dir, ".gfork");
     if !fs::make_dirs(gdir[..]) { return 0, false; }
@@ -124,6 +128,23 @@ fn init_agentic_scaffold(dir: const u8[:], with_skills: bool, global_skills: boo
     var p_mc: u8[>..] = []; fs::join(p_mc, dir, ".mcp.json");
     if !merge_agents_sentinel(p_ag[..]) || !merge_mcp_json(p_mc[..], force) { return created, false; }
     created += 2;
+
+    // `53A-WAKE-HOOK`: Portable pure-Goose auto-wake hooks (zero PowerShell/Python required in consumer repos!).
+    if ide == "claude" {
+        var cdir: u8[>..] = []; fs::join(cdir, dir, ".claude");
+        if !fs::make_dirs(cdir[..]) { return created, false; }
+        var p_cs: u8[>..] = []; fs::join(p_cs, cdir[..], "settings.json");
+        let w_cs, ok_cs = write_if_new(p_cs[..], HOOKS_CLAUDE_JSON, force);
+        if !ok_cs { return created, false; }
+        if w_cs { created += 1; }
+    } else {
+        var adir: u8[>..] = []; fs::join(adir, dir, ".agents");
+        if !fs::make_dirs(adir[..]) { return created, false; }
+        var p_hj: u8[>..] = []; fs::join(p_hj, adir[..], "hooks.json");
+        let w_hj, ok_hj = write_if_new(p_hj[..], HOOKS_ANTIGRAVITY_JSON, force);
+        if !ok_hj { return created, false; }
+        if w_hj { created += 1; }
+    }
 
     // Opt-in portable skills (`--skills` local or `--global-skills` `~/.agents/skills`): embeds ONLY the 2 portable skills!
     if with_skills || global_skills {
@@ -153,6 +174,8 @@ fn main() {
     var dir: u8[>..] = [];
     dir.append(".");
     var name: u8[>..] = [];
+    var ide: u8[>..] = [];
+    ide.append("antigravity");
     var force = false;
     var agentic = false;
     var with_skills = false;
@@ -166,6 +189,11 @@ fn main() {
         if a == "--agentic" { agentic = true; i += 1; continue; }
         if a == "--skills" { agentic = true; with_skills = true; i += 1; continue; }
         if a == "--global-skills" { agentic = true; global_skills = true; i += 1; continue; }
+        if a == "--ide" {
+            if i + 1 >= av.len { eprint("goose init: --ide requires antigravity|claude"); exit(2); }
+            ide.clear(); ide.append(av[i + 1]); agentic = true; i += 2; continue;
+        }
+        if starts_with(a, "--ide=") { ide.clear(); ide.append(a[6..]); agentic = true; i += 1; continue; }
         if a == "--name" {
             if i + 1 >= av.len { eprint("goose init: --name requires a project name"); exit(2); }
             name.clear(); name.append(av[i + 1]); i += 2; continue;
@@ -215,7 +243,11 @@ fn main() {
         if !ok0 || !ok1 || !ok2 || !ok3 { eprint("goose init: failed writing scaffold files"); exit(1); }
         if w0 { created += 1; } if w1 { created += 1; } if w2 { created += 1; } if w3 { created += 1; }
     } else {
-        let ac, ok_a = init_agentic_scaffold(dir[..], with_skills, global_skills, force);
+        if ide[..] != "antigravity" && ide[..] != "claude" {
+            eprint("goose init: unknown --ide `", ide[..], "` (expected antigravity|claude)");
+            exit(2);
+        }
+        let ac, ok_a = init_agentic_scaffold(dir[..], ide[..], with_skills, global_skills, force);
         if !ok_a { eprint("goose init --agentic: failed writing agentic scaffold"); exit(1); }
         created += ac;
     }
