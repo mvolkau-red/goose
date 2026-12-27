@@ -50,6 +50,14 @@ struct KtlsRekeySlot {
     sec_len: u8     = 0,
 }
 
+// `53B-SEC-CLUSTER`: Lazily allocated mTLS verified peer cert identity (extracted pre-kTLS `SSL_free`!).
+struct PeerCertInfo {
+    spiffe:     u8[128] = [0; 128],
+    spiffe_len: i32     = 0,
+    sha256:     u8[32]  = [0; 32],
+    has_sha256: bool    = false,
+}
+
 const H2_FLOW_MAX_STREAMS: i64 = 16;
 
 // On-demand 256 KiB HTTP/2 flow-control queue buffer (allocated ONLY when a peer
@@ -1032,6 +1040,9 @@ root struct Ctx {
     br_ws:        brotli::BrotliWorkspace[>..]  = [],
     gz_ws:        gzip::GzipWorkspace[>..]      = [],
     db_path:      u8[>..]                       = [],
+    peer_spiffe:  u8[>..]                       = [],
+    peer_sha256:  u8[32]                        = [0; 32],
+    has_peer_sha: bool                          = false,
     push_scopes:  PushSlotScope[>..]            = [],
     pending_wr:   dictionary<i64, PendingWrite> = dictionary<i64, PendingWrite> {},
 }
@@ -2058,6 +2069,11 @@ fn auth_token(c: const Ctx&) -> const u8[:] {
 }
 fn db_read(c: const Ctx&) -> i64 = c.rdb_handle;
 fn db_write_handle(c: const Ctx&) -> i64 = if c.wdb_handle != 0 { c.wdb_handle } else { c.rdb_handle };
+fn peer_spiffe_uri(c: const Ctx&) -> const u8[:] = c.peer_spiffe[..];
+fn peer_cert_sha256(c: const Ctx&) -> const u8[:], bool {
+    if !c.has_peer_sha { return c.peer_sha256[..0], false; }
+    return c.peer_sha256[..], true;
+}
 fn set_gfork_lsn(c: Ctx&, lsn: u64) { c.gfork_lsn = lsn; }
 pure fn accept_encoding(c: const Ctx&) -> u8 = c.accept_enc;
 pure fn is_draining(c: const Ctx&) -> bool = c.draining;
@@ -2234,24 +2250,29 @@ struct ServerCfg {
     db_path:           u8[] = "",
     tls_cert:          u8[] = "",
     tls_key:           u8[] = "",
+    tls_ca:            u8[] = "",
 }
 
-// Stage 53B (`53B-TLS1`): Cross-platform TLS 1.3 server context (`tls_crypto` + ALPN h2/http1.1 + kTLS keylog).
-fn tls_ctx_from_files(cert_path: const u8[:], key_path: const u8[:]) -> i64 {
-    if cert_path.len == 0 || key_path.len == 0 { return 0; }
-    var cert_pem: u8[>..] = [];
-    var key_pem: u8[>..] = [];
-    defer secure_zero(key_pem[..]);
-    if !read_file(cert_path, cert_pem) || !read_file(key_path, key_pem) { return 0; }
-    let h = tls_crypto::raw_ctx_new(1, 0, 1, "", cert_pem[..], key_pem[..]);
-    if h == 0 { return 0; }
-    let _ = tls_crypto::raw_ctx_set_alpn(h, "\x02h2\x08http/1.1");
-    let _ = tls_crypto::raw_ctx_enable_ktls_keylog(h);
-    return h as! i64;
+// Stage 53B (`53B-TLS1` + `53B-SEC-CLUSTER`): Cross-platform TLS 1.3 server context
+// (`tls_crypto` + optional mTLS `ca_path` + ALPN h2/http1.1 + kTLS keylog).
+fn tls_ctx_from_files(cert_path: const u8[:], key_path: const u8[:], ca_path: const u8[:] = "") -> i64 {
+    return tls_crypto::reloader_build_ctx(cert_path, key_path, ca_path, true) as! i64;
 }
 
 fn tls_ctx_free(ctx: i64) {
     if ctx != 0 { tls_crypto::raw_ctx_free(ctx as! u64); }
+}
+
+type TlsCertReloader = tls_crypto::TlsCertReloader;
+fn tls_reloader_init(r: TlsCertReloader&, cert_path: const u8[:], key_path: const u8[:],
+                     ca_path: const u8[:] = "", enable_alpn_ktls: bool = true) -> bool {
+    return tls_crypto::tls_reloader_init(r, cert_path, key_path, ca_path, enable_alpn_ktls);
+}
+fn tls_reloader_poll(r: TlsCertReloader&, force: bool = false) -> bool {
+    return tls_crypto::tls_reloader_poll(r, force);
+}
+fn tls_reloader_close(r: TlsCertReloader&) {
+    tls_crypto::tls_reloader_close(r);
 }
 
 pure fn parse_db_engine(s: const u8[:]) -> i64, bool {
@@ -2289,6 +2310,7 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
     var db_path:  u8[>..] = [];
     var tls_cert: u8[>..] = [];
     var tls_key:  u8[>..] = [];
+    var tls_ca:   u8[>..] = [];
     // Support ROUX_ADDRESS / ROUX_PORT / ROUX_WORKERS / ROUX_DATABASE env vars for dragrace & container harness parity.
     var ev: u8[>..] = [];
     if env("ROUX_ADDRESS", ev) && ev.len > 0 { host.clear(); host.append(ev[..]); }
@@ -2310,6 +2332,8 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
     if env("ROUX_TLS_CERT", ev) && ev.len > 0 { tls_cert.clear(); tls_cert.append(ev[..]); }
     ev.clear();
     if env("ROUX_TLS_KEY", ev) && ev.len > 0 { tls_key.clear(); tls_key.append(ev[..]); }
+    ev.clear();
+    if env("ROUX_TLS_CA", ev) && ev.len > 0 { tls_ca.clear(); tls_ca.append(ev[..]); }
     ev.clear();
     if env("ROUX_MAX_CONNS", ev) {
         let mv, mok = parse_int(ev[..]);
@@ -2355,6 +2379,10 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
             tls_key.clear(); tls_key.append(av[i + 1]);
             i += 2; continue;
         }
+        if av[i] == "--tls-ca" && i + 1 < av.len {
+            tls_ca.clear(); tls_ca.append(av[i + 1]);
+            i += 2; continue;
+        }
         if av[i] == "--max-conns" && i + 1 < av.len {
             let m, ok = parse_int(av[i + 1]);
             if ok && m > 0 { max_conns = m; }
@@ -2375,7 +2403,7 @@ fn parse_cli(def_port: i64, def_workers: i64, def_allow_quit: bool, use_db: bool
     }
     return ServerCfg {
         port: port, workers: workers, db_engine: db_engine, max_conns: max_conns, allow_quit: allow_quit, use_db: use_db, enable_gz: enable_gz,
-        host: host[..], db_path: db_path[..], tls_cert: tls_cert[..], tls_key: tls_key[..],
+        host: host[..], db_path: db_path[..], tls_cert: tls_cert[..], tls_key: tls_key[..], tls_ca: tls_ca[..],
     };
 }
 
@@ -2551,6 +2579,32 @@ fn tls_handle_ctrl_cold(ring: i64, sidx: i64, g: i64, aux: i64, ev_len: i64,
     return false;
 }
 
+// `53B-SEC-CLUSTER`: Extracts verified mTLS peer cert SHA-256 + SPIFFE URI BEFORE kTLS `SSL_free`!
+#cold
+fn tls_capture_peer_cert_cold(sidx: i64, th: u64, slot_peer_idx: i32[>..]&,
+                              peer_pool: bitmap_pool<PeerCertInfo>&) {
+    var sha: u8[>..] = [];
+    let got_sha = tls_crypto::raw_conn_peer_cert_sha256(th, sha) == 1 && sha.len == 32;
+    var spiffe: u8[>..] = [];
+    let got_spiffe = tls_crypto::raw_conn_peer_spiffe_uri(th, spiffe) && spiffe.len <= 128;
+    if !got_sha && !got_spiffe { return; }
+    if sidx >= slot_peer_idx.len { slot_peer_idx.resize(sidx + 1, -1); }
+    if slot_peer_idx[sidx] >= 0 {
+        bp_free(peer_pool, slot_peer_idx[sidx]);
+        slot_peer_idx[sidx] = -1;
+    }
+    let pi = bp_alloc(peer_pool, PeerCertInfo { .. });
+    if got_sha {
+        copy_from(peer_pool.items[pi].sha256[..], sha[0..32]);
+        peer_pool.items[pi].has_sha256 = true;
+    }
+    if got_spiffe {
+        copy_from(peer_pool.items[pi].spiffe[0..spiffe.len], spiffe[..]);
+        peer_pool.items[pi].spiffe_len = spiffe.len as! i32;
+    }
+    slot_peer_idx[sidx] = pi as! i32;
+}
+
 // Drives TLS 1.3 handshake (record-framed for exact `rx_app_recs` accounting + Handshake-Dropped kTLS)
 // and steady-state memory-BIO fallback decryption when kTLS is unavailable.
 // Returns `1` (TLS ready; process `plain_out` / send `wire_tx_out`), `0` (handshake needs more bytes), `-1` (fatal).
@@ -2558,6 +2612,7 @@ fn tls_handle_ctrl_cold(ring: i64, sidx: i64, g: i64, aux: i64, ev_len: i64,
 fn tls_step_rx_cold(ring: i64, sidx: i64, g: i64, in_bytes: const u8[:],
                     slots: ConnSlot[>..]&, rem_pool: bitmap_pool<RemBuf>&,
                     h2_pool: bitmap_pool<H2ConnState>&, ktls_pool: bitmap_pool<KtlsRekeySlot>&,
+                    slot_peer_idx: i32[>..]&, peer_pool: bitmap_pool<PeerCertInfo>&,
                     raw_in: u8[>..]&, plain_out: u8[>..]&, wire_tx_out: u8[>..]&) -> i32 {
     wire_tx_out.clear();
     let th = slots[sidx].tls_ssl as! u64;
@@ -2597,8 +2652,9 @@ fn tls_step_rx_cold(ring: i64, sidx: i64, g: i64, in_bytes: const u8[:],
             }
             return 0;
         }
-        // Handshake complete! Check ALPN before processing any pipelined app records.
+        // Handshake complete! Capture verified mTLS peer cert BEFORE kTLS drops `SSL*`, and check ALPN.
         slots[sidx].tls_ready = true;
+        tls_capture_peer_cert_cold(sidx, th, slot_peer_idx, peer_pool);
         var alpn: u8[>..] = [];
         tls_crypto::raw_conn_alpn(th, alpn);
         if alpn[..] == "h2" {
@@ -2952,7 +3008,10 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                                             writer_tid: i64, db_path: const u8[:], use_db: bool,
                                             allow_quit: bool, db_engine: i64 = 0,
                                             slowloris_override_sec: i64 = 0,
-                                            tls_ctx: i64 = 0, max_conns: i64 = 0) {
+                                            tls_ctx: i64 = 0, max_conns: i64 = 0,
+                                            tls_cert_path: const u8[:] = "",
+                                            tls_key_path: const u8[:] = "",
+                                            tls_ca_path: const u8[:] = "") {
     var ctx = Ctx {
         wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid, db_engine: db_engine,
         next_seq: 1000 + wid * 1000000, enable_gz: GZ, allow_quit: allow_quit, ..
@@ -2971,9 +3030,17 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     let def_slots = auto_ring_slots(max_conns, env_max_c, compact_rss, TARGET_OS == "windows");
     let rx_bufs = env_i64_or("GOOSE_RX_BUFS", def_rx_bufs, 32, 32768);
     let rx_sz = env_i64_or("GOOSE_RX_BUF_SIZE", def_rx_sz, 2048, 65536);
+    var tls_reloader = TlsCertReloader {};
+    let own_tls_reloader = tls_ctx == 0 && tls_cert_path.len > 0 && tls_key_path.len > 0;
+    var active_tls_ctx = tls_ctx;
+    if own_tls_reloader {
+        assert(tls_reloader_init(tls_reloader, tls_cert_path, tls_key_path, tls_ca_path, true));
+        active_tls_ctx = tls_reloader.ctx_h as! i64;
+    }
+    defer if own_tls_reloader { tls_reloader_close(tls_reloader); }
     let ring = io_ring::ring_new(def_slots, rx_bufs, rx_sz);
     assert(ring > 0);
-    if tls_ctx != 0 { let _ = io_ring::set_keep_fd(ring, true); }
+    if active_tls_ctx != 0 { let _ = io_ring::set_keep_fd(ring, true); }
     let tx_cap = env_i64_or("GOOSE_TX_CAP", 262144, 4096, 67108864);
     let _ = io_ring::set_tx_cap(ring, tx_cap);
     let slowloris_sec = (if slowloris_override_sec > 0 { slowloris_override_sec }
@@ -3000,13 +3067,15 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     let bound_port = io_ring::local_port(ring);
     if wid == 0 {
         print("READY ", bound_port, " backend=", io_ring::backend_name(ring),
-              if tls_ctx != 0 { " tls=1.3" } else { "" });
+              if active_tls_ctx != 0 { " tls=1.3" } else { "" });
     }
 
     var slots: ConnSlot[>..] = [];
     let conn_credit_cap = env_i64_or("GOOSE_CONN_CREDIT", 64, 1, 4096);
     var slot_credits: ilp::CreditWindow[>..] = [];
     var slot_tenants: u64[>..] = [];
+    var slot_peer_idx: i32[>..] = [];
+    var peer_pool = bitmap_pool<PeerCertInfo> {};
     var cold_close: i64[>..] = [];
     var cold_release: i64[>..] = [];
     var cold_resumed: i64[>..] = [];
@@ -3037,7 +3106,22 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     var wait_now_ns: i64 = boot_ns;
     var now_sec: u32 = 1;
     var next_sweep_ns: i64 = boot_ns + 15625000; // 1/64 s (~15.6 ms) chunked sweep interval!
+    var next_reload_ns: i64 = boot_ns + 1000000000; // 1 Hz SIGHUP + mtime hot cert reload check
     var sweep_cursor: i64 = 0;
+
+    fn bind_ctx_peer_cert(sidx: i64) {
+        if unlikely(sidx >= 0 && sidx < slot_peer_idx.len && slot_peer_idx[sidx] >= 0) {
+            let pi = slot_peer_idx[sidx] as i64;
+            ctx.peer_spiffe.clear();
+            let sl = peer_pool.items[pi].spiffe_len as i64;
+            if sl > 0 { ctx.peer_spiffe.append(peer_pool.items[pi].spiffe[0..sl]); }
+            ctx.has_peer_sha = peer_pool.items[pi].has_sha256;
+            if ctx.has_peer_sha { copy_from(ctx.peer_sha256[..], peer_pool.items[pi].sha256[..]); }
+        } else if unlikely(ctx.has_peer_sha || ctx.peer_spiffe.len > 0) {
+            ctx.peer_spiffe.clear();
+            ctx.has_peer_sha = false;
+        }
+    }
 
     fn release_aux(sidx: i64) {
         if sidx < 0 || sidx >= slots.len { return; }
@@ -3090,6 +3174,10 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         slots[sidx].recv_muted = false;
         if sidx < slot_credits.len { slot_credits[sidx] = ilp::credit_new(conn_credit_cap); }
         if sidx < slot_tenants.len { slot_tenants[sidx] = 0; }
+        if sidx < slot_peer_idx.len && slot_peer_idx[sidx] >= 0 {
+            bp_free(peer_pool, slot_peer_idx[sidx]);
+            slot_peer_idx[sidx] = -1;
+        }
         if sidx < ctx.push_scopes.len { ctx.push_scopes[sidx] = PushSlotScope {}; }
     }
 
@@ -3158,6 +3246,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.paused = false;
         ctx.upgrade_mode = CONN_HTTP;
         ctx.ws_opcode = 0;
+        bind_ctx_peer_cert(sidx);
         let p = ctx_path(ctx);
         dispatch_with_shedder(ctx, shed_on, shedder, p) { c => F(c); };
         if ctx.upgrade_mode != CONN_HTTP { slots[sidx].conn_mode = ctx.upgrade_mode; }
@@ -3214,6 +3303,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.h2_in_if_none_match.clear(); ctx.h2_in_if_none_match.append(h2r.if_none_match[0..h2r.if_none_match_len as i64]);
         ctx.h2_in_range.clear(); ctx.h2_in_range.append(h2r.range[0..h2r.range_len as i64]);
         ctx.h2_in_body.clear(); ctx.h2_in_body.append(h2r.body[0..h2r.body_len as i64]);
+        bind_ctx_peer_cert(sidx);
         dispatch_with_shedder(ctx, shed_on, shedder, path) { c => F(c); };
         if ctx.upgrade_mode != CONN_HTTP { slots[sidx].conn_mode = ctx.upgrade_mode; }
         ctx.h2_flow_on = false;
@@ -3428,6 +3518,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             ctx.p_off = off + req.path_off;   ctx.p_len = req.path_len;
             ctx.q_off = off + req.query_off;  ctx.q_len = req.query_len;
             ctx.b_off = off + req.body_off;   ctx.b_len = req.body_len;
+            bind_ctx_peer_cert(sidx);
             dispatch_with_shedder(ctx, shed_on, shedder, ctx_path(ctx)) { c => F(c); };
             if ctx.upgrade_mode != CONN_HTTP {
                 slots[sidx].conn_mode = ctx.upgrade_mode;
@@ -3657,6 +3748,12 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 if si >= 0 && si < slots.len && slots[si].fd >= 0 { close_conn(si, slots[si].gen); }
             }
         }
+        if unlikely(own_tls_reloader && wait_now_ns >= next_reload_ns) {
+            next_reload_ns = wait_now_ns + 1000000000;
+            if tls_reloader_poll(tls_reloader) {
+                active_tls_ctx = tls_reloader.ctx_h as! i64;
+            }
+        }
         var ei: i64 = 0;
         while ei < nev {
             let k = ev_kinds[ei];
@@ -3676,7 +3773,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     if slots[sidx].tls_ready && slots[sidx].rem_idx >= 0 { take_rem(sidx); }
                     let rx_v = io_ring::rx_view(lease);
                     let trc = tls_step_rx_cold(ring, sidx, g, rx_v, slots, rem_pool, h2_pool, ktls_pool,
-                                               tls_raw, ctx.rbuf, tls_tx);
+                                               slot_peer_idx, peer_pool, tls_raw, ctx.rbuf, tls_tx);
                     io_ring::release(lease);
                     if trc < 0 {
                         close_conn(sidx, g);
@@ -3703,6 +3800,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                         if ctx.rbuf.len == 0 {
                             if !io_ring::submit_recv(ring, sidx, g) { close_conn(sidx, g); }
                         } else if slots[sidx].conn_mode == CONN_WS {
+                            bind_ctx_peer_cert(sidx);
                             let ws_rc = handle_ws_proactor_cold(ring, sidx, g, ctx, slots, rem_pool, now_sec, tls_tx) { c => F(c); };
                             if ws_rc == 0 { close_conn(sidx, g); }
                             else if ws_rc < 0 { release_aux(sidx); }
@@ -3711,7 +3809,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                         } else {
                             if !slots[sidx].seen_data && ctx.rbuf.len >= 4 {
                                 slots[sidx].seen_data = true;
-                                if tls_ctx == 0 && ctx.rbuf[0..4] == "PRI " {
+                                if active_tls_ctx == 0 && ctx.rbuf[0..4] == "PRI " {
                                     slots[sidx].is_h2 = true;
                                     slots[sidx].h2_idx = bp_alloc(h2_pool, H2ConnState { .. }) as! i32;
                                 }
@@ -3727,6 +3825,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     reset_buf_shrink(ctx.rbuf);
                     if slots[sidx].rem_idx >= 0 { take_rem(sidx); }
                     let _ = io_ring::consume_into(lease, ctx.rbuf);
+                    bind_ctx_peer_cert(sidx);
                     let ws_rc = handle_ws_proactor_cold(ring, sidx, g, ctx, slots, rem_pool, now_sec, tls_tx) { c => F(c); };
                     if ws_rc == 0 { close_conn(sidx, g); }
                     else if ws_rc < 0 { release_aux(sidx); }
@@ -3755,7 +3854,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                             let rv = io_ring::rx_view(lease);
                             if rv.len >= 4 {
                                 slots[sidx].seen_data = true;
-                                if tls_ctx == 0 && rv[0..4] == "PRI " {
+                                if active_tls_ctx == 0 && rv[0..4] == "PRI " {
                                     slots[sidx].is_h2 = true;
                                     slots[sidx].h2_idx = bp_alloc(h2_pool, H2ConnState { .. }) as! i32;
                                 } else {
@@ -3787,7 +3886,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 }
                 if !slots[sidx].seen_data && ctx.rbuf.len >= 4 {
                     slots[sidx].seen_data = true;
-                    if tls_ctx == 0 && ctx.rbuf[0..4] == "PRI " {
+                    if active_tls_ctx == 0 && ctx.rbuf[0..4] == "PRI " {
                         slots[sidx].is_h2 = true;
                         slots[sidx].h2_idx = bp_alloc(h2_pool, H2ConnState { .. }) as! i32;
                     }
@@ -3806,8 +3905,8 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     release_aux(sidx);
                 }
                 var ssl_h: i64 = 0;
-                if unlikely(tls_ctx != 0) {
-                    let th = tls_crypto::raw_conn_new(tls_ctx as! u64, 1, "", "");
+                if unlikely(active_tls_ctx != 0) {
+                    let th = tls_crypto::raw_conn_new(active_tls_ctx as! u64, 1, "", "");
                     if th == 0 {
                         io_ring::submit_close(ring, sidx, g);
                         ei += 1;
@@ -3861,10 +3960,12 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
 // H2+TLS, WSS, and SSE workloads through `serve_worker_proactor` (`53B-TLS1` deleted `serve_worker_tls`!).
 fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i64, writer_tid: i64,
                         db_path: const u8[:], use_db: bool, allow_quit: bool, enable_gz: bool,
-                        tls_ctx: i64, db_engine: i64 = 0, max_conns: i64 = 0) {
+                        tls_ctx: i64, db_engine: i64 = 0, max_conns: i64 = 0,
+                        tls_cert_path: const u8[:] = "", tls_key_path: const u8[:] = "",
+                        tls_ca_path: const u8[:] = "") {
     if enable_gz {
-        serve_worker_proactor<true>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns) { c => F(c); };
+        serve_worker_proactor<true>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns, tls_cert_path, tls_key_path, tls_ca_path) { c => F(c); };
     } else {
-        serve_worker_proactor<false>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns) { c => F(c); };
+        serve_worker_proactor<false>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns, tls_cert_path, tls_key_path, tls_ca_path) { c => F(c); };
     }
 }

@@ -1473,11 +1473,14 @@ fn finish_sync_from_peer<D>(dst: VsrReplica&, src: const VsrReplica&,
 
 // Stage 32D 2-arg `match r.role, msg.kind` handler — 1:1 isomorphic to `@spec` `gfork_vsr`!
 // Returns >= 0 (`peer_id`) when caller must call `finish_sync_from_peer(r, peers[peer_id], ...)`.
+// `53B-SEC-CLUSTER`: When `auth_peer_id >= 0`, binds `msg.from_id == auth_peer_id` fail-closed!
 fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                  mlog: merkle_log::MerkleLog&, net: VsrNet&, s: sim::Sim&,
                  msg: const VsrMsg&, key: const u8[:], val: const u8[:],
-                 tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> i64 {
+                 tr: trace_ir::TraceLog&, mono_now: time::MonoNs,
+                 auth_peer_id: i64 = -1) -> i64 {
     if r.state.halted || msg.from_id < 0 || msg.from_id >= r.n_replicas { return -1; }
+    if auth_peer_id >= 0 && msg.from_id != auth_peer_id { return -1; }
     var need_sync_from: i64 = -1;
     match r.role, msg.kind {
         .Normal, .Prepare => {

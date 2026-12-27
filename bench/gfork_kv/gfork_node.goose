@@ -7,7 +7,7 @@
 // Usage:
 //   gfork_node --port 19101 --data .work/node1.img --dir .work --shards 4 --durability quorum|volatile
 //   gfork_node --node-id 0 --port 19101 --peer 127.0.0.1:19102 --peer 127.0.0.1:19103 --data .work/n0.img
-import std, os, fs, sim, time, binary, crypto, csr, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_vsr, merkle_log, trace_ir, learner, io_ring, tcp, tls_crypto;
+import std, os, fs, sim, time, binary, blake3, crypto, csr, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_vsr, merkle_log, cert_admit, trace_ir, learner, io_ring, tcp, tls_crypto;
 
 const NODE_MAX_SLOTS:      i64 = 1024;
 const NODE_MAX_PEERS:      i64 = 5;
@@ -30,11 +30,20 @@ root struct NodeConfig {
     max_conns:        i64        = 0,
     max_active_conns: i64        = 1000,
     idle_timeout_ms:  i64        = 60000,
-    auth_token:       u8[>..]    = [],
-    tls_cert:         u8[>..]    = [],
-    tls_key:          u8[>..]    = [],
-    tls_ca:           u8[>..]    = [],
-    node_id:          i64        = 0,
+    auth_token:         u8[>..]    = [],
+    peer_token:         u8[>..]    = [],
+    tls_cert:           u8[>..]    = [],
+    tls_key:            u8[>..]    = [],
+    tls_ca:             u8[>..]    = [],
+    peer_spiffe_prefix: u8[>..]    = [],
+    admit_pub_key:      u8[>..]    = [],
+    admit_spec_lock:    u8[>..]    = [],
+    self_bin:           u8[>..]    = [],
+    multi_tenant:       bool       = false,
+    allow_insecure_bind: bool      = false,
+    peer_pin_set:       bool[6]    = [false; 6],
+    peer_pins:          u8[32][6]  = [[0; 32]; 6],
+    node_id:            i64        = 0,
     is_witness:       bool       = false,
     witness_mask:     u64        = 0,
     peer_ports:        i64[>..]      = [],
@@ -64,7 +73,89 @@ fn add_peer_arg(cfg: NodeConfig&, peer_hosts: csr::CsrBytes&, spec: const u8[:])
     cfg.peer_explicit_ids.push(explicit_id);
 }
 
+pure fn is_loopback_host(h: const u8[:]) -> bool {
+    return h == "127.0.0.1" || h == "::1" || eq_ignore_ascii_case(h, "localhost");
+}
+
+pure fn hex_nibble_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return b - '0'; }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10; }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10; }
+    return -1;
+}
+
+fn parse_peer_pin_arg(cfg: NodeConfig&, spec: const u8[:]) -> bool {
+    let eq = find(spec, "=");
+    if eq <= 0 || spec.len - (eq + 1) != 64 { return false; }
+    let pid, ok_id = parse_int(spec[..eq]);
+    if !ok_id || pid < 0 || pid >= gfork_vsr::MAX_REPLICAS { return false; }
+    let hx = spec[eq + 1..];
+    var dig: u8[32] = [0; 32];
+    for i in 0..32 {
+        let hi = hex_nibble_val(hx[i * 2]);
+        let lo = hex_nibble_val(hx[i * 2 + 1]);
+        if hi < 0 || lo < 0 { return false; }
+        dig[i] = ((hi << 4) | lo) as! u8;
+    }
+    cfg.peer_pins[pid] = dig;
+    cfg.peer_pin_set[pid] = true;
+    return true;
+}
+
+// Bounded tamper-evident security audit append (separate from VSR's replicated `mlog`!).
+// Seals `sec_mlog.tail` into an MMR leaf every 256 events so unauthenticated auth-fail floods
+// never grow RAM unboundedly and NEVER interfere with VSR `apply_committed_with` LSN monotonicity!
+fn record_sec_audit(sec_mlog: merkle_log::MerkleLog&, kind: merkle_log::SecAuditKind,
+                    actor_hash: u64, tenant_id: u64, detail_code: u32, wall_sec: i64) {
+    let _ = merkle_log::append_sec_audit_event(sec_mlog, kind, actor_hash, tenant_id, detail_code, wall_sec);
+    if sec_mlog.tail.len >= 256 {
+        let _ = merkle_log::append_leaf_digest(sec_mlog, sec_mlog.chain_head, sec_mlog.last_lsn);
+    }
+}
+
+// Extracts non-zero 64-bit tenant ID from a verified SPIFFE URI's trust domain (`spiffe://<td >/...`),
+// matching `oidc::tenant_id_from_org(td)`. Returns `0` on invalid URI.
+fn spiffe_trust_domain_tenant(uri: const u8[:]) -> u64 {
+    if uri.len < 12 || !starts_with(uri, "spiffe://") { return 0; }
+    let rest = uri[9..];
+    let sl = find_byte(rest, '/');
+    if sl <= 0 || sl + 1 >= rest.len { return 0; }
+    let d = blake3::hash(rest[0..sl]);
+    let h = binary::u64le(d[..], 0);
+    return if h == 0 { 1 } else { h };
+}
+
+fn load_secret_token_file(path: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    var tmp: u8[>..] = [];
+    defer secure_zero(tmp[..]);
+    if !read_file(path, tmp) { return false; }
+    var n = tmp.len;
+    while n > 0 && (tmp[n - 1] == '\n' || tmp[n - 1] == '\r') { n -= 1; }
+    if n <= 0 { return false; }
+    out.append(tmp[0..n]);
+    return true;
+}
+
+// Parses `<prefix><node_id>` (strict non-negative integer in `[0, MAX_REPLICAS)`), returning `-1` on mismatch.
+pure fn parse_spiffe_peer_id(uri: const u8[:], prefix: const u8[:]) -> i64 {
+    if prefix.len == 0 || uri.len <= prefix.len || !starts_with(uri, prefix) { return -1; }
+    let tail = uri[prefix.len..];
+    for c in tail { if c < '0' || c > '9' { return -1; } }
+    let pid, ok = parse_int(tail);
+    if !ok || pid < 0 || pid >= gfork_vsr::MAX_REPLICAS { return -1; }
+    return pid;
+}
+
 fn parse_node_args(cfg: NodeConfig&, peer_hosts: csr::CsrBytes&, av: u8[:][:]) {
+    // `53B-SEC-CLUSTER` (SEC-06): Env-first secret loading (avoids CLI argv exposure in process table!).
+    var ev: u8[>..] = [];
+    if env("GFORK_AUTH_TOKEN", ev) && ev.len > 0 { cfg.auth_token.clear(); cfg.auth_token.append(ev[..]); }
+    secure_zero(ev[..]);
+    ev.clear();
+    if env("GFORK_PEER_TOKEN", ev) && ev.len > 0 { cfg.peer_token.clear(); cfg.peer_token.append(ev[..]); }
+    secure_zero(ev[..]);
+    ev.clear();
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
@@ -84,10 +175,20 @@ fn parse_node_args(cfg: NodeConfig&, peer_hosts: csr::CsrBytes&, av: u8[:][:]) {
         if a == "--idle-timeout-ms" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok && v >= 0 { cfg.idle_timeout_ms = v; } i += 2; continue; }
         if a == "--wal-bytes" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok && v >= 65536 { cfg.wal_bytes = v; } i += 2; continue; }
         if a == "--disk-bytes" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok && v >= 262144 { cfg.disk_bytes = v; } i += 2; continue; }
+        if a == "--auth-token-file" && i + 1 < av.len { req(load_secret_token_file(av[i + 1], cfg.auth_token), "gfork_node: failed to read --auth-token-file"); i += 2; continue; }
         if a == "--auth-token" && i + 1 < av.len { cfg.auth_token.clear(); cfg.auth_token.append(av[i + 1]); i += 2; continue; }
+        if a == "--peer-token-file" && i + 1 < av.len { req(load_secret_token_file(av[i + 1], cfg.peer_token), "gfork_node: failed to read --peer-token-file"); i += 2; continue; }
+        if a == "--peer-token" && i + 1 < av.len { cfg.peer_token.clear(); cfg.peer_token.append(av[i + 1]); i += 2; continue; }
         if a == "--tls-cert" && i + 1 < av.len { cfg.tls_cert.clear(); cfg.tls_cert.append(av[i + 1]); i += 2; continue; }
         if a == "--tls-key" && i + 1 < av.len { cfg.tls_key.clear(); cfg.tls_key.append(av[i + 1]); i += 2; continue; }
         if a == "--tls-ca" && i + 1 < av.len { cfg.tls_ca.clear(); cfg.tls_ca.append(av[i + 1]); i += 2; continue; }
+        if a == "--peer-spiffe-prefix" && i + 1 < av.len { cfg.peer_spiffe_prefix.clear(); cfg.peer_spiffe_prefix.append(av[i + 1]); i += 2; continue; }
+        if a == "--peer-pin" && i + 1 < av.len { req(parse_peer_pin_arg(cfg, av[i + 1]), "gfork_node: invalid --peer-pin (expected <id>=<64-hex-sha256>)"); i += 2; continue; }
+        if a == "--admit-pub-key" && i + 1 < av.len { cfg.admit_pub_key.clear(); cfg.admit_pub_key.append(av[i + 1]); i += 2; continue; }
+        if a == "--admit-spec-lock" && i + 1 < av.len { cfg.admit_spec_lock.clear(); cfg.admit_spec_lock.append(av[i + 1]); i += 2; continue; }
+        if a == "--self-bin" && i + 1 < av.len { cfg.self_bin.clear(); cfg.self_bin.append(av[i + 1]); i += 2; continue; }
+        if a == "--multi-tenant" { cfg.multi_tenant = true; i += 1; continue; }
+        if a == "--allow-insecure-bind" { cfg.allow_insecure_bind = true; i += 1; continue; }
         if a == "--node-id" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.node_id = v; } i += 2; continue; }
         if a == "--peer" && i + 1 < av.len { add_peer_arg(cfg, peer_hosts, av[i + 1]); i += 2; continue; }
         if a == "--witness" { cfg.is_witness = true; i += 1; continue; }
@@ -97,23 +198,48 @@ fn parse_node_args(cfg: NodeConfig&, peer_hosts: csr::CsrBytes&, av: u8[:][:]) {
 }
 
 pure fn is_cluster_op(op: u8, vsr_enabled: bool) -> bool {
-    if op == gfork_wire::OP_WAL_PUSH { return true; }
+    if op == gfork_wire::OP_WAL_PUSH || op == gfork_wire::OP_PEER_ADMIT { return true; }
     return vsr_enabled && (op == gfork_wire::OP_VSR_MSG || op == gfork_wire::OP_VSR_SYNC_REQ || op == gfork_wire::OP_VSR_REPAIR);
 }
 
-// Stage 43B: Active outbound `--peer` TCP pool for live VSR cluster message flush!
+// Stage 43B / `53B-SEC-CLUSTER`: Active outbound `--peer` TCP/mTLS pool for live VSR cluster message flush!
 const PEER_RETRY_BACKOFF_NS: i64 = 500 * time::NS_PER_MS;
 
 root struct PeerPool {
     peer_ids:      i64[NODE_MAX_PEERS] = [-1; NODE_MAX_PEERS],
     peer_fds:      i64[NODE_MAX_PEERS] = [-1; NODE_MAX_PEERS],
+    peer_tls:      u64[NODE_MAX_PEERS] = [0; NODE_MAX_PEERS],
     peer_retry_ns: i64[NODE_MAX_PEERS] = [0; NODE_MAX_PEERS],
+    tls_ctx:       u64                 = 0,
+    self_bin_raw:  u8[>..]             = [],
     count:         i64                 = 0,
     next_rid:      u32                 = 1,
 }
 
+fn peer_pool_reload_tls(pp: PeerPool&, cfg: const NodeConfig&) {
+    if cfg.tls_ca.len == 0 || cfg.tls_cert.len == 0 || cfg.tls_key.len == 0 { return; }
+    var ca_pem: u8[>..] = [];
+    var cert_pem: u8[>..] = [];
+    var key_pem: u8[>..] = [];
+    defer secure_zero(key_pem[..]);
+    if !read_file(cfg.tls_ca[..], ca_pem) || !read_file(cfg.tls_cert[..], cert_pem) || !read_file(cfg.tls_key[..], key_pem) {
+        return;
+    }
+    let nctx = tls_crypto::raw_ctx_new(0, 1, 1, ca_pem[..], cert_pem[..], key_pem[..]);
+    if nctx == 0 { return; }
+    for i in 0..pp.count { peer_close_one(pp, i); }
+    if pp.tls_ctx != 0 { tls_crypto::raw_ctx_free(pp.tls_ctx); }
+    pp.tls_ctx = nctx;
+}
+
 fn peer_pool_init(pp: PeerPool&, cfg: const NodeConfig&) {
     pp.count = 0;
+    pp.tls_ctx = 0;
+    pp.self_bin_raw.clear();
+    if cfg.self_bin.len > 0 {
+        req(read_file(cfg.self_bin[..], pp.self_bin_raw) && pp.self_bin_raw.len > 0, "gfork_node: failed to read --self-bin");
+    }
+    peer_pool_reload_tls(pp, cfg);
     var rid: i64 = 0;
     for pi in 0..cfg.peer_ports.len {
         var assigned: i64 = -1;
@@ -127,23 +253,42 @@ fn peer_pool_init(pp: PeerPool&, cfg: const NodeConfig&) {
         if pp.count < NODE_MAX_PEERS {
             pp.peer_ids[pp.count] = assigned;
             pp.peer_fds[pp.count] = -1;
+            pp.peer_tls[pp.count] = 0;
             pp.peer_retry_ns[pp.count] = 0;
             pp.count += 1;
         }
     }
 }
 
-fn peer_pool_close(pp: PeerPool&) {
-    for i in 0..pp.count {
-        if pp.peer_fds[i] >= 0 {
-            let _ = tcp::close(pp.peer_fds[i]);
-            pp.peer_fds[i] = -1;
-        }
+fn peer_close_one(pp: PeerPool&, pidx: i64) {
+    if pidx < 0 || pidx >= pp.count { return; }
+    if pp.peer_tls[pidx] != 0 {
+        tls_crypto::raw_conn_free(pp.peer_tls[pidx]);
+        pp.peer_tls[pidx] = 0;
+    }
+    if pp.peer_fds[pidx] >= 0 {
+        let _ = tcp::close(pp.peer_fds[pidx]);
+        pp.peer_fds[pidx] = -1;
     }
 }
 
-// Framed wire response reader: loops boundedly until a complete `RESP_HDR_BYTES + vlen` arrives.
-fn peer_recv_wire_resp(fd: i64, rx: u8[>..]&, timeout_ms: i64) -> bool {
+fn peer_pool_close(pp: PeerPool&) {
+    for i in 0..pp.count { peer_close_one(pp, i); }
+    if pp.tls_ctx != 0 {
+        tls_crypto::raw_ctx_free(pp.tls_ctx);
+        pp.tls_ctx = 0;
+    }
+}
+
+fn peer_send_bytes(fd: i64, th: u64, data: const u8[:], timeout_ms: i64) -> bool {
+    if th == 0 { return tcp::send(fd, data, timeout_ms); }
+    var enc: u8[>..] = [];
+    if !tls_write_all_and_drain(th, data, enc) { return false; }
+    return enc.len == 0 || tcp::send(fd, enc[..], timeout_ms);
+}
+
+// Framed wire response reader (plaintext OR mTLS): loops boundedly until a complete `RESP_HDR_BYTES + vlen` arrives.
+fn peer_recv_wire_resp(fd: i64, th: u64, rx: u8[>..]&, timeout_ms: i64) -> bool {
     rx.clear();
     let deadline = clock_ns() + timeout_ms * time::NS_PER_MS;
     var chunk: u8[>..] = [];
@@ -159,7 +304,20 @@ fn peer_recv_wire_resp(fd: i64, rx: u8[>..]&, timeout_ms: i64) -> bool {
         chunk.clear();
         let n = tcp::recv(fd, chunk, max(1, rem_ms));
         if n <= 0 { return false; }
-        rx.append(chunk[..n]);
+        if th == 0 {
+            rx.append(chunk[..n]);
+        } else {
+            if tls_crypto::raw_feed_net(th, chunk[..n]) < 0 { return false; }
+            loop {
+                let rn = tls_crypto::raw_read_app(th, rx, 65536);
+                if rn > 0 {
+                    if rx.len > gfork_wire::MAX_RX_BUF { return false; }
+                    continue;
+                }
+                if rn == -2 { break; }
+                return false;
+            }
+        }
         if rx.len > gfork_wire::MAX_RX_BUF { return false; }
     }
 }
@@ -167,27 +325,101 @@ fn peer_recv_wire_resp(fd: i64, rx: u8[>..]&, timeout_ms: i64) -> bool {
 fn peer_connect_authed(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const csr::CsrBytes&, pidx: i64, timeout_ms: i64) -> bool {
     if pp.peer_fds[pidx] >= 0 { return true; }
     let h = csr::csr_get(peer_hosts, pidx);
+    let expected_pid = pp.peer_ids[pidx];
     let fd, ok_conn = tcp::connect(h, cfg.peer_ports[pidx], timeout_ms);
     if !ok_conn {
         pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
         return false;
     }
-    if cfg.auth_token.len > 0 {
+    var th: u64 = 0;
+    if cfg.tls_ca.len > 0 || cfg.tls_cert.len > 0 {
+        // Fail closed if TLS is configured on the node but mTLS client context failed to initialize!
+        if pp.tls_ctx == 0 {
+            let _ = tcp::close(fd);
+            pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
+            return false;
+        }
+        th = tls_crypto::raw_conn_new(pp.tls_ctx, 0, h, "");
+        if th == 0 {
+            let _ = tcp::close(fd);
+            pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
+            return false;
+        }
+        var hs_done = false;
+        var net_out: u8[>..] = [];
+        var net_in: u8[>..] = [];
+        let deadline = clock_ns() + max(500, timeout_ms) * time::NS_PER_MS;
+        for _ in 0..32 {
+            let hs = tls_crypto::raw_handshake(th);
+            net_out.clear();
+            let _ = tls_crypto::raw_drain_net(th, net_out);
+            if net_out.len > 0 && !tcp::send(fd, net_out[..], max(100, timeout_ms)) { break; }
+            if hs == 1 { hs_done = true; break; }
+            if hs < 0 { break; }
+            let rem_ms = (deadline - clock_ns()) / time::NS_PER_MS;
+            if rem_ms <= 0 { break; }
+            net_in.clear();
+            let rn = tcp::recv(fd, net_in, max(1, rem_ms));
+            if rn <= 0 || tls_crypto::raw_feed_net(th, net_in[..rn]) < 0 { break; }
+        }
+        var peer_id_ok = hs_done;
+        if peer_id_ok && cfg.peer_spiffe_prefix.len > 0 {
+            var sp_uri: u8[>..] = [];
+            if !tls_crypto::raw_conn_peer_spiffe_uri(th, sp_uri) ||
+               parse_spiffe_peer_id(sp_uri[..], cfg.peer_spiffe_prefix[..]) != expected_pid {
+                peer_id_ok = false;
+            }
+        }
+        if peer_id_ok && expected_pid >= 0 && expected_pid < gfork_vsr::MAX_REPLICAS && cfg.peer_pin_set[expected_pid] {
+            var psha: u8[>..] = [];
+            if tls_crypto::raw_conn_peer_cert_sha256(th, psha) != 1 || psha.len != 32 ||
+               !crypto::ct_eq(psha[..], cfg.peer_pins[expected_pid][..]) {
+                peer_id_ok = false;
+            }
+        }
+        if !peer_id_ok {
+            tls_crypto::raw_conn_free(th);
+            let _ = tcp::close(fd);
+            pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
+            return false;
+        }
+    }
+    if cfg.peer_token.len > 0 {
         var tx: u8[>..] = [];
         var rx: u8[>..] = [];
         let arid = pp.next_rid;
         pp.next_rid += 1;
-        gfork_wire::encode_req(gfork_wire::OP_AUTH, arid, cfg.auth_token[..], "", tx);
+        gfork_wire::encode_req(gfork_wire::OP_AUTH, arid, cfg.peer_token[..], "", tx);
         var arpos: i64 = 0; var arst: u8 = 0; var arrid: u32 = 0; var arlsn: u64 = 0; var avo: i64 = 0; var avl: i64 = 0;
-        if !tcp::send(fd, tx[..], timeout_ms) || !peer_recv_wire_resp(fd, rx, timeout_ms) ||
+        if !peer_send_bytes(fd, th, tx[..], timeout_ms) || !peer_recv_wire_resp(fd, th, rx, timeout_ms) ||
            !gfork_wire::decode_resp(rx[..], arpos, arst, arrid, arlsn, avo, avl) ||
            arst != gfork_wire::ST_OK || arrid != arid {
+            if th != 0 { tls_crypto::raw_conn_free(th); }
+            let _ = tcp::close(fd);
+            pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
+            return false;
+        }
+    }
+    if cfg.admit_pub_key.len > 0 && pp.self_bin_raw.len > 0 {
+        var tx: u8[>..] = [];
+        var rx: u8[>..] = [];
+        var k4: u8[4] = [0; 4];
+        binary::put_u32le(k4[..], 0, cfg.node_id as! u32);
+        let prid = pp.next_rid;
+        pp.next_rid += 1;
+        gfork_wire::encode_req(gfork_wire::OP_PEER_ADMIT, prid, k4[..], pp.self_bin_raw[..], tx);
+        var arpos: i64 = 0; var arst: u8 = 0; var arrid: u32 = 0; var arlsn: u64 = 0; var avo: i64 = 0; var avl: i64 = 0;
+        if !peer_send_bytes(fd, th, tx[..], max(200, timeout_ms)) || !peer_recv_wire_resp(fd, th, rx, max(200, timeout_ms)) ||
+           !gfork_wire::decode_resp(rx[..], arpos, arst, arrid, arlsn, avo, avl) ||
+           arst != gfork_wire::ST_OK || arrid != prid {
+            if th != 0 { tls_crypto::raw_conn_free(th); }
             let _ = tcp::close(fd);
             pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
             return false;
         }
     }
     pp.peer_fds[pidx] = fd;
+    pp.peer_tls[pidx] = th;
     return true;
 }
 
@@ -288,15 +520,14 @@ fn peer_sync_from_peer<D>(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: con
     let rid = pp.next_rid;
     pp.next_rid += 1;
     gfork_wire::encode_req(gfork_wire::OP_VSR_SYNC_REQ, rid, k8[..], "", tx);
-    if !tcp::send(pp.peer_fds[pidx], tx[..], 100) || !peer_recv_wire_resp(pp.peer_fds[pidx], rx, 100) {
-        let _ = tcp::close(pp.peer_fds[pidx]);
-        pp.peer_fds[pidx] = -1;
+    if !peer_send_bytes(pp.peer_fds[pidx], pp.peer_tls[pidx], tx[..], 200) ||
+       !peer_recv_wire_resp(pp.peer_fds[pidx], pp.peer_tls[pidx], rx, 200) {
+        peer_close_one(pp, pidx);
         return false;
     }
     var rpos: i64 = 0; var rst: u8 = 0; var rrid: u32 = 0; var rlsn: u64 = 0; var vo: i64 = 0; var vl: i64 = 0;
     if !gfork_wire::decode_resp(rx[..], rpos, rst, rrid, rlsn, vo, vl) || rrid != rid || rst != gfork_wire::ST_OK {
-        let _ = tcp::close(pp.peer_fds[pidx]);
-        pp.peer_fds[pidx] = -1;
+        peer_close_one(pp, pidx);
         rep.dvc_pending_start_view = false;
         return false;
     }
@@ -327,8 +558,8 @@ fn peer_sync_from_peer<D>(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: con
 
 fn peer_pool_flush<D>(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const csr::CsrBytes&, kv: gfork_kv::GforkKV&,
                       rep: gfork_vsr::VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
-                      mlog: merkle_log::MerkleLog&, vnet: gfork_vsr::VsrNet&,
-                      s: sim::Sim&, tr: trace_ir::TraceLog&) {
+                      mlog: merkle_log::MerkleLog&, sec_mlog: merkle_log::MerkleLog&,
+                      vnet: gfork_vsr::VsrNet&, s: sim::Sim&, tr: trace_ir::TraceLog&) {
     if pp.count == 0 { return; }
     var out_q: gfork_vsr::VsrMsg[>..] = [];
     var out_arena: u8[>..] = [];
@@ -353,7 +584,7 @@ fn peer_pool_flush<D>(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const c
             if pidx < 0 { continue; }
             if pp.peer_fds[pidx] < 0 {
                 if now_ns < pp.peer_retry_ns[pidx] { continue; }
-                if !peer_connect_authed(pp, cfg, peer_hosts, pidx, 50) { continue; }
+                if !peer_connect_authed(pp, cfg, peer_hosts, pidx, 250) { continue; }
             }
             fbuf.clear();
             let mk = out_arena[m.k_off..m.k_off + m.k_len];
@@ -363,21 +594,20 @@ fn peer_pool_flush<D>(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const c
             let rid = pp.next_rid;
             pp.next_rid += 1;
             gfork_wire::encode_req(gfork_wire::OP_VSR_MSG, rid, "", fbuf[..], tx);
-            if !tcp::send(pp.peer_fds[pidx], tx[..], 50) || !peer_recv_wire_resp(pp.peer_fds[pidx], rx, 50) {
-                let _ = tcp::close(pp.peer_fds[pidx]);
-                pp.peer_fds[pidx] = -1;
+            if !peer_send_bytes(pp.peer_fds[pidx], pp.peer_tls[pidx], tx[..], 150) ||
+               !peer_recv_wire_resp(pp.peer_fds[pidx], pp.peer_tls[pidx], rx, 150) {
+                peer_close_one(pp, pidx);
                 pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
                 continue;
             }
             var rpos: i64 = 0; var rst: u8 = 0; var rrid: u32 = 0; var rlsn: u64 = 0; var vo: i64 = 0; var vl: i64 = 0;
             if !gfork_wire::decode_resp(rx[..], rpos, rst, rrid, rlsn, vo, vl) || rrid != rid {
-                let _ = tcp::close(pp.peer_fds[pidx]);
-                pp.peer_fds[pidx] = -1;
+                peer_close_one(pp, pidx);
                 pp.peer_retry_ns[pidx] = clock_ns() + PEER_RETRY_BACKOFF_NS;
                 continue;
             }
             if rst == gfork_wire::ST_OK && vl >= 4 {
-                // Decode packed reply `VsrMsg` frames from peer response body!
+                // Decode packed reply `VsrMsg` frames from peer response body, binding `rm.from_id == pp.peer_ids[pidx]`!
                 let body = rx[vo..vo + vl];
                 var bp: i64 = 0;
                 while bp + 4 <= body.len {
@@ -387,9 +617,17 @@ fn peer_pool_flush<D>(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const c
                     var rm = gfork_vsr::VsrMsg {};
                     var rko: i64 = 0; var rkl: i64 = 0; var rvo: i64 = 0; var rvl: i64 = 0;
                     if gfork_vsr::decode_vsr_msg_view(body[bp..bp + fl], rm, rko, rkl, rvo, rvl) {
+                        if rm.from_id != pp.peer_ids[pidx] {
+                            let aid: u64 = if rm.from_id >= 0 { rm.from_id as! u64 } else { 0 };
+                            record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                                             aid, 0, 102, time_ns() / time::NS_PER_SEC);
+                            bp += fl;
+                            continue;
+                        }
                         let rf = body[bp..bp + fl];
                         let ns = gfork_vsr::handle_msg(rep, core, dev, mlog, vnet, s, rm,
-                                                       rf[rko..rko + rkl], rf[rvo..rvo + rvl], tr, time::mono_from_ns(clock_ns()));
+                                                       rf[rko..rko + rkl], rf[rvo..rvo + rvl], tr,
+                                                       time::mono_from_ns(clock_ns()), pp.peer_ids[pidx]);
                         let _ = apply_vsr_committed_to_kv(rep, kv, core, dev, mlog, s);
                         if ns >= 0 { pending_sync = ns; }
                     }
@@ -403,20 +641,52 @@ fn peer_pool_flush<D>(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const c
     }
 }
 
+// `53B-SEC-CLUSTER` (CLU-03): RFC 9110/9112 strict case-insensitive `Authorization: Bearer <tok>` parser.
+// Rejects bare `\r`/`\n` smuggling, whitespace in/before field names, and duplicate `Authorization` headers.
 fn http_bearer_ok(hdrs: const u8[:], auth_token: const u8[:]) -> bool {
     if auth_token.len == 0 { return true; }
-    let p = find(hdrs, "\r\nAuthorization: Bearer ");
-    if p < 0 { return false; }
-    let t0 = p + 24;
-    var t1 = t0;
-    while t1 < hdrs.len && hdrs[t1] != '\r' && hdrs[t1] != '\n' { t1 += 1; }
-    return crypto::ct_eq(hdrs[t0..t1], auth_token);
+    let first_nl = find(hdrs, "\r\n");
+    if first_nl < 0 { return false; }
+    if find_byte(hdrs[0..first_nl], '\r') >= 0 || find_byte(hdrs[0..first_nl], '\n') >= 0 { return false; }
+    var p = first_nl + 2;
+    var found_auth = false;
+    var matched = false;
+    while p < hdrs.len {
+        let rel = find(hdrs[p..], "\r\n");
+        let e = if rel < 0 { hdrs.len } else { p + rel };
+        let line = hdrs[p..e];
+        if find_byte(line, '\r') >= 0 || find_byte(line, '\n') >= 0 { return false; }
+        let col = find_byte(line, ':');
+        if col > 0 {
+            let name = line[0..col];
+            if eq_ignore_ascii_case(name, "authorization") {
+                if found_auth { return false; } // Reject duplicate Authorization header smuggling!
+                found_auth = true;
+                var v = trim(line[col + 1..]);
+                if v.len >= 7 && eq_ignore_ascii_case(v[0..6], "bearer") && (v[6] == ' ' || v[6] == '\t') {
+                    let tok = trim(v[7..]);
+                    matched = crypto::ct_eq(tok, auth_token);
+                }
+            }
+        }
+        p = if rel < 0 { hdrs.len } else { e + 2 };
+    }
+    return found_auth && matched;
+}
+
+pure fn match_http_probe_path(buf: const u8[:], exact_path: const u8[:]) -> bool {
+    // Expects `"GET " + exact_path` followed strictly by `' '` or `'?'`.
+    let need = 4 + exact_path.len + 1;
+    if buf.len < need || !starts_with(buf, "GET ") { return false; }
+    if buf[4..4 + exact_path.len] != exact_path { return false; }
+    let nxt = buf[4 + exact_path.len];
+    return nxt == ' ' || nxt == '?';
 }
 
 // Built-in HTTP/1.1 `/healthz` & `/metrics` (Prometheus text!) endpoint responder.
 fn try_dispatch_http_probe(kv: const gfork_kv::GforkKV&, core: const gfork_core::GforkCore&,
-                           rep: const gfork_vsr::VsrReplica&, active_conns: i64,
-                           auth_token: const u8[:],
+                           rep: const gfork_vsr::VsrReplica&, sec_mlog: merkle_log::MerkleLog&,
+                           active_conns: i64, auth_token: const u8[:],
                            buf: const u8[:], tx: u8[>..]&) -> bool, i64, bool {
     if buf.len < 14 || !starts_with(buf, "GET /") {
         return false, 0, false;
@@ -428,15 +698,17 @@ fn try_dispatch_http_probe(kv: const gfork_kv::GforkKV&, core: const gfork_core:
     let hdr_end = find(buf, "\r\n\r\n");
     if hdr_end < 0 { return true, 0, false; }
     var body: u8[>..] = [];
-    if starts_with(buf, "GET /healthz") {
+    if match_http_probe_path(buf, "/healthz") {
         let ok_str = if rep.state.halted { "HALTED\n" } else { "OK\n" };
         let code = if rep.state.halted { "503 Service Unavailable" } else { "200 OK" };
         format(tx, "HTTP/1.1 ", code, "\r\nContent-Type: text/plain\r\nContent-Length: ",
                ok_str.len, "\r\nConnection: close\r\n\r\n", ok_str);
         return true, hdr_end + 4, true;
     }
-    if starts_with(buf, "GET /metrics") {
+    if match_http_probe_path(buf, "/metrics") {
         if !http_bearer_ok(buf[..hdr_end], auth_token) {
+            record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                             0, 0, 101, time_ns() / time::NS_PER_SEC);
             let un = "Unauthorized\n";
             format(tx, "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: ",
                    un.len, "\r\nConnection: close\r\n\r\n", un);
@@ -449,7 +721,9 @@ fn try_dispatch_http_probe(kv: const gfork_kv::GforkKV&, core: const gfork_core:
                "gfork_wal_tail_bytes ", core.wal_tail_off, "\n",
                "gfork_active_conns ", active_conns, "\n",
                "gfork_vsr_view ", rep.state.view, "\n",
-               "gfork_vsr_commit_no ", rep.state.commit_no, "\n");
+               "gfork_vsr_commit_no ", rep.state.commit_no, "\n",
+               "gfork_sec_audit_lsn ", sec_mlog.last_lsn, "\n",
+               "gfork_sec_audit_events ", sec_mlog.tail.len, "\n");
         format(tx, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ",
                body.len, "\r\nConnection: close\r\n\r\n");
         tx.append(body[..]);
@@ -557,23 +831,31 @@ fn try_dispatch_node_pubsub(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, 
 }
 
 // Dispatches arbitrarily pipelined mixed KV/RESP2/RESP3/HTTP-probe + cluster frames (`OP_VSR_MSG`, `OP_VSR_SYNC_REQ`,
-// `OP_VSR_REPAIR`, `OP_WAL_PUSH`, `OP_AUTH`) in a single `EV_RECV` pass with optional `--auth-token` gate!
+// `OP_VSR_REPAIR`, `OP_WAL_PUSH`, `OP_PEER_ADMIT`, `OP_AUTH`) in a single `EV_RECV` pass!
 fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g: i64,
                           slot_tls: const u64[:], slot_tls_hs: const bool[:],
                           pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const csr::CsrBytes&,
+                          admit_pol: const cert_admit::CertAdmitPolicy&, admit_on: bool,
                           kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                           rep: gfork_vsr::VsrReplica&, mlog: merkle_log::MerkleLog&,
+                          sec_mlog: merkle_log::MerkleLog&,
                           vnet: gfork_vsr::VsrNet&, tr: trace_ir::TraceLog&,
                           lr: learner::WalLearner&, vsr_enabled: bool,
-                          auth_token: const u8[:], slot_authed: bool&, slot_resp_ver: i64&,
+                          auth_token: const u8[:], slot_authed: bool&, slot_is_peer: bool&,
+                          slot_peer_id: i64&, slot_peer_admitted: bool&, slot_bound_tenant: u64&,
+                          slot_resp_ver: i64&,
                           now_ms: i64, active_conns: i64, need_sync_out: i64&,
                           wsc: gfork_wire::WireScratch&, rsc: gfork_wire::RespScratch&,
                           rope: const ilp::DbrRope&,
                           buf: const u8[:], tx: u8[>..]&) -> i64, bool {
-    let is_http, h_cons, h_quit = try_dispatch_http_probe(kv, core, rep, active_conns, auth_token, buf, tx);
+    let is_http, h_cons, h_quit = try_dispatch_http_probe(kv, core, rep, sec_mlog, active_conns, auth_token, buf, tx);
     if is_http { return h_cons, h_quit; }
     // Non-binary RESP2/RESP3 stream goes straight to auto-pipeline (with constant-time AUTH gate when configured).
     if buf.len == 0 || buf[0] != 0x4B {
+        if cfg.multi_tenant && buf.len > 0 {
+            tx.append("-ERR multi-tenant requires binary WIRE_FLAG_EXT\r\n");
+            return buf.len, true;
+        }
         if auth_token.len > 0 && !slot_authed && buf.len > 0 {
             if buf[0] != '*' {
                 tx.append("-NOAUTH authentication required\r\n");
@@ -595,6 +877,8 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
                 let tok_idx = if aoff.len >= 3 { 2 } else { 1 };
                 let tok = buf[aoff[tok_idx]..aoff[tok_idx] + alen[tok_idx]];
                 if !crypto::ct_eq(tok, auth_token) {
+                    record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                                     0, slot_bound_tenant, 103, now_ms / 1000);
                     tx.append("-ERR invalid auth token\r\n");
                     return next_p, true;
                 }
@@ -605,6 +889,8 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
                       eq_ignore_ascii_case(buf[aoff[2]..aoff[2] + alen[2]], "AUTH") {
                 let tok = buf[aoff[4]..aoff[4] + alen[4]];
                 if !crypto::ct_eq(tok, auth_token) {
+                    record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                                     0, slot_bound_tenant, 104, now_ms / 1000);
                     tx.append("-WRONGPASS invalid auth token\r\n");
                     return next_p, true;
                 }
@@ -642,12 +928,17 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
         }
         return gfork_wire::dispatch_auto_pipeline_with(kv, core, dev, s, buf, tx, wsc, rsc);
     }
+    let peer_auth_enforced = cfg.tls_ca.len > 0 || cfg.peer_token.len > 0 || cfg.auth_token.len > 0;
     var pos: i64 = 0;
     while pos < buf.len {
         if buf.len - pos < gfork_wire::REQ_HDR_BYTES { break; }
         if buf[pos] != 0x4B || buf[pos + 1] != 0x47 {
             if auth_token.len > 0 && !slot_authed {
                 gfork_wire::encode_resp(gfork_wire::ST_ERR, 0, kv.global_lsn, "NOAUTH", tx);
+                return pos, true;
+            }
+            if cfg.multi_tenant {
+                gfork_wire::encode_resp(gfork_wire::ST_ERR, 0, kv.global_lsn, "TENANT_REQUIRED", tx);
                 return pos, true;
             }
             let c, q = gfork_wire::dispatch_auto_pipeline_with(kv, core, dev, s, buf[pos..], tx, wsc, rsc);
@@ -671,12 +962,36 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
         let key = buf[koff..koff + klen];
         let val = buf[koff + klen..pos + total];
         if op == gfork_wire::OP_AUTH {
-            if auth_token.len == 0 || crypto::ct_eq(key, auth_token) {
+            let supplied = if val.len > 0 { val } else { key };
+            // When mTLS (`--tls-ca`) is active, NEVER let `OP_AUTH(peer_token)` elevate a non-peer cert to `slot_is_peer`!
+            if cfg.peer_token.len > 0 && crypto::ct_eq(supplied, cfg.peer_token[..]) {
+                if cfg.tls_ca.len == 0 || slot_is_peer {
+                    slot_authed = true;
+                    slot_is_peer = true;
+                    gfork_wire::encode_resp(gfork_wire::ST_OK, req_id, kv.global_lsn, "OK", tx);
+                    pos += total;
+                    continue;
+                }
+                record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                                 0, slot_bound_tenant, 110, now_ms / 1000);
+                gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, kv.global_lsn, "PEER_MTLS_REQUIRED", tx);
+                return pos + total, true;
+            }
+            if auth_token.len > 0 {
+                if crypto::ct_eq(supplied, auth_token) {
+                    slot_authed = true;
+                    gfork_wire::encode_resp(gfork_wire::ST_OK, req_id, kv.global_lsn, "OK", tx);
+                    pos += total;
+                    continue;
+                }
+            } else if cfg.peer_token.len == 0 {
                 slot_authed = true;
                 gfork_wire::encode_resp(gfork_wire::ST_OK, req_id, kv.global_lsn, "OK", tx);
                 pos += total;
                 continue;
             }
+            record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                             0, slot_bound_tenant, 105, now_ms / 1000);
             gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, kv.global_lsn, "AUTH_FAILED", tx);
             return pos + total, true;
         }
@@ -691,11 +1006,65 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
             continue;
         }
         if is_cluster_op(op, vsr_enabled) {
+            // `53B-SEC-CLUSTER` (CLU-03): Separate client auth from peer identity!
+            if peer_auth_enforced && !slot_is_peer {
+                record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                                 0, slot_bound_tenant, 106, now_ms / 1000);
+                gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, kv.global_lsn, "PEER_AUTH_REQUIRED", tx);
+                pos += total;
+                continue;
+            }
+            if op == gfork_wire::OP_PEER_ADMIT {
+                if !admit_on {
+                    slot_peer_admitted = true;
+                    gfork_wire::encode_resp(gfork_wire::ST_OK, req_id, kv.global_lsn, "ADMITTED", tx);
+                    pos += total;
+                    continue;
+                }
+                if key.len != 4 {
+                    gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, kv.global_lsn, "BAD_ADMIT_KEY", tx);
+                    pos += total;
+                    continue;
+                }
+                let claimed_id = binary::u32le(key, 0) as i64;
+                if slot_peer_id >= 0 && claimed_id != slot_peer_id {
+                    record_sec_audit(sec_mlog, merkle_log::SecAuditKind.CertAdmitFail,
+                                     claimed_id as! u64, 0, 201, now_ms / 1000);
+                    gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, kv.global_lsn, "PEER_ID_MISMATCH", tx);
+                    pos += total;
+                    continue;
+                }
+                var aerr: u8[>..] = [];
+                if cert_admit::vsr_admit_node_join(val, admit_pol, aerr) {
+                    slot_peer_admitted = true;
+                    gfork_wire::encode_resp(gfork_wire::ST_OK, req_id, kv.global_lsn, "ADMITTED", tx);
+                } else {
+                    record_sec_audit(sec_mlog, merkle_log::SecAuditKind.CertAdmitFail,
+                                     claimed_id as! u64, 0, 202, now_ms / 1000);
+                    gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, kv.global_lsn, "CERT_ADMIT_DENIED", tx);
+                }
+                pos += total;
+                continue;
+            }
+            if admit_on && !slot_peer_admitted {
+                record_sec_audit(sec_mlog, merkle_log::SecAuditKind.CertAdmitFail,
+                                 (if slot_peer_id >= 0 { slot_peer_id } else { 0 }) as! u64,
+                                 0, 203, now_ms / 1000);
+                gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, kv.global_lsn, "CERT_ADMIT_REQUIRED", tx);
+                pos += total;
+                continue;
+            }
             if op == gfork_wire::OP_WAL_PUSH {
                 let _ = learner::learner_handle_wal_push(lr, kv, core, dev, s, req_id, val, tx);
             } else {
+                let pre_tx = tx.len;
                 let _, ns = gfork_wire::dispatch_vsr_cluster_req(rep, core, dev, mlog, vnet, s, tr, time::mono_from_ns(clock_ns()),
-                                                                 op, req_id, key, val, tx);
+                                                                 op, req_id, key, val, tx, slot_peer_id);
+                if tx.len > pre_tx && find(tx[pre_tx..], "PEER_ID_MISMATCH") >= 0 {
+                    record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                                     (if slot_peer_id >= 0 { slot_peer_id } else { 0 }) as! u64,
+                                     0, 107, now_ms / 1000);
+                }
                 let _ = apply_vsr_committed_to_kv(rep, kv, core, dev, mlog, s);
                 if ns >= 0 { need_sync_out = ns; }
             }
@@ -725,6 +1094,7 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
             var b_ops: u8[>..] = [];
             var b_pay: u8[>..] = [];
             var lz4_dec: u8[>..] = [];
+            var scoped_k: u8[>..] = [];
             // Leave 256 B headroom below `VSR_MAX_KV` (4 MiB) for `vsr_persist_prepare` WAL record + VSR2 header framing!
             let max_vsr_pay = gfork_vsr::VSR_MAX_KV - 256;
             var scan = pos;
@@ -741,13 +1111,42 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
                 let ntot = gfork_wire::REQ_HDR_BYTES + nesz + nkl + nvl;
                 if buf.len - scan < ntot { break; }
                 let nkoff = scan + gfork_wire::REQ_HDR_BYTES + nesz;
-                let nk = buf[nkoff..nkoff + nkl];
-                if gfork_wire::wire_is_reserved_key(nk) {
+                let raw_nk = buf[nkoff..nkoff + nkl];
+                if gfork_wire::wire_is_reserved_key(raw_nk) {
                     if b_rids.len > 0 { break; }
                     gfork_wire::encode_resp(gfork_wire::ST_ERR, nrid, rep.state.commit_no, "RESERVED_KEY", tx);
                     scan += ntot;
                     break;
                 }
+                if cfg.multi_tenant {
+                    var ntid: u64 = 0;
+                    if nesz > 0 {
+                        let neh, ok_neh = gfork_wire::decode_ext_hdr(buf, scan + gfork_wire::REQ_HDR_BYTES);
+                        if ok_neh { ntid = neh.tenant_id; }
+                    }
+                    if ntid == 0 {
+                        if b_rids.len > 0 { break; }
+                        gfork_wire::encode_resp(gfork_wire::ST_ERR, nrid, rep.state.commit_no, "TENANT_REQUIRED", tx);
+                        scan += ntot;
+                        break;
+                    }
+                    if slot_bound_tenant != 0 && ntid != slot_bound_tenant {
+                        if b_rids.len > 0 { break; }
+                        record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                                         0, ntid, 108, now_ms / 1000);
+                        gfork_wire::encode_resp(gfork_wire::ST_ERR, nrid, rep.state.commit_no, "TENANT_MISMATCH", tx);
+                        scan += ntot;
+                        break;
+                    }
+                    if raw_nk.len > 65535 - 19 {
+                        if b_rids.len > 0 { break; }
+                        gfork_wire::encode_resp(gfork_wire::ST_ERR, nrid, rep.state.commit_no, "KEY_TOO_LARGE", tx);
+                        scan += ntot;
+                        break;
+                    }
+                    gfork_wire::wire_scope_tenant_key(ntid, raw_nk, scoped_k);
+                }
+                let nk = if cfg.multi_tenant { scoped_k[..] } else { raw_nk };
                 let raw_v = buf[nkoff + nkl..scan + ntot];
                 let is_lz4 = (nfl & gfork_wire::WIRE_FLAG_LZ4) != 0;
                 if is_lz4 {
@@ -781,7 +1180,7 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
                 pos = scan;
                 continue;
             }
-            peer_pool_flush(pp, cfg, peer_hosts, kv, rep, core, dev, mlog, vnet, s, tr);
+            peer_pool_flush(pp, cfg, peer_hosts, kv, rep, core, dev, mlog, sec_mlog, vnet, s, tr);
             if rep.state.commit_no < op_no {
                 for r in b_rids { gfork_wire::encode_resp(gfork_wire::ST_ERR, r, rep.state.commit_no, "QUORUM_TIMEOUT", tx); }
                 pos = scan;
@@ -816,6 +1215,9 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
             if buf.len - kv_end < ntot { break; }
             kv_end += ntot;
         }
+        wsc.multi_tenant = cfg.multi_tenant;
+        wsc.bound_tenant_id = slot_bound_tenant;
+        wsc.is_peer = slot_is_peer;
         let c, q = gfork_wire::dispatch_wire_pipeline_with(kv, core, dev, s, buf[pos..kv_end], tx, wsc);
         pos += c;
         if q || c == 0 { return pos, q; }
@@ -883,10 +1285,14 @@ fn compact_rem_slab(rem_slab: u8[>..]&, scratch: u8[>..]&,
 
 fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
                  dev: D&, s: sim::Sim&, cfg: const NodeConfig&, peer_hosts: const csr::CsrBytes&,
+                 admit_pol: const cert_admit::CertAdmitPolicy&, admit_on: bool,
                  rep: gfork_vsr::VsrReplica&, mlog: merkle_log::MerkleLog&,
+                 sec_mlog: merkle_log::MerkleLog&,
                  vnet: gfork_vsr::VsrNet&, tr: trace_ir::TraceLog&,
-                 lr: learner::WalLearner&, vsr_enabled: bool, tls_ctx_h: u64 = 0) {
+                 lr: learner::WalLearner&, vsr_enabled: bool,
+                 reloader: tls_crypto::TlsCertReloader&, has_reloader: bool, tls_ctx_h: u64 = 0) {
     let max_conns = cfg.max_conns;
+    var cur_tls_ctx: u64 = if has_reloader { reloader.ctx_h } else { tls_ctx_h };
     var kinds: i64[>..] = [];
     var slots: i64[>..] = [];
     var gens:  i64[>..] = [];
@@ -901,13 +1307,17 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
     var rem_slab: u8[>..] = [];
     var rem_off:  i64[NODE_MAX_SLOTS] = [0; NODE_MAX_SLOTS];
     var rem_len:  i64[NODE_MAX_SLOTS] = [0; NODE_MAX_SLOTS];
-    var slot_gen:      i64[NODE_MAX_SLOTS]  = [-1; NODE_MAX_SLOTS];
-    var slot_closing:  bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
-    var slot_authed:   bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
-    var slot_resp_ver: i64[NODE_MAX_SLOTS]  = [2; NODE_MAX_SLOTS];
-    var slot_last_ns:  i64[NODE_MAX_SLOTS]  = [0; NODE_MAX_SLOTS];
-    var slot_tls:      u64[NODE_MAX_SLOTS]  = [0; NODE_MAX_SLOTS];
-    var slot_tls_hs:   bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
+    var slot_gen:           i64[NODE_MAX_SLOTS]  = [-1; NODE_MAX_SLOTS];
+    var slot_closing:       bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
+    var slot_authed:        bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
+    var slot_is_peer:       bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
+    var slot_peer_id:       i64[NODE_MAX_SLOTS]  = [-1; NODE_MAX_SLOTS];
+    var slot_peer_admitted: bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
+    var slot_bound_tenant:  u64[NODE_MAX_SLOTS]  = [0; NODE_MAX_SLOTS];
+    var slot_resp_ver:      i64[NODE_MAX_SLOTS]  = [2; NODE_MAX_SLOTS];
+    var slot_last_ns:       i64[NODE_MAX_SLOTS]  = [0; NODE_MAX_SLOTS];
+    var slot_tls:           u64[NODE_MAX_SLOTS]  = [0; NODE_MAX_SLOTS];
+    var slot_tls_hs:        bool[NODE_MAX_SLOTS] = [false; NODE_MAX_SLOTS];
     defer {
         for sl in 0..NODE_MAX_SLOTS {
             if slot_tls[sl] != 0 { tls_crypto::raw_conn_free(slot_tls[sl]); slot_tls[sl] = 0; }
@@ -926,6 +1336,7 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
     let max_active = if cfg.max_active_conns > 0 && cfg.max_active_conns <= NODE_MAX_SLOTS { cfg.max_active_conns } else { NODE_MAX_SLOTS };
     let idle_ns = if cfg.idle_timeout_ms > 0 { cfg.idle_timeout_ms * time::NS_PER_MS } else { 0 };
     var last_sweep_ns = clock_ns();
+    var last_reload_ns = last_sweep_ns;
     var pending_sync_peer: i64 = -1;
     var defer_flush = false;
 
@@ -954,8 +1365,8 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                 clear_slot_rem(sl, rem_off[..], rem_len[..], rem_live);
                 if slot_tls[sl] != 0 { tls_crypto::raw_conn_free(slot_tls[sl]); slot_tls[sl] = 0; }
                 slot_tls_hs[sl] = false;
-                if tls_ctx_h != 0 {
-                    slot_tls[sl] = tls_crypto::raw_conn_new(tls_ctx_h, 1, "", "");
+                if cur_tls_ctx != 0 {
+                    slot_tls[sl] = tls_crypto::raw_conn_new(cur_tls_ctx, 1, "", "");
                     if slot_tls[sl] == 0 {
                         io_ring::submit_close(ring, sl, g);
                         continue;
@@ -964,6 +1375,10 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                 slot_gen[sl] = g;
                 slot_closing[sl] = false;
                 slot_authed[sl] = cfg.auth_token.len == 0;
+                slot_is_peer[sl] = false;
+                slot_peer_id[sl] = -1;
+                slot_peer_admitted[sl] = !admit_on;
+                slot_bound_tenant[sl] = 0;
                 slot_resp_ver[sl] = 2;
                 slot_last_ns[sl] = now_ns;
                 active_conns += 1;
@@ -984,6 +1399,10 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                 var quit = false;
                 var over_limit = false;
                 var sa = slot_authed[sl];
+                var sp = slot_is_peer[sl];
+                var spid = slot_peer_id[sl];
+                var sadm = slot_peer_admitted[sl];
+                var sbtn = slot_bound_tenant[sl];
                 var srv = slot_resp_ver[sl];
                 var need_sync: i64 = -1;
                 // Wall-clock milliseconds (`time_ns() / NS_PER_MS`) so durable `SET EX`/`EXPIRE` survive restarts!
@@ -1001,7 +1420,48 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                         let hs = tls_crypto::raw_handshake(th);
                         let _ = tls_crypto::raw_drain_net(th, tx_tls);
                         if hs < 0 { quit = true; }
-                        else if hs == 1 { slot_tls_hs[sl] = true; }
+                        else if hs == 1 {
+                            slot_tls_hs[sl] = true;
+                            // `53B-SEC-CLUSTER` (CLU-02/CLU-03/POL-05): Bind mTLS peer identity & multi-tenant SPIFFE domain!
+                            if cfg.tls_ca.len > 0 {
+                                var sp_uri: u8[>..] = [];
+                                if tls_crypto::raw_conn_peer_spiffe_uri(th, sp_uri) {
+                                    let pid = parse_spiffe_peer_id(sp_uri[..], cfg.peer_spiffe_prefix[..]);
+                                    if pid >= 0 {
+                                        let valid_peer_id = pid < rep.n_replicas && pid != cfg.node_id;
+                                        var pin_ok = valid_peer_id;
+                                        if pin_ok && cfg.peer_pin_set[pid] {
+                                            var psha: u8[>..] = [];
+                                            pin_ok = tls_crypto::raw_conn_peer_cert_sha256(th, psha) == 1 &&
+                                                     psha.len == 32 && crypto::ct_eq(psha[..], cfg.peer_pins[pid][..]);
+                                        }
+                                        if pin_ok {
+                                            sp = true;
+                                            spid = pid;
+                                            sa = true;
+                                        } else {
+                                            record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                                                             pid as! u64, 0, 109, now_ms / 1000);
+                                            quit = true;
+                                        }
+                                    } else if cfg.multi_tenant {
+                                        let tid = spiffe_trust_domain_tenant(sp_uri[..]);
+                                        if tid != 0 {
+                                            sbtn = tid;
+                                        } else {
+                                            record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                                                             0, 0, 111, now_ms / 1000);
+                                            quit = true;
+                                        }
+                                    }
+                                } else if cfg.multi_tenant {
+                                    // Fail closed: multi-tenant mTLS clients MUST carry a verified SPIFFE URI!
+                                    record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
+                                                     0, 0, 112, now_ms / 1000);
+                                    quit = true;
+                                }
+                            }
+                        }
                     }
                     if slot_tls_hs[sl] && !quit {
                         while true {
@@ -1026,8 +1486,10 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                                 over_limit = true;
                             } else {
                                 let c, q = dispatch_node_frame(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..],
-                                                               pp, cfg, peer_hosts, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
-                                                               cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, wsc, rsc, rope, scratch[..], tx);
+                                                               pp, cfg, peer_hosts, admit_pol, admit_on,
+                                                               kv, core, dev, s, rep, mlog, sec_mlog, vnet, tr, lr, vsr_enabled,
+                                                               cfg.auth_token[..], sa, sp, spid, sadm, sbtn, srv,
+                                                               now_ms, active_conns, need_sync, wsc, rsc, rope, scratch[..], tx);
                                 if q { quit = true; }
                                 if !quit && c < scratch.len {
                                     save_slot_rem(sl, scratch[c..], rem_slab, rem_off[..], rem_len[..], rem_live);
@@ -1047,8 +1509,10 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                             over_limit = true;
                         } else {
                             let c, q = dispatch_node_frame(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..],
-                                                           pp, cfg, peer_hosts, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
-                                                           cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, wsc, rsc, rope, v, tx);
+                                                           pp, cfg, peer_hosts, admit_pol, admit_on,
+                                                           kv, core, dev, s, rep, mlog, sec_mlog, vnet, tr, lr, vsr_enabled,
+                                                           cfg.auth_token[..], sa, sp, spid, sadm, sbtn, srv,
+                                                           now_ms, active_conns, need_sync, wsc, rsc, rope, v, tx);
                             quit = q;
                             if !quit && c < v.len {
                                 save_slot_rem(sl, v[c..], rem_slab, rem_off[..], rem_len[..], rem_live);
@@ -1067,8 +1531,10 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                         over_limit = true;
                     } else {
                         let c, q = dispatch_node_frame(ring, pubsub, sl, g, slot_tls[..], slot_tls_hs[..],
-                                                       pp, cfg, peer_hosts, kv, core, dev, s, rep, mlog, vnet, tr, lr, vsr_enabled,
-                                                       cfg.auth_token[..], sa, srv, now_ms, active_conns, need_sync, wsc, rsc, rope, scratch[..], tx);
+                                                       pp, cfg, peer_hosts, admit_pol, admit_on,
+                                                       kv, core, dev, s, rep, mlog, sec_mlog, vnet, tr, lr, vsr_enabled,
+                                                       cfg.auth_token[..], sa, sp, spid, sadm, sbtn, srv,
+                                                       now_ms, active_conns, need_sync, wsc, rsc, rope, scratch[..], tx);
                         quit = q;
                         if !quit && c < scratch.len {
                             save_slot_rem(sl, scratch[c..], rem_slab, rem_off[..], rem_len[..], rem_live);
@@ -1079,6 +1545,10 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                     pending_sync_peer = need_sync;
                 }
                 slot_authed[sl] = sa;
+                slot_is_peer[sl] = sp;
+                slot_peer_id[sl] = spid;
+                slot_peer_admitted[sl] = sadm;
+                slot_bound_tenant[sl] = sbtn;
                 slot_resp_ver[sl] = srv;
                 compact_rem_slab(rem_slab, scratch, rem_off[..], rem_len[..], rem_live);
                 if over_limit {
@@ -1132,8 +1602,20 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
                 if did_tx && !run_flush {
                     defer_flush = true;
                 } else {
-                    peer_pool_flush(pp, cfg, peer_hosts, kv, rep, core, dev, mlog, vnet, s, tr);
+                    peer_pool_flush(pp, cfg, peer_hosts, kv, rep, core, dev, mlog, sec_mlog, vnet, s, tr);
                 }
+            }
+        }
+        // Periodic hot TLS cert reload (1 Hz mtime + POSIX SIGHUP): rotates BOTH listener & outbound `PeerPool.tls_ctx`!
+        if has_reloader && now_ns - last_reload_ns >= 1000 * time::NS_PER_MS {
+            last_reload_ns = now_ns;
+            if tls_crypto::tls_reloader_poll(reloader) {
+                cur_tls_ctx = reloader.ctx_h;
+                peer_pool_reload_tls(pp, cfg);
+                let rc_u32 = clamp(reloader.reload_count, 0, 0x7FFFFFFF) as! u32;
+                let aid: u64 = if cfg.node_id >= 0 { cfg.node_id as! u64 } else { 0 };
+                record_sec_audit(sec_mlog, merkle_log::SecAuditKind.KeyRotate,
+                                 aid, 0, rc_u32, time_ns() / time::NS_PER_SEC);
             }
         }
         // Periodic idle-connection sweep (`--idle-timeout-ms`, also reclaims stalled half-open closing slots).
@@ -1156,26 +1638,39 @@ fn main() {
     cfg.host.append("127.0.0.1");
     cfg.dir.append(".");
     cfg.durability.append("quorum");
+    cfg.peer_spiffe_prefix.append("spiffe://gfork.cluster/node/");
     let av = args();
     parse_node_args(cfg, peer_hosts, av[..]);
-    // Stage 45B (`CP-030`): Live `--tls-cert`/`--tls-key`/`--tls-ca` listener termination via `tls_crypto` memory-BIO!
+    defer { secure_zero(cfg.auth_token[..]); secure_zero(cfg.peer_token[..]); }
     let tls_enabled = cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 || cfg.tls_ca.len > 0;
+    req(!(cfg.unix_path.len > 0 && tls_enabled), "gfork_node: --unix cannot be combined with TLS flags");
+    if cfg.self_bin.len > 0 {
+        req(file_exists(cfg.self_bin[..]), "gfork_node: --self-bin file does not exist");
+    }
+    // `53B-SEC-CLUSTER` (CLU-03): Fail closed when binding non-loopback `--host` without BOTH TLS & auth!
+    if cfg.unix_path.len == 0 && !is_loopback_host(cfg.host[..]) && !cfg.allow_insecure_bind {
+        let has_auth = cfg.auth_token.len > 0 || cfg.tls_ca.len > 0;
+        if !tls_enabled || !has_auth {
+            eprint("gfork_node: refusing non-loopback bind (", cfg.host[..],
+                   ") without TLS + auth (set --tls-cert/--tls-key + GFORK_AUTH_TOKEN/--auth-token-file/--tls-ca, or --allow-insecure-bind)\n");
+            exit(2);
+        }
+    }
+    var tls_reloader = tls_crypto::TlsCertReloader {};
     var tls_ctx_h: u64 = 0;
     if tls_enabled {
         req(cfg.tls_cert.len > 0 && cfg.tls_key.len > 0, "gfork_node: --tls-cert and --tls-key are both required for TLS");
-        var cert_pem: u8[>..] = [];
-        var key_pem: u8[>..] = [];
-        var ca_pem: u8[>..] = [];
-        req(read_file(cfg.tls_cert[..], cert_pem), "gfork_node: failed to read --tls-cert PEM");
-        req(read_file(cfg.tls_key[..], key_pem), "gfork_node: failed to read --tls-key PEM");
-        if cfg.tls_ca.len > 0 {
-            req(read_file(cfg.tls_ca[..], ca_pem), "gfork_node: failed to read --tls-ca PEM");
-        }
-        tls_ctx_h = tls_crypto::raw_ctx_new(1, if cfg.tls_ca.len > 0 { 1 } else { 0 }, 1, ca_pem[..], cert_pem[..], key_pem[..]);
-        secure_zero(key_pem[..]);
-        req(tls_ctx_h != 0, "gfork_node: failed to initialize TLS 1.3 server context");
+        req(tls_crypto::tls_reloader_init(tls_reloader, cfg.tls_cert[..], cfg.tls_key[..], cfg.tls_ca[..], false),
+            "gfork_node: failed to initialize TLS 1.3 server context");
+        tls_ctx_h = tls_reloader.ctx_h;
     }
-    defer { if tls_ctx_h != 0 { tls_crypto::raw_ctx_free(tls_ctx_h); } }
+    defer { if tls_enabled { tls_crypto::tls_reloader_close(tls_reloader); } }
+    var admit_pol = cert_admit::CertAdmitPolicy { require_signature: true, .. };
+    let admit_on = cfg.admit_pub_key.len > 0;
+    if admit_on {
+        req(read_file(cfg.admit_pub_key[..], admit_pol.trusted_pub_pem), "gfork_node: failed to read --admit-pub-key");
+        if cfg.admit_spec_lock.len > 0 { admit_pol.expected_spec_lock.append(cfg.admit_spec_lock[..]); }
+    }
 
     let dur = if cfg.durability[..] == "volatile" {
         gfork_kv::Durability.Volatile
@@ -1223,6 +1718,9 @@ fn main() {
         "gfork_node: invalid --node-id / --peer count for VSR cluster");
     var rep = gfork_vsr::VsrReplica {};
     var mlog = merkle_log::MerkleLog {};
+    merkle_log::init_log(mlog);
+    var sec_mlog = merkle_log::MerkleLog {};
+    merkle_log::init_log(sec_mlog);
     var vnet = gfork_vsr::VsrNet {};
     gfork_vsr::net_init(vnet, n_replicas);
     var tr = trace_ir::TraceLog { enabled: false };
@@ -1268,6 +1766,10 @@ fn main() {
             if !cok { continue; }
             accepted += 1;
             var authed = cfg.auth_token.len == 0;
+            var is_peer = false;
+            var peer_id: i64 = -1;
+            var peer_admitted = !admit_on;
+            var bound_tenant: u64 = 0;
             var resp_ver: i64 = 2;
             rx.clear();
             while signal_fired() == 0 {
@@ -1280,14 +1782,18 @@ fn main() {
                 var quit = false;
                 if use_disk {
                     let c, q = dispatch_node_frame(0, pubsub, 0, 0, slot_tls[..], slot_tls_hs[..], pp, cfg, peer_hosts,
-                                                   kv, core, dev, s, rep, mlog, vnet, tr, lr, false,
-                                                   cfg.auth_token[..], authed, resp_ver, now_ms, 1, need_sync, wsc, rsc, rope, rx[..], tx);
+                                                   admit_pol, admit_on,
+                                                   kv, core, dev, s, rep, mlog, sec_mlog, vnet, tr, lr, false,
+                                                   cfg.auth_token[..], authed, is_peer, peer_id, peer_admitted, bound_tenant,
+                                                   resp_ver, now_ms, 1, need_sync, wsc, rsc, rope, rx[..], tx);
                     cons = c;
                     quit = q;
                 } else {
                     let c, q = dispatch_node_frame(0, pubsub, 0, 0, slot_tls[..], slot_tls_hs[..], pp, cfg, peer_hosts,
-                                                   kv, core, sdev, s, rep, mlog, vnet, tr, lr, false,
-                                                   cfg.auth_token[..], authed, resp_ver, now_ms, 1, need_sync, wsc, rsc, rope, rx[..], tx);
+                                                   admit_pol, admit_on,
+                                                   kv, core, sdev, s, rep, mlog, sec_mlog, vnet, tr, lr, false,
+                                                   cfg.auth_token[..], authed, is_peer, peer_id, peer_admitted, bound_tenant,
+                                                   resp_ver, now_ms, 1, need_sync, wsc, rsc, rope, rx[..], tx);
                     cons = c;
                     quit = q;
                 }
@@ -1324,7 +1830,8 @@ fn main() {
         let _ = pin_thread(0);
         for wi in 1..cfg.workers {
             let wid = thread_spawn(share_nothing_worker, wi, bound_port, cfg.host[..], cfg.auth_token[..],
-                                   cfg.shards, cfg.ordered, cfg.max_conns, cfg.max_active_conns,
+                                   cfg.peer_token[..], cfg.admit_pub_key[..], cfg.admit_spec_lock[..],
+                                   cfg.multi_tenant, cfg.shards, cfg.ordered, cfg.max_conns, cfg.max_active_conns,
                                    cfg.idle_timeout_ms, cfg.max_memory_bytes);
             worker_ids.push(wid);
         }
@@ -1335,15 +1842,17 @@ fn main() {
     flush_stdout();
 
     if use_disk {
-        serve_loop(ring, kv, core, dev, s, cfg, peer_hosts, rep, mlog, vnet, tr, lr, vsr_enabled, tls_ctx_h);
+        serve_loop(ring, kv, core, dev, s, cfg, peer_hosts, admit_pol, admit_on, rep, mlog, sec_mlog, vnet, tr, lr, vsr_enabled, tls_reloader, tls_enabled, tls_ctx_h);
         storage_sim::direct_close(dev);
     } else {
-        serve_loop(ring, kv, core, sdev, s, cfg, peer_hosts, rep, mlog, vnet, tr, lr, vsr_enabled, tls_ctx_h);
+        serve_loop(ring, kv, core, sdev, s, cfg, peer_hosts, admit_pol, admit_on, rep, mlog, sec_mlog, vnet, tr, lr, vsr_enabled, tls_reloader, tls_enabled, tls_ctx_h);
     }
     for wid in worker_ids { thread_wait(wid); }
 }
 
-thread_fn share_nothing_worker(wid: i64, port: i64, host: u8[], auth_token: u8[], shards: i64, ordered: bool,
+thread_fn share_nothing_worker(wid: i64, port: i64, host: u8[], auth_token: u8[],
+                               peer_token: u8[], admit_pub_key: u8[], admit_spec_lock: u8[],
+                               multi_tenant: bool, shards: i64, ordered: bool,
                                max_conns: i64, max_active_conns: i64, idle_timeout_ms: i64, max_memory_bytes: i64) {
     let _ = pin_thread(wid);
     var cfg = NodeConfig {
@@ -1351,6 +1860,7 @@ thread_fn share_nothing_worker(wid: i64, port: i64, host: u8[], auth_token: u8[]
         shards:           shards,
         workers:          2,
         ordered:          ordered,
+        multi_tenant:     multi_tenant,
         max_conns:        max_conns,
         max_active_conns: max_active_conns,
         idle_timeout_ms:  idle_timeout_ms,
@@ -1359,7 +1869,17 @@ thread_fn share_nothing_worker(wid: i64, port: i64, host: u8[], auth_token: u8[]
     };
     cfg.host.append(host[..]);
     cfg.auth_token.append(auth_token[..]);
+    cfg.peer_token.append(peer_token[..]);
+    cfg.admit_pub_key.append(admit_pub_key[..]);
+    cfg.admit_spec_lock.append(admit_spec_lock[..]);
     cfg.durability.append("volatile");
+    defer { secure_zero(cfg.auth_token[..]); secure_zero(cfg.peer_token[..]); }
+    var admit_pol = cert_admit::CertAdmitPolicy { require_signature: true, .. };
+    let admit_on = cfg.admit_pub_key.len > 0;
+    if admit_on {
+        if !read_file(cfg.admit_pub_key[..], admit_pol.trusted_pub_pem) { return; }
+        if cfg.admit_spec_lock.len > 0 { admit_pol.expected_spec_lock.append(cfg.admit_spec_lock[..]); }
+    }
     var peer_hosts = csr::CsrBytes {};
     let kcfg = gfork_kv::KvConfig {
         n_shards:         shards,
@@ -1379,6 +1899,9 @@ thread_fn share_nothing_worker(wid: i64, port: i64, host: u8[], auth_token: u8[]
     if !gfork_kv::kv_open_sim(kv, core, sdev, s, kcfg) { return; }
     var rep = gfork_vsr::VsrReplica {};
     var mlog = merkle_log::MerkleLog {};
+    merkle_log::init_log(mlog);
+    var sec_mlog = merkle_log::MerkleLog {};
+    merkle_log::init_log(sec_mlog);
     var vnet = gfork_vsr::VsrNet {};
     gfork_vsr::net_init(vnet, 3);
     var tr = trace_ir::TraceLog { enabled: false };
@@ -1390,5 +1913,6 @@ thread_fn share_nothing_worker(wid: i64, port: i64, host: u8[], auth_token: u8[]
     defer io_ring::ring_free(ring);
     let _ = io_ring::set_tx_cap(ring, gfork_wire::MAX_RX_BUF);
     if io_ring::listen(ring, cfg.host[..], port, true) < 0 { return; }
-    serve_loop(ring, kv, core, sdev, s, cfg, peer_hosts, rep, mlog, vnet, tr, lr, false, 0);
+    var dummy_rel = tls_crypto::TlsCertReloader {};
+    serve_loop(ring, kv, core, sdev, s, cfg, peer_hosts, admit_pol, admit_on, rep, mlog, sec_mlog, vnet, tr, lr, false, dummy_rel, false, 0);
 }

@@ -26,15 +26,6 @@ extern fn wake_fd(h: i64) -> i64 = "goose_hio_wake_fd";
 extern fn wake(h: i64) = "goose_hio_wake";
 extern fn poll_raw(h: i64, fds: i64[>..]&, kinds: i64[>..]&, timeout_ms: i64) -> i64 = "goose_hio_poll";
 extern fn poll_slots_raw(h: i64, fds: i64[>..]&, slots: i64[>..]&, kinds: i64[>..]&, timeout_ms: i64) -> i64 = "goose_hio_poll_slots";
-extern fn enable_ktls(fd: i64, is_tx: bool, key: const u8[:], iv: const u8[:], salt: const u8[:], rec_seq: const u8[:]) -> bool = "goose_hio_enable_ktls";
-extern fn tls_ctx_new(cert_path: const u8[:], key_path: const u8[:]) -> i64 = "goose_hio_tls_ctx_new";
-extern fn tls_ctx_free(ctx: i64) = "goose_hio_tls_ctx_free";
-extern fn tls_new(ctx: i64, fd: i64) -> i64 = "goose_hio_tls_new";
-extern fn tls_accept_step(ssl: i64) -> i64 = "goose_hio_tls_accept_step";
-extern fn tls_alpn_is_h2(ssl: i64) -> i64 = "goose_hio_tls_alpn_is_h2";
-extern fn tls_recv(ssl: i64, out: u8[>..]&, max_bytes: i64) -> i64 = "goose_hio_tls_recv";
-extern fn tls_send(ssl: i64, data: const u8[:]) -> i64 = "goose_hio_tls_send";
-extern fn tls_free(ssl: i64) = "goose_hio_tls_free";
 extern fn backend_raw(h: i64) -> i64 = "goose_hio_backend";
 
 // General completion-based proactor I/O (`stdlib/io_ring.goose`) raw bindings.

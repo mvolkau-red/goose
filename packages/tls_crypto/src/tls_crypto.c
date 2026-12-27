@@ -30,6 +30,7 @@ static void *tc_dl_sym(tc_dl_t h, const char *s) { return (void *)GetProcAddress
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#include <signal.h>
 typedef void *tc_dl_t;
 static tc_dl_t tc_dl_open(const char *p) { return dlopen(p, RTLD_LAZY | RTLD_LOCAL); }
 static tc_dl_t tc_dl_open_path(const char *p) { return dlopen(p, RTLD_LAZY | RTLD_LOCAL); }
@@ -122,6 +123,12 @@ typedef struct {
                                       const unsigned char *bytes, int len, int loc, int set);
     int (*X509_sign)(void *x, void *pkey, const void *md);
     int (*X509_STORE_add_cert)(void *ctx, void *x);
+    /* `53B-SEC-CLUSTER`: Peer cert DER / SHA-256 + SAN/CA X.509 extension issuance */
+    int (*i2d_X509)(void *x, unsigned char **out);
+    int (*X509_digest)(const void *data, const void *type, unsigned char *md, unsigned int *len);
+    void *(*X509V3_EXT_conf_nid)(void *conf, void *ctx, int ext_nid, const char *value);
+    int (*X509_add_ext)(void *x, void *ex, int loc);
+    void (*X509_EXTENSION_free)(void *a);
 
     /* libcrypto: EVP_PKEY / DigestSign / DigestVerify / Keygen */
     void (*EVP_PKEY_free)(void *pkey);
@@ -225,6 +232,10 @@ typedef struct {
     const void *(*SSL_get_current_cipher)(const void *ssl);
     uint32_t (*SSL_CIPHER_get_id)(const void *c);
     int (*SSL_key_update)(void *ssl, int updatetype);
+    /* `53B-SEC-CLUSTER`: Verified mTLS peer certificate extraction (OpenSSL 3 / 1.1 / BoringSSL) */
+    void *(*SSL_get1_peer_certificate)(const void *ssl);
+    void *(*SSL_get_peer_certificate)(const void *ssl);
+    long (*SSL_get_verify_result)(const void *ssl);
 
     /* `53A-SEC-CRYPTO`: OWASP scrypt KDF & CSPRNG serial */
     int (*EVP_PBE_scrypt)(const char *pass, size_t passlen, const unsigned char *salt,
@@ -425,6 +436,11 @@ static void tc_load_once_impl(void) {
     LOAD_C(X509_NAME_add_entry_by_txt);
     LOAD_C(X509_sign);
     LOAD_C(X509_STORE_add_cert);
+    LOAD_C_OPT(i2d_X509);
+    LOAD_C_OPT(X509_digest);
+    LOAD_C_OPT(X509V3_EXT_conf_nid);
+    LOAD_C_OPT(X509_add_ext);
+    LOAD_C_OPT(X509_EXTENSION_free);
 
     LOAD_C(EVP_PKEY_free);
     LOAD_C_OPT(EVP_PKEY_get_base_id);
@@ -516,6 +532,9 @@ static void tc_load_once_impl(void) {
     LOAD_S_OPT(SSL_get_current_cipher);
     LOAD_S_OPT(SSL_CIPHER_get_id);
     LOAD_S_OPT(SSL_key_update);
+    LOAD_S_OPT(SSL_get1_peer_certificate);
+    LOAD_S_OPT(SSL_get_peer_certificate);
+    LOAD_S_OPT(SSL_get_verify_result);
     LOAD_C_OPT(EVP_PBE_scrypt);
     LOAD_C_OPT(RAND_bytes);
 
@@ -1271,40 +1290,151 @@ void goose_tls_conn_alpn(uint64_t h, gs_rref out) {
     if (data && len > 0) tc_append_bytes(out, data, (int64_t)len);
 }
 
-/* ---- Self-signed X.509 certificate generator (for in-process TLS 1.3 tests & local dev) ---- */
+/* `53B-SEC-CLUSTER`: Verified mTLS peer cert helpers (must be called BEFORE kTLS drops `SSL*`). */
+static void *tc_get_verified_peer_cert(tc_conn_t *c) {
+    if (!c || !c->ssl || !g_tc.SSL_get_verify_result || !g_tc.SSL_get_verify_mode) return NULL;
+    if ((g_tc.SSL_get_verify_mode(c->ssl) & TC_SSL_VERIFY_PEER) == 0) return NULL;
+    if (g_tc.SSL_get_verify_result(c->ssl) != 0) return NULL; /* X509_V_OK == 0 */
+    if (g_tc.SSL_get1_peer_certificate) return g_tc.SSL_get1_peer_certificate(c->ssl);
+    if (g_tc.SSL_get_peer_certificate) return g_tc.SSL_get_peer_certificate(c->ssl);
+    return NULL;
+}
 
-int32_t goose_tls_self_signed_cert(gtc_sl_cu8 cn, gtc_sl_cu8 key_pem, gs_rref cert_pem_out) {
-    if (!tc_ensure_loaded() || !tc_valid_sl(cn, 255) || !tc_valid_sl(key_pem, INT_MAX) || key_pem.len <= 0)
+int32_t goose_tls_conn_peer_cert_der(uint64_t h, gs_rref out) {
+    if (!h || !g_tc.ok || !g_tc.i2d_X509) return 0;
+    tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
+    void *cert = tc_get_verified_peer_cert(c);
+    if (!cert) return 0;
+    int dlen = g_tc.i2d_X509(cert, NULL);
+    int32_t ok = 0;
+    if (dlen > 0 && dlen <= 65536) {
+        uint8_t stack_buf[4096];
+        uint8_t *buf = (dlen <= (int)sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc((size_t)dlen);
+        if (buf) {
+            unsigned char *p = buf;
+            if (g_tc.i2d_X509(cert, &p) == dlen) {
+                tc_append_bytes(out, buf, (int64_t)dlen);
+                ok = 1;
+            }
+            if (buf != stack_buf) free(buf);
+        }
+    }
+    g_tc.X509_free(cert);
+    return ok;
+}
+
+int32_t goose_tls_conn_peer_cert_sha256(uint64_t h, gs_rref out32) {
+    if (!h || !g_tc.ok || !g_tc.X509_digest) return 0;
+    tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
+    void *cert = tc_get_verified_peer_cert(c);
+    if (!cert) return 0;
+    unsigned char md[32];
+    unsigned int md_len = 0;
+    int32_t ok = (g_tc.X509_digest(cert, g_tc.EVP_sha256(), md, &md_len) == 1 && md_len == 32) ? 1 : 0;
+    g_tc.X509_free(cert);
+    if (ok) tc_append_bytes(out32, md, 32);
+    return ok;
+}
+
+/* POSIX SIGHUP monotonic generation counter (non-destructive so multi-worker reloaders all observe SIGHUP). */
+#ifndef _WIN32
+static volatile sig_atomic_t g_tc_sighup_gen = 0;
+static void tc_sighup_handler(int sig) { (void)sig; g_tc_sighup_gen++; }
+#endif
+
+void goose_tls_sighup_init(void) {
+#ifndef _WIN32
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = tc_sighup_handler;
+    sa.sa_flags = SA_RESTART;
+    (void)sigaction(SIGHUP, &sa, NULL);
+#endif
+}
+
+int64_t goose_tls_sighup_gen(void) {
+#ifndef _WIN32
+    return (int64_t)g_tc_sighup_gen;
+#else
+    return 0;
+#endif
+}
+
+/* Issues a v3 X.509 certificate with optional SANs (`URI:spiffe://...,IP:127.0.0.1,DNS:...`),
+   BasicConstraints (`CA:TRUE`/`CA:FALSE`), and optional CA issuer signing (empty `ca_cert_pem` = self-signed). */
+int32_t goose_tls_issue_cert(gtc_sl_cu8 cn, gtc_sl_cu8 san_csv, int32_t is_ca,
+                             gtc_sl_cu8 ca_cert_pem, gtc_sl_cu8 ca_key_pem,
+                             gtc_sl_cu8 leaf_key_pem, gs_rref cert_pem_out) {
+    if (!tc_ensure_loaded() || !tc_valid_sl(cn, 255) || !tc_valid_sl(san_csv, 1024) ||
+        !tc_valid_sl(ca_cert_pem, INT_MAX) || !tc_valid_sl(ca_key_pem, INT_MAX) ||
+        !tc_valid_sl(leaf_key_pem, INT_MAX) || leaf_key_pem.len <= 0)
         return 0;
     tc_clear_ossl_err();
-    void *kbio = tc_bio_from_slice(key_pem);
-    void *pkey = kbio ? g_tc.PEM_read_bio_PrivateKey(kbio, NULL, NULL, NULL) : NULL;
-    if (kbio) g_tc.BIO_free(kbio);
-    if (!pkey) { tc_capture_ossl_err("self_signed read key"); return 0; }
+    void *lkbio = tc_bio_from_slice(leaf_key_pem);
+    void *leaf_key = lkbio ? g_tc.PEM_read_bio_PrivateKey(lkbio, NULL, NULL, NULL) : NULL;
+    if (lkbio) g_tc.BIO_free(lkbio);
+    if (!leaf_key) { tc_capture_ossl_err("issue_cert leaf key"); return 0; }
+    void *ca_cert = NULL, *ca_key = NULL;
+    if (ca_cert_pem.len > 0 || ca_key_pem.len > 0) {
+        if (ca_cert_pem.len <= 0 || ca_key_pem.len <= 0) { g_tc.EVP_PKEY_free(leaf_key); return 0; }
+        void *cbio = tc_bio_from_slice(ca_cert_pem);
+        ca_cert = cbio ? g_tc.PEM_read_bio_X509(cbio, NULL, NULL, NULL) : NULL;
+        if (cbio) g_tc.BIO_free(cbio);
+        void *kbio = tc_bio_from_slice(ca_key_pem);
+        ca_key = kbio ? g_tc.PEM_read_bio_PrivateKey(kbio, NULL, NULL, NULL) : NULL;
+        if (kbio) g_tc.BIO_free(kbio);
+        if (!ca_cert || !ca_key) {
+            if (ca_cert) g_tc.X509_free(ca_cert);
+            if (ca_key) g_tc.EVP_PKEY_free(ca_key);
+            g_tc.EVP_PKEY_free(leaf_key);
+            tc_capture_ossl_err("issue_cert ca");
+            return 0;
+        }
+    }
     void *x = g_tc.X509_new();
-    if (!x) { g_tc.EVP_PKEY_free(pkey); return 0; }
     long serial = 1;
     if (g_tc.RAND_bytes) {
         uint32_t rnd = 0;
-        if (g_tc.RAND_bytes((unsigned char *)&rnd, (int)sizeof(rnd)) == 1) {
-            serial = (long)((rnd & 0x7FFFFFFFu) | 1u);
-        }
+        if (g_tc.RAND_bytes((unsigned char *)&rnd, (int)sizeof(rnd)) == 1) serial = (long)((rnd & 0x7FFFFFFFu) | 1u);
     }
-    int ok = g_tc.X509_set_version(x, 2) == 1 &&
+    int ok = x != NULL &&
+             g_tc.X509_set_version(x, 2) == 1 &&
              g_tc.ASN1_INTEGER_set(g_tc.X509_get_serialNumber(x), serial) == 1 &&
              g_tc.X509_gmtime_adj(g_tc.X509_getm_notBefore(x), -60) != NULL &&
              g_tc.X509_gmtime_adj(g_tc.X509_getm_notAfter(x), 86400 * 365) != NULL &&
-             g_tc.X509_set_pubkey(x, pkey) == 1;
-    void *name = g_tc.X509_get_subject_name(x);
-    if (ok && name) {
-        if (cn.len > 0) {
-            ok = g_tc.X509_NAME_add_entry_by_txt(name, "CN", 0x1001, cn.data, (int)cn.len, -1, 0) == 1;
-        }
-        if (ok) ok = g_tc.X509_set_issuer_name(x, name) == 1;
+             g_tc.X509_set_pubkey(x, leaf_key) == 1;
+    void *subj = ok ? g_tc.X509_get_subject_name(x) : NULL;
+    if (ok && subj && cn.len > 0) {
+        ok = g_tc.X509_NAME_add_entry_by_txt(subj, "CN", 0x1001, cn.data, (int)cn.len, -1, 0) == 1;
     }
     if (ok) {
-        const void *md = (tc_pkey_base_id(pkey) == TC_EVP_PKEY_ED25519) ? NULL : g_tc.EVP_sha256();
-        ok = g_tc.X509_sign(x, pkey, md) > 0;
+        void *iss = ca_cert ? g_tc.X509_get_subject_name(ca_cert) : subj;
+        ok = iss != NULL && g_tc.X509_set_issuer_name(x, iss) == 1;
+    }
+    if (ok && g_tc.X509V3_EXT_conf_nid && g_tc.X509_add_ext && g_tc.X509_EXTENSION_free) {
+        if (is_ca >= 0) {
+            void *bc = g_tc.X509V3_EXT_conf_nid(NULL, NULL, 87, is_ca ? "critical,CA:TRUE" : "critical,CA:FALSE");
+            if (!bc || g_tc.X509_add_ext(x, bc, -1) != 1) ok = 0;
+            if (bc) g_tc.X509_EXTENSION_free(bc);
+        }
+        if (ok && san_csv.len > 0) {
+            if (memchr(san_csv.data, 0, (size_t)san_csv.len) != NULL) { ok = 0; }
+            else {
+                char sbuf[1025];
+                memcpy(sbuf, san_csv.data, (size_t)san_csv.len);
+                sbuf[san_csv.len] = 0;
+                void *sext = g_tc.X509V3_EXT_conf_nid(NULL, NULL, 85, sbuf);
+                if (!sext || g_tc.X509_add_ext(x, sext, -1) != 1) ok = 0;
+                if (sext) g_tc.X509_EXTENSION_free(sext);
+            }
+        }
+    } else if (san_csv.len > 0 || is_ca >= 0) {
+        ok = 0;
+    }
+    void *sign_key = ca_key ? ca_key : leaf_key;
+    if (ok) {
+        const void *md = (tc_pkey_base_id(sign_key) == TC_EVP_PKEY_ED25519) ? NULL : g_tc.EVP_sha256();
+        ok = g_tc.X509_sign(x, sign_key, md) > 0;
     }
     if (ok) {
         void *mbio = g_tc.BIO_new(g_tc.BIO_s_mem());
@@ -1313,15 +1443,22 @@ int32_t goose_tls_self_signed_cert(gtc_sl_cu8 cn, gtc_sl_cu8 key_pem, gs_rref ce
             long len = g_tc.BIO_ctrl(mbio, TC_BIO_CTRL_INFO, 0, &ptr);
             if (ptr && len > 0) tc_append_bytes(cert_pem_out, (const uint8_t *)ptr, (int64_t)len);
             else ok = 0;
-        } else {
-            ok = 0;
-        }
+        } else ok = 0;
         if (mbio) g_tc.BIO_free(mbio);
     }
-    if (!ok) tc_capture_ossl_err("X509_sign");
-    g_tc.X509_free(x);
-    g_tc.EVP_PKEY_free(pkey);
+    if (!ok) tc_capture_ossl_err("issue_cert");
+    if (x) g_tc.X509_free(x);
+    if (ca_cert) g_tc.X509_free(ca_cert);
+    if (ca_key) g_tc.EVP_PKEY_free(ca_key);
+    g_tc.EVP_PKEY_free(leaf_key);
     return ok ? 1 : 0;
+}
+
+/* ---- Self-signed X.509 certificate generator (for in-process TLS 1.3 tests & local dev) ---- */
+
+int32_t goose_tls_self_signed_cert(gtc_sl_cu8 cn, gtc_sl_cu8 key_pem, gs_rref cert_pem_out) {
+    gtc_sl_cu8 empty = { NULL, 0 };
+    return goose_tls_issue_cert(cn, empty, -1, empty, empty, key_pem, cert_pem_out);
 }
 
 /* ---- Asymmetric Keygen & JWS Sign / Verify (RS256, PS256, ES256, Ed25519) ---- */

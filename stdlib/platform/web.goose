@@ -23,10 +23,10 @@ fn prelude(p: Params) {
 // `emit_router()` now lives in `stdlib/web_routes.goose` (shared by `#platform web` and composable `web::p()`).
 fn entry(p: Params) {
     emit_router();
-    emit("struct __WebWorkerInit { port: i64, writer_tid: i64, db_engine: i64, max_conns: i64, allow_quit: bool, use_db: bool, enable_gz: bool, tls_ctx: i64, host: u8[], db_path: u8[] }\n");
+    emit("struct __WebWorkerInit { port: i64, writer_tid: i64, db_engine: i64, max_conns: i64, allow_quit: bool, use_db: bool, enable_gz: bool, host: u8[], db_path: u8[], tls_cert: u8[], tls_key: u8[], tls_ca: u8[] }\n");
     emit("thread_fn __web_worker(wid: i64) {\n");
     emit("    let cfg = mget<__WebWorkerInit>();\n");
-    emit("    web_rt::serve_worker_loop(wid, worker_id(), cfg.host, cfg.port, cfg.writer_tid, cfg.db_path, cfg.use_db, cfg.allow_quit, cfg.enable_gz, cfg.tls_ctx, cfg.db_engine, cfg.max_conns) { ctx => __web_dispatch(ctx); };\n");
+    emit("    web_rt::serve_worker_loop(wid, worker_id(), cfg.host, cfg.port, cfg.writer_tid, cfg.db_path, cfg.use_db, cfg.allow_quit, cfg.enable_gz, 0, cfg.db_engine, cfg.max_conns, cfg.tls_cert, cfg.tls_key, cfg.tls_ca) { ctx => __web_dispatch(ctx); };\n");
     emit("}\n");
     emit("fn main() {\n");
     emit("    on_signal();\n");
@@ -63,25 +63,21 @@ fn entry(p: Params) {
         emit("    }\n");
         emit("    if cfg.db_engine == web_rt::DB_GFORK { writer = web_rt::start_gfork_writer(db_path[..]); } else { writer = sqlite::start_writer(db_path[..]); }\n");
     }
-    emit("    var tls_ctx: i64 = 0;\n");
-    emit("    if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 {\n");
+    emit("    if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 || cfg.tls_ca.len > 0 {\n");
     emit("        assert(cfg.tls_cert.len > 0 && cfg.tls_key.len > 0);\n");
-    emit("        tls_ctx = web_rt::tls_ctx_from_files(cfg.tls_cert[..], cfg.tls_key[..]);\n");
-    emit("        assert(tls_ctx != 0);\n");
     emit("    }\n");
     emit("    if cfg.workers <= 1 {\n");
-    emit("        web_rt::serve_worker_loop(0, -1, cfg.host[..], cfg.port, writer, db_path[..], cfg.use_db, cfg.allow_quit, cfg.enable_gz, tls_ctx, cfg.db_engine, cfg.max_conns) { ctx => __web_dispatch(ctx); };\n");
+    emit("        web_rt::serve_worker_loop(0, -1, cfg.host[..], cfg.port, writer, db_path[..], cfg.use_db, cfg.allow_quit, cfg.enable_gz, 0, cfg.db_engine, cfg.max_conns, cfg.tls_cert[..], cfg.tls_key[..], cfg.tls_ca[..]) { ctx => __web_dispatch(ctx); };\n");
     emit("    } else {\n");
     emit("        // shortcut: `--allow-quit` is single-worker only (multi-worker uses SIGTERM/process stop).\n");
     emit("        var tids: i64[>..] = [];\n");
     emit("        for w in 0..cfg.workers {\n");
     emit("            let tid = thread_spawn(__web_worker, w);\n");
-    emit("            let _ = mput(tid, __WebWorkerInit { port: cfg.port, writer_tid: writer, db_engine: cfg.db_engine, max_conns: cfg.max_conns, allow_quit: cfg.allow_quit, use_db: cfg.use_db, enable_gz: cfg.enable_gz, tls_ctx: tls_ctx, host: copy(cfg.host), db_path: copy(db_path) });\n");
+    emit("            let _ = mput(tid, __WebWorkerInit { port: cfg.port, writer_tid: writer, db_engine: cfg.db_engine, max_conns: cfg.max_conns, allow_quit: cfg.allow_quit, use_db: cfg.use_db, enable_gz: cfg.enable_gz, host: copy(cfg.host), db_path: copy(db_path), tls_cert: copy(cfg.tls_cert), tls_key: copy(cfg.tls_key), tls_ca: copy(cfg.tls_ca) });\n");
     emit("            tids.push(tid);\n");
     emit("        }\n");
     emit("        for tid in tids { thread_wait(tid); }\n");
     emit("    }\n");
-    emit("    if tls_ctx != 0 { web_rt::tls_ctx_free(tls_ctx); }\n");
     if p.db {
         emit("    if writer >= 0 { if cfg.db_engine == web_rt::DB_GFORK { web_rt::stop_gfork_writer(writer); } else { sqlite::stop_writer(writer); } }\n");
         emit("    if own_db { web_rt::cleanup_db_files(db_path[..]); }\n");

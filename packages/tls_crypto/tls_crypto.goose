@@ -1,6 +1,8 @@
 // Zero-SDK TLS 1.3 (memory-BIO), Asymmetric JWS (RS256/PS256/ES256/Ed25519),
 // and AES-256-GCM AEAD bindings (`packages/tls_crypto`).
 // Quarantined native perimeter; dynamically loads system OpenSSL/BoringSSL/AWS-LC.
+import std, os;
+
 namespace tls_crypto;
 
 const ALG_RS256:   i32 = 1;
@@ -44,9 +46,16 @@ extern fn raw_read_app(h: u64, out: u8[>..]&, max_bytes: i64) -> i64 = "goose_tl
 extern fn raw_shutdown(h: u64) -> i32 = "goose_tls_shutdown";
 extern fn raw_conn_version(h: u64, out: u8[>..]&) = "goose_tls_conn_version";
 extern fn raw_conn_alpn(h: u64, out: u8[>..]&) = "goose_tls_conn_alpn";
+extern fn raw_conn_peer_cert_der(h: u64, out: u8[>..]&) -> i32 = "goose_tls_conn_peer_cert_der";
+extern fn raw_conn_peer_cert_sha256(h: u64, out32: u8[>..]&) -> i32 = "goose_tls_conn_peer_cert_sha256";
+extern fn sighup_init() = "goose_tls_sighup_init";
+extern fn sighup_gen() -> i64 = "goose_tls_sighup_gen";
 
 extern fn self_signed_cert(cn: const u8[:], key_pem: const u8[:],
                            cert_pem_out: u8[>..]&) -> i32 = "goose_tls_self_signed_cert";
+extern fn issue_cert(cn: const u8[:], san_csv: const u8[:], is_ca: i32,
+                     ca_cert_pem: const u8[:], ca_key_pem: const u8[:],
+                     leaf_key_pem: const u8[:], cert_pem_out: u8[>..]&) -> i32 = "goose_tls_issue_cert";
 
 extern fn keygen_ed25519(priv32_out: u8[>..]&, pub32_out: u8[>..]&) -> i32 = "goose_tls_keygen_ed25519";
 extern fn keygen_pem(alg: i32, priv_pem_out: u8[>..]&, pub_pem_out: u8[>..]&) -> i32 = "goose_tls_keygen_pem";
@@ -151,6 +160,234 @@ fn conn_version(conn: const TlsConn&, out: u8[>..]&) {
 
 fn conn_alpn(conn: const TlsConn&, out: u8[>..]&) {
     raw_conn_alpn(conn.handle, out);
+}
+
+// Strict ASN.1 DER TLV decoder (minimal-length canonical DER, no indefinite lengths).
+fn der_read_tlv(buf: const u8[:], pos: i64&, tag_out: u8&, val_off: i64&, val_len: i64&) -> bool {
+    if pos < 0 || pos + 2 > buf.len { return false; }
+    let tag = buf[pos];
+    if (tag & 0x1f) == 0x1f { return false; } // Reject multi-byte high-tag-number octets (fail-closed)
+    let b1 = buf[pos + 1];
+    var p = pos + 2;
+    var ln: i64 = 0;
+    if (b1 & 0x80) == 0 {
+        ln = b1;
+    } else {
+        let nb: i64 = b1 & 0x7f;
+        if nb == 0 || nb > 3 || p + nb > buf.len { return false; }
+        if buf[p] == 0 { return false; } // non-minimal DER length
+        for _ in 0..nb {
+            ln = (ln << 8) | buf[p];
+            p += 1;
+        }
+        if ln < 128 { return false; } // non-minimal DER length
+    }
+    if ln < 0 || ln > buf.len - p { return false; }
+    tag_out = tag;
+    val_off = p;
+    val_len = ln;
+    pos = p + ln;
+    return true;
+}
+
+// Extracts the unique SPIFFE URI SAN (`spiffe://...`, OID 2.5.29.17, GeneralName [6])
+// from a verified X.509 v3 certificate in DER. Fails closed on duplicate SAN/URI or non-DER.
+fn parse_x509_spiffe_uri_der(der: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    var p0: i64 = 0; var t0: u8 = 0; var o0: i64 = 0; var l0: i64 = 0;
+    if !der_read_tlv(der, p0, t0, o0, l0) || t0 != 0x30 || p0 != der.len { return false; }
+    let cert_body = der[o0..o0 + l0];
+    var p1: i64 = 0; var t1: u8 = 0; var o1: i64 = 0; var l1: i64 = 0;
+    if !der_read_tlv(cert_body, p1, t1, o1, l1) || t1 != 0x30 { return false; }
+    let tbs = cert_body[o1..o1 + l1];
+    var tp: i64 = 0; var tt: u8 = 0; var to: i64 = 0; var tl: i64 = 0;
+    // [0] EXPLICIT version must be v3 (`0x02 0x01 0x02`) for X.509 extensions.
+    if !der_read_tlv(tbs, tp, tt, to, tl) || tt != 0xA0 || tl != 3 ||
+       tbs[to] != 0x02 || tbs[to + 1] != 0x01 || tbs[to + 2] != 0x02 { return false; }
+    // Skip serialNumber(0x02), signature(0x30), issuer(0x30), validity(0x30), subject(0x30), spki(0x30).
+    let want_tags: u8[6] = [0x02, 0x30, 0x30, 0x30, 0x30, 0x30];
+    for wi in 0..6 {
+        if !der_read_tlv(tbs, tp, tt, to, tl) || tt != want_tags[wi] { return false; }
+    }
+    // Optional issuerUniqueID [1] / subjectUniqueID [2], then [3] EXPLICIT extensions.
+    var ext_off: i64 = -1; var ext_len: i64 = 0;
+    while tp < tbs.len {
+        if !der_read_tlv(tbs, tp, tt, to, tl) { return false; }
+        if tt == 0x81 || tt == 0x82 { continue; }
+        if tt == 0xA3 {
+            if ext_off >= 0 { return false; }
+            ext_off = to; ext_len = tl;
+            continue;
+        }
+        return false;
+    }
+    if ext_off < 0 { return false; }
+    let ext_wrap = tbs[ext_off..ext_off + ext_len];
+    var ep0: i64 = 0; var et0: u8 = 0; var eo0: i64 = 0; var el0: i64 = 0;
+    if !der_read_tlv(ext_wrap, ep0, et0, eo0, el0) || et0 != 0x30 || ep0 != ext_wrap.len { return false; }
+    let exts = ext_wrap[eo0..eo0 + el0];
+    var ep: i64 = 0;
+    var san_exts: i64 = 0;
+    var uri_cnt: i64 = 0;
+    var found_off: i64 = 0;
+    var found_len: i64 = 0;
+    var found_in: const u8[:] = der[0..0];
+    while ep < exts.len {
+        var xt: u8 = 0; var xo: i64 = 0; var xl: i64 = 0;
+        if !der_read_tlv(exts, ep, xt, xo, xl) || xt != 0x30 { return false; }
+        let ext = exts[xo..xo + xl];
+        var xp: i64 = 0; var ot: u8 = 0; var oo: i64 = 0; var ol: i64 = 0;
+        if !der_read_tlv(ext, xp, ot, oo, ol) || ot != 0x06 { return false; }
+        // OID 2.5.29.17 (`subjectAltName`) = 0x55 0x1D 0x11
+        if ol != 3 || ext[oo] != 0x55 || ext[oo + 1] != 0x1D || ext[oo + 2] != 0x11 { continue; }
+        san_exts += 1;
+        if san_exts > 1 { return false; }
+        var nt: u8 = 0; var no: i64 = 0; var nl: i64 = 0;
+        if !der_read_tlv(ext, xp, nt, no, nl) { return false; }
+        if nt == 0x01 {
+            if !der_read_tlv(ext, xp, nt, no, nl) { return false; }
+        }
+        if nt != 0x04 || xp != ext.len { return false; }
+        let gwrap = ext[no..no + nl];
+        var gp0: i64 = 0; var gt0: u8 = 0; var go0: i64 = 0; var gl0: i64 = 0;
+        if !der_read_tlv(gwrap, gp0, gt0, go0, gl0) || gt0 != 0x30 || gp0 != gwrap.len { return false; }
+        let gnames = gwrap[go0..go0 + gl0];
+        var gp: i64 = 0;
+        while gp < gnames.len {
+            var gnt: u8 = 0; var gno: i64 = 0; var gnl: i64 = 0;
+            if !der_read_tlv(gnames, gp, gnt, gno, gnl) { return false; }
+            if gnt == 0x86 {
+                // SPIFFE spec: at most one URI SAN in the SVID.
+                uri_cnt += 1;
+                if uri_cnt > 1 { return false; }
+                found_in = gnames;
+                found_off = gno;
+                found_len = gnl;
+            }
+        }
+    }
+    if uri_cnt != 1 || found_len < 12 || found_len > 256 { return false; }
+    let uri = found_in[found_off..found_off + found_len];
+    if uri[0..9] != "spiffe://" { return false; }
+    for b in uri {
+        if b <= 0x20 || b >= 0x7f { return false; }
+    }
+    out.append(uri);
+    return true;
+}
+
+fn raw_conn_peer_spiffe_uri(conn_h: u64, out: u8[>..]&) -> bool {
+    out.clear();
+    if conn_h == 0 { return false; }
+    var der: u8[>..] = [];
+    if raw_conn_peer_cert_der(conn_h, der) != 1 { return false; }
+    return parse_x509_spiffe_uri_der(der[..], out);
+}
+
+fn conn_peer_spiffe_uri(conn: const TlsConn&, out: u8[>..]&) -> bool {
+    return raw_conn_peer_spiffe_uri(conn.handle, out);
+}
+
+fn conn_peer_cert_sha256(conn: const TlsConn&, out32: u8[>..]&) -> bool {
+    out32.clear();
+    return conn.handle != 0 && raw_conn_peer_cert_sha256(conn.handle, out32) == 1 && out32.len == 32;
+}
+
+// `53B-SEC-CLUSTER`: Unified zero-downtime SIGHUP + file-mtime TLS 1.3 certificate hot-reloader
+// shared by `web_rt` (ALPN+kTLS) and `gfork_node` (VSR/KV listener) with zero duplicate logic!
+// Validates new cert/key/CA before swapping; fails closed keeping prior `ctx_h` on corrupt/partial reload!
+root struct TlsCertReloader {
+    cert_path:        u8[>..] = [],
+    key_path:         u8[>..] = [],
+    ca_path:          u8[>..] = [],
+    cert_mtime:       i64     = 0,
+    key_mtime:        i64     = 0,
+    ca_mtime:         i64     = 0,
+    last_sighup_gen:  i64     = 0,
+    ctx_h:            u64     = 0,
+    enable_alpn_ktls: bool    = true,
+    reload_count:     i64     = 0,
+}
+
+fn reloader_build_ctx(cert_path: const u8[:], key_path: const u8[:], ca_path: const u8[:],
+                      enable_alpn_ktls: bool) -> u64 {
+    if cert_path.len == 0 || key_path.len == 0 { return 0; }
+    var cert_pem: u8[>..] = [];
+    var key_pem: u8[>..] = [];
+    var ca_pem: u8[>..] = [];
+    defer secure_zero(key_pem[..]);
+    if !read_file(cert_path, cert_pem) || !read_file(key_path, key_pem) { return 0; }
+    if ca_path.len > 0 && !read_file(ca_path, ca_pem) { return 0; }
+    let h = raw_ctx_new(1, if ca_path.len > 0 { 1 } else { 0 }, 1, ca_pem[..], cert_pem[..], key_pem[..]);
+    if h == 0 { return 0; }
+    if enable_alpn_ktls {
+        let _ = raw_ctx_set_alpn(h, "\x02h2\x08http/1.1");
+        let _ = raw_ctx_enable_ktls_keylog(h);
+    }
+    return h;
+}
+
+fn tls_reloader_init(r: TlsCertReloader&, cert_path: const u8[:], key_path: const u8[:],
+                     ca_path: const u8[:] = "", enable_alpn_ktls: bool = true) -> bool {
+    r.cert_path.clear(); r.cert_path.append(cert_path);
+    r.key_path.clear();  r.key_path.append(key_path);
+    r.ca_path.clear();   r.ca_path.append(ca_path);
+    r.enable_alpn_ktls = enable_alpn_ktls;
+    r.reload_count = 0;
+    sighup_init();
+    let ci, ok_c = stat(cert_path);
+    let ki, ok_k = stat(key_path);
+    if !ok_c || !ok_k { return false; }
+    var ca_mt: i64 = 0;
+    if ca_path.len > 0 {
+        let cai, ok_ca = stat(ca_path);
+        if !ok_ca { return false; }
+        ca_mt = cai.mtime_ns;
+    }
+    let h = reloader_build_ctx(cert_path, key_path, ca_path, enable_alpn_ktls);
+    if h == 0 { return false; }
+    if r.ctx_h != 0 { raw_ctx_free(r.ctx_h); }
+    r.ctx_h = h;
+    r.cert_mtime = ci.mtime_ns;
+    r.key_mtime = ki.mtime_ns;
+    r.ca_mtime = ca_mt;
+    r.last_sighup_gen = sighup_gen();
+    return true;
+}
+
+fn tls_reloader_poll(r: TlsCertReloader&, force: bool = false) -> bool {
+    if r.cert_path.len == 0 || r.key_path.len == 0 { return false; }
+    let hg = sighup_gen();
+    let hup = hg != r.last_sighup_gen;
+    let ci, ok_c = stat(r.cert_path[..]);
+    let ki, ok_k = stat(r.key_path[..]);
+    if !ok_c || !ok_k { return false; }
+    var ca_mt: i64 = 0;
+    if r.ca_path.len > 0 {
+        let cai, ok_ca = stat(r.ca_path[..]);
+        if !ok_ca { return false; }
+        ca_mt = cai.mtime_ns;
+    }
+    if !force && !hup && ci.mtime_ns == r.cert_mtime && ki.mtime_ns == r.key_mtime && ca_mt == r.ca_mtime {
+        return false;
+    }
+    r.last_sighup_gen = hg;
+    let nh = reloader_build_ctx(r.cert_path[..], r.key_path[..], r.ca_path[..], r.enable_alpn_ktls);
+    if nh == 0 { return false; } // Fail closed: keep prior valid `r.ctx_h` intact!
+    if r.ctx_h != 0 { raw_ctx_free(r.ctx_h); }
+    r.ctx_h = nh;
+    r.cert_mtime = ci.mtime_ns;
+    r.key_mtime = ki.mtime_ns;
+    r.ca_mtime = ca_mt;
+    r.reload_count += 1;
+    return true;
+}
+
+fn tls_reloader_close(r: TlsCertReloader&) {
+    if r.ctx_h != 0 {
+        raw_ctx_free(r.ctx_h);
+        r.ctx_h = 0;
+    }
 }
 
 // ---- Typed JWS & AEAD Helpers ----

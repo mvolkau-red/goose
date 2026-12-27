@@ -260,6 +260,49 @@ fn tenant_id_from_org(org: const u8[:]) -> u64 {
     return if h == 0 { 1 } else { h };
 }
 
+// `53B-SEC-CLUSTER` (AUTH-08): Unforgeable mTLS SPIFFE SVID -> `VerifiedViewer` (`acr = 3`)
+// so ONE `#policy` engine governs both OIDC humans and mTLS machine workloads!
+trusted fn viewer_from_mtls_spiffe(spiffe_uri: const u8[:], expected_trust_domain: const u8[:],
+                                   roles_mask: u64, exp: time::WallSec) -> VerifiedViewer, bool {
+    if spiffe_uri.len < 12 || spiffe_uri.len > 128 || expected_trust_domain.len == 0 || expected_trust_domain.len > 64 {
+        return VerifiedViewer {}, false;
+    }
+    if !starts_with(spiffe_uri, "spiffe://") { return VerifiedViewer {}, false; }
+    let rest = spiffe_uri[9..];
+    let sl = find_byte(rest, '/');
+    if sl <= 0 || sl + 1 >= rest.len { return VerifiedViewer {}, false; }
+    let td = rest[0..sl];
+    if td != expected_trust_domain { return VerifiedViewer {}, false; }
+    let wpath = rest[sl + 1..];
+    // Strict SPIFFE workload path hygiene: `[a-zA-Z0-9._-/]` only (blocks `%`, `?`, `#`, `\`, ctrl, `//`, `.`, `..`).
+    var seg_start: i64 = 0;
+    for i in 0..wpath.len {
+        let c = wpath[i];
+        let ok_ch = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '.' || c == '_' || c == '-' || c == '/';
+        if !ok_ch { return VerifiedViewer {}, false; }
+        if c == '/' {
+            let seg = wpath[seg_start..i];
+            if seg.len == 0 || seg == "." || seg == ".." { return VerifiedViewer {}, false; }
+            seg_start = i + 1;
+        }
+    }
+    let last_seg = wpath[seg_start..];
+    if last_seg.len == 0 || last_seg == "." || last_seg == ".." { return VerifiedViewer {}, false; }
+    var v = VerifiedViewer {
+        sub_len:    spiffe_uri.len as! i32,
+        org_len:    td.len as! i32,
+        tenant_id:  tenant_id_from_org(td),
+        roles_mask: roles_mask,
+        acr_level:  3,
+        exp:        exp,
+        ..
+    };
+    copy_from(v.sub[0..spiffe_uri.len], spiffe_uri);
+    copy_from(v.org_id[0..td.len], td);
+    return v, true;
+}
+
 // One-shot OAuth 2.1 authorization transaction (field-granular `#secret code_verifier` + `linear` at API boundary).
 // Statically prevents PKCE verifier reuse, Mix-Up cross-wiring, or secret logging!
 sealed struct PendingAuthTx {

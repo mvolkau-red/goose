@@ -536,6 +536,53 @@ fn append_audit_record<T>(log: MerkleLog&, batch_lsn: u64, rec: const T&) -> boo
     return append_batch(log, batch_lsn, d);
 }
 
+// `53B-SEC-CLUSTER` (AUD-03): Structured tamper-evident security audit stream (`GforkImmu` MMR tail).
+// Strictly `#pii`-free and `#secret`-free (hashes actor identifiers; never records raw tokens/emails).
+enum SecAuditKind {
+    AuthFail,
+    Revoke,
+    BreakGlass,
+    KeyRotate,
+    CertAdmitFail,
+}
+
+pure fn sec_audit_kind_code(k: SecAuditKind) -> u8 {
+    return match k {
+        .AuthFail      => 1,
+        .Revoke        => 2,
+        .BreakGlass    => 3,
+        .KeyRotate     => 4,
+        .CertAdmitFail => 5,
+    };
+}
+
+struct SecAuditEvent {
+    kind:        u8  = 0,
+    detail_code: u32 = 0,
+    actor_hash:  u64 = 0,
+    tenant_id:   u64 = 0,
+    wall_sec:    i64 = 0,
+}
+
+fn sec_audit_actor_hash(actor_id: const u8[:]) -> u64 {
+    if actor_id.len == 0 { return 0; }
+    let d = blake3::hash(actor_id);
+    return binary::u64le(d[..], 0);
+}
+
+fn append_sec_audit_event(log: MerkleLog&, kind: SecAuditKind, actor_hash: u64,
+                          tenant_id: u64, detail_code: u32, wall_sec: i64) -> bool {
+    let next_lsn = log.last_lsn + 1;
+    let ev = SecAuditEvent {
+        kind:        sec_audit_kind_code(kind),
+        detail_code: detail_code,
+        actor_hash:  actor_hash,
+        tenant_id:   tenant_id,
+        wall_sec:    wall_sec,
+    };
+    return append_audit_record(log, next_lsn, ev);
+}
+
 // ============================================================================
 // 5. Stage 52B (`CP-205`, `X6`/`C1`): Cold MMR Node Slab, 8-Way Sorted-Key AKMT
 //    `state_root` (Inclusion, Non-Existence & Range-Scan Completeness), & Zero-Trust `ImmuAuditor`

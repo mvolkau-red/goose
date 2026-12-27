@@ -7,7 +7,7 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, os, sim, time, binary, ilp, lz4, json, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime, gfork_pack.pac, gfork_pack.free_join;
+import std, os, sim, time, binary, crypto, ilp, lz4, json, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime, gfork_pack.pac, gfork_pack.free_join;
 
 namespace gfork_wire;
 
@@ -78,6 +78,7 @@ const OP_GRAPH_NEIGHBORS: u8 = 45; // `key=graph`, `val=[u:u32le]` -> packed `u3
 const OP_GRAPH_WCOJ:     u8 = 46; // `key=graph`, `val=[k:u32le][u0:u32le..]` -> `free_join::leapfrog_intersect_k` packed `u32le[]`
 const OP_SEARCH_INDEX:   u8 = 47; // `key=index`, `val=[doc_id:u32le][utf8 text]` -> tokenized PAC postings (`0x0A`)
 const OP_SEARCH_QUERY:   u8 = 48; // `key=index`, `val=whitespace query terms` -> AND-intersected PAC `u32le[]` doc IDs
+const OP_PEER_ADMIT:     u8 = 49; // `53B-SEC-CLUSTER`: live `cert_admit::vsr_admit_node_join` (`key=[node_id:u32le]`, `val=peer_bin`)
 
 const ST_OK:        u8 = 0;
 const ST_NOT_FOUND: u8 = 1;
@@ -491,18 +492,41 @@ fn flush_wire_set_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
     batch.buf.clear();
 }
 
-// Reusable zero-alloc per-connection binary wire pipeline scratch (`CP-131`).
+// `53B-SEC-CLUSTER` (POL-05): Canonical fixed-width 19-byte multi-tenant key prefix (`t:<hex16>:<key>`).
+// Fixed 16-hex width prevents cross-tenant prefix ambiguity (e.g. tenant 1 vs 10) and avoids reserved bytes `0x01..0x0A`.
+fn wire_tenant_prefix(tenant_id: u64, out: u8[>..]&) {
+    out.clear();
+    let hex = "0123456789abcdef";
+    out.push('t');
+    out.push(':');
+    for i in 0..16 {
+        let sh = ((15 - i) * 4) as! u64;
+        out.push(hex[((tenant_id >> sh) & 15) as i64]);
+    }
+    out.push(':');
+}
+
+fn wire_scope_tenant_key(tenant_id: u64, raw_key: const u8[:], out: u8[>..]&) {
+    wire_tenant_prefix(tenant_id, out);
+    if raw_key.len > 0 { out.append(raw_key); }
+}
+
+// Reusable zero-alloc per-connection binary wire pipeline scratch (`CP-131` + `53B-SEC-CLUSTER`).
 root struct WireScratch {
-    val_tmp:    u8[>..]                  = [],
-    lz4_tmp:    u8[>..]                  = [],
-    set_ops:    gfork_kv::KvBatchOp[>..] = [],
-    set_rids:   u32[>..]                 = [],
-    get_koffs:  i64[>..]                 = [],
-    get_klens:  i64[>..]                 = [],
-    get_rids:   u32[>..]                 = [],
-    mget_ents:  i64[>..]                 = [],
-    auth_token: u8[>..]                  = [], // Empty = open mode; non-empty = enforced CT token check
-    authed:     bool                     = false,
+    val_tmp:         u8[>..]                  = [],
+    lz4_tmp:         u8[>..]                  = [],
+    tenant_key_tmp:  u8[>..]                  = [],
+    set_ops:         gfork_kv::KvBatchOp[>..] = [],
+    set_rids:       u32[>..]                 = [],
+    get_koffs:      i64[>..]                 = [],
+    get_klens:      i64[>..]                 = [],
+    get_rids:       u32[>..]                 = [],
+    mget_ents:      i64[>..]                 = [],
+    auth_token:     u8[>..]                  = [], // Empty = open mode; non-empty = enforced CT token check
+    authed:         bool                     = false,
+    multi_tenant:   bool                     = false, // Enforce `WIRE_FLAG_EXT.tenant_id` key-prefix & `OP_WAL_TAIL` isolation
+    bound_tenant_id: u64                     = 0,     // Non-zero locks connection to one cryptographically verified tenant
+    is_peer:        bool                     = false, // True only for authenticated cluster peers/learners
 }
 
 // Dispatches a pipelined batch of 1..N binary requests using caller-owned reusable `WireScratch` (`0` alloc/recv!).
@@ -554,11 +578,18 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
         let ext_sz = if (fl & WIRE_FLAG_EXT) != 0 { EXT_HDR_BYTES } else { 0 };
         let need = REQ_HDR_BYTES + ext_sz + klen + vlen;
         if need > rx.len - pos { break; }
+        let hdr_pos = pos;
         let koff = pos + REQ_HDR_BYTES + ext_sz;
         let voff = koff + klen;
         let vend = pos + need;
-        let key = rx[koff..voff];
+        let raw_key = rx[koff..voff];
         let is_lz4 = (fl & WIRE_FLAG_LZ4) != 0;
+        let has_ext = (fl & WIRE_FLAG_EXT) != 0;
+        var req_tenant: u64 = 0;
+        if has_ext {
+            let eh, ok_eh = decode_ext_hdr(rx, hdr_pos + REQ_HDR_BYTES);
+            if ok_eh { req_tenant = eh.tenant_id; }
+        }
         pos += need;
         if (fl & WIRE_FLAG_MORE) != 0 {
             flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
@@ -573,6 +604,53 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             encode_resp(ST_ERR, req_id, kv.global_lsn, "NOAUTH", tx);
             continue;
         }
+        // `53B-SEC-CLUSTER` (POL-05): Fail-closed `--multi-tenant` `WIRE_FLAG_EXT.tenant_id` enforcement!
+        let needs_tenant = sc.multi_tenant &&
+                           op != OP_PING && op != OP_AUTH && op != OP_QUIT &&
+                           op != OP_INFO && op != OP_LSN && op != OP_SNAP_INFO &&
+                           op != OP_VSR_MSG && !(op == OP_WAL_TAIL && sc.is_peer);
+        if needs_tenant {
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
+            if op == OP_WATCH_FROM && !sc.is_peer {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "TENANT_UNSUPPORTED", tx);
+                continue;
+            }
+            if !has_ext || req_tenant == 0 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "TENANT_REQUIRED", tx);
+                continue;
+            }
+            if sc.bound_tenant_id != 0 && req_tenant != sc.bound_tenant_id {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "TENANT_MISMATCH", tx);
+                continue;
+            }
+            if op != OP_WAL_TAIL && op != OP_WATCH_FROM {
+                if wire_is_reserved_key(raw_key) {
+                    encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
+                    continue;
+                }
+                if raw_key.len > 65535 - 19 {
+                    encode_resp(ST_ERR, req_id, kv.global_lsn, "KEY_TOO_LARGE", tx);
+                    continue;
+                }
+                let forbid_empty = op == OP_STREAM_PUB || op == OP_STREAM_CONSUME || op == OP_STREAM_CLAIM ||
+                                   op == OP_STREAM_ACK || op == OP_STREAM_NACK || op == OP_CRDT_MERGE ||
+                                   op == OP_CRDT_GET || op == OP_CRDT_SYNC || op == OP_BIT_SET ||
+                                   op == OP_BIT_GET || op == OP_BIT_COUNT || op == OP_BIT_OP ||
+                                   op == OP_DOC_PUT || op == OP_DOC_GET || op == OP_DOC_PATCH ||
+                                   op == OP_GRAPH_EDGE || op == OP_GRAPH_NEIGHBORS || op == OP_GRAPH_WCOJ ||
+                                   op == OP_SEARCH_INDEX || op == OP_SEARCH_QUERY;
+                if forbid_empty && raw_key.len == 0 {
+                    encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_KEY", tx);
+                    continue;
+                }
+            }
+        }
+        let scope_key = needs_tenant && op != OP_WAL_TAIL && op != OP_WATCH_FROM;
+        if scope_key {
+            wire_scope_tenant_key(req_tenant, raw_key, sc.tenant_key_tmp);
+        }
+        let key = if scope_key { sc.tenant_key_tmp[..] } else { raw_key };
         if is_lz4 {
             if !wire_decompress_lz4(rx[voff..vend], sc.lz4_tmp) {
                 flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
@@ -583,7 +661,7 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             if op == OP_SET {
                 flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
                 flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
-                if wire_is_reserved_key(key) {
+                if wire_is_reserved_key(raw_key) {
                     encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
                 } else {
                     let lsn_s, ok_s = gfork_kv::kv_put(kv, core, dev, s, key, sc.lz4_tmp[..]);
@@ -594,10 +672,15 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             }
         }
         if op == OP_SET {
-            if wire_is_reserved_key(key) {
+            if wire_is_reserved_key(raw_key) {
                 flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
                 flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
+                continue;
+            }
+            if scope_key {
+                let lsn_t, ok_t = gfork_kv::kv_put(kv, core, dev, s, key, rx[voff..vend]);
+                encode_resp(if ok_t { ST_OK } else { ST_ERR }, req_id, lsn_t, if ok_t { "OK" } else { "ERR" }, tx);
                 continue;
             }
             if sc.get_koffs.len > 0 {
@@ -615,9 +698,17 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
         }
         let val = if is_lz4 { sc.lz4_tmp[..] } else { rx[voff..vend] };
         if op == OP_GET {
-            if wire_is_reserved_key(key) {
+            if wire_is_reserved_key(raw_key) {
                 flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
+                continue;
+            }
+            if scope_key {
+                sc.val_tmp.clear();
+                let found, ok = gfork_kv::kv_get(kv, core, dev, s, key, sc.val_tmp);
+                if !ok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+                else if !found { encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx); }
+                else { encode_resp(ST_OK, req_id, kv.global_lsn, sc.val_tmp[..], tx); }
                 continue;
             }
             if sc.get_koffs.len >= gfork_core::WORKER_RING_CAP {
@@ -642,14 +733,8 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             encode_resp(ST_OK, req_id, kv.global_lsn, sc.val_tmp[..], tx);
         } else if op == OP_AUTH {
             if sc.auth_token.len > 0 {
-                let supplied = if val.len > 0 { val } else { key };
-                var eq = supplied.len == sc.auth_token.len;
-                if eq {
-                    var diff: u8 = 0;
-                    for ai in 0..supplied.len { diff |= supplied[ai] ^ sc.auth_token[ai]; }
-                    eq = diff == 0;
-                }
-                if eq {
+                let supplied = if val.len > 0 { val } else { raw_key };
+                if crypto::ct_eq(supplied, sc.auth_token[..]) {
                     sc.authed = true;
                     encode_resp(ST_OK, req_id, kv.global_lsn, "OK", tx);
                 } else {
@@ -1008,9 +1093,10 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                     if agg_op == 1 && sc.val_tmp.len >= 8 {
                         sum_v = sum_v + binary::u64le(sc.val_tmp[..], 0);
                     } else if agg_op == 2 {
-                        if 8 + ek.len + sc.val_tmp.len > MAX_WIRE_VAL - sbody.len { break; }
-                        binary::write_u32le(sbody, ek.len as! u32);
-                        sbody.append(ek);
+                        let out_ek = if scope_key && ek.len >= 19 { ek[19..] } else { ek };
+                        if 8 + out_ek.len + sc.val_tmp.len > MAX_WIRE_VAL - sbody.len { break; }
+                        binary::write_u32le(sbody, out_ek.len as! u32);
+                        sbody.append(out_ek);
                         binary::write_u32le(sbody, sc.val_tmp.len as! u32);
                         sbody.append(sc.val_tmp[..]);
                         written_cnt += 1;
@@ -1093,14 +1179,23 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_BIT_REQ", tx);
                 continue;
             }
-            let k1 = val[5..5 + k1_len];
-            let k2 = val[5 + k1_len..val.len];
-            if wire_is_reserved_key(k1) || wire_is_reserved_key(k2) {
+            let raw_k1 = val[5..5 + k1_len];
+            let raw_k2 = val[5 + k1_len..val.len];
+            if wire_is_reserved_key(raw_k1) || wire_is_reserved_key(raw_k2) {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_BIT_REQ", tx);
                 continue;
             }
-            var bk1: u8[>..] = []; bk1.push(0x07); bk1.append(k1);
-            var bk2: u8[>..] = []; bk2.push(0x07); bk2.append(k2);
+            var bk1: u8[>..] = []; bk1.push(0x07);
+            var bk2: u8[>..] = []; bk2.push(0x07);
+            if scope_key {
+                var tp: u8[>..] = [];
+                wire_tenant_prefix(req_tenant, tp);
+                bk1.append(tp[..]); bk1.append(raw_k1);
+                bk2.append(tp[..]); bk2.append(raw_k2);
+            } else {
+                bk1.append(raw_k1);
+                bk2.append(raw_k2);
+            }
             var bkd: u8[>..] = []; bkd.push(0x07); bkd.append(key);
             var w1: u8[>..] = [];
             var w2: u8[>..] = [];
@@ -1444,10 +1539,44 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                 continue;
             }
             let take = cur - start_pos;
+            let mt_filter = sc.multi_tenant && !sc.is_peer;
             sc.val_tmp.clear();
             binary::write_u64le(sc.val_tmp, core.wal_archive_base_lsn);
-            binary::write_u64le(sc.val_tmp, start_pos as! u64);
-            if take > 0 { sc.val_tmp.append(core.wal_archive[start_pos..start_pos + take]); }
+            // Multi-tenant filtered tail returns `cur` (the next raw WAL offset) so consumers advance without stalling!
+            binary::write_u64le(sc.val_tmp, if mt_filter { cur as! u64 } else { start_pos as! u64 });
+            if take > 0 {
+                if mt_filter {
+                    // `53B-SEC-CLUSTER` (POL-05): Filter WAL archive frames strictly to this tenant's prefix!
+                    wire_tenant_prefix(req_tenant, sc.tenant_key_tmp);
+                    let tpfx = sc.tenant_key_tmp[..];
+                    var fp = start_pos;
+                    while fp < cur {
+                        var flen: i64 = 0;
+                        var fkl: i64 = 0;
+                        match core.wal_archive[fp..fp + 12] {
+                            #bits(_m: u32le, _op: u8, _tid: u8, kl: u16le, vl: u32le) => {
+                                fkl = kl as i64;
+                                flen = gfork_core::WAL_REC_HDR + fkl + (vl as i64);
+                            },
+                            _ => {},
+                        };
+                        if flen <= 0 || fp + flen > cur { break; }
+                        let fkey = core.wal_archive[fp + gfork_core::WAL_REC_HDR..fp + gfork_core::WAL_REC_HDR + fkl];
+                        // Match raw `t:<hex16>:`, subspace byte (`0x01..0x0A`) + `t:<hex16>:`, or tuple-tagged stream/lease key!
+                        let match_raw = fkey.len >= tpfx.len && fkey[0..tpfx.len] == tpfx;
+                        let match_sub = fkey.len >= tpfx.len + 1 && wire_is_reserved_key(fkey) &&
+                                        fkey[1..1 + tpfx.len] == tpfx;
+                        let match_tup = fkey.len >= tpfx.len + 2 && wire_is_reserved_key(fkey) &&
+                                        fkey[1] == gfork_kv::TUPLE_TAG_BYTES && fkey[2..2 + tpfx.len] == tpfx;
+                        if match_raw || match_sub || match_tup {
+                            sc.val_tmp.append(core.wal_archive[fp..fp + flen]);
+                        }
+                        fp += flen;
+                    }
+                } else {
+                    sc.val_tmp.append(core.wal_archive[start_pos..start_pos + take]);
+                }
+            }
             encode_resp(ST_OK, req_id, core.bounds.tail, sc.val_tmp[..], tx);
         } else if op == OP_WATCH_FROM {
             // key = (last_lsn: u64le, table_mask: u64le) [16 bytes] -> returns latest matching LSN & count.
@@ -1634,11 +1763,12 @@ fn apply_vsr_sync_suffix(dst: gfork_vsr::VsrReplica&, raw: const u8[:]) -> bool 
 
 // Cluster-aware wire handler for live TCP VSR (`OP_VSR_MSG` -> `gfork_vsr::handle_msg`,
 // `OP_VSR_SYNC_REQ`, `OP_VSR_REPAIR`) returning outbound reply `VsrMsg` frames in `vsr_net`!
+// `53B-SEC-CLUSTER`: When `auth_peer_id >= 0`, binds `vm.from_id == auth_peer_id` fail-closed!
 fn dispatch_vsr_cluster_req<D>(rep: gfork_vsr::VsrReplica&, core: gfork_core::GforkCore&,
                                dev: D&, mlog: merkle_log::MerkleLog&, net: gfork_vsr::VsrNet&,
                                s: sim::Sim&, tr: trace_ir::TraceLog&, mono_now: time::MonoNs,
                                op: u8, req_id: u32, key: const u8[:], val: const u8[:],
-                               tx: u8[>..]&) -> bool, i64 {
+                               tx: u8[>..]&, auth_peer_id: i64 = -1) -> bool, i64 {
     if op == OP_VSR_MSG {
         var vm = gfork_vsr::VsrMsg {};
         var ko: i64 = 0; var kl: i64 = 0; var vo: i64 = 0; var vl: i64 = 0;
@@ -1646,7 +1776,11 @@ fn dispatch_vsr_cluster_req<D>(rep: gfork_vsr::VsrReplica&, core: gfork_core::Gf
             encode_resp(ST_ERR, req_id, rep.state.op_no, "BAD_VSR_MSG", tx);
             return true, -1;
         }
-        let need_sync = gfork_vsr::handle_msg(rep, core, dev, mlog, net, s, vm, val[ko..ko + kl], val[vo..vo + vl], tr, mono_now);
+        if auth_peer_id >= 0 && vm.from_id != auth_peer_id {
+            encode_resp(ST_ERR, req_id, rep.state.op_no, "PEER_ID_MISMATCH", tx);
+            return true, -1;
+        }
+        let need_sync = gfork_vsr::handle_msg(rep, core, dev, mlog, net, s, vm, val[ko..ko + kl], val[vo..vo + vl], tr, mono_now, auth_peer_id);
         // Pack any immediate reply `VsrMsg` frames from `net.queue` addressed back to `vm.from_id` in response body!
         var reply_frames: u8[>..] = [];
         var ftmp: u8[>..] = [];
@@ -2216,14 +2350,9 @@ fn dispatch_resp_pipeline_ver_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::
                 if sc.aoff.len < 2 {
                     tx.append("-ERR wrong number of arguments\r\n");
                 } else if sc.auth_token.len > 0 {
-                    let tok = rx[sc.aoff[1]..sc.aoff[1] + sc.alen[1]];
-                    var eq = tok.len == sc.auth_token.len;
-                    if eq {
-                        var diff: u8 = 0;
-                        for ai in 0..tok.len { diff |= tok[ai] ^ sc.auth_token[ai]; }
-                        eq = diff == 0;
-                    }
-                    if eq {
+                    let tok_i = if sc.aoff.len >= 3 { 2 } else { 1 };
+                    let tok = rx[sc.aoff[tok_i]..sc.aoff[tok_i] + sc.alen[tok_i]];
+                    if crypto::ct_eq(tok, sc.auth_token[..]) {
                         sc.authed = true;
                         tx.append("+OK\r\n");
                     } else {
