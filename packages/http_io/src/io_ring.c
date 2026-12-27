@@ -70,6 +70,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__TINYC__)
+#include <immintrin.h>
+#if defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#define IOR_HAS_X86_INTRIN 1
+#define IOR_TARGET_SSE42       __attribute__((target("sse4.2")))
+#define IOR_TARGET_CRC_PCLMUL  __attribute__((target("sse4.2,pclmul")))
+#define IOR_TARGET_AVX2        __attribute__((target("avx2")))
+#define IOR_TARGET_AVX2_CRC    __attribute__((target("avx2,sse4.2,pclmul")))
+#elif defined(_MSC_VER)
+#include <intrin.h>
+#define IOR_HAS_X86_INTRIN 1
+#define IOR_TARGET_SSE42
+#define IOR_TARGET_CRC_PCLMUL
+#define IOR_TARGET_AVX2
+#define IOR_TARGET_AVX2_CRC
+#endif
+#endif
+
 #pragma pack(push, 1)
 typedef struct { const uint8_t *data; int64_t len; } ior_bytes;
 typedef struct { uint8_t *data; int64_t len; } ior_bytes_mut;
@@ -104,6 +123,381 @@ static void ior_aligned_free(void *p) {
 #else
     free(p);
 #endif
+}
+
+/* Stage 53B (`53B-NT3`): 2 MiB THP fslab allocator, >=256 KiB 64B-aligned NT staging
+   (with mandatory sfence BEFORE ior_u_commit / WriteFile), and adaptive fused 3-way
+   `copy_nt_crc32c` (<256 KiB temporal-3w / >=256 KiB NT-3w, strictly <=3 WC streams!). */
+#define IOR_NT_THRESHOLD   262144u
+#define IOR_CAP_NT         (1u << 0)
+#define IOR_CAP_AVX2       (1u << 1)
+#define IOR_CAP_SSE42      (1u << 2)
+#define IOR_CAP_PCLMUL     (1u << 3)
+#define IOR_CAP_READY      (1u << 31)
+
+static volatile uint32_t ior_nt_caps_cache = 0;
+
+static int ior_nohw_has(const char *env, const char *tok) {
+    if (!env || !*env) return 0;
+    size_t tl = strlen(tok);
+    const char *p = env;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t' || *p == ';' || *p == '|') p++;
+        const char *s = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != ';' && *p != '|') p++;
+        size_t len = (size_t)(p - s);
+        if ((len == 3 && memcmp(s, "all", 3) == 0) || (len == tl && memcmp(s, tok, tl) == 0))
+            return 1;
+    }
+    return 0;
+}
+
+static uint32_t ior_nt_caps(void) {
+    uint32_t v;
+#if defined(__GNUC__) || defined(__clang__)
+    v = __atomic_load_n(&ior_nt_caps_cache, __ATOMIC_ACQUIRE);
+#else
+    v = ior_nt_caps_cache;
+#endif
+    if (v & IOR_CAP_READY) return v;
+    uint32_t c = 0;
+    const char *nohw = getenv("GOOSE_NO_HW");
+#if defined(IOR_HAS_X86_INTRIN)
+#if defined(__GNUC__) || defined(__clang__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        if (edx & (1u << 26)) c |= IOR_CAP_NT;
+        if (ecx & (1u << 20)) c |= IOR_CAP_SSE42;
+        if (ecx & (1u << 1))  c |= IOR_CAP_PCLMUL;
+        if ((ecx & (1u << 27)) && (ecx & (1u << 28))) {
+            uint32_t xlo = 0, xhi = 0;
+            __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+            if ((xlo & 0x6u) == 0x6u) {
+                unsigned int a7 = 0, b7 = 0, c7 = 0, d7 = 0;
+                if (__get_cpuid_count(7, 0, &a7, &b7, &c7, &d7) && (b7 & (1u << 5)))
+                    c |= IOR_CAP_AVX2;
+            }
+        }
+    }
+#elif defined(_MSC_VER)
+    int r0[4] = {0}, r1[4] = {0}, r7[4] = {0};
+    __cpuid(r0, 0);
+    if (r0[0] >= 1) {
+        __cpuid(r1, 1);
+        if (r1[3] & (1 << 26)) c |= IOR_CAP_NT;
+        if (r1[2] & (1 << 20)) c |= IOR_CAP_SSE42;
+        if (r1[2] & (1 << 1))  c |= IOR_CAP_PCLMUL;
+        if (r0[0] >= 7 && (r1[2] & (1 << 27)) && (r1[2] & (1 << 28)) && ((_xgetbv(0) & 0x6ULL) == 0x6ULL)) {
+            __cpuidex(r7, 7, 0);
+            if (r7[1] & (1 << 5)) c |= IOR_CAP_AVX2;
+        }
+    }
+#endif
+#elif defined(__aarch64__) && !defined(__TINYC__) && !defined(_MSC_VER)
+    c |= IOR_CAP_NT;
+#endif
+    if (ior_nohw_has(nohw, "nt"))     c &= ~(IOR_CAP_NT);
+    if (ior_nohw_has(nohw, "avx2") || ior_nohw_has(nohw, "ssse3")) c &= ~(IOR_CAP_AVX2);
+    if (ior_nohw_has(nohw, "sse42"))  c &= ~(IOR_CAP_SSE42);
+    if (ior_nohw_has(nohw, "pclmul")) c &= ~(IOR_CAP_PCLMUL);
+    if (ior_nohw_has(nohw, "crc32") || ior_nohw_has(nohw, "crc")) c &= ~(IOR_CAP_SSE42 | IOR_CAP_PCLMUL);
+    c |= IOR_CAP_READY;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&ior_nt_caps_cache, c, __ATOMIC_RELEASE);
+#else
+    ior_nt_caps_cache = c;
+#endif
+    return c;
+}
+
+/* Allocates 2 MiB-aligned THP-backed fslab when >= 2 MiB (`1024 -> 2` pinned pages in `IORING_REGISTER_BUFFERS`). */
+static uint8_t *ior_alloc_fslab(size_t fslab_bytes) {
+    size_t align = (fslab_bytes >= (2u << 20)) ? (2u << 20) : 4096u;
+    uint8_t *p = (uint8_t *)ior_aligned_alloc(align, fslab_bytes);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (p && fslab_bytes >= (2u << 20)) (void)madvise(p, fslab_bytes, MADV_HUGEPAGE);
+#endif
+    return p;
+}
+
+#if defined(IOR_HAS_X86_INTRIN)
+static IOR_TARGET_AVX2 void ior_stage_nt_avx2(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t mis = (size_t)((-(uintptr_t)dst) & 63u);
+    if (mis > n) mis = n;
+    if (mis) { memcpy(dst, src, mis); dst += mis; src += mis; n -= mis; }
+    while (n >= 128) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + 32));
+        __m256i v2 = _mm256_loadu_si256((const __m256i *)(src + 64));
+        __m256i v3 = _mm256_loadu_si256((const __m256i *)(src + 96));
+        _mm256_stream_si256((__m256i *)(dst + 0), v0);
+        _mm256_stream_si256((__m256i *)(dst + 32), v1);
+        _mm256_stream_si256((__m256i *)(dst + 64), v2);
+        _mm256_stream_si256((__m256i *)(dst + 96), v3);
+        dst += 128; src += 128; n -= 128;
+    }
+    while (n >= 64) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + 32));
+        _mm256_stream_si256((__m256i *)(dst + 0), v0);
+        _mm256_stream_si256((__m256i *)(dst + 32), v1);
+        dst += 64; src += 64; n -= 64;
+    }
+    if (n > 0) memcpy(dst, src, n);
+    _mm_sfence();
+}
+
+static void ior_stage_nt_sse2(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t mis = (size_t)((-(uintptr_t)dst) & 63u);
+    if (mis > n) mis = n;
+    if (mis) { memcpy(dst, src, mis); dst += mis; src += mis; n -= mis; }
+    while (n >= 64) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(src + 0));
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(src + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(src + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i *)(src + 48));
+        _mm_stream_si128((__m128i *)(dst + 0), v0);
+        _mm_stream_si128((__m128i *)(dst + 16), v1);
+        _mm_stream_si128((__m128i *)(dst + 32), v2);
+        _mm_stream_si128((__m128i *)(dst + 48), v3);
+        dst += 64; src += 64; n -= 64;
+    }
+    if (n > 0) memcpy(dst, src, n);
+    _mm_sfence();
+}
+#elif defined(__aarch64__) && !defined(__TINYC__) && !defined(_MSC_VER)
+static void ior_stage_nt_arm64(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t mis = (size_t)((-(uintptr_t)dst) & 63u);
+    if (mis > n) mis = n;
+    if (mis) { memcpy(dst, src, mis); dst += mis; src += mis; n -= mis; }
+    while (n >= 64) {
+        uint64_t w0, w1, w2, w3, w4, w5, w6, w7;
+        memcpy(&w0, src + 0, 8);  memcpy(&w1, src + 8, 8);
+        memcpy(&w2, src + 16, 8); memcpy(&w3, src + 24, 8);
+        memcpy(&w4, src + 32, 8); memcpy(&w5, src + 40, 8);
+        memcpy(&w6, src + 48, 8); memcpy(&w7, src + 56, 8);
+        __asm__ __volatile__(
+            "stnp %0, %1, [%8]\n\t"
+            "stnp %2, %3, [%8, #16]\n\t"
+            "stnp %4, %5, [%8, #32]\n\t"
+            "stnp %6, %7, [%8, #48]\n\t"
+            :: "r"(w0), "r"(w1), "r"(w2), "r"(w3), "r"(w4), "r"(w5), "r"(w6), "r"(w7), "r"(dst)
+            : "memory");
+        dst += 64; src += 64; n -= 64;
+    }
+    if (n > 0) memcpy(dst, src, n);
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+}
+#endif
+
+/* Write-only DMA staging helper: `< 256 KiB` WAL stays temporal for DDIO; `>= 256 KiB` Cold/OOB-blob
+   uses 64B-aligned NT stores + mandatory sfence BEFORE `ior_u_commit` / `WriteFile` / `pwrite`! */
+static void ior_stage_write_buf(uint8_t *dst, const uint8_t *src, size_t n) {
+    if (n == 0) return;
+    uintptr_t du = (uintptr_t)dst, su = (uintptr_t)src;
+    if (n < IOR_NT_THRESHOLD || (du >= su && du - su < n) || (su > du && su - du < n)) {
+        memmove(dst, src, n);
+        return;
+    }
+    uint32_t caps = ior_nt_caps();
+    if (!(caps & IOR_CAP_NT)) {
+        memcpy(dst, src, n);
+        return;
+    }
+#if defined(IOR_HAS_X86_INTRIN)
+    if (caps & IOR_CAP_AVX2) { ior_stage_nt_avx2(dst, src, n); return; }
+    ior_stage_nt_sse2(dst, src, n);
+#elif defined(__aarch64__) && !defined(__TINYC__) && !defined(_MSC_VER)
+    ior_stage_nt_arm64(dst, src, n);
+#else
+    memcpy(dst, src, n);
+#endif
+}
+
+/* Portable race-free Castagnoli CRC32C (0x82F63B78) nibble table for non-SSE4.2 / TinyCC / GOOSE_NO_HW=crc32. */
+static uint32_t ior_crc32c_sw(uint32_t crc, const uint8_t *src, size_t n) {
+    static const uint32_t tbl[16] = {
+        0x00000000u, 0x105EC76Fu, 0x20BD8EDEu, 0x30E349B1u,
+        0x417B1DBCu, 0x5125DAD3u, 0x61C69362u, 0x7198540Du,
+        0x82F63B78u, 0x92A8FC17u, 0xA24BB5A6u, 0xB21572C9u,
+        0xC38D26C4u, 0xD3D3E1ABu, 0xE330A81Au, 0xF36E6F75u,
+    };
+    for (size_t i = 0; i < n; i++) {
+        crc ^= src[i];
+        crc = tbl[crc & 0xFu] ^ (crc >> 4);
+        crc = tbl[crc & 0xFu] ^ (crc >> 4);
+    }
+    return crc;
+}
+
+#if defined(IOR_HAS_X86_INTRIN)
+static IOR_TARGET_SSE42 uint64_t ior_copy_crc32c_1way(uint64_t c, uint8_t *dst, const uint8_t *src, size_t n) {
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, src, 8);
+        c = _mm_crc32_u64(c, w);
+        memcpy(dst, &w, 8);
+        src += 8; dst += 8; n -= 8;
+    }
+    while (n > 0) {
+        uint8_t b = *src++;
+        c = _mm_crc32_u8((uint32_t)c, b);
+        *dst++ = b;
+        n--;
+    }
+    return c;
+}
+
+static IOR_TARGET_CRC_PCLMUL uint64_t ior_crc32c_combine3(
+    uint64_t c0, uint64_t c1, uint64_t c2, uint64_t k_long, uint64_t k_short) {
+    uint64_t m0 = (uint64_t)_mm_cvtsi128_si64(
+        _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c0), _mm_cvtsi64_si128((long long)k_long), 0x00));
+    uint64_t m1 = (uint64_t)_mm_cvtsi128_si64(
+        _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c1), _mm_cvtsi64_si128((long long)k_short), 0x00));
+    return _mm_crc32_u64(0, m0) ^ _mm_crc32_u64(0, m1) ^ c2;
+}
+
+static IOR_TARGET_CRC_PCLMUL uint64_t ior_copy_crc32c_temp_3way_blk(
+    uint64_t c0, uint8_t *dst, const uint8_t *src, size_t blk, uint64_t k_long, uint64_t k_short) {
+    uint64_t c1 = 0, c2 = 0;
+    const uint8_t *p1 = src + blk, *p2 = src + 2 * blk;
+    uint8_t *d1 = dst + blk, *d2 = dst + 2 * blk;
+    for (size_t i = 0; i < blk; i += 8) {
+        uint64_t w0, w1, w2;
+        memcpy(&w0, src + i, 8); memcpy(&w1, p1 + i, 8); memcpy(&w2, p2 + i, 8);
+        c0 = _mm_crc32_u64(c0, w0);
+        c1 = _mm_crc32_u64(c1, w1);
+        c2 = _mm_crc32_u64(c2, w2);
+        memcpy(dst + i, &w0, 8); memcpy(d1 + i, &w1, 8); memcpy(d2 + i, &w2, 8);
+    }
+    return ior_crc32c_combine3(c0, c1, c2, k_long, k_short);
+}
+
+static IOR_TARGET_CRC_PCLMUL uint32_t ior_copy_crc32c_temp_3way(uint32_t crc, uint8_t *dst, const uint8_t *src, size_t n) {
+    uint64_t c = crc;
+    while (n >= 3072) {
+        c = ior_copy_crc32c_temp_3way_blk(c, dst, src, 1024, 0x1a0f717c4ULL, 0x170076faULL);
+        dst += 3072; src += 3072; n -= 3072;
+    }
+    while (n >= 768) {
+        c = ior_copy_crc32c_temp_3way_blk(c, dst, src, 256, 0xdd7e3b0cULL, 0xb9e02b86ULL);
+        dst += 768; src += 768; n -= 768;
+    }
+    return (uint32_t)ior_copy_crc32c_1way(c, dst, src, n);
+}
+
+/* Fused 1-pass 3-way crc32q + 64B-aligned SSE2 movntdq (strictly 3 WC streams <= Zen 2 limit!). */
+static IOR_TARGET_CRC_PCLMUL uint64_t ior_copy_nt_crc32c_sse2_blk(
+    uint64_t c0, uint8_t *dst, const uint8_t *src, size_t blk, uint64_t k_long, uint64_t k_short) {
+    uint64_t c1 = 0, c2 = 0;
+    const uint8_t *p1 = src + blk, *p2 = src + 2 * blk;
+    uint8_t *d1 = dst + blk, *d2 = dst + 2 * blk;
+    for (size_t i = 0; i < blk; i += 16) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(src + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(p1 + i));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(p2 + i));
+        for (size_t k = 0; k < 16; k += 8) {
+            uint64_t w0, w1, w2;
+            memcpy(&w0, src + i + k, 8); memcpy(&w1, p1 + i + k, 8); memcpy(&w2, p2 + i + k, 8);
+            c0 = _mm_crc32_u64(c0, w0); c1 = _mm_crc32_u64(c1, w1); c2 = _mm_crc32_u64(c2, w2);
+        }
+        _mm_stream_si128((__m128i *)(dst + i), v0);
+        _mm_stream_si128((__m128i *)(d1 + i), v1);
+        _mm_stream_si128((__m128i *)(d2 + i), v2);
+    }
+    return ior_crc32c_combine3(c0, c1, c2, k_long, k_short);
+}
+
+static IOR_TARGET_CRC_PCLMUL uint32_t ior_copy_nt_crc32c_sse2(uint32_t crc, uint8_t *dst, const uint8_t *src, size_t n) {
+    uint64_t c = crc;
+    size_t mis = (size_t)((-(uintptr_t)dst) & 63u);
+    if (mis && mis <= n) {
+        c = ior_copy_crc32c_1way(c, dst, src, mis);
+        dst += mis; src += mis; n -= mis;
+    }
+    while (n >= 3072) {
+        c = ior_copy_nt_crc32c_sse2_blk(c, dst, src, 1024, 0x1a0f717c4ULL, 0x170076faULL);
+        dst += 3072; src += 3072; n -= 3072;
+    }
+    while (n >= 768) {
+        c = ior_copy_nt_crc32c_sse2_blk(c, dst, src, 256, 0xdd7e3b0cULL, 0xb9e02b86ULL);
+        dst += 768; src += 768; n -= 768;
+    }
+    c = ior_copy_crc32c_1way(c, dst, src, n);
+    _mm_sfence();
+    return (uint32_t)c;
+}
+
+/* Fused 1-pass 3-way crc32q + 64B-aligned AVX2 vmovntdq (strictly 3 WC streams <= Zen 2 limit!). */
+static IOR_TARGET_AVX2_CRC uint64_t ior_copy_nt_crc32c_avx2_blk(
+    uint64_t c0, uint8_t *dst, const uint8_t *src, size_t blk, uint64_t k_long, uint64_t k_short) {
+    uint64_t c1 = 0, c2 = 0;
+    const uint8_t *p1 = src + blk, *p2 = src + 2 * blk;
+    uint8_t *d1 = dst + blk, *d2 = dst + 2 * blk;
+    for (size_t i = 0; i < blk; i += 32) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(p1 + i));
+        __m256i v2 = _mm256_loadu_si256((const __m256i *)(p2 + i));
+        for (size_t k = 0; k < 32; k += 8) {
+            uint64_t w0, w1, w2;
+            memcpy(&w0, src + i + k, 8); memcpy(&w1, p1 + i + k, 8); memcpy(&w2, p2 + i + k, 8);
+            c0 = _mm_crc32_u64(c0, w0); c1 = _mm_crc32_u64(c1, w1); c2 = _mm_crc32_u64(c2, w2);
+        }
+        _mm256_stream_si256((__m256i *)(dst + i), v0);
+        _mm256_stream_si256((__m256i *)(d1 + i), v1);
+        _mm256_stream_si256((__m256i *)(d2 + i), v2);
+    }
+    return ior_crc32c_combine3(c0, c1, c2, k_long, k_short);
+}
+
+static IOR_TARGET_AVX2_CRC uint32_t ior_copy_nt_crc32c_avx2(uint32_t crc, uint8_t *dst, const uint8_t *src, size_t n) {
+    uint64_t c = crc;
+    size_t mis = (size_t)((-(uintptr_t)dst) & 63u);
+    if (mis && mis <= n) {
+        c = ior_copy_crc32c_1way(c, dst, src, mis);
+        dst += mis; src += mis; n -= mis;
+    }
+    while (n >= 3072) {
+        c = ior_copy_nt_crc32c_avx2_blk(c, dst, src, 1024, 0x1a0f717c4ULL, 0x170076faULL);
+        dst += 3072; src += 3072; n -= 3072;
+    }
+    while (n >= 768) {
+        c = ior_copy_nt_crc32c_avx2_blk(c, dst, src, 256, 0xdd7e3b0cULL, 0xb9e02b86ULL);
+        dst += 768; src += 768; n -= 768;
+    }
+    c = ior_copy_crc32c_1way(c, dst, src, n);
+    _mm_sfence();
+    return (uint32_t)c;
+}
+#endif
+
+/* Adaptive fused 1-pass copy + Castagnoli CRC32C (`< 256 KiB` temp-3w / `>= 256 KiB` NT-3w, `<= 3` WC streams). */
+uint32_t goose_ior_copy_nt_crc32c(uint32_t init_crc, ior_bytes_mut dst, ior_bytes src) {
+    if (!dst.data || !src.data || dst.len <= 0 || src.len <= 0) return init_crc;
+    size_t n = (size_t)(dst.len < src.len ? dst.len : src.len);
+    uintptr_t du = (uintptr_t)dst.data, su = (uintptr_t)src.data;
+    int overlap = (du >= su && du - su < n) || (su > du && su - du < n);
+    uint32_t c = ~init_crc;
+#if defined(IOR_HAS_X86_INTRIN)
+    uint32_t caps = ior_nt_caps();
+    if (!overlap && (caps & (IOR_CAP_SSE42 | IOR_CAP_PCLMUL)) == (IOR_CAP_SSE42 | IOR_CAP_PCLMUL)) {
+        if (n >= IOR_NT_THRESHOLD && (caps & IOR_CAP_NT)) {
+            if (caps & IOR_CAP_AVX2) return ~ior_copy_nt_crc32c_avx2(c, dst.data, src.data, n);
+            return ~ior_copy_nt_crc32c_sse2(c, dst.data, src.data, n);
+        }
+        if (n >= 768) {
+            return ~ior_copy_crc32c_temp_3way(c, dst.data, src.data, n);
+        }
+        return ~(uint32_t)ior_copy_crc32c_1way((uint64_t)c, dst.data, src.data, n);
+    }
+    if (!overlap && (caps & IOR_CAP_SSE42)) {
+        return ~(uint32_t)ior_copy_crc32c_1way((uint64_t)c, dst.data, src.data, n);
+    }
+#endif
+    c = ior_crc32c_sw(c, src.data, n);
+    if (overlap) memmove(dst.data, src.data, n);
+    else ior_stage_write_buf(dst.data, src.data, n);
+    return ~c;
 }
 
 /* Backend IDs reported by `goose_ior_backend`. */
@@ -1015,7 +1409,7 @@ uint8_t goose_ior_register_file_slab(int64_t h, int64_t n_bufs, int64_t buf_byte
     int64_t blk = (buf_bytes + 4095) & ~(int64_t)4095;
     if (blk > 1048576 || n_bufs * blk > IOR_TX_MAX_BYTES) return 0;
     if (r->fslab) return 1;
-    r->fslab = (uint8_t *)ior_aligned_alloc(4096, (size_t)n_bufs * (size_t)blk);
+    r->fslab = ior_alloc_fslab((size_t)n_bufs * (size_t)blk);
     r->fslab_free = (int32_t *)malloc((size_t)n_bufs * sizeof(int32_t));
     if (!r->fslab || !r->fslab_free) {
         ior_aligned_free(r->fslab); r->fslab = NULL;
@@ -1473,7 +1867,7 @@ static uint8_t ior_win_submit_file_write_impl(int64_t h, int64_t fd, int64_t off
         if (wbuf && ior_win_bind_file(r, fh)) {
             ior_win_file_io *fio = (ior_win_file_io *)calloc(1, sizeof(ior_win_file_io));
             if (fio) {
-                memcpy(wbuf, data.data, (size_t)data.len);
+                ior_stage_write_buf(wbuf, data.data, (size_t)data.len);
                 fio->fh = fh;
                 fio->buf = wbuf;
                 fio->tag = tag;
@@ -1505,7 +1899,7 @@ static uint8_t ior_win_submit_file_write_impl(int64_t h, int64_t fd, int64_t off
         }
         HANDLE ev = wbuf ? CreateEventW(NULL, TRUE, FALSE, NULL) : NULL;
         if (wbuf && ev) {
-            memcpy(wbuf, data.data, (size_t)data.len);
+            ior_stage_write_buf(wbuf, data.data, (size_t)data.len);
             int64_t total = 0;
             res = 0;
             while (total < data.len) {
@@ -3137,7 +3531,7 @@ uint8_t goose_ior_register_file_slab(int64_t h, int64_t n_bufs, int64_t buf_byte
     int64_t blk = (buf_bytes + 4095) & ~(int64_t)4095;
     if (blk > 1048576 || n_bufs * blk > IOR_TX_MAX_BYTES) return 0;
     if (r->fslab) return 1;
-    r->fslab = (uint8_t *)ior_aligned_alloc(4096, (size_t)n_bufs * (size_t)blk);
+    r->fslab = ior_alloc_fslab((size_t)n_bufs * (size_t)blk);
     r->fslab_free = (int32_t *)malloc((size_t)n_bufs * sizeof(int32_t));
     if (!r->fslab || !r->fslab_free) {
         ior_aligned_free(r->fslab); r->fslab = NULL;
@@ -3694,7 +4088,7 @@ static uint8_t ior_posix_submit_file_write_impl(int64_t h, int64_t fd, int64_t o
         if (!wbuf) return 0;
         owned_wbuf = wbuf;
     }
-    memcpy(wbuf, data.data, (size_t)data.len);
+    ior_stage_write_buf(wbuf, data.data, (size_t)data.len);
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
         uint32_t t = 0;

@@ -241,6 +241,13 @@ fn submit_file_fsync(h: i64, fd: i64, datasync: bool, tag: i64) -> bool =
 fn submit_timeout(h: i64, timeout_ms: i64, tag: i64) -> bool =
     http_io::ior_submit_timeout(h, timeout_ms, tag);
 
+// Stage 53B (`53B-NT3`): Adaptive fused 1-pass 3-way `crc32q` + copy (`< 256 KiB` temporal / `>= 256 KiB` 64B-aligned NT + sfence).
+fn copy_nt_crc32c(dst: u8[:], src: const u8[:], init_crc: u32 = 0) -> u32
+    requires dst.len >= src.len
+{
+    return http_io::ior_copy_nt_crc32c(init_crc, dst, src);
+}
+
 fn submit(h: i64, op: Op) -> bool {
     return match op {
         .Recv(r)          => submit_recv(h, r.slot, r.gen),
