@@ -137,13 +137,6 @@ struct QdHuntReport {
     bug_trace:        u8[64] = [0; 64],
 }
 
-pure fn qd_mix64(x_in: u64) -> u64 {
-    var x = x_in + 0x9E3779B97F4A7C15;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EB;
-    return x ^ (x >> 31);
-}
-
 // `QD-Hunt` engine over any value-struct protocol state `S`:
 //   1. First replays any cached `tla_bug1` historical action trace in `<1 ms`!
 //   2. Maintains a 64-slot `Max-Child PUCT` archive scored by quantitative margin `rho(s)` (`<0` == BUG!)
@@ -204,7 +197,7 @@ fn qd_hunt_run<S, StepFn: fn(S&, i64) -> bool, MarginFn: fn(const S&) -> f64, Fe
 
     var exp3_logw: f64[8] = [0.0; 8];
     var vs = ville_stop_init(0.05);
-    var rng = qd_mix64(seed ^ 0x51B0D100CAFEBABE);
+    var rng = mix64(seed ^ 0x51B0D100CAFEBABE);
     var total_visits: i64 = 1;
     var feats: f64[6] = [0.0; 6];
 
@@ -230,7 +223,7 @@ fn qd_hunt_run<S, StepFn: fn(S&, i64) -> bool, MarginFn: fn(const S&) -> f64, Fe
         for _ in 0..rollout {
             for f in 0..6 { feats[f] = 0.0; }
             FeatFn(cur, feats[..]);
-            rng = qd_mix64(rng);
+            rng = mix64(rng + 0x9E3779B97F4A7C15);
             let u01 = ((rng >> 11) as f64) * (1.0 / 9007199254740992.0);
             let arm = eft_select_arm(DEFAULT_EFT_PRIOR, exp3_logw[..], k_arms, feats[..], ood_dist, ood_thresh, u01);
             let prev_m = MarginFn(cur);

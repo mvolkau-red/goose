@@ -7,7 +7,7 @@
 // Empirically verified in Exp 8 `J4a`: `4.46/6` deep bugs vs `0.00/6` Uniform/Stratified (`Welch t=12.49`)!
 namespace gfork_opt;
 
-import std, math, gpu_vopr;
+import std, math;
 
 const MV_FRONTIER_CAP: i64 = 64;
 const MV_BITMAP_BYTES: i64 = 16384; // 16 KiB L1D-resident AFL edge-coverage bitmap!
@@ -66,7 +66,7 @@ fn multiverse_hunt<S, StepFn: fn(S&, u64&, u64) -> u32, MarginFn: fn(const S&) -
         return rep;
     }
 
-    var rng = gpu_vopr::mix64(seed ^ 0x51B197C0FFEE1234);
+    var rng = mix64(seed ^ 0x51B197C0FFEE1234);
     var steps: i64 = 0;
 
     while steps < max_steps {
@@ -81,7 +81,7 @@ fn multiverse_hunt<S, StepFn: fn(S&, u64&, u64) -> u32, MarginFn: fn(const S&) -
         for t in 0..(tries + 1) {
             var si: i64 = tip_si;
             if t > 0 {
-                rng = gpu_vopr::mix64(rng + 1);
+                rng = mix64(rng + 1);
                 si = (rng % (n_snaps as! u64)) as i64;
             }
             let nov = 1.0 / sqrt(max(1.0, visits[si] as f64));
@@ -97,19 +97,19 @@ fn multiverse_hunt<S, StepFn: fn(S&, u64&, u64) -> u32, MarginFn: fn(const S&) -
         var prev_pc = prev_pcs[best_si];
         var cur_depth = depths[best_si];
         // Groce Stratified-Cardinality Swarm mask (varies toggle density across branches!).
-        rng = gpu_vopr::mix64(rng + 1);
+        rng = mix64(rng + 1);
         let sw_mode = rng & 3;
         let swarm_mask: u64 = if sw_mode == 0 {
             0xFFFFFFFFFFFFFFFF
         } else if sw_mode == 1 {
             swarms[best_si] ^ ((1 as u64) << ((rng >> 8) & 63))
         } else if sw_mode == 2 {
-            gpu_vopr::mix64(rng ^ 0xA5A5A5A5A5A5A5A5) | 1
+            mix64(rng ^ 0xA5A5A5A5A5A5A5A5) | 1
         } else {
             swarms[best_si]
         };
 
-        var burst_rng = gpu_vopr::mix64(rng ^ ((steps as! u64) * 0x9E3779B97F4A7C15));
+        var burst_rng = mix64(rng ^ ((steps as! u64) * 0x9E3779B97F4A7C15));
         let run_k = min(blen, max_steps - steps);
         for _ in 0..run_k {
             let pc = StepFn(cur, burst_rng, swarm_mask);

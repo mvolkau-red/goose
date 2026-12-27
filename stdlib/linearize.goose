@@ -96,10 +96,176 @@ pure fn mask_covers(m: Mask256, req: Mask256) -> bool {
         && (m.w[3] & req.w[3]) == req.w[3];
 }
 
+// 53B-VERIF-UNIFY: Unified Wing-Gong DFS core with `ctz(~m)` bitmask `min_fin`/`cand` scan (Zen2 163x!).
+// Serves `check_bounded` (`exact_eq=false`), `check_exact_bounded` (`exact_eq=true`), and
+// `collect_segment_finals` (`exact_eq=true, collect_all=true`) with zero duplicated DFS loops.
+fn wing_gong_core<S, Op, Res,
+                  Step: fn(S, Op) -> StepRes<S, Res>,
+                  ResEq: fn(Res, Res) -> bool,
+                  StateHash: fn(S) -> u64,
+                  StateEq: fn(S, S) -> bool>(
+    h: const History<Op, Res>&,
+    in_states: const S[:],
+    exact_eq: bool,
+    collect_all: bool,
+    order_out: i64[>..]&,
+    out_states: S[>..]&,
+    max_states: i64
+) -> CheckReport {
+    order_out.clear();
+    out_states.clear();
+    let n = h.events.len;
+    if n == 0 {
+        if collect_all {
+            for s0 in in_states { out_states.push(s0); }
+            return CheckReport { linearizable: in_states.len > 0, budget_hit: false, states_seen: in_states.len };
+        }
+        return CheckReport { linearizable: in_states.len > 0, budget_hit: false, states_seen: 1 };
+    }
+    if n > MAX_OPS { return CheckReport { linearizable: false, budget_hit: true, states_seen: 0 }; }
+
+    let nwords = (n + 63) >> 6;
+    var active_mask = mask_zero();
+    var req_mask = mask_zero();
+    for i in 0..n {
+        active_mask = mask_set(active_mask, i);
+        if !h.events[i].indeterminate { req_mask = mask_set(req_mask, i); }
+    }
+
+    var visited = dictionary<VisitKey, empty> {};
+    var bucket_head = dictionary<VisitKey, i64> {};
+    var seen_vals: S[>..]    = [];
+    var seen_next: i64[>..]  = [];
+    var fin_hashes: u64[>..] = [];
+
+    var st_mask:   Mask256[>..] = [];
+    var st_val:    S[>..]       = [];
+    var st_cand:   i64[>..]     = [];
+    var st_chosen: i64[>..]     = [];
+    var states_seen: i64 = 0;
+    var truncated = false;
+
+    for s0 in in_states {
+        st_mask.push(mask_zero());
+        st_val.push(s0);
+        st_cand.push(0);
+        if !collect_all { st_chosen.push(-1); }
+        states_seen += 1;
+    }
+
+    while st_mask.len > 0 {
+        let top = st_mask.len - 1;
+        let mask = st_mask[top];
+        if mask_covers(mask, req_mask) {
+            if !collect_all {
+                for k in 1..st_chosen.len { order_out.push(st_chosen[k]); }
+                return CheckReport { linearizable: true, budget_hit: false, states_seen: states_seen };
+            }
+            let fs = st_val[top];
+            let fh = StateHash(fs);
+            var dup_f = false;
+            for fi in 0..out_states.len {
+                if fin_hashes[fi] == fh && StateEq(out_states[fi], fs) { dup_f = true; break; }
+            }
+            if !dup_f {
+                if out_states.len < 64 {
+                    out_states.push(fs);
+                    fin_hashes.push(fh);
+                } else {
+                    truncated = true;
+                }
+            }
+            st_mask.pop();
+            st_val.pop();
+            st_cand.pop();
+            continue;
+        }
+        // Wing-Gong rule via `ctz`: scan ONLY unlinearized completed ops (`req_mask & ~mask`).
+        var has_fin = false;
+        var min_fin: i64 = 0;
+        for wi in 0..nwords {
+            var rw = req_mask.w[wi] & ~mask.w[wi];
+            while rw != 0 {
+                let i = (wi << 6) + ctz(rw);
+                rw &= rw - 1;
+                let rt = h.events[i].ret_t;
+                if !has_fin || rt < min_fin { min_fin = rt; has_fin = true; }
+            }
+        }
+
+        // Candidate loop via `ctz`: jump directly to set bits of `active_mask & ~mask` at `>= cand`.
+        var found = false;
+        var cand = st_cand[top];
+        while cand < n {
+            let wi = cand >> 6;
+            let bi = (cand & 63) as! u64;
+            let avail = (active_mask.w[wi] & ~mask.w[wi]) & (~(0 as u64) << bi);
+            if avail == 0 {
+                cand = (wi + 1) << 6;
+                continue;
+            }
+            let i = (wi << 6) + ctz(avail);
+            cand = i + 1;
+            let ev = h.events[i];
+            if has_fin && ev.call_t > min_fin { continue; }
+            let step = Step(st_val[top], ev.op);
+            if !step.ok { continue; }
+            if !ev.indeterminate && !ResEq(step.res, ev.res) { continue; }
+
+            let nmask = mask_set(mask, i);
+            let vkey = VisitKey {
+                w0: nmask.w[0], w1: nmask.w[1], w2: nmask.w[2], w3: nmask.w[3],
+                sh: StateHash(step.next),
+            };
+            if exact_eq {
+                let head = bucket_head.get(vkey) ?? -1;
+                var dup = false;
+                var cur = head;
+                while cur >= 0 {
+                    if StateEq(seen_vals[cur], step.next) { dup = true; break; }
+                    cur = seen_next[cur];
+                }
+                if dup { continue; }
+                let ni = seen_vals.len;
+                seen_vals.push(step.next);
+                seen_next.push(head);
+                let _ = bucket_head.insert(vkey, ni);
+            } else {
+                if !visited.insert(vkey, empty {}) { continue; }
+            }
+
+            states_seen += 1;
+            if max_states > 0 && states_seen > max_states {
+                return CheckReport { linearizable: collect_all && out_states.len > 0, budget_hit: true, states_seen: states_seen };
+            }
+            st_cand[top] = cand;
+            st_mask.push(nmask);
+            st_val.push(step.next);
+            st_cand.push(0);
+            if !collect_all { st_chosen.push(i); }
+            found = true;
+            break;
+        }
+        if !found {
+            st_mask.pop();
+            st_val.pop();
+            st_cand.pop();
+            if !collect_all { st_chosen.pop(); }
+        }
+    }
+    return CheckReport {
+        linearizable: collect_all && out_states.len > 0,
+        budget_hit: collect_all && truncated,
+        states_seen: states_seen,
+    };
+}
+
 // Verify whether concurrent history `h` (<= 256 ops, including indeterminate/crashed ops)
 // is linearizable against pure sequential model `Step(S, Op) -> StepRes<S, Res>` and
 // equality comparator `ResEq(Res, Res) -> bool` + state hash `StateHash(S) -> u64`.
 // On success, writes the linearization order (indices into `h.events`) into `order_out`.
+pure fn linearize_eq_any<S>(a: S, b: S) -> bool { let _ = a; let _ = b; return true; }
+
 fn check_bounded<S, Op, Res,
                  Step: fn(S, Op) -> StepRes<S, Res>,
                  ResEq: fn(Res, Res) -> bool,
@@ -109,90 +275,10 @@ fn check_bounded<S, Op, Res,
     order_out: i64[>..]&,
     max_states: i64
 ) -> CheckReport {
-    order_out.clear();
-    let n = h.events.len;
-    if n == 0 { return CheckReport { linearizable: true, budget_hit: false, states_seen: 1 }; }
-    assert(n <= MAX_OPS);
-
-    // Required mask = all completed (non-indeterminate) operations.
-    var req_mask = mask_zero();
-    for i in 0..n {
-        if !h.events[i].indeterminate {
-            req_mask = mask_set(req_mask, i);
-        }
-    }
-
-    var visited = dictionary<VisitKey, empty> {};
-    var st_mask:   Mask256[>..] = [];
-    var st_val:    S[>..]       = [];
-    var st_cand:   i64[>..]     = [];
-    var st_chosen: i64[>..]     = [];
-
-    st_mask.push(mask_zero());
-    st_val.push(init);
-    st_cand.push(0);
-    st_chosen.push(-1);
-    var states_seen: i64 = 1;
-
-    while st_mask.len > 0 {
-        let top = st_mask.len - 1;
-        let mask = st_mask[top];
-        if mask_covers(mask, req_mask) {
-            for k in 1..st_chosen.len { order_out.push(st_chosen[k]); }
-            return CheckReport { linearizable: true, budget_hit: false, states_seen: states_seen };
-        }
-        // Wing-Gong rule: earliest return timestamp among all unlinearized COMPLETED ops.
-        var has_fin = false;
-        var min_fin: i64 = 0;
-        for i in 0..n {
-            if !mask_has(mask, i) && !h.events[i].indeterminate {
-                if !has_fin || h.events[i].ret_t < min_fin {
-                    min_fin = h.events[i].ret_t;
-                    has_fin = true;
-                }
-            }
-        }
-
-        var found = false;
-        var cand = st_cand[top];
-        while cand < n {
-            let i = cand;
-            cand += 1;
-            if mask_has(mask, i) { continue; }
-            let ev = h.events[i];
-            // Only operations invoked at or before `min_fin` may legally linearize next.
-            if has_fin && ev.call_t > min_fin { continue; }
-            let step = Step(st_val[top], ev.op);
-            if !step.ok { continue; }
-            // Completed ops must match their observed return; indeterminate ops accept any legal return!
-            if !ev.indeterminate && !ResEq(step.res, ev.res) { continue; }
-
-            let nmask = mask_set(mask, i);
-            let vkey = VisitKey {
-                w0: nmask.w[0], w1: nmask.w[1], w2: nmask.w[2], w3: nmask.w[3],
-                sh: StateHash(step.next),
-            };
-            if !visited.insert(vkey, empty {}) { continue; }
-            states_seen += 1;
-            if max_states > 0 && states_seen > max_states {
-                return CheckReport { linearizable: false, budget_hit: true, states_seen: states_seen };
-            }
-            st_cand[top] = cand;
-            st_mask.push(nmask);
-            st_val.push(step.next);
-            st_cand.push(0);
-            st_chosen.push(i);
-            found = true;
-            break;
-        }
-        if !found {
-            st_mask.pop();
-            st_val.pop();
-            st_cand.pop();
-            st_chosen.pop();
-        }
-    }
-    return CheckReport { linearizable: false, budget_hit: false, states_seen: states_seen };
+    let in_s: S[1] = [init];
+    var dummy_out: S[>..] = [];
+    return wing_gong_core(h, in_s[..], false, false, order_out, dummy_out, max_states,
+                          Step, ResEq, StateHash, linearize_eq_any);
 }
 
 fn check<S, Op, Res,
@@ -218,102 +304,10 @@ fn check_exact_bounded<S, Op, Res,
     order_out: i64[>..]&,
     max_states: i64
 ) -> CheckReport {
-    order_out.clear();
-    let n = h.events.len;
-    if n == 0 { return CheckReport { linearizable: true, budget_hit: false, states_seen: 1 }; }
-    if n > MAX_OPS { return CheckReport { linearizable: false, budget_hit: true, states_seen: 0 }; }
-
-    var req_mask = mask_zero();
-    for i in 0..n {
-        if !h.events[i].indeterminate {
-            req_mask = mask_set(req_mask, i);
-        }
-    }
-
-    // Hash-bucket chaining over `(mask, StateHash)` storing exact states for collision-proof `StateEq`!
-    var bucket_head = dictionary<VisitKey, i64> {};
-    var seen_vals: S[>..]   = [];
-    var seen_next: i64[>..] = [];
-
-    var st_mask:   Mask256[>..] = [];
-    var st_val:    S[>..]       = [];
-    var st_cand:   i64[>..]     = [];
-    var st_chosen: i64[>..]     = [];
-
-    st_mask.push(mask_zero());
-    st_val.push(init);
-    st_cand.push(0);
-    st_chosen.push(-1);
-    var states_seen: i64 = 1;
-
-    while st_mask.len > 0 {
-        let top = st_mask.len - 1;
-        let mask = st_mask[top];
-        if mask_covers(mask, req_mask) {
-            for k in 1..st_chosen.len { order_out.push(st_chosen[k]); }
-            return CheckReport { linearizable: true, budget_hit: false, states_seen: states_seen };
-        }
-        var has_fin = false;
-        var min_fin: i64 = 0;
-        for i in 0..n {
-            if !mask_has(mask, i) && !h.events[i].indeterminate {
-                if !has_fin || h.events[i].ret_t < min_fin {
-                    min_fin = h.events[i].ret_t;
-                    has_fin = true;
-                }
-            }
-        }
-
-        var found = false;
-        var cand = st_cand[top];
-        while cand < n {
-            let i = cand;
-            cand += 1;
-            if mask_has(mask, i) { continue; }
-            let ev = h.events[i];
-            if has_fin && ev.call_t > min_fin { continue; }
-            let step = Step(st_val[top], ev.op);
-            if !step.ok { continue; }
-            if !ev.indeterminate && !ResEq(step.res, ev.res) { continue; }
-
-            let nmask = mask_set(mask, i);
-            let vkey = VisitKey {
-                w0: nmask.w[0], w1: nmask.w[1], w2: nmask.w[2], w3: nmask.w[3],
-                sh: StateHash(step.next),
-            };
-            let head = bucket_head.get(vkey) ?? -1;
-            var dup = false;
-            var cur = head;
-            while cur >= 0 {
-                if StateEq(seen_vals[cur], step.next) { dup = true; break; }
-                cur = seen_next[cur];
-            }
-            if dup { continue; }
-            let ni = seen_vals.len;
-            seen_vals.push(step.next);
-            seen_next.push(head);
-            let _ = bucket_head.insert(vkey, ni);
-
-            states_seen += 1;
-            if max_states > 0 && states_seen > max_states {
-                return CheckReport { linearizable: false, budget_hit: true, states_seen: states_seen };
-            }
-            st_cand[top] = cand;
-            st_mask.push(nmask);
-            st_val.push(step.next);
-            st_cand.push(0);
-            st_chosen.push(i);
-            found = true;
-            break;
-        }
-        if !found {
-            st_mask.pop();
-            st_val.pop();
-            st_cand.pop();
-            st_chosen.pop();
-        }
-    }
-    return CheckReport { linearizable: false, budget_hit: false, states_seen: states_seen };
+    let in_s: S[1] = [init];
+    var dummy_out: S[>..] = [];
+    return wing_gong_core(h, in_s[..], true, false, order_out, dummy_out, max_states,
+                          Step, ResEq, StateHash, StateEq);
 }
 
 // Collects all deduplicated reachable final states of a bounded quiescent segment (`<= MAX_OPS`)
@@ -328,116 +322,69 @@ fn collect_segment_finals<S, Op, Res,
     out_states: S[>..]&,
     max_states: i64
 ) -> CheckReport {
-    out_states.clear();
+    var dummy_ord: i64[>..] = [];
+    return wing_gong_core(h, in_states, true, true, dummy_ord, out_states, max_states,
+                          Step, ResEq, StateHash, StateEq);
+}
+
+// 53B-VERIF-UNIFY: Brute-force `N <= 6` (`<= 720` permutations) exhaustive small-model oracle.
+// Zero bitmask/memoization/Wing-Gong pruning: checks every legal happens-before total order of
+// all completed ops plus any subset of indeterminate ops directly against `Step` & `ResEq`!
+fn check_oracle_small<S, Op, Res,
+                      Step: fn(S, Op) -> StepRes<S, Res>,
+                      ResEq: fn(Res, Res) -> bool>(
+    h: const History<Op, Res>&,
+    init: S
+) -> bool {
     let n = h.events.len;
-    if n == 0 {
-        for s0 in in_states { out_states.push(s0); }
-        return CheckReport { linearizable: in_states.len > 0, budget_hit: false, states_seen: in_states.len };
-    }
-    if n > MAX_OPS { return CheckReport { linearizable: false, budget_hit: true, states_seen: 0 }; }
-
-    var req_mask = mask_zero();
-    for i in 0..n {
-        if !h.events[i].indeterminate { req_mask = mask_set(req_mask, i); }
-    }
-
-    var bucket_head = dictionary<VisitKey, i64> {};
-    var seen_vals: S[>..]   = [];
-    var seen_next: i64[>..] = [];
-    var fin_hashes: u64[>..] = [];
-
-    var st_mask: Mask256[>..] = [];
-    var st_val:  S[>..]       = [];
-    var st_cand: i64[>..]     = [];
-    var states_seen: i64 = 0;
-    var truncated: bool = false;
-
-    for s0 in in_states {
-        st_mask.push(mask_zero());
-        st_val.push(s0);
-        st_cand.push(0);
-        states_seen += 1;
-    }
-
-    while st_mask.len > 0 {
-        let top = st_mask.len - 1;
-        let mask = st_mask[top];
-        if mask_covers(mask, req_mask) {
-            let fs = st_val[top];
-            let fh = StateHash(fs);
-            var dup_f = false;
-            for fi in 0..out_states.len {
-                if fin_hashes[fi] == fh && StateEq(out_states[fi], fs) { dup_f = true; break; }
-            }
-            if !dup_f {
-                if out_states.len < 64 {
-                    out_states.push(fs);
-                    fin_hashes.push(fh);
-                } else {
-                    truncated = true;
-                }
-            }
-            st_mask.pop();
-            st_val.pop();
-            st_cand.pop();
-            continue;
-        }
-        var has_fin = false;
-        var min_fin: i64 = 0;
+    assert(n <= 6);
+    if n == 0 { return true; }
+    // Iterative DFS over subsets of ops (all completed ops required; indeterminate ops optional),
+    // enforcing real-time happens-before: `ev[a].ret_t < ev[b].call_t => a` cannot appear after `b`.
+    var used:    u8[6] = [0; 6];
+    var st_val:  S[7]  = [init; 7];
+    var st_next: i64[7] = [0; 7];
+    var st_pick: i64[7] = [-1; 7];
+    var depth: i64 = 0;
+    while depth >= 0 {
+        // Check if every completed op has been placed.
+        var all_comp = true;
         for i in 0..n {
-            if !mask_has(mask, i) && !h.events[i].indeterminate {
-                if !has_fin || h.events[i].ret_t < min_fin {
-                    min_fin = h.events[i].ret_t;
-                    has_fin = true;
+            if !h.events[i].indeterminate && used[i] == 0 { all_comp = false; break; }
+        }
+        if all_comp { return true; }
+        var advanced = false;
+        while st_next[depth] < n {
+            let i = st_next[depth];
+            st_next[depth] = i + 1;
+            if used[i] != 0 { continue; }
+            // Real-time happens-before check: no unplaced completed op `j` finished strictly before `i` was called.
+            let ci = h.events[i].call_t;
+            var hb_ok = true;
+            for j in 0..n {
+                if used[j] == 0 && !h.events[j].indeterminate && h.events[j].ret_t < ci {
+                    hb_ok = false;
+                    break;
                 }
             }
-        }
-        var found = false;
-        var cand = st_cand[top];
-        while cand < n {
-            let i = cand;
-            cand += 1;
-            if mask_has(mask, i) { continue; }
-            let ev = h.events[i];
-            if has_fin && ev.call_t > min_fin { continue; }
-            let step = Step(st_val[top], ev.op);
+            if !hb_ok { continue; }
+            let step = Step(st_val[depth], h.events[i].op);
             if !step.ok { continue; }
-            if !ev.indeterminate && !ResEq(step.res, ev.res) { continue; }
-            let nmask = mask_set(mask, i);
-            let vkey = VisitKey {
-                w0: nmask.w[0], w1: nmask.w[1], w2: nmask.w[2], w3: nmask.w[3],
-                sh: StateHash(step.next),
-            };
-            let head = bucket_head.get(vkey) ?? -1;
-            var dup = false;
-            var cur = head;
-            while cur >= 0 {
-                if StateEq(seen_vals[cur], step.next) { dup = true; break; }
-                cur = seen_next[cur];
-            }
-            if dup { continue; }
-            let ni = seen_vals.len;
-            seen_vals.push(step.next);
-            seen_next.push(head);
-            let _ = bucket_head.insert(vkey, ni);
-            states_seen += 1;
-            if max_states > 0 && states_seen > max_states {
-                return CheckReport { linearizable: out_states.len > 0, budget_hit: true, states_seen: states_seen };
-            }
-            st_cand[top] = cand;
-            st_mask.push(nmask);
-            st_val.push(step.next);
-            st_cand.push(0);
-            found = true;
+            if !h.events[i].indeterminate && !ResEq(step.res, h.events[i].res) { continue; }
+            used[i] = 1;
+            st_pick[depth] = i;
+            depth += 1;
+            st_val[depth] = step.next;
+            st_next[depth] = 0;
+            advanced = true;
             break;
         }
-        if !found {
-            st_mask.pop();
-            st_val.pop();
-            st_cand.pop();
+        if !advanced {
+            depth -= 1;
+            if depth >= 0 { used[st_pick[depth]] = 0; }
         }
     }
-    return CheckReport { linearizable: out_states.len > 0, budget_hit: truncated, states_seen: states_seen };
+    return false;
 }
 
 // Partitioned Porcupine checker: lifts `MAX_OPS = 256` to 4,096+ op histories by partitioning

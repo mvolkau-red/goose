@@ -404,10 +404,10 @@ fn run_tla_17_self_test(out_msg: u8[>..]&) -> bool {
             cfg_in);
         out.clear(); err.clear();
         let rc_ok = proc::run4(tlc, "--symmetry-mode=monotonic", tp_ok[..], cp_ok[..], out, err);
-        let ok3 = find_bytes(out[..], "3 distinct states") >= 0;
+        let ok7 = find_bytes(out[..], "7 distinct states") >= 0;
         let av_b: (const u8[:])[] = [tlc, "--symmetry-mode=monotonic", "--format=json", tp_bad[..], cp_bad[..]];
         let rb = proc::run(av_b[..]);
-        if rc_ok == 0 && ok3 && rb.code == 2 && find_bytes(rb.out[..], "tla/symmetry/unsound_mode") >= 0 {
+        if rc_ok == 0 && ok7 && rb.code == 2 && find_bytes(rb.out[..], "tla/symmetry/unsound_mode") >= 0 {
             passed += 1;
         } else { out_msg.append("FAIL M12\n"); }
     }

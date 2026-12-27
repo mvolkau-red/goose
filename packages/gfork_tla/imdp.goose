@@ -153,16 +153,33 @@ fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: cons
     targets.resize(n, 0);
     for tid in tgt_ids { if tid >= 0 && tid < n { targets[tid] = 1; } }
 
+    // 53B-VERIF-UNIFY: Single strictly O(V + E) CSR bucket build for both deterministic & probabilistic graphs!
+    let ne = edge_src.len;
+    var g_off: i64[>..] = [];
+    g_off.resize(n + 1, 0);
+    for ei in 0..ne { g_off[edge_src[ei] + 1] += 1; }
+    for s in 0..n { g_off[s + 1] += g_off[s]; }
+    var g_fill: i64[>..] = [];
+    g_fill.resize(n, 0);
+    for s in 0..n { g_fill[s] = g_off[s]; }
+    var g_ord: i64[>..] = [];
+    g_ord.resize(ne, 0);
+    for ei in 0..ne {
+        let s = edge_src[ei];
+        g_ord[g_fill[s]] = ei;
+        g_fill[s] += 1;
+    }
+
     gfork_prism::mdp_reset(m, n, 1);
+    var pdsts: u32[>..] = [];
+    var plos:  f64[>..] = [];
+    var phis:  f64[>..] = [];
     for s in 0..n {
         gfork_prism::mdp_begin_state(m);
-        // Group probabilistic edges of state `s` into one IMDP choice, and deterministic edges as separate choices.
-        var pdsts: u32[>..] = [];
-        var plos:  f64[>..] = [];
-        var phis:  f64[>..] = [];
+        pdsts.clear(); plos.clear(); phis.clear();
         var added_any = false;
-        for ei in 0..edge_src.len {
-            if edge_src[ei] != s { continue; }
+        for p in g_off[s]..g_off[s + 1] {
+            let ei = g_ord[p];
             if edge_has_prob[ei] != 0 {
                 pdsts.push(edge_dst[ei] as! u32);
                 plos.push(edge_lo[ei]);
@@ -175,7 +192,6 @@ fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: cons
             }
         }
         if pdsts.len > 0 {
-            // Outward-rounded simplex residual accumulation (`add_dn`/`add_up`, `sub_dn`/`sub_up`).
             var sum_lo: f64 = 0.0;
             var sum_hi: f64 = 0.0;
             for k in 0..pdsts.len {
@@ -202,10 +218,10 @@ fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: cons
     return gfork_prism::mdp_validate(m);
 }
 
-// Run certified outward-rounded IMDP reachability on a TLA+ spec with `@prob_range` / `@prob_conformal`.
-fn tla_imdp_check(spec: const u8[:], cfg: const u8[:], target_substr: const u8[:],
-                  mode: gfork_prism::PrismMode, threshold: f64, cmp: gfork_prism::PrismCmp,
-                  tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
+// Shared helper loading a TLA+ spec + `@prob_range`/`@prob_conformal` annotations into a certified `MdpGraph`.
+fn load_tla_imdp(spec: const u8[:], cfg: const u8[:], target_substr: const u8[:],
+                 m: gfork_prism::MdpGraph&, targets: u8[>..]&,
+                 tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
     let t = resolve_target(spec, cfg);
     if t.err.len > 0 { return 2, copy(t.err); }
     var spec_src: u8[>..] = [];
@@ -215,11 +231,20 @@ fn tla_imdp_check(spec: const u8[:], cfg: const u8[:], target_substr: const u8[:
     parse_prob_annotations(spec_src[..], pool, rules);
     let rc_g, dot = dump_graph(t.spec, t.cfg, "dot", tlc_bin, timeout_ms);
     if rc_g != 0 { return rc_g, dot; }
-    var m = gfork_prism::MdpGraph {};
-    var targets: u8[>..] = [];
     if !build_imdp_from_dot(dot[..], pool, rules[..], target_substr, m, targets) {
         return 2, "tla imdp: failed to construct certified IMDP from TLA+ state graph";
     }
+    return 0, "";
+}
+
+// Run certified outward-rounded IMDP reachability on a TLA+ spec with `@prob_range` / `@prob_conformal`.
+fn tla_imdp_check(spec: const u8[:], cfg: const u8[:], target_substr: const u8[:],
+                  mode: gfork_prism::PrismMode, threshold: f64, cmp: gfork_prism::PrismCmp,
+                  tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
+    var m = gfork_prism::MdpGraph {};
+    var targets: u8[>..] = [];
+    let rc_l, err_l = load_tla_imdp(spec, cfg, target_substr, m, targets, tlc_bin, timeout_ms);
+    if rc_l != 0 { return rc_l, err_l; }
     let pcfg = gfork_prism::PrismConfig { cmp: cmp, threshold: threshold, eps: 1e-6, max_iters: 20000, use_ovi: true };
     let res = gfork_prism::prism_reach(m, targets[..], mode, pcfg);
     var out: u8[>..] = [];
@@ -228,4 +253,22 @@ fn tla_imdp_check(spec: const u8[:], cfg: const u8[:], target_substr: const u8[:
            ",\"states\":", res.states, ",\"choices\":", res.choices,
            ",\"iters\":", res.iters, ",\"ovi_certified\":", if res.ovi_certified { "true" } else { "false" }, "}");
     return if res.verdict == .Pass { 0 } else if res.verdict == .Fail { 1 } else { 3 }, out[..];
+}
+
+// 53B-VERIF-UNIFY: Extract worst-case TLA+ IMDP adversary policy directly for `gfork_opt::falsify_campaign_seed_policy`!
+// Populates `out_policy_acts` (`state -> optimal action_id`) and returns `(rc, max_act_id, reach_result)`.
+fn tla_imdp_policy_seed(spec: const u8[:], cfg: const u8[:], target_substr: const u8[:],
+                        mode: gfork_prism::PrismMode, out_policy_acts: i32[>..]&,
+                        tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, i32, gfork_prism::PrismResult {
+    out_policy_acts.clear();
+    var m = gfork_prism::MdpGraph {};
+    var targets: u8[>..] = [];
+    let rc_l, _ = load_tla_imdp(spec, cfg, target_substr, m, targets, tlc_bin, timeout_ms);
+    if rc_l != 0 { return rc_l, 0, gfork_prism::PrismResult {}; }
+    var out_ch: i64[>..] = [];
+    let pcfg = gfork_prism::PrismConfig { eps: 1e-6, max_iters: 20000, use_ovi: true, .. };
+    let res = gfork_prism::prism_reach_policy(m, targets[..], mode, pcfg, out_policy_acts, out_ch);
+    var max_act: i32 = 1;
+    for a in out_policy_acts { if a > max_act { max_act = a; } }
+    return 0, max_act, res;
 }

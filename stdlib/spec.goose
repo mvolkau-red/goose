@@ -120,7 +120,7 @@ root struct VerifyReport {
     sometimes_hits: i64[>..]   = [],
 }
 
-// Structural hash over any fixed-size Goose state (scalars, fixed arrays `T[N]`, structs & `sealed struct`).
+// Structural hash over any fixed-size Goose state (scalars, enums, fixed arrays `T[N]`, structs & `sealed struct`).
 pure fn hash_state<T>(v: const T&) -> u64 {
     #if is_struct<T> {
         var h: u64 = 14695981039346656037;
@@ -131,6 +131,19 @@ pure fn hash_state<T>(v: const T&) -> u64 {
     } else #if is_array<T> {
         var h: u64 = 14695981039346656037;
         for &e in v { h = hash_combine(h, hash_state(e)); }
+        return h;
+    } else #if is_enum<T> {
+        var h: u64 = 14695981039346656037;
+        match v {
+            #for <VN, VV> in variants<T> {
+                VV p => {
+                    h = hash_combine(h, hash(VN));
+                    #for <_, FA, FT> in fields<VV> {
+                        h = hash_combine(h, hash_state(p.FA));
+                    }
+                },
+            }
+        }
         return h;
     } else {
         return hash(v);

@@ -1,6 +1,6 @@
 // Phase 39 Stage 39A: `GforkLedger` — TigerBeetle-Class Verified Financial Ledger (`packages/gfork_ledger/`).
 //   - Exact `#align(64)` 128 B `Account` & `Transfer` ABI over `std::U128` (`#assert sizeof == 128`)
-//   - Boot-allocated hot account/transfer open-addressed tables + inline 8-ahead `prefetch_read` MLP
+//   - Boot-allocated hot account/transfer open-addressed tables + inline 16-ahead `PREFETCHW`/`prefetch_read` MLP
 //   - 8,190-transfer single-Prepare wire/WAL batching (`8,190 * 128 B = 1,048,320 B` over Stage 39A 4 MiB WAL)
 //   - Exact TigerBeetle semantics:
 //       * Pre-batch pending expiry min-heap (`batch_ts >= expires_ts`, deferred push on `FLAG_LINKED` chains)
@@ -1021,7 +1021,7 @@ fn apply_one_transfer(eng: LedgerEngine&, xfr_in: const Transfer&, ts: u64, reco
 
 // Executes a batch of up to 8,190 transfers with:
 //   1. Pre-batch pending expiry min-heap drain (`batch_ts >= expires_ts`),
-//   2. Inline 8-ahead `prefetch_read` over debit/credit account & transfer hash buckets (true L1/L2 MLP),
+//   2. Inline 16-ahead `PREFETCHW`/`prefetch_read` over debit/credit account & transfer hash buckets (true L1/L2 MLP),
 //   3. Atomic `FLAG_LINKED` chains (`LinkedEventFailed` + `LinkedEventChainOpen`).
 fn create_transfers_batch(eng: LedgerEngine&, xfrs: const Transfer[:], batch_ts: u64,
                           errs_out: BatchResult[>..]&) -> i64 {
@@ -1040,8 +1040,9 @@ fn create_transfers_batch(eng: LedgerEngine&, xfrs: const Transfer[:], batch_ts:
             let xs = (hash_u128(xfrs[w].id) & xht_mask) as! i64;
             let ds = (hash_u128(xfrs[w].debit_account_id) & ht_mask) as! i64;
             let cs = (hash_u128(xfrs[w].credit_account_id) & ht_mask) as! i64;
-            prefetch_read(eng.xfr_h2[xs], 2);
-            prefetch_read(eng.xfr_ht[xs], 2);
+            // 53B-VERIF-UNIFY: 16-ahead PREFETCHW on written transfer buckets (`xfr_h2`/`xfr_ht`, Zen2 1.54-1.65x).
+            prefetch_write(eng.xfr_h2[xs], 3);
+            prefetch_write(eng.xfr_ht[xs], 3);
             prefetch_read(eng.acct_h2[ds], 2);
             prefetch_read(eng.acct_ht[ds], 2);
             prefetch_read(eng.acct_h2[cs], 2);
@@ -1056,16 +1057,16 @@ fn create_transfers_batch(eng: LedgerEngine&, xfrs: const Transfer[:], batch_ts:
 
     for i in 0..n {
         if ht_len > 0 && xht_len > 0 {
-            // Stage 43B/43D 2-hop AMAC prefetch:
-            //   Hop 1 (`i + 8`): prefetch H2 tag bytes (`xfr_h2`/`acct_h2`) & hash buckets (`xfr_ht`/`acct_ht`)
-            //   Hop 2 (`i + 4`): prefetch 64 B `AccountHot` structs in `eng.acct_hot[idx]`!
+            // Stage 43B/43D + 53B-VERIF-UNIFY 2-hop AMAC prefetch:
+            //   Hop 1 (`i + 16`): `PREFETCHW` written transfer buckets (`xfr_h2`/`xfr_ht`) & `prefetch_read` account buckets
+            //   Hop 2 (`i + 8`): `PREFETCHW` 64 B `AccountHot` structs in `eng.acct_hot[idx]`!
             if i + ilp::PREFETCH_DIST < n {
                 let pf_i = i + ilp::PREFETCH_DIST;
                 let xs = (hash_u128(xfrs[pf_i].id) & xht_mask) as! i64;
                 let ds = (hash_u128(xfrs[pf_i].debit_account_id) & ht_mask) as! i64;
                 let cs = (hash_u128(xfrs[pf_i].credit_account_id) & ht_mask) as! i64;
-                prefetch_read(eng.xfr_h2[xs], 2);
-                prefetch_read(eng.xfr_ht[xs], 2);
+                prefetch_write(eng.xfr_h2[xs], 3);
+                prefetch_write(eng.xfr_ht[xs], 3);
                 prefetch_read(eng.acct_h2[ds], 2);
                 prefetch_read(eng.acct_ht[ds], 2);
                 prefetch_read(eng.acct_h2[cs], 2);

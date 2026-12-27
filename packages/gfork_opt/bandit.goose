@@ -7,7 +7,7 @@
 //   - Primal-Dual Bandits with Knapsacks (`BwK`) for <1 us latency + cost budget routing
 namespace gfork_opt;
 
-import std, math, gpu_vopr;
+import std, math;
 
 // ---- 1. Discounted / Sliding-Window D-LinUCB & Linear Thompson Sampling (LinTS) ----
 // Maintains flat contiguous per-arm PSD precision matrices `V_a = lambda*I + sum gamma^(t-s) x_s x_s^T`,
@@ -297,7 +297,7 @@ fn exp3_init(e: Exp3Hedge&, n_arms: i64, eta: f64 = 0.15, gamma: f64 = 0.05, see
     e.n_arms = clamp(n_arms, 1, 128);
     e.eta = if is_finite(eta) && eta > 0.0 { eta } else { 0.15 };
     e.gamma = if is_finite(gamma) && gamma >= 0.0 && gamma < 1.0 { gamma } else { 0.05 };
-    e.rng_s = gpu_vopr::mix64(seed ^ 0xE340B123456789AB);
+    e.rng_s = mix64(seed ^ 0xE340B123456789AB);
     e.log_w.clear();
     e.log_w.resize(e.n_arms, 0.0);
     e.probs.clear();
@@ -306,7 +306,7 @@ fn exp3_init(e: Exp3Hedge&, n_arms: i64, eta: f64 = 0.15, gamma: f64 = 0.05, see
 }
 
 fn exp3_select(e: Exp3Hedge&) -> i64 {
-    e.rng_s = gpu_vopr::mix64(e.rng_s + 1);
+    e.rng_s = mix64(e.rng_s + 1);
     let u = ((e.rng_s >> 11) as f64) * (1.0 / 9007199254740992.0);
     var acc: f64 = 0.0;
     for a in 0..e.n_arms {

@@ -346,42 +346,15 @@ fn check_machines() {
 // ---- Self-Contained Exact BFS & Neuro-Symbolic `{accepted, abstained}` `FlowHarness` ----
 
 struct HarnessReport {
-    states:         i64  = 0,
-    transitions:    i64  = 0,
-    violations:     i64  = 0,
-    neuro_branches: i64  = 0,
-    truncated:      bool = false,
-    ok:             bool = true,
-}
-
-// Structural 0-collision hash over any fixed-size `#sm::machine` state `S` (mirrors `spec::hash_state`).
-pure fn harness_hash_state<T>(v: const T&) -> u64 {
-    #if is_struct<T> {
-        var h: u64 = 14695981039346656037;
-        #for <_, FA, FTy> in fields<T> {
-            h = hash_combine(h, harness_hash_state(v.FA));
-        }
-        return h;
-    } else #if is_array<T> {
-        var h: u64 = 14695981039346656037;
-        for &e in v { h = hash_combine(h, harness_hash_state(e)); }
-        return h;
-    } else #if is_enum<T> {
-        var h: u64 = 14695981039346656037;
-        match v {
-            #for <VN, VV> in variants<T> {
-                VV p => {
-                    h = hash_combine(h, hash(VN));
-                    #for <_, FA, FT> in fields<VV> {
-                        h = hash_combine(h, harness_hash_state(p.FA));
-                    }
-                },
-            }
-        }
-        return h;
-    } else {
-        return hash(v);
-    }
+    states:         i64     = 0,
+    transitions:    i64     = 0,
+    violations:     i64     = 0,
+    neuro_branches: i64     = 0,
+    truncated:      bool    = false,
+    ok:             bool    = true,
+    cex_len:        i64     = 0,
+    cex_truncated:  bool    = false,
+    cex_cmds:       i32[16] = [0; 16],
 }
 
 const HARNESS_VIOLATION: i8 = -1;
@@ -393,12 +366,7 @@ struct HarnessStep<S> {
     status: i8 = 0,
 }
 
-// Explores all reachable states of a fixed-size POD `#sm::machine` state `S` under universal-adversary
-// pure step/invariant block `StepFn(cur: const S&, cmd_idx: i64, neuro_accept: bool) -> HarnessStep<S>`:
-//   - `cmd_idx == -1`: check initial state invariant (return `HARNESS_OK` or `HARNESS_VIOLATION`).
-//   - `cmd_idx >= 0`:  apply command `cmd_idx`; return `HarnessStep { next, status }`.
-// When `neuro_cmd_mask` has bit `ci` set, automatically explores BOTH `neuro_accept = true` (accepted)
-// AND `neuro_accept = false` (abstained) branches!
+// 53B-VERIF-UNIFY: Exact BFS over canonical `spec::ExactStateSet<S>` (with free shortest CEX traces on violation!).
 fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
     init: S, n_cmds: i64, neuro_cmd_mask: u64 = 0, max_states: i64 = 65536,
 ) -> HarnessReport {
@@ -407,19 +375,10 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
         rep.ok = false;
         return rep;
     }
-    var queue: S[>..] = [];
-    var hashes: u64[>..] = [];
     let eff_max = if max_states > 524288 { 524288 } else { max_states };
-    var ht_cap: i64 = 64;
-    while ht_cap < eff_max * 2 { ht_cap <<= 1; }
-    let ht_mask = (ht_cap - 1) as u64;
-    var ht: i64[>..] = [];
-    ht.resize(ht_cap, -1);
-
-    let h0 = harness_hash_state(init);
-    queue.push(init);
-    hashes.push(h0);
-    ht[(h0 & ht_mask) as i64] = 0;
+    var seen = spec::ExactStateSet<S> {};
+    spec::exact_init(seen, if eff_max < 1024 { 256 } else { 1024 });
+    let _, _ = spec::exact_insert(seen, init, -1, -1, 0);
     rep.states = 1;
     let s0 = StepFn(init, -1, true);
     if s0.status == HARNESS_VIOLATION {
@@ -430,8 +389,10 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
 
     var qh: i64 = 0;
     var cap_hit = false;
-    while qh < queue.len && !cap_hit {
-        let cur = queue[qh];
+    while qh < seen.states.len && !cap_hit {
+        let cur_idx = qh;
+        let cur = seen.states[cur_idx];
+        let cur_d = seen.depths[cur_idx];
         qh += 1;
         for ci in 0..n_cmds {
             if cap_hit { break; }
@@ -445,35 +406,36 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
                     rep.transitions += 1;
                     rep.violations += 1;
                     rep.ok = false;
+                    // Free shortest BFS counterexample trace from `spec::ExactStateSet`!
+                    var rev: i32[16] = [0; 16];
+                    var rlen: i64 = 1;
+                    rev[0] = ci as! i32;
+                    var walk = cur_idx;
+                    while walk > 0 && rlen < 16 {
+                        rev[rlen] = seen.act_in[walk];
+                        rlen += 1;
+                        walk = seen.parents[walk];
+                    }
+                    rep.cex_truncated = walk > 0;
+                    rep.cex_len = rlen;
+                    for ri in 0..rlen { rep.cex_cmds[ri] = rev[rlen - 1 - ri]; }
                     return rep;
                 }
                 if st.status == HARNESS_OK {
-                    let nxt = st.next;
                     rep.transitions += 1;
-                    let nh = harness_hash_state(nxt);
-                    var slot = (nh & ht_mask) as i64;
-                    var dup = false;
-                    while ht[slot] >= 0 {
-                        let si = ht[slot];
-                        if hashes[si] == nh && queue[si] == nxt { dup = true; break; }
-                        slot = (slot + 1) & (ht_cap - 1);
-                    }
-                    if !dup {
+                    let _, is_new = spec::exact_insert(seen, st.next, cur_idx, ci as! i32, cur_d + 1);
+                    if is_new {
                         if rep.states >= eff_max {
                             cap_hit = true;
                             break;
                         }
-                        let new_idx = queue.len;
-                        queue.push(nxt);
-                        hashes.push(nh);
-                        ht[slot] = new_idx;
                         rep.states += 1;
                     }
                 }
             }
         }
     }
-    if cap_hit || qh < queue.len {
+    if cap_hit || qh < seen.states.len {
         rep.truncated = true;
         rep.ok = false;
     }
@@ -663,16 +625,17 @@ struct MixedVerBfsResult {
     rollback_states:        i64    = 0,
     violation_code:         u8     = MV_VIOL_NONE,
     cex_len:                i64    = 0,
+    cex_truncated:          bool   = false,
     cex_steps:              u8[16] = [0; 16],
 }
 
-// Packs `(n_new: 0..7, primary_is_new: 0..1, fence_committed: 0..1, v2_emitted: 0..1, rolled_back: 0..1)` into `0..127`.
+// Packs `(n_new: 0..63, primary_is_new: 0..1, fence_committed: 0..1, v2_emitted: 0..1, rolled_back: 0..1)` into `0..1023`.
 pure fn mv_pack_state(n_new: i64, p_new: bool, fenced: bool, v2_op: bool, rbk: bool) -> i64 {
-    return (n_new & 7) |
-           (if p_new  { 8  } else { 0 }) |
-           (if fenced { 16 } else { 0 }) |
-           (if v2_op  { 32 } else { 0 }) |
-           (if rbk    { 64 } else { 0 });
+    return (n_new & 63) |
+           (if p_new  { 64  } else { 0 }) |
+           (if fenced { 128 } else { 0 }) |
+           (if v2_op  { 256 } else { 0 }) |
+           (if rbk    { 512 } else { 0 });
 }
 
 pure fn mv_step_name(step: u8) -> const u8[:] {
@@ -702,40 +665,41 @@ pure fn mv_check_state_inv(cfg: MixedVerBfsConfig, n_new: i64, fenced: bool, v2_
     return MV_VIOL_NONE;
 }
 
-fn verify_mixed_version_bfs(cfg: MixedVerBfsConfig) -> MixedVerBfsResult {
+// 53B-VERIF-UNIFY: Unified zero-heap exact BFS for `n <= 63` using a 128 B stack `u64[16]` 1-bit bitmap!
+fn mv_bfs_core(cfg: MixedVerBfsConfig, max_n: i64) -> MixedVerBfsResult {
     var res = MixedVerBfsResult {};
     let n = cfg.n_replicas;
-    if n < 3 || n > 6 {
+    if n < 3 || n > max_n || max_n > 63 {
         res.safe = false;
         res.violation_code = MV_VIOL_BREAKING_WIRE;
         return res;
     }
     let quorum = (n / 2) + 1;
-    var visited: bool[128] = [false; 128];
-    var parent:  i64[128]  = [-1; 128];
-    var pstep:   u8[128]   = [MV_STEP_INIT; 128];
-    var queue:   i64[128]  = [0; 128];
+    var vis:    u64[16]   = [0; 16]; // 128 B stack 1-bit bitmap covering all 1024 states (0 heap allocs!)
+    var parent: i16[1024] = [-1; 1024];
+    var pstep:  u8[1024]  = [MV_STEP_INIT; 1024];
+    var queue:  u16[1024] = [0; 1024];
     var qh: i64 = 0;
     var qt: i64 = 0;
 
     let init_id = mv_pack_state(0, false, false, false, false);
-    visited[init_id] = true;
-    queue[qt] = init_id;
+    vis[init_id >> 6] |= (1 as! u64) << ((init_id & 63) as! u64);
+    queue[qt] = init_id as! u16;
     qt += 1;
 
     var next_ids:   i64[8] = [0; 8];
     var next_steps: u8[8]  = [0; 8];
 
     while qh < qt {
-        let cur = queue[qh];
+        let cur = queue[qh] as i64;
         qh += 1;
         res.states_visited += 1;
 
-        let n_new  = cur & 7;
-        let p_new  = (cur & 8) != 0;
-        let fenced = (cur & 16) != 0;
-        let v2_op  = (cur & 32) != 0;
-        let rbk    = (cur & 64) != 0;
+        let n_new  = cur & 63;
+        let p_new  = (cur & 64) != 0;
+        let fenced = (cur & 128) != 0;
+        let v2_op  = (cur & 256) != 0;
+        let rbk    = (cur & 512) != 0;
         if n_new > 0 && n_new < n && p_new { res.mixed_failover_states += 1; }
         if rbk { res.rollback_states += 1; }
 
@@ -743,7 +707,6 @@ fn verify_mixed_version_bfs(cfg: MixedVerBfsConfig) -> MixedVerBfsResult {
         if viol != MV_VIOL_NONE {
             res.safe = false;
             res.violation_code = viol;
-            // Reconstruct shortest BFS counterexample path back to `init_id`.
             var rev: u8[16] = [0; 16];
             var rlen: i64 = 0;
             var walk = cur;
@@ -752,58 +715,49 @@ fn verify_mixed_version_bfs(cfg: MixedVerBfsConfig) -> MixedVerBfsResult {
                 rlen += 1;
                 walk = parent[walk];
             }
+            res.cex_truncated = walk >= 0 && parent[walk] >= 0;
             res.cex_len = rlen;
             for ci in 0..rlen { res.cex_steps[ci] = rev[rlen - 1 - ci]; }
             return res;
         }
 
         var nn: i64 = 0;
-        // 1. Rolling upgrade one `V_n` node -> `V_{n+1}`.
         if n_new < n {
             let nx = n_new + 1;
-            let np = if nx == n { true } else { p_new };
-            next_ids[nn] = mv_pack_state(nx, np, fenced, v2_op, rbk);
-            next_steps[nn] = MV_STEP_UPGRADE_NODE;
-            nn += 1;
+            next_ids[nn] = mv_pack_state(nx, if nx == n { true } else { p_new }, fenced, v2_op, rbk);
+            next_steps[nn] = MV_STEP_UPGRADE_NODE; nn += 1;
         }
-        // 2. Leader failover between `V_n` and `V_{n+1}` primaries in mixed cluster.
         if n_new > 0 && n_new < n {
             next_ids[nn] = mv_pack_state(n_new, !p_new, fenced, v2_op, rbk);
-            next_steps[nn] = MV_STEP_FAILOVER;
-            nn += 1;
+            next_steps[nn] = MV_STEP_FAILOVER; nn += 1;
         }
-        // 3. Emergency rollback one `V_{n+1}` node -> `V_n` (blocked if `fence_committed && fence_blocks_rollback`).
         if n_new > 0 && !(fenced && cfg.fence_blocks_rollback) {
             let nx = n_new - 1;
-            let np = if nx == 0 { false } else { p_new };
-            next_ids[nn] = mv_pack_state(nx, np, fenced, v2_op, true);
-            next_steps[nn] = MV_STEP_ROLLBACK;
-            nn += 1;
+            next_ids[nn] = mv_pack_state(nx, if nx == 0 { false } else { p_new }, fenced, v2_op, true);
+            next_steps[nn] = MV_STEP_ROLLBACK; nn += 1;
         }
-        // 4. Commit `version_fence(V_{n+1})` on `V_{n+1}` primary.
         if cfg.has_version_fence && !fenced && p_new {
             let need = if cfg.fence_require_all { n } else { quorum };
             if n_new >= need {
                 next_ids[nn] = mv_pack_state(n_new, p_new, true, v2_op, rbk);
-                next_steps[nn] = MV_STEP_FENCE_COMMIT;
-                nn += 1;
+                next_steps[nn] = MV_STEP_FENCE_COMMIT; nn += 1;
             }
         }
-        // 5. Emit irreversible `V_{n+1}` state/effect op on `V_{n+1}` primary (gated by `version_fence` if configured!).
         if cfg.has_irreversible_v2 && !v2_op && p_new && (!cfg.has_version_fence || fenced) {
             next_ids[nn] = mv_pack_state(n_new, p_new, fenced, true, rbk);
-            next_steps[nn] = MV_STEP_EMIT_V2_OP;
-            nn += 1;
+            next_steps[nn] = MV_STEP_EMIT_V2_OP; nn += 1;
         }
 
         for k in 0..nn {
             res.transitions += 1;
             let nid = next_ids[k];
-            if !visited[nid] {
-                visited[nid] = true;
-                parent[nid] = cur;
+            let wi = nid >> 6;
+            let bit = (1 as! u64) << ((nid & 63) as! u64);
+            if (vis[wi] & bit) == 0 {
+                vis[wi] |= bit;
+                parent[nid] = cur as! i16;
                 pstep[nid] = next_steps[k];
-                queue[qt] = nid;
+                queue[qt] = nid as! u16;
                 qt += 1;
             }
         }
@@ -811,10 +765,13 @@ fn verify_mixed_version_bfs(cfg: MixedVerBfsConfig) -> MixedVerBfsResult {
     return res;
 }
 
+fn verify_mixed_version_bfs(cfg: MixedVerBfsConfig) -> MixedVerBfsResult {
+    return mv_bfs_core(cfg, 6);
+}
+
 // ============================================================================
 // Stage 50C (`CP-187b`): Certified `gfork_sm` — BFS Dense Matrix Populator,
-// `spec::ExactStateSet` Dedup, Arbitrary-N `V_n || V_{n+1}` Refinement, &
-// Neuro-Symbolic `Decision<T>` `{Accept, Abstain}` + Certified IMDP Liveness!
+// Arbitrary-N `V_n || V_{n+1}` Refinement, & Neuro-Symbolic `Decision<T>`!
 // ============================================================================
 
 // Populates a dense `n_phases * n_cmds` transition matrix (`-1` = illegal/dead) from observed
@@ -839,7 +796,7 @@ fn sm_populate_dense_matrix(n_phases: i64, n_cmds: i64, src_ph: const i64[:], cm
     return live_edges;
 }
 
-// Arbitrary-N `V_n || V_{n+1}` mixed-version refinement over `spec::ExactStateSet` (lifts legacy 128-state cap!).
+// Arbitrary-N `V_n || V_{n+1}` mixed-version refinement (`n <= 63`, delegates to unified 128 B bitmap `mv_bfs_core`!).
 struct MvRefineCert {
     safe:           bool   = true,
     states_visited: i64    = 0,
@@ -848,84 +805,17 @@ struct MvRefineCert {
     receipt_blake3: u8[32] = [0; 32],
 }
 
-pure fn mv_pack_u64(nn: i64, pn: bool, fnc: bool, v2: bool, rbk: bool) -> u64 {
-    return (nn as! u64) | ((if pn { 1 as u64 } else { 0 }) << 8) | ((if fnc { 1 as u64 } else { 0 }) << 9)
-         | ((if v2 { 1 as u64 } else { 0 }) << 10) | ((if rbk { 1 as u64 } else { 0 }) << 11);
-}
-
 fn verify_mixed_version_refinement(cfg: MixedVerBfsConfig) -> MvRefineCert {
-    var cert = MvRefineCert {};
-    let n = cfg.n_replicas;
-    if n < 3 || n > 63 {
-        cert.safe = false;
-        cert.violation_code = MV_VIOL_BREAKING_WIRE;
-        return cert;
+    let r = mv_bfs_core(cfg, 63);
+    var cert = MvRefineCert {
+        safe: r.safe, states_visited: r.states_visited,
+        transitions: r.transitions, violation_code: r.violation_code, ..
+    };
+    if cert.safe {
+        var rbuf: u8[>..] = [];
+        format(rbuf, "gfork.receipt.v1|mv_refine|n=", cfg.n_replicas, "|states=", cert.states_visited, "|trans=", cert.transitions);
+        blake3::hash_into(rbuf[..], cert.receipt_blake3);
     }
-    let quorum = (n / 2) + 1;
-    var visited = spec::ExactStateSet<u64> {};
-    spec::exact_init(visited, 256);
-    var q: u64[>..] = [];
-    var q_step: u8[>..] = [];
-    let s0 = mv_pack_u64(0, false, false, false, false);
-    let _, _ = spec::exact_insert(visited, s0, -1, 0, 0);
-    q.push(s0);
-    q_step.push(MV_STEP_INIT);
-
-    var qh: i64 = 0;
-    var nexts: u64[8] = [0; 8];
-    var steps: u8[8]  = [0; 8];
-    while qh < q.len {
-        let cur = q[qh];
-        let lst = q_step[qh];
-        qh += 1;
-        cert.states_visited += 1;
-        let nn  = (cur & 255) as i64;
-        let pn  = ((cur >> 8) & 1) != 0;
-        let fnc = ((cur >> 9) & 1) != 0;
-        let v2  = ((cur >> 10) & 1) != 0;
-        let rbk = ((cur >> 11) & 1) != 0;
-        let viol = mv_check_state_inv(cfg, nn, fnc, v2, lst);
-        if viol != MV_VIOL_NONE {
-            cert.safe = false;
-            cert.violation_code = viol;
-            return cert;
-        }
-        var k: i64 = 0;
-        if nn < n {
-            nexts[k] = mv_pack_u64(nn + 1, if nn + 1 == n { true } else { pn }, fnc, v2, rbk);
-            steps[k] = MV_STEP_UPGRADE_NODE; k += 1;
-        }
-        if nn > 0 && nn < n {
-            nexts[k] = mv_pack_u64(nn, !pn, fnc, v2, rbk);
-            steps[k] = MV_STEP_FAILOVER; k += 1;
-        }
-        if nn > 0 && !(fnc && cfg.fence_blocks_rollback) {
-            nexts[k] = mv_pack_u64(nn - 1, if nn - 1 == 0 { false } else { pn }, fnc, v2, true);
-            steps[k] = MV_STEP_ROLLBACK; k += 1;
-        }
-        if cfg.has_version_fence && !fnc && pn {
-            let need = if cfg.fence_require_all { n } else { quorum };
-            if nn >= need {
-                nexts[k] = mv_pack_u64(nn, pn, true, v2, rbk);
-                steps[k] = MV_STEP_FENCE_COMMIT; k += 1;
-            }
-        }
-        if cfg.has_irreversible_v2 && !v2 && pn && (!cfg.has_version_fence || fnc) {
-            nexts[k] = mv_pack_u64(nn, pn, fnc, true, rbk);
-            steps[k] = MV_STEP_EMIT_V2_OP; k += 1;
-        }
-        for j in 0..k {
-            cert.transitions += 1;
-            let _, is_new = spec::exact_insert(visited, nexts[j], qh - 1, steps[j], 0);
-            if is_new {
-                q.push(nexts[j]);
-                q_step.push(steps[j]);
-            }
-        }
-    }
-    var rbuf: u8[>..] = [];
-    format(rbuf, "gfork.receipt.v1|mv_refine|n=", n, "|states=", cert.states_visited, "|trans=", cert.transitions);
-    blake3::hash_into(rbuf[..], cert.receipt_blake3);
     return cert;
 }
 
