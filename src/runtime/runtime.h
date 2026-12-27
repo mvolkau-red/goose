@@ -2104,7 +2104,11 @@ typedef struct {
 #endif
 } gs_stack;
 
+#if (defined(GS_HOSTED_LIB) || GS_GROW_CHECK) && !defined(GS_SEPARATE_RUNTIME)
+extern GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#else
 GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#endif
 #if GS_GROW_CHECK
 #define GS_RESERVE(stk, top, n) \
     do { \

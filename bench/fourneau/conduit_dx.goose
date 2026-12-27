@@ -140,7 +140,28 @@ var G_REVOKED:   gfork_records::StrIdx        = gfork_records::StrIdx { .. };
 var G_REV_ARENA: gfork_records::VarArena      = gfork_records::VarArena { .. };
 var G_NEXT_ART:  i64                          = 1;
 var G_NEXT_CMT:  i64                          = 1;
-var G_LSN:       u64                          = 0;
+var G_CMT_HEAD:       i64 = 0;
+var G_CMT_COMPACT_AT: i64 = 4194304;
+var G_LSN:            u64 = 0;
+const DX_MAX_CMTS:    i64 = 4096;
+
+fn dx_compact_cmts() {
+    let live = G_CMTS.hot.len - G_CMT_HEAD;
+    if live <= DX_MAX_CMTS && G_CMTS.cold_arena.buf.len <= G_CMT_COMPACT_AT { return; }
+    if live > 1 {
+        let drop_to = min(G_CMTS.cold.len - 1, G_CMT_HEAD + max(1, live / 2));
+        while G_CMT_HEAD < drop_to {
+            let _ = ConduitComment_delete(G_CMTS, G_CMTS.hot[G_CMT_HEAD].id);
+            G_CMTS.cold[G_CMT_HEAD].body_h = gfork_records::arena_null();
+            G_CMT_HEAD += 1;
+        }
+    }
+    var hs: gfork_records::StrHandle[>..] = [];
+    for i in G_CMT_HEAD..G_CMTS.cold.len { hs.push(G_CMTS.cold[i].body_h); }
+    let _ = gfork_records::arena_compact_handles(G_CMTS.cold_arena, hs[..]);
+    for i in G_CMT_HEAD..G_CMTS.cold.len { G_CMTS.cold[i].body_h = hs[i - G_CMT_HEAD]; }
+    G_CMT_COMPACT_AT = max(4194304, G_CMTS.cold_arena.buf.len * 2);
+}
 
 fn seed_store() {
     if G_INIT { return; }
@@ -358,13 +379,12 @@ fn write_article_json(ar: i64, viewer_row: i64, with_body: bool, out: u8[>..]&) 
     G_LSN += 1;
     let body = if r.body().len > 0 { r.body() } else { "Nice article!" };
     let _ = ConduitComment_insert(G_CMTS, cid, G_ARTS.hot[ar].id, G_USERS.hot[ur].id, body, "2026-01-01T00:00:00.000Z");
+    dx_compact_cmts();
     r.set_gfork_lsn(G_LSN);
     r.json(200) { out =>
         format(out, "{\"comment\":{\"id\":", cid, ",\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"body\":");
-        json::format_string(out, body);
-        out.append(",\"author\":");
-        write_author_json(G_USERS.hot[ur].id, out);
-        out.append("}}");
+        json::format_string(out, body); out.append(",\"author\":");
+        write_author_json(G_USERS.hot[ur].id, out); out.append("}}");
     };
 }
 
@@ -373,16 +393,12 @@ fn write_article_json(ar: i64, viewer_row: i64, with_body: bool, out: u8[>..]&) 
     r.html(200) { w =>
         w.append("<!doctype html><html><head><meta charset=\"utf-8\"><title>Goose Fourneau Conduit DX</title></head><body><section id=\"articles\"><h1>Goose Fourneau Conduit DX</h1><ul>");
         let total = G_ART_ORD.asc.len;
-        let n = min(20, total);
-        for i in 0..n {
+        for i in 0..min(20, total) {
             let ri = G_ART_ORD.asc[total - 1 - i].row_idx;
             format(w, "<li data-id=\"", G_ARTS.hot[ri].id, "\"><a href=\"/articles/");
-            html::escape(w, ConduitArticle_view_slug(G_ARTS, ri));
-            w.append("\">");
-            html::escape(w, ConduitArticle_view_title(G_ARTS, ri));
-            w.append("</a><p>");
-            html::escape(w, ConduitArticle_view_body(G_ARTS, ri));
-            w.append("</p></li>");
+            html::escape(w, ConduitArticle_view_slug(G_ARTS, ri)); w.append("\">");
+            html::escape(w, ConduitArticle_view_title(G_ARTS, ri)); w.append("</a><p>");
+            html::escape(w, ConduitArticle_view_body(G_ARTS, ri)); w.append("</p></li>");
         }
         w.append("</ul></section></body></html>");
     };
@@ -393,24 +409,19 @@ fn write_article_json(ar: i64, viewer_row: i64, with_body: bool, out: u8[>..]&) 
     if r.query() == "revoke=1" {
         let tok = r.auth_token();
         if tok.len == 0 || gfork_records::str_idx_get(G_REVOKED, G_REV_ARENA, tok) >= 0 {
-            r.json(400) { out => format(out, "{\"revoked\":false,\"lsn\":", G_LSN, "}"); };
-            return;
+            r.json(400) { out => format(out, "{\"revoked\":false,\"lsn\":", G_LSN, "}"); }; return;
         }
         let h = gfork_records::arena_put(G_REV_ARENA, tok);
         gfork_records::str_idx_put(G_REVOKED, G_REV_ARENA, h, 1);
-        G_LSN += 1;
-        r.set_gfork_lsn(G_LSN);
-        r.json(200) { out => format(out, "{\"revoked\":true,\"lsn\":", G_LSN, "}"); };
-        return;
+        G_LSN += 1; r.set_gfork_lsn(G_LSN);
+        r.json(200) { out => format(out, "{\"revoked\":true,\"lsn\":", G_LSN, "}"); }; return;
     }
     let _ = r.hash_password("s3cr3t!", "salt42", 4);
     let tok = r.jwt_sign("{\"sub\":\"bench@fourneau.dev\"}", JWT_SECRET);
-    G_LSN += 1;
-    r.set_gfork_lsn(G_LSN);
+    G_LSN += 1; r.set_gfork_lsn(G_LSN);
     r.json(201) { out =>
         out.append("{\"user\":{\"email\":\"bench@fourneau.dev\",\"token\":");
-        json::format_string(out, tok);
-        out.append("}}");
+        json::format_string(out, tok); out.append("}}");
     };
 }
 
@@ -430,48 +441,49 @@ fn run_selftest() -> i64 {
         has_infl_law: true, has_non_monotone_guard: false, topology: "service", ..
     });
     assert(calm_plan.prune_vsr_consensus && calm_plan.prune_idem);
-    var kv = gfork_kv::GforkKV {};
-    var core = gfork_core::GforkCore {};
-    var dev = storage_sim::SimBlockDev {};
-    var sim_s = sim::Sim {};
+    var kv = gfork_kv::GforkKV {}; var core = gfork_core::GforkCore {};
+    var dev = storage_sim::SimBlockDev {}; var sim_s = sim::Sim {};
     assert(gfork_kv::kv_open_sim(kv, core, dev, sim_s, gfork_kv::KvConfig { n_shards: 2, wal_zone_bytes: 65536, .. }));
     var part = gfork_stream::StreamPartition {};
     assert(gfork_stream::partition_init(part, "crdt", 3));
-    let off0 = part.next_offset;
-    let no_fx: i64 = 0;
+    let off0 = part.next_offset; let no_fx: i64 = 0;
     let lsn_c, _, app_c, local_c, ok_c = flow::commit_step_calm(kv, core, dev, sim_s, part, "sess/1", "k1", sess, true, false, no_fx, calm_plan, "service");
     assert(ok_c && app_c && local_c && lsn_c > 0 && part.next_offset == off0 + 1);
-    var out: u8[>..] = [];
-    write_article_json(0, 0, false, out);
+    var out: u8[>..] = []; write_article_json(0, 0, false, out);
     assert(find_bytes(out[..], "\"slug\":\"article-1\"") >= 0);
-    var cat: u8[>..] = [];
-    render_catalog(cat);
-    assert(cat.len == 8700);
-    assert(goose_web_route_count() >= 13 && AuthSession_verb_id("register") == 0);
+    // Verify `<Rec>_apply_wal` CQRS replica replay + unchanged-string `<Rec>_update` zero-churn!
+    var enc_a: u8[>..] = []; assert(ConduitArticle_encode_wal(G_ARTS, 0, enc_a));
+    var pk_k: u8[8] = [0; 8]; binary::put_u64le(pk_k[..], 0, 1);
+    var rep_a = ConduitArticleTable { .. };
+    assert(ConduitArticle_apply_wal(rep_a, 1, pk_k[..], enc_a[..]) && ConduitArticle_by_pk(rep_a, 1) == 0);
+    let cold_before = rep_a.cold_arena.buf.len;
+    assert(ConduitArticle_update(rep_a, 1, "article-1", 2, "Goose Fourneau #1", "Zero-alloc Conduit article #1",
+                                 "Zero-alloc HTML & GforkRecords body #1", "2026-01-01T00:00:00.000Z",
+                                 "2026-01-01T00:00:00.000Z", "fourneau,goose") == 0);
+    assert(rep_a.cold_arena.buf.len == cold_before && rep_a.hot[0].author_id == 2);
+    assert(ConduitArticle_apply_wal(rep_a, 2, pk_k[..], "") && ConduitArticle_by_pk(rep_a, 1) < 0);
+    // Verify `dx_compact_cmts` actually evicts & bounds Cold arena on 4 KiB comment burst!
+    var b4k: u8[>..] = []; for _ in 0..4096 { b4k.push('c'); }
+    for _ in 0..1200 {
+        let cid = G_NEXT_CMT; G_NEXT_CMT += 1;
+        let _ = ConduitComment_insert(G_CMTS, cid, 1, 1, b4k[..], "2026-01-01T00:00:00.000Z");
+        dx_compact_cmts();
+    }
+    assert(G_CMTS.cold_arena.buf.len <= 4194304 && G_CMT_HEAD > 0);
+    var cat: u8[>..] = []; render_catalog(cat);
+    assert(cat.len == 8700 && goose_web_route_count() >= 13 && AuthSession_verb_id("register") == 0);
     print("conduit_dx selftest: PASS (articles=", ArticleCountView_get(G_ART_CNT), " routes=", goose_web_route_count(), " cat_bytes=", cat.len, " calm_local=true)");
     return 0;
 }
 
 fn main() {
-    let av = args();
-    var selftest = false;
-    var port: i64 = 8080;
-    var i: i64 = 1;
+    let av = args(); var selftest = false; var port: i64 = 8080; var i: i64 = 1;
     while i < av.len {
-        if av[i] == "--selftest" {
-            selftest = true;
-        } else if av[i] == "--port" && i + 1 < av.len {
-            let p, ok = parse_int(av[i + 1]);
-            if ok && p > 0 { port = p; }
-            i += 1;
-        }
+        if av[i] == "--selftest" { selftest = true; }
+        else if av[i] == "--port" && i + 1 < av.len { let p, ok = parse_int(av[i + 1]); if ok && p > 0 { port = p; } i += 1; }
         i += 1;
     }
-    if selftest {
-        let rc = run_selftest();
-        if rc != 0 { exit(rc); }
-        return;
-    }
+    if selftest { if run_selftest() != 0 { exit(1); } return; }
     seed_store();
     web_rt::serve_worker_loop(0, -1, "127.0.0.1", port, -1, "", false, true, false, 0, web_rt::DB_GFORK) { c => __web_dispatch(c); };
 }

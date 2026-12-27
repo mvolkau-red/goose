@@ -2215,7 +2215,11 @@ R"GSRT(typedef struct {
 } gs_stack;
 
 )GSRT"
-R"GSRT(GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+R"GSRT(#if (defined(GS_HOSTED_LIB) || GS_GROW_CHECK) && !defined(GS_SEPARATE_RUNTIME)
+extern GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#else
+GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#endif
 #if GS_GROW_CHECK
 #define GS_RESERVE(stk, top, n) \
     do { \
@@ -4087,7 +4091,11 @@ R"GSRT(/* The smallest a region gets before a refusal is fatal. */
 R"GSRT(#if GS_GROW_CHECK
 /* Open-end in-place tail growth on WebAssembly (`memory.grow` with 0 copying/relocation);
    middle partitions and native torture builds fail closed via `gs_stack_overflow`. */
+#if (defined(GS_HOSTED_LIB) || GS_GROW_CHECK) && !defined(GS_SEPARATE_RUNTIME)
+extern GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
+#else
 GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
+#endif
 #if defined(__wasm__) || defined(__wasi__)
     size_t cur_pages = (size_t)__builtin_wasm_memory_size(0);
     uint64_t mem_end = (uint64_t)cur_pages * 65536ull;
@@ -4174,7 +4182,11 @@ GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint6
 }
 #else
 /* Exported for jit_symbols.inc scanner and mixed-TU `-DGS_GROW_CHECK=1` builds. */
+#if (defined(GS_HOSTED_LIB) || GS_GROW_CHECK) && !defined(GS_SEPARATE_RUNTIME)
+extern GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
+#else
 GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need) {
+#endif
     (void)stk;
     (void)need;
     gs_stack_overflow(top);
@@ -4311,11 +4323,18 @@ GS_API uint8_t *gs_cols_place(uint8_t *at, int64_t n, const int64_t *sz, int wri
     uint8_t *e = NULL;
     for (long i = 0; i < gs_nregions; i++) {
         gs_region *r = &gs_regions[i];
-        if (at >= r->base && at <= r->base + r->usable) {
+        /* Strict `<` so adjacent GS_STACK_GAP==0 regions (e.g. GS_HOSTED_LIB/WASM region 64 with pad==0)
+           match their own start `r_next->base` rather than `r_prev->base + r_prev->usable`! */
+        if (at >= r->base && at < r->base + r->usable) {
             reg = r;
             e = r->base + r->usable;
             if (write) { r->colsat = at; r->colsn = n; r->colssz = sz; }
             break;
+        }
+    }
+    if (!e) {
+        for (long i = 0; i < gs_nregions; i++) {
+            if (at == gs_regions[i].base + gs_regions[i].usable) gs_stack_overflow(at);
         }
     }
     if (!e || n < 1 || n > GS_MAX_COLS) gs_panic("column array on a stack outside any region");

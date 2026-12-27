@@ -67,9 +67,97 @@ fn arena_compact_handles(a: VarArena&, handles: StrHandle[:]) -> i64 {
         nb.append(a.buf[s..e]);
         handles[i].off = new_off;
     }
-    a.buf.clear();
-    a.buf.append(nb[..]);
+    a.buf = copy(nb);
     return max(0, old_len - a.buf.len);
+}
+
+// Cursor for applying frozen `"GWAL"` `SharedPage<u8>` batches produced by `gfork_core::flush_wal_subscribers`.
+// todo: @clean unify GWAL SharedPage parser with stdlib/web_rt.goose into stdlib/gfork_core.goose in 53B.
+struct GwalCursor {
+    base_lsn:    u64 = 0,
+    pos:         i64 = 0,
+    crc:         u32 = 0,
+    applied_lsn: u64 = 0,
+}
+
+// Single-CRC Pass-1 validated `"GWAL"` batch consumer firing `F(op, table_id, lsn, key, val) -> bool`.
+// Validates full CRC32C chain, strict monotonic LSNs, and idempotent overlap/duplicate retries BEFORE mutating!
+fn wal_apply_gwal_bytes<F>(pg: const u8[:], cur: GwalCursor&) -> bool, i64 {
+    if pg.len < gfork_core::SHARED_WAL_HDR_BYTES { return false, 0; }
+    if binary::u32le(pg, 0) != gfork_core::SHARED_WAL_MAGIC { return false, 0; }
+    let base_lsn = binary::u64le(pg, 4);
+    let start_u  = binary::u64le(pg, 12);
+    let pay_u    = binary::u64le(pg, 20);
+    if start_u > 0x7FFFFFFFFFFFFFFF || pay_u == 0 ||
+       pay_u > ((pg.len - gfork_core::SHARED_WAL_HDR_BYTES) as! u64) {
+        return false, 0;
+    }
+    let start_pos = start_u as! i64;
+    let pay_len   = pay_u as! i64;
+    var chk_base = cur.base_lsn;
+    var chk_pos  = cur.pos;
+    var chk_crc  = cur.crc;
+    if base_lsn < chk_base { return true, 0; }
+    if base_lsn != chk_base {
+        if cur.applied_lsn < base_lsn { return false, 0; }
+        chk_base = base_lsn;
+        chk_pos  = 0;
+        chk_crc  = 0;
+    }
+    var skip: i64 = 0;
+    if start_pos != chk_pos {
+        if base_lsn == chk_base && start_pos >= 0 && start_pos < chk_pos {
+            let s_off = chk_pos - start_pos;
+            if pay_len <= s_off { return true, 0; }
+            skip = s_off;
+        } else {
+            return false, 0;
+        }
+    }
+    let chunk = pg[gfork_core::SHARED_WAL_HDR_BYTES..gfork_core::SHARED_WAL_HDR_BYTES + pay_len];
+
+    // Pass 1: verify complete CRC32C chain & monotonic LSNs before mutating any replica state.
+    var v_off = skip;
+    var v_crc = chk_crc;
+    var v_lsn = cur.applied_lsn;
+    var prev_lsn: u64 = 0;
+    var has_prev = false;
+    while v_off < pay_len {
+        let fr = gfork_core::decode_wal_frame(chunk[v_off..], v_crc);
+        if !fr.ok || fr.total_len <= 0 || fr.total_len > pay_len - v_off { return false, 0; }
+        if has_prev && (prev_lsn == gfork_core::U64_MAX || fr.lsn != prev_lsn + 1) { return false, 0; }
+        if fr.lsn > v_lsn {
+            if v_lsn == gfork_core::U64_MAX || fr.lsn != v_lsn + 1 { return false, 0; }
+            v_lsn = fr.lsn;
+        }
+        prev_lsn = fr.lsn;
+        has_prev = true;
+        v_crc = fr.frame_crc;
+        v_off += fr.total_len;
+    }
+
+    // Pass 2: zero-CRC apply + callback `F`!
+    cur.base_lsn = chk_base;
+    cur.pos      = chk_pos;
+    cur.crc      = chk_crc;
+    var applied: i64 = 0;
+    var a_off = skip;
+    while a_off < pay_len {
+        let fr = gfork_core::decode_wal_frame_hdr(chunk[a_off..]);
+        if !fr.ok || fr.total_len <= 0 || fr.total_len > pay_len - a_off { return false, applied; }
+        if fr.lsn > cur.applied_lsn {
+            let ko = a_off + gfork_core::WAL_REC_HDR;
+            let ke = ko + fr.key_len;
+            let ve = a_off + fr.total_len;
+            if !F(fr.op, fr.table_id, fr.lsn, chunk[ko..ke], chunk[ke..ve]) { return false, applied; }
+            cur.applied_lsn = fr.lsn;
+            applied += 1;
+        }
+        cur.crc = fr.frame_crc;
+        cur.pos += fr.total_len;
+        a_off += fr.total_len;
+    }
+    return true, applied;
 }
 
 // ============================================================================
@@ -1908,6 +1996,7 @@ fn emit_records() {
         out.append("    return true;\n}\n");
 
         // 4C. `<S>_update(t, fields...) -> i32`: in-place row update preserving `row: i32` + `#unique`/`#index` invariants!
+        // Guards unchanged string fields so scalar-only updates skip redundant `#unique`, `#index`, & hot/cold arena rewrites!
         format(out, "fn ", sname, "_update(t: ", sname, "Table&");
         for fd in fds {
             if decl_str(pool, fd.owner) != owner { continue; }
@@ -1929,22 +2018,34 @@ fn emit_records() {
             if decl_str(pool, fd.owner) != owner { continue; }
             let fnm = decl_str(pool, fd.name);
             let fty = decl_str(pool, fd.ty);
-            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
-                format(out, "    let cu_", fnm, " = gfork_records::str_idx_get(t.uniq_", fnm, ", t.hot_arena, ", fnm, ");\n");
-                format(out, "    if cu_", fnm, " >= 0 && cu_", fnm, " != row { return gfork_records::IDX_EMPTY; }\n");
+            if ct_is_str_ty(fty) {
+                let is_sec = ct_has_field_note(pool, sec_notes[..], owner, fnm);
+                let is_cold = ct_has_field_note(pool, cold_notes[..], owner, fnm);
+                let ar = if is_sec { "secret_arena" } else if is_cold { "cold_arena" } else { "hot_arena" };
+                let slab = if is_cold { "cold" } else { "hot" };
+                if !is_sec {
+                    format(out, "    let old_h_", fnm, " = t.", slab, "[ri].", fnm, "_h;\n");
+                    format(out, "    let same_", fnm, " = gfork_records::arena_view(t.", ar, ", old_h_", fnm, ") == ", fnm, ";\n");
+                    if ct_has_field_note(pool, uniq_notes[..], owner, fnm) {
+                        format(out, "    if !same_", fnm, " {\n");
+                        format(out, "        let cu_", fnm, " = gfork_records::str_idx_get(t.uniq_", fnm, ", t.hot_arena, ", fnm, ");\n");
+                        format(out, "        if cu_", fnm, " >= 0 && cu_", fnm, " != row { return gfork_records::IDX_EMPTY; }\n");
+                        out.append("    }\n");
+                    }
+                }
             }
         }
         for fd in fds {
             if decl_str(pool, fd.owner) != owner { continue; }
             let fnm = decl_str(pool, fd.name);
             let fty = decl_str(pool, fd.ty);
-            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
-                format(out, "    let _ = gfork_records::str_idx_del(t.uniq_", fnm,
-                       ", t.hot_arena, gfork_records::arena_view(t.hot_arena, t.hot[ri].", fnm, "_h));\n");
+            if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) && !ct_has_field_note(pool, sec_notes[..], owner, fnm) {
+                format(out, "    if !same_", fnm, " { let _ = gfork_records::str_idx_del(t.uniq_", fnm,
+                       ", t.hot_arena, gfork_records::arena_view(t.hot_arena, old_h_", fnm, ")); }\n");
             }
         }
         if ord_name.len > 0 {
-            out.append("    gfork_records::order_del(t.ord_desc, row);\n");
+            format(out, "    if !same_", ord_name, " { gfork_records::order_del(t.ord_desc, row); }\n");
         }
         for fd in fds {
             if decl_str(pool, fd.owner) != owner { continue; }
@@ -1953,7 +2054,12 @@ fn emit_records() {
             if ct_is_str_ty(fty) {
                 let is_sec = ct_has_field_note(pool, sec_notes[..], owner, fnm);
                 let ar = if is_sec { "secret_arena" } else if ct_has_field_note(pool, cold_notes[..], owner, fnm) { "cold_arena" } else { "hot_arena" };
-                format(out, "    let h_", fnm, " = gfork_records::arena_put(t.", ar, ", ", fnm, ");\n");
+                if is_sec {
+                    format(out, "    let h_", fnm, " = gfork_records::arena_put(t.secret_arena, ", fnm, ");\n");
+                } else {
+                    format(out, "    let h_", fnm, " = if same_", fnm, " { old_h_", fnm,
+                           " } else { gfork_records::arena_put(t.", ar, ", ", fnm, ") };\n");
+                }
             } else if ct_is_enum_ty(pool, enums[..], owner, fty) {
                 format(out, "    gfork_records::adt_set_row(t.adt_", fnm, ", t.cold_arena, ri, ", fnm, "_tag, ", fnm, "_pay);\n");
             }
@@ -1995,11 +2101,11 @@ fn emit_records() {
             let fnm = decl_str(pool, fd.name);
             let fty = decl_str(pool, fd.ty);
             if ct_has_field_note(pool, uniq_notes[..], owner, fnm) && ct_is_str_ty(fty) {
-                format(out, "    gfork_records::str_idx_put(t.uniq_", fnm, ", t.hot_arena, h_", fnm, ", row);\n");
+                format(out, "    if !same_", fnm, " { gfork_records::str_idx_put(t.uniq_", fnm, ", t.hot_arena, h_", fnm, ", row); }\n");
             }
         }
         if ord_name.len > 0 {
-            format(out, "    gfork_records::order_insert(t.ord_desc, t.hot_arena, h_", ord_name, ", ", pk_name, ", row);\n");
+            format(out, "    if !same_", ord_name, " { gfork_records::order_insert(t.ord_desc, t.hot_arena, h_", ord_name, ", ", pk_name, ", row); }\n");
         }
         out.append("    return row;\n}\n");
 
@@ -2092,6 +2198,30 @@ fn emit_records() {
                 }
             }
             out.append(");\n    return ir, ir >= 0;\n}\n");
+
+            // 4E. `53B-FOURNEAU-GFORK-CABI`: `<S>_apply_wal(t, op, key, val) -> bool` for lock-free `soa` CQRS replicas!
+            // Applies `gfork_core::OP_PUT` (1) and `gfork_core::OP_DEL` (2) frames directly from `"GWAL"` `SharedPage<u8>`.
+            format(out, "fn ", sname, "_apply_wal(t: ", sname, "Table&, op: u8, key: const u8[:], val: const u8[:]) -> bool {\n");
+            out.append("    if op == 1 {\n");
+            out.append("        if key.len == 8 {\n");
+            out.append("            var kp: i64 = 0;\n");
+            out.append("            let pk, ok_k = gfork_records::wal_dec_i64(key, kp);\n");
+            out.append("            if !ok_k { return false; }\n");
+            format(out, "            let _, ok_p = ", sname, "_decode_wal_apply(t, val, true, pk);\n");
+            out.append("            return ok_p;\n");
+            out.append("        }\n");
+            format(out, "        let _, ok_p2 = ", sname, "_decode_wal_apply(t, val, false, 0);\n");
+            out.append("        return ok_p2;\n");
+            out.append("    }\n");
+            out.append("    if op == 2 {\n");
+            out.append("        if key.len != 8 { return false; }\n");
+            out.append("        var kp: i64 = 0;\n");
+            out.append("        let pk, ok_k = gfork_records::wal_dec_i64(key, kp);\n");
+            out.append("        if !ok_k { return false; }\n");
+            format(out, "        let _ = ", sname, "_delete(t, pk);\n");
+            out.append("        return true;\n");
+            out.append("    }\n");
+            out.append("    return false;\n}\n");
         }
 
         // 5. 95/5 zero-config helpers: scoped `<S>_open<F>()` + struct-value `<S>_put(t, r)` (when no payload enum fields).
