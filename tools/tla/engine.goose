@@ -29,6 +29,9 @@ var nxt_ver: i64 = 0;
 // A generated program checks the invariants on a copy of the new state (chk), so that nothing
 // is swapped; chk_ver is its version.
 var inv_direct = false;
+// Zero-copy interpreter invariant evaluation: when true (no primes in state predicates),
+// failing_invariant() sets initmode=true so interp reads nxt[v] directly (0 cur<->sav<->nxt copies).
+var inv_nxt_direct = false;
 // the generated code assigns every slot before it calls emit (it checks that when it is generated)
 var trust_assigned = false;
 var chk: i64[>..<] = [];
@@ -100,6 +103,15 @@ fn reset_search_state() {
     wseen.clear();
     wseen_n = 0;
     wseen_all = true;
+    w_ex_tab.clear();
+    w_ex_n = 0;
+    w_ex_sts.clear();
+    w_ex_count = 0;
+    cpu_bm_active = false;
+    cpu_bm.clear();
+    cpu_bm_cap = 0;
+    cpu_bm_use_radix = false;
+    cpu_bm_strides.clear();
     wout.clear();
     ubuf.clear();
     staged.clear();
@@ -282,6 +294,108 @@ fn pack_push_unchecked(s: i64[:]) {
     pack_state_to(s, sts);
 }
 
+// 53B-TLA-CPU1: <=26-bit (<=8 MiB L3-resident) 1-bit exact CPU seen bitmap + shared mixed-radix planner.
+const CPU_BM_MAX_BITS: i64 = 26;
+const CPU_BM_MAX_CAP:  i64 = 67108864; // 1 << 26
+var cpu_bm_active:    bool       = false;
+var cpu_bm:           u64[>..]   = [];
+var cpu_bm_cap:       i64        = 0;
+var cpu_bm_use_radix: bool       = false;
+var slot_radices:     i64[>..]   = [];
+var cpu_bm_strides:   i64[>..]   = [];
+
+// Overflow-safe mixed-radix capacity & stride planner (shared by CPU 1-bit bitmap and GPU Tier-A).
+// Returns total product `<= max_cap` on success, or `0` if any radix <= 0 or product overflows `max_cap`.
+fn mixed_radix_plan(radices: const i64[:], max_cap: i64, strides_out: i64[>..]&) -> i64 {
+    strides_out.clear();
+    if radices.len == 0 || max_cap <= 0 { return 0; }
+    var prod: i64 = 1;
+    for r in radices {
+        if r <= 0 || prod > max_cap / r { strides_out.clear(); return 0; }
+        strides_out.push(prod);
+        prod *= r;
+    }
+    return prod;
+}
+
+fn cpu_bm_try_init() {
+    cpu_bm_active = false;
+    cpu_bm.clear();
+    cpu_bm_cap = 0;
+    cpu_bm_use_radix = false;
+    cpu_bm_strides.clear();
+    if nv <= 0 || hook_has_view_or_sym() { return; }
+    if slot_radices.len == nv {
+        let cap = mixed_radix_plan(slot_radices[..], CPU_BM_MAX_CAP, cpu_bm_strides);
+        if cap > 0 {
+            cpu_bm_cap = cap;
+            cpu_bm_use_radix = true;
+            cpu_bm.resize((cap + 63) >> 6, 0);
+            cpu_bm_active = true;
+            return;
+        }
+    }
+    if pack_total_bits > 0 && pack_total_bits <= CPU_BM_MAX_BITS {
+        let cap = (1 as! i64) << (pack_total_bits as! u64);
+        cpu_bm_cap = cap;
+        cpu_bm_use_radix = false;
+        cpu_bm.resize((cap + 63) >> 6, 0);
+        cpu_bm_active = true;
+    }
+}
+
+fn cpu_bm_fits_state(s: i64[:]) -> bool {
+    if cpu_bm_use_radix {
+        for v in 0..nv {
+            if s[v] < 0 || s[v] >= slot_radices[v] { return false; }
+        }
+        return true;
+    }
+    return pack_fits(s);
+}
+
+fn cpu_bm_key(s: i64[:]) -> u64 {
+    if cpu_bm_use_radix {
+        var key: i64 = 0;
+        for v in 0..nv { key += s[v] * cpu_bm_strides[v]; }
+        return key as! u64;
+    }
+    var key: u64 = 0;
+    var sh: u64 = 0;
+    for v in 0..nv {
+        key |= (s[v] as! u64) << sh;
+        sh += pk_w[v];
+    }
+    return key;
+}
+
+fn cpu_bm_disable_and_backfill() {
+    if !cpu_bm_active { return; }
+    cpu_bm_active = false;
+    cpu_bm.clear();
+    cpu_bm_cap = 0;
+    cpu_bm_use_radix = false;
+    cpu_bm_strides.clear();
+    if nstates == 0 { return; }
+    var old_u: u32[>..] = [];
+    unpack_rows(sts[0..nstates * row_words], nstates, old_u);
+    var row: i64[>..] = [];
+    for v in 0..nv { row.push(0); }
+    for i in 0..nstates {
+        for v in 0..nv { row[v] = old_u[i * nv + v]; }
+        // `cpu_bm_active` is only enabled when `!hook_has_view_or_sym()`, so `state_fp(row) == state_hash(row) | 1`.
+        let fp = state_hash(row) | 1;
+        if use_exact {
+            let _ = exact_probe_or_add(stab, stab_n, fp, row, i);
+        } else if wseen_all {
+            let _ = fps_add(wseen, wseen_n, fp);
+        } else {
+            let _ = fps_add(wseen, wseen_n, fp);
+            let _ = fps_add(stab, stab_n, fp);
+        }
+    }
+}
+
 // Dynamically widens overflowing slot bit widths in-place (repacking existing states)
 // instead of aborting on shape escape.
 fn pack_widen_for(s: i64[:]) {
@@ -302,10 +416,22 @@ fn pack_widen_for(s: i64[:]) {
     sts.clear();
     var row: i64[>..] = [];
     for v in 0..nv { row.push(0); }
+    let rebuild_bm = cpu_bm_active && !cpu_bm_use_radix && pack_total_bits > 0 && pack_total_bits <= CPU_BM_MAX_BITS;
+    let drop_bm = cpu_bm_active && !cpu_bm_use_radix && !rebuild_bm;
+    if rebuild_bm {
+        cpu_bm_cap = (1 as! i64) << (pack_total_bits as! u64);
+        cpu_bm.clear();
+        cpu_bm.resize((cpu_bm_cap + 63) >> 6, 0);
+    }
     for i in 0..nstates {
         for v in 0..nv { row[v] = old_u[i * nv + v]; }
         pack_push_unchecked(row);
+        if rebuild_bm {
+            let k = cpu_bm_key(row);
+            cpu_bm[(k >> 6) as! i64] |= (1 as! u64) << (k & 63);
+        }
     }
+    if drop_bm { cpu_bm_disable_and_backfill(); }
 }
 
 // Appends the state s (nv slots, none negative) to sts.
@@ -342,6 +468,11 @@ var wout: u32[>..] = [];         // per new successor: parent, then nv ids
 var wseen: u64[>..<] = [];       // fingerprints this expander has seen this level
 var wseen_n: i64 = 0;
 var wseen_all = true;            // wseen holds every state generated so far (no level ran on workers)
+// 53B-TLA-CPU1: Per-worker local exact seen-set (eliminates single-thread drain() funnel under --exact --workers N).
+var w_ex_tab: u64[>..<] = [];
+var w_ex_n: i64 = 0;
+var w_ex_sts: u32[>..] = [];
+var w_ex_count: i64 = 0;
 var vio_kind: i64 = 0;           // 0 none, 1 invariant, 2 action property, 3 deadlock
 var vio_parent: i64 = 0;
 var vio_ord: i64 = 0;
@@ -365,7 +496,7 @@ fn state_hash(s: i64[:]) -> u64 {
 // permutation of the group. Shared by the interpreter and the generated checkers (tier 1, whose
 // state slots are value ids).
 var sym_perms: i64[>..] = [];
-var sym_ordinal_mode: bool = false; // M12: statically verified MonotonicTransposition / OrdinalRankCompress mode
+var sym_ord_mode: i64 = 0; // M12: 0=off, 1=monotonic (-min gap-preserving, tlaplus#854), 2=ordinal (rank compression)
 var ord_ints_scratch: i64[>..] = [];
 
 // perm_val_hash of a set or function value v under permutation pi is at sym_memo[v * (perms + 1) + pi + 1]
@@ -446,7 +577,13 @@ recursive fn ordinal_collect_ints(v: i64, out: i64[>..]&) {
 recursive fn ordinal_val_hash(v: i64, pi: i64, ints: const i64[:]) -> u64 {
     let k = vk(v);
     if k == V_INT {
+        if ints.len == 0 { return struct_hash(v); }
         let iv = vint(v);
+        if sym_ord_mode == 1 {
+            // Gap-preserving `-min` monotonic transposition (tlaplus#854, Hillel #8).
+            let delta = (iv as! u64) - (ints[0] as! u64);
+            return hash_mix(((V_INT as! u64) + 101) ^ hash_mix(delta + 0x9e3779b97f4a7c15)) | 1;
+        }
         var lo: i64 = 0;
         var hi: i64 = ints.len - 1;
         while lo <= hi {
@@ -480,13 +617,20 @@ recursive fn ordinal_val_hash(v: i64, pi: i64, ints: const i64[:]) -> u64 {
     return h | 1;
 }
 
-// The fingerprint of state st under SYMMETRY / M12 ordinal rank compression, or 0 without one.
+// The fingerprint of state st under SYMMETRY / M12 monotonic (-min) or ordinal rank compression, or 0 without one.
 fn sym_fp(st: i64[:]) -> u64 {
-    if !sym_ordinal_mode && sym_perms.len == 0 { return 0; }
-    if sym_ordinal_mode {
+    if sym_ord_mode == 0 && sym_perms.len == 0 { return 0; }
+    if sym_ord_mode != 0 {
         ord_ints_scratch.clear();
         for v in 0..st.len { ordinal_collect_ints(st[v], ord_ints_scratch); }
-        if ord_ints_scratch.len > 1 {
+        if sym_ord_mode == 1 {
+            if ord_ints_scratch.len > 1 {
+                var mn = ord_ints_scratch[0];
+                for i in 1..ord_ints_scratch.len { if ord_ints_scratch[i] < mn { mn = ord_ints_scratch[i]; } }
+                ord_ints_scratch[0] = mn;
+                ord_ints_scratch.resize(1);
+            }
+        } else if ord_ints_scratch.len > 1 {
             sort(ord_ints_scratch[..]) { a, b => a < b };
             var w: i64 = 1;
             for i in 1..ord_ints_scratch.len { if ord_ints_scratch[i] != ord_ints_scratch[w - 1] { ord_ints_scratch[w] = ord_ints_scratch[i]; w += 1; } }
@@ -802,6 +946,40 @@ fn exact_amac_probe_batch(t: const u64[:], n_b: i64, fps: const u64[:], packed: 
     }
 }
 
+// 53B-TLA-CPU1: Per-worker local exact deduplication (0-collision packed comparison on w_ex_sts).
+// Returns true if state `s` was already seen by this worker at the current `pack_ver`; otherwise adds it and returns false.
+fn worker_exact_probe_or_add(fp: u64, s: i64[:]) -> bool {
+    if !pack_fits(s) || w_ex_count >= 4294967294 { return false; }
+    exact_ensure_cap(w_ex_tab, w_ex_n);
+    exact_cand.clear();
+    pack_state_to(s, exact_cand);
+    let n = w_ex_tab.len;
+    let hi = fp >> 32;
+    let hi_shifted = hi << 32;
+    var i = (((hi * (n as! u64)) >> 32)) as! i64;
+    loop {
+        let e = w_ex_tab[i];
+        if e == 0 {
+            for w in 0..row_words { w_ex_sts.push(exact_cand[w]); }
+            w_ex_tab[i] = hi_shifted | ((w_ex_count + 1) as! u64);
+            w_ex_n += 1;
+            w_ex_count += 1;
+            return false;
+        }
+        if (e >> 32) == hi {
+            let idx = ((e & 4294967295) - 1) as! i64;
+            let base = idx * row_words;
+            var eq = true;
+            for w in 0..row_words {
+                if w_ex_sts[base + w] != exact_cand[w] { eq = false; break; }
+            }
+            if eq { return true; }
+        }
+        i += 1;
+        if i == n { i = 0; }
+    }
+}
+
 // True if fingerprint fp (never 0) was in the table; otherwise it is added.
 fn fps_add(t: u64[>..<]&, count: i64&, fp: u64) -> bool {
     if (count + 1) * 4 > t.len * 3 {
@@ -811,8 +989,6 @@ fn fps_add(t: u64[>..<]&, count: i64&, fp: u64) -> bool {
     }
     let n = t.len;
     var i = ((((fp >> 32) * (n as! u64)) >> 32)) as! i64;
-    // CP-200 (`S5b`): PREFETCHW RMW ownership hint on hash insert (`1.61x` / `1.23x` over T0!).
-    prefetch_write(t[i], 3);
     loop {
         let e = t[i];
         if e == fp { return true; }
@@ -859,6 +1035,14 @@ recursive fn failing_invariant() -> i64 {
         initmode = save_init;
         return bad;
     }
+    if inv_nxt_direct {
+        let save_init = initmode;
+        initmode = true;
+        let bad = hook_inv();
+        if bad < 0 { eval_state_bits(); }
+        initmode = save_init;
+        return bad;
+    }
     sav.clear();
     for v in 0..nv { sav.push(cur[v]); cur[v] = nxt[v]; nxt[v] = -1; }
     cur_ver += 1;
@@ -872,7 +1056,7 @@ recursive fn failing_invariant() -> i64 {
     return bad;
 }
 
-// Batched 16-ahead `prefetch_read` queue in `emit()` (flushed per step for 100% deterministic FIFO order!).
+// Batched 16-ahead `prefetch_write` (PREFETCHW) queue in `emit()` (flushed per step for 100% deterministic FIFO order!).
 const EMIT_BATCH: i64 = 16;
 var eb_cnt:   i64       = 0;
 var eb_fp:    u64[16]   = [0; 16];
@@ -884,6 +1068,13 @@ var eb_sav:   i64[>..]  = [];
 inline fn shard_owner(fp: u64, nw: i64) -> i64 {
     // Lemire fastrange over low 32 bits (independent of `fps_add`'s top 32 bits, 0 division!).
     return (((fp & 0xFFFFFFFF) * (nw as! u64)) >> 32) as! i64;
+}
+
+inline fn commit_direct_state() {
+    if coverage_mode && cur_action_id >= 0 && cur_action_id < act_distinct.len { act_distinct[cur_action_id] += 1; }
+    pack_push(nxt);
+    parent.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
+    nstates += 1;
 }
 
 recursive fn flush_emit_batch() {
@@ -948,10 +1139,7 @@ recursive fn flush_emit_batch() {
                 stab[exact_last_slot] = ((fp >> 32) << 32) | ((nstates + 1) as! u64);
                 stab_n += 1;
                 exact_last_idx = nstates;
-                if coverage_mode && cur_action_id >= 0 && cur_action_id < act_distinct.len { act_distinct[cur_action_id] += 1; }
-                pack_push(nxt);
-                parent.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
-                nstates += 1;
+                commit_direct_state();
             }
         }
     } else {
@@ -971,11 +1159,16 @@ recursive fn flush_emit_batch() {
             let dp = hook_prop();
             if dp >= 0 { record_violation(2, dp, true); break; }
             if new_here {
-                wout.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
-                wout.push((fp & 4294967295) as! u32);
-                wout.push((fp >> 32) as! u32);
-                for v in 0..nv { wout.push(nxt[v] as! u32); }
-                if coverage_mode { wout.push((if cur_action_id < 0 { 4294967295 } else { cur_action_id as! u32 })); }
+                if !is_worker && wseen_all {
+                    // 53B-TLA-CPU1: Zero-double-copy single-thread FP direct commit (skips wout + drain!).
+                    commit_direct_state();
+                } else {
+                    wout.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
+                    wout.push((fp & 4294967295) as! u32);
+                    wout.push((fp >> 32) as! u32);
+                    for v in 0..nv { wout.push(nxt[v] as! u32); }
+                    if coverage_mode { wout.push((if cur_action_id < 0 { 4294967295 } else { cur_action_id as! u32 })); }
+                }
             }
         }
     }
@@ -1109,6 +1302,38 @@ recursive fn emit() {
     wgen += 1;
     nsucc += 1;
     ord += 1;
+    let rec_graph = live_need_graph();
+    // 53B-TLA-CPU1: <=26-bit L3-resident 1-bit CPU bitmap fast path (exact, 0 hashing, 0 wout/drain!).
+    if !sharded_mode && cpu_bm_active && !is_worker && !rec_graph && !track_post_fault {
+        if !cpu_bm_fits_state(nxt) {
+            if cpu_bm_use_radix {
+                cpu_bm_disable_and_backfill();
+            } else {
+                pack_widen_for(nxt);
+            }
+        }
+        if cpu_bm_active {
+            let bkey = cpu_bm_key(nxt);
+            let wi = (bkey >> 6) as! i64;
+            let bit = (1 as! u64) << (bkey & 63);
+            let old_w = cpu_bm[wi];
+            let seen_bm = (old_w & bit) != 0;
+            if por_mode && !initmode && seen_bm { por_saw_old = true; }
+            if !seen_bm {
+                let d = failing_invariant();
+                if d >= 0 { record_violation(1, d, true); return; }
+            }
+            if !initmode {
+                let dp = hook_prop();
+                if dp >= 0 { record_violation(2, dp, true); return; }
+            }
+            if !seen_bm {
+                cpu_bm[wi] = old_w | bit;
+                commit_direct_state();
+            }
+            return;
+        }
+    }
     let fp = state_fp(nxt);
     if sharded_mode {
         let ow = shard_owner(fp, shard_nw);
@@ -1134,7 +1359,6 @@ recursive fn emit() {
         }
         return;
     }
-    let rec_graph = live_need_graph();
     // shortcut: up to 15 sibling successors of the same state may increment `wgen` before a mid-batch violation breaks in `flush_emit_batch()`.
     let can_batch_fp = !use_exact && wseen.len >= 4096;
     let can_batch_ex = use_exact && !is_worker && stab.len >= 4096;
@@ -1143,10 +1367,10 @@ recursive fn emit() {
         if eb_slots.len < need_sl { eb_slots.resize(need_sl, 0); }
         if can_batch_fp {
             let slot = ((((fp >> 32) * (wseen.len as! u64)) >> 32)) as! i64;
-            prefetch_read(wseen[slot], 2);
+            prefetch_write(wseen[slot], 3);
         } else {
             let slot = ((((fp >> 32) * (stab.len as! u64)) >> 32)) as! i64;
-            prefetch_read(stab[slot], 2);
+            prefetch_write(stab[slot], 3);
         }
         let bi = eb_cnt;
         eb_fp[bi] = fp;
@@ -1224,7 +1448,8 @@ recursive fn emit() {
                 }
             }
         } else {
-            new_here = true;   // main thread performs exact deduplication in drain()
+            // 53B-TLA-CPU1: Per-worker local exact dedup before sending to main's drain().
+            new_here = !worker_exact_probe_or_add(fp, nxt);
         }
     } else {
         new_here = !fps_add(wseen, wseen_n, fp);
@@ -1250,6 +1475,11 @@ recursive fn emit() {
         }
     }
     if new_here {
+        if !is_worker && !use_exact && !rec_graph && !por_mode && !track_post_fault && wseen_all {
+            // 53B-TLA-CPU1: Zero-double-copy single-thread FP direct commit (skips wout + drain!).
+            commit_direct_state();
+            return;
+        }
         wout.push(if cur_index < 0 { 4294967295 } else { cur_index as! u32 });
         wout.push((fp & 4294967295) as! u32);
         wout.push((fp >> 32) as! u32);
@@ -1340,10 +1570,15 @@ recursive fn expand_cur_state() {
 recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
     // the states expanded here were checked when found: a step back to one is old (when wseen
     // has seen every level, as it does while all of them run inline, it holds them already)
-    if !wseen_all && !use_exact {
+    if !cpu_bm_active && !wseen_all && !use_exact {
         for i in 0..n {
             for v in 0..nv { nxt[v] = ids[i * nv + v]; }
             fps_add(wseen, wseen_n, state_fp(nxt));
+        }
+    } else if is_worker && use_exact {
+        for i in 0..n {
+            for v in 0..nv { nxt[v] = ids[i * nv + v]; }
+            let _ = worker_exact_probe_or_add(state_fp(nxt), nxt);
         }
     }
     for v in 0..nv { nxt[v] = -1; }
@@ -1411,6 +1646,10 @@ thread_fn worker(wid: i64) {
             slot_bits.clear();
             for b in ps.bits { slot_bits.push(b); }
             pack_init();
+            w_ex_tab.clear();
+            w_ex_n = 0;
+            w_ex_sts.clear();
+            w_ex_count = 0;
         }
         if job.has_delta != 0 {
             let vd = mget<ValDelta>();
@@ -1508,7 +1747,7 @@ fn offer_violation(kind: i64, par: i64, o: i64, rule: i64, st: i64[:]) {
 }
 
 // Successors (parent, fp_lo, fp_hi, nv ids, [act_id], [sbits words], [apbits words]) into seen set & queue.
-// Uses 16-state-ahead `prefetch_read` MLP into `stab` to overlap DRAM misses.
+// Uses 16-state-ahead `prefetch_write` (PREFETCHW) MLP into `stab` to overlap DRAM misses.
 fn drain(succ: u32[:], wid: i64, vbase: i64) {
     let rec_graph = live_need_graph();
     let extra_sb = if rec_graph && live_checks > 0 { 2 * live_words } else { 0 };
@@ -1521,7 +1760,7 @@ fn drain(succ: u32[:], wid: i64, vbase: i64) {
         if ahead + 2 < succ.len && stab.len > 0 {
             let pfp = succ[ahead + 1] | ((succ[ahead + 2] as u64) << 32);
             let pslot = (((pfp >> 32) * (stab.len as! u64)) >> 32) as! i64;
-            prefetch_read(stab[pslot]);
+            prefetch_write(stab[pslot], 3);
         }
         let par = succ[i];
         let fp_lo = succ[i + 1] as u64;
@@ -1989,7 +2228,7 @@ fn shard_ingest(msg: ShardMsg&) {
             let pbase = (i + 16) * stride;
             let pfp: u64 = msg.words[pbase] | ((msg.words[pbase + 1] as u64) << 32);
             let pslot = (((pfp >> 32) * (wseen.len as! u64)) >> 32) as! i64;
-            prefetch_read(wseen[pslot]);
+            prefetch_write(wseen[pslot], 3);
         }
         let base = i * stride;
         let fp: u64 = msg.words[base] | ((msg.words[base + 1] as u64) << 32);
@@ -2383,6 +2622,7 @@ fn search(workers_asked: i64) {
     let workers = if rec_graph || por_mode || coverage_mode || track_post_fault || TARGET_OS == "wasi" { 0 } else { workers_asked };
     if workers > 0 || use_exact || por_mode { wseen_all = false; }
     pack_init();
+    if workers == 0 && !rec_graph && !track_post_fault { cpu_bm_try_init(); }
     var all_raw = raw_slot.len >= nv && nv > 0;
     for s in 0..nv { if all_raw && !raw_slot[s] { all_raw = false; } }
     let use_sharded = workers > 1 && !rec_graph && !por_mode && !coverage_mode && !track_post_fault && !trace_mode && save_sts_path.len == 0 && all_raw;

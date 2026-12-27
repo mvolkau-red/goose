@@ -433,7 +433,7 @@ fn hook_next_action(a: i64) {
 fn hook_var_name(v: i64) -> const u8[:] { name_text(var_names[v]) }
 fn hook_nvars() -> i64 { nv }
 fn hook_user_nvars() -> i64 { user_nv }
-fn hook_has_view_or_sym() -> bool { return view_def >= 0 || sym_perms.len > 0 || sym_ordinal_mode; }
+fn hook_has_view_or_sym() -> bool { return view_def >= 0 || sym_perms.len > 0 || sym_ord_mode != 0; }
 fn hook_nactions() -> i64 { return act_nodes.len; }
 fn hook_action_name(a: i64) -> const u8[:] { return name_text(act_name_ids[a]); }
 fn hook_action_weight(a: i64) -> f64 { return if a >= 0 && a < act_weights.len { act_weights[a] } else { 1.0 }; }
@@ -729,8 +729,46 @@ fn is_int_const_node(n: i64) -> bool {
     return false;
 }
 
+// Returns true iff `n` is a difference `a - b` of two non-constant expressions (shift-invariant under `-min`).
+fn is_m12_diff(n: i64) -> bool {
+    if n < 0 { return false; }
+    let nd = nodes[n];
+    return nd.k == N_MINUS && nd.isk == 0 && !is_int_const_node(nd.a) && !is_int_const_node(nd.b);
+}
+
+// Shared M12 comparison validator for `<,<=,>,>=` and (outside Init) `=, #`:
+// exempts pure size-vs-const/size (`Cardinality(s) < 2`) and under monotonic `-min` pure diff comparisons `(x-y) op c`.
+recursive fn m12_scan_cmp(nd: Node, in_init: bool, sym_mode: i64, bad_reason: i64&) -> bool {
+    let sa = is_size_expr(nd.a);
+    let sb = is_size_expr(nd.b);
+    let ca = is_int_const_node(nd.a);
+    let cb = is_int_const_node(nd.b);
+    if (sa && (cb || sb)) || (sb && (ca || sa)) {
+        if sa { m12_scan_rec(kid(nd.a, 0), in_init, sym_mode, bad_reason); }
+        if sb { m12_scan_rec(kid(nd.b, 0), in_init, sym_mode, bad_reason); }
+        return true;
+    }
+    if sym_mode == 1 {
+        let da = is_m12_diff(nd.a);
+        let db = is_m12_diff(nd.b);
+        if (da && (cb || db)) || (db && (ca || da)) {
+            if da {
+                m12_scan_rec(nodes[nd.a].a, in_init, sym_mode, bad_reason);
+                m12_scan_rec(nodes[nd.a].b, in_init, sym_mode, bad_reason);
+            }
+            if db {
+                m12_scan_rec(nodes[nd.b].a, in_init, sym_mode, bad_reason);
+                m12_scan_rec(nodes[nd.b].b, in_init, sym_mode, bad_reason);
+            }
+            return true;
+        }
+    }
+    if ca || cb || sa || sb { bad_reason = 2; return true; }
+    return false;
+}
+
 // `bad_reason`: 0=ok, 1=arithmetic, 2=literal/constant/index comparison, 3=symmetry-breaking builtin
-recursive fn m12_scan_rec(n: i64, in_init: bool, bad_reason: i64&) {
+recursive fn m12_scan_rec(n: i64, in_init: bool, sym_mode: i64, bad_reason: i64&) {
     if n < 0 || bad_reason != 0 { return; }
     let nd = nodes[n];
     let k = nd.k;
@@ -738,39 +776,42 @@ recursive fn m12_scan_rec(n: i64, in_init: bool, bad_reason: i64&) {
         bad_reason = 3;
         return;
     }
+    // Reject non-unit-covariant aggregate/count builtins (shift-unsafe under both monotonic & ordinal!).
+    if k == N_BUILTIN && nd.isk == 0 && (nd.a == B_SUM || nd.a == B_SUMBAG || nd.a == B_COPIESIN ||
+       nd.a == B_QUANTIFY || nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT ||
+       nd.a == B_REDUCESET || nd.a == B_APAFOLDSET || nd.a == B_APAFOLDSEQL) {
+        bad_reason = 1;
+        return;
+    }
     if (k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD || k == N_POW) && nd.isk == 0 {
+        if sym_mode == 1 {
+            // `-min` monotonic transposition (tlaplus#854): shift-covariant `x + c`, `c + x`, and `x - c` are sound!
+            let ca = is_int_const_node(nd.a);
+            let cb = is_int_const_node(nd.b);
+            if k == N_PLUS && ca != cb {
+                m12_scan_rec(if ca { nd.b } else { nd.a }, in_init, sym_mode, bad_reason);
+                return;
+            }
+            if k == N_MINUS && !ca && cb {
+                m12_scan_rec(nd.a, in_init, sym_mode, bad_reason);
+                return;
+            }
+        }
         bad_reason = 1;
         return;
     }
     if k == N_LT || k == N_LE || k == N_GT || k == N_GE {
-        let sa = is_size_expr(nd.a);
-        let sb = is_size_expr(nd.b);
-        let ca = is_int_const_node(nd.a);
-        let cb = is_int_const_node(nd.b);
-        // Only exempt pure size-vs-const or size-vs-size comparisons (e.g. `Cardinality(s) < 2`), NOT `x > Cardinality(s)`!
-        if (sa && (cb || sb)) || (sb && (ca || sa)) {
-            if sa { m12_scan_rec(kid(nd.a, 0), in_init, bad_reason); }
-            if sb { m12_scan_rec(kid(nd.b, 0), in_init, bad_reason); }
-            return;
-        }
-        if ca || cb || sa || sb { bad_reason = 2; return; }
+        if m12_scan_cmp(nd, in_init, sym_mode, bad_reason) { return; }
     }
     if !in_init {
+        // Any size builtin reaching here was NOT an exempt `Cardinality(s) op c/Cardinality(t)` comparison!
+        if is_size_expr(n) { bad_reason = 2; return; }
         if k == N_NUM || k == N_DOTDOT || k == N_NAT || (k == N_CONSTV && val_has_int(nd.a)) {
             bad_reason = 2;
             return;
         }
         if k == N_EQ || k == N_NEQ {
-            let sa = is_size_expr(nd.a);
-            let sb = is_size_expr(nd.b);
-            let ca = is_int_const_node(nd.a);
-            let cb = is_int_const_node(nd.b);
-            if (sa && (cb || sb)) || (sb && (ca || sa)) {
-                if sa { m12_scan_rec(kid(nd.a, 0), in_init, bad_reason); }
-                if sb { m12_scan_rec(kid(nd.b, 0), in_init, bad_reason); }
-                return;
-            }
-            if ca || cb || sa || sb { bad_reason = 2; return; }
+            if m12_scan_cmp(nd, in_init, sym_mode, bad_reason) { return; }
         }
         if (k == N_IN || k == N_NOTIN) && (is_int_const_node(nd.a) || is_int_const_node(nd.b)) {
             bad_reason = 2;
@@ -781,41 +822,41 @@ recursive fn m12_scan_rec(n: i64, in_init: bool, bad_reason: i64&) {
             return;
         }
     }
-    if k == N_SUBST { m12_scan_rec(nd.a, in_init, bad_reason); return; }
+    if k == N_SUBST { m12_scan_rec(nd.a, in_init, sym_mode, bad_reason); return; }
     if k == N_DEF {
         if !in_init && nd.isk == 1 && !infinite_set(n) && val_has_int(eval(n, -1)) { bad_reason = 2; return; }
-        if walk_visit_def(nd.a) { m12_scan_rec(defs[nd.a].body, in_init, bad_reason); }
+        if walk_visit_def(nd.a) { m12_scan_rec(defs[nd.a].body, in_init, sym_mode, bad_reason); }
         return;
     }
     if k == N_APPLY {
-        for i in 0..nd.n { m12_scan_rec(kid(n, i), in_init, bad_reason); }
-        if walk_visit_def(nd.a) { m12_scan_rec(defs[nd.a].body, in_init, bad_reason); }
+        for i in 0..nd.n { m12_scan_rec(kid(n, i), in_init, sym_mode, bad_reason); }
+        if walk_visit_def(nd.a) { m12_scan_rec(defs[nd.a].body, in_init, sym_mode, bad_reason); }
         return;
     }
     if !has_raw_kids(n) {
-        for i in 0..nd.n { m12_scan_rec(kid(n, i), in_init, bad_reason); }
+        for i in 0..nd.n { m12_scan_rec(kid(n, i), in_init, sym_mode, bad_reason); }
     }
-    if a_ref(n) { m12_scan_rec(nd.a, in_init, bad_reason); }
-    if b_ref(k) && nd.b >= 0 { m12_scan_rec(nd.b, in_init, bad_reason); }
-    if k == N_IF && nd.c >= 0 { m12_scan_rec(nd.c, in_init, bad_reason); }
+    if a_ref(n) { m12_scan_rec(nd.a, in_init, sym_mode, bad_reason); }
+    if b_ref(k) && nd.b >= 0 { m12_scan_rec(nd.b, in_init, sym_mode, bad_reason); }
+    if k == N_IF && nd.c >= 0 { m12_scan_rec(nd.c, in_init, sym_mode, bad_reason); }
 }
 
-// M12: Static soundness gate for `--symmetry-mode=monotonic|ordinal` (bans arithmetic, literal/constant/index
-// comparisons `x < 5`, `x \in {5}`, `x' \in 1..5`, `<<x>> = <<5>>`, & symmetry-breaking builtins!).
+// M12: Static soundness gate for `--symmetry-mode=monotonic|ordinal` (ordinal bans all arithmetic & literal
+// comparisons; monotonic `-min` permits shift-covariant `x+c`/`x-c` and shift-invariant `(x-y) op c`!).
 fn sym_check_m12_static(sym_mode: i64) {
     if sym_mode == 0 { return; }
     var bad_reason: i64 = 0;
-    walk_reset(); m12_scan_rec(init_n, true, bad_reason);
-    walk_reset(); m12_scan_rec(next_n, false, bad_reason);
-    for d in invariants { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
-    for d in props { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
-    for d in tprops { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
-    for d in constraints { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
-    for d in action_constraints { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
-    for d in sometimes_defs { walk_reset(); m12_scan_rec(defs[d].body, false, bad_reason); }
-    for d in init_preds { walk_reset(); m12_scan_rec(defs[d].body, true, bad_reason); }
-    if postcondition_def >= 0 { walk_reset(); m12_scan_rec(defs[postcondition_def].body, false, bad_reason); }
-    for ap in ap_preds { walk_reset(); m12_scan_rec(ap.node, false, bad_reason); }
+    walk_reset(); m12_scan_rec(init_n, true, sym_mode, bad_reason);
+    walk_reset(); m12_scan_rec(next_n, false, sym_mode, bad_reason);
+    for d in invariants { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in props { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in tprops { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in constraints { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in action_constraints { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in sometimes_defs { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in init_preds { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    if postcondition_def >= 0 { walk_reset(); m12_scan_rec(defs[postcondition_def].body, false, sym_mode, bad_reason); }
+    for ap in ap_preds { walk_reset(); m12_scan_rec(ap.node, false, sym_mode, bad_reason); }
     if bad_reason != 0 {
         let mname: const u8[:] = if sym_mode == 1 { "monotonic" } else { "ordinal" };
         let why: const u8[:] = if bad_reason == 1 { "arithmetic operator" }
@@ -825,7 +866,7 @@ fn sym_check_m12_static(sym_mode: i64) {
         if output_format == 0 { eprint("Error: ", msg, "\n"); }
         emit_verdict_and_exit(false, "tla/symmetry/unsound_mode", msg, 2);
     }
-    sym_ordinal_mode = true;
+    sym_ord_mode = sym_mode;
 }
 
 recursive fn sym_collect_consts_rec(n: i64, env: i64, local_depth: i64, out: i64[>..]&, sym_break: bool&) {
@@ -907,12 +948,12 @@ recursive fn sym_collect_consts_rec(n: i64, env: i64, local_depth: i64, out: i64
 // (in text, JSON, AND SARIF!) whenever fairness actions are not `G_prop`-closed or `\EE` runs under symmetry.
 fn sym_apply_gprop_and_check_fairness() {
     if !live_need_graph() { return; }
-    if iee_props.len > 0 && (sym_ordinal_mode || sym_perms.len > 0) {
+    if iee_props.len > 0 && (sym_ord_mode != 0 || sym_perms.len > 0) {
         let msg = "SYMMETRY / ordinal reduction is refused under \\EE refinement (quotient graph collapses visible steps into stuttering).";
         if output_format == 0 { eprint("Error: ", msg, "\n"); }
         emit_verdict_and_exit(false, "tla/symmetry/unsound_liveness", msg, 2);
     }
-    if sym_ordinal_mode && (live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0 || live_while_plus.len > 0 || live_probs.len > 0 || live_cond_props.len > 0 || live_fair > 0) {
+    if sym_ord_mode != 0 && (live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0 || live_while_plus.len > 0 || live_probs.len > 0 || live_cond_props.len > 0 || live_fair > 0) {
         let msg = "Symmetry ordinal/monotonic mode is refused under temporal/liveness properties (M13 fail-closed).";
         if output_format == 0 { eprint("Error: ", msg, "\n"); }
         emit_verdict_and_exit(false, "tla/symmetry/unsound_liveness", msg, 2);
@@ -1579,6 +1620,16 @@ fn tlc_main_argv(av: u8[:][:]) {
         run_mutant_batch_inproc(mutant_batch_csv[..]);
         return;
     }
+    // 53B-TLA-CPU1: Zero-copy interpreter failing_invariant() when state predicates have no primes.
+    var st_pred_has_prime = false;
+    for d in invariants { if vm_any(prime_mask(defs[d].body)) { st_pred_has_prime = true; } }
+    for d in init_preds { if vm_any(prime_mask(defs[d].body)) { st_pred_has_prime = true; } }
+    for d in sometimes_defs { if vm_any(prime_mask(defs[d].body)) { st_pred_has_prime = true; } }
+    for p in lps {
+        if (p.pn >= 0 && vm_any(prime_mask(p.pn))) || (p.qn >= 0 && vm_any(prime_mask(p.qn))) { st_pred_has_prime = true; }
+    }
+    for ap in ap_preds { if vm_any(prime_mask(ap.node)) { st_pred_has_prime = true; } }
+    inv_nxt_direct = !st_pred_has_prime;
     if probe_mutant_batch_csv.len > 0 {
         por_mode = false;
         if load_sts_path.len > 0 {

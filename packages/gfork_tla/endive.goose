@@ -612,10 +612,28 @@ fn prove_param_spec(spec: const u8[:], cfg: const u8[:], rlimit: i64 = 2000000,
     if rc1 != 0 || smt.len == 0 {
         return 2, if err1.len > 0 { err1[..] } else { "spec outside parametric --prove-param subset" };
     }
-    // Stage 52A-3: Real user-spec finite-state BV predicate mining via `tlc` — extract candidate state predicates
-    // from user's `.tla`, evaluate each across real reachable states via `tlc --max-states 64`, record survival
-    // in `bv`, and reject any predicate violated on any reachable state!
+    // Stage 52A-3 + 53B-TLA-CPU1 (Hillel #9): Real user-spec finite-state BV predicate mining via `tlc`,
+    // followed by auto-injecting surviving new helper lemmas into `tla2goose --prove-param` -> Z3 Sound Houdini!
+    var orig_inv_names: u8[>..] = [];
+    var o_off: i64[>..] = [];
+    var o_len: i64[>..] = [];
+    each_split(smt[..], '\n') { sln =>
+        if starts_with(sln, "; inv ") {
+            let rest = trim(sln[6..]);
+            let sp = find(rest, " ");
+            if sp > 0 && sp + 1 < rest.len {
+                let inm = trim(rest[sp + 1..]);
+                if inm.len > 0 {
+                    o_off.push(orig_inv_names.len);
+                    orig_inv_names.append(inm);
+                    o_len.push(inm.len);
+                }
+            }
+        }
+    };
+    let n_orig = o_off.len;
     var mined_cands: i64 = 0;
+    var injected_cands: i64 = 0;
     var spec_src: u8[>..] = [];
     if read_file(t.spec, spec_src) {
         var cand_names: u8[>..] = [];
@@ -638,7 +656,8 @@ fn prove_param_spec(spec: const u8[:], cfg: const u8[:], rlimit: i64 = 2000000,
         if c_off.len > 0 && tools.tlc.len > 0 {
             var base_cfg: u8[>..] = [];
             var raw_cfg: u8[>..] = [];
-            if t.cfg.len > 0 && read_file(t.cfg, raw_cfg) {
+            let has_raw_cfg = t.cfg.len > 0 && read_file(t.cfg, raw_cfg);
+            if has_raw_cfg {
                 var in_drop_sec = false;
                 each_split(raw_cfg[..], '\n') { cln =>
                     let tl = trim(cln);
@@ -689,8 +708,64 @@ fn prove_param_spec(spec: const u8[:], cfg: const u8[:], rlimit: i64 = 2000000,
                     if rc_c == 0 || rc_c == 13 { bv_set_bit(bv[..], ci, 1, 0); }
                 }
             }
+            var new_surv: i64[>..] = [];
             for ci in 0..nc {
-                if bv_holds_all(bv[..], ci, 1, 1) { mined_cands += 1; }
+                if bv_holds_all(bv[..], ci, 1, 1) {
+                    mined_cands += 1;
+                    let nm = cand_names[c_off[ci]..c_off[ci] + c_len[ci]];
+                    var already = false;
+                    for oi in 0..n_orig {
+                        if orig_inv_names[o_off[oi]..o_off[oi] + o_len[oi]] == nm { already = true; break; }
+                    }
+                    if !already {
+                        for sj in new_surv {
+                            if cand_names[c_off[sj]..c_off[sj] + c_len[sj]] == nm { already = true; break; }
+                        }
+                    }
+                    // `tu_z3.cpp` records bits `0..62` (`r.idx < 63`), so cap total invariants at 63.
+                    if !already && n_orig + new_surv.len < 63 { new_surv.push(ci); }
+                }
+            }
+            if new_surv.len > 0 && has_raw_cfg {
+                // Bulk-try all surviving mined lemmas first; fall back to per-lemma filtering if one is non-parametric.
+                var aug_cfg: u8[>..] = [];
+                aug_cfg.append(raw_cfg[..]);
+                if aug_cfg.len > 0 && aug_cfg[aug_cfg.len - 1] != '\n' { aug_cfg.push('\n'); }
+                for ci in new_surv {
+                    format(aug_cfg, "INVARIANT ", cand_names[c_off[ci]..c_off[ci] + c_len[ci]], "\n");
+                }
+                var smt_aug: u8[>..] = [];
+                var err_aug: u8[>..] = [];
+                if write_file(ccfg_p[..], aug_cfg[..]) {
+                    let av_a: (const u8[:])[4] = [tools.tla2goose[..], "--prove-param", t.spec[..], ccfg_p[..]];
+                    let rc_a = proc::run_args(av_a[..], smt_aug, err_aug, "", "", timeout_ms);
+                    if rc_a == 0 && smt_aug.len > 0 {
+                        smt.clear();
+                        smt.append(smt_aug[..]);
+                        injected_cands = new_surv.len;
+                    } else if new_surv.len > 1 {
+                        var good_cfg: u8[>..] = [];
+                        good_cfg.append(raw_cfg[..]);
+                        if good_cfg.len > 0 && good_cfg[good_cfg.len - 1] != '\n' { good_cfg.push('\n'); }
+                        for ci in new_surv {
+                            let mark = good_cfg.len;
+                            format(good_cfg, "INVARIANT ", cand_names[c_off[ci]..c_off[ci] + c_len[ci]], "\n");
+                            smt_aug.clear(); err_aug.clear();
+                            if write_file(ccfg_p[..], good_cfg[..]) {
+                                let rc_i = proc::run_args(av_a[..], smt_aug, err_aug, "", "", min(timeout_ms, 5000));
+                                if rc_i == 0 && smt_aug.len > 0 {
+                                    smt.clear();
+                                    smt.append(smt_aug[..]);
+                                    injected_cands += 1;
+                                } else {
+                                    good_cfg.resize(mark);
+                                }
+                            } else {
+                                good_cfg.resize(mark);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -699,19 +774,34 @@ fn prove_param_spec(spec: const u8[:], cfg: const u8[:], rlimit: i64 = 2000000,
     let proved_cnt, ok_p = parse_json_u64_field(jout[..], "\"proved\":");
     let total_cnt, ok_t = parse_json_u64_field(jout[..], "\"total\":");
     let unk_cnt, _ = parse_json_u64_field(jout[..], "\"unknown\":");
-    let all_proved = rc2 == 0 && ok_p && ok_t && total_cnt > 0 && proved_cnt == total_cnt && uns == 0 && unk_cnt == 0 && (mask & 1) != 0;
+    // `tu_z3.cpp` records bits `0..62` (`r.idx < 63`), so check up to 63 original invariant bits.
+    let eff_orig = if n_orig > 0 && n_orig <= 63 { n_orig } else { 1 };
+    let orig_mask: u64 = ((1 as! u64) << (eff_orig as! u64)) - 1;
+    let orig_proved = n_orig <= 63 && (mask & orig_mask) == orig_mask;
+    var proved_lemmas: i64 = 0;
+    if injected_cands > 0 && eff_orig < 63 {
+        var lm = mask >> (eff_orig as! u64);
+        while lm != 0 { proved_lemmas += (lm & 1) as! i64; lm >>= 1; }
+    }
+    let all_proved = if injected_cands > 0 {
+        rc2 != 124 && ok_p && ok_t && total_cnt >= (eff_orig as! u64) && orig_proved
+    } else {
+        rc2 == 0 && ok_p && ok_t && total_cnt > 0 && proved_cnt == total_cnt && uns == 0 && unk_cnt == 0 && orig_proved
+    };
     if fmt == "json" {
         var jo: u8[>..] = [];
         jo.append("{\"schema\":\"gfork.endive.v1\",\"spec\":");
         json::format_string(jo, t.spec);
         format(jo, ",\"proved\":", if all_proved { "true" } else { "false" },
-               ",\"mined_cands\":", mined_cands, ",\"mask\":", mask, ",\"unsafe\":", uns,
+               ",\"mined_cands\":", mined_cands, ",\"injected_cands\":", injected_cands,
+               ",\"proved_lemmas\":", proved_lemmas, ",\"mask\":", mask, ",\"unsafe\":", uns,
                ",\"unknown\":", unk_cnt, "}");
         return if all_proved { 0 } else { 1 }, jo[..];
     }
     var out2: u8[>..] = [];
     format(out2, "prove --param ", t.spec, ": ",
            if all_proved { "PROVED" } else { "FAIL" },
-           " (mask=", mask, " unsafe=", uns, " unknown=", unk_cnt, " mined_cands=", mined_cands, ")");
+           " (mask=", mask, " unsafe=", uns, " unknown=", unk_cnt,
+           " mined_cands=", mined_cands, " injected=", injected_cands, " proved_lemmas=", proved_lemmas, ")");
     return if all_proved { 0 } else { 1 }, out2[..];
 }

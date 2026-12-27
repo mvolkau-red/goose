@@ -162,6 +162,7 @@ fn live_build() {
     tv.resize(size, 0);
     let mask = (size - 1) as! u64;
     for i in 0..n {
+        if i + 16 < n { prefetch_write(tk[(s_fp[i + 16] & mask) as! i64], 3); }
         var j = (s_fp[i] & mask) as! i64;
         while tk[j] != 0 { j = (j + 1) & (mask as! i64); }
         tk[j] = s_fp[i];

@@ -311,10 +311,11 @@ fn main() {
         assert(proc::run3(tlc, tpo1[..], cpo1[..], out, err) == 0);
         assert(find(out[..], "25 distinct states") >= 0);
 
-        // Under `--symmetry-mode=monotonic` & `ordinal`, 25 states collapse cleanly to 3 exact orbits!
+        // Under `--symmetry-mode=monotonic` (true gap-preserving `-min`, tlaplus#854), 25 states collapse to 9 exact gap orbits;
+        // under `--symmetry-mode=ordinal` (rank compression), 25 states collapse to 3 exact order orbits!
         out.clear(); err.clear();
         assert(proc::run4(tlc, "--symmetry-mode=monotonic", tpo1[..], cpo1[..], out, err) == 0);
-        assert(find(out[..], "3 distinct states") >= 0);
+        assert(find(out[..], "9 distinct states") >= 0);
         out.clear(); err.clear();
         assert(proc::run4(tlc, "--symmetry-mode=ordinal", tpo1[..], cpo1[..], out, err) == 0);
         assert(find(out[..], "3 distinct states") >= 0);
