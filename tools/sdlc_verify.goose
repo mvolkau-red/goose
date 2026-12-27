@@ -15,7 +15,7 @@
 //       --self-test
 import std, os, fs, proc, binary, blake3, cas, json, comptime, cli;
 import gfork_cluster.cert_admit;
-import gfork_mem.sdlc_sm, gfork_mem.sdlc_meta;
+import gfork_mem.sdlc, gfork_mem.sdlc_sm, gfork_mem.sdlc_meta;
 
 // ---- 1. Fail-Closed 12-Codepoint `Bidi_Control` Trojan-Source Scanner (`53A-ZEDC-HARDEN` #2 / `EXP-Z2`) ----
 // Detects ALL 12 Unicode `Bidi_Control` codepoints in UTF-8:
@@ -49,11 +49,19 @@ pure fn scan_bidi_trojan_source(buf: const u8[:]) -> i64, u32 {
     return 0, 0;
 }
 
-// ---- 2. Cache-Bypassing `GFTBLv1` Capability Escalation Diff Auditor w/ Shortest Call-Path Blame ----
+// ---- 2. Cache-Bypassing `GFTBLv1` Capability Escalation + Cross-Axis Anomaly Joins ----
 struct FnCapRow {
-    name_off: i32 = 0,
-    name_len: i32 = 0,
-    effects:  u64 = 0,
+    name_off:          i32  = 0,
+    name_len:          i32  = 0,
+    fn_bits:           u64  = 0,
+    effects:           u64  = 0,
+    kept_checks:       i64  = 0,
+    simd_lowered:      i64  = 0,
+    has_claim:         bool = false,
+    is_hot:            bool = false,
+    is_verified_annot: bool = false,
+    is_stdlib:         bool = false,
+    is_export:         bool = false,
 }
 
 struct CapEdge {
@@ -107,31 +115,70 @@ fn parse_cap_slab(slab: const u8[:], snap: CapSnapshot&) -> bool {
         for r in 0..nrows {
             let noff = binary::u64le(b, r * 48) as! i64;
             let nlen = binary::u64le(b, r * 48 + 8) as! i64;
+            let fbits = binary::u64le(b, r * 48 + 16);
+            let foff = binary::u64le(b, r * 48 + 24) as! i64;
+            let flen = binary::u64le(b, r * 48 + 32) as! i64;
             if noff < 0 || nlen < 0 || noff > str_pool.len || nlen > str_pool.len - noff { return false; }
+            var is_std = false;
+            if foff >= 0 && flen > 0 && foff <= str_pool.len && flen <= str_pool.len - foff {
+                let fstr = str_pool[foff..foff + flen];
+                is_std = find_bytes(fstr, "/stdlib/") >= 0 || find_bytes(fstr, "\\stdlib\\") >= 0 ||
+                         starts_with(fstr, "stdlib/") || starts_with(fstr, "stdlib\\");
+            }
             let nm = str_pool[noff..noff + nlen];
             let po = snap.pool.len as! i32;
             snap.pool.append(nm);
-            snap.fns.push(FnCapRow { name_off: po, name_len: nm.len as! i32, effects: 0 });
+            snap.fns.push(FnCapRow { name_off: po, name_len: nm.len as! i32, fn_bits: fbits, effects: 0, is_stdlib: is_std });
         }
     }
     for t in tabs {
-        if t.id == 13 {
+        if t.id == 11 {
+            // DT_NOTE: `"SSSSI"` = 9 i64 words = 72 B/row `(owner, name, args, file, line)`
+            let b = slab[t.off..t.off + t.len];
+            if (b.len % 72) != 0 { return false; }
+            let nrows = b.len / 72;
+            for r in 0..nrows {
+                let o_off = binary::u64le(b, r * 72) as! i64;
+                let o_len = binary::u64le(b, r * 72 + 8) as! i64;
+                let n_off = binary::u64le(b, r * 72 + 16) as! i64;
+                let n_len = binary::u64le(b, r * 72 + 24) as! i64;
+                if o_off < 0 || o_len < 0 || o_off > str_pool.len || o_len > str_pool.len - o_off { return false; }
+                if n_off < 0 || n_len < 0 || n_off > str_pool.len || n_len > str_pool.len - n_off { return false; }
+                let owner = str_pool[o_off..o_off + o_len];
+                let nname = str_pool[n_off..n_off + n_len];
+                let is_h = nname == "hot";
+                let is_v = (starts_with(nname, "spec::") && nname != "spec::scenario") ||
+                           starts_with(nname, "law::") || starts_with(nname, "verify::") ||
+                           nname == "monoid" || nname == "associative" || nname == "commutative";
+                if !is_h && !is_v { continue; }
+                for fi in 0..snap.fns.len {
+                    if cap_fn_name(snap, fi) == owner {
+                        if is_h { snap.fns[fi].is_hot = true; }
+                        if is_v { snap.fns[fi].is_verified_annot = true; }
+                    }
+                }
+            }
+        } else if t.id == 13 {
             // DT_EFFECT: 7 i64 words = 56 B/row `(fn_idx, kind, detail_off, detail_len, file_off, file_len, line_or_mask)`
             // `kind == 5` (`EFFECT_MASK`) carries transitive `EF_*` capability bitmask in bits 0..30;
             // bit 31 (`EF_PURE`) is a purity bit (NOT a capability escalation) and MUST be masked out!
+            // `kind == 6` marks `export fn` entry points (excluded from `DORMANT_PROOF_ROT`).
             let b = slab[t.off..t.off + t.len];
-            if (b.len % 56) != 0 { continue; }
+            if (b.len % 56) != 0 { return false; }
             let nrows = b.len / 56;
             for r in 0..nrows {
                 let fi = binary::u64le(b, r * 56) as! i64;
                 let kd = binary::u64le(b, r * 56 + 8) as! i64;
                 let em = binary::u64le(b, r * 56 + 48) & 0x7FFFFFFF;
-                if kd == 5 && fi >= 0 && fi < snap.fns.len { snap.fns[fi].effects |= em; }
+                if fi >= 0 && fi < snap.fns.len {
+                    if kd == 5 { snap.fns[fi].effects |= em; }
+                    else if kd == 6 { snap.fns[fi].is_export = true; }
+                }
             }
         } else if t.id == 12 {
             // DT_CALL_EDGE: 48 B/row `(caller, callee, ...)`
             let b = slab[t.off..t.off + t.len];
-            if (b.len % 48) != 0 { continue; }
+            if (b.len % 48) != 0 { return false; }
             let nrows = b.len / 48;
             for r in 0..nrows {
                 let ca = binary::u64le(b, r * 48) as! i64;
@@ -140,9 +187,130 @@ fn parse_cap_slab(slab: const u8[:], snap: CapSnapshot&) -> bool {
                     snap.edges.push(CapEdge { caller: ca as! i32, callee: ce as! i32 });
                 }
             }
+        } else if t.id == 21 {
+            // DT_CLAIM: `"SIIIII"` = 7 i64 words = 56 B/row `(fn_name, abort_mask, kept_check_cnt, would_hold, distinct_mask, simd_lowered)`
+            let b = slab[t.off..t.off + t.len];
+            if (b.len % 56) != 0 { return false; }
+            let nrows = b.len / 56;
+            for r in 0..nrows {
+                let noff = binary::u64le(b, r * 56) as! i64;
+                let nlen = binary::u64le(b, r * 56 + 8) as! i64;
+                if noff < 0 || nlen < 0 || noff > str_pool.len || nlen > str_pool.len - noff { return false; }
+                let nm = str_pool[noff..noff + nlen];
+                let kc = binary::u64le(b, r * 56 + 24) as! i64;
+                let sl = binary::u64le(b, r * 56 + 48) as! i64;
+                for fi in 0..snap.fns.len {
+                    if cap_fn_name(snap, fi) == nm {
+                        if !snap.fns[fi].has_claim || kc > snap.fns[fi].kept_checks {
+                            snap.fns[fi].kept_checks = kc;
+                        }
+                        if !snap.fns[fi].has_claim || sl < snap.fns[fi].simd_lowered {
+                            snap.fns[fi].simd_lowered = sl;
+                        }
+                        snap.fns[fi].has_claim = true;
+                    }
+                }
+            }
         }
     }
     return true;
+}
+
+// Stage 53B (`53B-CEX-FLYWHEEL`): 2 Zero-Cost Cross-Axis Anomaly Joins over cached `GFTBLv1` slab!
+//   1. `HOT_PATH_PROOF_BLINDSPOT`: `#hot` fn with `kept_checks > 0`, `EF_ABORT`/`EF_ALLOC`, or missed `simd` lowering.
+//   2. `DORMANT_PROOF_ROT`: `@spec::*`/`@law::*`/`@verify::shadow`/`@monoid` fn with `prod_callers == 0`.
+fn run_cross_axis_anomaly_joins(snap: const CapSnapshot&, report: u8[>..]&, skip_stdlib: bool = true) -> i64, i64 {
+    report.clear();
+    let n = snap.fns.len;
+    var in_deg: i64[>..] = [];
+    in_deg.resize(n, 0);
+    for e in snap.edges {
+        let ce = e.callee as i64;
+        if ce >= 0 && ce < n && e.caller != ce { in_deg[ce] += 1; }
+    }
+    var hot_blindspots: i64 = 0;
+    var dormant_rot: i64 = 0;
+    for fi in 0..n {
+        let f = snap.fns[fi];
+        if skip_stdlib && f.is_stdlib { continue; }
+        let nm = cap_fn_name(snap, fi);
+        if f.is_hot {
+            let has_trap_or_alloc = (f.effects & 0x101) != 0; // EF_ALLOC (1) | EF_ABORT (0x100)
+            let simd_miss = f.has_claim && ((f.fn_bits & 16) != 0) && f.simd_lowered == 0;
+            if f.kept_checks > 0 || has_trap_or_alloc || simd_miss {
+                hot_blindspots += 1;
+                format(report, "HOT_PATH_PROOF_BLINDSPOT ", nm, " kept_checks=", f.kept_checks,
+                       " simd_miss=", if simd_miss { 1 } else { 0 }, " eff=0x");
+                append_hex_u64(report, f.effects, 1);
+                report.push('\n');
+            }
+        }
+        if f.is_verified_annot && in_deg[fi] == 0 && nm != "main" && !f.is_export && (f.fn_bits & 32) == 0 {
+            dormant_rot += 1;
+            format(report, "DORMANT_PROOF_ROT ", nm, " prod_callers=0\n");
+        }
+    }
+    return hot_blindspots, dormant_rot;
+}
+
+pure fn utf8_trunc(s: const u8[:], max_b: i64) -> const u8[:] {
+    if s.len <= max_b { return s; }
+    var n = max_b;
+    while n > 0 && (s[n] & 0xC0) == 0x80 { n -= 1; }
+    return s[..n];
+}
+
+// BLAKE3-deduped `.gfork/mem/inbox/` FRICTION emitter for all-axis verification failures (`53B-CEX-FLYWHEEL`).
+// todo: @clean hoist shared helper into `gfork_mem::sdlc_emit_friction_dedup` when touching `packages/gfork_mem/`.
+fn emit_verif_friction_dedup(root_dir: const u8[:], axis: const u8[:], kind: const u8[:],
+                             target: const u8[:], detail: const u8[:], out_id: u8[>..]&) -> bool {
+    out_id.clear();
+    var mat: u8[>..] = [];
+    format(mat, axis, "|", kind, "|", target, "|", detail);
+    let dig = blake3::hash(mat[..]);
+    out_id.append("friction:verif:");
+    let hex_digs: const u8[:] = "0123456789abcdef";
+    for k in 0..6 {
+        let b = dig[k];
+        out_id.push(hex_digs[((b >> 4) & 15) as i64]);
+        out_id.push(hex_digs[(b & 15) as i64]);
+    }
+    var needle: u8[>..] = [];
+    format(needle, "\"id\":\"", out_id[..], "\"");
+    var log_p: u8[>..] = [];
+    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
+    var raw: u8[>..] = [];
+    if file_exists(log_p[..]) && read_file(log_p[..], raw) && find_bytes(raw[..], needle[..]) >= 0 {
+        return false;
+    }
+    var inbox_d: u8[>..] = [];
+    fs::join(inbox_d, root_dir, ".gfork/mem/inbox");
+    var fl: u8[>..] = [];
+    var dup = false;
+    if list_dir(inbox_d[..], fl) {
+        each_split(fl[..], '\n') { nm_raw =>
+            if !dup {
+                let nm = trim(nm_raw);
+                if ends_with(nm, ".ev.jsonl") {
+                    var fp: u8[>..] = []; fs::join(fp, inbox_d[..], nm);
+                    var fb: u8[>..] = [];
+                    if read_file(fp[..], fb) && find_bytes(fb[..], needle[..]) >= 0 { dup = true; }
+                }
+            }
+        };
+    }
+    if dup { return false; }
+    var ev = gfork_mem::SdlcEvent {};
+    ev.kind.append("FRICTION");
+    ev.id.append(out_id[..]);
+    ev.status.append("PROPOSED");
+    ev.actor.append("sdlc_verify");
+    ev.tier.append("verifier");
+    ev.hlc = gfork_mem::sdlc_now_ms();
+    format(ev.title, "[", axis, "] ", kind, " on ", target);
+    format(ev.summary, kind, " (", axis, ", ", target, "): ", utf8_trunc(detail, 240));
+    var eh: u8[>..] = [];
+    return gfork_mem::sdlc_emit_inbox(root_dir, ev, eh);
 }
 
 // BFS shortest call-path blame from `start_fn` to any callee holding `new_bits`!
@@ -422,6 +590,37 @@ fn run_self_test() -> bool {
     let n_mg, ok_vopr = gfork_mem::sdlc_sm_vopr_check(100);
     if !ok_bfs || n_st < 5 || !ok_vopr || n_mg == 0 { return false; }
     if !run_live_admit_gate() { return false; }
+
+    // 4. Stage 53B (`53B-CEX-FLYWHEEL`): Cross-Axis Anomaly Joins (Hot-Path Proof Blindspot + Dormant Proof Rot)
+    //    & BLAKE3-deduped `.gfork/mem/inbox/` FRICTION emission!
+    var asnap = CapSnapshot {};
+    asnap.pool.append("hot_badhot_okdormant_lawlive_lawmain");
+    asnap.fns.push(FnCapRow { name_off: 0, name_len: 7, fn_bits: 16, effects: 0x100, kept_checks: 2, simd_lowered: 0, has_claim: true, is_hot: true });
+    asnap.fns.push(FnCapRow { name_off: 7, name_len: 6, fn_bits: 16, effects: 0, kept_checks: 0, simd_lowered: 1, has_claim: true, is_hot: true });
+    asnap.fns.push(FnCapRow { name_off: 13, name_len: 11, fn_bits: 0, effects: 0, is_verified_annot: true });
+    asnap.fns.push(FnCapRow { name_off: 24, name_len: 8, fn_bits: 0, effects: 0, is_verified_annot: true });
+    asnap.fns.push(FnCapRow { name_off: 32, name_len: 4, fn_bits: 0, effects: 0 });
+    asnap.edges.push(CapEdge { caller: 4, callee: 3 }); // main -> live_law
+    var arep: u8[>..] = [];
+    let n_hb, n_dr = run_cross_axis_anomaly_joins(asnap, arep);
+    if n_hb != 1 || n_dr != 1 ||
+       find_bytes(arep[..], "HOT_PATH_PROOF_BLINDSPOT hot_bad") < 0 ||
+       find_bytes(arep[..], "DORMANT_PROOF_ROT dormant_law") < 0 ||
+       find_bytes(arep[..], "hot_ok") >= 0 || find_bytes(arep[..], "live_law") >= 0 {
+        return false;
+    }
+    var ftmp: u8[>..] = [];
+    format(ftmp, ".work/sdlc_verif_st_f_", pid());
+    let _ = fs::remove_tree(ftmp[..]);
+    let _ = fs::make_dirs(ftmp[..]);
+    var fid_a: u8[>..] = [];
+    var fid_b: u8[>..] = [];
+    let ok_fa = emit_verif_friction_dedup(ftmp[..], "static", "HOT_PATH_PROOF_BLINDSPOT", "hot_bad", "kept_checks=2", fid_a);
+    let ok_fb = emit_verif_friction_dedup(ftmp[..], "static", "HOT_PATH_PROOF_BLINDSPOT", "hot_bad", "kept_checks=2", fid_b);
+    let _ = fs::remove_tree(ftmp[..]);
+    if !ok_fa || ok_fb || fid_a[..] != fid_b[..] || !starts_with(fid_a[..], "friction:verif:") {
+        return false;
+    }
     return true;
 }
 
@@ -453,6 +652,9 @@ fn main() {
     var tier: i64 = 1;
     var audit_matrix = false;
     var admit_check = false;
+    var anomaly_joins = false;
+    var log_friction = false;
+    var friction_root: u8[>..] = []; friction_root.append(".");
     var self_test = false;
     var target_files: (const u8[:])[>..] = [];
 
@@ -460,13 +662,18 @@ fn main() {
         let a = av[i];
         if a == "--help" || a == "-h" {
             print("Usage: goose sdlc verify [files...] [--diff-base=<ref>] [--req=<id>] [--tier=0|1|2]\n",
-                  "                         [--axis=static|selftest] [--audit-matrix]\n",
+                  "                         [--axis=static|selftest] [--audit-matrix] [--anomaly-joins]\n",
+                  "                         [--log-friction] [--friction-root=<dir>]\n",
                   "                         [--admit-check] [--format=text|json|agent] [--self-test]\n");
             return;
         }
         if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
         if a == "--audit-matrix" { audit_matrix = true; i += 1; continue; }
         if a == "--admit-check" { admit_check = true; i += 1; continue; }
+        if a == "--anomaly-joins" { anomaly_joins = true; i += 1; continue; }
+        if a == "--log-friction" { log_friction = true; i += 1; continue; }
+        if starts_with(a, "--friction-root=") { friction_root.clear(); friction_root.append(a[16..]); i += 1; continue; }
+        if a == "--friction-root" && i + 1 < av.len { friction_root.clear(); friction_root.append(av[i + 1]); i += 2; continue; }
         if a == "--json" || a == "--format=json" { fmt.clear(); fmt.append("json"); i += 1; continue; }
         if a == "--format=agent" { fmt.clear(); fmt.append("agent"); i += 1; continue; }
         if a == "--format=text" { fmt.clear(); fmt.append("text"); i += 1; continue; }
@@ -546,6 +753,76 @@ fn main() {
     resolve_goose_bin(gbin);
     let gbin_s: const u8[:] = gbin[..];
 
+    if anomaly_joins {
+        if target_files.len == 0 {
+            eprint("sdlc verify --anomaly-joins: specify at least one .goose file");
+            exit(2);
+        }
+        var tot_hb: i64 = 0;
+        var tot_dr: i64 = 0;
+        var all_rep: u8[>..] = [];
+        for tf in target_files {
+            var slab_out: u8[>..] = [];
+            var slab_err: u8[>..] = [];
+            let rc_q = proc::run_args([gbin_s, "query", "tables", tf,
+                                       "--table=fns,notes,call_edges,effects,claims", "--format=slab"],
+                                      slab_out, slab_err);
+            if rc_q != 0 {
+                eprint("sdlc verify --anomaly-joins: query tables failed on ", tf, ": ", slab_err[..]);
+                exit(1);
+            }
+            var snap = CapSnapshot {};
+            if !parse_cap_slab(slab_out[..], snap) {
+                eprint("sdlc verify --anomaly-joins: failed to parse GFTBLv1 slab for ", tf);
+                exit(1);
+            }
+            var rep_f: u8[>..] = [];
+            let skip_std = find_bytes(tf, "stdlib/") < 0 && find_bytes(tf, "stdlib\\") < 0;
+            let hb, dr = run_cross_axis_anomaly_joins(snap, rep_f, skip_std);
+            tot_hb += hb;
+            tot_dr += dr;
+            if rep_f.len > 0 {
+                all_rep.append(rep_f[..]);
+                if log_friction {
+                    each_split(rep_f[..], '\n') { aln_raw =>
+                        let aln = trim(aln_raw);
+                        if aln.len > 0 {
+                            let akind: const u8[:] = if starts_with(aln, "HOT_PATH_PROOF_BLINDSPOT") {
+                                "HOT_PATH_PROOF_BLINDSPOT"
+                            } else {
+                                "DORMANT_PROOF_ROT"
+                            };
+                            var fid: u8[>..] = [];
+                            let _ = emit_verif_friction_dedup(friction_root[..], "anomaly", akind, tf, aln, fid);
+                        }
+                    };
+                }
+            }
+        }
+        let ok_aj = tot_hb == 0 && tot_dr == 0;
+        var aj_pay: u8[>..] = [];
+        var jw_aj = json::Writer { out: aj_pay, indent: 0 };
+        json::write_object(jw_aj) {
+            json::write_key(jw_aj, "schema");         json::write_string(jw_aj, "gfork.anomaly_joins.v1");
+            json::write_key(jw_aj, "ok");             json::write_bool(jw_aj, ok_aj);
+            json::write_key(jw_aj, "hot_blindspots"); json::write_int(jw_aj, tot_hb);
+            json::write_key(jw_aj, "dormant_rot");    json::write_int(jw_aj, tot_dr);
+            json::write_key(jw_aj, "report");         json::write_string(jw_aj, all_rep[..]);
+        };
+        var aj_k: u8[>..] = [];
+        cas::key_hex("sdlc_anom1", aj_pay[..], aj_k);
+        let _ = cas::put_receipt(aj_k[..], "sdlc_verify", ok_aj, aj_pay[..]);
+        if fmt[..] == "json" || fmt[..] == "agent" {
+            print(aj_pay[..]);
+        } else {
+            print("sdlc verify --anomaly-joins: ", if ok_aj { "PASS" } else { "ANOMALIES" },
+                  " (hot_blindspots=", tot_hb, ", dormant_rot=", tot_dr, ")");
+            if all_rep.len > 0 { write_stdout(all_rep[..]); }
+        }
+        if !ok_aj { exit(1); }
+        return;
+    }
+
     if axis[..] == "selftest" {
         var flog: u8[>..] = [];
         let np, nf = run_tool_selftests(gbin_s, flog);
@@ -619,6 +896,12 @@ fn main() {
     }
 
     let ok_all = bidi_hits == 0 && fmt_fails == 0 && check_fails == 0;
+    if !ok_all && log_friction {
+        var fid_s: u8[>..] = [];
+        let fk: const u8[:] = if bidi_hits > 0 { "BIDI_TROJAN" } else if fmt_fails > 0 { "FORMAT_FAIL" } else { "CHECK_FAIL" };
+        let ft: const u8[:] = if files_scan.len > 0 { files_scan[0] } else { "workspace" };
+        let _ = emit_verif_friction_dedup(friction_root[..], "static", fk, ft, notes_buf[..], fid_s);
+    }
     var pay: u8[>..] = [];
     format(pay, "{\"schema\":\"gfork.sdlc_verify.v1\",\"ok\":", if ok_all { "true" } else { "false" },
            ",\"req\":");
