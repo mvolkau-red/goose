@@ -1,0 +1,430 @@
+// SECTOR-09: Multi-Fidelity Multi-Objective Bayesian Optimization (`MF-MOBO`)
+// Dogfooding Gfork's OWN `packages/gfork_opt/` (`GpModel`, `TurboRegion`, `gp_propose_qlogei`,
+// `nparego_scalarize`, `pareto_hv_2d`, `ProxyGate` Spearman >= 0.6, `sobol_point`)!
+//
+// Optimizes the REAL Multi-Objective frontier of our Strictly Black-Box P3 Livestream Ad Engine:
+//   - Objective 0 (`J_perc`, HIGH perceptual priority w_perc in [0.65, 0.85]):
+//       400 * fg_bleed + 0.55 * (1 - static_rec) + 0.30 * (1 - bot_rec)
+//       + 0.045 * uv_drift_px + 0.35 * uv_jump
+//   - Objective 1 (`J_perf`, gamer resource pressure / FPS smoothness w_perf = 1 - w_perc):
+//       p3_ms / 16.667 + 0.50 * max(0, (p3_ms - 6.0) / 6.0)^2
+//
+// Multi-Fidelity Protocol:
+//   1. Pre-render real GPU Vulkan frames ONCE across all 3 cinema scenes (Plaza/HUD, Banner Destruction, Mirror Bots):
+//        - Low-Fidelity Bank (`f_lo`): 480x270 x 36 frames (~8x faster per eval!)
+//        - High-Fidelity Bank (`f_hi`): 960x540 x 72 frames (production resolution!)
+//   2. Sobol(12) + TuRBO qLogNParEGO(28) = 40 Low-Fidelity evaluations optimizing perceptual-priority scalarizations.
+//   3. Mandatory `gfork_opt::ProxyGate` calibration (`Spearman rho >= 0.6`): promote top 12 diverse Pareto/knee
+//      candidates to FULL 960x540 High-Fidelity evaluation; if ProxyGate trips, run direct High-Fidelity BO!
+//   4. Report exact 2D Hypervolume (`pareto_hv_2d`) lift vs Pass-2 baseline and print the winning Perceptual-Knee config!
+import std, time, gpu;
+import gfork_opt from "../../packages/gfork_opt";
+import world, gsim, render_gpu, p3_ml;
+
+const DIM: i64 = 8;
+
+root struct FrameBank {
+    w:     i64      = 0,
+    h:     i64      = 0,
+    nf:    i64      = 0,
+    fbs:   u32[>..] = [],
+    gbufs: u32[>..] = [],
+}
+
+struct EvalMetrics {
+    j_perc:     f64 = 10.0,
+    j_perf:     f64 = 10.0,
+    static_rec: f64 = 0.0,
+    bot_rec:    f64 = 0.0,
+    fg_bleed:   f64 = 1.0,
+    uv_drift:   f64 = 0.0,
+    uv_jump:    f64 = 0.0,
+    p3_ms:      f64 = 0.0,
+}
+
+pure fn decode_cfg(x: const f64[:]) -> p3_ml::P3TuneConfig {
+    let gs: i64 = if x[0] < 0.333 { 2 } else if x[0] < 0.666 { 3 } else { 4 };
+    return p3_ml::P3TuneConfig {
+        grid_stride:       gs,
+        surf_thresh:       0.15 + clamp(x[1], 0.0, 1.0) * 0.40,   // [0.15, 0.55]
+        double_check_band: 0.25 + clamp(x[2], 0.0, 1.0) * 1.95,   // [0.25, 2.20]
+        occ_bias:         -0.45 + clamp(x[3], 0.0, 1.0) * 0.90,   // [-0.45, +0.45]
+        carrier_min:       (4.0 + clamp(x[4], 0.0, 1.0) * 11.0 + 0.5) as! i64, // [4, 15]
+        stat_cut:          1.5  + clamp(x[5], 0.0, 1.0) * 12.5,   // [1.5, 14.0]
+        stat_beta:         0.04 + clamp(x[6], 0.0, 1.0) * 0.46,   // [0.04, 0.50]
+        bot_cut:           4.0  + clamp(x[7], 0.0, 1.0) * 20.0,   // [4.0, 24.0]
+        crater_lock:       0.72,
+    };
+}
+
+fn capture_bank(ctx: const gpu::DeviceContext&, kern: const gpu::Kernel&,
+                w: i64, h: i64, frames_per_scene: i64, step_stride: i64, bank: FrameBank&) {
+    let tot_f = frames_per_scene * 3;
+    let npix = w * h;
+    bank.w = w; bank.h = h; bank.nf = tot_f;
+    bank.fbs.resize(tot_f * npix, 0);
+    bank.gbufs.resize(tot_f * npix, 0);
+
+    let d_macro,  o1 = gpu::alloc<u32>(ctx, world::MACRO_N);
+    let d_bricks, o2 = gpu::alloc<u32>(ctx, world::MAX_BRICKS * world::BRICK_U32S);
+    let d_scene,  o3 = gpu::alloc<f32>(ctx, render_gpu::SCENE_F_LEN);
+    let d_cctv,   o4 = gpu::alloc<u32>(ctx, render_gpu::CCTV_W * render_gpu::CCTV_H);
+    let d_cctv_g, o5 = gpu::alloc<u32>(ctx, render_gpu::CCTV_W * render_gpu::CCTV_H);
+    let d_fb,     o6 = gpu::alloc<u32>(ctx, npix);
+    let d_gbuf,   o7 = gpu::alloc<u32>(ctx, npix);
+    assert(o1 && o2 && o3 && o4 && o5 && o6 && o7);
+    defer gpu::free<u32>(d_macro);
+    defer gpu::free<u32>(d_bricks);
+    defer gpu::free<f32>(d_scene);
+    defer gpu::free<u32>(d_cctv);
+    defer gpu::free<u32>(d_cctv_g);
+    defer gpu::free<u32>(d_fb);
+    defer gpu::free<u32>(d_gbuf);
+
+    var scene_f: f32[>..] = []; scene_f.resize(render_gpu::SCENE_F_LEN, 0.0);
+    var host_fb: u32[>..] = []; host_fb.resize(npix, 0);
+    var host_gb: u32[>..] = []; host_gb.resize(npix, 0);
+    var aw = world::ArenaWorld {};
+    var st = gsim::ArenaSim {};
+
+    var out_fi: i64 = 0;
+    for sc in 1..4 {
+        world::build_sector09(aw);
+        gsim::sim_init_scene(st, 909, sc as! i32);
+        gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
+        gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
+        aw.dirty_gpu = false;
+
+        // Warm up scene slightly so rockets/bots/banner craters are actively in motion
+        let total_sim = frames_per_scene * step_stride;
+        for f in 0..total_sim {
+            for _ in 0..4 {
+                let inp = gsim::demo_director_input(st);
+                gsim::sim_step(st, aw, inp);
+            }
+            if (f % step_stride) != 0 { continue; }
+            if aw.dirty_gpu {
+                gpu::upload_slice<u32>(ctx, d_macro, aw.macro_grid[..]);
+                gpu::upload_slice<u32>(ctx, d_bricks, aw.bricks[..]);
+                aw.dirty_gpu = false;
+            }
+            render_gpu::pack_scene_uniforms(st, aw, true, scene_f[..]);
+            gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
+            let args1: u64[14] = [
+                gpu::arg_u32(render_gpu::CCTV_W as! u32),
+                gpu::arg_u32(render_gpu::CCTV_H as! u32),
+                gpu::buf_ptr<u32>(d_macro),  gpu::arg_u32(world::MACRO_N as! u32),
+                gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
+                gpu::buf_ptr<f32>(d_scene),  gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
+                gpu::buf_ptr<u32>(d_cctv),   gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
+                gpu::buf_ptr<u32>(d_cctv),   gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
+                gpu::buf_ptr<u32>(d_cctv_g), gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
+            ];
+            let gx1 = ((render_gpu::CCTV_W + 15) / 16) as! u32;
+            let gy1 = ((render_gpu::CCTV_H + 15) / 16) as! u32;
+            var p1 = gpu::begin_compute(ctx);
+            gpu::dispatch(p1, kern, gx1, gy1, 1, 16, 16, 1, 0, args1[..]);
+            let _, _ = gpu::end_compute(p1);
+
+            render_gpu::pack_scene_uniforms(st, aw, false, scene_f[..]);
+            gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
+            let args2: u64[14] = [
+                gpu::arg_u32(w as! u32),
+                gpu::arg_u32(h as! u32),
+                gpu::buf_ptr<u32>(d_macro),  gpu::arg_u32(world::MACRO_N as! u32),
+                gpu::buf_ptr<u32>(d_bricks), gpu::arg_u32((world::MAX_BRICKS * world::BRICK_U32S) as! u32),
+                gpu::buf_ptr<f32>(d_scene),  gpu::arg_u32(render_gpu::SCENE_F_LEN as! u32),
+                gpu::buf_ptr<u32>(d_cctv),   gpu::arg_u32((render_gpu::CCTV_W * render_gpu::CCTV_H) as! u32),
+                gpu::buf_ptr<u32>(d_fb),     gpu::arg_u32(npix as! u32),
+                gpu::buf_ptr<u32>(d_gbuf),   gpu::arg_u32(npix as! u32),
+            ];
+            let gx2 = ((w + 15) / 16) as! u32;
+            let gy2 = ((h + 15) / 16) as! u32;
+            var p2 = gpu::begin_compute(ctx);
+            gpu::dispatch(p2, kern, gx2, gy2, 1, 16, 16, 1, 0, args2[..]);
+            let _, _ = gpu::end_compute(p2);
+
+            gpu::readback_u32s(ctx, d_fb, host_fb[..]);
+            gpu::readback_u32s(ctx, d_gbuf, host_gb[..]);
+            let off = out_fi * npix;
+            copy_from<u32>(bank.fbs[off..(off + npix)], host_fb[..]);
+            copy_from<u32>(bank.gbufs[off..(off + npix)], host_gb[..]);
+            out_fi += 1;
+        }
+    }
+}
+
+fn eval_cfg_on_bank(bank: const FrameBank&, cfg: const p3_ml::P3TuneConfig&,
+                    ad_bank: const SharedPage<u8>&,
+                    p3_st: p3_ml::P3StreamEngine&,
+                    out_fb: u32[:], matte: u8[:]) -> EvalMetrics {
+    let npix = bank.w * bank.h;
+    let fpsc = bank.nf / 3;
+    var tot_ms: f64 = 0.0;
+    var tot_drift: f64 = 0.0;
+    var tot_jump: f64 = 0.0;
+    var gt_stat: i64 = 0; var hit_stat: i64 = 0;
+    var gt_bot: i64 = 0;  var hit_bot: i64 = 0;
+    var gt_fg: i64 = 0;   var bleed_fg: i64 = 0;
+
+    for fi in 0..bank.nf {
+        // Reset tracker cleanly at each scene boundary so scenes don't cross-contaminate slots!
+        if (fi % fpsc) == 0 { p3_ml::engine_reset_cfg(p3_st, cfg); }
+        let off = fi * npix;
+        let tel = p3_ml::p3_translate_stream_frame(bank.fbs[off..(off + npix)], bank.w, bank.h, fi,
+                                                   ad_bank, p3_st, out_fb, matte);
+        tot_ms += tel.pipe_ms;
+        tot_drift += tel.uv_drift_px;
+        tot_jump += tel.uv_jump;
+        for i in 0..npix {
+            let gb = bank.gbufs[off + i];
+            let sid = gb & 15;
+            let is_fg = (gb >> 4) & 1;
+            let mv = matte[i];
+            if sid >= 1 && sid <= 4 {
+                gt_stat += 1;
+                if mv == 1 { hit_stat += 1; }
+            } else if sid >= 6 && sid <= 9 {
+                gt_bot += 1;
+                if mv == 2 { hit_bot += 1; }
+            }
+            if is_fg != 0 {
+                gt_fg += 1;
+                if mv == 1 || mv == 2 { bleed_fg += 1; }
+            }
+        }
+    }
+    let avg_ms = tot_ms / max(1, bank.nf);
+    let avg_drift = tot_drift / max(1, bank.nf);
+    let avg_jump = tot_jump / max(1, bank.nf);
+    let srec = (hit_stat as f64) / max(1, gt_stat);
+    let brec = (hit_bot as f64) / max(1, gt_bot);
+    let bleed = (bleed_fg as f64) / max(1, gt_fg);
+
+    // Objective 0: Perceptual Disruption Cost (heavily penalizes FG bleed, recall gaps, UV swim & crater collapse!)
+    let j_perc = 400.0 * bleed + 0.55 * (1.0 - srec) + 0.30 * (1.0 - brec)
+                 + 0.045 * avg_drift + 0.35 * avg_jump;
+    // Objective 1: Gamer Resource Pressure / Smoothness Loss (fraction of 60Hz budget + cliff > 6 ms!)
+    let over = max(0.0, (avg_ms - 6.0) / 6.0);
+    let j_perf = (avg_ms / 16.667) + 0.50 * over * over;
+
+    return EvalMetrics {
+        j_perc: j_perc, j_perf: j_perf,
+        static_rec: srec * 100.0, bot_rec: brec * 100.0, fg_bleed: bleed * 100.0,
+        uv_drift: avg_drift, uv_jump: avg_jump, p3_ms: avg_ms,
+    };
+}
+
+fn print_cfg_row(tag: const u8[:], cfg: const p3_ml::P3TuneConfig&, m: const EvalMetrics&) {
+    let e2e_fps = 1000.0 / (4.1 + m.p3_ms); // against ~4.1 ms avg 540p GPU E2E
+    print(tag, " J_perc=", m.j_perc, " J_perf=", m.j_perf,
+          " | p3_ms=", m.p3_ms, " (~", (e2e_fps as! i64), " streamFPS)",
+          " static=", m.static_rec, "% bot=", m.bot_rec, "% bleed=", m.fg_bleed, "%",
+          " drift=", m.uv_drift, "px jump=", m.uv_jump,
+          " | stride=", cfg.grid_stride, " sth=", cfg.surf_thresh, " dc=", cfg.double_check_band,
+          " ob=", cfg.occ_bias, " cmin=", cfg.carrier_min, " scut=", cfg.stat_cut,
+          " sbeta=", cfg.stat_beta, " bcut=", cfg.bot_cut);
+}
+
+fn main() {
+    let t_start = clock();
+    let ctx, ok_gpu = gpu::open_backend(0, gpu::Backend.Vulkan);
+    assert(ok_gpu);
+    defer gpu::close(ctx);
+    let bdl = gpu_bundle(render_gpu::k_render_arena);
+    let kern, kok = gpu::load_bundle(ctx, bdl, "k_render_arena");
+    defer gpu::unload(kern);
+    assert(kok);
+
+    let ad_bank, ok_ad = p3_ml::build_ad_bank_shared();
+    defer shared_release<u8>(ad_bank);
+    assert(ok_ad);
+
+    print("=== MF-MOBO STAGE 0: CAPTURING LIVE 3-SCENE GPU FRAMEBANKS (270p Lo-Fid + 540p Hi-Fid) ===");
+    var bank_lo = FrameBank {};
+    capture_bank(ctx, kern, 480, 270, 12, 4, bank_lo);
+    var bank_hi = FrameBank {};
+    capture_bank(ctx, kern, 960, 540, 24, 3, bank_hi);
+    print("CAPTURED_BANKS lo=480x270x", bank_lo.nf, " hi=960x540x", bank_hi.nf, " in ", clock() - t_start, "s");
+
+    var p3_lo = p3_ml::P3StreamEngine {}; p3_ml::engine_init(p3_lo, 480, 270);
+    var p3_hi = p3_ml::P3StreamEngine {}; p3_ml::engine_init(p3_hi, 960, 540);
+    var out_lo: u32[>..] = []; out_lo.resize(480 * 270, 0);
+    var mat_lo: u8[>..]  = []; mat_lo.resize(480 * 270, 0);
+    var out_hi: u32[>..] = []; out_hi.resize(960 * 540, 0);
+    var mat_hi: u8[>..]  = []; mat_hi.resize(960 * 540, 0);
+
+    // ---- BASELINE (Pass-2 Default Config) on High-Fidelity ----
+    let base_cfg = p3_ml::default_pass2_cfg();
+    let base_hi = eval_cfg_on_bank(bank_hi, base_cfg, ad_bank, p3_hi, out_hi[..], mat_hi[..]);
+    let _ = eval_cfg_on_bank(bank_lo, base_cfg, ad_bank, p3_lo, out_lo[..], mat_lo[..]);
+    print("=== PASS-2 BASELINE (960x540 3-Scene Hi-Fid) ===");
+    print_cfg_row("BASELINE_HI", base_cfg, base_hi);
+
+    // ---- MF-MOBO STAGE 1: Low-Fidelity Sobol(12) + TuRBO qLogNParEGO(28) = 40 Evals ----
+    let n_init: i64 = 12;
+    let n_bo: i64   = 28;
+    let n_lo: i64   = n_init + n_bo;
+    var xs_lo: f64[>..] = []; xs_lo.resize(n_lo * DIM, 0.0);
+    var y0_lo: f64[>..] = []; y0_lo.resize(n_lo, 0.0);
+    var y1_lo: f64[>..] = []; y1_lo.resize(n_lo, 0.0);
+    var sc_lo: f64[>..] = []; sc_lo.resize(n_lo, 0.0);
+    var tr = gfork_opt::TurboRegion {};
+    gfork_opt::turbo_init(tr, DIM);
+    var gp = gfork_opt::GpModel {};
+    gfork_opt::gp_init(gp, DIM, 0, 128);
+
+    // Asymmetric perceptual-priority scalarization: w_perc = 0.75, w_perf = 0.25 (baseline knee target)
+    let w_knee: f64[2] = [0.75, 0.25];
+    var x_cur: f64[8] = [0.0; 8];
+    var ys_pair: f64[2] = [0.0, 0.0];
+    var w_step: f64[2] = [0.75, 0.25];
+
+    print("=== MF-MOBO STAGE 1: LOW-FIDELITY SOBOL(12) + TuRBO qLogNParEGO(28) ===");
+    for it in 0..n_lo {
+        if it < n_init {
+            gfork_opt::sobol_point((it + 1) as! u32, DIM, 0x90953, x_cur[..]);
+        } else {
+            // Perceptual-priority Dirichlet/Sobol weights concentrated in w_perc in [0.60, 0.88]!
+            var u_w: f64[1] = [0.0];
+            gfork_opt::sobol_point((it + 101) as! u32, 1, 0xBEEF, u_w[..]);
+            w_step[0] = 0.60 + 0.28 * u_w[0];
+            w_step[1] = 1.0 - w_step[0];
+            // Re-scalarize observed Lo-Fid points under this step's qLogNParEGO weights & fit ARD Matern-5/2 GP!
+            var best_s = 1e30;
+            for j in 0..it {
+                ys_pair[0] = y0_lo[j]; ys_pair[1] = y1_lo[j];
+                let sj = gfork_opt::nparego_scalarize(ys_pair[..], w_step[..], 0.05);
+                sc_lo[j] = sj;
+                if sj < best_s { best_s = sj; }
+            }
+            let _ = gfork_opt::gp_fit(gp, xs_lo[0..(it * DIM)], sc_lo[0..it], it, 12);
+            let _ = gfork_opt::gp_propose_qlogei(gp, tr, best_s, (it * 7919 + 17) as! u32, 192, x_cur[..]);
+        }
+        let cfg = decode_cfg(x_cur[..]);
+        let m = eval_cfg_on_bank(bank_lo, cfg, ad_bank, p3_lo, out_lo[..], mat_lo[..]);
+        for d in 0..DIM { xs_lo[it * DIM + d] = x_cur[d]; }
+        y0_lo[it] = m.j_perc;
+        y1_lo[it] = m.j_perf;
+        ys_pair[0] = m.j_perc; ys_pair[1] = m.j_perf;
+        let s_knee = gfork_opt::nparego_scalarize(ys_pair[..], w_knee[..], 0.05);
+        gfork_opt::turbo_update(tr, x_cur[..], s_knee);
+    }
+    let hv_lo = gfork_opt::pareto_hv_2d(y0_lo[..], y1_lo[..], 1.5, 1.5);
+    print("LO_FID_DONE evals=", n_lo, " hv_2d=", hv_lo, " tr_restarts=", tr.restarts, " elapsed=", clock() - t_start, "s");
+
+    // ---- MF-MOBO STAGE 2: Select Top 12 Diverse Pareto / Knee Candidates -> Promote to FULL 960x540 Hi-Fid! ----
+    var chosen: bool[40] = [false; 40];
+    var prom_idx: i64[>..] = [];
+    // Pick best across 12 perceptual-vs-FPS weight slices (covering Speed-First to Ultra-Perceptual!)
+    let w_grid: f64[12] = [0.95, 0.90, 0.85, 0.80, 0.78, 0.75, 0.72, 0.68, 0.62, 0.50, 0.35, 0.20];
+    for wi in 0..12 {
+        w_step[0] = w_grid[wi]; w_step[1] = 1.0 - w_grid[wi];
+        var best_i: i64 = -1; var best_v = 1e30;
+        for j in 0..n_lo {
+            if chosen[j] { continue; }
+            ys_pair[0] = y0_lo[j]; ys_pair[1] = y1_lo[j];
+            let v = gfork_opt::nparego_scalarize(ys_pair[..], w_step[..], 0.05);
+            if v < best_v { best_v = v; best_i = j; }
+        }
+        if best_i >= 0 {
+            chosen[best_i] = true;
+            prom_idx.push(best_i);
+        }
+    }
+
+    let n_prom = prom_idx.len;
+    var lo_cal: f64[>..] = [];
+    var hi_cal: f64[>..] = [];
+    var y0_hi: f64[>..]  = [];
+    var y1_hi: f64[>..]  = [];
+    var hi_metrics: EvalMetrics[>..] = [];
+    var hi_cfgs: p3_ml::P3TuneConfig[>..] = [];
+
+    print("=== MF-MOBO STAGE 2: HIGH-FIDELITY (960x540) PROMOTION & ProxyGate CALIBRATION ===");
+    for pi in 0..n_prom {
+        let idx = prom_idx[pi];
+        let cfg = decode_cfg(xs_lo[(idx * DIM)..((idx + 1) * DIM)]);
+        let m = eval_cfg_on_bank(bank_hi, cfg, ad_bank, p3_hi, out_hi[..], mat_hi[..]);
+        hi_cfgs.push(cfg);
+        hi_metrics.push(m);
+        y0_hi.push(m.j_perc);
+        y1_hi.push(m.j_perf);
+        ys_pair[0] = y0_lo[idx]; ys_pair[1] = y1_lo[idx];
+        lo_cal.push(gfork_opt::nparego_scalarize(ys_pair[..], w_knee[..], 0.05));
+        ys_pair[0] = m.j_perc; ys_pair[1] = m.j_perf;
+        hi_cal.push(gfork_opt::nparego_scalarize(ys_pair[..], w_knee[..], 0.05));
+        print_cfg_row(str("HI_CAND_", pi)[..], cfg, m);
+    }
+
+    // Mandatory Spearman >= 0.6 Lying-Proxy Circuit Breaker (`gfork_opt::ProxyGate`)!
+    var pg = gfork_opt::ProxyGate {};
+    let pg_ok, rho, worst_err = gfork_opt::proxy_gate_check_calibration(pg, lo_cal[..], hi_cal[..], 0.60);
+    print("PROXY_GATE_RESULT ok=", pg_ok, " spearman_rho=", rho, " worst_rel_err=", worst_err, " tripped=", pg.disabled);
+
+    // If ProxyGate tripped (Spearman < 0.6), automatically run 6 direct Hi-Fid qLogNParEGO recovery evals!
+    if !pg_ok {
+        print("PROXY_GATE_TRIPPED -> Running 6 direct 960x540 Hi-Fid qLogNParEGO recovery evals!");
+        var xs_hi_d: f64[>..] = [];
+        var sc_hi_d: f64[>..] = [];
+        var tr_hi = gfork_opt::TurboRegion {};
+        gfork_opt::turbo_init(tr_hi, DIM);
+        for pi in 0..n_prom {
+            let idx = prom_idx[pi];
+            for d in 0..DIM { xs_hi_d.push(xs_lo[idx * DIM + d]); }
+            sc_hi_d.push(hi_cal[pi]);
+            gfork_opt::turbo_update(tr_hi, xs_lo[(idx * DIM)..((idx + 1) * DIM)], hi_cal[pi]);
+        }
+        var gp_hi = gfork_opt::GpModel {};
+        gfork_opt::gp_init(gp_hi, DIM, 0, 64);
+        for ri in 0..6 {
+            let cur_n = sc_hi_d.len;
+            var best_s = 1e30;
+            for k in 0..cur_n { if sc_hi_d[k] < best_s { best_s = sc_hi_d[k]; } }
+            let _ = gfork_opt::gp_fit(gp_hi, xs_hi_d[..], sc_hi_d[..], cur_n, 14);
+            let _ = gfork_opt::gp_propose_qlogei(gp_hi, tr_hi, best_s, (ri * 4211 + 99) as! u32, 192, x_cur[..]);
+            let cfg = decode_cfg(x_cur[..]);
+            let m = eval_cfg_on_bank(bank_hi, cfg, ad_bank, p3_hi, out_hi[..], mat_hi[..]);
+            for d in 0..DIM { xs_hi_d.push(x_cur[d]); }
+            ys_pair[0] = m.j_perc; ys_pair[1] = m.j_perf;
+            let sv = gfork_opt::nparego_scalarize(ys_pair[..], w_knee[..], 0.05);
+            sc_hi_d.push(sv);
+            gfork_opt::turbo_update(tr_hi, x_cur[..], sv);
+            hi_cfgs.push(cfg);
+            hi_metrics.push(m);
+            y0_hi.push(m.j_perc);
+            y1_hi.push(m.j_perf);
+            print_cfg_row(str("HI_REC_", ri)[..], cfg, m);
+        }
+    }
+
+    // ---- STAGE 3: Exact 2D Hypervolume (`pareto_hv_2d`) & Non-Dominated Pareto Front Summary ----
+    let base_y0: f64[1] = [base_hi.j_perc];
+    let base_y1: f64[1] = [base_hi.j_perf];
+    let hv_base = gfork_opt::pareto_hv_2d(base_y0[..], base_y1[..], 1.5, 1.5);
+    let hv_mobo = gfork_opt::pareto_hv_2d(y0_hi[..], y1_hi[..], 1.5, 1.5);
+    let hv_lift_pct = (hv_mobo - hv_base) * 100.0 / max(1e-9, hv_base);
+    print("=== MF-MOBO PARETO FRONTIER SUMMARY (Ref = (1.5, 1.5)) ===");
+    print("HYPERVOLUME_2D baseline=", hv_base, " mf_mobo=", hv_mobo, " lift=", hv_lift_pct, "% total_sec=", clock() - t_start);
+
+    // Find best Perceptual-Priority Knee (w_perc = 0.75, w_perf = 0.25) AND print all Non-Dominated Pareto Points!
+    var best_k: i64 = 0; var best_kv = 1e30;
+    let nh = hi_metrics.len;
+    for i in 0..nh {
+        var dom = false;
+        for j in 0..nh {
+            if j == i { continue; }
+            if y0_hi[j] <= y0_hi[i] && y1_hi[j] <= y1_hi[i] && (y0_hi[j] < y0_hi[i] || y1_hi[j] < y1_hi[i]) {
+                dom = true; break;
+            }
+        }
+        if !dom {
+            print_cfg_row(str("PARETO_ND_", i)[..], hi_cfgs[i], hi_metrics[i]);
+        }
+        ys_pair[0] = y0_hi[i]; ys_pair[1] = y1_hi[i];
+        let kv = gfork_opt::nparego_scalarize(ys_pair[..], w_knee[..], 0.05);
+        if kv < best_kv { best_kv = kv; best_k = i; }
+    }
+    print("=== RECOMMENDED PERCEPTUAL-KNEE WINNER (w_perc=0.75, w_perf=0.25) ===");
+    print_cfg_row("WINNER_KNEE", hi_cfgs[best_k], hi_metrics[best_k]);
+}

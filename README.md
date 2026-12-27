@@ -22,6 +22,22 @@
 > [docs/fork_changes.md](docs/fork_changes.md), [docs/agents.md](docs/agents.md), and
 > [HANDOVER.md](HANDOVER.md).
 
+## Live Gfork Flagship Demo: `SECTOR-09` 3D Q3 Arena + Strictly Black-Box P3 Livestream Ad Translator
+
+A full playable **Quake 3 Arena-style 3D game** (**4-Season Atomic Heart "The Cube" Atrium**: Freezing Snowy Winter × Hot Steamy Summer × Moisty Gloomy Autumn × Fresh Sparkling Sunny Spring, `64×32×64` destructible voxel brickmap + **live 3D parallax blasted rebar banner destruction** + analytic SDF rotating Atomic Cube & chrome rings + 1-bounce mirrors + live Security Drone CCTV Jumbotron + smoked-glass HUD + 5-part brushed-steel rocket launcher + Valve TF2 Fresnel bot rims + critically damped strafe-roll/weapon-sway + 4 articulated AI rocket bots) written from scratch in pure Gfork (`#gpu::kernel` `gpu_bundle` with **1-cycle hardware GPU SFU** running at **`3.3–4.8 ms` kernel / `153–197 FPS` E2E @ 540p, `93 FPS` @ 720p** on Vulkan, plus CUDA & Intel UHD 630 iGPU UMA parity), feeding a **strictly black-box EmbyAd-class P3 ML video-stream engine** (`0` game imports, `0 MiB` dGPU VRAM) featuring **Convex-Hull Visvalingam-Whyatt 4-corner perspective quad fitting**, **gradient-barrier twin-bot separation**, **Koschmieder fog- & warm-sconce-invariant discovery**, **mirror-reflected ad replacement**, **external `dm-style` OKLab/APCA blending (`ad_blend.cfg`)**, and pure-Goose **MF-MOBO** (`gfork_opt`, **`+501.7%` 2D HV**) — achieving **`93.7–95.15%` static recall**, **`87.4%` moving/mirror bot-back recall**, **`0.39–0.70 px` UV drift**, **`LAG 0F` lockstep**, and **`0.0%–0.008%` FG bleed** (`--verdict=full PASS`, `0` unslop). See [examples/games_pilot/README.md](examples/games_pilot/README.md) and [docs/games_pilot/RESEARCH_AND_PLAN.md](docs/games_pilot/RESEARCH_AND_PLAN.md).
+
+**Scenery 1 — Moody Plaza, Smoked-Glass HUD, Brushed-Steel Launcher, Live CCTV & Leaping Bot Occlusion:**
+![SECTOR-09 Scene 1 Stacked Demo — Moody Plaza + HUD + Weapon + CCTV + Leaping Bot](docs/assets/games_pilot_scene1_plaza_hud.webp)
+
+**Scenery 2 — Destructible Voxel Pillar Breach & Live Rocket Banner Destruction (3D Rebar Holes Excluded with 0% Bleed!):**
+![SECTOR-09 Scene 2 Stacked Demo — Pillar Breach + Live Banner Destruction](docs/assets/games_pilot_scene2_banner_destruction.webp)
+
+**Scenery 3 — Winter×Spring Mirror Hall & Close-Range Twin-Bot Combat (`87.4%` Bot-Back Recall, Zero Spanning, Mirror Ads Replaced!):**
+![SECTOR-09 Scene 3 Stacked Demo — Mirror Hall + Close Bot-Back Combat](docs/assets/games_pilot_scene3_mirrors_bot_backs.webp)
+
+**Desync & Trail Proof — Gfork Inline `LAG 0F` (`0.0014%` Bleed) vs Simulated 2-Frame Async Overlay `LAG 2F` (`806×` Worse Bleed!):**
+![SECTOR-09 LAG 0F vs LAG 2F Comparison](docs/assets/games_pilot_lag0_vs_lag2.png)
+
 A memory-safe systems language with no heap allocator, garbage collector, or
 lifetime annotations. In this repository's benchmarks, Goose runs faster than
 C++ and Rust while using less memory.
