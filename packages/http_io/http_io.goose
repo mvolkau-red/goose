@@ -77,8 +77,13 @@ extern fn ior_stats(h: i64, out48: u8[:]) -> bool = "goose_ior_stats";
 extern fn ior_wait(h: i64, ev_kinds: i64[>..]&, ev_slots: i64[>..]&, ev_gens: i64[>..]&,
                    ev_aux: i64[>..]&, ev_lens: i64[>..]&, timeout_ms: i64) -> i64 = "goose_ior_wait";
 extern fn ior_connect(h: i64, host: const u8[:], port: i64, timeout_ms: i64) -> i64 = "goose_ior_connect";
+extern fn ior_set_keep_fd(h: i64, on: bool) -> bool = "goose_ior_set_keep_fd";
+extern fn ior_promote_recv(h: i64, slot: i64, gen: i64) -> bool = "goose_ior_promote_recv";
 extern fn ior_enable_ktls(h: i64, slot: i64, gen: i64, is_tx: bool,
                           key: const u8[:], iv: const u8[:], salt: const u8[:], rec_seq: const u8[:]) -> bool = "goose_ior_enable_ktls";
+extern fn ior_enable_ktls_ex(h: i64, slot: i64, gen: i64, is_tx: bool,
+                             key: const u8[:], iv: const u8[:], salt: const u8[:], rec_seq: const u8[:]) -> i64 = "goose_ior_enable_ktls_ex";
+extern fn ior_send_tls_ctrl(h: i64, slot: i64, gen: i64, rec_type: i64, data: const u8[:]) -> bool = "goose_ior_send_tls_ctrl";
 extern fn ior_copy_nt_crc32c(init_crc: u32, dst: u8[:], src: const u8[:]) -> u32 = "goose_ior_copy_nt_crc32c";
 
 fn loop_new(max_conns: i64 = 1024) -> i64 { return loop_new_raw(max_conns); }

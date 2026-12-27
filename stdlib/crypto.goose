@@ -493,6 +493,7 @@ fn hkdf_expand(prk: const u8[:], info: const u8[:], out_len: i64, out: u8[>..]&)
     var rem = out_len;
     var ctr: u8      = 1;
     var msg: u8[>..] = [];
+    defer { secure_zero(prev[..]); secure_zero(msg[..]); }
     while rem > 0 {
         msg.clear();
         if prev_len > 0 { msg.append(prev[0..prev_len]); }
@@ -511,6 +512,188 @@ fn hkdf_expand(prk: const u8[:], info: const u8[:], out_len: i64, out: u8[>..]&)
 fn hkdf_sha256(salt: const u8[:], ikm: const u8[:], info: const u8[:], out_len: i64, out: u8[>..]&) -> bool {
     let prk = hkdf_extract(salt, ikm);
     return hkdf_expand(prk[..], info, out_len, out);
+}
+
+// ---- FIPS 180-4 SHA-384, HMAC-SHA384 & RFC 8446 §7.1 TLS 1.3 HKDF-Expand-Label (`53B-TLS1`) ----
+
+const SHA384_IV: u64[8] = [
+    0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+    0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+];
+
+const SHA512_K: u64[80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+];
+
+pure fn sha384_block(h0: u64[8], blk: const u8[:], off: i64) -> u64[8] {
+    var h = h0;
+    var w: u64[80] = [0; 80];
+    for i in 0..16 {
+        w[i] = byte_swap(load_le64(blk, off + i * 8));
+    }
+    for i in 16..80 {
+        let s0 = rotr(w[i - 15], 1) ^ rotr(w[i - 15], 8) ^ (w[i - 15] >> 7);
+        let s1 = rotr(w[i - 2], 19) ^ rotr(w[i - 2], 61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3];
+    var e = h[4]; var f = h[5]; var g = h[6]; var hh = h[7];
+    for i in 0..80 {
+        let S1 = rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41);
+        let ch = (e & f) ^ ((~e) & g);
+        let t1 = hh + S1 + ch + SHA512_K[i] + w[i];
+        let S0 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = S0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    return h;
+}
+
+pure fn sha384_finish(h0: u64[8], msg: const u8[:], total_len: i64) -> u8[48] {
+    var h = h0;
+    var off: i64 = 0;
+    while off + 128 <= msg.len {
+        h = sha384_block(h, msg, off);
+        off += 128;
+    }
+    let rem = msg.len - off;
+    var tail: u8[256] = [0; 256];
+    for i in 0..rem { tail[i] = msg[off + i]; }
+    tail[rem] = 0x80;
+    let total_blk: i64 = if rem >= 112 { 256 } else { 128 };
+    let bits: u64 = (total_len as! u64) * 8;
+    let lo_off = total_blk - 8;
+    for i in 0..8 {
+        tail[lo_off + i] = ((bits >> (((7 - i) * 8) as! u64)) & 255) as! u8;
+    }
+    h = sha384_block(h, tail[..], 0);
+    if total_blk == 256 { h = sha384_block(h, tail[..], 128); }
+    var out: u8[48] = [0; 48];
+    for i in 0..6 {
+        let v = h[i];
+        for j in 0..8 {
+            out[i * 8 + j] = ((v >> (((7 - j) * 8) as! u64)) & 255) as! u8;
+        }
+    }
+    return out;
+}
+
+pure fn sha384(msg: const u8[:]) -> u8[48] {
+    return sha384_finish(SHA384_IV, msg, msg.len);
+}
+
+pure fn hmac_sha384(key: const u8[:], msg: const u8[:]) -> u8[48] {
+    var kblk: u8[128] = [0; 128];
+    if key.len > 128 {
+        let kh = sha384(key);
+        for i in 0..48 { kblk[i] = kh[i]; }
+    } else {
+        for i in 0..key.len { kblk[i] = key[i]; }
+    }
+    var ipad: u8[128] = [0; 128];
+    var opad: u8[128] = [0; 128];
+    for i in 0..128 {
+        ipad[i] = kblk[i] ^ 0x36;
+        opad[i] = kblk[i] ^ 0x5c;
+    }
+    let ih = sha384_finish(sha384_block(SHA384_IV, ipad[..], 0), msg, 128 + msg.len);
+    return sha384_finish(sha384_block(SHA384_IV, opad[..], 0), ih[..], 128 + 48);
+}
+
+fn hkdf_expand_sha384(prk: const u8[:], info: const u8[:], out_len: i64, out: u8[>..]&) -> bool {
+    if out_len < 0 || out_len > 255 * 48 { return false; }
+    var prev:     u8[48] = [0; 48];
+    var prev_len: i64    = 0;
+    var rem = out_len;
+    var ctr: u8      = 1;
+    var msg: u8[>..] = [];
+    defer { secure_zero(prev[..]); secure_zero(msg[..]); }
+    while rem > 0 {
+        msg.clear();
+        if prev_len > 0 { msg.append(prev[0..prev_len]); }
+        msg.append(info);
+        msg.push(ctr);
+        prev = hmac_sha384(prk, msg[..]);
+        prev_len = 48;
+        let take = min(rem, 48);
+        out.append(prev[0..take]);
+        rem -= take;
+        ctr += 1;
+    }
+    return true;
+}
+
+// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)` for TLS 1.3 (auto-dispatches
+// SHA-256 on 32-byte secrets and SHA-384 on 48-byte secrets).
+fn hkdf_expand_label(secret: const u8[:], label: const u8[:], context: const u8[:],
+                     out_len: i64, out: u8[>..]&) -> bool {
+    if (secret.len != 32 && secret.len != 48) || out_len < 0 || out_len > 65535 ||
+       label.len > 249 || context.len > 255 {
+        return false;
+    }
+    var info: u8[>..] = [];
+    info.push(((out_len >> 8) & 0xFF) as! u8);
+    info.push((out_len & 0xFF) as! u8);
+    info.push((6 + label.len) as! u8);
+    info.append("tls13 ");
+    info.append(label);
+    info.push(context.len as! u8);
+    if context.len > 0 { info.append(context); }
+    if secret.len == 32 { return hkdf_expand(secret, info[..], out_len, out); }
+    return hkdf_expand_sha384(secret, info[..], out_len, out);
+}
+
+// Derives Linux kTLS AES-GCM-128 (32B secret -> 16B key) or AES-GCM-256 (48B secret -> 32B key)
+// key + 4-byte salt + 8-byte IV from a TLS 1.3 traffic secret (RFC 8446 §7.3).
+fn tls13_derive_ktls_keys(secret: const u8[:], key_out: u8[>..]&,
+                          salt4_out: u8[4]&, iv8_out: u8[8]&) -> bool {
+    key_out.clear();
+    let klen: i64 = if secret.len == 32 { 16 } else if secret.len == 48 { 32 } else { return false; };
+    if !hkdf_expand_label(secret, "key", "", klen, key_out) || key_out.len != klen {
+        secure_zero(key_out[..]);
+        key_out.clear();
+        return false;
+    }
+    var iv12: u8[>..] = [];
+    defer secure_zero(iv12[..]);
+    if !hkdf_expand_label(secret, "iv", "", 12, iv12) || iv12.len != 12 {
+        secure_zero(key_out[..]);
+        key_out.clear();
+        return false;
+    }
+    for i in 0..4 { salt4_out[i] = iv12[i]; }
+    for i in 0..8 { iv8_out[i] = iv12[4 + i]; }
+    return true;
+}
+
+// RFC 8446 §7.2 `KeyUpdate` next-generation application traffic secret derivation.
+fn tls13_update_traffic_secret(secret: const u8[:], next_out: u8[>..]&) -> bool {
+    next_out.clear();
+    if secret.len != 32 && secret.len != 48 { return false; }
+    return hkdf_expand_label(secret, "traffic upd", "", secret.len, next_out);
 }
 
 // ---- RFC 9562 UUID v4 (random) & UUID v7 (Unix ms timestamp + random) ----

@@ -186,6 +186,8 @@ fn bp_free<T>(p: bitmap_pool<T>&, slot: i64) {
     p.live -= 1;
 }
 
+pure fn bp_live<T>(p: const bitmap_pool<T>&) -> i64 = p.live;
+
 pure fn bp_is_live<T>(p: const bitmap_pool<T>&, slot: i64) -> bool {
     if slot < 0 || slot >= p.items.len { return false; }
     return ((p.l0[slot / 64] >> ((slot % 64) as! u64)) & 1) == 0;

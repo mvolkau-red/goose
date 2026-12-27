@@ -216,6 +216,15 @@ typedef struct {
     int (*SSL_shutdown)(void *ssl);
     int (*SSL_get_error)(const void *ssl, int ret);
     const char *(*SSL_get_version)(const void *ssl);
+    /* `53B-TLS1`: Handshake-dropped kTLS keylog + 0-ticket + cipher-id + key_update */
+    void (*SSL_CTX_set_keylog_callback)(void *ctx, void (*cb)(const void *ssl, const char *line));
+    int (*SSL_CTX_set_num_tickets)(void *ctx, size_t num_tickets);
+    int (*SSL_CTX_set_ciphersuites)(void *ctx, const char *str);
+    int (*SSL_set_ex_data)(void *ssl, int idx, void *data);
+    void *(*SSL_get_ex_data)(const void *ssl, int idx);
+    const void *(*SSL_get_current_cipher)(const void *ssl);
+    uint32_t (*SSL_CIPHER_get_id)(const void *c);
+    int (*SSL_key_update)(void *ssl, int updatetype);
 
     /* `53A-SEC-CRYPTO`: OWASP scrypt KDF & CSPRNG serial */
     int (*EVP_PBE_scrypt)(const char *pass, size_t passlen, const unsigned char *salt,
@@ -499,6 +508,14 @@ static void tc_load_once_impl(void) {
     LOAD_S(SSL_shutdown);
     LOAD_S(SSL_get_error);
     LOAD_S_OPT(SSL_get_version);
+    LOAD_S_OPT(SSL_CTX_set_keylog_callback);
+    LOAD_S_OPT(SSL_CTX_set_num_tickets);
+    LOAD_S_OPT(SSL_CTX_set_ciphersuites);
+    LOAD_S_OPT(SSL_set_ex_data);
+    LOAD_S_OPT(SSL_get_ex_data);
+    LOAD_S_OPT(SSL_get_current_cipher);
+    LOAD_S_OPT(SSL_CIPHER_get_id);
+    LOAD_S_OPT(SSL_key_update);
     LOAD_C_OPT(EVP_PBE_scrypt);
     LOAD_C_OPT(RAND_bytes);
 
@@ -678,7 +695,61 @@ typedef struct {
     void *rbio; /* encrypted bytes from network -> SSL */
     void *wbio; /* encrypted bytes from SSL -> network */
     int alpn_slot; /* -1 if none, else refcounted slot in g_tc_alpn_slots */
+    uint8_t ktls_cli_sec[48];
+    uint8_t ktls_srv_sec[48];
+    uint8_t ktls_cli_len;
+    uint8_t ktls_srv_len;
 } tc_conn_t;
+
+static int tc_hex_val(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static uint8_t tc_decode_hex_secret(const char *s, uint8_t out[48]) {
+    size_t len = 0;
+    while (s[len] && s[len] != ' ' && s[len] != '\r' && s[len] != '\n') len++;
+    if (len != 64 && len != 96) return 0;
+    size_t nb = len / 2;
+    for (size_t i = 0; i < nb; i++) {
+        int hi = tc_hex_val(s[i * 2]);
+        int lo = tc_hex_val(s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return (uint8_t)nb;
+}
+
+static void tc_keylog_cb(const void *ssl, const char *line) {
+    if (!ssl || !line || !g_tc.SSL_get_ex_data) return;
+    tc_conn_t *c = (tc_conn_t *)g_tc.SSL_get_ex_data(ssl, 0);
+    if (!c) return;
+    int is_cli = 0;
+    const char *p = NULL;
+    if (strncmp(line, "CLIENT_TRAFFIC_SECRET_0 ", 24) == 0) { is_cli = 1; p = line + 24; }
+    else if (strncmp(line, "SERVER_TRAFFIC_SECRET_0 ", 24) == 0) { is_cli = 0; p = line + 24; }
+    else if (strncmp(line, "CLIENT_TRAFFIC_SECRET_", 22) == 0 ||
+             strncmp(line, "SERVER_TRAFFIC_SECRET_", 22) == 0) {
+        /* Pipelined KeyUpdate rotated traffic secrets past _0: invalidate so caller stays on memory-BIO! */
+        tc_secure_zero(c->ktls_cli_sec, sizeof(c->ktls_cli_sec));
+        tc_secure_zero(c->ktls_srv_sec, sizeof(c->ktls_srv_sec));
+        c->ktls_cli_len = 0;
+        c->ktls_srv_len = 0;
+        return;
+    } else return;
+    while (*p && *p != ' ') p++;
+    if (*p != ' ') return;
+    p++;
+    uint8_t tmp[48];
+    uint8_t n = tc_decode_hex_secret(p, tmp);
+    if (n == 32 || n == 48) {
+        if (is_cli) { memcpy(c->ktls_cli_sec, tmp, n); c->ktls_cli_len = n; }
+        else { memcpy(c->ktls_srv_sec, tmp, n); c->ktls_srv_len = n; }
+    }
+    tc_secure_zero(tmp, sizeof(tmp));
+}
 
 uint64_t goose_tls_ctx_new(int32_t is_server, int32_t verify_peer, int32_t min_tls13,
                            gtc_sl_cu8 ca_pem, gtc_sl_cu8 cert_pem, gtc_sl_cu8 key_pem) {
@@ -887,6 +958,32 @@ int32_t goose_tls_ctx_set_alpn(uint64_t ctx_h, gtc_sl_cu8 protos) {
     return 1;
 }
 
+int32_t goose_tls_ctx_enable_ktls_keylog(uint64_t ctx_h) {
+    if (!ctx_h || !tc_ensure_loaded()) return 0;
+    void *ctx = (void *)(uintptr_t)ctx_h;
+    tc_pool_lock();
+    for (int k = 0; k < 4; k++) {
+        if (g_tc_client_ctx_pool[k] == ctx) {
+            tc_pool_unlock();
+            tc_set_err("tls_ctx_enable_ktls_keylog: cannot mutate pooled client context");
+            return 0;
+        }
+    }
+    tc_pool_unlock();
+    /* SSL_CTRL_MODE=33: PARTIAL_WRITE(1) | ACCEPT_MOVING_WRITE_BUFFER(2) | RELEASE_BUFFERS(0x10) */
+    (void)g_tc.SSL_CTX_ctrl(ctx, 33, 0x13L, NULL);
+    /* Suppress post-handshake NewSessionTicket so server TX rec_seq == 0 cleanly after handshake. */
+    if (!g_tc.SSL_CTX_set_num_tickets || g_tc.SSL_CTX_set_num_tickets(ctx, 0) != 1) return 0;
+    /* Prefer AES-GCM for Linux kTLS while keeping ChaCha20 fallback for memory-BIO peers. */
+    if (g_tc.SSL_CTX_set_ciphersuites) {
+        (void)g_tc.SSL_CTX_set_ciphersuites(
+            ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
+    }
+    if (!g_tc.SSL_CTX_set_keylog_callback || !g_tc.SSL_set_ex_data || !g_tc.SSL_get_ex_data) return 0;
+    g_tc.SSL_CTX_set_keylog_callback(ctx, tc_keylog_cb);
+    return 1;
+}
+
 uint64_t goose_tls_conn_new(uint64_t ctx_h, int32_t is_server, gtc_sl_cu8 sni, gtc_sl_cu8 alpn) {
     if (!ctx_h || !tc_ensure_loaded()) return 0;
     if (!tc_valid_sl(sni, 254) || !tc_valid_sl(alpn, 65535)) {
@@ -1004,6 +1101,7 @@ uint64_t goose_tls_conn_new(uint64_t ctx_h, int32_t is_server, gtc_sl_cu8 sni, g
     c->rbio = rbio;
     c->wbio = wbio;
     c->alpn_slot = -1;
+    if (g_tc.SSL_set_ex_data) (void)g_tc.SSL_set_ex_data(ssl, 0, c);
     if (is_server) {
         void *ctx = (void *)(uintptr_t)ctx_h;
         tc_pool_lock();
@@ -1024,6 +1122,8 @@ void goose_tls_conn_free(uint64_t h) {
     tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
     int slot = c->alpn_slot;
     if (c->ssl) g_tc.SSL_free(c->ssl);
+    tc_secure_zero(c->ktls_cli_sec, sizeof(c->ktls_cli_sec));
+    tc_secure_zero(c->ktls_srv_sec, sizeof(c->ktls_srv_sec));
     if (slot >= 0 && slot < TC_MAX_ALPN_CTXS) {
         tc_pool_lock();
         if (g_tc_alpn_slots[slot].active_conns > 0) g_tc_alpn_slots[slot].active_conns--;
@@ -1043,6 +1143,46 @@ int64_t goose_tls_feed_net(uint64_t h, gtc_sl_cu8 in) {
     int chunk = in.len > (16 * 1024 * 1024) ? (16 * 1024 * 1024) : (int)in.len;
     tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
     return (int64_t)g_tc.BIO_write(c->rbio, in.data, chunk);
+}
+
+int64_t goose_tls_rbio_pending(uint64_t h) {
+    if (!h || !g_tc.ok) return 0;
+    tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
+    long p = g_tc.BIO_ctrl(c->rbio, TC_BIO_CTRL_PENDING, 0, NULL);
+    return p > 0 ? (int64_t)p : 0;
+}
+
+/* Extracts captured TLS 1.3 CLIENT/SERVER_TRAFFIC_SECRET_0 for kTLS offload (one-shot move + zeroize!).
+   Returns 16 (AES-128-GCM-SHA256), 32 (AES-256-GCM-SHA384), or 0 (unsupported cipher / not ready). */
+int32_t goose_tls_conn_ktls_secrets(uint64_t h, gs_rref cli_out, gs_rref srv_out) {
+    if (!h || !g_tc.ok || !g_tc.SSL_get_current_cipher || !g_tc.SSL_CIPHER_get_id) return 0;
+    tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
+    const void *cip = g_tc.SSL_get_current_cipher(c->ssl);
+    int32_t klen = 0;
+    if (cip) {
+        uint32_t cid = g_tc.SSL_CIPHER_get_id(cip) & 0xFFFFu;
+        if (cid == 0x1301u && c->ktls_cli_len == 32 && c->ktls_srv_len == 32) {
+            gs_bld_append(cli_out, c->ktls_cli_sec, 32);
+            gs_bld_append(srv_out, c->ktls_srv_sec, 32);
+            klen = 16;
+        } else if (cid == 0x1302u && c->ktls_cli_len == 48 && c->ktls_srv_len == 48) {
+            gs_bld_append(cli_out, c->ktls_cli_sec, 48);
+            gs_bld_append(srv_out, c->ktls_srv_sec, 48);
+            klen = 32;
+        }
+    }
+    /* One-shot zeroize so memory-BIO connections never retain raw traffic secrets in heap! */
+    tc_secure_zero(c->ktls_cli_sec, sizeof(c->ktls_cli_sec));
+    tc_secure_zero(c->ktls_srv_sec, sizeof(c->ktls_srv_sec));
+    c->ktls_cli_len = 0;
+    c->ktls_srv_len = 0;
+    return klen;
+}
+
+int32_t goose_tls_conn_key_update(uint64_t h, int32_t req_update) {
+    if (!h || !g_tc.ok || !g_tc.SSL_key_update) return 0;
+    tc_conn_t *c = (tc_conn_t *)(uintptr_t)h;
+    return g_tc.SSL_key_update(c->ssl, req_update ? 1 : 0) == 1 ? 1 : 0;
 }
 
 int64_t goose_tls_drain_net(uint64_t h, gs_rref out) {

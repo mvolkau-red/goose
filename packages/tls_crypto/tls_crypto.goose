@@ -27,12 +27,16 @@ extern fn raw_ctx_new(is_server: i32, verify_peer: i32, min_tls13: i32,
                       ca_pem: const u8[:], cert_pem: const u8[:],
                       key_pem: const u8[:]) -> u64 = "goose_tls_ctx_new";
 extern fn raw_ctx_set_alpn(ctx_h: u64, protos: const u8[:]) -> i32 = "goose_tls_ctx_set_alpn";
+extern fn raw_ctx_enable_ktls_keylog(ctx_h: u64) -> i32 = "goose_tls_ctx_enable_ktls_keylog";
 extern fn raw_ctx_free(h: u64) = "goose_tls_ctx_free";
 
 extern fn raw_conn_new(ctx_h: u64, is_server: i32, sni: const u8[:],
                        alpn: const u8[:]) -> u64 = "goose_tls_conn_new";
 extern fn raw_conn_free(h: u64) = "goose_tls_conn_free";
 extern fn raw_feed_net(h: u64, cipher_in: const u8[:]) -> i64 = "goose_tls_feed_net";
+extern fn raw_rbio_pending(h: u64) -> i64 = "goose_tls_rbio_pending";
+extern fn raw_conn_ktls_secrets(h: u64, cli_out: u8[>..]&, srv_out: u8[>..]&) -> i32 = "goose_tls_conn_ktls_secrets";
+extern fn raw_conn_key_update(h: u64, req_update: i32) -> i32 = "goose_tls_conn_key_update";
 extern fn raw_drain_net(h: u64, out: u8[>..]&) -> i64 = "goose_tls_drain_net";
 extern fn raw_handshake(h: u64) -> i32 = "goose_tls_handshake";
 extern fn raw_write_app(h: u64, plain: const u8[:]) -> i64 = "goose_tls_write_app";
