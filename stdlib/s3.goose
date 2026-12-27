@@ -1207,3 +1207,127 @@ fn ::obj_mtime(c: s3::S3Client&, key: const u8[:]) -> i64 {
     if !ok { return -1; }
     return div_euclid(ns, time::NS_PER_SEC);
 }
+
+// Stage 53B (`53B-STORAGE-HARDEN`): Single-pass ListObjectsV2 returning keys + `<LastModified>` Unix seconds!
+fn parse_list_page_mtimes_xml(xml: const u8[:], keys_out: u8[][>..]&, mtimes_out: i64[>..]&,
+                              next_token_out: u8[>..]&) -> bool {
+    next_token_out.clear();
+    var p: i64 = 0;
+    var val: u8[>..] = [];
+    var lm: u8[>..] = [];
+    while true {
+        let nxt = find_xml_tag(xml, "<Key>", "</Key>", p, val);
+        if nxt < 0 { break; }
+        keys_out.push(str(val[..]));
+        // Locate next `<LastModified>` before the next `<Key>` (or end of `<Contents>`).
+        var mt: i64 = -1;
+        let end_c = find_xml_tag(xml, "<LastModified>", "</LastModified>", nxt, lm);
+        let next_k = find(xml[nxt..], "<Key>");
+        if end_c >= 0 && (next_k < 0 || end_c <= nxt + next_k) {
+            let ns, ok_t = time::parse_iso8601(lm[..]);
+            if ok_t { mt = div_euclid(ns, time::NS_PER_SEC); }
+        }
+        mtimes_out.push(mt);
+        p = nxt;
+    }
+    var trunc_s: u8[>..] = [];
+    let is_trunc = find_xml_tag(xml, "<IsTruncated>", "</IsTruncated>", 0, trunc_s) >= 0 &&
+                   eq_ignore_ascii_case(trunc_s[..], "true");
+    if is_trunc {
+        let _ = find_xml_tag(xml, "<NextContinuationToken>", "</NextContinuationToken>", 0, next_token_out);
+    }
+    return is_trunc;
+}
+
+fn ::obj_list_mtimes(c: s3::S3Client&, prefix: const u8[:],
+                     keys_out: u8[][>..]&, mtimes_out: i64[>..]&) -> bool {
+    keys_out.clear();
+    mtimes_out.clear();
+    var token: u8[>..] = [];
+    var next_tok: u8[>..] = [];
+    for _ in 0..s3::MAX_LIST_PAGES {
+        var q: u8[>..] = [];
+        if token.len > 0 {
+            q.append("continuation-token=");
+            s3::uri_encode(token[..], true, q);
+            q.push('&');
+        }
+        q.append("list-type=2");
+        if prefix.len > 0 {
+            q.append("&prefix=");
+            s3::uri_encode(prefix, true, q);
+        }
+        var resp = http_client::Response {};
+        if !s3::s3_exec(c, "GET", "", q[..], "", "", "", resp) { return false; }
+        if resp.status != 200 { return false; }
+        let is_trunc = s3::parse_list_page_mtimes_xml(resp.body[..], keys_out, mtimes_out, next_tok);
+        if !is_trunc { return true; }
+        if next_tok.len == 0 { return false; }
+        token.clear();
+        token.append(next_tok[..]);
+    }
+    return false;
+}
+
+fn xml_append_escaped(out: u8[>..]&, s: const u8[:]) {
+    for b in s {
+        if b == '&' { out.append("&amp;"); }
+        else if b == '<' { out.append("&lt;"); }
+        else if b == '>' { out.append("&gt;"); }
+        else if b == '"' { out.append("&quot;"); }
+        else if b == '\'' { out.append("&apos;"); }
+        else { out.push(b); }
+    }
+}
+
+fn s3_del_batch_flush(c: S3Client&, body: u8[>..]&, sha_b64: u8[>..]&, batch_n: i64) -> i64, bool {
+    body.append("</Delete>");
+    let dig = crypto::sha256(body[..]);
+    sha_b64.clear();
+    base64::encode(sha_b64, dig[..]);
+    var resp = http_client::Response {};
+    if !s3_exec(c, "POST", "", "delete=", body[..], "x-amz-checksum-sha256", sha_b64[..], resp) {
+        return 0, false;
+    }
+    if resp.status != 200 || find(resp.body[..], "<DeleteResult") < 0 { return 0, false; }
+    // Count `<Error>` entries returned by S3 Quiet DeleteObjects (only failed keys appear!).
+    var errs: i64 = 0;
+    var ep: i64 = 0;
+    while ep < resp.body.len {
+        let f = find(resp.body[ep..], "<Error>");
+        if f < 0 { break; }
+        errs += 1;
+        ep += f + 7;
+    }
+    return if errs < batch_n { batch_n - errs } else { 0 }, true;
+}
+
+// Batched S3 `DeleteObjects` (`POST /?delete`, <= 1000 keys/request, SHA-256 checksum header).
+fn ::obj_del_batch(c: s3::S3Client&, keys: const u8[][:]) -> i64 {
+    if keys.len == 0 { return 0; }
+    var deleted: i64 = 0;
+    var batch_n: i64 = 0;
+    var body: u8[>..] = [];
+    var sha_b64: u8[>..] = [];
+    for kv in keys {
+        if batch_n == 0 {
+            body.clear();
+            body.append("<Delete><Quiet>true</Quiet>");
+        }
+        body.append("<Object><Key>");
+        s3::xml_append_escaped(body, kv[..]);
+        body.append("</Key></Object>");
+        batch_n += 1;
+        if batch_n >= 1000 {
+            let d, ok = s3::s3_del_batch_flush(c, body, sha_b64, batch_n);
+            deleted += d;
+            if !ok { return deleted; }
+            batch_n = 0;
+        }
+    }
+    if batch_n > 0 {
+        let d, _ = s3::s3_del_batch_flush(c, body, sha_b64, batch_n);
+        deleted += d;
+    }
+    return deleted;
+}

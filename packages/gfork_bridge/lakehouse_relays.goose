@@ -7,7 +7,7 @@
 //   6. Yjs/Loro opaque-update room relay over `gfork_stream` + S3 snapshot compaction
 namespace gfork_relays;
 
-import std, sim, binary, csr, parquet, gfork_columns, gfork_core, gfork_stream, gfork_search;
+import std, sim, binary, json, string_dictionary, csr, parquet, gfork_columns, gfork_core, gfork_stream, gfork_search;
 
 // ============================================================================
 // 1. Zero-Avro Open Lakehouse: Hive-Partitioned S3 Parquet + Delta NDJSON `_delta_log/`
@@ -73,7 +73,7 @@ fn write_hive_parquet<C>(store: C&, prefix: const u8[:], part_col: const u8[:], 
     return true;
 }
 
-fn delta_log_key(table_prefix: const u8[:], version: i64, out: u8[>..]&) {
+fn delta_version_key(table_prefix: const u8[:], version: i64, suffix: const u8[:], out: u8[>..]&) {
     out.clear();
     var pfx = table_prefix;
     while pfx.len > 0 && pfx[pfx.len - 1] == '/' { pfx = pfx[..pfx.len - 1]; }
@@ -88,155 +88,87 @@ fn delta_log_key(table_prefix: const u8[:], version: i64, out: u8[>..]&) {
         idx -= 1;
     }
     out.append(digs[..]);
-    out.append(".json");
+    out.append(suffix);
 }
 
-fn append_json_escaped(out: u8[>..]&, s: const u8[:]) {
-    let h = "0123456789abcdef";
-    for c in s {
-        if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c < 32 { out.append("\\u00"); out.push(h[c >> 4]); out.push(h[c & 15]); }
-        else { out.push(c); }
-    }
+fn delta_log_key(table_prefix: const u8[:], version: i64, out: u8[>..]&) {
+    delta_version_key(table_prefix, version, ".json", out);
 }
 
-pure fn hex_nib(b: u8) -> i64 {
-    if b >= '0' && b <= '9' { return b - '0'; }
-    if b >= 'a' && b <= 'f' { return 10 + (b - 'a'); }
-    if b >= 'A' && b <= 'F' { return 10 + (b - 'A'); }
-    return -1;
+fn delta_checkpoint_key(table_prefix: const u8[:], version: i64, out: u8[>..]&) {
+    delta_version_key(table_prefix, version, ".checkpoint.parquet", out);
 }
 
-pure fn is_json_ws(b: u8) -> bool = b == ' ' || b == '\t' || b == '\r' || b == '\n'
-
-fn skip_json_ws(s: const u8[:], pos: i64&) {
-    while pos < s.len && is_json_ws(s[pos]) { pos += 1; }
-}
-
-// Decodes a JSON string starting at `pos` (opening `"`) into `out`, tolerating `\uXXXX`
-// (UTF-8 encoded BMP + surrogate pairs) and standard escapes for Spark/DuckDB/Polars/delta-rs interop.
-fn decode_json_string(s: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
-    out.clear();
-    if pos >= s.len || s[pos] != '"' { return false; }
-    var i = pos + 1;
-    while i < s.len {
-        let c = s[i];
-        if c == '"' { pos = i + 1; return true; }
-        if c == '\\' {
-            if i + 1 >= s.len { return false; }
-            let n = s[i + 1];
-            if n == '"' || n == '\\' || n == '/' { out.push(n); i += 2; continue; }
-            if n == 'n' { out.push('\n'); i += 2; continue; }
-            if n == 'r' { out.push('\r'); i += 2; continue; }
-            if n == 't' { out.push('\t'); i += 2; continue; }
-            if n == 'b' { out.push(8); i += 2; continue; }
-            if n == 'f' { out.push(12); i += 2; continue; }
-            if n == 'u' {
-                if i + 6 > s.len { return false; }
-                let h0 = hex_nib(s[i + 2]); let h1 = hex_nib(s[i + 3]);
-                let h2 = hex_nib(s[i + 4]); let h3 = hex_nib(s[i + 5]);
-                if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 { return false; }
-                var cp: u32 = ((h0 << 12) | (h1 << 8) | (h2 << 4) | h3) as! u32;
-                i += 6;
-                if cp >= 0xD800 && cp <= 0xDBFF {
-                    if i + 6 > s.len || s[i] != '\\' || s[i + 1] != 'u' { return false; }
-                    let l0 = hex_nib(s[i + 2]); let l1 = hex_nib(s[i + 3]);
-                    let l2 = hex_nib(s[i + 4]); let l3 = hex_nib(s[i + 5]);
-                    if l0 < 0 || l1 < 0 || l2 < 0 || l3 < 0 { return false; }
-                    let lo: u32 = ((l0 << 12) | (l1 << 8) | (l2 << 4) | l3) as! u32;
-                    if lo < 0xDC00 || lo > 0xDFFF { return false; }
-                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                    i += 6;
-                } else if cp >= 0xDC00 && cp <= 0xDFFF {
-                    return false;
-                }
-                if cp < 0x80 {
-                    out.push(cp as! u8);
-                } else if cp < 0x800 {
-                    out.push((0xC0 | (cp >> 6)) as! u8);
-                    out.push((0x80 | (cp & 0x3F)) as! u8);
-                } else if cp < 0x10000 {
-                    out.push((0xE0 | (cp >> 12)) as! u8);
-                    out.push((0x80 | ((cp >> 6) & 0x3F)) as! u8);
-                    out.push((0x80 | (cp & 0x3F)) as! u8);
-                } else {
-                    out.push((0xF0 | (cp >> 18)) as! u8);
-                    out.push((0x80 | ((cp >> 12) & 0x3F)) as! u8);
-                    out.push((0x80 | ((cp >> 6) & 0x3F)) as! u8);
-                    out.push((0x80 | (cp & 0x3F)) as! u8);
-                }
-                continue;
-            }
-            return false;
-        }
-        if c < 32 { return false; }
-        out.push(c);
+pure fn has_wtf8_surrogate(s: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i + 2 < s.len {
+        if s[i] == 0xED && (s[i + 1] & 0xE0) == 0xA0 { return true; }
         i += 1;
     }
     return false;
 }
 
-// Parses whitespace-tolerant Delta NDJSON action header: `{ "add" : { ...` or `{ "remove" : { ...`.
-// Returns `1` for `add`, `2` for `remove`, `0` otherwise, advancing `body_pos` past the action `{`.
-fn delta_line_action(line: const u8[:], body_pos: i64&) -> i64 {
-    var p: i64 = 0;
-    skip_json_ws(line, p);
-    if p >= line.len || line[p] != '{' { return 0; }
-    p += 1;
-    skip_json_ws(line, p);
-    var key: u8[>..] = [];
-    if !decode_json_string(line, p, key) { return 0; }
-    let kind: i64 = if key[..] == "add" { 1 } else if key[..] == "remove" { 2 } else { 0 };
-    if kind == 0 { return 0; }
-    skip_json_ws(line, p);
-    if p >= line.len || line[p] != ':' { return 0; }
-    p += 1;
-    skip_json_ws(line, p);
-    if p >= line.len || line[p] != '{' { return 0; }
-    body_pos = p;
-    return kind;
-}
-
-// Extracts top-level `"path" : "..."` string from a Delta action object starting at `start_pos`
-// (tolerating arbitrary JSON whitespace and `\uXXXX` escapes).
+// Extracts top-level `"path" : "..."` from a Delta action JSON object starting at `start_pos` via `stdlib/json.goose`!
 fn extract_json_path_field(line: const u8[:], out: u8[>..]&, start_pos: i64 = 0) -> bool {
     out.clear();
-    let target_depth: i64 = if start_pos < line.len && line[start_pos] == '{' { 1 } else { 0 };
-    var i = start_pos;
-    var depth: i64 = 0;
-    var kbuf: u8[>..] = [];
-    while i < line.len {
-        let c = line[i];
-        if c == '{' { depth += 1; i += 1; continue; }
-        if c == '}' {
-            depth -= 1;
-            i += 1;
-            if depth < target_depth { break; }
-            continue;
-        }
-        if c == '"' {
-            if !decode_json_string(line, i, kbuf) { return false; }
-            var j = i;
-            skip_json_ws(line, j);
-            if j < line.len && line[j] == ':' {
-                j += 1;
-                skip_json_ws(line, j);
-                if kbuf[..] == "path" && depth == target_depth {
-                    return decode_json_string(line, j, out) && out.len > 0;
-                }
+    if start_pos < 0 || start_pos >= line.len { return false; }
+    var r = json::reader(line[start_pos..]);
+    if json::peek(r) != '{' { return false; }
+    var found = false;
+    var bad = false;
+    var tmp: u8[>..] = [];
+    json::each_member_decoded(r) { k =>
+        if k == "path" {
+            tmp.clear();
+            let s = json::read_string(r, tmp);
+            if r.error.len > 0 || s.len == 0 || has_wtf8_surrogate(s) {
+                bad = true;
+            } else if !found {
+                out.append(s);
+                found = true;
             }
-            continue;
+        } else {
+            json::skip(r);
         }
-        i += 1;
-    }
-    return false;
+    };
+    if bad || r.error.len > 0 || !found { out.clear(); return false; }
+    return true;
 }
 
-// Optional Delta `_delta_log/_last_checkpoint` JSON reader (`{"version": N, ...}`).
-// Matches strictly top-level `"version"` (`depth == 1`) with JSON delimiter check after digits.
+// Parses one Delta NDJSON action line (`{"add":{"path":"..."}}` -> 1, `{"remove":{"path":"..."}}` -> 2, else 0).
+fn delta_parse_action_path(line: const u8[:], out: u8[>..]&) -> i64 {
+    out.clear();
+    var r = json::reader(line);
+    if json::peek(r) != '{' { return 0; }
+    var act: i64 = 0;
+    var bad = false;
+    var tmp: u8[>..] = [];
+    json::each_member_decoded(r) { k =>
+        if (k == "add" || k == "remove") && act == 0 && json::peek(r) == '{' {
+            let want_act: i64 = if k == "add" { 1 } else { 2 };
+            json::each_member_decoded(r) { ak =>
+                if ak == "path" {
+                    tmp.clear();
+                    let s = json::read_string(r, tmp);
+                    if r.error.len > 0 || s.len == 0 || has_wtf8_surrogate(s) {
+                        bad = true;
+                    } else if out.len == 0 {
+                        out.append(s);
+                        act = want_act;
+                    }
+                } else {
+                    json::skip(r);
+                }
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    if bad || !json::finish(r) || out.len == 0 { out.clear(); return 0; }
+    return act;
+}
+
+// Optional Delta `_delta_log/_last_checkpoint` JSON reader (`{"version": N, ...}`) via `stdlib/json.goose`!
 fn delta_read_last_checkpoint<C>(store: C&, table_prefix: const u8[:]) -> i64, bool {
     if !is_safe_opt_prefix(table_prefix) { return 0, false; }
     var pfx = table_prefix;
@@ -247,33 +179,50 @@ fn delta_read_last_checkpoint<C>(store: C&, table_prefix: const u8[:]) -> i64, b
     var raw: u8[>..] = [];
     var etag_ig: u8[>..] = [];
     if !::obj_get(store, ck_key[..], raw, etag_ig) || raw.len == 0 { return 0, false; }
-    var i: i64 = 0;
-    var depth: i64 = 0;
-    var kbuf: u8[>..] = [];
-    while i < raw.len {
-        let c = raw[i];
-        if c == '{' { depth += 1; i += 1; continue; }
-        if c == '}' { depth -= 1; i += 1; continue; }
-        if c == '"' {
-            if !decode_json_string(raw[..], i, kbuf) { return 0, false; }
-            skip_json_ws(raw[..], i);
-            if i < raw.len && raw[i] == ':' {
-                i += 1;
-                skip_json_ws(raw[..], i);
-                if kbuf[..] == "version" && depth == 1 {
-                    let st = i;
-                    while i < raw.len && raw[i] >= '0' && raw[i] <= '9' { i += 1; }
-                    if i == st { return 0, false; }
-                    if i < raw.len && !is_json_ws(raw[i]) && raw[i] != ',' && raw[i] != '}' { return 0, false; }
-                    let v, ok = parse_int(raw[st..i]);
-                    return if ok && v >= 0 { v } else { 0 }, ok && v >= 0;
-                }
-            }
-            continue;
+    var r = json::reader(raw[..]);
+    var ver: i64 = -1;
+    var saw_ver = false;
+    json::each_member_decoded(r) { k =>
+        if k == "version" {
+            ver = json::read_int(r);
+            saw_ver = true;
+        } else {
+            json::skip(r);
         }
-        i += 1;
+    };
+    if !json::finish(r) || !saw_ver || ver < 0 { return 0, false; }
+    return ver, true;
+}
+
+// Writes a Delta Lake Parquet checkpoint (`_delta_log/%020d.checkpoint.parquet`) + `_last_checkpoint` JSON!
+fn delta_write_checkpoint<C>(store: C&, table_prefix: const u8[:], version: i64,
+                             active_paths: const csr::CsrBytes&, use_zstd: bool = true) -> bool {
+    if version < 0 || !is_safe_opt_prefix(table_prefix) { return false; }
+    let n = csr::csr_len(active_paths);
+    var tbl = gfork_columns::Table {};
+    gfork_columns::table_add_col(tbl, "path", gfork_columns::ColType.Str, false);
+    gfork_columns::push_rg_header(tbl, n);
+    var vals: (const u8[:])[>..] = [];
+    for i in 0..n {
+        let p = csr::csr_get(active_paths, i);
+        if !is_safe_rel_path(p) { return false; }
+        vals.push(p);
     }
-    return 0, false;
+    gfork_columns::append_str_chunk(tbl, vals[..], [], false);
+    let pq = parquet::write_table(tbl, use_zstd);
+    if pq.len == 0 { return false; }
+    var ck_pq: u8[>..] = [];
+    delta_checkpoint_key(table_prefix, version, ck_pq);
+    var etag: u8[>..] = [];
+    if !::obj_put(store, ck_pq[..], pq[..], etag) { return false; }
+    var pfx = table_prefix;
+    while pfx.len > 0 && pfx[pfx.len - 1] == '/' { pfx = pfx[..pfx.len - 1]; }
+    var lc_key: u8[>..] = [];
+    if pfx.len > 0 { format(lc_key, pfx, "/"); }
+    lc_key.append("_delta_log/_last_checkpoint");
+    var lc_json: u8[>..] = [];
+    format(lc_json, "{\"version\":", version, ",\"size\":", n, "}\n");
+    return ::obj_put(store, lc_key[..], lc_json[..], etag);
 }
 
 // Atomic 0-Avro Delta Lake NDJSON commit (`If-None-Match: *` on `_delta_log/%020d.json`!).
@@ -287,11 +236,11 @@ fn delta_commit_add<C>(store: C&, table_prefix: const u8[:], version: i64, rel_p
     if version == 0 {
         ndjson.append("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n");
         ndjson.append("{\"metaData\":{\"id\":\"gfork-delta-v1\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":\"");
-        append_json_escaped(ndjson, schema_json);
+        json::format_escaped(ndjson, schema_json);
         format(ndjson, "\",\"partitionColumns\":[],\"createdTime\":", now_ms, "}}\n");
     }
     ndjson.append("{\"add\":{\"path\":\"");
-    append_json_escaped(ndjson, rel_path);
+    json::format_escaped(ndjson, rel_path);
     format(ndjson, "\",\"size\":", size_bytes,
            ",\"modificationTime\":", now_ms, ",\"dataChange\":true,\"stats\":\"{\\\"numRecords\\\":",
            num_rows, "}\"}}\n");
@@ -306,32 +255,74 @@ fn delta_commit_remove<C>(store: C&, table_prefix: const u8[:], version: i64, re
     delta_log_key(table_prefix, version, lkey);
     var ndjson: u8[>..] = [];
     ndjson.append("{\"remove\":{\"path\":\"");
-    append_json_escaped(ndjson, rel_path);
+    json::format_escaped(ndjson, rel_path);
     format(ndjson, "\",\"deletionTimestamp\":", now_ms, ",\"dataChange\":true}}\n");
     var etag: u8[>..] = [];
     return ::obj_put_if_absent(store, lkey[..], ndjson[..], etag) == 0;
 }
 
-// Replays `_delta_log/00000000000000000000.json ..` (also probing optional `_last_checkpoint`
-// when version 0 was pruned) until first missing version and returns active Parquet paths in `out: csr::CsrBytes&`!
+// Replays `_delta_log/00000000000000000000.json ..` (loading `<ck_ver>.checkpoint.parquet` when v0 was pruned
+// to prevent pre-checkpoint data loss!) with O(1) hash-set dedup, returning active Parquet paths in `out: csr::CsrBytes&`!
 fn delta_list_active_files<C>(store: C&, table_prefix: const u8[:], out: csr::CsrBytes&) -> i64 {
     csr::csr_clear(out);
     if !is_safe_opt_prefix(table_prefix) { return 0; }
     var active = csr::CsrBytes {};
     var active_live: bool[>..] = [];
+    var active_idx = string_dictionary<i64> {};
     var lkey: u8[>..] = [];
     var raw: u8[>..] = [];
     var dec_path: u8[>..] = [];
     var ver: i64 = 0;
+    var read_any = false;
     // Probe `_last_checkpoint` if version 0 JSON log was pruned by an external writer (Spark/DuckDB/delta-rs).
     delta_log_key(table_prefix, 0, lkey);
     var etag0: u8[>..] = [];
     let have_v0 = ::obj_get(store, lkey[..], raw, etag0);
     if !have_v0 {
         let ck_ver, has_ck = delta_read_last_checkpoint(store, table_prefix);
-        if has_ck && ck_ver > 0 { ver = ck_ver; }
+        if has_ck && ck_ver >= 0 {
+            var ck_pq_key: u8[>..] = [];
+            delta_checkpoint_key(table_prefix, ck_ver, ck_pq_key);
+            var ck_raw: u8[>..] = [];
+            var ck_etag: u8[>..] = [];
+            if ::obj_get(store, ck_pq_key[..], ck_raw, ck_etag) && ck_raw.len > 0 {
+                var ck_tbl = gfork_columns::Table {};
+                if !parquet::read_table(ck_raw[..], ck_tbl) { return 0; } // Fail closed on corrupt checkpoint!
+                var path_ci: i64 = -1;
+                for ci in 0..ck_tbl.schema.len {
+                    if ck_tbl.schema[ci].col_type != gfork_columns::ColType.Str { continue; }
+                    let cn = gfork_columns::col_name(ck_tbl, ci);
+                    if cn == "path" || cn == "add.path" {
+                        path_ci = ci;
+                        break;
+                    }
+                }
+                if path_ci < 0 { return 0; } // Fail closed if checkpoint lacks `path` / `add.path` column!
+                for rgi in 0..ck_tbl.rg_rows.len {
+                    let nr = ck_tbl.rg_rows[rgi];
+                    let ch = gfork_columns::chunk_at(ck_tbl, rgi, path_ci);
+                    for r in 0..nr {
+                        if !gfork_columns::chunk_is_valid(ck_tbl, ch, r) { continue; }
+                        let p = gfork_columns::str_get(ck_tbl, ch, r);
+                        if !is_safe_rel_path(p) { continue; }
+                        let ex = ::get(active_idx, p);
+                        if ex != null {
+                            active_live[ex] = true;
+                        } else {
+                            let ni = active_live.len;
+                            let _ = csr::csr_push(active, p);
+                            active_live.push(true);
+                            let _ = insert(active_idx, p, ni);
+                        }
+                    }
+                }
+                read_any = true;
+                ver = ck_ver + 1;
+            } else {
+                ver = ck_ver;
+            }
+        }
     }
-    var read_any = false;
     let ver_end = ver + 4096;
     while ver < ver_end {
         if !(ver == 0 && have_v0) {
@@ -347,21 +338,21 @@ fn delta_list_active_files<C>(store: C&, table_prefix: const u8[:], out: csr::Cs
             let e = if nl < 0 { raw.len } else { p + nl };
             let line = raw[p..e];
             p = if nl < 0 { raw.len } else { e + 1 };
-            var body_pos: i64 = 0;
-            let act = delta_line_action(line, body_pos);
-            if act == 0 { continue; }
-            if !extract_json_path_field(line, dec_path, body_pos) || !is_safe_rel_path(dec_path[..]) { continue; }
+            let act = delta_parse_action_path(line, dec_path);
+            if act == 0 || !is_safe_rel_path(dec_path[..]) { continue; }
             let fpath = dec_path[..];
-            let found_idx = csr::csr_find(active, fpath);
+            let found_opt = ::get(active_idx, fpath);
             if act == 1 {
-                if found_idx >= 0 {
-                    active_live[found_idx] = true;
+                if found_opt != null {
+                    active_live[found_opt] = true;
                 } else {
+                    let ni = active_live.len;
                     let _ = csr::csr_push(active, fpath);
                     active_live.push(true);
+                    let _ = insert(active_idx, fpath, ni);
                 }
-            } else if found_idx >= 0 {
-                active_live[found_idx] = false;
+            } else if found_opt != null {
+                active_live[found_opt] = false;
             }
         }
         ver += 1;
@@ -771,7 +762,7 @@ fn pandaproxy_consume<D>(part: gfork_stream::StreamPartition&, core: gfork_core:
         if pi >= offs.len { break; }
         if pi > 0 { resp_json_out.push(','); }
         format(resp_json_out, "{\"offset\":", offs[pi], ",\"value\":\"");
-        append_json_escaped(resp_json_out, pay[..]);
+        json::format_escaped(resp_json_out, pay[..]);
         resp_json_out.append("\"}");
         if offs[pi] > last_off { last_off = offs[pi]; }
         pi += 1;
@@ -822,7 +813,7 @@ fn turbopuffer_query_json(idx: const gfork_search::SearchIndex&, ns: const u8[:]
     var hits: gfork_search::SearchHit[>..] = [];
     if !gfork_search::search_dense_simple(idx, qvec, hits, top_k, tid) { return false; }
     out_json.append("{\"namespace\":\"");
-    append_json_escaped(out_json, ns);
+    json::format_escaped(out_json, ns);
     out_json.append("\",\"rows\":[");
     for i in 0..hits.len {
         if i > 0 { out_json.push(','); }

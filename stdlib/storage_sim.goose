@@ -650,19 +650,42 @@ fn direct_read_wave_drr(d: DirectIoRing&, tenant_ids: const u64[:],
     }
     out_starts.resize(n, 0);
     lat_ns_out.resize(n, 0);
-    var tmp: u8[>..] = [];
+    // Pipelined `direct_read_batch` slices in DRR priority order (fixes QD=64 -> QD=1 collapse!).
+    let wave_sz = clamp(d.batch_cap, 1, 64);
+    var b_offs: i64[>..] = [];
+    var b_lens: i64[>..] = [];
+    var b_buf:  u8[>..]  = [];
     var total_bytes: i64 = 0;
-    for step in 0..out_order.len {
-        let idx = out_order[step];
-        out_starts[idx] = out_buf.len;
-        let r = direct_read_block(d, offsets[idx], lens[idx], tmp);
+    var step: i64 = 0;
+    while step < out_order.len {
+        let take = min(wave_sz, out_order.len - step);
+        b_offs.clear();
+        b_lens.clear();
+        for k in 0..take {
+            let idx = out_order[step + k];
+            b_offs.push(offsets[idx]);
+            b_lens.push(lens[idx]);
+        }
+        let r = direct_read_batch(d, b_offs[..], b_lens[..], b_buf);
         if !io_ok(r) {
             out_buf.clear();
+            out_starts.clear();
+            out_order.clear();
+            lat_ns_out.clear();
             return r;
         }
-        out_buf.append(tmp[..]);
+        let wave_dt = time::mono_diff(time::clock_mono(clk), t0).ns;
+        let base_out = out_buf.len;
+        out_buf.append(b_buf[..]);
+        var rel: i64 = 0;
+        for k in 0..take {
+            let idx = out_order[step + k];
+            out_starts[idx] = base_out + rel;
+            rel += lens[idx];
+            lat_ns_out[idx] = wave_dt;
+        }
         total_bytes += r.bytes;
-        lat_ns_out[idx] = time::mono_diff(time::clock_mono(clk), t0).ns;
+        step += take;
     }
     return IoResult { status: IoStatus.Ok, bytes: total_bytes };
 }
@@ -1894,10 +1917,12 @@ fn ::obj_del(st: storage_sim::SimS3&, key: const u8[:]) -> bool {
     return true;
 }
 
-fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&) -> bool {
+fn sim_s3_list_impl(st: SimS3&, prefix: const u8[:], keys_out: u8[][>..]&,
+                    mtimes_out: i64[>..]&, want_mtimes: bool) -> bool {
     keys_out.clear();
-    if !storage_sim::sim_s3_advance_clock(st, false, 0) { return false; }
-    let stale = st.inject_stale_list || storage_sim::sim_s3_roll(st, st.faults.stale_list_ppm);
+    if want_mtimes { mtimes_out.clear(); }
+    if !sim_s3_advance_clock(st, false, 0) { return false; }
+    let stale = st.inject_stale_list || sim_s3_roll(st, st.faults.stale_list_ppm);
     st.inject_stale_list = false;
     var newest_idx: i64 = -1;
     var newest_ver: u64 = 0;
@@ -1907,10 +1932,7 @@ fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&
             if !e.alive { continue; }
             let k = st.arena[e.k_off..e.k_off + e.k_len];
             if k.len < prefix.len || k[..prefix.len] != prefix { continue; }
-            if e.etag_ver > newest_ver {
-                newest_ver = e.etag_ver;
-                newest_idx = i;
-            }
+            if e.etag_ver > newest_ver { newest_ver = e.etag_ver; newest_idx = i; }
         }
     }
     for i in 0..st.entries.len {
@@ -1920,17 +1942,55 @@ fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&
         if e.alive {
             if stale && i == newest_idx { continue; } // Stale LIST omits most recently written matching key!
             keys_out.push(str(k));
+            if want_mtimes { mtimes_out.push(e.last_modified_sec); }
         } else if stale {
             keys_out.push(str(k)); // Stale LIST resurrects recently deleted matching key!
+            if want_mtimes { mtimes_out.push(-1); }
         }
     }
     return true;
+}
+
+fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&) -> bool {
+    var unused_m: i64[>..] = [];
+    return storage_sim::sim_s3_list_impl(st, prefix, keys_out, unused_m, false);
 }
 
 fn ::obj_mtime(st: storage_sim::SimS3&, key: const u8[:]) -> i64 {
     let idx = storage_sim::sim_s3_find(st, key);
     if idx < 0 { return -1; }
     return st.entries[idx].last_modified_sec;
+}
+
+// Single-pass list returning both keys & `last_modified_sec` (kills 10,000x per-key `obj_mtime` GC storm!).
+fn ::obj_list_mtimes(st: storage_sim::SimS3&, prefix: const u8[:],
+                     keys_out: u8[][>..]&, mtimes_out: i64[>..]&) -> bool {
+    return storage_sim::sim_s3_list_impl(st, prefix, keys_out, mtimes_out, true);
+}
+
+// Batched S3 `DeleteObjects` (<= 1000 keys/request, still honoring WORM Object Lock!).
+fn ::obj_del_batch(st: storage_sim::SimS3&, keys: const u8[][:]) -> i64 {
+    if keys.len == 0 { return 0; }
+    var deleted: i64 = 0;
+    var in_batch: i64 = 0;
+    for kv in keys {
+        if in_batch == 0 {
+            st.dels += 1;
+            if !storage_sim::sim_s3_advance_clock(st, true, 0) { return deleted; }
+        }
+        let idx = storage_sim::sim_s3_find(st, kv[..]);
+        if idx < 0 {
+            deleted += 1;
+        } else if storage_sim::sim_s3_is_worm_locked(st, idx) {
+            st.worm_rejected += 1;
+        } else {
+            st.entries[idx].alive = false;
+            deleted += 1;
+        }
+        in_batch += 1;
+        if in_batch >= 1000 { in_batch = 0; }
+    }
+    return deleted;
 }
 
 // ============================================================================
