@@ -235,6 +235,9 @@ struct ContractProver {
     bool spec_audit = false;
     bool collect_claims = false;
     bool enable_fn_cache = false;
+    bool require_proved = false;
+    bool want_failures = false;
+    bool fast_escalated_only = false;
     bool z3_stats = false;
     unsigned z3_quake = 0;
     string dump_smt_dir;
@@ -2426,10 +2429,71 @@ struct ContractProver {
             active_specs.clear();
         };
 
+        // Stage 53B (`53B-FAST-ITER`): When `fast_escalated_only` is set, compute the sound minimal
+        // closure of specs needing Z3: escalated GPU/checkfree/#secret specs + callers of `checkfree` /
+        // `#secret` fns with `requires` + transitively reachable `@z3::opaque` callees!
+        unordered_set<FnSpec *> fast_keep_specs;
+        bool fast_needs_sealed_precheck = false;
+        if (fast_escalated_only) {
+            unordered_set<FnSpec *> req_targets;
+            for (auto sp : ast.fnspecs) {
+                if (!sp || !sp->sf || !sp->body) continue;
+                bool is_gpu = Ast::IsGpuKernel(sp->sf) || gpu_req_specs.count(sp) > 0;
+                bool is_cf = sp->sf->checkfree || sp_has_cf_fail(sp);
+                bool is_sec = pure && pure->secret_trap_specs.count(sp) > 0;
+                if (is_gpu || is_cf || is_sec) fast_keep_specs.insert(sp);
+                if ((sp->sf->checkfree || is_sec) && !sp->sf->requires_.empty()) req_targets.insert(sp);
+            }
+            if (!req_targets.empty()) {
+                for (auto sp : ast.fnspecs) {
+                    if (!sp || !sp->sf || !sp->body || !sp->live || fast_keep_specs.count(sp)) continue;
+                    bool calls_req = false;
+                    function<void(Node *)> scan_req = [&](Node *x) {
+                        if (calls_req || !x) return;
+                        if (auto cl = Is<Call>(x)) {
+                            if (cl->spec && req_targets.count(cl->spec)) { calls_req = true; return; }
+                            for (auto ds : cl->dispatch)
+                                if (ds && req_targets.count(ds)) { calls_req = true; return; }
+                        } else if (auto ib = Is<InlineBlock>(x); ib && ib->spec && req_targets.count(ib->spec)) {
+                            calls_req = true; return;
+                        }
+                        x->Children(scan_req);
+                    };
+                    scan_req(sp->body);
+                    if (calls_req) fast_keep_specs.insert(sp);
+                }
+            }
+            // Transitively include reachable `@z3::opaque` callees so Pass 1 populates `opaque_proved`!
+            vector<FnSpec *> work(fast_keep_specs.begin(), fast_keep_specs.end());
+            for (size_t wi = 0; wi < work.size(); wi++) {
+                FnSpec *cur_w = work[wi];
+                if (!cur_w || !cur_w->body) continue;
+                function<void(Node *)> scan_opq = [&](Node *x) {
+                    if (!x) return;
+                    auto add_opq = [&](FnSpec *cal) {
+                        if (cal && cal->body && IsZ3Opaque(cal) && fast_keep_specs.insert(cal).second)
+                            work.push_back(cal);
+                    };
+                    if (auto cl = Is<Call>(x)) {
+                        add_opq(cl->spec);
+                        for (auto ds : cl->dispatch) add_opq(ds);
+                    } else if (auto ib = Is<InlineBlock>(x)) {
+                        add_opq(ib->spec);
+                    }
+                    x->Children(scan_opq);
+                };
+                scan_opq(cur_w->body);
+            }
+            if (has_sealed_invs) {
+                for (auto sp : fast_keep_specs)
+                    if (SpUsesSealedInv(sp)) { fast_needs_sealed_precheck = true; break; }
+            }
+        }
+
         // Pass 0 (precheck): when sealed struct invariants exist, silently verify ALL declaring-file
         // & trusted mutators/constructors (including -O1 inlined ones) to finalize `broken_sealed`
         // BEFORE any function (even in the same declaring file) is allowed to assume an invariant.
-        if (has_sealed_invs) {
+        if (has_sealed_invs && (!fast_escalated_only || fast_needs_sealed_precheck)) {
             set<IfExpr *> precheck_dry;
             dry = &precheck_dry;
             sealed_precheck = true;
@@ -2451,7 +2515,8 @@ struct ContractProver {
         // covering regular, sealed, and `--verdict=claims|audit|full` specs with alpha-normalized params.
         unique_ptr<ast_hash::AstSemanticHasher> fn_hasher;
         auto check_z3fn_cache = [&](FnSpec *sp, bool is_gpu, bool uses_sealed,
-                                    vector<Node *> &nodes_out, string &key_out, bool &can_cache_out) -> bool {
+                                    vector<Node *> &nodes_out, string &key_out, bool &can_cache_out,
+                                    vector<IfExpr *> *defer_elide = nullptr) -> bool {
             can_cache_out = false;
             nodes_out.clear();
             key_out.clear();
@@ -2492,6 +2557,7 @@ struct ContractProver {
                           (assume_entry_req || cf_req_ok) ? 1 : 0, "|", FnHasPostContract(sp) ? 1 : 0, "|",
                           IsZ3Opaque(sp) ? 1 : 0, "|", Z3FuelOf(sp), "|", Z3DecreasesArg(sp), "|",
                           collect_claims ? 1 : 0, "|", spec_audit ? 1 : 0, "|",
+                          want_failures ? 1 : 0, "|",
                           uses_sealed ? 1 : 0, "|", sp->sf->checkfree ? 1 : 0, "|",
                           nodes.size(), "\n"));
             kh.Update(fn_hasher->HashFnSpecModular(sp));
@@ -2581,7 +2647,7 @@ struct ContractProver {
             string cached;
             if (cas::Get(key_out, cached, "z3fn")) {
                 auto nl1 = cached.find('\n');
-                if (nl1 != string::npos && cached.compare(0, nl1, "z3fn 2") == 0) {
+                if (nl1 != string::npos && cached.compare(0, nl1, "z3fn 3") == 0) {
                     size_t pos = nl1 + 1;
                     auto next_line = [&](string &ln) -> bool {
                         if (pos >= cached.size()) return false;
@@ -2642,8 +2708,10 @@ struct ContractProver {
                                 slicetotal += d[13]; sliceproved += d[14]; assertproved += d[15]; overbudget += d[16];
                                 unused_assumptions_total += d[17]; rlimit_headroom_warns += d[18];
                                 for (size_t idx : if_idxs) {
-                                    if (auto ife = Is<IfExpr>(nodes[idx]); ife && ife->cond)
-                                        MarkContractProved(ife);
+                                    if (auto ife = Is<IfExpr>(nodes[idx]); ife && ife->cond) {
+                                        if (defer_elide) defer_elide->push_back(ife);
+                                        else MarkContractProved(ife);
+                                    }
                                 }
                                 for (auto x : nodes) {
                                     if (auto ib = Is<InlineBlock>(x); ib && ib->spec &&
@@ -2652,7 +2720,8 @@ struct ContractProver {
                                         function<void(Node *)> elide_opq_ens = [&](Node *y) {
                                             if (!y || Is<InlineBlock>(y)) return;
                                             if (auto ie = Is<IfExpr>(y); ie && ie->contract == 2 && ie->cond) {
-                                                MarkContractProved(ie);
+                                                if (defer_elide) defer_elide->push_back(ie);
+                                                else MarkContractProved(ie);
                                                 return;
                                             }
                                             y->Children(elide_opq_ens);
@@ -2677,37 +2746,56 @@ struct ContractProver {
                                 }
                                 for (auto ife : cfe_nodes) cf_entry_checks.push_back({ sp, ife });
                                 int fi = sp->sf->line.fileidx, base_ln = sp->sf->line.line;
+                                auto resolve_loc = [&](bool by_node, const string &tok, int &out_fi, int &out_ln) -> bool {
+                                    if (by_node) {
+                                        size_t ni = (size_t)strtoull(tok.c_str(), nullptr, 10);
+                                        if (ni >= nodes.size()) return false;
+                                        auto &ol = nodes[ni]->Origin()->line;
+                                        out_fi = ol.fileidx; out_ln = ol.line;
+                                        return true;
+                                    }
+                                    if (fi < 0 || base_ln <= 0) return false;
+                                    out_fi = fi; out_ln = base_ln + atoi(tok.c_str());
+                                    return true;
+                                };
                                 for (const auto &bln : tail_lines) {
-                                    if (bln.rfind("badge ", 0) == 0 && fi >= 0 && base_ln > 0) {
-                                        auto tab1 = bln.find('\t', 6);
+                                    bool is_b = bln.rfind("badge ", 0) == 0, is_nb = bln.rfind("nbadge ", 0) == 0;
+                                    bool is_v = bln.rfind("vitem ", 0) == 0, is_nv = bln.rfind("nvitem ", 0) == 0;
+                                    bool is_c = bln.rfind("claim ", 0) == 0, is_nc = bln.rfind("nclaim ", 0) == 0;
+                                    if (is_b || is_nb) {
+                                        size_t p0 = is_nb ? 7 : 6;
+                                        auto tab1 = bln.find('\t', p0);
                                         auto tab2 = tab1 == string::npos ? string::npos : bln.find('\t', tab1 + 1);
-                                        if (tab1 != string::npos && tab2 != string::npos) {
-                                            int rel = atoi(bln.substr(6, tab1 - 6).c_str());
-                                            bool ovw = (bln[tab1 + 1] == '1');
-                                            NoteBadge(fi, base_ln + rel, bln.substr(tab2 + 1), ovw);
-                                        }
+                                        int rfi = -1, rln = 0;
+                                        if (tab1 != string::npos && tab2 != string::npos &&
+                                            resolve_loc(is_nb, bln.substr(p0, tab1 - p0), rfi, rln))
+                                            NoteBadge(rfi, rln, bln.substr(tab2 + 1), bln[tab1 + 1] == '1');
                                     } else if (bln.rfind("partrec ", 0) == 0) {
                                         partial_recursive_fns.push_back(bln.substr(8));
-                                    } else if (bln.rfind("vitem ", 0) == 0 && fi >= 0 && base_ln > 0) {
-                                        auto t1 = bln.find('\t', 6);
+                                    } else if (is_v || is_nv) {
+                                        size_t p0 = is_nv ? 7 : 6;
+                                        auto t1 = bln.find('\t', p0);
                                         auto t2 = t1 == string::npos ? string::npos : bln.find('\t', t1 + 1);
                                         auto t3 = t2 == string::npos ? string::npos : bln.find('\t', t2 + 1);
                                         auto t4 = t3 == string::npos ? string::npos : bln.find('\t', t3 + 1);
-                                        if (t1 != string::npos && t2 != string::npos && t3 != string::npos && t4 != string::npos) {
-                                            int rel = atoi(bln.substr(6, t1 - 6).c_str());
+                                        int rfi = -1, rln = 0;
+                                        if (t1 != string::npos && t2 != string::npos && t3 != string::npos && t4 != string::npos &&
+                                            resolve_loc(is_nv, bln.substr(p0, t1 - p0), rfi, rln)) {
                                             int col = atoi(bln.substr(t1 + 1, t2 - t1 - 1).c_str());
-                                            vitems.push_back({ fi, base_ln + rel, col,
+                                            vitems.push_back({ rfi, rln, col,
                                                                bln.substr(t2 + 1, t3 - t2 - 1),
                                                                bln.substr(t3 + 1, t4 - t3 - 1),
                                                                bln.substr(t4 + 1) });
                                         }
-                                    } else if (bln.rfind("claim ", 0) == 0 && fi >= 0 && base_ln > 0) {
-                                        auto t1 = bln.find('\t', 6);
+                                    } else if (is_c || is_nc) {
+                                        size_t p0 = is_nc ? 7 : 6;
+                                        auto t1 = bln.find('\t', p0);
                                         auto t2 = t1 == string::npos ? string::npos : bln.find('\t', t1 + 1);
                                         auto t3 = t2 == string::npos ? string::npos : bln.find('\t', t2 + 1);
                                         auto t4 = t3 == string::npos ? string::npos : bln.find('\t', t3 + 1);
-                                        if (t1 != string::npos && t2 != string::npos && t3 != string::npos && t4 != string::npos) {
-                                            int rel = atoi(bln.substr(6, t1 - 6).c_str());
+                                        int rfi = -1, rln = 0;
+                                        if (t1 != string::npos && t2 != string::npos && t3 != string::npos && t4 != string::npos &&
+                                            resolve_loc(is_nc, bln.substr(p0, t1 - p0), rfi, rln)) {
                                             int pc_tot = atoi(bln.substr(t1 + 1, t2 - t1 - 1).c_str());
                                             string knd = bln.substr(t2 + 1, t3 - t2 - 1);
                                             string sh = bln.substr(t3 + 1, t4 - t3 - 1);
@@ -2721,7 +2809,7 @@ struct ContractProver {
                                                 if (cm == string::npos) break;
                                                 cp = cm + 1;
                                             }
-                                            z3_claims.push_back({ std::move(knd), fi, base_ln + rel, pc_tot,
+                                            z3_claims.push_back({ std::move(knd), rfi, rln, pc_tot,
                                                                   std::move(cids), std::move(sh) });
                                         }
                                     }
@@ -2766,7 +2854,6 @@ struct ContractProver {
                 else if (auto asg = Is<Assign>(x); asg && asg->nochk) pre_flags[ni] |= 4;
                 else if (auto id = Is<IncDec>(x); id && id->nochk) pre_flags[ni] |= 4;
             }
-            int fi = sp->sf->line.fileidx, start_ln = sp->sf->line.line;
             vector<tuple<int, int, string, bool>> captured_badges;
             spec_badge_log = &captured_badges;
             run_spec(sp, is_gpu);
@@ -2779,82 +2866,19 @@ struct ContractProver {
                           ovftotal, ovfproved, idxtotal, idxproved, poptotal, popproved,
                           slicetotal, sliceproved, assertproved, overbudget,
                           unused_assumptions_total, rlimit_headroom_warns };
-            string payload = "z3fn 2\n";
-            for (int k = 0; k < 19; k++) {
-                if (k) payload.push_back(' ');
-                Append(payload, a[k] - b[k]);
-            }
-            payload.push_back('\n');
-            string l_if = "if_true", l_bc = "nobc", l_chk = "nochk";
-            for (size_t ni = 0; ni < nodes.size(); ni++) {
-                auto x = nodes[ni];
-                if (!(pre_flags[ni] & 1)) {
-                    if (auto ife = Is<IfExpr>(x); ife &&
-                        (newly_elided.count(ife) || (ife->cond && Is<BoolLit>(ife->cond) && Is<BoolLit>(ife->cond)->val)))
-                        Append(l_if, ' ', ni);
+            int d_cnt[19];
+            for (int k = 0; k < 19; k++) d_cnt[k] = a[k] - b[k];
+            bool kept_ok = (d_cnt[2] == 0 && d_cnt[3] == 0) || (!require_proved && !want_failures);
+            if (kept_ok && admitted_by_assert == b_adm && broken_sealed.size() == b_broken &&
+                overbudget == b[16] && checkfree_req_errors == b_cf_err &&
+                decreases_failed == b_dec_err && inconsistent_recursive == b_inc_err) {
+                string payload;
+                if (SerializeZ3FnCachePayload(sp, nodes, pre_flags, newly_elided, d_cnt,
+                                              captured_badges, partial_recursive_fns, b_pr,
+                                              vitems, b_vi, z3_claims, b_zc,
+                                              cf_entry_checks, b_cfe, true, payload)) {
+                    cas::Put(fn_key, payload, "z3fn");
                 }
-                if (!(pre_flags[ni] & 2)) {
-                    bool now_bc = local_nobc.count(x) > 0;
-                    if (auto ix = Is<Index>(x)) now_bc = now_bc || ix->nobc;
-                    else if (auto se = Is<SliceExpr>(x)) now_bc = now_bc || se->nobc;
-                    else if (auto cl = Is<Call>(x)) now_bc = now_bc || cl->nobc;
-                    else if (auto ac = Is<AsCast>(x)) now_bc = now_bc || ac->nobc;
-                    if (now_bc) Append(l_bc, ' ', ni);
-                }
-                if (!(pre_flags[ni] & 4)) {
-                    bool now_chk = local_nochk.count(x) > 0;
-                    if (auto ac = Is<AsCast>(x)) now_chk = now_chk || ac->nochk;
-                    else if (auto bi = Is<Binary>(x)) now_chk = now_chk || bi->nochk;
-                    else if (auto asg = Is<Assign>(x)) now_chk = now_chk || asg->nochk;
-                    else if (auto id = Is<IncDec>(x)) now_chk = now_chk || id->nochk;
-                    if (now_chk) Append(l_chk, ' ', ni);
-                }
-            }
-            Append(payload, l_if, "\n", l_bc, "\n", l_chk, "\n");
-            bool foreign_entry = false;
-            for (auto &[bfi, bline, btxt, bovw] : captured_badges) {
-                if (bfi != fi || start_ln <= 0 || btxt.find('\n') != string::npos || btxt.find('\t') != string::npos) {
-                    foreign_entry = true; break;
-                }
-                Append(payload, "badge ", bline - start_ln, "\t", bovw ? "1" : "0", "\t", btxt, "\n");
-            }
-            for (size_t pi = b_pr; !foreign_entry && pi < partial_recursive_fns.size(); pi++)
-                Append(payload, "partrec ", partial_recursive_fns[pi], "\n");
-            for (size_t vi = b_vi; !foreign_entry && vi < vitems.size(); vi++) {
-                auto &it = vitems[vi];
-                if (it.file != fi || start_ln <= 0 ||
-                    it.msg.find('\n') != string::npos || it.msg.find('\t') != string::npos) {
-                    foreign_entry = true; break;
-                }
-                Append(payload, "vitem ", it.line - start_ln, "\t", it.col, "\t",
-                       it.rule_id, "\t", it.level, "\t", it.msg, "\n");
-            }
-            for (size_t zi = b_zc; !foreign_entry && zi < z3_claims.size(); zi++) {
-                auto &zc = z3_claims[zi];
-                if (zc.file != fi || start_ln <= 0) { foreign_entry = true; break; }
-                Append(payload, "claim ", zc.line - start_ln, "\t", zc.pc_total, "\t",
-                       zc.kind, "\t", zc.smt_hash, "\t");
-                for (size_t j = 0; j < zc.core_ids.size(); j++)
-                    Append(payload, j ? "," : "", zc.core_ids[j]);
-                payload.push_back('\n');
-            }
-            if (!foreign_entry && cf_entry_checks.size() > b_cfe) {
-                unordered_map<Node *, size_t> node_idx;
-                node_idx.reserve(nodes.size());
-                for (size_t ni = 0; ni < nodes.size(); ni++) node_idx[nodes[ni]] = ni;
-                string l_cfe = "cf_entry";
-                for (size_t ci = b_cfe; ci < cf_entry_checks.size(); ci++) {
-                    auto it = node_idx.find(cf_entry_checks[ci].second);
-                    if (cf_entry_checks[ci].first != sp || it == node_idx.end()) { foreign_entry = true; break; }
-                    Append(l_cfe, ' ', it->second);
-                }
-                if (!foreign_entry) Append(payload, l_cfe, "\n");
-            }
-            if (!foreign_entry && admitted_by_assert == b_adm && broken_sealed.size() == b_broken &&
-                refuted == b[2] && unknown == b[3] && overbudget == b[16] &&
-                checkfree_req_errors == b_cf_err && decreases_failed == b_dec_err &&
-                inconsistent_recursive == b_inc_err) {
-                cas::Put(fn_key, payload, "z3fn");
             }
         };
 
@@ -2877,6 +2901,7 @@ struct ContractProver {
             bool is_gpu = Ast::IsGpuKernel(sp->sf) || gpu_req_specs.count(sp) > 0;
             bool uses_sealed = has_sealed_invs && SpUsesSealedInv(sp);
             bool has_cf = (sp->sf->checkfree && !sp->sf->requires_.empty()) || sp_has_cf_fail(sp);
+            if (fast_escalated_only && !fast_keep_specs.count(sp)) continue;
             opaque_ran.insert(sp);
             if (!is_gpu && !uses_sealed && !has_cf && !FnHasPostContract(sp) && !HasContract(sp->body, bounds_mode, hotset)) {
                 opaque_proved.insert(sp);
@@ -2916,6 +2941,7 @@ struct ContractProver {
             return !touches_shared;
         };
 
+        vector<IfExpr *> par_hit_elides;
         for (auto sp : ast.fnspecs) {
             if (opaque_ran.count(sp)) continue;
             bool is_gpu = Ast::IsGpuKernel(sp->sf) || gpu_req_specs.count(sp) > 0;
@@ -2923,11 +2949,12 @@ struct ContractProver {
             bool uses_sealed = has_sealed_invs && SpUsesSealedInv(sp);
             if ((!sp->live && !is_inlined_mut && !gpu_req_specs.count(sp)) || !sp->body) continue;
             bool has_cf = (sp->sf && sp->sf->checkfree && !sp->sf->requires_.empty()) || sp_has_cf_fail(sp);
+            if (fast_escalated_only && !fast_keep_specs.count(sp)) continue;
             if (!is_gpu && !uses_sealed && !has_cf && !FnHasPostContract(sp) && !HasContract(sp->body, bounds_mode, hotset)) continue;
             if (is_par_eligible(sp, is_gpu, uses_sealed)) {
                 ParJob job;
                 job.sp = sp;
-                if (!check_z3fn_cache(sp, false, false, job.nodes, job.fn_key, job.can_cache))
+                if (!check_z3fn_cache(sp, false, false, job.nodes, job.fn_key, job.can_cache, &par_hit_elides))
                     par_jobs.push_back(std::move(job));
             } else {
                 serial_specs.push_back({ sp, { is_gpu, uses_sealed } });
@@ -2966,6 +2993,8 @@ struct ContractProver {
                     w.spec_audit = spec_audit;
                     w.collect_claims = collect_claims;
                     w.enable_fn_cache = enable_fn_cache;
+                    w.require_proved = require_proved;
+                    w.want_failures = want_failures;
                     w.z3_stats = z3_stats;
                     w.z3_quake = z3_quake;
                     w.cf_fail_nodes = cf_fail_nodes;
@@ -3037,6 +3066,7 @@ struct ContractProver {
                 else run_spec(job.sp, false);
             }
         }
+        for (auto ife : par_hit_elides) MarkContractProved(ife);
         for (auto &[sp, flags] : serial_specs) {
             if (!try_z3fn_cache(sp, flags.first, flags.second))
                 run_spec(sp, flags.first);
@@ -3045,6 +3075,134 @@ struct ContractProver {
         gpu_coords.clear();
         Finish();
         VerifyAlgebraicNotes();
+    }
+
+    // Shared `z3fn 3` CAS serializer for both serial and parallel Z3 verification paths (`53B-FAST-ITER`).
+    // Encodes same-file entries with relative line offsets and cross-file inlined entries via path-independent
+    // `nodes[ni]` indices (`nbadge`/`nvitem`/`nclaim`), eliminating `foreign_entry` permanent misses!
+    bool SerializeZ3FnCachePayload(FnSpec *sp, const vector<Node *> &nodes, const vector<uint8_t> &pre_flags,
+                                   const unordered_set<IfExpr *> &newly_elided, const int cnt[19],
+                                   const vector<tuple<int, int, string, bool>> &captured_badges,
+                                   const vector<string> &part_rec_v, size_t b_pr,
+                                   const vector<VerdictItem> &vitems_v, size_t b_vi,
+                                   const vector<Z3Claim> &claims_v, size_t b_zc,
+                                   const vector<pair<FnSpec *, IfExpr *>> &cfe_v, size_t b_cfe,
+                                   bool check_ast_bool_lit, string &payload) const {
+        payload = "z3fn 3\n";
+        for (int k = 0; k < 19; k++) {
+            if (k) payload.push_back(' ');
+            Append(payload, cnt[k]);
+        }
+        payload.push_back('\n');
+        string l_if = "if_true", l_bc = "nobc", l_chk = "nochk";
+        for (size_t ni = 0; ni < nodes.size(); ni++) {
+            auto x = nodes[ni];
+            if (!(pre_flags[ni] & 1)) {
+                if (auto ife = Is<IfExpr>(x); ife &&
+                    (newly_elided.count(ife) ||
+                     (check_ast_bool_lit && ife->cond && Is<BoolLit>(ife->cond) && Is<BoolLit>(ife->cond)->val)))
+                    Append(l_if, ' ', ni);
+            }
+            if (!(pre_flags[ni] & 2)) {
+                bool now_bc = local_nobc.count(x) > 0;
+                if (auto ix = Is<Index>(x)) now_bc = now_bc || ix->nobc;
+                else if (auto se = Is<SliceExpr>(x)) now_bc = now_bc || se->nobc;
+                else if (auto cl = Is<Call>(x)) now_bc = now_bc || cl->nobc;
+                else if (auto ac = Is<AsCast>(x)) now_bc = now_bc || ac->nobc;
+                if (now_bc) Append(l_bc, ' ', ni);
+            }
+            if (!(pre_flags[ni] & 4)) {
+                bool now_chk = local_nochk.count(x) > 0;
+                if (auto ac = Is<AsCast>(x)) now_chk = now_chk || ac->nochk;
+                else if (auto bi = Is<Binary>(x)) now_chk = now_chk || bi->nochk;
+                else if (auto asg = Is<Assign>(x)) now_chk = now_chk || asg->nochk;
+                else if (auto id = Is<IncDec>(x)) now_chk = now_chk || id->nochk;
+                if (now_chk) Append(l_chk, ' ', ni);
+            }
+        }
+        Append(payload, l_if, "\n", l_bc, "\n", l_chk, "\n");
+        // Lazy cross-file node lookup: 0 overhead on same-file specs; prefers exact `(fi, line, col)`.
+        bool loc_built = false;
+        map<tuple<int, int, int>, size_t> loc_col_to_node;
+        map<pair<int, int>, size_t> loc_to_node;
+        auto find_node_for_loc = [&](int lfi, int lln, int lcol, size_t &out_ni) -> bool {
+            if (!loc_built) {
+                loc_built = true;
+                for (size_t ni = 0; ni < nodes.size(); ni++) {
+                    auto &ol = nodes[ni]->Origin()->line;
+                    if (ol.fileidx >= 0 && ol.line > 0) {
+                        loc_col_to_node.emplace(make_tuple(ol.fileidx, ol.line, ol.col), ni);
+                        loc_to_node.emplace(make_pair(ol.fileidx, ol.line), ni);
+                    }
+                }
+            }
+            if (lcol > 0) {
+                if (auto it = loc_col_to_node.find({ lfi, lln, lcol }); it != loc_col_to_node.end()) {
+                    out_ni = it->second; return true;
+                }
+            }
+            if (auto it = loc_to_node.find({ lfi, lln }); it != loc_to_node.end()) {
+                out_ni = it->second; return true;
+            }
+            return false;
+        };
+        int fi = sp->sf->line.fileidx, start_ln = sp->sf->line.line;
+        for (auto &[bfi, bline, btxt, bovw] : captured_badges) {
+            if (btxt.find('\n') != string::npos || btxt.find('\t') != string::npos) return false;
+            size_t ni = 0;
+            if (bfi == fi && start_ln > 0) {
+                Append(payload, "badge ", bline - start_ln, "\t", bovw ? "1" : "0", "\t", btxt, "\n");
+            } else if (find_node_for_loc(bfi, bline, 0, ni)) {
+                Append(payload, "nbadge ", ni, "\t", bovw ? "1" : "0", "\t", btxt, "\n");
+            } else {
+                return false;
+            }
+        }
+        for (size_t pi = b_pr; pi < part_rec_v.size(); pi++)
+            Append(payload, "partrec ", part_rec_v[pi], "\n");
+        for (size_t vi = b_vi; vi < vitems_v.size(); vi++) {
+            auto &it = vitems_v[vi];
+            if (it.msg.find('\n') != string::npos || it.msg.find('\t') != string::npos) return false;
+            size_t ni = 0;
+            if (it.file == fi && start_ln > 0) {
+                Append(payload, "vitem ", it.line - start_ln, "\t", it.col, "\t",
+                       it.rule_id, "\t", it.level, "\t", it.msg, "\n");
+            } else if (find_node_for_loc(it.file, it.line, it.col, ni)) {
+                Append(payload, "nvitem ", ni, "\t", it.col, "\t",
+                       it.rule_id, "\t", it.level, "\t", it.msg, "\n");
+            } else {
+                return false;
+            }
+        }
+        for (size_t zi = b_zc; zi < claims_v.size(); zi++) {
+            auto &zc = claims_v[zi];
+            size_t ni = 0;
+            if (zc.file == fi && start_ln > 0) {
+                Append(payload, "claim ", zc.line - start_ln, "\t", zc.pc_total, "\t",
+                       zc.kind, "\t", zc.smt_hash, "\t");
+            } else if (find_node_for_loc(zc.file, zc.line, 0, ni)) {
+                Append(payload, "nclaim ", ni, "\t", zc.pc_total, "\t",
+                       zc.kind, "\t", zc.smt_hash, "\t");
+            } else {
+                return false;
+            }
+            for (size_t j = 0; j < zc.core_ids.size(); j++)
+                Append(payload, j ? "," : "", zc.core_ids[j]);
+            payload.push_back('\n');
+        }
+        if (cfe_v.size() > b_cfe) {
+            unordered_map<Node *, size_t> node_idx;
+            node_idx.reserve(nodes.size());
+            for (size_t ni = 0; ni < nodes.size(); ni++) node_idx[nodes[ni]] = ni;
+            string l_cfe = "cf_entry";
+            for (size_t ci = b_cfe; ci < cfe_v.size(); ci++) {
+                auto it = node_idx.find(cfe_v[ci].second);
+                if (cfe_v[ci].first != sp || it == node_idx.end()) return false;
+                Append(l_cfe, ' ', it->second);
+            }
+            Append(payload, l_cfe, "\n");
+        }
+        return true;
     }
 
     template <typename OutT>
@@ -3126,67 +3284,18 @@ struct ContractProver {
                         ovftotal, ovfproved, idxtotal, idxproved, poptotal, popproved,
                         slicetotal, sliceproved, assertproved, overbudget,
                         unused_assumptions_total, rlimit_headroom_warns };
-        if (!fn_key.empty() && admitted_by_assert == 0 && refuted == 0 && unknown == 0 &&
+        bool kept_ok = (refuted == 0 && unknown == 0) || (!require_proved && !want_failures);
+        if (!fn_key.empty() && kept_ok && admitted_by_assert == 0 &&
             overbudget == 0 && checkfree_req_errors == 0 && decreases_failed == 0 &&
             inconsistent_recursive == 0) {
             unordered_set<IfExpr *> newly_elided(pending_elide_ifs.begin(), pending_elide_ifs.end());
-            int fi = sp->sf->line.fileidx, start_ln = sp->sf->line.line;
-            string payload = "z3fn 2\n";
-            for (int k = 0; k < 19; k++) {
-                if (k) payload.push_back(' ');
-                Append(payload, cnt[k]);
+            vector<pair<FnSpec *, IfExpr *>> no_cfe;
+            string payload;
+            if (SerializeZ3FnCachePayload(sp, nodes, pre_flags, newly_elided, cnt,
+                                          captured_badges, partial_recursive_fns, 0,
+                                          vitems, 0, z3_claims, 0, no_cfe, 0, false, payload)) {
+                cas::Put(fn_key, payload, "z3fn");
             }
-            payload.push_back('\n');
-            string l_if = "if_true", l_bc = "nobc", l_chk = "nochk";
-            for (size_t ni = 0; ni < nodes.size(); ni++) {
-                auto x = nodes[ni];
-                if (!(pre_flags[ni] & 1)) {
-                    if (auto ife = Is<IfExpr>(x); ife && newly_elided.count(ife))
-                        Append(l_if, ' ', ni);
-                }
-                if (!(pre_flags[ni] & 2)) {
-                    bool now_bc = local_nobc.count(x) > 0;
-                    if (auto ix = Is<Index>(x)) now_bc = now_bc || ix->nobc;
-                    else if (auto se = Is<SliceExpr>(x)) now_bc = now_bc || se->nobc;
-                    else if (auto cl = Is<Call>(x)) now_bc = now_bc || cl->nobc;
-                    else if (auto ac = Is<AsCast>(x)) now_bc = now_bc || ac->nobc;
-                    if (now_bc) Append(l_bc, ' ', ni);
-                }
-                if (!(pre_flags[ni] & 4)) {
-                    bool now_chk = local_nochk.count(x) > 0;
-                    if (auto ac = Is<AsCast>(x)) now_chk = now_chk || ac->nochk;
-                    else if (auto bi = Is<Binary>(x)) now_chk = now_chk || bi->nochk;
-                    else if (auto asg = Is<Assign>(x)) now_chk = now_chk || asg->nochk;
-                    else if (auto id = Is<IncDec>(x)) now_chk = now_chk || id->nochk;
-                    if (now_chk) Append(l_chk, ' ', ni);
-                }
-            }
-            Append(payload, l_if, "\n", l_bc, "\n", l_chk, "\n");
-            bool foreign_entry = false;
-            for (auto &[bfi, bline, btxt, bovw] : captured_badges) {
-                if (bfi != fi || start_ln <= 0 || btxt.find('\n') != string::npos || btxt.find('\t') != string::npos) {
-                    foreign_entry = true; break;
-                }
-                Append(payload, "badge ", bline - start_ln, "\t", bovw ? "1" : "0", "\t", btxt, "\n");
-            }
-            for (auto &pr : partial_recursive_fns) Append(payload, "partrec ", pr, "\n");
-            for (auto &it : vitems) {
-                if (it.file != fi || start_ln <= 0 ||
-                    it.msg.find('\n') != string::npos || it.msg.find('\t') != string::npos) {
-                    foreign_entry = true; break;
-                }
-                Append(payload, "vitem ", it.line - start_ln, "\t", it.col, "\t",
-                       it.rule_id, "\t", it.level, "\t", it.msg, "\n");
-            }
-            for (auto &zc : z3_claims) {
-                if (zc.file != fi || start_ln <= 0) { foreign_entry = true; break; }
-                Append(payload, "claim ", zc.line - start_ln, "\t", zc.pc_total, "\t",
-                       zc.kind, "\t", zc.smt_hash, "\t");
-                for (size_t j = 0; j < zc.core_ids.size(); j++)
-                    Append(payload, j ? "," : "", zc.core_ids[j]);
-                payload.push_back('\n');
-            }
-            if (!foreign_entry) cas::Put(fn_key, payload, "z3fn");
         }
 
         for (int k = 0; k < 19; k++) out_r.cnt[k] = cnt[k];
@@ -7771,7 +7880,7 @@ struct ContractProver {
                         mut_total, mut_killed, mut_survived, unbroken, (int)breaks.size());
             }
             if (z3fn_hits || z3fn_misses)
-                fprintf(cfg.msgs, "z3fn9: %d hit, %d miss\n", z3fn_hits, z3fn_misses);
+                fprintf(cfg.msgs, "z3fn11: %d hit, %d miss\n", z3fn_hits, z3fn_misses);
         }
         if (cfg.z3_stats) {
             vector<const FnZ3Stat *> rows;

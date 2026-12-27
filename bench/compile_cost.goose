@@ -7,6 +7,7 @@ var prog_only: u8[>..] = [];
 var cc_bin: u8[>..] = [];
 var runs: i64 = 3;
 var telemetry: bool = false;
+var warm_gate: bool = false;
 var synth_loc: i64 = 96000;
 var extra: (const u8[:])[>..] = [];
 
@@ -22,6 +23,8 @@ while ai < args.len {
         break;
     } else if args[ai] == "--telemetry" {
         telemetry = true; ai += 1;
+    } else if args[ai] == "--warm-gate" {
+        warm_gate = true; ai += 1;
     } else if args[ai] == "--synth-loc" && ai + 1 < args.len {
         let n, ok = parse_int(args[ai + 1]);
         if ok && n > 0 { synth_loc = n; }
@@ -44,6 +47,106 @@ while ai < args.len {
 }
 
 let tmp = temp_dir() ? 1;
+
+// Stage 53B (`53B-FAST-ITER`): 4-Scenario Warm-Edit & `z3fn11` Hit-Rate Regression Gate!
+// Verifies on `tools/cli/ggrep.goose` & `tools/cli/gmem.goose` (plus isolated 2-module `dev --bench-edit`):
+//   1. Plain `goose check --stats` fast default (`-O0 --no-bce --no-z3`, sub-second!)
+//   2. `goose build --fast` (no Z3, runtime `--contracts=check` ON!)
+//   3. `goose dev --bench-edit` isolated 2-module resident incremental warm edit (`incremental=yes`, `rc=0`)
+//   4. `goose check -O2 --stats` cold + warm `z3fn11` hit-rate (`warm_miss == 0`!)
+if warm_gate {
+    // Scenario 3 (isolated temp 2-module project so tracked files are never mutated):
+    let ddir = fs::join(tmp[..], "wg_dev_${pid()}");
+    let _ = fs::make_dirs(ddir[..]);
+    defer { let _ = fs::remove_tree(ddir[..]); }
+    let dmod = fs::join(ddir[..], "helper.goose");
+    let dmain = fs::join(ddir[..], "main.goose");
+    let _ = write_file(dmod[..], "fn calc(x: i64) -> i64 {\n    return x + 1;\n}\n");
+    let _ = write_file(dmain[..], "import helper;\nfn main() {\n    let v = calc(41);\n    if v == 0 { abort(\"bad\"); }\n}\n");
+    let t_dv0 = clock();
+    let r_dv = sh"${exe} dev --bench-edit ${dmod} ${dmain}".run();
+    let dv_ms = (clock() - t_dv0) * 1000.0;
+    let dv_all = str(r_dv.out[..], "\n", r_dv.err[..]);
+    if r_dv.code != 0 || find(dv_all[..], "incremental=yes") < 0 {
+        eprint("warm-gate FAIL [3/dev--bench-edit] (rc=${r_dv.code}):\n${dv_all}");
+        return 1;
+    }
+
+    // Verify `build --fast` keeps runtime `--contracts=check` LIVE (soundness invariant!)
+    let csrc = fs::join(ddir[..], "fast_req_trap.goose");
+    let cbin = fs::join(ddir[..], "fast_req_trap_bin");
+    let _ = write_file(csrc[..], "import os;\nfn pos(x: i64) -> i64 requires x > 0 { return x; }\nfn main() { let n = args().len - 10; let _ = pos(n); }\n");
+    let r_cb = sh"${exe} build --fast -o ${cbin} ${csrc}".run();
+    if r_cb.code != 0 { eprint("warm-gate FAIL [2b/build--fast-contract]:\n${r_cb.err}"); return 1; }
+    let cexe = if file_exists(str(cbin[..], ".exe")[..]) { str(cbin[..], ".exe") } else { str(cbin[..]) };
+    let r_cr = sh"${cexe}".run();
+    let cr_all = str(r_cr.out[..], "\n", r_cr.err[..]);
+    if r_cr.code == 0 || (find(cr_all[..], "requires") < 0 && find(cr_all[..], "contract") < 0 && find(cr_all[..], "abort") < 0) {
+        eprint("warm-gate FAIL [2b/build--fast-contract]: expected requires trap (rc=${r_cr.code}):\n${cr_all}");
+        return 1;
+    }
+
+    var wtargets: (const u8[:])[>..] = [];
+    if prog_only.len > 0 {
+        wtargets.push(prog_only[..]);
+    } else {
+        wtargets.push("tools/cli/ggrep.goose");
+        wtargets.push("tools/cli/gmem.goose");
+    }
+    var wi: i64 = 0;
+    for p in wtargets {
+        wi += 1;
+        if !file_exists(p) { eprint("warm-gate missing: ${p}"); return 1; }
+        // Scenario 1: Plain `goose check --stats` (fast default: `-O0 --no-bce --no-z3`)
+        let t_ck0 = clock();
+        let r_ck = sh"${exe} check --stats ${p}".run();
+        let ck_ms = (clock() - t_ck0) * 1000.0;
+        let ck_all = str(r_ck.out[..], "\n", r_ck.err[..]);
+        if r_ck.code != 0 || find(ck_all[..], "fast-check:") < 0 {
+            eprint("warm-gate FAIL [1/check] on ${p} (rc=${r_ck.code}):\n${ck_all}");
+            return 1;
+        }
+        // Scenario 2: `goose build --fast` (runtime contracts ON, Z3 skipped on non-GPU targets)
+        let out_b = fs::join(ddir[..], "wg_fast_${wi}");
+        let t_bf0 = clock();
+        let r_bf = sh"${exe} build --fast --stats -o ${out_b} ${p}".run();
+        let bf_ms = (clock() - t_bf0) * 1000.0;
+        let bf_all = str(r_bf.out[..], "\n", r_bf.err[..]);
+        if r_bf.code != 0 {
+            eprint("warm-gate FAIL [2/build--fast] on ${p} (rc=${r_bf.code}):\n${bf_all}");
+            return 1;
+        }
+        if p == "tools/cli/ggrep.goose" && (find(bf_all[..], "z3fn11:") >= 0 || find(bf_all[..], "contracts:") >= 0) {
+            eprint("warm-gate FAIL [2/build--fast] unexpectedly ran Z3 on ${p}:\n${bf_all}");
+            return 1;
+        }
+        // Scenario 4: `goose check -O2 --stats` cold + warm `z3fn11` hit-rate (`warm_miss == 0`!)
+        let t_z0 = clock();
+        let r_zc = sh"${exe} check -O2 --stats ${p}".run();
+        let zc_ms = (clock() - t_z0) * 1000.0;
+        if r_zc.code != 0 {
+            eprint("warm-gate FAIL [4a/check-O2-cold] on ${p} (rc=${r_zc.code}):\n${r_zc.err}");
+            return 1;
+        }
+        let t_z1 = clock();
+        let r_zw = sh"${exe} check -O2 --stats ${p}".run();
+        let zw_ms = (clock() - t_z1) * 1000.0;
+        let zw_all = str(r_zw.out[..], "\n", r_zw.err[..]);
+        let z_pos = find(zw_all[..], "z3fn11: ");
+        var z_end = zw_all.len;
+        if z_pos >= 0 {
+            let nl = find_byte(zw_all[z_pos..], '\n');
+            if nl >= 0 { z_end = z_pos + nl; }
+        }
+        let z_line = if z_pos >= 0 { zw_all[z_pos..z_end] } else { zw_all[..0] };
+        if r_zw.code != 0 || z_pos < 0 || find(z_line, ", 0 miss") < 0 {
+            eprint("warm-gate FAIL [4b/z3fn11-warm] on ${p} (expected `z3fn11: ..., 0 miss`):\n${zw_all}");
+            return 1;
+        }
+        print("WARM_GATE PASS  ${p}  check=${ck_ms}ms  build_fast=${bf_ms}ms  dev_inc=${dv_ms}ms  z3_cold=${zc_ms}ms  z3_warm=${zw_ms}ms  z3fn11_warm_miss=0");
+    }
+    return 0;
+}
 
 if telemetry {
     var sdir: u8[>..] = [];

@@ -143,6 +143,7 @@ struct Purity {
     bool traps_refreshed = false;
     bool has_any_secret = false;
     bool post_z3_secret_checked = false;
+    unordered_set<FnSpec *> secret_trap_specs; // specs with secret-dependent contracts/asserts needing Z3 discharge
     // A `#run` program may call the compiler's own table and output hooks (comptime.h).
     bool comptimeok = false;
 

@@ -4692,6 +4692,7 @@ int Main(int argc, char **argv) {
     // highest it has versions for (ParseSimdLevels).
     auto simdmin = 0, simdmax = 2;
     auto noz3 = false, contractsreport = false, contractstest = false, contractsmutate = false;
+    auto fast_check_mode = false, fast_build_skip_z3 = false, explicit_z3_rlimit = false;
     int z3bounds = 0;
     unsigned z3_rlimit = 2000000;
     bool z3_stats = false;
@@ -5035,7 +5036,7 @@ int Main(int argc, char **argv) {
                         arg == "--z3-rlimit" ? "positive" : "non-negative", val);
                 return 1;
             }
-            if (arg == "--z3-rlimit") z3_rlimit = (unsigned)v; else z3_quake = (unsigned)v;
+            if (arg == "--z3-rlimit") { z3_rlimit = (unsigned)v; explicit_z3_rlimit = true; } else z3_quake = (unsigned)v;
         }
         else if (arg.rfind("--z3-rlimit=", 0) == 0 || arg.rfind("--z3-quake=", 0) == 0) {
             bool is_rl = arg[5] == 'r';
@@ -5049,7 +5050,7 @@ int Main(int argc, char **argv) {
                         is_rl ? "positive" : "non-negative", val);
                 return 1;
             }
-            if (is_rl) z3_rlimit = (unsigned)v; else z3_quake = (unsigned)v;
+            if (is_rl) { z3_rlimit = (unsigned)v; explicit_z3_rlimit = true; } else z3_quake = (unsigned)v;
         }
         else if (arg == "--bce-test") bcetest = true;
         else if (arg == "--bce-lines") bcelines = true;
@@ -5376,6 +5377,9 @@ int Main(int argc, char **argv) {
         fprintf(stderr, "--format=%s is only supported for `goose query tables`\n", verdict_format.c_str());
         return 1;
     }
+    bool explicit_z3 = contracts_require_proved || contractsreport || contractstest || contractsmutate ||
+                       verdict || z3bounds > 0 || explicit_z3_rlimit || z3_stats || z3_quake > 0 ||
+                       !dump_smt_dir.empty() || !auditpolicy.empty() || !spec_lock_expected.empty();
     if (audit && !verdict && verdict_format == "sarif") {
         fprintf(stderr, "--audit supports --format=text or json, not sarif\n");
         return 1;
@@ -5771,6 +5775,16 @@ int Main(int argc, char **argv) {
         }
     } else if (verb == "check") {
         nocgen = true;
+        // Stage 53B (`53B-FAST-ITER`): Plain `goose check` defaults to fast `-O0 --no-bce --no-z3`
+        // (with sound post-TC auto-escalation for user `checkfree`, `@monoid`/`@associative`/`@commutative`,
+        // live `#gpu::kernel`, `deferred_effect_asserts`, and `#secret`), leaving explicit flags 100% strict!
+        if (!explicit_z3 && !contracts_off && !nobce && !noz3 && optlevel < 0 && opt_limit < 0 &&
+            !audit && !bcetest && !bcelines && !bcehot && !strict_no_extern_bce && !specs && !stacks && !simdreport) {
+            fast_check_mode = true;
+            optlevel = 0;
+            nobce = true;
+            noz3 = true;
+        }
     } else if (verb == "doc") {
         package_nofetch = true;
         if (files.size() > 2 || (files.size() == 2 && files.back().empty())) {
@@ -5836,6 +5850,10 @@ int Main(int argc, char **argv) {
         }
         if (fastbuild && optlevel < 0) optlevel = 0;
         if (fastbuild && optlevel == 0 && !bcetest && !bcelines && !bcehot) nobce = true;
+        if (fastbuild && optlevel == 0 && !explicit_z3 && !contracts_off && !noz3) {
+            fast_build_skip_z3 = true;
+            noz3 = true;
+        }
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
                                    outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib, fp_contract, jcc_align, simdmin, "", wasm_tail_call };
         outname.clear();
@@ -6266,6 +6284,33 @@ int Main(int argc, char **argv) {
                     contracts_off ? "--contracts=off" : "--no-z3 / --contracts=check");
             return 1;
         }
+        // Stage 53B (`53B-FAST-ITER`): Sound post-TC auto-escalation BEFORE `Z3SnapshotContracts()`
+        // so escalated `fast_check_mode` & `fast_build_skip_z3` always snapshot callee contracts!
+        bool has_user_checkfree = false, has_user_checkfree_req = false;
+        bool has_live_gpu = !ast.gpu_reqs.empty();
+        bool has_user_alg_notes = false;
+        bool has_user_secret_contract = purity && !purity->secret_trap_specs.empty();
+        bool has_deferred_effects = !ast.deferred_effect_asserts.empty();
+        if (fast_check_mode || fast_build_skip_z3) {
+            for (auto sp : ast.fnspecs) {
+                if (!sp || !sp->body || !sp->sf) continue;
+                int sfi = sp->sf->line.fileidx;
+                bool is_user_fn = (sfi == 0 || !ast.StdlibFile(sfi));
+                if (sp->live && Ast::IsGpuKernel(sp->sf)) has_live_gpu = true;
+                if (is_user_fn && sp->sf->checkfree) {
+                    has_user_checkfree = true;
+                    if (!sp->sf->requires_.empty()) has_user_checkfree_req = true;
+                }
+                if (is_user_fn && (HasNote(sp->sf->notes, "associative") ||
+                                   HasNote(sp->sf->notes, "commutative") ||
+                                   HasNote(sp->sf->notes, "monoid")))
+                    has_user_alg_notes = true;
+            }
+            if (has_user_checkfree || has_live_gpu || has_deferred_effects || has_user_secret_contract)
+                nobce = false;
+            if (has_user_alg_notes || has_live_gpu || has_user_checkfree_req || has_deferred_effects || has_user_secret_contract)
+                noz3 = false;
+        }
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs, z3_rlimit);
         if (!noz3 || verdict || !ast.spec_badges.empty())
@@ -6565,7 +6610,7 @@ int Main(int argc, char **argv) {
         auto t_opt = chrono::steady_clock::now();
         int opt_used = 0;
         auto opt = RunOptimizer(ast, optlevel, specs ? &dumpspecs : nullptr,
-                                fastbuild && optlevel == 0 && nobce && opt_limit < 0,
+                                (fastbuild || fast_check_mode) && optlevel == 0 && nobce && opt_limit < 0,
                                 opt_limit, &opt_used);
         st.opt_ms = ms_since(t_opt);
         if (specs) fputs(dumpspecs.c_str(), stdout);
@@ -6579,7 +6624,7 @@ int Main(int argc, char **argv) {
         // Step 42-0: plain `goose check` BCE fast-skip when no downstream pass consumes BCE!
         bool need_bce = !nocgen || bcetest || bcelines || bcehot || verdict || stats ||
                         z3bounds > 0 || stacks || contractsreport || contractstest ||
-                        contractsmutate || contracts_require_proved ||
+                        contractsmutate || contracts_require_proved || has_user_secret_contract ||
                         (prover != nullptr && !noz3 && !contracts_off) ||
                         !ast.deferred_effect_asserts.empty() || !auditpolicy.empty() ||
                         (verb == "query" && query_kind == "effects") ||
@@ -6587,7 +6632,8 @@ int Main(int argc, char **argv) {
         if (!need_bce) {
             for (auto sp : ast.fnspecs) {
                 if (sp && sp->body && sp->sf &&
-                    (sp->sf->checkfree || (sp->live && Ast::IsGpuKernel(sp->sf)))) {
+                    ((sp->sf->checkfree && (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx))) ||
+                     (sp->live && Ast::IsGpuKernel(sp->sf)))) {
                     need_bce = true;
                     break;
                 }
@@ -6612,7 +6658,7 @@ int Main(int argc, char **argv) {
                 if (sp->live && sp->body) drop_contracts(sp->body);
             ast.ForEachRootTree(drop_contracts);
         }
-        bool defer_cf = (!noz3 && !contracts_off);
+        bool defer_cf = (!noz3 || has_user_checkfree) && !contracts_off;
         bool bce_ran = (!nobce && need_bce);
         if (bce_ran) {
             auto t_bce = chrono::steady_clock::now();
@@ -6621,7 +6667,12 @@ int Main(int argc, char **argv) {
             st.bce_ms = ms_since(t_bce);
             if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks\n",
                     bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal);
+            if ((fast_check_mode || fast_build_skip_z3) && !bce.checkfreefails.empty()) noz3 = false;
         }
+        if (fast_check_mode && stats)
+            fprintf(msgs, "fast-check: -O0%s%s (pass --verdict or -O2 for full static proof)\n",
+                    bce_ran ? " +bce[escalated]" : " --no-bce",
+                    noz3 ? " --no-z3" : " +z3[escalated]");
         if (opt_limit >= 0 && stats)
             fprintf(msgs, "opt-limit: applied %d/%d\n", opt_used, opt_limit);
         if (!bce_ran && nobce) {
@@ -6644,6 +6695,8 @@ int Main(int argc, char **argv) {
             if (build_with_cert) zcfg.cert_json_out = &build_cert_json;
             zcfg.fp_contract = fp_contract;
             zcfg.hw_leaves_receipt_blake3 = hw_leaves_receipt;
+            zcfg.fast_escalated_only = (fast_check_mode || fast_build_skip_z3) && !verdict &&
+                                       !contracts_require_proved && !has_deferred_effects;
             if (deliver_full) {
                 zcfg.unslop_proven = urep.proven;
                 for (auto &uf : urep.findings) {

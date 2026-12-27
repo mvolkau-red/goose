@@ -138,6 +138,7 @@ struct Z3RunConfig {
     unsigned z3_quake = 0;
     string spec_lock_expected;
     string dump_smt_dir;        // `CP-141`: --dump-smt=<dir> (empty = disabled, 0 ns)
+    bool fast_escalated_only = false; // `53B-FAST-ITER`: check only escalated GPU/checkfree/alg/#secret specs
     struct ExtraVerdictItem {
         string rule;
         string level;

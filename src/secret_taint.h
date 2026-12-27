@@ -950,6 +950,8 @@ struct SecretTaintChecker {
                 if (auto ife = Is<IfExpr>(n)) {
                     if (ife->contract == 0 && is_sec(ife->cond))
                         err_once(ife->cond->line, "#secret taint violation: secret-dependent branch condition (use ct_select/u64_select or secret::declassify)");
+                    else if (ife->contract != 0 && cur_sp && is_sec(ife->cond))
+                        purity.secret_trap_specs.insert(cur_sp);
                 } else if (auto wh = Is<While>(n)) {
                     if (is_sec(wh->cond))
                         err_once(wh->cond->line, "#secret taint violation: secret-dependent loop condition");
@@ -994,7 +996,9 @@ struct SecretTaintChecker {
                     if (c->spec && c->spec->sf && IsExplicitDeclassify(c->spec->sf)) {
                         purity.declassify_sites.push_back({ cur_sp, c->spec->sf, c->line });
                     }
-                    if (c->builtin == B_RESIZE && an.size() >= 2 && is_sec(an[1])) {
+                    if (c->builtin == B_ASSERT && !an.empty() && cur_sp && is_sec(an[0])) {
+                        purity.secret_trap_specs.insert(cur_sp);
+                    } else if (c->builtin == B_RESIZE && an.size() >= 2 && is_sec(an[1])) {
                         err_once(an[1]->line, "#secret taint violation: secret-dependent array resize length (timing/length side channel)");
                     } else if (c->builtin == B_EXIT && !an.empty() && is_sec(an[0])) {
                         err_once(an[0]->line, "#secret taint violation: secret-dependent process exit status");

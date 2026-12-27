@@ -441,7 +441,10 @@ struct Workspace {
                 // Only run Optimizer + BCE in the editor when a `checkfree` function exists,
                 // because BCE only emits diagnostics for `checkfree` verdicts (~3x faster edits).
                 auto has_checkfree = any_of(ast.fnspecs.begin(), ast.fnspecs.end(),
-                                            [](const FnSpec *sp) { return sp->body && sp->sf && sp->sf->checkfree; });
+                                            [&](const FnSpec *sp) {
+                                                return sp && sp->body && sp->sf && sp->sf->checkfree &&
+                                                       (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx));
+                                            });
                 if (has_checkfree) {
                     ast.SnapshotPreOptFnHashes();
                     RunOptimizer(ast, DEFAULTOPTLEVEL);
