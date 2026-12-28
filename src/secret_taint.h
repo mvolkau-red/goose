@@ -70,7 +70,8 @@ struct SecretTaintChecker {
 
     // True iff the type itself is wholly `#secret` (every field/element is secret, e.g. `#secret struct S`).
     bool TypeWholeSecret(const TypeExpr *t) {
-        if (!t) return false;
+        if (!t || t->kind == TY_INT || t->kind == TY_FLT || t->kind == TY_BOOL || t->kind == TY_VOID)
+            return false;
         if (auto it = whole_memo.find(t); it != whole_memo.end()) return it->second;
         if (!whole_visiting.insert(t).second) return false;
         bool res = false;
@@ -103,7 +104,8 @@ struct SecretTaintChecker {
     }
 
     bool TypeIsSecret(const TypeExpr *t) {
-        if (!t) return false;
+        if (!t || t->kind == TY_INT || t->kind == TY_FLT || t->kind == TY_BOOL || t->kind == TY_VOID)
+            return false;
         if (auto it = ty_memo.find(t); it != ty_memo.end()) return it->second;
         if (!ty_visiting.insert(t).second) return false;
         bool res = false;
@@ -238,24 +240,61 @@ struct SecretTaintChecker {
         unordered_map<FnSpec *, uint64_t> caller_secret_params;
         unordered_map<const Node *, uint64_t> fv_ret_deps;
         unordered_map<const VarDef *, vector<const VarDef *>> alias_targets;
+        unordered_map<const VarDef *, vector<FnSpec *>> cross_var_readers;
+        unordered_map<FnSpec *, vector<FnSpec *>> spec_callers;
+        unordered_map<FnSpec *, vector<FnSpec *>> dispatch_callers;
+        unordered_map<FnSpec *, vector<FnSpec *>> owner_captured_readers;
+        vector<pair<const VarDef *, FnSpec *>> captured_ident_refs;
+        unordered_set<FnSpec *> global_callees;
+        vector<FnSpec *> q_reader_specs;
+        vector<FnSpec *> m_reader_specs;
+        unordered_set<FnSpec *> seed_specs;
+        unordered_set<FnSpec *> declassify_specs;
+        unordered_set<FnSpec *> touched_specs;
+        deque<FnSpec *> worklist;
+        unordered_set<FnSpec *> in_worklist;
+        unordered_map<FnSpec *, int> visit_count;
+        unordered_map<const Node *, uint64_t> *active_memo = nullptr;
+        unordered_set<const Call *> *active_visited_calls = nullptr;
+        FnSpec *analyzing_sp = nullptr;
+        bool globals_dirty = false;
         bool q_tainted = false;
         bool m_tainted = false;
         bool any_secret = false;
 
-        // Seed globals & all VarDefs with `#secret` note or wholly-`#secret` type.
-        // Mixed structs with per-field `#secret` (e.g. `Ed25519Signer { #secret priv, pub }`)
-        // taint their `#secret` fields directly via `FieldIsSecret` without falsely tainting public fields.
+        // Pass 0: Sound S1/S2 seeding across structs, enums, globals, VarDefs, and FnSpec bodies.
+        for (auto st : ast.structs) {
+            if (!st) continue;
+            if (HasSecretNote(st->notes)) any_secret = true;
+            for (auto &f : st->fields)
+                if (HasSecretNote(f.notes)) any_secret = true;
+        }
+        for (auto en : ast.enums) {
+            if (en && HasSecretNote(en->notes)) any_secret = true;
+        }
         for (auto g : ast.globals) {
             if (!g) continue;
             bool gsec = HasSecretNote(g->notes);
             for (auto d : g->defs) {
                 if (!d) continue;
-                if (TypeIsSecret(d->type)) any_secret = true;
+                if (TypeIsSecret(d->type)) { any_secret = true; globals_dirty = true; }
                 if (gsec || HasSecretNote(d->notes) || TypeWholeSecret(d->type)) {
                     var_deps[d] |= DEP_SECRET;
                     any_secret = true;
+                    globals_dirty = true;
                 }
             }
+            function<void(Node *)> scan_g = [&](Node *n) {
+                if (!n) return;
+                if (TypeIsSecret(n->exprtype)) { any_secret = true; globals_dirty = true; }
+                if (auto dt = Is<Dot>(n); dt && FieldIsSecret(dt)) { any_secret = true; globals_dirty = true; }
+                if (auto cl = Is<Call>(n)) {
+                    if (cl->spec) global_callees.insert(cl->spec);
+                    for (auto dsp : cl->dispatch) if (dsp) global_callees.insert(dsp);
+                }
+                RunChildren(n, scan_g);
+            };
+            scan_g(g);
         }
         for (auto vd : ast.vardefs) {
             if (!vd) continue;
@@ -265,24 +304,101 @@ struct SecretTaintChecker {
                 any_secret = true;
             }
         }
+        unordered_set<FnSpec *> indexed_specs;
         for (auto sp : ast.fnspecs) {
             if (!sp || !sp->sf) continue;
-            auto &rd = ret_deps[sp];
-            rd.assign(sp->rets.size(), 0ULL);
+            bool sp_seed = false;
+            bool has_whole_ret = false;
             for (size_t ri = 0; ri < sp->rets.size(); ri++) {
-                if (TypeIsSecret(sp->rets[ri])) any_secret = true;
-                if (TypeWholeSecret(sp->rets[ri])) rd[ri] |= DEP_SECRET;
+                if (TypeIsSecret(sp->rets[ri])) { any_secret = true; sp_seed = true; }
+                if (TypeWholeSecret(sp->rets[ri])) has_whole_ret = true;
             }
-            out_deps[sp].assign(sp->params.size(), 0ULL);
+            if (has_whole_ret) {
+                auto &rd = ret_deps[sp];
+                rd.assign(sp->rets.size(), 0ULL);
+                for (size_t ri = 0; ri < sp->rets.size(); ri++)
+                    if (TypeWholeSecret(sp->rets[ri])) rd[ri] |= DEP_SECRET;
+            }
+            for (size_t pi = 0; pi < sp->params.size(); pi++) {
+                auto pm = sp->params[pi];
+                if (!pm) continue;
+                if (pm->captured) var_owner[pm] = sp;
+                if (TypeIsSecret(pm->type) || HasSecretNote(pm->notes)) { any_secret = true; sp_seed = true; }
+            }
+            // Single linear Pass 0 walk: seed local `#secret` VarDecl::notes (S1) and temporary
+            // mixed-struct secret fields (S2), and index cross-fn readers/dispatch/queues.
+            // Defer `var_owner`/`var_deps` param population lazily to specs that enter the worklist!
+            if (sp->body) {
+                bool is_secret_internal = IsStdlibSecretInternal(ast, sp->sf);
+                bool has_q_read = false, has_m_read = false;
+                function<void(Node *)> reg_locals = [&](Node *n) {
+                    if (!n) return;
+                    if (!is_secret_internal) {
+                        if (TypeIsSecret(n->exprtype)) { any_secret = true; sp_seed = true; }
+                        if (auto dt = Is<Dot>(n); dt && FieldIsSecret(dt)) { any_secret = true; sp_seed = true; }
+                    }
+                    if (auto vd = Is<VarDecl>(n)) {
+                        bool dsec = HasSecretNote(vd->notes);
+                        if (dsec) { any_secret = true; if (!is_secret_internal) sp_seed = true; }
+                        for (auto d : vd->defs) {
+                            if (!d) continue;
+                            if (d->captured) var_owner[d] = sp;
+                            if (dsec || HasSecretNote(d->notes) || TypeWholeSecret(d->type)) {
+                                var_deps[d] |= DEP_SECRET;
+                                var_owner[d] = sp;
+                                any_secret = true;
+                                if (!is_secret_internal) sp_seed = true;
+                            }
+                        }
+                    } else if (auto fl = Is<ForLoop>(n)) {
+                        if (fl->vdef && fl->vdef->captured) var_owner[fl->vdef] = sp;
+                    } else if (auto me = Is<MatchExpr>(n)) {
+                        for (auto &arm : me->arms) {
+                            if (arm.binder && arm.binder->captured) var_owner[arm.binder] = sp;
+                            for (auto cap : arm.captures) if (cap && cap->captured) var_owner[cap] = sp;
+                        }
+                    } else if (auto id = Is<Ident>(n); id && id->vdef && !is_secret_internal) {
+                        if (id->vdef->isglobal || id->vdef->captured)
+                            cross_var_readers[id->vdef].push_back(sp);
+                        if (id->vdef->captured)
+                            captured_ident_refs.push_back({ id->vdef, sp });
+                        if (var_deps.find(id->vdef) != var_deps.end()) sp_seed = true;
+                    } else if (auto cl = Is<Call>(n); cl && !is_secret_internal) {
+                        if (cl->spec) {
+                            spec_callers[cl->spec].push_back(sp);
+                            if (cl->spec->sf && IsExplicitDeclassify(cl->spec->sf))
+                                declassify_specs.insert(sp);
+                        }
+                        for (auto dsp : cl->dispatch)
+                            if (dsp) dispatch_callers[dsp].push_back(sp);
+                        if (cl->builtin == B_QGET || cl->builtin == B_QPOLL) has_q_read = true;
+                        else if (cl->builtin == B_MGET || cl->builtin == B_MPOLL) has_m_read = true;
+                    }
+                    RunChildren(n, reg_locals);
+                };
+                reg_locals(sp->body);
+                if (has_q_read) q_reader_specs.push_back(sp);
+                if (has_m_read) m_reader_specs.push_back(sp);
+                if (sp_seed && !is_secret_internal) seed_specs.insert(sp);
+            }
+        }
+        // Quick exit when program has zero `#secret` types/vars/notes (0 ns fast path).
+        if (!any_secret) return;
+        for (auto &[v, reader] : captured_ident_refs) {
+            if (auto oit = var_owner.find(v); oit != var_owner.end() && oit->second && oit->second != reader)
+                owner_captured_readers[oit->second].push_back(reader);
+        }
+
+        auto ensure_spec_indexed = [&](FnSpec *sp) {
+            if (!sp || !indexed_specs.insert(sp).second) return;
             for (size_t pi = 0; pi < sp->params.size(); pi++) {
                 auto pm = sp->params[pi];
                 if (!pm) continue;
                 var_owner[pm] = sp;
                 if (pi < 63) var_deps[pm] |= (1ULL << pi);
             }
-            // Record owning FnSpec for local VarDefs so nested closures resolve captured outer params.
             if (sp->body) {
-                function<void(Node *)> reg_locals = [&](Node *n) {
+                function<void(Node *)> reg_own = [&](Node *n) {
                     if (!n) return;
                     if (auto vd = Is<VarDecl>(n)) {
                         for (auto d : vd->defs) if (d) var_owner[d] = sp;
@@ -296,13 +412,42 @@ struct SecretTaintChecker {
                     } else if (auto cl = Is<Call>(n); cl && cl->fvbody) {
                         for (auto fp : cl->fvparams) if (fp) var_owner[fp] = sp;
                     }
-                    RunChildren(n, reg_locals);
+                    RunChildren(n, reg_own);
                 };
-                reg_locals(sp->body);
+                reg_own(sp->body);
             }
-        }
-        // Quick exit when program has zero `#secret` types/vars/notes (0 ns fast path).
-        if (!any_secret) return;
+        };
+
+        auto enqueue = [&](FnSpec *sp) {
+            if (!sp || !sp->body) return;
+            if (sp->sf && IsStdlibSecretInternal(ast, sp->sf)) return;
+            ensure_spec_indexed(sp);
+            touched_specs.insert(sp);
+            if (visit_count[sp] >= 64) return;
+            if (in_worklist.insert(sp).second) worklist.push_back(sp);
+        };
+        auto enqueue_var_dependents = [&](const VarDef *v, FnSpec *cur_sp) {
+            if (!v || (!v->isglobal && !v->captured)) return;
+            if (v->isglobal && cur_sp != nullptr) globals_dirty = true;
+            if (auto oit = var_owner.find(v); oit != var_owner.end() && oit->second && oit->second != cur_sp)
+                enqueue(oit->second);
+            if (auto rit = cross_var_readers.find(v); rit != cross_var_readers.end()) {
+                for (auto r : rit->second) if (r != cur_sp) enqueue(r);
+            }
+        };
+        auto enqueue_summary_callers = [&](FnSpec *sp, uint64_t new_bits) {
+            if (!sp || new_bits == 0) return;
+            bool intrinsic = (new_bits & DEP_SECRET) != 0;
+            if (auto cit = spec_callers.find(sp); cit != spec_callers.end()) {
+                for (auto caller : cit->second)
+                    if (intrinsic || touched_specs.count(caller)) enqueue(caller);
+            }
+            if (auto dit = dispatch_callers.find(sp); dit != dispatch_callers.end()) {
+                for (auto caller : dit->second)
+                    if (intrinsic || touched_specs.count(caller)) enqueue(caller);
+            }
+            if (global_callees.count(sp)) globals_dirty = true;
+        };
 
         auto active_mask = [&](FnSpec *sp) -> uint64_t {
             if (!sp) return DEP_SECRET;
@@ -323,39 +468,80 @@ struct SecretTaintChecker {
             uint64_t pd = project_for_owner(v, cur_sp, d);
             if (pd == 0) return;
             auto &cur = var_deps[v];
-            if ((cur | pd) != cur) { cur |= pd; changed = true; }
+            if ((cur | pd) != cur) {
+                cur |= pd;
+                changed = true;
+                if (active_memo) active_memo->clear();
+                if (cur_sp != analyzing_sp) enqueue(cur_sp);
+                enqueue_var_dependents(v, cur_sp);
+            }
         };
         auto add_field_dep = [&](const VarDef *v, int fi, FnSpec *cur_sp, uint64_t d, bool &changed) {
             if (!v || fi < 0 || d == 0) return;
             uint64_t pd = project_for_owner(v, cur_sp, d);
             if (pd == 0) return;
             auto &cur = field_deps[{ v, fi }];
-            if ((cur | pd) != cur) { cur |= pd; changed = true; }
+            if ((cur | pd) != cur) {
+                cur |= pd;
+                changed = true;
+                if (active_memo) active_memo->clear();
+                if (cur_sp != analyzing_sp) enqueue(cur_sp);
+                enqueue_var_dependents(v, cur_sp);
+            }
         };
         auto add_ret_dep = [&](FnSpec *sp, size_t ri, uint64_t d, bool &changed) {
             if (!sp || d == 0) return;
             auto &rv = ret_deps[sp];
             if (ri >= rv.size()) rv.resize(ri + 1, 0ULL);
-            if ((rv[ri] | d) != rv[ri]) { rv[ri] |= d; changed = true; }
+            uint64_t added = d & ~rv[ri];
+            if (added) {
+                rv[ri] |= added;
+                changed = true;
+                if (active_memo) active_memo->clear();
+                enqueue_summary_callers(sp, added);
+            }
         };
         auto add_out_dep = [&](FnSpec *sp, size_t pi, uint64_t d, bool &changed) {
             if (!sp || d == 0) return;
             auto &ov = out_deps[sp];
             if (pi >= ov.size()) ov.resize(pi + 1, 0ULL);
-            if ((ov[pi] | d) != ov[pi]) { ov[pi] |= d; changed = true; }
+            uint64_t added = d & ~ov[pi];
+            if (added) {
+                ov[pi] |= added;
+                changed = true;
+                if (active_memo) active_memo->clear();
+                enqueue_summary_callers(sp, added);
+            }
         };
         auto add_caller_sec = [&](FnSpec *sp, size_t pi, bool &changed) {
             if (!sp) return;
+            auto wake_captured_readers = [&]() {
+                if (auto oit = owner_captured_readers.find(sp); oit != owner_captured_readers.end()) {
+                    for (auto r : oit->second) enqueue(r);
+                }
+            };
             if (pi >= 63) {
                 if (pi < sp->params.size() && sp->params[pi]) {
                     auto &cur = var_deps[sp->params[pi]];
-                    if ((cur & DEP_SECRET) == 0) { cur |= DEP_SECRET; changed = true; }
+                    if ((cur & DEP_SECRET) == 0) {
+                        cur |= DEP_SECRET;
+                        changed = true;
+                        if (active_memo) active_memo->clear();
+                        enqueue(sp);
+                        wake_captured_readers();
+                    }
                 }
                 return;
             }
             uint64_t bit = 1ULL << pi;
             auto &cur = caller_secret_params[sp];
-            if ((cur & bit) == 0) { cur |= bit; changed = true; }
+            if ((cur & bit) == 0) {
+                cur |= bit;
+                changed = true;
+                if (active_memo) active_memo->clear();
+                enqueue(sp);
+                wake_captured_readers();
+            }
         };
         auto subst_summary = [&](uint64_t summary, const vector<uint64_t> &arg_d) -> uint64_t {
             uint64_t res = summary & DEP_SECRET;
@@ -478,6 +664,7 @@ struct SecretTaintChecker {
         auto call_ret_deps = [&](Call *c, FnSpec *cur_sp, bool &changed, bool propagate_args) -> vector<uint64_t> {
             vector<uint64_t> out;
             if (!c) return out;
+            if (propagate_args && active_visited_calls) active_visited_calls->insert(c);
             auto an = c->ArgNodes();
             if (c->builtin >= 0) {
                 if (c->builtin == B_LEN || c->builtin == B_CAP) { out.push_back(0ULL); return out; }
@@ -511,10 +698,18 @@ struct SecretTaintChecker {
                     }
                     uint64_t cur_act = active_mask(cur_sp);
                     if (c->builtin == B_QPUT && (ad[0] & cur_act) != 0) {
-                        if (!q_tainted) { q_tainted = true; changed = true; }
+                        if (!q_tainted) {
+                            q_tainted = true; changed = true; globals_dirty = true;
+                            if (active_memo) active_memo->clear();
+                            for (auto qr : q_reader_specs) enqueue(qr);
+                        }
                     } else if ((c->builtin == B_MPUT && an.size() >= 2 && (ad[1] & cur_act) != 0) ||
                                (c->builtin == B_MPUT_ALL && (ad[0] & cur_act) != 0)) {
-                        if (!m_tainted) { m_tainted = true; changed = true; }
+                        if (!m_tainted) {
+                            m_tainted = true; changed = true; globals_dirty = true;
+                            if (active_memo) active_memo->clear();
+                            for (auto mr : m_reader_specs) enqueue(mr);
+                        }
                     } else if ((c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED) && c->spec) {
                         size_t a_off = (an.size() == c->spec->params.size() + 1) ? 1 : 0;
                         for (size_t pi = 0; pi < c->spec->params.size() && (pi + a_off) < an.size(); pi++) {
@@ -648,7 +843,18 @@ struct SecretTaintChecker {
         };
 
         // Evaluate expression dependency mask (bits 0..62 = cur_sp params, bit 63 = DEP_SECRET).
+        function<uint64_t(Node *, FnSpec *, bool &, bool)> expr_dep_impl;
         expr_dep = [&](Node *n, FnSpec *cur_sp, bool &changed, bool prop) -> uint64_t {
+            if (!n) return 0ULL;
+            if (active_memo) {
+                auto mit = active_memo->find(n);
+                if (mit != active_memo->end()) return mit->second;
+            }
+            uint64_t res = expr_dep_impl(n, cur_sp, changed, prop);
+            if (active_memo) (*active_memo)[n] = res;
+            return res;
+        };
+        expr_dep_impl = [&](Node *n, FnSpec *cur_sp, bool &changed, bool prop) -> uint64_t {
             if (!n) return 0ULL;
             if (auto id = Is<Ident>(n)) {
                 uint64_t d = read_var_dep(id->vdef, cur_sp);
@@ -788,126 +994,159 @@ struct SecretTaintChecker {
             return TypeWholeSecret(n->exprtype) ? DEP_SECRET : 0ULL;
         };
 
-        // Step 1: Context-sensitive 1-CFA summary fixpoint over all concrete `FnSpec`s (incl. `isnested`!).
-        for (int iter = 0; iter < 64; iter++) {
+        // Step 1: Demand-driven reverse-callgraph 1-CFA worklist (capped at 64 visits/spec).
+        for (auto sp : seed_specs) enqueue(sp);
+        for (auto &[sp, rv] : ret_deps) {
+            bool has_intrinsic = false;
+            for (auto d : rv) if (d & DEP_SECRET) { has_intrinsic = true; break; }
+            if (has_intrinsic) enqueue_summary_callers(sp, DEP_SECRET);
+        }
+        for (auto &[v, d] : var_deps) {
+            if (d & DEP_SECRET) enqueue_var_dependents(v, nullptr);
+        }
+        auto prop_body = [&](FnSpec *cur_sp, Node *root) -> bool {
             bool changed = false;
-            auto prop_body = [&](FnSpec *cur_sp, Node *root) {
-                function<void(Node *)> walk = [&](Node *n) {
-                    if (!n) return;
-                    if (auto vd = Is<VarDecl>(n)) {
-                        bool dsec = HasSecretNote(vd->notes);
-                        if (vd->inits.size() == 1 && vd->defs.size() > 1) {
-                            vector<uint64_t> rds;
-                            if (auto cl = Is<Call>(vd->inits[0])) rds = call_ret_deps(cl, cur_sp, changed, true);
-                            else {
-                                uint64_t d = expr_dep(vd->inits[0], cur_sp, changed, true);
-                                rds.assign(vd->defs.size(), d);
-                            }
-                            for (size_t i = 0; i < vd->defs.size(); i++) {
-                                uint64_t di = (dsec ? DEP_SECRET : 0ULL) | (i < rds.size() ? rds[i] : 0ULL);
-                                add_var_dep(vd->defs[i], cur_sp, di, changed);
-                            }
-                        } else {
-                            for (size_t i = 0; i < vd->defs.size(); i++) {
-                                if (dsec) add_var_dep(vd->defs[i], cur_sp, DEP_SECRET, changed);
-                                if (i < vd->inits.size()) {
-                                    record_alias_sources(vd->defs[i], vd->inits[i]);
-                                    if (auto id = Is<Ident>(vd->inits[i]); id && id->vdef && vd->defs[i])
-                                        copy_var_deps(id->vdef, vd->defs[i], cur_sp, changed);
-                                    if (auto sl = Is<StructLit>(vd->inits[i]); sl && vd->defs[i] &&
-                                        TypeIsSecret(sl->exprtype) && !TypeWholeSecret(sl->exprtype)) {
-                                        uint64_t sld = expr_dep(sl, cur_sp, changed, true);
-                                        if (sld) {
-                                            add_var_dep(vd->defs[i], cur_sp, sld, changed);
-                                        } else {
-                                            for (size_t k = 0; k < sl->inits.size(); k++) {
-                                                int fi = k < sl->fieldindices.size() ? sl->fieldindices[k] : (int)k;
-                                                uint64_t idp = expr_dep(sl->inits[k].val, cur_sp, changed, true);
-                                                if (idp) add_field_dep(vd->defs[i], fi, cur_sp, idp, changed);
-                                            }
-                                        }
+            unordered_map<const Node *, uint64_t> local_memo;
+            unordered_set<const Call *> visited_calls;
+            analyzing_sp = cur_sp;
+            active_memo = &local_memo;
+            active_visited_calls = &visited_calls;
+            function<void(Node *)> walk = [&](Node *n) {
+                if (!n) return;
+                if (auto vd = Is<VarDecl>(n)) {
+                    bool dsec = HasSecretNote(vd->notes);
+                    if (vd->inits.size() == 1 && vd->defs.size() > 1) {
+                        vector<uint64_t> rds;
+                        if (auto cl = Is<Call>(vd->inits[0])) rds = call_ret_deps(cl, cur_sp, changed, true);
+                        else {
+                            uint64_t d = expr_dep(vd->inits[0], cur_sp, changed, true);
+                            rds.assign(vd->defs.size(), d);
+                        }
+                        for (size_t i = 0; i < vd->defs.size(); i++) {
+                            uint64_t di = (dsec ? DEP_SECRET : 0ULL) | (i < rds.size() ? rds[i] : 0ULL);
+                            add_var_dep(vd->defs[i], cur_sp, di, changed);
+                        }
+                    } else {
+                        for (size_t i = 0; i < vd->defs.size(); i++) {
+                            if (dsec) add_var_dep(vd->defs[i], cur_sp, DEP_SECRET, changed);
+                            if (i < vd->inits.size()) {
+                                record_alias_sources(vd->defs[i], vd->inits[i]);
+                                if (auto id = Is<Ident>(vd->inits[i]); id && id->vdef && vd->defs[i])
+                                    copy_var_deps(id->vdef, vd->defs[i], cur_sp, changed);
+                                if (auto sl = Is<StructLit>(vd->inits[i]); sl && vd->defs[i] &&
+                                    TypeIsSecret(sl->exprtype) && !TypeWholeSecret(sl->exprtype)) {
+                                    uint64_t sld = expr_dep(sl, cur_sp, changed, true);
+                                    if (sld) {
+                                        add_var_dep(vd->defs[i], cur_sp, sld, changed);
                                     } else {
-                                        uint64_t idp = expr_dep(vd->inits[i], cur_sp, changed, true);
-                                        if (idp) add_var_dep(vd->defs[i], cur_sp, idp, changed);
+                                        for (size_t k = 0; k < sl->inits.size(); k++) {
+                                            int fi = k < sl->fieldindices.size() ? sl->fieldindices[k] : (int)k;
+                                            uint64_t idp = expr_dep(sl->inits[k].val, cur_sp, changed, true);
+                                            if (idp) add_field_dep(vd->defs[i], fi, cur_sp, idp, changed);
+                                        }
                                     }
+                                } else {
+                                    uint64_t idp = expr_dep(vd->inits[i], cur_sp, changed, true);
+                                    if (idp) add_var_dep(vd->defs[i], cur_sp, idp, changed);
                                 }
                             }
-                        }
-                    } else if (auto a = Is<Assign>(n)) {
-                        if (!a->pointee) {
-                            if (auto rv = RootVarOf(a->lval)) record_alias_sources(rv, a->rhs);
-                        }
-                        if (auto id = Is<Ident>(a->rhs); id && id->vdef) {
-                            if (auto lid = Is<Ident>(a->lval); lid && lid->vdef)
-                                copy_var_deps(id->vdef, lid->vdef, cur_sp, changed);
-                        }
-                        uint64_t rdp = expr_dep(a->rhs, cur_sp, changed, true);
-                        if (rdp) {
-                            mark_lval_dep(a->lval, cur_sp, rdp, changed);
-                        }
-                    } else if (auto c = Is<Call>(n)) {
-                        (void)call_ret_deps(c, cur_sp, changed, true);
-                        if (c->builtin == B_CT_CSWAP) {
-                            auto an = c->ArgNodes();
-                            if (an.size() >= 3) {
-                                uint64_t cd = expr_dep(an[0], cur_sp, changed, true) |
-                                              expr_dep(an[1], cur_sp, changed, true) |
-                                              expr_dep(an[2], cur_sp, changed, true);
-                                if (cd) {
-                                    mark_lval_dep(an[1], cur_sp, cd, changed);
-                                    mark_lval_dep(an[2], cur_sp, cd, changed);
-                                }
-                            }
-                        }
-                        if (c->fvbody) {
-                            RunChildren(n, walk);
-                            if (auto bl = Is<Block>(c->fvbody); bl && bl->tail) {
-                                uint64_t bd = expr_dep(bl->tail, cur_sp, changed, true);
-                                auto orig = c->fvbody->Origin();
-                                auto &cur = fv_ret_deps[orig];
-                                if ((cur | bd) != cur) { cur |= bd; changed = true; }
-                            }
-                            return;
-                        }
-                    } else if (auto ib = Is<InlineBlock>(n)) {
-                        if (ib->spec && ib->spec->sf &&
-                            (IsExplicitDeclassify(ib->spec->sf) || IsStdlibSecretInternal(ast, ib->spec->sf)))
-                            return;
-                    } else if (auto r = Is<Return>(n)) {
-                        if (cur_sp && (!r->target || r->target == cur_sp->sf) &&
-                            !IsExplicitDeclassify(cur_sp->sf) && !IsStdlibSecretInternal(ast, cur_sp->sf)) {
-                            for (size_t ri = 0; ri < r->vals.size(); ri++)
-                                add_ret_dep(cur_sp, ri, expr_dep(r->vals[ri], cur_sp, changed, true), changed);
-                        }
-                    } else if (auto me = Is<MatchExpr>(n)) {
-                        uint64_t sd = expr_dep(me->scrutinee, cur_sp, changed, true);
-                        if (sd) {
-                            for (auto &arm : me->arms) {
-                                if (arm.binder) add_var_dep(arm.binder, cur_sp, sd, changed);
-                                for (auto cap : arm.captures) add_var_dep(cap, cur_sp, sd, changed);
-                            }
-                        }
-                    } else if (auto fl = Is<ForLoop>(n)) {
-                        if (fl->iter && fl->vdef) {
-                            uint64_t idp = expr_dep(fl->iter, cur_sp, changed, true);
-                            if (idp) add_var_dep(fl->vdef, cur_sp, idp, changed);
                         }
                     }
-                    RunChildren(n, walk);
-                };
-                walk(root);
-                if (cur_sp && !IsExplicitDeclassify(cur_sp->sf) && !IsStdlibSecretInternal(ast, cur_sp->sf)) {
-                    if (auto bl = Is<Block>(root); bl && bl->tail)
-                        add_ret_dep(cur_sp, 0, expr_dep(bl->tail, cur_sp, changed, true), changed);
+                } else if (auto a = Is<Assign>(n)) {
+                    if (!a->pointee) {
+                        if (auto rv = RootVarOf(a->lval)) record_alias_sources(rv, a->rhs);
+                    }
+                    if (auto id = Is<Ident>(a->rhs); id && id->vdef) {
+                        if (auto lid = Is<Ident>(a->lval); lid && lid->vdef)
+                            copy_var_deps(id->vdef, lid->vdef, cur_sp, changed);
+                    }
+                    uint64_t rdp = expr_dep(a->rhs, cur_sp, changed, true);
+                    if (rdp) {
+                        mark_lval_dep(a->lval, cur_sp, rdp, changed);
+                    }
+                } else if (auto c = Is<Call>(n)) {
+                    if (!visited_calls.count(c))
+                        (void)call_ret_deps(c, cur_sp, changed, true);
+                    if (c->builtin == B_CT_CSWAP) {
+                        auto an = c->ArgNodes();
+                        if (an.size() >= 3) {
+                            uint64_t cd = expr_dep(an[0], cur_sp, changed, true) |
+                                          expr_dep(an[1], cur_sp, changed, true) |
+                                          expr_dep(an[2], cur_sp, changed, true);
+                            if (cd) {
+                                mark_lval_dep(an[1], cur_sp, cd, changed);
+                                mark_lval_dep(an[2], cur_sp, cd, changed);
+                            }
+                        }
+                    }
+                    if (c->fvbody) {
+                        RunChildren(n, walk);
+                        if (auto bl = Is<Block>(c->fvbody); bl && bl->tail) {
+                            uint64_t bd = expr_dep(bl->tail, cur_sp, changed, true);
+                            auto orig = c->fvbody->Origin();
+                            auto &cur = fv_ret_deps[orig];
+                            if ((cur | bd) != cur) {
+                                cur |= bd; changed = true;
+                                local_memo.clear();
+                            }
+                        }
+                        return;
+                    }
+                } else if (auto ib = Is<InlineBlock>(n)) {
+                    if (ib->spec && ib->spec->sf &&
+                        (IsExplicitDeclassify(ib->spec->sf) || IsStdlibSecretInternal(ast, ib->spec->sf)))
+                        return;
+                } else if (auto r = Is<Return>(n)) {
+                    if (cur_sp && (!r->target || r->target == cur_sp->sf) &&
+                        !IsExplicitDeclassify(cur_sp->sf) && !IsStdlibSecretInternal(ast, cur_sp->sf)) {
+                        for (size_t ri = 0; ri < r->vals.size(); ri++)
+                            add_ret_dep(cur_sp, ri, expr_dep(r->vals[ri], cur_sp, changed, true), changed);
+                    }
+                } else if (auto me = Is<MatchExpr>(n)) {
+                    uint64_t sd = expr_dep(me->scrutinee, cur_sp, changed, true);
+                    if (sd) {
+                        for (auto &arm : me->arms) {
+                            if (arm.binder) add_var_dep(arm.binder, cur_sp, sd, changed);
+                            for (auto cap : arm.captures) add_var_dep(cap, cur_sp, sd, changed);
+                        }
+                    }
+                } else if (auto fl = Is<ForLoop>(n)) {
+                    if (fl->iter && fl->vdef) {
+                        uint64_t idp = expr_dep(fl->iter, cur_sp, changed, true);
+                        if (idp) add_var_dep(fl->vdef, cur_sp, idp, changed);
+                    }
                 }
+                RunChildren(n, walk);
             };
-            for (auto g : ast.globals) prop_body(nullptr, g);
-            for (auto sp : ast.fnspecs) {
-                if (!sp || !sp->body) continue;
-                if (sp->sf && IsStdlibSecretInternal(ast, sp->sf)) continue;
-                prop_body(sp, sp->body);
+            walk(root);
+            if (cur_sp && !IsExplicitDeclassify(cur_sp->sf) && !IsStdlibSecretInternal(ast, cur_sp->sf)) {
+                if (auto bl = Is<Block>(root); bl && bl->tail)
+                    add_ret_dep(cur_sp, 0, expr_dep(bl->tail, cur_sp, changed, true), changed);
             }
-            if (!changed) break;
+            active_memo = nullptr;
+            active_visited_calls = nullptr;
+            analyzing_sp = nullptr;
+            return changed;
+        };
+        int global_passes = 0;
+        while (globals_dirty || !worklist.empty()) {
+            if (globals_dirty && global_passes < 64) {
+                globals_dirty = false;
+                global_passes++;
+                bool gch = false;
+                for (auto g : ast.globals) if (prop_body(nullptr, g)) gch = true;
+                if (gch) globals_dirty = true;
+            } else {
+                globals_dirty = false;
+            }
+            while (!worklist.empty()) {
+                auto sp = worklist.front();
+                worklist.pop_front();
+                in_worklist.erase(sp);
+                if (visit_count[sp] >= 64) continue;
+                visit_count[sp]++;
+                if (prop_body(sp, sp->body)) enqueue(sp);
+            }
         }
 
         // Step 2: Enforce sinks & record explicit `secret::expose`/`u64_expose`/`declassify` sites.
@@ -918,6 +1157,9 @@ struct SecretTaintChecker {
             if (reported.insert({ ln.fileidx, ln.line, msg }).second) purity.Error(ln, msg);
         };
         auto check_sinks = [&](FnSpec *cur_sp, Node *root) {
+            unordered_map<const Node *, uint64_t> sink_memo;
+            active_memo = &sink_memo;
+            active_visited_calls = nullptr;
             uint64_t act = active_mask(cur_sp);
             auto is_sec = [&](Node *e) -> bool {
                 return (expr_dep(e, cur_sp, dummy, false) & act) != 0;
@@ -950,7 +1192,7 @@ struct SecretTaintChecker {
                 if (auto ife = Is<IfExpr>(n)) {
                     if (ife->contract == 0 && is_sec(ife->cond))
                         err_once(ife->cond->line, "#secret taint violation: secret-dependent branch condition (use ct_select/u64_select or secret::declassify)");
-                    else if (ife->contract != 0 && cur_sp && is_sec(ife->cond))
+                    else if (ife->contract != 0 && is_sec(ife->cond))
                         purity.secret_trap_specs.insert(cur_sp);
                 } else if (auto wh = Is<While>(n)) {
                     if (is_sec(wh->cond))
@@ -996,7 +1238,7 @@ struct SecretTaintChecker {
                     if (c->spec && c->spec->sf && IsExplicitDeclassify(c->spec->sf)) {
                         purity.declassify_sites.push_back({ cur_sp, c->spec->sf, c->line });
                     }
-                    if (c->builtin == B_ASSERT && !an.empty() && cur_sp && is_sec(an[0])) {
+                    if (c->builtin == B_ASSERT && !an.empty() && is_sec(an[0])) {
                         purity.secret_trap_specs.insert(cur_sp);
                     } else if (c->builtin == B_RESIZE && an.size() >= 2 && is_sec(an[1])) {
                         err_once(an[1]->line, "#secret taint violation: secret-dependent array resize length (timing/length side channel)");
@@ -1034,11 +1276,16 @@ struct SecretTaintChecker {
                 RunChildren(n, walk);
             };
             walk(root);
+            active_memo = nullptr;
         };
         for (auto g : ast.globals) check_sinks(nullptr, g);
         for (auto sp : ast.fnspecs) {
             if (!sp || !sp->body) continue;
-            if (post_z3_traps_only && !sp->live) continue;
+            if (post_z3_traps_only) {
+                if (!sp->live || !touched_specs.count(sp)) continue;
+            } else {
+                if (!touched_specs.count(sp) && !declassify_specs.count(sp)) continue;
+            }
             if (sp->sf && IsStdlibSecretInternal(ast, sp->sf)) continue;
             check_sinks(sp, sp->body);
         }

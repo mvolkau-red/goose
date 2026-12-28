@@ -215,7 +215,8 @@ OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool 
 // Bounds-check elimination (tu_bce.cpp)
 BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims = false,
                       bool defer_checkfree = false, int opt_limit = -1, int *opt_used = nullptr,
-                      bool strict_no_extern_bce = false);
+                      bool strict_no_extern_bce = false,
+                      const unordered_set<FnSpec *> *scope_specs = nullptr);
 void ThrowUnresolvedCheckfree(Ast &ast, const BceSummary &bce);
 
 // Z3 contract prover (tu_z3.cpp)

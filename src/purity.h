@@ -607,6 +607,20 @@ struct Purity {
     inline void RunSecretTaint();
     inline void CheckPostZ3SecretTraps();
 
+    // Single-spec purity check for incremental `ResidentDevSession` (`53B-COMP-PERF`):
+    // reuses `Scan` / `StoreWhy` / `CallWhy` verbatim against the captured `known_pure` set.
+    static bool CheckSingleSpecStillPure(Ast &ast, FnSpec *sp, const unordered_set<FnSpec *> &known_pure) {
+        if (!sp || !sp->body) return false;
+        Purity pu(ast);
+        Why w;
+        pu.Scan(sp, sp->body, w);
+        if (!w.what.empty()) return false;
+        for (auto &[callee, _] : pu.callers) {
+            if (callee && callee != sp && !known_pure.count(callee)) return false;
+        }
+        return true;
+    }
+
     // Recomputes `EF_ABORT` (and `EF_AS_NARROW`) from post-Optimizer + post-BCE + post-Z3
     // surviving traps and propagates transitively through `callers`.
     void RefreshTrapEffects() {
@@ -957,7 +971,7 @@ inline void Purity::RunSecretTaint() {
 }
 
 inline void Purity::CheckPostZ3SecretTraps() {
-    if (!has_any_secret || post_z3_secret_checked) return;
+    if (!has_any_secret || post_z3_secret_checked || secret_trap_specs.empty()) return;
     post_z3_secret_checked = true;
     SecretTaintChecker { ast, *this }.Run(true);
 }

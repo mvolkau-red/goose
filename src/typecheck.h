@@ -3771,7 +3771,7 @@ struct TypeCheck {
     // FnRecord summary and global instantiation counts are unchanged.
     RecheckStatus RecheckSingleSpec(FnSpec *sp, Block *new_body) {
         if (!sp || !sp->sf || !new_body || sp->inprogress || sp->incycle || sp->failed ||
-            sp->hasdefer || sp->sf->ispure || !sp->litparams.empty() ||
+            sp->hasdefer || !sp->litparams.empty() ||
             !sp->envreads.empty() || !sp->envexits.empty() || !sp->outerexits.empty())
             return RECHECK_FALLBACK;
         // Reject bodies introducing nested fns, closures, comptime, defer, or parallel/simd loops.

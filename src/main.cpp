@@ -526,41 +526,88 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     // have been parsed (so `comptime::decls()` / `decl_fns()` / `decl_notes()` see the whole
     // program), and enqueue any imports emitted by `entry` back into the worklist.
     bool ran_platform_entry = false;
-    auto has_word = [](string_view s, string_view w) -> bool {
-        auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
-        for (size_t p = s.find(w); p != string_view::npos; p = s.find(w, p + 1)) {
-            bool l = p == 0 || !isid(s[p - 1]);
-            bool r = p + w.size() == s.size() || !isid(s[p + w.size()]);
-            if (l && r) return true;
-        }
-        return false;
-    };
-    auto has_non_type_const = [](string_view s) -> bool {
-        auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
-        for (size_t p = s.find("const"); p != string_view::npos; p = s.find("const", p + 5)) {
-            bool l = p == 0 || !isid(s[p - 1]);
-            bool r = p + 5 == s.size() || !isid(s[p + 5]);
-            if (!l || !r) continue;
-            // Type-position `const` qualifiers (`: const T`, `-> const T`) never trigger
-            // top-level `const` comptime baking or `const if/for/run/insert/assert` directives.
-            size_t q = p;
-            while (q > 0 && (s[q - 1] == ' ' || s[q - 1] == '\t')) q--;
-            bool is_type_qual =
-                (q > 0 && s[q - 1] == ':') ||
-                (q >= 2 && s[q - 2] == '-' && s[q - 1] == '>');
-            if (!is_type_qual) return true;
-        }
-        return false;
-    };
     auto can_parallel_parse = [&](string_view src) -> bool {
-        // Pure modules without #directives, raw #" strings, ${...} interpolation, `expect`,
-        // `extern` (FetchedOrBuiltinFile check), or non-type-qualifier `const` (top-level
-        // comptime baking / `const if/for/run/insert/assert`) parse cleanly in parallel.
-        if (src.find('#') != string_view::npos) return false;
-        if (src.find("${") != string_view::npos) return false;
-        if (has_word(src, "expect")) return false;
-        if (has_word(src, "extern")) return false;
-        if (has_non_type_const(src)) return false;
+        // Comment- and string-aware scan (`53B-COMP-PERF`): allows `#inline`/`#doc`/`#secret`/`#gpu`
+        // notes and `#` inside comments/strings to parse in parallel, rejecting only truly sequential
+        // directives (`#insert`, `#run`, `#platform`, `#include`, `#if`, `#import*`, `#check`,
+        // `#const_check`, `#native`, `#link`, `#"`, `${`, `expect`, `extern`, or non-type `const`).
+        size_t i = 0, n = src.size();
+        while (i < n) {
+            char c = src[i];
+            if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+                i += 2;
+                while (i < n && src[i] != '\n') i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+                i += 2;
+                int d = 1;
+                while (i + 1 < n && d > 0) {
+                    if (src[i] == '/' && src[i + 1] == '*') { d++; i += 2; }
+                    else if (src[i] == '*' && src[i + 1] == '/') { d--; i += 2; }
+                    else i++;
+                }
+                continue;
+            }
+            if (c == '"') {
+                if (i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"') {
+                    i += 3;
+                    while (i + 2 < n && !(src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"')) {
+                        if (src[i] == '$' && i + 1 < n && src[i + 1] == '{') return false;
+                        i++;
+                    }
+                    i = (i + 2 < n) ? i + 3 : n;
+                    continue;
+                }
+                i++;
+                while (i < n && src[i] != '"') {
+                    if (src[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                    if (src[i] == '$' && i + 1 < n && src[i + 1] == '{') return false;
+                    i++;
+                }
+                if (i < n) i++;
+                continue;
+            }
+            if (c == '\'') {
+                i++;
+                while (i < n && src[i] != '\'' && src[i] != '\n') {
+                    if (src[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                    i++;
+                }
+                if (i < n && src[i] == '\'') i++;
+                continue;
+            }
+            if (c == '#') {
+                size_t j = i + 1;
+                while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
+                size_t kw_s = j;
+                while (j < n && (isalnum((unsigned char)src[j]) || src[j] == '_')) j++;
+                string_view kw = src.substr(kw_s, j - kw_s);
+                if (kw == "insert" || kw == "run" || kw == "platform" || kw == "include" ||
+                    kw == "if" || kw == "import" || kw == "import_file" || kw == "import_dir" ||
+                    kw == "check" || kw == "const_check" || kw == "native" || kw == "link")
+                    return false;
+                if (j < n && src[j] == '"') return false; // Tagged string `#tag"..."`
+                i = j;
+                continue;
+            }
+            if (isalpha((unsigned char)c) || c == '_') {
+                size_t s = i;
+                while (i < n && (isalnum((unsigned char)src[i]) || src[i] == '_')) i++;
+                string_view w = src.substr(s, i - s);
+                if (w == "expect" || w == "extern") return false;
+                if (w == "const") {
+                    size_t q = s;
+                    while (q > 0 && (src[q - 1] == ' ' || src[q - 1] == '\t')) q--;
+                    bool is_type_qual =
+                        (q > 0 && src[q - 1] == ':') ||
+                        (q >= 2 && src[q - 2] == '-' && src[q - 1] == '>');
+                    if (!is_type_qual) return false;
+                }
+                continue;
+            }
+            i++;
+        }
         return true;
     };
     auto merge_sub_ast = [&](unique_ptr<Ast> &sub, bool warned) -> bool {
@@ -668,7 +715,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 auto load_one = [&](size_t i) {
                     if (batch[i].pkg >= 0 && batch[i].pkg < (int)ast.packages.size() &&
                         ast.packages[batch[i].pkg].stdlib) {
-                        if (auto ce = StdlibFileCache::Instance().Get(batch[i].path)) {
+                        if (auto ce = StdlibFileCache::Instance().Get(batch[i].path, true)) {
                             batch[i].loaded_ok = true;
                             batch[i].parallel_ok = can_parallel_parse(*ce->bytes);
                             batch[i].contents = ce->bytes;
@@ -773,7 +820,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 StripBom(*owned);
                 contents = std::move(owned);
             } else if (pkg >= 0 && pkg < (int)ast.packages.size() && ast.packages[pkg].stdlib) {
-                cached_std = StdlibFileCache::Instance().Get(path);
+                cached_std = StdlibFileCache::Instance().Get(path, true);
                 if (cached_std) contents = cached_std->bytes;
             }
             if (!contents) {
@@ -4524,7 +4571,13 @@ static void TestFn1OutBytes(const void *p, int64_t len) {
     }
 }
 
+static thread_local int g_main_depth = 0;
+
 int Main(int argc, char **argv) {
+    struct MainDepthGuard {
+        MainDepthGuard() { g_main_depth++; }
+        ~MainDepthGuard() { g_main_depth--; }
+    } main_depth_guard;
     // Hidden Windows parallel libtcc shard worker (`CP-138`):
     // `goose --tcc-worker <libpath> <incdir> <debug 0|1> <batch_file>`
     if (argc >= 6 && strcmp(argv[1], "--tcc-worker") == 0) {
@@ -4692,7 +4745,7 @@ int Main(int argc, char **argv) {
     // highest it has versions for (ParseSimdLevels).
     auto simdmin = 0, simdmax = 2;
     auto noz3 = false, contractsreport = false, contractstest = false, contractsmutate = false;
-    auto fast_check_mode = false, fast_build_skip_z3 = false, explicit_z3_rlimit = false;
+    auto fast_check_mode = false, fast_build_skip_z3 = false, fast_build_skip_bce = false, explicit_z3_rlimit = false;
     int z3bounds = 0;
     unsigned z3_rlimit = 2000000;
     bool z3_stats = false;
@@ -5849,7 +5902,10 @@ int Main(int argc, char **argv) {
             }
         }
         if (fastbuild && optlevel < 0) optlevel = 0;
-        if (fastbuild && optlevel == 0 && !bcetest && !bcelines && !bcehot) nobce = true;
+        if (fastbuild && optlevel == 0 && !bcetest && !bcelines && !bcehot && !nobce) {
+            fast_build_skip_bce = true;
+            nobce = true;
+        }
         if (fastbuild && optlevel == 0 && !explicit_z3 && !contracts_off && !noz3) {
             fast_build_skip_z3 = true;
             noz3 = true;
@@ -5941,7 +5997,7 @@ int Main(int argc, char **argv) {
     // as they come, then the error's.
     vector<Diagnostic> found;
     struct StageTimings {
-        double parse_ms = 0, resolve_ms = 0, tc_ms = 0, purity_ms = 0;
+        double parse_ms = 0, resolve_ms = 0, tc_ms = 0, purity_ms = 0, unslop_ms = 0;
         double opt_ms = 0, bce_ms = 0, z3_ms = 0, cg_ms = 0;
         double shard_ms = 0, hash_ms = 0, cc_ms = 0, link_ms = 0;
         chrono::steady_clock::time_point start = chrono::steady_clock::now();
@@ -5954,10 +6010,10 @@ int Main(int argc, char **argv) {
         if (!stats) return;
         double total = ms_since(st.start);
         double rss_mb = (double)ProcessPeakRssBytes() / (1024.0 * 1024.0);
-        fprintf(msgs, "stages: parse=%.1fms resolve=%.1fms tc=%.1fms purity=%.1fms opt=%.1fms "
+        fprintf(msgs, "stages: parse=%.1fms resolve=%.1fms tc=%.1fms purity=%.1fms unslop=%.1fms opt=%.1fms "
                       "bce=%.1fms z3=%.1fms cg=%.1fms shard=%.1fms hash=%.1fms cc=%.1fms link=%.1fms "
                       "total=%.1fms rss=%.1fMB\n",
-                st.parse_ms, st.resolve_ms, st.tc_ms, st.purity_ms, st.opt_ms,
+                st.parse_ms, st.resolve_ms, st.tc_ms, st.purity_ms, st.unslop_ms, st.opt_ms,
                 st.bce_ms, st.z3_ms, st.cg_ms, st.shard_ms, st.hash_ms,
                 st.cc_ms, st.link_ms, total, rss_mb);
     };
@@ -6284,14 +6340,21 @@ int Main(int argc, char **argv) {
                     contracts_off ? "--contracts=off" : "--no-z3 / --contracts=check");
             return 1;
         }
-        // Stage 53B (`53B-FAST-ITER`): Sound post-TC auto-escalation BEFORE `Z3SnapshotContracts()`
-        // so escalated `fast_check_mode` & `fast_build_skip_z3` always snapshot callee contracts!
+        // Stage 53B (`53B-FAST-ITER` + `53B-COMP-PERF`): Sound post-TC auto-escalation BEFORE
+        // `Z3SnapshotContracts()`, tracking `fast_build_skip_bce` independently of `--no-z3`.
+        if (g_resident_capture && g_resident_capture->active && purity) {
+            g_resident_capture->pure_specs.clear();
+            for (auto sp : ast.fnspecs)
+                if (sp && purity->IsPure(sp)) g_resident_capture->pure_specs.insert(sp);
+        }
         bool has_user_checkfree = false, has_user_checkfree_req = false;
         bool has_live_gpu = !ast.gpu_reqs.empty();
         bool has_user_alg_notes = false;
         bool has_user_secret_contract = purity && !purity->secret_trap_specs.empty();
-        bool has_deferred_effects = !ast.deferred_effect_asserts.empty();
-        if (fast_check_mode || fast_build_skip_z3) {
+        bool has_deferred_effects = false;
+        for (auto &da : ast.deferred_effect_asserts)
+            if (da.ca && da.has_abort) { has_deferred_effects = true; break; }
+        if (fast_check_mode || fast_build_skip_z3 || fast_build_skip_bce) {
             for (auto sp : ast.fnspecs) {
                 if (!sp || !sp->body || !sp->sf) continue;
                 int sfi = sp->sf->line.fileidx;
@@ -6308,7 +6371,8 @@ int Main(int argc, char **argv) {
             }
             if (has_user_checkfree || has_live_gpu || has_deferred_effects || has_user_secret_contract)
                 nobce = false;
-            if (has_user_alg_notes || has_live_gpu || has_user_checkfree_req || has_deferred_effects || has_user_secret_contract)
+            if ((fast_check_mode || fast_build_skip_z3) &&
+                (has_user_alg_notes || has_live_gpu || has_user_checkfree_req || has_deferred_effects || has_user_secret_contract))
                 noz3 = false;
         }
         Z3SessionPtr prover;
@@ -6319,6 +6383,7 @@ int Main(int argc, char **argv) {
                             unslop_fail_on_proven, false, unslop_level };
         UnslopReport urep;
         if (unslop || deliver_full || auto_check_unslop) {
+            auto t_unslop = chrono::steady_clock::now();
             UnslopConfig run_ucfg = ucfg;
             if (deliver_full || auto_check_unslop) {
                 if (!unslop) run_ucfg.level = "proven";
@@ -6326,6 +6391,7 @@ int Main(int argc, char **argv) {
                 run_ucfg.per_file_cap = 0;
             }
             urep = RunUnslopPreOpt(ast, *purity, run_ucfg, library);
+            st.unslop_ms = ms_since(t_unslop);
         }
         string audit_json;
         if (audit) {
@@ -6613,6 +6679,51 @@ int Main(int argc, char **argv) {
                                 (fastbuild || fast_check_mode) && optlevel == 0 && nobce && opt_limit < 0,
                                 opt_limit, &opt_used);
         st.opt_ms = ms_since(t_opt);
+        // `53B-COMP-PERF`: Filter `ast.gpu_reqs` to live-caller specs/globals post-opt (0 Principle #9
+        // header edits!) so dead `gpu_wgsl(...)` helpers never force BCE/Z3/VerifyGpuAbortFree.
+        if (!library && !ast.gpu_reqs.empty()) {
+            unordered_set<const string *> live_blobs;
+            function<void(Node *)> collect_blobs = [&](Node *n) {
+                if (!n) return;
+                if (auto cl = Is<Call>(n); cl && cl->shaderblob) live_blobs.insert(cl->shaderblob);
+                n->Children(collect_blobs);
+            };
+            ast.ForEachRootTree(collect_blobs);
+            for (auto sp : ast.fnspecs)
+                if (sp && sp->live && sp->body) collect_blobs(sp->body);
+            ast.gpu_reqs.erase(
+                std::remove_if(ast.gpu_reqs.begin(), ast.gpu_reqs.end(), [&](const Ast::GpuEmitReq &rq) {
+                    auto it = ast.shaders.find(rq.key);
+                    return it == ast.shaders.end() || !live_blobs.count(&it->second);
+                }),
+                ast.gpu_reqs.end());
+        }
+        // Recompute `has_live_gpu` after dead `gpu_reqs` filtering so `fast_check_mode` /
+        // `fast_build_skip_bce` only escalate BCE/Z3 for genuinely live GPU kernels.
+        has_live_gpu = !ast.gpu_reqs.empty();
+        if (!has_live_gpu) {
+            for (auto sp : ast.fnspecs)
+                if (sp && sp->live && sp->body && sp->sf && Ast::IsGpuKernel(sp->sf)) { has_live_gpu = true; break; }
+        }
+        bool has_live_user_cf = false;
+        for (auto sp : ast.fnspecs) {
+            if (sp && sp->live && sp->body && sp->sf && sp->sf->checkfree &&
+                (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx))) {
+                has_live_user_cf = true;
+                break;
+            }
+        }
+        if ((fast_check_mode || fast_build_skip_bce) && !bcetest && !bcelines && !bcehot && !verdict &&
+            auditpolicy.empty() && z3bounds == 0 && !contractsreport && !contractstest && !contractsmutate &&
+            !has_live_user_cf && !has_live_gpu && !has_deferred_effects && !has_user_secret_contract) {
+            nobce = true;
+        }
+        if ((fast_check_mode || fast_build_skip_z3) && !verdict && !contracts_require_proved &&
+            auditpolicy.empty() && z3bounds == 0 && !contractsreport && !contractstest && !contractsmutate &&
+            !has_user_alg_notes && !has_live_gpu && !has_user_checkfree_req &&
+            !has_deferred_effects && !has_user_secret_contract) {
+            noz3 = true;
+        }
         if (specs) fputs(dumpspecs.c_str(), stdout);
         if (stats) fprintf(msgs, "typechecked ok: %d specialization(s), %d struct/%d enum instance(s); "
                 "optimized -O%d: %d inlined, %d base case(s), %d folded, %d propagated, "
@@ -6626,7 +6737,7 @@ int Main(int argc, char **argv) {
                         z3bounds > 0 || stacks || contractsreport || contractstest ||
                         contractsmutate || contracts_require_proved || has_user_secret_contract ||
                         (prover != nullptr && !noz3 && !contracts_off) ||
-                        !ast.deferred_effect_asserts.empty() || !auditpolicy.empty() ||
+                        has_deferred_effects || !auditpolicy.empty() ||
                         (verb == "query" && query_kind == "effects") ||
                         !ast.gpu_reqs.empty();
         if (!need_bce) {
@@ -6663,7 +6774,70 @@ int Main(int argc, char **argv) {
         if (bce_ran) {
             auto t_bce = chrono::steady_clock::now();
             bool want_bce_claims = verdict && (verdict_mode == "claims" || verdict_mode == "full");
-            bce = RunBcePass(ast, bcetest, want_bce_claims, defer_cf, opt_limit, &opt_used, strict_no_extern_bce);
+            unordered_set<FnSpec *> bce_scope;
+            bool use_bce_scope = (fast_check_mode || fast_build_skip_bce) && !verdict &&
+                                 !bcetest && !bcelines && !bcehot && !contracts_require_proved &&
+                                 !has_deferred_effects && auditpolicy.empty() && z3bounds == 0 &&
+                                 !(verb == "query" && query_kind == "effects");
+            if (use_bce_scope) {
+                deque<FnSpec *> q;
+                auto add_scope = [&](FnSpec *sp) {
+                    if (sp && sp->body && bce_scope.insert(sp).second) q.push_back(sp);
+                };
+                bool has_mut_global = false;
+                for (auto g : ast.globals) {
+                    if (!g) continue;
+                    for (auto d : g->defs) if (d && d->isvar) { has_mut_global = true; break; }
+                    if (has_mut_global) break;
+                }
+                for (auto sp : ast.fnspecs) {
+                    if (!sp || !sp->live || !sp->body || !sp->sf) continue;
+                    bool is_user_fn = (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx));
+                    if ((is_user_fn && sp->sf->checkfree) || Ast::IsGpuKernel(sp->sf)) {
+                        add_scope(sp);
+                        // Include direct callers of user `checkfree` fns so BCE+Z3 see caller entry
+                        // facts and discharge `requires` preconditions accurately.
+                        if (purity && is_user_fn && sp->sf->checkfree) {
+                            if (auto cit = purity->callers.find(sp); cit != purity->callers.end())
+                                for (auto &[caller, _] : cit->second) add_scope(caller);
+                        }
+                    }
+                    // Include any live spec referencing a mutable global so `BCE::ValidateGlobalInvariants`
+                    // (`gge0`) never misses a mutation or address-take in a paused spec.
+                    if (has_mut_global && !bce_scope.count(sp)) {
+                        bool touches_mut_g = false;
+                        function<void(Node *)> scan_mg = [&](Node *n) {
+                            if (!n || touches_mut_g) return;
+                            if (auto id = Is<Ident>(n); id && id->vdef && id->vdef->isglobal && id->vdef->isvar) {
+                                touches_mut_g = true; return;
+                            }
+                            n->Children(scan_mg);
+                        };
+                        scan_mg(sp->body);
+                        if (touches_mut_g) add_scope(sp);
+                    }
+                }
+                for (auto &rq : ast.gpu_reqs) add_scope(rq.spec);
+                if (purity) {
+                    for (auto sp : purity->secret_trap_specs) add_scope(sp);
+                }
+                while (!q.empty()) {
+                    auto cur = q.front();
+                    q.pop_front();
+                    function<void(Node *)> walk_callees = [&](Node *n) {
+                        if (!n) return;
+                        if (auto cl = Is<Call>(n)) {
+                            if (cl->spec) add_scope(cl->spec);
+                            for (auto dsp : cl->dispatch) add_scope(dsp);
+                        }
+                        n->Children(walk_callees);
+                    };
+                    walk_callees(cur->body);
+                }
+                if (bce_scope.empty()) use_bce_scope = false;
+            }
+            bce = RunBcePass(ast, bcetest, want_bce_claims, defer_cf, opt_limit, &opt_used,
+                             strict_no_extern_bce, use_bce_scope ? &bce_scope : nullptr);
             st.bce_ms = ms_since(t_bce);
             if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks\n",
                     bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal);
@@ -6727,7 +6901,7 @@ int Main(int argc, char **argv) {
         if (!bce.checkfreefails.empty()) ThrowUnresolvedCheckfree(ast, bce);
         // Stage 36B: refresh post-BCE/Z3 surviving traps into `EF_ABORT`, check trap-sensitive
         // `effects<F>()` & enforce `--audit-policy` (incl. `deny-effect Abort`).
-        if (!ast.deferred_effect_asserts.empty() || !auditpolicy.empty() ||
+        if (has_deferred_effects || !auditpolicy.empty() ||
             (verb == "query" && query_kind == "effects")) {
             purity->RefreshTrapEffects();
             purity->EvalDeferredEffectAsserts(true);
@@ -7079,13 +7253,54 @@ int Main(int argc, char **argv) {
             fclose(f);
             return c0 == '#' && c1 == '!';
         };
-        auto file_stamp = [](const string &p) -> string {
-            std::error_code ec;
-            auto sz = filesystem::file_size(filesystem::path(p), ec);
-            if (ec) return "";
-            auto mt = filesystem::last_write_time(filesystem::path(p), ec);
-            if (ec) return "";
-            return cat(sz, " ", (long long)mt.time_since_epoch().count());
+        auto strip_prefix = [](const string &base_dir, const string &ap, string &rel_out) -> bool {
+            if (base_dir.empty() || ap.size() <= base_dir.size()) return false;
+            for (size_t i = 0; i < base_dir.size(); i++) {
+                #ifdef _WIN32
+                    if (tolower((unsigned char)ap[i]) != tolower((unsigned char)base_dir[i])) return false;
+                #else
+                    if (ap[i] != base_dir[i]) return false;
+                #endif
+            }
+            rel_out = ap.substr(base_dir.size());
+            return true;
+        };
+        auto with_slash = [](string p) -> string {
+            p = ForwardSlashes(std::move(p));
+            if (!p.empty() && p.back() != '/') p.push_back('/');
+            return p;
+        };
+        string script_base_dir = with_slash(AbsolutePath(DirOf(file).empty() ? "." : DirOf(file)));
+        string script_cwd_dir = with_slash(AbsolutePath("."));
+        vector<string> script_std_dirs;
+        for (auto &sd : StdlibDirs(stdlibdir, exe)) script_std_dirs.push_back(with_slash(AbsolutePath(sd)));
+        auto encode_script_dep = [&](const string &p) -> string {
+            auto ap = ForwardSlashes(AbsolutePath(p));
+            string rel;
+            for (auto &sd : script_std_dirs)
+                if (strip_prefix(sd, ap, rel)) return cat("std:", rel);
+            if (strip_prefix(script_base_dir, ap, rel)) return cat("rel:", rel);
+            if (strip_prefix(script_cwd_dir, ap, rel)) return cat("cwd:", rel);
+            return cat("abs:", ap);
+        };
+        auto decode_script_dep = [&](const string &tok) -> string {
+            if (tok.rfind("std:", 0) == 0) {
+                auto rel = tok.substr(4);
+                for (auto &sd : script_std_dirs) {
+                    auto cand = cat(sd, rel);
+                    if (FileExists(cand)) return cand;
+                }
+                return script_std_dirs.empty() ? rel : cat(script_std_dirs[0], rel);
+            }
+            if (tok.rfind("rel:", 0) == 0) return cat(script_base_dir, tok.substr(4));
+            if (tok.rfind("cwd:", 0) == 0) return cat(script_cwd_dir, tok.substr(4));
+            if (tok.rfind("abs:", 0) == 0) return tok.substr(4);
+            return filesystem::path(tok).is_relative() ? cat(script_base_dir, tok) : tok;
+        };
+        auto script_content_hash = [](const string &path) -> string {
+            string bytes;
+            if (!LoadFile(path, bytes)) return "";
+            return Blake3::HashHex(bytes).substr(0, 16);
         };
         auto script_cache_hit = [&](const string &deps, const string &bin) -> bool {
             if (!FileExists(bin)) return false;
@@ -7100,15 +7315,14 @@ int Main(int argc, char **argv) {
                 pos = nl + 1;
                 if (line.empty()) continue;
                 if (line_no == 0) {
-                    if (line != file_stamp(exe)) return false;
+                    if (line != cat(CompilerVersion(), "|", RuntimeVersion())) return false;
                     ok = true;
                 } else {
                     auto sp1 = line.find(' ');
-                    auto sp2 = sp1 == string::npos ? string::npos : line.find(' ', sp1 + 1);
-                    if (sp2 == string::npos) return false;
-                    auto want = line.substr(0, sp2);
-                    auto dep = line.substr(sp2 + 1);
-                    if (file_stamp(dep) != want) return false;
+                    if (sp1 == string::npos) return false;
+                    auto want = line.substr(0, sp1);
+                    auto actual = decode_script_dep(line.substr(sp1 + 1));
+                    if (script_content_hash(actual) != want) return false;
                 }
                 line_no++;
             }
@@ -7127,12 +7341,15 @@ int Main(int argc, char **argv) {
         string script_dir, script_bin, script_deps;
         bool build_script_cache = false;
         if (want_script_cache) {
-            auto abs = AbsolutePath(file);
+            string root_hash = script_content_hash(file);
+            string root_name = filesystem::path(file).filename().generic_string();
             string dkey;
             for (auto &d : cdefines) Append(dkey, d, "\n");
-            auto key = cas::KeyHex("script", cat("script2\n", abs, "\n", optlevel, "\n", nobce, "\n",
-                                                 noz3, "\n", contracts_off, "\n", contracts_require_proved,
-                                                 "\n", stdlibdir, "\n", ccrequest, "\n", dkey));
+            auto key = cas::KeyHex("script", cat("script3\n", root_name, "\n", root_hash, "\n",
+                                                 CompilerVersion(), "\n", RuntimeVersion(), "\n",
+                                                 optlevel, "\n", nobce, "\n", noz3, "\n",
+                                                 contracts_off, "\n", contracts_require_proved,
+                                                 "\n", ccrequest, "\n", dkey));
             #ifdef _WIN32
                 script_bin = cas::ObjectPath(key, "exe");
             #else
@@ -7243,22 +7460,22 @@ int Main(int argc, char **argv) {
                 auto rec = RenamePath(tmp_bin, script_bin);
                 clean_work();
                 if (rec && !PathExists(script_bin)) return 1;
-                string deps = cat(file_stamp(exe), "\n");
+                string deps = cat(CompilerVersion(), "|", RuntimeVersion(), "\n");
                 set<string> seen;
                 for (auto &[src, _] : astp->sources) {
                     if (src.empty() || src[0] == '<' || !FileExists(src)) continue;
-                    auto abs = AbsolutePath(src);
-                    if (!seen.insert(abs).second) continue;
-                    auto st = file_stamp(abs);
-                    if (!st.empty()) Append(deps, st, " ", abs, "\n");
+                    auto tok = encode_script_dep(src);
+                    if (!seen.insert(tok).second) continue;
+                    auto ch = script_content_hash(src);
+                    if (!ch.empty()) Append(deps, ch, " ", tok, "\n");
                 }
                 if (astp->embeddedinputs) {
                     for (auto &emb : *astp->embeddedinputs) {
                         if (emb.empty() || !FileExists(emb)) continue;
-                        auto abs = AbsolutePath(emb);
-                        if (!seen.insert(abs).second) continue;
-                        auto st = file_stamp(abs);
-                        if (!st.empty()) Append(deps, st, " ", abs, "\n");
+                        auto tok = encode_script_dep(emb);
+                        if (!seen.insert(tok).second) continue;
+                        auto ch = script_content_hash(emb);
+                        if (!ch.empty()) Append(deps, ch, " ", tok, "\n");
                     }
                 }
                 WriteFileAtomic(script_deps, deps);
@@ -7415,6 +7632,12 @@ int Main(int argc, char **argv) {
         auto rc = run(files[0]);
         // CLI leak-on-exit: OS reclaims the arena & AST slabs instantly; skip per-node teardown.
         (void)astp.release();
+        #if !defined(GOOSE_ASAN) && !defined(__SANITIZE_ADDRESS__)
+            if (g_main_depth == 1 && !g_resident_capture) {
+                fflush(nullptr);
+                std::_Exit(rc);
+            }
+        #endif
         return rc;
     }
     // Each file has an Ast and a compile thread of its own, which is all the

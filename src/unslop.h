@@ -1024,11 +1024,10 @@ inline void HashCommentStrippedSource(Blake3 &kh, const string &src) {
 
 inline string ComputeUnslopCasKey(const Ast &ast, const UnslopConfig &cfg, const string &cwd_lo, bool library) {
     Blake3 kh;
-    kh.Update("unslop1\nv6\n");
+    kh.Update("unslop1\nv7\n");
     kh.Update(CompilerVersion()); kh.UpdateByte(0);
     kh.Update(cfg.level); kh.UpdateByte(0);
     kh.Update(cfg.fn_pat); kh.UpdateByte(0);
-    kh.Update(cwd_lo); kh.UpdateByte(0);
 #ifdef GOOSE_Z3
     kh.UpdateByte('1');
 #else
@@ -1038,7 +1037,11 @@ inline string ComputeUnslopCasKey(const Ast &ast, const UnslopConfig &cfg, const
                   ast.target.host_os, "|", ast.target.host_arch, "|",
                   ast.target.debug ? 1 : 0, "|", ast.target.release ? 1 : 0, "|", ast.target.mode, "\n"));
     for (size_t fi = 0; fi < ast.sources.size(); fi++) {
-        kh.Update(cat(fi, ":", ast.sources[fi].first, ":", ast.StdlibFile((int)fi) ? 1 : 0, ":",
+        bool is_std = ast.StdlibFile((int)fi);
+        string norm_path = is_std
+            ? cat("stdlib/", filesystem::path(ast.sources[fi].first).filename().generic_string())
+            : unslop_detail::RelFilePath(cwd_lo, ast.sources[fi].first);
+        kh.Update(cat(fi, ":", norm_path, ":", is_std ? 1 : 0, ":",
                       ast.runsites.count((int)fi) > 0 ? 1 : 0, ":"));
         if (ast.sources[fi].second) HashCommentStrippedSource(kh, *ast.sources[fi].second);
         kh.UpdateByte('\n');

@@ -3399,6 +3399,7 @@ static GS_AVX2 void gs_copy_nt_avx2(uint8_t *dst, const uint8_t *src, int64_t n)
         n -= 32;
     }
     _mm_sfence();
+    GS_AVX2_END();
     if (n > 0) memcpy(dst, src, (size_t)n);
 }
 
@@ -3424,6 +3425,7 @@ static GS_AVX2 void gs_zero_nt_avx2(uint8_t *dst, int64_t n) {
         n -= 32;
     }
     _mm_sfence();
+    GS_AVX2_END();
     if (n > 0) gs_volatile_zero(dst, n);
 }
 #endif

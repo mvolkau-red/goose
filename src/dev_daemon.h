@@ -36,6 +36,7 @@ struct ResidentDevCapture {
     string builddir;
     string tcc_libpath;
     bool has_native_pkgs = false;
+    unordered_set<FnSpec *> pure_specs;
 
     void CleanupResObjs() {
         for (auto &o : link_info.shard_objs) {
@@ -58,6 +59,7 @@ struct ResidentDevCapture {
         builddir.clear();
         tcc_libpath.clear();
         has_native_pkgs = false;
+        pure_specs.clear();
     }
 };
 
@@ -79,6 +81,7 @@ struct ResidentDevSession {
         string source;
         uint64_t iface_hash = 0;
         vector<FnBodySpan> spans;
+        unordered_map<string, vector<SFunction *>> fns_by_name;
     };
 
     static string NormPath(const string &p) {
@@ -130,6 +133,14 @@ struct ResidentDevSession {
             tf.source = *src_entry.second;
             tf.iface_hash = ScanFileInterface(tf.source, tf.path, tf.spans);
             files.push_back(std::move(tf));
+        }
+        unordered_map<int, size_t> file_slot;
+        for (size_t i = 0; i < files.size(); i++) file_slot[files[i].fileidx] = i;
+        for (auto sf : cap.ast->functions) {
+            if (!sf || sf->isextern || sf->isnested || !sf->body) continue;
+            auto it = file_slot.find(sf->line.fileidx);
+            if (it != file_slot.end())
+                files[it->second].fns_by_name[string(sf->name)].push_back(sf);
         }
         for (auto &ln : cap.sharded.proto_lines) {
             auto cn = ExtractCNameFromProto(ln);
@@ -248,11 +259,8 @@ struct ResidentDevSession {
         uint64_t new_iface = ScanFileInterface(new_src, tf.path, new_spans);
         if (new_iface == 0 || new_iface != tf.iface_hash || new_spans.size() != tf.spans.size()) return -1;
 
-        // Match changed spans against top-level non-extern functions in `tf.fileidx` by unique name.
-        unordered_map<string, vector<SFunction *>> fns_by_name;
-        for (auto sf : cap.ast->functions)
-            if (sf && !sf->isextern && !sf->isnested && sf->body && sf->line.fileidx == tf.fileidx)
-                fns_by_name[string(sf->name)].push_back(sf);
+        // Match changed spans against pre-indexed top-level non-extern functions in `tf.fileidx`.
+        const auto &fns_by_name = tf.fns_by_name;
 
         // Token-level body equality (skips comments and whitespace for comment-immune 0 ms saves).
         auto body_tokens_equal = [](string_view a, string_view b) -> bool {
@@ -331,8 +339,15 @@ struct ResidentDevSession {
         unordered_map<FnSpec *, size_t> edit_by_spec;
         for (auto &[edit_fi, sf] : changed_fns) {
             if (sf->IsGeneric() || sf->isnested || sf->iscoro || sf->coro || sf->isthread ||
-                sf->issimd || sf->isextern || sf->ispure || sf->specs.size() != 1 ||
+                sf->issimd || sf->isextern || sf->specs.size() != 1 ||
                 Ast::IsGpuKernel(sf))
+                return -1;
+            // Sound non-comptime `pure fn` incremental recheck: fall back if any comptime/auto-bake
+            // or top-level const assert could depend on `sf`.
+            if (sf->ispure && (HasNote(sf->notes, "const_check") || HasNote(sf->notes, "expect") ||
+                               !cap.ast->comptime_tcb.empty() || cap.ast->nbakes > 0 ||
+                               !cap.ast->runsites.empty() || !cap.ast->whole_program_inserts.empty() ||
+                               !cap.ast->top_const_asserts.empty()))
                 return -1;
             auto sp = sf->specs[0];
             if (!sp || !sp->live || sp->inprogress || sp->incycle || sp->failed ||
@@ -398,6 +413,12 @@ struct ResidentDevSession {
                 return st == RECHECK_ERROR ? 1 : -1;
             }
             ed.rechecked = true;
+            // Verify edited `pure fn` bodies remain strictly pure via canonical `Purity` rules;
+            // fall back on any violation so full `Purity::Run()` emits the exact diagnostic.
+            if (ed.sf->ispure && !Purity::CheckSingleSpecStillPure(*cap.ast, ed.sp, cap.pure_specs)) {
+                rollback_all();
+                return -1;
+            }
             if (ed.sp->params.size() != ed.old_params.size()) {
                 rollback_all();
                 return -1;

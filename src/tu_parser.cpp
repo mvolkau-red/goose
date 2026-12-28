@@ -83,19 +83,97 @@ uint64_t ScanFileInterface(const string &source, const string &filename, vector<
             if (in_contract && (tok == T_IF || tok == T_MATCH)) return 0;
             if (depth == 0 && pdepth == 0 && bdepth == 0 && in_fn_sig && seen_params && tok == T_LCURLY) {
                 if (in_contract && prev_tok == T_DOT) return 0; // Anonymous struct literal `.{` in contract -> full rebuild.
-                // Skip tokens inside top-level function body, recording exact `{`..`}` byte span.
+                // Skip top-level function body via fast raw-byte `{...}` scan, falling back to full
+                // lexer only if `${...}` interpolation appears inside a string literal.
                 size_t open_off = (size_t)(attr.data() - source.data());
                 mix((uint64_t)T_LCURLY);
                 int body_depth = 1;
                 size_t close_off = open_off;
-                lex.Next();
-                while (lex.tok != T_EOF && body_depth > 0) {
-                    if (lex.tok == T_LCURLY) body_depth++;
-                    else if (lex.tok == T_RCURLY) {
+                bool fast_ok = true;
+                const char *q = source.data() + open_off + 1;
+                const char *e = source.data() + source.size();
+                int cur_line = lex.line;
+                const char *cur_ls = lex.linestart;
+                while (q < e && body_depth > 0) {
+                    char c = *q++;
+                    if (c == '\n') { cur_line++; cur_ls = q; continue; }
+                    if (c == '{') { body_depth++; continue; }
+                    if (c == '}') {
                         body_depth--;
-                        if (body_depth == 0) close_off = (size_t)(lex.attr.data() - source.data());
+                        if (body_depth == 0) { close_off = (size_t)((q - 1) - source.data()); break; }
+                        continue;
                     }
+                    if (c == '/' && q < e && *q == '/') {
+                        q++;
+                        while (q < e && *q != '\n') q++;
+                        continue;
+                    }
+                    if (c == '/' && q < e && *q == '*') {
+                        q++;
+                        int cd = 1;
+                        while (q < e && cd > 0) {
+                            if (*q == '\n') { cur_line++; cur_ls = q + 1; q++; }
+                            else if (*q == '/' && q + 1 < e && q[1] == '*') { cd++; q += 2; }
+                            else if (*q == '*' && q + 1 < e && q[1] == '/') { cd--; q += 2; }
+                            else q++;
+                        }
+                        continue;
+                    }
+                    if (c == '"') {
+                        if (q + 1 < e && q[0] == '"' && q[1] == '"') {
+                            q += 2;
+                            while (q + 2 < e && !(q[0] == '"' && q[1] == '"' && q[2] == '"')) {
+                                if (*q == '\n') { cur_line++; cur_ls = q + 1; }
+                                q++;
+                            }
+                            if (q + 2 < e) q += 3; else q = e;
+                        } else {
+                            while (q < e && *q != '"') {
+                                if (*q == '\\' && q + 1 < e) {
+                                    if (q[1] == '\n') { cur_line++; cur_ls = q + 2; }
+                                    q += 2;
+                                    continue;
+                                }
+                                if (*q == '$' && q + 1 < e && q[1] == '{') { fast_ok = false; break; }
+                                if (*q == '\n') { cur_line++; cur_ls = q + 1; }
+                                q++;
+                            }
+                            if (!fast_ok) break;
+                            if (q < e) q++;
+                        }
+                        continue;
+                    }
+                    if (c == '\'') {
+                        while (q < e && *q != '\'' && *q != '\n') {
+                            if (*q == '\\' && q + 1 < e) {
+                                if (q[1] == '\n') { cur_line++; cur_ls = q + 2; }
+                                q += 2;
+                                continue;
+                            }
+                            q++;
+                        }
+                        if (q < e && *q == '\'') q++;
+                        continue;
+                    }
+                }
+                if (fast_ok && body_depth == 0) {
+                    lex.p = q;
+                    lex.line = cur_line;
+                    lex.linestart = cur_ls;
+                    lex.curlies = 0;
                     lex.Next();
+                } else {
+                    body_depth = 1;
+                    close_off = open_off;
+                    lex.Next();
+                    while (lex.tok != T_EOF && body_depth > 0) {
+                        if (lex.tok == T_LCURLY) body_depth++;
+                        else if (lex.tok == T_RCURLY) {
+                            body_depth--;
+                            if (body_depth == 0) close_off = (size_t)(lex.attr.data() - source.data());
+                        }
+                        lex.Next();
+                    }
                 }
                 if (in_contract) {
                     bool ok_after = lex.tok == T_EOF || lex.tok == T_RCURLY || lex.tok == T_SEMI ||

@@ -983,12 +983,57 @@ inline string HashDeclTableSemantic(const ComptimeDecl &dt, uint64_t mask) {
     return b3.Hex();
 }
 
+// Fast comment-aware bitmask of build-mode constants referenced in source (incl. `${BUILD_*}`):
+// bit 0 = BUILD_DEBUG, bit 1 = BUILD_RELEASE, bit 2 = BUILD_MODE.
+inline uint8_t SourceUsesBuildTargetMask(string_view s) {
+    if (s.find("BUILD_") == string_view::npos) return 0;
+    uint8_t mask = 0;
+    size_t i = 0, n = s.size();
+    while (i < n && mask != 7) {
+        char c = s[i];
+        if (c == '/' && i + 1 < n && s[i + 1] == '/') {
+            i += 2; while (i < n && s[i] != '\n') i++; continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+            i += 2; int d = 1;
+            while (i + 1 < n && d > 0) {
+                if (s[i] == '/' && s[i + 1] == '*') { d++; i += 2; }
+                else if (s[i] == '*' && s[i + 1] == '/') { d--; i += 2; }
+                else i++;
+            }
+            continue;
+        }
+        if (isalpha((unsigned char)c) || c == '_') {
+            size_t st = i;
+            while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
+            string_view w = s.substr(st, i - st);
+            if (w == "BUILD_DEBUG") mask |= 1;
+            else if (w == "BUILD_RELEASE") mask |= 2;
+            else if (w == "BUILD_MODE") mask |= 4;
+            continue;
+        }
+        i++;
+    }
+    return mask;
+}
+
+template<typename Tgt>
+inline string BuildTargetSigForMask(const Tgt &tgt, uint8_t mask) {
+    string out;
+    if (mask & 1) Append(out, "d=", tgt.debug ? "1" : "0", " ");
+    if (mask & 2) Append(out, "r=", tgt.release ? "1" : "0", " ");
+    if (mask & 4) Append(out, "m=", tgt.mode, " ");
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
 // Fast lexical import-graph hasher (runs BEFORE ParseProgram so warm cache hits cost <0.2 ms).
-// Returns false if any `from <pkg>`, `#import`/`#if`/`#run`/`#insert`/`#platform`/`#include`,
+// Returns false if any `from <pkg>`, `#import`/`#run`/`#insert`/`#platform`/`#include`,
 // `embed_file`/`embed_shader`, raw/triple-quoted string, or `goose.toml` is encountered.
-bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const string &dir,
-                                    const vector<string> &stdlibdirs, const string &exedir,
-                                    string &out_hex) {
+bool HashComptimeSourceGraphEx(const string &vtext, const string &vpath, const string &dir,
+                               const vector<string> &stdlibdirs, const string &exedir,
+                               string &out_hex, uint8_t *out_target_mask) {
+    if (out_target_mask) *out_target_mask = 0;
     {
         std::error_code ec;
         auto cur = dir.empty() ? filesystem::current_path(ec)
@@ -1015,14 +1060,18 @@ bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const str
         for (auto &sd : stdlibdirs) {
             string cand = cat(sd, "/", rel);
             if (FileExists(cand)) return { AbsolutePath(cand), true };
+            string pcand = cat(sd, "/platform/", rel);
+            if (FileExists(pcand)) return { AbsolutePath(pcand), true };
         }
         if (!exedir.empty()) {
             string cand = cat(exedir, "stdlib/", rel);
             if (FileExists(cand)) return { AbsolutePath(cand), true };
+            string pcand = cat(exedir, "stdlib/platform/", rel);
+            if (FileExists(pcand)) return { AbsolutePath(pcand), true };
         }
         return { "", false };
     };
-    auto extract_imports = [](string_view src, vector<string> &mods) -> bool {
+    auto extract_imports = [out_target_mask](string_view src, vector<string> &mods) -> bool {
         size_t i = 0, n = src.size();
         auto skip_ws_cmt = [&]() {
             while (i < n) {
@@ -1058,7 +1107,11 @@ bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const str
             if (c == '"') {
                 if (i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"') return false; // Triple-quoted string -> fallback
                 i++;
-                while (i < n && src[i] != '"') { if (src[i] == '\\' && i + 1 < n) i++; i++; }
+                while (i < n && src[i] != '"') {
+                    if (src[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                    if (src[i] == '$' && i + 1 < n && src[i + 1] == '{') return false; // Interpolation -> fallback
+                    i++;
+                }
                 if (i < n) i++;
                 at_stmt_start = false;
                 continue;
@@ -1078,13 +1131,18 @@ bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const str
                 auto kw = read_ident();
                 if (kw == "import" || kw == "import_file" || kw == "import_dir" ||
                     kw == "insert" || kw == "run" || kw == "platform" ||
-                    kw == "include" || kw == "if" || kw == "native" || kw == "link") return false;
+                    kw == "include" || kw == "native" || kw == "link") return false;
                 if (i < n && src[i] == '"') return false; // Tagged string `#tag"..."`
                 at_stmt_start = false;
                 continue;
             }
             if (isalpha((unsigned char)c) || c == '_') {
                 auto kw = read_ident();
+                if (out_target_mask) {
+                    if (kw == "BUILD_DEBUG") *out_target_mask |= 1;
+                    else if (kw == "BUILD_RELEASE") *out_target_mask |= 2;
+                    else if (kw == "BUILD_MODE") *out_target_mask |= 4;
+                }
                 if (kw == "embed_file" || kw == "embed_shader") return false;
                 if (at_stmt_start && kw == "import") {
                     for (;;) {
@@ -1128,24 +1186,25 @@ bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const str
         return true;
     };
     Blake3 b3;
-    b3.Update("srcgraph3\n");
+    b3.Update("srcgraph4\n");
     b3.Update(vtext);
     set<string> visited;
-    vector<pair<string, bool>> queue;
+    struct QueueMod { string fpath; bool is_std; string mod_name; };
+    vector<QueueMod> queue;
     vector<string> init_mods;
     if (!extract_imports(vtext, init_mods)) return false;
     for (auto &m : init_mods) {
         auto [p, is_std] = resolve_mod(dir, true, m);
         if (p.empty()) return false;
-        if (visited.insert(p).second) queue.push_back({ p, is_std });
+        if (visited.insert(p).second) queue.push_back({ p, is_std, m });
     }
     for (size_t qi = 0; qi < queue.size(); qi++) {
-        auto [fpath, is_std] = queue[qi];
+        auto [fpath, is_std, mod_name] = queue[qi];
         string body_buf;
         string_view body_sv;
         string std_b3;
         if (is_std) {
-            if (auto ce = StdlibFileCache::Instance().Get(fpath)) {
+            if (auto ce = StdlibFileCache::Instance().Get(fpath, false)) {
                 body_sv = *ce->bytes;
                 std_b3 = ce->blake3_hex;
             }
@@ -1161,7 +1220,8 @@ bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const str
             }
         }
         b3.UpdateByte(0x1f);
-        b3.Update(fpath);
+        b3.Update(is_std ? "std:" : "loc:");
+        b3.Update(mod_name);
         b3.UpdateByte(0x1e);
         if (is_std) { b3.Update("b3:"); b3.Update(std_b3); }
         else b3.Update(body_sv);
@@ -1170,12 +1230,18 @@ bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const str
         for (auto &m : sub_mods) {
             auto [p, sub_std] = resolve_mod(dir, !is_std, m);
             if (p.empty()) return false;
-            if (visited.insert(p).second) queue.push_back({ p, sub_std });
+            if (visited.insert(p).second) queue.push_back({ p, sub_std, m });
         }
     }
     (void)vpath;
     out_hex = b3.Hex();
     return true;
+}
+
+bool HashComptimeSourceGraph(const string &vtext, const string &vpath, const string &dir,
+                             const vector<string> &stdlibdirs, const string &exedir,
+                             string &out_hex) {
+    return HashComptimeSourceGraphEx(vtext, vpath, dir, stdlibdirs, exedir, out_hex, nullptr);
 }
 
 // Rejects compiler-owned Z3/BCE proof badges if a user `#check #run` attempts to forge them.
@@ -1229,7 +1295,7 @@ inline ComptimeInputs ResolveComptimeInputs(const Ast::ComptimeRequest &rq, cons
         auto resolved = EmbeddedShaderPath(vpath, fpath);
         string bytes;
         if (LoadFile(resolved, bytes)) {
-            out.filehashes.emplace_back(resolved, ComptimeHashHex(bytes));
+            out.filehashes.emplace_back(ForwardSlashes(fpath), ComptimeHashHex(bytes));
         } else if (require_files) {
             throw CompileError { cat("#import_file: cannot open ", resolved) };
         }
@@ -1749,6 +1815,14 @@ inline string ScopeComptimeImports(const string &all_imports, const string &call
         return {};
     };
 
+    struct SharedHdrEntry {
+        int64_t mtime_ns = 0;
+        uint64_t fsize = 0;
+        ComptimeModHeader hdr;
+    };
+    static mutex shared_hdr_mu;
+    static unordered_map<string, SharedHdrEntry> shared_hdr_cache;
+
     auto get_header = [&](const string &fpath, bool is_std, ComptimeModHeader &out_mh) -> bool {
         if (hdr_cache) {
             if (auto it = hdr_cache->find(fpath); it != hdr_cache->end()) {
@@ -1756,16 +1830,41 @@ inline string ScopeComptimeImports(const string &all_imports, const string &call
                 return true;
             }
         }
+        string abs_f = is_std ? AbsolutePath(fpath) : string();
+        std::error_code sec1, sec2;
+        uint64_t fsz = 0;
+        int64_t mt_ns = 0;
+        bool have_stat = false;
+        if (is_std) {
+            auto sz = filesystem::file_size(filesystem::path(abs_f), sec1);
+            auto fmt = filesystem::last_write_time(filesystem::path(abs_f), sec2);
+            have_stat = (!sec1 && !sec2);
+            if (have_stat) {
+                fsz = (uint64_t)sz;
+                mt_ns = (int64_t)fmt.time_since_epoch().count();
+                lock_guard<mutex> lk(shared_hdr_mu);
+                auto it = shared_hdr_cache.find(abs_f);
+                if (it != shared_hdr_cache.end() && it->second.mtime_ns == mt_ns && it->second.fsize == fsz) {
+                    out_mh = it->second.hdr;
+                    if (hdr_cache) hdr_cache->emplace(fpath, out_mh);
+                    return true;
+                }
+            }
+        }
         string src_buf;
         string_view src_sv;
         if (is_std) {
-            if (auto ce = StdlibFileCache::Instance().Get(AbsolutePath(fpath))) src_sv = *ce->bytes;
+            if (auto ce = StdlibFileCache::Instance().Get(abs_f, false)) src_sv = *ce->bytes;
         }
         if (src_sv.empty()) {
             if (!LoadFile(fpath, src_buf)) return false;
             src_sv = src_buf;
         }
         out_mh = ParseComptimeModHeader(src_sv);
+        if (is_std && have_stat) {
+            lock_guard<mutex> lk(shared_hdr_mu);
+            shared_hdr_cache[abs_f] = SharedHdrEntry { mt_ns, fsz, out_mh };
+        }
         if (hdr_cache) hdr_cache->emplace(fpath, out_mh);
         return true;
     };
@@ -1914,15 +2013,15 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
     auto fail = [&](const string &what) {
         throw CompileError { cat(what, "\n  the program for `", rq.call, "`: ", vpath) };
     };
-    string key_meta = cat("ct3\n", CompilerVersion(), RuntimeVersion(),
-                          AbsolutePath(dir.empty() ? "." : dir), '\0',
-                          tgt.os, '\0', tgt.arch, '\0', tgt.ptr_bits, '\0',
-                          tgt.debug ? "1" : "0", '\0', tgt.release ? "1" : "0", '\0', tgt.mode);
+    string key_meta = cat("ct4\n", CompilerVersion(), RuntimeVersion(),
+                          tgt.os, '\0', tgt.arch, '\0', tgt.ptr_bits);
     if (env.steps > 0) Append(key_meta, '\0', "steps:", env.steps);
     for (auto &[file, hash] : inp.filehashes) Append(key_meta, '\0', file, ':', hash);
 
     string src_graph_hex;
-    bool lex_ok = HashComptimeSourceGraph(vtext, vpath, dir, env.stdlibdirs, DirOf(env.exe), src_graph_hex);
+    uint8_t target_mask = 0;
+    bool lex_ok = HashComptimeSourceGraphEx(vtext, vpath, dir, env.stdlibdirs, DirOf(env.exe),
+                                            src_graph_hex, &target_mask);
     unique_ptr<Ast> subp;
     auto parse_sub = [&]() -> Ast & {
         if (!subp) {
@@ -1941,6 +2040,7 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
     };
     string key;
     if (lex_ok) {
+        if (target_mask) Append(key_meta, '\0', "tm:", (int)target_mask, ':', BuildTargetSigForMask(tgt, target_mask));
         Blake3 b3;
         b3.Update(key_meta);
         b3.UpdateSep("lex:");
@@ -1948,11 +2048,17 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
         key = b3.Hex();
     } else {
         auto &sub = parse_sub();
+        for (auto &[file, text] : sub.sources) {
+            if (text) target_mask |= SourceUsesBuildTargetMask(*text);
+        }
+        if (target_mask) Append(key_meta, '\0', "tm:", (int)target_mask, ':', BuildTargetSigForMask(tgt, target_mask));
         Blake3 b3;
         b3.Update(key_meta);
         for (auto &[file, text] : sub.sources) b3.UpdateSep(*text);
         key = b3.Hex();
     }
+    string tgt_sig = BuildTargetSigForMask(tgt, target_mask);
+    string abs_dir = ForwardSlashes(AbsolutePath(dir.empty() ? "." : dir));
     auto entry = cas::ObjectPath(cas::KeyHex("ct", key), "txt");
     auto site_key = cat(rq.file, "#", rq.nth);
 
@@ -1990,6 +2096,10 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
                 cachedpure = true;
             else if (line == "@pure_linked")
                 cachedpurelinked = true;
+            else if (line.compare(0, 13, "@uses_target ") == 0)
+                ok = (line.substr(13) == tgt_sig);
+            else if (line.compare(0, 5, "@dir ") == 0)
+                ok = (line.substr(5) == abs_dir);
             else if (line.compare(0, 7, "@value ") == 0)
                 rq.type = line.substr(7);   // A value's type, as the program that made it spells it.
             else if (line.compare(0, 6, "@size ") == 0)
@@ -2114,7 +2224,9 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
                 Append(saved, "@decls ", ComptimeHashHex(cat(run.decls, '\0', HashDeclTableSemantic(run.tables, ~1ULL))), "\n");
         }
         if (pureprog) Append(saved, "@pure\n");
+        else Append(saved, "@dir ", abs_dir, "\n");
         if (pureprog && run_pure_only) Append(saved, "@pure_linked\n");
+        if (target_mask) Append(saved, "@uses_target ", tgt_sig, "\n");
         if (rq.value) Append(saved, "@value ", rq.type, "\n");
         Append(saved, "@size ", text.size(), "\n---\n", text);
         WriteFileAtomic(entry, saved);   // A cache that cannot be written is only slower.
@@ -2199,7 +2311,9 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         auto probe_path = cat(dir, PathStem(first.rq.file), "#probe", first.rq.nth, ".goose");
         auto probe_text = cat(scoped_imps[all_grp[0]], "\n", resolved[all_grp[0]].declared, "fn main() {}\n");
         string probe_lex_hex;
-        bool probe_lex_ok = HashComptimeSourceGraph(probe_text, probe_path, dir, env.stdlibdirs, DirOf(env.exe), probe_lex_hex);
+        uint8_t probe_target_mask = 0;
+        bool probe_lex_ok = HashComptimeSourceGraphEx(probe_text, probe_path, dir, env.stdlibdirs, DirOf(env.exe),
+                                                      probe_lex_hex, &probe_target_mask);
         unique_ptr<Ast> probep;
         if (!probe_lex_ok) {
             probep = make_unique<Ast>();
@@ -2216,12 +2330,15 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
                 }
                 continue;
             }
+            for (size_t si = 1; si < probep->sources.size(); si++) {
+                if (probep->sources[si].second)
+                    probe_target_mask |= SourceUsesBuildTargetMask(*probep->sources[si].second);
+            }
         }
         auto &tgt = env.outer->target;
-        string base_meta = cat("ct3\n", CompilerVersion(), RuntimeVersion(),
-                               AbsolutePath(dir.empty() ? "." : dir), '\0',
-                               tgt.os, '\0', tgt.arch, '\0', tgt.ptr_bits, '\0',
-                               tgt.debug ? "1" : "0", '\0', tgt.release ? "1" : "0", '\0', tgt.mode);
+        string abs_dir = ForwardSlashes(AbsolutePath(dir.empty() ? "." : dir));
+        string base_meta = cat("ct4\n", CompilerVersion(), RuntimeVersion(),
+                               tgt.os, '\0', tgt.arch, '\0', tgt.ptr_bits);
         if (env.steps > 0) Append(base_meta, '\0', "steps:", env.steps);
 
         auto check_batch_reads = [&](const ComptimeInputs &inp, const vector<string> &reads,
@@ -2242,12 +2359,17 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         };
 
         vector<size_t> grp;
+        vector<uint8_t> item_target_mask(items.size(), 0);
         for (auto idx : all_grp) {
             auto &it = items[idx];
             auto vtext_i = cat(scoped_imps[idx], "\n", resolved[idx].declared,
                                "fn main() {\n    __ct_bake(", it.rq.call, ");\n}\n");
+            uint8_t tm = probe_target_mask | SourceUsesBuildTargetMask(vtext_i);
+            item_target_mask[idx] = tm;
+            string item_sig = BuildTargetSigForMask(tgt, tm);
             Blake3 b3;
             b3.Update(base_meta);
+            if (tm) { b3.UpdateByte(0); b3.Update(cat("tm:", (int)tm, ":", item_sig)); }
             for (auto &[file, hash] : resolved[idx].filehashes) { b3.UpdateByte(0); b3.Update(file); b3.Update(":"); b3.Update(hash); }
             if (probe_lex_ok) {
                 b3.UpdateSep("blex:");
@@ -2287,6 +2409,8 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
                         }
                     } else if (line == "@pure") cachedpure = true;
                     else if (line == "@pure_linked") cachedpurelinked = true;
+                    else if (line.compare(0, 13, "@uses_target ") == 0) ok = (line.substr(13) == item_sig);
+                    else if (line.compare(0, 5, "@dir ") == 0) ok = (line.substr(5) == abs_dir);
                     else if (line.compare(0, 7, "@value ") == 0) ty = line.substr(7);
                     else if (line.compare(0, 6, "@size ") == 0) sized = true, sz = strtoull(line.c_str() + 6, nullptr, 10);
                     else {
@@ -2424,7 +2548,9 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
                     Append(saved, "@decls ", ComptimeHashHex(cat(run.decls, '\0', HashDeclTableSemantic(run.tables, ~1ULL))), "\n");
             }
             if (pureprog) Append(saved, "@pure\n");
+            else Append(saved, "@dir ", abs_dir, "\n");
             if (pureprog && batch_pure_only) Append(saved, "@pure_linked\n");
+            if (item_target_mask[idx]) Append(saved, "@uses_target ", BuildTargetSigForMask(tgt, item_target_mask[idx]), "\n");
             Append(saved, "@value ", it.rq.type, "\n@size ", it.bytes.size(), "\n---\n", it.bytes);
             if (!cache_entries[idx].empty()) WriteFileAtomic(cache_entries[idx], saved);
             if (env.outer && !it.rq.internal && !it.rq.auto_pure) {

@@ -45,9 +45,50 @@ struct NativeBuild {
     string jitlib;    // The shared library a JIT run loads.
 };
 
+inline string RelNativePath(const string &path, const string &root) {
+    string ap = ForwardSlashes(AbsolutePath(path));
+    if (root.empty()) return ap;
+    string rp = ForwardSlashes(AbsolutePath(root));
+    if (!rp.empty() && rp.back() != '/') rp.push_back('/');
+    if (ap.size() > rp.size()) {
+        bool match = true;
+        for (size_t i = 0; i < rp.size(); i++) {
+            #ifdef _WIN32
+                if (tolower((unsigned char)ap[i]) != tolower((unsigned char)rp[i])) { match = false; break; }
+            #else
+                if (ap[i] != rp[i]) { match = false; break; }
+            #endif
+        }
+        if (match) return ap.substr(rp.size());
+    }
+    return ap;
+}
+
+// Kova `9877d42` content-hashed BLAKE3 digest over `(rel_path, bytes)` so worktrees
+// share native builds without mtime-induced rebuilds.
+inline string FilesHash(const vector<string> &paths, const string &root = "") {
+    Blake3 b3;
+    b3.Update("natfiles2\n");
+    for (auto &raw : paths) {
+        string actual = raw;
+        if (!root.empty() && filesystem::path(raw).is_relative()) {
+            string rp = ForwardSlashes(root);
+            if (!rp.empty() && rp.back() != '/') rp.push_back('/');
+            actual = cat(rp, raw);
+        }
+        string key = RelNativePath(actual, root);
+        string bytes;
+        bool ok = LoadFile(actual, bytes);
+        b3.UpdateSep(key);
+        b3.UpdateByte(ok ? '1' : '0');
+        if (ok) b3.UpdateSep(bytes);
+    }
+    return b3.Hex().substr(0, 16);
+}
+
 // Where the package `pkg`'s native part is built by `b`: under the
 // program's build directory for the program itself, a --debug build apart,
-// and under GOOSE_HOME/build/pkg for a package, by its checkout or its path.
+// and under GOOSE_HOME/build/pkg for a package, by its checkout or content key.
 inline string NativeBuildDir(const Ast &ast, int pkg, const string &rootfile, const Builder &b) {
     auto &p = ast.packages[pkg];
     if (pkg == 0)
@@ -55,6 +96,11 @@ inline string NativeBuildDir(const Ast &ast, int pkg, const string &rootfile, co
                    b.opts.debug ? "-debug" : (b.opts.fast ? "-fast" : b.NativeProfileSuffix()));
     auto suf = b.NativeProfileSuffix();
     if (!p.cachekey.empty()) return cat(GooseHome(), "/build/pkg/", p.cachekey, "/", b.tc.id, suf);
+    if (p.cmake_target.empty() && (!p.csources.empty() || !p.sidecar.empty())) {
+        vector<string> nat_inputs = p.csources;
+        if (!p.sidecar.empty()) nat_inputs.push_back(ForwardSlashes(AbsolutePath(p.sidecar)));
+        return cat(GooseHome(), "/build/pkg/local/", p.name, "-", FilesHash(nat_inputs, p.root), "/", b.tc.id, suf);
+    }
     return cat(GooseHome(), "/build/pkg/local/", Hex8(p.root), "/", b.tc.id, suf);
 }
 
@@ -432,20 +478,7 @@ inline bool BuildCMakePart(const Ast &ast, int pkg, const Builder &b, bool wantj
     return true;
 }
 
-// What the files at `paths` are now, as far as a rebuild cares: a hash of
-// each one's path, last write time and size. The times are only compared
-// for equality, since libstdc++'s file clock counts today's as negative.
-inline string FilesHash(const vector<string> &paths) {
-    string s;
-    for (auto &p : paths) {
-        std::error_code tec, sec;
-        auto t = filesystem::last_write_time(filesystem::path(p), tec);
-        auto size = filesystem::file_size(filesystem::path(p), sec);
-        Append(s, p, "\n", tec ? 0 : (int64_t)t.time_since_epoch().count(), " ",
-               sec ? 0 : (uint64_t)size, "\n");
-    }
-    return Hex8(s);
-}
+// (`FilesHash` moved above `NativeBuildDir` for content-hashed local package keys.)
 
 // The files a compile read besides its source, from the dependency file the
 // compiler wrote: make's rule (`obj: src dep \` and so on, a space in a name
@@ -562,7 +595,7 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
     auto depsfile = cat(dir, "/deps");
     // The files are hashed before anything compiles, so that one edited
     // while it compiles builds again.
-    auto inputshash = FilesHash(inputs);
+    auto inputshash = FilesHash(inputs, p.root);
     // CMake tracks its own sources. A fetch --update can replace the
     // checkout at the same path without changing the sidecar.
     string revision;
@@ -590,14 +623,16 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
             if (end > start) listed.push_back(text.substr(start, end - start));
             start = end + 1;
         }
-        listedhash = FilesHash(listed);
+        listedhash = FilesHash(listed, p.root);
         stamps(listedhash);
     };
     lastdeps();
     auto stampfile = cat(dir, "/stamp");
     auto msvc = b.tc.style == "msvc";
-    // Two files in different directories may share a name.
-    auto objectbase = [&](const string &src) { return cat(dir, "/", PathStem(src), "-", Hex8(src)); };
+    // Two files in different directories may share a name (hashed relative to package root).
+    auto objectbase = [&](const string &src) {
+        return cat(dir, "/", PathStem(src), "-", Hex8(RelNativePath(src, p.root)));
+    };
     auto objectext = msvc ? ".obj" : ".o";
     auto complete = [&](const string &have) {
         if ((have != jitstamp && have != aotstamp) || !PathExists(out.rsp)) return false;
@@ -671,7 +706,7 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
             auto self = ForwardSlashes(AbsolutePath(src));
             for (auto &d : ReadDepFile(depfile, b.DepFileIsJson())) {
                 auto abs = ForwardSlashes(AbsolutePath(d));
-                if (abs != self) deps.insert(abs);
+                if (abs != self) deps.insert(RelNativePath(abs, p.root));
             }
         }
         objects.push_back(obj);
@@ -682,7 +717,7 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
         if (!WriteFileIfChanged(depsfile, text)) throw CompileError { cat("cannot write ", depsfile) };
         // The same list as the last build's was hashed before the compiles.
         vector<string> now(deps.begin(), deps.end());
-        stamps(now == listed ? listedhash : FilesHash(now));
+        stamps(now == listed ? listedhash : FilesHash(now, p.root));
     }
     vector<string> libs;
     for (auto &l : p.clibs) libs.push_back(b.LibFlag(l));

@@ -30,6 +30,47 @@ inline string WalkUpGforkStore(string_view start_path) {
     p = p.lexically_normal();
     if (!filesystem::is_directory(p, ec)) p = p.parent_path();
     for (int depth = 0; depth < 64 && !p.empty(); depth++) {
+        // Kova `kstash` worktree-shared CAS: if `.git` is a git worktree pointer file
+        // (`gitdir: <main>/.git/worktrees/<name>`), share the main repo's immutable `.gfork/cas`.
+        auto dotgit = p / ".git";
+        if (filesystem::is_regular_file(dotgit, ec)) {
+            string gd_text;
+            if (LoadFile(dotgit.string(), gd_text)) {
+                auto pos = gd_text.find("gitdir:");
+                if (pos != string::npos) {
+                    auto nl = gd_text.find('\n', pos);
+                    string gd = gd_text.substr(pos + 7, nl == string::npos ? string::npos : nl - (pos + 7));
+                    while (!gd.empty() && (gd.front() == ' ' || gd.front() == '\t')) gd.erase(gd.begin());
+                    while (!gd.empty() && (gd.back() == ' ' || gd.back() == '\t' || gd.back() == '\r' ||
+                                           gd.back() == '/' || gd.back() == '\\')) gd.pop_back();
+                    if (!gd.empty()) {
+                        filesystem::path gp(gd);
+                        if (gp.is_relative()) gp = (p / gp).lexically_normal();
+                        else gp = gp.lexically_normal();
+                        if (gp.filename().empty()) gp = gp.parent_path();
+                        filesystem::path main_repo;
+                        string cdir;
+                        if (LoadFile((gp / "commondir").string(), cdir)) {
+                            while (!cdir.empty() && (cdir.back() == '\n' || cdir.back() == '\r' ||
+                                                     cdir.back() == ' ' || cdir.back() == '/' || cdir.back() == '\\'))
+                                cdir.pop_back();
+                            if (!cdir.empty()) {
+                                filesystem::path cp(cdir);
+                                auto common_git = cp.is_relative() ? (gp / cp).lexically_normal() : cp.lexically_normal();
+                                if (common_git.filename().empty()) common_git = common_git.parent_path();
+                                main_repo = common_git.parent_path();
+                            }
+                        } else if (gp.parent_path().filename() == "worktrees") {
+                            main_repo = gp.parent_path().parent_path().parent_path();
+                        }
+                        if (!main_repo.empty() &&
+                            filesystem::is_regular_file(main_repo / ".gfork" / "store.v1", ec)) {
+                            return NormalizeBase((main_repo / ".gfork" / "cas").generic_string());
+                        }
+                    }
+                }
+            }
+        }
         auto marker = p / ".gfork" / "store.v1";
         if (filesystem::is_regular_file(marker, ec)) {
             return NormalizeBase((p / ".gfork" / "cas").generic_string());

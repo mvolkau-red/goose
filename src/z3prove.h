@@ -2963,7 +2963,18 @@ struct ContractProver {
         bool allow_par = (par_jobs.size() >= 2 && getenv("GOOSE_Z3_SERIAL") == nullptr);
         if (allow_par) {
             unsigned hw = std::thread::hardware_concurrency();
-            size_t nthreads = min<size_t>(par_jobs.size(), max<size_t>(1, min<size_t>(hw ? hw : 4, 8)));
+            size_t cap = min<size_t>(hw ? hw : 4, 8);
+            if (auto gj = getenv("GOOSE_JOBS"); gj && *gj) {
+                int j = atoi(gj);
+                if (j >= 1) cap = (size_t)j;
+            }
+            size_t nthreads = min<size_t>(par_jobs.size(), max<size_t>(1, cap));
+            // 3-line LPT (`largest_first`) scheduling preserves deterministic AST-order merge below.
+            vector<size_t> order(par_jobs.size());
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return par_jobs[a].nodes.size() > par_jobs[b].nodes.size();
+            });
             struct WorkerSpecOut {
                 int cnt[19] = {};
                 int admitted = 0, cf_err = 0, dec_err = 0, inc_err = 0;
@@ -3004,8 +3015,9 @@ struct ContractProver {
                     w.worker_readonly_ast = true;
                     w.Snapshot();
                     for (;;) {
-                        size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= par_jobs.size()) break;
+                        size_t slot = next_job.fetch_add(1, std::memory_order_relaxed);
+                        if (slot >= order.size()) break;
+                        size_t idx = order[slot];
                         auto &job = par_jobs[idx];
                         w.RunSingleIsolated(job.sp, job.nodes, job.can_cache ? job.fn_key : string(), outs[idx]);
                     }

@@ -7,7 +7,23 @@ namespace goose {
 
 BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims,
                       bool defer_checkfree, int opt_limit, int *opt_used,
-                      bool strict_no_extern_bce) {
+                      bool strict_no_extern_bce,
+                      const unordered_set<FnSpec *> *scope_specs) {
+    struct LiveScopeGuard {
+        vector<FnSpec *> paused;
+        LiveScopeGuard(Ast &a, const unordered_set<FnSpec *> *scope) {
+            if (!scope) return;
+            for (auto sp : a.fnspecs) {
+                if (sp && sp->live && !scope->count(sp)) {
+                    sp->live = false;
+                    paused.push_back(sp);
+                }
+            }
+        }
+        ~LiveScopeGuard() {
+            for (auto sp : paused) sp->live = true;
+        }
+    } scope_guard(ast, scope_specs);
     BceSummary out;
     BCE bce(ast);
     bce.opt_limit = opt_limit;

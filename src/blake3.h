@@ -187,6 +187,7 @@ struct Blake3 {
         }
         uint32_t tmp[8][8];
         for (int i = 0; i < 8; i++) _mm256_storeu_si256((__m256i *)tmp[i], cvv[i]);
+        _mm256_zeroupper();
         for (int l = 0; l < 8; l++)
             for (int w = 0; w < 8; w++) out_cvs[l][w] = tmp[w][l];
     }
