@@ -8,6 +8,7 @@
 //     packs 24-feature `128 B` `int4` T-MAC weights, and writes BLAKE3-signed `.gfm` binaries!
 import std, math, time, fs, gpu;
 import gfork_ml;
+import gfork_gfx from "../../packages/gfork_gfx";
 import world;
 import gsim;
 import render_gpu;

@@ -19,6 +19,7 @@
 //   4. Report exact 2D Hypervolume (`pareto_hv_2d`) lift vs Pass-2 baseline and print the winning Stability-Knee config!
 import std, time, gpu;
 import gfork_opt;
+import gfork_gfx from "../../packages/gfork_gfx";
 import world, gsim, render_gpu, p3_ml;
 
 const DIM: i64 = 8;

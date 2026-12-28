@@ -6,6 +6,8 @@
 //   Replay:    Space/Click=Play/Pause | Click Timeline / Left-Right=Seek | F1/Click=Speed | R=Restart
 //              T/Click AD HOOD=Toggle Stream Ads ON/OFF live over recording! | Tab=Split | C=Ad | ESC=Menu
 import std, time, os, fs, gpu;
+import gfork_ui from "../../packages/gfork_ui";
+import gfork_gfx from "../../packages/gfork_gfx";
 import gfork_win from "../../packages/gfork_win";
 import world;
 import gsim;
@@ -35,20 +37,8 @@ fn blend_for_mood(mood: i64, base_blend: const p3_ml::AdBlendConfig&) -> p3_ml::
     return base_blend;
 }
 
-fn write_ppm_bgra(path: const u8[:], fb: const u32[:], w: i64, h: i64) -> bool {
-    var out = str("P6\n", w, " ", h, "\n255\n");
-    let n = w * h;
-    let base = out.len;
-    out.resize(base + n * 3, 0);
-    for i in 0..n {
-        let p = fb[i];
-        let o = base + i * 3;
-        out[o]     = ((p >> 16) & 255) as! u8;
-        out[o + 1] = ((p >> 8) & 255) as! u8;
-        out[o + 2] = (p & 255) as! u8;
-    }
-    return write_file(path, out[..]);
-}
+fn write_ppm_bgra(path: const u8[:], fb: const u32[:], w: i64, h: i64) -> bool =
+    gfork_ui::write_ppm_bgra(path, fb, w, h);
 
 // Applies shared live Stream Ad-Embed Hood hotkeys (`T`, `Tab`, `M`, `C`, `V`) for BOTH Gameplay & Replay Player!
 fn apply_embed_hotkeys(hk: i32, menu: ui_futamura::MenuState&, pov_cctv: bool&) {
@@ -389,7 +379,7 @@ fn main() {
             menu.replay_paused = false;
         }
 
-        var in_st: i32[16] = [0; 16];
+        var wi = gfork_win::WinInput {};
         var ch_buf: i32[64] = [0; 64];
         var pov_cctv = false;
         var slowmo = false;
@@ -401,24 +391,22 @@ fn main() {
         var prev_embed_off = menu.embed_mode == ui_futamura::EMBED_OFF;
         var fcount: i64 = 0;
 
-        while gfork_win::poll(wh, in_st[..]) != 0 {
+        while gfork_win::poll_input(wh, w, h, wi) {
             let now = clock();
             var dt_frame = now - prev_t;
             prev_t = now;
             if dt_frame > 0.05 { dt_frame = 0.05; }
 
-            let keys = in_st[0];
-            let mdx = in_st[1];
-            let mdy = in_st[2];
-            let mbtns = in_st[3];
-            let hk = in_st[4];
-            let win_w = max(1, in_st[6] as i64);
-            let win_h = max(1, in_st[7] as i64);
-            let mx_fb = clamp((in_st[8] * w) / win_w, 0, w - 1);
-            let my_fb = clamp((in_st[9] * h) / win_h, 0, h - 1);
-            let click_l = (in_st[10] & gfork_win::MBTN_LEFT) != 0;
-            let captured = in_st[11] != 0;
-            let nav = in_st[12];
+            let keys = wi.keys;
+            let mdx = wi.mdx;
+            let mdy = wi.mdy;
+            let mbtns = wi.mbtns;
+            let hk = wi.hotkeys;
+            let mx_fb = clamp(wi.mx, 0, w - 1);
+            let my_fb = clamp(wi.my, 0, h - 1);
+            let click_l = (wi.mbtns_edge & gfork_win::MBTN_LEFT) != 0;
+            let captured = wi.captured;
+            let nav = wi.nav;
             let n_chars = gfork_win::poll_chars(wh, ch_buf[..]) as i64;
 
             if menu.screen == ui_futamura::SCREEN_REPLAY {

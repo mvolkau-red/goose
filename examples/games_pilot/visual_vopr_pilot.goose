@@ -11,6 +11,7 @@
 //   3. Shrinks the worst failing episode to the EXACT earliest failing frame + culprit bbox + actionable fix guidance!
 //   4. Runs a 13-Mutant Visual Red-Team Gate proving `visual_vopr` KILLS every failure mode (`0` survivors)!
 import std, time, os, gpu, sim, gfork_opt;
+import gfork_gfx from "../../packages/gfork_gfx";
 import world, gsim, render_gpu, p3_ml;
 
 fn main() {

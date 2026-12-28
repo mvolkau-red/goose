@@ -10,7 +10,7 @@
 // (`examples/games_pilot/render_gpu.goose`)
 namespace render_gpu;
 
-import std, math, gpu;
+import std, math, gpu, gfork_gfx;
 import world;
 import gsim;
 
@@ -2148,23 +2148,8 @@ fn pack_scene_uniforms(st: const gsim::ArenaSim&, w: const world::ArenaWorld&,
 }
 
 // Probes available heterogeneous GPUs (`GTX 1050 Ti` CUDA/Vulkan + `Intel UHD 630` Vulkan UMA)!
-fn probe_gpus(has_cuda_out: bool&, has_vk_igpu_out: bool&, igpu_idx_out: i64&) {
-    has_cuda_out = gpu::device_count_for(gpu::Backend.Cuda) > 0;
-    has_vk_igpu_out = false;
-    igpu_idx_out = -1;
-    let nvk = gpu::device_count_for(gpu::Backend.Vulkan);
-    for d in 0..nvk {
-        let di = d as! i32;
-        if !gpu::is_software_device(gpu::Backend.Vulkan, di) {
-            let name = gpu::device_name_for(gpu::Backend.Vulkan, di);
-            if find(name[..], "Intel") >= 0 || find(name[..], "UHD") >= 0 || find(name[..], "Radeon Graphics") >= 0 {
-                has_vk_igpu_out = true;
-                igpu_idx_out = d;
-                break;
-            }
-        }
-    }
-}
+fn probe_gpus(has_cuda_out: bool&, has_vk_igpu_out: bool&, igpu_idx_out: i64&) =
+    gfork_gfx::probe_gpus(has_cuda_out, has_vk_igpu_out, igpu_idx_out);
 
 // Unpacks GPU G-buffer into per-instance GT labels, quantized surface UVs, and FG occluder mask.
 fn unpack_gbuf(gbuf: const u32[:], w: i64, gt_inst: u16[:], gt_u8: u8[:], gt_v8: u8[:], fg_mask: u8[:]) {
@@ -2253,16 +2238,11 @@ fn unpack_gbuf(gbuf: const u32[:], w: i64, gt_inst: u16[:], gt_u8: u8[:], gt_v8:
 // Canonical Multi-GPU Open, World Upload & 2-Pass CCTV+Main Dispatch Helpers
 // ============================================================================
 fn open_arena_gpu(use_igpu: bool, has_igpu: bool, igpu_idx: i64, use_cuda: bool) -> linear gpu::DeviceContext, bool {
-    if use_igpu && has_igpu { return gpu::open_backend(igpu_idx as! i32, gpu::Backend.Vulkan); }
-    if use_cuda { return gpu::open_backend(0, gpu::Backend.Cuda); }
-    let vk, ok_vk = gpu::open_backend(0, gpu::Backend.Vulkan);
-    if ok_vk { return vk, true; }
-    gpu::close(vk);
-    return gpu::open_best();
+    return gfork_gfx::open_best_gpu(use_igpu, has_igpu, igpu_idx, use_cuda);
 }
 
 fn open_vulkan_or_best() -> linear gpu::DeviceContext, bool {
-    return open_arena_gpu(false, false, -1, false);
+    return gfork_gfx::open_vulkan_or_best();
 }
 
 fn upload_world_if_dirty(ctx: const gpu::DeviceContext&, d_macro: const gpu::GpuBuf<u32>&,

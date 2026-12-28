@@ -1,0 +1,1764 @@
+// FORKY-GOOSE: 3-Pass Pure-Gfork Procedural Makoto Shinkai / Studio Ghibli Anime GPU Renderer
+// (`examples/forky_goose/render_gpu.goose`)
+//   Pass 0 (`k_bake_shinkai_sky`):   Startup-baked 1024x384 28-step directional-derivative cumulus sky dome
+//                                    + diagonal cirrus + subtle hidden Gfork cloud silhouette (<6 ms once!).
+//   Pass 1 (`k_render_forky_scene`): Full-res heightfield + crystal coral lagoon (Beer-Lambert + Voronoi caustics
+//                                    + white shore foam + diamond glints) + mirror rain puddles w/ sky reflections
+//                                    & live splash ripples + Ghibli spherical-normal puff trees + wildflower meadow
+//                                    + sculpted 3D white/gray geese + big gleaming 4-tine silver forks -> 8 B/px G-buf.
+//   Pass 2 (`k_post_anime`):         Selective cobalt-indigo Sobel ink outlines + depth-occluded Shinkai sun starburst
+//                                    & rainbow chromatic lens flare + anime bloom/grading + 2D SDF AA HUD & reticle!
+namespace render_gpu;
+
+import std, math, gpu, gfork_gfx;
+import world;
+import sim;
+
+const SKY_W:       i64 = 1024;
+const SKY_H:       i64 = 384;
+const SCENE_F_LEN: i64 = 512;
+const SUN_X:       f32 = 0.625;
+const SUN_Y:       f32 = 0.545;
+const SUN_Z:       f32 = -0.558;
+const FOV_S:       f32 = 0.76;
+
+// Outline entity IDs stored in top 6 bits of `gbuf` (`0 = no ink outline`)
+const OID_NONE:    u32 = 0;
+const OID_CLIFF:   u32 = 1;
+const OID_WOOD:    u32 = 2;
+const OID_PAV:     u32 = 3;
+const OID_TREE:    u32 = 4;
+const OID_FORK:    u32 = 5;
+const OID_PICKUP:  u32 = 6;
+const OID_GOOSE_0: u32 = 10; // +bot_idx (10..16 for player/bots)
+
+// ============================================================================
+// 1. Shared GPU Math & Articulated Goose / Big-Fork SDF Primitives
+//    (Terrain/bridge calls `world::terrain_h` & `world::bridge_deck_y` directly — 0 CPU/GPU duplication!)
+// ============================================================================
+
+// Evaluates Sculpted Makoto Shinkai Cumulus Cloud SDF for Pass 0 (`k_bake_shinkai_sky`)
+// Sphere-traced sculpted cauliflower puffs -> ZERO onion-ring slicing, crisp painted anime billowing towers!
+pure inline fn cloud_sdf_sky(px: f32, py: f32, pz: f32) -> f32 {
+    // 1. Iconic colossal Makoto Shinkai thunderhead tower over the northern/northeastern sea (screenshots 2, 3, 5, 6!)
+    let t0 = gfork_gfx::sd_sphere(px - 6.0,  py - 11.5, pz + 37.0, 9.5);
+    let t1 = gfork_gfx::sd_sphere(px - 2.5,  py - 20.5, pz + 36.0, 7.8);
+    let t2 = gfork_gfx::sd_sphere(px - 8.0,  py - 27.5, pz + 37.5, 6.4);
+    let t3 = gfork_gfx::sd_sphere(px - 3.5,  py - 33.8, pz + 38.0, 4.9);
+    let t4 = gfork_gfx::sd_sphere(px - 15.0, py - 14.0, pz + 35.0, 7.2);
+    let t5 = gfork_gfx::sd_sphere(px + 5.5,  py - 12.5, pz + 36.0, 6.8);
+    let t6 = gfork_gfx::sd_sphere(px - 11.5, py - 21.5, pz + 36.0, 5.6);
+    var d = gfork_gfx::f_smin(gfork_gfx::f_smin(t0, t1, 2.8), gfork_gfx::f_smin(t2, t3, 2.2), 2.4);
+    d = gfork_gfx::f_smin(d, gfork_gfx::f_smin(t4, gfork_gfx::f_smin(t5, t6, 2.4), 2.4), 2.6);
+
+    // 2. Dramatic floating cumulus islands to the northwest & east (leaving ~55% electric cobalt sky open!)
+    let b0 = gfork_gfx::sd_sphere(px + 27.0, py - 18.5, pz + 16.0, 6.8);
+    let b1 = gfork_gfx::sd_sphere(px + 31.5, py - 24.5, pz + 18.0, 4.8);
+    let b2 = gfork_gfx::sd_sphere(px - 33.0, py - 12.5, pz + 10.0, 6.5);
+    let b3 = gfork_gfx::sd_sphere(px - 36.0, py - 18.5, pz + 12.0, 4.4);
+    d = gfork_gfx::f_min(d, gfork_gfx::f_smin(b0, b1, 2.0));
+    d = gfork_gfx::f_min(d, gfork_gfx::f_smin(b2, b3, 1.8));
+
+    // 3. Low sunlit horizon cloud ribbon circling the distant ocean
+    let rr = sqrt(px * px + pz * pz);
+    let d_bank = gfork_gfx::f_max(gfork_gfx::f_abs(rr - 48.0) - 6.8, gfork_gfx::f_abs(py - 4.8) - 2.8);
+    d = gfork_gfx::f_smin(d, d_bank, 2.0);
+
+    // 4. Subtle Hidden Gfork Sky Clue: organic 3-prong cumulus puff tucked high in eastern sky!
+    let gx = px - 25.5; let gy = py - 17.5; let gz = pz + 14.5;
+    if gfork_gfx::f_abs(gx) < 8.5 && gfork_gfx::f_abs(gy) < 7.5 && gfork_gfx::f_abs(gz) < 8.5 {
+        let d_st = gfork_gfx::sd_capsule(gx, gy, gz, 0.0, -4.5, 0.0, 0.0, -0.5, 0.0, 1.35);
+        let d_br = gfork_gfx::sd_capsule(gx, gy, gz, -2.8, -0.5, 0.0, 2.8, -0.5, 0.0, 1.25);
+        let d_p1 = gfork_gfx::sd_capsule(gx, gy, gz, -2.8, -0.5, 0.0, -2.8, 3.8, 0.0, 1.15);
+        let d_p2 = gfork_gfx::sd_capsule(gx, gy, gz,  0.0, -0.5, 0.0,  0.0, 4.3, 0.0, 1.15);
+        let d_p3 = gfork_gfx::sd_capsule(gx, gy, gz,  2.8, -0.5, 0.0,  2.8, 3.8, 0.0, 1.15);
+        d = gfork_gfx::f_smin(d, gfork_gfx::f_min(d_st, gfork_gfx::f_min(d_br, gfork_gfx::f_min(d_p1, gfork_gfx::f_min(d_p2, d_p3)))), 0.9);
+    }
+
+    if d > 4.6 { return d - 1.5; }
+    // Multi-scale sculpted cauliflower billow puffs (macro tufts + crisp mid-billows + fine painted rim curls!)
+    let n1 = gfork_gfx::fbm3(px * 0.13 + 2.1, py * 0.15, pz * 0.13 - 1.7);
+    let n2 = gfork_gfx::vnoise3(px * 0.34 - 5.2, py * 0.38 + 2.3, pz * 0.34 + 7.1);
+    let n3 = gfork_gfx::vnoise3(px * 0.78 + 9.4, py * 0.82 - 4.1, pz * 0.78 + 3.2);
+    // Rounded billowing bumps (`1 - |2*n - 1|` creates authentic convex cumulus puffs!)
+    let puff = (1.0 - gfork_gfx::f_abs(n1 * 2.0 - 1.0)) * 2.4
+             + (1.0 - gfork_gfx::f_abs(n2 * 2.0 - 1.0)) * 1.15
+             + (1.0 - gfork_gfx::f_abs(n3 * 2.0 - 1.0)) * 0.48;
+    return d - (puff - 1.85);
+}
+
+// ============================================================================
+// PASS 0 KERNEL: Startup-Baked Makoto Shinkai Celestial Summer Sky Panorama
+// ============================================================================
+#gpu::kernel(16, 16, 1, 32768, true)
+fn k_bake_shinkai_sky(sky_out: u32[:], sky_w: u32, sky_h: u32) {
+    let px = gpu::gid_x();
+    let py = gpu::gid_y();
+    if px >= sky_w || py >= sky_h { return; }
+    let idx = py * sky_w + px;
+    if idx >= sky_out.len { return; }
+
+    let u: f32 = (px + 0.5) / sky_w;
+    let v: f32 = (py + 0.5) / sky_h;
+    let az: f32 = (u * 2.0 - 1.0) * 3.14159265;
+    let el: f32 = -0.10 + v * 1.6707963;
+    let ce = cos(el);
+    let rdx = sin(az) * ce;
+    let rdy = sin(el);
+    let rdz = -cos(az) * ce;
+
+    // Blazing summer sun in clear electric-blue sky (matches Pass 1 & Pass 2!)
+    let sx: f32 = SUN_X; let sy: f32 = SUN_Y; let sz: f32 = SUN_Z;
+    let sun_dot = gfork_gfx::f_clamp01(rdx * sx + rdy * sy + rdz * sz);
+
+    // Rich Makoto Shinkai Electric Cobalt-Ultramarine Zenith -> Radiant Cerulean -> Pale Cyan Horizon
+    let y01 = gfork_gfx::f_clamp01(rdy);
+    let inv_y = 1.0 - y01;
+    let horizon_mix = inv_y * inv_y * inv_y;
+    let zen_mix = gfork_gfx::f_smoothstep(0.14, 0.84, y01);
+    var sr = gfork_gfx::f_mix(0.08, 0.025, zen_mix);
+    var sg = gfork_gfx::f_mix(0.42, 0.165, zen_mix);
+    var sb = gfork_gfx::f_mix(0.94, 0.680, zen_mix);
+    sr = gfork_gfx::f_mix(sr, 0.56, horizon_mix * 0.90);
+    sg = gfork_gfx::f_mix(sg, 0.87, horizon_mix * 0.92);
+    sb = gfork_gfx::f_mix(sb, 1.00, horizon_mix * 0.95);
+
+    // Crisp sun atmospheric glow & dazzling white core disc
+    let sun_halo = gfork_gfx::f_pow8(sun_dot) * 0.36 + gfork_gfx::f_pow32(sun_dot) * 0.72;
+    let sun_disc = gfork_gfx::f_smoothstep(0.9968, 0.9994, sun_dot) * 1.35;
+    sr += sun_halo * 0.78 + sun_disc * 1.15;
+    sg += sun_halo * 0.84 + sun_disc * 1.12;
+    sb += sun_halo * 0.74 + sun_disc * 1.00;
+
+    // Sweeping high-altitude diagonal anime cirrus wisps (screenshots 1 & 4!)
+    if rdy > 0.06 {
+        let cu = rdx / (rdy + 0.18);
+        let cv = rdz / (rdy + 0.18);
+        let c_rot_x = cu * 0.80 + cv * 0.60;
+        let c_rot_y = -cu * 0.60 + cv * 0.80;
+        let cn = gfork_gfx::fbm2(c_rot_x * 1.45 + 3.2, c_rot_y * 5.4 - 1.1);
+        let cn2 = gfork_gfx::vnoise2(c_rot_x * 3.4 + cn * 2.4, c_rot_y * 10.5);
+        let cirrus = gfork_gfx::f_smoothstep(0.60, 0.84, cn * 0.62 + cn2 * 0.38)
+                   * gfork_gfx::f_smoothstep(0.06, 0.25, rdy)
+                   * (1.0 - gfork_gfx::f_smoothstep(0.74, 0.96, rdy)) * 0.68;
+        sr = gfork_gfx::f_mix(sr, 0.98, cirrus);
+        sg = gfork_gfx::f_mix(sg, 0.99, cirrus);
+        sb = gfork_gfx::f_mix(sb, 1.02, cirrus);
+    }
+
+    // Crisp Sphere-Traced Sculpted Shinkai Cumulonimbus Tower (ZERO onion-rings, true cauliflower lighting!)
+    if rdy > 0.012 {
+        var t: f32 = 14.0;
+        var hit_c = false;
+        var min_d: f32 = 9.0;
+        for step in 0..46 {
+            let cx = rdx * t;
+            let cy = rdy * t + 1.0;
+            let cz = rdz * t;
+            let dc = cloud_sdf_sky(cx, cy, cz);
+            if dc < min_d { min_d = dc; }
+            if dc < 0.08 {
+                hit_c = true;
+                break;
+            }
+            t += gfork_gfx::f_max(0.28, dc * 0.62);
+            if t > 66.0 { break; }
+        }
+        if hit_c {
+            let cx = rdx * t; let cy = rdy * t + 1.0; let cz = rdz * t;
+            // Smooth 3-tap sculpted cauliflower normal!
+            let e: f32 = 0.28;
+            let dc0 = cloud_sdf_sky(cx, cy, cz);
+            var nx: f32 = 0.0; var ny: f32 = 1.0; var nz: f32 = 0.0;
+            for k in 0..3 {
+                let ox: f32 = if k == 0 { e } else { 0.0 };
+                let oy: f32 = if k == 1 { e } else { 0.0 };
+                let oz: f32 = if k == 2 { e } else { 0.0 };
+                let dv = cloud_sdf_sky(cx + ox, cy + oy, cz + oz) - dc0;
+                if k == 0 { nx = dv; } else if k == 1 { ny = dv; } else { nz = dv; }
+            }
+            let nl = gfork_gfx::f_max(1.0e-4, sqrt(nx * nx + ny * ny + nz * nz));
+            nx /= nl; ny /= nl; nz /= nl;
+
+            // Directional sun self-shadow tap (soft painted anime cloud-to-cloud occlusion!)
+            let d_sh1 = cloud_sdf_sky(cx + sx * 2.6, cy + sy * 2.6, cz + sz * 2.6);
+            let d_sh2 = cloud_sdf_sky(cx + sx * 5.8, cy + sy * 5.8, cz + sz * 5.8);
+            let sun_occ = gfork_gfx::f_clamp01(gfork_gfx::f_smoothstep(-1.4, 1.8, d_sh1) * 0.65
+                                             + gfork_gfx::f_smoothstep(-1.8, 2.6, d_sh2) * 0.35);
+
+            let ndl = nx * sx + ny * sy + nz * sz;
+            let alt_lit = gfork_gfx::f_smoothstep(4.0, 26.0, cy);
+            let fine_puff = (gfork_gfx::vnoise3(cx * 0.85, cy * 0.85, cz * 0.85) - 0.5) * 0.14;
+            let raw_lit = gfork_gfx::f_clamp01((ndl * 0.5 + 0.5) * 0.62 * (0.55 + 0.45 * sun_occ)
+                                             + alt_lit * 0.34 + ny * 0.16 + fine_puff + 0.12);
+
+            // Painterly 4-stop Makoto Shinkai cumulus color palette (dazzling white sunlit crests + cobalt bellies!):
+            let b1 = gfork_gfx::f_smoothstep(0.22, 0.36, raw_lit);
+            let b2 = gfork_gfx::f_smoothstep(0.44, 0.56, raw_lit);
+            let b3 = gfork_gfx::f_smoothstep(0.60, 0.72, raw_lit);
+            var cr = gfork_gfx::f_mix(0.28, 0.52, b1);
+            var cg = gfork_gfx::f_mix(0.42, 0.66, b1);
+            var cb = gfork_gfx::f_mix(0.76, 0.90, b1);
+            cr = gfork_gfx::f_mix(cr, 0.88, b2);
+            cg = gfork_gfx::f_mix(cg, 0.93, b2);
+            cb = gfork_gfx::f_mix(cb, 0.99, b2);
+            cr = gfork_gfx::f_mix(cr, 1.04, b3);
+            cg = gfork_gfx::f_mix(cg, 1.03, b3);
+            cb = gfork_gfx::f_mix(cb, 1.00, b3);
+
+            // Radiant sunlit silver-lining on grazing puff edges facing the sun
+            let rim = gfork_gfx::f_pow3(1.0 - gfork_gfx::f_clamp01(-(nx * rdx + ny * rdy + nz * rdz)))
+                    * (0.35 + 0.65 * gfork_gfx::f_pow2(sun_dot)) * 0.32;
+            cr += rim * 1.05; cg += rim * 1.02; cb += rim * 0.94;
+
+            // Soft feathered cloud silhouette edge & horizon atmospheric fade
+            let haz = gfork_gfx::f_smoothstep(0.012, 0.10, rdy);
+            sr = gfork_gfx::f_mix(sr, cr, haz);
+            sg = gfork_gfx::f_mix(sg, cg, haz);
+            sb = gfork_gfx::f_mix(sb, cb, haz);
+        } else if min_d < 0.75 {
+            // Subtle wispy sunlit cloud halo along silhouette fringes
+            let wisp = (1.0 - gfork_gfx::f_smoothstep(0.08, 0.75, min_d)) * 0.32 * gfork_gfx::f_smoothstep(0.02, 0.12, rdy);
+            sr = gfork_gfx::f_mix(sr, 0.98, wisp);
+            sg = gfork_gfx::f_mix(sg, 0.99, wisp);
+            sb = gfork_gfx::f_mix(sb, 1.02, wisp);
+        }
+    }
+
+    sky_out[idx] = gfork_gfx::pack_bgra_f32(sr, sg, sb);
+}
+
+// Single-scalar GPU helpers for sampling the startup-baked Shinkai sky panorama (`0.05 ms`!)
+pure inline fn sky_fx(rdx: f32, rdz: f32) -> f32 =
+    gfork_gfx::f_fract((gfork_gfx::f_atan2(rdx, -rdz) / 6.2831853) + 1.5) * (SKY_W - 1);
+
+pure inline fn sky_fy(rdy: f32) -> f32 =
+    gfork_gfx::f_clamp01((gfork_gfx::f_asin(rdy) + 0.10) / 1.6707963) * (SKY_H - 1);
+
+pure inline fn sky_bilerp_bgra(p00: u32, p10: u32, p01: u32, p11: u32, tx: f32, ty: f32) -> u32 {
+    let r = gfork_gfx::f_mix(gfork_gfx::f_mix(gfork_gfx::px_r(p00), gfork_gfx::px_r(p10), tx),
+                             gfork_gfx::f_mix(gfork_gfx::px_r(p01), gfork_gfx::px_r(p11), tx), ty);
+    let g = gfork_gfx::f_mix(gfork_gfx::f_mix(gfork_gfx::px_g(p00), gfork_gfx::px_g(p10), tx),
+                             gfork_gfx::f_mix(gfork_gfx::px_g(p01), gfork_gfx::px_g(p11), tx), ty);
+    let b = gfork_gfx::f_mix(gfork_gfx::f_mix(gfork_gfx::px_b(p00), gfork_gfx::px_b(p10), tx),
+                             gfork_gfx::f_mix(gfork_gfx::px_b(p01), gfork_gfx::px_b(p11), tx), ty);
+    return gfork_gfx::pack_bgra_f32(r, g, b);
+}
+
+pure inline fn sky_idx_clamp(ix: u32, iy: u32) -> u32 =
+    (if iy < (SKY_H as! u32) { iy } else { (SKY_H - 1) as! u32 }) * (SKY_W as! u32) + (ix % (SKY_W as! u32));
+
+// ============================================================================
+// 2. Sculpted Articulated 3D SDF Geese (White & Gray) + Big 4-Tine Silver Fork!
+// ============================================================================
+pure inline fn eval_goose_dist(lx: f32, ly: f32, lz: f32,
+                               gait: f32, flap: f32, honk: f32) -> f32 {
+    let bob = sin(gait * 2.0) * 0.035;
+    let sway = cos(gait) * 0.04;
+    let bx = lx - sway;
+    let by = ly - bob;
+
+    let d_body = gfork_gfx::sd_ellipsoid(bx, by - 0.48, lz + 0.05, 0.30, 0.27, 0.46);
+    let d_tail = gfork_gfx::sd_capsule(bx, by, lz, 0.0, 0.50, -0.34, 0.0, 0.66, -0.58, 0.11);
+    var d_plum = gfork_gfx::f_smin(d_body, d_tail, 0.12);
+
+    let crane = honk * 0.24;
+    let n2y: f32 = 0.94 - honk * 0.06; let n2z: f32 = 0.32 + crane * 0.55;
+    let n3y: f32 = 1.24 - honk * 0.08; let n3z: f32 = 0.28 + crane;
+    let d_neck1 = gfork_gfx::sd_capsule(bx, by, lz, 0.0, 0.62, 0.24, 0.0, n2y, n2z, 0.105);
+    let d_neck2 = gfork_gfx::sd_capsule(bx, by, lz, 0.0, n2y, n2z, 0.0, n3y, n3z, 0.092);
+    let d_head  = gfork_gfx::sd_ellipsoid(bx, by - (n3y + 0.04), lz - (n3z + 0.04), 0.125, 0.115, 0.15);
+    d_plum = gfork_gfx::f_smin(d_plum, gfork_gfx::f_smin(d_neck1, gfork_gfx::f_smin(d_neck2, d_head, 0.06), 0.07), 0.09);
+
+    let fl_ang = 0.22 + flap * 0.85 + sin(gait * 2.0) * 0.08;
+    let wy = 0.54 + fl_ang * 0.42;
+    let wx = 0.32 + fl_ang * 0.44;
+    let ax = gfork_gfx::f_abs(bx);
+    let d_wing = gfork_gfx::sd_capsule(ax, by, lz, 0.24, 0.52, 0.06, wx, wy, -0.14, 0.095);
+    let d_w2   = gfork_gfx::sd_capsule(ax, by, lz, wx * 0.85, wy - 0.02, -0.04, wx + 0.18, wy + fl_ang * 0.18, -0.26, 0.068);
+    d_plum = gfork_gfx::f_smin(d_plum, gfork_gfx::f_smin(d_wing, d_w2, 0.06), 0.06);
+
+    let jaw = honk * 0.075;
+    let b_top = gfork_gfx::sd_capsule(bx, by, lz, 0.0, n3y + 0.03, n3z + 0.15, 0.0, n3y + 0.01 + jaw * 0.4, n3z + 0.35, 0.052);
+    let b_bot = gfork_gfx::sd_capsule(bx, by, lz, 0.0, n3y - 0.02, n3z + 0.14, 0.0, n3y - 0.04 - jaw,       n3z + 0.32, 0.042);
+    let d_bill = gfork_gfx::f_min(b_top, b_bot);
+
+    let d_eye = gfork_gfx::sd_sphere(ax - 0.095, by - (n3y + 0.065), lz - (n3z + 0.105), 0.032);
+
+    let step_l = sin(gait) * 0.16;
+    let lift_l = gfork_gfx::f_max(0.0, cos(gait)) * 0.09;
+    let step_r = -step_l;
+    let lift_r = gfork_gfx::f_max(0.0, -cos(gait)) * 0.09;
+    let d_legl = gfork_gfx::sd_capsule(lx, ly, lz, -0.14, 0.28, -0.02, -0.15, 0.05 + lift_l, step_l, 0.042);
+    let d_ftl  = gfork_gfx::sd_ellipsoid(lx + 0.15, ly - (0.035 + lift_l), lz - (step_l + 0.08), 0.11, 0.032, 0.13);
+    let d_legr = gfork_gfx::sd_capsule(lx, ly, lz,  0.14, 0.28, -0.02,  0.15, 0.05 + lift_r, step_r, 0.042);
+    let d_ftr  = gfork_gfx::sd_ellipsoid(lx - 0.15, ly - (0.035 + lift_r), lz - (step_r + 0.08), 0.11, 0.032, 0.13);
+    let d_feet = gfork_gfx::f_min(gfork_gfx::f_min(d_legl, d_ftl), gfork_gfx::f_min(d_legr, d_ftr));
+
+    // Carried gleaming silver fork held alongside the right wing!
+    let fk_x = lx - 0.34;
+    let fk_y = ly - (0.58 + bob);
+    let fk_z = lz - 0.12;
+    let d_fh = gfork_gfx::sd_capsule(fk_x, fk_y, fk_z, 0.0, 0.0, -0.42, 0.0, 0.0, 0.18, 0.028);
+    let d_fb = gfork_gfx::sd_round_box(fk_x, fk_y, fk_z - 0.22, 0.095, 0.024, 0.06, 0.015);
+    let d_t1 = gfork_gfx::sd_capsule(fk_x, fk_y, fk_z, -0.075, 0.0, 0.22, -0.075, 0.025, 0.56, 0.015);
+    let d_t2 = gfork_gfx::sd_capsule(fk_x, fk_y, fk_z, -0.025, 0.0, 0.22, -0.025, 0.025, 0.58, 0.015);
+    let d_t3 = gfork_gfx::sd_capsule(fk_x, fk_y, fk_z,  0.025, 0.0, 0.22,  0.025, 0.025, 0.58, 0.015);
+    let d_t4 = gfork_gfx::sd_capsule(fk_x, fk_y, fk_z,  0.075, 0.0, 0.22,  0.075, 0.025, 0.56, 0.015);
+    let d_cf = gfork_gfx::f_min(gfork_gfx::f_min(d_fh, d_fb), gfork_gfx::f_min(gfork_gfx::f_min(d_t1, d_t2), gfork_gfx::f_min(d_t3, d_t4)));
+
+    return gfork_gfx::f_min(gfork_gfx::f_min(d_plum, d_bill), gfork_gfx::f_min(d_eye, gfork_gfx::f_min(d_feet, d_cf)));
+}
+
+// Material classifier evaluated ONCE on goose hit (keeps inner march super fast!)
+pure inline fn eval_goose_mat(lx: f32, ly: f32, lz: f32,
+                              gait: f32, flap: f32, honk: f32) -> i32 {
+    let bob = sin(gait * 2.0) * 0.035;
+    let sway = cos(gait) * 0.04;
+    let bx = lx - sway; let by = ly - bob;
+    let ax = gfork_gfx::f_abs(bx);
+    let crane = honk * 0.24;
+    let n3y: f32 = 1.24 - honk * 0.08; let n3z: f32 = 0.28 + crane;
+    if gfork_gfx::sd_sphere(ax - 0.095, by - (n3y + 0.065), lz - (n3z + 0.105), 0.038) < 0.012 { return 3; }
+    let jaw = honk * 0.075;
+    let b_top = gfork_gfx::sd_capsule(bx, by, lz, 0.0, n3y + 0.03, n3z + 0.15, 0.0, n3y + 0.01 + jaw * 0.4, n3z + 0.35, 0.056);
+    let b_bot = gfork_gfx::sd_capsule(bx, by, lz, 0.0, n3y - 0.02, n3z + 0.14, 0.0, n3y - 0.04 - jaw,       n3z + 0.32, 0.046);
+    if gfork_gfx::f_min(b_top, b_bot) < 0.012 { return 2; }
+    if ly < 0.29 { return 2; } // Orange webbed feet & ankles
+    let fk_x = lx - 0.34; let fk_y = ly - (0.58 + bob); let fk_z = lz - 0.12;
+    if gfork_gfx::f_abs(fk_x) < 0.14 && gfork_gfx::f_abs(fk_y) < 0.09 && fk_z > -0.46 && fk_z < 0.62 { return 5; }
+    if ax > 0.42 + flap * 0.10 { return 4; }
+    return 1;
+}
+
+// Iconic Big 4-Tine Gleaming Stainless-Steel Dinner Fork SDF (+Z = tines, ~1.18 m long!)
+pure inline fn eval_big_fork_local(lx: f32, ly: f32, lz: f32) -> f32 {
+    let d_pommel = gfork_gfx::sd_ellipsoid(lx, ly, lz + 0.56, 0.058, 0.022, 0.12);
+    let d_handle = gfork_gfx::sd_capsule(lx, ly, lz, 0.0, 0.0, -0.54, 0.0, -0.015, 0.12, 0.028);
+    let d_sh     = gfork_gfx::sd_round_box(lx, ly + 0.015, lz - 0.17, 0.115, 0.022, 0.075, 0.016);
+    let d_t1 = gfork_gfx::sd_capsule(lx, ly, lz, -0.092, -0.015, 0.20, -0.092, 0.032, 0.60, 0.016);
+    let d_t2 = gfork_gfx::sd_capsule(lx, ly, lz, -0.031, -0.018, 0.20, -0.031, 0.035, 0.63, 0.016);
+    let d_t3 = gfork_gfx::sd_capsule(lx, ly, lz,  0.031, -0.018, 0.20,  0.031, 0.035, 0.63, 0.016);
+    let d_t4 = gfork_gfx::sd_capsule(lx, ly, lz,  0.092, -0.015, 0.20,  0.092, 0.032, 0.60, 0.016);
+    let d_tines = gfork_gfx::f_min(gfork_gfx::f_min(d_t1, d_t2), gfork_gfx::f_min(d_t3, d_t4));
+    return gfork_gfx::f_min(gfork_gfx::f_smin(gfork_gfx::f_min(d_pommel, d_handle), d_sh, 0.03), d_tines);
+}
+
+// Single-scalar bounding sphere & AABB entry helpers (`< 0.0` on miss)
+pure inline fn hit_sphere_t0(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+                             cx: f32, cy: f32, cz: f32, r: f32) -> f32 {
+    let rx = ox - cx; let ry = oy - cy; let rz = oz - cz;
+    let b = rx * dx + ry * dy + rz * dz;
+    let c = rx * rx + ry * ry + rz * rz - r * r;
+    let disc = b * b - c;
+    if disc < 0.0 { return -1.0; }
+    let s = sqrt(disc);
+    if -b + s < 0.02 { return -1.0; }
+    return gfork_gfx::f_max(0.02, -b - s);
+}
+
+pure inline fn hit_aabb_t0(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+                           bmin_x: f32, bmin_y: f32, bmin_z: f32,
+                           bmax_x: f32, bmax_y: f32, bmax_z: f32) -> f32 {
+    let idx = if gfork_gfx::f_abs(dx) < 1.0e-6 { 1.0e6 } else { 1.0 / dx };
+    let idy = if gfork_gfx::f_abs(dy) < 1.0e-6 { 1.0e6 } else { 1.0 / dy };
+    let idz = if gfork_gfx::f_abs(dz) < 1.0e-6 { 1.0e6 } else { 1.0 / dz };
+    let tx0 = (bmin_x - ox) * idx; let tx1 = (bmax_x - ox) * idx;
+    let ty0 = (bmin_y - oy) * idy; let ty1 = (bmax_y - oy) * idy;
+    let tz0 = (bmin_z - oz) * idz; let tz1 = (bmax_z - oz) * idz;
+    let t0 = gfork_gfx::f_max(gfork_gfx::f_min(tx0, tx1), gfork_gfx::f_max(gfork_gfx::f_min(ty0, ty1), gfork_gfx::f_min(tz0, tz1)));
+    let t1 = gfork_gfx::f_min(gfork_gfx::f_max(tx0, tx1), gfork_gfx::f_min(gfork_gfx::f_max(ty0, ty1), gfork_gfx::f_max(tz0, tz1)));
+    if t1 < t0 || t1 < 0.02 { return -1.0; }
+    return gfork_gfx::f_max(0.02, t0);
+}
+
+// Fast scalar tree-canopy shadow contribution helper
+pure inline fn tree_shadow_hit(px: f32, py: f32, pz: f32,
+                               sx: f32, sy: f32, sz: f32,
+                               tx: f32, ty: f32, tz: f32, cr: f32) -> f32 {
+    let rx = tx - px; let ry = ty - py; let rz = tz - pz;
+    let proj = rx * sx + ry * sy + rz * sz;
+    if proj <= 0.2 { return 1.0; }
+    let cx = rx - sx * proj; let cy = ry - sy * proj; let cz = rz - sz * proj;
+    let d = sqrt(cx * cx + cy * cy + cz * cz);
+    return gfork_gfx::f_smoothstep(cr * 0.55, cr * 1.18, d) * 0.72 + 0.28;
+}
+
+// Single-scalar never-grey Makoto Shinkai / Ghibli cel-shader returning packed BGRA8 (`u32`)
+pure inline fn shade_anime_bgra(ar: f32, ag: f32, ab: f32,
+                                nx: f32, ny: f32, nz: f32,
+                                rdx: f32, rdy: f32, rdz: f32,
+                                sx: f32, sy: f32, sz: f32,
+                                shad: f32, rim_str: f32) -> u32 {
+    let ndotl = nx * sx + ny * sy + nz * sz;
+    let cel = gfork_gfx::cel_band3(ndotl * shad);
+    let lr = gfork_gfx::f_mix(0.32, 1.12, cel);
+    let lg = gfork_gfx::f_mix(0.47, 1.06, cel);
+    let lb = gfork_gfx::f_mix(0.84, 0.94, cel);
+    let sky_f = (ny * 0.5 + 0.5) * 0.14;
+    let ndotv = gfork_gfx::f_clamp01(-(nx * rdx + ny * rdy + nz * rdz));
+    let rim = gfork_gfx::f_pow3(1.0 - ndotv) * gfork_gfx::f_smoothstep(-0.15, 0.45, ndotl * 0.6 + 0.4) * rim_str;
+    return gfork_gfx::pack_bgra_f32(
+        ar * (lr + sky_f * 0.45) + rim * 1.05,
+        ag * (lg + sky_f * 0.78) + rim * 1.02,
+        ab * (lb + sky_f * 1.10) + rim * 0.88);
+}
+
+// ============================================================================
+// PASS 1 KERNEL: Full-Res Coastal Summer Anime Sanctuary + Geese + Big Forks
+// ============================================================================
+#gpu::kernel(16, 16, 1, 32768, true)
+fn k_render_forky_scene(w: u32, h: u32,
+                        sky_tex: const u32[:],
+                        scene_f: const f32[:],
+                        out_col: distinct u32[:],
+                        out_gbuf: distinct u32[:]) {
+    let px_i = gpu::gid_x();
+    let py_i = gpu::gid_y();
+    if px_i >= w || py_i >= h { return; }
+    let idx = py_i * w + px_i;
+    if idx >= out_col.len || idx >= out_gbuf.len || scene_f.len < 512 || sky_tex.len < SKY_W * SKY_H { return; }
+
+    let cam_x = scene_f[0];  let cam_y = scene_f[1];  let cam_z = scene_f[2];
+    let fwd_x = scene_f[3];  let fwd_y = scene_f[4];  let fwd_z = scene_f[5];
+    let rgt_x = scene_f[6];  let rgt_y = scene_f[7];  let rgt_z = scene_f[8];
+    let up_x  = scene_f[9];  let up_y  = scene_f[10]; let up_z  = scene_f[11];
+    let sim_t = scene_f[12];
+    let throw_a = scene_f[17];
+    let third_p = scene_f[21];
+
+    let wf: f32 = w;
+    let hf: f32 = h;
+    let aspect = wf / hf;
+    let fov_s: f32 = FOV_S;
+    let sx_u = ((px_i + 0.5) / wf) * 2.0 - 1.0;
+    let sy_u = 1.0 - ((py_i + 0.5) / hf) * 2.0;
+
+    let rx0 = fwd_x + rgt_x * (sx_u * aspect * fov_s) + up_x * (sy_u * fov_s);
+    let ry0 = fwd_y + rgt_y * (sx_u * aspect * fov_s) + up_y * (sy_u * fov_s);
+    let rz0 = fwd_z + rgt_z * (sx_u * aspect * fov_s) + up_z * (sy_u * fov_s);
+    let rl = sqrt(rx0 * rx0 + ry0 * ry0 + rz0 * rz0);
+    let rdx = rx0 / rl; let rdy = ry0 / rl; let rdz = rz0 / rl;
+
+    let sun_x: f32 = SUN_X; let sun_y: f32 = SUN_Y; let sun_z: f32 = SUN_Z;
+
+    let sfx0 = sky_fx(rdx, rdz); let sfy0 = sky_fy(rdy);
+    let sx0 = gfork_gfx::f_clamp(floor(sfx0), 0.0, SKY_W - 1) as! u32;
+    let sy0 = gfork_gfx::f_clamp(floor(sfy0), 0.0, SKY_H - 1) as! u32;
+    let si00 = sky_idx_clamp(sx0, sy0);     let si10 = sky_idx_clamp(sx0 + 1, sy0);
+    let si01 = sky_idx_clamp(sx0, sy0 + 1); let si11 = sky_idx_clamp(sx0 + 1, sy0 + 1);
+    let sky_p = sky_bilerp_bgra(
+        if si00 < sky_tex.len { sky_tex[si00] } else { 0xFF4090FF },
+        if si10 < sky_tex.len { sky_tex[si10] } else { 0xFF4090FF },
+        if si01 < sky_tex.len { sky_tex[si01] } else { 0xFF4090FF },
+        if si11 < sky_tex.len { sky_tex[si11] } else { 0xFF4090FF },
+        sfx0 - floor(sfx0), sfy0 - floor(sfy0));
+    var cr = gfork_gfx::px_r(sky_p);
+    var cg = gfork_gfx::px_g(sky_p);
+    var cb = gfork_gfx::px_b(sky_p);
+    var best_t: f32 = 155.0;
+    var best_nx: f32 = 0.0; var best_ny: f32 = 1.0; var best_nz: f32 = 0.0;
+    var best_oid: u32 = OID_NONE;
+    var hit_kind: i32 = 0; // 0=sky, 1=terrain, 2=pav/bridge, 3=trunk, 4=canopy, 5=goose, 6=fork, 7=pickup
+    var hit_mat: i32 = 0;
+    var hit_sub: i32 = 0;
+    var hit_ex: f32 = 0.0; var hit_ey: f32 = 0.0; var hit_ez: f32 = 0.0;
+
+    // A. Adaptive Heightfield Terrain March (48 steps + 4-step bisection)
+    if rdy < 0.28 {
+        var t_prev: f32 = 0.35;
+        var t_cur: f32 = 0.35;
+        var hit_ter = false;
+        for st in 0..48 {
+            let hx = cam_x + rdx * t_cur;
+            let hy = cam_y + rdy * t_cur;
+            let hz = cam_z + rdz * t_cur;
+            let th = world::terrain_h(hx, hz);
+            if hy <= th {
+                var lo = t_prev; var hi = t_cur;
+                for bi in 0..4 {
+                    let mid = (lo + hi) * 0.5;
+                    let mh = world::terrain_h(cam_x + rdx * mid, cam_z + rdz * mid);
+                    if (cam_y + rdy * mid) <= mh { hi = mid; } else { lo = mid; }
+                }
+                best_t = hi;
+                hit_ter = true;
+                break;
+            }
+            t_prev = t_cur;
+            let step = gfork_gfx::f_clamp((hy - th) * 0.42 + t_cur * 0.025, 0.24, 4.2);
+            t_cur += step;
+            if t_cur > 140.0 { break; }
+        }
+        if hit_ter {
+            let hx = cam_x + rdx * best_t;
+            let hz = cam_z + rdz * best_t;
+            let eps: f32 = 0.12;
+            var h0: f32 = 0.0; var h1: f32 = 0.0; var h2: f32 = 0.0; var h3: f32 = 0.0;
+            for k in 0..4 {
+                let ox: f32 = if k == 0 { -eps } else if k == 1 { eps } else { 0.0 };
+                let oz: f32 = if k == 2 { -eps } else if k == 3 { eps } else { 0.0 };
+                let hv = world::terrain_h(hx + ox, hz + oz);
+                if k == 0 { h0 = hv; } else if k == 1 { h1 = hv; } else if k == 2 { h2 = hv; } else { h3 = hv; }
+            }
+            let tnx = h0 - h1; let tny = 2.0 * eps; let tnz = h2 - h3;
+            let nl = sqrt(tnx * tnx + tny * tny + tnz * tnz);
+            best_nx = tnx / nl; best_ny = tny / nl; best_nz = tnz / nl;
+            hit_kind = 1;
+            best_oid = if best_ny < 0.78 { OID_CLIFF } else { OID_NONE };
+        }
+    }
+
+    // B1. Terracotta Summer Coastal Pavilion
+    let p_t0 = hit_aabb_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz,
+        world::PAV_CX - world::PAV_HX, world::PAV_FLOOR_Y - 0.55, world::PAV_CZ - world::PAV_HZ,
+        world::PAV_CX + world::PAV_HX, world::PAV_FLOOR_Y, world::PAV_CZ + world::PAV_HZ);
+    if p_t0 > 0.0 && p_t0 < best_t {
+        let hx = cam_x + rdx * p_t0 - world::PAV_CX;
+        let hy = cam_y + rdy * p_t0 - (world::PAV_FLOOR_Y - 0.275);
+        let hz = cam_z + rdz * p_t0 - world::PAV_CZ;
+        best_t = p_t0;
+        if gfork_gfx::f_abs(hy) / 0.275 > gfork_gfx::f_max(gfork_gfx::f_abs(hx) / world::PAV_HX, gfork_gfx::f_abs(hz) / world::PAV_HZ) {
+            best_nx = 0.0; best_ny = if hy > 0.0 { 1.0 } else { -1.0 }; best_nz = 0.0;
+        } else if gfork_gfx::f_abs(hx) / world::PAV_HX > gfork_gfx::f_abs(hz) / world::PAV_HZ {
+            best_nx = if hx > 0.0 { 1.0 } else { -1.0 }; best_ny = 0.0; best_nz = 0.0;
+        } else {
+            best_nx = 0.0; best_ny = 0.0; best_nz = if hz > 0.0 { 1.0 } else { -1.0 };
+        }
+        hit_kind = 2; hit_mat = 1; best_oid = OID_PAV;
+    }
+    for pi in 0..4 {
+        let px_c = world::PAV_CX + (if (pi & 1) == 0 { -(world::PAV_HX - 0.35) } else { world::PAV_HX - 0.35 });
+        let pz_c = world::PAV_CZ + (if pi < 2 { -(world::PAV_HZ - 0.35) } else { world::PAV_HZ - 0.35 });
+        let ct0 = hit_aabb_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz,
+            px_c - 0.20, world::PAV_FLOOR_Y, pz_c - 0.20,
+            px_c + 0.20, world::PAV_ROOF_Y, pz_c + 0.20);
+        if ct0 > 0.0 && ct0 < best_t {
+            let hx = cam_x + rdx * ct0 - px_c;
+            let hz = cam_z + rdz * ct0 - pz_c;
+            best_t = ct0;
+            if gfork_gfx::f_abs(hx) > gfork_gfx::f_abs(hz) {
+                best_nx = if hx > 0.0 { 1.0 } else { -1.0 }; best_ny = 0.0; best_nz = 0.0;
+            } else {
+                best_nx = 0.0; best_ny = 0.0; best_nz = if hz > 0.0 { 1.0 } else { -1.0 };
+            }
+            hit_kind = 2; hit_mat = 2; best_oid = OID_WOOD;
+        }
+    }
+    // Sloped Japanese coastal hipped terracotta roof (4 stepped graceful eaves!)
+    for rt in 0..4 {
+        let frac: f32 = rt * 0.25;
+        let ex: f32 = (world::PAV_HX + 0.85) * (1.0 - frac * 0.72);
+        let ez: f32 = (world::PAV_HZ + 0.85) * (1.0 - frac * 0.72);
+        let y0: f32 = world::PAV_ROOF_Y + rt * 0.34;
+        let y1: f32 = y0 + 0.36;
+        let rf0 = hit_aabb_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz,
+            world::PAV_CX - ex, y0, world::PAV_CZ - ez,
+            world::PAV_CX + ex, y1, world::PAV_CZ + ez);
+        if rf0 > 0.0 && rf0 < best_t {
+            let hx = cam_x + rdx * rf0 - world::PAV_CX;
+            let hy = cam_y + rdy * rf0 - (y0 + y1) * 0.5;
+            let hz = cam_z + rdz * rf0 - world::PAV_CZ;
+            best_t = rf0;
+            if gfork_gfx::f_abs(hy) / 0.18 > gfork_gfx::f_max(gfork_gfx::f_abs(hx) / ex, gfork_gfx::f_abs(hz) / ez) {
+                best_nx = 0.0; best_ny = if hy > 0.0 { 1.0 } else { -1.0 }; best_nz = 0.0;
+            } else if gfork_gfx::f_abs(hx) / ex > gfork_gfx::f_abs(hz) / ez {
+                best_nx = if hx > 0.0 { 0.88 } else { -0.88 }; best_ny = 0.47; best_nz = 0.0;
+            } else {
+                best_nx = 0.0; best_ny = 0.47; best_nz = if hz > 0.0 { 0.88 } else { -0.88 };
+            }
+            hit_kind = 2; hit_mat = 3; best_oid = OID_PAV;
+        }
+    }
+
+    // B2. Wooden Arch Lagoon Footbridge (solid 30-step march w/ timber pilings into the turquoise lagoon!)
+    let ba0 = hit_aabb_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz,
+        world::BRG_X0 - 0.5, -1.5, world::BRG_CZ - world::BRG_HZ - 0.25,
+        world::BRG_X1 + 0.5,  3.6, world::BRG_CZ + world::BRG_HZ + 0.25);
+    if ba0 > 0.0 && ba0 < best_t {
+        var tb = ba0;
+        for bs in 0..30 {
+            if tb >= best_t || tb > ba0 + 18.0 { break; }
+            let bx = cam_x + rdx * tb;
+            let by = cam_y + rdy * tb;
+            let bz = cam_z + rdz * tb;
+            let deck_y = world::bridge_deck_y(bx);
+            let rz_abs = gfork_gfx::f_abs(bz - world::BRG_CZ);
+            let d_deck = gfork_gfx::sd_round_box(bx - 17.0, by - (deck_y - 0.14), bz - world::BRG_CZ,
+                                                 5.9, 0.15, world::BRG_HZ, 0.04);
+            let d_rail = gfork_gfx::sd_round_box(bx - 17.0, by - (deck_y + 0.72),
+                                                 rz_abs - (world::BRG_HZ - 0.09),
+                                                 5.9, 0.08, 0.07, 0.02);
+            // Repeating vertical timber posts & lagoon pilings every 2.4 m!
+            let post_x = gfork_gfx::f_fract((bx - world::BRG_X0) / 2.4) * 2.4 - 1.2;
+            let in_span = bx >= world::BRG_X0 - 0.1 && bx <= world::BRG_X1 + 0.1;
+            let d_post = if in_span {
+                gfork_gfx::sd_round_box(post_x, by - (deck_y - 0.35), rz_abs - (world::BRG_HZ - 0.11),
+                                        0.10, 1.18, 0.10, 0.02)
+            } else { 9.0 };
+            let d_b = gfork_gfx::f_min(gfork_gfx::f_min(d_deck, d_rail), d_post);
+            if d_b < 0.028 {
+                best_t = tb;
+                best_nx = 0.0; best_ny = if d_deck <= d_rail && d_deck <= d_post { 1.0 } else { 0.35 };
+                best_nz = if d_deck <= d_rail && d_deck <= d_post { 0.0 } else if bz > world::BRG_CZ { 0.94 } else { -0.94 };
+                hit_kind = 2; hit_mat = 2; best_oid = OID_WOOD;
+                break;
+            }
+            tb += gfork_gfx::f_max(0.045, d_b * 0.78);
+        }
+    }
+
+    // C. 5 Lush Studio Ghibli "Spherical-Normal Puff" Trees + Hidden 4-Tine Branch Clue
+    for ti in 0..5 {
+        let tb: u32 = (32 + ti * 6) as! u32;
+        let tx = scene_f[tb];
+        let tgy = scene_f[tb + 1];
+        let tz = scene_f[tb + 2];
+        let th = gfork_gfx::f_max(0.25, scene_f[tb + 3]);
+        let cr_t = scene_f[tb + 4];
+        let is_clue = scene_f[tb + 5] > 1.0;
+        let can_y = tgy + th + 0.55;
+
+        let st0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, tx, tgy + th * 0.68, tz, cr_t + 2.6);
+        if st0 < 0.0 || st0 >= best_t { continue; }
+        let st_max = st0 + (cr_t + 2.6) * 2.05;
+        var tt = st0;
+        for ms in 0..20 {
+            if tt >= st_max || tt >= best_t { break; }
+            let px = cam_x + rdx * tt;
+            let py = cam_y + rdy * tt;
+            let pz = cam_z + rdz * tt;
+            var d_tr = gfork_gfx::sd_capsule(px, py, pz, tx, tgy - 0.3, tz, tx, tgy + th + 0.1, tz,
+                                             0.38 - 0.12 * gfork_gfx::f_clamp01((py - tgy) / th));
+            if is_clue {
+                let by0 = tgy + th - 1.15;
+                let d_bar = gfork_gfx::sd_capsule(px, py, pz, tx - 1.55, by0, tz, tx + 1.55, by0, tz, 0.13);
+                let d_b1  = gfork_gfx::sd_capsule(px, py, pz, tx - 1.55, by0, tz, tx - 1.65, by0 + 1.55, tz, 0.11);
+                let d_b2  = gfork_gfx::sd_capsule(px, py, pz, tx - 0.52, by0, tz, tx - 0.52, by0 + 1.65, tz, 0.11);
+                let d_b3  = gfork_gfx::sd_capsule(px, py, pz, tx + 0.52, by0, tz, tx + 0.52, by0 + 1.65, tz, 0.11);
+                let d_b4  = gfork_gfx::sd_capsule(px, py, pz, tx + 1.55, by0, tz, tx + 1.65, by0 + 1.55, tz, 0.11);
+                let d_fb  = gfork_gfx::f_min(d_bar, gfork_gfx::f_min(gfork_gfx::f_min(d_b1, d_b2), gfork_gfx::f_min(d_b3, d_b4)));
+                d_tr = gfork_gfx::f_smin(d_tr, d_fb, 0.15);
+            }
+            let wind = sin(sim_t * 1.9 + tx * 0.4 + py * 0.5) * 0.12;
+            let qx = px - (tx + wind); let qy = py - can_y; let qz = pz - tz;
+            let d_c0 = gfork_gfx::sd_sphere(qx, qy - 0.45, qz, cr_t * 0.72);
+            let d_c1 = gfork_gfx::sd_sphere(qx - cr_t * 0.56, qy + 0.15, qz - cr_t * 0.24, cr_t * 0.54);
+            let d_c2 = gfork_gfx::sd_sphere(qx + cr_t * 0.58, qy + 0.10, qz + cr_t * 0.26, cr_t * 0.56);
+            let d_c3 = gfork_gfx::sd_sphere(qx - cr_t * 0.22, qy + 0.22, qz + cr_t * 0.54, cr_t * 0.52);
+            let d_c4 = gfork_gfx::sd_sphere(qx + cr_t * 0.24, qy - 0.12, qz - cr_t * 0.52, cr_t * 0.52);
+            let d_c5 = gfork_gfx::sd_sphere(qx + cr_t * 0.12, qy - cr_t * 0.48, qz + cr_t * 0.08, cr_t * 0.48);
+            var d_can = gfork_gfx::f_smin(gfork_gfx::f_smin(d_c0, d_c5, 0.35),
+                        gfork_gfx::f_smin(gfork_gfx::f_smin(d_c1, d_c2, 0.32),
+                                          gfork_gfx::f_smin(d_c3, d_c4, 0.32), 0.32), 0.35);
+            // Painterly scalloped Ghibli leaf-clump displacement
+            d_can -= (gfork_gfx::vnoise3(qx * 1.75, qy * 1.75, qz * 1.75) - 0.48) * 0.46;
+
+            let d_all = gfork_gfx::f_min(d_tr, d_can);
+            if d_all < 0.03 {
+                best_t = tt;
+                best_oid = OID_TREE;
+                if d_tr < d_can {
+                    hit_kind = 3;
+                    let nl = gfork_gfx::f_max(0.001, sqrt((px - tx) * (px - tx) + (pz - tz) * (pz - tz)));
+                    best_nx = (px - tx) / nl; best_ny = 0.12; best_nz = (pz - tz) / nl;
+                } else {
+                    hit_kind = 4; hit_sub = ti as! i32;
+                    let nl = gfork_gfx::f_max(0.001, sqrt(qx * qx + (qy + 0.45) * (qy + 0.45) + qz * qz));
+                    best_nx = qx / nl; best_ny = (qy + 0.45) / nl; best_nz = qz / nl;
+                }
+                break;
+            }
+            tt += gfork_gfx::f_max(0.07, d_all * 0.78);
+        }
+    }
+
+    // D. Sculpted Articulated 3D Geese (6 AI White/Gray Geese + 3rd-Person Player White Goose!)
+    for gi in 0..7 {
+        if gi == 6 && third_p <= 0.5 { break; }
+        var gx: f32 = 0.0; var gy: f32 = 0.0; var gz: f32 = 0.0;
+        var gyaw: f32 = 0.0; var ggait: f32 = 0.0; var gflap: f32 = 0.0;
+        var ghonk: f32 = 0.0; var gflash: f32 = 0.0; var gplum: i32 = 0;
+        if gi == 6 {
+            gx = scene_f[25]; gy = scene_f[26]; gz = scene_f[27];
+            gyaw = scene_f[28]; ggait = scene_f[29]; gflap = scene_f[30];
+            ghonk = scene_f[18]; gflash = scene_f[20]; gplum = 0;
+        } else {
+            let gb: u32 = (122 + gi * 12) as! u32;
+            if scene_f[gb] < 0.5 { continue; }
+            gplum = scene_f[gb + 1] as! i32;
+            gx = scene_f[gb + 2]; gy = scene_f[gb + 3]; gz = scene_f[gb + 4];
+            gyaw = scene_f[gb + 5]; ggait = scene_f[gb + 6]; gflap = scene_f[gb + 7];
+            ghonk = scene_f[gb + 8]; gflash = scene_f[gb + 9];
+        }
+
+        let sg0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, gx, gy + 0.72, gz, 1.32);
+        if sg0 < 0.0 || sg0 >= best_t { continue; }
+        let sg_max = sg0 + 2.7;
+        let cy = cos(gyaw); let sy = sin(gyaw);
+        var tg = sg0;
+        for ms in 0..22 {
+            if tg >= sg_max || tg >= best_t { break; }
+            let wx = cam_x + rdx * tg - gx;
+            let wy = cam_y + rdy * tg - gy;
+            let wz = cam_z + rdz * tg - gz;
+            let lx =  wx * cy + wz * sy;
+            let lz =  wx * sy - wz * cy;
+            let dg = eval_goose_dist(lx, wy, lz, ggait, gflap, ghonk);
+            if dg < 0.015 {
+                let e: f32 = 0.012;
+                var lnx: f32 = 0.0; var lny: f32 = 0.0; var lnz: f32 = 0.0;
+                for k in 0..3 {
+                    let ox: f32 = if k == 0 { e } else { 0.0 };
+                    let oy: f32 = if k == 1 { e } else { 0.0 };
+                    let oz: f32 = if k == 2 { e } else { 0.0 };
+                    let dv = eval_goose_dist(lx + ox, wy + oy, lz + oz, ggait, gflap, ghonk) - dg;
+                    if k == 0 { lnx = dv; } else if k == 1 { lny = dv; } else { lnz = dv; }
+                }
+                let wnx =  lnx * cy + lnz * sy;
+                let wnz =  lnx * sy - lnz * cy;
+                let nl = gfork_gfx::f_max(1.0e-5, sqrt(wnx * wnx + lny * lny + wnz * wnz));
+                best_t = tg;
+                best_nx = wnx / nl; best_ny = lny / nl; best_nz = wnz / nl;
+                hit_kind = 5;
+                hit_mat = eval_goose_mat(lx, wy, lz, ggait, gflap, ghonk);
+                hit_sub = gplum;
+                hit_ex = gflash; hit_ey = wy; hit_ez = lx;
+                best_oid = OID_GOOSE_0 + (gi as! u32);
+                break;
+            }
+            tg += gfork_gfx::f_max(0.02, dg * 0.85);
+        }
+    }
+
+    // E1+E2. Unified Big Gleaming 4-Tine Silver Forks (12 Flying + 15 Stuck Quivering = 27 unified slots!)
+    // Packed identically at `scene_f[194 + fi * 8]`: `[active, x, y, z, dx, dy, dz, twang]`
+    for fi in 0..27 {
+        let fb: u32 = (194 + fi * 8) as! u32;
+        if scene_f[fb] < 0.5 { continue; }
+        let fx = scene_f[fb + 1]; let fy = scene_f[fb + 2]; let fz = scene_f[fb + 3];
+        var fdx = scene_f[fb + 4]; var fdy = scene_f[fb + 5]; var fdz = scene_f[fb + 6];
+        let twang = scene_f[fb + 7];
+        if twang > 0.01 {
+            let wob = sin(sim_t * 46.0 + fi * 2.1) * twang * 0.14;
+            fdx += wob; fdz -= wob * 0.7;
+            let fl = gfork_gfx::f_max(1.0e-4, sqrt(fdx * fdx + fdy * fdy + fdz * fdz));
+            fdx /= fl; fdy /= fl; fdz /= fl;
+        }
+        let sf0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, fx, fy, fz, 0.88);
+        if sf0 < 0.0 || sf0 >= best_t { continue; }
+        let sf_max = sf0 + 1.8;
+        let hl = sqrt(fdx * fdx + fdz * fdz);
+        var rx_f: f32 = 1.0; var rz_f: f32 = 0.0;
+        var ux_f: f32 = 0.0; var uy_f: f32 = 0.0; var uz_f: f32 = if fdy < 0.0 { 1.0 } else { -1.0 };
+        if hl > 1.0e-4 {
+            rx_f = -fdz / hl; rz_f = fdx / hl;
+            ux_f = -fdy * rz_f; uy_f = hl; uz_f = fdy * rx_f;
+        }
+        var tf = sf0;
+        for ms in 0..18 {
+            if tf >= sf_max || tf >= best_t { break; }
+            let wx = cam_x + rdx * tf - fx;
+            let wy = cam_y + rdy * tf - fy;
+            let wz = cam_z + rdz * tf - fz;
+            let lx = wx * rx_f + wz * rz_f;
+            let ly = wx * ux_f + wy * uy_f + wz * uz_f;
+            let lz = wx * fdx  + wy * fdy  + wz * fdz;
+            let df = eval_big_fork_local(lx, ly, lz);
+            if df < 0.012 {
+                let e: f32 = 0.008;
+                var gx_n: f32 = 0.0; var gy_n: f32 = 0.0; var gz_n: f32 = 0.0;
+                for k in 0..3 {
+                    let ox: f32 = if k == 0 { e } else { 0.0 };
+                    let oy: f32 = if k == 1 { e } else { 0.0 };
+                    let oz: f32 = if k == 2 { e } else { 0.0 };
+                    let dv = eval_big_fork_local(lx + ox, ly + oy, lz + oz) - df;
+                    if k == 0 { gx_n = dv; } else if k == 1 { gy_n = dv; } else { gz_n = dv; }
+                }
+                let wnx = gx_n * rx_f + gy_n * ux_f + gz_n * fdx;
+                let wny = gy_n * uy_f + gz_n * fdy;
+                let wnz = gx_n * rz_f + gy_n * uz_f + gz_n * fdz;
+                let nl = gfork_gfx::f_max(1.0e-5, sqrt(wnx * wnx + wny * wny + wnz * wnz));
+                best_t = tf; best_nx = wnx / nl; best_ny = wny / nl; best_nz = wnz / nl;
+                hit_kind = 6; best_oid = OID_FORK;
+                break;
+            }
+            tf += gfork_gfx::f_max(0.018, df * 0.85);
+        }
+    }
+
+    // E3. Floating Summer Pickups
+    for pi in 0..6 {
+        let pb: u32 = (92 + pi * 5) as! u32;
+        if scene_f[pb + 4] < 0.5 { continue; }
+        let px_p = scene_f[pb];
+        let py_p = scene_f[pb + 1] + sin(sim_t * 3.1 + pi) * 0.14;
+        let pz_p = scene_f[pb + 2];
+        let sp0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, px_p, py_p, pz_p, 0.34);
+        if sp0 > 0.0 && sp0 < best_t {
+            let hx = cam_x + rdx * sp0 - px_p;
+            let hy = cam_y + rdy * sp0 - py_p;
+            let hz = cam_z + rdz * sp0 - pz_p;
+            let nl = gfork_gfx::f_max(1.0e-4, sqrt(hx * hx + hy * hy + hz * hz));
+            best_t = sp0; best_nx = hx / nl; best_ny = hy / nl; best_nz = hz / nl;
+            hit_kind = 7; hit_mat = scene_f[pb + 3] as! i32; best_oid = OID_PICKUP;
+        }
+    }
+
+    // F. Shade Primary Solid Hit
+    if hit_kind > 0 {
+        let hx = cam_x + rdx * best_t;
+        let hy = cam_y + rdy * best_t;
+        let hz = cam_z + rdz * best_t;
+        let px_foot = best_t * (fov_s * 2.0 / hf);
+        var shad: f32 = 1.0;
+        for ti in 0..5 {
+            let tb: u32 = (32 + ti * 6) as! u32;
+            shad = gfork_gfx::f_min(shad, tree_shadow_hit(hx, hy + 0.08, hz, sun_x, sun_y, sun_z,
+                scene_f[tb], scene_f[tb + 1] + scene_f[tb + 3] + 0.55, scene_f[tb + 2], scene_f[tb + 4] * 0.92));
+        }
+        if hy + 0.08 < world::PAV_ROOF_Y - 0.1 {
+            let t_roof = (world::PAV_ROOF_Y - (hy + 0.08)) / sun_y;
+            if t_roof > 0.1 && t_roof < 18.0 {
+                let dp = gfork_gfx::f_max(gfork_gfx::f_abs(hx + sun_x * t_roof - world::PAV_CX) - (world::PAV_HX + 0.55),
+                                          gfork_gfx::f_abs(hz + sun_z * t_roof - world::PAV_CZ) - (world::PAV_HZ + 0.55));
+                shad = gfork_gfx::f_min(shad, gfork_gfx::f_smoothstep(-0.35, 0.35, dp) * 0.72 + 0.28);
+            }
+        }
+        if world::terrain_h(hx + sun_x * 2.4, hz + sun_z * 2.4) > hy + 0.08 + sun_y * 2.4 + 0.25 { shad *= 0.45; }
+
+        if hit_kind == 1 {
+            let lane_dx = hx - world::lane_center_x(hz);
+            let on_lane = gfork_gfx::f_abs(lane_dx) < 2.25 && gfork_gfx::f_abs(hz) < 13.5 && hy > 1.75;
+            var pud_w: f32 = 0.0;
+            var pud_clue = false;
+            var pud_cx: f32 = 0.0; var pud_cz: f32 = 0.0;
+            for pi in 0..5 {
+                let pb: u32 = (62 + pi * 6) as! u32;
+                let pdx = (hx - scene_f[pb]) / gfork_gfx::f_max(0.1, scene_f[pb + 3]);
+                let pdz = (hz - scene_f[pb + 2]) / gfork_gfx::f_max(0.1, scene_f[pb + 4]);
+                let edge_n = (gfork_gfx::vnoise2(hx * 0.85, hz * 0.85) - 0.5) * 0.34
+                           + (gfork_gfx::vnoise2(hx * 2.1, hz * 2.1) - 0.5) * 0.14;
+                let d_p = pdx * pdx + pdz * pdz + edge_n;
+                if d_p < 1.05 && gfork_gfx::f_abs(hy - scene_f[pb + 1]) < 0.24 {
+                    pud_w = 1.0 - gfork_gfx::f_smoothstep(0.68, 1.02, d_p);
+                    pud_clue = scene_f[pb + 5] > 0.5;
+                    pud_cx = scene_f[pb]; pud_cz = scene_f[pb + 2];
+                    break;
+                }
+            }
+
+            let on_rail = on_lane && gfork_gfx::f_abs(gfork_gfx::f_abs(lane_dx) - 0.82) < 0.075;
+            if pud_w > 0.02 && !on_rail {
+                // MAKOTO SHINKAI MIRROR RAIN PUDDLE (feathered wet roadbed edge + sky reflection + ripples!)
+                var rnx: f32 = 0.0; var rnz: f32 = 0.0;
+                var rip_foam: f32 = 0.0;
+                for ri in 0..12 {
+                    let rb: u32 = (458 + ri * 4) as! u32;
+                    let rage = scene_f[rb + 2];
+                    if rage < 0.0 { continue; }
+                    let dxr = hx - scene_f[rb];
+                    let dzr = hz - scene_f[rb + 1];
+                    let dr = sqrt(dxr * dxr + dzr * dzr);
+                    let r_front = rage * 1.45 * scene_f[rb + 3];
+                    let ring_d = gfork_gfx::f_abs(dr - r_front);
+                    if ring_d < 0.42 && dr > 0.02 {
+                        let fade = (1.0 - rage / 2.2) * (1.0 - gfork_gfx::f_smoothstep(0.0, 0.42, ring_d));
+                        let wv = sin((dr - r_front) * 28.0) * fade;
+                        rnx += (dxr / dr) * wv * 0.14;
+                        rnz += (dzr / dr) * wv * 0.14;
+                        rip_foam += gfork_gfx::f_smoothstep(0.55, 0.92, sin((dr - r_front) * 28.0)) * fade * 0.65;
+                    }
+                }
+                let rfl_x = rdx + rnx;
+                let rfl_y = gfork_gfx::f_abs(rdy) + 0.04;
+                let rfl_z = rdz + rnz;
+                let rfl_l = sqrt(rfl_x * rfl_x + rfl_y * rfl_y + rfl_z * rfl_z);
+                let pfx = sky_fx(rfl_x / rfl_l, rfl_z / rfl_l); let pfy = sky_fy(rfl_y / rfl_l);
+                let px0 = gfork_gfx::f_clamp(floor(pfx), 0.0, SKY_W - 1) as! u32;
+                let py0 = gfork_gfx::f_clamp(floor(pfy), 0.0, SKY_H - 1) as! u32;
+                let pi00 = sky_idx_clamp(px0, py0);     let pi10 = sky_idx_clamp(px0 + 1, py0);
+                let pi01 = sky_idx_clamp(px0, py0 + 1); let pi11 = sky_idx_clamp(px0 + 1, py0 + 1);
+                let rp = sky_bilerp_bgra(
+                    if pi00 < sky_tex.len { sky_tex[pi00] } else { 0xFF4090FF },
+                    if pi10 < sky_tex.len { sky_tex[pi10] } else { 0xFF4090FF },
+                    if pi01 < sky_tex.len { sky_tex[pi01] } else { 0xFF4090FF },
+                    if pi11 < sky_tex.len { sky_tex[pi11] } else { 0xFF4090FF },
+                    pfx - floor(pfx), pfy - floor(pfy));
+                var rr = gfork_gfx::px_r(rp);
+                var rg = gfork_gfx::px_g(rp);
+                var rb = gfork_gfx::px_b(rp);
+                if pud_clue {
+                    let ux = (hx - pud_cx) * 0.85;
+                    let uz = (hz - pud_cz) * 0.85;
+                    let d_st = gfork_gfx::sd_seg2d(ux, uz, 0.0, -0.75, 0.0, 0.0);
+                    let d_br = gfork_gfx::sd_seg2d(ux, uz, -0.52, 0.0, 0.52, 0.0);
+                    let d_t1 = gfork_gfx::sd_seg2d(ux, uz, -0.52, 0.0, -0.52, 0.68);
+                    let d_t2 = gfork_gfx::sd_seg2d(ux, uz, -0.17, 0.0, -0.17, 0.72);
+                    let d_t3 = gfork_gfx::sd_seg2d(ux, uz,  0.17, 0.0,  0.17, 0.72);
+                    let d_t4 = gfork_gfx::sd_seg2d(ux, uz,  0.52, 0.0,  0.52, 0.68);
+                    let d_rune = gfork_gfx::f_min(gfork_gfx::f_min(d_st, d_br),
+                                                  gfork_gfx::f_min(gfork_gfx::f_min(d_t1, d_t2), gfork_gfx::f_min(d_t3, d_t4)));
+                    let rune_g = (1.0 - gfork_gfx::f_smoothstep(0.03, 0.11, d_rune)) * 0.36;
+                    rr += rune_g * 0.55; rg += rune_g * 0.92; rb += rune_g * 1.15;
+                }
+                let f1 = 1.0 - gfork_gfx::f_clamp01(-rdy);
+                let fres = 0.64 + 0.34 * f1 * f1 * sqrt(f1);
+                let pr_c = gfork_gfx::f_mix(0.14, rr * 1.08, fres) + rip_foam * 0.72;
+                let pg_c = gfork_gfx::f_mix(0.22, rg * 1.08, fres) + rip_foam * 0.85;
+                let pb_c = gfork_gfx::f_mix(0.36, rb * 1.10, fres) + rip_foam * 0.96;
+                // Damp dark wet-stone border transitioning cleanly into mirror water!
+                let wet_r: f32 = if on_lane { 0.24 } else { 0.12 };
+                let wet_g: f32 = if on_lane { 0.25 } else { 0.30 };
+                let wet_b: f32 = if on_lane { 0.30 } else { 0.24 };
+                cr = gfork_gfx::f_mix(wet_r, pr_c, pud_w);
+                cg = gfork_gfx::f_mix(wet_g, pg_c, pud_w);
+                cb = gfork_gfx::f_mix(wet_b, pb_c, pud_w);
+            } else if on_lane {
+                let rail_d = gfork_gfx::f_abs(gfork_gfx::f_abs(lane_dx) - 0.82);
+                let slp_p = gfork_gfx::f_fract(hz * 1.25);
+                var ar: f32 = 0.58; var ag: f32 = 0.54; var ab: f32 = 0.44;
+                if rail_d < 0.075 {
+                    let sp = gfork_gfx::f_pow8(gfork_gfx::f_clamp01((sun_y - rdy) * 0.5)) * 0.65;
+                    ar = 0.72 + sp; ag = 0.78 + sp; ab = 0.86 + sp;
+                } else if gfork_gfx::f_abs(lane_dx) < 1.28 && slp_p < 0.36 {
+                    let grain = gfork_gfx::fbm2_px(hx * 6.0, hz * 2.0, px_foot, 3.0);
+                    ar = 0.48 + grain * 0.14; ag = 0.34 + grain * 0.10; ab = 0.22 + grain * 0.06;
+                } else {
+                    let g_n = gfork_gfx::fbm2_px(hx * 2.4, hz * 2.4, px_foot, 2.4);
+                    let clover = gfork_gfx::f_smoothstep(1.15, 2.15, gfork_gfx::f_abs(lane_dx)) * g_n;
+                    ar = gfork_gfx::f_mix(0.56 + g_n * 0.14, 0.24, clover);
+                    ag = gfork_gfx::f_mix(0.52 + g_n * 0.12, 0.66, clover);
+                    ab = gfork_gfx::f_mix(0.43 + g_n * 0.08, 0.20, clover);
+                }
+                let sp = shade_anime_bgra(ar, ag, ab, best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, shad, 0.14);
+                cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
+            } else if hy < 0.42 {
+                let sn = gfork_gfx::fbm2_px(hx * 1.2, hz * 1.2, px_foot, 1.2);
+                let rock_m = gfork_gfx::f_smoothstep(0.60, 0.76, sn);
+                let sp = shade_anime_bgra(gfork_gfx::f_mix(0.94, 0.48, rock_m),
+                                          gfork_gfx::f_mix(0.84, 0.54, rock_m),
+                                          gfork_gfx::f_mix(0.62, 0.46, rock_m),
+                                          best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, shad, 0.10);
+                cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
+            } else if best_ny < 0.76 {
+                let st_n = gfork_gfx::fbm2_px(hx * 0.8 + hz * 0.8, hy * 1.8, px_foot, 1.4);
+                let sp = shade_anime_bgra(0.42 + st_n * 0.16, 0.44 + st_n * 0.14, 0.46 + st_n * 0.12,
+                                          best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, shad, 0.18);
+                cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
+            } else {
+                // LUSH STUDIO GHIBLI SUMMER MEADOW + DIRECTIONAL GRASS STROKES + CLUSTERED WILDFLOWERS!
+                let wind_w = sin(hx * 0.24 + hz * 0.18 - sim_t * 2.4) * 0.5 + 0.5;
+                let gn = gfork_gfx::fbm2_px(hx * 0.36, hz * 0.36, px_foot, 0.36);
+                let blade = gfork_gfx::fbm2_px(hx * 1.9 + wind_w * 0.35, hz * 4.2, px_foot, 2.2);
+                let patch = gfork_gfx::f_clamp01(gn * 0.52 + wind_w * 0.28 + blade * 0.20);
+                // Rich Japanese coastal summer greens (from screenshots 1, 2, 3 — lush, NEVER neon!)
+                var ar = gfork_gfx::f_mix(0.10, 0.34, patch);
+                var ag = gfork_gfx::f_mix(0.42, 0.68, patch);
+                var ab = gfork_gfx::f_mix(0.14, 0.18, patch);
+
+                // Delicate clustered wildflowers (daisies, buttercups, poppies, bluebells — Nyquist-safe!)
+                let fl_fade = 1.0 - gfork_gfx::f_smoothstep(0.032, 0.10, px_foot);
+                if fl_fade > 0.02 {
+                    let fx_c = floor(hx * 3.1);
+                    let fz_c = floor(hz * 3.1);
+                    let fh = gfork_gfx::hash21(fx_c, fz_c);
+                    // Group wildflowers into organic meadow patches instead of uniform confetti!
+                    if fh > 0.66 && gn > 0.44 {
+                        let ox = gfork_gfx::hash21(fx_c + 11.3, fz_c + 5.7) * 0.56 + 0.22;
+                        let oz = gfork_gfx::hash21(fx_c + 27.1, fz_c + 19.4) * 0.56 + 0.22;
+                        let dx_f = (hx * 3.1 - fx_c) - ox;
+                        let dz_f = (hz * 3.1 - fz_c) - oz;
+                        let pet = (1.0 - gfork_gfx::f_smoothstep(0.055, 0.125, sqrt(dx_f * dx_f + dz_f * dz_f))) * fl_fade;
+                        if pet > 0.01 {
+                            let fk = gfork_gfx::hash21(fx_c + 71.0, fz_c + 43.0);
+                            var fr: f32 = 1.00; var fg: f32 = 0.98; var fb: f32 = 0.88; // Cream daisy
+                            if fk > 0.72 { fr = 1.00; fg = 0.85; fb = 0.20; }          // Sun buttercup
+                            else if fk > 0.50 { fr = 0.96; fg = 0.36; fb = 0.30; }     // Summer poppy
+                            else if fk > 0.30 { fr = 0.42; fg = 0.72; fb = 1.00; }     // Coastal bluebell
+                            ar = gfork_gfx::f_mix(ar, fr, pet);
+                            ag = gfork_gfx::f_mix(ag, fg, pet);
+                            ab = gfork_gfx::f_mix(ab, fb, pet);
+                        }
+                    }
+                }
+                let sp = shade_anime_bgra(ar, ag, ab, best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, shad, 0.14);
+                cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
+            }
+        } else if hit_kind == 2 {
+            var ar: f32 = 0.88; var ag: f32 = 0.84; var ab: f32 = 0.76;
+            if hit_mat == 2 {
+                let g = gfork_gfx::fbm2_px(hx * 3.0 + hz * 3.0, hy * 3.0, px_foot, 2.2);
+                ar = 0.56 + g * 0.12; ag = 0.36 + g * 0.08; ab = 0.22 + g * 0.05;
+            } else if hit_mat == 3 {
+                let rib = sin((hx + hz) * 9.0) * 0.05;
+                ar = 0.86 + rib; ag = 0.36 + rib * 0.5; ab = 0.28 + rib * 0.4;
+            }
+            let sp = shade_anime_bgra(ar, ag, ab, best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, shad, 0.22);
+            cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
+        } else if hit_kind == 3 {
+            let bn = gfork_gfx::fbm2_px(hx * 4.0 + hz * 4.0, hy * 2.0, px_foot, 2.5);
+            let sp = shade_anime_bgra(0.40 + bn * 0.12, 0.28 + bn * 0.08, 0.20 + bn * 0.06,
+                                      best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, shad, 0.14);
+            cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
+        } else if hit_kind == 4 {
+            // Studio Ghibli Spherical-Normal Puff Foliage: 4-band painted leaf clusters + subtle per-tree hue shift!
+            let hs_f: f32 = hit_sub;
+            let t_hue = (hs_f - 2.0) * 0.025;
+            let ln1 = gfork_gfx::vnoise3(hx * 2.2, hy * 2.2, hz * 2.2);
+            let ln2 = gfork_gfx::vnoise3(hx * 4.8 + 7.1, hy * 4.8, hz * 4.8 - 3.3);
+            let leaf_clump = ln1 * 0.65 + ln2 * 0.35;
+            let ndl = best_nx * sun_x + best_ny * sun_y + best_nz * sun_z + (leaf_clump - 0.5) * 0.42;
+            let b1 = gfork_gfx::f_smoothstep(-0.18, 0.02, ndl);
+            let b2 = gfork_gfx::f_smoothstep(0.24, 0.42, ndl);
+            let b3 = gfork_gfx::f_smoothstep(0.62, 0.76, ndl);
+            var lr = gfork_gfx::f_mix(0.06, 0.13 + t_hue, b1);
+            var lg = gfork_gfx::f_mix(0.28, 0.50 + t_hue * 0.5, b1);
+            var lb = gfork_gfx::f_mix(0.36, 0.30 - t_hue, b1);
+            lr = gfork_gfx::f_mix(lr, 0.30, b2);
+            lg = gfork_gfx::f_mix(lg, 0.74, b2);
+            lb = gfork_gfx::f_mix(lb, 0.24, b2);
+            lr = gfork_gfx::f_mix(lr, 0.62, b3);
+            lg = gfork_gfx::f_mix(lg, 0.90, b3);
+            lb = gfork_gfx::f_mix(lb, 0.28, b3);
+            let back = gfork_gfx::f_pow3(gfork_gfx::f_clamp01(rdx * sun_x + rdy * sun_y + rdz * sun_z)) * 0.32;
+            cr = lr + back * 0.65; cg = lg + back * 0.85; cb = lb + back * 0.18;
+        } else if hit_kind == 5 {
+            var ar: f32 = 0.99; var ag: f32 = 0.98; var ab: f32 = 0.95;
+            if hit_sub == 1 {
+                ar = 0.54; ag = 0.58; ab = 0.64;
+                if hit_ey > 1.12 && gfork_gfx::f_abs(hit_ez) > 0.05 { ar = 0.95; ag = 0.95; ab = 0.94; }
+                if hit_mat == 4 { ar = 0.26; ag = 0.30; ab = 0.36; }
+            } else if hit_mat == 4 {
+                ar = 0.92; ag = 0.94; ab = 0.98;
+            }
+            if hit_mat == 2 { ar = 1.00; ag = 0.52; ab = 0.10; }
+            else if hit_mat == 3 { ar = 0.06; ag = 0.08; ab = 0.14; }
+            if hit_mat == 5 {
+                let dn = rdx * best_nx + rdy * best_ny + rdz * best_nz;
+                let rx_m = rdx - 2.0 * dn * best_nx;
+                let ry_m = gfork_gfx::f_max(0.05, rdy - 2.0 * dn * best_ny);
+                let rz_m = rdz - 2.0 * dn * best_nz;
+                let mi = sky_idx_clamp(gfork_gfx::f_clamp(floor(sky_fx(rx_m, rz_m)), 0.0, SKY_W - 1) as! u32,
+                                       gfork_gfx::f_clamp(floor(sky_fy(ry_m)), 0.0, SKY_H - 1) as! u32);
+                let rp = if mi < sky_tex.len { sky_tex[mi] } else { 0xFF88CCFF };
+                cr = gfork_gfx::px_r(rp) * 0.82 + 0.25;
+                cg = gfork_gfx::px_g(rp) * 0.85 + 0.26;
+                cb = gfork_gfx::px_b(rp) * 0.90 + 0.28;
+            } else {
+                let sp = shade_anime_bgra(ar, ag, ab, best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, 0.88 + shad * 0.12, 0.38);
+                cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
+                // Bright snow-white feather subsurface bounce so white geese gleam clearly against slate-gray geese!
+                if hit_sub == 0 && (hit_mat == 1 || hit_mat == 4) {
+                    cr = gfork_gfx::f_clamp01(cr * 0.78 + 0.26);
+                    cg = gfork_gfx::f_clamp01(cg * 0.80 + 0.25);
+                    cb = gfork_gfx::f_clamp01(cb * 0.82 + 0.22);
+                }
+                if hit_mat == 3 { cr += 0.35; cg += 0.35; cb += 0.38; }
+                if hit_ex > 0.05 {
+                    cr = gfork_gfx::f_mix(cr, 1.15, hit_ex * 0.65);
+                    cg = gfork_gfx::f_mix(cg, 0.92, hit_ex * 0.65);
+                    cb = gfork_gfx::f_mix(cb, 0.45, hit_ex * 0.65);
+                }
+            }
+        } else if hit_kind == 6 {
+            let dn = rdx * best_nx + rdy * best_ny + rdz * best_nz;
+            let rfl_x = rdx - 2.0 * dn * best_nx;
+            let rfl_y = gfork_gfx::f_max(0.04, rdy - 2.0 * dn * best_ny);
+            let rfl_z = rdz - 2.0 * dn * best_nz;
+            let fi_s = sky_idx_clamp(gfork_gfx::f_clamp(floor(sky_fx(rfl_x, rfl_z)), 0.0, SKY_W - 1) as! u32,
+                                     gfork_gfx::f_clamp(floor(sky_fy(rfl_y)), 0.0, SKY_H - 1) as! u32);
+            let rp = if fi_s < sky_tex.len { sky_tex[fi_s] } else { 0xFF88CCFF };
+            let spec = gfork_gfx::f_pow16(gfork_gfx::f_clamp01(rfl_x * sun_x + rfl_y * sun_y + rfl_z * sun_z));
+            let cel = gfork_gfx::cel_band3(best_nx * sun_x + best_ny * sun_y + best_nz * sun_z);
+            cr = gfork_gfx::f_mix(0.36, 0.96, cel) * 0.48 + gfork_gfx::px_r(rp) * 0.56 + spec * 1.1;
+            cg = gfork_gfx::f_mix(0.46, 0.98, cel) * 0.48 + gfork_gfx::px_g(rp) * 0.58 + spec * 1.1;
+            cb = gfork_gfx::f_mix(0.64, 1.02, cel) * 0.48 + gfork_gfx::px_b(rp) * 0.62 + spec * 1.0;
+        } else if hit_kind == 7 {
+            var ar: f32 = 1.00; var ag: f32 = 0.80; var ab: f32 = 0.24;
+            if hit_mat == 1 { ar = 0.40; ag = 0.86; ab = 1.00; }
+            else if hit_mat == 2 { ar = 0.88; ag = 0.94; ab = 1.00; }
+            let sp = shade_anime_bgra(ar, ag, ab, best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, 1.0, 0.65);
+            cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
+        }
+
+        let fog = 1.0 - exp(-best_t * 0.0085);
+        cr = gfork_gfx::f_mix(cr, 0.58, fog * 0.58);
+        cg = gfork_gfx::f_mix(cg, 0.84, fog * 0.58);
+        cb = gfork_gfx::f_mix(cb, 1.00, fog * 0.58);
+    }
+
+    // G. Crystal-Clear Turquoise Coral Lagoon Water Plane (`y = 0.0`, screenshots 1 & 4!)
+    if rdy < -0.002 && cam_y > world::WATER_Y {
+        let tw = (world::WATER_Y - cam_y) / rdy;
+        if tw > 0.1 && tw < best_t && tw < 150.0 {
+            let wx = cam_x + rdx * tw;
+            let wz = cam_z + rdz * tw;
+            let bed_y = world::terrain_h(wx, wz);
+            let water_d = gfork_gfx::f_max(0.0, world::WATER_Y - bed_y);
+
+            let w1 = sin(wx * 1.15 + wz * 0.65 + sim_t * 2.2) * 0.045;
+            let w2 = cos(wx * 0.72 - wz * 1.45 - sim_t * 1.8) * 0.038;
+            var wnx = w1 + w2 * 0.6;
+            var wnz = w2 - w1 * 0.5;
+            var w_rip_foam: f32 = 0.0;
+            for ri in 0..12 {
+                let rb: u32 = (458 + ri * 4) as! u32;
+                let rage = scene_f[rb + 2];
+                if rage < 0.0 { continue; }
+                let dxr = wx - scene_f[rb];
+                let dzr = wz - scene_f[rb + 1];
+                let dr = sqrt(dxr * dxr + dzr * dzr);
+                let rf = rage * 1.65 * scene_f[rb + 3];
+                let rd_f = gfork_gfx::f_abs(dr - rf);
+                if rd_f < 0.55 && dr > 0.02 {
+                    let fade = (1.0 - rage / 2.2) * (1.0 - gfork_gfx::f_smoothstep(0.0, 0.55, rd_f));
+                    let s = sin((dr - rf) * 20.0) * fade;
+                    wnx += (dxr / dr) * s * 0.18;
+                    wnz += (dzr / dr) * s * 0.18;
+                    w_rip_foam += gfork_gfx::f_smoothstep(0.5, 0.9, sin((dr - rf) * 20.0)) * fade * 0.7;
+                }
+            }
+            let wnl = sqrt(wnx * wnx + 1.0 + wnz * wnz);
+            wnx /= wnl; let wny = 1.0 / wnl; wnz /= wnl;
+
+            let px_w = tw * (fov_s * 2.0 / hf);
+            let caust_fade = 1.0 - gfork_gfx::f_smoothstep(0.06, 0.22, px_w);
+            let caust = if caust_fade > 0.02 && water_d < 3.4 {
+                gfork_gfx::voronoi_caustic2(wx * 0.82 + sim_t * 0.22, wz * 0.82 - sim_t * 0.16, sim_t) * caust_fade
+            } else { 0.0 };
+            let reef_p = gfork_gfx::fbm2_px(wx * 0.35, wz * 0.35, px_w, 0.35);
+            let reef_m = gfork_gfx::f_smoothstep(0.52, 0.72, reef_p);
+            let sand_r = gfork_gfx::f_mix(0.96, 0.26, reef_m) + caust * 0.42;
+            let sand_g = gfork_gfx::f_mix(0.88, 0.72, reef_m) + caust * 0.48;
+            let sand_b = gfork_gfx::f_mix(0.66, 0.56, reef_m) + caust * 0.35;
+
+            // Beer-Lambert exponential transmittance
+            let tr = exp(-water_d * 0.68);
+            let tg = exp(-water_d * 0.20);
+            let tb = exp(-water_d * 0.09);
+            var wr = gfork_gfx::f_mix(0.04, sand_r, tr);
+            var wg = gfork_gfx::f_mix(0.38, sand_g, tg);
+            var wb = gfork_gfx::f_mix(0.78, sand_b, tb);
+            let sh_glow = gfork_gfx::f_smoothstep(2.6, 0.15, water_d) * 0.24;
+            wg += sh_glow * 0.85; wb += sh_glow * 0.95;
+
+            let dn_w = rdx * wnx + rdy * wny + rdz * wnz;
+            let rfl_x = rdx - 2.0 * dn_w * wnx;
+            let rfl_y = gfork_gfx::f_max(0.02, rdy - 2.0 * dn_w * wny);
+            let rfl_z = rdz - 2.0 * dn_w * wnz;
+            let wfx = sky_fx(rfl_x, rfl_z); let wfy = sky_fy(rfl_y);
+            let wx0 = gfork_gfx::f_clamp(floor(wfx), 0.0, SKY_W - 1) as! u32;
+            let wy0 = gfork_gfx::f_clamp(floor(wfy), 0.0, SKY_H - 1) as! u32;
+            let wi00 = sky_idx_clamp(wx0, wy0);     let wi10 = sky_idx_clamp(wx0 + 1, wy0);
+            let wi01 = sky_idx_clamp(wx0, wy0 + 1); let wi11 = sky_idx_clamp(wx0 + 1, wy0 + 1);
+            let rp = sky_bilerp_bgra(
+                if wi00 < sky_tex.len { sky_tex[wi00] } else { 0xFF4090FF },
+                if wi10 < sky_tex.len { sky_tex[wi10] } else { 0xFF4090FF },
+                if wi01 < sky_tex.len { sky_tex[wi01] } else { 0xFF4090FF },
+                if wi11 < sky_tex.len { sky_tex[wi11] } else { 0xFF4090FF },
+                wfx - floor(wfx), wfy - floor(wfy));
+            let fres = 0.14 + 0.76 * gfork_gfx::f_pow3(1.0 - gfork_gfx::f_clamp01(-dn_w));
+            wr = gfork_gfx::f_mix(wr, gfork_gfx::px_r(rp) * 1.04, fres);
+            wg = gfork_gfx::f_mix(wg, gfork_gfx::px_g(rp) * 1.04, fres);
+            wb = gfork_gfx::f_mix(wb, gfork_gfx::px_b(rp) * 1.06, fres);
+
+            let lap = sin(water_d * 18.0 - sim_t * 3.4 + gfork_gfx::vnoise2(wx * 0.7, wz * 0.7) * 4.5);
+            let shore_foam = gfork_gfx::f_smoothstep(0.55, 0.06, water_d)
+                           * gfork_gfx::f_smoothstep(0.05, 0.45, lap + (0.35 - water_d));
+            let foam = gfork_gfx::f_clamp01(shore_foam * 0.92 + w_rip_foam);
+            wr = gfork_gfx::f_mix(wr, 1.02, foam);
+            wg = gfork_gfx::f_mix(wg, 1.03, foam);
+            wb = gfork_gfx::f_mix(wb, 1.04, foam);
+
+            let sun_rfl = gfork_gfx::f_clamp01(rfl_x * sun_x + rfl_y * sun_y + rfl_z * sun_z);
+            let glint_n = gfork_gfx::vnoise2(wx * 2.4 + sim_t * 0.8, wz * 2.4 - sim_t * 0.6);
+            let sparkle = gfork_gfx::f_pow16(sun_rfl) * gfork_gfx::f_smoothstep(0.62, 0.88, glint_n) * 1.8
+                        + gfork_gfx::f_pow32(sun_rfl) * gfork_gfx::f_pow2(sun_rfl) * 1.2;
+            wr += sparkle * 1.1; wg += sparkle * 1.06; wb += sparkle * 0.92;
+
+            let fog_w = 1.0 - exp(-tw * 0.008);
+            cr = gfork_gfx::f_mix(wr, 0.56, fog_w * 0.65);
+            cg = gfork_gfx::f_mix(wg, 0.85, fog_w * 0.65);
+            cb = gfork_gfx::f_mix(wb, 1.00, fog_w * 0.65);
+            best_t = tw;
+            best_nx = wnx; best_ny = wny; best_nz = wnz;
+            best_oid = OID_NONE;
+        }
+    }
+
+    // H1. Volumetric Fluttering Feather Bursts
+    for fbi in 0..8 {
+        let fb: u32 = (410 + fbi * 6) as! u32;
+        if scene_f[fb] < 0.5 { continue; }
+        let fx = scene_f[fb + 2]; let fy = scene_f[fb + 3]; let fz = scene_f[fb + 4];
+        let age = scene_f[fb + 5];
+        let rad = 0.35 + age * 1.55;
+        let sf0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, fx, fy + age * 0.45, fz, rad);
+        if sf0 > 0.0 && sf0 < best_t {
+            let hx = cam_x + rdx * sf0 - fx;
+            let hy = cam_y + rdy * sf0 - (fy + age * 0.45);
+            let hz = cam_z + rdz * sf0 - fz;
+            let fn_v = gfork_gfx::vnoise3(hx * 5.2 + sim_t * 2.5, hy * 5.2 - sim_t * 1.8, hz * 5.2);
+            let fade = (1.0 - age / 1.35) * gfork_gfx::f_smoothstep(0.42, 0.72, fn_v);
+            if fade > 0.05 {
+                let is_gray = scene_f[fb + 1] > 0.5;
+                let fr: f32 = if is_gray { 0.68 } else { 1.02 };
+                let fg: f32 = if is_gray { 0.72 } else { 1.00 };
+                let fbc: f32 = if is_gray { 0.78 } else { 0.96 };
+                cr = gfork_gfx::f_mix(cr, fr, fade * 0.88);
+                cg = gfork_gfx::f_mix(cg, fg, fade * 0.88);
+                cb = gfork_gfx::f_mix(cb, fbc, fade * 0.88);
+            }
+        }
+    }
+
+    // H2. Expanding Comic Anime HONK Shockwave Ring
+    if scene_f[506] > 0.5 {
+        let hx_w = scene_f[507]; let hy_w = scene_f[508]; let hz_w = scene_f[509];
+        let h_age = scene_f[510];
+        let h_rad = 0.55 + h_age * 7.2;
+        let sh0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, hx_w, hy_w, hz_w, h_rad);
+        if sh0 > 0.0 && sh0 < best_t {
+            let px_h = cam_x + rdx * sh0 - hx_w;
+            let py_h = cam_y + rdy * sh0 - hy_w;
+            let pz_h = cam_z + rdz * sh0 - hz_w;
+            let nl = gfork_gfx::f_max(1.0e-4, sqrt(px_h * px_h + py_h * py_h + pz_h * pz_h));
+            let rim_h = gfork_gfx::f_pow3(1.0 - gfork_gfx::f_abs((px_h * rdx + py_h * rdy + pz_h * rdz) / nl));
+            let alpha = rim_h * (1.0 - h_age / 0.75) * 0.75;
+            cr = gfork_gfx::f_mix(cr, 1.05, alpha);
+            cg = gfork_gfx::f_mix(cg, 0.98, alpha);
+            cb = gfork_gfx::f_mix(cb, 0.72, alpha);
+        }
+    }
+
+    // I. 1st-Person Viewmodel: White Goose Wing + BIG GLEAMING 4-TINE SILVER FORK!
+    if third_p < 0.5 && sx_u > -0.18 && sy_u < 0.36 {
+        let vx0 = sx_u * aspect * fov_s;
+        let vy0 = sy_u * fov_s;
+        let vl = sqrt(vx0 * vx0 + vy0 * vy0 + 1.0);
+        let vdx = vx0 / vl; let vdy = vy0 / vl; let vdz = 1.0 / vl;
+
+        let rec_z = sin(throw_a * 3.14159) * 0.24 - throw_a * throw_a * 0.16;
+        let rec_y = sin(throw_a * 3.14159) * 0.07;
+        let fx0: f32 = 0.28 + cos(scene_f[29]) * 0.016;
+        let fy0: f32 = -0.24 + gfork_gfx::f_abs(sin(scene_f[29])) * 0.022 + rec_y;
+        let fz0: f32 = 0.78 + rec_z;
+
+        var tv: f32 = 0.14;
+        for vs in 0..24 {
+            if tv > 1.65 { break; }
+            let qx = vdx * tv - fx0;
+            let qy = vdy * tv - fy0;
+            let qz = vdz * tv - fz0;
+            let cy_v: f32 = 0.971; let sy_v: f32 = -0.238;
+            let lx0 = qx * cy_v - qz * sy_v;
+            let lz0 = qx * sy_v + qz * cy_v;
+            let cp_v: f32 = 0.987; let sp_v: f32 = 0.160;
+            let ly1 = qy * cp_v - lz0 * sp_v;
+            let lz1 = qy * sp_v + lz0 * cp_v;
+            let d_fk = eval_big_fork_local(lx0 * 1.15, ly1 * 1.15, lz1 * 1.15) / 1.15;
+            // Sculpted layered snow-white goose wingtip feathers gripping the gleaming fork!
+            let d_w0 = gfork_gfx::sd_capsule(lx0, ly1, lz1, 0.06, -0.05, -0.18, 0.22, -0.11, -0.52, 0.055);
+            let d_w1 = gfork_gfx::sd_capsule(lx0, ly1, lz1, 0.08, -0.08, -0.12, 0.28, -0.16, -0.44, 0.048);
+            let d_w2 = gfork_gfx::sd_capsule(lx0, ly1, lz1, 0.05, -0.09, -0.05, 0.24, -0.19, -0.34, 0.042);
+            let d_wg = gfork_gfx::f_smin(gfork_gfx::f_smin(d_w0, d_w1, 0.03), d_w2, 0.03);
+            let d_vm = gfork_gfx::f_min(d_fk, d_wg);
+            if d_vm < 0.004 {
+                let e: f32 = 0.004;
+                if d_fk < d_wg {
+                    var gx_v: f32 = 0.0; var gy_v: f32 = 0.0; var gz_v: f32 = 0.0;
+                    for k in 0..3 {
+                        let ox: f32 = if k == 0 { e } else { 0.0 };
+                        let oy: f32 = if k == 1 { e } else { 0.0 };
+                        let oz: f32 = if k == 2 { e } else { 0.0 };
+                        let dv = eval_big_fork_local((lx0 + ox) * 1.15, (ly1 + oy) * 1.15, (lz1 + oz) * 1.15) - d_fk * 1.15;
+                        if k == 0 { gx_v = dv; } else if k == 1 { gy_v = dv; } else { gz_v = dv; }
+                    }
+                    let nl = gfork_gfx::f_max(1.0e-5, sqrt(gx_v * gx_v + gy_v * gy_v + gz_v * gz_v));
+                    let nx1 = gx_v / nl; let ny1 = gy_v / nl; let nz1 = gz_v / nl;
+                    // Undo viewmodel pitch & yaw tilt before mapping to world-space chrome reflection normal!
+                    let ny0 = ny1 * cp_v + nz1 * sp_v;
+                    let nz0 = -ny1 * sp_v + nz1 * cp_v;
+                    let vnx = nx1 * cy_v + nz0 * sy_v;
+                    let vny = ny0;
+                    let vnz = -nx1 * sy_v + nz0 * cy_v;
+                    let wnx = rgt_x * vnx + up_x * vny + fwd_x * vnz;
+                    let wny = rgt_y * vnx + up_y * vny + fwd_y * vnz;
+                    let wnz = rgt_z * vnx + up_z * vny + fwd_z * vnz;
+                    let dn = rdx * wnx + rdy * wny + rdz * wnz;
+                    let rfl_x = rdx - 2.0 * dn * wnx;
+                    let rfl_y = gfork_gfx::f_max(0.06, rdy - 2.0 * dn * wny);
+                    let rfl_z = rdz - 2.0 * dn * wnz;
+                    let vmi = sky_idx_clamp(gfork_gfx::f_clamp(floor(sky_fx(rfl_x, rfl_z)), 0.0, SKY_W - 1) as! u32,
+                                            gfork_gfx::f_clamp(floor(sky_fy(rfl_y)), 0.0, SKY_H - 1) as! u32);
+                    let rp = if vmi < sky_tex.len { sky_tex[vmi] } else { 0xFF88CCFF };
+                    let spec = gfork_gfx::f_pow16(gfork_gfx::f_clamp01(rfl_x * sun_x + rfl_y * sun_y + rfl_z * sun_z));
+                    let cel = gfork_gfx::cel_band3(wnx * sun_x + wny * sun_y + wnz * sun_z);
+                    cr = gfork_gfx::f_mix(0.38, 0.98, cel) * 0.44 + gfork_gfx::px_r(rp) * 0.58 + spec * 1.25;
+                    cg = gfork_gfx::f_mix(0.48, 1.00, cel) * 0.44 + gfork_gfx::px_g(rp) * 0.60 + spec * 1.25;
+                    cb = gfork_gfx::f_mix(0.68, 1.04, cel) * 0.44 + gfork_gfx::px_b(rp) * 0.64 + spec * 1.10;
+                    best_nx = wnx; best_ny = wny; best_nz = wnz;
+                    best_oid = OID_FORK;
+                } else {
+                    let nl = gfork_gfx::f_max(1.0e-4, sqrt((lx0 - 0.14) * (lx0 - 0.14) + (ly1 + 0.09) * (ly1 + 0.09) + (lz1 + 0.22) * (lz1 + 0.22)));
+                    let nx1 = (lx0 - 0.14) / nl; let ny1 = (ly1 + 0.09) / nl; let nz1 = (lz1 + 0.22) / nl;
+                    let ny0 = ny1 * cp_v + nz1 * sp_v;
+                    let nz0 = -ny1 * sp_v + nz1 * cp_v;
+                    let vnx = nx1 * cy_v + nz0 * sy_v;
+                    let vny = ny0;
+                    let vnz = -nx1 * sy_v + nz0 * cy_v;
+                    let wnx = rgt_x * vnx + up_x * vny + fwd_x * vnz;
+                    let wny = rgt_y * vnx + up_y * vny + fwd_y * vnz;
+                    let wnz = rgt_z * vnx + up_z * vny + fwd_z * vnz;
+                    let sp = shade_anime_bgra(0.99, 0.98, 0.95, wnx, wny, wnz, rdx, rdy, rdz, sun_x, sun_y, sun_z, 1.0, 0.35);
+                    cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
+                    best_nx = wnx; best_ny = wny; best_nz = wnz;
+                    best_oid = OID_GOOSE_0 + 6;
+                }
+                best_t = tv * 0.35;
+                break;
+            }
+            tv += gfork_gfx::f_max(0.012, d_vm * 0.85);
+        }
+    }
+
+    out_col[idx]  = gfork_gfx::pack_bgra_f32(cr, cg, cb);
+    out_gbuf[idx] = gfork_gfx::pack_gbuf_anime(best_t, best_nx, best_ny, best_nz, best_oid);
+}
+
+// ============================================================================
+// PASS 2 KERNEL: Selective Cobalt-Indigo Anime Ink Outlines + Shinkai Sun Starburst
+//                & Rainbow Chromatic Lens Flare + Anime Bloom + 2D SDF AA HUD!
+// ============================================================================
+#gpu::kernel(16, 16, 1, 32768, true)
+fn k_post_anime(w: u32, h: u32,
+                in_col: const u32[:],
+                in_gbuf: const u32[:],
+                scene_f: const f32[:],
+                out_fb: distinct u32[:]) {
+    let px = gpu::gid_x();
+    let py = gpu::gid_y();
+    if px >= w || py >= h { return; }
+    let idx = py * w + px;
+    if idx >= in_col.len || idx >= in_gbuf.len || idx >= out_fb.len || scene_f.len < 32 { return; }
+
+    let p0 = in_col[idx];
+    var r = gfork_gfx::px_r(p0);
+    var g = gfork_gfx::px_g(p0);
+    var b = gfork_gfx::px_b(p0);
+    let gb = in_gbuf[idx];
+    let d_c: f32 = (gb & 65535) * (160.0 / 65534.0);
+    let id_c = (gb >> 26) & 63;
+
+    // 1. Lightweight 5-tap anime sky/highlight bloom
+    let xm = if px > 1 { px - 2 } else { 0 };
+    let xp = if px + 2 < w { px + 2 } else { w - 1 };
+    let ym = if py > 1 { py - 2 } else { 0 };
+    let yp = if py + 2 < h { py + 2 } else { h - 1 };
+    let i_l = py * w + xm; let i_r = py * w + xp;
+    let i_u = ym * w + px; let i_d = yp * w + px;
+    if i_l < in_col.len && i_r < in_col.len && i_u < in_col.len && i_d < in_col.len {
+        let pl = in_col[i_l]; let pr = in_col[i_r];
+        let pu = in_col[i_u]; let pd = in_col[i_d];
+        let avg_r = (gfork_gfx::px_r(pl) + gfork_gfx::px_r(pr) + gfork_gfx::px_r(pu) + gfork_gfx::px_r(pd)) * 0.25;
+        let avg_g = (gfork_gfx::px_g(pl) + gfork_gfx::px_g(pr) + gfork_gfx::px_g(pu) + gfork_gfx::px_g(pd)) * 0.25;
+        let avg_b = (gfork_gfx::px_b(pl) + gfork_gfx::px_b(pr) + gfork_gfx::px_b(pu) + gfork_gfx::px_b(pd)) * 0.25;
+        let lum = avg_r * 0.30 + avg_g * 0.59 + avg_b * 0.11;
+        let blm = gfork_gfx::f_smoothstep(0.76, 1.0, lum) * 0.22;
+        r += avg_r * blm; g += avg_g * blm; b += avg_b * blm;
+    }
+
+    // 2. Crisp Silhouette-Only Cobalt-Indigo Anime Ink Outlines (ZERO interior zebra bands!)
+    if scene_f[22] > 0.5 && px > 0 && px + 1 < w && py > 0 && py + 1 < h {
+        let igL = py * w + (px - 1);
+        let igR = py * w + (px + 1);
+        let igU = (py - 1) * w + px;
+        let igD = (py + 1) * w + px;
+        if igL < in_gbuf.len && igR < in_gbuf.len && igU < in_gbuf.len && igD < in_gbuf.len {
+        let gL = in_gbuf[igL];
+        let gR = in_gbuf[igR];
+        let gU = in_gbuf[igU];
+        let gD = in_gbuf[igD];
+        let idL = (gL >> 26) & 63; let idR = (gR >> 26) & 63;
+        let idU = (gU >> 26) & 63; let idD = (gD >> 26) & 63;
+        if (id_c > 0) || (idL > 0) || (idR > 0) || (idU > 0) || (idD > 0) {
+            let dL: f32 = (gL & 65535) * (160.0 / 65534.0);
+            let dR: f32 = (gR & 65535) * (160.0 / 65534.0);
+            let dU: f32 = (gU & 65535) * (160.0 / 65534.0);
+            let dD: f32 = (gD & 65535) * (160.0 / 65534.0);
+            let d_min = gfork_gfx::f_min(d_c, gfork_gfx::f_min(gfork_gfx::f_min(dL, dR), gfork_gfx::f_min(dU, dD)));
+            let d_edge = (gfork_gfx::f_abs(dR - dL) + gfork_gfx::f_abs(dD - dU)) / gfork_gfx::f_max(1.2, d_min);
+            let id_edge: f32 = if id_c != idL || id_c != idR || id_c != idU || id_c != idD { 1.0 } else { 0.0 };
+            let fade_d = 1.0 - gfork_gfx::f_smoothstep(20.0, 52.0, d_min);
+            // Only outline genuine silhouette boundaries (depth jump or entity transition) — silky smooth cel interiors!
+            let edge = gfork_gfx::f_clamp01(gfork_gfx::f_max(
+                gfork_gfx::f_smoothstep(0.24, 0.52, d_edge),
+                id_edge * 0.72)) * fade_d;
+            if edge > 0.02 {
+                r = gfork_gfx::f_mix(r, 0.11, edge * 0.72);
+                g = gfork_gfx::f_mix(g, 0.19, edge * 0.72);
+                b = gfork_gfx::f_mix(b, 0.40, edge * 0.72);
+            }
+        }
+        }
+    }
+
+    // 3. Depth-Occluded Makoto Shinkai Sun Starburst + Diagonal Rainbow Chromatic Lens Flare!
+    let sun_sx = scene_f[31];
+    let sun_sy = scene_f[24];
+    if sun_sx > -1.4 && sun_sx < 1.4 && sun_sy > -1.2 && sun_sy < 1.4 {
+        let spx = gfork_gfx::f_clamp((sun_sx * 0.5 + 0.5) * w, 0.0, w - 1) as! u32;
+        let spy = gfork_gfx::f_clamp((0.5 - sun_sy * 0.5) * h, 0.0, h - 1) as! u32;
+        let s_idx = spy * w + spx;
+        let sun_vis = if s_idx < in_gbuf.len { ((in_gbuf[s_idx] & 65535) > 56000) } else { true };
+        if sun_vis {
+            let wf: f32 = w; let hf: f32 = h;
+            let asp = wf / hf;
+            let ux = ((px + 0.5) / wf) * 2.0 - 1.0;
+            let uy = 1.0 - ((py + 0.5) / hf) * 2.0;
+            let dx = (ux - sun_sx) * asp;
+            let dy = uy - sun_sy;
+            let dist = sqrt(dx * dx + dy * dy);
+            let ang = gfork_gfx::f_atan2(dy, dx);
+            let ca = gfork_gfx::f_abs(cos(ang * 3.0));
+            let rays = gfork_gfx::f_pow16(ca) * exp(-dist * 4.8) * 0.88
+                     + exp(-dist * 12.0) * 0.95
+                     + exp(-dist * 2.4) * 0.24;
+            r += rays * 1.08; g += rays * 1.02; b += rays * 0.88;
+
+            for fi in 0..3 {
+                let t_f: f32 = if fi == 0 { 0.42 } else if fi == 1 { -0.22 } else { -0.68 };
+                let rad_f: f32 = if fi == 0 { 0.055 } else if fi == 1 { 0.095 } else { 0.068 };
+                let fx_o = sun_sx * t_f;
+                let fy_o = sun_sy * t_f;
+                let d_o = sqrt(((ux - fx_o) * asp) * ((ux - fx_o) * asp) + (uy - fy_o) * (uy - fy_o));
+                let disc = (1.0 - gfork_gfx::f_smoothstep(rad_f * 0.65, rad_f, d_o)) * 0.20;
+                let ring = (1.0 - gfork_gfx::f_smoothstep(0.0, rad_f * 0.35, gfork_gfx::f_abs(d_o - rad_f * 0.88))) * 0.22;
+                let fl = disc + ring;
+                if fi == 0 { r += fl * 0.95; g += fl * 0.55; b += fl * 0.95; }
+                else if fi == 1 { r += fl * 0.45; g += fl * 0.92; b += fl * 1.05; }
+                else { r += fl * 1.05; g += fl * 0.88; b += fl * 0.42; }
+            }
+        }
+    }
+
+    // 4. Vibrant Makoto Shinkai Summer Anime Color Grading
+    let lum2 = r * 0.299 + g * 0.587 + b * 0.114;
+    let sat: f32 = 1.18;
+    r = gfork_gfx::f_clamp01(lum2 + (r - lum2) * sat);
+    g = gfork_gfx::f_clamp01(lum2 + (g - lum2) * sat);
+    b = gfork_gfx::f_clamp01(lum2 + (b - lum2) * sat);
+    r = gfork_gfx::f_mix(r, r * r * (3.0 - 2.0 * r), 0.22);
+    g = gfork_gfx::f_mix(g, g * g * (3.0 - 2.0 * g), 0.22);
+    b = gfork_gfx::f_mix(b, b * b * (3.0 - 2.0 * b), 0.20);
+
+    let dmg = scene_f[20];
+    if dmg > 0.01 {
+        let ux: f32 = ((px + 0.5) / w) * 2.0 - 1.0;
+        let uy: f32 = ((py + 0.5) / h) * 2.0 - 1.0;
+        let vig = gfork_gfx::f_smoothstep(0.55, 1.35, sqrt(ux * ux + uy * uy)) * dmg * 0.55;
+        r = gfork_gfx::f_mix(r, 1.0, vig);
+        g = gfork_gfx::f_mix(g, 0.35, vig);
+        b = gfork_gfx::f_mix(b, 0.28, vig);
+    }
+
+    // 5. 2D SDF Anti-Aliased Summer Anime HUD & Crosshair
+    let wf: f32 = w; let hf: f32 = h;
+    let pxf: f32 = px + 0.5;
+    let pyf: f32 = py + 0.5;
+    let hx0 = wf * 0.025; let hy0 = hf * 0.815;
+    let hw = wf * 0.235;  let hh = hf * 0.150;
+    let d_panel = gfork_gfx::sd_box2d(pxf - (hx0 + hw * 0.5), pyf - (hy0 + hh * 0.5), hw * 0.5, hh * 0.5, hf * 0.016);
+    if d_panel < 2.0 {
+        let pa = 1.0 - gfork_gfx::f_smoothstep(-0.7, 0.9, d_panel);
+        let brd = (1.0 - gfork_gfx::f_smoothstep(0.0, 1.6, gfork_gfx::f_abs(d_panel))) * 0.92;
+        r = gfork_gfx::f_mix(r, 0.09, pa * 0.68);
+        g = gfork_gfx::f_mix(g, 0.21, pa * 0.68);
+        b = gfork_gfx::f_mix(b, 0.42, pa * 0.68);
+        r = gfork_gfx::f_mix(r, 0.72, brd);
+        g = gfork_gfx::f_mix(g, 0.92, brd);
+        b = gfork_gfx::f_mix(b, 1.00, brd);
+
+        let php_n = scene_f[13] * 0.1;
+        let bx0 = hx0 + hw * 0.08;
+        let bw = hw * 0.84;
+        let pip_w = bw / 10.0;
+        let rx_hp = pxf - bx0;
+        let ry_hp = pyf - (hy0 + hh * 0.27);
+        if rx_hp >= 0.0 && rx_hp < bw && gfork_gfx::f_abs(ry_hp) < hh * 0.14 {
+            let pi = floor(rx_hp / pip_w);
+            let lx = rx_hp - (pi + 0.5) * pip_w;
+            let dp = gfork_gfx::sd_box2d(lx, ry_hp, pip_w * 0.36, hh * 0.095, 2.0);
+            let a_p = 1.0 - gfork_gfx::f_smoothstep(-0.6, 0.7, dp);
+            let lit = pi < php_n;
+            r = gfork_gfx::f_mix(r, if lit { 1.00 } else { 0.22 }, a_p);
+            g = gfork_gfx::f_mix(g, if lit { 0.97 } else { 0.34 }, a_p);
+            b = gfork_gfx::f_mix(b, if lit { 0.88 } else { 0.52 }, a_p);
+        }
+
+        let sh_n = scene_f[14] * 0.08;
+        let pip_ws = bw / 8.0;
+        let ry_sh = pyf - (hy0 + hh * 0.53);
+        if rx_hp >= 0.0 && rx_hp < bw && gfork_gfx::f_abs(ry_sh) < hh * 0.12 {
+            let pi = floor(rx_hp / pip_ws);
+            let lx = rx_hp - (pi + 0.5) * pip_ws;
+            let dp = gfork_gfx::sd_box2d(lx, ry_sh, pip_ws * 0.36, hh * 0.075, 2.0);
+            let a_p = 1.0 - gfork_gfx::f_smoothstep(-0.6, 0.7, dp);
+            let lit = pi < sh_n;
+            r = gfork_gfx::f_mix(r, if lit { 0.38 } else { 0.16 }, a_p);
+            g = gfork_gfx::f_mix(g, if lit { 0.90 } else { 0.30 }, a_p);
+            b = gfork_gfx::f_mix(b, if lit { 1.00 } else { 0.48 }, a_p);
+        }
+
+        let ammo_n = scene_f[15];
+        let ry_am = pyf - (hy0 + hh * 0.77);
+        if rx_hp >= 0.0 && rx_hp < bw && gfork_gfx::f_abs(ry_am) < hh * 0.12 {
+            let pi = floor(rx_hp / pip_ws);
+            let lx = rx_hp - (pi + 0.5) * pip_ws;
+            let dp = gfork_gfx::sd_box2d(lx, ry_am, pip_ws * 0.34, hh * 0.070, 1.8);
+            let a_p = 1.0 - gfork_gfx::f_smoothstep(-0.6, 0.7, dp);
+            let lit = pi < ammo_n;
+            r = gfork_gfx::f_mix(r, if lit { 1.00 } else { 0.22 }, a_p);
+            g = gfork_gfx::f_mix(g, if lit { 0.84 } else { 0.30 }, a_p);
+            b = gfork_gfx::f_mix(b, if lit { 0.38 } else { 0.44 }, a_p);
+        }
+        // Reload hairline bar along bottom of HUD badge when scooping fresh forks
+        let rel = scene_f[16];
+        if rel > 0.01 && rx_hp >= 0.0 && rx_hp < bw * (1.0 - gfork_gfx::f_clamp01(rel / 0.75))
+           && gfork_gfx::f_abs(pyf - (hy0 + hh * 0.91)) < 1.8 {
+            r = 1.0; g = 0.94; b = 0.56;
+        }
+    }
+
+    let cx = pxf - wf * 0.5;
+    let cy = pyf - hf * 0.5;
+    let ar_x = gfork_gfx::f_abs(cx);
+    let ar_y = gfork_gfx::f_abs(cy);
+    if ar_x < 18.0 && ar_y < 18.0 {
+        let d_h = gfork_gfx::sd_seg2d(ar_x, ar_y, 4.5, 0.0, 10.5, 0.0) - 0.85;
+        let d_v = gfork_gfx::sd_seg2d(ar_x, ar_y, 0.0, 4.5, 0.0, 10.5) - 0.85;
+        let d_dot = sqrt(cx * cx + cy * cy) - 1.35;
+        let d_ret = gfork_gfx::f_min(d_dot, gfork_gfx::f_min(d_h, d_v));
+        let a_out = 1.0 - gfork_gfx::f_smoothstep(0.0, 1.4, d_ret - 0.9);
+        let a_in  = 1.0 - gfork_gfx::f_smoothstep(-0.6, 0.65, d_ret);
+        r = gfork_gfx::f_mix(r, 0.10, a_out * 0.72);
+        g = gfork_gfx::f_mix(g, 0.18, a_out * 0.72);
+        b = gfork_gfx::f_mix(b, 0.36, a_out * 0.72);
+        r = gfork_gfx::f_mix(r, 1.00, a_in);
+        g = gfork_gfx::f_mix(g, 0.99, a_in);
+        b = gfork_gfx::f_mix(b, 0.94, a_in);
+
+        let hc = scene_f[19];
+        if hc > 0.05 {
+            let d_x = gfork_gfx::sd_seg2d(ar_x, ar_y, 4.0, 4.0, 12.0, 12.0) - 1.1;
+            let a_x = (1.0 - gfork_gfx::f_smoothstep(-0.6, 0.7, d_x)) * hc;
+            r = gfork_gfx::f_mix(r, 1.00, a_x);
+            g = gfork_gfx::f_mix(g, 0.82, a_x);
+            b = gfork_gfx::f_mix(b, 0.22, a_x);
+        }
+    }
+
+    out_fb[idx] = gfork_gfx::pack_bgra_f32(r, g, b);
+}
+
+// ============================================================================
+// 3. Host Uniform Packing & Multi-Pass Dispatch
+// ============================================================================
+fn pack_uniforms(st: const sim::ForkySim&, aspect: f32, out: f32[:]) {
+    if out.len < SCENE_F_LEN { return; }
+    for i in 0..SCENE_F_LEN { out[i] = 0.0; }
+    for ri in 0..12 { out[458 + ri * 4 + 2] = -1.0; }
+
+    let sy = sin(st.pyaw); let cy = cos(st.pyaw);
+    let sp = sin(st.ppitch); let cp = cos(st.ppitch);
+    let fwd_x = sy * cp; let fwd_y = sp; let fwd_z = -cy * cp;
+    let rgt_x = cy; let rgt_y: f32 = 0.0; let rgt_z = sy;
+    let up_x = -sy * sp; let up_y = cp; let up_z = cy * sp;
+
+    var cam_x = st.px;
+    var cam_y = st.py + 1.18;
+    var cam_z = st.pz;
+    if st.third_person {
+        cam_x = st.px - fwd_x * 4.35 + rgt_x * 0.55;
+        cam_z = st.pz - fwd_z * 4.35 + rgt_z * 0.55;
+        cam_y = max(world::terrain_h(cam_x, cam_z) + 0.65, st.py + 2.05 - fwd_y * 2.2);
+    }
+
+    let sun_x: f32 = SUN_X; let sun_y: f32 = SUN_Y; let sun_z: f32 = SUN_Z;
+    let sz_c = sun_x * fwd_x + sun_y * fwd_y + sun_z * fwd_z;
+    var sun_sx: f32 = -2.0;
+    var sun_sy: f32 = -2.0;
+    if sz_c > 0.08 {
+        let sx_c = sun_x * rgt_x + sun_y * rgt_y + sun_z * rgt_z;
+        let sy_c = sun_x * up_x  + sun_y * up_y  + sun_z * up_z;
+        sun_sx = (sx_c / sz_c) / (aspect * FOV_S);
+        sun_sy = (sy_c / sz_c) / FOV_S;
+    }
+
+    out[0]  = cam_x; out[1]  = cam_y; out[2]  = cam_z;
+    out[3]  = fwd_x; out[4]  = fwd_y; out[5]  = fwd_z;
+    out[6]  = rgt_x; out[7]  = rgt_y; out[8]  = rgt_z;
+    out[9]  = up_x;  out[10] = up_y;  out[11] = up_z;
+    out[12] = st.sim_time;
+    out[13] = st.php;
+    out[14] = st.pshield;
+    out[15] = st.ammo;
+    out[16] = st.reload_t;
+    out[17] = st.throw_anim;
+    out[18] = st.honk_t;
+    out[19] = st.hit_confirm;
+    out[20] = st.dmg_flash;
+    out[21] = if st.third_person { 1.0 } else { 0.0 };
+    out[22] = if st.outlines_on  { 1.0 } else { 0.0 };
+    out[23] = st.clues_found;
+    out[24] = sun_sy;
+    out[25] = st.px; out[26] = st.py; out[27] = st.pz;
+    out[28] = st.pyaw; out[29] = st.gait_phase; out[30] = st.wing_flap;
+    out[31] = sun_sx;
+
+    for i in 0..5 {
+        let b = 32 + i * 6;
+        let tr = st.trees[i];
+        out[b] = tr.x; out[b + 1] = world::terrain_h(tr.x, tr.z); out[b + 2] = tr.z;
+        out[b + 3] = tr.trunk_h; out[b + 4] = tr.canopy_r;
+        out[b + 5] = if tr.is_clue { 2.0 } else { 0.0 };
+    }
+    for i in 0..5 {
+        let b = 62 + i * 6;
+        let pd = st.puddles[i];
+        out[b] = pd.x; out[b + 1] = pd.y; out[b + 2] = pd.z;
+        out[b + 3] = pd.rx; out[b + 4] = pd.rz;
+        out[b + 5] = if pd.is_clue { 1.0 } else { 0.0 };
+    }
+    for i in 0..6 {
+        let b = 92 + i * 5;
+        let pk = st.pickups[i];
+        out[b] = pk.x; out[b + 1] = pk.y; out[b + 2] = pk.z;
+        out[b + 3] = pk.kind;
+        out[b + 4] = if st.pickup_cd[i] <= 0.0 { 1.0 } else { 0.0 };
+    }
+    for i in 0..6 {
+        let b = 122 + i * 12;
+        let bt = st.bots[i];
+        out[b]     = if bt.alive { 1.0 } else { 0.0 };
+        out[b + 1] = bt.plumage;
+        out[b + 2] = bt.x; out[b + 3] = bt.y; out[b + 4] = bt.z;
+        out[b + 5] = bt.yaw; out[b + 6] = bt.gait_phase; out[b + 7] = bt.wing_flap;
+        out[b + 8] = bt.honk_t; out[b + 9] = bt.hit_flash; out[b + 10] = bt.hp;
+    }
+    // Unified 27-slot fork table `[active, cx, cy, cz, dx, dy, dz, twang]` (0..11 flying, 12..26 stuck)
+    for i in 0..12 {
+        let b = 194 + i * 8;
+        let fk = st.forks[i];
+        if fk.active {
+            let vl = max(0.001, sqrt(fk.vx * fk.vx + fk.vy * fk.vy + fk.vz * fk.vz));
+            out[b] = 1.0;
+            out[b + 1] = fk.x; out[b + 2] = fk.y; out[b + 3] = fk.z;
+            out[b + 4] = fk.vx / vl; out[b + 5] = fk.vy / vl; out[b + 6] = fk.vz / vl;
+            out[b + 7] = 0.0;
+        }
+    }
+    var s_out: i64 = 0;
+    for i in 0..sim::MAX_STUCK {
+        if s_out >= 15 { break; }
+        let idx = (st.stuck_cursor + sim::MAX_STUCK - 1 - i) % sim::MAX_STUCK;
+        let sf = st.stuck[idx];
+        if sf.active {
+            let b = 290 + s_out * 8;
+            out[b] = 1.0;
+            out[b + 1] = sf.x - sf.dx * 0.36;
+            out[b + 2] = sf.y - sf.dy * 0.36;
+            out[b + 3] = sf.z - sf.dz * 0.36;
+            out[b + 4] = sf.dx; out[b + 5] = sf.dy; out[b + 6] = sf.dz;
+            out[b + 7] = sf.twang;
+            s_out += 1;
+        }
+    }
+    var f_out: i64 = 0;
+    for i in 0..sim::MAX_FEATHERS {
+        if f_out >= 8 { break; }
+        let idx = (st.feather_cur + sim::MAX_FEATHERS - 1 - i) % sim::MAX_FEATHERS;
+        let fb = st.feathers[idx];
+        if fb.active {
+            let b = 410 + f_out * 6;
+            out[b] = 1.0; out[b + 1] = fb.plumage;
+            out[b + 2] = fb.x; out[b + 3] = fb.y; out[b + 4] = fb.z;
+            out[b + 5] = fb.age;
+            f_out += 1;
+        }
+    }
+    var r_out: i64 = 0;
+    for i in 0..sim::MAX_RIPPLES {
+        if r_out >= 12 { break; }
+        let idx = (st.ripple_cur + sim::MAX_RIPPLES - 1 - i) % sim::MAX_RIPPLES;
+        let rp = st.ripples[idx];
+        if rp.active {
+            let b = 458 + r_out * 4;
+            out[b] = rp.x; out[b + 1] = rp.z; out[b + 2] = rp.age; out[b + 3] = rp.scale;
+            r_out += 1;
+        }
+    }
+    for i in 0..sim::MAX_HONKS {
+        let idx = (st.honk_cur + sim::MAX_HONKS - 1 - i) % sim::MAX_HONKS;
+        let hw = st.honks[idx];
+        if hw.active {
+            out[506] = 1.0; out[507] = hw.x; out[508] = hw.y; out[509] = hw.z; out[510] = hw.age;
+            break;
+        }
+    }
+}
+
+fn bake_sky_once(ctx: const gpu::DeviceContext&, k_sky: const gpu::Kernel&,
+                 d_sky: const gpu::GpuBuf<u32>&) -> f32 {
+    let args: u64[4] = [
+        gpu::buf_ptr<u32>(d_sky), gpu::arg_u32((SKY_W * SKY_H) as! u32),
+        gpu::arg_u32(SKY_W as! u32), gpu::arg_u32(SKY_H as! u32),
+    ];
+    var p = gpu::begin_compute(ctx);
+    gpu::dispatch(p, k_sky, ((SKY_W + 15) / 16) as! u32, ((SKY_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, args[..]);
+    let _, ms = gpu::end_compute(p);
+    return ms;
+}
+
+fn dispatch_forky_frame(ctx: const gpu::DeviceContext&,
+                        k_scene: const gpu::Kernel&, k_post: const gpu::Kernel&,
+                        d_sky: const gpu::GpuBuf<u32>&, d_scene: const gpu::GpuBuf<f32>&,
+                        d_col: const gpu::GpuBuf<u32>&, d_gbuf: const gpu::GpuBuf<u32>&,
+                        d_fb: const gpu::GpuBuf<u32>&,
+                        st: const sim::ForkySim&, w: i64, h: i64,
+                        scene_f: f32[:], host_fb: u32[:]) -> f32 {
+    if w <= 0 || h <= 0 || scene_f.len < SCENE_F_LEN || host_fb.len < w * h { return 0.0; }
+    let wf: f32 = w;
+    let hf: f32 = h;
+    pack_uniforms(st, wf / hf, scene_f);
+    gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
+
+    let n_px = (w * h) as! u32;
+    let gx = ((w + 15) / 16) as! u32;
+    let gy = ((h + 15) / 16) as! u32;
+    let a1: u64[10] = [
+        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+        gpu::buf_ptr<u32>(d_sky),   gpu::arg_u32((SKY_W * SKY_H) as! u32),
+        gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(SCENE_F_LEN as! u32),
+        gpu::buf_ptr<u32>(d_col),   gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_gbuf),  gpu::arg_u32(n_px),
+    ];
+    var p1 = gpu::begin_compute(ctx);
+    gpu::dispatch(p1, k_scene, gx, gy, 1, 16, 16, 1, 0, a1[..]);
+    let _, ms1 = gpu::end_compute(p1);
+
+    let a2: u64[10] = [
+        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+        gpu::buf_ptr<u32>(d_col),   gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_gbuf),  gpu::arg_u32(n_px),
+        gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(SCENE_F_LEN as! u32),
+        gpu::buf_ptr<u32>(d_fb),    gpu::arg_u32(n_px),
+    ];
+    var p2 = gpu::begin_compute(ctx);
+    gpu::dispatch(p2, k_post, gx, gy, 1, 16, 16, 1, 0, a2[..]);
+    let _, ms2 = gpu::end_compute(p2);
+
+    gpu::readback_u32s(ctx, d_fb, host_fb);
+    return ms1 + ms2;
+}

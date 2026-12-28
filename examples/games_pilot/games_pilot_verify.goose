@@ -9,6 +9,8 @@
 //   3. Strictly Black-Box P3 Livestream Evaluation on real GPU-rendered frames (static + moving bot-back recall,
 //      < 2.0% foreground bleed, DtACI latency guard, T-MAC LUT range safety).
 import std, math, time, os, gpu, vsimd, gfork_ml, gfork_opt;
+import gfork_ui from "../../packages/gfork_ui";
+import gfork_gfx from "../../packages/gfork_gfx";
 import world;
 import gsim;
 import render_gpu;

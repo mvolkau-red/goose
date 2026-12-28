@@ -1,0 +1,261 @@
+// Portable `#gpu::kernel`-Callable Procedural Math, 2D/3D SDFs, Procedural Noise,
+// Nyquist-Gated FBM, Toksvig Roughness, Cel Shading & Compact Octahedral G-Buffer Packing
+// (`packages/gfork_gfx/math_sdf.goose`)
+namespace gfork_gfx;
+
+import math;
+
+pure inline fn f_min(a: f32, b: f32) -> f32 = if a < b { a } else { b };
+pure inline fn f_max(a: f32, b: f32) -> f32 = if a > b { a } else { b };
+pure inline fn f_abs(a: f32) -> f32 = if a < 0.0 { -a } else { a };
+// NaN-safe clamp: `f_clamp(NaN, lo, hi) == lo` (since `NaN > lo` is false -> returns `lo`, then `lo < hi` -> `lo`).
+pure inline fn f_clamp(x: f32, lo: f32, hi: f32) -> f32 = f_min(f_max(x, lo), hi);
+pure inline fn f_clamp01(x: f32) -> f32 = f_clamp(x, 0.0, 1.0);
+pure inline fn f_mix(a: f32, b: f32, t: f32) -> f32 = a + (b - a) * t;
+pure inline fn f_pow2(x: f32) -> f32 = x * x;
+pure inline fn f_pow3(x: f32) -> f32 = x * x * x;
+pure inline fn f_pow4(x: f32) -> f32 { let s = x * x; return s * s; }
+pure inline fn f_pow8(x: f32) -> f32 { let s = x * x; let q = s * s; return q * q; }
+pure inline fn f_pow16(x: f32) -> f32 { let s = x * x; let q = s * s; let o = q * q; return o * o; }
+pure inline fn f_pow32(x: f32) -> f32 { let o = f_pow16(x); return o * o; }
+
+// Pure GPU-safe `atan2` (no extern call; max error < 0.004 rad across full [-pi, pi])
+pure inline fn f_atan2(y: f32, x: f32) -> f32 {
+    let ax = f_abs(x);
+    let ay = f_abs(y);
+    let mx = f_max(ax, ay);
+    if mx < 1.0e-6 { return 0.0; }
+    let mn = f_min(ax, ay);
+    let a = mn / mx;
+    let s = a * a;
+    var r = ((-0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * a + a;
+    if ay > ax { r = 1.5707963 - r; }
+    if x < 0.0 { r = 3.14159265 - r; }
+    return if y < 0.0 { -r } else { r };
+}
+
+// Pure GPU-safe `asin` (Abramowitz & Stegun 4.4.45; max error < 1.5e-5)
+pure inline fn f_asin(x_in: f32) -> f32 {
+    let x = f_clamp(x_in, -1.0, 1.0);
+    let a = f_abs(x);
+    let r = 1.5707963 - sqrt(f_max(0.0, 1.0 - a)) * (1.5707288 + a * (-0.2121144 + a * (0.0742610 - 0.0187293 * a)));
+    return if x < 0.0 { -r } else { r };
+}
+
+pure inline fn px_r(p: u32) -> f32 = ((p >> 16) & 255) * (1.0 / 255.0);
+pure inline fn px_g(p: u32) -> f32 = ((p >> 8)  & 255) * (1.0 / 255.0);
+pure inline fn px_b(p: u32) -> f32 = (p & 255) * (1.0 / 255.0);
+
+pure inline fn f_fract(x: f32) -> f32 = x - floor(x);
+
+pure inline fn f_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let d = e1 - e0;
+    let ad = f_abs(d);
+    let sd = if ad < 1.0e-5 { if d < 0.0 { -1.0e-5 } else { 1.0e-5 } } else { d };
+    let t = f_clamp01((x - e0) / sd);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// IQ polynomial smooth minimum (`k > 0`) & smooth maximum for organic SDF blending.
+pure inline fn f_smin(a: f32, b: f32, k: f32) -> f32 {
+    let kk = f_max(1.0e-5, k);
+    let h = f_max(kk - f_abs(a - b), 0.0) / kk;
+    return f_min(a, b) - h * h * kk * 0.25;
+}
+
+pure inline fn f_smax(a: f32, b: f32, k: f32) -> f32 = -f_smin(-a, -b, k);
+
+// 2D Analytic SDFs (AA HUDs, reticles, decals, UI badges)
+pure inline fn sd_box2d(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let qx = f_abs(px) - bx + r;
+    let qy = f_abs(py) - by + r;
+    let ox = f_max(qx, 0.0);
+    let oy = f_max(qy, 0.0);
+    return sqrt(ox * ox + oy * oy) + f_min(f_max(qx, qy), 0.0) - r;
+}
+
+pure inline fn sd_seg2d(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax; let pay = py - ay;
+    let bax = bx - ax; let bay = by - ay;
+    let h = f_clamp01((pax * bax + pay * bay) / f_max(1.0e-6, bax * bax + bay * bay));
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    return sqrt(dx * dx + dy * dy);
+}
+
+// 3D Analytic SDFs (articulated characters, props, foliage puffs, weapons)
+pure inline fn sd_sphere(px: f32, py: f32, pz: f32, r: f32) -> f32 =
+    sqrt(px * px + py * py + pz * pz) - r;
+
+pure inline fn sd_capsule(px: f32, py: f32, pz: f32,
+                          ax: f32, ay: f32, az: f32,
+                          bx: f32, by: f32, bz: f32, r: f32) -> f32 {
+    let pax = px - ax; let pay = py - ay; let paz = pz - az;
+    let bax = bx - ax; let bay = by - ay; let baz = bz - az;
+    let h = f_clamp01((pax * bax + pay * bay + paz * baz) / f_max(1.0e-6, bax * bax + bay * bay + baz * baz));
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    let dz = paz - baz * h;
+    return sqrt(dx * dx + dy * dy + dz * dz) - r;
+}
+
+pure inline fn sd_ellipsoid(px: f32, py: f32, pz: f32, rx: f32, ry: f32, rz: f32) -> f32 {
+    let irx = 1.0 / f_max(1.0e-4, rx);
+    let iry = 1.0 / f_max(1.0e-4, ry);
+    let irz = 1.0 / f_max(1.0e-4, rz);
+    let q0x = px * irx; let q0y = py * iry; let q0z = pz * irz;
+    let k0 = sqrt(q0x * q0x + q0y * q0y + q0z * q0z);
+    let q1x = q0x * irx; let q1y = q0y * iry; let q1z = q0z * irz;
+    let k1 = sqrt(q1x * q1x + q1y * q1y + q1z * q1z);
+    return k0 * (k0 - 1.0) / f_max(1.0e-5, k1);
+}
+
+pure inline fn sd_round_box(px: f32, py: f32, pz: f32, bx: f32, by: f32, bz: f32, r: f32) -> f32 {
+    let qx = f_abs(px) - bx + r;
+    let qy = f_abs(py) - by + r;
+    let qz = f_abs(pz) - bz + r;
+    let ox = f_max(qx, 0.0);
+    let oy = f_max(qy, 0.0);
+    let oz = f_max(qz, 0.0);
+    return sqrt(ox * ox + oy * oy + oz * oz) + f_min(f_max(qx, f_max(qy, qz)), 0.0) - r;
+}
+
+// Fast GPU-safe hash & value noise (sin-free integer/rational mix for deterministic SPIR-V/PTX parity)
+pure inline fn hash21(x: f32, y: f32) -> f32 {
+    let px = f_fract(x * 0.1031);
+    let py = f_fract(y * 0.1030);
+    let pz = f_fract(x * 0.0973);
+    let d = px * (py + 33.33) + py * (pz + 33.33) + pz * (px + 33.33);
+    return f_fract((px + d + py + d) * (pz + d));
+}
+
+pure inline fn hash31(x: f32, y: f32, z: f32) -> f32 {
+    let px = f_fract(x * 0.1031);
+    let py = f_fract(y * 0.1030);
+    let pz = f_fract(z * 0.0973);
+    let d = px * (py + 33.33) + py * (pz + 33.33) + pz * (px + 33.33);
+    return f_fract(((px + d) + (py + d)) * (pz + d));
+}
+
+pure inline fn vnoise2(x: f32, y: f32) -> f32 {
+    let ix = floor(x); let iy = floor(y);
+    let fx = x - ix; let fy = y - iy;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let a = hash21(ix,       iy);
+    let b = hash21(ix + 1.0, iy);
+    let c = hash21(ix,       iy + 1.0);
+    let d = hash21(ix + 1.0, iy + 1.0);
+    return f_mix(f_mix(a, b, ux), f_mix(c, d, ux), uy);
+}
+
+pure inline fn vnoise3(x: f32, y: f32, z: f32) -> f32 {
+    let ix = floor(x); let iy = floor(y); let iz = floor(z);
+    let fx = x - ix; let fy = y - iy; let fz = z - iz;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let uz = fz * fz * (3.0 - 2.0 * fz);
+    let n000 = hash31(ix,       iy,       iz);
+    let n100 = hash31(ix + 1.0, iy,       iz);
+    let n010 = hash31(ix,       iy + 1.0, iz);
+    let n110 = hash31(ix + 1.0, iy + 1.0, iz);
+    let n001 = hash31(ix,       iy,       iz + 1.0);
+    let n101 = hash31(ix + 1.0, iy,       iz + 1.0);
+    let n011 = hash31(ix,       iy + 1.0, iz + 1.0);
+    let n111 = hash31(ix + 1.0, iy + 1.0, iz + 1.0);
+    let z0 = f_mix(f_mix(n000, n100, ux), f_mix(n010, n110, ux), uy);
+    let z1 = f_mix(f_mix(n001, n101, ux), f_mix(n011, n111, ux), uy);
+    return f_mix(z0, z1, uz);
+}
+
+pure inline fn fbm2(x: f32, y: f32) -> f32 {
+    let a = vnoise2(x, y) * 0.52;
+    let b = vnoise2(x * 2.03 + 17.1, y * 2.03 + 9.4) * 0.28;
+    let c = vnoise2(x * 4.07 + 31.7, y * 4.07 + 43.2) * 0.14;
+    let d = vnoise2(x * 8.11 + 59.3, y * 8.11 + 21.8) * 0.06;
+    return a + b + c + d;
+}
+
+pure inline fn fbm3(x: f32, y: f32, z: f32) -> f32 {
+    let a = vnoise3(x, y, z) * 0.54;
+    let b = vnoise3(x * 2.02 + 13.7, y * 2.02 + 7.3, z * 2.02 + 19.1) * 0.28;
+    let c = vnoise3(x * 4.05 + 29.4, y * 4.05 + 41.2, z * 4.05 + 11.8) * 0.18;
+    return a + b + c;
+}
+
+// Nyquist-gated 3-octave FBM (eliminates sub-pixel texture moire at grazing/distant hits)
+pure inline fn fbm2_px(x: f32, y: f32, px: f32, base_f: f32) -> f32 {
+    let w1 = 1.0 - f_smoothstep(0.28, 0.72, px * base_f);
+    let w2 = 1.0 - f_smoothstep(0.28, 0.72, px * base_f * 2.03);
+    let w3 = 1.0 - f_smoothstep(0.28, 0.72, px * base_f * 4.09);
+    var acc: f32 = 0.5;
+    if w1 > 0.01 { acc += (vnoise2(x, y) - 0.5) * 0.56 * w1; }
+    if w2 > 0.01 { acc += (vnoise2(x * 2.03 + 11.7, y * 2.03 + 5.3) - 0.5) * 0.28 * w2; }
+    if w3 > 0.01 { acc += (vnoise2(x * 4.09 + 29.1, y * 4.09 + 19.7) - 0.5) * 0.16 * w3; }
+    return acc;
+}
+
+// Exact GGX Toksvig normal-variance-to-roughness folding
+pure inline fn toksvig_rough(r0: f32, slope_var: f32) -> f32 {
+    let a2 = r0 * r0 * r0 * r0;
+    return sqrt(sqrt(f_clamp(a2 + slope_var, 0.002, 0.96)));
+}
+
+// Crisp cellular Voronoi ridge distance (`F2 - F1`) for anime water caustics & cloud billows
+pure inline fn voronoi_caustic2(x: f32, y: f32, t: f32) -> f32 {
+    let ix = floor(x); let iy = floor(y);
+    let fx = x - ix; let fy = y - iy;
+    var f1: f32 = 8.0;
+    var f2: f32 = 8.0;
+    for oy in -1..2 {
+        for ox in -1..2 {
+            let cx = ix + ox;
+            let cy = iy + oy;
+            let h1 = hash21(cx, cy);
+            let h2 = hash21(cx + 37.2, cy + 91.7);
+            let px = ox + 0.5 + 0.36 * sin(t * 1.15 + h1 * 6.28318) - fx;
+            let py = oy + 0.5 + 0.36 * cos(t * 1.05 + h2 * 6.28318) - fy;
+            let d = px * px + py * py;
+            if d < f1 { f2 = f1; f1 = d; }
+            else if d < f2 { f2 = d; }
+        }
+    }
+    return f_clamp01(1.0 - f_smoothstep(0.02, 0.24, sqrt(f2) - sqrt(f1)));
+}
+
+// 3-band Makoto Shinkai / Studio Ghibli cel-shading light ramp (never harsh aliasing, never muddy!)
+pure inline fn cel_band3(ndotl: f32) -> f32 {
+    let b1 = f_smoothstep(-0.08, 0.06, ndotl);
+    let b2 = f_smoothstep(0.42, 0.56, ndotl);
+    return 0.18 + 0.44 * b1 + 0.38 * b2;
+}
+
+// Compact BGRA8 (`0xFFRRGGBB`) pixel packing & unpacking
+pure inline fn pack_bgra_f32(r: f32, g: f32, b: f32) -> u32 {
+    let ri = f_clamp(r * 255.0 + 0.5, 0.0, 255.0) as! u32;
+    let gi = f_clamp(g * 255.0 + 0.5, 0.0, 255.0) as! u32;
+    let bi = f_clamp(b * 255.0 + 0.5, 0.0, 255.0) as! u32;
+    return 0xFF000000 | (ri << 16) | (gi << 8) | bi;
+}
+
+// Compact 32-bit G-Buffer packer for Pass 1 -> Pass 2 anime outlines & depth-occluded lens flare:
+//   bits  0..15: quantized depth (`0..65535`, range `0..160 m`, `65535 = sky`)
+//   bits 16..20: octahedral normal X (`0..31`)
+//   bits 21..25: octahedral normal Y (`0..31`)
+//   bits 26..31: outline entity/material ID (`0..63`, `0 = sky/water/no-outline`)
+pure inline fn pack_gbuf_anime(depth: f32, nx: f32, ny: f32, nz: f32, oid: u32) -> u32 {
+    let d16 = f_clamp(depth * (65534.0 / 160.0), 0.0, 65535.0) as! u32;
+    let l1 = f_max(1.0e-5, f_abs(nx) + f_abs(ny) + f_abs(nz));
+    var ox = nx / l1;
+    var oy = ny / l1;
+    if nz < 0.0 {
+        let sx: f32 = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sy: f32 = if oy >= 0.0 { 1.0 } else { -1.0 };
+        let tx = (1.0 - f_abs(oy)) * sx;
+        let ty = (1.0 - f_abs(ox)) * sy;
+        ox = tx; oy = ty;
+    }
+    let qx = f_clamp((ox * 0.5 + 0.5) * 31.0 + 0.5, 0.0, 31.0) as! u32;
+    let qy = f_clamp((oy * 0.5 + 0.5) * 31.0 + 0.5, 0.0, 31.0) as! u32;
+    return (d16 & 65535) | ((qx & 31) << 16) | ((qy & 31) << 21) | ((oid & 63) << 26);
+}

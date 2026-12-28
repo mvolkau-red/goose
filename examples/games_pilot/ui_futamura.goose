@@ -5,36 +5,25 @@
 //     (ON/OFF, Split, Matte), Ad Blend Mood, Fixed Ad Presets, and Live Keyboard Custom Headline/Subline Editing!
 namespace ui_futamura;
 
-import std, comptime;
-import ui_layout;
-import p3_ml;
+import std, gfork_ui;
+import ui_baked;
 
 const MENU_ROWS: i64 = 11;
 
-#insert #run emit(ui_layout::bake_menu_layout()[..]);
+pure inline fn slot_rect_px(slot: i64, w: i64, h: i64) -> gfork_ui::UiRect =
+    gfork_ui::rect_from_milli(ui_baked::UI_SLOTS_M[..], clamp(slot, 0, 12), w, h);
 
-pure inline fn rect_from_milli(tbl: const i64[:], idx: i64, w: i64, h: i64) -> ui_layout::UiRect {
-    let b = idx * 4;
-    return ui_layout::UiRect {
-        x: (tbl[b + 0] * w) / 1000, y: (tbl[b + 1] * h) / 1000,
-        w: (tbl[b + 2] * w) / 1000, h: (tbl[b + 3] * h) / 1000,
-    };
-}
+pure inline fn card_rect_px(w: i64, h: i64) -> gfork_ui::UiRect =
+    gfork_ui::rect_from_milli(ui_baked::UI_CARD_M[..], 0, w, h);
 
-pure inline fn slot_rect_px(slot: i64, w: i64, h: i64) -> ui_layout::UiRect =
-    rect_from_milli(UI_SLOTS_M[..], clamp(slot, 0, 12), w, h);
+pure inline fn pause_btn_px(idx: i64, w: i64, h: i64) -> gfork_ui::UiRect =
+    gfork_ui::rect_from_milli(ui_baked::UI_PAUSE_ROW_M[..], clamp(idx, 0, 1), w, h);
 
-pure inline fn card_rect_px(w: i64, h: i64) -> ui_layout::UiRect =
-    rect_from_milli(UI_CARD_M[..], 0, w, h);
+pure inline fn replay_bar_px(w: i64, h: i64) -> gfork_ui::UiRect =
+    gfork_ui::rect_from_milli(ui_baked::UI_REPLAY_BAR_M[..], 0, w, h);
 
-pure inline fn pause_btn_px(idx: i64, w: i64, h: i64) -> ui_layout::UiRect =
-    rect_from_milli(UI_PAUSE_ROW_M[..], clamp(idx, 0, 1), w, h);
-
-pure inline fn replay_bar_px(w: i64, h: i64) -> ui_layout::UiRect =
-    rect_from_milli(UI_REPLAY_BAR_M[..], 0, w, h);
-
-pure inline fn replay_slot_px(idx: i64, w: i64, h: i64) -> ui_layout::UiRect =
-    rect_from_milli(UI_REPLAY_SLOTS_M[..], clamp(idx, 0, 3), w, h);
+pure inline fn replay_slot_px(idx: i64, w: i64, h: i64) -> gfork_ui::UiRect =
+    gfork_ui::rect_from_milli(ui_baked::UI_REPLAY_SLOTS_M[..], clamp(idx, 0, 3), w, h);
 
 // ============================================================================
 // 1. Interactive Game, Recorder & Replay-Player State (Zero-Alloc Fixed Buffers)
@@ -162,7 +151,7 @@ fn menu_handle_input(m: MenuState&, w: i64, h: i64,
                 m.custom_h2_len -= 1; m.ad_dirty = true; m.ad_preset = 5;
             }
         }
-        for i in 0..n_chars {
+        for i in 0..min(max(0, n_chars), chars.len) {
             let c = to_upper_ascii((chars[i] & 127) as! u8);
             if !is_allowed_ad_char(c) { continue; }
             if m.editing_field == 1 && m.custom_h1_len < 16 {
@@ -194,8 +183,8 @@ fn menu_handle_input(m: MenuState&, w: i64, h: i64,
     for r in 0..MENU_ROWS {
         let rr = slot_rect_px(r + 1, w, h);
         if r == 10 && m.screen == SCREEN_PAUSE {
-            let in_p0 = ui_layout::rect_contains(pause_btn_px(0, w, h), mx, my);
-            let in_p1 = ui_layout::rect_contains(pause_btn_px(1, w, h), mx, my);
+            let in_p0 = gfork_ui::rect_contains(pause_btn_px(0, w, h), mx, my);
+            let in_p1 = gfork_ui::rect_contains(pause_btn_px(1, w, h), mx, my);
             if in_p0 || in_p1 {
                 if mouse_moved || click_l {
                     m.focus_row = r;
@@ -206,7 +195,7 @@ fn menu_handle_input(m: MenuState&, w: i64, h: i64,
                     clicked_pause_quit = in_p1;
                 }
             }
-        } else if ui_layout::rect_contains(rr, mx, my) {
+        } else if gfork_ui::rect_contains(rr, mx, my) {
             if mouse_moved || click_l { m.focus_row = r; }
             if click_l {
                 clicked_row = r;
@@ -254,48 +243,26 @@ fn replay_handle_input(m: MenuState&, w: i64, h: i64,
     if (nav & (1 << 2)) != 0 { m.replay_seek_dt = -240; }            // Left (-2s)
     if (nav & (1 << 3)) != 0 { m.replay_seek_dt = 240; }             // Right (+2s)
     if !click_l { return; }
-    if ui_layout::rect_contains(replay_slot_px(0, w, h), mx, my) {
+    if gfork_ui::rect_contains(replay_slot_px(0, w, h), mx, my) {
         m.replay_paused = !m.replay_paused;
-    } else if ui_layout::rect_contains(replay_slot_px(1, w, h), mx, my) {
+    } else if gfork_ui::rect_contains(replay_slot_px(1, w, h), mx, my) {
         let tr = replay_slot_px(1, w, h);
         m.replay_seek_frac = clamp((mx - tr.x) / max(1.0, tr.w * 1.0), 0.0, 1.0);
-    } else if ui_layout::rect_contains(replay_slot_px(2, w, h), mx, my) {
+    } else if gfork_ui::rect_contains(replay_slot_px(2, w, h), mx, my) {
         m.replay_speed = (m.replay_speed + 1) % 3;
-    } else if ui_layout::rect_contains(replay_slot_px(3, w, h), mx, my) {
+    } else if gfork_ui::rect_contains(replay_slot_px(3, w, h), mx, my) {
         m.embed_mode = if m.embed_mode == EMBED_OFF { EMBED_LIVE } else { EMBED_OFF };
     }
 }
 
 // ============================================================================
-// 2. Calm Frosted-Glass Immediate-Mode Software Renderer
+// 2. Calm Frosted-Glass Immediate-Mode Software Renderer (backed by `gfork_ui`)
 // ============================================================================
-pure inline fn blend_px(dst: u32, r: i64, g: i64, b: i64, a256: i64) -> u32 {
-    let ia = 256 - a256;
-    let dr: i64 = (dst >> 16) & 255;
-    let dg: i64 = (dst >> 8) & 255;
-    let db: i64 = dst & 255;
-    let rr = clamp((dr * ia + r * a256) >> 8, 0, 255) as! u32;
-    let rg = clamp((dg * ia + g * a256) >> 8, 0, 255) as! u32;
-    let rb = clamp((db * ia + b * a256) >> 8, 0, 255) as! u32;
-    return 0xFF000000 | (rr << 16) | (rg << 8) | rb;
-}
+fn fill_rect_alpha(fb: u32[:], w: i64, h: i64, r: gfork_ui::UiRect, cr: i64, cg: i64, cb: i64, a256: i64) =
+    gfork_ui::fill_rect_alpha(fb, w, h, r, cr, cg, cb, a256);
 
-fn fill_rect_alpha(fb: u32[:], w: i64, h: i64, r: ui_layout::UiRect, cr: i64, cg: i64, cb: i64, a256: i64) {
-    let x0 = clamp(r.x, 0, w); let x1 = clamp(r.x + r.w, 0, w);
-    let y0 = clamp(r.y, 0, h); let y1 = clamp(r.y + r.h, 0, h);
-    for y in y0..y1 {
-        let row = y * w;
-        for x in x0..x1 { fb[row + x] = blend_px(fb[row + x], cr, cg, cb, a256); }
-    }
-}
-
-fn stroke_rect(fb: u32[:], w: i64, h: i64, r: ui_layout::UiRect, col: u32) {
-    if r.w < 2 || r.h < 2 { return; }
-    let x0 = clamp(r.x, 0, w - 1); let x1 = clamp(r.x + r.w - 1, 0, w - 1);
-    let y0 = clamp(r.y, 0, h - 1); let y1 = clamp(r.y + r.h - 1, 0, h - 1);
-    for x in x0..(x1 + 1) { fb[y0 * w + x] = col; fb[y1 * w + x] = col; }
-    for y in y0..(y1 + 1) { fb[y * w + x0] = col; fb[y * w + x1] = col; }
-}
+fn stroke_rect(fb: u32[:], w: i64, h: i64, r: gfork_ui::UiRect, col: u32) =
+    gfork_ui::stroke_rect(fb, w, h, r, col);
 
 pure fn diff_name(d: i64) -> const u8[:] =
     if d == 0 { "RECRUIT" } else if d == 2 { "NIGHTMARE" } else { "VETERAN" };
@@ -336,7 +303,7 @@ fn fmt_mmss(sec: i64, out: u8[5]&) {
 
 fn render_menu_overlay(fb: u32[:], w: i64, h: i64, m: const MenuState&,
                        frags: i32, deaths: i32, target_frags: i32, match_won: bool) {
-    fill_rect_alpha(fb, w, h, ui_layout::UiRect { x: 0, y: 0, w: w, h: h }, 12, 15, 19, 156);
+    fill_rect_alpha(fb, w, h, gfork_ui::UiRect { x: 0, y: 0, w: w, h: h }, 12, 15, 19, 156);
     let card = card_rect_px(w, h);
     fill_rect_alpha(fb, w, h, card, 18, 22, 27, 232);
     stroke_rect(fb, w, h, card, 0xFF8C734B);
@@ -348,26 +315,26 @@ fn render_menu_overlay(fb: u32[:], w: i64, h: i64, m: const MenuState&,
         let hdr = slot_rect_px(0, w, h);
         let title = if match_won { "MATCH VICTORY" } else { "MATCH OVER" };
         let tcol: u32 = if match_won { 0xFFD8B878 } else { 0xFFC86858 };
-        p3_ml::draw_text_bgra(fb, w, h, hdr.x + 12, hdr.y + 8, sc_hdr, title, tcol);
+        gfork_ui::draw_text_bgra(fb, w, h, hdr.x + 12, hdr.y + 8, sc_hdr, title, tcol);
         let s1 = str("FRAGS: ", frags, " / ", target_frags, "   DEATHS: ", deaths);
         let r2 = slot_rect_px(2, w, h);
-        p3_ml::draw_text_bgra(fb, w, h, r2.x + 12, r2.y + 8, sc + 1, s1[..], 0xFFDCD8CE);
+        gfork_ui::draw_text_bgra(fb, w, h, r2.x + 12, r2.y + 8, sc + 1, s1[..], 0xFFDCD8CE);
         let r3 = slot_rect_px(3, w, h);
         let s2 = str("DIFFICULTY: ", diff_name(m.difficulty), "   OPPONENTS: ", m.bot_count);
-        p3_ml::draw_text_bgra(fb, w, h, r3.x + 12, r3.y + 8, sc, s2[..], 0xFFAAB4BC);
+        gfork_ui::draw_text_bgra(fb, w, h, r3.x + 12, r3.y + 8, sc, s2[..], 0xFFAAB4BC);
         let r5 = slot_rect_px(5, w, h);
         fill_rect_alpha(fb, w, h, r5, 62, 52, 34, 210);
         stroke_rect(fb, w, h, r5, 0xFFC8A464);
-        p3_ml::draw_text_bgra(fb, w, h, r5.x + 14, r5.y + r5.h / 2 - 4 * sc, sc, "ENTER / CLICK: PLAY AGAIN   |   ESC: MENU", 0xFFEAE2D0);
+        gfork_ui::draw_text_bgra(fb, w, h, r5.x + 14, r5.y + r5.h / 2 - 4 * sc, sc, "ENTER / CLICK: PLAY AGAIN   |   ESC: MENU", 0xFFEAE2D0);
         return;
     }
 
     let hdr = slot_rect_px(0, w, h);
-    p3_ml::draw_text_bgra(fb, w, h, hdr.x + 4, hdr.y + 2, sc_hdr, "SECTOR-09 // ARENA", 0xFFE2D8C4);
+    gfork_ui::draw_text_bgra(fb, w, h, hdr.x + 4, hdr.y + 2, sc_hdr, "SECTOR-09 // ARENA", 0xFFE2D8C4);
     let sub = if m.screen == SCREEN_START { "FUTAMURA ZERO-TRAP UI + REPLAY PLAYER + LIVE AD HOOD" }
               else if m.replay_active { "REPLAY PAUSED - EDIT ADS OR HOOD LIVE, ESC TO RESUME" }
               else { "PAUSED - EDIT ADS OR SETTINGS LIVE, ESC TO RESUME" };
-    p3_ml::draw_text_bgra(fb, w, h, hdr.x + 4, hdr.y + 10 * sc_hdr + 3, 1, sub, 0xFF98A4AE);
+    gfork_ui::draw_text_bgra(fb, w, h, hdr.x + 4, hdr.y + 10 * sc_hdr + 3, 1, sub, 0xFF98A4AE);
 
     for r in 0..MENU_ROWS {
         let rr = slot_rect_px(r + 1, w, h);
@@ -395,58 +362,58 @@ fn render_menu_overlay(fb: u32[:], w: i64, h: i64, m: const MenuState&,
             let lbl = if m.screen == SCREEN_START { "> START MATCH" }
                       else if m.replay_active { "> RESUME REPLAY" }
                       else { "> RESUME MATCH" };
-            p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, lbl, 0xFFE8C882);
+            gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, lbl, 0xFFE8C882);
         } else if r == 1 {
             if m.replay_active {
-                p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "> EXIT REPLAY TO MENU", 0xFFD8B878);
+                gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "> EXIT REPLAY TO MENU", 0xFFD8B878);
             } else if m.has_replay {
                 var tb: u8[5] = [0; 5];
                 fmt_mmss(m.replay_sec, tb);
                 let s = str("> PLAY RECORDING (", tb[..], ")");
-                p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, s[..], 0xFF9EC8B8);
+                gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, s[..], 0xFF9EC8B8);
             } else {
-                p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "PLAY RECORDING (NONE YET)", 0xFF6B747E);
+                gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "PLAY RECORDING (NONE YET)", 0xFF6B747E);
             }
         } else if r == 2 {
-            p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "RECORD MATCH [F5]", lcol);
+            gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "RECORD MATCH [F5]", lcol);
             let s = if m.record_enabled { "< ON: AUTO-SAVE >" } else { "< OFF >" };
-            p3_ml::draw_text_bgra(fb, w, h, vx, ty, sc, s, if m.record_enabled { 0xFFE29278 } else { vcol });
+            gfork_ui::draw_text_bgra(fb, w, h, vx, ty, sc, s, if m.record_enabled { 0xFFE29278 } else { vcol });
         } else if r == 3 {
-            p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "DIFFICULTY", lcol);
+            gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "DIFFICULTY", lcol);
             let s = str("< ", diff_name(m.difficulty), " >");
-            p3_ml::draw_text_bgra(fb, w, h, vx, ty, sc, s[..], vcol);
+            gfork_ui::draw_text_bgra(fb, w, h, vx, ty, sc, s[..], vcol);
         } else if r == 4 {
-            p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "AI OPPONENTS", lcol);
+            gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "AI OPPONENTS", lcol);
             let s = str("< ", m.bot_count, " BOTS >");
-            p3_ml::draw_text_bgra(fb, w, h, vx, ty, sc, s[..], vcol);
+            gfork_ui::draw_text_bgra(fb, w, h, vx, ty, sc, s[..], vcol);
         } else if r == 5 {
-            p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "AD EMBED HOOD", lcol);
+            gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "AD EMBED HOOD", lcol);
             let s = str("< ", embed_name(m.embed_mode), " >");
-            p3_ml::draw_text_bgra(fb, w, h, vx, ty, sc, s[..], vcol);
+            gfork_ui::draw_text_bgra(fb, w, h, vx, ty, sc, s[..], vcol);
         } else if r == 6 {
-            p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "AD BLEND MOOD", lcol);
+            gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "AD BLEND MOOD", lcol);
             let s = str("< ", mood_name(m.blend_mood), " >");
-            p3_ml::draw_text_bgra(fb, w, h, vx, ty, sc, s[..], vcol);
+            gfork_ui::draw_text_bgra(fb, w, h, vx, ty, sc, s[..], vcol);
         } else if r == 7 {
-            p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "AD CREATIVE", lcol);
+            gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "AD CREATIVE", lcol);
             let s = str("< ", preset_name(m.ad_preset), " >");
-            p3_ml::draw_text_bgra(fb, w, h, vx, ty, sc, s[..], vcol);
+            gfork_ui::draw_text_bgra(fb, w, h, vx, ty, sc, s[..], vcol);
         } else if r == 8 {
-            p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "CUSTOM HEADLINE", lcol);
+            gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "CUSTOM HEADLINE", lcol);
             var txt: u8[24] = [0; 24];
             var n_t = min(m.custom_h1_len, 22);
             for i in 0..n_t { txt[i] = m.custom_h1[i]; }
             if editing && ((m.cursor_blink / 18) & 1) == 0 { txt[n_t] = '|'; n_t += 1; }
-            p3_ml::draw_text_bgra(fb, w, h, vx, ty, sc, txt[0..n_t], vcol);
+            gfork_ui::draw_text_bgra(fb, w, h, vx, ty, sc, txt[0..n_t], vcol);
         } else if r == 9 {
-            p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "CUSTOM SUBLINE", lcol);
+            gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "CUSTOM SUBLINE", lcol);
             var txt: u8[28] = [0; 28];
             var n_t = min(m.custom_h2_len, 26);
             for i in 0..n_t { txt[i] = m.custom_h2[i]; }
             if editing && ((m.cursor_blink / 18) & 1) == 0 { txt[n_t] = '|'; n_t += 1; }
-            p3_ml::draw_text_bgra(fb, w, h, vx, ty, sc, txt[0..n_t], vcol);
+            gfork_ui::draw_text_bgra(fb, w, h, vx, ty, sc, txt[0..n_t], vcol);
         } else if m.screen == SCREEN_START {
-            p3_ml::draw_text_bgra(fb, w, h, lx, ty, sc, "QUIT TO DESKTOP", 0xFFC88A78);
+            gfork_ui::draw_text_bgra(fb, w, h, lx, ty, sc, "QUIT TO DESKTOP", 0xFFC88A78);
         } else {
             // Futamura `split_h` proved 2-button Pause Row (`UI_PAUSE_ROW_M[0..1]`)!
             let b0 = pause_btn_px(0, w, h);
@@ -457,15 +424,15 @@ fn render_menu_overlay(fb: u32[:], w: i64, h: i64, m: const MenuState&,
             stroke_rect(fb, w, h, b0, if sel0 { 0xFFC4A060 } else { 0xFF424A54 });
             fill_rect_alpha(fb, w, h, b1, if sel1 { 58 } else { 28 }, if sel1 { 36 } else { 33 }, if sel1 { 34 } else { 39 }, 204);
             stroke_rect(fb, w, h, b1, if sel1 { 0xFFD88878 } else { 0xFF424A54 });
-            p3_ml::draw_text_bgra(fb, w, h, b0.x + 10, ty, sc, if m.replay_active { "RESTART REPLAY" } else { "RESTART MATCH" },
+            gfork_ui::draw_text_bgra(fb, w, h, b0.x + 10, ty, sc, if m.replay_active { "RESTART REPLAY" } else { "RESTART MATCH" },
                                   if sel0 { 0xFFE4BC74 } else { 0xFFCFD6DC });
-            p3_ml::draw_text_bgra(fb, w, h, b1.x + 10, ty, sc, "QUIT TO DESKTOP",
+            gfork_ui::draw_text_bgra(fb, w, h, b1.x + 10, ty, sc, "QUIT TO DESKTOP",
                                   if sel1 { 0xFFD88878 } else { 0xFFC88A78 });
         }
     }
 
     let ftr = slot_rect_px(12, w, h);
-    p3_ml::draw_text_bgra(fb, w, h, ftr.x + 4, ftr.y + 4, 1,
+    gfork_ui::draw_text_bgra(fb, w, h, ftr.x + 4, ftr.y + 4, 1,
                           "PLAY: T=AD HOOD, TAB=SPLIT, F5=REC, ESC=MENU | REPLAY: SPC=PLAY, LEFT/RIGHT=SEEK",
                           0xFF94A0AA);
 }
@@ -477,7 +444,7 @@ fn render_play_hud_bar(fb: u32[:], w: i64, h: i64, m: const MenuState&,
                        is_rec: bool, rec_sec: i64) {
     let bw = min(w - 24, 680);
     let bx = (w - bw) / 2;
-    let bar = ui_layout::UiRect { x: bx, y: 10, w: bw, h: 24 };
+    let bar = gfork_ui::UiRect { x: bx, y: 10, w: bw, h: 24 };
     fill_rect_alpha(fb, w, h, bar, 16, 20, 25, 178);
     stroke_rect(fb, w, h, bar, if is_rec { 0xFFB85848 } else { 0xFF6B5D45 });
     var rb: u8[5] = [0; 5];
@@ -489,18 +456,18 @@ fn render_play_hud_bar(fb: u32[:], w: i64, h: i64, m: const MenuState&,
         str("FRAGS ", frags, "/", target_frags, " | D ", deaths, " | ", diff_name(m.difficulty),
             " | BOTS ", m.bot_count, " | [T] AD HOOD: ", embed_short(m.embed_mode), " | [ESC] MENU")
     };
-    p3_ml::draw_text_bgra(fb, w, h, bx + 10, 18, 1, top[..], if is_rec { 0xFFF0D4C8 } else { 0xFFDCD6C8 });
+    gfork_ui::draw_text_bgra(fb, w, h, bx + 10, 18, 1, top[..], if is_rec { 0xFFF0D4C8 } else { 0xFFDCD6C8 });
 
     let st_s = str("HP ", hp, "  AR ", armor, "  RL ", clip, "/4 (", ammo, ")");
-    p3_ml::draw_text_bgra(fb, w, h, (w * 26) / 1000, (h * 775) / 1000, 1, st_s[..], 0xFFD2C8B2);
+    gfork_ui::draw_text_bgra(fb, w, h, (w * 26) / 1000, (h * 775) / 1000, 1, st_s[..], 0xFFD2C8B2);
 
     if !player_alive {
         let rt10 = max(0, (respawn_t * 10.0) as! i64);
-        let dead_r = ui_layout::UiRect { x: w / 2 - 140, y: h / 2 - 24, w: 280, h: 48 };
+        let dead_r = gfork_ui::UiRect { x: w / 2 - 140, y: h / 2 - 24, w: 280, h: 48 };
         fill_rect_alpha(fb, w, h, dead_r, 34, 16, 16, 210);
         stroke_rect(fb, w, h, dead_r, 0xFFB86252);
         let ds = str("ELIMINATED - RESPAWN ", rt10 / 10, ".", rt10 % 10, "S");
-        p3_ml::draw_text_bgra(fb, w, h, w / 2 - 110, h / 2 - 4, 1, ds[..], 0xFFEED0C8);
+        gfork_ui::draw_text_bgra(fb, w, h, w / 2 - 110, h / 2 - 4, 1, ds[..], 0xFFEED0C8);
     }
 }
 
@@ -510,13 +477,13 @@ fn render_replay_hud_bar(fb: u32[:], w: i64, h: i64, m: const MenuState&,
     // Top compact status pill
     let tw = min(w - 24, 660);
     let tx = (w - tw) / 2;
-    let top_r = ui_layout::UiRect { x: tx, y: 10, w: tw, h: 24 };
+    let top_r = gfork_ui::UiRect { x: tx, y: 10, w: tw, h: 24 };
     fill_rect_alpha(fb, w, h, top_r, 16, 22, 27, 190);
     stroke_rect(fb, w, h, top_r, 0xFF7CA49C);
     let top_s = str("REPLAY PLAYER | AD HOOD: ", embed_short(m.embed_mode),
                     " | CREATIVE: ", preset_name(m.ad_preset),
                     " | [T] ON/OFF [TAB] SPLIT [C] AD [ESC] MENU");
-    p3_ml::draw_text_bgra(fb, w, h, tx + 10, 18, 1, top_s[..], 0xFFDCE8E2);
+    gfork_ui::draw_text_bgra(fb, w, h, tx + 10, 18, 1, top_s[..], 0xFFDCE8E2);
 
     // Bottom Futamura-solved 4-widget transport bar (`UI_REPLAY_BAR_M` + `UI_REPLAY_SLOTS_M[0..3]`)
     let bar = replay_bar_px(w, h);
@@ -531,7 +498,7 @@ fn render_replay_hud_bar(fb: u32[:], w: i64, h: i64, m: const MenuState&,
     // 0: PLAY / PAUSE button
     fill_rect_alpha(fb, w, h, b_play, if m.replay_paused { 58 } else { 32 }, 42, 36, 210);
     stroke_rect(fb, w, h, b_play, if m.replay_paused { 0xFFE4BC74 } else { 0xFF687480 });
-    p3_ml::draw_text_bgra(fb, w, h, b_play.x + 8, b_play.y + max(3, (b_play.h - 7) / 2), 1,
+    gfork_ui::draw_text_bgra(fb, w, h, b_play.x + 8, b_play.y + max(3, (b_play.h - 7) / 2), 1,
                           if m.replay_paused { "> PLAY [SPC]" } else { "|| PAUSE [SPC]" }, 0xFFEAE2D0);
 
     // 1: Clickable Timeline Scrubber + MM:SS / MM:SS
@@ -539,26 +506,26 @@ fn render_replay_hud_bar(fb: u32[:], w: i64, h: i64, m: const MenuState&,
     stroke_rect(fb, w, h, b_time, 0xFF4A545E);
     let prog = if total_ticks > 0 { clamp((cur_tick * (b_time.w - 4)) / total_ticks, 0, max(0, b_time.w - 4)) } else { 0 };
     if prog > 0 {
-        let fill_r = ui_layout::UiRect { x: b_time.x + 2, y: b_time.y + 2, w: prog, h: max(2, b_time.h - 4) };
+        let fill_r = gfork_ui::UiRect { x: b_time.x + 2, y: b_time.y + 2, w: prog, h: max(2, b_time.h - 4) };
         fill_rect_alpha(fb, w, h, fill_r, 118, 96, 58, 195);
     }
     var t_cur: u8[5] = [0; 5]; var t_tot: u8[5] = [0; 5];
     fmt_mmss(cur_tick / 120, t_cur);
     fmt_mmss(total_ticks / 120, t_tot);
     let ts = str(t_cur[..], " / ", t_tot[..], "  (CLICK TO SEEK)");
-    p3_ml::draw_text_bgra(fb, w, h, b_time.x + 10, b_time.y + max(3, (b_time.h - 7) / 2), 1, ts[..], 0xFFE6E2D8);
+    gfork_ui::draw_text_bgra(fb, w, h, b_time.x + 10, b_time.y + max(3, (b_time.h - 7) / 2), 1, ts[..], 0xFFE6E2D8);
 
     // 2: Speed selector
     fill_rect_alpha(fb, w, h, b_spd, 30, 36, 42, 210);
     stroke_rect(fb, w, h, b_spd, 0xFF5A6874);
     let ss = str("SPD ", speed_name(m.replay_speed));
-    p3_ml::draw_text_bgra(fb, w, h, b_spd.x + 8, b_spd.y + max(3, (b_spd.h - 7) / 2), 1, ss[..], 0xFFCFD8E0);
+    gfork_ui::draw_text_bgra(fb, w, h, b_spd.x + 8, b_spd.y + max(3, (b_spd.h - 7) / 2), 1, ss[..], 0xFFCFD8E0);
 
     // 3: Live Ad-Embed Hood ON/OFF toggle button!
     let hood_on = m.embed_mode != EMBED_OFF;
     fill_rect_alpha(fb, w, h, b_hood, if hood_on { 36 } else { 44 }, if hood_on { 62 } else { 34 }, if hood_on { 54 } else { 36 }, 220);
     stroke_rect(fb, w, h, b_hood, if hood_on { 0xFF8CD0B0 } else { 0xFFA46458 });
     let hs = str("AD HOOD: ", embed_short(m.embed_mode), " [T]");
-    p3_ml::draw_text_bgra(fb, w, h, b_hood.x + 8, b_hood.y + max(3, (b_hood.h - 7) / 2), 1, hs[..],
+    gfork_ui::draw_text_bgra(fb, w, h, b_hood.x + 8, b_hood.y + max(3, (b_hood.h - 7) / 2), 1, hs[..],
                           if hood_on { 0xFFC8F0DC } else { 0xFFE8B8B0 });
 }
