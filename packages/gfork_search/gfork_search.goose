@@ -159,6 +159,54 @@ pure fn z3_prove_madd_i16_no_overflow(max_abs: u64, iters_per_flush: u64) -> boo
     return pair_max <= 134184962 && chunk_max <= 2146959392 && chunk_max <= 2147483647;
 }
 
+// Proof 8 (`53B-SEARCH-PRUNE`): Exact 4 B/cluster L2 triangle-inequality sphere pruning soundness
+// (`||q-c|| <= ||q-x|| + r_max` & `||q-c|| - r_max > kth` => `||q-x|| > kth`, 0% recall loss!).
+#cold
+pure fn z3_prove_sphere_bound_l2(dc: u64, r_max: u64, d_qx: u64, kth: u64) -> bool
+    requires dc <= 1000000000 && r_max <= 1000000000 && d_qx <= 1000000000 && kth <= 1000000000 &&
+             dc <= d_qx + r_max && dc > r_max && (dc - r_max) > kth
+    ensures result
+{
+    return d_qx > kth;
+}
+
+// Proof 9 (`53B-SEARCH-PRUNE`): Exact 4 B/cluster Dot/Cosine Cauchy-Schwarz sphere pruning soundness
+// (`q·(x-c) <= ||q||·r_max` & `q·c + ||q||·r_max < kth` => `q·x < kth`, 0% recall loss!).
+#cold
+pure fn z3_prove_sphere_bound_dot(q_dot_c: i64, q_dot_rx: i64, q_norm_rmax: i64, kth: i64) -> bool
+    requires q_dot_c >= -1000000000 && q_dot_c <= 1000000000 &&
+             q_dot_rx >= -1000000000 && q_dot_rx <= 1000000000 &&
+             q_norm_rmax >= 0 && q_norm_rmax <= 1000000000 &&
+             kth >= -1000000000 && kth <= 1000000000 &&
+             q_dot_rx <= q_norm_rmax && (q_dot_c + q_norm_rmax) < kth
+    ensures result
+{
+    return (q_dot_c + q_dot_rx) < kth;
+}
+
+// Exact 4 B/cluster triangle-inequality (L2) & Cauchy-Schwarz (Dot/Cosine) cluster pruning predicates!
+// Fails closed (`false`, never prunes) on NaN, ±Inf, negative bounds, or conservative FP rounding cushion.
+pure fn sphere_prune_l2(dc_sq: f32, r_max: f32, kth_sq: f32) -> bool {
+    if !(dc_sq >= 0.0 && r_max >= 0.0 && kth_sq >= 0.0 &&
+         dc_sq - dc_sq == 0.0 && r_max - r_max == 0.0 && kth_sq - kth_sq == 0.0) { return false; }
+    let dc = sqrt(dc_sq as f64);
+    let r = (r_max as f64) * 1.0001 + dc * 1e-4 + 1e-5;
+    if dc <= r { return false; }
+    let lb = dc - r;
+    return lb * lb > kth_sq;
+}
+
+pure fn sphere_prune_dot(q_dot_c: f32, q_norm: f32, r_max: f32, kth_dot: f32) -> bool {
+    if !(q_norm >= 0.0 && r_max >= 0.0 &&
+         q_dot_c - q_dot_c == 0.0 && q_norm - q_norm == 0.0 &&
+         r_max - r_max == 0.0 && kth_dot - kth_dot == 0.0) { return false; }
+    let qdc: f64 = q_dot_c;
+    let abs_qdc: f64 = if qdc < 0.0 { -qdc } else { qdc };
+    let r: f64 = r_max;
+    let ub: f64 = qdc + abs_qdc * 1e-4 + q_norm * (r * 1.0001 + 1e-5) + 1e-5;
+    return ub < kth_dot;
+}
+
 // ============================================================================
 // 2. Orthogonal FWHT, 1-Bit/4-Bit RaBitQ, Hardened AVX2 FastScan & GPU Kernel
 // ============================================================================
@@ -1342,6 +1390,7 @@ struct ClusterSeg {
     packed_off: i64 = 0,
     meta_off:   i64 = 0,
     blk_off:    i64 = 0,
+    r_max:      f32 = 0.0, // Stage 53B (`53B-SEARCH-PRUNE`): exact 4 B max Euclidean radius `max ||x - c||`
 }
 
 // Stage 52B (`CP-205`): Replaced 264 B/morsel `TenantMorselNode` with canonical `gfork_pack.pac::Pac` slab (`136-680x` RAM cut!).
@@ -1358,6 +1407,7 @@ struct ClusterDelta {
     head:  i32 = -1,
     tail:  i32 = -1,
     count: i64 = 0,
+    r_max: f32 = 0.0, // Stage 53B (`53B-SEARCH-PRUNE`): max `||x - c||` in uncompacted delta chain
 }
 
 struct SearchHit {
@@ -1437,13 +1487,21 @@ root struct SearchScratch {
     cand_slots:  u32[>..]        = [],
     cand_ids:    u32[>..]        = [],
     cand_dists:  f32[>..]        = [],
+    cand_exact:  f32[>..]        = [],
     final_ids:   u32[>..]        = [],
     final_dists: f32[>..]        = [],
     fq:          FastScanQuery   = FastScanQuery {},
     masks:       MorselMask[>..] = [],
-    d_hits:      SearchHit[>..]  = [],
-    l_hits:      LexHit[>..]     = [],
-    fetch_buf:   f32[>..]        = [],
+    d_hits:            SearchHit[>..]  = [],
+    l_hits:            LexHit[>..]     = [],
+    fetch_buf:         f32[>..]        = [],
+    last_sphere_pruned: i64            = 0,
+}
+
+pure inline fn cluster_r_max(idx: const SearchIndex&, cid: i64) -> f32 {
+    let sr = idx.segs[cid].r_max;
+    let dr = idx.deltas[cid].r_max;
+    return if dr > sr { dr } else { sr };
 }
 
 pure fn tenant_bloom_bit(tenant_id: u32) -> u64 {
@@ -1771,7 +1829,7 @@ fn reclaim_dead_arenas(idx: SearchIndex&) {
                 cnt += 1;
                 di = e.next;
             }
-            idx.deltas[ci] = ClusterDelta { head: new_head, tail: new_tail, count: cnt };
+            idx.deltas[ci] = ClusterDelta { head: new_head, tail: new_tail, count: cnt, r_max: idx.deltas[ci].r_max };
         }
         idx.delta_entries.clear();
         for e in new_entries { idx.delta_entries.push(e); }
@@ -1845,9 +1903,14 @@ fn compact_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
 
     let p_off = idx.seg_packed.len;
     idx.seg_packed.append(packed[..]);
+    var seg_rmax_sq: f32 = 0.0;
     let m_off = idx.seg_metas.len;
-    for m in live_metas { idx.seg_metas.push(m); }
+    for m in live_metas {
+        if m.f_add > seg_rmax_sq { seg_rmax_sq = m.f_add; }
+        idx.seg_metas.push(m);
+    }
     for v in live_vers { idx.seg_vers.push(v); }
+    let seg_rmax: f32 = if seg_rmax_sq > 0.0 { sqrt(seg_rmax_sq) } else { 0.0 };
 
     idx.live_seg_vecs += n_live - old_seg.n_vecs;
     idx.live_delta_entries -= idx.deltas[cid].count;
@@ -1859,6 +1922,7 @@ fn compact_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
         packed_off: p_off,
         meta_off:   m_off,
         blk_off:    b_off,
+        r_max:      seg_rmax,
     };
     idx.deltas[cid] = ClusterDelta {};
     idx.cow_compactions += 1;
@@ -1894,6 +1958,10 @@ fn push_delta_entry(idx: SearchIndex&, cid: i64, doc_id: u32, doc_ver: u32,
     }
     idx.deltas[cid].tail = ei;
     idx.deltas[cid].count += 1;
+    if meta.f_add > 0.0 {
+        let r = sqrt(meta.f_add);
+        if r > idx.deltas[cid].r_max { idx.deltas[cid].r_max = r; }
+    }
     idx.live_delta_entries += 1;
 }
 
@@ -2271,23 +2339,26 @@ fn build_tenant_morsel_masks(idx: const SearchIndex&, tenant_id: u32,
     return total_set;
 }
 
-// Helper: inserts `(slot, ext_id, dist_l2)` into ascending-distance top-M list (ascending `ext_id` tie-break).
-fn dist_topm_insert_slot(slots: u32[>..]&, ids: u32[>..]&, dists: f32[>..]&, m: i64,
-                         slot: u32, ext_id: u32, dist: f32) {
-    if m <= 0 { return; }
+// Helper: inserts `(slot, ext_id, dist_l2)` into ascending-distance top-M list (ascending `ext_id` tie-break)
+// and keeps `exacts` aligned (`-1.0` = not yet exact-scored). Returns `true` iff top-M changed.
+fn dist_topm_insert_slot(slots: u32[>..]&, ids: u32[>..]&, dists: f32[>..]&, exacts: f32[>..]&, m: i64,
+                         slot: u32, ext_id: u32, dist: f32) -> bool {
+    if m <= 0 { return false; }
     let ds = f32_to_sortable_u32(dist);
     if ids.len == m {
         let ls = f32_to_sortable_u32(dists[m - 1]);
-        if ds > ls || (ds == ls && ext_id >= ids[m - 1]) { return; }
+        if ds > ls || (ds == ls && ext_id >= ids[m - 1]) { return false; }
     }
     if ids.len < m {
         slots.push(slot);
         ids.push(ext_id);
         dists.push(dist);
+        exacts.push(-1.0);
     } else {
         slots[m - 1] = slot;
         ids[m - 1] = ext_id;
         dists[m - 1] = dist;
+        exacts[m - 1] = -1.0;
     }
     var i = ids.len - 1;
     while i > 0 {
@@ -2295,10 +2366,32 @@ fn dist_topm_insert_slot(slots: u32[>..]&, ids: u32[>..]&, dists: f32[>..]&, m: 
         let sb = f32_to_sortable_u32(dists[i]);
         let swap = sb < sa || (sb == sa && ids[i] < ids[i - 1]);
         if !swap { break; }
-        let ts = slots[i - 1]; slots[i - 1] = slots[i]; slots[i] = ts;
-        let ti = ids[i - 1];   ids[i - 1] = ids[i];     ids[i] = ti;
-        let td = dists[i - 1]; dists[i - 1] = dists[i]; dists[i] = td;
+        let ts = slots[i - 1];  slots[i - 1] = slots[i];   slots[i] = ts;
+        let ti = ids[i - 1];    ids[i - 1] = ids[i];       ids[i] = ti;
+        let td = dists[i - 1];  dists[i - 1] = dists[i];   dists[i] = td;
+        let te = exacts[i - 1]; exacts[i - 1] = exacts[i]; exacts[i] = te;
         i -= 1;
+    }
+    return true;
+}
+
+// Monotonically tightens exact `k`-th squared L2 bound from cached `sc.cand_exact[0..lim_b]`.
+fn tighten_exact_kth_bound(sc: SearchScratch&, k: i64, lim_b: i64,
+                           have_bound: bool&, kth_sq: f32&) {
+    sc.final_ids.clear();
+    sc.final_dists.clear();
+    for bi in 0..lim_b {
+        let ed2 = sc.cand_exact[bi];
+        if ed2 >= 0.0 {
+            dist_topm_insert(sc.final_ids, sc.final_dists, k, sc.cand_ids[bi], ed2);
+        }
+    }
+    if sc.final_dists.len == k {
+        let cand_kth = sc.final_dists[k - 1];
+        if !have_bound || cand_kth < kth_sq {
+            kth_sq = cand_kth;
+            have_bound = true;
+        }
     }
 }
 
@@ -2408,6 +2501,8 @@ fn search_dense_gated_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenan
     sc.cand_slots.clear();
     sc.cand_ids.clear();
     sc.cand_dists.clear();
+    sc.cand_exact.clear();
+    sc.last_sphere_pruned = 0;
 
     // `< 2%` selectivity exact bypass OR single-cluster small index (`<= 2048` docs): 100% exact recall!
     if morsel_is_selective_lt2pct(idx.live_docs, mask_cnt) ||
@@ -2472,14 +2567,24 @@ fn search_dense_gated_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenan
     let cbytes = dim / 8;
     let blk_bytes = cbytes * FASTSCAN_GROUP_SZ;
     let q_tbit = tenant_bloom_bit(tenant_id);
+    let can_exact_bound = !idx.raw_evicted;
+    sc.final_ids.clear();
+    sc.final_dists.clear();
+    var have_exact_bound = false;
+    var exact_kth_sq: f32 = 0.0;
 
     for pi in 0..sc.probe_cids.len {
         let ci = sc.probe_cids[pi];
+        let dc_sq = -sc.c_dists[ci];
+        if have_exact_bound && sphere_prune_l2(dc_sq, cluster_r_max(idx, ci), exact_kth_sq) {
+            sc.last_sphere_pruned += 1;
+            continue;
+        }
         if gate.enabled && pi >= min_p {
-            let dc = -sc.c_dists[ci];
-            if probe_centroid_margin(raw_d0, dc) > gate.tau { break; }
+            if probe_centroid_margin(raw_d0, dc_sq) > gate.tau { break; }
         }
         probes_used_out += 1;
+        var cand_dirty = false;
         // `P(q - c_i) = P(q) - P(c_i)` in 1 AVX2 subtract (0 FWHT inside nprobe loop!)
         sub_f32_slice(sc.q_base_rot[..], idx.rot_centroids[ci * dim..(ci + 1) * dim], sc.q_rot[..]);
         prepare_fastscan_query(sc.q_rot[..], sc.fq);
@@ -2511,8 +2616,10 @@ fn search_dense_gated_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenan
                 if sl < idx.slot_to_ext.len && live_bm_get(idx.doc_live[..], sl) && idx.doc_tenant[sl] == tenant_id &&
                    idx.doc_version[sl] == idx.seg_vers[m_base + vi] &&
                    mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
-                    dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, top_m,
-                                          sl as! u32, search_ext_id(idx, sl), d_est);
+                    if dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, sc.cand_exact, top_m,
+                                             sl as! u32, search_ext_id(idx, sl), d_est) {
+                        cand_dirty = true;
+                    }
                 }
             }
         }
@@ -2526,10 +2633,23 @@ fn search_dense_gated_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenan
                idx.doc_version[sl] == e.doc_ver &&
                mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
                 let d2 = score_delta_lut(sc.fq, idx.delta_codes[e.code_off..e.code_off + cbytes], e.meta);
-                dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, top_m,
-                                      sl as! u32, search_ext_id(idx, sl), d2);
+                if dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, sc.cand_exact, top_m,
+                                         sl as! u32, search_ext_id(idx, sl), d2) {
+                    cand_dirty = true;
+                }
             }
             di = e.next;
+        }
+        // Seed/tighten exact `k`-th squared L2 bound lazily (<= 1 `l2_sq_f32` per candidate!) before probing further clusters!
+        if can_exact_bound && cand_dirty && pi + 1 < sc.probe_cids.len && sc.cand_slots.len >= k {
+            let lim_b = min(sc.cand_slots.len, max(k, min(top_m, k * 2)));
+            for bi in 0..lim_b {
+                if sc.cand_exact[bi] < 0.0 {
+                    let sl = sc.cand_slots[bi] as i64;
+                    sc.cand_exact[bi] = l2_sq_f32(qv, idx.raw_vecs[sl * dim..(sl + 1) * dim]);
+                }
+            }
+            tighten_exact_kth_bound(sc, k, lim_b, have_exact_bound, exact_kth_sq);
         }
     }
 
@@ -2556,8 +2676,12 @@ fn search_dense_gated_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenan
                 let ps = sc.cand_slots[i + ilp::PREFETCH_DIST] as i64;
                 if ps * dim < idx.raw_vecs.len { prefetch_read(idx.raw_vecs[ps * dim], 2); }
             }
-            let sl = sc.cand_slots[i] as i64;
-            let exact_d2 = l2_sq_f32(qv, idx.raw_vecs[sl * dim..(sl + 1) * dim]);
+            let exact_d2 = if sc.cand_exact[i] >= 0.0 {
+                sc.cand_exact[i]
+            } else {
+                let sl = sc.cand_slots[i] as i64;
+                l2_sq_f32(qv, idx.raw_vecs[sl * dim..(sl + 1) * dim])
+            };
             dist_topm_insert(sc.final_ids, sc.final_dists, k, sc.cand_ids[i], exact_d2);
         }
     }
@@ -2886,20 +3010,18 @@ struct ColdChunkDesc {
 }
 
 root struct SegmentedColdTier {
-    dim:           i64                = 0,
-    vec_bytes:     i64                = 0,
-    record_stride: i64                = 0,
-    chunks:        ColdChunkDesc[>..] = [],
-    lru_slot:      i64[64]            = [-1; 64],
-    lru_ver:       u32[64]            = [0; 64],
-    lru_tick:      u64[64]            = [0; 64],
-    lru_vecs:      f32[>..]           = [], // `64 * dim`
-    tick:          u64                = 0,
-    hits:          u64                = 0,
-    misses:        u64                = 0,
-    nvme_reads:    u64                = 0,
-    s3_reads:      u64                = 0,
-    cold_errors:   u64                = 0,
+    dim:           i64                     = 0,
+    vec_bytes:     i64                     = 0,
+    record_stride: i64                     = 0,
+    chunks:        ColdChunkDesc[>..]      = [],
+    // Stage 53B (`53B-SEARCH-PRUNE`): Shared 0-hint 4-Way Scan-Blind cache (`ilp::ScanBlindCache4Way`)!
+    cache:         ilp::ScanBlindCache4Way = ilp::ScanBlindCache4Way {},
+    lru_vecs:      f32[>..]                = [], // `cache.capacity * dim`
+    hits:          u64                     = 0,
+    misses:        u64                     = 0,
+    nvme_reads:    u64                     = 0,
+    s3_reads:      u64                     = 0,
+    cold_errors:   u64                     = 0,
 }
 
 fn compute_vec_tag8_ver(slot: u32, ver: u32, vec_bytes: const u8[:], tag_out: u8[8]&) {
@@ -2935,19 +3057,19 @@ fn cold_nvme_vec_key(slot: i64, out_key: u8[>..]&) {
     binary::put_u64le(out_key[..], 0, slot as! u64);
 }
 
-fn cold_tier_init(cold: SegmentedColdTier&, dim: i64) {
+pure inline fn cold_vec_cache_key(slot: i64, ver: u32) -> u64 {
+    return ((slot as! u64) << 32) | ver;
+}
+
+fn cold_tier_init(cold: SegmentedColdTier&, dim: i64, max_slots: i64 = COLD_LRU_SLOTS) {
+    if dim <= 0 { return; }
     cold.dim = dim;
     cold.vec_bytes = dim * 4;
     cold.record_stride = dim * 4 + COLD_TAG_BYTES;
     cold.chunks.clear();
-    for i in 0..COLD_LRU_SLOTS {
-        cold.lru_slot[i] = -1;
-        cold.lru_ver[i] = 0;
-        cold.lru_tick[i] = 0;
-    }
+    ilp::cache4_init(cold.cache, max_slots);
     cold.lru_vecs.clear();
-    cold.lru_vecs.resize(COLD_LRU_SLOTS * dim, 0.0);
-    cold.tick = 0;
+    cold.lru_vecs.resize(cold.cache.capacity * dim, 0.0);
     cold.hits = 0;
     cold.misses = 0;
     cold.nvme_reads = 0;
@@ -2957,39 +3079,21 @@ fn cold_tier_init(cold: SegmentedColdTier&, dim: i64) {
 
 fn cold_lru_lookup(cold: SegmentedColdTier&, slot: i64, ver: u32, out: f32[>..]&) -> bool {
     let dim = cold.dim;
-    for i in 0..COLD_LRU_SLOTS {
-        if cold.lru_slot[i] == slot && cold.lru_ver[i] == ver {
-            cold.tick += 1;
-            cold.lru_tick[i] = cold.tick;
-            cold.hits += 1;
-            out.clear();
-            out.append(cold.lru_vecs[i * dim..(i + 1) * dim]);
-            return true;
-        }
-    }
-    return false;
+    if dim <= 0 || slot < 0 || slot >= 4294967296 || cold.cache.capacity == 0 { return false; }
+    let cslot = ilp::cache4_lookup(cold.cache, cold_vec_cache_key(slot, ver));
+    if cslot < 0 || (cslot + 1) * dim > cold.lru_vecs.len { return false; }
+    cold.hits += 1;
+    out.clear();
+    out.append(cold.lru_vecs[cslot * dim..(cslot + 1) * dim]);
+    return true;
 }
 
 fn cold_lru_insert(cold: SegmentedColdTier&, slot: i64, ver: u32, vec: const f32[:]) {
     let dim = cold.dim;
-    if vec.len != dim || cold.lru_vecs.len < COLD_LRU_SLOTS * dim { return; }
-    var victim: i64 = 0;
-    var min_t = cold.lru_tick[0];
-    for i in 0..COLD_LRU_SLOTS {
-        if cold.lru_slot[i] == slot || cold.lru_slot[i] < 0 {
-            victim = i;
-            break;
-        }
-        if cold.lru_tick[i] < min_t {
-            min_t = cold.lru_tick[i];
-            victim = i;
-        }
-    }
-    cold.tick += 1;
-    cold.lru_slot[victim] = slot;
-    cold.lru_ver[victim] = ver;
-    cold.lru_tick[victim] = cold.tick;
-    for j in 0..dim { cold.lru_vecs[victim * dim + j] = vec[j]; }
+    if dim <= 0 || slot < 0 || slot >= 4294967296 || vec.len != dim || cold.cache.capacity == 0 { return; }
+    let cslot = ilp::cache4_admit(cold.cache, cold_vec_cache_key(slot, ver));
+    if cslot < 0 || (cslot + 1) * dim > cold.lru_vecs.len { return; }
+    for j in 0..dim { cold.lru_vecs[cslot * dim + j] = vec[j]; }
 }
 
 // Uploads `idx.raw_vecs` in immutable 1,024-vector S3 chunks with versioned per-vector BLAKE3 `tag8`!
@@ -3096,7 +3200,7 @@ fn tier_upload_segmented_nvme<D>(idx: SearchIndex&, core: gfork_core::GforkCore&
     return true;
 }
 
-// Fetches ONE dense slot's `f32` vector from RAM (if resident) -> 64-slot versioned LRU -> S3 ranged-GET (versioned BLAKE3 `tag8` verified!).
+// Fetches ONE dense slot's `f32` vector from RAM (if resident) -> `ScanBlindCache4Way` -> S3 ranged-GET (versioned BLAKE3 `tag8` verified!).
 fn fetch_slot_vec_cold<C>(idx: const SearchIndex&, cold: SegmentedColdTier&, store: C&,
                           slot: i64, vec_out: f32[>..]&) -> bool {
     let dim = idx.dim;
@@ -3132,7 +3236,7 @@ fn fetch_slot_vec_cold<C>(idx: const SearchIndex&, cold: SegmentedColdTier&, sto
     return true;
 }
 
-// Fetches ONE dense slot's `f32` vector from local NVMe `GforkCore` (`COLD_NVME_TID = 60`, versioned BLAKE3 `tag8` verified!).
+// Fetches ONE dense slot's `f32` vector from RAM (if resident) -> `ScanBlindCache4Way` -> local NVMe `GforkCore` (`COLD_NVME_TID = 60`, versioned BLAKE3 `tag8` verified!).
 fn fetch_slot_vec_nvme<D>(idx: const SearchIndex&, cold: SegmentedColdTier&,
                           core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                           slot: i64, vec_out: f32[>..]&) -> bool {
@@ -3239,28 +3343,35 @@ fn split_cluster_cow_cold<C>(idx: SearchIndex&, cold: SegmentedColdTier&, store:
 
 // Cold-tier-aware dense search covering BOTH `<2%` exact selectivity bypass AND IVF exact rescore
 // even when `idx.raw_vecs` has been evicted (`raw_evicted == true`)!
-fn search_dense_gated_cold<C>(idx: const SearchIndex&, cold: SegmentedColdTier&, store: C&,
-                              tenant_id: u32, query: const f32[:], masks: const MorselMask[:], mask_cnt: i64,
-                              k: i64, nprobe: i64, rescore_m: i64,
-                              gate: const ProbeGate&, probes_used_out: i64&,
-                              out: SearchHit[>..]&) -> bool {
+// Cold-tier dense search over reusable `SearchScratch` (`sc.last_sphere_pruned` populated; <= 1 S3 fetch per candidate!).
+fn search_dense_gated_cold_scratch<C>(idx: const SearchIndex&, cold: SegmentedColdTier&, store: C&,
+                                      sc: SearchScratch&, tenant_id: u32, query: const f32[:],
+                                      masks: const MorselMask[:], mask_cnt: i64,
+                                      k: i64, nprobe: i64, rescore_m: i64,
+                                      gate: const ProbeGate&, probes_used_out: i64&,
+                                      out: SearchHit[>..]&) -> bool {
     if !idx.raw_evicted {
-        return search_dense_gated(idx, tenant_id, query, masks, mask_cnt, k, nprobe, rescore_m,
-                                  gate, probes_used_out, out);
+        return search_dense_gated_scratch(idx, sc, tenant_id, query, masks, mask_cnt, k, nprobe, rescore_m,
+                                          gate, probes_used_out, out);
     }
     out.clear();
     probes_used_out = 0;
+    sc.cand_slots.clear();
+    sc.cand_ids.clear();
+    sc.cand_dists.clear();
+    sc.cand_exact.clear();
+    sc.last_sphere_pruned = 0;
     if k <= 0 || (query.len != idx.user_dim && query.len != idx.dim) || mask_cnt <= 0 { return false; }
     let dim = idx.dim;
-    var sc = SearchScratch {};
     let need_pad = idx.user_dim < dim;
     if need_pad {
-        sc.q_pad.resize(dim, 0.0);
+        if sc.q_pad.len != dim { sc.q_pad.resize(dim, 0.0); }
         for j in 0..idx.user_dim { sc.q_pad[j] = query[j]; }
+        for j in idx.user_dim..dim { sc.q_pad[j] = 0.0; }
     }
     let qv: const f32[:] = if need_pad { sc.q_pad[..] } else { query };
 
-    // 1. `< 2%` selectivity exact bypass OR small single-cluster index -> fetch cold vectors via LRU/S3!
+    // 1. `< 2%` selectivity exact bypass OR small single-cluster index -> fetch cold vectors via `ScanBlindCache4Way`/S3!
     if morsel_is_selective_lt2pct(idx.live_docs, mask_cnt) ||
        (idx.num_clusters == 1 && idx.live_docs <= MORSEL_DOCS) {
         for m in 0..masks.len {
@@ -3294,30 +3405,37 @@ fn search_dense_gated_cold<C>(idx: const SearchIndex&, cold: SegmentedColdTier&,
         return true;
     }
 
-    // 2. IVF FastScan candidate generation -> cold-tier BLAKE3-verified exact rescore!
+    // 2. IVF FastScan candidate generation -> cold-tier BLAKE3-verified exact rescore (<= 1 fetch/candidate)!
     let probe_n = if nprobe <= 0 { 1 } else if nprobe > idx.num_clusters { idx.num_clusters } else { nprobe };
-    sc.c_dists.resize(idx.num_clusters, 0.0);
+    if sc.c_dists.len != idx.num_clusters { sc.c_dists.resize(idx.num_clusters, 0.0); }
     for ci in 0..idx.num_clusters {
         sc.c_dists[ci] = -l2_sq_f32(qv, idx.centroids[ci * dim..(ci + 1) * dim]);
     }
     sort_simd::argtopk_desc(sc.c_dists[..], probe_n, sc.probe_cids);
     let raw_d0: f32 = if sc.probe_cids.len > 0 { -sc.c_dists[sc.probe_cids[0]] } else { 0.0 };
     let min_p = max(1, gate.min_probes);
-    sc.q_base_rot.resize(dim, 0.0);
-    sc.q_rot.resize(dim, 0.0);
+    if sc.q_base_rot.len != dim { sc.q_base_rot.resize(dim, 0.0); }
+    if sc.q_rot.len != dim { sc.q_rot.resize(dim, 0.0); }
     rabitq_rotate(qv, sc.q_base_rot[..], idx.rot_seed);
     let top_m = if rescore_m < k { k } else { rescore_m };
     var blk_dists: f32[32] = [0.0; 32];
     let cbytes = dim / 8;
     let blk_bytes = cbytes * FASTSCAN_GROUP_SZ;
     let q_tbit = tenant_bloom_bit(tenant_id);
+    var have_exact_bound = false;
+    var exact_kth_sq: f32 = 0.0;
     for pi in 0..sc.probe_cids.len {
         let ci = sc.probe_cids[pi];
+        let dc_sq = -sc.c_dists[ci];
+        if have_exact_bound && sphere_prune_l2(dc_sq, cluster_r_max(idx, ci), exact_kth_sq) {
+            sc.last_sphere_pruned += 1;
+            continue;
+        }
         if gate.enabled && pi >= min_p {
-            let dc = -sc.c_dists[ci];
-            if probe_centroid_margin(raw_d0, dc) > gate.tau { break; }
+            if probe_centroid_margin(raw_d0, dc_sq) > gate.tau { break; }
         }
         probes_used_out += 1;
+        var cand_dirty = false;
         sub_f32_slice(sc.q_base_rot[..], idx.rot_centroids[ci * dim..(ci + 1) * dim], sc.q_rot[..]);
         prepare_fastscan_query(sc.q_rot[..], sc.fq);
         let seg = idx.segs[ci];
@@ -3341,8 +3459,10 @@ fn search_dense_gated_cold<C>(idx: const SearchIndex&, cold: SegmentedColdTier&,
                 if sl < idx.slot_to_ext.len && live_bm_get(idx.doc_live[..], sl) && idx.doc_tenant[sl] == tenant_id &&
                    idx.doc_version[sl] == idx.seg_vers[m_base + vi] &&
                    mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
-                    dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, top_m,
-                                          sl as! u32, search_ext_id(idx, sl), d_est);
+                    if dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, sc.cand_exact, top_m,
+                                             sl as! u32, search_ext_id(idx, sl), d_est) {
+                        cand_dirty = true;
+                    }
                 }
             }
         }
@@ -3355,26 +3475,59 @@ fn search_dense_gated_cold<C>(idx: const SearchIndex&, cold: SegmentedColdTier&,
                idx.doc_version[sl] == e.doc_ver &&
                mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
                 let d2 = score_delta_lut(sc.fq, idx.delta_codes[e.code_off..e.code_off + cbytes], e.meta);
-                dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, top_m,
-                                      sl as! u32, search_ext_id(idx, sl), d2);
+                if dist_topm_insert_slot(sc.cand_slots, sc.cand_ids, sc.cand_dists, sc.cand_exact, top_m,
+                                         sl as! u32, search_ext_id(idx, sl), d2) {
+                    cand_dirty = true;
+                }
             }
             di = e.next;
         }
-    }
-    for i in 0..sc.cand_slots.len {
-        let sl = sc.cand_slots[i] as i64;
-        if !fetch_slot_vec_cold(idx, cold, store, sl, sc.fetch_buf) {
-            cold.cold_errors += 1;
-            out.clear();
-            return false;
+        if cand_dirty && pi + 1 < sc.probe_cids.len && sc.cand_slots.len >= k {
+            let lim_b = min(sc.cand_slots.len, max(k, min(top_m, k * 2)));
+            for bi in 0..lim_b {
+                if sc.cand_exact[bi] < 0.0 {
+                    let sl = sc.cand_slots[bi] as i64;
+                    if !fetch_slot_vec_cold(idx, cold, store, sl, sc.fetch_buf) {
+                        cold.cold_errors += 1;
+                        out.clear();
+                        return false;
+                    }
+                    sc.cand_exact[bi] = l2_sq_f32(qv, sc.fetch_buf[..]);
+                }
+            }
+            tighten_exact_kth_bound(sc, k, lim_b, have_exact_bound, exact_kth_sq);
         }
-        let exact_d2 = l2_sq_f32(qv, sc.fetch_buf[..]);
+    }
+    sc.final_ids.clear();
+    sc.final_dists.clear();
+    for i in 0..sc.cand_slots.len {
+        let exact_d2 = if sc.cand_exact[i] >= 0.0 {
+            sc.cand_exact[i]
+        } else {
+            let sl = sc.cand_slots[i] as i64;
+            if !fetch_slot_vec_cold(idx, cold, store, sl, sc.fetch_buf) {
+                cold.cold_errors += 1;
+                out.clear();
+                return false;
+            }
+            l2_sq_f32(qv, sc.fetch_buf[..])
+        };
         dist_topm_insert(sc.final_ids, sc.final_dists, k, sc.cand_ids[i], exact_d2);
     }
     for i in 0..sc.final_ids.len {
         out.push(SearchHit { doc_id: sc.final_ids[i], score: sc.final_dists[i] });
     }
     return false;
+}
+
+fn search_dense_gated_cold<C>(idx: const SearchIndex&, cold: SegmentedColdTier&, store: C&,
+                              tenant_id: u32, query: const f32[:], masks: const MorselMask[:], mask_cnt: i64,
+                              k: i64, nprobe: i64, rescore_m: i64,
+                              gate: const ProbeGate&, probes_used_out: i64&,
+                              out: SearchHit[>..]&) -> bool {
+    var sc = SearchScratch {};
+    return search_dense_gated_cold_scratch(idx, cold, store, sc, tenant_id, query, masks, mask_cnt,
+                                           k, nprobe, rescore_m, gate, probes_used_out, out);
 }
 
 // ============================================================================
