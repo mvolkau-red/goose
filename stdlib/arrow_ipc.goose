@@ -347,6 +347,11 @@ fn emit_table_messages(out: u8[>..]&, tbl: const gfork_columns::Table&,
     var comp: u8[>..] = [];
     var nodes: NodeMeta[>..] = [];
     var bufs: BufMeta[>..] = [];
+    var mat_bools: u8[>..] = [];
+    var mat_u32s: u32[>..] = [];
+    var mat_i64s: i64[>..] = [];
+    var mat_f64s: f64[>..] = [];
+    var s_scratch: u8[>..] = [];
     var zws = zstd::ZstdWorkspace { .. };
 
     for rg_i in 0..tbl.rg_rows.len {
@@ -373,11 +378,13 @@ fn emit_table_messages(out: u8[>..]&, tbl: const gfork_columns::Table&,
 
             match spec.col_type {
                 .Bool => {
+                    let ok_b = gfork_columns::chunk_materialize_bools(tbl, c, mat_bools);
+                    assert(ok_b);
                     raw.clear();
                     let nbytes = (nrows + 7) >> 3;
                     raw.resize(nbytes, 0);
                     for r in 0..nrows {
-                        if tbl.bools[c.off + r] != 0 { raw[r >> 3] |= (1 as u8) << ((r & 7) as! u8); }
+                        if mat_bools[r] != 0 { raw[r >> 3] |= (1 as u8) << ((r & 7) as! u8); }
                     }
                     bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
                 },
@@ -385,10 +392,22 @@ fn emit_table_messages(out: u8[>..]&, tbl: const gfork_columns::Table&,
                     bufs.push(push_body_buf(body, bytes_of(tbl.i32s[c.off..c.off + nrows]), use_zstd, zws, comp));
                 },
                 .U32 => {
-                    bufs.push(push_body_buf(body, bytes_of(tbl.u32s[c.off..c.off + nrows]), use_zstd, zws, comp));
+                    if c.codec == gfork_columns::Codec.Plain {
+                        bufs.push(push_body_buf(body, bytes_of(tbl.u32s[c.off..c.off + nrows]), use_zstd, zws, comp));
+                    } else {
+                        let ok_u = gfork_columns::chunk_materialize_u32(tbl, c, mat_u32s);
+                        assert(ok_u);
+                        bufs.push(push_body_buf(body, bytes_of(mat_u32s[..nrows]), use_zstd, zws, comp));
+                    }
                 },
                 .I64 => {
-                    bufs.push(push_body_buf(body, bytes_of(tbl.i64s[c.off..c.off + nrows]), use_zstd, zws, comp));
+                    if c.codec == gfork_columns::Codec.Plain {
+                        bufs.push(push_body_buf(body, bytes_of(tbl.i64s[c.off..c.off + nrows]), use_zstd, zws, comp));
+                    } else {
+                        let ok_i = gfork_columns::chunk_materialize_i64(tbl, c, mat_i64s);
+                        assert(ok_i);
+                        bufs.push(push_body_buf(body, bytes_of(mat_i64s[..nrows]), use_zstd, zws, comp));
+                    }
                 },
                 .U64 => {
                     bufs.push(push_body_buf(body, bytes_of(tbl.u64s[c.off..c.off + nrows]), use_zstd, zws, comp));
@@ -397,7 +416,13 @@ fn emit_table_messages(out: u8[>..]&, tbl: const gfork_columns::Table&,
                     bufs.push(push_body_buf(body, bytes_of(tbl.f32s[c.off..c.off + nrows]), use_zstd, zws, comp));
                 },
                 .F64 => {
-                    bufs.push(push_body_buf(body, bytes_of(tbl.f64s[c.off..c.off + nrows]), use_zstd, zws, comp));
+                    if c.codec == gfork_columns::Codec.Plain {
+                        bufs.push(push_body_buf(body, bytes_of(tbl.f64s[c.off..c.off + nrows]), use_zstd, zws, comp));
+                    } else {
+                        let ok_f = gfork_columns::chunk_materialize_f64(tbl, c, mat_f64s);
+                        assert(ok_f);
+                        bufs.push(push_body_buf(body, bytes_of(mat_f64s[..nrows]), use_zstd, zws, comp));
+                    }
                 },
                 .Dec128 => {
                     bufs.push(push_body_buf(body, bytes_of(tbl.decs[c.off..c.off + nrows]), use_zstd, zws, comp));
@@ -408,7 +433,7 @@ fn emit_table_messages(out: u8[>..]&, tbl: const gfork_columns::Table&,
                     binary::write_i32le(offs, 0);
                     for r in 0..nrows {
                         if gfork_columns::chunk_is_valid(tbl, c, r) {
-                            let sv = gfork_columns::str_get(tbl, c, r);
+                            let sv = gfork_columns::str_get_scratch(tbl, c, r, s_scratch);
                             assert(data.len <= 0x7FFFFFFF - sv.len);
                             data.append(sv);
                         }
@@ -768,7 +793,8 @@ fn write_cols_file<S>(cols: const S&, use_zstd: bool = false) -> u8[>..]
 // ---- Arrow IPC V5 Reader (Stream + File) ----
 // Supports all 8 Arrow wire types (`I8/I16/U8/U16/Date32/Date64/Timestamp/Decimal128/LargeUtf8+LargeBinary`),
 // both `COMP_LZ4_FRAME = 0` and `COMP_ZSTD = 1`, and `>2048`-row RecordBatch morseling!
-fn parse_schema_table(fb: const u8[:], tpos: i64, tbl: gfork_columns::Table&, wire_types: u8[>..]&) -> bool {
+fn parse_schema_table(fb: const u8[:], tpos: i64, tbl: gfork_columns::Table&, wire_types: u8[>..]&,
+                      col_mask: u64 = 0xFFFFFFFFFFFFFFFF) -> bool {
     wire_types.clear();
     let end_f, eok = fb_field_pos(fb, tpos, 0);
     if !eok { return false; }
@@ -879,15 +905,32 @@ fn parse_schema_table(fb: const u8[:], tpos: i64, tbl: gfork_columns::Table&, wi
         } else {
             return false;
         }
-        gfork_columns::table_add_col(tbl, nm, ct, nullable);
+        let col_idx = wire_types.len;
+        let selected = (col_mask == 0xFFFFFFFFFFFFFFFF) || (col_idx < 64 && ((col_mask >> (col_idx as! u64)) & 1) != 0);
+        if selected {
+            gfork_columns::table_add_col(tbl, nm, ct, nullable);
+        }
         wire_types.push(wt);
     }
     return true;
 }
 
+// Reuses a hoisted `zstd::ZstdDec` across all compressed buffers in a file/stream (`0` per-buffer decoder allocs!).
+fn zstd_decompress_reuse(zdec: zstd::ZstdDec&, src: const u8[:], out: u8[>..]&, max_out: i64) -> bool {
+    let orig_len = out.len;
+    if max_out < orig_len || src.len < 4 { return false; }
+    zstd::zstd_dec_init(zdec, max_out - orig_len);
+    loop {
+        let s, e, st = zstd::zstd_dec_next(zdec, src);
+        if st < 0 { out.resize(orig_len, 0); return false; }
+        if st == 1 { out.append(zdec.win[s..e]); }
+        if st == 0 { return true; }
+    }
+}
+
 // Zero-copy view into an Arrow IPC body buffer: slices `body` directly when uncompressed or
-// `ulen == -1`, and decompresses via ZSTD or LZ4 Frame into `scratch` when compressed.
-fn view_body_buf(body: const u8[:], bm: BufMeta, codec: i8, scratch: u8[>..]&) -> const u8[:], bool {
+// `ulen == -1`, and decompresses via reused `ZstdDec` or LZ4 Frame into `scratch` when compressed.
+fn view_body_buf(body: const u8[:], bm: BufMeta, codec: i8, zdec: zstd::ZstdDec&, scratch: u8[>..]&) -> const u8[:], bool {
     if bm.len == 0 { return body[0..0], true; }
     if bm.off < 0 || bm.off > body.len || bm.len < 0 || bm.len > body.len - bm.off {
         return body[0..0], false;
@@ -901,7 +944,7 @@ fn view_body_buf(body: const u8[:], bm: BufMeta, codec: i8, scratch: u8[>..]&) -
     scratch.clear();
     if ulen == 0 && slice.len == 8 { return scratch[..], true; }
     if codec == COMP_ZSTD {
-        if !zstd::decompress(slice[8..], scratch, ulen) { return body[0..0], false; }
+        if !zstd_decompress_reuse(zdec, slice[8..], scratch, ulen) { return body[0..0], false; }
     } else if codec == COMP_LZ4_FRAME {
         if !lz4::decompress_frame(slice[8..], scratch, ulen) { return body[0..0], false; }
     } else {
@@ -912,17 +955,17 @@ fn view_body_buf(body: const u8[:], bm: BufMeta, codec: i8, scratch: u8[>..]&) -
 }
 
 inline fn next_body_view(body: const u8[:], bufs: const BufMeta[:], bi: i64&, codec: i8,
-                         scratch: u8[>..]&) -> const u8[:], bool {
+                         zdec: zstd::ZstdDec&, scratch: u8[>..]&) -> const u8[:], bool {
     if bi >= bufs.len { return body[0..0], false; }
-    let view, ok = view_body_buf(body, bufs[bi], codec, scratch);
+    let view, ok = view_body_buf(body, bufs[bi], codec, zdec, scratch);
     bi += 1;
     return view, ok;
 }
 
 inline fn opt_body_view(need: bool, body: const u8[:], bufs: const BufMeta[:], bi: i64&, codec: i8,
-                        scratch: u8[>..]&) -> const u8[:], bool {
+                        zdec: zstd::ZstdDec&, scratch: u8[>..]&) -> const u8[:], bool {
     if !need { return body[0..0], true; }
-    return next_body_view(body, bufs, bi, codec, scratch);
+    return next_body_view(body, bufs, bi, codec, zdec, scratch);
 }
 
 inline fn fill_morsel_vmask(vbuf: const u8[:], r0: i64, take: i64, vmask: u64[32]&) -> bool {
@@ -1064,7 +1107,8 @@ fn append_arrow_col_morsel(tbl: gfork_columns::Table&, wt: u8, vbuf: const u8[:]
 }
 
 fn parse_record_batch(fb: const u8[:], tpos: i64, body: const u8[:],
-                      tbl: gfork_columns::Table&, wire_types: const u8[:]) -> bool {
+                      tbl: gfork_columns::Table&, wire_types: const u8[:],
+                      zdec: zstd::ZstdDec&, col_mask: u64 = 0xFFFFFFFFFFFFFFFF) -> bool {
     let len_f, ok0 = fb_field_pos(fb, tpos, 0);
     let buf_f, ok2 = fb_field_pos(fb, tpos, 2);
     let cmp_f, ok3 = fb_field_pos(fb, tpos, 3);
@@ -1095,8 +1139,8 @@ fn parse_record_batch(fb: const u8[:], tpos: i64, body: const u8[:],
         bufs.push(BufMeta { off: binary::u64le(fb, p) as! i64, len: binary::u64le(fb, p + 8) as! i64 });
     }
 
-    let ncols = tbl.schema.len;
-    if wire_types.len != ncols { return false; }
+    let orig_ncols = wire_types.len;
+    let out_ncols = tbl.schema.len;
     let morsels = if nrows == 0 { 1 } else { (nrows + gfork_columns::RG_ROWS - 1) / gfork_columns::RG_ROWS };
     let chunk_base = tbl.chunks.len;
     if morsels == 1 {
@@ -1108,27 +1152,36 @@ fn parse_record_batch(fb: const u8[:], tpos: i64, body: const u8[:],
             gfork_columns::push_rg_header(tbl, take);
             r0 += take;
         }
-        tbl.chunks.resize(chunk_base + morsels * ncols, gfork_columns::ChunkMeta {});
+        tbl.chunks.resize(chunk_base + morsels * out_ncols, gfork_columns::ChunkMeta {});
     }
 
     var bi: i64 = 0;
+    var out_ci: i64 = 0;
     var vscratch: u8[>..] = [];
     var dscratch: u8[>..] = [];
     var oscratch: u8[>..] = [];
-    for ci in 0..ncols {
+    for ci in 0..orig_ncols {
         let wt = wire_types[ci];
-        let vbuf, vok = next_body_view(body, bufs[..], bi, codec, vscratch);
+        let is_str = wt == WT_STR32 || wt == WT_STR64;
+        let selected = (col_mask == 0xFFFFFFFFFFFFFFFF) || (ci < 64 && ((col_mask >> (ci as! u64)) & 1) != 0);
+        if !selected {
+            // Skip unprojected column buffers completely (0 decompression, 0 page faults!).
+            let skip_n = if is_str { 3 } else { 2 };
+            if bi + skip_n > bufs.len { return false; }
+            bi += skip_n;
+            continue;
+        }
+        let vbuf, vok = next_body_view(body, bufs[..], bi, codec, zdec, vscratch);
         if !vok { return false; }
         if vbuf.len > 0 && ((nrows + 7) >> 3) > vbuf.len { return false; }
 
-        let is_str = wt == WT_STR32 || wt == WT_STR64;
-        let obuf, ook = opt_body_view(is_str, body, bufs[..], bi, codec, oscratch);
+        let obuf, ook = opt_body_view(is_str, body, bufs[..], bi, codec, zdec, oscratch);
         if !ook { return false; }
         if is_str {
             let need_o = if nrows == 0 { 0 } else if wt == WT_STR32 { (nrows + 1) * 4 } else { (nrows + 1) * 8 };
             if need_o > obuf.len { return false; }
         }
-        let dbuf, dok = next_body_view(body, bufs[..], bi, codec, dscratch);
+        let dbuf, dok = next_body_view(body, bufs[..], bi, codec, zdec, dscratch);
         if !dok { return false; }
         // Validate data buffer byte length once up front for all `nrows`.
         let need_d: i64 = if wt == WT_BOOL { (nrows + 7) >> 3 }
@@ -1149,16 +1202,19 @@ fn parse_record_batch(fb: const u8[:], tpos: i64, body: const u8[:],
                 if !append_arrow_col_morsel(tbl, wt, vbuf, obuf, dbuf, r0, take) { return false; }
                 let cm = tbl.chunks[tbl.chunks.len - 1];
                 tbl.chunks.pop();
-                tbl.chunks[chunk_base + m * ncols + ci] = cm;
+                tbl.chunks[chunk_base + m * out_ncols + out_ci] = cm;
             }
         }
+        out_ci += 1;
     }
-    return true;
+    return out_ci == out_ncols;
 }
 
-fn read_stream(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
+fn read_stream_projected(bytes: const u8[:], tbl: gfork_columns::Table&,
+                         col_mask: u64 = 0xFFFFFFFFFFFFFFFF) -> bool {
     gfork_columns::table_reset(tbl);
     var wire_types: u8[>..] = [];
+    var zdec = zstd::ZstdDec { .. };
     var pos: i64 = 0;
     var has_schema = false;
     while pos + 8 <= bytes.len {
@@ -1186,11 +1242,11 @@ fn read_stream(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
         pos += blen;
         if htype == MSG_SCHEMA {
             if has_schema { return false; }
-            if !parse_schema_table(mfb, htbl, tbl, wire_types) { return false; }
+            if !parse_schema_table(mfb, htbl, tbl, wire_types, col_mask) { return false; }
             has_schema = true;
         } else if htype == MSG_BATCH {
             if !has_schema { return false; }
-            if !parse_record_batch(mfb, htbl, body, tbl, wire_types[..]) { return false; }
+            if !parse_record_batch(mfb, htbl, body, tbl, wire_types[..], zdec, col_mask) { return false; }
         } else {
             return false;
         }
@@ -1198,9 +1254,15 @@ fn read_stream(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
     return has_schema;
 }
 
-fn read_file(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
+fn read_stream(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
+    return read_stream_projected(bytes, tbl, 0xFFFFFFFFFFFFFFFF);
+}
+
+fn read_file_projected(bytes: const u8[:], tbl: gfork_columns::Table&,
+                       col_mask: u64 = 0xFFFFFFFFFFFFFFFF) -> bool {
     gfork_columns::table_reset(tbl);
     var wire_types: u8[>..] = [];
+    var zdec = zstd::ZstdDec { .. };
     if bytes.len < 22 { return false; }
     if bytes[0] != 'A' || bytes[1] != 'R' || bytes[2] != 'R' || bytes[3] != 'O' ||
        bytes[4] != 'W' || bytes[5] != '1' { return false; }
@@ -1216,7 +1278,7 @@ fn read_file(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
     let bat_f, bok = fb_field_pos(ffb, froot, 3);
     if !sok || !bok || sch_f == 0 { return false; }
     let sch_t, stok = fb_deref(ffb, sch_f);
-    if !stok || !parse_schema_table(ffb, sch_t, tbl, wire_types) { return false; }
+    if !stok || !parse_schema_table(ffb, sch_t, tbl, wire_types, col_mask) { return false; }
     if bat_f == 0 { return true; }
     let bvec, bvok = fb_deref(ffb, bat_f);
     if !bvok || bvec + 4 > ffb.len { return false; }
@@ -1248,15 +1310,36 @@ fn read_file(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
         let htbl, htok = fb_deref(mfb, hd_f);
         if !htok { return false; }
         let body = bytes[off + mlen..off + mlen + blen];
-        if !parse_record_batch(mfb, htbl, body, tbl, wire_types[..]) { return false; }
+        if !parse_record_batch(mfb, htbl, body, tbl, wire_types[..], zdec, col_mask) { return false; }
     }
     return true;
 }
 
-// 95/5 zero-config file opener: reads an Arrow IPC `.arrow` file (or falls back to IPC stream) into `Table`.
-fn open_arrow(path: const u8[:], tbl: gfork_columns::Table&) -> bool {
+fn read_file(bytes: const u8[:], tbl: gfork_columns::Table&) -> bool {
+    return read_file_projected(bytes, tbl, 0xFFFFFFFFFFFFFFFF);
+}
+
+// Stage 53B (Part G): Lazy `mmap_open_shared_lazy` + `col_mask` projection + reused `ZstdDec`
+// (`EXP-S3`: 1.38x Win11 / 6.97x cold & 30.16x warm Zen 2; 0 B heap copy for unprojected columns!).
+fn open_arrow_projected(path: const u8[:], tbl: gfork_columns::Table&,
+                        col_mask: u64 = 0xFFFFFFFFFFFFFFFF) -> bool {
+    #if TARGET_OS != "wasi" {
+        let pg, mok = ::mmap_open_shared_lazy(path);
+        if mok {
+            let v = ::shared_view(pg);
+            let ok = if read_file_projected(v, tbl, col_mask) { true } else { read_stream_projected(v, tbl, col_mask) };
+            ::shared_release(pg);
+            return ok;
+        }
+        ::shared_release(pg);
+    }
     let raw, ok = ::read_file(path);
     if !ok || raw.len == 0 { return false; }
-    if read_file(raw[..], tbl) { return true; }
-    return read_stream(raw[..], tbl);
+    if read_file_projected(raw[..], tbl, col_mask) { return true; }
+    return read_stream_projected(raw[..], tbl, col_mask);
+}
+
+// 95/5 zero-config file opener: lazy `mmap_open_shared_lazy` Arrow IPC reader into `Table`.
+fn open_arrow(path: const u8[:], tbl: gfork_columns::Table&) -> bool {
+    return open_arrow_projected(path, tbl, 0xFFFFFFFFFFFFFFFF);
 }

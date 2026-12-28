@@ -750,28 +750,23 @@ fn group_apply_delta_emit(st: GroupViewState&, key: i64, d_cnt: i64, d_val: i64,
     }
 }
 
-struct WindowGroupEntry {
+struct WindowGroupKey {
     bucket:    i64 = 0,
     group_key: i64 = 0,
-    cnt:       i64 = 0,
-    sum:       i64 = 0,
 }
 
 // Plain `struct` (matching `TumblingWindowState`) so `#view(window_ms + group_by)` embeds cleanly inside `root struct <V>State`!
 struct WindowGroupState {
-    win_ms:              i64                               = 1000,
-    allowed_lateness_ms: i64                               = 0,
-    watermark_ms:        i64                               = 0,
-    live_keys:           i64                               = 0,
-    late_dropped:        i64                               = 0,
-    late_retractions:    i64                               = 0,
-    evicted_keys:        i64                               = 0,
-    lsn:                 u64                               = 0,
-    buckets:             dictionary<u64, WindowGroupEntry> = dictionary<u64, WindowGroupEntry> {},
-}
-
-pure fn wg_pair_hash(bucket: i64, group_key: i64) -> u64 {
-    return mix64((bucket as! u64) ^ mix64((group_key as! u64) + 0x9E3779B97F4A7C15));
+    win_ms:              i64                                     = 1000,
+    allowed_lateness_ms: i64                                     = 0,
+    watermark_ms:        i64                                     = 0,
+    live_keys:           i64                                     = 0,
+    late_dropped:        i64                                     = 0,
+    late_retractions:    i64                                     = 0,
+    evicted_keys:        i64                                     = 0,
+    lsn:                 u64                                     = 0,
+    // Exact composite-key SwissTable (0 hash-collision merges, tombstone-safe deletes!).
+    buckets:             dictionary<WindowGroupKey, GroupBucket> = dictionary<WindowGroupKey, GroupBucket> {},
 }
 
 fn window_group_init(st: WindowGroupState&, win_ms: i64, allowed_lateness_ms: i64 = 0) {
@@ -802,17 +797,9 @@ fn window_group_apply_delta(st: WindowGroupState&, ts_ms: i64, group_key: i64,
     }
     let b = ts_ms / st.win_ms;
     if is_late { st.late_retractions += 1; }
-    var kh = wg_pair_hash(b, group_key);
-    var probe: i64 = 0;
-    while probe < 64 {
-        let cur = st.buckets.get(kh);
-        if !cur { break; }
-        if cur.bucket == b && cur.group_key == group_key { break; }
-        kh += 1;
-        probe += 1;
-    }
+    let k = WindowGroupKey { bucket: b, group_key: group_key };
     var need_remove = false;
-    st.buckets.with_entry(kh, WindowGroupEntry { bucket: b, group_key: group_key }) { e, was_new =>
+    st.buckets.with_entry(k, GroupBucket {}) { e, was_new =>
         e.cnt += d_cnt;
         e.sum += d_val;
         if e.cnt == 0 && e.sum == 0 {
@@ -822,7 +809,7 @@ fn window_group_apply_delta(st: WindowGroupState&, ts_ms: i64, group_key: i64,
         }
     };
     if need_remove {
-        if st.buckets.remove(kh) && st.live_keys > 0 { st.live_keys -= 1; }
+        if st.buckets.remove(k) && st.live_keys > 0 { st.live_keys -= 1; }
     }
     if lsn > st.lsn { st.lsn = lsn; }
     out_deltas.push(ViewDelta { key: group_key, bucket: b, d_cnt: d_cnt, d_sum: d_val, lsn: lsn, is_retraction: is_late });
@@ -830,14 +817,9 @@ fn window_group_apply_delta(st: WindowGroupState&, ts_ms: i64, group_key: i64,
 }
 
 pure fn window_group_get(st: const WindowGroupState&, bucket: i64, group_key: i64) -> i64, i64 {
-    var kh = wg_pair_hash(bucket, group_key);
-    for _ in 0..64 {
-        let cur = st.buckets.get(kh);
-        if !cur { return 0, 0; }
-        if cur.bucket == bucket && cur.group_key == group_key { return cur.cnt, cur.sum; }
-        kh += 1;
-    }
-    return 0, 0;
+    let cur = st.buckets.get(WindowGroupKey { bucket: bucket, group_key: group_key });
+    if !cur { return 0, 0; }
+    return cur.cnt, cur.sum;
 }
 
 fn window_group_advance_watermark(st: WindowGroupState&, new_wm_ms: i64) -> i64 {
@@ -846,9 +828,9 @@ fn window_group_advance_watermark(st: WindowGroupState&, new_wm_ms: i64) -> i64 
     if st.live_keys <= 0 { return 0; }
     let evict_ms = if new_wm_ms > st.allowed_lateness_ms { new_wm_ms - st.allowed_lateness_ms } else { 0 };
     let cutoff = evict_ms / st.win_ms;
-    var to_del: u64[>..] = [];
+    var to_del: WindowGroupKey[>..] = [];
     for si in 0..st.buckets.slots.len {
-        if st.buckets.slots.tag[si] < 128 && st.buckets.slots[si].kv.val.bucket < cutoff {
+        if st.buckets.slots.tag[si] < 128 && st.buckets.slots[si].kv.key.bucket < cutoff {
             to_del.push(st.buckets.slots[si].kv.key);
         }
     }
@@ -863,8 +845,8 @@ fn window_group_advance_watermark(st: WindowGroupState&, new_wm_ms: i64) -> i64 
     return evicted;
 }
 
-// Rebuilds any view cleanly across ALL `GforkCore` tiers (Cold `O_DIRECT` BLAKE3-verified segments -> Warm -> Hot),
-// deduplicating keys to their latest non-deleted LSN before invoking `F(key, val, lsn)`!
+// Rebuilds any view cleanly across ALL `GforkCore` tiers (Cold `O_DIRECT` BLAKE3-verified segments with
+// `table_mask` skip -> Warm -> Hot), collision-safe dedup to latest non-deleted LSN before invoking `F(key, val, lsn)`!
 fn view_rebuild_from_core_cold<D, F>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, table_id: u8) -> i64, bool {
     var latest_keys: u8[>..] = [];
     var latest_vals: u8[>..] = [];
@@ -874,16 +856,15 @@ fn view_rebuild_from_core_cold<D, F>(core: gfork_core::GforkCore&, dev: D&, s: s
     var v_lens: i64[>..] = [];
     var lsns:   u64[>..] = [];
     var dels:   bool[>..] = [];
-    var kmap = dictionary<u64, i64> {};
+    var khead = dictionary<u64, i64> {};
+    var knext:  i64[>..] = [];
 
     fn upsert_row(k: const u8[:], v: const u8[:], lsn: u64, deleted: bool) {
         let kh = fnv1a_64(k);
-        var idx: i64 = kmap.get(kh) ?? -1;
-        if idx >= 0 && latest_keys[k_offs[idx]..k_offs[idx] + k_lens[idx]] != k {
-            idx = -1;
-            for i in 0..k_offs.len {
-                if latest_keys[k_offs[i]..k_offs[i] + k_lens[i]] == k { idx = i; break; }
-            }
+        var idx: i64 = khead.get(kh) ?? -1;
+        while idx >= 0 {
+            if latest_keys[k_offs[idx]..k_offs[idx] + k_lens[idx]] == k { break; }
+            idx = knext[idx];
         }
         if idx < 0 {
             let ni = k_offs.len;
@@ -891,7 +872,9 @@ fn view_rebuild_from_core_cold<D, F>(core: gfork_core::GforkCore&, dev: D&, s: s
             v_offs.push(latest_vals.len); v_lens.push(v.len); latest_vals.append(v);
             lsns.push(lsn);
             dels.push(deleted);
-            let _ = kmap.insert(kh, ni);
+            let old_h = khead.get(kh) ?? -1;
+            knext.push(old_h);
+            let _ = khead.insert(kh, ni);
         } else if lsn >= lsns[idx] {
             v_offs[idx] = latest_vals.len;
             v_lens[idx] = v.len;
@@ -901,21 +884,18 @@ fn view_rebuild_from_core_cold<D, F>(core: gfork_core::GforkCore&, dev: D&, s: s
         }
     }
 
-    // 1. Cold `O_DIRECT` segments (BLAKE3-verified via `decode_cold_segment`).
-    var seg_buf: u8[>..] = [];
-    var recs: gfork_core::KvRec[>..] = [];
-    var s_arena: u8[>..] = [];
-    for desc in core.cold_segs {
-        let rr = gfork_core::bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
-        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return 0, false; }
-        if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return 0, false; }
+    // 1. Cold `O_DIRECT` segments via single-pass `table_mask`-pruned iterator (`0` I/O on disjoint tables!).
+    let tmask: u64 = if table_id < 64 { (1 as u64) << (table_id as! u64) } else { 0xFFFFFFFFFFFFFFFF };
+    let ok_cold = gfork_core::cold_for_each_seg(core, dev, s, tmask, 0, 0, false) { _si, _desc, recs, s_arena =>
         for e in recs {
             if e.table_id != table_id { continue; }
             let kb = s_arena[e.k_off..e.k_off + e.k_len];
             let vb = if e.deleted { s_arena[0..0] } else { s_arena[e.v_off..e.v_off + e.v_len] };
             upsert_row(kb, vb, e.lsn, e.deleted);
         }
-    }
+        true
+    };
+    if !ok_cold { return 0, false; }
     // 2. Warm + Hot logs in chronological order.
     for e in core.warm_log {
         if e.table_id != table_id { continue; }
@@ -942,7 +922,7 @@ fn view_rebuild_from_core_cold<D, F>(core: gfork_core::GforkCore&, dev: D&, s: s
 }
 
 // ============================================================================
-// 5. Columnar DBSP Delta Helper (Supports `Plain`, `Dict`, `Alp`, & `RawVarlen`!)
+// 5. Columnar DBSP Delta Helper (Unified 12-Codec + Dict-ID RG Pre-Fold!)
 // ============================================================================
 
 pure fn col_chunk_bounds_ok(tbl: const gfork_columns::Table&, c: const gfork_columns::ChunkMeta&, n: i64) -> bool {
@@ -951,30 +931,44 @@ pure fn col_chunk_bounds_ok(tbl: const gfork_columns::Table&, c: const gfork_col
     if c.codec == gfork_columns::Codec.Dict {
         return c.off <= tbl.u32s.len && n <= tbl.u32s.len - c.off && c.dict_count >= 0;
     }
-    if c.codec == gfork_columns::Codec.Alp {
+    if c.codec == gfork_columns::Codec.FastLanesDict {
+        return c.off <= tbl.ts_slab.len && n <= tbl.ts_slab.len - c.off && c.dict_count >= 0;
+    }
+    if c.codec == gfork_columns::Codec.Alp || c.codec == gfork_columns::Codec.Alprd ||
+       c.codec == gfork_columns::Codec.Dod64 || c.codec == gfork_columns::Codec.ForBitpack ||
+       c.codec == gfork_columns::Codec.Rle {
         return c.dict_count >= 0 && c.off <= tbl.alp_data.len && c.dict_count <= tbl.alp_data.len - c.off;
     }
     if c.codec != gfork_columns::Codec.Plain { return false; }
     if c.col_type == gfork_columns::ColType.I64 { return c.off <= tbl.i64s.len && n <= tbl.i64s.len - c.off; }
     if c.col_type == gfork_columns::ColType.U32 { return c.off <= tbl.u32s.len && n <= tbl.u32s.len - c.off; }
     if c.col_type == gfork_columns::ColType.I32 { return c.off <= tbl.i32s.len && n <= tbl.i32s.len - c.off; }
+    if c.col_type == gfork_columns::ColType.F64 { return c.off <= tbl.f64s.len && n <= tbl.f64s.len - c.off; }
     return false;
 }
 
 pure fn col_str_chunk_bounds_ok(tbl: const gfork_columns::Table&, c: const gfork_columns::ChunkMeta&, n: i64) -> bool {
     if c.len != n || c.off < 0 { return false; }
     if c.valid_off >= 0 && n > 0 && c.valid_off + ((n + 63) >> 6) > tbl.valid_words.len { return false; }
-    if c.codec == gfork_columns::Codec.Dict {
-        if c.off > tbl.u32s.len || n > tbl.u32s.len - c.off { return false; }
+    if c.codec == gfork_columns::Codec.Dict || c.codec == gfork_columns::Codec.FastLanesDict {
         if c.dict_off < 0 || c.dict_count < 0 || c.dict_off + c.dict_count + 1 > tbl.dict_offs.len { return false; }
         let d_end = c.str_base + tbl.dict_offs[c.dict_off + c.dict_count];
         if c.str_base < 0 || d_end < c.str_base || d_end > tbl.dict_data.len { return false; }
-        for r in 0..n {
-            if gfork_columns::chunk_is_valid(tbl, c, r) && tbl.u32s[c.off + r] >= c.dict_count { return false; }
+        if c.codec == gfork_columns::Codec.Dict {
+            if c.off > tbl.u32s.len || n > tbl.u32s.len - c.off { return false; }
+            for r in 0..n {
+                if gfork_columns::chunk_is_valid(tbl, c, r) && tbl.u32s[c.off + r] >= c.dict_count { return false; }
+            }
+        } else {
+            if c.off > tbl.ts_slab.len || n > tbl.ts_slab.len - c.off { return false; }
+            for r in 0..n {
+                if gfork_columns::chunk_is_valid(tbl, c, r) && tbl.ts_slab[c.off + r] >= c.dict_count { return false; }
+            }
         }
         return true;
     }
-    if c.codec == gfork_columns::Codec.RawVarlen {
+    if c.codec == gfork_columns::Codec.RawVarlen || c.codec == gfork_columns::Codec.Fsst {
+        if c.codec == gfork_columns::Codec.Fsst && (c.dict_off < 0 || c.dict_off >= tbl.fsst_tables.len) { return false; }
         if c.off + n + 1 > tbl.str_offs.len { return false; }
         let s_end = c.str_base + tbl.str_offs[c.off + n];
         return c.str_base >= 0 && s_end >= c.str_base && s_end <= tbl.str_data.len;
@@ -982,8 +976,52 @@ pure fn col_str_chunk_bounds_ok(tbl: const gfork_columns::Table&, c: const gfork
     return false;
 }
 
+// Materializes any numeric/dict value chunk to `i64` via canonical `gfork_columns::chunk_materialize_*`.
+fn col_materialize_val_i64(tbl: const gfork_columns::Table&, c: const gfork_columns::ChunkMeta&,
+                           n: i64, out: i64[>..]&) -> bool {
+    out.clear();
+    if c.codec == gfork_columns::Codec.Dict {
+        out.resize(n, 0);
+        for r in 0..n { out[r] = tbl.u32s[c.off + r]; }
+        return true;
+    }
+    if c.codec == gfork_columns::Codec.FastLanesDict {
+        out.resize(n, 0);
+        for r in 0..n { out[r] = tbl.ts_slab[c.off + r]; }
+        return true;
+    }
+    if c.col_type == gfork_columns::ColType.I64 {
+        return gfork_columns::chunk_materialize_i64(tbl, c, out) && out.len == n;
+    }
+    if c.col_type == gfork_columns::ColType.U32 {
+        var ubuf: u32[>..] = [];
+        if !gfork_columns::chunk_materialize_u32(tbl, c, ubuf) || ubuf.len != n { return false; }
+        out.resize(n, 0);
+        for r in 0..n { out[r] = ubuf[r]; }
+        return true;
+    }
+    if c.col_type == gfork_columns::ColType.I32 {
+        out.resize(n, 0);
+        for r in 0..n { out[r] = tbl.i32s[c.off + r]; }
+        return true;
+    }
+    if c.col_type == gfork_columns::ColType.F64 {
+        var fbuf: f64[>..] = [];
+        if !gfork_columns::chunk_materialize_f64(tbl, c, fbuf) || fbuf.len != n { return false; }
+        out.resize(n, 0);
+        for r in 0..n {
+            if !gfork_columns::chunk_is_valid(tbl, c, r) { continue; }
+            let fv = fbuf[r];
+            if fv != fv || fv < -9223372036854775808.0 || fv >= 9223372036854775808.0 { return false; }
+            out[r] = fv as! i64;
+        }
+        return true;
+    }
+    return false;
+}
+
 // Columnar DBSP delta helper: incrementally folds a `GforkColumns` row-group (`weight = +1` insert /
-// `-1` retract) into `GroupViewState` (supporting `Plain`, `Dict` integer codes, & `Alp` f64->i64!), skipping SQL NULLs!
+// `-1` retract) into `GroupViewState` across ALL numeric/dict codecs, skipping SQL NULLs!
 fn col_group_apply_rg(st: GroupViewState&, tbl: const gfork_columns::Table&,
                       rg_idx: i64, grp_col: i64, val_col: i64, weight: i64 = 1, lsn: u64 = 0) -> bool {
     if rg_idx < 0 || rg_idx >= tbl.rg_rows.len { return false; }
@@ -994,34 +1032,25 @@ fn col_group_apply_rg(st: GroupViewState&, tbl: const gfork_columns::Table&,
     let vc = tbl.chunks[rg_idx * ncols + val_col];
     let n = tbl.rg_rows[rg_idx];
     if n < 0 || !col_chunk_bounds_ok(tbl, gc, n) || !col_chunk_bounds_ok(tbl, vc, n) { return false; }
-    var alp_g: f64[>..] = [];
-    var alp_v: f64[>..] = [];
-    if gc.codec == gfork_columns::Codec.Alp {
-        if !gfork_columns::alp_decode_chunk(tbl, gc, alp_g) || alp_g.len != n { return false; }
-    }
-    if vc.codec == gfork_columns::Codec.Alp {
-        if !gfork_columns::alp_decode_chunk(tbl, vc, alp_v) || alp_v.len != n { return false; }
-    }
+    var g_vals: i64[>..] = [];
+    var v_vals: i64[>..] = [];
+    let g_fast_i64 = gc.codec == gfork_columns::Codec.Plain && gc.col_type == gfork_columns::ColType.I64;
+    let v_fast_i64 = vc.codec == gfork_columns::Codec.Plain && vc.col_type == gfork_columns::ColType.I64;
+    if !g_fast_i64 { if !col_materialize_val_i64(tbl, gc, n, g_vals) { return false; } }
+    if !v_fast_i64 { if !col_materialize_val_i64(tbl, vc, n, v_vals) { return false; } }
     for r in 0..n {
         if !gfork_columns::chunk_is_valid(tbl, gc, r) || !gfork_columns::chunk_is_valid(tbl, vc, r) {
             continue;
         }
-        let gk: i64 = if gc.codec == gfork_columns::Codec.Dict { tbl.u32s[gc.off + r] }
-                      else if gc.codec == gfork_columns::Codec.Alp { alp_g[r] as! i64 }
-                      else if gc.col_type == gfork_columns::ColType.I64 { tbl.i64s[gc.off + r] }
-                      else if gc.col_type == gfork_columns::ColType.U32 { tbl.u32s[gc.off + r] }
-                      else { tbl.i32s[gc.off + r] };
-        let fv: i64 = if vc.codec == gfork_columns::Codec.Dict { tbl.u32s[vc.off + r] }
-                      else if vc.codec == gfork_columns::Codec.Alp { alp_v[r] as! i64 }
-                      else if vc.col_type == gfork_columns::ColType.I64 { tbl.i64s[vc.off + r] }
-                      else if vc.col_type == gfork_columns::ColType.U32 { tbl.u32s[vc.off + r] }
-                      else { tbl.i32s[vc.off + r] };
+        let gk = if g_fast_i64 { tbl.i64s[gc.off + r] } else { g_vals[r] };
+        let fv = if v_fast_i64 { tbl.i64s[vc.off + r] } else { v_vals[r] };
         group_apply_delta(st, gk, weight, fv * weight, lsn);
     }
     return true;
 }
 
-// Columnar string-keyed DBSP delta helper supporting `Codec.Dict` and `Codec.RawVarlen` group columns!
+// Columnar string-keyed DBSP delta helper with Dict-ID RG Pre-Fold (`EXP-S2`: 7.07-11.54x!)
+// supporting `Codec.Dict`, `Codec.FastLanesDict`, `Codec.Fsst`, and `Codec.RawVarlen`!
 fn col_str_group_apply_rg(st: StrGroupViewState&, tbl: const gfork_columns::Table&,
                           rg_idx: i64, grp_col: i64, val_col: i64, weight: i64 = 1, lsn: u64 = 0) -> bool {
     if rg_idx < 0 || rg_idx >= tbl.rg_rows.len { return false; }
@@ -1032,18 +1061,39 @@ fn col_str_group_apply_rg(st: StrGroupViewState&, tbl: const gfork_columns::Tabl
     let vc = tbl.chunks[rg_idx * ncols + val_col];
     let n = tbl.rg_rows[rg_idx];
     if n < 0 || !col_str_chunk_bounds_ok(tbl, gc, n) || !col_chunk_bounds_ok(tbl, vc, n) { return false; }
-    var alp_v: f64[>..] = [];
-    if vc.codec == gfork_columns::Codec.Alp {
-        if !gfork_columns::alp_decode_chunk(tbl, vc, alp_v) || alp_v.len != n { return false; }
+    var v_vals: i64[>..] = [];
+    let v_fast_i64 = vc.codec == gfork_columns::Codec.Plain && vc.col_type == gfork_columns::ColType.I64;
+    if !v_fast_i64 { if !col_materialize_val_i64(tbl, vc, n, v_vals) { return false; } }
+
+    // Fast path (`EXP-S2`): Pre-fold by dictionary ID in O(n) integer array ops -> <= `dict_count` hash lookups!
+    if (gc.codec == gfork_columns::Codec.Dict || gc.codec == gfork_columns::Codec.FastLanesDict) &&
+       gc.dict_count > 0 && gc.dict_count <= 4096 {
+        let nd = gc.dict_count;
+        var d_cnt: i64[>..] = []; d_cnt.resize(nd, 0);
+        var d_sum: i64[>..] = []; d_sum.resize(nd, 0);
+        var d_seen: u8[>..] = []; d_seen.resize(nd, 0);
+        let is_u8 = gc.codec == gfork_columns::Codec.FastLanesDict;
+        for r in 0..n {
+            if !gfork_columns::chunk_is_valid(tbl, gc, r) || !gfork_columns::chunk_is_valid(tbl, vc, r) { continue; }
+            let code: i64 = if is_u8 { tbl.ts_slab[gc.off + r] } else { tbl.u32s[gc.off + r] };
+            let fv = if v_fast_i64 { tbl.i64s[vc.off + r] } else { v_vals[r] };
+            d_cnt[code] += weight;
+            d_sum[code] += fv * weight;
+            d_seen[code] = 1;
+        }
+        for d in 0..nd {
+            if d_seen[d] != 0 {
+                str_group_apply_delta(st, gfork_columns::dict_entry(tbl, gc, d), d_cnt[d], d_sum[d], lsn);
+            }
+        }
+        return true;
     }
+
+    var s_scratch: u8[>..] = [];
     for r in 0..n {
         if !gfork_columns::chunk_is_valid(tbl, gc, r) || !gfork_columns::chunk_is_valid(tbl, vc, r) { continue; }
-        let gk = gfork_columns::str_get(tbl, gc, r);
-        let fv: i64 = if vc.codec == gfork_columns::Codec.Dict { tbl.u32s[vc.off + r] }
-                      else if vc.codec == gfork_columns::Codec.Alp { alp_v[r] as! i64 }
-                      else if vc.col_type == gfork_columns::ColType.I64 { tbl.i64s[vc.off + r] }
-                      else if vc.col_type == gfork_columns::ColType.U32 { tbl.u32s[vc.off + r] }
-                      else { tbl.i32s[vc.off + r] };
+        let gk = gfork_columns::str_get_scratch(tbl, gc, r, s_scratch);
+        let fv = if v_fast_i64 { tbl.i64s[vc.off + r] } else { v_vals[r] };
         str_group_apply_delta(st, gk, weight, fv * weight, lsn);
     }
     return true;
