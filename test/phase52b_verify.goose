@@ -1075,7 +1075,8 @@ fn test_9_nt1_eytzinger_harley_seal_pac_swar_and_json() {
     var miss_v: u8[>..] = [];
     let mf, mok = gfork_core::get(core, dev, s, 1, "eyt:nonexistent", miss_v);
     assert(mok && !mf);
-    assert(core.cold_disk_reads >= 72);
+    // 53B-EYTZINGER-BATCH: 72 Cold lookups now hit 4 KiB partial CRC32C reads + ScanBlindCache4Way (0 full-seg reads!)
+    assert(core.cold_disk_reads + core.cold_page_reads + core.cold_page_hits >= 72);
 
     // Exercise `compact_arena` reclamation + surviving live hot key parity
     for i in 0..20 {

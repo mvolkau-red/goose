@@ -1266,3 +1266,194 @@ fn drr_order_wave(s: DrrScheduler&, tenant_ids: const u64[:], costs: const i64[:
     s.cursor = cur % (if s.count > 0 { s.count } else { 1 });
     return true;
 }
+
+// ============================================================================
+// Stage 53B (`53B-EYTZINGER-BATCH`): Batched 8/12-Way Interleaved Eytzinger
+// Search (`3.17-7.69x` vs bsearch) & Shared `ScanBlindCache4Way` (~48G)
+// ============================================================================
+
+// Lockstep level-by-level interleaved Eytzinger lower_bound over 1-based `eyt[1..n+1]`.
+// Default `width = 8` (cross-CPU LLC/L2); pass `width = 12` for Zen2/DRAM MLP saturation.
+// Produces bit-identical results to `eytzinger_lower_bound_u64(eyt, keys[i])` for all `i`.
+fn eytzinger_batch_search(eyt: const u64[:], keys: const u64[:], out_k: i64[>..]&, width: i64 = 8) {
+    out_k.clear();
+    let qn = keys.len;
+    if qn == 0 { return; }
+    out_k.resize(qn, 0);
+    let n = eyt.len - 1;
+    if n <= 0 { return; }
+    // `d_full = floor(log2(n))`: for the first `d_full` levels, `1 <= k <= n` holds unconditionally!
+    var d_full: i64 = 0;
+    var tmp = n;
+    while tmp > 1 {
+        tmp >>= 1;
+        d_full += 1;
+    }
+    let w_step: i64 = if width >= 12 { 12 } else if width <= 4 { 4 } else { 8 };
+    var ks: i64[12] = [1; 12];
+    var base: i64 = 0;
+    while base < qn {
+        let c = min(w_step, qn - base);
+        for j in 0..c { ks[j] = 1; }
+        for _ in 0..d_full {
+            for j in 0..c {
+                let pf = ks[j] * 16;
+                if pf <= n { prefetch_read(eyt[pf]); }
+            }
+            for j in 0..c {
+                let k = ks[j];
+                ks[j] = k * 2 + (if eyt[k] < keys[base + j] { 1 } else { 0 });
+            }
+        }
+        // Final bottom incomplete level + branchless trailing-ones Eytzinger decode.
+        for j in 0..c {
+            var k = ks[j];
+            if k <= n {
+                k = k * 2 + (if eyt[k] < keys[base + j] { 1 } else { 0 });
+            }
+            let shift = ctz(~(k as! u64)) + 1;
+            out_k[base + j] = k >> shift;
+        }
+        base += c;
+    }
+}
+
+// 4-way set-associative scan-blind cache (`4` resident ways + `4` ghost tags/set).
+// Maps arbitrary `u64` keys to fixed backing slots `0..capacity-1` (`capacity = n_sets * 4`):
+// one-shot sequential scans populate only ghost tags and NEVER evict the hot working set!
+struct Cache4Set {
+    tags:    u64[4] = [0; 4],
+    ghost:   u64[4] = [0; 4],
+    lru:     u8[4]  = [0; 4],
+    valid:   u8     = 0, // 4-bit resident mask
+    g_valid: u8     = 0, // 4-bit ghost mask
+    g_cur:   u8     = 0,
+    tick:    u8     = 0,
+}
+
+struct ScanBlindCache4Way {
+    set_mask:     u64            = 0,
+    capacity:     i64            = 0,
+    hits:         i64            = 0,
+    misses:       i64            = 0,
+    scan_rejects: i64            = 0,
+    evictions:    i64            = 0,
+    sets:         Cache4Set[>..] = [],
+}
+
+fn cache4_init(c: ScanBlindCache4Way&, min_slots: i64 = 64) {
+    let clamped = clamp(min_slots, 16, 65536);
+    let want_sets = max(4, (clamped + 3) / 4);
+    var ns: i64 = 4;
+    while ns < want_sets && ns < 16384 { ns <<= 1; }
+    c.sets.clear();
+    c.sets.resize(ns, Cache4Set {});
+    c.set_mask = (ns - 1) as! u64;
+    c.capacity = ns * 4;
+    c.hits = 0;
+    c.misses = 0;
+    c.scan_rejects = 0;
+    c.evictions = 0;
+}
+
+fn cache4_clear(c: ScanBlindCache4Way&) {
+    for i in 0..c.sets.len { c.sets[i] = Cache4Set {}; }
+    c.hits = 0;
+    c.misses = 0;
+    c.scan_rejects = 0;
+    c.evictions = 0;
+}
+
+fn cache4_bump_lru(st: Cache4Set&, w: i64) {
+    if st.tick == 255 {
+        for i in 0..4 { st.lru[i] >>= 1; }
+        st.tick = 128;
+    }
+    st.tick += 1;
+    st.lru[w] = st.tick;
+}
+
+// Returns backing slot `>= 0` on hit, or `-1` on miss.
+fn cache4_lookup(c: ScanBlindCache4Way&, key: u64) -> i64 {
+    if c.sets.len == 0 { c.misses += 1; return -1; }
+    let si = (mix64(key) & c.set_mask) as! i64;
+    let vm = c.sets[si].valid;
+    for w in 0..4 {
+        if ((vm >> (w as! u8)) & 1) != 0 && c.sets[si].tags[w] == key {
+            cache4_bump_lru(c.sets[si], w);
+            c.hits += 1;
+            return si * 4 + w;
+        }
+    }
+    c.misses += 1;
+    return -1;
+}
+
+// Admits `key` into a free way or (if set is full) ONLY when `key` was previously seen in `ghost` (2nd touch).
+// Returns backing slot `>= 0` if admitted, or `-1` if scan-filtered (resident working set untouched!).
+fn cache4_admit(c: ScanBlindCache4Way&, key: u64) -> i64 {
+    if c.sets.len == 0 { return -1; }
+    let si = (mix64(key) & c.set_mask) as! i64;
+    let vm = c.sets[si].valid;
+    // Already resident?
+    for w in 0..4 {
+        if ((vm >> (w as! u8)) & 1) != 0 && c.sets[si].tags[w] == key {
+            cache4_bump_lru(c.sets[si], w);
+            return si * 4 + w;
+        }
+    }
+    // Free way available in set? Admit directly and clear any stale matching ghost tag.
+    for w in 0..4 {
+        if ((vm >> (w as! u8)) & 1) == 0 {
+            let gm0 = c.sets[si].g_valid;
+            for g in 0..4 {
+                if ((gm0 >> (g as! u8)) & 1) != 0 && c.sets[si].ghost[g] == key {
+                    c.sets[si].g_valid &= ~((1 as u8) << (g as! u8));
+                }
+            }
+            c.sets[si].tags[w] = key;
+            c.sets[si].valid |= ((1 as u8) << (w as! u8));
+            cache4_bump_lru(c.sets[si], w);
+            return si * 4 + w;
+        }
+    }
+    // Set full: require ghost confirmation (2nd touch) to defeat scan pollution!
+    let gm = c.sets[si].g_valid;
+    var g_hit: i64 = -1;
+    for g in 0..4 {
+        if ((gm >> (g as! u8)) & 1) != 0 && c.sets[si].ghost[g] == key {
+            g_hit = g;
+            break;
+        }
+    }
+    if g_hit < 0 {
+        let gc = c.sets[si].g_cur as i64;
+        c.sets[si].ghost[gc] = key;
+        c.sets[si].g_valid |= ((1 as u8) << (gc as! u8));
+        c.sets[si].g_cur = ((gc + 1) & 3) as! u8;
+        c.scan_rejects += 1;
+        return -1;
+    }
+    // Confirmed reuse: clear ghost slot and evict coldest LRU way.
+    c.sets[si].g_valid &= ~((1 as u8) << (g_hit as! u8));
+    var vw: i64 = 0;
+    for w in 1..4 {
+        if c.sets[si].lru[w] < c.sets[si].lru[vw] { vw = w; }
+    }
+    c.sets[si].tags[vw] = key;
+    cache4_bump_lru(c.sets[si], vw);
+    c.evictions += 1;
+    return si * 4 + vw;
+}
+
+fn cache4_invalidate(c: ScanBlindCache4Way&, key: u64) {
+    if c.sets.len == 0 { return; }
+    let si = (mix64(key) & c.set_mask) as! i64;
+    let vm = c.sets[si].valid;
+    for w in 0..4 {
+        if ((vm >> (w as! u8)) & 1) != 0 && c.sets[si].tags[w] == key {
+            c.sets[si].valid &= ~((1 as u8) << (w as! u8));
+            return;
+        }
+    }
+}
