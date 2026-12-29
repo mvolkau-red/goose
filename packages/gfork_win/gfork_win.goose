@@ -1,6 +1,8 @@
-// Minimal opt-in Win32 display & raw-mouse input package (`packages/gfork_win/`).
+// Minimal opt-in Win32 display, raw-mouse input & zero-thread procedural audio package (`packages/gfork_win/`).
 // Canonical pixel format: packed `u32` XRGB8888 / memory BGRA (`0xFF000000 | (r << 16) | (g << 8) | b`).
 namespace gfork_win;
+
+import synth;
 
 const KEY_W:     i32 = 1 << 0;
 const KEY_S:     i32 = 1 << 1;
@@ -42,6 +44,10 @@ extern fn poll_chars(h: u64, out_chars: i32[:]) -> i32 = "gwin_poll_chars";
 extern fn present_bgra(h: u64, pixels: const u32[:], w: i32, h_px: i32) -> i32 = "gwin_present_bgra";
 extern fn set_title(h: u64, title: const u8[:]) = "gwin_set_title";
 extern fn close(h: u64) = "gwin_close";
+extern fn audio_open(sample_rate: i32) -> u64 = "gwin_audio_open";
+extern fn audio_ready_slots(h: u64) -> i32 = "gwin_audio_ready_slots";
+extern fn audio_push_pcm(h: u64, pcm: const i16[:]) -> i32 = "gwin_audio_push_pcm";
+extern fn audio_close(h: u64) = "gwin_audio_close";
 
 pure inline fn pack_bgra(r: u32, g: u32, b: u32) -> u32 =
     0xFF000000 | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
@@ -82,4 +88,16 @@ fn poll_input(h: u64, fb_w: i64, fb_h: i64, out: WinInput&) -> bool {
     out.captured   = st[11] != 0;
     out.nav        = st[12];
     return true;
+}
+
+// Non-blocking main-thread audio pump: tops up all ready 10 ms `waveOut` ring slots in ~25 us each!
+fn audio_pump(ah: u64, synth: ProcSynth&, pcm: i16[:]) {
+    if ah == 0 || pcm.len < AUDIO_BLOCK_I16S { return; }
+    let n_ready = audio_ready_slots(ah);
+    var k: i32 = 0;
+    while k < n_ready && k < 4 {
+        let _ = synth_render_block(synth, pcm);
+        let _ = audio_push_pcm(ah, pcm);
+        k += 1;
+    }
 }

@@ -294,6 +294,90 @@ pure fn trm_mhc_decide_f64(x: const f64[:], w_in: const f64[:], w_rec: const f64
     return out;
 }
 
+// ============================================================================
+// `PR2-W2-COOPT-MUON`: 3-Step Newton-Schulz `Muon` Matrix Orthogonalizer
+// Exact Keller-Jordan quintic polar factor (`a=3.4445, b=-4.7750, c=2.0315`, `0` Alloc, `0` Blocking!).
+// Works on any 2D gradient matrix `rows x cols` with `1 <= rows, cols <= 32` (in-place orthogonalization).
+// ============================================================================
+fn muon_ns3_orth_f64(g: f64[:], rows: i64, cols: i64, iters: i64 = 3) -> bool {
+    if rows < 1 || rows > 32 || cols < 1 || cols > 32 || g.len < rows * cols { return false; }
+    let n = rows * cols;
+    var f2: f64 = 0.0;
+    for i in 0..n {
+        if !f64_is_finite(g[i]) { return false; }
+        f2 += g[i] * g[i];
+    }
+    if !f64_is_finite(f2) { return false; }
+    if f2 <= 1.0e-18 { return true; }
+    let inv_f = 1.0 / (sqrt(f2) + 1.0e-7);
+
+    // Transpose mentally if tall (`rows > cols`) so Gram matrix `A = X * X^T` is always `m x m` (`m = min(rows, cols) <= 32`).
+    let tall = rows > cols;
+    let m = if tall { cols } else { rows };
+    let k = if tall { rows } else { cols };
+    var x: f64[1024] = [0.0; 1024];
+    for r in 0..m {
+        for c in 0..k {
+            let src = if tall { c * cols + r } else { r * cols + c };
+            x[r * k + c] = g[src] * inv_f;
+        }
+    }
+
+    var a_mat: f64[1024] = [0.0; 1024];
+    var b_mat: f64[1024] = [0.0; 1024];
+    var x_nxt: f64[1024] = [0.0; 1024];
+    let c_a: f64 =  3.4445;
+    let c_b: f64 = -4.7750;
+    let c_c: f64 =  2.0315;
+    let nit = clamp(iters, 1, 6);
+
+    for _ in 0..nit {
+        // A = X * X^T (`m x m` symmetric)
+        for i in 0..m {
+            let ri = i * k;
+            for j in i..m {
+                let rj = j * k;
+                var s: f64 = 0.0;
+                for t in 0..k { s += x[ri + t] * x[rj + t]; }
+                a_mat[i * m + j] = s;
+                a_mat[j * m + i] = s;
+            }
+        }
+        // B = b*A + c*(A*A) (`m x m`)
+        for i in 0..m {
+            let ai = i * m;
+            for j in 0..m {
+                var a2: f64 = 0.0;
+                for t in 0..m { a2 += a_mat[ai + t] * a_mat[t * m + j]; }
+                b_mat[ai + j] = c_b * a_mat[ai + j] + c_c * a2;
+            }
+        }
+        // X_nxt = a*X + B*X (`m x k`)
+        for i in 0..m {
+            let bi = i * m;
+            let xi = i * k;
+            for c in 0..k {
+                var bx: f64 = 0.0;
+                for t in 0..m { bx += b_mat[bi + t] * x[t * k + c]; }
+                let nv = c_a * x[xi + c] + bx;
+                if !f64_is_finite(nv) { return false; }
+                x_nxt[xi + c] = nv;
+            }
+        }
+        for i in 0..(m * k) { x[i] = x_nxt[i]; }
+    }
+
+    // Scale output by `sqrt(max(1, rows/cols))` per Muon aspect-ratio rule and write back!
+    let aspect = sqrt(max(1.0, (rows as f64) / cols));
+    for r in 0..m {
+        for c in 0..k {
+            let dst = if tall { c * cols + r } else { r * cols + c };
+            g[dst] = x[r * k + c] * aspect;
+        }
+    }
+    return true;
+}
+
 // Hardware AVX2/FMA `f32` dot product over `vsimd`.
 simd fn dot_f32_avx2(a: const f32[:], b: const f32[:]) -> f32 {
     return vsimd::dot_f32_in(a, b);
@@ -1017,6 +1101,7 @@ fn certify_gfm_ibp(m: const GfmMlp&, in_lo: const f64[:], in_hi: const f64[:],
 #assert !effects<trm_contractive_step4_f64>().has(Alloc) && !effects<trm_contractive_step4_f64>().has(Blocking);
 #assert !effects<trm_mhc_decide_f64>().has(Alloc) && !effects<trm_mhc_decide_f64>().has(Blocking);
 #assert !effects<sinkhorn_mhc_project_f64>().has(Alloc) && !effects<sinkhorn_mhc_project_f64>().has(Blocking);
+#assert !effects<muon_ns3_orth_f64>().has(Alloc) && !effects<muon_ns3_orth_f64>().has(Blocking);
 #assert !effects<q8_0_dot_avx2>().has(Alloc) && !effects<q8_0_dot_avx2>().has(Blocking);
 #assert !effects<q8_0_gemv_avx2>().has(Alloc) && !effects<q8_0_gemv_avx2>().has(Blocking);
 #assert !effects<int4_tmac_gemv_lut>().has(Alloc) && !effects<int4_tmac_gemv_lut>().has(Blocking);

@@ -14,6 +14,7 @@
 namespace p3_ml;
 
 import std, math, time, fs, vsimd, ilp, comptime, app, gfork_ml, gfork_opt, gfork_sm;
+import gfork_ui from "../../packages/gfork_ui";
 import p3_feat, percept;
 
 #import_file "p3_surf_det.gfm" as P3_SURF_GFM;
@@ -204,117 +205,15 @@ pure inline fn pack_bgra(r: i64, g: i64, b: i64) -> u32 {
     return 0xFF000000 | (cr << 16) | (cg << 8) | cb;
 }
 
-// 5x7 uppercase/digit/symbol font bitmask (5 cols x 7 rows -> 35 bits packed in u64)
-pure fn glyph_bits(ch: u8) -> u64 {
-    if ch == 'A' { return 0x0E11111F111111; }
-    if ch == 'B' { return 0x1E11111E11111E; }
-    if ch == 'C' { return 0x0E11101010110E; }
-    if ch == 'D' { return 0x1C12111111121C; }
-    if ch == 'E' { return 0x1F10101E10101F; }
-    if ch == 'F' { return 0x1F10101E101010; }
-    if ch == 'G' { return 0x0E11101711110F; }
-    if ch == 'H' { return 0x1111111F111111; }
-    if ch == 'I' { return 0x0E04040404040E; }
-    if ch == 'J' { return 0x0702020212120C; }
-    if ch == 'K' { return 0x11121418141211; }
-    if ch == 'L' { return 0x1010101010101F; }
-    if ch == 'M' { return 0x111B1515111111; }
-    if ch == 'N' { return 0x11191513111111; }
-    if ch == 'O' { return 0x0E11111111110E; }
-    if ch == 'P' { return 0x1E11111E101010; }
-    if ch == 'Q' { return 0x0E11111115120D; }
-    if ch == 'R' { return 0x1E11111E141211; }
-    if ch == 'S' { return 0x0F10100E01011E; }
-    if ch == 'T' { return 0x1F040404040404; }
-    if ch == 'U' { return 0x1111111111110E; }
-    if ch == 'V' { return 0x11111111110A04; }
-    if ch == 'W' { return 0x11111115151B11; }
-    if ch == 'X' { return 0x11110A040A1111; }
-    if ch == 'Y' { return 0x11110A04040404; }
-    if ch == 'Z' { return 0x1F01020408101F; }
-    if ch == '0' { return 0x0E11131519110E; }
-    if ch == '1' { return 0x040C040404040E; }
-    if ch == '2' { return 0x0E11010204081F; }
-    if ch == '3' { return 0x1E01010E01011E; }
-    if ch == '4' { return 0x02060A121F0202; }
-    if ch == '5' { return 0x1F101E0101110E; }
-    if ch == '6' { return 0x0E101E1111110E; }
-    if ch == '7' { return 0x1F010204080808; }
-    if ch == '8' { return 0x0E11110E11110E; }
-    if ch == '9' { return 0x0E11110F01021C; }
-    if ch == '#' { return 0x0A0A1F0A1F0A0A; }
-    if ch == '/' { return 0x01020204080810; }
-    if ch == '-' { return 0x0000001F000000; }
-    if ch == '+' { return 0x0004041F040400; }
-    if ch == '.' { return 0x00000000000C0C; }
-    if ch == '%' { return 0x191A0204080B13; }
-    if ch == '|' { return 0x04040404040404; }
-    if ch == ':' { return 0x000C0C000C0C00; }
-    if ch == '!' { return 0x04040404040004; }
-    if ch == '<' { return 0x02040810080402; }
-    if ch == '>' { return 0x08040201020408; }
-    if ch == '[' { return 0x0E08080808080E; }
-    if ch == ']' { return 0x0E02020202020E; }
-    if ch == '(' { return 0x04081010100804; }
-    if ch == ')' { return 0x04020101010204; }
-    if ch == '=' { return 0x00001F001F0000; }
-    if ch == ',' { return 0x00000000040408; }
-    return 0;
-}
-
+// Legacy 5x7 font (`-108L`) superseded by shared Lengyel Slug vector text (`gfork_ui::draw_text_rgb` / `draw_text_bgra`)!
 fn draw_text_rgb_buf(buf: u8[:], off: i64, w: i64, h: i64, x0: i64, y0: i64, sc: i64,
                      txt: const u8[:], cr: u8, cg: u8, cb: u8) {
-    var cx = x0;
-    for ci in 0..txt.len {
-        let bits = glyph_bits(txt[ci]);
-        if bits != 0 {
-            for row in 0..7 {
-                let rbits = (bits >> (((6 - row) * 8) as! u64)) & 31;
-                for col in 0..5 {
-                    if ((rbits >> ((4 - col) as! u64)) & 1) != 0 {
-                        for sy in 0..sc {
-                            let py = y0 + row * sc + sy;
-                            if py < 0 || py >= h { continue; }
-                            for sx in 0..sc {
-                                let px = cx + col * sc + sx;
-                                if px < 0 || px >= w { continue; }
-                                let p = off + (py * w + px) * 3;
-                                buf[p] = cr; buf[p + 1] = cg; buf[p + 2] = cb;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cx += 6 * sc;
-    }
+    gfork_ui::draw_text_rgb(buf, off, w, h, x0, y0, sc, txt, cr, cg, cb);
 }
 
 fn draw_text_bgra(fb: u32[:], w: i64, h: i64, x0: i64, y0: i64, sc: i64,
                   txt: const u8[:], col_bgra: u32) {
-    var cx = x0;
-    for ci in 0..txt.len {
-        let bits = glyph_bits(txt[ci]);
-        if bits != 0 {
-            for row in 0..7 {
-                let rbits = (bits >> (((6 - row) * 8) as! u64)) & 31;
-                for col in 0..5 {
-                    if ((rbits >> ((4 - col) as! u64)) & 1) != 0 {
-                        for sy in 0..sc {
-                            let py = y0 + row * sc + sy;
-                            if py < 0 || py >= h { continue; }
-                            for sx in 0..sc {
-                                let px = cx + col * sc + sx;
-                                if px < 0 || px >= w { continue; }
-                                fb[py * w + px] = col_bgra;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cx += 6 * sc;
-    }
+    gfork_ui::draw_text_bgra(fb, w, h, x0, y0, sc, txt, col_bgra);
 }
 
 struct AdCreativeSpec {

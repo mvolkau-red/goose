@@ -9,6 +9,7 @@
 #pragma pack(push, 1)
 typedef struct { const uint8_t *data; int64_t len; } gwin_cu8;
 typedef struct { const uint32_t *data; int64_t len; } gwin_cu32;
+typedef struct { const int16_t *data; int64_t len; } gwin_ci16;
 typedef struct { int32_t *data; int64_t len; } gwin_mi32;
 #pragma pack(pop)
 
@@ -17,6 +18,7 @@ typedef struct { int32_t *data; int64_t len; } gwin_mi32;
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <mmsystem.h>
 
 typedef struct {
     HWND hwnd;
@@ -343,6 +345,82 @@ void gwin_close(uint64_t handle) {
     free(c);
 }
 
+/* Zero-thread CALLBACK_NULL 4x10 ms winmm waveOut stereo 48 kHz i16 PCM ring (`PR2-WIN-PROC-AUDIO`). */
+#define GWIN_AUD_SLOTS 4
+#define GWIN_AUD_SAMPLES 960 /* 480 stereo frames = 10 ms @ 48 kHz */
+typedef struct {
+    HWAVEOUT hwo;
+    WAVEHDR  hdr[GWIN_AUD_SLOTS];
+    int16_t  pcm[GWIN_AUD_SLOTS][GWIN_AUD_SAMPLES];
+    int32_t  head;
+} gwin_audio_ctx;
+
+uint64_t gwin_audio_open(int32_t sample_rate) {
+    WAVEFORMATEX wf;
+    memset(&wf, 0, sizeof(wf));
+    wf.wFormatTag = WAVE_FORMAT_PCM;
+    wf.nChannels = 2;
+    wf.nSamplesPerSec = (DWORD)(sample_rate > 0 ? sample_rate : 48000);
+    wf.wBitsPerSample = 16;
+    wf.nBlockAlign = 4;
+    wf.nAvgBytesPerSec = wf.nSamplesPerSec * 4;
+    HWAVEOUT hwo = NULL;
+    if (waveOutOpen(&hwo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) return 0;
+    gwin_audio_ctx *a = (gwin_audio_ctx *)calloc(1, sizeof(gwin_audio_ctx));
+    if (!a) { waveOutClose(hwo); return 0; }
+    a->hwo = hwo;
+    for (int i = 0; i < GWIN_AUD_SLOTS; i++) {
+        a->hdr[i].lpData = (LPSTR)a->pcm[i];
+        a->hdr[i].dwBufferLength = GWIN_AUD_SAMPLES * sizeof(int16_t);
+        if (waveOutPrepareHeader(hwo, &a->hdr[i], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            for (int j = 0; j < i; j++) waveOutUnprepareHeader(hwo, &a->hdr[j], sizeof(WAVEHDR));
+            waveOutClose(hwo);
+            free(a);
+            return 0;
+        }
+        a->hdr[i].dwFlags |= WHDR_DONE;
+    }
+    return (uint64_t)(uintptr_t)a;
+}
+
+int32_t gwin_audio_ready_slots(uint64_t handle) {
+    gwin_audio_ctx *a = (gwin_audio_ctx *)(uintptr_t)handle;
+    if (!a) return 0;
+    int32_t n = 0;
+    for (int i = 0; i < GWIN_AUD_SLOTS; i++) {
+        if (a->hdr[i].dwFlags & WHDR_DONE) n++;
+    }
+    return n;
+}
+
+int32_t gwin_audio_push_pcm(uint64_t handle, gwin_ci16 pcm) {
+    gwin_audio_ctx *a = (gwin_audio_ctx *)(uintptr_t)handle;
+    if (!a || !pcm.data || pcm.len < GWIN_AUD_SAMPLES) return 0;
+    for (int k = 0; k < GWIN_AUD_SLOTS; k++) {
+        int i = (a->head + k) % GWIN_AUD_SLOTS;
+        if (a->hdr[i].dwFlags & WHDR_DONE) {
+            memcpy(a->pcm[i], pcm.data, GWIN_AUD_SAMPLES * sizeof(int16_t));
+            if (waveOutWrite(a->hwo, &a->hdr[i], sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
+                a->head = (i + 1) % GWIN_AUD_SLOTS;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+void gwin_audio_close(uint64_t handle) {
+    gwin_audio_ctx *a = (gwin_audio_ctx *)(uintptr_t)handle;
+    if (!a) return;
+    waveOutReset(a->hwo);
+    for (int i = 0; i < GWIN_AUD_SLOTS; i++) {
+        waveOutUnprepareHeader(a->hwo, &a->hdr[i], sizeof(WAVEHDR));
+    }
+    waveOutClose(a->hwo);
+    free(a);
+}
+
 #else
 uint64_t gwin_open(gwin_cu8 title, int32_t w, int32_t h) { (void)title; (void)w; (void)h; return 0; }
 int32_t gwin_poll(uint64_t h, gwin_mi32 s) { (void)h; (void)s; return 0; }
@@ -351,4 +429,8 @@ int32_t gwin_poll_chars(uint64_t h, gwin_mi32 c) { (void)h; (void)c; return 0; }
 int32_t gwin_present_bgra(uint64_t h, gwin_cu32 p, int32_t w, int32_t hr) { (void)h; (void)p; (void)w; (void)hr; return 0; }
 void gwin_set_title(uint64_t h, gwin_cu8 t) { (void)h; (void)t; }
 void gwin_close(uint64_t h) { (void)h; }
+uint64_t gwin_audio_open(int32_t sr) { (void)sr; return 0; }
+int32_t gwin_audio_ready_slots(uint64_t h) { (void)h; return 0; }
+int32_t gwin_audio_push_pcm(uint64_t h, gwin_ci16 p) { (void)h; (void)p; return 0; }
+void gwin_audio_close(uint64_t h) { (void)h; }
 #endif

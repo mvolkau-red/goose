@@ -359,10 +359,17 @@ fn main() {
                   " biome_chroma=", last_audit.biome_harmony, " pass=", last_audit.pass_all);
         }
     } else {
-        // Interactive Playable Win32 Mode: Futamura Menu + Live Match Recorder + Interactive Replay Player w/ Live Ad Hood!
+        // Interactive Playable Win32 Mode: Futamura Menu + Live Match Recorder + Procedural Audio!
         let wh = gfork_win::open("SECTOR-09: ARENA & REPLAY PLAYER | [T] Ad Hood  [Tab] Split  [F5] Record  [ESC] Menu", w as! i32, h as! i32);
         assert(wh != 0);
         defer gfork_win::close(wh);
+        let ah = gfork_win::audio_open(gfork_win::AUDIO_SR);
+        defer if ah != 0 { gfork_win::audio_close(ah); };
+        var synth = gfork_win::ProcSynth {};
+        gfork_win::synth_init(synth, 909, 0.14, 0.0, 0.0);
+        var aud_pcm: i16[960] = [0; 960];
+        var prev_rockets: i64 = st.total_rockets;
+        var prev_craters: i64 = st.total_craters;
         gfork_win::set_capture(wh, 0);
         gsim::sim_init_scene(st, 909, 1);
 
@@ -620,6 +627,11 @@ fn main() {
                 ui_futamura::render_menu_overlay(disp_fb[..], w, h, menu, st.player.frags, st.player_deaths,
                                                  st.target_frags, st.match_won);
             }
+            if st.total_rockets > prev_rockets { gfork_win::synth_trigger(synth, gfork_win::SFX_ROCKET_BOOM, 0.65, 0.15, 1.25); }
+            prev_rockets = st.total_rockets;
+            if st.total_craters > prev_craters { gfork_win::synth_trigger(synth, gfork_win::SFX_ROCKET_BOOM, 0.95, 0.0, 0.85); }
+            prev_craters = st.total_craters;
+            gfork_win::audio_pump(ah, synth, aud_pcm[..]);
             let _ = gfork_win::present_bgra(wh, disp_fb[..], w as! i32, h as! i32);
             fcount += 1;
         }

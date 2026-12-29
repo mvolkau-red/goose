@@ -1095,10 +1095,8 @@ fn k_render_forky_scene(w: u32, h: u32,
             let bed_y = world::terrain_h(wx, wz);
             let water_d = gfork_gfx::f_max(0.0, world::WATER_Y - bed_y);
 
-            let w1 = sin(wx * 1.15 + wz * 0.65 + sim_t * 2.2) * 0.045;
-            let w2 = cos(wx * 0.72 - wz * 1.45 - sim_t * 1.8) * 0.038;
-            var wnx = w1 + w2 * 0.6;
-            var wnz = w2 - w1 * 0.5;
+            var wnx = gfork_gfx::eval_water_ripple_nx(wx, wz, sim_t);
+            var wnz = gfork_gfx::eval_water_ripple_nz(wx, wz, sim_t);
             var w_rip_foam: f32 = 0.0;
             for ri in 0..12 {
                 let rb: u32 = (458 + ri * 4) as! u32;
@@ -1123,7 +1121,7 @@ fn k_render_forky_scene(w: u32, h: u32,
             let px_w = tw * (fov_s * 2.0 / hf);
             let caust_fade = 1.0 - gfork_gfx::f_smoothstep(0.06, 0.22, px_w);
             let caust = if caust_fade > 0.02 && water_d < 3.4 {
-                gfork_gfx::voronoi_caustic2(wx * 0.82 + sim_t * 0.22, wz * 0.82 - sim_t * 0.16, sim_t) * caust_fade
+                gfork_gfx::eval_water_caustic(wx, wz, sim_t) * caust_fade
             } else { 0.0 };
             let reef_p = gfork_gfx::fbm2_px(wx * 0.35, wz * 0.35, px_w, 0.35);
             let reef_m = gfork_gfx::f_smoothstep(0.52, 0.72, reef_p);
@@ -1888,4 +1886,57 @@ fn dispatch_forky_frame(ctx: const gpu::DeviceContext&,
 
     gpu::readback_u32s(ctx, d_fb, host_fb);
     return ms1 + ms_nn + ms2, ms_nn;
+}
+
+// Single-readback Wave-2 Shinkai dispatch (`st.nn_mode == 3`): grades `d_col -> d_delta` BEFORE `k_post_anime`
+// so raw `d_col` stays intact for `--dump-pairs`, 2D HUD/crosshair/outlines stay crisp, and only 1 PCIe readback runs!
+fn dispatch_forky_frame_w2(ctx: const gpu::DeviceContext&,
+                           k_scene: const gpu::Kernel&, k_neck: const gpu::Kernel&, k_lut9: const gpu::Kernel&,
+                           k_post: const gpu::Kernel&,
+                           d_sky: const gpu::GpuBuf<u32>&, d_scene: const gpu::GpuBuf<f32>&,
+                           d_col: const gpu::GpuBuf<u32>&, d_gbuf: const gpu::GpuBuf<u32>&,
+                           d_neck: const gpu::GpuBuf<u32>&, d_lut9: const gpu::GpuBuf<u32>&,
+                           d_ntc64: const gpu::GpuBuf<u32>&, d_delta: const gpu::GpuBuf<u32>&,
+                           d_fb: const gpu::GpuBuf<u32>&,
+                           st: const sim::ForkySim&, w: i64, h: i64,
+                           scene_f: f32[:], host_fb: u32[:]) -> f32, f32 {
+    if w <= 0 || h <= 0 || scene_f.len < SCENE_F_LEN || host_fb.len < w * h { return 0.0, 0.0; }
+    let wf: f32 = w;
+    let hf: f32 = h;
+    pack_uniforms(st, wf / hf, scene_f);
+    scene_f[511] = 0.0; // Tell `k_post_anime` not to double-apply TinyMLP delta on top of Wave-2 LUT9!
+    gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
+
+    let n_px = (w * h) as! u32;
+    let gx = ((w + 15) / 16) as! u32;
+    let gy = ((h + 15) / 16) as! u32;
+    let a1: u64[10] = [
+        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+        gpu::buf_ptr<u32>(d_sky),   gpu::arg_u32((SKY_W * SKY_H) as! u32),
+        gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(SCENE_F_LEN as! u32),
+        gpu::buf_ptr<u32>(d_col),   gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_gbuf),  gpu::arg_u32(n_px),
+    ];
+    var p1 = gpu::begin_compute(ctx);
+    gpu::dispatch(p1, k_scene, gx, gy, 1, 16, 16, 1, 0, a1[..]);
+    let _, ms1 = gpu::end_compute(p1);
+
+    let ms_w2 = gfork_gfx::dispatch_w2_shinkai_grade(
+        ctx, k_neck, k_lut9, d_col, d_gbuf, d_neck, d_lut9, d_ntc64, d_delta, w, h, 0.85, 0.04) as! f32;
+
+    let a2: u64[14] = [
+        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+        gpu::buf_ptr<u32>(d_delta), gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_gbuf),  gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_delta), gpu::arg_u32(n_px),
+        gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(SCENE_F_LEN as! u32),
+        gpu::buf_ptr<u32>(d_fb),    gpu::arg_u32(n_px),
+    ];
+    var p2 = gpu::begin_compute(ctx);
+    gpu::dispatch(p2, k_post, gx, gy, 1, 16, 16, 1, 0, a2[..]);
+    let _, ms2 = gpu::end_compute(p2);
+
+    gpu::readback_u32s(ctx, d_fb, host_fb);
+    return ms1 + ms_w2 + ms2, ms_w2;
 }

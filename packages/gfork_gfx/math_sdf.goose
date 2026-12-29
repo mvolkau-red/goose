@@ -201,28 +201,6 @@ pure inline fn toksvig_rough(r0: f32, slope_var: f32) -> f32 {
     return sqrt(sqrt(f_clamp(a2 + slope_var, 0.002, 0.96)));
 }
 
-// Crisp cellular Voronoi ridge distance (`F2 - F1`) for anime water caustics & cloud billows
-pure inline fn voronoi_caustic2(x: f32, y: f32, t: f32) -> f32 {
-    let ix = floor(x); let iy = floor(y);
-    let fx = x - ix; let fy = y - iy;
-    var f1: f32 = 8.0;
-    var f2: f32 = 8.0;
-    for oy in -1..2 {
-        for ox in -1..2 {
-            let cx = ix + ox;
-            let cy = iy + oy;
-            let h1 = hash21(cx, cy);
-            let h2 = hash21(cx + 37.2, cy + 91.7);
-            let px = ox + 0.5 + 0.36 * sin(t * 1.15 + h1 * 6.28318) - fx;
-            let py = oy + 0.5 + 0.36 * cos(t * 1.05 + h2 * 6.28318) - fy;
-            let d = px * px + py * py;
-            if d < f1 { f2 = f1; f1 = d; }
-            else if d < f2 { f2 = d; }
-        }
-    }
-    return f_clamp01(1.0 - f_smoothstep(0.02, 0.24, sqrt(f2) - sqrt(f1)));
-}
-
 // 3-band Makoto Shinkai / Studio Ghibli cel-shading light ramp (never harsh aliasing, never muddy!)
 pure inline fn cel_band3(ndotl: f32) -> f32 {
     let b1 = f_smoothstep(-0.08, 0.06, ndotl);

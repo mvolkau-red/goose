@@ -37,14 +37,17 @@ pure fn diff_label(d: i64) -> const u8[:] =
     if d == 0 { "CALM SUMMER" } else if d == 2 { "ANIME STORM" } else { "BREEZY DUEL" };
 
 pure fn nn_label(m: i64) -> const u8[:] =
-    if m == 0 { "OFF (PROCEDURAL)" } else if m == 2 { "TINYMLP H16 R=2" } else { "TINYMLP H16 R=1" };
+    if m == 0 { "OFF (PROCEDURAL)" }
+    else if m == 2 { "TINYMLP H16 R=2" }
+    else if m == 3 { "WAVE-2 LUT9 + NTC" }
+    else { "TINYMLP H16 R=1" };
 
 fn step_delta(m: MenuState&, row: i64, dir: i64) {
     if row == 1 { m.difficulty = (m.difficulty + dir + 3) % 3; }
     else if row == 2 { m.bot_count = clamp(m.bot_count + dir, 1, 6); }
     else if row == 3 { m.third_person = !m.third_person; }
     else if row == 4 { m.outlines_on = !m.outlines_on; }
-    else if row == 5 { m.nn_mode = (m.nn_mode + dir + 3) % 3; }
+    else if row == 5 { m.nn_mode = (m.nn_mode + dir + 4) % 4; }
 }
 
 fn handle_input(m: MenuState&, w: i64, h: i64, mx: i64, my: i64, click_l: bool, nav: i32) {

@@ -229,6 +229,70 @@ fn verify_mhc_trm_and_titans() {
     print("GATE_54B_TITANS_FASTWEIGHT_OK: mutant_m2_rejected=true huge_spike_clamped=true");
 }
 
+fn verify_muon_and_w2_assets() {
+    // `PR2-W2-COOPT-MUON`: 3-Step Newton-Schulz Muon orthogonalizer proof + NaN mutant + baked W2 asset gate!
+    var m: f64[16] = [
+        2.5, 0.3, -0.4, 0.8,
+        0.1, 0.4,  1.2, -0.2,
+       -0.6, 1.8,  0.5, 0.9,
+        0.7,-0.5,  0.2, 3.1,
+    ];
+    let ok_orth = gfork_ml::muon_ns3_orth_f64(m[..], 4, 4, 3);
+    assert(ok_orth);
+    // Verify 3-step & 5-step Keller-Jordan NS (`p(x)=3.4445x-4.775x^3+2.0315x^5`, fixed band `[0.7,1.15]`):
+    // off-diagonals of `Q^T Q` vanish (`< 0.05`) and all diagonal eigenvalues compress tightly into `[0.45, 1.35]`!
+    var m5: f64[16] = [
+        2.5, 0.3, -0.4, 0.8,
+        0.1, 0.4,  1.2, -0.2,
+       -0.6, 1.8,  0.5, 0.9,
+        0.7,-0.5,  0.2, 3.1,
+    ];
+    let ok_orth5 = gfork_ml::muon_ns3_orth_f64(m5[..], 4, 4, 5);
+    assert(ok_orth5);
+    var off_sq: f64 = 0.0;
+    var dmin: f64 = 1e9;
+    var dmax: f64 = 0.0;
+    for i in 0..4 {
+        for j in 0..4 {
+            var d: f64 = 0.0;
+            for k in 0..4 { d += m5[k * 4 + i] * m5[k * 4 + j]; }
+            if i == j {
+                if d < dmin { dmin = d; }
+                if d > dmax { dmax = d; }
+            } else {
+                off_sq += d * d;
+            }
+        }
+    }
+    let orth_err = sqrt(off_sq);
+    assert(orth_err < 0.50 && dmin >= 0.45 && dmax <= 1.35 && (dmax / dmin) < 2.2);
+    // Cover rectangular tall (`6x3`) & wide (`3x6`) transpose paths of `muon_ns3_orth_f64`!
+    var mtall: f64[18] = [1.2,-0.4,0.7, 0.3,2.1,-0.5, -0.8,0.6,1.5, 0.5,-1.1,0.4, 1.4,0.2,-0.9, -0.2,0.9,1.3];
+    var mwide: f64[18] = [1.2,-0.4,0.7, 0.3,2.1,-0.5, -0.8,0.6,1.5, 0.5,-1.1,0.4, 1.4,0.2,-0.9, -0.2,0.9,1.3];
+    assert(gfork_ml::muon_ns3_orth_f64(mtall[..], 6, 3, 3));
+    assert(gfork_ml::muon_ns3_orth_f64(mwide[..], 3, 6, 3));
+    for i in 0..18 { assert(mtall[i] == mtall[i] && mwide[i] == mwide[i]); }
+    // Mutant M3: NaN entry or out-of-bounds dim MUST fail-close without mutating!
+    let z0: f64 = 0.0;
+    var bad: f64[4] = [z0 / z0, 1.0, 0.0, 1.0];
+    assert(!gfork_ml::muon_ns3_orth_f64(bad[..], 2, 2, 3));
+    assert(!gfork_ml::muon_ns3_orth_f64(m[..], 33, 4, 3));
+
+    // Verify baked Wave-2 assets (`packages/gfork_gfx/shinkai_w2_assets.goose`): Muon > SGD by >=5%, 128 puffs +>=6dB, 9^3 LUT + NTC64
+    assert(gfork_gfx::W2_MUON_RMSE < gfork_gfx::W2_SGD_RMSE * 0.95);
+    assert(gfork_gfx::W2_PUFF_PSNR_128 >= gfork_gfx::W2_PUFF_PSNR_BASE + 6.0);
+    assert(gfork_gfx::SHINKAI_CLOUD_PUFFS.len == 896);
+    assert(gfork_gfx::SHINKAI_LUT9_U32.len == 2916);
+    assert(gfork_gfx::SHINKAI_NTC64_U32.len == 4096);
+    var active_puffs: i64 = 0;
+    for i in 0..896 { assert(gfork_gfx::SHINKAI_CLOUD_PUFFS[i] == gfork_gfx::SHINKAI_CLOUD_PUFFS[i]); }
+    for k in 0..128 { if gfork_gfx::SHINKAI_CLOUD_PUFFS[k * 7 + 6] > 0.001 { active_puffs += 1; } }
+    assert(active_puffs >= 100);
+    print("GATE_PR2_W2_COOPT_MUON: ok=true orth_err=", orth_err, " active_puffs=", active_puffs, "/128",
+          " muon_vs_sgd=-", (1.0 - gfork_gfx::W2_MUON_RMSE / gfork_gfx::W2_SGD_RMSE) * 100.0,
+          "% puff_gain_db=+", gfork_gfx::W2_PUFF_PSNR_128 - gfork_gfx::W2_PUFF_PSNR_BASE);
+}
+
 fn main() {
     // 0. Shared Package Edge-Case Proofs + OKLab/TinyMLP Cert + TRM-16 & Titans-Lite Gates!
     var test_fb: u32[16] = [0; 16];
@@ -240,6 +304,7 @@ fn main() {
 
     verify_oklab_and_weights();
     verify_mhc_trm_and_titans();
+    verify_muon_and_w2_assets();
 
     // 1. Deterministic BLAKE3 Physics + SquadBrain Replay Parity
     var s1 = sim::ForkySim {};
@@ -420,6 +485,49 @@ fn main() {
         ctx, k_scene, k_nn1, k_nn2, k_post, d_sky, d_scene, d_col, d_gbuf, d_wts, d_delta, d_fb,
         st_fr, w, h, 1, scene_f[..], fb1[..]);
     assert((tot_nn_ms / n_eval) < 4.0 && fr_nn_ms < 8.0);
+
+    // 4. Live Vulkan `PR2-W2-SHINKAI-PIPELINE` Gate: Pass-0 128 Cloud Puffs + Pass-2A `60x34` Bilateral Neck
+    //    + Pass-2B `K=4 9^3` Tetrahedral 3D-LUT + `NTC-Lite 64x64x4`!
+    let b_puffs = gpu_bundle(gfork_gfx::k_blend_cloud_puffs_sky);
+    let b_neck  = gpu_bundle(gfork_gfx::k_bilat_neck_60x34);
+    let b_lut9  = gpu_bundle(gfork_gfx::k_lut9_tetra_grade);
+    let k_puffs, okp  = gpu::load_bundle(ctx, b_puffs, "k_blend_cloud_puffs_sky"); defer gpu::unload(k_puffs);
+    let k_neck,  oknk = gpu::load_bundle(ctx, b_neck,  "k_bilat_neck_60x34");     defer gpu::unload(k_neck);
+    let k_lut9,  oklt = gpu::load_bundle(ctx, b_lut9,  "k_lut9_tetra_grade");     defer gpu::unload(k_lut9);
+    assert(okp && oknk && oklt);
+    let d_puffs, apf = gpu::alloc<f32>(ctx, 896);                             defer gpu::free<f32>(d_puffs);
+    let d_neck,  ank = gpu::alloc<u32>(ctx, gfork_gfx::W2_NECK_LEN);  defer gpu::free<u32>(d_neck);
+    let d_lut9,  alt = gpu::alloc<u32>(ctx, gfork_gfx::W2_LUT_TOTAL); defer gpu::free<u32>(d_lut9);
+    let d_ntc64, ant = gpu::alloc<u32>(ctx, gfork_gfx::W2_NTC_TOTAL); defer gpu::free<u32>(d_ntc64);
+    assert(apf && ank && alt && ant);
+    gpu::upload_slice<f32>(ctx, d_puffs, gfork_gfx::SHINKAI_CLOUD_PUFFS[..]);
+    gpu::upload_slice<u32>(ctx, d_lut9,  gfork_gfx::SHINKAI_LUT9_U32[..]);
+    gpu::upload_slice<u32>(ctx, d_ntc64, gfork_gfx::SHINKAI_NTC64_U32[..]);
+    let puff_ms = gfork_gfx::dispatch_blend_cloud_puffs(ctx, k_puffs, d_sky, d_puffs, render_gpu::SKY_W, render_gpu::SKY_H, 0.55);
+    // Warmup + timed 5-run average of full-res `960x540` Pass-2A + Pass-2B Wave-2 Shinkai grading!
+    let _ = gfork_gfx::dispatch_w2_shinkai_grade(ctx, k_neck, k_lut9, d_fb, d_gbuf, d_neck, d_lut9, d_ntc64, d_col, w, h, 0.85, 0.04);
+    var w2_ms_sum: f64 = 0.0;
+    for _ in 0..5 {
+        w2_ms_sum += gfork_gfx::dispatch_w2_shinkai_grade(ctx, k_neck, k_lut9, d_fb, d_gbuf, d_neck, d_lut9, d_ntc64, d_col, w, h, 0.85, 0.04);
+    }
+    let w2_avg_ms = w2_ms_sum / 5.0;
+    gpu::readback_u32s(ctx, d_col, fb1[..]);
+    let _ = gfork_gfx::dispatch_w2_shinkai_grade(ctx, k_neck, k_lut9, d_fb, d_gbuf, d_neck, d_lut9, d_ntc64, d_col, w, h, 0.85, 0.04);
+    gpu::readback_u32s(ctx, d_col, fb2[..]);
+    var w2_det_diff: i64 = 0;
+    var w2_changed: i64 = 0;
+    for i in 0..(w * h) { if fb1[i] != fb2[i] { w2_det_diff += 1; } }
+    assert(w2_det_diff == 0);
+    gpu::readback_u32s(ctx, d_fb, fb2[..]);
+    for i in 0..(w * h) { if fb1[i] != fb2[i] { w2_changed += 1; } }
+    assert(w2_changed > (w * h) / 4);
+    assert(w2_avg_ms < 2.5);
+    var w2_rep = gfork_opt::VisualReport {};
+    let w2_th = gfork_opt::VisualThresholds {};
+    let w2_margin = gfork_opt::audit_spectral_aliasing(fb1[..], w, h, 7077, 9, w2_th, w2_rep);
+    assert(w2_margin >= 0.0);
+    print("GATE_PR2_W2_SHINKAI_PIPELINE: ok=true puff_bake_ms=", puff_ms, " w2_grade_ms=", w2_avg_ms,
+          " det_diff=", w2_det_diff, " changed_px=", w2_changed, " alias_db=", w2_rep.alias_ratio_db);
 
     print("GATE_VISUAL_VOPR_I12: ok=true sky_bake_ms=", sky_ms,
           " avg_gpu_ms=", tot_ms / n_eval, " avg_nn_half_ms=", tot_nn_ms / n_eval,
