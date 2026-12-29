@@ -3,7 +3,7 @@
 // Strictly 1 cone (`std, comptime, core`): ZERO web/storage/ML/prism/opt imports!
 namespace sm;
 
-import std, comptime, core, spec, blake3;
+import std, comptime, core, spec, blake3, csr;
 
 // Zero-alloc 2-pass namespace-local-first alias lookup via `decl_aliases()` (never shadowed by root aliases!).
 fn ct_resolve_alias(pool: const u8[:], aliases: const DeclAlias[:], scope_owner: const u8[:],
@@ -27,100 +27,136 @@ fn ct_resolve_alias(pool: const u8[:], aliases: const DeclAlias[:], scope_owner:
     return elem, scope_owner, false;
 }
 
-// Stage-2 transitive secret/PII walk across structs, enum variants, arrays/slices, & type aliases.
-// Zero-alloc (100% §7.8 compliant) and fail-closed (`depth > 8` -> `true`)!
-recursive fn ct_type_has_note(pool: const u8[:], fds: const DeclField[:], vars: const DeclVariant[:],
-                              aliases: const DeclAlias[:], rnotes: const DeclNote[:],
-                              scope_owner: const u8[:], ty_name: const u8[:],
-                              note_name: const u8[:], depth: i64) -> bool {
+// 53C-CAUSAL-CEX-V2: Unified cycle-safe iterative type-graph walker collapsing `ct_type_has_note`,
+// `ct_type_has_io_or_cb`, and scrub-sensitivity walks onto one visited-set worklist.
+// Eliminates `depth > 8` false positives on benign mutually recursive `A -> B -> A` types while
+// staying fail-closed on pathological >256-node type graphs!
+fn ct_type_walk_matches(pool: const u8[:], fds: const DeclField[:], vars: const DeclVariant[:],
+                        aliases: const DeclAlias[:], rnotes: const DeclNote[:],
+                        scope_owner: const u8[:], ty_name: const u8[:],
+                        note_name: const u8[:], check_io: bool) -> bool {
     if ty_name.len == 0 { return false; }
-    if depth > 8 { return true; }
-    let elem = ct_unwrap_elem_ty(ty_name);
-    if elem.len == 0 || ct_is_primitive_ty(elem) { return false; }
+    var q_scope: (const u8[:])[>..] = [scope_owner];
+    var q_ty:    (const u8[:])[>..] = [ty_name];
+    var vis_ns:  (const u8[:])[>..] = [];
+    var vis_el:  (const u8[:])[>..] = [];
+    const MAX_VISITS: i64 = 256;
 
-    // If generic `Stem<A, B>`, inspect both `Stem` and every top-level comma-separated generic argument!
-    let lt = ct_generic_lt_pos(elem);
-    if lt > 0 {
-        let stem = elem[..lt];
-        if ct_type_has_note(pool, fds, vars, aliases, rnotes, scope_owner, stem, note_name, depth + 1) {
-            return true;
-        }
-        let inner = elem[lt + 1..elem.len - 1];
-        var seg_s: i64 = 0;
-        var gdepth: i64 = 0;
-        var pdepth: i64 = 0;
-        var bdepth: i64 = 0;
-        for i in 0..inner.len + 1 {
-            let at_end = i == inner.len;
-            var split = at_end;
-            if !at_end {
-                let ch = inner[i];
-                if ch == '<' { gdepth += 1; }
-                else if ch == '>' && gdepth > 0 { gdepth -= 1; }
-                else if ch == '(' { pdepth += 1; }
-                else if ch == ')' && pdepth > 0 { pdepth -= 1; }
-                else if ch == '[' { bdepth += 1; }
-                else if ch == ']' && bdepth > 0 { bdepth -= 1; }
-                else if ch == ',' && gdepth == 0 && pdepth == 0 && bdepth == 0 { split = true; }
-            }
-            if split {
-                let arg = ct_trim(inner[seg_s..i]);
-                if arg.len > 0 && ct_type_has_note(pool, fds, vars, aliases, rnotes, scope_owner, arg, note_name, depth + 1) {
-                    return true;
+    while q_ty.len > 0 {
+        let cur_scope = q_scope.pop();
+        let cur_ty = q_ty.pop();
+        if cur_ty.len == 0 { continue; }
+        if check_io && (ct_is_fn_ty(cur_ty) || ct_is_io_handle_ty(cur_ty)) { return true; }
+        let elem = ct_unwrap_elem_ty(cur_ty);
+        if elem.len == 0 || ct_is_primitive_ty(elem) { continue; }
+
+        // If generic `Stem<A, B>`, push both `Stem` and every top-level comma-separated generic argument.
+        let lt = ct_generic_lt_pos(elem);
+        if lt > 0 {
+            if q_ty.len >= 512 { return true; }
+            q_scope.push(cur_scope);
+            q_ty.push(elem[..lt]);
+            let inner = elem[lt + 1..elem.len - 1];
+            var seg_s: i64 = 0;
+            var gdepth: i64 = 0;
+            var pdepth: i64 = 0;
+            var bdepth: i64 = 0;
+            for i in 0..inner.len + 1 {
+                let at_end = i == inner.len;
+                var split = at_end;
+                if !at_end {
+                    let ch = inner[i];
+                    if ch == '<' { gdepth += 1; }
+                    else if ch == '>' && gdepth > 0 { gdepth -= 1; }
+                    else if ch == '(' { pdepth += 1; }
+                    else if ch == ')' && pdepth > 0 { pdepth -= 1; }
+                    else if ch == '[' { bdepth += 1; }
+                    else if ch == ']' && bdepth > 0 { bdepth -= 1; }
+                    else if ch == ',' && gdepth == 0 && pdepth == 0 && bdepth == 0 { split = true; }
                 }
-                seg_s = i + 1;
+                if split {
+                    let arg = ct_trim(inner[seg_s..i]);
+                    if arg.len > 0 {
+                        if q_ty.len >= 512 { return true; }
+                        q_scope.push(cur_scope);
+                        q_ty.push(arg);
+                    }
+                    seg_s = i + 1;
+                }
             }
+            continue;
         }
-        return false;
-    }
 
-    // Check direct note on type or any of its fields / enum variant fields.
-    for rn in rnotes {
-        if decl_str(pool, rn.name) != note_name { continue; }
-        let ow = decl_str(pool, rn.owner);
-        if ct_owner_eq(ow, scope_owner, elem) { return true; }
-        let dot = find_byte(ow, '.');
-        if dot > 0 && ct_owner_eq(ow[..dot], scope_owner, elem) { return true; }
-    }
-    // Follow type alias if present.
-    let target, al_scope, is_al = ct_resolve_alias(pool, aliases, scope_owner, elem);
-    if is_al && target != elem {
-        if ct_type_has_note(pool, fds, vars, aliases, rnotes, al_scope, target, note_name, depth + 1) {
-            return true;
+        // Cycle-safe visited check keyed by `(namespace_prefix, elem)`.
+        let cur_ns = ct_ns_prefix(cur_scope);
+        var seen = false;
+        for vi in 0..vis_el.len {
+            if vis_el[vi] == elem && vis_ns[vi] == cur_ns { seen = true; break; }
         }
-    }
-    // Walk struct fields.
-    for fd in fds {
-        let fow = decl_str(pool, fd.owner);
-        if ct_owner_eq(fow, scope_owner, elem) {
-            let fty = decl_str(pool, fd.ty);
-            if ct_unwrap_elem_ty(fty) != elem &&
-               ct_type_has_note(pool, fds, vars, aliases, rnotes, fow, fty, note_name, depth + 1) {
-                return true;
-            }
-        }
-    }
-    // Walk enum variant fields (`Enum.Variant` + `Enum.Variant.field`).
-    for vr in vars {
-        let vow = decl_str(pool, vr.owner);
-        if ct_owner_eq(vow, scope_owner, elem) {
-            let vname = decl_str(pool, vr.name);
+        if seen { continue; }
+        if vis_el.len >= MAX_VISITS { return true; }
+        vis_ns.push(cur_ns);
+        vis_el.push(elem);
+
+        if !check_io {
             for rn in rnotes {
                 if decl_str(pool, rn.name) != note_name { continue; }
-                if ct_var_owner_eq(decl_str(pool, rn.owner), vow, vname, true) { return true; }
+                let ow = decl_str(pool, rn.owner);
+                if ct_owner_eq(ow, cur_scope, elem) { return true; }
+                let dot = find_byte(ow, '.');
+                if dot > 0 && ct_owner_eq(ow[..dot], cur_scope, elem) { return true; }
             }
-            for fd in fds {
-                if ct_var_owner_eq(decl_str(pool, fd.owner), vow, vname, false) {
-                    let fty = decl_str(pool, fd.ty);
-                    if ct_unwrap_elem_ty(fty) != elem &&
-                       ct_type_has_note(pool, fds, vars, aliases, rnotes, vow, fty, note_name, depth + 1) {
-                        return true;
+        }
+        let target, al_scope, is_al = ct_resolve_alias(pool, aliases, cur_scope, elem);
+        if is_al && target != elem {
+            if q_ty.len >= 512 { return true; }
+            q_scope.push(al_scope);
+            q_ty.push(target);
+        }
+        for fd in fds {
+            let fow = decl_str(pool, fd.owner);
+            if ct_owner_eq(fow, cur_scope, elem) {
+                let fty = decl_str(pool, fd.ty);
+                if ct_unwrap_elem_ty(fty) != elem {
+                    if q_ty.len >= 512 { return true; }
+                    q_scope.push(fow);
+                    q_ty.push(fty);
+                }
+            }
+        }
+        for vr in vars {
+            let vow = decl_str(pool, vr.owner);
+            if ct_owner_eq(vow, cur_scope, elem) {
+                let vname = decl_str(pool, vr.name);
+                if !check_io {
+                    for rn in rnotes {
+                        if decl_str(pool, rn.name) != note_name { continue; }
+                        if ct_var_owner_eq(decl_str(pool, rn.owner), vow, vname, true) { return true; }
+                    }
+                }
+                for fd in fds {
+                    if ct_var_owner_eq(decl_str(pool, fd.owner), vow, vname, false) {
+                        let fty = decl_str(pool, fd.ty);
+                        if ct_unwrap_elem_ty(fty) != elem {
+                            if q_ty.len >= 512 { return true; }
+                            q_scope.push(vow);
+                            q_ty.push(fty);
+                        }
                     }
                 }
             }
         }
     }
     return false;
+}
+
+// Stage-2 transitive secret/PII walk across structs, enum variants, arrays/slices, & type aliases (cycle-safe!).
+fn ct_type_has_note(pool: const u8[:], fds: const DeclField[:], vars: const DeclVariant[:],
+                    aliases: const DeclAlias[:], rnotes: const DeclNote[:],
+                    scope_owner: const u8[:], ty_name: const u8[:],
+                    note_name: const u8[:], depth: i64) -> bool {
+    let _ = depth;
+    return ct_type_walk_matches(pool, fds, vars, aliases, rnotes, scope_owner, ty_name, note_name, false);
 }
 
 // Lookup transitive Axiom A3 `EFFECT_MASK` (`row.kind == EFFECT_MASK (5)`, `row.line` = bitmask).
@@ -167,77 +203,13 @@ pure fn ct_is_io_handle_ty(ty: const u8[:]) -> bool {
            base == "DecideHandle" || base == "Chan" || base == "Mutex" || base == "RwLock" || base == "Thread";
 }
 
-// Recursive fail-closed zero-alloc check for IO handle or `fn(...)` callback anywhere inside `#sm::machine` state.
-recursive fn ct_type_has_io_or_cb(pool: const u8[:], fds: const DeclField[:], vars: const DeclVariant[:],
-                                  aliases: const DeclAlias[:], scope_owner: const u8[:],
-                                  ty: const u8[:], depth: i64) -> bool {
-    if ty.len == 0 { return false; }
-    if depth > 8 { return true; } // Fail-closed on excessive nesting
-    if ct_is_fn_ty(ty) || ct_is_io_handle_ty(ty) { return true; }
-    let elem = ct_unwrap_elem_ty(ty);
-    if elem.len == 0 || ct_is_primitive_ty(elem) { return false; }
-    let lt = ct_generic_lt_pos(elem);
-    if lt > 0 {
-        let stem = elem[..lt];
-        if ct_type_has_io_or_cb(pool, fds, vars, aliases, scope_owner, stem, depth + 1) { return true; }
-        let inner = elem[lt + 1..elem.len - 1];
-        var seg_s: i64 = 0;
-        var gdepth: i64 = 0;
-        var pdepth: i64 = 0;
-        var bdepth: i64 = 0;
-        for i in 0..inner.len + 1 {
-            let at_end = i == inner.len;
-            var split = at_end;
-            if !at_end {
-                let ch = inner[i];
-                if ch == '<' { gdepth += 1; }
-                else if ch == '>' && gdepth > 0 { gdepth -= 1; }
-                else if ch == '(' { pdepth += 1; }
-                else if ch == ')' && pdepth > 0 { pdepth -= 1; }
-                else if ch == '[' { bdepth += 1; }
-                else if ch == ']' && bdepth > 0 { bdepth -= 1; }
-                else if ch == ',' && gdepth == 0 && pdepth == 0 && bdepth == 0 { split = true; }
-            }
-            if split {
-                let arg = ct_trim(inner[seg_s..i]);
-                if arg.len > 0 && ct_type_has_io_or_cb(pool, fds, vars, aliases, scope_owner, arg, depth + 1) {
-                    return true;
-                }
-                seg_s = i + 1;
-            }
-        }
-        return false;
-    }
-    let target, al_scope, is_al = ct_resolve_alias(pool, aliases, scope_owner, elem);
-    if is_al && target != elem {
-        if ct_type_has_io_or_cb(pool, fds, vars, aliases, al_scope, target, depth + 1) { return true; }
-    }
-    for fd in fds {
-        let fow = decl_str(pool, fd.owner);
-        if ct_owner_eq(fow, scope_owner, elem) {
-            let fty = decl_str(pool, fd.ty);
-            if ct_unwrap_elem_ty(fty) != elem &&
-               ct_type_has_io_or_cb(pool, fds, vars, aliases, fow, fty, depth + 1) {
-                return true;
-            }
-        }
-    }
-    for vr in vars {
-        let vow = decl_str(pool, vr.owner);
-        if ct_owner_eq(vow, scope_owner, elem) {
-            let vname = decl_str(pool, vr.name);
-            for fd in fds {
-                if ct_var_owner_eq(decl_str(pool, fd.owner), vow, vname, false) {
-                    let fty = decl_str(pool, fd.ty);
-                    if ct_unwrap_elem_ty(fty) != elem &&
-                       ct_type_has_io_or_cb(pool, fds, vars, aliases, vow, fty, depth + 1) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    return false;
+// Cycle-safe check for IO handle or `fn(...)` callback anywhere inside `#sm::machine` state.
+fn ct_type_has_io_or_cb(pool: const u8[:], fds: const DeclField[:], vars: const DeclVariant[:],
+                        aliases: const DeclAlias[:], scope_owner: const u8[:],
+                        ty: const u8[:], depth: i64) -> bool {
+    let _ = depth;
+    let empty_notes: DeclNote[0] = [];
+    return ct_type_walk_matches(pool, fds, vars, aliases, empty_notes[..], scope_owner, ty, "", true);
 }
 
 // Stage-2 (`#check #run`): Fail-closed Axiom A3 purity/no-abort/no-trusted, recursive no-IO-handle/callback,
@@ -346,15 +318,19 @@ fn check_machines() {
 // ---- Self-Contained Exact BFS & Neuro-Symbolic `{accepted, abstained}` `FlowHarness` ----
 
 struct HarnessReport {
-    states:         i64     = 0,
-    transitions:    i64     = 0,
-    violations:     i64     = 0,
-    neuro_branches: i64     = 0,
-    truncated:      bool    = false,
-    ok:             bool    = true,
-    cex_len:        i64     = 0,
-    cex_truncated:  bool    = false,
-    cex_cmds:       i32[16] = [0; 16],
+    states:          i64     = 0,
+    transitions:     i64     = 0,
+    violations:      i64     = 0,
+    neuro_branches:  i64     = 0,
+    truncated:       bool    = false,
+    ok:              bool    = true,
+    cex_len:         i64     = 0,
+    cex_total_len:   i64     = 0,
+    cex_truncated:   bool    = false,
+    cex_cmds:        i32[16] = [0; 16],
+    deadlock_states: i64     = 0,
+    dead_cmds:       i64     = 0,
+    dead_cmd_mask:   u64     = 0,
 }
 
 const HARNESS_VIOLATION: i8 = -1;
@@ -366,7 +342,9 @@ struct HarnessStep<S> {
     status: i8 = 0,
 }
 
-// 53B-VERIF-UNIFY: Exact BFS over canonical `spec::ExactStateSet<S>` (with free shortest CEX traces on violation!).
+// 53B-VERIF-UNIFY + 53C-CAUSAL-CEX-V2: Exact BFS over canonical `spec::ExactStateSet<S>` with:
+//   - Replayable-from-`init` prefix CEX trace (`cex_cmds[0..min(total,16)]`, `cex_total_len`, `cex_truncated`)
+//   - Deadlock state count (`deadlock_states`) and unreachable/dead command tracking (`dead_cmds`, `dead_cmd_mask`)!
 fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
     init: S, n_cmds: i64, neuro_cmd_mask: u64 = 0, max_states: i64 = 65536,
 ) -> HarnessReport {
@@ -387,6 +365,8 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
         return rep;
     }
 
+    var cmd_fired: u8[>..] = [];
+    cmd_fired.resize(n_cmds, 0);
     var qh: i64 = 0;
     var cap_hit = false;
     while qh < seen.states.len && !cap_hit {
@@ -394,6 +374,7 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
         let cur = seen.states[cur_idx];
         let cur_d = seen.depths[cur_idx];
         qh += 1;
+        var out_ok: i64 = 0;
         for ci in 0..n_cmds {
             if cap_hit { break; }
             let is_neuro = ci < 64 && ((neuro_cmd_mask >> (ci as! u64)) & 1) != 0;
@@ -406,23 +387,27 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
                     rep.transitions += 1;
                     rep.violations += 1;
                     rep.ok = false;
-                    // Free shortest BFS counterexample trace from `spec::ExactStateSet`!
-                    var rev: i32[16] = [0; 16];
-                    var rlen: i64 = 1;
-                    rev[0] = ci as! i32;
+                    // Collect FULL reverse trace so `cex_cmds` ALWAYS stores the replayable PREFIX from `init`!
+                    var rev: i32[>..] = [];
+                    rev.push(ci as! i32);
                     var walk = cur_idx;
-                    while walk > 0 && rlen < 16 {
-                        rev[rlen] = seen.act_in[walk];
-                        rlen += 1;
+                    var steps: i64 = 0;
+                    while walk > 0 && steps < seen.states.len {
+                        rev.push(seen.act_in[walk]);
                         walk = seen.parents[walk];
+                        steps += 1;
                     }
-                    rep.cex_truncated = walk > 0;
-                    rep.cex_len = rlen;
-                    for ri in 0..rlen { rep.cex_cmds[ri] = rev[rlen - 1 - ri]; }
+                    let total = rev.len;
+                    rep.cex_total_len = total;
+                    rep.cex_truncated = total > 16;
+                    rep.cex_len = if total > 16 { 16 } else { total };
+                    for ri in 0..rep.cex_len { rep.cex_cmds[ri] = rev[total - 1 - ri]; }
                     return rep;
                 }
                 if st.status == HARNESS_OK {
                     rep.transitions += 1;
+                    out_ok += 1;
+                    cmd_fired[ci] = 1;
                     let _, is_new = spec::exact_insert(seen, st.next, cur_idx, ci as! i32, cur_d + 1);
                     if is_new {
                         if rep.states >= eff_max {
@@ -434,10 +419,18 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
                 }
             }
         }
+        if !cap_hit && out_ok == 0 { rep.deadlock_states += 1; }
     }
     if cap_hit || qh < seen.states.len {
         rep.truncated = true;
         rep.ok = false;
+    } else {
+        for ci in 0..n_cmds {
+            if cmd_fired[ci] == 0 {
+                rep.dead_cmds += 1;
+                if ci < 64 { rep.dead_cmd_mask |= (1 as! u64) << (ci as! u64); }
+            }
+        }
     }
     return rep;
 }
@@ -707,17 +700,18 @@ fn mv_bfs_core(cfg: MixedVerBfsConfig, max_n: i64) -> MixedVerBfsResult {
         if viol != MV_VIOL_NONE {
             res.safe = false;
             res.violation_code = viol;
-            var rev: u8[16] = [0; 16];
-            var rlen: i64 = 0;
+            // Collect full stack-resident reverse path so `cex_steps` ALWAYS holds the replayable PREFIX from `init`!
+            var rev: u8[1024] = [0; 1024];
+            var total: i64 = 0;
             var walk = cur;
-            while walk >= 0 && parent[walk] >= 0 && rlen < 16 {
-                rev[rlen] = pstep[walk];
-                rlen += 1;
+            while walk >= 0 && parent[walk] >= 0 && total < 1024 {
+                rev[total] = pstep[walk];
+                total += 1;
                 walk = parent[walk];
             }
-            res.cex_truncated = walk >= 0 && parent[walk] >= 0;
-            res.cex_len = rlen;
-            for ci in 0..rlen { res.cex_steps[ci] = rev[rlen - 1 - ci]; }
+            res.cex_truncated = total > 16;
+            res.cex_len = if total > 16 { 16 } else { total };
+            for ci in 0..res.cex_len { res.cex_steps[ci] = rev[total - 1 - ci]; }
             return res;
         }
 
@@ -770,17 +764,21 @@ fn verify_mixed_version_bfs(cfg: MixedVerBfsConfig) -> MixedVerBfsResult {
 }
 
 // ============================================================================
-// Stage 50C (`CP-187b`): Certified `gfork_sm` — BFS Dense Matrix Populator,
-// Arbitrary-N `V_n || V_{n+1}` Refinement, & Neuro-Symbolic `Decision<T>`!
+// Stage 50C (`CP-187b`) + 53C-CAUSAL-CEX-V2: Certified `gfork_sm` — Lossless
+// Multi-Target Transition Matrix (`SM_MAT_MULTI`) + CSR Builder, Arbitrary-N
+// `V_n || V_{n+1}` Refinement, & Neuro-Symbolic `Decision<T>`!
 // ============================================================================
 
-// Populates a dense `n_phases * n_cmds` transition matrix (`-1` = illegal/dead) from observed
-// reachable BFS transitions, enabling `<1 ns` L1D legality checks & dead-transition pruning.
+const SM_MAT_ILLEGAL: i16 = -1;
+const SM_MAT_MULTI:   i16 = -2;
+
+// Populates a dense `n_phases * n_cmds` transition matrix (`-1` = illegal/dead, `-2` = `SM_MAT_MULTI`
+// guarded multi-target — NEVER silently overwrites distinct target phases!).
 fn sm_populate_dense_matrix(n_phases: i64, n_cmds: i64, src_ph: const i64[:], cmds: const i64[:],
                             dst_ph: const i64[:], out_mat: i16[>..]&) -> i64 {
     out_mat.clear();
     if n_phases <= 0 || n_cmds <= 0 || n_phases > 32767 || n_cmds > 0x7fffffff / n_phases { return 0; }
-    out_mat.resize(n_phases * n_cmds, -1);
+    out_mat.resize(n_phases * n_cmds, SM_MAT_ILLEGAL);
     let m = min(src_ph.len, min(cmds.len, dst_ph.len));
     var live_edges: i64 = 0;
     for i in 0..m {
@@ -789,11 +787,63 @@ fn sm_populate_dense_matrix(n_phases: i64, n_cmds: i64, src_ph: const i64[:], cm
         let d = dst_ph[i];
         if p >= 0 && p < n_phases && c >= 0 && c < n_cmds && d >= 0 && d < n_phases {
             let cell = p * n_cmds + c;
-            if out_mat[cell] < 0 { live_edges += 1; }
-            out_mat[cell] = d as! i16;
+            let cur = out_mat[cell];
+            if cur == SM_MAT_ILLEGAL {
+                live_edges += 1;
+                out_mat[cell] = d as! i16;
+            } else if cur >= 0 && cur != (d as! i16) {
+                out_mat[cell] = SM_MAT_MULTI;
+            }
         }
     }
     return live_edges;
+}
+
+// Lossless multi-target transition CSR: row `p * n_cmds + c` holds all deduplicated reachable
+// target phases `d` for `(p, c)`. Returns total unique `(p, c, d)` transitions.
+fn sm_populate_transition_csr(n_phases: i64, n_cmds: i64, src_ph: const i64[:], cmds: const i64[:],
+                              dst_ph: const i64[:], out_csr: csr::CsrSlice<u32>&) -> i64 {
+    csr::slice_clear(out_csr);
+    if n_phases <= 0 || n_cmds <= 0 || n_phases > 32767 || n_cmds > 0x7fffffff / n_phases { return 0; }
+    let n_cells = n_phases * n_cmds;
+    let m = min(src_ph.len, min(cmds.len, dst_ph.len));
+    var counts: u32[>..] = [];
+    counts.resize(n_cells, 0);
+    for i in 0..m {
+        let p = src_ph[i]; let c = cmds[i]; let d = dst_ph[i];
+        if p >= 0 && p < n_phases && c >= 0 && c < n_cmds && d >= 0 && d < n_phases {
+            counts[p * n_cmds + c] += 1;
+        }
+    }
+    var raw = csr::CsrSlice<u32> {};
+    var wpos: u32[>..] = [];
+    wpos.resize(n_cells, 0);
+    csr::slice_init_scatter(raw, counts[..], wpos[..], 0);
+    for i in 0..m {
+        let p = src_ph[i]; let c = cmds[i]; let d = dst_ph[i];
+        if p >= 0 && p < n_phases && c >= 0 && c < n_cmds && d >= 0 && d < n_phases {
+            let cell = p * n_cmds + c;
+            raw.data[wpos[cell]] = d as! u32;
+            wpos[cell] += 1;
+        }
+    }
+    // Sort & deduplicate each `(p, c)` cell into `out_csr`.
+    var total_unique: i64 = 0;
+    var row_tmp: u32[>..] = [];
+    for cell in 0..n_cells {
+        row_tmp.clear();
+        let sl = csr::slice_get(raw, cell);
+        for v in sl { row_tmp.push(v); }
+        if row_tmp.len > 1 { sort(row_tmp[..]) { a, b => a < b }; }
+        for k in 0..row_tmp.len {
+            if k == 0 || row_tmp[k] != row_tmp[k - 1] {
+                csr::slice_push_elem(out_csr, row_tmp[k]);
+                total_unique += 1;
+            }
+        }
+        let _ = csr::slice_end_row(out_csr);
+    }
+    return total_unique;
 }
 
 // Arbitrary-N `V_n || V_{n+1}` mixed-version refinement (`n <= 63`, delegates to unified 128 B bitmap `mv_bfs_core`!).

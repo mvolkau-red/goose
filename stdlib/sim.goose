@@ -640,9 +640,13 @@ fn shrink_ops<Op, Run: fn(const Op[:]) -> bool>(src: const Op[:], out_min: Op[>.
 }
 
 // Fast O(k * log N) Delta-Debugging (`ddmin`) shrinker for large traces (e.g. 50,000 -> <=5 ops in <2 ms).
-// Uses overflow-free balanced partitioning and is guaranteed 1-minimal on exit.
+// Uses overflow-free partitioning and is guaranteed 1-minimal on exit.
 // `Run(ops)` returns `true` if PASS (no bug) and `false` if BUG REPRODUCED.
-fn shrink_ops_ddmin<Op, Run: fn(const Op[:]) -> bool>(src: const Op[:], out_min: Op[>..]&) -> bool {
+// Set `try_single_chunks = false` for stateful histories where dropping a prefix writer while keeping a
+// suffix reader would create an artificial failure (complement-only reverse-chronological trimming!).
+fn shrink_ops_ddmin<Op, Run: fn(const Op[:]) -> bool>(
+    src: const Op[:], out_min: Op[>..]&, try_single_chunks: bool = true
+) -> bool {
     out_min.clear();
     if src.len == 0 { return !Run(src); }
     for x in src { out_min.push(x); }
@@ -655,35 +659,44 @@ fn shrink_ops_ddmin<Op, Run: fn(const Op[:]) -> bool>(src: const Op[:], out_min:
         let parts = if n_chunks > cur_n { cur_n } else { n_chunks };
         let base = cur_n / parts;
         let rem = cur_n % parts;
+        // Ceil chunking for `!try_single_chunks` places the shorter remainder at the tail so suffix noise
+        // trims before splitting earlier writer/reader pairs (required by `linearize::shrink_counterexample`).
+        let ceil_ch = (cur_n + parts - 1) / parts;
         var shrunk = false;
 
         // 1. Try single chunks in reverse order (tail bugs near LSN 50k collapse in log2(N) steps!).
-        var ri = parts - 1;
-        while ri >= 0 {
-            let lo = ri * base + min(ri, rem);
-            let hi = lo + base + (if ri < rem { 1 } else { 0 });
-            if lo < hi && hi - lo < cur_n {
-                if !Run(out_min[lo..hi]) {
-                    let new_len = hi - lo;
-                    if lo > 0 {
-                        for j in 0..new_len { out_min[j] = out_min[lo + j]; }
+        if try_single_chunks {
+            var ri = parts - 1;
+            while ri >= 0 {
+                let lo = ri * base + min(ri, rem);
+                let hi = lo + base + (if ri < rem { 1 } else { 0 });
+                if lo < hi && hi - lo < cur_n {
+                    if !Run(out_min[lo..hi]) {
+                        let new_len = hi - lo;
+                        if lo > 0 {
+                            for j in 0..new_len { out_min[j] = out_min[lo + j]; }
+                        }
+                        out_min.pop_n(cur_n - new_len);
+                        n_chunks = 2;
+                        shrunk = true;
+                        break;
                     }
-                    out_min.pop_n(cur_n - new_len);
-                    n_chunks = 2;
-                    shrunk = true;
-                    break;
                 }
+                ri -= 1;
             }
-            ri -= 1;
+            if shrunk { continue; }
         }
-        if shrunk { continue; }
 
         // 2. Try chunk complements (drop chunk `ci`) in reverse order.
-        if parts > 2 {
+        if parts > 2 || !try_single_chunks {
             var ci = parts - 1;
             while ci >= 0 {
-                let lo = ci * base + min(ci, rem);
-                let hi = lo + base + (if ci < rem { 1 } else { 0 });
+                let lo = if try_single_chunks { ci * base + min(ci, rem) } else { ci * ceil_ch };
+                let hi = if try_single_chunks {
+                    lo + base + (if ci < rem { 1 } else { 0 })
+                } else {
+                    min(cur_n, lo + ceil_ch)
+                };
                 if lo < hi && hi - lo < cur_n {
                     trial.clear();
                     for j in 0..lo { trial.push(out_min[j]); }
@@ -722,6 +735,153 @@ fn shrink_steps<Run: fn(u64, i64) -> bool>(seed: u64, max_steps: i64) -> i64 {
         else { lo = mid + 1; }
     }
     return lo;
+}
+
+// 53C-CAUSAL-CEX-V2: Shapiro (1982) Algorithmic Debugging Tree Centroid Bisection.
+// Given a rooted tree (`parents[u] = parent of u`, `parents[root] = -1`) and monotone oracle
+// `Oracle(u) -> bool` (`false` = buggy/failed, `true` = ok), locates the minimal failing node `u`
+// (`!Oracle(u)` with every child `Oracle(c) == true`) in O(log N) oracle queries (`<= 14` on N=4096).
+// Returns `-1` on invalid root or if `Oracle(root) == true`.
+fn shapiro_next_gen(vis_gen: u32[>..]&, gen: u32&) -> u32 {
+    if gen == 0xFFFFFFFF {
+        for i in 0..vis_gen.len { vis_gen[i] = 0; }
+        gen = 1;
+    } else {
+        gen += 1;
+    }
+    return gen;
+}
+
+fn shapiro_bisect_tree<Oracle: fn(i64) -> bool>(
+    parents: const i32[:], root: i64, queries_out: i64&
+) -> i64 {
+    queries_out = 0;
+    let n = parents.len;
+    if n <= 0 || n > 0x7FFFFFFF || root < 0 || root >= n { return -1; }
+    queries_out += 1;
+    if Oracle(root) { return -1; }
+
+    // Build flat child CSR `ch_off[0..n+1]`, `ch_dst[0..m]` in O(N).
+    var deg: i64[>..] = [];
+    deg.resize(n, 0);
+    for u in 0..n {
+        let p = parents[u] as i64;
+        if u != root && p >= 0 && p < n { deg[p] += 1; }
+    }
+    var ch_off: i64[>..] = [];
+    ch_off.resize(n + 1, 0);
+    var acc: i64 = 0;
+    for i in 0..n { ch_off[i] = acc; acc += deg[i]; }
+    ch_off[n] = acc;
+    var fill: i64[>..] = [];
+    fill.resize(n, 0);
+    for i in 0..n { fill[i] = ch_off[i]; }
+    var ch_dst: i32[>..] = [];
+    ch_dst.resize(acc, 0);
+    for u in 0..n {
+        let p = parents[u] as i64;
+        if u != root && p >= 0 && p < n {
+            ch_dst[fill[p]] = u as! i32;
+            fill[p] += 1;
+        }
+    }
+
+    // Mark only the tree component reachable from `root` as active (cycle/forest safe!).
+    var active: u8[>..] = [];
+    active.resize(n, 0);
+    var order: i32[>..] = [];
+    var sub_sz: i32[>..] = [];
+    sub_sz.resize(n, 0);
+
+    var vis_gen: u32[>..] = [];
+    vis_gen.resize(n, 0);
+    var gen: u32 = 1;
+    active[root] = 1;
+    vis_gen[root] = gen;
+    order.push(root as! i32);
+    var qh0: i64 = 0;
+    while qh0 < order.len {
+        let u = order[qh0] as i64;
+        qh0 += 1;
+        for ei in ch_off[u]..ch_off[u + 1] {
+            let c = ch_dst[ei] as i64;
+            if vis_gen[c] != gen {
+                vis_gen[c] = gen;
+                active[c] = 1;
+                order.push(c as! i32);
+            }
+        }
+    }
+
+    var cur_root = root;
+    loop {
+        // BFS over active subtree rooted at `cur_root` -> reverse order gives exact bottom-up sizes.
+        let g_bfs = shapiro_next_gen(vis_gen, gen);
+        order.clear();
+        order.push(cur_root as! i32);
+        vis_gen[cur_root] = g_bfs;
+        var qh: i64 = 0;
+        while qh < order.len {
+            let u = order[qh] as i64;
+            qh += 1;
+            for ei in ch_off[u]..ch_off[u + 1] {
+                let c = ch_dst[ei] as i64;
+                if active[c] != 0 && vis_gen[c] != g_bfs {
+                    vis_gen[c] = g_bfs;
+                    order.push(c as! i32);
+                }
+            }
+        }
+        let m = order.len;
+        if m <= 1 { return cur_root; }
+        var ri = m - 1;
+        while ri >= 0 {
+            let u = order[ri] as i64;
+            var sz: i32 = 1;
+            for ei in ch_off[u]..ch_off[u + 1] {
+                let c = ch_dst[ei] as i64;
+                if active[c] != 0 && vis_gen[c] == g_bfs { sz += sub_sz[c]; }
+            }
+            sub_sz[u] = sz;
+            ri -= 1;
+        }
+        // Pick heavy-edge centroid `best != cur_root` minimizing worst-case remaining size `max(sz, m - sz)`.
+        var best: i64 = order[1] as i64;
+        var best_worst: i64 = m + 1;
+        for oi in 1..m {
+            let v = order[oi] as i64;
+            let sz = sub_sz[v] as i64;
+            let worst = if sz > m - sz { sz } else { m - sz };
+            if worst < best_worst {
+                best_worst = worst;
+                best = v;
+            }
+        }
+        queries_out += 1;
+        if !Oracle(best) {
+            cur_root = best;
+        } else {
+            // Prune `best`'s entire active subtree in O(|sub(best)|).
+            let g_pr = shapiro_next_gen(vis_gen, gen);
+            order.clear();
+            order.push(best as! i32);
+            active[best] = 0;
+            vis_gen[best] = g_pr;
+            var pqh: i64 = 0;
+            while pqh < order.len {
+                let u = order[pqh] as i64;
+                pqh += 1;
+                for ei in ch_off[u]..ch_off[u + 1] {
+                    let c = ch_dst[ei] as i64;
+                    if active[c] != 0 && vis_gen[c] != g_pr {
+                        vis_gen[c] = g_pr;
+                        active[c] = 0;
+                        order.push(c as! i32);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // CP-204: Deterministic 1-thread `SimWorkerQueue<M>` fallback for `goose sim` & `wasm32`

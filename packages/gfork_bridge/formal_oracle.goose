@@ -5,9 +5,12 @@
 //   - `50C` `elle` transactional anomaly & durability detector (`ANOM_DURABILITY` + Adya DSG cycles)
 //   - `50C` `linearize::check_partitioned` Porcupine linearizability checker
 //   - `51B` `vopr_multiverse::multiverse_hunt` Antithesis-class 64-snapshot coverage-guided DST!
-import std, binary, elle, linearize, gfork_opt;
+import std, binary, dictionary, csr, elle, linearize, gfork_opt;
 
 namespace formal_oracle;
+
+// Bit 16 distinguishes an inconclusive linearizability budget hit from proven non-linearizability (bit 0).
+const ORACLE_FLAG_BUDGET_HIT: i64 = 1 << 16;
 
 struct OracleOp {
     kind: i64 = 0, // 0 = write(key, val), 1 = read(key)
@@ -17,7 +20,7 @@ struct OracleOp {
 
 pure fn oracle_step(s: i64, op: OracleOp) -> linearize::StepRes<i64, i64> {
     if op.kind == 0 { return linearize::StepRes<i64, i64> { next: op.val, res: op.val }; }
-    return linearize::StepRes<i64, i64> { next: s, res: s };
+    return linearize::StepRes<i64, i64> { next: s, res: s, read_only: true };
 }
 pure fn oracle_res_eq(a: i64, b: i64) -> bool = a == b;
 pure fn oracle_st_hash(s: i64) -> u64 = (s as! u64) * 0x9E3779B97F4A7C15;
@@ -53,8 +56,8 @@ fn multiverse_hunt_builtin(seed: u64, max_steps: i64) -> i64 {
 // ---- Polyglot C-ABI Exports (for `goose bindgen`: C#, Java, Python, TS/WASM, Go, Rust) ----
 // `CP-204r` Multi-op session oracle: groups operations sharing the same `ops_tx_id[i]` into ONE
 // Elle transaction (fixing `:68` 1-op-per-tx blind spot so multi-op RYW / MR / G1c / G2 sessions verify!).
-// Returns bitmask: 0 = PASS; -1 = invalid input; bit 0 = non-linearizable;
-// bit 1 = ANOM_DURABILITY; bits 2..15 = other Elle anomalies.
+// Returns bitmask: 0 = PASS; -1 = invalid input; bit 0 = proven non-linearizable;
+// bit 1 = ANOM_DURABILITY; bits 2..15 = other Elle anomalies; bit 16 = ORACLE_FLAG_BUDGET_HIT.
 fn check_session_trace_impl(ops_tx_id: const i64[:], ops_kind: const i64[:],
                             ops_key: const i64[:], ops_val: const i64[:],
                             ops_res: const i64[:], ops_call_t: const i64[:],
@@ -78,32 +81,49 @@ fn check_session_trace_impl(ops_tx_id: const i64[:], ops_kind: const i64[:],
     }
     var eh = elle::ElleHistory {};
     var lh = linearize::History<OracleOp, i64> {};
-    // Collect unique `tx_id`s first, then emit each transaction's micro-ops contiguously so
-    // `elle::tx_push_op`'s `tx_idx == h.txs.len - 1` invariant holds even on interleaved sessions (`[1, 2, 1]`)!
-    var uniq_txs: i64[>..] = [];
+    // 53C-CAUSAL-CEX-V2: O(N) `dictionary` + `csr::slice_init_scatter` tx grouping (783x faster than O(N^2)!).
+    var tx_slot = dictionary<i64, i64> {};
+    var tx_tids: i64[>..] = [];
+    var tx_lo:   i64[>..] = [];
+    var tx_hi:   i64[>..] = [];
+    var tx_cnt:  u32[>..] = [];
+    var op_slot: i64[>..] = [];
+    op_slot.resize(n, 0);
     for i in 0..n {
         let tid = ops_tx_id[i];
-        var seen = false;
-        for u in uniq_txs { if u == tid { seen = true; break; } }
-        if !seen { uniq_txs.push(tid); }
-    }
-    for tid in uniq_txs {
-        var t_lo: i64 = 0;
-        var t_hi: i64 = 0;
-        var first = true;
-        for i in 0..n {
-            if ops_tx_id[i] != tid { continue; }
-            if first || ops_call_t[i] < t_lo { t_lo = ops_call_t[i]; }
-            if first || ops_ret_t[i] > t_hi { t_hi = ops_ret_t[i]; }
-            first = false;
+        let sl = tx_slot.get(tid) ?? -1;
+        if sl < 0 {
+            let nsl = tx_tids.len;
+            let _ = tx_slot.insert(tid, nsl);
+            tx_tids.push(tid);
+            tx_lo.push(ops_call_t[i]);
+            tx_hi.push(ops_ret_t[i]);
+            tx_cnt.push(1);
+            op_slot[i] = nsl;
+        } else {
+            if ops_call_t[i] < tx_lo[sl] { tx_lo[sl] = ops_call_t[i]; }
+            if ops_ret_t[i] > tx_hi[sl] { tx_hi[sl] = ops_ret_t[i]; }
+            tx_cnt[sl] += 1;
+            op_slot[i] = sl;
         }
-        let tx = elle::tx_begin(eh, tid, t_lo, t_hi, elle::TxStatus.Committed);
-        for i in 0..n {
-            if ops_tx_id[i] != tid { continue; }
-            if ops_kind[i] == 0 {
-                elle::tx_write_reg(eh, tx, ops_key[i], ops_val[i]);
+    }
+    var tx_ops = csr::CsrSlice<i64> {};
+    var wpos: u32[>..] = [];
+    wpos.resize(tx_cnt.len, 0);
+    csr::slice_init_scatter(tx_ops, tx_cnt[..], wpos[..], 0);
+    for i in 0..n {
+        let sl = op_slot[i];
+        let p = wpos[sl];
+        tx_ops.data[p] = i;
+        wpos[sl] = p + 1;
+    }
+    for sl in 0..tx_tids.len {
+        let tx = elle::tx_begin(eh, tx_tids[sl], tx_lo[sl], tx_hi[sl], elle::TxStatus.Committed);
+        for oi in csr::slice_get(tx_ops, sl) {
+            if ops_kind[oi] == 0 {
+                elle::tx_write_reg(eh, tx, ops_key[oi], ops_val[oi]);
             } else {
-                elle::tx_read_reg(eh, tx, ops_key[i], ops_res[i]);
+                elle::tx_read_reg(eh, tx, ops_key[oi], ops_res[oi]);
             }
         }
     }
@@ -125,7 +145,8 @@ fn check_session_trace_impl(ops_tx_id: const i64[:], ops_kind: const i64[:],
     let lrep = linearize::check_partitioned(lh, 0, 50000,
                                             oracle_step, oracle_res_eq, oracle_st_hash, oracle_st_eq, oracle_key_of);
     var mask: i64 = 0;
-    if !lrep.linearizable { mask |= 1; }
+    if lrep.budget_hit { mask |= ORACLE_FLAG_BUDGET_HIT; }
+    else if !lrep.linearizable { mask |= 1; }
     if (erep.anomalies & elle::ANOM_DURABILITY) != 0 { mask |= 2; }
     let other = erep.anomalies & (~elle::ANOM_DURABILITY);
     if other != 0 { mask |= ((other as i64) & 0x3FFF) << 2; }

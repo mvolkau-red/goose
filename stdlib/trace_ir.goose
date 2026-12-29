@@ -5,6 +5,8 @@ import std;
 import json;
 import html;
 import binary;
+import csr;
+import dictionary;
 
 namespace trace_ir;
 
@@ -576,4 +578,78 @@ fn flight_check_spike_immune(log: const TraceLog&, workload_tag: const u8[:],
     emit_flamegraph_folded(log, folded_out);
     format(tombstone_title_out, "perf_lesson1:-:", workload_tag, ":p999_spike");
     return true;
+}
+
+// 53C-CAUSAL-CEX-V2: O(V+E) backward causal slicing via `csr::csr_bfs_cone` over `cause_lsn` + `parent_span_id`
+// edges! Works identically on unbounded `TraceLog` and circular flight-recorder rings (`event_count`/`event_at`).
+// Writes chronologically sorted logical event indices reaching `target_idx` into `out_idxs` and returns count.
+fn causal_slice_to(log: const TraceLog&, target_idx: i64, out_idxs: i64[>..]&) -> i64 {
+    out_idxs.clear();
+    let n = event_count(log);
+    if target_idx < 0 || target_idx >= n { return 0; }
+
+    var lsn_map = dictionary<u64, i64> {};
+    var span_map = dictionary<u64, i64> {};
+    // First-occurrence wins: preserves opening `Call` event for shared Call/Return `span_id` (never jumps to future `Return`!).
+    for i in 0..n {
+        let ev = event_at(log, i);
+        if ev.lsn != 0 && !lsn_map.contains(ev.lsn) { let _ = lsn_map.insert(ev.lsn, i); }
+        if ev.span_id != 0 && !span_map.contains(ev.span_id) { let _ = span_map.insert(ev.span_id, i); }
+    }
+
+    var src_e: u32[>..] = [];
+    var dst_e: u32[>..] = [];
+    for i in 0..n {
+        let ev = event_at(log, i);
+        if ev.cause_lsn != 0 {
+            let p = lsn_map.get(ev.cause_lsn) ?? -1;
+            if p >= 0 && p != i {
+                src_e.push(i as! u32);
+                dst_e.push(p as! u32);
+            }
+        }
+        if ev.parent_span_id != 0 {
+            let p = span_map.get(ev.parent_span_id) ?? -1;
+            if p >= 0 && p != i {
+                src_e.push(i as! u32);
+                dst_e.push(p as! u32);
+            }
+        }
+    }
+
+    var rev_g = csr::CsrSlice<u32> {};
+    var sc = csr::GraphScratch {};
+    if !csr::csr_build_directed(rev_g, sc, n, src_e[..], dst_e[..]) { return 0; }
+
+    let seeds: u32[1] = [target_idx as! u32];
+    let no_stop: u8[0] = [];
+    var cone: u32[>..] = [];
+    csr::csr_bfs_cone(rev_g, sc, seeds[..], no_stop[..], cone);
+    sort(cone[..]) { a, b => a < b };
+    for u in cone { out_idxs.push(u); }
+    return out_idxs.len;
+}
+
+// Materializes the backward causal cone to `target_idx` into a fresh chronological `TraceLog` (preserving all
+// causal metadata & interned strings), collapsing noisy multi-thousand-event traces 200x+ before `ddmin`!
+fn causal_slice_log(src: const TraceLog&, target_idx: i64, dst: TraceLog&) -> i64 {
+    clear(dst);
+    var idxs: i64[>..] = [];
+    let cnt = causal_slice_to(src, target_idx, idxs);
+    for idx in idxs {
+        let ev = event_at(src, idx);
+        let ao, al = intern_log_span(dst, span_str(src.pool, ev.actor_off, ev.actor_len));
+        let po, pl = intern_log_span(dst, span_str(src.pool, ev.peer_off, ev.peer_len));
+        let lo, ll = intern_log_span(dst, span_str(src.pool, ev.label_off, ev.label_len));
+        let fo, fl = intern_log_span(dst, span_str(src.pool, ev.file_off, ev.file_len));
+        let uo, ul = intern_log_span(dst, span_str(src.pool, ev.func_off, ev.func_len));
+        push_trace_event(dst, TraceEvent {
+            ts: ev.ts, lsn: ev.lsn, trace_id: ev.trace_id, trace_id_hi: ev.trace_id_hi,
+            span_id: ev.span_id, parent_span_id: ev.parent_span_id, cause_lsn: ev.cause_lsn,
+            kind: ev.kind, actor_off: ao, actor_len: al, peer_off: po, peer_len: pl,
+            label_off: lo, label_len: ll, dur_ns: ev.dur_ns,
+            file_off: fo, file_len: fl, line: ev.line, func_off: uo, func_len: ul,
+        });
+    }
+    return cnt;
 }

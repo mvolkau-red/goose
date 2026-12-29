@@ -148,58 +148,36 @@ fn run_semantic_unslop(
         if u < has_abs_image.len && !has_abs_image[u] { rep.u13_phantom_states += 1; }
     }
 
-    // U14: Livelock slop — iterative Tarjan SCC finding non-trivial cycles containing 0 goal states
-    var idx: i64[>..] = []; idx.resize(n_states, -1);
-    var low: i64[>..] = []; low.resize(n_states, 0);
-    var on_s: bool[>..] = []; on_s.resize(n_states, false);
-    var stk: i64[>..] = [];
-    var c_u: i64[>..] = [];
-    var c_e: i64[>..] = [];
-    var cur_idx: i64 = 0;
-
-    for seed in 0..n_states {
-        if idx[seed] >= 0 { continue; }
-        idx[seed] = cur_idx; low[seed] = cur_idx; cur_idx += 1;
-        stk.push(seed); on_s[seed] = true;
-        c_u.push(seed); c_e.push(g_off[seed]);
-        while c_u.len > 0 {
-            let top = c_u.len - 1;
-            let u = c_u[top];
-            let ei = c_e[top];
-            if ei < g_off[u + 1] {
-                c_e[top] = ei + 1;
-                let w = g_dst[ei];
-                if w < 0 || w >= n_states { continue; }
-                if idx[w] < 0 {
-                    idx[w] = cur_idx; low[w] = cur_idx; cur_idx += 1;
-                    stk.push(w); on_s[w] = true;
-                    c_u.push(w); c_e.push(g_off[w]);
-                } else if on_s[w] {
-                    if idx[w] < low[u] { low[u] = idx[w]; }
-                }
-            } else {
-                c_u.pop(); c_e.pop();
-                if c_u.len > 0 {
-                    let p = c_u[c_u.len - 1];
-                    if low[u] < low[p] { low[p] = low[u]; }
-                }
-                if low[u] == idx[u] {
-                    var sz: i64 = 0;
-                    var has_g = false;
-                    var has_self = false;
-                    loop {
-                        let w = stk.pop();
-                        on_s[w] = false;
-                        sz += 1;
-                        if w < is_goal.len && is_goal[w] { has_g = true; }
-                        for e2 in g_off[w]..g_off[w + 1] {
-                            if g_dst[e2] == w { has_self = true; }
-                        }
-                        if w == u { break; }
-                    }
-                    let nontrivial = sz > 1 || has_self;
-                    if nontrivial && !has_g { rep.u14_livelock_sccs += 1; }
-                }
+    // U14: Livelock slop — canonical `csr::csr_tarjan_scc` finding non-trivial cycles containing 0 goal states.
+    var src_e: u32[>..] = [];
+    var dst_e: u32[>..] = [];
+    var has_self: u8[>..] = [];
+    has_self.resize(n_states, 0);
+    for u in 0..n_states {
+        for ei in g_off[u]..g_off[u + 1] {
+            let w = g_dst[ei];
+            if w < 0 || w >= n_states { continue; }
+            if w == u { has_self[u] = 1; }
+            src_e.push(u as! u32);
+            dst_e.push(w as! u32);
+        }
+    }
+    var cg = csr::CsrSlice<u32> {};
+    var sc = csr::GraphScratch {};
+    if csr::csr_build_directed(cg, sc, n_states, src_e[..], dst_e[..]) {
+        var comp_id: u32[>..] = [];
+        var comp_sizes: u32[>..] = [];
+        let n_scc = csr::csr_tarjan_scc(cg, sc, comp_id, comp_sizes);
+        var scc_goal: u8[>..] = []; scc_goal.resize(n_scc, 0);
+        var scc_self: u8[>..] = []; scc_self.resize(n_scc, 0);
+        for u in 0..n_states {
+            let cid = comp_id[u] as i64;
+            if u < is_goal.len && is_goal[u] { scc_goal[cid] = 1; }
+            if has_self[u] != 0 { scc_self[cid] = 1; }
+        }
+        for c in 0..n_scc {
+            if (comp_sizes[c] > 1 || scc_self[c] != 0) && scc_goal[c] == 0 {
+                rep.u14_livelock_sccs += 1;
             }
         }
     }

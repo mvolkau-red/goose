@@ -19,8 +19,13 @@
 //       [--out-scenario <repro.goose>] [--out-mermaid <repro.mmd>] \
 //       [--inv-mode kv_neg_bal|val_contains] [--inv-arg <arg>] [--format=text|json]
 //   goose run tools/replay.goose -- --wal <local.wal> --lsn <start..end> [--target <app.goose>] ...
-import std, os, fs, proc, time, sim, binary, csr, dictionary, blake3, cas, json, trace_ir, s3, gfork_core, storage_sim, tls_crypto, s3_dr;
+import std, os, fs, proc, time, sim, binary, csr, dictionary, blake3, cas, json, trace_ir, comptime, s3, gfork_core, storage_sim, tls_crypto, s3_dr;
 import gfork_mem.sdlc, gfork_mem.sdlc_meta;
+
+const DT_FIELD:  u8 = 2;
+const DT_FN:     u8 = 7;
+const DT_PARAM:  u8 = 8;
+const DT_NOTE:   u8 = 11;
 
 const SCRUB_PII:    u8 = 1;
 const SCRUB_SECRET: u8 = 2;
@@ -128,52 +133,19 @@ pure fn build_rule_bloom(fields: const csr::CsrBytes&) -> u64 {
     return mask;
 }
 
-// Skips whitespace, `// ...`, and nested `/* ... */` comments in Goose source text.
-pure fn skip_ws_comments(src: const u8[:], pos_in: i64) -> i64 {
-    var p = pos_in;
-    while p < src.len {
-        if is_ws(src[p]) { p += 1; continue; }
-        if src[p] == '/' && p + 1 < src.len && src[p + 1] == '/' {
-            p += 2;
-            while p < src.len && src[p] != '\n' { p += 1; }
-            continue;
-        }
-        if src[p] == '/' && p + 1 < src.len && src[p + 1] == '*' {
-            p += 2;
-            var depth: i64 = 1;
-            while p + 1 < src.len && depth > 0 {
-                if src[p] == '/' && src[p + 1] == '*' { depth += 1; p += 2; }
-                else if src[p] == '*' && src[p + 1] == '/' { depth -= 1; p += 2; }
-                else { p += 1; }
-            }
-            if depth > 0 { return src.len; }
-            continue;
-        }
-        break;
-    }
-    return p;
-}
-
-// Skips `"..."`, `"""..."""`, or `'...'` string/char literal starting at `pos_in`.
-pure fn skip_lit(src: const u8[:], pos_in: i64) -> i64 {
-    var p = pos_in;
-    if p >= src.len { return p; }
-    if p + 2 < src.len && src[p] == '"' && src[p + 1] == '"' && src[p + 2] == '"' {
-        p += 3;
-        while p + 2 < src.len {
-            if src[p] == '"' && src[p + 1] == '"' && src[p + 2] == '"' { return p + 3; }
-            p += 1;
-        }
-        return src.len;
-    }
-    let q = src[p];
-    p += 1;
-    while p < src.len {
-        if src[p] == '\\' && p + 1 < src.len { p += 2; continue; }
-        if src[p] == q { return p + 1; }
-        p += 1;
-    }
-    return src.len;
+// 53C-CAUSAL-CEX-V2: Shared zero-hand-lexer `GFTBLv1\0` slab reflection helper (`goose query tables --format=slab`).
+fn query_target_slab(gbin: const u8[:], target: const u8[:], tables_arg: const u8[:],
+                     slab_out: u8[>..]&, pool_off: i64&, pool_len: i64&,
+                     tabs_out: GftblTable[>..]&) -> bool {
+    slab_out.clear();
+    tabs_out.clear();
+    pool_off = 0;
+    pool_len = 0;
+    let r = proc::run([gbin, "query", "tables", target, tables_arg, "--format=slab"], "", "", 10000);
+    if r.code != 0 || r.out.len < 48 { return false; }
+    slab_out.append(r.out[..]);
+    let dig = blake3::hash(slab_out[40..]);
+    return gftbl_parse_slab(slab_out[..], dig, pool_off, pool_len, tabs_out);
 }
 
 fn load_default_scrub_rules(fields: csr::CsrBytes&, kinds: u8[>..]&) {
@@ -195,8 +167,8 @@ fn load_default_scrub_rules(fields: csr::CsrBytes&, kinds: u8[>..]&) {
     add_scrub_rule(fields, kinds, "full_name", SCRUB_PII);
 }
 
-// Loads default fail-closed GDPR/secret rules plus scans `--target <app.goose>` for `#pii`/`#secret`
-// annotations (handling strings, `//` & `/* */` comments, chained `#note(...)`, and whole-struct annotations!).
+// Loads default fail-closed GDPR/secret rules plus reflects `--target <app.goose>` via compiler
+// `GFTBLv1\0` slab (`DT_NOTE` + `DT_FIELD` + `DT_VARIANT`) — zero fragile hand lexing!
 fn load_scrub_rules(target_path: const u8[:], fields: csr::CsrBytes&, kinds: u8[>..]&) -> bool {
     load_default_scrub_rules(fields, kinds);
 
@@ -204,12 +176,11 @@ fn load_scrub_rules(target_path: const u8[:], fields: csr::CsrBytes&, kinds: u8[
     var src: u8[>..] = [];
     if !read_file(target_path, src) { return false; }
 
-    // Stage 47B (`CP-166`): Cache ONLY compiled scrub-rule table in `.gfork/cas` (`replay_rules2`), NEVER raw PII/WAL!
-    // Serializes ALL rules `0..csr_len(fields)` so default-field upgrades (e.g. `#secret email`) are preserved identically!
+    // Cache ONLY compiled scrub-rule table in `.gfork/cas` (`replay_rules3`), NEVER raw PII/WAL!
     var cas_dir: u8[>..] = [];
     cas::discover_base_dir(target_path, cas_dir);
     var rkey: u8[>..] = [];
-    cas::key_hex("replay_rules2", src[..], rkey);
+    cas::key_hex("replay_rules3", src[..], rkey);
     var cached: u8[>..] = [];
     if cas::get(rkey[..], "rules", cached, cas_dir[..]) && cached.len > 0 {
         var pos: i64 = 0;
@@ -230,99 +201,67 @@ fn load_scrub_rules(target_path: const u8[:], fields: csr::CsrBytes&, kinds: u8[
         load_default_scrub_rules(fields, kinds);
     }
 
-    var i: i64 = 0;
-    while i < src.len {
-        let p0 = skip_ws_comments(src[..], i);
-        if p0 > i { i = p0; continue; }
-        if src[i] == '"' || src[i] == '\'' { i = skip_lit(src[..], i); continue; }
-
-        var kind: u8 = 0;
-        var after = i;
-        if i + 7 <= src.len && src[i..i + 7] == "#secret" && (i + 7 == src.len || !is_ident_char(src[i + 7])) {
-            kind = SCRUB_SECRET;
-            after = i + 7;
-        } else if i + 4 <= src.len && src[i..i + 4] == "#pii" && (i + 4 == src.len || !is_ident_char(src[i + 4])) {
-            kind = SCRUB_PII;
-            after = i + 4;
-        }
-        if kind != 0 {
-            var p = after;
-            // Skip optional `(...)` args, whitespace/comments, and chained `#note(...)` / `@note(...)` annotations.
-            loop {
-                p = skip_ws_comments(src[..], p);
-                if p < src.len && src[p] == '(' {
-                    var pd: i64 = 1; p += 1;
-                    while p < src.len && pd > 0 {
-                        if src[p] == '"' || src[p] == '\'' { p = skip_lit(src[..], p); continue; }
-                        if src[p] == '(' { pd += 1; } else if src[p] == ')' { pd -= 1; }
-                        p += 1;
-                    }
-                    continue;
-                }
-                if p < src.len && (src[p] == '#' || src[p] == '@') {
-                    p += 1;
-                    while p < src.len && (is_ident_char(src[p]) || src[p] == ':') { p += 1; }
-                    continue;
-                }
-                break;
-            }
-            // Handle whole-struct & whole-enum annotations (`#pii [root] [sealed] [soa] struct/enum Foo { ... }`).
-            var is_struct_decl = false;
-            var is_enum_decl = false;
-            var scan = p;
-            for _ in 0..4 {
-                scan = skip_ws_comments(src[..], scan);
-                let ws = scan;
-                while scan < src.len && is_ident_char(src[scan]) { scan += 1; }
-                let tok = src[ws..scan];
-                if tok == "root" || tok == "sealed" || tok == "soa" { continue; }
-                if tok == "struct" { is_struct_decl = true; }
-                else if tok == "enum" { is_enum_decl = true; }
-                break;
-            }
-            if is_struct_decl || is_enum_decl {
-                while scan < src.len && src[scan] != '{' {
-                    if src[scan] == '"' || src[scan] == '\'' { scan = skip_lit(src[..], scan); continue; }
-                    scan = skip_ws_comments(src[..], scan);
-                    if scan < src.len && src[scan] != '{' { scan += 1; }
-                }
-                if scan < src.len && src[scan] == '{' {
-                    scan += 1;
-                    var bd: i64 = 1;
-                    while scan < src.len && bd > 0 {
-                        scan = skip_ws_comments(src[..], scan);
-                        if scan >= src.len { break; }
-                        if src[scan] == '"' || src[scan] == '\'' { scan = skip_lit(src[..], scan); continue; }
-                        if src[scan] == '{' { bd += 1; scan += 1; continue; }
-                        if src[scan] == '}' { bd -= 1; scan += 1; continue; }
-                        if (bd == 1 || (is_enum_decl && bd == 2)) && is_ident_char(src[scan]) {
-                            let fs = scan;
-                            while scan < src.len && is_ident_char(src[scan]) { scan += 1; }
-                            let fe = scan;
-                            let q = skip_ws_comments(src[..], scan);
-                            if q < src.len && src[q] == ':' && (q + 1 >= src.len || src[q + 1] != ':') {
-                                add_scrub_rule(fields, kinds, src[fs..fe], kind);
-                            }
-                            continue;
-                        }
-                        scan += 1;
-                    }
-                }
-            } else {
-                // Single field annotation (`ident : ...`).
-                let id_s = p;
-                while p < src.len && is_ident_char(src[p]) { p += 1; }
-                let id_e = p;
-                let q = skip_ws_comments(src[..], p);
-                if id_e > id_s && q < src.len && src[q] == ':' && (q + 1 >= src.len || src[q + 1] != ':') {
-                    add_scrub_rule(fields, kinds, src[id_s..id_e], kind);
-                }
-            }
-            i = after;
-            continue;
-        }
-        i += 1;
+    var gbin: u8[>..] = [];
+    resolve_goose_bin(gbin);
+    var slab: u8[>..] = [];
+    var pool_off: i64 = 0;
+    var pool_len: i64 = 0;
+    var tabs: GftblTable[>..] = [];
+    if !query_target_slab(gbin[..], target_path, "--table=fields,notes",
+                          slab, pool_off, pool_len, tabs) {
+        return false;
     }
+    let pool = slab[pool_off..pool_off + pool_len];
+    var o_notes: i64 = 0; var l_notes: i64 = 0;
+    var o_flds:  i64 = 0; var l_flds:  i64 = 0;
+    for t in tabs {
+        if t.id == DT_NOTE { if (t.len % (9 * 8)) != 0 { return false; } o_notes = t.off; l_notes = t.len; }
+        else if t.id == DT_FIELD { if (t.len % (9 * 8)) != 0 { return false; } o_flds = t.off; l_flds = t.len; }
+    }
+    let t_notes = slab[o_notes..o_notes + l_notes];
+    let t_flds  = slab[o_flds..o_flds + l_flds];
+
+    // Collect `#secret`/`#pii` note owners once, then match direct fields, whole structs, whole enums & variants!
+    var sens_own:  (const u8[:])[>..] = [];
+    var sens_kind: u8[>..]            = [];
+    let n_notes = t_notes.len / (9 * 8);
+    for ni in 0..n_notes {
+        let w = ni * 9;
+        let nm = gftbl_str(pool, t_notes, w + 2);
+        if nm != "secret" && nm != "pii" { continue; }
+        let own = gftbl_str(pool, t_notes, w);
+        if own.len == 0 { continue; }
+        sens_own.push(own);
+        sens_kind.push(if nm == "secret" { SCRUB_SECRET } else { SCRUB_PII });
+    }
+    let n_flds = t_flds.len / (9 * 8);
+    for fi in 0..n_flds {
+        let fw = fi * 9;
+        let fown = gftbl_str(pool, t_flds, fw);
+        let fnm = gftbl_str(pool, t_flds, fw + 2);
+        if fnm.len == 0 { continue; }
+        var best_k: u8 = 0;
+        for si in 0..sens_own.len {
+            let so = sens_own[si];
+            let sk = sens_kind[si];
+            if sk <= best_k { continue; }
+            var matched = false;
+            if so == fown {
+                // Whole-struct or whole-variant `#pii`/`#secret`
+                matched = true;
+            } else if starts_with(fown, so) && fown.len > so.len && fown[so.len] == '.' {
+                // Whole-enum `#pii`/`#secret` covering `Enum.Variant` fields
+                matched = true;
+            } else if so.len == fown.len + 1 + fnm.len && so[fown.len] == '.' &&
+                      so[..fown.len] == fown && so[fown.len + 1..] == fnm {
+                // Direct field note `Struct.field` or `Enum.Variant.field`
+                matched = true;
+            }
+            if matched { best_k = sk; }
+        }
+        if best_k != 0 { add_scrub_rule(fields, kinds, fnm, best_k); }
+    }
+
     var ser: u8[>..] = [];
     for ri in 0..csr::csr_len(fields) {
         ser.push(if kinds[ri] == SCRUB_SECRET { '2' } else { '1' });
@@ -1190,69 +1129,75 @@ pure fn is_supported_scalar_type(ty: const u8[:]) -> bool {
            ty == "u64" || ty == "u32" || ty == "u16" || ty == "u8" || ty == "bool";
 }
 
-// Parses `pure fn <fn_name>(p1: T1, p2: T2, ...)` from Goose source (strictly `pure fn` for side-effect-free replay!).
-fn find_pure_fn_params(src: const u8[:], bare_name: const u8[:],
-                       pnames: csr::CsrBytes&, ptypes: csr::CsrBytes&) -> bool {
+pure fn path_basename(p: const u8[:]) -> const u8[:] {
+    var last: i64 = -1;
+    for i in 0..p.len {
+        if p[i] == '/' || p[i] == '\\' { last = i + 1; }
+    }
+    return if last >= 0 && last < p.len { p[last..] } else { p };
+}
+
+// 53C-CAUSAL-CEX-V2: Compiler-truth `pure fn` parameter & enclosing-line lookup via `GFTBLv1\0` slab
+// (`DT_FN`, `DT_PARAM`), replacing fragile hand lexers and brace-depth counters!
+// Returns matched `DT_FN` row index (`>= 0`) or `-1` if absent/impure/generic/extern.
+fn find_pure_fn_params_from_slab(pool: const u8[:], t_fns: const u8[:], t_params: const u8[:],
+                                 src_path: const u8[:], bare_name: const u8[:], target_line: i64,
+                                 pnames: csr::CsrBytes&, ptypes: csr::CsrBytes&) -> i64 {
     csr::csr_clear(pnames);
     csr::csr_clear(ptypes);
-    if bare_name.len == 0 { return false; }
-    var pos: i64 = 0;
-    while pos < src.len {
-        let rel = find(src[pos..], "pure");
-        if rel < 0 { return false; }
-        var p = pos + rel;
-        let prev_ok = p == 0 || !is_ident_char(src[p - 1]);
-        let next_ok = p + 4 < src.len && is_ws(src[p + 4]);
-        pos = p + 4;
-        if !prev_ok || !next_ok { continue; }
-        p += 4;
-        while p < src.len && is_ws(src[p]) { p += 1; }
-        if p + 3 <= src.len && src[p..p + 2] == "fn" && is_ws(src[p + 2]) {
-            p += 2;
-            while p < src.len && is_ws(src[p]) { p += 1; }
-            let n0 = p;
-            while p < src.len && is_ident_char(src[p]) { p += 1; }
-            if src[n0..p] != bare_name { continue; }
-            while p < src.len && is_ws(src[p]) { p += 1; }
-            if p >= src.len || src[p] != '(' { continue; }
-            p += 1;
-            var depth: i64 = 1;
-            let pstart = p;
-            while p < src.len && depth > 0 {
-                if src[p] == '(' { depth += 1; }
-                else if src[p] == ')' { depth -= 1; }
-                p += 1;
+    let n_fns = t_fns.len / (6 * 8);
+    let n_params = t_params.len / (6 * 8);
+    if n_fns == 0 { return -1; }
+
+    let want_base = path_basename(src_path);
+    const PURE_STANDALONE_MASK: i64 = DECL_PURE | DECL_GENERIC | DECL_EXTERN;
+    var matched_fi: i64 = -1;
+    for fi in 0..n_fns {
+        let fw = fi * 6;
+        let qn = gftbl_str(pool, t_fns, fw);
+        if strip_mod_prefix(qn) == bare_name {
+            let ffile = gftbl_str(pool, t_fns, fw + 3);
+            if want_base.len > 0 && ffile.len > 0 && path_basename(ffile) != want_base { continue; }
+            let flags = gftbl_i64(t_fns, fw + 2);
+            if (flags & PURE_STANDALONE_MASK) == DECL_PURE {
+                matched_fi = fi;
+                break;
             }
-            if depth != 0 { return false; }
-            let plist = trim(src[pstart..p - 1]);
-            if plist.len == 0 { return true; }
-            var cur: i64 = 0;
-            while cur < plist.len {
-                var end = cur;
-                var bdep: i64 = 0;
-                while end < plist.len {
-                    let c = plist[end];
-                    if c == '[' || c == '(' { bdep += 1; }
-                    else if c == ']' || c == ')' { bdep -= 1; }
-                    else if c == ',' && bdep == 0 { break; }
-                    end += 1;
-                }
-                let seg = trim(plist[cur..end]);
-                cur = if end < plist.len { end + 1 } else { end };
-                if seg.len == 0 { continue; }
-                let col = find_byte(seg, ':');
-                if col <= 0 || col + 1 >= seg.len { return false; }
-                let pn = trim(seg[..col]);
-                var pt = trim(seg[col + 1..]);
-                let eq = find_byte(pt, '=');
-                if eq >= 0 { pt = trim(pt[..eq]); }
-                let _ = csr::csr_push(pnames, pn);
-                let _ = csr::csr_push(ptypes, pt);
-            }
-            return true;
         }
     }
-    return false;
+
+    // Fallback for compiler-inlined `pure fn`s (e.g. `fd.fn == "main"`): find the function in `src_path`
+    // with the largest declaration line `<= target_line` across ALL fns (pure & impure), and accept ONLY if pure!
+    if matched_fi < 0 && target_line > 0 {
+        var best_fi: i64 = -1;
+        var best_line: i64 = -1;
+        for fi in 0..n_fns {
+            let fw = fi * 6;
+            let ffile = gftbl_str(pool, t_fns, fw + 3);
+            let fline = gftbl_i64(t_fns, fw + 5);
+            if want_base.len > 0 && ffile.len > 0 && path_basename(ffile) != want_base { continue; }
+            if fline > 0 && fline <= target_line && fline >= best_line {
+                best_line = fline;
+                best_fi = fi;
+            }
+        }
+        if best_fi >= 0 {
+            let flags = gftbl_i64(t_fns, best_fi * 6 + 2);
+            if (flags & PURE_STANDALONE_MASK) == DECL_PURE {
+                matched_fi = best_fi;
+            }
+        }
+    }
+    if matched_fi < 0 { return -1; }
+    for pi in 0..n_params {
+        let pw = pi * 6;
+        if gftbl_i64(t_params, pw) != matched_fi { continue; }
+        let pn = gftbl_str(pool, t_params, pw + 1);
+        let pt = gftbl_str(pool, t_params, pw + 3);
+        let _ = csr::csr_push(pnames, pn);
+        let _ = csr::csr_push(ptypes, pt);
+    }
+    return matched_fi;
 }
 
 // Strict fail-closed validator for Z3 scalar model bindings before splicing into generated Goose source!
@@ -1282,104 +1227,6 @@ pure fn valid_scalar_binding(pt: const u8[:], bv: const u8[:]) -> bool {
         return true;
     }
     return false;
-}
-
-// Fallback for compiler-inlined `pure fn`s where `fd.fn` is the caller (e.g. `"main"`):
-// skips comments/strings and tracks `{...}` brace depth so a closed `pure fn` NEVER matches later lines!
-fn find_enclosing_pure_fn_at_line(src: const u8[:], target_line: i64, out_name: u8[>..]&,
-                                  pnames: csr::CsrBytes&, ptypes: csr::CsrBytes&) -> bool {
-    out_name.clear();
-    if target_line <= 0 { return false; }
-    var cur_line: i64 = 1;
-    var brace_depth: i64 = 0;
-    var active_start: i64 = -1;
-    var active_end: i64 = -1;
-    var active_depth: i64 = -1;
-    var active_entered_body = false;
-    var pos: i64 = 0;
-    while pos < src.len && cur_line <= target_line {
-        let c = src[pos];
-        if c == '\n' { cur_line += 1; pos += 1; continue; }
-        // Skip `//` line comment
-        if c == '/' && pos + 1 < src.len && src[pos + 1] == '/' {
-            pos += 2;
-            while pos < src.len && src[pos] != '\n' { pos += 1; }
-            continue;
-        }
-        // Skip `/* ... */` block comment
-        if c == '/' && pos + 1 < src.len && src[pos + 1] == '*' {
-            pos += 2;
-            while pos + 1 < src.len && !(src[pos] == '*' && src[pos + 1] == '/') {
-                if src[pos] == '\n' { cur_line += 1; }
-                pos += 1;
-            }
-            if pos + 1 < src.len { pos += 2; }
-            continue;
-        }
-        // Skip `"..."` string literal
-        if c == '"' {
-            pos += 1;
-            while pos < src.len {
-                if src[pos] == '\\' && pos + 1 < src.len { pos += 2; continue; }
-                if src[pos] == '\n' { cur_line += 1; }
-                if src[pos] == '"' { pos += 1; break; }
-                pos += 1;
-            }
-            continue;
-        }
-        // Skip `'...'` char literal (e.g. `c == '"'` or `c == '}'`)
-        if c == '\'' {
-            pos += 1;
-            while pos < src.len {
-                if src[pos] == '\\' && pos + 1 < src.len { pos += 2; continue; }
-                if src[pos] == '\n' { cur_line += 1; break; }
-                if src[pos] == '\'' { pos += 1; break; }
-                pos += 1;
-            }
-            continue;
-        }
-        if c == '{' {
-            brace_depth += 1;
-            if active_start >= 0 && !active_entered_body && brace_depth == active_depth + 1 {
-                active_entered_body = true;
-            }
-            pos += 1;
-            continue;
-        }
-        if c == '}' {
-            if brace_depth > 0 { brace_depth -= 1; }
-            if active_start >= 0 && active_entered_body && brace_depth == active_depth && cur_line < target_line {
-                active_start = -1;
-                active_end = -1;
-                active_entered_body = false;
-            }
-            pos += 1;
-            continue;
-        }
-        if brace_depth == 0 && pos + 4 < src.len && src[pos..pos + 4] == "pure" &&
-           (pos == 0 || !is_ident_char(src[pos - 1])) && is_ws(src[pos + 4]) {
-            var p = pos + 4;
-            while p < src.len && (src[p] == ' ' || src[p] == '\t') { p += 1; }
-            if p + 3 <= src.len && src[p..p + 2] == "fn" && is_ws(src[p + 2]) {
-                p += 2;
-                while p < src.len && (src[p] == ' ' || src[p] == '\t') { p += 1; }
-                let n0 = p;
-                while p < src.len && is_ident_char(src[p]) { p += 1; }
-                if p > n0 {
-                    active_start = n0;
-                    active_end = p;
-                    active_depth = brace_depth;
-                    active_entered_body = false;
-                }
-            }
-        }
-        pos += 1;
-    }
-    if active_start < 0 || active_end <= active_start { return false; }
-    let nm = src[active_start..active_end];
-    if !find_pure_fn_params(src, nm, pnames, ptypes) { return false; }
-    out_name.append(nm);
-    return true;
 }
 
 // Rewrites top-level `fn main(` -> `fn __z3_orig_main(` so any target `.goose` can host an isolated CEX driver.
@@ -1435,6 +1282,13 @@ fn confirm_z3_cex_file(verdict_path: const u8[:], target_override: const u8[:],
     var jw = json::Writer { out: out_results_json, indent: 0 };
     var fidx: i64 = 0;
     var str_tmp: u8[>..] = [];
+    // Cache `GFTBLv1\0` slab per target source file across multiple failure rows in one verdict JSON!
+    var slab_path: u8[>..] = [];
+    var slab_buf:  u8[>..] = [];
+    var slab_poff: i64 = 0;
+    var slab_plen: i64 = 0;
+    var slab_tabs: GftblTable[>..] = [];
+    var slab_ok = false;
     json::write_array(jw) {
         json::each_member_decoded(r) { topk =>
             if topk == "failures" && json::peek(r) == '[' {
@@ -1495,14 +1349,34 @@ fn confirm_z3_cex_file(verdict_path: const u8[:], target_override: const u8[:],
 
                     var found_pure = false;
                     if csr::csr_len(bkeys) > 0 && src_path.len > 0 && read_file(src_path, src) {
-                        if find_pure_fn_params(src[..], call_fn[..], pnames, ptypes) {
-                            found_pure = true;
-                        } else {
-                            var enc_nm: u8[>..] = [];
-                            if find_enclosing_pure_fn_at_line(src[..], f_line, enc_nm, pnames, ptypes) {
-                                call_fn.clear();
-                                call_fn.append(enc_nm[..]);
-                                found_pure = true;
+                        if slab_path[..] != src_path {
+                            slab_path.clear();
+                            slab_path.append(src_path);
+                            slab_ok = query_target_slab(gb, src_path, "--table=fns,params",
+                                                        slab_buf, slab_poff, slab_plen, slab_tabs);
+                        }
+                        if slab_ok {
+                            let pool = slab_buf[slab_poff..slab_poff + slab_plen];
+                            var o_fns: i64 = 0; var l_fns: i64 = 0;
+                            var o_par: i64 = 0; var l_par: i64 = 0;
+                            var widths_ok = true;
+                            for t in slab_tabs {
+                                if t.id == DT_FN { if (t.len % (6 * 8)) != 0 { widths_ok = false; } o_fns = t.off; l_fns = t.len; }
+                                else if t.id == DT_PARAM { if (t.len % (6 * 8)) != 0 { widths_ok = false; } o_par = t.off; l_par = t.len; }
+                            }
+                            let t_fns    = slab_buf[o_fns..o_fns + l_fns];
+                            let t_params = slab_buf[o_par..o_par + l_par];
+                            if widths_ok {
+                                let mfi = find_pure_fn_params_from_slab(
+                                    pool, t_fns, t_params, src_path, call_fn[..], f_line, pnames, ptypes);
+                                if mfi >= 0 {
+                                    found_pure = true;
+                                    let res_nm = strip_mod_prefix(gftbl_str(pool, t_fns, mfi * 6));
+                                    if res_nm != call_fn[..] {
+                                        call_fn.clear();
+                                        call_fn.append(res_nm);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1756,11 +1630,87 @@ fn run_selftest() -> bool {
     var bad_tr: u8[>..] = [];
     assert(!convert_trace_ir_to_tla_jsonl("not json\n", bad_tr));
 
+    // Stage 53C (`53C-CAUSAL-CEX-V2`): verify `GFTBLv1\0` slab reflection for `pure fn` params, inlined fallback,
+    // impure/generic rejection, whole-struct/whole-enum/variant `#pii`/`#secret` scrub rules, fail-closed syntax error,
+    // + Shapiro tree centroid bisection (`<= 14` queries on `N = 4096` span tree)!
+    let _ = fs::make_dirs(".work");
+    var st_src: u8[>..] = [];
+    format(st_src, ".work/replay_st_slab_", pid(), ".goose");
+    let st_code = str(
+        "#pii struct S { cust_addr: u8[>..] = [] }\n",
+        "#secret enum Ev { Auth { session_tok: i64 } }\n",
+        "struct T { #secret tok: i64 = 0 }\n",
+        "pure fn f(x: i64, xs: const u8[:]) -> i64 {\n",
+        "    return x;\n",
+        "}\n",
+        "fn impure_f(x: i64) -> i64 {\n",
+        "    return x;\n",
+        "}\n",
+        "pure fn gen_f<U>(x: U) -> U { return x; }\n"
+    );
+    assert(write_file(st_src[..], st_code[..]));
+    defer { let _ = delete_file(st_src[..]); }
+
+    var rf2 = csr::CsrBytes {};
+    var rk2: u8[>..] = [];
+    assert(load_scrub_rules(st_src[..], rf2, rk2));
+    let rb2 = build_rule_bloom(rf2);
+    assert(classify_field(rf2, rk2[..], rb2, "cust_addr") == SCRUB_PII);
+    assert(classify_field(rf2, rk2[..], rb2, "tok") == SCRUB_SECRET);
+    assert(classify_field(rf2, rk2[..], rb2, "session_tok") == SCRUB_SECRET);
+
+    // Fail-closed on uncompilable target file (NEVER silently drops rules!).
+    var st_bad: u8[>..] = [];
+    format(st_bad, ".work/replay_st_bad_", pid(), ".goose");
+    assert(write_file(st_bad[..], "struct Broken { @@@ invalid syntax\n"));
+    defer { let _ = delete_file(st_bad[..]); }
+    assert(!load_scrub_rules(st_bad[..], rf2, rk2));
+
+    var gbin_st: u8[>..] = [];
+    resolve_goose_bin(gbin_st);
+    var st_slab: u8[>..] = [];
+    var st_poff: i64 = 0; var st_plen: i64 = 0;
+    var st_tabs: GftblTable[>..] = [];
+    assert(query_target_slab(gbin_st[..], st_src[..], "--table=fns,params", st_slab, st_poff, st_plen, st_tabs));
+    let st_pool = st_slab[st_poff..st_poff + st_plen];
+    var o_sfns: i64 = 0; var l_sfns: i64 = 0;
+    var o_spar: i64 = 0; var l_spar: i64 = 0;
+    for t in st_tabs {
+        if t.id == DT_FN { o_sfns = t.off; l_sfns = t.len; }
+        else if t.id == DT_PARAM { o_spar = t.off; l_spar = t.len; }
+    }
+    let st_tfns = st_slab[o_sfns..o_sfns + l_sfns];
+    let st_tpar = st_slab[o_spar..o_spar + l_spar];
     var pns = csr::CsrBytes {};
     var pts = csr::CsrBytes {};
-    assert(find_pure_fn_params("pure fn f(x: i64, xs: const u8[:]) -> i64 { return x; }", "f", pns, pts));
-    assert(csr::csr_len(pns) == 2 && csr::csr_get(pns, 0) == "x" && csr::csr_get(pts, 1) == "const u8[:]");
-    assert(!find_pure_fn_params("fn impure_f(x: i64) -> i64 { return x; }", "impure_f", pns, pts));
+    let mfi_f = find_pure_fn_params_from_slab(st_pool, st_tfns, st_tpar, st_src[..], "f", 4, pns, pts);
+    assert(mfi_f >= 0 && strip_mod_prefix(gftbl_str(st_pool, st_tfns, mfi_f * 6)) == "f" &&
+           csr::csr_len(pns) == 2 && csr::csr_get(pns, 0) == "x" && csr::csr_get(pts, 1) == "const u8[:]");
+    // Inlined `pure fn` fallback (`bare_name = "main"`, line inside `f` = 5) resolves to `f`!
+    let mfi_inl = find_pure_fn_params_from_slab(st_pool, st_tfns, st_tpar, st_src[..], "main", 5, pns, pts);
+    assert(mfi_inl == mfi_f);
+    // Impure fn directly after `pure fn f` (both direct AND `"main"` fallback at line 8) MUST be rejected!
+    assert(find_pure_fn_params_from_slab(st_pool, st_tfns, st_tpar, st_src[..], "impure_f", 8, pns, pts) < 0);
+    assert(find_pure_fn_params_from_slab(st_pool, st_tfns, st_tpar, st_src[..], "main", 8, pns, pts) < 0);
+    // Uninstantiated generic `pure fn gen_f<U>` MUST be rejected!
+    assert(find_pure_fn_params_from_slab(st_pool, st_tfns, st_tpar, st_src[..], "gen_f", 10, pns, pts) < 0);
+
+    // Shapiro tree centroid bisection on a 4096-node span tree (`<= 14` oracle queries!).
+    var sh_par: i32[>..] = [];
+    sh_par.resize(4096, -1);
+    for si in 1..4096 { sh_par[si] = ((si - 1) / 2) as! i32; }
+    var sh_q: i64 = 0;
+    let bug_leaf: i64 = 3137;
+    let found_span = sim::shapiro_bisect_tree(sh_par[..], 0, sh_q) { node =>
+        var cur = bug_leaf;
+        var is_anc = false;
+        while cur >= 0 {
+            if cur == node { is_anc = true; break; }
+            cur = sh_par[cur] as i64;
+        }
+        !is_anc
+    };
+    assert(found_span == bug_leaf && sh_q <= 14);
 
     var ftmp: u8[>..] = [];
     format(ftmp, ".work/replay_st_f_", pid());
@@ -1774,7 +1724,7 @@ fn run_selftest() -> bool {
     assert(ok_f1 && !ok_f2 && fid1[..] == fid2[..] && starts_with(fid1[..], "friction:verif:"));
 
     print("REPLAY_SELFTEST: PASS ops=50000->min=", min_ops.len, " replay_us=", replay_us,
-          " shrink_us=", shrink_us, " pii_scrubbed=", pii_c, " secrets_redacted=", sec_c, "\n");
+          " shrink_us=", shrink_us, " shapiro_q=", sh_q, " pii_scrubbed=", pii_c, " secrets_redacted=", sec_c, "\n");
     return true;
 }
 
@@ -2009,7 +1959,7 @@ fn main() {
     var rfields = csr::CsrBytes {};
     var rkinds: u8[>..] = [];
     if !load_scrub_rules(target_path[..], rfields, rkinds) {
-        print("goose replay: failed to read --target file\n");
+        print("goose replay: failed to load scrub rules from --target\n");
         exit(2);
     }
 

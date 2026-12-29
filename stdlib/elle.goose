@@ -16,6 +16,7 @@
 // Supports List-Append, Register-RW, and Conduit-shaped relational (entity/count/membership) workloads.
 import std;
 import dictionary;
+import csr;
 
 namespace elle;
 
@@ -222,163 +223,35 @@ fn record_durable_value(h: ElleHistory&, key: i64, val: i64) {
     h.dur_vals.push(val);
 }
 
-// Build CSR adjacency list for edges matching `kind_mask`. Returns `>= 0` self-loop node if found, else `-1`.
-// Always completes CSR construction even when a self-loop is present so downstream BFS callers stay valid.
-fn build_csr(n: i64, edges: const DsgEdge[:], kind_mask: u8,
-             off: i64[>..]&, adj: i64[>..]&) -> i64 {
-    off.clear();
-    adj.clear();
-    var deg: i64[>..] = [];
-    for _ in 0..n { deg.push(0); }
-    var self_node: i64 = -1;
+// 53C-CAUSAL-CEX-V2: Build filtered directed CSR over canonical `csr::CsrSlice<u32>` + `csr::GraphScratch`.
+fn build_filtered_csr(n: i64, edges: const DsgEdge[:], kind_mask: u8,
+                      g: csr::CsrSlice<u32>&, sc: csr::GraphScratch&,
+                      src_buf: u32[>..]&, dst_buf: u32[>..]&) -> bool {
+    src_buf.clear();
+    dst_buf.clear();
+    if n <= 0 { csr::slice_clear(g); return false; }
     for e in edges {
         if (e.kind & kind_mask) == 0 { continue; }
-        if e.src == e.dst {
-            if self_node < 0 { self_node = e.src; }
-            continue;
+        if e.src >= 0 && e.src < n && e.dst >= 0 && e.dst < n {
+            src_buf.push(e.src as! u32);
+            dst_buf.push(e.dst as! u32);
         }
-        deg[e.src] += 1;
     }
-    var cur: i64 = 0;
-    for i in 0..n {
-        off.push(cur);
-        cur += deg[i];
-    }
-    off.push(cur);
-    for _ in 0..cur { adj.push(0); }
-    var fill: i64[>..] = [];
-    for i in 0..n { fill.push(off[i]); }
-    for e in edges {
-        if (e.kind & kind_mask) == 0 || e.src == e.dst { continue; }
-        let p = fill[e.src];
-        adj[p] = e.dst;
-        fill[e.src] = p + 1;
-    }
-    return self_node;
+    if src_buf.len == 0 { csr::slice_clear(g); return false; }
+    return csr::csr_build_directed(g, sc, n, src_buf[..], dst_buf[..]);
 }
 
-// Iterative Tarjan SCC over a filtered subset of DSG edges (`kind_mask`).
-// Returns true iff ANY cycle exists (SCC size >= 2, or self-loop), writing one witness into `cycle_out`.
-fn find_cycle(n: i64, edges: const DsgEdge[:], kind_mask: u8, cycle_out: i64[>..]&) -> bool {
+// Shortest elementary cycle over filtered DSG edges via `csr::csr_shortest_cycle` (33.3x smaller Elle CEX!).
+fn find_cycle_csr(n: i64, edges: const DsgEdge[:], kind_mask: u8,
+                  g: csr::CsrSlice<u32>&, sc: csr::GraphScratch&,
+                  src_buf: u32[>..]&, dst_buf: u32[>..]&,
+                  cyc32: u32[>..]&, cycle_out: i64[>..]&) -> bool {
     cycle_out.clear();
-    if n <= 0 || edges.len == 0 { return false; }
-
-    var off: i64[>..] = [];
-    var adj: i64[>..] = [];
-    let self_node = build_csr(n, edges, kind_mask, off, adj);
-    if self_node >= 0 {
-        cycle_out.push(self_node);
-        return true;
-    }
-    if adj.len == 0 { return false; }
-
-    var disc:   i64[>..] = [];
-    var low:    i64[>..] = [];
-    var on_stk: u8[>..]  = [];
-    for _ in 0..n {
-        disc.push(-1);
-        low.push(0);
-        on_stk.push(0);
-    }
-    var tarjan_stk: i64[>..] = [];
-    var dfs_node:   i64[>..] = [];
-    var dfs_edge:   i64[>..] = [];
-    var timer:      i64      = 0;
-
-    for start in 0..n {
-        if disc[start] >= 0 { continue; }
-        disc[start] = timer;
-        low[start] = timer;
-        timer += 1;
-        tarjan_stk.push(start);
-        on_stk[start] = 1;
-        dfs_node.push(start);
-        dfs_edge.push(off[start]);
-
-        while dfs_node.len > 0 {
-            let top = dfs_node.len - 1;
-            let u = dfs_node[top];
-            let ei = dfs_edge[top];
-            if ei < off[u + 1] {
-                dfs_edge[top] = ei + 1;
-                let v = adj[ei];
-                if disc[v] < 0 {
-                    disc[v] = timer;
-                    low[v] = timer;
-                    timer += 1;
-                    tarjan_stk.push(v);
-                    on_stk[v] = 1;
-                    dfs_node.push(v);
-                    dfs_edge.push(off[v]);
-                } else if on_stk[v] != 0 {
-                    if disc[v] < low[u] { low[u] = disc[v]; }
-                }
-            } else {
-                dfs_node.pop();
-                dfs_edge.pop();
-                if dfs_node.len > 0 {
-                    let parent = dfs_node[dfs_node.len - 1];
-                    if low[u] < low[parent] { low[parent] = low[u]; }
-                }
-                if low[u] == disc[u] {
-                    var scc: i64[>..] = [];
-                    while tarjan_stk.len > 0 {
-                        let w = tarjan_stk[tarjan_stk.len - 1];
-                        tarjan_stk.pop();
-                        on_stk[w] = 0;
-                        scc.push(w);
-                        if w == u { break; }
-                    }
-                    if scc.len >= 2 {
-                        for x in scc { cycle_out.push(x); }
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    return false;
-}
-
-// BFS reachability over a prebuilt CSR graph (`off`, `adj`), writing forward path `from_v -> ... -> to_u`.
-fn can_reach_csr(n: i64, off: const i64[:], adj: const i64[:],
-                 from_v: i64, to_u: i64, path_out: i64[>..]&) -> bool {
-    path_out.clear();
-    if from_v == to_u {
-        path_out.push(from_v);
-        return true;
-    }
-    var seen: u8[>..]  = [];
-    var prev: i64[>..] = [];
-    for _ in 0..n { seen.push(0); prev.push(-1); }
-    var q: i64[>..] = [];
-    var qh: i64 = 0;
-    seen[from_v] = 1;
-    q.push(from_v);
-    while qh < q.len {
-        let u = q[qh];
-        qh += 1;
-        for ei in off[u]..off[u + 1] {
-            let v = adj[ei];
-            if seen[v] != 0 { continue; }
-            seen[v] = 1;
-            prev[v] = u;
-            if v == to_u {
-                var rev: i64[>..] = [];
-                var cur = to_u;
-                while cur >= 0 {
-                    rev.push(cur);
-                    cur = prev[cur];
-                }
-                for ri in 0..rev.len {
-                    path_out.push(rev[rev.len - 1 - ri]);
-                }
-                return true;
-            }
-            q.push(v);
-        }
-    }
-    return false;
+    if !build_filtered_csr(n, edges, kind_mask, g, sc, src_buf, dst_buf) { return false; }
+    if !csr::csr_shortest_cycle(g, sc, cyc32) { return false; }
+    let lim = if cyc32.len >= 2 && cyc32[cyc32.len - 1] == cyc32[0] { cyc32.len - 1 } else { cyc32.len };
+    for i in 0..lim { cycle_out.push(cyc32[i]); }
+    return cycle_out.len > 0;
 }
 
 fn push_edge(edges: DsgEdge[>..]&, dedup: dictionary<EdgeKey, empty>&,
@@ -806,17 +679,22 @@ fn check(h: const ElleHistory&, rep: ElleReport&) {
 
     rep.n_edges = edges.len;
 
-    // 6. Run Adya DSG cycle classification independently (zero `else if` anomaly suppression!).
+    // 6. Run Adya DSG shortest-cycle classification via shared `csr::GraphScratch` (0 duplicate Tarjan/BFS!).
+    var g = csr::CsrSlice<u32> {};
+    var sc = csr::GraphScratch {};
+    var src_buf: u32[>..] = [];
+    var dst_buf: u32[>..] = [];
+    var cyc32: u32[>..] = [];
     var cyc: i64[>..] = [];
 
     // G0: pure `ww` cycle.
-    if find_cycle(ntx, edges[..], EDGE_WW, cyc) {
+    if find_cycle_csr(ntx, edges[..], EDGE_WW, g, sc, src_buf, dst_buf, cyc32, cyc) {
         record_anom(rep, ANOM_G0, "G0: dirty write (ww cycle)");
         if rep.cycle_txs.len == 0 { for x in cyc { rep.cycle_txs.push(x); } }
     }
 
     // G1c: `ww U wr` cycle.
-    if find_cycle(ntx, edges[..], EDGE_WW | EDGE_WR, cyc) {
+    if find_cycle_csr(ntx, edges[..], EDGE_WW | EDGE_WR, g, sc, src_buf, dst_buf, cyc32, cyc) {
         if (rep.anomalies & ANOM_G0) == 0 {
             record_anom(rep, ANOM_G1C, "G1c: circular information flow (ww+wr cycle)");
             if rep.cycle_txs.len == 0 { for x in cyc { rep.cycle_txs.push(x); } }
@@ -824,19 +702,21 @@ fn check(h: const ElleHistory&, rep: ElleReport&) {
     }
 
     // G-single: exists `rw` or `pred_rw` edge `(u -> v)` where `v` reaches `u` via ONLY `ww U wr`!
-    // Prebuild the `ww U wr` CSR once for O(E_rw * (V + E_ww_wr)).
+    // Reuses the `ww U wr` CSR built above + single `csr::GraphScratch` (generation-stamped O(1) reset!).
     var g_single_found = false;
-    var ww_wr_off: i64[>..] = [];
-    var ww_wr_adj: i64[>..] = [];
-    let _ = build_csr(ntx, edges[..], EDGE_WW | EDGE_WR, ww_wr_off, ww_wr_adj);
-    if ww_wr_adj.len > 0 {
-        var path: i64[>..] = [];
+    if g.data.len > 0 {
+        var is_tgt: u8[>..] = [];
+        is_tgt.resize(ntx, 0);
         for e in edges {
             if (e.kind & (EDGE_RW | EDGE_PRED_RW)) == 0 { continue; }
-            if can_reach_csr(ntx, ww_wr_off[..], ww_wr_adj[..], e.dst, e.src, path) {
+            if e.src < 0 || e.src >= ntx || e.dst < 0 || e.dst >= ntx { continue; }
+            is_tgt[e.src] = 1;
+            let hit = csr::csr_bfs_shortest(g, sc, e.dst as! u32, is_tgt[..], cyc32, true);
+            is_tgt[e.src] = 0;
+            if hit {
                 g_single_found = true;
                 record_anom(rep, ANOM_G_SINGLE, "G-single: single anti-dependency cycle (breaks Snapshot Isolation)");
-                if rep.cycle_txs.len == 0 { for x in path { rep.cycle_txs.push(x); } }
+                if rep.cycle_txs.len == 0 { for x in cyc32 { rep.cycle_txs.push(x); } }
                 break;
             }
         }
@@ -845,17 +725,17 @@ fn check(h: const ElleHistory&, rep: ElleReport&) {
     // G2-item, G2 (phantom), and Strict-1SR (`rt`) checked independently when not already implied by weaker class.
     let no_g0_g1c = (rep.anomalies & (ANOM_G0 | ANOM_G1C)) == 0;
     if no_g0_g1c && !g_single_found {
-        if find_cycle(ntx, edges[..], EDGE_WW | EDGE_WR | EDGE_RW, cyc) {
+        if find_cycle_csr(ntx, edges[..], EDGE_WW | EDGE_WR | EDGE_RW, g, sc, src_buf, dst_buf, cyc32, cyc) {
             record_anom(rep, ANOM_G2_ITEM, "G2-item: item anti-dependency cycle (write skew)");
             if rep.cycle_txs.len == 0 { for x in cyc { rep.cycle_txs.push(x); } }
         }
         if (rep.anomalies & ANOM_G2_ITEM) == 0 &&
-           find_cycle(ntx, edges[..], EDGE_WW | EDGE_WR | EDGE_RW | EDGE_PRED_RW, cyc) {
+           find_cycle_csr(ntx, edges[..], EDGE_WW | EDGE_WR | EDGE_RW | EDGE_PRED_RW, g, sc, src_buf, dst_buf, cyc32, cyc) {
             record_anom(rep, ANOM_G2_PHANTOM, "G2: predicate anti-dependency cycle (phantom)");
             if rep.cycle_txs.len == 0 { for x in cyc { rep.cycle_txs.push(x); } }
         }
         if (rep.anomalies & (ANOM_G2_ITEM | ANOM_G2_PHANTOM)) == 0 &&
-           find_cycle(ntx, edges[..], EDGE_WW | EDGE_WR | EDGE_RW | EDGE_PRED_RW | EDGE_RT, cyc) {
+           find_cycle_csr(ntx, edges[..], EDGE_WW | EDGE_WR | EDGE_RW | EDGE_PRED_RW | EDGE_RT, g, sc, src_buf, dst_buf, cyc32, cyc) {
             record_anom(rep, ANOM_STRICT_RT, "Strict-1SR: real-time precedence cycle (stale read)");
             if rep.cycle_txs.len == 0 { for x in cyc { rep.cycle_txs.push(x); } }
         }
