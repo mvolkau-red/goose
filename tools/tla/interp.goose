@@ -114,6 +114,11 @@ recursive fn member(x: i64, s: i64, env: i64) -> bool {
     if k == N_NAT { return vk(x) == V_INT && vint(x) >= 0; }
     if k == N_INTSET { return vk(x) == V_INT; }
     if k == N_STRSET { return vk(x) == V_STR; }
+    if k == N_DOTDOT {
+        let a = int_of(eval(nodes[s].a, env), ln);
+        let b = int_of(eval(nodes[s].b, env), ln);
+        return vk(x) == V_INT && vint(x) >= a && vint(x) <= b;
+    }
     if k == N_SUBSET {
         if vk(x) != V_SET { return false; }
         for i in 0..vlen(x) { if !member(velem(x, i), nodes[s].a, env) { return false; } }
@@ -160,10 +165,123 @@ recursive fn member(x: i64, s: i64, env: i64) -> bool {
     return set_has(sv, x);
 }
 
+// Shared level-guard checker for `ExistsPlan` (reused by `each_binding`, `each_binding_exists_planned`, `act_exists`, `act_exists_planned`).
+fn exists_check_guards(p: const ExistsPlan&, lvl: i64, env: i64, npad: i64) -> bool {
+    var any_g = false;
+    for ci in 0..p.m { if p.conj_lvl[ci] == lvl { any_g = true; break; } }
+    if !any_g { return true; }
+    let em = envs.len;
+    var pe = env;
+    for _ in 0..npad { pe = bind(-99, v_false, pe); }
+    var ok = true;
+    for ci in 0..p.m {
+        if p.conj_lvl[ci] == lvl && !eval_bool(p.conjs[ci], pe) { ok = false; break; }
+    }
+    envs.resize(em);
+    return ok;
+}
+
 // Enumerates the binders kid(n, i..) and does the node's job for each binding.
 // Returns true to stop early (a witness for ∃, a counterexample for ∀).
+recursive fn each_binding_exists_planned(n: i64, i: i64, env: i64, p: const ExistsPlan&) -> bool {
+    let nb = p.nb;
+    if i == nb {
+        for ci in 0..p.m {
+            if p.conj_lvl[ci] == nb {
+                if !eval_bool(p.conjs[ci], env) { return false; }
+            }
+        }
+        return true;
+    }
+    let b = kid(n, i);
+    let ln = nodes[b].line;
+    let npad = p.after_slots[i];
+    let inv = p.inv_rhs[i];
+    if inv >= 0 && nodes[b].c == 0 {
+        let dom_n = nodes[b].b;
+        var is_dd = false;
+        var lo: i64 = 0;
+        var hi: i64 = -1;
+        var sv: i64 = -1;
+        if nodes[dom_n].k == N_DOTDOT {
+            is_dd = true;
+            lo = int_of(eval(nodes[dom_n].a, env), ln);
+            hi = int_of(eval(nodes[dom_n].b, env), ln);
+            if lo > hi { return false; }
+        } else {
+            sv = eval(dom_n, env);
+            if vk(sv) != V_SET { fail(ln, "binder over a non-set"); }
+            if vlen(sv) == 0 { return false; }
+        }
+        let em = envs.len;
+        var pe = env;
+        for _ in 0..npad + 1 { pe = bind(-99, v_false, pe); }
+        let val = eval(inv, pe);
+        envs.resize(em);
+        let in_dom = if is_dd { vk(val) == V_INT && vint(val) >= lo && vint(val) <= hi } else { set_has(sv, val) };
+        if !in_dom { return false; }
+        let e = bind(nodes[b].a, val, env);
+        var stop = false;
+        if exists_check_guards(p, i, e, npad) { stop = each_binding_exists_planned(n, i + 1, e, p); }
+        envs.pop();
+        return stop;
+    }
+    let dom_n = nodes[b].b;
+    if nodes[b].c == 0 && nodes[dom_n].k == N_DOTDOT {
+        let lo = int_of(eval(nodes[dom_n].a, env), ln);
+        let hi = int_of(eval(nodes[dom_n].b, env), ln);
+        if lo > hi { return false; }
+        var iv = lo;
+        loop {
+            let e = bind(nodes[b].a, mk_int(iv), env);
+            var stop = false;
+            if exists_check_guards(p, i, e, npad) { stop = each_binding_exists_planned(n, i + 1, e, p); }
+            envs.pop();
+            if stop { return true; }
+            if iv == hi { break; }
+            iv += 1;
+        }
+        return false;
+    }
+    let s = eval(dom_n, env);
+    if vk(s) != V_SET { fail(ln, "binder over a non-set"); }
+    if nodes[b].c == 1 {
+        let arity = nodes[b].n;
+        for j in 0..vlen(s) {
+            let tup = velem(s, j);
+            if vk(tup) != V_FUN || vlen(tup) / 2 != arity { fail(ln, "tuple binder arity mismatch"); }
+            var e = bind(-9, tup, env);
+            for t in 0..arity {
+                let cv = fun_at(tup, mk_int(t + 1));
+                if cv < 0 { fail(ln, "tuple binder arity mismatch"); }
+                e = bind(kid(b, t), cv, e);
+            }
+            var stop = false;
+            if exists_check_guards(p, i, e, npad) { stop = each_binding_exists_planned(n, i + 1, e, p); }
+            envs.resize(envs.len - (1 + arity));
+            if stop { return true; }
+        }
+        return false;
+    }
+    for j in 0..vlen(s) {
+        let e = bind(nodes[b].a, velem(s, j), env);
+        var stop = false;
+        if exists_check_guards(p, i, e, npad) { stop = each_binding_exists_planned(n, i + 1, e, p); }
+        envs.pop();
+        if stop { return true; }
+    }
+    return false;
+}
+
 recursive fn each_binding(n: i64, i: i64, env: i64) -> bool {
     let k = nodes[n].k;
+    if i == 0 && k == N_EXISTS && nodes[n].n >= 1 && nodes[n].n <= 32 && nodes[n].a >= 0 && nodes[nodes[n].a].k == N_AND {
+        var ep = ExistsPlan {};
+        if plan_exists(n, vm_zero(), false, ep) {
+            if !exists_check_guards(ep, -1, env, ep.total_slots) { return false; }
+            return each_binding_exists_planned(n, 0, env, ep);
+        }
+    }
     if i == nodes[n].n {
         if k == N_EXISTS { return eval_bool(nodes[n].a, env); }
         if k == N_FORALL { return !eval_bool(nodes[n].a, env); }
@@ -1204,7 +1322,7 @@ recursive fn unchanged_holds(u: i64, env: i64) -> bool {
 }
 
 // ENABLED is the action walker's (tlc.goose); the compiler defines enabled_hook itself.
-struct Cont { n: i64, env: i64 }
+struct Cont { n: i64, env: i64, inv: i64 = -1 }
 // The variable an action assigns with `x' = e` or `x' ∈ S` (or `x = e` in
 // Init), following instance substitutions to a state variable, or -1.
 fn assign_target(n: i64) -> i64 {
@@ -1320,13 +1438,19 @@ fn kahn_order_and_fast(n: i64, flat: i64[:], ord: i64[:], out_cn: i64&) -> i64 {
     if cn <= 1 { return 0; }
     var wm: VMask[32] = [vm_zero(); 32];
     var rm: VMask[32] = [vm_zero(); 32];
+    var seen_w = vm_zero();
+    for k in 0..cn {
+        let ci = flat[k];
+        let raw_w = act_writes_mask(ci);
+        let dup_w = vm_and(raw_w, seen_w);
+        wm[k] = vm_andnot(raw_w, seen_w);
+        rm[k] = vm_or(act_reads_primed_mask(ci), dup_w);
+        seen_w = vm_or(seen_w, wm[k]);
+    }
     var need_kahn = false;
     var all_w = vm_zero();
     var i = cn - 1;
     while i >= 0 {
-        let ci = flat[i];
-        wm[i] = act_writes_mask(ci);
-        rm[i] = act_reads_primed_mask(ci);
         if vm_any(vm_and(rm[i], all_w)) { need_kahn = true; }
         all_w = vm_or(all_w, wm[i]);
         i -= 1;
@@ -1366,13 +1490,19 @@ fn kahn_order_nodes(ns: const i64[:], ord: i64[>..]&) -> bool {
     var rm: VMask[>..] = [];
     wm.resize(cn, vm_zero());
     rm.resize(cn, vm_zero());
+    var seen_w = vm_zero();
+    for k in 0..cn {
+        let ci = ns[k];
+        let raw_w = act_writes_mask(ci);
+        let dup_w = vm_and(raw_w, seen_w);
+        wm[k] = vm_andnot(raw_w, seen_w);
+        rm[k] = vm_or(act_reads_primed_mask(ci), dup_w);
+        seen_w = vm_or(seen_w, wm[k]);
+    }
     var need_kahn = false;
     var all_w = vm_zero();
     var i = cn - 1;
     while i >= 0 {
-        let ci = ns[i];
-        wm[i] = act_writes_mask(ci);
-        rm[i] = act_reads_primed_mask(ci);
         if vm_any(vm_and(rm[i], all_w)) { need_kahn = true; }
         all_w = vm_or(all_w, wm[i]);
         i -= 1;
@@ -1412,6 +1542,661 @@ fn kahn_order_and(n: i64, flat: i64[>..]&, ord: i64[>..]&) -> bool {
     flat.clear();
     flatten_and(n, flat);
     return kahn_order_nodes(flat[..], ord);
+}
+
+// ---------------------------------------------------------------- Stage 53B-TLA-PROLOG: Shared Goal-Reordering,
+// Multi-Binder `\E` Pushdown/Inversion, Scalar `N_DOTDOT` Narrowing, & SWI-Prolog JITI Analyzers.
+
+var jiti_ast_gen: i64 = 0;
+
+fn expr_safe_int_cap() -> i64 { return if tla_int32 { 10000 } else { 100000000 }; }
+
+fn vm_is_subset(sub: VMask, sup: VMask) -> bool {
+    return !vm_any(vm_andnot(sub, sup));
+}
+
+// Conservative totality, assignment, & type-safety classifier (98/2 fail-closed soundness proof):
+//   0 = unsafe (may fail/throw), 1 = safe_any, 2 = safe_bool, 3 = safe_small_int, 4 = safe_int.
+// `cur_int` tracks small-int vars in `cur[]`; `nxt_int` tracks small-int vars in `nxt[]`;
+// `assigned` tracks variables currently assigned in `nxt[]` (required for `N_VAR` in `initmode` and `N_PRIME`).
+recursive fn expr_safe_kind(n: i64, cur_int: VMask, nxt_int: VMask, assigned: VMask, int_bmask: u64, depth: i64 = 12) -> i64 {
+    if n < 0 || depth <= 0 { return 0; }
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_NUM {
+        let v = vint(nd.a);
+        let cap = expr_safe_int_cap();
+        return if v >= -cap && v <= cap { 3 } else { 4 };
+    }
+    if k == N_CONSTV {
+        let kd = vk(nd.a);
+        if kd == V_INT {
+            let v = vint(nd.a);
+            let cap = expr_safe_int_cap();
+            return if v >= -cap && v <= cap { 3 } else { 4 };
+        }
+        if kd == V_BOOL { return 2; }
+        return 1;
+    }
+    if k == N_VAR {
+        if initmode {
+            if !vm_has(assigned, nd.a) { return 0; }
+            return if vm_has(nxt_int, nd.a) { 3 } else { 1 };
+        }
+        return if vm_has(cur_int, nd.a) { 3 } else { 1 };
+    }
+    if k == N_PRIME {
+        var t = nd.a;
+        while t >= 0 && nodes[t].k == N_SUBST { t = nodes[t].a; }
+        if t >= 0 && nodes[t].k == N_VAR {
+            let v = nodes[t].a;
+            if !vm_has(assigned, v) { return 0; }
+            return if vm_has(nxt_int, v) { 3 } else { 1 };
+        }
+        return 0;
+    }
+    if k == N_BOUND {
+        if nd.b >= 0 && nd.b < 64 && ((int_bmask >> (nd.b as! u64)) & 1) != 0 { return 3; }
+        return 1;
+    }
+    if k == N_SUBST { return expr_safe_kind(nd.a, cur_int, nxt_int, assigned, 0, depth - 1); }
+    if k == N_DEF { return if defs[nd.a].is_rec { 0 } else { expr_safe_kind(defs[nd.a].body, cur_int, nxt_int, assigned, 0, depth - 1) }; }
+    if k == N_PLUS || k == N_MINUS || k == N_STAR {
+        let ak = expr_safe_kind(nd.a, cur_int, nxt_int, assigned, int_bmask, depth - 1);
+        let bk = expr_safe_kind(nd.b, cur_int, nxt_int, assigned, int_bmask, depth - 1);
+        return if ak == 3 && bk == 3 { 4 } else { 0 };
+    }
+    if k == N_EQ || k == N_NEQ {
+        let ak = expr_safe_kind(nd.a, cur_int, nxt_int, assigned, int_bmask, depth - 1);
+        let bk = expr_safe_kind(nd.b, cur_int, nxt_int, assigned, int_bmask, depth - 1);
+        return if (ak >= 3 && bk >= 3) || (ak == 2 && bk == 2) { 2 } else { 0 };
+    }
+    if k == N_LT || k == N_LE || k == N_GT || k == N_GE {
+        let ak = expr_safe_kind(nd.a, cur_int, nxt_int, assigned, int_bmask, depth - 1);
+        let bk = expr_safe_kind(nd.b, cur_int, nxt_int, assigned, int_bmask, depth - 1);
+        return if ak >= 3 && bk >= 3 { 2 } else { 0 };
+    }
+    if k == N_NOT { return if expr_safe_kind(nd.a, cur_int, nxt_int, assigned, int_bmask, depth - 1) == 2 { 2 } else { 0 }; }
+    if k == N_AND || k == N_OR {
+        for i in 0..nd.n { if expr_safe_kind(kid(n, i), cur_int, nxt_int, assigned, int_bmask, depth - 1) != 2 { return 0; } }
+        return 2;
+    }
+    if k == N_IN || k == N_NOTIN {
+        if expr_safe_kind(nd.a, cur_int, nxt_int, assigned, int_bmask, depth - 1) < 1 { return 0; }
+        return if set_is_known_valid(nd.b, cur_int, nxt_int, assigned, int_bmask, 8) { 2 } else { 0 };
+    }
+    return 0;
+}
+
+// True iff set expression `s` is proved to evaluate to a valid V_SET without throwing (pure AST/cache, never calls eval!).
+recursive fn set_is_known_valid(s: i64, cur_int: VMask, nxt_int: VMask, assigned: VMask, int_bmask: u64, depth: i64 = 8) -> bool {
+    if s < 0 || depth <= 0 { return false; }
+    let nd .= nodes[s];
+    if nd.k == N_DOTDOT {
+        return expr_safe_kind(nd.a, cur_int, nxt_int, assigned, int_bmask, 8) >= 3
+            && expr_safe_kind(nd.b, cur_int, nxt_int, assigned, int_bmask, 8) >= 3;
+    }
+    if nd.k == N_CONSTV { return vk(nd.a) == V_SET; }
+    if nd.isk == 1 && nd.cache >= 0 { return vk(nd.cache) == V_SET; }
+    if nd.k == N_SETENUM {
+        for i in 0..nd.n { if expr_safe_kind(kid(s, i), cur_int, nxt_int, assigned, int_bmask, 8) < 1 { return false; } }
+        return true;
+    }
+    if nd.k == N_SUBST { return set_is_known_valid(nd.a, cur_int, nxt_int, assigned, 0, depth - 1); }
+    if nd.k == N_DEF { return !defs[nd.a].is_rec && set_is_known_valid(defs[nd.a].body, cur_int, nxt_int, assigned, 0, depth - 1); }
+    return false;
+}
+
+fn dotdot_is_small_int(s: i64, cur_int: VMask, nxt_int: VMask, assigned: VMask, int_bmask: u64) -> bool {
+    if s < 0 || nodes[s].k != N_DOTDOT { return false; }
+    return expr_safe_kind(nodes[s].a, cur_int, nxt_int, assigned, int_bmask, 8) == 3
+        && expr_safe_kind(nodes[s].b, cur_int, nxt_int, assigned, int_bmask, 8) == 3;
+}
+
+// True iff conjunct `cn` inside an action/Init `N_AND` cannot throw a runtime error (including type errors on non-bools!).
+fn conj_is_error_free(cn: i64, cur_int: VMask, nxt_int: VMask, assigned: VMask, int_bmask: u64 = 0) -> bool {
+    let nd .= nodes[cn];
+    if nd.k == N_IN {
+        let v = assign_target(nd.a);
+        if v >= 0 && !vm_has(assigned, v) { return set_is_known_valid(nd.b, cur_int, nxt_int, assigned, int_bmask, 8); }
+    }
+    if nd.k == N_EQ {
+        let v = assign_target(nd.a);
+        if v >= 0 && !vm_has(assigned, v) { return expr_safe_kind(nd.b, cur_int, nxt_int, assigned, int_bmask, 12) >= 1; }
+    }
+    return expr_safe_kind(cn, cur_int, nxt_int, assigned, int_bmask, 12) == 2;
+}
+
+fn conj_update_int_mask(cn: i64, cur_int: VMask, nxt_int: VMask, assigned: VMask) -> VMask {
+    var out = nxt_int;
+    if nodes[cn].k == N_IN {
+        let v = assign_target(nodes[cn].a);
+        if v >= 0 && !vm_has(assigned, v) && dotdot_is_small_int(nodes[cn].b, cur_int, nxt_int, assigned, 0) {
+            vm_set(out, v);
+        }
+    }
+    return out;
+}
+
+// Fixed-size stack plan for `N_AND` (`<= 32` conjuncts, 0 heap allocs!).
+struct AndPlan {
+    m: i64 = 0,
+    nodes: i64[32] = [0; 32],
+    inv: i64[32] = [-1; 32],
+}
+
+// Core `N_AND` planner over flat slice `seq[0..cn]` (in-place rewrite into `out_nodes`/`out_inv`).
+// Returns true iff equality-to-membership inversion or early pure-guard pushdown fired.
+fn plan_and_slice(seq: const i64[:], did_kahn: bool, pre_assigned: VMask, pre_nxt_int: VMask,
+                  out_nodes: i64[:], out_inv: i64[:], out_m: i64&) -> bool {
+    let cn = seq.len;
+    var inv_rhs: i64[>..] = [];
+    var skip: bool[>..] = [];
+    inv_rhs.resize(cn, -1);
+    skip.resize(cn, false);
+    var did_opt = did_kahn;
+    var assigned = pre_assigned;
+    var nxt_int = pre_nxt_int;
+    for i in 0..cn {
+        if skip[i] { continue; }
+        let ci = seq[i];
+        if nodes[ci].k == N_IN {
+            let v = assign_target(nodes[ci].a);
+            if v >= 0 && !infinite_set(nodes[ci].b) && !vm_has(assigned, v) {
+                var found_j: i64 = -1;
+                var found_rhs: i64 = -1;
+                for j in i + 1..cn {
+                    if skip[j] { continue; }
+                    let cj = seq[j];
+                    if nodes[cj].k != N_EQ { continue; }
+                    var rhs: i64 = -1;
+                    var reversed = false;
+                    if assign_target(nodes[cj].a) == v { rhs = nodes[cj].b; }
+                    else if assign_target(nodes[cj].b) == v { rhs = nodes[cj].a; reversed = true; }
+                    if rhs < 0 { continue; }
+                    let r_reads = if initmode { read_mask(rhs) } else { prime_mask(rhs) };
+                    if vm_has(r_reads, v) || !vm_is_subset(r_reads, assigned) { continue; }
+                    if expr_safe_kind(rhs, vm_zero(), nxt_int, assigned, 0, 12) < 1 { continue; }
+                    // Soundness: incrementally track `gap_asgn`/`gap_nint` so no skipped conjunct can write v or fail.
+                    var gap_asgn = assigned;
+                    var gap_nint = conj_update_int_mask(ci, vm_zero(), nxt_int, assigned);
+                    vm_set(gap_asgn, v);
+                    if reversed && expr_safe_kind(cj, vm_zero(), gap_nint, gap_asgn, 0, 12) != 2 { continue; }
+                    var gap_ok = true;
+                    for k in i + 1..j {
+                        if skip[k] { continue; }
+                        let ck = seq[k];
+                        if vm_has(act_writes_mask(ck), v) || !conj_is_error_free(ck, vm_zero(), gap_nint, gap_asgn, 0) {
+                            gap_ok = false;
+                            break;
+                        }
+                        gap_nint = conj_update_int_mask(ck, vm_zero(), gap_nint, gap_asgn);
+                        gap_asgn = vm_or(gap_asgn, act_writes_mask(ck));
+                    }
+                    if gap_ok { found_j = j; found_rhs = rhs; break; }
+                }
+                if found_j >= 0 {
+                    inv_rhs[i] = found_rhs;
+                    skip[found_j] = true;
+                    did_opt = true;
+                }
+            }
+        }
+        nxt_int = conj_update_int_mask(ci, vm_zero(), nxt_int, assigned);
+        assigned = vm_or(assigned, act_writes_mask(ci));
+    }
+    var m: i64 = 0;
+    for i in 0..cn {
+        if !skip[i] {
+            out_nodes[m] = seq[i];
+            out_inv[m] = inv_rhs[i];
+            m += 1;
+        }
+    }
+    // Precompute incremental `pre_asgn`/`pre_nint` before each compacted slot for sound pure-guard pushdown.
+    var pre_asgn: VMask[>..] = [];
+    var pre_nint: VMask[>..] = [];
+    pre_asgn.resize(m + 1, vm_zero());
+    pre_nint.resize(m + 1, vm_zero());
+    pre_asgn[0] = pre_assigned;
+    pre_nint[0] = pre_nxt_int;
+    for i in 0..m {
+        pre_nint[i + 1] = conj_update_int_mask(out_nodes[i], vm_zero(), pre_nint[i], pre_asgn[i]);
+        pre_asgn[i + 1] = vm_or(pre_asgn[i], act_writes_mask(out_nodes[i]));
+    }
+    var j: i64 = 1;
+    while j < m {
+        let cj = out_nodes[j];
+        if out_inv[j] < 0 && !vm_any(act_writes_mask(cj))
+            && expr_safe_kind(cj, vm_zero(), pre_nint[j], pre_asgn[j], 0, 12) == 2 {
+            let rm = act_reads_primed_mask(cj);
+            var target: i64 = j;
+            var k = j - 1;
+            while k >= 0 {
+                let ck = out_nodes[k];
+                if vm_any(vm_and(rm, act_writes_mask(ck))) { break; }
+                if !conj_is_error_free(ck, vm_zero(), pre_nint[k], pre_asgn[k], 0) { break; }
+                if expr_safe_kind(cj, vm_zero(), pre_nint[k], pre_asgn[k], 0, 12) != 2 { break; }
+                target = k;
+                k -= 1;
+            }
+            if target < j {
+                var p = j;
+                while p > target {
+                    out_nodes[p] = out_nodes[p - 1];
+                    out_inv[p] = out_inv[p - 1];
+                    p -= 1;
+                }
+                out_nodes[target] = cj;
+                out_inv[target] = -1;
+                for r in target..j + 1 {
+                    pre_nint[r + 1] = conj_update_int_mask(out_nodes[r], vm_zero(), pre_nint[r], pre_asgn[r]);
+                    pre_asgn[r + 1] = vm_or(pre_asgn[r], act_writes_mask(out_nodes[r]));
+                }
+                did_opt = true;
+            }
+        }
+        j += 1;
+    }
+    out_m = m;
+    return did_opt;
+}
+
+// Fast stack-only `N_AND` planner (`<= 32` conjuncts, reuses `kahn_order_and_fast`):
+// returns `0` = unchanged, `1` = planned in `out`, `-1` = `> 32` conjuncts (use dynamic `plan_and_conjs`).
+fn plan_and_conjs_fast(n: i64, pre_assigned: VMask, pre_nxt_int: VMask, out: AndPlan&) -> i64 {
+    var flat_s: i64[32] = [0; 32];
+    var ord_s: i64[32] = [0; 32];
+    var cn: i64 = 0;
+    let kr = kahn_order_and_fast(n, flat_s[..], ord_s[..], cn);
+    if kr < 0 { return -1; }
+    if cn <= 1 { return 0; }
+    var seq_s: i64[32] = [0; 32];
+    if kr == 1 {
+        for i in 0..cn { seq_s[i] = flat_s[ord_s[i]]; }
+    } else {
+        for i in 0..cn { seq_s[i] = flat_s[i]; }
+    }
+    // Quick zero-alloc skip if no `N_IN` and no pure guard to hoist and `!did_kahn`.
+    if kr == 0 {
+        var interesting = false;
+        for i in 0..cn {
+            let ck = nodes[seq_s[i]].k;
+            if ck == N_IN || (i > 0 && !vm_any(act_writes_mask(seq_s[i]))) { interesting = true; break; }
+        }
+        if !interesting { return 0; }
+    }
+    var m: i64 = 0;
+    if !plan_and_slice(seq_s[0..cn], kr == 1, pre_assigned, pre_nxt_int, out.nodes[..], out.inv[..], m) { return 0; }
+    out.m = m;
+    return 1;
+}
+
+// Dynamic fallback `N_AND` planner for `> 32` conjuncts.
+fn plan_and_conjs(n: i64, pre_assigned: VMask, pre_nxt_int: VMask, out_nodes: i64[>..]&, out_inv: i64[>..]&) -> bool {
+    var flat: i64[>..] = [];
+    var ord: i64[>..] = [];
+    let did_kahn = kahn_order_and(n, flat, ord);
+    let cn = flat.len;
+    if cn <= 1 { return false; }
+    var seq: i64[>..] = [];
+    if did_kahn {
+        for i in 0..cn { seq.push(flat[ord[i]]); }
+    } else {
+        for i in 0..cn { seq.push(flat[i]); }
+    }
+    out_nodes.resize(cn, 0);
+    out_inv.resize(cn, -1);
+    var m: i64 = 0;
+    if !plan_and_slice(seq[..], did_kahn, pre_assigned, pre_nxt_int, out_nodes[..], out_inv[..], m) {
+        out_nodes.clear();
+        out_inv.clear();
+        return false;
+    }
+    out_nodes.resize(m);
+    out_inv.resize(m);
+    return true;
+}
+
+// Bitmask of slots `0..total_slots-1` of an enclosing `\E` referenced by node `n`.
+// Returns `0xFFFFFFFFFFFFFFFF` on overflow or depth cutoff (conservative fail-closed).
+recursive fn expr_binder_mask(n: i64, total_slots: i64, inner_depth: i64 = 0, depth: i64 = 24) -> u64 {
+    if n < 0 { return 0; }
+    if depth <= 0 { return 0xFFFFFFFFFFFFFFFF; }
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_BOUND || k == N_AT {
+        if nd.b < inner_depth { return 0; }
+        let rel = nd.b - inner_depth;
+        if rel >= total_slots { return 0; }
+        if rel >= 63 { return 0xFFFFFFFFFFFFFFFF; }
+        return (1 as u64) << (rel as! u64);
+    }
+    if k == N_DEF || k == N_SUBST { return 0; }
+    if k == N_APPLY {
+        var m: u64 = 0;
+        for i in 0..nd.n { m |= expr_binder_mask(kid(n, i), total_slots, inner_depth, depth - 1); }
+        return m;
+    }
+    if k == N_EXISTS || k == N_FORALL || k == N_SETMAP || k == N_FUNC {
+        var m: u64 = 0;
+        var sh: i64 = 0;
+        for i in 0..nd.n {
+            let b = kid(n, i);
+            m |= expr_binder_mask(nodes[b].b, total_slots, inner_depth + sh, depth - 1);
+            sh += if nodes[b].c == 1 { 1 + nodes[b].n } else { 1 };
+        }
+        m |= expr_binder_mask(nd.a, total_slots, inner_depth + sh, depth - 1);
+        return m;
+    }
+    if k == N_SETFILTER || k == N_CHOOSE {
+        let b = nd.a;
+        var m: u64 = if nodes[b].c != 2 { expr_binder_mask(nodes[b].b, total_slots, inner_depth, depth - 1) } else { 0 };
+        let sh = if nodes[b].c == 1 { 1 + nodes[b].n } else { 1 };
+        m |= expr_binder_mask(nd.b, total_slots, inner_depth + sh, depth - 1);
+        return m;
+    }
+    if k == N_EXCEPT {
+        var m = expr_binder_mask(nd.a, total_slots, inner_depth, depth - 1);
+        for i in 0..nd.n {
+            let ex = kid(n, i);
+            for j in 0..nodes[ex].n { m |= expr_binder_mask(kid(ex, j), total_slots, inner_depth, depth - 1); }
+            m |= expr_binder_mask(nodes[ex].b, total_slots, inner_depth + 1, depth - 1);
+        }
+        return m;
+    }
+    if k == N_LAMBDA { return expr_binder_mask(nd.a, total_slots, inner_depth + nd.n, depth - 1); }
+    var m: u64 = 0;
+    if !node_raw_kids(n) {
+        for i in 0..nd.n { m |= expr_binder_mask(kid(n, i), total_slots, inner_depth, depth - 1); }
+    }
+    if a_ref(n) { m |= expr_binder_mask(nd.a, total_slots, inner_depth, depth - 1); }
+    if b_ref(k) && nd.b >= 0 { m |= expr_binder_mask(nd.b, total_slots, inner_depth, depth - 1); }
+    if k == N_IF { m |= expr_binder_mask(nd.c, total_slots, inner_depth, depth - 1); }
+    return m;
+}
+
+// Multi-binder `\E` plan (zero-alloc fixed-size stack struct): early guard pushdown + scalar binder equality inversion.
+// `conj_lvl[c]`: `-2` = consumed by binder inversion, `-1..nb-1` = pushed guard checked after binder `lvl`, `nb` = leaf.
+struct ExistsPlan {
+    nb: i64 = 0,
+    m: i64 = 0,
+    total_slots: i64 = 0,
+    after_slots: i64[32] = [0; 32],
+    inv_rhs: i64[32] = [-1; 32],
+    conjs: i64[32] = [0; 32],
+    conj_lvl: i64[32] = [0; 32],
+}
+
+fn plan_exists(n: i64, pre_assigned: VMask, action_mode: bool, out: ExistsPlan&) -> bool {
+    let nb = nodes[n].n;
+    if nb < 1 || nb > 32 || nodes[n].a < 0 || nodes[nodes[n].a].k != N_AND { return false; }
+    var w: i64[32] = [0; 32];
+    var total: i64 = 0;
+    for i in 0..nb {
+        let b = kid(n, i);
+        let wi = if nodes[b].c == 1 { 1 + nodes[b].n } else { 1 };
+        w[i] = wi;
+        total += wi;
+    }
+    if total > 62 { return false; }
+    var cn: i64 = 0;
+    flatten_and_fast(nodes[n].a, out.conjs[..], cn);
+    if cn < 1 || cn > 32 { return false; }
+    out.nb = nb;
+    out.m = cn;
+    out.total_slots = total;
+    var rem = total;
+    for i in 0..nb {
+        rem -= w[i];
+        out.after_slots[i] = rem;
+        out.inv_rhs[i] = -1;
+    }
+    for c in 0..cn { out.conj_lvl[c] = nb; }
+
+    // Track scalar `N_DOTDOT` binders proved to be small ints + whether each domain is a proved valid set.
+    var int_bmask: u64 = 0;
+    var dom_valid: bool[32] = [false; 32];
+    for i in 0..nb {
+        let b = kid(n, i);
+        let s = nodes[b].b;
+        let sh = (out.after_slots[i] + w[i]) as! u64;
+        let dom_int_bm = int_bmask >> sh;
+        dom_valid[i] = set_is_known_valid(s, vm_zero(), vm_zero(), pre_assigned, dom_int_bm, 8);
+        if nodes[b].c == 0 && dotdot_is_small_int(s, vm_zero(), vm_zero(), pre_assigned, dom_int_bm) {
+            int_bmask |= (1 as u64) << (out.after_slots[i] as! u64);
+        }
+    }
+    var inner_valid_from: bool[33] = [true; 33];
+    var ri = nb - 1;
+    while ri >= 0 {
+        inner_valid_from[ri] = dom_valid[ri] && inner_valid_from[ri + 1];
+        ri -= 1;
+    }
+
+    var did_opt = false;
+    // Pass 1: Early pure-guard pushdown (`lvl < nb - 1`) for `safe_bool` conjuncts.
+    for c in 0..cn {
+        let cnode = out.conjs[c];
+        if action_mode {
+            if vm_any(act_writes_mask(cnode)) { continue; }
+            if initmode {
+                if !vm_is_subset(read_mask(cnode), pre_assigned) { continue; }
+            } else {
+                if vm_any(prime_mask(cnode)) { continue; }
+            }
+        }
+        if expr_safe_kind(cnode, vm_zero(), vm_zero(), pre_assigned, int_bmask, 12) != 2 { continue; }
+        let bm = expr_binder_mask(cnode, total);
+        if bm == 0xFFFFFFFFFFFFFFFF { continue; }
+        var lvl: i64 = nb - 1;
+        if bm == 0 {
+            lvl = -1;
+        } else {
+            for i in 0..nb {
+                let inner_mask: u64 = if out.after_slots[i] == 0 { 0 } else { ((1 as u64) << (out.after_slots[i] as! u64)) - 1 };
+                if (bm & inner_mask) == 0 { lvl = i; break; }
+            }
+        }
+        if lvl >= nb - 1 { continue; }
+        if !inner_valid_from[lvl + 1] { continue; }
+        var earlier_ok = true;
+        for c2 in 0..c {
+            if out.conj_lvl[c2] > lvl {
+                let ok2 = if action_mode { conj_is_error_free(out.conjs[c2], vm_zero(), vm_zero(), pre_assigned, int_bmask) }
+                          else { expr_safe_kind(out.conjs[c2], vm_zero(), vm_zero(), pre_assigned, int_bmask, 12) == 2 };
+                if !ok2 { earlier_ok = false; break; }
+            }
+        }
+        if earlier_ok {
+            out.conj_lvl[c] = lvl;
+            did_opt = true;
+        }
+    }
+
+    // Pass 2: Scalar binder equality inversion (`b_i = e` or `e = b_i` where `e` uses only binders `< i`).
+    for i in 0..nb {
+        let b = kid(n, i);
+        if nodes[b].c != 0 { continue; }
+        if !inner_valid_from[i + 1] { continue; }
+        let slot_i = out.after_slots[i];
+        let forbid_mask: u64 = ((1 as u64) << ((slot_i + 1) as! u64)) - 1;
+        for c in 0..cn {
+            if out.conj_lvl[c] != nb && out.conj_lvl[c] != i { continue; }
+            let cnode = out.conjs[c];
+            if nodes[cnode].k != N_EQ { continue; }
+            var rhs: i64 = -1;
+            if nodes[nodes[cnode].a].k == N_BOUND && nodes[nodes[cnode].a].b == slot_i { rhs = nodes[cnode].b; }
+            else if nodes[nodes[cnode].b].k == N_BOUND && nodes[nodes[cnode].b].b == slot_i { rhs = nodes[cnode].a; }
+            if rhs < 0 { continue; }
+            let rbm = expr_binder_mask(rhs, total);
+            if rbm == 0xFFFFFFFFFFFFFFFF || (rbm & forbid_mask) != 0 { continue; }
+            if action_mode {
+                if initmode {
+                    if !vm_is_subset(read_mask(rhs), pre_assigned) { continue; }
+                } else {
+                    if vm_any(prime_mask(rhs)) { continue; }
+                }
+            }
+            if expr_safe_kind(cnode, vm_zero(), vm_zero(), pre_assigned, int_bmask, 12) != 2 { continue; }
+            var earlier_ok = true;
+            for c2 in 0..c {
+                if out.conj_lvl[c2] >= i {
+                    let ok2 = if action_mode { conj_is_error_free(out.conjs[c2], vm_zero(), vm_zero(), pre_assigned, int_bmask) }
+                              else { expr_safe_kind(out.conjs[c2], vm_zero(), vm_zero(), pre_assigned, int_bmask, 12) == 2 };
+                    if !ok2 { earlier_ok = false; break; }
+                }
+            }
+            if earlier_ok {
+                out.inv_rhs[i] = rhs;
+                out.conj_lvl[c] = -2;
+                did_opt = true;
+                break;
+            }
+        }
+    }
+    return did_opt;
+}
+
+// Extract a safe scalar bound on variable `v` from comparison node `cn`.
+// Returns `op` in `{1:<, 2:<=, 3:>, 4:>=, 5:=}` and `rhs` (other side), or `0, -1`.
+fn extract_var_bound(cn: i64, v: i64, assigned: VMask, cur_int: VMask, nxt_int: VMask) -> i64, i64 {
+    let nd .= nodes[cn];
+    let k = nd.k;
+    if k != N_LT && k != N_LE && k != N_GT && k != N_GE && k != N_EQ { return 0, -1; }
+    var op: i64 = 0;
+    var rhs: i64 = -1;
+    if assign_target(nd.a) == v {
+        rhs = nd.b;
+        op = if k == N_LT { 1 } else if k == N_LE { 2 } else if k == N_GT { 3 } else if k == N_GE { 4 } else { 5 };
+    } else if assign_target(nd.b) == v {
+        rhs = nd.a;
+        op = if k == N_LT { 3 } else if k == N_LE { 4 } else if k == N_GT { 1 } else if k == N_GE { 2 } else { 5 };
+    } else {
+        return 0, -1;
+    }
+    let rm = if initmode { read_mask(rhs) } else { prime_mask(rhs) };
+    if vm_has(rm, v) || !vm_is_subset(rm, assigned) { return 0, -1; }
+    if expr_safe_kind(rhs, cur_int, nxt_int, assigned, 0, 12) < 3 { return 0, -1; }
+    return op, rhs;
+}
+
+fn is_const_node(n: i64) -> bool {
+    if n < 0 { return false; }
+    let k = nodes[n].k;
+    return k == N_NUM || k == N_CONSTV || nodes[n].isk == 1;
+}
+
+// SWI-Prolog JITI `Next` multi-action switch analyzer (`>= 4` indexed actions sharing `N_VAR(disc_v) = Const`).
+// Returns `(disc_v, key_kind)` where `disc_v >= 0` (or `-1`) and `key_kind` is the homogeneous non-V_MVAL `vk()` (or `-1` if all V_MVAL).
+fn analyze_jiti_next(val_keys: i64[>..]&, val_off: i64[>..]&, val_acts: i64[>..]&, defaults: i64[>..]&) -> i64, i64 {
+    val_keys.clear();
+    val_off.clear();
+    val_acts.clear();
+    defaults.clear();
+    let na = act_nodes.len;
+    if na < 4 || nv <= 0 { return -1, -1; }
+
+    var act_v: i64[>..] = [];
+    var act_cv: i64[>..] = [];
+    var act_off: i64[>..] = [];
+    var var_hits: i64[>..] = [];
+    var_hits.resize(nv, 0);
+    act_off.push(0);
+    var conjs: i64[>..] = [];
+    for a in 0..na {
+        var cur_n = act_nodes[a];
+        var d: i64 = 0;
+        while d < 8 && cur_n >= 0 {
+            if nodes[cur_n].k == N_DEF && !defs[nodes[cur_n].a].is_rec { cur_n = defs[nodes[cur_n].a].body; d += 1; }
+            else if nodes[cur_n].k == N_SUBST { cur_n = nodes[cur_n].a; d += 1; }
+            else { break; }
+        }
+        conjs.clear();
+        if cur_n >= 0 { flatten_and(cur_n, conjs); }
+        let start = act_v.len;
+        for ci in 0..conjs.len {
+            let cn = conjs[ci];
+            if nodes[cn].k == N_EQ {
+                var vn: i64 = -1;
+                var kn: i64 = -1;
+                var ta = nodes[cn].a;
+                while ta >= 0 && nodes[ta].k == N_SUBST { ta = nodes[ta].a; }
+                var tb = nodes[cn].b;
+                while tb >= 0 && nodes[tb].k == N_SUBST { tb = nodes[tb].a; }
+                if ta >= 0 && nodes[ta].k == N_VAR && is_const_node(tb) { vn = nodes[ta].a; kn = tb; }
+                else if tb >= 0 && nodes[tb].k == N_VAR && is_const_node(ta) { vn = nodes[tb].a; kn = ta; }
+                if vn >= 0 && vn < nv && !infinite_set(kn) && expr_safe_kind(kn, vm_zero(), vm_zero(), vm_zero(), 0, 8) >= 1 {
+                    var seen = false;
+                    for si in start..act_v.len { if act_v[si] == vn { seen = true; break; } }
+                    if !seen {
+                        let cv = eval(kn, -1);
+                        act_v.push(vn);
+                        act_cv.push(cv);
+                        var_hits[vn] += 1;
+                    }
+                }
+            }
+            if expr_safe_kind(cn, vm_zero(), vm_zero(), vm_zero(), 0, 8) != 2 { break; }
+        }
+        act_off.push(act_v.len);
+    }
+
+    var best_v: i64 = -1;
+    var best_kind: i64 = -1;
+    var best_hits: i64 = 3;
+    for v in 0..nv {
+        if var_hits[v] > best_hits {
+            var uniq: i64[>..] = [];
+            var k0: i64 = -1;
+            var mixed = false;
+            for a in 0..na {
+                for si in act_off[a]..act_off[a + 1] {
+                    if act_v[si] == v {
+                        let cv = act_cv[si];
+                        let kd = vk(cv);
+                        if kd != V_MVAL {
+                            if k0 < 0 { k0 = kd; }
+                            else if k0 != kd { mixed = true; break; }
+                        }
+                        var dup = false;
+                        for uv in uniq { if uv == cv { dup = true; break; } }
+                        if !dup { uniq.push(cv); }
+                        break;
+                    }
+                }
+                if mixed { break; }
+            }
+            if !mixed && uniq.len >= 2 { best_hits = var_hits[v]; best_v = v; best_kind = k0; }
+        }
+    }
+    if best_v < 0 { return -1, -1; }
+
+    var a_val: i64[>..] = [];
+    a_val.resize(na, -1);
+    for a in 0..na {
+        var found: i64 = -1;
+        for si in act_off[a]..act_off[a + 1] {
+            if act_v[si] == best_v { found = act_cv[si]; break; }
+        }
+        a_val[a] = found;
+        if found < 0 {
+            defaults.push(a);
+        } else {
+            var dup = false;
+            for kv in val_keys { if kv == found { dup = true; break; } }
+            if !dup { val_keys.push(found); }
+        }
+    }
+    val_off.push(0);
+    for ki in 0..val_keys.len {
+        let kv = val_keys[ki];
+        for a in 0..na {
+            if a_val[a] == kv { val_acts.push(a); }
+        }
+        val_off.push(val_acts.len);
+    }
+    return best_v, best_kind;
 }
 
 

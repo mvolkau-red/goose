@@ -595,9 +595,12 @@ fn run_fast_audit_json() {
     }
     track_post_fault = has_fault_actions;
     let saved_fmt = output_format;
+    let saved_some_cnt = sometimes_count;
     output_format = 1;
     suppress_pass_verdict = true;
+    sometimes_count = 0; // compute `sometimes_hit` post-BFS so unreached `@sometimes` emits audit JSON + failure_slices
     search(0);
+    sometimes_count = saved_some_cnt;
     track_post_fault = false;
     suppress_pass_verdict = false;
     output_format = saved_fmt;
@@ -613,6 +616,25 @@ fn run_fast_audit_json() {
     var var_distinct: i64[>..] = [];
     var var_loo_states: i64[>..] = [];
     var u_row: u32[>..] = [];
+    sometimes_hit = 0;
+    if sometimes_defs.len > 0 && n > 0 {
+        let all_sm: u64 = if sometimes_defs.len >= 64 { 0xFFFFFFFFFFFFFFFF }
+                          else { ((1 as u64) << (sometimes_defs.len as! u64)) - 1 };
+        for s in 0..n {
+            if (sometimes_hit & all_sm) == all_sm { break; }
+            u_row.clear();
+            unpack_into(s, 1, u_row);
+            for v in 0..nv { cur[v] = u_row[v]; }
+            cur_ver += 1;
+            for si in 0..sometimes_defs.len {
+                if si < 64 && ((sometimes_hit >> (si as! u64)) & 1) == 0 {
+                    if eval_bool(defs[sometimes_defs[si]].body, -1) {
+                        sometimes_hit |= ((1 as u64) << (si as! u64));
+                    }
+                }
+            }
+        }
+    }
     for v in 0..nuv {
         var seen_vals: i64[>..] = [];
         var loo_hashes: u64[>..] = [];
@@ -730,7 +752,28 @@ fn run_fast_audit_json() {
         }
     }
 
-    // 6. Sole-blocker guard analysis for dead actions (`act_firings == 0`).
+    recursive fn expr_has_partial_op(n: i64, depth: i64 = 16) -> bool {
+        if n < 0 { return false; }
+        if depth <= 0 { return true; }
+        let nd .= nodes[n];
+        let k = nd.k;
+        if k == N_DIV || k == N_MOD || k == N_POW || k == N_INDEX || k == N_DOTF || k == N_CHOOSE || k == N_APPLY { return true; }
+        if k == N_BUILTIN {
+            let b = nd.a;
+            if b == B_HEAD || b == B_TAIL || b == B_SUBSEQ || b == B_FRONT || b == B_LAST || b == B_MIN || b == B_MAX
+                || b == B_RANDOMELEM || b == B_ASSERT || b == B_REMOVEAT || b == B_INSERTAT { return true; }
+        }
+        if k == N_DEF { return defs[nd.a].is_rec || expr_has_partial_op(defs[nd.a].body, depth - 1); }
+        if !node_raw_kids(n) {
+            for i in 0..nd.n { if expr_has_partial_op(kid(n, i), depth - 1) { return true; } }
+        }
+        if a_ref(n) && expr_has_partial_op(nd.a, depth - 1) { return true; }
+        if b_ref(k) && nd.b >= 0 && expr_has_partial_op(nd.b, depth - 1) { return true; }
+        if k == N_IF && expr_has_partial_op(nd.c, depth - 1) { return true; }
+        return false;
+    }
+
+    // 6. Sole-blocker guard analysis for dead actions (`act_firings == 0`) — preserved 100% backward-compatible!
     var sb_act: i64[>..] = [];
     var sb_line: i64[>..] = [];
     for a in 0..na {
@@ -746,14 +789,19 @@ fn run_fast_audit_json() {
         }
         if guard_nodes.len == 0 { continue; }
         var ever_true: bool[>..] = [];
+        var g_part: bool[>..] = [];
         ever_true.resize(guard_nodes.len, false);
+        for gi in 0..guard_nodes.len { g_part.push(expr_has_partial_op(guard_nodes[gi])); }
         for s in 0..cap_n {
             u_row.clear();
             unpack_into(s, 1, u_row);
             for v in 0..nv { cur[v] = u_row[v]; }
             cur_ver += 1;
+            var prefix_ok = true;
             for gi in 0..guard_nodes.len {
-                if !ever_true[gi] && eval_bool(guard_nodes[gi], -1) { ever_true[gi] = true; }
+                if g_part[gi] && !prefix_ok { continue; }
+                let gt = eval_bool(guard_nodes[gi], -1);
+                if gt { ever_true[gi] = true; } else { prefix_ok = false; }
             }
         }
         var false_cnt: i64 = 0;
@@ -764,6 +812,160 @@ fn run_fast_audit_json() {
         if false_cnt == 1 && sole_idx >= 0 {
             sb_act.push(a);
             sb_line.push(nodes[guard_nodes[sole_idx]].line & 1048575);
+        }
+    }
+
+    // 6b. Stage 53B-TLA-PROLOG: In-process Neumerkel 1-minimal failure-slicing (0 subprocesses!)
+    // Handles jointly-UNSAT guards, empty `\E` domains, primed contradictions, and unreached `@sometimes`.
+    var fs_kind: i64[>..] = [];       // 0 = dead_action, 1 = unreached_sometimes
+    var fs_target_id: i64[>..] = [];
+    var fs_total: i64[>..] = [];
+    var fs_off: i64[>..] = [];
+    var fs_idx: i64[>..] = [];
+    var fs_line: i64[>..] = [];
+    let fs_state_cap = if cap_n > 4096 { 4096 } else { cap_n };
+    fs_off.push(0);
+
+    fn record_slice(kind: i64, tid: i64, conjs: const i64[:], active: const bool[:],
+                    fs_kind: i64[>..]&, fs_target_id: i64[>..]&, fs_total: i64[>..]&,
+                    fs_off: i64[>..]&, fs_idx: i64[>..]&, fs_line: i64[>..]&) {
+        fs_kind.push(kind);
+        fs_target_id.push(tid);
+        fs_total.push(conjs.len);
+        for i in 0..conjs.len {
+            if active[i] {
+                fs_idx.push(i);
+                fs_line.push(nodes[conjs[i]].line & 1048575);
+            }
+        }
+        fs_off.push(fs_idx.len);
+    }
+
+    fn action_subset_enabled_any(conjs: const i64[:], active: const bool[:], state_cap: i64, u_row: u32[>..]&) -> bool {
+        var pmask = vm_zero();
+        var ready: bool[>..] = [];
+        ready.resize(conjs.len, false);
+        var prog_fp = true;
+        while prog_fp {
+            prog_fp = false;
+            for i in 0..conjs.len {
+                if !active[i] || ready[i] { continue; }
+                let cn = conjs[i];
+                let wm = act_writes_mask(cn);
+                if vm_any(wm) {
+                    var rpm = act_reads_primed_mask(cn);
+                    if nodes[cn].k == N_EXISTS || nodes[cn].k == N_OR || nodes[cn].k == N_IF {
+                        rpm = vm_andnot(rpm, wm);
+                    }
+                    if vm_is_subset(rpm, pmask) {
+                        pmask = vm_or(pmask, wm);
+                        ready[i] = true;
+                        prog_fp = true;
+                    }
+                }
+            }
+        }
+        let saved_nodes = nodes.len;
+        let saved_kids = kids.len;
+        let mark = pstk.len;
+        for i in 0..conjs.len {
+            if !active[i] { continue; }
+            let cn = conjs[i];
+            if ready[i] {
+                pstk.push(cn);
+            } else if !vm_any(act_writes_mask(cn)) && vm_is_subset(prime_mask(cn), pmask) {
+                pstk.push(cn);
+            }
+        }
+        if pstk.len == mark { return state_cap > 0; }
+        let nd = if pstk.len - mark == 1 { pstk.pop() } else { node_kids(N_AND, 0, mark, 0) };
+        var any_sat = false;
+        let saved_init = initmode;
+        initmode = false;
+        for s in 0..state_cap {
+            u_row.clear();
+            unpack_into(s, 1, u_row);
+            for v in 0..nv { cur[v] = u_row[v]; }
+            cur_ver += 1;
+            if enabled_hook(nd, -1) { any_sat = true; break; }
+        }
+        initmode = saved_init;
+        if nodes.len > saved_nodes { nodes.resize(saved_nodes); }
+        if kids.len > saved_kids { kids.resize(saved_kids); }
+        if node_rm.len > saved_nodes { node_rm.resize(saved_nodes); }
+        if node_pm.len > saved_nodes { node_pm.resize(saved_nodes); }
+        return any_sat;
+    }
+
+    if fs_state_cap > 0 {
+        for a in 0..na {
+            if a < act_firings.len && act_firings[a] > 0 { continue; }
+            var conjs: i64[>..] = [];
+            collect_and_conjuncts(act_nodes[a], conjs);
+            if conjs.len < 1 || conjs.len > 32 { continue; }
+            var active: bool[>..] = [];
+            var has_part: bool[>..] = [];
+            active.resize(conjs.len, true);
+            for i in 0..conjs.len { has_part.push(expr_has_partial_op(conjs[i])); }
+            if !action_subset_enabled_any(conjs[..], active[..], fs_state_cap, u_row) {
+                if conjs.len > 1 {
+                    var i = conjs.len - 1;
+                    while i >= 0 {
+                        // Never drop an earlier guard while a later active conjunct contains a partial op (div/mod/index/Head)!
+                        var guards_partial = false;
+                        if !vm_any(act_writes_mask(conjs[i])) {
+                            for j in i + 1..conjs.len { if active[j] && has_part[j] { guards_partial = true; break; } }
+                        }
+                        if !guards_partial {
+                            active[i] = false;
+                            if action_subset_enabled_any(conjs[..], active[..], fs_state_cap, u_row) {
+                                active[i] = true;
+                            }
+                        }
+                        i -= 1;
+                    }
+                }
+                record_slice(0, a, conjs[..], active[..], fs_kind, fs_target_id, fs_total, fs_off, fs_idx, fs_line);
+            }
+        }
+        for si in 0..sometimes_defs.len {
+            if si >= 64 || ((sometimes_hit >> (si as! u64)) & 1) != 0 { continue; }
+            var conjs: i64[>..] = [];
+            collect_and_conjuncts(defs[sometimes_defs[si]].body, conjs);
+            if conjs.len < 1 || conjs.len > 32 { continue; }
+            var active: bool[>..] = [];
+            var has_part: bool[>..] = [];
+            active.resize(conjs.len, true);
+            for i in 0..conjs.len { has_part.push(expr_has_partial_op(conjs[i])); }
+            fn pred_subset_sat(conjs: const i64[:], active: const bool[:], state_cap: i64, u_row: u32[>..]&) -> bool {
+                for s in 0..state_cap {
+                    u_row.clear();
+                    unpack_into(s, 1, u_row);
+                    for v in 0..nv { cur[v] = u_row[v]; }
+                    cur_ver += 1;
+                    var all_t = true;
+                    for ci in 0..conjs.len {
+                        if active[ci] && !eval_bool(conjs[ci], -1) { all_t = false; break; }
+                    }
+                    if all_t { return true; }
+                }
+                return false;
+            }
+            if !pred_subset_sat(conjs[..], active[..], fs_state_cap, u_row) {
+                if conjs.len > 1 {
+                    var i = conjs.len - 1;
+                    while i >= 0 {
+                        var guards_partial = false;
+                        for j in i + 1..conjs.len { if active[j] && has_part[j] { guards_partial = true; break; } }
+                        if !guards_partial {
+                            active[i] = false;
+                            if pred_subset_sat(conjs[..], active[..], fs_state_cap, u_row) { active[i] = true; }
+                        }
+                        i -= 1;
+                    }
+                }
+                record_slice(1, si, conjs[..], active[..], fs_kind, fs_target_id, fs_total, fs_off, fs_idx, fs_line);
+            }
         }
     }
 
@@ -962,6 +1164,28 @@ fn run_fast_audit_json() {
         j.append("{\"action\":");
         json_escape_into(j, hook_action_name(sb_act[i]));
         format(j, ",\"line\":", sb_line[i], "}");
+    }
+    j.append("],\"failure_slices\":[");
+    for i in 0..fs_kind.len {
+        if i > 0 { j.push(','); }
+        let is_some = fs_kind[i] == 1;
+        j.append("{\"target\":");
+        if is_some { json_escape_into(j, name_text(defs[sometimes_defs[fs_target_id[i]]].name)); }
+        else { json_escape_into(j, hook_action_name(fs_target_id[i])); }
+        format(j, ",\"kind\":\"", if is_some { "unreached_sometimes" } else { "dead_action" },
+               "\",\"total_conjuncts\":", fs_total[i], ",\"lines\":[");
+        let o0 = fs_off[i];
+        let o1 = fs_off[i + 1];
+        for k in o0..o1 {
+            if k > o0 { j.push(','); }
+            format(j, fs_line[k]);
+        }
+        j.append("],\"indices\":[");
+        for k in o0..o1 {
+            if k > o0 { j.push(','); }
+            format(j, fs_idx[k]);
+        }
+        j.append("]}");
     }
     j.append("],\"must_assign\":[");
     for i in 0..must_assign_acts.len {
@@ -1406,6 +1630,7 @@ fn collect_observed_domain(target_v: i64, out_vals: i64[>..]&) {
 }
 
 fn apply_mutant_site_checked(m: MutantSite, exit_on_skip: bool = true) -> bool {
+    jiti_ast_gen += 1;
     let n = m.node_id;
     let ln = nodes[n].line;
     if m.kind == 0 {
@@ -2115,6 +2340,7 @@ fn run_mutant_batch_inproc(ids_csv: const u8[:]) {
         if node_pm.len > 0 { for k in 0..node_pm.len { node_pm[k] = -1; } }
         rmasks.clear();
         pmasks.clear();
+        jiti_ast_gen += 1;
         reset_search_state();
 
         if !apply_mutant_site_checked(ms[mid], false) {

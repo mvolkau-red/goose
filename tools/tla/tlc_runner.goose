@@ -26,6 +26,79 @@ fn unassigned_mask() -> VMask {
     return m;
 }
 
+fn assigned_mask() -> VMask {
+    var m = vm_zero();
+    for v in 0..nv { if nxt[v] >= 0 { vm_set(m, v); } }
+    return m;
+}
+
+fn runtime_int_vars() -> VMask, VMask {
+    var cm = vm_zero();
+    var nm = vm_zero();
+    let cap = expr_safe_int_cap();
+    for v in 0..nv {
+        let cv = cur[v];
+        if cv >= 0 && vk(cv) == V_INT {
+            let iv = vint(cv);
+            if iv >= -cap && iv <= cap { vm_set(cm, v); }
+        }
+        let xv = nxt[v];
+        if xv >= 0 && vk(xv) == V_INT {
+            let iv = vint(xv);
+            if iv >= -cap && iv <= cap { vm_set(nm, v); }
+        }
+    }
+    return cm, nm;
+}
+
+var jiti_cached_next: i64 = -1;
+var jiti_cached_na: i64 = -1;
+var jiti_cached_gen: i64 = -1;
+var jiti_disc_v: i64 = -1;
+var jiti_key_kind: i64 = -1;
+var jiti_val_keys: i64[>..] = [];
+var jiti_val_off: i64[>..] = [];
+var jiti_val_acts: i64[>..] = [];
+var jiti_defaults: i64[>..] = [];
+var jiti_ht_cap: i64 = 0;
+var jiti_ht_keys: i64[>..] = [];
+var jiti_ht_idx: i64[>..] = [];
+
+fn jiti_ensure_ready() {
+    if jiti_cached_next == next_n && jiti_cached_na == act_nodes.len && jiti_cached_gen == jiti_ast_gen { return; }
+    jiti_cached_next = next_n;
+    jiti_cached_na = act_nodes.len;
+    jiti_cached_gen = jiti_ast_gen;
+    jiti_ht_cap = 0;
+    jiti_ht_keys.clear();
+    jiti_ht_idx.clear();
+    jiti_disc_v, jiti_key_kind = analyze_jiti_next(jiti_val_keys, jiti_val_off, jiti_val_acts, jiti_defaults);
+    if jiti_disc_v < 0 { return; }
+    var cap: i64 = 16;
+    while cap < jiti_val_keys.len * 2 { cap *= 2; }
+    jiti_ht_cap = cap;
+    jiti_ht_keys.resize(cap, -1);
+    jiti_ht_idx.resize(cap, -1);
+    let mask = cap - 1;
+    for ki in 0..jiti_val_keys.len {
+        let kv = jiti_val_keys[ki];
+        var slot = ((hash_mix(kv as! u64) as! i64) & mask);
+        while jiti_ht_keys[slot] >= 0 { slot = (slot + 1) & mask; }
+        jiti_ht_keys[slot] = kv;
+        jiti_ht_idx[slot] = ki;
+    }
+}
+
+fn jiti_lookup(kv: i64) -> i64 {
+    if jiti_ht_cap <= 0 || kv < 0 { return -1; }
+    let mask = jiti_ht_cap - 1;
+    var slot = ((hash_mix(kv as! u64) as! i64) & mask);
+    while jiti_ht_keys[slot] >= 0 {
+        if jiti_ht_keys[slot] == kv { return jiti_ht_idx[slot]; }
+        slot = (slot + 1) & mask;
+    }
+    return -1;
+}
 var kst: Cont[>..<] = [];
 var kbase: i64 = 0;
 var act_depth: i64 = 0;
@@ -85,8 +158,40 @@ recursive fn cont() {
         return;
     }
     let c = kst.pop();
-    act(c.n, c.env);
+    if c.inv >= 0 { act_in_inverted(c.n, c.inv, c.env); } else { act(c.n, c.env); }
     kst.push(c);
+}
+
+// Execute `v \in S` inverted with `v = rhs` (or `rhs = v`): validates S is a non-empty V_SET before evaluating rhs.
+recursive fn act_in_inverted(n: i64, rhs: i64, env: i64) {
+    if enabled_mode && enabled_hit { return; }
+    let nd .= nodes[n];
+    let v = assign_target(nd.a);
+    if v < 0 { act(n, env); return; }
+    if nxt[v] >= 0 {
+        if member(nxt[v], nd.b, env) && nxt[v] == eval(rhs, env) { cont(); }
+        return;
+    }
+    let s_n = nd.b;
+    if nodes[s_n].k == N_DOTDOT {
+        let lo = int_of(eval(nodes[s_n].a, env), nd.line);
+        let hi = int_of(eval(nodes[s_n].b, env), nd.line);
+        if lo > hi { return; }
+        let val = eval(rhs, env);
+        if vk(val) != V_INT || vint(val) < lo || vint(val) > hi { return; }
+        nxt[v] = val;
+        cont();
+        nxt[v] = -1;
+        return;
+    }
+    let s = eval(s_n, env);
+    if vk(s) != V_SET { fail(nd.line, "x' in S over a non-set"); }
+    if vlen(s) == 0 { return; }
+    let val = eval(rhs, env);
+    if !set_has(s, val) { return; }
+    nxt[v] = val;
+    cont();
+    nxt[v] = -1;
 }
 
 recursive fn act(n: i64, env: i64) {
@@ -96,32 +201,33 @@ recursive fn act(n: i64, env: i64) {
     if k == N_AND {
         let mark = kst.len;
         var first_k: i64 = -1;
-        {
-            var flat_s: i64[32] = [0; 32];
-            var ord_s: i64[32] = [0; 32];
-            var cn: i64 = 0;
-            let kr = kahn_order_and_fast(n, flat_s[..], ord_s[..], cn);
-            if kr == 1 {
-                var oi = cn - 1;
-                while oi >= 1 { kst.push(Cont { n: flat_s[ord_s[oi]], env: env }); oi -= 1; }
-                first_k = flat_s[ord_s[0]];
-            } else if kr < 0 {
-                var flat: i64[>..] = [];
-                var ord: i64[>..] = [];
-                if kahn_order_and(n, flat, ord) {
-                    var oi = ord.len - 1;
-                    while oi >= 1 { kst.push(Cont { n: flat[ord[oi]], env: env }); oi -= 1; }
-                    first_k = flat[ord[0]];
-                }
+        var first_inv: i64 = -1;
+        let am = assigned_mask();
+        let _, nm = runtime_int_vars();
+        var ap = AndPlan {};
+        let pr = plan_and_conjs_fast(n, am, nm, ap);
+        if pr == 1 {
+            var oi = ap.m - 1;
+            while oi >= 1 { kst.push(Cont { n: ap.nodes[oi], env: env, inv: ap.inv[oi] }); oi -= 1; }
+            first_k = ap.nodes[0];
+            first_inv = ap.inv[0];
+        } else if pr < 0 {
+            var p_nodes: i64[>..] = [];
+            var p_inv: i64[>..] = [];
+            if plan_and_conjs(n, am, nm, p_nodes, p_inv) {
+                var oi = p_nodes.len - 1;
+                while oi >= 1 { kst.push(Cont { n: p_nodes[oi], env: env, inv: p_inv[oi] }); oi -= 1; }
+                first_k = p_nodes[0];
+                first_inv = p_inv[0];
             }
         }
         if first_k >= 0 {
-            act(first_k, env);
+            if first_inv >= 0 { act_in_inverted(first_k, first_inv, env); } else { act(first_k, env); }
             kst.resize(mark);
             return;
         }
         var i = nd.n - 1;
-        while i >= 1 { kst.push(Cont { n: kid(n, i), env: env }); i -= 1; }
+        while i >= 1 { kst.push(Cont { n: kid(n, i), env: env, inv: -1 }); i -= 1; }
         act(kid(n, 0), env);
         kst.resize(mark);
         return;
@@ -304,6 +410,58 @@ recursive fn act(n: i64, env: i64) {
     if k == N_IN {
         let v = assign_target(nd.a);
         if v >= 0 && nxt[v] < 0 {
+            if nodes[nd.b].k == N_DOTDOT {
+                var lo = int_of(eval(nodes[nd.b].a, env), nd.line);
+                var hi = int_of(eval(nodes[nd.b].b, env), nd.line);
+                if lo > hi { return; }
+                // Entry-time scalar interval narrowing against safe ground bounds on the top of `kst`.
+                let am = assigned_mask();
+                let cm, nm = runtime_int_vars();
+                var scan_asgn = am;
+                var scan_nint = nm;
+                vm_set(scan_asgn, v);
+                if dotdot_is_small_int(nd.b, cm, nm, am, 0) { vm_set(scan_nint, v); }
+                var ki = kst.len - 1;
+                var empty_rng = false;
+                while ki >= kbase {
+                    let c = kst[ki];
+                    if c.inv < 0 {
+                        let op, rhs = extract_var_bound(c.n, v, am, cm, nm);
+                        if op > 0 {
+                            let rv = int_of(eval(rhs, c.env), nd.line);
+                            if op == 1 {
+                                if rv == TLA_I64_MIN { empty_rng = true; break; }
+                                if rv - 1 < hi { hi = rv - 1; }
+                            } else if op == 2 {
+                                if rv < hi { hi = rv; }
+                            } else if op == 3 {
+                                if rv == TLA_I64_MAX { empty_rng = true; break; }
+                                if rv + 1 > lo { lo = rv + 1; }
+                            } else if op == 4 {
+                                if rv > lo { lo = rv; }
+                            } else {
+                                if rv > lo { lo = rv; }
+                                if rv < hi { hi = rv; }
+                            }
+                            if lo > hi { empty_rng = true; break; }
+                        }
+                    }
+                    if !conj_is_error_free(c.n, cm, scan_nint, scan_asgn, 0) { break; }
+                    scan_nint = conj_update_int_mask(c.n, cm, scan_nint, scan_asgn);
+                    scan_asgn = vm_or(scan_asgn, act_writes_mask(c.n));
+                    ki -= 1;
+                }
+                if empty_rng || lo > hi { return; }
+                var iv = lo;
+                loop {
+                    nxt[v] = mk_int(iv);
+                    cont();
+                    if (enabled_mode && enabled_hit) || vio_kind != 0 || iv == hi { break; }
+                    iv += 1;
+                }
+                nxt[v] = -1;
+                return;
+            }
             let s = eval(nd.b, env);
             if vk(s) != V_SET { fail(nd.line, "x' in S over a non-set"); }
             for j in 0..vlen(s) {
@@ -341,7 +499,116 @@ recursive fn act(n: i64, env: i64) {
     if eval_bool(n, env) { cont(); }
 }
 
+recursive fn act_exists_planned(n: i64, i: i64, env: i64, p: const ExistsPlan&) {
+    if enabled_mode && enabled_hit { return; }
+    let nb = p.nb;
+    if i == nb {
+        var leaf: i64[32] = [0; 32];
+        var nl: i64 = 0;
+        for ci in 0..p.m {
+            if p.conj_lvl[ci] == nb { leaf[nl] = p.conjs[ci]; nl += 1; }
+        }
+        if nl == 0 { cont(); return; }
+        let mark = kst.len;
+        var first_r: i64 = leaf[0];
+        if nl > 1 {
+            var ord: i64[>..] = [];
+            if kahn_order_nodes(leaf[0..nl], ord) {
+                var oi = nl - 1;
+                while oi >= 1 { kst.push(Cont { n: leaf[ord[oi]], env: env, inv: -1 }); oi -= 1; }
+                first_r = leaf[ord[0]];
+            } else {
+                var oi = nl - 1;
+                while oi >= 1 { kst.push(Cont { n: leaf[oi], env: env, inv: -1 }); oi -= 1; }
+            }
+        }
+        act(first_r, env);
+        kst.resize(mark);
+        return;
+    }
+    let b = kid(n, i);
+    let ln = nodes[b].line;
+    let npad = p.after_slots[i];
+    let emark = envs.len;
+    let inv = p.inv_rhs[i];
+    if inv >= 0 && nodes[b].c == 0 {
+        let dom_n = nodes[b].b;
+        var is_dd = false;
+        var lo: i64 = 0;
+        var hi: i64 = -1;
+        var sv: i64 = -1;
+        if nodes[dom_n].k == N_DOTDOT {
+            is_dd = true;
+            lo = int_of(eval(nodes[dom_n].a, env), ln);
+            hi = int_of(eval(nodes[dom_n].b, env), ln);
+            if lo > hi { return; }
+        } else {
+            sv = eval(dom_n, env);
+            if vk(sv) != V_SET { fail(ln, "binder over a non-set"); }
+            if vlen(sv) == 0 { return; }
+        }
+        var pe = env;
+        for _ in 0..npad + 1 { pe = bind(-99, v_false, pe); }
+        let val = eval(inv, pe);
+        envs.resize(emark);
+        let in_dom = if is_dd { vk(val) == V_INT && vint(val) >= lo && vint(val) <= hi } else { set_has(sv, val) };
+        if !in_dom { return; }
+        let e = bind(nodes[b].a, val, env);
+        if exists_check_guards(p, i, e, npad) { act_exists_planned(n, i + 1, e, p); }
+        envs.resize(emark);
+        return;
+    }
+    let dom_n = nodes[b].b;
+    if nodes[b].c == 0 && nodes[dom_n].k == N_DOTDOT {
+        let lo = int_of(eval(nodes[dom_n].a, env), ln);
+        let hi = int_of(eval(nodes[dom_n].b, env), ln);
+        if lo > hi { return; }
+        var iv = lo;
+        loop {
+            let e = bind(nodes[b].a, mk_int(iv), env);
+            if exists_check_guards(p, i, e, npad) { act_exists_planned(n, i + 1, e, p); }
+            envs.resize(emark);
+            if (enabled_mode && enabled_hit) || vio_kind != 0 || iv == hi { break; }
+            iv += 1;
+        }
+        return;
+    }
+    let s = eval(dom_n, env);
+    if vk(s) != V_SET { fail(ln, "binder over a non-set"); }
+    if nodes[b].c == 1 {
+        let m = nodes[b].n;
+        for j in 0..vlen(s) {
+            let tup = velem(s, j);
+            if vk(tup) != V_FUN || vlen(tup) / 2 != m { fail(ln, "tuple binder over a non-tuple"); }
+            var e = bind(-9, tup, env);
+            for k in 0..m {
+                let cv = fun_at(tup, mk_int(k + 1));
+                if cv < 0 { fail(ln, "tuple binder over a non-tuple"); }
+                e = bind(kid(b, k), cv, e);
+            }
+            if exists_check_guards(p, i, e, npad) { act_exists_planned(n, i + 1, e, p); }
+            envs.resize(emark);
+            if (enabled_mode && enabled_hit) || vio_kind != 0 { break; }
+        }
+    } else {
+        for j in 0..vlen(s) {
+            let e = bind(nodes[b].a, velem(s, j), env);
+            if exists_check_guards(p, i, e, npad) { act_exists_planned(n, i + 1, e, p); }
+            envs.resize(emark);
+            if (enabled_mode && enabled_hit) || vio_kind != 0 { break; }
+        }
+    }
+}
+
 recursive fn act_exists(n: i64, i: i64, env: i64) {
+    if i == 0 && nodes[n].n >= 1 && nodes[n].n <= 32 && nodes[n].a >= 0 && nodes[nodes[n].a].k == N_AND {
+        var ep = ExistsPlan {};
+        if plan_exists(n, assigned_mask(), true, ep) {
+            if !exists_check_guards(ep, -1, env, ep.total_slots) { return; }
+            act_exists_planned(n, 0, env, ep);
+            return;
+        }
+    }
     if i == nodes[n].n { act(nodes[n].a, env); return; }
     let b = kid(n, i);
     let s = eval(nodes[b].b, env);
@@ -420,13 +687,36 @@ recursive fn dump(n: i64, depth: i64) {
 
 // ---------------------------------------------------------------- the engine's hooks
 fn hook_init() { act(init_n, -1); }
-fn hook_next() { act(next_n, -1); }
+fn hook_next() {
+    if ghost_next_nodes.len == 0 && act_nodes.len >= 4 {
+        jiti_ensure_ready();
+        if jiti_disc_v >= 0 {
+            let dv = cur[jiti_disc_v];
+            let ki = jiti_lookup(dv);
+            if ki >= 0 {
+                for idx in jiti_val_off[ki]..jiti_val_off[ki + 1] {
+                    act(act_nodes[jiti_val_acts[idx]], -1);
+                    if vio_kind != 0 { return; }
+                }
+            } else if jiti_key_kind >= 0 && dv >= 0 && vk(dv) != jiti_key_kind && vk(dv) != V_MVAL {
+                act(next_n, -1);
+                return;
+            }
+            for da in jiti_defaults {
+                act(act_nodes[da], -1);
+                if vio_kind != 0 { return; }
+            }
+            return;
+        }
+    }
+    act(next_n, -1);
+}
 fn hook_next_action(a: i64) {
     if a < 0 || a >= act_nodes.len { act(next_n, -1); return; }
     if ghost_next_nodes.len == 0 { act(act_nodes[a], -1); return; }
     let mark = kst.len;
     var i = ghost_next_nodes.len - 1;
-    while i >= 0 { kst.push(Cont { n: ghost_next_nodes[i], env: -1 }); i -= 1; }
+    while i >= 0 { kst.push(Cont { n: ghost_next_nodes[i], env: -1, inv: -1 }); i -= 1; }
     act(act_nodes[a], -1);
     kst.resize(mark);
 }
@@ -496,10 +786,15 @@ recursive fn hook_ebits() -> u64 {
 fn hook_var_value(v: i64, st: i64[:]) -> i64 { st[v] }
 fn hook_rule_name(kind: i64, i: i64) -> const u8[:] {
     var d: i64 = -1;
-    if kind == 3 { d = sometimes_defs[i]; }
-    else if kind == 1 && i >= INIT_PRED { d = init_preds[i - INIT_PRED]; }
-    else { d = i; }
-    if d >= 0 && d < defs.len && defs[d].body >= 0 {
+    if kind == 3 {
+        if i >= 0 && i < sometimes_defs.len { d = sometimes_defs[i]; }
+    } else if kind == 1 && i >= INIT_PRED {
+        if i - INIT_PRED < init_preds.len { d = init_preds[i - INIT_PRED]; }
+    } else if i >= 0 && i < defs.len {
+        d = i;
+    }
+    if d < 0 || d >= defs.len { return ""; }
+    if defs[d].body >= 0 {
         let ln = nodes[defs[d].body].line & 1048575;
         if ln > 0 { verdict_line = ln; }
     }
@@ -1153,11 +1448,11 @@ fn run_ee_props() {
             let reord = kahn_order_nodes(abs_inits[..], ord);
             if reord {
                 var ii = ord.len - 1;
-                while ii >= 1 { kst.push(Cont { n: abs_inits[ord[ii]], env: ep.env }); ii -= 1; }
+                while ii >= 1 { kst.push(Cont { n: abs_inits[ord[ii]], env: ep.env, inv: -1 }); ii -= 1; }
                 act(abs_inits[ord[0]], ep.env);
             } else {
                 var ii = abs_inits.len - 1;
-                while ii >= 1 { kst.push(Cont { n: abs_inits[ii], env: ep.env }); ii -= 1; }
+                while ii >= 1 { kst.push(Cont { n: abs_inits[ii], env: ep.env, inv: -1 }); ii -= 1; }
                 act(abs_inits[0], ep.env);
             }
             kst.resize(kbase);

@@ -2243,9 +2243,212 @@ recursive fn gbinders(n: i64, env: i64) -> i64, i64 {
     return K_ID, t;
 }
 
+// Emit level-`lvl` pushed guards of `ExistsPlan` `p` using `npad` dummy `cenv` frames; returns number of opened `{` blocks (`-1` if statically false).
+recursive fn gemit_exists_guards(p: const ExistsPlan&, lvl: i64, env: i64, npad: i64) -> i64 {
+    var any_g = false;
+    for ci in 0..p.m { if p.conj_lvl[ci] == lvl { any_g = true; break; } }
+    if !any_g { return 0; }
+    let save = cenv.len;
+    var pe = env;
+    for _ in 0..npad { pe = cpush(-99, K_CONST, v_false, pe); }
+    var opened: i64 = 0;
+    var dead = false;
+    for ci in 0..p.m {
+        if p.conj_lvl[ci] != lvl { continue; }
+        let bk, bx = gx(p.conjs[ci], pe);
+        if bk == K_CONST {
+            if bx != v_true { dead = true; break; }
+            continue;
+        }
+        g.append("if ");
+        wbool(bk, bx);
+        g.append(" {\n");
+        opened += 1;
+    }
+    cenv.resize(save);
+    if dead {
+        for _ in 0..opened { g.append("}\n"); }
+        return -1;
+    }
+    return opened;
+}
+
+// Unified planned `\E` emitter for both value mode (`r >= 0`, sets `b<r> = true`) and action mode (`r < 0`, runs `ga` with M9 Kahn order).
+recursive fn gexists_plan_emit(n: i64, i: i64, env: i64, r: i64, p: const ExistsPlan&) {
+    let nb = p.nb;
+    if i == nb {
+        if r >= 0 {
+            var opened: i64 = 0;
+            for ci in 0..p.m {
+                if p.conj_lvl[ci] != nb { continue; }
+                let bk, bx = gx(p.conjs[ci], env);
+                if bk == K_CONST {
+                    if bx != v_true { for _ in 0..opened { g.append("}\n"); } return; }
+                    continue;
+                }
+                g.append("if ");
+                wbool(bk, bx);
+                g.append(" {\n");
+                opened += 1;
+            }
+            format(g, "b", r, " = true;\n");
+            for _ in 0..opened { g.append("}\n"); }
+            return;
+        }
+        var leaf: i64[32] = [0; 32];
+        var nl: i64 = 0;
+        for ci in 0..p.m {
+            if p.conj_lvl[ci] == nb { leaf[nl] = p.conjs[ci]; nl += 1; }
+        }
+        if nl == 0 { gcont(); return; }
+        let mark = gk.len;
+        var first_r: i64 = leaf[0];
+        if nl > 1 {
+            var ord: i64[>..] = [];
+            if kahn_order_nodes(leaf[0..nl], ord) {
+                var oi = nl - 1;
+                while oi >= 1 { gk.push(Cont { n: leaf[ord[oi]], env: env, inv: -1 }); oi -= 1; }
+                first_r = leaf[ord[0]];
+            } else {
+                var oi = nl - 1;
+                while oi >= 1 { gk.push(Cont { n: leaf[oi], env: env, inv: -1 }); oi -= 1; }
+            }
+        }
+        ga(first_r, env);
+        gk.resize(mark);
+        return;
+    }
+    let b = kid(n, i);
+    let npad = p.after_slots[i];
+    let inv = p.inv_rhs[i];
+    if inv >= 0 && nodes[b].c == 0 {
+        let dom_n = nodes[b].b;
+        if nodes[dom_n].k == N_DOTDOT {
+            let lok, lox = gint(nodes[dom_n].a, env, nodes[b].line);
+            let hik, hix = gint(nodes[dom_n].b, env, nodes[b].line);
+            if lok == K_CONST && hik == K_CONST && vint(lox) > vint(hix) { return; }
+            let lo_t = tmpn();
+            let hi_t = tmpn();
+            format(g, "let n", lo_t, ": i64 = "); wint(lok, lox); g.append(";\n");
+            format(g, "let n", hi_t, ": i64 = "); wint(hik, hix); g.append(";\n");
+            format(g, "if n", lo_t, " <= n", hi_t, " {\n");
+            let save_p = cenv.len;
+            var pe = env;
+            for _ in 0..npad + 1 { pe = cpush(-99, K_CONST, v_false, pe); }
+            let rk, rx = gx(inv, pe);
+            cenv.resize(save_p);
+            if rk == K_INT || (rk == K_CONST && vk(rx) == V_INT) {
+                format(g, "if "); wint(rk, rx); format(g, " >= n", lo_t, " && "); wint(rk, rx); format(g, " <= n", hi_t, " {\n");
+            } else {
+                let rv = begin_id(); wref(rk, rx); end_stmt();
+                format(g, "if vk(t", rv, ") == V_INT && vint(t", rv, ") >= n", lo_t, " && vint(t", rv, ") <= n", hi_t, " {\n");
+            }
+            let save = cenv.len;
+            let e = cpush(nodes[b].a, rk, rx, env);
+            let op = gemit_exists_guards(p, i, e, npad);
+            if op >= 0 {
+                gexists_plan_emit(n, i + 1, e, r, p);
+                for _ in 0..op { g.append("}\n"); }
+            }
+            cenv.resize(save);
+            g.append("}\n}\n");
+            return;
+        }
+        let sk, sx = gx(dom_n, env);
+        if (sk == K_CONST && vk(sx) != V_SET) || sk == K_INT || sk == K_BOOL { wfail(b, "binder over a non-set"); return; }
+        if sk == K_CONST && vlen(sx) == 0 { return; }
+        if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(b, "binder over a non-set"); g.append("}\n"); }
+        g.append("if vlen("); wref(sk, sx); g.append(") > 0 {\n");
+        let save_p = cenv.len;
+        var pe = env;
+        for _ in 0..npad + 1 { pe = cpush(-99, K_CONST, v_false, pe); }
+        let rk, rx = gx(inv, pe);
+        cenv.resize(save_p);
+        g.append("if set_has("); wref(sk, sx); g.append(", "); wref(rk, rx); g.append(") {\n");
+        let save = cenv.len;
+        let e = cpush(nodes[b].a, rk, rx, env);
+        let op = gemit_exists_guards(p, i, e, npad);
+        if op >= 0 {
+            gexists_plan_emit(n, i + 1, e, r, p);
+            for _ in 0..op { g.append("}\n"); }
+        }
+        cenv.resize(save);
+        g.append("}\n}\n");
+        return;
+    }
+    let dom_n = nodes[b].b;
+    if nodes[b].c == 0 && nodes[dom_n].k == N_DOTDOT {
+        let lok, lox = gint(nodes[dom_n].a, env, nodes[b].line);
+        let hik, hix = gint(nodes[dom_n].b, env, nodes[b].line);
+        if lok == K_CONST && hik == K_CONST && vint(lox) > vint(hix) { return; }
+        let lo_t = tmpn();
+        let hi_t = tmpn();
+        let iv_t = tmpn();
+        format(g, "let n", lo_t, ": i64 = "); wint(lok, lox); g.append(";\n");
+        format(g, "let n", hi_t, ": i64 = "); wint(hik, hix); g.append(";\n");
+        format(g, "if n", lo_t, " <= n", hi_t, " {\nvar n", iv_t, ": i64 = n", lo_t, ";\nloop {\n");
+        if r < 0 && g_ehit >= 0 { format(g, "if eh", g_ehit, " { break; }\n"); }
+        let save = cenv.len;
+        let e = cpush(nodes[b].a, K_INT, iv_t, env);
+        let op = gemit_exists_guards(p, i, e, npad);
+        if op >= 0 {
+            gexists_plan_emit(n, i + 1, e, r, p);
+            for _ in 0..op { g.append("}\n"); }
+        }
+        cenv.resize(save);
+        if r >= 0 { format(g, "if b", r, " || n", iv_t, " == n", hi_t, " { break; }\nn", iv_t, " += 1;\n}\n}\n"); }
+        else { format(g, "if vio_kind != 0 || n", iv_t, " == n", hi_t, " { break; }\nn", iv_t, " += 1;\n}\n}\n"); }
+        return;
+    }
+    let is_tup = nodes[b].c == 1;
+    let arity = if is_tup { nodes[b].n } else { 0 };
+    let sk, sx = gx(dom_n, env);
+    if (sk == K_CONST && vk(sx) != V_SET) || sk == K_INT || sk == K_BOOL { wfail(b, "binder over a non-set"); return; }
+    if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(b, "binder over a non-set"); g.append("}\n"); }
+    let j = tmpn();
+    let xv = tmpn();
+    g.append("for j"); format(g, j, " in 0..vlen("); wref(sk, sx); g.append(") {\n");
+    if r < 0 && g_ehit >= 0 { format(g, "if eh", g_ehit, " { break; }\n"); }
+    format(g, "let t", xv, ": i64 = velem("); wref(sk, sx); format(g, ", j", j, ");\n");
+    let save = cenv.len;
+    if is_tup {
+        format(g, "if vk(t", xv, ") != V_FUN || vlen(t", xv, ") != ", 2 * arity, " { ");
+        wfail(b, "tuple binder element has wrong arity");
+        g.append("}\n");
+        var e = cpush(-9, K_ID, xv, env);
+        for t in 0..arity {
+            let cv = tmpn();
+            format(g, "let t", cv, ": i64 = fun_at(t", xv, ", mk_int(", t + 1, "));\nif t", cv, " < 0 { ");
+            wfail(b, "tuple binder element is not a tuple");
+            g.append("}\n");
+            e = cpush(kid(b, t), K_ID, cv, e);
+        }
+        let op = gemit_exists_guards(p, i, e, npad);
+        if op >= 0 { gexists_plan_emit(n, i + 1, e, r, p); for _ in 0..op { g.append("}\n"); } }
+    } else {
+        let e = cpush(nodes[b].a, K_ID, xv, env);
+        let op = gemit_exists_guards(p, i, e, npad);
+        if op >= 0 { gexists_plan_emit(n, i + 1, e, r, p); for _ in 0..op { g.append("}\n"); } }
+    }
+    cenv.resize(save);
+    if r >= 0 { format(g, "if b", r, " { break; }\n"); }
+    g.append("}\n");
+}
+
 // The binder i of n (a binder list, or the one of SETFILTER and CHOOSE) over its set.
 recursive fn gloops(n: i64, i: i64, env: i64, r: i64) {
     let k = nodes[n].k;
+    if i == 0 && k == N_EXISTS && nodes[n].n >= 1 && nodes[n].n <= 32 && nodes[n].a >= 0 && nodes[nodes[n].a].k == N_AND {
+        var ep = ExistsPlan {};
+        if plan_exists(n, vm_zero(), false, ep) {
+            let op = gemit_exists_guards(ep, -1, env, ep.total_slots);
+            if op >= 0 {
+                gexists_plan_emit(n, 0, env, r, ep);
+                for _ in 0..op { g.append("}\n"); }
+            }
+            return;
+        }
+    }
     let single = k == N_SETFILTER || k == N_CHOOSE;
     if (single && i == 1) || (!single && i == nodes[n].n) { gbody(n, env, r); return; }
     let b = if single { nodes[n].a } else { kid(n, i) };
@@ -2692,9 +2895,10 @@ recursive fn gassign(v: i64, rhs: i64, env: i64) {
 }
 
 // ---------------------------------------------------------------- action mode
-// todo: @optimize an ∃ with several binders runs the inner loops before a guard that needs only the outer
-// binder; emit the loops lazily, at the first conjunct that names the binder.
+// Stage 53B-TLA-PROLOG: multi-binder `\E` guard pushdown + binder equality inversion (`gexists_planned`),
+// `N_AND` equality-to-membership inversion + early guard pushdown (`plan_and_conjs`), & scalar `N_DOTDOT` narrowing.
 var g_assigned = vm_zero();       // variables assigned in the successor, at this point of the code
+var g_int_vars = vm_zero();       // variables proved small-int (from `N_DOTDOT` bindings in current path)
 var g_all = vm_zero();
 var g_ehit: i64 = -1;          // inside ENABLED: the hit flag's number; else -1
 var gk: Cont[>..<] = [];
@@ -2704,8 +2908,65 @@ var unassigned_ok = true;
 recursive fn gcont() {
     if gk.len == gkbase { gleaf(); return; }
     let c = gk.pop();
-    ga(c.n, c.env);
+    if c.inv >= 0 { ga_in_inverted(c.n, c.inv, c.env); } else { ga(c.n, c.env); }
     gk.push(c);
+}
+
+recursive fn ga_in_inverted(n: i64, rhs: i64, env: i64) {
+    let nd .= nodes[n];
+    let v = assign_target(nd.a);
+    if v < 0 { ga(n, env); return; }
+    if vm_has(g_assigned, v) {
+        let mk, mx = gx(n, env);
+        let pk, px = gx(nd.a, env);
+        let rk, rx = gx(rhs, env);
+        g.append("if "); wbool(mk, mx); g.append(" && "); wref(pk, px); g.append(" == "); wref(rk, rx); g.append(" {\n");
+        gcont();
+        g.append("}\n");
+        return;
+    }
+    let vs = vinfo[v].slot;
+    let vsh = vinfo[v].shape;
+    let s_n = nd.b;
+    if nodes[s_n].k == N_DOTDOT {
+        let lok, lox = gint(nodes[s_n].a, env, nd.line);
+        let hik, hix = gint(nodes[s_n].b, env, nd.line);
+        if lok == K_CONST && hik == K_CONST && vint(lox) > vint(hix) { return; }
+        let lo_t = tmpn();
+        let hi_t = tmpn();
+        format(g, "let n", lo_t, ": i64 = "); wint(lok, lox); g.append(";\n");
+        format(g, "let n", hi_t, ": i64 = "); wint(hik, hix); g.append(";\n");
+        format(g, "if n", lo_t, " <= n", hi_t, " {\n");
+        let rk, rx = gx(rhs, env);
+        if rk == K_INT || (rk == K_CONST && vk(rx) == V_INT) {
+            format(g, "if "); wint(rk, rx); format(g, " >= n", lo_t, " && "); wint(rk, rx); format(g, " <= n", hi_t, " {\n");
+        } else {
+            let rv = begin_id(); wref(rk, rx); end_stmt();
+            format(g, "if vk(t", rv, ") == V_INT && vint(t", rv, ") >= n", lo_t, " && vint(t", rv, ") <= n", hi_t, " {\n");
+        }
+        let was_int = vm_has(g_int_vars, v);
+        let is_sm = dotdot_is_small_int(s_n, vm_zero(), g_int_vars, g_assigned, 0);
+        vm_set(g_assigned, v);
+        if is_sm { vm_set(g_int_vars, v); }
+        gstore(v, vsh, vs, 0, rk, rx, n);
+        gcont();
+        vm_clr(g_assigned, v);
+        if !was_int { vm_clr(g_int_vars, v); }
+        g.append("}\n}\n");
+        return;
+    }
+    let sk, sx = gx(s_n, env);
+    if (sk == K_CONST && vk(sx) != V_SET) || sk == K_INT || sk == K_BOOL { wfail(n, "x' in S over a non-set"); return; }
+    if sk == K_CONST && vlen(sx) == 0 { return; }
+    if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(n, "x' in S over a non-set"); g.append("}\n"); }
+    g.append("if vlen("); wref(sk, sx); g.append(") > 0 {\n");
+    let rk, rx = gx(rhs, env);
+    g.append("if set_has("); wref(sk, sx); g.append(", "); wref(rk, rx); g.append(") {\n");
+    vm_set(g_assigned, v);
+    gstore(v, vsh, vs, 0, rk, rx, n);
+    gcont();
+    vm_clr(g_assigned, v);
+    g.append("}\n}\n");
 }
 
 fn gleaf() {
@@ -2739,17 +3000,20 @@ recursive fn genabled_body(a: i64, env: i64) -> i64 {
         initmode = false;
     }
     let save_assigned = g_assigned;
+    let save_int_vars = g_int_vars;
     let save_ehit = g_ehit;
     let save_base = gkbase;
     let save_unroll = g_unroll;
     g_unroll = vunroll;
     g_assigned = vm_zero();
+    g_int_vars = vm_zero();
     g_ehit = h;
     gkbase = gk.len;
     ga(a, env);
     gkbase = save_base;
     g_unroll = save_unroll;
     g_ehit = save_ehit;
+    g_int_vars = save_int_vars;
     g_assigned = save_assigned;
     if in_init {
         format(g, "for v in 0..nv { cur[v] = tmp[sm", sm, " + nv + v]; }\ncur_ver += 1;\n");
@@ -2797,25 +3061,33 @@ recursive fn ga(n: i64, env: i64) {
     let nd .= nodes[n];
     let k = nd.k;
     if k == N_AND {
-        // M9 parity with `tlc.goose`: Kahn topological sort for unordered primed-variable conjunctions!
         let mark = gk.len;
         var first_k: i64 = -1;
-        {
-            var flat: i64[>..] = [];
-            var ord: i64[>..] = [];
-            if kahn_order_and(n, flat, ord) {
-                var oi = ord.len - 1;
-                while oi >= 1 { gk.push(Cont { n: flat[ord[oi]], env: env }); oi -= 1; }
-                first_k = flat[ord[0]];
+        var first_inv: i64 = -1;
+        var ap = AndPlan {};
+        let pr = plan_and_conjs_fast(n, g_assigned, g_int_vars, ap);
+        if pr == 1 {
+            var oi = ap.m - 1;
+            while oi >= 1 { gk.push(Cont { n: ap.nodes[oi], env: env, inv: ap.inv[oi] }); oi -= 1; }
+            first_k = ap.nodes[0];
+            first_inv = ap.inv[0];
+        } else if pr < 0 {
+            var p_nodes: i64[>..] = [];
+            var p_inv: i64[>..] = [];
+            if plan_and_conjs(n, g_assigned, g_int_vars, p_nodes, p_inv) {
+                var oi = p_nodes.len - 1;
+                while oi >= 1 { gk.push(Cont { n: p_nodes[oi], env: env, inv: p_inv[oi] }); oi -= 1; }
+                first_k = p_nodes[0];
+                first_inv = p_inv[0];
             }
         }
         if first_k >= 0 {
-            ga(first_k, env);
+            if first_inv >= 0 { ga_in_inverted(first_k, first_inv, env); } else { ga(first_k, env); }
             gk.resize(mark);
             return;
         }
         var i = nd.n - 1;
-        while i >= 1 { gk.push(Cont { n: kid(n, i), env: env }); i -= 1; }
+        while i >= 1 { gk.push(Cont { n: kid(n, i), env: env, inv: -1 }); i -= 1; }
         ga(kid(n, 0), env);
         gk.resize(mark);
         return;
@@ -2914,12 +3186,78 @@ recursive fn ga(n: i64, env: i64) {
     if k == N_IN {
         let v = assign_target(nd.a);
         if v >= 0 && !vm_has(g_assigned, v) {
+            let vs = vinfo[v].slot;
+            let vsh = vinfo[v].shape;
+            if nodes[nd.b].k == N_DOTDOT {
+                let lok, lox = gint(nodes[nd.b].a, env, nd.line);
+                let hik, hix = gint(nodes[nd.b].b, env, nd.line);
+                if lok == K_CONST && hik == K_CONST && vint(lox) > vint(hix) { return; }
+                // Scan top of `gk` for ground safe-int scalar bounds on `v` (fixed-size stack arrays for §7.8!).
+                var b_ops: i64[16] = [0; 16];
+                var b_rhs: i64[16] = [0; 16];
+                var b_env: i64[16] = [0; 16];
+                var nb_b: i64 = 0;
+                var scan_asgn = g_assigned;
+                var scan_nint = g_int_vars;
+                let is_sm = dotdot_is_small_int(nd.b, vm_zero(), g_int_vars, g_assigned, 0);
+                vm_set(scan_asgn, v);
+                if is_sm { vm_set(scan_nint, v); }
+                var ki = gk.len - 1;
+                while ki >= gkbase && nb_b < 16 {
+                    let c = gk[ki];
+                    if c.inv < 0 {
+                        let op, rhs = extract_var_bound(c.n, v, g_assigned, vm_zero(), g_int_vars);
+                        if op > 0 { b_ops[nb_b] = op; b_rhs[nb_b] = rhs; b_env[nb_b] = c.env; nb_b += 1; }
+                    }
+                    if !conj_is_error_free(c.n, vm_zero(), scan_nint, scan_asgn, 0) { break; }
+                    scan_nint = conj_update_int_mask(c.n, vm_zero(), scan_nint, scan_asgn);
+                    scan_asgn = vm_or(scan_asgn, act_writes_mask(c.n));
+                    ki -= 1;
+                }
+                let can_unroll = nb_b == 0 && lok == K_CONST && hik == K_CONST && g_unroll > 0
+                    && ((vint(hix) as! u64) - (vint(lox) as! u64)) < (g_unroll as! u64);
+                if !can_unroll {
+                    let lo_t = tmpn();
+                    let hi_t = tmpn();
+                    let emp_t = tmpn();
+                    let iv_t = tmpn();
+                    format(g, "var n", lo_t, ": i64 = "); wint(lok, lox); g.append(";\n");
+                    format(g, "var n", hi_t, ": i64 = "); wint(hik, hix); g.append(";\n");
+                    format(g, "if n", lo_t, " <= n", hi_t, " {\nvar b", emp_t, ": bool = false;\n");
+                    for bi in 0..nb_b {
+                        let op = b_ops[bi];
+                        let rk, rx = gint(b_rhs[bi], b_env[bi], nd.line);
+                        let rt = tmpn();
+                        format(g, "let n", rt, ": i64 = "); wint(rk, rx); g.append(";\n");
+                        if op == 1 {
+                            format(g, "if n", rt, " == (-9223372036854775807 - 1) { b", emp_t, " = true; } else if n", rt, " - 1 < n", hi_t, " { n", hi_t, " = n", rt, " - 1; }\n");
+                        } else if op == 2 {
+                            format(g, "if n", rt, " < n", hi_t, " { n", hi_t, " = n", rt, "; }\n");
+                        } else if op == 3 {
+                            format(g, "if n", rt, " == 9223372036854775807 { b", emp_t, " = true; } else if n", rt, " + 1 > n", lo_t, " { n", lo_t, " = n", rt, " + 1; }\n");
+                        } else if op == 4 {
+                            format(g, "if n", rt, " > n", lo_t, " { n", lo_t, " = n", rt, "; }\n");
+                        } else {
+                            format(g, "if n", rt, " > n", lo_t, " { n", lo_t, " = n", rt, "; }\nif n", rt, " < n", hi_t, " { n", hi_t, " = n", rt, "; }\n");
+                        }
+                    }
+                    format(g, "if !b", emp_t, " && n", lo_t, " <= n", hi_t, " {\nvar n", iv_t, ": i64 = n", lo_t, ";\nloop {\n");
+                    if g_ehit >= 0 { format(g, "if eh", g_ehit, " { break; }\n"); }
+                    let was_int = vm_has(g_int_vars, v);
+                    vm_set(g_assigned, v);
+                    if is_sm { vm_set(g_int_vars, v); }
+                    gstore(v, vsh, vs, 0, K_INT, iv_t, n);
+                    gcont();
+                    vm_clr(g_assigned, v);
+                    if !was_int { vm_clr(g_int_vars, v); }
+                    format(g, "if vio_kind != 0 || n", iv_t, " == n", hi_t, " { break; }\nn", iv_t, " += 1;\n}\n}\n}\n");
+                    return;
+                }
+            }
             let sk, sx = gx(nd.b, env);
             if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(n, "x' in S over a non-set"); g.append("}\n"); }
             if sk == K_CONST && vk(sx) != V_SET { wfail(n, "x' in S over a non-set"); return; }
             vm_set(g_assigned, v);
-            let vs = vinfo[v].slot;
-            let vsh = vinfo[v].shape;
             if sk == K_CONST && vlen(sx) <= g_unroll {
                 for j in 0..vlen(sx) { gstore(v, vsh, vs, 0, K_CONST, velem(sx, j), n); gcont(); }
             } else {
@@ -3003,14 +3341,17 @@ recursive fn ginit_pred(n: i64) -> i64 {
     g_suspend();
     let save_cur = g_cur;
     let save_assigned = g_assigned;
+    let save_int_vars = g_int_vars;
     g_cur = 3;
     g_assigned = vm_zero();
+    g_int_vars = vm_zero();
     initmode = false;
     let bk, bx = gx(n, -1);
     g.append("return ");
     wbool(bk, bx);
     g.append(";\n");
     initmode = true;
+    g_int_vars = save_int_vars;
     g_assigned = save_assigned;
     g_cur = save_cur;
     line_comment(prog, n);
@@ -3022,6 +3363,17 @@ recursive fn ginit_pred(n: i64) -> i64 {
 }
 
 recursive fn gexists(n: i64, i: i64, env: i64) {
+    if i == 0 && nodes[n].n >= 1 && nodes[n].n <= 32 && nodes[n].a >= 0 && nodes[nodes[n].a].k == N_AND {
+        var ep = ExistsPlan {};
+        if plan_exists(n, g_assigned, true, ep) {
+            let op = gemit_exists_guards(ep, -1, env, ep.total_slots);
+            if op >= 0 {
+                gexists_plan_emit(n, 0, env, -1, ep);
+                for _ in 0..op { g.append("}\n"); }
+            }
+            return;
+        }
+    }
     if i == nodes[n].n { ga(nodes[n].a, env); return; }
     let b = kid(n, i);
     let is_tup = nodes[b].c == 1;
@@ -8256,8 +8608,10 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     begin_fn("gen_init", "", init_n);
     initmode = true;
     g_assigned = vm_zero();
+    g_int_vars = vm_zero();
     ga(init_n, -1);
     initmode = false;
+    g_int_vars = vm_zero();
     end_fn();
 
     // Next, partitioned by top-level action disjunct (enables --por, --coverage, --trace _action, DTMC in compiled checkers!)
@@ -8290,6 +8644,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         let a1 = leaf_off[i + 1];
         begin_fn(str("gen_next", i), "", leaf_n[a0]);
         g_assigned = vm_zero();
+        g_int_vars = vm_zero();
         gk.clear();
         gkbase = 0;
         // the conjuncts after the first wait on the continuation stack, as in ga's ∧ (Kahn-sorted for M9 parity!)
@@ -8298,21 +8653,58 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
             var oi = leaf_ord.len - 1;
             while oi >= 1 {
                 let idx = a0 + leaf_ord[oi];
-                gk.push(Cont { n: leaf_n[idx], env: leaf_env[idx] });
+                gk.push(Cont { n: leaf_n[idx], env: leaf_env[idx], inv: -1 });
                 oi -= 1;
             }
             let fidx = a0 + leaf_ord[0];
             ga(leaf_n[fidx], leaf_env[fidx]);
         } else {
             var j = a1 - 1;
-            while j > a0 { gk.push(Cont { n: leaf_n[j], env: leaf_env[j] }); j -= 1; }
+            while j > a0 { gk.push(Cont { n: leaf_n[j], env: leaf_env[j], inv: -1 }); j -= 1; }
             ga(leaf_n[a0], leaf_env[a0]);
         }
         gk.clear();
         end_fn();
     }
+    var jiti_val_keys: i64[>..] = [];
+    var jiti_val_off: i64[>..] = [];
+    var jiti_val_acts: i64[>..] = [];
+    var jiti_defaults: i64[>..] = [];
+    var jiti_disc_v: i64 = -1;
+    var jiti_key_kind: i64 = -1;
+    if na_top > 0 && na_top == act_nodes.len {
+        jiti_disc_v, jiti_key_kind = analyze_jiti_next(jiti_val_keys, jiti_val_off, jiti_val_acts, jiti_defaults);
+    }
+    let use_jiti = jiti_disc_v >= 0 && shapes[vinfo[jiti_disc_v].shape].kind == SH_ATOM;
     prog.append("\nfn hook_next() {\n");
-    for i in 0..nleaves { format(prog, "gen_next", i, "();\nif vio_kind != 0 { return; }\n"); }
+    if use_jiti {
+        let dslot = vinfo[jiti_disc_v].slot;
+        format(prog, "match cur[", dslot, "] {\n");
+        for ki in 0..jiti_val_keys.len {
+            let kv = jiti_val_keys[ki];
+            use_id(kv);
+            format(prog, "c", kv, " => {\n");
+            for idx in jiti_val_off[ki]..jiti_val_off[ki + 1] {
+                let ai = jiti_val_acts[idx];
+                for li in act_leaf_lo[ai]..act_leaf_hi[ai] {
+                    format(prog, "    gen_next", li, "();\n    if vio_kind != 0 { return; }\n");
+                }
+            }
+            prog.append("},\n");
+        }
+        if jiti_key_kind >= 0 {
+            format(prog, "_ => { if vk(cur[", dslot, "]) != ", jiti_key_kind, " && vk(cur[", dslot, "]) != V_MVAL { fail(0, \"comparing values of different kinds\"); } },\n}\n");
+        } else {
+            prog.append("_ => {},\n}\n");
+        }
+        for da in jiti_defaults {
+            for li in act_leaf_lo[da]..act_leaf_hi[da] {
+                format(prog, "gen_next", li, "();\nif vio_kind != 0 { return; }\n");
+            }
+        }
+    } else {
+        for i in 0..nleaves { format(prog, "gen_next", i, "();\nif vio_kind != 0 { return; }\n"); }
+    }
     prog.append("}\n");
     prog.append("\nfn hook_next_action(a: i64) {\nmatch a {\n");
     for ai in 0..na_top {
