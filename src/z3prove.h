@@ -71,6 +71,7 @@ struct ContractProver {
         map<VarDef *, VarDef *> alias;         // `let r .= x` / `.= &x`: r reads x
         map<VarDef *, Z3_ast> u128s;           // cached exact BV128 AST for U128 vars (avoids concat/extract)
         vector<Z3_ast> pc;                     // the path condition, as conjuncts
+        map<size_t, pair<int, int>> pc_lines;  // pc idx -> {fileidx, line} (for cold Vacuous==1 unsat-core blame)
         map<size_t, pair<int, int>> unproved_assert_pc_ids; // pc idx -> (fileidx, line) of unproved assert(P)
         bool pruned_by_abort = false;          // path terminated by reachable assert(false)/abort/exit
         pair<int, int> prune_loc = { 0, 0 };
@@ -2090,7 +2091,10 @@ struct ContractProver {
         if (!si || !v || broken_sealed.count(si)) return;
         for (auto inv : si->invariants) {
             auto p = EvalStructInv(si, v, inv);
-            if (IsBool(p)) st.pc.push_back(p);
+            if (IsBool(p)) {
+                if (inv->line.line > 0) st.pc_lines[st.pc.size()] = { inv->line.fileidx, inv->line.line };
+                st.pc.push_back(p);
+            }
         }
     }
 
@@ -4628,6 +4632,7 @@ struct ContractProver {
     void MergeStates(const State &before, State &thenst, State &elsest, Z3_ast cond) {
         State m;
         m.pc = before.pc;
+        m.pc_lines = before.pc_lines;
         m.unproved_assert_pc_ids = before.unproved_assert_pc_ids;
         m.has_uf = before.has_uf || thenst.has_uf || elsest.has_uf;
         auto learned = [&](State &b, Z3_ast guard) {
@@ -6036,7 +6041,10 @@ struct ContractProver {
         Node *body = nullptr;
         if (w) {
             auto cond = E(w->cond);
-            if (IsBool(cond)) st.pc.push_back(cond);
+            if (IsBool(cond)) {
+                if (w->line.line > 0) st.pc_lines[st.pc.size()] = { w->line.fileidx, w->line.line };
+                st.pc.push_back(cond);
+            }
             body = w->body;
         } else if (auto l = Is<LoopExpr>(n)) {
             body = l->body;
@@ -6401,7 +6409,8 @@ struct ContractProver {
             size_t prev_pc = st.pc.size();
             bool proved_z3 = Judge(ife, cond);
             if (IsBool(cond)) {
-                PushPcWithAdmitPropagation(cond, false, 0, 0);   // the program aborts otherwise
+                auto &ol = ife->Origin()->line;
+                PushPcWithAdmitPropagation(cond, false, ol.fileidx, ol.line);   // the program aborts otherwise
                 if (proved_z3 && st.pc_reach == 1 && st.pc_reach_len == prev_pc && st.pc.size() == prev_pc + 1)
                     st.pc_reach_len = st.pc.size();
             }
@@ -6418,7 +6427,11 @@ struct ContractProver {
         };
         auto before = st;
         size_t then_cond_idx = st.pc.size();
-        if (IsBool(cond)) st.pc.push_back(cond);
+        if (IsBool(cond)) {
+            auto &ol = ife->Origin()->line;
+            if (ol.line > 0) st.pc_lines[then_cond_idx] = { ol.fileidx, ol.line };
+            st.pc.push_back(cond);
+        }
         Z3_ast tv = nullptr, ev = nullptr;
         StructVal tsv, esv;
         bool has_tsv = false, has_esv = false;
@@ -6428,7 +6441,11 @@ struct ContractProver {
         auto thenst = st;
         st = before;
         size_t else_cond_idx = st.pc.size();
-        if (IsBool(cond)) st.pc.push_back(Z3_mk_not(c, cond));
+        if (IsBool(cond)) {
+            auto &ol = ife->Origin()->line;
+            if (ol.line > 0) st.pc_lines[else_cond_idx] = { ol.fileidx, ol.line };
+            st.pc.push_back(Z3_mk_not(c, cond));
+        }
         auto elsegoes = Branch(ife->elseb, ev);
         if (elsegoes && StructInstOf(ife->exprtype)) has_esv = capture_branch_sv(ife->elseb, esv);
         if (ev && ife->elseb) ev = WidenTo(ev, ife->elseb, ife->exprtype);
@@ -6610,6 +6627,7 @@ struct ContractProver {
         }
         State ms;
         ms.pc = before.pc;
+        ms.pc_lines = before.pc_lines;
         ms.unproved_assert_pc_ids = before.unproved_assert_pc_ids;
         ms.has_uf = before.has_uf;
         for (auto &a : surv) if (a.st.has_uf) ms.has_uf = true;
@@ -6881,6 +6899,7 @@ struct ContractProver {
     void PushPcWithExplicitTaint(Z3_ast fact, bool tainted, pair<int, int> loc) {
         size_t idx = st.pc.size();
         st.pc.push_back(fact);
+        if (loc.second > 0) st.pc_lines[idx] = loc;
         if (tainted) st.unproved_assert_pc_ids[idx] = loc;
     }
 
@@ -6895,6 +6914,7 @@ struct ContractProver {
         }
         size_t idx = st.pc.size();
         st.pc.push_back(fact);
+        if (line > 0) st.pc_lines[idx] = { fileidx, line };
         if (tainted) st.unproved_assert_pc_ids[idx] = tloc;
     }
 
@@ -7609,12 +7629,44 @@ struct ContractProver {
             const char *msg = v == 0 ? "proved vacuously: the clause holds for any values"
                             : v == 1 ? "proved vacuously: the check is unreachable"
                             : atcalls ? "proved at every call" : "proved";
+            string full_msg(msg);
+            // `53B-CSR-VERIFY-BLAME`: Cold Vacuous==1 minimal unsat-core line blame (0.0% tax on normal VCs!).
+            if (v == 1 && !st.pc.empty()) {
+                vector<int> vcore;
+                if (Query(Z3_mk_false(c), nullptr, &vcore, nullptr, false) == 0 && !vcore.empty()) {
+                    set<pair<int, int>> locs;
+                    for (int ci : vcore) {
+                        if (ci < 0) continue;
+                        if (auto it = st.pc_lines.find((size_t)ci); it != st.pc_lines.end() && it->second.second > 0)
+                            locs.insert(it->second);
+                        else if (auto ait = st.unproved_assert_pc_ids.find((size_t)ci);
+                                 ait != st.unproved_assert_pc_ids.end() && ait->second.second > 0)
+                            locs.insert(ait->second);
+                    }
+                    if (!locs.empty()) {
+                        full_msg += " (contradicting lines: ";
+                        bool first = true;
+                        for (auto &[fi, ln] : locs) {
+                            if (!first) full_msg += ", ";
+                            first = false;
+                            if (fi != l.fileidx && fi >= 0 && fi < (int)ast.sources.size()) {
+                                const string &fp = ast.sources[fi].first;
+                                auto slash = fp.find_last_of("/\\");
+                                full_msg += (slash == string::npos) ? fp : fp.substr(slash + 1);
+                                full_msg += ":";
+                            }
+                            Append(full_msg, ln);
+                        }
+                        full_msg += ")";
+                    }
+                }
+            }
             vitems.push_back({ l.fileidx, l.line, l.col,
                                v != 2 ? "goose/contract/vacuous" : "goose/contract/proved",
                                v != 2 ? "warning" : "note",
-                               cat(what, " ", msg) });
+                               cat(what, " ", full_msg) });
             NoteBadge(l.fileidx, l.line, v != 2 ? "⚠ vacuous" : "✓ proved", v != 2);
-            Report(ife, what, msg, nullptr);
+            Report(ife, what, full_msg.c_str(), nullptr);
             return;
         }
         (r == 1 ? refuted : unknown)++;

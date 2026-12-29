@@ -63,10 +63,19 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
             }
             return n;
         };
-        // CP-034: Post-optimization thread-divergence taint & static 32-bank SMEM stride check.
-        map<VarDef *, int64_t> tid_stride;     // VarDef -> linear coefficient of tid_x/gid_x/warp_lane (0 if unknown/uniform)
+        // CP-034 + `53B-CSR-VERIFY-BLAME`: Post-optimization converged thread-divergence taint
+        // & affine `a*tid_x + const (mod 32)` coalescing / 32-bank SMEM stride lattice.
+        struct AffineTid32 {
+            bool known = false;
+            bool has_tid = false;
+            bool wrapped_mod32 = false; // true after `& 31` or `% 32` (never mix mod-32 residue with unreduced `has_tid` in +/-)
+            int64_t a = 0;              // coefficient of tid_x / gid_x / warp_lane
+        };
+        map<VarDef *, int64_t> tid_stride;     // VarDef -> linear coefficient of tid_x/gid_x/warp_lane (derived from tid_affine)
+        map<VarDef *, AffineTid32> tid_affine; // VarDef -> affine `a*tid_x + const` lattice element
         map<VarDef *, int64_t> smem_ebytes;    // SharedTile VarDef -> element size in bytes
         set<VarDef *> div_vars;                // variables tainted by per-thread identity or divergent control flow
+        set<VarDef *> all_kernel_vars;         // all VarDefs seen in kernel body (for converged cap & fail-closed guard)
         auto is_gpu_call_name = [](const Call *c, const char *leaf) {
             return c && c->spec && c->spec->sf && c->spec->sf->ns == "gpu" && c->spec->sf->name == leaf;
         };
@@ -90,56 +99,65 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
             int64_t p = (int64_t)(ua * ub);
             return ((a < 0) != (b < 0)) ? -p : p;
         };
-        function<int64_t(Node *)> linear_tid_stride = [&](Node *e) -> int64_t {
-            if (!e) return 0;
-            if (auto ca = Is<AsCast>(e)) return linear_tid_stride(ca->child);
+        function<AffineTid32(Node *)> eval_affine_tid32 = [&](Node *e) -> AffineTid32 {
+            if (!e) return {};
+            if (auto ca = Is<AsCast>(e)) return eval_affine_tid32(ca->child);
+            if (auto il = Is<IntLit>(e); il && !il->uns) {
+                return { true, false, false, 0 };
+            }
             if (auto id = Is<Ident>(e); id && id->vdef) {
-                auto it = tid_stride.find(id->vdef);
-                return it == tid_stride.end() ? 0 : it->second;
+                if (auto it = tid_affine.find(id->vdef); it != tid_affine.end()) return it->second;
+                if (!div_vars.count(id->vdef)) return { true, false, false, 0 }; // uniform offset (stride 0)
+                return {};
             }
             if (auto cl = Is<Call>(e)) {
                 if (is_gpu_call_name(cl, "tid_x") || is_gpu_call_name(cl, "gid_x") || is_gpu_call_name(cl, "warp_lane"))
-                    return 1;
-                return 0;
+                    return { true, true, false, 1 };
+                return {};
             }
             if (auto b = Is<Binary>(e)) {
+                auto l = eval_affine_tid32(b->left);
+                auto r = eval_affine_tid32(b->right);
                 bool ok = true;
-                if (b->op == T_PLUS) {
-                    int64_t r = checked_add64(linear_tid_stride(b->left), linear_tid_stride(b->right), ok);
-                    return ok ? r : 0;
-                }
-                if (b->op == T_MINUS) {
-                    int64_t rs = linear_tid_stride(b->right);
-                    if (rs == INT64_MIN) return 0;
-                    int64_t r = checked_add64(linear_tid_stride(b->left), -rs, ok);
-                    return ok ? r : 0;
-                }
-                if (b->op == T_MUL) {
-                    int64_t ls = linear_tid_stride(b->left), rs = linear_tid_stride(b->right);
-                    if (ls != 0) {
+                if (b->op == T_PLUS && l.known && r.known) {
+                    if (l.has_tid && r.has_tid && (l.wrapped_mod32 || r.wrapped_mod32)) return {};
+                    int64_t na = checked_add64(l.a, r.a, ok);
+                    if (ok) return { true, l.has_tid || r.has_tid, l.wrapped_mod32 || r.wrapped_mod32, na };
+                } else if (b->op == T_MINUS && l.known && r.known && r.a != INT64_MIN) {
+                    if (l.has_tid && r.has_tid && (l.wrapped_mod32 || r.wrapped_mod32)) return {};
+                    int64_t na = checked_add64(l.a, -r.a, ok);
+                    if (ok) return { true, l.has_tid || r.has_tid, l.wrapped_mod32 || r.wrapped_mod32, na };
+                } else if (b->op == T_MUL) {
+                    if (l.known && l.has_tid) {
                         if (auto il = Is<IntLit>(strip_widen_int_cast(b->right)); il && !il->uns) {
-                            int64_t r = checked_mul64(ls, il->val, ok);
-                            return ok ? r : 0;
+                            int64_t na = checked_mul64(l.a, il->val, ok);
+                            if (ok) return { true, true, l.wrapped_mod32, na };
                         }
                     }
-                    if (rs != 0) {
+                    if (r.known && r.has_tid) {
                         if (auto il = Is<IntLit>(strip_widen_int_cast(b->left)); il && !il->uns) {
-                            int64_t r = checked_mul64(rs, il->val, ok);
-                            return ok ? r : 0;
+                            int64_t na = checked_mul64(r.a, il->val, ok);
+                            if (ok) return { true, true, r.wrapped_mod32, na };
                         }
                     }
-                }
-                if (b->op == T_SHL) {
-                    int64_t ls = linear_tid_stride(b->left);
-                    if (ls != 0) {
-                        if (auto il = Is<IntLit>(strip_widen_int_cast(b->right)); il && !il->uns && il->val >= 0 && il->val < 30) {
-                            int64_t r = checked_mul64(ls, (int64_t)1 << il->val, ok);
-                            return ok ? r : 0;
-                        }
+                } else if (b->op == T_SHL && l.known && l.has_tid) {
+                    if (auto il = Is<IntLit>(strip_widen_int_cast(b->right)); il && !il->uns && il->val >= 0 && il->val < 30) {
+                        int64_t f = (int64_t)1 << il->val;
+                        int64_t na = checked_mul64(l.a, f, ok);
+                        if (ok) return { true, true, l.wrapped_mod32, na };
+                    }
+                } else if (b->op == T_BITAND && l.known && l.has_tid) {
+                    if (auto il = Is<IntLit>(strip_widen_int_cast(b->right)); il && !il->uns && il->val == 31) {
+                        // `(a * tid_x + c) & 31` preserves affine lane stride mod 32.
+                        return { true, true, true, l.a & 31 };
+                    }
+                } else if (b->op == T_MOD && l.known && l.has_tid) {
+                    if (auto il = Is<IntLit>(strip_widen_int_cast(b->right)); il && !il->uns && il->val == 32) {
+                        return { true, true, true, l.a & 31 };
                     }
                 }
             }
-            return 0;
+            return {};
         };
         set<VarDef *> wg_div_vars;
         function<bool(Node *)> is_div_expr = [&](Node *e) -> bool {
@@ -210,6 +228,7 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
             if (auto vd = Is<VarDecl>(n)) {
                 for (size_t i = 0; i < vd->defs.size(); i++) {
                     auto def = vd->defs[i];
+                    if (def) all_kernel_vars.insert(def);
                     TypeExpr *elem = nullptr;
                     int64_t cnt = 0;
                     if (Ast::IsSharedTileType(def->type, &elem, &cnt) && elem) {
@@ -223,8 +242,11 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
                     Node *init = i < vd->inits.size() ? vd->inits[i] : nullptr;
                     if (init) {
                         if (!def->isvar && pre_div_depth == 0) {
-                            int64_t st = linear_tid_stride(init);
-                            if (st != 0) tid_stride[def] = st;
+                            auto af = eval_affine_tid32(init);
+                            if (af.known && af.has_tid) {
+                                tid_affine[def] = af;
+                                if (af.a != 0) tid_stride[def] = af.a;
+                            }
                         }
                         if (pre_div_depth > 0 || is_div_expr(init)) {
                             if (div_vars.insert(def).second) taint_changed = true;
@@ -239,7 +261,9 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
                 }
             } else if (auto a = Is<Assign>(n)) {
                 if (auto v = root_vdef(a->lval)) {
+                    all_kernel_vars.insert(v);
                     tid_stride.erase(v);
+                    tid_affine.erase(v);
                     if (pre_div_depth > 0 || is_div_expr(a->rhs)) {
                         if (div_vars.insert(v).second) taint_changed = true;
                     }
@@ -249,7 +273,9 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
                 }
             } else if (auto inc = Is<IncDec>(n)) {
                 if (auto v = root_vdef(inc->lval)) {
+                    all_kernel_vars.insert(v);
                     tid_stride.erase(v);
+                    tid_affine.erase(v);
                     if (pre_div_depth > 0 && div_vars.insert(v).second) taint_changed = true;
                     if (pre_wg_depth > 0 && wg_div_vars.insert(v).second) taint_changed = true;
                 }
@@ -307,11 +333,25 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
             }
             RunChildren(n, pre_scan);
         };
-        for (int pass = 0; pass < 16 && taint_changed; pass++) {
+        // Converged divergence fixpoint (`53B-CSR-VERIFY-BLAME`): eliminates the silent 16-pass
+        // truncation bug! Strictly bounded by lattice height `2*|V| + 16`; fails closed if ever capped.
+        int max_passes = max(64, (int)all_kernel_vars.size() * 2 + 16);
+        for (int pass = 0; pass < max_passes && taint_changed; pass++) {
             taint_changed = false;
             pre_div_depth = 0;
             pre_wg_depth = 0;
+            tid_stride.clear();
+            tid_affine.clear();
             pre_scan(root_sp->body);
+            max_passes = max(max_passes, (int)all_kernel_vars.size() * 2 + 16);
+        }
+        if (taint_changed) {
+            tid_stride.clear();
+            tid_affine.clear();
+            for (auto v : all_kernel_vars) {
+                div_vars.insert(v);
+                wg_div_vars.insert(v);
+            }
         }
         if (uinfo_out) {
             auto &ui = (*uinfo_out)[root_sp];
@@ -431,7 +471,8 @@ inline void VerifyGpuAbortFree(Ast &ast, bool report_errors = true,
                 Node *obj = ix->obj;
                 if (auto d = Is<Dot>(obj)) obj = d->obj;
                 if (auto id = Is<Ident>(obj); id && id->vdef && smem_ebytes.count(id->vdef)) {
-                    int64_t st = linear_tid_stride(ix->idx);
+                    auto af = eval_affine_tid32(ix->idx);
+                    int64_t st = (af.known && af.has_tid) ? af.a : 0;
                     int64_t eb = smem_ebytes[id->vdef];
                     bool mul_ok = (st != INT64_MIN);
                     int64_t abs_st = mul_ok ? (st < 0 ? -st : st) : 0;

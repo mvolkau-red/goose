@@ -254,6 +254,8 @@ struct SecretTaintChecker {
         deque<FnSpec *> worklist;
         unordered_set<FnSpec *> in_worklist;
         unordered_map<FnSpec *, int> visit_count;
+        unordered_set<FnSpec *> capped_specs;
+        unordered_map<FnSpec *, pair<FnSpec *, Line>> taint_caller_hop;
         unordered_map<const Node *, uint64_t> *active_memo = nullptr;
         unordered_set<const Call *> *active_visited_calls = nullptr;
         FnSpec *analyzing_sp = nullptr;
@@ -423,7 +425,25 @@ struct SecretTaintChecker {
             if (sp->sf && IsStdlibSecretInternal(ast, sp->sf)) return;
             ensure_spec_indexed(sp);
             touched_specs.insert(sp);
-            if (visit_count[sp] >= 64) return;
+            if (visit_count[sp] >= 64) {
+                // `53B-CSR-VERIFY-BLAME`: Fail-closed on worklist cap instead of silently dropping taint!
+                if (capped_specs.insert(sp).second) {
+                    auto &rv = ret_deps[sp];
+                    if (rv.size() < sp->rets.size()) rv.resize(sp->rets.size(), 0ULL);
+                    for (auto &d : rv) d |= DEP_SECRET;
+                    auto &ov = out_deps[sp];
+                    if (ov.size() < sp->params.size()) ov.resize(sp->params.size(), 0ULL);
+                    for (size_t pi = 0; pi < sp->params.size(); pi++)
+                        if (IsMutableOutParam(sp->params[pi])) ov[pi] |= DEP_SECRET;
+                    if (auto cit = spec_callers.find(sp); cit != spec_callers.end()) {
+                        for (auto caller : cit->second) {
+                            if (caller && caller != sp && visit_count[caller] < 64 && in_worklist.insert(caller).second)
+                                worklist.push_back(caller);
+                        }
+                    }
+                }
+                return;
+            }
             if (in_worklist.insert(sp).second) worklist.push_back(sp);
         };
         auto enqueue_var_dependents = [&](const VarDef *v, FnSpec *cur_sp) {
@@ -513,8 +533,10 @@ struct SecretTaintChecker {
                 enqueue_summary_callers(sp, added);
             }
         };
-        auto add_caller_sec = [&](FnSpec *sp, size_t pi, bool &changed) {
+        auto add_caller_sec = [&](FnSpec *sp, size_t pi, bool &changed, Line call_ln = {}) {
             if (!sp) return;
+            if (analyzing_sp && analyzing_sp != sp && !taint_caller_hop.count(sp))
+                taint_caller_hop[sp] = { analyzing_sp, call_ln };
             auto wake_captured_readers = [&]() {
                 if (auto oit = owner_captured_readers.find(sp); oit != owner_captured_readers.end()) {
                     for (auto r : oit->second) enqueue(r);
@@ -713,7 +735,7 @@ struct SecretTaintChecker {
                     } else if ((c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED) && c->spec) {
                         size_t a_off = (an.size() == c->spec->params.size() + 1) ? 1 : 0;
                         for (size_t pi = 0; pi < c->spec->params.size() && (pi + a_off) < an.size(); pi++) {
-                            if ((ad[pi + a_off] & cur_act) != 0) add_caller_sec(c->spec, pi, changed);
+                            if ((ad[pi + a_off] & cur_act) != 0) add_caller_sec(c->spec, pi, changed, c->line);
                         }
                     }
                 }
@@ -743,7 +765,7 @@ struct SecretTaintChecker {
                     ad[i] = expr_dep(an[i], cur_sp, changed, propagate_args);
                     if (propagate_args && i < c->spec->params.size()) {
                         auto pm = c->spec->params[i];
-                        if ((ad[i] & cur_act) != 0) add_caller_sec(c->spec, i, changed);
+                        if ((ad[i] & cur_act) != 0) add_caller_sec(c->spec, i, changed, c->line);
                         if (auto id = Is<Ident>(an[i]); id && id->vdef) {
                             for (auto fit = field_deps.lower_bound({ id->vdef, 0 });
                                  fit != field_deps.end() && fit->first.first == id->vdef; ++fit) {
@@ -819,7 +841,7 @@ struct SecretTaintChecker {
                 if (!sp) continue;
                 if (propagate_args) {
                     for (size_t i = 0; i < an.size() && i < sp->params.size(); i++) {
-                        if ((ad[i] & cur_act) != 0) add_caller_sec(sp, i, changed);
+                        if ((ad[i] & cur_act) != 0) add_caller_sec(sp, i, changed, c->line);
                     }
                     auto oit = out_deps.find(sp);
                     if (oit != out_deps.end()) {
@@ -1153,16 +1175,51 @@ struct SecretTaintChecker {
         if (any_secret) purity.has_any_secret = true;
         bool dummy = false;
         set<tuple<int, int, string>> reported;
+        auto fmt_provenance = [&](FnSpec *sp) -> string {
+            if (!sp || !taint_caller_hop.count(sp)) return "";
+            vector<string> hops;
+            unordered_set<FnSpec *> seen;
+            FnSpec *cur = sp;
+            while (cur && hops.size() < 4 && seen.insert(cur).second) {
+                auto it = taint_caller_hop.find(cur);
+                if (it == taint_caller_hop.end()) break;
+                auto [caller, cln] = it->second;
+                if (!caller || !caller->sf) break;
+                hops.push_back(cat(caller->sf->qname, ":", cln.line));
+                cur = caller;
+            }
+            if (hops.empty()) return "";
+            string out = " [via ";
+            for (size_t i = hops.size(); i-- > 0;) {
+                if (i + 1 < hops.size()) out += " -> ";
+                out += hops[i];
+            }
+            out += "]";
+            return out;
+        };
         auto err_once = [&](Line ln, const string &msg) {
             if (reported.insert({ ln.fileidx, ln.line, msg }).second) purity.Error(ln, msg);
         };
+        for (auto csp : capped_specs) {
+            if (csp && csp->sf)
+                err_once(csp->sf->line,
+                         cat("#secret taint violation: fixpoint iteration cap exceeded in `",
+                             csp->sf->qname, "` (fail-closed)"));
+        }
         auto check_sinks = [&](FnSpec *cur_sp, Node *root) {
             unordered_map<const Node *, uint64_t> sink_memo;
             active_memo = &sink_memo;
             active_visited_calls = nullptr;
             uint64_t act = active_mask(cur_sp);
+            string prov = fmt_provenance(cur_sp);
+            bool last_sec_from_param = false;
+            auto err_sink = [&](Line ln, const string &msg) {
+                err_once(ln, (!last_sec_from_param || prov.empty()) ? msg : cat(msg, prov));
+            };
             auto is_sec = [&](Node *e) -> bool {
-                return (expr_dep(e, cur_sp, dummy, false) & act) != 0;
+                uint64_t d = expr_dep(e, cur_sp, dummy, false) & act;
+                last_sec_from_param = (d & ~DEP_SECRET) != 0;
+                return d != 0;
             };
             function<void(Node *)> walk = [&](Node *n) {
                 if (!n) return;
@@ -1180,59 +1237,59 @@ struct SecretTaintChecker {
                             return;
                         }
                         if (is_sec(ife->cond))
-                            err_once(ife->cond->line, "#secret taint violation: secret-dependent unproved runtime contract branch (prove statically with Z3 or use secret::declassify)");
+                            err_sink(ife->cond->line, "#secret taint violation: secret-dependent unproved runtime contract branch (prove statically with Z3 or use secret::declassify)");
                     } else if (auto c = Is<Call>(n); c && c->builtin == B_ASSERT && !c->nobc) {
                         auto an = c->ArgNodes();
                         if (!an.empty() && is_sec(an[0]))
-                            err_once(an[0]->line, "#secret taint violation: secret-dependent unproved runtime assert (prove statically with Z3 or use secret::declassify)");
+                            err_sink(an[0]->line, "#secret taint violation: secret-dependent unproved runtime assert (prove statically with Z3 or use secret::declassify)");
                     }
                     RunChildren(n, walk);
                     return;
                 }
                 if (auto ife = Is<IfExpr>(n)) {
                     if (ife->contract == 0 && is_sec(ife->cond))
-                        err_once(ife->cond->line, "#secret taint violation: secret-dependent branch condition (use ct_select/u64_select or secret::declassify)");
+                        err_sink(ife->cond->line, "#secret taint violation: secret-dependent branch condition (use ct_select/u64_select or secret::declassify)");
                     else if (ife->contract != 0 && is_sec(ife->cond))
                         purity.secret_trap_specs.insert(cur_sp);
                 } else if (auto wh = Is<While>(n)) {
                     if (is_sec(wh->cond))
-                        err_once(wh->cond->line, "#secret taint violation: secret-dependent loop condition");
+                        err_sink(wh->cond->line, "#secret taint violation: secret-dependent loop condition");
                 } else if (auto me = Is<MatchExpr>(n)) {
                     if (is_sec(me->scrutinee))
-                        err_once(me->scrutinee->line, "#secret taint violation: secret-dependent match scrutinee");
+                        err_sink(me->scrutinee->line, "#secret taint violation: secret-dependent match scrutinee");
                     for (auto es : me->extra_scrutinees)
                         if (is_sec(es))
-                            err_once(es->line, "#secret taint violation: secret-dependent match scrutinee");
+                            err_sink(es->line, "#secret taint violation: secret-dependent match scrutinee");
                     for (auto &arm : me->arms)
                         if (arm.guard && is_sec(arm.guard))
-                            err_once(arm.guard->line, "#secret taint violation: secret-dependent match guard");
+                            err_sink(arm.guard->line, "#secret taint violation: secret-dependent match guard");
                 } else if (auto fl = Is<ForLoop>(n)) {
                     if (auto re = Is<RangeExpr>(fl->iter)) {
                         if ((re->lo && is_sec(re->lo)) || (re->hi && is_sec(re->hi)))
-                            err_once(re->line, "#secret taint violation: secret-dependent loop bound");
+                            err_sink(re->line, "#secret taint violation: secret-dependent loop bound");
                     }
                 } else if (auto al = Is<ArrayLit>(n)) {
                     if (al->fillcount && is_sec(al->fillcount))
-                        err_once(al->fillcount->line, "#secret taint violation: secret-dependent array fill count");
+                        err_sink(al->fillcount->line, "#secret taint violation: secret-dependent array fill count");
                 } else if (auto b = Is<Binary>(n)) {
                     if ((b->op == T_ANDAND || b->op == T_OROR) && (is_sec(b->left) || is_sec(b->right))) {
-                        err_once(b->line, "#secret taint violation: secret-dependent short-circuit branch (`&&`/`||`)");
+                        err_sink(b->line, "#secret taint violation: secret-dependent short-circuit branch (`&&`/`||`)");
                     } else if ((b->op == T_DIV || b->op == T_MOD) && (is_sec(b->left) || is_sec(b->right))) {
-                        err_once(b->line, "#secret taint violation: secret-dependent division/modulo (variable-time)");
+                        err_sink(b->line, "#secret taint violation: secret-dependent division/modulo (variable-time)");
                     }
                 } else if (auto a = Is<Assign>(n)) {
                     if ((a->op == T_DIVEQ || a->op == T_MODEQ) && (is_sec(a->lval) || is_sec(a->rhs))) {
-                        err_once(a->line, "#secret taint violation: secret-dependent division/modulo assignment (variable-time)");
+                        err_sink(a->line, "#secret taint violation: secret-dependent division/modulo assignment (variable-time)");
                     }
                 } else if (auto ix = Is<Index>(n)) {
                     if (is_sec(ix->idx))
-                        err_once(ix->idx->line, "#secret taint violation: secret-dependent array index (cache-timing side channel)");
+                        err_sink(ix->idx->line, "#secret taint violation: secret-dependent array index (cache-timing side channel)");
                 } else if (auto se = Is<SliceExpr>(n)) {
                     if ((se->lo && is_sec(se->lo)) || (se->hi && is_sec(se->hi)))
-                        err_once(se->line, "#secret taint violation: secret-dependent slice bound (cache-timing side channel)");
+                        err_sink(se->line, "#secret taint violation: secret-dependent slice bound (cache-timing side channel)");
                 } else if (auto ie = Is<IsExpr>(n)) {
                     if (ie->expr && is_sec(ie->expr))
-                        err_once(ie->expr->line, "#secret taint violation: secret-dependent `is` pattern test");
+                        err_sink(ie->expr->line, "#secret taint violation: secret-dependent `is` pattern test");
                 } else if (auto c = Is<Call>(n)) {
                     auto an = c->ArgNodes();
                     if (c->spec && c->spec->sf && IsExplicitDeclassify(c->spec->sf)) {
@@ -1241,21 +1298,21 @@ struct SecretTaintChecker {
                     if (c->builtin == B_ASSERT && !an.empty() && is_sec(an[0])) {
                         purity.secret_trap_specs.insert(cur_sp);
                     } else if (c->builtin == B_RESIZE && an.size() >= 2 && is_sec(an[1])) {
-                        err_once(an[1]->line, "#secret taint violation: secret-dependent array resize length (timing/length side channel)");
+                        err_sink(an[1]->line, "#secret taint violation: secret-dependent array resize length (timing/length side channel)");
                     } else if (c->builtin == B_EXIT && !an.empty() && is_sec(an[0])) {
-                        err_once(an[0]->line, "#secret taint violation: secret-dependent process exit status");
+                        err_sink(an[0]->line, "#secret taint violation: secret-dependent process exit status");
                     } else if (c->builtin == B_MPUT && !an.empty() && is_sec(an[0])) {
-                        err_once(an[0]->line, "#secret taint violation: secret-dependent mailbox worker id");
+                        err_sink(an[0]->line, "#secret taint violation: secret-dependent mailbox worker id");
                     } else if ((c->builtin == B_THREAD_SPAWN || c->builtin == B_THREAD_SPAWN_CONTAINED) && !c->spec) {
                         for (size_t i = 0; i < an.size(); i++) {
                             if (is_sec(an[i]) || TypeIsSecret(an[i]->exprtype))
-                                err_once(an[i]->line, "#secret taint violation: cannot pass secret-tainted value to indirect thread_spawn");
+                                err_sink(an[i]->line, "#secret taint violation: cannot pass secret-tainted value to indirect thread_spawn");
                         }
                     }
                     if (c->spec && c->spec->sf && IsDirectIoSink(c->spec->sf)) {
                         for (size_t i = 0; i < an.size(); i++) {
                             if (is_sec(an[i]) || TypeIsSecret(an[i]->exprtype)) {
-                                err_once(an[i]->line,
+                                err_sink(an[i]->line,
                                          cat("#secret taint violation: cannot pass secret-tainted value to direct I/O sink `",
                                              c->spec->sf->qname, "` (call secret::declassify explicitly to audit)"));
                             }
@@ -1266,7 +1323,7 @@ struct SecretTaintChecker {
                         size_t start = (c->builtin == B_FORMAT) ? 1 : 0;
                         for (size_t i = start; i < an.size(); i++) {
                             if (is_sec(an[i]) || TypeIsSecret(an[i]->exprtype)) {
-                                err_once(an[i]->line,
+                                err_sink(an[i]->line,
                                          cat("#secret taint violation: cannot pass secret-tainted value to `",
                                              BuiltinByKind(c->builtin).name, "` (call secret::declassify explicitly to audit)"));
                             }

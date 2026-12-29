@@ -13,7 +13,7 @@
 //       --admit-check   (live production wiring of `cert_admit::vsr_admit_node_join` & `cert_admit::s3_dr_admit_restore`!)
 //       --format=text|json|agent (<= 2 KB)
 //       --self-test
-import std, os, fs, proc, binary, blake3, cas, json, comptime, cli;
+import std, os, fs, proc, binary, blake3, cas, json, comptime, cli, csr;
 import gfork_cluster.cert_admit;
 import gfork_mem.sdlc, gfork_mem.sdlc_sm, gfork_mem.sdlc_meta;
 
@@ -313,58 +313,49 @@ fn emit_verif_friction_dedup(root_dir: const u8[:], axis: const u8[:], kind: con
     return gfork_mem::sdlc_emit_inbox(root_dir, ev, eh);
 }
 
-// BFS shortest call-path blame from `start_fn` to any callee holding `new_bits`!
-fn find_cap_blame_path(snap: const CapSnapshot&, start_idx: i64, new_bits: u64, out_path: u8[>..]&) {
+// O(V+E) BFS shortest call-path blame over canonical `stdlib/csr.goose` (`53B-CSR-VERIFY-BLAME`).
+fn find_cap_blame_path_csr(snap: const CapSnapshot&, g: const csr::CsrSlice<u32>&,
+                           gs: csr::GraphScratch&, start_idx: i64, new_bits: u64,
+                           is_tgt: u8[>..]&, path_ids: u32[>..]&, out_path: u8[>..]&) {
     out_path.clear();
     let n = snap.fns.len;
     if start_idx < 0 || start_idx >= n { return; }
-    var par: i64[>..] = [];
-    par.resize(n, -2);
-    var q: i64[>..] = [];
-    par[start_idx] = -1;
-    q.push(start_idx);
-    var hit: i64 = -1;
-    var qh: i64 = 0;
-    while qh < q.len {
-        let u = q[qh]; qh += 1;
-        if u != start_idx && (snap.fns[u].effects & new_bits) != 0 {
-            hit = u;
-            break;
-        }
-        for e in snap.edges {
-            if e.caller == u {
-                let v = e.callee as i64;
-                if v >= 0 && v < n && par[v] == -2 {
-                    par[v] = u;
-                    q.push(v);
-                }
-            }
-        }
+    if is_tgt.len < n { is_tgt.resize(n, 0); }
+    for i in 0..n {
+        is_tgt[i] = if (snap.fns[i].effects & new_bits) != 0 { 1 } else { 0 };
     }
-    if hit < 0 {
+    if !csr::csr_bfs_shortest(g, gs, start_idx as! u32, is_tgt[..n], path_ids) {
         out_path.append(cap_fn_name(snap, start_idx));
         return;
     }
-    var rev: i64[>..] = [];
-    var cur = hit;
-    while cur >= 0 {
-        rev.push(cur);
-        cur = par[cur];
-    }
-    var k = rev.len - 1;
-    while k >= 0 {
-        if k < rev.len - 1 { out_path.append(" -> "); }
-        out_path.append(cap_fn_name(snap, rev[k]));
-        k -= 1;
+    for k in 0..path_ids.len {
+        if k > 0 { out_path.append(" -> "); }
+        out_path.append(cap_fn_name(snap, path_ids[k]));
     }
 }
 
 // Compares base vs head `CapSnapshot`s: flags any function whose effect bitmask strictly escalated!
 fn diff_capability_escalations(base_s: const CapSnapshot&, head_s: const CapSnapshot&, report: u8[>..]&) -> i64 {
     report.clear();
+    let n = head_s.fns.len;
+    var e_src: u32[>..] = [];
+    var e_dst: u32[>..] = [];
+    for e in head_s.edges {
+        let u = e.caller as i64;
+        let v = e.callee as i64;
+        if u >= 0 && u < n && v >= 0 && v < n {
+            e_src.push(u as! u32);
+            e_dst.push(v as! u32);
+        }
+    }
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    let _ = csr::csr_build_directed(g, gs, n, e_src[..], e_dst[..]);
+    var is_tgt: u8[>..] = [];
+    var path_ids: u32[>..] = [];
     var escalations: i64 = 0;
     var bpath: u8[>..] = [];
-    for hi in 0..head_s.fns.len {
+    for hi in 0..n {
         let hnm = cap_fn_name(head_s, hi);
         let heff = head_s.fns[hi].effects;
         if heff == 0 { continue; }
@@ -373,7 +364,7 @@ fn diff_capability_escalations(base_s: const CapSnapshot&, head_s: const CapSnap
                 let added = heff & (~base_s.fns[bi].effects);
                 if added != 0 {
                     escalations += 1;
-                    find_cap_blame_path(head_s, hi, added, bpath);
+                    find_cap_blame_path_csr(head_s, g, gs, hi, added, is_tgt, path_ids, bpath);
                     format(report, "CAP_ESCALATION ", hnm, " +mask=0x");
                     append_hex_u64(report, added, 1);
                     format(report, " blame=[", bpath[..], "]\n");
@@ -884,6 +875,7 @@ fn main() {
         if r_fmt.code != 0 { fmt_fails += 1; format(notes_buf, "FORMAT_FAIL ", r_fmt.err[..], "\n"); }
     }
     // Tier 1/2: Typecheck / `--verdict=full` on target `.goose` files when Tier 0 passed!
+    var agent_diag: u8[>..] = [];
     if tier >= 1 && bidi_hits == 0 && fmt_fails == 0 && files_scan.len > 0 {
         for f in files_scan {
             let r_ck = if tier >= 2 {
@@ -891,7 +883,37 @@ fn main() {
             } else {
                 proc::run([gbin_s, "check", f])
             };
-            if r_ck.code != 0 { check_fails += 1; format(notes_buf, "CHECK_FAIL ", f, "\n"); }
+            let streams: (const u8[:])[2] = [r_ck.err[..], r_ck.out[..]];
+            if r_ck.code != 0 {
+                check_fails += 1;
+                format(notes_buf, "CHECK_FAIL ", f, "\n");
+                // Extract compact 1-line blame (FailureDiag / error / vacuity lines, <=20 tok/fail).
+                var picked = false;
+                for strm in streams {
+                    if picked { break; }
+                    each_split(strm, '\n') { ln_raw =>
+                        if !picked {
+                            let ln = trim(ln_raw);
+                            if find_bytes(ln, "error:") >= 0 || find_bytes(ln, "vacuously") >= 0 ||
+                               find_bytes(ln, "contradicting") >= 0 {
+                                format(agent_diag, "FAIL check ", utf8_trunc(ln, 120), "\n");
+                                picked = true;
+                            }
+                        }
+                    };
+                }
+                if !picked { format(agent_diag, "FAIL check ", f, "\n"); }
+            } else {
+                // Also surface Z3 vacuity blame warnings from either stderr or stdout on --format=agent!
+                for strm in streams {
+                    each_split(strm, '\n') { ln_raw =>
+                        let ln = trim(ln_raw);
+                        if find_bytes(ln, "vacuously") >= 0 || find_bytes(ln, "contradicting lines:") >= 0 {
+                            format(agent_diag, "WARN vacuous ", utf8_trunc(ln, 120), "\n");
+                        }
+                    };
+                }
+            }
         }
     }
 
@@ -912,7 +934,21 @@ fn main() {
     cas::key_hex("sdlc_verify1", pay[..], rkey);
     let _ = cas::put_receipt(rkey[..], "sdlc_verify", ok_all, pay[..]);
 
-    if fmt[..] == "json" || fmt[..] == "agent" {
+    if fmt[..] == "agent" {
+        // Concise 1-line declarative blame format (`<= 20 tok/fail`) for agentic loops.
+        if ok_all {
+            print("PASS tier=", tier, " files=", files_scan.len);
+            if agent_diag.len > 0 { write_stdout(agent_diag[..]); }
+        } else {
+            if bidi_hits > 0 || fmt_fails > 0 {
+                each_split(notes_buf[..], '\n') { nln_raw =>
+                    let nln = trim(nln_raw);
+                    if nln.len > 0 { print("FAIL ", utf8_trunc(nln, 120)); }
+                };
+            }
+            if agent_diag.len > 0 { write_stdout(agent_diag[..]); }
+        }
+    } else if fmt[..] == "json" {
         print(pay[..]);
     } else {
         print("goose sdlc verify: ", if ok_all { "PASS" } else { "FAIL" },

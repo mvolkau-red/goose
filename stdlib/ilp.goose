@@ -1,7 +1,7 @@
 // Mechanical Sympathy Tier A-Tooling: ILP / MLP prefetch pipeline, `#align(128)`
 // cooperative shard-local `SingleFlight` request coalescing, and O(1)-rotating
 // 2-generation `time::MonoNs` `RollingSet` (0 allocs after init, SimClock-safe).
-import std, time;
+import std, time, csr;
 
 namespace ilp;
 
@@ -800,51 +800,25 @@ fn credit_decide(w: CreditWindow&, policy: OverflowPolicy, rope: DbrRope&,
     };
 }
 
-// Acyclic-by-Construction synchronous push DAG validator (Kahn's O(V+E) topological sort over CSR adjacency).
+// Acyclic-by-Construction synchronous push DAG validator via canonical `stdlib/csr.goose` O(V+E) Kahn sort.
 // Feedback loops MUST re-enter the WAL asynchronously with an `_idem` key — never synchronous push cycles!
 fn dag_is_acyclic(n_nodes: i64, edges_u: const i64[:], edges_v: const i64[:]) -> bool {
     if n_nodes < 0 || edges_u.len != edges_v.len { return false; }
     if n_nodes == 0 { return edges_u.len == 0; }
-    let m = edges_u.len;
-    var indeg: i64[>..] = [];
-    var head: i64[>..] = [];
-    indeg.resize(n_nodes, 0);
-    head.resize(n_nodes + 1, 0);
-    for i in 0..m {
+    var src: u32[>..] = [];
+    var dst: u32[>..] = [];
+    for i in 0..edges_u.len {
         let u = edges_u[i];
         let v = edges_v[i];
         if u < 0 || u >= n_nodes || v < 0 || v >= n_nodes || u == v { return false; }
-        indeg[v] += 1;
-        head[u + 1] += 1;
+        src.push(u as! u32);
+        dst.push(v as! u32);
     }
-    for n in 0..n_nodes { head[n + 1] += head[n]; }
-    var cur: i64[>..] = [];
-    cur.resize(n_nodes, 0);
-    for n in 0..n_nodes { cur[n] = head[n]; }
-    var adj: i64[>..] = [];
-    adj.resize(m, 0);
-    for i in 0..m {
-        let u = edges_u[i];
-        adj[cur[u]] = edges_v[i];
-        cur[u] += 1;
-    }
-    var q: i64[>..] = [];
-    for n in 0..n_nodes {
-        if indeg[n] == 0 { q.push(n); }
-    }
-    var qh: i64 = 0;
-    var visited: i64 = 0;
-    while qh < q.len {
-        let u = q[qh];
-        qh += 1;
-        visited += 1;
-        for ei in head[u]..head[u + 1] {
-            let v = adj[ei];
-            indeg[v] -= 1;
-            if indeg[v] == 0 { q.push(v); }
-        }
-    }
-    return visited == n_nodes;
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    var ord: u32[>..] = [];
+    if !csr::csr_build_directed(g, gs, n_nodes, src[..], dst[..]) { return false; }
+    return csr::csr_topo_sort(g, gs, ord);
 }
 
 // ============================================================================

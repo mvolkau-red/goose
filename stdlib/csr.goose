@@ -125,3 +125,379 @@ fn slice_init_scatter<T>(c: CsrSlice<T>&, counts: const u32[:], write_pos: u32[:
     c.data.clear();
     c.data.resize(acc, fill);
 }
+
+// ============================================================================
+// Stage 53B (`53B-CSR-VERIFY-BLAME`): Canonical Zero-Alloc CSR Graph Kernel
+// ============================================================================
+// Reusable scratch buffers with generation-stamped `vis` (`O(1)` reset, 0 per-query alloc)
+// powering 6 canonical graph algorithms over `CsrSlice<u32>`:
+//   1. `csr_build_directed`  — O(V+E) scatter construction
+//   2. `csr_transpose`       — O(V+E) reverse adjacency graph
+//   3. `csr_bfs_shortest`    — O(V+E) shortest witness path to any target in `is_target`
+//   4. `csr_bfs_cone`        — O(V+E) multi-source reachability cone w/ optional stop firewall + parents
+//   5. `csr_tarjan_scc`      — O(V+E) iterative stack-safe Tarjan strongly connected components
+//   6. `csr_shortest_cycle`  — SCC-pruned bounded BFS shortest elementary cycle
+//   7. `csr_topo_sort`       — O(V+E) Kahn topological sort with cycle detection
+
+root struct GraphScratch {
+    gen:       u32      = 0,
+    vis:       u32[>..] = [],
+    parent:    i32[>..] = [],
+    queue:     u32[>..] = [],
+    counts:    u32[>..] = [],
+    write_pos: u32[>..] = [],
+    // Iterative Tarjan SCC scratch:
+    disc:      i32[>..] = [],
+    low:       i32[>..] = [],
+    on_stk:    u8[>..]  = [],
+    stk:       u32[>..] = [],
+    call_u:    u32[>..] = [],
+    call_ei:   u32[>..] = [],
+    // Shortest-cycle scratch:
+    cyc_comp:  u32[>..] = [],
+    cyc_sizes: u32[>..] = [],
+    cyc_dist:  i32[>..] = [],
+}
+
+// O(1) generation bump for `s.vis` (handles u32 wraparound cleanly).
+fn scratch_next_gen(s: GraphScratch&, n: i64) {
+    if n < 0 { return; }
+    if s.vis.len < n { s.vis.resize(n, 0); }
+    if s.parent.len < n { s.parent.resize(n, -1); }
+    if s.gen == 0xFFFFFFFF {
+        for i in 0..s.vis.len { s.vis[i] = 0; }
+        s.gen = 1;
+    } else {
+        s.gen += 1;
+    }
+}
+
+// Build directed CSR adjacency list over vertices `0..n-1` from parallel edge arrays `(src, dst)`.
+// Returns false on invalid `n`, mismatched lengths, or any out-of-range vertex index.
+fn csr_build_directed(g: CsrSlice<u32>&, s: GraphScratch&, n: i64,
+                      src: const u32[:], dst: const u32[:]) -> bool {
+    if n < 0 || n > 0x7FFFFFFF || src.len != dst.len { return false; }
+    if s.counts.len < n { s.counts.resize(n, 0); }
+    if s.write_pos.len < n { s.write_pos.resize(n, 0); }
+    for i in 0..n { s.counts[i] = 0; }
+    let nu = n as! u32;
+    for e in 0..src.len {
+        let u = src[e];
+        let v = dst[e];
+        if u >= nu || v >= nu { return false; }
+        s.counts[u] += 1;
+    }
+    slice_init_scatter(g, s.counts[..n], s.write_pos[..n], 0);
+    for e in 0..src.len {
+        let u = src[e];
+        let pos = s.write_pos[u];
+        g.data[pos] = dst[e];
+        s.write_pos[u] = pos + 1;
+    }
+    return true;
+}
+
+// Transpose directed CSR graph `g` (`u -> v`) into `rev` (`v -> u`) in O(V+E).
+fn csr_transpose(g: const CsrSlice<u32>&, rev: CsrSlice<u32>&, s: GraphScratch&) {
+    let n = slice_len(g);
+    if n <= 0 { slice_clear(rev); return; }
+    if s.counts.len < n { s.counts.resize(n, 0); }
+    if s.write_pos.len < n { s.write_pos.resize(n, 0); }
+    for i in 0..n { s.counts[i] = 0; }
+    let nu = n as! u32;
+    let m = g.offs[n] as i64;
+    for ei in 0..m {
+        let v = g.data[ei];
+        if v < nu { s.counts[v] += 1; }
+    }
+    slice_init_scatter(rev, s.counts[..n], s.write_pos[..n], 0);
+    for u in 0..n {
+        let lo = g.offs[u];
+        let hi = g.offs[u + 1];
+        for ei in lo..hi {
+            let v = g.data[ei];
+            if v < nu {
+                let pos = s.write_pos[v];
+                rev.data[pos] = u as! u32;
+                s.write_pos[v] = pos + 1;
+            }
+        }
+    }
+}
+
+// Reconstruct forward path `[seed, ..., target]` from the most recent `csr_bfs_*` call on `s`.
+fn csr_reconstruct_path(s: const GraphScratch&, target: u32, path_out: u32[>..]&) -> bool {
+    path_out.clear();
+    let t = target as i64;
+    if t < 0 || t >= s.vis.len || s.vis[t] != s.gen { return false; }
+    var cur: i32 = target as! i32;
+    var steps: i64 = 0;
+    let lim = s.vis.len + 1;
+    while cur >= 0 && steps < lim {
+        path_out.push(cur as! u32);
+        cur = s.parent[cur];
+        steps += 1;
+    }
+    // Reverse in place to seed -> ... -> target order.
+    var l: i64 = 0;
+    var r: i64 = path_out.len - 1;
+    while l < r {
+        let tmp = path_out[l];
+        path_out[l] = path_out[r];
+        path_out[r] = tmp;
+        l += 1;
+        r -= 1;
+    }
+    return path_out.len > 0;
+}
+
+// O(V+E) BFS shortest path from `start` to the nearest vertex `v` with `is_target[v] != 0`.
+fn csr_bfs_shortest(g: const CsrSlice<u32>&, s: GraphScratch&, start: u32,
+                    is_target: const u8[:], path_out: u32[>..]&,
+                    allow_self: bool = false) -> bool {
+    path_out.clear();
+    let n = slice_len(g);
+    if n <= 0 || start >= n { return false; }
+    scratch_next_gen(s, n);
+    let gen = s.gen;
+    s.queue.clear();
+    s.vis[start] = gen;
+    s.parent[start] = -1;
+    if allow_self && start < is_target.len && is_target[start] != 0 {
+        path_out.push(start);
+        return true;
+    }
+    s.queue.push(start);
+    let nu = n as! u32;
+    var qh: i64 = 0;
+    while qh < s.queue.len {
+        let u = s.queue[qh];
+        qh += 1;
+        let lo = g.offs[u];
+        let hi = g.offs[u + 1];
+        for ei in lo..hi {
+            let v = g.data[ei];
+            if v >= nu || s.vis[v] == gen { continue; }
+            s.vis[v] = gen;
+            s.parent[v] = u as! i32;
+            if v < is_target.len && is_target[v] != 0 {
+                return csr_reconstruct_path(s, v, path_out);
+            }
+            s.queue.push(v);
+        }
+    }
+    return false;
+}
+
+// O(V+E) multi-source BFS reachability cone with optional stop firewall (`stop_mask[u] != 0`
+// visits `u` without expanding `u`'s outgoing edges). Records `s.parent` & `s.vis == s.gen`
+// so callers get O(1) membership checks and shortest-path witnesses via `csr_reconstruct_path`.
+fn csr_bfs_cone(g: const CsrSlice<u32>&, s: GraphScratch&, seeds: const u32[:],
+                stop_mask: const u8[:], visited_out: u32[>..]&) {
+    visited_out.clear();
+    let n = slice_len(g);
+    if n <= 0 { return; }
+    scratch_next_gen(s, n);
+    let gen = s.gen;
+    let nu = n as! u32;
+    for sd in seeds {
+        if sd < nu && s.vis[sd] != gen {
+            s.vis[sd] = gen;
+            s.parent[sd] = -1;
+            visited_out.push(sd);
+        }
+    }
+    var qh: i64 = 0;
+    while qh < visited_out.len {
+        let u = visited_out[qh];
+        qh += 1;
+        if u < stop_mask.len && stop_mask[u] != 0 { continue; }
+        let lo = g.offs[u];
+        let hi = g.offs[u + 1];
+        for ei in lo..hi {
+            let v = g.data[ei];
+            if v >= nu || s.vis[v] == gen { continue; }
+            s.vis[v] = gen;
+            s.parent[v] = u as! i32;
+            visited_out.push(v);
+        }
+    }
+}
+
+// O(V+E) iterative stack-safe Tarjan strongly connected components.
+// Populates `comp_id[0..n]` (0..n_scc-1 in reverse topological order) and `comp_sizes[0..n_scc]`.
+fn csr_tarjan_scc(g: const CsrSlice<u32>&, s: GraphScratch&,
+                  comp_id: u32[>..]&, comp_sizes: u32[>..]&) -> i64 {
+    comp_id.clear();
+    comp_sizes.clear();
+    let n = slice_len(g);
+    if n <= 0 { return 0; }
+    comp_id.resize(n, 0);
+    if s.disc.len < n { s.disc.resize(n, -1); }
+    if s.low.len < n { s.low.resize(n, 0); }
+    if s.on_stk.len < n { s.on_stk.resize(n, 0); }
+    for i in 0..n {
+        s.disc[i] = -1;
+        s.low[i] = 0;
+        s.on_stk[i] = 0;
+    }
+    s.stk.clear();
+    s.call_u.clear();
+    s.call_ei.clear();
+    let nu = n as! u32;
+    var timer: i32 = 0;
+    for root in 0..n {
+        if s.disc[root] >= 0 { continue; }
+        let ru = root as! u32;
+        s.disc[ru] = timer;
+        s.low[ru] = timer;
+        timer += 1;
+        s.stk.push(ru);
+        s.on_stk[ru] = 1;
+        s.call_u.push(ru);
+        s.call_ei.push(g.offs[ru]);
+        while s.call_u.len > 0 {
+            let top = s.call_u.len - 1;
+            let u = s.call_u[top];
+            let ei = s.call_ei[top];
+            let hi = g.offs[u + 1];
+            if ei < hi {
+                s.call_ei[top] = ei + 1;
+                let v = g.data[ei];
+                if v >= nu { continue; }
+                if s.disc[v] < 0 {
+                    s.disc[v] = timer;
+                    s.low[v] = timer;
+                    timer += 1;
+                    s.stk.push(v);
+                    s.on_stk[v] = 1;
+                    s.call_u.push(v);
+                    s.call_ei.push(g.offs[v]);
+                } else if s.on_stk[v] != 0 {
+                    if s.disc[v] < s.low[u] { s.low[u] = s.disc[v]; }
+                }
+            } else {
+                let _ = s.call_u.pop();
+                let _ = s.call_ei.pop();
+                if s.call_u.len > 0 {
+                    let pu = s.call_u[s.call_u.len - 1];
+                    if s.low[u] < s.low[pu] { s.low[pu] = s.low[u]; }
+                }
+                if s.low[u] == s.disc[u] {
+                    let cid = comp_sizes.len as! u32;
+                    var csz: u32 = 0;
+                    loop {
+                        let w = s.stk.pop();
+                        s.on_stk[w] = 0;
+                        comp_id[w] = cid;
+                        csz += 1;
+                        if w == u { break; }
+                    }
+                    comp_sizes.push(csz);
+                }
+            }
+        }
+    }
+    return comp_sizes.len;
+}
+
+// SCC-pruned bounded BFS returning the shortest elementary cycle `[u0, u1, ..., u0]`.
+// Returns false iff `g` is a DAG (0 cycles, including 0 self-loops).
+fn csr_shortest_cycle(g: const CsrSlice<u32>&, s: GraphScratch&, cycle_out: u32[>..]&) -> bool {
+    cycle_out.clear();
+    let n = slice_len(g);
+    if n <= 0 { return false; }
+    let nu = n as! u32;
+    // Fast-path self-loop (length-1 cycle `[u, u]`).
+    for u in 0..n {
+        let lo = g.offs[u];
+        let hi = g.offs[u + 1];
+        for ei in lo..hi {
+            if g.data[ei] == (u as! u32) {
+                cycle_out.push(u as! u32);
+                cycle_out.push(u as! u32);
+                return true;
+            }
+        }
+    }
+    let _ = csr_tarjan_scc(g, s, s.cyc_comp, s.cyc_sizes);
+    if s.cyc_dist.len < n { s.cyc_dist.resize(n, 0); }
+    var best_len: i32 = 0x7FFFFFFF;
+    for start in 0..n {
+        let cid = s.cyc_comp[start];
+        if s.cyc_sizes[cid] <= 1 { continue; }
+        scratch_next_gen(s, n);
+        let gen = s.gen;
+        let su = start as! u32;
+        s.queue.clear();
+        s.vis[su] = gen;
+        s.parent[su] = -1;
+        s.cyc_dist[su] = 0;
+        s.queue.push(su);
+        var qh: i64 = 0;
+        var found = false;
+        var back_u: u32 = 0;
+        while qh < s.queue.len && !found {
+            let u = s.queue[qh];
+            qh += 1;
+            let du = s.cyc_dist[u];
+            if du + 1 >= best_len { break; }
+            let lo = g.offs[u];
+            let hi = g.offs[u + 1];
+            for ei in lo..hi {
+                let v = g.data[ei];
+                if v >= nu || s.cyc_comp[v] != cid { continue; }
+                if v == su {
+                    best_len = du + 1;
+                    back_u = u;
+                    found = true;
+                    break;
+                }
+                if s.vis[v] != gen {
+                    s.vis[v] = gen;
+                    s.parent[v] = u as! i32;
+                    s.cyc_dist[v] = du + 1;
+                    s.queue.push(v);
+                }
+            }
+        }
+        if found {
+            let _ = csr_reconstruct_path(s, back_u, cycle_out);
+            cycle_out.push(su);
+            if best_len <= 2 { return true; }
+        }
+    }
+    return cycle_out.len > 0;
+}
+
+// O(V+E) Kahn topological sort over `CsrSlice<u32>`. Returns true iff DAG (`order_out.len == n`).
+fn csr_topo_sort(g: const CsrSlice<u32>&, s: GraphScratch&, order_out: u32[>..]&) -> bool {
+    order_out.clear();
+    let n = slice_len(g);
+    if n <= 0 { return true; }
+    if s.counts.len < n { s.counts.resize(n, 0); }
+    for i in 0..n { s.counts[i] = 0; }
+    let nu = n as! u32;
+    let m = g.offs[n] as i64;
+    for ei in 0..m {
+        let v = g.data[ei];
+        if v < nu { s.counts[v] += 1; }
+    }
+    for i in 0..n {
+        if s.counts[i] == 0 { order_out.push(i as! u32); }
+    }
+    var qh: i64 = 0;
+    while qh < order_out.len {
+        let u = order_out[qh];
+        qh += 1;
+        let lo = g.offs[u];
+        let hi = g.offs[u + 1];
+        for ei in lo..hi {
+            let v = g.data[ei];
+            if v >= nu { continue; }
+            s.counts[v] -= 1;
+            if s.counts[v] == 0 { order_out.push(v); }
+        }
+    }
+    return order_out.len == n;
+}

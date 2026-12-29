@@ -56,9 +56,10 @@ pure fn fn_key_hash(name: const u8[:], file: const u8[:], line: i64) -> u64 {
     return h;
 }
 
-// Parse ONE fail-closed `GFTBLv1\0` slab and merge functions, call edges & todo() stubs into `(str_pool, fns, fn_map)`.
+// Parse ONE fail-closed `GFTBLv1\0` slab and merge functions, call edges & todo() stubs into `(str_pool, fns, fn_map, edge_src, edge_dst)`.
 fn ingest_gftbl_slab(slab: const u8[:], root_is_test: bool, str_pool: u8[>..]&,
-                     fns: ScanFn[>..]&, fn_map: dictionary<u64, i64>&) -> bool {
+                     fns: ScanFn[>..]&, fn_map: dictionary<u64, i64>&,
+                     edge_src: u32[>..]&, edge_dst: u32[>..]&) -> bool {
     if slab.len < 48 { return false; }
     let dig = blake3::hash(slab[40..]);
     var pool_off: i64 = 0;
@@ -134,6 +135,8 @@ fn ingest_gftbl_slab(slab: const u8[:], root_is_test: bool, str_pool: u8[>..]&,
             let g_caller = local_to_global[caller];
             let g_callee = local_to_global[callee];
             if g_caller == g_callee { continue; }
+            edge_src.push(g_caller as! u32);
+            edge_dst.push(g_callee as! u32);
             if local_is_test[caller] != 0 {
                 fns[g_callee].test_callers += 1;
             } else {
@@ -177,7 +180,8 @@ fn check_sim_mirage(file_p: const u8[:]) -> bool {
 
 fn scan_one_file(gbin_s: const u8[:], p: const u8[:], scan_sim: bool,
                  sim_mirages: csr::CsrBytes&, str_pool: u8[>..]&,
-                 fns: ScanFn[>..]&, fn_map: dictionary<u64, i64>&) -> bool {
+                 fns: ScanFn[>..]&, fn_map: dictionary<u64, i64>&,
+                 edge_src: u32[>..]&, edge_dst: u32[>..]&) -> bool {
     if scan_sim && check_sim_mirage(p) {
         var sm: u8[>..] = []; norm_path(p, sm);
         let _ = csr::csr_push(sim_mirages, sm[..]);
@@ -186,7 +190,7 @@ fn scan_one_file(gbin_s: const u8[:], p: const u8[:], scan_sim: bool,
     var serr: u8[>..] = [];
     let rc = proc::run_args([gbin_s, "query", "tables", p, "--table=fns,call_edges,body_nodes", "--format=slab"],
                             slab, serr, "", "", 30000);
-    return rc == 0 && ingest_gftbl_slab(slab[..], is_test_path(p), str_pool, fns, fn_map);
+    return rc == 0 && ingest_gftbl_slab(slab[..], is_test_path(p), str_pool, fns, fn_map, edge_src, edge_dst);
 }
 
 fn main() {
@@ -229,8 +233,10 @@ fn main() {
         var sfns: ScanFn[>..] = [];
         var smap = dictionary<u64, i64> {};
         var ssim = csr::CsrBytes {};
-        assert(!scan_one_file(gbin_s, ".work/__nonexistent_conf_scan_file__.goose", false, ssim, sp, sfns, smap));
-        assert(scan_one_file(gbin_s, "tools/conformance_scan.goose", false, ssim, sp, sfns, smap));
+        var ses: u32[>..] = [];
+        var sed: u32[>..] = [];
+        assert(!scan_one_file(gbin_s, ".work/__nonexistent_conf_scan_file__.goose", false, ssim, sp, sfns, smap, ses, sed));
+        assert(scan_one_file(gbin_s, "tools/conformance_scan.goose", false, ssim, sp, sfns, smap, ses, sed));
         assert(sfns.len > 0);
         if as_json {
             print("{\"schema\":\"gfork.conformance.v1\",\"self_test\":true,\"ok\":true,\"fns\":", sfns.len, "}");
@@ -243,6 +249,8 @@ fn main() {
     var str_pool: u8[>..] = [];
     var fns: ScanFn[>..] = [];
     var fn_map = dictionary<u64, i64> {};
+    var edge_src: u32[>..] = [];
+    var edge_dst: u32[>..] = [];
     var sim_mirages = csr::CsrBytes {};
     var scanned_files: i64 = 0;
     var failed_explicit: i64 = 0;
@@ -254,7 +262,7 @@ fn main() {
                 each_split(listing[..], '\n') { p_raw =>
                     let p = trim(p_raw);
                     if ends_with(p, ".goose") {
-                        if scan_one_file(gbin_s, p, scan_sim, sim_mirages, str_pool, fns, fn_map) {
+                        if scan_one_file(gbin_s, p, scan_sim, sim_mirages, str_pool, fns, fn_map, edge_src, edge_dst) {
                             scanned_files += 1;
                         } else {
                             failed_explicit += 1;
@@ -265,7 +273,7 @@ fn main() {
                 failed_explicit += 1;
             }
         } else if file_exists(tgt) {
-            if scan_one_file(gbin_s, tgt, scan_sim, sim_mirages, str_pool, fns, fn_map) {
+            if scan_one_file(gbin_s, tgt, scan_sim, sim_mirages, str_pool, fns, fn_map, edge_src, edge_dst) {
                 scanned_files += 1;
             } else {
                 failed_explicit += 1;
@@ -276,10 +284,86 @@ fn main() {
         }
     }
 
-    var dead_idx:      i64[>..] = [];
-    var test_only_idx: i64[>..] = [];
-    var stub_idx:      i64[>..] = [];
-    for fi in 0..fns.len {
+    // `53B-CSR-VERIFY-BLAME`: Transitive dead-cycle & test-only-chain (`test -> A -> B`) detection
+    // over the unified call graph via canonical `stdlib/csr.goose` (`csr_tarjan_scc` + `csr_bfs_cone`).
+    let nfns = fns.len;
+    var prod_reach: u8[>..] = [];
+    var test_reach: u8[>..] = [];
+    var in_dead_cyc: u8[>..] = [];
+    prod_reach.resize(nfns, 0);
+    test_reach.resize(nfns, 0);
+    in_dead_cyc.resize(nfns, 0);
+    var has_prod_roots = false;
+    var has_test_roots = false;
+    if nfns > 0 {
+        var cg = csr::CsrSlice<u32> {};
+        var cgs = csr::GraphScratch {};
+        if csr::csr_build_directed(cg, cgs, nfns, edge_src[..], edge_dst[..]) {
+            var prod_seeds: u32[>..] = [];
+            var test_seeds: u32[>..] = [];
+            for fi in 0..nfns {
+                let ff = fn_file(str_pool[..], fns[fi]);
+                let fnm = fn_name(str_pool[..], fns[fi]);
+                let is_t = is_test_path(ff);
+                if is_t {
+                    test_seeds.push(fi as! u32);
+                } else if fnm == "main" || (fns[fi].flags & 2) != 0 || !is_pkg_or_stdlib(ff) {
+                    prod_seeds.push(fi as! u32);
+                }
+            }
+            let empty_stop: u8[>..] = [];
+            var vis_out: u32[>..] = [];
+            if prod_seeds.len > 0 {
+                has_prod_roots = true;
+                csr::csr_bfs_cone(cg, cgs, prod_seeds[..], empty_stop[..], vis_out);
+                for v in vis_out { prod_reach[v] = 1; }
+            }
+            if test_seeds.len > 0 {
+                has_test_roots = true;
+                csr::csr_bfs_cone(cg, cgs, test_seeds[..], empty_stop[..], vis_out);
+                for v in vis_out { test_reach[v] = 1; }
+            }
+            // Dead-cycle detection: non-trivial SCC (`comp_sizes[c] > 1`) unreachable from any
+            // prod/test entrypoint (also catches dead wrapper -> dead cycle); falls back to 0
+            // external incoming edges when no prod/test roots exist in the scanned set.
+            var comp_id: u32[>..] = [];
+            var comp_sz: u32[>..] = [];
+            let nscc = csr::csr_tarjan_scc(cg, cgs, comp_id, comp_sz);
+            if nscc > 0 {
+                if has_prod_roots || has_test_roots {
+                    for fi in 0..nfns {
+                        let c = comp_id[fi];
+                        if comp_sz[c] > 1 && prod_reach[fi] == 0 && test_reach[fi] == 0 {
+                            in_dead_cyc[fi] = 1;
+                        }
+                    }
+                } else {
+                    var scc_ext_in: u8[>..] = [];
+                    scc_ext_in.resize(nscc, 0);
+                    for e in 0..edge_src.len {
+                        let cu = comp_id[edge_src[e]];
+                        let cv = comp_id[edge_dst[e]];
+                        if cu != cv { scc_ext_in[cv] = 1; }
+                    }
+                    for fi in 0..nfns {
+                        let c = comp_id[fi];
+                        let fnm = fn_name(str_pool[..], fns[fi]);
+                        if fnm == "main" || (fns[fi].flags & 2) != 0 { scc_ext_in[c] = 1; }
+                    }
+                    for fi in 0..nfns {
+                        let c = comp_id[fi];
+                        if comp_sz[c] > 1 && scc_ext_in[c] == 0 { in_dead_cyc[fi] = 1; }
+                    }
+                }
+            }
+        }
+    }
+
+    var dead_idx:       i64[>..] = [];
+    var dead_cycle_idx: i64[>..] = [];
+    var test_only_idx:  i64[>..] = [];
+    var stub_idx:       i64[>..] = [];
+    for fi in 0..nfns {
         let f = fns[fi];
         let ff = fn_file(str_pool[..], f);
         let fnm = fn_name(str_pool[..], f);
@@ -288,8 +372,12 @@ fn main() {
         if (f.flags & 1) != 0 { continue; } // skip `extern fn` declarations
         if f.has_todo { stub_idx.push(fi); }
         if !is_pkg_or_stdlib(ff) && filter_pkg.len == 0 { continue; }
-        if f.prod_callers == 0 && f.test_callers > 0 {
+        let trans_test_only = has_test_roots && test_reach[fi] != 0 && prod_reach[fi] == 0;
+        if (f.prod_callers == 0 && f.test_callers > 0) || trans_test_only {
             test_only_idx.push(fi);
+        } else if in_dead_cyc[fi] != 0 {
+            dead_cycle_idx.push(fi);
+            dead_idx.push(fi);
         } else if f.prod_callers == 0 && f.test_callers == 0 {
             dead_idx.push(fi);
         }
@@ -300,7 +388,8 @@ fn main() {
     var rcpt_pay: u8[>..] = [];
     format(rcpt_pay, "{\"schema\":\"gfork.conformance.v1\",\"scanned_files\":", scanned_files,
            ",\"failed_files\":", failed_explicit, ",\"total_fns\":", fns.len,
-           ",\"dead_count\":", dead_idx.len, ",\"test_only_count\":", test_only_idx.len,
+           ",\"dead_count\":", dead_idx.len, ",\"dead_cycle_count\":", dead_cycle_idx.len,
+           ",\"test_only_count\":", test_only_idx.len,
            ",\"stub_count\":", stub_idx.len, ",\"sim_mirage_count\":", n_sim, "}");
     var rkey: u8[>..] = [];
     cas::key_hex("conformance_scan1", rcpt_pay[..], rkey);
@@ -312,6 +401,7 @@ fn main() {
                ",\"failed_files\":", failed_explicit,
                ",\"total_fns\":", fns.len,
                ",\"dead_count\":", dead_idx.len,
+               ",\"dead_cycle_count\":", dead_cycle_idx.len,
                ",\"test_only_count\":", test_only_idx.len,
                ",\"stub_count\":", stub_idx.len,
                ",\"sim_mirage_count\":", n_sim,
@@ -348,7 +438,8 @@ fn main() {
         out.append("]}\n");
     } else {
         format(out, "conformance_scan: files=", scanned_files, " failed=", failed_explicit,
-               " fns=", fns.len, " dead=", dead_idx.len, " test_only=", test_only_idx.len,
+               " fns=", fns.len, " dead=", dead_idx.len, " dead_cycles=", dead_cycle_idx.len,
+               " test_only=", test_only_idx.len,
                " stubs=", stub_idx.len, " sim_mirages=", n_sim, "\n");
         for k in 0..min(test_only_idx.len, 25) {
             let f = fns[test_only_idx[k]];
