@@ -18,6 +18,9 @@ import spec;
 import trace_ir;
 import tcp;
 import tls_crypto;
+import zstd;
+import gzip;
+import json;
 
 namespace http_client;
 
@@ -443,6 +446,7 @@ struct RequestOpts {
     ca_pem:             const u8[:]   = "",
     client_cert_pem:    const u8[:]   = "",
     client_key_pem:     const u8[:]   = "",
+    auto_decompress:    bool          = true,
     trace:              log::TraceCtx = log::TraceCtx {},
 }
 
@@ -540,12 +544,34 @@ fn parse_url_any(url: const u8[:], allow_local: bool, out: ParsedUrl&, err: u8[>
     return true;
 }
 
+// RFC 9110 §5.6.3 OWS trimmer: strips SP and HTAB ONLY (never `\r`!).
+pure fn trim_ht_sp(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t') { a += 1; }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') { b -= 1; }
+    return s[a..b];
+}
+
+pure fn trim_ht_sp_right(s: const u8[:]) -> const u8[:] {
+    var b = s.len;
+    while b > 0 && (s[b - 1] == ' ' || s[b - 1] == '\t') { b -= 1; }
+    return s[..b];
+}
+
 pure fn trim_ows(s: const u8[:]) -> const u8[:] {
     var a: i64 = 0;
     var b = s.len;
     while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r') { a += 1; }
     while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r') { b -= 1; }
     return s[a..b];
+}
+
+pure fn has_cr_or_lf(s: const u8[:]) -> bool {
+    for b in s {
+        if b == '\r' || b == '\n' { return true; }
+    }
+    return false;
 }
 
 // Case-insensitive header lookup over raw `\r\n`-delimited header block.
@@ -572,7 +598,7 @@ fn find_header_end(buf: const u8[:]) -> i64 {
 }
 
 fn parse_dec_i64(s: const u8[:]) -> i64, bool {
-    let t = trim_ows(s);
+    let t = trim_ht_sp(s);
     if t.len == 0 || t.len > 18 { return 0, false; }
     var v: i64 = 0;
     for b in t {
@@ -582,34 +608,69 @@ fn parse_dec_i64(s: const u8[:]) -> i64, bool {
     return v, true;
 }
 
-// Decodes RFC 9112 §7.1 chunked transfer coding, requiring final CRLF after `0\r\n` + optional trailers.
+// RFC 9112 §7.1 strict chunk-size line parser:
+// - forbids leading OWS before chunk-size hex digits
+// - forbids bare CR/LF and CTLs in chunk-ext
+// - permits optional BWS (SP/HTAB) only before `;` chunk-ext delimiter
+pure fn parse_chunk_size_line(line: const u8[:]) -> i64, bool {
+    if line.len == 0 || has_cr_or_lf(line) { return 0, false; }
+    let semi = find_byte(line, ';');
+    let sz_raw = if semi >= 0 { line[..semi] } else { line };
+    if semi >= 0 && !is_valid_header_value(line[semi + 1..]) { return 0, false; }
+    if sz_raw.len == 0 || ascii::hex_value(sz_raw[0]) < 0 { return 0, false; }
+    let sz_s = if semi >= 0 { trim_ht_sp_right(sz_raw) } else { sz_raw };
+    if sz_s.len == 0 || sz_s.len > 15 { return 0, false; }
+    var sz: i64 = 0;
+    for b in sz_s {
+        let d = ascii::hex_value(b);
+        if d < 0 { return 0, false; }
+        sz = (sz << 4) | d;
+    }
+    return sz, true;
+}
+
+// Strict RFC 9112 §7.1.2 trailer field line validation (no bare CR/LF, no obs-fold, valid token: value).
+pure fn valid_trailer_line(line: const u8[:]) -> bool {
+    if line.len == 0 || line[0] == ' ' || line[0] == '\t' || has_cr_or_lf(line) { return false; }
+    let col = find_byte(line, ':');
+    if col <= 0 { return false; }
+    if !is_http_token(line[..col]) { return false; }
+    return is_valid_header_value(trim_ht_sp(line[col + 1..]));
+}
+
+const MAX_CHUNK_TRAILERS: i64 = 64;
+const MAX_INTERIM_1XX:    i64 = 16;
+
+// Decodes RFC 9112 §7.1 chunked transfer coding, requiring final CRLF after `0\r\n` + optional valid trailers.
 // Returns `(consumed_bytes, complete, ok)` — `complete == false && ok == true` means more bytes are needed.
 fn decode_chunked_consumed(raw: const u8[:], max_bytes: i64, out: u8[>..]&) -> i64, bool, bool {
     out.clear();
     var p: i64 = 0;
     loop {
         let rel_crlf = find(raw[p..], "\r\n");
-        if rel_crlf < 0 { return p, false, true; }
-        let e = p + rel_crlf;
-        var sz_end = e;
-        let semi = find_byte(raw[p..e], ';');
-        if semi >= 0 { sz_end = p + semi; }
-        let sz_s = trim_ows(raw[p..sz_end]);
-        if sz_s.len == 0 || sz_s.len > 15 { return p, false, false; }
-        var sz: i64 = 0;
-        for b in sz_s {
-            let d = ascii::hex_value(b);
-            if d < 0 { return p, false, false; }
-            sz = (sz << 4) | d;
+        if rel_crlf < 0 {
+            if has_cr_or_lf(raw[p..]) && raw[raw.len - 1] != '\r' { return p, false, false; }
+            return p, false, true;
         }
+        let e = p + rel_crlf;
+        let sz, ok_sz = parse_chunk_size_line(raw[p..e]);
+        if !ok_sz { return p, false, false; }
         p = e + 2;
         if sz == 0 {
-            // Skip optional trailer lines until the terminating empty line `\r\n`.
+            // Validate optional trailer lines (capped at MAX_CHUNK_TRAILERS) until empty line `\r\n`.
+            var n_trail: i64 = 0;
             loop {
-                if p + 1 >= raw.len { return p, false, true; }
-                if raw[p] == '\r' && raw[p + 1] == '\n' { return p + 2, true, true; }
+                if p >= raw.len { return p, false, true; }
+                if p + 1 < raw.len && raw[p] == '\r' && raw[p + 1] == '\n' { return p + 2, true, true; }
                 let t_rel = find(raw[p..], "\r\n");
-                if t_rel < 0 { return p, false, true; }
+                if t_rel < 0 {
+                    if has_cr_or_lf(raw[p..]) && raw[raw.len - 1] != '\r' { return p, false, false; }
+                    return p, false, true;
+                }
+                n_trail += 1;
+                if n_trail > MAX_CHUNK_TRAILERS || !valid_trailer_line(raw[p..p + t_rel]) {
+                    return p, false, false;
+                }
                 p += t_rel + 2;
             }
         }
@@ -639,78 +700,101 @@ struct FramingInfo {
     hdr_start:   i64  = 0,
 }
 
-// Parses status line + framing headers (skipping any 1xx interim responses).
-// Returns `(have_headers, info, err_msg)`.
+// Parses status line + framing headers (skipping up to 16 valid HTTP/1.1 1xx interim responses;
+// rejects unsolicited 101, 1xx on HTTP/1.0, bare CR/LF, obs-fold, SP before `:`, and duplicate CL!).
+// Returns `have_headers`.
 fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64,
                             info: FramingInfo&, err: u8[>..]&) -> bool {
     info = FramingInfo {};
     err.clear();
     var base: i64 = 0;
+    var interim_cnt: i64 = 0;
     loop {
         let rel_end = find_header_end(raw[base..]);
         if rel_end < 0 { return false; }
         let hend = base + rel_end;
         let head = raw[base..hend - 4];
-        let nl0 = find_byte(head, '\n');
-        let nl = if nl0 < 0 { head.len } else { nl0 };
-        let sline = trim_ows(head[..nl]);
-        if sline.len < 12 || !eq_ignore_ascii_case(sline[..5], "HTTP/") {
+        let crlf = find(head, "\r\n");
+        let sline = if crlf >= 0 { head[..crlf] } else { head };
+        if has_cr_or_lf(sline) {
+            err.append("bare CR/LF in HTTP status line");
+            return true;
+        }
+        // RFC 9112 §4: exact case-sensitive `HTTP/1.1 ` or `HTTP/1.0 ` + 3 digits + optional SP + reason-phrase.
+        if sline.len < 12 || (sline[..9] != "HTTP/1.1 " && sline[..9] != "HTTP/1.0 ") {
             err.append("invalid HTTP status line");
             return true;
         }
-        let sp1 = find_byte(sline, ' ');
-        if sp1 < 0 || sp1 + 4 > sline.len {
-            err.append("missing HTTP status code");
-            return true;
-        }
-        // RFC 9112 §4: status-code is exactly 3 digits followed by SP or EOL.
-        if sp1 + 4 < sline.len && sline[sp1 + 4] != ' ' {
+        if sline.len > 12 && sline[12] != ' ' {
             err.append("bad HTTP status code delimiter");
             return true;
         }
-        let sc, ok_sc = parse_dec_i64(sline[sp1 + 1..sp1 + 4]);
+        if sline.len > 13 && !is_valid_header_value(sline[13..]) {
+            err.append("invalid HTTP reason phrase");
+            return true;
+        }
+        let sc, ok_sc = parse_dec_i64(sline[9..12]);
         if !ok_sc || sc < 100 || sc > 599 {
             err.append("bad HTTP status code");
             return true;
         }
-        // Skip 1xx interim responses (e.g. 100 Continue, 103 Early Hints) except 101.
-        if sc >= 100 && sc < 200 && sc != 101 {
-            base = hend;
-            continue;
+        let is_http10 = sline[7] == '0';
+        // Reject unsolicited 101 Switching Protocols (client never sent Upgrade; never mark ok or pool!).
+        if sc == 101 {
+            err.append("unsolicited 101 Switching Protocols response");
+            return true;
         }
-        let hblk = if nl + 1 < head.len { head[nl + 1..] } else { "" };
+        let hblk = if crlf >= 0 { head[crlf + 2..] } else { "" };
         var has_cl = false;
         var cl_val: i64 = 0;
         var has_te = false;
-        let is_http10 = sline.len >= 8 && sline[5] == '1' && sline[6] == '.' && sline[7] == '0';
         var saw_ka = false;
         var saw_close = false;
         var p: i64 = 0;
         while p < hblk.len {
-            let rel_e = find_byte(hblk[p..], '\n');
+            let rel_e = find(hblk[p..], "\r\n");
             let e = if rel_e < 0 { hblk.len } else { p + rel_e };
-            let line = trim_ows(hblk[p..e]);
-            p = if e < hblk.len { e + 1 } else { e };
+            let line = hblk[p..e];
+            p = if rel_e < 0 { hblk.len } else { e + 2 };
+            if has_cr_or_lf(line) {
+                err.append("bare CR/LF in HTTP header");
+                return true;
+            }
+            if line.len == 0 || line[0] == ' ' || line[0] == '\t' {
+                err.append("obs-fold or empty HTTP header line");
+                return true;
+            }
             let col = find_byte(line, ':');
-            if col <= 0 { continue; }
-            let hname = trim_ows(line[..col]);
-            let hval = trim_ows(line[col + 1..]);
+            if col <= 0 {
+                err.append("malformed HTTP header line");
+                return true;
+            }
+            let hname = line[..col];
+            if !is_http_token(hname) {
+                err.append("invalid HTTP header name");
+                return true;
+            }
+            let hval = trim_ht_sp(line[col + 1..]);
+            if !is_valid_header_value(hval) {
+                err.append("invalid HTTP header value");
+                return true;
+            }
             if hname.len == 14 && (load_le64(hname, 0) | 0x0020202020202020) == 0x2D746E65746E6F63 &&
                eq_ignore_ascii_case(hname[8..], "length") {
+                if has_cl {
+                    err.append("conflicting/duplicate Content-Length headers");
+                    return true;
+                }
                 let cv, ok_cv = parse_dec_i64(hval);
                 if !ok_cv || cv < 0 || (method != "HEAD" && cv > max_body) {
                     err.append("invalid or oversized Content-Length");
-                    return true;
-                }
-                if has_cl && cv != cl_val {
-                    err.append("conflicting duplicate Content-Length headers");
                     return true;
                 }
                 has_cl = true;
                 cl_val = cv;
             } else if hname.len == 17 && (load_le64(hname, 0) | 0x2020202020202020) == 0x726566736E617274 &&
                       eq_ignore_ascii_case(hname[8..], "-encoding") {
-                if has_te || hval.len != 7 || !eq_ignore_ascii_case(hval, "chunked") {
+                if is_http10 || has_te || hval.len != 7 || !eq_ignore_ascii_case(hval, "chunked") {
                     err.append("unsupported or duplicate Transfer-Encoding");
                     return true;
                 }
@@ -720,7 +804,7 @@ fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64
                 while cp < hval.len {
                     let cm = find_byte(hval[cp..], ',');
                     let ce = if cm < 0 { hval.len } else { cp + cm };
-                    let tok = trim_ows(hval[cp..ce]);
+                    let tok = trim_ht_sp(hval[cp..ce]);
                     if eq_ignore_ascii_case(tok, "close") { saw_close = true; }
                     else if eq_ignore_ascii_case(tok, "keep-alive") { saw_ka = true; }
                     cp = if cm < 0 { hval.len } else { ce + 1 };
@@ -731,11 +815,34 @@ fn inspect_response_headers(raw: const u8[:], method: const u8[:], max_body: i64
             err.append("ambiguous response with both Transfer-Encoding and Content-Length");
             return true;
         }
+        // RFC 9112 §6.1/§6.3: 1xx & 204 MUST NOT carry Content-Length or Transfer-Encoding (defeats pool smuggling!).
+        if ((sc >= 100 && sc < 200) || sc == 204) && (has_cl || has_te) {
+            err.append("forbidden framing header on 1xx/204 response");
+            return true;
+        }
+        if sc == 304 && has_te {
+            err.append("forbidden Transfer-Encoding on 304 response");
+            return true;
+        }
+        // Skip valid HTTP/1.1 1xx interim responses (100 Continue, 103 Early Hints), bounded <= 16.
+        if sc >= 100 && sc < 200 {
+            if is_http10 {
+                err.append("1xx interim response forbidden on HTTP/1.0");
+                return true;
+            }
+            interim_cnt += 1;
+            if interim_cnt > MAX_INTERIM_1XX {
+                err.append("too many 1xx interim responses");
+                return true;
+            }
+            base = hend;
+            continue;
+        }
         info.valid = true;
         info.status = sc;
-        info.hdr_start = if nl + 1 < head.len { base + nl + 1 } else { hend - 4 };
+        info.hdr_start = if crlf >= 0 { base + crlf + 2 } else { hend - 4 };
         info.hdr_end = hend;
-        info.bodyless = method == "HEAD" || sc == 204 || sc == 304 || (sc >= 100 && sc < 200);
+        info.bodyless = method == "HEAD" || sc == 204 || sc == 304;
         info.is_chunked = has_te;
         info.has_cl = has_cl;
         info.conn_close = saw_close || (is_http10 && !saw_ka);
@@ -750,6 +857,7 @@ struct RecvFraming {
     fi:             FramingInfo = FramingInfo {},
     chunk_pos:      i64         = 0, // offset inside `raw[fi.hdr_end..]`
     chunk_body_len: i64         = 0,
+    trailer_count:  i64         = 0,
     in_trailers:    bool        = false,
     complete:       bool        = false,
 }
@@ -757,6 +865,7 @@ struct RecvFraming {
 fn recv_framing_advance(st: RecvFraming&, raw: const u8[:], method: const u8[:], max_body: i64) -> bool {
     if st.complete { return true; }
     if !st.headers_seen {
+        if find_header_end(raw) < 0 { return false; }
         var err: u8[>..] = [];
         if !inspect_response_headers(raw, method, max_body, st.fi, err) { return false; }
         st.headers_seen = true;
@@ -773,30 +882,38 @@ fn recv_framing_advance(st: RecvFraming&, raw: const u8[:], method: const u8[:],
     if st.fi.is_chunked {
         loop {
             if st.in_trailers {
-                if st.chunk_pos + 1 >= body.len { return false; }
-                if body[st.chunk_pos] == '\r' && body[st.chunk_pos + 1] == '\n' {
+                if st.chunk_pos >= body.len { return false; }
+                if st.chunk_pos + 1 < body.len && body[st.chunk_pos] == '\r' && body[st.chunk_pos + 1] == '\n' {
                     st.complete = true;
                     return true;
                 }
                 let rel_te = find(body[st.chunk_pos..], "\r\n");
-                if rel_te < 0 { return false; }
+                if rel_te < 0 {
+                    if has_cr_or_lf(body[st.chunk_pos..]) && body[body.len - 1] != '\r' {
+                        st.complete = true;
+                        return true;
+                    }
+                    return false;
+                }
+                st.trailer_count += 1;
+                if st.trailer_count > MAX_CHUNK_TRAILERS || !valid_trailer_line(body[st.chunk_pos..st.chunk_pos + rel_te]) {
+                    st.complete = true;
+                    return true;
+                }
                 st.chunk_pos = st.chunk_pos + rel_te + 2;
                 continue;
             }
             let rel_e = find(body[st.chunk_pos..], "\r\n");
-            if rel_e < 0 { return false; }
-            let e = st.chunk_pos + rel_e;
-            var sz_end = e;
-            let semi = find_byte(body[st.chunk_pos..e], ';');
-            if semi >= 0 { sz_end = st.chunk_pos + semi; }
-            let sz_s = trim_ows(body[st.chunk_pos..sz_end]);
-            if sz_s.len == 0 || sz_s.len > 15 { st.complete = true; return true; }
-            var sz: i64 = 0;
-            for b in sz_s {
-                let d = ascii::hex_value(b);
-                if d < 0 { st.complete = true; return true; }
-                sz = (sz << 4) | d;
+            if rel_e < 0 {
+                if st.chunk_pos < body.len && has_cr_or_lf(body[st.chunk_pos..]) && body[body.len - 1] != '\r' {
+                    st.complete = true;
+                    return true;
+                }
+                return false;
             }
+            let e = st.chunk_pos + rel_e;
+            let sz, ok_sz = parse_chunk_size_line(body[st.chunk_pos..e]);
+            if !ok_sz { st.complete = true; return true; }
             let data_start = e + 2;
             if sz == 0 {
                 st.chunk_pos = data_start;
@@ -811,6 +928,66 @@ fn recv_framing_advance(st: RecvFraming&, raw: const u8[:], method: const u8[:],
         }
     }
     return false;
+}
+
+// Transparent bounded `Content-Encoding` decompression (`zstd` / `gzip` only — NO `br`!).
+// Rejects stacked encodings (`depth > 1`), unknown codings, and zip-bombs exceeding `max_body`.
+fn maybe_decompress_response(raw_headers: const u8[:], method: const u8[:], status: i64, max_body: i64,
+                             opts: const RequestOpts&, has_custom_ae: bool, has_range: bool,
+                             body: u8[>..]&, err: u8[>..]&) -> bool {
+    if !opts.auto_decompress || has_custom_ae || has_range || method == "HEAD" ||
+       status == 204 || status == 304 || body.len == 0 {
+        return true;
+    }
+    var enc_kind: i64 = 0; // 0=none, 1=zstd, 2=gzip
+    var depth: i64 = 0;
+    var p: i64 = 0;
+    while p < raw_headers.len {
+        let rel_e = find(raw_headers[p..], "\r\n");
+        let e = if rel_e < 0 { raw_headers.len } else { p + rel_e };
+        let line = raw_headers[p..e];
+        p = if rel_e < 0 { raw_headers.len } else { e + 2 };
+        let col = find_byte(line, ':');
+        if col <= 0 { continue; }
+        let hname = trim_ht_sp(line[..col]);
+        if !eq_ignore_ascii_case(hname, "content-encoding") { continue; }
+        let hval = trim_ht_sp(line[col + 1..]);
+        var cp: i64 = 0;
+        while cp < hval.len {
+            let cm = find_byte(hval[cp..], ',');
+            let ce = if cm < 0 { hval.len } else { cp + cm };
+            let tok = trim_ht_sp(hval[cp..ce]);
+            cp = if cm < 0 { hval.len } else { ce + 1 };
+            if tok.len == 0 || eq_ignore_ascii_case(tok, "identity") { continue; }
+            depth += 1;
+            if depth > 1 {
+                err.append("stacked Content-Encoding rejected");
+                return false;
+            }
+            if eq_ignore_ascii_case(tok, "zstd") {
+                enc_kind = 1;
+            } else if eq_ignore_ascii_case(tok, "gzip") || eq_ignore_ascii_case(tok, "x-gzip") {
+                enc_kind = 2;
+            } else {
+                err.append("unsupported Content-Encoding");
+                return false;
+            }
+        }
+    }
+    if enc_kind == 0 { return true; }
+    var dec: u8[>..] = [];
+    let ok_dec = if enc_kind == 1 {
+        zstd::decompress(body[..], dec, max_body)
+    } else {
+        gzip::decompress(body[..], dec, max_body)
+    };
+    if !ok_dec || dec.len > max_body {
+        err.append("response decompression failed or exceeded max_response_bytes");
+        return false;
+    }
+    body.clear();
+    if dec.len > 0 { body.append(dec[..]); }
+    return true;
 }
 
 // Drains ALL queued ciphertext from TLS `wbio` to TCP (loops past 16 MiB drain cap).
@@ -876,6 +1053,8 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
     req.append("\r\nConnection: close\r\nUser-Agent: gfork-http/1.0\r\n");
 
     var has_traceparent = false;
+    var has_accept_enc = false;
+    var has_range = false;
     for h in hdrs {
         if !is_http_token(h.name) || !is_valid_header_value(h.value) {
             resp.err.append("invalid header name or CR/LF/CTL in header value");
@@ -889,6 +1068,9 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
                     resp.err.append("caller cannot override framing header (Host/Connection/Transfer-Encoding/Content-Length)");
                     return;
                 }
+            },
+            5 => {
+                if eq_ignore_ascii_case(h.name, "range") { has_range = true; }
             },
             6 => {
                 if eq_ignore_ascii_case(h.name, "cookie") {
@@ -918,6 +1100,9 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
                     return;
                 }
             },
+            15 => {
+                if eq_ignore_ascii_case(h.name, "accept-encoding") { has_accept_enc = true; }
+            },
             17 => {
                 if eq_ignore_ascii_case(h.name, "transfer-encoding") {
                     resp.err.append("caller cannot override framing header (Host/Connection/Transfer-Encoding/Content-Length)");
@@ -936,6 +1121,9 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
         req.append(": ");
         req.append(h.value);
         req.append("\r\n");
+    }
+    if opts.auto_decompress && !has_accept_enc && !has_range && method != "HEAD" {
+        req.append("Accept-Encoding: zstd, gzip\r\n");
     }
     if !has_traceparent && log::trace_valid(opts.trace) {
         req.append("traceparent: ");
@@ -1164,6 +1352,10 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
             return;
         }
         resp.body.append(raw_body);
+    }
+    if !maybe_decompress_response(resp.headers[..], method, fi.status, max_body, opts,
+                                  has_accept_enc, has_range, resp.body, resp.err) {
+        return;
     }
     resp.ok = true;
 }
@@ -1591,6 +1783,8 @@ fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Head
     if pu.port != def_port { req.push(':'); format(req, pu.port); }
     req.append("\r\nConnection: keep-alive\r\nUser-Agent: gfork-http/1.0\r\n");
     var has_tp = false;
+    var has_accept_enc = false;
+    var has_range = false;
     for h in hdrs {
         if !is_http_token(h.name) || !is_valid_header_value(h.value) {
             resp.err.append("invalid header name or value"); return;
@@ -1605,7 +1799,12 @@ fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Head
         }
         if method_rewritten_get && eq_ignore_ascii_case(h.name, "content-type") { continue; }
         if eq_ignore_ascii_case(h.name, "traceparent") { has_tp = true; }
+        else if eq_ignore_ascii_case(h.name, "accept-encoding") { has_accept_enc = true; }
+        else if eq_ignore_ascii_case(h.name, "range") { has_range = true; }
         req.append(h.name); req.append(": "); req.append(h.value); req.append("\r\n");
+    }
+    if opts.auto_decompress && !has_accept_enc && !has_range && method != "HEAD" {
+        req.append("Accept-Encoding: zstd, gzip\r\n");
     }
     if !has_tp && log::trace_valid(opts.trace) {
         req.append("traceparent: "); let _ = log::format_traceparent(req, opts.trace); req.append("\r\n");
@@ -1833,6 +2032,12 @@ fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Head
             }
             if raw_body.len > 0 { resp.body.append(raw_body); }
         }
+        if !maybe_decompress_response(resp.headers[..], method, fi.status, max_body, opts,
+                                      has_accept_enc, has_range, resp.body, resp.err) {
+            if th != 0 { tls_crypto::raw_conn_free(th); }
+            let _ = tcp::close(sock);
+            return;
+        }
         let t_done = now_mono();
         resp.ttfb_ms = if saw_first { (t_first.ns - t_send.ns) / time::NS_PER_MS } else { (t_done.ns - t_send.ns) / time::NS_PER_MS };
         resp.total_ms = (t_done.ns - now0.ns) / time::NS_PER_MS;
@@ -1903,4 +2108,83 @@ fn post(url: const u8[:], body: const u8[:], resp: Response&,
     var cache = DnsCache {};
     request("POST", url, hdrs[..], body, opts, cache, resp);
     return resp.ok;
+}
+
+// Typed JSON GET/POST helpers (`53C-WEB-BATTERIES`): require 2xx status and valid JSON decode.
+fn get_json<T>(url: const u8[:], out: T&, resp: Response&,
+               opts: RequestOpts = RequestOpts {}) -> bool
+    #requires is_struct<T>, "http_client::get_json requires a struct type"
+{
+    let hdrs: Header[1] = [Header { name: "Accept", value: "application/json" }];
+    var cache = DnsCache {};
+    request("GET", url, hdrs[..], "", opts, cache, resp);
+    if !resp.ok || resp.status < 200 || resp.status >= 300 { return false; }
+    if !json::decode<T>(resp.body[..], out) {
+        resp.ok = false;
+        resp.err.append("invalid JSON response body");
+        return false;
+    }
+    return true;
+}
+
+fn post_json<Req, Resp>(url: const u8[:], req_val: const Req&, out: Resp&, resp: Response&,
+                        opts: RequestOpts = RequestOpts {}) -> bool
+    #requires is_struct<Req> && is_struct<Resp>, "http_client::post_json requires struct types"
+{
+    var body: u8[>..] = [];
+    json::encode<Req>(body, req_val);
+    let hdrs: Header[2] = [
+        Header { name: "Content-Type", value: "application/json" },
+        Header { name: "Accept", value: "application/json" },
+    ];
+    var cache = DnsCache {};
+    request("POST", url, hdrs[..], body[..], opts, cache, resp);
+    if !resp.ok || resp.status < 200 || resp.status >= 300 { return false; }
+    if !json::decode<Resp>(resp.body[..], out) {
+        resp.ok = false;
+        resp.err.append("invalid JSON response body");
+        return false;
+    }
+    return true;
+}
+
+// Pooled VictoriaStack push helpers (`53C-WEB-BATTERIES`): inherit `opts.allow_local = false` by default!
+fn append_endpoint_url(base_url: const u8[:], suffix: const u8[:], out: u8[>..]&) {
+    out.clear();
+    var b = base_url;
+    while b.len > 0 && b[b.len - 1] == '/' { b = b[..b.len - 1]; }
+    out.append(b);
+    out.append(suffix);
+}
+
+fn push_victoria_metrics(base_url: const u8[:], prom_text: const u8[:],
+                         pool: HttpConnPool&, cache: DnsCache&, resp: Response&,
+                         opts: RequestOpts = RequestOpts {}) -> bool {
+    var ep: u8[>..] = [];
+    append_endpoint_url(base_url, "/api/v1/import/prometheus", ep);
+    let hdrs: Header[1] = [Header { name: "Content-Type", value: "text/plain; version=0.0.4" }];
+    request_pooled("POST", ep[..], hdrs[..], prom_text, opts, cache, pool, resp);
+    return resp.ok && resp.status >= 200 && resp.status < 300;
+}
+
+fn push_victoria_logs(base_url: const u8[:], jsonl: const u8[:],
+                      pool: HttpConnPool&, cache: DnsCache&, resp: Response&,
+                      opts: RequestOpts = RequestOpts {}) -> bool {
+    var ep: u8[>..] = [];
+    append_endpoint_url(base_url, "/insert/jsonline?_msg_field=msg&_time_field=ts", ep);
+    let hdrs: Header[1] = [Header { name: "Content-Type", value: "application/stream+json" }];
+    request_pooled("POST", ep[..], hdrs[..], jsonl, opts, cache, pool, resp);
+    return resp.ok && resp.status >= 200 && resp.status < 300;
+}
+
+fn push_victoria_traces(base_url: const u8[:], service_name: const u8[:], tlog: const trace_ir::TraceLog&,
+                        pool: HttpConnPool&, cache: DnsCache&, resp: Response&,
+                        opts: RequestOpts = RequestOpts {}) -> bool {
+    var ep: u8[>..] = [];
+    append_endpoint_url(base_url, "/insert/opentelemetry/v1/traces", ep);
+    var payload: u8[>..] = [];
+    trace_ir::emit_otlp_json(tlog, service_name, payload);
+    let hdrs: Header[1] = [Header { name: "Content-Type", value: "application/json" }];
+    request_pooled("POST", ep[..], hdrs[..], payload[..], opts, cache, pool, resp);
+    return resp.ok && resp.status >= 200 && resp.status < 300;
 }

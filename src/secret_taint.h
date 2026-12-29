@@ -41,10 +41,13 @@ struct SecretTaintChecker {
                pfx("goose_tls_ed25519_") || pfx("goose_tls_kdf_");
     }
 
-    // `53A-SEC-TAINT`: Direct OS/FS/Net/KV I/O sinks that MUST reject raw `#secret` arguments.
+    // `53A-SEC-TAINT` + `53C-WEB-BATTERIES`: Direct OS/FS/Net/KV/Observability I/O sinks
+    // that MUST reject raw `#secret` arguments.
     static bool IsDirectIoSink(const SFunction *sf) {
         if (!sf) return false;
         string_view q = sf->qname;
+        auto pfx = [&](string_view p) { return q.size() >= p.size() && q.substr(0, p.size()) == p; };
+        if (pfx("metrics::") || pfx("trace_ir::") || pfx("log::")) return true;
         return q == "write_file" || q == "write_file_atomic" || q == "write_stdout" ||
                q == "write_stderr" || q == "append_file" ||
                q == "file_write_raw" || q == "child_write_raw" ||

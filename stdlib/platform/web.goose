@@ -23,10 +23,10 @@ fn prelude(p: Params) {
 // `emit_router()` now lives in `stdlib/web_routes.goose` (shared by `#platform web` and composable `web::p()`).
 fn entry(p: Params) {
     emit_router();
-    emit("struct __WebWorkerInit { port: i64, writer_tid: i64, db_engine: i64, max_conns: i64, allow_quit: bool, use_db: bool, enable_gz: bool, host: u8[], db_path: u8[], tls_cert: u8[], tls_key: u8[], tls_ca: u8[] }\n");
+    emit("struct __WebWorkerInit { port: i64, writer_tid: i64, db_engine: i64, max_conns: i64, allow_quit: bool, use_db: bool, enable_gz: bool, host: u8[], db_path: u8[], tls_cert: u8[], tls_key: u8[], tls_ca: u8[], peer_tids: i64[] }\n");
     emit("thread_fn __web_worker(wid: i64) {\n");
     emit("    let cfg = mget<__WebWorkerInit>();\n");
-    emit("    web_rt::serve_worker_loop(wid, worker_id(), cfg.host, cfg.port, cfg.writer_tid, cfg.db_path, cfg.use_db, cfg.allow_quit, cfg.enable_gz, 0, cfg.db_engine, cfg.max_conns, cfg.tls_cert, cfg.tls_key, cfg.tls_ca) { ctx => __web_dispatch(ctx); };\n");
+    emit("    web_rt::serve_worker_loop(wid, worker_id(), cfg.host, cfg.port, cfg.writer_tid, cfg.db_path, cfg.use_db, cfg.allow_quit, cfg.enable_gz, 0, cfg.db_engine, cfg.max_conns, cfg.tls_cert, cfg.tls_key, cfg.tls_ca, cfg.peer_tids) { ctx => __web_dispatch(ctx); };\n");
     emit("}\n");
     emit("fn main() {\n");
     emit("    on_signal();\n");
@@ -73,9 +73,10 @@ fn entry(p: Params) {
     emit("        // shortcut: `--allow-quit` is single-worker only (multi-worker uses SIGTERM/process stop).\n");
     emit("        var tids: i64[>..] = [];\n");
     emit("        for w in 0..cfg.workers {\n");
-    emit("            let tid = thread_spawn(__web_worker, w);\n");
-    emit("            let _ = mput(tid, __WebWorkerInit { port: cfg.port, writer_tid: writer, db_engine: cfg.db_engine, max_conns: cfg.max_conns, allow_quit: cfg.allow_quit, use_db: cfg.use_db, enable_gz: cfg.enable_gz, host: copy(cfg.host), db_path: copy(db_path), tls_cert: copy(cfg.tls_cert), tls_key: copy(cfg.tls_key), tls_ca: copy(cfg.tls_ca) });\n");
-    emit("            tids.push(tid);\n");
+    emit("            tids.push(thread_spawn(__web_worker, w));\n");
+    emit("        }\n");
+    emit("        for tid in tids {\n");
+    emit("            let _ = mput(tid, __WebWorkerInit { port: cfg.port, writer_tid: writer, db_engine: cfg.db_engine, max_conns: cfg.max_conns, allow_quit: cfg.allow_quit, use_db: cfg.use_db, enable_gz: cfg.enable_gz, host: copy(cfg.host), db_path: copy(db_path), tls_cert: copy(cfg.tls_cert), tls_key: copy(cfg.tls_key), tls_ca: copy(cfg.tls_ca), peer_tids: copy(tids) });\n");
     emit("        }\n");
     emit("        for tid in tids { thread_wait(tid); }\n");
     emit("    }\n");
@@ -264,7 +265,7 @@ fn entry_sim(p: Params) {
 }
 
 fn check(p: Params) {
-    if !p.db { checks::forbid_blocking_in_handlers("handle_", "web::Route"); }
+    checks::forbid_blocking_in_handlers("handle_", "web::Route", p.db);
     if p.sandbox { checks::sandbox_policy(); }
     checks::must_use();
     checks::assert_layout("web_rt::ConnSlot", 64);

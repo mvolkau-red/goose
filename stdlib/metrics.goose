@@ -162,35 +162,135 @@ fn append_prom_header(out: u8[>..]&, name: const u8[:], help: const u8[:], kind:
     out.push('\n');
 }
 
-fn format_prometheus_counter(out: u8[>..]&, name: const u8[:], help: const u8[:], c: const Counter&,
-                             labels: const u8[:] = "") {
-    append_prom_header(out, name, help, "counter");
+// Sanitizes Prometheus 0.0.4 label identifier to `[a-zA-Z_][a-zA-Z0-9_]*`.
+fn append_prom_ident_safe(out: u8[>..]&, key: const u8[:]) {
+    if key.len == 0 { out.push('_'); return; }
+    if key[0] >= '0' && key[0] <= '9' { out.push('_'); }
+    for b in key {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+                 (b >= '0' && b <= '9') || b == '_';
+        out.push(if ok { b } else { '_' });
+    }
+}
+
+// Appends one Prometheus 0.0.4 label (`key="escaped_val"`), properly escaping `\`, `"`, and `\n` in `val`.
+fn append_prom_label(out: u8[>..]&, first: bool&, key: const u8[:], val: const u8[:]) {
+    if !first { out.push(','); }
+    first = false;
+    append_prom_ident_safe(out, key);
+    out.append("=\"");
+    append_prom_escaped(out, val);
+    out.push('"');
+}
+
+// Parses comma-separated `k="v"` pairs and escapes every label value via `append_prom_escaped`
+// (closes `"` / `\` / `\n` Prometheus label-value injection while preserving pre-escaped `\"`/`\\`/`\n`).
+fn append_prom_labels_safe(out: u8[>..]&, labels: const u8[:]) {
+    var i: i64 = 0;
+    var first = true;
+    while i < labels.len {
+        while i < labels.len && (labels[i] == ',' || labels[i] == ' ' || labels[i] == '\t') { i += 1; }
+        if i >= labels.len { break; }
+        let k0 = i;
+        while i < labels.len && labels[i] != '=' && labels[i] != ',' { i += 1; }
+        if i >= labels.len || labels[i] != '=' {
+            while i < labels.len && labels[i] != ',' { i += 1; }
+            continue;
+        }
+        let key = labels[k0..i];
+        i += 1; // skip '='
+        var raw_val = labels[i..i];
+        if i < labels.len && labels[i] == '"' {
+            i += 1;
+            let v0 = i;
+            // Find the closing quote followed by end-of-string or `,` (with optional OWS);
+            // any inner unescaped `"` inside a value is safely escaped by `append_prom_escaped`!
+            var vend = labels.len;
+            var j = i;
+            while j < labels.len {
+                if labels[j] == '\\' && j + 1 < labels.len { j += 2; continue; }
+                if labels[j] == '"' {
+                    var k = j + 1;
+                    while k < labels.len && (labels[k] == ' ' || labels[k] == '\t') { k += 1; }
+                    if k >= labels.len || labels[k] == ',' { vend = j; i = k; break; }
+                }
+                j += 1;
+            }
+            if vend == labels.len { i = labels.len; }
+            raw_val = labels[v0..vend];
+        } else {
+            let v0 = i;
+            while i < labels.len && labels[i] != ',' { i += 1; }
+            raw_val = labels[v0..i];
+        }
+        if !first { out.push(','); }
+        first = false;
+        append_prom_ident_safe(out, key);
+        out.append("=\"");
+        // Emit already-escaped `\n`/`\"`/`\\` pairs once; escape bare `\`, `"`, `\n`, `\r`.
+        var p: i64 = 0;
+        while p < raw_val.len {
+            let b = raw_val[p];
+            if b == '\\' && p + 1 < raw_val.len &&
+               (raw_val[p + 1] == '\\' || raw_val[p + 1] == '"' || raw_val[p + 1] == 'n') {
+                out.push('\\'); out.push(raw_val[p + 1]); p += 2; continue;
+            }
+            append_prom_escaped(out, raw_val[p..p + 1]);
+            p += 1;
+        }
+        out.push('"');
+    }
+}
+
+// Emits `{sanitized_labels}` only when `labels` yields at least one valid label pair.
+fn append_prom_labels_braced(out: u8[>..]&, labels: const u8[:]) {
+    if labels.len == 0 { return; }
+    let start = out.len;
+    out.push('{');
+    let before = out.len;
+    append_prom_labels_safe(out, labels);
+    if out.len == before { out.resize(start, 0); return; }
+    out.push('}');
+}
+
+// ---- Prometheus 0.0.4 Sample-Only Emitters (emit `append_prom_header` ONCE per family, then N samples!) ----
+
+fn format_prometheus_counter_value(out: u8[>..]&, name: const u8[:], val: u64, labels: const u8[:] = "") {
     append_prom_line_safe(out, name);
-    if labels.len > 0 { out.push('{'); append_prom_line_safe(out, labels); out.push('}'); }
+    append_prom_labels_braced(out, labels);
     out.push(' ');
-    format(out, counter_get(c));
+    format(out, val);
     out.push('\n');
 }
 
-fn format_prometheus_gauge(out: u8[>..]&, name: const u8[:], help: const u8[:], g: const Gauge&,
-                           labels: const u8[:] = "") {
-    append_prom_header(out, name, help, "gauge");
+fn format_prometheus_counter_sample(out: u8[>..]&, name: const u8[:], c: const Counter&, labels: const u8[:] = "") {
+    format_prometheus_counter_value(out, name, counter_get(c), labels);
+}
+
+fn format_prometheus_gauge_value(out: u8[>..]&, name: const u8[:], val: i64, labels: const u8[:] = "") {
     append_prom_line_safe(out, name);
-    if labels.len > 0 { out.push('{'); append_prom_line_safe(out, labels); out.push('}'); }
+    append_prom_labels_braced(out, labels);
     out.push(' ');
-    format(out, gauge_get(g));
+    format(out, val);
     out.push('\n');
 }
 
-fn format_prometheus_histogram(out: u8[>..]&, name: const u8[:], help: const u8[:], h: const Histogram&,
-                               labels: const u8[:] = "") {
-    append_prom_header(out, name, help, "histogram");
+fn format_prometheus_gauge_sample(out: u8[>..]&, name: const u8[:], g: const Gauge&, labels: const u8[:] = "") {
+    format_prometheus_gauge_value(out, name, gauge_get(g), labels);
+}
+
+fn format_prometheus_histogram_sample(out: u8[>..]&, name: const u8[:], h: const Histogram&,
+                                      labels: const u8[:] = "") {
     var cum: u64 = 0;
     for i in 0..h.n_bounds {
         cum += atomic_detail::load_u64(h.buckets[i].val);
         append_prom_line_safe(out, name);
         out.append("_bucket{");
-        if labels.len > 0 { append_prom_line_safe(out, labels); out.push(','); }
+        if labels.len > 0 {
+            let before = out.len;
+            append_prom_labels_safe(out, labels);
+            if out.len > before { out.push(','); }
+        }
         out.append("le=\"");
         format(out, h.bounds[i]);
         out.append("\"} ");
@@ -200,14 +300,18 @@ fn format_prometheus_histogram(out: u8[>..]&, name: const u8[:], help: const u8[
     cum += atomic_detail::load_u64(h.buckets[h.n_bounds].val);
     append_prom_line_safe(out, name);
     out.append("_bucket{");
-    if labels.len > 0 { append_prom_line_safe(out, labels); out.push(','); }
+    if labels.len > 0 {
+        let before = out.len;
+        append_prom_labels_safe(out, labels);
+        if out.len > before { out.push(','); }
+    }
     out.append("le=\"+Inf\"} ");
     format(out, cum);
     out.push('\n');
 
     append_prom_line_safe(out, name);
     out.append("_sum");
-    if labels.len > 0 { out.push('{'); append_prom_line_safe(out, labels); out.push('}'); }
+    append_prom_labels_braced(out, labels);
     out.push(' ');
     format(out, histogram_sum(h));
     out.push('\n');
@@ -215,8 +319,26 @@ fn format_prometheus_histogram(out: u8[>..]&, name: const u8[:], help: const u8[
     // Emit `cum` for `_count` so `le="+Inf" == _count` holds unconditionally even under concurrency.
     append_prom_line_safe(out, name);
     out.append("_count");
-    if labels.len > 0 { out.push('{'); append_prom_line_safe(out, labels); out.push('}'); }
+    append_prom_labels_braced(out, labels);
     out.push(' ');
     format(out, cum);
     out.push('\n');
+}
+
+fn format_prometheus_counter(out: u8[>..]&, name: const u8[:], help: const u8[:], c: const Counter&,
+                             labels: const u8[:] = "") {
+    append_prom_header(out, name, help, "counter");
+    format_prometheus_counter_sample(out, name, c, labels);
+}
+
+fn format_prometheus_gauge(out: u8[>..]&, name: const u8[:], help: const u8[:], g: const Gauge&,
+                           labels: const u8[:] = "") {
+    append_prom_header(out, name, help, "gauge");
+    format_prometheus_gauge_sample(out, name, g, labels);
+}
+
+fn format_prometheus_histogram(out: u8[>..]&, name: const u8[:], help: const u8[:], h: const Histogram&,
+                               labels: const u8[:] = "") {
+    append_prom_header(out, name, help, "histogram");
+    format_prometheus_histogram_sample(out, name, h, labels);
 }

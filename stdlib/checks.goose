@@ -247,10 +247,22 @@ fn csr_reaches_any(nf: i64, head: const i64[:], adj: const i64[:], start: i64, i
     return false;
 }
 
+// Local WAL-read SQLite externs allowed inside web handlers when `allow_sqlite_reads == true`
+// (`sqlite::exec`, `open_raw`, `close`, `sleep_ms`, `read_file`, `tcp::*`, `mget`, etc. remain forbidden!).
+pure fn is_mediated_sqlite_read_extern(nm: const u8[:]) -> bool {
+    return nm == "sqlite::prepare" || nm == "sqlite::step" || nm == "sqlite::stmt_reset" ||
+           nm == "sqlite::clear_bindings" || nm == "sqlite::get_stmt" ||
+           nm == "sqlite::last_insert_rowid" || nm == "sqlite::changes" || nm == "sqlite::errmsg" ||
+           starts_with(nm, "sqlite::bind_") || starts_with(nm, "sqlite::col_");
+}
+
 // 6. Event-loop handler non-blocking lint: rejects blocking I/O / sleep calls inside
 //    functions whose unqualified name starts with `handler_prefix` (e.g. "handle_")
 //    or that carry `@<note_name>` / typed note `<note_name>` (e.g. "web::Route"), in O(fns + edges).
-fn forbid_blocking_in_handlers(handler_prefix: const u8[:], note_name: const u8[:] = "") {
+//    When `allow_sqlite_reads == true`, mediated local SQLite WAL read externs are permitted while
+//    all other blocking calls (`sleep_ms`, `read_file`, `sqlite::exec`, `tcp::*`, `mget`, etc.) fail closed.
+fn forbid_blocking_in_handlers(handler_prefix: const u8[:], note_name: const u8[:] = "",
+                               allow_sqlite_reads: bool = false) {
     let pool = decl_pool();
     let locs = decl_fn_locs();
     let fns = decl_fns();
@@ -265,16 +277,89 @@ fn forbid_blocking_in_handlers(handler_prefix: const u8[:], note_name: const u8[
         }
     }
     mark_fns_with_note(pool[..], fns[..], locs[..], note_name, is_handler[..]);
-    // Unified Axiom A3 transitive effect check: zero hardcoded function-name lists!
-    for ef in decl_effects() {
-        if ef.kind != EFFECT_MASK || ef.fn_ < 0 || ef.fn_ >= is_handler.len || !is_handler[ef.fn_] { continue; }
-        if (ef.line & EF_BLOCKING) != 0 {
-            let caller_full = decl_str(pool, fns[ef.fn_].name);
-            let rfile = if ef.fn_ < locs.len { decl_str(pool, locs[ef.fn_].file) } else { decl_str(pool, ef.file) };
-            let rline = if ef.fn_ < locs.len { locs[ef.fn_].line } else { 1 };
+    let effs = decl_effects();
+    if !allow_sqlite_reads {
+        // Unified Axiom A3 transitive effect check: zero hardcoded function-name lists!
+        for ef in effs {
+            if ef.kind != EFFECT_MASK || ef.fn_ < 0 || ef.fn_ >= is_handler.len || !is_handler[ef.fn_] { continue; }
+            if (ef.line & EF_BLOCKING) != 0 {
+                let caller_full = decl_str(pool, fns[ef.fn_].name);
+                let rfile = if ef.fn_ < locs.len { decl_str(pool, locs[ef.fn_].file) } else { decl_str(pool, ef.file) };
+                let rline = if ef.fn_ < locs.len { locs[ef.fn_].line } else { 1 };
+                check_error(rfile, rline,
+                            str("non-blocking handler `", caller_full,
+                                "` has transitive Blocking effect (", decl_str(pool, ef.detail), ")"));
+            }
+        }
+        return;
+    }
+    let nf = fns.len;
+    var fn_eff: i64[>..] = [];
+    var has_direct_blk: bool[>..] = [];
+    fn_eff.resize(nf, 0);
+    has_direct_blk.resize(nf, false);
+    for ef in effs {
+        if ef.kind == EFFECT_MASK && ef.fn_ >= 0 && ef.fn_ < nf {
+            fn_eff[ef.fn_] = fn_eff[ef.fn_] | ef.line;
+        }
+    }
+    // Mark every function that directly calls a blocking builtin (`mget`, `qget`, `thread_wait`)
+    // so combining a mediated SQLite read with a blocking builtin can never hide the builtin!
+    for bn in decl_body_nodes() {
+        if bn.kind != BODY_CALL || bn.fn_ < 0 || bn.fn_ >= nf { continue; }
+        let tgt = decl_str(pool, bn.target);
+        if tgt == "qget" || starts_with(tgt, "qget:") || tgt == "thread_wait" || tgt == "mget" || starts_with(tgt, "mget:") {
+            has_direct_blk[bn.fn_] = true;
+        }
+    }
+    var head: i64[>..] = [];
+    var adj: i64[>..] = [];
+    build_call_csr(nf, decl_call_edges()[..], head, adj);
+    var seen_gen: i64[>..] = [];
+    seen_gen.resize(nf, 0);
+    var q: i64[>..] = [];
+    for h in 0..nf {
+        if !is_handler[h] || (fn_eff[h] & EF_BLOCKING) == 0 { continue; }
+        let gen = h + 1;
+        q.clear();
+        seen_gen[h] = gen;
+        q.push(h);
+        var qh: i64 = 0;
+        var bad_fn: i64 = -1;
+        while qh < q.len && bad_fn < 0 {
+            let u = q[qh];
+            qh += 1;
+            if (fns[u].flags & DECL_EXTERN) != 0 {
+                if (fn_eff[u] & EF_BLOCKING) != 0 && !is_mediated_sqlite_read_extern(decl_str(pool, fns[u].name)) {
+                    bad_fn = u;
+                    break;
+                }
+                continue;
+            }
+            if has_direct_blk[u] { bad_fn = u; break; }
+            var has_blk_callee = false;
+            for ei in head[u]..head[u + 1] {
+                let v = adj[ei];
+                if (fn_eff[v] & EF_BLOCKING) == 0 { continue; }
+                has_blk_callee = true;
+                if (fns[v].flags & DECL_EXTERN) != 0 && is_mediated_sqlite_read_extern(decl_str(pool, fns[v].name)) {
+                    continue;
+                }
+                if seen_gen[v] != gen {
+                    seen_gen[v] = gen;
+                    q.push(v);
+                }
+            }
+            if (fn_eff[u] & EF_BLOCKING) != 0 && !has_blk_callee { bad_fn = u; break; }
+        }
+        if bad_fn >= 0 {
+            let caller_full = decl_str(pool, fns[h].name);
+            let offender = decl_str(pool, fns[bad_fn].name);
+            let rfile = if h < locs.len { decl_str(pool, locs[h].file) } else { "<checks>" };
+            let rline = if h < locs.len { locs[h].line } else { 1 };
             check_error(rfile, rline,
                         str("non-blocking handler `", caller_full,
-                            "` has transitive Blocking effect (", decl_str(pool, ef.detail), ")"));
+                            "` reaches unmediated Blocking effect `", offender, "`"));
         }
     }
 }
@@ -2776,15 +2861,17 @@ fn suite(profile: const u8[:] = "default") {
     let notes = decl_notes();
     var has_shadow = false;
     var has_hot = false;
+    var has_web_route = false;
     for n in notes {
         let nm = decl_str(pool, n.name);
         if nm == "verify::shadow" || nm == "shadow" { has_shadow = true; }
         else if nm == "hot" { has_hot = true; }
+        else if nm == "web::Route" { has_web_route = true; }
     }
     if has_shadow { verify_shadow_externs(); }
     if has_hot { no_alloc_hot(""); }
     if profile == "default" {
-        // Auto-activated checks above suffice for default profile.
+        if has_web_route { forbid_blocking_in_handlers("handle_", "web::Route", true); }
     } else if profile == "web" {
         forbid_blocking_in_handlers("handle_", "web::Route");
     } else if profile == "fullstack" {

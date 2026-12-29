@@ -998,6 +998,8 @@ int32_t goose_tls_ctx_enable_ktls_keylog(uint64_t ctx_h) {
         (void)g_tc.SSL_CTX_set_ciphersuites(
             ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
     }
+    /* SSL_CTRL_OPTIONS=32, SSL_OP_CIPHER_SERVER_PREFERENCE=0x00400000L: preserve AES-128-GCM kTLS fast path. */
+    (void)g_tc.SSL_CTX_ctrl(ctx, 32, 0x00400000L, NULL);
     if (!g_tc.SSL_CTX_set_keylog_callback || !g_tc.SSL_set_ex_data || !g_tc.SSL_get_ex_data) return 0;
     g_tc.SSL_CTX_set_keylog_callback(ctx, tc_keylog_cb);
     return 1;

@@ -2603,7 +2603,9 @@ typedef struct {
 
 typedef struct {
     int64_t  tag;
+    int64_t  off;
     int32_t  buf_id;
+    int      fd;
     void    *wbuf;
     uint8_t  kind;
     uint8_t  active;
@@ -3286,6 +3288,22 @@ static int32_t ior_round_pow2(int64_t n) {
     return p;
 }
 
+#ifdef __linux__
+static void ior_raise_nofile(int32_t max_slots) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    rlim_t want = (rlim_t)max_slots + 1024u;
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want &&
+        (rl.rlim_max == RLIM_INFINITY || rl.rlim_cur < rl.rlim_max)) {
+        rlim_t target = (rl.rlim_max == RLIM_INFINITY || want <= rl.rlim_max) ? want : rl.rlim_max;
+        struct rlimit nrl;
+        nrl.rlim_cur = target;
+        nrl.rlim_max = rl.rlim_max;
+        (void)setrlimit(RLIMIT_NOFILE, &nrl);
+    }
+}
+#endif
+
 int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_size) {
     pthread_mutex_lock(&ior_mu);
     signal(SIGPIPE, SIG_IGN);
@@ -3294,6 +3312,9 @@ int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_si
     if (ridx < 0) { pthread_mutex_unlock(&ior_mu); return -1; }
     if (max_slots < 16) max_slots = 16;
     if (max_slots > IOR_MAX_SLOTS) max_slots = IOR_MAX_SLOTS;
+#ifdef __linux__
+    ior_raise_nofile((int32_t)max_slots);
+#endif
     int32_t p2_bufs = ior_round_pow2(rx_bufs < 64 ? 64 : rx_bufs);
     if (rx_buf_size < 2048) rx_buf_size = 2048;
     if (rx_buf_size > 262144) rx_buf_size = 262144;
@@ -3967,6 +3988,81 @@ static char *ior_posix_cstr(ior_bytes b) {
     return s;
 }
 
+#if defined(POSIX_FADV_DONTNEED)
+#define IOR_FADV_SLOTS 32
+#define IOR_FADV_WINDOW (4LL * 1024LL * 1024LL)
+typedef struct {
+    int fd;
+    int64_t r_off;
+    int64_t r_bytes;
+    int64_t w_bytes;
+} ior_fadv_entry;
+static ior_fadv_entry g_ior_fadv[IOR_FADV_SLOTS];
+
+static void ior_fadv_track(int fd) {
+    if (fd <= 0) return;
+    pthread_mutex_lock(&ior_mu);
+    int free_i = -1;
+    for (int i = 0; i < IOR_FADV_SLOTS; i++) {
+        if (g_ior_fadv[i].fd == fd) { g_ior_fadv[i].r_off = 0; g_ior_fadv[i].r_bytes = 0; g_ior_fadv[i].w_bytes = 0; pthread_mutex_unlock(&ior_mu); return; }
+        if (free_i < 0 && g_ior_fadv[i].fd <= 0) free_i = i;
+    }
+    if (free_i >= 0) { g_ior_fadv[free_i].fd = fd; g_ior_fadv[free_i].r_off = 0; g_ior_fadv[free_i].r_bytes = 0; g_ior_fadv[free_i].w_bytes = 0; }
+    pthread_mutex_unlock(&ior_mu);
+}
+
+static void ior_fadv_untrack(int fd) {
+    if (fd <= 0) return;
+    pthread_mutex_lock(&ior_mu);
+    for (int i = 0; i < IOR_FADV_SLOTS; i++)
+        if (g_ior_fadv[i].fd == fd) { g_ior_fadv[i].fd = 0; g_ior_fadv[i].r_off = 0; g_ior_fadv[i].r_bytes = 0; g_ior_fadv[i].w_bytes = 0; }
+    pthread_mutex_unlock(&ior_mu);
+}
+
+static void ior_fadv_note_read(int fd, int64_t off, int64_t n) {
+    if (fd <= 0 || n <= 0) return;
+    int64_t ev_off = 0, ev_len = 0;
+    pthread_mutex_lock(&ior_mu);
+    for (int i = 0; i < IOR_FADV_SLOTS; i++) {
+        if (g_ior_fadv[i].fd != fd) continue;
+        if (g_ior_fadv[i].r_bytes == 0) g_ior_fadv[i].r_off = off;
+        else if (g_ior_fadv[i].r_off >= 0 && off != g_ior_fadv[i].r_off + g_ior_fadv[i].r_bytes) g_ior_fadv[i].r_off = -1;
+        g_ior_fadv[i].r_bytes += n;
+        if (g_ior_fadv[i].r_bytes >= IOR_FADV_WINDOW) {
+            ev_off = g_ior_fadv[i].r_off;
+            ev_len = g_ior_fadv[i].r_bytes;
+            g_ior_fadv[i].r_off = 0;
+            g_ior_fadv[i].r_bytes = 0;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&ior_mu);
+    if (ev_len > 0) (void)posix_fadvise(fd, ev_off < 0 ? (off_t)0 : (off_t)ev_off, ev_off < 0 ? (off_t)0 : (off_t)ev_len, POSIX_FADV_DONTNEED);
+}
+
+static void ior_fadv_note_write(int fd, int64_t n) {
+    if (fd <= 0 || n <= 0) return;
+    pthread_mutex_lock(&ior_mu);
+    for (int i = 0; i < IOR_FADV_SLOTS; i++)
+        if (g_ior_fadv[i].fd == fd) { g_ior_fadv[i].w_bytes += n; break; }
+    pthread_mutex_unlock(&ior_mu);
+}
+
+static void ior_fadv_after_fsync(int fd) {
+    if (fd <= 0) return;
+    int do_drop = 0;
+    pthread_mutex_lock(&ior_mu);
+    for (int i = 0; i < IOR_FADV_SLOTS; i++) {
+        if (g_ior_fadv[i].fd == fd) {
+            if (g_ior_fadv[i].w_bytes >= IOR_FADV_WINDOW) { g_ior_fadv[i].w_bytes = 0; do_drop = 1; }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ior_mu);
+    if (do_drop) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+}
+#endif
+
 int64_t goose_ior_file_open_ex(ior_bytes path, uint8_t direct, uint8_t create) {
     char *p = ior_posix_cstr(path);
     if (!p) return -1;
@@ -3985,9 +4081,16 @@ int64_t goose_ior_file_open_ex(ior_bytes path, uint8_t direct, uint8_t create) {
         actual_direct = 0u;
         fd = open(p, base, 0644);
     }
+#elif defined(__APPLE__) && defined(F_NOCACHE)
+    if (fd >= 0 && direct) {
+        if (fcntl(fd, F_NOCACHE, 1) == 0) actual_direct = 1u;
+    }
 #endif
     free(p);
     if (fd < 0) return -1;
+#if defined(POSIX_FADV_DONTNEED)
+    if (direct && !actual_direct) ior_fadv_track(fd);
+#endif
     return (int64_t)(((uint64_t)(uint32_t)fd) | (actual_direct ? (1ULL << 48) : 0ULL));
 }
 
@@ -4055,6 +4158,9 @@ uint8_t goose_ior_register_file_fd(int64_t h, int64_t fd) {
 
 void goose_ior_file_close(int64_t fd) {
     if (fd >= 0 && fd <= INT_MAX) {
+#if defined(POSIX_FADV_DONTNEED)
+        ior_fadv_untrack((int)fd);
+#endif
 #ifdef IOR_HAS_URING_PROACTOR
         pthread_mutex_lock(&ior_mu);
         for (int ri = 0; ri < IOR_MAX_RINGS; ri++) {
@@ -4097,6 +4203,7 @@ uint8_t goose_ior_dir_fsync(ior_bytes dir_path) {
 
 #ifdef IOR_HAS_URING_PROACTOR
 static struct io_uring_sqe *ior_u_alloc_fop(ior_ring *r, uint8_t kind, int64_t tag,
+                                            int fd, int64_t off,
                                             int32_t bid, void *wbuf, uint32_t *out_t) {
     int fslot = -1;
     for (int i = 0; i < IOR_MAX_FILEOPS; i++) if (!r->file_ops[i].active) { fslot = i; break; }
@@ -4105,6 +4212,8 @@ static struct io_uring_sqe *ior_u_alloc_fop(ior_ring *r, uint8_t kind, int64_t t
     r->file_ops[fslot].active = 1;
     r->file_ops[fslot].kind = kind;
     r->file_ops[fslot].tag = tag;
+    r->file_ops[fslot].fd = fd;
+    r->file_ops[fslot].off = off;
     r->file_ops[fslot].buf_id = bid;
     r->file_ops[fslot].wbuf = wbuf;
     struct io_uring_sqe *sqe = ior_u_at(&r->u, *out_t);
@@ -4132,7 +4241,7 @@ uint8_t goose_ior_submit_file_read(int64_t h, int64_t fd, int64_t offset, int64_
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
         uint32_t t = 0;
-        struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_READ, tag, bid, NULL, &t);
+        struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_READ, tag, (int)fd, offset, bid, NULL, &t);
         if (!sqe) { ior_rx_free_local(r, bid); return 0; }
         if (fid >= 0 && r->fslab_registered) {
             sqe->opcode = IORING_OP_READ_FIXED;
@@ -4171,6 +4280,9 @@ uint8_t goose_ior_submit_file_read(int64_t h, int64_t fd, int64_t offset, int64_
         ior_rx_free_local(r, bid);
         ior_q_push(r, IOR_EV_FILE_READ, tag, 0, -1, res);
     } else {
+#if defined(POSIX_FADV_DONTNEED)
+        ior_fadv_note_read((int)fd, offset, res);
+#endif
         ior_q_push(r, IOR_EV_FILE_READ, tag, 0, bid, res);
     }
     return 1;
@@ -4201,7 +4313,7 @@ static uint8_t ior_posix_submit_file_write_impl(int64_t h, int64_t fd, int64_t o
     if (r->backend == IOR_BE_URING) {
         uint32_t t = 0;
         if (!do_fsync) {
-            struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_WRITE, write_tag, bid, owned_wbuf, &t);
+            struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_WRITE, write_tag, (int)fd, offset, bid, owned_wbuf, &t);
             if (!sqe) {
                 if (bid >= 0) ior_rx_free_local(r, bid);
                 else ior_aligned_free(owned_wbuf);
@@ -4240,11 +4352,15 @@ static uint8_t ior_posix_submit_file_write_impl(int64_t h, int64_t fd, int64_t o
         r->file_ops[f0].active = 1;
         r->file_ops[f0].kind = IOR_FOP_WRITE;
         r->file_ops[f0].tag = write_tag;
+        r->file_ops[f0].fd = (int)fd;
+        r->file_ops[f0].off = offset;
         r->file_ops[f0].buf_id = bid;
         r->file_ops[f0].wbuf = owned_wbuf;
         r->file_ops[f1].active = 1;
         r->file_ops[f1].kind = IOR_FOP_FSYNC;
         r->file_ops[f1].tag = fsync_tag;
+        r->file_ops[f1].fd = (int)fd;
+        r->file_ops[f1].off = 0;
         r->file_ops[f1].buf_id = -1;
         r->file_ops[f1].wbuf = NULL;
 
@@ -4295,6 +4411,9 @@ static uint8_t ior_posix_submit_file_write_impl(int64_t h, int64_t fd, int64_t o
         total += (int64_t)nw;
     }
     int64_t wres = err_res < 0 ? err_res : total;
+#if defined(POSIX_FADV_DONTNEED)
+    if (wres > 0) ior_fadv_note_write((int)fd, wres);
+#endif
     if (bid >= 0) ior_rx_free_local(r, bid);
     else ior_aligned_free(owned_wbuf);
     ior_q_push(r, IOR_EV_FILE_WRITE, write_tag, 0, -1, wres);
@@ -4309,6 +4428,9 @@ static uint8_t ior_posix_submit_file_write_impl(int64_t h, int64_t fd, int64_t o
             do { rc = fsync((int)fd); } while (rc < 0 && errno == EINTR);
 #endif
             fres = rc < 0 ? -(int64_t)errno : 0;
+#if defined(POSIX_FADV_DONTNEED)
+            if (rc == 0) ior_fadv_after_fsync((int)fd);
+#endif
         }
         ior_q_push(r, IOR_EV_FILE_FSYNC, fsync_tag, 0, -1, fres);
     }
@@ -4330,7 +4452,7 @@ uint8_t goose_ior_submit_file_fsync(int64_t h, int64_t fd, uint8_t datasync, int
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
         uint32_t t = 0;
-        struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_FSYNC, tag, -1, NULL, &t);
+        struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_FSYNC, tag, (int)fd, 0, -1, NULL, &t);
         if (!sqe) return 0;
         sqe->opcode = IORING_OP_FSYNC;
         if (r->fixed_disk_slot >= 0 && (int)fd == r->fixed_disk_fd) {
@@ -4350,6 +4472,9 @@ uint8_t goose_ior_submit_file_fsync(int64_t h, int64_t fd, uint8_t datasync, int
 #else
     (void)datasync;
     do { rc = fsync((int)fd); } while (rc < 0 && errno == EINTR);
+#endif
+#if defined(POSIX_FADV_DONTNEED)
+    if (rc == 0) ior_fadv_after_fsync((int)fd);
 #endif
     ior_q_push(r, IOR_EV_FILE_FSYNC, tag, 0, -1, rc < 0 ? -(int64_t)errno : 0);
     return 1;
@@ -4880,12 +5005,21 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
             } else if (op == IOR_UD_FILE) {
                 if (slot >= 0 && slot < IOR_MAX_FILEOPS && r->file_ops[slot].active) {
                     int64_t ftag = r->file_ops[slot].tag;
+                    int64_t foff = r->file_ops[slot].off;
+                    int ffd = r->file_ops[slot].fd;
                     int32_t bid = r->file_ops[slot].buf_id;
                     uint8_t fkind = r->file_ops[slot].kind;
                     void *wbuf = r->file_ops[slot].wbuf;
                     r->file_ops[slot].active = 0;
                     r->file_ops[slot].wbuf = NULL;
                     if (wbuf) ior_aligned_free(wbuf);
+#if defined(POSIX_FADV_DONTNEED)
+                    if (fkind == IOR_FOP_READ && cqe.res > 0) ior_fadv_note_read(ffd, foff, (int64_t)cqe.res);
+                    else if (fkind == IOR_FOP_WRITE && cqe.res > 0) ior_fadv_note_write(ffd, (int64_t)cqe.res);
+                    else if (fkind == IOR_FOP_FSYNC && cqe.res == 0) ior_fadv_after_fsync(ffd);
+#else
+                    (void)foff; (void)ffd;
+#endif
                     if (fkind == IOR_FOP_WRITE && bid >= IOR_FSLAB_BID_BASE) {
                         ior_rx_free_local(r, bid);
                         bid = -1;

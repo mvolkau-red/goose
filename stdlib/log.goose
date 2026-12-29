@@ -110,11 +110,31 @@ fn logger_init(min_level: Level = Level.Info, trace: TraceCtx = TraceCtx {}) -> 
     return Logger { min_level: min_level, trace: trace };
 }
 
+// Zero-alloc fast check: only invoke `scrub_log_msg` on JSONL `msg` when CTLs or credential prefixes appear.
+pure fn msg_needs_scrub(s: const u8[:]) -> bool {
+    for i in 0..s.len {
+        let c = s[i];
+        if c < 0x20 || c == 0x7F { return true; }
+        if (c == 'b' || c == 'B') &&
+           ((i + 7 <= s.len && eq_ignore_ascii_case(s[i..i + 7], "bearer ")) ||
+            (i + 6 <= s.len && eq_ignore_ascii_case(s[i..i + 6], "basic "))) { return true; }
+        if c == '-' && i + 11 <= s.len && s[i..i + 11] == "-----BEGIN " { return true; }
+        if c == '_' && i + 7 <= s.len && eq_ignore_ascii_case(s[i..i + 7], "__host-") { return true; }
+    }
+    return false;
+}
+
 fn write_header_tail(out: u8[>..]&, lvl: Level, msg: const u8[:], ctx: TraceCtx) {
     out.append("\",\"level\":\"");
     out.append(level_name(lvl));
     out.append("\",\"msg\":");
-    json::format_string(out, msg);
+    if msg_needs_scrub(msg) {
+        var safe: u8[>..] = [];
+        scrub_log_msg(msg, safe);
+        json::format_string(out, safe[..]);
+    } else {
+        json::format_string(out, msg);
+    }
     if trace_valid(ctx) {
         out.append(",\"trace_id\":\"");
         append_hex_u64(out, ctx.trace_hi);
@@ -148,7 +168,8 @@ fn emit<T>(out: u8[>..]&, lg: const Logger&, lvl: Level, wall: time::WallSec,
     out.append("}\n");
 }
 
-// `53A-OSSPERF`: Per-worker mutable RFC 3339 second cache (`2.65-4.03x` same-sec JSONL, keeping `const Logger&`).
+// `53A-OSSPERF` + `53C-WEB-BATTERIES`: Zero-alloc stack RFC 3339 second cache (`0 alloc/sec`,
+// VictoriaLogs `/insert/jsonline` parity while keeping `const Logger&`).
 struct TsCache {
     last_sec: i64    = 0,
     valid:    bool   = false,
@@ -156,17 +177,52 @@ struct TsCache {
     buf:      u8[32] = [0; 32],
 }
 
+fn write_2d_stack(buf: u8[:], off: i64, v: i64) {
+    if off >= 0 && off + 2 <= buf.len {
+        buf[off]     = ('0' + (v / 10) % 10) as! u8;
+        buf[off + 1] = ('0' + (v % 10)) as! u8;
+    }
+}
+
 fn write_ts_cached(out: u8[>..]&, tc: TsCache&, wall: time::WallSec) {
     if !tc.valid || tc.last_sec != wall.sec {
-        var tmp: u8[>..] = [];
         if wall.sec >= -62167219200 && wall.sec <= 253402300799 {
-            time::format_time(tmp, wall.sec);
+            var days = wall.sec / 86400;
+            var rem = wall.sec - days * 86400;
+            if rem < 0 { days -= 1; rem += 86400; }
+            let y, mo, da = time::civil_from_days(days);
+            let h = rem / 3600;
+            let mi = (rem / 60) % 60;
+            let sc = rem % 60;
+            let yy = if y < 0 { 0 } else { y };
+            tc.buf[0] = ('0' + (yy / 1000) % 10) as! u8;
+            tc.buf[1] = ('0' + (yy / 100) % 10) as! u8;
+            tc.buf[2] = ('0' + (yy / 10) % 10) as! u8;
+            tc.buf[3] = ('0' + (yy % 10)) as! u8;
+            tc.buf[4] = '-';
+            write_2d_stack(tc.buf[..], 5, mo);
+            tc.buf[7] = '-';
+            write_2d_stack(tc.buf[..], 8, da);
+            tc.buf[10] = 'T';
+            write_2d_stack(tc.buf[..], 11, h);
+            tc.buf[13] = ':';
+            write_2d_stack(tc.buf[..], 14, mi);
+            tc.buf[16] = ':';
+            write_2d_stack(tc.buf[..], 17, sc);
+            tc.buf[19] = 'Z';
+            tc.len = 20;
         } else {
-            format(tmp, wall.sec);
+            var v = wall.sec;
+            var pos: i64 = 0;
+            if v < 0 { tc.buf[pos] = '-'; pos += 1; }
+            var u: u64 = if v < 0 { 0 - (v as! u64) } else { v as! u64 };
+            var rev: u8[24] = [0; 24];
+            var rn: i64 = 0;
+            if u == 0 { rev[0] = '0'; rn = 1; }
+            else { while u > 0 && rn < 24 { rev[rn] = ('0' + (u % 10)) as! u8; u /= 10; rn += 1; } }
+            for k in 0..rn { if pos < 32 { tc.buf[pos] = rev[rn - 1 - k]; pos += 1; } }
+            tc.len = pos;
         }
-        let n = if tmp.len <= 32 { tmp.len } else { 32 };
-        if n > 0 { tc.buf[..n].copy_from(tmp[..n]); }
-        tc.len = n;
         tc.last_sec = wall.sec;
         tc.valid = true;
     }
@@ -205,13 +261,13 @@ fn emit_msg(out: u8[>..]&, lg: const Logger&, lvl: Level, wall: time::WallSec, m
 }
 
 fn debug<T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, msg: const u8[:], fields_v: const T&)
-    #requires is_struct<T> && !holds_note<T, "secret">, "log::debug refuses structs transitively holding #secret"
+    #requires is_struct<T> && !holds_note<T, "secret"> && !holds_note<T, "pii">, "log::debug refuses structs transitively holding #secret or #pii"
 {
     emit(out, lg, Level.Debug, wall, msg, fields_v);
 }
 
 fn info<T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, msg: const u8[:], fields_v: const T&)
-    #requires is_struct<T> && !holds_note<T, "secret">, "log::info refuses structs transitively holding #secret"
+    #requires is_struct<T> && !holds_note<T, "secret"> && !holds_note<T, "pii">, "log::info refuses structs transitively holding #secret or #pii"
 {
     emit(out, lg, Level.Info, wall, msg, fields_v);
 }
@@ -221,7 +277,7 @@ fn info<T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, msg: const u8[
 #cold
 fn emit_fmt_slow<F, T>(out: u8[>..]&, lg: const Logger&, lvl: Level, wall: time::WallSec,
                        fields_v: const T&, loc: SrcLoc = SrcLoc {})
-    #requires is_struct<T> && !holds_note<T, "secret">, "log::emit_fmt refuses structs transitively holding #secret"
+    #requires is_struct<T> && !holds_note<T, "secret"> && !holds_note<T, "pii">, "log::emit_fmt refuses structs transitively holding #secret or #pii"
 {
     var msg_buf: u8[>..] = [];
     F(msg_buf);
@@ -240,7 +296,7 @@ fn emit_fmt_slow<F, T>(out: u8[>..]&, lg: const Logger&, lvl: Level, wall: time:
 
 inline fn debug_fmt<F, T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, fields_v: const T&,
                           loc: SrcLoc = SrcLoc {})
-    #requires is_struct<T> && !holds_note<T, "secret">, "log::debug_fmt refuses structs transitively holding #secret"
+    #requires is_struct<T> && !holds_note<T, "secret"> && !holds_note<T, "pii">, "log::debug_fmt refuses structs transitively holding #secret or #pii"
 {
     if level_rank(Level.Debug) < level_rank(lg.min_level) { return; }
     emit_fmt_slow(out, lg, Level.Debug, wall, fields_v, loc) { mb => F(mb); };
@@ -248,27 +304,27 @@ inline fn debug_fmt<F, T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec,
 
 inline fn info_fmt<F, T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, fields_v: const T&,
                          loc: SrcLoc = SrcLoc {})
-    #requires is_struct<T> && !holds_note<T, "secret">, "log::info_fmt refuses structs transitively holding #secret"
+    #requires is_struct<T> && !holds_note<T, "secret"> && !holds_note<T, "pii">, "log::info_fmt refuses structs transitively holding #secret or #pii"
 {
     if level_rank(Level.Info) < level_rank(lg.min_level) { return; }
     emit_fmt_slow(out, lg, Level.Info, wall, fields_v, loc) { mb => F(mb); };
 }
 
 fn warn<T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, msg: const u8[:], fields_v: const T&)
-    #requires is_struct<T> && !holds_note<T, "secret">, "log::warn refuses structs transitively holding #secret"
+    #requires is_struct<T> && !holds_note<T, "secret"> && !holds_note<T, "pii">, "log::warn refuses structs transitively holding #secret or #pii"
 {
     emit(out, lg, Level.Warn, wall, msg, fields_v);
 }
 
 fn error<T>(out: u8[>..]&, lg: const Logger&, wall: time::WallSec, msg: const u8[:], fields_v: const T&)
-    #requires is_struct<T> && !holds_note<T, "secret">, "log::error refuses structs transitively holding #secret"
+    #requires is_struct<T> && !holds_note<T, "secret"> && !holds_note<T, "pii">, "log::error refuses structs transitively holding #secret or #pii"
 {
     emit(out, lg, Level.Error, wall, msg, fields_v);
 }
 
 // Convenience stderr sink using wall clock.
 fn info_stderr<T>(lg: const Logger&, msg: const u8[:], fields_v: const T&)
-    #requires is_struct<T> && !holds_note<T, "secret">, "log::info_stderr refuses structs transitively holding #secret"
+    #requires is_struct<T> && !holds_note<T, "secret"> && !holds_note<T, "pii">, "log::info_stderr refuses structs transitively holding #secret or #pii"
 {
     if level_rank(Level.Info) < level_rank(lg.min_level) { return; }
     var buf: u8[>..] = [];

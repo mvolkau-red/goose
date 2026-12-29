@@ -152,10 +152,12 @@ fn apply_env<T>(cfg: T&, prefix: const u8[:]) -> bool, u8[>..] #requires is_stru
         }
         if got {
             if !assign_field(tmp.F, val) {
-                let shown: const u8[:] = if is_sensitive_field_name(N) { "<redacted>" } else { val[..] };
-                return false, str("config: invalid env ", key, "=", shown);
+                return false, redacted_err("config: invalid env ", key[..], val[..], N,
+                                           holds_note<F, "secret"> || holds_note<F, "pii">);
             }
-            if is_sensitive_field_name(N) && val.len > 0 { secure_zero(val[..]); val.clear(); }
+            if holds_note<F, "secret"> || holds_note<F, "pii"> || is_sensitive_field_name(N) {
+                zero_and_clear(val);
+            }
         }
     }
     cfg = copy(tmp);
@@ -172,8 +174,114 @@ fn apply_env_kv<T>(cfg: T&, prefix: const u8[:], kvs: (const u8[:])[:]) -> bool,
             if kv.len > key.len && kv[..key.len] == key[..] && kv[key.len] == '=' {
                 let raw = kv[key.len + 1..];
                 if !assign_field(tmp.F, raw) {
-                    let shown: const u8[:] = if is_sensitive_field_name(N) { "<redacted>" } else { raw };
-                    return false, str("config: invalid env ", key, "=", shown);
+                    return false, redacted_err("config: invalid env ", key[..], raw, N,
+                                               holds_note<F, "secret"> || holds_note<F, "pii">);
+                }
+            }
+        }
+    }
+    cfg = copy(tmp);
+    return true, [];
+}
+
+fn redacted_err(prefix: const u8[:], key: const u8[:], raw: const u8[:],
+                field_name: const u8[:], tagged_sensitive: bool) -> u8[>..] {
+    let shown: const u8[:] = if tagged_sensitive || is_sensitive_field_name(field_name) { "[REDACTED]" } else { raw };
+    return str(prefix, key, "=", shown);
+}
+
+fn zero_and_clear(buf: u8[>..]&) {
+    if buf.len > 0 { secure_zero(buf[..]); }
+    buf.clear();
+}
+
+// Parses one `.env` value (single-quoted raw, double-quoted escaped, or unquoted with whitespace-preceded `#` comment).
+fn parse_dotenv_value(raw0: const u8[:], out: u8[>..]&) -> bool {
+    zero_and_clear(out);
+    var s = raw0;
+    while s.len > 0 && (s[0] == ' ' || s[0] == '\t') { s = s[1..]; }
+    if s.len == 0 || s[0] == '#' { return true; }
+    if s[0] == '\'' {
+        var i: i64 = 1;
+        while i < s.len && s[i] != '\'' { out.push(s[i]); i += 1; }
+        if i >= s.len { zero_and_clear(out); return false; } // unclosed single quote
+        var tail = s[i + 1..];
+        while tail.len > 0 && (tail[0] == ' ' || tail[0] == '\t') { tail = tail[1..]; }
+        if tail.len > 0 && tail[0] != '#' { zero_and_clear(out); return false; }
+        return true;
+    }
+    if s[0] == '"' {
+        var i: i64 = 1;
+        while i < s.len && s[i] != '"' {
+            if s[i] == '\\' {
+                if i + 1 >= s.len { zero_and_clear(out); return false; }
+                let e = s[i + 1];
+                if e == 'n' { out.push('\n'); }
+                else if e == 'r' { out.push('\r'); }
+                else if e == 't' { out.push('\t'); }
+                else if e == '"' || e == '\\' { out.push(e); }
+                else { out.push('\\'); out.push(e); }
+                i += 2;
+            } else {
+                out.push(s[i]);
+                i += 1;
+            }
+        }
+        if i >= s.len { zero_and_clear(out); return false; } // unclosed double quote
+        var tail = s[i + 1..];
+        while tail.len > 0 && (tail[0] == ' ' || tail[0] == '\t') { tail = tail[1..]; }
+        if tail.len > 0 && tail[0] != '#' { zero_and_clear(out); return false; }
+        return true;
+    }
+    // Unquoted: strip `#` comment ONLY when preceded by whitespace (`http://x#frag` preserved!).
+    var end = s.len;
+    for i in 1..s.len {
+        if s[i] == '#' && (s[i - 1] == ' ' || s[i - 1] == '\t') { end = i; break; }
+    }
+    while end > 0 && (s[end - 1] == ' ' || s[end - 1] == '\t') { end -= 1; }
+    out.append(s[..end]);
+    return true;
+}
+
+// Atomically applies `.env` text overlays (`defaults < .env < JSON < ENV < CLI`) without calling `setenv`.
+// Handles UTF-8 BOM, `\r\n`, optional `export `, single/double quotes (fail closed on unclosed),
+// whitespace-preceded `#` comments, and `#secret`/`#pii` redaction + `secure_zero`.
+fn apply_dotenv<T>(cfg: T&, prefix: const u8[:], dotenv_text: const u8[:]) -> bool, u8[>..] #requires is_struct<T> {
+    var tmp = copy(cfg);
+    var src = dotenv_text;
+    if src.len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { src = src[3..]; }
+    var key_buf: u8[>..] = [];
+    var val_buf: u8[>..] = [];
+    defer { if val_buf.len > 0 { secure_zero(val_buf[..]); } }
+    var pos: i64 = 0;
+    var lineno: i64 = 0;
+    while pos < src.len {
+        lineno += 1;
+        let nl = find_byte(src[pos..], '\n');
+        var line = if nl < 0 { src[pos..] } else { src[pos..pos + nl] };
+        pos = if nl < 0 { src.len } else { pos + nl + 1 };
+        if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1]; }
+        while line.len > 0 && (line[0] == ' ' || line[0] == '\t') { line = line[1..]; }
+        if line.len == 0 || line[0] == '#' { continue; }
+        if line.len >= 7 && line[..6] == "export" && (line[6] == ' ' || line[6] == '\t') {
+            line = line[7..];
+            while line.len > 0 && (line[0] == ' ' || line[0] == '\t') { line = line[1..]; }
+        }
+        let eq = find_byte(line, '=');
+        if eq <= 0 { return false, str("config: malformed dotenv line ", lineno); }
+        var k = line[..eq];
+        while k.len > 0 && (k[k.len - 1] == ' ' || k[k.len - 1] == '\t') { k = k[..k.len - 1]; }
+        if k.len == 0 { return false, str("config: empty dotenv key on line ", lineno); }
+        if val_buf.len > 0 { secure_zero(val_buf[..]); }
+        if !parse_dotenv_value(line[eq + 1..], val_buf) {
+            return false, str("config: malformed dotenv value for ", k, " on line ", lineno);
+        }
+        #for <N, F> in fields<T> {
+            make_env_key(prefix, N, key_buf);
+            if k == key_buf[..] {
+                if !assign_field(tmp.F, val_buf[..]) {
+                    return false, redacted_err("config: invalid dotenv ", k, val_buf[..], N,
+                                               holds_note<F, "secret"> || holds_note<F, "pii">);
                 }
             }
         }
@@ -204,13 +312,13 @@ fn apply_args<T>(cfg: T&, args: (const u8[:])[:]) -> bool, u8[>..] #requires is_
                 if flag_matches_field(fname, N) {
                     matched = true;
                     if !assign_field(tmp.F, fval) {
-                        let shown: const u8[:] = if is_sensitive_field_name(N) { "<redacted>" } else { fval };
-                        return false, str("config: invalid flag --", fname, "=", shown);
+                        return false, redacted_err("config: invalid flag --", fname, fval, N,
+                                                   holds_note<F, "secret"> || holds_note<F, "pii">);
                     }
                 }
             }
             if !matched {
-                return false, str("config: unknown flag --", fname, "=<redacted>");
+                return false, str("config: unknown flag --", fname, "=[REDACTED]");
             }
         } else {
             // Check exact field match first (supports bool fields literally named `no_*`).

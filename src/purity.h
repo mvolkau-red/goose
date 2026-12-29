@@ -225,11 +225,13 @@ struct Purity {
             m |= EF_NET;
         if (has("sleep") || has("exec") || has("spawn") || has("wait") || has("read_file") ||
             has("write_file") || has("append_file") || has("remove_file") || has("rename_file") ||
-            has("make_dir") || has("list_dir") || has("read_dir") || has("dir_open") ||
-            has("stat") || has("fsync") || has("direct_io") ||
+            has("file_exists") || has("is_dir") || has("make_dir") || has("remove_dir") ||
+            has("list_dir") || has("read_dir") || has("dir_open") || has("dir_openat") ||
+            has("stat") || has("fsync") || has("direct_io") || has("mmap_open") || has("cap_mmap") ||
             has("read_line") || has("read_stdin") || has("file_open") ||
             has("file_read") || has("file_write") || has("file_flush") || has("sqlite") ||
             has("tcp_accept") || has("tcp_recv") || has("tcp_connect") || has("tcp_send") ||
+            has("hio_accept") || has("hio_recv") || has("hio_send_all") ||
             has("udp_") || has("tls_") || has("http_") || has("dns_"))
             m |= EF_BLOCKING;
         if (has("thread") || has("pin_thread") || has("mail") || has("worker_id") || has("atomic"))
@@ -238,8 +240,13 @@ struct Purity {
             m |= EF_ALLOC;
         // Fail-closed: any unclassified non-pure extern is assumed potentially blocking / OS-effectful.
         if ((m & (EF_OS_TIME | EF_FS | EF_NET | EF_BLOCKING | EF_THREAD)) == 0) {
-            // Pure stdout/stderr/CLI-arg/alloc_prof externs are impure I/O or TLS counters, not net/fs/clock.
-            if (has("stdout") || has("stderr") || has("os_arg") || has("alloc_prof_")) m |= EF_IMPURE;
+            // Pure stdout/stderr/CLI-arg/alloc_prof & non-OS stdlib memory/SIMD intrinsics are impure, not blocking/OS I/O.
+            const bool is_std_mem_intrinsic = ast.StdlibFile(sf->line.fileidx) && sf->dylib.empty() &&
+                (sf->cname.rfind("gs_store_", 0) == 0 || sf->cname.rfind("gs_avx2_", 0) == 0 ||
+                 sf->cname.rfind("gs_secure_", 0) == 0 || sf->cname.rfind("gs_byte_", 0) == 0 ||
+                 sf->cname == "gs_trim_memory" || sf->cname == "gs_copy_nt");
+            if (has("stdout") || has("stderr") || has("os_arg") || has("alloc_prof_") || is_std_mem_intrinsic)
+                m |= EF_IMPURE;
             else m |= EF_BLOCKING | EF_FS | EF_NET | EF_OS_TIME;
         }
         return m;

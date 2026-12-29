@@ -1872,3 +1872,262 @@ pure fn mime_for_ext(ext0: const u8[:]) -> const u8[:] {
         _             => "application/octet-stream",
     };
 }
+
+// ---- `53C-WEB-BATTERIES`: Zero-Copy `application/x-www-form-urlencoded` & RFC 7578 Multipart ----
+
+const MAX_FORM_FIELDS:            i64 = 1024;
+const MAX_MULTIPART_PARTS:        i64 = 128;
+const MAX_MULTIPART_PART_HEADERS: i64 = 32;
+
+// Strict form-urlencoded decoder: maps raw `'+'` -> `' '` and percent-decodes `%XX` fail-closed
+// (`%2B` decodes to `'+'`, never `' '`). Restores `out` on failure.
+fn decode_form_component(out: u8[>..]&, s: const u8[:]) -> bool {
+    let start = out.len;
+    var i: i64 = 0;
+    while i < s.len {
+        let c = s[i];
+        if c == '+' {
+            out.push(' ');
+            i += 1;
+        } else if c == '%' {
+            if i + 2 >= s.len { out.resize(start, 0); return false; }
+            let hi = ascii::hex_value(s[i + 1]);
+            let lo = ascii::hex_value(s[i + 2]);
+            if hi < 0 || lo < 0 { out.resize(start, 0); return false; }
+            out.push(((hi << 4) | lo) as! u8);
+            i += 3;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    return true;
+}
+
+// Iterates `application/x-www-form-urlencoded` pairs reusing caller `k_buf`/`v_buf` (`0` per-field allocs).
+// Caps at `MAX_FORM_FIELDS` (1024) and fails closed on any malformed `%XX`.
+fn parse_form_urlencoded<F>(body: const u8[:], k_buf: u8[>..]&, v_buf: u8[>..]&) -> bool {
+    if body.len == 0 { return true; }
+    var pos: i64 = 0;
+    var count: i64 = 0;
+    while pos <= body.len {
+        let amp = find_byte(body[pos..], '&');
+        let end = if amp < 0 { body.len } else { pos + amp };
+        let pair = body[pos..end];
+        if pair.len > 0 {
+            count += 1;
+            if count > MAX_FORM_FIELDS { return false; }
+            let eq = find_byte(pair, '=');
+            let kr = if eq < 0 { pair } else { pair[..eq] };
+            let vr = if eq < 0 { pair[0..0] } else { pair[eq + 1..] };
+            k_buf.clear();
+            v_buf.clear();
+            if !decode_form_component(k_buf, kr) || !decode_form_component(v_buf, vr) { return false; }
+            F(k_buf[..], v_buf[..]);
+        }
+        if amp < 0 { break; }
+        pos = end + 1;
+    }
+    return true;
+}
+
+struct MultipartPart {
+    name:         const u8[:],
+    filename:     const u8[:],
+    content_type: const u8[:],
+    headers:      const u8[:],
+    data:         const u8[:],
+}
+
+// Finds next `;` outside RFC 9110 quoted strings (prevents quoted-semicolon parameter smuggling).
+pure fn find_unquoted_semi(s: const u8[:]) -> i64 {
+    var in_q = false;
+    var i: i64 = 0;
+    while i < s.len {
+        let c = s[i];
+        if in_q {
+            if c == '\\' && i + 1 < s.len { i += 2; continue; }
+            if c == '"' { in_q = false; }
+        } else {
+            if c == '"' { in_q = true; }
+            else if c == ';' { return i; }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn extract_multipart_boundary(ct: const u8[:], out: u8[:]) -> i64 {
+    if ct.len < 10 || !eq_ignore_ascii_case(ct[..10], "multipart/") { return -1; }
+    var pos: i64 = 10;
+    var found_len: i64 = -1;
+    while pos < ct.len {
+        let semi = find_unquoted_semi(ct[pos..]);
+        if semi < 0 { break; }
+        pos += semi + 1;
+        while pos < ct.len && (ct[pos] == ' ' || ct[pos] == '\t') { pos += 1; }
+        if pos + 9 <= ct.len && eq_ignore_ascii_case(ct[pos..pos + 9], "boundary=") {
+            if found_len >= 0 { return -1; } // reject duplicate boundary=
+            var p = pos + 9;
+            var n: i64 = 0;
+            if p < ct.len && ct[p] == '"' {
+                p += 1;
+                while p < ct.len && ct[p] != '"' {
+                    if ct[p] == '\\' && p + 1 < ct.len { p += 1; }
+                    let ch = ct[p];
+                    if ch < 0x20 || ch == 0x7F || n >= 70 || n >= out.len { return -1; }
+                    out[n] = ch; n += 1; p += 1;
+                }
+                if p >= ct.len || ct[p] != '"' { return -1; }
+                p += 1;
+                while p < ct.len && (ct[p] == ' ' || ct[p] == '\t') { p += 1; }
+                if p < ct.len && ct[p] != ';' { return -1; }
+            } else {
+                while p < ct.len && ct[p] != ';' && ct[p] != ' ' && ct[p] != '\t' {
+                    let ch = ct[p];
+                    if ch < 0x20 || ch == 0x7F || ch == '"' || n >= 70 || n >= out.len { return -1; }
+                    out[n] = ch; n += 1; p += 1;
+                }
+                while p < ct.len && (ct[p] == ' ' || ct[p] == '\t') { p += 1; }
+                if p < ct.len && ct[p] != ';' { return -1; }
+            }
+            if n < 1 || n > 70 || out[n - 1] == ' ' { return -1; }
+            found_len = n;
+            pos = p;
+        }
+    }
+    return found_len;
+}
+
+pure fn extract_cd_param(val: const u8[:], param: const u8[:]) -> const u8[:] {
+    var pos: i64 = 0;
+    while pos < val.len {
+        let semi = find_unquoted_semi(val[pos..]);
+        if semi < 0 { break; }
+        pos += semi + 1;
+        while pos < val.len && (val[pos] == ' ' || val[pos] == '\t') { pos += 1; }
+        if pos + param.len + 1 <= val.len &&
+           eq_ignore_ascii_case(val[pos..pos + param.len], param) &&
+           val[pos + param.len] == '=' {
+            let v0 = pos + param.len + 1;
+            if v0 < val.len && val[v0] == '"' {
+                var q = v0 + 1;
+                while q < val.len {
+                    if val[q] == '\\' && q + 1 < val.len { q += 2; continue; }
+                    if val[q] == '"' { return val[v0 + 1..q]; }
+                    q += 1;
+                }
+                return val[0..0];
+            }
+            var ve = v0;
+            while ve < val.len && val[ve] != ';' && val[ve] != ' ' && val[ve] != '\t' { ve += 1; }
+            return val[v0..ve];
+        }
+    }
+    return val[0..0];
+}
+
+// Zero-copy RFC 7578 `multipart/form-data` scanner: stack `u8[74]` delimiter, exact boundary match
+// (no prefix match), fail closed on missing closing `--boundary--`, capped at `MAX_MULTIPART_PARTS` &
+// `MAX_MULTIPART_PART_HEADERS`, yielding borrowed slices into `body` (`0` allocations).
+fn each_multipart_part<F>(content_type: const u8[:], body: const u8[:]) -> bool {
+    var delim: u8[74] = [0; 74];
+    delim[0] = '-'; delim[1] = '-';
+    let blen = extract_multipart_boundary(content_type, delim[2..]);
+    if blen <= 0 { return false; }
+    let dlen = blen + 2;
+    let d = delim[..dlen];
+
+    // Locate first exact delimiter (either at byte 0 or after `\r\n`), always requiring exact suffix `\r\n` or `--`.
+    var pos: i64 = -1;
+    var scan: i64 = 0;
+    while scan < body.len {
+        let hit = find_bytes(body[scan..], d);
+        if hit < 0 { break; }
+        let at = scan + hit;
+        let after = at + dlen;
+        let prev_ok = at == 0 || (at >= 2 && body[at - 2] == '\r' && body[at - 1] == '\n');
+        let next_ok = (after + 2 <= body.len && body[after] == '\r' && body[after + 1] == '\n') ||
+                      (after + 2 <= body.len && body[after] == '-' && body[after + 1] == '-');
+        if prev_ok && next_ok { pos = at; break; }
+        scan = at + 1;
+    }
+    if pos < 0 { return false; }
+
+    var parts: i64 = 0;
+    loop {
+        let after_d = pos + dlen;
+        if after_d + 2 <= body.len && body[after_d] == '-' && body[after_d + 1] == '-' {
+            // Closing delimiter `--boundary--`: allow EOF, optional OWS, or `\r\n` epilogue.
+            let tail = after_d + 2;
+            if tail == body.len ||
+               (tail + 2 <= body.len && body[tail] == '\r' && body[tail + 1] == '\n') ||
+               body[tail] == ' ' || body[tail] == '\t' {
+                return true;
+            }
+            return false;
+        }
+        if after_d + 2 > body.len || body[after_d] != '\r' || body[after_d + 1] != '\n' { return false; }
+        parts += 1;
+        if parts > MAX_MULTIPART_PARTS { return false; }
+        let hdr_start = after_d + 2;
+        var hp = hdr_start;
+        var nhdrs: i64 = 0;
+        var p_name = body[0..0];
+        var p_file = body[0..0];
+        var p_ct = body[0..0];
+        var found_end = false;
+        while hp < body.len {
+            let eol = find_crlf_fast(body[hp..]);
+            if eol < 0 { return false; }
+            if eol == 0 { found_end = true; break; }
+            nhdrs += 1;
+            if nhdrs > MAX_MULTIPART_PART_HEADERS { return false; }
+            let hline = body[hp..hp + eol];
+            let col = find_byte(hline, ':');
+            if col <= 0 { return false; }
+            let hn = hline[..col];
+            var vs = col + 1;
+            var ve = hline.len;
+            while vs < ve && (hline[vs] == ' ' || hline[vs] == '\t') { vs += 1; }
+            while ve > vs && (hline[ve - 1] == ' ' || hline[ve - 1] == '\t') { ve -= 1; }
+            let hv = hline[vs..ve];
+            if eq_ignore_ascii_case(hn, "content-disposition") {
+                p_name = extract_cd_param(hv, "name");
+                p_file = extract_cd_param(hv, "filename");
+            } else if eq_ignore_ascii_case(hn, "content-type") {
+                p_ct = hv;
+            }
+            hp += eol + 2;
+        }
+        if !found_end { return false; }
+        let hdrs_slice = body[hdr_start..hp];
+        let data_start = hp + 2;
+        // Scan for next exact `\r\n--boundary` followed by `\r\n` or `--` (skip prefix matches!).
+        var next_pos: i64 = -1;
+        var scan = data_start;
+        while scan < body.len {
+            let hit = find_bytes(body[scan..], d);
+            if hit < 0 { break; }
+            let at = scan + hit;
+            let nxt = at + dlen;
+            if at >= data_start + 2 && body[at - 2] == '\r' && body[at - 1] == '\n' &&
+               ((nxt + 2 <= body.len && body[nxt] == '\r' && body[nxt + 1] == '\n') ||
+                (nxt + 2 <= body.len && body[nxt] == '-' && body[nxt + 1] == '-')) {
+                next_pos = at;
+                break;
+            }
+            scan = at + 1;
+        }
+        if next_pos < 0 { return false; }
+        F(MultipartPart {
+            name: p_name,
+            filename: p_file,
+            content_type: p_ct,
+            headers: hdrs_slice,
+            data: body[data_start..next_pos - 2],
+        });
+        pos = next_pos;
+    }
+    return false;
+}

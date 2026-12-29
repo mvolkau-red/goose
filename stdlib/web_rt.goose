@@ -6,7 +6,7 @@
 //   - HTTP/1.1 (`KnownHeaders`, `BodyPort`, `ChunkPort`, `gzip`) + HTTP/2 (`H2Req`, `H2_DATA` buffering,
 //     `WINDOW_UPDATE`, multiplexed H2 SSE) + optional TLS 1.3 ALPN/kTLS (`--tls-cert`/`--tls-key`)
 //   - Async SQLite WAL `writer_actor` with Linux `eventfd` wakeup (zero busy-spin) & Tier-1 `GOOSE_DEV_LISTEN_FD` handoff.
-import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, blake3, sim, storage_sim, gfork_core, crypto, tls_crypto, log, gzip, zstd, brotli, sqlite, slot_pool, dictionary;
+import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, blake3, sim, storage_sim, gfork_core, crypto, tls_crypto, log, metrics, gzip, zstd, brotli, sqlite, slot_pool, dictionary;
 
 namespace web_rt;
 
@@ -49,6 +49,114 @@ struct KtlsRekeySlot {
     rx_sec:  u8[48] = [0; 48],
     tx_sec:  u8[48] = [0; 48],
     sec_len: u8     = 0,
+}
+
+// `53C-WEB-BATTERIES`: Per-worker lock-free HTTP request & connection counters (`ConnSlot` untouched <= 64B!).
+const METRICS_SNAP_MAGIC: u32 = 0x54454D47; // "GMET"
+const METRICS_SNAP_BYTES: i64 = 60;
+
+struct WorkerMetrics {
+    wid:          i64 = 0,
+    req_2xx:      u64 = 0,
+    req_3xx:      u64 = 0,
+    req_4xx:      u64 = 0,
+    req_5xx:      u64 = 0,
+    req_other:    u64 = 0,
+    active_conns: u64 = 0,
+}
+
+inline fn note_status(ctx: Ctx&, status: i64) {
+    ctx.last_status = clamp(status, 0, 999) as! u16;
+}
+
+inline fn record_metrics_status(m: WorkerMetrics&, status: i64) {
+    if status >= 200 && status < 300 { m.req_2xx += 1; }
+    else if status >= 300 && status < 400 { m.req_3xx += 1; }
+    else if status >= 400 && status < 500 { m.req_4xx += 1; }
+    else if status >= 500 && status < 600 { m.req_5xx += 1; }
+    else if status > 0 { m.req_other += 1; }
+}
+
+fn encode_metrics_snapshot(m: const WorkerMetrics&, out: u8[>..]&) {
+    out.clear();
+    out.resize(METRICS_SNAP_BYTES, 0);
+    store_le32(out[..], 0, METRICS_SNAP_MAGIC);
+    store_le64(out[..], 4, m.wid as! u64);
+    store_le64(out[..], 12, m.req_2xx);
+    store_le64(out[..], 20, m.req_3xx);
+    store_le64(out[..], 28, m.req_4xx);
+    store_le64(out[..], 36, m.req_5xx);
+    store_le64(out[..], 44, m.req_other);
+    store_le64(out[..], 52, m.active_conns);
+}
+
+fn apply_metrics_snapshot(ctx: Ctx&, raw: const u8[:]) -> bool {
+    if raw.len < METRICS_SNAP_BYTES || load_le32(raw, 0) != METRICS_SNAP_MAGIC { return false; }
+    let wid = load_le64(raw, 4) as! i64;
+    if wid == ctx.wid { return true; }
+    let snap = WorkerMetrics {
+        wid:          wid,
+        req_2xx:      load_le64(raw, 12),
+        req_3xx:      load_le64(raw, 20),
+        req_4xx:      load_le64(raw, 28),
+        req_5xx:      load_le64(raw, 36),
+        req_other:    load_le64(raw, 44),
+        active_conns: load_le64(raw, 52),
+    };
+    for i in 0..ctx.metrics_peers.len {
+        if ctx.metrics_peers[i].wid == wid {
+            ctx.metrics_peers[i] = snap;
+            return true;
+        }
+    }
+    if ctx.metrics_peers.len < 1024 { ctx.metrics_peers.push(snap); }
+    return true;
+}
+
+// Broadcasts one worker's `GMET` snapshot via zero-copy `SharedPage<u8>` to peer worker mailboxes.
+fn broadcast_metrics_snapshot(peer_tids: const i64[:], self_tid: i64, m: const WorkerMetrics&) -> i64 {
+    #if TARGET_OS != "wasi" {
+        if peer_tids.len <= 0 { return 0; }
+        var raw: u8[>..] = [];
+        encode_metrics_snapshot(m, raw);
+        let sp, ok = sse::shared_freeze_bytes(raw[..]);
+        defer shared_release(sp);
+        if !ok { return 0; }
+        var sent: i64 = 0;
+        for tid in peer_tids {
+            if tid == self_tid || tid < 0 { continue; }
+            let cl = shared_clone(sp);
+            if shared_mput(tid, cl) { sent += 1; }
+        }
+        return sent;
+    }
+    return 0;
+}
+
+#cold
+fn format_worker_metrics_prom(ctx: const Ctx&, out: u8[>..]&) {
+    var r2 = ctx.w_metrics.req_2xx;
+    var r3 = ctx.w_metrics.req_3xx;
+    var r4 = ctx.w_metrics.req_4xx;
+    var r5 = ctx.w_metrics.req_5xx;
+    var ro = ctx.w_metrics.req_other;
+    var ac = ctx.w_metrics.active_conns;
+    for pm in ctx.metrics_peers {
+        r2 += pm.req_2xx;
+        r3 += pm.req_3xx;
+        r4 += pm.req_4xx;
+        r5 += pm.req_5xx;
+        ro += pm.req_other;
+        ac += pm.active_conns;
+    }
+    metrics::append_prom_header(out, "gfork_http_requests_total", "Total HTTP requests by status class.", "counter");
+    metrics::format_prometheus_counter_value(out, "gfork_http_requests_total", r2, "status=\"2xx\"");
+    metrics::format_prometheus_counter_value(out, "gfork_http_requests_total", r3, "status=\"3xx\"");
+    metrics::format_prometheus_counter_value(out, "gfork_http_requests_total", r4, "status=\"4xx\"");
+    metrics::format_prometheus_counter_value(out, "gfork_http_requests_total", r5, "status=\"5xx\"");
+    metrics::format_prometheus_counter_value(out, "gfork_http_requests_total", ro, "status=\"other\"");
+    metrics::append_prom_header(out, "gfork_http_active_connections", "Current active HTTP connections.", "gauge");
+    metrics::format_prometheus_gauge_value(out, "gfork_http_active_connections", ac as! i64);
 }
 
 // `53B-SEC-CLUSTER`: Lazily allocated mTLS verified peer cert identity (extracted pre-kTLS `SSL_free`!).
@@ -1088,6 +1196,9 @@ root struct Ctx {
     peer_sha256:  u8[32]                        = [0; 32],
     has_peer_sha: bool                          = false,
     push_scopes:  PushSlotScope[>..]            = [],
+    last_status:  u16                           = 0,
+    w_metrics:    WorkerMetrics                 = WorkerMetrics {},
+    metrics_peers: WorkerMetrics[>..]           = [],
     pending_wr:   dictionary<i64, PendingWrite> = dictionary<i64, PendingWrite> {},
 }
 
@@ -1170,6 +1281,7 @@ fn h2_write_data_frames(w: u8[>..]&, sid: u32, body: const u8[:]) {
 }
 
 fn send_503_retry_after(ctx: Ctx&, w: u8[>..]&, retry_after_sec: i64 = 1, msg: const u8[:] = "overloaded") {
+    note_status(ctx, 503);
     ctx.shed_fast_fail = true;
     if ctx.is_h2 {
         ctx.h2_hblk.clear();
@@ -1246,6 +1358,7 @@ fn h2_reply_ctx(ctx: Ctx&, w: u8[>..]&, status: i64, ctype: const u8[:], body: c
 // Sends a response already rendered into `ctx.h2_body` (zero-copy, statically alias-free!).
 fn send_staged_h2_body(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                        status: i64, ctype: const u8[:]) {
+    note_status(ctx, status);
     var enc: u8 = http::ENC_NONE;
     if ctx.enable_gz && ctx.accept_enc != http::ENC_NONE && ctx.h2_body.len >= 512 &&
        status != 204 && status != 304 && is_compressible_ctype(ctype) {
@@ -1316,6 +1429,7 @@ const ARROW_IPC_CTYPE: const u8[:] = "application/vnd.apache.arrow.stream";
 // Stage 41B HTTP Arrow IPC stream response helper (HTTP/1.1 + HTTP/2 zero-copy framing;
 // pair with `arrow_ipc::write_stream(tbl, use_zstd)`!).
 fn send_arrow_ipc_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&, arrow_bytes: const u8[:]) {
+    note_status(ctx, 200);
     if ctx.is_h2 {
         http::abort_response(port);
         h2_reply_ctx(ctx, w, 200, ARROW_IPC_CTYPE, arrow_bytes);
@@ -1341,6 +1455,7 @@ fn drain_grace_ns() -> i64 {
 fn send_raw_or_h2(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                   raw_ka: const u8[:], raw_cl: const u8[:],
                   status: i64, ctype: const u8[:], body: const u8[:]) {
+    note_status(ctx, status);
     if ctx.is_h2 {
         http::abort_response(port);
         h2_reply_ctx(ctx, w, status, ctype, body);
@@ -1359,6 +1474,7 @@ fn send_raw_or_h2(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
 
 fn send_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
               status: i64, ctype: const u8[:], body: const u8[:]) {
+    note_status(ctx, status);
     var enc: u8 = http::ENC_NONE;
     if ctx.enable_gz && ctx.accept_enc != http::ENC_NONE && body.len >= 512 &&
        status != 204 && status != 304 && is_compressible_ctype(ctype) {
@@ -1674,6 +1790,12 @@ fn dispatch_builtin_fallback(ctx: Ctx&, port: linear http::ResponsePort, path: c
         }
         return;
     }
+    if path == "/metrics" {
+        ctx.scratch.clear();
+        format_worker_metrics_prom(ctx, ctx.scratch);
+        send_bytes(ctx, port, ctx.wbuf, 200, "text/plain; version=0.0.4; charset=utf-8", ctx.scratch[..]);
+        return;
+    }
     if ctx.allow_quit && path == "/quit" {
         send_bytes(ctx, port, ctx.wbuf, 200, "text/plain", "bye");
         ctx.quit_req = true;
@@ -1686,6 +1808,7 @@ fn dispatch_builtin_fallback(ctx: Ctx&, port: linear http::ResponsePort, path: c
 // (or compresses when `ctx.accept_enc != ENC_NONE` / stamps `X-Gfork-LSN`); on HTTP/2 captures into `ctx.h2_body`.
 fn send_streamed<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                     status: i64, ctype: const u8[:]) {
+    note_status(ctx, status);
     if ctx.is_h2 || ctx.is_head || status == 204 || status == 304 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
         ctx.h2_body.clear();
         F(ctx.h2_body);
@@ -1701,6 +1824,7 @@ fn send_streamed<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
 // over both HTTP/1.1 chunked `text/event-stream` and HTTP/2 DATA frames, preserving `X-Gfork-LSN`
 // and `Cache-Control: no-cache`!).
 fn send_sse<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&) {
+    note_status(ctx, 200);
     if ctx.is_h2 {
         http::abort_response(port);
         ctx.h2_hblk.clear();
@@ -1743,6 +1867,7 @@ fn send_sse<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&) {
 // Stage 53A (`CP-207b`): Persistent live SSE stream opener (keeps socket open in `CONN_SSE`, NO `write_chunk_end` / `END_STREAM`!).
 fn open_live_sse(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                  enc: u8 = http::ENC_NONE, initial_data: const u8[:] = "") {
+    note_status(ctx, 200);
     http::abort_response(port);
     ctx.upgrade_mode = CONN_SSE;
     ctx.keep_alive = true;
@@ -1837,6 +1962,7 @@ fn ws_upgrade_ctx(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
         return false;
     }
     http::abort_response(port);
+    note_status(ctx, 101);
     ws_append_accept_101(key, w);
     ctx.upgrade_mode = CONN_WS;
     ctx.keep_alive = true;
@@ -1892,6 +2018,7 @@ fn send_range_or_etag(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     let safe_etag: const u8[:] = if find_byte(etag, '\r') < 0 && find_byte(etag, '\n') < 0 { etag } else { "" };
     let inm = req_header(ctx, "if-none-match");
     if safe_etag.len > 0 && inm.len > 0 && inm == safe_etag {
+        note_status(ctx, 304);
         if ctx.is_h2 {
             http::abort_response(port);
             ctx.h2_hblk.clear();
@@ -1912,6 +2039,7 @@ fn send_range_or_etag(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
         let st, en, ok_r = parse_http_range(rng, data.len);
         http::abort_response(port);
         if !ok_r {
+            note_status(ctx, 416);
             if ctx.is_h2 {
                 ctx.h2_hblk.clear();
                 http::hpack_encode_response(ctx.h2_hblk, 416, "", 0);
@@ -1929,6 +2057,7 @@ fn send_range_or_etag(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
             return;
         }
         let slice = data[st..en + 1];
+        note_status(ctx, 206);
         if ctx.is_h2 {
             ctx.h2_hblk.clear();
             http::hpack_encode_response(ctx.h2_hblk, 206, safe_ctype, slice.len);
@@ -1965,6 +2094,7 @@ fn send_range_or_etag(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     }
     if safe_etag.len > 0 {
         http::abort_response(port);
+        note_status(ctx, 200);
         if ctx.is_h2 {
             ctx.h2_hblk.clear();
             http::hpack_encode_response(ctx.h2_hblk, 200, safe_ctype, data.len);
@@ -2029,6 +2159,7 @@ fn blob_upload_commit(sess: BlobUploadSession&, etag_out: u8[>..]&) -> bool {
 
 // Single-pass zero-copy dragrace Datastar SSE response (HTTP/1.1 chunked + HTTP/2 DATA).
 fn send_datastar(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&, next_count: i64) {
+    note_status(ctx, 200);
     if ctx.is_h2 {
         http::abort_response(port);
         ctx.h2_hblk.clear();
@@ -2151,18 +2282,22 @@ fn dispatch_with_shedder<F>(ctx: Ctx&, shed_on: bool, shedder: ilp::LoadShedder&
     ctx.shed_tracked = false;
     ctx.shed_fast_fail = false;
     ctx.shed_admit_ns = 0;
+    ctx.last_status = 0;
     if !shed_on {
         F(ctx);
+        if !ctx.paused && ctx.last_status > 0 { record_metrics_status(ctx.w_metrics, ctx.last_status as i64); }
         return;
     }
     if ctx.dbr_on {
         ctx.dbr_seq += 1;
         if !ilp::dbr_admit(ctx.dbr_rope, path, ctx.dbr_priority_hi, ctx.dbr_seq) {
             send_503_retry_after(ctx, ctx.wbuf, 1, "overloaded");
+            record_metrics_status(ctx.w_metrics, 503);
             return;
         }
     }
     dispatch_after_dbr(ctx, shedder, path) { c => F(c); };
+    if !ctx.paused && ctx.last_status > 0 { record_metrics_status(ctx.w_metrics, ctx.last_status as i64); }
 }
 
 // Variant accepting an explicit cross-thread shared `ilp::DbrRope` alongside `LoadShedder` (single DBR check!).
@@ -2172,16 +2307,97 @@ fn dispatch_with_shedder_dbr<F>(ctx: Ctx&, shed_on: bool, shedder: ilp::LoadShed
     ctx.shed_tracked = false;
     ctx.shed_fast_fail = false;
     ctx.shed_admit_ns = 0;
+    ctx.last_status = 0;
     if !shed_on {
         F(ctx);
+        if !ctx.paused && ctx.last_status > 0 { record_metrics_status(ctx.w_metrics, ctx.last_status as i64); }
         return;
     }
     ctx.dbr_seq += 1;
     if !ilp::dbr_admit(rope, path, priority_hi, ctx.dbr_seq) {
         send_503_retry_after(ctx, ctx.wbuf, 1, "overloaded");
+        record_metrics_status(ctx.w_metrics, 503);
         return;
     }
     dispatch_after_dbr(ctx, shedder, path) { c => F(c); };
+    if !ctx.paused && ctx.last_status > 0 { record_metrics_status(ctx.w_metrics, ctx.last_status as i64); }
+}
+
+// `53C-WEB-BATTERIES`: Socket-free in-process HTTP/1.1 test injector exercising the real H1 parser,
+// context setup, `HEAD`, `Accept-Encoding`, `Authorization`, and per-worker metrics accounting!
+fn inject_h1_ctx<F>(ctx: Ctx&, raw_req: const u8[:], out_resp: u8[>..]&,
+                    enable_gz: bool = false, max_body_bytes: i64 = 1048576) -> i64 {
+    out_resp.clear();
+    ctx.rbuf.clear();
+    if raw_req.len > 0 { ctx.rbuf.append(raw_req); }
+    ctx.wbuf.clear();
+    ctx.rx_view_ptr = 0;
+    ctx.rx_view_len = 0;
+    ctx.enable_gz = enable_gz;
+    var req = http::Req { .. };
+    var off: i64 = 0;
+    while off < ctx.rbuf.len {
+        let consumed = http::parse_request(ctx.rbuf[off..], req);
+        if consumed == 0 {
+            if req.content_len > max_body_bytes {
+                append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY);
+                record_metrics_status(ctx.w_metrics, 413);
+                out_resp.append(ctx.wbuf[..]);
+                return http::PARSE_ERR_TOO_LARGE_BODY;
+            }
+            break;
+        }
+        if consumed < 0 {
+            append_h1_err_cold(ctx.wbuf, consumed);
+            record_metrics_status(ctx.w_metrics, if consumed == http::PARSE_ERR_TOO_LARGE_BODY { 413 } else { 400 });
+            out_resp.append(ctx.wbuf[..]);
+            return consumed;
+        }
+        if req.content_len > max_body_bytes {
+            append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY);
+            record_metrics_status(ctx.w_metrics, 413);
+            out_resp.append(ctx.wbuf[..]);
+            return http::PARSE_ERR_TOO_LARGE_BODY;
+        }
+        ctx.is_h2 = false;
+        ctx.h2_from_buf = false;
+        ctx.h2_sid = 0;
+        ctx.keep_alive = if ctx.draining { false } else { req.keep_alive };
+        ctx.gfork_lsn = 0;
+        ctx.accept_enc = if enable_gz { http::req_accept_encoding(ctx.rbuf[off..off + consumed], req) } else { http::ENC_NONE };
+        if (req.kh_mask & ((1 as u32) << (http::KH_AUTHORIZATION as! u32))) != 0 {
+            ctx.auth_off = off + (req.kh_off[http::KH_AUTHORIZATION] as i64);
+            ctx.auth_len = req.kh_len[http::KH_AUTHORIZATION] as i64;
+        } else {
+            ctx.auth_off = 0;
+            ctx.auth_len = 0;
+        }
+        ctx.conn_fd = 0;
+        ctx.conn_sidx = 0;
+        ctx.conn_gen = 1;
+        ctx.close_after = false;
+        ctx.paused = false;
+        ctx.upgrade_mode = CONN_HTTP;
+        ctx.ws_opcode = 0;
+        ctx.last_status = 0;
+        ctx.m_off = off + req.method_off; ctx.m_len = req.method_len;
+        ctx.p_off = off + req.path_off;   ctx.p_len = req.path_len;
+        ctx.q_off = off + req.query_off;  ctx.q_len = req.query_len;
+        ctx.b_off = off + req.body_off;   ctx.b_len = req.body_len;
+        ctx.is_head = (req.method_len == 4 && ctx.rbuf[ctx.m_off..ctx.m_off + 4] == "HEAD");
+        F(ctx);
+        if !ctx.paused && ctx.last_status > 0 { record_metrics_status(ctx.w_metrics, ctx.last_status as i64); }
+        off += consumed;
+        if ctx.close_after || !ctx.keep_alive || ctx.paused || ctx.upgrade_mode != CONN_HTTP { break; }
+    }
+    if ctx.wbuf.len > 0 { out_resp.append(ctx.wbuf[..]); }
+    return off;
+}
+
+fn inject_h1<F>(raw_req: const u8[:], out_resp: u8[>..]&,
+                enable_gz: bool = false, max_body_bytes: i64 = 1048576) -> i64 {
+    var ctx = Ctx { .. };
+    return inject_h1_ctx(ctx, raw_req, out_resp, enable_gz, max_body_bytes) { c => F(c); };
 }
 
 // ============================================================================
@@ -2299,6 +2515,7 @@ fn each<T, F>(q: Query&) #requires is_struct<T>, "web_rt::each requires a struct
 
 fn send_streamed_query<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                           status: i64, ctype: const u8[:], sql: const u8[:]) {
+    note_status(ctx, status);
     let st = sqlite::prepare(ctx.rdb_handle, sql);
     defer if st != 0 { sqlite::stmt_reset(st); }
     if ctx.is_h2 || ctx.is_head || status == 204 || status == 304 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
@@ -3074,6 +3291,12 @@ fn drain_gfork_wake_cold(ring: i64, ctx: Ctx&, gfork_rep: GforkReadReplica&, slo
                 shared_release(sp);
                 continue;
             }
+            if magic == METRICS_SNAP_MAGIC {
+                let pv = shared_view(sp);
+                let _ = apply_metrics_snapshot(ctx, pv);
+                shared_release(sp);
+                continue;
+            }
             // Unscoped frozen RFC 6455 WS SharedPage: fail-closed, deliver ONLY to unscoped `CONN_WS` slots!
             for si in 0..slots.len {
                 if slots[si].fd < 0 || slots[si].conn_mode != CONN_WS { continue; }
@@ -3111,6 +3334,7 @@ fn drain_gfork_wake_cold(ring: i64, ctx: Ctx&, gfork_rep: GforkReadReplica&, slo
             let found, _ = gfork_replica_get_ryw(gfork_rep, pr.table_id, pr.key[0..kl], pr.min_lsn, ctx.scratch);
             ctx.wbuf.clear();
             let st_code: i64 = if found { 200 } else { 404 };
+            record_metrics_status(ctx.w_metrics, st_code);
             let body: const u8[:] = if found { ctx.scratch[..] } else { "not found" };
             if pr.is_h2 {
                 let hi = slots[cidx].h2_idx as i64;
@@ -3175,6 +3399,7 @@ fn drain_gfork_wake_cold(ring: i64, ctx: Ctx&, gfork_rep: GforkReadReplica&, slo
                     if slots[cidx].in_flight > 0 { slots[cidx].in_flight -= 1; }
                     ctx.wbuf.clear();
                     let st_code: i64 = if ack.ok { 201 } else { 500 };
+                    record_metrics_status(ctx.w_metrics, st_code);
                     ctx.scratch.clear();
                     format(ctx.scratch, "{\"ok\":", if ack.ok { "true" } else { "false" },
                            ",\"id\":", ack.tag, ",\"lsn\":", ack.lsn, "}");
@@ -3226,10 +3451,12 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                                             tls_ctx: i64 = 0, max_conns: i64 = 0,
                                             tls_cert_path: const u8[:] = "",
                                             tls_key_path: const u8[:] = "",
-                                            tls_ca_path: const u8[:] = "") {
+                                            tls_ca_path: const u8[:] = "",
+                                            peer_tids: const i64[:] = []) {
     var ctx = Ctx {
         wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid, db_engine: db_engine,
-        next_seq: 1000 + wid * 1000000, enable_gz: GZ, allow_quit: allow_quit, ..
+        next_seq: 1000 + wid * 1000000, enable_gz: GZ, allow_quit: allow_quit,
+        w_metrics: WorkerMetrics { wid: wid, .. }, ..
     };
     if db_path.len > 0 { ctx.db_path.append(db_path); }
     if use_db && db_path.len > 0 && db_engine != DB_GFORK {
@@ -3328,6 +3555,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     var now_sec: u32 = 1;
     var next_sweep_ns: i64 = boot_ns + 15625000; // 1/64 s (~15.6 ms) chunked sweep interval!
     var next_reload_ns: i64 = boot_ns + 1000000000; // 1 Hz SIGHUP + mtime hot cert reload check
+    var next_metrics_ns: i64 = boot_ns + 1000000000; // 1 Hz multi-worker GMET snapshot fanout (0% when <= 1 worker)
     var sweep_cursor: i64 = 0;
 
     fn bind_ctx_peer_cert(sidx: i64) {
@@ -3428,8 +3656,10 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         if slots[sidx].push_slot >= 0 {
             slots[sidx].push_slot = -1;
         }
+        let was_active = slots[sidx].fd >= 0;
         slots[sidx].conn_mode = CONN_HTTP;
         slots[sidx].fd = -1;
+        if was_active && ctx.w_metrics.active_conns > 0 { ctx.w_metrics.active_conns -= 1; }
         slots[sidx].in_flight = 0;
         slots[sidx].phase_start_sec = 0;
         slots[sidx].is_h2 = false;
@@ -3914,17 +4144,20 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             if consumed == 0 {
                 if req.content_len > max_body_bytes {
                     append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY);
+                    record_metrics_status(ctx.w_metrics, 413);
                     should_close = true;
                 }
                 break;
             }
             if consumed < 0 {
                 append_h1_err_cold(ctx.wbuf, consumed);
+                record_metrics_status(ctx.w_metrics, if consumed == http::PARSE_ERR_TOO_LARGE_BODY { 413 } else { 400 });
                 should_close = true;
                 break;
             }
             if req.content_len > max_body_bytes {
                 append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY);
+                record_metrics_status(ctx.w_metrics, 413);
                 should_close = true;
                 break;
             }
@@ -4156,6 +4389,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                         if slots[cidx].in_flight > 0 { slots[cidx].in_flight -= 1; }
                         ctx.wbuf.clear();
                         let st_code: i64 = if ack.ok { 201 } else { 500 };
+                        record_metrics_status(ctx.w_metrics, st_code);
                         if is_h2 {
                             ctx.scratch.clear();
                             format(ctx.scratch, "{\"ok\":", if ack.ok { "true" } else { "false" }, ",\"id\":", ack.tag, "}");
@@ -4226,6 +4460,11 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             if tls_reloader_poll(tls_reloader) {
                 active_tls_ctx = tls_reloader.ctx_h as! i64;
             }
+        }
+        if unlikely(peer_tids.len > 1 && wait_now_ns >= next_metrics_ns) {
+            next_metrics_ns = wait_now_ns + 1000000000;
+            let _ = broadcast_metrics_snapshot(peer_tids, reply_tid, ctx.w_metrics);
+            apply_gfork_wake();
         }
         var ei: i64 = 0;
         while ei < nev {
@@ -4388,6 +4627,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     ssl_h = th as! i64;
                 }
                 slots[sidx] = ConnSlot { fd: sidx, gen: g, tls_ssl: ssl_h, last_rx_sec: now_sec, phase_start_sec: now_sec, tls_ready: ssl_h == 0, .. };
+                ctx.w_metrics.active_conns += 1;
                 slot_credits[sidx] = ilp::credit_new(conn_credit_cap);
                 slot_tenants[sidx] = 0;
             } else if k == io_ring::EV_TLS_CTRL {
@@ -4435,10 +4675,10 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
                         db_path: const u8[:], use_db: bool, allow_quit: bool, enable_gz: bool,
                         tls_ctx: i64, db_engine: i64 = 0, max_conns: i64 = 0,
                         tls_cert_path: const u8[:] = "", tls_key_path: const u8[:] = "",
-                        tls_ca_path: const u8[:] = "") {
+                        tls_ca_path: const u8[:] = "", peer_tids: const i64[:] = []) {
     if enable_gz {
-        serve_worker_proactor<true>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns, tls_cert_path, tls_key_path, tls_ca_path) { c => F(c); };
+        serve_worker_proactor<true>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns, tls_cert_path, tls_key_path, tls_ca_path, peer_tids) { c => F(c); };
     } else {
-        serve_worker_proactor<false>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns, tls_cert_path, tls_key_path, tls_ca_path) { c => F(c); };
+        serve_worker_proactor<false>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns, tls_cert_path, tls_key_path, tls_ca_path, peer_tids) { c => F(c); };
     }
 }
