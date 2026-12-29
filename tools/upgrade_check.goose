@@ -66,7 +66,10 @@ fn extract_tar_goose_files(tar_bytes: const u8[:], paths: csr::CsrBytes&, srcs: 
     csr::csr_clear(srcs);
     var ents: tar_util::TarEntry[>..] = [];
     var names = csr::CsrBytes {};
-    if !tar_util::tar_list_entries_ext(tar_bytes, ents, names) { return false; }
+    var dec: u8[>..] = [];
+    let cap = max(tar_util::TAR_DEFAULT_MAX_BYTES, tar_bytes.len);
+    if !tar_util::tar_list_entries_auto(tar_bytes, ents, names, dec, cap) { return false; }
+    let src = if dec.len > 0 { dec[..] } else { tar_bytes };
     for i in 0..ents.len {
         let e = ents[i];
         if e.typeflag != '0' { continue; }
@@ -74,7 +77,7 @@ fn extract_tar_goose_files(tar_bytes: const u8[:], paths: csr::CsrBytes&, srcs: 
         if !valid_tar_path(nm) { csr::csr_clear(paths); csr::csr_clear(srcs); return false; }
         if ends_with(nm, ".goose") {
             let _ = csr::csr_push(paths, nm);
-            let _ = csr::csr_push(srcs, tar_bytes[e.data_off..e.data_off + e.data_len]);
+            let _ = csr::csr_push(srcs, src[e.data_off..e.data_off + e.data_len]);
         }
     }
     return true;
@@ -101,9 +104,28 @@ fn load_git_archive_goose_files(repo: const u8[:], git_ref: const u8[:], rel_pat
     if rel_path.len > 0 { av.push("--"); av.push(rel_path); }
     let res = proc::run(av[..]);
     if res.code != 0 { return false; }
-    var raw: u8[>..] = [];
-    if !read_file(tar_path[..], raw) { return false; }
-    return extract_tar_goose_files(raw[..], paths, srcs);
+    csr::csr_clear(paths);
+    csr::csr_clear(srcs);
+    var ents: tar_util::TarEntry[>..] = [];
+    var names = csr::CsrBytes {};
+    if !tar_util::tar_scan_fd(tar_path[..], ents, names) { return false; }
+    var entry_buf: u8[>..] = [];
+    for i in 0..ents.len {
+        let e = ents[i];
+        if e.typeflag != '0' { continue; }
+        let nm = csr::csr_get(names, i);
+        if !valid_tar_path(nm) { csr::csr_clear(paths); csr::csr_clear(srcs); return false; }
+        if ends_with(nm, ".goose") {
+            let cap = max(tar_util::TAR_DEFAULT_MAX_BYTES, e.data_len);
+            if !tar_util::tar_read_entry_fd(tar_path[..], e, entry_buf, cap) {
+                csr::csr_clear(paths); csr::csr_clear(srcs);
+                return false;
+            }
+            let _ = csr::csr_push(paths, nm);
+            let _ = csr::csr_push(srcs, entry_buf[..]);
+        }
+    }
+    return true;
 }
 
 // ---- Comment/String-Aware, File-Qualified Static Schema & Wire Contract Analyzer ----
