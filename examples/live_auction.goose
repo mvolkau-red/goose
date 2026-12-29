@@ -1,7 +1,7 @@
 // Phase 42 Stage 42D — Shape 2 Flagship: Live Auction (`examples/live_auction.goose`, vs 375 LOC baseline).
 // Single `#sm::machine` + `ProxyBid`/`LotBoard` `#record` + `LotVolumeView` `#view` + `sm_web::p()` `/_ops/auction_lot`
 // + `flow::commit_step_typed` + OIDC BFF `<1 ms` BCL SSE kill + `s3_dr` failover + `@spec::scenario` + Z3/BFS/TLA+!
-import std, app, comptime, json, sse, web_routes, sim, time, storage_sim, gfork_core, gfork_kv, gfork_records, gfork_views, gfork_stream, flow, s3_dr, oidc, merkle_log, tls_crypto, law, spec, doc, trace_ir, checks, gfork_sm, gfork_sm_web;
+import std, app, comptime, json, sse, web_routes, sim, time, storage_sim, gfork_core, gfork_kv, gfork_records, gfork_views, gfork_stream, flow, s3_dr, oidc, merkle_log, tls_crypto, law, spec, doc, trace_ir, checks, gfork_sm, gfork_sm_web, cap;
 #insert #run app::wire([sm::p(), sm_web::p(), gfork_records::p(), gfork_views::p(), web::p(), oidc::p(), law::p(), checks::p(), doc::p()], BUILD_MODE, "fused");
 
 enum LotPhase { Open, Closed }
@@ -224,6 +224,37 @@ fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
     }
     let _jwks = oidc_default_jwks_cache();
     assert(clamp_bid_floor(-50) == 0 && clamp_bid_floor(50000) == 50000 && AuctionLot_verb_id("bid") == 0);
+
+    // Stage 53B (Pack 4 Reactive): KeyedDeltaRing late-join + ZSetSubHub fast/slow + TenantPushRouter private bids + cap::Fs/Net + /_dash!
+    var dring = sse::KeyedDeltaRing {};
+    sse::delta_ring_init(dring, 8);
+    var twire: u8[>..] = []; var catchup: u8[>..] = []; var cu_lsn: u64 = 0;
+    sse::delta_ring_push(dring, 1, "lot=1,bid=65000\n", twire);
+    sse::delta_ring_push(dring, 2, "lot=1,bid=80000\n", twire);
+    assert(sse::delta_ring_catchup(dring, 0, catchup, cu_lsn, true) && cu_lsn == 2 && catchup.len > 0);
+    var zhub = sse::ZSetSubHub {};
+    let fast_tab = sse::zset_hub_subscribe(zhub, 64, 0);
+    let slow_tab = sse::zset_hub_subscribe(zhub, 1, 0);
+    assert(sse::zset_hub_publish(zhub, 1, 1, 65000, 1, 0) == 2);
+    assert(sse::zset_hub_publish(zhub, 1, 1, 15000, 2, 0) == 1); // slow tab coalesces (0 evictions!)
+    assert(zhub.evictions == 0);
+    var fl_out: sse::ZSetDelta[>..] = [];
+    assert(sse::zset_hub_ack_and_flush(zhub, slow_tab, 1, fl_out) >= 1);
+    var prt = sse::TenantPushRouter {};
+    sse::tenant_router_init(prt, 4096);
+    let priv_slot = sse::tenant_router_subscribe(prt, 42, 16);
+    assert(priv_slot >= 0);
+    assert(sse::tenant_router_publish(prt, 42, 99, false, 1, 1, 120000, 2) < 0); // cross-tenant denied!
+    assert(sse::tenant_router_publish(prt, 42, 42, false, 1, 1, 120000, 2) == 1);
+    let _fs_cap = cap::Fs {}; let _net_cap = cap::Net {};
+    var dash_html: u8[>..] = [];
+    let dks: (const u8[:])[2] = ["high_bid", "lsn"];
+    let dv0 = str(lot.highest_bid); let dv1 = str(last_lsn);
+    let dvs: (const u8[:])[2] = [dv0[..], dv1[..]];
+    trace_ir::inspect_card_html("Live Auction /_dash", dks[..], dvs[..], dash_html);
+    assert(find_bytes(dash_html[..], "Live Auction") >= 0);
+    let _ = fast_tab; let _ = _fs_cap; let _ = _net_cap;
+
     if mode == "selftest" {
         print("live_auction selftest: PASS (high=", lot.highest_bid, " lsn=", last_lsn, " bcl_us=", bcl_us, " dr_ms=", dr_ms, " zst=", stream.zst_bytes, "B br=", stream.br_bytes, "B raw=", stream.raw_bytes, "B)");
     }

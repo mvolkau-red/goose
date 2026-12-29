@@ -8,7 +8,7 @@
 // Includes built-in 4-mutant oracle verification proving 4/4 real filesystem crash mutants are killed!
 namespace fs_oracle;
 
-import std, sim;
+import std, sim, storage_sim;
 
 struct SimInode {
     id:         i64  = 0,
@@ -29,13 +29,20 @@ struct DirEntry {
 }
 
 root struct SimPosixFs {
-    inodes:    SimInode[>..] = [],
-    dur_dir:   DirEntry[>..] = [],
-    vol_dir:   DirEntry[>..] = [],
-    name_pool: u8[>..]       = [],
-    data_pool: u8[>..]       = [],
-    dir_dirty: bool          = false,
-    next_id:   i64           = 1,
+    inodes:      SimInode[>..] = [],
+    dur_dir:     DirEntry[>..] = [],
+    vol_dir:     DirEntry[>..] = [],
+    name_pool:   u8[>..]       = [],
+    data_pool:   u8[>..]       = [],
+    dir_dirty:   bool          = false,
+    next_id:     i64           = 1,
+    // Stage 53B: Direct `GforkCore<SimPosixFs>` `BlockIo` fields (0 wrapper struct!).
+    bio_ino:     i64           = -1,
+    bio_cap:     i64           = 524288,
+    bio_writes:  i64           = 0,
+    bio_reads:   i64           = 0,
+    bio_fsyncs:  i64           = 0,
+    bio_dfsyncs: i64           = 0,
 }
 
 fn fs_init(fs: SimPosixFs&) {
@@ -102,6 +109,14 @@ fn fs_pwrite(fs: SimPosixFs&, ino: i64, off: i64, data: const u8[:]) -> bool {
     let cur_off = fs.inodes[ino].vol_off;
     let end = off + data.len;
     let new_len = if end > cur_len { end } else { cur_len };
+    // P1-7: Reuse existing volatile buffer in-place when detached from durable copy and not growing (avoids O(W * cap) OOM!).
+    if cur_off != fs.inodes[ino].dur_off && new_len <= cur_len {
+        if data.len > 0 {
+            copy_from(fs.data_pool[cur_off + off..cur_off + end], data);
+            fs.inodes[ino].dirty_data = true;
+        }
+        return true;
+    }
     let new_off = fs.data_pool.len;
     fs.data_pool.resize(new_off + new_len, 0);
     if cur_len > 0 {
@@ -280,4 +295,79 @@ fn verify_4_crash_mutants() -> i64 {
     if !fs_read_all(r4, "wal.log", raw) || raw[..] != "WAL_EXTEND_FRAME" { killed += 1; }
 
     return killed;
+}
+
+// ---- Stage 53B: `GforkCore` Generic `<D>` BlockIo Overloads Directly on `SimPosixFs` (0 `stdlib -> packages` imports!) ----
+fn sim_posix_dev_open(dev: SimPosixFs&, cap_bytes: i64 = 524288) -> bool {
+    fs_init(dev);
+    dev.bio_cap = if cap_bytes > 0 { cap_bytes } else { 524288 };
+    dev.bio_ino = fs_create(dev, "gfork.db");
+    var zeros: u8[>..] = [];
+    zeros.resize(dev.bio_cap, 0);
+    if !fs_pwrite(dev, dev.bio_ino, 0, zeros[..]) { return false; }
+    if !fs_fsync(dev, dev.bio_ino) { return false; }
+    fs_dir_fsync(dev);
+    dev.bio_writes = 0; dev.bio_reads = 0; dev.bio_fsyncs = 0; dev.bio_dfsyncs = 0;
+    return true;
+}
+
+fn sim_posix_dev_crash_recover(src: const SimPosixFs&, dst: SimPosixFs&, drop_unfsynced_size: bool = true) -> bool {
+    fs_crash_recover(src, dst, drop_unfsynced_size);
+    dst.bio_cap = src.bio_cap;
+    dst.bio_ino = fs_open(dst, "gfork.db");
+    dst.bio_writes = 0; dst.bio_reads = 0; dst.bio_fsyncs = 0; dst.bio_dfsyncs = 0;
+    return dst.bio_ino >= 0;
+}
+
+fn ::bio_write(dev: fs_oracle::SimPosixFs&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    let _ = s;
+    if dev.bio_ino < 0 || off < 0 || off > dev.bio_cap || data.len > dev.bio_cap - off {
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: 0 };
+    }
+    if !fs_oracle::fs_pwrite(dev, dev.bio_ino, off, data) {
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: 0 };
+    }
+    dev.bio_writes += 1;
+    return storage_sim::IoResult { status: storage_sim::IoStatus.Ok, bytes: data.len };
+}
+
+fn ::bio_read(dev: fs_oracle::SimPosixFs&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
+    let _ = s;
+    out.clear();
+    if dev.bio_ino < 0 || dev.bio_ino >= dev.inodes.len || off < 0 || len < 0 || off > dev.bio_cap || len > dev.bio_cap - off {
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: 0 };
+    }
+    let ino = dev.inodes[dev.bio_ino];
+    if !ino.alive || off > ino.vol_len || len > ino.vol_len - off {
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: 0 };
+    }
+    if len > 0 { out.append(dev.data_pool[ino.vol_off + off..ino.vol_off + off + len]); }
+    dev.bio_reads += 1;
+    return storage_sim::IoResult { status: storage_sim::IoStatus.Ok, bytes: len };
+}
+
+fn ::bio_fsync(dev: fs_oracle::SimPosixFs&, s: sim::Sim&) -> storage_sim::IoResult {
+    let _ = s;
+    if dev.bio_ino < 0 || !fs_oracle::fs_fsync(dev, dev.bio_ino) {
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: 0 };
+    }
+    dev.bio_fsyncs += 1;
+    return storage_sim::IoResult { status: storage_sim::IoStatus.Ok, bytes: 0 };
+}
+
+fn ::bio_write_sync(dev: fs_oracle::SimPosixFs&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    let wr = ::bio_write(dev, s, off, data);
+    if !storage_sim::io_ok(wr) { return wr; }
+    return ::bio_fsync(dev, s);
+}
+
+fn ::bio_dir_fsync(dev: fs_oracle::SimPosixFs&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
+    let _ = s; let _ = dir_path;
+    fs_oracle::fs_dir_fsync(dev);
+    dev.bio_dfsyncs += 1;
+    return true;
+}
+
+fn ::bio_clear_lse(dev: fs_oracle::SimPosixFs&, sector: i64) {
+    let _ = dev.bio_ino; let _ = sector;
 }

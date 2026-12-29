@@ -15,11 +15,13 @@ let INVALID: u8 = 255;
 // it, chosen by range. Unsigned arithmetic wraps, so negative offsets
 // are written modulo 256.
 pure fn symbol(b: u8, url: bool = false) -> u8 {
+    let d62: u8 = if url { 239 } else { 237 }; // '-' or '+' minus 62
+    let d63: u8 = if url { 32 } else { 240 };  // '_' or '/' minus 63
     var d: u8 = 'A';
-    if b >= 26 { d = 'a' - 26; }
-    if b >= 52 { d = 252; }             // '0' - 52
-    if b == 62 { d = if url { 239 } else { 237 }; }   // '-' or '+' minus 62
-    if b == 63 { d = if url { 32 } else { 240 }; }    // '_' or '/' minus 63
+    d = select(b >= 26, ('a' - 26) as! u8, d);
+    d = select(b >= 52, 252 as! u8, d);        // '0' - 52
+    d = select(b == 62, d62, d);
+    d = select(b == 63, d63, d);
     return b + d;
 }
 

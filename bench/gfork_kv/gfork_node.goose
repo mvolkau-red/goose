@@ -7,7 +7,7 @@
 // Usage:
 //   gfork_node --port 19101 --data .work/node1.img --dir .work --shards 4 --durability quorum|volatile
 //   gfork_node --node-id 0 --port 19101 --peer 127.0.0.1:19102 --peer 127.0.0.1:19103 --data .work/n0.img
-import std, os, fs, sim, time, binary, blake3, crypto, csr, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_vsr, merkle_log, cert_admit, trace_ir, learner, io_ring, tcp, tls_crypto;
+import std, os, fs, sim, time, binary, blake3, crypto, csr, ilp, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_vsr, merkle_log, cert_admit, trace_ir, learner, io_ring, tcp, tls_crypto, web_rt;
 
 const NODE_MAX_SLOTS:      i64 = 1024;
 const NODE_MAX_PEERS:      i64 = 5;
@@ -41,6 +41,9 @@ root struct NodeConfig {
     self_bin:           u8[>..]    = [],
     multi_tenant:       bool       = false,
     allow_insecure_bind: bool      = false,
+    tamper_evident:     bool       = false, // Stage 53B: Pack 1 `--tamper-evident` CompactMmr + `/v1/immu/*`
+    linearizable_reads: bool       = false, // Stage 53B: Strict `vsr_read_index_ready` gate on all VSR reads
+    ed25519_key:        u8[>..]    = [],    // Stage 53B: `--ed25519-key <path>` 32B/64-hex signing seed
     peer_pin_set:       bool[6]    = [false; 6],
     peer_pins:          u8[32][6]  = [[0; 32]; 6],
     node_id:            i64        = 0,
@@ -189,6 +192,9 @@ fn parse_node_args(cfg: NodeConfig&, peer_hosts: csr::CsrBytes&, av: u8[:][:]) {
         if a == "--self-bin" && i + 1 < av.len { cfg.self_bin.clear(); cfg.self_bin.append(av[i + 1]); i += 2; continue; }
         if a == "--multi-tenant" { cfg.multi_tenant = true; i += 1; continue; }
         if a == "--allow-insecure-bind" { cfg.allow_insecure_bind = true; i += 1; continue; }
+        if a == "--tamper-evident" { cfg.tamper_evident = true; i += 1; continue; }
+        if a == "--linearizable-reads" { cfg.linearizable_reads = true; i += 1; continue; }
+        if a == "--ed25519-key" && i + 1 < av.len { cfg.ed25519_key.clear(); cfg.ed25519_key.append(av[i + 1]); i += 2; continue; }
         if a == "--node-id" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if ok { cfg.node_id = v; } i += 2; continue; }
         if a == "--peer" && i + 1 < av.len { add_peer_arg(cfg, peer_hosts, av[i + 1]); i += 2; continue; }
         if a == "--witness" { cfg.is_witness = true; i += 1; continue; }
@@ -424,8 +430,79 @@ fn peer_connect_authed(pp: PeerPool&, cfg: const NodeConfig&, peer_hosts: const 
 }
 
 // Single-watermark VSR -> `GforkKV` state-machine applier (`rep.defer_apply = true`):
-// drives `gfork_vsr::apply_committed_with` via `rep.applied_no` directly (zero duplicate watermark!)
-// and commits all decoded `__vsr_kv_batch__` writes in a single `GforkKV` batch.
+// drives `gfork_vsr::apply_committed_with` via `rep.applied_no` directly (zero duplicate watermark!).
+// Stage 53B (VSR 3->1 fsync fix, P0-10 & P2-4): factored `__vsr_kv_batch__` decoder shared by both
+// durable-fast RAM apply (materializing into BOTH `kv` AND `core` Hot RAM via `apply_entry_mem`) and
+// non-durable fallback.
+fn decode_vsr_kv_batch(op_val: const u8[:], sub_ops: u8[>..]&, sub_keys: csr::CsrBytes&, sub_vals: csr::CsrBytes&) -> bool {
+    sub_ops.clear();
+    csr::csr_clear(sub_keys);
+    csr::csr_clear(sub_vals);
+    var p: i64 = 0;
+    while p < op_val.len {
+        if p + 5 > op_val.len { return false; }
+        let bop = op_val[p];
+        let kl = binary::u32le(op_val, p + 1) as i64;
+        p += 5;
+        if kl < 0 || kl > op_val.len - p { return false; }
+        let bk = op_val[p..p + kl];
+        p += kl;
+        if p + 4 > op_val.len { return false; }
+        let vl = binary::u32le(op_val, p) as i64;
+        p += 4;
+        if vl < 0 || vl > op_val.len - p { return false; }
+        let bv = op_val[p..p + vl];
+        p += vl;
+        sub_ops.push(bop);
+        let _ = csr::csr_push(sub_keys, bk);
+        let _ = csr::csr_push(sub_vals, bv);
+    }
+    return true;
+}
+
+fn apply_vsr_batch_payload_mem(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
+                               op_val: const u8[:], op_no: u64, commit_ts: u64) -> bool {
+    var sub_ops: u8[>..] = [];
+    var sub_keys = csr::CsrBytes {};
+    var sub_vals = csr::CsrBytes {};
+    if !decode_vsr_kv_batch(op_val, sub_ops, sub_keys, sub_vals) { return false; }
+    for si in 0..sub_ops.len {
+        let bop = sub_ops[si];
+        if bop == gfork_wire::OP_SET || bop == gfork_wire::OP_DEL {
+            let bk = csr::csr_get(sub_keys, si);
+            let bv = csr::csr_get(sub_vals, si);
+            let sid = gfork_kv::kv_shard_of(bk, kv.cfg.n_shards);
+            let is_del = bop == gfork_wire::OP_DEL;
+            let lsn = max(kv.global_lsn + 1, op_no);
+            let cts = max(kv.lamport_ts + 1, commit_ts);
+            let _ = gfork_kv::kv_upsert_mem(kv, sid, bk, bv, lsn, cts, is_del);
+            // P0-10: Keep `core` Hot RAM strictly in sync so Cold eviction/compaction never loses keys!
+            gfork_core::apply_entry_mem(core, if is_del { gfork_core::OP_DEL } else { gfork_core::OP_PUT },
+                                        gfork_kv::kv_table_id(sid), bk, bv, lsn, cts);
+            kv.global_lsn = lsn;
+            kv.lamport_ts = cts;
+            kv.hdrs[sid].shard_lsn = lsn;
+            kv.hdrs[sid].commit_ts = cts;
+            if !is_del { kv.hdrs[sid].puts += 1; }
+        }
+    }
+    return true;
+}
+
+fn replay_vsr_applied_to_kv_mem(rep: const gfork_vsr::VsrReplica&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&) {
+    if rep.is_witness { return; }
+    for op in rep.ops {
+        if op.op_no > rep.applied_no { break; }
+        if op.is_fence { continue; }
+        let ak = rep.op_arena[op.k_off..op.k_off + op.k_len];
+        if ak == "__vsr_kv_batch__" && op.v_len > 0 {
+            let av = rep.op_arena[op.v_off..op.v_off + op.v_len];
+            let ats = if op.commit_ts > 0 { op.commit_ts } else { op.op_no };
+            let _ = apply_vsr_batch_payload_mem(kv, core, av, op.op_no, ats);
+        }
+    }
+}
+
 fn apply_vsr_committed_to_kv<D>(rep: gfork_vsr::VsrReplica&, kv: gfork_kv::GforkKV&,
                                 core: gfork_core::GforkCore&, dev: D&,
                                 mlog: merkle_log::MerkleLog&, s: sim::Sim&) -> bool {
@@ -434,51 +511,35 @@ fn apply_vsr_committed_to_kv<D>(rep: gfork_vsr::VsrReplica&, kv: gfork_kv::Gfork
     var kvb = gfork_kv::KvBatch {};
     var has_kv_ops = false;
     var decode_err = false;
-    let ok_a = gfork_vsr::apply_committed_with(rep, core, dev, mlog, s) { _k, _t, _o, _ts, op_key, op_val =>
+    let durable_fast = rep.durable_prepare;
+    let ok_a = gfork_vsr::apply_committed_with(rep, core, dev, mlog, s) { _k, _t, op_no, op_ts, op_key, op_val =>
         if !rep.is_witness && op_key == "__vsr_kv_batch__" && op_val.len > 0 {
-            var p: i64 = 0;
-            var sub_ops: u8[>..] = [];
-            var sub_keys = csr::CsrBytes {};
-            var sub_vals = csr::CsrBytes {};
-            var ok_dec = true;
-            while p < op_val.len {
-                if p + 5 > op_val.len { ok_dec = false; break; }
-                let bop = op_val[p];
-                let kl = binary::u32le(op_val, p + 1) as i64;
-                p += 5;
-                if kl < 0 || kl > op_val.len - p { ok_dec = false; break; }
-                let bk = op_val[p..p + kl];
-                p += kl;
-                if p + 4 > op_val.len { ok_dec = false; break; }
-                let vl = binary::u32le(op_val, p) as i64;
-                p += 4;
-                if vl < 0 || vl > op_val.len - p { ok_dec = false; break; }
-                let bv = op_val[p..p + vl];
-                p += vl;
-                sub_ops.push(bop);
-                let _ = csr::csr_push(sub_keys, bk);
-                let _ = csr::csr_push(sub_vals, bv);
-            }
-            if ok_dec {
-                for si in 0..sub_ops.len {
-                    if sub_ops[si] == gfork_wire::OP_SET {
-                        gfork_kv::batch_put(kvb, csr::csr_get(sub_keys, si), csr::csr_get(sub_vals, si));
-                        has_kv_ops = true;
-                    } else if sub_ops[si] == gfork_wire::OP_DEL {
-                        gfork_kv::batch_del(kvb, csr::csr_get(sub_keys, si));
-                        has_kv_ops = true;
-                    }
-                    // CP-203: Flush in chunks <= `WORKER_RING_CAP` so catch-up batches >4096 ops never `safe_halt`!
-                    if kvb.ops.len >= gfork_core::WORKER_RING_CAP {
-                        let _, cok_chunk = gfork_kv::kv_batch_commit(kv, core, dev, s, kvb);
-                        kvb.ops.clear();
-                        kvb.buf.clear();
-                        has_kv_ops = false;
-                        if !cok_chunk { decode_err = true; break; }
-                    }
-                }
+            if durable_fast {
+                if !apply_vsr_batch_payload_mem(kv, core, op_val, op_no, op_ts) { decode_err = true; }
             } else {
-                decode_err = true;
+                var sub_ops: u8[>..] = [];
+                var sub_keys = csr::CsrBytes {};
+                var sub_vals = csr::CsrBytes {};
+                if decode_vsr_kv_batch(op_val, sub_ops, sub_keys, sub_vals) {
+                    for si in 0..sub_ops.len {
+                        if sub_ops[si] == gfork_wire::OP_SET {
+                            gfork_kv::batch_put(kvb, csr::csr_get(sub_keys, si), csr::csr_get(sub_vals, si));
+                            has_kv_ops = true;
+                        } else if sub_ops[si] == gfork_wire::OP_DEL {
+                            gfork_kv::batch_del(kvb, csr::csr_get(sub_keys, si));
+                            has_kv_ops = true;
+                        }
+                        if kvb.ops.len >= gfork_core::WORKER_RING_CAP {
+                            let _, cok_chunk = gfork_kv::kv_batch_commit(kv, core, dev, s, kvb);
+                            kvb.ops.clear();
+                            kvb.buf.clear();
+                            has_kv_ops = false;
+                            if !cok_chunk { decode_err = true; break; }
+                        }
+                    }
+                } else {
+                    decode_err = true;
+                }
             }
         }
     };
@@ -487,7 +548,6 @@ fn apply_vsr_committed_to_kv<D>(rep: gfork_vsr::VsrReplica&, kv: gfork_kv::Gfork
         return false;
     }
     if has_kv_ops {
-        // CP-203: Flush in chunks <= `WORKER_RING_CAP` so large >64-op batches never trigger `safe_halt`!
         let _, cok = gfork_kv::kv_batch_commit(kv, core, dev, s, kvb);
         if !cok {
             gfork_vsr::safe_halt(rep);
@@ -683,11 +743,12 @@ pure fn match_http_probe_path(buf: const u8[:], exact_path: const u8[:]) -> bool
     return nxt == ' ' || nxt == '?';
 }
 
-// Built-in HTTP/1.1 `/healthz` & `/metrics` (Prometheus text!) endpoint responder.
-fn try_dispatch_http_probe(kv: const gfork_kv::GforkKV&, core: const gfork_core::GforkCore&,
-                           rep: const gfork_vsr::VsrReplica&, sec_mlog: merkle_log::MerkleLog&,
-                           active_conns: i64, auth_token: const u8[:],
-                           buf: const u8[:], tx: u8[>..]&) -> bool, i64, bool {
+// Built-in HTTP/1.1 `/healthz`, `/metrics` (Prometheus text!), & `/v1/immu/*` (Pack 1 Verifiable Ledger) responder.
+fn try_dispatch_http_probe<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
+                              dev: D&, s: sim::Sim&, wsc: const gfork_wire::WireScratch&,
+                              rep: const gfork_vsr::VsrReplica&, sec_mlog: merkle_log::MerkleLog&,
+                              active_conns: i64, auth_token: const u8[:], multi_tenant: bool,
+                              buf: const u8[:], tx: u8[>..]&) -> bool, i64, bool {
     if buf.len < 14 || !starts_with(buf, "GET /") {
         return false, 0, false;
     }
@@ -725,6 +786,82 @@ fn try_dispatch_http_probe(kv: const gfork_kv::GforkKV&, core: const gfork_core:
                "gfork_sec_audit_lsn ", sec_mlog.last_lsn, "\n",
                "gfork_sec_audit_events ", sec_mlog.tail.len, "\n");
         format(tx, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ",
+               body.len, "\r\nConnection: close\r\n\r\n");
+        tx.append(body[..]);
+        return true, hdr_end + 4, true;
+    }
+    if match_http_probe_path(buf, "/v1/immu/checkpoint") {
+        if multi_tenant {
+            let fb = "Forbidden\n";
+            format(tx, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: ",
+                   fb.len, "\r\nConnection: close\r\n\r\n", fb);
+            return true, hdr_end + 4, true;
+        }
+        if !http_bearer_ok(buf[..hdr_end], auth_token) {
+            let un = "Unauthorized\n";
+            format(tx, "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: ",
+                   un.len, "\r\nConnection: close\r\n\r\n", un);
+            return true, hdr_end + 4, true;
+        }
+        var mlog_h = merkle_log::MerkleLog {};
+        let cnt, bok = gfork_wire::wire_immu_build_log(kv, core, dev, s, mlog_h);
+        var akmt_h = merkle_log::AkmtTree {};
+        let sroot, aok = gfork_wire::wire_immu_build_akmt(kv, core, dev, s, akmt_h);
+        if !bok || !aok {
+            let eb = "{\"error\":\"io\"}";
+            format(tx, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: ",
+                   eb.len, "\r\nConnection: close\r\n\r\n", eb);
+            return true, hdr_end + 4, true;
+        }
+        let mroot = merkle_log::root(mlog_h);
+        var msg: u8[>..] = [];
+        gfork_wire::wire_immu_checkpoint_msg(cnt, kv.global_lsn, mroot, sroot, msg);
+        var sig: u8[>..] = [];
+        if wsc.has_immu_key { let _ = tls_crypto::ed25519_sign_raw(wsc.immu_ed_sk[..], msg[..], sig); }
+        var mh: u8[>..] = []; blake3::to_hex(mroot, mh);
+        var sh: u8[>..] = []; blake3::to_hex(sroot, sh);
+        var ph: u8[>..] = []; blake3::to_hex(wsc.immu_ed_pk, ph);
+        format(body, "{\"tree_size\":", cnt, ",\"lsn\":", kv.global_lsn,
+               ",\"mmr_root\":\"", mh[..], "\",\"state_root\":\"", sh[..],
+               "\",\"signed\":", if sig.len == 64 { "true" } else { "false" },
+               ",\"pk\":\"", ph[..], "\"}");
+        format(tx, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ",
+               body.len, "\r\nConnection: close\r\n\r\n");
+        tx.append(body[..]);
+        return true, hdr_end + 4, true;
+    }
+    if match_http_probe_path(buf, "/v1/immu/get") {
+        if multi_tenant {
+            let fb = "Forbidden\n";
+            format(tx, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: ",
+                   fb.len, "\r\nConnection: close\r\n\r\n", fb);
+            return true, hdr_end + 4, true;
+        }
+        if !http_bearer_ok(buf[..hdr_end], auth_token) {
+            let un = "Unauthorized\n";
+            format(tx, "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: ",
+                   un.len, "\r\nConnection: close\r\n\r\n", un);
+            return true, hdr_end + 4, true;
+        }
+        let line0 = buf[..if crlf >= 0 { crlf } else { hdr_end }];
+        let qp = find(line0, "?k=");
+        var kstr: u8[>..] = [];
+        if qp >= 0 {
+            var ke = qp + 3;
+            while ke < line0.len && line0[ke] != ' ' && line0[ke] != '&' { ke += 1; }
+            kstr.append(line0[qp + 3..ke]);
+        }
+        var vout: u8[>..] = [];
+        let found = kstr.len > 0 && !gfork_wire::wire_is_reserved_key(kstr[..]);
+        var got_k = false;
+        if found {
+            let f2, iok2 = gfork_kv::kv_get(kv, core, dev, s, kstr[..], vout);
+            got_k = f2 && iok2;
+        }
+        let st_h = if got_k { "200 OK" } else { "404 Not Found" };
+        format(body, "{\"found\":", if got_k { "true" } else { "false" },
+               ",\"lsn\":", kv.global_lsn, ",\"len\":", vout.len, "}");
+        format(tx, "HTTP/1.1 ", st_h, "\r\nContent-Type: application/json\r\nContent-Length: ",
                body.len, "\r\nConnection: close\r\n\r\n");
         tx.append(body[..]);
         return true, hdr_end + 4, true;
@@ -848,7 +985,7 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
                           wsc: gfork_wire::WireScratch&, rsc: gfork_wire::RespScratch&,
                           rope: const ilp::DbrRope&,
                           buf: const u8[:], tx: u8[>..]&) -> i64, bool {
-    let is_http, h_cons, h_quit = try_dispatch_http_probe(kv, core, rep, sec_mlog, active_conns, auth_token, buf, tx);
+    let is_http, h_cons, h_quit = try_dispatch_http_probe(kv, core, dev, s, wsc, rep, sec_mlog, active_conns, auth_token, cfg.multi_tenant, buf, tx);
     if is_http { return h_cons, h_quit; }
     // Non-binary RESP2/RESP3 stream goes straight to auto-pipeline (with constant-time AUTH gate when configured).
     if buf.len == 0 || buf[0] != 0x4B {
@@ -1200,13 +1337,38 @@ fn dispatch_node_frame<D>(ring: i64, pubsub: gfork_wire::PubSubHub&, sl: i64, g:
             pos = scan;
             continue;
         }
-        // Coalesce contiguous standard KV binary frames up to the next cluster/auth op (preserving P64 batching!).
+        // Stage 53B (P0-10): Enforce `vsr_read_index_ready` on ALL linearizable read ops (`--linearizable-reads` or `WIRE_FLAG_EXT.min_lsn > 0`)!
+        pure fn is_lin_read_op(rop: u8) -> bool {
+            return rop == gfork_wire::OP_GET || rop == gfork_wire::OP_SCAN_RANGE ||
+                   rop == gfork_wire::OP_SCATTER_OP || rop == gfork_wire::OP_DOC_GET ||
+                   rop == gfork_wire::OP_CRDT_GET || rop == gfork_wire::OP_BIT_GET ||
+                   rop == gfork_wire::OP_BIT_COUNT || rop == gfork_wire::OP_GRAPH_NEIGHBORS ||
+                   rop == gfork_wire::OP_GRAPH_WCOJ || rop == gfork_wire::OP_SEARCH_QUERY ||
+                   rop == gfork_wire::OP_STREAM_CONSUME || rop == gfork_wire::OP_IMMU_GET ||
+                   rop == gfork_wire::OP_IMMU_CHECKPOINT || rop == gfork_wire::OP_IMMU_INCLUSION ||
+                   rop == gfork_wire::OP_IMMU_CONSISTENCY || rop == gfork_wire::OP_IMMU_NONEXIST ||
+                   rop == gfork_wire::OP_IMMU_RANGE;
+        }
+        if vsr_enabled && is_lin_read_op(op) {
+            var want_lin = cfg.linearizable_reads;
+            if !want_lin && (fl & gfork_wire::WIRE_FLAG_EXT) != 0 {
+                let eh_r, ok_ehr = gfork_wire::decode_ext_hdr(buf, pos + gfork_wire::REQ_HDR_BYTES);
+                if ok_ehr && eh_r.min_lsn > 0 { want_lin = true; }
+            }
+            if want_lin && !gfork_vsr::vsr_read_index_ready(rep, time::mono_from_ns(clock_ns())) {
+                gfork_wire::encode_resp(gfork_wire::ST_ERR, req_id, rep.state.commit_no, "READ_INDEX_STALE", tx);
+                pos += total;
+                continue;
+            }
+        }
+        // Coalesce contiguous standard KV binary frames up to the next cluster/auth/linearizable-read op!
         var kv_end = pos + total;
         while kv_end + gfork_wire::REQ_HDR_BYTES <= buf.len && buf[kv_end] == 0x4B && buf[kv_end + 1] == 0x47 {
             let nop = buf[kv_end + 2];
             let nfl = buf[kv_end + 3];
             if nop == gfork_wire::OP_AUTH || is_cluster_op(nop, vsr_enabled) || (nfl & ~gfork_wire::WIRE_FLAG_MASK) != 0 { break; }
             if vsr_enabled && (nop == gfork_wire::OP_SET || nop == gfork_wire::OP_DEL) { break; }
+            if vsr_enabled && is_lin_read_op(nop) && (cfg.linearizable_reads || (nfl & gfork_wire::WIRE_FLAG_EXT) != 0) { break; }
             let nkl = binary::u32le(buf, kv_end + 8) as i64;
             let nvl = binary::u32le(buf, kv_end + 12) as i64;
             let nesz = if (nfl & gfork_wire::WIRE_FLAG_EXT) != 0 { gfork_wire::EXT_HDR_BYTES } else { 0 };
@@ -1325,6 +1487,56 @@ fn serve_loop<D>(ring: i64, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&
     }
     var pubsub = gfork_wire::PubSubHub {};
     var wsc = gfork_wire::WireScratch {};
+    if cfg.ed25519_key.len > 0 {
+        // P1-10: Fail-closed explicit `--ed25519-key` loader (accepts 64B raw sk||pk OR 128-char hex) + secure_zero!
+        var kraw: u8[>..] = [];
+        defer secure_zero(kraw[..]);
+        let r_ok = read_file(cfg.ed25519_key[..], kraw);
+        var loaded_k = false;
+        if r_ok {
+            if kraw.len == 64 {
+                copy_from(wsc.immu_ed_sk[..], kraw[0..32]);
+                copy_from(wsc.immu_ed_pk[..], kraw[32..64]);
+                wsc.has_immu_key = true;
+                loaded_k = true;
+            } else {
+                var hlen = kraw.len;
+                while hlen > 0 && (kraw[hlen - 1] == '\n' || kraw[hlen - 1] == '\r' || kraw[hlen - 1] == ' ') { hlen -= 1; }
+                if hlen == 128 {
+                    var dec_ok = true;
+                    var kb64: u8[64] = [0; 64];
+                    defer secure_zero(kb64[..]);
+                    for hi in 0..64 {
+                        let c0 = kraw[hi * 2];
+                        let c1 = kraw[hi * 2 + 1];
+                        let n0: i64 = if c0 >= '0' && c0 <= '9' { c0 - '0' }
+                                      else if c0 >= 'a' && c0 <= 'f' { c0 - 'a' + 10 }
+                                      else if c0 >= 'A' && c0 <= 'F' { c0 - 'A' + 10 } else { -1 };
+                        let n1: i64 = if c1 >= '0' && c1 <= '9' { c1 - '0' }
+                                      else if c1 >= 'a' && c1 <= 'f' { c1 - 'a' + 10 }
+                                      else if c1 >= 'A' && c1 <= 'F' { c1 - 'A' + 10 } else { -1 };
+                        if n0 < 0 || n1 < 0 { dec_ok = false; break; }
+                        kb64[hi] = ((n0 << 4) | n1) as! u8;
+                    }
+                    if dec_ok {
+                        copy_from(wsc.immu_ed_sk[..], kb64[0..32]);
+                        copy_from(wsc.immu_ed_pk[..], kb64[32..64]);
+                        wsc.has_immu_key = true;
+                        loaded_k = true;
+                    }
+                }
+            }
+        }
+        req(loaded_k, "gfork_node: invalid --ed25519-key (expected 64B raw or 128-hex sk||pk)");
+    } else if cfg.tamper_evident {
+        var kpr: u8[>..] = []; var kpu: u8[>..] = [];
+        defer secure_zero(kpr[..]);
+        if tls_crypto::keygen_ed25519(kpr, kpu) == 1 && kpr.len == 32 && kpu.len == 32 {
+            copy_from(wsc.immu_ed_sk[..], kpr[0..32]);
+            copy_from(wsc.immu_ed_pk[..], kpu[0..32]);
+            wsc.has_immu_key = true;
+        }
+    }
     var rsc = gfork_wire::RespScratch {};
     var rope = ilp::DbrRope {};
     var rem_live: i64 = 0;
@@ -1683,7 +1895,7 @@ fn main() {
         n_shards:         cfg.shards,
         durability:       dur,
         ordered:          cfg.ordered,
-        tamper_evident:   false,
+        tamper_evident:   cfg.tamper_evident,
         wal_zone_bytes:   cfg.wal_bytes,
         disk_cap_bytes:   cfg.disk_bytes,
         max_memory_bytes: cfg.max_memory_bytes,
@@ -1728,13 +1940,22 @@ fn main() {
     learner::learner_init(lr, cfg.node_id);
     if vsr_enabled {
         let ok_vr = if use_disk {
-            gfork_vsr::vsr_recover(rep, core, dev, s, cfg.node_id, n_replicas, 2, false, cfg.is_witness, cfg.witness_mask, time::mono_from_ns(clock_ns()))
+            gfork_vsr::vsr_recover(rep, core, dev, s, cfg.node_id, n_replicas, 2, cfg.tamper_evident, cfg.is_witness, cfg.witness_mask, time::mono_from_ns(clock_ns()))
         } else {
-            gfork_vsr::replica_init_durable(rep, cfg.node_id, n_replicas, 2, false, cfg.is_witness, cfg.witness_mask, time::mono_from_ns(clock_ns()));
+            gfork_vsr::replica_init_durable(rep, cfg.node_id, n_replicas, 2, cfg.tamper_evident, cfg.is_witness, cfg.witness_mask, time::mono_from_ns(clock_ns()));
             true
         };
         req(ok_vr, "gfork_node: vsr_recover failed");
         rep.defer_apply = true;
+        // Stage 53B (P0-10): Replay already-applied `<= applied_no` durable `_vsr/op/*` entries into BOTH `kv` & `core`,
+        // then apply any committed tail `[applied_no + 1 .. commit_no]` cleanly via `apply_vsr_committed_to_kv`!
+        replay_vsr_applied_to_kv_mem(rep, kv, core);
+        let ok_tail = if use_disk {
+            apply_vsr_committed_to_kv(rep, kv, core, dev, mlog, s)
+        } else {
+            apply_vsr_committed_to_kv(rep, kv, core, sdev, mlog, s)
+        };
+        req(ok_tail, "gfork_node: vsr boot apply tail failed");
         // Stagger per-replica view-change timeout by node_id to avoid simultaneous lockstep SVC collisions.
         rep.view_change_timeout_ms = 500 + cfg.node_id * 60;
     }
@@ -1824,7 +2045,7 @@ fn main() {
     let bound_port = io_ring::local_port(ring);
     req(lfd >= 0 && bound_port > 0, "gfork_node: io_ring::listen failed");
 
-    // CP-147b: Share-nothing SO_REUSEPORT multi-worker mode (pinned per core, local NUMA node).
+    // CP-147b share-nothing `SO_REUSEPORT` multi-worker mode for volatile benchmarks.
     var worker_ids: i64[>..] = [];
     if multi_workers {
         let _ = pin_thread(0);
@@ -1838,6 +2059,7 @@ fn main() {
     }
     print("READY port=", bound_port, " lsn=", kv.global_lsn, " node=", cfg.node_id,
           " peers=", cfg.peer_ports.len, " workers=", if multi_workers { cfg.workers } else { 1 },
+          if cfg.tamper_evident { " tamper_evident=1" } else { "" },
           " numa=", numa_node(), "\n");
     flush_stdout();
 

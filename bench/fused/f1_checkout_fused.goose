@@ -51,10 +51,12 @@ fn run_f1_direct(n_orders: i64, tmp_dir: const u8[:]) -> f64, i64, i64, bool {
     storage_sim::direct_reset_stats(dev_f);
     var hist_f = prof::HdrHist {};
     let t_f0 = clock_ns();
+    var pacer = prof::pacer_init(5000.0, t_f0); // Stage 53B: Open-loop pacer + CO-corrected HdrHist!
     var k1: u8[>..] = []; var v1: u8[>..] = [];
     var k2: u8[>..] = []; var v2: u8[>..] = [];
     var k3: u8[>..] = []; var v3: u8[>..] = [];
     for i in 0..n_orders {
+        let exp_ns = prof::pacer_next_expected_ns(pacer);
         let op_t0 = clock_ns();
         k1.clear(); format(k1, "inv:", i % 64);
         v1.clear(); format(v1, "stock:", 10000 - i);
@@ -68,7 +70,9 @@ fn run_f1_direct(n_orders: i64, tmp_dir: const u8[:]) -> f64, i64, i64, bool {
         if !ok3 { storage_sim::direct_close(dev_f); return 0.0, 0, 0, false; }
         let cr = gfork_core::commit_batch(core_f, dev_f, s);
         if !cr.ok || cr.count != 3 { storage_sim::direct_close(dev_f); return 0.0, 0, 0, false; }
-        prof::hdr_record(hist_f, clock_ns() - op_t0);
+        let done_ns = clock_ns();
+        let lat_ns = max(1, done_ns - min(op_t0, exp_ns));
+        prof::hdr_record_co(hist_f, lat_ns, pacer.interval_ns);
     }
     let dt_f = max(1, clock_ns() - t_f0);
     let fsyncs_f = dev_f.stat_fsyncs;

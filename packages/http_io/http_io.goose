@@ -33,6 +33,7 @@ extern fn ior_ring_new(max_slots: i64, rx_bufs: i64, rx_buf_size: i64) -> i64 = 
 extern fn ior_ring_free(h: i64) = "goose_ior_ring_free";
 extern fn ior_listen(h: i64, host: const u8[:], port: i64, reuseport: bool) -> i64 = "goose_ior_listen";
 extern fn ior_adopt_listen(h: i64, listen_fd: i64) -> bool = "goose_ior_adopt_listen";
+extern fn ior_stop_accept(h: i64) -> bool = "goose_ior_stop_accept";
 extern fn ior_local_port(h: i64) -> i64 = "goose_ior_local_port";
 extern fn ior_rx_ptr(h: i64, buf_id: i64, len: i64) -> u64 = "goose_ior_rx_ptr";
 extern fn ior_rx_into(h: i64, buf_id: i64, len: i64, out: u8[>..]&) -> i64 = "goose_ior_rx_into";

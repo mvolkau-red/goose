@@ -10,7 +10,7 @@
 //   - Direct `sse::SharedViewProof` -> `sse::SharedStream` & `ws` push helpers.
 namespace gfork_views;
 
-import std, comptime, app, dictionary, egraph, gfork_columns, gfork_records, vsimd, sim, storage_sim, gfork_core;
+import std, comptime, app, dictionary, egraph, gfork_columns, gfork_records, vsimd, sim, storage_sim, gfork_core, sse;
 
 // ============================================================================
 // 1. Z3-Verified Abelian Group + Watermark Eviction Laws (Proved ONCE, 0 unknown!)
@@ -280,6 +280,42 @@ struct ViewDelta {
     d_sum:         i64  = 0,
     lsn:           u64  = 0,
     is_retraction: bool = false,
+}
+
+// Stage 53B (Seam #2): Direct `#view` -> `sse::ZSetSubHub` / `sse::TenantPushRouter` + `sse::KeyedDeltaRing` sink!
+fn view_deltas_publish_hub(deltas: const ViewDelta[:], hub: sse::ZSetSubHub&,
+                           tenant_id: u64 = 0) -> i64 {
+    var total: i64 = 0;
+    for d in deltas {
+        total += sse::zset_hub_publish(hub, d.key, d.d_cnt, d.d_sum, d.lsn, tenant_id);
+    }
+    return total;
+}
+
+fn view_deltas_publish_tenant(deltas: const ViewDelta[:], rt: sse::TenantPushRouter&,
+                              owner_tenant: u64, viewer_tenant: u64, is_admin: bool = false) -> i64 {
+    var total: i64 = 0;
+    for d in deltas {
+        let rc = sse::tenant_router_publish(rt, owner_tenant, viewer_tenant, is_admin, d.key, d.d_cnt, d.d_sum, d.lsn);
+        if rc < 0 { return rc; }
+        total += rc;
+    }
+    return total;
+}
+
+fn view_deltas_push_ring(deltas: const ViewDelta[:], ring: sse::KeyedDeltaRing&,
+                         tick_wire_out: u8[>..]&, force_keyframe: bool = false) -> i64 {
+    tick_wire_out.clear();
+    if deltas.len == 0 { return 0; }
+    var raw: u8[>..] = [];
+    var max_lsn: u64 = 0;
+    for d in deltas {
+        if d.lsn > max_lsn { max_lsn = d.lsn; }
+        format(raw, "k=", d.key, ",b=", d.bucket, ",dc=", d.d_cnt, ",ds=", d.d_sum,
+               ",lsn=", d.lsn, if d.is_retraction { ",r=1\n" } else { "\n" });
+    }
+    sse::delta_ring_push(ring, max_lsn, raw[..], tick_wire_out, force_keyframe);
+    return deltas.len;
 }
 
 // O(1) Tumbling Time-Window State + Monotonic Watermark Eviction + `allowed_lateness_ms` Z-Set Retractions!
@@ -1456,10 +1492,14 @@ fn emit_views() {
             // Stage 53A (`CP-207b`): Windowed + grouped DBSP view (`window_ms + group_by` + `allowed_lateness_ms`!)
             format(out, "root struct ", vname, "State { inner: gfork_views::WindowGroupState = gfork_views::WindowGroupState { win_ms: ", win_ms, ", allowed_lateness_ms: ", lat_ms, " } }\n");
             if op == VIEW_OP_GROUP_COUNT {
+                format(out, "fn ", vname, "_on_insert_emit(st: ", vname, "State&, ts_ms: i64, key: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) -> bool { return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, 1, 1, lsn, out_deltas); }\n");
+                format(out, "fn ", vname, "_on_delete_emit(st: ", vname, "State&, ts_ms: i64, key: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) -> bool { return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, -1, -1, lsn, out_deltas); }\n");
                 format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, ts_ms: i64, key: i64, lsn: u64 = 0) -> bool { var d: gfork_views::ViewDelta[>..] = []; return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, 1, 1, lsn, d); }\n");
                 format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, ts_ms: i64, key: i64, lsn: u64 = 0) -> bool { var d: gfork_views::ViewDelta[>..] = []; return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, -1, -1, lsn, d); }\n");
                 format(out, "pure fn ", vname, "_get(st: const ", vname, "State&, bucket: i64, key: i64) -> i64 { let c, _ = gfork_views::window_group_get(st.inner, bucket, key); return c; }\n");
             } else {
+                format(out, "fn ", vname, "_on_insert_emit(st: ", vname, "State&, ts_ms: i64, key: i64, val: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) -> bool { return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, 1, val, lsn, out_deltas); }\n");
+                format(out, "fn ", vname, "_on_delete_emit(st: ", vname, "State&, ts_ms: i64, key: i64, val: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) -> bool { return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, -1, -val, lsn, out_deltas); }\n");
                 format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, ts_ms: i64, key: i64, val: i64, lsn: u64 = 0) -> bool { var d: gfork_views::ViewDelta[>..] = []; return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, 1, val, lsn, d); }\n");
                 format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, ts_ms: i64, key: i64, val: i64, lsn: u64 = 0) -> bool { var d: gfork_views::ViewDelta[>..] = []; return gfork_views::window_group_apply_delta(st.inner, ts_ms, key, -1, -val, lsn, d); }\n");
                 if op == VIEW_OP_GROUP_AVG {
@@ -1490,10 +1530,14 @@ fn emit_views() {
             // Tumbling time-window view (scalar `count`/`sum`/`avg` bucketed by `time_field / window_ms`).
             format(out, "root struct ", vname, "State { inner: gfork_views::TumblingWindowState = gfork_views::TumblingWindowState { win_ms: ", win_ms, ", allowed_lateness_ms: ", lat_ms, " } }\n");
             if op == VIEW_OP_COUNT {
+                format(out, "fn ", vname, "_on_insert_emit(st: ", vname, "State&, ts_ms: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) -> bool { return gfork_views::window_apply_delta_emit(st.inner, ts_ms, 1, 1, lsn, out_deltas); }\n");
+                format(out, "fn ", vname, "_on_delete_emit(st: ", vname, "State&, ts_ms: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) -> bool { return gfork_views::window_apply_delta_emit(st.inner, ts_ms, -1, -1, lsn, out_deltas); }\n");
                 format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, ts_ms: i64, lsn: u64 = 0) -> bool { return gfork_views::window_apply_delta(st.inner, ts_ms, 1, 1, lsn); }\n");
                 format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, ts_ms: i64, lsn: u64 = 0) -> bool { return gfork_views::window_apply_delta(st.inner, ts_ms, -1, -1, lsn); }\n");
                 format(out, "fn ", vname, "_get(st: const ", vname, "State&, bucket: i64) -> i64 { return gfork_views::window_get_count(st.inner, bucket); }\n");
             } else {
+                format(out, "fn ", vname, "_on_insert_emit(st: ", vname, "State&, ts_ms: i64, val: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) -> bool { return gfork_views::window_apply_delta_emit(st.inner, ts_ms, 1, val, lsn, out_deltas); }\n");
+                format(out, "fn ", vname, "_on_delete_emit(st: ", vname, "State&, ts_ms: i64, val: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) -> bool { return gfork_views::window_apply_delta_emit(st.inner, ts_ms, -1, -val, lsn, out_deltas); }\n");
                 format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, ts_ms: i64, val: i64, lsn: u64 = 0) -> bool { return gfork_views::window_apply_delta(st.inner, ts_ms, 1, val, lsn); }\n");
                 format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, ts_ms: i64, val: i64, lsn: u64 = 0) -> bool { return gfork_views::window_apply_delta(st.inner, ts_ms, -1, -val, lsn); }\n");
                 if op == VIEW_OP_AVG {
@@ -1522,6 +1566,8 @@ fn emit_views() {
         } else if op == VIEW_OP_COUNT || op == VIEW_OP_SUM || op == VIEW_OP_AVG {
             format(out, "struct ", vname, "State { inner: gfork_views::ScalarViewState = gfork_views::ScalarViewState {} }\n");
             if op == VIEW_OP_COUNT {
+                format(out, "fn ", vname, "_on_insert_emit(st: ", vname, "State&, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) { gfork_views::scalar_apply_delta(st.inner, 1, 1, lsn); out_deltas.push(gfork_views::ViewDelta { key: 0, d_cnt: 1, d_sum: 1, lsn: lsn, .. }); }\n");
+                format(out, "fn ", vname, "_on_delete_emit(st: ", vname, "State&, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) { gfork_views::scalar_apply_delta(st.inner, -1, -1, lsn); out_deltas.push(gfork_views::ViewDelta { key: 0, d_cnt: -1, d_sum: -1, lsn: lsn, .. }); }\n");
                 format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, lsn: u64 = 0) { gfork_views::scalar_apply_delta(st.inner, 1, 1, lsn); }\n");
                 format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, lsn: u64 = 0) { gfork_views::scalar_apply_delta(st.inner, -1, -1, lsn); }\n");
                 format(out, "fn ", vname, "_on_update(st: ", vname, "State&, lsn: u64 = 0) { gfork_views::scalar_apply_delta(st.inner, 0, 0, lsn); }\n");
@@ -1538,6 +1584,8 @@ fn emit_views() {
                 out.append("        gfork_views::scalar_apply_delta(st.inner, 1, 1, 0);\n");
                 out.append("    }\n}\n");
             } else {
+                format(out, "fn ", vname, "_on_insert_emit(st: ", vname, "State&, val: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) { gfork_views::scalar_apply_delta(st.inner, 1, val, lsn); out_deltas.push(gfork_views::ViewDelta { key: 0, d_cnt: 1, d_sum: val, lsn: lsn, .. }); }\n");
+                format(out, "fn ", vname, "_on_delete_emit(st: ", vname, "State&, val: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) { gfork_views::scalar_apply_delta(st.inner, -1, -val, lsn); out_deltas.push(gfork_views::ViewDelta { key: 0, d_cnt: -1, d_sum: -val, lsn: lsn, .. }); }\n");
                 format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, val: i64, lsn: u64 = 0) { gfork_views::scalar_apply_delta(st.inner, 1, val, lsn); }\n");
                 format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, val: i64, lsn: u64 = 0) { gfork_views::scalar_apply_delta(st.inner, -1, -val, lsn); }\n");
                 format(out, "fn ", vname, "_on_update(st: ", vname, "State&, old_val: i64, new_val: i64, lsn: u64 = 0) { gfork_views::scalar_apply_delta(st.inner, 0, new_val - old_val, lsn); }\n");
@@ -1563,6 +1611,8 @@ fn emit_views() {
             // Single integer group key -> `GroupViewState` (100% backward compatible!).
             format(out, "root struct ", vname, "State { inner: gfork_views::GroupViewState = gfork_views::GroupViewState {} }\n");
             if op == VIEW_OP_GROUP_COUNT {
+                format(out, "fn ", vname, "_on_insert_emit(st: ", vname, "State&, key: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) { gfork_views::group_apply_delta(st.inner, key, 1, 1, lsn); out_deltas.push(gfork_views::ViewDelta { key: key, d_cnt: 1, d_sum: 1, lsn: lsn, .. }); }\n");
+                format(out, "fn ", vname, "_on_delete_emit(st: ", vname, "State&, key: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) { gfork_views::group_apply_delta(st.inner, key, -1, -1, lsn); out_deltas.push(gfork_views::ViewDelta { key: key, d_cnt: -1, d_sum: -1, lsn: lsn, .. }); }\n");
                 format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, key: i64, lsn: u64 = 0) { gfork_views::group_apply_delta(st.inner, key, 1, 1, lsn); }\n");
                 format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, key: i64, lsn: u64 = 0) { gfork_views::group_apply_delta(st.inner, key, -1, -1, lsn); }\n");
                 format(out, "fn ", vname, "_on_update(st: ", vname, "State&, old_key: i64, new_key: i64, lsn: u64 = 0) {\n");
@@ -1585,6 +1635,8 @@ fn emit_views() {
                 format(out, "        gfork_views::group_apply_delta(st.inner, tbl.hot[r].", grp, ", 1, 1, 0);\n");
                 out.append("    }\n}\n");
             } else {
+                format(out, "fn ", vname, "_on_insert_emit(st: ", vname, "State&, key: i64, val: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) { gfork_views::group_apply_delta(st.inner, key, 1, val, lsn); out_deltas.push(gfork_views::ViewDelta { key: key, d_cnt: 1, d_sum: val, lsn: lsn, .. }); }\n");
+                format(out, "fn ", vname, "_on_delete_emit(st: ", vname, "State&, key: i64, val: i64, lsn: u64, out_deltas: gfork_views::ViewDelta[>..]&) { gfork_views::group_apply_delta(st.inner, key, -1, -val, lsn); out_deltas.push(gfork_views::ViewDelta { key: key, d_cnt: -1, d_sum: -val, lsn: lsn, .. }); }\n");
                 format(out, "fn ", vname, "_on_insert(st: ", vname, "State&, key: i64, val: i64, lsn: u64 = 0) { gfork_views::group_apply_delta(st.inner, key, 1, val, lsn); }\n");
                 format(out, "fn ", vname, "_on_delete(st: ", vname, "State&, key: i64, val: i64, lsn: u64 = 0) { gfork_views::group_apply_delta(st.inner, key, -1, -val, lsn); }\n");
                 format(out, "fn ", vname, "_on_update(st: ", vname, "State&, old_key: i64, old_val: i64, new_key: i64, new_val: i64, lsn: u64 = 0) {\n");

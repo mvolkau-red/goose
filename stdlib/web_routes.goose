@@ -475,7 +475,7 @@ fn emit_router() {
 
     if consts.len > 0 { emit(consts[..]); }
 
-    emit("#hot\nfn __web_dispatch(ctx: web_rt::Ctx&) {\n");
+    emit("fn __web_dispatch(ctx: web_rt::Ctx&) {\n");
     emit("    let port = http::open_response(ctx.conn_fd);\n");
     emit("    let path = web_rt::ctx_path(ctx);\n");
     emit("    let meth = web_rt::ctx_method(ctx);\n");

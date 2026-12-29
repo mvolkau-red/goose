@@ -126,6 +126,11 @@ root struct RealOsEnv {
     sent_cnt:     i64         = 0,
     dropped_cnt:  i64         = 0,
     restarts_cnt: i64         = 0,
+    // Stage 53B: Real OS process `SIGKILL` crash+restart harness via `proc::spawn` + `proc::kill`!
+    restart_exe:  u8[>..]     = [],
+    restart_arg1: u8[>..]     = [],
+    restart_arg2: u8[>..]     = [],
+    real_kills:   i64         = 0,
 }
 
 fn real_env_open(e: RealOsEnv&, cfg: ChaosConfig) -> bool {
@@ -229,8 +234,42 @@ fn env_recv(e: RealOsEnv&, out_from: i64&, out_to: i64&, out_seq: u64&, out_pay:
     return true;
 }
 
+fn real_env_set_child(e: RealOsEnv&, exe: const u8[:], arg1: const u8[:] = "", arg2: const u8[:] = "") -> bool {
+    e.restart_exe.clear(); e.restart_exe.append(exe);
+    e.restart_arg1.clear(); e.restart_arg1.append(arg1);
+    e.restart_arg2.clear(); e.restart_arg2.append(arg2);
+    return e.restart_exe.len > 0;
+}
+
+// Executes one real OS `proc::spawn` + `proc::kill_tree` (`SIGKILL` / Win32 JobObject terminate) crash cycle!
+fn real_env_spawn_and_kill(e: RealOsEnv&) -> bool {
+    if e.restart_exe.len == 0 { return false; }
+    var ok = false;
+    if e.restart_arg2.len > 0 {
+        let av: (const u8[:])[3] = [e.restart_exe[..], e.restart_arg1[..], e.restart_arg2[..]];
+        let ch, sok = proc::spawn(av[..]);
+        ok = sok;
+        let _ = proc::kill_tree(ch);
+    } else if e.restart_arg1.len > 0 {
+        let av: (const u8[:])[2] = [e.restart_exe[..], e.restart_arg1[..]];
+        let ch, sok = proc::spawn(av[..]);
+        ok = sok;
+        let _ = proc::kill_tree(ch);
+    } else {
+        let av: (const u8[:])[1] = [e.restart_exe[..]];
+        let ch, sok = proc::spawn(av[..]);
+        ok = sok;
+        let _ = proc::kill_tree(ch);
+    }
+    if ok { e.real_kills += 1; }
+    return ok;
+}
+
 fn env_maybe_restart(e: RealOsEnv&) -> bool {
     if e.cfg.restart_ppm > 0 && ((vopr_next_u64(e.prng) % 1000000) < (e.cfg.restart_ppm as! u64)) {
+        if e.restart_exe.len > 0 {
+            let _ = real_env_spawn_and_kill(e);
+        }
         e.restarts_cnt += 1;
         return true;
     }

@@ -7,7 +7,7 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, os, sim, time, binary, crypto, ilp, lz4, json, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime, gfork_pack.pac, gfork_pack.free_join;
+import std, os, sim, time, binary, blake3, crypto, tls_crypto, ilp, lz4, json, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime, gfork_pack.pac, gfork_pack.free_join;
 
 namespace gfork_wire;
 
@@ -33,9 +33,9 @@ pure inline fn wire_is_alnum(b: u8) -> bool {
     return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9');
 }
 
-// Internal KV subspace isolation: bytes `0x01..0x0A` are reserved for Hash/ZSet/Stream/CRDT/PAC/Doc/Graph/Search metadata.
+// Internal KV subspace isolation: bytes `0x01..0x0B` are reserved for Hash/ZSet/Stream/CRDT/PAC/Doc/Graph/Search/Immu metadata.
 pure fn wire_is_reserved_key(k: const u8[:]) -> bool {
-    return k.len > 0 && k[0] >= 0x01 && k[0] <= 0x0A;
+    return k.len > 0 && k[0] >= 0x01 && k[0] <= 0x0B;
 }
 
 const OP_PING:          u8 = 1;
@@ -63,8 +63,18 @@ const OP_STREAM_CLAIM:   u8 = 22; // Stage 45B (`CP-145`): Lease-claim earliest 
 const OP_STREAM_ACK:     u8 = 23; // Stage 45B (`CP-145`): Fence-checked ack deleting stream item & lease (`key=part`, `val=[seq:8][fence:8]`)
 const OP_STREAM_NACK:    u8 = 24; // Stage 45B (`CP-145`): Fence-checked nack with backoff visibility (`key=part`, `val=[seq:8][fence:8][vis_ms:8]`)
 const OP_CRDT_SYNC:      u8 = 25; // Stage 45B (`CP-145`): All-8-family `gfork_crdt` delta-group (`0x5243`) + `0x03` CALM anti-entropy sync
-const OP_SCATTER_OP:     u8 = 26; // Stage 45B (`CP-145`): Local shard prefix fold (`val=[agg_op:1][max_n:4]`: 0=COUNT, 1=SUM_I64, 2=SCAN)
-// Opcodes 27..36 reserved for Stage 53B `OP_IMMU_*` (27..34), `OP_SCAN_RANGE` (35), `OP_RANGE_DEL` (36).
+const OP_SCATTER_OP:       u8 = 26; // Stage 45B (`CP-145`): Local shard prefix fold (`val=[agg_op:1][max_n:4]`: 0=COUNT, 1=SUM_I64, 2=SCAN)
+// Stage 53B: Pack 1 Tamper-Evident Verifiable Ledger (`OP_IMMU_*` 27..34) + Wide-Column Range Ops (`35..36`)!
+const OP_IMMU_SET:         u8 = 27; // Tamper-evident KV put + durable Merkle leaf -> `[lsn:u64le][leaf_idx:u64le][mmr_root:32]`
+const OP_IMMU_GET:         u8 = 28; // Verified KV get -> `[lsn:u64le][mmr_root:32][val...]`
+const OP_IMMU_CHECKPOINT:  u8 = 29; // Signed checkpoint -> `[tree_size:8][lsn:8][mmr_root:32][state_root:32][sig:64][pk:32]`
+const OP_IMMU_INCLUSION:   u8 = 30; // Inclusion proof (`val=[leaf_idx:8][tree_size:8]`) -> `[count:4][hash32*]`
+const OP_IMMU_CONSISTENCY: u8 = 31; // Consistency proof (`val=[old_size:8][new_size:8]`) -> `[count:4][hash32*]`
+const OP_IMMU_NONEXIST:    u8 = 32; // AKMT non-existence proof (`key=target`) -> `[state_root:32][has_pred:1][has_succ:1][pred_klen:4][pred_k][succ_klen:4][succ_k]`
+const OP_IMMU_RANGE:       u8 = 33; // AKMT verified range (`key=lo`, `val=[hi_len:4][hi][limit:4]`) -> `[state_root:32][count:4]([klen:4][k][vlen:4][v])*`
+const OP_IMMU_COSIGN:      u8 = 34; // VSR f+1 quorum checkpoint cosign (`val=[tree_size:8][lsn:8][mmr:32][state:32][n:4]([pk:32][sig:64])*`)
+const OP_SCAN_RANGE:       u8 = 35; // Ordered range scan (`key=lo`, `val=[hi_len:4][hi][limit:4]`) -> `[count:4]([klen:4][k][vlen:4][v])*`
+const OP_RANGE_DEL:        u8 = 36; // Durable range tombstone (`key=start`, `val=end`) -> `count_deleted:u64le`
 const OP_BIT_SET:        u8 = 37; // Stage 52B (`CP-205`): PAC/Roaring bit set (`key=bkey`, `val=[bit:u32le][on:u8]`)
 const OP_BIT_GET:        u8 = 38; // Stage 52B (`CP-205`): PAC/Roaring bit get (`key=bkey`, `val=[bit:u32le]`) -> 1B (0|1)
 const OP_BIT_COUNT:      u8 = 39; // Stage 52B (`CP-205`): PAC/Roaring cardinality (`key=bkey`) -> u64le
@@ -79,6 +89,8 @@ const OP_GRAPH_WCOJ:     u8 = 46; // `key=graph`, `val=[k:u32le][u0:u32le..]` ->
 const OP_SEARCH_INDEX:   u8 = 47; // `key=index`, `val=[doc_id:u32le][utf8 text]` -> tokenized PAC postings (`0x0A`)
 const OP_SEARCH_QUERY:   u8 = 48; // `key=index`, `val=whitespace query terms` -> AND-intersected PAC `u32le[]` doc IDs
 const OP_PEER_ADMIT:     u8 = 49; // `53B-SEC-CLUSTER`: live `cert_admit::vsr_admit_node_join` (`key=[node_id:u32le]`, `val=peer_bin`)
+const OP_STREAM_EXTEND:  u8 = 50; // Stage 53B: Fence-checked lease extension (`key=part`, `val=[seq:8][fence:8][new_until_ms:8][opt grp]`)
+const OP_STREAM_DLQ:     u8 = 51; // Stage 53B: Multi-group DLQ inspect/redrive (`key=part`, `val=[sub_op:1 (0=list,1=redrive)][opt grp]`)
 
 const ST_OK:        u8 = 0;
 const ST_NOT_FOUND: u8 = 1;
@@ -511,22 +523,130 @@ fn wire_scope_tenant_key(tenant_id: u64, raw_key: const u8[:], out: u8[>..]&) {
     if raw_key.len > 0 { out.append(raw_key); }
 }
 
-// Reusable zero-alloc per-connection binary wire pipeline scratch (`CP-131` + `53B-SEC-CLUSTER`).
+// Reusable zero-alloc per-connection binary wire pipeline scratch (`CP-131` + `53B-SEC-CLUSTER` + Stage 53B).
 root struct WireScratch {
-    val_tmp:         u8[>..]                  = [],
-    lz4_tmp:         u8[>..]                  = [],
-    tenant_key_tmp:  u8[>..]                  = [],
-    set_ops:         gfork_kv::KvBatchOp[>..] = [],
-    set_rids:       u32[>..]                 = [],
-    get_koffs:      i64[>..]                 = [],
-    get_klens:      i64[>..]                 = [],
-    get_rids:       u32[>..]                 = [],
-    mget_ents:      i64[>..]                 = [],
-    auth_token:     u8[>..]                  = [], // Empty = open mode; non-empty = enforced CT token check
-    authed:         bool                     = false,
-    multi_tenant:   bool                     = false, // Enforce `WIRE_FLAG_EXT.tenant_id` key-prefix & `OP_WAL_TAIL` isolation
-    bound_tenant_id: u64                     = 0,     // Non-zero locks connection to one cryptographically verified tenant
-    is_peer:        bool                     = false, // True only for authenticated cluster peers/learners
+    val_tmp:          u8[>..]                  = [],
+    lz4_tmp:          u8[>..]                  = [],
+    tenant_key_tmp:   u8[>..]                  = [],
+    set_ops:          gfork_kv::KvBatchOp[>..] = [],
+    set_rids:         u32[>..]                 = [],
+    get_koffs:        i64[>..]                 = [],
+    get_klens:        i64[>..]                 = [],
+    get_rids:         u32[>..]                 = [],
+    mget_ents:        i64[>..]                 = [],
+    auth_token:       u8[>..]                  = [], // Empty = open mode; non-empty = enforced CT token check
+    authed:           bool                     = false,
+    multi_tenant:     bool                     = false, // Enforce `WIRE_FLAG_EXT.tenant_id` key-prefix & `OP_WAL_TAIL` isolation
+    bound_tenant_id:  u64                      = 0,     // Non-zero locks connection to one cryptographically verified tenant
+    is_peer:          bool                     = false, // True only for authenticated cluster peers/learners
+    // Stage 53B: Seam #4 trace/RYW capture + Pack 1 Ed25519 signing + multi-group stream DLQ threshold!
+    last_ext:         WireExtHdr               = WireExtHdr {},
+    has_ext:          bool                     = false,
+    traced_ops:       i64                      = 0,
+    immu_ed_sk:       u8[32]                   = [0; 32],
+    immu_ed_pk:       u8[32]                   = [0; 32],
+    immu_trusted_pks: u8[>..]                  = [], // Optional 32B-aligned allowlist for `OP_IMMU_COSIGN`
+    has_immu_key:     bool                     = false,
+    immu_witness_id:  u64                      = 1,
+    stream_max_deliv: u32                      = 3,
+}
+
+fn wire_record_ext_trace(log: trace_ir::TraceLog&, op: u8, lsn: u64, eh: const WireExtHdr&, req_id: u32) {
+    let lbl = str("op=", op, " rid=", req_id, " ten=", eh.tenant_id);
+    trace_ir::record(log, clock_ns() as! u64, lsn, eh.trace_lo, eh.span_id,
+                     trace_ir::EventKind.Call, "wire", "kv", lbl[..],
+                     0, eh.min_lsn, eh.trace_hi, 0);
+}
+
+fn wire_stream_group_parse(val: const u8[:], base_len: i64) -> const u8[:], bool {
+    if val.len <= base_len { return "default", true; }
+    if val.len < base_len + 2 { return "", false; }
+    let gl = binary::u16le(val, base_len) as i64;
+    if gl <= 0 || gl > 64 || base_len + 2 + gl != val.len { return "", false; }
+    return val[base_len + 2..base_len + 2 + gl], true;
+}
+
+fn wire_stream_lease_key(part: const u8[:], grp: const u8[:], seq: u64, out: u8[>..]&) {
+    out.clear();
+    out.push(0x05);
+    out.push('L');
+    gfork_kv::tuple_append_bytes(out, part);
+    gfork_kv::tuple_append_bytes(out, grp);
+    gfork_kv::tuple_append_u64(out, seq);
+}
+
+fn wire_stream_pac_key(tag: u8, part: const u8[:], grp: const u8[:], out: u8[>..]&) {
+    out.clear();
+    out.push(0x05);
+    out.push(tag); // 'A' = acked PAC, 'D' = DLQ PAC
+    gfork_kv::tuple_append_bytes(out, part);
+    gfork_kv::tuple_append_bytes(out, grp);
+}
+
+fn wire_immu_leaf_key(leaf_idx: u64, out: u8[>..]&) {
+    out.clear();
+    out.push(0x0B);
+    out.push('L');
+    gfork_kv::tuple_append_u64(out, leaf_idx);
+}
+
+fn wire_immu_count_key(out: u8[>..]&) {
+    out.clear();
+    out.push(0x0B);
+    out.push('N');
+}
+
+fn wire_immu_build_log<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                          log: merkle_log::MerkleLog&) -> u64, bool {
+    merkle_log::init_log(log);
+    var ck: u8[>..] = [];
+    wire_immu_count_key(ck);
+    var cv: u8[>..] = [];
+    let cf, ciok = gfork_kv::kv_get(kv, core, dev, s, ck[..], cv);
+    if !ciok { return 0, false; }
+    let cnt: u64 = if cf && cv.len == 8 { binary::u64le(cv[..], 0) } else { 0 };
+    var lk: u8[>..] = [];
+    var lv: u8[>..] = [];
+    for i in 0..(cnt as i64) {
+        wire_immu_leaf_key(i as! u64, lk);
+        lv.clear();
+        let lf, liok = gfork_kv::kv_get(kv, core, dev, s, lk[..], lv);
+        if !liok || !lf || lv.len != 32 { return 0, false; }
+        var dig: u8[32] = [0; 32];
+        copy_from(dig[..], lv[0..32]);
+        let _ = merkle_log::append_leaf_digest(log, dig, (i + 1) as! u64);
+    }
+    return cnt, true;
+}
+
+fn wire_immu_build_akmt<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                           tree: merkle_log::AkmtTree&) -> u8[32], bool {
+    merkle_log::akmt_clear(tree);
+    var out_ents: i64[>..] = [];
+    gfork_kv::kv_scan_range(kv, "", "", 4096, out_ents);
+    // P0-6: Fail closed if AKMT key count hits the 4096 scan cap (never emit false non-existence proofs!).
+    if out_ents.len >= 4096 { return [0; 32], false; }
+    var vbuf: u8[>..] = [];
+    for ei in out_ents {
+        let ek = gfork_kv::entry_key(kv, ei);
+        if wire_is_reserved_key(ek) { continue; }
+        vbuf.clear();
+        let found, iok = gfork_kv::kv_get(kv, core, dev, s, ek, vbuf);
+        if !iok { return [0; 32], false; }
+        if !found { continue; }
+        let vd = blake3::hash(vbuf[..]);
+        merkle_log::akmt_add(tree, ek, vd, kv.ents[ei].lsn, 0, false);
+    }
+    return merkle_log::akmt_seal(tree), true;
+}
+
+fn wire_immu_checkpoint_msg(tree_size: u64, lsn: u64, mmr_root: const u8[32]&, state_root: const u8[32]&, out: u8[>..]&) {
+    out.clear();
+    out.append("GFORK_IMMU_CKPT_V1");
+    binary::write_u64le(out, tree_size);
+    binary::write_u64le(out, lsn);
+    out.append(mmr_root[..]);
+    out.append(state_root[..]);
 }
 
 // Dispatches a pipelined batch of 1..N binary requests using caller-owned reusable `WireScratch` (`0` alloc/recv!).
@@ -586,9 +706,19 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
         let is_lz4 = (fl & WIRE_FLAG_LZ4) != 0;
         let has_ext = (fl & WIRE_FLAG_EXT) != 0;
         var req_tenant: u64 = 0;
+        var req_min_lsn: u64 = 0;
+        sc.has_ext = false;
         if has_ext {
             let eh, ok_eh = decode_ext_hdr(rx, hdr_pos + REQ_HDR_BYTES);
-            if ok_eh { req_tenant = eh.tenant_id; }
+            if ok_eh {
+                sc.last_ext = eh;
+                sc.has_ext = true;
+                req_tenant = eh.tenant_id;
+                req_min_lsn = eh.min_lsn;
+                if eh.trace_hi != 0 || eh.trace_lo != 0 || eh.span_id != 0 {
+                    sc.traced_ops += 1;
+                }
+            }
         }
         pos += need;
         if (fl & WIRE_FLAG_MORE) != 0 {
@@ -597,7 +727,7 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             encode_resp(ST_ERR, req_id, kv.global_lsn, "UNSUPPORTED_MORE", tx);
             return pos, true;
         }
-        // Fail-closed auth gate BEFORE `is_lz4`, `OP_SET`, `OP_GET`, or any other op!
+        // Fail-closed auth gate BEFORE `is_lz4`, `min_lsn`, `OP_SET`, `OP_GET`, or any other op!
         if sc.auth_token.len > 0 && !sc.authed && op != OP_AUTH && op != OP_PING {
             flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
             flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
@@ -605,6 +735,9 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             continue;
         }
         // `53B-SEC-CLUSTER` (POL-05): Fail-closed `--multi-tenant` `WIRE_FLAG_EXT.tenant_id` enforcement!
+        let is_immu_op = op == OP_IMMU_SET || op == OP_IMMU_GET || op == OP_IMMU_CHECKPOINT ||
+                         op == OP_IMMU_INCLUSION || op == OP_IMMU_CONSISTENCY || op == OP_IMMU_NONEXIST ||
+                         op == OP_IMMU_RANGE || op == OP_IMMU_COSIGN;
         let needs_tenant = sc.multi_tenant &&
                            op != OP_PING && op != OP_AUTH && op != OP_QUIT &&
                            op != OP_INFO && op != OP_LSN && op != OP_SNAP_INFO &&
@@ -612,7 +745,7 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
         if needs_tenant {
             flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
             flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
-            if op == OP_WATCH_FROM && !sc.is_peer {
+            if (op == OP_WATCH_FROM && !sc.is_peer) || is_immu_op {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "TENANT_UNSUPPORTED", tx);
                 continue;
             }
@@ -634,16 +767,32 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                     continue;
                 }
                 let forbid_empty = op == OP_STREAM_PUB || op == OP_STREAM_CONSUME || op == OP_STREAM_CLAIM ||
-                                   op == OP_STREAM_ACK || op == OP_STREAM_NACK || op == OP_CRDT_MERGE ||
-                                   op == OP_CRDT_GET || op == OP_CRDT_SYNC || op == OP_BIT_SET ||
-                                   op == OP_BIT_GET || op == OP_BIT_COUNT || op == OP_BIT_OP ||
-                                   op == OP_DOC_PUT || op == OP_DOC_GET || op == OP_DOC_PATCH ||
-                                   op == OP_GRAPH_EDGE || op == OP_GRAPH_NEIGHBORS || op == OP_GRAPH_WCOJ ||
-                                   op == OP_SEARCH_INDEX || op == OP_SEARCH_QUERY;
+                                   op == OP_STREAM_ACK || op == OP_STREAM_NACK || op == OP_STREAM_EXTEND ||
+                                   op == OP_STREAM_DLQ || op == OP_CRDT_MERGE || op == OP_CRDT_GET ||
+                                   op == OP_CRDT_SYNC || op == OP_BIT_SET || op == OP_BIT_GET ||
+                                   op == OP_BIT_COUNT || op == OP_BIT_OP || op == OP_DOC_PUT ||
+                                   op == OP_DOC_GET || op == OP_DOC_PATCH || op == OP_GRAPH_EDGE ||
+                                   op == OP_GRAPH_NEIGHBORS || op == OP_GRAPH_WCOJ ||
+                                   op == OP_SEARCH_INDEX || op == OP_SEARCH_QUERY || op == OP_RANGE_DEL ||
+                                   op == OP_IMMU_SET || op == OP_IMMU_GET || op == OP_IMMU_NONEXIST;
                 if forbid_empty && raw_key.len == 0 {
                     encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_KEY", tx);
                     continue;
                 }
+            }
+        }
+        // Stage 53B (Seam #4, P0-7): Enforce `WIRE_FLAG_EXT.min_lsn` causal RYW AFTER `NOAUTH` and `needs_tenant`!
+        let is_read_op = op == OP_GET || op == OP_SCAN_RANGE || op == OP_DOC_GET || op == OP_CRDT_GET ||
+                         op == OP_STREAM_CONSUME || op == OP_BIT_GET || op == OP_BIT_COUNT ||
+                         op == OP_GRAPH_NEIGHBORS || op == OP_GRAPH_WCOJ || op == OP_SEARCH_QUERY ||
+                         op == OP_IMMU_GET || op == OP_IMMU_CHECKPOINT || op == OP_IMMU_INCLUSION ||
+                         op == OP_IMMU_CONSISTENCY || op == OP_IMMU_NONEXIST || op == OP_IMMU_RANGE;
+        if req_min_lsn > 0 && is_read_op {
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
+            if kv.global_lsn < req_min_lsn {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "STALE_LSN", tx);
+                continue;
             }
         }
         let scope_key = needs_tenant && op != OP_WAL_TAIL && op != OP_WATCH_FROM;
@@ -901,77 +1050,125 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             else if !cf { encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx); }
             else { encode_resp(ST_OK, req_id, kv.global_lsn, sc.val_tmp[..], tx); }
         } else if op == OP_STREAM_CLAIM {
-            if !kv.cfg.ordered || key.len == 0 || key.len > 256 || val.len != 16 {
+            // Stage 53B: Non-destructive multi-group PAC-backed claim + auto-DLQ on delivery cap!
+            if !kv.cfg.ordered || key.len == 0 || key.len > 256 || val.len < 16 {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_CLAIM_REQ", tx);
                 continue;
             }
+            let grp, ok_grp = wire_stream_group_parse(val, 16);
+            if !ok_grp { encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_CLAIM_REQ", tx); continue; }
             let now_ms = binary::u64le(val, 0);
             let vis_ms = max(1 as u64, binary::u64le(val, 8));
-            var lo: u8[>..] = [];
-            lo.push(0x04);
-            gfork_kv::tuple_append_bytes(lo, key);
-            let pfx_len = lo.len;
+            var ack_k: u8[>..] = []; wire_stream_pac_key('A', key, grp, ack_k);
+            var dlq_k: u8[>..] = []; wire_stream_pac_key('D', key, grp, dlq_k);
+            var ack_raw: u8[>..] = []; var dlq_raw: u8[>..] = [];
+            let has_ack, iok_a = gfork_kv::kv_get(kv, core, dev, s, ack_k[..], ack_raw);
+            let has_dlq0, iok_d = gfork_kv::kv_get(kv, core, dev, s, dlq_k[..], dlq_raw);
+            var has_dlq = has_dlq0;
+            if !iok_a || !iok_d { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var ack_pac = pac::Pac {}; var dlq_pac = pac::Pac {};
+            if has_ack && ack_raw.len > 0 && !pac::pac_decode(ack_raw[..], ack_pac) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx); continue;
+            }
+            if has_dlq && dlq_raw.len > 0 && !pac::pac_decode(dlq_raw[..], dlq_pac) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx); continue;
+            }
+            var lo_base: u8[>..] = [];
+            lo_base.push(0x04);
+            gfork_kv::tuple_append_bytes(lo_base, key);
+            let pfx_len = lo_base.len;
             var hi: u8[>..] = [];
-            gfork_kv::tuple_subspace_end(lo[..], hi);
+            gfork_kv::tuple_subspace_end(lo_base[..], hi);
+            var scan_lo: u8[>..] = [];
+            scan_lo.append(lo_base[..]);
             var out_ents: i64[>..] = [];
-            gfork_kv::kv_scan_range(kv, lo[..], hi[..], 1024, out_ents);
             var claimed = false;
             var io_err = false;
-            for ei in out_ents {
-                let ek = gfork_kv::entry_key(kv, ei);
-                var sp = pfx_len;
-                let eseq, ok_s = gfork_kv::tuple_decode_u64(ek, sp);
-                if !ok_s { continue; }
-                var lkey: u8[>..] = [];
-                lkey.push(0x05);
-                gfork_kv::tuple_append_bytes(lkey, key);
-                gfork_kv::tuple_append_u64(lkey, eseq);
-                sc.val_tmp.clear();
-                let lf, liok = gfork_kv::kv_get(kv, core, dev, s, lkey[..], sc.val_tmp);
-                if !liok { io_err = true; break; }
-                var fence: u64 = 1;
-                var deliv: u32 = 1;
-                if lf && sc.val_tmp.len == 20 {
-                    let prev_fence = binary::u64le(sc.val_tmp[..], 0);
-                    let until_ms = binary::u64le(sc.val_tmp[..], 8);
-                    let prev_deliv = binary::u32le(sc.val_tmp[..], 16);
-                    if now_ms < until_ms { continue; }
-                    fence = prev_fence + 1;
-                    deliv = prev_deliv + 1;
+            let max_deliv = if sc.stream_max_deliv > 0 { sc.stream_max_deliv } else { 3 };
+            while !claimed && !io_err {
+                out_ents.clear();
+                gfork_kv::kv_scan_range(kv, scan_lo[..], hi[..], 1024, out_ents);
+                if out_ents.len == 0 { break; }
+                var last_seq: u64 = 0;
+                var saw_seq = false;
+                for ei in out_ents {
+                    var ek_buf: u8[>..] = [];
+                    ek_buf.append(gfork_kv::entry_key(kv, ei));
+                    var sp = pfx_len;
+                    let eseq, ok_s = gfork_kv::tuple_decode_u64(ek_buf[..], sp);
+                    if !ok_s || eseq > 0xFFFFFFFF { continue; }
+                    last_seq = eseq;
+                    saw_seq = true;
+                    let seq32 = eseq as! u32;
+                    if (has_ack && pac::pac_contains(ack_pac, seq32)) || (has_dlq && pac::pac_contains(dlq_pac, seq32)) {
+                        continue;
+                    }
+                    var lkey: u8[>..] = [];
+                    wire_stream_lease_key(key, grp, eseq, lkey);
+                    sc.val_tmp.clear();
+                    let lf, liok = gfork_kv::kv_get(kv, core, dev, s, lkey[..], sc.val_tmp);
+                    if !liok { io_err = true; break; }
+                    var fence: u64 = 1;
+                    var deliv: u32 = 1;
+                    if lf && sc.val_tmp.len == 20 {
+                        let prev_fence = binary::u64le(sc.val_tmp[..], 0);
+                        let until_ms = binary::u64le(sc.val_tmp[..], 8);
+                        let prev_deliv = binary::u32le(sc.val_tmp[..], 16);
+                        if now_ms < until_ms { continue; }
+                        if prev_deliv >= max_deliv {
+                            if !pac::pac_wire_apply(dlq_raw, pac::PAC_DELTA_ADD, seq32) { io_err = true; break; }
+                            var dbatch = gfork_kv::KvBatch {};
+                            gfork_kv::batch_put(dbatch, dlq_k[..], dlq_raw[..]);
+                            gfork_kv::batch_del(dbatch, lkey[..]);
+                            let _, ok_dlq = gfork_kv::kv_batch_commit(kv, core, dev, s, dbatch);
+                            if !ok_dlq { io_err = true; break; }
+                            if !pac::pac_decode(dlq_raw[..], dlq_pac) { io_err = true; break; }
+                            has_dlq = true;
+                            continue;
+                        }
+                        fence = prev_fence + 1;
+                        deliv = prev_deliv + 1;
+                    }
+                    var mval: u8[>..] = [];
+                    let mf, miok = gfork_kv::kv_get(kv, core, dev, s, ek_buf[..], mval);
+                    if !miok { io_err = true; break; }
+                    if !mf || mval.len > MAX_WIRE_VAL - 20 { continue; }
+                    let vis_until: u64 = if vis_ms > 0xFFFFFFFFFFFFFFFF - now_ms { 0xFFFFFFFFFFFFFFFF } else { now_ms + vis_ms };
+                    var lbuf: u8[20] = [0; 20];
+                    binary::put_u64le(lbuf[..], 0, fence);
+                    binary::put_u64le(lbuf[..], 8, vis_until);
+                    binary::put_u32le(lbuf[..], 16, deliv);
+                    let lsn_c, ok_c = gfork_kv::kv_put(kv, core, dev, s, lkey[..], lbuf[..]);
+                    if !ok_c { io_err = true; break; }
+                    var resp_b: u8[>..] = [];
+                    binary::write_u64le(resp_b, eseq);
+                    binary::write_u64le(resp_b, fence);
+                    binary::write_u32le(resp_b, deliv);
+                    resp_b.append(mval[..]);
+                    encode_resp(ST_OK, req_id, lsn_c, resp_b[..], tx);
+                    claimed = true;
+                    break;
                 }
-                var mval: u8[>..] = [];
-                let mf, miok = gfork_kv::kv_get(kv, core, dev, s, ek, mval);
-                if !miok { io_err = true; break; }
-                if !mf || mval.len > MAX_WIRE_VAL - 20 { continue; }
-                let vis_until: u64 = if vis_ms > 0xFFFFFFFFFFFFFFFF - now_ms { 0xFFFFFFFFFFFFFFFF } else { now_ms + vis_ms };
-                var lbuf: u8[20] = [0; 20];
-                binary::put_u64le(lbuf[..], 0, fence);
-                binary::put_u64le(lbuf[..], 8, vis_until);
-                binary::put_u32le(lbuf[..], 16, deliv);
-                let lsn_c, ok_c = gfork_kv::kv_put(kv, core, dev, s, lkey[..], lbuf[..]);
-                if !ok_c { io_err = true; break; }
-                var resp_b: u8[>..] = [];
-                binary::write_u64le(resp_b, eseq);
-                binary::write_u64le(resp_b, fence);
-                binary::write_u32le(resp_b, deliv);
-                resp_b.append(mval[..]);
-                encode_resp(ST_OK, req_id, lsn_c, resp_b[..], tx);
-                claimed = true;
-                break;
+                if claimed || io_err || out_ents.len < 1024 || !saw_seq || last_seq >= 0xFFFFFFFF { break; }
+                scan_lo.clear();
+                scan_lo.append(lo_base[..]);
+                gfork_kv::tuple_append_u64(scan_lo, last_seq + 1);
             }
             if io_err { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
             else if !claimed { encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx); }
         } else if op == OP_STREAM_ACK {
-            if !kv.cfg.ordered || key.len == 0 || key.len > 256 || val.len != 16 {
+            // Stage 53B: Non-destructive fence-checked PAC ack (preserves immutable `0x04` stream log for replay/multi-group!).
+            if !kv.cfg.ordered || key.len == 0 || key.len > 256 || val.len < 16 {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_ACK_REQ", tx);
                 continue;
             }
+            let grp, ok_grp = wire_stream_group_parse(val, 16);
+            if !ok_grp { encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_ACK_REQ", tx); continue; }
             let eseq = binary::u64le(val, 0);
             let want_fence = binary::u64le(val, 8);
+            if eseq > 0xFFFFFFFF { encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_ACK_REQ", tx); continue; }
             var lkey: u8[>..] = [];
-            lkey.push(0x05);
-            gfork_kv::tuple_append_bytes(lkey, key);
-            gfork_kv::tuple_append_u64(lkey, eseq);
+            wire_stream_lease_key(key, grp, eseq, lkey);
             sc.val_tmp.clear();
             let lf, liok = gfork_kv::kv_get(kv, core, dev, s, lkey[..], sc.val_tmp);
             if !liok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
@@ -979,28 +1176,35 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "FENCE_MISMATCH", tx);
                 continue;
             }
-            var ekey: u8[>..] = [];
-            ekey.push(0x04);
-            gfork_kv::tuple_append_bytes(ekey, key);
-            gfork_kv::tuple_append_u64(ekey, eseq);
+            var ack_k: u8[>..] = []; wire_stream_pac_key('A', key, grp, ack_k);
+            var ack_raw: u8[>..] = [];
+            let _, iok_a = gfork_kv::kv_get(kv, core, dev, s, ack_k[..], ack_raw);
+            if !iok_a { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            if !pac::pac_wire_apply(ack_raw, pac::PAC_DELTA_ADD, eseq as! u32) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx);
+                continue;
+            }
             var batch = gfork_kv::KvBatch {};
             gfork_kv::batch_del(batch, lkey[..]);
-            gfork_kv::batch_del(batch, ekey[..]);
+            gfork_kv::batch_put(batch, ack_k[..], ack_raw[..]);
             let lsn_a, ok_a = gfork_kv::kv_batch_commit(kv, core, dev, s, batch);
             if ok_a { encode_resp(ST_OK, req_id, lsn_a, "", tx); }
             else { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
-        } else if op == OP_STREAM_NACK {
-            if !kv.cfg.ordered || key.len == 0 || key.len > 256 || val.len != 24 {
-                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_NACK_REQ", tx);
+        } else if op == OP_STREAM_NACK || op == OP_STREAM_EXTEND {
+            if !kv.cfg.ordered || key.len == 0 || key.len > 256 || val.len < 24 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, if op == OP_STREAM_EXTEND { "BAD_EXTEND_REQ" } else { "BAD_NACK_REQ" }, tx);
+                continue;
+            }
+            let grp, ok_grp = wire_stream_group_parse(val, 24);
+            if !ok_grp {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, if op == OP_STREAM_EXTEND { "BAD_EXTEND_REQ" } else { "BAD_NACK_REQ" }, tx);
                 continue;
             }
             let eseq = binary::u64le(val, 0);
             let want_fence = binary::u64le(val, 8);
             let vis_at_ms = binary::u64le(val, 16);
             var lkey: u8[>..] = [];
-            lkey.push(0x05);
-            gfork_kv::tuple_append_bytes(lkey, key);
-            gfork_kv::tuple_append_u64(lkey, eseq);
+            wire_stream_lease_key(key, grp, eseq, lkey);
             sc.val_tmp.clear();
             let lf, liok = gfork_kv::kv_get(kv, core, dev, s, lkey[..], sc.val_tmp);
             if !liok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
@@ -1016,6 +1220,55 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             let lsn_n, ok_n = gfork_kv::kv_put(kv, core, dev, s, lkey[..], lbuf[..]);
             if ok_n { encode_resp(ST_OK, req_id, lsn_n, "", tx); }
             else { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+        } else if op == OP_STREAM_DLQ {
+            if !kv.cfg.ordered || key.len == 0 || key.len > 256 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_DLQ_REQ", tx);
+                continue;
+            }
+            let sub_op: u8 = if val.len > 0 { val[0] } else { 0 };
+            let grp, ok_grp = wire_stream_group_parse(val, 1);
+            if !ok_grp || sub_op > 1 { encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_DLQ_REQ", tx); continue; }
+            var dlq_k: u8[>..] = []; wire_stream_pac_key('D', key, grp, dlq_k);
+            var dlq_raw: u8[>..] = [];
+            let has_dlq, iok_d = gfork_kv::kv_get(kv, core, dev, s, dlq_k[..], dlq_raw);
+            if !iok_d { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var dlq_pac = pac::Pac {};
+            if has_dlq && dlq_raw.len > 0 && !pac::pac_decode(dlq_raw[..], dlq_pac) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "CORRUPT_PAC", tx); continue;
+            }
+            var ids: u32[>..] = [];
+            if has_dlq && dlq_raw.len > 0 { pac::pac_to_u32s(dlq_pac, ids); }
+            if sub_op == 0 {
+                var ob: u8[>..] = [];
+                for id in ids { binary::write_u32le(ob, id); }
+                encode_resp(ST_OK, req_id, kv.global_lsn, ob[..], tx);
+            } else {
+                // P1-6: Chunk DLQ lease deletions at `WORKER_RING_CAP` and delete `dlq_k` in final chunk!
+                var rbatch = gfork_kv::KvBatch {};
+                var lsn_r = kv.global_lsn;
+                var ok_r = true;
+                for id in ids {
+                    var lk: u8[>..] = [];
+                    wire_stream_lease_key(key, grp, id as u64, lk);
+                    gfork_kv::batch_del(rbatch, lk[..]);
+                    if rbatch.ops.len >= gfork_core::WORKER_RING_CAP - 1 {
+                        let lc, okc = gfork_kv::kv_batch_commit(kv, core, dev, s, rbatch);
+                        rbatch.ops.clear();
+                        rbatch.buf.clear();
+                        if !okc { ok_r = false; break; }
+                        lsn_r = lc;
+                    }
+                }
+                if ok_r {
+                    gfork_kv::batch_del(rbatch, dlq_k[..]);
+                    let lf, okf = gfork_kv::kv_batch_commit(kv, core, dev, s, rbatch);
+                    if !okf { ok_r = false; } else { lsn_r = lf; }
+                }
+                var c4: u8[4] = [0; 4];
+                binary::put_u32le(c4[..], 0, ids.len as! u32);
+                if ok_r { encode_resp(ST_OK, req_id, lsn_r, c4[..], tx); }
+                else { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+            }
         } else if op == OP_CRDT_SYNC {
             if key.len == 0 || key.len > 256 || val.len == 0 {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_CRDT_SYNC", tx);
@@ -1030,23 +1283,39 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             var merged: u8[>..] = [];
             var ok_sync = false;
             if val[0] == 0x03 && val.len >= 5 {
-                // `flow::commit_step_calm` 0x03 CALM delta frame: validate framing & MERGE (never clobber!) prior state.
+                // Stage 53B (Seam #1, P0-9): Parse `[0x03][obj_id_len:u32le][obj_id][crdt_payload]`, verify `old_obj_id == new_obj_id`,
+                // and merge `crdt_payload` strictly via `wire_crdt_sync_merge` (fail closed on non-CRDT/corrupt payloads!).
                 let olen = binary::u32le(val, 1) as i64;
-                if olen > 0 && olen <= val.len - 5 && (!cf || (sc.val_tmp.len >= 5 && sc.val_tmp[0] == 0x03)) {
+                if olen > 0 && 5 + olen <= val.len && (!cf || (sc.val_tmp.len >= 5 && sc.val_tmp[0] == 0x03)) {
+                    let new_oid = val[5..5 + olen];
+                    let new_pay = val[5 + olen..];
                     if !cf {
-                        merged.append(val);
-                        ok_sync = true;
+                        if new_pay.len == 0 {
+                            merged.append(val);
+                            ok_sync = true;
+                        } else {
+                            var mpay: u8[>..] = [];
+                            if wire_crdt_sync_merge("", new_pay, mpay) {
+                                merged.push(0x03);
+                                binary::write_u32le(merged, olen as! u32);
+                                merged.append(new_oid);
+                                merged.append(mpay[..]);
+                                ok_sync = true;
+                            }
+                        }
                     } else {
                         let old_olen = binary::u32le(sc.val_tmp[..], 1) as i64;
-                        if old_olen > 0 && old_olen <= sc.val_tmp.len - 5 {
-                            let new_pay = val[5..5 + olen];
-                            let old_pay = sc.val_tmp[5..5 + old_olen];
-                            let comb_len = old_olen + olen;
-                            if comb_len <= MAX_WIRE_VAL - 5 {
+                        if old_olen == olen && 5 + old_olen <= sc.val_tmp.len && sc.val_tmp[5..5 + old_olen] == new_oid {
+                            let old_pay = sc.val_tmp[5 + old_olen..];
+                            var mpay: u8[>..] = [];
+                            if new_pay.len > 0 && wire_crdt_sync_merge(old_pay, new_pay, mpay) {
                                 merged.push(0x03);
-                                binary::write_u32le(merged, comb_len as! u32);
-                                merged.append(old_pay);
-                                merged.append(new_pay);
+                                binary::write_u32le(merged, olen as! u32);
+                                merged.append(new_oid);
+                                merged.append(mpay[..]);
+                                ok_sync = true;
+                            } else if old_pay.len == 0 && new_pay.len == 0 {
+                                merged.append(val);
                                 ok_sync = true;
                             }
                         }
@@ -1062,6 +1331,312 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             let lsn_s, ok_m = gfork_kv::kv_put(kv, core, dev, s, ckey[..], merged[..]);
             if ok_m { encode_resp(ST_OK, req_id, lsn_s, merged[..], tx); }
             else { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+        } else if op == OP_SCAN_RANGE {
+            if !kv.cfg.ordered || val.len < 8 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_SCAN_REQ", tx);
+                continue;
+            }
+            let hi_len = binary::u32le(val, 0) as i64;
+            if hi_len < 0 || 8 + hi_len != val.len {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_SCAN_REQ", tx);
+                continue;
+            }
+            let raw_hi = val[4..4 + hi_len];
+            let max_n = min(4096, max(1, binary::u32le(val, 4 + hi_len) as i64));
+            var hi_scoped: u8[>..] = [];
+            if scope_key {
+                if raw_hi.len > 0 { wire_scope_tenant_key(req_tenant, raw_hi, hi_scoped); }
+                else {
+                    var tp: u8[>..] = []; wire_tenant_prefix(req_tenant, tp);
+                    gfork_kv::tuple_subspace_end(tp[..], hi_scoped);
+                }
+            } else if raw_hi.len > 0 {
+                hi_scoped.append(raw_hi);
+            }
+            var out_ents: i64[>..] = [];
+            gfork_kv::kv_scan_range(kv, key, hi_scoped[..], max_n, out_ents);
+            var sbody: u8[>..] = [];
+            binary::write_u32le(sbody, 0);
+            var written_cnt: u32 = 0;
+            var io_err = false;
+            for ei in out_ents {
+                let ek = gfork_kv::entry_key(kv, ei);
+                if wire_is_reserved_key(ek) { continue; }
+                sc.val_tmp.clear();
+                let found, iok = gfork_kv::kv_get(kv, core, dev, s, ek, sc.val_tmp);
+                if !iok { io_err = true; break; }
+                if !found { continue; }
+                let out_ek = if scope_key && ek.len >= 19 { ek[19..] } else { ek };
+                if 8 + out_ek.len + sc.val_tmp.len > MAX_WIRE_VAL - sbody.len { break; }
+                binary::write_u32le(sbody, out_ek.len as! u32);
+                sbody.append(out_ek);
+                binary::write_u32le(sbody, sc.val_tmp.len as! u32);
+                sbody.append(sc.val_tmp[..]);
+                written_cnt += 1;
+            }
+            if io_err { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
+            else {
+                binary::put_u32le(sbody[..], 0, written_cnt);
+                encode_resp(ST_OK, req_id, kv.global_lsn, sbody[..], tx);
+            }
+        } else if op == OP_RANGE_DEL {
+            if !kv.cfg.ordered || key.len == 0 || val.len == 0 || wire_is_reserved_key(raw_key) || wire_is_reserved_key(val) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_RDEL_REQ", tx);
+                continue;
+            }
+            var end_scoped: u8[>..] = [];
+            if scope_key { wire_scope_tenant_key(req_tenant, val, end_scoped); } else { end_scoped.append(val); }
+            if binary::bytes_cmp(key, end_scoped[..]) >= 0 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_RDEL_REQ", tx);
+                continue;
+            }
+            // P1-6: Paginate range deletion in bounded `WORKER_RING_CAP` chunks until `[key, end_scoped)` is drained!
+            var out_ents: i64[>..] = [];
+            var del_cnt: u64 = 0;
+            var rlsn = kv.global_lsn;
+            var ok_rd = true;
+            while ok_rd {
+                out_ents.clear();
+                gfork_kv::kv_scan_range(kv, key, end_scoped[..], gfork_core::WORKER_RING_CAP, out_ents);
+                var dbatch = gfork_kv::KvBatch {};
+                var page_del: i64 = 0;
+                for ei in out_ents {
+                    let ek = gfork_kv::entry_key(kv, ei);
+                    if wire_is_reserved_key(ek) { continue; }
+                    gfork_kv::batch_del(dbatch, ek);
+                    page_del += 1;
+                }
+                if page_del == 0 { break; }
+                let l, ok = gfork_kv::kv_batch_commit(kv, core, dev, s, dbatch);
+                if !ok { ok_rd = false; break; }
+                rlsn = l;
+                del_cnt += page_del as! u64;
+                if out_ents.len < gfork_core::WORKER_RING_CAP { break; }
+            }
+            if ok_rd {
+                var r8: u8[8] = [0; 8];
+                binary::put_u64le(r8[..], 0, del_cnt);
+                encode_resp(ST_OK, req_id, rlsn, r8[..], tx);
+            } else {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx);
+            }
+        } else if op == OP_IMMU_SET {
+            if key.len == 0 || wire_is_reserved_key(raw_key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_IMMU_REQ", tx);
+                continue;
+            }
+            var ck: u8[>..] = []; wire_immu_count_key(ck);
+            var cv: u8[>..] = [];
+            let cf, ciok = gfork_kv::kv_get(kv, core, dev, s, ck[..], cv);
+            if !ciok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            let leaf_idx: u64 = if cf && cv.len == 8 { binary::u64le(cv[..], 0) } else { 0 };
+            var lpre: u8[>..] = [];
+            binary::write_u32le(lpre, key.len as! u32);
+            lpre.append(key);
+            binary::write_u32le(lpre, val.len as! u32);
+            lpre.append(val);
+            let leaf_dig = blake3::hash(lpre[..]);
+            var lk: u8[>..] = []; wire_immu_leaf_key(leaf_idx, lk);
+            var ncnt: u8[8] = [0; 8]; binary::put_u64le(ncnt[..], 0, leaf_idx + 1);
+            var ib = gfork_kv::KvBatch {};
+            gfork_kv::batch_put(ib, key, val);
+            gfork_kv::batch_put(ib, lk[..], leaf_dig[..]);
+            gfork_kv::batch_put(ib, ck[..], ncnt[..]);
+            let ilsn, iok = gfork_kv::kv_batch_commit(kv, core, dev, s, ib);
+            if !iok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var mlog = merkle_log::MerkleLog {};
+            let _, bok = wire_immu_build_log(kv, core, dev, s, mlog);
+            if !bok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            let mroot = merkle_log::root(mlog);
+            var resp: u8[>..] = [];
+            binary::write_u64le(resp, ilsn);
+            binary::write_u64le(resp, leaf_idx);
+            resp.append(mroot[..]);
+            encode_resp(ST_OK, req_id, ilsn, resp[..], tx);
+        } else if op == OP_IMMU_GET {
+            if key.len == 0 || wire_is_reserved_key(raw_key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_IMMU_REQ", tx);
+                continue;
+            }
+            sc.val_tmp.clear();
+            let found, iok = gfork_kv::kv_get(kv, core, dev, s, key, sc.val_tmp);
+            if !iok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            if !found { encode_resp(ST_NOT_FOUND, req_id, kv.global_lsn, "", tx); continue; }
+            var mlog = merkle_log::MerkleLog {};
+            let _, bok = wire_immu_build_log(kv, core, dev, s, mlog);
+            if !bok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            let mroot = merkle_log::root(mlog);
+            if sc.val_tmp.len > MAX_WIRE_VAL - 40 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "FRAME_TOO_LARGE", tx);
+                continue;
+            }
+            var resp: u8[>..] = [];
+            binary::write_u64le(resp, kv.global_lsn);
+            resp.append(mroot[..]);
+            resp.append(sc.val_tmp[..]);
+            encode_resp(ST_OK, req_id, kv.global_lsn, resp[..], tx);
+        } else if op == OP_IMMU_CHECKPOINT {
+            var mlog = merkle_log::MerkleLog {};
+            let cnt, bok = wire_immu_build_log(kv, core, dev, s, mlog);
+            if !bok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var akmt = merkle_log::AkmtTree {};
+            let sroot, aok = wire_immu_build_akmt(kv, core, dev, s, akmt);
+            if !aok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            let mroot = merkle_log::root(mlog);
+            var msg: u8[>..] = [];
+            wire_immu_checkpoint_msg(cnt, kv.global_lsn, mroot, sroot, msg);
+            var sig: u8[>..] = [];
+            if sc.has_immu_key {
+                let _ = tls_crypto::ed25519_sign_raw(sc.immu_ed_sk[..], msg[..], sig);
+            }
+            if sig.len != 64 { sig.clear(); sig.resize(64, 0); }
+            var resp: u8[>..] = [];
+            binary::write_u64le(resp, cnt);
+            binary::write_u64le(resp, kv.global_lsn);
+            resp.append(mroot[..]);
+            resp.append(sroot[..]);
+            resp.append(sig[..]);
+            resp.append(sc.immu_ed_pk[..]);
+            encode_resp(ST_OK, req_id, kv.global_lsn, resp[..], tx);
+        } else if op == OP_IMMU_INCLUSION {
+            if val.len != 16 { encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_IMMU_REQ", tx); continue; }
+            let leaf_idx = binary::u64le(val, 0) as i64;
+            let tree_sz = binary::u64le(val, 8) as i64;
+            var mlog = merkle_log::MerkleLog {};
+            let _, bok = wire_immu_build_log(kv, core, dev, s, mlog);
+            if !bok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var proof: u8[32][>..] = [];
+            if !merkle_log::prove_inclusion(mlog, leaf_idx, tree_sz, proof) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "PROOF_FAIL", tx);
+                continue;
+            }
+            var resp: u8[>..] = [];
+            binary::write_u32le(resp, proof.len as! u32);
+            for h in proof { resp.append(h[..]); }
+            encode_resp(ST_OK, req_id, kv.global_lsn, resp[..], tx);
+        } else if op == OP_IMMU_CONSISTENCY {
+            if val.len != 16 { encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_IMMU_REQ", tx); continue; }
+            let old_sz = binary::u64le(val, 0) as i64;
+            let new_sz = binary::u64le(val, 8) as i64;
+            var mlog = merkle_log::MerkleLog {};
+            let _, bok = wire_immu_build_log(kv, core, dev, s, mlog);
+            if !bok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var proof: u8[32][>..] = [];
+            if !merkle_log::prove_consistency(mlog, old_sz, new_sz, proof) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "PROOF_FAIL", tx);
+                continue;
+            }
+            var resp: u8[>..] = [];
+            binary::write_u32le(resp, proof.len as! u32);
+            for h in proof { resp.append(h[..]); }
+            encode_resp(ST_OK, req_id, kv.global_lsn, resp[..], tx);
+        } else if op == OP_IMMU_NONEXIST {
+            if key.len == 0 || wire_is_reserved_key(raw_key) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_IMMU_REQ", tx);
+                continue;
+            }
+            var akmt = merkle_log::AkmtTree {};
+            let sroot, aok = wire_immu_build_akmt(kv, core, dev, s, akmt);
+            if !aok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var nep = merkle_log::AkmtNonExistProof {};
+            if !merkle_log::akmt_prove_non_existence(akmt, key, nep) {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "KEY_EXISTS", tx);
+                continue;
+            }
+            var resp: u8[>..] = [];
+            resp.append(sroot[..]);
+            resp.push(if nep.has_pred { 1 } else { 0 });
+            resp.push(if nep.has_succ { 1 } else { 0 });
+            binary::write_u32le(resp, nep.pred.key.len as! u32);
+            if nep.pred.key.len > 0 { resp.append(nep.pred.key[..]); }
+            binary::write_u32le(resp, nep.succ.key.len as! u32);
+            if nep.succ.key.len > 0 { resp.append(nep.succ.key[..]); }
+            encode_resp(ST_OK, req_id, kv.global_lsn, resp[..], tx);
+        } else if op == OP_IMMU_RANGE {
+            if !kv.cfg.ordered || val.len < 8 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_IMMU_REQ", tx);
+                continue;
+            }
+            let hi_len = binary::u32le(val, 0) as i64;
+            if hi_len < 0 || 8 + hi_len != val.len {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_IMMU_REQ", tx);
+                continue;
+            }
+            let hi_k = val[4..4 + hi_len];
+            let max_n = min(1024, max(1, binary::u32le(val, 4 + hi_len) as i64));
+            var akmt = merkle_log::AkmtTree {};
+            let sroot, aok = wire_immu_build_akmt(kv, core, dev, s, akmt);
+            if !aok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); continue; }
+            var out_ents: i64[>..] = [];
+            gfork_kv::kv_scan_range(kv, key, hi_k, max_n, out_ents);
+            var resp: u8[>..] = [];
+            resp.append(sroot[..]);
+            let cnt_off = resp.len;
+            binary::write_u32le(resp, 0);
+            var written_cnt: u32 = 0;
+            for ei in out_ents {
+                let ek = gfork_kv::entry_key(kv, ei);
+                if wire_is_reserved_key(ek) { continue; }
+                sc.val_tmp.clear();
+                let found, iok = gfork_kv::kv_get(kv, core, dev, s, ek, sc.val_tmp);
+                if !iok || !found { continue; }
+                if resp.len + 8 + ek.len + sc.val_tmp.len > MAX_WIRE_VAL { break; }
+                binary::write_u32le(resp, ek.len as! u32); resp.append(ek);
+                binary::write_u32le(resp, sc.val_tmp.len as! u32); resp.append(sc.val_tmp[..]);
+                written_cnt += 1;
+            }
+            binary::put_u32le(resp[..], cnt_off, written_cnt);
+            encode_resp(ST_OK, req_id, kv.global_lsn, resp[..], tx);
+        } else if op == OP_IMMU_COSIGN {
+            // VSR f+1 quorum checkpoint cosign verification:
+            // val = `[tree_size:8][lsn:8][mmr_root:32][state_root:32][min_quorum:4][n_sigs:4]([pk:32][sig:64])*`
+            if val.len < 88 { encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_COSIGN_REQ", tx); continue; }
+            let c_sz = binary::u64le(val, 0);
+            let c_lsn = binary::u64le(val, 8);
+            var cmr: u8[32] = [0; 32]; copy_from(cmr[..], val[16..48]);
+            var csr: u8[32] = [0; 32]; copy_from(csr[..], val[48..80]);
+            let min_q = binary::u32le(val, 80);
+            let n_sigs = binary::u32le(val, 84) as i64;
+            if min_q == 0 || n_sigs < (min_q as i64) || n_sigs > 32 || 88 + n_sigs * 96 != val.len {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_COSIGN_REQ", tx);
+                continue;
+            }
+            if sc.immu_trusted_pks.len > 0 && (sc.immu_trusted_pks.len % 32) != 0 {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_TRUST_LIST", tx);
+                continue;
+            }
+            var msg: u8[>..] = [];
+            wire_immu_checkpoint_msg(c_sz, c_lsn, cmr, csr, msg);
+            var valid_cnt: u32 = 0;
+            for si in 0..n_sigs {
+                let pk_o = 88 + si * 96;
+                let pk = val[pk_o..pk_o + 32];
+                let sg = val[pk_o + 32..pk_o + 96];
+                // P1-5: Enforce trusted VSR validator allowlist whenever `immu_trusted_pks` is configured!
+                if sc.immu_trusted_pks.len > 0 {
+                    var trusted = false;
+                    var ti: i64 = 0;
+                    while ti + 32 <= sc.immu_trusted_pks.len {
+                        if crypto::ct_eq(pk, sc.immu_trusted_pks[ti..ti + 32]) { trusted = true; break; }
+                        ti += 32;
+                    }
+                    if !trusted { continue; }
+                }
+                // Reject duplicate signer public keys (Sybil quorum defense!)
+                var dup_pk = false;
+                for pj in 0..si {
+                    let pj_o = 88 + pj * 96;
+                    if crypto::ct_eq(pk, val[pj_o..pj_o + 32]) { dup_pk = true; break; }
+                }
+                if dup_pk { continue; }
+                if tls_crypto::ed25519_verify_raw(pk, msg[..], sg) == 1 { valid_cnt += 1; }
+            }
+            if valid_cnt < min_q {
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "QUORUM_FAIL", tx);
+                continue;
+            }
+            var r4: u8[4] = [0; 4]; binary::put_u32le(r4[..], 0, valid_cnt);
+            encode_resp(ST_OK, req_id, kv.global_lsn, r4[..], tx);
         } else if op == OP_SCATTER_OP {
             if !kv.cfg.ordered || val.len != 5 || val[0] > 2 {
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_SCATTER_REQ", tx);

@@ -158,9 +158,9 @@ fn sub_reset_after_resync(s: SubRing&, synced_lsn: u64) {
 // 2. Little-Endian Helpers & `#bits` Zero-Bounds-Check Codecs
 // ============================================================================
 
-pure fn key_hash64(table_id: u8, key: const u8[:]) -> u64 {
-    // Stage 43D (`CP-121`): 8B-word-mixed `std::hash` + table_id domain mix (pure, CTFE-safe, never 0!).
-    let base: u64 = (table_id as u64) * 0x9E3779B97F4A7C15 ^ 0x517CC1B727220A95;
+pure fn key_hash64(table_id: u8, key: const u8[:], seed: u64 = 0) -> u64 {
+    // Stage 43D (`CP-121`) + Stage 53B (Seeded HashDoS): 8B-word-mixed `std::hash` + table_id + per-instance seed (pure, CTFE-safe, never 0!).
+    let base: u64 = ((table_id as u64) * 0x9E3779B97F4A7C15) ^ 0x517CC1B727220A95 ^ seed;
     var h = hash(key) ^ base;
     h ^= h >> 33;
     h *= 0xFF51AFD7ED558CCD;
@@ -690,8 +690,8 @@ struct KvRec {
 // Searches exact `(table_id, key)` match; when `include_inactive` is true, also finds evicted
 // slots so subsequent writes reuse the slot in place with zero zombie chain growth.
 fn arena_index_find(buckets: const dictionary<u64, i64>&, nodes: const KvRec[:], arena: const u8[:],
-                    table_id: u8, key: const u8[:], include_inactive: bool) -> i64 {
-    let kh = key_hash64(table_id, key);
+                    table_id: u8, key: const u8[:], include_inactive: bool, seed: u64 = 0) -> i64 {
+    let kh = key_hash64(table_id, key, seed);
     let head_opt = ::get(buckets, kh);
     if head_opt == null { return -1; }
     var idx = head_opt;
@@ -709,8 +709,8 @@ fn arena_index_find(buckets: const dictionary<u64, i64>&, nodes: const KvRec[:],
 // returning `(rec, was_active)` so `apply_entry_mem` needs zero redundant pre-put lookups (`CP-121`)!
 fn arena_index_put_status(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8[>..]&,
                           table_id: u8, deleted: bool, lsn: u64, ts: u64, epoch: u64,
-                          key: const u8[:], val: const u8[:], monotonic: bool) -> KvRec, bool {
-    let kh = key_hash64(table_id, key);
+                          key: const u8[:], val: const u8[:], monotonic: bool, seed: u64 = 0) -> KvRec, bool {
+    let kh = key_hash64(table_id, key, seed);
     var out_rec = KvRec {};
     var was_active = false;
     buckets.with_entry(kh, -1) { head, _ =>
@@ -764,8 +764,8 @@ fn arena_index_put_status(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, ar
 
 fn arena_index_put(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8[>..]&,
                    table_id: u8, deleted: bool, lsn: u64, ts: u64, epoch: u64,
-                   key: const u8[:], val: const u8[:], monotonic: bool) -> KvRec {
-    let rec, _ = arena_index_put_status(buckets, nodes, arena, table_id, deleted, lsn, ts, epoch, key, val, monotonic);
+                   key: const u8[:], val: const u8[:], monotonic: bool, seed: u64 = 0) -> KvRec {
+    let rec, _ = arena_index_put_status(buckets, nodes, arena, table_id, deleted, lsn, ts, epoch, key, val, monotonic, seed);
     return rec;
 }
 
@@ -1016,6 +1016,7 @@ root struct SnapshotManifest {
 root struct TempSnap {
     as_of_lsn: u64                  = 0,
     valid:     bool                 = false,
+    hash_seed: u64                  = 0,
     arena:     u8[>..]              = [],
     recs:      KvRec[>..]           = [],
     buckets:   dictionary<u64, i64> = dictionary<u64, i64> {},
@@ -1084,6 +1085,7 @@ root struct GforkCore {
     // Hot Mutable RAM & Warm Read-Only Immutable RAM backed by flat byte arena.
     kv_arena:         u8[>..]                    = [],
     arena_gen:        u64                        = 0,
+    hash_seed:        u64                        = 0, // Stage 53B: per-instance HashDoS seed (deterministic in `open_sim`)
     hot_buckets:      dictionary<u64, i64>       = dictionary<u64, i64> {},
     hot_nodes:        KvRec[>..]                 = [],
     hot_active_count: i64                        = 0,
@@ -1233,85 +1235,75 @@ fn pack_shared_wal_delta(raw: const u8[:], base_lsn: u64, start_pos: i64) -> lin
     };
 }
 
-// Monomorphized zero-overhead BlockIo overloads (`SimBlockDev` vs `DirectIoRing`).
-fn bio_write(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::sim_dev_write_block(dev, s, off, data);
-}
-fn bio_write(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::direct_write_block(dev, off, data);
-}
-fn bio_write(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::opfs_write_block(dev, s, off, data);
+// Monomorphized zero-overhead BlockIo dispatch (`SimBlockDev`, `DirectIoRing`, `OpfsBlockDev`, or external ADL `<D>` like `SimPosixBlockDev`).
+fn bio_write<D>(dev: D&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    const if same<D, storage_sim::SimBlockDev> { return storage_sim::sim_dev_write_block(dev, s, off, data); }
+    else const if same<D, storage_sim::DirectIoRing> { return storage_sim::direct_write_block(dev, off, data); }
+    else const if same<D, storage_sim::OpfsBlockDev> { return storage_sim::opfs_write_block(dev, s, off, data); }
+    else { return ::bio_write(dev, s, off, data); }
 }
 
-fn bio_read(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
-    return storage_sim::sim_dev_read_block(dev, s, off, len, out);
-}
-fn bio_read(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
-    return storage_sim::direct_read_block(dev, off, len, out);
-}
-fn bio_read(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
-    return storage_sim::opfs_read_block(dev, s, off, len, out);
+fn bio_read<D>(dev: D&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
+    const if same<D, storage_sim::SimBlockDev> { return storage_sim::sim_dev_read_block(dev, s, off, len, out); }
+    else const if same<D, storage_sim::DirectIoRing> { return storage_sim::direct_read_block(dev, off, len, out); }
+    else const if same<D, storage_sim::OpfsBlockDev> { return storage_sim::opfs_read_block(dev, s, off, len, out); }
+    else { return ::bio_read(dev, s, off, len, out); }
 }
 
-fn bio_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&) -> storage_sim::IoResult {
-    return storage_sim::sim_dev_fsync(dev, s);
-}
-fn bio_fsync(dev: storage_sim::DirectIoRing&, s: sim::Sim&) -> storage_sim::IoResult {
-    return storage_sim::direct_fsync(dev, true);
-}
-fn bio_fsync(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&) -> storage_sim::IoResult {
-    return storage_sim::opfs_fsync(dev, s);
+fn bio_fsync<D>(dev: D&, s: sim::Sim&) -> storage_sim::IoResult {
+    const if same<D, storage_sim::SimBlockDev> { return storage_sim::sim_dev_fsync(dev, s); }
+    else const if same<D, storage_sim::DirectIoRing> { return storage_sim::direct_fsync(dev, true); }
+    else const if same<D, storage_sim::OpfsBlockDev> { return storage_sim::opfs_fsync(dev, s); }
+    else { return ::bio_fsync(dev, s); }
 }
 
-fn bio_write_sync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    let wr = storage_sim::sim_dev_write_block(dev, s, off, data);
-    if !storage_sim::io_ok(wr) { return wr; }
-    return storage_sim::sim_dev_fsync(dev, s);
-}
-fn bio_write_sync(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::direct_write_sync(dev, off, data, true);
-}
-fn bio_write_sync(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::opfs_write_sync(dev, s, off, data);
-}
-
-fn bio_write_sync_overlap<F>(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    let wr = storage_sim::sim_dev_write_block(dev, s, off, data);
-    if !storage_sim::io_ok(wr) { return wr; }
-    F();
-    return storage_sim::sim_dev_fsync(dev, s);
-}
-fn bio_write_sync_overlap<F>(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::direct_write_sync_overlap(dev, off, data, true) { F(); };
-}
-fn bio_write_sync_overlap<F>(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    let wr = storage_sim::opfs_write_block(dev, s, off, data);
-    if !storage_sim::io_ok(wr) { return wr; }
-    F();
-    return storage_sim::opfs_fsync(dev, s);
+fn bio_write_sync<D>(dev: D&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    const if same<D, storage_sim::SimBlockDev> {
+        let wr = storage_sim::sim_dev_write_block(dev, s, off, data);
+        if !storage_sim::io_ok(wr) { return wr; }
+        return storage_sim::sim_dev_fsync(dev, s);
+    } else const if same<D, storage_sim::DirectIoRing> {
+        return storage_sim::direct_write_sync(dev, off, data, true);
+    } else const if same<D, storage_sim::OpfsBlockDev> {
+        return storage_sim::opfs_write_sync(dev, s, off, data);
+    } else {
+        return ::bio_write_sync(dev, s, off, data);
+    }
 }
 
-fn bio_dir_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
-    return storage_sim::sim_dev_dir_fsync(dev, s);
+fn bio_write_sync_overlap<D, F>(dev: D&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    const if same<D, storage_sim::SimBlockDev> {
+        let wr = storage_sim::sim_dev_write_block(dev, s, off, data);
+        if !storage_sim::io_ok(wr) { return wr; }
+        F();
+        return storage_sim::sim_dev_fsync(dev, s);
+    } else const if same<D, storage_sim::DirectIoRing> {
+        return storage_sim::direct_write_sync_overlap(dev, off, data, true) { F(); };
+    } else const if same<D, storage_sim::OpfsBlockDev> {
+        let wr = storage_sim::opfs_write_block(dev, s, off, data);
+        if !storage_sim::io_ok(wr) { return wr; }
+        F();
+        return storage_sim::opfs_fsync(dev, s);
+    } else {
+        let wr = ::bio_write(dev, s, off, data);
+        if !storage_sim::io_ok(wr) { return wr; }
+        F();
+        return ::bio_fsync(dev, s);
+    }
 }
-fn bio_dir_fsync(dev: storage_sim::DirectIoRing&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
-    return storage_sim::direct_dir_fsync(dir_path);
+
+fn bio_dir_fsync<D>(dev: D&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
+    const if same<D, storage_sim::SimBlockDev> { return storage_sim::sim_dev_dir_fsync(dev, s); }
+    else const if same<D, storage_sim::DirectIoRing> { return storage_sim::direct_dir_fsync(dir_path); }
+    else const if same<D, storage_sim::OpfsBlockDev> { let _ = dir_path; return storage_sim::io_ok(storage_sim::opfs_fsync(dev, s)); }
+    else { return ::bio_dir_fsync(dev, s, dir_path); }
 }
-fn bio_dir_fsync(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
-    let _ = dir_path;
-    return storage_sim::io_ok(storage_sim::opfs_fsync(dev, s));
-}
-fn bio_clear_lse(dev: storage_sim::SimBlockDev&, sector: i64) {
-    storage_sim::sim_dev_clear_lse(dev, sector);
-}
-fn bio_clear_lse(dev: storage_sim::DirectIoRing&, sector: i64) {
-    let _ = dev.fd;
-    let _ = sector;
-}
-fn bio_clear_lse(dev: storage_sim::OpfsBlockDev&, sector: i64) {
-    let _ = dev.fd;
-    let _ = sector;
+
+fn bio_clear_lse<D>(dev: D&, sector: i64) {
+    const if same<D, storage_sim::SimBlockDev> { storage_sim::sim_dev_clear_lse(dev, sector); }
+    else const if same<D, storage_sim::DirectIoRing> { let _ = dev.fd; let _ = sector; }
+    else const if same<D, storage_sim::OpfsBlockDev> { let _ = dev.fd; let _ = sector; }
+    else { ::bio_clear_lse(dev, sector); }
 }
 
 pure fn align_page_up(n: i64) -> i64 {
@@ -1354,6 +1346,8 @@ fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
     init_workers(c);
     c.kv_arena.clear();
     c.hot_buckets.clear();
+    let rs = random_seed();
+    c.hash_seed = if rs != 0 { rs } else { 0x9E3779B97F4A7C15 };
     c.hot_nodes.clear();
     c.hot_active_count = 0;
     c.hot_log.clear();
@@ -1499,6 +1493,7 @@ fn open_sim(c: GforkCore&, dev: storage_sim::SimBlockDev&, s: sim::Sim&,
     c.dir_path.clear();
     c.dir_synced = false;
     reset_core_state(c, cfg);
+    c.hash_seed = 0x9E3779B97F4A7C15; // Deterministic seed for DST / `open_sim` reproducibility
     storage_sim::sim_dev_init(dev, c.cfg.disk_cap_bytes, faults, true, storage_sim::SECTOR_SIZE);
     return write_superblock_durable(c, dev, s);
 }
@@ -1726,14 +1721,14 @@ fn apply_entry_mem(c: GforkCore&, op: u8, table_id: u8, key: const u8[:], val: c
     if op == OP_DELTA {
         // Fold directly into Hot RAM base when present and not evicted; otherwise chain onto `hot_nodes`
         // while pushing ONLY the single delta `[len][val]` into `hot_log` (zero double-apply across Cold flush!).
-        let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false);
+        let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false, c.hash_seed);
         if hi >= 0 && !c.hot_nodes[hi].is_delta {
             let cur_r = c.hot_nodes[hi];
             let base_v: const u8[:] = if cur_r.deleted { "" } else { c.kv_arena[cur_r.v_off..cur_r.v_off + cur_r.v_len] };
             var folded: u8[>..] = [];
             if fold_delta_payload(base_v, val, folded) {
                 let rec, was_active = arena_index_put_status(c.hot_buckets, c.hot_nodes, c.kv_arena,
-                                                             table_id, false, lsn, ts, c.epochs.current_epoch, key, folded[..], false);
+                                                             table_id, false, lsn, ts, c.epochs.current_epoch, key, folded[..], false, c.hash_seed);
                 if !was_active { c.hot_active_count += 1; }
                 c.hot_log.push(rec);
                 return;
@@ -1755,8 +1750,8 @@ fn apply_entry_mem(c: GforkCore&, op: u8, table_id: u8, key: const u8[:], val: c
         pay.append(single[..]);
 
         let rec0, was_active = arena_index_put_status(c.hot_buckets, c.hot_nodes, c.kv_arena,
-                                                      table_id, false, lsn, ts, c.epochs.current_epoch, key, pay[..], false);
-        let nidx = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false);
+                                                      table_id, false, lsn, ts, c.epochs.current_epoch, key, pay[..], false, c.hash_seed);
+        let nidx = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false, c.hash_seed);
         if nidx >= 0 {
             c.hot_nodes[nidx].is_delta = true;
             c.hot_nodes[nidx].delta_chain = dchain;
@@ -1776,7 +1771,7 @@ fn apply_entry_mem(c: GforkCore&, op: u8, table_id: u8, key: const u8[:], val: c
         return;
     }
     let rec, was_active = arena_index_put_status(c.hot_buckets, c.hot_nodes, c.kv_arena,
-                                                 table_id, op == OP_DEL, lsn, ts, c.epochs.current_epoch, key, val, false);
+                                                 table_id, op == OP_DEL, lsn, ts, c.epochs.current_epoch, key, val, false, c.hash_seed);
     if !was_active { c.hot_active_count += 1; }
     c.hot_log.push(rec);
 }
@@ -2650,7 +2645,7 @@ fn compact_arena(c: GforkCore&, min_bytes: i64 = 4096) -> i64 {
         if r.v_len > 0 { na.append(c.kv_arena[r.v_off..r.v_off + r.v_len]); }
         r.k_off = ko;
         r.v_off = vo;
-        let kh = key_hash64(r.table_id, na[ko..ko + r.k_len]);
+        let kh = key_hash64(r.table_id, na[ko..ko + r.k_len], c.hash_seed);
         let idx = new_hot.len;
         c.hot_buckets.with_entry(kh, -1) { head, _ =>
             r.next = head;
@@ -2683,7 +2678,7 @@ fn reclaim_epochs(c: GforkCore&) {
     var still_pinned: KvRec[>..] = [];
     for e in c.deferred_evict {
         let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..],
-                                  e.table_id, c.kv_arena[e.k_off..e.k_off + e.k_len], false);
+                                  e.table_id, c.kv_arena[e.k_off..e.k_off + e.k_len], false, c.hash_seed);
         if hi < 0 || c.hot_nodes[hi].lsn > c.bounds.head { continue; }
         if c.hot_nodes[hi].epoch < evict_before {
             c.hot_nodes[hi].active = false;
@@ -3012,7 +3007,7 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
     var hot_delta_lsn: u64 = 0;
 
     let ep = pin_epoch(c.epochs);
-    let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false);
+    let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false, c.hash_seed);
     if hi >= 0 {
         let rec = c.hot_nodes[hi];
         if is_range_deleted(c, table_id, key, rec.lsn) {
@@ -3204,7 +3199,7 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
 
 // Returns the latest live LSN for `(table_id, key)` across Hot -> Warm -> Cold (`0` if absent/deleted/range-deleted).
 fn get_lsn<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:]) -> u64, bool {
-    let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false);
+    let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false, c.hash_seed);
     if hi >= 0 {
         let e = c.hot_nodes[hi];
         if e.deleted || is_range_deleted(c, table_id, key, e.lsn) { return 0, true; }
@@ -3383,7 +3378,7 @@ fn mget<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8,
         let b0, b1 = cold_bloom_bits(kh);
         blos[qi] = b0;
         bhis[qi] = b1;
-        let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false);
+        let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false, c.hash_seed);
         if hi >= 0 {
             let rec = c.hot_nodes[hi];
             if is_range_deleted(c, table_id, key, rec.lsn) {
@@ -3957,6 +3952,12 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
 
     c.kv_arena.clear();
     c.hot_buckets.clear();
+    const if same<D, storage_sim::SimBlockDev> {
+        c.hash_seed = 0x9E3779B97F4A7C15;
+    } else {
+        let rs = random_seed();
+        c.hash_seed = if rs != 0 { rs } else { 0x9E3779B97F4A7C15 };
+    }
     c.hot_nodes.clear();
     c.hot_active_count = 0;
     c.hot_log.clear();
@@ -4342,6 +4343,8 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
                         wal_archive: const u8[:], out: TempSnap&, base_crc: u32 = 0) -> bool {
     out.as_of_lsn = target_lsn;
     out.valid = false;
+    let rs_obj = random_seed();
+    out.hash_seed = if rs_obj != 0 { rs_obj } else { 0x9E3779B97F4A7C15 };
     out.arena.clear();
     out.recs.clear();
     out.buckets.clear();
@@ -4366,7 +4369,7 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
                 let ek = s_arena[e.k_off..e.k_off + e.k_len];
                 let ev = s_arena[e.v_off..e.v_off + e.v_len];
                 if e.is_delta {
-                    let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], e.table_id, ek, false);
+                    let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], e.table_id, ek, false, out.hash_seed);
                     var base_v: u8[>..] = [];
                     if ei >= 0 && !out.recs[ei].deleted {
                         base_v.append(out.arena[out.recs[ei].v_off..out.recs[ei].v_off + out.recs[ei].v_len]);
@@ -4375,11 +4378,11 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
                     apply_delta_chain(base_v[..], ev, folded);
                     let _ = arena_index_put(out.buckets, out.recs, out.arena,
                                             e.table_id, false, e.lsn, e.ts, 0,
-                                            ek, folded[..], true);
+                                            ek, folded[..], true, out.hash_seed);
                 } else {
                     let _ = arena_index_put(out.buckets, out.recs, out.arena,
                                             e.table_id, e.deleted, e.lsn, e.ts, 0,
-                                            ek, ev, true);
+                                            ek, ev, true, out.hash_seed);
                 }
             }
         }
@@ -4415,7 +4418,7 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
                         }
                     }
                 } else if fr.op == OP_DELTA {
-                    let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], fr.table_id, key, false);
+                    let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], fr.table_id, key, false, out.hash_seed);
                     var base_v: u8[>..] = [];
                     if ei >= 0 && !out.recs[ei].deleted {
                         base_v.append(out.arena[out.recs[ei].v_off..out.recs[ei].v_off + out.recs[ei].v_len]);
@@ -4424,11 +4427,11 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
                     let _ = fold_delta_payload(base_v[..], val, folded);
                     let _ = arena_index_put(out.buckets, out.recs, out.arena,
                                             fr.table_id, false, fr.lsn, fr.ts, 0,
-                                            key, folded[..], true);
+                                            key, folded[..], true, out.hash_seed);
                 } else {
                     let _ = arena_index_put(out.buckets, out.recs, out.arena,
                                             fr.table_id, fr.op == OP_DEL, fr.lsn, fr.ts, 0,
-                                            key, val, true);
+                                            key, val, true, out.hash_seed);
                 }
             }
             pos += fr.total_len;
@@ -4503,6 +4506,7 @@ fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: Tem
                  table_mask: u64 = 0xFFFFFFFFFFFFFFFF) -> bool {
     out.as_of_lsn = target_lsn;
     out.valid = false;
+    out.hash_seed = c.hash_seed;
     out.arena.clear();
     out.recs.clear();
     out.buckets.clear();
@@ -4516,16 +4520,16 @@ fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: Tem
                     let ek = s_arena[e.k_off..e.k_off + e.k_len];
                     let ev = s_arena[e.v_off..e.v_off + e.v_len];
                     if e.is_delta {
-                        let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], e.table_id, ek, false);
+                        let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], e.table_id, ek, false, out.hash_seed);
                         var base_v: u8[>..] = [];
                         if ei >= 0 && !out.recs[ei].deleted {
                             base_v.append(out.arena[out.recs[ei].v_off..out.recs[ei].v_off + out.recs[ei].v_len]);
                         }
                         var folded: u8[>..] = [];
                         apply_delta_chain(base_v[..], ev, folded);
-                        let _ = arena_index_put(out.buckets, out.recs, out.arena, e.table_id, false, e.lsn, e.ts, 0, ek, folded[..], true);
+                        let _ = arena_index_put(out.buckets, out.recs, out.arena, e.table_id, false, e.lsn, e.ts, 0, ek, folded[..], true, out.hash_seed);
                     } else {
-                        let _ = arena_index_put(out.buckets, out.recs, out.arena, e.table_id, e.deleted, e.lsn, e.ts, 0, ek, ev, true);
+                        let _ = arena_index_put(out.buckets, out.recs, out.arena, e.table_id, e.deleted, e.lsn, e.ts, 0, ek, ev, true, out.hash_seed);
                     }
                 }
             }
@@ -4568,7 +4572,7 @@ fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: Tem
                 }
             } else if fr.op == OP_DELTA {
                 // Stage 52B (`T3` per-key `cold_lsn` fix!): NEVER skip WAL frames using a global scalar `max_cold_lsn`!
-                let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], fr.table_id, key, false);
+                let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], fr.table_id, key, false, out.hash_seed);
                 if ei < 0 || fr.lsn > out.recs[ei].lsn {
                     var base_v: u8[>..] = [];
                     if ei >= 0 && !out.recs[ei].deleted {
@@ -4576,13 +4580,13 @@ fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: Tem
                     }
                     var folded: u8[>..] = [];
                     let _ = fold_delta_payload(base_v[..], val, folded);
-                    let _ = arena_index_put(out.buckets, out.recs, out.arena, fr.table_id, false, fr.lsn, fr.ts, 0, key, folded[..], true);
+                    let _ = arena_index_put(out.buckets, out.recs, out.arena, fr.table_id, false, fr.lsn, fr.ts, 0, key, folded[..], true, out.hash_seed);
                 }
             } else {
                 // Stage 52B (`T3` per-key `cold_lsn` fix!): `monotonic = true` enforces per-key `lsn >= existing.lsn`!
                 let _ = arena_index_put(out.buckets, out.recs, out.arena,
                                         fr.table_id, fr.op == OP_DEL, fr.lsn, fr.ts, 0,
-                                        key, val, true);
+                                        key, val, true, out.hash_seed);
             }
             pos += fr.total_len;
         }
@@ -4594,7 +4598,7 @@ fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: Tem
 
 fn temp_snap_get(snap: TempSnap&, table_id: u8, key: const u8[:], out_val: u8[>..]&) -> bool {
     out_val.clear();
-    let idx = arena_index_find(snap.buckets, snap.recs[..], snap.arena[..], table_id, key, false);
+    let idx = arena_index_find(snap.buckets, snap.recs[..], snap.arena[..], table_id, key, false, snap.hash_seed);
     if idx < 0 { return false; }
     let rec = snap.recs[idx];
     if rec.deleted { return false; }

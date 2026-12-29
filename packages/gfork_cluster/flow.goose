@@ -8,7 +8,7 @@
 //   - `sse::SharedStream` + `gfork_stream::watch_from` for zero-gap `Last-Event-ID` SSE catch-up
 namespace flow;
 
-import sim, time, binary, crypto, tls_crypto, blake3, app, ilp, gfork_core, gfork_kv, gfork_stream, sse, zstd;
+import sim, time, binary, crypto, tls_crypto, blake3, app, ilp, gfork_core, gfork_kv, gfork_stream, sse, zstd, gfork_sm.verify;
 
 const FLOW_OUTBOX_PREFIX: const u8[:] = "_flow_outbox/";
 const FLOW_STATE_PREFIX:  const u8[:] = "_flow_state/";
@@ -59,6 +59,72 @@ fn commit_step<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&,
     let lsn, ok_c = gfork_kv::kv_batch_commit(kv, core, dev, s, b);
     if !ok_c { return 0, false, false; }
     return lsn, true, true;
+}
+
+// Stage 53B (Seam #3): IETF `Idempotency-Key` draft-09 outcome & atomic fingerprint/response cache!
+// Stores `[req_blake3_16][status:u16le][resp_bytes...]` in `_flow_idem/`:
+//   - First request: commits state + cached response atomically -> `IdemOutcome.Applied`
+//   - Exact retry (matching BLAKE3-128 request fingerprint): replays cached `(status, resp)` -> `IdemOutcome.Replayed`
+//   - Conflicting retry (same key, different request payload): rejects fail-closed -> `IdemOutcome.Conflict409`
+enum IdemOutcome {
+    Applied,
+    Replayed,
+    Conflict409,
+}
+
+fn commit_step_idem<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                       obj_id: const u8[:], idem_id: const u8[:], req_body: const u8[:],
+                       status_code: u16, resp_body: const u8[:],
+                       new_state: const u8[:], outbox_id: const u8[:],
+                       outbox_payload: const u8[:], visible_at_wall_ns: i64,
+                       cached_status_out: u16&, cached_resp_out: u8[>..]&) -> u64, IdemOutcome, bool {
+    cached_status_out = 0;
+    cached_resp_out.clear();
+    if obj_id.len == 0 || idem_id.len == 0 { return 0, IdemOutcome.Conflict409, false; }
+    if outbox_id.len == 0 && (outbox_payload.len > 0 || visible_at_wall_ns > 0) {
+        return 0, IdemOutcome.Conflict409, false;
+    }
+    let req_dig = blake3::hash(req_body);
+    let idem_k = str(FLOW_IDEM_PREFIX, obj_id.len, ":", obj_id, ":", idem_id);
+    var prev: u8[>..] = [];
+    let found, ok_g = gfork_kv::kv_get(kv, core, dev, s, idem_k[..], prev);
+    if !ok_g { return 0, IdemOutcome.Conflict409, false; }
+    if found {
+        if prev.len >= 18 {
+            if !crypto::ct_eq(prev[0..16], req_dig[0..16]) {
+                return 0, IdemOutcome.Conflict409, true;
+            }
+            cached_status_out = binary::u16le(prev[..], 16);
+            if prev.len > 18 { cached_resp_out.append(prev[18..]); }
+            return 0, IdemOutcome.Replayed, true;
+        }
+        if prev[..] == "1" {
+            // Legacy `"1"` marker from `commit_step`: replay cleanly.
+            cached_status_out = 200;
+            return 0, IdemOutcome.Replayed, true;
+        }
+        return 0, IdemOutcome.Conflict409, false;
+    }
+    var idem_v: u8[>..] = [];
+    idem_v.append(req_dig[0..16]);
+    binary::write_u16le(idem_v, status_code);
+    if resp_body.len > 0 { idem_v.append(resp_body); }
+
+    var b = gfork_kv::KvBatch {};
+    let st_k = str(FLOW_STATE_PREFIX, obj_id);
+    gfork_kv::batch_put(b, st_k[..], new_state);
+    gfork_kv::batch_put(b, idem_k[..], idem_v[..]);
+    if outbox_id.len > 0 {
+        let ob_k = str(FLOW_OUTBOX_PREFIX, outbox_id);
+        var ob_v: u8[>..] = [];
+        encode_outbox_val(visible_at_wall_ns, outbox_payload, ob_v);
+        gfork_kv::batch_put(b, ob_k[..], ob_v[..]);
+    }
+    let lsn, ok_c = gfork_kv::kv_batch_commit(kv, core, dev, s, b);
+    if !ok_c { return 0, IdemOutcome.Conflict409, false; }
+    cached_status_out = status_code;
+    if resp_body.len > 0 { cached_resp_out.append(resp_body); }
+    return lsn, IdemOutcome.Applied, true;
 }
 
 // Stage 53A (`CP-209`): Ergonomic struct options & result wrappers over `commit_step`.
@@ -997,6 +1063,30 @@ fn seal_verified_step_meta(raw: StepMeta, z3_proof_digest: const u8[32]&) -> Ver
         return VerifiedStepMeta { meta: safe, z3_proof_digest: [0; 32], z3_verified: false }, false;
     }
     return VerifiedStepMeta { meta: raw, z3_proof_digest: z3_proof_digest, z3_verified: has_proof }, true;
+}
+
+// Stage 53B (Seam #1): Unify `flow::VerifiedStepMeta` with `gfork_sm.verify` (`sm::VerifiedStepMeta` Bailis I-Confluence)!
+// Only permits CALM VSR elision when `sm::verified_step_can_elide_vsr(ic)` holds with a non-zero proof digest.
+fn seal_from_iconfluence(raw: StepMeta, ic: const sm::VerifiedStepMeta&) -> VerifiedStepMeta, bool {
+    let can_elide = sm::verified_step_can_elide_vsr(ic);
+    let has_proof = digest_is_nonzero(ic.proof_digest);
+    var m = raw;
+    if !can_elide || !has_proof {
+        m.has_non_monotone_guard = true;
+        if !has_proof {
+            m.has_idem_law = false;
+            m.has_comm_law = false;
+            m.has_assoc_law = false;
+            m.has_infl_law = false;
+        }
+        return VerifiedStepMeta { meta: m, z3_proof_digest: ic.proof_digest, z3_verified: has_proof }, can_elide && has_proof;
+    }
+    m.has_idem_law = true;
+    m.has_comm_law = true;
+    m.has_assoc_law = true;
+    m.has_infl_law = true;
+    m.has_non_monotone_guard = false;
+    return VerifiedStepMeta { meta: m, z3_proof_digest: ic.proof_digest, z3_verified: true }, true;
 }
 
 pure fn compute_verified_prune_plan(v: const VerifiedStepMeta&) -> StepPrunePlan {

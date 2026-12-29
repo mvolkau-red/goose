@@ -159,6 +159,19 @@ fn main() {
     var bview_ref = ActiveBoardsViewState {};
     ActiveBoardsView_rebuild(bview_ref, boards);
     assert(ActiveBoardsView_get(bview) == ActiveBoardsView_get(bview_ref));
+
+    // Stage 53B (Pack 4 Reactive): KeyedDeltaRing late-join catchup + ZSetSubHub additive coalescing!
+    var dring = sse::KeyedDeltaRing {};
+    sse::delta_ring_init(dring, 16);
+    var tw: u8[>..] = []; var cu: u8[>..] = []; var cu_lsn: u64 = 0;
+    sse::delta_ring_push(dring, n_ticks as! u64, raw_all[0..min(raw_all.len, 256)], tw);
+    assert(sse::delta_ring_catchup(dring, 0, cu, cu_lsn, true) && cu_lsn == (n_ticks as! u64) && cu.len > 0);
+    var zhub = sse::ZSetSubHub {};
+    let _f = sse::zset_hub_subscribe(zhub, 64, 0);
+    let _s = sse::zset_hub_subscribe(zhub, 1, 0);
+    assert(sse::zset_hub_publish(zhub, 1, 1, n_ticks, n_ticks as! u64, 0) == 2);
+    assert(sse::zset_hub_publish(zhub, 1, 1, 1, (n_ticks + 1) as! u64, 0) == 1 && zhub.evictions == 0);
+    assert(ActiveBoardsView_get(bview) == ActiveBoardsView_get(bview_ref));
     if n_ticks >= 4 {
         assert(stream.evicted == 1);
         assert(sse::shared_active_count(stream) == total_tabs - 1);

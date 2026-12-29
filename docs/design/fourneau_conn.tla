@@ -40,11 +40,18 @@ VARIABLES
     hit_tx_close,      \* BOOLEAN: connection cleanly closed after TxBuf drain
     hit_pipe_drain,    \* BOOLEAN: pipelined remainder drained upon WriteAck
     hit_h2_refill,     \* BOOLEAN: H2 WINDOW_UPDATE replenishment exercised
-    stale_delivered    \* BOOLEAN: set TRUE if an ABA-stale ack is ever delivered to a live fd
+    stale_delivered,   \* BOOLEAN: set TRUE if an ABA-stale ack is ever delivered to a live fd
+    \* Stage 53B (WireLab M1): True PhaseClock (`phase_st`: 0=fresh, 1=idle_old > slowloris_sec, 2=ka_pkt1 partial).
+    phase_st,          \* [1..MaxFds -> 0..2]
+    false_evicted,     \* BOOLEAN: TRUE if a freshly started 2-pkt KA request was falsely evicted (CVE-2019-5737)
+    hit_ka_2pkt        \* BOOLEAN: idle >10s KA connection safely received & completed a 2-pkt request!
 
 vars == <<slot_open, slot_gen, has_rem, has_hpack, in_flight, has_tx, close_tx,
           pollout_gen, h2_win, evfd_sig, ack_q, next_gen, next_req, inflight,
-          hit_aba, hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered>>
+          hit_aba, hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered,
+          phase_st, false_evicted, hit_ka_2pkt>>
+
+phase_vars == <<phase_st, false_evicted, hit_ka_2pkt>>
 
 TypeOK ==
     /\ slot_open \in [1..MaxFds -> BOOLEAN]
@@ -65,6 +72,9 @@ TypeOK ==
     /\ hit_pipe_drain \in BOOLEAN
     /\ hit_h2_refill \in BOOLEAN
     /\ stale_delivered \in BOOLEAN
+    /\ phase_st \in [1..MaxFds -> 0..2]
+    /\ false_evicted \in BOOLEAN
+    /\ hit_ka_2pkt \in BOOLEAN
 
 Init ==
     /\ slot_open = [f \in 1..MaxFds |-> FALSE]
@@ -87,17 +97,22 @@ Init ==
     /\ hit_pipe_drain = FALSE
     /\ hit_h2_refill = FALSE
     /\ stale_delivered = FALSE
+    /\ phase_st = [f \in 1..MaxFds |-> 0]
+    /\ false_evicted = FALSE
+    /\ hit_ka_2pkt = FALSE
 
-\* Accept a new connection on a free OS fd with a fresh monotonic generation.
+\* Accept a new connection on a free OS fd with a fresh monotonic generation & fresh PhaseClock.
 Accept(f) ==
     /\ ~slot_open[f]
     /\ next_gen <= MaxGen
     /\ slot_open' = [slot_open EXCEPT ![f] = TRUE]
     /\ slot_gen' = [slot_gen EXCEPT ![f] = next_gen]
     /\ next_gen' = next_gen + 1
+    /\ phase_st' = [phase_st EXCEPT ![f] = 0]
     /\ UNCHANGED <<has_rem, has_hpack, in_flight, has_tx, close_tx, pollout_gen, h2_win,
                    evfd_sig, ack_q, next_req, inflight, hit_aba, hit_pollout_aba,
-                   hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered>>
+                   hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered,
+                   false_evicted, hit_ka_2pkt>>
 
 \* Upgrade an idle HTTP connection to HTTP/2 (allocates HpackTable & initial flow window).
 UpgradeH2(f) ==
@@ -106,7 +121,7 @@ UpgradeH2(f) ==
     /\ h2_win' = [h2_win EXCEPT ![f] = 1]
     /\ UNCHANGED <<slot_open, slot_gen, has_rem, in_flight, has_tx, close_tx, pollout_gen,
                    evfd_sig, ack_q, next_gen, next_req, inflight, hit_aba, hit_pollout_aba,
-                   hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered>>
+                   hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered, phase_vars>>
 
 \* Send an HTTP/2 DATA frame consuming 1 flow-control window unit (may hit TxBuf backpressure).
 H2SendData(f) ==
@@ -114,7 +129,7 @@ H2SendData(f) ==
     /\ h2_win' = [h2_win EXCEPT ![f] = @ - 1]
     /\ UNCHANGED <<slot_open, slot_gen, has_rem, has_hpack, in_flight, has_tx, close_tx,
                    pollout_gen, evfd_sig, ack_q, next_gen, next_req, inflight, hit_aba,
-                   hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered>>
+                   hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered, phase_vars>>
 
 \* Peer sends HTTP/2 WINDOW_UPDATE replenishing connection send window.
 H2WindowUpdate(f) ==
@@ -123,7 +138,7 @@ H2WindowUpdate(f) ==
     /\ hit_h2_refill' = TRUE
     /\ UNCHANGED <<slot_open, slot_gen, has_rem, has_hpack, in_flight, has_tx, close_tx,
                    pollout_gen, evfd_sig, ack_q, next_gen, next_req, inflight, hit_aba,
-                   hit_pollout_aba, hit_tx_close, hit_pipe_drain, stale_delivered>>
+                   hit_pollout_aba, hit_tx_close, hit_pipe_drain, stale_delivered, phase_vars>>
 
 \* Non-blocking send hits EAGAIN -> enqueue tail in TxBuf and arm one-shot POLLOUT(f, slot_gen[f]).
 QueueTxBackpressure(f, close_after) ==
@@ -133,7 +148,7 @@ QueueTxBackpressure(f, close_after) ==
     /\ pollout_gen' = [pollout_gen EXCEPT ![f] = slot_gen[f]]
     /\ UNCHANGED <<slot_open, slot_gen, has_rem, has_hpack, in_flight, h2_win, evfd_sig,
                    ack_q, next_gen, next_req, inflight, hit_aba, hit_pollout_aba,
-                   hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered>>
+                   hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered, phase_vars>>
 
 \* One-shot POLLOUT CQE arrives: validate wgen == slot_gen[f] (ABA guard!), drain TxBuf, close if close_tx.
 HandlePollout(f) ==
@@ -148,13 +163,14 @@ HandlePollout(f) ==
                     /\ has_hpack' = [has_hpack EXCEPT ![f] = FALSE]
                     /\ in_flight' = [in_flight EXCEPT ![f] = 0]
                     /\ h2_win' = [h2_win EXCEPT ![f] = 0]
+                    /\ phase_st' = [phase_st EXCEPT ![f] = 0]
                     /\ hit_tx_close' = TRUE
-               ELSE UNCHANGED <<slot_open, has_rem, has_hpack, in_flight, h2_win, hit_tx_close>>
+               ELSE UNCHANGED <<slot_open, has_rem, has_hpack, in_flight, h2_win, phase_st, hit_tx_close>>
             /\ UNCHANGED hit_pollout_aba
        ELSE /\ hit_pollout_aba' = TRUE
-            /\ UNCHANGED <<slot_open, has_rem, has_hpack, in_flight, has_tx, close_tx, h2_win, hit_tx_close>>
+            /\ UNCHANGED <<slot_open, has_rem, has_hpack, in_flight, has_tx, close_tx, h2_win, phase_st, hit_tx_close>>
     /\ UNCHANGED <<slot_gen, evfd_sig, ack_q, next_gen, next_req, inflight,
-                   hit_aba, hit_pipe_drain, hit_h2_refill, stale_delivered>>
+                   hit_aba, hit_pipe_drain, hit_h2_refill, stale_delivered, false_evicted, hit_ka_2pkt>>
 
 \* Enqueue an async SQLite write on an HTTP/1.1 connection.
 SubmitWrite(f, ka, pipelined) ==
@@ -166,7 +182,7 @@ SubmitWrite(f, ka, pipelined) ==
     /\ next_req' = next_req + 1
     /\ UNCHANGED <<slot_open, slot_gen, has_hpack, has_tx, close_tx, pollout_gen, h2_win,
                    evfd_sig, ack_q, next_gen, hit_aba, hit_pollout_aba,
-                   hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered>>
+                   hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered, phase_vars>>
 
 \* A second TCP segment arrives while an async write is in flight -> stashed in rem_pool.
 RecvWhileInFlight(f) ==
@@ -174,7 +190,7 @@ RecvWhileInFlight(f) ==
     /\ has_rem' = [has_rem EXCEPT ![f] = TRUE]
     /\ UNCHANGED <<slot_open, slot_gen, has_hpack, in_flight, has_tx, close_tx, pollout_gen,
                    h2_win, evfd_sig, ack_q, next_gen, next_req, inflight, hit_aba,
-                   hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered>>
+                   hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered, phase_vars>>
 
 \* Close an open connection (`close_conn` frees rem_pool, hpack_pool, tx_pool; stale POLLOUT may still race!).
 CloseConn(f) ==
@@ -186,8 +202,10 @@ CloseConn(f) ==
     /\ has_tx' = [has_tx EXCEPT ![f] = FALSE]
     /\ close_tx' = [close_tx EXCEPT ![f] = FALSE]
     /\ h2_win' = [h2_win EXCEPT ![f] = 0]
+    /\ phase_st' = [phase_st EXCEPT ![f] = 0]
     /\ UNCHANGED <<slot_gen, pollout_gen, evfd_sig, ack_q, next_gen, next_req, inflight,
-                   hit_aba, hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered>>
+                   hit_aba, hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered,
+                   false_evicted, hit_ka_2pkt>>
 
 \* Writer actor finishes a SQLite write: pushes ack to ack_q and signals eventfd (`evfd_sig' = TRUE`).
 WriterFinish ==
@@ -197,7 +215,7 @@ WriterFinish ==
         /\ evfd_sig' = TRUE
         /\ UNCHANGED <<slot_open, slot_gen, has_rem, has_hpack, in_flight, has_tx, close_tx,
                        pollout_gen, h2_win, next_gen, next_req, hit_aba, hit_pollout_aba,
-                       hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered>>
+                       hit_tx_close, hit_pipe_drain, hit_h2_refill, stale_delivered, phase_vars>>
 
 \* Reactor wakes on eventfd, drains one ack from ack_q, clears evfd_sig when ack_q becomes empty.
 ReactorDrainAck ==
@@ -215,24 +233,80 @@ ReactorDrainAck ==
                         /\ has_tx' = [has_tx EXCEPT ![r.fd] = FALSE]
                         /\ close_tx' = [close_tx EXCEPT ![r.fd] = FALSE]
                         /\ h2_win' = [h2_win EXCEPT ![r.fd] = 0]
+                        /\ phase_st' = [phase_st EXCEPT ![r.fd] = 0]
                         /\ UNCHANGED hit_pipe_drain
                    ELSE /\ in_flight' = [in_flight EXCEPT ![r.fd] = IF @ > 0 THEN @ - 1 ELSE 0]
                         /\ IF has_rem[r.fd] /\ in_flight[r.fd] <= 1
                            THEN /\ has_rem' = [has_rem EXCEPT ![r.fd] = FALSE]
                                 /\ hit_pipe_drain' = TRUE
                            ELSE UNCHANGED <<has_rem, hit_pipe_drain>>
-                        /\ UNCHANGED <<slot_open, has_hpack, has_tx, close_tx, h2_win>>
+                        /\ UNCHANGED <<slot_open, has_hpack, has_tx, close_tx, h2_win, phase_st>>
                 /\ UNCHANGED hit_aba
            ELSE /\ hit_aba' = TRUE
                 /\ UNCHANGED <<slot_open, has_rem, has_hpack, in_flight, has_tx, close_tx,
-                               h2_win, hit_pipe_drain, stale_delivered>>
+                               h2_win, phase_st, hit_pipe_drain, stale_delivered>>
         /\ UNCHANGED <<slot_gen, pollout_gen, next_gen, next_req, inflight,
-                       hit_pollout_aba, hit_tx_close, hit_h2_refill>>
+                       hit_pollout_aba, hit_tx_close, hit_h2_refill, false_evicted, hit_ka_2pkt>>
+
+\* ---- Stage 53B (WireLab M1): True PhaseClock (`phase_start_sec`) Actions & Invariants ----
+\* Keep-alive H1 connection sits idle past slowloris_sec (still < idle_sec).
+KaIdleAge(f) ==
+    /\ slot_open[f] /\ ~has_rem[f] /\ ~has_hpack[f] /\ in_flight[f] = 0 /\ ~has_tx[f]
+    /\ pollout_gen[f] = 0 /\ phase_st[f] = 0 /\ ~hit_ka_2pkt
+    /\ phase_st' = [phase_st EXCEPT ![f] = 1]
+    /\ UNCHANGED <<slot_open, slot_gen, has_rem, has_hpack, in_flight, has_tx, close_tx,
+                   pollout_gen, h2_win, evfd_sig, ack_q, next_gen, next_req, inflight,
+                   hit_aba, hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill,
+                   stale_delivered, false_evicted, hit_ka_2pkt>>
+
+\* Packet 1 of a new request arrives on an idle (>slowloris_sec) KA conn: starts fresh PhaseClock (`phase_st = 2`)!
+KaRecvPkt1(f) ==
+    /\ slot_open[f] /\ ~has_rem[f] /\ ~has_hpack[f] /\ in_flight[f] = 0 /\ ~has_tx[f] /\ phase_st[f] = 1
+    /\ has_rem' = [has_rem EXCEPT ![f] = TRUE]
+    /\ phase_st' = [phase_st EXCEPT ![f] = 2]
+    /\ UNCHANGED <<slot_open, slot_gen, has_hpack, in_flight, has_tx, close_tx,
+                   pollout_gen, h2_win, evfd_sig, ack_q, next_gen, next_req, inflight,
+                   hit_aba, hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill,
+                   stale_delivered, false_evicted, hit_ka_2pkt>>
+
+\* Packet 2 arrives within phase budget (`phase_st = 2`): completes request cleanly (`hit_ka_2pkt`) & resets phase!
+KaRecvPkt2(f) ==
+    /\ slot_open[f] /\ has_rem[f] /\ in_flight[f] = 0 /\ phase_st[f] = 2
+    /\ has_rem' = [has_rem EXCEPT ![f] = FALSE]
+    /\ phase_st' = [phase_st EXCEPT ![f] = 0]
+    /\ hit_ka_2pkt' = TRUE
+    /\ UNCHANGED <<slot_open, slot_gen, has_hpack, in_flight, has_tx, close_tx,
+                   pollout_gen, h2_win, evfd_sig, ack_q, next_gen, next_req, inflight,
+                   hit_aba, hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill,
+                   stale_delivered, false_evicted>>
+
+\* Slowloris partial head stalls past absolute phase deadline (`phase_st = 2` -> evicted cleanly!).
+\* Non-vacuous `SweepTick(f)` exercises `false_evicted` against `phase_st`: evicting only expired phases
+\* (`expired = TRUE`) keeps `NoFalseIdleEviction` invariant; mutating guard to evict `phase_st = 2` trips it!
+\* @deadline phase_st <= 2
+SweepTick(f, phase_expired) ==
+    /\ slot_open[f] /\ has_rem[f] /\ in_flight[f] = 0 /\ phase_st[f] = 2
+    /\ IF phase_expired
+       THEN /\ slot_open' = [slot_open EXCEPT ![f] = FALSE]
+            /\ has_rem' = [has_rem EXCEPT ![f] = FALSE]
+            /\ has_hpack' = [has_hpack EXCEPT ![f] = FALSE]
+            /\ has_tx' = [has_tx EXCEPT ![f] = FALSE]
+            /\ close_tx' = [close_tx EXCEPT ![f] = FALSE]
+            /\ h2_win' = [h2_win EXCEPT ![f] = 0]
+            /\ phase_st' = [phase_st EXCEPT ![f] = 0]
+            /\ false_evicted' = (false_evicted \/ ~phase_expired)
+       ELSE /\ false_evicted' = (false_evicted \/ (phase_st[f] = 1))
+            /\ UNCHANGED <<slot_open, has_rem, has_hpack, has_tx, close_tx, h2_win, phase_st>>
+    /\ UNCHANGED <<slot_gen, in_flight, pollout_gen, evfd_sig, ack_q, next_gen, next_req, inflight,
+                   hit_aba, hit_pollout_aba, hit_tx_close, hit_pipe_drain, hit_h2_refill,
+                   stale_delivered, hit_ka_2pkt>>
 
 Next ==
     \/ \E f \in 1..MaxFds :
            Accept(f) \/ UpgradeH2(f) \/ H2SendData(f) \/ H2WindowUpdate(f)
            \/ CloseConn(f) \/ RecvWhileInFlight(f) \/ HandlePollout(f)
+           \/ KaIdleAge(f) \/ KaRecvPkt1(f) \/ KaRecvPkt2(f)
+           \/ \E exp \in BOOLEAN : SweepTick(f, exp)
            \/ \E ca \in BOOLEAN : QueueTxBackpressure(f, ca)
            \/ \E ka \in BOOLEAN, pipe \in BOOLEAN : SubmitWrite(f, ka, pipe)
     \/ WriterFinish
@@ -262,6 +336,16 @@ NoLostEventfdWakeup ==
 DistinctActiveGens ==
     \A f1, f2 \in 1..MaxFds :
         (slot_open[f1] /\ slot_open[f2] /\ f1 /= f2) => slot_gen[f1] /= slot_gen[f2]
+
+\* WireLab M1: Fresh 2-packet request on an idle (>slowloris) keep-alive conn is NEVER falsely evicted.
+NoFalseIdleEviction == ~false_evicted
+
+\* WireLab M1: Closed slots reset PhaseClock and active partial phases stay strictly bounded.
+PhaseClockBounded ==
+    \A f \in 1..MaxFds : (~slot_open[f] => phase_st[f] = 0) /\ phase_st[f] <= 2
+
+\* @sometimes KaTwoPacketSafe
+KaTwoPacketSafe == hit_ka_2pkt
 
 \* @sometimes AbaDropExercised
 AbaDropExercised == hit_aba

@@ -128,14 +128,20 @@ fn req_reset(r: Req&) {
     if r.hdrs.len > 0 { r.hdrs.clear(); }
 }
 
+const PARSE_ERR_BAD_REQ:        i64 = -1;
+const PARSE_ERR_TOO_LARGE_BODY: i64 = -413;
+const PARSE_ERR_TOO_LARGE_HDR:  i64 = -431;
+const PARSE_ERR_NOT_IMPL:       i64 = -501;
+const PARSE_ERR_BAD_VER:        i64 = -505;
+
 // Parses one HTTP/1.1 request from `raw`.
-// Returns >0 (total bytes consumed including body), 0 if incomplete, -1 if malformed.
+// Returns >0 (total bytes consumed including body), 0 if incomplete, <0 if malformed (PARSE_ERR_*).
 #hot
 fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     req_reset(r);
     let eol0 = find_crlf_fast(raw);
-    if eol0 < 0 { return if raw.len > MAX_HEADER_BYTES { -1 } else { 0 }; }
-    if eol0 > MAX_HEADER_BYTES { return -1; }
+    if eol0 < 0 { return if raw.len > MAX_HEADER_BYTES { PARSE_ERR_TOO_LARGE_HDR } else { 0 }; }
+    if eol0 > MAX_HEADER_BYTES { return PARSE_ERR_TOO_LARGE_HDR; }
     // Fast 4-byte `load_le32` HTTP method dispatch ("GET ", "POST", "PUT ").
     var sp1: i64 = -1;
     var sp2: i64 = -1;
@@ -183,24 +189,25 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     let v8 = load_le64(raw, sp2 + 1);
     if v8 == 0x312e312f50545448 { r.keep_alive = true; }
     else if v8 == 0x302e312f50545448 { r.keep_alive = false; }
-    else { return -1; }
+    else if raw[sp2 + 1..sp2 + 6] == "HTTP/" { return PARSE_ERR_BAD_VER; }
+    else { return PARSE_ERR_BAD_REQ; }
 
     var saw_cl = false;
     var hdr_count: i64 = 0;
     var pos = eol0 + 2;
     loop {
-        if pos > MAX_HEADER_BYTES { return -1; }
+        if pos > MAX_HEADER_BYTES { return PARSE_ERR_TOO_LARGE_HDR; }
         if pos >= raw.len { return 0; }
         let rel = find_crlf_fast(raw[pos..]);
-        if rel < 0 { return if raw.len > MAX_HEADER_BYTES { -1 } else { 0 }; }
+        if rel < 0 { return if raw.len > MAX_HEADER_BYTES { PARSE_ERR_TOO_LARGE_HDR } else { 0 }; }
         if rel == 0 {
             pos += 2;
             break;
         }
         hdr_count += 1;
-        if hdr_count > MAX_HEADERS { return -1; }
+        if hdr_count > MAX_HEADERS { return PARSE_ERR_TOO_LARGE_HDR; }
         let line_end = pos + rel;
-        if line_end > MAX_HEADER_BYTES { return -1; }
+        if line_end > MAX_HEADER_BYTES { return PARSE_ERR_TOO_LARGE_HDR; }
         // Zero-FFI inline colon/CTL/space scan for standard header names (<= 24 bytes); SIMD fallback beyond.
         // Rejecting `' '` (0x20) inside header names enforces RFC 9112 §5.1 (no whitespace before ':').
         var crel: i64 = -1;
@@ -238,10 +245,11 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
             r.kh_off[kh] = voff as! u32;
             r.kh_len[kh] = vlen as! u16;
             if kh == KH_CONTENT_LENGTH {
-                if saw_cl { return -1; }   // reject duplicate CL smuggling (RFC 9112 §6.3)
+                if saw_cl { return PARSE_ERR_BAD_REQ; }   // reject duplicate CL smuggling (RFC 9112 §6.3)
                 saw_cl = true;
                 let cl, ok = parse_dec_i64(hval);
-                if !ok || cl < 0 || cl > 67108864 { return -1; }
+                if !ok || cl < 0 { return PARSE_ERR_BAD_REQ; }
+                if cl > 67108864 { return PARSE_ERR_TOO_LARGE_BODY; }
                 r.content_len = cl;
             } else if kh == KH_CONNECTION {
                 if eq_ignore_ascii_case(hval, "close") { r.keep_alive = false; }
@@ -249,7 +257,7 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
             }
         } else {
             if nlen == 17 && eq_ignore_ascii_case(hname, "transfer-encoding") {
-                return -1; // chunked request decoding is unsupported; reject to prevent RFC 9112 §6.3 smuggling
+                return PARSE_ERR_NOT_IMPL; // chunked request decoding is unsupported; reject to prevent RFC 9112 §6.3 smuggling
             }
             r.hdrs.push(ReqHeader {
                 name_off: noff as! u32,
@@ -413,6 +421,7 @@ pure fn status_reason(code: i64) -> const u8[:] {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        206 => "Partial Content",
         304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -420,14 +429,25 @@ pure fn status_reason(code: i64) -> const u8[:] {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         422 => "Unprocessable Entity",
+        426 => "Upgrade Required",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
         _ => "OK",
     };
 }
 
 fn write_response(out: u8[>..]&, status: i64, content_type: const u8[:], body: const u8[:], keep_alive: bool = true) {
+    if status == 204 || status == 304 {
+        format(out, "HTTP/1.1 ", status, " ", status_reason(status),
+               if keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
+        return;
+    }
     if status == 200 && content_type == "application/json" {
         out.append(HDR_200_JSON_PREFIX);
     } else if status == 200 && content_type == "text/plain" {
@@ -622,6 +642,20 @@ fn h2_write_window_update(out: u8[>..]&, stream_id: u32, inc: u32) {
     p[2] = ((v >> 8) & 255) as! u8;
     p[3] = (v & 255) as! u8;
     h2_write_frame(out, H2_WINDOW_UPDATE, 0, stream_id, p[..]);
+}
+
+fn h2_write_goaway(out: u8[>..]&, last_stream_id: u32, error_code: u32) {
+    var p: u8[8] = [0; 8];
+    let sid = last_stream_id & 2147483647;
+    p[0] = ((sid >> 24) & 255) as! u8;
+    p[1] = ((sid >> 16) & 255) as! u8;
+    p[2] = ((sid >> 8) & 255) as! u8;
+    p[3] = (sid & 255) as! u8;
+    p[4] = ((error_code >> 24) & 255) as! u8;
+    p[5] = ((error_code >> 16) & 255) as! u8;
+    p[6] = ((error_code >> 8) & 255) as! u8;
+    p[7] = (error_code & 255) as! u8;
+    h2_write_frame(out, H2_GOAWAY, 0, 0, p[..]);
 }
 
 // ---- HPACK (RFC 7541) Static + Dynamic Table Codec ----
@@ -1122,16 +1156,19 @@ fn hpack_encode_response(out: u8[>..]&, status: i64, content_type: const u8[:], 
         out.append(HPACK_404_TEXT[..]);
     } else {
         if status == 204 { out.push(0x89); }
+        else if status == 304 { out.push(0x8b); }
         else if status == 404 { out.push(0x8d); }
         else if status == 500 { out.push(0x8e); }
         else {
             hpack_encode_int(out, 8, 4, 0);
             hpack_encode_dec_str(out, status);
         }
-        hpack_encode_int(out, 31, 4, 0);
-        hpack_encode_str(out, content_type);
+        if content_type.len > 0 && status != 204 && status != 304 {
+            hpack_encode_int(out, 31, 4, 0);
+            hpack_encode_str(out, content_type);
+        }
     }
-    if content_len >= 0 {
+    if content_len >= 0 && status != 204 && status != 304 {
         out.append(HPACK_CL_NAME[..]);
         hpack_encode_dec_str(out, content_len);
     }

@@ -114,6 +114,7 @@ fn send_tls_ctrl(h: i64, slot: i64, gen: i64, rec_type: i64, data: const u8[:]) 
     http_io::ior_send_tls_ctrl(h, slot, gen, rec_type, data);
 
 fn adopt_listen(h: i64, listen_fd: i64) -> bool = http_io::ior_adopt_listen(h, listen_fd);
+fn stop_accept(h: i64) -> bool = http_io::ior_stop_accept(h);
 fn local_port(h: i64) -> i64 = http_io::ior_local_port(h);
 fn wake_fd(h: i64) -> i64 = http_io::ior_wake_fd(h);
 fn wake(h: i64) { http_io::ior_wake(h); }

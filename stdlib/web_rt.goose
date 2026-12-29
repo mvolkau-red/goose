@@ -31,8 +31,9 @@ struct ConnSlot {
     h2_d_idx:    i32  = -1,
     in_flight:   i32  = 0,
     push_slot:   i32  = -1, // Active `sse::SharedStream` / WS push subscriber slot (-1 if none)
-    last_rx_sec: u32  = 0,
-    conn_mode:   u8   = 0,  // 0=HTTP, 1=SSE, 2=WS
+    last_rx_sec:     u32  = 0,
+    phase_start_sec: u32  = 0, // Stage 53B (WireLab M1): PhaseClock start for partial request/WS head
+    conn_mode:       u8   = 0, // 0=HTTP, 1=SSE, 2=WS
     is_h2:       bool = false,
     h2_ready:    bool = false,
     seen_data:   bool = false,
@@ -85,8 +86,13 @@ struct H2FlowState {
 // Combined per-HTTP/2-connection state (HPACK dynamic table allocated lazily in `hpack_pool`:
 // `5.4 KiB -> ~264 B` = 21x smaller on idle & static-table H2 connections!).
 struct H2ConnState {
-    hpack_idx: i32         = -1,
-    flow:      H2FlowState = H2FlowState { .. },
+    hpack_idx:       i32         = -1,
+    last_client_sid: u32         = 0, // Stage 53B (WireLab M7): RFC 9113 §5.1.1 monotonic odd stream_id
+    rst_sec:         u32         = 0, // Stage 53B (WireLab M7): CVE-2023-44487 Rapid Reset window sec
+    sse_h2_sid:      u32         = 0, // Stage 53B (Seam #2): Active H2 SSE push stream id
+    sse_h2_win:      i64         = http::H2_INIT_WIN, // Stage 53B (Seam #2): Per-stream H2 SSE send window
+    rst_cnt:         u16         = 0, // Stage 53B (WireLab M7): RST_STREAM count in `rst_sec`
+    flow:            H2FlowState = H2FlowState { .. },
 }
 #assert sizeof<H2ConnState> <= 512, "H2ConnState must keep HPACK table lazy";
 
@@ -311,11 +317,18 @@ fn h2_write_data_flow(fs: H2FlowState&, fb_pool: bitmap_pool<H2FlowBuf>&,
 
 pure fn should_evict_conn(sl: const ConnSlot&, h2_stalled_sec: u32, now_sec: u32,
                           slowloris_sec: u32, idle_sec: u32) -> bool {
-    // Stage 53A (`CP-207b`): Long-lived live SSE/WebSocket push connections are exempt from HTTP idle/slowloris sweep!
-    if sl.conn_mode == CONN_SSE || sl.conn_mode == CONN_WS { return false; }
+    // Stage 53B (WireLab M1): Long-lived SSE stays exempt; WS evicts ONLY stalled partial frames (`rem_idx != -1`).
+    if sl.conn_mode == CONN_SSE { return false; }
+    if sl.conn_mode == CONN_WS {
+        return sl.rem_idx != -1 && sl.phase_start_sec > 0 && now_sec >= sl.phase_start_sec &&
+               (now_sec - sl.phase_start_sec) > slowloris_sec;
+    }
     let age: u32 = if now_sec >= sl.last_rx_sec { now_sec - sl.last_rx_sec } else { 0 };
-    let slow_hdr = sl.in_flight == 0 && (!sl.seen_data || sl.rem_idx >= 0 || sl.h2_d_idx >= 0) && age > slowloris_sec;
-    let idle_ka = sl.in_flight == 0 && sl.h2_d_idx < 0 && age > idle_sec;
+    let p_start: u32 = if sl.phase_start_sec > 0 { sl.phase_start_sec } else { sl.last_rx_sec };
+    let phase_age: u32 = if now_sec >= p_start { now_sec - p_start } else { 0 };
+    let has_partial = !sl.seen_data || sl.rem_idx != -1 || sl.h2_d_idx >= 0;
+    let slow_hdr = sl.in_flight == 0 && has_partial && phase_age > slowloris_sec;
+    let idle_ka = sl.in_flight == 0 && !has_partial && age > idle_sec;
     let h2_stall = sl.is_h2 && h2_stalled_sec > 0 && now_sec >= h2_stalled_sec &&
                    (now_sec - h2_stalled_sec) > slowloris_sec;
     return slow_hdr || idle_ka || h2_stall;
@@ -386,15 +399,19 @@ const DB_SHADOW: i64 = 2;
 
 // ---- Stage 41A: Multi-Core `DB_GFORK` Single-Writer + `SharedPage<u8>` CQRS Read Replica ----
 struct GforkWriteReq {
-    reply_tid: i64     = -2, // -2 = no reply; -1 = main thread; >=0 = worker thread
-    wake_ring: i64     = -1,
-    tag:       i64     = 0,
-    op:        u8      = gfork_core::OP_PUT,
-    table_id:  u8      = 1,
-    k_len:     i32     = 0,
-    v_len:     i32     = 0,
-    key:       u8[128] = [0; 128],
-    val:       u8[512] = [0; 512],
+    reply_tid:   i64     = -2, // -2 = no reply; -1 = main thread; >=0 = worker thread
+    wake_ring:   i64     = -1,
+    tag:         i64     = 0,
+    trace_hi:    u64     = 0,  // Stage 53B (Seam #4): Cross-thread W3C traceparent high 64b
+    trace_lo:    u64     = 0,  // Stage 53B (Seam #4): Cross-thread W3C traceparent low 64b
+    span_id:     u64     = 0,  // Stage 53B (Seam #4): Cross-thread span id
+    deadline_ns: i64     = 0,  // Stage 53B (Seam #4): Pre-commit monotonic ns deadline (0 = none)
+    op:          u8      = gfork_core::OP_PUT,
+    table_id:    u8      = 1,
+    k_len:       i32     = 0,
+    v_len:       i32     = 0,
+    key:         u8[128] = [0; 128],
+    val:         u8[512] = [0; 512],
 }
 
 struct GforkWriteAck {
@@ -408,6 +425,7 @@ root struct GforkReadReplica {
     wal_base_lsn:  u64                     = 0,
     wal_pos:       i64                     = 0,
     wal_crc:       u32                     = 0,
+    hash_seed:     u64                     = 0, // Stage 53B: per-instance HashDoS seed
     pages_drained: i64                     = 0,
     frames_applied: i64                    = 0,
     arena:         u8[>..]                 = [],
@@ -476,6 +494,10 @@ fn wal_page_apply_with<F>(rep: GforkReadReplica&, page: linear SharedPage<u8>) -
     }
 
     // Pass 2 (zero-CRC header parse): apply all pre-validated frames in-place + fire `F`!
+    if rep.hash_seed == 0 {
+        let rs = random_seed();
+        rep.hash_seed = if rs != 0 { rs } else { 0x9E3779B97F4A7C15 };
+    }
     rep.wal_base_lsn = chk_base;
     rep.wal_pos = chk_pos;
     rep.wal_crc = chk_crc;
@@ -492,7 +514,7 @@ fn wal_page_apply_with<F>(rep: GforkReadReplica&, page: linear SharedPage<u8>) -
                (fr.op == gfork_core::OP_PUT || fr.op == gfork_core::OP_DEL) {
                 let _ = gfork_core::arena_index_put(rep.buckets, rep.recs, rep.arena,
                                                     fr.table_id, fr.op == gfork_core::OP_DEL, fr.lsn, 0, 0,
-                                                    chunk[ko..ke], chunk[ke..ve], true);
+                                                    chunk[ko..ke], chunk[ke..ve], true, rep.hash_seed);
             }
             F(fr.op, fr.table_id, fr.lsn, chunk[ko..ke], chunk[ke..ve]);
             rep.applied_lsn = fr.lsn;
@@ -556,6 +578,12 @@ fn gfork_writer_step_with<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&
         }
         if !got { break; }
         if req.op == GFORK_OP_CTRL { continue; }
+        // Stage 53B (Seam #4): Pre-commit deadline fast-drop (never waste WAL fsync on expired writes!).
+        if req.deadline_ns > 0 && clock_ns() > req.deadline_ns {
+            if req.reply_tid >= -1 { let _ = mput(req.reply_tid, GforkWriteAck { tag: req.tag, lsn: 0, ok: false }); }
+            if req.wake_ring > 0 { io_ring::wake(req.wake_ring); }
+            continue;
+        }
         let valid_op = req.op == gfork_core::OP_PUT || req.op == gfork_core::OP_DEL;
         let valid_tid = req.table_id >= 1 && req.table_id < gfork_core::STREAM_TABLE_ID;
         if !valid_op || !valid_tid {
@@ -749,7 +777,7 @@ fn gfork_replica_get_ryw(rep: GforkReadReplica&, table_id: u8, key: const u8[:],
                          min_lsn: u64, out: u8[>..]&) -> bool, bool {
     out.clear();
     if rep.applied_lsn < min_lsn { return false, false; }
-    let idx = gfork_core::arena_index_find(rep.buckets, rep.recs[..], rep.arena[..], table_id, key, false);
+    let idx = gfork_core::arena_index_find(rep.buckets, rep.recs[..], rep.arena[..], table_id, key, false, rep.hash_seed);
     if idx < 0 { return false, true; }
     let rec = rep.recs[idx];
     if rec.deleted { return false, true; }
@@ -834,6 +862,21 @@ fn ws_try_upgrade(req_buf: const u8[:], req: const http::Req&, wbuf: u8[>..]&) -
     if !contains_token_ci(req_buf[up_off..up_off + up_len], "websocket") { return false; }
     if !contains_token_ci(req_buf[cn_off..cn_off + cn_len], "upgrade") { return false; }
     if !valid_ws_key_b64(req_buf[k_off..k_off + k_len]) { return false; }
+    // Stage 53B (WireLab M9): RFC 6455 §4.2.1 requires `Sec-WebSocket-Version: 13`.
+    var has_ver13 = false;
+    for h in req.hdrs {
+        let no = h.name_off as i64; let nl = h.name_len as i64;
+        let vo = h.val_off as i64; let vl = h.val_len as i64;
+        if nl == 21 && no >= 0 && no + nl <= req_buf.len &&
+           eq_ignore_ascii_case(req_buf[no..no + nl], "sec-websocket-version") {
+            if vl == 2 && vo >= 0 && vo + 2 <= req_buf.len && req_buf[vo..vo + 2] == "13" {
+                has_ver13 = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    if !has_ver13 { return false; }
     ws_append_accept_101(req_buf[k_off..k_off + k_len], wbuf);
     return true;
 }
@@ -972,6 +1015,7 @@ root struct Ctx {
     b_off:        i64                           = 0, b_len: i64 = 0,
     auth_off:     i64                           = 0, auth_len: i64 = 0,
     is_h2:        bool                          = false,
+    is_head:      bool                          = false, // Stage 53B (WireLab M4): HEAD omits body bytes
     h2_from_buf:  bool                          = false,
     h2_flow_on:   bool                          = false,
     h2_has_body:  bool                          = false,
@@ -1149,7 +1193,7 @@ fn send_503_retry_after(ctx: Ctx&, w: u8[>..]&, retry_after_sec: i64 = 1, msg: c
 }
 
 fn h2_write_resp_headers(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, ctype: const u8[:],
-                         body_len: i64, enc: u8 = 0, gfork_lsn: u64 = 0) {
+                         body_len: i64, enc: u8 = 0, gfork_lsn: u64 = 0, end_stream: bool = false) {
     hblk.clear();
     http::hpack_encode_response(hblk, status, ctype, body_len);
     let ename = http::encoding_name(enc);
@@ -1164,21 +1208,28 @@ fn h2_write_resp_headers(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, cty
         http::hpack_encode_str(hblk, "x-gfork-lsn");
         http::hpack_encode_str(hblk, str(gfork_lsn)[..]);
     }
-    http::h2_write_frame(w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS, sid, hblk);
+    let fl: u8 = if end_stream { http::H2_FLAG_END_HEADERS | http::H2_FLAG_END_STREAM } else { http::H2_FLAG_END_HEADERS };
+    http::h2_write_frame(w, http::H2_HEADERS, fl, sid, hblk);
 }
 
 // Writes one HTTP/2 response (HEADERS + 16 KiB DATA frames, optional `content-encoding`, `vary`, & `x-gfork-lsn`).
-fn h2_reply(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, ctype: const u8[:], body: const u8[:], enc: u8 = 0, gfork_lsn: u64 = 0) {
-    h2_write_resp_headers(w, hblk, sid, status, ctype, body.len, enc, gfork_lsn);
-    h2_write_data_frames(w, sid, body);
+fn h2_reply(w: u8[>..]&, hblk: u8[>..]&, sid: u32, status: i64, ctype: const u8[:], body: const u8[:], enc: u8 = 0, gfork_lsn: u64 = 0, is_head: bool = false) {
+    let bodyless = status == 204 || status == 304;
+    let no_data = bodyless || is_head;
+    let cl: i64 = if bodyless { -1 } else { body.len };
+    h2_write_resp_headers(w, hblk, sid, status, ctype, cl, enc, gfork_lsn, no_data);
+    if !no_data { h2_write_data_frames(w, sid, body); }
 }
 
 fn h2_reply_ctx(ctx: Ctx&, w: u8[>..]&, status: i64, ctype: const u8[:], body: const u8[:], enc: u8 = 0) {
-    if !ctx.h2_flow_on {
-        h2_reply(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, body, enc, ctx.gfork_lsn);
+    let bodyless = status == 204 || status == 304;
+    let no_data = bodyless || ctx.is_head;
+    if !ctx.h2_flow_on || no_data {
+        h2_reply(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, body, enc, ctx.gfork_lsn, ctx.is_head);
+        ctx.h2_has_body = false;
         return;
     }
-    h2_write_resp_headers(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, body.len, enc, ctx.gfork_lsn);
+    h2_write_resp_headers(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, body.len, enc, ctx.gfork_lsn, false);
     // Zero-copy direct DATA fast path when `n_pending == 0` and body fits in 1 frame + peer send windows!
     if likely(body.len <= ctx.h2_fast_win && body.len <= http::H2_MAX_FRAME_SIZE) {
         http::h2_write_frame(w, http::H2_DATA, http::H2_FLAG_END_STREAM, ctx.h2_sid, body);
@@ -1218,8 +1269,13 @@ fn send_staged_h2_body(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
             h2_reply_ctx(ctx, w, status, ctype, ctx.gz_buf[..], enc);
             return;
         }
-        h2_write_resp_headers(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, ctx.h2_body.len, 0, ctx.gfork_lsn);
-        if ctx.h2_flow_on {
+        let bodyless = status == 204 || status == 304;
+        let no_data = bodyless || ctx.is_head;
+        let cl: i64 = if bodyless { -1 } else { ctx.h2_body.len };
+        h2_write_resp_headers(w, ctx.h2_hblk, ctx.h2_sid, status, ctype, cl, 0, ctx.gfork_lsn, no_data);
+        if no_data {
+            ctx.h2_has_body = false;
+        } else if ctx.h2_flow_on {
             ctx.h2_has_body = true;
         } else {
             h2_write_data_frames(w, ctx.h2_sid, ctx.h2_body[..]);
@@ -1227,17 +1283,20 @@ fn send_staged_h2_body(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
         return;
     }
     let payload = if enc != http::ENC_NONE { ctx.gz_buf[..] } else { ctx.h2_body[..] };
-    if enc != http::ENC_NONE || ctx.gfork_lsn > 0 {
+    let bodyless = status == 204 || status == 304;
+    if bodyless || ctx.is_head || enc != http::ENC_NONE || ctx.gfork_lsn > 0 {
         http::abort_response(port);
-        format(w, "HTTP/1.1 ", status, " ", http::status_reason(status),
-               "\r\nContent-Type: ", ctype);
-        if enc != http::ENC_NONE {
-            format(w, "\r\nContent-Encoding: ", http::encoding_name(enc), "\r\nVary: Accept-Encoding");
+        format(w, "HTTP/1.1 ", status, " ", http::status_reason(status));
+        if !bodyless {
+            format(w, "\r\nContent-Type: ", ctype);
+            if enc != http::ENC_NONE {
+                format(w, "\r\nContent-Encoding: ", http::encoding_name(enc), "\r\nVary: Accept-Encoding");
+            }
+            format(w, "\r\nContent-Length: ", payload.len);
         }
-        format(w, "\r\nContent-Length: ", payload.len);
         if ctx.gfork_lsn > 0 { format(w, "\r\nX-Gfork-LSN: ", ctx.gfork_lsn); }
         w.append(if ctx.keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
-        if payload.len > 0 { w.append(payload); }
+        if !bodyless && !ctx.is_head && payload.len > 0 { w.append(payload); }
         return;
     }
     http::send_response(port, w, status, ctype, ctx.h2_body[..], ctx.keep_alive);
@@ -1287,7 +1346,15 @@ fn send_raw_or_h2(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
         h2_reply_ctx(ctx, w, status, ctype, body);
         return;
     }
-    http::send_response_raw(port, w, if ctx.keep_alive { raw_ka } else { raw_cl });
+    let raw = if ctx.keep_alive { raw_ka } else { raw_cl };
+    if unlikely(ctx.is_head) {
+        let hend = find_bytes(raw, "\r\n\r\n");
+        if hend >= 0 {
+            http::send_response_raw(port, w, raw[0..hend + 4]);
+            return;
+        }
+    }
+    http::send_response_raw(port, w, raw);
 }
 
 fn send_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
@@ -1315,17 +1382,20 @@ fn send_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
         h2_reply_ctx(ctx, w, status, ctype, payload, enc);
         return;
     }
-    if enc != http::ENC_NONE || ctx.gfork_lsn > 0 {
+    let bodyless = status == 204 || status == 304;
+    if bodyless || ctx.is_head || enc != http::ENC_NONE || ctx.gfork_lsn > 0 {
         http::abort_response(port);
-        format(w, "HTTP/1.1 ", status, " ", http::status_reason(status),
-               "\r\nContent-Type: ", ctype);
-        if enc != http::ENC_NONE {
-            format(w, "\r\nContent-Encoding: ", http::encoding_name(enc), "\r\nVary: Accept-Encoding");
+        format(w, "HTTP/1.1 ", status, " ", http::status_reason(status));
+        if !bodyless {
+            format(w, "\r\nContent-Type: ", ctype);
+            if enc != http::ENC_NONE {
+                format(w, "\r\nContent-Encoding: ", http::encoding_name(enc), "\r\nVary: Accept-Encoding");
+            }
+            format(w, "\r\nContent-Length: ", payload.len);
         }
-        format(w, "\r\nContent-Length: ", payload.len);
         if ctx.gfork_lsn > 0 { format(w, "\r\nX-Gfork-LSN: ", ctx.gfork_lsn); }
         w.append(if ctx.keep_alive { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" });
-        if payload.len > 0 { w.append(payload); }
+        if !bodyless && !ctx.is_head && payload.len > 0 { w.append(payload); }
         return;
     }
     http::send_response(port, w, status, ctype, body, ctx.keep_alive);
@@ -1616,7 +1686,7 @@ fn dispatch_builtin_fallback(ctx: Ctx&, port: linear http::ResponsePort, path: c
 // (or compresses when `ctx.accept_enc != ENC_NONE` / stamps `X-Gfork-LSN`); on HTTP/2 captures into `ctx.h2_body`.
 fn send_streamed<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                     status: i64, ctype: const u8[:]) {
-    if ctx.is_h2 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
+    if ctx.is_h2 || ctx.is_head || status == 204 || status == 304 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
         ctx.h2_body.clear();
         F(ctx.h2_body);
         send_staged_h2_body(ctx, port, w, status, ctype);
@@ -1752,6 +1822,7 @@ fn ws_upgrade_ctx(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
         return false;
     }
     let key = req_header(ctx, "sec-websocket-key");
+    let ver = req_header(ctx, "sec-websocket-version");
     let up = req_header(ctx, "upgrade");
     let cn = req_header(ctx, "connection");
     let orig = req_header(ctx, "origin");
@@ -1760,7 +1831,7 @@ fn ws_upgrade_ctx(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
         send_bytes(ctx, port, w, 403, "text/plain", "forbidden websocket origin");
         return false;
     }
-    if ctx_method(ctx) != "GET" || key.len != 24 || !contains_token_ci(up, "websocket") ||
+    if ctx_method(ctx) != "GET" || key.len != 24 || ver != "13" || !contains_token_ci(up, "websocket") ||
        !contains_token_ci(cn, "upgrade") || !valid_ws_key_b64(key) {
         send_bytes(ctx, port, w, 400, "text/plain", "invalid websocket upgrade");
         return false;
@@ -1772,72 +1843,152 @@ fn ws_upgrade_ctx(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     return true;
 }
 
-// Stage 53A (`CP-207b`): RFC 9110 `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix` fail-closed parser!
-// Returns `(start, end_inclusive, ok)`.
+// Strict RFC 9110 unsigned ASCII digit parser (rejects `+`, `-`, spaces, and empty strings).
+pure fn parse_ascii_uint(s: const u8[:]) -> u64, bool {
+    if s.len == 0 || s.len > 20 { return 0, false; }
+    for b in s { if b < '0' || b > '9' { return 0, false; } }
+    return parse_uint(s);
+}
+
+// Stage 53B (WireLab M6): RFC 9110 `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix` strict unsigned parser!
+// Rejects signed `+`/`-` prefixes via `parse_ascii_uint`; case-insensitive `bytes=`. Returns `(start, end_inclusive, ok)`.
 pure fn parse_http_range(hdr: const u8[:], total_len: i64) -> i64, i64, bool {
-    if total_len <= 0 || hdr.len < 7 || hdr[0..6] != "bytes=" { return 0, -1, false; }
+    if total_len <= 0 || hdr.len < 7 || !eq_ignore_ascii_case(hdr[0..6], "bytes=") { return 0, -1, false; }
     let spec = hdr[6..];
-    if find_byte(spec, ',') >= 0 { return 0, -1, false; } // single-range strict fail-closed
+    if find_byte(spec, ',') >= 0 { return 0, -1, false; } // single-range strict
     let dash = find_byte(spec, '-');
     if dash < 0 { return 0, -1, false; }
     let lo_s = spec[0..dash];
     let hi_s = spec[dash + 1..];
     if lo_s.len == 0 {
         if hi_s.len == 0 { return 0, -1, false; }
-        let suf, ok_s = parse_int(hi_s);
-        if !ok_s || suf <= 0 { return 0, -1, false; }
+        let sufu, ok_s = parse_ascii_uint(hi_s);
+        if !ok_s || sufu == 0 { return 0, -1, false; }
+        let suf: i64 = if sufu > (total_len as! u64) { total_len } else { sufu as! i64 };
         let st = if suf >= total_len { 0 } else { total_len - suf };
         return st, total_len - 1, true;
     }
-    let st, ok_lo = parse_int(lo_s);
-    if !ok_lo || st < 0 || st >= total_len { return 0, -1, false; }
+    let stu, ok_lo = parse_ascii_uint(lo_s);
+    if !ok_lo || stu >= (total_len as! u64) { return 0, -1, false; }
+    let st = stu as! i64;
     if hi_s.len == 0 { return st, total_len - 1, true; }
-    let en, ok_hi = parse_int(hi_s);
-    if !ok_hi || en < st { return 0, -1, false; }
-    return st, min(en, total_len - 1), true;
+    let enu, ok_hi = parse_ascii_uint(hi_s);
+    if !ok_hi || enu < stu { return 0, -1, false; }
+    let en: i64 = if enu >= (total_len as! u64) { total_len - 1 } else { enu as! i64 };
+    return st, en, true;
 }
 
-// Stage 53A (`CP-207b` + `53A-SEC-P0` WEB-04): HTTP/1.1 `ETag` `304` + `206`/`416` responder (CRLF-safe!).
+// RFC 9110 §14.2: Ignore `Range` (return 200 OK instead of 416) on non-GET/HEAD, unknown unit, or multi-range.
+pure fn range_should_ignore(meth: const u8[:], hdr: const u8[:]) -> bool {
+    if meth != "GET" && meth != "HEAD" { return true; }
+    if hdr.len < 6 || !eq_ignore_ascii_case(hdr[0..6], "bytes=") { return true; }
+    return find_byte(hdr[6..], ',') >= 0;
+}
+
+// Stage 53A/53B (`CP-207b` + WireLab M4/M6): H1+H2 `ETag` `304` (no Content-Length) + `206`/`416` + `HEAD` responder!
 fn send_range_or_etag(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                       ctype: const u8[:], etag: const u8[:], data: const u8[:]) {
     let safe_ctype: const u8[:] = if find_byte(ctype, '\r') < 0 && find_byte(ctype, '\n') < 0 { ctype } else { "application/octet-stream" };
     let safe_etag: const u8[:] = if find_byte(etag, '\r') < 0 && find_byte(etag, '\n') < 0 { etag } else { "" };
-    if ctx.is_h2 {
-        send_bytes(ctx, port, w, 200, safe_ctype, data);
-        return;
-    }
     let inm = req_header(ctx, "if-none-match");
     if safe_etag.len > 0 && inm.len > 0 && inm == safe_etag {
+        if ctx.is_h2 {
+            http::abort_response(port);
+            ctx.h2_hblk.clear();
+            http::hpack_encode_response(ctx.h2_hblk, 304, "", -1);
+            http::hpack_encode_int(ctx.h2_hblk, 34, 4, 0); // static idx 34 = etag
+            http::hpack_encode_str(ctx.h2_hblk, safe_etag);
+            http::h2_write_frame(w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS | http::H2_FLAG_END_STREAM, ctx.h2_sid, ctx.h2_hblk);
+            ctx.h2_has_body = false;
+            return;
+        }
         http::abort_response(port);
-        format(w, "HTTP/1.1 304 Not Modified\r\nETag: ", safe_etag, "\r\nContent-Length: 0\r\nConnection: ",
+        format(w, "HTTP/1.1 304 Not Modified\r\nETag: ", safe_etag, "\r\nConnection: ",
                if ctx.keep_alive { "keep-alive" } else { "close" }, "\r\n\r\n");
         return;
     }
     let rng = req_header(ctx, "range");
-    if rng.len > 0 {
+    if rng.len > 0 && !range_should_ignore(ctx_method(ctx), rng) {
         let st, en, ok_r = parse_http_range(rng, data.len);
         http::abort_response(port);
         if !ok_r {
+            if ctx.is_h2 {
+                ctx.h2_hblk.clear();
+                http::hpack_encode_response(ctx.h2_hblk, 416, "", 0);
+                http::hpack_encode_int(ctx.h2_hblk, 30, 4, 0); // static idx 30 = content-range
+                ctx.scratch.clear();
+                format(ctx.scratch, "bytes */", data.len);
+                http::hpack_encode_str(ctx.h2_hblk, ctx.scratch[..]);
+                http::h2_write_frame(w, http::H2_HEADERS, http::H2_FLAG_END_HEADERS | http::H2_FLAG_END_STREAM, ctx.h2_sid, ctx.h2_hblk);
+                ctx.h2_has_body = false;
+                return;
+            }
             format(w, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */", data.len,
                    "\r\nContent-Length: 0\r\nConnection: ",
                    if ctx.keep_alive { "keep-alive" } else { "close" }, "\r\n\r\n");
             return;
         }
         let slice = data[st..en + 1];
+        if ctx.is_h2 {
+            ctx.h2_hblk.clear();
+            http::hpack_encode_response(ctx.h2_hblk, 206, safe_ctype, slice.len);
+            http::hpack_encode_int(ctx.h2_hblk, 18, 4, 0); // static idx 18 = accept-ranges
+            http::hpack_encode_str(ctx.h2_hblk, "bytes");
+            http::hpack_encode_int(ctx.h2_hblk, 30, 4, 0); // static idx 30 = content-range
+            ctx.scratch.clear();
+            format(ctx.scratch, "bytes ", st, "-", en, "/", data.len);
+            http::hpack_encode_str(ctx.h2_hblk, ctx.scratch[..]);
+            if safe_etag.len > 0 {
+                http::hpack_encode_int(ctx.h2_hblk, 34, 4, 0);
+                http::hpack_encode_str(ctx.h2_hblk, safe_etag);
+            }
+            let fl: u8 = if ctx.is_head { http::H2_FLAG_END_HEADERS | http::H2_FLAG_END_STREAM } else { http::H2_FLAG_END_HEADERS };
+            http::h2_write_frame(w, http::H2_HEADERS, fl, ctx.h2_sid, ctx.h2_hblk);
+            if ctx.is_head {
+                ctx.h2_has_body = false;
+            } else if ctx.h2_flow_on {
+                ctx.h2_body.clear();
+                ctx.h2_body.append(slice);
+                ctx.h2_has_body = true;
+            } else {
+                h2_write_data_frames(w, ctx.h2_sid, slice);
+            }
+            return;
+        }
         format(w, "HTTP/1.1 206 Partial Content\r\nContent-Type: ", safe_ctype,
                "\r\nAccept-Ranges: bytes\r\nContent-Range: bytes ", st, "-", en, "/", data.len);
         if safe_etag.len > 0 { format(w, "\r\nETag: ", safe_etag); }
         format(w, "\r\nContent-Length: ", slice.len, "\r\nConnection: ",
                if ctx.keep_alive { "keep-alive" } else { "close" }, "\r\n\r\n");
-        w.append(slice);
+        if !ctx.is_head { w.append(slice); }
         return;
     }
     if safe_etag.len > 0 {
         http::abort_response(port);
+        if ctx.is_h2 {
+            ctx.h2_hblk.clear();
+            http::hpack_encode_response(ctx.h2_hblk, 200, safe_ctype, data.len);
+            http::hpack_encode_int(ctx.h2_hblk, 18, 4, 0); // static idx 18 = accept-ranges
+            http::hpack_encode_str(ctx.h2_hblk, "bytes");
+            http::hpack_encode_int(ctx.h2_hblk, 34, 4, 0); // static idx 34 = etag
+            http::hpack_encode_str(ctx.h2_hblk, safe_etag);
+            let fl: u8 = if ctx.is_head || data.len == 0 { http::H2_FLAG_END_HEADERS | http::H2_FLAG_END_STREAM } else { http::H2_FLAG_END_HEADERS };
+            http::h2_write_frame(w, http::H2_HEADERS, fl, ctx.h2_sid, ctx.h2_hblk);
+            if ctx.is_head || data.len == 0 {
+                ctx.h2_has_body = false;
+            } else if ctx.h2_flow_on {
+                ctx.h2_body.clear();
+                ctx.h2_body.append(data);
+                ctx.h2_has_body = true;
+            } else {
+                h2_write_data_frames(w, ctx.h2_sid, data);
+            }
+            return;
+        }
         format(w, "HTTP/1.1 200 OK\r\nContent-Type: ", safe_ctype, "\r\nAccept-Ranges: bytes\r\nETag: ", safe_etag,
                "\r\nContent-Length: ", data.len, "\r\nConnection: ",
                if ctx.keep_alive { "keep-alive" } else { "close" }, "\r\n\r\n");
-        w.append(data);
+        if !ctx.is_head { w.append(data); }
         return;
     }
     send_bytes(ctx, port, w, 200, safe_ctype, data);
@@ -2150,7 +2301,7 @@ fn send_streamed_query<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]
                           status: i64, ctype: const u8[:], sql: const u8[:]) {
     let st = sqlite::prepare(ctx.rdb_handle, sql);
     defer if st != 0 { sqlite::stmt_reset(st); }
-    if ctx.is_h2 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
+    if ctx.is_h2 || ctx.is_head || status == 204 || status == 304 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
         ctx.h2_body.clear();
         {
             var q = Query { st: st, buf: ctx.scratch };
@@ -2165,6 +2316,21 @@ fn send_streamed_query<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]
         F(w, q);
     }
     http::end_response(bp, w);
+}
+
+// Stage 53B (Seam #2): Handler-facing causal RYW read over worker-local `GforkReadReplica` with automatic park-resume!
+// Returns `(found, immediate_fresh)`: when `!immediate_fresh && ctx.paused`, response is parked for `EV_WAKE`.
+fn gfork_read_ryw(ctx: Ctx&, rep: GforkReadReplica&, table_id: u8, key: const u8[:],
+                  min_lsn: u64, out: u8[>..]&) -> bool, bool {
+    let found, fresh, parked = gfork_try_read_or_park(
+        rep, ctx.parked_ryw, ctx.conn_sidx, ctx.conn_gen,
+        ctx.keep_alive, ctx.is_h2, ctx.h2_sid, table_id, key, min_lsn, out);
+    if fresh {
+        ctx.gfork_lsn = rep.applied_lsn;
+        return found, true;
+    }
+    if parked { ctx.paused = true; }
+    return false, false;
 }
 
 // Linear-consuming terminal response methods on `linear Ctx&` (`linear WebRes`).
@@ -2706,6 +2872,19 @@ fn tls_step_rx_cold(ring: i64, sidx: i64, g: i64, in_bytes: const u8[:],
     return 1;
 }
 
+#cold
+fn append_h1_err_cold(w: u8[>..]&, err_code: i64) {
+    let status: i64 = match err_code {
+        http::PARSE_ERR_TOO_LARGE_BODY => 413,
+        http::PARSE_ERR_TOO_LARGE_HDR  => 431,
+        http::PARSE_ERR_NOT_IMPL       => 501,
+        http::PARSE_ERR_BAD_VER        => 505,
+        _                              => 400,
+    };
+    format(w, "HTTP/1.1 ", status, " ", http::status_reason(status),
+           "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+}
+
 // Returns `1` (keep open), `0` (caller must `close_conn`), or `-1` (already submitted `send_close`, caller must `release_aux` only!).
 #cold
 fn handle_ws_proactor_cold<F>(ring: i64, sidx: i64, g: i64, ctx: Ctx&,
@@ -2722,6 +2901,7 @@ fn handle_ws_proactor_cold<F>(ring: i64, sidx: i64, g: i64, ctx: Ctx&,
         if used == -2 { should_close = true; pos = ctx.rbuf.len; break; }
         pos += used;
         slots[sidx].last_rx_sec = now_sec;
+        slots[sidx].phase_start_sec = 0;
         if op == ws::OP_TEXT || op == ws::OP_BINARY {
             ctx.ws_opcode = op;
             ctx.is_h2 = false;
@@ -2739,23 +2919,33 @@ fn handle_ws_proactor_cold<F>(ring: i64, sidx: i64, g: i64, ctx: Ctx&,
             if ctx.close_after { should_close = true; break; }
         }
     }
+    if pos > 0 { slots[sidx].phase_start_sec = 0; }
     if !should_close && pos < ctx.rbuf.len {
         let tail = ctx.rbuf[pos..];
         if tail.len > 16384 {
             should_close = true;
         } else {
             if slots[sidx].rem_idx < 0 {
-                slots[sidx].rem_idx = bp_alloc(rem_pool, RemBuf { .. }) as! i32;
+                if bp_live(rem_pool) >= MAX_REM_POOL {
+                    should_close = true;
+                } else {
+                    slots[sidx].rem_idx = bp_alloc(rem_pool, RemBuf { .. }) as! i32;
+                    if slots[sidx].phase_start_sec == 0 { slots[sidx].phase_start_sec = now_sec; }
+                }
             }
-            let ri = slots[sidx].rem_idx as i64;
-            let cur = rem_pool.items[ri].len;
-            if cur + tail.len > 16384 {
-                should_close = true;
-            } else {
-                copy_from(rem_pool.items[ri].buf[cur..cur + tail.len], tail);
-                rem_pool.items[ri].len = cur + tail.len;
+            if !should_close {
+                let ri = slots[sidx].rem_idx as i64;
+                let cur = rem_pool.items[ri].len;
+                if cur + tail.len > 16384 {
+                    should_close = true;
+                } else {
+                    copy_from(rem_pool.items[ri].buf[cur..cur + tail.len], tail);
+                    rem_pool.items[ri].len = cur + tail.len;
+                }
             }
         }
+    } else if !should_close && pos >= ctx.rbuf.len {
+        slots[sidx].phase_start_sec = 0;
     }
     if should_close {
         if ctx.wbuf.len > 0 {
@@ -2819,12 +3009,37 @@ fn drain_gfork_wake_cold(ring: i64, ctx: Ctx&, gfork_rep: GforkReadReplica&, slo
                     ctx.wbuf.append(raw_ev[..]);
                     http::end_chunk(cp, ctx.wbuf);
                     for si in 0..slots.len {
-                        // Only send H1 chunked frames to HTTP/1.1 `CONN_SSE` sockets (never corrupt H2!)
-                        // AND enforce per-frame `(f_ten, f_top)` tenant/topic isolation (`53A-SEC-P0` POL-03)!
-                        if slots[si].fd < 0 || slots[si].conn_mode != CONN_SSE || slots[si].is_h2 { continue; }
+                        // Fan out to BOTH HTTP/1.1 chunked AND HTTP/2 `CONN_SSE` sockets (Seam #2),
+                        // enforcing per-frame `(f_ten, f_top)` tenant/topic isolation (`53A-SEC-P0` POL-03)!
+                        if slots[si].fd < 0 || slots[si].conn_mode != CONN_SSE { continue; }
                         let slot_sc = if si < ctx.push_scopes.len { ctx.push_scopes[si] } else { PushSlotScope {} };
                         if !push_fanout_allowed(slot_sc, f_ten, f_top) { continue; }
                         if f_ten == 0 && f_top == 0 && (slot_sc.tenant_id != 0 || slot_sc.topic_hash != 0) { continue; }
+                        if slots[si].is_h2 {
+                            let hi = slots[si].h2_idx as i64;
+                            if hi < 0 || h2_pool.items[hi].sse_h2_sid == 0 { continue; }
+                            let sse_sid = h2_pool.items[hi].sse_h2_sid;
+                            if h2_pool.items[hi].flow.n_pending > 0 ||
+                               min(h2_pool.items[hi].flow.conn_send_win, h2_pool.items[hi].sse_h2_win) < raw_ev.len {
+                                continue;
+                            }
+                            if si < slot_credits.len && ilp::credit_acquire(slot_credits[si], 1) {
+                                ctx.scratch.clear();
+                                var off_h: i64 = 0;
+                                while off_h < raw_ev.len {
+                                    let tk = min(http::H2_MAX_FRAME_SIZE, raw_ev.len - off_h);
+                                    http::h2_write_frame(ctx.scratch, http::H2_DATA, 0, sse_sid, raw_ev[off_h..off_h + tk]);
+                                    off_h += tk;
+                                }
+                                h2_pool.items[hi].flow.conn_send_win -= raw_ev.len;
+                                h2_pool.items[hi].sse_h2_win -= raw_ev.len;
+                                if !wire_submit_send(ring, si, slots[si].gen, slots[si].tls_ssl, ctx.scratch[..], 0, tls_tx) {
+                                    let _ = ilp::credit_release(slot_credits[si], 1);
+                                    out_close.push(si);
+                                }
+                            }
+                            continue;
+                        }
                         if si < slot_credits.len && ilp::credit_acquire(slot_credits[si], 1) {
                             if !wire_submit_send(ring, si, slots[si].gen, slots[si].tls_ssl, ctx.wbuf[..], 0, tls_tx) {
                                 let _ = ilp::credit_release(slot_credits[si], 1);
@@ -3046,6 +3261,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     let slowloris_sec = (if slowloris_override_sec > 0 { slowloris_override_sec }
                          else { env_i64_or("GOOSE_SLOWLORIS_SEC", SLOWLORIS_TIMEOUT_SEC as i64, 1, 3600) }) as! u32;
     let idle_sec = env_i64_or("GOOSE_IDLE_SEC", IDLE_TIMEOUT_SEC as i64, 1, 86400) as! u32;
+    let max_body_bytes = env_i64_or("GOOSE_MAX_BODY_BYTES", 1048576, 4096, 67108864);
     // Stage 38B 95/5 zero-config default: backpressure ON by default (`1024`; set `GOOSE_MAX_CONCURRENCY=0` to opt out).
     let max_conc = env_i64_or("GOOSE_MAX_CONCURRENCY", 1024, 0, 100000);
     let shed_on = max_conc > 0;
@@ -3082,6 +3298,11 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     var tls_raw: u8[>..] = [];
     var tls_tx: u8[>..] = [];
     var gfork_rep = GforkReadReplica {};
+    // Stage 53B (WireLab M3): Cold growable `big_rem` staging for >16 KiB bodies up to `max_body_bytes` (0 B idle RSS!).
+    var big_rem_sidx: i64[>..] = [];
+    var big_rem_off:  i64[>..] = [];
+    var big_rem_len:  i64[>..] = [];
+    var big_rem_data: u8[>..]  = [];
     if db_engine == DB_GFORK && writer_tid >= 0 {
         let _ = mput(writer_tid, GforkWriterSub { worker_tid: reply_tid, wake_ring: ring });
         let _ = mput(writer_tid, GforkWriteReq { op: GFORK_OP_CTRL, .. });
@@ -3123,6 +3344,47 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         }
     }
 
+    fn big_rem_compact() {
+        var live_b: i64 = 0;
+        for bl in big_rem_len { live_b += bl; }
+        if live_b == 0 {
+            if big_rem_data.len > 0 { big_rem_data = []; }
+            return;
+        }
+        var fresh: u8[>..] = [];
+        for i in 0..big_rem_sidx.len {
+            let bo = big_rem_off[i];
+            let bl = big_rem_len[i];
+            big_rem_off[i] = fresh.len;
+            if bl > 0 { fresh.append(big_rem_data[bo..bo + bl]); }
+        }
+        big_rem_data = copy(fresh);
+    }
+
+    fn big_rem_drop(sidx: i64) {
+        var wi: i64 = 0;
+        for i in 0..big_rem_sidx.len {
+            if big_rem_sidx[i] != sidx {
+                if wi != i {
+                    big_rem_sidx[wi] = big_rem_sidx[i];
+                    big_rem_off[wi] = big_rem_off[i];
+                    big_rem_len[wi] = big_rem_len[i];
+                }
+                wi += 1;
+            }
+        }
+        big_rem_sidx.resize(wi, 0);
+        big_rem_off.resize(wi, 0);
+        big_rem_len.resize(wi, 0);
+        if big_rem_sidx.len == 0 && big_rem_data.len > 0 {
+            big_rem_data = [];
+        } else {
+            var live_b: i64 = 0;
+            for bl in big_rem_len { live_b += bl; }
+            if big_rem_data.len > 65536 && big_rem_data.len > live_b * 2 { big_rem_compact(); }
+        }
+    }
+
     fn release_aux(sidx: i64) {
         if sidx < 0 || sidx >= slots.len { return; }
         let ssl = slots[sidx].tls_ssl;
@@ -3142,6 +3404,9 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         if ri >= 0 {
             rem_pool.items[ri].len = 0;
             bp_free(rem_pool, ri);
+            slots[sidx].rem_idx = -1;
+        } else if ri == -2 {
+            big_rem_drop(sidx);
             slots[sidx].rem_idx = -1;
         }
         let hi = slots[sidx].h2_idx as i64;
@@ -3166,6 +3431,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         slots[sidx].conn_mode = CONN_HTTP;
         slots[sidx].fd = -1;
         slots[sidx].in_flight = 0;
+        slots[sidx].phase_start_sec = 0;
         slots[sidx].is_h2 = false;
         slots[sidx].h2_ready = false;
         slots[sidx].seen_data = false;
@@ -3199,18 +3465,98 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         io_ring::submit_close(ring, sidx, g);
     }
 
-    fn stash_rem(sidx: i64, tail: const u8[:]) -> bool {
-        if tail.len == 0 { return true; }
-        if slots[sidx].rem_idx < 0 {
-            if tail.len > 16384 || bp_live(rem_pool) >= MAX_REM_POOL { return false; }
-            slots[sidx].rem_idx = bp_alloc(rem_pool, RemBuf { .. }) as! i32;
+    // Returns `1` (ok), `-413` (exceeded `max_body_bytes + 16384`), or `0` (pool limit/error).
+    fn stash_rem(sidx: i64, tail: const u8[:]) -> i32 {
+        if tail.len == 0 { return 1; }
+        let max_total = max_body_bytes + http::MAX_HEADER_BYTES;
+        let big_rem_cap = max(16777216, max_total * 4);
+        if slots[sidx].rem_idx == -1 {
+            if tail.len <= 16384 {
+                if bp_live(rem_pool) >= MAX_REM_POOL { return 0; }
+                slots[sidx].rem_idx = bp_alloc(rem_pool, RemBuf { .. }) as! i32;
+                if slots[sidx].phase_start_sec == 0 { slots[sidx].phase_start_sec = now_sec; }
+                let ri = slots[sidx].rem_idx as i64;
+                copy_from(rem_pool.items[ri].buf[0..tail.len], tail);
+                rem_pool.items[ri].len = tail.len;
+                return 1;
+            }
+            if tail.len > max_total { return -413; }
+            if big_rem_sidx.len >= MAX_REM_POOL { return 0; }
+            if big_rem_data.len + tail.len > big_rem_cap { big_rem_compact(); }
+            if big_rem_data.len + tail.len > big_rem_cap { return 0; }
+            let boff = big_rem_data.len;
+            big_rem_data.append(tail);
+            big_rem_sidx.push(sidx);
+            big_rem_off.push(boff);
+            big_rem_len.push(tail.len);
+            slots[sidx].rem_idx = -2;
+            if slots[sidx].phase_start_sec == 0 { slots[sidx].phase_start_sec = now_sec; }
+            return 1;
         }
-        let ri = slots[sidx].rem_idx as i64;
-        let cur = rem_pool.items[ri].len;
-        if cur + tail.len > 16384 { return false; }
-        copy_from(rem_pool.items[ri].buf[cur..cur + tail.len], tail);
-        rem_pool.items[ri].len = cur + tail.len;
-        return true;
+        if slots[sidx].rem_idx >= 0 {
+            let ri = slots[sidx].rem_idx as i64;
+            let cur = rem_pool.items[ri].len;
+            if cur + tail.len <= 16384 {
+                copy_from(rem_pool.items[ri].buf[cur..cur + tail.len], tail);
+                rem_pool.items[ri].len = cur + tail.len;
+                return 1;
+            }
+            if cur + tail.len > max_total { return -413; }
+            if big_rem_sidx.len >= MAX_REM_POOL { return 0; }
+            if big_rem_data.len + cur + tail.len > big_rem_cap { big_rem_compact(); }
+            if big_rem_data.len + cur + tail.len > big_rem_cap { return 0; }
+            let boff = big_rem_data.len;
+            if cur > 0 { big_rem_data.append(rem_pool.items[ri].buf[0..cur]); }
+            big_rem_data.append(tail);
+            rem_pool.items[ri].len = 0;
+            bp_free(rem_pool, ri);
+            big_rem_sidx.push(sidx);
+            big_rem_off.push(boff);
+            big_rem_len.push(cur + tail.len);
+            slots[sidx].rem_idx = -2;
+            return 1;
+        }
+        // Existing `big_rem` (`rem_idx == -2`): append into cold flat staging buffer (never self-alias!).
+        var bi: i64 = -1;
+        for i in 0..big_rem_sidx.len { if big_rem_sidx[i] == sidx { bi = i; break; } }
+        if bi < 0 {
+            if tail.len > max_total { return -413; }
+            if big_rem_data.len + tail.len > big_rem_cap { big_rem_compact(); }
+            if big_rem_data.len + tail.len > big_rem_cap { return 0; }
+            let boff = big_rem_data.len;
+            big_rem_data.append(tail);
+            big_rem_sidx.push(sidx);
+            big_rem_off.push(boff);
+            big_rem_len.push(tail.len);
+            return 1;
+        }
+        let prev_off = big_rem_off[bi];
+        let prev_len = big_rem_len[bi];
+        if prev_len + tail.len > max_total { return -413; }
+        if prev_off + prev_len == big_rem_data.len {
+            if big_rem_data.len + tail.len > big_rem_cap { big_rem_compact(); }
+            if big_rem_data.len + tail.len > big_rem_cap { return 0; }
+            if big_rem_off[bi] + big_rem_len[bi] == big_rem_data.len {
+                big_rem_data.append(tail);
+                big_rem_len[bi] = prev_len + tail.len;
+                return 1;
+            }
+        }
+        // Relocate via non-aliasing scratch copy, compacting when dead bytes dominate.
+        if big_rem_data.len + prev_len + tail.len > big_rem_cap { big_rem_compact(); }
+        if big_rem_data.len + prev_len + tail.len > big_rem_cap { return 0; }
+        let cur_off = big_rem_off[bi];
+        var reloc: u8[>..] = [];
+        if prev_len > 0 { reloc.append(big_rem_data[cur_off..cur_off + prev_len]); }
+        reloc.append(tail);
+        let new_off = big_rem_data.len;
+        big_rem_data.append(reloc[..]);
+        big_rem_off[bi] = new_off;
+        big_rem_len[bi] = prev_len + tail.len;
+        var live_b: i64 = 0;
+        for bl in big_rem_len { live_b += bl; }
+        if big_rem_data.len > 65536 && big_rem_data.len > live_b * 2 { big_rem_compact(); }
+        return 1;
     }
 
     fn take_rem(sidx: i64) {
@@ -3220,6 +3566,17 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             if rl > 0 { ctx.rbuf.append(rem_pool.items[ri].buf[0..rl]); }
             rem_pool.items[ri].len = 0;
             bp_free(rem_pool, ri);
+            slots[sidx].rem_idx = -1;
+        } else if ri == -2 {
+            for i in 0..big_rem_sidx.len {
+                if big_rem_sidx[i] == sidx {
+                    let bo = big_rem_off[i];
+                    let bl = big_rem_len[i];
+                    if bl > 0 { ctx.rbuf.append(big_rem_data[bo..bo + bl]); }
+                    break;
+                }
+            }
+            big_rem_drop(sidx);
             slots[sidx].rem_idx = -1;
         }
     }
@@ -3246,10 +3603,17 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.paused = false;
         ctx.upgrade_mode = CONN_HTTP;
         ctx.ws_opcode = 0;
+        ctx.is_head = (ctx_method(ctx) == "HEAD");
         bind_ctx_peer_cert(sidx);
         let p = ctx_path(ctx);
         dispatch_with_shedder(ctx, shed_on, shedder, p) { c => F(c); };
-        if ctx.upgrade_mode != CONN_HTTP { slots[sidx].conn_mode = ctx.upgrade_mode; }
+        if ctx.upgrade_mode != CONN_HTTP {
+            slots[sidx].conn_mode = ctx.upgrade_mode;
+            if ctx.upgrade_mode == CONN_SSE {
+                h2_pool.items[hi].sse_h2_sid = sid;
+                h2_pool.items[hi].sse_h2_win = h2_pool.items[hi].flow.init_stream_win;
+            }
+        }
         ctx.h2_flow_on = false;
         if ctx.h2_fast_sent > 0 {
             h2_pool.items[hi].flow.conn_send_win -= ctx.h2_fast_sent;
@@ -3303,9 +3667,16 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.h2_in_if_none_match.clear(); ctx.h2_in_if_none_match.append(h2r.if_none_match[0..h2r.if_none_match_len as i64]);
         ctx.h2_in_range.clear(); ctx.h2_in_range.append(h2r.range[0..h2r.range_len as i64]);
         ctx.h2_in_body.clear(); ctx.h2_in_body.append(h2r.body[0..h2r.body_len as i64]);
+        ctx.is_head = (ctx.h2_in_method[..] == "HEAD");
         bind_ctx_peer_cert(sidx);
         dispatch_with_shedder(ctx, shed_on, shedder, path) { c => F(c); };
-        if ctx.upgrade_mode != CONN_HTTP { slots[sidx].conn_mode = ctx.upgrade_mode; }
+        if ctx.upgrade_mode != CONN_HTTP {
+            slots[sidx].conn_mode = ctx.upgrade_mode;
+            if ctx.upgrade_mode == CONN_SSE {
+                h2_pool.items[hi].sse_h2_sid = h2r.sid;
+                h2_pool.items[hi].sse_h2_win = h2_pool.items[hi].flow.init_stream_win;
+            }
+        }
         ctx.h2_flow_on = false;
         if ctx.h2_fast_sent > 0 {
             h2_pool.items[hi].flow.conn_send_win -= ctx.h2_fast_sent;
@@ -3343,18 +3714,45 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 if (fh.flags & http::H2_FLAG_ACK) != 0 {
                     if payload.len != 0 { return -1; }
                 } else {
+                    let old_init_w = h2_pool.items[hi].flow.init_stream_win;
                     if !h2_apply_settings(h2_pool.items[hi].flow, payload) { return -1; }
+                    if h2_pool.items[hi].sse_h2_sid != 0 {
+                        let d_win = h2_pool.items[hi].flow.init_stream_win - old_init_w;
+                        if h2_pool.items[hi].sse_h2_win + d_win > http::H2_MAX_WIN { return -1; }
+                        h2_pool.items[hi].sse_h2_win += d_win;
+                    }
                     http::h2_write_frame(ctx.wbuf, http::H2_SETTINGS, http::H2_FLAG_ACK, 0, "");
                     h2_drain_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, now_sec);
                 }
             } else if fh.ftype == http::H2_WINDOW_UPDATE {
-                if !h2_apply_window_update(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id, payload) { return -1; }
-                h2_drain_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, now_sec);
+                if fh.stream_id != 0 && fh.stream_id == h2_pool.items[hi].sse_h2_sid {
+                    if payload.len != 4 { return -1; }
+                    let inc: i64 = (((payload[0] & 0x7F) as i64) << 24) | ((payload[1] as i64) << 16) |
+                                   ((payload[2] as i64) << 8) | payload[3];
+                    if inc <= 0 || h2_pool.items[hi].sse_h2_win + inc > http::H2_MAX_WIN { return -1; }
+                    h2_pool.items[hi].sse_h2_win += inc;
+                } else {
+                    if !h2_apply_window_update(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id, payload) { return -1; }
+                    h2_drain_flow(h2_pool.items[hi].flow, h2fb_pool, ctx.wbuf, now_sec);
+                }
             } else if fh.ftype == http::H2_PING && (fh.flags & http::H2_FLAG_ACK) == 0 {
                 if fh.stream_id != 0 || payload.len != 8 { return -1; }
                 http::h2_write_frame(ctx.wbuf, http::H2_PING, http::H2_FLAG_ACK, 0, payload);
             } else if fh.ftype == http::H2_HEADERS {
-                if fh.stream_id == 0 || (fh.flags & http::H2_FLAG_END_HEADERS) == 0 { return -1; }
+                if ctx.draining {
+                    http::h2_write_goaway(ctx.wbuf, h2_pool.items[hi].last_client_sid, 0);
+                    return -1;
+                }
+                if fh.stream_id == 0 || (fh.flags & http::H2_FLAG_END_HEADERS) == 0 {
+                    http::h2_write_goaway(ctx.wbuf, h2_pool.items[hi].last_client_sid, 1);
+                    return -1;
+                }
+                // Stage 53B (WireLab M7): RFC 9113 §5.1.1 strict monotonic odd client stream_id!
+                if (fh.stream_id & 1) == 0 || fh.stream_id <= h2_pool.items[hi].last_client_sid {
+                    http::h2_write_goaway(ctx.wbuf, h2_pool.items[hi].last_client_sid, 1);
+                    return -1;
+                }
+                h2_pool.items[hi].last_client_sid = fh.stream_id;
                 var hdr_off: i64 = 0;
                 var hdr_end: i64 = payload.len;
                 if (fh.flags & http::H2_FLAG_PADDED) != 0 {
@@ -3404,6 +3802,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     }
                     let di = bp_alloc(h2d_pool, H2StreamReq { .. });
                     slots[sidx].h2_d_idx = di as! i32;
+                    slots[sidx].phase_start_sec = now_sec;
                     h2d_pool.items[di].sid = fh.stream_id;
                     h2d_pool.items[di].method_len = meth.len as! u16;
                     h2d_pool.items[di].path_len = path.len as! u16;
@@ -3434,12 +3833,32 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     if inm.len > 0 { copy_from(h2d_pool.items[di].if_none_match[0..inm.len], inm); }
                     if rng.len > 0 { copy_from(h2d_pool.items[di].range[0..rng.len], rng); }
                 }
-            } else if fh.ftype == http::H2_RST_STREAM && fh.stream_id != 0 {
+            } else if fh.ftype == http::H2_RST_STREAM {
+                // Stage 53B (WireLab M7): RFC 9113 §6.4 (`stream_id != 0`, len == 4) + CVE-2023-44487 Rapid Reset cap (>100/s)!
+                if fh.stream_id == 0 || payload.len != 4 {
+                    http::h2_write_goaway(ctx.wbuf, h2_pool.items[hi].last_client_sid, 1);
+                    return -1;
+                }
+                if h2_pool.items[hi].rst_sec != now_sec {
+                    h2_pool.items[hi].rst_sec = now_sec;
+                    h2_pool.items[hi].rst_cnt = 0;
+                }
+                h2_pool.items[hi].rst_cnt += 1;
+                if h2_pool.items[hi].rst_cnt > 100 {
+                    http::h2_write_goaway(ctx.wbuf, h2_pool.items[hi].last_client_sid, 11); // ENHANCE_YOUR_CALM
+                    return -1;
+                }
                 h2_flow_rst_stream(h2_pool.items[hi].flow, h2fb_pool, fh.stream_id);
+                if h2_pool.items[hi].sse_h2_sid == fh.stream_id {
+                    h2_pool.items[hi].sse_h2_sid = 0;
+                    h2_pool.items[hi].sse_h2_win = h2_pool.items[hi].flow.init_stream_win;
+                    slots[sidx].conn_mode = CONN_HTTP;
+                }
                 let di = slots[sidx].h2_d_idx as i64;
                 if di >= 0 && h2d_pool.items[di].sid == fh.stream_id {
                     bp_free(h2d_pool, di);
                     slots[sidx].h2_d_idx = -1;
+                    slots[sidx].phase_start_sec = 0;
                 }
             } else if fh.ftype == http::H2_DATA && fh.stream_id != 0 {
                 var d_off: i64 = 0;
@@ -3469,6 +3888,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                         let ok_f = dispatch_h2_buffered(sidx, h2d_pool.items[di]);
                         bp_free(h2d_pool, di);
                         slots[sidx].h2_d_idx = -1;
+                        slots[sidx].phase_start_sec = 0;
                         if !ok_f { return -1; }
                     }
                 }
@@ -3491,8 +3911,23 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         let in_buf = ctx_h1_buf(ctx);
         while off < in_buf.len {
             let consumed = http::parse_request(in_buf[off..], req);
-            if consumed == 0 { break; }
-            if consumed < 0 { should_close = true; break; }
+            if consumed == 0 {
+                if req.content_len > max_body_bytes {
+                    append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY);
+                    should_close = true;
+                }
+                break;
+            }
+            if consumed < 0 {
+                append_h1_err_cold(ctx.wbuf, consumed);
+                should_close = true;
+                break;
+            }
+            if req.content_len > max_body_bytes {
+                append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY);
+                should_close = true;
+                break;
+            }
             ctx.is_h2 = false;
             ctx.h2_from_buf = false;
             ctx.h2_sid = 0;
@@ -3518,6 +3953,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             ctx.p_off = off + req.path_off;   ctx.p_len = req.path_len;
             ctx.q_off = off + req.query_off;  ctx.q_len = req.query_len;
             ctx.b_off = off + req.body_off;   ctx.b_len = req.body_len;
+            ctx.is_head = (req.method_len == 4 && in_buf[ctx.m_off..ctx.m_off + 4] == "HEAD");
             bind_ctx_peer_cert(sidx);
             dispatch_with_shedder(ctx, shed_on, shedder, ctx_path(ctx)) { c => F(c); };
             if ctx.upgrade_mode != CONN_HTTP {
@@ -3551,9 +3987,18 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 ilp::shedder_finish_status(shedder, per_req, t1, true);
             }
         }
-        if off > 0 { slots[sidx].last_rx_sec = now_sec; }
-        if !should_close && off < in_buf.len && !stash_rem(sidx, in_buf[off..]) {
-            should_close = true;
+        if off > 0 {
+            slots[sidx].last_rx_sec = now_sec;
+            slots[sidx].phase_start_sec = 0;
+        }
+        if !should_close && off < in_buf.len {
+            let st_rc = stash_rem(sidx, in_buf[off..]);
+            if st_rc <= 0 {
+                if st_rc == -413 { append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY); }
+                should_close = true;
+            }
+        } else if !should_close && off >= in_buf.len {
+            slots[sidx].phase_start_sec = 0;
         }
         if should_close {
             let ssl_close = slots[sidx].tls_ssl;
@@ -3593,12 +4038,23 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     fn finish_h2_rx(sidx: i64, g: i64) {
         reset_buf_shrink(ctx.wbuf);
         let h2_used = process_h2(sidx);
-        if h2_used < 0 || !stash_rem(sidx, ctx.rbuf[h2_used..]) {
-            close_conn(sidx, g);
+        if h2_used < 0 {
+            if ctx.wbuf.len > 0 {
+                let ssl_c = slots[sidx].tls_ssl;
+                let _ = wire_submit_send(ring, sidx, g, ssl_c, ctx.wbuf[..], 2, tls_tx);
+                release_aux(sidx);
+            } else {
+                close_conn(sidx, g);
+            }
             return;
         }
         if h2_used > 0 && slots[sidx].h2_ready && slots[sidx].h2_d_idx < 0 {
             slots[sidx].last_rx_sec = now_sec;
+            slots[sidx].phase_start_sec = 0;
+        }
+        if stash_rem(sidx, ctx.rbuf[h2_used..]) <= 0 {
+            close_conn(sidx, g);
+            return;
         }
         if ctx.wbuf.len > 0 {
             if sidx < slot_credits.len && ilp::credit_avail(slot_credits[sidx]) > 0 && slots[sidx].in_flight < conn_credit_cap {
@@ -3627,7 +4083,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         for csi in cold_resumed {
             if csi >= 0 && csi < slots.len && slots[csi].fd >= 0 {
                 let g_r = slots[csi].gen;
-                if !slots[csi].is_h2 && slots[csi].in_flight == 0 && slots[csi].rem_idx >= 0 {
+                if !slots[csi].is_h2 && slots[csi].in_flight == 0 && slots[csi].rem_idx != -1 {
                     ctx.rbuf.clear();
                     take_rem(csi);
                     if ctx.rbuf.len > 0 { process_h1_proactor(csi, g_r); }
@@ -3642,15 +4098,32 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     while running {
         if !ctx.draining && signal_fired() != 0 {
             ctx.draining = true;
+            // Stage 53B (WireLab M8): Stop accepting new connections immediately & send H2 GOAWAY(NO_ERROR)!
+            let _ = io_ring::stop_accept(ring);
+            for si in 0..slots.len {
+                if slots[si].fd >= 0 && slots[si].is_h2 && slots[si].h2_idx >= 0 {
+                    if si < slot_credits.len && !ilp::credit_acquire(slot_credits[si], 1) { continue; }
+                    let hi = slots[si].h2_idx as i64;
+                    ctx.wbuf.clear();
+                    http::h2_write_goaway(ctx.wbuf, h2_pool.items[hi].last_client_sid, 0);
+                    if !wire_submit_send(ring, si, slots[si].gen, slots[si].tls_ssl, ctx.wbuf[..], 0, tls_tx) {
+                        if si < slot_credits.len { let _ = ilp::credit_release(slot_credits[si], 1); }
+                    }
+                }
+            }
             let now_ns = clock_ns();
             drain_grace_until_ns = now_ns + drain_grace_ns();
             drain_deadline_ns = now_ns + 5000000000;
         }
         if ctx.draining {
             let now_ns = clock_ns();
-            var in_fl: i64 = ctx.pending_wr.count;
-            for sl in slots {
-                if sl.fd >= 0 && (sl.in_flight > 0 || sl.h2_d_idx >= 0) {
+            var in_fl: i64 = ctx.pending_wr.count + ctx.parked_ryw.len;
+            for si in 0..slots.len {
+                let sl = slots[si];
+                if sl.fd < 0 { continue; }
+                let h2_pend = sl.h2_idx >= 0 && h2_pool.items[sl.h2_idx as i64].flow.pending_bytes > 0;
+                let tx_pend = si < slot_credits.len && ilp::credit_avail(slot_credits[si]) < conn_credit_cap;
+                if sl.in_flight > 0 || sl.h2_d_idx >= 0 || sl.rem_idx != -1 || h2_pend || tx_pend {
                     in_fl += if sl.in_flight > 0 { sl.in_flight } else { 1 };
                 }
             }
@@ -3714,7 +4187,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                                 if cidx < slot_credits.len { let _ = ilp::credit_acquire(slot_credits[cidx], 1); }
                                 if !wire_submit_send(ring, cidx, target_gen, slots[cidx].tls_ssl, ctx.wbuf[..], 0, tls_tx) {
                                     close_conn(cidx, target_gen);
-                                } else if slots[cidx].in_flight == 0 && slots[cidx].rem_idx >= 0 {
+                                } else if slots[cidx].in_flight == 0 && slots[cidx].rem_idx != -1 {
                                     ctx.rbuf.clear();
                                     take_rem(cidx);
                                     if ctx.rbuf.len > 0 { process_h1_proactor(cidx, target_gen); }
@@ -3770,7 +4243,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 // TLS 1.3 handshake OR memory-BIO fallback (0% hit on plain HTTP AND kTLS-dropped Linux sockets!).
                 if unlikely(slots[sidx].tls_ssl != 0) {
                     reset_buf_shrink(ctx.rbuf);
-                    if slots[sidx].tls_ready && slots[sidx].rem_idx >= 0 { take_rem(sidx); }
+                    if slots[sidx].tls_ready && slots[sidx].rem_idx != -1 { take_rem(sidx); }
                     let rx_v = io_ring::rx_view(lease);
                     let trc = tls_step_rx_cold(ring, sidx, g, rx_v, slots, rem_pool, h2_pool, ktls_pool,
                                                slot_peer_idx, peer_pool, tls_raw, ctx.rbuf, tls_tx);
@@ -3805,7 +4278,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                             if ws_rc == 0 { close_conn(sidx, g); }
                             else if ws_rc < 0 { release_aux(sidx); }
                         } else if slots[sidx].in_flight > 0 && !slots[sidx].is_h2 {
-                            if !stash_rem(sidx, ctx.rbuf[..]) || !io_ring::submit_recv(ring, sidx, g) { close_conn(sidx, g); }
+                            if stash_rem(sidx, ctx.rbuf[..]) <= 0 || !io_ring::submit_recv(ring, sidx, g) { close_conn(sidx, g); }
                         } else {
                             if !slots[sidx].seen_data && ctx.rbuf.len >= 4 {
                                 slots[sidx].seen_data = true;
@@ -3823,7 +4296,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 }
                 if slots[sidx].conn_mode == CONN_WS {
                     reset_buf_shrink(ctx.rbuf);
-                    if slots[sidx].rem_idx >= 0 { take_rem(sidx); }
+                    if slots[sidx].rem_idx != -1 { take_rem(sidx); }
                     let _ = io_ring::consume_into(lease, ctx.rbuf);
                     bind_ctx_peer_cert(sidx);
                     let ws_rc = handle_ws_proactor_cold(ring, sidx, g, ctx, slots, rem_pool, now_sec, tls_tx) { c => F(c); };
@@ -3835,7 +4308,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 if slots[sidx].in_flight > 0 && !slots[sidx].is_h2 {
                     reset_buf_shrink(ctx.rbuf);
                     let _ = io_ring::consume_into(lease, ctx.rbuf);
-                    if !stash_rem(sidx, ctx.rbuf[..]) || !io_ring::submit_recv(ring, sidx, g) {
+                    if stash_rem(sidx, ctx.rbuf[..]) <= 0 || !io_ring::submit_recv(ring, sidx, g) {
                         close_conn(sidx, g);
                     }
                     ei += 1;
@@ -3846,7 +4319,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                                ev_slots[ei + 1] == sidx && ev_gens[ei + 1] == g;
                 // CP-204 & `53B-TLS1`: Zero-copy H1 fast path directly over scoped `RxLease` kernel buffer
                 // EVEN ON REQ-1 via inline `rx_view` `"PRI "` peek (0 `consume_into` `memcpy` on Churn!).
-                if !has_coal && slots[sidx].rem_idx < 0 && !slots[sidx].is_h2 && slots[sidx].conn_mode == CONN_HTTP {
+                if !has_coal && slots[sidx].rem_idx == -1 && !slots[sidx].is_h2 && slots[sidx].conn_mode == CONN_HTTP {
                     let rx_p = http_io::ior_rx_ptr(ring, ev_aux[ei], ev_lens[ei]);
                     if rx_p != 0 && ev_lens[ei] > 0 {
                         var h1_ok = slots[sidx].seen_data;
@@ -3875,7 +4348,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     }
                 }
                 reset_buf_shrink(ctx.rbuf);
-                if slots[sidx].rem_idx >= 0 { take_rem(sidx); }
+                if slots[sidx].rem_idx != -1 { take_rem(sidx); }
                 let _ = io_ring::consume_into(lease, ctx.rbuf);
                 while ei + 1 < nev && ev_kinds[ei + 1] == io_ring::EV_RECV &&
                       ev_slots[ei + 1] == sidx && ev_gens[ei + 1] == g &&
@@ -3914,7 +4387,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     }
                     ssl_h = th as! i64;
                 }
-                slots[sidx] = ConnSlot { fd: sidx, gen: g, tls_ssl: ssl_h, last_rx_sec: now_sec, tls_ready: ssl_h == 0, .. };
+                slots[sidx] = ConnSlot { fd: sidx, gen: g, tls_ssl: ssl_h, last_rx_sec: now_sec, phase_start_sec: now_sec, tls_ready: ssl_h == 0, .. };
                 slot_credits[sidx] = ilp::credit_new(conn_credit_cap);
                 slot_tenants[sidx] = 0;
             } else if k == io_ring::EV_TLS_CTRL {

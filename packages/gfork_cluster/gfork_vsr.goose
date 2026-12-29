@@ -350,10 +350,17 @@ fn replica_init(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32
     r.repairs_completed.val = 0;
     r.view_changes.val = 0;
     r.tamper_evident = tamper_evident;
-    r.durable_prepare = false;
+    r.durable_prepare = true; // Stage 53B (95/5 safe default): persist view + ops via fdatasync BEFORE PrepareOk!
     r.is_witness = false;
     r.witness_mask = 0;
     r.fence_require_all = false;
+}
+
+// Explicit volatile in-RAM initializer for pure simulation/memory-only unit tests (5% unblock).
+fn replica_init_mem(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32 = 2,
+                    tamper_evident: bool = false, init_mono: time::MonoNs = time::MonoNs { ns: 0 }) {
+    replica_init(r, id, n_replicas, max_supported_ver, tamper_evident, init_mono);
+    r.durable_prepare = false;
 }
 
 // Durable / Stretch `2+2+1` initializer: persists view + prepared ops via `fdatasync` BEFORE `PrepareOk`!
