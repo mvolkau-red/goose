@@ -85,7 +85,7 @@ fn load_git_archive_goose_files(repo: const u8[:], git_ref: const u8[:], rel_pat
     if !valid_git_ref(git_ref) { return false; }
     if repo.len > 0 && !valid_cli_path(repo) { return false; }
     if rel_path.len > 0 && !valid_rel_path(rel_path) { return false; }
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     if !ok_td { return false; }
     let tar_path = str(td[..], "/gfork_upg_", pid(), "_", clock_ns(), ".tar");
     defer { let _ = delete_file(tar_path[..]); }
@@ -1570,7 +1570,7 @@ fn verify_z3_migrate_files(to_file: const u8[:], new_paths: const csr::CsrBytes&
         return check_one_z3_file(gbin[..], to_file, memo, cas_dir[..]);
     }
     // Git-archive mode: materialize only files that actually contain parsed `#migrate` decls (ignores comments!).
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     if !ok_td { return false; }
     let work = str(td[..], "/gfork_z3mig_", pid(), "_", clock_ns());
     if !fs::make_dirs(work[..]) { return false; }

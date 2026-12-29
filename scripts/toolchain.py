@@ -93,6 +93,9 @@ def find_goose(explicit=None):
 # returns by itself once the backend grows the feature.
 JIT_UNSUPPORTED = "JIT mode does not support"
 
+# What it says where TinyCC rejects the C it generated.
+JIT_BAD_C = "libtcc: compiling the generated C failed"
+
 # What the compiler says when a program needs a C compiler (a native part
 # to build) and the machine has none it can find: a skip, like a layer
 # that was not built in.
@@ -434,6 +437,13 @@ def _version_of(line):
     return line.split()[-1] if line else "unknown"
 
 
+def _msvc_version_of(line):
+    # The dotted compiler version is independent of cl's banner language.
+    # Architecture names such as x64 and ARM64 are not versions.
+    m = re.search(r"[0-9]+(?:\.[0-9]+){2,}", line)
+    return m.group(0) if m else "unknown"
+
+
 def _toolset_name(version):
     """The MSVC toolset's platform name, which is what the benchmark notes and
     the saved measurements call that column. It does not track the toolset
@@ -473,7 +483,7 @@ def find_ccs():
         clpath = vc_tools / "bin" / "Hostx64" / "x64" / "cl.exe"
         cl = str(clpath) if clpath.exists() else shutil.which("cl")
         if cl:
-            ver = _version_of(_first_line([cl], stderr_too=True))
+            ver = _msvc_version_of(_first_line([cl], stderr_too=True))
             # C compiler bug workaround [msvc-fill-copy] (test/cc_bugs/README.md):
             # 19.51 copies a large one-value fill as a memset of the value's
             # low byte.
@@ -528,6 +538,18 @@ def find_clang_c():
     return CC("clang", p, shutil.which("clang++") or p, "gcc", f"clang {ver}")
 
 
+def find_ftlc():
+    """The ftlc compiler (https://github.com/rysana-os/ftlc), or None: the one
+    GOOSE_FTLC names, else the one on PATH."""
+    p = os.environ.get("GOOSE_FTLC") or shutil.which("ftlc")
+    if not p:
+        return None
+    m = re.match(r"ftlc (\S+)", _first_line([p, "--version"]))
+    # Baseline x86-64, as DescribeToolchain in src/toolchain.h asks for.
+    quirks = ("-march=x86-64",) if platform.machine().lower() in ("amd64", "x86_64") else ()
+    return CC("ftlc", p, p, "gcc", f"ftlc {m.group(1) if m else 'unknown'}", quirks)
+
+
 def test_cc(name=None):
     """Select a test backend; an explicitly requested one must be available."""
     found = find_ccs()
@@ -535,6 +557,8 @@ def test_cc(name=None):
         cc = next(iter(found.values()), None)
     elif name == "clang":
         cc = find_clang_c()
+    elif name == "ftlc":
+        cc = find_ftlc()
     elif name == "msvc":
         cc = next((c for c in found.values()
                    if c.style == "msvc" and c.name != "clang"), None)

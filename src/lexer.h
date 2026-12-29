@@ -160,6 +160,7 @@ struct Lexer {
     // The `{` scanned so far less the `}`, the current token's included
     // (DepthBefore).
     int curlies = 0;
+    bool silent = false;
 
     // Optional Stage 36A cached-token replay (immutable stdlib files).
     const vector<CachedToken> *ctoks = nullptr;
@@ -349,6 +350,7 @@ struct Lexer {
             return (*ctoks)[ni].tok;
         }
         Lexer copy(*this, PeekTag {});
+        copy.silent = true;
         try {
             copy.Next();
         } catch (CompileError &) {
@@ -378,6 +380,7 @@ struct Lexer {
     // token where the caret is at one that lies on one line, else one byte.
     [[noreturn]] void ErrorAt(const string &msg, int errline, const char *errlinestart,
                               const char *caret = nullptr) {
+        if (silent) throw CompileError {};
         auto d = Diagnose(msg, errline, errlinestart, caret);
         throw CompileError { d.text, { d } };
     }

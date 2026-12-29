@@ -113,7 +113,7 @@ struct CalmCounter {
 fn main() {
     let gbin_b = find_goose_bin();
     let gbin: const u8[:] = gbin_b[..];
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td);
     var tmp_dir: u8[>..] = [];
     fs::join(tmp_dir, td[..], str("gfork_p42d_", pid())[..]);

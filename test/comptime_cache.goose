@@ -13,7 +13,7 @@ while ai < args.len {
     }
 }
 
-let tbase = temp_dir() ? 1;
+var tbase: u8[>..] = []; if !temp_dir(tbase) { return 1; }
 let tmp = fs::join(tbase[..], "gs_ctcache_${pid()}");
 let home = fs::join(tmp[..], "home");
 let lib = fs::join(tmp[..], "lib");

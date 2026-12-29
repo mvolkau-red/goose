@@ -56,7 +56,7 @@ R"GSRT(   - A program with no lowered simd for gets none of it. The compiler
 )GSRT"
 R"GSRT(   Having the compiler emit only the operations a program's loops use
    would remove the first three costs and move this generator into it;
-   docs/design/child_threads.md, section 8, has that as an open item.
+   docs/design/child_threads.md has that as an open item.
 
 )GSRT"
 R"GSRT(   A vector is the registers its lanes fill, the low part of one 128-bit

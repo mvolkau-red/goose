@@ -31,7 +31,7 @@ fn count_occ(text: const u8[:], needle: const u8[:]) -> i64 {
     return c;
 }
 
-let tbase = temp_dir() ? 1;
+var tbase: u8[>..] = []; if !temp_dir(tbase) { return 1; }
 let tmp = fs::join(tbase[..], "gs_vec_${pid()}");
 let _ = make_dir(tmp[..]);
 defer { let _ = fs::remove_tree(tmp[..]); }

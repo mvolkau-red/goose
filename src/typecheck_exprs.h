@@ -22,6 +22,9 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n, const Assign *assign)
         v.SetProv(lv);
         RecordVal(n, v);
     };
+    auto stored = assign && (assign->op == T_ASSIGN || assign->op == T_DOTASSIGN);
+    auto start = stored ? PathStart(n) : FilledRoot(n);
+    Saved<Ident *> filled(cur.filledroot, start ? start : cur.filledroot);
     if (auto id = Is<Ident>(n)) {
         if (!id->expansionerror.empty()) Error(id, string(id->expansionerror));
         auto vd = LookupVar(id->name, id->ns, n);
@@ -46,10 +49,11 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n, const Assign *assign)
             if (!whole) UseLinear(vd, n);
         }
         LVal lv;
-        lv.type = vd->narrowed ? vd->narrowed : vd->type;
+        // An optional index's storage takes null whatever a test showed.
+        lv.type = vd->narrowed && !IsIndexOpt(vd->type) ? vd->narrowed : vd->type;
         lv.var = vd;
         lv.Set(vd, true);
-        lv.byteview = vd->contentbyteview;
+        lv.byteview = ByteViewIn(vd);
         // Contents are writable unless the type says const or the binding
         // is a copy (§9.5). Whether the variable itself is assigned is up
         // to its binding alone (`let`, a copy: WholeWritable, §4.4).
@@ -190,9 +194,10 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::CheckLValue(Node *n, const Assign *assign)
 // `cmpview`: the path is the slice `==` compares an operand as (§4.5),
 // which ends with the comparison, so it may view a temporary array literal.
 // Whether an uninitialized fixed `var` local of type t has a valid value in
-// every byte (plain numbers and fixed structs/arrays of them), so field or
-// element access cannot read an uninitialized reference, slice, enum tag,
-// boolean, index bound or limited-array length.
+// every byte (plain numbers and fixed structs/arrays of them), so that it may
+// be filled in place (typecheck_fill.h): no part of it is a reference, slice,
+// enum tag, boolean, index bound or limited-array length to be read before
+// it is written.
 GOOSE_IMPL bool TypeCheck::SafeUninitAccess(TypeExpr *t) {
     switch (t->kind) {
         case TY_INT: return !t->ix && t->intstorage != IS_VARINT;
@@ -207,8 +212,7 @@ GOOSE_IMPL TypeCheck::LVal TypeCheck::LValueBase(Node *n, bool cmpview) {
     DestScope ds(*this, Dest {});
     if (Is<Ident>(n) || Is<Dot>(n) || Is<Index>(n)) {
         auto lv = CheckLValue(n);
-        if (lv.var && (!lv.var->isvar || !SafeUninitAccess(lv.var->type)))
-            RequireAssigned(lv.var, n);
+        if (lv.var) RequireAssigned(lv.var, n);
         return lv;
     }
     auto v = CheckV(n, nullptr);
@@ -279,6 +283,8 @@ GOOSE_IMPL void TypeCheck::DerefLValue(LVal &lv, Node *at) {
 // identifier at `at` names it.
 GOOSE_IMPL void TypeCheck::RequireAssigned(VarDef *vd, Node *at, string_view use) {
     if (vd->assigned) return;
+    auto inplace = !vd->isglobal && vd->isvar && FilledInPlace(vd->type);
+    if (inplace && at == cur.filledroot) return;
     // Its initializer's check failed and reported why: a use is no error
     // of its own.
     if (failedglobals.count(vd)) throw Abandoned {};
@@ -288,13 +294,14 @@ GOOSE_IMPL void TypeCheck::RequireAssigned(VarDef *vd, Node *at, string_view use
         Error(at, cat("the frame of a coro fn is laid out where its type is first needed, "
                       "which is before the declaration of ", vd->name, " (", Where(vd->line),
                       ") has given it a type: write the type in that declaration, or move it "
-                      "ahead of what needs the frame (coroutines.md 4.11)"));
+                      "ahead of what needs the frame (§7.16)"));
     auto order = vd->isglobal
                      ? cat(": globals initialize in declaration order, imported files first "
                            "(§11.1), so ", vd->name, " has no value until its initializer at ",
                            Where(vd->line), " has run")
                      : string();
     if (!use.empty()) Error(at, cat(use, " reads ", vd->name, " before it is assigned", order));
+    if (inplace) NotFilled(vd, at);
     Error(at, cat("variable ", vd->name, " may be used before it is assigned", order));
 }
 
@@ -335,17 +342,15 @@ GOOSE_IMPL void TypeCheck::SliceProvenance(LVal &lv, Node *at) {
 // loaded through a reference is no more writable than the reference.
 GOOSE_IMPL void TypeCheck::ReadBackLVal(LVal &lv, Node *at) {
     if (!IsRefOrSlice(lv.type)) return;
+    for (auto &a : lv.alts)
+        if (a.exact && a.root) JoinOpenStores(a.root->heldholder ? a.root->heldholder : a.root);
     // A byte view can point at any typed storage. Its owner cannot be
     // recovered by enumerating u8 containers. Global slots may have been
     // filled by functions whose stores have not yet been checked. That
     // matters to a grow-only array's shrink (§5.1), whose byte views are
     // stored like any other view; a grow-shrink array's shrink passes over
     // a slot read, byte view or not (§5.2).
-    lv.byteview = lv.byteview || lv.Any([&](const RootAlt &a) {
-        return a.root && (a.root->contentbyteview ||
-                          (a.root->heldholder && a.root->heldholder->contentbyteview) ||
-                          (a.root->isglobal && lv.type->cq && IsU8(PointeeOf(lv.type))));
-    });
+    lv.byteview = LoadsByteView(lv, lv.type);
     // What was stored into a slot passed the store rule (§5.2) with its own
     // provenance; the container's says nothing about it.
     auto slotread = lv.isslot && SlotReadable(lv.type);
@@ -386,6 +391,7 @@ GOOSE_IMPL Val TypeCheck::ContainerRead(LVal lv, Node *at) {
     v.type = LoadType(lv.type);
     v.SetProv(lv);
     if (!IsRefOrSlice(v.type) && HoldsPlainRef(v.type)) {
+        v.byteview = LoadsByteView(lv, v.type);
         // What a holder read out of a container points at is bounded by
         // the container: everything stored into it had to outlive it, and
         // where that is one local holder, its record says where (HeldAt).
@@ -474,7 +480,7 @@ GOOSE_IMPL void TypeCheck::Ascend(Node *n) {
     if (e.idx >= 0 && !cur.nodepath.empty()) cur.nodepath.back().pos = e.idx + 1;
 }
 
-// HoldAs, HoldForSequence, HeldOperands, LaterOperands, AfterHead moved to typecheck_templates.h.
+// HoldAs, HoldForSequence, HeldOperands, LaterOperands, AfterHead live in typecheck_templates.h.
 
 // The root bounding the references inside a holder value: what was
 // derived for it, else the value's own root (a temporary's outlives nothing).
@@ -483,7 +489,7 @@ GOOSE_IMPL VarDef *TypeCheck::HolderRootOf(const Val &v) { return ContentsOf(v).
 // A `const for` field accessor over fields<T> (`owner`) names a field of a
 // value of type T, a struct or a variant type, alone; one in a literal of a
 // variant (`lit`) belongs to that variant whichever mode the literal
-// settles to (const_for.md).
+// settles to (spec §6.5).
 GOOSE_IMPL void TypeCheck::CheckAccessorOwner(Node *at, TypeExpr *owner, TypeExpr *t,
                                           StructLit *lit) {
     if (!owner) return;
@@ -571,9 +577,8 @@ GOOSE_IMPL void TypeCheck::ResolveMemberLValue(LVal &lv, Dot *d) {
     if (t->kind == TY_STRUCT) {
         auto inst = GetStructInst(t);
         if (inst->st->isroot) {
-            auto parent = lv.AsRoots();
             if (step(inst->st->fields, inst->ftypes, true, inst->st)) {
-                lv.TakeAlts(ProjectRoots(parent, t, d->fieldidx));
+                StepIntoField(lv, t, d->fieldidx);
                 return;
             }
         } else if (step(inst->st->fields, inst->ftypes, FieldsInFrame(d), inst->st)) return;
@@ -638,7 +643,7 @@ GOOSE_IMPL Val TypeCheck::DecayRef(const Val &v) {
         r.TakeAlts(v);
         r.ClearReads();
         r.writable = v.writable && !IsVarintT(v.type->ref->sub);
-        r.byteview = v.byteview && HoldsPlainRef(r.type);
+        r.byteview = HoldsPlainRef(r.type) && LoadsByteView(v, r.type);
         if (HoldsPlainRef(r.type)) {
             r.contents = HeldAt(r);
             r.holderset = true;
@@ -878,9 +883,11 @@ GOOSE_IMPL Val TypeCheck::CheckInferredResult(Node *&n, FnSpec *tspec) {
 }
 
 // The whole of array-valued n as a slice: `n[..]`, synthesized for an
-// equality between array kinds (§4.5).
+// equality between array kinds (§4.5), and for an operator's result where a
+// slice or an array of another kind goes (CheckValue).
 GOOSE_IMPL Node *TypeCheck::WholeSlice(Node *n) {
     auto se = ast.New<SliceExpr>(n->line, n);
+    se->end = n->end;
     se->cmpview = true;
     return se;
 }
@@ -908,7 +915,7 @@ GOOSE_IMPL Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite
         auto &f = cur.linearfresh;
         std::replace(f.begin(), f.end(), orig, n);
     }
-    // A linear value (docs/design/ownership.md) meets no destination type
+    // A linear value (§5.5) meets no destination type
     // here as what it is where a variable or a fresh value gives it, which
     // whatever takes it consumes: a handle stays the reference it is. Read
     // out of other storage it is a borrow, of its plain type.
@@ -951,6 +958,14 @@ GOOSE_IMPL Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite
         NoRelRefCopy(n, expected);
         NoLimitedLinkDrop(n, from, expected);
         if (moved && reachable && HoldsLinear(expected)) ConsumeLinear(n, viaref);
+        // A slice of an operator's array result (§3.10), or an array of
+        // another kind constructed from it (§4.2): the operator node keeps
+        // the array type, which nothing else says it computes.
+        if (from->kind == TY_ARRAY && (Is<Binary>(n) || Is<Unary>(n)) &&
+            (v.type->kind == TY_SLICE || (v.type->kind == TY_ARRAY && !TypeEq(from, v.type)))) {
+            n->exprtype = from;
+            n = WholeSlice(n);
+        }
         if (reachable && expected->kind == TY_FLT) {
             if (IsIntT(from)) ToFloat(n, from, expected);
             else if (litfloat && !TypeEq(from, expected)) RetypeFlex(n, expected);
@@ -972,7 +987,7 @@ GOOSE_IMPL Val TypeCheck::CheckValueAt(Node *&n, TypeExpr *expected, Dest d, boo
 }
 
 // An operand of an operator: always the pointee.
-GOOSE_IMPL Val TypeCheck::Operand(Node *n, TypeExpr *expected) {
+GOOSE_IMPL Val TypeCheck::Operand(Node *n, TypeExpr *expected, bool optindex) {
     DestScope ds(*this, Dest {});
     auto v = DecayRef(CheckV(n, expected));
     // An operator reads a linear value, which borrows it.
@@ -981,8 +996,47 @@ GOOSE_IMPL Val TypeCheck::Operand(Node *n, TypeExpr *expected) {
     // An operator computes with the number an index type holds (§3.11), so
     // nothing it computes is one. The operand keeps its type for the
     // bounds-check pass, which an index operand's is for.
-    if (IsIndexT(v.type)) v.type = ast.NoIndex(v.type);
+    if (IsIndexOpt(v.type)) {
+        // It may be null, which only == and != have a meaning for.
+        if (!optindex) OptIndexError(n, v.type);
+    } else if (IsIndexT(v.type)) {
+        v.type = ast.NoIndex(v.type);
+    }
     return v;
+}
+
+// What is wrong with an optional index used as a number, or as an index,
+// where nothing shows it is not null (§3.11).
+GOOSE_IMPL string TypeCheck::OptIndexWhy(Node *at, TypeExpr *t) {
+    string how = " must be known not to be null before use";
+    auto id = at ? Is<Ident>(at) : nullptr;
+    if (at && (Is<Dot>(at) || Is<Index>(at) || Is<Call>(at) ||
+               (id && id->vdef && (id->vdef->isglobal || !IsIndexOpt(id->vdef->type)))))
+        return cat("a ", TypeStr(t), how, ", and only a local is narrowed by a test: bind `",
+                   ExprStr(at), "` to a local and test that, or convert it with `as (",
+                   TypeStr(ast.IndexTypeOf(t->intstorage, t->ix->arr, false, t->line)),
+                   ")`, which aborts on null (§3.11)");
+    if (id && id->vdef && id->vdef->refwrite)
+        return cat("a ", TypeStr(t), how, ", which a test does not show of ", id->name,
+                   ": the writable reference bound to it at ",
+                   Where(id->vdef->refwrite->line), " may make it null; test a copy (§3.11)");
+    return cat("a ", TypeStr(t), how, " (if/while/guard/assert, §3.11)");
+}
+
+// n, whose value is v, in a place that asks for a truth value: an optional
+// index there is its null test, which is what the node becomes. A variable a
+// test already narrowed is still one (§3.8).
+GOOSE_IMPL bool TypeCheck::TestOptIndex(Node *&n, const Val &v) {
+    auto id = Is<Ident>(n);
+    auto t = DecayedType(v);
+    if (id && id->vdef && IsIndexOpt(id->vdef->type)) t = id->vdef->type;
+    if (!IsIndexOpt(t)) return false;
+    auto null = ast.New<NullLit>(n->line);
+    null->exprtype = t;
+    auto test = ast.New<Binary>(n->line, T_NEQ, n, null);
+    test->exprtype = ast.booltype;
+    n = test;
+    return true;
 }
 
 GOOSE_IMPL void TypeCheck::MustFit(Val &v, Node *n, TypeExpr *dt) {
@@ -995,7 +1049,9 @@ GOOSE_IMPL void TypeCheck::MustFit(Val &v, Node *n, TypeExpr *dt) {
     fitnode = n;
     auto from = LoadType(v.type);
     if (FitsAt(v, dt)) {
-        if (IsIntT(dt) && !TypeEq(from, dt)) {
+        if (v.isnull) {
+            RetypeBranches(n, dt);
+        } else if (IsIntT(dt) && !TypeEq(from, dt)) {
             RelyOnNamed(v, n);
             if (v.flexint && dt->intstorage != IS_VARINT) RetypeFlexInt(n, dt);
         } else if (IsF32(dt) && from->kind == TY_FLT && !IsF32(from)) {
@@ -1035,7 +1091,7 @@ GOOSE_IMPL void TypeCheck::MustFit(Val &v, Node *n, TypeExpr *dt) {
 // roots).
 GOOSE_IMPL bool TypeCheck::FitsAt(Val &v, TypeExpr *dt) {
     if (!dt->lq && !(v.type && v.type->lq)) return FitsPlain(v, dt);
-    // Linear values (docs/design/ownership.md): a destination that is not
+    // Linear values (§5.5): a destination that is not
     // linear borrows a linear value, as its plain type. A linear destination
     // takes a linear value, a null or a [], which hold nothing, and in a
     // trusted fn a plain value, whose obligation begins there.
@@ -1070,7 +1126,7 @@ GOOSE_IMPL bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
     }
     // The null literal fits any optional (plain or relative).
     if (v.isnull) {
-        if (dt->kind == TY_REF && dt->ref->optional) { v.type = dt; return true; }
+        if (IsOptional(dt) || IsIndexOpt(dt)) { v.type = dt; return true; }
         fitfail = cat("null is only a value of optional types, not ", TypeStr(dt));
         return false;
     }
@@ -1218,6 +1274,12 @@ GOOSE_IMPL bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
     // `const` is added implicitly, and a copy of a const value is a fresh
     // one. A reference's or slice's own qualifier is about its pointee.
     if (IsRefOrSlice(dt) ? TypeEq(t, dt) : TopConstEq(t, dt)) { v.type = dt; return true; }
+    // An optional index is no number, and an index only once it is known
+    // not to be null.
+    if (IsIndexOpt(t) && (IsIntT(dt) || dt->kind == TY_FLT) && !IsIndexOpt(dt)) {
+        fitfail = OptIndexWhy(fitnode, t);
+        return false;
+    }
     switch (dt->kind) {
         case TY_INT:
             if (t->kind != TY_INT) return false;
@@ -1226,8 +1288,8 @@ GOOSE_IMPL bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
             // constant, and no computed value, says anything about the
             // array's length (§3.11).
             if (dt->ix) {
-                if (t->ix && t->ix->arr == dt->ix->arr && (dt->ix->upto || !t->ix->upto) &&
-                    ImplicitInt(t->intstorage, dt->intstorage)) {
+                if (IndexFits(t, dt)) {
+                    v.someindex = IsIndexOpt(dt) && (v.someindex || !IsIndexOpt(t));
                     v.type = dt;
                     return true;
                 }
@@ -1404,13 +1466,108 @@ GOOSE_IMPL string TypeCheck::ConstStr(const Val &v) {
     return v.uns ? cat((uint64_t)v.ival) : cat(v.ival);
 }
 
+// A conjunct of a `requires` clause (§7.17), checked as the condition it is:
+// a comparison of what the bounds analysis reads at every call (BCE::TermOf,
+// BCE::LenTermOf), so that a caller that keeps to it can be shown to. Or one
+// of the `ensures` clause of `promiser` (§7.18), which it reads at a return,
+// and again after every call: what it names is then the same at both.
+GOOSE_IMPL void TypeCheck::CheckRequirement(const Requirement *req, Node *cond,
+                                        const FnSpec *promiser) {
+    auto refuse = [&](Node *n, string_view what) {
+        dumpwritten = true;
+        string text;
+        n->Dump(text, 0);
+        dumpwritten = false;
+        if (text.starts_with("(") && text.ends_with(")")) text = text.substr(1, text.size() - 2);
+        if (auto nl = text.find('\n'); nl != string::npos) text = cat(text.substr(0, nl), " …");
+        Error(n, cat("fn ", req->sf->qname, "'s ", promiser ? "ensures" : "requires", " clause: `",
+                     text, "` is ", what,
+                     "; a clause is comparisons of integer variables, constants and array "
+                     "lengths, joined by && ",
+                     promiser ? "(§7.18)" : "(§7.17): assert any other condition in the body"));
+    };
+    auto arrays = [&](Node *n) {
+        for (; !Is<Ident>(n); n = Is<Dot>(n)->obj)
+            if (auto d = Is<Dot>(n); !d || !d->IsField()) return false;
+        return true;
+    };
+    auto isresult = [&](const VarDef *v) {
+        return promiser && find(promiser->results.begin(), promiser->results.end(), v) !=
+                               promiser->results.end();
+    };
+    // Refuses n where a caller cannot name what it reads once the call has
+    // returned: an integer variable, or the length of what `n` is.
+    auto lasting = [&](Node *n, Node *read, string_view of) {
+        if (!promiser) return;
+        auto inner = n;
+        while (auto d = Is<Dot>(inner)) inner = d->obj;
+        auto v = Is<Ident>(inner)->vdef;
+        if (!v) return;
+        if (isresult(v) && inner != n) refuse(read, cat(of, "a field of a result"));
+        if (!v->isparam || v->ownerspec != promiser) return;
+        if (v->isvar)
+            refuse(read, cat(of, "a var parameter, which its body may assign"));
+        if (inner != n && v->type->kind != TY_REF)
+            refuse(read, cat(of, "a field of a parameter passed by value, which is the body's own"));
+        if (v->type->kind == TY_ARRAY && v->type->arr->akind != A_FIXED)
+            refuse(read, cat(of, "an array passed by value, which is the body's own"));
+    };
+    function<void(Node *)> operand = [&](Node *n) {
+        if (auto d = Is<Dot>(n)) {
+            if (d->member == B_LEN) {
+                if (!arrays(d->obj)) refuse(n, "not the length of a variable or a field of one");
+                lasting(d->obj, n, "the length of ");
+                return;
+            }
+            if (d->member == B_CAP) refuse(n, "a capacity");
+        }
+        if (!n->exprtype || n->exprtype->kind != TY_INT) refuse(n, "not an integer");
+        if (Is<IntLit>(n)) return;
+        if (auto id = Is<Ident>(n)) {
+            if (id->vdef && id->vdef->type && id->vdef->type->kind == TY_REF)
+                refuse(n, "read through a reference");
+            lasting(n, n, "");
+            return;
+        }
+        if (auto u = Is<Unary>(n); u && u->op == T_MINUS) return operand(u->child);
+        if (auto ac = Is<AsCast>(n)) return operand(ac->child);
+        if (auto b = Is<Binary>(n)) {
+            switch (b->op) {
+                case T_PLUS: case T_MINUS: case T_MUL: case T_DIV: case T_MOD:
+                case T_BITAND: case T_SHL: case T_SHR:
+                    operand(b->left);
+                    operand(b->right);
+                    return;
+                default: break;
+            }
+        }
+        refuse(n, Is<Dot>(n) ? "read out of a field" : Is<Index>(n) ? "read out of an element"
+                  : Is<Call>(n) ? "the result of a call" : "not arithmetic the analysis follows");
+    };
+    auto b = Is<Binary>(cond);
+    switch (b ? b->op : T_EOF) {
+        case T_LT: case T_LTEQ: case T_GT: case T_GTEQ: case T_EQ: case T_NEQ:
+            operand(b->left);
+            operand(b->right);
+            return;
+        default: refuse(cond, "not a comparison");
+    }
+}
+
 // Conditions: bool, or an optional (§3.8 truthiness + narrowing). Plain
 // references decay (a bool& condition reads its pointee); an already
 // narrowed optional stays a valid (trivially true) test.
-GOOSE_IMPL Val TypeCheck::CheckCond(Node *n) {
+GOOSE_IMPL Val TypeCheck::CheckCond(Node *&n) {
     DestScope ds(*this, Dest {});
     FlagScope rs(inreturn, false);
     auto v = CheckV(n, nullptr);
+    // The test reads what a reference names, as an operand would.
+    if (IsIntT(DecayedType(v))) n->exprtype = DecayedType(v);
+    if (TestOptIndex(n, v)) {
+        v = Val {};
+        v.type = ast.booltype;
+        return v;
+    }
     auto id = Is<Ident>(n);
     auto narrowedopt = id && id->vdef && IsOptional(id->vdef->type) && id->vdef->narrowed;
     if (!narrowedopt) v = DecayRef(v);
@@ -1428,6 +1585,12 @@ GOOSE_IMPL TypeExpr *TypeCheck::UnifyBranch(TypeExpr *a, TypeExpr *b, Node *at, 
     if (!b) return a;
     if (TypeEq(a, b)) return a;
     if (TopConstEq(a, b)) return a->cq ? a : b;   // Read-only in one branch: in both.
+    if (IsIndexOpt(a) || IsIndexOpt(b)) {
+        if (IndexFits(a, b)) return b;
+        if (IndexFits(b, a)) return a;
+        if (!wantvalue) return ast.voidtype;
+        Error(at, cat("branches have mismatched types: ", TypeStr(a), " vs ", TypeStr(b)));
+    }
     if (a->kind == TY_INT && b->kind == TY_INT && (a->ix || b->ix)) {
         // Index or bound types of one array join at the wider width, as a
         // bound if either is one; anything else joins as the plain
@@ -1513,6 +1676,11 @@ GOOSE_IMPL Val TypeCheck::CheckRefOf(Unary *x) {
 // reference).
 GOOSE_IMPL void TypeCheck::NoteWritableRef(VarDef *d, Node *at) {
     if (!d->refwrite) d->refwrite = at;
+    if (d->narrowuse)
+        Error(at, cat(d->name, " is bound to a writable reference here, through which it may "
+                      "become null, while its use at ", Where(d->narrowuse->line), " relies on "
+                      "the test that showed it is not (§3.11); bind the reference to a copy of "
+                      "it, or test a copy"));
     if (d->nonneguse)
         Error(at, cat(d->name, " is bound to a writable reference here, through which it may "
                       "become negative, while the comparison with a u64 at ",
@@ -1812,11 +1980,19 @@ GOOSE_IMPL Val TypeCheck::CheckRefIdentity(Binary *b) {
     // side is a reference (plain or optional) or null, or storage taken
     // by reference as a `.=` binding takes it; the pointee types agree.
     auto lv = CheckV(b->left, nullptr);
+    auto nooptindex = [&](const Val &v) {
+        if (IsIndexOpt(v.type))
+            Error(b, cat(TName(b->op), " compares references by address, and a ", TypeStr(v.type),
+                         " is a value: compare it with ", b->op == T_DOTEQ ? "==" : "!=",
+                         " (§3.11)"));
+    };
+    nooptindex(lv);
     if (lv.lvalue && !IsRefOrSlice(lv.type)) {
         b->left = AutoRef(b->left, lv, false);
         RecordVal(b->left, lv);
     }
     auto rv = CheckV(b->right, nullptr);
+    nooptindex(rv);
     if (rv.lvalue && !IsRefOrSlice(rv.type))
         b->right = AutoRef(b->right, rv, false);
     b->left->exprtype = lv.type;
@@ -1904,10 +2080,38 @@ GOOSE_IMPL Val TypeCheck::CheckBinaryResult(Binary *b, Val &lv, Val &rv, const F
             auto othernode = lv.isnull ? b->right : b->left;
             auto &other = lv.isnull ? rt : lt;
             auto oid = Is<Ident>(othernode);
-            auto narrowedopt = oid && oid->vdef && IsOptional(oid->vdef->type);
-            if (!IsOptional(other) && !narrowedopt && !(lv.isnull && rv.isnull))
+            auto narrowedopt = oid && oid->vdef &&
+                               (IsOptional(oid->vdef->type) || IsIndexOpt(oid->vdef->type));
+            if (!IsOptional(other) && !IsIndexOpt(other) && !narrowedopt &&
+                !(lv.isnull && rv.isnull))
                 Error(b, cat("only optionals compare against null, not ",
                              TypeStr(other)));
+            // Lane comparisons use the operands' values directly, so the
+            // null must have its index width and all-ones representation, and
+            // one a construct or a block gives the type it is compared as.
+            auto t = LoadType(narrowedopt ? oid->vdef->type : other);
+            auto null = lv.isnull ? b->left : b->right;
+            if (IsIndexOpt(t) || !Is<NullLit>(null)) {
+                null->exprtype = t;
+                RetypeBranches(null, t);
+            }
+            return v;
+        }
+        // An optional index equals an index of its array, or another
+        // optional one: null equals only null (§3.11).
+        if (IsIndexOpt(lt) || IsIndexOpt(rt)) {
+            auto l = LoadType(b->left->exprtype), r = LoadType(b->right->exprtype);
+            if (!IsIndexT(l) || !IsIndexT(r) || l->ix->arr != r->ix->arr ||
+                l->ix->upto || r->ix->upto ||
+                (l->ix->opt && r->ix->opt && l->intstorage != r->intstorage))
+                Error(b, cat("cannot compare ", TypeStr(l), " with ", TypeStr(r),
+                             ": an optional index equals only null, or an index of the same "
+                             "array (§3.11)"));
+            // Comparison runs at the operands' common width. Even a wider
+            // index of this array cannot equal the optional's null.
+            if (l->intstorage != r->intstorage)
+                RetypeOperands(b->left, b->right, lv, rv,
+                               ast.NoIndex(ImplicitInt(l->intstorage, r->intstorage) ? r : l));
             return v;
         }
         if (!numeric(lt) || !numeric(rt)) {
@@ -1979,6 +2183,7 @@ GOOSE_IMPL Val TypeCheck::CheckBinaryResult(Binary *b, Val &lv, Val &rv, const F
         if (TypeEq(lt, rt) && ElementwiseOK(lt)) {
             Val v;
             v.type = lt;
+            v.Set(TempRoot(), false);
             return v;
         }
         if ((b->op == T_MUL || b->op == T_DIV) && numeric(lt) != numeric(rt)) {
@@ -1991,6 +2196,7 @@ GOOSE_IMPL Val TypeCheck::CheckBinaryResult(Binary *b, Val &lv, Val &rv, const F
                 RetypeOperand(sn, sv, scalar);
                 Val v;
                 v.type = aggregate;
+                v.Set(TempRoot(), false);
                 return v;
             }
         }
@@ -2226,6 +2432,7 @@ GOOSE_IMPL Val TypeCheck::NumericUnary(Unary *u, const Val &cv, bool trial) {
                     return fail(cat("cannot negate a value of type ", TypeStr(t),
                                     ", which holds the unsigned type ", TypeStr(leaf)));
                 r.type = t;
+                r.Set(TempRoot(), false);
             } else {
                 return fail(cat("cannot negate a value of type ", TypeStr(t)));
             }
@@ -2384,9 +2591,8 @@ GOOSE_IMPL bool TypeCheck::Converts(const Val &v, TypeExpr *t) {
     auto vt = LoadType(v.type);
     if (t->kind == TY_INT) {
         if (vt->kind != TY_INT) return false;
-        if (t->ix)
-            return vt->ix && vt->ix->arr == t->ix->arr && (t->ix->upto || !vt->ix->upto) &&
-                   ImplicitInt(vt->intstorage, t->intstorage);
+        if (t->ix) return IndexFits(vt, t);
+        if (IsIndexOpt(vt)) return false;
         if (vt->intstorage == t->intstorage) return true;
         if (v.ck == CK_INT || (v.litint && t->intstorage != IS_VARINT))
             return v.litint ? ConstsFit(v, t->intstorage)
@@ -2395,7 +2601,7 @@ GOOSE_IMPL bool TypeCheck::Converts(const Val &v, TypeExpr *t) {
         return ImplicitInt(vt->intstorage, t->intstorage);
     }
     if (t->kind != TY_FLT) return false;
-    if (vt->kind == TY_INT) return true;
+    if (vt->kind == TY_INT) return !IsIndexOpt(vt);
     if (vt->kind != TY_FLT) return false;
     return vt->fltstorage == t->fltstorage || (IsF32(t) ? LitFloat(v) : IsF32(vt));
 }
@@ -2503,6 +2709,10 @@ GOOSE_IMPL void TypeCheck::FollowCast(Node *n, const CastAlt &a, const Val &tv, 
 // keeping the type as the reader meets it first.
 GOOSE_IMPL void TypeCheck::JudgeBinaryCasts(Binary *b, Node *l, Node *r, const Val &lv,
                                         const Val &rv, const Val &v, TypeExpr *ct) {
+    if (castalts.empty()) return;
+    auto itl = castalts.find(l);
+    auto itr = castalts.find(r);
+    if (itl == castalts.end() && itr == castalts.end()) return;
     auto cmp = v.type->kind == TY_BOOL;
     auto same = [&](const Val &tv, TypeExpr *tct) {
         return tv.type && (cmp ? SameNum(tct, ct) : SameNumVal(tv, v));
@@ -2510,12 +2720,11 @@ GOOSE_IMPL void TypeCheck::JudgeBinaryCasts(Binary *b, Node *l, Node *r, const V
     CastAlt alts[2];
     Val tvs[2];
     TypeExpr *tcts[2] = { nullptr, nullptr };
-    bool has[2], alone[2] = { false, false };
+    bool has[2] = { itl != castalts.end(), itr != castalts.end() };
+    bool alone[2] = { false, false };
     for (auto s = 0; s < 2; s++) {
-        auto it = castalts.find(s ? r : l);
-        has[s] = it != castalts.end();
         if (!has[s]) continue;
-        alts[s] = it->second;
+        alts[s] = (s ? itr : itl)->second;
         tvs[s] = NumericBinary(b, s ? lv : alts[s].alt, s ? alts[s].alt : rv, tcts[s], true);
         alone[s] = same(tvs[s], tcts[s]) && Reaches(alts[s], tcts[s], false);
     }
@@ -2541,6 +2750,7 @@ GOOSE_IMPL void TypeCheck::JudgeBinaryCasts(Binary *b, Node *l, Node *r, const V
 // u's operand's followed cast, judged by u's value without it, as an
 // operator's are (JudgeBinaryCasts).
 GOOSE_IMPL void TypeCheck::JudgeUnaryCast(Unary *u, Node *c, const Val &r) {
+    if (castalts.empty()) return;
     auto it = castalts.find(c);
     if (it == castalts.end()) return;
     auto a = it->second;
@@ -2556,6 +2766,7 @@ GOOSE_IMPL void TypeCheck::JudgeUnaryCast(Unary *u, Node *c, const Val &r) {
 // want of a function of its name is not judged: a function might take it
 // without the cast.
 GOOSE_IMPL void TypeCheck::JudgeCastAt(Node *n, TypeExpr *dt, const Val &v) {
+    if (castalts.empty()) return;
     auto it = castalts.find(n);
     if (it == castalts.end()) return;
     auto a = it->second;
@@ -3265,6 +3476,7 @@ GOOSE_IMPL TypeCheck::LitDeep TypeCheck::CheckInits(StructLit *sl, vector<Field>
                 fi.val = fields[i].defaultval->Clone(ast);
                 fi.fromdefault = true;
             } else if (IsOptional(ftypes[i])) continue;
+            else if (IsIndexOpt(ftypes[i])) fi.val = ast.New<NullLit>(sl->line);
             else if (sl->defaultall) {
                 string why;
                 if (!HasDefault(ftypes[i], why, sl))

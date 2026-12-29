@@ -46,7 +46,7 @@ while ai < args.len {
     }
 }
 
-let tmp = temp_dir() ? 1;
+var tmp: u8[>..] = []; if !temp_dir(tmp) { return 1; }
 
 // Stage 53B (`53B-FAST-ITER`): 4-Scenario Warm-Edit & `z3fn11` Hit-Rate Regression Gate!
 // Verifies on `tools/cli/ggrep.goose` & `tools/cli/gmem.goose` (plus isolated 2-module `dev --bench-edit`):

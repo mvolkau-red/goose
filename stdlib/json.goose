@@ -203,7 +203,7 @@ fn write_field(w: Writer&, key: const u8[:], v: bool) { write_key(w, key); write
 fn is_space(c: u8) -> bool { c <= ' ' && (c == ' ' || c == '\n' || c == '\r' || c == '\t') }
 
 // The first position at or after pos that is not white space (fast path + 8-byte SWAR).
-fn skip_space(text: u8[:], pos: i64) -> i64 {
+fn skip_space(text: u8[:], pos: i64) -> next: i64 ensures next >= pos {
     var p = pos;
     if p < text.len && text[p] > ' ' { return p; }
     let sp = swar::broadcast8(' ');
@@ -214,7 +214,7 @@ fn skip_space(text: u8[:], pos: i64) -> i64 {
         let w = load_le64(text, p);
         let ws = swar::eq8(w, sp) | swar::eq8(w, lf) | swar::eq8(w, cr) | swar::eq8(w, tb);
         let non_ws = ~ws & swar::H8;
-        if non_ws != 0 { return p + swar::first_lane8(non_ws); }
+        if non_ws != 0 { return p + (swar::first_lane8(non_ws) & 7); }
         p += 8;
     }
     while p < text.len && is_space(text[p]) { p++; }
@@ -394,7 +394,7 @@ fn skip_unchecked(r: Reader&) {
 // the position of its closing quote, and whether it holds an escape. -1 if
 // it is unterminated or holds a raw control character. Escapes are passed
 // over unchecked: decode_string or valid_escapes checks them.
-fn scan_string(text: u8[:], at: i64) -> i64, bool {
+fn scan_string(text: u8[:], at: i64) -> end: i64, escaped: bool ensures -1 <= end && end < text.len {
     guard at >= 0 else { return -1, false; }
     var pos = at;
     var escaped = false;
@@ -625,7 +625,7 @@ let MAX_I64: u64 = 9223372036854775807;
 
 // The exponent that follows the 'e' at text[at - 1], and where it ends;
 // end == at when it has no digits.
-fn scan_exponent(text: u8[:], at: i64) -> i64, i64 {
+fn scan_exponent(text: u8[:], at: i64) -> e: i64, end: i64 ensures end >= at {
     var pos = at;
     var neg = false;
     if pos < text.len && (text[pos] == '-' || text[pos] == '+') {
@@ -1807,7 +1807,6 @@ fn ::write_value(f: json::Out&, v: u64) { format(f.out, v); }
 fn ::write_value(f: json::Out&, v: f32) { json::format_number(f.out, v); }
 fn ::write_value(f: json::Out&, v: f64) { json::format_number(f.out, v); }
 fn ::write_value(f: json::Out&, v: bool) { json::format_bool(f.out, v); }
-fn ::write_value(f: json::Out&, v: u8[>..]&) { json::format_string(f.out, v); }
 fn ::write_value(f: json::Out&, v: const u8[>..]&) { json::format_string(f.out, v); }
 fn ::write_value(f: json::Out&, v: const u8[:]) { json::format_string(f.out, v); }
 

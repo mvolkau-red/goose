@@ -42,7 +42,8 @@ fn entry(p: Params) {
         emit("        db_path.append(cfg.db_path[..]);\n");
         emit("        if file_exists(db_path[..]) { preseeded = true; }\n");
         emit("    } else {\n");
-        emit("        let td, ok = temp_dir();\n");
+        emit("        var td: u8[>..] = [];\n");
+        emit("        let ok = temp_dir(td);\n");
         emit("        assert(ok);\n");
         emit("        db_path.append(fs::join(td[..], str(\"goose_web_\", pid(), \".sqlite\")[..])[..]);\n");
         emit("        own_db = true;\n");

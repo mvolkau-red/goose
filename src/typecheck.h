@@ -63,6 +63,8 @@
 // are typecheck_nodes.h.
 #pragma once
 
+#include <climits>
+
 #include "type_queries.h"
 
 namespace goose {
@@ -119,6 +121,14 @@ struct TypeCheck {
     // checks (CanHoldViewInto, HeldViews) ask of the same few types for
     // every holder in scope at every shrink they judge.
     unordered_map<TypeExpr *, vector<TypeExpr *>> reachedthrough;
+    // HoldsPlainRef's answers for complete type graphs: shrink scans ask it of
+    // every variable in scope on every shrink, and a nested value-struct DAG
+    // otherwise walks shared field types repeatedly.
+    flat_map<TypeExpr *, bool> holdsplainref;
+    // The globals RootCandidates has to ask about for a pointee of each type,
+    // once every one is checked: those whose storage can hold it, and those
+    // it may be reached through. In declaration order.
+    flat_map<TypeExpr *, vector<pair<VarDecl *, VarDef *>>> globalcands;
     bool library = false;   // Built for a C host (--header): fn main() is optional.
     bool nomain = false;    // Checking only: a file without fn main() is checked on its own.
     bool skip_unreached = false; // Internal #run/comptime sub-compiles skip unused stdlib checks.
@@ -303,6 +313,39 @@ struct TypeCheck {
         LinearFlow flow;
         bool operator==(const LinearEntry &) const = default;
     };
+    // The slots of one step of a path that were written (Fill): elements of a
+    // fixed array by index, or fields of a struct by place. They run from the
+    // sum of `terms`, each a loop's binder times a factor, plus `lo` up to
+    // that sum plus `hi`, of the `size` there are.
+    struct FillSlots {
+        vector<pair<VarDef *, int64_t>> terms;
+        int64_t lo = 0;
+        int64_t hi = 0;
+        int64_t size = 0;
+        bool operator==(const FillSlots &) const = default;
+    };
+    // A part of a local not assigned yet that every path here has written
+    // (typecheck_fill.h): what a path through one slot of each step reaches.
+    struct Fill {
+        VarDef *var = nullptr;
+        vector<FillSlots> path;
+        bool operator==(const Fill &) const = default;
+    };
+    // A read of a part of a local that earlier iterations of a loop may have
+    // written, judged where the loop ends.
+    struct FillNeed {
+        Fill fill;
+        Node *at = nullptr;
+    };
+    // A `for` whose iterations a constant range or a fixed array's length
+    // counts, from `lo` up to `hi`, by `binder`: null for any other.
+    struct FillLoop {
+        VarDef *binder = nullptr;
+        int64_t lo = 0;
+        int64_t hi = 0;
+        bool par = false;
+        vector<FillNeed> needs;
+    };
     struct FlowState {
         small_vector<FlowEntry, 16> locals;
         // Those of `locals` that carry an obligation (VarDef::linear,
@@ -314,6 +357,7 @@ struct TypeCheck {
         bool reachable = true;
         // The body's kills in force (BodyState::kills).
         vector<Kill> kills;
+        vector<Fill> fills;   // As BodyState::fills.
         bool operator==(const FlowState &) const = default;
     };
     // The destination of the value under construction (for reference stores):
@@ -527,6 +571,7 @@ struct TypeCheck {
     void NoteWrite(const Roots &r, VarDef *basevar);
     void NoteOuterRead(VarDef *vd);
     void NoteEffect(int bits);
+    SFunction *Writer();
     void PropagateEffects(FnSpec *callee);
     void NoteOpaque();
     void CheckParBody(ForLoop *x, ParBody &pb);
@@ -538,7 +583,7 @@ struct TypeCheck {
     bool LeadsToWritableSlot(TypeExpr *t);
     void ParSlotLoaded(const Roots &slot, Prov &view, Node *at);
     void NoteOuterLoads(const Roots &r);
-    Roots ReachHeld(const Roots &held, bool distinct = false);
+    Roots ReachHeld(const Roots &held, bool followbounds = false);
     vector<RootAlt> ParAlts(const Roots &r);
     bool NamedBefore(VarDef *x, VarDef *y);
     void NoteLoaded(Prov &p, Node *at);
@@ -713,8 +758,9 @@ struct TypeCheck {
     vector<VarDef *> vars;                            // All in-scope variables, all frames.
     vector<pair<int, SFunction *>> localfns;          // Nested fns, with their scope index.
     // The overload sets of nested functions bound as function values
-    // (FnValBind::set): one copy of each, so that equal sets compare equal.
-    std::set<vector<SFunction *>> localfnsets;
+    // (FnValBind::set), and those `return ... from` names (FnSpec::Need): one
+    // copy of each, so that equal sets compare equal.
+    std::set<vector<SFunction *>> fnsets;
     int scopeserial = 0;
     deque<DeclSite> declsites;
     // The latest declaration site of each nested function, by the
@@ -804,11 +850,12 @@ struct TypeCheck {
     // ------------------------------------------------------------------
     // Errors, with the compile-time instantiation chain (§7.7).
 
-    string Where(Line l) {
+    static string Where(const Ast &ast, Line l) {
         if (l.fileidx < 0 || l.fileidx >= (int)ast.sources.size()) return "?";
         auto [file, line] = ast.PlaceOf(l.fileidx, l.line);
         return cat(file, ":", line);
     }
+    string Where(Line l) { return Where(ast, l); }
 
     // Whether declared type t names type variable `name` where Subst replaces
     // it, so that the substituted type shows what the variable is bound to.
@@ -912,6 +959,21 @@ struct TypeCheck {
         }
     }
 
+    static bool ShowFrame(vector<Diagnostic::Related> &out, int nth, int chain) {
+        if (chain <= MAXCHAIN || nth <= MAXCHAIN / 2 || nth > chain - MAXCHAIN / 2) return true;
+        if (nth == MAXCHAIN / 2 + 1)
+            out.push_back({ {}, cat("... ", chain - MAXCHAIN, " more instantiations") });
+        return false;
+    }
+
+    static Diagnostic::Related Instantiation(const Ast &ast, SFunction *sf, FnSpec *sp, Line call) {
+        string s = sf->isthread ? "in thread_fn " : "in fn ";
+        if (!sp) Append(s, sf->qname, "()");
+        else DumpInstance(ast, s, sf, sp->argtypes, sp->litparams, sp->bindings, sp->fnvals);
+        Append(s, " instantiated from ", Where(ast, call));
+        return { LocOf(call), std::move(s) };
+    }
+
     // The compile-time call path, innermost first: one entry per
     // instantiation, at the call that made it.
     void InstantiationChain(vector<Diagnostic::Related> &out, string_view lasttrace = {}) {
@@ -939,12 +1001,7 @@ struct TypeCheck {
                 continue;
             }
             if (!f.sf || f.isfunval) continue;
-            nth++;
-            if (chain > MAXCHAIN && nth > MAXCHAIN / 2 && nth <= chain - MAXCHAIN / 2) {
-                if (nth == MAXCHAIN / 2 + 1)
-                    out.push_back({ {}, cat("... ", chain - MAXCHAIN, " more instantiations") });
-                continue;
-            }
+            if (!ShowFrame(out, ++nth, chain)) continue;
             if (f.sf->coro) {
                 // A coroutine's body, checked as its resume function: for a
                 // resume, or to lay out its frame for whatever first needed
@@ -969,12 +1026,7 @@ struct TypeCheck {
                 if (layout) break;
                 continue;
             }
-            string s = f.sf->isthread ? "in thread_fn " : "in fn ";
-            if (!f.spec) Append(s, f.sf->qname, "()");
-            else DumpInstance(s, f.sf, f.spec->argtypes, f.spec->litparams, f.spec->bindings,
-                              f.spec->fnvals);
-            Append(s, " instantiated from ", Where(f.callline));
-            out.push_back({ LocOf(f.callline), std::move(s) });
+            out.push_back(Instantiation(ast, f.sf, f.spec, f.callline));
         }
     }
 
@@ -982,10 +1034,10 @@ struct TypeCheck {
     // bindings of type variables a parameter type names; the others are
     // listed, and so are the bound function values (`size<T = f64>()`,
     // `apply<F = wide>(i64)`), or distinct specializations would print alike.
-    void DumpInstance(string &s, SFunction *sf, const vector<TypeExpr *> &argtypes,
-                      const vector<int> &litparams,
-                      const vector<pair<string_view, TypeExpr *>> &bindings,
-                      const vector<pair<string_view, FnValBind>> &fnvals) {
+    static void DumpInstance(const Ast &ast, string &s, SFunction *sf,
+                             const vector<TypeExpr *> &argtypes, const vector<int> &litparams,
+                             const vector<pair<string_view, TypeExpr *>> &bindings,
+                             const vector<pair<string_view, FnValBind>> &fnvals) {
         s += sf->qname;
         auto listed = false;
         auto item = [&](string_view n) {
@@ -998,7 +1050,7 @@ struct TypeCheck {
                 item(n);
                 auto fv = fb.fv;
                 if (fb.named) s += fb.named->qname;
-                else if (fv) Append(s, "{block at ", Where(fv->line), ":", fv->line.col, "}");
+                else if (fv) Append(s, "{block at ", Where(ast, fv->line), ":", fv->line.col, "}");
                 else s += "?";
             }
             auto named = false;
@@ -1021,7 +1073,7 @@ struct TypeCheck {
     }
 
     // A type as a diagnostic shows it: cut short past any useful length.
-    void DumpShort(string &s, const TypeExpr *t) {
+    static void DumpShort(string &s, const TypeExpr *t) {
         auto limit = s.size() + 200;
         t->Dump(s, limit);
         if (s.size() > limit) {
@@ -1601,6 +1653,11 @@ struct TypeCheck {
     Val CheckDefaultInit(Node *&n, TypeExpr *ft, TypeExpr *owner, const StructLit *sl,
                          const Field &field);
     Call *DefaultCall(TypeExpr *t, Line line);
+    // The default of a fixed-size element, built per element.
+    Node *DefaultElem(TypeExpr *t, Line line) {
+        if (IsIndexOpt(t)) return ast.New<NullLit>(line);
+        return DefaultCall(t, line);
+    }
     Node *DefaultValue(TypeExpr *t, Line line);
     SizeClass ClassOf(TypeExpr *t);
     SFunction *TextFn();
@@ -1608,9 +1665,10 @@ struct TypeCheck {
     bool Reaches(TypeExpr *t, const function<bool(TypeExpr *)> &pred);
     bool HoldsIndexT(TypeExpr *t, bool growonly = false);
     bool HoldsPlainRef(TypeExpr *t);
+    bool HoldsPlainRefWalk(TypeExpr *t);
     bool HasDefault(TypeExpr *t, string &why, const Node *at = nullptr);
 
-    // Linear values (docs/design/ownership.md). A type holds an obligation
+    // Linear values (§5.5). A type holds an obligation
     // where it is `linear` or holds a `linear` value by value; a slot of such a
     // type can be emptied where every `linear` value in it is an optional
     // reference or a slice, whose null or empty value holds nothing.
@@ -1619,7 +1677,7 @@ struct TypeCheck {
     void ValidateLinear(TypeExpr *t, Line l, int pos);
     void ValidateLinearField(TypeExpr *ft, const Field &f, string_view owner, Line l, bool root);
 
-    // Serialization (docs/design/serialization.md): what to_bytes will write
+    // Serialization (spec §12): what to_bytes will write
     // out, and the stricter question of what from_bytes can verify its way
     // back to. Both walk the element type; `why` explains a refusal.
     bool ImageSafe(TypeExpr *t, string &why);
@@ -1630,6 +1688,28 @@ struct TypeCheck {
     // later whole-value assignment fully constructs it.
     bool UninitOK(TypeExpr *t) { return ClassOf(t) == SC_FIXED; }
     bool SafeUninitAccess(TypeExpr *t);
+
+    // Locals filled in place (typecheck_fill.h). `fillused` is set by the first
+    // one declared: a program without any pays a test per path.
+    bool fillused = false;
+    static Ident *PathStart(Node *n);
+    bool FilledInPlace(TypeExpr *t);
+    bool FillIndex(Node *n, FillSlots &s);
+    TypeExpr *FillPath(Node *n, Fill &f, Ident *&root, bool &exact);
+    static bool CountsBy(const FillSlots &s, const FillLoop &l);
+    static int64_t SpanLoop(FillSlots &s, const FillLoop &l);
+    bool FillWithin(FillSlots a, const FillSlots &b);
+    bool IsFilled(const vector<Fill> &fills, const Fill &f);
+    bool AddFill(vector<Fill> &fills, Fill f);
+    void NoteFill(Fill f);
+    void NoteFillWrite(Node *n);
+    Ident *FilledRoot(Node *n);
+    bool AwaitFill(const FillNeed &need, size_t loops);
+    bool FilledEarlier(const Fill &read, const FillLoop &l, const vector<Fill> &each);
+    void BeginFillLoop(ForLoop *x);
+    void EndFillLoop(Scope &sc);
+    vector<Fill> JoinFills(const FlowState &a, const FlowState &b);
+    [[noreturn]] void NotFilled(VarDef *vd, Node *at);
 
     // ------------------------------------------------------------------
     // `var out = [];` (§4.2): a grow-only array whose element type is still
@@ -1752,6 +1832,7 @@ struct TypeCheck {
     // shrink leaves valid (CanHoldViewInto).
     bool pathslive = false;
     bool checkowncall = false;
+    bool HasRawViewed(TypeExpr *t);
     void CheckLinearConsumeBorrows(VarDef *vd, const char *op, Node *at);
     void CheckLinearPlaceBorrows(const LVal &lv, TypeExpr *t, const char *op, Node *at);
     struct PathsScope {
@@ -1805,6 +1886,7 @@ struct TypeCheck {
                    : ClassOf(t) != SC_FIXED;
     }
     Roots ProjectRoots(const Roots &parents, TypeExpr *t, int field);
+    void StepIntoField(Prov &p, TypeExpr *t, int field);
     bool DifferentComponents(VarDef *a, bool within_a, VarDef *b, bool within_b) {
         return within_a && within_b && a && b && a->componentbase && b->componentbase &&
                a->componentfield != b->componentfield && TypeEq(a->componentbase, b->componentbase);
@@ -1969,6 +2051,14 @@ struct TypeCheck {
     }
     void MergeFlow(const FlowState &a, const FlowState &b);
     void NarrowCond(Node *cond, bool sense, bool linearonly = false);
+    // vd, an optional index known not to be null, is an index until it is
+    // assigned (§3.11). That holds of a local no writable reference names:
+    // a write through one, or by a call to a global, is not followed.
+    void NarrowIndex(VarDef *vd, Line at) {
+        auto t = vd->type;
+        if (!t || !IsIndexOpt(t) || vd->narrowed || vd->isglobal || vd->refwrite) return;
+        SetNarrowed(vd, ast.IndexTypeOf(t->intstorage, t->ix->arr, false, at));
+    }
 
     void KillNarrow(VarDef *vd) {
         vd->narrowed = nullptr;
@@ -2018,8 +2108,40 @@ struct TypeCheck {
     static EnvRead EnvReadOf(VarDef *vd);
     static bool EnvIs(const VarDef *vd, const EnvRead &r);
     void NoteEnvRead(VarDef *vd);
+    void JoinOpenStores(VarDef *vd);
+    void JoinScannedStores();
+    vector<OpenArg> OpenArgsOf(const vector<Val> &args);
+    void KeepOpenArgs(FnSpec *spec, const vector<Val> &args);
+    // What a value stored in an open call is, as the frame `home` around that
+    // call names it (MapOpenValue).
+    struct OpenValue {
+        Roots roots;
+        bool byteview = false;
+        bool freshview = false;
+        // The storage whose contents were followed so far, and the values
+        // mapped at each frame: each once, as the arguments of many calls
+        // may lead to the same.
+        set<VarDef *> followed;
+        vector<pair<RootAlt, int>> mapped;
+    };
+    void MapOpenValue(RootAlt a, int fi, int home, OpenValue &out);
+    // A place a store in an open call went to, as the frame around it names
+    // it: the fields of root structs `path` leads through, from `root` on.
+    struct OpenPlace {
+        VarDef *root = nullptr;
+        bool exact = false;
+        vector<VarDef *> path;
+        bool operator==(const OpenPlace &) const = default;
+    };
+    vector<OpenPlace> MapOpenPlace(const StoreEvent &e, int fi, int home);
+    // The records JoinOpenStores is bringing up to date, outermost first;
+    // whether one of them read another as it stood so far; and whether any
+    // grew.
+    vector<VarDef *> joining;
+    bool joinpartial = false;
+    bool joingrew = false;
     void NoteCalleeEnvReads(FnSpec *callee);
-    bool EnvUnchanged(const FnSpec *spec);
+    bool EnvUnchanged(const FnSpec *spec, set<VarDef *> &joined);
     void ShareCycleEnvReads(FnSpec *head);
     bool ShareCycleEffects(FnSpec *head);
     void RecordEnvExits(FnSpec *spec);
@@ -2246,6 +2368,24 @@ struct TypeCheck {
                        const ReadBack *contents = nullptr, bool slotread = false,
                        bool inplace = false);
     bool ContentsReadBack(VarDef *h, TypeExpr *of, Roots &out);
+    bool HeldViewsAt(const RootAlt &at, TypeExpr *t, Roots &out);
+    // A checked body serves later calls too, after a store to a global it
+    // read. Across checks a global is identified by its declaration index
+    // and a root struct's component by its path under that declaration.
+    using GlobalViews = set<pair<int, string>>;
+    GlobalViews &globalviews;
+    bool hasbyteviews;
+    void NoteByteViewIn(VarDef *v, bool store = true);
+    void NoteByteViewAliases(const StoreEvent &e);
+    bool ByteViewIn(VarDef *r);
+    bool HoldsByteView(VarDef *r, TypeExpr *t);
+    bool HoldsByteView(const Roots &at, TypeExpr *t);
+    bool LoadsByteView(const Prov &p, TypeExpr *t) {
+        return p.byteview || HoldsByteView(p, t);
+    }
+    bool LeadsToByteView(const Roots &at, TypeExpr *t);
+    bool ReachesU8(TypeExpr *t);
+    bool HasByteSlot(TypeExpr *t);
     string ReadBackWhy(const Roots &r);
     bool HoldsByValue(TypeExpr *t, TypeExpr *of, vector<TypeExpr *> &open);
     int ElemArrayPlaces(TypeExpr *t, TypeExpr *of);
@@ -2307,16 +2447,41 @@ struct TypeCheck {
     // What a holder lying where `at` points holds: where it lies in one local
     // holder exactly, no more than what was stored into that local, which its
     // record says (§9.5); anywhere else, whatever outlives the storage there,
-    // with the containers it was read out of where `keepfrom` (Bounds).
-    static Roots HeldAt(const Roots &at, bool keepfrom = false) {
+    // with the containers it was read out of where `keepfrom` (Bounds). A
+    // body nested in the holder's function reads it by this as by its name
+    // (NoteEnvRead).
+    Roots HeldAt(const Roots &at, bool keepfrom = false) {
         auto src = HolderSource(at);
-        if (src && src->heldholder) return src->heldholder->contents;
-        if (src && src->type && !src->isglobal && !IsRefOrSlice(src->type))
+        if (src && src->heldholder) src = src->heldholder;
+        else if (!src || !src->type || src->isglobal || IsRefOrSlice(src->type)) src = nullptr;
+        if (src) {
+            NoteEnvRead(src);
             return src->contents;
+        }
         if (!keepfrom) return Bounds(at);
         Roots r = at;
         r.Weaken();
         return r;
+    }
+    // As HeldAt, for a function that reaches everything lying where `at`
+    // points: in a root struct each field, one of reference or slice type
+    // too, has a record of its own (RootComponent), which the struct's does
+    // not repeat, and which a nested body reads as it does the struct's.
+    Roots HeldInAll(const Roots &at) {
+        auto src = HolderSource(at);
+        if (!src || !src->type || src->isglobal ||
+            (IsRefOrSlice(src->type) && !src->componentowner))
+            return HeldAt(at);
+        Roots held;
+        vector<VarDef *> work { src };
+        while (!work.empty()) {
+            auto v = work.back();
+            work.pop_back();
+            NoteEnvRead(v);
+            held.Add(v->contents);
+            for (auto c : v->components) if (c) work.push_back(c);
+        }
+        return held;
     }
     // A holder that lies in the storage a parameter's class stands for alone
     // (Val::holderfrom) holds views that storage holds: its contents there
@@ -2531,13 +2696,17 @@ struct TypeCheck {
     Val CheckValue(Node *&n, TypeExpr *expected, bool callsite = false, bool branchcopy = false,
                    bool inferred = false);
 
+    // RefArg binds an argument by reference before the callee is known; at a
+    // `const` parameter nothing writes through that reference.
     Val CheckArg(Node *&n, TypeExpr *expected) {
         SlotScope ss(*this, false);
+        if (auto u = Is<Unary>(n); u && u->synth && expected->kind == TY_REF && expected->cq)
+            u->writes = false;
         return CheckValue(n, expected, true);
     }
 
     Val CheckValueAt(Node *&n, TypeExpr *expected, Dest d, bool callsite = false);
-    Val Operand(Node *n, TypeExpr *expected = nullptr);
+    Val Operand(Node *n, TypeExpr *expected = nullptr, bool optindex = false);
 
     string fitfail;  // A specific reason from the last failing FitsAt, if any.
 
@@ -2556,7 +2725,11 @@ struct TypeCheck {
     bool FitsAt(Val &v, TypeExpr *dt);
     bool FitsPlain(Val &v, TypeExpr *dt);
     static string ConstStr(const Val &v);
-    Val CheckCond(Node *n);
+    Val CheckCond(Node *&n);
+    void CheckRequirement(const Requirement *req, Node *cond, const FnSpec *promiser = nullptr);
+    bool TestOptIndex(Node *&n, const Val &v);
+    string OptIndexWhy(Node *at, TypeExpr *t);
+    [[noreturn]] void OptIndexError(Node *at, TypeExpr *t) { Error(at, OptIndexWhy(at, t)); }
     TypeExpr *UnifyBranch(TypeExpr *a, TypeExpr *b, Node *at, bool wantvalue);
     Val VoidVal();
     // The branch-merging checkers below give a construct that diverges on
@@ -2670,9 +2843,15 @@ struct TypeCheck {
     bool Converts(const Val &v, TypeExpr *t);
     // Whether two integer types are alike in being an index or bound type:
     // both plain, or both of one array and kind (§3.11).
-    static bool SameIndex(const TypeExpr *a, const TypeExpr *b) {
-        if (!a->ix || !b->ix) return !a->ix && !b->ix;
-        return a->ix->arr == b->ix->arr && a->ix->upto == b->ix->upto;
+    static bool SameIndex(const TypeExpr *a, const TypeExpr *b) { return SameIndexT(a->ix, b->ix); }
+    // Whether a value of type `from` is implicitly one of index, bound or
+    // optional index type `to` (§3.11): of the same array, no wider, with
+    // nothing `to` cannot hold. Two widths of an optional index have
+    // different nulls, so one is not the other.
+    static bool IndexFits(const TypeExpr *from, const TypeExpr *to) {
+        if (!IsIndexT(from) || !IsIndexT(to) || from->ix->arr != to->ix->arr) return false;
+        if (from->ix->opt) return to->ix->opt && from->intstorage == to->intstorage;
+        return (to->ix->upto || !from->ix->upto) && ImplicitInt(from->intstorage, to->intstorage);
     }
     static bool SameNum(TypeExpr *a, TypeExpr *b) {
         if (!a || !b || a->kind != b->kind) return false;
@@ -2943,9 +3122,10 @@ struct TypeCheck {
     bool ThreadStorable(VarDef *r);
     void Unthread(VarDef *cls, const string &why);
     string CycleStoreError(VarDef *root, const string &more = {});
-    template<typename F> void NeedOnPath(FnSpec *spec, FnSpec *t, Node *at, int n, F step);
+    template<typename F>
+    void NeedOnPath(FnSpec *spec, FnSpec::Need need, Node *at, int n, F step);
     void ValidateNeeds(FnSpec *spec, Node *callnode);
-    void AddNeed(FnSpec *s, FnSpec *t);
+    void AddNeed(FnSpec *s, FnSpec::Need need);
     // The record of a callee a call reads: the callee's own once it is
     // checked, the round before's while it is in progress (a back edge), and
     // none in a cycle's first round.
@@ -2965,8 +3145,10 @@ struct TypeCheck {
     int EnvReach(const MatchInfo &mi);
     void CheckSpecBody(FnSpec *spec, vector<Val> *argvals, Line callline, Call *call = nullptr);
     void RecordReturn(FnSpec *tspec, vector<Val> &vals, Node *at);
+    void CheckPromise(FnSpec *spec);
     void NamedResultCopyWarning(FnSpec *spec);
-    Val RetAltVal(FnSpec *spec, const RootAlt &alt, vector<Val> &argvals, TypeExpr *t, Node *at);
+    Val RetAltVal(FnSpec *spec, const RootAlt &alt, vector<Val> &argvals, TypeExpr *t, Node *at,
+                  bool stored = false);
     int HeldParam(FnSpec *spec, const Val &v);
     Val CallResult(Call *c, FnSpec *spec, vector<Val> &argvals);
     void ReturnThroughCalls(Val &v, int tf, Return *r);
@@ -3038,7 +3220,7 @@ struct TypeCheck {
     bool InDeferBody();
 
     // ------------------------------------------------------------------
-    // Linear values (docs/design/ownership.md; typecheck_linear.h): the obligation
+    // Linear values (§5.5; typecheck_linear.h): the obligation
     // a `linear` value carries, as flow state of the variable holding it.
 
     // Set by the first variable or value that carries one: a program
@@ -3095,7 +3277,7 @@ struct TypeCheck {
     void CheckDefers();
 
     // ------------------------------------------------------------------
-    // Coroutines (docs/design/coroutines.md; typecheck_coro.h).
+    // Coroutines (§7.16; typecheck_coro.h).
 
     // The frame instances made and not laid out yet (SettlePending), the
     // yields the layout checks have counted, and whether the globals are
@@ -3142,7 +3324,7 @@ struct TypeCheck {
     Val CheckLoweredCall(Call *c, SFunction *sf, TypeExpr *expected);
     void CheckVarDecl(VarDecl *vd, bool global);
     void CheckBindingRoot(VarDef *d, const Val &v, Node *at);
-    void CheckCycleInit(VarDef *d, int fi, int calls);
+    void CheckCycleInit(TypeExpr *t, const string &var, int fi, int calls);
     void AssignableClassCheck(TypeExpr *t, Node *at);
     void CheckAssign(Assign *a);
     void RecordLocation(Node *lval, const LVal &held, bool throughref, Line at);
@@ -3271,6 +3453,7 @@ struct TypeCheck {
     // checking a nested literal cannot replace its enclosing literal's facts.
     void NoteLitElem(LitDeep &deep, Node *at, const Val &v, TypeExpr *t);
     void HolderFromLit(Val &v, const LitDeep &deep);
+    bool SameStore(const StoreEvent &o, const StoreEvent &e);
     void AddStoreEvent(const StoreEvent &e);
     void NoteSlotStore(const StoreEvent &e);
     // How NeverStoredError words a grow-shrink array `gs` a value pointing at
@@ -3417,6 +3600,13 @@ struct TypeCheck {
     bool IsClassRoot(VarDef *v) {
         return v && !v->type && !v->isglobal && !IsTemp(v);
     }
+    // Whether v is a reference or slice variable, whose binding says what it
+    // holds. A root struct's field of such a type has a variable that is
+    // never bound (RootComponent): its record of stores says it, as any
+    // holder's does.
+    bool IsBoundVar(VarDef *v) {
+        return v && v->type && IsRefOrSlice(v->type) && !v->componentowner;
+    }
     // Whether arr may be storage at r's depth or outside it, which an inexact
     // root r bounds. A parameter's class stands for the callers' storage,
     // which none of this activation's own variables is, though a
@@ -3478,8 +3668,9 @@ struct TypeCheck {
         bool exact = false;   // root is the array itself, not a bound on its lifetime.
         string what;
         bool shrink = false;
-        // The type of the resizable array grown or shrunk (SoleResizableIn),
-        // null where the checker cannot tell.
+        // The type of the limited array, or of the resizable one
+        // (SoleResizableIn), grown or shrunk, null where the checker cannot
+        // tell.
         TypeExpr *arr = nullptr;
     };
 
@@ -3525,6 +3716,14 @@ struct TypeCheck {
         // The parts of holders emptied on every path here (Kill), part of
         // the flow state, which a branch joins and a loop's head takes.
         vector<Kill> kills;
+        // What is filled of the locals not assigned yet, part of the flow
+        // state too, and the loops open here whose binder an index into one
+        // may count by (typecheck_fill.h).
+        vector<Fill> fills;
+        vector<FillLoop> fillloops;
+        // The identifier that may name a local not assigned yet: the start of
+        // a path being assigned, or of one read where it is filled.
+        Ident *filledroot = nullptr;
         // The linear values made so far that nothing has taken over yet: a
         // call's result, a literal (NoteLinearFresh). One left when its
         // statement ends was dropped (NoLinearDropped).
@@ -3750,7 +3949,8 @@ struct TypeCheck {
     bool recheck_mutated_callee = false;
 
     struct SingleSpecTag {};
-    TypeCheck(SingleSpecTag, Ast &_ast) : ast(_ast), recheck_single(true) {
+    GlobalViews dummy_views;
+    TypeCheck(SingleSpecTag, Ast &_ast) : ast(_ast), globalviews(dummy_views), recheck_single(true) {
         nodevals.reserve(256);
         temproot = ast.NewVarDef();
         temproot->name = "<temporary>";
@@ -3896,7 +4096,11 @@ struct TypeCheck {
     }
 
     TypeCheck(Ast &_ast, bool _library = false, bool _nomain = false, bool _skip_unreached = false)
-        : ast(_ast), library(_library), nomain(_nomain), skip_unreached(_skip_unreached) {
+        : TypeCheck(_ast, _library, _nomain, dummy_views, _skip_unreached) {}
+
+    TypeCheck(Ast &_ast, bool _library, bool _nomain, GlobalViews &views, bool _skip_unreached = false)
+        : ast(_ast), library(_library), nomain(_nomain), skip_unreached(_skip_unreached),
+          globalviews(views), hasbyteviews(!views.empty()) {
         // Per-body entries are recycled on BodyScope exit, so nodevals stays L1-sized.
         nodevals.reserve(256);
         temproot = ast.NewVarDef();
@@ -4062,6 +4266,15 @@ struct TypeCheck {
         CheckRoot([&] { ReportRedundantCasts(); });
         CheckRoot([&] { ReportUnsentQueues(); });
         CheckRoot([&] { CheckDefers(); });
+        if (hasbyteviews) {
+            auto collect = [&](auto &&self, VarDef *v, int index) -> void {
+                if (v->contentbyteview || v->ref.byteview)
+                    globalviews.emplace(index, string(v->name));
+                for (auto c : v->components) if (c) self(self, c, index);
+            };
+            for (auto g : ast.globals)
+                for (auto v : g->defs) collect(collect, v, v->globalindex);
+        }
         if (ast.exemplars) CheckExemplars();
     }
 
@@ -4137,6 +4350,7 @@ struct TypeCheck {
                         scan(c->callee);
                     }
                     for (auto a : c->args) scan(a);
+                    if (c->trailing) scan(c->trailing);
                     return;
                 }
                 case NK_Ident: note_ref(static_cast<Ident *>(x)->name, false); return;
@@ -4174,6 +4388,7 @@ struct TypeCheck {
                 case NK_ConstFor:
                 case NK_FunVal:
                 case NK_FnDecl:
+                case NK_Defer:
                 case NK_While:
                 case NK_ForLoop:
                 case NK_LoopExpr:
@@ -4202,6 +4417,8 @@ struct TypeCheck {
             for (auto cr : sf->const_requires) scan(cr);
             for (auto rq : sf->requires_) scan(rq);
             for (auto eq : sf->ensures_) scan(eq);
+            if (sf->clause) scan(sf->clause);
+            if (sf->promise) scan(sf->promise);
             if (!sf->body) continue;
             cur_owner = sf;
             scan(sf->body);
@@ -4658,10 +4875,6 @@ struct TypeCheck {
     }
 };
 
-// Runs the whole pass. An error in a root is reported and ends that root
-// (TypeCheck::CheckRoot, Ast::errors); one before the roots, or in what the
-// driver asked for (a program without main, a header without an export),
-// throws CompileError.
 void WarnDeprecatedFn(TypeCheck &tc, Node *at, SFunction *sf);
 void WarnDeprecatedValue(TypeCheck &tc, Node *at, const vector<SFunction *> &fns);
 

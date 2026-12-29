@@ -19,7 +19,7 @@ fn fwd_slashes(s: const u8[:]) -> u8[>..] {
     return out;
 }
 
-let tbase = temp_dir() ? 1;
+var tbase: u8[>..] = []; if !temp_dir(tbase) { return 1; }
 let tmp = fs::join(tbase[..], "gs_step7_${pid()}");
 let _ = make_dir(tmp[..]);
 defer { let _ = fs::remove_tree(tmp[..]); }

@@ -771,10 +771,17 @@ struct ContractProver {
     static bool HasClauses(FnSpec *sp) {
         return sp && sp->sf && !sp->isfunval && !sp->lexparent &&
                (sp->body || sp->sf->isextern) &&
-               (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty());
+               (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty() || !sp->promises.empty());
     }
     static bool AnyClauses(Ast &ast) {
-        for (auto sp : ast.fnspecs) if (HasClauses(sp)) return true;
+        for (auto sp : ast.fnspecs) {
+            if (!HasClauses(sp)) continue;
+            // Stdlib upstream `promises` alone do not wake Z3 on contract-free programs;
+            // when Z3 is active, `Snapshot()` still snapshots them via `HasClauses(sp)`.
+            if (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty() ||
+                !ast.StdlibFile(sp->sf->line.fileidx))
+                return true;
+        }
         return false;
     }
 
@@ -935,6 +942,15 @@ struct ContractProver {
             x->Children(ends);
         };
         ends(sp->body);
+        if (!sp->promises.empty() && sp->rets.size() <= 1) {
+            VarDef *rv = (!sp->results.empty() && sp->results[0]) ? sp->results[0] : nullptr;
+            auto ok = names;
+            if (rv) ok.insert(rv);
+            for (auto &pr : sp->promises) {
+                if (!pr.cond || !OnlyNames(pr.cond, ok)) continue;
+                if (auto f = E(pr.cond); IsBool(f)) k.ens.push_back({ f, rv });
+            }
+        }
         k.v2 = st.vals;
         k.l2 = st.lens;
         k.f2 = st.fields;
@@ -1667,7 +1683,7 @@ struct ContractProver {
     bool FnHasPostContract(FnSpec *sp) {
         if (!sp || !sp->sf) return false;
         if (auto it = post_contract_cache.find(sp); it != post_contract_cache.end()) return it->second;
-        bool has = !sp->sf->ensures_.empty();
+        bool has = !sp->sf->ensures_.empty() || !sp->promises.empty();
         if (!has && HasSealedInvariants(ast)) {
             for (auto rt : sp->rets)
                 if (auto si = SealedInvInst(rt); si && MayMutateSealed(si->st, sp->sf)) { has = true; break; }
@@ -2616,7 +2632,7 @@ struct ContractProver {
                     kh.Update(cat("C", ni, ":", is_p ? 1 : 0, has_c ? 1 : 0, has_snap ? 1 : 0, is_tr ? 1 : 0,
                                   IsZ3Opaque(csp) ? 1 : 0, opaque_proved.count(csp) ? 1 : 0,
                                   csp->sf->checkfree ? 1 : 0, ":", Z3FuelOf(csp)));
-                    if (has_c && bce) {
+                    if ((has_c || has_snap) && bce) {
                         auto eit = bce->effects.find(csp);
                         if (eit != bce->effects.end()) {
                             auto &ef = eit->second;
@@ -3362,8 +3378,11 @@ struct ContractProver {
             // a call that stayed a call judges the callee's requires and assumes its ensures;
             // extern fns with only `ensures` do not wake Z3 on contract-free bodies unless bounds mode is on.
             if (auto cl = Is<Call>(x)) {
-                if (cl->spec && HasClauses(cl->spec) &&
-                    (!cl->spec->sf->isextern || !cl->spec->sf->requires_.empty() || bounds > 0)) {
+                bool callee_wakes_z3 = cl->spec && HasClauses(cl->spec) &&
+                    (!cl->spec->sf->requires_.empty() ||
+                     (!cl->spec->sf->isextern && !cl->spec->sf->ensures_.empty()) ||
+                     bounds > 0);
+                if (callee_wakes_z3) {
                     found = true;
                     return;
                 }
@@ -3400,7 +3419,7 @@ struct ContractProver {
         return nullptr;
     }
     void AssumeIndexBound(Z3_ast v, TypeExpr *t) {
-        if (snapping || in_vacuous || !v || !IsBv(v) || !IsIndexT(t) || !t->ix->arr) return;
+        if (snapping || in_vacuous || !v || !IsBv(v) || !IsIndexT(t) || !t->ix->arr || t->ix->opt) return;
         auto a = t->ix->arr;
         auto at = a->type;
         if (!at) return;
@@ -5308,6 +5327,12 @@ struct ContractProver {
                     }
                     auto a = E(call->args[0]);
                     if (IsBool(a)) {
+                        // Upstream `RequireAtEntry` lowers `sf->clause` to `Call(B_ASSERT)` with `call->req`.
+                        // At function entry (`!inl`), a precondition is an assumed caller obligation, not an unproved internal assert.
+                        if (call->req && !inl) {
+                            st.pc.push_back(a);
+                            return true;
+                        }
                         // Never elide an assert vacuously under an UNSAT path condition, nor transitively via unproved asserts.
                         bool proved_assert = IsNoBc(call, call->nobc);
                         if (!proved_assert && !dry &&
@@ -8065,7 +8090,15 @@ struct ContractProver {
                     if (bucket_of(sf->line.fileidx) != 0) continue;
                     if (sf->qname.rfind("__gs", 0) == 0) continue;
                     Append(spec_lock_in, "fn:", sf->qname, "\n");
+                    if (sf->clause) {
+                        string cs; sf->clause->Dump(cs, 0);
+                        Append(spec_lock_in, "req:", cs, "\n");
+                    }
                     for (auto &c_s : sf->requires_src) Append(spec_lock_in, "req:", c_s, "\n");
+                    if (sf->promise) {
+                        string ps; sf->promise->Dump(ps, 0);
+                        Append(spec_lock_in, "ens:", ps, "\n");
+                    }
                     for (auto &c_s : sf->ensures_src) Append(spec_lock_in, "ens:", c_s, "\n");
                     for (auto &nt : sf->notes)
                         if (nt.name.rfind("spec::", 0) == 0 || nt.name == "monoid" || nt.name == "associative" || nt.name == "commutative")
@@ -8253,7 +8286,15 @@ struct ContractProver {
                             Append(hlock_in, "creq:", dump_node_canon(ca->cond), "\n");
                             scan_parsed_calls(ca->cond, sf->ns, sf->line.fileidx, &pnames);
                         }
+                    if (sf->clause) {
+                        Append(hlock_in, "req:", dump_node_canon(sf->clause), "\n");
+                        scan_parsed_calls(sf->clause, sf->ns, sf->line.fileidx, &pnames);
+                    }
                     for (auto &c_s : sf->requires_src) Append(hlock_in, "req:", c_s, "\n");
+                    if (sf->promise) {
+                        Append(hlock_in, "ens:", dump_node_canon(sf->promise), "\n");
+                        scan_parsed_calls(sf->promise, sf->ns, sf->line.fileidx, &pnames);
+                    }
                     for (auto &c_s : sf->ensures_src) Append(hlock_in, "ens:", c_s, "\n");
                     for (auto rn : sf->requires_) scan_parsed_calls(rn, sf->ns, sf->line.fileidx, &pnames);
                     for (auto en : sf->ensures_) scan_parsed_calls(en, sf->ns, sf->line.fileidx, &pnames);

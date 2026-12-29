@@ -162,7 +162,8 @@ fn check_inline(mod_name: const u8[:], tla_src: const u8[:], cfg_src: const u8[:
         check_error("<tla::check_inline>", 1, str("invalid TLA+ module name `", mod_name, "` (use [A-Za-z0-9_])"));
         return;
     }
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = [];
+    let ok_td = temp_dir(td);
     if !ok_td {
         check_error("<tla::check_inline>", 1, "cannot locate temp_dir()");
         return;
@@ -253,7 +254,8 @@ fn emit_skeleton(tla_src: const u8[:], mod_name: const u8[:]) {
         fail(str("tla::emit_skeleton: invalid module name `", mod_name, "`"), "<tla::emit_skeleton>", 1);
         return;
     }
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = [];
+    let ok_td = temp_dir(td);
     if !ok_td {
         fail("tla::emit_skeleton: cannot locate temp_dir()", "<tla::emit_skeleton>", 1);
         return;

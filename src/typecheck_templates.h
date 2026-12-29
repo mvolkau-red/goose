@@ -229,6 +229,7 @@ template<typename F> void TypeCheck::LaterOperands(F f) {
             auto at = i++;
             if (at > e.pos || (last && at == e.pos)) f(ch, e.frame);
         });
+        if (auto c = Is<Call>(e.node); c && c->trailing) f(c->trailing, e.frame);
         if (!last) AfterHead(e.node, cur.nodepath[k + 1].node, [&](Node *p) { f(p, e.frame); });
     }
 }

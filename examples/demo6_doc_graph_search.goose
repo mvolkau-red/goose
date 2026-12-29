@@ -173,7 +173,7 @@ fn main() {
         return;
     }
 
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td);
     let base_dir = str(td[..], "/gfork_demo6_", pid(), "_", clock_ns());
     let _ = fs::make_dirs(base_dir[..]);

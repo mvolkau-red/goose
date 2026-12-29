@@ -368,7 +368,7 @@ module.exports = grammar({
       field('name', $._qualified_name),
       optional(field('type_parameters', $.type_parameters)),
       field('parameters', $.parameters),
-      optional(seq('->', field('result', sep1($._type, ',')))),
+      optional(seq('->', sep1($._result, ','))),
       // A coroutine's: what it yields, and what a resume passes it.
       optional(seq('yield', field('yields', $._type))),
       optional(seq('resume', field('resumes', $._type))),
@@ -384,6 +384,12 @@ module.exports = grammar({
     contract_clause: $ => seq(
       field('kind', choice('requires', 'ensures')),
       field('condition', $._expression),
+    ),
+
+    // A result, by a name an `ensures` clause can use or without one.
+    _result: $ => seq(
+      optional(seq(field('result_name', $.identifier), ':')),
+      field('result', $._type),
     ),
 
     // `extern "lib" { ... }`: functions bound from a shared library, each
@@ -402,7 +408,7 @@ module.exports = grammar({
       field('name', $._qualified_name),
       optional(field('type_parameters', $.type_parameters)),
       field('parameters', $.parameters),
-      optional(seq('->', field('result', sep1($._type, ',')))),
+      optional(seq('->', field('result', sep1($._result, ',')))),
       repeat($.contract_clause),
       optional(seq($._symbol, repeat($.contract_clause))),
       $._semi,
@@ -417,6 +423,7 @@ module.exports = grammar({
       'trusted',
       'pure',
       'checkfree',
+      'abortfree',
       'simd',
       'inline',
       'recursive',
@@ -580,11 +587,11 @@ module.exports = grammar({
       field('variant', $.identifier),
     )),
 
-    // `u32 in nodes` / `u32 upto nodes`: takes no postfix.
+    // `u32 in nodes` / `u32 in? nodes` / `u32 upto nodes`: takes no postfix.
     index_type: $ => seq(
       optional('const'),
       alias(choice(...UNSIGNED_TYPES), $.primitive_type),
-      choice('in', 'upto'),
+      choice(seq('in', optional('?')), 'upto'),
       field('domain', $.storage_name),
     ),
 

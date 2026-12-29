@@ -118,7 +118,9 @@ string RelativeTo(const string &path, const string &dir) {
 // executable (a release's, or the source tree's for a build inside it), else
 // the one CMake was configured with (GOOSE_STDLIB_PATH: the source tree's, or
 // a package's install location). A directory more than one of those name is
-// in the list once, as the first named it.
+// in the list once, as the first named it. The list ends at the first that
+// holds std.goose: that is a whole standard library, and its modules import
+// one another, so taking one from another library would load that one too.
 vector<string> StdlibDirs(const string &stdlibdir, const string &exe) {
     vector<string> cands;
     if (!stdlibdir.empty()) cands.push_back(cat(stdlibdir, "/"));
@@ -143,12 +145,13 @@ vector<string> StdlibDirs(const string &stdlibdir, const string &exe) {
         // Normalized: its files' paths are what diagnostics and runtime errors print.
         if (seen.insert(ec ? dir : canon.string()).second)
             dirs.push_back(filesystem::path(dir).lexically_normal().generic_string());
+        if (filesystem::exists(cat(dir, "std.goose"), ec)) break;
     }
     return dirs;
 }
 
 // A package the root file declared with `import name from "source";`
-// (docs/design/packages.md §4.3).
+// (spec §11.1).
 struct DeclaredPackage {
     PackageSource source;
     int pkg = 0;             // Its index in Ast::packages.
@@ -180,7 +183,7 @@ static Diagnostic ImportDiagnostic(const string &file, const Import &imp, const 
 // declared; then in the standard library. `import .a.b;` resolves relative to
 // the importing file's directory. `import name from "source";` declares a
 // package in the root file and is a requirement anywhere else, which the
-// root's declaration must satisfy (docs/design/packages.md §4.3). A file's
+// root's declaration must satisfy (spec §11.1). A file's
 // text comes from `sources` where that has it (SourceProvider, utils.h),
 // else from disk. `exedir` is the compiler's directory, where a release
 // keeps the packages compiled into it. An import that fails is reported
@@ -1523,7 +1526,7 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --stacks              Report the data stacks the program and each worker can
                         take, and the cap that puts on hardware_threads().
   --no-bce              Keep every bounds check.
-  --bce-lines           Report the bounds checks elided and kept on each line.
+  --bce-lines           Report bounds checks and loop independence by line.
   --no-z3               Keep every requires, ensures and invariant check.
   --contracts-report    Report each contract check: proved, or kept and why.
   --contracts-test      Verify // contract:proved|kept annotations (at -O1).
@@ -1543,6 +1546,14 @@ R"(  --stats               Print what the compile did: the declarations parsed,
                         fns are compiled for: sse2, avx2, avx512 or native
                         (this machine's). With a + after it, that set and the
                         ones above it, picked at run time (default sse2+).
+  --claims              Report what is known of each function of the program:
+                        the checks proven and those kept, and why, what may
+                        abort, its effects, and which loops have independent
+                        iterations.
+  --claims-json         The same as JSON.
+  --claims-since file   Compare with an earlier report of --claims-json: what
+                        was proven then and is not now, and what a function
+                        may do now that it could not.
   --simd-report         Report how each simd for was lowered to lanes, or why not.
   --specs               Print the specializations of each function.
   --audit               List the extern and trusted functions the program
@@ -1833,7 +1844,7 @@ Options:
   --no-cache            Always run in-process via TinyCC, bypassing the script cache.
 )", DEBUGOPTION, COMPILEOPTIONS,
 R"(  --cc name|path        The C compiler for packages' native parts: msvc,
-                        clang-cl, clang, gcc, cc or a path (or GOOSE_CC).
+                        clang-cl, clang, gcc, ftlc, cc or a path (or GOOSE_CC).
   -v                    Print each command that builds a native part, and
                         what it prints.
 )");
@@ -1855,8 +1866,8 @@ Options:
                         in a debugger: #line directives, no inlining unless an
                         -O is given, and a debug map beside the C.
 )", COMPILEOPTIONS,
-R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, cc or a
-                        path (or GOOSE_CC; by default the first one found).
+R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, ftlc, cc or
+                        a path (or GOOSE_CC; by default the first one found).
   --fast                Compile per-file shards in-process with the embedded
                         TinyCC backend (implies -O0 unless -O is given) and
                         link with the system toolchain for rapid iteration.
@@ -1994,7 +2005,7 @@ modules compiled into goose. Exits with 1 when there is no C compiler.
 
 Options:
   --cc name|path        Look for this C compiler: msvc, clang-cl, clang, gcc,
-                        cc or a path (or GOOSE_CC).
+                        ftlc, cc or a path (or GOOSE_CC).
   --json                Report as JSON.
   --refresh             Set up Visual Studio's environment again rather than
                         take the one kept from last time.
@@ -2085,6 +2096,10 @@ Options:
   --bce-test            Verify the `// bce:elide` and `// bce:keep` annotations.
   --unsafe-no-rf-check  Leave out the checks after calls that a `return ...
                         from` can pass through: unsound, for pricing them only.
+  --reverse-independent
+                        Reverse independent count, range and fixed-size element
+                        loops to compare successful runs. The first failing
+                        iteration can change when a program aborts.
   --no-copy-elision     Copy every argument and result of a fixed struct over
                         256 bytes, which the C otherwise often shares: a
                         reference the same program must print the same with.
@@ -2667,7 +2682,7 @@ static string CompletionScript(const string &shell) {
         Append(s, "# goose completion bash: source this, or install it as\n"
                   "# ~/.local/share/bash-completion/completions/goose\n"
                   "_goose() {\n"
-                  "    local cur=${COMP_WORDS[COMP_CWORD]} verb= i opts\n"
+                  "    local cur=${COMP_WORDS[COMP_CWORD]} verb= i opts path\n"
                   "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
                   "        case ${COMP_WORDS[i]} in -*) ;; *) verb=${COMP_WORDS[i]}; break ;; esac\n"
                   "    done\n"
@@ -2681,7 +2696,9 @@ static string CompletionScript(const string &shell) {
                   "    if [[ $cur == -* ]]; then COMPREPLY=($(compgen -W \"$opts\" -- \"$cur\")); return; fi\n"
                   "    COMPREPLY=()\n"
                   "    [[ -z $verb ]] && COMPREPLY=($(compgen -W \"", words(verbs), "\" -- \"$cur\"))\n"
-                  "    COMPREPLY+=($(compgen -f -X '!*.goose' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
+                  "    while IFS= read -r path; do COMPREPLY+=(\"$path\"); done < <(\n"
+                  "        compgen -f -X '!*.goose' -- \"$cur\"; compgen -d -- \"$cur\"\n"
+                  "    )\n"
                   "}\n"
                   "complete -o filenames -F _goose goose\n");
     } else if (shell == "zsh") {
@@ -4740,8 +4757,11 @@ int Main(int argc, char **argv) {
     auto dump = false, dumpdocs = false, tokens = false, parseonly = false, specs = false, audit = false;
     auto nocgen = false;
     auto roundtrip = false, multitest = false;
-    auto nobce = false, bcetest = false, bcelines = false, bcehot = false, norfcheck = false;
+    auto nobce = false, explicit_nobce = false, bcetest = false, bcelines = false, bcehot = false, norfcheck = false;
+    auto reverseindep = false;
     auto simdreport = false;
+    auto claims = false, claimsjson = false;
+    string claimssince;
     // --simd: the instruction-set level the program is built for and the
     // highest it has versions for (ParseSimdLevels).
     auto simdmin = 0, simdmax = 2;
@@ -5018,8 +5038,9 @@ int Main(int argc, char **argv) {
             }
             jsondiag = how == "json";
         }
-        else if (arg == "--no-bce") nobce = true;
+        else if (arg == "--no-bce") { nobce = true; explicit_nobce = true; }
         else if (arg == "--strict-no-extern-bce") strict_no_extern_bce = true;
+        else if (arg == "--reverse-independent") reverseindep = true;
         else if (arg == "--no-z3") noz3 = true;
         else if (arg == "--contracts=prove") { noz3 = false; contracts_require_proved = true; contracts_off = false; }
         else if (arg == "--contracts=check") { noz3 = true; contracts_require_proved = false; contracts_off = false; }
@@ -5110,6 +5131,15 @@ int Main(int argc, char **argv) {
         else if (arg == "--bce-lines") bcelines = true;
         else if (arg == "--bce-hot") bcehot = true;
         else if (arg == "--simd-report") simdreport = true;
+        else if (arg == "--claims") claims = true;
+        else if (arg == "--claims-json") claims = claimsjson = true;
+        else if (arg == "--claims-since") {
+            if (i + 1 >= argc || !*argv[i + 1]) {
+                fprintf(stderr, "--claims-since takes a file that --claims-json wrote\n");
+                return 1;
+            }
+            claimssince = argv[++i];
+        }
         else if (arg == "--simd") {
             if (i + 1 >= argc || !ParseSimdLevels(argv[i + 1], simdmin, simdmax)) {
                 fprintf(stderr, "--simd takes sse2, avx2, avx512 or native, with a + after it for "
@@ -5833,7 +5863,8 @@ int Main(int argc, char **argv) {
         // (with sound post-TC auto-escalation for user `checkfree`, `@monoid`/`@associative`/`@commutative`,
         // live `#gpu::kernel`, `deferred_effect_asserts`, and `#secret`), leaving explicit flags 100% strict!
         if (!explicit_z3 && !contracts_off && !nobce && !noz3 && optlevel < 0 && opt_limit < 0 &&
-            !audit && !bcetest && !bcelines && !bcehot && !strict_no_extern_bce && !specs && !stacks && !simdreport) {
+            !audit && !bcetest && !bcelines && !bcehot && !strict_no_extern_bce && !specs && !stacks && !simdreport &&
+            !claims && claimssince.empty() && !reverseindep) {
             fast_check_mode = true;
             optlevel = 0;
             nobce = true;
@@ -5976,9 +6007,9 @@ int Main(int argc, char **argv) {
                         "--dump-file, --jit or program arguments\n");
         return 1;
     }
-    // The program shares stdout in JIT mode, and the diagnostics have it as
-    // JSON; progress goes to stderr then.
-    auto msgs = jit || jsondiag ? stderr : stdout;
+    // Reserve stdout for program output or JSON when either is requested.
+    auto msgs = jit || jsondiag || claimsjson ? stderr : stdout;
+    auto claimsout = (jit && !nocgen) || jsondiag ? stderr : stdout;
     // The file being compiled, the C file it goes to, if any, and the
     // --include headers as that C file names them.
     string filename, outfile;
@@ -6032,10 +6063,9 @@ int Main(int argc, char **argv) {
         }
         if (!files.empty()) cas::SetTargetHint(files[0]);
         astp = make_unique<Ast>();
-        auto &ast = *astp;
         if (!depfile.empty() || scriptcache || verb == "run" || (!outfile.empty() && !nocgen) || !dumpfile.empty())
-            ast.embeddedinputs = make_unique<set<string>>();
-        if (jsondiag) ast.sink = [&](const Diagnostic &d) { found.push_back(d); };
+            astp->embeddedinputs = make_unique<set<string>>();
+        if (jsondiag) astp->sink = [&](const Diagnostic &d) { found.push_back(d); };
         auto stdlibdirs = StdlibDirs(stdlibdir, exe);
         ComptimeStats ctstats;
         struct ComptimeTraceGuard {
@@ -6044,34 +6074,34 @@ int Main(int argc, char **argv) {
             ~ComptimeTraceGuard() { if (on) PrintComptimeTraceSummary(st); }
         } ct_trace_guard { comptimetrace, ctstats };
         auto make_ctenv = [&](ComptimeStats *s) {
-            return ComptimeEnv { stdlibdirs, exe, dumpcomptime, s, &ast,
+            return ComptimeEnv { stdlibdirs, exe, dumpcomptime, s, astp.get(),
                                  comptimelimit, comptimesteps, false, comptimestrict, comptimepure,
                                  comptimemem, comptimestackdepth, comptimetrace, comptimeopt };
         };
         auto ctenv = make_ctenv(&ctstats);
-        ast.target.os = targetspec.os;
-        ast.target.arch = targetspec.arch;
-        ast.target.ptr_bits = targetspec.ptr_bits;
-        ast.target.debug = debug || checkedbuild;
-        ast.target.release = releasebuild && !checkedbuild;
-        ast.target.mode = verb == "test" ? "test" :
+        astp->target.os = targetspec.os;
+        astp->target.arch = targetspec.arch;
+        astp->target.ptr_bits = targetspec.ptr_bits;
+        astp->target.debug = debug || checkedbuild;
+        astp->target.release = releasebuild && !checkedbuild;
+        astp->target.mode = verb == "test" ? "test" :
                           verb == "sim" ? "sim" :
                           verb == "build" ? "build" :
                           (verb == "check" || nocgen) ? "check" : "run";
-        if (auto sb = getenv("GOOSE_SIM_BUILD"); sb && *sb) ast.target.mode = "sim";
-        if (verb == "test") ast.platform_mode = "test";
+        if (auto sb = getenv("GOOSE_SIM_BUILD"); sb && *sb) astp->target.mode = "sim";
+        if (verb == "test") astp->platform_mode = "test";
         else if (verb == "sim" || getenv("GOOSE_SIM_BUILD")) {
-            ast.platform_mode = "sim";
+            astp->platform_mode = "sim";
             if (getenv("GOOSE_SIM_BUILD")) runexpects = true;
         }
-        ast.comptime = [&](Ast::ComptimeRequest &rq, string &name) {
+        astp->comptime = [&](Ast::ComptimeRequest &rq, string &name) {
             return RunComptime(rq, name, ctenv);
         };
-        ast.comptime_batch = [&](vector<Ast::BatchBakeItem> &items) {
+        astp->comptime_batch = [&](vector<Ast::BatchBakeItem> &items) {
             RunComptimeBatch(items, ctenv);
         };
         // Skip Stage-0 note eval in read-only `query unslop` only when no `#platform` / whole-program `#insert` needs it.
-        ast.eval_notes_fn = [&](Ast &a) {
+        astp->eval_notes_fn = [&](Ast &a) {
             if (verb == "query" && query_kind == "unslop" && !a.has_platform && a.whole_program_inserts.empty())
                 return;
             EvaluateComptimeNotes(a, ctenv);
@@ -6094,10 +6124,11 @@ int Main(int argc, char **argv) {
                 propsrc = [&proptext, abs](const string &p) -> const string * {
                     return AbsolutePath(p) == abs ? &proptext : nullptr;
                 };
-                ast.propmode = true;
+                astp->propmode = true;
             }
         }
         if (verb == "fix" && codemodfile.empty()) {
+            auto &ast = *astp;
             (void)apply_proven;
             vector<Diagnostic> fix_diags;
             ast.sink = [&](const Diagnostic &d) { fix_diags.push_back(d); };
@@ -6162,19 +6193,19 @@ int Main(int argc, char **argv) {
             propsrc = [&](const string &path) -> const string * {
                 return path == filename ? &docsource : nullptr;
             };
-        ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc);
+        ParseProgram(*astp, filename, stdlibdirs, DirOf(exe), propsrc);
         st.parse_ms = ms_since(t_parse);
         if (stats && ctstats.runs + ctstats.hits)
             fprintf(msgs, "comptime: %d run(s), %d cache hit(s), %.1f ms, %d with a pure generator\n",
                     ctstats.runs, ctstats.hits, ctstats.ms, ctstats.pure);
         if (verb == "query" && query_kind == "cache") {
-            return RunQueryCache(&ast, filename, verdict_format, stdout);
+            return RunQueryCache(astp.get(), filename, verdict_format, stdout);
         }
         // The parser reported what it recovered from as it went; nothing
         // further is asked of a program with a syntax error.
-        if (!ast.errors.empty()) return 1;
+        if (!astp->errors.empty()) return 1;
         if (verb == "doc") {
-            auto s = DescribeApi(ast, docname, docmodule.empty() ? 0 : 1,
+            auto s = DescribeApi(*astp, docname, docmodule.empty() ? 0 : 1,
                                  !docmodule.empty());
             if (!docname.empty() && s.empty())
                 throw CompileError { cat("no declaration named ", docname, " in ",
@@ -6185,7 +6216,7 @@ int Main(int argc, char **argv) {
         }
         if (dumpdocs) {
             string s;
-            DumpDocs(ast, s);
+            DumpDocs(*astp, s);
             fputs(s.c_str(), stdout);
             return 0;
         }
@@ -6194,7 +6225,7 @@ int Main(int argc, char **argv) {
             // so parse-only test files can roundtrip, and every name shows
             // as written.
             string s;
-            ast.Dump(s);
+            astp->Dump(s);
             fputs(s.c_str(), stdout);
             return 0;
         }
@@ -6210,28 +6241,30 @@ int Main(int argc, char **argv) {
             outputs = { { "C output", outfile }, { "--header", headername },
                         { "debug map", mapfile }, { "--depfile", depfile } };
             if (verb == "build")
-                outputs.emplace_back("build output", BuildOutput(filename, buildopts, ast.packages[0].output));
+                outputs.emplace_back("build output", BuildOutput(filename, buildopts, astp->packages[0].output));
         }
         // The dump as --dump prints it, taken before resolution. The checker
         // discovers embedded inputs that the dump must leave intact.
         string dumped;
-        if (roundtrip || !dumpfile.empty()) ast.Dump(dumped);
+        if (roundtrip || !dumpfile.empty()) astp->Dump(dumped);
         if (!dumpfile.empty()) outputs.emplace_back("--dump-file", dumpfile);
         auto prepareoutputs = [&] {
-            CheckOutputs(ast, includes, outputs);
+            CheckOutputs(*astp, includes, outputs);
             if (!dryrun && !dumpfile.empty() && !WriteFileChecked(dumpfile, dumped))
                 throw CompileError { cat("cannot write dump file: ", dumpfile) };
         };
+        // Ahead of the work, for a path that is wrong.
+        auto earlier = claimssince.empty() ? Json() : LoadClaimsReport(claimssince);
         auto t_res = chrono::steady_clock::now();
-        ResolveTypeNames(ast);
+        ResolveTypeNames(*astp);
         st.resolve_ms = ms_since(t_res);
         // As after the parse, which an unknown type name is part of.
-        if (!ast.errors.empty()) return 1;
+        if (!astp->errors.empty()) return 1;
         // With --stats, printed by every run that gets this far, so that one
         // which goes on to fail says by itself which side of resolution it
         // failed on.
         if (stats) fprintf(msgs, "parsed ok: %d top-level declarations, %d file(s)\n",
-                (int)ast.topdecls.size(), (int)ast.sources.size());
+                (int)astp->topdecls.size(), (int)astp->sources.size());
         // After resolution, so that a program that does not resolve fails as
         // it would without --roundtrip.
         if (roundtrip) {
@@ -6247,19 +6280,19 @@ int Main(int argc, char **argv) {
             UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
                                 unslop_fail_on_proven, true, unslop_level };
             UnslopReport urep;
-            if (TryUnslopCasPreTc(ast, ucfg, urep, library))
+            if (TryUnslopCasPreTc(*astp, ucfg, urep, library))
                 return EmitUnslopReport(urep, ucfg, stdout);
         }
         // Preserve parsed function bodies when verdict, `--unslop`, daily `check`, `#check` directives, or resident dev daemon need them.
         bool auto_check_unslop = (verb == "check" && !verdict && !audit && !jsondiag && !specs &&
                                   !contractsreport && !contractstest && !bcetest && !bcelines &&
-                                  !bcehot && !unslop && !stacks && !simdreport);
+                                  !bcehot && !unslop && !stacks && !simdreport && !claims && claimssince.empty());
         bool deliver_full = verdict && verdict_mode == "full";
         bool want_unslop = unslop || deliver_full || auto_check_unslop || (verb == "query" && query_kind == "unslop");
-        if (verdict || want_unslop || !ast.check_requests.empty() || (g_resident_capture && g_resident_capture->active))
-            ast.keep_parsed_bodies = true;
+        if (verdict || want_unslop || !astp->check_requests.empty() || (g_resident_capture && g_resident_capture->active))
+            astp->keep_parsed_bodies = true;
         auto t_tc = chrono::steady_clock::now();
-        TypeCheckProgram(ast, library, nocgen);
+        auto &ast = TypeCheckProgram(astp, library, nocgen);
         st.tc_ms = ms_since(t_tc);
         // A split build knows its full set of output paths only after
         // code generation has grouped the specializations into units.
@@ -6349,33 +6382,48 @@ int Main(int argc, char **argv) {
                 if (sp && purity->IsPure(sp)) g_resident_capture->pure_specs.insert(sp);
         }
         bool has_user_checkfree = false, has_user_checkfree_req = false;
+        bool has_user_abortfree = false, has_user_promise = false, has_user_clause = false;
         bool has_live_gpu = !ast.gpu_reqs.empty();
         bool has_user_alg_notes = false;
         bool has_user_secret_contract = purity && !purity->secret_trap_specs.empty();
         bool has_deferred_effects = false;
         for (auto &da : ast.deferred_effect_asserts)
             if (da.ca && da.has_abort) { has_deferred_effects = true; break; }
-        if (fast_check_mode || fast_build_skip_z3 || fast_build_skip_bce) {
-            for (auto sp : ast.fnspecs) {
-                if (!sp || !sp->body || !sp->sf) continue;
-                int sfi = sp->sf->line.fileidx;
-                bool is_user_fn = (sfi == 0 || !ast.StdlibFile(sfi));
-                if (sp->live && Ast::IsGpuKernel(sp->sf)) has_live_gpu = true;
-                if (is_user_fn && sp->sf->checkfree) {
-                    has_user_checkfree = true;
-                    if (!sp->sf->requires_.empty()) has_user_checkfree_req = true;
-                }
-                if (is_user_fn && (HasNote(sp->sf->notes, "associative") ||
-                                   HasNote(sp->sf->notes, "commutative") ||
-                                   HasNote(sp->sf->notes, "monoid")))
-                    has_user_alg_notes = true;
+        for (auto sp : ast.fnspecs) {
+            if (!sp || !sp->body || !sp->sf) continue;
+            int sfi = sp->sf->line.fileidx;
+            bool is_user_fn = (sfi == 0 || !ast.StdlibFile(sfi));
+            if (sp->live && Ast::IsGpuKernel(sp->sf)) has_live_gpu = true;
+            if (is_user_fn && sp->sf->checkfree) {
+                has_user_checkfree = true;
+                if (!sp->sf->requires_.empty() || sp->sf->clause) has_user_checkfree_req = true;
             }
-            if (has_user_checkfree || has_live_gpu || has_deferred_effects || has_user_secret_contract)
+            if (is_user_fn && sp->sf->abortfree) has_user_abortfree = true;
+            if (is_user_fn && sp->sf->promise) has_user_promise = true;
+            if (is_user_fn && sp->sf->clause) has_user_clause = true;
+            if (is_user_fn && (HasNote(sp->sf->notes, "associative") ||
+                               HasNote(sp->sf->notes, "commutative") ||
+                               HasNote(sp->sf->notes, "monoid")))
+                has_user_alg_notes = true;
+        }
+        auto reports = claims || !claimssince.empty();
+        if (fast_check_mode && (has_user_abortfree || has_user_promise || has_user_clause)) {
+            fast_check_mode = false;
+            optlevel = debuginfo ? 0 : DEFAULTOPTLEVEL;
+            nobce = false;
+        }
+        if (fast_check_mode || fast_build_skip_z3 || fast_build_skip_bce) {
+            if (has_user_checkfree || has_user_abortfree || has_user_promise || has_user_clause ||
+                has_live_gpu || has_deferred_effects || has_user_secret_contract)
                 nobce = false;
             if ((fast_check_mode || fast_build_skip_z3) &&
                 (has_user_alg_notes || has_live_gpu || has_user_checkfree_req || has_deferred_effects || has_user_secret_contract))
                 noz3 = false;
         }
+        // Upstream BCE::RefuteAll ahead of Optimizer so verdicts on promises/always-failing checks
+        // and stdlib `requires` clauses are independent of -O level (skipped on explicit `--no-bce` or `--contracts=off`).
+        map<FnSpec *, BceEffects> written;
+        if (!explicit_nobce && !contracts_off) written = RunBceRefuteAll(ast, strict_no_extern_bce);
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs, z3_rlimit);
         if (!noz3 || verdict || !ast.spec_badges.empty())
@@ -6716,7 +6764,8 @@ int Main(int argc, char **argv) {
         }
         if ((fast_check_mode || fast_build_skip_bce) && !bcetest && !bcelines && !bcehot && !verdict &&
             auditpolicy.empty() && z3bounds == 0 && !contractsreport && !contractstest && !contractsmutate &&
-            !has_live_user_cf && !has_live_gpu && !has_deferred_effects && !has_user_secret_contract) {
+            !reports && !reverseindep && !has_live_user_cf && !has_user_abortfree && !has_user_promise &&
+            !has_user_clause && !has_live_gpu && !has_deferred_effects && !has_user_secret_contract) {
             nobce = true;
         }
         if ((fast_check_mode || fast_build_skip_z3) && !verdict && !contracts_require_proved &&
@@ -6725,7 +6774,7 @@ int Main(int argc, char **argv) {
             !has_deferred_effects && !has_user_secret_contract) {
             noz3 = true;
         }
-        if (specs) fputs(dumpspecs.c_str(), stdout);
+        if (specs) fputs(dumpspecs.c_str(), claimsjson || jsondiag ? stderr : stdout);
         if (stats) fprintf(msgs, "typechecked ok: %d specialization(s), %d struct/%d enum instance(s); "
                 "optimized -O%d: %d inlined, %d base case(s), %d folded, %d propagated, "
                 "%d tail loop(s), %d reassociated\n",
@@ -6733,8 +6782,10 @@ int Main(int argc, char **argv) {
                 (int)ast.enuminsts.size(), optlevel, opt.inlined, opt.basecases,
                 opt.folded, opt.propagated, opt.tailloops, opt.reassociated);
         BceSummary bce;
+        BceSessionPtr bce_sess;
         // Step 42-0: plain `goose check` BCE fast-skip when no downstream pass consumes BCE!
         bool need_bce = !nocgen || bcetest || bcelines || bcehot || verdict || stats ||
+                        reports || reverseindep || has_user_abortfree || has_user_promise || has_user_clause ||
                         z3bounds > 0 || stacks || contractsreport || contractstest ||
                         contractsmutate || contracts_require_proved || has_user_secret_contract ||
                         (prover != nullptr && !noz3 && !contracts_off) ||
@@ -6763,6 +6814,11 @@ int Main(int argc, char **argv) {
                     auto b = ast.New<BoolLit>(ife->cond->line, true);
                     b->exprtype = ife->cond->exprtype;
                     ife->cond = b;
+                } else if (auto cl = Is<Call>(n); cl && cl->req && cl->builtin == B_ASSERT && !cl->args.empty()) {
+                    auto b = ast.New<BoolLit>(cl->line, true);
+                    b->exprtype = cl->args[0]->exprtype;
+                    cl->args[0] = b;
+                    cl->nobc = true;
                 }
                 n->Children(drop_contracts);
             };
@@ -6770,15 +6826,17 @@ int Main(int argc, char **argv) {
                 if (sp->live && sp->body) drop_contracts(sp->body);
             ast.ForEachRootTree(drop_contracts);
         }
-        bool defer_cf = (!noz3 || has_user_checkfree) && !contracts_off;
+        bool defer_cf = (!noz3 || has_user_checkfree || has_user_abortfree) && !contracts_off;
         bool bce_ran = (!nobce && need_bce);
+        bool keep_bce_sess = reports || has_user_abortfree;
         if (bce_ran) {
             auto t_bce = chrono::steady_clock::now();
             bool want_bce_claims = verdict && (verdict_mode == "claims" || verdict_mode == "full");
             unordered_set<FnSpec *> bce_scope;
             bool use_bce_scope = (fast_check_mode || fast_build_skip_bce) && !verdict &&
                                  !bcetest && !bcelines && !bcehot && !contracts_require_proved &&
-                                 !has_deferred_effects && auditpolicy.empty() && z3bounds == 0 &&
+                                 !reports && !reverseindep && !has_user_abortfree && !has_user_promise &&
+                                 !has_user_clause && !has_deferred_effects && auditpolicy.empty() && z3bounds == 0 &&
                                  !(verb == "query" && query_kind == "effects");
             if (use_bce_scope) {
                 deque<FnSpec *> q;
@@ -6796,15 +6854,11 @@ int Main(int argc, char **argv) {
                     bool is_user_fn = (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx));
                     if ((is_user_fn && sp->sf->checkfree) || Ast::IsGpuKernel(sp->sf)) {
                         add_scope(sp);
-                        // Include direct callers of user `checkfree` fns so BCE+Z3 see caller entry
-                        // facts and discharge `requires` preconditions accurately.
                         if (purity && is_user_fn && sp->sf->checkfree) {
                             if (auto cit = purity->callers.find(sp); cit != purity->callers.end())
                                 for (auto &[caller, _] : cit->second) add_scope(caller);
                         }
                     }
-                    // Include any live spec referencing a mutable global so `BCE::ValidateGlobalInvariants`
-                    // (`gge0`) never misses a mutation or address-take in a paused spec.
                     if (has_mut_global && !bce_scope.count(sp)) {
                         bool touches_mut_g = false;
                         function<void(Node *)> scan_mg = [&](Node *n) {
@@ -6838,11 +6892,15 @@ int Main(int argc, char **argv) {
                 if (bce_scope.empty()) use_bce_scope = false;
             }
             bce = RunBcePass(ast, bcetest, want_bce_claims, defer_cf, opt_limit, &opt_used,
-                             strict_no_extern_bce, use_bce_scope ? &bce_scope : nullptr);
+                             strict_no_extern_bce, use_bce_scope ? &bce_scope : nullptr,
+                             reports && !nobce, &written, keep_bce_sess ? &bce_sess : nullptr);
             st.bce_ms = ms_since(t_bce);
-            if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks\n",
-                    bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal);
+            if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks, %d/%d other checks\n",
+                    bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal, bce.abelided, bce.abtotal);
             if ((fast_check_mode || fast_build_skip_z3) && !bce.checkfreefails.empty()) noz3 = false;
+        } else if (reports) {
+            bce = RunBcePass(ast, false, false, true, -1, nullptr, strict_no_extern_bce, nullptr,
+                             false, &written, &bce_sess, true);
         }
         if (fast_check_mode && stats)
             fprintf(msgs, "fast-check: -O0%s%s (pass --verdict or -O2 for full static proof)\n",
@@ -6851,13 +6909,16 @@ int Main(int argc, char **argv) {
         if (opt_limit >= 0 && stats)
             fprintf(msgs, "opt-limit: applied %d/%d\n", opt_used, opt_limit);
         if (!bce_ran && nobce) {
-            for (auto sf : ast.functions)
-                // Not for the standard library's checkfree helpers, or every
-                // program that imports std would get the warning.
-                if (sf->checkfree && !sf->isnested && !ast.StdlibFile(sf->line.fileidx)) {
-                    ast.Warn(DiagLoc {}, "checkfree is not verified under --no-bce");
-                    break;
-                }
+            set<string_view> warned;
+            auto warn = [&](string_view claim) {
+                if (!claim.empty() && warned.insert(claim).second)
+                    ast.Warn(DiagLoc {}, cat(claim, " is not verified under --no-bce"));
+            };
+            for (auto sf : ast.functions) {
+                if (ast.StdlibFile(sf->line.fileidx)) continue;
+                warn(sf->WrittenClaim());
+                if (sf->promise) warn("ensures");
+            }
         }
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
         string build_cert_json;
@@ -6899,7 +6960,7 @@ int Main(int argc, char **argv) {
             if (!ast.errors.empty()) return 1;
         }
         // Step 42-0 (G3): report any BCE checkfree failures that Z3 did not discharge!
-        if (!bce.checkfreefails.empty()) ThrowUnresolvedCheckfree(ast, bce);
+        if (!bce.checkfreefails.empty() && !bce.claims_no_abort) ThrowUnresolvedCheckfree(ast, bce);
         // Stage 36B: refresh post-BCE/Z3 surviving traps into `EF_ABORT`, check trap-sensitive
         // `effects<F>()` & enforce `--audit-policy` (incl. `deny-effect Abort`).
         if (has_deferred_effects || !auditpolicy.empty() ||
@@ -6955,6 +7016,13 @@ int Main(int argc, char **argv) {
                         a.maxdepth, a.count, a.kind, fn, a.line);
             }
         }
+        if (bcelines)
+            for (auto &l : bce.loops)
+                fprintf(msgs, "loop-line: %s:%d: %s\n",
+                        ast.sources[l.f->line.fileidx].first.c_str(), l.f->line.line,
+                        l.why.empty() ? "independent" : l.why.c_str());
+        if (reverseindep)
+            for (auto &l : bce.loops) l.f->backwards = l.f->indep;
         if (bcetest) {
             if (bce.annotation_fails) {
                 fprintf(stderr, "bce-test: %d annotation failure(s)\n", bce.annotation_fails);
@@ -6973,7 +7041,7 @@ int Main(int argc, char **argv) {
         }
         // The C backend decides which fixed values live on data stacks.
         // A check of an outlined loop needs its frame analysis but no C.
-        auto checkonly = nocgen && !stacks && !simdreport;
+        auto checkonly = nocgen && !stacks && !simdreport && !reports && !bce.claims_no_abort;
         if (checkonly && !ast.hasoutlinedloops) { print_stages(); return 0; }
         if (releasebuild && !checkedbuild && !allow_todo) {
             auto thits = ScanTodoAborts(ast);
@@ -7032,9 +7100,15 @@ int Main(int argc, char **argv) {
                                    stackcfg.maxstacks, noelide, debuginfo, useshards, slim_ext,
                                    splitn > 1, flat_c_abi, symbol_prefix,
                                    checkfree_exports.empty() ? nullptr : &checkfree_exports,
-                                   simdreport, checkonly, spmd_enable);
+                                   simdreport, checkonly, spmd_enable, reports || bce.claims_no_abort);
         auto &cg = *cgp;
         if (checkonly) { print_stages(); return 0; }
+        if (bce_sess) {
+            if (bce.claims_no_abort) BceRefuseAborts(bce_sess.get(), cg.abortsites, true);
+            if (reports)
+                BceEmitClaims(bce_sess.get(), cg.abortsites, optlevel, claims, claimsjson,
+                              claimsout, claimssince, &earlier);
+        }
         if (stacks) cg.StackReport(msgs, stackcfg);
         // The packages whose native parts the program needs, which a JIT
         // run takes functions from and a build links: its own, when it has

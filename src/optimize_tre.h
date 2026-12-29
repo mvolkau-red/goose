@@ -32,6 +32,7 @@ struct TailRecursion {
     FnSpec *sp;                                          // The spec being rewritten.
     unordered_map<VarDef *, Optimizer::VarFacts> &facts;
     int &tailloops;                                      // Bumped once per rewrite.
+    Optimizer &o;
 
     TypeExpr *rt = nullptr;     // The single integer result type.
     VarDef *acc = nullptr;      // Null when no tail return accumulates anything.
@@ -302,6 +303,20 @@ struct TailRecursion {
         }
     }
 
+    // The checks of the function's `requires` clause (§7.17), which its body
+    // begins with. The loop is entered once with them checked, and each step
+    // makes the check the call it replaces made, so that at the head of the
+    // loop they always hold: a copy there states so, checking nothing.
+    vector<Node *> reqs;
+
+    vector<Node *> CopyReqs() {
+        Inliner inl { o, ast, sp, sp, {}, {} };
+        for (auto pv : sp->params) inl.vmap[pv] = pv;   // Parameters stay themselves.
+        vector<Node *> copies;
+        for (auto r : reqs) copies.push_back(inl.Cp(r));
+        return copies;
+    }
+
     // The loop steps replacing one tail return.
     Block *Step(Return *r, const Tail &tl) {
         auto ln = r->line;
@@ -343,6 +358,9 @@ struct TailRecursion {
             b->stmts.push_back(a);
             facts[p].writes++;
         }
+        auto checks = CopyReqs();
+        o.RequireAt(checks, tl.call, tl.call->ValueArgNodes());
+        b->stmts.insert(b->stmts.end(), checks.begin(), checks.end());
         auto cont = ast.New<Continue>(ln);
         cont->exprtype = ast.voidtype;
         b->stmts.push_back(cont);
@@ -515,12 +533,16 @@ struct TailRecursion {
             acc->ownerspec = sp;
             facts[acc].writes = 1;   // Never a propagation candidate.
         }
+        auto nreqs = Optimizer::Requires(sp->body);
+        reqs.assign(sp->body->stmts.begin(), sp->body->stmts.begin() + nreqs);
         RwWalk(sp->body);
         if (acc) FoldReturns(sp->body);
         // `var acc = <identity>; loop { <body> }`.
         auto ln = sp->body->line;
         auto inner = ast.New<Block>(ln);
-        inner->stmts = std::move(sp->body->stmts);
+        inner->stmts = CopyReqs();
+        for (auto r : inner->stmts) Is<Call>(r)->nobc = true;
+        inner->stmts.insert(inner->stmts.end(), sp->body->stmts.begin() + nreqs, sp->body->stmts.end());
         inner->exprtype = ast.voidtype;
         if (sp->body->tail) inner->stmts.push_back(sp->body->tail);
         if (inner->stmts.empty() || !Diverges(inner->stmts.back())) {
@@ -532,7 +554,7 @@ struct TailRecursion {
         }
         auto loop = ast.New<LoopExpr>(ln, inner);
         loop->exprtype = ast.voidtype;
-        sp->body->stmts.clear();
+        sp->body->stmts = reqs;
         sp->body->tail = nullptr;
         sp->body->exprtype = ast.voidtype;
         if (acc) {
@@ -555,7 +577,7 @@ inline void Optimizer::TailRecurse(FnSpec *sp) {
     if (!nc) return;   // Off at -O0, like inlining.
     int before = tailloops;
     if (opt_limit >= 0 && (opt_used ? *opt_used : opt_used_local) >= opt_limit) return;
-    TailRecursion tre { ast, sp, facts, tailloops };
+    TailRecursion tre { ast, sp, facts, tailloops, *this };
     tre.Run();
     if (tailloops > before) (void)TakeOpt();
 }

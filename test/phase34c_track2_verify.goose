@@ -285,7 +285,7 @@ fn test_3_swisstable_and_junction_bitmap(s: test::Suite&) {
 fn test_4_policy_negative_and_z3_verdict(s: test::Suite&) {
     let gbin = find_goose_bin();
     let gbin_s: const u8[:] = gbin[..];
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     test::check(s, "td_ok", ok_td);
     let base = fs::join(td[..], str("gfork_rec_t4_", pid())[..]);
     let _ = fs::make_dirs(base[..]);
@@ -466,7 +466,7 @@ fn test_5_migrate_version_fence_vopr(s: test::Suite&) {
 fn test_6_conduit_shadow_and_gfork_live_http(s: test::Suite&) {
     let gbin = find_goose_bin();
     let gbin_s: const u8[:] = gbin[..];
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     test::check(s, "td6_ok", ok_td);
     let base = fs::join(td[..], str("gfork_conduit_t6_", pid())[..]);
     let _ = fs::make_dirs(base[..]);

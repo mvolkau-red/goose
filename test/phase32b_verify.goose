@@ -210,7 +210,7 @@ fn main() {
     else if !env("GOOSE_BIN", exe) || exe.len == 0 { exe.clear(); exe.append("build/goose"); }
     let exe_s: const u8[:] = exe[..];
 
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td);
     var wdir: u8[>..] = [];
     fs::join(wdir, td[..], str("goose_p32b_", pid())[..]);

@@ -37,7 +37,7 @@ struct DateTime {
 }
 
 // Number of days in a Gregorian month, or 0 for an invalid month.
-pure fn days_in_month(y: i64, m: i64) -> i64 {
+pure fn days_in_month(y: i64, m: i64) -> days: i64 ensures 0 <= days && days <= 31 {
     if m < 1 || m > 12 { return 0; }
     if m == 2 {
         return if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 };

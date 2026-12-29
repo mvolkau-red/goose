@@ -262,6 +262,13 @@ static inline uint64_t gs_select_cmov_u64(uint32_t cond, uint64_t a, uint64_t b)
 #else
 #define GS_SELECT_SCALAR(T, c, a, b) (GS_UNPREDICTABLE(c) ? (a) : (b))
 #endif
+/* Of an `extern pure fn` (§7.10): two calls with nothing written between
+   them give one result. */
+#if defined(__GNUC__) || defined(__clang__)
+#define GS_PURE __attribute__((pure))
+#else
+#define GS_PURE
+#endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */
 #if defined(__GNUC__) || defined(__clang__)
@@ -333,6 +340,7 @@ R"GSRT(enum {
     GS_E_COROANSWER,   /* a resume passed an answer the coroutine's yield does not accept */
     GS_E_CHUNK,        /* chunk(k, n) with k outside 0..n, or n not positive */
     GS_E_CHUNKBOUNDS,  /* chunk_at's bounds are not non-decreasing inside the array */
+    GS_E_REQUIRES,     /* a call that does not meet the function's requires clause */
 };
 
 )GSRT"
@@ -581,6 +589,35 @@ R"GSRT(#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || 
 #define GS_SIMD_LOOP __pragma(loop(ivdep))
 #else
 #define GS_SIMD_LOOP
+#endif
+/* The same of a loop nobody marked, whose iterations the compiler found
+   independent: a statement of it, and no request to vectorize. Clang's
+   pragma is both, and overrides a cost model that is often right about a
+   loop nobody asked lanes of, so there the loop is as any other; it tests
+   for overlap at run time instead. */
+#if defined(__clang__) || defined(__TINYC__)
+#define GS_INDEP_LOOP
+#elif defined(__GNUC__)
+#define GS_INDEP_LOOP _Pragma("GCC ivdep")
+#elif defined(_MSC_VER)
+#define GS_INDEP_LOOP __pragma(loop(ivdep))
+#else
+#define GS_INDEP_LOOP
+#endif
+/* C compiler bug workaround [msvc-dead-loop-guard] (test/cc_bugs/README.md).
+   DO NOT REMOVE, and do not take it for a leftover: it does nothing for the
+   program, but without it cl up to 19.51 stops with an internal error (C1001)
+   on correct C.
+   GS_MSVC_BUG_LOOP_END stands between two loops in a row that run the same
+   number of times. For such two cl makes one test of whether they run at all,
+   and stops where nothing uses what the first one computed. The barrier
+   compiles to nothing, but keeps the loops from being in a row. */
+#if defined(_MSC_VER) && _MSC_VER < 1952 && !defined(__clang__)
+void _WriteBarrier(void);
+#pragma intrinsic(_WriteBarrier)
+#define GS_MSVC_BUG_LOOP_END _WriteBarrier();
+#else
+#define GS_MSVC_BUG_LOOP_END
 #endif
 
 )GSRT"
@@ -1221,6 +1258,26 @@ R"GSRT(#define gs_add_u64(a, b) ((uint64_t)((uint64_t)(a) + (uint64_t)(b)))
 R"GSRT(#endif  /* GS_DEBUG */
 
 )GSRT"
+R"GSRT(/* C compiler bug workaround [msvc-shifted-one-guard] (test/cc_bugs/README.md).
+   DO NOT SIMPLIFY to a gs_shl_* or a plain `<<`: cl 19.51 then silently
+   computes wrong results.
+   GS_MSVC_BUG_SHL(T, SFX, a, n) is gs_shl_SFX(a, n), of type T, for a shift by
+   anything but a literal. In a loop whose condition compares `1 << i`, cl
+   19.51 keeps the shifted value in a register that it doubles each time
+   around, and the test of whether the loop runs at all reads that register
+   before it is set to 1, so the loop may end at once. It takes `1 << i` for
+   that also where the 1 comes out of an inlined call. The intrinsic is the
+   same shl instruction, but is not one of the shifts cl does that to. */
+#if defined(_MSC_VER) && _MSC_VER == 1951 && defined(_M_X64) && !defined(__clang__)
+unsigned __int64 __ll_lshift(unsigned __int64, int);
+#pragma intrinsic(__ll_lshift)
+#define GS_MSVC_BUG_SHL(T, SFX, a, n) \
+    ((T)__ll_lshift((uint64_t)(a), (int)((n) & (int64_t)(sizeof(T) * 8 - 1))))
+#else
+#define GS_MSVC_BUG_SHL(T, SFX, a, n) gs_shl_##SFX(a, n)
+#endif
+
+)GSRT"
 R"GSRT(/* Unsigned division by a divisor a loop does not change, in libdivide's
    form: computed once before the loop (gs_divu_gen), x / d is then the high
    half of a product, adjusted where GS_DIVU_ADD is in `more` and shifted
@@ -1464,6 +1521,16 @@ R"GSRT(   The other implementation is x86 intrinsics (runtime_lanes.h, which the
     ((defined(__wasm__) || defined(__wasi__)) && !defined(__wasm_simd128__))
 #undef GS_SPMD
 #define GS_SPMD 0
+#endif
+
+)GSRT"
+R"GSRT(/* Clang, whose own vectorizer is as good as the lanes at a sum, a minimum or
+   a count of whole numbers over code without a loop: it keeps those
+   (Spmd::When). */
+#if defined(__clang__)
+#define GS_SPMD_CLANG 1
+#else
+#define GS_SPMD_CLANG 0
 #endif
 
 )GSRT"
@@ -2207,7 +2274,7 @@ R"GSRT(/* ----------------------------------------------------------------------
    runtime's (runtime_impl.h). */
 
 )GSRT"
-R"GSRT(typedef struct {
+R"GSRT(typedef struct gs_stack {
     uint8_t *top;
 #if GS_GROW_CHECK
     uint8_t *lim;
@@ -2307,7 +2374,7 @@ GS_HOSTED_API void gs_hosted_unmark_thread(void);
 R"GSRT(/* ---------------------------------------------------------------------------
    Dynamic externs (§7.10): the shared libraries the program's extern blocks
    name, and the functions it calls through them, bound by name as the
-   program starts (docs/design/dynamic_externs.md). */
+   program starts. */
 
 )GSRT"
 R"GSRT(/* A library: the name its block gives and, where the sidecar spells it for
@@ -2726,7 +2793,7 @@ R"GSRT(static int64_t gs_zig_write(uint8_t *p, int64_t v) {
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Verified loading (docs/design/serialization.md): what the generated
+   Verified loading (docs/implementation.md 6.9): what the generated
    gs_verify_<T> walkers are built from. The bytes are untrusted until the
    walk finishes, so every read here is bounded by the image end and reports
    a malformed encoding instead of running past it. */
@@ -2776,7 +2843,7 @@ R"GSRT(/* Element starts, one bit per image byte: the framing pass sets them and
 #define GS_BM_MAX ((int64_t)(GS_STACK_RESERVE))
 
 )GSRT"
-R"GSRT(/* An image is little-endian by definition (serialization.md 7), which every
+R"GSRT(/* An image is little-endian by definition (implementation.md 6.9), which every
    target this compiles for is. The test is a constant to any optimizer; it is
    here so that a big-endian host fails loudly instead of writing bytes that
    only it can read back. */
@@ -3111,6 +3178,7 @@ R"GSRT(static const char *gs_errmsgs[] = {
     "a coroutine was resumed with an answer its yield does not accept",
     "chunk index out of range",
     "chunk_at bounds are not non-decreasing within the array",
+    "requires clause not met",
 };
 
 )GSRT"
@@ -3894,7 +3962,7 @@ R"GSRT(static void gs_regions_init(void) {
 }
 
 )GSRT"
-R"GSRT(#ifdef __linux__
+R"GSRT(#if defined(__linux__) || defined(__FTLC__)
 /* pthread.h declares it only under _GNU_SOURCE, which would have to come
    before every system header a file includes. */
 int pthread_getattr_np(pthread_t, pthread_attr_t *);
@@ -3923,7 +3991,7 @@ static void gs_native_stack_init(void) {
     #if defined(__APPLE__)
         hi = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
         lo = hi - pthread_get_stacksize_np(pthread_self());
-    #elif defined(__linux__)
+    #elif defined(__linux__) || defined(__FTLC__)
         pthread_attr_t attr;
         void *base;
         size_t size;
@@ -7014,9 +7082,10 @@ static int64_t gs_os_threads(void) { return 1; }
 #endif
 /* The CPUs the process may run on, which taskset or a cgroup cpuset can make
    fewer than the machine has. Linux asks the system call itself: glibc
-   declares sched_getaffinity and CPU_COUNT only under _GNU_SOURCE. */
+   declares sched_getaffinity and CPU_COUNT only under _GNU_SOURCE. ftlc's
+   headers do not number that call. */
 static int64_t gs_os_threads(void) {
-    #ifdef __linux__
+    #ifdef SYS_sched_getaffinity
         unsigned long mask[1024 / (8 * sizeof(unsigned long))];
         long len = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
         if (len > 0) {
@@ -9117,10 +9186,23 @@ static GS_INLINE int64_t gs_ctz(uint64_t x) {
     return n;
 #endif
 }
+/* A program TinyCC compiles against the separate runtime (goose run) calls
+   the runtime's copies of std's mul_hi, mul_wide, add_carry and sub_borrow
+   (gs_rt_mul_hi and kin, below): TinyCC has neither the 128-bit product nor
+   add with carry, so its own code for them takes four multiplications or a
+   pair of comparisons, where the runtime, compiled with Goose itself, takes
+   one instruction. */
+#if defined(__TINYC__) && defined(GS_SEPARATE_RUNTIME) && !defined(GS_RUNTIME_OBJECT)
+#define gs_mul_hi gs_rt_mul_hi
+#define gs_mul_wide gs_rt_mul_wide
+#define gs_add_carry gs_rt_add_carry
+#define gs_sub_borrow gs_rt_sub_borrow
+#else
 /* std's mul_hi: the high 64 bits of a * b, one instruction (umulh on
    arm64, mul on x86-64) through the divisions' gs_mulhi_u64 where the C
    compiler has 128-bit products, mulq inline asm on x86-64 TinyCC, and
-   four 32-bit products elsewhere. */
+   four 32-bit products elsewhere (under goose run TinyCC calls the
+   runtime's copy instead, below). */
 static GS_INLINE uint64_t gs_mul_hi(uint64_t a, uint64_t b) {
 #if GS_HAVE_U128
     return gs_mulhi_u64(a, b);
@@ -9158,6 +9240,7 @@ static GS_INLINE uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
     return gs_mul_hi(a, b);
 #endif
 }
+#endif
 
 )GSRT"
 R"GSRT(/* std's load_le64 and load_le32: the bytes at s.data + i as one little-endian
@@ -9381,6 +9464,7 @@ R"GSRT(/* std's add_carry and sub_borrow: a + b + c with its carry out through k
    computed again, clang left a setb or cset and an add at every limb: P-256
    ECDH ran 10.8k op/s against 13.7k on an i7-8700 (clang 17), and 10.5k
    against 16.2k on an Apple M1. */
+#if !(defined(__TINYC__) && defined(GS_SEPARATE_RUNTIME) && !defined(GS_RUNTIME_OBJECT))
 #if defined(__has_builtin) && !defined(__TINYC__)
 #if __has_builtin(__builtin_addcll) && __has_builtin(__builtin_subcll)
 #define GS_ADDC_BUILTIN 1
@@ -9427,6 +9511,24 @@ R"GSRT(static GS_INLINE uint64_t gs_sub_borrow(uint64_t a, uint64_t b, uint64_t 
     return d - c;
 #endif
 }
+#endif
+
+)GSRT"
+R"GSRT(#ifdef GS_SEPARATE_RUNTIME
+GS_API uint64_t gs_rt_mul_hi(uint64_t a, uint64_t b);
+GS_API uint64_t gs_rt_mul_wide(uint64_t a, uint64_t b, uint64_t *lo);
+GS_API uint64_t gs_rt_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k);
+GS_API uint64_t gs_rt_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k);
+#ifdef GS_RUNTIME_OBJECT
+/* Their definitions, in the runtime object alone: extern by the
+   declarations above (no GS_API here, which the JIT's symbol table would
+   list a second time). */
+uint64_t gs_rt_mul_hi(uint64_t a, uint64_t b) { return gs_mul_hi(a, b); }
+uint64_t gs_rt_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) { return gs_mul_wide(a, b, lo); }
+uint64_t gs_rt_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) { return gs_add_carry(a, b, c, k); }
+uint64_t gs_rt_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) { return gs_sub_borrow(a, b, c, k); }
+#endif
+#endif
 
 )GSRT"
 R"GSRT(/* std's rotl, rotr and byte_swap, so each is one instruction rather than an
@@ -9543,7 +9645,6 @@ GS_API uint8_t gs_os_cap_write_file(sl_u8 root, sl_u8 rel, sl_u8 data);
 GS_API uint64_t gs_os_cap_mmap_shared(sl_u8 root, sl_u8 rel);
 GS_API uint8_t gs_os_read_dir_du_fd(int64_t fd, gs_rref dirs_out, int64_t *bytes_out,
                                     int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out);
-GS_API uint8_t gs_os_temp_dir(gs_rref out);
 GS_API uint8_t gs_os_cwd(gs_rref out);
 GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t timeout_ms,
                           gs_rref out_stdout, gs_rref out_stderr);
@@ -9591,6 +9692,9 @@ GS_API int64_t gs_os_arg_count(void);
 GS_API void gs_os_arg(int64_t i, gs_rref out);
 GS_API uint8_t gs_os_getenv(sl_u8 name, gs_rref out);
 GS_API uint8_t gs_os_resource_dir(gs_rref out);
+GS_API uint8_t gs_os_list_sep(void);
+GS_API uint8_t gs_os_temp_dir(gs_rref out);
+GS_API uint8_t gs_os_home_dir(gs_rref out);
 GS_API int64_t gs_os_time_ns(void);
 GS_API int64_t gs_os_clock_ns(void);
 GS_API void gs_os_sleep_ms(int64_t ms);
@@ -9648,9 +9752,9 @@ GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager);
 GS_API void gs_os_shared_page_advise_willneed(uint64_t h);
 GS_API uint64_t gs_os_shared_page_add_refs(uint64_t h, int64_t n);
 GS_API uint64_t gs_os_shared_page_clone(uint64_t h);
-GS_API void gs_os_shared_page_release(uint64_t h);
 )GSRT"
-R"GSRT(GS_API int64_t gs_os_shared_page_kind(uint64_t h);
+R"GSRT(GS_API void gs_os_shared_page_release(uint64_t h);
+GS_API int64_t gs_os_shared_page_kind(uint64_t h);
 GS_API uint64_t gs_os_shared_page_release_fn(void);
 GS_API uint64_t gs_os_shared_page_ptr(uint64_t h);
 GS_API int64_t gs_os_shared_page_len(uint64_t h);
@@ -9664,6 +9768,7 @@ GS_API uint8_t gs_os_vring_mirrored(uint64_t h);
 GS_API uint8_t gs_os_vring_write(uint64_t h, int64_t off, sl_u8 src);
 GS_API uint8_t gs_os_vring_read(uint64_t h, int64_t off, sl_u8 dst);
 GS_API sl_u8 gs_os_vring_span(uint64_t h);
+GS_API uint64_t gs_os_vring_base(uint64_t h);
 
 )GSRT"
 R"GSRT(/* Mechanical Sympathy Tier B (Stage 35A): Portable Typed SIMD Primitives,
@@ -14084,7 +14189,8 @@ static int gs_os_resource_native(gs_os_char *buf) {
         if (n >= (size_t)GS_OS_PATH_MAX) { free(resolved); return 0; }
         memcpy(path, resolved, n + 1);
         free(resolved);
-    #elif defined(__linux__)
+    #elif defined(__linux__) || defined(__FTLC__)
+        /* ftlc's C library answers this path on every system. */
         ssize_t count = readlink("/proc/self/exe", path, (size_t)GS_OS_PATH_MAX);
         if (count <= 0 || (size_t)count >= (size_t)GS_OS_PATH_MAX) return 0;
         n = (size_t)count;
@@ -15151,6 +15257,31 @@ R"GSRT(GS_API uint8_t gs_os_getenv(sl_u8 name, gs_rref out) {
     gs_bld_append(out, v, (int64_t)strlen(v));
     return 1;
 #endif
+}
+
+)GSRT"
+R"GSRT(/* os.list_sep: the separator of the entries of a list of paths such as
+   PATH's (on Windows ':' follows a drive letter). */
+GS_API uint8_t gs_os_list_sep(void) {
+#ifdef _WIN32
+    return ';';
+#else
+    return ':';
+#endif
+}
+
+)GSRT"
+R"GSRT(/* os.home_dir: the user's home directory, $HOME, or %USERPROFILE% on
+   Windows; false, with nothing appended, where it is not set or empty. */
+GS_API uint8_t gs_os_home_dir(gs_rref out) {
+#ifdef _WIN32
+    static const char name[] = "USERPROFILE";
+#else
+    static const char name[] = "HOME";
+#endif
+    sl_u8 n = { (uint8_t *)name, (int64_t)sizeof name - 1 };
+    int64_t before = out.hdr->len;
+    return gs_os_getenv(n, out) && out.hdr->len > before;
 }
 
 )GSRT"
@@ -16917,7 +17048,7 @@ R"GSRT(#ifndef GS_GROW_CHECK
 #endif
 
 )GSRT"
-R"GSRT(typedef struct {
+R"GSRT(typedef struct gs_stack {
     uint8_t *top;
 #if GS_GROW_CHECK
     uint8_t *lim;

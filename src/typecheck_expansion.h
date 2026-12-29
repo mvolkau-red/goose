@@ -113,7 +113,7 @@ GOOSE_IMPL bool TypeCheck::IsValuelessTail(const Node *n) {
 
 // The constant a `const for` source entry or a `const if` operand (`what`)
 // is, as a literal node: a typed or adaptable integer, a float, a bool or a
-// string (const_for.md §3.3, §11.2).
+// string (spec §6.5).
 GOOSE_IMPL Node *TypeCheck::LookupTargetConst(string_view name, Line l) {
     if (name == "TARGET_OS") return ast.New<StrLit>(l, ast.target.os);
     if (name == "TARGET_ARCH") return ast.New<StrLit>(l, ast.target.arch);
@@ -381,7 +381,7 @@ static bool CompareResult(TType op, int cmp) {
 }
 
 // A comparison in a `const if` condition: two constant operands of one kind
-// (const_for.md §11.2). Integers unify as constant arithmetic unifies them
+// (spec §6.5). Integers unify as constant arithmetic unifies them
 // (ConstIntValue's binary case); an integer beside a float converts (§6.3);
 // booleans and strings take `==` and `!=` only.
 GOOSE_IMPL bool TypeCheck::ConstComparison(Binary *b) {
@@ -610,8 +610,8 @@ GOOSE_IMPL bool TypeCheck::ConstQueryValue(ConstQuery *q) {
     Error(q, cat("const condition requires a bool, got ", AConstantKind(res)));
 }
 
-// A `const if` condition's value in this specialization (const_for.md
-// §11.2): boolean constants and queries, `!`, `&&`, `||`, and comparisons of
+// A `const if` condition's value in this specialization (spec
+// §6.5): boolean constants and queries, `!`, `&&`, `||`, and comparisons of
 // constant operands. Anything else is an error, never a runtime branch.
 GOOSE_IMPL bool TypeCheck::ConstCondition(Node *n) {
     if (auto b = Is<BoolLit>(n)) return b->val;
@@ -661,7 +661,7 @@ GOOSE_IMPL Block *TypeCheck::ExpandSelection(ConstIf *ci) {
     return out;
 }
 
-// A `const assert` in this specialization (const_for.md §11.7): nothing,
+// A `const assert` in this specialization (spec §6.5): nothing,
 // where its condition holds, and the error its message words where it does
 // not, which the instantiation trace takes to the call that made it so.
 GOOSE_IMPL Block *TypeCheck::ExpandAssertion(ConstAssert *ca) {

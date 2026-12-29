@@ -131,7 +131,7 @@ struct AstSemanticHasher {
             case TY_INT:
                 h.UpdateByte((uint8_t)t->intstorage);
                 if (t->ix) {
-                    h.UpdateByte(t->ix->upto ? 2 : 1);
+                    h.UpdateByte((uint8_t)(1 | (t->ix->upto ? 2 : 0) | (t->ix->opt ? 4 : 0)));
                     int vid = sc.LookupVar(t->ix->name);
                     if (vid >= 0) { Tag(h, "$ix"); U64(h, (uint64_t)vid); }
                     else Str(h, t->ix->name);
@@ -1075,10 +1075,14 @@ struct AstSemanticHasher {
         for (auto ca : sf->const_requires) HashNode(h, ca, sc, depth + 1, false);
         U64(h, (uint64_t)sf->requires_.size());
         for (auto rq : sf->requires_) HashNode(h, rq, sc, depth + 1, false);
+        if (sf->clause) { h.UpdateByte(1); HashNode(h, sf->clause, sc, depth + 1, false); }
+        else h.UpdateByte(0);
         U64(h, (uint64_t)sf->olds.size());
         for (auto ol : sf->olds) HashNode(h, ol, sc, depth + 1, false);
         U64(h, (uint64_t)sf->ensures_.size());
         for (auto en : sf->ensures_) HashNode(h, en, sc, depth + 1, false);
+        if (sf->promise) { h.UpdateByte(1); HashNode(h, sf->promise, sc, depth + 1, false); }
+        else h.UpdateByte(0);
         auto prev_fn = cur_fn_qname;
         cur_fn_qname = sf->qname;
         if (sf->body) { h.UpdateByte(1); HashNode(h, sf->body, sc, depth + 1, false); }
@@ -1146,10 +1150,14 @@ struct AstSemanticHasher {
             // Hash function-level contracts (`extern fn` has `sp->body == nullptr`!).
             U64(h, (uint64_t)sp->sf->requires_.size());
             for (auto rq : sp->sf->requires_) HashNode(h, rq, sc, 0, false);
+            if (sp->sf->clause) { h.UpdateByte(1); HashNode(h, sp->sf->clause, sc, 0, false); }
+            else h.UpdateByte(0);
             U64(h, (uint64_t)sp->sf->olds.size());
             for (auto ol : sp->sf->olds) HashNode(h, ol, sc, 0, false);
             U64(h, (uint64_t)sp->sf->ensures_.size());
             for (auto en : sp->sf->ensures_) HashNode(h, en, sc, 0, false);
+            if (sp->sf->promise) { h.UpdateByte(1); HashNode(h, sp->sf->promise, sc, 0, false); }
+            else h.UpdateByte(0);
             if (sp->body) {
                 h.UpdateByte(1);
                 auto prev_fn = cur_fn_qname;
@@ -1228,10 +1236,14 @@ struct AstSemanticHasher {
         for (auto r : sp->rets) HashType(h, r, sc, 0, true);
         U64(h, (uint64_t)sp->sf->requires_.size());
         for (auto rq : sp->sf->requires_) HashNode(h, rq, sc, 0, false);
+        if (sp->sf->clause) { h.UpdateByte(1); HashNode(h, sp->sf->clause, sc, 0, false); }
+        else h.UpdateByte(0);
         U64(h, (uint64_t)sp->sf->olds.size());
         for (auto ol : sp->sf->olds) HashNode(h, ol, sc, 0, false);
         U64(h, (uint64_t)sp->sf->ensures_.size());
         for (auto en : sp->sf->ensures_) HashNode(h, en, sc, 0, false);
+        if (sp->sf->promise) { h.UpdateByte(1); HashNode(h, sp->sf->promise, sc, 0, false); }
+        else h.UpdateByte(0);
     }
 
     void HashOpaqueSpecSig(Blake3 &h, const FnSpec *sp) {
@@ -1289,8 +1301,10 @@ struct AstSemanticHasher {
             RunChildren(const_cast<Node *>(n), [&](Node *ch) { scan_cg(ch, cur_ns); });
         };
         for (auto rq : sp->sf->requires_) scan_cg(rq, sp->sf->ns);
+        if (sp->sf->clause) scan_cg(sp->sf->clause, sp->sf->ns);
         for (auto ol : sp->sf->olds) scan_cg(ol, sp->sf->ns);
         for (auto en : sp->sf->ensures_) scan_cg(en, sp->sf->ns);
+        if (sp->sf->promise) scan_cg(sp->sf->promise, sp->sf->ns);
         std::sort(ghashes.begin(), ghashes.end());
         U64(h, (uint64_t)ghashes.size());
         for (auto &gh : ghashes) Str(h, gh);

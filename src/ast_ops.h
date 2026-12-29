@@ -87,6 +87,8 @@ bool ReturnsTo(Node *n, SFunction *sf);
 bool MayReachLocal(Node *n, const VarDef *v);
 const VarDef *NamedResultOf(Block *fnbody, SFunction *target, size_t nrets, size_t resultidx,
                             NamedResultStop *ns = nullptr, bool all_returns = false);
+string RequirementText(const Requirement &r, const vector<Node *> *args = nullptr,
+                       const function<string(string_view)> &rename = {});
 
 // The variables one checked node names or binds: an identifier's, a
 // declaration's, a `for`'s bindings, a match arm's payload, a function

@@ -39,7 +39,7 @@ while p < threads_csv.len {
     p = e + 1;
 }
 
-let tbase = temp_dir() ? 1;
+var tbase: u8[>..] = []; if !temp_dir(tbase) { return 1; }
 let tmp = fs::join(tbase[..], "gs_par_${pid()}");
 let _ = make_dir(tmp[..]);
 defer { let _ = fs::remove_tree(tmp[..]); }

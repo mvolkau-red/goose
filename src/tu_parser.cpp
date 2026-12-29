@@ -269,4 +269,40 @@ Block *ParseFnBodyAt(Ast &ast, const string &filename, const string &sub_src, in
     return blk;
 }
 
+unique_ptr<Ast> ReparseForViews(Ast &old) {
+    auto a = make_unique<Ast>();
+    a->cancel = old.cancel;
+    a->exemplars = old.exemplars;
+    a->sources = std::move(old.sources);
+    a->filepkg = std::move(old.filepkg);
+    a->packages = std::move(old.packages);
+    a->imports = std::move(old.imports);
+    a->shaders = std::move(old.shaders);
+    a->embeddedinputs = std::move(old.embeddedinputs);
+    a->keep_parsed_bodies = old.keep_parsed_bodies;
+    a->linemaps = std::move(old.linemaps);
+    a->target = old.target;
+    a->propmode = old.propmode;
+    a->comptime = old.comptime;
+    a->platform_has_hook = old.platform_has_hook;
+    a->has_platform = old.has_platform;
+    a->platform = std::move(old.platform);
+    a->check_requests = std::move(old.check_requests);
+    a->whole_program_inserts = std::move(old.whole_program_inserts);
+    a->snippet_origin = std::move(old.snippet_origin);
+    a->sink = [](const Diagnostic &) {};
+    for (size_t i = 0; i < a->sources.size(); i++) {
+        auto &[file, source] = a->sources[i];
+        Parser(*a, file, *source, (int)i).ParseTop();
+    }
+    vector<size_t> order(a->sources.size());
+    for (size_t i = 0; i < old.globals.size(); i++) order[old.globals[i]->line.fileidx] = i;
+    std::stable_sort(a->globals.begin(), a->globals.end(), [&](VarDecl *x, VarDecl *y) {
+        return order[x->line.fileidx] < order[y->line.fileidx];
+    });
+    ResolveTypeNames(*a);
+    a->sink = std::move(old.sink);
+    return a;
+}
+
 }  // namespace goose

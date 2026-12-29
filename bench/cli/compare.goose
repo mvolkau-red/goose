@@ -53,7 +53,7 @@ fn main() {
     }
 
     let ext: const u8[:] = if TARGET_OS == "windows" { ".exe" } else { "" };
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td);
     let root = fs::join(td[..], "gfork_cli_bench_native");
     let bin_dir = fs::join(root[..], "bin");

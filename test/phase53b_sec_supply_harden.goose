@@ -158,7 +158,7 @@ fn main() {
     let r_ps = run_goose(exe[..], ["check", f_pin_strip[..]], out);
     assert(r_ps != 0 && find_bytes(out[..], "declared twice") >= 0);
     // Real git repo with malicious `.gitmodules` (tab + quoted relative `../evil`) MUST be blocked by ValidateGitmodulesSafe!
-    let td_git, ok_tdg = temp_dir();
+    var td_git: u8[>..] = []; let ok_tdg = temp_dir(td_git);
     if ok_tdg {
         let evil_git = str(td_git[..], "/gfork_evil_git_", pid());
         let _ = fs::remove_tree(evil_git[..]);

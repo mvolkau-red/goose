@@ -199,7 +199,7 @@ fn test_3_shared_stream_sse_and_policy_gate(s: test::Suite&) {
     // Negative Z3 compile-time gate: `prove_shared_view(false)` MUST fail `--contracts=prove`!
     let gbin = find_goose_bin();
     let gbin_s: const u8[:] = gbin[..];
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     test::check(s, "td3_ok", ok_td);
     let base = fs::join(td[..], str("gfork_t3_pol_", pid())[..]);
     let _ = fs::make_dirs(base[..]);
@@ -216,7 +216,7 @@ fn test_3_shared_stream_sse_and_policy_gate(s: test::Suite&) {
 fn test_4_live_probes_3tier_compression_and_kv_dogfood(s: test::Suite&) {
     let gbin = find_goose_bin();
     let gbin_s: const u8[:] = gbin[..];
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     test::check(s, "td4_ok", ok_td);
     let base = fs::join(td[..], str("gfork_t3_srv_", pid())[..]);
     let _ = fs::make_dirs(base[..]);

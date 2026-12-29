@@ -336,10 +336,23 @@ static GS_INLINE int64_t gs_ctz(uint64_t x) {
     return n;
 #endif
 }
+/* A program TinyCC compiles against the separate runtime (goose run) calls
+   the runtime's copies of std's mul_hi, mul_wide, add_carry and sub_borrow
+   (gs_rt_mul_hi and kin, below): TinyCC has neither the 128-bit product nor
+   add with carry, so its own code for them takes four multiplications or a
+   pair of comparisons, where the runtime, compiled with Goose itself, takes
+   one instruction. */
+#if defined(__TINYC__) && defined(GS_SEPARATE_RUNTIME) && !defined(GS_RUNTIME_OBJECT)
+#define gs_mul_hi gs_rt_mul_hi
+#define gs_mul_wide gs_rt_mul_wide
+#define gs_add_carry gs_rt_add_carry
+#define gs_sub_borrow gs_rt_sub_borrow
+#else
 /* std's mul_hi: the high 64 bits of a * b, one instruction (umulh on
    arm64, mul on x86-64) through the divisions' gs_mulhi_u64 where the C
    compiler has 128-bit products, mulq inline asm on x86-64 TinyCC, and
-   four 32-bit products elsewhere. */
+   four 32-bit products elsewhere (under goose run TinyCC calls the
+   runtime's copy instead, below). */
 static GS_INLINE uint64_t gs_mul_hi(uint64_t a, uint64_t b) {
 #if GS_HAVE_U128
     return gs_mulhi_u64(a, b);
@@ -376,6 +389,7 @@ static GS_INLINE uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
     return gs_mul_hi(a, b);
 #endif
 }
+#endif
 
 /* std's load_le64 and load_le32: the bytes at s.data + i as one little-endian
    word, one unaligned load (memcpy, which C compilers fold). The caller has
@@ -594,6 +608,7 @@ static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
    computed again, clang left a setb or cset and an add at every limb: P-256
    ECDH ran 10.8k op/s against 13.7k on an i7-8700 (clang 17), and 10.5k
    against 16.2k on an Apple M1. */
+#if !(defined(__TINYC__) && defined(GS_SEPARATE_RUNTIME) && !defined(GS_RUNTIME_OBJECT))
 #if defined(__has_builtin) && !defined(__TINYC__)
 #if __has_builtin(__builtin_addcll) && __has_builtin(__builtin_subcll)
 #define GS_ADDC_BUILTIN 1
@@ -639,6 +654,23 @@ static GS_INLINE uint64_t gs_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint
     return d - c;
 #endif
 }
+#endif
+
+#ifdef GS_SEPARATE_RUNTIME
+GS_API uint64_t gs_rt_mul_hi(uint64_t a, uint64_t b);
+GS_API uint64_t gs_rt_mul_wide(uint64_t a, uint64_t b, uint64_t *lo);
+GS_API uint64_t gs_rt_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k);
+GS_API uint64_t gs_rt_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k);
+#ifdef GS_RUNTIME_OBJECT
+/* Their definitions, in the runtime object alone: extern by the
+   declarations above (no GS_API here, which the JIT's symbol table would
+   list a second time). */
+uint64_t gs_rt_mul_hi(uint64_t a, uint64_t b) { return gs_mul_hi(a, b); }
+uint64_t gs_rt_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) { return gs_mul_wide(a, b, lo); }
+uint64_t gs_rt_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) { return gs_add_carry(a, b, c, k); }
+uint64_t gs_rt_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) { return gs_sub_borrow(a, b, c, k); }
+#endif
+#endif
 
 /* std's rotl, rotr and byte_swap, so each is one instruction rather than an
    idiom the C compiler may or may not recognize: MSVC's intrinsics, GCC's
@@ -753,7 +785,6 @@ GS_API uint8_t gs_os_cap_write_file(sl_u8 root, sl_u8 rel, sl_u8 data);
 GS_API uint64_t gs_os_cap_mmap_shared(sl_u8 root, sl_u8 rel);
 GS_API uint8_t gs_os_read_dir_du_fd(int64_t fd, gs_rref dirs_out, int64_t *bytes_out,
                                     int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out);
-GS_API uint8_t gs_os_temp_dir(gs_rref out);
 GS_API uint8_t gs_os_cwd(gs_rref out);
 GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t timeout_ms,
                           gs_rref out_stdout, gs_rref out_stderr);
@@ -801,6 +832,9 @@ GS_API int64_t gs_os_arg_count(void);
 GS_API void gs_os_arg(int64_t i, gs_rref out);
 GS_API uint8_t gs_os_getenv(sl_u8 name, gs_rref out);
 GS_API uint8_t gs_os_resource_dir(gs_rref out);
+GS_API uint8_t gs_os_list_sep(void);
+GS_API uint8_t gs_os_temp_dir(gs_rref out);
+GS_API uint8_t gs_os_home_dir(gs_rref out);
 GS_API int64_t gs_os_time_ns(void);
 GS_API int64_t gs_os_clock_ns(void);
 GS_API void gs_os_sleep_ms(int64_t ms);
@@ -873,6 +907,7 @@ GS_API uint8_t gs_os_vring_mirrored(uint64_t h);
 GS_API uint8_t gs_os_vring_write(uint64_t h, int64_t off, sl_u8 src);
 GS_API uint8_t gs_os_vring_read(uint64_t h, int64_t off, sl_u8 dst);
 GS_API sl_u8 gs_os_vring_span(uint64_t h);
+GS_API uint64_t gs_os_vring_base(uint64_t h);
 
 /* Mechanical Sympathy Tier B (Stage 35A): Portable Typed SIMD Primitives,
    clmul64, pext/pdep, and non-temporal vector stores.

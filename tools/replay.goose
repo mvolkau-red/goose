@@ -1447,7 +1447,8 @@ fn confirm_z3_cex_file(verdict_path: const u8[:], target_override: const u8[:],
                                     status = "SPURIOUS_OVERAPPROX";
                                     note.append("concrete Z3 model inputs executed cleanly under --contracts=check");
                                 } else if run.code > 0 && find(run.out[..], "Z3_CONFIRM_ENTER") >= 0 {
-                                    if f_kind[..] != "requires" && find(run.err[..], "requires failed") >= 0 {
+                                    if f_kind[..] != "requires" &&
+                                       (find(run.err[..], "requires failed") >= 0 || find(run.err[..], "requires clause not met") >= 0) {
                                         note.append("reconstructed inputs violated requires precondition");
                                     } else {
                                         status = "CONFIRMED_IMPL_BUG";

@@ -171,7 +171,7 @@ fn main() {
     if lang[..] == "c" {
         var hdr_path: u8[>..] = [];
         fs::join(hdr_path, norm_out[..], str(lib_name[..], ".h"));
-        let td, ok_td = temp_dir();
+        var td: u8[>..] = []; let ok_td = temp_dir(td);
         if !ok_td { eprint("goose bindgen: temp_dir failed"); exit(1); }
         let ext = if TARGET_OS == "windows" { ".dll" } else { ".so" };
         let tmp_base = str(td[..], "/gfork_bg_", pid(), "_", clock_ns());
@@ -208,7 +208,7 @@ fn main() {
 
     // Stage 47C: Stage self-contained `glue.goose` in an isolated temp dir so `import glue`
     // NEVER collides with user files importing `arrow_c` or `gfork_bridge` from `packages/gfork_bridge/`!
-    let gtd, ok_gtd = temp_dir();
+    var gtd: u8[>..] = []; let ok_gtd = temp_dir(gtd);
     if !ok_gtd { eprint("goose bindgen: temp_dir failed"); exit(1); }
     var glue_dir: u8[>..] = [];
     fs::join(glue_dir, gtd[..], str("gfork_bg_glue_", pid(), "_", clock_ns()));

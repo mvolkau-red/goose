@@ -59,6 +59,7 @@ GOOSE_IMPL string FltLit::CgX(CodeGen &) {
 GOOSE_IMPL string BoolLit::CgX(CodeGen &) { return val ? "1" : "0"; }
 
 GOOSE_IMPL string NullLit::CgX(CodeGen &cg) {
+    if (exprtype && IsIndexOpt(exprtype)) return cg.IndexNullX(exprtype);
     if (exprtype && exprtype->kind == TY_REF && cg.IsResz(exprtype->ref->sub)) {
         auto t = cg.T();
         cg.L("gs_rref ", t, " = { 0, 0 };");
@@ -231,6 +232,12 @@ GOOSE_IMPL string Binary::CgX(CodeGen &cg) {
             } else {
                 x = cg.GenX(other);
             }
+            if (ot->kind == TY_INT) {
+                // An optional index, or one narrowed: a null of its width.
+                auto null = lnull ? left : right;
+                if (IsIndexOpt(null->exprtype)) ot = null->exprtype;
+                return cat("(", x, op == T_EQ ? " == " : " != ", cg.IndexNullX(ot), ")");
+            }
             auto addr = ot->kind == TY_REF && cg.IsResz(ot->ref->sub)
                             ? cat(x, ".hdr") : x;
             return cat("(", addr, op == T_EQ ? " == NULL)" : " != NULL)");
@@ -338,7 +345,7 @@ GOOSE_IMPL string Binary::CgX(CodeGen &cg) {
         case T_PLUS: case T_MINUS: case T_MUL: case T_DIV: case T_MOD: {
             // Elementwise math on identical struct/fixed-array types (§6.1).
             if (!isint && !isflt) return cg.GenElemwise(this, l, r);
-            auto x = [&] { return cg.ArithX(op, lt, l, r, line, nonneg, "", "", nochk); };
+            auto x = [&] { return cg.ArithX(op, lt, l, r, line, nonneg, safediv, "", "", nochk); };
             CodeGen::Division dv;
             return CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, l, x, line) : x();
         }
@@ -425,13 +432,13 @@ GOOSE_IMPL string AsCast::CgX(CodeGen &cg) {
     if (tt->kind == TY_INT) {
         auto is = tt->intstorage;
         auto tct = cg.IntCT(is);
-        auto named = [&] { return cat("\"", IntStorageName(is), "\", ", cg.LocArgs(line)); };
+        auto named = [&] { return cat("\"", IntStorageName(is), "\", ", cg.DebugLocArgs(line)); };
         if (st->kind == TY_BOOL) return cat("(", tct, ")(", x, ")");   // 0 or 1 fits every integer
         if (st->kind == TY_FLT) {
             if (unchecked) return cat("(", tct, ")gs_f2iwrap(", x, ")");
             auto f32 = IsF32(st) ? "1" : "0";
             if (is == IS_U64)
-                return cat("(uint64_t)GS_F2U(", x, ", ", f32, ", ", cg.LocArgs(line), ")");
+                return cat("(uint64_t)GS_F2U(", x, ", ", f32, ", ", cg.DebugLocArgs(line), ")");
             auto [lo, hi] = IntRange(is);
             return cat("(", tct, ")GS_F2I(", x, ", ", f32, ", ", cg.IntStr(lo), ", ",
                        cg.IntStr(hi), ", ", named(), ")");
@@ -1175,6 +1182,10 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
         cg.ind--;
         cg.L("}");
     }
+    bool haswild = false;
+    for (auto &arm : arms) if (arm.pat.kind == P_WILDCARD && !arm.guard) haswild = true;
+    if (!haswild)
+        cg.L("GS_UNREACHABLE(", cg.DebugLocArgs(line), ");");
     cg.L(end_lbl, ":;");
     cg.termjump = false;
 }
@@ -1265,9 +1276,10 @@ GOOSE_IMPL void InlineBlock::EmitBody(CodeGen &cg, const Dst &d) {
     // The callee's own locals and statement temporaries keep their ordinary
     // inner scopes.
     auto first = cg.GenInlineArgs(body);
+    if (sf->iscororesult) cg.MayAbort(line, AB_RESULT);
     cg.PushSc(CodeGen::SC_IB);
     auto si = (int)cg.cscopes.size() - 1;
-    cg.cscopes[si].ibsf = sf;
+    cg.cscopes[si].ib = this;
     cg.cscopes[si].brklbl = cg.Lbl();
     cg.PushSc(CodeGen::SC_PLAIN);
     cg.L("{");
@@ -1294,22 +1306,12 @@ GOOSE_IMPL void InlineBlock::EmitBody(CodeGen &cg, const Dst &d) {
     cg.termjump = false;
 }
 
-// Whether a call of user code never resumes its caller (FnRecord::mayreturn):
-// its callee, or every case of a dispatch, aborts, loops forever or returns
-// from a function around the caller.
-GOOSE_IMPL bool CodeGen::NeverReturns(Call *c) {
-    if (c->builtin >= 0 || c->fvbody) return false;
-    auto never = [](const FnSpec *s) { return s && !s->record.mayreturn; };
-    if (!c->dispatch.empty()) return all_of(c->dispatch.begin(), c->dispatch.end(), never);
-    return never(c->spec);
-}
-
 GOOSE_IMPL void Call::CgAny(CodeGen &cg, const Dst &d) {
     if (lowered) return cg.GenAny(lowered, d);
     if (builtin == B_TUPLE_CTOR) return cg.GenAny(defaultinit, d);
     // A call that does not return fits any destination, whatever result type
     // it declares (§7.3): its value never exists, so nothing is stored.
-    if (d.k != DK_DISCARD && cg.NeverReturns(this)) {
+    if (d.k != DK_DISCARD && NeverReturns()) {
         cg.EmitCall(this, Dst {});
         return;
     }
@@ -1524,6 +1526,10 @@ GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
     // (TypeCheck::CheckSuspension), independently of the target itself.
     if (op != T_ASSIGN) {
         assert(lv.val);
+        if (cg.IsVoidT(rhs->exprtype)) {   // It cannot complete (§7.3).
+            cg.GenAny(rhs, Dst {});
+            return;
+        }
         auto old = cg.HasStmts(rhs) ? cg.Snapshot(lv.t, lv.s) : lv.s;
         if (coroold) cg.vnames[coroold] = old;
         if (lv.t->kind == TY_STRUCT || lv.t->kind == TY_ARRAY) {
@@ -1537,7 +1543,9 @@ GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
         // widening. A `/=` or `%=` divides by the magic number of a divisor a
         // loop fixed, as `/` and `%` do.
         auto r = cg.GenX(rhs);
-        auto x = [&] { return cg.ArithX(op, lv.t, old, r, line, false, old, cat("(", r, ")"), nochk); };
+        auto x = [&] {
+            return cg.ArithX(op, lv.t, old, r, line, false, safediv, old, cat("(", r, ")"), nochk);
+        };
         CodeGen::Division dv;
         cg.L(lv.s, " = ", CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, old, x, line) : x(),
              ";");
@@ -1583,7 +1591,7 @@ GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
         auto src = cg.GenPtr(rhs, &srcstk);
         auto nn = cg.T();
         cg.L("int64_t ", nn, " = (int64_t)*(gs_u32 *)(", src, " + 4);");
-        cg.L("if (GS_UNLIKELY(", nn, " > ", cg.LimitedCap(lv), ")) ", cg.AbortCall("GS_E_CAPACITY", line), ";");
+        cg.L("if (GS_UNLIKELY(", nn, " > ", cg.LimitedCap(lv), ")) ", cg.AbortCall("GS_E_CAPACITY", line, AB_CAPACITY), ";");
         cg.L("*(gs_u32 *)((", lv.s, ") + 4) = (uint32_t)", nn, ";");
         cg.L("GS_MEMCPY((", lv.s, ") + 8, ", src, " + 8, (size_t)(", nn, " * ",
           cg.FixedSize(t->arr->sub), "));");
@@ -1615,7 +1623,7 @@ GOOSE_IMPL void IncDec::CgStmt(CodeGen &cg) {
     auto lv = cg.GenLoc(lval);
     if (lv.t->kind == TY_REF) cg.DerefLoc(lv);
     assert(lv.val);
-    cg.L(lv.s, " = ", cg.ArithX(op == T_INC ? T_PLUS : T_MINUS, lv.t, lv.s, "1", line, false, "", "", nochk), ";");
+    cg.L(lv.s, " = ", cg.ArithX(op == T_INC ? T_PLUS : T_MINUS, lv.t, lv.s, "1", line, false, false, "", "", nochk), ";");
 }
 
 GOOSE_IMPL void FnDecl::CgStmt(CodeGen &) {}   // Nested declarations are separate specs.
@@ -1685,6 +1693,12 @@ GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
         auto ctr = wide ? cg.T() : iv;
         auto nbinds = 0;
         auto bind = [&]() {
+            if (backwards) {
+                // Decrement only after the test: lov may be the type's minimum.
+                cg.L(ctr, "--;");
+                if (!gi.empty())
+                    cg.L(gi, " = (int64_t)((uint64_t)", ctr, " - (uint64_t)", lov, ");");
+            }
             auto rep = nbinds++ > 0;
             if (wide) {
                 if (rep) {
@@ -1717,9 +1731,9 @@ GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
         if ((par & PF_SIMD) && gi.empty() && !wide) {
             auto lit = r ? Is<IntLit>(r->lo) : nullptr;
             auto fromzero = !r || (lit && !lit->uns && lit->val == 0);
-            if (cg.SpmdLoop(this, ct, ctr, lov, hiv, fromzero, [&](const string &head) {
+            if (!cg.SpmdLoop(this, ct, ctr, lov, hiv, fromzero, [&](const string &head, const string &) {
                     cg.GenLoopBody(bind, body, d, head, nullptr, 0, { vdef, idxdef });
-                })) {
+                }).empty()) {
                 cg.spmdlowered = true;
                 cg.fnsimd = CodeGen::SL_LANES;
                 return;
@@ -1801,8 +1815,10 @@ GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
         }
         if (!(par & PF_SIMD) && cg.IterationsIndependent(this)) cg.loophint = "GS_IVDEP";
         cg.GenLoopBody(bind, body, d,
-            cg.SimdHead(this, cat("for (", ict, " ", ctr, " = ", lov, "; ", ctr, " < ", hiv, "; ",
-                                  step, ") {")),
+            backwards
+                ? cat("for (", ict, " ", ctr, " = ", hiv, "; ", ctr, " > ", lov, "; ) {")
+                : cg.SimdHead(this, cat("for (", ict, " ", ctr, " = ", lov, "; ", ctr, " < ", hiv,
+                                        "; ", step, ") {")),
             nullptr, 0, { vdef, idxdef });
         if (!hoisted_stk.empty()) cg.hoisted_grow_stks.erase(hoisted_stk);
         return;
@@ -1979,9 +1995,9 @@ GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
     // (codegen_spmd.h): the counter is the index, and the element at it the
     // binder's.
     if ((par & PF_SIMD) && !moves && !typedix && !held) {
-        if (cg.SpmdLoop(this, cg.ast.inttypes[IS_I64], gi, "0", v.len, true, [&](const string &head) {
+        if (!cg.SpmdLoop(this, cg.ast.inttypes[IS_I64], gi, "0", v.len, true, [&](const string &head, const string &) {
                 cg.GenLoopBody(bind, body, d, head, nullptr, 0, { vdef, idxdef });
-            }, &v)) {
+            }, &v).empty()) {
             cg.spmdlowered = true;
             cg.fnsimd = CodeGen::SL_LANES;
             return;
@@ -2037,7 +2053,10 @@ GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
     cg.GenLoopBody([&]() {
         testlen();
         bind();
-    }, body, d, cg.SimdHead(this, cat("for (int64_t ", gi, " = 0; ", gi, " < ", bound, "; ", gi, "++) {")),
+    }, body, d,
+       backwards ? cat("for (int64_t ", gi, " = ", v.len, "; ", gi, "-- > 0; ) {")
+                 : cg.SimdHead(this, cat("for (int64_t ", gi, " = 0; ", gi, " < ", bound, "; ", gi,
+                                         "++) {")),
        nullptr, 0, { vdef, idxdef });
 }
 
@@ -2045,7 +2064,7 @@ GOOSE_IMPL void Return::CgStmt(CodeGen &cg) {
     if (finishes) return cg.GenCoroFinish(this);
     // Exiting an inlined body?
     for (auto i = (int)cg.cscopes.size() - 1; i >= 0; i--) {
-        if (cg.cscopes[i].kind == CodeGen::SC_IB && cg.cscopes[i].ibsf == target) {
+        if (cg.cscopes[i].kind == CodeGen::SC_IB && cg.cscopes[i].ib->sf == target) {
             // A function with several results is never inlined (Optimizer::Scan).
             assert(vals.size() <= 1);
             if (!vals.empty()) cg.GenExitValue(vals[0], i);

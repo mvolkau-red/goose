@@ -441,7 +441,7 @@ fn main() {
         exe.clear()
         exe.append(if TARGET_OS == "windows" { "build_win/goose.exe" } else { "build/goose" })
     }
-    let td, ok_td = temp_dir()
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td)
     let wdir = fs::join(td[..], str("goose_28a_neg_", pid())[..])
     let _ = fs::remove_tree(wdir[..])

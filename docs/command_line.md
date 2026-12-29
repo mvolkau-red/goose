@@ -150,8 +150,8 @@ The C compiler is the first of these that names one:
 3. `cc = "clang";` in `GOOSE_HOME/config` (`~/.goose/config`)
 4. the first compiler found on the machine.
 
-A name is one of `msvc` (or `cl`), `clang-cl`, `clang`, `gcc` and `cc`, and
-a path names the compiler's executable. Without a request, Windows looks for
+A name is one of `msvc` (or `cl`), `clang-cl`, `clang`, `gcc`, `ftlc` and
+`cc`, and a path names the compiler's executable. Without a request, Windows looks for
 `cl` on `PATH` (as in a Developer Command Prompt), then `clang-cl` and
 `clang` in Visual Studio's LLVM or on `PATH`, then MSVC through Visual
 Studio's `vcvars64.bat`, then `gcc` and `cc` on `PATH`. Other systems look
@@ -159,6 +159,11 @@ for `cc`, `gcc` and `clang` on `PATH`. `goose toolchain` shows which one a
 build would use, and why. Setting up Visual Studio's environment takes a
 second or two, so `goose` keeps the result in `GOOSE_HOME/toolchain` and
 `goose toolchain --refresh` sets it up again.
+
+[ftlc](https://github.com/rysana-os/ftlc) compiles many times faster than the
+others, and is only used when asked for. It links nothing but C and C++ source
+into a static executable, so programs that need `gfx` or another library of
+the system, `--shared` and native parts for `goose run` do not work with it.
 
 The C is always compiled optimized (`/O2` or `-O2`), whatever `-O` level
 the Goose compiler used, except under `--debug`. The options of a build,
@@ -201,6 +206,134 @@ with `--stacks` a check also reports the program's data stacks. For a
 `par` loop or a `simd for` with a float reduction, even a plain check
 verifies that the optimized body and its callees can run without a data
 stack. Use the same optimization level as the build.
+
+`goose check --claims` prints each function's declared claims and what
+the compiler can prove about it.
+
+```
+fn pick  shop.goose:22
+  proven    index 0 of 1
+    22: items[at]
+        nothing shows at < items.len
+  may abort index
+
+fn total  shop.goose:11
+  proven    index 1 of 1
+  may abort no
+  loop      13: it writes sum, which outlives an iteration
+  would hold: abortfree
+```
+
+* **requires** and **ensures** show the conditions declared in the
+  signature, even when every caller establishes the precondition.
+* **proven**: of the runtime checks written in the function, how many the
+  compiler proved cannot fail, by kind, then each one still open, with what the
+  analysis lacked and, where an index type would supply it, a hint.
+  A `requires` clause counts at each call of its function, in the function
+  that makes the call: `at requires i < xs.len` stays at a call that does not
+  establish it, with the condition as that call states it. The function that
+  has the clause counts an entry check only for calls outside the program's
+  text, such as a call from C or a print's call to a `format` overload.
+* **may abort**: the kinds of check that stay in it and, after `in what it
+  calls`, in the functions it reaches. `other` is a check inside a library or
+  builtin operation, shown with the line that uses it.
+* **may wait without end** marks a `qget` with no timeout, in the function
+  itself or in a call or block it runs. This wait can prevent an `abortfree`
+  claim even where the report says `may abort no`.
+* **effects**: whether it or what it calls prints, uses queues or threads,
+  exits, or calls C code (an `extern pure fn` does not count).
+* **arrays**: the arrays behind its parameters, and the global and captured
+  ones, whose length it may change, those it only grows apart. `not
+  summarized` marks a function that has every call inlined and can change
+  arrays that the analysis cannot name.
+* **loop**: whether a `for` loop's iterations are independent in memory,
+  which the C compiler is then told, or the first thing that says no.
+* **would hold**: `abortfree` or, where something other than a bounds check
+  can still abort or an untimed `qget` may wait, `checkfree`. The JSON
+  report lists both. A function without any check is not told so.
+
+A function has one entry, whatever number of copies the program holds of
+it: a check counts as proven where it is in every copy. Functions of the
+standard library count through the calls to them and are not listed. "May
+abort no" does not cover running out of memory or stack, nor a C host that
+misuses an export. The checks and waits in the initializers of globals, which run before
+`main`, are listed under `global initializers`, after the functions. The report is about release builds; the overflow
+and range checks of `--debug` are not in it. With `--no-bce` the compiler
+does not summarize array effects or judge loop independence.
+
+A check in a struct field default belongs to each function that uses the
+default, even when the compiler inlines that function into a caller.
+
+`--claims-json` prints the same report as JSON. The `requires` and `ensures`
+fields each hold `null` or a clause with `text` and `normalized` spellings.
+The latter names parameters, results and generic integers by their positions
+in the corresponding lists, starting at `$p0`, `$r0` and `$g0`.
+`waits` marks an untimed `qget` in the function's own text and `waitsInCalls`
+one reached through a call or a block. Both forms go to stdout
+with `goose check`. When the program runs in the JIT or `--diagnostics json`
+reserves stdout for diagnostics, the report goes to stderr.
+
+`--claims-since` compares the program with an earlier report. It shows
+what an edit lost and which clauses changed.
+
+```bash
+goose check --claims-json shop.goose > before.json
+```
+```bash
+goose check --claims-since before.json shop.goose
+```
+
+```
+fn total  shop.goose:11
+  now stays index
+    13: items[i + 1]
+        nothing shows (i + 1) < items.len
+  may abort index, and could not before
+
+by what they call or the blocks they run, now
+  may abort: main, mean
+
+checks that stay: +1 -0; functions that may abort: +3 -0; loops no longer independent: 0
+```
+
+A check that was proven and no longer is often means a mistake in the edit: an
+index that is off by one, or a guard that went missing. The comparison lists,
+for each function:
+
+* **now stays**: a check that stays and did not before. `(was proven)` marks
+  one that stood in the function with the same text.
+* **may abort**: what it may abort on, where before it could not abort.
+* **may wait without end** flags a newly possible untimed `qget`, even
+  when the function already used queues.
+* **effects** and **arrays**: an effect it did not have, and an array it now
+  grows or resizes.
+* **loop**: a loop that no longer has independent iterations.
+* **claims**: a `checkfree`, `abortfree` or `distinct` that was dropped, or a `trusted`
+  that was added.
+* **requires** and **ensures** show added, removed and changed clauses
+  on matched functions. Renaming a parameter or result consistently leaves
+  the normalized clause unchanged. Rewriting `n > 0` as `n >= 1` counts as
+  a change. The comparison makes no judgment about logical equivalence.
+
+The report traces new aborts, waits, effects and array changes to the
+function that introduces them. It groups functions that inherit them
+through calls or blocks in one list at the end.
+
+Functions are matched by name and signature, allowing for parameter renames.
+A function under a new name is listed as new with the checks that stay in
+it. Checks are matched by kind and text. A check with a new text takes the
+place of one of its kind that stayed before and whose text is gone, if there
+is one. Global and captured arrays match by name. Renaming one reports the
+write under its new name, since the edit could have redirected the write
+to another array. The totals in the last line include new and removed functions.
+
+`nothing lost` covers only the comparisons above. Use the same compiler
+version and options for both reports. Older reports that lack clauses and
+waits get a note and skip those comparisons. The compiler also notes
+different options, since more inlining proves more checks.
+The comparison goes where the report
+would, and to stderr beside a `--claims` or `--claims-json` in the same
+command. Losing a proof is no error, and the exit code stays 0.
 
 ### 4.1. Browsing a library
 
@@ -257,7 +390,10 @@ These options have the same meaning for `goose run`, `goose build`,
 | `-D NAME[=VALUE]` | Define a C macro in the generated program, as `-DNAME[=VALUE]` does too. The define is written into the C itself, so a run and a build see the same source. The value is 1 when none is given. |
 | `--stack-reserve size` | The address space reserved for each data stack, from 64K up to 256T with a `K`, `M`, `G` or `T` suffix. The default is 2G. The address space is committed as it is used, so a large reservation costs nothing until it is used. |
 | `--stacks` | Report how many data stacks the program and each of its workers use, what that adds up to, and the cap it puts on `hardware_threads()`. |
-| `--bce-lines` | Report, for each source line, how many bounds checks the compiler removed and how many it kept. |
+| `--bce-lines` | Report bounds checks removed and kept by source line, and loop independence or the reason it could not be shown. |
+| `--claims` | Report each function's clauses, checks, possible aborts and unbounded waits, effects and loop independence ([§4](#4-checking-a-program)). `--claims-json` prints it as JSON. |
+| `--claims-since file` | Compare clauses, proofs and possible effects with an earlier `--claims-json` report ([§4](#4-checking-a-program)). |
+| `--reverse-independent` | Reverse independent count, range and fixed-size element loops to test the compiler. Compare successful runs. When more than one iteration can abort, the first failure may change. |
 | `--simd level[+]` | The instruction set that a build's `simd for` loops and `simd fn`s are compiled for: `sse2`, `avx2`, `avx512`, or `native` for the one this machine has. By default a function with a `simd for` in it, or a `simd fn`, is compiled once for each of the three, and every call picks the widest the CPU has; the rest of the program is SSE2 and runs anywhere. `--simd avx2` compiles the whole program for AVX2 and nothing else: no versions and no choice at run time, the smallest and fastest program for a machine known to have AVX2, and one that stops with a message at startup on a CPU without it. `--simd avx2+` compiles the program for AVX2 and keeps the AVX-512 versions and the choice. `--simd sse2` is the baseline alone, with no versions; `--simd sse2+` is the default. `goose build` passes the matching option to the C compiler (`/arch:AVX2`, or `-mavx2` and the features that go with it); C written with `-o` has to be compiled with it ([§8](#8-writing-the-c-yourself)). On arm64, which has the one instruction set, and under `goose run`, the option changes nothing ([parallel loops §5](parallel_loops.md#5-hardware-and-c-compilers)). |
 | `--simd-report` | Report, for each `simd for`, whether the compiler lowered its body to SIMD lanes and at which lane width, and what in it runs a lane at a time, stays 64 bits wide or kept it from being lowered ([parallel loops §3](parallel_loops.md#asking-the-compiler-what-it-did)). |
 | `--no-bce` | Keep every bounds check. The program's `checkfree` functions are then not verified, and the compiler warns about that. |
@@ -280,6 +416,9 @@ These options have the same meaning for `goose run`, `goose build`,
 | `--fast` | Fast incremental build profile (sharded parallel compilation with content-addressed `.o` cache). |
 | `--expects` | Execute `expect` assertions in the compiled program (and fail on any failing `expect`). |
 | `--stats` | Print a few lines about what the compile did: the declarations parsed, the specializations and optimizations, the bounds checks removed, and the files written; with `#insert #run` or `#run` in the program, how many ran, how many came from the cache, and the milliseconds they took ([goose_spec.md §11.4](goose_spec.md#114-compile-time-execution-insert-run)). |
+| `--no-bce` | Keep every bounds check. The compiler warns that it skips verification of the program's `checkfree` and `abortfree` functions and `ensures` clauses. |
+| `--specs` | Print every specialization of each function, after optimization, as source. |
+| `--stats` | Print a few lines about what the compile did: the declarations parsed, the specializations and optimizations, the bounds checks and other checks removed, and the files written. |
 | `--color auto\|always\|never` | Whether errors and warnings are in color ([§6](#6-what-goose-prints)). |
 | `--diagnostics text\|json` | Print errors and warnings as text on stderr (the default), or as JSON on stdout ([§6](#6-what-goose-prints)). |
 | `--offline` | Fetch nothing: a package that is not fetched yet is an error at its import ([§7](#7-packages)). |
@@ -544,7 +683,8 @@ error at its import, which `goose fetch` resolves.
 
 The [VS Code extension](../vscode/README.md) starts the server itself;
 [editors.md](editors.md) has the configuration for Neovim, Helix and
-Emacs, and the [design notes](design/language_server.md) the details.
+Emacs, and [implementation.md §12](implementation.md#12-the-language-server)
+describes how the server works.
 
 ## 11. toolchain, version, help and completion
 
@@ -600,6 +740,9 @@ directories up to three levels above it, which finds a release's and a
 source tree's, then in the directory it was built to use (the `stdlib`
 of its source tree, wherever the build directory is, or where a package
 installs it, CMake's `GOOSE_STDLIB_PATH`), and last in `./stdlib`.
+The first of all these directories that holds `std.goose` is the whole
+standard library. One without it that comes before that one, such as a
+`--stdlib` directory with modules of your own, adds its modules to it.
 
 `GOOSE_HOME/config` holds settings that apply to every build. It is written
 like a sidecar, and its one setting is the C compiler:

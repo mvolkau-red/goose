@@ -1,4 +1,4 @@
-// Goose compiler — `goose build` (docs/design/packages.md §6): the C the
+// Goose compiler — `goose build` (docs/implementation.md §1): the C the
 // compiler wrote, the runtime object and the native modules' response files,
 // compiled and linked into an executable by the toolchain of toolchain.h.
 // Intermediates live under GOOSE_HOME; the executable lands beside the root
@@ -183,7 +183,7 @@ struct Builder {
             if (!IsWasm()) {
                 if (!opts.cpu.empty()) {
                     f.push_back(cat(TargetArch() == "aarch64" ? "-mcpu=" : "-march=", opts.cpu));
-                } else if (TargetArch() == "x86_64" && tc.name != "zig") {
+                } else if (TargetArch() == "x86_64" && tc.name != "zig" && opts.simdmin == 0) {
                     bool hasarch = false;
                     for (auto &c : tc.cflags)
                         if (c.rfind("-march=", 0) == 0 || c.rfind("-mcpu=", 0) == 0) hasarch = true;
@@ -465,7 +465,7 @@ struct Builder {
         vector<string> all_objs = objects;
         if (!src.empty()) {
             auto main_obj = cat(builddir, "/", PathStem(outlib), tc.style == "msvc" ? ".obj" : ".o");
-            if (!CompileObject(src, main_obj, "compiling static library", logfile)) return false;
+            if (!CompileObject(src, main_obj, "compiling static library", logfile, SimdFlags())) return false;
             all_objs.push_back(main_obj);
         }
         auto has_file = [](const string &p) {
@@ -1264,7 +1264,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     if (rtobj.empty()) return 1;
 
     auto objext = tc.style == "msvc" ? "obj" : "o";
-    string cfgtag = cat(tc.id, "-", b.ProfileTag());
+    string cfgtag = cat(tc.id, "-", b.ProfileTag(), "-s", opts.simdmin);
     string cachebase, common_hash;
     vector<ShardJob> jobs;
     vector<size_t> missing;
@@ -1607,7 +1607,7 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
                        opts.pgo_use.empty() && !(tc.style == "msvc" && opts.debug) &&
                        cas::Z3CacheEnabled();
     const char *oext = tc.style == "msvc" ? "obj" : "o";
-    auto mode_tag = cat(tc.id, "|", b.ProfileTag(), "|",
+    auto mode_tag = cat(tc.id, "|", b.ProfileTag(), "|", opts.simdmin, "|",
                         opts.standalone ? "S" : "R",
                         opts.shared ? "D" : opts.staticlib ? "A" : "E");
     if (cfiles.size() > 1) {
@@ -1656,7 +1656,7 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
                             auto tmp_obj = cas::TempPathFor(cached_obj, cat(".tmp.", i, ".", oext));
                             if (!b.CompileObject(cfiles[i], tmp_obj,
                                                  cat("compiling ", cfiles[i]), cat(unitobjects[i], ".log"),
-                                                 {}, "", false)) {
+                                                 b.SimdFlags(), "", false)) {
                                 filesystem::remove(filesystem::path(tmp_obj), ec);
                                 ok[i] = 0;
                                 return;
@@ -1684,7 +1684,8 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
             ProgressStep step(cat("compiling ", cfiles.size(), " C units"));
             atomic<size_t> next { 0 };
             auto workers = min(cfiles.size(), (size_t)max(1u, thread::hardware_concurrency()));
-            vector<jthread> jobs;
+            vector<thread> jobs;
+            jobs.reserve(workers);
             for (size_t i = 0; i < workers; i++) jobs.emplace_back([&] {
                 for (;;) {
                     auto j = next.fetch_add(1);
@@ -1717,7 +1718,8 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
                 std::error_code ec;
                 filesystem::create_directories(filesystem::path(cached_obj).parent_path(), ec);
                 auto tmp_obj = cas::TempPathFor(cached_obj, cat(".tmp.", oext));
-                if (!b.CompileObject(cfile, tmp_obj, cat("compiling ", PathStem(exe)), cat(builddir, "/cc.log"))) {
+                if (!b.CompileObject(cfile, tmp_obj, cat("compiling ", PathStem(exe)), cat(builddir, "/cc.log"),
+                                     b.SimdFlags())) {
                     filesystem::remove(filesystem::path(tmp_obj), ec);
                     return 1;
                 }

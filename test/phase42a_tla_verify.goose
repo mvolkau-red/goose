@@ -87,7 +87,7 @@ fn main() {
     test::check(suite, "build tla2goose binary", ensure_tool_built(goose[..], "tools/tla/tla2goose.goose", t2g[..]), t2g[..]);
     test::check(suite, "build auto binary", ensure_tool_built(goose[..], "tools/tla/auto.goose", tauto[..]), tauto[..]);
 
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td);
     var work: u8[>..] = [];
     fs::join(work, td[..], str("goose_p42a_", pid())[..]);

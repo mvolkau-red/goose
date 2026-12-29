@@ -58,6 +58,9 @@ GOOSE_IMPL bool CodeGen::WholeStore(TypeExpr *t) {
 GOOSE_IMPL void CodeGen::EmitLenCheck(IntStorage ls, const string &n) {
     if (ls == IS_VARINT || IntSize(ls) == 8) return;
     auto max = (1ull << (IntSize(ls) * 8)) - 1;
+    auto literal = !n.empty() && n.size() < 19 && n.find_first_not_of("0123456789") == string::npos;
+    if (literal && std::stoull(n) <= max) return;
+    MayAbort(srcline, AB_LENGTH);
     L("if ((uint64_t)(", n, ") > ", max,
       "ull) gs_panic(\"array length exceeds storage range\");");
 }
@@ -125,14 +128,14 @@ GOOSE_IMPL void CodeGen::EmitRelRangeCheck(TypeExpr *rt, const string &off, Line
     if (bits >= 64) return;
     if (rt->ref->pool) {
         L("#if GS_GROW_CHECK || GS_STACK_RESERVE >= (1ull << ", bits, ")");
-        L("if ((uint64_t)", off, " > ", (1ull << bits) - 1, "ull) ", AbortCall("GS_E_RELOFF", ln), ";");
+        L("if ((uint64_t)", off, " > ", (1ull << bits) - 1, "ull) ", AbortCall("GS_E_RELOFF", ln, AB_RELATIVE), ";");
         L("#endif");
         return;
     }
     auto guarded = inroot && relrootmax <= (1ll << (bits - 1));
     if (guarded) L("#if GS_GROW_CHECK || GS_STACK_RESERVE > (1ull << ", bits - 1, ")");
     L("if (", off, " < -(1LL << ", bits - 1, ") || ", off, " >= (1LL << ",
-      bits - 1, ")) ", AbortCall("GS_E_RELOFF", ln), ";");
+      bits - 1, ")) ", AbortCall("GS_E_RELOFF", ln, AB_RELATIVE), ";");
     if (guarded) L("#endif");
 }
 
@@ -187,7 +190,7 @@ GOOSE_IMPL string CodeGen::RelOffset(TypeExpr *rt, const string &org, const stri
     else
         L("int64_t ", off, " = ", distance, ";");
     if (rt->ref->optional && !rt->ref->pool && !f.apart)
-        L("if (", f.nonnull ? string() : cat(addr, " && "), "!", off, ") ", AbortCall("GS_E_RELNULL", ln), ";");
+        L("if (", f.nonnull ? string() : cat(addr, " && "), "!", off, ") ", AbortCall("GS_E_RELNULL", ln, AB_RELATIVE), ";");
     return off;
 }
 
@@ -332,7 +335,7 @@ GOOSE_IMPL bool CodeGen::HasSelfRelRef(TypeExpr *t) {
 // checker allows nothing else (TypeCheck::AllowNamedResult), and a copy
 // would keep offsets measured from the local.
 // Leaves the linear values the C lvalue lv of type t holds empty
-// (docs/design/ownership.md): a null reference, an empty slice, each of them
+// (§5.5): a null reference, an empty slice, each of them
 // all zero bits, as their default is (EmitDefaultInto).
 GOOSE_IMPL void CodeGen::EmitLinearEmpty(const string &lv, TypeExpr *t) {
     if (t->lq) {
@@ -559,7 +562,7 @@ GOOSE_IMPL void CodeGen::GenConstruct(Node *n, const string &stk, TypeExpr *want
         EmitValStore(stk, et, GenXD(n, et));
         return;
     }
-    if (Is<NullLit>(n)) {
+    if (Is<NullLit>(n) && !IsIndexOpt(et)) {
         // The zero value of an optional field.
         assert(et->kind == TY_REF);
         if (et->ref->lenstorage == IS_VARINT) {
@@ -1343,7 +1346,9 @@ GOOSE_IMPL void CodeGen::GenArrayLit(ArrayLit *al, const string &stk, const stri
         auto cv = GenX(al->capexpr);
         auto t = T();
         L("int64_t ", t, " = ", cv, ";");
-        L("if (", t, " < 0 || ", t, " > (int64_t)UINT32_MAX) ", AbortCall("GS_E_CAPRANGE", al->line), ";");
+        auto lit = Is<IntLit>(al->capexpr);
+        if (!lit || lit->val < 0 || lit->val > UINT32_MAX)
+            L("if (", t, " < 0 || ", t, " > (int64_t)UINT32_MAX) ", AbortCall("GS_E_CAPRANGE", al->line, AB_CAPACITY), ";");
         Reserve(stk, "8");
         L("*(gs_u32 *)", Top(stk), " = (uint32_t)", t, ";");
         L("*(gs_u32 *)(", Top(stk), " + 4) = 0;");
@@ -1460,7 +1465,7 @@ GOOSE_IMPL void CodeGen::GenFrameObjLit(StructLit *sl, StructInst *si, const str
             }
             continue;
         }
-        if (!init || Is<NullLit>(init)) {
+        if (!init || (Is<NullLit>(init) && !IsIndexOpt(ft))) {
             assert(ft->kind == TY_REF && ft->ref->optional);
             L("GS_MEMZERO(&", flv, ", sizeof(", flv, "));");
             continue;

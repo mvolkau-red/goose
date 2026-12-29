@@ -394,9 +394,21 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                     }
                 }
                 if (want_clause || build_text) {
+                    if (sf->clause) {
+                        string c;
+                        sf->clause->Dump(c, 0);
+                        row({ "requires", sf->qname, c });
+                        if (want_clause) { out.I(DT_CLAUSE, nfns); out.I(DT_CLAUSE, 0); out.S(DT_CLAUSE, c); }
+                    }
                     for (auto c : sf->requires_src) {
                         row({ "requires", sf->qname, c });
                         if (want_clause) { out.I(DT_CLAUSE, nfns); out.I(DT_CLAUSE, 0); out.S(DT_CLAUSE, c); }
+                    }
+                    if (sf->promise) {
+                        string c;
+                        sf->promise->Dump(c, 0);
+                        row({ "ensures", sf->qname, c });
+                        if (want_clause) { out.I(DT_CLAUSE, nfns); out.I(DT_CLAUSE, 1); out.S(DT_CLAUSE, c); }
                     }
                     for (auto c : sf->ensures_src) {
                         row({ "ensures", sf->qname, c });
@@ -855,37 +867,22 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
             }
         }
         if (need(DT_CLAIM)) {
-            // Stage 50A-2 (`CP-192a` E5): Per-function reactive claim ledger (`DT_CLAIM`).
+            // Stage 50A-2 + 53C-UPSTREAM-SYNC: Unified `DT_CLAIM` populated directly from
+            // upstream `Claims` (`CollectComptimeClaims`), curing the `simd_lowered` estimate.
             // Row schema `"SIIIII"` (7 i64 words): fn_name, abort_mask, kept_check_cnt,
             // would_hold, distinct_mask, simd_lowered.
+            auto cclaims = CollectComptimeClaims(ast);
             for (const SFunction *sf : fn_list) {
                 if (!sf) continue;
                 int64_t abort_mask = purity ? (int64_t)purity->EffectsOfFn(sf) : 0;
                 uint64_t distinct_mask = 0;
                 for (size_t pi = 0; pi < sf->params.size() && pi < 64; pi++)
                     if (sf->params[pi].isdistinct) distinct_mask |= (1ULL << pi);
-                int64_t kept_checks = 0;
-                int64_t simd_loops = sf->issimd ? 1 : 0;
-                int64_t n_specs = 0;
-                for (auto sp : sf->specs) {
-                    if (!sp || !sp->body) continue;
-                    n_specs++;
-                    function<void(Node *)> cwalk = [&](Node *nd) {
-                        if (!nd) return;
-                        if (auto ix = Is<Index>(nd)) { if (!ix->nobc) kept_checks++; }
-                        else if (auto se = Is<SliceExpr>(nd)) { if (!se->nobc) kept_checks++; }
-                        else if (auto bi = Is<Binary>(nd)) {
-                            if (!bi->nochk && (bi->op == T_DIV || bi->op == T_MOD || bi->op == T_SHL || bi->op == T_SHR))
-                                kept_checks++;
-                        } else if (auto fl = Is<ForLoop>(nd)) {
-                            if (fl->par & PF_SIMD) simd_loops++;
-                        }
-                        RunChildren(nd, cwalk);
-                    };
-                    cwalk(sp->body);
-                }
-                bool no_abort = (abort_mask & (int64_t)EF_ABORT) == 0;
-                int64_t would_hold = (no_abort && (sf->checkfree || (n_specs > 0 && kept_checks == 0))) ? 1 : 0;
+                auto it = cclaims.find(sf);
+                int64_t kept_checks = it != cclaims.end() ? it->second.kept_checks : 0;
+                int64_t simd_loops = it != cclaims.end() ? it->second.simd_loops : (sf->issimd ? 1 : 0);
+                bool no_abort = (abort_mask & (int64_t)EF_ABORT) == 0 && (it == cclaims.end() || it->second.abort_free);
+                int64_t would_hold = (no_abort && (sf->checkfree || (it != cclaims.end() && it->second.bounds_free))) ? 1 : 0;
                 out.S(DT_CLAIM, sf->qname);
                 out.I(DT_CLAIM, abort_mask);
                 out.I(DT_CLAIM, kept_checks);

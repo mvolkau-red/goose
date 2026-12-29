@@ -356,7 +356,7 @@ inline BceSubProof ExtractBceSubProof(BCE &bce, BCE::Base l, BCE::Base r, int64_
                 edges.push_back({ (int)i, 0, hi, 5 });
             }
             if (bce.Ge0(v)) edges.push_back({ 0, (int)i, 0, 6 });
-            if (IsIndexT(t)) {
+            if (IsIndexT(t) && !t->ix->opt) {
                 edges.push_back({ 0, (int)i, 0, 7 });
                 auto at = t->ix->arr ? t->ix->arr->type : nullptr;
                 if (at && IsArrayKind(at, A_FIXED) && at->arr->size >= 0) {

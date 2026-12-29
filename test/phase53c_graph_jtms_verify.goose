@@ -374,7 +374,7 @@ fn test_sdlc_jtms_lite() {
     let ri = gfork_mem::sdlc_find_entity(st, "R");
     assert(st.entities[ri].verify_stale && gfork_mem::sdlc_explain(st, "R", exp) &&
            find_bytes(exp[..], "STALE_VERIFY: R (upstream CHARTER updated)") >= 0);
-    let td, ok_td = temp_dir(); assert(ok_td);
+    var td: u8[>..] = []; let ok_td = temp_dir(td); assert(ok_td);
     let fdir = str(td[..], "/gfork_53c_fric_", pid(), "_", clock_ns());
     let _ = fs::make_dirs(fdir[..]);
     var fid1: u8[>..] = []; var fid2: u8[>..] = [];

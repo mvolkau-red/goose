@@ -78,6 +78,7 @@ set(goose_headers
     src/typecheck_types.h
     src/typecheck_exprs.h
     src/typecheck_flow.h
+    src/typecheck_fill.h
     src/typecheck_linear.h
     src/typecheck_coro.h
     src/typecheck_calls.h
@@ -89,6 +90,10 @@ set(goose_headers
     src/optimize_loops.h
     src/optimize_reassoc.h
     src/bce.h
+    src/loopdep.h
+    src/claims.h
+    src/claims_since.h
+    src/codegen_deadloops.h
     src/par.h
     src/audit.h
     src/comptime_iface.h

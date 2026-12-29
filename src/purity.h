@@ -354,6 +354,7 @@ struct Purity {
         if (!n) return;
         // A contract check is an assumption about the body, not part of what it does.
         if (auto i = Is<IfExpr>(n); i && i->contract) return;
+        if (auto c = Is<Call>(n); c && c->req) return;
         auto add_eff = [&](uint32_t bits, Line at) {
             AddDirectEffect(fn, bits, at);
             if (extra_mask) *extra_mask |= bits;

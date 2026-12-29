@@ -50,15 +50,18 @@ struct Purity;
 
 // Summarized effects of a specialization, produced by BCE and consumed by Z3.
 struct BceEffects {
-    set<int> params, intparams;
-    set<VarDef *> vars, intvars;
+    set<int> params, grown, intparams;
+    set<VarDef *> vars, grownvars, intvars;
     bool opaque = false, intopaque = false;
     bool operator==(const BceEffects &o) const {
         return params == o.params && intparams == o.intparams && vars == o.vars &&
-               intvars == o.intvars && opaque == o.opaque && intopaque == o.intopaque;
+               intvars == o.intvars && opaque == o.opaque && intopaque == o.intopaque &&
+               grown == o.grown && grownvars == o.grownvars;
     }
     void Merge(const BceEffects &o) {
         params.insert(o.params.begin(), o.params.end());
+        grown.insert(o.grown.begin(), o.grown.end());
+        grownvars.insert(o.grownvars.begin(), o.grownvars.end());
         intparams.insert(o.intparams.begin(), o.intparams.end());
         vars.insert(o.vars.begin(), o.vars.end());
         intvars.insert(o.intvars.begin(), o.intvars.end());
@@ -95,7 +98,14 @@ struct BceClaim {
 struct BceCheckfreeFail {
     Line line;
     string why, msg;
+    vector<Diagnostic::Related> related;
+    const Node *node = nullptr;
     vector<const Node *> nodes;
+};
+
+struct BceLoopInfo {
+    ForLoop *f = nullptr;
+    string why;
 };
 
 struct BceSummary {
@@ -107,11 +117,20 @@ struct BceSummary {
     set<const Node *> hotnodes;   // Kept Index/SliceExpr/Call nodes at loopdepth >= 1
     vector<BceClaim> claims;      // Stage 38A: dual-Farkas witnesses when `--verdict=claims|full`
     vector<BceCheckfreeFail> checkfreefails;  // Step 42-0 (G3): deferred for post-Z3 checkfree discharge
+    vector<BceLoopInfo> loops;    // Upstream LoopDeps verdicts for --bce-lines & --reverse-independent
     int idxelided = 0, idxtotal = 0;
     int slelided = 0, sltotal = 0;
+    int abelided = 0, abtotal = 0;
     int popelided = 0, assertelided = 0, nochkelided = 0;
     int annotation_fails = 0;
+    bool claims_no_abort = false;
 };
+
+struct BceSession;
+struct BceSessionDeleter { void operator()(BceSession *p) const; };
+using BceSessionPtr = unique_ptr<BceSession, BceSessionDeleter>;
+
+struct Json;
 
 constexpr int DEFAULTOPTLEVEL = 2;
 
@@ -186,6 +205,7 @@ bool InjectShadowWrapper(Ast &ast, SFunction *sf, const string &ref_name,
 bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code, const string &after_code,
                       int origin_fileidx = -1);
 void ResolveTypeNames(Ast &ast, size_t start_type = 0);
+unique_ptr<Ast> ReparseForViews(Ast &old);
 FormatResult Format(string_view input, const string &filename, bool verify_idempotent = false,
                     vector<pair<size_t, size_t>> *spans = nullptr);
 vector<TextChange> LineChanges(string_view from, string_view to, int limit = 2000);
@@ -193,6 +213,8 @@ int RunFormat(const vector<string> &args);
 
 // Typechecker (tu_tc_types.cpp)
 void TypeCheckProgram(Ast &ast, bool library = false, bool nomain = false, bool skip_unreached = false);
+Ast &TypeCheckProgram(unique_ptr<Ast> &tree, bool library = false, bool nomain = false,
+                      const function<void()> &reindex = {});
 RecheckStatus RecheckSingleFnSpec(Ast &ast, FnSpec *sp, Block *new_body);
 void ResetTypeCheckState(Ast &ast);
 
@@ -213,12 +235,28 @@ void RunAuditPolicy(Ast &ast, const string &policy_path, const Purity *purity = 
 OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool fast = false,
                       int opt_limit = -1, int *opt_used = nullptr);
 
-// Bounds-check elimination (tu_bce.cpp)
+// Bounds-check elimination & Claims (tu_bce.cpp)
+map<FnSpec *, BceEffects> RunBceRefuteAll(Ast &ast, bool strict_no_extern_bce = false);
 BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims = false,
                       bool defer_checkfree = false, int opt_limit = -1, int *opt_used = nullptr,
                       bool strict_no_extern_bce = false,
-                      const unordered_set<FnSpec *> *scope_specs = nullptr);
+                      const unordered_set<FnSpec *> *scope_specs = nullptr,
+                      bool explain = false, map<FnSpec *, BceEffects> *written = nullptr,
+                      BceSessionPtr *session_out = nullptr, bool skip_run = false);
 void ThrowUnresolvedCheckfree(Ast &ast, const BceSummary &bce);
+void BceRefuseAborts(BceSession *sess, const vector<AbortSite> &aborts, bool throw_on_fail = true);
+vector<AbortSite> CollectCodeGenAborts(Ast &ast);
+void BceEmitClaims(BceSession *sess, const vector<AbortSite> &aborts, int optlevel,
+                   bool claims, bool claimsjson, FILE *claimsout,
+                   const string &claimssince, const Json *earlier);
+Json LoadClaimsReport(const string &path);
+struct ComptimeClaimInfo {
+    int64_t kept_checks = 0;
+    int64_t simd_loops = 0;
+    bool abort_free = false;
+    bool bounds_free = false;
+};
+unordered_map<const SFunction *, ComptimeClaimInfo> CollectComptimeClaims(const Ast &ast);
 
 // Z3 contract prover (tu_z3.cpp)
 struct Z3Session;

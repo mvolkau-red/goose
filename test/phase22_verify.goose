@@ -25,7 +25,7 @@ fn main() {
     };
     test::check(r, "22B_each_line_crlf_and_lf", lines_ok && lines_cnt == 3);
 
-    let td, td_ok = temp_dir();
+    var td: u8[>..] = []; let td_ok = temp_dir(td);
     let cd, cd_ok = cwd();
     test::check(r, "22B_returning_temp_dir_and_cwd", td_ok && td.len > 0 && cd_ok && cd.len > 0);
     test::check(r, "22B_pid_and_signal", pid() > 0 && signal_fired() == 0);

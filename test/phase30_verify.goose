@@ -43,7 +43,7 @@ fn main() {
     }
     let exe_s: const u8[:] = exe[..];
 
-    let td, tok = temp_dir();
+    var td: u8[>..] = []; let tok = temp_dir(td);
     assert(tok);
     let wdir = fs::join(td[..], str("p30_ver_", pid())[..]);
     let _ = fs::make_dirs(wdir[..]);

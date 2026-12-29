@@ -3051,7 +3051,8 @@ static int gs_os_resource_native(gs_os_char *buf) {
         if (n >= (size_t)GS_OS_PATH_MAX) { free(resolved); return 0; }
         memcpy(path, resolved, n + 1);
         free(resolved);
-    #elif defined(__linux__)
+    #elif defined(__linux__) || defined(__FTLC__)
+        /* ftlc's C library answers this path on every system. */
         ssize_t count = readlink("/proc/self/exe", path, (size_t)GS_OS_PATH_MAX);
         if (count <= 0 || (size_t)count >= (size_t)GS_OS_PATH_MAX) return 0;
         n = (size_t)count;
@@ -4093,6 +4094,29 @@ GS_API uint8_t gs_os_getenv(sl_u8 name, gs_rref out) {
     gs_bld_append(out, v, (int64_t)strlen(v));
     return 1;
 #endif
+}
+
+/* os.list_sep: the separator of the entries of a list of paths such as
+   PATH's (on Windows ':' follows a drive letter). */
+GS_API uint8_t gs_os_list_sep(void) {
+#ifdef _WIN32
+    return ';';
+#else
+    return ':';
+#endif
+}
+
+/* os.home_dir: the user's home directory, $HOME, or %USERPROFILE% on
+   Windows; false, with nothing appended, where it is not set or empty. */
+GS_API uint8_t gs_os_home_dir(gs_rref out) {
+#ifdef _WIN32
+    static const char name[] = "USERPROFILE";
+#else
+    static const char name[] = "HOME";
+#endif
+    sl_u8 n = { (uint8_t *)name, (int64_t)sizeof name - 1 };
+    int64_t before = out.hdr->len;
+    return gs_os_getenv(n, out) && out.hdr->len > before;
 }
 
 /* Wall-clock time in nanoseconds since the Unix epoch. */
