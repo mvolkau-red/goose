@@ -10,33 +10,66 @@
 
 namespace goose {
 
-inline void AuditCollect(Ast &ast, set<SFunction *> &found, set<FnSpec *> *reached_specs = nullptr) {
+inline void AuditCollect(Ast &ast, set<SFunction *> &found, set<FnSpec *> *reached_specs = nullptr,
+                         map<FnSpec *, FnSpec *> *parent_out = nullptr) {
     set<FnSpec *> seen;
-    function<void(Node *)> walk;
-    function<void(FnSpec *)> reach = [&](FnSpec *sp) {
+    vector<FnSpec *> q;
+    auto enqueue = [&](FnSpec *sp, FnSpec *caller) {
         if (!sp || !seen.insert(sp).second) return;
         if (reached_specs) reached_specs->insert(sp);
+        if (parent_out) (*parent_out)[sp] = caller;
         if (sp->sf->isextern || sp->sf->trusted) found.insert(sp->sf);
-        if (sp->body) walk(sp->body);
+        q.push_back(sp);
     };
-    walk = [&](Node *n) {
-        if (!n) return;
-        if (auto c = Is<Call>(n)) {
-            reach(c->spec);
-            for (auto &fs : c->fmtspecs) reach(fs.second);
-            for (auto d : c->dispatch) reach(d);
-        }
-        if (auto ib = Is<InlineBlock>(n)) reach(ib->spec);
-        RunChildren(n, walk);
+    function<void(Node *, FnSpec *)> collect_node_calls = [&](Node *root, FnSpec *caller) {
+        function<void(Node *)> walk = [&](Node *n) {
+            if (!n) return;
+            if (auto c = Is<Call>(n)) {
+                enqueue(c->spec, caller);
+                for (auto &fs : c->fmtspecs) enqueue(fs.second, caller);
+                for (auto d : c->dispatch) enqueue(d, caller);
+            }
+            if (auto ib = Is<InlineBlock>(n)) {
+                enqueue(ib->spec, caller);
+                if (ib->body) collect_node_calls(ib->body, ib->spec ? ib->spec : caller);
+                return;
+            }
+            RunChildren(n, walk);
+        };
+        walk(root);
     };
     auto mainsf = ast.MainFunction();
     if (mainsf)
-        for (auto sp : mainsf->specs) reach(sp);
+        for (auto sp : mainsf->specs) enqueue(sp, nullptr);
     for (auto sf : ast.functions)
         if (sf && (sf->isthread || sf->isexport))
-            for (auto sp : sf->specs) reach(sp);
-    for (auto &rq : ast.gpu_reqs) reach(rq.spec);
-    ast.ForEachRootTree([&](Node *n) { walk(n); });
+            for (auto sp : sf->specs) enqueue(sp, nullptr);
+    for (auto &rq : ast.gpu_reqs) enqueue(rq.spec, nullptr);
+    ast.ForEachRootTree([&](Node *n) { collect_node_calls(n, nullptr); });
+    for (size_t qi = 0; qi < q.size(); qi++) {
+        auto sp = q[qi];
+        if (sp->body) collect_node_calls(sp->body, sp);
+    }
+}
+
+inline string AuditFormatCallChain(const map<FnSpec *, FnSpec *> &parent, FnSpec *target) {
+    if (!target || parent.empty()) return "";
+    vector<string> hops;
+    set<FnSpec *> vis;
+    for (FnSpec *cur = target; cur && vis.insert(cur).second && hops.size() < 16;) {
+        if (cur->sf) hops.push_back(string(cur->sf->qname));
+        auto it = parent.find(cur);
+        cur = (it != parent.end()) ? it->second : nullptr;
+    }
+    if (hops.size() < 2) return "";
+    std::reverse(hops.begin(), hops.end());
+    string out = " [via ";
+    for (size_t i = 0; i < hops.size(); i++) {
+        if (i > 0) out += " -> ";
+        out += hops[i];
+    }
+    out += "]";
+    return out;
 }
 
 inline string AuditReportJson(Ast &ast) {
@@ -101,7 +134,7 @@ inline string AuditReportJson(Ast &ast) {
         return s;
     };
     auto hash_file_list = [&](const string &root, const vector<string> &paths, string &hash_in,
-                              vector<string> *out_rel) {
+                              vector<string> *out_rel, bool &ok_all) {
         vector<pair<string, string>> items;
         items.reserve(paths.size());
         for (auto &p : paths) items.push_back({ rel_norm(root, p), p });
@@ -110,23 +143,51 @@ inline string AuditReportJson(Ast &ast) {
             if (out_rel) out_rel->push_back(rel);
             Append(hash_in, rel, "\n");
             string body;
-            if (LoadFile(full, body)) {
-                for (char c : body) if (c != '\r') hash_in += c;
-                hash_in += '\n';
+            if (!LoadFile(full, body)) {
+                // `53B-SEC-SUPPLY-HARDEN`: fail closed instead of silently hashing empty bytes!
+                ok_all = false;
+                Diagnostic d;
+                d.message = d.text = cat("error: --audit: cannot read native source file for c_hash: ", full);
+                ast.Report(d);
+                continue;
             }
+            for (char c : body) if (c != '\r') hash_in += c;
+            hash_in += '\n';
         }
+    };
+    auto hash_str_list = [](const char *tag, const vector<string> &vals, string &hash_in) {
+        if (vals.empty()) return;
+        vector<string> sorted = vals;
+        std::sort(sorted.begin(), sorted.end());
+        Append(hash_in, tag, "\n");
+        for (auto &v : sorted) Append(hash_in, v, "\n");
     };
     jout += "],\"native_packages\":[";
     bool first_pkg = true;
+    bool any_hash_err = false;
     for (int pidx : used_pkgs) {
         auto &pkg = ast.packages[pidx];
         vector<string> rel_cs, rel_ch;
+        bool hash_ok = true;
         string hash_in = cat(pkg.name, "\n", pkg.cmake_target, "\n");
-        hash_file_list(pkg.root, pkg.csources, hash_in, &rel_cs);
-        hash_file_list(pkg.root, pkg.cheaders, hash_in, &rel_ch);
+        hash_file_list(pkg.root, pkg.csources, hash_in, &rel_cs, hash_ok);
+        hash_file_list(pkg.root, pkg.cheaders, hash_in, &rel_ch, hash_ok);
+        hash_str_list("@clibs", pkg.clibs, hash_in);
+        hash_str_list("@cflags_cc", pkg.cflags_cc, hash_in);
+        hash_str_list("@cflags_msvc", pkg.cflags_msvc, hash_in);
+        hash_str_list("@cdefines", pkg.cdefines, hash_in);
+        hash_str_list("@cmake_options", pkg.cmake_options, hash_in);
+        if (!pkg.dylibs.empty()) {
+            vector<string> dstrs;
+            for (auto &dy : pkg.dylibs)
+                dstrs.push_back(cat(dy.name, "=", dy.any, "|", dy.onwindows, "|", dy.onlinux, "|", dy.onmacos));
+            hash_str_list("@dylibs", dstrs, hash_in);
+        }
+        if (!hash_ok) any_hash_err = true;
+        string c_hash = hash_ok ? Blake3::HashHex(hash_in) : string("ERROR_UNREADABLE_SOURCE");
         Append(jout, first_pkg ? "" : ",", "{\"name\":", JsonQ(pkg.name), ",\"root\":", JsonQ(pkg.root),
                ",\"cache_key\":", JsonQ(pkg.cachekey), ",\"cmake_target\":", JsonQ(pkg.cmake_target),
-               ",\"c_hash\":\"", Blake3::HashHex(hash_in), "\",\"c_sources\":[");
+               ",\"c_hash\":\"", c_hash, "\",\"c_sources\":[");
         first_pkg = false;
         for (size_t i = 0; i < rel_cs.size(); i++)
             Append(jout, i ? "," : "", JsonQ(rel_cs[i]));
@@ -149,7 +210,7 @@ inline string AuditReportJson(Ast &ast) {
     }
     auto audit_hash = cas::KeyHex("audit", jout);
     Append(jout, "],\"audit_hash\":\"", audit_hash, "\"}");
-    cas::Put(audit_hash, cat(jout, "\n"), "audit");
+    if (!any_hash_err) cas::Put(audit_hash, cat(jout, "\n"), "audit");
     return jout;
 }
 
@@ -290,37 +351,79 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
         }
         else report_err(cat("audit-policy: ", policy_path, ":", lineno, ": unknown directive '", verb, "'"));
     }
+    // `53B-SEC-SUPPLY-HARDEN`: canonical path-segment / prefix matching (never raw substring `norm.find`).
+    auto norm_seg_path = [](const string &raw, bool &has_dotdot) -> string {
+        has_dotdot = false;
+        string s = raw;
+        for (auto &c : s) if (c == '\\') c = '/';
+        auto lp = filesystem::path(s).lexically_normal().generic_string();
+        while (lp.rfind("./", 0) == 0) lp.erase(0, 2);
+        while (lp.size() > 1 && lp.back() == '/') lp.pop_back();
+        for (size_t sp = 0; sp < lp.size();) {
+            auto sl = lp.find('/', sp);
+            if (sl == string::npos) sl = lp.size();
+            if (lp.compare(sp, sl - sp, "..") == 0) { has_dotdot = true; break; }
+            sp = sl + 1;
+        }
+        #ifdef _WIN32
+            for (auto &c : lp) c = (char)tolower((unsigned char)c);
+        #endif
+        return lp;
+    };
     auto match_pat = [&](int fileidx, const string &norm, const string &p) -> bool {
         if (p == "*") return true;
-        if (p == "stdlib" && ast.StdlibFile(fileidx)) return true;
-        if (p == "package" && ast.FetchedOrBuiltinFile(fileidx)) return true;
-        return norm.find(p) != string::npos;
+        if (p == "stdlib") return ast.StdlibFile(fileidx);
+        if (p == "package") return ast.FetchedOrBuiltinFile(fileidx);
+        bool p_dd = false, n_dd = false;
+        string np = norm_seg_path(p, p_dd);
+        if (np.empty() || np == "." || p_dd) return false;
+        string nn = norm_seg_path(norm, n_dd);
+        if (nn == np) return true;
+        if (nn.size() > np.size() && nn.compare(0, np.size(), np) == 0 && nn[np.size()] == '/') return true;
+        if (nn.size() > np.size() && nn.compare(nn.size() - np.size(), np.size(), np) == 0 &&
+            nn[nn.size() - np.size() - 1] == '/') return true;
+        if (nn.find(cat("/", np, "/")) != string::npos) return true;
+        return false;
     };
     set<SFunction *> found_local;
     set<FnSpec *> reached_local;
-    if (!snap) AuditCollect(ast, found_local, &reached_local);
+    map<FnSpec *, FnSpec *> parent_local;
+    if (!snap) AuditCollect(ast, found_local, &reached_local, &parent_local);
     const auto &found = snap ? snap->found : found_local;
     const auto &reached_specs = snap ? snap->reached_specs : reached_local;
+    const auto &call_parent = snap ? snap->call_parent : parent_local;
+    auto shortest_chain_for_sf = [&](SFunction *sf) -> string {
+        if (!sf) return "";
+        string best;
+        for (auto sp : sf->specs) {
+            if (!call_parent.count(sp)) continue;
+            auto ch = AuditFormatCallChain(call_parent, sp);
+            if (!ch.empty() && (best.empty() || ch.size() < best.size())) best = std::move(ch);
+        }
+        return best;
+    };
     for (auto sf : found) {
         auto fidx = sf->line.fileidx;
         const auto &file = ast.sources[fidx].first;
         auto norm = file;
         for (auto &c : norm) if (c == '\\') c = '/';
-        bool has_allow = false, decided = false, ok = true;
+        // Explicit `deny` ALWAYS beats `allow`, regardless of rule order (`53B-SEC-SUPPLY-HARDEN`).
+        bool has_allow = false, matched_allow = false, matched_deny = false;
         for (auto &r : rules) {
             if (r.is_ext != sf->isextern) continue;
             if (r.is_allow) has_allow = true;
-            if (!decided && match_pat(fidx, norm, r.pat)) {
-                ok = r.is_allow;
-                decided = true;
+            if (match_pat(fidx, norm, r.pat)) {
+                if (r.is_allow) matched_allow = true;
+                else matched_deny = true;
             }
         }
-        if (!decided && has_allow) ok = false;
+        bool ok = !matched_deny && (!has_allow || matched_allow);
         if (!ok) {
             Diagnostic d;
             d.where = { fidx, sf->line.line, sf->line.col, sf->line.line, sf->line.col };
             d.message = cat("--audit-policy: ", sf->isextern ? "extern fn " : "trusted fn ",
-                            sf->qname, " in ", file, " is disallowed by ", policy_path);
+                            sf->qname, " in ", file, " is disallowed by ", policy_path,
+                            shortest_chain_for_sf(sf));
             d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
             ast.Report(d);
         }
@@ -342,25 +445,26 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
             for (auto &c : norm) if (c == '\\') c = '/';
             for (uint32_t bit : bits) {
                 if ((mask & bit) == 0) continue;
-                bool has_allow = false, decided = false, ok = true;
+                bool has_allow = false, matched_allow = false, matched_deny = false;
                 string ename;
                 for (auto &er : eff_rules) {
                     if (er.bit != bit) continue;
                     if (ename.empty()) ename = er.eff_name;
                     if (er.is_allow) has_allow = true;
-                    if (!decided && match_pat(fidx, norm, er.pat)) {
-                        ok = er.is_allow;
-                        decided = true;
+                    if (match_pat(fidx, norm, er.pat)) {
+                        if (er.is_allow) matched_allow = true;
+                        else matched_deny = true;
                     }
                 }
-                if (!decided && has_allow) ok = false;
+                bool ok = !matched_deny && (!has_allow || matched_allow);
                 if (!ok && reported.insert({ sf, bit }).second) {
                     Diagnostic d;
                     d.where = { fidx, sf->line.line, sf->line.col, sf->line.line, sf->line.col };
                     auto blame = purity->DescribeEffect(sp, bit);
                     d.message = cat("--audit-policy: fn ", sf->qname, " in ", file,
                                     " has disallowed transitive effect ", ename,
-                                    blame.empty() ? "" : cat(" (", blame, ")"));
+                                    blame.empty() ? "" : cat(" (", blame, ")"),
+                                    AuditFormatCallChain(call_parent, sp));
                     d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
                     ast.Report(d);
                 }

@@ -67,20 +67,22 @@ inline void BCE::JudgeNochkCast(AsCast *ac) {
         : (fs == IS_U64
                ? Query(ct.b, Zero(), SatSub(thi, ct.off))
                : (fhi <= thi || Query(ct.b, Zero(), SatSub(thi, ct.off))));
-    if (lo_ok && hi_ok && TakeOpt()) {
-        ac->nochk = true;
-        nochkelided++;
+    if (lo_ok && hi_ok) {
+        vector<tuple<Base, Base, int64_t>> qs;
         if (claims) {
-            vector<tuple<Base, Base, int64_t>> qs;
             if (ts == IS_U64) {
                 if (fs != IS_U64) qs.push_back({ Zero(), ct.b, ct.off });
-                else qs.push_back({ Zero(), Zero(), 0 });
             } else {
                 if (fs == IS_U64 || flo < tlo) qs.push_back({ Zero(), ct.b, SatSub(ct.off, tlo) });
                 if (fs == IS_U64 || fhi > thi) qs.push_back({ ct.b, Zero(), SatSub(thi, ct.off) });
-                if (qs.empty()) qs.push_back({ Zero(), Zero(), 0 });
             }
-            RecordClaim("nochk_cast", ac->line, qs);
+            // `53B-SEC-SUPPLY-HARDEN` (EXP-G4): never emit 0-edge `{Zero,Zero,0}` claims.
+            if (qs.empty()) return;
+        }
+        if (TakeOpt()) {
+            ac->nochk = true;
+            nochkelided++;
+            if (claims) RecordClaim("nochk_cast", ac->line, qs);
         }
     }
 }
@@ -103,10 +105,22 @@ inline void BCE::JudgeNochkBinary(Binary *b) {
             }
             return;
         }
-        if (!is_u && b->nonneg && TakeOpt()) {
-            b->nochk = true;
-            nochkelided++;
-            if (claims) RecordClaim("nochk_div", b->line, { { Zero(), Zero(), 0 } });
+        if (!is_u && b->nonneg) {
+            // `53B-SEC-SUPPLY-HARDEN`: require a concrete non-trivial proof edge when emitting claims.
+            if (claims) {
+                auto lt = TermOf(b->left);
+                if (!lt.ok || lt.b.kind == BK_ZERO || !Query(Zero(), lt.b, lt.off)) return;
+                if (TakeOpt()) {
+                    b->nochk = true;
+                    nochkelided++;
+                    RecordClaim("nochk_div", b->line, { { Zero(), lt.b, lt.off } });
+                }
+                return;
+            }
+            if (TakeOpt()) {
+                b->nochk = true;
+                nochkelided++;
+            }
         }
         return;
     }
@@ -119,19 +133,16 @@ inline void BCE::JudgeNochkBinary(Binary *b) {
         int64_t off = b->op == T_PLUS ? SatAdd(lt.off, rt.off) : SatSub(lt.off, rt.off);
         if (off != INF && SmallOff(off)) {
             Term res { true, lt.b, off };
-            if (NoWrap(res, s) && TakeOpt()) {
-                b->nochk = true;
-                nochkelided++;
+            if (NoWrap(res, s)) {
+                vector<tuple<Base, Base, int64_t>> qs;
+                bool claim_ready = true;
                 if (claims) {
-                    vector<tuple<Base, Base, int64_t>> qs;
                     int64_t hi_c = std::min(thi, CCAP - 1), lo_c = std::max(tlo, 1 - CCAP);
-                    if (res.off == 0 || res.b.kind == BK_ZERO) {
-                        qs.push_back({ Zero(), Zero(), 0 });
-                    } else if (res.off > 0 && Query(res.b, Zero(), SatSub(hi_c, res.off))) {
+                    if (res.off > 0 && res.b.kind != BK_ZERO && Query(res.b, Zero(), SatSub(hi_c, res.off))) {
                         qs.push_back({ res.b, Zero(), SatSub(hi_c, res.off) });
-                    } else if (res.off < 0 && Query(Zero(), res.b, SatSub(res.off, lo_c))) {
+                    } else if (res.off < 0 && res.b.kind != BK_ZERO && Query(Zero(), res.b, SatSub(res.off, lo_c))) {
                         qs.push_back({ Zero(), res.b, SatSub(res.off, lo_c) });
-                    } else if (s == IS_I64) {
+                    } else if (s == IS_I64 && res.b.kind != BK_ZERO && res.off != 0) {
                         // RoomBeside witness: find the concrete base `x` bounding `res.b`.
                         bool found = false;
                         for (auto &f : flow.facts) {
@@ -146,11 +157,17 @@ inline void BCE::JudgeNochkBinary(Binary *b) {
                             }
                             if (found) break;
                         }
-                        if (!found) qs.push_back({ Zero(), Zero(), 0 });
+                        if (!found) claim_ready = false;
+                    } else {
+                        claim_ready = false;
                     }
-                    RecordClaim("nochk_arith", b->line, qs);
                 }
-                return;
+                if (claim_ready && TakeOpt()) {
+                    b->nochk = true;
+                    nochkelided++;
+                    if (claims) RecordClaim("nochk_arith", b->line, qs);
+                    return;
+                }
             }
         }
     }
@@ -171,11 +188,9 @@ inline void BCE::JudgeNochkBinary(Binary *b) {
         lo128 = std::min(std::min(p1, p2), std::min(p3, p4));
         hi128 = std::max(std::max(p1, p2), std::max(p3, p4));
     }
-    if (lo128 >= (__int128)tlo && hi128 <= (__int128)thi && TakeOpt()) {
-        b->nochk = true;
-        nochkelided++;
+    if (lo128 >= (__int128)tlo && hi128 <= (__int128)thi) {
+        vector<tuple<Base, Base, int64_t>> qs;
         if (claims) {
-            vector<tuple<Base, Base, int64_t>> qs;
             if (lt.b.kind != BK_ZERO) {
                 qs.push_back({ Zero(), lt.b, SatSub(lt.off, li.lo) });
                 qs.push_back({ lt.b, Zero(), SatSub(li.hi, lt.off) });
@@ -184,8 +199,12 @@ inline void BCE::JudgeNochkBinary(Binary *b) {
                 qs.push_back({ Zero(), rt.b, SatSub(rt.off, ri.lo) });
                 qs.push_back({ rt.b, Zero(), SatSub(ri.hi, rt.off) });
             }
-            if (qs.empty()) qs.push_back({ Zero(), Zero(), 0 });
-            RecordClaim("nochk_arith", b->line, qs);
+            if (qs.empty()) return;
+        }
+        if (TakeOpt()) {
+            b->nochk = true;
+            nochkelided++;
+            if (claims) RecordClaim("nochk_arith", b->line, qs);
         }
     }
 }
@@ -196,9 +215,13 @@ inline BceSubProof ExtractBceSubProof(BCE &bce, BCE::Base l, BCE::Base r, int64_
     BceSubProof sp;
     sp.bound = bound;
     if (l == r && 0 <= bound) {
+        // `53B-SEC-SUPPLY-HARDEN` (EXP-G4): emit a concrete provenance-tagged identity edge for
+        // genuine compile-time constant/reflexive bounds (`a / 2`, `arr[2]`, `xs[..]`) so
+        // `verify_claims` can unconditionally reject 0-edge forged subproofs across ALL kinds!
         sp.kind = "shortest_path";
         sp.src = 0;
         sp.dst = 0;
+        sp.edges.push_back({ 0, 0, 0, 1 });
         return sp;
     }
 

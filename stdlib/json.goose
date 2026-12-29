@@ -1392,13 +1392,14 @@ fn encode<T>(out: u8[>..]&, v: const T&)
 // - 32-deep JSONPath error context (`$.user.items[2].port: expected an integer at byte 48`).
 
 root struct StrictJson {
-    r:            Reader,
-    strict:       bool      = true,
-    skip_unknown: bool      = false,
-    track_path:   bool      = false,
-    depth:        i64       = 0,
-    path_lens:    i32[>..]  = [],
-    path_buf:     u8[>..]   = [],
+    r:             Reader,
+    strict:        bool      = true,
+    skip_unknown:  bool      = false,
+    allow_missing: bool      = false,
+    track_path:    bool      = false,
+    depth:         i64       = 0,
+    path_lens:     i32[>..]  = [],
+    path_buf:      u8[>..]   = [],
 }
 
 fn strict_push_byte(s: StrictJson&, b: u8) {
@@ -1574,7 +1575,7 @@ fn decode_struct<T>(s: StrictJson&, v: T&) {
                 },
             };
         };
-        if s.strict && s.r.error.len == 0 {
+        if s.strict && !s.allow_missing && s.r.error.len == 0 {
             let req_m = struct_req_mask64<T>();
             if (seen_mask & req_m) != req_m {
                 var fi: i64 = 0;
@@ -1630,7 +1631,7 @@ fn decode_struct<T>(s: StrictJson&, v: T&) {
                 },
             };
         };
-        if s.strict && s.r.error.len == 0 {
+        if s.strict && !s.allow_missing && s.r.error.len == 0 {
             let req_m = struct_req_mask64<T>();
             if (seen_mask & req_m) != req_m || struct_has_extra_req<T>() {
                 var fi: i64 = 0;
@@ -1701,11 +1702,12 @@ fn decode_val<T>(s: StrictJson&, v: T&) {
 
 // Zero-path happy-path runner: skips path formatting completely on valid JSON,
 // re-parsing with `track_path: true` ONLY on error for bit-exact JSONPath diagnostics (`CP-132`).
-fn decode_inner<T>(text: const u8[:], out: T&, strict: bool, skip_unknown: bool) -> bool, u8[>..] {
-    var s = StrictJson { r: reader(text), strict: strict, skip_unknown: skip_unknown, track_path: false };
+fn decode_inner<T>(text: const u8[:], out: T&, strict: bool, skip_unknown: bool,
+                   allow_missing: bool = false) -> bool, u8[>..] {
+    var s = StrictJson { r: reader(text), strict: strict, skip_unknown: skip_unknown, allow_missing: allow_missing, track_path: false };
     decode_val(s, out);
     if finish(s.r) { return true, []; }
-    var se = StrictJson { r: reader(text), strict: strict, skip_unknown: skip_unknown, track_path: true };
+    var se = StrictJson { r: reader(text), strict: strict, skip_unknown: skip_unknown, allow_missing: allow_missing, track_path: true };
     decode_val(se, out);
     let _ = finish(se.r);
     return false, strict_error_msg(se);
@@ -1713,23 +1715,26 @@ fn decode_inner<T>(text: const u8[:], out: T&, strict: bool, skip_unknown: bool)
 
 // Decodes RFC 8259 JSON into `out` with UTF-8 validation, strict required-field, duplicate-key, &
 // unknown-key enforcement by default (mutable string fields use `u8[>..]` since `u8[]` is frozen).
-fn decode<T>(text: const u8[:], out: T&, strict: bool = true, skip_unknown: bool = false) -> bool, u8[>..] {
+fn decode<T>(text: const u8[:], out: T&, strict: bool = true, skip_unknown: bool = false,
+             allow_missing: bool = false) -> bool, u8[>..] {
     if !valid_utf8(text) { return false, str("json: invalid UTF-8"); }
-    return decode_inner(text, out, strict, skip_unknown);
+    return decode_inner(text, out, strict, skip_unknown, allow_missing);
 }
 
 // Zero-rescan witness-gated decoder: skips duplicate `valid_utf8` scan when caller already holds
 // a 0-byte `http::ValidUtf8Witness` from `http::prove_utf8(text)`. Marked `trusted fn` because the
 // 0-byte witness is not slice-bound (tracked explicitly by `--verdict` / `--audit`).
 trusted fn decode_utf8<T>(text: const u8[:], _w: http::ValidUtf8Witness, out: T&,
-                          strict: bool = true, skip_unknown: bool = false) -> bool, u8[>..] {
-    return decode_inner(text, out, strict, skip_unknown);
+                          strict: bool = true, skip_unknown: bool = false,
+                          allow_missing: bool = false) -> bool, u8[>..] {
+    return decode_inner(text, out, strict, skip_unknown, allow_missing);
 }
 
 // Stage 43D (Pulled `50B` Core): Zero-`trusted` slice-bound UTF-8 decoder (0 TCB bloat, 0 duplicate UTF-8 scan!).
 fn decode_utf8_slice<T>(w: http::ValidUtf8Slice, out: T&,
-                        strict: bool = true, skip_unknown: bool = false) -> bool, u8[>..] {
-    return decode_inner(http::utf8_bytes(w), out, strict, skip_unknown);
+                        strict: bool = true, skip_unknown: bool = false,
+                        allow_missing: bool = false) -> bool, u8[>..] {
+    return decode_inner(http::utf8_bytes(w), out, strict, skip_unknown, allow_missing);
 }
 
 fn read_ranged(f: Json&, lo: i64, hi: i64) -> i64 {

@@ -111,122 +111,14 @@ pure fn is_sensitive_field_name(name: const u8[:]) -> bool {
            find(s, "auth") >= 0 || find(s, "pii") >= 0;
 }
 
-// Atomically applies JSON object overrides onto any plain struct `cfg` using canonical
-// `json::decode<T>` (preserving unset defaults, rejecting non-object roots, unknown keys, and duplicate keys).
-// Iterative RFC 8259 duplicate-key scanner across arbitrarily nested objects & arrays (`53A-SEC-P0` SEC-04)!
-// Decodes escaped JSON keys (`\uXXXX` == literal) via `json::read_string` with zero recursion.
-fn json_has_dup_keys(r: json::Reader&) -> bool {
-    var keys_buf: u8[>..] = [];
-    var offs: i64[>..] = [];
-    var lens: i64[>..] = [];
-    var kbuf: u8[>..] = [];
-    var st_obj: bool[64] = [false; 64];
-    var st_first: bool[64] = [true; 64];
-    var st_km: i64[64] = [0; 64];
-    var st_om: i64[64] = [0; 64];
-    var depth: i64 = 0;
-    var dup = false;
-    var expect_val = true;
-    loop {
-        if r.error.len > 0 { return true; }
-        let c = json::peek(r);
-        if expect_val {
-            if c == '{' {
-                if depth >= 64 { json::fail(r, "json nesting too deep"); return true; }
-                r.pos += 1;
-                if json::peek(r) == '}' {
-                    r.pos += 1;
-                    expect_val = false;
-                    if depth == 0 { break; }
-                    continue;
-                }
-                st_obj[depth] = true;
-                st_first[depth] = true;
-                st_km[depth] = keys_buf.len;
-                st_om[depth] = offs.len;
-                depth += 1;
-                expect_val = false;
-                continue;
-            } else if c == '[' {
-                if depth >= 64 { json::fail(r, "json nesting too deep"); return true; }
-                r.pos += 1;
-                if json::peek(r) == ']' {
-                    r.pos += 1;
-                    expect_val = false;
-                    if depth == 0 { break; }
-                    continue;
-                }
-                st_obj[depth] = false;
-                st_first[depth] = true;
-                st_km[depth] = keys_buf.len;
-                st_om[depth] = offs.len;
-                depth += 1;
-                expect_val = false;
-                continue;
-            } else {
-                json::skip(r);
-                expect_val = false;
-                if depth == 0 { break; }
-                continue;
-            }
-        }
-        if depth == 0 { break; }
-        let top = depth - 1;
-        if st_obj[top] {
-            if !st_first[top] {
-                if c == '}' {
-                    r.pos += 1;
-                    keys_buf.resize(st_km[top], 0);
-                    offs.resize(st_om[top], 0);
-                    lens.resize(st_om[top], 0);
-                    depth -= 1;
-                    if depth == 0 { break; }
-                    continue;
-                }
-                if c != ',' { json::fail(r, "expected ',' or '}'"); return true; }
-                r.pos += 1;
-            }
-            st_first[top] = false;
-            kbuf.clear();
-            let k = json::read_string(r, kbuf);
-            if r.error.len > 0 { return true; }
-            let o0 = st_om[top];
-            for i in o0..offs.len {
-                if lens[i] == k.len && keys_buf[offs[i]..offs[i] + lens[i]] == k { dup = true; }
-            }
-            offs.push(keys_buf.len);
-            lens.push(k.len);
-            keys_buf.append(k);
-            if json::peek(r) != ':' { json::fail(r, "expected ':'"); return true; }
-            r.pos += 1;
-            expect_val = true;
-        } else {
-            if !st_first[top] {
-                if c == ']' {
-                    r.pos += 1;
-                    depth -= 1;
-                    if depth == 0 { break; }
-                    continue;
-                }
-                if c != ',' { json::fail(r, "expected ',' or ']'"); return true; }
-                r.pos += 1;
-            }
-            st_first[top] = false;
-            expect_val = true;
-        }
-    }
-    return dup;
-}
-
+// Atomically applies JSON object overrides onto any plain struct `cfg` using canonical O(1)
+// `json::decode<T>(..., strict = true, skip_unknown = false, allow_missing = true)` (`53B-SEC-SUPPLY-HARDEN`:
+// preserves unset defaults & pre-initialized required fields, rejects non-object roots, unknown keys, & duplicate keys).
 fn apply_json<T>(cfg: T&, json_text: const u8[:]) -> bool, u8[>..] #requires is_struct<T> {
     let trimmed = trim(json_text);
     if trimmed.len == 0 { return true, []; }
-    var r_dup = json::reader(trimmed);
-    let has_dup = json_has_dup_keys(r_dup);
-    if !json::finish(r_dup) { return false, str("config: invalid JSON"); }
-    if has_dup { return false, str("config: duplicate JSON key rejected"); }
     var tmp = copy(cfg);
-    let ok, err = json::decode<T>(trimmed, tmp, false, false);
+    let ok, err = json::decode<T>(trimmed, tmp, true, false, true);
     if !ok { return false, err; }
     cfg = copy(tmp);
     return true, [];

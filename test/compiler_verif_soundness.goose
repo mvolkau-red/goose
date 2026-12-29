@@ -279,10 +279,10 @@ fn test_axis3_z3_soundness_and_binding(goose_bin: const u8[:], tmp_dir: const u8
     let rc_vc_bind = run_goose(goose_bin, ["run", "tools/verify_claims.goose", "--", m_bind[..]], vc_bind_out);
     var st_out: u8[>..] = [];
     let rc_st = run_goose(goose_bin, ["run", "tools/verify_claims.goose", "--", "--self-test"], st_out);
-    check("[3e] S7c: --z3-quake=3 + Spacer 3-QF + 1:1 BLAKE3 claims.z3 <-> .smt2 + verify_claims 15/15",
+    check("[3e] S7c: --z3-quake=3 + Spacer 3-QF + 1:1 BLAKE3 claims.z3 <-> .smt2 + verify_claims 18/18",
           rc_qk == 0 && rc_vc_bind == 0 && z3_claim_cnt >= 6 && smt_count >= 6 && all_bound &&
           find(out[..], "\"kind\":\"invariant\"") >= 0 &&
-          rc_st == 0 && find(st_out[..], "15/15") >= 0,
+          rc_st == 0 && find(st_out[..], "18/18") >= 0,
           str("qk=", rc_qk, " vc=", rc_vc_bind, " z3=", z3_claim_cnt, " smt=", smt_count,
               " bound=", all_bound, " vc_out=", vc_bind_out[..], " st=", st_out[..]));
 

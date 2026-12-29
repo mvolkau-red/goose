@@ -215,10 +215,13 @@ fn append_compact_sig(src: const u8[:], out: u8[>..]&) {
     }
 }
 
-const CI_WIRE: u8 = 1;
-const CI_REC:  u8 = 2;
-const CI_SM:   u8 = 3;
-const CI_MIG:  u8 = 4;
+const CI_WIRE:      u8 = 1;
+const CI_REC:       u8 = 2;
+const CI_SM:        u8 = 3;
+const CI_MIG:       u8 = 4;
+const CI_STRUCT:    u8 = 5;
+const CI_ENUM:      u8 = 6;
+const CI_CONST_INT: u8 = 7;
 
 struct ContractItem {
     kind:     u8  = 0,
@@ -238,6 +241,7 @@ root struct ContractSnapshot {
     has_fence_require_all: bool                  = false,
     saw_fence_disable:     bool                  = false,
     fence_ver_dynamic:     bool                  = false,
+    fence_ver_idents:      u8[>..]               = [],
     max_fence_ver:         u32                   = 0,
     bad_migrate_ver:       bool                  = false,
     dup_symbol:            bool                  = false,
@@ -360,9 +364,53 @@ fn parse_struct_fields_sig(src: const u8[:], open_brace: i64, sig_out: u8[>..]&)
     return p;
 }
 
+// Parses ordered variants + payload signatures inside `enum Name { ... }` (comment/string/bracket-aware).
+fn parse_enum_variants_sig(src: const u8[:], open_brace: i64, sig_out: u8[>..]&) -> i64 {
+    sig_out.clear();
+    var p = open_brace + 1;
+    var bd: i64 = 1;
+    var nvars: i64 = 0;
+    while p < src.len && bd > 0 {
+        p = skip_ws_comments(src, p);
+        if p >= src.len { break; }
+        if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
+        if src[p] == '}' { bd -= 1; p += 1; continue; }
+        if bd == 1 && is_ident_ch(src[p]) {
+            let vs = p;
+            var pd: i64 = 0;
+            var br: i64 = 0;
+            while p < src.len {
+                p = skip_ws_comments(src, p);
+                if p >= src.len { break; }
+                let ch = src[p];
+                if ch == '"' || ch == '\'' { p = skip_lit(src, p); continue; }
+                if ch == '(' { pd += 1; p += 1; continue; }
+                if ch == ')' && pd > 0 { pd -= 1; p += 1; continue; }
+                if ch == '[' { br += 1; p += 1; continue; }
+                if ch == ']' && br > 0 { br -= 1; p += 1; continue; }
+                if ch == '{' { bd += 1; p += 1; continue; }
+                if ch == '}' {
+                    if bd == 1 && pd == 0 && br == 0 { break; }
+                    if bd > 1 { bd -= 1; }
+                    p += 1; continue;
+                }
+                if bd == 1 && pd == 0 && br == 0 && ch == ',' { break; }
+                p += 1;
+            }
+            if nvars > 0 { sig_out.push(';'); }
+            append_compact_sig(src[vs..p], sig_out);
+            nvars += 1;
+            if p < src.len && src[p] == ',' { p += 1; }
+            continue;
+        }
+        p += 1;
+    }
+    return p;
+}
+
 // Extracts target schema version integer from `propose_version_fence(..., <ver>, ...)` or `apply_version_fence(..., <ver>)`.
 // Returns false on wrong arity, missing version arg, or invalid literal (`< 2` or `> 65535`).
-fn record_fence_call_ver(tok: const u8[:], args: const u8[:], snap: ContractSnapshot&) -> bool {
+fn record_fence_call_ver(file_key: const u8[:], tok: const u8[:], args: const u8[:], snap: ContractSnapshot&) -> bool {
     // `propose_version_fence(r, net, s, ver, ...)` -> arg idx 3
     // `propose_version_fence_durable(r, core, dev, net, s, ver, ...)` -> arg idx 5
     // `apply_version_fence(core, dev, s, ver)` -> arg idx 3
@@ -394,6 +442,14 @@ fn record_fence_call_ver(tok: const u8[:], args: const u8[:], snap: ContractSnap
                     return true;
                 }
                 snap.fence_ver_dynamic = true;
+                var all_id = true;
+                for ch in av { if !is_ident_ch(ch) && ch != ':' { all_id = false; break; } }
+                if all_id {
+                    snap.fence_ver_idents.append(file_key);
+                    snap.fence_ver_idents.push('\t');
+                    snap.fence_ver_idents.append(av);
+                    snap.fence_ver_idents.push('\n');
+                }
                 return true;
             }
             idx += 1;
@@ -410,11 +466,14 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
     var tmp_sig: u8[>..] = [];
     var qname:   u8[>..] = [];
     var prev_was_fn = false;
+    var bd: i64 = 0;
     while i < src.len {
         i = skip_ws_comments(src, i);
         if i >= src.len { break; }
         let b = src[i];
         if b == '"' || b == '\'' { i = skip_lit(src, i); prev_was_fn = false; continue; }
+        if b == '{' { bd += 1; prev_was_fn = false; i += 1; continue; }
+        if b == '}' { if bd > 0 { bd -= 1; } prev_was_fn = false; i += 1; continue; }
 
         if b == '#' {
             prev_was_fn = false;
@@ -496,7 +555,7 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
                         scan += 1;
                     }
                     if st_name.len > 0 && scan < src.len && src[scan] == '{' {
-                        let _ = parse_struct_fields_sig(src, scan, tmp_sig);
+                        let end_p = parse_struct_fields_sig(src, scan, tmp_sig);
                         let hdr_tail = trim_ascii(src[hdr_s..scan]);
                         let inv_pos = find(hdr_tail, "invariant");
                         if inv_pos >= 0 {
@@ -507,6 +566,8 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
                         qname.append(file_key); qname.append("::"); qname.append(st_name);
                         if nname == "record" { snap_push(snap, CI_REC, qname[..], tmp_sig[..]); }
                         else { snap_push(snap, CI_SM, qname[..], tmp_sig[..]); }
+                        i = end_p;
+                        continue;
                     }
                 }
             }
@@ -523,7 +584,7 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
                     let q = skip_ws_comments(src, i);
                     if q < src.len && src[q] == '(' {
                         let pe = skip_paren_group(src, q);
-                        if pe > q + 1 && record_fence_call_ver(tok, src[q + 1..pe - 1], snap) {
+                        if pe > q + 1 && record_fence_call_ver(file_key, tok, src[q + 1..pe - 1], snap) {
                             snap.has_version_fence = true;
                             if tok == "apply_version_fence" { snap.has_fence_require_all = true; }
                         }
@@ -542,32 +603,74 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
                     }
                 }
             }
-            if tok == "const" {
+            if bd == 0 && (tok == "struct" || tok == "enum") {
+                let is_enum_decl = tok == "enum";
+                var scan = skip_ws_comments(src, i);
+                let nm_s = scan;
+                while scan < src.len && is_ident_ch(src[scan]) { scan += 1; }
+                let tname = src[nm_s..scan];
+                while scan < src.len && src[scan] != '{' && src[scan] != ';' {
+                    scan = skip_ws_comments(src, scan);
+                    if scan >= src.len || src[scan] == '{' || src[scan] == ';' { break; }
+                    if src[scan] == '"' || src[scan] == '\'' { scan = skip_lit(src, scan); continue; }
+                    scan += 1;
+                }
+                if tname.len > 0 && scan < src.len && src[scan] == '{' {
+                    qname.clear();
+                    qname.append(file_key); qname.append("::"); qname.append(tname);
+                    if is_enum_decl {
+                        let end_p = parse_enum_variants_sig(src, scan, tmp_sig);
+                        snap_push(snap, CI_ENUM, qname[..], tmp_sig[..]);
+                        i = end_p;
+                        prev_was_fn = false;
+                        continue;
+                    } else if snap_find(snap, CI_REC, qname[..]) < 0 && snap_find(snap, CI_SM, qname[..]) < 0 {
+                        let end_p = parse_struct_fields_sig(src, scan, tmp_sig);
+                        snap_push(snap, CI_STRUCT, qname[..], tmp_sig[..]);
+                        i = end_p;
+                        prev_was_fn = false;
+                        continue;
+                    }
+                }
+            } else if bd == 0 && tok == "const" {
                 var p = skip_ws_comments(src, i);
                 let ns = p;
                 while p < src.len && is_ident_ch(src[p]) { p += 1; }
                 let cname = src[ns..p];
-                if is_wire_const_name(cname) {
-                    while p < src.len && src[p] != '=' && src[p] != ';' {
+                // Stop before `{`, `}`, `)`, `,` so `fn(x: const u8[:])` / `const if` never scan into bodies!
+                while p < src.len && src[p] != '=' && src[p] != ';' &&
+                      src[p] != '{' && src[p] != '}' && src[p] != ')' && src[p] != ',' {
+                    p = skip_ws_comments(src, p);
+                    if p >= src.len || src[p] == '=' || src[p] == ';' ||
+                       src[p] == '{' || src[p] == '}' || src[p] == ')' || src[p] == ',' { break; }
+                    if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
+                    p += 1;
+                }
+                if cname.len > 0 && cname != "if" && cname != "for" && p < src.len && src[p] == '=' {
+                    p += 1;
+                    let vs = p;
+                    while p < src.len && src[p] != ';' && src[p] != '{' && src[p] != '}' {
                         p = skip_ws_comments(src, p);
-                        if p >= src.len || src[p] == '=' || src[p] == ';' { break; }
+                        if p >= src.len || src[p] == ';' || src[p] == '{' || src[p] == '}' { break; }
                         if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
                         p += 1;
                     }
-                    if p < src.len && src[p] == '=' {
-                        p += 1;
-                        let vs = p;
-                        while p < src.len && src[p] != ';' {
-                            p = skip_ws_comments(src, p);
-                            if p >= src.len || src[p] == ';' { break; }
-                            if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
-                            p += 1;
-                        }
+                    if p < src.len && src[p] == ';' {
                         tmp_sig.clear();
                         append_compact_sig(src[vs..p], tmp_sig);
-                        qname.clear();
-                        qname.append(file_key); qname.append("::"); qname.append(cname);
-                        snap_push(snap, CI_WIRE, qname[..], tmp_sig[..]);
+                        let iv, ok_iv = parse_int(tmp_sig[..]);
+                        if ok_iv && iv >= 2 && iv <= 65535 {
+                            qname.clear();
+                            qname.append(file_key); qname.append("::"); qname.append(cname);
+                            if snap_find(snap, CI_CONST_INT, qname[..]) < 0 {
+                                snap_push(snap, CI_CONST_INT, qname[..], tmp_sig[..], iv as! u32);
+                            }
+                        }
+                        if is_wire_const_name(cname) {
+                            qname.clear();
+                            qname.append(file_key); qname.append("::"); qname.append(cname);
+                            snap_push(snap, CI_WIRE, qname[..], tmp_sig[..]);
+                        }
                     }
                 }
             }
@@ -588,6 +691,17 @@ struct StaticDiffResult {
     records_checked:       i64  = 0,
     machines_checked:      i64  = 0,
     migrations_found:      i64  = 0,
+}
+
+pure fn file_matches_mod(cfile: const u8[:], mod_name: const u8[:]) -> bool {
+    if mod_name.len == 0 { return true; }
+    if cfile == mod_name { return true; }
+    let suf = str(mod_name, ".goose");
+    if cfile == suf[..] { return true; }
+    let slash_suf = str("/", suf[..]);
+    if ends_with(cfile, slash_suf[..]) { return true; }
+    let dir_seg = str("/", mod_name, "/");
+    return find(cfile, dir_seg[..]) >= 0;
 }
 
 fn diff_contracts(old_c: const ContractSnapshot&, new_c: const ContractSnapshot&, reason_out: u8[>..]&) -> StaticDiffResult {
@@ -668,12 +782,137 @@ fn diff_contracts(old_c: const ContractSnapshot&, new_c: const ContractSnapshot&
                 let nit = new_c.items[idx];
                 let nsig = new_c.arena[nit.val_off..nit.val_off + nit.val_len];
                 if nsig != ov {
-                    let additive = (ov.len == 0 && nsig.len > 0) ||
-                                   (nsig.len > ov.len && nsig[..ov.len] == ov && nsig[ov.len] == ';');
-                    if additive { r.has_irreversible_v2 = true; }
+                    // `53B-SEC-SUPPLY-HARDEN`: split `fields|inv:...` before additive prefix check so adding
+                    // fields to an invariant-bearing `#sm::machine` works AND invariant mutations fail closed!
+                    let oi = find(ov, "|inv:");
+                    let ni = find(nsig, "|inv:");
+                    let oflds = if oi >= 0 { ov[..oi] } else { ov };
+                    let oinv  = if oi >= 0 { ov[oi..] } else { ov[0..0] };
+                    let nflds = if ni >= 0 { nsig[..ni] } else { nsig };
+                    let ninv  = if ni >= 0 { nsig[ni..] } else { nsig[0..0] };
+                    let flds_add = (nflds == oflds) || (oflds.len == 0 && nflds.len > 0) ||
+                                   (nflds.len > oflds.len && nflds[..oflds.len] == oflds && nflds[oflds.len] == ';');
+                    if flds_add && oinv == ninv { r.has_irreversible_v2 = true; }
                     else {
                         r.has_breaking_wire = true;
                         if reason_out.len == 0 { format(reason_out, "mutated_sm_machine_state:", qn); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 1b (`53B-SEC-SUPPLY-HARDEN`): Transitive cycle-safe check of non-`#record` nested structs
+    // and enums referenced by `#record` or `#sm::machine` fields (catches field mutations & enum reorders!).
+    var ref_seen: u8[>..] = [];
+    ref_seen.resize(old_c.items.len, 0);
+    var ref_q: i64[>..] = [];
+    for ii in 0..old_c.items.len {
+        let k = old_c.items[ii].kind;
+        if k == CI_REC || k == CI_SM {
+            ref_seen[ii] = 1;
+            ref_q.push(ii);
+        }
+    }
+    var rqh: i64 = 0;
+    while rqh < ref_q.len {
+        let ui = ref_q[rqh];
+        rqh += 1;
+        let uit = old_c.items[ui];
+        let uqn = old_c.arena[uit.name_off..uit.name_off + uit.name_len];
+        let uval = old_c.arena[uit.val_off..uit.val_off + uit.val_len];
+        let sep_u = find(uqn, "::");
+        let ufile = if sep_u >= 0 { uqn[..sep_u] } else { uqn[0..0] };
+        let inv_cut = find(uval, "|inv:");
+        let fpart = if inv_cut >= 0 { uval[..inv_cut] } else { uval };
+        // Scan ONLY type expressions (between `:` and `;` in `field:Type;...`), supporting both
+        // same-file types and cross-file `mod::Type` or unique short-name references!
+        var fp: i64 = 0;
+        while fp < fpart.len {
+            let semi_rel = find_byte(fpart[fp..], ';');
+            let seg = if semi_rel >= 0 { fpart[fp..fp + semi_rel] } else { fpart[fp..] };
+            fp = if semi_rel >= 0 { fp + semi_rel + 1 } else { fpart.len };
+            let col = find_byte(seg, ':');
+            let texpr = if col >= 0 && col + 1 < seg.len { seg[col + 1..] } else { seg };
+            var tp: i64 = 0;
+            while tp < texpr.len {
+                if is_ident_ch(texpr[tp]) {
+                    let ts = tp;
+                    while tp < texpr.len && (is_ident_ch(texpr[tp]) || texpr[tp] == ':') { tp += 1; }
+                    let raw_t = texpr[ts..tp];
+                    let sep_q = find(raw_t, "::");
+                    let tmod = if sep_q >= 0 { raw_t[..sep_q] } else { raw_t[0..0] };
+                    let idt  = if sep_q >= 0 { raw_t[sep_q + 2..] } else { raw_t };
+                    if idt.len == 0 { continue; }
+                    // First try same-file match; if qualified (`mod::Type`) or not in same file, match cross-file!
+                    var matched_same = false;
+                    for ci in 0..old_c.items.len {
+                        let ck = old_c.items[ci].kind;
+                        if ck != CI_STRUCT && ck != CI_ENUM { continue; }
+                        let cqn = old_c.arena[old_c.items[ci].name_off..old_c.items[ci].name_off + old_c.items[ci].name_len];
+                        let sep_c = find(cqn, "::");
+                        let cfile = if sep_c >= 0 { cqn[..sep_c] } else { cqn[0..0] };
+                        let cname = if sep_c >= 0 { cqn[sep_c + 2..] } else { cqn };
+                        if cname != idt { continue; }
+                        if tmod.len == 0 && cfile == ufile {
+                            matched_same = true;
+                            if ref_seen[ci] == 0 { ref_seen[ci] = 1; ref_q.push(ci); }
+                        }
+                    }
+                    if !matched_same {
+                        for ci in 0..old_c.items.len {
+                            if ref_seen[ci] != 0 { continue; }
+                            let ck = old_c.items[ci].kind;
+                            if ck != CI_STRUCT && ck != CI_ENUM { continue; }
+                            let cqn = old_c.arena[old_c.items[ci].name_off..old_c.items[ci].name_off + old_c.items[ci].name_len];
+                            let sep_c = find(cqn, "::");
+                            let cfile = if sep_c >= 0 { cqn[..sep_c] } else { cqn[0..0] };
+                            let cname = if sep_c >= 0 { cqn[sep_c + 2..] } else { cqn };
+                            if cname != idt { continue; }
+                            if tmod.len == 0 || file_matches_mod(cfile, tmod) {
+                                ref_seen[ci] = 1;
+                                ref_q.push(ci);
+                            }
+                        }
+                    }
+                } else {
+                    tp += 1;
+                }
+            }
+        }
+    }
+    for ci in 0..old_c.items.len {
+        if ref_seen[ci] == 0 { continue; }
+        let it = old_c.items[ci];
+        if it.kind != CI_STRUCT && it.kind != CI_ENUM { continue; }
+        let qn = old_c.arena[it.name_off..it.name_off + it.name_len];
+        let ov = old_c.arena[it.val_off..it.val_off + it.val_len];
+        let idx = snap_find(new_c, it.kind, qn);
+        if it.kind == CI_STRUCT {
+            if idx < 0 {
+                r.has_breaking_wire = true;
+                if reason_out.len == 0 { format(reason_out, "removed_nested_struct:", qn); }
+            } else {
+                let nit = new_c.items[idx];
+                if new_c.arena[nit.val_off..nit.val_off + nit.val_len] != ov {
+                    r.has_breaking_wire = true;
+                    if reason_out.len == 0 { format(reason_out, "mutated_nested_struct:", qn); }
+                }
+            }
+        } else {
+            if idx < 0 {
+                r.has_breaking_wire = true;
+                if reason_out.len == 0 { format(reason_out, "removed_nested_enum:", qn); }
+            } else {
+                let nit = new_c.items[idx];
+                let nsig = new_c.arena[nit.val_off..nit.val_off + nit.val_len];
+                if nsig != ov {
+                    let appended = (ov.len == 0 && nsig.len > 0) ||
+                                   (nsig.len > ov.len && nsig[..ov.len] == ov && nsig[ov.len] == ';');
+                    if appended { r.has_irreversible_v2 = true; }
+                    else {
+                        r.has_breaking_wire = true;
+                        if reason_out.len == 0 { format(reason_out, "reordered_or_mutated_enum:", qn); }
                     }
                 }
             }
@@ -704,10 +943,50 @@ fn diff_contracts(old_c: const ContractSnapshot&, new_c: const ContractSnapshot&
         }
     }
 
-    // Verify `version_fence` target version covers any newly bumped `#migrate(..., ver = N)` (blocks V2->V3 stale fence!).
-    let fence_ver_ok = new_c.fence_ver_dynamic ||
-                       (max_new_mig_ver <= max_old_mig_ver) ||
-                       (new_c.max_fence_ver >= max_new_mig_ver);
+    // Verify `version_fence` target version covers any newly bumped `#migrate(..., ver = N)`
+    // (`53B-SEC-SUPPLY-HARDEN`: closes global `fence_ver_dynamic` bypass! Resolves ONLY top-level
+    // `CI_CONST_INT` in the exact calling file or unambiguous qualified module; fails closed on conflict!).
+    var eff_max_fence_ver: u32 = new_c.max_fence_ver;
+    if new_c.fence_ver_idents.len > 0 {
+        var fp: i64 = 0;
+        while fp < new_c.fence_ver_idents.len {
+            let nl = find_byte(new_c.fence_ver_idents[fp..], '\n');
+            let row = if nl >= 0 { new_c.fence_ver_idents[fp..fp + nl] } else { new_c.fence_ver_idents[fp..] };
+            fp = if nl >= 0 { fp + nl + 1 } else { new_c.fence_ver_idents.len };
+            let tab = find_byte(row, '\t');
+            if tab < 0 || tab + 1 >= row.len { continue; }
+            let call_file = row[..tab];
+            let fid = trim_ascii(row[tab + 1..]);
+            if fid.len == 0 { continue; }
+            let sep_f = find(fid, "::");
+            let mod_f = if sep_f >= 0 { fid[..sep_f] } else { fid[0..0] };
+            let short_f = if sep_f >= 0 { fid[sep_f + 2..] } else { fid };
+            var matched_cnt: i64 = 0;
+            var matched_ver: u32 = 0;
+            var conflict = false;
+            for cit in new_c.items {
+                if cit.kind != CI_CONST_INT { continue; }
+                let cqn = new_c.arena[cit.name_off..cit.name_off + cit.name_len];
+                let sep_c = find(cqn, "::");
+                let cfile = if sep_c >= 0 { cqn[..sep_c] } else { cqn[0..0] };
+                let short_c = if sep_c >= 0 { cqn[sep_c + 2..] } else { cqn };
+                if short_c != short_f { continue; }
+                let file_ok = if mod_f.len == 0 { cfile == call_file } else { file_matches_mod(cfile, mod_f) };
+                if !file_ok { continue; }
+                if matched_cnt > 0 && cit.ver != matched_ver { conflict = true; }
+                matched_cnt += 1;
+                matched_ver = cit.ver;
+            }
+            if matched_cnt == 1 && !conflict && matched_ver > eff_max_fence_ver {
+                eff_max_fence_ver = matched_ver;
+            }
+        }
+    }
+    let fence_ver_ok = (max_new_mig_ver <= max_old_mig_ver) ||
+                       (eff_max_fence_ver >= max_new_mig_ver);
+    if !fence_ver_ok && new_c.fence_ver_dynamic && reason_out.len == 0 {
+        reason_out.append("unverified_dynamic_fence_version");
+    }
     r.has_version_fence = new_c.has_version_fence && fence_ver_ok;
     return r;
 }

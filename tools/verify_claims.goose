@@ -14,7 +14,7 @@
 //   goose run tools/verify_claims.goose -- <manifest.json> [--json]
 //   goose --verdict=claims --format=json foo.goose | goose run tools/verify_claims.goose -- --stdin [--json]
 
-import std, os, json, proc, cas, blake3, egraph;
+import std, os, json, proc, cas, blake3, egraph, dictionary;
 
 // Exact signed 128-bit integer `(hi: i64, lo: u64)` representing `hi * 2^64 + lo`.
 struct I128 {
@@ -109,7 +109,71 @@ fn read_str_into(r: json::Reader&, out: u8[>..]&, scratch: u8[>..]&) {
     out.append(json::read_string(r, scratch));
 }
 
-// Returns true iff this subproof used `"cond_proved"`.
+pure fn is_all_zero_hex64(s: const u8[:]) -> bool {
+    if s.len != 64 { return false; }
+    for b in s { if b != '0' { return false; } }
+    return true;
+}
+
+pure fn hash_hex64(s: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037;
+    for b in s { h = (h ^ b) * 1099511628211; }
+    return h;
+}
+
+fn cas_receipt_is_ok(key_hex: const u8[:], cas_dir: const u8[:],
+                     forbid_tool: const u8[:] = "verify_claims") -> bool {
+    if !is_hex64(key_hex) || is_all_zero_hex64(key_hex) || cas_dir.len == 0 { return false; }
+    var rec: u8[>..] = [];
+    if !cas::get_receipt(key_hex, rec, cas_dir) { return false; }
+    if !cas::verify_receipt(rec[..], true, key_hex) { return false; }
+    if forbid_tool.len > 0 {
+        let needle = str("\"tool\":\"", forbid_tool, "\"");
+        if find(rec[..], needle[..]) >= 0 { return false; }
+    }
+    return true;
+}
+
+root struct Hash64Index {
+    idx_map: dictionary<u64, i64> = dictionary<u64, i64> {},
+    v_offs:  i64[>..]             = [],
+    v_next:  i64[>..]             = [],
+}
+
+fn hash_index_build(lines: const u8[:], out: Hash64Index&) {
+    var vp: i64 = 0;
+    while vp < lines.len {
+        let vnl = find_byte(lines[vp..], '\n');
+        let raw_end = if vnl >= 0 { vp + vnl } else { lines.len };
+        var a = vp;
+        var b = raw_end;
+        while a < b && (lines[a] == ' ' || lines[a] == '\t' || lines[a] == '\r') { a += 1; }
+        while b > a && (lines[b - 1] == ' ' || lines[b - 1] == '\t' || lines[b - 1] == '\r') { b -= 1; }
+        vp = if vnl >= 0 { raw_end + 1 } else { lines.len };
+        if b - a != 64 { continue; }
+        let kh = hash_hex64(lines[a..b]);
+        let node = out.v_offs.len;
+        out.v_offs.push(a);
+        let prev = out.idx_map.get(kh);
+        out.v_next.push(if prev { prev } else { -1 });
+        let _ = out.idx_map.insert(kh, node);
+    }
+}
+
+fn hash_index_contains(idx: const Hash64Index&, lines: const u8[:], h: const u8[:]) -> bool {
+    if h.len != 64 { return false; }
+    let head = idx.idx_map.get(hash_hex64(h));
+    if !head { return false; }
+    var cur: i64 = head;
+    while cur >= 0 {
+        let vo = idx.v_offs[cur];
+        if lines[vo..vo + 64] == h { return true; }
+        cur = idx.v_next[cur];
+    }
+    return false;
+}
+
+// Returns true iff this subproof verified cleanly with >=1 concrete provenance-tagged edge.
 fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
                        scratch: u8[>..]&, ctx: const u8[:], strict_no_extern_bce: bool = false) -> bool {
     var kind: u8[>..] = [];
@@ -175,7 +239,7 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
 
     if kind[..] == "cond_proved" {
         fail_msg(st, errors, str(ctx, ": 0-edge cond_proved fallback is forbidden (`CP-025`)"));
-        return true;
+        return false;
     }
     if kind[..] == "shortest_path" {
         st.bce_paths += 1;
@@ -184,9 +248,8 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
             return false;
         }
         if edges.len == 0 {
-            if src != dst || 0 > bound {
-                fail_msg(st, errors, str(ctx, ": empty shortest_path requires src==dst && 0<=bound"));
-            }
+            // `53B-SEC-SUPPLY-HARDEN` (EXP-G4): unconditionally reject 0-edge BCE subproofs across ALL kinds!
+            fail_msg(st, errors, str(ctx, ": 0-edge shortest_path is forbidden (EXP-G4)"));
             return false;
         }
         if edges[0].u != src {
@@ -207,8 +270,9 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
         }
         if !i128_le(sum, bound) {
             fail_msg(st, errors, str(ctx, ": shortest_path weight sum exceeds bound"));
+            return false;
         }
-        return false;
+        return true;
     }
     if kind[..] == "neg_cycle" {
         st.bce_cycles += 1;
@@ -230,8 +294,9 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
         }
         if !i128_lt_zero(sum) {
             fail_msg(st, errors, str(ctx, ": neg_cycle weight sum is not strictly negative"));
+            return false;
         }
-        return false;
+        return true;
     }
     fail_msg(st, errors, str(ctx, ": unrecognized or unproven BCE subproof kind `", kind[..], "`"));
     return false;
@@ -300,7 +365,8 @@ fn verify_z3_claim(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&, scratch
 }
 
 fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
-                      strict_no_extern_bce: bool, z3_hashes_out: u8[>..]&) -> bool {
+                      strict_no_extern_bce: bool, z3_hashes_out: u8[>..]&,
+                      cas_dir: const u8[:] = "") -> bool {
     // Prefer exact `{"verdict":` anchor when compiler notes precede the JSON object.
     var obj_off = find(payload, "{\"verdict\":");
     if obj_off < 0 { obj_off = find_byte(payload, '{'); }
@@ -326,6 +392,8 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
     var bounds_slice_elided: i64 = 0;
     var has_z3 = false;
     var has_bce = false;
+    var need_z3_bind: u8[>..] = [];
+    var need_cas_bind: u8[>..] = [];
     json::each_member_decoded(r) { key =>
         if key == "verdict" {
             read_str_into(r, verdict, scratch);
@@ -484,8 +552,14 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
                                 } else {
                                     let cm = custom_mask as! u64;
                                     if (cm & (~egraph::PROOF_SOUND_MASK)) != 0 {
-                                        if !is_hex64(z3_smt_h[..]) { c_bad = true; }
-                                        else { mask = cm; }
+                                        // `53B-SEC-SUPPLY-HARDEN` (EXP-G4): reject dummy all-zero hash AND bind to verified Z3/CAS proof!
+                                        if !is_hex64(z3_smt_h[..]) || is_all_zero_hex64(z3_smt_h[..]) {
+                                            c_bad = true;
+                                        } else {
+                                            need_z3_bind.append(z3_smt_h[..]);
+                                            need_z3_bind.push('\n');
+                                            mask = cm;
+                                        }
                                     } else {
                                         mask = cm;
                                     }
@@ -595,8 +669,11 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
                         let delim_safe = find_byte(s_target[..], '|') < 0 && find_byte(g_hw_k[..], '|') < 0;
                         let savi_ok = (adv_savi == adv_savi) && ((adv_savi - adv_savi) == 0.0) && adv_savi >= 20.0;
                         if s_schema[..] != "gfork.superopt.v1" || s_target.len == 0 || !delim_safe ||
-                           !is_hex64(s_in_h[..]) || !is_hex64(s_out_h[..]) || !is_hex64(s_pay_h[..]) || !eq_ok {
+                           !is_hex64(s_in_h[..]) || !is_hex64(s_out_h[..]) ||
+                           !is_hex64(s_pay_h[..]) || is_all_zero_hex64(s_pay_h[..]) || !eq_ok {
                             fail_msg(st, errors, str("superopt[", si, "]: invalid gfork.superopt.v1 proof core fields"));
+                        } else if g_hw_k.len > 0 && (!is_hex64(g_hw_k[..]) || is_all_zero_hex64(g_hw_k[..])) {
+                            fail_msg(st, errors, str("superopt[", si, "]: invalid hw_leaf_parity_key"));
                         } else if s_eq[..] == "diff_fuzz_exact" &&
                                   (is_native_tgt || s_pol[..] != "external_compact" || s_seeds < 1000 || !s_suite || !s_api) {
                             fail_msg(st, errors, str("superopt[", si, "]: oracle-downgrade firewall rejected diff_fuzz_exact"));
@@ -614,6 +691,15 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
                             blake3::to_hex(got_dig, got_hx);
                             if !is_hex64(s_core_h[..]) || got_hx[..] != s_core_h[..] {
                                 fail_msg(st, errors, str("superopt[", si, "]: missing or mismatched core_blake3"));
+                            } else {
+                                if s_eq[..] == "z3_qf_bv" || s_eq[..] == "unbounded_proved" || s_eq[..] == "bounded_refined" {
+                                    need_z3_bind.append(s_pay_h[..]); need_z3_bind.push('\n');
+                                } else if s_eq[..] == "egraph_proof_forest" {
+                                    need_cas_bind.append(s_pay_h[..]); need_cas_bind.push('\n');
+                                }
+                                if g_hw_k.len > 0 {
+                                    need_cas_bind.append(g_hw_k[..]); need_cas_bind.push('\n');
+                                }
                             }
                         }
                         si += 1;
@@ -674,11 +760,13 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
                         if g_fpc[..] != "off" {
                             fail_msg(st, errors, str("gpu[", gi, "]: fp_contract must be `off` (got `", g_fpc[..], "`)"));
                         }
-                        if !is_hex64(g_hw_rcpt[..]) {
-                            fail_msg(st, errors, str("gpu[", gi, "]: hw_leaves_receipt_blake3 must be 64-hex BLAKE3"));
+                        if !is_hex64(g_hw_rcpt[..]) || is_all_zero_hex64(g_hw_rcpt[..]) {
+                            fail_msg(st, errors, str("gpu[", gi, "]: hw_leaves_receipt_blake3 must be non-zero 64-hex BLAKE3"));
+                        } else {
+                            need_cas_bind.append(g_hw_rcpt[..]); need_cas_bind.push('\n');
                         }
-                        if !is_hex64(g_abi_hash[..]) {
-                            fail_msg(st, errors, str("gpu[", gi, "]: abi_layout_hash must be 64-hex BLAKE3"));
+                        if !is_hex64(g_abi_hash[..]) || is_all_zero_hex64(g_abi_hash[..]) {
+                            fail_msg(st, errors, str("gpu[", gi, "]: abi_layout_hash must be non-zero 64-hex BLAKE3"));
                         }
                         gi += 1;
                     };
@@ -713,37 +801,56 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
                                      " checks but claims.bce is empty"));
         }
     }
+    // `53B-SEC-SUPPLY-HARDEN` (EXP-G4): cryptographically bind custom egraph/superopt/gpu hashes
+    // to verified `claims.z3` entries (via single O(Z) hash index) or verified CAS receipts (fail-closed even when `cas_dir == ""`!).
+    if need_z3_bind.len > 0 {
+        var z3_idx = Hash64Index {};
+        hash_index_build(z3_hashes_out[..], z3_idx);
+        var bp: i64 = 0;
+        while bp < need_z3_bind.len {
+            let nl = find_byte(need_z3_bind[bp..], '\n');
+            let h = trim(if nl >= 0 { need_z3_bind[bp..bp + nl] } else { need_z3_bind[bp..] });
+            bp = if nl >= 0 { bp + nl + 1 } else { need_z3_bind.len };
+            if h.len == 0 { continue; }
+            if !hash_index_contains(z3_idx, z3_hashes_out[..], h) && !cas_receipt_is_ok(h, cas_dir) {
+                fail_msg(st, errors, str("unbound egraph/superopt z3_smt_hash (not in claims.z3 or verified CAS): ", h));
+            }
+        }
+    }
+    if need_cas_bind.len > 0 {
+        var cp: i64 = 0;
+        while cp < need_cas_bind.len {
+            let nl = find_byte(need_cas_bind[cp..], '\n');
+            let h = trim(if nl >= 0 { need_cas_bind[cp..cp + nl] } else { need_cas_bind[cp..] });
+            cp = if nl >= 0 { cp + nl + 1 } else { need_cas_bind.len };
+            if h.len == 0 { continue; }
+            if !cas_receipt_is_ok(h, cas_dir) {
+                fail_msg(st, errors, str("unbound gpu/superopt receipt hash (missing verified CAS receipt): ", h));
+            }
+        }
+    }
     return st.failures == 0;
 }
 
 fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
-                   strict_no_extern_bce: bool = false) -> bool {
+                   strict_no_extern_bce: bool = false, cas_dir: const u8[:] = "") -> bool {
     var unused_hashes: u8[>..] = [];
-    return verify_manifest_ex(payload, st, errors, strict_no_extern_bce, unused_hashes);
+    return verify_manifest_ex(payload, st, errors, strict_no_extern_bce, unused_hashes, cas_dir);
 }
 
+// O(Z) hash-joined Z3 claim hash binding (`53B-SEC-SUPPLY-HARDEN`: eliminates O(Z^2) scan!).
 fn z3_hashes_bound_to_verified(want_hashes: const u8[:], verified_hashes: const u8[:],
                                missing_out: u8[>..]&) -> bool {
     missing_out.clear();
+    var idx = Hash64Index {};
+    hash_index_build(verified_hashes, idx);
     var p: i64 = 0;
     while p < want_hashes.len {
         let nl = find_byte(want_hashes[p..], '\n');
         let h = trim(if nl >= 0 { want_hashes[p..p + nl] } else { want_hashes[p..] });
         p = if nl >= 0 { p + nl + 1 } else { want_hashes.len };
         if h.len == 0 { continue; }
-        if !is_hex64(h) {
-            missing_out.append(h);
-            return false;
-        }
-        var matched = false;
-        var vp: i64 = 0;
-        while vp < verified_hashes.len {
-            let vnl = find_byte(verified_hashes[vp..], '\n');
-            let vh = trim(if vnl >= 0 { verified_hashes[vp..vp + vnl] } else { verified_hashes[vp..] });
-            vp = if vnl >= 0 { vp + vnl + 1 } else { verified_hashes.len };
-            if vh == h { matched = true; break; }
-        }
-        if !matched {
+        if !is_hex64(h) || !hash_index_contains(idx, verified_hashes, h) {
             missing_out.append(h);
             return false;
         }
@@ -1183,7 +1290,9 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_
         var mst = VerifyStats {};
         var merrs: u8[>..] = [];
         var want_hashes: u8[>..] = [];
-        if !verify_manifest_ex(mbuf[..], mst, merrs, strict_no_extern_bce, want_hashes) {
+        var r_cas_dir: u8[>..] = [];
+        cas::discover_base_dir(manifest_path, r_cas_dir);
+        if !verify_manifest_ex(mbuf[..], mst, merrs, strict_no_extern_bce, want_hashes, r_cas_dir[..]) {
             manifest_ok = false;
             if first_err.len == 0 { format(first_err, "manifest invalid: ", merrs[..]); }
         } else {
@@ -1303,13 +1412,21 @@ fn run_self_test(as_json: bool) -> i64 {
     let h64_a = "1111111111111111111111111111111111111111111111111111111111111111";
     let h64_b = "2222222222222222222222222222222222222222222222222222222222222222";
     let h64_p = "3333333333333333333333333333333333333333333333333333333333333333";
+    let td_st, ok_td_st = temp_dir();
+    var st_cas: u8[>..] = [];
+    if ok_td_st {
+        format(st_cas, td_st[..], "/gfork_vc_st_", pid());
+        let _ = make_dir(st_cas[..]);
+        let _ = cas::put_receipt(h64_p, "egraph_proof_forest", true, "{\"ok\":true}", st_cas[..]);
+        let _ = cas::put_receipt(h64_b, "hw_leaves", true, "{\"ok\":true}", st_cas[..]);
+    }
     var core_ok: u8[>..] = [];
     format(core_ok, "gfork.superopt.v1|kernel.goose|", h64_a, "|", h64_b, "|egraph_proof_forest|", h64_p, "|1|1|0|");
     var core_hx: u8[>..] = [];
     let core_dig = blake3::hash(core_ok[..]);
     blake3::to_hex(core_dig, core_hx);
 
-    // Valid baseline with structured ProofForest + congruence witness + `claims.superopt` MUST PASS!
+    // Valid baseline with structured ProofForest + congruence witness + CAS-bound `claims.superopt` MUST PASS!
     let valid_s = str(
         "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",",
         "\"bounds\":{\"bce_elided\":0,\"index_elided\":0,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
@@ -1322,7 +1439,7 @@ fn run_self_test(as_json: bool) -> i64 {
         "\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":0},",
         "\"advisory\":{\"savi_wealth\":25.0}}]}}");
     st = VerifyStats {}; errs.clear();
-    if !verify_manifest(valid_s[..], st, errs) || st.superopt_claims != 1 {
+    if !verify_manifest(valid_s[..], st, errs, false, st_cas[..]) || st.superopt_claims != 1 {
         eprint("verify_claims --self-test: FAIL (valid CP-183 superopt baseline rejected: ", errs[..], ")");
         return 1;
     }
@@ -1421,14 +1538,14 @@ fn run_self_test(as_json: bool) -> i64 {
         return 1;
     }
 
-    // M-G4b (CP-185): GPU claim with `fp_contract: "fast"` MUST FAIL CLOSED (while valid `gpu` passes).
+    // M-G4b (CP-185): GPU claim with `fp_contract: "fast"` MUST FAIL CLOSED (while valid CAS-bound `gpu` passes).
     let mg4_ok = str(
         "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
         "\"gpu\":[{\"kernel\":\"bfs_step\",\"abi_layout_hash\":\"", h64_a, "\",",
         "\"fp_contract\":\"off\",\"hw_leaves_receipt_blake3\":\"", h64_b, "\",",
         "\"ptx_local_spill_bytes\":0,\"divergence_clean\":true,\"smem_banks_clean\":true}]}}");
     st = VerifyStats {}; errs.clear();
-    if !verify_manifest(mg4_ok[..], st, errs) {
+    if !verify_manifest(mg4_ok[..], st, errs, false, st_cas[..]) {
         eprint("verify_claims --self-test: FAIL (valid claims.gpu rejected: ", errs[..], ")");
         return 1;
     }
@@ -1494,10 +1611,46 @@ fn run_self_test(as_json: bool) -> i64 {
         return 1;
     }
 
-    if as_json {
-        print("{\"ok\":true,\"killed\":", killed, ",\"total\":15}");
+    // ---- Stage 53B (`53B-SEC-SUPPLY-HARDEN` EXP-G4) Forgery Mutants `M-G5..M-G7` (`15/15 -> 18/18`) ----
+    // M-G5: 0-edge BCE forgery (BOTH `{0,0,0}` index AND `{0,0,1}` slice!) MUST FAIL CLOSED!
+    let mg5 =
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":1,\"index_elided\":1,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"index\",\"fn\":\"f\",\"line\":1,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":0,\"edges\":[]},{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":0,\"edges\":[]}]}]}}";
+    let mg5_slice =
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":1,\"index_elided\":0,\"slice_elided\":1},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"slice\",\"fn\":\"f\",\"line\":1,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":1,\"edges\":[]},{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":1,\"edges\":[]},{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":1,\"edges\":[]}]}]}}";
+    st = VerifyStats {}; errs.clear();
+    let ok_mg5 = verify_manifest(mg5, st, errs);
+    st = VerifyStats {}; errs.clear();
+    let ok_mg5s = verify_manifest(mg5_slice, st, errs);
+    if !ok_mg5 && !ok_mg5s { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-G5 0-edge BCE forgery survived!)");
+        return 1;
+    }
+
+    // M-G6: Forged `claims.egraph` custom `sound_mask` with unbound/zero `z3_smt_hash` & empty `claims.z3` MUST FAIL CLOSED!
+    let h64_zero = "0000000000000000000000000000000000000000000000000000000000000000";
+    let mg6 = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"egraph\":[{\"src\":0,\"dst\":1,\"n_cls\":2,\"sound_mask\":9223372036854775807,",
+        "\"z3_smt_hash\":\"", h64_zero, "\",\"steps\":[{\"lhs\":0,\"rhs\":1,\"rule\":62}]}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mg6[..], st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-G6 EXP-G4 forged egraph z3_smt_hash survived!)");
+        return 1;
+    }
+
+    // M-G7: Forged `claims.gpu` `hw_leaves_receipt_blake3` unbound to CAS receipt MUST FAIL CLOSED even with empty `cas_dir`!
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mg4_ok[..], st, errs, false, "") {
+        killed += 1;
     } else {
-        print("verify_claims --self-test: PASS (", killed, "/15 planted faults rejected)");
+        eprint("verify_claims --self-test: FAIL (M-G7 forged gpu receipt without CAS entry survived!)");
+        return 1;
+    }
+
+    if as_json {
+        print("{\"ok\":true,\"killed\":", killed, ",\"total\":18}");
+    } else {
+        print("verify_claims --self-test: PASS (", killed, "/18 planted faults rejected)");
     }
     return 0;
 }
@@ -1615,7 +1768,7 @@ fn main() {
     var cas_dir: u8[>..] = [];
     cas::discover_base_dir(path[..], cas_dir);
     var ckey: u8[>..] = [];
-    cas::key_hex(if strict_no_extern_bce { "claims_ok4_noext" } else { "claims_ok4" }, buf[..], ckey);
+    cas::key_hex(if strict_no_extern_bce { "claims_ok5_noext" } else { "claims_ok5" }, buf[..], ckey);
     var rec: u8[>..] = [];
     var st = VerifyStats {};
     var errors: u8[>..] = [];
@@ -1660,7 +1813,7 @@ fn main() {
         }
     }
     if !cache_hit {
-        ok = verify_manifest(buf[..], st, errors, strict_no_extern_bce);
+        ok = verify_manifest(buf[..], st, errors, strict_no_extern_bce, cas_dir[..]);
         var payload: u8[>..] = [];
         format(payload, "{\"bce_claims\":", st.bce_claims,
                ",\"bce_subproofs\":", st.bce_subproofs,

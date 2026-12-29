@@ -252,8 +252,8 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
     var dummy_jkt: u8[>..] = [];
     let rej_nonmin_rsa = !oidc::jwk_thumbprint_s256(rsa_kw, dummy_jkt);
 
-    // Replay cache saturation (>256 entries) MUST fail closed, AND wrong-key proof does NOT poison cache!
-    var sat_replay = oidc::dpop_replay_new(300000);
+    // Replay cache saturation (explicit 256-slot cap) MUST fail closed, AND wrong-key proof does NOT poison cache!
+    var sat_replay = oidc::dpop_replay_new(300000, 256);
     // Attack with wrong key first (must fail WITHOUT inserting into `sat_replay`!)
     let atk_no_poison = !oidc::verify_dpop_bound_access_token(
         at_jwt[..], atk_dp[..], snap, "https://idp.example.com", "https://api.example.com",

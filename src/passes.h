@@ -203,6 +203,7 @@ struct SFunction;
 struct AuditSnapshot {
     set<SFunction *> found;
     set<FnSpec *> reached_specs;
+    map<FnSpec *, FnSpec *> call_parent;
 };
 AuditSnapshot CaptureAuditSnapshot(Ast &ast);
 void RunAuditReport(Ast &ast, FILE *msgs, const string &format = "text");

@@ -41,8 +41,19 @@ struct Net {
     sealed host_prefix: u8[>..] = [],
 }
 
+// Process-wide single-mint atomic latch (`53B-SEC-SUPPLY-HARDEN`): `sealed struct` prevents
+// external modules from resetting the latch or re-minting `RootCap` after `main()`.
+sealed struct RootMintLatch {
+    sealed minted: u64 = 0,
+}
+
+var g_root_latch: RootMintLatch = RootMintLatch {};
+
 // Mint the root capability once at program entry (main).
 fn root() -> RootCap {
+    if atomic_detail::cas_u64(g_root_latch.minted, 0, 1) != 0 {
+        abort("cap::root() may only be called once per process (pass attenuated caps instead)");
+    }
     return RootCap {};
 }
 
@@ -273,8 +284,8 @@ fn net_check(n: const Net&, host: const u8[:], port: i64 = -1) -> bool {
     if !parse_cap_authority(n.host_prefix[..], false, pfx_h, pfx_p) { return false; }
     var tgt_h: u8[>..] = []; var tgt_p: i64 = -1;
     if !parse_cap_authority(host, false, tgt_h, tgt_p) { return false; }
-    if port > 0 {
-        if port > 65535 || (tgt_p > 0 && tgt_p != port) { return false; }
+    if port != -1 {
+        if port <= 0 || port > 65535 || (tgt_p > 0 && tgt_p != port) { return false; }
         tgt_p = port;
     }
     return eq_ignore_ascii_case(tgt_h[..], pfx_h[..]) && (pfx_p < 0 || tgt_p == pfx_p);

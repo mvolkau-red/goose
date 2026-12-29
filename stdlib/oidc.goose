@@ -1138,16 +1138,19 @@ fn verify_mtls_cnf(claims: const OidcClaims&, peer_cert_sha256: const u8[:]) -> 
     return crypto::ct_eq(claims.cnf_x5t_s256[..], expected[..]);
 }
 
-// 2-generation bounded `RollingSet` preventing RFC 9449 DPoP `jti` proof replay (fails closed on saturation!).
+// 2-generation dynamic `RollingSet` preventing RFC 9449 DPoP `jti` proof replay
+// (`53B-SEC-SUPPLY-HARDEN`: default 16,384 slots eliminates 256-slot self-DoS at >0.85 req/s; still fails closed on saturation!).
 struct DpopReplayCache {
-    window_ms:      i64                       = 300000,
-    init_window_ms: i64                       = 0,
-    seen:           ilp::RollingSetFixed<256> = ilp::RollingSetFixed<256> { .. },
+    window_ms:      i64             = 300000,
+    capacity:       i64             = 16384,
+    init_window_ms: i64             = 0,
+    seen:           ilp::RollingSet = ilp::RollingSet {},
 }
 
-fn dpop_replay_new(window_ms: i64 = 300000) -> DpopReplayCache {
+fn dpop_replay_new(window_ms: i64 = 300000, capacity: i64 = 16384) -> DpopReplayCache {
     let w = if window_ms < 1000 { 1000 } else { window_ms };
-    return DpopReplayCache { window_ms: w, init_window_ms: 0, .. };
+    let cap = if capacity < 256 { 256 } else { capacity };
+    return DpopReplayCache { window_ms: w, capacity: cap, init_window_ms: 0, seen: ilp::RollingSet {} };
 }
 
 fn parse_dpop_public_jwk(raw_obj: const u8[:], out_kw: JwkWire&) -> bool {
@@ -1313,8 +1316,10 @@ fn verify_dpop_proof(proof_jwt: const u8[:], expected_htm: const u8[:], expected
     let min_win_ms = (max_a + skew) * 1000;
     if replay.seen.st.cap <= 0 {
         let eff_w = if replay.window_ms < min_win_ms { min_win_ms } else { replay.window_ms };
+        let eff_cap = if replay.capacity < 256 { 256 } else { replay.capacity };
         replay.init_window_ms = eff_w;
-        ilp::rolling_fixed_init(replay.seen, eff_w * time::NS_PER_MS, now_mono);
+        // `rolling_set_init` doubles `capacity` to next power-of-2; `(eff_cap + 1) / 2` gives exact pow2 and rounds odd up!
+        ilp::rolling_set_init(replay.seen, (eff_cap + 1) / 2, eff_w * time::NS_PER_MS, now_mono);
     } else if replay.init_window_ms < min_win_ms {
         return false;
     }
@@ -1323,8 +1328,8 @@ fn verify_dpop_proof(proof_jwt: const u8[:], expected_htm: const u8[:], expected
     let rh = blake3::hash(rkey[..]);
     let rtag0 = binary::u64le(rh[..], 0);
     let rtag = if rtag0 == 0 { 1 as u64 } else { rtag0 };
-    if ilp::rolling_fixed_contains(replay.seen, rtag, now_mono) { return false; }
-    if !ilp::rolling_fixed_insert(replay.seen, rtag, now_mono) { return false; }
+    if ilp::rolling_contains(replay.seen, rtag, now_mono) { return false; }
+    if !ilp::rolling_insert(replay.seen, rtag, now_mono) { return false; }
 
     out_jkt.append(jkt[..]);
     return true;
@@ -1962,28 +1967,49 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
     if !ok_ttl { return RefreshStatus.Invalid; }
 
     let k_fam = str("fam:", family_id);
+    // `53B-SEC-SUPPLY-HARDEN`: strict-serializable OCC `KvTx` closes read-check-commit TOCTOU on RT rotation!
+    var tx = gfork_kv::KvTx {};
+    gfork_kv::kv_tx_begin(kv, tx);
     var fraw: u8[>..] = [];
-    let ffound, fgok = gfork_kv::kv_get(kv, core, dev, s, k_fam[..], fraw);
-    if !fgok || !ffound { return RefreshStatus.Invalid; }
+    let ffound, fgok = gfork_kv::kv_tx_get(kv, core, dev, s, tx, k_fam[..], fraw);
+    if !fgok || !ffound { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
     var fgen: u64 = 0;
     var frev = false;
     var active_sid: u8[>..] = [];
-    if !decode_family_rec(fraw[..], fgen, frev, active_sid) { return RefreshStatus.Invalid; }
-    if frev { return RefreshStatus.FamilyCompromised; }
+    if !decode_family_rec(fraw[..], fgen, frev, active_sid) { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
+    if frev { gfork_kv::kv_tx_abort(tx); return RefreshStatus.FamilyCompromised; }
 
     let k_old_sid = str("sid:", active_sid[..]);
     var sraw: u8[>..] = [];
-    let sfound, sgok = gfork_kv::kv_get(kv, core, dev, s, k_old_sid[..], sraw);
-    if !sgok || !sfound { return RefreshStatus.Invalid; }
+    let sfound, sgok = gfork_kv::kv_tx_get(kv, core, dev, s, tx, k_old_sid[..], sraw);
+    if !sgok || !sfound { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
     var dec = DecodedSession {};
-    if !decode_session_rec(sraw[..], active_sid[..], dec) { return RefreshStatus.Invalid; }
+    if !decode_session_rec(sraw[..], active_sid[..], dec) { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
 
-    if is_revoked(kv, core, dev, s, dec.idp_sid[..dec.idp_sid_len], viewer_sub(dec.viewer), dec.iat_sec) {
-        return RefreshStatus.FamilyCompromised;
+    // Read revocation tombstones INSIDE the OCC transaction read-set (`53B-SEC-SUPPLY-HARDEN`:
+    // closes concurrent backchannel-logout revocation-vs-rotation TOCTOU!).
+    if dec.idp_sid_len > 0 {
+        let k_ri = str("rev_idpsid:", dec.idp_sid[..dec.idp_sid_len]);
+        var ri_v: u8[>..] = [];
+        let ri_f, ri_ok = gfork_kv::kv_tx_get(kv, core, dev, s, tx, k_ri[..], ri_v);
+        if !ri_ok { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
+        if ri_f { gfork_kv::kv_tx_abort(tx); return RefreshStatus.FamilyCompromised; }
+    }
+    let vsub = viewer_sub(dec.viewer);
+    if vsub.len > 0 {
+        let k_rs = str("rev_sub:", vsub);
+        var rs_v: u8[>..] = [];
+        let rs_f, rs_ok = gfork_kv::kv_tx_get(kv, core, dev, s, tx, k_rs[..], rs_v);
+        if !rs_ok { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
+        if rs_f && (rs_v.len < 8 || dec.iat_sec <= (binary::u64le(rs_v[..], 0) as! i64)) {
+            gfork_kv::kv_tx_abort(tx);
+            return RefreshStatus.FamilyCompromised;
+        }
     }
 
     let pres_h = blake3::hash(presented_rt);
     if !crypto::ct_eq(pres_h[..], dec.rt_hash[..]) {
+        gfork_kv::kv_tx_abort(tx);
         // Check BOTH `prev_rt_hash` AND multi-generation `rt_used:<fam>:<hex(pres_h)>`!
         var k_used: u8[>..] = [];
         k_used.append("rt_used:");
@@ -2009,13 +2035,13 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
         }
         return RefreshStatus.Invalid;
     }
-    if time::wall_expired(dec.viewer.exp, now_wall) { return RefreshStatus.Expired; }
+    if time::wall_expired(dec.viewer.exp, now_wall) { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Expired; }
 
     let new_h = blake3::hash(new_rt);
-    if crypto::ct_eq(pres_h[..], new_h[..]) { return RefreshStatus.Invalid; } // Forbid same-RT reuse!
+    if crypto::ct_eq(pres_h[..], new_h[..]) { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; } // Forbid same-RT reuse!
 
     var new_sid43: u8[43] = [0; 43];
-    if !rand_b64url_32(new_sid43) { return RefreshStatus.Invalid; }
+    if !rand_b64url_32(new_sid43) { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
 
     let new_gen = fgen + 1;
     var nsrec: u8[>..] = [];
@@ -2024,6 +2050,7 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
                            dec.viewer.tenant_id, dec.viewer.roles_mask, new_gen,
                            dec.viewer.acr_level, false, next_exp, dec.iat_sec,
                            new_h, dec.rt_hash, nsrec) {
+        gfork_kv::kv_tx_abort(tx);
         return RefreshStatus.Invalid;
     }
     var nfrec: u8[>..] = [];
@@ -2035,16 +2062,41 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
     k_old_rt.push(':');
     hex_encode_32(dec.rt_hash, k_old_rt);
 
-    // `53A-SEC-P0` (AUTH-03): CAS check on `fam:<id>` immediately before committing to close RT rotation TOCTOU!
-    var fraw_chk: u8[>..] = [];
-    let cf_found, cf_ok = gfork_kv::kv_get(kv, core, dev, s, k_fam[..], fraw_chk);
-    if !cf_ok || !cf_found || fraw_chk[..] != fraw[..] {
-        // Concurrent rotation raced us -> atomically revoke entire family!
+    let k_new_sid = str("sid:", new_sid43[..]);
+    let _ = gfork_kv::kv_tx_put(tx, k_new_sid[..], nsrec[..]);
+    let _ = gfork_kv::kv_tx_put(tx, k_fam[..], nfrec[..]);
+    let _ = gfork_kv::kv_tx_put(tx, k_old_rt[..], "1");
+    let _ = gfork_kv::kv_tx_del(tx, k_old_sid[..]);
+    let _, ok_c = gfork_kv::kv_tx_commit(kv, core, dev, s, tx);
+    if !ok_c {
+        // Distinguish real OCC conflict (concurrent rotation or revocation) from transient storage I/O error!
+        var cur_fraw: u8[>..] = [];
+        let cf_found, cf_ok = gfork_kv::kv_get(kv, core, dev, s, k_fam[..], cur_fraw);
+        if !cf_ok { return RefreshStatus.Invalid; }
+        var cur_sraw: u8[>..] = [];
+        let cs_found, cs_ok = gfork_kv::kv_get(kv, core, dev, s, k_old_sid[..], cur_sraw);
+        if !cs_ok { return RefreshStatus.Invalid; }
+        let rev_now = is_revoked(kv, core, dev, s, dec.idp_sid[..dec.idp_sid_len], viewer_sub(dec.viewer), dec.iat_sec);
+        if !rev_now && cf_found && cur_fraw[..] == fraw[..] && cs_found && cur_sraw[..] == sraw[..] {
+            // Neither family, session, nor revocation changed -> transient WAL/IO commit failure; do NOT revoke!
+            return RefreshStatus.Invalid;
+        }
+        if rev_now { return RefreshStatus.FamilyCompromised; }
+        var cur_gen = new_gen;
+        var cur_rev = false;
+        var cur_sid: u8[>..] = [];
+        if cf_found && decode_family_rec(cur_fraw[..], cur_gen, cur_rev, cur_sid) {
+            if cur_gen < new_gen { cur_gen = new_gen; }
+        }
         var rev_race: u8[>..] = [];
-        encode_family_rec(new_gen, true, "", rev_race);
+        encode_family_rec(cur_gen, true, "", rev_race);
         var rb2 = gfork_kv::KvBatch {};
         gfork_kv::batch_put(rb2, k_fam[..], rev_race[..]);
         gfork_kv::batch_del(rb2, k_old_sid[..]);
+        if cur_sid.len > 0 {
+            let k_cur_sid = str("sid:", cur_sid[..]);
+            gfork_kv::batch_del(rb2, k_cur_sid[..]);
+        }
         if dec.idp_sid_len > 0 {
             let kr2 = str("rev_idpsid:", dec.idp_sid[..dec.idp_sid_len]);
             gfork_kv::batch_put(rb2, kr2[..], "1");
@@ -2052,15 +2104,6 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
         let _, _ = gfork_kv::kv_batch_commit(kv, core, dev, s, rb2);
         return RefreshStatus.FamilyCompromised;
     }
-
-    var b = gfork_kv::KvBatch {};
-    let k_new_sid = str("sid:", new_sid43[..]);
-    gfork_kv::batch_put(b, k_new_sid[..], nsrec[..]);
-    gfork_kv::batch_put(b, k_fam[..], nfrec[..]);
-    gfork_kv::batch_put(b, k_old_rt[..], "1");
-    gfork_kv::batch_del(b, k_old_sid[..]);
-    let _, ok_c = gfork_kv::kv_batch_commit(kv, core, dev, s, b);
-    if !ok_c { return RefreshStatus.Invalid; }
     out_new_sid.clear();
     out_new_sid.append(new_sid43[..]);
     return RefreshStatus.Ok;

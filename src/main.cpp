@@ -415,7 +415,8 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                                         cat(ast.packages[pkg].name, " needs the package ", imp.path,
                                             " from ", src.text, ", which ", rootpath, ":",
                                             it->second.line, " declared from a different source, ",
-                                            it->second.source.text));
+                                            it->second.source.text,
+                                            FormatPackageConflictWitness(ast.packages, pkg)));
                         } else if (it->second.source.ref != src.ref) {
                             ast.Warn(LocOf(imp.line),
                                      cat(ast.packages[pkg].name, " needs the package ", imp.path,

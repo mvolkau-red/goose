@@ -193,9 +193,10 @@ inline PackageSource ParsePackageSource(const string &rawtext, const string &fro
 }
 
 // Whether two sources name the same place: the same directory, or the same
-// repository (refs aside).
+// repository (refs aside), with matching `#sha256:` content-hash pin (no silent pin stripping).
 inline bool SameSource(const PackageSource &a, const PackageSource &b) {
     if (a.ispath != b.ispath) return false;
+    if (a.sha256 != b.sha256) return false;
     return a.ispath ? a.dir == b.dir : a.url == b.url;
 }
 
@@ -235,7 +236,8 @@ inline string GitCacheKey(const PackageSource &s) {
         for (auto &c : repo) if (!(isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-')) c = '_';
         key = cat(repo.empty() ? "repo" : repo, "-", Hex8(s.url));
     }
-    if (IsCommitHash(s.ref)) return cat(key, "/", s.ref.substr(0, 12));
+    string pin_suf = s.sha256.empty() ? string() : cat("~sha256~", s.sha256.substr(0, 16));
+    if (IsCommitHash(s.ref)) return cat(key, "/", s.ref.substr(0, 12), pin_suf);
     // Keep ordinary version tags readable. Escape separators, underscores
     // (ambiguous in older caches), case distinctions and reserved suffixes
     // so refs and the fetcher's own files never share a name.
@@ -253,7 +255,7 @@ inline string GitCacheKey(const PackageSource &s) {
             ref += hex[c & 15];
         }
     }
-    return cat(key, "/", ref);
+    return cat(key, "/", ref, pin_suf);
 }
 
 inline string GitCacheDir(const PackageSource &s) {
@@ -367,16 +369,117 @@ inline string AsShown(const string &output) {
     return shown;
 }
 
-// Runs git with `args`, and throws what it printed when it failed. A
-// checkout in the cache can lie deep, past the path length Windows allows
-// git by default. A checkout at a tag is detached by design, which git
-// would otherwise explain even with -q.
+// Runs git with `args`, hardened against pre-pin repository RCE vectors (`53B-SEC-SUPPLY-HARDEN`:
+// disables fsmonitor, hooks, symlinks, ext:: protocol, and autocrlf).
 inline void RunGit(const string &git, const vector<string> &args) {
-    vector<string> argv = { git, "-c", "core.longpaths=true", "-c", "advice.detachedHead=false" };
+    vector<string> argv = {
+        git,
+        "-c", "core.longpaths=true",
+        "-c", "advice.detachedHead=false",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.symlinks=false",
+        "-c", "protocol.ext.allow=never",
+        "-c", "core.autocrlf=false",
+    };
     for (auto &a : args) argv.push_back(a);
     auto r = RunProcess(argv);
     if (r.started && r.code == 0) return;
     throw CompileError { cat(CommandLineText(argv), "\n", AsShown(r.output)) };
+}
+
+// Inspects `.gitmodules` (if present) before initializing submodules: parses `url` and `path`
+// keys strictly, allowlisting only `https://` URLs (rejects `ext::`, `file://`, `ssh://`, `fd::`,
+// relative `../`, option injection `-...`, and unsafe `path` entries) (`53B-SEC-SUPPLY-HARDEN`).
+inline void ValidateGitmodulesSafe(const string &repo_dir) {
+    string gm;
+    auto gm_path = cat(repo_dir, "/.gitmodules");
+    if (!PathExists(gm_path)) return;
+    if (!LoadFile(gm_path, gm))
+        throw CompileError { cat("cannot read .gitmodules in ", repo_dir) };
+    auto trim_ws = [](string s) {
+        size_t a = 0, b = s.size();
+        while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+        return s.substr(a, b - a);
+    };
+    for (size_t pos = 0; pos < gm.size();) {
+        auto nl = gm.find('\n', pos);
+        if (nl == string::npos) nl = gm.size();
+        auto line = trim_ws(gm.substr(pos, nl - pos));
+        pos = nl + 1;
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line[0] == '[') {
+            auto rb = line.find(']');
+            if (rb == string::npos) continue;
+            line = trim_ws(line.substr(rb + 1));
+            if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        }
+        auto eq = line.find('=');
+        if (eq == string::npos) continue;
+        auto key = trim_ws(line.substr(0, eq));
+        for (auto &c : key) c = (char)tolower((unsigned char)c);
+        auto val = trim_ws(line.substr(eq + 1));
+        if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
+                                (val.front() == '\'' && val.back() == '\''))) {
+            val = val.substr(1, val.size() - 2);
+        }
+        if (key == "url") {
+            string low = val;
+            for (auto &c : low) c = (char)tolower((unsigned char)c);
+            if (low.rfind("https://", 0) != 0 || low.size() <= 8 || val[0] == '-') {
+                throw CompileError { cat("unsafe submodule URL in ", gm_path, ": ", val,
+                                         " (only https:// submodule URLs are permitted)") };
+            }
+        } else if (key == "path") {
+            string norm = val;
+            for (auto &c : norm) if (c == '\\') c = '/';
+            bool bad = norm.empty() || norm[0] == '/' || norm[0] == '-' ||
+                       norm.find(':') != string::npos;
+            if (!bad) {
+                for (size_t sp = 0; sp < norm.size();) {
+                    auto sl = norm.find('/', sp);
+                    if (sl == string::npos) sl = norm.size();
+                    auto seg = norm.substr(sp, sl - sp);
+                    if (seg == "..") { bad = true; break; }
+                    sp = sl + 1;
+                }
+            }
+            if (bad) {
+                throw CompileError { cat("unsafe submodule path in ", gm_path, ": ", val) };
+            }
+        }
+    }
+}
+
+// BFS shortest import-path witness from root package `0` to `target_pkg` over `Package::required`.
+inline string FormatPackageConflictWitness(const vector<Package> &pkgs, int target_pkg) {
+    if (pkgs.empty() || target_pkg < 0 || target_pkg >= (int)pkgs.size()) return "";
+    vector<int> parent(pkgs.size(), -2);
+    vector<int> q;
+    q.push_back(0);
+    parent[0] = -1;
+    for (size_t qi = 0; qi < q.size(); qi++) {
+        int u = q[qi];
+        if (u == target_pkg) break;
+        for (int v : pkgs[u].required) {
+            if (v >= 0 && v < (int)pkgs.size() && parent[v] == -2) {
+                parent[v] = u;
+                q.push_back(v);
+            }
+        }
+    }
+    if (parent[target_pkg] == -2) return "";
+    vector<int> chain;
+    for (int cur = target_pkg; cur >= 0; cur = parent[cur]) chain.push_back(cur);
+    std::reverse(chain.begin(), chain.end());
+    string out = " [import path: ";
+    for (size_t i = 0; i < chain.size(); i++) {
+        if (i > 0) out += " -> ";
+        out += pkgs[chain[i]].name;
+    }
+    out += "]";
+    return out;
 }
 
 // The checkout of the git source `s` for the package `name`, fetched into
@@ -424,12 +527,21 @@ inline string FetchPackage(const PackageSource &s, const string &name) {
                     RunGit(git, { "-C", tmp, "fetch", "-q", progress, "--depth", "1", "--",
                                   s.url, s.ref });
                     RunGit(git, { "-C", tmp, "checkout", "-q", "--detach", "FETCH_HEAD" });
-                    RunGit(git, { "-C", tmp, "submodule", "update", "-q", "--init",
-                                  "--recursive", "--depth", "1" });
                 } else {
-                    RunGit(git, { "clone", "-q", progress, "--depth", "1", "--branch", s.ref,
-                                  "--recurse-submodules", "--shallow-submodules", "--", s.url,
-                                  tmp });
+                    RunGit(git, { "-c", "submodule.recurse=false", "clone", "-q", progress,
+                                  "--depth", "1", "--branch", s.ref, "--", s.url, tmp });
+                }
+                if (PathExists(cat(tmp, "/.gitmodules"))) {
+                    ValidateGitmodulesSafe(tmp);
+                    RunGit(git, { "-C", tmp, "-c", "protocol.allow=never",
+                                  "-c", "protocol.https.allow=always", "submodule",
+                                  "update", "-q", "--init", "--recursive", "--depth", "1" });
+                }
+                if (!s.sha256.empty()) {
+                    auto actual = HashPackageDirSha256(cat(tmp, "/"));
+                    if (actual != s.sha256)
+                        throw CompileError { cat("package ", name, " content hash mismatch before cache publish:\n"
+                                                 "  expected sha256:", s.sha256, "\n  actual   sha256:", actual) };
                 }
             } catch (CompileError &) {
                 RemoveTree(tmp);
