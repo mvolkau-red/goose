@@ -2802,16 +2802,18 @@ struct CodeGen {
             bool _multitu = false, bool _slim_ext = false, bool _splitbuild = false,
             bool _flat_c_abi = false, const string &_symbol_prefix = "",
             const unordered_set<FnSpec *> *_checkfree_exports = nullptr,
-            bool _spmdreport = false, bool checkonly = false)
+            bool _spmdreport = false, bool checkonly = false, bool _spmdon = true)
         : ast(_ast), slim_ext(_slim_ext), library(_library), sharedlibrary(_sharedlibrary),
           flat_c_abi(_flat_c_abi), symbol_prefix(_symbol_prefix),
           checkfree_exports(_checkfree_exports),
           multitu(_multitu), norfcheck(_norfcheck), noelide(_noelide), splitbuild(_splitbuild),
           linedirs(_linedirs), maxstacks(_maxstacks) {
         auto t_cg0 = chrono::steady_clock::now();
-        if (auto e = getenv("GOOSE_SPMD")) spmdon = *e != '0';
+        spmdon = _spmdon;
         spmdreport = _spmdreport;
         if (auto e = getenv("GOOSE_SPMD_REPORT")) spmdreport = spmdreport || (*e && *e != '0');
+        if (spmdreport) spmdon = true;
+        if (auto e = getenv("GOOSE_SPMD")) spmdon = *e != '0';
         if (auto e = getenv("GOOSE_SPMD_GUARD")) spmdguard = *e && *e != '0';
         if (auto e = getenv("GOOSE_SPMD_RANGES")) spmdranges = *e != '0';
         if (auto e = getenv("GOOSE_SPMD_RANGECHECK")) spmdcheck = *e && *e != '0';

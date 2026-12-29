@@ -164,15 +164,14 @@ fn main() {
     let _ = write_file(cfg1[..], "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n");
     var lifted: u8[>..] = [];
     let rc_lg = run_cmd_rc(tla2g_bin[..], ["--lift-gpu", spec1[..], cfg1[..]], lifted);
-    let has_v2 = find_bytes(lifted[..], "enabled_mask(") >= 0 &&
+    let has_v3 = find_bytes(lifted[..], "enabled_mask(") >= 0 &&
                  find_bytes(lifted[..], "apply_action(") >= 0 &&
                  find_bytes(lifted[..], "step_batch_scalar(") >= 0 &&
-                 find_bytes(lifted[..], "step_batch_simd(") >= 0 &&
-                 find_bytes(lifted[..], "step_batch_par_simd(") >= 0 &&
+                 find_bytes(lifted[..], "step_batch_simd(") < 0 &&
                  find_bytes(lifted[..], "fn inv_rescan(") >= 0 &&
-                 find_bytes(lifted[..], "egraph_proof_selfcheck=true") >= 0;
-    check("[3a] --lift-gpu v2 emits 2-phase enabled_mask/apply_action + E6a 5-way + inv_rescan + egraph self-check",
-          rc_lg == 0 && has_v2, str("rc=", rc_lg));
+                 find_bytes(lifted[..], "run_exact_bfs_bitmap(") >= 0;
+    check("[3a] --lift-gpu v3 emits Tier-A 1-bit bitmap + 2-phase enabled_mask/apply_action + inv_rescan + gates simd to --lib",
+          rc_lg == 0 && has_v3, str("rc=", rc_lg));
 
     // Compile & run a 5-way equivalence harness over the lifted spec (Scalar == simd for == par simd for == GPU)!
     let lib_lifted = str(wdir, "/Ctr50b.goose");

@@ -106,10 +106,24 @@ fn main() {
         assert(find(out[..], "After_Unlock") >= 0 && find(out[..], "After_FailTry") >= 0);
         assert(find(out[..], "locked: bool = false") >= 0);
         assert(find(out[..], "type_: i64 = 0") >= 0 && find(out[..], "in_: i64 = 0") >= 0);
-        // Compile-check the lifted `#sm::machine` file with real `goose check`!
+        // Compile-check the lifted `#sm::machine` file with real `goose check` + Stage-2 Axiom-A3 `sm::check_machines()`!
+        assert(find(out[..], "pure fn decide(") >= 0 && find(out[..], "pure fn evolve(") >= 0);
         let sm_g = str(dir, "/lifted_door.goose");
+        var root_p = cwd();
+        for ci in 0..root_p.len { if root_p[ci] == '\\' { root_p[ci] = '/'; } }
+        let sm_dir = str(root_p[..], "/packages/gfork_sm");
         var sm_full: u8[>..] = [];
-        sm_full.append(out[..]);
+        sm_full.append("import std, app;\n");
+        format(sm_full, "import gfork_sm from \"", sm_dir[..], "\";\n");
+        format(sm_full, "#insert #run app::wire([sm::p(\"", sm_dir[..], "\")], \"run\", \"fused\");\n");
+        // Strip the bare `import gfork_sm;` line from lifted output since we bound it with absolute `from` path above.
+        let imp_pos = find(out[..], "import gfork_sm;\n");
+        if imp_pos >= 0 {
+            sm_full.append(out[..imp_pos]);
+            sm_full.append(out[imp_pos + 17..]);
+        } else {
+            sm_full.append(out[..]);
+        }
         sm_full.append("\nfn main() { var m = DoorLockMachine {}; assert(DoorLock_step(m, DoorLockCmd.Unlock)); }\n");
         assert(write_file(sm_g[..], sm_full[..]));
         let sm_gc: const u8[:] = sm_g[..];
@@ -119,10 +133,10 @@ fn main() {
             assert(false);
         }
 
-        // Real proved bitfield superopt emit: variable at shift 0 omits redundant `>> 0`!
+        // Direct zero-shift bitfield unpack: variable at shift 0 omits redundant `>> 0` & emits Tier-A 1-bit bitmap!
         out.clear(); err.clear();
         assert(proc::run4(t2g, "--lift-gpu", tpsm[..], cpsm[..], out, err) == 0);
-        assert(find(out[..], "egraph_proof_selfcheck=true") >= 0);
+        assert(find(out[..], "GPU_BFS_TIER: i64 = 1") >= 0);
         assert(find(out[..], "(raw & ") >= 0 && find(out[..], "raw >> 0") < 0);
     }
     passed += 1;

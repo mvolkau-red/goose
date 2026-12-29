@@ -7027,11 +7027,12 @@ int Main(int argc, char **argv) {
                 if ((purity->EffectsOf(sp) & EF_ABORT) == 0) checkfree_exports.insert(sp);
             }
         }
+        bool spmd_enable = !((jit || buildopts.fast) && !simdreport);
         cgp = make_unique<CodeGen>(ast, runtime_ext_text, norfcheck, library, shared,
                                    stackcfg.maxstacks, noelide, debuginfo, useshards, slim_ext,
                                    splitn > 1, flat_c_abi, symbol_prefix,
                                    checkfree_exports.empty() ? nullptr : &checkfree_exports,
-                                   simdreport, checkonly);
+                                   simdreport, checkonly, spmd_enable);
         auto &cg = *cgp;
         if (checkonly) { print_stages(); return 0; }
         if (stacks) cg.StackReport(msgs, stackcfg);

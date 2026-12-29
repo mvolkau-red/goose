@@ -646,7 +646,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     // Stage 48A (`CP-167`): `AutoPlanState` `#sm::machine` governs tier escalation & cache-publish soundness!
     let force_interp = overrides_s.len > 0 || unfair_mode || max_states_s.len > 0 || emit_test_s.len > 0;
     let can_use_gpu = gpu_mode > 0 && trace_path.len == 0 && !coverage_mode && !por_mode
-                      && !no_deadlock && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0
+                      && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0
                       && !int32_mode && (format_s.len == 0 || format_s == "text");
     let allow_z3_cfg = !int32_mode && use_spacer && trace_path.len == 0 && !coverage_mode
                        && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0 && emit_test_s.len == 0;
@@ -981,75 +981,60 @@ fn run_main(av: u8[:][:]) -> i64 {
         plan = evolve(plan, AutoPlanCmd.TlcTimeout);
     }
 
-    // Phase 1.5 (Stage 44B `CP-154a`): Optional Tier-3 GPU Exact BFS (`--gpu` / `--gpu=auto` / `--tier 3`)
-    // Uses BLAKE3 CAS (`cas.v2\0tla_gpu_bin\0`), graceful Tier-2 CPU fallback on unsupported specs/no GPU,
-    // and automatic Tier-1 `tlc` shortest-trace replay when GPU finds a violation (exit 12)!
+    // Phase 1.5 (Stage 44B + 53B-TLA-GPU1): Optional Tier-3 GPU Exact BFS (`--gpu` / `--gpu=auto` / `--tier 3`)
+    // Caches lifted `.tla_gpu.goose` in BLAKE3 CAS (`cas.v3\0tla_gpu_src\0`, incl. `--no-deadlock`),
+    // launches cold in `<300 ms` via `goose run --fast` (zero Clang rebuild, full Z3+PTX/SPIR-V),
+    // and replays targeted `viol_key` shortest trace via Tier-1 `tlc` (falling back to GPU decoded witness)!
     if can_use_gpu {
         var gh = blake3::Hasher { .. };
         blake3::init(gh);
-        blake3::update(gh, "cas.v2\0tla_gpu_bin\0");
+        blake3::update(gh, "cas.v3\0tla_gpu_src\0");
         blake3::update(gh, norm_spec);
         blake3::update(gh, "\0CFG\0");
         blake3::update(gh, norm_cfg);
         blake3::update(gh, "\0ENV\0");
         blake3::update(gh, env_hex);
         blake3::update(gh, str("\0SKIP\0", skip_inv_mask));
+        if no_deadlock { blake3::update(gh, "\0NODL"); }
+        if exact_mode { blake3::update(gh, "\0EXACT"); }
         var gdig: u8[32] = [0; 32];
         blake3::finalize(gh, gdig);
         var ghex: u8[>..] = [];
         blake3::to_hex(gdig, ghex);
 
-        // Stage 50A-1 (`B1`): reuse configured `cas_root` (honors `--cas-dir` / `GOOSE_CAS_DIR`!).
         var gshard: u8[>..] = [];
         fs::join(gshard, cas_root, ghex[..2]);
         let gpid = pid();
         if fs::make_dirs(gshard) {
-            var gbin: u8[>..] = [];
+            var gsrc: u8[>..] = [];
             var gtmp: u8[>..] = [];
-            #if TARGET_OS == "windows" {
-                fs::join(gbin, gshard, str(ghex, ".tla_gpu.exe"));
-                fs::join(gtmp, gshard, str(".", ghex, ".", gpid, ".gpu.tmp.exe"));
-            } else {
-                fs::join(gbin, gshard, str(ghex, ".tla_gpu"));
-                fs::join(gtmp, gshard, str(".", ghex, ".", gpid, ".gpu.tmp"));
-            }
-            var gpu_ready = path_exists(gbin);
+            fs::join(gsrc, gshard, str(ghex, ".tla_gpu.goose"));
+            fs::join(gtmp, gshard, str(".", ghex, ".", gpid, ".gpu.tmp.goose"));
+            var gpu_ready = path_exists(gsrc);
             if !gpu_ready {
-                var gwdir: u8[>..] = [];
-                fs::join(gwdir, cas_root, str("tmp/tla_gpu_", ghex[..12], "_", gpid));
-                if fs::make_dirs(gwdir) {
-                    var ggen: u8[>..] = [];
-                    fs::join(ggen, gwdir, str("tla_gpu_", ghex[..16], ".goose"));
-                    var lgcmd: u8[>..] = [];
-                    push_arg(lgcmd, t2g_bin);
-                    push_arg(lgcmd, "--lift-gpu");
-                    if skip_inv_mask > 0 { push_arg(lgcmd, "--skip-inv"); push_arg(lgcmd, str(skip_inv_mask)); }
-                    push_arg(lgcmd, spec_path);
-                    push_arg(lgcmd, cfg_path);
-                    push_lib_args(lgcmd);
-                    var lgout: u8[>..] = [];
-                    var lgerr: u8[>..] = [];
-                    let lgc = exec_raw(lgcmd, "", "", 0, lgout, lgerr);
-                    if lgc == 0 && write_file(ggen, lgout) {
-                        var gbcmd: u8[>..] = [];
-                        push_arg(gbcmd, goose_bin);
-                        push_arg(gbcmd, "build");
-                        push_arg(gbcmd, ggen);
-                        push_arg(gbcmd, "-o");
-                        push_arg(gbcmd, gtmp);
-                        var gbout: u8[>..] = [];
-                        var gberr: u8[>..] = [];
-                        if exec_raw(gbcmd, "", "", 0, gbout, gberr) == 0 {
-                            if rename_file(gtmp, gbin) || path_exists(gbin) { gpu_ready = true; }
-                        }
-                    }
-                    let _ = fs::remove_tree(gwdir);
-                    let _ = delete_file(gtmp);
+                var lgcmd: u8[>..] = [];
+                push_arg(lgcmd, t2g_bin);
+                push_arg(lgcmd, "--lift-gpu");
+                if no_deadlock { push_arg(lgcmd, "--no-deadlock"); }
+                if exact_mode { push_arg(lgcmd, "--exact"); }
+                if skip_inv_mask > 0 { push_arg(lgcmd, "--skip-inv"); push_arg(lgcmd, str(skip_inv_mask)); }
+                push_arg(lgcmd, spec_path);
+                push_arg(lgcmd, cfg_path);
+                push_lib_args(lgcmd);
+                var lgout: u8[>..] = [];
+                var lgerr: u8[>..] = [];
+                let lgc = exec_raw(lgcmd, "", "", 0, lgout, lgerr);
+                if lgc == 0 && write_file(gtmp, lgout) {
+                    if rename_file(gtmp, gsrc) || path_exists(gsrc) { gpu_ready = true; }
                 }
+                let _ = delete_file(gtmp);
             }
             if gpu_ready {
                 var grcmd: u8[>..] = [];
-                push_arg(grcmd, gbin);
+                push_arg(grcmd, goose_bin);
+                push_arg(grcmd, "run");
+                push_arg(grcmd, "--fast");
+                push_arg(grcmd, gsrc);
                 var grout: u8[>..] = [];
                 var grerr: u8[>..] = [];
                 let grc = exec_raw(grcmd, "", "", 0, grout, grerr);
@@ -1063,16 +1048,30 @@ fn run_main(av: u8[:][:]) -> i64 {
                 if grc == 12 {
                     let dec = decide(plan, AutoPlanCmd.GpuViol);
                     plan = evolve(plan, AutoPlanCmd.GpuViol);
-                    // Violation confirmed on GPU -> replay shortest human trace via Tier-1 `tlc`!
+                    // Targeted violation replay: bound `tlc` by GPU's discovered `states=` count + 3s cap,
+                    // preserving GPU's instant decoded `viol_key` witness if Tier-1 `tlc` exceeds budget!
+                    var gpu_states: i64 = 0;
+                    let st_pos = find_bytes(grout[..], "states=");
+                    if st_pos >= 0 {
+                        var se = st_pos + 7;
+                        while se < grout.len && grout[se] >= '0' && grout[se] <= '9' { se += 1; }
+                        let sv, sok = parse_int(grout[st_pos + 7..se]);
+                        if sok && sv > 0 { gpu_states = sv; }
+                    }
                     var rpl_cmd: u8[>..] = [];
                     push_arg(rpl_cmd, tlc_bin);
                     push_checker_flags(rpl_cmd);
+                    if gpu_states > 0 {
+                        let cap_st = if gpu_states < 50000 { gpu_states * 2 + 64 } else { 100000 };
+                        push_arg(rpl_cmd, "--max-states");
+                        push_arg(rpl_cmd, str(cap_st));
+                    }
                     push_arg(rpl_cmd, spec_path);
                     push_arg(rpl_cmd, cfg_path);
                     push_lib_args(rpl_cmd);
                     var rpl_out: u8[>..] = [];
                     var rpl_err: u8[>..] = [];
-                    let rpl_rc = if dec.replay_gpu_12 { exec_raw(rpl_cmd, "", "", 10000, rpl_out, rpl_err) } else { -1 };
+                    let rpl_rc = if dec.replay_gpu_12 { exec_raw(rpl_cmd, "", "", 3000, rpl_out, rpl_err) } else { -1 };
                     if rpl_rc == 12 && rpl_out.len > 0 {
                         if dec.publish_viol { publish_tla_verdict(12, rpl_out[..]); }
                         write_stdout(rpl_out);

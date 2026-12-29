@@ -213,10 +213,10 @@ fn k_bfs_small_ok(cur_front: const u64[:], cur_len: u32,
             else if dir == 7 && c3 > 0 { n3 = c3 - 1; en = true; }
             if en {
                 let ns = ((n3 << 12) | (n2 << 8) | (n1 << 4) | n0) + 1;
-                let h = gpu_bfs::mix64(ns);
+                let h = mix64(ns);
                 var probe: u32 = 0;
                 while probe < 64 {
-                    let slot = ((h as u32) + probe) & table_mask;
+                    let slot = ((h as! u32) + probe) & table_mask;
                     if slot < seen.len {
                         let cv = gpu::atomic_load_u64(seen, slot);
                         if cv == ns { break; }
@@ -264,10 +264,10 @@ fn k_bfs_small_bug(cur_front: const u64[:], cur_len: u32,
             else if dir == 3 && c1 > 0 { n1 = c1 - 1; en = true; }
             if en {
                 let ns = ((n1 << 4) | n0) + 1;
-                let h = gpu_bfs::mix64(ns);
+                let h = mix64(ns);
                 var probe: u32 = 0;
                 while probe < 64 {
-                    let slot = ((h as u32) + probe) & table_mask;
+                    let slot = ((h as! u32) + probe) & table_mask;
                     if slot < seen.len {
                         let cv = gpu::atomic_load_u64(seen, slot);
                         if cv == ns { break; }
@@ -316,10 +316,10 @@ fn k_bfs_bench_16m(cur_front: const u64[:], cur_len: u32,
             else if dir == 7 && c3 > 0 { n3 = c3 - 1; en = true; }
             if en {
                 let ns = ((n3 << 24) | (n2 << 16) | (n1 << 8) | n0) + 1;
-                let h = gpu_bfs::mix64(ns);
+                let h = mix64(ns);
                 var probe: u32 = 0;
                 while probe < 64 {
-                    let slot = ((h as u32) + probe) & table_mask;
+                    let slot = ((h as! u32) + probe) & table_mask;
                     if slot < seen.len {
                         let cv = gpu::atomic_load_u64(seen, slot);
                         if cv == ns { break; }

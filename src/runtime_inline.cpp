@@ -13500,8 +13500,14 @@ GS_API int64_t gs_os_child_read_line_timeout(int64_t h, gs_rref out, int64_t tim
     int64_t start = out.hdr->len;
     int got_any = 0;
     int64_t deadline = gs_os_clock_ns() + timeout_ms * 1000000LL;
+#ifdef _WIN32
+    int empty_spins = 0;
+#endif
     for (;;) {
         if (ch->rpos < ch->rlen) {
+#ifdef _WIN32
+            empty_spins = 0;
+#endif
             got_any = 1;
             const uint8_t *cur = ch->rbuf + ch->rpos;
             size_t avail = ch->rlen - ch->rpos;
@@ -13528,10 +13534,12 @@ GS_API int64_t gs_os_child_read_line_timeout(int64_t h, gs_rref out, int64_t tim
             break; /* ERROR_BROKEN_PIPE => EOF */
         }
         if (avail_b == 0) {
-            DWORD slp = (rem_ns >= 1000000LL) ? 1u : 0u;
+            if (empty_spins <= 64) empty_spins++;
+            DWORD slp = (empty_spins > 64 && rem_ns >= 1000000LL) ? 1u : 0u;
             Sleep(slp);
             continue;
         }
+        empty_spins = 0;
         DWORD want = avail_b < (DWORD)sizeof(ch->rbuf) ? avail_b : (DWORD)sizeof(ch->rbuf);
         DWORD n = 0;
         if (!ReadFile(ch->out_r, ch->rbuf, want, &n, NULL) || n == 0) break;

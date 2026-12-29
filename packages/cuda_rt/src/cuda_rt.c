@@ -887,17 +887,19 @@ int32_t goose_cuda_event_wait_ms(uint64_t ev_h, int64_t timeout_ms) {
             if (cu_is_device_lost_rc(rc)) { ctx_mark_timed_out(g_tls_ctx); return 2; }
             return -1;
         }
-        if ((cu_now_ms() - t0) >= limit) {
+        double elapsed = cu_now_ms() - t0;
+        if (elapsed >= limit) {
             ctx_mark_timed_out(g_tls_ctx);
             set_errf("CUDA event wait timed out after %.1f ms", limit);
             return 1;
         }
-        spins++;
+        if (spins <= 64) spins++;
         if (spins > 64) {
 #ifdef _WIN32
-            Sleep(spins > 256 ? 1 : 0);
+            if (elapsed < 4.0) SwitchToThread();
+            else Sleep(1);
 #else
-            usleep(spins > 256 ? 1000 : 50);
+            usleep(elapsed < 4.0 ? 20 : 500);
 #endif
         }
     }

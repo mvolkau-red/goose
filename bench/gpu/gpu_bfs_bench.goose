@@ -48,10 +48,10 @@ fn k_bfs_grid4_64(cur_front: const u64[:], cur_len: u32,
 
             if enabled {
                 let ns = ((n3 << 24) | (n2 << 16) | (n1 << 8) | n0) + 1;
-                let h = gpu_bfs::mix64(ns);
+                let h = mix64(ns);
                 var probe: u32 = 0;
                 while probe < 64 {
-                    let slot = ((h as u32) + probe) & table_mask;
+                    let slot = ((h as! u32) + probe) & table_mask;
                     if slot < seen.len {
                         let cur_v = gpu::atomic_load_u64(seen, slot);
                         if cur_v == ns { break; }

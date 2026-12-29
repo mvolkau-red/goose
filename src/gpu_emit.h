@@ -4005,7 +4005,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
                 is_comm = it->second.second;
             }
             bool pure_elem = !rq.is_reduce && ast.gpu_pure_elem.count(rq.spec) > 0;
-            auto key = cas::KeyHex2("bundle", cat(CompilerVersion(), "|v5|", rq.is_reduce ? "r|" : "k|",
+            auto key = cas::KeyHex2("bundle", cat(CompilerVersion(), "|v6|", rq.is_reduce ? "r|" : "k|",
                                                   rq.block_x, ",", rq.block_y, ",", rq.block_z, "|",
                                                   rq.smem_max, "|", rq.fast_math ? "1" : "0", "|",
                                                   id_val, "|", is_comm ? "1" : "0", "|", pure_elem ? "1" : "0"),
@@ -4015,7 +4015,8 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
                 ast.shaders[rq.key] = std::move(cached);
                 continue;
             }
-            gpu_detail::PtxEmitter pem(ast);
+            auto uit = uinfo_map.find(rq.spec);
+            gpu_detail::PtxEmitter pem(ast, uit != uinfo_map.end() ? &uit->second : nullptr);
             string ptx = rq.is_reduce
                 ? pem.EmitMonoidReduce(rq.spec, id_val, rq.block_x, is_comm)
                 : pem.EmitKernel(rq.spec, rq.block_x, rq.block_y, rq.block_z, rq.fast_math);
