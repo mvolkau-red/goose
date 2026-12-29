@@ -45,29 +45,30 @@ fn emit_tbl(code: u8[>..]&, name: const u8[:], rects: const UiRect[:], n: i64) {
 
 fn bake_forky_menu() -> u8[>..] {
     let vp = UiRect { x: 0, y: 0, w: 1000, h: 1000 };
-    let card = UiRect { x: 220, y: 120, w: 560, h: 760 };
-    let body = rect_inset(card, 26, 22);
-    let cons: UiCon[9] = [
-        UiCon { kind: 0, val: 92 }, // 0: Header
+    let card = UiRect { x: 210, y: 95, w: 580, h: 810 };
+    let body = rect_inset(card, 26, 20);
+    let cons: UiCon[10] = [
+        UiCon { kind: 0, val: 88 }, // 0: Header
         UiCon { kind: 1, val: 1 },  // 1: Row 0 — PLAY / RESUME
         UiCon { kind: 1, val: 1 },  // 2: Row 1 — DIFFICULTY
         UiCon { kind: 1, val: 1 },  // 3: Row 2 — AI GEESE (1..6)
         UiCon { kind: 1, val: 1 },  // 4: Row 3 — CAMERA (1ST / 3RD GOOSE)
         UiCon { kind: 1, val: 1 },  // 5: Row 4 — ANIME INK OUTLINES
-        UiCon { kind: 1, val: 1 },  // 6: Row 5 — RESTART MATCH
-        UiCon { kind: 1, val: 1 },  // 7: Row 6 — QUIT
-        UiCon { kind: 0, val: 40 }, // 8: Footer controls
+        UiCon { kind: 1, val: 1 },  // 6: Row 5 — SHINKAI TINYMLP SHADER
+        UiCon { kind: 1, val: 1 },  // 7: Row 6 — RESTART MATCH
+        UiCon { kind: 1, val: 1 },  // 8: Row 7 — QUIT
+        UiCon { kind: 0, val: 38 }, // 9: Footer controls
     ];
-    var rects: UiRect[9] = [UiRect {}; 9];
-    assert(split_v(body, cons[..], 12, rects[..]) == 9);
+    var rects: UiRect[10] = [UiRect {}; 10];
+    assert(split_v(body, cons[..], 10, rects[..]) == 10);
     assert(rect_inside(card, vp));
-    for i in 0..9 {
+    for i in 0..10 {
         assert(rect_inside(rects[i], card));
-        for j in (i + 1)..9 { assert(rect_disjoint(rects[i], rects[j])); }
+        for j in (i + 1)..10 { assert(rect_disjoint(rects[i], rects[j])); }
     }
     var code: u8[>..] = [];
     let ca: UiRect[1] = [card];
     emit_tbl(code, "FK_CARD_M", ca[..], 1);
-    emit_tbl(code, "FK_SLOTS_M", rects[..], 9);
+    emit_tbl(code, "FK_SLOTS_M", rects[..], 10);
     return code;
 }

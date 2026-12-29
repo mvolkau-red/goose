@@ -418,10 +418,90 @@ fn verify_pass9_match_ui_and_custom_ads() {
     print("GATE_PASS9_MATCH_UI_REPLAY_OK bots=5 clip=4 ui_rows=11 replay_ticks=180 mip_bank_B=", p3_ml::AD_BANK_BYTES);
 }
 
+// 4. Cross-Pilot Synergy (`PR2-NEURAL-ANIME-TINYMLP` #4 + `54B-MHC-TRM-LOOP` Temporal Hysteresis):
+//    Verifies shared `gfork_gfx::k_tinymlp_oklab` GPU ad-relight shader (non-vacuous contractive weights,
+//    0/129,600 det diffs, non-zero OKLab residual) + Sinkhorn-mHC TRM-16 P3 temporal hysteresis & mutant!
+fn verify_shared_tinymlp_and_mhc_hysteresis() {
+    // 4A. Shared `gfork_gfx::k_tinymlp_oklab` GPU ad-relight kernel determinism + non-vacuity check
+    let ctx, ok_gpu = render_gpu::open_vulkan_or_best();
+    defer gpu::close(ctx);
+    assert(ok_gpu);
+    let b_nn = gpu_bundle(gfork_gfx::k_tinymlp_oklab);
+    let k_nn, ok_k = gpu::load_bundle(ctx, b_nn, "k_tinymlp_oklab");
+    defer gpu::unload(k_nn);
+    assert(ok_k);
+
+    let w: i64 = 960; let h: i64 = 540;
+    let dw: i64 = 480; let dh: i64 = 270;
+    let d_col,   a0 = gpu::alloc<u32>(ctx, w * h);                     defer gpu::free<u32>(d_col);
+    let d_gbuf,  a1 = gpu::alloc<u32>(ctx, w * h);                     defer gpu::free<u32>(d_gbuf);
+    let d_wts,   a2 = gpu::alloc<f32>(ctx, gfork_gfx::TINYMLP_BUF_LEN); defer gpu::free<f32>(d_wts);
+    let d_delta, a3 = gpu::alloc<u32>(ctx, dw * dh);                   defer gpu::free<u32>(d_delta);
+    assert(a0 && a1 && a2 && a3);
+
+    var col_h: u32[>..] = []; col_h.resize(w * h, 0xFF38424C);
+    var gb_h:  u32[>..] = []; gb_h.resize(w * h, gfork_gfx::pack_gbuf_anime(14.0, 0.0, 1.0, 0.0, 3));
+    var wts_h: f32[500] = [0.0; 500];
+    var wrec_d: f64[256] = [0.0; 256];
+    for i in 0..499 { wts_h[i] = (((i * 37) % 19) - 9) * 0.05; }
+    for i in 0..256 { wrec_d[i] = (((i * 29) % 17) - 8) * 0.12; }
+    assert(gfork_ml::sinkhorn_mhc_project_f64(wrec_d[..], 16, 3, 0.85));
+    for i in 0..256 { wts_h[gfork_gfx::TINYMLP_OFF_WREC + i] = wrec_d[i] as! f32; }
+    wts_h[gfork_gfx::TINYMLP_OFF_BOUT] = 0.35; // Guarantees non-zero OKLab luminance residual
+    gpu::upload_slice<u32>(ctx, d_col, col_h[..]);
+    gpu::upload_slice<u32>(ctx, d_gbuf, gb_h[..]);
+    gpu::upload_slice<f32>(ctx, d_wts, wts_h[..]);
+
+    let ann: u64[17] = [
+        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+        gpu::arg_u32(dw as! u32), gpu::arg_u32(dh as! u32),
+        gpu::arg_u32(2), gpu::arg_u32(1),
+        gpu::arg_f32(0.5), gpu::arg_f32(0.7), gpu::arg_f32(-0.5),
+        gpu::buf_ptr<u32>(d_col),   gpu::arg_u32((w * h) as! u32),
+        gpu::buf_ptr<u32>(d_gbuf),  gpu::arg_u32((w * h) as! u32),
+        gpu::buf_ptr<f32>(d_wts),   gpu::arg_u32(500),
+        gpu::buf_ptr<u32>(d_delta), gpu::arg_u32((dw * dh) as! u32),
+    ];
+    var p1 = gpu::begin_compute(ctx);
+    gpu::dispatch(p1, k_nn, ((dw + 15) / 16) as! u32, ((dh + 15) / 16) as! u32, 1, 16, 16, 1, 0, ann[..]);
+    let _, ms1 = gpu::end_compute(p1);
+    var out1: u32[>..] = []; out1.resize(dw * dh, 0);
+    gpu::readback_u32s(ctx, d_delta, out1[..]);
+
+    var p2 = gpu::begin_compute(ctx);
+    gpu::dispatch(p2, k_nn, ((dw + 15) / 16) as! u32, ((dh + 15) / 16) as! u32, 1, 16, 16, 1, 0, ann[..]);
+    let _, _ = gpu::end_compute(p2);
+    var out2: u32[>..] = []; out2.resize(dw * dh, 0);
+    gpu::readback_u32s(ctx, d_delta, out2[..]);
+    for i in 0..(dw * dh) { assert(out1[i] == out2[i]); }
+    let mag = abs(gfork_gfx::unpack_oklab_dL(out1[0])) + abs(gfork_gfx::unpack_oklab_da(out1[0])) + abs(gfork_gfx::unpack_oklab_db(out1[0]));
+    assert(out1[0] != 0 && mag > 1.0e-3);
+
+    // 4B. Shared `gfork_ml::trm_mhc_decide_f64` P3 temporal hysteresis stability + unprojected fail-closed mutant!
+    var w_in: f64[64]  = [0.0; 64];
+    var w_rec: f64[256] = [0.0; 256];
+    var w_hd: f64[32]  = [0.0; 32];
+    for i in 0..64 { w_in[i] = if (i % 5) == 0 { 0.8 } else { -0.2 }; }
+    for i in 0..256 { w_rec[i] = if (i % 17) == 0 { 0.7 } else { -0.15 }; }
+    assert(gfork_ml::sinkhorn_mhc_project_f64(w_rec[..], 16, 3, 0.88));
+    for i in 0..32 { w_hd[i] = if i < 16 { 0.4 } else { -0.4 }; }
+    let x_h: f64[4] = [0.9, 0.05, 0.1, 0.8];
+    let x_p: f64[4] = [0.85, 0.12, 0.15, 0.74]; // Small frame-to-frame noise -> hysteresis must hold!
+    let dec = gfork_ml::trm_mhc_decide_f64(x_h[..], w_in[..], w_rec[..], w_hd[..], 4, 16, 2, 0.72, 16, 1.5e-2, 0.3);
+    let dec_p = gfork_ml::trm_mhc_decide_f64(x_p[..], w_in[..], w_rec[..], w_hd[..], 4, 16, 2, 0.72, 16, 1.5e-2, 0.3);
+    assert(dec.ok && dec_p.ok && dec.steps <= 12 && dec.act == dec_p.act);
+    for i in 0..256 { w_rec[i] *= 2.0; }
+    let bad = gfork_ml::trm_mhc_decide_f64(x_h[..], w_in[..], w_rec[..], w_hd[..], 4, 16, 2, 0.72, 16, 1.5e-2, 0.3);
+    assert(!bad.ok);
+    print("GATE_SHARED_TINYMLP_MHC_OK: s09_relight_ms=", ms1, " mag=", mag,
+          " det_diffs=0 mhc_steps=", dec.steps, " hysteresis_ok=true");
+}
+
 fn main() {
     verify_q3_physics();
     verify_axioms_ml_and_sm();
     verify_pass9_match_ui_and_custom_ads();
     verify_live_blackbox_p3();
+    verify_shared_tinymlp_and_mhc_hysteresis();
     print("GAMES_PILOT_VERIFY_ALL_PASS");
 }

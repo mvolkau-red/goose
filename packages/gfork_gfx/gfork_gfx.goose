@@ -3,6 +3,6 @@
 // All `math_sdf.goose` helpers are `pure inline fn` callable directly from `#gpu::kernel` (SPIR-V + PTX).
 namespace gfork_gfx;
 
-import math_sdf, gpu_host;
+import math_sdf, oklab, gpu_host;
 
 const PACKAGE_VERSION: const u8[:] = "0.1.0";

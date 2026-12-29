@@ -6,6 +6,7 @@ namespace sim;
 
 import std, math, blake3;
 import world;
+import goose_brain;
 
 const DT:            f32 = 1.0 / 120.0;
 const MAX_BOTS:      i64 = 6;
@@ -45,8 +46,10 @@ struct GooseBot {
     fire_cd:    f32  = 0.6,
     strafe_dir: f32  = 1.0,
     ai_timer:   f32  = 0.0,
+    react_cd:   f32  = 0.0,
     respawn_t:  f32  = 0.0,
     step_cd:    f32  = 0.0,
+    tactic:     i32  = 0,    // 0=FLANK, 1=LEAP_HIGHGROUND, 2=HONK_DEFLECT, 3=KITE_SNIPE
 }
 
 struct ForkProj {
@@ -106,6 +109,7 @@ struct ForkySim {
     bot_count:    i32                   = 5,    // 1..6 AI geese
     third_person: bool                  = false,
     outlines_on:  bool                  = true,
+    nn_mode:      i32                   = 1,    // 0=OFF, 1=TinyMLP H16 R=1, 2=TinyMLP H16 R=2
     match_over:   bool                  = false,
     frags:        i32                   = 0,
     deaths:       i32                   = 0,
@@ -156,6 +160,7 @@ struct ForkySim {
     ripple_cur:   i64                   = 0,
     honks:        HonkWave[6]           = [HonkWave {}; 6],
     honk_cur:     i64                   = 0,
+    brain:        goose_brain::SquadBrain = goose_brain::SquadBrain {},
 }
 
 fn next_rng(st: ForkySim&) -> u64 {
@@ -234,7 +239,9 @@ fn sim_init(st: ForkySim&, seed: u64, scene_id: i32, difficulty: i32, bot_count:
     st.bot_count = clamp(bot_count, 1, MAX_BOTS as! i32);
     st.third_person = (scene_id == 2);
     st.outlines_on = true;
+    st.nn_mode = 1;
     st.match_over = false;
+    goose_brain::init_squad_brain(st.brain, st.rng);
     st.frags = 0;
     st.deaths = 0;
     st.forks_fired = 0;
@@ -425,6 +432,23 @@ fn demo_input(st: const ForkySim&) -> PlayerInput {
     return inp;
 }
 
+// Single-source 8-D tactical feature extractor for Sinkhorn-`mHC` `TRM-16` & `Titans`-lite updates.
+pure fn build_bot_features(st: const ForkySim&, bi: i64, p_hspd: f32, fork_near: f64) -> f64[8] {
+    let bdx = st.px - st.bots[bi].x;
+    let bdz = st.pz - st.bots[bi].z;
+    let bd = sqrt(bdx * bdx + bdz * bdz);
+    return [
+        clamp((bd - 12.0) / 14.0, -1.5, 1.5),
+        clamp((st.bots[bi].hp - 50.0) / 50.0, -1.0, 1.0),
+        clamp((st.bots[bi].y - st.py) / 4.0, -1.5, 1.5),
+        fork_near,
+        clamp(p_hspd / 9.2, 0.0, 1.5),
+        if st.on_ground { 0.0 } else { 1.0 },
+        if (bi % 2) == 0 { 1.0 } else { -1.0 },
+        (st.difficulty - 1) * 0.5,
+    ];
+}
+
 fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
     st.tick += 1;
     st.sim_time = st.tick * DT;
@@ -603,9 +627,10 @@ fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
         }
     }
 
-    // 5. White & Gray AI Geese
+    // 5. White & Gray AI Geese (Sinkhorn-`mHC` `TRM-16` Squad Tactics + `Titans`-Lite Live Adaptation!)
     let bot_spd: f32 = 4.6 + st.difficulty * 1.15;
     let bot_cd_base: f32 = if st.difficulty == 0 { 1.65 } else if st.difficulty == 2 { 0.85 } else { 1.20 };
+    let p_hspd = sqrt(st.pvx * st.pvx + st.pvz * st.pvz);
     for bi in 0..st.bot_count {
         if !st.bots[bi].alive {
             st.bots[bi].respawn_t -= DT;
@@ -618,18 +643,7 @@ fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
         st.bots[bi].fire_cd   = max(0.0, st.bots[bi].fire_cd - DT);
         st.bots[bi].step_cd   = max(0.0, st.bots[bi].step_cd - DT);
         st.bots[bi].ai_timer -= DT;
-        if st.bots[bi].ai_timer <= 0.0 {
-            st.bots[bi].ai_timer = 1.1 + rand01(st) * 1.4;
-            st.bots[bi].strafe_dir = -st.bots[bi].strafe_dir;
-            if rand01(st) < 0.35 && st.bots[bi].vy == 0.0 {
-                st.bots[bi].vy = 7.4;
-                st.bots[bi].wing_flap = 1.0;
-            }
-            if rand01(st) < 0.22 {
-                st.bots[bi].honk_t = 1.0;
-                emit_honk(st, st.bots[bi].x, st.bots[bi].y + 0.95, st.bots[bi].z);
-            }
-        }
+        st.bots[bi].react_cd  = max(0.0, st.bots[bi].react_cd - DT);
 
         let to_px = st.px - st.bots[bi].x;
         let to_pz = st.pz - st.bots[bi].z;
@@ -638,11 +652,53 @@ fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
         let dir_z = to_pz / dist;
         st.bots[bi].yaw = atan2(dir_x, -dir_z);
 
-        let chase: f32 = if dist > 15.0 { 0.85 } else if dist < 6.5 { -0.65 } else { 0.12 };
+        // Detect nearby incoming player fork for certified reactive HONK_DEFLECT!
+        var fork_near: f64 = 0.0;
+        for fi in 0..MAX_FORKS {
+            if st.forks[fi].active && st.forks[fi].owner < 0 {
+                let fdx = st.forks[fi].x - st.bots[bi].x;
+                let fdz = st.forks[fi].z - st.bots[bi].z;
+                if fdx * fdx + fdz * fdz < 36.0 { fork_near = 1.0; break; }
+            }
+        }
+
+        let want_react = fork_near > 0.5 && st.bots[bi].react_cd <= 0.0 && st.bots[bi].tactic != goose_brain::ACT_HONK_DEFLECT;
+        if st.bots[bi].ai_timer <= 0.0 || want_react {
+            st.bots[bi].ai_timer = 0.75 + rand01(st) * 0.95;
+            if want_react { st.bots[bi].react_cd = 0.45; }
+            let feat = build_bot_features(st, bi, p_hspd, fork_near);
+            let act, _, _ = goose_brain::decide_tactic(st.brain, feat);
+            st.bots[bi].tactic = act as! i32;
+            if act == goose_brain::ACT_FLANK_PRESSURE {
+                st.bots[bi].strafe_dir = if (bi % 2) == 0 { 1.0 } else { -1.0 };
+            } else if act == goose_brain::ACT_LEAP_HIGHGROUND && st.bots[bi].vy == 0.0 {
+                st.bots[bi].vy = 7.8;
+                st.bots[bi].wing_flap = 1.0;
+            } else if act == goose_brain::ACT_HONK_DEFLECT && st.bots[bi].honk_t <= 0.05 {
+                st.bots[bi].honk_t = 1.0;
+                emit_honk(st, st.bots[bi].x, st.bots[bi].y + 0.95, st.bots[bi].z);
+            } else if act == goose_brain::ACT_KITE_SNIPE {
+                st.bots[bi].strafe_dir = -st.bots[bi].strafe_dir;
+            }
+        }
+
+        let tac = st.bots[bi].tactic;
+        var chase: f32 = if dist > 15.0 { 0.85 } else if dist < 6.5 { -0.65 } else { 0.12 };
+        var strafe_w: f32 = 0.78;
+        if tac == goose_brain::ACT_FLANK_PRESSURE {
+            chase = if dist > 9.5 { 0.92 } else { 0.22 };
+            strafe_w = 0.95;
+        } else if tac == goose_brain::ACT_KITE_SNIPE {
+            chase = if dist < 16.0 { -0.78 } else { -0.10 };
+            strafe_w = 0.88;
+        } else if tac == goose_brain::ACT_HONK_DEFLECT {
+            chase = 0.55;
+            strafe_w = 0.50;
+        }
         let sx = -dir_z * st.bots[bi].strafe_dir;
         let sz =  dir_x * st.bots[bi].strafe_dir;
-        let tvx = (dir_x * chase + sx * 0.78) * bot_spd;
-        let tvz = (dir_z * chase + sz * 0.78) * bot_spd;
+        let tvx = (dir_x * chase + sx * strafe_w) * bot_spd;
+        let tvz = (dir_z * chase + sz * strafe_w) * bot_spd;
         st.bots[bi].vx += (tvx - st.bots[bi].vx) * min(1.0, 9.0 * DT);
         st.bots[bi].vz += (tvz - st.bots[bi].vz) * min(1.0, 9.0 * DT);
         st.bots[bi].vy -= 21.0 * DT;
@@ -716,7 +772,12 @@ fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
                 st.bots[bi].vy += 3.6;
                 st.bots[bi].vz += st.forks[fi].vz * 0.22;
                 emit_feathers(st, nx, ny, nz, st.bots[bi].plumage);
-                if st.forks[fi].owner < 0 { st.hit_confirm = 1.0; }
+                if st.forks[fi].owner < 0 {
+                    st.hit_confirm = 1.0;
+                    let fb_feat = build_bot_features(st, bi, p_hspd, 1.0);
+                    let reward = if st.bots[bi].hp < 45.0 { goose_brain::ACT_KITE_SNIPE } else { goose_brain::ACT_HONK_DEFLECT };
+                    goose_brain::observe_combat_outcome(st.brain, fb_feat, reward);
+                }
                 if st.bots[bi].hp <= 0.0 {
                     st.bots[bi].alive = false;
                     st.bots[bi].respawn_t = 3.2;
@@ -750,6 +811,12 @@ fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
                 st.php -= dmg;
                 st.dmg_flash = 1.0;
                 emit_feathers(st, nx, ny, nz, 0);
+                // Live Titans-lite feedback: bot's current tactic landed a fork hit -> reinforce!
+                let src_bi = st.forks[fi].owner;
+                if src_bi >= 0 && src_bi < st.bot_count {
+                    let fb_feat = build_bot_features(st, src_bi, p_hspd, 0.0);
+                    goose_brain::observe_combat_outcome(st.brain, fb_feat, st.bots[src_bi].tactic);
+                }
                 if st.php <= 0.0 {
                     st.deaths += 1;
                     st.php = 100.0;
@@ -824,6 +891,9 @@ fn sim_digest(st: const ForkySim&) -> u64 {
         push_f32_le(b, st.bots[i].z);
         push_f32_le(b, st.bots[i].hp);
     }
+    push_f32_le(b, st.brain.decisions);
+    push_f32_le(b, st.brain.fast_w.updates);
+    for i in 0..32 { push_f32_le(b, st.brain.fast_w.dw[i] as! f32); }
     let h = blake3::hash(b[..]);
     var out: u64 = 0;
     for i in 0..8 { out |= (h[i] as u64) << ((i * 8) as! u64); }

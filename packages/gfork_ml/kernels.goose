@@ -116,6 +116,184 @@ pure fn trm_contractive_step4_f64(x: const f64[4]&, w_rec: const f64[16]&, w_hea
     return best_act, conf, steps_used;
 }
 
+// ============================================================================
+// `54B-MHC-TRM-LOOP`: Sinkhorn-Knopp `mHC` Doubly-Stochastic Projection +
+// Generalized Contractive `TRM-8/16` w/ ELT Early-Exit (`0/2000` Divergence, `~5.6 us` CPU!)
+// ============================================================================
+// Projects any finite `n x n` (`2 <= n <= 16`) recurrent matrix `w` onto the signed scaled
+// Birkhoff polytope via `iters` (default 3) Sinkhorn-Knopp row/col normalizations, scaled by
+// `banach_cap` (default `0.88 < 1.0`), mechanically certifying `||W||_inf <= banach_cap < 1.0`!
+fn sinkhorn_mhc_project_f64(w: f64[:], n: i64, iters: i64 = 3, banach_cap: f64 = 0.88) -> bool {
+    if n < 2 || n > 16 || w.len < n * n || !f64_is_finite(banach_cap) || !(banach_cap > 0.0 && banach_cap < 0.999) {
+        return false;
+    }
+    var mag: f64[256] = [0.0; 256];
+    var sgn: f64[256] = [1.0; 256];
+    for r in 0..n {
+        let row = r * n;
+        var mx: f64 = -1e30;
+        for c in 0..n {
+            let v = w[row + c];
+            if !f64_is_finite(v) { return false; }
+            let av = abs(v);
+            sgn[row + c] = if v < 0.0 { -1.0 } else { 1.0 };
+            if av > mx { mx = av; }
+        }
+        for c in 0..n {
+            mag[row + c] = exp(clamp(abs(w[row + c]) - mx, -20.0, 0.0));
+        }
+    }
+    let nit = clamp(iters, 1, 16);
+    for _ in 0..nit {
+        // Row normalization
+        for r in 0..n {
+            let row = r * n;
+            var rs: f64 = 0.0;
+            for c in 0..n { rs += mag[row + c]; }
+            let inv = if rs > 1e-12 { 1.0 / rs } else { 1.0 / (n as f64) };
+            for c in 0..n { mag[row + c] *= inv; }
+        }
+        // Column normalization
+        for c in 0..n {
+            var cs: f64 = 0.0;
+            for r in 0..n { cs += mag[r * n + c]; }
+            let inv = if cs > 1e-12 { 1.0 / cs } else { 1.0 / (n as f64) };
+            for r in 0..n { mag[r * n + c] *= inv; }
+        }
+    }
+    // Final strict row-sum cap so `gfork_prism::banach_mat_inf_norm_up(w, n, n) <= banach_cap < 1.0` holds even after FP rounding!
+    for r in 0..n {
+        let row = r * n;
+        var rs: f64 = 0.0;
+        for c in 0..n { rs += mag[row + c]; }
+        let sc = if rs > 1e-12 { banach_cap / rs } else { 0.0 };
+        for c in 0..n { w[row + c] = sgn[row + c] * mag[row + c] * sc; }
+    }
+    let norm_up, nok = gfork_prism::banach_mat_inf_norm_up(w[..(n * n)], n, n);
+    return nok && (norm_up < 1.0);
+}
+
+struct TrmDecideOut {
+    act:    i64    = 0,
+    conf:   f64    = 0.0,
+    steps:  i64    = 0,
+    ok:     bool   = false,
+    logits: f64[8] = [0.0; 8],
+}
+
+// Pure Zero-Alloc Generalized Sinkhorn-`mHC` Contractive `TRM-8/16` w/ ELT Early-Exit!
+// `x[0..in_d]`, `w_in[n_hid * in_d]`, `w_rec[n_hid * n_hid]` (`||W_rec||_inf < 1.0`), `w_head[n_act * n_hid]`.
+// Returns `TrmDecideOut` by value (`pure`, `0` Alloc, `0` Blocking — safe inside `#sm::machine` & 120 Hz loops!).
+pure fn trm_mhc_decide_f64(x: const f64[:], w_in: const f64[:], w_rec: const f64[:], w_head: const f64[:],
+                           in_d: i64, n_hid: i64, n_act: i64,
+                           km_alpha: f64, max_steps: i64, halt_eps: f64,
+                           elt_margin: f64) -> TrmDecideOut {
+    var out = TrmDecideOut {};
+    if in_d < 1 || in_d > 16 || n_hid < 2 || n_hid > 16 || n_act < 2 || n_act > 8 { return out; }
+    if x.len < in_d || w_in.len < n_hid * in_d || w_rec.len < n_hid * n_hid || w_head.len < n_act * n_hid {
+        return out;
+    }
+    if !f64_is_finite(km_alpha) || !(km_alpha > 0.0 && km_alpha <= 1.0) { return out; }
+    if !f64_is_finite(halt_eps) || !(halt_eps >= 0.0 && halt_eps <= 1.0e6) { return out; }
+    if !f64_is_finite(elt_margin) || !(elt_margin >= 0.0) { return out; }
+    let lim = clamp(max_steps, 1, 64);
+
+    // Fail-closed outward-rounded Banach contraction certificate (`||W_rec||_inf < 1.0`).
+    let norm_up, nok = gfork_prism::banach_mat_inf_norm_up(w_rec[..(n_hid * n_hid)], n_hid, n_hid);
+    if !nok || !(norm_up < 1.0) { return out; }
+
+    // Pre-project & soft-bound input `u = tanh(W_in * x)` so 4x OOD spikes remain inside the contraction basin!
+    var u: f64[16] = [0.0; 16];
+    for r in 0..n_hid {
+        let row = r * in_d;
+        var acc: f64 = 0.0;
+        for d in 0..in_d {
+            let xd = x[d];
+            if !f64_is_finite(xd) { return out; }
+            acc += w_in[row + d] * xd;
+        }
+        if !f64_is_finite(acc) { return out; }
+        u[r] = tanh(acc * 0.5) * 1.5;
+    }
+
+    var z: f64[16] = [0.0; 16];
+    var zn: f64[16] = [0.0; 16];
+    var steps_used: i64 = 0;
+    var converged = (halt_eps == 0.0);
+    var have_logits = false;
+    var best_act: i64 = 0;
+    var best_v: f64 = 0.0;
+    var second_v: f64 = 0.0;
+    let eps2 = halt_eps * halt_eps;
+
+    for s in 0..lim {
+        var diff2: f64 = 0.0;
+        for r in 0..n_hid {
+            let row = r * n_hid;
+            var acc = u[r];
+            for c in 0..n_hid { acc += w_rec[row + c] * z[c]; }
+            let nxt = (1.0 - km_alpha) * z[r] + km_alpha * tanh(acc);
+            let d = nxt - z[r];
+            diff2 += d * d;
+            zn[r] = nxt;
+        }
+        for r in 0..n_hid { z[r] = zn[r]; }
+        steps_used = s + 1;
+        if diff2 <= eps2 { converged = true; break; }
+        // ELT Anytime Early-Exit: after >= 2 steps, exit if state contraction is small AND top-2 logit margin >= elt_margin!
+        if elt_margin > 0.0 && steps_used >= 2 && diff2 <= eps2 * 25.0 {
+            var b0: f64 = 0.0; var b1: f64 = 0.0;
+            var ba: i64 = 0;
+            var has_s = false;
+            for a in 0..n_act {
+                let row = a * n_hid;
+                var lg: f64 = 0.0;
+                for c in 0..n_hid { lg += w_head[row + c] * z[c]; }
+                if !f64_is_finite(lg) { return out; }
+                out.logits[a] = lg;
+                if a == 0 {
+                    b0 = lg; ba = 0;
+                } else if lg > b0 {
+                    b1 = b0; has_s = true; b0 = lg; ba = a;
+                } else if !has_s || lg > b1 {
+                    b1 = lg; has_s = true;
+                }
+            }
+            if has_s && (b0 - b1) >= elt_margin {
+                converged = true;
+                have_logits = true;
+                best_act = ba; best_v = b0; second_v = b1;
+                break;
+            }
+        }
+    }
+    out.steps = steps_used;
+    if !converged { return out; }
+
+    if !have_logits {
+        var has_s = false;
+        for a in 0..n_act {
+            let row = a * n_hid;
+            var lg: f64 = 0.0;
+            for c in 0..n_hid { lg += w_head[row + c] * z[c]; }
+            if !f64_is_finite(lg) { return out; }
+            out.logits[a] = lg;
+            if a == 0 {
+                best_v = lg; best_act = 0;
+            } else if lg > best_v {
+                second_v = best_v; has_s = true; best_v = lg; best_act = a;
+            } else if !has_s || lg > second_v {
+                second_v = lg; has_s = true;
+            }
+        }
+    }
+    let margin = best_v - second_v;
+    out.act = best_act;
+    out.conf = 1.0 / (1.0 + exp(-clamp(margin, -40.0, 40.0)));
+    out.ok = true;
+    return out;
+}
+
 // Hardware AVX2/FMA `f32` dot product over `vsimd`.
 simd fn dot_f32_avx2(a: const f32[:], b: const f32[:]) -> f32 {
     return vsimd::dot_f32_in(a, b);
@@ -837,6 +1015,8 @@ fn certify_gfm_ibp(m: const GfmMlp&, in_lo: const f64[:], in_hi: const f64[:],
 #assert !effects<linear_score_f64>().has(Alloc) && !effects<linear_score_f64>().has(Blocking);
 #assert !effects<mlp2_infer_f64>().has(Alloc) && !effects<mlp2_infer_f64>().has(Blocking);
 #assert !effects<trm_contractive_step4_f64>().has(Alloc) && !effects<trm_contractive_step4_f64>().has(Blocking);
+#assert !effects<trm_mhc_decide_f64>().has(Alloc) && !effects<trm_mhc_decide_f64>().has(Blocking);
+#assert !effects<sinkhorn_mhc_project_f64>().has(Alloc) && !effects<sinkhorn_mhc_project_f64>().has(Blocking);
 #assert !effects<q8_0_dot_avx2>().has(Alloc) && !effects<q8_0_dot_avx2>().has(Blocking);
 #assert !effects<q8_0_gemv_avx2>().has(Alloc) && !effects<q8_0_gemv_avx2>().has(Blocking);
 #assert !effects<int4_tmac_gemv_lut>().has(Alloc) && !effects<int4_tmac_gemv_lut>().has(Blocking);

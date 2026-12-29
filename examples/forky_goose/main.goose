@@ -9,17 +9,37 @@ import gfork_gfx from "../../packages/gfork_gfx";
 import gfork_win from "../../packages/gfork_win";
 import sim;
 import render_gpu;
+import shinkai_weights;
 import ui_menu;
 
 fn draw_hud_labels(fb: u32[:], w: i64, h: i64, st: const sim::ForkySim&, fps: i64) {
     let sc: i64 = if w >= 1200 { 2 } else { 1 };
     let clues_n = ((st.clues_found & 1) + ((st.clues_found >> 1) & 1) + ((st.clues_found >> 2) & 1)) as! i64;
+    let nn_tag = if st.nn_mode == 0 { "NN:OFF[C]" } else if st.nn_mode == 2 { "NN:H16R2[C]" } else { "NN:H16R1[C]" };
     let bar = str("FORKY-GOOSE  |  FRAGS ", st.frags, "/", sim::MATCH_TARGET,
                   "  |  FORKS ", st.ammo, "/8  |  CLUES ", clues_n, "/3  |  ",
-                  if st.third_person { "3RD-GOOSE [V]" } else { "1ST-FORK [V]" },
-                  "  |  ", fps, " FPS");
+                  if st.third_person { "3RD[V]" } else { "1ST[V]" },
+                  "  |  ", nn_tag, "  |  ", fps, " FPS");
     gfork_ui::fill_rect_alpha(fb, w, h, gfork_ui::UiRect { x: 0, y: 0, w: w, h: 12 * sc + 8 }, 12, 34, 72, 148);
     gfork_ui::draw_text_bgra(fb, w, h, 10, 4, sc, bar[..], 0xFFFFF8E4);
+}
+
+// Tier-2 Offline Teacher Export: writes `(pair_k_raw.ppm, pair_k_gbuf.bin)` for offline Looped-DiT distillation!
+fn dump_teacher_pair(dir: const u8[:], k: i64, raw_col: const u32[:], gbuf: const u32[:], w: i64, h: i64) {
+    let p_ppm = str(dir, "/pair_", k, "_raw.ppm");
+    let _ = gfork_ui::write_ppm_bgra(p_ppm[..], raw_col, w, h);
+    var gbytes: u8[>..] = [];
+    gbytes.resize(w * h * 4, 0);
+    for i in 0..(w * h) {
+        let v = gbuf[i];
+        let o = i * 4;
+        gbytes[o]     = (v & 255) as! u8;
+        gbytes[o + 1] = ((v >> 8) & 255) as! u8;
+        gbytes[o + 2] = ((v >> 16) & 255) as! u8;
+        gbytes[o + 3] = ((v >> 24) & 255) as! u8;
+    }
+    let p_gb = str(dir, "/pair_", k, "_gbuf.bin");
+    let _ = write_file(p_gb[..], gbytes[..]);
 }
 
 fn main() {
@@ -33,6 +53,9 @@ fn main() {
     var rec_dir: u8[>..] = [];
     var rec_stride: i64 = 1;
     var start_menu_png: u8[>..] = [];
+    var dump_pairs_dir: u8[>..] = [];
+    var nn_mode_cli: i32 = 1;
+    var nn_scale_div: i64 = 2; // Half-res (`480x270`) w/ 4-tap edge-aware upsample by default!
 
     let av = args();
     var ai: i64 = 1;
@@ -52,7 +75,7 @@ fn main() {
             ai += 1;
         } else if av[ai] == "--stride" && ai + 1 < av.len {
             let v, ok = parse_int(av[ai + 1]);
-            if ok && v >= 1 && v <= 16 { rec_stride = v; }
+            if ok && v >= 1 && v <= 120 { rec_stride = v; }
             ai += 1;
         } else if av[ai] == "--record-dir" && ai + 1 < av.len {
             rec_dir.clear(); rec_dir.append(av[ai + 1]);
@@ -60,6 +83,15 @@ fn main() {
         } else if av[ai] == "--record-menu" && ai + 1 < av.len {
             start_menu_png.clear(); start_menu_png.append(av[ai + 1]);
             ai += 1;
+        } else if av[ai] == "--dump-pairs" && ai + 1 < av.len {
+            dump_pairs_dir.clear(); dump_pairs_dir.append(av[ai + 1]);
+            ai += 1;
+        } else if av[ai] == "--nn" && ai + 1 < av.len {
+            let v, ok = parse_int(av[ai + 1]);
+            if ok && v >= 0 && v <= 2 { nn_mode_cli = v as! i32; }
+            ai += 1;
+        } else if av[ai] == "--nn-fullres" {
+            nn_scale_div = 1;
         }
         ai += 1;
     }
@@ -76,19 +108,26 @@ fn main() {
 
     let b_sky   = gpu_bundle(render_gpu::k_bake_shinkai_sky);
     let b_scene = gpu_bundle(render_gpu::k_render_forky_scene);
+    let b_nn1   = gpu_bundle(gfork_gfx::k_tinymlp_oklab);
+    let b_nn2   = gpu_bundle(gfork_gfx::k_tinymlp_oklab_r2);
     let b_post  = gpu_bundle(render_gpu::k_post_anime);
-    let k_sky,   ok0 = gpu::load_bundle(ctx, b_sky,   "k_bake_shinkai_sky");   defer gpu::unload(k_sky);
-    let k_scene, ok1 = gpu::load_bundle(ctx, b_scene, "k_render_forky_scene"); defer gpu::unload(k_scene);
-    let k_post,  ok2 = gpu::load_bundle(ctx, b_post,  "k_post_anime");         defer gpu::unload(k_post);
-    if !ok0 || !ok1 || !ok2 { print("FATAL: kernel load failed"); return; }
+    let k_sky,   ok0  = gpu::load_bundle(ctx, b_sky,   "k_bake_shinkai_sky");   defer gpu::unload(k_sky);
+    let k_scene, ok1  = gpu::load_bundle(ctx, b_scene, "k_render_forky_scene"); defer gpu::unload(k_scene);
+    let k_nn1,   okn1 = gpu::load_bundle(ctx, b_nn1,   "k_tinymlp_oklab");      defer gpu::unload(k_nn1);
+    let k_nn2,   okn2 = gpu::load_bundle(ctx, b_nn2,   "k_tinymlp_oklab_r2");   defer gpu::unload(k_nn2);
+    let k_post,  ok2  = gpu::load_bundle(ctx, b_post,  "k_post_anime");         defer gpu::unload(k_post);
+    if !ok0 || !ok1 || !okn1 || !okn2 || !ok2 { print("FATAL: kernel load failed"); return; }
     print("ACTIVE_GPU: backend=", gpu::backend(ctx), " tier=", gpu::memory_tier(ctx), " res=", w, "x", h);
 
     let d_sky,   a0 = gpu::alloc<u32>(ctx, render_gpu::SKY_W * render_gpu::SKY_H); defer gpu::free<u32>(d_sky);
     let d_scene, a1 = gpu::alloc<f32>(ctx, render_gpu::SCENE_F_LEN);              defer gpu::free<f32>(d_scene);
     let d_col,   a2 = gpu::alloc<u32>(ctx, w * h);                                defer gpu::free<u32>(d_col);
     let d_gbuf,  a3 = gpu::alloc<u32>(ctx, w * h);                                defer gpu::free<u32>(d_gbuf);
+    let d_wts,   aw = gpu::alloc<f32>(ctx, gfork_gfx::TINYMLP_BUF_LEN);           defer gpu::free<f32>(d_wts);
+    let d_delta, ad = gpu::alloc<u32>(ctx, w * h);                                defer gpu::free<u32>(d_delta);
     let d_fb,    a4 = gpu::alloc<u32>(ctx, w * h);                                defer gpu::free<u32>(d_fb);
-    if !a0 || !a1 || !a2 || !a3 || !a4 { print("FATAL: GPU alloc failed"); return; }
+    if !a0 || !a1 || !a2 || !a3 || !aw || !ad || !a4 { print("FATAL: GPU alloc failed"); return; }
+    gpu::upload_slice<f32>(ctx, d_wts, shinkai_weights::SHINKAI_TINYMLP_WTS[..]);
 
     // Pass 0: Bake 28-step Makoto Shinkai Celestial Summer Sky Dome ONCE at startup!
     let sky_ms = render_gpu::bake_sky_once(ctx, k_sky, d_sky);
@@ -97,30 +136,48 @@ fn main() {
     var st = sim::ForkySim {};
     var menu = ui_menu::MenuState {};
     sim::sim_init(st, 7077, scene_id, menu.difficulty as! i32, menu.bot_count as! i32);
+    st.nn_mode = nn_mode_cli;
     menu.third_person = st.third_person;
     menu.outlines_on  = st.outlines_on;
+    menu.nn_mode      = st.nn_mode;
 
     var scene_f: f32[>..] = []; scene_f.resize(render_gpu::SCENE_F_LEN, 0.0);
     var host_fb: u32[>..] = []; host_fb.resize(w * h, 0);
+    var host_col: u32[>..] = [];
+    var host_gbuf: u32[>..] = [];
 
     if headless {
         if rec_dir.len > 0 { let _ = make_dir(rec_dir[..]); }
+        if dump_pairs_dir.len > 0 {
+            let _ = make_dir(dump_pairs_dir[..]);
+            host_col.resize(w * h, 0);
+            host_gbuf.resize(w * h, 0);
+        }
         let menu_f = min(12, n_frames - 1);
         var tot_gpu_ms: f64 = 0.0;
+        var tot_nn_ms: f64 = 0.0;
         var tot_e2e_ms: f64 = 0.0;
         var saved: i64 = 0;
+        var dumped: i64 = 0;
         for f in 0..n_frames {
             let t0 = clock_ns();
             for sub in 0..2 {
                 let inp = sim::demo_input(st);
                 sim::sim_step(st, inp);
             }
-            let kms = render_gpu::dispatch_forky_frame(
-                ctx, k_scene, k_post, d_sky, d_scene, d_col, d_gbuf, d_fb,
-                st, w, h, scene_f[..], host_fb[..]);
+            let kms, nn_ms = render_gpu::dispatch_forky_frame(
+                ctx, k_scene, k_nn1, k_nn2, k_post, d_sky, d_scene, d_col, d_gbuf, d_wts, d_delta, d_fb,
+                st, w, h, nn_scale_div, scene_f[..], host_fb[..]);
             let e2e = (clock_ns() - t0) / 1000000.0;
             tot_gpu_ms += kms;
+            tot_nn_ms  += nn_ms;
             tot_e2e_ms += e2e;
+            if dump_pairs_dir.len > 0 && (f % rec_stride) == 0 {
+                gpu::readback_u32s(ctx, d_col, host_col[..]);
+                gpu::readback_u32s(ctx, d_gbuf, host_gbuf[..]);
+                dump_teacher_pair(dump_pairs_dir[..], dumped, host_col[..], host_gbuf[..], w, h);
+                dumped += 1;
+            }
             let fps_est = if e2e > 0.1 { (1000.0 / e2e) as! i64 } else { 60 };
             draw_hud_labels(host_fb[..], w, h, st, fps_est);
 
@@ -141,9 +198,12 @@ fn main() {
             }
         }
         let avg_k = tot_gpu_ms / n_frames;
+        let avg_n = tot_nn_ms / n_frames;
         let avg_e = tot_e2e_ms / n_frames;
         print("FORKY_BENCH sc=", scene_id, " ", w, "x", h, " frames=", n_frames,
-              " gpu_ms=", avg_k, " e2e_ms=", avg_e,
+              " nn=", st.nn_mode, " sdiv=", nn_scale_div,
+              " gpu_ms=", avg_k, " nn_ms=", avg_n, " e2e_ms=", avg_e,
+              " trm_dec=", st.brain.decisions, " titans_upd=", st.brain.fast_w.updates,
               " forks_fired=", st.forks_fired, " forks_stuck=", st.forks_stuck,
               " honks=", st.honks_cast, " frags=", st.frags,
               " clues=", st.clues_found, " max_y=", st.max_y);
@@ -184,6 +244,10 @@ fn main() {
                     st.outlines_on = !st.outlines_on;
                     menu.outlines_on = st.outlines_on;
                 }
+                if (wi.hotkeys & gfork_win::HK_NEXT_AD) != 0 {
+                    st.nn_mode = (st.nn_mode + 1) % 3;
+                    menu.nn_mode = st.nn_mode;
+                }
                 var inp = sim::PlayerInput {
                     fwd:     (if (wi.keys & gfork_win::KEY_W) != 0 { 1.0 } else { 0.0 })
                            - (if (wi.keys & gfork_win::KEY_S) != 0 { 1.0 } else { 0.0 }),
@@ -217,6 +281,7 @@ fn main() {
                 sim::sim_init(st, 7077, 0, menu.difficulty as! i32, menu.bot_count as! i32);
                 st.third_person = menu.third_person;
                 st.outlines_on  = menu.outlines_on;
+                st.nn_mode      = clamp(menu.nn_mode as! i32, 0, 2);
                 acc_sec = 0.0;
                 menu.screen = ui_menu::SCREEN_PLAY;
                 gfork_win::set_capture(win, 1); is_captured = true;
@@ -228,15 +293,16 @@ fn main() {
                 for bi in st.bot_count..sim::MAX_BOTS { st.bots[bi].alive = false; }
                 st.third_person = menu.third_person;
                 st.outlines_on  = menu.outlines_on;
+                st.nn_mode      = clamp(menu.nn_mode as! i32, 0, 2);
                 acc_sec = 0.0;
                 menu.screen = ui_menu::SCREEN_PLAY;
                 gfork_win::set_capture(win, 1); is_captured = true;
             }
         }
 
-        let _ = render_gpu::dispatch_forky_frame(
-            ctx, k_scene, k_post, d_sky, d_scene, d_col, d_gbuf, d_fb,
-            st, w, h, scene_f[..], host_fb[..]);
+        let _, _ = render_gpu::dispatch_forky_frame(
+            ctx, k_scene, k_nn1, k_nn2, k_post, d_sky, d_scene, d_col, d_gbuf, d_wts, d_delta, d_fb,
+            st, w, h, nn_scale_div, scene_f[..], host_fb[..]);
         draw_hud_labels(host_fb[..], w, h, st, smooth_fps as! i64);
         if menu.screen != ui_menu::SCREEN_PLAY {
             ui_menu::render_overlay(host_fb[..], w, h, menu, st.frags, st.deaths, sim::MATCH_TARGET, st.clues_found);

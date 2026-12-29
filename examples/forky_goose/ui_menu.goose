@@ -9,7 +9,7 @@ const SCREEN_START: i64 = 0;
 const SCREEN_PLAY:  i64 = 1;
 const SCREEN_PAUSE: i64 = 2;
 const SCREEN_END:   i64 = 3;
-const MENU_ROWS:    i64 = 7;
+const MENU_ROWS:    i64 = 8;
 
 struct MenuState {
     screen:       i64  = 0,
@@ -18,6 +18,7 @@ struct MenuState {
     bot_count:    i64  = 5,    // 1..6 white & gray geese
     third_person: bool = false,
     outlines_on:  bool = true,
+    nn_mode:      i64  = 1,    // 0=OFF, 1=H16 R=1, 2=H16 R=2
     want_start:   bool = false,
     want_resume:  bool = false,
     want_restart: bool = false,
@@ -30,16 +31,20 @@ pure inline fn card_px(w: i64, h: i64) -> gfork_ui::UiRect =
     gfork_ui::rect_from_milli(ui_baked::FK_CARD_M[..], 0, w, h);
 
 pure inline fn slot_px(idx: i64, w: i64, h: i64) -> gfork_ui::UiRect =
-    gfork_ui::rect_from_milli(ui_baked::FK_SLOTS_M[..], clamp(idx, 0, 8), w, h);
+    gfork_ui::rect_from_milli(ui_baked::FK_SLOTS_M[..], clamp(idx, 0, 9), w, h);
 
 pure fn diff_label(d: i64) -> const u8[:] =
     if d == 0 { "CALM SUMMER" } else if d == 2 { "ANIME STORM" } else { "BREEZY DUEL" };
+
+pure fn nn_label(m: i64) -> const u8[:] =
+    if m == 0 { "OFF (PROCEDURAL)" } else if m == 2 { "TINYMLP H16 R=2" } else { "TINYMLP H16 R=1" };
 
 fn step_delta(m: MenuState&, row: i64, dir: i64) {
     if row == 1 { m.difficulty = (m.difficulty + dir + 3) % 3; }
     else if row == 2 { m.bot_count = clamp(m.bot_count + dir, 1, 6); }
     else if row == 3 { m.third_person = !m.third_person; }
     else if row == 4 { m.outlines_on = !m.outlines_on; }
+    else if row == 5 { m.nn_mode = (m.nn_mode + dir + 3) % 3; }
 }
 
 fn handle_input(m: MenuState&, w: i64, h: i64, mx: i64, my: i64, click_l: bool, nav: i32) {
@@ -78,11 +83,11 @@ fn handle_input(m: MenuState&, w: i64, h: i64, mx: i64, my: i64, click_l: bool, 
     let act = if clicked >= 0 { clicked } else if enter { m.focus_row } else { -1 };
     if act == 0 {
         if m.screen == SCREEN_START { m.want_start = true; } else { m.want_resume = true; }
-    } else if act >= 1 && act <= 4 {
+    } else if act >= 1 && act <= 5 {
         step_delta(m, act, if clicked >= 0 && !click_right { -1 } else { 1 });
-    } else if act == 5 {
-        m.want_restart = true;
     } else if act == 6 {
+        m.want_restart = true;
+    } else if act == 7 {
         m.want_quit = true;
     }
 }
@@ -143,13 +148,16 @@ fn render_overlay(fb: u32[:], w: i64, h: i64, m: const MenuState&,
             let s = str("ANIME INK OUTLINES [T]:   < ", ol, " >");
             gfork_ui::draw_text_bgra(fb, w, h, rr.x + 14, ty, sc, s[..], tc);
         } else if r == 5 {
+            let s = str("SHINKAI NEURAL [C]:   < ", nn_label(m.nn_mode), " >");
+            gfork_ui::draw_text_bgra(fb, w, h, rr.x + 14, ty, sc, s[..], tc);
+        } else if r == 6 {
             gfork_ui::draw_text_bgra(fb, w, h, rr.x + 14, ty, sc, "RESTART COVE MATCH", tc);
         } else {
             gfork_ui::draw_text_bgra(fb, w, h, rr.x + 14, ty, sc, "QUIT TO DESKTOP", 0xFFFFB8A8);
         }
     }
 
-    let ftr = slot_px(8, w, h);
+    let ftr = slot_px(9, w, h);
     gfork_ui::draw_text_bgra(fb, w, h, ftr.x + 8, ftr.y + 8, 1,
-        "WASD  SPACEx2=FLAP  LMB=FORK  E/RMB=HONK  V=CAM  T=INK  ESC=MENU", 0xFFB8E4FF);
+        "WASD  SPACEx2=FLAP  LMB=FORK  E/RMB=HONK  V=CAM  T=INK  C=TINYMLP", 0xFFB8E4FF);
 }

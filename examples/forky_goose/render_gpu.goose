@@ -1,13 +1,11 @@
-// FORKY-GOOSE: 3-Pass Pure-Gfork Procedural Makoto Shinkai / Studio Ghibli Anime GPU Renderer
+// FORKY-GOOSE: 4-Pass Pure-Gfork Procedural + Contractive TinyMLP Shinkai Anime GPU Renderer
 // (`examples/forky_goose/render_gpu.goose`)
-//   Pass 0 (`k_bake_shinkai_sky`):   Startup-baked 1024x384 28-step directional-derivative cumulus sky dome
-//                                    + diagonal cirrus + subtle hidden Gfork cloud silhouette (<6 ms once!).
-//   Pass 1 (`k_render_forky_scene`): Full-res heightfield + crystal coral lagoon (Beer-Lambert + Voronoi caustics
-//                                    + white shore foam + diamond glints) + mirror rain puddles w/ sky reflections
-//                                    & live splash ripples + Ghibli spherical-normal puff trees + wildflower meadow
-//                                    + sculpted 3D white/gray geese + big gleaming 4-tine silver forks -> 8 B/px G-buf.
-//   Pass 2 (`k_post_anime`):         Selective cobalt-indigo Sobel ink outlines + depth-occluded Shinkai sun starburst
-//                                    & rainbow chromatic lens flare + anime bloom/grading + 2D SDF AA HUD & reticle!
+//   Pass 0 (`k_bake_shinkai_sky`):       Startup-baked 1024x384 sculpted cauliflower cumulus sky dome (<3 ms once!).
+//   Pass 1 (`k_render_forky_scene`):     Full-res heightfield + turquoise coral lagoon + mirror rain puddles + Ghibli
+//                                        puff trees + articulated 3D geese + gleaming silver forks -> 8 B/px G-buf.
+//   Pass 1.5 (`gfork_gfx::k_tinymlp_oklab`): Shared H=16 (`1,996 B`, Banach < 1.0) contractive Shinkai OKLab residual!
+//   Pass 2 (`k_post_anime`):             Edge-aware bilateral TinyMLP OKLab grading + bloom + silhouette cobalt ink
+//                                        outlines + depth-occluded Shinkai sun starburst & lens flare + 2D SDF HUD!
 namespace render_gpu;
 
 import std, math, gpu, gfork_gfx;
@@ -456,7 +454,7 @@ fn k_render_forky_scene(w: u32, h: u32,
     var cr = gfork_gfx::px_r(sky_p);
     var cg = gfork_gfx::px_g(sky_p);
     var cb = gfork_gfx::px_b(sky_p);
-    var best_t: f32 = 155.0;
+    var best_t: f32 = 160.0;
     var best_nx: f32 = 0.0; var best_ny: f32 = 1.0; var best_nz: f32 = 0.0;
     var best_oid: u32 = OID_NONE;
     var hit_kind: i32 = 0; // 0=sky, 1=terrain, 2=pav/bridge, 3=trunk, 4=canopy, 5=goose, 6=fork, 7=pickup
@@ -1329,19 +1327,21 @@ fn k_render_forky_scene(w: u32, h: u32,
 
 // ============================================================================
 // PASS 2 KERNEL: Selective Cobalt-Indigo Anime Ink Outlines + Shinkai Sun Starburst
-//                & Rainbow Chromatic Lens Flare + Anime Bloom + 2D SDF AA HUD!
+//                & Rainbow Chromatic Lens Flare + Edge-Aware Shared `gfork_gfx::k_tinymlp_oklab`
+//                OKLab Grading + Anime Bloom + 2D SDF AA HUD!
 // ============================================================================
 #gpu::kernel(16, 16, 1, 32768, true)
-fn k_post_anime(w: u32, h: u32,
+fn k_post_anime(w: u32, h: u32, dw: u32, dh: u32,
                 in_col: const u32[:],
                 in_gbuf: const u32[:],
+                in_delta: const u32[:],
                 scene_f: const f32[:],
                 out_fb: distinct u32[:]) {
     let px = gpu::gid_x();
     let py = gpu::gid_y();
     if px >= w || py >= h { return; }
     let idx = py * w + px;
-    if idx >= in_col.len || idx >= in_gbuf.len || idx >= out_fb.len || scene_f.len < 32 { return; }
+    if idx >= in_col.len || idx >= in_gbuf.len || idx >= out_fb.len || scene_f.len < 512 { return; }
 
     let p0 = in_col[idx];
     var r = gfork_gfx::px_r(p0);
@@ -1350,6 +1350,100 @@ fn k_post_anime(w: u32, h: u32,
     let gb = in_gbuf[idx];
     let d_c: f32 = (gb & 65535) * (160.0 / 65534.0);
     let id_c = (gb >> 26) & 63;
+
+    // 0. Edge-Aware Contractive TinyMLP OKLab Residual (applied BEFORE ink outlines & HDR starburst
+    //    so HDR rays never clip in `srgb_to_lin` and cobalt ink lines stay razor crisp!)
+    if scene_f[511] > 0.5 && dw > 0 && dh > 0 && dw <= 8192 && dh <= 8192 {
+        let sdiv: u32 = if dw < w || dh < h { 2 } else { 1 };
+        let hx0: u32 = if (px / sdiv) < dw { px / sdiv } else { dw - 1 };
+        let hy0: u32 = if (py / sdiv) < dh { py / sdiv } else { dh - 1 };
+        let hx1: u32 = if hx0 + 1 < dw { hx0 + 1 } else { hx0 };
+        let hy1: u32 = if hy0 + 1 < dh { hy0 + 1 } else { hy0 };
+        let di00: u32 = hy0 * dw + hx0;
+        let di10: u32 = hy0 * dw + hx1;
+        let di01: u32 = hy1 * dw + hx0;
+        let di11: u32 = hy1 * dw + hx1;
+        if di00 < in_delta.len && di10 < in_delta.len && di01 < in_delta.len && di11 < in_delta.len {
+            let d00 = in_delta[di00];
+            var dL = gfork_gfx::unpack_oklab_dL(d00);
+            var da = gfork_gfx::unpack_oklab_da(d00);
+            var db = gfork_gfx::unpack_oklab_db(d00);
+            if sdiv > 1 {
+                // 4-tap G-buffer edge-aware bilateral upsample verifying ALL 4 taps (incl. d00!) for 0 silhouette halo!
+                let fx0 = if hx0 * 2 < w { hx0 * 2 } else { w - 1 };
+                let fy0 = if hy0 * 2 < h { hy0 * 2 } else { h - 1 };
+                let fx1 = if hx1 * 2 < w { hx1 * 2 } else { w - 1 };
+                let fy1 = if hy1 * 2 < h { hy1 * 2 } else { h - 1 };
+                var sL: f32 = 0.0; var sa: f32 = 0.0; var sb: f32 = 0.0; var wsum: f32 = 0.0;
+                let g00_i = fy0 * w + fx0;
+                if g00_i < in_gbuf.len {
+                    let g00 = in_gbuf[g00_i];
+                    let d00_v: f32 = (g00 & 65535) * (160.0 / 65534.0);
+                    if ((g00 >> 26) & 63) == id_c && gfork_gfx::f_abs(d00_v - d_c) < 2.5 {
+                        sL += dL; sa += da; sb += db; wsum += 1.0;
+                    }
+                }
+                let g10_i = fy0 * w + fx1;
+                if g10_i < in_gbuf.len {
+                    let g10 = in_gbuf[g10_i];
+                    let d10_v: f32 = (g10 & 65535) * (160.0 / 65534.0);
+                    if ((g10 >> 26) & 63) == id_c && gfork_gfx::f_abs(d10_v - d_c) < 2.5 {
+                        let p10 = in_delta[di10];
+                        sL += gfork_gfx::unpack_oklab_dL(p10) * 0.6;
+                        sa += gfork_gfx::unpack_oklab_da(p10) * 0.6;
+                        sb += gfork_gfx::unpack_oklab_db(p10) * 0.6;
+                        wsum += 0.6;
+                    }
+                }
+                let g01_i = fy1 * w + fx0;
+                if g01_i < in_gbuf.len {
+                    let g01 = in_gbuf[g01_i];
+                    let d01_v: f32 = (g01 & 65535) * (160.0 / 65534.0);
+                    if ((g01 >> 26) & 63) == id_c && gfork_gfx::f_abs(d01_v - d_c) < 2.5 {
+                        let p01 = in_delta[di01];
+                        sL += gfork_gfx::unpack_oklab_dL(p01) * 0.6;
+                        sa += gfork_gfx::unpack_oklab_da(p01) * 0.6;
+                        sb += gfork_gfx::unpack_oklab_db(p01) * 0.6;
+                        wsum += 0.6;
+                    }
+                }
+                let g11_i = fy1 * w + fx1;
+                if g11_i < in_gbuf.len {
+                    let g11 = in_gbuf[g11_i];
+                    let d11_v: f32 = (g11 & 65535) * (160.0 / 65534.0);
+                    if ((g11 >> 26) & 63) == id_c && gfork_gfx::f_abs(d11_v - d_c) < 2.5 {
+                        let p11 = in_delta[di11];
+                        sL += gfork_gfx::unpack_oklab_dL(p11) * 0.36;
+                        sa += gfork_gfx::unpack_oklab_da(p11) * 0.36;
+                        sb += gfork_gfx::unpack_oklab_db(p11) * 0.36;
+                        wsum += 0.36;
+                    }
+                }
+                if wsum > 0.01 {
+                    let iw = 1.0 / wsum;
+                    dL = sL * iw; da = sa * iw; db = sb * iw;
+                } else {
+                    // Isolated 1-px silhouette pixel whose 2x2 taps all belong to another surface -> zero residual (0 halo!)
+                    dL = 0.0; da = 0.0; db = 0.0;
+                }
+            }
+            let lr = gfork_gfx::srgb_to_lin(r);
+            let lg = gfork_gfx::srgb_to_lin(g);
+            let lb = gfork_gfx::srgb_to_lin(b);
+            let l_ = gfork_gfx::oklab_lms_l(lr, lg, lb);
+            let m_ = gfork_gfx::oklab_lms_m(lr, lg, lb);
+            let s_ = gfork_gfx::oklab_lms_s(lr, lg, lb);
+            let L_n = gfork_gfx::f_clamp(gfork_gfx::oklab_L(l_, m_, s_) + dL, 0.0, 1.0);
+            let a_n = gfork_gfx::oklab_a(l_, m_, s_) + da;
+            let b_n = gfork_gfx::oklab_b(l_, m_, s_) + db;
+            let l3 = gfork_gfx::oklab_inv_l3(L_n, a_n, b_n);
+            let m3 = gfork_gfx::oklab_inv_m3(L_n, a_n, b_n);
+            let s3 = gfork_gfx::oklab_inv_s3(L_n, a_n, b_n);
+            r = gfork_gfx::lin_to_srgb(gfork_gfx::oklab_to_lin_r(l3, m3, s3));
+            g = gfork_gfx::lin_to_srgb(gfork_gfx::oklab_to_lin_g(l3, m3, s3));
+            b = gfork_gfx::lin_to_srgb(gfork_gfx::oklab_to_lin_b(l3, m3, s3));
+        }
+    }
 
     // 1. Lightweight 5-tap anime sky/highlight bloom
     let xm = if px > 1 { px - 2 } else { 0 };
@@ -1707,6 +1801,7 @@ fn pack_uniforms(st: const sim::ForkySim&, aspect: f32, out: f32[:]) {
             break;
         }
     }
+    out[511] = st.nn_mode;
 }
 
 fn bake_sky_once(ctx: const gpu::DeviceContext&, k_sky: const gpu::Kernel&,
@@ -1722,13 +1817,15 @@ fn bake_sky_once(ctx: const gpu::DeviceContext&, k_sky: const gpu::Kernel&,
 }
 
 fn dispatch_forky_frame(ctx: const gpu::DeviceContext&,
-                        k_scene: const gpu::Kernel&, k_post: const gpu::Kernel&,
+                        k_scene: const gpu::Kernel&, k_nn1: const gpu::Kernel&, k_nn2: const gpu::Kernel&,
+                        k_post: const gpu::Kernel&,
                         d_sky: const gpu::GpuBuf<u32>&, d_scene: const gpu::GpuBuf<f32>&,
                         d_col: const gpu::GpuBuf<u32>&, d_gbuf: const gpu::GpuBuf<u32>&,
+                        d_wts: const gpu::GpuBuf<f32>&, d_delta: const gpu::GpuBuf<u32>&,
                         d_fb: const gpu::GpuBuf<u32>&,
-                        st: const sim::ForkySim&, w: i64, h: i64,
-                        scene_f: f32[:], host_fb: u32[:]) -> f32 {
-    if w <= 0 || h <= 0 || scene_f.len < SCENE_F_LEN || host_fb.len < w * h { return 0.0; }
+                        st: const sim::ForkySim&, w: i64, h: i64, nn_scale_div: i64,
+                        scene_f: f32[:], host_fb: u32[:]) -> f32, f32 {
+    if w <= 0 || h <= 0 || scene_f.len < SCENE_F_LEN || host_fb.len < w * h { return 0.0, 0.0; }
     let wf: f32 = w;
     let hf: f32 = h;
     pack_uniforms(st, wf / hf, scene_f);
@@ -1748,10 +1845,40 @@ fn dispatch_forky_frame(ctx: const gpu::DeviceContext&,
     gpu::dispatch(p1, k_scene, gx, gy, 1, 16, 16, 1, 0, a1[..]);
     let _, ms1 = gpu::end_compute(p1);
 
-    let a2: u64[10] = [
+    // Pass 1.5: Contractive Shinkai `TinyMLP` (`H=16, <=2 KiB`, register-lean `R=1` or `R=2` ELT LOD!)
+    let sdiv: i64 = if nn_scale_div <= 1 { 1 } else { 2 };
+    let dw: i64 = (w + sdiv - 1) / sdiv;
+    let dh: i64 = (h + sdiv - 1) / sdiv;
+    let n_dpx = (dw * dh) as! u32;
+    var ms_nn: f32 = 0.0;
+    if st.nn_mode > 0 {
+        let loops_u: u32 = if st.nn_mode >= 2 { 2 } else { 1 };
+        let ann: u64[17] = [
+            gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+            gpu::arg_u32(dw as! u32), gpu::arg_u32(dh as! u32),
+            gpu::arg_u32(sdiv as! u32), gpu::arg_u32(loops_u),
+            gpu::arg_f32(SUN_X), gpu::arg_f32(SUN_Y), gpu::arg_f32(SUN_Z),
+            gpu::buf_ptr<u32>(d_col),   gpu::arg_u32(n_px),
+            gpu::buf_ptr<u32>(d_gbuf),  gpu::arg_u32(n_px),
+            gpu::buf_ptr<f32>(d_wts),   gpu::arg_u32(gfork_gfx::TINYMLP_BUF_LEN as! u32),
+            gpu::buf_ptr<u32>(d_delta), gpu::arg_u32(n_dpx),
+        ];
+        var pnn = gpu::begin_compute(ctx);
+        if st.nn_mode >= 2 {
+            gpu::dispatch(pnn, k_nn2, ((dw + 15) / 16) as! u32, ((dh + 15) / 16) as! u32, 1, 16, 16, 1, 0, ann[..]);
+        } else {
+            gpu::dispatch(pnn, k_nn1, ((dw + 15) / 16) as! u32, ((dh + 15) / 16) as! u32, 1, 16, 16, 1, 0, ann[..]);
+        }
+        let _, t_nn = gpu::end_compute(pnn);
+        ms_nn = t_nn;
+    }
+
+    let a2: u64[14] = [
         gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+        gpu::arg_u32(dw as! u32), gpu::arg_u32(dh as! u32),
         gpu::buf_ptr<u32>(d_col),   gpu::arg_u32(n_px),
         gpu::buf_ptr<u32>(d_gbuf),  gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_delta), gpu::arg_u32(n_dpx),
         gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(SCENE_F_LEN as! u32),
         gpu::buf_ptr<u32>(d_fb),    gpu::arg_u32(n_px),
     ];
@@ -1760,5 +1887,5 @@ fn dispatch_forky_frame(ctx: const gpu::DeviceContext&,
     let _, ms2 = gpu::end_compute(p2);
 
     gpu::readback_u32s(ctx, d_fb, host_fb);
-    return ms1 + ms2;
+    return ms1 + ms_nn + ms2, ms_nn;
 }
