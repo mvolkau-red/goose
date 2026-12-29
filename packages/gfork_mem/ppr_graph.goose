@@ -3,7 +3,7 @@
 // (`packages/gfork_mem/ppr_graph.goose`, 0 C++, 0 new `stdlib/` files).
 namespace gfork_mem;
 
-import std, binary, sim, gfork_core, gfork_views, gfork_opt, gfork_pack.pac, gfork_pack.free_join;
+import std, binary, sim, vsimd, gfork_core, gfork_views, gfork_opt, gfork_pack.pac, gfork_pack.free_join;
 import sketch;
 import code_index;
 import mem_store;
@@ -24,15 +24,17 @@ struct RawGraphEdge {
 // Flat CSR graph (zero nested `root struct`s) backing BOTH 10-iter Sparse PPR AND `<50 us` `CP-184a` queries!
 root struct MemGraph {
     n_nodes:     i32 = 0,
-    node_trust:  u8[>..],
-    node_cone:   u16[>..], // module/package cone ID (`0=stdlib`, `1..N=packages`, `CP-184a`)
-    node_eff:    u32[>..], // full 13-bit Axiom A3 effect mask (`CP-184a`)
-    raw_edges:   RawGraphEdge[>..],
-    // CSR adjacency (`offs[u]..offs[u+1]`)
-    offs:        i32[>..],
-    nbrs:        u32[>..],
-    weights:     f32[>..],
-    edge_kinds:  u8[>..],
+    node_trust:  u8[>..] = [],
+    node_cone:   u16[>..] = [], // module/package cone ID (`0=stdlib`, `1..N=packages`, `CP-184a`)
+    node_eff:    u32[>..] = [], // full 13-bit Axiom A3 effect mask (`CP-184a`)
+    raw_edges:   RawGraphEdge[>..] = [],
+    // CSR adjacency (`offs[u]..offs[u+1]`) + Reverse CSR (`rev_offs[v]..rev_offs[v+1]`)
+    offs:        i32[>..] = [],
+    nbrs:        u32[>..] = [],
+    weights:     f32[>..] = [],
+    edge_kinds:  u8[>..] = [],
+    rev_offs:    i32[>..] = [],
+    rev_kinds:   u8[>..] = [],
     built:       bool = false,
     firewall_blocked: i64 = 0, // count of UntrustedTool -> Trusted edges zeroed by trust firewall
 }
@@ -44,6 +46,7 @@ fn graph_init(g: MemGraph&, n_nodes: i64) {
     g.node_eff.clear();   g.node_eff.resize(n_nodes, 0);
     g.raw_edges.clear();
     g.offs.clear(); g.nbrs.clear(); g.weights.clear(); g.edge_kinds.clear();
+    g.rev_offs.clear(); g.rev_kinds.clear();
     g.built = false;
     g.firewall_blocked = 0;
 }
@@ -115,6 +118,24 @@ fn graph_build_csr(g: MemGraph&) {
         } else {
             g.weights[pos] = e.weight;
         }
+    }
+    // Build Reverse CSR for O(in_deg) stale-delta fan-out!
+    g.rev_offs.clear();
+    g.rev_offs.resize(n + 1, 0);
+    for e in g.raw_edges {
+        if e.src < n && e.dst < n { g.rev_offs[(e.dst as i64) + 1] += 1; }
+    }
+    for i in 0..n { g.rev_offs[i + 1] += g.rev_offs[i]; }
+    let rm = g.rev_offs[n] as i64;
+    g.rev_kinds.clear(); g.rev_kinds.resize(rm, 0);
+    for i in 0..n { cur[i] = g.rev_offs[i]; }
+    for e in g.raw_edges {
+        let u = e.src as i64;
+        let v = e.dst as i64;
+        if u >= n || v >= n { continue; }
+        let pos = cur[v] as i64;
+        cur[v] += 1;
+        g.rev_kinds[pos] = e.kind;
     }
     g.built = true;
 }
@@ -400,14 +421,24 @@ fn arch_view_apply_edge_delta(v: ArchInvariantView&, g: const MemGraph&,
 }
 
 // `O(Δ)` stale-AST fan-out update (`sign = +1` when node `u` flips stale, `-1` when re-verified clean).
+// `53C-GRAPH-JTMS-V3`: Uses Reverse CSR (`O(in_deg)`) whenever `g.built == true`!
 fn arch_view_apply_stale_delta(v: ArchInvariantView&, g: const MemGraph&,
                                mutated_node: u32, sign: i64, lsn: u64 = 0) -> i64 {
     let target = mutated_node as i64;
     if target < 0 || target >= g.n_nodes { return 0; }
     var impacted: i64 = 0;
-    for e in g.raw_edges {
-        if e.dst == target && (e.kind == EDGE_CALL || e.kind == EDGE_LINK) {
-            impacted += 1;
+    if g.built && target + 1 < g.rev_offs.len {
+        let s0 = g.rev_offs[target] as i64;
+        let s1 = g.rev_offs[target + 1] as i64;
+        for ei in s0..s1 {
+            let k = g.rev_kinds[ei];
+            if k == EDGE_CALL || k == EDGE_LINK { impacted += 1; }
+        }
+    } else {
+        for e in g.raw_edges {
+            if e.dst == target && (e.kind == EDGE_CALL || e.kind == EDGE_LINK) {
+                impacted += 1;
+            }
         }
     }
     if impacted > 0 {
@@ -491,17 +522,31 @@ struct PropGraphSnap {
 }
 
 root struct PropGraph {
-    n_nodes:    i64                      = 0,
+    n_nodes:      i64                       = 0,
     // Cold Immutable Label-Sorted Dual-CSR (Forward & Reverse adjacency)
-    fwd_offs:   i64[>..]                 = [],
-    fwd_dsts:   u32[>..]                 = [],
-    fwd_labels: u16[>..]                 = [],
-    rev_offs:   i64[>..]                 = [],
-    rev_srcs:   u32[>..]                 = [],
-    rev_labels: u16[>..]                 = [],
+    fwd_offs:     i64[>..]                  = [],
+    fwd_dsts:     u32[>..]                  = [],
+    fwd_labels:   u16[>..]                  = [],
+    rev_offs:     i64[>..]                  = [],
+    rev_srcs:     u32[>..]                  = [],
+    rev_labels:   u16[>..]                  = [],
     // Hot Delta buffer (`del == true` tombstones Cold edges; folded on `prop_graph_compact_cold`)
-    hot_edges:  PropEdge[>..]            = [],
-    snap:       AtomicSnap<PropGraphSnap> = AtomicSnap<PropGraphSnap> { .. },
+    hot_edges:    PropEdge[>..]             = [],
+    // `53C-GRAPH-JTMS-V3`: SWI-JITI demand hot-delta index (chronological per-vertex linked chains built at >=16 hot edges!)
+    hot_fwd_head: i32[>..]                  = [],
+    hot_fwd_tail: i32[>..]                  = [],
+    hot_fwd_next: i32[>..]                  = [],
+    hot_rev_head: i32[>..]                  = [],
+    hot_rev_tail: i32[>..]                  = [],
+    hot_rev_next: i32[>..]                  = [],
+    hot_idx_built: bool                     = false,
+    snap:         AtomicSnap<PropGraphSnap> = AtomicSnap<PropGraphSnap> { .. },
+}
+
+fn prop_graph_clear_hot_idx(pg: PropGraph&) {
+    pg.hot_fwd_head.clear(); pg.hot_fwd_tail.clear(); pg.hot_fwd_next.clear();
+    pg.hot_rev_head.clear(); pg.hot_rev_tail.clear(); pg.hot_rev_next.clear();
+    pg.hot_idx_built = false;
 }
 
 fn prop_graph_init(pg: PropGraph&, n_nodes: i64) {
@@ -511,7 +556,28 @@ fn prop_graph_init(pg: PropGraph&, n_nodes: i64) {
     pg.rev_offs.clear(); pg.rev_offs.resize(pg.n_nodes + 1, 0);
     pg.rev_srcs.clear(); pg.rev_labels.clear();
     pg.hot_edges.clear();
+    prop_graph_clear_hot_idx(pg);
     pg.snap = atomic_snap_init(PropGraphSnap { gen: 1, n_nodes: pg.n_nodes, n_edges: 0, read_lsn: 0 });
+}
+
+fn prop_graph_hot_idx_append(pg: PropGraph&, eidx: i64, src: u32, dst: u32) {
+    let ui = src as i64;
+    let vi = dst as i64;
+    let ei32 = eidx as! i32;
+    pg.hot_fwd_next.push(-1);
+    if pg.hot_fwd_tail[ui] < 0 {
+        pg.hot_fwd_head[ui] = ei32;
+    } else {
+        pg.hot_fwd_next[pg.hot_fwd_tail[ui] as i64] = ei32;
+    }
+    pg.hot_fwd_tail[ui] = ei32;
+    pg.hot_rev_next.push(-1);
+    if pg.hot_rev_tail[vi] < 0 {
+        pg.hot_rev_head[vi] = ei32;
+    } else {
+        pg.hot_rev_next[pg.hot_rev_tail[vi] as i64] = ei32;
+    }
+    pg.hot_rev_tail[vi] = ei32;
 }
 
 fn prop_edge_key(src: u32, label: u16, dst: u32, out: u8[>..]&) {
@@ -530,8 +596,30 @@ fn prop_graph_apply_mem(pg: PropGraph&, src: u32, dst: u32, label: u16, is_del: 
         pg.n_nodes = mx;
         pg.fwd_offs.resize(mx + 1, last_f);
         pg.rev_offs.resize(mx + 1, last_r);
+        if pg.hot_idx_built {
+            pg.hot_fwd_head.resize(mx, -1);
+            pg.hot_fwd_tail.resize(mx, -1);
+            pg.hot_rev_head.resize(mx, -1);
+            pg.hot_rev_tail.resize(mx, -1);
+        }
     }
+    let eidx = pg.hot_edges.len;
     pg.hot_edges.push(PropEdge { src: src, dst: dst, label: label, del: is_del });
+    if pg.hot_idx_built {
+        prop_graph_hot_idx_append(pg, eidx, src, dst);
+    } else if pg.hot_edges.len >= 16 {
+        pg.hot_fwd_head.clear(); pg.hot_fwd_head.resize(pg.n_nodes, -1);
+        pg.hot_fwd_tail.clear(); pg.hot_fwd_tail.resize(pg.n_nodes, -1);
+        pg.hot_rev_head.clear(); pg.hot_rev_head.resize(pg.n_nodes, -1);
+        pg.hot_rev_tail.clear(); pg.hot_rev_tail.resize(pg.n_nodes, -1);
+        pg.hot_fwd_next.clear();
+        pg.hot_rev_next.clear();
+        for hi in 0..pg.hot_edges.len {
+            let he = pg.hot_edges[hi];
+            prop_graph_hot_idx_append(pg, hi, he.src, he.dst);
+        }
+        pg.hot_idx_built = true;
+    }
     let cur = atomic_snap_read(pg.snap);
     let _ = atomic_snap_publish(pg.snap, PropGraphSnap {
         gen:      cur.gen + 1,
@@ -563,27 +651,68 @@ fn prop_graph_del_edge<D>(pg: PropGraph&, core: gfork_core::GforkCore&, dev: D&,
     return lsn, true;
 }
 
+// Binary-search exact `[r0, r1)` range for `lbl` inside a label-sorted Cold CSR row `[s0, s1)`.
+pure fn cold_label_range(labels: const u16[:], s0: i64, s1: i64, lbl: u16) -> i64, i64 {
+    if s0 >= s1 || s0 < 0 || s1 > labels.len { return s0, s0; }
+    var lo = s0;
+    var hi = s1;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if labels[mid] < lbl { lo = mid + 1; } else { hi = mid; }
+    }
+    let r0 = lo;
+    hi = s1;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if labels[mid] <= lbl { lo = mid + 1; } else { hi = mid; }
+    }
+    return r0, lo;
+}
+
+pure fn sorted_u32_contains(xs: const u32[:], target: u32) -> bool {
+    var lo: i64 = 0;
+    var hi: i64 = xs.len - 1;
+    while lo <= hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let v = xs[mid];
+        if v == target { return true; }
+        if v < target { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return false;
+}
+
 // Live `Dual-CSR ⊕ Hot Delta` forward neighbor list for `(u, label_filter)` (`label_filter < 0` = all labels).
-// Tracks `(nbr, label)` pairs during overlay so deleting `(u->v, lbl=1)` NEVER hides live `(u->v, lbl=2)`!
+// `53C-GRAPH-JTMS-V3`: Cold-CSR zero-sort fast path (`hot_edges.len == 0`) + SWI-JITI demand hot-index walk!
 fn prop_graph_live_fwd(pg: const PropGraph&, u: u32, label_filter: i64, out_dsts: u32[>..]&) {
     out_dsts.clear();
     let ui = u as i64;
-    if ui < 0 || ui >= pg.n_nodes { return; }
+    if ui < 0 || ui >= pg.n_nodes || label_filter > 65535 { return; }
+    // Cold-CSR zero-sort fast path: Cold CSR is already sorted & deduplicated by `(label, dst)`!
+    if pg.hot_edges.len == 0 && label_filter >= 0 && ui + 1 < pg.fwd_offs.len {
+        let r0, r1 = cold_label_range(pg.fwd_labels[..], pg.fwd_offs[ui], pg.fwd_offs[ui + 1], label_filter as! u16);
+        if r1 > r0 { out_dsts.append(pg.fwd_dsts[r0..r1]); }
+        return;
+    }
     var p_nbr: u32[>..] = [];
     var p_lbl: u16[>..] = [];
     if ui + 1 < pg.fwd_offs.len {
         let s0 = pg.fwd_offs[ui];
         let s1 = pg.fwd_offs[ui + 1];
-        for ei in s0..s1 {
-            if label_filter < 0 || pg.fwd_labels[ei] == label_filter {
+        if label_filter >= 0 {
+            let r0, r1 = cold_label_range(pg.fwd_labels[..], s0, s1, label_filter as! u16);
+            for ei in r0..r1 {
+                p_nbr.push(pg.fwd_dsts[ei]);
+                p_lbl.push(pg.fwd_labels[ei]);
+            }
+        } else {
+            for ei in s0..s1 {
                 p_nbr.push(pg.fwd_dsts[ei]);
                 p_lbl.push(pg.fwd_labels[ei]);
             }
         }
     }
-    for he in pg.hot_edges {
-        if he.src != u { continue; }
-        if label_filter >= 0 && he.label != label_filter { continue; }
+    fn apply_hot_fwd(he: PropEdge, label_filter: i64, p_nbr: u32[>..]&, p_lbl: u16[>..]&) {
+        if label_filter >= 0 && he.label != label_filter { return; }
         if !he.del {
             var dup = false;
             for i in 0..p_nbr.len {
@@ -603,6 +732,18 @@ fn prop_graph_live_fwd(pg: const PropGraph&, u: u32, label_filter: i64, out_dsts
             p_lbl.resize(w, 0);
         }
     }
+    if pg.hot_idx_built && ui < pg.hot_fwd_head.len {
+        var hi: i64 = pg.hot_fwd_head[ui];
+        while hi >= 0 {
+            apply_hot_fwd(pg.hot_edges[hi], label_filter, p_nbr, p_lbl);
+            hi = pg.hot_fwd_next[hi];
+        }
+    } else {
+        for he in pg.hot_edges {
+            if he.src != u { continue; }
+            apply_hot_fwd(he, label_filter, p_nbr, p_lbl);
+        }
+    }
     for x in p_nbr { out_dsts.push(x); }
     if out_dsts.len > 1 {
         sort(out_dsts[..]) { a, b => a < b };
@@ -618,22 +759,32 @@ fn prop_graph_live_fwd(pg: const PropGraph&, u: u32, label_filter: i64, out_dsts
 fn prop_graph_live_rev(pg: const PropGraph&, v: u32, label_filter: i64, out_srcs: u32[>..]&) {
     out_srcs.clear();
     let vi = v as i64;
-    if vi < 0 || vi >= pg.n_nodes { return; }
+    if vi < 0 || vi >= pg.n_nodes || label_filter > 65535 { return; }
+    if pg.hot_edges.len == 0 && label_filter >= 0 && vi + 1 < pg.rev_offs.len {
+        let r0, r1 = cold_label_range(pg.rev_labels[..], pg.rev_offs[vi], pg.rev_offs[vi + 1], label_filter as! u16);
+        if r1 > r0 { out_srcs.append(pg.rev_srcs[r0..r1]); }
+        return;
+    }
     var p_nbr: u32[>..] = [];
     var p_lbl: u16[>..] = [];
     if vi + 1 < pg.rev_offs.len {
         let s0 = pg.rev_offs[vi];
         let s1 = pg.rev_offs[vi + 1];
-        for ei in s0..s1 {
-            if label_filter < 0 || pg.rev_labels[ei] == label_filter {
+        if label_filter >= 0 {
+            let r0, r1 = cold_label_range(pg.rev_labels[..], s0, s1, label_filter as! u16);
+            for ei in r0..r1 {
+                p_nbr.push(pg.rev_srcs[ei]);
+                p_lbl.push(pg.rev_labels[ei]);
+            }
+        } else {
+            for ei in s0..s1 {
                 p_nbr.push(pg.rev_srcs[ei]);
                 p_lbl.push(pg.rev_labels[ei]);
             }
         }
     }
-    for he in pg.hot_edges {
-        if he.dst != v { continue; }
-        if label_filter >= 0 && he.label != label_filter { continue; }
+    fn apply_hot_rev(he: PropEdge, label_filter: i64, p_nbr: u32[>..]&, p_lbl: u16[>..]&) {
+        if label_filter >= 0 && he.label != label_filter { return; }
         if !he.del {
             var dup = false;
             for i in 0..p_nbr.len {
@@ -651,6 +802,18 @@ fn prop_graph_live_rev(pg: const PropGraph&, v: u32, label_filter: i64, out_srcs
             }
             p_nbr.resize(w, 0);
             p_lbl.resize(w, 0);
+        }
+    }
+    if pg.hot_idx_built && vi < pg.hot_rev_head.len {
+        var hi: i64 = pg.hot_rev_head[vi];
+        while hi >= 0 {
+            apply_hot_rev(pg.hot_edges[hi], label_filter, p_nbr, p_lbl);
+            hi = pg.hot_rev_next[hi];
+        }
+    } else {
+        for he in pg.hot_edges {
+            if he.dst != v { continue; }
+            apply_hot_rev(he, label_filter, p_nbr, p_lbl);
         }
     }
     for x in p_nbr { out_srcs.push(x); }
@@ -775,6 +938,7 @@ fn prop_graph_compact_cold(pg: PropGraph&) {
     }
 
     pg.hot_edges.clear();
+    prop_graph_clear_hot_idx(pg);
     let cur = atomic_snap_read(pg.snap);
     let _ = atomic_snap_publish(pg.snap, PropGraphSnap {
         gen:      cur.gen + 1,
@@ -822,9 +986,34 @@ fn prop_graph_recover<D>(pg: PropGraph&, core: gfork_core::GforkCore&, dev: D&, 
 }
 
 // Live `Dual-CSR ⊕ Hot Delta` WCOJ Triangle Count feeding `gfork_pack.free_join::leapfrog_count2`!
-// Counts exact undirected triangles `{u < v < w}` even with uncompacted Hot inserts & tombstones!
+// `53C-GRAPH-JTMS-V3`: Zero-alloc Cold-CSR direct slice fast path when `hot_edges.len == 0 && label_filter >= 0`!
 fn prop_graph_triangle_count_wcoj(pg: const PropGraph&, label_filter: i64 = -1) -> i64 {
     let n = pg.n_nodes;
+    if n < 3 || label_filter > 65535 { return 0; }
+    if pg.hot_edges.len == 0 && label_filter >= 0 && pg.fwd_offs.len > n {
+        let lbl = label_filter as! u16;
+        var total_c: i64 = 0;
+        for u in 0..n {
+            if u >= 0xFFFFFFFF { continue; }
+            let u0, u1 = cold_label_range(pg.fwd_labels[..], pg.fwd_offs[u], pg.fwd_offs[u + 1], lbl);
+            if u1 - u0 < 2 { continue; }
+            let u_rel = free_join::gallop_lb_u32(pg.fwd_dsts[u0..u1], 0, (u + 1) as! u32);
+            let u_hi = u0 + u_rel;
+            if u1 - u_hi < 2 { continue; }
+            let nu_s = pg.fwd_dsts[u_hi..u1];
+            for ei in u_hi..u1 {
+                let v = pg.fwd_dsts[ei] as i64;
+                if v < 0 || v >= n || v >= 0xFFFFFFFF { continue; }
+                let v0, v1 = cold_label_range(pg.fwd_labels[..], pg.fwd_offs[v], pg.fwd_offs[v + 1], lbl);
+                if v1 <= v0 { continue; }
+                let v_rel = free_join::gallop_lb_u32(pg.fwd_dsts[v0..v1], 0, (v + 1) as! u32);
+                let v_hi = v0 + v_rel;
+                if v1 <= v_hi { continue; }
+                total_c += free_join::leapfrog_count2(nu_s, pg.fwd_dsts[v_hi..v1]);
+            }
+        }
+        return total_c;
+    }
     var nu: u32[>..] = [];
     var nv: u32[>..] = [];
     var nu_hi: u32[>..] = [];
@@ -846,52 +1035,114 @@ fn prop_graph_triangle_count_wcoj(pg: const PropGraph&, label_filter: i64 = -1) 
     return total;
 }
 
-// 64-bit Bit-Matrix boolean `k`-hop reachability (`N <= 512` packed bit-rows: `154x` faster on dense subgraphs!).
-fn prop_graph_bitmat_khop(pg: const PropGraph&, seeds: const u32[:], max_hops: i64,
-                          label_filter: i64, out_pac: pac::Pac&) {
-    pac::pac_clear(out_pac);
+// `53C-GRAPH-JTMS-V3`: Real AVX2 `u64x4` Bit-Matrix boolean row-OR & frontier step (`EXP-DL3`: 7.76x > CSR!).
+simd fn bitmat_or_row_u64x4(dst: u64[:], src: const u64[:], src_off: i64, stride: i64) {
+    assert(stride >= 0 && (stride & 3) == 0 && dst.len >= stride && src_off >= 0 && src_off <= src.len - stride);
+    var k: i64 = 0;
+    while k < stride {
+        vsimd::store_u64x4(dst, k, vsimd::load_u64x4(dst, k) | vsimd::load_u64x4(src, src_off + k));
+        k += 4;
+    }
+}
+
+simd fn bitmat_step_vis_u64x4(vis: u64[:], nxt: u64[:], cur: u64[:], stride: i64) -> bool {
+    assert(stride >= 0 && (stride & 3) == 0 && vis.len >= stride && nxt.len >= stride && cur.len >= stride);
+    let zero = vsimd::splat_u64x4(0);
+    var any_v = zero;
+    var k: i64 = 0;
+    while k < stride {
+        let vv = vsimd::load_u64x4(vis, k);
+        let nv = vsimd::load_u64x4(nxt, k);
+        let delta = nv & ~vv;
+        vsimd::store_u64x4(vis, k, vv | delta);
+        vsimd::store_u64x4(cur, k, delta);
+        vsimd::store_u64x4(nxt, k, zero);
+        any_v = any_v | delta;
+        k += 4;
+    }
+    return (any_v.v[0] | any_v.v[1] | any_v.v[2] | any_v.v[3]) != 0;
+}
+
+// Reusable 32-byte-stride-aligned row-packed bit-matrix (`N <= 8192`, guarded against OOM!).
+root struct PropGraphBitMat {
+    n:      i64      = 0,
+    stride: i64      = 0, // u64 words per row, padded to multiple of 4 for `vsimd::u64x4`
+    rows:   u64[>..] = [],
+}
+
+fn prop_graph_build_bitmat(pg: const PropGraph&, label_filter: i64, bm: PropGraphBitMat&) -> bool {
+    bm.n = 0; bm.stride = 0; bm.rows.clear();
     let n = pg.n_nodes;
-    if n <= 0 || seeds.len == 0 { return; }
+    if n <= 0 || n > 8192 { return false; }
     let nw = (n + 63) >> 6;
-    var cur: u64[>..] = [];
-    var nxt: u64[>..] = [];
-    var vis: u64[>..] = [];
-    cur.resize(nw, 0);
-    nxt.resize(nw, 0);
-    vis.resize(nw, 0);
+    let stride = (nw + 3) & ~3;
+    bm.n = n;
+    bm.stride = stride;
+    bm.rows.resize(n * stride, 0);
+    if label_filter > 65535 { return true; }
+    if pg.hot_edges.len == 0 && pg.fwd_offs.len > n {
+        if label_filter >= 0 {
+            let lbl = label_filter as! u16;
+            for u in 0..n {
+                let r0, r1 = cold_label_range(pg.fwd_labels[..], pg.fwd_offs[u], pg.fwd_offs[u + 1], lbl);
+                let roff = u * stride;
+                for ei in r0..r1 {
+                    let vi = pg.fwd_dsts[ei] as i64;
+                    if vi >= 0 && vi < n { bm.rows[roff + (vi >> 6)] |= (1 as u64) << ((vi & 63) as! u64); }
+                }
+            }
+        } else {
+            for u in 0..n {
+                let roff = u * stride;
+                for ei in pg.fwd_offs[u]..pg.fwd_offs[u + 1] {
+                    let vi = pg.fwd_dsts[ei] as i64;
+                    if vi >= 0 && vi < n { bm.rows[roff + (vi >> 6)] |= (1 as u64) << ((vi & 63) as! u64); }
+                }
+            }
+        }
+        return true;
+    }
+    var nbrs: u32[>..] = [];
+    for u in 0..n {
+        prop_graph_live_fwd(pg, u as! u32, label_filter, nbrs);
+        let roff = u * stride;
+        for v in nbrs {
+            let vi = v as i64;
+            if vi >= 0 && vi < n { bm.rows[roff + (vi >> 6)] |= (1 as u64) << ((vi & 63) as! u64); }
+        }
+    }
+    return true;
+}
+
+fn prop_graph_bitmat_khop_cached(bm: const PropGraphBitMat&, seeds: const u32[:],
+                                 max_hops: i64, out_pac: pac::Pac&) {
+    pac::pac_clear(out_pac);
+    let n = bm.n;
+    let stride = bm.stride;
+    let nw = (n + 63) >> 6;
+    if n <= 0 || stride <= 0 || stride < nw || (stride & 3) != 0 || bm.rows.len < n * stride || seeds.len == 0 { return; }
+    var cur: u64[>..] = []; cur.resize(stride, 0);
+    var nxt: u64[>..] = []; nxt.resize(stride, 0);
+    var vis: u64[>..] = []; vis.resize(stride, 0);
     for sd in seeds {
         let si = sd as i64;
         if si >= 0 && si < n {
-            cur[si >> 6] |= (1 as u64) << ((si & 63) as! u64);
-            vis[si >> 6] |= (1 as u64) << ((si & 63) as! u64);
+            let bit = (1 as u64) << ((si & 63) as! u64);
+            cur[si >> 6] |= bit;
+            vis[si >> 6] |= bit;
         }
     }
-    var nbrs: u32[>..] = [];
     for _ in 0..max_hops {
-        for w in 0..nw { nxt[w] = 0; }
-        var any = false;
         for w in 0..nw {
             var bits_w = cur[w];
             while bits_w != 0 {
                 let tz = ctz(bits_w);
                 let u = (w << 6) + tz;
                 bits_w &= bits_w - 1;
-                prop_graph_live_fwd(pg, u as! u32, label_filter, nbrs);
-                for v in nbrs {
-                    let vi = v as i64;
-                    if vi >= 0 && vi < n {
-                        let bit = (1 as u64) << ((vi & 63) as! u64);
-                        if (vis[vi >> 6] & bit) == 0 {
-                            vis[vi >> 6] |= bit;
-                            nxt[vi >> 6] |= bit;
-                            any = true;
-                        }
-                    }
-                }
+                if u < n { bitmat_or_row_u64x4(nxt[..], bm.rows[..], u * stride, stride); }
             }
         }
-        if !any { break; }
-        for w in 0..nw { cur[w] = nxt[w]; }
+        if !bitmat_step_vis_u64x4(vis[..], nxt[..], cur[..], stride) { break; }
     }
     var out_ids: u32[>..] = [];
     for w in 0..nw {
@@ -903,6 +1154,111 @@ fn prop_graph_bitmat_khop(pg: const PropGraph&, seeds: const u32[:], max_hops: i
         }
     }
     pac::pac_from_sorted(out_ids[..], out_pac);
+}
+
+// Real AVX2 `u64x4` Bit-Matrix boolean `k`-hop reachability (`N <= 4096`, `max_hops >= 2` -> row-OR AVX2;
+// sparse / `N > 4096` -> Cold-CSR / demand-indexed frontier BFS with AVX2 `bitmat_step_vis_u64x4`!).
+fn prop_graph_bitmat_khop(pg: const PropGraph&, seeds: const u32[:], max_hops: i64,
+                          label_filter: i64, out_pac: pac::Pac&) {
+    pac::pac_clear(out_pac);
+    let n = pg.n_nodes;
+    if n <= 0 || seeds.len == 0 { return; }
+    if label_filter > 65535 {
+        // Out-of-range label matches zero edges: only valid in-bounds seed nodes (0-hop) are reachable!
+        var seed_ids: u32[>..] = [];
+        for sd in seeds { if sd < n { seed_ids.push(sd); } }
+        pac::pac_from_u32s(seed_ids[..], out_pac);
+        return;
+    }
+    if n <= 4096 && max_hops >= 2 {
+        var bm = PropGraphBitMat {};
+        if prop_graph_build_bitmat(pg, label_filter, bm) {
+            prop_graph_bitmat_khop_cached(bm, seeds, max_hops, out_pac);
+            return;
+        }
+    }
+    let nw = (n + 63) >> 6;
+    let stride = (nw + 3) & ~3;
+    var cur: u64[>..] = []; cur.resize(stride, 0);
+    var nxt: u64[>..] = []; nxt.resize(stride, 0);
+    var vis: u64[>..] = []; vis.resize(stride, 0);
+    for sd in seeds {
+        let si = sd as i64;
+        if si >= 0 && si < n {
+            let bit = (1 as u64) << ((si & 63) as! u64);
+            cur[si >> 6] |= bit;
+            vis[si >> 6] |= bit;
+        }
+    }
+    var nbrs: u32[>..] = [];
+    let cold_lbl_fast = pg.hot_edges.len == 0 && label_filter >= 0 && pg.fwd_offs.len > n;
+    for _ in 0..max_hops {
+        for w in 0..nw {
+            var bits_w = cur[w];
+            while bits_w != 0 {
+                let tz = ctz(bits_w);
+                let u = (w << 6) + tz;
+                bits_w &= bits_w - 1;
+                if u >= n { continue; }
+                if cold_lbl_fast {
+                    let r0, r1 = cold_label_range(pg.fwd_labels[..], pg.fwd_offs[u], pg.fwd_offs[u + 1], label_filter as! u16);
+                    for ei in r0..r1 {
+                        let vi = pg.fwd_dsts[ei] as i64;
+                        if vi >= 0 && vi < n { nxt[vi >> 6] |= (1 as u64) << ((vi & 63) as! u64); }
+                    }
+                } else {
+                    prop_graph_live_fwd(pg, u as! u32, label_filter, nbrs);
+                    for v in nbrs {
+                        let vi = v as i64;
+                        if vi >= 0 && vi < n { nxt[vi >> 6] |= (1 as u64) << ((vi & 63) as! u64); }
+                    }
+                }
+            }
+        }
+        if !bitmat_step_vis_u64x4(vis[..], nxt[..], cur[..], stride) { break; }
+    }
+    var out_ids: u32[>..] = [];
+    for w in 0..nw {
+        var bits_w = vis[w];
+        while bits_w != 0 {
+            let tz = ctz(bits_w);
+            out_ids.push(((w << 6) + tz) as! u32);
+            bits_w &= bits_w - 1;
+        }
+    }
+    pac::pac_from_sorted(out_ids[..], out_pac);
+}
+
+// `53C-GRAPH-JTMS-V3`: 2-Hop ReBAC Authorization Seam (`53A-SEC-WEB-POL` closure) over live `PropGraph`:
+// Allows iff direct `(subject --perm_label--> object)` OR 2-hop `(subject --member_label--> g --perm_label--> object)`.
+// Zero-alloc Cold-CSR binary search when `hot_edges.len == 0`; immediate grant/revoke visibility under live `hot_edges`!
+fn prop_graph_rebac_allow(pg: const PropGraph&, subject: u32, object: u32,
+                          member_label: u16, perm_label: u16) -> bool {
+    let si = subject as i64;
+    let oi = object as i64;
+    if si < 0 || si >= pg.n_nodes || oi < 0 || oi >= pg.n_nodes { return false; }
+    if pg.hot_edges.len == 0 && pg.fwd_offs.len > pg.n_nodes {
+        let p0, p1 = cold_label_range(pg.fwd_labels[..], pg.fwd_offs[si], pg.fwd_offs[si + 1], perm_label);
+        if p1 > p0 && sorted_u32_contains(pg.fwd_dsts[p0..p1], object) { return true; }
+        let m0, m1 = cold_label_range(pg.fwd_labels[..], pg.fwd_offs[si], pg.fwd_offs[si + 1], member_label);
+        for ei in m0..m1 {
+            let gi = pg.fwd_dsts[ei] as i64;
+            if gi < 0 || gi >= pg.n_nodes { continue; }
+            let gp0, gp1 = cold_label_range(pg.fwd_labels[..], pg.fwd_offs[gi], pg.fwd_offs[gi + 1], perm_label);
+            if gp1 > gp0 && sorted_u32_contains(pg.fwd_dsts[gp0..gp1], object) { return true; }
+        }
+        return false;
+    }
+    var perms: u32[>..] = [];
+    prop_graph_live_fwd(pg, subject, perm_label, perms);
+    if sorted_u32_contains(perms[..], object) { return true; }
+    var groups: u32[>..] = [];
+    prop_graph_live_fwd(pg, subject, member_label, groups);
+    for g in groups {
+        prop_graph_live_fwd(pg, g, perm_label, perms);
+        if sorted_u32_contains(perms[..], object) { return true; }
+    }
+    return false;
 }
 
 // Single-WAL `k`-hop GraphRAG filter generator: expands `seeds` over live `Dual-CSR ⊕ Hot Delta`

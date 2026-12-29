@@ -492,6 +492,8 @@ root struct JoinViewState {
     r_head:       gfork_records::I64Idx = gfork_records::I64Idx {},
     l_nodes:      JoinNode[>..]         = [],
     r_nodes:      JoinNode[>..]         = [],
+    l_free:       i32                   = -1, // `53C-GRAPH-JTMS-V3`: intrusive free-list prevents churn OOM
+    r_free:       i32                   = -1,
     total_weight: i64                   = 0,
     total_sum:    i64                   = 0, // sum of `weight * (left_val + right_val)` for exact parity checks
     lsn:          u64                   = 0,
@@ -502,12 +504,14 @@ fn join_reset(st: JoinViewState&) {
     st.r_head = gfork_records::I64Idx {};
     st.l_nodes.clear();
     st.r_nodes.clear();
+    st.l_free = -1;
+    st.r_free = -1;
     st.total_weight = 0;
     st.total_sum = 0;
     st.lsn = 0;
 }
 
-fn join_upsert_side(heads: gfork_records::I64Idx&, nodes: JoinNode[>..]&,
+fn join_upsert_side(heads: gfork_records::I64Idx&, nodes: JoinNode[>..]&, free_head: i32&,
                     jkey: i64, pk: i64, val: i64, d_weight: i64) {
     let old_head = gfork_records::i64_idx_get(heads, jkey);
     var prev: i64 = -1;
@@ -517,14 +521,19 @@ fn join_upsert_side(heads: gfork_records::I64Idx&, nodes: JoinNode[>..]&,
         if nodes[i].pk == pk && nodes[i].val == val {
             nodes[i].weight += d_weight;
             if nodes[i].weight == 0 {
-                // Prune zero-weight retracted nodes from the bucket chain so churn never leaks scan time!
+                // Prune retracted node from bucket chain, delete empty bucket key, and recycle slot onto free-list!
                 let nxt = nodes[i].next;
                 if prev < 0 {
-                    gfork_records::i64_idx_put(heads, jkey, nxt);
+                    if nxt < 0 {
+                        let _ = gfork_records::i64_idx_del(heads, jkey);
+                    } else {
+                        gfork_records::i64_idx_put(heads, jkey, nxt);
+                    }
                 } else {
                     nodes[prev].next = nxt;
                 }
-                nodes[i].next = -1;
+                nodes[i] = JoinNode { next: free_head, .. };
+                free_head = i as! i32;
             }
             return;
         }
@@ -532,8 +541,15 @@ fn join_upsert_side(heads: gfork_records::I64Idx&, nodes: JoinNode[>..]&,
         idx = nodes[i].next;
     }
     if d_weight == 0 { return; }
-    let ni = nodes.len as! i32;
-    nodes.push(JoinNode { jkey: jkey, pk: pk, val: val, weight: d_weight, next: old_head });
+    var ni: i32 = 0;
+    if free_head >= 0 {
+        ni = free_head;
+        free_head = nodes[ni as i64].next;
+        nodes[ni as i64] = JoinNode { jkey: jkey, pk: pk, val: val, weight: d_weight, next: old_head };
+    } else {
+        ni = nodes.len as! i32;
+        nodes.push(JoinNode { jkey: jkey, pk: pk, val: val, weight: d_weight, next: old_head });
+    }
     gfork_records::i64_idx_put(heads, jkey, ni);
 }
 
@@ -543,7 +559,7 @@ fn join_upsert_side(heads: gfork_records::I64Idx&, nodes: JoinNode[>..]&,
 fn join_apply_left(st: JoinViewState&, jkey: i64, pk: i64, val: i64, d_weight: i64,
                    lsn: u64, out_deltas: JoinDelta[>..]&) {
     if d_weight == 0 { return; }
-    join_upsert_side(st.l_head, st.l_nodes, jkey, pk, val, d_weight);
+    join_upsert_side(st.l_head, st.l_nodes, st.l_free, jkey, pk, val, d_weight);
     var ridx = gfork_records::i64_idx_get(st.r_head, jkey);
     while ridx >= 0 {
         let rn = st.r_nodes[ridx as i64];
@@ -564,7 +580,7 @@ fn join_apply_left(st: JoinViewState&, jkey: i64, pk: i64, val: i64, d_weight: i
 fn join_apply_right(st: JoinViewState&, jkey: i64, pk: i64, val: i64, d_weight: i64,
                     lsn: u64, out_deltas: JoinDelta[>..]&) {
     if d_weight == 0 { return; }
-    join_upsert_side(st.r_head, st.r_nodes, jkey, pk, val, d_weight);
+    join_upsert_side(st.r_head, st.r_nodes, st.r_free, jkey, pk, val, d_weight);
     var lidx = gfork_records::i64_idx_get(st.l_head, jkey);
     while lidx >= 0 {
         let ln = st.l_nodes[lidx as i64];
@@ -591,9 +607,9 @@ fn join_apply_batch_amac(st: JoinViewState&, side_is_left: bool,
     for i in 0..n {
         if weights[i] == 0 { continue; }
         if side_is_left {
-            join_upsert_side(st.l_head, st.l_nodes, jkeys[i], pks[i], vals[i], weights[i]);
+            join_upsert_side(st.l_head, st.l_nodes, st.l_free, jkeys[i], pks[i], vals[i], weights[i]);
         } else {
-            join_upsert_side(st.r_head, st.r_nodes, jkeys[i], pks[i], vals[i], weights[i]);
+            join_upsert_side(st.r_head, st.r_nodes, st.r_free, jkeys[i], pks[i], vals[i], weights[i]);
         }
     }
     var heads_out: i32[>..] = [];

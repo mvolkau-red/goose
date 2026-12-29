@@ -381,6 +381,9 @@ struct SdlcEntity {
     verify_actor:  StrSpan = StrSpan {},
     verify_hash:   StrSpan = StrSpan {},
     verify_ok:     bool    = false,
+    verify_hlc:    u64     = 0,
+    verify_stale:  bool    = false,
+    stale_cause:   StrSpan = StrSpan {},
     mutants:       i64     = 0,
     rework:        i64     = 0,
     rev:           i64     = 0,
@@ -646,9 +649,14 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
             st.entities[idx].mutants = ev.mutants;
             if ev.status[..] == "VERIFIED" {
                 st.entities[idx].verify_ok = true;
+                st.entities[idx].verify_hlc = ev.hlc;
+                st.entities[idx].verify_stale = false;
+                st.entities[idx].stale_cause = StrSpan {};
                 st.entities[idx].status = span_put(st.pool, "VERIFIED");
             } else if ev.status[..] == "REJECTED" {
                 st.entities[idx].verify_ok = false;
+                st.entities[idx].verify_stale = false;
+                st.entities[idx].stale_cause = StrSpan {};
                 st.entities[idx].rework += 1;
                 st.entities[idx].status = span_put(st.pool, "REJECTED");
             }
@@ -843,7 +851,62 @@ fn sdlc_load_state(root_dir: const u8[:], st: SdlcState&) -> bool {
             }
         }
     };
+    sdlc_propagate_jtms_stale(st);
     return ok_all;
+}
+
+// `53C-GRAPH-JTMS-V3`: Hoisted BLAKE3-deduped `.gfork/mem/inbox/` FRICTION emitter shared across
+// `sdlc_verify.goose` and `gfork_mem` (replaces duplicate `emit_verif_friction_dedup`).
+fn sdlc_emit_friction_dedup(root_dir: const u8[:], axis: const u8[:], kind: const u8[:],
+                            target: const u8[:], detail: const u8[:], out_id: u8[>..]&) -> bool {
+    out_id.clear();
+    var mat: u8[>..] = [];
+    format(mat, axis, "|", kind, "|", target, "|", detail);
+    let dig = blake3::hash(mat[..]);
+    out_id.append("friction:verif:");
+    let hex_digs: const u8[:] = "0123456789abcdef";
+    for k in 0..6 {
+        let b = dig[k];
+        out_id.push(hex_digs[((b >> 4) & 15) as i64]);
+        out_id.push(hex_digs[(b & 15) as i64]);
+    }
+    var needle: u8[>..] = [];
+    format(needle, "\"id\":\"", out_id[..], "\"");
+    var log_p: u8[>..] = [];
+    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
+    var raw: u8[>..] = [];
+    if file_exists(log_p[..]) && read_file(log_p[..], raw) && find_bytes(raw[..], needle[..]) >= 0 {
+        return false;
+    }
+    var inbox_d: u8[>..] = [];
+    fs::join(inbox_d, root_dir, ".gfork/mem/inbox");
+    var fl: u8[>..] = [];
+    var dup = false;
+    if list_dir(inbox_d[..], fl) {
+        each_split(fl[..], '\n') { nm_raw =>
+            if !dup {
+                let nm = trim(nm_raw);
+                if ends_with(nm, ".ev.jsonl") {
+                    var fp: u8[>..] = []; fs::join(fp, inbox_d[..], nm);
+                    var fb: u8[>..] = [];
+                    if read_file(fp[..], fb) && find_bytes(fb[..], needle[..]) >= 0 { dup = true; }
+                }
+            }
+        };
+    }
+    if dup { return false; }
+    var ev = SdlcEvent {};
+    ev.kind.append("FRICTION");
+    ev.id.append(out_id[..]);
+    ev.status.append("PROPOSED");
+    ev.actor.append("sdlc_verify");
+    ev.tier.append("verifier");
+    ev.hlc = sdlc_now_ms();
+    format(ev.title, "[", axis, "] ", kind, " on ", target);
+    let cut = utf8_floor_cut(detail, 240);
+    format(ev.summary, kind, " (", axis, ", ", target, "): ", detail[..cut]);
+    var eh: u8[>..] = [];
+    return sdlc_emit_inbox(root_dir, ev, eh);
 }
 
 // ---- Passive Raw Episode Capture (`.gfork/episodes/ep_YYYYMM.jsonl`, O_APPEND, 0 ML, 0.0% tax) ----
@@ -986,29 +1049,365 @@ fn sdlc_priority_score(st: const SdlcState&, e: const SdlcEntity&, w: CharterWei
     return sc;
 }
 
+// ---- `53C-GRAPH-JTMS-V3`: Canonical CSR JTMS-Lite (Transitive Deps, Cycle Rejection, STALE Receipt Propagation & `sdlc_explain`) ----
+
+fn sdlc_build_dep_csr(st: const SdlcState&, g: csr::CsrSlice<u32>&, gs: csr::GraphScratch&) -> bool {
+    let n = st.entities.len;
+    if n <= 0 {
+        csr::slice_clear(g);
+        return false;
+    }
+    var src: u32[>..] = [];
+    var dst: u32[>..] = [];
+    for i in 0..n {
+        let deps = sdlc_str(st, st.entities[i].deps);
+        if deps.len == 0 { continue; }
+        each_split(deps, ',') { d_raw =>
+            let d = trim(d_raw);
+            if d.len > 0 {
+                let di = sdlc_find_entity(st, d);
+                if di >= 0 {
+                    src.push(i as! u32);
+                    dst.push(di as! u32);
+                }
+            }
+        };
+    }
+    return csr::csr_build_directed(g, gs, n, src[..], dst[..]);
+}
+
+// Automatically marks downstream unmerged `VERIFIED` receipts `STALE` whenever an upstream dependency
+// was `KILLED`/`DROPPED` or modified (`hlc > verify_hlc`), or when the active `CHARTER` bumped past `verify_hlc`.
+fn sdlc_propagate_jtms_stale(st: SdlcState&) {
+    let n = st.entities.len;
+    if n <= 0 { return; }
+    for i in 0..n {
+        st.entities[i].verify_stale = false;
+        st.entities[i].stale_cause = StrSpan {};
+    }
+    var g = csr::CsrSlice<u32> {};
+    var rev = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    if !sdlc_build_dep_csr(st, g, gs) { return; }
+    csr::csr_transpose(g, rev, gs);
+    let empty_stop: u8[>..] = [];
+    var cone: u32[>..] = [];
+    var seeds: u32[1] = [0];
+    for u in 0..n {
+        let ust = sdlc_str(st, st.entities[u].status);
+        let u_killed = ust == "KILLED" || ust == "DROPPED";
+        let u_hlc = st.entities[u].hlc;
+        if !u_killed && u_hlc == 0 { continue; }
+        seeds[0] = u as! u32;
+        csr::csr_bfs_cone(rev, gs, seeds[..], empty_stop[..], cone);
+        for wi_u in cone {
+            let w = wi_u as i64;
+            if w == u || w < 0 || w >= n { continue; }
+            let wst = sdlc_str(st, st.entities[w].status);
+            if wst != "VERIFIED" || !st.entities[w].verify_ok { continue; }
+            let stale_by_hlc = st.entities[w].verify_hlc > 0 && u_hlc > st.entities[w].verify_hlc;
+            if u_killed || stale_by_hlc {
+                if !st.entities[w].verify_stale {
+                    st.entities[w].verify_stale = true;
+                    st.entities[w].stale_cause = st.entities[u].id;
+                }
+            }
+        }
+    }
+    let ch_hlc = st.active_charter.hlc;
+    if ch_hlc > 0 {
+        var ch_span = StrSpan {};
+        var ch_interned = false;
+        for w in 0..n {
+            let wst = sdlc_str(st, st.entities[w].status);
+            if wst == "VERIFIED" && st.entities[w].verify_ok && !st.entities[w].verify_stale &&
+               st.entities[w].verify_hlc > 0 && ch_hlc > st.entities[w].verify_hlc {
+                if !ch_interned {
+                    ch_span = span_put(st.pool, "CHARTER");
+                    ch_interned = true;
+                }
+                st.entities[w].verify_stale = true;
+                st.entities[w].stale_cause = ch_span;
+            }
+        }
+    }
+}
+
+// Helper: checks if vertex `u` lies in a directed cycle in `g` (SCC size > 1 or self-loop).
+fn sdlc_csr_node_in_cycle(g: const csr::CsrSlice<u32>&, comp_id: const u32[:], comp_sizes: const u32[:], u: i64) -> bool {
+    if u < 0 || u >= comp_id.len { return false; }
+    let cid = comp_id[u] as i64;
+    if cid >= 0 && cid < comp_sizes.len && comp_sizes[cid] > 1 { return true; }
+    let lo = g.offs[u];
+    let hi = g.offs[u + 1];
+    for ei in lo..hi {
+        if g.data[ei] == (u as! u32) { return true; }
+    }
+    return false;
+}
+
+// Finds the exact shortest directed cycle `start -> v1 -> ... -> start` in `g` (P0-1: handles both self-loops and multi-node cycles!).
+fn sdlc_find_node_cycle(g: const csr::CsrSlice<u32>&, gs: csr::GraphScratch&, start: i64, cyc_out: u32[>..]&) -> bool {
+    cyc_out.clear();
+    let n = csr::slice_len(g);
+    if start < 0 || start >= n { return false; }
+    csr::scratch_next_gen(gs, n);
+    let gen = gs.gen;
+    let nu = n as! u32;
+    let su = start as! u32;
+    gs.queue.clear();
+    let s_lo = g.offs[start];
+    let s_hi = g.offs[start + 1];
+    for ei in s_lo..s_hi {
+        let v = g.data[ei];
+        if v == su {
+            cyc_out.push(su);
+            cyc_out.push(su);
+            return true;
+        }
+        if v < nu && gs.vis[v] != gen {
+            gs.vis[v] = gen;
+            gs.parent[v] = -1; // direct out-neighbor of `start`
+            gs.queue.push(v);
+        }
+    }
+    var qh: i64 = 0;
+    while qh < gs.queue.len {
+        let u = gs.queue[qh];
+        qh += 1;
+        let lo = g.offs[u];
+        let hi = g.offs[u + 1];
+        for ei in lo..hi {
+            let w = g.data[ei];
+            if w == su {
+                var rev: u32[>..] = [];
+                var cur: i64 = u;
+                while cur >= 0 {
+                    rev.push(cur as! u32);
+                    cur = gs.parent[cur];
+                }
+                cyc_out.push(su);
+                var ri = rev.len - 1;
+                while ri >= 0 {
+                    cyc_out.push(rev[ri]);
+                    ri -= 1;
+                }
+                cyc_out.push(su);
+                return true;
+            }
+            if w < nu && gs.vis[w] != gen {
+                gs.vis[w] = gen;
+                gs.parent[w] = u as! i32;
+                gs.queue.push(w);
+            }
+        }
+    }
+    return false;
+}
+
+// Helper: checks if entity `e_idx`'s `deps` CSV references any unknown/unregistered entity ID (`P1-3` fail-closed).
+fn sdlc_first_missing_dep(st: const SdlcState&, deps_csv: const u8[:], missing_out: u8[>..]&) -> bool {
+    missing_out.clear();
+    if deps_csv.len == 0 { return false; }
+    var found_miss = false;
+    each_split(deps_csv, ',') { d_raw =>
+        if !found_miss {
+            let d = trim(d_raw);
+            if d.len > 0 && sdlc_find_entity(st, d) < 0 {
+                missing_out.append(d);
+                found_miss = true;
+            }
+        }
+    };
+    return found_miss;
+}
+
+fn sdlc_entity_deps_satisfied_csr(st: const SdlcState&, g: const csr::CsrSlice<u32>&,
+                                  gs: csr::GraphScratch&, comp_id: const u32[:],
+                                  comp_sizes: const u32[:], ent_idx: i64) -> bool {
+    if ent_idx < 0 || ent_idx >= st.entities.len { return false; }
+    let deps_csv = sdlc_str(st, st.entities[ent_idx].deps);
+    if deps_csv.len == 0 { return true; }
+    var miss: u8[>..] = [];
+    if sdlc_first_missing_dep(st, deps_csv, miss) { return false; }
+    if sdlc_csr_node_in_cycle(g, comp_id, comp_sizes, ent_idx) { return false; }
+    var seeds: u32[>..] = [];
+    let lo = g.offs[ent_idx];
+    let hi = g.offs[ent_idx + 1];
+    for ei in lo..hi { seeds.push(g.data[ei]); }
+    if seeds.len == 0 { return true; }
+    var cone: u32[>..] = [];
+    let empty_stop: u8[>..] = [];
+    csr::csr_bfs_cone(g, gs, seeds[..], empty_stop[..], cone);
+    for vi_u in cone {
+        let vi = vi_u as i64;
+        if vi == ent_idx { return false; }
+        if sdlc_str(st, st.entities[vi].status) != "MERGED" { return false; }
+        if sdlc_csr_node_in_cycle(g, comp_id, comp_sizes, vi) { return false; }
+        if sdlc_first_missing_dep(st, sdlc_str(st, st.entities[vi].deps), miss) { return false; }
+    }
+    return true;
+}
+
+// Transitive CSR JTMS dependency check: rejects unmet transitive deps, unknown deps, KILLED/DROPPED blockers, and cycles!
 fn sdlc_deps_satisfied(st: const SdlcState&, deps_csv: const u8[:]) -> bool {
     if deps_csv.len == 0 { return true; }
-    var ok = true;
+    var seeds: u32[>..] = [];
+    var has_missing = false;
     each_split(deps_csv, ',') { d_raw =>
         let d = trim(d_raw);
         if d.len > 0 {
             let di = sdlc_find_entity(st, d);
-            if di >= 0 && sdlc_str(st, st.entities[di].status) != "MERGED" { ok = false; }
+            if di >= 0 { seeds.push(di as! u32); } else { has_missing = true; }
         }
     };
-    return ok;
+    if has_missing { return false; }
+    if seeds.len == 0 { return true; }
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    if !sdlc_build_dep_csr(st, g, gs) { return true; }
+    var cone: u32[>..] = [];
+    let empty_stop: u8[>..] = [];
+    csr::csr_bfs_cone(g, gs, seeds[..], empty_stop[..], cone);
+    var comp_id: u32[>..] = [];
+    var comp_sizes: u32[>..] = [];
+    let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes);
+    var miss: u8[>..] = [];
+    for vi_u in cone {
+        let vi = vi_u as i64;
+        if sdlc_str(st, st.entities[vi].status) != "MERGED" { return false; }
+        if sdlc_csr_node_in_cycle(g, comp_id[..], comp_sizes[..], vi) { return false; }
+        if sdlc_first_missing_dep(st, sdlc_str(st, st.entities[vi].deps), miss) { return false; }
+    }
+    return true;
+}
+
+fn sdlc_entity_deps_satisfied(st: const SdlcState&, ent_idx: i64) -> bool {
+    if ent_idx < 0 || ent_idx >= st.entities.len { return false; }
+    let deps_csv = sdlc_str(st, st.entities[ent_idx].deps);
+    if deps_csv.len == 0 { return true; }
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    if !sdlc_build_dep_csr(st, g, gs) { return false; }
+    var comp_id: u32[>..] = [];
+    var comp_sizes: u32[>..] = [];
+    let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes);
+    return sdlc_entity_deps_satisfied_csr(st, g, gs, comp_id[..], comp_sizes[..], ent_idx);
+}
+
+// Emits a minimal 1-line JTMS justification/blocker chain (`CYCLE` | `KILLED_BLOCKER` | `MISSING_DEP` | `BLOCKED` | `STALE_VERIFY` | `OK`).
+fn sdlc_explain(st: const SdlcState&, id: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    let idx = sdlc_find_entity(st, id);
+    if idx < 0 { return false; }
+    let n = st.entities.len;
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    if sdlc_build_dep_csr(st, g, gs) {
+        var comp_id: u32[>..] = [];
+        var comp_sizes: u32[>..] = [];
+        let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes);
+        var cyc: u32[>..] = [];
+        // 1. Direct cycle containing `idx` (P0-1: exact elementary cycle `X -> Y -> X`!).
+        if sdlc_csr_node_in_cycle(g, comp_id[..], comp_sizes[..], idx) {
+            out.append("CYCLE: ");
+            if sdlc_find_node_cycle(g, gs, idx, cyc) && cyc.len > 0 {
+                for ci in 0..cyc.len {
+                    if ci > 0 { out.append(" -> "); }
+                    out.append(sdlc_str(st, st.entities[cyc[ci] as i64].id));
+                }
+            } else {
+                format(out, id, " -> ", id);
+            }
+            return true;
+        }
+        // 2. Indirect reachable cycle `idx -> ... -> c0 -> ... -> c0` (P0-2: 1:1 parity with `sdlc_entity_deps_satisfied`!).
+        var is_cyc: u8[>..] = []; is_cyc.resize(n, 0);
+        var is_kill: u8[>..] = []; is_kill.resize(n, 0);
+        var is_unmet: u8[>..] = []; is_unmet.resize(n, 0);
+        var is_miss: u8[>..] = []; is_miss.resize(n, 0);
+        var mtmp: u8[>..] = [];
+        for i in 0..n {
+            if sdlc_first_missing_dep(st, sdlc_str(st, st.entities[i].deps), mtmp) { is_miss[i] = 1; }
+            if i == idx { continue; }
+            if sdlc_csr_node_in_cycle(g, comp_id[..], comp_sizes[..], i) { is_cyc[i] = 1; }
+            let es = sdlc_str(st, st.entities[i].status);
+            if es == "KILLED" || es == "DROPPED" { is_kill[i] = 1; }
+            if es != "MERGED" { is_unmet[i] = 1; }
+        }
+        var path: u32[>..] = [];
+        if csr::csr_bfs_shortest(g, gs, idx as! u32, is_kill[..], path, false) && path.len > 0 {
+            out.append("KILLED_BLOCKER: ");
+            for pi in 0..path.len {
+                if pi > 0 { out.append(" -> "); }
+                out.append(sdlc_str(st, st.entities[path[pi] as i64].id));
+            }
+            let last = path[path.len - 1] as i64;
+            format(out, " [", sdlc_str(st, st.entities[last].status), "]");
+            return true;
+        }
+        if csr::csr_bfs_shortest(g, gs, idx as! u32, is_cyc[..], path, false) && path.len > 0 {
+            out.append("CYCLE: ");
+            for pi in 0..path.len {
+                if pi > 0 { out.append(" -> "); }
+                out.append(sdlc_str(st, st.entities[path[pi] as i64].id));
+            }
+            let entry = path[path.len - 1] as i64;
+            if sdlc_find_node_cycle(g, gs, entry, cyc) && cyc.len > 1 {
+                for ci in 1..cyc.len {
+                    out.append(" -> ");
+                    out.append(sdlc_str(st, st.entities[cyc[ci] as i64].id));
+                }
+            }
+            return true;
+        }
+        if csr::csr_bfs_shortest(g, gs, idx as! u32, is_miss[..], path, true) && path.len > 0 {
+            out.append("MISSING_DEP: ");
+            for pi in 0..path.len {
+                if pi > 0 { out.append(" -> "); }
+                out.append(sdlc_str(st, st.entities[path[pi] as i64].id));
+            }
+            let last = path[path.len - 1] as i64;
+            let _ = sdlc_first_missing_dep(st, sdlc_str(st, st.entities[last].deps), mtmp);
+            format(out, " -> ", mtmp[..], " [UNKNOWN]");
+            return true;
+        }
+        if csr::csr_bfs_shortest(g, gs, idx as! u32, is_unmet[..], path, false) && path.len > 0 {
+            out.append("BLOCKED: ");
+            for pi in 0..path.len {
+                if pi > 0 { out.append(" -> "); }
+                out.append(sdlc_str(st, st.entities[path[pi] as i64].id));
+            }
+            let last = path[path.len - 1] as i64;
+            format(out, " [", sdlc_str(st, st.entities[last].status), "]");
+            return true;
+        }
+    }
+    if st.entities[idx].verify_stale {
+        format(out, "STALE_VERIFY: ", id, " (upstream ", sdlc_str(st, st.entities[idx].stale_cause), " updated)");
+        return true;
+    }
+    format(out, "OK: ", id, " [", sdlc_str(st, st.entities[idx].status), "] (deps satisfied)");
+    return true;
 }
 
 fn sdlc_pick_next_contracted(st: const SdlcState&) -> i64 {
     var best_i: i64 = -1;
     var best_sc: f64 = -1.0e9;
+    // P1-2: Build dep CSR + Tarjan SCC ONCE before candidate loop (eliminates O(C * N * E) rebuilds!).
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    let has_g = sdlc_build_dep_csr(st, g, gs);
+    var comp_id: u32[>..] = [];
+    var comp_sizes: u32[>..] = [];
+    if has_g { let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes); }
     for i in 0..st.entities.len {
         let e = st.entities[i];
         if sdlc_str(st, e.kind) != "REQ" { continue; }
         let es = sdlc_str(st, e.status);
         if es != "CONTRACTED" && es != "REJECTED" { continue; }
         if e.n_heads > 1 { continue; }
-        if !sdlc_deps_satisfied(st, sdlc_str(st, e.deps)) { continue; }
+        if has_g && !sdlc_entity_deps_satisfied_csr(st, g, gs, comp_id[..], comp_sizes[..], i) { continue; }
         let sc = sdlc_priority_score(st, e, st.active_charter.weights);
         if sc > best_sc {
             best_sc = sc;

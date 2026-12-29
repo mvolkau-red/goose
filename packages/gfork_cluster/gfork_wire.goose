@@ -7,7 +7,7 @@
 //   2. Optional ~160-LOC RESP3 front-end (`PING`, `GET`, `SET`, `DEL`, `MGET`, `EXISTS`,
 //      `INCR`, `SUBSCRIBE`, `PUBLISH`, `QUIT`) with Cold-key fallback & strict bounds
 //   3. Cross-platform TCP connection loop (`packages/tcp`) with bounded RX DoS caps
-import std, os, sim, time, binary, blake3, crypto, tls_crypto, ilp, lz4, json, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime, gfork_pack.pac, gfork_pack.free_join;
+import std, os, sim, time, binary, blake3, crypto, tls_crypto, ilp, lz4, json, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, merkle_log, trace_ir, tcp, comptime, gfork_pack.pac;
 
 namespace gfork_wire;
 
@@ -85,7 +85,7 @@ const OP_DOC_GET:        u8 = 42; // `key=doc_id`, `val=optional json path` -> J
 const OP_DOC_PATCH:      u8 = 43; // `key=doc_id`, `val=RFC 7396 JSON Merge Patch` -> atomic `kv_patch_jsonb`
 const OP_GRAPH_EDGE:     u8 = 44; // `key=graph`, `val=[u:u32le][v:u32le][add:u8]` -> durable PAC adjacency bitmaps (`0x09`)
 const OP_GRAPH_NEIGHBORS: u8 = 45; // `key=graph`, `val=[u:u32le]` -> packed `u32le[]` sorted neighbors
-const OP_GRAPH_WCOJ:     u8 = 46; // `key=graph`, `val=[k:u32le][u0:u32le..]` -> `free_join::leapfrog_intersect_k` packed `u32le[]`
+const OP_GRAPH_WCOJ:     u8 = 46; // `key=graph`, `val=[k:u32le][u0:u32le..]` -> direct `pac::pac_and` packed `u32le[]`
 const OP_SEARCH_INDEX:   u8 = 47; // `key=index`, `val=[doc_id:u32le][utf8 text]` -> tokenized PAC postings (`0x0A`)
 const OP_SEARCH_QUERY:   u8 = 48; // `key=index`, `val=whitespace query terms` -> AND-intersected PAC `u32le[]` doc IDs
 const OP_PEER_ADMIT:     u8 = 49; // `53B-SEC-CLUSTER`: live `cert_admit::vsr_admit_node_join` (`key=[node_id:u32le]`, `val=peer_bin`)
@@ -1923,8 +1923,10 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_WCOJ_REQ", tx);
                 continue;
             }
-            var list_offs: i64[>..] = [0];
-            var list_vals: u32[>..] = [];
+            // `53C-GRAPH-JTMS-V3`: Direct `pac::pac_and` intersection (0 intermediate `pac_to_u32s` unpacks!).
+            var acc = pac::Pac {};
+            var have_acc = false;
+            var empty_hit = false;
             var wcoj_ok = true;
             for ni in 0..k_nodes {
                 let uid = binary::u32le(val, 4 + ni * 4);
@@ -1932,20 +1934,28 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                 sc.val_tmp.clear();
                 let gf, giok = gfork_kv::kv_get(kv, core, dev, s, ek[..], sc.val_tmp);
                 if !giok { wcoj_ok = false; break; }
-                if gf {
-                    var p = pac::Pac {};
-                    if !pac::pac_decode(sc.val_tmp[..], p) { wcoj_ok = false; break; }
-                    var nbrs: u32[>..] = [];
-                    pac::pac_to_u32s(p, nbrs);
-                    for nb in nbrs { list_vals.push(nb); }
+                if !gf {
+                    empty_hit = true;
+                    continue;
                 }
-                list_offs.push(list_vals.len);
+                var p = pac::Pac {};
+                if !pac::pac_decode(sc.val_tmp[..], p) { wcoj_ok = false; break; }
+                if empty_hit { continue; }
+                if !have_acc {
+                    pac::pac_copy(acc, p);
+                    have_acc = true;
+                } else {
+                    pac::pac_and(acc, p, acc);
+                }
+                if pac::pac_is_empty(acc) { empty_hit = true; }
             }
             if !wcoj_ok { encode_resp(ST_ERR, req_id, kv.global_lsn, "WCOJ_ERR", tx); continue; }
-            var common: u32[>..] = [];
-            let _ = free_join::leapfrog_intersect_k(list_offs[..], list_vals[..], common);
             var out_b: u8[>..] = [];
-            for id in common { binary::write_u32le(out_b, id); }
+            if have_acc && !empty_hit {
+                var common: u32[>..] = [];
+                pac::pac_to_u32s(acc, common);
+                for id in common { binary::write_u32le(out_b, id); }
+            }
             encode_resp(ST_OK, req_id, kv.global_lsn, out_b[..], tx);
         } else if op == OP_SEARCH_INDEX {
             if key.len == 0 || val.len < 5 || wire_is_reserved_key(key) {

@@ -131,27 +131,23 @@ fn leapfrog_intersect3(a: const u32[:], b: const u32[:], c: const u32[:], out: u
     return out.len;
 }
 
-// Generic K-way Leapfrog intersection over CSR-packed sorted lists `(list_offs, list_vals)`.
-fn leapfrog_intersect_k(list_offs: const i64[:], list_vals: const u32[:], out: u32[>..]&) -> i64 {
-    out.clear();
-    let k = list_offs.len - 1;
-    if k <= 0 { return 0; }
-    if k == 1 {
-        let s0 = list_offs[0];
-        let e0 = list_offs[1];
-        if s0 < 0 || e0 < s0 || e0 > list_vals.len { return 0; }
-        for i in s0..e0 { out.push(list_vals[i]); }
-        return out.len;
-    }
-    var pos: i64[>..] = [];
-    var ends: i64[>..] = [];
-    for i in 0..k {
-        let s = list_offs[i];
-        let e = list_offs[i + 1];
-        if s < 0 || e < s || e > list_vals.len { return 0; }
-        if s >= e { return 0; }
-        pos.push(s);
-        ends.push(e);
+fn leapfrog_intersect_k_buf(list_vals: const u32[:], starts: i64[:], pos: i64[:], ends: i64[:],
+                            k: i64, out: u32[>..]&) -> i64 {
+    // Insertion-sort lists by ascending cardinality so the smallest list drives seeks first.
+    for i in 1..k {
+        let ks = starts[i];
+        let ke = ends[i];
+        let klen = ke - ks;
+        var j = i;
+        while j > 0 && (ends[j - 1] - starts[j - 1]) > klen {
+            starts[j] = starts[j - 1];
+            pos[j] = pos[j - 1];
+            ends[j] = ends[j - 1];
+            j -= 1;
+        }
+        starts[j] = ks;
+        pos[j] = ks;
+        ends[j] = ke;
     }
     loop {
         var mn = list_vals[pos[0]];
@@ -170,7 +166,7 @@ fn leapfrog_intersect_k(list_offs: const i64[:], list_vals: const u32[:], out: u
         } else {
             for i in 0..k {
                 if list_vals[pos[i]] < mx {
-                    let s = list_offs[i];
+                    let s = starts[i];
                     let e = ends[i];
                     let rel = gallop_lb_u32(list_vals[s..e], pos[i] - s + 1, mx);
                     pos[i] = s + rel;
@@ -182,21 +178,71 @@ fn leapfrog_intersect_k(list_offs: const i64[:], list_vals: const u32[:], out: u
     return out.len;
 }
 
-// Builds a directed/oriented sorted CSR graph (`u < v` orientation for exact 1x-per-triangle WCOJ enumeration!)
-// from undirected edge list `(eu, ev)`.
+// Generic K-way Leapfrog intersection over CSR-packed sorted lists `(list_offs, list_vals)`.
+// `53C-GRAPH-JTMS-V3`: Stack-resident zero-alloc path (`k <= 32`) sorted by ascending cardinality!
+fn leapfrog_intersect_k(list_offs: const i64[:], list_vals: const u32[:], out: u32[>..]&) -> i64 {
+    out.clear();
+    let k = list_offs.len - 1;
+    if k <= 0 { return 0; }
+    if k == 1 {
+        let s0 = list_offs[0];
+        let e0 = list_offs[1];
+        if s0 < 0 || e0 < s0 || e0 > list_vals.len { return 0; }
+        for i in s0..e0 { out.push(list_vals[i]); }
+        return out.len;
+    }
+    if k <= 32 {
+        var starts: i64[32] = [0; 32];
+        var pos:    i64[32] = [0; 32];
+        var ends:   i64[32] = [0; 32];
+        for i in 0..k {
+            let s = list_offs[i];
+            let e = list_offs[i + 1];
+            if s < 0 || e < s || e > list_vals.len || s >= e { return 0; }
+            starts[i] = s;
+            pos[i] = s;
+            ends[i] = e;
+        }
+        return leapfrog_intersect_k_buf(list_vals, starts[0..k], pos[0..k], ends[0..k], k, out);
+    }
+    var starts_d: i64[>..] = [];
+    var pos_d:    i64[>..] = [];
+    var ends_d:   i64[>..] = [];
+    for i in 0..k {
+        let s = list_offs[i];
+        let e = list_offs[i + 1];
+        if s < 0 || e < s || e > list_vals.len || s >= e { return 0; }
+        starts_d.push(s);
+        pos_d.push(s);
+        ends_d.push(e);
+    }
+    return leapfrog_intersect_k_buf(list_vals, starts_d[..], pos_d[..], ends_d[..], k, out);
+}
+
+// Builds a Chiba-Nishizeki degree-oriented sorted CSR graph (`deg(u) < deg(v) || (deg(u) == deg(v) && u < v)`)
+// from undirected edge list `(eu, ev)`: bounds out-degree by $O(\sqrt{E})$ for exact 1x-per-triangle WCOJ!
 fn build_oriented_csr(n_nodes: i64, eu: const u32[:], ev: const u32[:],
                       off_out: i64[>..]&, dst_out: u32[>..]&) {
     off_out.clear();
     dst_out.clear();
     if n_nodes <= 0 { off_out.push(0); return; }
     let m = min(eu.len, ev.len);
+    var udeg: i64[>..] = [];
+    udeg.resize(n_nodes, 0);
+    for i in 0..m {
+        let u = eu[i] as i64;
+        let v = ev[i] as i64;
+        if u == v || u < 0 || v < 0 || u >= n_nodes || v >= n_nodes { continue; }
+        udeg[u] += 1;
+        udeg[v] += 1;
+    }
     var deg: i64[>..] = [];
     deg.resize(n_nodes, 0);
     for i in 0..m {
         var u = eu[i] as i64;
         var v = ev[i] as i64;
         if u == v || u < 0 || v < 0 || u >= n_nodes || v >= n_nodes { continue; }
-        if u > v { let t = u; u = v; v = t; }
+        if udeg[u] > udeg[v] || (udeg[u] == udeg[v] && u > v) { let t = u; u = v; v = t; }
         deg[u] += 1;
     }
     var cur: i64 = 0;
@@ -209,7 +255,7 @@ fn build_oriented_csr(n_nodes: i64, eu: const u32[:], ev: const u32[:],
         var u = eu[i] as i64;
         var v = ev[i] as i64;
         if u == v || u < 0 || v < 0 || u >= n_nodes || v >= n_nodes { continue; }
-        if u > v { let t = u; u = v; v = t; }
+        if udeg[u] > udeg[v] || (udeg[u] == udeg[v] && u > v) { let t = u; u = v; v = t; }
         dst_out[fill[u]] = v as! u32;
         fill[u] += 1;
     }
@@ -269,9 +315,23 @@ pure fn triangle_delta_edge(sym_off: const i64[:], sym_dst: const u32[:], u: i64
     return weight * leapfrog_count2(sym_dst[u0..u1], sym_dst[v0..v1]);
 }
 
+pure inline fn hj_mix64(x: u32, seed: u64) -> u64 {
+    var h: u64 = x;
+    h ^= seed;
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EB;
+    h ^= h >> 31;
+    return h;
+}
+
 // Low-skew flat open-addressed Hash Join returning matching `(left_idx, right_idx)` pairs for `a[i] == b[j]`.
-fn hash_join_u32_count(a: const u32[:], b: const u32[:]) -> i64 {
+// `53C-GRAPH-JTMS-V3`: Seeded SplitMix64 hash defends against adversarial bucket-collision HashDoS!
+fn hash_join_u32_count(a: const u32[:], b: const u32[:], seed: u64 = 0) -> i64 {
     if a.len == 0 || b.len == 0 { return 0; }
+    let s0: u64 = if seed != 0 { seed } else { (clock_ns() as! u64) ^ 0x9E3779B97F4A7C15 };
+    let hseed: u64 = if s0 != 0 { s0 } else { 0x9E3779B97F4A7C15 };
     // Build on smaller side!
     let build = if a.len <= b.len { a } else { b };
     let probe = if a.len <= b.len { b } else { a };
@@ -283,7 +343,7 @@ fn hash_join_u32_count(a: const u32[:], b: const u32[:]) -> i64 {
     keys.resize(cap, 0);
     cnts.resize(cap, 0);
     for x in build {
-        var h = ((x as u64) * 0x9E3779B97F4A7C15) ^ ((x as u64) >> 16);
+        let h = hj_mix64(x, hseed);
         var p = (h & mask) as! i64;
         loop {
             if cnts[p] == 0 {
@@ -300,7 +360,7 @@ fn hash_join_u32_count(a: const u32[:], b: const u32[:]) -> i64 {
     }
     var matches: i64 = 0;
     for y in probe {
-        var h = ((y as u64) * 0x9E3779B97F4A7C15) ^ ((y as u64) >> 16);
+        let h = hj_mix64(y, hseed);
         var p = (h & mask) as! i64;
         loop {
             if cnts[p] == 0 { break; }

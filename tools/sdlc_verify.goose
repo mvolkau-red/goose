@@ -253,66 +253,6 @@ fn run_cross_axis_anomaly_joins(snap: const CapSnapshot&, report: u8[>..]&, skip
     return hot_blindspots, dormant_rot;
 }
 
-pure fn utf8_trunc(s: const u8[:], max_b: i64) -> const u8[:] {
-    if s.len <= max_b { return s; }
-    var n = max_b;
-    while n > 0 && (s[n] & 0xC0) == 0x80 { n -= 1; }
-    return s[..n];
-}
-
-// BLAKE3-deduped `.gfork/mem/inbox/` FRICTION emitter for all-axis verification failures (`53B-CEX-FLYWHEEL`).
-// todo: @clean hoist shared helper into `gfork_mem::sdlc_emit_friction_dedup` when touching `packages/gfork_mem/`.
-fn emit_verif_friction_dedup(root_dir: const u8[:], axis: const u8[:], kind: const u8[:],
-                             target: const u8[:], detail: const u8[:], out_id: u8[>..]&) -> bool {
-    out_id.clear();
-    var mat: u8[>..] = [];
-    format(mat, axis, "|", kind, "|", target, "|", detail);
-    let dig = blake3::hash(mat[..]);
-    out_id.append("friction:verif:");
-    let hex_digs: const u8[:] = "0123456789abcdef";
-    for k in 0..6 {
-        let b = dig[k];
-        out_id.push(hex_digs[((b >> 4) & 15) as i64]);
-        out_id.push(hex_digs[(b & 15) as i64]);
-    }
-    var needle: u8[>..] = [];
-    format(needle, "\"id\":\"", out_id[..], "\"");
-    var log_p: u8[>..] = [];
-    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
-    var raw: u8[>..] = [];
-    if file_exists(log_p[..]) && read_file(log_p[..], raw) && find_bytes(raw[..], needle[..]) >= 0 {
-        return false;
-    }
-    var inbox_d: u8[>..] = [];
-    fs::join(inbox_d, root_dir, ".gfork/mem/inbox");
-    var fl: u8[>..] = [];
-    var dup = false;
-    if list_dir(inbox_d[..], fl) {
-        each_split(fl[..], '\n') { nm_raw =>
-            if !dup {
-                let nm = trim(nm_raw);
-                if ends_with(nm, ".ev.jsonl") {
-                    var fp: u8[>..] = []; fs::join(fp, inbox_d[..], nm);
-                    var fb: u8[>..] = [];
-                    if read_file(fp[..], fb) && find_bytes(fb[..], needle[..]) >= 0 { dup = true; }
-                }
-            }
-        };
-    }
-    if dup { return false; }
-    var ev = gfork_mem::SdlcEvent {};
-    ev.kind.append("FRICTION");
-    ev.id.append(out_id[..]);
-    ev.status.append("PROPOSED");
-    ev.actor.append("sdlc_verify");
-    ev.tier.append("verifier");
-    ev.hlc = gfork_mem::sdlc_now_ms();
-    format(ev.title, "[", axis, "] ", kind, " on ", target);
-    format(ev.summary, kind, " (", axis, ", ", target, "): ", utf8_trunc(detail, 240));
-    var eh: u8[>..] = [];
-    return gfork_mem::sdlc_emit_inbox(root_dir, ev, eh);
-}
-
 // O(V+E) BFS shortest call-path blame over canonical `stdlib/csr.goose` (`53B-CSR-VERIFY-BLAME`).
 fn find_cap_blame_path_csr(snap: const CapSnapshot&, g: const csr::CsrSlice<u32>&,
                            gs: csr::GraphScratch&, start_idx: i64, new_bits: u64,
@@ -606,8 +546,8 @@ fn run_self_test() -> bool {
     let _ = fs::make_dirs(ftmp[..]);
     var fid_a: u8[>..] = [];
     var fid_b: u8[>..] = [];
-    let ok_fa = emit_verif_friction_dedup(ftmp[..], "static", "HOT_PATH_PROOF_BLINDSPOT", "hot_bad", "kept_checks=2", fid_a);
-    let ok_fb = emit_verif_friction_dedup(ftmp[..], "static", "HOT_PATH_PROOF_BLINDSPOT", "hot_bad", "kept_checks=2", fid_b);
+    let ok_fa = gfork_mem::sdlc_emit_friction_dedup(ftmp[..], "static", "HOT_PATH_PROOF_BLINDSPOT", "hot_bad", "kept_checks=2", fid_a);
+    let ok_fb = gfork_mem::sdlc_emit_friction_dedup(ftmp[..], "static", "HOT_PATH_PROOF_BLINDSPOT", "hot_bad", "kept_checks=2", fid_b);
     let _ = fs::remove_tree(ftmp[..]);
     if !ok_fa || ok_fb || fid_a[..] != fid_b[..] || !starts_with(fid_a[..], "friction:verif:") {
         return false;
@@ -784,7 +724,7 @@ fn main() {
                                 "DORMANT_PROOF_ROT"
                             };
                             var fid: u8[>..] = [];
-                            let _ = emit_verif_friction_dedup(friction_root[..], "anomaly", akind, tf, aln, fid);
+                            let _ = gfork_mem::sdlc_emit_friction_dedup(friction_root[..], "anomaly", akind, tf, aln, fid);
                         }
                     };
                 }
@@ -896,7 +836,7 @@ fn main() {
                             let ln = trim(ln_raw);
                             if find_bytes(ln, "error:") >= 0 || find_bytes(ln, "vacuously") >= 0 ||
                                find_bytes(ln, "contradicting") >= 0 {
-                                format(agent_diag, "FAIL check ", utf8_trunc(ln, 120), "\n");
+                                format(agent_diag, "FAIL check ", ln[..gfork_mem::utf8_floor_cut(ln, 120)], "\n");
                                 picked = true;
                             }
                         }
@@ -909,7 +849,7 @@ fn main() {
                     each_split(strm, '\n') { ln_raw =>
                         let ln = trim(ln_raw);
                         if find_bytes(ln, "vacuously") >= 0 || find_bytes(ln, "contradicting lines:") >= 0 {
-                            format(agent_diag, "WARN vacuous ", utf8_trunc(ln, 120), "\n");
+                            format(agent_diag, "WARN vacuous ", ln[..gfork_mem::utf8_floor_cut(ln, 120)], "\n");
                         }
                     };
                 }
@@ -922,7 +862,7 @@ fn main() {
         var fid_s: u8[>..] = [];
         let fk: const u8[:] = if bidi_hits > 0 { "BIDI_TROJAN" } else if fmt_fails > 0 { "FORMAT_FAIL" } else { "CHECK_FAIL" };
         let ft: const u8[:] = if files_scan.len > 0 { files_scan[0] } else { "workspace" };
-        let _ = emit_verif_friction_dedup(friction_root[..], "static", fk, ft, notes_buf[..], fid_s);
+        let _ = gfork_mem::sdlc_emit_friction_dedup(friction_root[..], "static", fk, ft, notes_buf[..], fid_s);
     }
     var pay: u8[>..] = [];
     format(pay, "{\"schema\":\"gfork.sdlc_verify.v1\",\"ok\":", if ok_all { "true" } else { "false" },
@@ -943,7 +883,7 @@ fn main() {
             if bidi_hits > 0 || fmt_fails > 0 {
                 each_split(notes_buf[..], '\n') { nln_raw =>
                     let nln = trim(nln_raw);
-                    if nln.len > 0 { print("FAIL ", utf8_trunc(nln, 120)); }
+                    if nln.len > 0 { print("FAIL ", nln[..gfork_mem::utf8_floor_cut(nln, 120)]); }
                 };
             }
             if agent_diag.len > 0 { write_stdout(agent_diag[..]); }

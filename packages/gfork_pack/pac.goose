@@ -570,6 +570,140 @@ simd fn bmp_binop_u64x4(wa: u64[:], wb: const u64[:], op: i64) {
     }
 }
 
+// `53C-GRAPH-JTMS-V3`: Canonical direct emitter for `1 <= card <= PAC_MAX_ARRAY` sorted `u16` hits (`ARRAY` or `RUN`, 0 bitmap unpack!).
+fn pac_push_sorted_u16_hits(p: Pac&, hi: u16, hits: const u16[:], n_runs: i64) {
+    let card = hits.len;
+    if card <= 0 { return; }
+    assert(card <= PAC_MAX_ARRAY);
+    let tag = choose_canonical_tag(card, n_runs);
+    let off = p.data.len as! i32;
+    if tag == PAC_TAG_RUN {
+        var i: i64 = 0;
+        while i < card {
+            let st = hits[i];
+            var j = i + 1;
+            while j < card {
+                let prev_v: i64 = hits[j - 1];
+                let cur_v: i64 = hits[j];
+                if cur_v != prev_v + 1 { break; }
+                j += 1;
+            }
+            binary::write_u16le(p.data, st);
+            binary::write_u16le(p.data, hits[j - 1] - st);
+            i = j;
+        }
+    } else {
+        for i in 0..card { binary::write_u16le(p.data, hits[i]); }
+    }
+    let clen = (p.data.len as! i32) - off;
+    p.chunks.push(PacChunk { hi: hi, tag: tag, pad0: 0, card: card as! u32, off: off, len: clen });
+}
+
+fn pac_and_array_array(a_data: const u8[:], ca: PacChunk, b_data: const u8[:], cb: PacChunk,
+                       hits: u16[:]) -> i64, i64 {
+    let ao: i64 = ca.off;
+    let na: i64 = (ca.len as i64) >> 1;
+    let bo: i64 = cb.off;
+    let nb: i64 = (cb.len as i64) >> 1;
+    var ia: i64 = 0;
+    var ib: i64 = 0;
+    var cnt: i64 = 0;
+    var runs: i64 = 0;
+    while ia < na && ib < nb && cnt < hits.len {
+        let va = binary::u16le(a_data, ao + ia * 2);
+        let vb = binary::u16le(b_data, bo + ib * 2);
+        if va == vb {
+            let va_i: i64 = va;
+            if cnt == 0 {
+                runs += 1;
+            } else {
+                let pv_i: i64 = hits[cnt - 1];
+                if va_i != pv_i + 1 { runs += 1; }
+            }
+            hits[cnt] = va;
+            cnt += 1;
+            ia += 1;
+            ib += 1;
+        } else if va < vb {
+            ia += 1;
+        } else {
+            ib += 1;
+        }
+    }
+    return cnt, runs;
+}
+
+fn pac_and_array_bitmap(arr_data: const u8[:], ca: PacChunk, bmp_data: const u8[:], cb: PacChunk,
+                        hits: u16[:]) -> i64, i64 {
+    let ao: i64 = ca.off;
+    let na: i64 = (ca.len as i64) >> 1;
+    let bo: i64 = cb.off;
+    if cb.len != PAC_BMP_BYTES || bo < 0 || bo > bmp_data.len - PAC_BMP_BYTES { return 0, 0; }
+    var cnt: i64 = 0;
+    var runs: i64 = 0;
+    for ia in 0..na {
+        if cnt >= hits.len { break; }
+        let v = binary::u16le(arr_data, ao + ia * 2);
+        let vi: i64 = v;
+        let word = load_le64(bmp_data, bo + (vi >> 6) * 8);
+        if ((word >> ((vi & 63) as! u64)) & 1) != 0 {
+            if cnt == 0 {
+                runs += 1;
+            } else {
+                let pv_i: i64 = hits[cnt - 1];
+                if vi != pv_i + 1 { runs += 1; }
+            }
+            hits[cnt] = v;
+            cnt += 1;
+        }
+    }
+    return cnt, runs;
+}
+
+// Isolated 8 KiB stack-hits helper so `pac_binop` OR/XOR/ANDNOT never zero `hits[4096]`!
+fn pac_and_fast_chunk(a: const Pac&, b: const Pac&, ia: i64, ib: i64, ha: u16, res: Pac&) -> bool {
+    let ca = a.chunks[ia];
+    let cb = b.chunks[ib];
+    if ca.tag == PAC_TAG_ARRAY && cb.tag == PAC_TAG_ARRAY &&
+       ((ca.len as i64) >> 1) <= PAC_MAX_ARRAY && ((cb.len as i64) >> 1) <= PAC_MAX_ARRAY {
+        var hits: u16[4096] = [0; 4096];
+        let cnt, runs = pac_and_array_array(a.data[..], ca, b.data[..], cb, hits[..]);
+        if cnt > 0 { pac_push_sorted_u16_hits(res, ha, hits[0..cnt], runs); }
+        return true;
+    }
+    if ca.tag == PAC_TAG_ARRAY && cb.tag == PAC_TAG_BITMAP &&
+       ((ca.len as i64) >> 1) <= PAC_MAX_ARRAY && cb.len == PAC_BMP_BYTES {
+        var hits: u16[4096] = [0; 4096];
+        let cnt, runs = pac_and_array_bitmap(a.data[..], ca, b.data[..], cb, hits[..]);
+        if cnt > 0 { pac_push_sorted_u16_hits(res, ha, hits[0..cnt], runs); }
+        return true;
+    }
+    if ca.tag == PAC_TAG_BITMAP && cb.tag == PAC_TAG_ARRAY &&
+       ((cb.len as i64) >> 1) <= PAC_MAX_ARRAY && ca.len == PAC_BMP_BYTES {
+        var hits: u16[4096] = [0; 4096];
+        let cnt, runs = pac_and_array_bitmap(b.data[..], cb, a.data[..], ca, hits[..]);
+        if cnt > 0 { pac_push_sorted_u16_hits(res, ha, hits[0..cnt], runs); }
+        return true;
+    }
+    return false;
+}
+
+// Isolated 16 KiB bitmap fallback helper so fast-path `ARRAY ∩ ARRAY` / `ARRAY ∩ BITMAP` never touch `wa`/`wb`!
+fn pac_binop_bmp_chunk(a: const Pac&, b: const Pac&, ia: i64, ib: i64, ha: u16, op: i64, res: Pac&) {
+    var wa: u64[1024] = [0; 1024];
+    var wb: u64[1024] = [0; 1024];
+    load_pac_chunk_or_inline(a, ia, wa[..]);
+    load_pac_chunk_or_inline(b, ib, wb[..]);
+    bmp_binop_u64x4(wa[..], wb[..], op);
+    pac_push_canonical_bmp(res, ha, wa[..]);
+}
+
+fn pac_push_inline_chunk(src: const Pac&, res: Pac&) {
+    var w: u64[1024] = [0; 1024];
+    load_pac_chunk_or_inline(src, 0, w[..]);
+    pac_push_canonical_bmp(res, 0, w[..]);
+}
+
 // Binary op codes: 0=OR, 1=AND, 2=XOR, 3=ANDNOT (100% aliasing-safe for `pac_or(a, b, a)`!).
 fn pac_binop(a: const Pac&, b: const Pac&, op: i64, out: Pac&) {
     assert(op >= 0 && op <= 3);
@@ -585,18 +719,16 @@ fn pac_binop(a: const Pac&, b: const Pac&, op: i64, out: Pac&) {
     var res = Pac {};
     let an = if a.chunks.len > 0 { a.chunks.len } else if a.inline_bits != 0 { 1 } else { 0 };
     let bn = if b.chunks.len > 0 { b.chunks.len } else if b.inline_bits != 0 { 1 } else { 0 };
-    var wa: u64[1024] = [0; 1024];
-    var wb: u64[1024] = [0; 1024];
     var ia: i64 = 0;
     var ib: i64 = 0;
     while ia < an || ib < bn {
         let ha: i64 = if ia < an { if a.chunks.len > 0 { a.chunks[ia].hi } else { 0 } } else { 100000 };
         let hb: i64 = if ib < bn { if b.chunks.len > 0 { b.chunks[ib].hi } else { 0 } } else { 100000 };
         if ha == hb {
-            load_pac_chunk_or_inline(a, ia, wa[..]);
-            load_pac_chunk_or_inline(b, ib, wb[..]);
-            bmp_binop_u64x4(wa[..], wb[..], op);
-            pac_push_canonical_bmp(res, ha as! u16, wa[..]);
+            if !(op == 1 && a.chunks.len > 0 && b.chunks.len > 0 &&
+                 pac_and_fast_chunk(a, b, ia, ib, ha as! u16, res)) {
+                pac_binop_bmp_chunk(a, b, ia, ib, ha as! u16, op, res);
+            }
             ia += 1;
             ib += 1;
         } else if ha < hb {
@@ -604,8 +736,7 @@ fn pac_binop(a: const Pac&, b: const Pac&, op: i64, out: Pac&) {
                 if a.chunks.len > 0 {
                     pac_copy_chunk(res, a.data[..], a.chunks[ia]);
                 } else {
-                    load_pac_chunk_or_inline(a, 0, wa[..]);
-                    pac_push_canonical_bmp(res, 0, wa[..]);
+                    pac_push_inline_chunk(a, res);
                 }
             }
             ia += 1;
@@ -614,8 +745,7 @@ fn pac_binop(a: const Pac&, b: const Pac&, op: i64, out: Pac&) {
                 if b.chunks.len > 0 {
                     pac_copy_chunk(res, b.data[..], b.chunks[ib]);
                 } else {
-                    load_pac_chunk_or_inline(b, 0, wb[..]);
-                    pac_push_canonical_bmp(res, 0, wb[..]);
+                    pac_push_inline_chunk(b, res);
                 }
             }
             ib += 1;
@@ -676,21 +806,46 @@ fn pac_subset(a: const Pac&, b: const Pac&) -> bool {
     return true;
 }
 
-// Zero-heap-alloc short-circuiting intersection test.
+fn pac_intersects_array_bitmap(arr_data: const u8[:], ca: PacChunk, bmp_data: const u8[:], cb: PacChunk) -> bool {
+    let ao: i64 = ca.off;
+    let na: i64 = (ca.len as i64) >> 1;
+    let bo: i64 = cb.off;
+    if cb.len != PAC_BMP_BYTES || bo < 0 || bo > bmp_data.len - PAC_BMP_BYTES { return false; }
+    for p1 in 0..na {
+        let vi: i64 = binary::u16le(arr_data, ao + p1 * 2);
+        if ((load_le64(bmp_data, bo + (vi >> 6) * 8) >> ((vi & 63) as! u64)) & 1) != 0 { return true; }
+    }
+    return false;
+}
+
+fn pac_intersects_inline_chunk(inline_bits: u64, data: const u8[:], c: PacChunk) -> bool {
+    var w: u64[1024] = [0; 1024];
+    chunk_unpack_bmp(data, c, w[..]);
+    return (inline_bits & w[0]) != 0;
+}
+
+fn pac_intersects_bmp_fallback(a_data: const u8[:], ca: PacChunk, b_data: const u8[:], cb: PacChunk) -> bool {
+    var wa: u64[1024] = [0; 1024];
+    var wb: u64[1024] = [0; 1024];
+    chunk_unpack_bmp(a_data, ca, wa[..]);
+    chunk_unpack_bmp(b_data, cb, wb[..]);
+    for k in 0..PAC_BMP_WORDS {
+        if (wa[k] & wb[k]) != 0 { return true; }
+    }
+    return false;
+}
+
+// Zero-heap-alloc short-circuiting intersection test (0 KiB stack bitmap unpack on `ARRAY∩ARRAY` / `ARRAY∩BITMAP`!).
 fn pac_intersects(a: const Pac&, b: const Pac&) -> bool {
     if pac_is_empty(a) || pac_is_empty(b) { return false; }
     if a.chunks.len == 0 && b.chunks.len == 0 { return (a.inline_bits & b.inline_bits) != 0; }
-    var wa: u64[1024] = [0; 1024];
-    var wb: u64[1024] = [0; 1024];
     if a.chunks.len == 0 {
         if b.chunks[0].hi != 0 { return false; }
-        chunk_unpack_bmp(b.data[..], b.chunks[0], wb[..]);
-        return (a.inline_bits & wb[0]) != 0;
+        return pac_intersects_inline_chunk(a.inline_bits, b.data[..], b.chunks[0]);
     }
     if b.chunks.len == 0 {
         if a.chunks[0].hi != 0 { return false; }
-        chunk_unpack_bmp(a.data[..], a.chunks[0], wa[..]);
-        return (wa[0] & b.inline_bits) != 0;
+        return pac_intersects_inline_chunk(b.inline_bits, a.data[..], a.chunks[0]);
     }
     var ia: i64 = 0;
     var ib: i64 = 0;
@@ -699,11 +854,32 @@ fn pac_intersects(a: const Pac&, b: const Pac&) -> bool {
         let hb = b.chunks[ib].hi;
         if ha < hb { ia += 1; continue; }
         if hb < ha { ib += 1; continue; }
-        chunk_unpack_bmp(a.data[..], a.chunks[ia], wa[..]);
-        chunk_unpack_bmp(b.data[..], b.chunks[ib], wb[..]);
-        for k in 0..PAC_BMP_WORDS {
-            if (wa[k] & wb[k]) != 0 { return true; }
+        let ca = a.chunks[ia];
+        let cb = b.chunks[ib];
+        if ca.tag == PAC_TAG_ARRAY && cb.tag == PAC_TAG_ARRAY {
+            let ao: i64 = ca.off; let na: i64 = (ca.len as i64) >> 1;
+            let bo: i64 = cb.off; let nb: i64 = (cb.len as i64) >> 1;
+            var p1: i64 = 0; var p2: i64 = 0;
+            while p1 < na && p2 < nb {
+                let v1 = binary::u16le(a.data[..], ao + p1 * 2);
+                let v2 = binary::u16le(b.data[..], bo + p2 * 2);
+                if v1 == v2 { return true; }
+                if v1 < v2 { p1 += 1; } else { p2 += 1; }
+            }
+            ia += 1; ib += 1;
+            continue;
         }
+        if ca.tag == PAC_TAG_ARRAY && cb.tag == PAC_TAG_BITMAP && cb.len == PAC_BMP_BYTES {
+            if pac_intersects_array_bitmap(a.data[..], ca, b.data[..], cb) { return true; }
+            ia += 1; ib += 1;
+            continue;
+        }
+        if ca.tag == PAC_TAG_BITMAP && cb.tag == PAC_TAG_ARRAY && ca.len == PAC_BMP_BYTES {
+            if pac_intersects_array_bitmap(b.data[..], cb, a.data[..], ca) { return true; }
+            ia += 1; ib += 1;
+            continue;
+        }
+        if pac_intersects_bmp_fallback(a.data[..], ca, b.data[..], cb) { return true; }
         ia += 1;
         ib += 1;
     }

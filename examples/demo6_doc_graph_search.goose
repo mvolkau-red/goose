@@ -1,4 +1,4 @@
-import std, os, fs, proc, sim, binary, doc, storage_sim, gfork_core, gfork_kv, tcp, gfork_cluster.gfork_wire;
+import std, os, fs, proc, sim, binary, doc, storage_sim, gfork_core, gfork_kv, tcp, gfork_cluster.gfork_wire, gfork_mem.ppr_graph, gfork_pack.free_join;
 
 #doc"""
 Flagship Vertical Pack 2 (`GforkDocGraph`): Unified Document (JSONB) + Graph (PAC + WCOJ) +
@@ -133,6 +133,37 @@ fn verify_connect_json_local(db_path: const u8[:]) {
         kv, core, dev, s, "/gfork.doc.v1.DocGraphService/Search",
         "{\"index\":\"docs\",\"query\":\"gfork graphrag\"}", status, resp));
     assert(status == 200 && find_bytes(resp[..], "\"docs\":[30]") >= 0);
+
+    // Stage 53C (`53C-GRAPH-JTMS-V3`): Incremental `triangle_delta_edge` + 2-hop ReBAC `prop_graph_rebac_allow`!
+    let eu: u32[5] = [0, 1, 0, 1, 2];
+    let ev: u32[5] = [1, 2, 2, 3, 3];
+    var o_off: i64[>..] = []; var o_dst: u32[>..] = [];
+    free_join::build_oriented_csr(4, eu[..], ev[..], o_off, o_dst);
+    let base_tri = free_join::triangle_count_wcoj(o_off[..], o_dst[..]);
+    assert(base_tri == 2); // {0,1,2} and {1,2,3}
+    // Symmetric sorted CSR for delta-triangle when adding/removing edge (0, 3): common nbrs {1, 2} -> +2 / -2!
+    let sym_off: i64[5] = [0, 2, 5, 8, 10];
+    let sym_dst: u32[10] = [1, 2, 0, 2, 3, 0, 1, 3, 1, 2];
+    let dt_add = free_join::triangle_delta_edge(sym_off[..], sym_dst[..], 0, 3, 1);
+    let dt_del = free_join::triangle_delta_edge(sym_off[..], sym_dst[..], 0, 3, -1);
+    let eu2: u32[6] = [0, 1, 0, 1, 2, 0];
+    let ev2: u32[6] = [1, 2, 2, 3, 3, 3];
+    free_join::build_oriented_csr(4, eu2[..], ev2[..], o_off, o_dst);
+    assert(dt_add == 2 && dt_del == -2 && free_join::triangle_count_wcoj(o_off[..], o_dst[..]) == base_tri + dt_add);
+
+    // 2-hop ReBAC authorization over durable `PropGraph` (user=1 --MEMBER(10)--> group=2 --READ(20)--> doc=3)!
+    var pg = gfork_mem::PropGraph {};
+    gfork_mem::prop_graph_init(pg, 4);
+    let _, ok_e1 = gfork_mem::prop_graph_put_edge(pg, core, dev, s, 1, 2, 10);
+    let _, ok_e2 = gfork_mem::prop_graph_put_edge(pg, core, dev, s, 2, 3, 20);
+    assert(ok_e1 && ok_e2);
+    assert(gfork_mem::prop_graph_rebac_allow(pg, 1, 3, 10, 20));
+    assert(!gfork_mem::prop_graph_rebac_allow(pg, 0, 3, 10, 20));
+    gfork_mem::prop_graph_compact_cold(pg);
+    assert(gfork_mem::prop_graph_rebac_allow(pg, 1, 3, 10, 20));
+    // Live revoke (uncompacted tombstone) MUST deny immediately!
+    let _, ok_rev = gfork_mem::prop_graph_del_edge(pg, core, dev, s, 1, 2, 10);
+    assert(ok_rev && !gfork_mem::prop_graph_rebac_allow(pg, 1, 3, 10, 20));
 }
 
 fn main() {
