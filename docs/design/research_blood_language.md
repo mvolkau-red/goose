@@ -1,5 +1,10 @@
 # Research Report: The Blood Programming Language — Architecture, Speed & Benchmarks
 
+> [!WARNING]
+> **Errata & Supersession (`2026-12-25`)**: This Dec 12 note **conflated two unrelated projects named Blood** — academic **`jkindrix/blood`** (Vale-style 128-bit generational fat pointers / CBGR, Koka algebraic effects `perform`/`resume`, Julia multiple dispatch, Unison content-addressed code) and **`anomalyco/blood`** (`v0.0.23`, Dec 25, 2026, 11k+ stars: compile-time origin-inferred ownership with no 128-bit generational pointers, static `needs`/`fails`/`provide` capabilities, runtime-trap `requires`/`ensures`, LLVM backend, 3.6M-LOC monorepo, `bgrep`/`bfd`/`bdu`/`bjq`/`bawk`, `anomalyco/blood-benchmarks`).
+>
+> **Superseded by [`docs/design/research_blood_lang_v023_and_benchmarks.md`](research_blood_lang_v023_and_benchmarks.md)** for the verified `anomalyco/blood v0.0.23` architecture audit and live trick-free dual-silicon (Intel i9-8950HK WSL2 + bare-metal AMD EPYC-Rome Zen 2 `perf stat`) head-to-head benchmarks against Gfork.
+
 **Date**: 2026-12-12  
 **Subject**: Blood (`blood-lang.org` · `github.com/anomalyco/blood` · `github.com/jkindrix/blood`)  
 **License**: MIT  

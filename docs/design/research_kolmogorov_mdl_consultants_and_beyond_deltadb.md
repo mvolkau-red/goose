@@ -33,7 +33,7 @@ Zed's DeltaDB captures editor keystrokes/buffer diffs supervised only by noisy *
 flowchart TB
     subgraph PROD["Live Agentic SDLC Loop (Frozen Layer 0 Referee - 0% Trust in Learners)"]
         ACT["Agents: Implementor + /btw Researcher + Independent Verifier"]
-        L0["Layer-0 Ground Truth: GFTBLv1 Slab, unslop, Mutants, TLA+, MetalCaps, Human fold/kill"]
+        L0["Layer-0 Ground Truth: GFTBLv1 Slab, unslop, Mutants, TLA+, MetalCaps, Human apply/drop/revive"]
     end
 
     subgraph STORE["Beyond-Zed-DeltaDB Immutable Episode Store (.gfork/episodes/ + .gfork/cas/)"]
@@ -45,7 +45,7 @@ flowchart TB
 
     subgraph CONS["3 Competing Pure-Goose Consultant Variants (.gfm v2 .rodata - Strictly Advisory!)"]
         VA["Variant A: KOLMO-UNSLOP (LOO-pruned MDL/Unslop value scorer)"]
-        VB["Variant B: SILICON-CROWN (MetalCaps roofline + CROWN cliff/tombstone veto)"]
+        VB["Variant B: SILICON-CROWN (MetalCaps roofline + CROWN cliff/regime-scoped drop veto)"]
         VC["Variant C: META-IT (Kolmogorov mi_pre_bits + compression progress -> EFT-TRM at N>=500)"]
     end
 
@@ -79,19 +79,30 @@ All 3 variants run 100% in pure Goose using existing repo modules (`gfork_ml`, `
 
 | Variant | Day-1 Shadow Form (`53A`, Empirically Survived!) | Scale-Up Form (`54B`, Only If `MagSaviW >= 100` Beats Day-1!) | Existing Reused Gfork Primitives |
 | :--- | :--- | :--- | :--- |
-| **A — `KOLMO-UNSLOP`** *(Code compression & `unslop` value)* | **3-feature LOO-pruned MDL model (`16 B`)**: `[bits_per_loc, cond_new_bits, prior_churn]` + `AntiGolfReport` | `RffSurrogate` (`GP-MDL` `delta_k > 2.0`) + `16→16→3` `.gfm` v2 `Q8_0` (`548 B`, `0.25–0.6 µs`) | `stdlib/{zstd,lz4}`, `code_features.goose`, `sketch.goose`, `smoothe.goose`, `unslop_pack.goose`, `superopt_core.goose` |
-| **B — `SILICON-CROWN`** *(Metal sympathy & perf-as-enabler)* | **Linear `MetalCaps` scorer (`68 B`)** + deterministic `mem_is_perf_tombstoned` & `!opcache_ok` cliff veto (auto-extracted from `GFTBLv1` + `sympathy`) | `RevTape` 12-param physics residual + `CROWN`/`SDP-CROWN` `16→32→4` `.gfm` v2 (`944 B` FP8 / `2.8 KiB` `F32X8`×8, `50–100 ns/cand`) | `stdlib/prof.goose`, `tools/{metal_probe,sympathy,tune}.goose`, `branch_policy.goose`, `ad.goose`, `continual.goose`, `kernels.goose` |
-| **C — `META-IT`** *(Cross-cone generalization & finding `it`)* | **2-feature monotonic Kolmogorov prior (`8 B`)**: `[mi_pre_bits (ρ=+0.886), generic_density]` + `del_ratio` | `SepCmaEs` + `DroHedge` + `12→16→4` `INT4` + contractive `TRM` (`trm_contractive_step4_f64`) + `EftPrior192` (`696 B`, `<1.5 µs`) | `qd_hunt.goose`, `kernels.goose`, `mobo.goose`, `bandit.goose`, `ppr_graph.goose`, `sem_merge.goose` |
+| **A — `KOLMO-UNSLOP`** *(Code compression, `unslop` & supersession yield)* | **3-feature LOO-pruned MDL model (`16 B`)**: `[bits_per_loc, cond_new_bits, prior_churn]` + `supersession_yield` (`deleted_ad_hoc/added_general`) + `AntiGolfReport` | `RffSurrogate` (`GP-MDL` `delta_k > 2.0`) + `16→16→3` `.gfm` v2 `Q8_0` (`548 B`, `0.25–0.6 µs`) | `stdlib/{zstd,lz4}`, `code_features.goose`, `sketch.goose`, `smoothe.goose`, `unslop_pack.goose`, `superopt_core.goose` |
+| **B — `SILICON-CROWN`** *(Metal sympathy & perf-as-enabler, no bench-tricking)* | **Linear `MetalCaps` scorer (`68 B`)** + regime-scoped `drop(reason, hw_caps)` & `!opcache_ok` cliff veto (revivable if silicon changes!) | `RevTape` 12-param physics residual + `CROWN`/`SDP-CROWN` `16→32→4` `.gfm` v2 (`944 B` FP8 / `2.8 KiB` `F32X8`×8, `50–100 ns/cand`) | `stdlib/prof.goose`, `tools/{metal_probe,sympathy,tune}.goose`, `branch_policy.goose`, `ad.goose`, `continual.goose`, `kernels.goose` |
+| **C — `META-IT`** *(Cross-cone generalization, DX 95/5 & revival detection)* | **2-feature monotonic Kolmogorov prior (`8 B`)**: `[mi_pre_bits (ρ=+0.886), generic_density]` + `DX 95/5` balance + revival-unlock detector on `DROPPED` ideas | `SepCmaEs` + `DroHedge` + `12→16→4` `INT4` + contractive `TRM` (`trm_contractive_step4_f64`) + `EftPrior192` (`696 B`, `<1.5 µs`) | `qd_hunt.goose`, `kernels.goose`, `mobo.goose`, `bandit.goose`, `ppr_graph.goose`, `sem_merge.goose` |
 
 ### The 3-Gate Falsifiable Test for "Clicking `it`" (Prequential MDL)
 A candidate learner $M$ beats baseline $M_0$ (and earns active promotion in `54B`) **if and only if ALL 3 pass simultaneously**:
 1. **Net Prequential MDL Compression (`> 0` bits saved)**: $L_{\text{zstd}}(\text{harness}_M) + L_{\text{zstd}}(\theta_M) + \sum_{t=1}^T (-\log_2 p_M(y_t \mid x_t, e_{<t})) < \text{MDL}_{\text{preq}}(M_0; T)$ — the learner must save strictly more blind surprise bits than the compressed bit-cost of its own harness + weights!
 2. **Blind OOD Magnitude-Only `SaviTest`**: `MagSaviW >= 100` ($\alpha = 0.01$) across unseen future phases / disjoint subsystems (`cosine_sim256 < 0.70`) with `0` >5% regressions (plus 5% `Exp3Hedge` IPS exploration so models cannot hide false negatives).
 3. **4-Action Self-Simplifying Harness** (evaluated every 64 episodes & every phase boundary on `Eff(v) = OOD_gain_lcb / (B_0 + harness_bits + model_bits)`):
-   - **(1) Kill & Tombstone** (`Eff <= 0` → `2.7 ns` rollback to `V0` + `perf_lesson1:-:consultant_<v>`),
+   - **(1) Regime-Scoped Drop & Rollback** (`Eff <= 0` → `2.7 ns` rollback to `V0` + `DROPPED(reason, regime_sig={hw_caps, N, primitives_hash})` — automatically re-eligible for revival if silicon, sample size `N`, or primitives change!),
    - **(2) LOO Feature Pruning** (drop any feature with `ΔOOD <= 0`, just as our live run pruned `cone_fanout`!),
-   - **(3) Bit-Width / Architecture Ratchet** (drop MLP → linear / `FP8` → `INT4` unless `MagSaviW` proves the bigger model wins, just as our live run killed `580 B` MLP for `68 B` linear!),
+   - **(3) Bit-Width / Architecture Ratchet** (drop MLP → linear / `FP8` → `INT4` unless `MagSaviW` proves the bigger model wins, just as our live run dropped `580 B` MLP for `68 B` linear!),
    - **(4) Graduation to 0-Bit `V0` Rules** (graduate recurring proven patterns into deterministic Layer-0 `UnslopPack`/`MetalCaps` rules, raising the bar so learners must discover genuinely deeper generalization or shrink to `0` bits!).
+
+### 3.2 Meta-Learning for the Consultants (Hyperparameter Search & 5-Tactic Switching Ladder)
+Beyond scoring 3 fixed learners, **Layer M** actively meta-optimizes *how* the Consultants train and switches tactics automatically when a tactic stalls (`0` external libraries, `0` C++, reusing existing `gfork_opt` + `gfork_tla` primitives!):
+- **Outer-Loop Hyperparameter Meta-Tuner (`packages/gfork_opt/mobo.goose` `MF-MOBO` + `SepCmaEs` + `DroHedge`)**: Sweeps `(lambda_l2, lr, awd_lambda, hid_d, quant_mode, replay_ratio, feature_mask)` strictly on chronological embargoed blind-OOD folds scored by **`MagSaviW` + net Prequential MDL** (never training loss!).
+- **5-Tactic Switching Ladder (`VilleFrustrationStop` + Regime-Scoped `DROPPED` Tactic Table)**: When the active tactic stalls (`OOD_gain_lcb <= 0` or `VilleFrustrationStop` trips), Layer M marks it `DROPPED` **for the current regime `(hw_caps, N, class_balance, drift_rate)`** (revivable when the regime shifts!) and switches automatically to the next orthogonal tactic family:
+  1. **Tactic 1 — Zero/Low-Bit Analytic & Linear + LOO Pruning** (`8 B–68 B`, lowest variance on small `N < 100` — `53A` default!).
+  2. **Tactic 2 — Non-Linear Kernel (`RffSurrogate` + `GP-MDL` transfer gate `delta_k > 2.0`)** (`100 <= N < 300`, no backprop instability).
+  3. **Tactic 3 — Continual Backprop MLP + CROWN (`continual_train_awd_cbp` + `MF-MOBO` hyperparam sweep)** (`N >= 250`, CROWN-certified non-forgetting).
+  4. **Tactic 4 — Gradient-Free Evolutionary (`SepCmaEs` + `DroHedge` worst-slice OOD + contractive `TRM` + `EftPrior192`)** (when gradient methods overfit regime shifts!).
+  5. **Tactic 5 — Pure Symbolic `E-Stitch` LGG / `UnslopPack` Rule Induction** (exits continuous weights completely into discrete algebraic rules when neural models fail to beat `V0`!).
+- **Phasing**: `53A` records `(tactic_id, hyperparams, blind_ood_mag_savi, net_mdl_bits, verdict)` in **Layer M** + wires `VilleFrustrationStop` stall detection (`~15G` in `sdlc_meta.goose`); `Track 54B` activates the full `MF-MOBO` hyperparameter sweep & 5-tactic auto-switcher once `>= 100` post-`52-0` episodes accumulate!
 
 ---
 
@@ -100,8 +111,8 @@ A candidate learner $M$ beats baseline $M_0$ (and earns active promotion in `54B
 ### A. Self-Learning vs Steered Learning Readiness (Honest Scorecard)
 Both **Self-Learning** (`steer_tier == 0`) and **Steered Learning** (`steer_tier == 3 / UserAuthored`) share the exact same `.gfork/episodes/` store and frozen Layer-0 referee, closed by a `~60G` pure-Goose upgrade (`0` C++, `0` new files!):
 - **In `Step 52-0` (`~40G` incremental)**:
-  1. **`CharterWeights` (`20 B` POD)**: `{w_simplicity, w_perf_enabler, w_safety >= 0.20 [hard floor!], w_gen_reuse, w_dx}` in `.gfork/sdlc.jsonl` driving deterministic Step-4 `fold` prioritization (`~10G`).
-  2. **`--teach "<tag>:<why>"` Rationale Capture**: On `fold`/`skip`/`kill`/`amend`, mirrored into `.gfork/episodes/` (`steer_tier: 3`, auto-tombstoning structural kills — `~15G`).
+  1. **`CharterWeights` (`20 B` POD)**: `{w_simplicity, w_perf_enabler, w_safety >= 0.20 [hard floor!], w_gen_reuse, w_dx}` in `.gfork/sdlc.jsonl` driving deterministic Step-4 `apply` prioritization (`~10G`).
+  2. **`--teach "<tag>:<why>"` Rationale Capture**: On `apply`/`drop`/`revive`/`amend` (backward-compatible with `fold`/`skip`/`kill` events!), mirrored into `.gfork/episodes/` (`steer_tier: 3`, recording `drop_reason` + `regime_sig` for future revival — `~15G`).
   3. **Goldratt TOC Drum-Buffer-Rope (`max_wip_per_lane`, `max_verify_queue`)**: Formally proved in [`gfork_sdlc.tla`](gfork_sdlc.tla) (`98,457` states, **`6/6` faults killed** incl. `M_SDLC6_WipFlood`, **`8/8` `@sometimes`**, zero deadlock, `AUDIT_RC=0`!) — prevents fast AI coding from flooding the Verifier Drum (`~15G`).
 - **In `Stage 53A` (`~100G` incremental)**:
   1. **Steered Active Learning (`gmem sdlc ask`, `~35G`)**: `DtAci` + consultant-spread uncertainty trigger (`max(aci_u, cons_u) >= 0.35`) emitting `<= 1` concise `[ASK teach?]` query (`<= 2`/phase — TOC human-attention rope!); **CROWN Non-Forgetting Anchors** pinning `steer_tier == 3` `teach:` episodes into `continual_train_awd_cbp`/`certify_continual_crown` so autonomous updates can NEVER forget a human lesson; `<10 ms` counterfactual **`gmem sdlc leaderboard --what-if-charter=<rev|csv>`** previewing `flipped_decisions` & `teach_anchor_conflicts`!

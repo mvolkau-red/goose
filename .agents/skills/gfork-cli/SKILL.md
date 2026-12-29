@@ -12,7 +12,7 @@ Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PAT
 - **Wake (first command in any session or after `/compact`)**:
   ```bash
   gmem wake --role=implementor --next   # auto-injects CHARTER (<=195 tok) + next top-priority ticket
-  gmem wake --role=researcher           # loads CHARTER + 3-Spectre Trio + active KILL tombstones
+  gmem wake --role=researcher           # loads CHARTER + 3-Spectre Trio + Dropped-For-Now list (pair with `gmem sdlc status`)
   gmem wake --role=verifier             # loads CHARTER + independent verification queue
   ```
 - **Memory & Search**:
@@ -41,9 +41,9 @@ Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PAT
   gmem sdlc charter history
   gmem sdlc charter rollback --by human <rev>
   ```
-- **7-Step Deterministic Auto-Fold & Plan Verification**:
+- **7-Step Deterministic Apply/Drop Auto-Fold & Plan Verification** *(human says `apply` or `apply 1, 3; drop 2`)*:
   ```bash
-  gmem sdlc fold --accept id1,id2 --skip id3 --kill id4 --by human --teach "<tag>:<why>"
+  gmem sdlc fold --accept id1,id2 --skip id3 --kill id4 --by human --teach "<tag>:<why>"   # maps human `apply`/`drop` onto ledger (`53A` adds `apply`/`drop`/`revive` aliases)
   gmem sdlc plan render [--out <file>]
   gmem sdlc plan check                                      # enforces 0 drift, 0 CRLF, 0 mojibake
   ```

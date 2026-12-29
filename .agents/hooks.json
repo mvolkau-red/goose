@@ -1,0 +1,18 @@
+{
+  "gmem-auto-wake": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File hooks/gmem_wake_hook.ps1",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File hooks/gmem_wake_hook.ps1",
+        "timeout": 10
+      }
+    ]
+  }
+}
