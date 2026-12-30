@@ -201,29 +201,9 @@ fn p() -> app::Plugin {
     };
 }
 
-pure fn ct_query_bad_key(args: const u8[:]) -> const u8[:] {
-    var i: i64 = 0;
-    while i < args.len {
-        var in_q = false;
-        var j = i;
-        while j < args.len {
-            let c = args[j];
-            if c == '"' && (j == 0 || args[j - 1] != '\\') { in_q = !in_q; }
-            else if c == ',' && !in_q { break; }
-            j += 1;
-        }
-        let seg = ct_trim(args[i..j]);
-        if seg.len > 0 {
-            let eq = find_byte(seg, '=');
-            if eq <= 0 { return seg; }
-            let k = ct_trim(seg[..eq]);
-            if k != "tables" && k != "fields" && k != "key_eq" && k != "range" && k != "table_ids" && k != "gpu" {
-                return k;
-            }
-        }
-        i = j + 1;
-    }
-    return args[0..0];
+fn ct_query_bad_key(args: const u8[:]) -> const u8[:] {
+    let ks: (const u8[:])[6] = ["tables", "fields", "key_eq", "range", "table_ids", "gpu"];
+    return ct_note_check_keys(args, ks[..]);
 }
 
 fn ct_split_csv(s: const u8[:], out: (const u8[:])[>..]&) {
@@ -444,17 +424,8 @@ pure fn ct_is_allowed_query_primitive(qname: const u8[:]) -> bool {
            qname == "min" || qname == "max" || qname == "abs" || qname == "len";
 }
 
-pure fn ct_resolve_fn_by_target(pool: const u8[:], fns: const DeclFn[:], caller_qname: const u8[:],
-                                target: const u8[:]) -> i64 {
-    for i in 0..fns.len {
-        let fnm = decl_str(pool, fns[i].name);
-        if fnm == target || ct_same_ns_match(caller_qname, fnm, target) { return i; }
-    }
-    return -1;
-}
-
-// Stage 2 (`#check #run`): enforces LOOP-FREE + RECURSION-FREE `#query` functions via iterative
-// 3-color DFS (`0=unvisited, 1=visiting, 2=done`) over BOTH `decl_call_edges()` AND `BODY_CALL`
+// Stage 2 (`#check #run`): enforces LOOP-FREE + RECURSION-FREE `#query` functions via O(V + E) CSR
+// iterative 3-color DFS (`0=unvisited, 1=visiting, 2=done`) over BOTH `decl_call_edges()` AND `BODY_CALL`
 // (catching unspecialized uncalled `#query` callees, indirect calls, and mutual recursion A -> B -> A!).
 fn check_queries() {
     let pool = decl_pool();
@@ -467,11 +438,38 @@ fn check_queries() {
     let edges = decl_call_edges();
     let facc = decl_field_accesses();
     let nf = fns.len;
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], sts[..], [], fns[..]);
+
     var has_loop: u8[>..] = [];
     has_loop.resize(nf, 0);
-    for bn in nodes {
-        if bn.fn_ >= 0 && bn.fn_ < nf && bn.kind == BODY_LOOP {
-            has_loop[bn.fn_] = 1;
+    var node_k: i64[>..] = [];
+    node_k.resize(nodes.len, -1);
+    for ni in 0..nodes.len {
+        let bn = nodes[ni];
+        if bn.fn_ >= 0 && bn.fn_ < nf {
+            if bn.kind == BODY_LOOP { has_loop[bn.fn_] = 1; }
+            else if bn.kind == BODY_CALL { node_k[ni] = bn.fn_; }
+        }
+    }
+    var nd_off: i64[>..] = []; var nd_idx: i64[>..] = [];
+    ct_build_csr_by_id(nf, node_k[..], nd_off, nd_idx);
+
+    var edge_k: i64[>..] = [];
+    edge_k.resize(edges.len, -1);
+    for ei in 0..edges.len {
+        if edges[ei].caller >= 0 && edges[ei].caller < nf && edges[ei].callee >= 0 && edges[ei].callee < nf {
+            edge_k[ei] = edges[ei].caller;
+        }
+    }
+    var ed_off: i64[>..] = []; var ed_idx: i64[>..] = [];
+    ct_build_csr_by_id(nf, edge_k[..], ed_off, ed_idx);
+
+    var fn_read_cnt: i64[>..] = [];
+    fn_read_cnt.resize(nf, 0);
+    for fa in facc {
+        if fa.fn_ >= 0 && fa.fn_ < nf && (fa.access & FIELD_READ) != 0 {
+            fn_read_cnt[fa.fn_] += 1;
         }
     }
 
@@ -482,7 +480,7 @@ fn check_queries() {
     for qn in qnotes {
         let owner = decl_str(pool, qn.owner);
         let file = decl_str(pool, qn.file);
-        if owner.len == 0 || find_byte(owner, '.') >= 0 || !ct_has_fn(pool, fns[..], owner) {
+        if owner.len == 0 || find_byte(owner, '.') >= 0 || di_find_fn_exact(di, pool[..], fns[..], owner) < 0 {
             check_error(file, qn.line, "gfork_query: #query must annotate a function");
             continue;
         }
@@ -517,7 +515,7 @@ fn check_queries() {
         }
         var arg_bad = false;
         for t in tbls {
-            if !ct_is_valid_ident(t) || !ct_has_struct_in_ns(pool, sts[..], owner, t) {
+            if !ct_is_valid_ident(t) || di_find_struct(di, pool[..], sts[..], owner, t) < 0 {
                 check_error(file, qn.line, str("gfork_query: #query `", qname, "` references unknown table `", t, "`")[..]);
                 arg_bad = true;
             }
@@ -584,9 +582,7 @@ fn check_queries() {
                     continue;
                 }
                 color[cur] = 1;
-                for fa in facc {
-                    if fa.fn_ == cur && (fa.access & FIELD_READ) != 0 { field_reads += 1; }
-                }
+                field_reads += fn_read_cnt[cur];
                 st_fn.push(cur);
                 st_out.push(1);
 
@@ -599,25 +595,21 @@ fn check_queries() {
                     check_error(file, qn.line, str("gfork_query: #query `", qname, "` must be loop-free to prevent 1+N traps (found loop in `", cname, "`)")[..]);
                 }
 
-                // Collect callees from both `decl_call_edges` (specialized) AND `BODY_CALL` (unspecialized/indirect)!
+                // Collect callees in O(deg(cur)) via CSR `ed_off`/`nd_off` + O(1) `DeclIndex` lookup!
                 adj.clear();
-                for e in edges {
-                    if e.caller == cur && e.callee >= 0 && e.callee < nf {
-                        adj.push(e.callee);
-                    }
+                for ei in ed_off[cur]..ed_off[cur + 1] {
+                    adj.push(edges[ed_idx[ei]].callee);
                 }
-                for bn in nodes {
-                    if bn.fn_ != cur || bn.kind != BODY_CALL { continue; }
+                for ni in nd_off[cur]..nd_off[cur + 1] {
+                    let bn = nodes[nd_idx[ni]];
                     let tgt = decl_str(pool, bn.target);
-                    // shortcut: expression/field indirect calls emit empty target (caught here); named local/param
-                    // fn-pointer calls emit their local name in `src/comptime.h:501` and are resolved in Stage 36B `effects<F>()`.
                     if tgt.len == 0 {
                         any_err = true;
                         check_error(file, qn.line, str("gfork_query: #query `", qname, "` forbids indirect calls in `", cname, "` (fail-closed)")[..]);
                         continue;
                     }
                     if ct_is_allowed_query_primitive(tgt) { continue; }
-                    let ridx = ct_resolve_fn_by_target(pool, fns[..], cname, tgt);
+                    let ridx = di_find_fn_in_ns(di, pool[..], fns[..], cname, tgt);
                     if ridx >= 0 {
                         var seen_adj = false;
                         for a_id in adj { if a_id == ridx { seen_adj = true; break; } }

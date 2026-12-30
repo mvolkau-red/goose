@@ -80,12 +80,7 @@ pure fn is_valid_qident(s: const u8[:]) -> bool {
     return false;
 }
 
-fn sanitize_ident(s: const u8[:], out: u8[>..]&) {
-    for c in s {
-        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-        out.push(if ok { c } else { '_' });
-    }
-}
+// Uses canonical `ct_sanitize_ident` from `stdlib/comptime.goose`.
 
 // Exact O(log N) overflow-free binary-search shrinker toward 0 (handles `INT64_MIN` & all signed i64).
 // Assumes `F(init_bad) == false`; returns the smallest-magnitude counterexample found in `<= 64` steps.
@@ -175,22 +170,11 @@ pure fn ns_prefix_of(qname: const u8[:]) -> const u8[:] {
 }
 
 // Resolves `<owner_ns>::<arg>` first when `owner` is namespaced and `arg` is bare, then falls back to exact `arg`.
-fn resolve_target_fn(pool: const u8[:], fns: const DeclFn[:],
-                     owner: const u8[:], arg: const u8[:]) -> i64, const u8[:] {
+pure fn resolve_target_fn(di: const DeclIndex&, pool: const u8[:], fns: const DeclFn[:],
+                          owner: const u8[:], arg: const u8[:]) -> i64, const u8[:] {
     if arg.len == 0 { return -1, arg; }
-    let pfx = ns_prefix_of(owner);
-    if pfx.len > 0 && find(arg, "::") < 0 {
-        for fi in 0..fns.len {
-            let nm = decl_str(pool, fns[fi].name);
-            if nm.len == pfx.len + arg.len && nm[..pfx.len] == pfx && nm[pfx.len..] == arg {
-                return fi, nm;
-            }
-        }
-    }
-    for fi in 0..fns.len {
-        let nm = decl_str(pool, fns[fi].name);
-        if nm == arg { return fi, nm; }
-    }
+    let fi = di_find_fn_in_ns(di, pool, fns, owner, arg);
+    if fi >= 0 { return fi, decl_str(pool, fns[fi].name); }
     return -1, arg;
 }
 
@@ -327,6 +311,8 @@ fn emit_proofs() {
     let enums = decl_enums();
     let nvals = decl_note_vals();
     let nflds = decl_note_fields();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], structs[..], flds[..], fns[..], params[..], rets[..]);
 
     var code: u8[>..] = [];
     var z3_count: i64 = 0;
@@ -341,28 +327,28 @@ fn emit_proofs() {
         let arg2 = note_field_str(pool, nflds, nv, "target2", "");
         let owner = decl_str(pool, nv.owner);
 
-        var fidx: i64 = -1;
-        for fi in 0..fns.len {
-            if decl_str(pool, fns[fi].name) == owner { fidx = fi; break; }
-        }
+        let fidx = di_find_fn_exact(di, pool[..], fns[..], owner);
         if fidx < 0 {
-            fail(str("@law::", kind, " attached to unknown function `", owner, "`"), "<law>", 1);
+            fail(str("@law::", kind, " attached to unknown function `", owner, "`"), "<law:unknown>", 1);
         }
+        let ffile = decl_str(pool, fns[fidx].file);
+        let fline = fns[fidx].line;
 
         var p_names: (const u8[:])[>..] = [];
         var p_tys: (const u8[:])[>..] = [];
-        for p in params {
-            if p.fn_ == fidx {
-                p_names.push(decl_str(pool, p.name));
-                p_tys.push(decl_str(pool, p.ty));
-            }
+        let p_lo, p_hi = di_fn_params(di, fidx);
+        for pi in p_lo..p_hi {
+            let p = params[di.prm_idx[pi]];
+            p_names.push(decl_str(pool, p.name));
+            p_tys.push(decl_str(pool, p.ty));
         }
         var r_tys: (const u8[:])[>..] = [];
-        for r in rets {
-            if r.fn_ == fidx { r_tys.push(decl_str(pool, r.ty)); }
+        let r_lo, r_hi = di_fn_rets(di, fidx);
+        for ri in r_lo..r_hi {
+            r_tys.push(decl_str(pool, rets[di.ret_idx[ri]].ty));
         }
         if r_tys.len != 1 {
-            fail(str("@law::", kind, " on `", owner, "` requires exactly 1 return value"), "<law>", 1);
+            fail(str("@law::", kind, " on `", owner, "` requires exactly 1 return value"), ffile, fline);
         }
 
         let owner_ns = ns_prefix_of(owner);
@@ -374,7 +360,7 @@ fn emit_proofs() {
                 if !is_prop_type(pool[..], structs[..], flds[..], enums[..], owner_ns, pt, 0) { all_prop = false; }
             }
             if !all_prop {
-                fail(str("@law::", kind, " on `", owner, "` uses unsupported non-POD type"), "<law>", 1);
+                fail(str("@law::", kind, " on `", owner, "` uses unsupported non-POD type"), ffile, fline);
             }
         }
 
@@ -389,10 +375,11 @@ fn emit_proofs() {
         }
 
         var safe_nm: u8[>..] = [];
-        sanitize_ident(owner, safe_nm);
+        ct_sanitize_ident(owner, safe_nm);
         let rty = r_tys[0];
-        let targ_idx, targ = resolve_target_fn(pool[..], fns[..], owner, arg);
-        let _, targ2 = resolve_target_fn(pool[..], fns[..], owner, arg2);
+        let targ_idx, targ = resolve_target_fn(di, pool[..], fns[..], owner, arg);
+        let _, targ2 = resolve_target_fn(di, pool[..], fns[..], owner, arg2);
+        emit_line_dir(code, ffile, fline);
 
         if all_z3 {
             if kind == "idempotent" {
@@ -418,11 +405,11 @@ fn emit_proofs() {
                            ") -> bool ensures result { ", g_s[..], "return ", owner, "(a, a) == a; }\n");
                     z3_count += 1;
                 } else {
-                    fail(str("@law::idempotent on `", owner, "` requires fn(T) -> T or fn(T, T) -> T"), "<law>", 1);
+                    fail(str("@law::idempotent on `", owner, "` requires fn(T) -> T or fn(T, T) -> T"), ffile, fline);
                 }
             } else if kind == "roundtrip" {
                 if p_tys.len != 1 || !is_valid_qident(arg) {
-                    fail(str("@law::roundtrip on `", owner, "` requires 1 parameter and valid decode identifier"), "<law>", 1);
+                    fail(str("@law::roundtrip on `", owner, "` requires 1 parameter and valid decode identifier"), ffile, fline);
                 }
                 let pn = p_names[0];
                 var g_s: u8[>..] = [];
@@ -432,22 +419,17 @@ fn emit_proofs() {
                 z3_count += 1;
             } else if kind == "non_malleable" {
                 if p_tys.len != 1 || !is_valid_qident(arg) {
-                    fail(str("@law::non_malleable on `", owner, "` requires 1 parameter and valid decode identifier"), "<law>", 1);
+                    fail(str("@law::non_malleable on `", owner, "` requires 1 parameter and valid decode identifier"), ffile, fline);
                 }
                 if targ_idx < 0 {
-                    fail(str("@law::non_malleable on `", owner, "` could not find decode function `", arg, "`"), "<law>", 1);
+                    fail(str("@law::non_malleable on `", owner, "` could not find decode function `", arg, "`"), ffile, fline);
                 }
-                var dec_rets: i64 = 0;
-                var dec_ret0_scalar = false;
-                for r in rets {
-                    if r.fn_ == targ_idx {
-                        if dec_rets == 0 && is_z3_scalar_ty(decl_str(pool, r.ty)) { dec_ret0_scalar = true; }
-                        dec_rets += 1;
-                    }
-                }
+                let dr_lo, dr_hi = di_fn_rets(di, targ_idx);
+                let dec_rets = dr_hi - dr_lo;
+                let dec_ret0_scalar = dec_rets > 0 && is_z3_scalar_ty(decl_str(pool, rets[di.ret_idx[dr_lo]].ty));
                 if dec_rets != 1 {
                     fail(str("@law::non_malleable on `", owner, "` decoder `", arg,
-                             "` must return T (total) or a fallible POD struct { val: T, ok: bool }"), "<law>", 1);
+                             "` must return T (total) or a fallible POD struct { val: T, ok: bool }"), ffile, fline);
                 }
                 let pn = p_names[0];
                 var g_s: u8[>..] = [];
@@ -477,7 +459,7 @@ fn emit_proofs() {
                 }
             } else if kind == "equiv" {
                 if p_tys.len < 1 || p_tys.len > 2 || !is_valid_qident(arg) {
-                    fail(str("@law::equiv on `", owner, "` requires 1-2 parameters and valid reference identifier"), "<law>", 1);
+                    fail(str("@law::equiv on `", owner, "` requires 1-2 parameters and valid reference identifier"), ffile, fline);
                 }
                 var g_s: u8[>..] = [];
                 if req_cond.len > 0 { format(g_s, "if !(", req_cond[..], ") { return true; } "); }
@@ -494,7 +476,7 @@ fn emit_proofs() {
                 z3_count += 1;
             } else if kind == "conservation" {
                 if p_tys.len != 1 || p_tys[0] != rty || !is_valid_qident(arg) {
-                    fail(str("@law::conservation on `", owner, "` requires fn(T) -> T and valid measure identifier"), "<law>", 1);
+                    fail(str("@law::conservation on `", owner, "` requires fn(T) -> T and valid measure identifier"), ffile, fline);
                 }
                 let pn = p_names[0];
                 var g_s: u8[>..] = [];
@@ -504,7 +486,7 @@ fn emit_proofs() {
                 z3_count += 1;
             } else if kind == "commutative" {
                 if p_tys.len != 2 || p_tys[0] != p_tys[1] {
-                    fail(str("@law::commutative on `", owner, "` requires fn(T, T) -> U"), "<law>", 1);
+                    fail(str("@law::commutative on `", owner, "` requires fn(T, T) -> U"), ffile, fline);
                 }
                 var g_s: u8[>..] = [];
                 if req_cond.len > 0 {
@@ -517,7 +499,7 @@ fn emit_proofs() {
                 z3_count += 1;
             } else if kind == "associative" {
                 if p_tys.len != 2 || p_tys[0] != p_tys[1] || p_tys[0] != rty {
-                    fail(str("@law::associative on `", owner, "` requires fn(T, T) -> T"), "<law>", 1);
+                    fail(str("@law::associative on `", owner, "` requires fn(T, T) -> T"), ffile, fline);
                 }
                 if req_cond.len > 0 {
                     var r1: u8[>..] = []; subst_idents(req_cond[..], p_names[0], "a", p_names[1], "b", r1);
@@ -535,7 +517,7 @@ fn emit_proofs() {
                 z3_count += 1;
             } else if kind == "inflationary" {
                 if !is_valid_qident(arg) {
-                    fail(str("@law::inflationary on `", owner, "` requires valid `leq` identifier"), "<law>", 1);
+                    fail(str("@law::inflationary on `", owner, "` requires valid `leq` identifier"), ffile, fline);
                 }
                 var g_s: u8[>..] = [];
                 if req_cond.len > 0 { format(g_s, "if !(", req_cond[..], ") { return true; } "); }
@@ -552,11 +534,11 @@ fn emit_proofs() {
                            ") -> bool ensures result { ", g_s[..], "return ", targ, "(", pn, ", ", owner, "(", pn, ")); }\n");
                     z3_count += 1;
                 } else {
-                    fail(str("@law::inflationary on `", owner, "` requires fn(T) -> T or fn(T, T) -> T"), "<law>", 1);
+                    fail(str("@law::inflationary on `", owner, "` requires fn(T) -> T or fn(T, T) -> T"), ffile, fline);
                 }
             } else if kind == "delta_sound" {
                 if !is_valid_qident(arg) || !is_valid_qident(arg2) || p_tys.len < 1 || p_tys.len > 2 || p_tys[0] != rty {
-                    fail(str("@law::delta_sound on `", owner, "` requires fn(T[, A]) -> T and valid (mut_full, join) identifiers"), "<law>", 1);
+                    fail(str("@law::delta_sound on `", owner, "` requires fn(T[, A]) -> T and valid (mut_full, join) identifiers"), ffile, fline);
                 }
                 var g_s: u8[>..] = [];
                 if req_cond.len > 0 { format(g_s, "if !(", req_cond[..], ") { return true; } "); }
@@ -574,7 +556,7 @@ fn emit_proofs() {
                 z3_count += 1;
             } else if kind == "order_preserving" {
                 if p_tys.len != 1 || !is_order_int_ty(p_tys[0]) || !is_order_int_ty(rty) {
-                    fail(str("@law::order_preserving on `", owner, "` requires fn(Int|U128) -> Int|U128"), "<law>", 1);
+                    fail(str("@law::order_preserving on `", owner, "` requires fn(Int|U128) -> Int|U128"), ffile, fline);
                 }
                 var g_s: u8[>..] = [];
                 if req_cond.len > 0 {
@@ -593,7 +575,7 @@ fn emit_proofs() {
                 }
                 z3_count += 1;
             } else {
-                fail(str("unknown @law kind `", kind, "` on `", owner, "`"), "<law>", 1);
+                fail(str("unknown @law kind `", kind, "` on `", owner, "`"), ffile, fline);
             }
         } else {
             // 53C-DST-LAW-SYNERGY: Non-scalar POD structs, enums, and `u8[:]`/`u8[>..]` auto-emit
@@ -635,15 +617,16 @@ fn emit_proofs() {
                     format(call_code, "        let __v1 = ", owner, "(", p_names[0], ", ", p_names[0], ");\n");
                     emit_eq_expr("__v1", rty, p_names[0], p_tys[0], pred_expr);
                 } else {
-                    fail(str("@law::idempotent on `", owner, "` requires fn(T) -> T or fn(T, T) -> T"), "<law>", 1);
+                    fail(str("@law::idempotent on `", owner, "` requires fn(T) -> T or fn(T, T) -> T"), ffile, fline);
                 }
             } else if kind == "roundtrip" {
                 if p_tys.len != 1 || !is_valid_qident(arg) {
-                    fail(str("@law::roundtrip on `", owner, "` requires 1 parameter and valid decode identifier"), "<law>", 1);
+                    fail(str("@law::roundtrip on `", owner, "` requires 1 parameter and valid decode identifier"), ffile, fline);
                 }
                 var dec_rty: const u8[:] = p_tys[0];
                 if targ_idx >= 0 {
-                    for r in rets { if r.fn_ == targ_idx { dec_rty = decl_str(pool, r.ty); break; } }
+                    let dr_lo, dr_hi = di_fn_rets(di, targ_idx);
+                    if dr_lo < dr_hi { dec_rty = decl_str(pool, rets[di.ret_idx[dr_lo]].ty); }
                 }
                 emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[0], p_tys[0], arg_code);
                 if req_cond.len > 0 { req_guard.append(req_cond[..]); }
@@ -653,18 +636,13 @@ fn emit_proofs() {
                 emit_eq_expr("__dec", dec_rty, p_names[0], p_tys[0], pred_expr);
             } else if kind == "non_malleable" {
                 if p_tys.len != 1 || !is_valid_qident(arg) || targ_idx < 0 {
-                    fail(str("@law::non_malleable on `", owner, "` requires 1 parameter and known decode function `", arg, "`"), "<law>", 1);
+                    fail(str("@law::non_malleable on `", owner, "` requires 1 parameter and known decode function `", arg, "`"), ffile, fline);
                 }
-                var dec_rets: i64 = 0;
-                var dec_r0_ty: const u8[:] = pool[0..0];
-                for r in rets {
-                    if r.fn_ == targ_idx {
-                        if dec_rets == 0 { dec_r0_ty = decl_str(pool, r.ty); }
-                        dec_rets += 1;
-                    }
-                }
+                let dr_lo, dr_hi = di_fn_rets(di, targ_idx);
+                let dec_rets = dr_hi - dr_lo;
+                let dec_r0_ty: const u8[:] = if dec_rets > 0 { decl_str(pool, rets[di.ret_idx[dr_lo]].ty) } else { pool[0..0] };
                 if dec_rets != 1 && dec_rets != 2 {
-                    fail(str("@law::non_malleable on `", owner, "` decoder `", arg, "` must return T, (T, bool), or { val: T, ok: bool }"), "<law>", 1);
+                    fail(str("@law::non_malleable on `", owner, "` decoder `", arg, "` must return T, (T, bool), or { val: T, ok: bool }"), ffile, fline);
                 }
                 emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[0], p_tys[0], arg_code);
                 if req_cond.len > 0 { req_guard.append(req_cond[..]); }
@@ -739,7 +717,7 @@ fn emit_proofs() {
                 }
             } else if kind == "equiv" {
                 if p_tys.len < 1 || p_tys.len > 2 || !is_valid_qident(arg) {
-                    fail(str("@law::equiv on `", owner, "` requires 1-2 parameters and valid reference identifier"), "<law>", 1);
+                    fail(str("@law::equiv on `", owner, "` requires 1-2 parameters and valid reference identifier"), ffile, fline);
                 }
                 if p_tys.len == 1 {
                     emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[0], p_tys[0], arg_code);
@@ -756,7 +734,7 @@ fn emit_proofs() {
                 emit_eq_expr("__lhs", rty, "__rhs", rty, pred_expr);
             } else if kind == "conservation" {
                 if p_tys.len != 1 || !same_prop_ty(p_tys[0], rty) || !is_valid_qident(arg) {
-                    fail(str("@law::conservation on `", owner, "` requires fn(T) -> T and valid measure identifier"), "<law>", 1);
+                    fail(str("@law::conservation on `", owner, "` requires fn(T) -> T and valid measure identifier"), ffile, fline);
                 }
                 emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[0], p_tys[0], arg_code);
                 if req_cond.len > 0 { req_guard.append(req_cond[..]); }
@@ -767,7 +745,7 @@ fn emit_proofs() {
                 pred_expr.append("__m1 == __m0");
             } else if kind == "commutative" {
                 if p_tys.len != 2 || p_tys[0] != p_tys[1] {
-                    fail(str("@law::commutative on `", owner, "` requires fn(T, T) -> U"), "<law>", 1);
+                    fail(str("@law::commutative on `", owner, "` requires fn(T, T) -> U"), ffile, fline);
                 }
                 emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[0], p_tys[0], arg_code);
                 emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[1], p_tys[1], arg_code);
@@ -780,7 +758,7 @@ fn emit_proofs() {
                 emit_eq_expr("__ab", rty, "__ba", rty, pred_expr);
             } else if kind == "associative" {
                 if p_tys.len != 2 || p_tys[0] != p_tys[1] || !same_prop_ty(p_tys[0], rty) {
-                    fail(str("@law::associative on `", owner, "` requires fn(T, T) -> T"), "<law>", 1);
+                    fail(str("@law::associative on `", owner, "` requires fn(T, T) -> T"), ffile, fline);
                 }
                 emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, "__a", p_tys[0], arg_code);
                 emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, "__b", p_tys[0], arg_code);
@@ -804,7 +782,7 @@ fn emit_proofs() {
                 emit_eq_expr("__lhs", rty, "__rhs", rty, pred_expr);
             } else if kind == "inflationary" {
                 if !is_valid_qident(arg) {
-                    fail(str("@law::inflationary on `", owner, "` requires valid `leq` identifier"), "<law>", 1);
+                    fail(str("@law::inflationary on `", owner, "` requires valid `leq` identifier"), ffile, fline);
                 }
                 if p_tys.len == 2 && p_tys[0] == p_tys[1] && p_tys[0] == rty {
                     emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[0], p_tys[0], arg_code);
@@ -818,11 +796,11 @@ fn emit_proofs() {
                     format(call_code, "        let __j = ", owner, "(", p_names[0], ");\n");
                     format(pred_expr, targ, "(", p_names[0], ", __j)");
                 } else {
-                    fail(str("@law::inflationary on `", owner, "` requires fn(T) -> T or fn(T, T) -> T"), "<law>", 1);
+                    fail(str("@law::inflationary on `", owner, "` requires fn(T) -> T or fn(T, T) -> T"), ffile, fline);
                 }
             } else if kind == "delta_sound" {
                 if !is_valid_qident(arg) || !is_valid_qident(arg2) || p_tys.len < 1 || p_tys.len > 2 || p_tys[0] != rty {
-                    fail(str("@law::delta_sound on `", owner, "` requires fn(T[, A]) -> T and valid (mut_full, join) identifiers"), "<law>", 1);
+                    fail(str("@law::delta_sound on `", owner, "` requires fn(T[, A]) -> T and valid (mut_full, join) identifiers"), ffile, fline);
                 }
                 emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[0], p_tys[0], arg_code);
                 if p_tys.len == 2 { emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[1], p_tys[1], arg_code); }
@@ -836,7 +814,7 @@ fn emit_proofs() {
                 }
                 emit_eq_expr("__lhs", rty, "__rhs", rty, pred_expr);
             } else {
-                fail(str("@law::", kind, " on `", owner, "` is not supported for non-scalar types"), "<law>", 1);
+                fail(str("@law::", kind, " on `", owner, "` is not supported for non-scalar types"), ffile, fline);
             }
 
             // Emit `#if !BUILD_RELEASE` `@spec::scenario` (0 B under `--release`) with deterministic shrinking!
@@ -874,7 +852,8 @@ fn emit_proofs() {
                     let ea = if rty == "u8[>..]" { "__e[..]" } else { "__e" };
                     var drty: const u8[:] = p_tys[0];
                     if targ_idx >= 0 {
-                        for r in rets { if r.fn_ == targ_idx { drty = decl_str(pool, r.ty); break; } }
+                        let dr_lo, dr_hi = di_fn_rets(di, targ_idx);
+                        if dr_lo < dr_hi { drty = decl_str(pool, rets[di.ret_idx[dr_lo]].ty); }
                     }
                     format(code, "                    let __e = ", owner, "(__sub); let __d = ", targ, "(", ea, ");\n",
                            "                    ");
@@ -901,6 +880,7 @@ fn emit_proofs() {
             code.append("}\n}\n");
             prop_count += 1;
         }
+        emit_line_reset(code);
     }
 
     format(code, "const LAW_Z3_PROOFS: i64 = ", z3_count, ";\n");

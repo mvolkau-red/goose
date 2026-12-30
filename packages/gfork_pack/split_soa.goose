@@ -7,30 +7,33 @@ namespace gfork_pack;
 
 import std, comptime;
 
-pure fn has_field_note(pool: const u8[:], notes: const DeclNote[:], full_name: const u8[:],
-                       short_name: const u8[:], fname: const u8[:], tag: const u8[:]) -> bool {
-    for n in notes {
-        if ct_short_name(decl_str(pool, n.name)) != tag { continue; }
-        let ow = decl_str(pool, n.owner);
-        let dot = find_byte(ow, '.');
-        if dot <= 0 { continue; }
-        let sn = ow[..dot];
-        let fnm = ow[dot + 1..];
-        if fnm == fname && (sn == full_name || ct_short_name(sn) == short_name) {
+pure fn di_has_note_tag(di: const DeclIndex&, pool: const u8[:], notes: const DeclNote[:],
+                        owner: const u8[:], tag: const u8[:]) -> bool {
+    if di.note_head.len == 0 { return false; }
+    var cur = di.note_head[(ptrhash_fnv1a(owner) & di.note_mask) as i64];
+    while cur >= 0 {
+        if decl_str(pool, notes[cur].owner) == owner &&
+           ct_short_name(decl_str(pool, notes[cur].name)) == tag {
             return true;
         }
+        cur = di.note_next[cur];
     }
     return false;
 }
 
-pure fn has_decl_note(pool: const u8[:], notes: const DeclNote[:], owner: const u8[:], tag: const u8[:]) -> bool {
-    let sh = ct_short_name(owner);
-    for n in notes {
-        if ct_short_name(decl_str(pool, n.name)) != tag { continue; }
-        let ow = decl_str(pool, n.owner);
-        if ow == owner || ct_short_name(ow) == sh { return true; }
-    }
+fn di_has_field_tag(di: const DeclIndex&, pool: const u8[:], notes: const DeclNote[:],
+                    full_name: const u8[:], short_name: const u8[:], fname: const u8[:],
+                    tag: const u8[:]) -> bool {
+    if di_has_note_tag(di, pool, notes, str(full_name, ".", fname)[..], tag) { return true; }
+    if short_name != full_name && di_has_note_tag(di, pool, notes, str(short_name, ".", fname)[..], tag) { return true; }
     return false;
+}
+
+pure fn di_has_decl_tag(di: const DeclIndex&, pool: const u8[:], notes: const DeclNote[:],
+                        owner: const u8[:], tag: const u8[:]) -> bool {
+    if di_has_note_tag(di, pool, notes, owner, tag) { return true; }
+    let sh = ct_short_name(owner);
+    return sh != owner && di_has_note_tag(di, pool, notes, sh, tag);
 }
 
 // Stage-1 `#insert #run gfork_pack::emit_split_soa("MyRec");`
@@ -40,13 +43,15 @@ fn emit_split_soa(struct_name: const u8[:]) {
     let sts = decl_structs();
     let flds = decl_fields();
     let notes = decl_notes();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], sts[..], flds[..], [], [], [], notes[..]);
 
-    var si: i64 = -1;
-    for i in 0..sts.len {
-        let nm = decl_str(pool[..], sts[i].name);
-        if nm == struct_name || ct_short_name(nm) == struct_name {
-            si = i;
-            break;
+    var si = di_find_struct_exact(di, pool[..], sts[..], struct_name);
+    if si < 0 && di.st_short_head.len > 0 {
+        var cur = di.st_short_head[(ptrhash_fnv1a(struct_name) & di.st_mask) as i64];
+        while cur >= 0 {
+            if ct_short_name(decl_str(pool[..], sts[cur].name)) == struct_name { si = cur; break; }
+            cur = di.st_short_next[cur];
         }
     }
     if si < 0 {
@@ -59,11 +64,12 @@ fn emit_split_soa(struct_name: const u8[:]) {
     var h_tys: (const u8[:])[>..] = [];
     var c_names: (const u8[:])[>..] = [];
     var c_tys: (const u8[:])[>..] = [];
-    for f in flds {
-        if decl_str(pool[..], f.owner) != full_name { continue; }
+    let f0, f1 = di_struct_fields(di, si);
+    for fk in f0..f1 {
+        let f = flds[di.fld_idx[fk]];
         let fnm = decl_str(pool[..], f.name);
         let fty = decl_str(pool[..], f.ty);
-        if has_field_note(pool[..], notes[..], full_name, short, fnm, "cold") {
+        if di_has_field_tag(di, pool[..], notes[..], full_name, short, fnm, "cold") {
             c_names.push(fnm);
             c_tys.push(fty);
         } else {
@@ -73,6 +79,7 @@ fn emit_split_soa(struct_name: const u8[:]) {
     }
 
     var code: u8[>..] = [];
+    emit_line_dir(code, decl_str(pool[..], sts[si].file), sts[si].line);
     format(code, "root struct ", short, "HotSlab {\n    len: i64 = 0,\n");
     for i in 0..h_names.len {
         format(code, "    ", h_names[i], ": ", h_tys[i], "[>..] = [],\n");
@@ -106,6 +113,7 @@ fn emit_split_soa(struct_name: const u8[:]) {
     format(code, "pure fn ", short, "SplitSoA_cold_bytes(cold: const ", short, "ColdSlab&) -> i64 {\n    var b: i64 = 0;\n");
     for i in 0..c_names.len { format(code, "    b += cold.", c_names[i], ".len * sizeof<", c_tys[i], ">;\n"); }
     code.append("    return b;\n}\n");
+    emit_line_reset(code);
 
     emit(code[..]);
 }
@@ -118,6 +126,8 @@ fn check_split_soa(hot_fn_prefix: const u8[:] = "") {
     let locs = decl_fn_locs();
     let notes = decl_notes();
     let accesses = decl_field_accesses();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], [], [], fns[..], [], [], notes[..]);
 
     for acc in accesses {
         if acc.fn_ < 0 || acc.fn_ >= fns.len { continue; }
@@ -125,11 +135,11 @@ fn check_split_soa(hot_fn_prefix: const u8[:] = "") {
         let fn_nm = decl_str(pool[..], fns[acc.fn_].name);
         let fn_short = ct_short_name(fn_nm);
         let is_hot = (hot_fn_prefix.len > 0 && starts_with(fn_short, hot_fn_prefix)) ||
-                     has_decl_note(pool[..], notes[..], fn_nm, "hot");
+                     di_has_decl_tag(di, pool[..], notes[..], fn_nm, "hot");
         if !is_hot { continue; }
         let own = decl_str(pool[..], acc.owner);
         let fld = decl_str(pool[..], acc.field);
-        if has_field_note(pool[..], notes[..], own, ct_short_name(own), fld, "cold") {
+        if di_has_field_tag(di, pool[..], notes[..], own, ct_short_name(own), fld, "cold") {
             let rfile = if acc.fn_ < locs.len { decl_str(pool[..], locs[acc.fn_].file) } else { "<sympathy>" };
             check_error(rfile, acc.line,
                         str("gfork_pack::check_split_soa: hot function `", fn_nm,
@@ -149,19 +159,18 @@ fn check_sympathy(max_hot_bytes: i64 = 64, fail_on_warn: bool = false) {
     let notes = decl_notes();
     let layouts = decl_layouts();
     let flayouts = decl_field_layouts();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], sts[..], flds[..], [], [], [], notes[..]);
 
     for lay in layouts {
         if (lay.is_soa & LAYOUT_CORO) != 0 { continue; }
         let own = decl_str(pool[..], lay.owner);
-        var si: i64 = -1;
-        for i in 0..sts.len {
-            if decl_str(pool[..], sts[i].name) == own { si = i; break; }
-        }
+        let si = di_find_struct_exact(di, pool[..], sts[..], own);
         if si < 0 { continue; }
         let sfile = decl_str(pool[..], sts[si].file);
         if find_bytes(sfile, "stdlib/") >= 0 || find_bytes(sfile, "stdlib\\") >= 0 { continue; }
 
-        let is_hot = has_decl_note(pool[..], notes[..], own, "hot");
+        let is_hot = di_has_decl_tag(di, pool[..], notes[..], own, "hot");
         var sum_fbytes: i64 = 0;
         for fl in flayouts {
             if decl_str(pool[..], fl.owner) == own { sum_fbytes += fl.size; }
@@ -176,8 +185,9 @@ fn check_sympathy(max_hot_bytes: i64 = 64, fail_on_warn: bool = false) {
             }
         }
         var z3_bits: i64 = 0;
-        for f in flds {
-            if decl_str(pool[..], f.owner) != own { continue; }
+        let f0, f1 = di_struct_fields(di, si);
+        for fk in f0..f1 {
+            let f = flds[di.fld_idx[fk]];
             let _, bw, _ = resolve_field_pack_spec(inv_text[..], decl_str(pool[..], f.name), decl_str(pool[..], f.ty));
             z3_bits += bw;
         }
@@ -235,20 +245,19 @@ fn dump_sympathy_tsv() {
     let flayouts = decl_field_layouts();
     let accs = decl_field_accesses();
     let fns = decl_fns();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], sts[..], flds[..], fns[..], [], [], notes[..]);
 
     for lay in layouts {
         if (lay.is_soa & LAYOUT_CORO) != 0 || lay.size <= 0 { continue; }
         let own = decl_str(pool[..], lay.owner);
-        var si: i64 = -1;
-        for i in 0..sts.len {
-            if decl_str(pool[..], sts[i].name) == own { si = i; break; }
-        }
+        let si = di_find_struct_exact(di, pool[..], sts[..], own);
         if si < 0 { continue; }
         let sfile = decl_str(pool[..], sts[si].file);
         if find_bytes(sfile, "stdlib/") >= 0 || find_bytes(sfile, "stdlib\\") >= 0
            || find_bytes(sfile, "packages/gfork_pack") >= 0 || find_bytes(sfile, "packages\\gfork_pack") >= 0 { continue; }
 
-        let is_hot = has_decl_note(pool[..], notes[..], own, "hot");
+        let is_hot = di_has_decl_tag(di, pool[..], notes[..], own, "hot");
         var sum_f: i64 = 0;
         for fl in flayouts {
             if decl_str(pool[..], fl.owner) == own { sum_f += fl.size; }
@@ -264,21 +273,22 @@ fn dump_sympathy_tsv() {
         }
         let short_own = ct_short_name(own);
         var nf: i64 = 0; var nc: i64 = 0; var nm: i64 = 0; var zbits: i64 = 0; var hc: i64 = 0;
-        for f in flds {
-            if decl_str(pool[..], f.owner) != own { continue; }
+        let f0, f1 = di_struct_fields(di, si);
+        for fk in f0..f1 {
+            let f = flds[di.fld_idx[fk]];
             let fnm = decl_str(pool[..], f.name);
             nf += 1;
-            if has_field_note(pool[..], notes[..], own, short_own, fnm, "cold") {
+            if di_has_field_tag(di, pool[..], notes[..], own, short_own, fnm, "cold") {
                 nc += 1;
                 for a in accs {
                     if decl_str(pool[..], a.owner) == own && decl_str(pool[..], a.field) == fnm
                        && a.fn_ >= 0 && a.fn_ < fns.len
-                       && has_decl_note(pool[..], notes[..], decl_str(pool[..], fns[a.fn_].name), "hot") {
+                       && di_has_decl_tag(di, pool[..], notes[..], decl_str(pool[..], fns[a.fn_].name), "hot") {
                         hc += 1;
                     }
                 }
             }
-            if has_field_note(pool[..], notes[..], own, short_own, fnm, "mono") { nm += 1; }
+            if di_has_field_tag(di, pool[..], notes[..], own, short_own, fnm, "mono") { nm += 1; }
             let _, bw, _ = resolve_field_pack_spec(inv[..], fnm, decl_str(pool[..], f.ty));
             zbits += bw;
         }
@@ -290,7 +300,7 @@ fn dump_sympathy_tsv() {
         if find_bytes(ffile, "stdlib/") >= 0 || find_bytes(ffile, "stdlib\\") >= 0
            || find_bytes(ffile, "packages/gfork_pack") >= 0 || find_bytes(ffile, "packages\\gfork_pack") >= 0 { continue; }
         let fnm = decl_str(pool[..], f.name);
-        if has_decl_note(pool[..], notes[..], fnm, "hot") {
+        if di_has_decl_tag(di, pool[..], notes[..], fnm, "hot") {
             print("SYM_F\t", fnm);
         }
     }

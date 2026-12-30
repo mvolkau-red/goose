@@ -1164,30 +1164,9 @@ fn p() -> app::Plugin {
     };
 }
 
-pure fn ct_view_bad_key(args: const u8[:]) -> const u8[:] {
-    var i: i64 = 0;
-    while i < args.len {
-        var in_q = false;
-        var j = i;
-        while j < args.len {
-            let c = args[j];
-            if c == '"' && (j == 0 || args[j - 1] != '\\') { in_q = !in_q; }
-            else if c == ',' && !in_q { break; }
-            j += 1;
-        }
-        let seg = ct_trim(args[i..j]);
-        if seg.len > 0 {
-            let eq = find_byte(seg, '=');
-            if eq <= 0 { return seg; }
-            let k = ct_trim(seg[..eq]);
-            if k != "table" && k != "op" && k != "field" && k != "group_by" &&
-               k != "filter" && k != "window_ms" && k != "time_field" && k != "allowed_lateness_ms" {
-                return k;
-            }
-        }
-        i = j + 1;
-    }
-    return args[0..0];
+fn ct_view_bad_key(args: const u8[:]) -> const u8[:] {
+    let ks: (const u8[:])[8] = ["table", "op", "field", "group_by", "filter", "window_ms", "time_field", "allowed_lateness_ms"];
+    return ct_note_check_keys(args, ks[..]);
 }
 
 pure fn ct_parse_view_op(s: const u8[:]) -> i64 {

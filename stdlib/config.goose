@@ -403,29 +403,6 @@ fn format_summary<T>(cfg: const T&, out: u8[>..]&) #requires is_struct<T> {
     }
 }
 
-pure fn short_ident(qname: const u8[:]) -> const u8[:] {
-    var start: i64 = 0;
-    var i: i64 = 0;
-    while i + 1 < qname.len {
-        if qname[i] == ':' && qname[i + 1] == ':' { start = i + 2; i += 2; continue; }
-        i += 1;
-    }
-    return qname[start..];
-}
-
-fn append_flat_ident(out: u8[>..]&, qname: const u8[:]) {
-    var i: i64 = 0;
-    while i < qname.len {
-        if i + 1 < qname.len && qname[i] == ':' && qname[i + 1] == ':' {
-            out.push('_');
-            i += 2;
-        } else {
-            out.push(qname[i]);
-            i += 1;
-        }
-    }
-}
-
 // Stage-1.5 `#insert(whole_program, produce) #run config::emit_configs();` generator:
 // scans all parsed structs tagged with `#config` across all imported files, deduplicates
 // owners, qualifies colliding short names (`ns::Cfg` -> `load_ns_Cfg`), emits `//#line`
@@ -435,17 +412,16 @@ fn emit_configs() {
     let pool = decl_pool();
     let notes = decl_notes_by(pool, "config");
     let structs = decl_structs();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], structs[..]);
 
-    // Collect unique `#config` struct owners + source locations across all imported files.
+    // Collect unique `#config` struct owners + source locations across all imported files in O(N).
     var owners: (const u8[:])[>..] = [];
     var files:  (const u8[:])[>..] = [];
     var lines:  i64[>..]           = [];
     for n in notes {
         let owner = decl_str(pool, n.owner);
-        var found_idx: i64 = -1;
-        for si in 0..structs.len {
-            if decl_str(pool, structs[si].name) == owner { found_idx = si; break; }
-        }
+        let found_idx = di_find_struct_exact(di, pool[..], structs[..], owner);
         if found_idx < 0 { continue; }
         var dup = false;
         for prev in owners {
@@ -461,14 +437,14 @@ fn emit_configs() {
     var out: u8[>..] = [];
     for i in 0..owners.len {
         let owner = owners[i];
-        let sname = short_ident(owner);
+        let sname = ct_short_name(owner);
         var collides = false;
         for j in 0..owners.len {
-            if i != j && short_ident(owners[j]) == sname { collides = true; break; }
+            if i != j && ct_short_name(owners[j]) == sname { collides = true; break; }
         }
         var fn_suffix: u8[>..] = [];
         if collides {
-            append_flat_ident(fn_suffix, owner);
+            ct_sanitize_ident(owner, fn_suffix, true);
         } else {
             fn_suffix.append(sname);
         }

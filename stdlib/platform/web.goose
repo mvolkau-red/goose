@@ -97,16 +97,19 @@ fn entry_test(p: Params) {
     var has_param: bool[>..] = [];
     has_param.resize(fns.len, false);
     for pr in params { if pr.fn_ >= 0 && pr.fn_ < has_param.len { has_param[pr.fn_] = true; } }
-    emit("fn main() {\n");
-    emit("    var __ran: i64 = 0;\n");
+    var out: u8[>..] = [];
+    out.append("fn main() {\n    var __ran: i64 = 0;\n");
     for i in 0..fns.len {
         if (fns[i].flags & (DECL_EXTERN | DECL_GENERIC | DECL_THREAD)) != 0 || has_param[i] { continue; }
         let nm = decl_str(pool, fns[i].name);
         if nm.len >= 5 && nm[..5] == "test_" {
-            emit("    "); emit(nm); emit("();\n    __ran += 1;\n");
+            emit_line_dir(out, decl_str(pool, fns[i].file), fns[i].line);
+            format(out, "    ", nm, "();\n    __ran += 1;\n");
+            emit_line_reset(out);
         }
     }
-    emit("    print(\"web entry_test: \", __ran, \" passed\");\n}\n");
+    out.append("    print(\"web entry_test: \", __ran, \" passed\");\n}\n");
+    emit(out[..]);
 }
 
 fn entry_sim(p: Params) {

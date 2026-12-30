@@ -93,7 +93,7 @@ pure fn sandbox_plugin() -> Plugin = Plugin {
     check_call: "checks::sandbox_policy()",
 }
 
-// Stage 53A (`CP-209`): Canonical 1-line Level-1 fullstack preset (`config + gfork_records + gfork_views + web + oidc + checks`).
+// Stage 53A (`CP-209`): Compat fullstack preset (superseded for new apps by 1-line note-driven `app::auto(BUILD_MODE)`!).
 pure fn preset_fullstack() -> Plugin[6] {
     return [
         Plugin { name: "config", import_mod: "config", produce_call: "config::emit_configs()", .. },
@@ -120,6 +120,198 @@ pure fn preset_fullstack() -> Plugin[6] {
         },
         Plugin { name: "checks", import_mod: "checks", check_call: "checks::suite(\"fullstack\")", .. },
     ];
+}
+
+// Stage 53C (`53C-COMPTIME-DX-SINGULARITY`): 1-line 95/5 note-driven auto-wiring!
+// `auto(...)` unconditionally trampolines once into `#insert(whole_program, assemble)` -> `auto_wp(...)`
+// so it works identically for `#import app;` (comptime-only), `import app;`, `#insert #run`, and
+// `#insert(whole_program, assemble) #run`, composing cleanly with `#platform web` and `extra` overrides!
+fn auto(mode: const u8[:] = "run", extra: const Plugin[:] = [],
+        topology: const u8[:] = "fused", sandbox: bool = false,
+        sandbox_allowed: i64 = SANDBOX_DEFAULT_ALLOWED) {
+    var tr: u8[>..] = [];
+    tr.append("#import app;\n#insert(whole_program, assemble) #run {\n");
+    if extra.len > 0 {
+        format(tr, "    let __ex: app::Plugin[", extra.len, "] = [\n");
+        for ep in extra {
+            tr.append("        app::Plugin { name: \""); ct_escape_quoted(ep.name, tr);
+            tr.append("\", import_mod: \""); ct_escape_quoted(ep.import_mod, tr);
+            tr.append("\", import_from: \""); ct_escape_quoted(ep.import_from, tr);
+            tr.append("\", produce_call: \""); ct_escape_quoted(ep.produce_call, tr);
+            tr.append("\", assemble_call: \""); ct_escape_quoted(ep.assemble_call, tr);
+            tr.append("\", check_call: \""); ct_escape_quoted(ep.check_call, tr);
+            tr.append("\", init_call: \""); ct_escape_quoted(ep.init_call, tr);
+            tr.append("\", run_call: \""); ct_escape_quoted(ep.run_call, tr);
+            tr.append("\", test_call: \""); ct_escape_quoted(ep.test_call, tr);
+            tr.append("\", sim_call: \""); ct_escape_quoted(ep.sim_call, tr);
+            tr.append("\", tla_call: \""); ct_escape_quoted(ep.tla_call, tr);
+            tr.append("\" },\n");
+        }
+        tr.append("    ];\n    app::auto_wp(\"");
+        ct_escape_quoted(mode, tr);
+        tr.append("\", __ex[..], \"");
+    } else {
+        tr.append("    app::auto_wp(\"");
+        ct_escape_quoted(mode, tr);
+        tr.append("\", [], \"");
+    }
+    ct_escape_quoted(topology, tr);
+    format(tr, "\", ", if sandbox { "true" } else { "false" }, ", ", sandbox_allowed, ");\n};\n");
+    emit(tr[..]);
+}
+
+// Whole-program Stage-1.5 worker for `app::auto(...)`: scans `decl_notes()` + `decl_note_vals()` +
+// `decl_fns()` + `decl_structs()` ONCE and activates only plugins whose annotations are present.
+fn auto_wp(mode: const u8[:] = "run", extra: const Plugin[:] = [],
+           topology: const u8[:] = "fused", sandbox: bool = false,
+           sandbox_allowed: i64 = SANDBOX_DEFAULT_ALLOWED) {
+    let pool = decl_pool();
+    let rnotes = decl_notes();
+    let nvals = decl_note_vals();
+    let fns = decl_fns();
+    let sts = decl_structs();
+
+    var need_config    = false;
+    var need_records   = false;
+    var need_views     = false;
+    var need_query     = false;
+    var need_web       = false;
+    var need_oidc      = false;
+    var need_law       = false;
+    var need_spec      = false;
+    var need_doc       = false;
+    var need_sm        = false;
+    var has_plat_web   = false;
+    var has_pol_or_mig = false;
+    var has_spec_mod   = false;
+
+    for n in rnotes {
+        let nm = decl_str(pool, n.name);
+        if nm == "config" { need_config = true; }
+        else if nm == "record" { need_records = true; }
+        else if nm == "policy" || nm == "migrate" { need_records = true; has_pol_or_mig = true; }
+        else if nm == "view" { need_views = true; }
+        else if nm == "query" { need_query = true; }
+        else if nm == "doc" || starts_with(nm, "doc::") { need_doc = true; }
+        else if nm == "sm::machine" || nm == "machine" { need_sm = true; }
+        else if starts_with(nm, "web::") { need_web = true; }
+        else if starts_with(nm, "law::") { need_law = true; }
+        else if starts_with(nm, "spec::") { need_spec = true; }
+        else if starts_with(nm, "oidc::") { need_oidc = true; }
+    }
+    for nv in nvals {
+        let tn = decl_str(pool, nv.type_name);
+        if tn == "web::Route" || tn == "Route" { need_web = true; }
+        else if tn == "law::LawSpec" || tn == "LawSpec" { need_law = true; }
+        else if tn == "spec::ModelNote" || tn == "ModelNote" ||
+                tn == "spec::ScenarioNote" || tn == "ScenarioNote" ||
+                tn == "spec::RefinesNote" || tn == "RefinesNote" ||
+                tn == "spec::TemporalNote" || tn == "TemporalNote" ||
+                tn == "spec::ActionNote" || tn == "ActionNote" ||
+                tn == "spec::InvariantNote" || tn == "InvariantNote" ||
+                tn == "spec::SometimesNote" || tn == "SometimesNote" { need_spec = true; }
+        else if tn == "doc::DocNote" || tn == "DocNote" { need_doc = true; }
+        else if tn == "sm::MachineNote" || tn == "MachineNote" { need_sm = true; }
+    }
+    for st in sts {
+        let sn = decl_str(pool, st.name);
+        if sn == "oidc::VerifiedViewer" { need_oidc = true; }
+        else if sn == "spec::ScenarioNote" { has_spec_mod = true; }
+    }
+    // Non-scalar `@law::*` and `#policy`/`#migrate` synthesize `@spec::scenario`s during Phase 0 `produce`;
+    // auto-enable `spec` whenever `spec` is imported so those synthesized scenarios are never orphaned.
+    if has_spec_mod && (need_law || has_pol_or_mig) { need_spec = true; }
+    for f in fns {
+        let nm = decl_str(pool, f.name);
+        if nm == "web::entry" || nm == "web::entry_test" || nm == "web::entry_sim" || nm == "__web_dispatch" {
+            has_plat_web = true;
+            break;
+        }
+    }
+    if has_plat_web { need_web = false; }
+
+    var selected: Plugin[>..] = [];
+    if need_config {
+        selected.push(Plugin { name: "config", import_mod: "config", produce_call: "config::emit_configs()", .. });
+    }
+    if need_records {
+        selected.push(Plugin {
+            name: "gfork_records", import_mod: "gfork_records",
+            produce_call: "gfork_records::emit_records()",
+            assemble_call: "gfork_records::emit_policies_and_migrations()",
+            check_call: "gfork_records::check_records()", ..
+        });
+    }
+    if need_views {
+        selected.push(Plugin {
+            name: "gfork_views", import_mod: "gfork_views",
+            assemble_call: "gfork_views::emit_views()",
+            check_call: "gfork_views::check_views()", ..
+        });
+    }
+    if need_query {
+        selected.push(Plugin {
+            name: "gfork_query", import_mod: "gfork_query",
+            assemble_call: "gfork_query::emit_queries()",
+            check_call: "gfork_query::check_queries()", ..
+        });
+    }
+    if need_sm {
+        selected.push(Plugin {
+            name: "sm", import_mod: "gfork_sm", import_from: "packages/gfork_sm",
+            assemble_call: "sm::emit_machines()",
+            check_call: "sm::check_machines()", ..
+        });
+    }
+    if need_web {
+        selected.push(Plugin {
+            name: "web", import_mod: "web_routes",
+            produce_call: "web::emit_prelude()",
+            assemble_call: "web::emit_router()", ..
+        });
+    }
+    if need_oidc {
+        selected.push(Plugin {
+            name: "oidc", import_mod: "oidc",
+            assemble_call: "oidc::emit_plugin_wiring()",
+            check_call: "oidc::check_plugin_wiring()", ..
+        });
+    }
+    if need_law {
+        selected.push(Plugin {
+            name: "law", import_mod: "law",
+            produce_call: "law::emit_proofs()", ..
+        });
+    }
+    if need_spec {
+        selected.push(Plugin {
+            name: "spec", import_mod: "spec",
+            assemble_call: "spec::wire_models()",
+            check_call: "spec::check_annotations()",
+            test_call: "::test_spec_scenarios()",
+            sim_call: "assert(::spec_run_scenarios(\"\", \"sim\"))", ..
+        });
+    }
+    if need_doc {
+        selected.push(Plugin {
+            name: "doc", import_mod: "doc",
+            check_call: "doc::verify()", ..
+        });
+    }
+
+    // Merge explicit `extra` plugins (replacing any auto-detected plugin with the same `name`).
+    for ep in extra {
+        var replaced = false;
+        for i in 0..selected.len {
+            if selected[i].name == ep.name {
+                selected[i] = ep;
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced { selected.push(ep); }
+    }
+    wire(selected[..], mode, topology, sandbox, sandbox_allowed);
 }
 
 // Standalone `#insert #run app::sandbox_policy(allowed_effects, file_substr);` directive.

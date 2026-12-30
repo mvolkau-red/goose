@@ -344,30 +344,6 @@ struct MachineInfo {
     fx_ty:      const u8[:],
 }
 
-fn ct_fn_nth_param(pool: const u8[:], params: const DeclParam[:], fi: i64, idx: i64) -> const u8[:], i64 {
-    var cnt: i64 = 0;
-    var res: const u8[:] = pool[0..0];
-    for p in params {
-        if p.fn_ == fi {
-            if cnt == idx { res = decl_str(pool, p.ty); }
-            cnt += 1;
-        }
-    }
-    return res, cnt;
-}
-
-fn ct_fn_nth_ret(pool: const u8[:], rets: const DeclRet[:], fi: i64, idx: i64) -> const u8[:], i64 {
-    var cnt: i64 = 0;
-    var res: const u8[:] = pool[0..0];
-    for r in rets {
-        if r.fn_ == fi {
-            if cnt == idx { res = decl_str(pool, r.ty); }
-            cnt += 1;
-        }
-    }
-    return res, cnt;
-}
-
 fn ct_discover_machines(pool: const u8[:], out: MachineInfo[>..]&) {
     let sts    = decl_structs();
     let fds    = decl_fields();
@@ -377,7 +353,8 @@ fn ct_discover_machines(pool: const u8[:], out: MachineInfo[>..]&) {
     let rets   = decl_rets();
     let rnotes = decl_notes();
     let mvals  = notes<MachineNote>(pool);
-    let pk_notes = decl_notes_by(pool, "pk");
+    var di = DeclIndex {};
+    decl_index_build(di, pool, sts[..], fds[..], fns[..], params[..], rets[..], rnotes[..]);
 
     var seen_owners: (const u8[:])[>..] = [];
 
@@ -385,9 +362,7 @@ fn ct_discover_machines(pool: const u8[:], out: MachineInfo[>..]&) {
     for mv in mvals {
         let ow = mv.owner;
         if ow.len == 0 || find_byte(ow, '.') >= 0 { continue; }
-        var is_st = false;
-        for st in sts { if decl_str(pool, st.name) == ow { is_st = true; break; } }
-        if !is_st { continue; }
+        if di_find_struct_exact(di, pool, sts[..], ow) < 0 { continue; }
         var dup = false;
         for s in seen_owners { if s == ow { dup = true; break; } }
         if dup { continue; }
@@ -408,9 +383,7 @@ fn ct_discover_machines(pool: const u8[:], out: MachineInfo[>..]&) {
         if nm != "sm::machine" && nm != "machine" { continue; }
         let ow = decl_str(pool, rn.owner);
         if ow.len == 0 || find_byte(ow, '.') >= 0 { continue; }
-        var is_st = false;
-        for st in sts { if decl_str(pool, st.name) == ow { is_st = true; break; } }
-        if !is_st { continue; }
+        if di_find_struct_exact(di, pool, sts[..], ow) < 0 { continue; }
         var dup = false;
         for s in seen_owners { if s == ow { dup = true; break; } }
         if dup { continue; }
@@ -435,17 +408,14 @@ fn ct_discover_machines(pool: const u8[:], out: MachineInfo[>..]&) {
         let mshort = out[mi].short_name;
         var snake: u8[>..] = [];
         ct_to_lower_snake(mshort, snake);
-
-        for fd in fds {
-            if decl_str(pool, fd.owner) != mq { continue; }
+        let si = di_find_struct_exact(di, pool, sts[..], mq);
+        let f0, f1 = di_struct_fields(di, si);
+        for k in f0..f1 {
+            let fd = fds[di.fld_idx[k]];
             let fnm = decl_str(pool, fd.name);
             let fty = decl_str(pool, fd.ty);
-            for pkn in pk_notes {
-                let pkow = decl_str(pool, pkn.owner);
-                let dot = find_byte(pkow, '.');
-                if dot > 0 && pkow[..dot] == mq && pkow[dot + 1..] == fnm {
-                    out[mi].pk_field = fnm;
-                }
+            if di_has_note(di, pool, rnotes[..], str(mq, ".", fnm)[..], "pk") {
+                out[mi].pk_field = fnm;
             }
             if fnm == "phase" || fnm == "state" {
                 for en in ens {
@@ -460,25 +430,22 @@ fn ct_discover_machines(pool: const u8[:], out: MachineInfo[>..]&) {
 
         // Match `decide` & `evolve` by exact 2-param Stage-1 signature + priority ranking
         // (rank 3 = `#sm::decide` note, 2 = `<snake>_decide`, 1 = `decide`, 0 = `*_decide`).
+        let pref_dec = str(snake, "_decide");
+        let pref_ev  = str(snake, "_evolve");
         var best_dec_rank: i64 = -1;
         var best_ev_rank:  i64 = -1;
         for fi in 0..fns.len {
+            let p0, p1 = di_fn_params(di, fi);
+            if (p1 - p0) != 2 { continue; }
             let fnm = decl_str(pool, fns[fi].name);
+            if !ct_ty_matches(fnm, decl_str(pool, params[di.prm_idx[p0]].ty), mq) { continue; }
             let fshort = ct_short_name(fnm);
-            let p0, npar = ct_fn_nth_param(pool, params[..], fi, 0);
-            if npar != 2 || !ct_ty_matches(fnm, p0, mq) { continue; }
-            let p1, _ = ct_fn_nth_param(pool, params[..], fi, 1);
+            let p1_ty = decl_str(pool, params[di.prm_idx[p0 + 1]].ty);
 
-            var is_dec_note = false;
-            var is_ev_note = false;
-            for rn in rnotes {
-                if decl_str(pool, rn.owner) != fnm { continue; }
-                let rnm = decl_str(pool, rn.name);
-                if rnm == "sm::decide" || rnm == "decide" { is_dec_note = true; }
-                if rnm == "sm::evolve" || rnm == "evolve" { is_ev_note = true; }
-            }
-            let pref_dec = str(snake, "_decide");
-            let pref_ev  = str(snake, "_evolve");
+            let is_dec_note = di_has_note(di, pool, rnotes[..], fnm, "sm::decide") ||
+                              di_has_note(di, pool, rnotes[..], fnm, "decide");
+            let is_ev_note  = di_has_note(di, pool, rnotes[..], fnm, "sm::evolve") ||
+                              di_has_note(di, pool, rnotes[..], fnm, "evolve");
             var dec_rank: i64 = -1;
             if is_dec_note { dec_rank = 3; }
             else if fshort == pref_dec[..] { dec_rank = 2; }
@@ -488,14 +455,13 @@ fn ct_discover_machines(pool: const u8[:], out: MachineInfo[>..]&) {
                 best_dec_rank = dec_rank;
                 out[mi].decide_fn = fnm;
                 out[mi].decide_fi = fi;
-                out[mi].cmd_ty = ct_strip_ty(p1);
+                out[mi].cmd_ty = ct_strip_ty(p1_ty);
                 out[mi].out_ty = pool[0..0];
                 out[mi].fx_ty = pool[0..0];
-                let r0, nret = ct_fn_nth_ret(pool, rets[..], fi, 0);
-                if nret >= 1 { out[mi].out_ty = ct_strip_ty(r0); }
-                if nret >= 2 {
-                    let r1, _ = ct_fn_nth_ret(pool, rets[..], fi, 1);
-                    let r1s = ct_strip_ty(r1);
+                let r0, r1 = di_fn_rets(di, fi);
+                if r1 - r0 >= 1 { out[mi].out_ty = ct_strip_ty(decl_str(pool, rets[di.ret_idx[r0]].ty)); }
+                if r1 - r0 >= 2 {
+                    let r1s = ct_strip_ty(decl_str(pool, rets[di.ret_idx[r0 + 1]].ty));
                     if r1s != "bool" { out[mi].fx_ty = r1s; }
                 }
             }
@@ -508,7 +474,7 @@ fn ct_discover_machines(pool: const u8[:], out: MachineInfo[>..]&) {
                 best_ev_rank = ev_rank;
                 out[mi].evolve_fn = fnm;
                 out[mi].evolve_fi = fi;
-                out[mi].ev_ty = ct_strip_ty(p1);
+                out[mi].ev_ty = ct_strip_ty(p1_ty);
             }
         }
     }
@@ -554,7 +520,10 @@ fn emit_machines() {
     let ens     = decl_enums();
     let aliases = decl_aliases();
     let fds     = decl_fields();
+    let fns     = decl_fns();
     let rets    = decl_rets();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], sts[..], fds[..], fns[..], [], rets[..]);
     var ms: MachineInfo[>..] = [];
     ct_discover_machines(pool[..], ms);
     if ms.len == 0 { return; }
@@ -563,6 +532,8 @@ fn emit_machines() {
     for mi in 0..ms.len {
         let m = ms[mi];
         let s = m.short_name;
+        let m_si = di_find_struct_exact(di, pool[..], sts[..], m.owner);
+        if m_si >= 0 { emit_line_dir(out, decl_str(pool[..], sts[m_si].file), sts[m_si].line); }
         // Fail closed on duplicate machine short names across namespaces.
         for mj in 0..mi {
             if ms[mj].short_name == s {
@@ -604,9 +575,9 @@ fn emit_machines() {
 
         // Stage-1.5 secret/PII leakage barrier across ALL return values (`0..nret`) of `decide`.
         if m.decide_fi >= 0 {
-            for r in rets {
-                if r.fn_ != m.decide_fi { continue; }
-                let rty = ct_strip_ty(decl_str(pool, r.ty));
+            let r0, r1 = di_fn_rets(di, m.decide_fi);
+            for rk in r0..r1 {
+                let rty = ct_strip_ty(decl_str(pool, rets[di.ret_idx[rk]].ty));
                 if rty.len == 0 || ct_is_primitive_ty(rty) { continue; }
                 let qrty = ct_qualify_ty_checked(pool[..], sts[..], ens[..], aliases[..], m.decide_fn, rty, false);
                 format(out, "#assert !holds_note<", qrty[..], ", \"secret\">, \"#sm::machine ", s, " return type leaks #secret\";\n");
@@ -653,7 +624,7 @@ fn emit_machines() {
                     format(out, "pure fn ", s, "_verb_id(verb: const u8[:]) -> i64 {\n");
                     format(out, "    let h = sm::ptr_fnv1a(verb);\n");
                     format(out, "    let p = ", s, "_VERB_PILOTS[(h & ", nb - 1, ") as i64];\n");
-                    format(out, "    let sl = ", s, "_VERB_SLOT[sm::ptr_slot(h, p, ", m_sz - 1, ")] as i64;\n");
+                    format(out, "    let sl: i64 = ", s, "_VERB_SLOT[sm::ptr_slot(h, p, ", m_sz - 1, ")];\n");
                     out.append("    if sl < 0 { return -1; }\n");
                     format(out, "    let k = ", s, "_VERB_KDATA[", s, "_VERB_KOFFS[sl] as i64..", s, "_VERB_KOFFS[sl + 1] as i64];\n");
                     out.append("    return if verb == k { sl } else { -1 };\n}\n");
@@ -678,17 +649,17 @@ fn emit_machines() {
             format(out, "    if ph < 0 || cmd < 0 || cmd >= ", s, "_TRANS_STRIDE { return -1; }\n");
             format(out, "    let idx = ph * ", s, "_TRANS_STRIDE + cmd;\n");
             out.append("    if idx >= mat.len { return -1; }\n");
-            out.append("    return mat[idx] as i64;\n}\n");
+            out.append("    return mat[idx];\n}\n");
         }
 
         // `--release`-stripped (`0 B` in release binaries!) `FlowHarness` + real `#sm::machine -> .tla` emitter (`B6`).
         var m_fnames: (const u8[:])[>..] = [];
         var m_ftys: (const u8[:])[>..] = [];
-        for fd in fds {
-            if decl_str(pool, fd.owner) == m.owner {
-                m_fnames.push(decl_str(pool, fd.name));
-                m_ftys.push(ct_strip_ty(decl_str(pool, fd.ty)));
-            }
+        let mf0, mf1 = di_struct_fields(di, m_si);
+        for fk in mf0..mf1 {
+            let fd = fds[di.fld_idx[fk]];
+            m_fnames.push(decl_str(pool, fd.name));
+            m_ftys.push(ct_strip_ty(decl_str(pool, fd.ty)));
         }
         out.append("#if !BUILD_RELEASE {\n");
         format(out, "fn ", s, "_tla_skeleton_src() -> u8[>..] {\n");
@@ -806,6 +777,7 @@ fn emit_machines() {
         format(out, "    return sm::HarnessMeta { n_cmds: ", cmd_vars.len, ", n_phases: ", ph_vars.len,
                ", has_neuro: ", if has_neuro { "true" } else { "false" }, ", neuro_mask: ", neuro_mask, " };\n}\n");
         out.append("}\n");
+        if m_si >= 0 { emit_line_reset(out); }
     }
 
     if out.len > 0 { emit(out); }

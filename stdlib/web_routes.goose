@@ -113,13 +113,7 @@ struct WebRouteEmit {
 }
 
 fn append_str_lit(out: u8[>..]&, s: const u8[:]) {
-    for i in 0..s.len {
-        let b = s[i];
-        if b == '\\' { out.append("\\\\"); }
-        else if b == '"' { out.append("\\\""); }
-        else if b == '$' && i + 1 < s.len && s[i + 1] == '{' { out.append("$$"); }
-        else { out.push(b); }
-    }
+    ct_escape_quoted(s, out);
 }
 
 fn append_pat_lit(out: u8[>..]&, s: const u8[:]) {
@@ -347,29 +341,22 @@ recursive fn ct_emit_mp_trie(out: u8[>..]&, mp_meths: const csr::CsrBytes&, mp_p
     }
 }
 
-fn ct_find_fn(pool: const u8[:], fns: const DeclFn[:], nm: const u8[:]) -> bool {
-    for f in fns {
-        if decl_str(pool, f.name) == nm { return true; }
-    }
-    return false;
-}
-
 fn emit_router(enable_metrics: bool = false) {
     let pool = decl_pool();
     let rnotes = notes<web::Route>(pool);
     let init_notes = decl_notes_by(pool, "init_db");
     let fns = decl_fns();
     let params = decl_params();
-    var pcounts: i64[>..] = [];
-    pcounts.resize(fns.len, 0);
-    for pr in params { if pr.fn_ >= 0 && pr.fn_ < pcounts.len { pcounts[pr.fn_] += 1; } }
+    let all_notes = decl_notes();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], [], [], fns[..], params[..], [], all_notes[..]);
 
-    let has_extract_root = ct_find_fn(pool[..], fns[..], "oidc_extract_viewer");
-    let has_extract_ns   = ct_find_fn(pool[..], fns[..], "oidc::oidc_extract_viewer");
+    let has_extract_root = di_find_fn_exact(di, pool[..], fns[..], "oidc_extract_viewer") >= 0;
+    let has_extract_ns   = di_find_fn_exact(di, pool[..], fns[..], "oidc::oidc_extract_viewer") >= 0;
     let extract_fn: const u8[:] = if has_extract_root { "oidc_extract_viewer" }
                                   else if has_extract_ns { "oidc::oidc_extract_viewer" } else { "" };
-    let has_ryw_wait     = ct_find_fn(pool[..], fns[..], "web_ryw_wait_lsn");
-    let has_cur_lsn      = ct_find_fn(pool[..], fns[..], "web_current_lsn");
+    let has_ryw_wait     = di_find_fn_exact(di, pool[..], fns[..], "web_ryw_wait_lsn") >= 0;
+    let has_cur_lsn      = di_find_fn_exact(di, pool[..], fns[..], "web_current_lsn") >= 0;
 
     if enable_metrics {
         emit("import http, ilp, web_rt, web_routes, metrics;\n");
@@ -446,7 +433,6 @@ fn emit_router(enable_metrics: bool = false) {
         init_db_fn.append(decl_str(pool, n.owner));
     }
 
-    let all_notes = decl_notes();
     var rspecs: WebRouteEmit[>..] = [];
     var rcount: i64               = 0;
     var cur_sr: i64               = 0;
@@ -477,31 +463,22 @@ fn emit_router(enable_metrics: bool = false) {
             cur_sr += 1;
         } else {
             var nparams: i64 = -1;
-            var fn_idx:  i64 = -1;
+            let fn_idx = di_find_fn_exact(di, pool[..], fns[..], rn.owner);
             var hfile: const u8[:] = pool[..0];
             var hline: i64 = 0;
-            for fi in 0..fns.len {
-                if decl_str(pool, fns[fi].name) == rn.owner {
-                    fn_idx = fi;
-                    nparams = pcounts[fi];
-                    hfile = decl_str(pool, fns[fi].file);
-                    hline = fns[fi].line;
-                    break;
-                }
+            if fn_idx >= 0 {
+                let p_lo, p_hi = di_fn_params(di, fn_idx);
+                nparams = p_hi - p_lo;
+                hfile = decl_str(pool, fns[fn_idx].file);
+                hline = fns[fn_idx].line;
             }
             if nparams != 1 && nparams != 2 && nparams != 3 {
                 abort(str("web platform: route handler ", rn.owner,
                           " must take 1 (linear WebRes), 2 (linear WebRes, oidc::VerifiedViewer), or 3 (ctx, port, w) parameters, found ", nparams));
             }
             if nparams == 2 {
-                var p1_ty: const u8[:] = pool[..0];
-                var seen_p: i64 = 0;
-                for pr in params {
-                    if pr.fn_ == fn_idx {
-                        if seen_p == 1 { p1_ty = decl_str(pool, pr.ty); break; }
-                        seen_p += 1;
-                    }
-                }
+                let p_lo, _ = di_fn_params(di, fn_idx);
+                let p1_ty = decl_str(pool, params[di.prm_idx[p_lo + 1]].ty);
                 if !ct_is_verified_viewer_ty(p1_ty) {
                     abort(str("web platform: 2-param route handler ", rn.owner,
                               " parameter 2 must be `oidc::VerifiedViewer` (or `const oidc::VerifiedViewer&`), found `", p1_ty, "`"));
@@ -517,13 +494,8 @@ fn emit_router(enable_metrics: bool = false) {
                 // Fixed zero-coupling authenticated pipeline:
                 // DbrRope -> Auto-CSRF Fetch-Metadata on mutating routes (opt-out `#csrf_exempt`) ->
                 // oidc_extract_viewer (#cold 401 including fail-closed `viewer_sub(__v).len == 0` guard) -> RYW -> handler.
-                var csrf_exempt = false;
-                for an in all_notes {
-                    if decl_str(pool, an.owner) == rn.owner &&
-                       (decl_str(pool, an.name) == "csrf_exempt" || decl_str(pool, an.name) == "web::csrf_exempt") {
-                        csrf_exempt = true; break;
-                    }
-                }
+                let csrf_exempt = di_has_note(di, pool[..], all_notes[..], rn.owner, "csrf_exempt") ||
+                                  di_has_note(di, pool[..], all_notes[..], rn.owner, "web::csrf_exempt");
                 let is_mut_method = rt.method[..] == "POST" || rt.method[..] == "PUT" ||
                                     rt.method[..] == "PATCH" || rt.method[..] == "DELETE";
                 if is_mut_method && !csrf_exempt {

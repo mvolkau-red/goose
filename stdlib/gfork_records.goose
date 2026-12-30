@@ -1843,103 +1843,19 @@ pure fn p() -> app::Plugin {
     };
 }
 
-pure fn ct_is_ws(b: u8) -> bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r'; }
-
-pure fn ct_trim(s: const u8[:]) -> const u8[:] {
-    var a: i64 = 0;
-    var b: i64 = s.len;
-    while a < b && ct_is_ws(s[a]) { a += 1; }
-    while b > a && ct_is_ws(s[b - 1]) { b -= 1; }
-    return s[a..b];
-}
-
-// Extracts `key = "val"` or `key = ident` from `#note(...)` raw args; returns `(val, found)`.
+// Delegates to canonical fail-closed helpers in `stdlib/comptime.goose` (`53C-COMPTIME-DX-SINGULARITY`).
 pure fn ct_note_arg_found(args: const u8[:], key: const u8[:]) -> const u8[:], bool {
-    var i: i64 = 0;
-    let n = args.len;
-    while i < n {
-        while i < n && (ct_is_ws(args[i]) || args[i] == ',') { i += 1; }
-        let ks = i;
-        while i < n && args[i] != '=' && args[i] != ',' { i += 1; }
-        let k = ct_trim(args[ks..i]);
-        if i >= n || args[i] != '=' {
-            while i < n && args[i] != ',' { i += 1; }
-            continue;
-        }
-        i += 1;
-        while i < n && ct_is_ws(args[i]) { i += 1; }
-        var vs = i;
-        var ve = i;
-        if i < n && args[i] == '"' {
-            i += 1;
-            vs = i;
-            while i < n && args[i] != '"' {
-                if args[i] == '\\' && i + 1 < n { i += 2; } else { i += 1; }
-            }
-            ve = i;
-            if i < n { i += 1; }
-            while i < n && args[i] != ',' { i += 1; }
-        } else {
-            vs = i;
-            while i < n && args[i] != ',' { i += 1; }
-            ve = i;
-        }
-        if k == key { return ct_trim(args[vs..ve]), true; }
-    }
-    return args[0..0], false;
+    return ct_note_arg(args, key);
 }
 
-// Returns the first unrecognized, duplicated, or bare (missing `=`) key — failing closed on typos/duplicates!
-pure fn ct_note_bad_key(args: const u8[:], k0: const u8[:], k1: const u8[:], k2: const u8[:],
-                        k3: const u8[:] = "") -> const u8[:] {
-    var i: i64 = 0;
-    let n = args.len;
-    var s0 = false;
-    var s1 = false;
-    var s2 = false;
-    var s3 = false;
-    while i < n {
-        while i < n && (ct_is_ws(args[i]) || args[i] == ',') { i += 1; }
-        if i >= n { break; }
-        let ks = i;
-        while i < n && args[i] != '=' && args[i] != ',' { i += 1; }
-        let k = ct_trim(args[ks..i]);
-        if k.len == 0 { return "="; }
-        if i >= n || args[i] != '=' { return k; }
-        if k == k0 {
-            if s0 { return k; }
-            s0 = true;
-        } else if k == k1 {
-            if s1 { return k; }
-            s1 = true;
-        } else if k == k2 {
-            if s2 { return k; }
-            s2 = true;
-        } else if k3.len > 0 && k == k3 {
-            if s3 { return k; }
-            s3 = true;
-        } else {
-            return k;
-        }
-        i += 1;
-        while i < n && ct_is_ws(args[i]) { i += 1; }
-        if i < n && args[i] == '"' {
-            i += 1;
-            while i < n && args[i] != '"' {
-                if args[i] == '\\' && i + 1 < n { i += 2; } else { i += 1; }
-            }
-            if i >= n { return k; } // Unclosed quote
-            i += 1;
-            while i < n && ct_is_ws(args[i]) { i += 1; }
-            if i < n && args[i] != ',' { return args[i..i + 1]; } // Missing comma / trailing tokens
-        } else {
-            while i < n && args[i] != ',' {
-                if args[i] == '=' { return "="; }
-                i += 1;
-            }
-        }
+fn ct_note_bad_key(args: const u8[:], k0: const u8[:], k1: const u8[:], k2: const u8[:],
+                   k3: const u8[:] = "") -> const u8[:] {
+    if k3.len > 0 {
+        let ks: (const u8[:])[4] = [k0, k1, k2, k3];
+        return ct_note_check_keys(args, ks[..]);
     }
-    return args[0..0];
+    let ks: (const u8[:])[3] = [k0, k1, k2];
+    return ct_note_check_keys(args, ks[..]);
 }
 
 // Strict decimal u16 parser (`2..65535`, matching `wal_put_versioned` u16 header) for `#migrate(..., ver = N)`.

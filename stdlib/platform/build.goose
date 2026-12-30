@@ -22,11 +22,21 @@ fn prelude(p: Params) {
 
 fn entry(p: Params) {
     let _ = p;
-    emit("fn main() {\n");
-    emit("    let __top_code, __top_ok = __top();\n");
-    emit("    if !__top_ok { exit(if __top_code != 0 { __top_code } else { 1 }); }\n");
-    emit("    if __top_code != 0 { exit(__top_code); }\n");
-    emit("}\n");
+    let pool = decl_pool();
+    let fns = decl_fns();
+    var out: u8[>..] = [];
+    var tf: const u8[:] = "";
+    var tl: i64 = 0;
+    for f in fns {
+        if decl_str(pool, f.name) == "__top" { tf = decl_str(pool, f.file); tl = f.line; break; }
+    }
+    out.append("fn main() {\n");
+    if tf.len > 0 { emit_line_dir(out, tf, tl); }
+    out.append("    let __top_code, __top_ok = __top();\n");
+    if tf.len > 0 { emit_line_reset(out); }
+    out.append("    if !__top_ok { exit(if __top_code != 0 { __top_code } else { 1 }); }\n");
+    out.append("    if __top_code != 0 { exit(__top_code); }\n}\n");
+    emit(out[..]);
 }
 
 fn check(p: Params) {

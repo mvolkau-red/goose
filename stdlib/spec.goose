@@ -747,6 +747,8 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
     let params = decl_params();
     let rets = decl_rets();
     let vars = decl_variants();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], sts[..], [], fns[..], params[..], rets[..]);
     let refs = notes<RefinesNote>(pool[..]);
     for r in refs {
         let fpath, fline = find_fn_loc(pool[..], fns[..], locs[..], r.owner);
@@ -800,42 +802,37 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
         } else if r.val.view.len > 0 && !is_skeleton_target {
             // Stage 43E (`CP-140b`): Auto-emit Verdi commuting-diagram Z3 `ensures`:
             //   `view(result) == abs_step(view(c))` when impl, abs, and view are total 1-arg -> 1-ret fns!
-            var impl_fi: i64 = -1;
-            var abs_fi: i64 = -1;
-            var view_fi: i64 = -1;
-            for fi in 0..fns.len {
-                let nm = decl_str(pool[..], fns[fi].name);
-                if nm == r.owner { impl_fi = fi; }
-                else if impl_fi < 0 && sym_matches(nm, r.owner) { impl_fi = fi; }
-                if nm == abs_fn { abs_fi = fi; }
-                else if abs_fi < 0 && sym_matches(nm, abs_fn) { abs_fi = fi; }
-                if nm == r.val.view { view_fi = fi; }
-                else if view_fi < 0 && sym_matches(nm, r.val.view) { view_fi = fi; }
+            var impl_fi = di_find_fn_exact(di, pool[..], fns[..], r.owner);
+            var abs_fi  = di_find_fn_exact(di, pool[..], fns[..], abs_fn);
+            var view_fi = di_find_fn_exact(di, pool[..], fns[..], r.val.view);
+            if impl_fi < 0 || abs_fi < 0 || view_fi < 0 {
+                for fi in 0..fns.len {
+                    let nm = decl_str(pool[..], fns[fi].name);
+                    if impl_fi < 0 && sym_matches(nm, r.owner) { impl_fi = fi; }
+                    if abs_fi < 0 && sym_matches(nm, abs_fn) { abs_fi = fi; }
+                    if view_fi < 0 && sym_matches(nm, r.val.view) { view_fi = fi; }
+                }
             }
             if impl_fi >= 0 && abs_fi >= 0 && view_fi >= 0 {
-                var impl_np: i64 = 0; var impl_p0_idx: i64 = -1; var impl_has_var = false;
-                var abs_np: i64 = 0; var abs_has_var = false;
-                var view_np: i64 = 0; var view_has_var = false;
-                for pi in 0..params.len {
-                    let pr = params[pi];
-                    if pr.fn_ == impl_fi { impl_np += 1; impl_p0_idx = pi; if (pr.isvar & 1) != 0 { impl_has_var = true; } }
-                    if pr.fn_ == abs_fi { abs_np += 1; if (pr.isvar & 1) != 0 { abs_has_var = true; } }
-                    if pr.fn_ == view_fi { view_np += 1; if (pr.isvar & 1) != 0 { view_has_var = true; } }
-                }
-                var impl_nr: i64 = 0; var abs_nr: i64 = 0; var view_nr: i64 = 0;
-                for rt in rets {
-                    if rt.fn_ == impl_fi { impl_nr += 1; }
-                    if rt.fn_ == abs_fi { abs_nr += 1; }
-                    if rt.fn_ == view_fi { view_nr += 1; }
-                }
-                if impl_np == 1 && !impl_has_var && impl_nr == 1 && impl_p0_idx >= 0 &&
-                   abs_np == 1 && !abs_has_var && abs_nr == 1 &&
-                   view_np == 1 && !view_has_var && view_nr == 1 {
-                    let impl_p0 = decl_str(pool[..], params[impl_p0_idx].name);
-                    if impl_p0.len > 0 {
-                        let verdi_ens = str(r.val.view, "(result) == ", abs_fn, "(", r.val.view, "(", impl_p0, "))");
-                        ct_add_ensures(r.owner, verdi_ens[..]);
-                        auto_verdi = true;
+                let ip0, ip1 = di_fn_params(di, impl_fi);
+                let ap0, ap1 = di_fn_params(di, abs_fi);
+                let vp0, vp1 = di_fn_params(di, view_fi);
+                let ir0, ir1 = di_fn_rets(di, impl_fi);
+                let ar0, ar1 = di_fn_rets(di, abs_fi);
+                let vr0, vr1 = di_fn_rets(di, view_fi);
+                if (ip1 - ip0) == 1 && (ir1 - ir0) == 1 &&
+                   (ap1 - ap0) == 1 && (ar1 - ar0) == 1 &&
+                   (vp1 - vp0) == 1 && (vr1 - vr0) == 1 {
+                    let impl_pr = params[di.prm_idx[ip0]];
+                    let abs_pr  = params[di.prm_idx[ap0]];
+                    let view_pr = params[di.prm_idx[vp0]];
+                    if (impl_pr.isvar & 1) == 0 && (abs_pr.isvar & 1) == 0 && (view_pr.isvar & 1) == 0 {
+                        let impl_p0 = decl_str(pool[..], impl_pr.name);
+                        if impl_p0.len > 0 {
+                            let verdi_ens = str(r.val.view, "(result) == ", abs_fn, "(", r.val.view, "(", impl_p0, "))");
+                            ct_add_ensures(r.owner, verdi_ens[..]);
+                            auto_verdi = true;
+                        }
                     }
                 }
             }
@@ -896,7 +893,7 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
         } else {
             seen_scens.push(lbl);
         }
-        let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], sc.owner);
+        let p0, npar = ct_fn_param0_ty(di, pool[..], fns[..], params[..], sc.owner);
         let p0_ok = npar == 0 || ct_is_mut_scenario_ctx(p0, npar);
         if !p0_ok {
             check_error(fpath, fline,
@@ -943,51 +940,32 @@ pure fn ct_ty_matches_model(fn_owner: const u8[:], param_ty: const u8[:], model_
     return false;
 }
 
-fn ct_fn_param0_ty(pool: const u8[:], fns: const DeclFn[:], params: const DeclParam[:],
+fn ct_fn_param0_ty(di: const DeclIndex&, pool: const u8[:], fns: const DeclFn[:], params: const DeclParam[:],
                    qname: const u8[:]) -> const u8[:], i64 {
-    for fi in 0..fns.len {
-        if decl_str(pool, fns[fi].name) != qname { continue; }
-        var cnt: i64 = 0;
-        var p0: const u8[:] = pool[0..0];
-        for p in params {
-            if p.fn_ == fi {
-                if cnt == 0 { p0 = decl_str(pool, p.ty); }
-                cnt += 1;
-            }
-        }
-        return p0, cnt;
-    }
-    return pool[0..0], -1;
+    let fi = di_find_fn_exact(di, pool, fns, qname);
+    if fi < 0 { return pool[0..0], -1; }
+    let p0, p1 = di_fn_params(di, fi);
+    if p0 == p1 { return pool[0..0], 0; }
+    return decl_str(pool, params[di.prm_idx[p0]].ty), p1 - p0;
 }
 
 // Matches ONLY root-namespace ADL hooks (`fn ::spec_step`, stored with empty ns -> `fnm == hook_name`).
 // Never skips emission for unrelated namespaced functions like `mymod::spec_step`.
-fn ct_has_adl_hook(pool: const u8[:], fns: const DeclFn[:], params: const DeclParam[:],
+fn ct_has_adl_hook(di: const DeclIndex&, pool: const u8[:], fns: const DeclFn[:], params: const DeclParam[:],
                    hook_name: const u8[:], model_qname: const u8[:]) -> bool {
-    for fi in 0..fns.len {
+    if di.fn_head.len == 0 { return false; }
+    var fi = di.fn_head[(ptrhash_fnv1a(hook_name) & di.fn_mask) as i64];
+    while fi >= 0 {
         let fnm = decl_str(pool, fns[fi].name);
-        if fnm != hook_name { continue; }
-        for p in params {
-            if p.fn_ == fi {
-                if ct_ty_matches_model(fnm, decl_str(pool, p.ty), model_qname) { return true; }
-                break;
+        if fnm == hook_name {
+            let p0, p1 = di_fn_params(di, fi);
+            if p0 < p1 && ct_ty_matches_model(fnm, decl_str(pool, params[di.prm_idx[p0]].ty), model_qname) {
+                return true;
             }
         }
+        fi = di.fn_next[fi];
     }
     return false;
-}
-
-fn ct_has_root_fn(pool: const u8[:], fns: const DeclFn[:], root_name: const u8[:]) -> bool {
-    for f in fns {
-        if decl_str(pool, f.name) == root_name { return true; }
-    }
-    return false;
-}
-
-fn ct_sanitize_qname(q: const u8[:], out: u8[>..]&) {
-    for b in q {
-        if b == ':' { out.push('_'); } else { out.push(b); }
-    }
 }
 
 pure fn ct_strip_prefix(s: const u8[:], pfx: const u8[:]) -> const u8[:] {
@@ -1010,22 +988,21 @@ pure fn ct_temp_fairness_const(fairness: const u8[:]) -> const u8[:] {
     return "";
 }
 
-fn ct_fn_returns_bool(pool: const u8[:], fns: const DeclFn[:], rets: const DeclRet[:], qname: const u8[:]) -> bool {
-    for fi in 0..fns.len {
-        if decl_str(pool, fns[fi].name) != qname { continue; }
-        for r in rets {
-            if r.fn_ == fi { return decl_str(pool, r.ty) == "bool"; }
-        }
-        return false;
-    }
-    return false;
+fn ct_fn_returns_bool(di: const DeclIndex&, pool: const u8[:], fns: const DeclFn[:], rets: const DeclRet[:], qname: const u8[:]) -> bool {
+    let fi = di_find_fn_exact(di, pool, fns, qname);
+    if fi < 0 { return false; }
+    let r0, r1 = di_fn_rets(di, fi);
+    return r0 < r1 && decl_str(pool, rets[di.ret_idx[r0]].ty) == "bool";
 }
 
 fn wire_models() {
     let pool = decl_pool();
+    let sts = decl_structs();
     let fns = decl_fns();
     let params = decl_params();
     let rets = decl_rets();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], sts[..], [], fns[..], params[..], rets[..]);
     let models = notes<ModelNote>(pool[..]);
     let acts = notes<ActionNote>(pool[..]);
     let invs = notes<InvariantNote>(pool[..]);
@@ -1048,23 +1025,23 @@ fn wire_models() {
 
         var m_acts: i64[>..] = [];
         for i in 0..acts.len {
-            let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], acts[i].owner);
+            let p0, npar = ct_fn_param0_ty(di, pool[..], fns[..], params[..], acts[i].owner);
             if npar == 1 && ct_ty_matches_model(acts[i].owner, p0, mq) { m_acts.push(i); }
         }
         var m_invs: i64[>..] = [];
         for i in 0..invs.len {
-            let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], invs[i].owner);
+            let p0, npar = ct_fn_param0_ty(di, pool[..], fns[..], params[..], invs[i].owner);
             if npar == 1 && ct_ty_matches_model(invs[i].owner, p0, mq) { m_invs.push(i); }
         }
         var m_wits: i64[>..] = [];
         for i in 0..wits.len {
-            let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], wits[i].owner);
+            let p0, npar = ct_fn_param0_ty(di, pool[..], fns[..], params[..], wits[i].owner);
             if npar == 1 && ct_ty_matches_model(wits[i].owner, p0, mq) { m_wits.push(i); }
         }
         var m_temps: i64[>..] = [];
         var m_temp_npars: i64[>..] = [];
         for i in 0..temps.len {
-            let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], temps[i].owner);
+            let p0, npar = ct_fn_param0_ty(di, pool[..], fns[..], params[..], temps[i].owner);
             if (npar == 1 || npar == 2) && ct_ty_matches_model(temps[i].owner, p0, mq) {
                 m_temps.push(i);
                 m_temp_npars.push(npar);
@@ -1072,7 +1049,10 @@ fn wire_models() {
         }
         if m_acts.len == 0 { continue; }
 
-        if !ct_has_adl_hook(pool[..], fns[..], params[..], "spec_step", mq) {
+        let m_si = di_find_struct_exact(di, pool[..], sts[..], mq);
+        if m_si >= 0 { emit_line_dir(out, decl_str(pool[..], sts[m_si].file), sts[m_si].line); }
+
+        if !ct_has_adl_hook(di, pool[..], fns[..], params[..], "spec_step", mq) {
             format(out, "fn ::spec_step(s: const ", mq, "&, em: spec::Emitter<", mq, ">&) {\n");
             for k in 0..m_acts.len {
                 let a = acts[m_acts[k]];
@@ -1087,7 +1067,7 @@ fn wire_models() {
             out.append("}\n");
         }
 
-        if !ct_has_adl_hook(pool[..], fns[..], params[..], "spec_inv", mq) {
+        if !ct_has_adl_hook(di, pool[..], fns[..], params[..], "spec_inv", mq) {
             format(out, "pure fn ::spec_inv(s: const ", mq, "&, idx: i64) -> bool {\n");
             for k in 0..m_invs.len {
                 format(out, "    if idx == ", k, " { return ", invs[m_invs[k]].owner, "(s); }\n");
@@ -1095,7 +1075,7 @@ fn wire_models() {
             out.append("    return true;\n}\n");
         }
 
-        if !ct_has_adl_hook(pool[..], fns[..], params[..], "spec_wit", mq) {
+        if !ct_has_adl_hook(di, pool[..], fns[..], params[..], "spec_wit", mq) {
             format(out, "pure fn ::spec_wit(s: const ", mq, "&, idx: i64) -> bool {\n");
             for k in 0..m_wits.len {
                 format(out, "    if idx == ", k, " { return ", wits[m_wits[k]].owner, "(s); }\n");
@@ -1103,7 +1083,7 @@ fn wire_models() {
             out.append("    return false;\n}\n");
         }
 
-        if !ct_has_adl_hook(pool[..], fns[..], params[..], "spec_temp", mq) {
+        if !ct_has_adl_hook(di, pool[..], fns[..], params[..], "spec_temp", mq) {
             format(out, "pure fn ::spec_temp(s: const ", mq, "&, idx: i64, is_q: bool) -> bool {\n");
             for k in 0..m_temps.len {
                 if m_temp_npars[k] == 2 {
@@ -1129,13 +1109,13 @@ fn wire_models() {
         if short_dups > 0 || v_taken_in_run {
             // Disambiguate cross-namespace same-short-name models deterministically (`ns_a__State_verify` & `ns_b__State_verify`).
             vname.clear();
-            ct_sanitize_qname(mq, vname);
+            ct_sanitize_ident(mq, vname);
             vname.append("_verify");
         }
         if seen_vnames.len == 0 { seen_vnames.push('\n'); }
         seen_vnames.append(vname[..]);
         seen_vnames.push('\n');
-        if !ct_has_root_fn(pool[..], fns[..], vname[..]) {
+        if di_find_fn_exact(di, pool[..], fns[..], vname[..]) < 0 {
             format(out, "fn ::", vname, "(rep: spec::VerifyReport&) {\n");
             format(out, "    let inits: ", mq, "[1] = [", mq, " {}];\n");
             format(out, "    let acts: (const u8[:])[", m_acts.len, "] = [");
@@ -1183,12 +1163,13 @@ fn wire_models() {
             format(out, "        spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: ",
                    if m_temps.len > 0 { "true" } else { "false" }, ", progress_every: 0, .. }, rep);\n}\n");
         }
+        if m_si >= 0 { emit_line_reset(out); }
     }
 
     // Synthesize zero-C++ `@spec::scenario` runner (`::spec_run_scenarios` + `::test_spec_scenarios`).
     // Guarded with `#if !BUILD_RELEASE` so `--release` pays 0.0% code/runtime tax.
     // Fail closed on invalid tier, seeds < 1, duplicate names, or unsupported fn signatures!
-    if !ct_has_root_fn(pool[..], fns[..], "spec_run_scenarios") {
+    if di_find_fn_exact(di, pool[..], fns[..], "spec_run_scenarios") < 0 {
         out.append("fn ::spec_run_scenarios(filter: const u8[:] = \"\", tier_filter: const u8[:] = \"\", trace_dir: const u8[:] = \"\") -> bool {\n");
         out.append("    let _ = filter; let _ = tier_filter; let _ = trace_dir;\n");
         out.append("    #if !BUILD_RELEASE {\n");
@@ -1198,28 +1179,32 @@ fn wire_models() {
             for si in 0..scens.len {
                 let sc = scens[si];
                 let lbl = if sc.val.name.len > 0 { sc.val.name } else { sc.owner };
+                let sc_fi = di_find_fn_exact(di, pool[..], fns[..], sc.owner);
+                let sc_file: const u8[:] = if sc_fi >= 0 { decl_str(pool[..], fns[sc_fi].file) } else { "<spec::wire_models>" };
+                let sc_line: i64 = if sc_fi >= 0 { fns[sc_fi].line } else { 1 };
                 if !valid_tier_str(sc.val.tier) {
                     fail(str("@spec::scenario on `", sc.owner, "` has invalid tier `", sc.val.tier,
-                             "` (expected all|model|sim|live|browser)"), "<spec::wire_models>", 1);
+                             "` (expected all|model|sim|live|browser)"), sc_file, sc_line);
                 }
                 if sc.val.seeds < 1 {
                     fail(str("@spec::scenario on `", sc.owner, "` requires seeds >= 1 (got ", sc.val.seeds, ")"),
-                         "<spec::wire_models>", 1);
+                         sc_file, sc_line);
                 }
                 var dup_w = false;
                 for sw in seen_wm_scens { if sw == lbl { dup_w = true; break; } }
                 if dup_w {
-                    fail(str("duplicate @spec::scenario name `", lbl, "`"), "<spec::wire_models>", 1);
+                    fail(str("duplicate @spec::scenario name `", lbl, "`"), sc_file, sc_line);
                 }
                 seen_wm_scens.push(lbl);
                 let seeds = sc.val.seeds;
-                let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], sc.owner);
+                let p0, npar = ct_fn_param0_ty(di, pool[..], fns[..], params[..], sc.owner);
                 let is_ctx = ct_is_mut_scenario_ctx(p0, npar);
                 let is_legacy = npar == 0;
                 if !is_ctx && !is_legacy {
                     fail(str("@spec::scenario fn `", sc.owner, "` must take () or (ctx: spec::ScenarioCtx&)"),
-                         "<spec::wire_models>", 1);
+                         sc_file, sc_line);
                 }
+                if sc_fi >= 0 { emit_line_dir(out, sc_file, sc_line); }
                 out.append("        if (filter.len == 0 || find(\"");
                 ct_escape_quoted(lbl, out);
                 out.append("\", filter) >= 0) && (tier_filter.len == 0 || tier_filter == \"all\" || \"");
@@ -1254,24 +1239,26 @@ fn wire_models() {
                     out.append("\", __sc_ok, trace_dir);\n");
                     out.append("            if !__sc_ok { __all_ok = false; }\n");
                 } else {
-                    if ct_fn_returns_bool(pool[..], fns[..], rets[..], sc.owner) {
+                    if ct_fn_returns_bool(di, pool[..], fns[..], rets[..], sc.owner) {
                         format(out, "            if !", sc.owner, "() { __all_ok = false; }\n");
                     } else {
                         format(out, "            ", sc.owner, "();\n");
                     }
                 }
                 out.append("        }\n");
+                if sc_fi >= 0 { emit_line_reset(out); }
             }
             out.append("        return __all_ok;\n");
         }
         out.append("    }\n    return true;\n}\n");
     }
-    if !ct_has_root_fn(pool[..], fns[..], "test_spec_scenarios") {
+    if di_find_fn_exact(di, pool[..], fns[..], "test_spec_scenarios") < 0 {
         out.append("fn ::test_spec_scenarios() { #if !BUILD_RELEASE { assert(::spec_run_scenarios()); } }\n");
     }
 
     // Auto-invoke `doc::verify()` at most once when `doc` is imported (idempotent across multiple `wire_models()` calls).
-    if has_fn(pool[..], fns[..], "doc::verify") && !ct_has_root_fn(pool[..], fns[..], "__spec_doc_wired") {
+    if di_find_fn_exact(di, pool[..], fns[..], "doc::verify") >= 0 &&
+       di_find_fn_exact(di, pool[..], fns[..], "__spec_doc_wired") < 0 {
         out.append("pure fn ::__spec_doc_wired() -> bool = true;\n#import doc;\n#check #run doc::verify();\n");
     }
     ::emit(out);
