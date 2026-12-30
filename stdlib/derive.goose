@@ -34,6 +34,8 @@
 
 namespace derive;
 
+import std;
+
 // A struct is an object, in any key order: a member that is not a field goes to
 // `unknown_member`, and a field the text does not mention keeps the value it
 // had in v. Uses compile-time `key.len` + first-byte pre-filtering so the C compiler
@@ -135,3 +137,137 @@ fn write_elements<F, E>(f: F&, v: E[:]) {
 
 fn ::write_value<F, E>(f: F&, v: E[>..]&) { derive::write_elements(f, v); }
 fn ::write_value<F, E>(f: F&, v: E[:]) { derive::write_elements(f, v); }
+
+// 53C-DST-LAW-SYNERGY: Zero-alloc boundary-biased arbitrary value generators (`derive::arb_struct<T>`,
+// `derive::arb_enum<E>`, `derive::arb_any<T>`) walking `fields<T>` & `variants<E>` at compile time.
+fn arb_next(rng: u64&) -> u64 {
+    rng = rng + 0x9E3779B97F4A7C15;
+    return mix64(rng);
+}
+
+fn ::arb_value(rng: u64&, v: bool&) { v = (derive::arb_next(rng) & 1) != 0; }
+
+fn ::arb_value(rng: u64&, v: u8&) {
+    let r = derive::arb_next(rng);
+    let b: u8[6] = [0, 1, 0x7F, 0x80, 0xFE, 0xFF];
+    v = if (r & 3) == 0 { b[((r >> 2) % 6) as i64] } else { (r >> 8) as! u8 };
+}
+
+fn ::arb_value(rng: u64&, v: u16&) {
+    let r = derive::arb_next(rng);
+    let b: u16[6] = [0, 1, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF];
+    v = if (r & 3) == 0 { b[((r >> 2) % 6) as i64] } else { (r >> 8) as! u16 };
+}
+
+fn ::arb_value(rng: u64&, v: u32&) {
+    let r = derive::arb_next(rng);
+    let b: u32[6] = [0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF];
+    v = if (r & 3) == 0 { b[((r >> 2) % 6) as i64] } else { (r >> 8) as! u32 };
+}
+
+fn ::arb_value(rng: u64&, v: u64&) {
+    let r = derive::arb_next(rng);
+    let b: u64[6] = [0, 1, 0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF];
+    v = if (r & 3) == 0 { b[((r >> 2) % 6) as i64] } else { r };
+}
+
+fn ::arb_value(rng: u64&, v: i8&) {
+    let r = derive::arb_next(rng);
+    let b: i8[6] = [0, 1, -1, 127, -128, -127];
+    v = if (r & 3) == 0 { b[((r >> 2) % 6) as i64] } else { (r >> 8) as! i8 };
+}
+
+fn ::arb_value(rng: u64&, v: i16&) {
+    let r = derive::arb_next(rng);
+    let b: i16[6] = [0, 1, -1, 32767, -32768, -32767];
+    v = if (r & 3) == 0 { b[((r >> 2) % 6) as i64] } else { (r >> 8) as! i16 };
+}
+
+fn ::arb_value(rng: u64&, v: i32&) {
+    let r = derive::arb_next(rng);
+    let b: i32[6] = [0, 1, -1, 2147483647, -2147483648, -2147483647];
+    v = if (r & 3) == 0 { b[((r >> 2) % 6) as i64] } else { (r >> 8) as! i32 };
+}
+
+fn ::arb_value(rng: u64&, v: i64&) {
+    let r = derive::arb_next(rng);
+    let b: i64[6] = [0, 1, -1, 9223372036854775807, -9223372036854775807 - 1, -9223372036854775807];
+    v = if (r & 3) == 0 { b[((r >> 2) % 6) as i64] } else { r as! i64 };
+}
+
+fn ::arb_value(rng: u64&, v: f32&) {
+    let r = derive::arb_next(rng);
+    let b: f32[6] = [0.0, 1.0, -1.0, 0.5, -1e6, 1e6];
+    v = if (r & 3) == 0 { b[((r >> 2) % 6) as i64] }
+        else { ((((r >> 8) & 0xFFFF) as f32) / 32768.0 - 1.0) * 1024.0 };
+}
+
+fn ::arb_value(rng: u64&, v: f64&) {
+    let r = derive::arb_next(rng);
+    let b: f64[6] = [0.0, 1.0, -1.0, 0.5, -1e6, 1e6];
+    v = if (r & 3) == 0 { b[((r >> 2) % 6) as i64] }
+        else { ((((r >> 8) & 0xFFFFFF) as f64) / 8388608.0 - 1.0) * 1024.0 };
+}
+
+fn ::arb_value(rng: u64&, v: U128&) {
+    let r = derive::arb_next(rng);
+    if (r & 3) == 0 {
+        let b: U128[6] = [
+            U128 { lo: 0, hi: 0 }, U128 { lo: 1, hi: 0 }, U128 { lo: 0xFFFFFFFFFFFFFFFF, hi: 0 },
+            U128 { lo: 0, hi: 1 }, U128 { lo: 0xFFFFFFFFFFFFFFFE, hi: 0xFFFFFFFFFFFFFFFF },
+            U128 { lo: 0xFFFFFFFFFFFFFFFF, hi: 0xFFFFFFFFFFFFFFFF },
+        ];
+        v = b[((r >> 2) % 6) as i64];
+    } else {
+        v = U128 { lo: r, hi: derive::arb_next(rng) };
+    }
+}
+
+fn ::arb_value(rng: u64&, v: u8[>..]&) {
+    v.clear();
+    let r = derive::arb_next(rng);
+    let n: i64 = if (r & 7) == 0 { 0 } else if (r & 7) == 1 { 1 } else { ((r >> 3) % 33) as i64 };
+    for _ in 0..n {
+        var b: u8 = 0;
+        ::arb_value(rng, b);
+        v.push(b);
+    }
+}
+
+fn arb_struct<T>(rng: u64&, v: T&) {
+    const for <_, A> in fields<T> {
+        arb_any(rng, v.A);
+    }
+}
+
+fn arb_enum<E>(rng: u64&, v: E&) {
+    var n_vars: i64 = 0;
+    const for <VN, VV> in variants<E> { n_vars += 1; }
+    if n_vars <= 0 { return; }
+    let pick = (arb_next(rng) % (n_vars as! u64)) as i64;
+    var idx: i64 = 0;
+    const for <VN, V> in variants<E> {
+        if idx == pick {
+            var p = default<V>();
+            arb_struct(rng, p);
+            v = p;
+        }
+        idx += 1;
+    }
+}
+
+fn arb_any<T>(rng: u64&, v: T&) {
+    const if same<T, bool> || same<T, i8> || same<T, i16> || same<T, i32> || same<T, i64> ||
+             same<T, u8> || same<T, u16> || same<T, u32> || same<T, u64> ||
+             same<T, f32> || same<T, f64> || same<T, U128> || same<T, u8[>..]> {
+        ::arb_value(rng, v);
+    } else const if is_struct<T> {
+        arb_struct(rng, v);
+    } else const if is_enum<T> {
+        arb_enum(rng, v);
+    } else const if is_array<T> {
+        for i in 0..v.len { arb_any(rng, v[i]); }
+    } else {
+        ::arb_value(rng, v);
+    }
+}

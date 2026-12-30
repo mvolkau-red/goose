@@ -925,3 +925,94 @@ fn sim_worker_drain<M, F: fn(M)>(q: SimWorkerQueue<M>&, max_steps: i64 = 100000)
     }
     return done;
 }
+
+// 53C-DST-LAW-SYNERGY: Zero-alloc Burckhardt PCT(d) bounded-preemption-depth concurrency scheduler.
+// Copyable POD value struct (fits directly inside `gfork_opt::multiverse_hunt_pct` 64-slot snapshots):
+// assigns random initial priorities in `[depth .. depth + n_tasks - 1]` and schedules `depth - 1`
+// distinct sorted priority-drop points in `[0 .. max_steps)`, yielding P(find depth-d bug) >= 1/(n * k^(d-1)).
+const PCT_MAX_TASKS: i64 = 32;
+const PCT_MAX_DEPTH: i64 = 16;
+
+struct PctScheduler {
+    priorities:  i64[32] = [0; 32],
+    drop_steps:  i64[16] = [0; 16],
+    n_tasks:     i64     = 0,
+    depth:       i64     = 1,
+    max_steps:   i64     = 0,
+    step:        i64     = 0,
+    n_drops:     i64     = 0,
+    next_drop_i: i64     = 0,
+    preemptions: i64     = 0,
+    last_task:   i64     = -1,
+}
+
+fn pct_init(p: PctScheduler&, n_tasks: i64, depth: i64, max_steps: i64, rng_s: u64&) -> bool {
+    if n_tasks < 1 || n_tasks > PCT_MAX_TASKS || depth < 1 || depth > PCT_MAX_DEPTH || max_steps <= 0 {
+        p = PctScheduler {};
+        return false;
+    }
+    p = PctScheduler { n_tasks: n_tasks, depth: depth, max_steps: max_steps, last_task: -1, .. };
+    for i in 0..n_tasks { p.priorities[i] = depth + i; }
+    for i in 0..n_tasks {
+        rng_s = mix64(rng_s + 0x9E3779B97F4A7C15);
+        let j = i + ((rng_s % ((n_tasks - i) as! u64)) as i64);
+        let tmp = p.priorities[i];
+        p.priorities[i] = p.priorities[j];
+        p.priorities[j] = tmp;
+    }
+    let nd = if depth - 1 < max_steps { depth - 1 } else { max_steps };
+    p.n_drops = nd;
+    for di in 0..nd {
+        rng_s = mix64(rng_s + 0x9E3779B97F4A7C15);
+        var k = (rng_s % (max_steps as! u64)) as i64;
+        var tries: i64 = 0;
+        while tries < max_steps {
+            var dup = false;
+            for prev in 0..di {
+                if p.drop_steps[prev] == k { dup = true; break; }
+            }
+            if !dup { break; }
+            k += 1;
+            if k >= max_steps { k = 0; }
+            tries += 1;
+        }
+        // Insertion-sort `k` into `drop_steps[0..di+1]`.
+        var pos = di;
+        while pos > 0 && p.drop_steps[pos - 1] > k {
+            p.drop_steps[pos] = p.drop_steps[pos - 1];
+            pos -= 1;
+        }
+        p.drop_steps[pos] = k;
+    }
+    return true;
+}
+
+// Selects the highest-priority runnable task in `runnable_mask` (`bit t == 1` => task `t` runnable),
+// applies any scheduled PCT priority drop at `p.step`, and returns the chosen task id (or `-1` if none).
+fn pct_next_task(p: PctScheduler&, runnable_mask: u32) -> i64 {
+    if p.n_tasks <= 0 || p.n_tasks > PCT_MAX_TASKS { return -1; }
+    let valid_mask: u32 = if p.n_tasks == 32 { 0xFFFFFFFF } else { ((1 as u32) << (p.n_tasks as! u32)) - 1 };
+    let mask = runnable_mask & valid_mask;
+    if mask == 0 { return -1; }
+    var best: i64 = -1;
+    var best_pri: i64 = -1;
+    for t in 0..p.n_tasks {
+        if ((mask >> (t as! u32)) & 1) != 0 && p.priorities[t] > best_pri {
+            best_pri = p.priorities[t];
+            best = t;
+        }
+    }
+    if best < 0 { return -1; }
+    if p.last_task >= 0 && p.last_task < p.n_tasks && best != p.last_task &&
+       ((mask >> (p.last_task as! u32)) & 1) != 0 {
+        p.preemptions += 1;
+    }
+    p.last_task = best;
+    if p.next_drop_i >= 0 && p.next_drop_i < p.n_drops && p.next_drop_i < PCT_MAX_DEPTH &&
+       p.step >= p.drop_steps[p.next_drop_i] {
+        p.priorities[best] = p.n_drops - p.next_drop_i;
+        p.next_drop_i += 1;
+    }
+    p.step += 1;
+    return best;
+}
