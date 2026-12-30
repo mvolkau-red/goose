@@ -10,7 +10,7 @@
 //   Teredo, and IPv4-mapped/compatible IPv6 SSRF & DNS-rebinding attacks.
 namespace secret;
 
-import std, os, crypto;
+import std, os, math, crypto;
 
 #secret
 sealed struct SecretBytes {
@@ -51,7 +51,7 @@ pure fn expose(s: const SecretBytes&) -> const u8[:] { s.data[..s.len] }
 
 // Barrier-hardened constant-time equality over all 512 bytes + length (hides secret length too).
 @constant_time
-pure fn eq(a: const SecretBytes&, b: const SecretBytes&) -> bool {
+pure abortfree fn eq(a: const SecretBytes&, b: const SecretBytes&) -> bool {
     let bytes_same = crypto::ct_eq(a.data[..], b.data[..]);
     return (ct_mask(bytes_same) & ct_mask(a.len == b.len)) != 0;
 }
@@ -254,25 +254,25 @@ pure fn u64_expose(s: SecretU64) -> u64 { return s.val; }
 pure fn declassify<T>(x: T) -> T { return x; }
 
 @constant_time("strict")
-pure fn u64_nz_mask(x: u64) -> u64 {
+pure abortfree fn u64_nz_mask(x: u64) -> u64 {
     let v = ct_detail::barrier_u64(x);
     let nz = (v | (0 - v)) >> 63;
     return 0 - ct_detail::barrier_u64(nz);
 }
 
 @constant_time("strict")
-pure fn u64_eq_mask(a: SecretU64, b: SecretU64) -> u64 {
+pure abortfree fn u64_eq_mask(a: SecretU64, b: SecretU64) -> u64 {
     return ~u64_nz_mask(a.val ^ b.val);
 }
 
 @constant_time("strict")
-pure fn u64_ne_mask(a: SecretU64, b: SecretU64) -> u64 {
+pure abortfree fn u64_ne_mask(a: SecretU64, b: SecretU64) -> u64 {
     return u64_nz_mask(a.val ^ b.val);
 }
 
 // Exact branchless borrow-bit unsigned `<` mask (`0` or `~0`) over all 2^128 u64 pairs (HACL*/BearSSL).
 @constant_time("strict")
-pure fn u64_lt_raw_mask(a: u64, b: u64) -> u64 {
+pure abortfree fn u64_lt_raw_mask(a: u64, b: u64) -> u64 {
     let va = ct_detail::barrier_u64(a);
     let vb = ct_detail::barrier_u64(b);
     let d = va - vb;
@@ -281,25 +281,25 @@ pure fn u64_lt_raw_mask(a: u64, b: u64) -> u64 {
 }
 
 @constant_time("strict")
-pure fn u64_lt_mask(a: SecretU64, b: SecretU64) -> u64 { return u64_lt_raw_mask(a.val, b.val); }
+pure abortfree fn u64_lt_mask(a: SecretU64, b: SecretU64) -> u64 { return u64_lt_raw_mask(a.val, b.val); }
 
 @constant_time("strict")
-pure fn u64_gt_mask(a: SecretU64, b: SecretU64) -> u64 { return u64_lt_raw_mask(b.val, a.val); }
+pure abortfree fn u64_gt_mask(a: SecretU64, b: SecretU64) -> u64 { return u64_lt_raw_mask(b.val, a.val); }
 
 @constant_time("strict")
-pure fn u64_le_mask(a: SecretU64, b: SecretU64) -> u64 { return ~u64_lt_raw_mask(b.val, a.val); }
+pure abortfree fn u64_le_mask(a: SecretU64, b: SecretU64) -> u64 { return ~u64_lt_raw_mask(b.val, a.val); }
 
 @constant_time("strict")
-pure fn u64_ge_mask(a: SecretU64, b: SecretU64) -> u64 { return ~u64_lt_raw_mask(a.val, b.val); }
+pure abortfree fn u64_ge_mask(a: SecretU64, b: SecretU64) -> u64 { return ~u64_lt_raw_mask(a.val, b.val); }
 
 @constant_time("strict")
-pure fn u64_select(mask: u64, a: SecretU64, b: SecretU64) -> SecretU64 {
+pure abortfree fn u64_select(mask: u64, a: SecretU64, b: SecretU64) -> SecretU64 {
     let m = ct_detail::barrier_u64(mask);
     return SecretU64 { val: ((a.val ^ b.val) & m) ^ b.val };
 }
 
 @constant_time("strict")
-fn u64_cswap(mask: u64, a: SecretU64&, b: SecretU64&) {
+abortfree fn u64_cswap(mask: u64, a: SecretU64&, b: SecretU64&) {
     let m = ct_detail::barrier_u64(mask);
     let diff = (a.val ^ b.val) & m;
     a.val ^= diff;
@@ -307,22 +307,22 @@ fn u64_cswap(mask: u64, a: SecretU64&, b: SecretU64&) {
 }
 
 @constant_time("strict")
-pure fn u64_add(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val + b.val }; }
+pure abortfree fn u64_add(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val + b.val }; }
 
 @constant_time("strict")
-pure fn u64_sub(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val - b.val }; }
+pure abortfree fn u64_sub(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val - b.val }; }
 
 @constant_time("strict")
-pure fn u64_xor(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val ^ b.val }; }
+pure abortfree fn u64_xor(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val ^ b.val }; }
 
 @constant_time("strict")
-pure fn u64_and(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val & b.val }; }
+pure abortfree fn u64_and(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val & b.val }; }
 
 @constant_time("strict")
-pure fn u64_or(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val | b.val }; }
+pure abortfree fn u64_or(a: SecretU64, b: SecretU64) -> SecretU64 { return SecretU64 { val: a.val | b.val }; }
 
 @constant_time("strict")
-fn u64_zeroize(s: SecretU64&) {
+abortfree fn u64_zeroize(s: SecretU64&) {
     ct_detail::zero_u64(s.val);
 }
 
@@ -645,3 +645,358 @@ pure fn url_raw(u: const SafeExternalUrl&) -> const u8[:] { u.raw[..] }
 pure fn url_host(u: const SafeExternalUrl&) -> const u8[:] { u.raw[(u.host_start as i64)..(u.host_end as i64)] }
 pure fn url_path(u: const SafeExternalUrl&) -> const u8[:] { u.raw[(u.path_start as i64)..] }
 pure fn url_port(u: const SafeExternalUrl&) -> u16 { u.port }
+
+// ---- `53C-SEC-VERIFY`: Zero-Alloc Secret-Leak Scanner & Forbidden-Filename Guard ----
+// Supersedes ad-hoc secret regex tools: 0 heap allocations, SWAR/prefix/PEM/URL-cred matchers +
+// assignment-scoped Shannon entropy (H0 >= 4.2 bits/byte) with placeholder/fixture allowlist +
+// line-level `gfork:allow-secret` suppression. Powers `gfork_tla` pre-push hygiene, `sdlc_verify`,
+// and `goose_wright` output scrubbing.
+
+struct LeakMatch {
+    found:    bool        = false,
+    start:    i64         = 0,
+    end:      i64         = 0,
+    rule_id:  i64         = 0,
+    rule_tag: const u8[:] = "",
+}
+
+const LEAK_AWS_KEY:      i64 = 1;
+const LEAK_GITHUB_TOK:   i64 = 2;
+const LEAK_GITLAB_TOK:   i64 = 3;
+const LEAK_API_SECRET:   i64 = 4;
+const LEAK_SLACK_TOK:    i64 = 5;
+const LEAK_GOOGLE_KEY:   i64 = 6;
+const LEAK_PRIVATE_PEM:  i64 = 7;
+const LEAK_URL_CREDS:    i64 = 8;
+const LEAK_HIGH_ENTROPY: i64 = 9;
+
+pure fn leak_is_word(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+pure fn leak_is_tok_char(c: u8) -> bool {
+    return leak_is_word(c) || c == '-' || c == '.' || c == '+' || c == '/' || c == '=';
+}
+
+pure fn leak_is_upper_alnum(c: u8) -> bool {
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+pure fn leak_contains_ci(hay: const u8[:], needle_lower: const u8[:]) -> bool {
+    if needle_lower.len == 0 || hay.len < needle_lower.len { return false; }
+    let lim = hay.len - needle_lower.len;
+    for i in 0..lim + 1 {
+        if ascii_lower_eq(hay[i..i + needle_lower.len], needle_lower) { return true; }
+    }
+    return false;
+}
+
+pure fn leak_starts_with_ci(s: const u8[:], prefix_lower: const u8[:]) -> bool {
+    if s.len < prefix_lower.len { return false; }
+    return ascii_lower_eq(s[..prefix_lower.len], prefix_lower);
+}
+
+pure fn leak_is_placeholder(val: const u8[:]) -> bool {
+    if val.len == 0 { return true; }
+    if leak_contains_ci(val, "example") || leak_contains_ci(val, "placeholder") ||
+       leak_contains_ci(val, "changeme") || leak_contains_ci(val, "dummy") ||
+       leak_contains_ci(val, "sample") || leak_contains_ci(val, "your_") ||
+       leak_contains_ci(val, "replace_me") || leak_contains_ci(val, "fake_") ||
+       leak_contains_ci(val, "test_key") || leak_contains_ci(val, "test_secret") ||
+       leak_contains_ci(val, "deadbeef") || leak_contains_ci(val, "00000000") ||
+       leak_contains_ci(val, "xxxxxxxx") || leak_contains_ci(val, "********") {
+        return true;
+    }
+    var has_dollar_brace = false;
+    var k: i64 = 0;
+    while k + 1 < val.len {
+        if val[k] == '$' && val[k + 1] == '{' { has_dollar_brace = true; break; }
+        k += 1;
+    }
+    if has_dollar_brace || find_bytes(val, "{{") >= 0 ||
+       find_bytes(val, "<your") >= 0 || find_bytes(val, "env(") >= 0 ||
+       find_bytes(val, "getenv(") >= 0 {
+        return true;
+    }
+    return false;
+}
+
+pure fn leak_shannon_entropy(s: const u8[:]) -> f64 {
+    if s.len <= 1 { return 0.0; }
+    var freq: i32[256] = [0; 256];
+    for c in s { freq[c as i64] += 1; }
+    let inv_n = 1.0 / (s.len as f64);
+    var h: f64 = 0.0;
+    for i in 0..256 {
+        let cnt = freq[i];
+        if cnt > 0 {
+            let p = cnt * inv_n;
+            h -= p * log(p) * 1.4426950408889634;
+        }
+    }
+    return h;
+}
+
+pure fn leak_lhs_is_secret_name(lhs: const u8[:]) -> bool {
+    return leak_contains_ci(lhs, "secret") || leak_contains_ci(lhs, "token") ||
+           leak_contains_ci(lhs, "apikey") || leak_contains_ci(lhs, "api_key") ||
+           leak_contains_ci(lhs, "api-key") || leak_contains_ci(lhs, "passwd") ||
+           leak_contains_ci(lhs, "password") || leak_contains_ci(lhs, "private_key") ||
+           leak_contains_ci(lhs, "priv_key") || leak_contains_ci(lhs, "access_key") ||
+           leak_contains_ci(lhs, "auth_key") || leak_contains_ci(lhs, "signing_key") ||
+           leak_contains_ci(lhs, "master_key") || leak_contains_ci(lhs, "bearer");
+}
+
+// Rejects forbidden credential/key filenames (case-insensitive, supports `/` and `\`).
+pure fn is_forbidden_secret_filename(path_s: const u8[:]) -> bool {
+    if path_s.len == 0 { return false; }
+    var base_start: i64 = 0;
+    for i in 0..path_s.len {
+        if path_s[i] == '/' || path_s[i] == '\\' { base_start = i + 1; }
+    }
+    let bn = path_s[base_start..];
+    if bn.len == 0 { return false; }
+
+    // `.env` and `.env.*` (allowlisting `.env.example`/`.sample`/`.template`/`.dist`/`.schema`)
+    if ascii_lower_eq(bn, ".env") { return true; }
+    if leak_starts_with_ci(bn, ".env.") {
+        if ends_with_ci(bn, ".example") || ends_with_ci(bn, ".sample") ||
+           ends_with_ci(bn, ".template") || ends_with_ci(bn, ".dist") ||
+           ends_with_ci(bn, ".schema") {
+            return false;
+        }
+        return true;
+    }
+
+    // Key/cert/keystore extensions (allows `.pub`)
+    if ends_with_ci(bn, ".pem") || ends_with_ci(bn, ".key") ||
+       ends_with_ci(bn, ".p12") || ends_with_ci(bn, ".pfx") ||
+       ends_with_ci(bn, ".jks") || ends_with_ci(bn, ".kdbx") ||
+       ends_with_ci(bn, ".pkcs12") {
+        return true;
+    }
+
+    // Private SSH keys & standard credential files (exact basename; `.pub` is NOT matched)
+    if ascii_lower_eq(bn, "id_rsa") || ascii_lower_eq(bn, "id_ed25519") ||
+       ascii_lower_eq(bn, "id_ecdsa") || ascii_lower_eq(bn, "id_dsa") ||
+       ascii_lower_eq(bn, ".netrc") || ascii_lower_eq(bn, ".npmrc") ||
+       ascii_lower_eq(bn, ".pypirc") || ascii_lower_eq(bn, ".htpasswd") ||
+       ascii_lower_eq(bn, "credentials.json") || ascii_lower_eq(bn, "service-account.json") ||
+       ascii_lower_eq(bn, "secrets.yaml") || ascii_lower_eq(bn, "secrets.yml") ||
+       ascii_lower_eq(bn, "secrets.json") {
+        return true;
+    }
+    return false;
+}
+
+pure fn scan_leak_line(buf: const u8[:], ls: i64, le: i64) -> LeakMatch {
+    let line = buf[ls..le];
+    if line.len < 12 || find_bytes(line, "gfork:allow-secret") >= 0 {
+        return LeakMatch {};
+    }
+
+    // 1. PEM private key header (`-----BEGIN ... PRIVATE KEY-----`, NOT PUBLIC KEY / CERTIFICATE)
+    let bpos = find_bytes(line, "-----BEGIN ");
+    if bpos >= 0 {
+        let ppos = find_bytes(line[bpos + 11..], "PRIVATE KEY-----");
+        if ppos >= 0 && ppos <= 32 {
+            let s0 = ls + bpos;
+            let e0 = ls + bpos + 11 + ppos + 16;
+            return LeakMatch { found: true, start: s0, end: e0, rule_id: LEAK_PRIVATE_PEM, rule_tag: "private_key_pem" };
+        }
+    }
+
+    // 2. Prefix/SWAR token matchers across the line (leftmost match wins)
+    var i: i64 = 0;
+    while i + 4 <= line.len {
+        let c = line[i];
+        let left_bound = i == 0 || !leak_is_word(line[i - 1]);
+
+        // AWS access key: `AKIA` + 16 uppercase `[A-Z0-9]`
+        if left_bound && c == 'A' && i + 20 <= line.len && line[i..i + 4] == "AKIA" {
+            var ok = true;
+            for k in 4..20 {
+                if !leak_is_upper_alnum(line[i + k]) { ok = false; break; }
+            }
+            let right_bound = (i + 20 == line.len) || !leak_is_word(line[i + 20]);
+            if ok && right_bound && !leak_is_placeholder(line[i..i + 20]) {
+                return LeakMatch { found: true, start: ls + i, end: ls + i + 20, rule_id: LEAK_AWS_KEY, rule_tag: "aws_access_key" };
+            }
+        }
+
+        // Google API key: `AIza` + >= 30 `[A-Za-z0-9_-]`
+        if left_bound && c == 'A' && i + 34 <= line.len && line[i..i + 4] == "AIza" {
+            var e = i + 4;
+            while e < line.len && (leak_is_word(line[e]) || line[e] == '-') { e += 1; }
+            if e - i >= 34 && !leak_is_placeholder(line[i..e]) {
+                return LeakMatch { found: true, start: ls + i, end: ls + e, rule_id: LEAK_GOOGLE_KEY, rule_tag: "google_api_key" };
+            }
+        }
+
+        // GitHub tokens: `gh[pousr]_` + >= 20, or `github_pat_` + >= 20
+        if left_bound && c == 'g' {
+            if i + 24 <= line.len && line[i + 1] == 'h' && line[i + 3] == '_' &&
+               (line[i + 2] == 'p' || line[i + 2] == 'o' || line[i + 2] == 'u' ||
+                line[i + 2] == 's' || line[i + 2] == 'r') {
+                var e = i + 4;
+                while e < line.len && leak_is_word(line[e]) { e += 1; }
+                if e - i >= 24 && !leak_is_placeholder(line[i..e]) {
+                    return LeakMatch { found: true, start: ls + i, end: ls + e, rule_id: LEAK_GITHUB_TOK, rule_tag: "github_token" };
+                }
+            } else if i + 31 <= line.len && line[i..i + 11] == "github_pat_" {
+                var e = i + 11;
+                while e < line.len && leak_is_word(line[e]) { e += 1; }
+                if e - i >= 31 && !leak_is_placeholder(line[i..e]) {
+                    return LeakMatch { found: true, start: ls + i, end: ls + e, rule_id: LEAK_GITHUB_TOK, rule_tag: "github_token" };
+                }
+            } else if i + 22 <= line.len && line[i..i + 6] == "glpat-" {
+                var e = i + 6;
+                while e < line.len && (leak_is_word(line[e]) || line[e] == '-') { e += 1; }
+                if e - i >= 22 && !leak_is_placeholder(line[i..e]) {
+                    return LeakMatch { found: true, start: ls + i, end: ls + e, rule_id: LEAK_GITLAB_TOK, rule_tag: "gitlab_token" };
+                }
+            }
+        }
+
+        // OpenAI/Stripe/Anthropic-style secret keys: `sk_live_` + >=16 or `sk-` + >=20
+        if left_bound && c == 's' && i + 2 <= line.len && line[i + 1] == 'k' {
+            if i + 24 <= line.len && line[i..i + 8] == "sk_live_" {
+                var e = i + 8;
+                while e < line.len && leak_is_word(line[e]) { e += 1; }
+                if e - i >= 24 && !leak_is_placeholder(line[i..e]) {
+                    return LeakMatch { found: true, start: ls + i, end: ls + e, rule_id: LEAK_API_SECRET, rule_tag: "api_secret_key" };
+                }
+            } else if i + 23 <= line.len && line[i + 2] == '-' {
+                var e = i + 3;
+                while e < line.len && (leak_is_word(line[e]) || line[e] == '-') { e += 1; }
+                if e - i >= 23 && !leak_is_placeholder(line[i..e]) {
+                    return LeakMatch { found: true, start: ls + i, end: ls + e, rule_id: LEAK_API_SECRET, rule_tag: "api_secret_key" };
+                }
+            }
+        }
+
+        // Slack tokens: `xox[bpars]-` + >= 16
+        if left_bound && c == 'x' && i + 21 <= line.len && line[i + 1] == 'o' && line[i + 2] == 'x' && line[i + 4] == '-' &&
+           (line[i + 3] == 'b' || line[i + 3] == 'p' || line[i + 3] == 'a' || line[i + 3] == 'r' || line[i + 3] == 's') {
+            var e = i + 5;
+            while e < line.len && (leak_is_word(line[e]) || line[e] == '-') { e += 1; }
+            if e - i >= 21 && !leak_is_placeholder(line[i..e]) {
+                return LeakMatch { found: true, start: ls + i, end: ls + e, rule_id: LEAK_SLACK_TOK, rule_tag: "slack_token" };
+            }
+        }
+
+        // URL embedded credentials: `://user:pass@host`
+        if c == ':' && i + 3 < line.len && line[i + 1] == '/' && line[i + 2] == '/' {
+            var p = i + 3;
+            var col: i64 = -1;
+            var at: i64 = -1;
+            while p < line.len {
+                let b = line[p];
+                if b <= 0x20 || b == '/' || b == '?' || b == '#' || b == '"' || b == '\'' || b == '>' { break; }
+                if b == ':' && col < 0 { col = p; }
+                else if b == '@' { at = p; break; }
+                p += 1;
+            }
+            if col > i + 3 && at > col + 1 {
+                let pass = line[col + 1..at];
+                var h_end = at + 1;
+                while h_end < line.len {
+                    let b = line[h_end];
+                    if b <= 0x20 || b == '/' || b == ':' || b == '?' || b == '#' || b == '"' || b == '\'' || b == '>' { break; }
+                    h_end += 1;
+                }
+                let host = line[at + 1..h_end];
+                let local_host = ascii_lower_eq(host, "localhost") || host == "127.0.0.1" ||
+                                 ascii_lower_eq(host, "example.com") || ends_with_ci(host, ".example.com");
+                if pass.len >= 6 && host.len >= 1 && !local_host &&
+                   !ascii_lower_eq(pass, "pass") && !ascii_lower_eq(pass, "password") &&
+                   !ascii_lower_eq(pass, "secret") && !leak_is_placeholder(pass) {
+                    return LeakMatch { found: true, start: ls + i + 3, end: ls + h_end, rule_id: LEAK_URL_CREDS, rule_tag: "url_credentials" };
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 3. Assignment-scoped Shannon entropy (`H0 >= 4.2` bits/byte on secret-named LHS assignments).
+    // Scans EVERY `=` / `:` separator on the line (skipping `==`, `!=`, `<=`, `>=`, `::`, `:/`, `:=`)
+    // so typed declarations (`let api_secret: const u8[:] = "..."`), `:=`, `cfg::api_secret = ...`,
+    // and multi-key JSON/struct literals (`{"user": "a", "api_secret": "..."}`) are all caught.
+    var field_start: i64 = 0;
+    var stmt_start: i64 = 0;
+    var k: i64 = 0;
+    while k < line.len {
+        let ch = line[k];
+        if ch == ',' || ch == '{' || ch == '(' || ch == ';' {
+            field_start = k + 1;
+            if ch == ';' { stmt_start = k + 1; }
+            k += 1;
+            continue;
+        }
+        var is_sep = false;
+        var sep_is_eq = false;
+        if ch == '=' {
+            let prev_op = k > 0 && (line[k - 1] == '=' || line[k - 1] == '!' || line[k - 1] == '<' || line[k - 1] == '>');
+            let next_eq = k + 1 < line.len && line[k + 1] == '=';
+            if !prev_op && !next_eq { is_sep = true; sep_is_eq = true; }
+        } else if ch == ':' {
+            let prev_col = k > 0 && line[k - 1] == ':';
+            let next_skip = k + 1 < line.len && (line[k + 1] == ':' || line[k + 1] == '/' || line[k + 1] == '=');
+            if !prev_col && !next_skip { is_sep = true; }
+        }
+        if is_sep && k + 20 < line.len {
+            let lhs_lo = if sep_is_eq { stmt_start } else { field_start };
+            if k > lhs_lo && leak_lhs_is_secret_name(line[lhs_lo..k]) {
+                var vs = k + 1;
+                while vs < line.len && (line[vs] == ' ' || line[vs] == '\t') { vs += 1; }
+                var quote: u8 = 0;
+                if vs < line.len && (line[vs] == '"' || line[vs] == '\'' || line[vs] == '`') {
+                    quote = line[vs];
+                    vs += 1;
+                }
+                var ve = vs;
+                while ve < line.len {
+                    let b = line[ve];
+                    if quote != 0 {
+                        if b == quote { break; }
+                    } else {
+                        if !leak_is_tok_char(b) { break; }
+                    }
+                    ve += 1;
+                }
+                let val = line[vs..ve];
+                if val.len >= 20 && val.len <= 256 && !leak_is_placeholder(val) {
+                    var is_tok = true;
+                    var has_digit = false;
+                    var has_alpha = false;
+                    for b in val {
+                        if b <= 0x20 || b == '\\' { is_tok = false; break; }
+                        if b >= '0' && b <= '9' { has_digit = true; }
+                        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { has_alpha = true; }
+                    }
+                    if is_tok && has_digit && has_alpha && find_bytes(val, "://") < 0 &&
+                       leak_shannon_entropy(val) >= 4.2 {
+                        return LeakMatch { found: true, start: ls + vs, end: ls + ve, rule_id: LEAK_HIGH_ENTROPY, rule_tag: "high_entropy_secret" };
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    return LeakMatch {};
+}
+
+// Scans `buf` starting at byte offset `pos` (0 heap allocations) and returns the first `LeakMatch`.
+pure fn scan_leak(buf: const u8[:], pos: i64 = 0) -> LeakMatch {
+    var p = if pos < 0 { 0 } else { pos };
+    while p < buf.len {
+        let nl = find_byte(buf[p..], '\n');
+        var le = if nl < 0 { buf.len } else { p + nl };
+        if le > p && buf[le - 1] == '\r' { le -= 1; }
+        let m = scan_leak_line(buf, p, le);
+        if m.found { return m; }
+        p = if nl < 0 { buf.len } else { p + nl + 1 };
+    }
+    return LeakMatch {};
+}

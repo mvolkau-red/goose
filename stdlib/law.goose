@@ -459,3 +459,120 @@ fn prove_all_u8_pair<F>(label: const u8[:]) {
         check_error("<law>", 1, str("law::prove_all_u8_pair `", label, "` failed at a=", cex >> 8, ", b=", cex & 255));
     }
 }
+
+// `53C-SEC-VERIFY` (WireLab): Streaming Chunk-Split Equivalence & Prefix-Monotonicity Law.
+// Verifies that a streaming parser/decoder `F(input, cuts, out) -> bool` yields the EXACT same
+// accept/reject verdict and canonical byte output across:
+//   - whole-buffer 1-shot `[n]`
+//   - 1-byte trickle `[1, 1, ..., 1]`
+//   - 2-way splits `[k, n - k]` across head/tail boundaries
+//   - 3-way splits + zero-length interleaved chunks
+//   - 8 deterministic pseudo-random chunk schedules
+// When `expect_fail == false && check_prefix_mono == true`, also checks strict truncated prefixes
+// never panic and any accepted prefix output is a byte prefix of the whole-buffer canonical output.
+fn check_chunk_split_equiv<F: fn(const u8[:], const i64[:], u8[>..]&) -> bool>(
+    input: const u8[:], expect_fail: bool = false, check_prefix_mono: bool = true,
+    seed: u64 = 0x53C0FFEE12345678
+) -> bool {
+    let n = input.len;
+    var cuts: i64[>..] = [];
+    var base_out: u8[>..] = [];
+    var out: u8[>..] = [];
+
+    // 1. Whole-buffer 1-shot baseline
+    cuts.push(n);
+    let ok_base = F(input, cuts[..], base_out);
+    if expect_fail {
+        if ok_base { return false; }
+    } else {
+        if !ok_base { return false; }
+    }
+
+    // 2. 1-byte trickle (capped at 4096 chunks so huge inputs stay fast)
+    if n > 0 && n <= 4096 {
+        cuts.clear();
+        for _ in 0..n { cuts.push(1); }
+        out.clear();
+        let ok1 = F(input, cuts[..], out);
+        if ok1 != ok_base || (!expect_fail && out[..] != base_out[..]) { return false; }
+    }
+
+    // 3. Exhaustive 2-way splits over head (1..min(n, 64)) and tail (max(64, n-16)..n)
+    let head_lim = if n < 64 { n } else { 64 };
+    for k in 1..head_lim {
+        cuts.clear();
+        cuts.push(k);
+        cuts.push(n - k);
+        out.clear();
+        let ok2 = F(input, cuts[..], out);
+        if ok2 != ok_base || (!expect_fail && out[..] != base_out[..]) { return false; }
+    }
+    if n > 64 {
+        let tail_start = if n - 16 > 64 { n - 16 } else { 64 };
+        for k in tail_start..n {
+            cuts.clear();
+            cuts.push(k);
+            cuts.push(n - k);
+            out.clear();
+            let ok2 = F(input, cuts[..], out);
+            if ok2 != ok_base || (!expect_fail && out[..] != base_out[..]) { return false; }
+        }
+    }
+
+    // 4. 3-way adversarial splits + zero-length interleaved chunks
+    if n >= 3 {
+        let tri_a: i64[5] = [1, 2, 3, 7, 9];
+        let tri_b: i64[5] = [1, 2, 5, 13, 1];
+        for idx in 0..5 {
+            let a = tri_a[idx];
+            let b = tri_b[idx];
+            if a + b < n {
+                cuts.clear();
+                cuts.push(0);
+                cuts.push(a);
+                cuts.push(0);
+                cuts.push(b);
+                cuts.push(n - a - b);
+                cuts.push(0);
+                out.clear();
+                let ok3 = F(input, cuts[..], out);
+                if ok3 != ok_base || (!expect_fail && out[..] != base_out[..]) { return false; }
+            }
+        }
+    }
+
+    // 5. 8 deterministic pseudo-random chunk schedules (incl. 0-byte chunks)
+    var rng: u64 = if seed != 0 { seed } else { 0x53C0FFEE12345678 };
+    for _ in 0..8 {
+        cuts.clear();
+        var pos: i64 = 0;
+        while pos < n {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let raw_take = (rng % 29) as i64;
+            let take = if pos + raw_take <= n { raw_take } else { n - pos };
+            cuts.push(take);
+            pos += take;
+        }
+        if cuts.len == 0 { cuts.push(0); }
+        out.clear();
+        let okr = F(input, cuts[..], out);
+        if okr != ok_base || (!expect_fail && out[..] != base_out[..]) { return false; }
+    }
+
+    // 6. Strict truncated-prefix monotonicity (never crash; if accepted, output is a prefix of baseline)
+    if check_prefix_mono && !expect_fail && n > 0 {
+        let p_lens: i64[4] = [0, if n > 1 { 1 } else { 0 }, n / 2, n - 1];
+        for pl in p_lens {
+            cuts.clear();
+            cuts.push(pl);
+            out.clear();
+            let okp = F(input[0..pl], cuts[..], out);
+            if okp {
+                if out.len > base_out.len || base_out[0..out.len] != out[..] { return false; }
+            }
+        }
+    }
+    return true;
+}

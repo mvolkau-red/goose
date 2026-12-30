@@ -17,6 +17,7 @@ import proc;
 import json;
 import cas;
 import blake3;
+import secret;
 import csr;
 import core;
 import audit;
@@ -466,13 +467,15 @@ fn matches_forbidden_path(f: const u8[:], pat: const u8[:]) -> bool {
 
 fn run_hygiene_checks(rep: ReviewReport&, changed_files: const csr::CsrBytes&,
                       all_targets: const Target[:], forbidden_extra: const csr::CsrBytes&,
-                      sha7: const u8[:], scope_all: bool, cwd_p: const u8[:] = "") {
+                      sha7: const u8[:], scope_all: bool, cwd_p: const u8[:] = "",
+                      diff_txt: const u8[:] = "") {
     let default_forbid: (const u8[:])[] = [
         ".gfork/cas/", ".gfork/local/", ".gfork/tmp/", ".gfork/mem/", ".gfork/episodes/",
         "states/", "metadir/", ".cache/", ".tla_bin",
     ];
 
-    // 1 & 2. CRLF + Forbidden committed caches across changed files (plus tracked git files for forbidden)
+    // 1 & 2. CRLF + Forbidden committed caches + Forbidden secret filenames across tracked & changed files
+    var secret_file_seen = csr::CsrBytes {};
     var tracked_raw: u8[>..] = [];
     if git_run(["git", "ls-files"], tracked_raw, cwd_p) == 0 {
         var p: i64 = 0;
@@ -493,6 +496,66 @@ fn run_hygiene_checks(rep: ReviewReport&, changed_files: const csr::CsrBytes&,
                 push_finding(rep, "BLOCKER", "HYGIENE", f, 1, sha7,
                              "Forbidden cache/artifact tracked in git",
                              str("Remove tracked cache artifact '", f, "' from git index"));
+            }
+            if secret::is_forbidden_secret_filename(f) && csr::csr_find(secret_file_seen, f) < 0 {
+                let _ = csr::csr_push(secret_file_seen, f);
+                push_finding(rep, "BLOCKER", "SECRET", f, 1, sha7,
+                             "Forbidden secret/credential filename tracked in git",
+                             str("Remove secret file '", f, "' from git and rotate any exposed credentials"));
+            }
+        }
+    }
+    for ci in 0..csr::csr_len(changed_files) {
+        let f = csr::csr_get(changed_files, ci);
+        if secret::is_forbidden_secret_filename(f) && csr::csr_find(secret_file_seen, f) < 0 {
+            let _ = csr::csr_push(secret_file_seen, f);
+            push_finding(rep, "BLOCKER", "SECRET", f, 1, sha7,
+                         "Forbidden secret/credential filename in diff",
+                         str("Do not commit secret file '", f, "'; move credentials out of repo"));
+        }
+    }
+
+    // 2b. Zero-alloc secret-leak scan over `+` added lines in `diff_txt` (NEVER echo raw secret bytes!)
+    if diff_txt.len > 0 {
+        var cur_file: u8[>..] = [];
+        var cur_ln: i64 = 0;
+        var dp: i64 = 0;
+        while dp < diff_txt.len {
+            let nl = find_byte(diff_txt[dp..], '\n');
+            let e = if nl < 0 { diff_txt.len } else { dp + nl };
+            let line = trim_crlf(diff_txt[dp..e]);
+            dp = if e < diff_txt.len { e + 1 } else { e };
+            if starts_with(line, "+++ b/") {
+                cur_file.clear();
+                norm_slash(line[6..], cur_file);
+                cur_ln = 0;
+            } else if starts_with(line, "+++ ") {
+                cur_file.clear();
+                cur_ln = 0;
+            } else if starts_with(line, "@@ ") {
+                let plus_i = find_byte(line, '+');
+                if plus_i >= 0 {
+                    var n: i64 = 0;
+                    var q = plus_i + 1;
+                    while q < line.len && line[q] >= '0' && line[q] <= '9' {
+                        n = n * 10 + (line[q] - '0');
+                        q += 1;
+                    }
+                    cur_ln = if n > 0 { n - 1 } else { 0 };
+                }
+            } else if line.len > 0 && line[0] == '+' {
+                cur_ln += 1;
+                let lm = secret::scan_leak_line(line, 1, line.len);
+                if lm.found {
+                    let f_lbl = if cur_file.len > 0 { cur_file[..] } else { "<diff>" };
+                    push_finding(rep, "BLOCKER", "SECRET", f_lbl, if cur_ln > 0 { cur_ln } else { 1 }, sha7,
+                                 str("Secret leak detected (", lm.rule_tag, ")"),
+                                 str("Remove hardcoded secret matching `", lm.rule_tag, "` at ", f_lbl, ":",
+                                     if cur_ln > 0 { cur_ln } else { 1 },
+                                     " (never commit raw credentials; add `gfork:allow-secret` only for synthetic fixtures)"));
+                }
+            } else if line.len > 0 && line[0] == ' ' {
+                cur_ln += 1;
             }
         }
     }
@@ -1246,6 +1309,7 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
     // 2. Resolve merge-base, diff hunks, shared-branch/merge-only SKIP_NOOP, and FULL_CFG escalation!
     var changed_files = csr::CsrBytes {};
     var hunks: DiffHunk[>..] = [];
+    var diff_out: u8[>..] = [];
     if in_git && opts.targets.len == 0 {
         var head_full: u8[>..] = [];
         let _ = git_head_full(head_full);
@@ -1307,7 +1371,6 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
         }
 
         if rep.base_ref.len > 0 {
-            var diff_out: u8[>..] = [];
             let _ = git_run(["git", "diff", "--unified=0", rep.base_ref, "--"], diff_out);
             parse_git_diff_hunks(diff_out, changed_files, hunks, rep.full_cfg_escalation, rep.escalation_reason);
             // Also include untracked new files
@@ -1348,8 +1411,8 @@ fn run_review(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
 
     let scope_all = opts.full || rep.full_cfg_escalation || opts.targets.len > 0 || csr::csr_len(changed_files) == 0;
 
-    // 3. Deterministic Diff & CI-Gate Hygiene (CRLF, stale/0-consumer symbols, forbidden caches, CI gate bypasses)
-    run_hygiene_checks(rep, changed_files, all_targets[..], forbidden_extra, rep.head_sha7, scope_all);
+    // 3. Deterministic Diff & CI-Gate Hygiene (CRLF, stale/0-consumer symbols, forbidden caches, secret leaks, CI gate bypasses)
+    run_hygiene_checks(rep, changed_files, all_targets[..], forbidden_extra, rep.head_sha7, scope_all, "", diff_out[..]);
 
     // 4. Select impacted targets via transitive `EXTENDS`/`INSTANCE` closure (or ALL on FULL_CFG escalation / `--full` / explicit targets)
     var cas_base: u8[>..] = [];

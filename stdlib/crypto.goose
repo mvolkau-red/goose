@@ -157,7 +157,7 @@ fn sha256_hex(msg: const u8[:], out: u8[>..]&) {
 
 // Constant-time byte-slice equality (8-byte SWAR XOR + overlapping tail word + barrier `ct_mask`).
 @constant_time
-pure fn ct_eq(a: const u8[:], b: const u8[:]) -> bool {
+pure abortfree fn ct_eq(a: const u8[:], b: const u8[:]) -> bool {
     if a.len != b.len { return false; }
     if a.len >= 8 {
         var diff64: u64 = 0;
@@ -809,66 +809,73 @@ fn chacha20_xor(key: const u8[:], counter0: u32, nonce: const u8[:], src: const 
     secure_zero(state_b[..]);
 }
 
-// Poly1305 (5x26-bit limbs mod 2^130 - 5, Donna/RFC 8439 constant-time).
-// Backed by a flat `u8[56]` byte array (`r[0..5]` @ 0..20, `h[0..5]` @ 20..40, `s[0..4]` @ 40..56)
+// Poly1305 (radix-2^64 via `mul_wide` + `add_carry`, mod 2^130 - 5, RFC 8439 constant-time).
+// Backed by a flat `u8[56]` byte array (`r0` @0, `r1` @8, `h0` @16, `h1` @24, `h2` @32, `pad0` @40, `pad1` @48)
 // so `secure_zero(poly.state[..])` is 100% DSE-proof under `-O2`!
 struct Poly1305 {
     state: u8[56] = [0; 56],
 }
 
-fn poly1305_init(key32: const u8[:]) -> Poly1305 {
-    let t0 = load_le32(key32, 0) as! u32;
-    let t1 = load_le32(key32, 4) as! u32;
-    let t2 = load_le32(key32, 8) as! u32;
-    let t3 = load_le32(key32, 12) as! u32;
+@constant_time
+abortfree fn poly1305_init(key32: const u8[:]) -> Poly1305 {
     var p = Poly1305 {};
-    store_le32(p.state[..], 0, t0 & 0x03FFFFFF);
-    store_le32(p.state[..], 4, ((t0 >> 26) | (t1 << 6)) & 0x03FFFF03);
-    store_le32(p.state[..], 8, ((t1 >> 20) | (t2 << 12)) & 0x03FFC0FF);
-    store_le32(p.state[..], 12, ((t2 >> 14) | (t3 << 18)) & 0x03F03FFF);
-    store_le32(p.state[..], 16, (t3 >> 8) & 0x000FFFFF);
-    copy_from(p.state[40..56], key32[16..32]);
+    if key32.len < 32 { return p; }
+    let r0 = load_le64(key32, 0) & 0x0FFFFFFC0FFFFFFF;
+    let r1 = load_le64(key32, 8) & 0x0FFFFFFC0FFFFFFC;
+    store_le64(p.state[..], 0, r0);
+    store_le64(p.state[..], 8, r1);
+    store_le64(p.state[..], 40, load_le64(key32, 16));
+    store_le64(p.state[..], 48, load_le64(key32, 24));
     return p;
 }
 
 @constant_time
-fn poly1305_block(st: Poly1305&, blk: const u8[:]) {
-    let t0 = load_le32(blk, 0) as! u32;
-    let t1 = load_le32(blk, 4) as! u32;
-    let t2 = load_le32(blk, 8) as! u32;
-    let t3 = load_le32(blk, 12) as! u32;
+abortfree fn poly1305_block_raw(st: Poly1305&, blk: const u8[:], pad_bit: u64) {
+    if blk.len < 16 { return; }
+    let r0 = load_le64(st.state[..], 0);
+    let r1 = load_le64(st.state[..], 8);
+    let s1 = r1 + (r1 >> 2); // exact 5 * (r1 >> 2) < 2^61 since r1 & 3 == 0 && r1 < 2^60
 
-    var h0 = (load_le32(st.state[..], 20) as! u32) + (t0 & 0x03FFFFFF);
-    var h1 = (load_le32(st.state[..], 24) as! u32) + (((t0 >> 26) | (t1 << 6)) & 0x03FFFFFF);
-    var h2 = (load_le32(st.state[..], 28) as! u32) + (((t1 >> 20) | (t2 << 12)) & 0x03FFFFFF);
-    var h3 = (load_le32(st.state[..], 32) as! u32) + (((t2 >> 14) | (t3 << 18)) & 0x03FFFFFF);
-    var h4 = (load_le32(st.state[..], 36) as! u32) + (t3 >> 8) + (1 << 24);
+    let m0 = load_le64(blk, 0);
+    let m1 = load_le64(blk, 8);
+    let h0_prev = load_le64(st.state[..], 16);
+    let h1_prev = load_le64(st.state[..], 24);
+    let h2_prev = load_le64(st.state[..], 32);
 
-    let r0 = (load_le32(st.state[..], 0) as! u32) as u64;
-    let r1 = (load_le32(st.state[..], 4) as! u32) as u64;
-    let r2 = (load_le32(st.state[..], 8) as! u32) as u64;
-    let r3 = (load_le32(st.state[..], 12) as! u32) as u64;
-    let r4 = (load_le32(st.state[..], 16) as! u32) as u64;
-    let s1 = r1 * 5; let s2 = r2 * 5; let s3 = r3 * 5; let s4 = r4 * 5;
+    // h += m + (pad_bit << 128)
+    let h0, c0 = add_carry(h0_prev, m0, 0);
+    let h1, c1 = add_carry(h1_prev, m1, c0);
+    let h2 = h2_prev + (pad_bit & 1) + c1; // h2 <= 6
 
-    let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
-    var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
-    var d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
-    var d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
-    var d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+    // Multiply (h0 + 2^64*h1 + 2^128*h2) * (r0 + 2^64*r1) mod (2^130 - 5)
+    // using 2^128 * r1 == s1 (mod 2^130 - 5).
+    let p00_hi, p00_lo = mul_wide(h0, r0);
+    let p1s_hi, p1s_lo = mul_wide(h1, s1);
+    let p01_hi, p01_lo = mul_wide(h0, r1);
+    let p10_hi, p10_lo = mul_wide(h1, r0);
 
-    var c = (d0 >> 26) as! u32; h0 = (d0 as! u32) & 0x03FFFFFF;
-    d1 += c; c = (d1 >> 26) as! u32; h1 = (d1 as! u32) & 0x03FFFFFF;
-    d2 += c; c = (d2 >> 26) as! u32; h2 = (d2 as! u32) & 0x03FFFFFF;
-    d3 += c; c = (d3 >> 26) as! u32; h3 = (d3 as! u32) & 0x03FFFFFF;
-    d4 += c; c = (d4 >> 26) as! u32; h4 = (d4 as! u32) & 0x03FFFFFF;
-    h0 += c * 5; c = h0 >> 26; h0 &= 0x03FFFFFF;
-    h1 += c;
-    store_le32(st.state[..], 20, h0);
-    store_le32(st.state[..], 24, h1);
-    store_le32(st.state[..], 28, h2);
-    store_le32(st.state[..], 32, h3);
-    store_le32(st.state[..], 36, h4);
+    let t0, k0 = add_carry(p00_lo, p1s_lo, 0);
+    let d0_hi, k0h = add_carry(p00_hi, p1s_hi, k0);
+
+    let s1a, c1a = add_carry(p01_lo, p10_lo, 0);
+    let s1b, c1b = add_carry(s1a, d0_hi, 0);
+    let t1, c1c = add_carry(s1b, h2 * s1, 0);
+    let t2 = p01_hi + p10_hi + h2 * r0 + k0h + c1a + c1b + c1c; // < 2^63 + 4
+
+    // Partial reduce: 2^128 * (t2 & ~3) == 5 * (t2 >> 2) == (t2 & ~3) + (t2 >> 2) mod (2^130 - 5)
+    let c_red = (t2 & 0xFFFFFFFFFFFFFFFC) + (t2 >> 2);
+    let nh0, rc0 = add_carry(t0, c_red, 0);
+    let nh1, rc1 = add_carry(t1, 0, rc0);
+    let nh2 = (t2 & 3) + rc1; // <= 4
+
+    store_le64(st.state[..], 16, nh0);
+    store_le64(st.state[..], 24, nh1);
+    store_le64(st.state[..], 32, nh2);
+}
+
+@constant_time
+abortfree fn poly1305_block(st: Poly1305&, blk: const u8[:]) {
+    poly1305_block_raw(st, blk, 1);
 }
 
 fn poly1305_update_padded(st: Poly1305&, data: const u8[:]) {
@@ -886,50 +893,58 @@ fn poly1305_update_padded(st: Poly1305&, data: const u8[:]) {
 }
 
 @constant_time
-fn poly1305_finish(st: const Poly1305&) -> u8[16] {
-    var h0 = load_le32(st.state[..], 20) as! u32;
-    var h1 = load_le32(st.state[..], 24) as! u32;
-    var h2 = load_le32(st.state[..], 28) as! u32;
-    var h3 = load_le32(st.state[..], 32) as! u32;
-    var h4 = load_le32(st.state[..], 36) as! u32;
-    var c = h1 >> 26; h1 &= 0x03FFFFFF;
-    h2 += c; c = h2 >> 26; h2 &= 0x03FFFFFF;
-    h3 += c; c = h3 >> 26; h3 &= 0x03FFFFFF;
-    h4 += c; c = h4 >> 26; h4 &= 0x03FFFFFF;
-    h0 += c * 5; c = h0 >> 26; h0 &= 0x03FFFFFF;
-    h1 += c;
+abortfree fn poly1305_finish(st: const Poly1305&) -> u8[16] {
+    let h0 = load_le64(st.state[..], 16);
+    let h1 = load_le64(st.state[..], 24);
+    let h2 = load_le64(st.state[..], 32);
 
-    var g0 = h0 + 5; c = g0 >> 26; g0 &= 0x03FFFFFF;
-    var g1 = h1 + c; c = g1 >> 26; g1 &= 0x03FFFFFF;
-    var g2 = h2 + c; c = g2 >> 26; g2 &= 0x03FFFFFF;
-    var g3 = h3 + c; c = g3 >> 26; g3 &= 0x03FFFFFF;
-    let g4 = h4 + c - (1 << 26);
+    // Fold h2 >= 4 into h0 so 0 <= r < 2^130
+    let c_fin = (h2 & 0xFFFFFFFFFFFFFFFC) + (h2 >> 2);
+    let r0, fc0 = add_carry(h0, c_fin, 0);
+    let r1, fc1 = add_carry(h1, 0, fc0);
+    let r2 = (h2 & 3) + fc1;
 
-    let mask = (g4 >> 31) - 1;
+    // Constant-time conditional subtraction of (2^130 - 5): compute g = r + 5; subtract iff g >= 2^130.
+    let g0, gc0 = add_carry(r0, 5, 0);
+    let g1, gc1 = add_carry(r1, 0, gc0);
+    let g2 = r2 + gc1;
+    let mask = ct_mask((g2 >> 2) != 0);
     let nmask = ~mask;
-    h0 = (h0 & nmask) | (g0 & mask);
-    h1 = (h1 & nmask) | (g1 & mask);
-    h2 = (h2 & nmask) | (g2 & mask);
-    h3 = (h3 & nmask) | (g3 & mask);
-    h4 = (h4 & nmask) | (g4 & mask);
+    let f0 = (r0 & nmask) | (g0 & mask);
+    let f1 = (r1 & nmask) | (g1 & mask);
 
-    let s0 = (load_le32(st.state[..], 40) as! u32) as u64;
-    let s1 = (load_le32(st.state[..], 44) as! u32) as u64;
-    let s2 = (load_le32(st.state[..], 48) as! u32) as u64;
-    let s3 = (load_le32(st.state[..], 52) as! u32) as u64;
-    let f0: u64 = (h0 | (h1 << 26)) + s0;
-    let f1: u64 = ((h1 >> 6) | (h2 << 20)) + s1 + (f0 >> 32);
-    let f2: u64 = ((h2 >> 12) | (h3 << 14)) + s2 + (f1 >> 32);
-    let f3: u64 = ((h3 >> 18) | (h4 << 8)) + s3 + (f2 >> 32);
+    // Add one-time pad mod 2^128
+    let pad0 = load_le64(st.state[..], 40);
+    let pad1 = load_le64(st.state[..], 48);
+    let t0, tc0 = add_carry(f0, pad0, 0);
+    let t1, _ = add_carry(f1, pad1, tc0);
 
-    let ws: u32[4] = [f0 as! u32, f1 as! u32, f2 as! u32, f3 as! u32];
     var tag: u8[16] = [0; 16];
-    for i in 0..4 {
-        tag[i * 4] = (ws[i] & 255) as! u8;
-        tag[i * 4 + 1] = ((ws[i] >> 8) & 255) as! u8;
-        tag[i * 4 + 2] = ((ws[i] >> 16) & 255) as! u8;
-        tag[i * 4 + 3] = ((ws[i] >> 24) & 255) as! u8;
+    store_le64(tag[..], 0, t0);
+    store_le64(tag[..], 8, t1);
+    return tag;
+}
+
+// Standalone RFC 8439 §2.5.2 Poly1305 one-time MAC over arbitrary-length `msg` (DSE-proof zeroize).
+@constant_time
+fn poly1305_mac(key32: const u8[:], msg: const u8[:]) -> u8[16] {
+    assert(key32.len == 32);
+    var poly = poly1305_init(key32);
+    var off: i64 = 0;
+    while off + 16 <= msg.len {
+        poly1305_block_raw(poly, msg[off..off + 16], 1);
+        off += 16;
     }
+    if off < msg.len {
+        var tail: u8[16] = [0; 16];
+        let rem = msg.len - off;
+        tail[0..rem].copy_from(msg[off..msg.len]);
+        tail[rem] = 1;
+        poly1305_block_raw(poly, tail[..], 0);
+        secure_zero(tail[..]);
+    }
+    let tag = poly1305_finish(poly);
+    secure_zero(poly.state[..]);
     return tag;
 }
 
