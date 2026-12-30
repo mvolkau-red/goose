@@ -82,4 +82,5 @@ Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PAT
   - `goose query effects <file>` · `goose query validity <file> <fn|*> <src> <inv>`
   - `goose check --unslop --fail-on-proven --format=json <file>`
   - `goose run tools/conformance_scan.goose -- <dir_or_file> --sim-mirage` (0-caller dead / test-only islands / stubs / `SimBlockDev` mirages)
+  - `goose run tools/tune.goose -- --oracle-cmd="<worker>" [--mode=thresholds] [--batch-k=K] [--fixtures=f1,f2]` (universal persistent NDJSON `gfork.oracle.v1` superopt/threshold engine with B-C-B cold judge & frozen `judge_manifest_blake3`; see `docs/recipes/verified_program_superopt.md`)
   - `goose tla review --format=agent` (see `tla-review` skill)

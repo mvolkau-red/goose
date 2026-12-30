@@ -144,3 +144,39 @@ Before committing *any* persistent Layer-1 meta-learned priors, execute this sin
 | **`Stage 48C` ✅** | **`CP-159/160/163/173`** | Landed `superopt_core`, `QdArchive<G>`, `RffSurrogate`, 7-lang `code_features.goose`, **`examples/dmax_superopt/`** (`--offline-check` + `diff_fuzz.mjs`), `egraph::saturate_par_with` ($O(N)$ `ir_egraph`), 4-tier `tools/tune.goose`, `.gfm` v2 (`f32x8`/`FP8`/`Q8_0`/`int4`), `visual_vopr.goose`, & Layer-1 Blind-OOD `SaviTest` (`52cdf5d3..f4727b6e`). |
 | **`Stage 49A–C` ✅** | **`CP-160/183/186a`** | `gfork_mem` `TrustTier.VerifierProved` `ast_hash`-anchored persistence, `claims.superopt` (`verify_claims` 10/10), & O(1) 32B `TabuSet` (`c83eaf9e..5a43da4f`). |
 | **`Stage 50C–51B` ✅** | **`CP-188..190,199..202`** | `tune --batch`/`--mode=build`/`HostMetalPolicy`/GEPA blame-merge, `RffSurrogate` `O(M²)` `cholupdate` + Huber clamp, Dual-Futility `SaviTest`, `MEM_FLAG_PERF_LESSON` 3-Bar Anti-Overfit Gate, 4-Law RSI (`MetalCaps` + `savi_audit_dispatch`), & non-forgetting CROWN continual `.gfm` v2 (`315102a1..d496c849`). |
+| **`Stage 53C` ✅** | **`53C-EXTERNAL-TUNE`** | Universal persistent NDJSON `gfork.oracle.v1` (`eval`/`eval_batch`/`pair`/`quit`) + `K<=16` K-variant batching, symmetric `B0->C->B1` (B-C-B) drift bracket + mandatory fresh-process `GFORK_FINAL_COLD=1` confirmation, Stage-A 0-GPU/0-lease preflight (`gpu_vopr::preflight_cfg`), frozen `judge_manifest_blake3`, `.git` worktree-CAS fix (`stdlib/cas.goose`), O(1) `TabuSet` additive multiset hash, 11-lang `code_features`, & 32-line windowed `Sketch256` clones. |
+
+---
+
+## 7. Cross-Stack 98/2 Library Playbook (`53C-EXTERNAL-TUNE`)
+
+Apply Gfork's full 98/2 verification & superopt funnel to **any** external repo (JS/TS, .NET/C#, Rust/C/C++, Go, Python) with zero custom orchestration:
+
+### 5-Stage Cross-Stack Workflow
+1. **Pin & Wake**: `gmem init` + `gmem wake` (worktrees auto-resolve main `.gfork/cas` via `.git` `gitdir:`/`commondir`). Pin immutable `--oracle-cmd` & `--fixtures=...` into `judge_manifest_blake3`.
+2. **98/2 Shield**: Freeze Layer-0 tests + randomized differential fuzzer + public-contract checks; verify `--fixtures` hash pre-search and pre-promotion (any mid-run tamper fails closed with `MANIFEST_DRIFT_ABORT`).
+3. **Semantic Compression**: Run 11-lang `code_features` (`Goose/JS/TS/C/Rust/Py/TLA+/C#/Go/Java/CSS`) + 32-line windowed `Sketch256` clone discovery (`index_find_window_clones`) before tuning knobs.
+4. **Noise-Free `gfork.oracle.v1` Search & Thresholds**: Drive `tools/tune.goose --oracle-cmd="<worker>"` (or `--mode=thresholds --oracle-cmd="<worker>"`) over persistent NDJSON with combined write+read deadline, stderr drain, `opt_eval1` host-fingerprinted CAS, `TabuSet` + `RffSurrogate` + `QdArchive` + NSGA-II + `AntiGolfPolicy.ExternalCompact`.
+5. **Cold B-C-B Certify & Remember**: Confirm Rank-0 finalists in a **fresh process** with `GFORK_FINAL_COLD=1` (`cas::format_cold_judge_env` forcing 100% cold miss across all 9 C++/Goose CAS layers) + symmetric `B0->C->B1` drift bracket (`|B1-B0|/min(B0,B1) <= max_drift`, retry `<=2x`, fail-closed `DRIFT_ABORT`), stamping `judge_manifest_blake3` into `gfork.superopt.v1` / `gfork.receipt.v1`.
+
+### Stack Adapter Table & `gfork.oracle.v1` NDJSON Protocol
+| Stack | Recommended Oracle Worker | Exactness Gate | Deterministic F1 Objectives |
+| :--- | :--- | :--- | :--- |
+| **JS / TS / CSS** | `node oracle.mjs` | Full unit + headless + diff-fuzz | Exact `br11` (never minified-byte proxy!), `gz9`, V8 heap allocs |
+| **.NET / C#** | `dotnet run -c Release -- oracle` | `dotnet test` + differential parity | Exact IL/AOT size, GC alloc bytes, paired `pair` ns |
+| **Rust / C / C++** | `./oracle_bin` | `cargo test` / `ctest` + sanitizer | `.text` bytes, llvm-mca IPC, paired `pair` ns |
+| **Go** | `go run ./cmd/oracle` | `go test -race` + fuzz parity | `allocs/op`, binary size, paired `pair` ns |
+| **Python** | `python3 oracle.py` | `pytest` + Hypothesis diff-check | Bytecode/peak-RSS/exact-output cost, paired `pair` ns |
+
+- **3-Verb + Batch NDJSON Framing (`gfork.oracle.v1`)**:
+  - `{"op":"eval","cfg":[u,t,l,b]}` → `{"ok":true,"exact":true,"objs":[o0,o1],"bd":[b0,b1],"cand_path":"..."}` (legacy `{"exact":true,"cost":c}` also accepted).
+  - `{"op":"eval_batch","variants":[[...],...]}` (`K<=16`) → `{"ok":true,"results":[{"exact":true,"objs":[o0,o1],"bd":[b0,b1]},...]}` (or `{"ok":true,"costs":[...]}`).
+  - `{"op":"pair","a":[...],"b":[...],"n":16,"size":N}` → `{"ok":true,"a":[...],"b":[...]}` (paired CRN samples feeding `SaviTest` & `--mode=thresholds`).
+  - `{"op":"quit"}` → graceful exit (`proc::kill_tree` failsafe on timeout/error).
+- **Brotli-11 Static Dictionary Trap**: Never replace exact `br11` with minified-byte or custom LZ77/zstd proxies during JS/CSS search ($\rho = 0.09\text{–}0.52$ rank inversion vs RFC 7932's 122 KiB static dictionary); evaluate exact `br11` directly and lean on `opt_eval1` CAS + `TabuSet` + `RffSurrogate` to eliminate redundant calls.
+
+### K-Variant Single-Build Comptime Batching Recipe (`jrysana #1`)
+To amortize native compilation `~6.5×` during F1 screening without contaminating final timing:
+1. Keep `K <= 16` variants in one pure-Goose driver using `#import_file` + `#insert #run` to emit `cand_0..cand_{K-1}` (each `#inline("never")` with an opaque sink preventing cross-variant DCE/icache collapse).
+2. Screen accuracy-only in `--fast` mode, or F1 screening in batched `--release` (`--batch-k=K` over `eval_batch`), **never** trusting batched numbers for promotion.
+3. Promote ONLY Top-2 Rank-0 finalists through **isolated single-variant fresh-process `GFORK_FINAL_COLD=1` B-C-B CRN `SaviTest`** + `goose check --verdict=full` + frozen `judge_manifest_blake3`.

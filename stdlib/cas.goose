@@ -14,8 +14,145 @@ fn normalize_base(out: u8[>..]&) {
         if out[i] == '\\' { out[i] = '/'; }
     }
     while out.len > 1 && out[out.len - 1] == '/' {
+        if out.len == 3 && out[1] == ':' { break; }
         let _ = out.pop();
     }
+    // Lexically collapse `/./` and `/seg/../` segments so `commondir: ../..` matches `std::filesystem::lexically_normal`!
+    if find_bytes(out[..], "/..") >= 0 || find_bytes(out[..], "/.") >= 0 || out[..] == "." || out[..] == ".." {
+        var prefix: u8[>..] = [];
+        var pos: i64 = 0;
+        if out.len >= 2 && out[1] == ':' {
+            prefix.append(out[..2]);
+            pos = 2;
+            if pos < out.len && out[pos] == '/' { prefix.push('/'); pos += 1; }
+        } else if out.len > 0 && out[0] == '/' {
+            prefix.push('/');
+            pos = 1;
+        }
+        var seg_s: i64[>..] = [];
+        var seg_e: i64[>..] = [];
+        while pos < out.len {
+            while pos < out.len && out[pos] == '/' { pos += 1; }
+            if pos >= out.len { break; }
+            let st = pos;
+            while pos < out.len && out[pos] != '/' { pos += 1; }
+            let seg = out[st..pos];
+            if seg == "." { continue; }
+            if seg == ".." {
+                if seg_s.len > 0 {
+                    let ps = seg_s[seg_s.len - 1];
+                    let pe = seg_e[seg_e.len - 1];
+                    if out[ps..pe] != ".." {
+                        let _ = seg_s.pop();
+                        let _ = seg_e.pop();
+                        continue;
+                    }
+                } else if prefix.len > 0 {
+                    continue; // Discard `..` above absolute root (`/` or `C:/`)
+                }
+            }
+            seg_s.push(st);
+            seg_e.push(pos);
+        }
+        var rebuilt: u8[>..] = [];
+        rebuilt.append(prefix[..]);
+        if prefix.len == 0 && seg_s.len == 0 {
+            rebuilt.push('.');
+        } else {
+            for k in 0..seg_s.len {
+                if k > 0 { rebuilt.push('/'); }
+                rebuilt.append(out[seg_s[k]..seg_e[k]]);
+            }
+        }
+        out.clear();
+        out.append(rebuilt[..]);
+        while out.len > 1 && out[out.len - 1] == '/' {
+            if out.len == 3 && out[1] == ':' { break; }
+            let _ = out.pop();
+        }
+    }
+}
+
+pure fn is_abs_path(p: const u8[:]) -> bool {
+    if p.len == 0 { return false; }
+    if p[0] == '/' || p[0] == '\\' { return true; }
+    return p.len >= 3 && p[1] == ':' && (p[2] == '/' || p[2] == '\\');
+}
+
+fn trim_path_line(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b: i64 = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t') { a += 1; }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' ||
+                    s[b - 1] == '\n' || s[b - 1] == '/' || s[b - 1] == '\\') {
+        b -= 1;
+    }
+    return s[a..b];
+}
+
+fn resolve_rel_dir(base_dir_p: const u8[:], rel_or_abs: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    if rel_or_abs.len == 0 { return false; }
+    var joined: u8[>..] = [];
+    if is_abs_path(rel_or_abs) {
+        joined.append(rel_or_abs);
+    } else {
+        fs::join(joined, base_dir_p, rel_or_abs);
+    }
+    if !fs::abs(out, joined[..]) {
+        out.clear();
+        out.append(joined[..]);
+    }
+    normalize_base(out);
+    return out.len > 0;
+}
+
+// Mirrors `src/cas.h:35-72`: if `<cur>/.git` is a git worktree pointer file (`gitdir: ...`),
+// resolve `commondir` (or `../worktrees/<name>` fallback) so worktrees share the main repo's `.gfork/cas`.
+fn resolve_worktree_main_repo(cur_dir: const u8[:], out_main: u8[>..]&) -> bool {
+    out_main.clear();
+    var dotgit: u8[>..] = [];
+    fs::join(dotgit, cur_dir, ".git");
+    if !file_exists(dotgit[..]) || is_dir(dotgit[..]) { return false; }
+    var gd_text: u8[>..] = [];
+    if !read_file(dotgit[..], gd_text) || gd_text.len == 0 { return false; }
+    let pos = find_bytes(gd_text[..], "gitdir:");
+    if pos < 0 { return false; }
+    let after = gd_text[pos + 7..];
+    let nl = find_byte(after, '\n');
+    let gd = trim_path_line(if nl >= 0 { after[..nl] } else { after });
+    if gd.len == 0 { return false; }
+    var gp: u8[>..] = [];
+    if !resolve_rel_dir(cur_dir, gd, gp) { return false; }
+    var cd_path: u8[>..] = [];
+    fs::join(cd_path, gp[..], "commondir");
+    var cdir_raw: u8[>..] = [];
+    if file_exists(cd_path[..]) && !is_dir(cd_path[..]) && read_file(cd_path[..], cdir_raw) {
+        let cnl = find_byte(cdir_raw[..], '\n');
+        let cdir = trim_path_line(if cnl >= 0 { cdir_raw[..cnl] } else { cdir_raw[..] });
+        if cdir.len > 0 {
+            var common_git: u8[>..] = [];
+            if resolve_rel_dir(gp[..], cdir, common_git) {
+                let mr = fs::dir(common_git[..]);
+                if mr.len > 0 {
+                    out_main.append(mr);
+                    normalize_base(out_main);
+                    return true;
+                }
+            }
+        }
+    }
+    let gp_parent = fs::dir(gp[..]);
+    if gp_parent.len > 0 && fs::base(gp_parent) == "worktrees" {
+        let git_dir = fs::dir(gp_parent);
+        let mr = fs::dir(git_dir);
+        if mr.len > 0 {
+            out_main.append(mr);
+            normalize_base(out_main);
+            return true;
+        }
+    }
+    return false;
 }
 
 fn walk_up_gfork_store(start_path: const u8[:], out: u8[>..]&) -> bool {
@@ -36,8 +173,19 @@ fn walk_up_gfork_store(start_path: const u8[:], out: u8[>..]&) -> bool {
         normalize_base(cur);
     }
     var probe: u8[>..] = [];
+    var wt_main: u8[>..] = [];
     for _ in 0..64 {
         if cur.len == 0 { break; }
+        if resolve_worktree_main_repo(cur[..], wt_main) {
+            probe.clear();
+            fs::join(probe, wt_main[..], ".gfork/store.v1");
+            if file_exists(probe[..]) {
+                out.clear();
+                fs::join(out, wt_main[..], ".gfork/cas");
+                normalize_base(out);
+                return true;
+            }
+        }
         probe.clear();
         fs::join(probe, cur[..], ".gfork/store.v1");
         if file_exists(probe[..]) {
@@ -56,6 +204,30 @@ fn walk_up_gfork_store(start_path: const u8[:], out: u8[>..]&) -> bool {
         cur.append(next[..]);
     }
     return false;
+}
+
+// `53C-EXTERNAL-TUNE`: Zero-C++ cold-judge detection & isolated cold-spawn env builder.
+// `is_cold_judge()` returns true when `GFORK_FINAL_COLD=1` or `GOOSE_NO_Z3_CACHE=1`.
+fn is_final_cold_env() -> bool {
+    var v: u8[>..] = [];
+    return env("GFORK_FINAL_COLD", v) && v[..] == "1";
+}
+
+fn is_cold_judge() -> bool {
+    if is_final_cold_env() { return true; }
+    var v: u8[>..] = [];
+    return env("GOOSE_NO_Z3_CACHE", v) && v[..] == "1";
+}
+
+// Builds NUL-delimited `KEY=VAL\0` env override block (for `proc::run_args` / `proc::spawn_ex`)
+// forcing 100% cold misses across all 9 C++ & Goose CAS layers with 0 C++ changes.
+fn format_cold_judge_env(empty_tmp_dir: const u8[:], out_env_nul: u8[>..]&) {
+    out_env_nul.clear();
+    out_env_nul.append("GFORK_STORE="); out_env_nul.push(0);
+    out_env_nul.append("GOOSE_CAS_DIR="); out_env_nul.append(empty_tmp_dir); out_env_nul.push(0);
+    out_env_nul.append("GOOSE_HOME="); out_env_nul.append(empty_tmp_dir); out_env_nul.push(0);
+    out_env_nul.append("GOOSE_NO_Z3_CACHE=1"); out_env_nul.push(0);
+    out_env_nul.append("GFORK_FINAL_COLD=1"); out_env_nul.push(0);
 }
 
 // CP-166 Universal BLAKE3 Gfork Store discovery (matches `src/cas.h::DiscoverStoreCasDir` identically).
@@ -259,11 +431,13 @@ fn object_path(hex: const u8[:], ext: const u8[:], out_path: u8[>..]&, base_over
 }
 
 // 1-syscall CAS read (`CP-166`: drops redundant `file_exists()` stat on NTFS/ext4).
+// Under `GFORK_FINAL_COLD=1`, always misses so cold-judge runs never read stale warm receipts.
 fn get(hex: const u8[:], ext: const u8[:], out_data: u8[>..]&, base_override: const u8[:] = "") -> bool {
+    out_data.clear();
+    if is_final_cold_env() { return false; }
     var p: u8[>..] = [];
     object_path(hex, ext, p, base_override);
     if p.len == 0 { return false; }
-    out_data.clear();
     return read_file(p[..], out_data);
 }
 

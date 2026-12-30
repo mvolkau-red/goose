@@ -692,6 +692,7 @@ fn opt_cas_put(h: const OptHandle&, tag: const u8[:], x: const f64[:], y: f64) -
 }
 
 fn opt_cas_get(h: const OptHandle&, tag: const u8[:], x: const f64[:]) -> f64, bool {
+    if cas::is_cold_judge() { return 0.0, false; }
     var hx: u8[>..] = [];
     opt_cas_key(tag, x, hx);
     var pay: u8[>..] = [];

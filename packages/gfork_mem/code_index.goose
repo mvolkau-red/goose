@@ -143,8 +143,8 @@ root struct WorkspaceIndex {
     last_scan_skip: i64  = 0, // noisy/minified/high-entropy files gated by `is_noisy_source_text`
 }
 
-// `53A-SPILL-GUARD`: O(N) Shannon byte entropy `H0` + minified-line (`>=300 B/line, <4% ws`) + hex-blob noise gate.
-// Single 64-hex BLAKE3/SHA-256 literals in normal source pass; genuine hex dumps (`>=256` run or `>=25%` hex runs) are gated!
+// `53A-SPILL-GUARD` + `53C-EXTERNAL-TUNE`: O(N) Shannon byte entropy `H0` + compact-line ratio gate
+// (`compact_bytes * 2 >= lim` so single inline CSS/template lines in readable JS pass while minified bundles fail) + hex-blob gate.
 pure fn is_noisy_source_text(src: const u8[:]) -> bool {
     if src.len < 256 { return false; }
     let lim = min(src.len, 16384);
@@ -155,12 +155,12 @@ pure fn is_noisy_source_text(src: const u8[:]) -> bool {
     var max_hex_run: i64 = 0;
     var long_hex_bytes: i64 = 0;
     var long_hex_runs: i64 = 0;
-    var has_minified_line = false;
+    var compact_bytes: i64 = 0;
     for i in 0..lim {
         let b = src[i];
         freq[b as i64] += 1;
         if b == '\n' {
-            if cur_line >= 300 && cur_ws * 25 < cur_line { has_minified_line = true; }
+            if cur_line >= 300 && cur_ws * 25 < cur_line { compact_bytes += cur_line; }
             cur_line = 0; cur_ws = 0;
         } else {
             cur_line += 1;
@@ -176,8 +176,8 @@ pure fn is_noisy_source_text(src: const u8[:]) -> bool {
         }
     }
     if hex_run >= 64 { long_hex_bytes += hex_run; long_hex_runs += 1; }
-    if cur_line >= 300 && cur_ws * 25 < cur_line { has_minified_line = true; }
-    if has_minified_line || max_hex_run >= 256 || (long_hex_runs >= 2 && long_hex_bytes * 4 >= lim) {
+    if cur_line >= 300 && cur_ws * 25 < cur_line { compact_bytes += cur_line; }
+    if compact_bytes * 2 >= lim || max_hex_run >= 256 || (long_hex_runs >= 2 && long_hex_bytes * 4 >= lim) {
         return true;
     }
     // Shannon byte entropy `H0 = -sum p * log2(p)` (reject high-entropy base64/binary-like blobs > 5.8 bits/B).
@@ -472,10 +472,10 @@ fn index_add_or_update_file(idx: WorkspaceIndex&, full: const u8[:], rel: const 
         idx.src_len[fid] = src.len as! i32;
     }
 
-    // Extract polyglot symbols for this file (`outline_symbols`).
+    // Extract polyglot symbols for this file (`outline_symbols`, raised to 2048 for large single-file libs).
     var nbuf: u8[>..] = [];
     var syms: code_features::OutlineSym[>..] = [];
-    code_features::outline_symbols(src, lang, nbuf, syms, 192);
+    code_features::outline_symbols(src, lang, nbuf, syms, 2048);
     // Walk line offsets once to attach static qualifiers (`pure`/`checkfree`/`simd`) on symbol lines.
     var lstarts: i64[>..] = [];
     lstarts.push(0);
@@ -1170,6 +1170,81 @@ fn index_find_def_and_callers(idx: const WorkspaceIndex&, sym_name: const u8[:],
     return out.len;
 }
 
+// `53C-EXTERNAL-TUNE` (dmax_superopt #3): Windowed 32-line `Sketch256` clone cluster detector
+// catching both intra-file non-overlapping and cross-file structural clones (alpha-renaming invariant!).
+struct WindowClone {
+    file_a:  i32 = 0,
+    line_a:  i32 = 0,
+    file_b:  i32 = 0,
+    line_b:  i32 = 0,
+    hamming: i32 = 0,
+}
+
+fn index_find_window_clones(idx: const WorkspaceIndex&, out: WindowClone[>..]&,
+                            win_lines: i64 = 32, stride_lines: i64 = 16,
+                            max_hamming: i64 = 16, max_clones: i64 = 16) -> i64 {
+    out.clear();
+    if max_clones <= 0 { return 0; }
+    let wl = clamp(win_lines, 8, 128);
+    let st = clamp(stride_lines, 4, wl);
+    var w_fid: i32[>..] = [];
+    var w_line: i32[>..] = [];
+    var w_sk: Sketch256[>..] = [];
+    var lstarts: i64[>..] = [];
+    var vec: f32[256] = [0.0; 256];
+    let nfiles = idx.alive.len;
+    for fid in 0..nfiles {
+        if idx.alive[fid] == 0 { continue; }
+        let soff = idx.src_off[fid];
+        let slen = idx.src_len[fid] as i64;
+        if slen < 128 { continue; }
+        let src = idx.src_blob[soff..soff + slen];
+        let lang = idx.langs[fid] as i64;
+        lstarts.clear();
+        lstarts.push(0);
+        for bi in 0..src.len {
+            if src[bi] == '\n' { lstarts.push(bi + 1); }
+        }
+        let nlines = lstarts.len;
+        if nlines < wl { continue; }
+        var l0: i64 = 0;
+        while l0 + wl <= nlines && w_sk.len < 2048 {
+            let b0 = lstarts[l0];
+            let b1 = if l0 + wl < nlines { lstarts[l0 + wl] } else { src.len };
+            if b1 - b0 >= 128 {
+                code_features::encode_code_vec(src[b0..b1], lang, vec);
+                var nz: i64 = 0;
+                for k in 0..256 { if vec[k] != 0.0 { nz += 1; } }
+                if nz >= 6 {
+                    w_fid.push(fid as! i32);
+                    w_line.push((l0 + 1) as! i32);
+                    w_sk.push(sketch256_from_code_vec(vec));
+                }
+            }
+            l0 += st;
+        }
+    }
+    let nw = w_sk.len;
+    for i in 0..nw {
+        for j in i + 1..nw {
+            if w_fid[i] == w_fid[j] && (w_line[j] - w_line[i]) < wl { continue; }
+            let h = sketch256_hamming(w_sk[i], w_sk[j]);
+            if h <= max_hamming {
+                out.push(WindowClone {
+                    file_a: w_fid[i], line_a: w_line[i],
+                    file_b: w_fid[j], line_b: w_line[j],
+                    hamming: h as! i32,
+                });
+            }
+        }
+    }
+    if out.len > 1 {
+        sort(out[..]) { a, b => a.hamming < b.hamming };
+    }
+    if out.len > max_clones { out.resize(max_clones, WindowClone {}); }
+    return out.len;
+}
+
 // ---- `CP-218` Planted-Fault Self-Test (`mem_49a_self_test`) ----
 fn mem_49a_self_test() -> bool {
     // 1. Comment-immune `ast_hash` vs semantic mutation.
@@ -1208,5 +1283,43 @@ fn mem_49a_self_test() -> bool {
     if ndc != 2 { return false; }
     if !dc[0].is_def || (dc[0].effects & EFF_PURE) == 0 { return false; }
     if dc[1].is_def || dc[1].line != 4 { return false; }
+
+    // 5. `53C-EXTERNAL-TUNE`: Noise ratio gate (single inline CSS line in readable JS passes; minified bundle fails),
+    //    11-lang detection/outliner (Go receiver + JS arrow fn + C#/Java/CSS), & 32-line windowed clone clusters!
+    var readable_js: u8[>..] = [];
+    for _ in 0..20 { readable_js.append("const renderCard = (x) => { return x * 2 + 1; };\n"); }
+    readable_js.append("const CSS = \"");
+    for _ in 0..16 { readable_js.append(".dm-card{padding:8px;margin:4px;color:red}"); }
+    readable_js.append("\";\n");
+    if is_noisy_source_text(readable_js[..]) { return false; }
+    var minified_js: u8[>..] = [];
+    for _ in 0..20 { minified_js.append("a(b,c){r=b+c+1;d=a(1,2);e=f(3,4);g=h(5,6);}"); }
+    if !is_noisy_source_text(minified_js[..]) { return false; }
+
+    if code_features::detect_lang_from_ext("a.cs") != code_features::LANG_CS { return false; }
+    if code_features::detect_lang_from_ext("a.go") != code_features::LANG_GO { return false; }
+    if code_features::detect_lang_from_ext("a.java") != code_features::LANG_JAVA { return false; }
+    if code_features::detect_lang_from_ext("a.css") != code_features::LANG_CSS { return false; }
+    var obuf: u8[>..] = [];
+    var osyms: code_features::OutlineSym[>..] = [];
+    code_features::outline_symbols("package srv\nfunc (s *Server) HandleReq(x int) int {\n  return x\n}\n",
+                                   code_features::LANG_GO, obuf, osyms, 16);
+    var saw_go_fn = false;
+    for s in osyms {
+        let nm = obuf[s.name_off..s.name_off + s.name_len];
+        if s.kind == code_features::SYM_FN && nm == "HandleReq" { saw_go_fn = true; }
+    }
+    if !saw_go_fn { return false; }
+    obuf.clear(); osyms.clear();
+    code_features::outline_symbols("export const renderPresets = (items) => items.map(x => x + 1);\n",
+                                   code_features::LANG_JS, obuf, osyms, 16);
+    if osyms.len != 1 || osyms[0].kind != code_features::SYM_FN { return false; }
+
+    var dup_js: u8[>..] = [];
+    for k in 0..32 { format(dup_js, "  if (alpha_", k, " > 0) { sum_a += alpha_", k, " * 2; }\n"); }
+    for k in 0..32 { format(dup_js, "  if (beta_", k, " > 0) { sum_b += beta_", k, " * 2; }\n"); }
+    let _f2 = index_put_memory_file(idx, "src/presets.js", dup_js[..]);
+    var wcl: WindowClone[>..] = [];
+    if index_find_window_clones(idx, wcl, 32, 16, 16, 8) < 1 { return false; }
     return true;
 }

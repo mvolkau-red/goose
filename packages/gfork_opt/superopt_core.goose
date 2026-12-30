@@ -362,6 +362,30 @@ fn tabu_put(t: TabuSet&, key: const u8[:]) {
     tabu_put_hash(t, tabu_hash_bytes(key));
 }
 
+// `53C-EXTERNAL-TUNE` (MatrixSearch #3b): O(1) order-invariant incremental additive multiset hash
+// using `gpu_vopr::mix64` (27.7x-206.3x faster than rehashing entire candidate states with BLAKE3).
+pure fn tabu_multiset_init(elems: const u64[:]) -> u64 {
+    var h: u64 = 0;
+    for e in elems { h += gpu_vopr::mix64(e); }
+    return h;
+}
+
+pure inline fn tabu_multiset_add(h: u64, elem: u64) -> u64 {
+    return h + gpu_vopr::mix64(elem);
+}
+
+pure inline fn tabu_multiset_remove(h: u64, elem: u64) -> u64 {
+    return h - gpu_vopr::mix64(elem);
+}
+
+pure inline fn tabu_multiset_step(h: u64, old_elem: u64, new_elem: u64) -> u64 {
+    return h - gpu_vopr::mix64(old_elem) + gpu_vopr::mix64(new_elem);
+}
+
+pure inline fn tabu_multiset_key(h: u64) -> u64 {
+    return if h == 0 { 1 } else { h };
+}
+
 // ============================================================================
 // 4. Standalone Online `RffSurrogate` (Random Fourier Features Bayesian Ridge)
 //    Scales to N >= 100,000, D >= 256 in O(M^2) (<20 us) with calibrated variance!
@@ -558,25 +582,54 @@ fn load_local_metal_l1_bytes(default_bytes: i64 = 32768,
     return default_bytes;
 }
 
-// Cross-run deterministic candidate evaluation memoization over `CP-166` universal `.gfork/cas` (`opt_eval1`).
-fn opt_eval_cas_key(target_tag: const u8[:], oracle_tag: const u8[:], cand_key: const u8[:], out_hex: u8[>..]&) {
+// `53C-EXTERNAL-TUNE` (rba #2b): Host-fingerprinted `opt_eval1` CAS keys so hardware-dependent
+// eval receipts never collide across machines, plus cold-judge bypass (`cas::is_cold_judge()`).
+fn opt_eval_host_fp(out: u8[>..]&, profile_path: const u8[:] = ".gfork/local/metal_profile.json") {
+    out.clear();
+    let mc = prof::metal_caps(profile_path);
+    format(out, TARGET_OS, "/", TARGET_ARCH, "/c", mc.vcpus, "/l1_", mc.l1d_kb,
+           "/i", mc.is_intel, "/avx2_", mc.has_avx2);
+}
+
+fn opt_eval_cas_key(target_tag: const u8[:], oracle_tag: const u8[:], cand_key: const u8[:],
+                    out_hex: u8[>..]&, host_fp: const u8[:] = "") {
+    var auto_fp: u8[>..] = [];
+    if host_fp.len == 0 { opt_eval_host_fp(auto_fp); }
+    let fp: const u8[:] = if host_fp.len > 0 { host_fp } else { auto_fp[..] };
     var payload: u8[>..] = [];
-    format(payload, target_tag, "\x00", oracle_tag, "\x00", cand_key);
+    format(payload, target_tag, "\x00", oracle_tag, "\x00", cand_key, "\x00", fp);
     cas::key_hex("opt_eval1", payload[..], out_hex);
 }
 
 fn opt_eval_cas_get(target_tag: const u8[:], oracle_tag: const u8[:], cand_key: const u8[:],
-                    out_receipt: u8[>..]&, cas_base: const u8[:] = "") -> bool {
+                    out_receipt: u8[>..]&, cas_base: const u8[:] = "", host_fp: const u8[:] = "") -> bool {
+    out_receipt.clear();
+    if cas::is_cold_judge() { return false; }
     var hx: u8[>..] = [];
-    opt_eval_cas_key(target_tag, oracle_tag, cand_key, hx);
+    opt_eval_cas_key(target_tag, oracle_tag, cand_key, hx, host_fp);
     return cas::get_receipt(hx[..], out_receipt, cas_base);
 }
 
 fn opt_eval_cas_put(target_tag: const u8[:], oracle_tag: const u8[:], cand_key: const u8[:],
-                    ok: bool, payload_json: const u8[:], cas_base: const u8[:] = "") -> bool {
+                    ok: bool, payload_json: const u8[:], cas_base: const u8[:] = "",
+                    host_fp: const u8[:] = "", source_manifest_blake3: const u8[:] = "") -> bool {
     var hx: u8[>..] = [];
-    opt_eval_cas_key(target_tag, oracle_tag, cand_key, hx);
-    return cas::put_receipt(hx[..], "opt_eval1", ok, payload_json, cas_base);
+    opt_eval_cas_key(target_tag, oracle_tag, cand_key, hx, host_fp);
+    return cas::put_receipt(hx[..], "opt_eval1", ok, payload_json, cas_base, source_manifest_blake3);
+}
+
+// `53C-EXTERNAL-TUNE` (rba #2b): Symmetric B0->C->B1 drift-bracket check (`|B1-B0|/min(B0,B1) <= max_drift`).
+pure fn bcb_drift_ratio(b0: f64, b1: f64) -> f64 {
+    if !is_finite(b0) || !is_finite(b1) || b0 <= 0.0 || b1 <= 0.0 { return 1.0e12; }
+    let lo = if b0 < b1 { b0 } else { b1 };
+    return abs(b1 - b0) / lo;
+}
+
+pure fn bcb_within_drift(b0: f64, b1: f64, max_drift: f64) -> bool {
+    if !is_finite(b0) || !is_finite(b1) || b0 <= 0.0 || b1 <= 0.0 || !is_finite(max_drift) || max_drift < 0.0 {
+        return false;
+    }
+    return bcb_drift_ratio(b0, b1) <= max_drift;
 }
 
 // ============================================================================
@@ -709,5 +762,26 @@ fn superopt_self_test() -> bool {
     if !mr.ok || !mr.cand_wins_hi || mr.threshold < 120 || mr.threshold > 160 { return false; }
     let mr_bad = monotonic_threshold_search(100, 10, 8, 8, 0.05, st_mono_base, st_mono_cand);
     if mr_bad.ok { return false; }
+
+    // Fault 7 (`53C-EXTERNAL-TUNE`): O(1) TabuSet additive multiset hash order-invariance & step roundtrip + host-fp CAS isolation + B-C-B drift!
+    let ms_a: u64[3] = [11, 22, 33];
+    let ms_b: u64[3] = [33, 11, 22];
+    let ha = tabu_multiset_init(ms_a[..]);
+    let hb = tabu_multiset_init(ms_b[..]);
+    if ha != hb { return false; }
+    let hc = tabu_multiset_step(ha, 22, 99);
+    let ms_c: u64[3] = [11, 99, 33];
+    if hc != tabu_multiset_init(ms_c[..]) || tabu_multiset_step(hc, 99, 22) != ha { return false; }
+    if tabu_multiset_remove(tabu_multiset_add(ha, 777), 777) != ha || tabu_multiset_key(0) != 1 { return false; }
+    tabu_put_hash(tb, tabu_multiset_key(ha));
+    if !tabu_has_hash(tb, tabu_multiset_key(hb)) { return false; }
+    var kf1: u8[>..] = []; var kf2: u8[>..] = [];
+    opt_eval_cas_key("t", "o", "c", kf1, "host_a");
+    opt_eval_cas_key("t", "o", "c", kf2, "host_b");
+    if kf1[..] == kf2[..] { return false; }
+    if !bcb_within_drift(100.0, 104.0, 0.05) || bcb_within_drift(100.0, 110.0, 0.05) ||
+       bcb_within_drift(nan_v, 100.0, 0.05) || bcb_within_drift(nan_v, 100.0, 1.0e15) {
+        return false;
+    }
     return true;
 }
