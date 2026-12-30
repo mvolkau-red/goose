@@ -1250,6 +1250,54 @@ fn bio_read<D>(dev: D&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> stor
     else { return ::bio_read(dev, s, off, len, out); }
 }
 
+// `53C-IO-READ-PIPELINE`: Monomorphized multi-page batch read (`DirectIoRing` 1-copy `IORING_OP_READ_FIXED` / IOCP;
+// exact deterministic serial `bio_read` loop on `SimBlockDev`, `OpfsBlockDev`, & external ADL `<D>`).
+fn bio_read_batch<D>(dev: D&, s: sim::Sim&, offsets: const i64[:], lens: const i64[:],
+                     out: u8[>..]&) -> storage_sim::IoResult {
+    const if same<D, storage_sim::DirectIoRing> {
+        let _ = s.now_ms;
+        return storage_sim::direct_read_batch(dev, offsets, lens, out);
+    } else {
+        out.clear();
+        if offsets.len != lens.len { return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: -1 }; }
+        var total: i64 = 0;
+        var tmp: u8[>..] = [];
+        for i in 0..offsets.len {
+            let rr = bio_read(dev, s, offsets[i], lens[i], tmp);
+            if !storage_sim::io_ok(rr) || rr.bytes != lens[i] || tmp.len != lens[i] {
+                out.clear();
+                return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: -1 };
+            }
+            out.append(tmp[..]);
+            total += rr.bytes;
+        }
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Ok, bytes: total };
+    }
+}
+
+// `53C-IO-READ-PIPELINE`: Monomorphized QD=4 async read pipeline (`DirectIoRing` NVMe-DMA/CPU overlap;
+// exact deterministic serial `bio_read` loop on `SimBlockDev`, `OpfsBlockDev`, & external ADL `<D>`).
+fn bio_read_pipeline<D, F>(dev: D&, s: sim::Sim&, offsets: const i64[:], lens: const i64[:],
+                           qd: i64 = 4) -> storage_sim::IoResult {
+    const if same<D, storage_sim::DirectIoRing> {
+        let _ = s.now_ms;
+        return storage_sim::direct_read_pipeline(dev, offsets, lens, qd) { i, buf => F(i, buf) };
+    } else {
+        if offsets.len != lens.len { return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: -1 }; }
+        var total: i64 = 0;
+        var buf: u8[>..] = [];
+        for i in 0..offsets.len {
+            let rr = bio_read(dev, s, offsets[i], lens[i], buf);
+            if !storage_sim::io_ok(rr) || rr.bytes != lens[i] || buf.len != lens[i] {
+                return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: -1 };
+            }
+            total += rr.bytes;
+            if !F(i, buf[..]) { break; }
+        }
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Ok, bytes: total };
+    }
+}
+
 fn bio_fsync<D>(dev: D&, s: sim::Sim&) -> storage_sim::IoResult {
     const if same<D, storage_sim::SimBlockDev> { return storage_sim::sim_dev_fsync(dev, s); }
     else const if same<D, storage_sim::DirectIoRing> { return storage_sim::direct_fsync(dev, true); }
@@ -2450,24 +2498,55 @@ fn cold_read_page<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: const ColdSegDe
     return true;
 }
 
+// Serves 4 KiB Cold page `page_idx` from a pre-verified batched slab (`batch_pgs` sorted ascending) with 0 extra I/O,
+// falling back to `cold_read_page` for pre-cached pages or multi-page continuation pages.
+fn cold_read_page_or_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: const ColdSegDesc&,
+                              idx: const ColdSegIndex&, page_idx: i64,
+                              batch_pgs: const i64[:], batch_slab: const u8[:],
+                              pg_out: u8[>..]&) -> bool {
+    if batch_pgs.len > 0 {
+        var lo: i64 = 0;
+        var hi: i64 = batch_pgs.len;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if batch_pgs[mid] < page_idx { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo < batch_pgs.len && batch_pgs[lo] == page_idx {
+            let base = lo * PAGE_SIZE;
+            if base + PAGE_SIZE <= batch_slab.len {
+                pg_out.clear();
+                pg_out.append(batch_slab[base..base + PAGE_SIZE]);
+                return true;
+            }
+        }
+    }
+    return cold_read_page(c, dev, s, desc, idx, page_idx, pg_out);
+}
+
 // Per-4 KiB CRC32C partial point probe at byte offset `off` inside Cold segment `desc` (handles page-straddling records!).
+// Optional pre-verified `batch_pgs`/`batch_slab` eliminates redundant reads on uncached `mget` pages even under scan-blind cache eviction.
 // Returns `(matched, deleted, is_delta, lsn, io_ok)`.
-fn cold_probe_record_partial<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: const ColdSegDesc&,
-                                idx: const ColdSegIndex&, off: i64, table_id: u8, key: const u8[:],
-                                out_val: u8[>..]&) -> bool, bool, bool, u64, bool {
+fn cold_probe_record_partial_batched<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: const ColdSegDesc&,
+                                        idx: const ColdSegIndex&, off: i64, table_id: u8, key: const u8[:],
+                                        batch_pgs: const i64[:], batch_slab: const u8[:],
+                                        out_val: u8[>..]&) -> bool, bool, bool, u64, bool {
     let seg_len = desc.disk_len as i64;
     if off < COLD_SEG_HDR || off + 24 > seg_len { return false, false, false, 0, false; }
     let first_pg = off / PAGE_SIZE;
     let pg_rel = off - first_pg * PAGE_SIZE;
     var pg0: u8[>..] = [];
-    if !cold_read_page(c, dev, s, desc, idx, first_pg, pg0) { return false, false, false, 0, false; }
+    if !cold_read_page_or_batch(c, dev, s, desc, idx, first_pg, batch_pgs, batch_slab, pg0) {
+        return false, false, false, 0, false;
+    }
     var pg1: u8[>..] = [];
     var have_pg1 = false;
     var hdr24: u8[24] = [0; 24];
     if pg_rel + 24 <= PAGE_SIZE {
         for b in 0..24 { hdr24[b] = pg0[pg_rel + b]; }
     } else {
-        if !cold_read_page(c, dev, s, desc, idx, first_pg + 1, pg1) { return false, false, false, 0, false; }
+        if !cold_read_page_or_batch(c, dev, s, desc, idx, first_pg + 1, batch_pgs, batch_slab, pg1) {
+            return false, false, false, 0, false;
+        }
         have_pg1 = true;
         let p0_take = PAGE_SIZE - pg_rel;
         for b in 0..p0_take { hdr24[b] = pg0[pg_rel + b]; }
@@ -2505,7 +2584,9 @@ fn cold_probe_record_partial<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: cons
         if pgn == first_pg + 1 && have_pg1 {
             span.append(pg1[..]);
         } else {
-            if !cold_read_page(c, dev, s, desc, idx, pgn, ptmp) { return false, false, false, 0, false; }
+            if !cold_read_page_or_batch(c, dev, s, desc, idx, pgn, batch_pgs, batch_slab, ptmp) {
+                return false, false, false, 0, false;
+            }
             span.append(ptmp[..]);
         }
         pgn += 1;
@@ -2514,6 +2595,15 @@ fn cold_probe_record_partial<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: cons
     if (del_b & 1) != 0 { return true, true, false, lsn, true; }
     if vl > 0 { out_val.append(span[24 + kl..24 + kl + vl]); }
     return true, false, (del_b & 2) != 0, lsn, true;
+}
+
+fn cold_probe_record_partial<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: const ColdSegDesc&,
+                                idx: const ColdSegIndex&, off: i64, table_id: u8, key: const u8[:],
+                                out_val: u8[>..]&) -> bool, bool, bool, u64, bool {
+    let empty_pgs: i64[0] = [];
+    let empty_slab: u8[0] = [];
+    return cold_probe_record_partial_batched(c, dev, s, desc, idx, off, table_id, key,
+                                             empty_pgs[..], empty_slab[..], out_val);
 }
 
 // Compacts surviving `ColdSegIndex`, `ColdSegMeta`, Eytzinger, `BinaryFuse8`, and page-CRC tables in place
@@ -3457,8 +3547,16 @@ fn mget<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8,
     var cand_kh: u64[>..] = [];
     var eyt_ks:  i64[>..] = [];
     var seg_buf: u8[>..] = [];
-    var recs:    KvRec[>..] = [];
-    var s_arena: u8[>..] = [];
+    var recs:       KvRec[>..] = [];
+    var s_arena:    u8[>..]    = [];
+    var cand_lo:    i64[>..]   = [];
+    var cand_hi:    i64[>..]   = [];
+    var need_pgs:   i64[>..]   = [];
+    var batch_pgs:  i64[>..]   = [];
+    var batch_slab: u8[>..]    = [];
+    var b_offs:     i64[>..]   = [];
+    var b_lens:     i64[>..]   = [];
+    var wave_buf:   u8[>..]    = [];
     var si = c.cold_segs.len - 1;
     while si >= 0 && unresolved_n > 0 {
         let desc = c.cold_segs[si];
@@ -3497,8 +3595,20 @@ fn mget<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8,
             let eo = idx.eyt_off;
             ilp::eytzinger_batch_search(c.cold_dir_eyt_h[eo..eo + idx.dir_len + 1], cand_kh[..], eyt_ks, eyt_width);
         }
+        // `53C-IO-READ-PIPELINE`: Resolve all candidate directory ranges first, then batch-read all unique
+        // uncached 4 KiB Cold pages via 1-copy `bio_read_batch` (QD=16..32), verifying CRC32C per page!
+        cand_lo.clear(); cand_lo.resize(cand_qi.len, 0);
+        cand_hi.clear(); cand_hi.resize(cand_qi.len, 0);
+        need_pgs.clear();
+        let seg_len_i = desc.disk_len as i64;
+        let use_partial = !loaded_full && idx.page_crc_off >= 0;
+        let cacheable_seg = desc.seg_id < ((1 as u64) << 40);
+        if use_partial && cacheable_seg {
+            if c.cold_page_cache.capacity == 0 { ilp::cache4_init(c.cold_page_cache, 64); }
+            let need_slab = c.cold_page_cache.capacity * PAGE_SIZE;
+            if c.cold_page_slab.len < need_slab { c.cold_page_slab.resize(need_slab, 0); }
+        }
         for ci in 0..cand_qi.len {
-            let qi = cand_qi[ci];
             let kh = cand_kh[ci];
             var lo: i64 = 0;
             var hi: i64 = 0;
@@ -3515,14 +3625,88 @@ fn mget<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8,
                 lo = l0; hi = h0;
             }
             if lo >= hi { c.cold_bloom_skips += 1; continue; }
+            cand_lo[ci] = lo;
+            cand_hi[ci] = hi;
+            if use_partial {
+                var p = hi - 1;
+                while p >= lo {
+                    let off = c.cold_dir_off[p] as i64;
+                    if off >= COLD_SEG_HDR && off + 24 <= seg_len_i {
+                        let pg0 = off / PAGE_SIZE;
+                        if pg0 >= 0 && pg0 < idx.page_cnt && idx.page_crc_off + pg0 < c.cold_page_crcs.len {
+                            let hit0 = cacheable_seg && pg0 < 16777216 &&
+                                       ilp::cache4_lookup(c.cold_page_cache, cold_page_key(desc.seg_id, pg0)) >= 0;
+                            if !hit0 { need_pgs.push(pg0); }
+                            let pg_rel = off - pg0 * PAGE_SIZE;
+                            if pg_rel + 24 > PAGE_SIZE && pg0 + 1 < idx.page_cnt &&
+                               idx.page_crc_off + pg0 + 1 < c.cold_page_crcs.len {
+                                let pg1 = pg0 + 1;
+                                let hit1 = cacheable_seg && pg1 < 16777216 &&
+                                           ilp::cache4_lookup(c.cold_page_cache, cold_page_key(desc.seg_id, pg1)) >= 0;
+                                if !hit1 { need_pgs.push(pg1); }
+                            }
+                        }
+                    }
+                    p -= 1;
+                }
+            }
+        }
+        batch_pgs.clear();
+        batch_slab.clear();
+        if use_partial && need_pgs.len > 0 {
+            if need_pgs.len > 1 {
+                sort(need_pgs[..]) { a, b => a < b };
+            }
+            for k in 0..need_pgs.len {
+                if batch_pgs.len == 0 || need_pgs[k] != batch_pgs[batch_pgs.len - 1] {
+                    batch_pgs.push(need_pgs[k]);
+                }
+            }
+            var wi: i64 = 0;
+            while wi < batch_pgs.len {
+                let take = min(32, batch_pgs.len - wi);
+                b_offs.clear(); b_lens.clear();
+                for j in 0..take {
+                    b_offs.push((desc.disk_off as i64) + batch_pgs[wi + j] * PAGE_SIZE);
+                    b_lens.push(PAGE_SIZE);
+                }
+                c.cold_page_reads += take;
+                let br = bio_read_batch(dev, s, b_offs[..], b_lens[..], wave_buf);
+                if !storage_sim::io_ok(br) || br.bytes != take * PAGE_SIZE || wave_buf.len != take * PAGE_SIZE {
+                    return false;
+                }
+                for j in 0..take {
+                    let pg_i = batch_pgs[wi + j];
+                    let pg_s = wave_buf[j * PAGE_SIZE..(j + 1) * PAGE_SIZE];
+                    if crc32c(pg_s, 0) != c.cold_page_crcs[idx.page_crc_off + pg_i] {
+                        return false;
+                    }
+                    if cacheable_seg && pg_i < 16777216 {
+                        let aslot = ilp::cache4_admit(c.cold_page_cache, cold_page_key(desc.seg_id, pg_i));
+                        if aslot >= 0 {
+                            let cbase = aslot * PAGE_SIZE;
+                            c.cold_page_slab[cbase..cbase + PAGE_SIZE].copy_from(pg_s);
+                        }
+                    }
+                }
+                batch_slab.append(wave_buf[..]);
+                wi += take;
+            }
+        }
+        for ci in 0..cand_qi.len {
+            let lo = cand_lo[ci];
+            let hi = cand_hi[ci];
+            if lo >= hi { continue; }
+            let qi = cand_qi[ci];
             let key = keys_flat[k_offs[qi]..k_offs[qi] + k_lens[qi]];
             var p = hi - 1;
             while p >= lo {
                 let off = c.cold_dir_off[p] as i64;
                 tmp_v.clear();
                 var matched = false; var deleted = false; var is_d = false; var r_lsn: u64 = 0;
-                if !loaded_full && idx.page_crc_off >= 0 {
-                    let m, d, idl, lsn, iok = cold_probe_record_partial(c, dev, s, desc, idx, off, table_id, key, tmp_v);
+                if use_partial {
+                    let m, d, idl, lsn, iok = cold_probe_record_partial_batched(
+                        c, dev, s, desc, idx, off, table_id, key, batch_pgs[..], batch_slab[..], tmp_v);
                     if !iok { return false; }
                     matched = m; deleted = d; is_d = idl; r_lsn = lsn;
                 } else {
@@ -3572,40 +3756,68 @@ fn mget<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8,
 }
 
 // Canonical single-pass Cold segment iterator (prunes by `table_mask`, `min_lsn`, `max_lsn`, verifies BLAKE3,
-// and lazily warms `ColdSegIndex`/`ColdSegMeta`/4KiB page CRCs). Callback returns `false` to stop early.
+// lazily warms `ColdSegIndex`/`ColdSegMeta`/4KiB page CRCs, & uses `QD=4` `bio_read_pipeline` on `DirectIoRing`!).
+// Callback returns `false` to stop early.
 fn cold_for_each_seg<D, F>(c: GforkCore&, dev: D&, s: sim::Sim&,
                            table_mask: u64, min_lsn: u64, max_lsn: u64, reverse: bool) -> bool {
     let n = c.cold_segs.len;
     if n == 0 { return true; }
-    var seg_buf: u8[>..] = [];
-    var recs: KvRec[>..] = [];
-    var s_arena: u8[>..] = [];
-    var step: i64 = 0;
-    while step < n {
+    var want_si:    i64[>..] = [];
+    var skip_bef:   i64[>..] = [];
+    var offs:       i64[>..] = [];
+    var lens:       i64[>..] = [];
+    var pend_skips: i64 = 0;
+    for step in 0..n {
         let si = if reverse { n - 1 - step } else { step };
         let desc = c.cold_segs[si];
-        step += 1;
         if min_lsn > 0 && desc.max_lsn > 0 && desc.max_lsn < min_lsn { continue; }
         if max_lsn > 0 && desc.min_lsn > max_lsn { continue; }
         if table_mask != 0xFFFFFFFFFFFFFFFF && si < c.cold_meta.len && c.cold_meta[si].seg_id == desc.seg_id {
             if (c.cold_meta[si].table_mask & table_mask) == 0 {
-                c.cold_bloom_skips += 1;
+                pend_skips += 1;
                 continue;
             }
         }
-        c.cold_disk_reads += 1;
-        let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
-        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
-        if !decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return false; }
-        if si >= c.cold_idx.len || c.cold_idx[si].seg_id != desc.seg_id || c.cold_idx[si].page_crc_off < 0 {
-            cold_index_record(c, si, desc.seg_id, recs[..], s_arena[..], seg_buf[..]);
-        }
-        if table_mask != 0xFFFFFFFFFFFFFFFF && si < c.cold_meta.len && c.cold_meta[si].seg_id == desc.seg_id {
-            if (c.cold_meta[si].table_mask & table_mask) == 0 { continue; }
-        }
-        if !F(si, desc, recs[..], s_arena[..]) { break; }
+        want_si.push(si);
+        skip_bef.push(pend_skips);
+        pend_skips = 0;
+        offs.push(desc.disk_off as i64);
+        lens.push(desc.disk_len as i64);
     }
-    return true;
+    if want_si.len == 0 {
+        c.cold_bloom_skips += pend_skips;
+        return true;
+    }
+    var recs: KvRec[>..] = [];
+    var s_arena: u8[>..] = [];
+    var decode_ok = true;
+    var early_stopped = false;
+    let pr = bio_read_pipeline(dev, s, offs[..], lens[..], 4) { idx_i, raw =>
+        let si = want_si[idx_i];
+        let desc = c.cold_segs[si];
+        c.cold_bloom_skips += skip_bef[idx_i];
+        c.cold_disk_reads += 1;
+        var cont = true;
+        if !decode_cold_segment(raw, desc.digest, recs, s_arena) {
+            decode_ok = false;
+            cont = false;
+        } else {
+            if si >= c.cold_idx.len || c.cold_idx[si].seg_id != desc.seg_id || c.cold_idx[si].page_crc_off < 0 {
+                cold_index_record(c, si, desc.seg_id, recs[..], s_arena[..], raw);
+            }
+            let skip_post = table_mask != 0xFFFFFFFFFFFFFFFF && si < c.cold_meta.len &&
+                            c.cold_meta[si].seg_id == desc.seg_id && (c.cold_meta[si].table_mask & table_mask) == 0;
+            if !skip_post {
+                if !F(si, desc, recs[..], s_arena[..]) {
+                    early_stopped = true;
+                    cont = false;
+                }
+            }
+        }
+        cont
+    };
+    if !early_stopped && decode_ok && storage_sim::io_ok(pr) { c.cold_bloom_skips += pend_skips; }
+    return storage_sim::io_ok(pr) && decode_ok;
 }
 
 // Fail-closed key version history (`-1` on Cold I/O or CRC32C/BLAKE3 error; folds Cold & WAL `OP_DELTA` chains!).
@@ -4307,31 +4519,46 @@ fn create_snapshot_obj<D, C>(c: GforkCore&, dev: D&, s: sim::Sim&,
     freeze_warm(c);
     if !flush_cold(c, dev, s) { return false; }
     man_out.base_lsn = c.bounds.flushed;
-    var seg_buf: u8[>..] = [];
     var kbuf: u8[>..] = [];
     var etag: u8[>..] = [];
     var vbuf: u8[>..] = [];
-    for desc in c.cold_segs {
+    var miss_idx: i64[>..] = [];
+    var miss_offs: i64[>..] = [];
+    var miss_lens: i64[>..] = [];
+    for si in 0..c.cold_segs.len {
+        let desc = c.cold_segs[si];
         chunk_obj_key(desc.digest, kbuf);
         if !::obj_has(store, kbuf[..]) {
-            let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
-            if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
-            let actual = blake3::hash(seg_buf[..]);
-            if !blake3::digest_eq(actual, desc.digest) { return false; }
-            var uploaded = false;
-            for _ in 0..3 {
-                let rc = ::obj_put_if_absent(store, kbuf[..], seg_buf[..], etag);
-                if rc == storage_sim::OBJ_OK { uploaded = true; break; }
-                // Reconcile 412 or AmbiguousPut by reading back and verifying exact BLAKE3 digest!
-                if ::obj_get(store, kbuf[..], vbuf, etag) {
-                    let vdig = blake3::hash(vbuf[..]);
-                    if blake3::digest_eq(vdig, desc.digest) { uploaded = true; break; }
-                    return false;
-                }
-            }
-            if !uploaded { return false; }
+            miss_idx.push(si);
+            miss_offs.push(desc.disk_off as i64);
+            miss_lens.push(desc.disk_len as i64);
         }
         man_out.segs.push(desc);
+    }
+    if miss_idx.len > 0 {
+        var upload_ok = true;
+        let pr = bio_read_pipeline(dev, s, miss_offs[..], miss_lens[..], 4) { mi, raw =>
+            let desc = c.cold_segs[miss_idx[mi]];
+            chunk_obj_key(desc.digest, kbuf);
+            let actual = blake3::hash(raw);
+            var seg_ok = false;
+            if blake3::digest_eq(actual, desc.digest) {
+                for _ in 0..3 {
+                    let rc = ::obj_put_if_absent(store, kbuf[..], raw, etag);
+                    if rc == storage_sim::OBJ_OK { seg_ok = true; break; }
+                    // Reconcile 412 or AmbiguousPut by reading back and verifying exact BLAKE3 digest!
+                    if ::obj_get(store, kbuf[..], vbuf, etag) {
+                        let vdig = blake3::hash(vbuf[..]);
+                        if blake3::digest_eq(vdig, desc.digest) { seg_ok = true; break; }
+                        seg_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !seg_ok { upload_ok = false; }
+            seg_ok
+        };
+        if !storage_sim::io_ok(pr) || !upload_ok { return false; }
     }
     for cur in c.cursors { man_out.cursors.push(cur); }
     compute_manifest_hash(man_out.base_lsn, man_out.segs[..], man_out.cursors[..], man_out.manifest_hash);

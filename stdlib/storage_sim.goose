@@ -546,7 +546,6 @@ fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:]
     out.resize(total_need, 0);
     let sub_n = sub_lens.len;
     let cap = if d.batch_cap > 0 { d.batch_cap } else { 1 };
-    var scratch: u8[>..] = [];
     var total_got: i64 = 0;
     var base: i64 = 0;
     while base < sub_n {
@@ -575,16 +574,17 @@ fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:]
                     let bid = d.ev_aux[k];
                     let res = d.ev_lens[k];
                     if res > 0 && bid >= 0 {
-                        scratch.clear();
+                        // `53C-IO-READ-PIPELINE`: 1-copy direct from registered `fslab` via `rx_view` (no intermediate `scratch`!).
                         let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
-                        let got = io_ring::consume_into(lease, scratch);
-                        if got != sub_lens[idx] {
+                        let view = io_ring::rx_view(lease);
+                        if view.len != sub_lens[idx] {
                             any_err = true;
                         } else {
                             let dst_off = sub_d_offs[idx];
-                            out[dst_off..dst_off + got].copy_from(scratch[..got]);
-                            total_got += got;
+                            out[dst_off..dst_off + view.len].copy_from(view);
+                            total_got += view.len;
                         }
+                        io_ring::release(lease);
                     } else {
                         if bid >= 0 {
                             let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
@@ -605,6 +605,247 @@ fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:]
         base += batch;
     }
     return IoResult { status: IoStatus.Ok, bytes: total_got };
+}
+
+fn direct_pipe_submit(d: DirectIoRing&, t0: i64, sub_f_offs: const i64[:], sub_lens: const i64[:],
+                      assigned_sub_end: i64, cap: i64, next_sub: i64&, inflight_sqes: i64&) -> bool {
+    var pushed: i64 = 0;
+    while next_sub < assigned_sub_end && inflight_sqes < cap {
+        let tg = t0 + next_sub;
+        if !io_ring::submit_file_read(d.ring_h, d.fd, sub_f_offs[next_sub], sub_lens[next_sub], tg) {
+            if pushed > 0 { let _ = io_ring::submit_now(d.ring_h); }
+            return false;
+        }
+        next_sub += 1;
+        inflight_sqes += 1;
+        pushed += 1;
+    }
+    if pushed > 0 { let _ = io_ring::submit_now(d.ring_h); }
+    return true;
+}
+
+// Reaps any matching `[t0, t0 + next_sub)` CQEs that a re-entrant callback `F` stashed into `d.stash_*`.
+fn direct_pipe_reap_stash(d: DirectIoRing&, t0: i64, next_sub: i64, eff_qd: i64, stride: i64,
+                          sub_item: const i64[:], sub_d_offs: const i64[:], sub_lens: const i64[:],
+                          ring_buf: u8[>..]&, slot_rem: i64[8]&, slot_err: bool[8]&,
+                          inflight_sqes: i64&, copy_data: bool) {
+    if d.stash_kinds.len == 0 { return; }
+    var keep: i64 = 0;
+    for i in 0..d.stash_kinds.len {
+        let tg = d.stash_slots[i];
+        if d.stash_kinds[i] == io_ring::EV_FILE_READ && tg >= t0 && tg < t0 + next_sub {
+            if copy_data {
+                let sidx = tg - t0;
+                let sl = sub_item[sidx] % eff_qd;
+                let res = d.stash_lens[i];
+                let dlen = d.stash_dlens[i];
+                let doff = d.stash_doffs[i];
+                if res > 0 && dlen == sub_lens[sidx] && doff + dlen <= d.stash_data.len {
+                    let dst = sl * stride + sub_d_offs[sidx];
+                    ring_buf[dst..dst + dlen].copy_from(d.stash_data[doff..doff + dlen]);
+                } else {
+                    slot_err[sl] = true;
+                }
+                slot_rem[sl] -= 1;
+            }
+            inflight_sqes -= 1;
+        } else {
+            if keep != i {
+                d.stash_kinds[keep] = d.stash_kinds[i];
+                d.stash_slots[keep] = d.stash_slots[i];
+                d.stash_lens[keep]  = d.stash_lens[i];
+                d.stash_doffs[keep] = d.stash_doffs[i];
+                d.stash_dlens[keep] = d.stash_dlens[i];
+            }
+            keep += 1;
+        }
+    }
+    if keep < d.stash_kinds.len {
+        d.stash_kinds.resize(keep, 0);
+        d.stash_slots.resize(keep, 0);
+        d.stash_lens.resize(keep, 0);
+        d.stash_doffs.resize(keep, 0);
+        d.stash_dlens.resize(keep, 0);
+        if keep == 0 { d.stash_data.clear(); }
+    }
+}
+
+// `53C-IO-READ-PIPELINE`: QD=4 Cold NVMe Async Read Pipeline over `DirectIoRing`'s registered DMA `fslab`.
+// Pre-reserves monotonic tags (callback-reentrant safe + checks `d.stash_*`), submits up to `qd` items ahead
+// (clamped to `1..min(n, min(d.batch_cap, 8))` and `inflight_sqes <= d.batch_cap`), kicks `io_ring::submit_now`
+// BEFORE invoking `F(idx, data) -> bool` for true NVMe-DMA/CPU overlap, delivers items strictly in order `0..n-1`
+// (deferring per-slot errors to item delivery for exact `SimBlockDev` early-stop parity), supports multi-chunk
+// spans `> d.max_io_bytes`, and always drains all in-flight SQEs/fslab leases on early stop or error!
+fn direct_read_pipeline<F>(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:],
+                           qd: i64 = 4) -> IoResult {
+    if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    let n = offsets.len;
+    if lens.len != n { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
+    if n == 0 { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
+    let step = if d.direct {
+        if d.align <= 0 { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
+        (d.max_io_bytes / d.align) * d.align
+    } else {
+        d.max_io_bytes
+    };
+    if step <= 0 { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
+
+    var item_sub_end: i64[>..] = [];
+    var item_sub_cnt: i64[>..] = [];
+    var sub_f_offs:   i64[>..] = [];
+    var sub_d_offs:   i64[>..] = [];
+    var sub_lens:     i64[>..] = [];
+    var sub_item:     i64[>..] = [];
+    var max_item_len: i64 = 0;
+    for i in 0..n {
+        if !direct_aligned(d, offsets[i], lens[i]) {
+            return IoResult { status: IoStatus.Unaligned, bytes: 0 };
+        }
+        let len_i = lens[i];
+        if len_i > 9223372036854775807 - offsets[i] {
+            return IoResult { status: IoStatus.OutOfBounds, bytes: 0 };
+        }
+        if len_i > max_item_len { max_item_len = len_i; }
+        let s0 = sub_lens.len;
+        var done_i: i64 = 0;
+        while done_i < len_i {
+            let rem = len_i - done_i;
+            let chunk = if rem > step { step } else { rem };
+            sub_f_offs.push(offsets[i] + done_i);
+            sub_d_offs.push(done_i);
+            sub_lens.push(chunk);
+            sub_item.push(i);
+            done_i += chunk;
+        }
+        item_sub_cnt.push(sub_lens.len - s0);
+        item_sub_end.push(sub_lens.len);
+    }
+    if sub_lens.len > 9223372036854775807 - d.next_tag {
+        return IoResult { status: IoStatus.OutOfBounds, bytes: 0 };
+    }
+
+    let cap = if d.batch_cap > 0 { d.batch_cap } else { 1 };
+    let eff_qd = clamp(qd, 1, min(n, min(cap, 8)));
+    let stride = if max_item_len > 0 { max_item_len } else { 1 };
+    if stride > 9223372036854775807 / eff_qd {
+        return IoResult { status: IoStatus.OutOfBounds, bytes: 0 };
+    }
+    var ring_buf: u8[>..] = [];
+    ring_buf.resize(eff_qd * stride, 0);
+    var slot_rem: i64[8]  = [0; 8];
+    var slot_err: bool[8] = [false; 8];
+
+    // Pre-reserve exact tag range `[t0, t0 + sub_lens.len)` so re-entrant I/O in `F` never collides!
+    let t0 = d.next_tag;
+    d.next_tag += sub_lens.len;
+    var next_item: i64 = 0;
+    var deliver_item: i64 = 0;
+    var assigned_sub_end: i64 = 0;
+    var next_sub: i64 = 0;
+    var inflight_sqes: i64 = 0;
+    var total_bytes: i64 = 0;
+    var any_err = false;
+    var stopped = false;
+
+    while deliver_item < n && !any_err && !stopped {
+        while next_item < n && (next_item - deliver_item) < eff_qd {
+            let sl = next_item % eff_qd;
+            slot_rem[sl] = item_sub_cnt[next_item];
+            slot_err[sl] = false;
+            assigned_sub_end = item_sub_end[next_item];
+            next_item += 1;
+        }
+        if !direct_pipe_submit(d, t0, sub_f_offs[..], sub_lens[..], assigned_sub_end, cap, next_sub, inflight_sqes) {
+            any_err = true;
+            break;
+        }
+
+        let head_sl = deliver_item % eff_qd;
+        while slot_rem[head_sl] > 0 && !any_err && !slot_err[head_sl] {
+            direct_pipe_reap_stash(d, t0, next_sub, eff_qd, stride, sub_item[..], sub_d_offs[..],
+                                   sub_lens[..], ring_buf, slot_rem, slot_err, inflight_sqes, true);
+            if slot_rem[head_sl] <= 0 || slot_err[head_sl] { break; }
+            if next_sub < assigned_sub_end && inflight_sqes < cap {
+                if !direct_pipe_submit(d, t0, sub_f_offs[..], sub_lens[..], assigned_sub_end, cap, next_sub, inflight_sqes) {
+                    any_err = true;
+                    break;
+                }
+            }
+            if inflight_sqes <= 0 { any_err = true; break; }
+            let evs = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
+            if evs <= 0 { any_err = true; break; }
+            for k in 0..evs {
+                if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_slots[k] >= t0 && d.ev_slots[k] < t0 + next_sub {
+                    let sidx = d.ev_slots[k] - t0;
+                    let sl = sub_item[sidx] % eff_qd;
+                    let bid = d.ev_aux[k];
+                    let res = d.ev_lens[k];
+                    if res > 0 && bid >= 0 {
+                        let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
+                        let view = io_ring::rx_view(lease);
+                        if view.len != sub_lens[sidx] {
+                            slot_err[sl] = true;
+                        } else {
+                            let dst = sl * stride + sub_d_offs[sidx];
+                            ring_buf[dst..dst + view.len].copy_from(view);
+                        }
+                        io_ring::release(lease);
+                    } else {
+                        if bid >= 0 {
+                            let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
+                            io_ring::release(lease);
+                        }
+                        slot_err[sl] = true;
+                    }
+                    slot_rem[sl] -= 1;
+                    inflight_sqes -= 1;
+                } else {
+                    direct_stash_cqe(d, d.ev_kinds[k], d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
+                }
+            }
+        }
+        if any_err || slot_err[head_sl] { any_err = true; break; }
+
+        // Top up any pending sub-chunks & kick `submit_now` (if pushed > 0) BEFORE invoking `F`!
+        if !direct_pipe_submit(d, t0, sub_f_offs[..], sub_lens[..], assigned_sub_end, cap, next_sub, inflight_sqes) {
+            any_err = true;
+            break;
+        }
+
+        let base_off = head_sl * stride;
+        let len_h = lens[deliver_item];
+        let keep_going = F(deliver_item, ring_buf[base_off..base_off + len_h]);
+        total_bytes += len_h;
+        deliver_item += 1;
+        if !keep_going { stopped = true; break; }
+    }
+
+    // Mandatory fail-safe drain: reap every already-submitted CQE (including stashed ones!) & release fslab leases!
+    direct_pipe_reap_stash(d, t0, next_sub, eff_qd, stride, sub_item[..], sub_d_offs[..],
+                           sub_lens[..], ring_buf, slot_rem, slot_err, inflight_sqes, false);
+    var drain_iters: i64 = 0;
+    while inflight_sqes > 0 && drain_iters < 1024 {
+        drain_iters += 1;
+        let evs = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
+        if evs <= 0 { any_err = true; break; }
+        for k in 0..evs {
+            if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_slots[k] >= t0 && d.ev_slots[k] < t0 + next_sub {
+                let bid = d.ev_aux[k];
+                let res = d.ev_lens[k];
+                if bid >= 0 {
+                    let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
+                    io_ring::release(lease);
+                }
+                inflight_sqes -= 1;
+            } else {
+                direct_stash_cqe(d, d.ev_kinds[k], d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
+            }
+        }
+    }
+    if any_err || inflight_sqes > 0 {
+        return IoResult { status: IoStatus.Eio, bytes: -1 };
+    }
+    return IoResult { status: IoStatus.Ok, bytes: total_bytes };
 }
 
 // Phase 48B: Per-Tenant Weighted DRR NVMe read wave over `DirectIoRing`.
