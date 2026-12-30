@@ -198,6 +198,8 @@ struct DeclNoteVal {
     sval:      DeclStr,
     field_off: i64,
     field_len: i64,
+    file:      DeclStr,
+    line:      i64,
 }
 
 struct DeclNoteField {
@@ -239,6 +241,8 @@ struct NoteEntry<T> {
     owner: const u8[:],
     name:  const u8[:],
     val:   T,
+    file:  const u8[:] = "",
+    line:  i64         = 0,
 }
 
 fn note_field_str(pool: const u8[:], fields: const DeclNoteField[:], n: DeclNoteVal, fname: const u8[:], fallback: const u8[:]) -> const u8[:] {
@@ -272,6 +276,18 @@ fn note_field_f64(pool: const u8[:], fields: const DeclNoteField[:], n: DeclNote
     return fallback;
 }
 
+fn note_field_enum(pool: const u8[:], fields: const DeclNoteField[:], n: DeclNoteVal, fname: const u8[:]) -> const u8[:] {
+    for i in n.field_off..n.field_off + n.field_len {
+        if (fields[i].kind == NT_OTHER || fields[i].kind == NT_STR) && decl_str(pool, fields[i].name) == fname {
+            let s = decl_str(pool, fields[i].sval);
+            var dot: i64 = -1;
+            for j in 0..s.len { if s[j] == '.' { dot = j; } }
+            return if dot >= 0 { s[dot + 1..] } else { s };
+        }
+    }
+    return "";
+}
+
 fn notes<T>(pool: const u8[:]) -> NoteEntry<T>[>..] {
     let vals = decl_note_vals();
     let flds = decl_note_fields();
@@ -290,6 +306,15 @@ fn notes<T>(pool: const u8[:]) -> NoteEntry<T>[>..] {
                     v.FA = note_field_i64(pool, flds, nv, FN, v.FA as! i64) as! FTy;
                 } else const if is_float<FTy> {
                     v.FA = note_field_f64(pool, flds, nv, FN, v.FA as f64) as FTy;
+                } else const if is_enum<FTy> {
+                    let ev = note_field_enum(pool, flds, nv, FN);
+                    if ev.len > 0 {
+                        const for <VN, VT> in variants<FTy> {
+                            const if field_count<VT> == 0 {
+                                if ev == VN { v.FA = VT; }
+                            }
+                        }
+                    }
                 } else {
                     #assert false, "comptime::notes<T>: unsupported struct field type";
                 }
@@ -306,7 +331,8 @@ fn notes<T>(pool: const u8[:]) -> NoteEntry<T>[>..] {
         } else {
             #assert false, "comptime::notes<T>: unsupported note type";
         }
-        out.push(NoteEntry<T> { owner: decl_str(pool, nv.owner), name: decl_str(pool, nv.name), val: v });
+        out.push(NoteEntry<T> { owner: decl_str(pool, nv.owner), name: decl_str(pool, nv.name), val: v,
+                                file: decl_str(pool, nv.file), line: nv.line });
     }
     return out;
 }

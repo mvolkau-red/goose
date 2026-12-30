@@ -714,6 +714,7 @@ struct AstSemanticHasher {
             case NK_ConstFor: {
                 auto x = static_cast<const ConstFor *>(n);
                 h.UpdateByte((uint8_t)x->source);
+                h.UpdateByte(x->range_inclusive ? 1 : 0);
                 U64(h, (uint64_t)x->types.size());
                 for (auto t : x->types) HashType(h, t, sc, depth + 1, concrete_mode);
                 U64(h, (uint64_t)x->constants.size());
@@ -730,6 +731,10 @@ struct AstSemanticHasher {
             }
             case NK_ConstIf: {
                 auto x = static_cast<const ConstIf *>(n);
+                if (concrete_mode && x->lowered) {
+                    HashNode(h, x->lowered, sc, depth + 1, true);
+                    break;
+                }
                 U64(h, (uint64_t)x->branches.size());
                 for (auto &br : x->branches) {
                     if (br.cond) { h.UpdateByte(1); HashNode(h, br.cond, sc, depth + 1, concrete_mode); }
@@ -969,6 +974,8 @@ struct AstSemanticHasher {
             if (g.bound) { h.UpdateByte(1); HashType(h, g.bound, sc); }
             else h.UpdateByte(0);
         }
+        U64(h, (uint64_t)en->const_requires.size());
+        for (auto cr : en->const_requires) HashNode(h, cr, sc);
         U64(h, (uint64_t)en->variants.size());
         for (auto &v : en->variants) {
             Str(h, v.name);

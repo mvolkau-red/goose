@@ -2916,12 +2916,31 @@ static int64_t gs_ct_tbl_lens[64];
 static int64_t gs_ct_tbl_count = 0;
 static FILE *gs_ct_out_fp = NULL;
 static int gs_ct_out_init = 0;
+static int gs_ct_atexit_reg = 0;
+static int gs_ct_used_decls = 0;
+static int gs_ct_used_full = 0;
+static uint64_t gs_ct_used_mask = 0;
 
 static void gs_ct_close_out(void) {
     if (gs_ct_out_fp) {
         fflush(gs_ct_out_fp);
         fclose(gs_ct_out_fp);
         gs_ct_out_fp = NULL;
+    }
+    const char *mpath = getenv("GOOSE_CT_MASK_FILE");
+    if (mpath && *mpath) {
+        FILE *mf = fopen(mpath, "wb");
+        if (mf) {
+            fprintf(mf, "%d %d %llx\n", gs_ct_used_decls, gs_ct_used_full, (unsigned long long)gs_ct_used_mask);
+            fclose(mf);
+        }
+    }
+}
+
+static void gs_ct_reg_atexit(void) {
+    if (!gs_ct_atexit_reg) {
+        gs_ct_atexit_reg = 1;
+        atexit(gs_ct_close_out);
     }
 }
 
@@ -2969,6 +2988,7 @@ static void gs_ct_native_load_tables(void) {
         pos += (size_t)n;
     }
     gs_ct_tbl_loaded = 1;
+    gs_ct_reg_atexit();
     GS_CT_IO_UNLOCK();
 }
 #endif
@@ -3012,6 +3032,10 @@ GS_API void gs_ct_decls(gs_rref out) {
     if (text && n > 0) gs_bld_append(out, text, n);
 #else
     gs_ct_native_load_tables();
+    GS_CT_IO_LOCK();
+    gs_ct_used_decls = 1;
+    gs_ct_used_full = 1;
+    GS_CT_IO_UNLOCK();
     if (gs_ct_tbl_decls_ptr && gs_ct_tbl_decls_len > 0)
         gs_bld_append(out, gs_ct_tbl_decls_ptr, gs_ct_tbl_decls_len);
 #endif
@@ -3032,6 +3056,10 @@ GS_API void gs_ct_table(int64_t which, gs_rref out) {
     }
 #else
     gs_ct_native_load_tables();
+    GS_CT_IO_LOCK();
+    gs_ct_used_decls = 1;
+    if (which > 0 && which < 64) gs_ct_used_mask |= (1ULL << (uint64_t)which);
+    GS_CT_IO_UNLOCK();
     if (which >= 0 && which < gs_ct_tbl_count) {
         int64_t n = gs_ct_tbl_lens[which];
         uint8_t prefix[10];
@@ -3054,7 +3082,7 @@ GS_API void gs_ct_emit(sl_u8 s) {
         if (!gs_ct_out_init) {
             gs_ct_out_init = 1;
             const char *opath = getenv("GOOSE_CT_OUT_FILE");
-            if (opath && *opath) gs_ct_out_fp = fopen(opath, "ab");
+            if (opath && *opath) { gs_ct_out_fp = fopen(opath, "ab"); gs_ct_reg_atexit(); }
         }
         if (gs_ct_out_fp) {
             if (s.data && s.len > 0) {

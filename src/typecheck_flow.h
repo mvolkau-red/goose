@@ -1454,6 +1454,8 @@ GOOSE_IMPL void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
         for (auto &arm : m->arms) RetypeBranch(arm.body, t);
     } else if (auto te = Is<TryExpr>(x); te && te->lowered) {
         block(te->lowered);
+    } else if (auto ci = Is<ConstIf>(x); ci && ci->lowered) {
+        block(ci->lowered);
     } else if (auto su = Is<StructUpdate>(x); su && su->lowered) {
         block(su->lowered);
     } else if (auto c = Is<Call>(x)) {
@@ -1469,7 +1471,7 @@ GOOSE_IMPL void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
 // (RetypeFlex, RetypeFlexInt).
 GOOSE_IMPL void TypeCheck::RetypeBranch(Node *&n, TypeExpr *t) {
     if (!n || !n->exprtype || n->exprtype->kind == TY_VOID) return;   // It diverges.
-    if (Is<Block>(n) || Is<EarlyBlock>(n) || Is<IfExpr>(n) || Is<TryExpr>(n) ||
+    if (Is<Block>(n) || Is<EarlyBlock>(n) || Is<IfExpr>(n) || Is<ConstIf>(n) || Is<TryExpr>(n) ||
         Is<StructUpdate>(n) || Is<MatchExpr>(n) || Is<LoopExpr>(n) ||
         (Is<Call>(n) && Is<Call>(n)->fvbody)) {
         n->exprtype = t;
@@ -4043,6 +4045,7 @@ GOOSE_IMPL void TypeCheck::CheckStmtExpr(Node *n) {
     FlagScope rs(inreturn, false);
     NodeScope ns(*this, n);
     if (auto x = Is<IfExpr>(n)) { CheckIf(x, nullptr, false); n->exprtype = ast.voidtype; return; }
+    if (auto x = Is<ConstIf>(n)) { CheckConstIf(x, nullptr, false); n->exprtype = ast.voidtype; return; }
     if (auto x = Is<TryExpr>(n)) { CheckTryExpr(x, nullptr, false); n->exprtype = ast.voidtype; return; }
     if (auto si = Is<StrInterp>(n)) {
         // Unused interpolated string statement: check every hole so errors are reported,

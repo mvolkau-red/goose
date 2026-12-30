@@ -7734,6 +7734,10 @@ GOOSE_IMPL bool TryExpr::BceWalk(BCE &b) {
     return lowered ? b.Walk(lowered) : true;
 }
 
+GOOSE_IMPL bool ConstIf::BceWalk(BCE &b) {
+    return lowered ? b.Walk(lowered) : true;
+}
+
 GOOSE_IMPL bool StrInterp::BceWalk(BCE &b) {
     return lowered ? b.Walk(lowered) : true;
 }

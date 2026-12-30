@@ -1166,8 +1166,16 @@ GOOSE_IMPL Node *FltLit::Cp1(Inliner &inl) const { return Clone1(inl.ast); }
 // Specialization eliminates every expansion before these passes.
 GOOSE_IMPL Node *ConstFor::Cp1(Inliner &) const { assert(false); return nullptr; }
 GOOSE_IMPL Node *ConstFor::Opt(Optimizer &) { assert(false); return nullptr; }
-GOOSE_IMPL Node *ConstIf::Cp1(Inliner &) const { assert(false); return nullptr; }
-GOOSE_IMPL Node *ConstIf::Opt(Optimizer &) { assert(false); return nullptr; }
+GOOSE_IMPL Node *ConstIf::Cp1(Inliner &inl) const {
+    if (lowered) return inl.Cp(lowered);
+    assert(false);
+    return nullptr;
+}
+GOOSE_IMPL Node *ConstIf::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
+    assert(false);
+    return nullptr;
+}
 GOOSE_IMPL Node *ConstAssert::Cp1(Inliner &) const { assert(false); return nullptr; }
 GOOSE_IMPL Node *ConstAssert::Opt(Optimizer &) { assert(false); return nullptr; }
 GOOSE_IMPL Node *ConstQuery::Cp1(Inliner &inl) const {

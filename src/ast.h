@@ -1956,7 +1956,7 @@ NODE(ForLoop)
         : Node(l, NKind), byref(_byref), var(_var), idxvar(_idxvar), iter(_iter), body(_body) {}
 NODE_END
 
-enum ExpansionSource { ES_FIELDS, ES_TYPES, ES_CONSTANTS, ES_VARIANTS };
+enum ExpansionSource { ES_FIELDS, ES_TYPES, ES_CONSTANTS, ES_VARIANTS, ES_RANGE };
 
 NODE(ConstFor)
     ExpansionSource source = ES_FIELDS;
@@ -1964,6 +1964,7 @@ NODE(ConstFor)
     vector<int> bindings;           // Assigned by BindExpansionNames, stable across clones.
     vector<TypeExpr *> types;
     vector<Node *> constants;
+    bool range_inclusive = false;   // For ES_RANGE: `lo..=hi` vs `lo..hi`.
     Block *body = nullptr;          // Statement fragments, or null for initializer or arm fragments.
     vector<FieldInit> inits;
     bool armfragments = false;      // Its fragments are match arms (in a match's arm list).
@@ -1977,6 +1978,7 @@ enum QueryKind {
     Q_HAS_NOTE, Q_NOTE_ARG,
     Q_SIZEOF, Q_ALIGNOF, Q_OFFSETOF, Q_TYPENAME,
     Q_IS_INT, Q_IS_SIGNED, Q_IS_FLOAT, Q_IS_BOOL, Q_IS_STRUCT, Q_IS_ENUM, Q_IS_SLICE, Q_IS_ARRAY,
+    Q_FIELD_COUNT, Q_VARIANT_COUNT, Q_HAS_FIELD, Q_IS_ROOT, Q_IS_SOA, Q_IS_SEALED,
     Q_EFFECTS_HAS, Q_EFFECTS_MASK, Q_EFFECTS_SUBSET
 };
 
@@ -2021,8 +2023,10 @@ struct ConstIfBranch {
 };
 
 NODE(ConstIf)
+    BCE_WALK
     vector<ConstIfBranch> branches;
     bool armfragments = false;      // Its fragments are match arms (in a match's arm list).
+    Block *lowered = nullptr;       // Selected branch block when used in expression/tail position.
     ConstIf(Line l) : Node(l, NKind) {}
 NODE_END
 
@@ -2438,6 +2442,7 @@ struct SEnum {
     string_view doc;            // As SFunction::doc.
     vector<Note> notes;
     vector<GenericParam> generics;
+    vector<ConstAssert *> const_requires; // `#requires` / `const requires` clauses checked on instantiation.
     vector<SVariant> variants;  // Stable once parsing completes; pointed at by TY_VARIANT.
     vector<EnumInst *> insts;   // Instantiations (typecheck), owned by Ast.
     // As SStruct::broken, of its variants: those parsed before the error,
@@ -4000,6 +4005,18 @@ struct Ast {
     string eval_notes_sig;                          // Memo signature for EvaluateComptimeNotes.
     string root_imports_src;                        // Root-file `import ...;` lines for Stage-0 note eval.
     function<void(Ast &)> eval_notes_fn;            // Stage-0 batch note evaluator hook.
+    bool eval_notes_busy = false;
+    bool needs_serial_bake = false;                 // Set during parallel parse if a top-level `const` needs serial baking.
+    map<string, set<string>> ct_written_gen;        // comptime-generated dir -> filenames written this compile
+    map<string, set<string>> ct_written_stems;      // comptime-generated dir -> source stems compiled this compile
+    void EnsureEvalNotes() const {
+        if (eval_notes_fn && !eval_notes_busy && errors.empty()) {
+            auto *self = const_cast<Ast *>(this);
+            self->eval_notes_busy = true;
+            try { self->eval_notes_fn(*self); } catch (...) { self->eval_notes_busy = false; throw; }
+            self->eval_notes_busy = false;
+        }
+    }
 
     // What bounds-check elimination proves of the 64-bit integer values a
     // `simd for` body computes, for its lowering to lanes (codegen_spmd.h):
@@ -4120,6 +4137,9 @@ struct Ast {
                          int64_t &smem_max, bool &fast_math) const {
         bx = 256; by = 1; bz = 1; smem_max = 32768; fast_math = false;
         if (!sf) return;
+        for (auto &n : sf->notes) {
+            if (n.name.find("kernel") != string_view::npos) { EnsureEvalNotes(); break; }
+        }
         // First check Stage-0 evaluated Phase 27C typed note fields (`@gpu::kernel(.{ ... })`).
         for (auto &en : eval_notes) {
             if (en.owner != sf->qname) continue;
@@ -4779,5 +4799,10 @@ struct Ast {
 
     void Dump(string &s) const;  // In dump.h.
 };
+
+// Evaluates a resolved `effects<F>()` query via quiet Purity (defined in tu_optimize.cpp).
+// Fails closed if the queried target transitively calls any spec in `active_specs` (indirect cycle).
+bool ComputeConstEffects(Ast &ast, ConstQuery *q, const unordered_set<FnSpec *> &active_specs,
+                         bool &is_pure_out, uint32_t &mask_out, string &err_out);
 
 }  // namespace goose

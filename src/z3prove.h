@@ -4553,6 +4553,13 @@ struct ContractProver {
                 if (last_snode == te->lowered && last_sval.si) last_snode = n;
                 return r;
             }
+            case NK_ConstIf: {
+                auto ci = static_cast<ConstIf *>(n);
+                if (!ci->lowered) return Fresh(n->exprtype);
+                auto r = E(ci->lowered);
+                if (last_snode == ci->lowered && last_sval.si) last_snode = n;
+                return r;
+            }
             case NK_StructUpdate: {
                 auto su = static_cast<StructUpdate *>(n);
                 if (!su->lowered) return Fresh(n->exprtype);
@@ -5264,6 +5271,10 @@ struct ContractProver {
             case NK_TryExpr: {
                 auto te = static_cast<TryExpr *>(n);
                 return te->lowered ? Exec(te->lowered) : true;
+            }
+            case NK_ConstIf: {
+                auto ci = static_cast<ConstIf *>(n);
+                return ci->lowered ? Exec(ci->lowered) : true;
             }
             case NK_StructUpdate: {
                 auto su = static_cast<StructUpdate *>(n);
@@ -8363,6 +8374,8 @@ struct ContractProver {
                     hlock_in.push_back('\n');
                     for (auto &nt : en->notes)
                         if (want_hardened_note(nt)) append_note_canon("enote:", en->qname, nt);
+                    for (auto cr : en->const_requires)
+                        Append(hlock_in, "ereq:", en->qname, ":", dump_node_canon(cr->cond), "\n");
                     for (auto &v : en->variants) {
                         Append(hlock_in, "var:", en->qname, ".", v.name, "|pay=", v.has_payload ? 1 : 0, "\n");
                         for (auto &vnt : v.notes)

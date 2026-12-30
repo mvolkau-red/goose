@@ -551,6 +551,12 @@ GOOSE_IMPL void ConstFor::Dump(string &s, int ind) const {
             constants[i]->Dump(s, ind);
         }
         s += "]";
+    } else if (source == ES_RANGE) {
+        if (constants.size() >= 2) {
+            constants[0]->Dump(s, ind);
+            s += range_inclusive ? "..=" : "..";
+            constants[1]->Dump(s, ind);
+        }
     } else {
         s += source == ES_FIELDS ? "fields<" : source == ES_VARIANTS ? "variants<" : "types<";
         for (size_t i = 0; i < types.size(); i++) {
@@ -626,6 +632,12 @@ GOOSE_IMPL void ConstQuery::Dump(string &s, int) const {
             case Q_IS_ENUM: return "is_enum";
             case Q_IS_SLICE: return "is_slice";
             case Q_IS_ARRAY: return "is_array";
+            case Q_FIELD_COUNT: return "field_count";
+            case Q_VARIANT_COUNT: return "variant_count";
+            case Q_HAS_FIELD: return "has_field";
+            case Q_IS_ROOT: return "is_root";
+            case Q_IS_SOA: return "is_soa";
+            case Q_IS_SEALED: return "is_sealed";
             case Q_EFFECTS_HAS: return "effects_has";
             case Q_EFFECTS_MASK: return "effects";
             case Q_EFFECTS_SUBSET: return "effects_subset";
@@ -635,7 +647,7 @@ GOOSE_IMPL void ConstQuery::Dump(string &s, int) const {
     Append(s, qname(), "<");
     if (query == Q_HAS_DEFAULT) {
         s += name;
-    } else if (query == Q_HAS_NOTE || query == Q_NOTE_ARG || query == Q_HOLDS_NOTE) {
+    } else if (query == Q_HAS_NOTE || query == Q_NOTE_ARG || query == Q_HOLDS_NOTE || query == Q_HAS_FIELD) {
         if (!types.empty()) types[0]->Dump(s);
         else s += name;
         s += ", ";
@@ -1248,6 +1260,12 @@ GOOSE_IMPL void EnumDecl::Dump(string &s, int ind) const {
     DumpNotes(s, en->notes, ind);
     Append(s, "enum ", en->qname);
     DumpGenerics(s, en->generics);
+    for (auto ca : en->const_requires) {
+        s += " const requires ";
+        DumpOperand(s, ca->cond, ind);
+        s += ", ";
+        ca->msg->Dump(s, ind);
+    }
     s += " {";
     for (auto &v : en->variants) {
         if (!v.notes.empty()) { NL(s, ind + 1); DumpNotes(s, v.notes, ind + 1); }

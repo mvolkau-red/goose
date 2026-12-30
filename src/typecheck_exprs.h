@@ -2883,9 +2883,12 @@ GOOSE_IMPL void TypeCheck::ConstName(Ident *id, const char *what) {
     if (auto vd = LookupVar(id->name, id->ns); vd && !vd->isglobal)
         Error(id, cat(what, " ", id->name, " names a local variable, not a constant"));
     const FnValBind *fn;
-    if (auto t = LookupTypeParam(id->name, fn); t && t->kind == TY_CONSTARG) {
-        id->genericint = t->constarg;
-        return;
+    if (auto t = LookupTypeParam(id->name, fn)) {
+        if (t->kind == TY_CONSTARG) {
+            id->genericint = t->constarg;
+            return;
+        }
+        if (t->kind == TY_CONSTVAL) return;
     }
     if (auto kind = ScopeNameKind(id->name))
         Error(id, cat(what, " ", id->name, " names a ", kind, ", not a constant"));
@@ -2968,7 +2971,8 @@ GOOSE_IMPL int64_t TypeCheck::FillCount(Node *n) {
 GOOSE_IMPL bool TypeCheck::ConstIntValue(Node *n, Val &v, bool &literal,
                                      set<VarDecl *> &visiting, ConstUse *use) {
     if (auto q = Is<ConstQuery>(n)) {
-        if (q->query == Q_SIZEOF || q->query == Q_ALIGNOF || q->query == Q_OFFSETOF) {
+        if (q->query == Q_SIZEOF || q->query == Q_ALIGNOF || q->query == Q_OFFSETOF ||
+            q->query == Q_FIELD_COUNT || q->query == Q_VARIANT_COUNT) {
             auto r = EvalConstQueryNode(q);
             return ConstIntValue(r, v, literal, visiting, use);
         }

@@ -1146,7 +1146,7 @@ GOOSE_IMPL string CodeGen::DivergeX(Node *n) {
 }
 
 GOOSE_IMPL bool CodeGen::IsCtl(Node *n) {
-    return Is<IfExpr>(n) || Is<TryExpr>(n) || Is<StructUpdate>(n) || Is<IsExpr>(n) || Is<MatchExpr>(n) || Is<Block>(n) || Is<EarlyBlock>(n) ||
+    return Is<IfExpr>(n) || Is<ConstIf>(n) || Is<TryExpr>(n) || Is<StructUpdate>(n) || Is<IsExpr>(n) || Is<MatchExpr>(n) || Is<Block>(n) || Is<EarlyBlock>(n) ||
            Is<LoopExpr>(n) || Is<InlineBlock>(n);
 }
 

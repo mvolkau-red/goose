@@ -853,8 +853,10 @@ GOOSE_IMPL Val ConstFor::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const for is only valid in statement, constructor initializer or match arm lists");
 }
 
-GOOSE_IMPL Val ConstIf::Check(TypeCheck &tc, TypeExpr *) {
-    tc.Error(this, "const if is only valid in statement, constructor initializer or match arm lists");
+GOOSE_IMPL Val ConstIf::Check(TypeCheck &tc, TypeExpr *expected) {
+    auto onjoin = tc.joinpath == this;
+    auto v = tc.CheckConstIf(this, expected, true);
+    return tc.VoidIfBottom(onjoin ? v : tc.TempCopy(v));
 }
 
 GOOSE_IMPL Val ConstAssert::Check(TypeCheck &tc, TypeExpr *) {

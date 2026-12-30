@@ -191,6 +191,10 @@ int RunQueryValidity(Ast &ast, const string &fn_pat, const string &sources_csv,
                 if (te->lowered) return walk_stmt(te->lowered, st, emit);
                 return walk_expr(te->expr, st, emit);
             }
+            if (auto ci = Is<ConstIf>(n)) {
+                if (ci->lowered) return walk_stmt(ci->lowered, st, emit);
+                return true;
+            }
             if (auto ie = Is<IfExpr>(n)) {
                 if (ie->lowered) return walk_expr(ie->lowered, st, emit);
                 if (!walk_expr(ie->cond, st, emit)) return false;

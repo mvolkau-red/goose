@@ -240,6 +240,7 @@ GOOSE_IMPL EnumInst *TypeCheck::GetEnumInst(TypeExpr *t) {
     vector<pair<string_view, TypeExpr *>> bindings;
     BindGenerics(en->generics, inst->args, "enum", en->name, t->line, bindings);
     WithBindings(bindings, [&]() {
+        if (!en->const_requires.empty()) CheckConstRequires(en->const_requires);
         for (auto &v : en->variants) {
             inst->vftypes.emplace_back();
             for (auto &f : v.fields)

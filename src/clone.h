@@ -414,6 +414,7 @@ GOOSE_IMPL Node *ConstFor::Clone1(Ast &ast) const {
     cf->bindings = bindings;
     for (auto t : types) cf->types.push_back(ast.CloneExpansionType(t));
     CloneNodes(ast, constants, cf->constants);
+    cf->range_inclusive = range_inclusive;
     cf->body = CloneOrNull(ast, body);
     for (auto &fi : inits) cf->inits.push_back(ast.CloneFieldInit(fi));
     cf->armfragments = armfragments;
@@ -452,6 +453,7 @@ GOOSE_IMPL Node *ConstAssert::Clone1(Ast &ast) const {
 GOOSE_IMPL Node *ConstIf::Clone1(Ast &ast) const {
     auto ci = ast.New<ConstIf>(line);
     ci->armfragments = armfragments;
+    ci->lowered = CloneOrNull(ast, lowered);
     for (auto &br : branches) {
         ConstIfBranch b;
         b.cond = CloneOrNull(ast, br.cond);
@@ -590,6 +592,7 @@ GOOSE_IMPL void StrInterp::Children(NodeVisitor f) const {
 GOOSE_IMPL void ConstAssert::Children(NodeVisitor f) const { f(cond); }
 
 GOOSE_IMPL void ConstIf::Children(NodeVisitor f) const {
+    if (lowered) { f(lowered); return; }
     for (auto &br : branches) {
         CH(br.cond);
         CH(br.body);

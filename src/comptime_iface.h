@@ -36,6 +36,7 @@ struct ComptimeEnv {
     bool trace = false;          // --comptime-trace: print start/progress/done lines to stderr.
     bool native_opt = false;     // --comptime-opt: run #check #run as cached native --release binary.
     map<string, string> *stale_fallback = nullptr; // LSP last-good `#insert #run` cache (prevents vanishing symbols mid-edit).
+    vector<string> cdefines;     // -D defines forwarded to #comptime(native) child builds & cache keys.
 };
 
 void PrintComptimeTraceSummary(const ComptimeStats &st);

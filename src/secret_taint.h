@@ -1012,6 +1012,9 @@ struct SecretTaintChecker {
             if (auto bl = Is<Block>(n)) {
                 return bl->tail ? expr_dep(bl->tail, cur_sp, changed, prop) : 0ULL;
             }
+            if (auto ci = Is<ConstIf>(n)) {
+                return ci->lowered ? expr_dep(ci->lowered, cur_sp, changed, prop) : 0ULL;
+            }
             if (auto c = Is<Call>(n)) {
                 auto rd = call_ret_deps(c, cur_sp, changed, prop);
                 return rd.empty() ? 0ULL : rd[0];

@@ -237,6 +237,10 @@ inline void MarkVarFlow(Node *x, bool wr, unordered_map<const VarDef *, VarUsage
         MarkVarFlow(te->dflt, wr, usage);
         return;
     }
+    if (auto ci = Is<ConstIf>(x)) {
+        if (ci->lowered) MarkVarFlow(ci->lowered, wr, usage);
+        return;
+    }
     if (auto lp = Is<LoopExpr>(x)) {
         for (auto br : lp->breaks) if (br) MarkVarFlow(br->val, wr, usage);
         return;
@@ -1549,6 +1553,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
             auto col = mk_col(en->line.fileidx);
             for (auto &nt : en->notes) col.NoteRef(nt);
             for (auto &gp : en->generics) col.TypeRef(gp.bound);
+            for (auto cr : en->const_requires) col.ExprRef(cr, true);
             for (auto &v : en->variants) {
                 for (auto &nt : v.notes) col.NoteRef(nt);
                 for (auto &fld : v.fields) {

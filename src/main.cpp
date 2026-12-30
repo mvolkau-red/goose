@@ -589,7 +589,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 while (j < n && (isalnum((unsigned char)src[j]) || src[j] == '_')) j++;
                 string_view kw = src.substr(kw_s, j - kw_s);
                 if (kw == "insert" || kw == "run" || kw == "platform" || kw == "include" ||
-                    kw == "if" || kw == "import" || kw == "import_file" || kw == "import_dir" ||
+                    kw == "import" || kw == "import_file" || kw == "import_dir" ||
                     kw == "check" || kw == "const_check" || kw == "native" || kw == "link")
                     return false;
                 if (j < n && src[j] == '"') return false; // Tagged string `#tag"..."`
@@ -600,15 +600,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 size_t s = i;
                 while (i < n && (isalnum((unsigned char)src[i]) || src[i] == '_')) i++;
                 string_view w = src.substr(s, i - s);
-                if (w == "expect" || w == "extern") return false;
-                if (w == "const") {
-                    size_t q = s;
-                    while (q > 0 && (src[q - 1] == ' ' || src[q - 1] == '\t')) q--;
-                    bool is_type_qual =
-                        (q > 0 && src[q - 1] == ':') ||
-                        (q >= 2 && src[q - 2] == '-' && src[q - 1] == '>');
-                    if (!is_type_qual) return false;
-                }
+                if (w == "expect") return false;
                 continue;
             }
             i++;
@@ -618,7 +610,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     auto merge_sub_ast = [&](unique_ptr<Ast> &sub, bool warned) -> bool {
         if (!sub || warned || !sub->errors.empty() || !sub->anon_structs.empty() ||
             !sub->shaders.empty() || !sub->top_locals.empty() || sub->has_platform ||
-            sub->nbakes != 0 || !sub->sources.empty() || !sub->unknowntypes.empty() ||
+            sub->nbakes != 0 || sub->needs_serial_bake || !sub->sources.empty() || !sub->unknowntypes.empty() ||
             !sub->corostates.empty() || !sub->vardefs.empty() ||
             !sub->top_const_asserts.empty() || !sub->check_requests.empty() ||
             !sub->whole_program_inserts.empty())
@@ -864,7 +856,6 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         }
     };
     drain_queue();
-    if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
     // Stage-1.5 `#insert(whole_program[, produce|assemble]) #run`: runs post-parse, pre-TC once
     // all imported modules have populated Stage-1 reflection tables. Phase 0 (`produce`) drains to
     // fixpoint before Phase 1 (`assemble`), giving deterministic plugin composition without order bugs.
@@ -915,7 +906,6 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             enqueue_imports(emfile, di.rq.origin, idx, di.pkg, emimps);
             propagate_emitted_imports(idx);
             drain_queue();
-            if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
         }
     };
     drain_whole_program();
@@ -955,7 +945,6 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 enqueue_imports(emfile, rootpath, idx, 0, emimps);
                 propagate_emitted_imports(idx);
                 drain_queue();
-                if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
                 drain_whole_program();
             }
         }
@@ -968,6 +957,30 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             crq.call = cat(pname, "::check(", ast.platform.params_src, ")");
             crq.nth = 9002;
             ast.check_requests.push_back(std::move(crq));
+        }
+    }
+    // Prune stale `<stem>.run<K>.goose` files left behind in `comptime-generated/` for stems compiled this run.
+    if (ast.errors.empty() && !ast.ct_written_stems.empty()) {
+        for (auto &[ddir, stems] : ast.ct_written_stems) {
+            std::error_code dir_ec;
+            if (!filesystem::is_directory(ddir, dir_ec) || dir_ec) continue;
+            auto &keep = ast.ct_written_gen[ddir];
+            for (auto &ent : filesystem::directory_iterator(ddir, dir_ec)) {
+                if (dir_ec) break;
+                std::error_code ent_ec;
+                if (!ent.is_regular_file(ent_ec) || ent_ec) continue;
+                string fn = ent.path().filename().string();
+                if (keep.count(fn)) continue;
+                auto rpos = fn.rfind(".run");
+                if (rpos == string::npos || fn.size() <= rpos + 10) continue;
+                if (fn.compare(fn.size() - 6, 6, ".goose") != 0) continue;
+                bool all_dig = true;
+                for (size_t k = rpos + 4; k < fn.size() - 6; k++)
+                    if (!isdigit((unsigned char)fn[k])) { all_dig = false; break; }
+                if (!all_dig) continue;
+                string stem = fn.substr(0, rpos);
+                if (stems.count(stem)) filesystem::remove(ent.path(), ent_ec);
+            }
         }
     }
     // A namespace alias's target must be a namespace some file declares,
@@ -6243,7 +6256,7 @@ int Main(int argc, char **argv) {
         auto make_ctenv = [&](ComptimeStats *s) {
             return ComptimeEnv { stdlibdirs, exe, dumpcomptime, s, astp.get(),
                                  comptimelimit, comptimesteps, false, comptimestrict, comptimepure,
-                                 comptimemem, comptimestackdepth, comptimetrace, comptimeopt };
+                                 comptimemem, comptimestackdepth, comptimetrace, comptimeopt, nullptr, cdefines };
         };
         auto ctenv = make_ctenv(&ctstats);
         astp->target.os = targetspec.os;

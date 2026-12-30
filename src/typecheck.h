@@ -104,7 +104,7 @@ inline bool BreaksWithValue(Node *body) {
 
 // A control construct, whose value is what one of its branches gives (§6.4).
 inline bool IsBranchConstruct(const Node *n) {
-    return Is<IfExpr>(n) || Is<TryExpr>(n) || Is<StructUpdate>(n) || Is<IsExpr>(n) || Is<MatchExpr>(n) ||
+    return Is<IfExpr>(n) || Is<ConstIf>(n) || Is<TryExpr>(n) || Is<StructUpdate>(n) || Is<IsExpr>(n) || Is<MatchExpr>(n) ||
            Is<Block>(n) || Is<EarlyBlock>(n) || Is<LoopExpr>(n);
 }
 
@@ -1596,6 +1596,7 @@ struct TypeCheck {
     TypeExpr *EvalConstArg(TypeExpr *arg, TypeExpr *expected_ty, Line l);
     Node *EvalConstQueryNode(ConstQuery *q);
     bool TryDeferEffectAssert(ConstAssert *ca);
+    void ResolveEffectsQuery(ConstQuery *q);
     void CheckConstRequires(const vector<ConstAssert *> &reqs);
     void BindGenerics(vector<GenericParam> &generics, vector<TypeExpr *> &args, string_view what,
                       string_view name, Line l, vector<pair<string_view, TypeExpr *>> &out);
@@ -2908,6 +2909,7 @@ struct TypeCheck {
     Node *WholeSlice(Node *n);
     int ntries = 0;
     Val CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue);
+    Val CheckConstIf(ConstIf *ci, TypeExpr *expected, bool wantvalue);
     Val CheckTryExpr(TryExpr *te, TypeExpr *expected, bool wantvalue);
     Val CheckStructUpdate(StructUpdate *su, TypeExpr *expected, bool wantvalue);
     Val CheckBranchBody(Node *&body, TypeExpr *expected, bool wantvalue, bool onpath, bool onjoin);
@@ -4410,6 +4412,10 @@ struct TypeCheck {
             for (auto cr : st->const_requires) scan(cr);
             for (auto inv : st->invariants) scan(inv);
         }
+        for (auto en : ast.enums) {
+            if (!en) continue;
+            for (auto cr : en->const_requires) scan(cr);
+        }
         for (auto sf : ast.functions) {
             if (!sf) continue;
             cur_owner = nullptr;
@@ -4538,6 +4544,8 @@ struct TypeCheck {
                             if (te->dflt) te->dflt = fix_self(te->dflt);
                         } else if (auto si = Is<StrInterp>(x)) {
                             for (auto &h : si->holes) h = fix_self(h);
+                        } else if (auto ci = Is<ConstIf>(x)) {
+                            for (auto &br : ci->branches) if (br.body) br.body = (Block *)fix_self(br.body);
                         }
                         return x;
                     };
@@ -4620,7 +4628,12 @@ struct TypeCheck {
         if (foreign) return;
         auto spec = ast.NewFnSpec();
         spec->sf = sf;
-        for (auto &p : sf->params) spec->argtypes.push_back(Subst(p.type));
+        {
+            vector<pair<string_view, TypeExpr *>> no_bind;
+            WithBindings(no_bind, [&]() {
+                for (auto &p : sf->params) spec->argtypes.push_back(Subst(p.type));
+            });
+        }
         FlagScope ur(in_unreached, true);
         CheckStandalone(spec);
     }

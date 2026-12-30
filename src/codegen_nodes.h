@@ -11,9 +11,18 @@ namespace goose {
 GOOSE_IMPL string ConstFor::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const for"); }
 GOOSE_IMPL void ConstFor::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const for"); }
 GOOSE_IMPL void ConstFor::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const for"); }
-GOOSE_IMPL string ConstIf::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
-GOOSE_IMPL void ConstIf::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const if"); }
-GOOSE_IMPL void ConstIf::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const if"); }
+GOOSE_IMPL string ConstIf::CgX(CodeGen &cg) {
+    if (lowered) return lowered->CgX(cg);
+    cg.Fail(line, "internal: unexpanded const if");
+}
+GOOSE_IMPL void ConstIf::CgAny(CodeGen &cg, const Dst &d) {
+    if (lowered) { lowered->CgAny(cg, d); return; }
+    cg.Fail(line, "internal: unexpanded const if");
+}
+GOOSE_IMPL void ConstIf::CgStmt(CodeGen &cg) {
+    if (lowered) { lowered->CgStmt(cg); return; }
+    cg.Fail(line, "internal: unexpanded const if");
+}
 GOOSE_IMPL string ConstAssert::CgX(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
 GOOSE_IMPL void ConstAssert::CgAny(CodeGen &cg, const Dst &) { cg.Fail(line, "internal: unexpanded const assert"); }
 GOOSE_IMPL void ConstAssert::CgStmt(CodeGen &cg) { cg.Fail(line, "internal: unexpanded const assert"); }
@@ -1757,7 +1766,7 @@ GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
                     Is<StrInterp>(x) || Is<StructLit>(x) || Is<InlineBlock>(x) ||
                     Is<Return>(x) || Is<Break>(x) || Is<Continue>(x) || Is<Defer>(x) ||
                     Is<EarlyBlock>(x) || Is<Yield>(x) || Is<FunVal>(x) ||
-                    Is<StructUpdate>(x) || Is<TryExpr>(x)) { ok_hoist = false; return; }
+                    Is<StructUpdate>(x) || Is<TryExpr>(x) || Is<ConstIf>(x)) { ok_hoist = false; return; }
                 if (auto u = Is<Unary>(x); u && u->op == T_BITAND) { ok_hoist = false; return; }
                 if (auto vd = Is<VarDecl>(x)) {
                     for (auto d0 : vd->defs)
