@@ -16,6 +16,9 @@ const SFX_FORK_CLANG:  i32 = 2; // Modal metallic 4-prong fork clang
 const SFX_ROCKET_BOOM: i32 = 3; // Q3 sub-bass rocket boom + lowpass rumble
 const SFX_SPLASH:      i32 = 4; // Water splash / plunge burst
 const SFX_BUBBLE:      i32 = 5; // Rising pitch-chirp plunge-pool bubble pop
+const SFX_CROW:        i32 = 6; // Rooster dawn crow (sweeping formant reed)
+const SFX_PIE_SPLAT:   i32 = 7; // Creamy berry-pie splat + soft clay thud
+const SFX_WOOL_BOING:  i32 = 8; // Elastic wool-roll bowling bounce!
 
 const MAX_VOICES: i64 = 8;
 const REV_LEN_L:  i64 = 389;
@@ -106,6 +109,9 @@ fn synth_trigger(s: ProcSynth&, kind: i32, gain: f32, pan: f32, pitch: f32) {
                    else if kind == SFX_FORK_CLANG { 0.42 }
                    else if kind == SFX_ROCKET_BOOM { 0.65 }
                    else if kind == SFX_SPLASH { 0.36 }
+                   else if kind == SFX_CROW { 0.52 }
+                   else if kind == SFX_PIE_SPLAT { 0.28 }
+                   else if kind == SFX_WOOL_BOING { 0.30 }
                    else { 0.11 };
     s.voices[slot] = SynthVoice {
         kind:  kind,
@@ -243,6 +249,31 @@ fn synth_render_block(s: ProcSynth&, out_pcm: i16[:]) -> i64 {
                 let f0: f32 = (420.0 + 730.0 * frac * frac) * pit;
                 s.voices[vi].ph0 += f0 * tau * dt;
                 vs = sin(s.voices[vi].ph0) * env * 0.65;
+            } else if k == SFX_CROW {
+                // Rooster crow: sweeping reed (`460 -> 780 -> 460 Hz`) through bright formant resonator!
+                let env: f32 = (if frac < 0.06 { frac / 0.06 } else { 1.0 }) * exp(-frac * 2.6);
+                let f0: f32 = (460.0 + 320.0 * sin(frac * 3.14159265)) * pit;
+                s.voices[vi].ph0 += f0 * dt;
+                if s.voices[vi].ph0 >= 1.0 { s.voices[vi].ph0 -= 1.0; }
+                let saw: f32 = s.voices[vi].ph0 * 2.0 - 1.0;
+                let fc: f32 = 0.185 * pit;
+                let hc: f32 = saw - s.voices[vi].lp - 0.22 * s.voices[vi].bp;
+                s.voices[vi].bp += fc * hc;
+                s.voices[vi].lp += fc * s.voices[vi].bp;
+                vs = (s.voices[vi].bp * 0.72 + saw * 0.18) * env * 0.62;
+            } else if k == SFX_PIE_SPLAT {
+                // Creamy pie splat: wet resonant low-thud (`160 -> 58 Hz`) + squishy filtered splash!
+                let env: f32 = exp(-frac * 7.2);
+                let f0: f32 = (58.0 + 102.0 * exp(-frac * 10.0)) * pit;
+                s.voices[vi].ph0 += f0 * tau * dt;
+                s.voices[vi].lp += 0.14 * (white - s.voices[vi].lp);
+                vs = (sin(s.voices[vi].ph0) * 0.55 + s.voices[vi].lp * 0.90) * env * 0.85;
+            } else if k == SFX_WOOL_BOING {
+                // Elastic wool-bale bounce: wobbly pitch-bending rubbery sine (`180 +/- 150 Hz`)!
+                let env: f32 = exp(-frac * 4.8);
+                let f0: f32 = (180.0 + 150.0 * sin(frac * 9.4247)) * pit;
+                s.voices[vi].ph0 += f0 * tau * dt;
+                vs = sin(s.voices[vi].ph0) * env * 0.78;
             }
 
             let vg = vs * s.voices[vi].gain;
