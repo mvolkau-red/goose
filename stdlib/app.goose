@@ -82,7 +82,9 @@ fn find_pkg_dir_for_plugin(pool: const u8[:], fns: const DeclFn[:], p: const Plu
     return false;
 }
 
-const SANDBOX_DEFAULT_ALLOWED: i64 = EF_ALLOC | EF_BLOCKING | EF_ABORT | EF_AS_NARROW | EF_IMPURE | EF_SUSPEND | EF_DEBUG;
+// Bitmask: EF_ALLOC(1) | EF_BLOCKING(2) | EF_ABORT(256) | EF_AS_NARROW(512) | EF_IMPURE(1024) | EF_SUSPEND(2048) | EF_DEBUG(4096).
+// Kept as a literal expression so cross-module `<expects>` global init order never fails on `EF_*`.
+const SANDBOX_DEFAULT_ALLOWED: i64 = 1 | 2 | 256 | 512 | 1024 | 2048 | 4096;
 
 // Roc-style declarative sandbox plugin preset (zero-FFI compile-time Axiom A3 check over `effects<F>()`).
 pure fn sandbox_plugin() -> Plugin = Plugin {
@@ -132,6 +134,26 @@ fn sandbox_policy(allowed_effects: i64 = SANDBOX_DEFAULT_ALLOWED, file_substr: c
 // Emits deduplicated plugin `#import`s, 2-phase whole-program directives (`produce` before `assemble`),
 // Stage-2 `#check #run` checks, `APP_BUILD_MODE` / `APP_TOPOLOGY` constants (supporting all 9 compiler
 // `BUILD_MODE` values), and `app_start()` dispatching across `run` | `test` | `sim` | `tla` | `verify`.
+pure fn ct_is_valid_mod_path(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    var start: i64 = 0;
+    for i in 0..s.len {
+        if s[i] == '.' {
+            if !ct_is_valid_ident(s[start..i]) { return false; }
+            start = i + 1;
+        }
+    }
+    return ct_is_valid_ident(s[start..]);
+}
+
+pure fn mod_leaf_name(s: const u8[:]) -> const u8[:] {
+    var last_dot: i64 = -1;
+    for i in 0..s.len {
+        if s[i] == '.' { last_dot = i; }
+    }
+    return if last_dot >= 0 { s[last_dot + 1..] } else { s };
+}
+
 fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[:] = "fused",
         sandbox: bool = false, sandbox_allowed: i64 = SANDBOX_DEFAULT_ALLOWED) {
     assert(mode == "run" || mode == "build" || mode == "check" || mode == "test" ||
@@ -143,13 +165,14 @@ fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[
     var seen_mods: (const u8[:])[>..] = [];
     for p in plugins {
         if p.import_mod.len == 0 { continue; }
-        assert(ct_is_valid_ident(p.import_mod));
+        assert(ct_is_valid_mod_path(p.import_mod));
         var dup = false;
         for m in seen_mods {
             if m == p.import_mod { dup = true; break; }
         }
         if !dup {
             seen_mods.push(p.import_mod);
+            let leaf = mod_leaf_name(p.import_mod);
             var pkg_dir: u8[>..] = [];
             var has_dir = false;
             if p.import_from.len > 0 {
@@ -164,9 +187,9 @@ fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[
                           (stripped[1] == '/' || stripped[1] == '\\') {
                         stripped = stripped[2..];
                     }
-                    let p0 = str(stripped, "/", p.import_mod, ".goose");
-                    let p1 = str("../", stripped, "/", p.import_mod, ".goose");
-                    let p2 = str("../../", stripped, "/", p.import_mod, ".goose");
+                    let p0 = str(stripped, "/", leaf, ".goose");
+                    let p1 = str("../", stripped, "/", leaf, ".goose");
+                    let p2 = str("../../", stripped, "/", leaf, ".goose");
                     var rel_pfx: const u8[:] = "";
                     var matched = false;
                     if file_exists(p0[..]) { matched = true; }
@@ -213,7 +236,7 @@ fn wire(plugins: const Plugin[:], mode: const u8[:] = "run", topology: const u8[
                 }
             }
             if has_dir {
-                format(out, "#import ", p.import_mod, " from \"");
+                format(out, "#import ", leaf, " from \"");
                 ct_escape_quoted(pkg_dir[..], out);
                 out.append("\";\n");
             } else {

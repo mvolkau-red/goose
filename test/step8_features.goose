@@ -128,20 +128,20 @@ let r4b = sh"${exe} run ${syn_bad}".run();
 test::check(tr, "step8_synthetic_contracts_catch",
             r4b.code != 0 && find(str(r4b.out[..], r4b.err[..])[..], "requires failed") >= 0);
 
-// 5. Roux-style STRICT SQLite checker (`stdlib/sql.goose`)
+// 5. Roux-style STRICT SQLite checker (`packages/sqlite/sql.goose`)
 let schema_p = fs::join(tmp[..], "schema.sql");
 let _ = write_file(schema_p[..],
     "CREATE TABLE users (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL,\n    score REAL NOT NULL\n) STRICT;\n");
 let sql_ok = fs::join(tmp[..], "sql_ok.goose");
 let _ = write_file(sql_ok[..], str(
-    "import std;\nimport sql;\n#import_file \"schema.sql\" as schema_sql;\n#insert #run sql::define_query(\"get_user\", \"UserRow\", schema_sql, \"SELECT id, name, score FROM users WHERE id = :id\");\nfn main() {\n    let r = UserRow { id: 7, name: \"ada\", score: 9.5 };\n    let uid: i64 = 7;\n    let q = sql\"\"\"SELECT id, name FROM users WHERE id = $",
+    "import std;\nimport sqlite.sql;\n#import_file \"schema.sql\" as schema_sql;\n#insert #run sql::define_query(\"get_user\", \"UserRow\", schema_sql, \"SELECT id, name, score FROM users WHERE id = :id\");\nfn main() {\n    let r = UserRow { id: 7, name: \"ada\", score: 9.5 };\n    let uid: i64 = 7;\n    let q = sql\"\"\"SELECT id, name FROM users WHERE id = $",
     "{uid}\"\"\";\n    assert(q == \"SELECT id, name FROM users WHERE id = ?1\");\n    assert(r.id == 7);\n    print(\"sql-ok \", get_user_sql());\n}\n")[..]);
 let r5a = sh"${exe} run ${sql_ok}".run();
 test::check(tr, "step8_sql_strict_pass", r5a.code == 0 && find(r5a.out[..], "sql-ok") >= 0);
 
 let sql_bad = fs::join(tmp[..], "sql_bad_col.goose");
 let _ = write_file(sql_bad[..], """
-    import sql;
+    import sqlite.sql;
     #import_file "schema.sql" as schema_sql;
     #insert #run sql::define_query("bad_q", "BadRow", schema_sql, "SELECT id, nonexistent FROM users WHERE id = :id");
     fn main() {}
@@ -154,7 +154,7 @@ let loose_sql = fs::join(tmp[..], "loose.sql");
 let _ = write_file(loose_sql[..], "CREATE TABLE loose (id INTEGER);\n");
 let sql_ns = fs::join(tmp[..], "sql_non_strict.goose");
 let _ = write_file(sql_ns[..], """
-    import sql;
+    import sqlite.sql;
     #import_file "loose.sql" as schema_sql;
     #insert #run sql::define_query("loose_q", "LooseRow", schema_sql, "SELECT id FROM loose");
     fn main() {}
@@ -165,7 +165,7 @@ test::check(tr, "step8_sql_reject_non_strict",
 
 let sql_inj = fs::join(tmp[..], "sql_inj.goose");
 let _ = write_file(sql_inj[..],
-    str("import sql;\nfn main() {\n    let id = 1;\n    let _ = sql\"\"\"SELECT id FROM users WHERE id = $", "{id}; DROP TABLE users\"\"\";\n}\n")[..]);
+    str("import sqlite.sql;\nfn main() {\n    let id = 1;\n    let _ = sql\"\"\"SELECT id FROM users WHERE id = $", "{id}; DROP TABLE users\"\"\";\n}\n")[..]);
 let r5d = sh"${exe} check ${sql_inj}".run();
 test::check(tr, "step8_sql_reject_injection", r5d.code != 0);
 

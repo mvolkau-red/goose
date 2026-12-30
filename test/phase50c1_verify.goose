@@ -1,5 +1,5 @@
 // Phase 50C-1 Verification Suite (`CP-198`: DX Singularity & Niceties Scrubbing Pack).
-import std, os, fs, proc, binary, dictionary, ordered_dictionary, string_dictionary, set, str_pool, ring_buffer, linearize, http, http_client, time, json, cli, storage_sim;
+import std, os, fs, proc, binary, dictionary, ordered_dictionary, string_dictionary, csr, linearize, http, http_client, time, json, cli, storage_sim;
 
 var g_pass: i64 = 0;
 var g_fail: i64 = 0;
@@ -20,14 +20,14 @@ fn run_cmd(exe: const u8[:], argv: const (const u8[:])[:], out: u8[>..]&, err: u
 }
 
 fn check_const_dicts(od: const ordered_dictionary<i64, i64>&, sd: const string_dictionary<i64>&,
-                     d: const dictionary<i64, i64>&, s: const set<i64>&, sp: const str_pool::StrPool&) -> bool {
+                     d: const dictionary<i64, i64>&, s: const dictionary<i64, empty>&, sp: const csr::CsrBytes&) -> bool {
     let ov = get(od, 7);
     let sv = get(sd, "alpha");
     return len(od) == 1 && !is_empty(od) && contains(od, 7) && (ov != null && ov == 70) &&
            len(sd) == 1 && !is_empty(sd) && contains(sd, "alpha") && (sv != null && sv == 11) &&
            len(d) == 1 && !is_empty(d) &&
-           len(s) == 1 && !is_empty(s) &&
-           str_pool::len(sp) == 1 && !str_pool::is_empty(sp) && str_pool::contains(sp, "tok");
+           len(s) == 1 && !is_empty(s) && contains(s, 99) &&
+           csr::csr_len(sp) == 1 && csr::csr_get(sp, 0) == "tok";
 }
 
 struct CliDemo {
@@ -127,21 +127,18 @@ fn main() {
     with_entry(sd, "alpha", 10) { v, ins => if ins { v += 1; } };
     var d: dictionary<i64, i64> = dictionary<i64, i64> {};
     let _ = insert(d, 1, 2);
-    var st: set<i64> = set<i64> {};
-    let _ = add(st, 99);
-    var sp = str_pool::StrPool {};
-    let _ = str_pool::intern(sp, "tok");
+    var st: dictionary<i64, empty> = dictionary<i64, empty> {};
+    let _ = insert(st, 99, empty {});
+    var sp = csr::CsrBytes {};
+    csr::csr_push(sp, "tok");
     let ok_col = check_const_dicts(od, sd, d, st, sp);
-    str_pool::clear(sp);
-    let ok_sp_clr = str_pool::is_empty(sp);
-    var rg = ring_buffer::Ring<i64> {};
-    ring_buffer::init(rg, 4, 0);
-    let _ = ring_buffer::push(rg, 42);
+    csr::csr_clear(sp);
+    let ok_sp_clr = csr::csr_len(sp) == 0;
     var hs = linearize::History<i64, i64> {};
     var rq = http::Req {};
     let _ = hs; let _ = rq;
-    check("[7] const collection readers + unified len/is_empty/with_entry/add + non-root structs",
-          ok_col && ok_sp_clr && ring_buffer::len(rg) == 1);
+    check("[7] const collection readers + unified len/is_empty/with_entry + non-root structs",
+          ok_col && ok_sp_clr);
 
     // [8] One-liners: 3-arg obj_get, os::env/env_or, time::mono_now/wall_now, json write_u64/write_field, cli u64/u32/f64/--
     var s3m = storage_sim::SimS3 {};

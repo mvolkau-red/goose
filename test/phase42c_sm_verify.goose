@@ -385,7 +385,6 @@ fn cwd_posix() -> u8[>..] {
 fn test_sm_subprograms(gbin: const u8[:], tmp_dir: const u8[:]) {
     let root = cwd_posix();
     let sm_dir = str(root[..], "/packages/gfork_sm");
-    let ws_dir = str(root[..], "/packages/gfork_sm_web");
 
     // 1a + 1f: 1-file `#sm::machine` (Cone 1 ONLY: zero web/storage/ML!) with neuro-symbolic `Decision<bool>`
     //          detection, `.rodata` `PtrHash` verb lookup, `TRANS[S * E]`, `flow_harness_bfs` exploring
@@ -629,8 +628,8 @@ fn test_sm_subprograms(gbin: const u8[:], tmp_dir: const u8[:]) {
     var s3a: u8[>..] = [];
     s3a.append("import std, app, json, web_routes, sse;\n");
     format(s3a, "import gfork_sm from \"", sm_dir[..], "\";\n");
-    format(s3a, "import gfork_sm_web from \"", ws_dir[..], "\";\n");
-    format(s3a, "#insert #run app::wire([sm::p(\"", sm_dir[..], "\"), sm_web::p(\"", ws_dir[..], "\"), web::p()], \"run\", \"fused\");\n");
+    s3a.append("import gfork_sm.web;\n");
+    format(s3a, "#insert #run app::wire([sm::p(\"", sm_dir[..], "\"), sm_web::p(\"", sm_dir[..], "\"), web::p()], \"run\", \"fused\");\n");
     s3a.append("enum PayPhase { Draft, Paid }\nenum PayCmd { Charge, Refund }\n");
     s3a.append("#sm::machine\nstruct PayFlow { #pk id: i64 = 1, phase: PayPhase = PayPhase.Draft, #secret card_tok: i64 = 99991111, amount: i64 = 42, big_id: u64 = 10000000000000000000 }\n");
     s3a.append("pure fn pay_flow_decide(s: const PayFlow&, c: PayCmd) -> i64, const u8[:] { let _ = c; return s.amount, \"ok\"; }\n");
@@ -665,8 +664,8 @@ fn test_sm_subprograms(gbin: const u8[:], tmp_dir: const u8[:]) {
     var s3b: u8[>..] = [];
     s3b.append("import std, app, web_routes;\n");
     format(s3b, "import gfork_sm from \"", sm_dir[..], "\";\n");
-    format(s3b, "import gfork_sm_web from \"", ws_dir[..], "\";\n");
-    format(s3b, "#insert #run app::wire([sm::p(\"", sm_dir[..], "\"), sm_web::p(\"", ws_dir[..], "\")], \"run\");\n");
+    s3b.append("import gfork_sm.web;\n");
+    format(s3b, "#insert #run app::wire([sm::p(\"", sm_dir[..], "\"), sm_web::p(\"", sm_dir[..], "\")], \"run\");\n");
     s3b.append("enum C { Go }\n#sm::machine(false) struct QuietFlow { x: i64 = 1 }\n");
     s3b.append("pure fn decide(s: const QuietFlow&, c: C) -> i64 { let _ = c; return s.x; }\n");
     s3b.append("fn main() { var b: u8[>..] = []; QuietFlow_ops_html(QuietFlow {}, 1, 0, b); }\n");

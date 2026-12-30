@@ -1,14 +1,14 @@
 // Phase 42 Stage 42C — Cone 3: Optional Web / SSE / `/_ops/<m>` Futamura Shell
-// (`packages/gfork_sm_web/gfork_sm_web.goose`).
-// Strictly optional (NOT imported by Cone 1 `packages/gfork_sm/`): active ONLY when explicitly
-// imported alongside `web::p()`!
+// (`packages/gfork_sm/web.goose`, folded from `packages/gfork_sm_web/` in `53C-DAY1-DX-AND-REPO-DIET`).
+// Strictly optional (NOT imported by Cone 1 `packages/gfork_sm/gfork_sm.goose`): active ONLY when
+// explicitly imported (`import gfork_sm.web;`) alongside `sm_web::p()`!
 //   - Emits plain callable `<M>_exec_<cmd>`, `<M>_route_<cmd>`, surgical user-route override
 //     priority, `#doc`-ready Mermaid `stateDiagram-v2`, `Last-Event-ID` `sse::SharedStream` helper,
 //     and opt-out `/_ops/<m>` HTML + `json::Writer` inspector (`0 B` when `ops = false`, auto-redacting `#secret` & `#pii`!).
 namespace sm_web;
 
 import comptime, app, json, html, sse, web_routes;
-import gfork_sm from "../gfork_sm";
+import gfork_sm;
 
 // Formats one `Last-Event-ID` SSE state-change frame (`id: <lsn>\nevent: <ev>\ndata: <json>\n\n`).
 // Strips CR/LF/NUL from `ev_name` to prevent SSE frame-splitting injection!
@@ -269,7 +269,7 @@ fn emit_web_shells() {
 pure fn p(from_dir: const u8[:] = "") -> app::Plugin {
     return app::Plugin {
         name:          "sm_web",
-        import_mod:    "gfork_sm_web",
+        import_mod:    if from_dir.len > 0 { "web" } else { "gfork_sm.web" },
         import_from:   from_dir,
         assemble_call: "sm_web::emit_web_shells()",
     };

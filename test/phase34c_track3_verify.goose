@@ -319,8 +319,8 @@ fn test_5_showcases_and_gfork_dash_scrubber(s: test::Suite&) {
     let gbin = find_goose_bin();
     let gbin_s: const u8[:] = gbin[..];
 
-    // 1. `tools/gfork_dash.goose --selftest` (incl. `snap_as_of` scrubber!)
-    let av_d: (const u8[:])[5] = [gbin_s, "run", "tools/gfork_dash.goose", "--", "--selftest"];
+    // 1. `examples/gfork_dash.goose --selftest` (incl. `snap_as_of` scrubber!)
+    let av_d: (const u8[:])[5] = [gbin_s, "run", "examples/gfork_dash.goose", "--", "--selftest"];
     let rd = proc::run(av_d[..], "", "");
     test::eq_i64(s, "gfork_dash_exit0", rd.code, 0);
     test::check(s, "gfork_dash_pass", test::contains(rd.out[..], "gfork_dash selftest: PASS"), str(rd.out[..], rd.err[..]));

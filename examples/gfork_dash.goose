@@ -1,15 +1,16 @@
-// Stage 34B Dogfood #1: Self-Hosted Datastar CQRS VOPR/Jepsen Chaos Mission Control
-// (`tools/gfork_dash.goose`).
+// Stage 34B Dogfood #1 (demoted to `examples/gfork_dash.goose` in `53C-DAY1-DX-AND-REPO-DIET`):
+// Self-Hosted Datastar CQRS VOPR/Jepsen Chaos Mission Control.
 //
 // Runs on a 3-node `GforkKV` VSR cluster configured via `stdlib/config.goose` (`defaults < JSON < ENV < CLI`),
 // renders live `stdlib/trace_ir.goose` Mermaid sequence timelines + pluggable `inspect_html` cards for
 // `GforkKV`, `GforkCore` HybridLog, `MerkleMMR`, and `Gfork2PC`, and serves `GET /` (HTML dashboard)
 // plus `GET /events` (`Last-Event-ID` SSE stream). `--selftest` executes a full Kill-Leader +
-// Cold-Bitflip-Repair + Wipe-Disks+PITR DR chaos drill verified by `elle::check`.
+// Cold-Bitflip-Repair + Wipe-Disks+PITR DR chaos drill verified by `elle::check` and optionally
+// exports structured `trace_ir` JSONL (`--trace-out <file.jsonl>`) feeding `dr_gameday --traces`.
 //
 // Usage:
-//   goose run tools/gfork_dash.goose -- --selftest
-//   goose run tools/gfork_dash.goose -- --port=8091 --n-shards=4 --tamper-evident
+//   goose run examples/gfork_dash.goose -- --selftest [--trace-out <file.jsonl>]
+//   goose run examples/gfork_dash.goose -- --port=8091 --n-shards=4 --tamper-evident
 import std, os, sim, html, config, cli, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, learner, trace_ir, elle, tcp;
 
 struct DashConfig {
@@ -19,6 +20,23 @@ struct DashConfig {
     selftest:       bool    = false,
     as_json:        bool    = false,
     host:           u8[>..] = [],
+}
+
+// Fail-closed HTTP request-line parser for `GET /events` (immune to `Referer:` / body spoofing,
+// LF-before-CRLF smuggling, extra spaces, and missing/bogus HTTP versions!).
+pure fn is_get_events_request(http_req: const u8[:]) -> bool {
+    var eol = find_byte(http_req, '\n');
+    if eol < 0 { eol = http_req.len; }
+    if eol > 0 && http_req[eol - 1] == '\r' { eol -= 1; }
+    let line = http_req[..eol];
+    if line.len < 20 || line[..4] != "GET " { return false; }
+    let rest = line[4..];
+    let sp = find_byte(rest, ' ');
+    if sp < 0 { return false; }
+    let target = rest[..sp];
+    let ver = rest[sp + 1..];
+    if ver != "HTTP/1.1" && ver != "HTTP/1.0" { return false; }
+    return target == "/events" || (target.len >= 8 && target[..8] == "/events?");
 }
 
 root struct DashState {
@@ -180,7 +198,7 @@ fn req(cond: bool, msg: const u8[:]) {
     if !cond { abort(msg); }
 }
 
-fn run_dashboard(cfg: const DashConfig&) -> i64 {
+fn run_dashboard(cfg: const DashConfig&, trace_out: const u8[:] = "") -> i64 {
     var ds = DashState {
         signer: merkle_log::witness_signer_init(7, "gfork-dash-witness"),
     };
@@ -357,6 +375,23 @@ fn run_dashboard(cfg: const DashConfig&) -> i64 {
         req(!has_sub, "parse_as_of_lsn accepted substring match");
         let _, has_junk = parse_as_of_lsn("GET /?as_of=12abc HTTP/1.1\r\nHost: localhost\r\n\r\n");
         req(!has_junk, "parse_as_of_lsn accepted trailing garbage");
+        // Verify fail-closed `is_get_events_request` (immune to header/body spoofing, LF smuggling & bogus versions!)
+        req(is_get_events_request("GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n"), "is_get_events_request exact failed");
+        req(is_get_events_request("GET /events HTTP/1.0\r\nHost: localhost\r\n\r\n"), "is_get_events_request http10 failed");
+        req(is_get_events_request("GET /events?since=1 HTTP/1.1\r\nHost: localhost\r\n\r\n"), "is_get_events_request query failed");
+        req(is_get_events_request("GET /events? HTTP/1.1\r\nHost: localhost\r\n\r\n"), "is_get_events_request empty query failed");
+        req(!is_get_events_request("GET / HTTP/1.1\r\nReferer: GET /events\r\n\r\nGET /events"), "is_get_events_request accepted header/body spoof");
+        req(!is_get_events_request("GET /events_evil HTTP/1.1\r\nHost: localhost\r\n\r\n"), "is_get_events_request accepted prefix mismatch");
+        req(!is_get_events_request("POST /events HTTP/1.1\r\nHost: localhost\r\n\r\n"), "is_get_events_request accepted POST");
+        req(!is_get_events_request("GET /events \r\nHost: localhost\r\n\r\n"), "is_get_events_request accepted empty version");
+        req(!is_get_events_request("GET /events BOGUS\r\nHost: localhost\r\n\r\n"), "is_get_events_request accepted bogus version");
+        req(!is_get_events_request("GET /events  HTTP/1.1\r\nHost: localhost\r\n\r\n"), "is_get_events_request accepted double space");
+        req(!is_get_events_request("GET /events \nHTTP/1.1\r\n\r\n"), "is_get_events_request accepted LF smuggling");
+        if trace_out.len > 0 {
+            var tr_jl: u8[>..] = [];
+            trace_ir::emit_jsonl(trace, tr_jl);
+            req(write_file(trace_out, tr_jl[..]), "gfork_dash: failed writing --trace-out JSONL");
+        }
         if cfg.as_json {
             print("{\"schema\":\"gfork.dash.v1\",\"self_test\":true,\"ok\":true,\"view\":", ds.view,
                   ",\"lsn\":", kv0.global_lsn, ",\"chaos\":", ds.chaos_count,
@@ -366,6 +401,15 @@ fn run_dashboard(cfg: const DashConfig&) -> i64 {
                   " chaos=", ds.chaos_count, " sse_replayed=", replayed, " html_bytes=", html_out.len, ")\n");
         }
         return 0;
+    }
+
+    if trace_out.len > 0 {
+        var tr_jl: u8[>..] = [];
+        trace_ir::emit_jsonl(trace, tr_jl);
+        if !write_file(trace_out, tr_jl[..]) {
+            eprint("gfork_dash: failed writing --trace-out JSONL: ", trace_out);
+            return 1;
+        }
     }
 
     // Live HTTP + Datastar SSE Mission Control server
@@ -386,7 +430,7 @@ fn run_dashboard(cfg: const DashConfig&) -> i64 {
         let n = tcp::recv(cfd, req_buf, 2000);
         if n > 0 {
             resp.clear();
-            if find(req_buf[..], "GET /events") >= 0 {
+            if is_get_events_request(req_buf[..]) {
                 let last_eid = parse_last_event_id(req_buf[..]);
                 let _ = dash_replay_sse_since(ds, last_eid, body);
                 format(resp, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: ", body.len, "\r\nConnection: close\r\n\r\n");
@@ -413,22 +457,42 @@ fn main() {
     cfg.host.append("127.0.0.1");
     let av = args();
     var cli_sl: (const u8[:])[>..] = [];
-    for i in 1..av.len {
+    var trace_out: u8[>..] = [];
+    var i: i64 = 1;
+    while i < av.len {
         let cf = cli::parse_common_flag(av[i]);
         if cf == cli::CommonFlag.Help {
-            print("Usage: gfork_dash [--self-test] [--port=8091] [--n-shards=4] [--tamper-evident] [--host=127.0.0.1] [--format=text|json|agent]\n");
+            print("Usage: gfork_dash [--self-test] [--trace-out <file.jsonl>] [--port=8091] [--n-shards=4] [--tamper-evident] [--host=127.0.0.1] [--format=text|json|agent]\n");
             return;
         }
-        if cf == cli::CommonFlag.SelfTest { cfg.selftest = true; continue; }
-        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { cfg.as_json = true; continue; }
-        if cf == cli::CommonFlag.FormatText { cfg.as_json = false; continue; }
+        if cf == cli::CommonFlag.SelfTest { cfg.selftest = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { cfg.as_json = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatText { cfg.as_json = false; i += 1; continue; }
+        if av[i] == "--trace-out" {
+            if i + 1 >= av.len || av[i + 1].len == 0 || starts_with(av[i + 1], "-") {
+                eprint("gfork_dash: --trace-out requires <file.jsonl>");
+                exit(2);
+            }
+            trace_out.clear(); trace_out.append(av[i + 1]);
+            i += 2; continue;
+        }
+        if starts_with(av[i], "--trace-out=") {
+            let tv = av[i][12..];
+            if tv.len == 0 {
+                eprint("gfork_dash: --trace-out requires <file.jsonl>");
+                exit(2);
+            }
+            trace_out.clear(); trace_out.append(tv);
+            i += 1; continue;
+        }
         cli_sl.push(av[i]);
+        i += 1;
     }
     let ok_cfg, err_cfg = config::merge_lattice(cfg, "", "GFORK_DASH_", cli_sl[..]);
     if !ok_cfg {
         print("gfork_dash config error: ", err_cfg, "\n");
         abort("gfork_dash: invalid configuration");
     }
-    let rc = run_dashboard(cfg);
+    let rc = run_dashboard(cfg, trace_out[..]);
     req(rc == 0, "gfork_dash failed");
 }

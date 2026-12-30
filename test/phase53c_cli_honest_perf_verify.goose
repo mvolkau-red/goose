@@ -371,7 +371,7 @@ fn test_cli_help_and_tools_common_flags(gbin: const u8[:]) {
     // Verify the 7 newly-fixed `-h`/`--help` tools + `sdlc_verify` & `gfork_tla`!
     let newly_fixed: (const u8[:])[7] = [
         "tools/doc_serve.goose", "tools/dr_gameday.goose", "tools/evidence_bundle.goose",
-        "tools/gfork_dash.goose", "tools/metal_probe.goose", "tools/regression_watchdog.goose",
+        "examples/gfork_dash.goose", "tools/metal_probe.goose", "tools/regression_watchdog.goose",
         "tools/verify_hw_leaves.goose",
     ];
     for tf in newly_fixed {

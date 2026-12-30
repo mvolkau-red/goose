@@ -1,15 +1,82 @@
-// Stage 50C (`CP-198`) + Stage 53A (`CP-210b`): Zero-ceremony `goose init` + minimalist 3-root-entry `--agentic`!
-import std, os, fs, cli, cas, json;
+// Stage 50C (`CP-198`) + Stage 53A (`CP-210b`) + Stage 53C (`53C-DAY1-DX-AND-REPO-DIET`):
+// Zero-ceremony `goose init` (Z3 contract + `#platform test;` + `@spec::scenario` + `#platform build;`)
+// + additive `--agentic` (with `rev=1` CHARTER seed) & `--agentic-only` for existing repos!
+import std, os, fs, cli, cas, blake3, json;
 
 #import_file "../.agents/skills/gfork-cli/SKILL.md" as EMBED_SKILL_GFORK_CLI;
 #import_file "../.agents/skills/tla-review/SKILL.md" as EMBED_SKILL_TLA_REVIEW;
 
 fn print_usage() {
-    print("usage: goose init [dir] [--name NAME] [--force] [--agentic] [--ide antigravity|claude] [--skills] [--global-skills]\n\n",
-          "Scaffolds lib.goose, main.goose, test/main_test.goose, and build.goose in `dir` (default `.`).\n",
-          "With `--agentic`, adds minimalist agentic scaffold: AGENTS.md sentinel, .mcp.json,\n",
-          "self-contained .gfork/{.gitignore,.gitattributes,store.v1,sdlc.jsonl}, and portable pure-Goose wake hooks\n",
-          "(`.agents/hooks.json` for Antigravity or `.claude/settings.json` with `--ide claude`).\n");
+    print("usage: goose init [dir] [--name NAME] [--force] [--agentic | --agentic-only] [--ide antigravity|claude] [--skills] [--global-skills]\n\n",
+          "Scaffolds lib.goose (with Z3 contract), main.goose, test/main_test.goose (`#platform test;` + `@spec::scenario`),\n",
+          "and build.goose (`#platform build;` with test|run|check|build|fmt) in `dir` (default `.`).\n",
+          "With `--agentic`, ADDS minimalist agentic scaffold alongside the project scaffold: AGENTS.md sentinel, .mcp.json,\n",
+          "self-contained .gfork/{.gitignore,.gitattributes,store.v1,sdlc.jsonl (rev=1 CHARTER)}, and portable pure-Goose wake hooks\n",
+          "(`.agents/hooks.json` for Antigravity or `.claude/settings.json` with `--ide claude`).\n",
+          "Use `--agentic-only` to add only the agentic scaffold to an existing repository.\n");
+}
+
+fn feed_i64_le(h: blake3::Hasher&, v: i64) {
+    var b: u8[8] = [0; 8];
+    var u = v as! u64;
+    for i in 0..8 { b[i] = (u & 255) as! u8; u >>= 8; }
+    blake3::update(h, b[..]);
+}
+
+// Emits a valid, BLAKE3 `ev_hash`-verified 1-line `rev=1` `CHARTER` event matching `packages/gfork_mem/sdlc.goose`
+// so `gmem wake --role=implementor --next` works immediately on Day 1!
+fn format_seed_charter_jsonl(name: const u8[:], out: u8[>..]&) {
+    out.clear();
+    let kind: const u8[:] = "CHARTER";
+    let id: const u8[:] = "charter:main";
+    let status: const u8[:] = "CONTRACTED";
+    let actor: const u8[:] = "human";
+    let tier: const u8[:] = "user";
+    var title: u8[>..] = [];
+    format(title, name, " Project Charter");
+    let summary: const u8[:] = "DX 95/5 default + clean unblock; 98/2 compiler/test verified; smallest complete change; run queue cleanly.";
+
+    var h = blake3::Hasher { .. };
+    blake3::init(h);
+    blake3::update(h, "gfork.sdlc.ev.v1");
+    feed_i64_le(h, 1);
+    cas::feed_len_prefixed(h, kind);
+    cas::feed_len_prefixed(h, id);
+    feed_i64_le(h, 1);
+    cas::feed_len_prefixed(h, status);
+    cas::feed_len_prefixed(h, "");
+    cas::feed_len_prefixed(h, "");
+    cas::feed_len_prefixed(h, actor);
+    cas::feed_len_prefixed(h, tier);
+    feed_i64_le(h, 1);
+    cas::feed_len_prefixed(h, "");
+    cas::feed_len_prefixed(h, title[..]);
+    cas::feed_len_prefixed(h, summary);
+    cas::feed_len_prefixed(h, "");
+    cas::feed_len_prefixed(h, "");
+    cas::feed_len_prefixed(h, "");
+    feed_i64_le(h, 0);
+    cas::feed_len_prefixed(h, "");
+    feed_i64_le(h, 1); // inc_charter
+    feed_i64_le(h, 250);
+    feed_i64_le(h, 250);
+    feed_i64_le(h, 250);
+    feed_i64_le(h, 150);
+    feed_i64_le(h, 100);
+    feed_i64_le(h, 2); // max_wip
+    feed_i64_le(h, 2); // max_vq
+    feed_i64_le(h, 1); // auto_continue
+    feed_i64_le(h, 1); // phase_close_sync
+    var eh: u8[>..] = [];
+    cas::finish_hex(h, eh);
+
+    out.append("{\"v\":1,\"kind\":\"CHARTER\",\"id\":\"charter:main\",\"rev\":1,\"status\":\"CONTRACTED\",\"actor\":\"human\",\"tier\":\"user\",\"hlc\":1,\"title\":");
+    json::format_string(out, title[..]);
+    out.append(",\"summary\":");
+    json::format_string(out, summary);
+    out.append(",\"weights\":[0.25,0.25,0.25,0.15,0.1],\"wip\":[2,2],\"auto_continue\":true,\"phase_close_sync\":true,\"ev_hash\":");
+    json::format_string(out, eh[..]);
+    out.append("}\n");
 }
 
 fn write_if_new(path: const u8[:], content: const u8[:], force: bool) -> bool, bool {
@@ -107,7 +174,7 @@ fn merge_mcp_json(path: const u8[:], force: bool) -> bool {
 const HOOKS_ANTIGRAVITY_JSON: const u8[:] = "{\n  \"gmem-auto-wake\": {\n    \"SessionStart\": [{\"type\": \"command\", \"command\": \"gmem sdlc hook\", \"timeout\": 10}],\n    \"PreInvocation\": [{\"type\": \"command\", \"command\": \"gmem sdlc hook\", \"timeout\": 10}]\n  }\n}\n";
 const HOOKS_CLAUDE_JSON: const u8[:] = "{\n  \"hooks\": {\n    \"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"gmem sdlc hook\", \"timeout\": 10}]}],\n    \"PostCompact\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"gmem sdlc hook\", \"timeout\": 10}]}]\n  }\n}\n";
 
-fn init_agentic_scaffold(dir: const u8[:], ide: const u8[:], with_skills: bool, global_skills: bool, force: bool) -> i64, bool {
+fn init_agentic_scaffold(dir: const u8[:], name: const u8[:], ide: const u8[:], with_skills: bool, global_skills: bool, force: bool) -> i64, bool {
     var created: i64 = 0;
     var gdir: u8[>..] = []; fs::join(gdir, dir, ".gfork");
     if !fs::make_dirs(gdir[..]) { return 0, false; }
@@ -120,7 +187,20 @@ fn init_agentic_scaffold(dir: const u8[:], ide: const u8[:], with_skills: bool, 
     var p_ga: u8[>..] = []; fs::join(p_ga, gdir[..], ".gitattributes");
     var p_sd: u8[>..] = []; fs::join(p_sd, gdir[..], "sdlc.jsonl");
     let w_ga, ok_ga = write_if_new(p_ga[..], "sdlc.jsonl merge=union eol=lf\nepisodes.roots.jsonl merge=union eol=lf\n", force);
-    let w_sd, ok_sd = write_if_new(p_sd[..], "", false);
+    var seed_sd: u8[>..] = [];
+    format_seed_charter_jsonl(name, seed_sd);
+    // Append-only ledger safety: NEVER clobber an existing non-empty `.gfork/sdlc.jsonl` even under `--force`!
+    var need_sd_write = !file_exists(p_sd[..]);
+    if !need_sd_write {
+        var cur_sd: u8[>..] = [];
+        if read_file(p_sd[..], cur_sd) && trim(cur_sd[..]).len == 0 { need_sd_write = true; }
+    }
+    var w_sd = false;
+    var ok_sd = true;
+    if need_sd_write {
+        w_sd = true;
+        ok_sd = write_file(p_sd[..], seed_sd[..]);
+    }
     if !ok_ga || !ok_sd { return created, false; }
     if w_ga { created += 1; } if w_sd { created += 1; }
 
@@ -178,6 +258,7 @@ fn main() {
     ide.append("antigravity");
     var force = false;
     var agentic = false;
+    var agentic_only = false;
     var with_skills = false;
     var global_skills = false;
     var has_dir = false;
@@ -191,6 +272,7 @@ fn main() {
         if cf == cli::CommonFlag.FormatText { as_json = false; i += 1; continue; }
         if a == "--force" || a == "-f" { force = true; i += 1; continue; }
         if a == "--agentic" { agentic = true; i += 1; continue; }
+        if a == "--agentic-only" { agentic = true; agentic_only = true; i += 1; continue; }
         if a == "--skills" { agentic = true; with_skills = true; i += 1; continue; }
         if a == "--global-skills" { agentic = true; global_skills = true; i += 1; continue; }
         if a == "--ide" {
@@ -207,6 +289,10 @@ fn main() {
         if !has_dir { dir.clear(); dir.append(a); has_dir = true; i += 1; continue; }
         eprint("goose init: unexpected extra argument: ", a); exit(2);
     }
+    if agentic && ide[..] != "antigravity" && ide[..] != "claude" {
+        eprint("goose init: unknown --ide `", ide[..], "` (expected antigravity|claude)");
+        exit(2);
+    }
     if name.len == 0 {
         let base = fs::base(dir[..]);
         if base.len > 0 && base != "." && base != "/" { name.append(base); }
@@ -214,7 +300,7 @@ fn main() {
     }
     if !fs::make_dirs(dir[..]) { eprint("goose init: failed to create directory: ", dir[..]); exit(1); }
     var created: i64 = 0;
-    if !agentic {
+    if !agentic_only {
         var tdir: u8[>..] = [];
         fs::join(tdir, dir[..], "test");
         if !fs::make_dirs(tdir[..]) { eprint("goose init: failed to create test directory: ", tdir[..]); exit(1); }
@@ -234,11 +320,11 @@ fn main() {
             else if c == '$' { esc_name.append("$$"); }
             else { esc_name.push(c); }
         }
-        let s_lib: const u8[:] = "namespace lib;\n\npure fn add(a: i64, b: i64) -> i64 { return a + b; }\n";
+        let s_lib: const u8[:] = "namespace lib;\n\npure fn add(a: i64, b: i64) -> i64\n    requires a >= 0 && b >= 0 && a <= 1000000000 && b <= 1000000000\n    ensures result == a + b && result >= a\n{\n    return a + b;\n}\n";
         var s_main: u8[>..] = [];
         format(s_main, "import std, lib;\n\nfn main() {\n    print(\"hello from ", esc_name[..], ": 2 + 3 = \", lib::add(2, 3));\n}\n");
-        let s_test: const u8[:] = "import std;\nimport lib from \"..\";\n\nexpect lib::add(2, 3) == 5;\n\nfn main() {\n    assert(lib::add(20, 22) == 42);\n    print(\"PASS: main_test\");\n}\n";
-        let s_bld: const u8[:] = "import std, os, proc;\n\nfn main() {\n    let av = args();\n    let task: const u8[:] = if av.len >= 2 { av[1] } else { \"test\" };\n    var gbin: u8[>..] = [];\n    resolve_goose_bin(gbin);\n    if task == \"test\" {\n        let r = proc::run([gbin[..], \"test\", \"test/main_test.goose\"]);\n        write_stdout(r.out[..]); write_stderr(r.err[..]);\n        if r.code != 0 { exit(r.code); }\n        return;\n    }\n    if task == \"run\" {\n        let r = proc::run([gbin[..], \"run\", \"main.goose\"]);\n        write_stdout(r.out[..]); write_stderr(r.err[..]);\n        if r.code != 0 { exit(r.code); }\n        return;\n    }\n    eprint(\"usage: goose do <test|run>\");\n    exit(2);\n}\n";
+        let s_test: const u8[:] = "#platform test;\nimport spec;\nimport lib from \"..\";\n\nexpect lib::add(2, 3) == 5;\n\nfn test_add() {\n    assert(lib::add(20, 22) == 42);\n}\n\n@spec::scenario(\"add_basic\", \"sim\", 4)\nfn scen_add(ctx: spec::ScenarioCtx&) {\n    spec::scenario_then(ctx, \"sum_ok\", lib::add(20, 22) == 42);\n}\n";
+        let s_bld: const u8[:] = "#platform build;\n\nfn run_step(argv: const (const u8[:])[:]) -> i64 {\n    let r = proc::run(argv);\n    write_stdout(r.out[..]); write_stderr(r.err[..]);\n    return r.code;\n}\n\nlet task: const u8[:] = if step_arg == \"default\" { \"test\" } else { step_arg };\nvar gbin: u8[>..] = [];\nresolve_goose_bin(gbin);\nlet gbin_s: const u8[:] = gbin[..];\nif task == \"test\" { return run_step([gbin_s, \"test\", \"test/main_test.goose\"]); }\nif task == \"run\" { return run_step([gbin_s, \"run\", \"main.goose\"]); }\nif task == \"check\" { return run_step([gbin_s, \"check\", \"main.goose\"]); }\nif task == \"build\" { return run_step([gbin_s, \"build\", \"--release\", \"main.goose\"]); }\nif task == \"fmt\" { return run_step([gbin_s, \"format\", \"lib.goose\", \"main.goose\", \"test/main_test.goose\", \"build.goose\"]); }\neprint(\"usage: goose do <test|run|check|build|fmt>\");\nreturn 2;\n";
 
         let w0, ok0 = write_if_new(p_lib[..],  s_lib,     force);
         let w1, ok1 = write_if_new(p_main[..], s_main[..], force);
@@ -246,12 +332,9 @@ fn main() {
         let w3, ok3 = write_if_new(p_bld[..],  s_bld,     force);
         if !ok0 || !ok1 || !ok2 || !ok3 { eprint("goose init: failed writing scaffold files"); exit(1); }
         if w0 { created += 1; } if w1 { created += 1; } if w2 { created += 1; } if w3 { created += 1; }
-    } else {
-        if ide[..] != "antigravity" && ide[..] != "claude" {
-            eprint("goose init: unknown --ide `", ide[..], "` (expected antigravity|claude)");
-            exit(2);
-        }
-        let ac, ok_a = init_agentic_scaffold(dir[..], ide[..], with_skills, global_skills, force);
+    }
+    if agentic {
+        let ac, ok_a = init_agentic_scaffold(dir[..], name[..], ide[..], with_skills, global_skills, force);
         if !ok_a { eprint("goose init --agentic: failed writing agentic scaffold"); exit(1); }
         created += ac;
     }
