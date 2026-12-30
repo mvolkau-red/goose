@@ -10,7 +10,7 @@
 //   goose run tools/doc_serve.goose -- --build <src.goose> --out <dir>
 //   goose run tools/doc_serve.goose -- --serve <src.goose> --port <P> [--once]
 
-import std, os, fs, proc, html, tcp, trace_ir, doc, cli;
+import std, os, fs, proc, html, tcp, trace_ir, doc, cli, json;
 
 // Normalizes CRLF -> LF so `doc.blake3` is byte-for-byte identical across Windows and Linux.
 fn normalize_lf(src: const u8[:], out: u8[>..]&) {
@@ -65,43 +65,192 @@ fn read_next_quoted(line: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
     return read_quoted(line, pos, out);
 }
 
-// Returns the code portion of `line` before any unquoted `//` line comment.
-pure fn strip_line_comment(line: const u8[:]) -> const u8[:] {
+// Reads one comma-or-paren-delimited argument starting at `line[pos..]`:
+// if quoted, decodes `"..."`; otherwise captures the trimmed expression text (e.g. `op.key`).
+fn read_next_arg(line: const u8[:], pos: i64&, out: u8[>..]&) -> bool {
+    out.clear();
+    while pos < line.len && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == ',') { pos += 1; }
+    if pos >= line.len || line[pos] == ')' { return false; }
+    if line[pos] == '"' { return read_quoted(line, pos, out); }
+    var depth: i64 = 0;
     var in_q = false;
-    var i: i64 = 0;
-    while i < line.len {
-        let c = line[i];
+    let s0 = pos;
+    while pos < line.len {
+        let c = line[pos];
         if in_q {
-            if c == '\\' && i + 1 < line.len { i += 2; continue; }
+            if c == '\\' && pos + 1 < line.len { pos += 2; continue; }
             if c == '"' { in_q = false; }
         } else {
             if c == '"' { in_q = true; }
-            else if c == '/' && i + 1 < line.len && line[i + 1] == '/' {
-                return line[..i];
+            else if c == '(' || c == '[' || c == '{' { depth += 1; }
+            else if c == ')' {
+                if depth == 0 { break; }
+                depth -= 1;
+            } else if c == ']' || c == '}' {
+                if depth > 0 { depth -= 1; }
+            } else if c == ',' && depth == 0 {
+                break;
             }
         }
-        i += 1;
+        pos += 1;
     }
-    return line;
+    let tok = trim(line[s0..pos]);
+    if tok.len == 0 { return false; }
+    out.append(tok);
+    return true;
 }
 
-fn flush_scenario(name: const u8[:], tlog: trace_ir::TraceLog&, has_hdr: bool&, md_out: u8[>..]&) -> i64 {
-    if tlog.events.len == 0 { return 0; }
+// Strips `/* ... */` block comments (tracking `in_block` across lines) and `//` line comments.
+fn strip_comments_line(line: const u8[:], in_block: bool&, out: u8[>..]&) {
+    out.clear();
+    var in_q = false;
+    var i: i64 = 0;
+    while i < line.len {
+        if in_block {
+            if line[i] == '*' && i + 1 < line.len && line[i + 1] == '/' {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let c = line[i];
+        if in_q {
+            out.push(c);
+            if c == '\\' && i + 1 < line.len { out.push(line[i + 1]); i += 2; continue; }
+            if c == '"' { in_q = false; }
+            i += 1;
+        } else {
+            if c == '"' { in_q = true; out.push(c); i += 1; }
+            else if c == '/' && i + 1 < line.len && line[i + 1] == '/' { break; }
+            else if c == '/' && i + 1 < line.len && line[i + 1] == '*' { in_block = true; i += 2; }
+            else { out.push(c); i += 1; }
+        }
+    }
+}
+
+fn flush_scenario(name: const u8[:], tier: const u8[:], tlog: trace_ir::TraceLog&,
+                  has_hdr: bool&, md_out: u8[>..]&, is_static: bool = true,
+                  verdict_s: const u8[:] = "") -> i64 {
+    if trace_ir::event_count(tlog) == 0 { return 0; }
     if !has_hdr {
         md_out.append("## Executable `@scenario` Specifications\n\n");
+        if is_static {
+            md_out.append("> [!NOTE] Static fallback (UNEXECUTED) — pass `--exec` or `--traces <dir>` for execution-backed verdicts.\n\n");
+        }
         has_hdr = true;
     }
     let sname = if name.len > 0 { name } else { "scenario" };
-    doc::render_scenario_markdown(sname, "all", tlog, md_out);
-    doc::render_trace_mermaid(sname, tlog, md_out);
+    let stier = if tier.len > 0 { tier } else { "all" };
+    let _ = doc::render_scenario_markdown_cached(sname, stier, tlog, md_out);
+    if verdict_s.len > 0 {
+        format(md_out, "**Execution Verdict:** `", verdict_s, "`\n\n");
+    }
+    let _ = doc::render_trace_mermaid_cached(sname, tlog, md_out);
     md_out.push('\n');
-    tlog.events.clear();
+    trace_ir::clear(tlog);
     return 1;
 }
 
-// Extracts `@doc::section("title", "body")`, `#doc"""..."""`/`doc"""..."""`, and ALL
-// `@spec::scenario("name")` + Given/When/Fault blocks (skipping `//` comments & normalizing LF).
-fn extract_living_sections(raw_src: const u8[:], md_out: u8[>..]&) -> i64 {
+pure fn parse_trace_kind(s: const u8[:]) -> trace_ir::EventKind {
+    if s == "checkpoint" { return trace_ir::EventKind.Checkpoint; }
+    if s == "call" { return trace_ir::EventKind.Call; }
+    if s == "return" { return trace_ir::EventKind.Return; }
+    if s == "send" { return trace_ir::EventKind.Send; }
+    if s == "recv" { return trace_ir::EventKind.Recv; }
+    if s == "commit" { return trace_ir::EventKind.Commit; }
+    if s == "crash" { return trace_ir::EventKind.Crash; }
+    if s == "fault" { return trace_ir::EventKind.Fault; }
+    return trace_ir::EventKind.Note;
+}
+
+// Hydrates living-doc scenario tables + Mermaid diagrams directly from real `gfork.trace.v1` JSONL files (`doc_sec1` CAS!).
+// Preserves per-scenario PASS/FAIL verdicts independently across multi-scenario files (`any_failed` tracks if any failed).
+fn render_traces_dir(traces_dir: const u8[:], md_out: u8[>..]&, any_failed: bool&) -> i64 {
+    any_failed = false;
+    var listing: u8[>..] = [];
+    if !fs::glob(traces_dir, "*.jsonl", listing) || listing.len == 0 { return 0; }
+    var paths: (const u8[:])[>..] = [];
+    each_split(listing[..], '\n') { ln_r =>
+        let p = trim(ln_r);
+        if p.len > 0 && ends_with(p, ".jsonl") { paths.push(p); }
+    };
+    if paths.len == 0 { return 0; }
+    // Deterministic insertion sort by path.
+    for i in 1..paths.len {
+        let cur = paths[i];
+        var j = i - 1;
+        while j >= 0 && compare(paths[j], cur) > 0 {
+            paths[j + 1] = paths[j];
+            j -= 1;
+        }
+        paths[j + 1] = cur;
+    }
+    var count: i64 = 0;
+    var has_hdr = false;
+    var seen_scens: u8[>..] = [];
+    var sb: u8[>..] = [];
+    for fpath in paths {
+        let fname = fs::base(fpath);
+        var raw: u8[>..] = [];
+        if !read_file(fpath, raw) || raw.len == 0 { continue; }
+        var sname: u8[>..] = [];
+        var stier: u8[>..] = [];
+        var sc_ok = true;
+        var has_ok = false;
+        var tlog = trace_ir::TraceLog {};
+        var step_n: u64 = 0;
+        each_split(raw[..], '\n') { ln_r =>
+            let ln = trim(ln_r);
+            if ln.len > 1 && ln[0] == '{' {
+                var kd: u8[>..] = []; var ac: u8[>..] = []; var pr: u8[>..] = []; var lb: u8[>..] = [];
+                var ts: u64 = 0; var lsn: u64 = 0; var tid: u64 = 1; var clsn: u64 = 0;
+                var ev_sn: u8[>..] = []; var ev_tr: u8[>..] = [];
+                var ev_has_ok = false; var ev_ok = true;
+                var jr = json::reader(ln);
+                json::each_member(jr) { k =>
+                    if k == "scenario" { sb.clear(); ev_sn.append(json::read_string(jr, sb)); }
+                    else if k == "tier" { sb.clear(); ev_tr.append(json::read_string(jr, sb)); }
+                    else if k == "ok" { ev_has_ok = true; ev_ok = json::read_bool(jr); }
+                    else if k == "ts" { let v = json::read_int(jr); if v > 0 { ts = v as! u64; } }
+                    else if k == "lsn" { let v = json::read_int(jr); if v > 0 { lsn = v as! u64; } }
+                    else if k == "trace_id" { let v = json::read_int(jr); if v > 0 { tid = v as! u64; } }
+                    else if k == "cause_lsn" { let v = json::read_int(jr); if v > 0 { clsn = v as! u64; } }
+                    else if k == "kind" { sb.clear(); kd.append(json::read_string(jr, sb)); }
+                    else if k == "actor" { sb.clear(); ac.append(json::read_string(jr, sb)); }
+                    else if k == "peer" { sb.clear(); pr.append(json::read_string(jr, sb)); }
+                    else if k == "label" { sb.clear(); lb.append(json::read_string(jr, sb)); }
+                    else { json::skip(jr); }
+                };
+                if json::finish(jr) {
+                    if sname.len == 0 && ev_sn.len > 0 { sname.append(ev_sn[..]); }
+                    if stier.len == 0 && ev_tr.len > 0 { stier.append(ev_tr[..]); }
+                    if ev_has_ok { has_ok = true; if !ev_ok { sc_ok = false; } }
+                    step_n += 1;
+                    trace_ir::record(tlog, if ts > 0 { ts } else { step_n }, if lsn > 0 { lsn } else { step_n },
+                                     if tid > 0 { tid } else { 1 }, step_n,
+                                     parse_trace_kind(kd[..]), ac[..], pr[..], lb[..], 0, clsn);
+                }
+            }
+        };
+        if sname.len == 0 { sname.append(fname[..fname.len - 6]); }
+        let sneed = str("\n", sname[..], "\n");
+        if find(seen_scens[..], sneed[..]) >= 0 { continue; }
+        if seen_scens.len == 0 { seen_scens.push('\n'); }
+        seen_scens.append(sname[..]);
+        seen_scens.push('\n');
+        if has_ok && !sc_ok { any_failed = true; }
+        let verd: const u8[:] = if !has_ok { "EXECUTED" } else if sc_ok { "PASS" } else { "FAIL" };
+        count += flush_scenario(sname[..], if stier.len > 0 { stier[..] } else { "sim" },
+                                tlog, has_hdr, md_out, false, verd);
+    }
+    return count;
+}
+
+// Extracts `@doc::section("title", "body")`, `#doc"""..."""`/`doc"""..."""`, and (when `skip_static_scenarios == false`)
+// ALL `@spec::scenario("name", "tier")` + Given/When/Fault/Then/Budget blocks (skipping `//` & `/* */` comments).
+fn extract_living_sections(raw_src: const u8[:], md_out: u8[>..]&, skip_static_scenarios: bool = false) -> i64 {
     var src_buf: u8[>..] = [];
     normalize_lf(raw_src, src_buf);
     let src = src_buf[..];
@@ -111,10 +260,13 @@ fn extract_living_sections(raw_src: const u8[:], md_out: u8[>..]&) -> i64 {
     var tmp1: u8[>..] = [];
     var tmp2: u8[>..] = [];
     var tmp3: u8[>..] = [];
+    var code_ln: u8[>..] = [];
 
-    // 1. Scan `@doc::section("title", "body")` line-by-line (skipping `//` comments)
+    // 1. Scan `@doc::section("title", "body")` line-by-line (skipping `//` and `/* */` comments)
+    var in_blk1 = false;
     each_split(src, '\n') { raw_line =>
-        let line = strip_line_comment(raw_line);
+        strip_comments_line(raw_line, in_blk1, code_ln);
+        let line = code_ln[..];
         let hit = find(line, "@doc::section(");
         if hit >= 0 {
             var p = hit + 14;
@@ -135,11 +287,13 @@ fn extract_living_sections(raw_src: const u8[:], md_out: u8[>..]&) -> i64 {
         let hit = find(src[p..], "doc\"\"\"");
         if hit < 0 { break; }
         let abs_hit = p + hit;
-        // Skip if preceded by `//` on the same line
+        // Skip if preceded by `//` or `/*` on the same line
         var ls = abs_hit;
         while ls > 0 && src[ls - 1] != '\n' { ls -= 1; }
-        let prefix_code = strip_line_comment(src[ls..abs_hit]);
-        if prefix_code.len != abs_hit - ls {
+        var tmp_blk = false;
+        var pfx_buf: u8[>..] = [];
+        strip_comments_line(src[ls..abs_hit], tmp_blk, pfx_buf);
+        if pfx_buf.len != abs_hit - ls || tmp_blk {
             p = abs_hit + 6;
             continue;
         }
@@ -161,49 +315,126 @@ fn extract_living_sections(raw_src: const u8[:], md_out: u8[>..]&) -> i64 {
         p = body_start + close + 3;
     }
 
-    // 3. Scan ALL `@spec::scenario("name")` + `scenario_given`/`scenario_when`/`scenario_fault` blocks
+    if skip_static_scenarios { return count; }
+
+    // 3. Static fallback scan of `@spec::scenario("name", "tier")` + Given/When/Fault/Then/Budget calls.
     var has_scen_hdr = false;
     var cur_name: u8[>..] = [];
+    var cur_tier: u8[>..] = [];
     var tlog = trace_ir::TraceLog {};
     var step_id: u64 = 0;
+    var in_blk2 = false;
+    var skip_ctx: u8[>..] = [];
 
     each_split(src, '\n') { raw_line =>
-        let line = strip_line_comment(raw_line);
+        strip_comments_line(raw_line, in_blk2, code_ln);
+        let line = code_ln[..];
         let sc = find(line, "@spec::scenario(");
         if sc >= 0 {
-            count += flush_scenario(cur_name[..], tlog, has_scen_hdr, md_out);
+            count += flush_scenario(cur_name[..], cur_tier[..], tlog, has_scen_hdr, md_out, true);
             step_id = 0;
             cur_name.clear();
+            cur_tier.clear();
             var sp = sc + 16;
-            if read_next_quoted(line, sp, tmp1) { cur_name.append(tmp1[..]); }
+            var aidx: i64 = 0;
+            var arg_b: u8[>..] = [];
+            while read_next_arg(line, sp, arg_b) {
+                let s_arg = arg_b[..];
+                if starts_with(s_arg, "name:") || starts_with(s_arg, "name=") {
+                    var np: i64 = 5;
+                    if read_quoted(s_arg, np, tmp1) { cur_name.clear(); cur_name.append(tmp1[..]); }
+                } else if starts_with(s_arg, "tier:") || starts_with(s_arg, "tier=") {
+                    var tp: i64 = 5;
+                    if read_quoted(s_arg, tp, tmp2) { cur_tier.clear(); cur_tier.append(tmp2[..]); }
+                } else if starts_with(s_arg, "seeds:") || starts_with(s_arg, "seeds=") ||
+                          starts_with(s_arg, "req:") || starts_with(s_arg, "req=") ||
+                          starts_with(s_arg, "model:") || starts_with(s_arg, "model=") {
+                    // Named non-name/non-tier arg: skip without shifting positional index.
+                } else {
+                    if aidx == 0 && cur_name.len == 0 { cur_name.append(s_arg); }
+                    else if aidx == 1 && cur_tier.len == 0 { cur_tier.append(s_arg); }
+                    aidx += 1;
+                }
+            }
         }
         let g = find(line, "scenario_given(");
         let w = find(line, "scenario_when(");
         let f = find(line, "scenario_fault(");
+        let fa = find(line, "scenario_fault_after(");
+        let th = find(line, "scenario_then(");
+        let al = find(line, "scenario_always(");
+        let sm = find(line, "scenario_sometimes(");
+        let tb = find(line, "scenario_then_budget(");
+        let ba = find(line, "scenario_budget_auto(");
         if g >= 0 {
             var q = g + 15;
-            if read_next_quoted(line, q, tmp1) && read_next_quoted(line, q, tmp2) {
-                step_id += 1;
-                trace_ir::record(tlog, step_id, step_id, 1, step_id,
-                                 trace_ir::EventKind.Checkpoint, tmp1[..], "", tmp2[..]);
+            if read_next_arg(line, q, skip_ctx) && read_next_arg(line, q, tmp1) {
+                var a2: u8[>..] = [];
+                if read_next_arg(line, q, a2) {
+                    // Distinguish 2-handle `(ctx, tlog, actor, label)` vs 1-handle `(ctx, actor, label)`.
+                    var a3: u8[>..] = [];
+                    if read_next_arg(line, q, a3) {
+                        step_id += 1;
+                        trace_ir::record(tlog, step_id, step_id, 1, step_id,
+                                         trace_ir::EventKind.Checkpoint, a2[..], "", a3[..]);
+                    } else {
+                        step_id += 1;
+                        trace_ir::record(tlog, step_id, step_id, 1, step_id,
+                                         trace_ir::EventKind.Checkpoint, tmp1[..], "", a2[..]);
+                    }
+                }
             }
         } else if w >= 0 {
             var q = w + 14;
-            if read_next_quoted(line, q, tmp1) && read_next_quoted(line, q, tmp2) && read_next_quoted(line, q, tmp3) {
-                step_id += 1;
-                trace_ir::record(tlog, step_id, step_id, 1, step_id,
-                                 trace_ir::EventKind.Call, tmp1[..], tmp2[..], tmp3[..]);
+            if read_next_arg(line, q, skip_ctx) && read_next_arg(line, q, tmp1) && read_next_arg(line, q, tmp2) && read_next_arg(line, q, tmp3) {
+                var a4: u8[>..] = [];
+                if read_next_arg(line, q, a4) {
+                    step_id += 1;
+                    trace_ir::record(tlog, step_id, step_id, 1, step_id,
+                                     trace_ir::EventKind.Call, tmp2[..], tmp3[..], a4[..]);
+                } else {
+                    step_id += 1;
+                    trace_ir::record(tlog, step_id, step_id, 1, step_id,
+                                     trace_ir::EventKind.Call, tmp1[..], tmp2[..], tmp3[..]);
+                }
             }
         } else if f >= 0 {
             var q = f + 15;
-            if read_next_quoted(line, q, tmp1) && read_next_quoted(line, q, tmp2) {
+            if read_next_arg(line, q, skip_ctx) && read_next_arg(line, q, tmp1) && read_next_arg(line, q, tmp2) {
+                var a3: u8[>..] = [];
+                if read_next_arg(line, q, a3) {
+                    step_id += 1;
+                    trace_ir::record(tlog, step_id, step_id, 1, step_id,
+                                     trace_ir::EventKind.Fault, tmp2[..], "", a3[..]);
+                } else {
+                    step_id += 1;
+                    trace_ir::record(tlog, step_id, step_id, 1, step_id,
+                                     trace_ir::EventKind.Fault, tmp1[..], "", tmp2[..]);
+                }
+            }
+        } else if fa >= 0 {
+            var q = fa + 21;
+            if read_next_arg(line, q, skip_ctx) && read_next_arg(line, q, tmp1) && read_next_arg(line, q, tmp2) && read_next_arg(line, q, tmp3) {
                 step_id += 1;
                 trace_ir::record(tlog, step_id, step_id, 1, step_id,
-                                 trace_ir::EventKind.Fault, tmp1[..], "", tmp2[..]);
+                                 trace_ir::EventKind.Fault, tmp1[..], "", str("after ", tmp2[..], ": ", tmp3[..])[..]);
             }
+        } else if th >= 0 || al >= 0 || sm >= 0 {
+            var q = if th >= 0 { th + 14 } else if al >= 0 { al + 16 } else { sm + 19 };
+            let pfx: const u8[:] = if th >= 0 { "then " } else if al >= 0 { "always " } else { "sometimes " };
+            if read_next_arg(line, q, skip_ctx) && read_next_arg(line, q, tmp1) {
+                step_id += 1;
+                trace_ir::record(tlog, step_id, step_id, 1, step_id,
+                                 if sm >= 0 { trace_ir::EventKind.Note } else { trace_ir::EventKind.Commit },
+                                 "assert", "", str(pfx, tmp1[..])[..]);
+            }
+        } else if tb >= 0 || ba >= 0 {
+            step_id += 1;
+            trace_ir::record(tlog, step_id, step_id, 1, step_id,
+                             trace_ir::EventKind.Commit, "budget", "", "budget_gate");
         }
     };
-    count += flush_scenario(cur_name[..], tlog, has_scen_hdr, md_out);
+    count += flush_scenario(cur_name[..], cur_tier[..], tlog, has_scen_hdr, md_out, true);
     return count;
 }
 
@@ -231,23 +462,57 @@ fn render_html_page(target: const u8[:], api_doc: const u8[:], spec_md: const u8
 }
 
 fn build_docs(target: const u8[:], md_out: u8[>..]&, html_out: u8[>..]&, digest_out: u8[>..]&,
-              run_goose_doc: bool = true) -> bool {
+              run_goose_doc: bool = true, do_exec: bool = false, traces_dir: const u8[:] = "") -> bool {
     let src, ok_r = read_file(target);
     if !ok_r || src.len == 0 { return false; }
 
+    var gbin: u8[>..] = [];
+    if run_goose_doc || do_exec { resolve_goose_bin(gbin); }
+
     var api_out: u8[>..] = [];
     if run_goose_doc {
-        var gbin: u8[>..] = [];
-        resolve_goose_bin(gbin);
         var raw_api: u8[>..] = [];
         var err_buf: u8[>..] = [];
         let rc = proc::run3(gbin[..], "doc", target, raw_api, err_buf);
         if rc == 0 { normalize_lf(raw_api[..], api_out); }
     }
 
+    var exec_dir: u8[>..] = [];
+    var eff_traces: u8[>..] = [];
+    eff_traces.append(traces_dir);
+    var exec_failed = false;
+    if do_exec && traces_dir.len == 0 {
+        var td: u8[>..] = [];
+        if temp_dir(td) {
+            fs::join(exec_dir, td[..], str("gfork_doc_exec_", pid(), "_", clock_ns())[..]);
+            if fs::make_dirs(exec_dir[..]) {
+                var eo: u8[>..] = []; var ee: u8[>..] = [];
+                let env_str = str("GOOSE_SCENARIO_TRACE_DIR=", exec_dir[..], "\0");
+                let run_av: (const u8[:])[3] = [gbin[..], "run", target];
+                let rc_exec = proc::run_args(run_av[..], eo, ee, "", env_str[..]);
+                if rc_exec != 0 { exec_failed = true; }
+                eff_traces.clear();
+                eff_traces.append(exec_dir[..]);
+            }
+        }
+    }
+
     md_out.clear();
     format(md_out, "# Living Specification: `", target, "`\n\n");
-    let _ = extract_living_sections(src[..], md_out);
+    var tr_md: u8[>..] = [];
+    var any_tr_fail = false;
+    let tr_cnt = if eff_traces.len > 0 { render_traces_dir(eff_traces[..], tr_md, any_tr_fail) } else { 0 };
+    if exec_dir.len > 0 { let _ = fs::remove_tree(exec_dir[..]); }
+    if traces_dir.len > 0 && tr_cnt == 0 {
+        write_stderr(str("doc_serve: --traces `", traces_dir, "` yielded 0 valid JSONL traces\n")[..]);
+        return false;
+    }
+    if do_exec && exec_failed && (tr_cnt == 0 || !any_tr_fail) {
+        write_stderr(str("doc_serve: --exec failed running `", target, "` outside traced scenarios\n")[..]);
+        return false;
+    }
+    let _ = extract_living_sections(src[..], md_out, tr_cnt > 0);
+    if tr_cnt > 0 { md_out.append(tr_md[..]); }
     if api_out.len > 0 {
         md_out.append("## API Reference (`goose doc`)\n\n```text\n");
         md_out.append(api_out[..]);
@@ -320,6 +585,8 @@ fn main() {
     var build_target: const u8[:] = "";
     var serve_target: const u8[:] = "";
     var out_dir: const u8[:] = "";
+    var traces_dir: const u8[:] = "";
+    var do_exec = false;
     var port: i64 = 0;
     var once = false;
     var do_selftest = false;
@@ -329,13 +596,21 @@ fn main() {
     while i < av.len {
         let cf = cli::parse_common_flag(av[i]);
         if cf == cli::CommonFlag.Help {
-            print("Usage: doc_serve [--self-test | --build <file.goose> --out <dir> | --serve <file.goose> --port <P> [--once]] [--format=text|json|agent]\n");
+            print("Usage: doc_serve [--self-test | --build <file.goose> --out <dir> | --serve <file.goose> --port <P> [--once]] [--exec] [--traces <dir>] [--format=text|json|agent]\n");
             return;
         } else if cf == cli::CommonFlag.SelfTest { do_selftest = true; }
         else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; }
         else if cf == cli::CommonFlag.FormatText { as_json = false; }
         else if av[i] == "--once" { once = true; }
-        else if av[i] == "--build" {
+        else if av[i] == "--exec" { do_exec = true; }
+        else if av[i] == "--traces" {
+            if i + 1 >= av.len || av[i + 1].len == 0 { write_stderr("doc_serve: --traces requires <dir>\n"); exit(2); }
+            traces_dir = av[i + 1];
+            i += 1;
+        } else if starts_with(av[i], "--traces=") {
+            traces_dir = av[i][9..];
+            if traces_dir.len == 0 { write_stderr("doc_serve: --traces requires <dir>\n"); exit(2); }
+        } else if av[i] == "--build" {
             if i + 1 >= av.len || av[i + 1].len == 0 { write_stderr("doc_serve: --build requires <src.goose>\n"); exit(2); }
             build_target = av[i + 1];
             i += 1;
@@ -386,7 +661,7 @@ fn main() {
     var md: u8[>..] = [];
     var page: u8[>..] = [];
     var dig: u8[>..] = [];
-    if !build_docs(target, md, page, dig, true) {
+    if !build_docs(target, md, page, dig, true, do_exec, traces_dir) {
         write_stderr(str("doc_serve: failed to read `", target, "`\n")[..]);
         exit(1);
     }

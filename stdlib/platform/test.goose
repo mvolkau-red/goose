@@ -23,6 +23,18 @@ fn entry(p: Params) {
     for pr in params {
         if pr.fn_ >= 0 && pr.fn_ < has_param.len { has_param[pr.fn_] = true; }
     }
+    var has_spec_scens = false;
+    var has_spec_runner = false;
+    for nv in decl_note_vals() {
+        let tn = decl_str(pool, nv.type_name);
+        if tn == "spec::ScenarioNote" || tn == "ScenarioNote" { has_spec_scens = true; break; }
+    }
+    for f in fns {
+        if decl_str(pool, f.name) == "test_spec_scenarios" { has_spec_runner = true; break; }
+    }
+    if has_spec_scens && !has_spec_runner {
+        emit("#import spec;\n#insert(whole_program, assemble) #run spec::wire_models();\n#check #run spec::check_annotations();\n");
+    }
     var flt_esc: u8[>..] = [];
     ct_escape_quoted(p.filter, flt_esc);
     emit("fn main() {\n");
@@ -54,6 +66,15 @@ fn entry(p: Params) {
             emit("        __ran += 1;\n");
             emit("    }\n");
         }
+    }
+    if has_spec_scens && !has_spec_runner {
+        emit("    if __flt.len == 0 || find(\"test_spec_scenarios\", __flt) >= 0 {\n");
+        emit("        ::test_spec_scenarios();\n");
+        emit("        print(\"PASS: test_spec_scenarios\");\n");
+        emit("        __ran += 1;\n");
+        emit("    } else {\n");
+        emit("        assert(::spec_run_scenarios(__flt));\n");
+        emit("    }\n");
     }
     emit("    print(\"tests: \", __ran, \" passed\");\n");
     emit("}\n");

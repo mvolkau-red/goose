@@ -706,8 +706,8 @@ Inv2 == x < 2
             "import std, spec;\n#import std, spec, tla;\n\n#insert #run tla::emit_skeleton(", tq, "\n", sk_spec, tq, ", \"Proto\");\n\n",
             "@spec::refines(\"Proto::Start\")\nfn do_start(m: Proto_TraceMonitor&) -> bool {\n    return Proto_monitor_step(m, Proto_Action.Start, Proto_Phase.Running);\n}\n\n",
             "@spec::refines(\"Proto::Finish\")\nfn do_finish(m: Proto_TraceMonitor&) -> bool {\n    return Proto_monitor_step(m, Proto_Action.Finish, Proto_Phase.Done);\n}\n\n",
-            "@spec::refines(\"Proto::Cancel\")\nfn do_cancel() {}\n\n",
-            "@spec::refines(\"Proto::NoGuard\")\nfn do_noguard() {}\n\n",
+            "@spec::refines(\"Proto::Cancel\")\nfn do_cancel() -> bool { return Proto_guard(Proto_Phase.Idle, Proto_Action.Cancel); }\n\n",
+            "@spec::refines(\"Proto::NoGuard\")\nfn do_noguard() -> bool { return Proto_guard(Proto_Phase.Idle, Proto_Action.NoGuard); }\n\n",
             "fn main() {\n    assert(Proto_guard(Proto_Phase.Idle, Proto_Action.Start));\n    assert(!Proto_guard(Proto_Phase.Idle, Proto_Action.Finish));\n    assert(Proto_guard(Proto_Phase.Running, Proto_Action.Finish));\n    assert(!Proto_guard(Proto_Phase.Done, Proto_Action.Start));\n    assert(Proto_guard(Proto_Phase.Idle, Proto_Action.Cancel));\n    assert(Proto_guard(Proto_Phase.Running, Proto_Action.Cancel));\n    assert(!Proto_guard(Proto_Phase.Done, Proto_Action.Cancel));\n    assert(!Proto_guard(Proto_Phase.Done, Proto_Action.NoGuard));\n    assert(!Proto_guard(Proto_Phase.Idle, Proto_Action.NoGuard));\n    var mon = Proto_TraceMonitor {};\n    assert(do_start(mon));\n    assert(do_finish(mon));\n    assert(!Proto_monitor_step(mon, Proto_Action.Start, Proto_Phase.Running));\n    assert(!mon.ok && mon.steps == 2);\n}\n")[..]));
         var so1: u8[>..] = []; var se1: u8[>..] = [];
         let src1 = proc::run3(goose[..], "run", sk_ok[..], so1, se1);

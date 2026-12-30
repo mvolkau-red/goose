@@ -380,18 +380,18 @@ fn main() {
     var sk_ok: u8[>..] = [];
     sk_ok.append("import std, spec, tla;\n#import tla;\n");
     format(sk_ok, "#insert #run { let src, ok = read_file(\"", root_norm[..], "/docs/design/gpu_stream.tla\"); assert(ok); tla::emit_skeleton(src[..], \"GpuStream\"); };\n");
-    sk_ok.append("@spec::refines(\"GpuStream::AllocSlot\") fn r_alloc() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::StartH2D\") fn r_sh2d() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::CompleteH2D\") fn r_ch2d() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::StartCompute\") fn r_scmp() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::CompleteCompute\") fn r_ccmp() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::GpuTimeout\") fn r_tout() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::RetireTimedOut\") fn r_ret() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::StartD2H\") fn r_sd2h() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::CompleteD2H\") fn r_cd2h() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::FreeSlot\") fn r_free() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::DropStaleFence\") fn r_drop() {}\n");
-    sk_ok.append("@spec::refines(\"GpuStream::IdleDone\") fn r_idle() {}\n");
+    sk_ok.append("@spec::refines(\"GpuStream::AllocSlot\") fn r_alloc() -> bool { return GpuStream_guard(GpuStream_Phase.FREE, GpuStream_Action.AllocSlot); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::StartH2D\") fn r_sh2d() -> bool { return GpuStream_guard(GpuStream_Phase.HOST, GpuStream_Action.StartH2D); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::CompleteH2D\") fn r_ch2d() -> bool { return GpuStream_guard(GpuStream_Phase.H2D, GpuStream_Action.CompleteH2D); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::StartCompute\") fn r_scmp() -> bool { return GpuStream_guard(GpuStream_Phase.DEV_READY, GpuStream_Action.StartCompute); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::CompleteCompute\") fn r_ccmp() -> bool { return GpuStream_guard(GpuStream_Phase.COMPUTE, GpuStream_Action.CompleteCompute); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::GpuTimeout\") fn r_tout() -> bool { return GpuStream_guard(GpuStream_Phase.COMPUTE, GpuStream_Action.GpuTimeout); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::RetireTimedOut\") fn r_ret() -> bool { return GpuStream_guard(GpuStream_Phase.COMPUTE, GpuStream_Action.RetireTimedOut); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::StartD2H\") fn r_sd2h() -> bool { return GpuStream_guard(GpuStream_Phase.DEV_READY, GpuStream_Action.StartD2H); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::CompleteD2H\") fn r_cd2h() -> bool { return GpuStream_guard(GpuStream_Phase.D2H, GpuStream_Action.CompleteD2H); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::FreeSlot\") fn r_free() -> bool { return GpuStream_guard(GpuStream_Phase.HOST, GpuStream_Action.FreeSlot); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::DropStaleFence\") fn r_drop() -> bool { return GpuStream_guard(GpuStream_Phase.FREE, GpuStream_Action.DropStaleFence); }\n");
+    sk_ok.append("@spec::refines(\"GpuStream::IdleDone\") fn r_idle() -> bool { return GpuStream_guard(GpuStream_Phase.FREE, GpuStream_Action.IdleDone); }\n");
     sk_ok.append("fn main() {\n");
     sk_ok.append("    assert(GpuStream_guard(GpuStream_Phase.FREE, GpuStream_Action.AllocSlot));\n");
     sk_ok.append("    assert(!GpuStream_guard(GpuStream_Phase.HOST, GpuStream_Action.AllocSlot));\n");
@@ -433,7 +433,7 @@ fn main() {
         "TypeOK == /\\\\ kind \\\\in {\\\"state\\\", \\\"meta\\\"} /\\\\ phase \\\\in {\\\"Idle\\\", \\\"Mid\\\", \\\"Done\\\"}\\n",
         "Step == (phase = \\\"Idle\\\" /\\\\ phase' = \\\"Mid\\\") \\\\/ (phase = \\\"Mid\\\" /\\\\ phase' = \\\"Done\\\")\\n",
         "Next == (* PhantomWord *) \\\\/ Step (* 1) \\\\/ FakeAction *)\\n====\\n\", \"CmtProto\");\n",
-        "@spec::refines(\"CmtProto::Step\") fn r_step() {}\n",
+        "@spec::refines(\"CmtProto::Step\") fn r_step() -> bool { return CmtProto_guard(CmtProto_Phase.Idle, CmtProto_Action.Step); }\n",
         "fn main() {\n",
         "    assert(CmtProto_guard(CmtProto_Phase.Idle, CmtProto_Action.Step));\n",
         "    assert(CmtProto_guard(CmtProto_Phase.Mid, CmtProto_Action.Step));\n",

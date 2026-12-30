@@ -7,7 +7,7 @@
 // `sim` trace conformance, Stage 2/3 Z3 refinement injection, and LSP inline badges.
 namespace spec;
 
-import std, os, comptime, sim, trace_ir, app, json;
+import std, os, comptime, sim, trace_ir, app, json, cas, fs;
 
 // ---- Declarative `@spec::*` typed verification note descriptors ----
 struct ModelNote {
@@ -53,15 +53,20 @@ pure fn refines(target: const u8[:] = "", view: const u8[:] = "",
                 hook: const u8[:] = "") -> RefinesNote =
     RefinesNote { target, view, req, ens, hook }
 
-// ---- Temporal property kinds (CTL + LeadsTo over exact state graph) ----
+// ---- Temporal property kinds & fairness (CTL + LeadsTo over exact state graph) ----
 const TEMP_POSSIBLE:   i64 = 1; // CTL: EF p (at least one reachable state satisfies p)
 const TEMP_INEVITABLE: i64 = 2; // CTL: AF p (every path from every initial state reaches p)
 const TEMP_RESETTABLE: i64 = 3; // CTL: AG EF p (from every reachable state, p is reachable)
 const TEMP_LEADSTO:    i64 = 4; // LTL/CTL safety-liveness: AG (p => AF q)
 
+const FAIR_UNFAIR: i64 = 0; // Unfair paths (including single-state stutter self-loops)
+const FAIR_WEAK:   i64 = 1; // Weak fairness (continuously enabled progress beats single-state self-loops)
+const FAIR_STRONG: i64 = 2; // Unsupported (fail-closed)
+
 struct TemporalDesc {
-    name: const u8[:],
-    kind: i64,
+    name:     const u8[:],
+    kind:     i64,
+    fairness: i64 = FAIR_UNFAIR,
 }
 
 struct VerifyOpts {
@@ -256,15 +261,18 @@ fn check_temporals_csr<M>(ss: const ExactStateSet<M>&,
                           rep: VerifyReport&) {
     let n = ss.states.len;
     if n == 0 || temps.len == 0 { return; }
-    // Build reverse CSR graph `rg_off`/`rg_dst` + out-degrees once.
+    // Build reverse CSR graph `rg_off`/`rg_dst` + out-degrees (total and non-self for weak fairness).
     var indeg: i64[>..] = [];
     indeg.resize(n + 1, 0);
     var outdeg: i64[>..] = [];
     outdeg.resize(n, 0);
+    var non_self_outdeg: i64[>..] = [];
+    non_self_outdeg.resize(n, 0);
     for u in 0..n {
         outdeg[u] = g_off[u + 1] - g_off[u];
         for e in g_off[u]..g_off[u + 1] {
             let v = g_dst[e];
+            if v != u { non_self_outdeg[u] += 1; }
             indeg[v + 1] += 1;
         }
     }
@@ -295,6 +303,13 @@ fn check_temporals_csr<M>(ss: const ExactStateSet<M>&,
     for ti in 0..temps.len {
         let tc = temps[ti];
         if !is_selected(select, tc.name) { continue; }
+        if tc.fairness != FAIR_UNFAIR && tc.fairness != FAIR_WEAK {
+            rep.ok = false;
+            rep.failed_kind.clear(); rep.failed_kind.append("temporal_unsupported_fairness");
+            rep.failed_name.clear(); rep.failed_name.append(tc.name);
+            rep.detail.clear(); format(rep.detail, "unsupported temporal fairness mode: ", tc.fairness);
+            return;
+        }
         if tc.kind == TEMP_POSSIBLE || tc.kind == TEMP_RESETTABLE {
             // Backward BFS from {u : p(u)}: EF p requires every initial state `0..n_init` to reach p;
             // AG EF p requires every reachable state `0..n` to reach p.
@@ -327,13 +342,16 @@ fn check_temporals_csr<M>(ss: const ExactStateSet<M>&,
                 }
             }
         } else if tc.kind == TEMP_INEVITABLE || tc.kind == TEMP_LEADSTO {
+            let weak_fair = tc.fairness == FAIR_WEAK;
             // Compute AF target (target = p for INEVITABLE, q for LEADSTO) via backward worklist:
-            // u in AF(T) iff u in T OR (outdeg[u] > 0 && all successors of u are in AF(T)).
+            // Under unfair semantics: u in AF(T) iff u in T OR (outdeg[u] > 0 && all successors in AF(T)).
+            // Under weak fairness: a single-state stutter self-loop u -> u cannot block continuously enabled
+            // progress edges u -> v (v != u); multi-state cycles in V \ T still fail soundly!
             q.clear();
             for u in 0..n {
                 let b = ::spec_temp(ss.states[u], ti, tc.kind == TEMP_LEADSTO);
                 sat[u] = b;
-                rem[u] = outdeg[u];
+                rem[u] = if weak_fair && non_self_outdeg[u] > 0 { non_self_outdeg[u] } else { outdeg[u] };
                 if b { q.push(u); }
             }
             var hd: i64 = 0;
@@ -341,6 +359,7 @@ fn check_temporals_csr<M>(ss: const ExactStateSet<M>&,
                 let v = q[hd]; hd += 1;
                 for e in rg_off[v]..rg_off[v + 1] {
                     let u = rg_dst[e];
+                    if weak_fair && u == v && non_self_outdeg[u] > 0 { continue; }
                     if !sat[u] {
                         rem[u] -= 1;
                         if rem[u] == 0 {
@@ -664,6 +683,16 @@ fn has_struct(pool: const u8[:], sts: const DeclStruct[:], qname: const u8[:]) -
     return false;
 }
 
+fn has_enum_variant(pool: const u8[:], vars: const DeclVariant[:],
+                    ename: const u8[:], vname: const u8[:]) -> bool {
+    for v in vars {
+        if sym_matches(decl_str(pool, v.owner), ename) && decl_str(pool, v.name) == vname {
+            return true;
+        }
+    }
+    return false;
+}
+
 pure fn find_last_sep(s: const u8[:]) -> i64 {
     var last: i64 = -1;
     var i: i64 = 0;
@@ -717,6 +746,7 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
     // 2. Validate `@spec::refines` notes, inject Z3 refinement contracts & optional Stage 3 trace hooks.
     let params = decl_params();
     let rets = decl_rets();
+    let vars = decl_variants();
     let refs = notes<RefinesNote>(pool[..]);
     for r in refs {
         let fpath, fline = find_fn_loc(pool[..], fns[..], locs[..], r.owner);
@@ -724,24 +754,32 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
             check_error(fpath, fline, str("@spec::refines on `", r.owner, "` missing target action"));
             continue;
         }
-        // Accept either a direct function target (`ns::act` / `act`) or `Model::action` (`ns::Model::action`).
+        // Accept a direct fn target (`ns::act`), `@spec::model` (`Model::act`), or `tla::emit_skeleton` (`Mod_TraceMonitor` + `Mod_Action.Act`).
         var abs_fn: const u8[:] = r.val.target;
+        var is_skeleton_target = false;
         if !has_fn(pool[..], fns[..], r.val.target) {
             let sep = find_last_sep(r.val.target);
             if sep > 0 {
                 let mname = r.val.target[..sep];
                 let aname = r.val.target[sep + 2..];
-                if !has_struct(pool[..], sts[..], mname) {
-                    check_error(fpath, fline,
-                                str("@spec::refines on `", r.owner, "` references unknown model `", mname, "`"));
-                    continue;
+                let sk_mon = str(mname, "_TraceMonitor");
+                let sk_act = str(mname, "_Action");
+                if has_struct(pool[..], sts[..], sk_mon[..]) &&
+                   has_enum_variant(pool[..], vars[..], sk_act[..], aname) {
+                    is_skeleton_target = true;
+                } else {
+                    if !has_struct(pool[..], sts[..], mname) {
+                        check_error(fpath, fline,
+                                    str("@spec::refines on `", r.owner, "` references unknown model `", mname, "`"));
+                        continue;
+                    }
+                    if !has_fn(pool[..], fns[..], aname) {
+                        check_error(fpath, fline,
+                                    str("@spec::refines on `", r.owner, "` references unknown action `", aname, "`"));
+                        continue;
+                    }
+                    abs_fn = aname;
                 }
-                if !has_fn(pool[..], fns[..], aname) {
-                    check_error(fpath, fline,
-                                str("@spec::refines on `", r.owner, "` references unknown action `", aname, "`"));
-                    continue;
-                }
-                abs_fn = aname;
             } else {
                 check_error(fpath, fline,
                             str("@spec::refines on `", r.owner, "` references unknown action `", r.val.target, "`"));
@@ -759,7 +797,7 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
         var auto_verdi = false;
         if r.val.ens.len > 0 {
             ct_add_ensures(r.owner, r.val.ens);
-        } else if r.val.view.len > 0 {
+        } else if r.val.view.len > 0 && !is_skeleton_target {
             // Stage 43E (`CP-140b`): Auto-emit Verdi commuting-diagram Z3 `ensures`:
             //   `view(result) == abs_step(view(c))` when impl, abs, and view are total 1-arg -> 1-ret fns!
             var impl_fi: i64 = -1;
@@ -814,11 +852,61 @@ fn check_annotations(badge_summary: const u8[:] = "", enable_hooks: bool = false
         }
     }
 
-    // 3. Emit LSP inlay badges on `@spec::scenario` functions.
+    // 3. Fail-closed validation of `@spec::temporal` kind & fairness.
+    let temps = notes<TemporalNote>(pool[..]);
+    for tp in temps {
+        let fpath, fline = find_fn_loc(pool[..], fns[..], locs[..], tp.owner);
+        if ct_temp_kind_const(tp.val.kind).len == 0 {
+            check_error(fpath, fline,
+                        str("@spec::temporal on `", tp.owner, "` has unknown kind `", tp.val.kind,
+                            "` (expected Possible|Inevitable|Resettable|LeadsTo)"));
+        }
+        let fc = ct_temp_fairness_const(tp.val.fairness);
+        if fc.len == 0 || fc == "spec::FAIR_STRONG" {
+            check_error(fpath, fline,
+                        str("@spec::temporal on `", tp.owner, "` has unsupported fairness `", tp.val.fairness,
+                            "` (supported: None|Unfair|Weak)"));
+        }
+    }
+
+    // 4. Validate `@spec::scenario` metadata & emit LSP inlay badges.
     let scens = notes<ScenarioNote>(pool[..]);
+    var seen_scens: (const u8[:])[>..] = [];
     for sc in scens {
+        let fpath, fline = find_fn_loc(pool[..], fns[..], locs[..], sc.owner);
         let lbl = if sc.val.name.len > 0 { sc.val.name } else { sc.owner };
-        ct_badge_sym(sc.owner, str("@scenario(", lbl, ", tier=", sc.val.tier, ")")[..]);
+        if !valid_tier_str(sc.val.tier) {
+            check_error(fpath, fline,
+                        str("@spec::scenario on `", sc.owner, "` has invalid tier `", sc.val.tier,
+                            "` (expected all|model|sim|live|browser)"));
+        }
+        if sc.val.seeds < 1 {
+            check_error(fpath, fline,
+                        str("@spec::scenario on `", sc.owner, "` requires seeds >= 1 (got ", sc.val.seeds, ")"));
+        }
+        if sc.val.model.len > 0 && !has_struct(pool[..], sts[..], sc.val.model) &&
+           !has_struct(pool[..], sts[..], str(sc.val.model, "_TraceMonitor")[..]) {
+            check_error(fpath, fline,
+                        str("@spec::scenario on `", sc.owner, "` references unknown model `", sc.val.model, "`"));
+        }
+        var dup_sc = false;
+        for ss in seen_scens { if ss == lbl { dup_sc = true; break; } }
+        if dup_sc {
+            check_error(fpath, fline, str("duplicate @spec::scenario name `", lbl, "`"));
+        } else {
+            seen_scens.push(lbl);
+        }
+        let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], sc.owner);
+        let p0_ok = npar == 0 || ct_is_mut_scenario_ctx(p0, npar);
+        if !p0_ok {
+            check_error(fpath, fline,
+                        str("@spec::scenario fn `", sc.owner, "` must take () or (ctx: spec::ScenarioCtx&)"));
+        }
+        var badge: u8[>..] = [];
+        format(badge, "@scenario(", lbl, ", tier=", sc.val.tier);
+        if sc.val.seeds > 1 { format(badge, ", seeds=", sc.val.seeds); }
+        badge.push(')');
+        ct_badge_sym(sc.owner, badge[..]);
     }
 }
 
@@ -836,6 +924,14 @@ pure fn ct_strip_ref_ty(raw: const u8[:]) -> const u8[:] {
     let s1 = if s0.len >= 6 && s0[..6] == "const " { ct_trim(s0[6..]) } else { s0 };
     if s1.len > 0 && s1[s1.len - 1] == '&' { return ct_trim(s1[..s1.len - 1]); }
     return s1;
+}
+
+pure fn ct_is_mut_scenario_ctx(raw: const u8[:], npar: i64) -> bool {
+    if npar != 1 { return false; }
+    let s0 = ct_trim(raw);
+    if s0.len == 0 || s0[s0.len - 1] != '&' { return false; }
+    if s0.len >= 6 && s0[..6] == "const " { return false; }
+    return sym_matches(ct_strip_ref_ty(s0), "ScenarioCtx");
 }
 
 pure fn ct_ty_matches_model(fn_owner: const u8[:], param_ty: const u8[:], model_qname: const u8[:]) -> bool {
@@ -903,18 +999,39 @@ pure fn ct_temp_kind_const(kind: const u8[:]) -> const u8[:] {
     if kind == "Possible" { return "spec::TEMP_POSSIBLE"; }
     if kind == "Inevitable" { return "spec::TEMP_INEVITABLE"; }
     if kind == "Resettable" { return "spec::TEMP_RESETTABLE"; }
-    return "spec::TEMP_LEADSTO";
+    if kind == "LeadsTo" { return "spec::TEMP_LEADSTO"; }
+    return "";
+}
+
+pure fn ct_temp_fairness_const(fairness: const u8[:]) -> const u8[:] {
+    if fairness.len == 0 || fairness == "None" || fairness == "Unfair" { return "spec::FAIR_UNFAIR"; }
+    if fairness == "Weak" { return "spec::FAIR_WEAK"; }
+    if fairness == "Strong" { return "spec::FAIR_STRONG"; }
+    return "";
+}
+
+fn ct_fn_returns_bool(pool: const u8[:], fns: const DeclFn[:], rets: const DeclRet[:], qname: const u8[:]) -> bool {
+    for fi in 0..fns.len {
+        if decl_str(pool, fns[fi].name) != qname { continue; }
+        for r in rets {
+            if r.fn_ == fi { return decl_str(pool, r.ty) == "bool"; }
+        }
+        return false;
+    }
+    return false;
 }
 
 fn wire_models() {
     let pool = decl_pool();
     let fns = decl_fns();
     let params = decl_params();
+    let rets = decl_rets();
     let models = notes<ModelNote>(pool[..]);
     let acts = notes<ActionNote>(pool[..]);
     let invs = notes<InvariantNote>(pool[..]);
     let wits = notes<SometimesNote>(pool[..]);
     let temps = notes<TemporalNote>(pool[..]);
+    let scens = notes<ScenarioNote>(pool[..]);
 
     var out: u8[>..] = [];
     out.append("#import spec;\n");
@@ -999,20 +1116,26 @@ fn wire_models() {
         }
 
         let mshort = ct_short_name(mq);
+        var short_dups: i64 = 0;
+        for om in models {
+            if om.owner.len > 0 && om.owner != mq && ct_short_name(om.owner) == mshort {
+                short_dups += 1;
+                break;
+            }
+        }
         var vname = str(mshort, "_verify");
         let v_needle = str("\n", vname, "\n");
         let v_taken_in_run = find_bytes(seen_vnames[..], v_needle[..]) >= 0;
-        let v_already_def  = ct_has_root_fn(pool[..], fns[..], vname[..]);
-        if v_taken_in_run {
-            // Disambiguate cross-namespace same-short-name models (`ns_a::State` vs `ns_b::State`).
+        if short_dups > 0 || v_taken_in_run {
+            // Disambiguate cross-namespace same-short-name models deterministically (`ns_a__State_verify` & `ns_b__State_verify`).
             vname.clear();
             ct_sanitize_qname(mq, vname);
             vname.append("_verify");
         }
-        if !v_already_def && !ct_has_root_fn(pool[..], fns[..], vname[..]) {
-            if seen_vnames.len == 0 { seen_vnames.push('\n'); }
-            seen_vnames.append(vname[..]);
-            seen_vnames.push('\n');
+        if seen_vnames.len == 0 { seen_vnames.push('\n'); }
+        seen_vnames.append(vname[..]);
+        seen_vnames.push('\n');
+        if !ct_has_root_fn(pool[..], fns[..], vname[..]) {
             format(out, "fn ::", vname, "(rep: spec::VerifyReport&) {\n");
             format(out, "    let inits: ", mq, "[1] = [", mq, " {}];\n");
             format(out, "    let acts: (const u8[:])[", m_acts.len, "] = [");
@@ -1043,15 +1166,108 @@ fn wire_models() {
                 if k > 0 { out.append(", "); }
                 let tv = temps[m_temps[k]];
                 let tnm = if tv.val.name.len > 0 { tv.val.name } else { ct_short_name(tv.owner) };
+                let kc = ct_temp_kind_const(tv.val.kind);
+                let fc = ct_temp_fairness_const(tv.val.fairness);
+                if kc.len == 0 {
+                    fail(str("@spec::temporal on `", tv.owner, "` has unknown kind `", tv.val.kind, "`"), "<spec::wire_models>", 1);
+                }
+                if fc.len == 0 || fc == "spec::FAIR_STRONG" {
+                    fail(str("@spec::temporal on `", tv.owner, "` has unsupported fairness `", tv.val.fairness, "`"), "<spec::wire_models>", 1);
+                }
                 out.append("spec::TemporalDesc { name: \"");
                 ct_escape_quoted(tnm, out);
-                format(out, "\", kind: ", ct_temp_kind_const(tv.val.kind), " }");
+                format(out, "\", kind: ", kc, ", fairness: ", fc, " }");
             }
             out.append("];\n");
             format(out, "    spec::verify_exact(inits[..], acts[..], invs[..], wits[..], temps[..],\n");
             format(out, "        spec::VerifyOpts { check_deadlock: true, check_coverage: true, check_temporal: ",
                    if m_temps.len > 0 { "true" } else { "false" }, ", progress_every: 0, .. }, rep);\n}\n");
         }
+    }
+
+    // Synthesize zero-C++ `@spec::scenario` runner (`::spec_run_scenarios` + `::test_spec_scenarios`).
+    // Guarded with `#if !BUILD_RELEASE` so `--release` pays 0.0% code/runtime tax.
+    // Fail closed on invalid tier, seeds < 1, duplicate names, or unsupported fn signatures!
+    if !ct_has_root_fn(pool[..], fns[..], "spec_run_scenarios") {
+        out.append("fn ::spec_run_scenarios(filter: const u8[:] = \"\", tier_filter: const u8[:] = \"\", trace_dir: const u8[:] = \"\") -> bool {\n");
+        out.append("    let _ = filter; let _ = tier_filter; let _ = trace_dir;\n");
+        out.append("    #if !BUILD_RELEASE {\n");
+        if scens.len > 0 {
+            out.append("        var __all_ok = true;\n");
+            var seen_wm_scens: (const u8[:])[>..] = [];
+            for si in 0..scens.len {
+                let sc = scens[si];
+                let lbl = if sc.val.name.len > 0 { sc.val.name } else { sc.owner };
+                if !valid_tier_str(sc.val.tier) {
+                    fail(str("@spec::scenario on `", sc.owner, "` has invalid tier `", sc.val.tier,
+                             "` (expected all|model|sim|live|browser)"), "<spec::wire_models>", 1);
+                }
+                if sc.val.seeds < 1 {
+                    fail(str("@spec::scenario on `", sc.owner, "` requires seeds >= 1 (got ", sc.val.seeds, ")"),
+                         "<spec::wire_models>", 1);
+                }
+                var dup_w = false;
+                for sw in seen_wm_scens { if sw == lbl { dup_w = true; break; } }
+                if dup_w {
+                    fail(str("duplicate @spec::scenario name `", lbl, "`"), "<spec::wire_models>", 1);
+                }
+                seen_wm_scens.push(lbl);
+                let seeds = sc.val.seeds;
+                let p0, npar = ct_fn_param0_ty(pool[..], fns[..], params[..], sc.owner);
+                let is_ctx = ct_is_mut_scenario_ctx(p0, npar);
+                let is_legacy = npar == 0;
+                if !is_ctx && !is_legacy {
+                    fail(str("@spec::scenario fn `", sc.owner, "` must take () or (ctx: spec::ScenarioCtx&)"),
+                         "<spec::wire_models>", 1);
+                }
+                out.append("        if (filter.len == 0 || find(\"");
+                ct_escape_quoted(lbl, out);
+                out.append("\", filter) >= 0) && (tier_filter.len == 0 || tier_filter == \"all\" || \"");
+                ct_escape_quoted(sc.val.tier, out);
+                out.append("\" == \"all\" || \"");
+                ct_escape_quoted(sc.val.tier, out);
+                out.append("\" == tier_filter) {\n");
+                if is_ctx {
+                    out.append("            var __ap: u8[>..] = []; var __ao: i64[>..] = []; var __al: i64[>..] = []; var __ah: i64[>..] = [];\n");
+                    out.append("            var __sc_ok = true; var __ctx = spec::ScenarioCtx {};\n");
+                    format(out, "            for __sd in 0..", seeds, " {\n");
+                    out.append("                spec::scenario_begin(__ctx, \"");
+                    ct_escape_quoted(lbl, out);
+                    out.append("\", spec::parse_tier(\"");
+                    ct_escape_quoted(sc.val.tier, out);
+                    out.append("\"), (1 + __sd) as! u64, \"");
+                    ct_escape_quoted(sc.val.req, out);
+                    out.append("\");\n");
+                    format(out, "                ", sc.owner, "(__ctx);\n");
+                    out.append("                spec::scenario_merge_sometimes(__ap, __ao, __al, __ah, __ctx);\n");
+                    out.append("                if !spec::scenario_ok(__ctx) { __sc_ok = false; if __ctx.fail_msg.len > 0 { print(\"SCENARIO FAIL: \", __ctx.fail_msg[..]); } else { print(\"SCENARIO FAIL: ");
+                    ct_escape_quoted(lbl, out);
+                    out.append(" (0 assertions passed)\"); } break; }\n");
+                    out.append("            }\n");
+                    out.append("            var __serr: u8[>..] = [];\n");
+                    out.append("            if __sc_ok && !spec::scenario_check_sometimes_agg(__ap[..], __ao[..], __al[..], __ah[..], \"");
+                    ct_escape_quoted(lbl, out);
+                    out.append("\", __serr) { __sc_ok = false; print(\"SCENARIO FAIL: \", __serr[..]); }\n");
+                    out.append("            spec::scenario_write_trace_if_requested(__ctx, trace_dir, 0, if __sc_ok { 1 } else { 0 });\n");
+                    out.append("            spec::scenario_write_receipt_if_requested(__ctx, \"");
+                    ct_escape_quoted(sc.val.req, out);
+                    out.append("\", __sc_ok, trace_dir);\n");
+                    out.append("            if !__sc_ok { __all_ok = false; }\n");
+                } else {
+                    if ct_fn_returns_bool(pool[..], fns[..], rets[..], sc.owner) {
+                        format(out, "            if !", sc.owner, "() { __all_ok = false; }\n");
+                    } else {
+                        format(out, "            ", sc.owner, "();\n");
+                    }
+                }
+                out.append("        }\n");
+            }
+            out.append("        return __all_ok;\n");
+        }
+        out.append("    }\n    return true;\n}\n");
+    }
+    if !ct_has_root_fn(pool[..], fns[..], "test_spec_scenarios") {
+        out.append("fn ::test_spec_scenarios() { #if !BUILD_RELEASE { assert(::spec_run_scenarios()); } }\n");
     }
 
     // Auto-invoke `doc::verify()` at most once when `doc` is imported (idempotent across multiple `wire_models()` calls).
@@ -1067,34 +1283,57 @@ pure fn p() -> app::Plugin {
         import_mod:    "spec",
         assemble_call: "spec::wire_models()",
         check_call:    "spec::check_annotations()",
+        test_call:     "::test_spec_scenarios()",
+        sim_call:      "assert(::spec_run_scenarios(\"\", \"sim\"))",
     };
 }
 
 // ============================================================================
-// Stage 38B: 3-Tier `@scenario` Over Single `Model` Protocol (Axiom A4)
-//            + `ChaosDriver` (F2 `SimFaultClock`) + `BudgetSnapshot` + `#extract`
+// Stage 38B + 53C-SCENARIO-SINGULARITY: Executable `@spec::scenario`
+//   Flat TraceEvent+ev_pool in `ScenarioCtx` (no nested `root struct`), 1-ctx
+//   ergonomic verbs (10L -> 3L), `ScenarioTier.Browser`, Antithesis `always`/
+//   `sometimes` + `sim::swarm_init`, Reynard `cause_lsn` + `fault_after`,
+//   auto `elapsed_ms`/`rss_delta_kib`, `TraceMonitor<M>` bridge, Mermaid
+//   living contract `scenario_then_sequence`, `gfork.trace.v1` + `gfork.receipt.v1`.
 // ============================================================================
 
 struct ScenarioNote {
-    name: const u8[:] = "",
-    tier: const u8[:] = "all",
+    name:  const u8[:] = "",
+    tier:  const u8[:] = "all",
+    seeds: i64         = 1,
+    req:   const u8[:] = "",
+    model: const u8[:] = "",
 }
 
-pure fn scenario(name: const u8[:] = "", tier: const u8[:] = "all") -> ScenarioNote {
-    return ScenarioNote { name: name, tier: tier };
+pure fn scenario(name: const u8[:] = "", tier: const u8[:] = "all", seeds: i64 = 1,
+                 req: const u8[:] = "", model: const u8[:] = "") -> ScenarioNote {
+    return ScenarioNote { name: name, tier: tier, seeds: seeds, req: req, model: model };
 }
 
 enum ScenarioTier {
     Model,
     Sim,
     Live,
+    Browser,
 }
 
 pure fn tier_name(t: ScenarioTier) -> const u8[:] = match t {
-    .Model => "model",
-    .Sim   => "sim",
-    .Live  => "live",
+    .Model   => "model",
+    .Sim     => "sim",
+    .Live    => "live",
+    .Browser => "browser",
 };
+
+pure fn parse_tier(s: const u8[:]) -> ScenarioTier {
+    if s == "model" { return ScenarioTier.Model; }
+    if s == "live" { return ScenarioTier.Live; }
+    if s == "browser" { return ScenarioTier.Browser; }
+    return ScenarioTier.Sim;
+}
+
+pure fn valid_tier_str(s: const u8[:]) -> bool {
+    return s == "all" || s == "model" || s == "sim" || s == "live" || s == "browser";
+}
 
 // Deterministic fault/latency chaos driver layered directly over F2 `sim::SimFaultClock`.
 struct ChaosDriver {
@@ -1143,6 +1382,8 @@ struct BudgetSnapshot {
     rpo_lost_lsns:   i64 = 0,
     rpo_lost_bytes:  i64 = 0,
     rpo_lost_ms:     i64 = 0,
+    // Stage 53C: Process peak-RSS delta telemetry (KiB).
+    rss_delta_kib:   i64 = 0,
 }
 
 struct BudgetLimits {
@@ -1155,6 +1396,7 @@ struct BudgetLimits {
     max_rpo_lost_lsns:   i64 = -1,
     max_rpo_lost_bytes:  i64 = -1,
     max_rpo_lost_ms:     i64 = -1,
+    max_rss_delta_kib:   i64 = -1,
 }
 
 pure fn budget_within(snap: BudgetSnapshot, lim: BudgetLimits) -> bool {
@@ -1167,23 +1409,88 @@ pure fn budget_within(snap: BudgetSnapshot, lim: BudgetLimits) -> bool {
     if lim.max_rpo_lost_lsns >= 0 && (snap.rpo_lost_lsns < 0 || snap.rpo_lost_lsns > lim.max_rpo_lost_lsns) { return false; }
     if lim.max_rpo_lost_bytes >= 0 && (snap.rpo_lost_bytes < 0 || snap.rpo_lost_bytes > lim.max_rpo_lost_bytes) { return false; }
     if lim.max_rpo_lost_ms >= 0 && (snap.rpo_lost_ms < 0 || snap.rpo_lost_ms > lim.max_rpo_lost_ms) { return false; }
+    if lim.max_rss_delta_kib >= 0 && (snap.rss_delta_kib < 0 || snap.rss_delta_kib > lim.max_rss_delta_kib) { return false; }
     return true;
 }
 
-// Executable 3-tier `@scenario` runner context unifying Given/When/Then assertions,
-// `ChaosDriver` fault schedules, `BudgetSnapshot` gates, and `trace_ir::TraceLog` capture.
+// Executable 4-tier `@scenario` runner context unifying Given/When/Then assertions,
+// `ChaosDriver` fault schedules, `BudgetSnapshot` gates, Antithesis `always`/`sometimes`,
+// Reynard `cause_lsn` lineage, and flat embedded `trace_ir::TraceEvent` capture (0 nested `root struct`!).
 root struct ScenarioCtx {
-    tier:     ScenarioTier = ScenarioTier.Sim,
-    name:     u8[>..]      = [],
-    chaos:    ChaosDriver  = ChaosDriver {},
-    steps:    i64          = 0,
-    passed:   i64          = 0,
-    failed:   i64          = 0,
-    fail_msg: u8[>..]      = [],
+    tier:          ScenarioTier          = ScenarioTier.Sim,
+    name:          u8[>..]               = [],
+    chaos:         ChaosDriver           = ChaosDriver {},
+    steps:         i64                   = 0,
+    passed:        i64                   = 0,
+    failed:        i64                   = 0,
+    fail_msg:      u8[>..]               = [],
+    // Flat embedded trace buffer (POD `TraceEvent` + byte pool — never nested `root struct`).
+    events:        trace_ir::TraceEvent[>..] = [],
+    ev_pool:       u8[>..]               = [],
+    last_lsn:      u64                   = 0,
+    trace_id:      u64                   = 1,
+    seed:          u64                   = 1,
+    swarm_mask:    u64                   = 0,
+    start_ns:      i64                   = 0,
+    start_rss_kib: i64                   = 0,
+    req_id:        u8[>..]               = [],
+    // Antithesis `sometimes` probe hits for this run.
+    some_pool:     u8[>..]               = [],
+    some_off:      i64[>..]              = [],
+    some_len:      i64[>..]              = [],
+    some_hits:     i64[>..]              = [],
+}
+
+fn ctx_pool_add(pool: u8[>..]&, s: const u8[:]) -> i64, i64 {
+    if s.len == 0 { return 0, 0; }
+    let off = pool.len;
+    pool.append(s);
+    return off, s.len;
+}
+
+fn ctx_record(ctx: ScenarioCtx&, kind: trace_ir::EventKind, actor: const u8[:],
+              peer: const u8[:], label: const u8[:], cause_override: u64 = 0) -> u64 {
+    ctx.steps += 1;
+    let lsn = ctx.steps as! u64;
+    let cause = if cause_override > 0 { cause_override } else { ctx.last_lsn };
+    let tid: u64 = if ctx.trace_id > 0 { ctx.trace_id } else { 1 };
+    var ts_ms: u64 = 0;
+    if ctx.chaos.fc.now_ms > 0 {
+        ts_ms = ctx.chaos.fc.now_ms as! u64;
+    } else if ctx.start_ns > 0 {
+        let dt = clock_ns() - ctx.start_ns;
+        ts_ms = if dt > 0 { (dt / 1000000) as! u64 } else { lsn };
+    } else {
+        ts_ms = lsn;
+    }
+    let ao, al = ctx_pool_add(ctx.ev_pool, actor);
+    let po, pl = ctx_pool_add(ctx.ev_pool, peer);
+    let lo, ll = ctx_pool_add(ctx.ev_pool, label);
+    ctx.events.push(trace_ir::TraceEvent {
+        ts: ts_ms,
+        lsn: lsn,
+        trace_id: tid,
+        span_id: lsn,
+        cause_lsn: cause,
+        kind: kind,
+        actor_off: ao,
+        actor_len: al,
+        peer_off: po,
+        peer_len: pl,
+        label_off: lo,
+        label_len: ll,
+    });
+    ctx.last_lsn = lsn;
+    return lsn;
+}
+
+fn ctx_append_fail(ctx: ScenarioCtx&, msg: const u8[:]) {
+    if ctx.fail_msg.len > 0 { ctx.fail_msg.append("; "); }
+    ctx.fail_msg.append(msg);
 }
 
 fn scenario_begin(ctx: ScenarioCtx&, name: const u8[:], tier: ScenarioTier = ScenarioTier.Sim,
-                  seed: u64 = 1) {
+                  seed: u64 = 1, req: const u8[:] = "") {
     ctx.tier = tier;
     ctx.name.clear();
     ctx.name.append(name);
@@ -1192,66 +1499,374 @@ fn scenario_begin(ctx: ScenarioCtx&, name: const u8[:], tier: ScenarioTier = Sce
     ctx.passed = 0;
     ctx.failed = 0;
     ctx.fail_msg.clear();
+    ctx.events.clear();
+    ctx.ev_pool.clear();
+    ctx.last_lsn = 0;
+    ctx.seed = seed;
+    let eff_seed: u64 = if seed > 0 { seed } else { 1 };
+    ctx.trace_id = eff_seed;
+    var sw = sim::Sim {};
+    sim::init_seed(sw, eff_seed, 1000);
+    ctx.swarm_mask = sim::swarm_init(sw, 8);
+    ctx.start_ns = clock_ns();
+    ctx.start_rss_kib = proc_peak_rss_kib_raw(pid());
+    ctx.req_id.clear();
+    ctx.req_id.append(req);
+    ctx.some_pool.clear();
+    ctx.some_off.clear();
+    ctx.some_len.clear();
+    ctx.some_hits.clear();
 }
 
+// 1-handle ergonomic verbs (preferred: 10L -> 3L, flat TraceEvent capture + Reynard cause_lsn).
+fn scenario_given(ctx: ScenarioCtx&, actor: const u8[:], label: const u8[:]) {
+    let _ = ctx_record(ctx, trace_ir::EventKind.Checkpoint, actor, "", label);
+}
+
+fn scenario_when(ctx: ScenarioCtx&, actor: const u8[:], peer: const u8[:], label: const u8[:]) {
+    let _ = ctx_record(ctx, trace_ir::EventKind.Call, actor, peer, label);
+}
+
+fn scenario_fault(ctx: ScenarioCtx&, actor: const u8[:], label: const u8[:]) {
+    let _ = ctx_record(ctx, trace_ir::EventKind.Fault, actor, "", label);
+}
+
+// Legacy 2-handle overloads (100% backward compatible, now with real cause_lsn + non-zero ts/trace_id!).
 fn scenario_given(ctx: ScenarioCtx&, tlog: trace_ir::TraceLog&, actor: const u8[:], label: const u8[:]) {
-    ctx.steps += 1;
-    trace_ir::record(tlog, ctx.chaos.fc.now_ms as! u64, ctx.steps as! u64, 1, ctx.steps as! u64,
-                     trace_ir::EventKind.Checkpoint, actor, "", label);
+    let prev = ctx.last_lsn;
+    let lsn = ctx_record(ctx, trace_ir::EventKind.Checkpoint, actor, "", label);
+    let ev = ctx.events[ctx.events.len - 1];
+    trace_ir::record(tlog, ev.ts, lsn, ev.trace_id, lsn, trace_ir::EventKind.Checkpoint, actor, "", label, 0, prev);
 }
 
 fn scenario_when(ctx: ScenarioCtx&, tlog: trace_ir::TraceLog&, actor: const u8[:], peer: const u8[:], label: const u8[:]) {
-    ctx.steps += 1;
-    trace_ir::record(tlog, ctx.chaos.fc.now_ms as! u64, ctx.steps as! u64, 1, ctx.steps as! u64,
-                     trace_ir::EventKind.Call, actor, peer, label);
+    let prev = ctx.last_lsn;
+    let lsn = ctx_record(ctx, trace_ir::EventKind.Call, actor, peer, label);
+    let ev = ctx.events[ctx.events.len - 1];
+    trace_ir::record(tlog, ev.ts, lsn, ev.trace_id, lsn, trace_ir::EventKind.Call, actor, peer, label, 0, prev);
 }
 
 fn scenario_fault(ctx: ScenarioCtx&, tlog: trace_ir::TraceLog&, actor: const u8[:], label: const u8[:]) {
-    ctx.steps += 1;
-    trace_ir::record(tlog, ctx.chaos.fc.now_ms as! u64, ctx.steps as! u64, 1, ctx.steps as! u64,
-                     trace_ir::EventKind.Fault, actor, "", label);
+    let prev = ctx.last_lsn;
+    let lsn = ctx_record(ctx, trace_ir::EventKind.Fault, actor, "", label);
+    let ev = ctx.events[ctx.events.len - 1];
+    trace_ir::record(tlog, ev.ts, lsn, ev.trace_id, lsn, trace_ir::EventKind.Fault, actor, "", label, 0, prev);
 }
 
 fn scenario_then(ctx: ScenarioCtx&, prop: const u8[:], cond: bool) -> bool {
+    let lbl = str("then ", prop, if cond { " [PASS]" } else { " [FAIL]" });
+    let _ = ctx_record(ctx, if cond { trace_ir::EventKind.Commit } else { trace_ir::EventKind.Fault },
+                       "assert", "", lbl[..]);
     if cond {
         ctx.passed += 1;
         return true;
     }
     ctx.failed += 1;
-    if ctx.fail_msg.len == 0 {
-        format(ctx.fail_msg, "scenario `", ctx.name[..], "` [", tier_name(ctx.tier),
-               "] failed `", prop, "` at step ", ctx.steps);
-    }
+    var fm: u8[>..] = [];
+    format(fm, "scenario `", ctx.name[..], "` [", tier_name(ctx.tier),
+           "] failed `", prop, "` at step ", ctx.steps);
+    ctx_append_fail(ctx, fm[..]);
     return false;
+}
+
+// Antithesis-style `always` (must hold on every step & every seed).
+fn scenario_always(ctx: ScenarioCtx&, prop: const u8[:], cond: bool) -> bool {
+    return scenario_then(ctx, str("always:", prop)[..], cond);
+}
+
+// Antithesis-style `sometimes` (anti-vacuity: must be true at least once across the multi-seed sweep!).
+fn scenario_sometimes(ctx: ScenarioCtx&, prop: const u8[:], cond: bool) {
+    let _ = ctx_record(ctx, trace_ir::EventKind.Note, "sometimes", "",
+                       str(prop, if cond { " [HIT]" } else { " [MISS]" })[..]);
+    for i in 0..ctx.some_off.len {
+        let nm = ctx.some_pool[ctx.some_off[i]..ctx.some_off[i] + ctx.some_len[i]];
+        if nm == prop {
+            if cond { ctx.some_hits[i] += 1; }
+            return;
+        }
+    }
+    let off = ctx.some_pool.len;
+    ctx.some_pool.append(prop);
+    ctx.some_off.push(off);
+    ctx.some_len.push(prop.len);
+    ctx.some_hits.push(if cond { 1 } else { 0 });
+}
+
+fn scenario_merge_sometimes(agg_pool: u8[>..]&, agg_off: i64[>..]&, agg_len: i64[>..]&,
+                            agg_hits: i64[>..]&, ctx: const ScenarioCtx&) {
+    for i in 0..ctx.some_off.len {
+        let nm = ctx.some_pool[ctx.some_off[i]..ctx.some_off[i] + ctx.some_len[i]];
+        let hits = ctx.some_hits[i];
+        var found: i64 = -1;
+        for j in 0..agg_off.len {
+            if agg_pool[agg_off[j]..agg_off[j] + agg_len[j]] == nm { found = j; break; }
+        }
+        if found >= 0 {
+            agg_hits[found] += hits;
+        } else {
+            let off = agg_pool.len;
+            agg_pool.append(nm);
+            agg_off.push(off);
+            agg_len.push(nm.len);
+            agg_hits.push(hits);
+        }
+    }
+}
+
+fn scenario_check_sometimes_agg(agg_pool: const u8[:], agg_off: const i64[:],
+                                agg_len: const i64[:], agg_hits: const i64[:],
+                                scen_name: const u8[:], out_err: u8[>..]&) -> bool {
+    var ok = true;
+    for i in 0..agg_off.len {
+        if agg_hits[i] == 0 {
+            ok = false;
+            if out_err.len > 0 { out_err.append("; "); }
+            let nm = agg_pool[agg_off[i]..agg_off[i] + agg_len[i]];
+            format(out_err, "scenario `", scen_name, "` sometimes property `", nm, "` was never reached (0 hits)");
+        }
+    }
+    return ok;
+}
+
+fn scenario_verify_sometimes(ctx: ScenarioCtx&) -> bool {
+    var err: u8[>..] = [];
+    if !scenario_check_sometimes_agg(ctx.some_pool[..], ctx.some_off[..], ctx.some_len[..],
+                                     ctx.some_hits[..], ctx.name[..], err) {
+        ctx.failed += 1;
+        ctx_append_fail(ctx, err[..]);
+        return false;
+    }
+    return true;
 }
 
 fn scenario_then_budget(ctx: ScenarioCtx&, snap: BudgetSnapshot, lim: BudgetLimits) -> bool {
     let ok = budget_within(snap, lim);
+    var blbl: u8[>..] = [];
+    format(blbl, "budget elapsed_ms=", snap.elapsed_ms, " rss_delta_kib=", snap.rss_delta_kib,
+           " s3_gets=", snap.s3_gets, " fsyncs=", snap.fsyncs,
+           if ok { " [PASS]" } else { " [FAIL]" });
+    let _ = ctx_record(ctx, if ok { trace_ir::EventKind.Commit } else { trace_ir::EventKind.Fault },
+                       "budget", "", blbl[..]);
     if ok {
         ctx.passed += 1;
         return true;
     }
     ctx.failed += 1;
-    if ctx.fail_msg.len == 0 {
-        format(ctx.fail_msg, "scenario `", ctx.name[..], "` [", tier_name(ctx.tier),
-               "] budget exceeded (s3_gets=", snap.s3_gets, ", fsyncs=", snap.fsyncs,
-               ", alloc_bytes=", snap.alloc_bytes, ", elapsed_ms=", snap.elapsed_ms,
-               ", rto_writable_ms=", snap.rto_writable_ms, ", rto_hydrated_ms=", snap.rto_hydrated_ms,
-               ", rpo_lost_lsns=", snap.rpo_lost_lsns, ", rpo_lost_bytes=", snap.rpo_lost_bytes,
-               ", rpo_lost_ms=", snap.rpo_lost_ms, ")");
+    var fm: u8[>..] = [];
+    format(fm, "scenario `", ctx.name[..], "` [", tier_name(ctx.tier),
+           "] budget exceeded (s3_gets=", snap.s3_gets, ", fsyncs=", snap.fsyncs,
+           ", alloc_bytes=", snap.alloc_bytes, ", elapsed_ms=", snap.elapsed_ms,
+           ", rss_delta_kib=", snap.rss_delta_kib,
+           ", rto_writable_ms=", snap.rto_writable_ms, ", rto_hydrated_ms=", snap.rto_hydrated_ms,
+           ", rpo_lost_lsns=", snap.rpo_lost_lsns, ", rpo_lost_bytes=", snap.rpo_lost_bytes,
+           ", rpo_lost_ms=", snap.rpo_lost_ms, ")");
+    ctx_append_fail(ctx, fm[..]);
+    return false;
+}
+
+// Auto-captures `elapsed_ms` (`clock_ns()`) & `rss_delta_kib` (`proc_peak_rss_kib_raw(pid())`)
+// into `BudgetSnapshot`, records a `Budget` trace event, and validates `lim`.
+fn scenario_budget_auto(ctx: ScenarioCtx&, lim: BudgetLimits,
+                        s3_gets: i64 = 0, fsyncs: i64 = 0, alloc_bytes: i64 = 0) -> bool {
+    let dt_ns = clock_ns() - ctx.start_ns;
+    let el_ms = if ctx.start_ns > 0 && dt_ns > 0 { dt_ns / 1000000 } else { 0 };
+    let now_rss = proc_peak_rss_kib_raw(pid());
+    let d_rss = if now_rss > ctx.start_rss_kib && ctx.start_rss_kib > 0 { now_rss - ctx.start_rss_kib } else { 0 };
+    return scenario_then_budget(ctx, BudgetSnapshot {
+        s3_gets: s3_gets,
+        fsyncs: fsyncs,
+        alloc_bytes: alloc_bytes,
+        elapsed_ms: el_ms,
+        rss_delta_kib: d_rss,
+        ..
+    }, lim);
+}
+
+// Reynard-style causal-lineage fault injection: fires deterministically right after a prior event
+// matching `trigger_label`, chaining `cause_lsn` directly to that trigger event's `lsn`.
+fn scenario_fault_after(ctx: ScenarioCtx&, actor: const u8[:],
+                        trigger_label: const u8[:], fault_label: const u8[:]) -> bool {
+    if trigger_label.len == 0 { return false; }
+    var i = ctx.events.len - 1;
+    while i >= 0 {
+        let ev = ctx.events[i];
+        let lbl = trace_ir::span_str(ctx.ev_pool[..], ev.label_off, ev.label_len);
+        if lbl == trigger_label || (trigger_label.len > 0 && find(lbl, trigger_label) >= 0) {
+            let _ = ctx_record(ctx, trace_ir::EventKind.Fault, actor, "", fault_label, ev.lsn);
+            ctx.chaos.crashes += 1;
+            return true;
+        }
+        i -= 1;
     }
     return false;
+}
+
+// `TraceMonitor<M>` bridge: checks an observed runtime state against an `@spec::model` transition
+// and records the step & verdict directly into `ScenarioCtx`.
+fn scenario_step_model<M>(ctx: ScenarioCtx&, mon: TraceMonitor<M>&, em: Emitter<M>&,
+                          observed: M, actor: const u8[:], label: const u8[:],
+                          inv_names: const (const u8[:])[:] = [],
+                          action_filter: i32 = -1, allow_stutter: bool = true) -> bool {
+    let ok = trace_step(mon, em, observed, action_filter, inv_names, allow_stutter);
+    var mlbl: u8[>..] = [];
+    if ok { mlbl.append(label); }
+    else { format(mlbl, label, ": ", mon.err[..]); }
+    let _ = ctx_record(ctx, if ok { trace_ir::EventKind.Call } else { trace_ir::EventKind.Fault },
+                       actor, "model", mlbl[..]);
+    return scenario_then(ctx, str("model:", label)[..], ok);
+}
+
+// Mermaid-as-Living-Contract: verifies that `expected_edges` appear as an ordered subsequence
+// of recorded trace events. Edge syntax: `"actor->peer:label"`, `"actor->peer"`, or `"actor:label"`.
+fn scenario_then_sequence(ctx: ScenarioCtx&, expected_edges: const (const u8[:])[:]) -> bool {
+    var cursor: i64 = 0;
+    for ei in 0..expected_edges.len {
+        let pat = expected_edges[ei];
+        let arrow = find(pat, "->");
+        let colon = find(pat, ":");
+        var want_a: const u8[:] = pat;
+        var want_p: const u8[:] = pat[0..0];
+        var want_l: const u8[:] = pat[0..0];
+        let has_arrow = arrow >= 0 && (colon < 0 || arrow < colon);
+        if has_arrow {
+            want_a = pat[..arrow];
+            let rest = pat[arrow + 2..];
+            let c2 = find(rest, ":");
+            if c2 >= 0 { want_p = rest[..c2]; want_l = rest[c2 + 1..]; }
+            else { want_p = rest; }
+        } else if colon >= 0 {
+            want_a = pat[..colon];
+            want_l = pat[colon + 1..];
+        }
+        var matched = false;
+        while cursor < ctx.events.len {
+            let ev = ctx.events[cursor];
+            cursor += 1;
+            let a = trace_ir::span_str(ctx.ev_pool[..], ev.actor_off, ev.actor_len);
+            let p = trace_ir::span_str(ctx.ev_pool[..], ev.peer_off, ev.peer_len);
+            let l = trace_ir::span_str(ctx.ev_pool[..], ev.label_off, ev.label_len);
+            let a_ok = want_a.len == 0 || a == want_a;
+            let p_ok = !has_arrow || p == want_p;
+            let l_ok = want_l.len == 0 || l == want_l || find(l, want_l) >= 0;
+            if a_ok && p_ok && l_ok { matched = true; break; }
+        }
+        if !matched {
+            return scenario_then(ctx, str("sequence:", pat)[..], false);
+        }
+    }
+    return scenario_then(ctx, "sequence_contract", true);
+}
+
+fn scenario_to_trace_log(ctx: const ScenarioCtx&, tlog: trace_ir::TraceLog&) {
+    for ev in ctx.events {
+        let a = trace_ir::span_str(ctx.ev_pool[..], ev.actor_off, ev.actor_len);
+        let p = trace_ir::span_str(ctx.ev_pool[..], ev.peer_off, ev.peer_len);
+        let l = trace_ir::span_str(ctx.ev_pool[..], ev.label_off, ev.label_len);
+        trace_ir::record(tlog, ev.ts, ev.lsn, ev.trace_id, ev.span_id,
+                         ev.kind, a, p, l, ev.parent_span_id, ev.cause_lsn, ev.trace_id_hi, ev.dur_ns);
+    }
+}
+
+// Emits `gfork.trace.v1` JSONL compatible with `trace_ir`, `doc_serve --traces`, `goose tla trace`, & `studio --trace`.
+fn scenario_emit_jsonl(ctx: const ScenarioCtx&, out: u8[>..]&, ok_override: i64 = -1) {
+    let ok = if ok_override >= 0 { ok_override != 0 } else { scenario_ok(ctx) };
+    for ev in ctx.events {
+        out.append("{\"schema\":\"gfork.trace.v1\",\"scenario\":");
+        json::format_string(out, ctx.name[..]);
+        out.append(",\"tier\":");
+        json::format_string(out, tier_name(ctx.tier));
+        format(out, ",\"seed\":", ctx.seed, ",\"ok\":", if ok { "true" } else { "false" },
+               ",\"ts\":", ev.ts, ",\"lsn\":", ev.lsn, ",\"trace_id\":", ev.trace_id,
+               ",\"span_id\":", ev.span_id, ",\"parent_span_id\":", ev.parent_span_id,
+               ",\"cause_lsn\":", ev.cause_lsn, ",\"kind\":");
+        json::format_string(out, trace_ir::kind_name(ev.kind));
+        out.append(",\"actor\":");
+        json::format_string(out, trace_ir::span_str(ctx.ev_pool[..], ev.actor_off, ev.actor_len));
+        out.append(",\"peer\":");
+        json::format_string(out, trace_ir::span_str(ctx.ev_pool[..], ev.peer_off, ev.peer_len));
+        out.append(",\"label\":");
+        json::format_string(out, trace_ir::span_str(ctx.ev_pool[..], ev.label_off, ev.label_len));
+        out.append("}\n");
+    }
+}
+
+fn scenario_receipt_key(req_id: const u8[:], scen_name: const u8[:], tier_s: const u8[:], out_key: u8[>..]&) {
+    if req_id.len > 0 {
+        cas::key_hex2("spec_scenario_req1", req_id, scen_name, out_key);
+    } else {
+        cas::key_hex2("spec_scenario1", scen_name, tier_s, out_key);
+    }
+}
+
+// Publishes a canonical `gfork.receipt.v1` CAS receipt for a scenario execution (`cas::put_receipt`).
+fn scenario_put_receipt(ctx: const ScenarioCtx&, req_id: const u8[:], out_key: u8[>..]&,
+                        cas_dir: const u8[:] = "", ok_override: i64 = -1) -> bool {
+    let eff_req = if req_id.len > 0 { req_id } else { ctx.req_id[..] };
+    let ok = if ok_override >= 0 { ok_override != 0 } else { scenario_ok(ctx) };
+    scenario_receipt_key(eff_req, ctx.name[..], tier_name(ctx.tier), out_key);
+    var pay: u8[>..] = [];
+    pay.append("{\"scenario\":");
+    json::format_string(pay, ctx.name[..]);
+    pay.append(",\"tier\":");
+    json::format_string(pay, tier_name(ctx.tier));
+    pay.append(",\"req\":");
+    json::format_string(pay, eff_req);
+    format(pay, ",\"seed\":", ctx.seed, ",\"steps\":", ctx.steps,
+           ",\"passed\":", ctx.passed, ",\"failed\":", ctx.failed, "}");
+    return cas::put_receipt(out_key[..], "spec_scenario", ok, pay[..], cas_dir);
+}
+
+fn scenario_write_trace_if_requested(ctx: const ScenarioCtx&, trace_dir: const u8[:],
+                                     seed_idx: i64, ok_override: i64 = -1) {
+    var dir: u8[>..] = [];
+    if trace_dir.len > 0 {
+        dir.append(trace_dir);
+    } else {
+        let env_d = env("GOOSE_SCENARIO_TRACE_DIR");
+        if env_d.len > 0 { dir.append(env_d); }
+    }
+    if dir.len == 0 { return; }
+    let _ = fs::make_dirs(dir[..]);
+    var clean: u8[>..] = [];
+    for b in ctx.name {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' {
+            clean.push(b);
+        } else {
+            clean.push('_');
+        }
+    }
+    if clean.len == 0 { clean.append("scenario"); }
+    var p: u8[>..] = [];
+    if seed_idx == 0 {
+        fs::join(p, dir[..], str(clean[..], ".jsonl")[..]);
+    } else {
+        fs::join(p, dir[..], str(clean[..], "_s", seed_idx, ".jsonl")[..]);
+    }
+    var js: u8[>..] = [];
+    scenario_emit_jsonl(ctx, js, ok_override);
+    let _ = write_file(p[..], js[..]);
+}
+
+fn scenario_write_receipt_if_requested(ctx: const ScenarioCtx&, req_id: const u8[:],
+                                       sc_ok: bool, trace_dir: const u8[:]) {
+    let want_env = env("GOOSE_SCENARIO_RECEIPTS");
+    if req_id.len == 0 && trace_dir.len == 0 && want_env != "1" { return; }
+    var rk: u8[>..] = [];
+    let _ = scenario_put_receipt(ctx, req_id, rk, "", if sc_ok { 1 } else { 0 });
 }
 
 pure fn scenario_ok(ctx: const ScenarioCtx&) -> bool {
     return ctx.failed == 0 && ctx.passed > 0;
 }
 
-// `#extract` projection views over `trace_ir::TraceLog` (zero copy, index-based).
+// `#extract` projection views over `trace_ir::TraceLog` (flight-ring safe via `event_count`/`event_at`!).
 fn extract_by_kind(log: const trace_ir::TraceLog&, kind: trace_ir::EventKind, out_idxs: i64[>..]&) {
     out_idxs.clear();
-    for i in 0..log.events.len {
-        if trace_ir::kind_name(log.events[i].kind) == trace_ir::kind_name(kind) {
+    let n = trace_ir::event_count(log);
+    let want = trace_ir::kind_name(kind);
+    for i in 0..n {
+        let ev = trace_ir::event_at(log, i);
+        if trace_ir::kind_name(ev.kind) == want {
             out_idxs.push(i);
         }
     }
@@ -1259,8 +1874,9 @@ fn extract_by_kind(log: const trace_ir::TraceLog&, kind: trace_ir::EventKind, ou
 
 fn extract_by_actor(log: const trace_ir::TraceLog&, actor: const u8[:], out_idxs: i64[>..]&) {
     out_idxs.clear();
-    for i in 0..log.events.len {
-        let ev = log.events[i];
+    let n = trace_ir::event_count(log);
+    for i in 0..n {
+        let ev = trace_ir::event_at(log, i);
         if trace_ir::span_str(log.pool, ev.actor_off, ev.actor_len) == actor {
             out_idxs.push(i);
         }
@@ -1269,7 +1885,9 @@ fn extract_by_actor(log: const trace_ir::TraceLog&, actor: const u8[:], out_idxs
 
 pure fn extract_fault_count(log: const trace_ir::TraceLog&) -> i64 {
     var cnt: i64 = 0;
-    for ev in log.events {
+    let n = trace_ir::event_count(log);
+    for i in 0..n {
+        let ev = trace_ir::event_at(log, i);
         let kn = trace_ir::kind_name(ev.kind);
         if kn == "fault" || kn == "crash" { cnt += 1; }
     }

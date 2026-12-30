@@ -358,11 +358,14 @@ fn render_scenario_markdown(name: const u8[:], tier: const u8[:], log: const tra
     out.append("`)\n\n");
     out.append("| Step | Phase | Actor | Peer | Action / Detail |\n");
     out.append("| ---: | :--- | :--- | :--- | :--- |\n");
-    for i in 0..log.events.len {
-        let ev = log.events[i];
+    let n = trace_ir::event_count(log);
+    for i in 0..n {
+        let ev = trace_ir::event_at(log, i);
         let kn = trace_ir::kind_name(ev.kind);
         let phase = if kn == "checkpoint" { "Given" }
                     else if kn == "fault" || kn == "crash" { "Fault" }
+                    else if kn == "commit" || kn == "return" { "Then" }
+                    else if kn == "note" { "Note" }
                     else { "When" };
         let actor = trace_ir::span_str(log.pool, ev.actor_off, ev.actor_len);
         let peer = trace_ir::span_str(log.pool, ev.peer_off, ev.peer_len);
@@ -391,7 +394,9 @@ fn render_trace_mermaid(title: const u8[:], log: const trace_ir::TraceLog&, out:
         append_sanitized(out, title, false);
         out.push('\n');
     }
-    for ev in log.events {
+    let n = trace_ir::event_count(log);
+    for i in 0..n {
+        let ev = trace_ir::event_at(log, i);
         let actor = trace_ir::span_str(log.pool, ev.actor_off, ev.actor_len);
         let peer = trace_ir::span_str(log.pool, ev.peer_off, ev.peer_len);
         let lbl = trace_ir::span_str(log.pool, ev.label_off, ev.label_len);
@@ -399,23 +404,23 @@ fn render_trace_mermaid(title: const u8[:], log: const trace_ir::TraceLog&, out:
         let a = if actor.len > 0 { actor } else { "system" };
         if kn == "fault" || kn == "crash" {
             out.append("    Note over ");
-            append_sanitized(out, a, false);
+            trace_ir::append_mermaid_id(out, a);
             out.append(": FAULT ");
-            append_sanitized(out, lbl, false);
+            trace_ir::append_mermaid_text(out, lbl);
             out.push('\n');
         } else if peer.len > 0 {
             out.append("    ");
-            append_sanitized(out, a, false);
+            trace_ir::append_mermaid_id(out, a);
             out.append("->>");
-            append_sanitized(out, peer, false);
+            trace_ir::append_mermaid_id(out, peer);
             out.append(": ");
-            append_sanitized(out, lbl, false);
+            trace_ir::append_mermaid_text(out, lbl);
             out.push('\n');
         } else {
             out.append("    Note over ");
-            append_sanitized(out, a, false);
+            trace_ir::append_mermaid_id(out, a);
             out.append(": ");
-            append_sanitized(out, lbl, false);
+            trace_ir::append_mermaid_text(out, lbl);
             out.push('\n');
         }
     }
@@ -429,8 +434,10 @@ fn render_trace_mermaid(title: const u8[:], log: const trace_ir::TraceLog&, out:
 
 fn trace_log_fingerprint(log: const trace_ir::TraceLog&, out_hex: u8[>..]&) {
     var buf: u8[>..] = [];
-    format(buf, log.events.len, "\n");
-    for ev in log.events {
+    let n = trace_ir::event_count(log);
+    format(buf, n, "\n");
+    for i in 0..n {
+        let ev = trace_ir::event_at(log, i);
         let kn = trace_ir::kind_name(ev.kind);
         let actor = trace_ir::span_str(log.pool, ev.actor_off, ev.actor_len);
         let peer = trace_ir::span_str(log.pool, ev.peer_off, ev.peer_len);

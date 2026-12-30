@@ -682,7 +682,8 @@ fn emit_replay_scenario(branch: const u8[:], start_lsn: u64, end_lsn: u64,
     append_goose_escaped(out, branch);
     format(out, " | LSN range: ", start_lsn, "..", end_lsn, " | Minimal repro ops: ", min_ops.len, "\n");
     out.append("""
-import std, os, dictionary, spec, trace_ir;
+import std, os, dictionary, spec;
+#import spec;
 
 struct ReproOp {
     lsn: u64,
@@ -734,10 +735,9 @@ fn eval_replay_invariant(ops: const ReproOp[:], fix_enabled: bool) -> bool {
 """);
     }
     format(out, "@spec::scenario(\"replay_", start_lsn, "_", end_lsn, "\", \"sim\")\n");
-    out.append("fn replay_regression_scenario(fix_enabled: bool) -> bool {\n");
-    out.append("    var ctx = spec::ScenarioCtx {};\n");
-    out.append("    var tlog = trace_ir::TraceLog {};\n");
-    format(out, "    spec::scenario_begin(ctx, \"replay_", start_lsn, "_", end_lsn, "\", spec::ScenarioTier.Sim, 1);\n");
+    out.append("fn replay_regression_scenario(ctx: spec::ScenarioCtx&) {\n");
+    out.append("    var fix_env: u8[>..] = [];\n");
+    out.append("    let fix_enabled = env(\"REPLAY_APPLY_FIX\", fix_env) && fix_env.len > 0 && fix_env[0] == '1';\n");
     format(out, "    let ops: ReproOp[", max(1, min_ops.len), "] = [\n");
     if min_ops.len == 0 {
         out.append("        ReproOp { lsn: 0, key: \"\", val: \"\" },\n");
@@ -754,18 +754,26 @@ fn eval_replay_invariant(ops: const ReproOp[:], fix_enabled: bool) -> bool {
     }
     out.append("""
     ];
+    spec::scenario_given(ctx, "replay", "wal_loaded");
     for op in ops {
-        spec::scenario_when(ctx, tlog, "client", "node", op.key);
+        spec::scenario_when(ctx, "client", "node", str("lsn=", op.lsn, " ", op.key, "=", op.val)[..]);
     }
     let ok = eval_replay_invariant(ops[..], fix_enabled);
     let _ = spec::scenario_then(ctx, "replayed_invariant_holds", ok);
-    return spec::scenario_ok(ctx);
+    var tr_out: u8[>..] = [];
+    if env("REPLAY_TRACE_OUT", tr_out) && tr_out.len > 0 {
+        var js: u8[>..] = [];
+        spec::scenario_emit_jsonl(ctx, js);
+        let _ = write_file(tr_out[..], js[..]);
+    }
 }
+
+#insert(whole_program, assemble) #run spec::wire_models();
 
 fn main() {
     var fix_env: u8[>..] = [];
     let fix_on = env("REPLAY_APPLY_FIX", fix_env) && fix_env.len > 0 && fix_env[0] == '1';
-    assert(replay_regression_scenario(fix_on));
+    assert(::spec_run_scenarios());
     print("REPLAY_SCENARIO_PASS fix=", if fix_on { 1 } else { 0 }, "\n");
 }
 """);
@@ -1610,6 +1618,10 @@ fn run_selftest() -> bool {
     assert(find(scen[..], "alice@selftest.example") < 0 && find(scen[..], "bob@selftest.example") < 0);
     assert(find(scen[..], "sk_nested_888") < 0 && find(scen[..], "ak_secret_777") < 0);
     assert(find(scen[..], "@spec::scenario") >= 0);
+    assert(find(scen[..], "fn replay_regression_scenario(ctx: spec::ScenarioCtx&)") >= 0);
+    assert(find(scen[..], "spec::wire_models()") >= 0);
+    assert(find(scen[..], "REPLAY_TRACE_OUT") >= 0);
+    assert(find(scen[..], "lsn=") >= 0);
 
     // Stage 53B (`53B-CEX-FLYWHEEL`): verify `gfork.trace.v1` -> TLA+ JSONL conversion, `pure fn` sig parser,
     // and BLAKE3-deduped `.gfork/mem/inbox/` FRICTION emission!

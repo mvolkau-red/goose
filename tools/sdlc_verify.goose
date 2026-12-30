@@ -130,7 +130,7 @@ fn parse_cap_slab(slab: const u8[:], snap: CapSnapshot&) -> bool {
                 let owner = str_pool[o_off..o_off + o_len];
                 let nname = str_pool[n_off..n_off + n_len];
                 let is_h = nname == "hot";
-                let is_v = (starts_with(nname, "spec::") && nname != "spec::scenario") ||
+                let is_v = starts_with(nname, "spec::") ||
                            starts_with(nname, "law::") || starts_with(nname, "verify::") ||
                            nname == "monoid" || nname == "associative" || nname == "commutative";
                 if !is_h && !is_v { continue; }
@@ -538,6 +538,249 @@ fn run_self_test() -> bool {
     return true;
 }
 
+// Resolves `gmem` binary or `tools/cli/gmem.goose` script so `goose sdlc <subcmd>` works
+// outside `e:\Dev\goose` (external repos, installed tarballs, CI runners).
+fn resolve_gmem_cmd(gbin_s: const u8[:], gmem_exe: u8[>..]&, gmem_script: u8[>..]&) -> bool {
+    gmem_exe.clear();
+    gmem_script.clear();
+    var eb: u8[>..] = [];
+    if env("GOOSE_GMEM_BIN", eb) && eb.len > 0 && file_exists(eb[..]) {
+        gmem_exe.append(eb[..]);
+        return true;
+    }
+    let exe_nm: const u8[:] = if TARGET_OS == "windows" { "gmem.exe" } else { "gmem" };
+    // 1. Sibling `gmem(.exe)` next to `goose` binary.
+    let gdir = fs::dir(gbin_s);
+    if gdir.len > 0 {
+        var sib: u8[>..] = [];
+        fs::join(sib, gdir, exe_nm);
+        if file_exists(sib[..]) { gmem_exe.append(sib[..]); return true; }
+    }
+    // 2. `gmem(.exe)` on PATH.
+    var path_env: u8[>..] = [];
+    if env("PATH", path_env) && path_env.len > 0 {
+        let sep: u8 = if TARGET_OS == "windows" { ';' } else { ':' };
+        var found_p = false;
+        each_split(path_env[..], sep) { dir_r =>
+            if !found_p {
+                let d = trim(dir_r);
+                if d.len > 0 {
+                    var cand: u8[>..] = [];
+                    fs::join(cand, d, exe_nm);
+                    if file_exists(cand[..]) { gmem_exe.append(cand[..]); found_p = true; }
+                }
+            }
+        };
+        if found_p { return true; }
+    }
+    // 3. `tools/cli/gmem.goose` in cwd, `GOOSE_STDLIB/..`, `GOOSE_HOME`, or `gbin/..`.
+    if file_exists("tools/cli/gmem.goose") { gmem_script.append("tools/cli/gmem.goose"); return true; }
+    var roots: csr::CsrBytes = csr::CsrBytes {};
+    eb.clear();
+    if env("GOOSE_STDLIB", eb) && eb.len > 0 {
+        let p = fs::dir(eb[..]);
+        if p.len > 0 { let _ = csr::csr_push(roots, p); }
+    }
+    eb.clear();
+    if env("GOOSE_HOME", eb) && eb.len > 0 { let _ = csr::csr_push(roots, eb[..]); }
+    if gdir.len > 0 {
+        let _ = csr::csr_push(roots, gdir);
+        let gp = fs::dir(gdir);
+        if gp.len > 0 { let _ = csr::csr_push(roots, gp); }
+    }
+    for ri in 0..csr::csr_len(roots) {
+        var cand: u8[>..] = [];
+        fs::join(cand, csr::csr_get(roots, ri), "tools/cli/gmem.goose");
+        if file_exists(cand[..]) { gmem_script.append(cand[..]); return true; }
+    }
+    return false;
+}
+
+// Walks workspace directory for `.goose` files (skipping build/vcs/vendor dirs, sorted deterministically)
+// so 0-arg `goose sdlc verify` and fresh-repo `--diff-base=HEAD` never pass vacuously with `files=0`.
+fn collect_workspace_goose_files(dir: const u8[:], pool: csr::CsrBytes&, max_files: i64 = 256) {
+    var listing: u8[>..] = [];
+    if !fs::walk_dir(dir, listing) || listing.len == 0 { return; }
+    var norm_pool = csr::CsrBytes {};
+    var norm: u8[>..] = [];
+    each_split(listing[..], '\n') { ln_r =>
+        let raw = trim(ln_r);
+        if ends_with(raw, ".goose") {
+            norm.clear();
+            for b in raw { norm.push(if b == '\\' { '/' } else { b }); }
+            let p = norm[..];
+            if find(p, "/.git/") < 0 && find(p, "/.gfork/") < 0 &&
+               find(p, "/build/") < 0 && find(p, "/build_") < 0 &&
+               find(p, "/vendor/") < 0 && find(p, "/third_party/") < 0 &&
+               find(p, "/node_modules/") < 0 &&
+               !starts_with(p, ".git/") && !starts_with(p, ".gfork/") &&
+               !starts_with(p, "build/") && !starts_with(p, "build_") &&
+               !starts_with(p, "vendor/") && !starts_with(p, "third_party/") &&
+               !starts_with(p, "node_modules/") {
+                let _ = csr::csr_push(norm_pool, p);
+            }
+        }
+    };
+    let n = csr::csr_len(norm_pool);
+    var order: i64[>..] = [];
+    for i in 0..n { order.push(i); }
+    for i in 1..order.len {
+        let cur = order[i];
+        var j = i - 1;
+        while j >= 0 && compare(csr::csr_get(norm_pool, order[j]), csr::csr_get(norm_pool, cur)) > 0 {
+            order[j + 1] = order[j];
+            j -= 1;
+        }
+        order[j + 1] = cur;
+    }
+    let lim = if order.len < max_files { order.len } else { max_files };
+    for i in 0..lim {
+        let _ = csr::csr_push(pool, csr::csr_get(norm_pool, order[i]));
+    }
+}
+
+fn strip_code_comments(line: const u8[:], in_blk: bool&, out: u8[>..]&) {
+    out.clear();
+    var in_q = false;
+    var i: i64 = 0;
+    while i < line.len {
+        if in_blk {
+            if line[i] == '*' && i + 1 < line.len && line[i + 1] == '/' { in_blk = false; i += 2; }
+            else { i += 1; }
+            continue;
+        }
+        let c = line[i];
+        if in_q {
+            out.push(c);
+            if c == '\\' && i + 1 < line.len { out.push(line[i + 1]); i += 2; continue; }
+            if c == '"' { in_q = false; }
+            i += 1;
+        } else {
+            if c == '"' { in_q = true; out.push(c); i += 1; }
+            else if c == '/' && i + 1 < line.len && line[i + 1] == '/' { break; }
+            else if c == '/' && i + 1 < line.len && line[i + 1] == '*' { in_blk = true; i += 2; }
+            else { out.push(c); i += 1; }
+        }
+    }
+}
+
+fn parse_quoted_str(s: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    let t = trim(s);
+    if t.len < 2 || t[0] != '"' { return false; }
+    var i: i64 = 1;
+    while i < t.len {
+        let c = t[i];
+        if c == '\\' && i + 1 < t.len { out.push(t[i + 1]); i += 2; continue; }
+        if c == '"' { return i + 1 == t.len; }
+        out.push(c);
+        i += 1;
+    }
+    return false;
+}
+
+// Parses bounded `@spec::scenario(...)` arg list (positional `0=name, 1=tier, 2=seeds, 3=req, 4=model`
+// and named `name:`/`req:`/`req=`), immune to comments, string literals, or trailing code after `)`.
+fn parse_scenario_attr_name_req(arg_list: const u8[:], name_out: u8[>..]&, req_out: u8[>..]&) -> bool {
+    name_out.clear();
+    req_out.clear();
+    var pos: i64 = 0;
+    var pidx: i64 = 0;
+    var qtmp: u8[>..] = [];
+    while pos < arg_list.len {
+        while pos < arg_list.len && (arg_list[pos] == ' ' || arg_list[pos] == '\t' || arg_list[pos] == ',') { pos += 1; }
+        if pos >= arg_list.len { break; }
+        let s0 = pos;
+        var depth: i64 = 0;
+        var in_q = false;
+        while pos < arg_list.len {
+            let c = arg_list[pos];
+            if in_q {
+                if c == '\\' && pos + 1 < arg_list.len { pos += 2; continue; }
+                if c == '"' { in_q = false; }
+            } else {
+                if c == '"' { in_q = true; }
+                else if c == '(' || c == '[' || c == '{' { depth += 1; }
+                else if c == ')' || c == ']' || c == '}' { if depth > 0 { depth -= 1; } }
+                else if c == ',' && depth == 0 { break; }
+            }
+            pos += 1;
+        }
+        let seg = trim(arg_list[s0..pos]);
+        if seg.len == 0 { continue; }
+        if starts_with(seg, "name:") || starts_with(seg, "name=") {
+            if parse_quoted_str(seg[5..], qtmp) { name_out.clear(); name_out.append(qtmp[..]); }
+        } else if starts_with(seg, "req:") || starts_with(seg, "req=") {
+            if parse_quoted_str(seg[4..], qtmp) { req_out.clear(); req_out.append(qtmp[..]); }
+        } else if starts_with(seg, "tier:") || starts_with(seg, "tier=") ||
+                  starts_with(seg, "seeds:") || starts_with(seg, "seeds=") ||
+                  starts_with(seg, "model:") || starts_with(seg, "model=") {
+            // Named non-req/non-name argument — ignore cleanly.
+        } else {
+            if pidx == 0 && parse_quoted_str(seg, qtmp) { name_out.clear(); name_out.append(qtmp[..]); }
+            else if pidx == 3 && parse_quoted_str(seg, qtmp) { req_out.clear(); req_out.append(qtmp[..]); }
+            pidx += 1;
+        }
+    }
+    return name_out.len > 0;
+}
+
+// Verifies that `--req=<id>` is backed by >= 1 live `@spec::scenario(..., req="<id>")` with a valid
+// PASS `gfork.receipt.v1` in CAS (`cas::verify_receipt(..., true, expected_key)`).
+fn verify_req_scenarios(files_scan: const (const u8[:])[:], req_id: const u8[:],
+                        notes_buf: u8[>..]&, cas_dir: const u8[:] = "") -> i64, i64 {
+    var matched: i64 = 0;
+    var fails: i64 = 0;
+    var sname: u8[>..] = [];
+    var req_v: u8[>..] = [];
+    var rk: u8[>..] = [];
+    var rec: u8[>..] = [];
+    var code_ln: u8[>..] = [];
+    for f in files_scan {
+        var fsrc: u8[>..] = [];
+        if !read_file(f, fsrc) { continue; }
+        var in_blk = false;
+        each_split(fsrc[..], '\n') { ln_r =>
+            strip_code_comments(ln_r, in_blk, code_ln);
+            let ln = trim(code_ln[..]);
+            if starts_with(ln, "@spec::scenario(") {
+                // Find balanced closing `)` on the attribute call.
+                var k: i64 = 16;
+                var depth: i64 = 1;
+                var in_q = false;
+                while k < ln.len && depth > 0 {
+                    let c = ln[k];
+                    if in_q {
+                        if c == '\\' && k + 1 < ln.len { k += 2; continue; }
+                        if c == '"' { in_q = false; }
+                    } else {
+                        if c == '"' { in_q = true; }
+                        else if c == '(' { depth += 1; }
+                        else if c == ')' { depth -= 1; if depth == 0 { break; } }
+                    }
+                    k += 1;
+                }
+                if depth == 0 && parse_scenario_attr_name_req(ln[16..k], sname, req_v) && req_v[..] == req_id {
+                    matched += 1;
+                    cas::key_hex2("spec_scenario_req1", req_id, sname[..], rk);
+                    rec.clear();
+                    if !cas::get_receipt(rk[..], rec, cas_dir) ||
+                       !cas::verify_receipt(rec[..], true, rk[..]) {
+                        fails += 1;
+                        format(notes_buf, "REQ_UNVERIFIED ", req_id, " scenario=", sname[..],
+                               " missing_or_invalid_receipt\n");
+                    }
+                }
+            }
+        };
+    }
+    if matched == 0 {
+        fails += 1;
+        format(notes_buf, "REQ_UNVERIFIED ", req_id, " (no @spec::scenario covering req found)\n");
+    }
+    return matched, fails;
+}
+
 fn main() {
     let av = args();
     var sub: const u8[:] = "verify";
@@ -551,7 +794,24 @@ fn main() {
     if sub != "verify" {
         var gbin_f: u8[>..] = [];
         resolve_goose_bin(gbin_f);
-        var fav: (const u8[:])[>..] = [gbin_f[..], "run", "--cache", "tools/cli/gmem.goose", "--", "sdlc"];
+        var gmem_exe: u8[>..] = [];
+        var gmem_script: u8[>..] = [];
+        if !resolve_gmem_cmd(gbin_f[..], gmem_exe, gmem_script) {
+            eprint("goose sdlc: cannot locate `gmem` binary (set GOOSE_GMEM_BIN, add gmem to PATH, or run inside a repo with tools/cli/gmem.goose)");
+            exit(1);
+        }
+        var fav: (const u8[:])[>..] = [];
+        if gmem_exe.len > 0 {
+            fav.push(gmem_exe[..]);
+            fav.push("sdlc");
+        } else {
+            fav.push(gbin_f[..]);
+            fav.push("run");
+            fav.push("--cache");
+            fav.push(gmem_script[..]);
+            fav.push("--");
+            fav.push("sdlc");
+        }
         for k in 1..av.len { fav.push(av[k]); }
         let fr = proc::run(fav[..]);
         write_stdout(fr.out[..]); write_stderr(fr.err[..]);
@@ -757,15 +1017,27 @@ fn main() {
         exit(2);
     }
 
-    // 30-Line Static Fast-Fail Pyramid (Tier 0 -> Tier 1 -> Tier 2) over target files (or git diff)!
+    // 30-Line Static Fast-Fail Pyramid (Tier 0 -> Tier 1 -> Tier 2) over target files (or git diff / workspace scan)!
     var diff_buf: u8[>..] = [];
-    if target_files.len == 0 && diff_base.len > 0 {
-        let gr = proc::run(["git", "diff", "--name-only", diff_base[..]]);
-        if gr.code != 0 {
-            eprint("sdlc verify: git diff --name-only ", diff_base[..], " failed (exit ", gr.code, "): ", gr.err[..]);
-            exit(1);
+    var ws_pool = csr::CsrBytes {};
+    if target_files.len == 0 {
+        if diff_base.len > 0 {
+            let head_ok = diff_base[..] != "HEAD" || proc::run(["git", "rev-parse", "--verify", "HEAD"]).code == 0;
+            if head_ok {
+                let gr = proc::run(["git", "diff", "--name-only", diff_base[..]]);
+                if gr.code != 0 {
+                    eprint("sdlc verify: git diff --name-only ", diff_base[..], " failed (exit ", gr.code, "): ", gr.err[..]);
+                    exit(1);
+                }
+                diff_buf.append(gr.out[..]);
+            } else {
+                // Fresh repo with unborn HEAD: scan workspace `.goose` files instead of crashing exit 128!
+                collect_workspace_goose_files(".", ws_pool);
+            }
+        } else {
+            // 0-arg invocation: scan workspace `.goose` files instead of vacuous `files=0 -> PASS`!
+            collect_workspace_goose_files(".", ws_pool);
         }
-        diff_buf.append(gr.out[..]);
     }
     var files_scan: (const u8[:])[>..] = [];
     for tf in target_files { files_scan.push(tf); }
@@ -773,6 +1045,9 @@ fn main() {
         let p = trim(ln_r);
         if ends_with(p, ".goose") && file_exists(p) { files_scan.push(p); }
     };
+    for wi in 0..csr::csr_len(ws_pool) {
+        files_scan.push(csr::csr_get(ws_pool, wi));
+    }
 
     var bidi_hits: i64 = 0;
     var fmt_fails: i64 = 0;
@@ -841,10 +1116,20 @@ fn main() {
         }
     }
 
-    let ok_all = bidi_hits == 0 && fmt_fails == 0 && check_fails == 0;
+    var req_matched: i64 = 0;
+    var req_fails: i64 = 0;
+    if req_id.len > 0 {
+        req_matched, req_fails = verify_req_scenarios(files_scan[..], req_id[..], notes_buf);
+    }
+    let no_files_fail = target_files.len == 0 && diff_base.len == 0 && files_scan.len == 0;
+    if no_files_fail { notes_buf.append("NO_GOOSE_FILES in workspace\n"); }
+
+    let ok_all = bidi_hits == 0 && fmt_fails == 0 && check_fails == 0 && req_fails == 0 && !no_files_fail;
     if !ok_all && log_friction {
         var fid_s: u8[>..] = [];
-        let fk: const u8[:] = if bidi_hits > 0 { "BIDI_TROJAN" } else if fmt_fails > 0 { "FORMAT_FAIL" } else { "CHECK_FAIL" };
+        let fk: const u8[:] = if bidi_hits > 0 { "BIDI_TROJAN" } else if fmt_fails > 0 { "FORMAT_FAIL" }
+                              else if no_files_fail { "NO_GOOSE_FILES" }
+                              else if req_fails > 0 { "REQ_UNVERIFIED" } else { "CHECK_FAIL" };
         let ft: const u8[:] = if files_scan.len > 0 { files_scan[0] } else { "workspace" };
         let _ = gfork_mem::sdlc_emit_friction_dedup(friction_root[..], "static", fk, ft, notes_buf[..], fid_s);
     }
@@ -853,7 +1138,8 @@ fn main() {
            ",\"req\":");
     json::format_string(pay, if req_id.len <= 128 { req_id[..] } else { req_id[..128] });
     format(pay, ",\"tier\":", tier, ",\"files\":", files_scan.len,
-           ",\"bidi_hits\":", bidi_hits, ",\"fmt_fails\":", fmt_fails, ",\"check_fails\":", check_fails, "}");
+           ",\"bidi_hits\":", bidi_hits, ",\"fmt_fails\":", fmt_fails, ",\"check_fails\":", check_fails,
+           ",\"req_scenarios\":", req_matched, ",\"req_fails\":", req_fails, "}");
     var rkey: u8[>..] = [];
     cas::key_hex("sdlc_verify1", pay[..], rkey);
     let _ = cas::put_receipt(rkey[..], "sdlc_verify", ok_all, pay[..]);
@@ -864,7 +1150,7 @@ fn main() {
             print("PASS tier=", tier, " files=", files_scan.len);
             if agent_diag.len > 0 { write_stdout(agent_diag[..]); }
         } else {
-            if bidi_hits > 0 || fmt_fails > 0 {
+            if bidi_hits > 0 || fmt_fails > 0 || req_fails > 0 || no_files_fail {
                 each_split(notes_buf[..], '\n') { nln_raw =>
                     let nln = trim(nln_raw);
                     if nln.len > 0 { print("FAIL ", nln[..gfork_mem::utf8_floor_cut(nln, 120)]); }

@@ -657,6 +657,7 @@ fn cli_main_argv(av: u8[:][:]) {
     if verb == "studio" {
         var port: i64 = 7474;
         var hist_expr: u8[>..] = [];
+        var trace_p: u8[>..] = [];
         var dump_html = false;
         var max_reqs: i64 = 0;
         var pos: (const u8[:])[>..] = [];
@@ -665,6 +666,8 @@ fn cli_main_argv(av: u8[:][:]) {
             let a = av[i];
             if a == "--port" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--port takes non-negative int"); exit(2); } port = v; i += 2; continue; }
             if a == "--hist-expr" && i + 1 < av.len { set_str(hist_expr, av[i + 1]); i += 2; continue; }
+            if a == "--trace" && i + 1 < av.len { set_str(trace_p, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--trace=") { set_str(trace_p, a[8..]); i += 1; continue; }
             if a == "--dump-html" { dump_html = true; i += 1; continue; }
             if a == "--max-requests" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--max-requests takes non-negative int"); exit(2); } max_reqs = v; i += 2; continue; }
             if parse_common_flag(av, i, fmt, tlc_bin, timeout_ms, false) { continue; }
@@ -672,9 +675,13 @@ fn cli_main_argv(av: u8[:][:]) {
             pos.push(a);
             i += 1;
         }
-        if pos.len == 0 { eprint("usage: goose tla studio <Spec> [Cfg] [--port 7474] [--hist-expr E] [--dump-html]"); exit(2); }
+        if pos.len == 0 && trace_p.len == 0 {
+            eprint("usage: goose tla studio <Spec> [Cfg] [--trace <scenario.jsonl>] [--port 7474] [--hist-expr E] [--dump-html]");
+            exit(2);
+        }
+        let sp_arg: const u8[:] = if pos.len >= 1 { pos[0] } else { "" };
         let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
-        let rc = gfork_tla::run_studio(pos[0], cfg_arg, port, hist_expr[..], dump_html, max_reqs, tlc_bin);
+        let rc = gfork_tla::run_studio(sp_arg, cfg_arg, port, hist_expr[..], dump_html, max_reqs, tlc_bin, trace_p[..]);
         if rc != 0 { exit(rc); }
         return;
     }
