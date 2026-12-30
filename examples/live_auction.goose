@@ -2,7 +2,7 @@
 // Single `#sm::machine` + `ProxyBid`/`LotBoard` `#record` + `LotVolumeView` `#view` + `sm_web::p()` `/_ops/auction_lot`
 // + `flow::commit_step_typed` + OIDC BFF `<1 ms` BCL SSE kill + `s3_dr` failover + `@spec::scenario` + Z3/BFS/TLA+!
 import std, app, comptime, json, sse, web_routes, sim, time, storage_sim, gfork_core, gfork_kv, gfork_records, gfork_views, gfork_stream, flow, s3_dr, oidc, merkle_log, tls_crypto, law, spec, doc, trace_ir, checks, gfork_sm, gfork_sm.web, cap;
-#insert #run app::wire([sm::p(), sm_web::p(), gfork_records::p(), gfork_views::p(), web::p(), oidc::p(), law::p(), checks::p(), doc::p()], BUILD_MODE, "fused");
+#insert #run app::wire([sm::p(), sm_web::p(), gfork_records::p(), gfork_views::p(), web::p(), oidc::p(), law::p(), spec::p(), checks::p(), doc::p()], BUILD_MODE, "fused");
 
 enum LotPhase { Open, Closed }
 enum LotCmd { Bid { bidder: i64, amount: i64 }, Close }
@@ -61,24 +61,13 @@ pure fn decide(s: const AuctionLot&, cmd: LotCmd) -> LotOut {
 
 pure fn evolve(s: AuctionLot, o: LotOut) -> AuctionLot {
     if !o.accepted { return s; }
-    return AuctionLot {
-        id:             s.id,
-        phase:          if o.closed { LotPhase.Closed } else { s.phase },
-        reserve_price:  s.reserve_price,
-        highest_bid:    o.next_bid,
-        highest_bidder: o.next_bidder,
-    };
+    return AuctionLot { id: s.id, phase: if o.closed { LotPhase.Closed } else { s.phase }, reserve_price: s.reserve_price, highest_bid: o.next_bid, highest_bidder: o.next_bidder };
 }
 
-fn oidc_extract_viewer(ctx: web_rt::Ctx&) -> oidc::VerifiedViewer, bool {
-    let _ = ctx;
-    return oidc::empty_viewer(), false;
-}
+fn oidc_extract_viewer(ctx: web_rt::Ctx&) -> oidc::VerifiedViewer, bool { let _ = ctx; return oidc::empty_viewer(), false; }
 
 @public #web::sse("/lots/:id/stream", true, "LotBoard")
-fn http_lot_stream(r: linear WebRes) {
-    web_rt::text(r, 200, "sse-ready");
-}
+fn http_lot_stream(r: linear WebRes) { web_rt::text(r, 200, "sse-ready"); }
 
 @audit #web::post("/lots/:id/bid")
 fn http_place_bid(r: linear WebRes, v: oidc::VerifiedViewer) {
@@ -95,49 +84,43 @@ fn render_lot_html(lot: const AuctionLot&, lsn: u64, out: u8[>..]&) {
            " (bidder #", lot.highest_bidder, ")</p></div>");
 }
 
-@spec::scenario("auction_failover")
-fn verify_auction_recovery(dev: storage_sim::SimBlockDev&, s: sim::Sim&, kcfg: gfork_kv::KvConfig, last_lsn: u64) {
-    var sctx = spec::ScenarioCtx {};
-    var tlog = trace_ir::TraceLog {};
-    spec::scenario_begin(sctx, "auction_failover", spec::ScenarioTier.Sim, 42);
-    spec::scenario_given(sctx, tlog, "primary", "flushed lot=80000");
+@spec::scenario("auction_failover", "sim", 8)
+fn verify_auction_recovery(ctx: spec::ScenarioCtx&) {
+    var kv = gfork_kv::GforkKV {}; var core = gfork_core::GforkCore {}; var dev = storage_sim::SimBlockDev {}; var s = sim::Sim {};
+    sim::init_seed(s, ctx.seed, 10000);
+    let kcfg = gfork_kv::KvConfig { n_shards: 2, durability: gfork_kv::Durability.QuorumSync, ordered: true, wal_zone_bytes: 65536, .. };
+    var settle_q = gfork_stream::StreamPartition {};
+    assert(gfork_kv::kv_open_sim(kv, core, dev, s, kcfg) && gfork_stream::partition_init(settle_q, "auction_scen", 2));
+    let bid_amt: i64 = 55000 + ((ctx.seed % 4) as! i64) * 10000;
+    let base_lot = AuctionLot {};
+    let lot = evolve(base_lot, decide(base_lot, LotCmd.Bid { bidder: 42, amount: bid_amt }));
+    let plan = flow::compute_prune_plan(flow::StepMeta { n_ev: 1, n_fx: 1, topology: "fused", .. });
+    let lsn, _, _, ok_c = flow::commit_step_typed(kv, core, dev, s, settle_q, "lot/1", "b1", lot, true, true, BidEvent { lot_id: 1, amount: bid_amt, bidder: 42 }, plan, "fused");
+    spec::scenario_given(ctx, "primary", "flushed bid");
     let _ = doc"""Auction failover preserves @ref(AuctionLot) monotonic state across crash""";
-    spec::scenario_fault(sctx, tlog, "primary", "power-loss crash");
+    spec::scenario_fault(ctx, "primary", "power-loss crash");
     storage_sim::sim_dev_crash(dev, s);
-    var core2 = gfork_core::GforkCore {};
-    var kv2 = gfork_kv::GforkKV { cfg: kcfg, .. };
-    spec::scenario_when(sctx, tlog, "recovery", "primary", "kv_recover");
-    assert(spec::scenario_then(sctx, "kv_recover_ok", gfork_kv::kv_recover(kv2, core2, dev, s)));
-    var rec_lot = AuctionLot {};
-    let found, ok_g = flow::load_state_typed(kv2, core2, dev, s, "lot/1", rec_lot);
-    assert(spec::scenario_then(sctx, "lot_bid_preserved", ok_g && found && rec_lot.highest_bid == 80000));
-    assert(spec::scenario_then(sctx, "lsn_monotonic", kv2.global_lsn >= last_lsn) && spec::scenario_ok(sctx));
+    var core2 = gfork_core::GforkCore {}; var kv2 = gfork_kv::GforkKV { cfg: kcfg, .. };
+    spec::scenario_when(ctx, "recovery", "primary", "kv_recover");
+    var rec = AuctionLot {};
+    let rec_ok = gfork_kv::kv_recover(kv2, core2, dev, s);
+    let found, ok_g = flow::load_state_typed(kv2, core2, dev, s, "lot/1", rec);
+    let _ = spec::scenario_always(ctx, "bid_and_lsn_preserved", ok_c && rec_ok && ok_g && found && rec.highest_bid == bid_amt && kv2.global_lsn >= lsn);
+    spec::scenario_sometimes(ctx, "high_bid_tier_reached", rec.highest_bid >= 75000);
 }
 
 fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
-    var kv = gfork_kv::GforkKV {};
-    var core = gfork_core::GforkCore {};
-    var dev = storage_sim::SimBlockDev {};
-    var s = sim::Sim {};
+    var kv = gfork_kv::GforkKV {}; var core = gfork_core::GforkCore {}; var dev = storage_sim::SimBlockDev {}; var s = sim::Sim {};
     let kcfg = gfork_kv::KvConfig { n_shards: 2, durability: gfork_kv::Durability.QuorumSync, ordered: true, wal_zone_bytes: 65536, .. };
-    assert(gfork_kv::kv_open_sim(kv, core, dev, s, kcfg));
     var settle_q = gfork_stream::StreamPartition {};
-    assert(gfork_stream::partition_init(settle_q, "auction_settlement", 3));
-    var boards = LotBoardTable { .. };
-    var proxies = ProxyBidTable { .. };
-    var vol_view = LotVolumeViewState {};
-    assert(LotBoard_insert(boards, 1, "vintage-synth", "Vintage Roland Juno-106", 50000, 0) == 0);
-    assert(ProxyBid_insert(proxies, 10, 42, 1, 120000) == 0);
+    assert(gfork_kv::kv_open_sim(kv, core, dev, s, kcfg) && gfork_stream::partition_init(settle_q, "auction_settlement", 3));
+    var boards = LotBoardTable { .. }; var proxies = ProxyBidTable { .. }; var vol_view = LotVolumeViewState {};
+    assert(LotBoard_insert(boards, 1, "vintage-synth", "Vintage Roland Juno-106", 50000, 0) == 0 && ProxyBid_insert(proxies, 10, 42, 1, 120000) == 0);
     LotVolumeView_on_insert(vol_view, 50000, 0);
     assert(LotBoard_SHARED_VIEW_SAFE && !ProxyBid_SHARED_VIEW_SAFE && LotVolumeView_SHARED_VIEW_SAFE);
     assert(!__z3_policy_ProxyBid_read_noninterference(42, 99, false) && ProxyBid_can_read(42, 42, false));
-    let _, _ = sse::shared_subscribe(stream, "zstd, br, gzip");
-    let _, _ = sse::shared_subscribe(stream, "br, gzip");
-    let _, _ = sse::shared_subscribe(stream, "gzip");
-    var lot = AuctionLot {};
-    var html_buf: u8[>..] = [];
-    var sse_buf: u8[>..] = [];
-    var last_lsn: u64 = 0;
+    let _, _ = sse::shared_subscribe(stream, "zstd, br, gzip"); let _, _ = sse::shared_subscribe(stream, "br, gzip"); let _, _ = sse::shared_subscribe(stream, "gzip");
+    var lot = AuctionLot {}; var html_buf: u8[>..] = []; var sse_buf: u8[>..] = []; var last_lsn: u64 = 0;
     let plan = flow::compute_prune_plan(flow::StepMeta { n_ev: 1, n_fx: 1, topology: "fused", .. });
     let bids: i64[3] = [65000, 62000, 80000];
     let bidders: i64[3] = [7, 9, 42];
@@ -177,11 +160,9 @@ fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
     LotVolumeView_rebuild(vol_ref, boards);
     assert(LotVolumeView_get(vol_view) == LotVolumeView_get(vol_ref));
     assert(gfork_kv::kv_flush_cold(kv, core, dev, s, false));
-    verify_auction_recovery(dev, s, kcfg, last_lsn);
+    #if !BUILD_RELEASE { assert(::spec_run_scenarios()); }
     // BFF OIDC `<1 ms` Back-Channel Logout SSE drop + `s3_dr` lazy restore + `--release`-stripped BFS/TLA+.
-    let now_w = time::wall_from_sec(1735000000);
-    var sid_tok: u8[>..] = [];
-    var fam_tok: u8[>..] = [];
+    let now_w = time::wall_from_sec(1735000000); var sid_tok: u8[>..] = []; var fam_tok: u8[>..] = [];
     let claims = oidc::OidcClaims { iss: "https://idp.acme.example", sub: "bidder-42", sid: "sess-lot-1", org_id: "acme", exp: time::wall_from_sec(1735003600), iat: now_w, has_exp: true, has_iat: true, .. };
     let _, ok_m = oidc::bff_mint_session(kv, core, dev, s, claims, "rt-1", now_w, 3600, sid_tok, fam_tok);
     let bff_slot, _ = sse::shared_subscribe(stream, "zstd, gzip");
@@ -200,11 +181,7 @@ fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
     var man = s3_dr::DrManifest {};
     let t_dr0 = time_ns();
     assert(s3_dr::backup_to_s3(core, dev, s, s3_store, signer, aead, "auction-dr", now_w, man));
-    var dr_h = s3_dr::LazyDrHandle {};
-    var dr_c = gfork_core::GforkCore {};
-    var dr_d = storage_sim::SimBlockDev {};
-    var dr_s = sim::Sim {};
-    var dr_kv = gfork_kv::GforkKV {};
+    var dr_h = s3_dr::LazyDrHandle {}; var dr_c = gfork_core::GforkCore {}; var dr_d = storage_sim::SimBlockDev {}; var dr_s = sim::Sim {}; var dr_kv = gfork_kv::GforkKV {};
     assert(gfork_kv::kv_open_sim(dr_kv, dr_c, dr_d, dr_s, kcfg) && s3_dr::open_lazy_restore(dr_h, dr_c, dr_d, dr_s, s3_store, signer, aead, "auction-dr", last_lsn));
     let dr_ms = (time_ns() - t_dr0) / 1000000;
     #if !BUILD_RELEASE {

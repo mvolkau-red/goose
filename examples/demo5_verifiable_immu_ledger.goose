@@ -2,7 +2,31 @@
 // Exercises real `O_DIRECT` `DirectIoRing` + `OP_IMMU_*` (`27..34`) + Ed25519 Signed Checkpoints +
 // VSR `f+1` Quorum Cosigning + 6/6 Red-Team Attacks (forged sig, tampered value, stale checkpoint replay,
 // missing leaf inclusion, Sybil duplicate-pk cosign, non-existence forgery) + 10x crash-recovery cycles!
-import std, os, fs, sim, binary, blake3, crypto, tls_crypto, storage_sim, gfork_core, gfork_kv, gfork_wire, merkle_log;
+import std, os, fs, sim, binary, blake3, tls_crypto, storage_sim, gfork_core, gfork_kv, gfork_wire, merkle_log, spec, app, comptime;
+
+#insert #run app::auto(BUILD_MODE);
+
+@spec::scenario("immu_tamper_evident_chain", "sim", 4)
+fn scen_immu_tamper_evident(ctx: spec::ScenarioCtx&) {
+    var s = sim::Sim {}; sim::init_seed(s, ctx.seed, 10000);
+    var dev = storage_sim::SimBlockDev {}; storage_sim::sim_dev_init(dev, 4096);
+    var kv = gfork_kv::GforkKV {}; var core = gfork_core::GforkCore {};
+    let kcfg = gfork_kv::KvConfig { n_shards: 1, durability: gfork_kv::Durability.QuorumSync, ordered: true, tamper_evident: true, .. };
+    assert(gfork_kv::kv_open_sim(kv, core, dev, s, kcfg));
+    var sc = gfork_wire::WireScratch {};
+    var resp: u8[>..] = [];
+    spec::scenario_given(ctx, "ledger", "tamper_evident_open");
+    let n_ops: i64 = 2 + ((ctx.seed % 3) as! i64);
+    for i in 0..n_ops {
+        let k = str("sk:", i); let v = str("val:", i + (ctx.seed as! i64));
+        let st, _ = wire_rpc(kv, core, dev, s, sc, gfork_wire::OP_IMMU_SET, (1 + i) as! u32, k[..], v[..], resp);
+        let _ = spec::scenario_always(ctx, "immu_set_ok", st == gfork_wire::ST_OK && resp.len == 48);
+    }
+    spec::scenario_when(ctx, "auditor", "ledger", "check_nonexist_existing_reject");
+    let st_bad, _ = wire_rpc(kv, core, dev, s, sc, gfork_wire::OP_IMMU_NONEXIST, 99, "sk:0", "", resp);
+    let _ = spec::scenario_then(ctx, "existing_key_nonexist_fails_closed", st_bad == gfork_wire::ST_ERR);
+    spec::scenario_sometimes(ctx, "multi_op_batch", n_ops >= 4);
+}
 
 fn wire_rpc<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                sc: gfork_wire::WireScratch&, op: u8, rid: u32, key: const u8[:], val: const u8[:],
@@ -27,10 +51,11 @@ fn leaf_hash_kv(key: const u8[:], val: const u8[:]) -> u8[32] {
 }
 
 fn main() {
-    let dir = if TARGET_OS == "windows" { ".work/demo5_immu" } else { "/tmp/demo5_immu" };
-    let img = str(dir, "/ledger.gfc");
-    let _ = fs::make_dirs(dir);
-    let _ = delete_file(img[..]);
+    var td: u8[>..] = []; assert(temp_dir(td));
+    let dir = fs::join(td[..], str("gfork_demo5_", pid(), "_", clock_ns())[..]);
+    let img = fs::join(dir[..], "ledger.gfc");
+    assert(fs::make_dirs(dir[..]));
+    defer { let _ = fs::remove_tree(dir[..]); }
 
     var pr1: u8[>..] = []; var pu1: u8[>..] = [];
     var pr2: u8[>..] = []; var pu2: u8[>..] = [];
@@ -46,9 +71,11 @@ fn main() {
     var kv = gfork_kv::GforkKV {};
     var core = gfork_core::GforkCore {};
     var dev = storage_sim::DirectIoRing {};
-    assert(gfork_kv::kv_open_direct(kv, core, dev, s, kcfg, dir, img[..], true));
+    assert(gfork_kv::kv_open_direct(kv, core, dev, s, kcfg, dir[..], img[..], true));
+    defer storage_sim::direct_close(dev);
 
     var sc = gfork_wire::WireScratch {};
+    defer secure_zero(sc.immu_ed_sk[..]);
     copy_from(sc.immu_ed_sk[..], pr1[0..32]);
     copy_from(sc.immu_ed_pk[..], pu1[0..32]);
     sc.immu_trusted_pks.append(pu1[0..32]);
@@ -159,7 +186,6 @@ fn main() {
     if !merkle_log::verify_consistency(5, 10, fake_old, mmr_root, con_p[..]) { rt_killed += 1; }
     assert(rt_killed == 6);
 
-    storage_sim::direct_close(dev);
-    let _ = delete_file(img[..]);
+    #if !BUILD_RELEASE { assert(::spec_run_scenarios()); }
     print("demo5_verifiable_immu_ledger: PASS (tree_size=", tree_sz, " cosign=2/3 red_team=", rt_killed, "/6 crashes=10/10)\n");
 }

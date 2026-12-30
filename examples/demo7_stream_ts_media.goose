@@ -3,8 +3,26 @@
 //   1. Wide-Column `OP_SCAN_RANGE` (35) + durable `OP_RANGE_DEL` (36) over real `O_DIRECT`
 //   2. Time-Series `influx_bridge::ingest_batch` + late-retraction DBSP `TumblingWindowState` rollups
 //   3. Multi-group non-destructive `PAC`-backed `OP_STREAM_CLAIM`/`ACK`/`NACK`/`EXTEND`/`DLQ` + zombie-fence rejection
-//   4. `206 Partial Content` / `304 Not Modified` / `416` OOB media range verification + 10x crash-recovery!
-import std, os, fs, sim, binary, blake3, http, web_rt, storage_sim, gfork_core, gfork_kv, gfork_views, gfork_wire, gfork_bridge.influx;
+//   4. Media OOB Blob (`BlobUploadSession`) + strict RFC 9110 `206 Partial Content` range check + 10x crash-recovery!
+import std, os, fs, sim, binary, web_rt, storage_sim, gfork_core, gfork_kv, gfork_views, gfork_wire, gfork_bridge.influx, spec, app, comptime;
+
+#insert #run app::auto(BUILD_MODE);
+
+@spec::scenario("stream_ts_late_retract_and_drop", "sim", 4)
+fn scen_stream_ts_late_retract(ctx: spec::ScenarioCtx&) {
+    var win = gfork_views::TumblingWindowState {};
+    gfork_views::window_init(win, 1000, 500);
+    var deltas: gfork_views::ViewDelta[>..] = [];
+    let v1: i64 = 40 + ((ctx.seed % 10) as! i64);
+    spec::scenario_given(ctx, "window", "open_1s_500ms_lateness");
+    let ok1 = gfork_views::window_apply_delta_emit(win, 1100, 1, v1, 1, deltas);
+    let _ = gfork_views::window_advance_watermark(win, 1400);
+    spec::scenario_when(ctx, "ingest", "window", "late_event_and_expired_event");
+    let ok_late = gfork_views::window_apply_delta_emit(win, 1200, 1, 20, 2, deltas);
+    let ok_drop = gfork_views::window_apply_delta_emit(win, 400, 1, 99, 3, deltas);
+    let _ = spec::scenario_always(ctx, "late_retract_ok_and_expired_dropped", ok1 && ok_late && !ok_drop && gfork_views::window_get_sum(win, 1) == v1 + 20);
+    spec::scenario_sometimes(ctx, "seed_variation", v1 >= 42);
+}
 
 fn rpc<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
           sc: gfork_wire::WireScratch&, op: u8, rid: u32, key: const u8[:], val: const u8[:],
@@ -21,10 +39,11 @@ fn rpc<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim:
 }
 
 fn main() {
-    let dir = if TARGET_OS == "windows" { ".work/demo7_pack3" } else { "/tmp/demo7_pack3" };
-    let img = str(dir, "/pack3.gfc");
-    let _ = fs::make_dirs(dir);
-    let _ = delete_file(img[..]);
+    var td: u8[>..] = []; assert(temp_dir(td));
+    let dir = fs::join(td[..], str("gfork_demo7_", pid(), "_", clock_ns())[..]);
+    let img = fs::join(dir[..], "pack3.gfc");
+    assert(fs::make_dirs(dir[..]));
+    defer { let _ = fs::remove_tree(dir[..]); }
 
     let kcfg = gfork_kv::KvConfig {
         n_shards: 1, durability: gfork_kv::Durability.QuorumSync, ordered: true,
@@ -34,7 +53,8 @@ fn main() {
     var kv = gfork_kv::GforkKV {};
     var core = gfork_core::GforkCore {};
     var dev = storage_sim::DirectIoRing {};
-    assert(gfork_kv::kv_open_direct(kv, core, dev, s, kcfg, dir, img[..], true));
+    assert(gfork_kv::kv_open_direct(kv, core, dev, s, kcfg, dir[..], img[..], true));
+    defer storage_sim::direct_close(dev);
     var sc = gfork_wire::WireScratch { stream_max_deliv: 2, .. };
     var resp: u8[>..] = [];
 
@@ -125,7 +145,6 @@ fn main() {
     let _, _, rbad = web_rt::parse_http_range("bytes=+4-15", up.data.len);
     assert(!rbad); // unsigned ASCII digit strictness (WireLab M6!)
 
-    storage_sim::direct_close(dev);
-    let _ = delete_file(img[..]);
+    #if !BUILD_RELEASE { assert(::spec_run_scenarios()); }
     print("demo7_stream_ts_media: PASS (rdel=4 influx_pts=", pts, " late_retract=1 groups=2 dlq=1 range206=ok crashes=10/10)\n");
 }

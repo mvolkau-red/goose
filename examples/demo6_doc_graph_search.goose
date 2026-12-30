@@ -1,4 +1,30 @@
-import std, os, fs, proc, sim, binary, doc, storage_sim, gfork_core, gfork_kv, tcp, gfork_cluster.gfork_wire, gfork_mem.ppr_graph, gfork_pack.free_join;
+import std, os, fs, proc, sim, binary, doc, storage_sim, gfork_core, gfork_kv, tcp, gfork_cluster.gfork_wire, gfork_mem.ppr_graph, gfork_pack.free_join, spec, app, comptime;
+
+#insert #run app::auto(BUILD_MODE);
+
+@spec::scenario("docgraph_rebac_and_wcoj", "sim", 4)
+fn scen_docgraph_rebac_and_wcoj(ctx: spec::ScenarioCtx&) {
+    var s = sim::Sim {}; sim::init_seed(s, ctx.seed, 10000);
+    var dev = storage_sim::SimBlockDev {}; storage_sim::sim_dev_init(dev, 4096);
+    var kv = gfork_kv::GforkKV {}; var core = gfork_core::GforkCore {};
+    assert(gfork_kv::kv_open_sim(kv, core, dev, s, gfork_kv::KvConfig { ordered: false, .. }));
+    var pg = gfork_mem::PropGraph {};
+    gfork_mem::prop_graph_init(pg, 8);
+    let uid = (1 + (ctx.seed % 2)) as! u32;
+    spec::scenario_given(ctx, "graph", "rebac_2hop_edges");
+    let _, ok1 = gfork_mem::prop_graph_put_edge(pg, core, dev, s, uid, 4, 10);
+    let _, ok2 = gfork_mem::prop_graph_put_edge(pg, core, dev, s, 4, 7, 20);
+    let allow_before = gfork_mem::prop_graph_rebac_allow(pg, uid, 7, 10, 20);
+    spec::scenario_when(ctx, "admin", "graph", "revoke_membership");
+    let _, ok_rev = gfork_mem::prop_graph_del_edge(pg, core, dev, s, uid, 4, 10);
+    let allow_after = gfork_mem::prop_graph_rebac_allow(pg, uid, 7, 10, 20);
+    let sym_off: i64[5] = [0, 2, 5, 8, 10];
+    let sym_dst: u32[10] = [1, 2, 0, 2, 3, 0, 1, 3, 1, 2];
+    let wcoj_ok = free_join::triangle_delta_edge(sym_off[..], sym_dst[..], 0, 3, 1) == 2 &&
+                  free_join::triangle_delta_edge(sym_off[..], sym_dst[..], 0, 3, -1) == -2;
+    let _ = spec::scenario_always(ctx, "rebac_revocation_and_wcoj_delta", ok1 && ok2 && ok_rev && allow_before && !allow_after && wcoj_ok);
+    spec::scenario_sometimes(ctx, "alternate_uid_tested", uid == 2);
+}
 
 #doc"""
 Flagship Vertical Pack 2 (`GforkDocGraph`): Unified Document (JSONB) + Graph (PAC + WCOJ) +
@@ -36,6 +62,7 @@ fn run_server(db_path: const u8[:]) {
     let port, ok_p = tcp::local_port(ls);
     assert(ok_p && port > 0);
     print("READY ", port);
+    flush_stdout();
     loop {
         let conn, ok_a = tcp::accept(ls, 5000);
         if !ok_a { continue; }
@@ -69,9 +96,10 @@ fn tcp_rpc(conn: i64, op: u8, req_id: u32, key: const u8[:], val: const u8[:],
 
 fn wait_ready_port(c: proc::Child&) -> i64 {
     var line: u8[>..] = [];
-    for _ in 0..40 {
+    for _ in 0..160 {
         line.clear();
         let rc = proc::read_line_timeout(c, line, 250);
+        if rc == 0 { return -1; }
         if rc == 1 && starts_with(line[..], "READY ") {
             var s = line[6..];
             while s.len > 0 && (s[s.len - 1] == '\r' || s[s.len - 1] == '\n') { s = s[0..s.len - 1]; }
@@ -190,19 +218,28 @@ fn main() {
 
     // 2. Real TCP + real O_DIRECT + 5x real SIGKILL crash-recovery closure!
     let self_bin: const u8[:] = av[0][..];
+    var gbin: u8[>..] = [];
+    let is_jit = ends_with(self_bin, ".goose") || find_bytes(self_bin, "goose.exe") >= 0 || ends_with(self_bin, "/goose") || ends_with(self_bin, "\\goose") || self_bin == "goose";
+    if is_jit { resolve_goose_bin(gbin); }
     var req_id: u32 = 1;
     var st: u8 = 0;
     var lsn: u64 = 0;
     var out: u8[>..] = [];
 
     for round in 0..5 {
-        let child, ok_sp = proc::spawn([self_bin, "--serve", kill_db[..]]);
+        var sp_a: (const u8[:])[>..] = [];
+        if is_jit {
+            sp_a.push(gbin[..]); sp_a.push("examples/demo6_doc_graph_search.goose"); sp_a.push("--");
+        } else { sp_a.push(self_bin); }
+        sp_a.push("--serve"); sp_a.push(kill_db[..]);
+        let child, ok_sp = proc::spawn(sp_a[..]);
         defer { let _ = proc::kill(child); }
         assert(ok_sp);
         let port = wait_ready_port(child);
         assert(port > 0);
         let conn, ok_c = tcp::connect("127.0.0.1", port, 3000);
         assert(ok_c);
+        defer { let _ = tcp::close(conn); }
 
         // Verify all prior rounds' committed docs, edges, WCOJ & search postings survived the SIGKILL!
         for prev in 0..round {
@@ -250,7 +287,10 @@ fn main() {
     }
 
     // Final post-5x-SIGKILL boot & full GraphRAG + WCOJ + null/missing/type-drift verification!
-    let final_srv, ok_fs = proc::spawn([self_bin, "--serve", kill_db[..]]);
+    var sp_f: (const u8[:])[>..] = [];
+    if is_jit { sp_f.push(gbin[..]); sp_f.push("examples/demo6_doc_graph_search.goose"); sp_f.push("--"); } else { sp_f.push(self_bin); }
+    sp_f.push("--serve"); sp_f.push(kill_db[..]);
+    let final_srv, ok_fs = proc::spawn(sp_f[..]);
     defer { let _ = proc::kill(final_srv); }
     assert(ok_fs);
     let fport = wait_ready_port(final_srv);
@@ -286,5 +326,6 @@ fn main() {
     req_id += 1;
     assert(tcp_rpc(fc, gfork_wire::OP_SEARCH_QUERY, req_id, "rag", "graphrag round3", st, lsn, out) && st == gfork_wire::ST_OK && out.len == 4 && binary::u32le(out[..], 0) == 103);
 
+    #if !BUILD_RELEASE { assert(::spec_run_scenarios()); }
     print("demo6_doc_graph_search: PASS (O_DIRECT + TCP + Connect-JSON + WCOJ + GraphRAG + 5x SIGKILL)");
 }

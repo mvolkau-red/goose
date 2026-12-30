@@ -40,7 +40,6 @@ fn main() {
     var bytes_scanned: i64 = 0;
     var rgs_kept: i64 = 0;
     var matched_ids: u32[>..] = [];
-    var matched_scores: u32[>..] = [];
     for idx in claimed {
         var key_buf: u8[>..] = [];
         format(key_buf, "lake/docs/", csr::csr_get(pout, idx));
@@ -82,7 +81,6 @@ fn main() {
             let sc_v = out_tbl.u32s[c_sc_off + i];
             if sc_v > 9000 {
                 matched_ids.push(out_tbl.u32s[c_id_off + i]);
-                matched_scores.push(sc_v);
             }
         }
     }
@@ -90,16 +88,33 @@ fn main() {
     assert(rgs_kept == 1 && matched_ids.len == 256);
     assert(bytes_scanned * 100 < total_parquet_bytes * 15); // Strictly <15% S3 data bytes scanned!
 
-    // 3. Fuse scatter hits with `gfork_search::rrf_fuse` -> emit DuckDB/Polars Flight-lite H2 Arrow IPC stream!
-    var dense_h: gfork_search::SearchHit[>..] = [];
-    var lex_h: gfork_search::LexHit[>..] = [];
-    for i in 0..8 {
-        dense_h.push(gfork_search::SearchHit { doc_id: matched_ids[i], score: (matched_scores[i] / 10000.0) as! f32 });
-        lex_h.push(gfork_search::LexHit { doc_id: matched_ids[i], score_u64: matched_scores[i] });
+    // 3. Build real `SearchIndex` (RaBitQ dense) + `LexicalIndex` (BM25) over matched hot docs & run true RRF hybrid search!
+    var sidx = gfork_search::SearchIndex {};
+    assert(gfork_search::search_init(sidx, 16));
+    var lex = gfork_search::LexicalIndex {};
+    let n_idx = if matched_ids.len < 32 { matched_ids.len } else { 32 };
+    let target_doc = matched_ids[5];
+    for i in 0..n_idx {
+        let did = matched_ids[i];
+        var v: f32[16] = [0.0; 16];
+        if i == 5 {
+            for d in 0..16 { v[d] = if (d & 1) == 0 { 1.0 } else { 0.8 }; }
+            assert(gfork_search::upsert_doc(sidx, did, 1, v[..]));
+            assert(gfork_search::lex_index_text(lex, did, 1, "urgent parquet scatter lakehouse vector") >= 0);
+        } else {
+            v[i % 16] = 1.0;
+            v[(i + 7) % 16] = -0.5;
+            assert(gfork_search::upsert_doc(sidx, did, 1, v[..]));
+            var txt: u8[>..] = [];
+            format(txt, "archive partition record ", did, " cold batch");
+            assert(gfork_search::lex_index_text(lex, did, 1, txt[..]) >= 0);
+        }
     }
+    var qvec: f32[16] = [0.0; 16];
+    for d in 0..16 { qvec[d] = if (d & 1) == 0 { 1.0 } else { 0.8 }; }
     var fused: gfork_search::SearchHit[>..] = [];
-    gfork_search::rrf_fuse(dense_h[..], lex_h[..], 8, 60, fused);
-    assert(fused.len == 8);
+    assert(gfork_search::search_hybrid_text(sidx, lex, 1, qvec[..], "urgent parquet scatter", 8, fused));
+    assert(fused.len == 8 && fused[0].doc_id == target_doc);
 
     var res_tbl = gfork_columns::Table {};
     var out_ids: u32[>..] = []; var out_scores: f32[>..] = [];
@@ -112,5 +127,5 @@ fn main() {
     web_rt::flight_write_h2_batch(h2_wire, 1, ipc[..], true);
     assert(h2_wire.len > ipc.len);
 
-    print("PASS: demo2_s3_parquet_search_scatter (pruned 7/8 partitions, scanned ", bytes_scanned, "/", total_parquet_bytes, " B -> Arrow IPC ", ipc.len, " B)");
+    print("PASS: demo2_s3_parquet_search_scatter (pruned 7/8 partitions, scanned ", bytes_scanned, "/", total_parquet_bytes, " B, real SearchIndex+LexicalIndex RRF top1=", fused[0].doc_id, " -> Arrow IPC ", ipc.len, " B)");
 }
