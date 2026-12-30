@@ -302,15 +302,32 @@ void StopChild(intptr_t child) {
         CloseHandle(h);
     #else
         pid_t pid = (pid_t)child;
-        kill(pid, SIGTERM);
         int status = 0;
-        for (int i = 0; i < 40; i++) {
+        pid_t pre = waitpid(pid, &status, WNOHANG);
+        if (pre > 0 || (pre < 0 && errno != EINTR)) return;
+        kill(pid, SIGTERM);
+        for (int i = 0; i < 400; i++) {
             pid_t r = waitpid(pid, &status, WNOHANG);
             if (r > 0 || (r < 0 && errno != EINTR)) return;
-            usleep(10000);
+            usleep(1000);
         }
         kill(pid, SIGKILL);
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    #endif
+}
+
+bool IsChildAlive(intptr_t child) {
+    if (!child) return false;
+    #ifdef _WIN32
+        HANDLE h = (HANDLE)child;
+        return WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    #else
+        siginfo_t si = {};
+        int r;
+        do {
+            r = waitid(P_PID, (id_t)child, &si, WEXITED | WNOHANG | WNOWAIT);
+        } while (r < 0 && errno == EINTR);
+        return r == 0 && si.si_pid == 0;
     #endif
 }
 

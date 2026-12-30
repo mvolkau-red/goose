@@ -10,6 +10,8 @@ import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, blake3, sim, s
 
 namespace web_rt;
 
+extern fn dev_signal_ready() -> bool = "gs_os_dev_signal_ready";
+
 const MAX_PENDING_WR:        i64 = 4096;
 const MAX_REM_POOL:          i64 = 4096;
 const SLOWLORIS_TIMEOUT_SEC: u32 = 10;
@@ -3498,6 +3500,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     assert(lfd >= 0);
     let bound_port = io_ring::local_port(ring);
     if wid == 0 {
+        let _ = dev_signal_ready();
         print("READY ", bound_port, " backend=", io_ring::backend_name(ring),
               if active_tls_ctx != 0 { " tls=1.3" } else { "" });
     }

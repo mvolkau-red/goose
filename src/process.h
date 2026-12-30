@@ -38,6 +38,9 @@ intptr_t SpawnPassthrough(const vector<string> &argv);
 // Terminates and reaps a child started by SpawnPassthrough (no-op if handle == 0).
 void StopChild(intptr_t child);
 
+// Returns true if the child handle/pid from SpawnPassthrough is still running (false if exited or 0).
+bool IsChildAlive(intptr_t child);
+
 // A file eligible for program lookup, including execute permission on Unix.
 bool IsProgramFile(const string &path);
 

@@ -21,7 +21,16 @@
 #undef far
 #endif
 #else
+#include <errno.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/inotify.h>
+#include <poll.h>
+#elif defined(__APPLE__)
+#include <sys/event.h>
+#include <sys/time.h>
+#include <fcntl.h>
+#endif
 #endif
 
 namespace goose {
@@ -683,12 +692,23 @@ struct ResidentDevSession {
     }
 };
 
-#ifdef _WIN32
-// Wave 3A: Native Windows `ReadDirectoryChangesW` watcher for `goose dev`.
-// Delivers instant change wakeups + single-file `changed_hint` directly to `ResidentDevSession`,
-// eliminating periodic N-file `FileStamp` polling overhead on Windows.
-struct WinDirWatcher {
+// Stage 53C (`53C-MATH-NOERRNO`): Cross-OS `DevDirWatcher` for `goose dev`.
+// Delivers instant change wakeups + single-file `changed_hint` directly to `ResidentDevSession`:
+//   - Windows: `ReadDirectoryChangesW` (overlapped recursive watch)
+//   - Linux:   `inotify` (`IN_CLOSE_WRITE | IN_MOVED_TO | ...`, 512 watch cap -> `W_FAILED` fallback)
+//   - macOS:   `kqueue` (`EVFILT_VNODE` on dirs + `.goose` files, 512 fd cap -> `W_FAILED` fallback)
+struct DevDirWatcher {
     enum WaitResult { W_TIMEOUT = 0, W_CHANGED = 1, W_FAILED = -1 };
+    static constexpr size_t kMaxPosixWatches = 512;
+
+    static bool IsIgnoredSubdir(const string &name) {
+        return name == ".git" || name.rfind("build", 0) == 0;
+    }
+    static bool IsGooseFile(const string &p) {
+        return p.size() > 6 && p.compare(p.size() - 6, 6, ".goose") == 0;
+    }
+
+#ifdef _WIN32
     HANDLE dir = INVALID_HANDLE_VALUE;
     HANDLE evt = NULL;
     OVERLAPPED ov {};
@@ -696,11 +716,7 @@ struct WinDirWatcher {
     string root_dir;
     bool pending = false;
 
-    WinDirWatcher() = default;
-    WinDirWatcher(const WinDirWatcher &) = delete;
-    WinDirWatcher &operator=(const WinDirWatcher &) = delete;
-    WinDirWatcher(WinDirWatcher &&) = delete;
-    WinDirWatcher &operator=(WinDirWatcher &&) = delete;
+    const char *BackendName() const { return "ReadDirectoryChangesW"; }
 
     bool Init(const string &watch_dir) {
         Close();
@@ -735,7 +751,6 @@ struct WinDirWatcher {
         return true;
     }
 
-    // Waits up to `timeout_ms` for any change; sets `hint_out` when a single `.goose` file changed.
     WaitResult Wait(int timeout_ms, string &hint_out) {
         hint_out.clear();
         if (!pending && !Arm()) return W_FAILED;
@@ -749,7 +764,6 @@ struct WinDirWatcher {
         int goose_cnt = 0;
         if (GetOverlappedResult(dir, &ov, &got, FALSE)) {
             if (got == 0 || got > sizeof(buf)) {
-                // Kernel notification buffer overflow: fall back to full scan without a hint.
                 saw_any = true;
             } else {
                 const DWORD hdr_sz = (DWORD)offsetof(FILE_NOTIFY_INFORMATION, FileName);
@@ -770,7 +784,7 @@ struct WinDirWatcher {
                                     (nrel.rfind("build", 0) == 0 && nrel.find('/') != string::npos);
                                 if (!is_ignored_dir) {
                                     saw_any = true;
-                                    if (nrel.size() > 6 && nrel.compare(nrel.size() - 6, 6, ".goose") == 0) {
+                                    if (IsGooseFile(nrel)) {
                                         string full = cat(root_dir, "/", nrel);
                                         if (goose_cnt == 0) single_hint = full;
                                         else if (single_hint != full) single_hint.clear();
@@ -812,9 +826,219 @@ struct WinDirWatcher {
         if (evt) { CloseHandle(evt); evt = NULL; }
         pending = false;
     }
+#elif defined(__linux__)
+    int ifd = -1;
+    string root_dir;
+    unordered_map<int, string> wd_to_dir;
 
-    ~WinDirWatcher() { Close(); }
-};
+    const char *BackendName() const { return "inotify"; }
+
+    bool AddDirWatch(const string &dir_path) {
+        if (ifd < 0 || wd_to_dir.size() >= kMaxPosixWatches) return false;
+        int wd = inotify_add_watch(ifd, dir_path.c_str(),
+                                   IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE |
+                                   IN_DELETE_SELF | IN_MOVE_SELF);
+        if (wd < 0) return false;
+        wd_to_dir[wd] = dir_path;
+        return true;
+    }
+
+    bool Init(const string &watch_dir) {
+        Close();
+        root_dir = ForwardSlashes(AbsolutePath(watch_dir));
+        ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (ifd < 0) return false;
+        if (!AddDirWatch(root_dir)) { Close(); return false; }
+        std::error_code ec;
+        for (auto it = filesystem::recursive_directory_iterator(filesystem::path(root_dir), ec);
+             !ec && it != filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code lec;
+            if (!it->is_directory(lec) || lec) continue;
+            auto bn = it->path().filename().string();
+            if (IsIgnoredSubdir(bn)) { it.disable_recursion_pending(); continue; }
+            if (!AddDirWatch(ForwardSlashes(it->path().string()))) { Close(); return false; }
+        }
+        return true;
+    }
+
+    WaitResult Wait(int timeout_ms, string &hint_out) {
+        hint_out.clear();
+        if (ifd < 0) return W_FAILED;
+        struct pollfd pfd {};
+        pfd.fd = ifd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, timeout_ms < 0 ? 0 : timeout_ms);
+        if (pr == 0) return W_TIMEOUT;
+        if (pr < 0) return (errno == EINTR) ? W_TIMEOUT : W_FAILED;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return W_FAILED;
+
+        alignas(struct inotify_event) uint8_t buf[16384];
+        bool saw_any = false;
+        string single_hint;
+        int goose_cnt = 0;
+        for (;;) {
+            ssize_t n = read(ifd, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                if (errno == EINTR) continue;
+                return W_FAILED;
+            }
+            if (n == 0) break;
+            ssize_t off = 0;
+            while (off + (ssize_t)sizeof(struct inotify_event) <= n) {
+                const auto *ev = (const struct inotify_event *)(buf + off);
+                ssize_t step = (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+                if (step <= 0 || off + step > n) break;
+                off += step;
+                if (ev->mask & IN_Q_OVERFLOW) {
+                    saw_any = true;
+                    single_hint.clear();
+                    goose_cnt = 2;
+                    continue;
+                }
+                if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
+                    wd_to_dir.erase(ev->wd);
+                    saw_any = true;
+                    single_hint.clear();
+                    goose_cnt = 2;
+                    continue;
+                }
+                auto dit = wd_to_dir.find(ev->wd);
+                if (dit == wd_to_dir.end()) continue;
+                string name;
+                if (ev->len > 0) name.assign(ev->name, strnlen(ev->name, ev->len));
+                if (name.empty() || IsIgnoredSubdir(name)) continue;
+                string full = cat(dit->second, "/", name);
+                if ((ev->mask & IN_ISDIR) && (ev->mask & (IN_CREATE | IN_MOVED_TO))) {
+                    if (!AddDirWatch(full)) return W_FAILED;
+                    saw_any = true;
+                    single_hint.clear();
+                    goose_cnt = 2;
+                    continue;
+                }
+                if (ev->mask & (IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE)) {
+                    saw_any = true;
+                    if (IsGooseFile(name)) {
+                        if (goose_cnt == 0) single_hint = full;
+                        else if (single_hint != full) single_hint.clear();
+                        goose_cnt++;
+                    } else {
+                        single_hint.clear();
+                        goose_cnt = 2;
+                    }
+                }
+            }
+        }
+        if (saw_any) {
+            hint_out = single_hint;
+            return W_CHANGED;
+        }
+        return W_TIMEOUT;
+    }
+
+    void Close() {
+        if (ifd >= 0) { close(ifd); ifd = -1; }
+        wd_to_dir.clear();
+    }
+#elif defined(__APPLE__)
+    int kq = -1;
+    string root_dir;
+    struct WatchEntry { string path; bool is_dir = false; };
+    unordered_map<int, WatchEntry> fd_map;
+
+    const char *BackendName() const { return "kqueue"; }
+
+    bool AddVnodeWatch(const string &p, bool is_dir) {
+        if (kq < 0 || fd_map.size() >= kMaxPosixWatches) return false;
+        int fd = open(p.c_str(), O_EVTONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct kevent kev {};
+        EV_SET(&kev, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+               NOTE_WRITE | NOTE_RENAME | NOTE_DELETE | NOTE_EXTEND | NOTE_ATTRIB, 0, nullptr);
+        if (kevent(kq, &kev, 1, nullptr, 0, nullptr) < 0) { close(fd); return false; }
+        fd_map[fd] = { p, is_dir };
+        return true;
+    }
+
+    bool Init(const string &watch_dir) {
+        Close();
+        root_dir = ForwardSlashes(AbsolutePath(watch_dir));
+        kq = kqueue();
+        if (kq < 0) return false;
+        if (!AddVnodeWatch(root_dir, true)) { Close(); return false; }
+        std::error_code ec;
+        for (auto it = filesystem::recursive_directory_iterator(filesystem::path(root_dir), ec);
+             !ec && it != filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code lec;
+            auto bn = it->path().filename().string();
+            if (it->is_directory(lec)) {
+                if (IsIgnoredSubdir(bn)) { it.disable_recursion_pending(); continue; }
+                if (!AddVnodeWatch(ForwardSlashes(it->path().string()), true)) { Close(); return false; }
+            } else if (it->is_regular_file(lec) && IsGooseFile(bn)) {
+                if (!AddVnodeWatch(ForwardSlashes(it->path().string()), false)) { Close(); return false; }
+            }
+        }
+        return true;
+    }
+
+    WaitResult Wait(int timeout_ms, string &hint_out) {
+        hint_out.clear();
+        if (kq < 0) return W_FAILED;
+        struct kevent evs[32];
+        struct timespec ts {};
+        int t = timeout_ms < 0 ? 0 : timeout_ms;
+        ts.tv_sec = t / 1000;
+        ts.tv_nsec = (long)(t % 1000) * 1000000L;
+        int n = kevent(kq, nullptr, 0, evs, 32, &ts);
+        if (n == 0) return W_TIMEOUT;
+        if (n < 0) return (errno == EINTR) ? W_TIMEOUT : W_FAILED;
+        bool saw_any = false;
+        bool need_resync = false;
+        string single_hint;
+        int goose_cnt = 0;
+        for (int i = 0; i < n; i++) {
+            int fd = (int)evs[i].ident;
+            auto it = fd_map.find(fd);
+            if (it == fd_map.end()) continue;
+            saw_any = true;
+            if (it->second.is_dir || (evs[i].fflags & (NOTE_DELETE | NOTE_RENAME)))
+                need_resync = true;
+            if (!it->second.is_dir && IsGooseFile(it->second.path) &&
+                !(evs[i].fflags & (NOTE_DELETE | NOTE_RENAME))) {
+                if (goose_cnt == 0) single_hint = it->second.path;
+                else if (single_hint != it->second.path) single_hint.clear();
+                goose_cnt++;
+            } else {
+                single_hint.clear();
+                goose_cnt = 2;
+            }
+        }
+        if (need_resync && !Init(root_dir)) return W_FAILED;
+        if (saw_any) {
+            hint_out = single_hint;
+            return W_CHANGED;
+        }
+        return W_TIMEOUT;
+    }
+
+    void Close() {
+        for (auto &[fd, _] : fd_map) close(fd);
+        fd_map.clear();
+        if (kq >= 0) { close(kq); kq = -1; }
+    }
+#else
+    const char *BackendName() const { return "poll"; }
+    bool Init(const string &) { return false; }
+    WaitResult Wait(int, string &) { return W_FAILED; }
+    void Close() {}
 #endif
+
+    DevDirWatcher() = default;
+    DevDirWatcher(const DevDirWatcher &) = delete;
+    DevDirWatcher &operator=(const DevDirWatcher &) = delete;
+    DevDirWatcher(DevDirWatcher &&) = delete;
+    DevDirWatcher &operator=(DevDirWatcher &&) = delete;
+    ~DevDirWatcher() { Close(); }
+};
 
 }  // namespace goose

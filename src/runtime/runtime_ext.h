@@ -529,7 +529,7 @@ GS_API int64_t gs_avx2_teddy_find(sl_u8 lo0, sl_u8 hi0, sl_u8 lo1, sl_u8 hi1, in
 GS_API void gs_avx2_fastscan32_lut4_acc(sl_u8 lut32, sl_u8 packed, int64_t cbytes, uint32_t *totals32);
 GS_API void gs_avx2_blake3_hash8(sl_u8 blk8k, uint64_t base_counter, const uint32_t *key8, uint32_t flags, uint32_t *out_cvs64);
 
-#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
+#if !defined(__TINYC__) && !defined(__CPPGM__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 #include <immintrin.h>
 static GS_INLINE uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
     __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
@@ -553,7 +553,7 @@ static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
 static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
     return gs_neon_pack16(vcltzq_s8(vld1q_s8((const int8_t *)(s.data + i))));
 }
-#elif defined(__TINYC__) && defined(GS_SEPARATE_RUNTIME)
+#elif (defined(__TINYC__) || defined(__CPPGM__)) && defined(GS_SEPARATE_RUNTIME)
 static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) { return gs_jit_match_byte16(s, i, b); }
 static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) { return gs_jit_match_high_bit16(s, i); }
 #else
@@ -813,6 +813,7 @@ GS_API int64_t gs_os_child_read_stderr(int64_t h, gs_rref out);
 GS_API int64_t gs_os_child_wait(int64_t h);
 GS_API int64_t gs_os_child_kill(int64_t h);
 GS_API int64_t gs_os_child_kill_tree(int64_t h);
+GS_API uint8_t gs_os_dev_signal_ready(void);
 GS_API int64_t gs_os_proc_peak_rss_kib(int64_t target_pid);
 GS_API uint8_t gs_os_proc_cpu_ticks(int64_t target_pid, int64_t *utime_out, int64_t *stime_out);
 GS_API int64_t gs_os_try_write_stdout(sl_u8 s);
@@ -920,7 +921,7 @@ GS_API uint64_t gs_os_vring_base(uint64_t h);
 #define GS_SIMD_CAT2(a, b) a##b
 #define GS_SIMD_CAT(a, b) GS_SIMD_CAT2(a, b)
 
-#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
+#if !defined(__TINYC__) && !defined(__CPPGM__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 #define GS_HAS_X86_TIERB 1
 #define GS_HAS_WASM_SIMD128 0
 #ifndef GS_HAS_ARM64_NEON

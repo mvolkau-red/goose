@@ -2004,6 +2004,10 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
         : ScopeComptimeImports(rq.imports, rq.call, inp.declared, dir, rq.origin,
                                env.stdlibdirs, DirOf(env.exe), env.outer);
     // A value's program hands its bytes over (B_CT_BAKE) where the text's emits its text.
+    // `vtext_fast` omits `inp.declared` (whose `#import_file` targets are already content-hashed
+    // in `inp.filehashes`) so warm CAS hits stay on the fast lex-hash path instead of re-parsing!
+    auto vtext_fast = cat(scoped_imports, "\nfn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
+                          rq.value ? ")" : "", ";\n}\n");
     auto vtext = cat(scoped_imports, "\n", inp.declared, "fn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
                      rq.value ? ")" : "", ";\n}\n");
     auto &tgt = env.outer->target;
@@ -2014,10 +2018,11 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
                           tgt.os, '\0', tgt.arch, '\0', tgt.ptr_bits);
     if (env.steps > 0) Append(key_meta, '\0', "steps:", env.steps);
     for (auto &[file, hash] : inp.filehashes) Append(key_meta, '\0', file, ':', hash);
+    if (!inp.declared.empty()) Append(key_meta, '\0', "decl:", ComptimeHashHex(inp.declared));
 
     string src_graph_hex;
     uint8_t target_mask = 0;
-    bool lex_ok = HashComptimeSourceGraphEx(vtext, vpath, dir, env.stdlibdirs, DirOf(env.exe),
+    bool lex_ok = HashComptimeSourceGraphEx(vtext_fast, vpath, dir, env.stdlibdirs, DirOf(env.exe),
                                             src_graph_hex, &target_mask);
     unique_ptr<Ast> subp;
     auto parse_sub = [&]() -> Ast & {
@@ -2306,7 +2311,7 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         auto &first = items[all_grp[0]];
         auto dir = DirOf(first.rq.origin);
         auto probe_path = cat(dir, PathStem(first.rq.file), "#probe", first.rq.nth, ".goose");
-        auto probe_text = cat(scoped_imps[all_grp[0]], "\n", resolved[all_grp[0]].declared, "fn main() {}\n");
+        auto probe_text = cat(scoped_imps[all_grp[0]], "\nfn main() {}\n");
         string probe_lex_hex;
         uint8_t probe_target_mask = 0;
         bool probe_lex_ok = HashComptimeSourceGraphEx(probe_text, probe_path, dir, env.stdlibdirs, DirOf(env.exe),

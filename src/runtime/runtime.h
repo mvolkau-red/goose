@@ -262,11 +262,23 @@ static inline uint64_t gs_select_cmov_u64(uint32_t cond, uint64_t a, uint64_t b)
 #if (GS_NEED_THREADS || GS_PAR) && !defined(__wasi__) && !defined(__wasm__)
 #ifdef _MSC_VER
 #define GS_TLS __declspec(thread)
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__CPPGM__) && \
+      !defined(GS_HOSTED_LIB) && !defined(__APPLE__) && !defined(_WIN32) && \
+      (!defined(__PIC__) || defined(__PIE__))
+#define GS_TLS __thread __attribute__((tls_model("local-exec")))
 #else
 #define GS_TLS __thread
 #endif
 #else
 #define GS_TLS
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__CPPGM__)
+#define GS_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define GS_RESTRICT __restrict
+#else
+#define GS_RESTRICT
 #endif
 
 /* The linkage of everything the runtime defines outside this file. */
@@ -402,11 +414,11 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
 /* The compiler's word on a loop (CodeGen::IterationsIndependent): no iteration
    reads what another stores, so the C compiler need not check for it. Put on
    the line before the `for`. */
-#if defined(__clang__)
+#if defined(__clang__) && !defined(__CPPGM__)
 #define GS_IVDEP _Pragma("clang loop vectorize(assume_safety)")
 #elif defined(_MSC_VER)
 #define GS_IVDEP __pragma(loop(ivdep))
-#elif defined(__GNUC__) && !defined(__TINYC__)
+#elif defined(__GNUC__) && !defined(__TINYC__) && !defined(__CPPGM__)
 #define GS_IVDEP _Pragma("GCC ivdep")
 #else
 #define GS_IVDEP
@@ -467,7 +479,7 @@ static GS_NOINLINE void gs_coro_scribble(void) {
    outside the GS_VEC test) and never as a parameter or result, so code
    built for one instruction set never hands a vector to code built for
    another, which the x86-64 ABI forbids for wide vectors. */
-#if !defined(GS_VEC) && (defined(__clang__) || defined(__GNUC__)) && !defined(__TINYC__)
+#if !defined(GS_VEC) && (defined(__clang__) || defined(__GNUC__)) && !defined(__TINYC__) && !defined(__CPPGM__)
 #define GS_VEC 1
 #endif
 #if GS_VEC
@@ -491,7 +503,7 @@ typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias
 #define GS_VEC 0
 #endif
 
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__) && !defined(__CPPGM__)
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
 #define GS_SIMD_BASE 2
 #elif defined(__AVX2__)
@@ -506,7 +518,7 @@ typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias
 #define GS_SIMD_BASE 0
 #endif
 
-#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__)
+#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__) && !defined(__CPPGM__)
 #ifndef GS_SIMD
 #define GS_SIMD 2
 #endif
@@ -543,9 +555,9 @@ typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias
    independent, so the C compiler may vectorize it without proving that
    itself: each compiler's "ignore vector dependencies" pragma, directly
    before the for. Under a compiler without one the loop is as any other. */
-#if defined(__clang__) && !defined(__TINYC__)
+#if defined(__clang__) && !defined(__TINYC__) && !defined(__CPPGM__)
 #define GS_SIMD_LOOP _Pragma("clang loop vectorize(assume_safety)")
-#elif defined(__GNUC__) && !defined(__TINYC__)
+#elif defined(__GNUC__) && !defined(__TINYC__) && !defined(__CPPGM__)
 #define GS_SIMD_LOOP _Pragma("GCC ivdep")
 #elif defined(_MSC_VER)
 #define GS_SIMD_LOOP __pragma(loop(ivdep))
@@ -557,7 +569,7 @@ typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias
    pragma is both, and overrides a cost model that is often right about a
    loop nobody asked lanes of, so there the loop is as any other; it tests
    for overlap at run time instead. */
-#if defined(__clang__) || defined(__TINYC__)
+#if defined(__clang__) || defined(__TINYC__) || defined(__CPPGM__)
 #define GS_INDEP_LOOP
 #elif defined(__GNUC__)
 #define GS_INDEP_LOOP _Pragma("GCC ivdep")
@@ -721,7 +733,7 @@ GS_API uint64_t gs_hw_caps_rt(void);
 static inline uint64_t gs_hw_caps(void) {
     static uint64_t cached = 0;
     uint64_t v = cached;
-    if (!v) {
+    if (GS_UNLIKELY(!v)) {
         v = gs_hw_caps_rt() | (1ull << 63);
         cached = v;
     }
@@ -732,19 +744,19 @@ static inline uint64_t gs_hw_caps(void) {
     static uint64_t cached = 0;
 #if (defined(__GNUC__) || defined(__clang__))
     uint64_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    if (!v) {
+    if (GS_UNLIKELY(!v)) {
         v = gs_hw_caps_detect() | (1ull << 63);
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
     uint64_t v = (uint64_t)__iso_volatile_load64((const volatile __int64 *)&cached);
-    if (!v) {
+    if (GS_UNLIKELY(!v)) {
         v = gs_hw_caps_detect() | (1ull << 63);
         _InterlockedExchange64((volatile long long *)&cached, (long long)v);
     }
 #else
     uint64_t v = cached;
-    if (!v) {
+    if (GS_UNLIKELY(!v)) {
         v = gs_hw_caps_detect() | (1ull << 63);
         cached = v;
     }
@@ -779,7 +791,7 @@ static inline int gs_simd_detect(void) {
 static inline int gs_simd_level(void) {
     static int level = -1;
     int l = __atomic_load_n(&level, __ATOMIC_RELAXED);
-    if (l < 0) {
+    if (GS_UNLIKELY(l < 0)) {
         l = gs_simd_detect();
         if (l > GS_SIMD) l = GS_SIMD;
         __atomic_store_n(&level, l, __ATOMIC_RELAXED);
@@ -888,9 +900,9 @@ static uint64_t gs_bytemask(int64_t k) {
    overlapping, where the library's memcpy would take a call and a dispatch
    on the length; as the C library's memcpy, it takes runs that do not
    overlap. */
-static void gs_memcpy(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
+static void gs_memcpy(void *GS_RESTRICT dst, const void *GS_RESTRICT src, size_t n) {
+    uint8_t *GS_RESTRICT d = (uint8_t *GS_RESTRICT)dst;
+    const uint8_t *GS_RESTRICT s = (const uint8_t *GS_RESTRICT)src;
     if (n <= 16) {
         if (n >= 8) {
             uint64_t a = gs_ld64(s), b = gs_ld64(s + n - 8);
@@ -1320,7 +1332,7 @@ static uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) {
    the C cast truncates by itself (one hardware conversion, where trunc() is
    a libm call on baseline x86-64), so only NaN and the values beyond the
    range take the wrap, out of line. */
-static GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
+static GS_NOINLINE GS_COLD int64_t gs_f2iwrap_slow(double d) {
     if (!(d > -INFINITY && d < INFINITY)) return 0;
 #if defined(__TINYC__) && defined(_WIN32)
     double td = d >= 0.0 ? floor(d) : ceil(d);
@@ -1332,7 +1344,7 @@ static GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
     return (int64_t)(uint64_t)d;
 }
 static int64_t gs_f2iwrap(double d) {
-    if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) return (int64_t)d;
+    if (GS_LIKELY(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) return (int64_t)d;
     return gs_f2iwrap_slow(d);
 }
 
@@ -1415,7 +1427,7 @@ static uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
    falls far behind clang's where values are wider than the lane unit or
    elements are structs (bench/spmd/GCC.md). -DGS_SPMD_INTRIN=0 or 1 picks
    the other under gcc and clang. */
-#if !defined(GS_SPMD_INTRIN) && !defined(__TINYC__) && \
+#if !defined(GS_SPMD_INTRIN) && !defined(__TINYC__) && !defined(__CPPGM__) && \
     ((defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)) || \
      (defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)))
 #define GS_SPMD_INTRIN 1
@@ -1426,7 +1438,7 @@ static uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
 #ifndef GS_SPMD
 #define GS_SPMD 1
 #endif
-#if GS_DEBUG || defined(__TINYC__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN) || \
+#if GS_DEBUG || defined(__TINYC__) || defined(__CPPGM__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN) || \
     ((defined(__wasm__) || defined(__wasi__)) && !defined(__wasm_simd128__))
 #undef GS_SPMD
 #define GS_SPMD 0
@@ -1452,7 +1464,7 @@ static uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
 
 #if GS_SPMD && !GS_SPMD_INTRIN
 /* gcc on x86, which takes a few operations from <immintrin.h>. */
-#if !defined(__clang__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
+#if !defined(__clang__) && !defined(__CPPGM__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
 #define GS_VGCCX86 1
 #include <immintrin.h>
 #else
@@ -2605,16 +2617,16 @@ static int64_t gs_uleb_size(const uint8_t *p) {
    program stored, so scalar fields and relative offsets keep the loop above
    inline, where the compilers peel the first byte themselves. */
 
-static GS_NOINLINE int64_t gs_uleb_read_slow(const uint8_t *p) {
+static GS_NOINLINE GS_COLD int64_t gs_uleb_read_slow(const uint8_t *p) {
     return gs_uleb_read(p);
 }
 
-static GS_NOINLINE int64_t gs_uleb_size_slow(const uint8_t *p) {
+static GS_NOINLINE GS_COLD int64_t gs_uleb_size_slow(const uint8_t *p) {
     return gs_uleb_size(p);
 }
 
-#define GS_ULEB_READ(p) ((*(p) & 0x80) ? gs_uleb_read_slow(p) : (int64_t)*(p))
-#define GS_ULEB_SIZE(p) ((*(p) & 0x80) ? gs_uleb_size_slow(p) : (int64_t)1)
+#define GS_ULEB_READ(p) (GS_UNLIKELY(*(p) & 0x80) ? gs_uleb_read_slow(p) : (int64_t)*(p))
+#define GS_ULEB_SIZE(p) (GS_UNLIKELY(*(p) & 0x80) ? gs_uleb_size_slow(p) : (int64_t)1)
 
 static int64_t gs_uleb_write(uint8_t *p, uint64_t v) {
     uint8_t *q = p;
@@ -2752,8 +2764,10 @@ static GS_INLINE void gs_prefetch_write_x86(const void *p) {
 
 /* CPU spin-wait hint behind cpu_pause(): avoids memory-order pipeline nukes. */
 static GS_INLINE void gs_cpu_pause(void) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && (defined(__x86_64__) || defined(__i386__))
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__CPPGM__) && (defined(__x86_64__) || defined(__i386__))
     __builtin_ia32_pause();
+#elif defined(__CPPGM__) && (defined(__x86_64__) || defined(__i386__))
+    __asm__ __volatile__("pause" ::: "memory");
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     _mm_pause();
 #elif defined(_MSC_VER) && defined(_M_ARM64)

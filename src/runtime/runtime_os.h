@@ -5869,3 +5869,39 @@ GS_API uint64_t gs_os_vring_base(uint64_t h) {
     gs_vring *vr = (gs_vring *)(uintptr_t)h;
     return (uint64_t)(uintptr_t)vr->base;
 }
+
+/* Stage 53C (`53C-MATH-NOERRNO`): Opt-in `goose dev` overlapped readiness handoff.
+   If `GOOSE_DEV_READY_FD` is present in the environment, writes `'R'` once and closes the
+   inherited write fd/HANDLE (at most once per process; rejects negative/overflow/stdio fds). */
+GS_API uint8_t gs_os_dev_signal_ready(void) {
+    const char *v = getenv("GOOSE_DEV_READY_FD");
+    if (!v || v[0] < '0' || v[0] > '9') return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long fd_val = strtoull(v, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return 0;
+#ifdef _WIN32
+    HANDLE h = (HANDLE)(uintptr_t)fd_val;
+    if (!h || h == INVALID_HANDLE_VALUE) return 0;
+    static volatile long signaled = 0;
+    if (InterlockedExchange(&signaled, 1) != 0) return 0;
+    DWORD nw = 0;
+    BOOL ok = WriteFile(h, "R", 1, &nw, NULL);
+    CloseHandle(h);
+    return (ok && nw == 1) ? 1 : 0;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)fd_val;
+    return 0;
+#else
+    if (fd_val < 3 || fd_val > (unsigned long long)INT_MAX) return 0;
+    static int signaled = 0;
+    if (__atomic_exchange_n(&signaled, 1, __ATOMIC_ACQ_REL) != 0) return 0;
+    int fd = (int)fd_val;
+    ssize_t n;
+    do {
+        n = write(fd, "R", 1);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    return (n == 1) ? 1 : 0;
+#endif
+}

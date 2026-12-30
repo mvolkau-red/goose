@@ -24,6 +24,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -4468,6 +4469,100 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         return (rc2 == 0 && rc3 == 0 && inc2 && !inc3) ? 0 : 1;
     }
     intptr_t child = 0;
+    intptr_t ready_rfd = -1;
+    bool child_opted_in_ready = false;
+    int bin_slot = 0;
+    string active_bin_path;
+    auto close_ready_rfd = [](intptr_t &rfd) {
+        if (rfd < 0) return;
+#ifdef _WIN32
+        CloseHandle((HANDLE)rfd);
+#else
+        close((int)rfd);
+#endif
+        rfd = -1;
+    };
+    auto create_ready_pipe = [](intptr_t &rfd_out, intptr_t &wfd_out) -> bool {
+        rfd_out = -1; wfd_out = -1;
+#ifdef _WIN32
+        SECURITY_ATTRIBUTES sa {};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE rh = NULL, wh = NULL;
+        if (!CreatePipe(&rh, &wh, &sa, 0)) return false;
+        SetHandleInformation(rh, HANDLE_FLAG_INHERIT, 0);
+        rfd_out = (intptr_t)rh;
+        wfd_out = (intptr_t)wh;
+        return true;
+#else
+        int fds[2] = { -1, -1 };
+        if (pipe(fds) != 0) return false;
+        int rf = fcntl(fds[0], F_GETFD, 0);
+        if (rf >= 0) fcntl(fds[0], F_SETFD, rf | FD_CLOEXEC);
+        int wf = fcntl(fds[1], F_GETFD, 0);
+        if (wf >= 0) fcntl(fds[1], F_SETFD, wf & ~FD_CLOEXEC);
+        rfd_out = (intptr_t)fds[0];
+        wfd_out = (intptr_t)fds[1];
+        return true;
+#endif
+    };
+    // Returns 1 if 'R' byte arrived, 0 if still waiting, -1 if pipe closed/EOF or error.
+    auto poll_ready_byte = [](intptr_t rfd, int timeout_ms) -> int {
+        if (rfd < 0) return -1;
+#ifdef _WIN32
+        auto deadline = chrono::steady_clock::now() + chrono::milliseconds(std::max(0, timeout_ms));
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe((HANDLE)rfd, NULL, 0, NULL, &avail, NULL)) return -1;
+            if (avail > 0) {
+                char c = 0; DWORD nr = 0;
+                if (ReadFile((HANDLE)rfd, &c, 1, &nr, NULL) && nr == 1 && c == 'R') return 1;
+                return -1;
+            }
+            if (timeout_ms <= 0 || chrono::steady_clock::now() >= deadline) return 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+#else
+        struct pollfd pfd {};
+        pfd.fd = (int)rfd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, timeout_ms < 0 ? 0 : timeout_ms);
+        if (pr == 0) return 0;
+        if (pr < 0) return (errno == EINTR) ? 0 : -1;
+        if (pfd.revents & POLLIN) {
+            char c = 0;
+            ssize_t n;
+            do {
+                n = read((int)rfd, &c, 1);
+            } while (n < 0 && errno == EINTR);
+            if (n == 1 && c == 'R') return 1;
+            return -1;
+        }
+        return -1;
+#endif
+    };
+    auto spawn_with_ready = [&](const string &launch_bin, double compile_ms, intptr_t &rfd_out) -> intptr_t {
+        rfd_out = -1;
+        intptr_t rfd = -1, wfd = -1;
+        bool has_pipe = create_ready_pipe(rfd, wfd);
+        if (has_pipe) SetEnvVar("GOOSE_DEV_READY_FD", cat((uint64_t)(uintptr_t)wfd));
+        SetEnvVar("GOOSE_DEV_COMPILE_MS", cat((long long)(compile_ms + 0.5)));
+        vector<string> rcmd = { launch_bin };
+        rcmd.insert(rcmd.end(), dev_args.begin(), dev_args.end());
+        intptr_t ch = SpawnPassthrough(rcmd);
+        UnsetEnvVar("GOOSE_DEV_READY_FD");
+        if (has_pipe) {
+#ifdef _WIN32
+            CloseHandle((HANDLE)wfd);
+#else
+            close((int)wfd);
+#endif
+            if (ch) rfd_out = rfd;
+            else close_ready_rfd(rfd);
+        }
+        return ch;
+    };
+
     ResidentDevSession sess { exe, target, hot_shared };
     auto rebuild_and_spawn = [&](const string &changed_hint = {}) {
         // Build to a sibling temp path first so syntax errors keep the previous server running
@@ -4492,43 +4587,114 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
                     bin_path.c_str(), ms, was_inc ? "incremental" : "full");
             return;
         }
+        // Check if current child signaled `'R'` on `GOOSE_DEV_READY_FD` since launch (opting into overlapped handoff).
+        if (ready_rfd >= 0) {
+            int pr = poll_ready_byte(ready_rfd, 0);
+            if (pr == 1) { child_opted_in_ready = true; close_ready_rfd(ready_rfd); }
+            else if (pr < 0) close_ready_rfd(ready_rfd);
+        }
+        // Overlapped handoff ONLY when child previously opted in via `'R'` AND is still alive (`<= 2` children max!).
+        if (child_opted_in_ready && child && IsChildAlive(child)) {
+            int next_slot = bin_slot ^ 1;
+            auto cand_bin = cat(bin_path, next_slot ? ".b" : ".a"
+#ifdef _WIN32
+                                ".exe"
+#endif
+                                );
+            if (auto ec = RenamePath(tmp_path, cand_bin)) {
+                std::error_code rmec;
+                filesystem::remove(tmp_path, rmec);
+                fprintf(stderr, "goose dev: failed to stage %s: %s\n", cand_bin.c_str(), ec.message().c_str());
+                return;
+            }
+            intptr_t cand_rfd = -1;
+            intptr_t cand = spawn_with_ready(cand_bin, ms, cand_rfd);
+            if (!cand) {
+                std::error_code rmec;
+                filesystem::remove(cand_bin, rmec);
+                fprintf(stderr, "goose dev: failed to launch candidate %s, keeping previous child\n", cand_bin.c_str());
+                return;
+            }
+            // Wait up to 2000 ms for candidate `'R'` byte; crash-before-`'R'` restores previous child cleanly!
+            auto t_wait0 = chrono::steady_clock::now();
+            int got_ready = 0;
+            bool cand_crashed = false;
+            while (chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t_wait0).count() < 2000) {
+                got_ready = poll_ready_byte(cand_rfd, 10);
+                if (got_ready == 1) break;
+                if (!IsChildAlive(cand)) { cand_crashed = true; break; }
+                if (got_ready < 0) {
+                    // Resolve pipe-close vs child-exit race (up to 50 ms).
+                    for (int k = 0; k < 5; k++) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        if (!IsChildAlive(cand)) { cand_crashed = true; break; }
+                    }
+                    break;
+                }
+            }
+            if (cand_crashed) {
+                close_ready_rfd(cand_rfd);
+                StopChild(cand);
+                std::error_code rmec;
+                filesystem::remove(cand_bin, rmec);
+                fprintf(stderr, "goose dev: candidate exited before ready, keeping previous child alive\n");
+                return;
+            }
+            // Retire previous child on `'R'` or 2s timeout, promoting candidate as active (`<= 2` children invariant).
+            close_ready_rfd(ready_rfd);
+            StopChild(child);
+            if (!active_bin_path.empty() && active_bin_path != cand_bin) {
+                std::error_code rmec;
+                filesystem::remove(active_bin_path, rmec);
+            }
+            child = cand;
+            bin_slot = next_slot;
+            active_bin_path = cand_bin;
+            child_opted_in_ready = (got_ready == 1);
+            if (got_ready == 0) ready_rfd = cand_rfd;
+            else close_ready_rfd(cand_rfd);
+            fprintf(stderr, "goose dev: handoff %s in %.1f ms (%s, %s)\n",
+                    target.c_str(), ms, was_inc ? "incremental" : "full",
+                    got_ready == 1 ? "ready-fd" : "2s-timeout");
+            return;
+        }
+        // Default 95% path: strict stop-before-spawn (zero port/SQLite lock conflicts).
+        close_ready_rfd(ready_rfd);
+        child_opted_in_ready = false;
         StopChild(child); child = 0;
         if (auto ec = RenamePath(tmp_path, bin_path)) {
             fprintf(stderr, "goose dev: failed to publish %s: %s\n", bin_path.c_str(), ec.message().c_str());
             return;
         }
-        vector<string> rcmd = { bin_path };
-        rcmd.insert(rcmd.end(), dev_args.begin(), dev_args.end());
-        child = SpawnPassthrough(rcmd);
+        active_bin_path = bin_path;
+        child = spawn_with_ready(bin_path, ms, ready_rfd);
         if (!child) fprintf(stderr, "goose dev: failed to launch %s\n", bin_path.c_str());
         else fprintf(stderr, "goose dev: restarted %s in %.1f ms (%s)\n",
                      target.c_str(), ms, was_inc ? "incremental" : "full");
     };
     auto stamp = scan_stamp();
-#ifdef _WIN32
     auto watch_root = filesystem::path(target).parent_path();
     if (watch_root.empty()) watch_root = ".";
-    WinDirWatcher win_watcher;
-    bool use_win_watcher = win_watcher.Init(watch_root.string());
-#endif
-    fprintf(stderr, "goose dev: watching %s (%s%s)\n", target.c_str(),
+    DevDirWatcher watcher;
+    bool use_watcher = watcher.Init(watch_root.string());
+    fprintf(stderr, "goose dev: watching %s (%s%s%s)\n", target.c_str(),
             hot_shared ? "Tier 2 --shared --fast hot-swap" : "Tier 1 sharded --fast reload",
-#ifdef _WIN32
-            use_win_watcher ? ", ReadDirectoryChangesW" : ""
-#else
-            ""
-#endif
-            );
+            use_watcher ? ", " : "",
+            use_watcher ? watcher.BackendName() : "");
     rebuild_and_spawn();
     for (;;) {
-#ifdef _WIN32
-        if (use_win_watcher) {
+        if (ready_rfd >= 0) {
+            int pr = poll_ready_byte(ready_rfd, 0);
+            if (pr == 1) { child_opted_in_ready = true; close_ready_rfd(ready_rfd); }
+            else if (pr < 0) close_ready_rfd(ready_rfd);
+        }
+        if (use_watcher) {
             string hint;
-            auto wr = win_watcher.Wait(interval_ms, hint);
-            if (wr == WinDirWatcher::W_FAILED) {
-                win_watcher.Close();
-                use_win_watcher = false;
-            } else if (wr == WinDirWatcher::W_CHANGED && !hint.empty()) {
+            auto wr = watcher.Wait(interval_ms, hint);
+            if (wr == DevDirWatcher::W_FAILED) {
+                watcher.Close();
+                use_watcher = false;
+            } else if (wr == DevDirWatcher::W_CHANGED && !hint.empty()) {
                 rebuild_and_spawn(hint);
                 stamp = scan_stamp();
                 continue;
@@ -4536,9 +4702,6 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
         }
-#else
-        std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
-#endif
         auto ns = scan_stamp();
         if (ns != stamp) {
             stamp = ns;
@@ -5185,9 +5348,10 @@ int Main(int argc, char **argv) {
             if (cpuarch.empty()) { fprintf(stderr, "--cpu= requires a target architecture\n"); return 1; }
         }
         else if (arg == "--lto") ltomode = "thin";
+        else if (arg == "--no-lto") ltomode = "off";
         else if (arg.rfind("--lto=", 0) == 0) {
             ltomode = arg.substr(6);
-            if (ltomode.empty()) { fprintf(stderr, "--lto= requires thin or full\n"); return 1; }
+            if (ltomode.empty()) { fprintf(stderr, "--lto= requires thin, full, or off\n"); return 1; }
         }
         else if (arg == "--pgo-gen") pgogen = "pgo-data";
         else if (arg.rfind("--pgo-gen=", 0) == 0) {
@@ -5222,6 +5386,9 @@ int Main(int argc, char **argv) {
                 return 1;
             }
             return 0;
+        }
+        else if (arg == "--test-macho-codesig") {
+            return RunMachoCodeSigSelfTest(stdout);
         }
         else if (arg == "--emit-runtime" && i + 1 < argc) {
             auto path = argv[++i];
@@ -5895,8 +6062,8 @@ int Main(int argc, char **argv) {
             fprintf(stderr, "invalid --cpu architecture: %s\n", cpuarch.c_str());
             return 1;
         }
-        if (!ltomode.empty() && ltomode != "thin" && ltomode != "full") {
-            fprintf(stderr, "--lto takes thin or full, not %s\n", ltomode.c_str());
+        if (!ltomode.empty() && ltomode != "thin" && ltomode != "full" && ltomode != "off") {
+            fprintf(stderr, "--lto takes thin, full, or off, not %s\n", ltomode.c_str());
             return 1;
         }
         if (!pgogen.empty() && !pgouse.empty()) {
@@ -5907,7 +6074,7 @@ int Main(int argc, char **argv) {
             fprintf(stderr, "--profile checked cannot be combined with --contracts=off\n");
             return 1;
         }
-        if ((releasebuild || checkedbuild || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty()) &&
+        if ((releasebuild || checkedbuild || !cpuarch.empty() || (!ltomode.empty() && ltomode != "off") || !pgogen.empty() || !pgouse.empty()) &&
             (debug || fastbuild)) {
             fprintf(stderr, "--release/--profile checked/--cpu/--lto/--pgo cannot be combined with --debug or --fast\n");
             return 1;
@@ -6031,7 +6198,7 @@ int Main(int argc, char **argv) {
     struct StageTimings {
         double parse_ms = 0, resolve_ms = 0, tc_ms = 0, purity_ms = 0, unslop_ms = 0;
         double opt_ms = 0, bce_ms = 0, z3_ms = 0, cg_ms = 0;
-        double shard_ms = 0, hash_ms = 0, cc_ms = 0, link_ms = 0;
+        double shard_ms = 0, rt_ms = 0, hash_ms = 0, cc_ms = 0, link_ms = 0;
         chrono::steady_clock::time_point start = chrono::steady_clock::now();
     };
     StageTimings st;
@@ -6043,10 +6210,10 @@ int Main(int argc, char **argv) {
         double total = ms_since(st.start);
         double rss_mb = (double)ProcessPeakRssBytes() / (1024.0 * 1024.0);
         fprintf(msgs, "stages: parse=%.1fms resolve=%.1fms tc=%.1fms purity=%.1fms unslop=%.1fms opt=%.1fms "
-                      "bce=%.1fms z3=%.1fms cg=%.1fms shard=%.1fms hash=%.1fms cc=%.1fms link=%.1fms "
+                      "bce=%.1fms z3=%.1fms cg=%.1fms shard=%.1fms rt=%.1fms hash=%.1fms cc=%.1fms link=%.1fms "
                       "total=%.1fms rss=%.1fMB\n",
                 st.parse_ms, st.resolve_ms, st.tc_ms, st.purity_ms, st.unslop_ms, st.opt_ms,
-                st.bce_ms, st.z3_ms, st.cg_ms, st.shard_ms, st.hash_ms,
+                st.bce_ms, st.z3_ms, st.cg_ms, st.shard_ms, st.rt_ms, st.hash_ms,
                 st.cc_ms, st.link_ms, total, rss_mb);
     };
     bool main_hermetic = false;
@@ -7080,11 +7247,30 @@ int Main(int argc, char **argv) {
         auto runtime_ext_text = RuntimeFileText("runtime_ext.h");
         auto stackcfg = StackConfigOf(cdefines);
         if (build_with_cert) buildopts.cert_json = std::move(build_cert_json);
+        bool is_cppgm_req = false;
+        if (verb == "build") {
+            string req_cc = ccrequest;
+            if (req_cc.empty()) {
+                if (auto env_cc = getenv("GOOSE_CC"); env_cc && *env_cc) req_cc = env_cc;
+            }
+            if (!req_cc.empty() && LowerNoExe(BaseName(req_cc)) == "cppgm") is_cppgm_req = true;
+            if (is_cppgm_req) {
+                if (buildopts.target.os == "windows" || buildopts.target.arch == "wasm32" || buildopts.target.arch == "wasm64")
+                    throw CompileError { "--cc cppgm supports System V ELF64 (Linux) and Mach-O (macOS) only, not Windows or WASM" };
+                if (buildopts.simdmin > 0 || buildopts.standalone || buildopts.noshards ||
+                    buildopts.shared || buildopts.staticlib || buildopts.debug || buildopts.dryrun ||
+                    splitoption || !buildopts.cpu.empty() ||
+                    (!buildopts.lto.empty() && buildopts.lto != "off") ||
+                    !buildopts.pgo_gen.empty() || !buildopts.pgo_use.empty() || buildopts.opt_remarks ||
+                    buildopts.jcc_align || !buildopts.cert_json.empty())
+                    throw CompileError { "--cc cppgm is incompatible with --simd, --cpu, --debug, --dry-run, --split, --standalone, --no-shards, --shared, --static-lib, --lto, --pgo-*, --opt-remarks, --jcc-align, and --verdict=full" };
+            }
+        }
         bool useshards = verb == "build" && !nocgen && !buildopts.standalone && !buildopts.shared
                          && !buildopts.staticlib && !buildopts.noshards && !buildopts.dryrun && !debuginfo
                          && buildopts.cert_json.empty()
                          && !splitoption
-                         && (buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
+                         && (is_cppgm_req || buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
         bool slim_ext = jit && includes.empty() && outfile.empty() && !useshards;
         if (library && purity) purity->RefreshTrapEffects();
         unordered_set<FnSpec *> checkfree_exports;
@@ -7563,8 +7749,17 @@ int Main(int argc, char **argv) {
                 vector<string> rsps;
                 if (!nativepkgs.empty() || !sharded) {
                     if (!findtc()) return 1;
-                    Builder b { tc, buildopts, msgs };
-                    if (!collect_native_rsps(b, rsps)) return 1;
+                    if (tc.name == "cppgm") {
+                        Toolchain host_tc;
+                        BuildOptions host_opts;
+                        if (!ResolveCppgmHostToolchain(buildopts, host_tc, host_opts, msgs,
+                                                       "host C compiler for native packages")) return 1;
+                        Builder host_b { host_tc, host_opts, msgs };
+                        if (!collect_native_rsps(host_b, rsps)) return 1;
+                    } else {
+                        Builder b { tc, buildopts, msgs };
+                        if (!collect_native_rsps(b, rsps)) return 1;
+                    }
                 }
                 BuildTimings bt;
                 int brc = 0;
@@ -7575,6 +7770,7 @@ int Main(int argc, char **argv) {
                     brc = BuildShardedExecutable(filename, *sharded, builddir, tc, findtc,
                                                  buildopts, msgs, rsps, astp->packages[0].output,
                                                  tcc_lp, &bt, res_info);
+                    st.rt_ms = bt.rt_ms;
                     st.hash_ms = bt.hash_ms;
                     st.cc_ms = bt.compile_ms;
                     st.link_ms = bt.link_ms;

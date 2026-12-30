@@ -135,6 +135,7 @@ struct Toolchain {
     string desc;      // For people: "MSVC 19.44.35207 (toolset 14.44.35207)".
     vector<string> cflags;  // What every compile adds, to avoid a known miscompile of this version.
     string ldflag;          // Optional fast linker flag (e.g. -fuse-ld=mold / -fuse-ld=lld).
+    bool has_lld = false;   // True if ld.lld / lld-link is available (enables Auto-ThinLTO even when mold/wild wins ldflag).
     string id;        // For the cache: name-version[-target]-hash of the path, style and cflags.
     string how;       // Where it was found: on PATH, in Visual Studio, --cc, ...
     TargetSpec target;
@@ -600,13 +601,16 @@ inline Toolchain DescribeToolchain(const string &name, const string &style, cons
 }
 
 // What the gcc-style driver at `path` is, by its banner: clang, gcc, ftlc,
-// or just cc.
+// cppgm, or just cc.
 inline string DriverKind(const string &path, bool refresh = false) {
+    auto base = LowerNoExe(BaseName(path));
+    if (base == "cppgm") return "cppgm";
     auto banner = CachedCcBanner(path, { "--version" }, refresh);
     if (banner.empty()) return "cc";
     string lower = banner;
     for (auto &c : lower) c = (char)tolower((unsigned char)c);
     if (lower.starts_with("ftlc ")) return "ftlc";
+    if (lower.find("cppgm") != string::npos) return "cppgm";
     if (lower.find("clang") != string::npos) return "clang";
     if (lower.find("gcc") != string::npos || lower.find("free software foundation") != string::npos)
         return "gcc";
@@ -626,6 +630,26 @@ inline string CxxBeside(const string &kind, const string &cc) {
     return FindOnPath(plus, InheritedPath());
 }
 
+inline bool DetectHasLld(const Toolchain &tc) {
+    if (tc.style != "cc" && tc.name != "clang-cl") return false;
+    if (tc.name == "cppgm" || tc.name == "ftlc" || tc.name == "tcc") return false;
+    #if defined(__linux__) || defined(__FreeBSD__)
+        return !FindOnPath("ld.lld", InheritedPath()).empty();
+    #elif defined(_WIN32)
+        auto slash = tc.cc.find_last_of("/\\");
+        auto dir = slash == string::npos ? string() : tc.cc.substr(0, slash + 1);
+        auto has_beside = [&](const char *n) { return !dir.empty() && PathExists(cat(dir, n)); };
+        if (tc.name == "clang-cl")
+            return has_beside("lld-link.exe") || !FindOnPath("lld-link.exe", InheritedPath()).empty();
+        return has_beside("ld.lld.exe") ||
+               (tc.name == "clang" && has_beside("lld-link.exe")) ||
+               !FindOnPath("ld.lld.exe", InheritedPath()).empty() ||
+               !FindOnPath("ld.lld", InheritedPath()).empty();
+    #else
+        return false;
+    #endif
+}
+
 inline string DetectFastLinker(const Toolchain &tc) {
     if (tc.style != "cc" && tc.name != "clang-cl") return "";
     if (auto env = getenv("GOOSE_LD"); env && *env) {
@@ -637,19 +661,7 @@ inline string DetectFastLinker(const Toolchain &tc) {
         if (!FindOnPath("wild", InheritedPath()).empty()) return "-fuse-ld=wild";
         if (!FindOnPath("ld.lld", InheritedPath()).empty()) return "-fuse-ld=lld";
     #elif defined(_WIN32)
-        auto slash = tc.cc.find_last_of("/\\");
-        auto dir = slash == string::npos ? string() : tc.cc.substr(0, slash + 1);
-        auto has_beside = [&](const char *n) { return !dir.empty() && PathExists(cat(dir, n)); };
-        if (tc.name == "clang-cl") {
-            if (has_beside("lld-link.exe") || !FindOnPath("lld-link.exe", InheritedPath()).empty())
-                return "-fuse-ld=lld";
-        } else {
-            if (has_beside("ld.lld.exe") ||
-                (tc.name == "clang" && has_beside("lld-link.exe")) ||
-                !FindOnPath("ld.lld.exe", InheritedPath()).empty() ||
-                !FindOnPath("ld.lld", InheritedPath()).empty())
-                return "-fuse-ld=lld";
-        }
+        if (DetectHasLld(tc)) return "-fuse-ld=lld";
     #endif
     return "";
 }
@@ -658,14 +670,20 @@ inline Toolchain GccStyle(const string &cc, const string &how, const string &kin
                           bool refresh = false) {
     auto k = kind.empty() ? DriverKind(cc, refresh) : kind;
     auto tc = DescribeToolchain(k, "cc", cc, CxxBeside(k, cc), how, refresh);
-    tc.ldflag = DetectFastLinker(tc);
+    if (k != "cppgm" && k != "ftlc") {
+        tc.ldflag = DetectFastLinker(tc);
+        tc.has_lld = DetectHasLld(tc);
+    }
     return tc;
 }
 
 inline Toolchain MsvcStyle(const string &name, const string &cc, const string &how,
                            bool refresh = false) {
     auto tc = DescribeToolchain(name, "msvc", cc, cc, how, refresh);
-    if (name == "clang-cl") tc.ldflag = DetectFastLinker(tc);
+    if (name == "clang-cl") {
+        tc.ldflag = DetectFastLinker(tc);
+        tc.has_lld = DetectHasLld(tc);
+    }
     return tc;
 }
 
@@ -724,24 +742,40 @@ inline string FtlcPath() {
     return IsProgramFile(p) ? p : "";
 }
 
+// cppgm, on PATH or standard local install locations; "" for none (opt-in only).
+inline string CppgmPath() {
+    auto p = FindOnPath("cppgm", InheritedPath());
+    if (!p.empty()) return p;
+    #ifndef _WIN32
+        if (auto h = getenv("HOME"); h && *h) {
+            for (auto rel : { "/.local/bin/cppgm", "/bin/cppgm" }) {
+                auto cand = cat(h, rel);
+                if (IsProgramFile(cand)) return cand;
+            }
+        }
+        if (IsProgramFile("/usr/local/bin/cppgm")) return "/usr/local/bin/cppgm";
+    #endif
+    return "";
+}
+
 // The C toolchain to build with: the one `request` asks for (a name: msvc,
-// clang-cl, clang, gcc, zig, ftlc, cc; or a path), else GOOSE_CC, else `cc` in
-// GOOSE_HOME/config, else the first found on this machine (which is never ftlc).
+// clang-cl, clang, gcc, zig, ftlc, cppgm, cc; or a path), else GOOSE_CC, else `cc` in
+// GOOSE_HOME/config, else the first found on this machine (which is never ftlc or cppgm).
 // When `target` is a cross target, auto-selects `zig cc -target <triple>` unless
 // another compiler was explicitly requested.
 inline bool FindToolchain(string request, Toolchain &out, string &why, bool refresh = false,
-                          const TargetSpec *target = nullptr) {
+                          const TargetSpec *target = nullptr, bool skip_env = false) {
     // Visual Studio's environment takes a second or two to set up the first time.
     ProgressStep step("finding the C compiler");
     TargetSpec eff = target ? *target : HostTargetSpec();
     string how = "--cc";
-    if (request.empty()) {
+    if (request.empty() && !skip_env) {
         if (auto env = getenv("GOOSE_CC"); env && *env) {
             request = env;
             how = "GOOSE_CC";
         }
     }
-    if (request.empty()) {
+    if (request.empty() && !skip_env) {
         bool found;
         auto cfg = LoadBuildFile(cat(GooseHome(), "/config"), found);
         if (found) {
@@ -820,9 +854,19 @@ inline bool FindToolchain(string request, Toolchain &out, string &why, bool refr
     if (name == "ftlc") {
         if (auto p = FtlcPath(); !p.empty()) {
             out = GccStyle(p, how, "ftlc");
+            finalize_target();
             return true;
         }
         why = cat("cannot find the C compiler ftlc (", how, ") on PATH or where its installer puts it");
+        return false;
+    }
+    if (name == "cppgm") {
+        if (auto p = CppgmPath(); !p.empty()) {
+            out = GccStyle(p, how, "cppgm", refresh);
+            finalize_target();
+            return true;
+        }
+        why = cat("cannot find the C compiler cppgm (", how, ") on PATH");
         return false;
     }
     #ifdef _WIN32
@@ -900,7 +944,7 @@ inline bool FindToolchain(string request, Toolchain &out, string &why, bool refr
         if (!name.empty() && name != "msvc" && name != "clang-cl" && name != "clang" &&
             name != "gcc" && name != "cc") {
             why = cat("unknown C compiler name ", request, " (", how,
-                      "): the names are msvc, clang-cl, clang, gcc, zig, ftlc and cc, or give a path");
+                      "): the names are msvc, clang-cl, clang, gcc, zig, ftlc, cppgm and cc, or give a path");
             return false;
         }
         why = name.empty()
@@ -922,7 +966,7 @@ inline bool FindToolchain(string request, Toolchain &out, string &why, bool refr
         }
         if (!name.empty() && name != "clang" && name != "gcc" && name != "cc") {
             why = cat("unknown C compiler name ", request, " (", how,
-                      "): the names are clang, gcc, zig, ftlc and cc, or give a path");
+                      "): the names are clang, gcc, zig, ftlc, cppgm and cc, or give a path");
             return false;
         }
         why = name.empty()
