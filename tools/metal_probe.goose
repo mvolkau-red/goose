@@ -5,7 +5,7 @@
 // (`fma_k`, `simd_peak_gflops`), STLF width-mismatch, 64B split-load, `copy_nt`/1c/allcore DRAM Roofline,
 // 4 KiB STLB page-walk cliff, `pext_u64` Zen 1/2 microcode-cliff latency (`pext_cyc`), `par_fork_us`,
 // and host metadata (`vcpus`, `cpu_vendor`, real `/sys` L1/L2/L3, `thp_mode`, `rlimit_nofile`, `perf_event_paranoid`).
-import std, os, fs, json, prof, ilp, vsimd, cas, cli;
+import std, os, fs, time, json, prof, ilp, vsimd, cas, cli;
 
 inline fn rd_u64_le(b: u8[:], off: i64) -> u64 {
     return load_le64(b, off);
@@ -13,13 +13,13 @@ inline fn rd_u64_le(b: u8[:], off: i64) -> u64 {
 
 const STRIDE_U64: i64 = 8; // 64 B cache line
 
-fn sattolo_chase(n_lines: i64, stride_u64: i64, steps: i64) -> f64 {
-    let total = n_lines * stride_u64;
-    var ring: i64[>..] = [];
-    ring.resize(total, 0);
-    var perm: i64[>..] = [];
+fn build_sattolo_ring(n_lines: i64, stride_u64: i64, seed_salt: u64,
+                      ring: i64[>..]&, perm: i64[>..]&) {
+    ring.clear();
+    ring.resize(n_lines * stride_u64, 0);
+    perm.clear();
     for i in 0..n_lines { perm.push(i); }
-    var rng: u64 = 0x9e3779b97f4a7c15 ^ (n_lines as! u64);
+    var rng: u64 = seed_salt ^ (n_lines as! u64);
     var i = n_lines - 1;
     while i > 0 {
         rng = mix64(rng + (i as! u64));
@@ -30,10 +30,14 @@ fn sattolo_chase(n_lines: i64, stride_u64: i64, steps: i64) -> f64 {
         i -= 1;
     }
     for k in 0..n_lines {
-        let cur = perm[k] * stride_u64;
-        let nxt = perm[(k + 1) % n_lines] * stride_u64;
-        ring[cur] = nxt;
+        ring[perm[k] * stride_u64] = perm[(k + 1) % n_lines] * stride_u64;
     }
+}
+
+fn sattolo_chase(n_lines: i64, stride_u64: i64, steps: i64) -> f64 {
+    var ring: i64[>..] = [];
+    var perm: i64[>..] = [];
+    build_sattolo_ring(n_lines, stride_u64, 0x9e3779b97f4a7c15, ring, perm);
     var p: i64 = 0;
     let warm = min(n_lines, 1024);
     for _ in 0..warm { p = ring[p]; }
@@ -45,7 +49,7 @@ fn sattolo_chase(n_lines: i64, stride_u64: i64, steps: i64) -> f64 {
     return cyc / steps;
 }
 
-// Measure FMA K-way breakout (`K=1` serial chain vs `K=8` independent accumulators) & scalar/SIMD GFLOP/s ridge.
+// Measure FMA K-way breakout (`K=1` serial chain vs `K=8` independent accumulators) & honest AVX2 f64x4 SIMD GFLOP/s ridge.
 fn probe_fma_k(iters: i64) -> f64, f64, i64, f64 {
     let mul: f64 = 1.0000001;
     let add: f64 = 0.0000003;
@@ -56,26 +60,76 @@ fn probe_fma_k(iters: i64) -> f64, f64, i64, f64 {
 
     var s0: f64 = 1.0; var s1: f64 = 1.1; var s2: f64 = 1.2; var s3: f64 = 1.3;
     var s4: f64 = 1.4; var s5: f64 = 1.5; var s6: f64 = 1.6; var s7: f64 = 1.7;
-    let n8 = iters / 8;
-    let wc0 = clock();
+    let n8 = max(1, iters / 8);
     let t2 = prof::rdtscp();
     for _ in 0..n8 {
         s0 = s0 * mul + add; s1 = s1 * mul + add; s2 = s2 * mul + add; s3 = s3 * mul + add;
         s4 = s4 * mul + add; s5 = s5 * mul + add; s6 = s6 * mul + add; s7 = s7 * mul + add;
     }
     let t3 = prof::rdtscp();
+
+    // Honest AVX2/SIMD `f64` vector FMA kernel (`simd for` over 256-lane L1-resident f64 buffer, 2 FLOPs/lane).
+    var vbuf: f64[256] = [1.0; 256];
+    for i in 0..256 { vbuf[i] = 1.0 + i * 0.001; }
+    let v_reps = max(16, iters / 64);
+    let wc0 = clock();
+    for _ in 0..v_reps {
+        simd for i in 0..256 {
+            vbuf[i] = vbuf[i] * mul + add;
+        }
+    }
     let wc_dt = max(clock() - wc0, 1e-6);
-    let sink = a0 + s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7;
-    if sink == -123456.789 { eprint("unreachable"); }
+    var vsink: f64 = a0 + s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7;
+    for i in 0..256 { vsink += vbuf[i]; }
+    if vsink == -123456.789 { eprint("unreachable"); }
     let d1: f64 = if t1 > t0 { t1 - t0 } else { 1.0 };
     let d8: f64 = if t3 > t2 { t3 - t2 } else { 1.0 };
     let c1 = d1 / iters;
     let c8 = d8 / (n8 * 8);
     let ratio = if c8 > 0.01 { c1 / c8 } else { 1.0 };
     let rec_k: i64 = if ratio >= 3.5 { 8 } else if ratio >= 1.8 { 4 } else { 2 };
-    // 2 FLOPs per FMA * 8 lanes/iter * 4 (AVX2 f64x4 estimate) / elapsed ns.
-    let peak_gflops = ((n8 * 16) / 1e9) / wc_dt;
+    let total_flops: f64 = v_reps * 256.0 * 2.0;
+    let peak_gflops = (total_flops / 1e9) / wc_dt;
     return c1, c8, rec_k, peak_gflops;
+}
+
+// Empirical Line Fill Buffer (LFB) MLP probe: compares 1 serial vs 8 parallel L3/DRAM pointer-chase streams.
+fn probe_lfb_k(n_lines: i64 = 16384, steps: i64 = 4096) -> i64 {
+    var ring: i64[>..] = [];
+    var perm: i64[>..] = [];
+    build_sattolo_ring(n_lines, STRIDE_U64, 0x517cc1b727220a95, ring, perm);
+    // Warm TLB/pages symmetrically before timing K=1 so K=1 does not pay cold demand-paging faults vs K=8!
+    var p0: i64 = 0;
+    let warm = min(n_lines, 1024);
+    for _ in 0..warm { p0 = ring[p0]; }
+    let t0 = prof::rdtscp();
+    for _ in 0..steps { p0 = ring[p0]; }
+    let t1 = prof::rdtscp();
+
+    let st8 = max(64, steps / 8);
+    var q0: i64 = perm[0] * STRIDE_U64;
+    var q1: i64 = perm[n_lines / 8] * STRIDE_U64;
+    var q2: i64 = perm[(2 * n_lines) / 8] * STRIDE_U64;
+    var q3: i64 = perm[(3 * n_lines) / 8] * STRIDE_U64;
+    var q4: i64 = perm[(4 * n_lines) / 8] * STRIDE_U64;
+    var q5: i64 = perm[(5 * n_lines) / 8] * STRIDE_U64;
+    var q6: i64 = perm[(6 * n_lines) / 8] * STRIDE_U64;
+    var q7: i64 = perm[(7 * n_lines) / 8] * STRIDE_U64;
+    let t2 = prof::rdtscp();
+    for _ in 0..st8 {
+        q0 = ring[q0]; q1 = ring[q1]; q2 = ring[q2]; q3 = ring[q3];
+        q4 = ring[q4]; q5 = ring[q5]; q6 = ring[q6]; q7 = ring[q7];
+    }
+    let t3 = prof::rdtscp();
+    if p0 + q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7 < -1000000 { eprint("unreachable"); }
+    let d1: f64 = if t1 > t0 { t1 - t0 } else { 1.0 };
+    let d8: f64 = if t3 > t2 { t3 - t2 } else { 1.0 };
+    let c1: f64 = d1 / steps;
+    let c8: f64 = d8 / (st8 * 8);
+    let mlp = if c8 > 0.01 { c1 / c8 } else { 1.0 };
+    if !is_finite(mlp) || mlp <= 2.0 { return 2; }
+    if mlp >= 16.0 { return 16; }
+    return (mlp + 0.5) as! i64;
 }
 
 // CP-200 (`S1c`): Measure dependent `vsimd::pext_u64` cycle latency to auto-detect AMD Zen 1/2 `106.7 cyc/op` microcode cliff!
@@ -340,13 +394,27 @@ fn main() {
     let t_start = clock();
     if self_test {
         let c_sm = sattolo_chase(32, STRIDE_U64, 512);
-        assert(c_sm >= 0.0 && c_sm == c_sm);
-        let st_pay = "{\"schema\":\"gfork.metal_profile.v2\",\"self_test\":true,\"ok\":true}";
+        let _, _, st_fk, st_gf = probe_fma_k(4096);
+        let st_lfb = probe_lfb_k(2048, 512);
+        assert(is_finite(c_sm) && c_sm > 0.0);
+        assert(st_fk >= 2 && st_fk <= 8 && is_finite(st_gf) && st_gf > 0.0);
+        assert(st_lfb >= 2 && st_lfb <= 16);
+        let st_pay = "{\"schema\":\"gfork.metal_profile.v2\",\"local_only\":true,\"self_test\":true,\"ok\":true}";
+        var td_st: u8[>..] = [];
+        var st_rcpt_dir: u8[>..] = [];
+        let has_td = temp_dir(td_st) && td_st.len > 0;
+        if has_td {
+            fs::join(st_rcpt_dir, td_st[..], str("gfork_metal_st_", pid(), "_", time_ns())[..]);
+        } else {
+            st_rcpt_dir.append(".gfork/local/receipts");
+        }
+        defer { if has_td { let _ = fs::remove_tree(st_rcpt_dir[..]); } }
         var skey: u8[>..] = [];
         cas::key_hex("metal_probe_st1", st_pay, skey);
-        let _ = cas::put_receipt(skey[..], "metal_probe", true, st_pay);
+        // Strictly local receipt store outside `.gfork/cas`!
+        let _ = cas::put_receipt(skey[..], "metal_probe", true, st_pay, st_rcpt_dir[..]);
         if as_json { print(st_pay); }
-        else { print("metal_probe --self-test: PASS (sattolo_32=", c_sm, " cyc)"); }
+        else { print("metal_probe --self-test: PASS (sattolo_32=", c_sm, " cyc, fma_k=", st_fk, ", simd_gf=", st_gf, ", lfb_k=", st_lfb, ")"); }
         return;
     }
     if !pin_thread(1) { let _ = pin_thread(0); }
@@ -381,7 +449,7 @@ fn main() {
     let nt_gbps, hw_gbps, seam_gbps, allcore_gbps = probe_streams();
     let par_fork_us = probe_par_fork_us(32);
 
-    let lfb_k: i64 = ilp::PREFETCH_DIST;
+    let lfb_k: i64 = probe_lfb_k();
     let wall_ms = (clock() - t_start) * 1000.0;
 
     var js: u8[>..] = [];
@@ -425,9 +493,17 @@ fn main() {
         }
     }
 
+    // Strictly local receipt store outside `.gfork/cas` (host-specific metrics NEVER enter `.gfork/cas`!).
+    var local_rcpt_dir: u8[>..] = [];
+    let out_dir_p = fs::dir(out_path[..]);
+    if out_dir_p.len > 0 {
+        fs::join(local_rcpt_dir, out_dir_p, "receipts");
+    } else {
+        local_rcpt_dir.append(".gfork/local/receipts");
+    }
     var rkey: u8[>..] = [];
     cas::key_hex("metal_probe1", js[..], rkey);
-    let _ = cas::put_receipt(rkey[..], "metal_probe", true, js[..]);
+    let _ = cas::put_receipt(rkey[..], "metal_probe", true, js[..], local_rcpt_dir[..]);
 
     if as_json {
         write_stdout(js[..]);

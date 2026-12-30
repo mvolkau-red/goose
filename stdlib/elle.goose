@@ -323,6 +323,12 @@ fn check(h: const ElleHistory&, rep: ElleReport&) {
     for ti in 0..ntx {
         tx_active.push(if is_committed(h.txs[ti].status) { 1 } else { 0 });
     }
+    var na_writes: WriteRec[>..] = [];
+    var na_head = dictionary<i64, i64> {};
+    var na_next: i64[>..] = [];
+    var ab_writes: WriteRec[>..] = [];
+    var ab_head = dictionary<i64, i64> {};
+    var ab_next: i64[>..] = [];
 
     var last_reg_oi = dictionary<i64, i64> {};
     var first_app_v = dictionary<i64, i64> {};
@@ -348,8 +354,14 @@ fn check(h: const ElleHistory&, rep: ElleReport&) {
                         let kv = KvKey { key: op.key, val: op.val };
                         if ab {
                             let _ = val_aborted.insert(kv, empty {});
+                            ab_writes.push(WriteRec { key: op.key, val: op.val, tx: ti, is_append: false });
+                            ab_next.push(ab_head.get(op.val) ?? -1);
+                            let _ = ab_head.insert(op.val, ab_writes.len - 1);
                         } else {
                             let _ = val_writer.insert(kv, ti);
+                            na_writes.push(WriteRec { key: op.key, val: op.val, tx: ti, is_append: false });
+                            na_next.push(na_head.get(op.val) ?? -1);
+                            let _ = na_head.insert(op.val, na_writes.len - 1);
                             let last_oi = last_reg_oi.get(op.key) ?? -1;
                             if last_oi >= 0 && oi < last_oi {
                                 let _ = val_reg_interm.insert(kv, empty {});
@@ -362,8 +374,14 @@ fn check(h: const ElleHistory&, rep: ElleReport&) {
                         let kv = KvKey { key: op.key, val: op.val };
                         if ab {
                             let _ = val_aborted.insert(kv, empty {});
+                            ab_writes.push(WriteRec { key: op.key, val: op.val, tx: ti, is_append: true });
+                            ab_next.push(ab_head.get(op.val) ?? -1);
+                            let _ = ab_head.insert(op.val, ab_writes.len - 1);
                         } else {
                             let _ = val_writer.insert(kv, ti);
+                            na_writes.push(WriteRec { key: op.key, val: op.val, tx: ti, is_append: true });
+                            na_next.push(na_head.get(op.val) ?? -1);
+                            let _ = na_head.insert(op.val, na_writes.len - 1);
                             let pv = prev_app_v.get(op.key) ?? -1;
                             if pv >= 0 {
                                 let _ = val_list_cycle.insert(KvKey { key: op.key, val: pv }, op.val);
@@ -483,6 +501,44 @@ fn check(h: const ElleHistory&, rep: ElleReport&) {
                             if cyc_nxt >= 0 && !obs_set.contains(cyc_nxt) {
                                 record_anom(rep, ANOM_G1B, "G1b: predicate read observed partial multi-append");
                             }
+                        }
+                    }
+                },
+                .PredRangeRead => {
+                    var obs_set = dictionary<i64, empty> {};
+                    for li in 0..op.list_len {
+                        let _ = obs_set.insert(h.list_vals[op.list_off + li], empty {});
+                    }
+                    for li in 0..op.list_len {
+                        let v = h.list_vals[op.list_off + li];
+                        var ai = ab_head.get(v) ?? -1;
+                        while ai >= 0 {
+                            let aw = ab_writes[ai];
+                            if aw.key >= op.key && aw.key <= op.val {
+                                record_anom(rep, ANOM_G1A, "G1a: range predicate read observed aborted write");
+                            }
+                            ai = ab_next[ai];
+                        }
+                        var ni = na_head.get(v) ?? -1;
+                        while ni >= 0 {
+                            let nw = na_writes[ni];
+                            if nw.key >= op.key && nw.key <= op.val {
+                                tx_active[nw.tx] = 1;
+                                if nw.tx != ti {
+                                    push_edge(edges, edge_dedup, nw.tx, ti, EDGE_WR, nw.key);
+                                    let kv = KvKey { key: nw.key, val: v };
+                                    if !nw.is_append && val_reg_interm.contains(kv) {
+                                        record_anom(rep, ANOM_G1B, "G1b: range predicate read observed intermediate register write");
+                                    }
+                                    if nw.is_append {
+                                        let cyc_nxt = val_list_cycle.get(kv) ?? -1;
+                                        if cyc_nxt >= 0 && !obs_set.contains(cyc_nxt) {
+                                            record_anom(rep, ANOM_G1B, "G1b: range predicate read observed partial multi-append");
+                                        }
+                                    }
+                                }
+                            }
+                            ni = na_next[ni];
                         }
                     }
                 },
@@ -616,12 +672,8 @@ fn check(h: const ElleHistory&, rep: ElleReport&) {
                 let _ = obs_set.insert(h.list_vals[op.list_off + li], empty {});
             }
             for w in writes_raw {
-                if w.key >= op.key && w.key <= op.val && w.tx != ti {
-                    if obs_set.contains(w.val) {
-                        push_edge(edges, edge_dedup, w.tx, ti, EDGE_WR, w.key);
-                    } else {
-                        push_edge(edges, edge_dedup, ti, w.tx, EDGE_PRED_RW, w.key);
-                    }
+                if w.key >= op.key && w.key <= op.val && w.tx != ti && !obs_set.contains(w.val) {
+                    push_edge(edges, edge_dedup, ti, w.tx, EDGE_PRED_RW, w.key);
                 }
             }
         }

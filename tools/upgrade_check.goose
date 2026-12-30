@@ -8,7 +8,7 @@
 //   3. Exact BFS (`sm::verify_mixed_version_bfs`) over 3-node & 5-node mixed clusters.
 //   4. Live heterogeneous 3-node & 5-node `gfork_vsr` + `gfork_wire` (`VSR2`) + `gfork_records` (`[2][ver:u16le]`)
 //      VOPR with active packet drops, `durable_prepare`/`vsr_recover` crash-recovery, and strict 100%-quorum fences.
-//   5. Optional Stage-42D Z3 `#migrate` proof check (`--verify-z3` -> `goose check --contracts-report`).
+//   5. Optional Stage-42D Z3 `#migrate` proof check (`--verify-z3` -> `goose check --verdict=claims --format=json`).
 
 import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm, gfork_pack.tar_util, cli;
 
@@ -1186,9 +1186,9 @@ fn run_mixed_version_vopr_3(seeds: i64) -> VoprUpgradeStats {
             gfork_vsr::replica_init_durable(r1, 1, 3, 1, false, false, 0, t0);
             gfork_vsr::replica_init_durable(r2, 2, 3, 1, false, false, 0, t0);
         } else {
-            gfork_vsr::replica_init(r0, 0, 3, 1, false, t0);
-            gfork_vsr::replica_init(r1, 1, 3, 1, false, t0);
-            gfork_vsr::replica_init(r2, 2, 3, 1, false, t0);
+            gfork_vsr::replica_init_mem(r0, 0, 3, 1, false, t0);
+            gfork_vsr::replica_init_mem(r1, 1, 3, 1, false, t0);
+            gfork_vsr::replica_init_mem(r2, 2, 3, 1, false, t0);
         }
         r0.fence_require_all = true; r1.fence_require_all = true; r2.fence_require_all = true;
 
@@ -1374,11 +1374,11 @@ fn run_mixed_version_vopr_5(seeds: i64) -> VoprUpgradeStats {
         let t0 = time::clock_mono(clk);
         var r0 = gfork_vsr::VsrReplica {}; var r1 = gfork_vsr::VsrReplica {}; var r2 = gfork_vsr::VsrReplica {};
         var r3 = gfork_vsr::VsrReplica {}; var r4 = gfork_vsr::VsrReplica {};
-        gfork_vsr::replica_init(r0, 0, 5, 1, false, t0); r0.fence_require_all = true;
-        gfork_vsr::replica_init(r1, 1, 5, 1, false, t0); r1.fence_require_all = true;
-        gfork_vsr::replica_init(r2, 2, 5, 1, false, t0); r2.fence_require_all = true;
-        gfork_vsr::replica_init(r3, 3, 5, 1, false, t0); r3.fence_require_all = true;
-        gfork_vsr::replica_init(r4, 4, 5, 1, false, t0); r4.fence_require_all = true;
+        gfork_vsr::replica_init_mem(r0, 0, 5, 1, false, t0); r0.fence_require_all = true;
+        gfork_vsr::replica_init_mem(r1, 1, 5, 1, false, t0); r1.fence_require_all = true;
+        gfork_vsr::replica_init_mem(r2, 2, 5, 1, false, t0); r2.fence_require_all = true;
+        gfork_vsr::replica_init_mem(r3, 3, 5, 1, false, t0); r3.fence_require_all = true;
+        gfork_vsr::replica_init_mem(r4, 4, 5, 1, false, t0); r4.fence_require_all = true;
 
         // Upgrade 2/5 -> failover V1 (r0) -> V2 (r1) -> write V1 record -> emergency rollback r1 -> V1!
         if !gfork_vsr::upgrade_replica_binary(r1, 2) || !gfork_vsr::upgrade_replica_binary(r2, 2) {
@@ -1466,7 +1466,7 @@ fn emit_upgrade_mermaid(bfs: const sm::MixedVerBfsResult&, replicas: i64, out: u
 }
 
 // Conservative check: returns false if `fpath` may depend on external local modules or `#import_file` assets
-// not captured by hashing `fpath` alone (fail-closed soundness for `upg_mig1` CAS!).
+// not captured by hashing `fpath` alone (fail-closed soundness for `upg_mig2` CAS!).
 fn is_self_contained_z3_file(fpath: const u8[:]) -> bool {
     var src: u8[>..] = [];
     if !read_file(fpath, src) { return false; }
@@ -1499,8 +1499,132 @@ fn is_self_contained_z3_file(fpath: const u8[:]) -> bool {
     return true;
 }
 
+// Strictly parses `goose check --verdict=claims --format=json` output (rejecting duplicate keys,
+// any non-zero failed/vacuous/unknown/overbudget/folded_false/admitted_by_assert counter, and any
+// non-note item except the exact benign generated `__z3_migrate_*` `(return)` wrapper invariant).
+fn parse_z3_claims_verdict(raw: const u8[:], exit_code: i64) -> bool {
+    var obj_off = find(raw, "{\"verdict\":");
+    if obj_off < 0 { obj_off = find_byte(raw, '{'); }
+    if obj_off < 0 { return false; }
+    var r = json::reader(raw[obj_off..]);
+    var scratch: u8[>..] = [];
+    var seen_top: u32 = 0;
+    var verdict_pass = false;
+    var proved: i64 = 0;
+    var total: i64 = 0;
+    var vacuous: i64 = 0;
+    var kept: i64 = 0;
+    var unknown: i64 = 0;
+    var overbudget: i64 = 0;
+    var folded_false: i64 = 0;
+    var laws_failed: i64 = 0;
+    var gpu_failed: i64 = 0;
+    var sa_admitted: i64 = 0;
+    var sa_folded: i64 = 0;
+    var sa_unbroken: i64 = 0;
+    var failures_cnt: i64 = 0;
+    var benign_gen_ret: i64 = 0;
+    var bad_items: i64 = 0;
+    var has_req_proved = false;
+    var has_ens_proved = false;
+    var bad_json = false;
+    json::each_member_decoded(r) { key =>
+        if key == "verdict" {
+            if (seen_top & (1 << 0)) != 0 { bad_json = true; } seen_top |= (1 << 0);
+            scratch.clear();
+            let v = json::read_string(r, scratch);
+            if r.error.len > 0 || (v != "PASS" && v != "FAIL") { bad_json = true; }
+            verdict_pass = (v == "PASS");
+        } else if key == "contracts" {
+            if (seen_top & (1 << 1)) != 0 { bad_json = true; } seen_top |= (1 << 1);
+            json::each_member_decoded(r) { ck =>
+                if ck == "proved" { proved = json::read_int(r); }
+                else if ck == "total" { total = json::read_int(r); }
+                else if ck == "vacuous" { vacuous = json::read_int(r); }
+                else if ck == "kept" { kept = json::read_int(r); }
+                else if ck == "unknown" { unknown = json::read_int(r); }
+                else if ck == "overbudget" { overbudget = json::read_int(r); }
+                else if ck == "folded_false" { folded_false = json::read_int(r); }
+                else { json::skip(r); }
+            };
+        } else if key == "laws" {
+            if (seen_top & (1 << 2)) != 0 { bad_json = true; } seen_top |= (1 << 2);
+            json::each_member_decoded(r) { lk =>
+                if lk == "failed" { laws_failed = json::read_int(r); }
+                else { json::skip(r); }
+            };
+        } else if key == "gpu_kernels" {
+            if (seen_top & (1 << 3)) != 0 { bad_json = true; } seen_top |= (1 << 3);
+            json::each_member_decoded(r) { gk =>
+                if gk == "failed" { gpu_failed = json::read_int(r); }
+                else { json::skip(r); }
+            };
+        } else if key == "spec_audit" {
+            if (seen_top & (1 << 4)) != 0 { bad_json = true; } seen_top |= (1 << 4);
+            json::each_member_decoded(r) { sk =>
+                if sk == "admitted_by_assert" { sa_admitted = json::read_int(r); }
+                else if sk == "folded_false" { sa_folded = json::read_int(r); }
+                else if sk == "unbroken" { sa_unbroken = json::read_int(r); }
+                else { json::skip(r); }
+            };
+        } else if key == "failures" {
+            if (seen_top & (1 << 5)) != 0 { bad_json = true; } seen_top |= (1 << 5);
+            json::each_element(r) {
+                failures_cnt += 1;
+                json::skip(r);
+            };
+        } else if key == "items" {
+            if (seen_top & (1 << 6)) != 0 { bad_json = true; } seen_top |= (1 << 6);
+            json::each_element(r) {
+                var rule_b: u8[>..] = [];
+                var lvl_b: u8[>..] = [];
+                var msg_b: u8[>..] = [];
+                var gen_f = false;
+                var seen_i: u32 = 0;
+                json::each_member_decoded(r) { ik =>
+                    if ik == "rule" {
+                        if (seen_i & 1) != 0 { bad_json = true; } seen_i |= 1;
+                        scratch.clear(); rule_b.append(json::read_string(r, scratch));
+                    } else if ik == "level" {
+                        if (seen_i & 2) != 0 { bad_json = true; } seen_i |= 2;
+                        scratch.clear(); lvl_b.append(json::read_string(r, scratch));
+                    } else if ik == "message" {
+                        if (seen_i & 4) != 0 { bad_json = true; } seen_i |= 4;
+                        scratch.clear(); msg_b.append(json::read_string(r, scratch));
+                    } else if ik == "generated" {
+                        if (seen_i & 8) != 0 { bad_json = true; } seen_i |= 8;
+                        gen_f = json::read_bool(r);
+                    } else { json::skip(r); }
+                };
+                if rule_b[..] == "goose/contract/proved" && starts_with(msg_b[..], "requires proved") {
+                    has_req_proved = true;
+                } else if rule_b[..] == "goose/contract/proved" && starts_with(msg_b[..], "ensures proved") {
+                    has_ens_proved = true;
+                } else if rule_b[..] == "goose/invariant/kept" && gen_f && find(msg_b[..], "(return)") >= 0 {
+                    benign_gen_ret += 1;
+                } else if lvl_b[..] != "note" {
+                    bad_items += 1;
+                }
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    if !json::finish(r) || bad_json || (seen_top & 3) != 3 || failures_cnt > 0 || bad_items > 0 {
+        return false;
+    }
+    if vacuous != 0 || unknown != 0 || overbudget != 0 || folded_false != 0 ||
+       laws_failed != 0 || gpu_failed != 0 || sa_admitted != 0 || sa_folded != 0 || sa_unbroken != 0 {
+        return false;
+    }
+    if proved <= 0 || kept != benign_gen_ret || proved + benign_gen_ret != total { return false; }
+    if !has_req_proved || !has_ens_proved { return false; }
+    return (verdict_pass && exit_code == 0) || (benign_gen_ret > 0 && exit_code == 1);
+}
+
 fn check_one_z3_file(gbin: const u8[:], fpath: const u8[:], memo: cas::StatMemo&, cas_dir: const u8[:]) -> bool {
-    // Stage 47B (`CP-166`): CAS `upg_mig1` receipt keyed by pure content BLAKE3(goose_bin) + BLAKE3(fpath).
+    // Stage 47B (`CP-166`) + `53C-VERIF-HONESTY-P0`: CAS `upg_mig2` receipt keyed by pure content
+    // BLAKE3(goose_bin) + BLAKE3(fpath), strictly verified via `cas::verify_receipt` before trusting cache!
     var bin_hex: u8[>..] = [];
     var file_hex: u8[>..] = [];
     var ckey: u8[>..] = [];
@@ -1508,55 +1632,19 @@ fn check_one_z3_file(gbin: const u8[:], fpath: const u8[:], memo: cas::StatMemo&
                    cas::hash_file_memo(memo, gbin, bin_hex, cas_dir) &&
                    cas::hash_file_memo(memo, fpath, file_hex, cas_dir);
     if have_key {
-        cas::key_hex2("upg_mig1", bin_hex[..], file_hex[..], ckey);
+        cas::key_hex2("upg_mig2", bin_hex[..], file_hex[..], ckey);
         var rec: u8[>..] = [];
-        if cas::get_receipt(ckey[..], rec, cas_dir) {
-            var r = json::reader(rec[..]);
-            var scratch: u8[>..] = [];
-            var got_schema = false;
-            var got_key = false;
-            var got_ok = false;
-            var cached_ok = false;
-            json::each_member(r) { k =>
-                if k == "schema" {
-                    scratch.clear();
-                    if json::read_string(r, scratch) == "gfork.receipt.v1" { got_schema = true; }
-                } else if k == "key" {
-                    scratch.clear();
-                    if json::read_string(r, scratch) == ckey[..] { got_key = true; }
-                } else if k == "ok" {
-                    cached_ok = json::read_bool(r);
-                    got_ok = true;
-                } else {
-                    json::skip(r);
-                }
-            };
-            if json::finish(r) && got_schema && got_key && got_ok { return cached_ok; }
+        if cas::get_receipt(ckey[..], rec, cas_dir) && cas::verify_receipt(rec[..], true, ckey[..]) {
+            return true;
         }
     }
-    let av: (const u8[:])[] = [gbin, "check", fpath, "--contracts-report"];
+    let av: (const u8[:])[] = [gbin, "check", "--verdict=claims", "--format=json", fpath];
     let r = proc::run(av[..]);
     if r.code < 0 { return false; } // Transient spawn failure: never cache!
-    var ok_res = false;
-    if r.code == 0 {
-        var comb: u8[>..] = [];
-        comb.append(r.out[..]);
-        comb.append(r.err[..]);
-        var has_bad = find(comb[..], "refuted") >= 0 || find(comb[..], "ensures kept") >= 0 ||
-                      find(comb[..], "requires kept") >= 0 || find(comb[..], "invariant kept") >= 0;
-        if !has_bad {
-            // Reject ANY unproved/rlimit/not-modeled `kept (` verdict except benign `__z3_migrate_*` `(return)` wrapper lines!
-            var ls: i64 = 0;
-            while ls < comb.len {
-                var le = ls;
-                while le < comb.len && comb[le] != '\n' { le += 1; }
-                let line = comb[ls..le];
-                if find(line, "kept (") >= 0 && find(line, "(return)") < 0 { has_bad = true; break; }
-                ls = le + 1;
-            }
-        }
-        ok_res = !has_bad && find(comb[..], "requires proved") >= 0 && find(comb[..], "ensures proved") >= 0;
-    }
+    var comb: u8[>..] = [];
+    comb.append(r.out[..]);
+    if comb.len == 0 { comb.append(r.err[..]); }
+    let ok_res = parse_z3_claims_verdict(comb[..], r.code);
     if have_key {
         let _ = cas::put_receipt(ckey[..], "upgrade_check.z3", ok_res, "{}", cas_dir);
     }
@@ -1783,7 +1871,7 @@ Usage: goose run tools/upgrade_check.goose -- [options]
   --to-file <v2.goose>    Direct V_{n+1} source file (instead of git archive)
   --replicas <3|5>        Cluster size for VOPR & Mermaid (default: 3; BFS always checks 3 & 5)
   --seeds <N>             Deterministic VOPR seeds (default: 16, range 1..200)
-  --verify-z3             Run `goose check --contracts-report` on target `#migrate` file(s)
+  --verify-z3             Run `goose check --verdict=claims --format=json` on target `#migrate` file(s)
   --out-mermaid <file>    Emit Mermaid sequenceDiagram (upgrade timeline or BFS counterexample)
   --format=json|text      Output format (default: text)
   --selftest              Run built-in Stage 46B self-test
@@ -1931,7 +2019,7 @@ fn main() {
         vopr = if cfg.replicas == 5 { run_mixed_version_vopr_5(cfg.seeds) } else { run_mixed_version_vopr_3(cfg.seeds) };
     }
 
-    // Optional Stage-42D Z3 `#migrate` proof verification via `goose check --contracts-report`!
+    // Optional Stage-42D Z3 `#migrate` proof verification via `goose check --verdict=claims --format=json`!
     var z3_ok = true;
     if cfg.verify_z3 {
         if !verify_z3_migrate_files(to_file[..], new_paths, new_srcs, new_c) {

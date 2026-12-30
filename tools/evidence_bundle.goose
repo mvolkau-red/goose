@@ -9,7 +9,7 @@
 //   goose run tools/evidence_bundle.goose -- --selftest
 //   goose run tools/evidence_bundle.goose -- --emit <target.goose> --out <bundle.json> --pub-out <pub.pem> [--doc-digest <doc.blake3>] [--asm-verify] [--goose <bin>] [--cas-store] [--require-pass]
 //   goose run tools/evidence_bundle.goose -- --verify <bundle.json> (--pub <pub.pem> | --allow-unpinned) [--allow-failed]
-import std, os, proc, time, binary, json, base64, blake3, tls_crypto, merkle_log, cas, doc, gfork_cluster, cli;
+import std, os, fs, proc, time, binary, json, base64, blake3, tls_crypto, merkle_log, cas, doc, gfork_cluster, cli;
 
 fn hex_to_bytes(h: const u8[:], dst: u8[:]) -> bool {
     if h.len != dst.len * 2 { return false; }
@@ -694,6 +694,191 @@ fn parse_asm_gates_pass(asm_json: const u8[:]) -> bool {
     return json::finish(r) && ok_vals && seen_schema && seen_verdict && seen_failed;
 }
 
+// Strictly parses `goose check --audit --format=json` output.
+// Requires `extern_count >= 0`, `trusted_count >= 0`, 64-hex `audit_hash`, and zero unreadable native sources.
+fn parse_audit_perimeter_json(audit_json: const u8[:]) -> bool {
+    var obj_off = find(audit_json, "{\"extern_count\":");
+    if obj_off < 0 { obj_off = find_byte(audit_json, '{'); }
+    if obj_off < 0 { return false; }
+    let trimmed = trim(audit_json[obj_off..]);
+    if trimmed.len == 0 || trimmed[0] != '{' { return false; }
+    var r = json::reader(trimmed);
+    var scratch: u8[>..] = [];
+    var seen_ext = false;
+    var seen_tr = false;
+    var seen_hash = false;
+    var seen_pkgs = false;
+    var ok_vals = true;
+    json::each_member_decoded(r) { key =>
+        if key == "extern_count" {
+            if seen_ext { ok_vals = false; }
+            let v = json::read_int(r);
+            if r.error.len > 0 || v < 0 { ok_vals = false; }
+            seen_ext = true;
+        } else if key == "trusted_count" {
+            if seen_tr { ok_vals = false; }
+            let v = json::read_int(r);
+            if r.error.len > 0 || v < 0 { ok_vals = false; }
+            seen_tr = true;
+        } else if key == "audit_hash" {
+            if seen_hash { ok_vals = false; }
+            scratch.clear();
+            let h = json::read_string(r, scratch);
+            if r.error.len > 0 || !is_lower_hex(h, 64) { ok_vals = false; }
+            seen_hash = true;
+        } else if key == "native_packages" {
+            if seen_pkgs { ok_vals = false; }
+            seen_pkgs = true;
+            json::each_element(r) {
+                json::each_member_decoded(r) { nk =>
+                    if nk == "c_hash" || nk == "error" {
+                        scratch.clear();
+                        let nv = json::read_string(r, scratch);
+                        if find(nv, "ERROR_UNREADABLE_SOURCE") >= 0 || (nk == "error" && nv.len > 0) {
+                            ok_vals = false;
+                        }
+                    } else {
+                        json::skip(r);
+                    }
+                };
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    return json::finish(r) && ok_vals && seen_ext && seen_tr && seen_hash;
+}
+
+// Runs real `checks::audit_coverage()` on `target` via an isolated temp copy (never aliased to `--audit`!).
+fn run_audit_coverage_check(gbin_s: const u8[:], target: const u8[:], src: const u8[:]) -> bool {
+    var cov_src: u8[>..] = [];
+    cov_src.append(src);
+    cov_src.append("\n#import checks;\n#check #run checks::audit_coverage();\n");
+    let tdir = fs::dir(target);
+    var cov_path: u8[>..] = [];
+    if tdir.len > 0 {
+        format(cov_path, tdir, "/.gs_cov_", pid(), "_", time_ns(), ".goose");
+    } else {
+        format(cov_path, ".gs_cov_", pid(), "_", time_ns(), ".goose");
+    }
+    if !write_file(cov_path[..], cov_src[..]) {
+        var td: u8[>..] = [];
+        if !temp_dir(td) || td.len == 0 { return false; }
+        cov_path.clear();
+        format(cov_path, td[..], "/gs_cov_", pid(), "_", time_ns(), ".goose");
+        if !write_file(cov_path[..], cov_src[..]) { return false; }
+    }
+    defer { let _ = delete_file(cov_path[..]); }
+    var c_out: u8[>..] = [];
+    var c_err: u8[>..] = [];
+    let crc = proc::run_args([gbin_s, "check", "--no-z3", cov_path[..]], c_out, c_err);
+    return crc == 0;
+}
+
+root struct DrReceiptEnvelope {
+    claims_json:   u8[>..],
+    claims_blake3: u8[>..],
+    sig_alg:       u8[>..],
+    sig_b64:       u8[>..],
+    pub_key_pem:   u8[>..],
+}
+
+// Fail-closed cryptographic + semantic validation of `--dr-receipt` (`gfork.dr_receipt.v2`).
+// Requires pinned `--dr-pub <pub.pem>` (unless explicit `--allow-unpinned`), valid Ed25519 signature,
+// matching BLAKE3 digest, `evidence_mode == "empirical"`, `obs_count >= 20`, `rpo_lost_lsns == 0`,
+// `proxy_gate_ok == true`, and all tiers PASS.
+fn validate_dr_receipt_json(dr_raw: const u8[:], dr_pub_path: const u8[:], allow_unpinned: bool = false) -> bool {
+    if dr_pub_path.len == 0 && !allow_unpinned { return false; }
+    var env = DrReceiptEnvelope { claims_json: [], claims_blake3: [], sig_alg: [], sig_b64: [], pub_key_pem: [] };
+    let ok_d, _ = json::decode<DrReceiptEnvelope>(dr_raw, env, true, false);
+    if !ok_d || env.sig_alg[..] != "Ed25519" || env.pub_key_pem.len == 0 || env.claims_json.len == 0 {
+        return false;
+    }
+    if dr_pub_path.len > 0 {
+        let epub, ok_ep = read_file(dr_pub_path);
+        if !ok_ep || epub.len == 0 || env.pub_key_pem[..] != epub[..] { return false; }
+    }
+    let cd = blake3::hash(env.claims_json[..]);
+    var recomputed: u8[>..] = [];
+    hex_encode(cd[..], recomputed);
+    if env.claims_blake3[..] != recomputed[..] { return false; }
+    var sig: u8[>..] = [];
+    if !base64::decode(sig, env.sig_b64[..]) || sig.len != 64 { return false; }
+    var msg: u8[>..] = [];
+    format(msg, "gfork.dr_receipt.v2\n", recomputed[..]);
+    if !tls_crypto::jws_verify(tls_crypto::JwsAlg.Ed25519, env.pub_key_pem[..], msg[..], sig[..]) {
+        return false;
+    }
+    let ctrim = trim(env.claims_json[..]);
+    if ctrim.len == 0 || ctrim[0] != '{' { return false; }
+    var r = json::reader(ctrim);
+    var scratch: u8[>..] = [];
+    var seen_schema = false;
+    var seen_mode = false;
+    var seen_obs = false;
+    var seen_wall = false;
+    var seen_rpo = false;
+    var seen_pg = false;
+    var seen_tiers = false;
+    var tier_count: i64 = 0;
+    var ok_claims = true;
+    json::each_member_decoded(r) { key =>
+        if key == "schema" {
+            if seen_schema { ok_claims = false; }
+            scratch.clear();
+            if json::read_string(r, scratch) != "gfork.dr_receipt.v2" || r.error.len > 0 { ok_claims = false; }
+            seen_schema = true;
+        } else if key == "evidence_mode" {
+            if seen_mode { ok_claims = false; }
+            scratch.clear();
+            if json::read_string(r, scratch) != "empirical" || r.error.len > 0 { ok_claims = false; }
+            seen_mode = true;
+        } else if key == "obs_count" {
+            if seen_obs { ok_claims = false; }
+            let v = json::read_int(r);
+            if r.error.len > 0 || v < 20 { ok_claims = false; }
+            seen_obs = true;
+        } else if key == "created_wall_sec" {
+            if seen_wall { ok_claims = false; }
+            let v = json::read_int(r);
+            if r.error.len > 0 || v <= 0 { ok_claims = false; }
+            seen_wall = true;
+        } else if key == "rpo_lost_lsns" {
+            if seen_rpo { ok_claims = false; }
+            let v = json::read_int(r);
+            if r.error.len > 0 || v != 0 { ok_claims = false; }
+            seen_rpo = true;
+        } else if key == "proxy_gate_ok" {
+            if seen_pg { ok_claims = false; }
+            let b = json::read_bool(r);
+            if r.error.len > 0 || !b { ok_claims = false; }
+            seen_pg = true;
+        } else if key == "tiers" {
+            if seen_tiers { ok_claims = false; }
+            seen_tiers = true;
+            json::each_element(r) {
+                var seen_v = false;
+                json::each_member_decoded(r) { tk =>
+                    if tk == "verdict" {
+                        if seen_v { ok_claims = false; }
+                        scratch.clear();
+                        if json::read_string(r, scratch) != "PASS" || r.error.len > 0 { ok_claims = false; }
+                        seen_v = true;
+                    } else {
+                        json::skip(r);
+                    }
+                };
+                if !seen_v { ok_claims = false; }
+                tier_count += 1;
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    return json::finish(r) && ok_claims && seen_schema && seen_mode && seen_obs &&
+           seen_wall && seen_rpo && seen_pg && seen_tiers && tier_count > 0;
+}
+
 fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: const u8[:],
                    doc_digest_path: const u8[:], policy_path: const u8[:],
                    bin_path: const u8[:], sign_key_path: const u8[:], sign_pub_path: const u8[:],
@@ -701,7 +886,9 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
                    dr_receipt_path: const u8[:] = "",
                    model_mmr_hex: const u8[:] = "",
                    asm_verify: bool = false,
-                   goose_override: const u8[:] = "") -> bool {
+                   goose_override: const u8[:] = "",
+                   dr_pub_path: const u8[:] = "",
+                   allow_unpinned: bool = false) -> bool {
     if out_path.len == 0 && !store_cas {
         write_stderr("evidence_bundle: --emit requires --out <bundle.json> and/or --cas-store\n");
         return false;
@@ -754,27 +941,37 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
         return false;
     }
     var verdict_ok = (rc == 0) && manifest_pass;
-    // `53A-VERIF-SOUNDNESS`: Run REAL `goose check --audit --format=json` instead of aliasing `verdict_ok`!
+    // `53A-VERIF-SOUNDNESS` + `53C-VERIF-HONESTY-P0`: Run BOTH real `goose check --audit --format=json`
+    // (strictly parsed) AND independent real `checks::audit_coverage()` (never alias them!).
     var aud_out: u8[>..] = [];
     var aud_err: u8[>..] = [];
     let aud_rc = proc::run_args([gbin_s, "check", "--audit", "--format=json", target], aud_out, aud_err);
-    let audit_raw: const u8[:] = if aud_out.len > 0 { aud_out[..] } else { "{}" };
-    let audit_ok = (aud_rc == 0) && aud_out.len > 0;
-    // `CP-025` + `53A-VERIF-SOUNDNESS`: Fail-closed independent `verify_claims` check!
+    let audit_raw: const u8[:] = if aud_out.len > 0 { aud_out[..] } else if aud_err.len > 0 { aud_err[..] } else { "{}" };
+    let audit_perimeter_ok = (aud_rc == 0) && parse_audit_perimeter_json(audit_raw);
+    let audit_coverage_ok = run_audit_coverage_check(gbin_s, target, src[..]);
+    // `CP-025` + `53A-VERIF-SOUNDNESS` + `53C-VERIF-HONESTY-P0`: Fail-closed independent `verify_claims`
+    // using `temp_dir()` (zero CWD clutter) + `--strict-no-extern-bce`!
     if verdict_ok {
-        let tmp_m = str(".gs_ev_manifest_", time_ns(), ".json");
+        var td_m: u8[>..] = [];
+        let ok_tdm = temp_dir(td_m);
+        let tmp_m = if ok_tdm && td_m.len > 0 {
+            str(td_m[..], "/gs_ev_manifest_", pid(), "_", time_ns(), ".json")
+        } else {
+            str(".gs_ev_manifest_", pid(), "_", time_ns(), ".json")
+        };
         if write_file(tmp_m[..], manifest_raw) {
+            defer { let _ = delete_file(tmp_m[..]); }
             var vc_out: u8[>..] = [];
             var vc_err: u8[>..] = [];
             var vc_rc: i64 = -1;
             if file_exists("tools/verify_claims.goose") {
-                vc_rc = proc::run_args([gbin_s, "run", "--cache", "tools/verify_claims.goose", "--", tmp_m[..], "--json"],
+                vc_rc = proc::run_args([gbin_s, "run", "--cache", "tools/verify_claims.goose", "--",
+                                        tmp_m[..], "--strict-no-extern-bce", "--json"],
                                        vc_out, vc_err);
             } else {
                 vc_rc = 127;
                 vc_err.append("tools/verify_claims.goose missing (fail-closed)");
             }
-            let _ = delete_file(tmp_m[..]);
             if vc_rc != 0 {
                 verdict_ok = false;
                 write_stderr(str("evidence_bundle: verify_claims failed (exit ", vc_rc, "): ",
@@ -786,9 +983,11 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
             if require_pass { return false; }
         }
     }
-    if require_pass && (!verdict_ok || !audit_ok || (policy_path.len > 0 && !policy_ok)) {
+    if require_pass && (!verdict_ok || !audit_perimeter_ok || !audit_coverage_ok || (policy_path.len > 0 && !policy_ok)) {
         write_stderr(str("evidence_bundle: --require-pass failed (verdict_ok=", verdict_ok,
-                         " audit_ok=", audit_ok, " policy_ok=", policy_ok, ")\n")[..]);
+                         " audit_perimeter_ok=", audit_perimeter_ok,
+                         " audit_coverage_ok=", audit_coverage_ok,
+                         " policy_ok=", policy_ok, ")\n")[..]);
         return false;
     }
 
@@ -833,6 +1032,10 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
         let dr_raw, ok_dr = read_file(dr_receipt_path);
         if !ok_dr || dr_raw.len == 0 {
             write_stderr(str("evidence_bundle: cannot read non-empty --dr-receipt `", dr_receipt_path, "`\n")[..]);
+            return false;
+        }
+        if !validate_dr_receipt_json(dr_raw[..], dr_pub_path, allow_unpinned) {
+            write_stderr(str("evidence_bundle: invalid, unpinned, tampered, failed, or synthetic --dr-receipt `", dr_receipt_path, "` (pass --dr-pub <pub.pem>)\n")[..]);
             return false;
         }
         dr_d = blake3::hash(dr_raw[..]);
@@ -883,7 +1086,7 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
     var bundle: u8[>..] = [];
     var cas_key: u8[>..] = [];
     if !build_bundle(target, time_ns() / 1000000000,
-                     audit_ok, audit_ok, policy_ok, verdict_ok,
+                     audit_coverage_ok, audit_perimeter_ok, policy_ok, verdict_ok,
                      audit_raw, manifest_raw, spec_lock_hex[..], doc_hex[..], eff_policy,
                      ckpt, ed.pub[..], priv_pem[..], pub_pem[..], bundle, cas_key,
                      compiler_hex[..], artifact_hex[..], dr_hex[..], eff_mmr, asm_hex[..]) {
@@ -896,11 +1099,14 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
     if store_cas {
         if !cas::put(env_cas_key[..], "evidence.json", bundle[..]) { return false; }
     }
+    let audit_ok = audit_coverage_ok && audit_perimeter_ok;
     var rcpt_pay: u8[>..] = [];
     format(rcpt_pay, "{\"schema\":\"gfork.evidence.v2\",\"target\":");
     json::format_string(rcpt_pay, target);
     format(rcpt_pay, ",\"verdict_full\":", if verdict_ok { "true" } else { "false" },
            ",\"audit_ok\":", if audit_ok { "true" } else { "false" },
+           ",\"audit_coverage_ok\":", if audit_coverage_ok { "true" } else { "false" },
+           ",\"audit_perimeter_ok\":", if audit_perimeter_ok { "true" } else { "false" },
            ",\"cas_key\":\"", cas_key[..], "\",\"cas_obj\":\"", env_cas_key[..], "\"}");
     let _ = cas::put_receipt(cas_key[..], "evidence_bundle", verdict_ok && audit_ok, rcpt_pay[..], "", spec_lock_hex[..]);
     var got_cdi: u8[>..] = [];
@@ -1194,6 +1400,7 @@ fn main() {
     var sign_key_path: const u8[:] = "";
     var sign_pub_path: const u8[:] = "";
     var dr_receipt_path: const u8[:] = "";
+    var dr_pub_path: const u8[:] = "";
     var model_mmr_hex: const u8[:] = "";
     var goose_override: const u8[:] = "";
     var seal_cert_bin: const u8[:] = "";
@@ -1314,6 +1521,13 @@ fn main() {
             }
             dr_receipt_path = av[i + 1];
             i += 1;
+        } else if av[i] == "--dr-pub" {
+            if i + 1 >= av.len || av[i + 1].len == 0 {
+                write_stderr("evidence_bundle: --dr-pub requires <pub.pem>\n");
+                exit(2);
+            }
+            dr_pub_path = av[i + 1];
+            i += 1;
         } else if av[i] == "--model-mmr" {
             if i + 1 >= av.len || av[i + 1].len == 0 {
                 write_stderr("evidence_bundle: --model-mmr requires <64-hex-root>\n");
@@ -1405,7 +1619,8 @@ fn main() {
     if emit_target.len > 0 {
         if !emit_for_target(emit_target, out_path, pub_out_path, doc_digest_path,
                             policy_path, bin_path, sign_key_path, sign_pub_path,
-                            store_cas, require_pass, dr_receipt_path, model_mmr_hex, asm_verify, goose_override) {
+                            store_cas, require_pass, dr_receipt_path, model_mmr_hex, asm_verify,
+                            goose_override, dr_pub_path, allow_unpinned) {
             exit(1);
         }
         return;

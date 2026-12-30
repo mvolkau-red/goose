@@ -253,6 +253,127 @@ pure fn span_str(pool: const u8[:], off: i64, len: i64) -> const u8[:] {
     return pool[off..off + len];
 }
 
+pure fn parse_kind(s: const u8[:]) -> EventKind, bool {
+    if s == "call" { return EventKind.Call, true; }
+    if s == "return" { return EventKind.Return, true; }
+    if s == "send" { return EventKind.Send, true; }
+    if s == "recv" { return EventKind.Recv, true; }
+    if s == "commit" { return EventKind.Commit, true; }
+    if s == "crash" { return EventKind.Crash, true; }
+    if s == "fault" { return EventKind.Fault, true; }
+    if s == "checkpoint" { return EventKind.Checkpoint, true; }
+    if s == "note" { return EventKind.Note, true; }
+    return EventKind.Note, false;
+}
+
+// Shared fail-closed RFC 8259 JSONL parser (`trace_ir` & `gfork.trace.v1`):
+// parses every non-empty JSON object line into `log` (rejecting duplicate keys, negative u64/line
+// fields, unknown/missing `kind`, and trailing garbage; skipping unknown metadata keys cleanly)
+// and returns parsed event count, or `-1` on any error (rolling back unbounded `log.events`).
+fn read_jsonl(raw: const u8[:], log: TraceLog&) -> i64 {
+    let saved_len = log.events.len;
+    var count: i64 = 0;
+    var bad = false;
+    var sb: u8[>..] = [];
+    each_split(raw, '\n') { ln_r =>
+        if !bad {
+            let ln = trim(ln_r);
+            if ln.len > 0 {
+                if ln[0] != '{' { bad = true; }
+                else {
+                    var ts: u64 = 0; var lsn: u64 = 0; var tid: u64 = 0; var tid_hi: u64 = 0;
+                    var sid: u64 = 0; var psid: u64 = 0; var clsn: u64 = 0; var dur: u64 = 0;
+                    var line_no: i64 = 0;
+                    var seen: u32 = 0;
+                    var kd: u8[>..] = []; var ac: u8[>..] = []; var pr: u8[>..] = []; var lb: u8[>..] = [];
+                    var fl: u8[>..] = []; var fnm: u8[>..] = [];
+                    var jr = json::reader(ln);
+                    json::each_member_decoded(jr) { k =>
+                        if k == "ts" || k == "ts_ns" {
+                            if (seen & (1 << 0)) != 0 { bad = true; } seen |= (1 << 0);
+                            ts = json::read_u64(jr);
+                        } else if k == "lsn" {
+                            if (seen & (1 << 1)) != 0 { bad = true; } seen |= (1 << 1);
+                            lsn = json::read_u64(jr);
+                        } else if k == "trace_id" || k == "tid" {
+                            if (seen & (1 << 2)) != 0 { bad = true; } seen |= (1 << 2);
+                            tid = json::read_u64(jr);
+                        } else if k == "trace_id_hi" {
+                            if (seen & (1 << 3)) != 0 { bad = true; } seen |= (1 << 3);
+                            tid_hi = json::read_u64(jr);
+                        } else if k == "span_id" {
+                            if (seen & (1 << 4)) != 0 { bad = true; } seen |= (1 << 4);
+                            sid = json::read_u64(jr);
+                        } else if k == "parent_span_id" {
+                            if (seen & (1 << 5)) != 0 { bad = true; } seen |= (1 << 5);
+                            psid = json::read_u64(jr);
+                        } else if k == "cause_lsn" {
+                            if (seen & (1 << 6)) != 0 { bad = true; } seen |= (1 << 6);
+                            clsn = json::read_u64(jr);
+                        } else if k == "dur_ns" {
+                            if (seen & (1 << 7)) != 0 { bad = true; } seen |= (1 << 7);
+                            dur = json::read_u64(jr);
+                        } else if k == "line" {
+                            if (seen & (1 << 8)) != 0 { bad = true; } seen |= (1 << 8);
+                            line_no = json::read_int(jr);
+                            if line_no < 0 { bad = true; }
+                        } else if k == "kind" {
+                            if (seen & (1 << 9)) != 0 { bad = true; } seen |= (1 << 9);
+                            sb.clear(); kd.append(json::read_string(jr, sb));
+                        } else if k == "actor" {
+                            if (seen & (1 << 10)) != 0 { bad = true; } seen |= (1 << 10);
+                            sb.clear(); ac.append(json::read_string(jr, sb));
+                        } else if k == "peer" {
+                            if (seen & (1 << 11)) != 0 { bad = true; } seen |= (1 << 11);
+                            sb.clear(); pr.append(json::read_string(jr, sb));
+                        } else if k == "label" {
+                            if (seen & (1 << 12)) != 0 { bad = true; } seen |= (1 << 12);
+                            sb.clear(); lb.append(json::read_string(jr, sb));
+                        } else if k == "file" {
+                            if (seen & (1 << 13)) != 0 { bad = true; } seen |= (1 << 13);
+                            sb.clear(); fl.append(json::read_string(jr, sb));
+                        } else if k == "func" {
+                            if (seen & (1 << 14)) != 0 { bad = true; } seen |= (1 << 14);
+                            sb.clear(); fnm.append(json::read_string(jr, sb));
+                        } else {
+                            json::skip(jr);
+                        }
+                    };
+                    if bad || !json::finish(jr) {
+                        bad = true;
+                    } else {
+                        let ev_k, ok_k = parse_kind(kd[..]);
+                        if !ok_k {
+                            bad = true;
+                        } else {
+                            let ao, al = intern_log_span(log, ac[..]);
+                            let po, pl = intern_log_span(log, pr[..]);
+                            let lo, ll = intern_log_span(log, lb[..]);
+                            let fo, fln = intern_log_span(log, fl[..]);
+                            let uo, uln = intern_log_span(log, fnm[..]);
+                            push_trace_event(log, TraceEvent {
+                                ts: ts, lsn: lsn, trace_id: tid, trace_id_hi: tid_hi,
+                                span_id: sid, parent_span_id: psid, cause_lsn: clsn,
+                                kind: ev_k, actor_off: ao, actor_len: al, peer_off: po, peer_len: pl,
+                                label_off: lo, label_len: ll, dur_ns: dur,
+                                file_off: fo, file_len: fln, line: line_no, func_off: uo, func_len: uln,
+                            });
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if bad {
+        if log.ring_cap == 0 && log.events.len > saved_len {
+            log.events.resize(saved_len, TraceEvent {});
+        }
+        return -1;
+    }
+    return count;
+}
+
 // Emits one RFC 8259 JSON object per event (JSONL) in chronological order (flat ring & unbounded!).
 fn emit_jsonl(log: const TraceLog&, out: u8[>..]&) {
     let n = event_count(log);

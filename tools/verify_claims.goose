@@ -14,7 +14,7 @@
 //   goose run tools/verify_claims.goose -- <manifest.json> [--json]
 //   goose --verdict=claims --format=json foo.goose | goose run tools/verify_claims.goose -- --stdin [--json]
 
-import std, os, json, proc, cas, blake3, egraph, dictionary, cli;
+import std, os, json, proc, cas, blake3, binary, egraph, dictionary, cli;
 
 // Exact signed 128-bit integer `(hi: i64, lo: u64)` representing `hi * 2^64 + lo`.
 struct I128 {
@@ -119,17 +119,38 @@ pure fn hash_hex64(s: const u8[:]) -> u64 {
     return fnv1a_64(s);
 }
 
-fn cas_receipt_is_ok(key_hex: const u8[:], cas_dir: const u8[:],
-                     forbid_tool: const u8[:] = "verify_claims") -> bool {
+// Shared fail-closed external CAS receipt loader: verifies integrity via `cas::verify_receipt`
+// AND decodes `"tool"` via RFC 8259 JSON decoding (immune to `\u0076erify_claims` escape spoofing!).
+fn load_verified_ext_receipt(key_hex: const u8[:], cas_dir: const u8[:],
+                             out_rec: u8[>..]&, forbid_tool: const u8[:] = "verify_claims") -> bool {
+    out_rec.clear();
     if !is_hex64(key_hex) || is_all_zero_hex64(key_hex) || cas_dir.len == 0 { return false; }
-    var rec: u8[>..] = [];
-    if !cas::get_receipt(key_hex, rec, cas_dir) { return false; }
-    if !cas::verify_receipt(rec[..], true, key_hex) { return false; }
+    if !cas::get_receipt(key_hex, out_rec, cas_dir) { return false; }
+    if !cas::verify_receipt(out_rec[..], true, key_hex) { return false; }
     if forbid_tool.len > 0 {
-        let needle = str("\"tool\":\"", forbid_tool, "\"");
-        if find(rec[..], needle[..]) >= 0 { return false; }
+        var r = json::reader(out_rec[..]);
+        var scratch: u8[>..] = [];
+        var tool_bad = false;
+        var seen_tool = false;
+        json::each_member_decoded(r) { k =>
+            if k == "tool" {
+                if seen_tool { tool_bad = true; }
+                seen_tool = true;
+                scratch.clear();
+                if json::read_string(r, scratch) == forbid_tool { tool_bad = true; }
+            } else {
+                json::skip(r);
+            }
+        };
+        if !json::finish(r) || !seen_tool || tool_bad { return false; }
     }
     return true;
+}
+
+fn cas_receipt_is_ok(key_hex: const u8[:], cas_dir: const u8[:],
+                     forbid_tool: const u8[:] = "verify_claims") -> bool {
+    var rec: u8[>..] = [];
+    return load_verified_ext_receipt(key_hex, cas_dir, rec, forbid_tool);
 }
 
 root struct Hash64Index {
@@ -1653,6 +1674,73 @@ fn run_self_test(as_json: bool) -> i64 {
     return 0;
 }
 
+// `53C-VERIF-HONESTY-P0`: Bind external CAS receipt state referenced by `claims.{egraph,superopt,gpu}`
+// into the `verify_claims` cache key so deleting/revoking/tampering an external receipt busts the cache!
+fn append_ext_cas_sig(key_hex: const u8[:], cas_dir: const u8[:], out_sig: u8[>..]&) {
+    if !is_hex64(key_hex) || is_all_zero_hex64(key_hex) { return; }
+    var rbuf: u8[>..] = [];
+    if load_verified_ext_receipt(key_hex, cas_dir, rbuf) {
+        let d = blake3::hash(rbuf[..]);
+        format(out_sig, "OK:", key_hex, ":");
+        binary::append_hex(out_sig, d[..]);
+        out_sig.push('\n');
+    } else {
+        format(out_sig, "MISSING:", key_hex, "\n");
+    }
+}
+
+fn collect_external_cas_sig(payload: const u8[:], cas_dir: const u8[:], out_sig: u8[>..]&) {
+    out_sig.clear();
+    var obj_off = find(payload, "{\"verdict\":");
+    if obj_off < 0 { obj_off = find_byte(payload, '{'); }
+    if obj_off < 0 { return; }
+    var r = json::reader(payload[obj_off..]);
+    var scratch: u8[>..] = [];
+    var tmp: u8[>..] = [];
+    json::each_member_decoded(r) { top_k =>
+        if top_k == "claims" {
+            json::each_member_decoded(r) { ck =>
+                if ck == "egraph" {
+                    json::each_element(r) {
+                        json::each_member_decoded(r) { ek =>
+                            if ek == "z3_smt_hash" {
+                                read_str_into(r, tmp, scratch);
+                                append_ext_cas_sig(tmp[..], cas_dir, out_sig);
+                            } else { json::skip(r); }
+                        };
+                    };
+                } else if ck == "superopt" {
+                    json::each_element(r) {
+                        json::each_member_decoded(r) { sk =>
+                            if sk == "proof_payload_hash" || sk == "z3_smt_hash" {
+                                read_str_into(r, tmp, scratch);
+                                append_ext_cas_sig(tmp[..], cas_dir, out_sig);
+                            } else if sk == "gates" || sk == "gate" || sk == "hw_gate" {
+                                json::each_member_decoded(r) { gk =>
+                                    if gk == "hw_leaf_parity_key" {
+                                        read_str_into(r, tmp, scratch);
+                                        append_ext_cas_sig(tmp[..], cas_dir, out_sig);
+                                    } else { json::skip(r); }
+                                };
+                            } else { json::skip(r); }
+                        };
+                    };
+                } else if ck == "gpu" {
+                    json::each_element(r) {
+                        json::each_member_decoded(r) { gk =>
+                            if gk == "hw_leaves_receipt_blake3" || gk == "proof_payload_hash" {
+                                read_str_into(r, tmp, scratch);
+                                append_ext_cas_sig(tmp[..], cas_dir, out_sig);
+                            } else { json::skip(r); }
+                        };
+                    };
+                } else { json::skip(r); }
+            };
+        } else { json::skip(r); }
+    };
+    let _ = json::finish(r);
+}
+
 fn main() {
     let av = args();
     var path: u8[>..] = [];
@@ -1767,14 +1855,21 @@ fn main() {
     }
     var cas_dir: u8[>..] = [];
     cas::discover_base_dir(path[..], cas_dir);
+    var ext_sig: u8[>..] = [];
+    collect_external_cas_sig(buf[..], cas_dir[..], ext_sig);
     var ckey: u8[>..] = [];
-    cas::key_hex(if strict_no_extern_bce { "claims_ok5_noext" } else { "claims_ok5" }, buf[..], ckey);
+    let dom: const u8[:] = if strict_no_extern_bce { "claims_ok6_noext" } else { "claims_ok6" };
+    if ext_sig.len > 0 {
+        cas::key_hex2(dom, buf[..], ext_sig[..], ckey);
+    } else {
+        cas::key_hex(dom, buf[..], ckey);
+    }
     var rec: u8[>..] = [];
     var st = VerifyStats {};
     var errors: u8[>..] = [];
     var ok = false;
     var cache_hit = false;
-    if cas::get_receipt(ckey[..], rec, cas_dir[..]) {
+    if cas::get_receipt(ckey[..], rec, cas_dir[..]) && cas::verify_receipt(rec[..], true, ckey[..]) {
         // Parse cached receipt & numeric summary structurally from `gfork.receipt.v1`.
         var r = json::reader(rec[..]);
         var scratch: u8[>..] = [];
