@@ -3,7 +3,7 @@
 //   - Pass 0 (once): Dreamy pastel sky dome + 128 Gaussian cloud puffs (`0.00 ms/frame`)
 //   - Pass D (dirty edits): `gfork_gfx::k_clay_stamp` (`0.04 ms` 1050 Ti / `0.10 ms` UHD 630)
 //   - Pass A: `gfork_gfx::k_clay_cone_prepass` (`8x8` tile coarse cone-trace + zero-atomic 16-entity `tile_mask`!)
-//   - Pass B: `k_render_creamy_farm` (`<= 7` SSBOs, `<= 34` sm_61 regs, 100% ParCheck + Z3 `abortfree`, >= 60 FPS on UHD 630!)
+//   - Pass B: `k_render_creamy_farm` (`<= 8` SSBOs, `<= 34` sm_61 regs, 100% ParCheck + Z3 `abortfree`, >= 60 FPS on UHD 630!)
 //   - Pass C: `gfork_ui::k_slug_draw_quad_3d` crisp 3D wooden barn plaque (`"CREAMY FARM"`)
 namespace farm_gpu;
 
@@ -220,19 +220,20 @@ pure inline fn eval_farm_entity(wx: f32, wy: f32, wz: f32,
     return gfork_gfx::pack_clay_vox(d_base, gfork_gfx::pack_clay_rgb16(1.00, 0.86, 0.52, 1));
 }
 
-// Pass B: Main Sculpted Gelato Clay + Articulated Farm Animals + Duck Pond Renderer (`<= 7` SSBOs, Z3 abortfree!)
+// Pass B: Main Sculpted Gelato Clay + Articulated Farm Animals + Duck Pond Renderer (`<= 8` SSBOs, Z3 abortfree!)
+// Writes `out_rgb` + compact semantic `out_aux` (`d16 | (oid << 26)`) for fused Muon `K=4 9^3` Gelato Tetrahedral LUT!
 #gpu::kernel(16, 16, 1, 32768, true)
 fn k_render_creamy_farm(vol: const u32[:], sky_tex: const u32[:],
                         tile_t0: const f32[:], tile_mask: const u32[:],
                         cam_p: const f32[:], ent_f: const f32[:],
-                        out_fb: distinct u32[:],
+                        out_rgb: distinct u32[:], out_aux: distinct u32[:],
                         w: u32, h: u32, tx_n: u32, ty_n: u32, n_ents: u32) {
     let px = gpu::gid_x();
     let py = gpu::gid_y();
     if w == 0 || h == 0 || w > 8192 || h > 8192 { return; }
     if px >= w || py >= h { return; }
     let idx: u32 = py * w + px;
-    if idx >= out_fb.len || vol.len < 131072 || sky_tex.len < SKY_N { return; }
+    if idx >= out_rgb.len || idx >= out_aux.len || vol.len < 131072 || sky_tex.len < SKY_N { return; }
     if cam_p.len < 16 || ent_f.len < 128 { return; }
     let tx: u32 = px >> 3;
     let ty: u32 = py >> 3;
@@ -265,7 +266,7 @@ fn k_render_creamy_farm(vol: const u32[:], sky_tex: const u32[:],
     let emask: u32 = tile_mask[tid];
     let ne: u32 = if n_ents > 16 { 16 } else { n_ents };
     var t: f32 = tile_t0[tid];
-    if t > 85.0 { out_fb[idx] = sk_p; return; }
+    if t > 85.0 { out_rgb[idx] = sk_p; out_aux[idx] = 65535; return; }
 
     var hit_kind: u32 = 0; // 0=sky, 1=clay, 2=entity
     var hit_m16: u32 = 0;
@@ -366,13 +367,14 @@ fn k_render_creamy_farm(vol: const u32[:], sky_tex: const u32[:],
                 let wr: f32 = gfork_gfx::f_mix(0.32 + caus * 0.24, 0.98, gfork_gfx::f_clamp01(fres * 0.50 + foam)) + spk * 0.85;
                 let wg: f32 = gfork_gfx::f_mix(0.84 + caus * 0.14, 0.99, gfork_gfx::f_clamp01(fres * 0.45 + foam)) + spk * 0.88;
                 let wb: f32 = gfork_gfx::f_mix(0.92 + caus * 0.08, 1.00, gfork_gfx::f_clamp01(fres * 0.50 + foam)) + spk * 0.82;
-                out_fb[idx] = gfork_gfx::pack_bgra_f32(wr, wg, wb);
+                out_rgb[idx] = gfork_gfx::pack_bgra_f32(wr, wg, wb);
+                out_aux[idx] = gfork_gfx::f_clamp(tw * 409.0, 0.0, 62000.0) as! u32; // `oid=0, b<0` -> LUT slice 1 (Pond)!
                 return;
             }
         }
     }
 
-    if hit_kind == 0 { out_fb[idx] = sk_p; return; }
+    if hit_kind == 0 { out_rgb[idx] = sk_p; out_aux[idx] = 65535; return; }
 
     let hx: f32 = cam_x + rdx * t;
     let hy: f32 = cam_y + rdy * t;
@@ -429,6 +431,12 @@ fn k_render_creamy_farm(vol: const u32[:], sky_tex: const u32[:],
             nz += (gfork_gfx::unpack_clay_sdf(vol[((cy << 12) | (zp << 6) | cx) & 131071])
                  - gfork_gfx::unpack_clay_sdf(vol[((cy << 12) | (zm << 6) | cx) & 131071])) * wc;
         }
+    } else {
+        // Fast 2-tap analytic slope normal for distant outer pistachio hills outside `[-15.4..+15.4]`!
+        let hc = farm_world::outer_hill_y(hx, hz);
+        nx = hc - farm_world::outer_hill_y(hx + 0.5, hz);
+        ny = 0.5;
+        nz = hc - farm_world::outer_hill_y(hx, hz + 0.5);
     }
     let ninv: f32 = 1.0 / gfork_gfx::f_max(1.0e-5, sqrt(nx * nx + ny * ny + nz * nz));
     nx *= ninv; ny *= ninv; nz *= ninv;
@@ -471,10 +479,13 @@ fn k_render_creamy_farm(vol: const u32[:], sky_tex: const u32[:],
     // Soft dreamy pastel atmospheric horizon blend (keeps far hills airy cotton-candy!)
     let fog: f32 = gfork_gfx::f_smoothstep(24.0, 68.0, t) * 0.55;
     let lr = gfork_gfx::px_r(lit_px); let lg = gfork_gfx::px_g(lit_px); let lb = gfork_gfx::px_b(lit_px);
-    out_fb[idx] = gfork_gfx::pack_bgra_f32(
+    out_rgb[idx] = gfork_gfx::pack_bgra_f32(
         gfork_gfx::f_mix(lr, 0.96, fog),
         gfork_gfx::f_mix(lg, 0.93, fog),
         gfork_gfx::f_mix(lb, 0.96, fog));
+    let d16: u32 = gfork_gfx::f_clamp(t * 409.0, 0.0, 62000.0) as! u32;
+    let oid: u32 = if hit_kind == 2 { 5 } else { 4 }; // 4=Clay (LUT slice 2), 5=Farm Animals & Forks (LUT slice 3)!
+    out_aux[idx] = d16 | (oid << 26);
 }
 
 // Host helper: pack camera + all live entities into GPU buffers (`cam_f[16]`, `act4[64]`, `ent8[128]`)
@@ -560,20 +571,23 @@ fn upload_farm_sign(ctx: const gpu::DeviceContext&, sfont: const gfork_ui::SlugF
     return sign_txt.len as! u32;
 }
 
-// Single shared fused frame pass (Live Stamps + `8x8` Cone Prepass + Sculpted Clay & Animals + 3D Slug Sign!)
+// Single shared fused frame pass (Live Stamps + `8x8` Cone Prepass + Sculpted Clay & Animals + Muon Gelato LUT9 + 3D Slug!)
 fn dispatch_farm_frame(
     ctx: const gpu::DeviceContext&,
     k_stamp: const gpu::Kernel&, k_cone: const gpu::Kernel&,
-    k_ren: const gpu::Kernel&, k_slug: const gpu::Kernel&,
+    k_ren: const gpu::Kernel&, k_neck: const gpu::Kernel&,
+    k_lut: const gpu::Kernel&, k_slug: const gpu::Kernel&,
     d_vol: const gpu::GpuBuf<u32>&, d_sky: const gpu::GpuBuf<u32>&,
     d_t0: const gpu::GpuBuf<f32>&, d_tmask: const gpu::GpuBuf<u32>&,
     d_cam: const gpu::GpuBuf<f32>&, d_act4: const gpu::GpuBuf<f32>&, d_ent8: const gpu::GpuBuf<f32>&,
+    d_rgb: const gpu::GpuBuf<u32>&, d_aux: const gpu::GpuBuf<u32>&,
+    d_neck: const gpu::GpuBuf<u32>&, d_lut9: const gpu::GpuBuf<u32>&, d_ntc: const gpu::GpuBuf<u32>&,
     d_fb: const gpu::GpuBuf<u32>&,
     d_sc: const gpu::GpuBuf<u32>&, sc_len: u32,
     d_sb: const gpu::GpuBuf<u32>&, sb_len: u32,
     d_sh: const gpu::GpuBuf<u32>&, sh_len: u32,
     d_hp: const gpu::GpuBuf<f32>&, d_ch: const gpu::GpuBuf<u32>&, n_chars: u32,
-    vol: const u32[:], st: farm_sim::FarmSim&, w: i64, h: i64, n_ents: u32) -> f64 {
+    vol: const u32[:], st: farm_sim::FarmSim&, w: i64, h: i64, n_ents: u32, lut_strength: f32) -> f64 {
     let tx_n: u32 = ((w + 7) / 8) as! u32;
     let ty_n: u32 = ((h + 7) / 8) as! u32;
     let n_tiles: u32 = tx_n * ty_n;
@@ -613,19 +627,40 @@ fn dispatch_farm_frame(
     ];
     gpu::dispatch(pass, k_cone, (tx_n + 7) / 8, (ty_n + 7) / 8, 1, 8, 8, 1, 0, a_cn[..]);
 
-    // Pass B: Sculpted Clay + Articulated Farm Animals + Duck Pond + Dreams Micro-Flecks!
-    let a_rn: u64[19] = [
+    // Pass B: Sculpted Clay + Articulated Farm Animals + Duck Pond + Semantic G-Buffer (`<= 8` SSBOs)!
+    let a_rn: u64[21] = [
         gpu::buf_ptr<u32>(d_vol), gpu::arg_u32(gfork_gfx::CLAY_N),
         gpu::buf_ptr<u32>(d_sky), gpu::arg_u32(SKY_N),
         gpu::buf_ptr<f32>(d_t0), gpu::arg_u32(n_tiles),
         gpu::buf_ptr<u32>(d_tmask), gpu::arg_u32(n_tiles),
         gpu::buf_ptr<f32>(d_cam), gpu::arg_u32(16),
         gpu::buf_ptr<f32>(d_ent8), gpu::arg_u32(128),
-        gpu::buf_ptr<u32>(d_fb), gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_rgb), gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px),
         gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
         gpu::arg_u32(tx_n), gpu::arg_u32(ty_n), gpu::arg_u32(n_ents),
     ];
     gpu::dispatch(pass, k_ren, gx, gy, 1, 16, 16, 1, 0, a_rn[..]);
+
+    // Pass 2A + 2B: Shared Wave-2 `60x34` Bilateral Neck + Muon-Trained Gelato `K=4 9^3` Tetrahedral LUT!
+    let a_nk: u64[8] = [
+        gpu::buf_ptr<u32>(d_rgb), gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_neck), gpu::arg_u32(gfork_gfx::W2_NECK_LEN),
+        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+    ];
+    let a_lt: u64[16] = [
+        gpu::buf_ptr<u32>(d_rgb), gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px),
+        gpu::buf_ptr<u32>(d_neck), gpu::arg_u32(gfork_gfx::W2_NECK_LEN),
+        gpu::buf_ptr<u32>(d_lut9), gpu::arg_u32(gfork_gfx::W2_LUT_TOTAL),
+        gpu::buf_ptr<u32>(d_ntc), gpu::arg_u32(gfork_gfx::W2_NTC_TOTAL),
+        gpu::buf_ptr<u32>(d_fb), gpu::arg_u32(n_px),
+        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+        gpu::arg_f32(lut_strength), gpu::arg_f32(0.022),
+    ];
+    gpu::dispatch(pass, k_neck, 8, 5, 1, 8, 8, 1, 0, a_nk[..]);
+    gpu::dispatch(pass, k_lut,  gx, gy, 1, 16, 16, 1, 0, a_lt[..]);
 
     // Pass C: Crisp 3D Lengyel Slug Wooden Signpost (`"CREAMY FARM"`, clear of bottom HUD strip!)
     let a_sl: u64[20] = [

@@ -4,11 +4,12 @@
 //   [2] Barn Rooster  — 5-Pellet Butter-Popcorn Scatter + Dawn Crow Speed/Fire Surge + High Hop
 //   [3] Pastel Pig    — Clay-Carving Berry-Cream Pie Mortar (`CLAY_OP_SUB` crater!) + Whipped-Cream Mound (`CLAY_OP_UNION`!)
 //   [4] Fluffy Sheep  — Bouncing Wool-Roll Bowling Ball (ricochets + bowls rivals!) + Fluff-Hop Slam
-// AI Squad Brain dogfoods `gfork_ml::sinkhorn_mhc_project_f64` + `trm_mhc_decide_f64` + `TitansFastWeight` (`tau_f=1.2`)!
+// AI Squad Brain dogfoods shared `gfork_ml::SquadTrmBrain` (Sinkhorn-mHC TRM-16 + TitansFastWeight `tau_f=1.2`)!
 namespace farm_sim;
 
-import std, math, blake3, gfork_ml, gfork_prism;
+import std, math, blake3, gfork_ml;
 import gfork_gfx from "../../packages/gfork_gfx";
+import gfork_ui from "../../packages/gfork_ui";
 import gfork_win from "../../packages/gfork_win";
 import farm_world;
 
@@ -103,40 +104,28 @@ struct StampEvent {
     mat16: u32 = 0,
 }
 
-struct FarmBrain {
-    w_in:        f64[128] = [0.0; 128],
-    w_rec:       f64[256] = [0.0; 256],
-    w_head:      f64[64]  = [0.0; 64],
-    fast_w:      gfork_ml::TitansFastWeight = gfork_ml::TitansFastWeight {
-        in_d: 8, out_d: 4, tau_f: 1.2, lr: 0.10, awd_decay: 0.985, surprise_thresh: 0.35, x_clip: 2.0, ..
-    },
-    banach_norm: f64 = 0.0,
-    decisions:   i64 = 0,
-    diverged:    i64 = 0,
-}
-
 struct FarmSim {
-    tick:          i64            = 0,
-    sim_time:      f32            = 0.0,
-    rng:           u64            = 54321,
-    third_person:  bool           = true,
-    match_over:    bool           = false,
-    player_kos:    i32            = 0,
-    rival_kos:     i32            = 0,
-    shots_fired:   i32            = 0,
-    specials_used: i32            = 0,
-    craters_made:  i32            = 0,
-    mounds_made:   i32            = 0,
-    paints_made:   i32            = 0,
-    sfx_last:      i32            = 0,
-    sfx_seq:       i64            = 0,
-    actors:        FarmActor[4]   = [FarmActor {}; 4],
-    projs:         FarmProj[10]   = [FarmProj {}; 10],
-    tarts:         TartPickup[2]  = [TartPickup {}; 2],
-    stamp_q:       StampEvent[16] = [StampEvent {}; 16],
-    stamp_n:       i64            = 0,
-    vol_dirty_full: bool          = false, // Set on stamp_q overflow so GPU re-syncs full `vol` (0 desync!)
-    brain:         FarmBrain      = FarmBrain {},
+    tick:          i64                     = 0,
+    sim_time:      f32                     = 0.0,
+    rng:           u64                     = 54321,
+    third_person:  bool                    = true,
+    match_over:    bool                    = false,
+    player_kos:    i32                     = 0,
+    rival_kos:     i32                     = 0,
+    shots_fired:   i32                     = 0,
+    specials_used: i32                     = 0,
+    craters_made:  i32                     = 0,
+    mounds_made:   i32                     = 0,
+    paints_made:   i32                     = 0,
+    sfx_last:      i32                     = 0,
+    sfx_seq:       i64                     = 0,
+    actors:        FarmActor[4]            = [FarmActor {}; 4],
+    projs:         FarmProj[10]            = [FarmProj {}; 10],
+    tarts:         TartPickup[2]           = [TartPickup {}; 2],
+    stamp_q:       StampEvent[16]          = [StampEvent {}; 16],
+    stamp_n:       i64                     = 0,
+    vol_dirty_full: bool                   = false, // Set on stamp_q overflow so GPU re-syncs full `vol` (0 desync!)
+    brain:         gfork_ml::SquadTrmBrain = gfork_ml::SquadTrmBrain {},
 }
 
 fn hero_max_hp(sp: i32) -> f32 =
@@ -181,39 +170,12 @@ fn apply_live_stamp(st: FarmSim&, vol: u32[:], prim: u32, op: u32,
     }
 }
 
-fn init_farm_brain(br: FarmBrain&, seed: u64) {
-    var rng = seed ^ 0xFA12B01D1234;
-    if rng == 0 { rng = 0x9E3779B97F4A7C15; }
-    for i in 0..128 {
-        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
-        br.w_in[i] = (((rng >> 40) * (1.0 / 16777216.0)) * 2.0 - 1.0) * 0.42;
-    }
-    br.w_in[0]  =  1.25; br.w_in[2]  = -0.90;
-    br.w_in[33] =  1.15; br.w_in[36] =  1.10;
-    br.w_in[64] = -1.20; br.w_in[67] =  1.45;
-    br.w_in[97] = -1.35; br.w_in[100] = 0.90;
-    for i in 0..256 {
-        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
-        let u = ((rng >> 40) * (1.0 / 16777216.0)) * 2.0 - 1.0;
-        let r = i / 16; let c = i % 16;
-        br.w_rec[i] = if (r / 4) == (c / 4) { 0.65 + u * 0.22 } else { -0.30 + u * 0.22 };
-    }
-    let ok_p = gfork_ml::sinkhorn_mhc_project_f64(br.w_rec[..], 16, 3, 0.88);
-    assert(ok_p);
-    let norm_up, nok = gfork_prism::banach_mat_inf_norm_up(br.w_rec[..], 16, 16);
-    assert(nok && norm_up < 1.0);
-    br.banach_norm = norm_up;
-    for i in 0..64 { br.w_head[i] = 0.0; }
-    for a in 0..4 {
-        for q in 0..4 {
-            br.w_head[a * 16 + a * 4 + q] = 0.85;
-            br.w_head[a * 16 + ((a + 2) % 4) * 4 + q] = -0.25;
-        }
-    }
-    br.fast_w = gfork_ml::TitansFastWeight {
-        in_d: 8, out_d: 4, tau_f: 1.2, lr: 0.10, awd_decay: 0.985, surprise_thresh: 0.35, x_clip: 2.0, ..
-    };
-    br.decisions = 0; br.diverged = 0;
+fn init_farm_brain(br: gfork_ml::SquadTrmBrain&, seed: u64) {
+    gfork_ml::squad_trm_init(br, seed ^ 0xFA12B01D1234, 0.42, -0.30, 0.22);
+    br.w_in[0]  =  1.25; br.w_in[2]   = -0.90;
+    br.w_in[33] =  1.15; br.w_in[36]  =  1.10;
+    br.w_in[64] = -1.20; br.w_in[67]  =  1.45;
+    br.w_in[97] = -1.35; br.w_in[100] =  0.90;
 }
 
 fn spawn_actor(vol: const u32[:], a: FarmActor&, slot: i64, sp: i32) {
@@ -385,6 +347,17 @@ fn use_special(st: FarmSim&, vol: u32[:], idx: i64) {
     }
 }
 
+pure fn actor_tactic_feat(st: const FarmSim&, actor_i: i64, tgt_i: i64, dist: f32) -> f64[8] = [
+    clamp(dist / 16.0, 0.0, 1.5),
+    st.actors[actor_i].hp / gfork_gfx::f_max(1.0, st.actors[actor_i].max_hp),
+    clamp((st.actors[tgt_i].y - st.actors[actor_i].y) * 0.4, -1.0, 1.0),
+    if st.actors[actor_i].spec_cd <= 0.01 { 1.0 } else { 0.0 },
+    st.actors[actor_i].species * 0.33,
+    if st.actors[actor_i].grounded { 0.0 } else { 1.0 },
+    if (actor_i & 1) == 0 { 0.7 } else { -0.7 },
+    0.65,
+];
+
 fn damage_actor(st: FarmSim&, target: i64, attacker: i32, dmg: f32, kx: f32, kz: f32) {
     if !st.actors[target].alive { return; }
     st.actors[target].hp -= dmg;
@@ -401,26 +374,13 @@ fn damage_actor(st: FarmSim&, target: i64, attacker: i32, dmg: f32, kx: f32, kz:
             else if target == 0 { st.rival_kos += 1; }
             if st.player_kos >= MATCH_TARGET || st.rival_kos >= MATCH_TARGET { st.match_over = true; }
         }
-        // Feed real attacker/target combat features into surprise-gated Titans fast-weight adaptation on KO!
+        // Only reinforce AI squad tactics on rival KOs (never self-KO or human slot 0!)
         let att_i = clamp(attacker as i64, 0, MAX_ACTORS - 1);
-        let dx = st.actors[target].x - st.actors[att_i].x;
-        let dz = st.actors[target].z - st.actors[att_i].z;
-        let dist = sqrt(dx * dx + dz * dz);
-        let fx: f64[8] = [
-            clamp(dist / 16.0, 0.0, 1.5),
-            st.actors[att_i].hp / gfork_gfx::f_max(1.0, st.actors[att_i].max_hp),
-            clamp((st.actors[target].y - st.actors[att_i].y) * 0.4, -1.0, 1.0),
-            if st.actors[att_i].spec_cd <= 0.01 { 1.0 } else { 0.0 },
-            st.actors[att_i].species * 0.33,
-            if st.actors[att_i].grounded { 0.0 } else { 1.0 },
-            if (att_i & 1) == 0 { 0.7 } else { -0.7 },
-            0.65,
-        ];
-        let trm = gfork_ml::trm_mhc_decide_f64(
-            fx[..], st.brain.w_in[..], st.brain.w_rec[..], st.brain.w_head[..],
-            8, 16, 4, 0.72, 16, 1.5e-2, 0.35);
-        if trm.ok {
-            let _, _ = gfork_ml::titans_observe_update(st.brain.fast_w, fx[..], clamp(st.actors[att_i].tactic as i64, 0, 3), trm.logits[..]);
+        if att_i > 0 && att_i != target {
+            let dx = st.actors[target].x - st.actors[att_i].x;
+            let dz = st.actors[target].z - st.actors[att_i].z;
+            let fx = actor_tactic_feat(st, att_i, target, sqrt(dx * dx + dz * dz));
+            gfork_ml::squad_trm_observe(st.brain, fx, clamp(st.actors[att_i].tactic as i64, 0, 3));
         }
     }
 }
@@ -449,28 +409,8 @@ fn step_ai(st: FarmSim&, vol: u32[:], idx: i64) {
     st.actors[idx].ai_timer -= DT;
     if st.actors[idx].ai_timer <= 0.0 {
         st.actors[idx].ai_timer = 0.32;
-        let feat: f64[8] = [
-            clamp(dist / 16.0, 0.0, 1.5),
-            st.actors[idx].hp / gfork_gfx::f_max(1.0, st.actors[idx].max_hp),
-            clamp((st.actors[tgt].y - ay) * 0.4, -1.0, 1.0),
-            if st.actors[idx].spec_cd <= 0.01 { 1.0 } else { 0.0 },
-            st.actors[idx].species * 0.33,
-            if st.actors[idx].grounded { 0.0 } else { 1.0 },
-            if (idx & 1) == 0 { 0.7 } else { -0.7 },
-            0.65,
-        ];
-        let trm = gfork_ml::trm_mhc_decide_f64(
-            feat[..], st.brain.w_in[..], st.brain.w_rec[..], st.brain.w_head[..],
-            8, 16, 4, 0.72, 16, 1.5e-2, 0.35);
-        st.brain.decisions += 1;
-        if !trm.ok { st.brain.diverged += 1; }
-        let fw = gfork_ml::titans_eval_delta(st.brain.fast_w, feat[..]);
-        var pick: i64 = trm.act;
-        var best_v: f64 = -1.0e9;
-        for a in 0..4 {
-            let s = trm.logits[a] + (if fw.ok { fw.delta[a] } else { 0.0 }) * 0.30;
-            if s > best_v { best_v = s; pick = a; }
-        }
+        let feat = actor_tactic_feat(st, idx, tgt, dist);
+        let pick, _, _ = gfork_ml::squad_trm_decide(st.brain, feat, 0.30);
         st.actors[idx].tactic = pick as! i32;
     }
 
@@ -661,7 +601,7 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
     }
 }
 
-// Deterministic scripted showcase input that cycles heroes & triggers forks, popcorn, berry craters & wool rolls!
+// Deterministic scripted showcase input that cycles all 4 heroes & triggers forks, popcorn, berry craters & wool rolls!
 fn demo_input(st: const FarmSim&) -> FarmInput {
     let t = st.sim_time;
     var inp = FarmInput {};
@@ -675,6 +615,59 @@ fn demo_input(st: const FarmSim&) -> FarmInput {
     else if st.tick == 300 { inp.swap_hero = HERO_PIG; }
     else if st.tick == 450 { inp.swap_hero = HERO_SHEEP; }
     return inp;
+}
+
+// ============================================================================
+// Shared `gfork_ui::ReplayTape` Integration (`CFMR` magic, 2.4 KiB/s bit-exact 120 Hz `.grec` recording!)
+// ============================================================================
+const FARM_TAPE_M0: u8 = 'C';
+const FARM_TAPE_M1: u8 = 'F';
+const FARM_TAPE_M2: u8 = 'M';
+const FARM_TAPE_M3: u8 = 'R';
+
+fn farm_tape_begin(tape: gfork_ui::ReplayTape&, seed: u64, start_hero: i32) {
+    gfork_ui::tape_begin(tape, FARM_TAPE_M0, FARM_TAPE_M1, FARM_TAPE_M2, FARM_TAPE_M3, seed,
+                         start_hero as! u32, 0, 0, 0);
+}
+
+pure fn farm_unpack_tick(tk: const gfork_ui::TapeTick&) -> FarmInput {
+    let sw_raw: u32 = (tk.flags >> 8) & 15;
+    let sw: i32 = if sw_raw >= 1 && sw_raw <= 4 { (sw_raw - 1) as! i32 } else { -1 };
+    return FarmInput {
+        fwd:       gfork_ui::tape_dequant_f32(tk.fwd_q),
+        strafe:    gfork_ui::tape_dequant_f32(tk.strafe_q),
+        yaw_d:     gfork_ui::tape_dequant_f32(tk.yaw_q),
+        pitch_d:   gfork_ui::tape_dequant_f32(tk.pitch_q),
+        jump:      (tk.flags & 1) != 0,
+        fire:      (tk.flags & 2) != 0,
+        special:   (tk.flags & 4) != 0,
+        swap_hero: sw,
+    };
+}
+
+// Quantizes and records 1 tick identically for recording & playback (guarantees bit-exact BLAKE3 replay!).
+fn farm_record_input(tape: gfork_ui::ReplayTape&, inp: const FarmInput&) -> FarmInput {
+    var fl: u32 = 0;
+    if inp.jump    { fl |= 1; }
+    if inp.fire    { fl |= 2; }
+    if inp.special { fl |= 4; }
+    if inp.swap_hero >= 0 && inp.swap_hero <= 3 { fl |= ((inp.swap_hero + 1) as! u32) << 8; }
+    let tk = gfork_ui::tape_push(tape, inp.fwd, inp.strafe, inp.yaw_d, inp.pitch_d, fl);
+    return farm_unpack_tick(tk);
+}
+
+// Re-initializes the sculpted clay barnyard and fast-forwards deterministically to `target_tick` (instant seeking!).
+fn farm_seek_to(tape: const gfork_ui::ReplayTape&, target_tick: i64, vol: u32[:], st: FarmSim&) -> i64 {
+    sim_init(st, vol, tape.seed);
+    if tape.meta0 <= 3 { swap_player_species(st, tape.meta0 as! i32); }
+    let goal = clamp(target_tick, 0, tape.ticks.len);
+    for i in 0..goal {
+        let inp = farm_unpack_tick(tape.ticks[i]);
+        sim_step(st, vol, inp);
+    }
+    st.vol_dirty_full = true;
+    st.stamp_n = 0;
+    return goal;
 }
 
 // Bit-exact `BLAKE3` state digest for deterministic replay verification

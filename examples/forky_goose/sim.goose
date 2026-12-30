@@ -4,7 +4,7 @@
 // that stick vibrating into terrain/trees, fluttering feather bursts, honk shockwaves & water ripples!
 namespace sim;
 
-import std, math, blake3;
+import std, math, blake3, gfork_ml;
 import world;
 import goose_brain;
 
@@ -160,7 +160,7 @@ struct ForkySim {
     ripple_cur:   i64                   = 0,
     honks:        HonkWave[6]           = [HonkWave {}; 6],
     honk_cur:     i64                   = 0,
-    brain:        goose_brain::SquadBrain = goose_brain::SquadBrain {},
+    brain:        gfork_ml::SquadTrmBrain = gfork_ml::SquadTrmBrain {},
 }
 
 fn next_rng(st: ForkySim&) -> u64 {

@@ -84,7 +84,7 @@ fn verify_oklab_and_weights() {
 
 fn verify_mhc_trm_and_titans() {
     // 1. `54B-MHC-TRM-LOOP`: 2,000 tactical states w/ 20% 4x OOD spikes -> 0/2,000 divergence!
-    var br = goose_brain::SquadBrain {};
+    var br = gfork_ml::SquadTrmBrain {};
     goose_brain::init_squad_brain(br, 7077);
     assert(br.banach_norm < 1.0);
 

@@ -11,6 +11,7 @@ import kernels;
 import bake;
 import slot_ring;
 import continual;
+import squad_trm;
 
 const PACKAGE_VERSION: const u8[:] = "0.1.0";
 

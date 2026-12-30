@@ -385,7 +385,7 @@ fn verify_pass9_match_ui_and_custom_ads() {
     assert(m.replay_seek_frac >= 0.45 && m.replay_seek_frac <= 0.55);
 
     // Bit-exact `.s09rec` Replay Recorder -> Save -> Load -> Seek -> BLAKE3 Match Digest Proof!
-    var rec = replay::ReplayLog {};
+    var rec = gfork_ui::ReplayTape {};
     replay::log_begin(rec, 909, 2, 4, true, 1);
     world::build_sector09(aw);
     gsim::sim_init_match(st, 909, 2, 4);
@@ -400,7 +400,7 @@ fn verify_pass9_match_ui_and_custom_ads() {
     }
     let dig_live = gsim::sim_digest(st, aw);
     assert(replay::save_replay("_verify_tmp.s09rec", rec));
-    var loaded = replay::ReplayLog {};
+    var loaded = gfork_ui::ReplayTape {};
     assert(replay::load_replay("_verify_tmp.s09rec", loaded) && loaded.ticks.len == 180);
     let _ = delete_file("_verify_tmp.s09rec");
     var aw_r = world::ArenaWorld {}; var st_r = gsim::ArenaSim {};

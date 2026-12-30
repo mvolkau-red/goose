@@ -58,7 +58,7 @@ fn apply_embed_hotkeys(hk: i32, menu: ui_futamura::MenuState&, pov_cctv: bool&) 
     if (hk & gfork_win::HK_CCTV_CAM) != 0 { pov_cctv = !pov_cctv; }
 }
 
-fn flush_recording(rec_path: const u8[:], rec_log: const replay::ReplayLog&,
+fn flush_recording(rec_path: const u8[:], rec_log: const gfork_ui::ReplayTape&,
                    is_recording: bool&, menu: ui_futamura::MenuState&, play_replay_path: u8[>..]&) {
     if is_recording && rec_log.ticks.len > 0 {
         if replay::save_replay(rec_path, rec_log) {
@@ -193,7 +193,7 @@ fn main() {
     }
 
     // Probe existing recording so Start Menu's `PLAY RECORDING` button lights up immediately!
-    var play_log = replay::ReplayLog {};
+    var play_log = gfork_ui::ReplayTape {};
     if play_replay_path.len > 0 {
         if replay::load_replay(play_replay_path[..], play_log) {
             menu.has_replay = true;
@@ -250,7 +250,7 @@ fn main() {
 
     if headless {
         let use_replay = play_replay_path.len > 0 && play_log.ticks.len > 0;
-        var rec_log = replay::ReplayLog {};
+        var rec_log = gfork_ui::ReplayTape {};
         var rep_cursor: i64 = 0;
         if use_replay {
             let _ = replay::seek_to(play_log, 0, aw, st);
@@ -373,7 +373,7 @@ fn main() {
         gfork_win::set_capture(wh, 0);
         gsim::sim_init_scene(st, 909, 1);
 
-        var rec_log = replay::ReplayLog {};
+        var rec_log = gfork_ui::ReplayTape {};
         var is_recording = false;
         var rep_cursor: i64 = 0;
 

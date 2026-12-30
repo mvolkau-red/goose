@@ -1,28 +1,38 @@
 // CREAMY FARM: Gelato Barnyard — Playable 3rd Pilot Game (`examples/creamy_farm/main.goose`)
 // Pure Gfork (`0` C++, `0` external assets, `>= 60 FPS` @ `960x540` on BOTH GTX 1050 Ti & Intel UHD 630!)
-// Controls: Click=Look | WASD=Move | Space=Jump/Flutter | LMB=Fire | RMB/E=Special | 1-4=Hero | V=Cam | R=Reset | ESC=Quit
+// Controls: Click=Look | WASD=Move | Space=Jump/Flutter | LMB=Fire | RMB/E=Special | 1-4=Hero
+//           V=1st/3rd Cam | C=Toggle Muon Gelato LUT9 | F5=Record .grec | R=Reset | ESC=Release/Quit
+// Replay Player: `--replay <match.grec>` (Space=Pause | Left/Right=Scrub | V=Cam | C=LUT9)
 import std, math, time, fs, gpu;
 import gfork_gfx from "../../packages/gfork_gfx";
 import gfork_ui from "../../packages/gfork_ui";
 import gfork_win from "../../packages/gfork_win";
-import farm_world, farm_sim, farm_gpu;
+import farm_world, farm_sim, farm_gpu, farm_lut9;
 
-fn draw_farm_hud(fb: u32[:], w: i64, h: i64, st: const farm_sim::FarmSim&, fps: i64) {
+fn draw_farm_hud(fb: u32[:], w: i64, h: i64, st: const farm_sim::FarmSim&, fps: i64,
+                 lut_on: bool, rec_on: bool, replay_mode: bool, rep_cur: i64, rep_tot: i64, rep_paused: bool) {
     let p = st.actors[0];
     // Top warm buttercream HUD bar
-    gfork_ui::fill_rect_alpha(fb, w, h, gfork_ui::UiRect { x: 0, y: 0, w: w, h: 24 }, 255, 245, 228, 215);
+    gfork_ui::fill_rect_alpha(fb, w, h, gfork_ui::UiRect { x: 0, y: 0, w: w, h: 24 }, 255, 245, 228, 220);
+    let rec_tag = if replay_mode { str("REPLAY ", rep_cur, "/", rep_tot, if rep_paused { " [PAUSED]" } else { "" }) }
+                  else if rec_on { str("[REC F5]") }
+                  else { str("LUT9:", if lut_on { "ON[C]" } else { "OFF[C]" }) };
     let top_s = str("CREAMY FARM  |  ", farm_sim::hero_name(p.species),
                     "  |  HP ", (p.hp as! i64), "/", (p.max_hp as! i64),
                     "  |  KOs ", st.player_kos, "/", farm_sim::MATCH_TARGET,
-                    "  |  CLAY ", st.craters_made, "C/", st.mounds_made, "M  |  ", fps, " FPS");
+                    "  |  CLAY ", st.craters_made, "C/", st.mounds_made, "M  |  ",
+                    rec_tag[..], "  |  ", fps, " FPS");
     gfork_ui::draw_text_bgra(fb, w, h, 10, 7, 1, top_s[..], 0xFF4A2538);
 
-    // Bottom pastel 4-animal selector strip (`[1] GOOSE  [2] ROOSTER  [3] PIG  [4] SHEEP`)
-    gfork_ui::fill_rect_alpha(fb, w, h, gfork_ui::UiRect { x: 180, y: h - 26, w: 600, h: 22 }, 255, 244, 232, 210);
-    let bar = str("[1] GOOSE  [2] ROOSTER  [3] PIG  [4] SHEEP   |  LMB:FIRE  RMB/E:SPEC  [V]:CAM  [R]:RESET");
-    gfork_ui::draw_text_bgra(fb, w, h, 190, h - 20, 1, bar[..], 0xFF5A2E44);
+    // Bottom pastel 4-animal selector / replay scrubber strip
+    gfork_ui::fill_rect_alpha(fb, w, h, gfork_ui::UiRect { x: 140, y: h - 26, w: 680, h: 22 }, 255, 244, 232, 215);
+    let bar = if replay_mode {
+        "REPLAY PLAYER: [SPACE] PAUSE/PLAY  [LEFT/RIGHT] SCRUB  [V] CAM  [C] MUON LUT9  [ESC] QUIT"
+    } else {
+        "[1] GOOSE [2] ROOSTER [3] PIG [4] SHEEP | LMB:FIRE RMB/E:SPEC [V]:CAM [C]:LUT9 [F5]:REC [R]:RESET"
+    };
+    gfork_ui::draw_text_bgra(fb, w, h, 150, h - 20, 1, bar, 0xFF5A2E44);
 
-    // Subtle pastel crosshair in 1st-person mode & match-over banner!
     if !st.third_person {
         let cx = w / 2; let cy = h / 2;
         gfork_ui::fill_rect_alpha(fb, w, h, gfork_ui::UiRect { x: cx - 7, y: cy - 1, w: 14, h: 2 }, 255, 90, 120, 210);
@@ -41,9 +51,13 @@ fn main() {
     let h: i64 = 540;
     var headless = false;
     var n_frames: i64 = 60;
+    var rec_stride: i64 = 1;
     var use_igpu = false;
     var use_cuda = false;
+    var lut_on = true;
     var rec_dir: u8[>..] = [];
+    var save_tape: u8[>..] = [];
+    var replay_path: u8[>..] = [];
 
     let av = args();
     var ai: i64 = 1;
@@ -51,12 +65,26 @@ fn main() {
         if av[ai] == "--headless" { headless = true; }
         else if av[ai] == "--igpu" { use_igpu = true; }
         else if av[ai] == "--cuda" { use_cuda = true; }
-        else if av[ai] == "--frames" && ai + 1 < av.len {
+        else if av[ai] == "--lut" && ai + 1 < av.len {
             let v, ok = parse_int(av[ai + 1]);
-            if ok && v >= 1 && v <= 600 { n_frames = v; }
+            if ok { lut_on = v != 0; }
+            ai += 1;
+        } else if av[ai] == "--frames" && ai + 1 < av.len {
+            let v, ok = parse_int(av[ai + 1]);
+            if ok && v >= 1 && v <= 1200 { n_frames = v; }
+            ai += 1;
+        } else if av[ai] == "--stride" && ai + 1 < av.len {
+            let v, ok = parse_int(av[ai + 1]);
+            if ok && v >= 1 && v <= 60 { rec_stride = v; }
             ai += 1;
         } else if av[ai] == "--record-dir" && ai + 1 < av.len {
             rec_dir.clear(); rec_dir.append(av[ai + 1]);
+            ai += 1;
+        } else if av[ai] == "--save-tape" && ai + 1 < av.len {
+            save_tape.clear(); save_tape.append(av[ai + 1]);
+            ai += 1;
+        } else if av[ai] == "--replay" && ai + 1 < av.len {
+            replay_path.clear(); replay_path.append(av[ai + 1]);
             ai += 1;
         }
         ai += 1;
@@ -73,22 +101,30 @@ fn main() {
     let k_stamp, o2 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_stamp), "k_clay_stamp");                  defer gpu::unload(k_stamp);
     let k_cone,  o3 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_cone_prepass), "k_clay_cone_prepass");    defer gpu::unload(k_cone);
     let k_ren,   o4 = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_render_creamy_farm), "k_render_creamy_farm");   defer gpu::unload(k_ren);
-    let k_slug,  o5 = gpu::load_bundle(ctx, gpu_bundle(gfork_ui::k_slug_draw_quad_3d), "k_slug_draw_quad_3d");     defer gpu::unload(k_slug);
-    assert(o0 && o1 && o2 && o3 && o4 && o5);
+    let k_neck,  o5 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_bilat_neck_60x34), "k_bilat_neck_60x34");      defer gpu::unload(k_neck);
+    let k_lut,   o6 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_lut9_tetra_grade), "k_lut9_tetra_grade");      defer gpu::unload(k_lut);
+    let k_slug,  o7 = gpu::load_bundle(ctx, gpu_bundle(gfork_ui::k_slug_draw_quad_3d), "k_slug_draw_quad_3d");     defer gpu::unload(k_slug);
+    assert(o0 && o1 && o2 && o3 && o4 && o5 && o6 && o7);
 
     let tx_n = (w + 7) / 8; let ty_n = (h + 7) / 8;
-    let d_vol,   a0 = gpu::alloc<u32>(ctx, gfork_gfx::CLAY_N);            defer gpu::free<u32>(d_vol);
-    let d_sky,   a1 = gpu::alloc<u32>(ctx, farm_gpu::SKY_W * farm_gpu::SKY_H); defer gpu::free<u32>(d_sky);
-    let d_puff,  a2 = gpu::alloc<f32>(ctx, 896);                           defer gpu::free<f32>(d_puff);
-    let d_t0,    a3 = gpu::alloc<f32>(ctx, tx_n * ty_n);                   defer gpu::free<f32>(d_t0);
-    let d_tmask, a4 = gpu::alloc<u32>(ctx, tx_n * ty_n);                   defer gpu::free<u32>(d_tmask);
-    let d_cam,   a5 = gpu::alloc<f32>(ctx, 16);                            defer gpu::free<f32>(d_cam);
-    let d_act4,  a6 = gpu::alloc<f32>(ctx, 64);                            defer gpu::free<f32>(d_act4);
-    let d_ent8,  a7 = gpu::alloc<f32>(ctx, 128);                           defer gpu::free<f32>(d_ent8);
-    let d_fb,    a8 = gpu::alloc<u32>(ctx, w * h);                         defer gpu::free<u32>(d_fb);
-    assert(a0 && a1 && a2 && a3 && a4 && a5 && a6 && a7 && a8);
+    let d_vol,   a0  = gpu::alloc<u32>(ctx, gfork_gfx::CLAY_N);            defer gpu::free<u32>(d_vol);
+    let d_sky,   a1  = gpu::alloc<u32>(ctx, farm_gpu::SKY_W * farm_gpu::SKY_H); defer gpu::free<u32>(d_sky);
+    let d_puff,  a2  = gpu::alloc<f32>(ctx, 896);                          defer gpu::free<f32>(d_puff);
+    let d_t0,    a3  = gpu::alloc<f32>(ctx, tx_n * ty_n);                  defer gpu::free<f32>(d_t0);
+    let d_tmask, a4  = gpu::alloc<u32>(ctx, tx_n * ty_n);                  defer gpu::free<u32>(d_tmask);
+    let d_cam,   a5  = gpu::alloc<f32>(ctx, 16);                           defer gpu::free<f32>(d_cam);
+    let d_act4,  a6  = gpu::alloc<f32>(ctx, 64);                           defer gpu::free<f32>(d_act4);
+    let d_ent8,  a7  = gpu::alloc<f32>(ctx, 128);                          defer gpu::free<f32>(d_ent8);
+    let d_rgb,   a8  = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_rgb);
+    let d_aux,   a9  = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_aux);
+    let d_neck,  a10 = gpu::alloc<u32>(ctx, gfork_gfx::W2_NECK_LEN);       defer gpu::free<u32>(d_neck);
+    let d_lut9,  a11 = gpu::alloc<u32>(ctx, gfork_gfx::W2_LUT_TOTAL);      defer gpu::free<u32>(d_lut9);
+    let d_ntc,   a12 = gpu::alloc<u32>(ctx, gfork_gfx::W2_NTC_TOTAL);      defer gpu::free<u32>(d_ntc);
+    let d_fb,    a13 = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_fb);
+    assert(a0 && a1 && a2 && a3 && a4 && a5 && a6 && a7 && a8 && a9 && a10 && a11 && a12 && a13);
+    gpu::upload_slice<u32>(ctx, d_lut9, farm_lut9::GELATO_LUT9_U32[..]);
+    gpu::upload_slice<u32>(ctx, d_ntc,  gfork_gfx::SHINKAI_NTC64_U32[..]);
 
-    // Build Slug 3D barn plaque (`"CREAMY FARM"`)
     var sfont = gfork_ui::SlugFont {};
     gfork_ui::slug_build_font(sfont);
     let d_sc, s0 = gpu::alloc<u32>(ctx, sfont.curves.len);   defer gpu::free<u32>(d_sc);
@@ -102,10 +138,27 @@ fn main() {
 
     var vol: u32[>..] = []; vol.resize(gfork_gfx::CLAY_N as i64, 0);
     var st = farm_sim::FarmSim {};
-    farm_sim::sim_init(st, vol[..], 54321);
+    var tape = gfork_ui::ReplayTape {};
+    var replay_mode = false;
+    var rep_tick: i64 = 0;
+    var rep_paused = false;
+    if replay_path.len > 0 {
+        if gfork_ui::tape_load(replay_path[..], farm_sim::FARM_TAPE_M0, farm_sim::FARM_TAPE_M1,
+                               farm_sim::FARM_TAPE_M2, farm_sim::FARM_TAPE_M3, tape) {
+            replay_mode = true;
+            rep_tick = farm_sim::farm_seek_to(tape, 0, vol[..], st);
+            print("CREAMY_FARM_REPLAY_LOADED: path=", replay_path[..], " ticks=", tape.ticks.len);
+        } else {
+            print("WARN: failed to load replay tape ", replay_path[..], "; starting live match");
+            farm_sim::sim_init(st, vol[..], 54321);
+        }
+    } else {
+        farm_sim::sim_init(st, vol[..], 54321);
+    }
     gpu::upload_slice<u32>(ctx, d_vol, vol[..]);
+    st.vol_dirty_full = false;
     print("CREAMY_FARM_INIT: backend=", gpu::backend(ctx), " sky_ms=", sky_ms,
-          " banach=", st.brain.banach_norm, " clay_KiB=", (gfork_gfx::CLAY_N * 4) / 1024);
+          " banach=", st.brain.banach_norm, " clay_KiB=", (gfork_gfx::CLAY_N * 4) / 1024, " lut9=", lut_on);
 
     var cam_f: f32[16]  = [0.0; 16];
     var act4:  f32[64]  = [0.0; 64];
@@ -113,40 +166,61 @@ fn main() {
     var host_fb: u32[>..] = []; host_fb.resize(w * h, 0);
 
     if headless {
+        let do_save_tape = save_tape.len > 0 && !replay_mode;
         if rec_dir.len > 0 { let _ = make_dir(rec_dir[..]); }
+        if do_save_tape { farm_sim::farm_tape_begin(tape, 54321, st.actors[0].species); }
         var gpu_ms_sum: f64 = 0.0;
+        var saved: i64 = 0;
         for f in 0..n_frames {
-            for _ in 0..2 {
-                let inp = farm_sim::demo_input(st);
-                farm_sim::sim_step(st, vol[..], inp);
+            for _ in 0..4 {
+                if replay_mode {
+                    if rep_tick < tape.ticks.len {
+                        let rinp = farm_sim::farm_unpack_tick(tape.ticks[rep_tick]);
+                        farm_sim::sim_step(st, vol[..], rinp);
+                        rep_tick += 1;
+                    }
+                } else {
+                    let raw_inp = farm_sim::demo_input(st);
+                    let inp = if do_save_tape { farm_sim::farm_record_input(tape, raw_inp) } else { raw_inp };
+                    farm_sim::sim_step(st, vol[..], inp);
+                }
             }
-            let p = st.actors[0];
-            let cam_x: f32 = p.x - sin(p.yaw) * 4.8;
-            let cam_y: f32 = p.y + 3.0;
-            let cam_z: f32 = p.z + cos(p.yaw) * 4.8;
-            let ne = farm_gpu::pack_farm_scene(st, cam_x, cam_y, cam_z, p.yaw, -0.22, false, cam_f[..], act4[..], ent8[..]);
+            // Sweeping storybook showcase orbit camera framing all 4 animals, live craters/mounds, barn & duck pond!
+            let ang: f32 = sin(st.sim_time * 0.42) * 0.48;
+            let cam_x: f32 = sin(ang) * 9.8;
+            let cam_y: f32 = 4.1 + sin(st.sim_time * 0.55) * 0.45;
+            let cam_z: f32 = cos(ang) * 9.8;
+            let cam_yaw: f32 = -ang * 0.92;
+            let ne = farm_gpu::pack_farm_scene(st, cam_x, cam_y, cam_z, cam_yaw, -0.24, false, cam_f[..], act4[..], ent8[..]);
             gpu::upload_slice<f32>(ctx, d_cam, cam_f[..]);
             gpu::upload_slice<f32>(ctx, d_act4, act4[..]);
             gpu::upload_slice<f32>(ctx, d_ent8, ent8[..]);
             let kms = farm_gpu::dispatch_farm_frame(
-                ctx, k_stamp, k_cone, k_ren, k_slug, d_vol, d_sky, d_t0, d_tmask, d_cam, d_act4, d_ent8, d_fb,
+                ctx, k_stamp, k_cone, k_ren, k_neck, k_lut, k_slug,
+                d_vol, d_sky, d_t0, d_tmask, d_cam, d_act4, d_ent8, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb,
                 d_sc, sfont.curves.len as! u32, d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
-                d_hp, d_ch, sign_len, vol[..], st, w, h, ne);
+                d_hp, d_ch, sign_len, vol[..], st, w, h, ne, if lut_on { 0.72 } else { 0.0 });
             if f >= 2 { gpu_ms_sum += kms; }
-            if rec_dir.len > 0 && (f == 0 || f == n_frames / 2 || f == n_frames - 1) {
+            if rec_dir.len > 0 && (f % rec_stride) == 0 {
                 gpu::readback_u32s(ctx, d_fb, host_fb[..]);
-                draw_farm_hud(host_fb[..], w, h, st, 60);
-                let _ = gfork_ui::write_ppm_bgra(str(rec_dir[..], "/farm_", f, ".ppm")[..], host_fb[..], w, h);
+                let fps_est = if kms > 0.1 { (1000.0 / kms) as! i64 } else { 60 };
+                draw_farm_hud(host_fb[..], w, h, st, fps_est, lut_on, do_save_tape, replay_mode, rep_tick, tape.ticks.len, false);
+                let _ = gfork_ui::write_ppm_bgra(str(rec_dir[..], "/f_", 10000 + saved, ".ppm")[..], host_fb[..], w, h);
+                saved += 1;
             }
         }
+        if do_save_tape {
+            let ok_t = gfork_ui::tape_save(save_tape[..], tape);
+            print("CREAMY_FARM_TAPE_SAVED: ok=", ok_t, " ticks=", tape.ticks.len, " bytes=", 36 + tape.ticks.len * 20);
+        }
         let avg_ms = gpu_ms_sum / max(1, n_frames - 2);
-        print("CREAMY_FARM_BENCH ", w, "x", h, " frames=", n_frames, " avg_gpu_ms=", avg_ms,
+        print("CREAMY_FARM_BENCH ", w, "x", h, " frames=", n_frames, " saved=", saved, " avg_gpu_ms=", avg_ms,
               " fps_est=", 1000.0 / max(0.1, avg_ms), " craters=", st.craters_made, " mounds=", st.mounds_made);
         return;
     }
 
-    // Interactive Win32 Gelato Barnyard + Live Farmyard Procedural Synth!
-    let win = gfork_win::open("CREAMY FARM // Gelato Barnyard (1-4 Hero | LMB Fire | RMB/E Special | R Reset)", w as! i32, h as! i32);
+    // Interactive Win32 Gelato Barnyard + Live Farmyard Procedural Synth + [F5] .grec Recorder & Replay Player!
+    let win = gfork_win::open("CREAMY FARM // Gelato Barnyard (1-4 Hero | LMB Fire | RMB/E Spec | C LUT9 | F5 Rec)", w as! i32, h as! i32);
     if win == 0 { return; }
     defer gfork_win::close(win);
     let ah = gfork_win::audio_open(gfork_win::AUDIO_SR);
@@ -164,6 +238,8 @@ fn main() {
     var pend_swap: i32 = -1;
     var prev_sfx_seq: i64 = 0;
     var is_captured = false;
+    var rec_on = false;
+    let rec_out = if save_tape.len > 0 { save_tape[..] } else { "creamy_farm_match.grec" };
 
     while gfork_win::poll_input(win, w, h, wi) {
         let was_cap = is_captured;
@@ -171,7 +247,7 @@ fn main() {
         if (wi.nav & gfork_win::NAV_ESC) != 0 {
             if was_cap { gfork_win::set_capture(win, 0); is_captured = false; } else { break; }
         }
-        if (wi.mbtns_edge & gfork_win::MBTN_LEFT) != 0 && !is_captured {
+        if !replay_mode && (wi.mbtns_edge & gfork_win::MBTN_LEFT) != 0 && !is_captured {
             gfork_win::set_capture(win, 1); is_captured = true;
         }
         let now = clock_ns();
@@ -179,41 +255,90 @@ fn main() {
         prev_ns = now;
         smooth_fps = smooth_fps * 0.90 + (1.0 / dt) * 0.10;
 
-        var inp = farm_sim::FarmInput {};
-        let nch = gfork_win::poll_chars(win, ch_buf[..]);
-        for ci in 0..nch {
-            let c = ch_buf[ci];
-            if c == '1' { pend_swap = farm_sim::HERO_GOOSE; }
-            else if c == '2' { pend_swap = farm_sim::HERO_ROOSTER; }
-            else if c == '3' { pend_swap = farm_sim::HERO_PIG; }
-            else if c == '4' { pend_swap = farm_sim::HERO_SHEEP; }
-        }
-        // Edge-triggered Win32 hotkeys (`V`/`R`) & held `E` avoid WM_CHAR key-repeat flicker!
         if (wi.hotkeys & gfork_win::HK_CCTV_CAM) != 0 { st.third_person = !st.third_person; }
-        if (wi.hotkeys & gfork_win::HK_RESET_ARENA) != 0 {
-            farm_sim::sim_init(st, vol[..], 54321);
-            gpu::upload_slice<u32>(ctx, d_vol, vol[..]);
-            prev_sfx_seq = 0; pend_yaw = 0.0; pend_pitch = 0.0; pend_swap = -1;
-        }
-        if (wi.keys & gfork_win::KEY_E) != 0 { inp.special = true; }
-        inp.fwd = (if (wi.keys & gfork_win::KEY_W) != 0 { 1.0 } else { 0.0 }) - (if (wi.keys & gfork_win::KEY_S) != 0 { 1.0 } else { 0.0 });
-        inp.strafe = (if (wi.keys & gfork_win::KEY_D) != 0 { 1.0 } else { 0.0 }) - (if (wi.keys & gfork_win::KEY_A) != 0 { 1.0 } else { 0.0 });
-        inp.jump = (wi.keys & gfork_win::KEY_JUMP) != 0;
-        if is_captured {
-            pend_yaw += wi.mdx * 0.0024;
-            pend_pitch += -wi.mdy * 0.0020;
-            inp.fire = (wi.mbtns & gfork_win::MBTN_LEFT) != 0;
-            if (wi.mbtns & gfork_win::MBTN_RIGHT) != 0 { inp.special = true; }
-        }
-        // Fixed 120 Hz accumulator; latched mouse deltas & `[1-4]` swaps survive sub-DT high-FPS frames!
-        acc_sec = gfork_gfx::f_min(acc_sec + dt, farm_sim::DT * 6.0);
-        var sub: i64 = 0;
-        while acc_sec >= farm_sim::DT && sub < 6 {
-            inp.yaw_d = pend_yaw; inp.pitch_d = pend_pitch; inp.swap_hero = pend_swap;
-            pend_yaw = 0.0; pend_pitch = 0.0; pend_swap = -1;
-            farm_sim::sim_step(st, vol[..], inp);
-            acc_sec -= farm_sim::DT;
-            sub += 1;
+        if (wi.hotkeys & gfork_win::HK_NEXT_AD) != 0 { lut_on = !lut_on; }
+
+        if replay_mode {
+            if (wi.nav & gfork_win::NAV_SPACE) != 0 { rep_paused = !rep_paused; acc_sec = 0.0; }
+            if (wi.nav & gfork_win::NAV_LEFT) != 0 {
+                rep_tick = farm_sim::farm_seek_to(tape, max(0, rep_tick - 120), vol[..], st);
+                prev_sfx_seq = st.sfx_seq; acc_sec = 0.0;
+            }
+            if (wi.nav & gfork_win::NAV_RIGHT) != 0 {
+                rep_tick = farm_sim::farm_seek_to(tape, min(tape.ticks.len, rep_tick + 120), vol[..], st);
+                prev_sfx_seq = st.sfx_seq; acc_sec = 0.0;
+            }
+            if rep_paused {
+                acc_sec = 0.0;
+            } else {
+                acc_sec = gfork_gfx::f_min(acc_sec + dt, farm_sim::DT * 6.0);
+                var sub: i64 = 0;
+                while acc_sec >= farm_sim::DT && sub < 6 {
+                    if rep_tick < tape.ticks.len {
+                        let rinp = farm_sim::farm_unpack_tick(tape.ticks[rep_tick]);
+                        farm_sim::sim_step(st, vol[..], rinp);
+                        rep_tick += 1;
+                    } else {
+                        rep_tick = farm_sim::farm_seek_to(tape, 0, vol[..], st);
+                        prev_sfx_seq = st.sfx_seq;
+                    }
+                    acc_sec -= farm_sim::DT;
+                    sub += 1;
+                }
+            }
+        } else {
+            var inp = farm_sim::FarmInput {};
+            let nch = gfork_win::poll_chars(win, ch_buf[..]);
+            for ci in 0..nch {
+                let c = ch_buf[ci];
+                if c == '1' { pend_swap = farm_sim::HERO_GOOSE; }
+                else if c == '2' { pend_swap = farm_sim::HERO_ROOSTER; }
+                else if c == '3' { pend_swap = farm_sim::HERO_PIG; }
+                else if c == '4' { pend_swap = farm_sim::HERO_SHEEP; }
+            }
+            if (wi.hotkeys & gfork_win::HK_RECORD) != 0 {
+                if !rec_on {
+                    farm_sim::sim_init(st, vol[..], 54321);
+                    gpu::upload_slice<u32>(ctx, d_vol, vol[..]);
+                    farm_sim::farm_tape_begin(tape, 54321, st.actors[0].species);
+                    rec_on = true; prev_sfx_seq = 0; pend_yaw = 0.0; pend_pitch = 0.0; pend_swap = -1;
+                    acc_sec = 0.0; st.vol_dirty_full = false;
+                } else {
+                    rec_on = false;
+                    let _ = gfork_ui::tape_save(rec_out, tape);
+                }
+            }
+            if (wi.hotkeys & gfork_win::HK_RESET_ARENA) != 0 {
+                farm_sim::sim_init(st, vol[..], 54321);
+                gpu::upload_slice<u32>(ctx, d_vol, vol[..]);
+                prev_sfx_seq = 0; pend_yaw = 0.0; pend_pitch = 0.0; pend_swap = -1;
+                acc_sec = 0.0; st.vol_dirty_full = false;
+                if rec_on { farm_sim::farm_tape_begin(tape, 54321, st.actors[0].species); }
+            }
+            if (wi.keys & gfork_win::KEY_E) != 0 { inp.special = true; }
+            inp.fwd = (if (wi.keys & gfork_win::KEY_W) != 0 { 1.0 } else { 0.0 }) - (if (wi.keys & gfork_win::KEY_S) != 0 { 1.0 } else { 0.0 });
+            inp.strafe = (if (wi.keys & gfork_win::KEY_D) != 0 { 1.0 } else { 0.0 }) - (if (wi.keys & gfork_win::KEY_A) != 0 { 1.0 } else { 0.0 });
+            inp.jump = (wi.keys & gfork_win::KEY_JUMP) != 0;
+            if is_captured {
+                pend_yaw += wi.mdx * 0.0024;
+                pend_pitch += -wi.mdy * 0.0020;
+                inp.fire = (wi.mbtns & gfork_win::MBTN_LEFT) != 0;
+                if (wi.mbtns & gfork_win::MBTN_RIGHT) != 0 { inp.special = true; }
+            }
+            acc_sec = gfork_gfx::f_min(acc_sec + dt, farm_sim::DT * 6.0);
+            var sub: i64 = 0;
+            while acc_sec >= farm_sim::DT && sub < 6 {
+                inp.yaw_d = pend_yaw; inp.pitch_d = pend_pitch; inp.swap_hero = pend_swap;
+                pend_yaw = 0.0; pend_pitch = 0.0; pend_swap = -1;
+                let step_inp = if rec_on { farm_sim::farm_record_input(tape, inp) } else { inp };
+                farm_sim::sim_step(st, vol[..], step_inp);
+                acc_sec -= farm_sim::DT;
+                sub += 1;
+            }
+            if rec_on && tape.ticks.len >= gfork_ui::TAPE_MAX_TICKS {
+                rec_on = false;
+                let _ = gfork_ui::tape_save(rec_out, tape);
+            }
         }
 
         if st.sfx_seq != prev_sfx_seq {
@@ -227,7 +352,6 @@ fn main() {
         var cpitch: f32 = p.pitch;
         var hide_p = !st.third_person;
         if st.third_person {
-            // Pull 3rd-person camera boom inward if backing against barn walls or hills; fallback to 1st-person if cornered!
             var boom: f32 = 4.6;
             var cam_ok = false;
             for _ in 0..4 {
@@ -247,11 +371,13 @@ fn main() {
         gpu::upload_slice<f32>(ctx, d_act4, act4[..]);
         gpu::upload_slice<f32>(ctx, d_ent8, ent8[..]);
         let _ = farm_gpu::dispatch_farm_frame(
-            ctx, k_stamp, k_cone, k_ren, k_slug, d_vol, d_sky, d_t0, d_tmask, d_cam, d_act4, d_ent8, d_fb,
+            ctx, k_stamp, k_cone, k_ren, k_neck, k_lut, k_slug,
+            d_vol, d_sky, d_t0, d_tmask, d_cam, d_act4, d_ent8, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb,
             d_sc, sfont.curves.len as! u32, d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
-            d_hp, d_ch, sign_len, vol[..], st, w, h, ne);
+            d_hp, d_ch, sign_len, vol[..], st, w, h, ne, if lut_on { 0.72 } else { 0.0 });
         gpu::readback_u32s(ctx, d_fb, host_fb[..]);
-        draw_farm_hud(host_fb[..], w, h, st, smooth_fps as! i64);
+        draw_farm_hud(host_fb[..], w, h, st, smooth_fps as! i64, lut_on, rec_on, replay_mode, rep_tick, tape.ticks.len, rep_paused);
         let _ = gfork_win::present_bgra(win, host_fb[..], w as! i32, h as! i32);
     }
+    if rec_on && tape.ticks.len > 0 { let _ = gfork_ui::tape_save(rec_out, tape); }
 }

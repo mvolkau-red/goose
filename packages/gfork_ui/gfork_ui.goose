@@ -3,6 +3,6 @@
 // Zero external deps, zero stdlib bloat, 100% pure Goose.
 namespace gfork_ui;
 
-import layout, canvas, slug_font;
+import layout, canvas, slug_font, replay_tape;
 
 const PACKAGE_VERSION: const u8[:] = "0.1.0";

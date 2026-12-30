@@ -128,11 +128,13 @@ struct AdSlotOut {
 }
 
 pure fn decide(s: const AdSlotMachine&, cmd: AdSlotCmd) -> AdSlotOut {
+    let pc = if s.phase_code < 0 || s.phase_code > 4 { 0 } else { s.phase_code };
+    let ba = s.bleed_alarm;
     let op = clamp_milli(s.opacity_milli);
-    let safe_op = if s.phase_code == 0 || s.phase_code == 4 { 0 }
-                  else if s.bleed_alarm && op > 250 { 250 }
+    let safe_op = if pc == 0 || pc == 4 { 0 }
+                  else if ba && op > 250 { 250 }
                   else { op };
-    let cur_v = VerifiedAdSlot { phase_code: s.phase_code, opacity_milli: safe_op, bleed_alarm: s.bleed_alarm };
+    let cur_v = VerifiedAdSlot { phase_code: pc, opacity_milli: safe_op, bleed_alarm: ba };
     let nxt_v = ad_slot_kernel(cur_v, cmd.detected, cmd.high_occ, cmd.bleed_alarm);
     return AdSlotOut {
         next_phase: phase_from_code(nxt_v.phase_code),
