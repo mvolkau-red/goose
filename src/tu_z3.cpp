@@ -50,7 +50,7 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
                       (sp->live && sp->body &&
                        (Ast::IsGpuKernel(sp->sf) ||
                         (sp->sf && sp->sf->checkfree && !sp->sf->requires_.empty()) ||
-                        ContractProver::HasContract(sp->body, cfg.z3bounds, hotset)));
+                        ContractProver::HasContract(ast, sp->body, cfg.z3bounds, hotset)));
     if (!sess && !anycontract && !cfg.verdict) {
         ast.SaveSpecBadges();
         return 0;
@@ -76,6 +76,7 @@ int Z3VerifyContracts(Ast &ast, Z3SessionPtr &sess, Purity &purity, const BceSum
     prover->require_proved = cfg.require_proved;
     prover->want_failures = cfg.verdict && cfg.verdict_format == "json";
     prover->fast_escalated_only = cfg.fast_escalated_only;
+    prover->check_refute_user = cfg.check_refute_user;
     if (cfg.mutate) prover->Mutate();
     prover->Run();
     return prover->FinishAndReport(bce, cfg);

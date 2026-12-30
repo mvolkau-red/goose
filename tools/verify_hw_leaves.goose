@@ -243,6 +243,57 @@ fn leaf_vsimd(acc: u8[>..]&) {
     for i in 0..16 { append_u64_le(acc, mp.v[i] as! u64); }
     let m8 = vsimd::movemask_f32x8(vsimd::cmplt_f32x8(vsimd::splat_f32x8(0.0), a));
     append_u64_le(acc, m8);
+
+    // `53C-VERIF-P999-SOUNDS` (V5): IEEE-754 edge lanes (NaN, +0.0, -0.0, +Inf, -Inf, subnormals)
+    // and deterministic lossy float-to-int `as!` parity across HW AVX2/NEON and SW scalar fallback!
+    let zero_f: f32 = 0.0;
+    let one_f: f32 = 1.0;
+    let qnan_f: f32 = zero_f / zero_f;
+    let pinf_f: f32 = one_f / zero_f;
+    let ninf_f: f32 = -one_f / zero_f;
+    let nzero_f: f32 = -zero_f;
+    let sub_p: f32 = 1.0e-40;
+    let sub_n: f32 = -1.0e-40;
+    let ea = vsimd::f32x8 { v: [qnan_f, zero_f, nzero_f, pinf_f, ninf_f, sub_p, sub_n, 1.0] };
+    let eb = vsimd::f32x8 { v: [1.0,    nzero_f, zero_f, 1.0,    -1.0,   sub_n, sub_p, qnan_f] };
+    let emn = vsimd::min_f32x8(ea, eb);
+    let emx = vsimd::max_f32x8(ea, eb);
+    // Ordered comparisons: NaN is never <, <=, or ==; -0.0 == +0.0 is true!
+    let m_lt = vsimd::movemask_f32x8(vsimd::cmplt_f32x8(ea, eb));
+    let m_le = vsimd::movemask_f32x8(vsimd::cmple_f32x8(ea, eb));
+    let m_eq = vsimd::movemask_f32x8(vsimd::cmpeq_f32x8(ea, eb));
+    assert(m_lt == ((1 << 4) | (1 << 6)));
+    assert(m_le == ((1 << 1) | (1 << 2) | (1 << 4) | (1 << 6)));
+    assert(m_eq == ((1 << 1) | (1 << 2)));
+    // x86 `vminps`/`vmaxps` & SW `(a < b ? a : b)` agree bit-exact on all 8 edge lanes (incl. -0.0/+0.0 sign bits)!
+    assert(emn.v[0] == 1.0 && emx.v[0] == 1.0);
+    assert(emn.v[3] == 1.0 && emx.v[3] == pinf_f && emn.v[4] == ninf_f && emx.v[4] == -1.0);
+    assert(emn.v[5] == sub_n && emx.v[5] == sub_p && emn.v[7] != emn.v[7] && emx.v[7] != emx.v[7]);
+    // Lane 1=(+0.0, -0.0) -> min/max return second operand (-0.0, sign bit 0x80); lane 2=(-0.0, +0.0) -> (+0.0, sign bit 0x00).
+    let emn_b = bytes_of(emn.v[..]);
+    let emx_b = bytes_of(emx.v[..]);
+    assert(emn_b[7] == 0x80 && emx_b[7] == 0x80 && emn_b[11] == 0x00 && emx_b[11] == 0x00);
+    let efma = vsimd::fma_f32x8(ea, eb, vsimd::splat_f32x8(0.5));
+    assert(efma.v[0] != efma.v[0] && efma.v[7] != efma.v[7] && efma.v[1] == 0.5 && efma.v[3] == pinf_f && efma.v[4] == pinf_f);
+    // Append canonicalized non-NaN edge lane bits (`0..6` for min/max, `1..6` for fma) into digest!
+    acc.append(emn_b[0..28]);
+    acc.append(emx_b[0..28]);
+    acc.append(bytes_of(efma.v[..])[4..28]);
+    append_u64_le(acc, m_lt);
+    append_u64_le(acc, m_le);
+    append_u64_le(acc, m_eq);
+    // Deterministic `as!` float-to-int edge wrap (`NaN`/`±Inf` -> 0, finite truncation toward 0)
+    let f2i_nan: i64 = (qnan_f as f64) as! i64;
+    let f2i_pinf: i64 = (pinf_f as f64) as! i64;
+    let f2i_ninf: i64 = (ninf_f as f64) as! i64;
+    let f2i_pos: i64 = 3.75 as! i64;
+    let f2i_neg: i64 = -3.75 as! i64;
+    assert(f2i_nan == 0 && f2i_pinf == 0 && f2i_ninf == 0 && f2i_pos == 3 && f2i_neg == -3);
+    append_u64_le(acc, f2i_nan as! u64);
+    append_u64_le(acc, f2i_pinf as! u64);
+    append_u64_le(acc, f2i_ninf as! u64);
+    append_u64_le(acc, f2i_pos as! u64);
+    append_u64_le(acc, f2i_neg as! u64);
 }
 
 fn leaf_columns(acc: u8[>..]&) {

@@ -28,6 +28,8 @@ inline void AuditCollect(Ast &ast, set<SFunction *> &found, set<FnSpec *> *reach
                 enqueue(c->spec, caller);
                 for (auto &fs : c->fmtspecs) enqueue(fs.second, caller);
                 for (auto d : c->dispatch) enqueue(d, caller);
+                if (c->fvbody) collect_node_calls(c->fvbody, caller);
+                if (c->defaultinit) collect_node_calls(c->defaultinit, caller);
             }
             if (auto ib = Is<InlineBlock>(n)) {
                 enqueue(ib->spec, caller);
@@ -49,6 +51,53 @@ inline void AuditCollect(Ast &ast, set<SFunction *> &found, set<FnSpec *> *reach
     for (size_t qi = 0; qi < q.size(); qi++) {
         auto sp = q[qi];
         if (sp->body) collect_node_calls(sp->body, sp);
+    }
+}
+
+// `53C-VERIF-P999-SOUNDS` (EXP-WD0): Capture pre-opt module-level global initializer callees & direct builtin effects
+// so `--audit-policy` `deny-effect` cannot be bypassed by running side-effectful calls in a global initializer.
+inline void AuditCollectGlobals(Ast &ast, vector<AuditSnapshot::GlobalSnap> &out) {
+    out.clear();
+    for (auto g : ast.globals) {
+        if (!g || g->inits.empty()) continue;
+        int fidx = g->line.fileidx;
+        if (fidx < 0 || fidx >= (int)ast.sources.size()) continue;
+        AuditSnapshot::GlobalSnap gs;
+        gs.fileidx = fidx;
+        gs.line = g->line.line;
+        gs.col = g->line.col;
+        gs.name = (!g->defs.empty() && g->defs[0]) ? string(g->defs[0]->name) : string("<global>");
+        function<void(Node *)> walk = [&](Node *n) {
+            if (!n) return;
+            if (auto c = Is<Call>(n)) {
+                if (c->spec) gs.callees.insert(c->spec);
+                for (auto &fs : c->fmtspecs) if (fs.second) gs.callees.insert(fs.second);
+                for (auto d : c->dispatch) if (d) gs.callees.insert(d);
+                if (c->builtin >= 0) {
+                    if (Purity::BuiltinAllocates(c->builtin)) gs.direct_mask |= EF_ALLOC;
+                    if (Purity::BuiltinBlocking(c->builtin)) gs.direct_mask |= EF_BLOCKING;
+                    if (Purity::BuiltinThread(c->builtin)) gs.direct_mask |= EF_THREAD;
+                    if (c->builtin == B_RESUME) gs.direct_mask |= EF_SUSPEND;
+                    if (c->builtin == B_ABORT || c->builtin == B_EXIT || (c->builtin == B_ASSERT && !c->nobc))
+                        gs.direct_mask |= EF_ABORT;
+                    if (!Purity::BuiltinOk(c->builtin) && !Purity::BuiltinAllocates(c->builtin))
+                        gs.direct_mask |= EF_IMPURE;
+                }
+                if (c->fvbody) walk(c->fvbody);
+                if (c->defaultinit) walk(c->defaultinit);
+            } else if (auto ac = Is<AsCast>(n); ac && ac->unchecked && !ac->implicit) {
+                gs.direct_mask |= EF_AS_NARROW;
+            } else if (Is<Yield>(n)) {
+                gs.direct_mask |= EF_SUSPEND;
+            } else if (auto ib = Is<InlineBlock>(n)) {
+                if (ib->spec) gs.callees.insert(ib->spec);
+                if (ib->body) walk(ib->body);
+                return;
+            }
+            RunChildren(n, walk);
+        };
+        for (auto in : g->inits) walk(in);
+        if (!gs.callees.empty() || gs.direct_mask != 0) out.push_back(std::move(gs));
     }
 }
 
@@ -433,6 +482,20 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
         vector<uint32_t> bits;
         for (auto &er : eff_rules)
             if (find(bits.begin(), bits.end(), er.bit) == bits.end()) bits.push_back(er.bit);
+        auto check_eff_allowed = [&](int fidx, const string &norm, uint32_t bit, string &ename_out) -> bool {
+            bool has_allow = false, matched_allow = false, matched_deny = false;
+            ename_out.clear();
+            for (auto &er : eff_rules) {
+                if (er.bit != bit) continue;
+                if (ename_out.empty()) ename_out = er.eff_name;
+                if (er.is_allow) has_allow = true;
+                if (match_pat(fidx, norm, er.pat)) {
+                    if (er.is_allow) matched_allow = true;
+                    else matched_deny = true;
+                }
+            }
+            return !matched_deny && (!has_allow || matched_allow);
+        };
         set<pair<SFunction *, uint32_t>> reported;
         for (auto sp : reached_specs) {
             if (!sp || sp->isfunval || !sp->sf) continue;
@@ -445,19 +508,8 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
             for (auto &c : norm) if (c == '\\') c = '/';
             for (uint32_t bit : bits) {
                 if ((mask & bit) == 0) continue;
-                bool has_allow = false, matched_allow = false, matched_deny = false;
                 string ename;
-                for (auto &er : eff_rules) {
-                    if (er.bit != bit) continue;
-                    if (ename.empty()) ename = er.eff_name;
-                    if (er.is_allow) has_allow = true;
-                    if (match_pat(fidx, norm, er.pat)) {
-                        if (er.is_allow) matched_allow = true;
-                        else matched_deny = true;
-                    }
-                }
-                bool ok = !matched_deny && (!has_allow || matched_allow);
-                if (!ok && reported.insert({ sf, bit }).second) {
+                if (!check_eff_allowed(fidx, norm, bit, ename) && reported.insert({ sf, bit }).second) {
                     Diagnostic d;
                     d.where = { fidx, sf->line.line, sf->line.col, sf->line.line, sf->line.col };
                     auto blame = purity->DescribeEffect(sp, bit);
@@ -466,6 +518,40 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
                                     blame.empty() ? "" : cat(" (", blame, ")"),
                                     AuditFormatCallChain(call_parent, sp));
                     d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
+                    ast.Report(d);
+                }
+            }
+        }
+        // `53C-VERIF-P999-SOUNDS` (EXP-WD0): Enforce `eff_rules` on module-level global initializers
+        // attributed to the global's declaring file (closing the global-init `deny-effect` bypass).
+        vector<AuditSnapshot::GlobalSnap> local_gs;
+        const auto &gsnaps = snap ? snap->global_snaps : (AuditCollectGlobals(ast, local_gs), local_gs);
+        for (auto &gs : gsnaps) {
+            if (gs.fileidx < 0 || gs.fileidx >= (int)ast.sources.size()) continue;
+            uint32_t gmask = gs.direct_mask;
+            for (auto cal : gs.callees) if (cal) gmask |= purity->EffectsOf(cal);
+            if (!gmask) continue;
+            const auto &file = ast.sources[gs.fileidx].first;
+            auto norm = file;
+            for (auto &c : norm) if (c == '\\') c = '/';
+            for (uint32_t bit : bits) {
+                if ((gmask & bit) == 0) continue;
+                string ename;
+                if (!check_eff_allowed(gs.fileidx, norm, bit, ename)) {
+                    string blame;
+                    for (auto cal : gs.callees) {
+                        if (cal && (purity->EffectsOf(cal) & bit)) {
+                            blame = purity->DescribeEffect(cal, bit);
+                            if (blame.empty() && cal->sf) blame = string(cal->sf->qname);
+                            break;
+                        }
+                    }
+                    Diagnostic d;
+                    d.where = { gs.fileidx, gs.line, gs.col, gs.line, gs.col };
+                    d.message = cat("--audit-policy: global ", gs.name, " in ", file,
+                                    " has disallowed transitive effect ", ename,
+                                    blame.empty() ? "" : cat(" (", blame, ")"));
+                    d.text = RenderDiagnostic(d, file, *ast.sources[gs.fileidx].second);
                     ast.Report(d);
                 }
             }

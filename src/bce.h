@@ -6760,11 +6760,13 @@ struct BCE {
             if (!sp->live && !unoptimized) continue;
             auto &e = effects[sp];
             if (sp->body || sp->sf->ispure) continue;
-            for (size_t j = 0; j < sp->argtypes.size(); j++)
-                if (sp->argtypes[j]->kind == TY_REF) {
+            for (size_t j = 0; j < sp->argtypes.size(); j++) {
+                auto at = sp->argtypes[j];
+                if (at->kind == TY_REF && !at->cq && !(at->ref && at->ref->sub && at->ref->sub->cq)) {
                     e.params.insert((int)j);
                     e.intparams.insert((int)j);
                 }
+            }
         }
         // The walk that last took each summary, and the one that last changed it.
         map<FnSpec *, int> taken, grew;

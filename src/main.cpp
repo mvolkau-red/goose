@@ -2960,7 +2960,8 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     struct GateTarget {
         string qname, leaf, mangled, src_base;
         int start_line = 0, end_line = 0;
-        bool is_checkfree = false, is_ct = false, is_secret = false, is_vec = false, is_gpu = false;
+        bool is_checkfree = false, is_ct = false, is_ct_strict = false, is_secret = false, is_vec = false, is_gpu = false;
+        bool is_stdlib = false, has_secure_zero = false;
     };
     vector<GateTarget> gate_targets;
     if (verify_gates) {
@@ -3017,20 +3018,43 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 }
             }
             for (auto sf : gast.functions) {
-                if (!sf || sf->isextern || sf->isnested || gast.StdlibFile(sf->line.fileidx)) continue;
-                bool is_cf = sf->checkfree;
-                bool is_ct = false, is_sec = false, is_hot = false, allow_vm = false;
-                bool is_gpu = Ast::IsGpuKernel(sf);
+                if (!sf || sf->isextern || sf->isnested) continue;
+                bool is_std = gast.StdlibFile(sf->line.fileidx);
+                bool is_cf = !is_std && sf->checkfree;
+                bool is_ct = false, is_ct_strict = false, is_sec = false, is_hot = false, allow_vm = false;
+                bool is_gpu = !is_std && Ast::IsGpuKernel(sf);
                 for (auto &nt : sf->notes) {
-                    if (nt.name == "constant_time") is_ct = true;
-                    if (nt.name == "secret") is_sec = true;
-                    if (nt.name == "hot") is_hot = true;
-                    if (nt.name == "allow_vec_missed") allow_vm = true;
+                    if (nt.name == "constant_time") {
+                        is_ct = true;
+                        if (nt.args.find("strict") != string::npos) is_ct_strict = true;
+                    }
+                    if (!is_std && nt.name == "secret") is_sec = true;
+                    if (!is_std && nt.name == "hot") is_hot = true;
+                    if (!is_std && nt.name == "allow_vec_missed") allow_vm = true;
                 }
-                for (auto &pm : sf->params) if (type_has_secret(pm.type)) is_sec = true;
-                for (auto rt : sf->rets) if (type_has_secret(rt)) is_sec = true;
-                bool is_vec = fail_on_vec_missed && (sf->issimd || is_hot) && !allow_vm;
-                if (!is_cf && !is_ct && !is_sec && !is_vec && !is_gpu) continue;
+                if (is_std && !is_ct) continue;
+                if (!is_std) {
+                    for (auto &pm : sf->params) if (type_has_secret(pm.type)) is_sec = true;
+                    for (auto rt : sf->rets) if (type_has_secret(rt)) is_sec = true;
+                }
+                bool is_vec = !is_std && fail_on_vec_missed && (sf->issimd || is_hot) && !allow_vm;
+                bool has_sz = false;
+                int max_ln = sf->line.line;
+                if (sf->body) {
+                    function<void(Node *)> scan_ln = [&](Node *nd) {
+                        if (!nd) return;
+                        if (nd->line.fileidx == sf->line.fileidx && nd->line.line > max_ln) max_ln = nd->line.line;
+                        if (!is_std) {
+                            if (auto cl = Is<Call>(nd)) {
+                                if (auto id = Is<Ident>(cl->callee); id && id->name == "secure_zero") has_sz = true;
+                                else if (auto dt = Is<Dot>(cl->callee); dt && dt->name == "secure_zero") has_sz = true;
+                            }
+                        }
+                        RunChildren(nd, scan_ln);
+                    };
+                    scan_ln(sf->body);
+                }
+                if (!is_cf && !is_ct && !is_sec && !is_vec && !is_gpu && !has_sz) continue;
                 if (!fn_filter.empty() && sf->name != fn_filter && sf->qname != fn_filter) continue;
                 string mg;
                 for (size_t k = 0; k < sf->qname.size(); k++) {
@@ -3043,17 +3067,8 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                     auto sl = sp.find_last_of("/\\");
                     sbase = sl == string::npos ? sp : sp.substr(sl + 1);
                 }
-                int max_ln = sf->line.line;
-                if (sf->body) {
-                    function<void(Node *)> scan_ln = [&](Node *nd) {
-                        if (!nd) return;
-                        if (nd->line.fileidx == sf->line.fileidx && nd->line.line > max_ln) max_ln = nd->line.line;
-                        RunChildren(nd, scan_ln);
-                    };
-                    scan_ln(sf->body);
-                }
                 gate_targets.push_back({ string(sf->qname), string(sf->name), mg, sbase, sf->line.line, max_ln,
-                                         is_cf, is_ct, is_sec, is_vec, is_gpu });
+                                         is_cf, is_ct, is_ct_strict, is_sec, is_vec, is_gpu, is_std, has_sz });
             }
         } catch (CompileError &e) {
             fprintf(stderr, "error: goose asm --verify-gates: parse failed: %s\n", e.msg.c_str());
@@ -3650,19 +3665,222 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 if (it == ptx_local_spills.end() || spills > it->second) ptx_local_spills[kname] = spills;
             }
         }
+        // `53C-VERIF-P999-SOUNDS` (V4): Build & disassemble the REAL `--release` binary (without
+        // `-DGS_KEEP_VERIFIED_SYMS=1`) to catch any release-only optimizer/inlining regressions!
+        unordered_map<string, SymBlock> all_syms_rel;
+        {
+            #ifdef _WIN32
+                auto bin_rel = cat(work, "/", PathStem(file), "_rel.exe");
+            #else
+                auto bin_rel = cat(work, "/", PathStem(file), "_rel");
+            #endif
+            vector<string> bcmd_rel;
+            bcmd_rel.reserve(bcmd.size());
+            for (size_t bi = 0; bi < bcmd.size(); bi++) {
+                if (bcmd[bi] == "-o" && bi + 1 < bcmd.size()) {
+                    bcmd_rel.push_back("-o"); bcmd_rel.push_back(bin_rel); bi++; continue;
+                }
+                if (bcmd[bi] == "-D" && bi + 1 < bcmd.size() && bcmd[bi + 1] == "GS_KEEP_VERIFIED_SYMS=1") {
+                    bi++; continue;
+                }
+                bcmd_rel.push_back(bcmd[bi]);
+            }
+            auto bres_rel = RunProcess(bcmd_rel, "", false);
+            if (!bres_rel.started || bres_rel.code != 0) {
+                fprintf(stderr, "error: goose asm --verify-gates: real --release audit build failed (exit %d)\n%s\n",
+                        bres_rel.code ? bres_rel.code : 1, bres_rel.output.c_str());
+                return bres_rel.code ? bres_rel.code : 1;
+            }
+            vector<string> dcmd_rel = { disasm, "-d", "--no-show-raw-insn" };
+            if (is_x86) { dcmd_rel.push_back("-M"); dcmd_rel.push_back("intel"); }
+            dcmd_rel.push_back(bin_rel);
+            auto dres_rel = RunProcess(dcmd_rel);
+            if (!dres_rel.started || dres_rel.code != 0) {
+                fprintf(stderr, "error: goose asm --verify-gates: real --release disassembly failed (exit %d)\n%s\n",
+                        dres_rel.code ? dres_rel.code : 1, dres_rel.output.c_str());
+                return dres_rel.code ? dres_rel.code : 1;
+            }
+            {
+                SymBlock rcur;
+                bool rin = false;
+                for (size_t pos = 0; pos < dres_rel.output.size(); ) {
+                    auto nl = dres_rel.output.find('\n', pos);
+                    if (nl == string::npos) nl = dres_rel.output.size();
+                    string line = dres_rel.output.substr(pos, nl - pos);
+                    pos = nl + 1;
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    auto lt = line.find('<');
+                    auto gt = lt == string::npos ? string::npos : line.find(">:", lt + 1);
+                    if (lt != string::npos && gt != string::npos && gt + 2 == line.size()) {
+                        if (rin) { all_syms_rel[rcur.sym] = std::move(rcur); rcur = {}; rin = false; }
+                        rcur.sym = line.substr(lt + 1, gt - lt - 1);
+                        rin = true;
+                        continue;
+                    }
+                    if (rin) {
+                        if (line.empty()) { all_syms_rel[rcur.sym] = std::move(rcur); rcur = {}; rin = false; continue; }
+                        rcur.lines.push_back(std::move(line));
+                    }
+                }
+                if (rin) all_syms_rel[rcur.sym] = std::move(rcur);
+            }
+        }
+        auto check_secure_zero_survived = [&](const vector<string> &roots) -> bool {
+            auto trim_sv = [](string_view s) -> string_view {
+                while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+                while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
+                return s;
+            };
+            auto reg_family = [](string_view r) -> string {
+                if (r == "al" || r == "ah" || r == "ax" || r == "eax" || r == "rax") return "ax";
+                if (r == "bl" || r == "bh" || r == "bx" || r == "ebx" || r == "rbx") return "bx";
+                if (r == "cl" || r == "ch" || r == "cx" || r == "ecx" || r == "rcx") return "cx";
+                if (r == "dl" || r == "dh" || r == "dx" || r == "edx" || r == "rdx") return "dx";
+                if (r == "sil" || r == "si" || r == "esi" || r == "rsi") return "si";
+                if (r == "dil" || r == "di" || r == "edi" || r == "rdi") return "di";
+                if (r == "bpl" || r == "bp" || r == "ebp" || r == "rbp") return "bp";
+                if (r == "spl" || r == "sp" || r == "esp" || r == "rsp") return "sp";
+                if (r.size() >= 2 && r[0] == 'r' && isdigit((unsigned char)r[1])) {
+                    size_t j = 1;
+                    while (j < r.size() && isdigit((unsigned char)r[j])) j++;
+                    return string(r.substr(0, j));
+                }
+                if (r.size() >= 4 && (r.rfind("xmm", 0) == 0 || r.rfind("ymm", 0) == 0 || r.rfind("zmm", 0) == 0))
+                    return cat("v", r.substr(3));
+                return string(r);
+            };
+            vector<string> q;
+            unordered_set<string> vis;
+            for (auto &rs : roots) if (vis.insert(rs).second) q.push_back(rs);
+            for (size_t qi = 0; qi < q.size(); qi++) {
+                auto it = all_syms.find(q[qi]);
+                if (it == all_syms.end()) continue;
+                unordered_set<string> zero_regs;
+                for (auto &ln : it->second.lines) {
+                    string low = ln;
+                    for (char &ch : low) ch = (char)tolower((unsigned char)ch);
+                    // Explicit wipe call targets or string-fill ops (`stos*`, `memset`).
+                    if (low.find("gs_secure_zero") != string::npos ||
+                        low.find("gs_volatile_zero") != string::npos ||
+                        low.find("gs_zero_nt_bytes") != string::npos ||
+                        low.find("memset_s") != string::npos ||
+                        low.find("explicit_bzero") != string::npos ||
+                        low.find("rtlsecurezeromemory") != string::npos ||
+                        low.find("<memset") != string::npos ||
+                        low.find("stosb") != string::npos || low.find("stosw") != string::npos ||
+                        low.find("stosd") != string::npos || low.find("stosq") != string::npos)
+                        return true;
+                    // Parse `addr: [prefix...] mn ops` (stripping trailing `#`/`;` comments).
+                    auto colon = low.find(':');
+                    if (colon == string::npos) continue;
+                    string_view rest = trim_sv(string_view(low).substr(colon + 1));
+                    if (auto cm = rest.find('#'); cm != string_view::npos) rest = trim_sv(rest.substr(0, cm));
+                    if (auto sm = rest.find(';'); sm != string_view::npos) rest = trim_sv(rest.substr(0, sm));
+                    if (rest.empty()) continue;
+                    string_view mn;
+                    for (;;) {
+                        auto sp = rest.find_first_of(" \t");
+                        auto tok = sp == string_view::npos ? rest : rest.substr(0, sp);
+                        if (tok == "rep" || tok == "repz" || tok == "repne" || tok == "bnd" ||
+                            tok == "notrack" || tok == "lock" || tok == "data16") {
+                            if (sp == string_view::npos) { rest = {}; break; }
+                            rest = trim_sv(rest.substr(sp));
+                            continue;
+                        }
+                        mn = tok;
+                        rest = sp == string_view::npos ? string_view() : trim_sv(rest.substr(sp));
+                        break;
+                    }
+                    if (mn.empty()) continue;
+                    // Follow direct local calls / tail jumps
+                    if ((mn == "call" || mn == "callq" || mn == "jmp" || mn == "jmpq" ||
+                         (!is_x86 && (mn == "bl" || mn == "b"))) && !rest.empty()) {
+                        auto lt = ln.find('<');
+                        auto gtp = lt == string::npos ? string::npos : ln.find('>', lt + 1);
+                        if (lt != string::npos && gtp != string::npos) {
+                            string ts = ln.substr(lt + 1, gtp - lt - 1);
+                            if (auto pl = ts.find('+'); pl != string::npos) ts.resize(pl);
+                            if (auto at = ts.find('@'); at != string::npos) ts.resize(at);
+                            if (all_syms.count(ts) && vis.insert(ts).second) q.push_back(ts);
+                        }
+                        zero_regs.clear(); // calls clobber caller-saved regs
+                        continue;
+                    }
+                    if (!is_x86) {
+                        if ((mn == "str" || mn == "strb" || mn == "strh" || mn == "stp") && !rest.empty()) {
+                            auto comma = rest.find(',');
+                            auto src = comma == string_view::npos ? rest : trim_sv(rest.substr(0, comma));
+                            if (src == "xzr" || src == "wzr") return true;
+                            if (mn == "stp" && comma != string_view::npos) {
+                                auto r2 = trim_sv(rest.substr(comma + 1));
+                                auto c2 = r2.find(',');
+                                auto src2 = c2 == string_view::npos ? r2 : trim_sv(r2.substr(0, c2));
+                                if (src2 == "xzr" || src2 == "wzr") return true;
+                            }
+                        }
+                        continue;
+                    }
+                    // x86: split operands cleanly (`dst, src1[, src2]`)
+                    auto c1 = rest.find(',');
+                    string_view dst = c1 == string_view::npos ? rest : trim_sv(rest.substr(0, c1));
+                    string_view rhs = c1 == string_view::npos ? string_view() : trim_sv(rest.substr(c1 + 1));
+                    // Detect memory store of exact zero (`0`/`0x0`) or tracked zero register:
+                    // MUST have `[` in `dst` (before `,`) so memory loads (`mov rax, [rsp+8]`) NEVER match!
+                    if (mn.rfind("mov", 0) == 0 || mn.rfind("vmov", 0) == 0) {
+                        if (dst.find('[') != string_view::npos && !rhs.empty()) {
+                            if (rhs == "0" || rhs == "0x0" || zero_regs.count(reg_family(rhs)))
+                                return true;
+                        } else if (!dst.empty() && dst.find('[') == string_view::npos) {
+                            auto fam = reg_family(dst);
+                            if (rhs == "0" || rhs == "0x0" || zero_regs.count(reg_family(rhs)))
+                                zero_regs.insert(fam);
+                            else
+                                zero_regs.erase(fam);
+                        }
+                        continue;
+                    }
+                    // Self-xor zeroing idiom (`xor eax, eax`, `xorps xmm0, xmm0`, `vxorps xmm0, xmm0, xmm0`, `vpxor ymm0, ymm0, ymm0`)
+                    if (mn == "xor" || mn == "pxor" || mn == "xorps" || mn == "xorpd" ||
+                        mn == "vxorps" || mn == "vxorpd" || mn == "vpxor" || mn == "vpxord") {
+                        auto c2 = rhs.find(',');
+                        if (c2 == string_view::npos) {
+                            if (!dst.empty() && dst == rhs && dst.find('[') == string_view::npos)
+                                zero_regs.insert(reg_family(dst));
+                            else if (!dst.empty() && dst.find('[') == string_view::npos)
+                                zero_regs.erase(reg_family(dst));
+                        } else {
+                            auto s1 = trim_sv(rhs.substr(0, c2));
+                            auto s2 = trim_sv(rhs.substr(c2 + 1));
+                            if (!dst.empty() && dst.find('[') == string_view::npos) {
+                                if (!s1.empty() && s1 == s2) zero_regs.insert(reg_family(dst));
+                                else zero_regs.erase(reg_family(dst));
+                            }
+                        }
+                        continue;
+                    }
+                    // Any other instruction writing a register invalidates its zero tracking.
+                    if (!dst.empty() && dst.find('[') == string_view::npos &&
+                        mn != "cmp" && mn != "test" && mn != "push" && mn != "nop") {
+                        zero_regs.erase(reg_family(dst));
+                    }
+                }
+            }
+            return false;
+        };
         struct GateRes {
             string qname, status, detail;
-            bool is_cf = false, is_ct = false, is_sec = false, is_vec = false, is_gpu = false;
+            bool is_cf = false, is_ct = false, is_sec = false, is_vec = false, is_gpu = false, has_sz = false;
             size_t syms = 0, insns = 0, traps = 0, ct_viols = 0, vec_misses = 0, ptx_spills = 0;
+            bool sz_missing = false;
         };
         vector<GateRes> gres;
-        size_t n_checked = 0, n_passed = 0, n_failed = 0;
-        string eff_ct = ct_mode.empty() ? "strict" : ct_mode;
+        size_t n_checked = 0, n_passed = 0, n_failed = 0, release_syms_audited = 0;
         for (auto &gt : gate_targets) {
+            string eff_ct = !ct_mode.empty() ? ct_mode : ((gt.is_stdlib && !gt.is_ct_strict) ? "loop" : "strict");
             GateRes gr;
             gr.qname = gt.qname;
             gr.is_cf = gt.is_checkfree; gr.is_ct = gt.is_ct; gr.is_sec = gt.is_secret;
-            gr.is_vec = gt.is_vec; gr.is_gpu = gt.is_gpu;
+            gr.is_vec = gt.is_vec; gr.is_gpu = gt.is_gpu; gr.has_sz = gt.has_secure_zero;
             vector<string> syms;
             for (auto &[sname, sb] : all_syms) {
                 if (is_goose_exact(sname, gt.qname) || is_goose_exact(sname, gt.mangled))
@@ -3670,7 +3888,9 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             }
             std::sort(syms.begin(), syms.end());
             gr.syms = syms.size();
-            bool need_cpu_sym = gt.is_checkfree || gt.is_ct || gt.is_secret;
+            bool need_cpu_sym = gt.is_checkfree || gt.is_ct || gt.is_secret || gt.has_secure_zero;
+            // Uncalled stdlib `@constant_time` helpers are dead-stripped from the binary — skip silently!
+            if (gt.is_stdlib && syms.empty()) continue;
             if (need_cpu_sym && syms.empty()) {
                 n_checked++;
                 gr.status = "FAIL";
@@ -3681,13 +3901,62 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             }
             n_checked++;
             if (need_cpu_sym) {
-                gr.traps = count_sym_traps_transitive(syms, gr.insns);
+                if (gt.is_checkfree || gt.is_ct || gt.is_secret)
+                    gr.traps = count_sym_traps_transitive(syms, gr.insns);
                 if (gt.is_ct || gt.is_secret) {
                     size_t ct_insns = 0, ct_callees = 0;
                     vector<string> ct_viols;
                     run_ct_check(syms, eff_ct, ct_insns, ct_callees, ct_viols);
                     gr.ct_viols = ct_viols.size();
                     if (!ct_viols.empty() && gr.detail.empty()) gr.detail = ct_viols[0];
+                }
+                if (gt.has_secure_zero && !check_secure_zero_survived(syms)) {
+                    gr.sz_missing = true;
+                    if (gr.detail.empty()) gr.detail = "secure_zero wipe eliminated by optimizer";
+                }
+                // Audit matching symbols in the real `--release` binary (without `GS_KEEP_VERIFIED_SYMS`)!
+                if (!all_syms_rel.empty()) {
+                    vector<string> rel_syms;
+                    for (auto &[sname, sb] : all_syms_rel) {
+                        if (is_goose_exact(sname, gt.qname) || is_goose_exact(sname, gt.mangled))
+                            rel_syms.push_back(sname);
+                    }
+                    if (!rel_syms.empty()) {
+                        std::sort(rel_syms.begin(), rel_syms.end());
+                        release_syms_audited += rel_syms.size();
+                        all_syms.swap(all_syms_rel);
+                        size_t r_insns = 0;
+                        if (gt.is_checkfree || gt.is_ct || gt.is_secret)
+                            gr.traps += count_sym_traps_transitive(rel_syms, r_insns);
+                        if (gt.is_ct || gt.is_secret) {
+                            size_t ct_insns = 0, ct_callees = 0;
+                            vector<string> ct_viols;
+                            run_ct_check(rel_syms, eff_ct, ct_insns, ct_callees, ct_viols);
+                            gr.ct_viols += ct_viols.size();
+                            if (!ct_viols.empty() && gr.detail.empty()) gr.detail = cat("[release] ", ct_viols[0]);
+                        }
+                        if (gt.has_secure_zero && !check_secure_zero_survived(rel_syms)) {
+                            gr.sz_missing = true;
+                            if (gr.detail.empty()) gr.detail = "[release] secure_zero wipe eliminated by optimizer";
+                        }
+                        all_syms.swap(all_syms_rel);
+                    } else if (gt.has_secure_zero) {
+                        // Inlined into caller/main in real `--release`: verify wipe still survives in `main`!
+                        vector<string> main_syms;
+                        for (auto &[sname, sb] : all_syms_rel) {
+                            if (is_goose_exact(sname, "main") || sname == "main" || sname == "goose_main")
+                                main_syms.push_back(sname);
+                        }
+                        if (!main_syms.empty()) {
+                            release_syms_audited += main_syms.size();
+                            all_syms.swap(all_syms_rel);
+                            if (!check_secure_zero_survived(main_syms)) {
+                                gr.sz_missing = true;
+                                if (gr.detail.empty()) gr.detail = "[release] inlined secure_zero wipe eliminated by optimizer";
+                            }
+                            all_syms.swap(all_syms_rel);
+                        }
+                    }
                 }
             }
             if (gt.is_vec) {
@@ -3715,7 +3984,8 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 if (gr.ptx_spills > 0 && gr.detail.empty())
                     gr.detail = cat("PTX kernel emitted ", gr.ptx_spills, " .local spill op(s) (0 B gate violated)");
             }
-            bool ok = (gr.traps == 0) && (gr.ct_viols == 0) && (gr.vec_misses == 0) && (gr.ptx_spills == 0);
+            bool ok = (gr.traps == 0) && (gr.ct_viols == 0) && (gr.vec_misses == 0) &&
+                      (gr.ptx_spills == 0) && !gr.sz_missing;
             if (ok) {
                 gr.status = "PASS";
                 n_passed++;
@@ -3729,24 +3999,24 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         bool overall = (n_failed == 0);
         if (fmt == "json") {
             printf("{\"schema\":\"gfork.asm_gates.v1\",\"file\":%s,\"verdict\":\"%s\","
-                   "\"checked\":%zu,\"passed\":%zu,\"failed\":%zu,\"gates\":[",
-                   JsonQ(file).c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed);
+                   "\"checked\":%zu,\"passed\":%zu,\"failed\":%zu,\"release_syms_audited\":%zu,\"gates\":[",
+                   JsonQ(file).c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed, release_syms_audited);
             for (size_t gi = 0; gi < gres.size(); gi++) {
                 auto &g = gres[gi];
                 printf("%s{\"fn\":%s,\"checkfree\":%s,\"constant_time\":%s,\"secret\":%s,"
-                       "\"vec_target\":%s,\"gpu_kernel\":%s,"
+                       "\"secure_zero\":%s,\"vec_target\":%s,\"gpu_kernel\":%s,"
                        "\"status\":%s,\"syms\":%zu,\"insns\":%zu,\"traps\":%zu,\"ct_violations\":%zu,"
                        "\"vec_missed\":%zu,\"ptx_local_spills\":%zu,\"detail\":%s}",
                        gi ? "," : "", JsonQ(g.qname).c_str(),
                        g.is_cf ? "true" : "false", g.is_ct ? "true" : "false", g.is_sec ? "true" : "false",
-                       g.is_vec ? "true" : "false", g.is_gpu ? "true" : "false",
+                       g.has_sz ? "true" : "false", g.is_vec ? "true" : "false", g.is_gpu ? "true" : "false",
                        JsonQ(g.status).c_str(), g.syms, g.insns, g.traps, g.ct_viols,
                        g.vec_misses, g.ptx_spills, JsonQ(g.detail).c_str());
             }
             printf("]}\n");
         } else {
-            printf("; [goose asm --verify-gates] %s: %s (checked=%zu passed=%zu failed=%zu)\n",
-                   file.c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed);
+            printf("; [goose asm --verify-gates] %s: %s (checked=%zu passed=%zu failed=%zu release_syms_audited=%zu)\n",
+                   file.c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed, release_syms_audited);
             for (auto &g : gres) {
                 printf("  [%s] %s (insns=%zu traps=%zu ct_viols=%zu vec_missed=%zu ptx_spills=%zu%s%s)\n",
                        g.status.c_str(), g.qname.c_str(), g.insns, g.traps, g.ct_viols,
@@ -6563,12 +6833,20 @@ int Main(int argc, char **argv) {
         }
         bool has_user_checkfree = false, has_user_checkfree_req = false;
         bool has_user_abortfree = false, has_user_promise = false, has_user_clause = false;
+        bool has_user_z3_contracts = false, has_user_sealed_inv = false;
         bool has_live_gpu = !ast.gpu_reqs.empty();
         bool has_user_alg_notes = false;
         bool has_user_secret_contract = purity && !purity->secret_trap_specs.empty();
         bool has_deferred_effects = false;
         for (auto &da : ast.deferred_effect_asserts)
             if (da.ca && da.has_abort) { has_deferred_effects = true; break; }
+        for (auto si : ast.structinsts) {
+            if (si && si->st && !si->invariants.empty() &&
+                (si->st->line.fileidx == 0 || !ast.StdlibFile(si->st->line.fileidx))) {
+                has_user_sealed_inv = true;
+                break;
+            }
+        }
         for (auto sp : ast.fnspecs) {
             if (!sp || !sp->body || !sp->sf) continue;
             int sfi = sp->sf->line.fileidx;
@@ -6581,23 +6859,30 @@ int Main(int argc, char **argv) {
             if (is_user_fn && sp->sf->abortfree) has_user_abortfree = true;
             if (is_user_fn && sp->sf->promise) has_user_promise = true;
             if (is_user_fn && sp->sf->clause) has_user_clause = true;
+            if (is_user_fn && (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty()))
+                has_user_z3_contracts = true;
             if (is_user_fn && (HasNote(sp->sf->notes, "associative") ||
                                HasNote(sp->sf->notes, "commutative") ||
                                HasNote(sp->sf->notes, "monoid")))
                 has_user_alg_notes = true;
         }
         auto reports = claims || !claimssince.empty();
+        bool was_fast_check = fast_check_mode;
         if (fast_check_mode && (has_user_abortfree || has_user_promise || has_user_clause)) {
             fast_check_mode = false;
             optlevel = debuginfo ? 0 : DEFAULTOPTLEVEL;
             nobce = false;
         }
-        if (fast_check_mode || fast_build_skip_z3 || fast_build_skip_bce) {
+        if (was_fast_check || fast_build_skip_z3 || fast_build_skip_bce) {
             if (has_user_checkfree || has_user_abortfree || has_user_promise || has_user_clause ||
+                has_user_z3_contracts || has_user_sealed_inv ||
                 has_live_gpu || has_deferred_effects || has_user_secret_contract)
                 nobce = false;
-            if ((fast_check_mode || fast_build_skip_z3) &&
-                (has_user_alg_notes || has_live_gpu || has_user_checkfree_req || has_deferred_effects || has_user_secret_contract))
+            if ((was_fast_check || fast_build_skip_z3) &&
+                (has_user_alg_notes || has_live_gpu || has_user_checkfree_req ||
+                 has_deferred_effects || has_user_secret_contract ||
+                 has_user_z3_contracts || has_user_sealed_inv || has_user_abortfree ||
+                 has_user_promise || has_user_clause))
                 noz3 = false;
         }
         // Upstream BCE::RefuteAll ahead of Optimizer so verdicts on promises/always-failing checks
@@ -6688,13 +6973,24 @@ int Main(int argc, char **argv) {
                     }
                 }
                 for (auto sf : ast.functions) {
-                    if (!sf || sf->isextern || sf->isnested || ast.StdlibFile(sf->line.fileidx)) continue;
-                    bool pin = sf->checkfree;
-                    for (auto &nt : sf->notes)
-                        if (nt.name == "constant_time" || nt.name == "secret") pin = true;
-                    if (!pin) {
+                    if (!sf || sf->isextern || sf->isnested) continue;
+                    bool is_std = ast.StdlibFile(sf->line.fileidx);
+                    bool pin = !is_std && sf->checkfree;
+                    for (auto &nt : sf->notes) {
+                        if (nt.name == "constant_time" && (!is_std || !sf->specs.empty())) pin = true;
+                        if (!is_std && nt.name == "secret") pin = true;
+                    }
+                    if (!is_std && !pin) {
                         for (auto &pm : sf->params) if (has_sec_ty(pm.type, 0)) { pin = true; break; }
                         for (auto rt : sf->rets) if (has_sec_ty(rt, 0)) { pin = true; break; }
+                    }
+                    if (!is_std && !pin && sf->body) {
+                        function<void(Node *)> scan_sz = [&](Node *nd) {
+                            if (pin || !nd) return;
+                            if (auto cl = Is<Call>(nd); cl && cl->builtin == B_SECURE_ZERO) { pin = true; return; }
+                            RunChildren(nd, scan_sz);
+                        };
+                        scan_sz(sf->body);
                     }
                     if (pin) {
                         bool updated = false;
@@ -6942,16 +7238,19 @@ int Main(int argc, char **argv) {
                 break;
             }
         }
-        if ((fast_check_mode || fast_build_skip_bce) && !bcetest && !bcelines && !bcehot && !verdict &&
+        if ((was_fast_check || fast_build_skip_bce) && !bcetest && !bcelines && !bcehot && !verdict &&
             auditpolicy.empty() && z3bounds == 0 && !contractsreport && !contractstest && !contractsmutate &&
             !reports && !reverseindep && !has_live_user_cf && !has_user_abortfree && !has_user_promise &&
-            !has_user_clause && !has_live_gpu && !has_deferred_effects && !has_user_secret_contract) {
+            !has_user_clause && !has_user_z3_contracts && !has_user_sealed_inv &&
+            !has_live_gpu && !has_deferred_effects && !has_user_secret_contract) {
             nobce = true;
         }
-        if ((fast_check_mode || fast_build_skip_z3) && !verdict && !contracts_require_proved &&
+        if ((was_fast_check || fast_build_skip_z3) && !verdict && !contracts_require_proved &&
             auditpolicy.empty() && z3bounds == 0 && !contractsreport && !contractstest && !contractsmutate &&
             !has_user_alg_notes && !has_live_gpu && !has_user_checkfree_req &&
-            !has_deferred_effects && !has_user_secret_contract) {
+            !has_deferred_effects && !has_user_secret_contract &&
+            !has_user_z3_contracts && !has_user_sealed_inv && !has_user_abortfree &&
+            !has_user_promise && !has_user_clause) {
             noz3 = true;
         }
         if (specs) fputs(dumpspecs.c_str(), claimsjson || jsondiag ? stderr : stdout);
@@ -7016,7 +7315,8 @@ int Main(int argc, char **argv) {
             bool use_bce_scope = (fast_check_mode || fast_build_skip_bce) && !verdict &&
                                  !bcetest && !bcelines && !bcehot && !contracts_require_proved &&
                                  !reports && !reverseindep && !has_user_abortfree && !has_user_promise &&
-                                 !has_user_clause && !has_deferred_effects && auditpolicy.empty() && z3bounds == 0 &&
+                                 !has_user_clause && !has_user_z3_contracts && !has_user_sealed_inv &&
+                                 !has_deferred_effects && auditpolicy.empty() && z3bounds == 0 &&
                                  !(verb == "query" && query_kind == "effects");
             if (use_bce_scope) {
                 deque<FnSpec *> q;
@@ -7111,8 +7411,11 @@ int Main(int argc, char **argv) {
             if (build_with_cert) zcfg.cert_json_out = &build_cert_json;
             zcfg.fp_contract = fp_contract;
             zcfg.hw_leaves_receipt_blake3 = hw_leaves_receipt;
-            zcfg.fast_escalated_only = (fast_check_mode || fast_build_skip_z3) && !verdict &&
-                                       !contracts_require_proved && !has_deferred_effects;
+            zcfg.fast_escalated_only = (was_fast_check || fast_build_skip_z3) && !verdict &&
+                                       !contracts_require_proved && !has_deferred_effects &&
+                                       !has_user_promise && !has_user_clause;
+            zcfg.check_refute_user = was_fast_check && !verdict && !contractstest && !contracts_off &&
+                                     (has_user_z3_contracts || has_user_sealed_inv || has_user_promise || has_user_clause);
             if (deliver_full) {
                 zcfg.unslop_proven = urep.proven;
                 for (auto &uf : urep.findings) {

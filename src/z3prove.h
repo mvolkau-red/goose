@@ -239,6 +239,8 @@ struct ContractProver {
     bool require_proved = false;
     bool want_failures = false;
     bool fast_escalated_only = false;
+    bool check_refute_user = false;
+    int check_refute_errors = 0;
     bool z3_stats = false;
     unsigned z3_quake = 0;
     string dump_smt_dir;
@@ -554,6 +556,24 @@ struct ContractProver {
         if (bounds_mode == 2) return bce && bce->hotnodes.count(n) > 0;
         return true;
     }
+    static bool AllowsPartialRecursive(const SFunction *sf) {
+        return sf && (HasNote(sf->notes, "allow::partial_recursive") || HasNote(sf->notes, "allow_partial_recursive"));
+    }
+    static bool AllowsLossyF2I(const SFunction *sf) {
+        return sf && (HasNote(sf->notes, "allow::lossy_f2i") || HasNote(sf->notes, "allow_lossy_f2i"));
+    }
+    void ReportCheckRefuteError(const Line &ln, const string &msg) {
+        if (dry) return;
+        check_refute_errors++;
+        Diagnostic d;
+        d.where = { ln.fileidx, ln.line, ln.col, ln.line, ln.col };
+        d.message = msg;
+        if (ln.fileidx >= 0 && ln.fileidx < (int)ast.sources.size() && ast.sources[ln.fileidx].second)
+            d.text = RenderDiagnostic(d, ast.sources[ln.fileidx].first, *ast.sources[ln.fileidx].second);
+        else d.text = msg;
+        if (worker_readonly_ast) deferred_diags.push_back(std::move(d));
+        else ast.Report(d);
+    }
     void ReportCheckfreeReqError(const Line &ln, const string &msg) {
         if (dry) return;
         checkfree_req_errors++;
@@ -746,7 +766,7 @@ struct ContractProver {
     // ---- modular calls
 
     using CK = tuple<int, int, int>;   // a clause's place: file, line, column
-    static CK KeyOf(IfExpr *i) { auto &l = i->Origin()->line; return { l.fileidx, l.line, l.col }; }
+    static CK KeyOf(Node *i) { auto &l = i->Origin()->line; return { l.fileidx, l.line, l.col }; }
 
     // A function's clauses as formulas over placeholder constants: S1 for the state at entry
     // (parameters, globals, array lengths; every `old` snapshot is already a formula over
@@ -771,12 +791,13 @@ struct ContractProver {
     static bool HasClauses(FnSpec *sp) {
         return sp && sp->sf && !sp->isfunval && !sp->lexparent &&
                (sp->body || sp->sf->isextern) &&
-               (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty() || !sp->promises.empty());
+               (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty() ||
+                sp->sf->clause != nullptr || !sp->promises.empty());
     }
     static bool AnyClauses(Ast &ast) {
         for (auto sp : ast.fnspecs) {
             if (!HasClauses(sp)) continue;
-            // Stdlib upstream `promises` alone do not wake Z3 on contract-free programs;
+            // Stdlib upstream `clause`/`promises` alone do not wake Z3 on contract-free programs;
             // when Z3 is active, `Snapshot()` still snapshots them via `HasClauses(sp)`.
             if (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty() ||
                 !ast.StdlibFile(sp->sf->line.fileidx))
@@ -877,6 +898,9 @@ struct ContractProver {
             }
         };
         preseed_params();
+        vector<Z3_ast> clause_conjs;
+        CK clause_ck {};
+        bool clause_has_unmodeled = false;
         for (auto s0 : sp->body->stmts) {
             if (auto d = Is<VarDecl>(s0); d && d->synthetic_header) continue;
             if (auto i = Is<IfExpr>(s0); i && i->contract == 1) {
@@ -886,6 +910,17 @@ struct ContractProver {
                     else if (sp->sf && sp->sf->checkfree) k.req.push_back({ KeyOf(i), nullptr });
                 } else if (sp->sf && sp->sf->checkfree) {
                     k.req.push_back({ KeyOf(i), nullptr });
+                }
+                continue;
+            }
+            if (auto cl = Is<Call>(s0); cl && cl->builtin == B_ASSERT && cl->req != nullptr && cl->args.size() == 1) {
+                if (clause_conjs.empty() && !clause_has_unmodeled) clause_ck = KeyOf(cl);
+                if (OnlyNames(cl->args[0], names)) {
+                    auto f = E(cl->args[0]);
+                    if (IsBool(f)) clause_conjs.push_back(f);
+                    else clause_has_unmodeled = true;
+                } else {
+                    clause_has_unmodeled = true;
                 }
                 continue;
             }
@@ -899,6 +934,14 @@ struct ContractProver {
                 continue;
             }
             break;
+        }
+        if (clause_has_unmodeled) {
+            if (sp->sf && (sp->sf->checkfree || sp->sf->abortfree)) k.req.push_back({ clause_ck, nullptr });
+        } else if (!clause_conjs.empty()) {
+            Z3_ast all = clause_conjs.size() == 1
+                             ? clause_conjs[0]
+                             : Z3_mk_and(c, (unsigned)clause_conjs.size(), clause_conjs.data());
+            k.req.push_back({ clause_ck, all });
         }
         k.v1 = st.vals;
         k.l1 = st.lens;
@@ -1623,6 +1666,15 @@ struct ContractProver {
                 cat("call to checkfree fn `", sp->sf->qname, "` fails to discharge requires: ", why,
                     flatm.empty() ? "" : cat(" (", flatm, ")")));
             RecordFailureDiag(call->line, "checkfree_requires", nullptr, admitted ? 1 : r, binds, string(sp->sf->qname));
+        } else if (r == 1 && check_refute_user && !dry && cur && cur->sf &&
+                   !ast.StdlibFile(cur->sf->line.fileidx) && sp->sf &&
+                   !ast.StdlibFile(sp->sf->line.fileidx) && IsBool(f) &&
+                   Query(Z3_mk_not(c, f), nullptr) == 0) {
+            string flatm = model;
+            for (auto &ch : flatm) if (ch == '\n') ch = ' ';
+            ReportCheckRefuteError(call->line, flatm.empty()
+                ? cat("requires at call to `", sp->sf->qname, "` always violated by Z3")
+                : cat("requires at call to `", sp->sf->qname, "` always violated by Z3 (", flatm, ")"));
         }
         // Extern fns have no body check, so caller-site requires outcomes feed verdict totals directly.
         if (sp->sf && sp->sf->isextern) {
@@ -2176,6 +2228,12 @@ struct ContractProver {
                                    flatm.empty() ? cat("sealed struct ", si->st->qname, " invariant ", why, " (", ctx_label, ")")
                                                  : cat("sealed struct ", si->st->qname, " invariant ", why, " (", ctx_label, "): ", flatm) });
                 NoteBadge(l.fileidx, l.line, r == 2 ? "⚠ unknown" : "⚠ kept", true);
+                if (r == 1 && check_refute_user && !dry &&
+                    (!cur || !cur->sf || !ast.StdlibFile(cur->sf->line.fileidx))) {
+                    ReportCheckRefuteError(l, flatm.empty()
+                        ? cat("sealed struct `", si->st->qname, "` invariant refuted (", ctx_label, ")")
+                        : cat("sealed struct `", si->st->qname, "` invariant refuted (", ctx_label, "): ", flatm));
+                }
                 if (report && out) {
                     auto file = l.fileidx < (int)ast.sources.size() ? ast.sources[l.fileidx].first.c_str() : "?";
                     fprintf(out, "%s:%d: sealed struct %s invariant: %s (%s)\n",
@@ -2396,7 +2454,7 @@ struct ContractProver {
             ovfoff = 0;
             in_vacuous = false;
             int saved_bm = bounds_mode;
-            if (is_gpu && bounds_mode < 1) bounds_mode = 1;
+            if ((is_gpu || (sp->sf && sp->sf->abortfree)) && bounds_mode < 1) bounds_mode = 1;
             bool prev_aer_cf = assume_entry_req;
             if (!sealed_precheck && sp->sf && sp->sf->checkfree && !sp->sf->requires_.empty()) {
                 if (!bce || sp->sf->isexport || bce->opaquesites.count(sp) || cf_global_called.count(sp)) {
@@ -2458,11 +2516,26 @@ struct ContractProver {
             unordered_set<FnSpec *> req_targets;
             for (auto sp : ast.fnspecs) {
                 if (!sp || !sp->sf || !sp->body) continue;
+                int sfi = sp->sf->line.fileidx;
+                bool is_user_fn = (sfi == 0 || !ast.StdlibFile(sfi));
                 bool is_gpu = Ast::IsGpuKernel(sp->sf) || gpu_req_specs.count(sp) > 0;
-                bool is_cf = sp->sf->checkfree || sp_has_cf_fail(sp);
+                bool is_cf = sp->sf->checkfree || sp->sf->abortfree || sp_has_cf_fail(sp);
                 bool is_sec = pure && pure->secret_trap_specs.count(sp) > 0;
-                if (is_gpu || is_cf || is_sec) fast_keep_specs.insert(sp);
-                if ((sp->sf->checkfree || is_sec) && !sp->sf->requires_.empty()) req_targets.insert(sp);
+                bool is_user_c = is_user_fn && (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty() ||
+                                                sp->sf->clause != nullptr || (has_sealed_invs && SpUsesSealedInv(sp)));
+                if (is_gpu || is_cf || is_sec || is_user_c) fast_keep_specs.insert(sp);
+                if ((sp->sf->checkfree || sp->sf->abortfree || is_sec || is_user_fn) &&
+                    (!sp->sf->requires_.empty() || sp->sf->clause != nullptr))
+                    req_targets.insert(sp);
+            }
+            if (has_sealed_invs) {
+                for (auto si : ast.structinsts) {
+                    if (si && si->st && !si->invariants.empty() &&
+                        (si->st->line.fileidx == 0 || !ast.StdlibFile(si->st->line.fileidx))) {
+                        fast_needs_sealed_precheck = true;
+                        break;
+                    }
+                }
             }
             if (!req_targets.empty()) {
                 for (auto sp : ast.fnspecs) {
@@ -2540,11 +2613,12 @@ struct ContractProver {
             can_cache_out = false;
             nodes_out.clear();
             key_out.clear();
-            bool is_cf_req = sp->sf && sp->sf->checkfree && !sp->sf->requires_.empty();
+            bool has_req = !sp->sf->requires_.empty() || sp->sf->clause != nullptr;
+            bool is_cf_req = sp->sf && sp->sf->checkfree && has_req;
             bool cf_req_ok = is_cf_req && bce && !sp->sf->isexport &&
                              !bce->opaquesites.count(sp) && !cf_global_called.count(sp);
             if (!enable_fn_cache || cache_dir.empty() || sealed_precheck || dry ||
-                report || is_gpu || (Closed(sp) && !sp->sf->requires_.empty() && !is_cf_req))
+                report || is_gpu || !dump_smt_dir.empty() || (Closed(sp) && has_req && !is_cf_req))
                 return false;
             if (is_cf_req && !cf_req_ok) return false;
             bool has_closed_callee_req = false;
@@ -2558,7 +2632,7 @@ struct ContractProver {
                     return;
                 }
                 if (auto cl = Is<Call>(x); cl && cl->builtin < 0 && cl->spec &&
-                    Closed(cl->spec) && !cl->spec->sf->requires_.empty())
+                    Closed(cl->spec) && (!cl->spec->sf->requires_.empty() || cl->spec->sf->clause != nullptr))
                     has_closed_callee_req = true;
                 x->Children(collect);
             };
@@ -2568,7 +2642,8 @@ struct ContractProver {
 
             if (!fn_hasher) fn_hasher = make_unique<ast_hash::AstSemanticHasher>(ast);
             Blake3 kh;
-            kh.Update("z3fn11\n");
+            kh.Update("z3fn13\n");
+            kh.Update(CompilerVersion()); kh.UpdateByte(0);
             kh.Update(z3_ver); kh.UpdateByte(0);
             uint64_t dist_bits = 0;
             for (size_t pi = 0; pi < sp->sf->params.size() && pi < 64; pi++)
@@ -2577,8 +2652,9 @@ struct ContractProver {
                           (assume_entry_req || cf_req_ok) ? 1 : 0, "|", FnHasPostContract(sp) ? 1 : 0, "|",
                           IsZ3Opaque(sp) ? 1 : 0, "|", Z3FuelOf(sp), "|", Z3DecreasesArg(sp), "|",
                           collect_claims ? 1 : 0, "|", spec_audit ? 1 : 0, "|",
-                          want_failures ? 1 : 0, "|",
+                          want_failures ? 1 : 0, "|", check_refute_user ? 1 : 0, "|",
                           uses_sealed ? 1 : 0, "|", sp->sf->checkfree ? 1 : 0, "|",
+                          sp->sf->abortfree ? 1 : 0, "|", sp->sf->clause ? 1 : 0, "|",
                           nodes.size(), "\n"));
             kh.Update(fn_hasher->HashFnSpecModular(sp));
             kh.UpdateByte('\n');
@@ -2849,6 +2925,7 @@ struct ContractProver {
             int b_adm = admitted_by_assert;
             size_t b_broken = broken_sealed.size();
             int b_cf_err = checkfree_req_errors;
+            int b_cr_err = check_refute_errors;
             int b_dec_err = decreases_failed;
             int b_inc_err = inconsistent_recursive;
             size_t b_vi = vitems.size();
@@ -2888,9 +2965,9 @@ struct ContractProver {
                           unused_assumptions_total, rlimit_headroom_warns };
             int d_cnt[19];
             for (int k = 0; k < 19; k++) d_cnt[k] = a[k] - b[k];
-            bool kept_ok = (d_cnt[2] == 0 && d_cnt[3] == 0) || (!require_proved && !want_failures);
+            bool kept_ok = (d_cnt[2] == 0 && d_cnt[3] == 0) || (!require_proved && !want_failures && !check_refute_user);
             if (kept_ok && admitted_by_assert == b_adm && broken_sealed.size() == b_broken &&
-                overbudget == b[16] && checkfree_req_errors == b_cf_err &&
+                overbudget == b[16] && checkfree_req_errors == b_cf_err && check_refute_errors == b_cr_err &&
                 decreases_failed == b_dec_err && inconsistent_recursive == b_inc_err) {
                 string payload;
                 if (SerializeZ3FnCachePayload(sp, nodes, pre_flags, newly_elided, d_cnt,
@@ -2920,10 +2997,10 @@ struct ContractProver {
             if (!sp->live && !inlined_opaque.count(sp)) continue;
             bool is_gpu = Ast::IsGpuKernel(sp->sf) || gpu_req_specs.count(sp) > 0;
             bool uses_sealed = has_sealed_invs && SpUsesSealedInv(sp);
-            bool has_cf = (sp->sf->checkfree && !sp->sf->requires_.empty()) || sp_has_cf_fail(sp);
+            bool has_cf = (sp->sf->checkfree && !sp->sf->requires_.empty()) || sp->sf->abortfree || sp_has_cf_fail(sp);
             if (fast_escalated_only && !fast_keep_specs.count(sp)) continue;
             opaque_ran.insert(sp);
-            if (!is_gpu && !uses_sealed && !has_cf && !FnHasPostContract(sp) && !HasContract(sp->body, bounds_mode, hotset)) {
+            if (!is_gpu && !uses_sealed && !has_cf && !FnHasPostContract(sp) && !HasContract(ast, sp->body, bounds_mode, hotset)) {
                 opaque_proved.insert(sp);
                 continue;
             }
@@ -2944,14 +3021,15 @@ struct ContractProver {
         vector<pair<FnSpec *, pair<bool, bool>>> serial_specs;
         auto is_par_eligible = [&](FnSpec *sp, bool is_gpu, bool uses_sealed) -> bool {
             if (report || dry || is_gpu || uses_sealed || !dump_smt_dir.empty()) return false;
-            if (sp->sf && sp->sf->checkfree && !sp->sf->requires_.empty()) return false;
-            if (Closed(sp) && sp->sf && !sp->sf->requires_.empty()) return false;
+            bool has_req = sp->sf && (!sp->sf->requires_.empty() || sp->sf->clause != nullptr);
+            if (sp->sf && (sp->sf->abortfree || (sp->sf->checkfree && has_req))) return false;
+            if (Closed(sp) && has_req) return false;
             bool touches_shared = false;
             function<void(Node *)> scan = [&](Node *x) {
                 if (touches_shared || !x) return;
                 if (auto cl = Is<Call>(x); cl && cl->builtin < 0 && cl->spec) {
                     if ((Closed(cl->spec) || (cl->spec->sf && cl->spec->sf->checkfree)) &&
-                        cl->spec->sf && !cl->spec->sf->requires_.empty()) {
+                        cl->spec->sf && (!cl->spec->sf->requires_.empty() || cl->spec->sf->clause != nullptr)) {
                         touches_shared = true; return;
                     }
                 }
@@ -2968,9 +3046,9 @@ struct ContractProver {
             bool is_inlined_mut = inlined_muts.count(sp) > 0;
             bool uses_sealed = has_sealed_invs && SpUsesSealedInv(sp);
             if ((!sp->live && !is_inlined_mut && !gpu_req_specs.count(sp)) || !sp->body) continue;
-            bool has_cf = (sp->sf && sp->sf->checkfree && !sp->sf->requires_.empty()) || sp_has_cf_fail(sp);
+            bool has_cf = (sp->sf && ((sp->sf->checkfree && !sp->sf->requires_.empty()) || sp->sf->abortfree)) || sp_has_cf_fail(sp);
             if (fast_escalated_only && !fast_keep_specs.count(sp)) continue;
-            if (!is_gpu && !uses_sealed && !has_cf && !FnHasPostContract(sp) && !HasContract(sp->body, bounds_mode, hotset)) continue;
+            if (!is_gpu && !uses_sealed && !has_cf && !FnHasPostContract(sp) && !HasContract(ast, sp->body, bounds_mode, hotset)) continue;
             if (is_par_eligible(sp, is_gpu, uses_sealed)) {
                 ParJob job;
                 job.sp = sp;
@@ -2997,7 +3075,7 @@ struct ContractProver {
             });
             struct WorkerSpecOut {
                 int cnt[19] = {};
-                int admitted = 0, cf_err = 0, dec_err = 0, inc_err = 0;
+                int admitted = 0, cf_err = 0, cr_err = 0, dec_err = 0, inc_err = 0;
                 int q_tot = 0, q_pass = 0, q_flaky = 0;
                 vector<VerdictItem> vitems;
                 vector<Z3Claim> claims;
@@ -3026,6 +3104,7 @@ struct ContractProver {
                     w.enable_fn_cache = enable_fn_cache;
                     w.require_proved = require_proved;
                     w.want_failures = want_failures;
+                    w.check_refute_user = check_refute_user;
                     w.z3_stats = z3_stats;
                     w.z3_quake = z3_quake;
                     w.cf_fail_nodes = cf_fail_nodes;
@@ -3055,6 +3134,7 @@ struct ContractProver {
                 unused_assumptions_total += o.cnt[17]; rlimit_headroom_warns += o.cnt[18];
                 admitted_by_assert += o.admitted;
                 checkfree_req_errors += o.cf_err;
+                check_refute_errors += o.cr_err;
                 decreases_failed += o.dec_err;
                 inconsistent_recursive += o.inc_err;
                 quake_total += o.q_tot; quake_passed += o.q_pass; quake_flaky += o.q_flaky;
@@ -3316,10 +3396,10 @@ struct ContractProver {
                         ovftotal, ovfproved, idxtotal, idxproved, poptotal, popproved,
                         slicetotal, sliceproved, assertproved, overbudget,
                         unused_assumptions_total, rlimit_headroom_warns };
-        bool kept_ok = (refuted == 0 && unknown == 0) || (!require_proved && !want_failures);
+        bool kept_ok = (refuted == 0 && unknown == 0) || (!require_proved && !want_failures && !check_refute_user);
         if (!fn_key.empty() && kept_ok && admitted_by_assert == 0 &&
-            overbudget == 0 && checkfree_req_errors == 0 && decreases_failed == 0 &&
-            inconsistent_recursive == 0) {
+            overbudget == 0 && checkfree_req_errors == 0 && check_refute_errors == 0 &&
+            decreases_failed == 0 && inconsistent_recursive == 0) {
             unordered_set<IfExpr *> newly_elided(pending_elide_ifs.begin(), pending_elide_ifs.end());
             vector<pair<FnSpec *, IfExpr *>> no_cfe;
             string payload;
@@ -3333,6 +3413,7 @@ struct ContractProver {
         for (int k = 0; k < 19; k++) out_r.cnt[k] = cnt[k];
         out_r.admitted = admitted_by_assert;
         out_r.cf_err = checkfree_req_errors;
+        out_r.cr_err = check_refute_errors;
         out_r.dec_err = decreases_failed;
         out_r.inc_err = inconsistent_recursive;
         out_r.q_tot = quake_total; out_r.q_pass = quake_passed; out_r.q_flaky = quake_flaky;
@@ -3366,7 +3447,7 @@ struct ContractProver {
         return false;
     }
 
-    static bool HasContract(Node *n, int bounds = 0, const set<const Node *> *hot = nullptr) {
+    static bool HasContract(const Ast &ast, Node *n, int bounds = 0, const set<const Node *> *hot = nullptr) {
         auto found = false;
         function<void(Node *)> walk = [&](Node *x) {
             if (found || !x) return;
@@ -3378,9 +3459,12 @@ struct ContractProver {
             // a call that stayed a call judges the callee's requires and assumes its ensures;
             // extern fns with only `ensures` do not wake Z3 on contract-free bodies unless bounds mode is on.
             if (auto cl = Is<Call>(x)) {
+                if (cl->req && cl->req->sf && !ast.StdlibFile(cl->req->sf->line.fileidx)) { found = true; return; }
                 bool callee_wakes_z3 = cl->spec && HasClauses(cl->spec) &&
                     (!cl->spec->sf->requires_.empty() ||
                      (!cl->spec->sf->isextern && !cl->spec->sf->ensures_.empty()) ||
+                     (!cl->spec->sf->isextern && cl->spec->sf->clause != nullptr &&
+                      !ast.StdlibFile(cl->spec->sf->line.fileidx)) ||
                      bounds > 0);
                 if (callee_wakes_z3) {
                     found = true;
@@ -5339,8 +5423,9 @@ struct ContractProver {
                     auto a = E(call->args[0]);
                     if (IsBool(a)) {
                         // Upstream `RequireAtEntry` lowers `sf->clause` to `Call(B_ASSERT)` with `call->req`.
-                        // At function entry (`!inl`), a precondition is an assumed caller obligation, not an unproved internal assert.
-                        if (call->req && !inl) {
+                        // Only the function's OWN entry check (`!inl && !call->req->call.line`) is an assumed caller
+                        // obligation; inlined call-site checks (`inl > 0 || call->req->call.line != 0`) must be proved!
+                        if (call->req && !inl && !call->req->call.line) {
                             st.pc.push_back(a);
                             return true;
                         }
@@ -5354,6 +5439,14 @@ struct ContractProver {
                                 MarkNoBc(call, call->nobc);
                                 assertproved++;
                             }
+                        } else if (!proved_assert && check_refute_user && call->req && !dry && cur && cur->sf &&
+                                   !ast.StdlibFile(cur->sf->line.fileidx) && call->req->sf &&
+                                   !ast.StdlibFile(call->req->sf->line.fileidx) &&
+                                   Query(Z3_mk_not(c, a), nullptr, nullptr, nullptr, false) == 0 &&
+                                   Query(Z3_mk_false(c), nullptr, nullptr, nullptr, false) != 0) {
+                            auto &rl = call->req->call.line ? call->req->call : call->Origin()->line;
+                            ReportCheckRefuteError(rl,
+                                cat("requires clause for `", call->req->sf->qname, "` always violated by Z3"));
                         }
                         auto &al = call->Origin()->line;
                         PushPcWithAdmitPropagation(a, !proved_assert, al.fileidx, al.line);
@@ -7802,6 +7895,19 @@ struct ContractProver {
         if (r != 0 && !dry) {
             const char *what = ife->contract == 1 ? "requires" : ife->contract == 2 ? "ensures" : "invariant";
             RecordFailureDiag(ife->Origin()->line, what, ife->cond, r, binds, "", cond);
+            if (r == 1 && check_refute_user && cur && cur->sf &&
+                !ast.StdlibFile(cur->sf->line.fileidx) &&
+                !ast.StdlibFile(ife->Origin()->line.fileidx)) {
+                bool must_fail = (!inl && ife->contract == 2) ||
+                                 (ife->contract == 1 && IsBool(cond) && Query(Z3_mk_not(c, cond), nullptr) == 0);
+                if (must_fail) {
+                    string flatm = model;
+                    for (auto &ch : flatm) if (ch == '\n') ch = ' ';
+                    ReportCheckRefuteError(ife->Origin()->line, flatm.empty()
+                        ? cat(what, " contract in `", cur->sf->qname, "` refuted by Z3")
+                        : cat(what, " contract in `", cur->sf->qname, "` refuted by Z3 (", flatm, ")"));
+                }
+            }
         }
         Verdict(ife, r, model);
         return r == 0;
@@ -8076,6 +8182,9 @@ struct ContractProver {
                     record_fn_escape(cl->spec->sf);
                 RunChildren(n, scan_inlined_escapes);
             };
+            int lossy_f2i_count = 0;
+            set<tuple<int, int, int>> lossy_f2i_seen;
+            bool has_unresolved_abortfree = false;
             for (auto sp : ast.fnspecs) {
                 if (!sp->sf) continue;
                 // Catch inlined-and-unwrapped program/package `trusted` fns (whose `sp->live` became false).
@@ -8088,6 +8197,62 @@ struct ContractProver {
                         if (narrow_seen.insert({ ln.fileidx, ln.line, ln.col }).second)
                             narrow_b[bucket_of(ln.fileidx)]++;
                     });
+                    // `53C-VERIF-P999-SOUNDS` (V5): Flag checked `float as int` casts in user code that trap
+                    // on NaN/Inf/fractional in debug/checked but silently wrap to 0 in `--release`!
+                    if (bucket_of(sp->sf->line.fileidx) == 0) {
+                        function<void(Node *, bool)> scan_f2i = [&](Node *nd, bool allowed) {
+                            if (!nd) return;
+                            if (auto ie = Is<IfExpr>(nd)) {
+                                if (ie->lowered) { scan_f2i(ie->lowered, allowed); return; }
+                                if (auto bl = Is<BoolLit>(ie->cond)) {
+                                    if (bl->val) scan_f2i(ie->thenb, allowed);
+                                    else if (ie->elseb) scan_f2i(ie->elseb, allowed);
+                                    return;
+                                }
+                            }
+                            if (auto ib = Is<InlineBlock>(nd)) {
+                                bool sub_allow = allowed || (ib->spec && ib->spec->sf && AllowsLossyF2I(ib->spec->sf));
+                                if (ib->body) scan_f2i(ib->body, sub_allow);
+                                return;
+                            }
+                            if (!allowed) {
+                                if (auto ac = Is<AsCast>(nd); ac && !ac->unchecked && !ac->nochk &&
+                                    ac->child && ac->child->exprtype && ac->child->exprtype->kind == TY_FLT &&
+                                    ac->totype && ac->totype->kind == TY_INT && ac->totype->intstorage != IS_VARINT &&
+                                    bucket_of(ac->line.fileidx) == 0 &&
+                                    lossy_f2i_seen.insert({ ac->line.fileidx, ac->line.line, ac->line.col }).second) {
+                                    lossy_f2i_count++;
+                                    vitems.push_back({ ac->line.fileidx, ac->line.line, ac->line.col,
+                                                       "goose/float/lossy-f2i",
+                                                       cfg.verdict_mode == "full" ? "error" : "warning",
+                                                       "checked float-to-int 'as' traps on NaN/Inf/fractional in debug/checked but silently wraps to 0 in --release; guard finiteness/range or use explicit 'as!'" });
+                                }
+                            }
+                            RunChildren(nd, [&](Node *ch) { scan_f2i(ch, allowed); });
+                        };
+                        scan_f2i(sp->body, AllowsLossyF2I(sp->sf));
+                    }
+                    // `53C-VERIF-P999-SOUNDS`: Bridge upstream `abortfree fn` (both standalone AND `-O2`-inlined!) into `--verdict=full`!
+                    auto check_af_body = [&](SFunction *af_sf, Node *af_body) {
+                        ScanBodyTraps(af_body, [&](int, const char *kname, const Line &ln) {
+                            has_unresolved_abortfree = true;
+                            vitems.push_back({ ln.fileidx, ln.line, ln.col,
+                                               "goose/abortfree/trap", "error",
+                                               cat("abortfree fn `", af_sf->qname, "` has surviving runtime ", kname, " trap") });
+                        }, [&](const Line &) {});
+                    };
+                    if (sp->sf->abortfree) check_af_body(sp->sf, sp->body);
+                    else {
+                        function<void(Node *)> scan_af_inlined = [&](Node *nd) {
+                            if (!nd) return;
+                            if (auto ib = Is<InlineBlock>(nd); ib && ib->spec && ib->spec->sf && ib->spec->sf->abortfree && ib->body) {
+                                check_af_body(ib->spec->sf, ib->body);
+                                return;
+                            }
+                            RunChildren(nd, scan_af_inlined);
+                        };
+                        scan_af_inlined(sp->body);
+                    }
                     scan_folded_false(sp->body);
                     scan_inlined_escapes(sp->body);
                 }
@@ -8493,19 +8658,6 @@ struct ContractProver {
                     }
                 }
             }
-            bool pass = kept == 0 && vacuous == 0 && unknown == 0 && overbudget == 0 &&
-                        lawfailed == 0 && ast.gpu_kernels_failed == 0 &&
-                        checkfree_req_errors == 0 && decreases_failed == 0 && inconsistent_recursive == 0 &&
-                        !has_unresolved_cf &&
-                        folded_false_contracts == 0 && !fail_admitted && !fail_spec_lock && quake_flaky == 0 &&
-                        !fail_deliver &&
-                        (!cfg.mutate || (mut_survived == 0 && !fail_unbroken));
-            int b_ie = bce_sum ? bce_sum->idxelided + idxproved : idxproved;
-            int b_it = bce_sum ? bce_sum->idxtotal : idxtotal;
-            int b_se = bce_sum ? bce_sum->slelided + sliceproved : sliceproved;
-            int b_st = bce_sum ? bce_sum->sltotal : slicetotal;
-            int b_bce_elided = bce_sum ? (bce_sum->idxelided + bce_sum->slelided + bce_sum->popelided + bce_sum->assertelided + bce_sum->nochkelided) : 0;
-            const char *mode_s = cfg.verdict_mode.empty() ? "default" : cfg.verdict_mode.c_str();
             for (auto &ct : ast.comptime_tcb) comptime_tcb_fns.push_back(ct.call);
             auto norm_str_arr = [](vector<string> &v) {
                 std::sort(v.begin(), v.end());
@@ -8515,6 +8667,41 @@ struct ContractProver {
             norm_str_arr(trusted_fns);
             norm_str_arr(comptime_tcb_fns);
             norm_str_arr(partial_recursive_fns);
+            // `53C-VERIF-P999-SOUNDS` (V2): Fail `--verdict=full` on unallowlisted `partial_recursive_fns`.
+            bool fail_partial_rec = false;
+            if (cfg.verdict_mode == "full" && !partial_recursive_fns.empty()) {
+                for (auto &nm : partial_recursive_fns) {
+                    const SFunction *unallowed_sf = nullptr;
+                    bool any_matched = false;
+                    for (auto sf : ast.functions) {
+                        if (!sf || sf->qname != nm) continue;
+                        any_matched = true;
+                        if (!AllowsPartialRecursive(sf)) { unallowed_sf = sf; break; }
+                    }
+                    if (!any_matched || unallowed_sf != nullptr) {
+                        fail_partial_rec = true;
+                        int fi = unallowed_sf ? unallowed_sf->line.fileidx : 0;
+                        int ln = unallowed_sf ? unallowed_sf->line.line : 1;
+                        int col = unallowed_sf ? unallowed_sf->line.col : 1;
+                        vitems.push_back({ fi, ln, col, "goose/contract/partial-recursive", "error",
+                                           cat("recursive fn `", nm, "` proved only for partial correctness (add @z3::decreases(...) or @allow::partial_recursive)") });
+                    }
+                }
+            }
+            bool fail_lossy_f2i = (cfg.verdict_mode == "full") && (lossy_f2i_count > 0);
+            bool pass = kept == 0 && vacuous == 0 && unknown == 0 && overbudget == 0 &&
+                        lawfailed == 0 && ast.gpu_kernels_failed == 0 &&
+                        checkfree_req_errors == 0 && decreases_failed == 0 && inconsistent_recursive == 0 &&
+                        !has_unresolved_cf && !has_unresolved_abortfree && !fail_partial_rec && !fail_lossy_f2i &&
+                        folded_false_contracts == 0 && !fail_admitted && !fail_spec_lock && quake_flaky == 0 &&
+                        !fail_deliver &&
+                        (!cfg.mutate || (mut_survived == 0 && !fail_unbroken));
+            int b_ie = bce_sum ? bce_sum->idxelided + idxproved : idxproved;
+            int b_it = bce_sum ? bce_sum->idxtotal : idxtotal;
+            int b_se = bce_sum ? bce_sum->slelided + sliceproved : sliceproved;
+            int b_st = bce_sum ? bce_sum->sltotal : slicetotal;
+            int b_bce_elided = bce_sum ? (bce_sum->idxelided + bce_sum->slelided + bce_sum->popelided + bce_sum->assertelided + bce_sum->nochkelided) : 0;
+            const char *mode_s = cfg.verdict_mode.empty() ? "default" : cfg.verdict_mode.c_str();
             // Stage 48A: Build canonical `gfork.cert.v1` JSON for single-shot `goose build --verdict=full`
             // `.note.gfork.cert` / `.gfcert` embedding (64-zero `text_blake3` patched in-place post-link).
             if (cfg.cert_json_out && pass) {
@@ -8691,7 +8878,7 @@ struct ContractProver {
                         "\"rules\":[{\"id\":\"goose/contract/proved\"},{\"id\":\"goose/contract/kept\"},{\"id\":\"goose/contract/vacuous\"},"
                         "{\"id\":\"goose/contract/unknown\"},{\"id\":\"goose/law/associative\"},{\"id\":\"goose/law/commutative\"},"
                         "{\"id\":\"goose/law/monoid-left-id\"},{\"id\":\"goose/law/monoid-right-id\"},{\"id\":\"goose/law/invalid\"},"
-                        "{\"id\":\"goose/gpu/proved\"},{\"id\":\"goose/gpu/failed\"},{\"id\":\"goose/mutant/survived\"},{\"id\":\"goose/mutant/unbroken\"},{\"id\":\"goose/contract/folded-false\"},{\"id\":\"goose/contract/admitted-by-assert\"},{\"id\":\"goose/contract/admitted-by-abort\"},{\"id\":\"goose/contract/inconsistent-recursive\"},{\"id\":\"goose/spec-lock/mismatch\"},{\"id\":\"goose/z3/rlimit-headroom\"},{\"id\":\"goose/z3/quake-flaky\"},{\"id\":\"goose/z3/decreases\"},{\"id\":\"goose/z3/unused-assumption\"},{\"id\":\"goose/unslop/proven\"},{\"id\":\"goose/todo/reachable\"},{\"id\":\"goose/debug/reachable\"},"
+                        "{\"id\":\"goose/gpu/proved\"},{\"id\":\"goose/gpu/failed\"},{\"id\":\"goose/mutant/survived\"},{\"id\":\"goose/mutant/unbroken\"},{\"id\":\"goose/contract/folded-false\"},{\"id\":\"goose/contract/admitted-by-assert\"},{\"id\":\"goose/contract/admitted-by-abort\"},{\"id\":\"goose/contract/inconsistent-recursive\"},{\"id\":\"goose/contract/partial-recursive\"},{\"id\":\"goose/float/lossy-f2i\"},{\"id\":\"goose/abortfree/trap\"},{\"id\":\"goose/spec-lock/mismatch\"},{\"id\":\"goose/z3/rlimit-headroom\"},{\"id\":\"goose/z3/quake-flaky\"},{\"id\":\"goose/z3/decreases\"},{\"id\":\"goose/z3/unused-assumption\"},{\"id\":\"goose/unslop/proven\"},{\"id\":\"goose/todo/reachable\"},{\"id\":\"goose/debug/reachable\"},"
                         "{\"id\":\"goose/trap/bounds\"},{\"id\":\"goose/trap/div\"},{\"id\":\"goose/trap/overflow\"},"
                         "{\"id\":\"goose/trap/assert\"},{\"id\":\"goose/trap/abort\"}]}},"
                         "\"properties\":{\"verdict\":\"%s\",\"hardenedSpecLockBlake3\":\"%s\",\"contractsProved\":%d,\"contractsTotal\":%d,\"overbudget\":%d,"
@@ -8784,10 +8971,44 @@ struct ContractProver {
                         fprintf(cfg.msgs, "    [%s] %s:%d: %s\n", vi.rule_id.c_str(), fn, vi.line, vi.msg.c_str());
                     }
                 }
+                if (fail_partial_rec || fail_lossy_f2i || has_unresolved_abortfree) {
+                    for (auto &vi : vitems) {
+                        if (vi.rule_id != "goose/contract/partial-recursive" &&
+                            vi.rule_id != "goose/float/lossy-f2i" &&
+                            vi.rule_id != "goose/abortfree/trap") continue;
+                        auto fn = vi.file >= 0 && vi.file < (int)ast.sources.size() ? ast.sources[vi.file].first.c_str() : "?";
+                        fprintf(cfg.msgs, "    [%s] %s:%d: %s\n", vi.rule_id.c_str(), fn, vi.line, vi.msg.c_str());
+                    }
+                }
             }
             if (!pass) return 1;
         }
+        if (!cfg.verdict && cfg.check_refute_user) {
+            // Catch statically-false contracts constant-folded by Optimizer to unconditional `B_ABORT(from_contract)`.
+            set<pair<int, int>> fseen;
+            function<void(Node *)> scan_ff = [&](Node *n) {
+                if (!n) return;
+                if (auto cl = Is<Call>(n); cl && cl->builtin == B_ABORT && cl->from_contract) {
+                    int fi = cl->line.fileidx;
+                    if ((fi == 0 || (fi >= 0 && fi < (int)ast.sources.size() && !ast.StdlibFile(fi))) &&
+                        fseen.insert({ fi, cl->line.line }).second) {
+                        string msg_s = (!cl->args.empty() && Is<StrLit>(cl->args[0]))
+                                           ? string(Is<StrLit>(cl->args[0])->val) : string("contract failed");
+                        ReportCheckRefuteError(cl->line, cat("statically-false contract: ", msg_s));
+                    }
+                }
+                if (auto ie = Is<IfExpr>(n); ie && ie->contract) {
+                    scan_ff(ie->cond);
+                    scan_ff(ie->thenb);
+                    return;
+                }
+                RunChildren(n, scan_ff);
+            };
+            for (auto sp : ast.fnspecs)
+                if (sp && sp->live && sp->body) scan_ff(sp->body);
+        }
         if (checkfree_req_errors > 0) return 1;
+        if (check_refute_errors > 0) return 1;
         if (lawfailed > 0) return 1;
         if (quake_flaky > 0) {
             fprintf(stderr, "z3-quake: %d flaky proof(s) failed under --z3-quake=%u\n", quake_flaky, cfg.z3_quake);

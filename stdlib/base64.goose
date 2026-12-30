@@ -25,15 +25,17 @@ pure fn symbol(b: u8, url: bool = false) -> u8 {
     return b + d;
 }
 
-// The 6-bit value of a character, INVALID for anything else. A range test
-// is one wrapping subtraction and compare.
-fn value(c: u8, url: bool = false) -> u8 {
+// The 6-bit value of a character, INVALID for anything else. Branchless via `select`
+// so decoding `#secret` bytes never branches on secret data (`53C-VERIF-P999-SOUNDS`).
+pure fn value(c: u8, url: bool = false) -> u8 {
+    let c62: u8 = if url { '-' } else { '+' };
+    let c63: u8 = if url { '_' } else { '/' };
     var v = INVALID;
-    if c - 'A' < 26 { v = c - 'A'; }
-    if c - 'a' < 26 { v = c - 'a' + 26; }
-    if c - '0' < 10 { v = c - '0' + 52; }
-    if c == (if url { '-' } else { '+' }) { v = 62; }
-    if c == (if url { '_' } else { '/' }) { v = 63; }
+    v = select(c - 'A' < 26, c - 'A', v);
+    v = select(c - 'a' < 26, c - 'a' + 26, v);
+    v = select(c - '0' < 10, c - '0' + 52, v);
+    v = select(c == c62, 62 as! u8, v);
+    v = select(c == c63, 63 as! u8, v);
     return v;
 }
 

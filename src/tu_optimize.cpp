@@ -18,6 +18,7 @@ void RunParCheck(Ast &ast) {
 AuditSnapshot CaptureAuditSnapshot(Ast &ast) {
     AuditSnapshot snap;
     AuditCollect(ast, snap.found, &snap.reached_specs, &snap.call_parent);
+    AuditCollectGlobals(ast, snap.global_snaps);
     return snap;
 }
 

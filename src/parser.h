@@ -2846,7 +2846,48 @@ struct Parser {
                     auto clause = ParseScrutinee();
                     oldsink = nullptr;
                     auto src = string_view(from, lex.prevend - from);
-                    if (lex.tok == T_ASSIGN && !sf->isextern) Error(cat(a, " compares with ==, not =", section));
+                    if (lex.tok == T_ASSIGN && !sf->isextern) {
+                        // Distinguish expression-bodied functions (`requires cond = expr;`) from
+                        // accidental assignment inside a clause (`requires n = 1 { ... }`).
+                        auto is_expr_body = [&]() -> bool {
+                            Lexer pk = lex;
+                            pk.silent = true;
+                            pk.Next();
+                            int pdepth = 0, bdepth = 0, cdepth = 0;
+                            for (int guard = 0; guard < 4096 && pk.tok != T_EOF; guard++) {
+                                if (pk.tok == T_SEMI && pdepth == 0 && bdepth == 0 && cdepth == 0) return true;
+                                if (pk.tok == T_LPAREN) pdepth++;
+                                else if (pk.tok == T_RPAREN && pdepth > 0) pdepth--;
+                                else if (pk.tok == T_LBRACKET) bdepth++;
+                                else if (pk.tok == T_RBRACKET && bdepth > 0) bdepth--;
+                                else if (pk.tok == T_LCURLY) {
+                                    if (pdepth == 0 && bdepth == 0 && cdepth == 0) {
+                                        // Skip balanced `{ ... }` and check whether expression continues (e.g. `else`, `;`, op).
+                                        int inner = 1;
+                                        pk.Next();
+                                        while (inner > 0 && pk.tok != T_EOF && ++guard < 4096) {
+                                            if (pk.tok == T_LCURLY) inner++;
+                                            else if (pk.tok == T_RCURLY) inner--;
+                                            pk.Next();
+                                        }
+                                        if (pk.tok == T_SEMI) return true;
+                                        if (pk.tok == T_ELSE || pk.tok == T_PLUS || pk.tok == T_MINUS ||
+                                            pk.tok == T_MUL || pk.tok == T_DIV || pk.tok == T_MOD ||
+                                            pk.tok == T_ANDAND || pk.tok == T_OROR || pk.tok == T_DOT ||
+                                            pk.tok == T_EQ || pk.tok == T_NEQ || pk.tok == T_LT || pk.tok == T_LTEQ ||
+                                            pk.tok == T_GT || pk.tok == T_GTEQ || pk.tok == T_BITAND || pk.tok == T_BITOR ||
+                                            pk.tok == T_XOR || pk.tok == T_SHL || pk.tok == T_SHR ||
+                                            pk.tok == T_AS || pk.tok == T_LBRACKET || pk.tok == T_QQ) continue;
+                                        return false;
+                                    }
+                                    cdepth++;
+                                } else if (pk.tok == T_RCURLY && cdepth > 0) cdepth--;
+                                pk.Next();
+                            }
+                            return false;
+                        };
+                        if (!is_expr_body()) Error(cat(a, " compares with ==, not =", section));
+                    }
                     if (lex.tok == T_ARROW) Error(cat(a, " follows the function's results", section));
                     if (sf->isextern) {
                         (req ? sf->requires_ : sf->ensures_).push_back(clause);
@@ -2963,10 +3004,9 @@ struct Parser {
             } else {
                 sf->body = ParseBlockExpr("function body");
             }
-            // The contract as checks (C1): requires at entry, ensures at the end of the body
-            // (each `return` is wrapped where it is parsed).
+            // The contract as checks (C1): requires (both `sf->requires_` & `sf->clause`) at entry
+            // after destructuring headers and BEFORE `old(...)` snapshots, ensures at return/tail.
             ApplyFnContractChecks(sf, sf->body);
-            if (sf->clause) RequireAtEntry(sf);
         }
         sf->end = PrevEnd();
         if (sf->iscoro && !sf->brokensig) DeclareFrame(sf);
@@ -2996,8 +3036,8 @@ struct Parser {
         return r;
     }
 
-    // The asserts that check sf's clause, ahead of its body's first statement.
-    void RequireAtEntry(SFunction *sf) {
+    // The asserts that check sf's linear `clause`, placed at `insert_at` (after destructuring headers, before `__old`).
+    size_t RequireAtEntry(SFunction *sf, Block *body, size_t insert_at = 0) {
         vector<Node *> checks;
         EachConjunct(sf->clause, [&](Node *cond) {
             auto c = New<Call>(cond->line, New<Ident>(cond->line, "::assert", curns));
@@ -3005,9 +3045,10 @@ struct Parser {
             c->req = ast.NewRequirement({ sf, cond });
             checks.push_back(Finish(c, cond->end));
         });
-        auto &stmts = sf->body->stmts;
-        stmts.insert(stmts.begin(), checks.begin(), checks.end());
-        if (sf->body->brokenat >= 0) sf->body->brokenat += (int)checks.size();
+        auto &stmts = body->stmts;
+        stmts.insert(stmts.begin() + (ptrdiff_t)insert_at, checks.begin(), checks.end());
+        if (body->brokenat >= (int)insert_at) body->brokenat += (int)checks.size();
+        return checks.size();
     }
 
     // What a `coro fn` declares beside the function (§7.16):
@@ -5739,9 +5780,11 @@ struct Parser {
     // (used by both full `ParseFn` and `ResidentDevSession`'s incremental `ParseFnBodyAt`).
     void ApplyFnContractChecks(SFunction *sf, Block *body) {
         if (!sf || !body) return;
+        size_t n_req = 0;
         if (!sf->requires_.empty()) {
             vector<Node *> pre;
             PushChecks(pre, sf->requires_, sf->requires_src, "requires");
+            n_req = pre.size();
             body->stmts.insert(body->stmts.begin(), pre.begin(), pre.end());
         }
         size_t nhdrs = 0;
@@ -5761,6 +5804,8 @@ struct Parser {
             if (!hdrs.empty())
                 body->stmts.insert(body->stmts.begin(), hdrs.begin(), hdrs.end());
         }
+        size_t n_clause = 0;
+        if (sf->clause) n_clause = RequireAtEntry(sf, body, nhdrs + n_req);
         if (!sf->olds.empty()) {
             vector<Node *> snaps;
             for (size_t k = 0; k < sf->olds.size(); k++) {
@@ -5769,7 +5814,7 @@ struct Parser {
                 d->inits.push_back(sf->olds[k]->Clone(ast));
                 snaps.push_back(d);
             }
-            body->stmts.insert(body->stmts.begin() + nhdrs + sf->requires_.size(), snaps.begin(), snaps.end());
+            body->stmts.insert(body->stmts.begin() + nhdrs + n_req + n_clause, snaps.begin(), snaps.end());
         }
         if (!sf->ensures_.empty()) {
             if (body->tail) body->tail = EnsureResult(body->tail);

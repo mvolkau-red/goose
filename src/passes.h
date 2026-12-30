@@ -158,6 +158,7 @@ struct Z3RunConfig {
     string spec_lock_expected;
     string dump_smt_dir;        // `CP-141`: --dump-smt=<dir> (empty = disabled, 0 ns)
     bool fast_escalated_only = false; // `53B-FAST-ITER`: check only escalated GPU/checkfree/alg/#secret specs
+    bool check_refute_user = false;   // `53C-VERIF-P999-SOUNDS`: fail plain `goose check` on refuted user contracts/sealed invs
     struct ExtraVerdictItem {
         string rule;
         string level;
@@ -223,9 +224,18 @@ void RunParCheck(Ast &ast);
 struct Purity;
 struct SFunction;
 struct AuditSnapshot {
+    struct GlobalSnap {
+        int fileidx = -1;
+        int line = 1;
+        int col = 1;
+        string name;
+        set<FnSpec *> callees;
+        uint32_t direct_mask = 0;
+    };
     set<SFunction *> found;
     set<FnSpec *> reached_specs;
     map<FnSpec *, FnSpec *> call_parent;
+    vector<GlobalSnap> global_snaps;
 };
 AuditSnapshot CaptureAuditSnapshot(Ast &ast);
 void RunAuditReport(Ast &ast, FILE *msgs, const string &format = "text");
