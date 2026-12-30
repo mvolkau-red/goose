@@ -578,6 +578,78 @@ fn format_agent_packet(rep: const VisualReport&) -> u8[>..] {
 }
 
 // ============================================================================
+// 4b. `53C-GOOSE-WRIGHT`: Zero-Pixel DOM Perceptual Audit (`DomColorBox` + `audit_dom_nodes`)
+//     Audits live Blink/Lightpanda computed `(fg, bg, font_px, bbox)` boxes through APCA-W3 `|Lc|`
+//     & Machado Deuteranopia CVD `Delta-E` directly into canonical `VisualReport` (`format_agent_packet`!).
+// ============================================================================
+struct DomColorBox {
+    fg_r:    f64    = 0.0,
+    fg_g:    f64    = 0.0,
+    fg_b:    f64    = 0.0,
+    bg_r:    f64    = 1.0,
+    bg_g:    f64    = 1.0,
+    bg_b:    f64    = 1.0,
+    font_px: i64    = 16,
+    node_id: i64    = 0,
+    bbox:    i64[4] = [0, 0, 0, 0],
+}
+
+fn audit_dom_nodes(boxes: const DomColorBox[:], seed: u64, frame: i64, rep: VisualReport&,
+                   min_body_lc: f64 = 52.0, min_large_lc: f64 = 45.0, min_cvd_de: f64 = 0.085) -> f64 {
+    rep = VisualReport {};
+    if boxes.len == 0 {
+        rep.rho = 1.0;
+        rep.pq = 1.0; rep.sq = 1.0; rep.rq = 1.0;
+        return rep.rho;
+    }
+    var min_margin: f64 = 1.0;
+    var worst_lc: f64 = 999.0;
+    var pass_cnt: i64 = 0;
+    for i in 0..boxes.len {
+        let b = boxes[i];
+        let lc = abs(vis_apca_lc(b.fg_r, b.fg_g, b.fg_b, b.bg_r, b.bg_g, b.bg_b));
+        let de = vis_machado_deuteranopia_de(b.fg_r, b.fg_g, b.fg_b, b.bg_r, b.bg_g, b.bg_b);
+        let floor_lc = if b.font_px >= 18 { min_large_lc } else { min_body_lc };
+        if !is_finite(lc) || !is_finite(de) || !is_finite(floor_lc) || !is_finite(min_cvd_de) {
+            if -1.0 < min_margin { min_margin = -1.0; }
+            push_vis_finding(rep, VisualFinding {
+                code: VDEF_PERCEPT, inst_id: b.node_id, slot_id: i,
+                seed: seed, frame: frame, measured: 0.0,
+                bound: if is_finite(floor_lc) { floor_lc } else { 52.0 }, bbox: b.bbox,
+            });
+            continue;
+        }
+        if lc < worst_lc { worst_lc = lc; }
+        let m_lc = (lc - floor_lc) / max(floor_lc, 1.0);
+        let m_de = (de - min_cvd_de) / max(min_cvd_de, 1e-6);
+        let node_m = if m_lc < m_de { m_lc } else { m_de };
+        if node_m < min_margin { min_margin = node_m; }
+        if lc >= floor_lc && de >= min_cvd_de {
+            pass_cnt += 1;
+        } else if lc < floor_lc {
+            push_vis_finding(rep, VisualFinding {
+                code: VDEF_PERCEPT, inst_id: b.node_id, slot_id: i,
+                seed: seed, frame: frame, measured: lc, bound: floor_lc, bbox: b.bbox,
+            });
+        } else {
+            push_vis_finding(rep, VisualFinding {
+                code: VDEF_PERCEPT, inst_id: b.node_id, slot_id: i,
+                seed: seed, frame: frame, measured: de, bound: min_cvd_de, bbox: b.bbox,
+            });
+        }
+    }
+    rep.vis_inst_cnt = boxes.len;
+    rep.tp_inst = pass_cnt;
+    rep.fn_inst = boxes.len - pass_cnt;
+    rep.rq = (pass_cnt * 1.0) / boxes.len;
+    rep.sq = 1.0;
+    rep.pq = rep.rq;
+    rep.ad_ext_apca = if worst_lc < 998.0 { worst_lc } else { 0.0 };
+    rep.rho = if pass_cnt == boxes.len && min_margin == 0.0 { 1e-6 } else { min_margin };
+    return rep.rho;
+}
+
+// ============================================================================
 // 5. Pure-CPU 5-Mutant Visual Oracle Self-Test (< 2 ms, 0 GPU, CP-218 & WASM-Ready!)
 //    Proves `visual_vopr` catches ALL 5 defect families on a synthetic 64x64 scene
 //    (clean pass + VM1 span merge + VM2 edge slice + VM3 far miss + VM4 bowtie twist + VM5 glare).
@@ -640,5 +712,27 @@ fn visual_vopr_self_test() -> bool {
     if !k5 { return false; }
 
     let pkt = format_agent_packet(rep);
-    return pkt.len > 32 && pkt.len <= 4096;
+    if !(pkt.len > 32 && pkt.len <= 4096) { return false; }
+
+    // VM6 (`53C-GOOSE-WRIGHT`): Zero-pixel `audit_dom_nodes` clean pass + low-contrast/CVD fail!
+    let good_dom: DomColorBox[1] = [DomColorBox {
+        fg_r: 0.97, fg_g: 0.98, fg_b: 0.99, bg_r: 0.06, bg_g: 0.09, bg_b: 0.16,
+        font_px: 16, node_id: 1, bbox: [10, 10, 120, 40],
+    }];
+    var dom_rep = VisualReport {};
+    if !(audit_dom_nodes(good_dom[..], 7, 0, dom_rep) > 0.0 && dom_rep.n_findings == 0) { return false; }
+    let bad_dom: DomColorBox[1] = [DomColorBox {
+        fg_r: 0.47, fg_g: 0.47, fg_b: 0.47, bg_r: 0.50, bg_g: 0.50, bg_b: 0.50,
+        font_px: 14, node_id: 2, bbox: [20, 50, 140, 72],
+    }];
+    if !(audit_dom_nodes(bad_dom[..], 8, 1, dom_rep) <= 0.0 && dom_rep.n_findings == 1 &&
+         dom_rep.findings[0].code == VDEF_PERCEPT) { return false; }
+    let nan_v = 0.0 / 0.0;
+    let nan_dom: DomColorBox[1] = [DomColorBox {
+        fg_r: nan_v, fg_g: 0.5, fg_b: 0.5, bg_r: 0.1, bg_g: 0.1, bg_b: 0.1,
+        font_px: 16, node_id: 3, bbox: [0, 0, 50, 20],
+    }];
+    if !(audit_dom_nodes(nan_dom[..], 9, 2, dom_rep) < 0.0 && dom_rep.n_findings == 1) { return false; }
+    let dpkt = format_agent_packet(dom_rep);
+    return dpkt.len > 32 && dpkt.len <= 4096;
 }
