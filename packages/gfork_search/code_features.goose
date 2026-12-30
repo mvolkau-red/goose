@@ -180,18 +180,7 @@ pure fn is_keyword(tok: const u8[:], lang: i64) -> bool {
 }
 
 pure fn fnv1a_bytes(s: const u8[:], seed: u64 = 14695981039346656037) -> u64 {
-    var h = seed;
-    for b in s {
-        h = (h ^ b) * 1099511628211;
-    }
-    return h;
-}
-
-pure fn mix64(x: u64) -> u64 {
-    var z = x + 0x9E3779B97F4A7C15;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
-    return z ^ (z >> 31);
+    return fnv1a_64(s, seed);
 }
 
 // Alpha-renaming-invariant D=256 structural token trigram vector (<5 us, L2-normalized).

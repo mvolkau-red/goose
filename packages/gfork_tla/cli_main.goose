@@ -59,12 +59,15 @@ fn reject_unknown_flag(verb: const u8[:], a: const u8[:]) {
     }
 }
 
-// Stage 50A-1 (`CP-181`): shared option parser eliminating duplicate `--format`/`--timeout`/`--tlc`/`--lib`/`--max-states` blocks!
+// Stage 50A-1 + 53C (`CP-181`): shared option parser supporting `--json`, `--format=json|text|agent`, `--tlc`, `--timeout`.
 fn parse_common_flag(av: u8[:][:], i: i64&, fmt: u8[>..]&, tlc_bin: u8[>..]&, timeout_ms: i64&,
                      allow_fmt: bool = true) -> bool {
     let a = av[i];
-    if allow_fmt && a == "--format" && i + 1 < av.len { set_str(fmt, av[i + 1]); i += 2; return true; }
-    if allow_fmt && starts_with(a, "--format=") { set_str(fmt, a[9..]); i += 1; return true; }
+    if allow_fmt {
+        if a == "--json" { set_str(fmt, "json"); i += 1; return true; }
+        if a == "--format" && i + 1 < av.len { set_str(fmt, av[i + 1]); i += 2; return true; }
+        if starts_with(a, "--format=") { set_str(fmt, a[9..]); i += 1; return true; }
+    }
     if a == "--tlc" && i + 1 < av.len { set_str(tlc_bin, av[i + 1]); i += 2; return true; }
     if a == "--timeout" && i + 1 < av.len {
         let v, ok = parse_int(av[i + 1]);

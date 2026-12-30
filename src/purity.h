@@ -461,7 +461,9 @@ struct Purity {
             // verify the caller passes a local writable place so wrappers remain provably pure.
             if (c->spec->sf->isextern && ast.StdlibFile(c->spec->sf->line.fileidx) &&
                 c->spec->sf->dylib.empty() &&
-                (c->spec->sf->cname.rfind("gs_v32_", 0) == 0 || c->spec->sf->cname.rfind("gs_v16_", 0) == 0) &&
+                (c->spec->sf->cname.rfind("gs_v32_", 0) == 0 || c->spec->sf->cname.rfind("gs_v16_", 0) == 0 ||
+                 c->spec->sf->cname == "gs_add_carry" || c->spec->sf->cname == "gs_sub_borrow" ||
+                 c->spec->sf->cname == "gs_mul_wide") &&
                 IsSimSafePureIntrinsic(c->spec->sf->cname)) {
                 for (size_t ai = 0; ai < c->args.size() && ai < c->spec->params.size(); ai++) {
                     auto pt = c->spec->params[ai]->type;
@@ -550,7 +552,8 @@ struct Purity {
                                               cn == "gs_ct_table" || cn == "gs_ct_fail" ||
                                               cn == "gs_ct_progress");
                 auto simd_pure = ast.StdlibFile(sp->sf->line.fileidx) && sp->sf->dylib.empty() &&
-                                 (cn.rfind("gs_v32_", 0) == 0 || cn.rfind("gs_v16_", 0) == 0) &&
+                                 (cn.rfind("gs_v32_", 0) == 0 || cn.rfind("gs_v16_", 0) == 0 ||
+                                  cn == "gs_add_carry" || cn == "gs_sub_borrow" || cn == "gs_mul_wide") &&
                                  IsSimSafePureIntrinsic(cn);
                 if (sp->sf->isextern) AddDirectEffect(sp, ClassifyExternEffects(ast, sp->sf), sp->sf->line);
                 if (!sp->sf->isextern || (!sp->sf->ispure && !ct_hook && !simd_pure)) {

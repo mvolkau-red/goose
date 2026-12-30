@@ -1398,15 +1398,12 @@ fn skip_teddy(t: const search::Teddy&, text: const u8[:], i: i64) -> i64 {
 }
 
 inline fn skip_prefix_lit(f: Prefilter&, lit: const u8[:], text: u8[:], i: i64) -> i64 {
+    if lit.len == 0 { return skip_prefix(f, text, i); }
     let fits = text.len - max(f.len, lit.len) + 1;
-    var pos = i;
-    while pos < fits {
-        let p = skip_prefix(f, text, pos);
-        if p >= fits { return text.len; }
-        if text[p..p + lit.len] == lit { return p; }
-        pos = p + 1;
-    }
-    return text.len;
+    if i >= fits { return text.len; }
+    let end = min(text.len, fits + lit.len - 1);
+    let hit = find_bytes(text[i..end], lit);
+    return if hit >= 0 && i + hit < fits { i + hit } else { text.len };
 }
 
 // Where the search goes on when the forward DFA is in its start state at

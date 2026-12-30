@@ -11,6 +11,14 @@
 - **Host Environment**: Windows 11 (Clang 23.1.3 + Z3 4.15+, `nvcuda.dll`) & WSL2 Ubuntu 26.04 Linux `6.18.58` (6C/12T i9-8950HK, 31.7 GB DDR4, GCC 15.2.0 / Clang 21.1.8 / Z3 4.13.3 / Zig 0.17.1, `/usr/lib/wsl/lib/libcuda.so.1`, [`oha`](https://github.com/hatoo/oha) 1.16.0, [`k6`](https://github.com/grafana/k6) v2.4.0).
 - **GPUs**: NVIDIA GeForce GTX 1050 Ti Max-Q (`sm_61`, 6 SMs, 49,152 B SMEM/block, 112 GB/s theoretical GDDR5 peak) + Intel UHD Graphics 630 (`MemoryTier.UnifiedCoherent` UMA), zero CUDA/Vulkan SDK installed.
 - **Methodology**: Quiet serial runs on idle CPU, pinned cores for network load tests (`taskset -c 0-3` server / `4-11` loader; `taskset -c 0` for 1-vCPU `$12 Server`), warm medians / best-of-3 after warmup, 100% byte-exact parity assertions verified on every suite, and `stdlib/prof.goose` (`gfork.profile.v1`) regression tracking.
+- **Anti-Bench-Tricking Publication Contract (`53C-CLI-HONEST-PERF`, 7 Mandatory Clauses)**:
+  1. **Real Drained Pipes (Never `/dev/null`)**: CLI stdout benchmarks MUST drain a real `pipe()` (never redirect to `/dev/null` or skip formatting/flushing), and report exact stdout byte count + BLAKE3 parity hash against rivals.
+  2. **0-Diff Output Parity + Escaped/Non-ASCII Canary**: Every CLI/parser benchmark MUST assert 0-diff stdout parity against at least one installed rival, including non-ASCII UTF-8, `\"`/`\\`/`\n` escapes, and interior whitespace canaries (`events_escaped.ndjson`).
+  3. **Honest Directory / OS Accounting**: Filesystem walkers (`gdu`, `gfd`) MUST account directory metadata blocks (`fstat(fd).st_blocks * 512` on POSIX) transparently without silently eliding syscalls or skipping directories that rivals traverse.
+  4. **Real PGO Training Workloads (No `--help` Anti-Training)**: Any PGO-trained binary MUST record its representative training workload (e.g., real NDJSON/CSV/corpus scans in `build.goose`), never trivial flag-only runs.
+  5. **ABBA Interleaving & PMU Instruction Accounting**: Head-to-head comparisons MUST interleave `A-B-B-A` iterations to cancel thermal/boost drift and report `instructions:u` alongside wall-clock `ms` and `ru_maxrss` where PMU is permitted.
+  6. **Executable Hygiene (No Self-Unpacking Stubs)**: Packaged binaries MUST pass `scripts/package_release.py --check-exe` (zero `memfd_create`/`fexecve` unpackers, zero embedded secondary `\x7fELF` payloads after offset 4096).
+  7. **First-Open vs Repeat-Launch & Spawn-vs-Ready Control**: Cold-start / latency claims MUST distinguish first-open (uncached page cache / cold CAS) from repeat-launch (warm cache), and separate process spawn time from ready-to-serve / first-byte latency (including truncated-pipe `head -n` `EPIPE` early stop).
 
 ---
 

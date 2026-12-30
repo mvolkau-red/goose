@@ -17,6 +17,7 @@ import json;
 import sim;
 import time;
 import cas;
+import cli;
 
 const FUZZER_PATH: const u8[:] = "test/compiler_laws_fuzz.goose";
 const WATCHDOG_PATH: const u8[:] = "tools/regression_watchdog.goose";
@@ -424,7 +425,20 @@ fn main() {
 
     var i: i64 = 1;
     while i < av.len {
-        if av[i] == "--goose" && i + 1 < av.len {
+        let cf = cli::parse_common_flag(av[i]);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: regression_watchdog [--goose <exe>] [--budget-ms <ms>] [--max-cases <N>] [--seed <u64>] [--family <0..4>] [--replay <seed>] [--out-dir <dir>] [--asm-gate <file> <fn>] [--check-ledger <path>] [--audit-hygiene] [--batch] [--self-test] [--format=text|json|agent]\n");
+            return;
+        } else if cf == cli::CommonFlag.SelfTest {
+            selftest = true;
+            i += 1;
+        } else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent {
+            as_json = true;
+            i += 1;
+        } else if cf == cli::CommonFlag.FormatText {
+            as_json = false;
+            i += 1;
+        } else if av[i] == "--goose" && i + 1 < av.len {
             goose.clear();
             goose.append(av[i + 1]);
             i += 2;
@@ -458,15 +472,6 @@ fn main() {
             out_dir.clear();
             out_dir.append(av[i + 1]);
             i += 2;
-        } else if av[i] == "--selftest" || av[i] == "--self-test" {
-            selftest = true;
-            i += 1;
-        } else if av[i] == "--format=json" || av[i] == "--json" {
-            as_json = true;
-            i += 1;
-        } else if av[i] == "--format=text" {
-            as_json = false;
-            i += 1;
         } else if av[i] == "--asm-gate" && i + 2 < av.len {
             asm_file.clear(); asm_file.append(av[i + 1]);
             asm_fn.clear();   asm_fn.append(av[i + 2]);

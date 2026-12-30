@@ -1,6 +1,6 @@
 // Stage 47B (`CP-166`): Universal BLAKE3 Gfork Store CLI (`goose store init|status|verify|gc`).
 // Manages `<root>/.gfork/{store.v1,.gitignore,cas/,local/,tmp/}` (100% byte-identical `cas.v2`).
-import std, os, fs, cas, json;
+import std, os, fs, cas, json, cli;
 
 pure fn is_hex_str(s: const u8[:]) -> bool {
     if s.len == 0 { return false; }
@@ -56,9 +56,11 @@ fn cmd_init(av: u8[:][:], start: i64) -> i64 {
     var i = start;
     while i < av.len {
         let a = av[i];
+        let cf = cli::parse_common_flag(a);
         if a == "--global" { is_global = true; }
-        else if a == "--json" || a == "--format=json" { as_json = true; }
-        else if a == "--help" || a == "-h" { print_usage(); return 0; }
+        else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; }
+        else if cf == cli::CommonFlag.FormatText { as_json = false; }
+        else if cf == cli::CommonFlag.Help { print_usage(); return 0; }
         else if a.len > 0 && a[0] != '-' { target_dir.clear(); target_dir.append(a); }
         i += 1;
     }
@@ -161,8 +163,10 @@ fn cmd_status(av: u8[:][:], start: i64) -> i64 {
     var i = start;
     while i < av.len {
         let a = av[i];
-        if a == "--json" || a == "--format=json" { as_json = true; }
-        else if a == "--help" || a == "-h" { print_usage(); return 0; }
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; }
+        else if cf == cli::CommonFlag.FormatText { as_json = false; }
+        else if cf == cli::CommonFlag.Help { print_usage(); return 0; }
         else if a.len > 0 && a[0] != '-' { hint.clear(); hint.append(a); }
         i += 1;
     }
@@ -208,11 +212,13 @@ fn cmd_verify(av: u8[:][:], start: i64) -> i64 {
     var i = start;
     while i < av.len {
         let a = av[i];
+        let cf = cli::parse_common_flag(a);
         if a == "--fix" { fix = true; }
-        else if a == "--json" || a == "--format=json" { as_json = true; }
+        else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; }
+        else if cf == cli::CommonFlag.FormatText { as_json = false; }
         else if a == "--dir" && i + 1 < av.len { explicit_cas.clear(); explicit_cas.append(av[i + 1]); i += 2; continue; }
         else if starts_with(a, "--dir=") { explicit_cas.clear(); explicit_cas.append(a[6..]); }
-        else if a == "--help" || a == "-h" { print_usage(); return 0; }
+        else if cf == cli::CommonFlag.Help { print_usage(); return 0; }
         else if a.len > 0 && a[0] != '-' { hint.clear(); hint.append(a); }
         i += 1;
     }
@@ -291,6 +297,7 @@ fn cmd_gc(av: u8[:][:], start: i64) -> i64 {
     var i = start;
     while i < av.len {
         let a = av[i];
+        let cf = cli::parse_common_flag(a);
         if a == "--max-bytes" {
             if i + 1 >= av.len { eprint("goose store gc: --max-bytes requires a value"); return 2; }
             let v, ok = parse_size_arg(av[i + 1]);
@@ -313,9 +320,11 @@ fn cmd_gc(av: u8[:][:], start: i64) -> i64 {
             let v, ok = parse_int(a[15..]);
             if !ok || v < 0 { eprint("goose store gc: invalid --max-age-days: ", a[15..]); return 2; }
             max_age_days = v;
-        } else if a == "--json" || a == "--format=json" {
+        } else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent {
             as_json = true;
-        } else if a == "--help" || a == "-h" {
+        } else if cf == cli::CommonFlag.FormatText {
+            as_json = false;
+        } else if cf == cli::CommonFlag.Help {
             print_usage();
             return 0;
         } else if a.len > 0 && a[0] == '-' {
@@ -416,7 +425,7 @@ fn cmd_gc(av: u8[:][:], start: i64) -> i64 {
 
 fn main() {
     let av = args();
-    if av.len < 2 || av[1] == "--help" || av[1] == "-h" {
+    if av.len < 2 || cli::parse_common_flag(av[1]) == cli::CommonFlag.Help {
         print_usage();
         return;
     }

@@ -728,14 +728,29 @@ pure fn literal_is_single_line(s: const u8[:]) -> bool {
     return s.len > 0 && find_byte(s, '\n') < 0 && find_byte(s, '\r') < 0;
 }
 
+pure fn is_plain_regex_literal(s: const u8[:]) -> bool {
+    if !literal_is_single_line(s) { return false; }
+    for b in s {
+        if b == '.' || b == '*' || b == '+' || b == '?' || b == '(' || b == ')' ||
+           b == '[' || b == ']' || b == '{' || b == '}' || b == '|' || b == '^' ||
+           b == '$' || b == '\\' {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn compile_grep_pattern(pat: const u8[:], opts: GrepOpts, err: u8[>..]&) -> regex::Regex, u8[>..], bool {
     var needle: u8[>..] = [];
     if opts.list_files {
-        return regex::compile("", err), needle, true;
+        return regex::nothing(), needle, true;
     }
-    if opts.fixed && !opts.ignore_case && !opts.word_regexp && literal_is_single_line(pat) {
+    if !opts.ignore_case && !opts.word_regexp &&
+       ((opts.use_literal && literal_is_single_line(pat)) ||
+        (opts.fixed && literal_is_single_line(pat)) ||
+        (!opts.fixed && is_plain_regex_literal(pat))) {
         needle.append(pat);
-        return regex::compile("", err), needle, true;
+        return regex::nothing(), needle, true;
     }
     var full: u8[>..] = [];
     if opts.ignore_case { full.append("(?i)"); }
@@ -844,8 +859,8 @@ fn walk_and_search_dir<Z, G>(root_full: const u8[:], root_rel: const u8[:], star
         off += pat_len;
 
         var err: u8[>..] = [];
-        var re, needle, ok_re = compile_grep_pattern(pat, init.opts, err);
         var opts = init.opts;
+        var re, needle, ok_re = compile_grep_pattern(pat, init.opts, err);
         if needle.len > 0 { opts.use_literal = true; }
         else if ok_re { opts.can_match_nl = regex_can_match_nl(re); }
 
@@ -1503,72 +1518,59 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
     var dbuf:  u8[>..] = [];
     var out:   u8[>..] = [];
     var total: i64     = 0;
+    var out_hits: i64  = 0;
+    let flush_thresh: i64 = 4096;
     if opts.search_zip {
         var zdec = zstd::ZstdDec { .. };
         var gdec = gzip::GzipDec { .. };
         for i in 0..seeds.len {
+            if cap.truncated && (!opts.cas_spill || cap.spill_capped) { break; }
             let s = seeds[i];
             let full = seed_text[s.full_off..s.full_off + s.full_len];
             let rel = seed_text[s.rel_off..s.rel_off + s.rel_len];
-            if s.kind == 'f' {
-                total += process_file(full, opts, re, needle, zdec, gdec, fbuf, dbuf, out);
+            let dh = if s.kind == 'f' {
+                process_file(full, opts, re, needle, zdec, gdec, fbuf, dbuf, out)
             } else {
-                total += walk_and_search_dir(full, rel, s.depth, root_gi, gf, opts, re, needle,
-                                             zdec, gdec, fbuf, dbuf, out);
+                walk_and_search_dir(full, rel, s.depth, root_gi, gf, opts, re, needle,
+                                    zdec, gdec, fbuf, dbuf, out)
+            };
+            total += dh;
+            out_hits += dh;
+            if out.len >= flush_thresh || (cap.max_total >= 0 && total >= cap.max_total) {
+                cap_emit_chunk(cap, out[..], out_hits, opts);
+                out.clear();
+                out_hits = 0;
             }
         }
     } else {
         var dz: u8 = 0;
         var dg: u8 = 0;
         for i in 0..seeds.len {
+            if cap.truncated && (!opts.cas_spill || cap.spill_capped) { break; }
             let s = seeds[i];
             let full = seed_text[s.full_off..s.full_off + s.full_len];
             let rel = seed_text[s.rel_off..s.rel_off + s.rel_len];
-            if s.kind == 'f' {
-                total += process_file(full, opts, re, needle, dz, dg, fbuf, dbuf, out);
+            let dh = if s.kind == 'f' {
+                process_file(full, opts, re, needle, dz, dg, fbuf, dbuf, out)
             } else {
-                total += walk_and_search_dir(full, rel, s.depth, root_gi, gf, opts, re, needle,
-                                             dz, dg, fbuf, dbuf, out);
+                walk_and_search_dir(full, rel, s.depth, root_gi, gf, opts, re, needle,
+                                    dz, dg, fbuf, dbuf, out)
+            };
+            total += dh;
+            out_hits += dh;
+            if out.len >= flush_thresh || (cap.max_total >= 0 && total >= cap.max_total) {
+                cap_emit_chunk(cap, out[..], out_hits, opts);
+                out.clear();
+                out_hits = 0;
             }
         }
     }
-    cap_emit_chunk(cap, out[..], total, opts);
+    if out.len > 0 || out_hits > 0 { cap_emit_chunk(cap, out[..], out_hits, opts); }
     return total;
 }
 
 fn print_help() {
-    write_stdout("ggrep — pure-Goose parallel search (AVX2 literal + DFA + O(N*M) PikeVM + in-proc .zst/.gz/.lz4)\n");
-    write_stdout("Usage: ggrep [OPTIONS] PATTERN [PATH...]\n");
-    write_stdout("Options:\n");
-    write_stdout("  -F, --fixed-strings       Treat pattern as a literal string\n");
-    write_stdout("  -i, --ignore-case         Case-insensitive search\n");
-    write_stdout("  -w, --word-regexp         Match whole words only\n");
-    write_stdout("  -n, --line-number         Show 1-based line numbers\n");
-    write_stdout("  -H, --with-filename       Always print file path\n");
-    write_stdout("  -h, --no-filename         Never print file path\n");
-    write_stdout("  -l, --files-with-matches  Print only paths of matching files\n");
-    write_stdout("  -c, --count               Print count of matching lines per file\n");
-    write_stdout("  -v, --invert-match        Select non-matching lines\n");
-    write_stdout("  -m, --max-count N         Stop after N matches per file\n");
-    write_stdout("  -A, --after-context N     Show N lines after each match\n");
-    write_stdout("  -B, --before-context N    Show N lines before each match\n");
-    write_stdout("  -C, --context N           Show N lines before and after each match\n");
-    write_stdout("      --max-columns N       Truncate emitted lines longer than N bytes\n");
-    write_stdout("      --max-total N         Stop globally after N matching lines\n");
-    write_stdout("      --max-bytes N         Stop globally after N output bytes\n");
-    write_stdout("  -z, --search-zip          Decompress .zst/.gz/.lz4 in-process\n");
-    write_stdout("  -a, --text                Search binary files\n");
-    write_stdout("  -g, --glob GLOB           Include/exclude (!GLOB) file glob\n");
-    write_stdout("  -d, --max-depth N         Maximum directory recursion depth\n");
-    write_stdout("  -j, --threads N           Number of worker threads\n");
-    write_stdout("  -e, --regexp PATTERN      Specify pattern explicitly (repeatable)\n");
-    write_stdout("      --files               Print each file that would be searched\n");
-    write_stdout("  -., --hidden              Search hidden files and directories\n");
-    write_stdout("  -u, --no-ignore           Do not respect .gitignore files\n");
-    write_stdout("      --json                Emit structured NDJSON agent output\n");
-    write_stdout("      --matrix              1-pass AVX2 FatTeddy multi-pattern hit matrix (1..64 -e patterns)\n");
-    write_stdout("      --cas-spill[=N]       Spill full output to .gfork/cas on overflow (default 8192 B)\n");
-    write_stdout("      --scrub               Redact PII/secrets with keyed-BLAKE3 tags before stdout\n");
+    write_stdout("ggrep — pure-Goose parallel search (AVX2 literal + DFA + O(N*M) PikeVM + in-proc .zst/.gz/.lz4)\nUsage: ggrep [OPTIONS] PATTERN [PATH...]\nOptions:\n  -F, --fixed-strings       Treat pattern as a literal string\n  -i, --ignore-case         Case-insensitive search\n  -w, --word-regexp         Match whole words only\n  -n, --line-number         Show 1-based line numbers\n  -H, --with-filename       Always print file path\n  -h, --no-filename         Never print file path\n  -l, --files-with-matches  Print only paths of matching files\n  -c, --count               Print count of matching lines per file\n  -v, --invert-match        Select non-matching lines\n  -m, --max-count N         Stop after N matches per file\n  -A, --after-context N     Show N lines after each match\n  -B, --before-context N    Show N lines before each match\n  -C, --context N           Show N lines before and after each match\n      --max-columns N       Truncate emitted lines longer than N bytes\n      --max-total N         Stop globally after N matching lines\n      --max-bytes N         Stop globally after N output bytes\n  -z, --search-zip          Decompress .zst/.gz/.lz4 in-process\n  -a, --text                Search binary files\n  -g, --glob GLOB           Include/exclude (!GLOB) file glob\n  -d, --max-depth N         Maximum directory recursion depth\n  -j, --threads N           Number of worker threads\n  -e, --regexp PATTERN      Specify pattern explicitly (repeatable)\n      --files               Print each file that would be searched\n  -., --hidden              Search hidden files and directories\n  -u, --no-ignore           Do not respect .gitignore files\n      --json                Emit structured NDJSON agent output\n      --matrix              1-pass AVX2 FatTeddy multi-pattern hit matrix (1..64 -e patterns)\n      --cas-spill[=N]       Spill full output to .gfork/cas on overflow (default 8192 B)\n      --scrub               Redact PII/secrets with keyed-BLAKE3 tags before stdout\n");
 }
 
 fn run_cli_paths<Z, G>(paths: const (const u8[:])[:], pat: const u8[:], opts: GrepOpts,
@@ -1774,6 +1776,64 @@ fn main() {
             paths.push("-");
         } else {
             paths.push(".");
+        }
+    }
+
+    // `53C-CLI-HONEST-PERF` (`dmax_superopt #12`): Win32 wildcard path-glob expansion (`ggrep pat dir/*.goose`).
+    var glob_pool: u8[>..] = [];
+    var glob_offs: i64[>..] = [];
+    var glob_lens: i64[>..] = [];
+    #if TARGET_OS == "windows" {
+        var expanded_any = false;
+        for p in paths {
+            if p != "-" && (find_byte(p, '*') >= 0 || find_byte(p, '?') >= 0) && !file_exists(p) && !is_dir(p) {
+                var sl: i64 = -1;
+                for si in 0..p.len { if p[si] == '/' || p[si] == '\\' { sl = si; } }
+                let dir_p: const u8[:] = if sl < 0 { "." }
+                                         else if sl == 0 { p[..1] }
+                                         else if sl == 2 && p[1] == ':' { p[..3] }
+                                         else { p[..sl] };
+                let pat_p: const u8[:] = if sl >= 0 { p[sl + 1..] } else { p };
+                var raw_d: u8[>..] = [];
+                var matched_here: i64 = 0;
+                if is_dir(dir_p) && read_dir_fast(dir_p, raw_d) {
+                    var dp: i64 = 0;
+                    var joined: u8[>..] = [];
+                    while dp < raw_d.len {
+                        let k = raw_d[dp]; dp += 1;
+                        let ns = dp;
+                        let z = find_byte(raw_d[ns..], 0);
+                        let ne = if z >= 0 { ns + z } else { raw_d.len };
+                        dp = if z >= 0 { ne + 1 } else { raw_d.len };
+                        let nm = raw_d[ns..ne];
+                        if nm.len > 0 && k != 'd' && fs::seg_glob_match(pat_p, nm) {
+                            joined.clear();
+                            if sl >= 0 { fs::join(joined, dir_p, nm); } else { joined.append(nm); }
+                            glob_offs.push(glob_pool.len);
+                            glob_lens.push(joined.len);
+                            glob_pool.append(joined[..]);
+                            matched_here += 1;
+                        }
+                    }
+                }
+                if matched_here > 0 {
+                    expanded_any = true;
+                } else {
+                    glob_offs.push(glob_pool.len);
+                    glob_lens.push(p.len);
+                    glob_pool.append(p);
+                }
+            } else {
+                glob_offs.push(glob_pool.len);
+                glob_lens.push(p.len);
+                glob_pool.append(p);
+            }
+        }
+        if expanded_any {
+            paths.clear();
+            for gi in 0..glob_offs.len {
+                paths.push(glob_pool[glob_offs[gi]..glob_offs[gi] + glob_lens[gi]]);
+            }
         }
     }
 

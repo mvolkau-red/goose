@@ -1,7 +1,7 @@
 // Stage 47B: Universal Pure-Goose Polyglot Bindgen CLI (`tools/bindgen.goose`).
 // Invoked via `goose bindgen <src.goose> --lang=<lang> --out <dir> [--prefix=<pfx>] [--lib=<name>]`.
 // Runs Stage-2 `#check #run` over `packages/gfork_bridge/glue.goose` (0 per-language C++ codegen in `src/`!).
-import os, fs, proc;
+import os, fs, proc, cli, json;
 import bind_emit from "../packages/gfork_bridge";
 
 fn print_usage() {
@@ -115,11 +115,15 @@ fn main() {
     var out_dir: u8[>..] = [];
     var prefix: u8[>..] = [];
     var lib_name: u8[>..] = [];
+    var as_json = false;
 
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--help" || a == "-h" { print_usage(); return; }
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help { print_usage(); return; }
+        else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; }
+        else if cf == cli::CommonFlag.FormatText { as_json = false; }
         else if a == "--lang" && i + 1 < av.len { lang.clear(); lang.append(av[i + 1]); i += 2; continue; }
         else if a.len > 7 && a[0..7] == "--lang=" { lang.clear(); lang.append(a[7..]); }
         else if (a == "--out" || a == "-o") && i + 1 < av.len { out_dir.clear(); out_dir.append(av[i + 1]); i += 2; continue; }
@@ -315,7 +319,17 @@ fn main() {
             exit(1);
         }
     }
-    print("goose bindgen: wrote ", abi_path[..]);
-    if extra_out.len > 0 { print(" + ", extra_out[..]); }
-    print("\n");
+    if as_json {
+        var jo: u8[>..] = [];
+        jo.append("{\"ok\":true,\"tool\":\"bindgen\",\"abi\":");
+        json::format_string(jo, abi_path[..]);
+        jo.append(",\"extra\":");
+        json::format_string(jo, extra_out[..]);
+        jo.append("}\n");
+        print(jo[..]);
+    } else {
+        print("goose bindgen: wrote ", abi_path[..]);
+        if extra_out.len > 0 { print(" + ", extra_out[..]); }
+        print("\n");
+    }
 }

@@ -81,7 +81,7 @@ pure extern fn ctz(x: u64) -> i64 ensures result >= 0 && result <= 64 = "gs_ctz"
 // with it.
 pure extern fn mul_hi(a: u64, b: u64) -> u64 = "gs_mul_hi";
 extern fn bits_detail::mul_wide(a: u64, b: u64, lo: u64&) -> u64 = "gs_mul_wide";
-fn mul_wide(a: u64, b: u64) -> u64, u64 {
+pure fn mul_wide(a: u64, b: u64) -> u64, u64 {
     var lo: u64 = 0;
     let hi = bits_detail::mul_wide(a, b, lo);
     return hi, lo;
@@ -94,12 +94,12 @@ fn mul_wide(a: u64, b: u64) -> u64, u64 {
 // adcs; no branch).
 extern fn bits_detail::add_carry(a: u64, b: u64, c: u64, k: u64&) -> u64 = "gs_add_carry";
 extern fn bits_detail::sub_borrow(a: u64, b: u64, c: u64, k: u64&) -> u64 = "gs_sub_borrow";
-fn add_carry(a: u64, b: u64, c: u64) -> u64, u64 {
+pure fn add_carry(a: u64, b: u64, c: u64) -> u64, u64 {
     var k: u64 = 0;
     let s = bits_detail::add_carry(a, b, c, k);
     return s, k;
 }
-fn sub_borrow(a: u64, b: u64, c: u64) -> u64, u64 {
+pure fn sub_borrow(a: u64, b: u64, c: u64) -> u64, u64 {
     var k: u64 = 0;
     let d = bits_detail::sub_borrow(a, b, c, k);
     return d, k;
@@ -125,21 +125,20 @@ pure fn u128_add(a: U128, b: U128) -> U128 {
     return U128 { lo: lo, hi: a.hi + b.hi + c };
 }
 pure fn u128_add_checked(a: U128, b: U128) -> U128, bool {
-    let lo = a.lo + b.lo;
-    let c: u64 = if lo < a.lo { 1 } else { 0 };
-    let h1 = a.hi + b.hi;
-    let ov1 = h1 < a.hi;
-    let hi = h1 + c;
-    let ov2 = hi < h1;
-    return U128 { lo: lo, hi: hi }, !(ov1 || ov2);
+    let lo, c1 = add_carry(a.lo, b.lo, 0);
+    let hi, c2 = add_carry(a.hi, b.hi, c1);
+    return U128 { lo: lo, hi: hi }, c2 == 0;
 }
 pure fn u128_sub(a: U128, b: U128) -> U128 {
-    let bw: u64 = if a.lo < b.lo { 1 } else { 0 };
-    return U128 { lo: a.lo - b.lo, hi: a.hi - b.hi - bw };
+    let lo, bw = sub_borrow(a.lo, b.lo, 0);
+    let hi, _ = sub_borrow(a.hi, b.hi, bw);
+    return U128 { lo: lo, hi: hi };
 }
 pure fn u128_sub_checked(a: U128, b: U128) -> U128, bool {
-    if u128_lt(a, b) { return U128 { lo: 0, hi: 0 }, false; }
-    return u128_sub(a, b), true;
+    let lo, bw1 = sub_borrow(a.lo, b.lo, 0);
+    let hi, bw2 = sub_borrow(a.hi, b.hi, bw1);
+    if bw2 != 0 { return U128 { lo: 0, hi: 0 }, false; }
+    return U128 { lo: lo, hi: hi }, true;
 }
 pure fn u128_mul(a: U128, b: U128) -> U128 {
     return U128 { lo: a.lo * b.lo, hi: mul_hi(a.lo, b.lo) + a.lo * b.hi + a.hi * b.lo };
@@ -748,7 +747,46 @@ const FIND_BYTE_FREQ: u8[256] = [
     2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
 ];
 
-// Byte-slice substring search using rarest-byte AVX2 `find_byte` (`memchr`) + second-rarest-byte filter.
+// Zero-C++ Muła 2-byte AVX2 filter for `find_bytes` (avoids circular `vsimd` import).
+#align(32)
+struct FindVec32 { v: u8[32] = [0; 32] }
+
+extern fn find_detail::load_u8(s: const u8&, o: FindVec32&) = "gs_v32_copy";
+extern fn find_detail::cmpeq_u8(a: const FindVec32&, b: const FindVec32&, o: FindVec32&) = "gs_v32_cmpeq_u8";
+extern fn find_detail::and_u8(a: const FindVec32&, b: const FindVec32&, o: FindVec32&) = "gs_v32_and_u8";
+extern fn find_detail::movemask_u8(a: const FindVec32&) -> u32 = "gs_v32_movemask_u8";
+
+pure simd fn find_bytes_pair_avx2(xs: const u8[:], sub: const u8[:], r1: i64, r2: i64, limit: i64) -> i64 {
+    if r1 < 0 || r2 < 0 || r1 >= sub.len || r2 >= sub.len || limit <= 0 || limit > xs.len - sub.len + 1 { return -1; }
+    let v1 = FindVec32 { v: [sub[r1]; 32] };
+    let v2 = FindVec32 { v: [sub[r2]; 32] };
+    var a1 = FindVec32 {};
+    var a2 = FindVec32 {};
+    var eq1 = FindVec32 {};
+    var eq2 = FindVec32 {};
+    var both = FindVec32 {};
+    var i: i64 = 0;
+    while i + 32 <= limit {
+        find_detail::load_u8(xs[i + r1], a1);
+        find_detail::load_u8(xs[i + r2], a2);
+        find_detail::cmpeq_u8(a1, v1, eq1);
+        find_detail::cmpeq_u8(a2, v2, eq2);
+        find_detail::and_u8(eq1, eq2, both);
+        var m = find_detail::movemask_u8(both);
+        while m != 0 {
+            let bit = ctz(m);
+            let cand = i + bit;
+            if cand < limit && cand + sub.len <= xs.len && xs[cand..cand + sub.len] == sub {
+                return cand;
+            }
+            m = m & (m - 1);
+        }
+        i += 32;
+    }
+    return -2 - i; // resume scalar/memchr tail at `i`
+}
+
+// Byte-slice substring search using rarest-2-byte Muła AVX2 filter (`>= 32B`) + `find_byte` tail.
 pure fn find_bytes(xs: const u8[:], sub: const u8[:]) -> at: i64 ensures -1 <= at && at <= xs.len {
     if sub.len == 0 { return 0; }
     if sub.len > xs.len { return -1; }
@@ -778,9 +816,19 @@ pure fn find_bytes(xs: const u8[:], sub: const u8[:]) -> at: i64 ensures -1 <= a
         }
     }
     if r1 < 0 || r1 >= sub.len || r2 < 0 || r2 >= sub.len { return -1; }
+    var i: i64 = 0;
+    if limit >= 32 {
+        let avx_hit = find_bytes_pair_avx2(xs, sub, r1, r2, limit);
+        if avx_hit >= 0 {
+            return if avx_hit <= xs.len { avx_hit } else { -1 };
+        }
+        if avx_hit <= -2 {
+            let tail_i = -(avx_hit + 2);
+            if tail_i > 0 && tail_i <= limit { i = tail_i; }
+        }
+    }
     let b1 = sub[r1];
     let b2 = sub[r2];
-    var i: i64 = 0;
     while i < limit {
         let hit = find_byte(xs[i + r1..limit + r1], b1);
         if hit < 0 || hit >= limit - i { return -1; }

@@ -534,13 +534,13 @@ fn main() {
         let a = av[i];
         let cf = cli::parse_common_flag(a);
         if cf == cli::CommonFlag.Help {
-            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|oneline|--json] [--profile=<jsonl>] [--profile-cmd=<bin args>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--fail-metal-oracle] [--max-fallbacks=<N>] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
+            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|agent|oneline|--json] [--profile=<jsonl>] [--profile-cmd=<bin args>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--fail-metal-oracle] [--max-fallbacks=<N>] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
             return;
         }
         if cf == cli::CommonFlag.FormatJson { as_json = true; as_oneline = false; i += 1; continue; }
-        if a == "--format=oneline" { as_oneline = true; as_json = false; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatAgent || a == "--format=oneline" { as_oneline = true; as_json = false; i += 1; continue; }
         if cf == cli::CommonFlag.FormatText { as_json = false; as_oneline = false; i += 1; continue; }
-        if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
+        if cf == cli::CommonFlag.SelfTest { self_test = true; i += 1; continue; }
         if a == "--asm" { use_asm = true; i += 1; continue; }
         if a == "--verify-gates" { verify_gates = true; i += 1; continue; }
         if a == "--fail-on-vec-missed" { verify_gates = true; fail_vec = true; i += 1; continue; }

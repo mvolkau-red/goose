@@ -575,9 +575,7 @@ var names_ht_slots: i64[>..] = [];
 var names_ht_hash:  u64[>..] = [];
 
 pure fn name_fnv1a(s: const u8[:]) -> u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for c in s { h ^= c; h *= 0x100000001b3; }
-    return h;
+    return fnv1a_64(s);
 }
 
 fn names_ht_rehash(new_cap: i64) {

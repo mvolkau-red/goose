@@ -73,12 +73,8 @@ root struct CertAdmitPolicy {
 }
 
 fn cert_hex_encode(src: const u8[:], out: u8[>..]&) {
-    let hex = "0123456789abcdef";
     out.clear();
-    for b in src {
-        out.push(hex[((b >> 4) & 15) as i64]);
-        out.push(hex[(b & 15) as i64]);
-    }
+    binary::append_hex(out, src);
 }
 
 pure fn cert_is_hex64(s: const u8[:]) -> bool {

@@ -8,7 +8,7 @@
 // vacuous SW==SW), verifies bit-exact parity across all 7 accelerated leaves, and persists a
 // canonical `gfork.receipt.v1` receipt in `.gfork/cas`.
 
-import std, os, proc, vsimd, blake3, crypto, ct_sort, zstd, gzip, gfork_columns, cas, json, prof, tla.tla_text;
+import std, os, proc, vsimd, blake3, crypto, ct_sort, zstd, gzip, gfork_columns, cas, json, prof, cli, tla.tla_text;
 import gfork_opt;
 #import checks;
 
@@ -440,10 +440,15 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: verify_hw_leaves [--self-bin <exe>] [--cas-dir <dir>] [--no-cache] [--format=text|json|agent|--json] [--self-test]\n");
+            return;
+        }
         if a == "--child" { is_child = true; i += 1; continue; }
-        if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
-        if a == "--format=json" || a == "--json" { as_json = true; i += 1; continue; }
-        if a == "--format=text" { as_json = false; i += 1; continue; }
+        if cf == cli::CommonFlag.SelfTest { self_test = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatText { as_json = false; i += 1; continue; }
         if a == "--no-cache" { no_cache = true; i += 1; continue; }
         if a == "--self-bin" {
             if i + 1 >= av.len { eprint("verify_hw_leaves: --self-bin requires a path"); exit(2); }

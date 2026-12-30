@@ -7,7 +7,7 @@
 // `sim` trace conformance, Stage 2/3 Z3 refinement injection, and LSP inline badges.
 namespace spec;
 
-import std, os, comptime, sim, trace_ir, app;
+import std, os, comptime, sim, trace_ir, app, json;
 
 // ---- Declarative `@spec::*` typed verification note descriptors ----
 struct ModelNote {
@@ -604,19 +604,7 @@ fn trace_step<M>(mon: TraceMonitor<M>&, em: Emitter<M>&, observed: M, action_fil
 
 // ---- Unified `text` / `json` / `sarif` verdict formatting ----
 fn json_esc_into(out: u8[>..]&, s: const u8[:]) {
-    for c in s {
-        if c == '"' { out.append("\\\""); }
-        else if c == '\\' { out.append("\\\\"); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c < 32 {
-            let hex = "0123456789abcdef";
-            out.append("\\u00");
-            out.push(hex[(c >> 4) & 15]);
-            out.push(hex[c & 15]);
-        } else { out.push(c); }
-    }
+    json::format_escaped(out, s);
 }
 
 fn format_verdict(out: u8[>..]&, model_name: const u8[:], rep: const VerifyReport&, fmt: const u8[:]) {

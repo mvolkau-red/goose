@@ -985,8 +985,7 @@ const HPACK_REV_SLOTS: u8[64] = [
 
 pure fn hpack_static_index(name: const u8[:]) -> i64 {
     if name.len < 3 || name.len > 27 { return 0; }
-    var h: u64 = 0xcbf29ce484222325;
-    for b in name { h = (h ^ b) * 0x100000001b3; }
+    let h = fnv1a_64(name);
     let bkt = ((h >> 58) & 63) as! i64;
     let p = HPACK_REV_PILOTS[bkt] as u64;
     let sl = ((h ^ (p * 0x517cc1b727220a95)) & 63) as! i64;

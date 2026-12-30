@@ -7,7 +7,7 @@
 // Roc (`Gfork.roc`, `hosted [...]`) bindings matching Gfork's exact C-ABI.
 namespace gfork_glue;
 
-import std, comptime, os;
+import std, comptime, os, json;
 
 pure fn trim_ws(s: const u8[:]) -> const u8[:] {
     var a: i64 = 0;
@@ -1053,21 +1053,7 @@ fn write_wasm_glue(js_path: const u8[:], dts_path: const u8[:], wit_path: const 
 // ---- Stage 47B: Canonical `gfork_abi.v1` JSON Emitter (Zero Per-Language C++ in `src/`) ----
 
 fn append_json_escaped(out: u8[>..]&, s: const u8[:]) {
-    for b in s {
-        if b == '\\' { out.append("\\\\"); }
-        else if b == '"' { out.append("\\\""); }
-        else if b == '\n' { out.append("\\n"); }
-        else if b == '\r' { out.append("\\r"); }
-        else if b == '\t' { out.append("\\t"); }
-        else if b < 32 {
-            let hx = "0123456789abcdef";
-            out.append("\\u00");
-            out.push(hx[((b >> 4) & 15) as i64]);
-            out.push(hx[(b & 15) as i64]);
-        } else {
-            out.push(b);
-        }
-    }
+    json::format_escaped(out, s);
 }
 
 pure fn strip_ref_const(raw: const u8[:]) -> const u8[:] {

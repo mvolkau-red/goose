@@ -1852,22 +1852,7 @@ fn print_state(i: i64) {
 }
 
 fn json_escape_into(out: u8[>..]&, s: const u8[:]) {
-    let hex = "0123456789abcdef";
-    out.push('"');
-    for c in s {
-        if c == '"' { out.append("\\\""); }
-        else if c == '\\' { out.append("\\\\"); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c < 32 {
-            out.append("\\u00");
-            out.push(hex[(c >> 4) as i64]);
-            out.push(hex[(c & 15) as i64]);
-        }
-        else { out.push(c); }
-    }
-    out.push('"');
+    json::format_string(out, s);
 }
 
 var verdict_line: i64 = 1;

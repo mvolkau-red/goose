@@ -12,7 +12,7 @@
 //   goose run tools/dr_gameday.goose -- --selftest
 //   goose run tools/dr_gameday.goose -- --out <receipt.json> --pub-out <pub.pem> [--sla-ttfw-ms 5000] [--sla-e2e-ms 60000]
 //   goose run tools/dr_gameday.goose -- --verify <receipt.json> --pub <pub.pem> [--allow-failed]
-import std, os, json, base64, blake3, cas, tls_crypto, gfork_prism, gfork_opt;
+import std, os, binary, json, base64, blake3, cas, tls_crypto, gfork_prism, gfork_opt, cli;
 
 const DR_RECEIPT_SCHEMA: const u8[:] = "gfork.dr_receipt.v2";
 
@@ -40,12 +40,8 @@ struct TierRtoCert {
 }
 
 fn hex_encode(src: const u8[:], out: u8[>..]&) {
-    let hex = "0123456789abcdef";
     out.clear();
-    for b in src {
-        out.push(hex[((b >> 4) & 15) as i64]);
-        out.push(hex[(b & 15) as i64]);
-    }
+    binary::append_hex(out, src);
 }
 
 // Calibrates a 7-state compositional DR recovery IMDP for a dataset of `dataset_gb` GB:
@@ -385,11 +381,15 @@ fn main() {
     var sla_e2e_ms: i64 = 60000;
     var i: i64 = 1;
     while i < av.len {
-        if av[i] == "--selftest" || av[i] == "--self-test" {
+        let cf = cli::parse_common_flag(av[i]);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: dr_gameday [--self-test] [--format=text|json|agent] [--out <receipt.json> --pub-out <pub.pem> | --verify <receipt.json> --pub <pub.pem> [--allow-failed]]\n");
+            return;
+        } else if cf == cli::CommonFlag.SelfTest {
             do_selftest = true;
-        } else if av[i] == "--format=json" || av[i] == "--json" {
+        } else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent {
             as_json = true;
-        } else if av[i] == "--format=text" {
+        } else if cf == cli::CommonFlag.FormatText {
             as_json = false;
         } else if av[i] == "--allow-failed" {
             allow_failed = true;

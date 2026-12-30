@@ -815,6 +815,8 @@ GS_API int64_t gs_os_child_kill(int64_t h);
 GS_API int64_t gs_os_child_kill_tree(int64_t h);
 GS_API int64_t gs_os_proc_peak_rss_kib(int64_t target_pid);
 GS_API uint8_t gs_os_proc_cpu_ticks(int64_t target_pid, int64_t *utime_out, int64_t *stime_out);
+GS_API int64_t gs_os_try_write_stdout(sl_u8 s);
+GS_API int32_t gs_os_try_flush_stdout(void);
 GS_API void gs_os_write_stdout(sl_u8 s);
 GS_API void gs_os_write_stderr(sl_u8 s);
 GS_API void gs_os_flush_stdout(void);

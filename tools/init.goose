@@ -1,5 +1,5 @@
 // Stage 50C (`CP-198`) + Stage 53A (`CP-210b`): Zero-ceremony `goose init` + minimalist 3-root-entry `--agentic`!
-import std, os, fs, cli, cas;
+import std, os, fs, cli, cas, json;
 
 #import_file "../.agents/skills/gfork-cli/SKILL.md" as EMBED_SKILL_GFORK_CLI;
 #import_file "../.agents/skills/tla-review/SKILL.md" as EMBED_SKILL_TLA_REVIEW;
@@ -181,10 +181,14 @@ fn main() {
     var with_skills = false;
     var global_skills = false;
     var has_dir = false;
+    var as_json = false;
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if cli::parse_common_flag(a) == cli::CommonFlag.Help { print_usage(); return; }
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help { print_usage(); return; }
+        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatText { as_json = false; i += 1; continue; }
         if a == "--force" || a == "-f" { force = true; i += 1; continue; }
         if a == "--agentic" { agentic = true; i += 1; continue; }
         if a == "--skills" { agentic = true; with_skills = true; i += 1; continue; }
@@ -251,5 +255,15 @@ fn main() {
         if !ok_a { eprint("goose init --agentic: failed writing agentic scaffold"); exit(1); }
         created += ac;
     }
-    print("goose init: initialized `", name[..], "` in `", dir[..], "` (", created, " file(s) written)");
+    if as_json {
+        var jo: u8[>..] = [];
+        jo.append("{\"ok\":true,\"tool\":\"init\",\"name\":");
+        json::format_string(jo, name[..]);
+        jo.append(",\"dir\":");
+        json::format_string(jo, dir[..]);
+        format(jo, ",\"created\":", created, "}");
+        print(jo[..]);
+    } else {
+        print("goose init: initialized `", name[..], "` in `", dir[..], "` (", created, " file(s) written)");
+    }
 }

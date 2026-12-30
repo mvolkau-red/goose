@@ -9,7 +9,7 @@
 //   goose run tools/evidence_bundle.goose -- --selftest
 //   goose run tools/evidence_bundle.goose -- --emit <target.goose> --out <bundle.json> --pub-out <pub.pem> [--doc-digest <doc.blake3>] [--asm-verify] [--goose <bin>] [--cas-store] [--require-pass]
 //   goose run tools/evidence_bundle.goose -- --verify <bundle.json> (--pub <pub.pem> | --allow-unpinned) [--allow-failed]
-import std, os, proc, time, json, base64, blake3, tls_crypto, merkle_log, cas, doc, gfork_cluster;
+import std, os, proc, time, binary, json, base64, blake3, tls_crypto, merkle_log, cas, doc, gfork_cluster, cli;
 
 fn hex_to_bytes(h: const u8[:], dst: u8[:]) -> bool {
     if h.len != dst.len * 2 { return false; }
@@ -63,12 +63,8 @@ root struct EvidenceEnvelope {
 }
 
 fn hex_encode(src: const u8[:], out: u8[>..]&) {
-    let hex = "0123456789abcdef";
     out.clear();
-    for b in src {
-        out.push(hex[((b >> 4) & 15) as i64]);
-        out.push(hex[(b & 15) as i64]);
-    }
+    binary::append_hex(out, src);
 }
 
 pure fn is_lower_hex(s: const u8[:], want_len: i64) -> bool {
@@ -1218,10 +1214,19 @@ fn main() {
     var require_pass = false;
     var asm_verify = false;
     var do_selftest = false;
+    var as_json = false;
     var i: i64 = 1;
     while i < av.len {
-        if av[i] == "--selftest" || av[i] == "--self-test" {
+        let cf = cli::parse_common_flag(av[i]);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: evidence_bundle [--self-test | --emit <file> --out <json> [--asm-verify] [--goose <bin>] | --verify <bundle.json> (--pub <pub.pem> | --allow-unpinned)] [--format=text|json|agent]\n");
+            return;
+        } else if cf == cli::CommonFlag.SelfTest {
             do_selftest = true;
+        } else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent {
+            as_json = true;
+        } else if cf == cli::CommonFlag.FormatText {
+            as_json = false;
         } else if av[i] == "--asm-verify" {
             asm_verify = true;
         } else if av[i] == "--allow-unpinned" {
@@ -1485,5 +1490,9 @@ fn main() {
         write_stderr(str("evidence_bundle --self-test: FAIL (", cerr_st[..], ")\n")[..]);
         exit(1);
     }
-    print("evidence_bundle: --self-test PASS (bundle + 5/5 planted-fault .note.gfork.cert rejections)");
+    if as_json {
+        print("{\"schema\":\"gfork.evidence.v2\",\"self_test\":true,\"ok\":true}");
+    } else {
+        print("evidence_bundle: --self-test PASS (bundle + 5/5 planted-fault .note.gfork.cert rejections)");
+    }
 }

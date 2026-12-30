@@ -9675,6 +9675,8 @@ GS_API int64_t gs_os_child_kill(int64_t h);
 GS_API int64_t gs_os_child_kill_tree(int64_t h);
 GS_API int64_t gs_os_proc_peak_rss_kib(int64_t target_pid);
 GS_API uint8_t gs_os_proc_cpu_ticks(int64_t target_pid, int64_t *utime_out, int64_t *stime_out);
+GS_API int64_t gs_os_try_write_stdout(sl_u8 s);
+GS_API int32_t gs_os_try_flush_stdout(void);
 GS_API void gs_os_write_stdout(sl_u8 s);
 GS_API void gs_os_write_stderr(sl_u8 s);
 GS_API void gs_os_flush_stdout(void);
@@ -9750,10 +9752,10 @@ GS_API uint64_t gs_os_shared_page_from_static(sl_u8 s);
 GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path);
 GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager);
 GS_API void gs_os_shared_page_advise_willneed(uint64_t h);
-GS_API uint64_t gs_os_shared_page_add_refs(uint64_t h, int64_t n);
-GS_API uint64_t gs_os_shared_page_clone(uint64_t h);
 )GSRT"
-R"GSRT(GS_API void gs_os_shared_page_release(uint64_t h);
+R"GSRT(GS_API uint64_t gs_os_shared_page_add_refs(uint64_t h, int64_t n);
+GS_API uint64_t gs_os_shared_page_clone(uint64_t h);
+GS_API void gs_os_shared_page_release(uint64_t h);
 GS_API int64_t gs_os_shared_page_kind(uint64_t h);
 GS_API uint64_t gs_os_shared_page_release_fn(void);
 GS_API uint64_t gs_os_shared_page_ptr(uint64_t h);
@@ -11132,7 +11134,7 @@ static int gs_os_replace(const wchar_t *from, const wchar_t *to) {
     for (DWORD wait = 0;; wait = wait ? wait * 2 : 1) {
         if (MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 1;
         DWORD e = GetLastError(), a = GetFileAttributesW(to);
-        if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) || wait > 512 ||
+        if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION) || wait > 512 ||
             (a != INVALID_FILE_ATTRIBUTES && (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))))
             return 0;
         Sleep(wait);
@@ -11919,6 +11921,10 @@ static uint8_t gs_os_read_dir_du_fd_impl(int fd, gs_rref dirs_out, int64_t *byte
                                          int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out) {
     char buf[32768];
     int64_t tot_b = 0, tot_d = 0, tot_f = 0;
+    struct stat dst;
+    if (fstat(fd, &dst) == 0 && S_ISDIR(dst.st_mode) && dst.st_blocks > 0) {
+        tot_d += (int64_t)dst.st_blocks * 512;
+    }
     int ok = 1;
     for (;;) {
         long nr = syscall(SYS_getdents64, fd, buf, (size_t)sizeof buf);
@@ -12487,6 +12493,10 @@ R"GSRT(GS_API uint8_t gs_os_read_dir_du(sl_u8 path, gs_rref dirs_out, int64_t *b
     DIR *d = opendir(p);
     if (!d) return 0;
     int64_t tot_b = 0, tot_d = 0, tot_f = 0;
+    struct stat dst;
+    if (lstat(p, &dst) == 0 && S_ISDIR(dst.st_mode) && dst.st_blocks > 0) {
+        tot_d += (int64_t)dst.st_blocks * 512;
+    }
     int ok = 1;
     for (;;) {
         errno = 0;
@@ -12680,6 +12690,38 @@ R"GSRT(static DWORD WINAPI gs_win_stdin_feeder(LPVOID p) {
     return 0;
 }
 #endif
+
+)GSRT"
+R"GSRT(static void gs_os_ignore_sigpipe_once(void) {
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__) && !defined(GS_HOSTED_LIB)
+    static volatile int gs_sp_state = 0; /* 0=init, 1=installing, 2=done */
+    if (gs_sp_state == 2) return;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__sync_bool_compare_and_swap(&gs_sp_state, 0, 1)) {
+        signal(SIGPIPE, SIG_IGN);
+        __sync_synchronize();
+        gs_sp_state = 2;
+    } else {
+        while (gs_sp_state != 2) { __sync_synchronize(); }
+    }
+#else
+    signal(SIGPIPE, SIG_IGN);
+    gs_sp_state = 2;
+#endif
+#endif
+}
+
+)GSRT"
+R"GSRT(static int gs_os_is_epipe_err(void) {
+#if defined(_WIN32)
+    DWORD e = GetLastError();
+    return (e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA || errno == EPIPE);
+#elif !defined(__wasi__) && !defined(__wasm__)
+    return (errno == EPIPE);
+#else
+    return 0;
+#endif
+}
 
 )GSRT"
 R"GSRT(static int64_t gs_os_exec_core(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, sl_u8 stdin_buf,
@@ -12881,10 +12923,8 @@ R"GSRT(static int64_t gs_os_exec_core(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, 
         free(argv);
         return -1;
     }
-#ifndef GS_HOSTED_LIB
 )GSRT"
-R"GSRT(    if (has_stdin) signal(SIGPIPE, SIG_IGN);
-#endif
+R"GSRT(    if (has_stdin) gs_os_ignore_sigpipe_once();
     pid_t pid = fork();
     if (pid < 0) {
         if (has_stdin) { close(inp[0]); close(inp[1]); }
@@ -13358,18 +13398,45 @@ R"GSRT(GS_API int64_t gs_os_spawn_ex(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, u
     memset(&pi, 0, sizeof pi);
     wchar_t *envblk = gs_win_build_env(env_nul);
     HANDLE job = NULL;
-#ifndef __TINYC__
-    job = CreateJobObjectW(NULL, NULL);
-    if (job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
-        memset(&jeli, 0, sizeof(jeli));
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
-            CloseHandle(job);
-            job = NULL;
+    typedef HANDLE (WINAPI *gs_cjo_fn)(LPSECURITY_ATTRIBUTES, LPCWSTR);
+    typedef BOOL   (WINAPI *gs_sijo_fn)(HANDLE, int, LPVOID, DWORD);
+    typedef BOOL   (WINAPI *gs_apjo_fn)(HANDLE, HANDLE);
+    HMODULE k32_j = GetModuleHandleW(L"kernel32.dll");
+    gs_cjo_fn  fn_cjo  = k32_j ? (gs_cjo_fn)GetProcAddress(k32_j, "CreateJobObjectW") : NULL;
+    gs_sijo_fn fn_sijo = k32_j ? (gs_sijo_fn)GetProcAddress(k32_j, "SetInformationJobObject") : NULL;
+    gs_apjo_fn fn_apjo = k32_j ? (gs_apjo_fn)GetProcAddress(k32_j, "AssignProcessToJobObject") : NULL;
+    if (fn_cjo && fn_sijo && fn_apjo) {
+        job = fn_cjo(NULL, NULL);
+        if (job) {
+            /* Layout-exact JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9) for MSVC/Clang/MinGW/TCC. */
+            typedef struct {
+                int64_t  PerProcessUserTimeLimit;
+                int64_t  PerJobUserTimeLimit;
+                DWORD    LimitFlags;
+                SIZE_T   MinimumWorkingSetSize;
+                SIZE_T   MaximumWorkingSetSize;
+                DWORD    ActiveProcessLimit;
+                ULONG_PTR Affinity;
+                DWORD    PriorityClass;
+                DWORD    SchedulingClass;
+            } gs_win_jbli;
+            typedef struct {
+                gs_win_jbli BasicLimitInformation;
+                uint64_t    IoInfo[6];
+                SIZE_T      ProcessMemoryLimit;
+                SIZE_T      JobMemoryLimit;
+                SIZE_T      PeakProcessMemoryUsed;
+                SIZE_T      PeakJobMemoryUsed;
+            } gs_win_jeli;
+            gs_win_jeli jeli;
+            memset(&jeli, 0, sizeof(jeli));
+            jeli.BasicLimitInformation.LimitFlags = 0x2000u; /* JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE */
+            if (!fn_sijo(job, 9, &jeli, (DWORD)sizeof(jeli))) {
+                CloseHandle(job);
+                job = NULL;
+            }
         }
     }
-#endif
     DWORD cflags = (envblk ? CREATE_UNICODE_ENVIRONMENT : 0) | (job ? CREATE_SUSPENDED : 0);
     BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, cflags, envblk, cwdp, &si, &pi);
     free(envblk);
@@ -13385,15 +13452,13 @@ R"GSRT(GS_API int64_t gs_os_spawn_ex(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, u
         free(ch);
         return 0;
     }
-#ifndef __TINYC__
     if (job) {
-        if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        if (!fn_apjo(job, pi.hProcess)) {
             CloseHandle(job);
             job = NULL;
         }
         ResumeThread(pi.hThread);
     }
-#endif
     CloseHandle(pi.hThread);
     ch->proc = pi.hProcess;
     ch->in_w = in_w;
@@ -13409,7 +13474,6 @@ R"GSRT(GS_API int64_t gs_os_spawn_ex(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, u
     ch->in_w = -1;
     ch->out_r = -1;
     ch->err_r = -1;
-    signal(SIGPIPE, SIG_IGN);
     char *abuf = (char *)malloc((size_t)argv_nul.len + 1);
     if (!abuf) { free(ch); return 0; }
     memcpy(abuf, argv_nul.data, (size_t)argv_nul.len);
@@ -13486,7 +13550,8 @@ R"GSRT(GS_API int64_t gs_os_spawn_ex(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, u
         if (pout[0] > 2) close(pout[0]);
         if (pout[1] > 2) close(pout[1]);
         if (perr[0] > 2) close(perr[0]);
-        if (perr[1] > 2) close(perr[1]);
+)GSRT"
+R"GSRT(        if (perr[1] > 2) close(perr[1]);
         if (out_fd > 2 && out_fd != pout[1]) close(out_fd);
         if (capture_stderr && err_fd > 2 && err_fd != perr[1]) close(err_fd);
         if (has_cwd && chdir(cwd_c) != 0) _exit(127);
@@ -13529,6 +13594,7 @@ R"GSRT(GS_API int64_t gs_os_child_write(int64_t h, sl_u8 data) {
     return (int64_t)wrote;
 #else
     if (ch->in_w < 0) return -1;
+    gs_os_ignore_sigpipe_once();
     ssize_t n;
     do {
         n = write(ch->in_w, data.data, (size_t)data.len);
@@ -13737,11 +13803,12 @@ R"GSRT(static int64_t gs_os_child_finish(int64_t h, int do_kill, int kill_tree) 
     if (ch->out_r) CloseHandle(ch->out_r);
     if (ch->err_r) CloseHandle(ch->err_r);
     if (do_kill) {
-#ifndef __TINYC__
-        if (kill_tree && ch->job) TerminateJobObject(ch->job, 1);
-#else
-        (void)kill_tree;
-#endif
+        if (kill_tree && ch->job) {
+            typedef BOOL (WINAPI *gs_tjo_fn)(HANDLE, UINT);
+            HMODULE k32_t = GetModuleHandleW(L"kernel32.dll");
+            gs_tjo_fn fn_tjo = k32_t ? (gs_tjo_fn)GetProcAddress(k32_t, "TerminateJobObject") : NULL;
+            if (fn_tjo) fn_tjo(ch->job, 1);
+        }
         TerminateProcess(ch->proc, 1);
     }
     WaitForSingleObject(ch->proc, INFINITE);
@@ -13860,8 +13927,54 @@ R"GSRT(GS_API uint8_t gs_os_proc_cpu_ticks(int64_t target_pid, int64_t *utime_ou
 }
 
 )GSRT"
+R"GSRT(/* Returns bytes written on success, -2 on broken pipe (EPIPE), -1 on other I/O error. */
+GS_API int64_t gs_os_try_write_stdout(sl_u8 s) {
+    if (s.len <= 0) return 0;
+    gs_os_ignore_sigpipe_once();
+    size_t off = 0;
+    size_t rem = (size_t)s.len;
+    while (rem > 0) {
+        errno = 0;
+        size_t n = fwrite(s.data + off, 1, rem, stdout);
+        off += n;
+        rem -= n;
+        if (rem == 0) break;
+        if (ferror(stdout)) {
+            int ep = gs_os_is_epipe_err();
+            int ein = (errno == EINTR);
+            clearerr(stdout);
+            if (ein) continue;
+            return ep ? -2 : -1;
+        }
+        return -1;
+    }
+    return (int64_t)off;
+}
+
+)GSRT"
+R"GSRT(/* Returns 1 on success, -1 on broken pipe (EPIPE), 0 on other I/O error. */
+GS_API int32_t gs_os_try_flush_stdout(void) {
+    gs_os_ignore_sigpipe_once();
+    for (;;) {
+        errno = 0;
+        if (fflush(stdout) == 0 && !ferror(stdout)) return 1;
+        int ep = gs_os_is_epipe_err();
+        int ein = (errno == EINTR);
+        clearerr(stdout);
+        if (ein) continue;
+        return ep ? -1 : 0;
+    }
+}
+
+)GSRT"
 R"GSRT(GS_API void gs_os_write_stdout(sl_u8 s) {
-    if (s.len > 0) fwrite(s.data, 1, (size_t)s.len, stdout);
+    if (s.len <= 0) return;
+    int64_t rc = gs_os_try_write_stdout(s);
+#ifndef GS_HOSTED_LIB
+    if (rc == -2) _exit(141);
+#else
+    (void)rc;
+#endif
 }
 
 )GSRT"
@@ -13870,7 +13983,14 @@ R"GSRT(GS_API void gs_os_write_stderr(sl_u8 s) {
 }
 
 )GSRT"
-R"GSRT(GS_API void gs_os_flush_stdout(void) { fflush(stdout); }
+R"GSRT(GS_API void gs_os_flush_stdout(void) {
+    int32_t rc = gs_os_try_flush_stdout();
+#ifndef GS_HOSTED_LIB
+    if (rc < 0) _exit(141);
+#else
+    (void)rc;
+#endif
+}
 
 )GSRT"
 R"GSRT(/* comptime.emit: the text a `#insert #run` splices in while the compiler runs

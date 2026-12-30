@@ -5,7 +5,7 @@
 // (`fma_k`, `simd_peak_gflops`), STLF width-mismatch, 64B split-load, `copy_nt`/1c/allcore DRAM Roofline,
 // 4 KiB STLB page-walk cliff, `pext_u64` Zen 1/2 microcode-cliff latency (`pext_cyc`), `par_fork_us`,
 // and host metadata (`vcpus`, `cpu_vendor`, real `/sys` L1/L2/L3, `thp_mode`, `rlimit_nofile`, `perf_event_paranoid`).
-import std, os, fs, json, prof, ilp, vsimd, cas;
+import std, os, fs, json, prof, ilp, vsimd, cas, cli;
 
 inline fn rd_u64_le(b: u8[:], off: i64) -> u64 {
     return load_le64(b, off);
@@ -320,9 +320,14 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--json" || a == "--format=json" { as_json = true; }
-        else if a == "--format=text" { as_json = false; }
-        else if a == "--self-test" || a == "--selftest" { self_test = true; }
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: metal_probe [--out <path>] [--self-test] [--format=text|json|agent|--json]\n");
+            return;
+        }
+        else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; }
+        else if cf == cli::CommonFlag.FormatText { as_json = false; }
+        else if cf == cli::CommonFlag.SelfTest { self_test = true; }
         else if a == "--out" {
             if i + 1 >= av.len { eprint("metal_probe: --out requires a path"); exit(2); }
             out_path.clear(); out_path.append(av[i + 1]); i += 1;

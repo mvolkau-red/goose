@@ -3446,8 +3446,10 @@ GOOSE_IMPL bool IsCKeyword(string_view n) {
 GOOSE_IMPL void TypeCheck::CheckExternSpec(FnSpec *spec) {
     auto sf = spec->sf;
     auto simd_pure = ast.StdlibFile(sf->line.fileidx) && sf->dylib.empty() &&
-                     (sf->cname.rfind("gs_v32_", 0) == 0 || sf->cname.rfind("gs_v16_", 0) == 0) &&
-                     sf->cname != "gs_v32_store_nt";
+                     (((sf->cname.rfind("gs_v32_", 0) == 0 || sf->cname.rfind("gs_v16_", 0) == 0) &&
+                       sf->cname != "gs_v32_store_nt") ||
+                      sf->cname == "gs_add_carry" || sf->cname == "gs_sub_borrow" ||
+                      sf->cname == "gs_mul_wide");
     if (!sf->ispure && !simd_pure) spec->effects |= sf->texteffects |= E_EXTERN;
     if (ast.packages[ast.filepkg[sf->line.fileidx]].main_thread_only)
         spec->effects |= E_MAIN_THREAD;

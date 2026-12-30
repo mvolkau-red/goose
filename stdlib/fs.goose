@@ -1016,3 +1016,94 @@ fn walk_fast(root: const u8[:], opts: WalkOpts, out: PathArena&) -> bool {
     append_packed_entries(local_out[..], out);
     return true;
 }
+
+// `53C-CLI-HONEST-PERF` (`EXP-BLSD-2`): Zero-C/zero-libgit2 lazy `git status --porcelain=v2 -z`
+// dirty-path collector. Emits NUL-terminated paths relative to `root` (stripping subdir prefix via
+// `git rev-parse --show-prefix`, expanding untracked dirs via `--untracked-files=all`, and optionally
+// emitting `<origPath>` on type-2 renames when `include_orig` is true). Fails closed (`false`) if not a git repo.
+fn git_dirty_paths(root: const u8[:], out_nul: u8[>..]&, include_orig: bool = false) -> bool {
+    out_nul.clear();
+    if root.len == 0 { return false; }
+    var pfx_av: u8[>..] = [];
+    pfx_av.append("git\0-C\0");
+    pfx_av.append(root);
+    pfx_av.append("\0rev-parse\0--show-prefix\0");
+    var pfx_raw: u8[>..] = [];
+    var pfx_err: u8[>..] = [];
+    if exec_raw(pfx_av[..], "", "", 15000, pfx_raw, pfx_err) != 0 { return false; }
+    var pfx_end = pfx_raw.len;
+    while pfx_end > 0 && (pfx_raw[pfx_end - 1] == '\n' || pfx_raw[pfx_end - 1] == '\r') { pfx_end -= 1; }
+    let pfx = pfx_raw[..pfx_end];
+
+    var argv: u8[>..] = [];
+    argv.append("git\0-C\0");
+    argv.append(root);
+    argv.append("\0status\0--porcelain=v2\0-z\0--untracked-files=all\0--\0.\0");
+    var raw: u8[>..] = [];
+    var err: u8[>..] = [];
+    let rc = exec_raw(argv[..], "", "", 15000, raw, err);
+    if rc != 0 { return false; }
+    var pos: i64 = 0;
+    while pos < raw.len {
+        let z = find_byte(raw[pos..], 0);
+        let end = if z < 0 { raw.len } else { pos + z };
+        let rec = raw[pos..end];
+        pos = if z < 0 { raw.len } else { end + 1 };
+        if rec.len < 3 || rec[1] != ' ' { continue; }
+        let kind = rec[0];
+        var path_slice = rec[0..0];
+        var orig_slice = rec[0..0];
+        if kind == '?' || kind == '!' {
+            path_slice = rec[2..];
+        } else if kind == '1' {
+            var sp: i64 = 0;
+            var pi: i64 = 0;
+            while pi < rec.len && sp < 8 {
+                if rec[pi] == ' ' { sp += 1; }
+                pi += 1;
+            }
+            if sp == 8 && pi < rec.len { path_slice = rec[pi..]; }
+        } else if kind == '2' {
+            var sp: i64 = 0;
+            var pi: i64 = 0;
+            while pi < rec.len && sp < 9 {
+                if rec[pi] == ' ' { sp += 1; }
+                pi += 1;
+            }
+            if sp == 9 && pi < rec.len { path_slice = rec[pi..]; }
+            if pos < raw.len {
+                let z2 = find_byte(raw[pos..], 0);
+                let end2 = if z2 < 0 { raw.len } else { pos + z2 };
+                orig_slice = raw[pos..end2];
+                pos = if z2 < 0 { raw.len } else { end2 + 1 };
+            }
+        } else if kind == 'u' {
+            var sp: i64 = 0;
+            var pi: i64 = 0;
+            while pi < rec.len && sp < 10 {
+                if rec[pi] == ' ' { sp += 1; }
+                pi += 1;
+            }
+            if sp == 10 && pi < rec.len { path_slice = rec[pi..]; }
+        }
+        if path_slice.len > 0 {
+            if pfx.len == 0 {
+                out_nul.append(path_slice);
+                out_nul.push(0);
+            } else if path_slice.len > pfx.len && path_slice[..pfx.len] == pfx {
+                out_nul.append(path_slice[pfx.len..]);
+                out_nul.push(0);
+            }
+        }
+        if include_orig && orig_slice.len > 0 {
+            if pfx.len == 0 {
+                out_nul.append(orig_slice);
+                out_nul.push(0);
+            } else if orig_slice.len > pfx.len && orig_slice[..pfx.len] == pfx {
+                out_nul.append(orig_slice[pfx.len..]);
+                out_nul.push(0);
+            }
+        }
+    }
+    return true;
+}

@@ -14,7 +14,7 @@
 //   goose run tools/verify_claims.goose -- <manifest.json> [--json]
 //   goose --verdict=claims --format=json foo.goose | goose run tools/verify_claims.goose -- --stdin [--json]
 
-import std, os, json, proc, cas, blake3, egraph, dictionary;
+import std, os, json, proc, cas, blake3, egraph, dictionary, cli;
 
 // Exact signed 128-bit integer `(hi: i64, lo: u64)` representing `hi * 2^64 + lo`.
 struct I128 {
@@ -116,9 +116,7 @@ pure fn is_all_zero_hex64(s: const u8[:]) -> bool {
 }
 
 pure fn hash_hex64(s: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for b in s { h = (h ^ b) * 1099511628211; }
-    return h;
+    return fnv1a_64(s);
 }
 
 fn cas_receipt_is_ok(key_hex: const u8[:], cas_dir: const u8[:],
@@ -1672,11 +1670,20 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--stdin" || a == "-" { use_stdin = true; }
-        else if a == "--json" || a == "--format=json" { as_json = true; }
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: verify_claims <manifest.json|--stdin> [--strict-no-extern-bce] [--format=text|json|agent|--json]");
+            print("       verify_claims --recheck-smt <smt_dir> [--manifest <manifest.json>] [--strict-no-extern-bce] [--solver <bin>] [--json]");
+            print("       verify_claims --verify-lrat <formula.cnf> <proof.lrat> [--json]");
+            print("       verify_claims --self-test [--json]");
+            print("       verify_claims --spec-diff <base-ref> [target.goose] [--json] [--fail-on-change]");
+            return;
+        } else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; }
+        else if cf == cli::CommonFlag.FormatText { as_json = false; }
+        else if cf == cli::CommonFlag.SelfTest { do_self_test = true; }
+        else if a == "--stdin" || a == "-" { use_stdin = true; }
         else if a == "--fail-on-change" { fail_on_change = true; }
         else if a == "--strict-no-extern-bce" { strict_no_extern_bce = true; }
-        else if a == "--self-test" || a == "--selftest" { do_self_test = true; }
         else if a == "--recheck-smt" && i + 1 < av.len {
             recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); i += 1;
         } else if a.len >= 14 && a[0..14] == "--recheck-smt=" {
@@ -1706,13 +1713,6 @@ fn main() {
             }
             spec_diff_ref.clear();
             spec_diff_ref.append(a[12..]);
-        } else if a == "--help" || a == "-h" {
-            print("Usage: verify_claims <manifest.json|--stdin> [--strict-no-extern-bce] [--json]");
-            print("       verify_claims --recheck-smt <smt_dir> [--manifest <manifest.json>] [--strict-no-extern-bce] [--solver <bin>] [--json]");
-            print("       verify_claims --verify-lrat <formula.cnf> <proof.lrat> [--json]");
-            print("       verify_claims --self-test [--json]");
-            print("       verify_claims --spec-diff <base-ref> [target.goose] [--json] [--fail-on-change]");
-            return;
         } else if a.len > 0 && a[0] == '-' {
             eprint("verify_claims: unknown option: ", a);
             exit(2);

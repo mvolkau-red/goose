@@ -608,6 +608,8 @@ extern fn read_stdin(out: u8[>..]&, max: i64) -> bool = "gs_os_read_stdin_max"; 
 extern fn write_stdout(s: const u8[:]) = "gs_os_write_stdout";
 extern fn write_stderr(s: const u8[:]) = "gs_os_write_stderr";
 extern fn flush_stdout() = "gs_os_flush_stdout";
+extern fn try_write_stdout(s: const u8[:]) -> i64 = "gs_os_try_write_stdout";
+extern fn try_flush_stdout() -> i32 = "gs_os_try_flush_stdout";
 
 // Arguments and environment.
 extern fn arg_count() -> i64 = "gs_os_arg_count";

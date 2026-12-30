@@ -19,7 +19,7 @@
 //       [--out-scenario <repro.goose>] [--out-mermaid <repro.mmd>] \
 //       [--inv-mode kv_neg_bal|val_contains] [--inv-arg <arg>] [--format=text|json]
 //   goose run tools/replay.goose -- --wal <local.wal> --lsn <start..end> [--target <app.goose>] ...
-import std, os, fs, proc, time, sim, binary, csr, dictionary, blake3, cas, json, trace_ir, comptime, s3, gfork_core, storage_sim, tls_crypto, s3_dr;
+import std, os, fs, proc, time, sim, binary, csr, dictionary, blake3, cas, json, trace_ir, comptime, s3, gfork_core, storage_sim, tls_crypto, s3_dr, cli;
 import gfork_mem.sdlc, gfork_mem.sdlc_meta;
 
 const DT_FIELD:  u8 = 2;
@@ -63,18 +63,11 @@ pure fn eq_ci(a: const u8[:], b_lower: const u8[:]) -> bool {
     return true;
 }
 
-pure fn hex_nibble(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { return c - '0'; }
-    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
-    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
-    return -1;
-}
-
 fn hex_decode_32(hex: const u8[:], out: u8[32]&) -> bool {
     if hex.len != 64 { return false; }
     for i in 0..32 {
-        let hi = hex_nibble(hex[i * 2]);
-        let lo = hex_nibble(hex[i * 2 + 1]);
+        let hi = ascii::hex_value(hex[i * 2]);
+        let lo = ascii::hex_value(hex[i * 2 + 1]);
         if hi < 0 || lo < 0 { return false; }
         out[i] = ((hi << 4) | lo) as! u8;
     }
@@ -82,11 +75,7 @@ fn hex_decode_32(hex: const u8[:], out: u8[32]&) -> bool {
 }
 
 fn hex_append_bytes(src: const u8[:], out: u8[>..]&) {
-    let hex = "0123456789abcdef";
-    for b in src {
-        out.push(hex[((b >> 4) & 15) as i64]);
-        out.push(hex[(b & 15) as i64]);
-    }
+    binary::append_hex(out, src);
 }
 
 pure fn trim_ascii(s: const u8[:]) -> const u8[:] {
@@ -379,10 +368,10 @@ fn json_unescape_key(raw: const u8[:], out: u8[>..]&) {
         if raw[i] == '\\' && i + 1 < raw.len {
             let nx = raw[i + 1];
             if nx == 'u' && i + 5 < raw.len {
-                let d0 = hex_nibble(raw[i + 2]);
-                let d1 = hex_nibble(raw[i + 3]);
-                let d2 = hex_nibble(raw[i + 4]);
-                let d3 = hex_nibble(raw[i + 5]);
+                let d0 = ascii::hex_value(raw[i + 2]);
+                let d1 = ascii::hex_value(raw[i + 3]);
+                let d2 = ascii::hex_value(raw[i + 4]);
+                let d3 = ascii::hex_value(raw[i + 5]);
                 if d0 == 0 && d1 == 0 && d2 >= 0 && d3 >= 0 {
                     out.push(((d2 << 4) | d3) as! u8);
                     i += 6;
@@ -1777,8 +1766,11 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--help" || a == "-h" { print_usage(); return; }
-        if a == "--selftest" || a == "--self-test" { cfg.selftest = true; i += 1; continue; }
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help { print_usage(); return; }
+        if cf == cli::CommonFlag.SelfTest { cfg.selftest = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { cfg.format_json = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatText { cfg.format_json = false; i += 1; continue; }
         if a == "--allow-local" { cfg.allow_local = true; i += 1; continue; }
         if a == "--flight-ring" { cfg.flight_ring = true; i += 1; continue; }
         if a == "--log-friction" { cfg.log_friction = true; i += 1; continue; }
@@ -1788,15 +1780,13 @@ fn main() {
         }
         if starts_with(a, "--flamegraph=") { out_flame.clear(); out_flame.append(a[13..]); i += 1; continue; }
         if a == "--flamegraph" { out_flame.clear(); out_flame.append("-"); i += 1; continue; }
-        if a == "--json" || a == "--format=json" { cfg.format_json = true; i += 1; continue; }
-        if a == "--format=text" { cfg.format_json = false; i += 1; continue; }
         if i + 1 >= av.len {
             eprint("goose replay: unknown or incomplete flag: ", a);
             exit(2);
         }
         let v = av[i + 1];
         if a == "--format" {
-            if v == "json" { cfg.format_json = true; }
+            if v == "json" || v == "agent" { cfg.format_json = true; }
             else if v == "text" { cfg.format_json = false; }
             else { eprint("goose replay: invalid --format: ", v); exit(2); }
             i += 2; continue;

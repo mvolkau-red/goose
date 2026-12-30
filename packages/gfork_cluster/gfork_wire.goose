@@ -508,13 +508,8 @@ fn flush_wire_set_batch<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
 // Fixed 16-hex width prevents cross-tenant prefix ambiguity (e.g. tenant 1 vs 10) and avoids reserved bytes `0x01..0x0A`.
 fn wire_tenant_prefix(tenant_id: u64, out: u8[>..]&) {
     out.clear();
-    let hex = "0123456789abcdef";
-    out.push('t');
-    out.push(':');
-    for i in 0..16 {
-        let sh = ((15 - i) * 4) as! u64;
-        out.push(hex[((tenant_id >> sh) & 15) as i64]);
-    }
+    out.append("t:");
+    binary::append_hex_u64(out, tenant_id);
     out.push(':');
 }
 

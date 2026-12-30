@@ -10,13 +10,14 @@
 // Usage:
 //   goose run tools/gfork_dash.goose -- --selftest
 //   goose run tools/gfork_dash.goose -- --port=8091 --n-shards=4 --tamper-evident
-import std, os, sim, html, config, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, learner, trace_ir, elle, tcp;
+import std, os, sim, html, config, cli, storage_sim, gfork_core, merkle_log, gfork_2pc, gfork_kv, learner, trace_ir, elle, tcp;
 
 struct DashConfig {
     port:           i64     = 8091,
     n_shards:       i64     = 4,
     tamper_evident: bool    = true,
     selftest:       bool    = false,
+    as_json:        bool    = false,
     host:           u8[>..] = [],
 }
 
@@ -356,8 +357,14 @@ fn run_dashboard(cfg: const DashConfig&) -> i64 {
         req(!has_sub, "parse_as_of_lsn accepted substring match");
         let _, has_junk = parse_as_of_lsn("GET /?as_of=12abc HTTP/1.1\r\nHost: localhost\r\n\r\n");
         req(!has_junk, "parse_as_of_lsn accepted trailing garbage");
-        print("gfork_dash selftest: PASS (view=", ds.view, " lsn=", kv0.global_lsn,
-              " chaos=", ds.chaos_count, " sse_replayed=", replayed, " html_bytes=", html_out.len, ")\n");
+        if cfg.as_json {
+            print("{\"schema\":\"gfork.dash.v1\",\"self_test\":true,\"ok\":true,\"view\":", ds.view,
+                  ",\"lsn\":", kv0.global_lsn, ",\"chaos\":", ds.chaos_count,
+                  ",\"sse_replayed\":", replayed, ",\"html_bytes\":", html_out.len, "}\n");
+        } else {
+            print("gfork_dash selftest: PASS (view=", ds.view, " lsn=", kv0.global_lsn,
+                  " chaos=", ds.chaos_count, " sse_replayed=", replayed, " html_bytes=", html_out.len, ")\n");
+        }
         return 0;
     }
 
@@ -406,7 +413,17 @@ fn main() {
     cfg.host.append("127.0.0.1");
     let av = args();
     var cli_sl: (const u8[:])[>..] = [];
-    for i in 1..av.len { cli_sl.push(av[i]); }
+    for i in 1..av.len {
+        let cf = cli::parse_common_flag(av[i]);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: gfork_dash [--self-test] [--port=8091] [--n-shards=4] [--tamper-evident] [--host=127.0.0.1] [--format=text|json|agent]\n");
+            return;
+        }
+        if cf == cli::CommonFlag.SelfTest { cfg.selftest = true; continue; }
+        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { cfg.as_json = true; continue; }
+        if cf == cli::CommonFlag.FormatText { cfg.as_json = false; continue; }
+        cli_sl.push(av[i]);
+    }
     let ok_cfg, err_cfg = config::merge_lattice(cfg, "", "GFORK_DASH_", cli_sl[..]);
     if !ok_cfg {
         print("gfork_dash config error: ", err_cfg, "\n");

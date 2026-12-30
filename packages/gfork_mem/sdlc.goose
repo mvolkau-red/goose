@@ -864,12 +864,7 @@ fn sdlc_emit_friction_dedup(root_dir: const u8[:], axis: const u8[:], kind: cons
     format(mat, axis, "|", kind, "|", target, "|", detail);
     let dig = blake3::hash(mat[..]);
     out_id.append("friction:verif:");
-    let hex_digs: const u8[:] = "0123456789abcdef";
-    for k in 0..6 {
-        let b = dig[k];
-        out_id.push(hex_digs[((b >> 4) & 15) as i64]);
-        out_id.push(hex_digs[(b & 15) as i64]);
-    }
+    binary::append_hex(out_id, dig[..6]);
     var needle: u8[>..] = [];
     format(needle, "\"id\":\"", out_id[..], "\"");
     var log_p: u8[>..] = [];

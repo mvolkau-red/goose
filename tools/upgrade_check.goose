@@ -10,7 +10,7 @@
 //      VOPR with active packet drops, `durable_prepare`/`vsr_recover` crash-recovery, and strict 100%-quorum fences.
 //   5. Optional Stage-42D Z3 `#migrate` proof check (`--verify-z3` -> `goose check --contracts-report`).
 
-import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm, gfork_pack.tar_util;
+import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm, gfork_pack.tar_util, cli;
 
 // ---- Strict Input Validation & Pure-Goose POSIX ustar / PAX / GNU-Longname Tar Reader ----
 
@@ -270,13 +270,8 @@ root struct ContractSnapshot {
 }
 
 pure fn snap_key_hash(kind: u8, qname: const u8[:]) -> u64 {
-    var h: u64 = 0xcbf29ce484222325 ^ (kind as u64);
-    h *= 0x100000001b3;
-    for b in qname {
-        h ^= b;
-        h *= 0x100000001b3;
-    }
-    return h ^ ((qname.len as! u64) << 48);
+    let h0 = (0xcbf29ce484222325 ^ (kind as u64)) * 0x100000001b3;
+    return fnv1a_64(qname, h0) ^ ((qname.len as! u64) << 48);
 }
 
 fn snap_find(s: const ContractSnapshot&, kind: u8, qname: const u8[:]) -> i64 {
@@ -1817,18 +1812,19 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--help" || a == "-h" { print_usage(); return; }
-        if a == "--selftest" || a == "--self-test" { cfg.selftest = true; i += 1; continue; }
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help { print_usage(); return; }
+        if cf == cli::CommonFlag.SelfTest { cfg.selftest = true; i += 1; continue; }
         if a == "--verify-z3" { cfg.verify_z3 = true; i += 1; continue; }
-        if a == "--json" || a == "--format=json" { cfg.format_json = true; i += 1; continue; }
-        if a == "--format=text" { cfg.format_json = false; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { cfg.format_json = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatText { cfg.format_json = false; i += 1; continue; }
         if i + 1 >= av.len {
             eprint("goose upgrade-check: unknown or incomplete flag: ", a);
             exit(2);
         }
         let v = av[i + 1];
         if a == "--format" {
-            if v == "json" { cfg.format_json = true; }
+            if v == "json" || v == "agent" { cfg.format_json = true; }
             else if v == "text" { cfg.format_json = false; }
             else { eprint("goose upgrade-check: invalid --format: ", v); exit(2); }
             i += 2; continue;

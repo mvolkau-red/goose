@@ -1517,6 +1517,37 @@ fn parse_awk_num_prefix(s: const u8[:]) -> f64, bool, i64, bool {
         acc = acc * 10 + (s[p] - '0');
         p += 1;
     }
+    if p < s.len && s[p] == '.' && p - dstart <= 15 {
+        // Single-pass fast decimal float parse (avoids re-scanning from `start` via `parse_flt_prefix`).
+        var q = p + 1;
+        var frac_u: u64 = 0;
+        var frac_d: i64 = 0;
+        while q < s.len && s[q] >= '0' && s[q] <= '9' && (p - dstart) + frac_d < 15 {
+            frac_u = frac_u * 10 + (s[q] - '0');
+            frac_d += 1;
+            q += 1;
+        }
+        let no_more_num = q >= s.len ||
+                          ((s[q] < '0' || s[q] > '9') && s[q] != 'e' && s[q] != 'E');
+        if no_more_num {
+            let ipow10: i64[16] = [
+                1, 10, 100, 1000, 10000, 100000, 1000000, 10000000,
+                100000000, 1000000000, 10000000000, 100000000000,
+                1000000000000, 10000000000000, 100000000000000, 1000000000000000,
+            ];
+            let pow10: f64[16] = [
+                1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+                1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+            ];
+            // Single-rounding Clinger fast path: total mantissa `< 10^15 < 2^53` -> exact 0-ULP division!
+            let mant: i64 = acc * ipow10[frac_d] + (frac_u as! i64);
+            let mag: f64 = mant / pow10[frac_d];
+            let fv = if neg { -mag } else { mag };
+            var tp = q;
+            while tp < s.len && (s[tp] == ' ' || s[tp] == '\t') { tp += 1; }
+            return fv, false, 0, tp == s.len;
+        }
+    }
     if p < s.len && (s[p] == '.' || s[p] == 'e' || s[p] == 'E') {
         let is_dot = s[p] == '.';
         let fv, consumed, ok_f = parse_flt_prefix(s[start..]);
@@ -2691,7 +2722,8 @@ fn set_var_str(rt: AwkRt&, vid: i32, s: const u8[:]) {
 }
 
 fn process_awk_chunk(src: const u8[:], pr: const AwkProg&, rt: AwkRt&,
-                     res: regex::Regex[>..]&, fs_res: regex::Regex[>..]&, save_last: bool) {
+                     res: regex::Regex[>..]&, fs_res: regex::Regex[>..]&, save_last: bool,
+                     allow_flush: bool = true) {
     // Detect single-rule anchored prefix prefilter (`/^lit/`) for AVX2 `\n<lit>` chunk skipping.
     var main_rule_cnt: i64 = 0;
     var single_ri:     i64 = -1;
@@ -2832,8 +2864,8 @@ fn process_awk_chunk(src: const u8[:], pr: const AwkProg&, rt: AwkRt&,
             }
             if rt.next_line || rt.exiting { break; }
         }
-        // Flush output in 64 KiB chunks to keep memory flat on giant streams.
-        if rt.out.len >= 65536 {
+        // Flush output in 64 KiB chunks to keep memory flat on giant streams (disabled on parallel workers!).
+        if allow_flush && rt.out.len >= 65536 {
             write_stdout(rt.out[..]);
             rt.out.clear();
         }
@@ -2998,6 +3030,287 @@ fn can_par_monoid(pr: const AwkProg&, rt: const AwkRt&,
     }
     if !any_w { return false; }
     return rt_monoid_state_ok(pr, rt, w_vars, w_arrs);
+}
+
+// `53C-CLI-HONEST-PERF`: Verifies main rules are purely stateless filter+print (no cross-row state,
+// no `NR`/`FNR`/`FILENAME`/`EXIT`, emits output via `OP_PRINT`/`OP_PRINTF`) for ordered chunk-parallel execution!
+fn check_stateless_range(pr: const AwkProg&, s: i32, e: i32, has_print: bool&) -> bool {
+    if s < 0 || e <= s { return true; }
+    for ip in s..e {
+        let ins = pr.code[ip];
+        let op = ins.op;
+        if op == OP_PRINT || op == OP_PRINTF {
+            has_print = true;
+            continue;
+        }
+        if op == OP_EXIT || op == OP_DEL_ARR || op == OP_FORIN_INIT || op == OP_FORIN_STEP
+           || op == OP_FORIN_POP || op == OP_STORE_VAR || op == OP_STORE_ARR
+           || op == OP_VAR_INC || op == OP_VAR_ADD_FC || op == OP_ARR_ADD_FC
+           || op == OP_ARR_INC || op == OP_ARR_OP_ASN || op == OP_LOAD_ARR || op == OP_IN_ARR {
+            return false;
+        }
+        if op == OP_CALL_BI {
+            if ins.a == BI_SPLIT || ins.a == BI_MATCH || ins.a == BI_ARR_LEN { return false; }
+            if (ins.a == BI_SUB || ins.a == BI_GSUB) && ins.b == 3 && ins.c == 0 { return false; }
+        } else if op == OP_LOAD_VAR {
+            if ins.a <= VAR_RLENGTH && ins.a != VAR_NF && ins.a != VAR_FS && ins.a != VAR_OFS && ins.a != VAR_ORS {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn can_par_stateless(pr: const AwkProg&, rt: const AwkRt&) -> bool {
+    if pr.vn_offs.len > 64 || rt.arr_len > 0 { return false; }
+    var has_main = false;
+    var has_print = false;
+    for ri in 0..pr.rules.len {
+        let rl = pr.rules[ri];
+        if rl.is_begin || rl.is_end { continue; }
+        has_main = true;
+        if !check_stateless_range(pr, rl.pat_start, rl.pat_end, has_print) { return false; }
+        if rl.act_start < 0 {
+            has_print = true;
+        } else if !check_stateless_range(pr, rl.act_start, rl.act_end, has_print) {
+            return false;
+        }
+    }
+    return has_main && has_print;
+}
+
+#if TARGET_OS != "wasi" {
+    struct AwkStatelessJobMsg {
+        idx:      i64 = 0,
+        page_h:   u64 = 0,
+        page_tot: i64 = 0,
+        page_off: i64 = 0,
+        page_len: i64 = 0,
+        payload:  u8[>..],
+    }
+    struct AwkStatelessOutMsg {
+        idx:     i64 = 0,
+        ok:      bool = false,
+        out:     u8[>..],
+    }
+
+    fn run_par_stateless_slice(prog_src: const u8[:], fs_str: const u8[:], ofs_str: const u8[:],
+                               ors_str: const u8[:], subsep_str: const u8[:], init_blob: const u8[:],
+                               slice: const u8[:], out_buf: u8[>..]&) -> bool {
+        out_buf.clear();
+        var pr = AwkProg { .. };
+        if !compile_awk(prog_src, pr) { return false; }
+        var res: regex::Regex[>..] = [];
+        var rerr: u8[>..] = [];
+        for ri in 0..pr.re_offs.len {
+            let pat = pr.re_pats_buf[pr.re_offs[ri]..pr.re_offs[ri] + pr.re_lens[ri]];
+            rerr.clear();
+            res.push(regex::compile(pat, rerr));
+            if rerr.len > 0 { return false; }
+        }
+        attach_prefilters(pr, res);
+        var rt = AwkRt { .. };
+        rt.vars.resize(pr.vn_offs.len, AwkVal { .. });
+        set_var_str(rt, VAR_FS, fs_str);
+        set_var_str(rt, VAR_OFS, ofs_str);
+        set_var_str(rt, VAR_ORS, ors_str);
+        set_var_str(rt, VAR_SUBSEP, subsep_str);
+        set_var_str(rt, VAR_FILENAME, "");
+        var off: i64 = 0;
+        let n_init = read_i32_le(init_blob, off) as i64;
+        off += 4;
+        for _ in 0..n_init {
+            let vid = read_i32_le(init_blob, off) as i64;
+            let vk = init_blob[off + 4];
+            let isi = init_blob[off + 5] != 0;
+            let slen = read_i32_le(init_blob, off + 6) as i64;
+            off += 10;
+            if vk == VK_NUM {
+                let inum = read_i64_le(init_blob, off);
+                let nbits = load_le64(init_blob, off + 8);
+                off += 16;
+                if vid >= 0 && vid < rt.vars.len {
+                    rt.vars[vid] = AwkVal { kind: VK_NUM, is_int: isi, inum: inum, num: float_text::f64_from_bits(nbits), .. };
+                }
+            } else {
+                let sv = init_blob[off..off + slen];
+                off += slen;
+                if vid >= 0 && vid < rt.vars.len {
+                    let so = rt.strs.len as! i32;
+                    rt.strs.append(sv);
+                    rt.vars[vid] = AwkVal { kind: vk, off: so, len: slen as! i32, .. };
+                }
+            }
+        }
+        var fs_res: regex::Regex[>..] = [];
+        sync_fs_rt(rt, fs_res);
+        process_awk_chunk(slice, pr, rt, res, fs_res, false, false);
+        if rt.out.len > 0 { out_buf.append(rt.out[..]); }
+        return true;
+    }
+
+    thread_fn awk_stateless_worker(reply_to: i64) {
+        let job = mget<AwkStatelessJobMsg>();
+        let p = job.payload[..];
+        var off: i64 = 0;
+        let plen = read_i32_le(p, off) as i64; off += 4;
+        let prog_src = p[off..off + plen]; off += plen;
+        let flen = read_i32_le(p, off) as i64; off += 4;
+        let fs_str = p[off..off + flen]; off += flen;
+        let oflen = read_i32_le(p, off) as i64; off += 4;
+        let ofs_str = p[off..off + oflen]; off += oflen;
+        let orlen = read_i32_le(p, off) as i64; off += 4;
+        let ors_str = p[off..off + orlen]; off += orlen;
+        let sslen = read_i32_le(p, off) as i64; off += 4;
+        let subsep_str = p[off..off + sslen]; off += sslen;
+        let ilen = read_i32_le(p, off) as i64; off += 4;
+        let init_blob = p[off..off + ilen]; off += ilen;
+        var out_b: u8[>..] = [];
+        var ok = false;
+        if job.page_h != 0 {
+            let sp = shared_from_raw<u8>(job.page_h, job.page_tot);
+            defer shared_release<u8>(sp);
+            let mv = shared_view<u8>(sp);
+            ok = run_par_stateless_slice(prog_src, fs_str, ofs_str, ors_str, subsep_str, init_blob, mv[job.page_off..job.page_off + job.page_len], out_b);
+        } else {
+            ok = run_par_stateless_slice(prog_src, fs_str, ofs_str, ors_str, subsep_str, init_blob, p[off..], out_b);
+        }
+        let _ = mput(reply_to, AwkStatelessOutMsg { idx: job.idx, ok: ok, out: copy(out_b) });
+    }
+}
+
+fn try_run_file_par_stateless(f: const u8[:], prog_src: const u8[:], pr: const AwkProg&,
+                              rt: AwkRt&, par_buf: u8[>..]&, json_out: bool) -> bool {
+    #if TARGET_OS == "wasi" { return false; }
+    #if TARGET_OS != "wasi" {
+        let nw = min(hardware_threads(), 6);
+        if nw <= 1 { return false; }
+        let st, ok_st = stat(f);
+        if !ok_st || st.size < 524288 || st.size > 134217728 { return false; }
+        let sp, ok_mm = mmap_open_shared(f);
+        defer shared_release<u8>(sp);
+        var use_mm = false;
+        if ok_mm {
+            let mv = shared_view<u8>(sp);
+            if mv.len >= 524288 && mv.len <= 134217728 { use_mm = true; }
+        }
+        if !use_mm {
+            par_buf.clear();
+            if !read_file(f, par_buf) || par_buf.len < 524288 || par_buf.len > 134217728 {
+                if par_buf.len > 134217728 { par_buf.clear(); }
+                return false;
+            }
+        }
+        let src_all: const u8[:] = if use_mm { shared_view<u8>(sp) } else { par_buf[..] };
+        var sl_s: i64[8] = [0; 8];
+        var sl_e: i64[8] = [0; 8];
+        var ns: i64 = 0;
+        var cur_p: i64 = 0;
+        let n = src_all.len;
+        for pi in 0..nw {
+            if cur_p >= n { break; }
+            var end_p = n;
+            if pi + 1 < nw {
+                let target = ((pi + 1) * n) / nw;
+                if target > cur_p && target < n {
+                    let nl_off = find_byte(src_all[target..n], '\n');
+                    end_p = if nl_off >= 0 { target + nl_off + 1 } else { n };
+                } else {
+                    let nl_off = find_byte(src_all[cur_p..n], '\n');
+                    end_p = if nl_off >= 0 { cur_p + nl_off + 1 } else { n };
+                }
+            }
+            sl_s[ns] = cur_p; sl_e[ns] = end_p; ns += 1; cur_p = end_p;
+        }
+        if ns <= 1 { return false; }
+        var init_blob: u8[>..] = [];
+        var n_init: i32 = 0;
+        for v in (VAR_RLENGTH + 1)..pr.vn_offs.len {
+            if rt.vars[v].kind != VK_UNINIT { n_init += 1; }
+        }
+        push_i32_le(init_blob, n_init);
+        for v in (VAR_RLENGTH + 1)..pr.vn_offs.len {
+            if rt.vars[v].kind != VK_UNINIT {
+                let cv = rt.vars[v];
+                push_i32_le(init_blob, v as! i32);
+                init_blob.push(cv.kind);
+                init_blob.push(if cv.is_int { 1 } else { 0 });
+                if cv.kind == VK_NUM {
+                    push_i32_le(init_blob, 0);
+                    push_i64_le(init_blob, cv.inum);
+                    push_i64_le(init_blob, float_text::bits_of(cv.num) as! i64);
+                } else {
+                    let sv = awk_str_slice(rt, "", cv);
+                    push_i32_le(init_blob, sv.len as! i32);
+                    init_blob.append(sv);
+                }
+            }
+        }
+        var fs_buf: u8[>..] = [];
+        var ofs_buf: u8[>..] = [];
+        var ors_buf: u8[>..] = [];
+        var subsep_buf: u8[>..] = [];
+        val_append_str(fs_buf, rt, "", rt.vars[VAR_FS]);
+        val_append_str(ofs_buf, rt, "", rt.vars[VAR_OFS]);
+        val_append_str(ors_buf, rt, "", rt.vars[VAR_ORS]);
+        val_append_str(subsep_buf, rt, "", rt.vars[VAR_SUBSEP]);
+        let fs_str: const u8[:] = fs_buf[..];
+        let ofs_str: const u8[:] = ofs_buf[..];
+        let ors_str: const u8[:] = ors_buf[..];
+        let subsep_str: const u8[:] = subsep_buf[..];
+        let reply_to = worker_id();
+        var wids: i64[>..] = [];
+        var pay: u8[>..] = [];
+        var sent_w: i64 = 0;
+        var all_ok = true;
+        for k in 1..ns {
+            let tid = thread_spawn(awk_stateless_worker, reply_to);
+            wids.push(tid);
+            pay.clear();
+            push_i32_le(pay, prog_src.len as! i32); pay.append(prog_src);
+            push_i32_le(pay, fs_str.len as! i32); pay.append(fs_str);
+            push_i32_le(pay, ofs_str.len as! i32); pay.append(ofs_str);
+            push_i32_le(pay, ors_str.len as! i32); pay.append(ors_str);
+            push_i32_le(pay, subsep_str.len as! i32); pay.append(subsep_str);
+            push_i32_le(pay, init_blob.len as! i32); pay.append(init_blob[..]);
+            let ph: u64 = if use_mm { shared_into_raw(shared_clone(sp)) } else { 0 };
+            if ph != 0 {
+                if mput(tid, AwkStatelessJobMsg {
+                    idx: k, page_h: ph, page_tot: n, page_off: sl_s[k], page_len: sl_e[k] - sl_s[k],
+                    payload: copy(pay),
+                }) { sent_w += 1; } else { shared_release<u8>(shared_from_raw<u8>(ph, n)); all_ok = false; }
+            } else {
+                pay.append(src_all[sl_s[k]..sl_e[k]]);
+                if mput(tid, AwkStatelessJobMsg { idx: k, payload: copy(pay) }) { sent_w += 1; } else { all_ok = false; }
+            }
+        }
+        var out0: u8[>..] = [];
+        if !run_par_stateless_slice(prog_src, fs_str, ofs_str, ors_str, subsep_str, init_blob[..], src_all[sl_s[0]..sl_e[0]], out0) { all_ok = false; }
+        var w_pool: u8[>..] = [];
+        var w_off: i64[8] = [0; 8];
+        var w_len: i64[8] = [0; 8];
+        w_off[0] = 0; w_len[0] = out0.len; w_pool.append(out0[..]);
+        for _ in 0..sent_w {
+            let msg = mget<AwkStatelessOutMsg>();
+            if !msg.ok { all_ok = false; }
+            w_off[msg.idx] = w_pool.len;
+            w_len[msg.idx] = msg.out.len;
+            w_pool.append(msg.out[..]);
+        }
+        for tid in wids { thread_wait(tid); }
+        if !all_ok { return false; }
+        if !json_out {
+            if rt.out.len > 0 { write_stdout(rt.out[..]); rt.out.clear(); }
+            for k in 0..ns {
+                if w_len[k] > 0 { write_stdout(w_pool[w_off[k]..w_off[k] + w_len[k]]); }
+            }
+        } else {
+            for k in 0..ns {
+                if w_len[k] > 0 { rt.out.append(w_pool[w_off[k]..w_off[k] + w_len[k]]); }
+            }
+        }
+        return true;
+    }
 }
 
 fn attach_prefilters(pr: AwkProg&, res: const regex::Regex[>..]& ) {
@@ -3295,6 +3608,23 @@ fn try_run_file_par_monoid(f: const u8[:], prog_src: const u8[:], pr: const AwkP
         val_append_str(fs_buf, rt, "", rt.vars[VAR_FS]);
         let fs_str: const u8[:] = fs_buf[..];
 
+        // `53C-CLI-HONEST-PERF`: 4 KiB / first-8-lines early float probe before spawning workers!
+        var probe_end: i64 = 0;
+        var probe_lines: i64 = 0;
+        let probe_lim = min(n, 4096);
+        while probe_end < probe_lim && probe_lines < 8 {
+            let nl_p = find_byte(src_all[probe_end..probe_lim], '\n');
+            if nl_p < 0 { probe_end = probe_lim; break; }
+            probe_end += nl_p + 1;
+            probe_lines += 1;
+        }
+        if probe_end > 0 {
+            var probe_out: u8[>..] = [];
+            let ok_pr, _ = run_par_monoid_slice(prog_src, fs_str, init_blob[..], w_vars, w_arrs,
+                                                src_all[..probe_end], false, probe_out);
+            if !ok_pr { return false; }
+        }
+
         let reply_to = worker_id();
         var wids: i64[>..] = [];
         var pay:  u8[>..]  = [];
@@ -3468,12 +3798,7 @@ fn drain_chunk_lines(fbuf: u8[>..]&, carry: u8[>..]&, is_eof: bool, pr: const Aw
 }
 
 fn print_help() {
-    write_stdout("gawk — pure-Goose fast POSIX-subset streaming text/field processor (Phase 32C)\n");
-    write_stdout("Usage: gawk [OPTIONS] 'PROGRAM' [FILE...]\n");
-    write_stdout("Options:\n");
-    write_stdout("  -F fs                     Field separator (char, whitespace, or regex)\n");
-    write_stdout("  -v var=val                Assign variable before BEGIN\n");
-    write_stdout("  -f progfile               Read AWK program from file\n");
+    write_stdout("gawk — pure-Goose fast POSIX-subset streaming text/field processor (Phase 32C)\nUsage: gawk [OPTIONS] 'PROGRAM' [FILE...]\nOptions:\n  -F fs                     Field separator (char, whitespace, or regex)\n  -v var=val                Assign variable before BEGIN\n  -f progfile               Read AWK program from file\n");
 }
 
 fn main() {
@@ -3596,6 +3921,7 @@ fn main() {
         var par_w_vars: u8[64] = [0; 64];
         var par_w_arrs: u8[64] = [0; 64];
         let par_elig = has_main_rules && can_par_monoid(pr, rt, par_w_vars, par_w_arrs);
+        let par_stateless = !par_elig && has_main_rules && !has_end_rules && can_par_stateless(pr, rt);
         var fbuf:  u8[>..] = [];
         var carry: u8[>..] = [];
         for f in files {
@@ -3616,6 +3942,9 @@ fn main() {
                                                        has_end_rules, fbuf) {
                     continue;
                 }
+                if par_stateless && try_run_file_par_stateless(f, prog_src[..], pr, rt, fbuf, json_out) {
+                    continue;
+                }
                 if fbuf.len > 0 {
                     // Already read into `fbuf` during parallel float/overflow fallback: execute sequentially!
                     process_awk_chunk(fbuf[..], pr, rt, res, fs_res, has_end_rules);
@@ -3629,7 +3958,7 @@ fn main() {
                     exit(2);
                 }
                 loop {
-                    let nr = file_read(fh, fbuf, 262144);
+                    let nr = file_read(fh, fbuf, 2097152);
                     drain_chunk_lines(fbuf, carry, nr <= 0, pr, rt, res, fs_res, has_end_rules);
                     if nr <= 0 || rt.exiting { break; }
                 }

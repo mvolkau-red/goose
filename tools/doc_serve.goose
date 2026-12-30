@@ -10,21 +10,7 @@
 //   goose run tools/doc_serve.goose -- --build <src.goose> --out <dir>
 //   goose run tools/doc_serve.goose -- --serve <src.goose> --port <P> [--once]
 
-import std, os, fs, proc, html, tcp, trace_ir, doc;
-
-fn resolve_goose_bin(out: u8[>..]&) {
-    out.clear();
-    if env("GOOSE_BIN", out) && out.len > 0 { return; }
-    out.clear();
-    if env("GOOSE_EXE", out) && out.len > 0 { return; }
-    out.clear();
-    #if TARGET_OS == "windows" {
-        if file_exists("build_win/goose.exe") { out.append("build_win/goose.exe"); return; }
-    } else {
-        if file_exists("build/goose") { out.append("build/goose"); return; }
-    }
-    out.append("goose");
-}
+import std, os, fs, proc, html, tcp, trace_ir, doc, cli;
 
 // Normalizes CRLF -> LF so `doc.blake3` is byte-for-byte identical across Windows and Linux.
 fn normalize_lf(src: const u8[:], out: u8[>..]&) {
@@ -338,9 +324,16 @@ fn main() {
     var once = false;
     var do_selftest = false;
 
+    var as_json = false;
     var i: i64 = 1;
     while i < av.len {
-        if av[i] == "--selftest" { do_selftest = true; }
+        let cf = cli::parse_common_flag(av[i]);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: doc_serve [--self-test | --build <file.goose> --out <dir> | --serve <file.goose> --port <P> [--once]] [--format=text|json|agent]\n");
+            return;
+        } else if cf == cli::CommonFlag.SelfTest { do_selftest = true; }
+        else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; }
+        else if cf == cli::CommonFlag.FormatText { as_json = false; }
         else if av[i] == "--once" { once = true; }
         else if av[i] == "--build" {
             if i + 1 >= av.len || av[i + 1].len == 0 { write_stderr("doc_serve: --build requires <src.goose>\n"); exit(2); }
@@ -372,7 +365,8 @@ fn main() {
 
     if do_selftest || av.len <= 1 {
         assert(selftest());
-        print("doc_serve: selftest PASS");
+        if as_json { print("{\"schema\":\"gfork.doc_serve.v1\",\"self_test\":true,\"ok\":true}"); }
+        else { print("doc_serve: selftest PASS"); }
         return;
     }
     if build_target.len > 0 && out_dir.len == 0 {

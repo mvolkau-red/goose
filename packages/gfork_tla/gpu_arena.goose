@@ -410,14 +410,7 @@ fn handle_tsts2_plan_jsonl(s: const u8[:], snap: gpu_bfs::Tsts2Snapshot&, stats:
 }
 
 fn append_json_escaped(out: u8[>..]&, s: const u8[:]) {
-    for b in s {
-        if b == '"' || b == '\\' { out.push('\\'); out.push(b); }
-        else if b == '\n' { out.append("\\n"); }
-        else if b == '\r' { out.append("\\r"); }
-        else if b == '\t' { out.append("\\t"); }
-        else if b < 0x20 { out.push(' '); }
-        else { out.push(b); }
-    }
+    json::format_escaped(out, s);
 }
 
 // Stage 53B (`53B-TLA-GPU1`): Resident GPU `run_bfs` JSONL handler (Tier-A bitmap / Tier-B Q32 0ms-epoch / exact u64,

@@ -54,12 +54,7 @@ struct StaticShardRouter {
 // Deterministic FNV-1a 64-bit hash mapping key -> static shard index in `0..n_shards`.
 pure fn shard_of_key(key: const u8[:], n_shards: i64) -> u32 {
     if n_shards <= 1 { return 0; }
-    var h: u64 = 14695981039346656037;
-    for b in key {
-        h ^= b;
-        h *= 1099511628211;
-    }
-    return (h % (n_shards as! u64)) as! u32;
+    return (fnv1a_64(key) % (n_shards as! u64)) as! u32;
 }
 
 fn router_init(rt: StaticShardRouter&, n_shards: i64, epoch: u64 = 1) {
@@ -334,9 +329,7 @@ pure fn jump_hash(key_hash: u64, n_buckets: i64) -> u32 {
 }
 
 pure fn fnv1a_u64(data: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for b in data { h = (h ^ b) * 1099511628211; }
-    return h;
+    return fnv1a_64(data);
 }
 
 // HRW Rendezvous hash: picks the highest-scoring ALIVE node ID (tolerates heterogeneous drops with 0 ring rebuild).

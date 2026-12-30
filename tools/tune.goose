@@ -13,7 +13,7 @@
 //   - Tier F2 : Alternating paired CRN `SaviTest` ONLY on Rank-0 Pareto finalists +
 //               `goose check --verdict=full --fp-contract=off` + `goose asm --verify-gates` -> BLAKE3 receipt!
 
-import std, math, os, fs, proc, json, blake3, cas, prof, egraph;
+import std, math, os, fs, proc, json, blake3, cas, prof, egraph, cli;
 import gfork_opt from "../packages/gfork_opt";
 import gfork_evolve from "../packages/gfork_evolve";
 import gfork_pack from "../packages/gfork_pack";
@@ -540,11 +540,14 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--help" || a == "-h" {
-            print("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite|build|thresholds] [--pgo-use=<prof>] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json|--json]");
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help {
+            print("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite|build|thresholds] [--pgo-use=<prof>] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json|agent|--json]");
             return;
         }
-        if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
+        if cf == cli::CommonFlag.SelfTest { self_test = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatText { as_json = false; i += 1; continue; }
         if a == "--replay-only" { replay_only = true; i += 1; continue; }
         if starts_with(a, "--obl-hash=") { obl_hash.clear(); obl_hash.append(a[11..]); i += 1; continue; }
         if starts_with(a, "--sig-hash=") { sig_hash.clear(); sig_hash.append(a[11..]); i += 1; continue; }
@@ -555,8 +558,6 @@ fn main() {
         if a == "--mode=thresholds" { mode_thresholds = true; mode_build = false; mode_rewrite = false; i += 1; continue; }
         if a == "--mode=knobs" { mode_rewrite = false; mode_build = false; mode_thresholds = false; i += 1; continue; }
         if starts_with(a, "--pgo-use=") { pgo_use_path.clear(); pgo_use_path.append(a[10..]); i += 1; continue; }
-        if a == "--json" || a == "--format=json" { as_json = true; i += 1; continue; }
-        if a == "--format=text" { as_json = false; i += 1; continue; }
         if starts_with(a, "--target=") { target.clear(); target.append(a[9..]); i += 1; continue; }
         if starts_with(a, "--fn=") { fn_sym.clear(); fn_sym.append(a[5..]); i += 1; continue; }
         if starts_with(a, "--out=") { out_path.clear(); out_path.append(a[6..]); i += 1; continue; }

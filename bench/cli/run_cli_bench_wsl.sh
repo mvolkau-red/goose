@@ -26,7 +26,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
 fi
 
 python3 - "$BIN_DIR" "$CORPUS" "$RUNS" "$REPO_DIR" <<'PY'
-import gzip, os, shutil, statistics, subprocess, sys, time
+import gzip, hashlib, os, shutil, statistics, subprocess, sys, time
 
 bin_dir, corpus, runs_s, repo_dir = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 
@@ -52,7 +52,7 @@ def real_bin_size(path):
     return os.path.getsize(real) if os.path.isfile(real) else None
 
 # ---- 1. Generate deterministic native ext4 corpora if missing ----
-marker = os.path.join(corpus, ".ready_v1")
+marker = os.path.join(corpus, ".ready_v2")
 if not os.path.exists(marker):
     print(f"Generating native ext4 benchmark corpora in {corpus}...", flush=True)
     # 1a. Source-like search corpus (~64 MB across 640 files + .zst & .gz archives)
@@ -144,6 +144,29 @@ if not os.path.exists(marker):
                 f'{{"id":{i},"name":"user_{i:06d}","dept":"{dp}","score":{sc},"active":{act},"region":"us-east-{(i%4)+1}","bytes":{1024+(i%8192)}}}\n'.encode()
             )
             if len(buf) >= 4096:
+                f.write(b"".join(buf))
+                buf.clear()
+        if buf:
+            f.write(b"".join(buf))
+
+    # 1d-b. Escaped / Non-ASCII / Interior-WS NDJSON canary (53C-CLI-HONEST-PERF: prevents ASCII-only fast-path cheating!)
+    escaped_ndjson_path = os.path.join(corpus, "events_escaped.ndjson")
+    with open(escaped_ndjson_path, "wb") as f:
+        buf = []
+        samples = (
+            'José \\"The\\nFast\\" Müller',
+            '東京\\tデータ \\"quoted\\"',
+            'Привет\\\\мир / αβγ',
+            'line1\\nline2\\r\\tend',
+        )
+        for i in range(40000):
+            sc = (i * 73) % 100
+            nm = samples[i & 3]
+            dp = depts[i & 7]
+            buf.append(
+                f'{{ "id" : {i} , "name" : "{nm} #{i}" , "dept" : "{dp}" , "score" : {sc} , "active" : true }}\n'.encode("utf-8")
+            )
+            if len(buf) >= 2048:
                 f.write(b"".join(buf))
                 buf.clear()
         if buf:
@@ -259,29 +282,76 @@ def check_parity(name, a, b, sort_lines=False):
 
 any_gfork_fail = False
 
+def pmu_instructions_u(cmd):
+    if not which("perf"):
+        return None
+    try:
+        r = subprocess.run(["perf", "stat", "-x", ",", "-e", "instructions:u", "--"] + cmd,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        if r.returncode not in (0, 1):
+            return None
+        tot = 0
+        found = False
+        for ln in r.stderr.decode("utf-8", "ignore").splitlines():
+            if "instructions" in ln:
+                c0 = ln.split(",", 1)[0].strip()
+                if c0.isdigit():
+                    tot += int(c0)
+                    found = True
+        return tot if found else None
+    except Exception:
+        return None
+
+def bench_abba(g_cmd, r_cmd, n_runs):
+    """True A-B-B-A interleaved measurement canceling thermal/boost drift."""
+    pairs = max(1, (n_runs + 1) // 2)
+    gt, gr, rt, rr = [], [], [], []
+    for _ in range(pairs):
+        m0, s0, _, _, _ = run_once(g_cmd, capture=False)
+        gt.append(m0); gr.append(s0)
+        m1, s1, _, _, _ = run_once(r_cmd, capture=False)
+        rt.append(m1); rr.append(s1)
+        m2, s2, _, _, _ = run_once(r_cmd, capture=False)
+        rt.append(m2); rr.append(s2)
+        m3, s3, _, _, _ = run_once(g_cmd, capture=False)
+        gt.append(m3); gr.append(s3)
+    return statistics.median(gt), max(gr), statistics.median(rt), max(rr)
+
 def report_section(title, gfork_label, gfork_cmd, rivals, sort_lines=False, norm_fn=None):
     global any_gfork_fail
     print(f"\n=== {title} ===", flush=True)
-    g_ms, g_rss, g_out = bench(gfork_label, gfork_cmd, runs_s)
-    if g_ms is None:
+    _, _, g_rc0, g_out, g_err0 = run_once(gfork_cmd, capture=True)
+    if g_rc0 not in (0, 1):
+        print(f"  [ERROR] {gfork_label} rc={g_rc0} err={g_err0.decode('utf-8','ignore')[:200]}")
         any_gfork_fail = True
         return
     g_norm = norm_fn(g_out) if norm_fn else g_out
-    print(f"  {gfork_label:<14} {g_ms:8.2f} ms | RSS {g_rss:6.2f} MiB | out={len(g_out)} B")
-    for item in rivals:
-        if not item:
+    g_hash = hashlib.blake2b(g_norm, digest_size=8).hexdigest()
+    g_ins = pmu_instructions_u(gfork_cmd)
+    g_ins_s = f" | insns_u={g_ins}" if g_ins else ""
+    valid_rivals = [it for it in rivals if it and it[1] and it[1][0]]
+    if not valid_rivals:
+        g_ms, g_rss, _ = bench(gfork_label, gfork_cmd, runs_s)
+        print(f"  {gfork_label:<14} {g_ms:8.2f} ms | RSS {g_rss:6.2f} MiB | out={len(g_out)} B | hash={g_hash}{g_ins_s}")
+        return
+    printed_g = False
+    for r_label, r_cmd in valid_rivals:
+        _, _, r_rc0, r_out, r_err0 = run_once(r_cmd, capture=True)
+        if r_rc0 not in (0, 1):
+            print(f"  [ERROR] {r_label} rc={r_rc0} err={r_err0.decode('utf-8','ignore')[:200]}")
             continue
-        r_label, r_cmd = item
-        if not r_cmd or not r_cmd[0]:
-            continue
-        r_ms, r_rss, r_out = bench(r_label, r_cmd, runs_s)
-        if r_ms is None:
-            continue
+        g_ms, g_rss, r_ms, r_rss = bench_abba(gfork_cmd, r_cmd, runs_s)
+        if not printed_g:
+            print(f"  {gfork_label:<14} {g_ms:8.2f} ms | RSS {g_rss:6.2f} MiB | out={len(g_out)} B | hash={g_hash}{g_ins_s}")
+            printed_g = True
         r_norm = norm_fn(r_out) if norm_fn else r_out
+        r_hash = hashlib.blake2b(r_norm, digest_size=8).hexdigest()
+        r_ins = pmu_instructions_u(r_cmd)
+        r_ins_s = f" | insns_u={r_ins}" if r_ins else ""
         par = "0-diff" if check_parity(f"{gfork_label} vs {r_label}", g_norm, r_norm, sort_lines=sort_lines) else "DIFF!"
         spd = r_ms / g_ms if g_ms > 0 else 0.0
         mem = r_rss / g_rss if g_rss > 0 else 0.0
-        print(f"  {r_label:<14} {r_ms:8.2f} ms | RSS {r_rss:6.2f} MiB | {gfork_label} is {spd:5.2f}x faster, {mem:5.2f}x less RAM | {par}")
+        print(f"  {r_label:<14} {r_ms:8.2f} ms | RSS {r_rss:6.2f} MiB | {gfork_label} is {spd:5.2f}x faster, {mem:5.2f}x less RAM | {par} | hash={r_hash}{r_ins_s}")
 
 ggrep = os.path.join(bin_dir, "ggrep")
 gfd   = os.path.join(bin_dir, "gfd")
@@ -295,6 +365,7 @@ zst_multi   = os.path.join(corpus, "z_corpus", "multi_zst")
 gz_file     = os.path.join(corpus, "z_corpus", "events.log.gz")
 tree_dir    = os.path.join(corpus, "tree_25k")
 ndjson_path = os.path.join(corpus, "events_25m.ndjson")
+escaped_ndjson_path = os.path.join(corpus, "events_escaped.ndjson")
 csv_path    = os.path.join(corpus, "sales_30m.csv")
 
 # 1. ggrep
@@ -407,6 +478,14 @@ report_section(
     [
         ("jaq",  [which("jaq"), "-c", "select(.score > 90) | {id: .id, name: .name}", ndjson_path]),
         ("jq",   [which("jq"), "-c", "select(.score > 90) | {id: .id, name: .name}", ndjson_path]),
+    ],
+)
+report_section(
+    "4D. gjq -c non-ASCII/escaped/interior-WS canary (40k lines, 0-diff vs jaq/jq)",
+    "gjq", [gjq, "-c", "select(.score > 80) | {id: .id, name: .name}", escaped_ndjson_path],
+    [
+        ("jaq",  [which("jaq"), "-c", "select(.score > 80) | {id: .id, name: .name}", escaped_ndjson_path]),
+        ("jq",   [which("jq"), "-c", "select(.score > 80) | {id: .id, name: .name}", escaped_ndjson_path]),
     ],
 )
 

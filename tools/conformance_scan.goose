@@ -5,7 +5,7 @@
 //   3. Dead stubs (`todo()` call body nodes)
 //   4. `SimBlockDev`-only storage test mirages (tests using SimBlockDev without real disk/OS IO)
 // Zero C/C++, runs directly over `goose query tables --table=fns,call_edges,body_nodes --format=slab`.
-import std, os, fs, proc, binary, blake3, json, csr, dictionary, comptime, cas;
+import std, os, fs, proc, binary, blake3, json, csr, dictionary, comptime, cas, cli;
 
 struct ScanFn {
     name_off:     i32  = 0,
@@ -48,12 +48,10 @@ fn norm_path(p: const u8[:], out: u8[>..]&) {
 }
 
 pure fn fn_key_hash(name: const u8[:], file: const u8[:], line: i64) -> u64 {
-    var h: u64 = 14695981039346656037;
-    for b in name { h = (h ^ b) * 1099511628211; }
+    var h = fnv1a_64(name);
     h = (h ^ 0xFF) * 1099511628211;
-    for b in file { h = (h ^ b) * 1099511628211; }
-    h = (h ^ (line as! u64)) * 1099511628211;
-    return h;
+    h = fnv1a_64(file, h);
+    return (h ^ (line as! u64)) * 1099511628211;
 }
 
 // Parse ONE fail-closed `GFTBLv1\0` slab and merge functions, call edges & todo() stubs into `(str_pool, fns, fn_map, edge_src, edge_dst)`.
@@ -203,14 +201,15 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--help" || a == "-h" {
-            print("Usage: conformance_scan [files...] [--filter <substr>] [--sim-mirage] [--self-test] [--json|--format=json]\n");
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: conformance_scan [files...] [--filter <substr>] [--sim-mirage] [--self-test] [--json|--format=text|json|agent]\n");
             return;
-        } else if a == "--json" || a == "--format=json" {
+        } else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent {
             as_json = true;
-        } else if a == "--format=text" {
+        } else if cf == cli::CommonFlag.FormatText {
             as_json = false;
-        } else if a == "--self-test" || a == "--selftest" {
+        } else if cf == cli::CommonFlag.SelfTest {
             self_test = true;
         } else if a == "--sim-mirage" {
             scan_sim = true;

@@ -345,17 +345,48 @@ def verify_sha256sums(out):
     return checked
 
 
+def check_exe_hygiene(path):
+    """Anti-bench-tricking & supply-chain ELF hygiene check (53C-CLI-HONEST-PERF):
+    rejects Linux ELF binaries importing memfd_create/fexecve self-unpacker symbols
+    or embedding secondary ELF payloads after offset 4096."""
+    data = Path(path).read_bytes()
+    if not data.startswith(b"\x7fELF"):
+        return True, "non-ELF skipped"
+    for sym in (b"\x00memfd_create\x00", b"\x00memfd_create@", b"\x00fexecve\x00", b"\x00fexecve@"):
+        if sym in data:
+            label = sym.strip(b"\x00@").decode()
+            return False, f"forbidden self-unpacker symbol `{label}` found in {path}"
+    if len(data) > 4096:
+        pos = data.find(b"\x7fELF", 4096)
+        while pos >= 0:
+            if pos + 20 <= len(data) and data[pos + 4] in (1, 2) and data[pos + 5] in (1, 2) and data[pos + 6] == 1:
+                return False, f"embedded secondary ELF header found at offset {pos} in {path}"
+            pos = data.find(b"\x7fELF", pos + 4)
+    return True, "ok"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build", default="build", help="the CMake build directory")
     ap.add_argument("--config", default="Release", help="the configuration that was built")
-    ap.add_argument("--out", required=True, help="the release directory to write (replaced)")
+    ap.add_argument("--out", default=None, help="the release directory to write (replaced)")
+    ap.add_argument("--check-exe", default=None, help="run ELF executable hygiene check on a single binary and exit")
     ap.add_argument("--z3-lib", default=None, help="explicit path to libz3 shared library to bundle")
     ap.add_argument("--require-z3", action="store_true", help="fail if libz3 shared library cannot be located")
     ap.add_argument("--verify-sums", action="store_true", help="verify generated SHA256SUMS after packaging")
     ap.add_argument("--profile", choices=("full", "tla"), default="full",
                     help="release profile: full (default) or tla (headless standalone TLA+ bundle, 0 SDL3/JVM/Node)")
     args = ap.parse_args()
+
+    if args.check_exe:
+        ok, msg = check_exe_hygiene(args.check_exe)
+        if not ok:
+            fail(f"exe hygiene check failed: {msg}")
+        print(f"exe hygiene PASS: {args.check_exe} ({msg})")
+        return
+
+    if not args.out:
+        fail("--out is required unless --check-exe is specified")
 
     build = Path(args.build).resolve()
     out = Path(args.out).resolve()
@@ -411,7 +442,7 @@ def main():
         for rel in (
             "tools/init.goose", "tools/sdlc_verify.goose", "tools/store.goose", "tools/bindgen.goose",
             "tools/conformance_scan.goose", "tools/verify_claims.goose", "tools/verify_hw_leaves.goose",
-            "tools/sympathy.goose", "tools/evidence_bundle.goose", "tools/cli/gmem.goose",
+            "tools/sympathy.goose", "tools/tune.goose", "tools/evidence_bundle.goose", "tools/cli/gmem.goose",
             ".agents/skills/gfork-cli/SKILL.md", ".agents/skills/tla-review/SKILL.md",
             ".agents/hooks.json", ".agents/hooks/gmem_wake_hook.ps1", ".agents/hooks/gmem_wake_hook.sh",
         ):
@@ -419,20 +450,25 @@ def main():
                 copy_file(REPO_ROOT / rel, out / rel)
     # Place any prebuilt TLA+ (& in full profile, standalone agent CLI) tool binaries beside `out/goose`.
     tool_pairs = [
-        ("tlc", "tlc"), ("tla2goose", "tla2goose"), ("tla-auto", "tla-auto"),
-        ("tla_auto", "tla-auto"), ("gfork_tla", "gfork_tla"),
+        ("tlc", "tlc"), ("tla2goose", "tla2goose"), ("gfork_tla", "gfork_tla"),
     ]
     if not tla_only:
         tool_pairs.extend([
             ("ggrep", "ggrep"), ("gfd", "gfd"), ("gdu", "gdu"),
             ("gjq", "gjq"), ("gawk", "gawk"), ("gmem", "gmem"),
         ])
+    ok_h, msg_h = check_exe_hygiene(out / exe_name)
+    if not ok_h:
+        fail(f"exe hygiene check failed: {msg_h}")
     for src_tool, dst_tool in tool_pairs:
         dst_path = out / (dst_tool + EXE_SUFFIX)
         if dst_path.exists():
             continue
         for cand in (build / args.config / (src_tool + EXE_SUFFIX), build / (src_tool + EXE_SUFFIX)):
             if cand.is_file():
+                ok_t, msg_t = check_exe_hygiene(cand)
+                if not ok_t:
+                    fail(f"exe hygiene check failed: {msg_t}")
                 copy_file(cand, dst_path)
                 break
     if not tla_only:

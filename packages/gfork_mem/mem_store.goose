@@ -1082,9 +1082,5 @@ fn claim_ledger_digest_b3(lg: const ClaimLedger&, out_hex: u8[>..]&) {
     }
     let dig = blake3::hash(buf[..]);
     out_hex.clear();
-    let hex_ch = "0123456789abcdef";
-    for b in dig {
-        out_hex.push(hex_ch[((b >> 4) & 15) as! i64]);
-        out_hex.push(hex_ch[(b & 15) as! i64]);
-    }
+    binary::append_hex(out_hex, dig[..]);
 }

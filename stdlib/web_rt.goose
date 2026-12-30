@@ -6,7 +6,7 @@
 //   - HTTP/1.1 (`KnownHeaders`, `BodyPort`, `ChunkPort`, `gzip`) + HTTP/2 (`H2Req`, `H2_DATA` buffering,
 //     `WINDOW_UPDATE`, multiplexed H2 SSE) + optional TLS 1.3 ALPN/kTLS (`--tls-cert`/`--tls-key`)
 //   - Async SQLite WAL `writer_actor` with Linux `eventfd` wakeup (zero busy-spin) & Tier-1 `GOOSE_DEV_LISTEN_FD` handoff.
-import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, blake3, sim, storage_sim, gfork_core, crypto, tls_crypto, log, metrics, gzip, zstd, brotli, sqlite, slot_pool, dictionary;
+import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, blake3, sim, storage_sim, gfork_core, crypto, tls_crypto, log, metrics, gzip, zstd, brotli, sqlite, slot_pool, dictionary, json;
 
 namespace web_rt;
 
@@ -2599,25 +2599,14 @@ trusted fn connect_json_ok(r: linear Ctx&, json_body: const u8[:]) {
     let port = http::open_response(r.conn_fd);
     send_bytes(r, port, r.wbuf, 200, "application/json", json_body);
 }
-fn append_json_str_esc(out: u8[>..]&, s: const u8[:]) {
-    let h = "0123456789abcdef";
-    for c in s {
-        if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c < 32 { out.append("\\u00"); out.push(h[c >> 4]); out.push(h[c & 15]); }
-        else { out.push(c); }
-    }
-}
 trusted fn connect_json_err(r: linear Ctx&, code: const u8[:], msg: const u8[:]) {
     let port = http::open_response(r.conn_fd);
     var b: u8[>..] = [];
-    b.append("{\"code\":\"");
-    append_json_str_esc(b, code);
-    b.append("\",\"message\":\"");
-    append_json_str_esc(b, msg);
-    b.append("\"}");
+    b.append("{\"code\":");
+    json::format_string(b, code);
+    b.append(",\"message\":");
+    json::format_string(b, msg);
+    b.push('}');
     send_bytes(r, port, r.wbuf, 400, "application/json", b[..]);
 }
 

@@ -1,24 +1,58 @@
 // Pure-Goose Cross-Platform CLI Suite Benchmark & Regression Harness (`bench/cli/compare.goose`).
 // Compiles all 5 Stage 32B/32C tools (`ggrep`, `gfd`, `gdu`, `gjq`, `gawk`) with
 // `--release --cpu=x86-64-v3 --lto=thin`, generates deterministic local corpora, measures
-// median wall time (ms) and binary sizes across all 5 tools, and supports `stdlib/prof.goose`
+// median wall time (ms), optional Linux PMU `instructions:u`, BLAKE3 stdout
+// parity hash, and binary sizes across all 5 tools, and supports `stdlib/prof.goose`
 // `--baseline` / `--save-baseline` / `--max-regress` CI gates on both Windows 11 and Linux/WSL2.
-import std, os, fs, proc, prof;
+import std, os, fs, proc, prof, blake3;
 
-fn run_median_ms(av: (const u8[:])[:], runs: i64) -> f64, i64, i64 {
-    // 1 warmup + `runs` timed iterations.
+// Parses `perf stat -x , -e instructions:u` CSV stderr (`<count>,,instructions:u,...`),
+// summing across hybrid P+E cores (`cpu_core` + `cpu_atom`) when multiple rows are reported.
+pure fn parse_perf_insns(err_txt: const u8[:]) -> i64 {
+    var total: i64 = 0;
+    var found = false;
+    var pos: i64 = 0;
+    while pos < err_txt.len {
+        let nl = find_byte(err_txt[pos..], '\n');
+        let line = if nl >= 0 { err_txt[pos..pos + nl] } else { err_txt[pos..] };
+        pos = if nl >= 0 { pos + nl + 1 } else { err_txt.len };
+        if find_bytes(line, "instructions") >= 0 {
+            let c1 = find_byte(line, ',');
+            if c1 > 0 {
+                let v, ok = parse_int(trim(line[..c1]));
+                if ok && v > 0 { total += v; found = true; }
+            }
+        }
+    }
+    return if found { total } else { -1 };
+}
+
+fn measure_pmu_insns(av: (const u8[:])[:]) -> i64 {
+    #if TARGET_OS != "linux" { return -1; }
+    var pav: (const u8[:])[>..] = ["perf", "stat", "-x", ",", "-e", "instructions:u", "--"];
+    for a in av { pav.push(a); }
+    let r = proc::run(pav[..]);
+    if r.code != 0 && r.code != 1 { return -1; }
+    return parse_perf_insns(r.err[..]);
+}
+
+// Warmup + `runs` timed trials + BLAKE3-256 stdout parity hash!
+fn run_median_ms(av: (const u8[:])[:], runs: i64) -> f64, i64, i64, u8[>..] {
+    var out_hash: u8[>..] = [];
+    // 1 warmup + capture canonical stdout BLAKE3 parity hash.
     let w = proc::run(av);
-    if w.code != 0 && w.code != 1 { return -1.0, w.code, 0; }
+    if w.code != 0 && w.code != 1 { return -1.0, w.code, 0, out_hash; }
+    blake3::hash_hex(w.out[..], out_hash);
     var times: f64[>..] = [];
     for _ in 0..runs {
         let t0 = time_ns();
         let r = proc::run(av);
         let dt = (time_ns() - t0) / 1000000.0;
-        if r.code != 0 && r.code != 1 { return -1.0, r.code, 0; }
+        if r.code != 0 && r.code != 1 { return -1.0, r.code, 0, out_hash; }
         times.push(dt);
     }
     sort(times[..]) { a, b => a < b };
-    return times[times.len / 2], w.code, w.out.len;
+    return times[times.len / 2], w.code, w.out.len, out_hash;
 }
 
 fn main() {
@@ -185,12 +219,18 @@ fn main() {
     var metrics: prof::Metric[>..] = [];
 
     fn record(label: const u8[:], av_cmd: (const u8[:])[:], runs: i64, metrics: prof::Metric[>..]&) {
-        let ms, rc, out_b = run_median_ms(av_cmd, runs);
+        let ms, rc, out_b, b3 = run_median_ms(av_cmd, runs);
         if ms < 0.0 {
             eprint("FAILED benchmark ", label, " (rc=", rc, ")");
             exit(1);
         }
-        print("  ", label, ": ", ms, " ms (rc=", rc, ", out=", out_b, " B)");
+        let insns = measure_pmu_insns(av_cmd);
+        let b3_short = if b3.len >= 16 { b3[..16] } else { b3[..] };
+        if insns > 0 {
+            print("  ", label, ": ", ms, " ms (rc=", rc, ", out=", out_b, " B, b3=", b3_short, ", insns_u=", insns, ")");
+        } else {
+            print("  ", label, ": ", ms, " ms (rc=", rc, ", out=", out_b, " B, b3=", b3_short, ")");
+        }
         metrics.push(prof::Metric { name: label, unit: "ms", value: ms, higher_is_better: false });
     }
 

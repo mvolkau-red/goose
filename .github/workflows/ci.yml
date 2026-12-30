@@ -154,7 +154,6 @@ jobs:
           build/goose build -O2 tools/tla/tlc.goose -o build/tlc
           build/goose build -O2 tools/tla/gfork_tla.goose -o build/gfork_tla
           build/goose build -O2 tools/tla/tla2goose.goose -o build/tla2goose
-          build/goose build -O2 tools/tla/auto.goose -o build/tla_auto
           build/goose build test/tla_ci.goose -o build/tla_ci
           build/goose build test/tla_examples_verify.goose -o build/tla_examples_verify
           ./build/tlc --selftest
@@ -185,7 +184,6 @@ jobs:
           "$GBIN" build -O2 tools/tla/tlc.goose -o "build/tlc$EXT"
           "$GBIN" build -O2 tools/tla/gfork_tla.goose -o "build/gfork_tla$EXT"
           "$GBIN" build -O2 tools/tla/tla2goose.goose -o "build/tla2goose$EXT"
-          "$GBIN" build -O2 tools/tla/auto.goose -o "build/tla_auto$EXT"
           "$GBIN" run tools/tla/oracle_denot.goose
           "./build/gfork_tla$EXT" --self-test
           "$GBIN" check examples/live_auction.goose --unslop --fail-on-proven

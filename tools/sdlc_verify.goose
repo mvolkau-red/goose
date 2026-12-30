@@ -23,30 +23,13 @@ import gfork_mem.sdlc, gfork_mem.sdlc_sm, gfork_mem.sdlc_meta;
 //   U+202A..U+202E (E2 80 AA..AE), U+2066..U+2069 (E2 81 A6..A9).
 // Returns `(line_1based, codepoint_u32)` of first hit, or `(0, 0)` when clean!
 pure fn scan_bidi_trojan_source(buf: const u8[:]) -> i64, u32 {
+    let off, cp = cli::scan_bidi_control(buf);
+    if off < 0 { return 0, 0; }
     var line: i64 = 1;
-    var i: i64 = 0;
-    while i < buf.len {
-        let b0 = buf[i];
-        if b0 == '\n' { line += 1; i += 1; continue; }
-        // 2-byte UTF-8: U+061C = 0xD8 0x9C
-        if b0 == 0xD8 && i + 1 < buf.len && buf[i + 1] == 0x9C {
-            return line, 0x061C;
-        }
-        // 3-byte UTF-8: E2 80 {8E,8F,AA..AE} | E2 81 {A6..A9}
-        if b0 == 0xE2 && i + 2 < buf.len {
-            let b1 = buf[i + 1];
-            let b2 = buf[i + 2];
-            if b1 == 0x80 {
-                if b2 == 0x8E { return line, 0x200E; }
-                if b2 == 0x8F { return line, 0x200F; }
-                if b2 >= 0xAA && b2 <= 0xAE { return line, 0x202A + ((b2 - 0xAA) as u32); }
-            } else if b1 == 0x81 {
-                if b2 >= 0xA6 && b2 <= 0xA9 { return line, 0x2066 + ((b2 - 0xA6) as u32); }
-            }
-        }
-        i += 1;
+    for j in 0..off {
+        if buf[j] == '\n' { line += 1; }
     }
-    return 0, 0;
+    return line, cp;
 }
 
 // ---- 2. Cache-Bypassing `GFTBLv1` Capability Escalation + Cross-Axis Anomaly Joins ----
@@ -591,23 +574,24 @@ fn main() {
 
     while i < av.len {
         let a = av[i];
-        if a == "--help" || a == "-h" {
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help {
             print("Usage: goose sdlc verify [files...] [--diff-base=<ref>] [--req=<id>] [--tier=0|1|2]\n",
                   "                         [--axis=static|selftest] [--audit-matrix] [--anomaly-joins]\n",
                   "                         [--log-friction] [--friction-root=<dir>]\n",
                   "                         [--admit-check] [--format=text|json|agent] [--self-test]\n");
             return;
         }
-        if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
+        if cf == cli::CommonFlag.SelfTest { self_test = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatJson { fmt.clear(); fmt.append("json"); i += 1; continue; }
+        if cf == cli::CommonFlag.FormatAgent { fmt.clear(); fmt.append("agent"); i += 1; continue; }
+        if cf == cli::CommonFlag.FormatText { fmt.clear(); fmt.append("text"); i += 1; continue; }
         if a == "--audit-matrix" { audit_matrix = true; i += 1; continue; }
         if a == "--admit-check" { admit_check = true; i += 1; continue; }
         if a == "--anomaly-joins" { anomaly_joins = true; i += 1; continue; }
         if a == "--log-friction" { log_friction = true; i += 1; continue; }
         if starts_with(a, "--friction-root=") { friction_root.clear(); friction_root.append(a[16..]); i += 1; continue; }
         if a == "--friction-root" && i + 1 < av.len { friction_root.clear(); friction_root.append(av[i + 1]); i += 2; continue; }
-        if a == "--json" || a == "--format=json" { fmt.clear(); fmt.append("json"); i += 1; continue; }
-        if a == "--format=agent" { fmt.clear(); fmt.append("agent"); i += 1; continue; }
-        if a == "--format=text" { fmt.clear(); fmt.append("text"); i += 1; continue; }
         if starts_with(a, "--diff-base=") { diff_base.clear(); diff_base.append(a[12..]); i += 1; continue; }
         if a == "--diff-base" && i + 1 < av.len { diff_base.clear(); diff_base.append(av[i + 1]); i += 2; continue; }
         if starts_with(a, "--req=") { req_id.clear(); req_id.append(a[6..]); i += 1; continue; }

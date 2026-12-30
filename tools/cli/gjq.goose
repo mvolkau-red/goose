@@ -2302,9 +2302,13 @@ struct NdjsonInitMsg {
 }
 
 struct NdjsonWorkMsg {
-    done:  bool = false,
-    idx:   i64  = 0,
-    chunk: u8[>..],
+    done:     bool = false,
+    idx:      i64  = 0,
+    page_h:   u64  = 0,
+    page_tot: i64  = 0,
+    page_off: i64  = 0,
+    page_len: i64  = 0,
+    chunk:    u8[>..],
 }
 
 struct NdjsonOutMsg {
@@ -2331,7 +2335,14 @@ struct NdjsonOutMsg {
             var ok_f = false;
             var a_f = false;
             var l_f = false;
-            if fp.mode != FP_NONE {
+            if job.page_h != 0 {
+                let sp = shared_from_raw<u8>(job.page_h, job.page_tot);
+                defer shared_release<u8>(sp);
+                if fp.mode != FP_NONE {
+                    let mv = shared_view<u8>(sp);
+                    ok_f, a_f, l_f = run_fast_ndjson(mv[job.page_off..job.page_off + job.page_len], fp, init.opts, wout);
+                }
+            } else if fp.mode != FP_NONE {
                 ok_f, a_f, l_f = run_fast_ndjson(job.chunk[..], fp, init.opts, wout);
             }
             let _ = mput(reply_to, NdjsonOutMsg {
@@ -2341,25 +2352,134 @@ struct NdjsonOutMsg {
     }
 }
 
+// Zero-copy `mmap_open_shared` + `shared_clone` parallel NDJSON runner for regular files `512 KiB .. 128 MiB`
+// (`53C-CLI-HONEST-PERF`: eliminates 4-5x chunk copies, probes first 8 KiB for early-flush EPIPE, & streams directly!).
+fn try_run_file_ndjson_mmap(f: const u8[:], fp: const FastPlan&, opts: JqOpts,
+                            pr: const Prog&, env: const VarEnv&, vdoc: const JDoc&,
+                            filter_src: const u8[>..]&, out: u8[>..]&,
+                            any_out: bool&, last_tr: bool&) -> bool {
+    #if TARGET_OS == "wasi" { return false; }
+    #if TARGET_OS != "wasi" {
+        let par_nw = min(hardware_threads(), 4);
+        if par_nw <= 1 { return false; }
+        let st, ok_st = stat(f);
+        if !ok_st || st.size < 524288 || st.size > 134217728 { return false; }
+        let sp, ok_mm = mmap_open_shared(f);
+        defer shared_release<u8>(sp);
+        if !ok_mm { return false; }
+        let mv = shared_view<u8>(sp);
+        if mv.len < 524288 || mv.len > 134217728 { return false; }
+        let bom: i64 = if mv.len >= 3 && mv[0] == 0xEF && mv[1] == 0xBB && mv[2] == 0xBF { 3 } else { 0 };
+        let cut = mv.len;
+        // Early-flush first ~8 KiB chunk before worker fan-out so truncated pipes (`| head -n`) stop in <1 ms!
+        var start_par = bom;
+        if out.len > 0 {
+            if try_write_stdout(out[..]) == -2 || try_flush_stdout() < 0 { exit(141); }
+            out.clear();
+        }
+        let probe_end = min(bom + 8192, cut);
+        let probe_nl = find_byte(mv[probe_end..cut], '\n');
+        let first_cut = if probe_nl >= 0 { probe_end + probe_nl + 1 } else { cut };
+        var probe_ob: u8[>..] = [];
+        let ok_p, ap, lp = run_fast_ndjson(mv[bom..first_cut], fp, opts, probe_ob);
+        if !ok_p { return false; }
+        if probe_ob.len > 0 {
+            if try_write_stdout(probe_ob[..]) == -2 || try_flush_stdout() < 0 { exit(141); }
+        }
+        if ap { any_out = true; last_tr = lp; }
+        start_par = first_cut;
+        if start_par >= cut { return true; }
+
+        let span = cut - start_par;
+        var sl_s: i64[8] = [0; 8];
+        var sl_e: i64[8] = [0; 8];
+        var ns: i64 = 0;
+        var cur_p = start_par;
+        for pi in 0..par_nw {
+            if cur_p >= cut { break; }
+            var end_p = cut;
+            if pi + 1 < par_nw {
+                let target = start_par + ((pi + 1) * span) / par_nw;
+                if target > cur_p && target < cut {
+                    let nl_off = find_byte(mv[target..cut], '\n');
+                    end_p = if nl_off >= 0 { target + nl_off + 1 } else { cut };
+                } else {
+                    let nl_off = find_byte(mv[cur_p..cut], '\n');
+                    end_p = if nl_off >= 0 { cur_p + nl_off + 1 } else { cut };
+                }
+            }
+            sl_s[ns] = cur_p; sl_e[ns] = end_p; ns += 1; cur_p = end_p;
+        }
+        if ns <= 1 {
+            var tail_ob: u8[>..] = [];
+            let ok_t, at, lt = run_fast_ndjson(mv[start_par..cut], fp, opts, tail_ob);
+            if !ok_t {
+                if !process_general(mv[start_par..cut], pr, opts, env, vdoc, out, any_out, last_tr) { exit(5); }
+                return true;
+            }
+            if tail_ob.len > 0 && (try_write_stdout(tail_ob[..]) == -2 || try_flush_stdout() < 0) { exit(141); }
+            if at { any_out = true; last_tr = lt; }
+            return true;
+        }
+        let reply_to = worker_id();
+        var wids: i64[>..] = [];
+        var sent_w: i64 = 0;
+        var all_ok = true;
+        for k in 1..ns {
+            let tid = thread_spawn(ndjson_worker, reply_to);
+            wids.push(tid);
+            let _ = mput(tid, NdjsonInitMsg { opts: opts, filter_src: copy(filter_src) });
+            let ph = shared_into_raw(shared_clone(sp));
+            if mput(tid, NdjsonWorkMsg {
+                done: false, idx: k, page_h: ph, page_tot: mv.len,
+                page_off: sl_s[k], page_len: sl_e[k] - sl_s[k], chunk: [],
+            }) {
+                sent_w += 1;
+            } else {
+                shared_release<u8>(shared_from_raw<u8>(ph, mv.len));
+                all_ok = false;
+            }
+        }
+        var main_ob: u8[>..] = [];
+        let ok0, a0, l0 = run_fast_ndjson(mv[sl_s[0]..sl_e[0]], fp, opts, main_ob);
+        if !ok0 { all_ok = false; }
+        var w_pool: u8[>..] = [];
+        var w_off: i64[8] = [0; 8];
+        var w_len: i64[8] = [0; 8];
+        var w_any: bool[8] = [false; 8];
+        var w_last: bool[8] = [false; 8];
+        for _ in 0..sent_w {
+            let msg = mget<NdjsonOutMsg>();
+            let k = msg.idx;
+            w_any[k] = msg.any_out;
+            w_last[k] = msg.last_tr;
+            w_off[k] = w_pool.len;
+            w_len[k] = msg.out.len;
+            w_pool.append(msg.out[..]);
+            if !msg.ok { all_ok = false; }
+        }
+        for tid in wids { let _ = mput(tid, NdjsonWorkMsg { done: true, idx: 0, chunk: [] }); }
+        for tid in wids { thread_wait(tid); }
+        if !all_ok {
+            // First 8 KiB probe was already flushed to stdout: finish remaining `[start_par..cut]` via general engine!
+            if !process_general(mv[start_par..cut], pr, opts, env, vdoc, out, any_out, last_tr) { exit(5); }
+            return true;
+        }
+        if main_ob.len > 0 && try_write_stdout(main_ob[..]) == -2 { exit(141); }
+        if a0 { any_out = true; last_tr = l0; }
+        for k in 1..ns {
+            if w_len[k] > 0 && try_write_stdout(w_pool[w_off[k]..w_off[k] + w_len[k]]) == -2 { exit(141); }
+            if w_any[k] { any_out = true; last_tr = w_last[k]; }
+        }
+        if try_flush_stdout() < 0 { exit(141); }
+        return true;
+    }
+}
+
 // ---- Main Entry Point --------------------------------------------------------------------
 
 fn print_help() {
-    write_stdout("gjq — pure-Goose zero-DOM AVX2 JSON/NDJSON processor (Phase 32C)\n");
-    write_stdout("Usage: gjq [OPTIONS] FILTER [FILE...]\n");
-    write_stdout("Options:\n");
-    write_stdout("  -r, --raw-output          Output raw strings without JSON quotes\n");
-    write_stdout("  -c, --compact-output      Compact JSON (no pretty-printing)\n");
-    write_stdout("  -S, --sort-keys           Sort object keys lexicographically\n");
-    write_stdout("  -s, --slurp               Read entire input stream into one array\n");
-    write_stdout("  -n, --null-input          Run filter once with `null` input\n");
-    write_stdout("  -R, --raw-input           Read each input line as a string\n");
-    write_stdout("  -e, --exit-status         Exit 1 if last output is false/null (4 if none)\n");
-    write_stdout("  -j, --join-output         Do not print newline after each output\n");
-    write_stdout("  -f, --from-file FILE      Read filter from file\n");
-    write_stdout("      --arg NAME VALUE      Bind $NAME to string VALUE\n");
-    write_stdout("      --argjson NAME JSON   Bind $NAME to parsed JSON value\n");
-    write_stdout("      --schema              1-pass streaming schema + key cardinality + exemplar summary\n");
-    write_stdout("      --unchecked-skip      opt-in AVX2+CLMUL container skip for trusted/pre-validated NDJSON\n");
+    write_stdout("gjq — pure-Goose zero-DOM AVX2 JSON/NDJSON processor (Phase 32C)\nUsage: gjq [OPTIONS] FILTER [FILE...]\nOptions:\n  -r, --raw-output          Output raw strings without JSON quotes\n  -c, --compact-output      Compact JSON (no pretty-printing)\n  -S, --sort-keys           Sort object keys lexicographically\n  -s, --slurp               Read entire input stream into one array\n  -n, --null-input          Run filter once with `null` input\n  -R, --raw-input           Read each input line as a string\n  -e, --exit-status         Exit 1 if last output is false/null (4 if none)\n  -j, --join-output         Do not print newline after each output\n  -f, --from-file FILE      Read filter from file\n      --arg NAME VALUE      Bind $NAME to string VALUE\n      --argjson NAME JSON   Bind $NAME to parsed JSON value\n      --schema              1-pass streaming schema + key cardinality + exemplar summary\n      --unchecked-skip      opt-in AVX2+CLMUL container skip for trusted/pre-validated NDJSON\n");
 }
 
 fn process_general(data: const u8[:], pr: const Prog&, opts: JqOpts, env: const VarEnv&,
@@ -2457,7 +2577,9 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
     let par_nw:  i64      = if TARGET_OS != "wasi" { min(hardware_threads(), 4) } else { 1 };
     let read_sz: i64      = if par_nw > 1 { 4194304 } else { 524288 };
     loop {
-        let nr = ReadFn(buf, read_sz);
+        // 1-step `64 KiB -> 4 MiB` read ramp (`EXP-BLSD-1`: instant `| head -1` latency!).
+        let req_sz: i64 = if first_chunk { 65536 } else { read_sz };
+        let nr = ReadFn(buf, req_sz);
         let is_eof = nr <= 0;
         if is_eof && buf.len == 0 { break; }
         let bom: i64 = if first_chunk && buf.len >= 3
@@ -2576,8 +2698,16 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
             break;
         }
         if a_f { any_out = true; last_tr = l_f; }
-        if !is_eof && out.len >= 65536 {
-            write_stdout(out[..]);
+        let flush_lim: i64 = if !flushed_any { 4096 } else { 65536 };
+        if !is_eof && out.len >= flush_lim {
+            if try_write_stdout(out[..]) == -2 || try_flush_stdout() < 0 {
+                #if TARGET_OS != "wasi" {
+                    for tid in wids { let _ = mput(tid, NdjsonWorkMsg { done: true, idx: 0, chunk: [] }); }
+                    for tid in wids { thread_wait(tid); }
+                    wids.clear();
+                }
+                exit(141);
+            }
             out.clear();
             flushed_any = true;
         }
@@ -2976,17 +3106,21 @@ fn main() {
                     if got { dst.len - before_len } else { 0 }
                 };
             } else {
-                var fh, ok_o = open_file(f, FILE_READ);
-                if !ok_o {
+                if try_run_file_ndjson_mmap(f, fp, opts, pr, env, vdoc, filter_src, out, any_out, last_tr) {
+                    stream_ok = true;
+                } else {
+                    var fh, ok_o = open_file(f, FILE_READ);
+                    if !ok_o {
+                        let _ = close_file(fh);
+                        write_stderr(str("gjq: cannot open ", f, "\n")[..]);
+                        exit(2);
+                    }
+                    stream_ok = stream_ndjson_with(false, fp, opts, pr, env, vdoc, filter_src,
+                                                   buf, carry, out, any_out, last_tr) { dst, max_n =>
+                        file_read(fh, dst, max_n)
+                    };
                     let _ = close_file(fh);
-                    write_stderr(str("gjq: cannot open ", f, "\n")[..]);
-                    exit(2);
                 }
-                stream_ok = stream_ndjson_with(false, fp, opts, pr, env, vdoc, filter_src,
-                                               buf, carry, out, any_out, last_tr) { dst, max_n =>
-                    file_read(fh, dst, max_n)
-                };
-                let _ = close_file(fh);
             }
             if stream_ok { continue; }
         }
