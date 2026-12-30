@@ -1894,6 +1894,26 @@ fn bake_i32_const(out: u8[>..]&, name: const u8[:], vals: const i32[:]) {
     out.append("];\n");
 }
 
+fn bake_byteset_const(out: u8[>..]&, name: const u8[:], bs: const ByteSet&) {
+    format(out, "const ", name, ": ByteSet = ByteSet { members: [");
+    for i in 0..256 {
+        if i > 0 { out.append(","); }
+        out.append(if bs.members[i] { "true" } else { "false" });
+    }
+    format(out, "], kind: ", bs.kind as i64, ", invert: ", if bs.invert { "true" } else { "false" },
+           ", bytes: [", bs.bytes[0] as i64, ", ", bs.bytes[1] as i64, ", ", bs.bytes[2] as i64, "], lo: [");
+    for i in 0..16 {
+        if i > 0 { out.append(","); }
+        format(out, bs.lo[i] as i64);
+    }
+    out.append("], hi: [");
+    for i in 0..16 {
+        if i > 0 { out.append(","); }
+        format(out, bs.hi[i] as i64);
+    }
+    out.append("] };\n");
+}
+
 fn bake(fn_name: const u8[:], pat: const u8[:]) -> u8[>..] {
     let re = from_quote(pat);
     var out: u8[>..] = [];
@@ -1958,6 +1978,72 @@ fn bake(fn_name: const u8[:], pat: const u8[:]) -> u8[>..] {
     }
     bake_u8_const(out, str(pfx, "CLS"), re.classes[..]);
     bake_i32_const(out, str(pfx, "REV"), re.rev.trans[..]);
+
+    // `53C-WEB-PE-HYGIENE-V2` (EXP-W4): Specialize `re.skip` SIMD/find_bytes skip loops inside `regex::bake`
+    // (respecting the `<= 4 KiB` DSB cap so we convert the 21.9x baked-DFA slowdown into a ~26x speedup!).
+    var has_skip = false;
+    let skip_fn = str(pfx, "skip");
+    if re.skip == Skip.PrefixLit && re.prefix_lit.len > 0 {
+        has_skip = true;
+        bake_u8_const(out, str(pfx, "PLIT"), re.prefix_lit[..]);
+        let min_len = max(re.filter.len, re.prefix_lit.len);
+        let ll = re.prefix_lit.len;
+        format(out, "inline fn ", skip_fn, "(text: const u8[:], i: i64) -> i64 {\n");
+        format(out, "    let fits = text.len - ", min_len - 1, ";\n");
+        out.append("    if i >= fits { return text.len; }\n");
+        format(out, "    let end = min(text.len, fits + ", ll - 1, ");\n");
+        format(out, "    let hit = find_bytes(text[i..end], ", pfx, "PLIT[..]);\n");
+        out.append("    return if hit >= 0 && i + hit < fits { i + hit } else { text.len };\n}\n");
+    } else if re.skip == Skip.Prefix && re.filter.len > 0 {
+        has_skip = true;
+        bake_byteset_const(out, str(pfx, "BS1"), re.filter.set1);
+        if re.filter.at1 != re.filter.at2 {
+            bake_byteset_const(out, str(pfx, "BS2"), re.filter.set2);
+        }
+        format(out, "inline fn ", skip_fn, "(text: const u8[:], i: i64) -> i64 {\n");
+        format(out, "    let fits = text.len - ", re.filter.len - 1, ";\n");
+        out.append("    if i >= fits { return text.len; }\n");
+        if re.filter.at1 == re.filter.at2 {
+            format(out, "    let p = find_any(text[i + ", re.filter.at1, "..fits + ", re.filter.at1, "], ", pfx, "BS1);\n");
+        } else {
+            format(out, "    let p = find_pair(text[i + ", re.filter.at1, "..fits + ", re.filter.at2, "], ", pfx, "BS1, ", re.filter.at2 - re.filter.at1, ", ", pfx, "BS2);\n");
+        }
+        out.append("    return if p >= 0 { i + p } else { text.len };\n}\n");
+    } else if re.skip == Skip.Teddy && re.teddy.n_pats > 0 {
+        has_skip = true;
+        var pats: (const u8[:])[>..] = [];
+        for i in 0..re.teddy.n_pats {
+            let po = re.teddy.pat_offs[i] as i64;
+            let pl = re.teddy.pat_lens[i] as i64;
+            pats.push(re.teddy.pats[po..po + pl]);
+        }
+        let td_fn = str(pfx, "teddy");
+        out.append(search::bake_teddy(td_fn[..], pats[..]));
+        format(out, "inline fn ", skip_fn, "(text: const u8[:], i: i64) -> i64 {\n");
+        format(out, "    let p, _ = ", td_fn, "(text, i);\n");
+        out.append("    return if p >= 0 { p } else { text.len };\n}\n");
+    } else if re.skip == Skip.Inner && !re.looks && re.before.trans.len > 0 && re.before.trans.len <= 1024 {
+        has_skip = true;
+        bake_byteset_const(out, str(pfx, "INNER"), re.inner);
+        bake_i32_const(out, str(pfx, "BEFORE"), re.before.trans[..]);
+        format(out, "inline fn ", skip_fn, "(text: const u8[:], i: i64) -> i64 {\n");
+        out.append("    var lo = i;\n    var q = i;\n    while q < text.len {\n");
+        format(out, "        let k = find_any(text[q..], ", pfx, "INNER);\n");
+        out.append("        if k < 0 { break; }\n        q += k;\n");
+        format(out, "        var bs: i32 = ", re.before.start as i64, ";\n");
+        format(out, "        var first: i64 = if bs < ", re.before.match_end as i64, " { q } else { -1 };\n");
+        out.append("        var j = q;\n        while j > lo {\n");
+        format(out, "            bs = ", pfx, "BEFORE[bs + ", pfx, "CLS[text[j - 1]]];\n            j -= 1;\n");
+        format(out, "            if bs < ", re.before.match_end as i64, " { if bs == 0 { break; } first = j; }\n");
+        out.append("        }\n        if first >= 0 { return first; }\n        q += 1;\n        lo = q;\n    }\n    return text.len;\n}\n");
+    } else if re.skip == Skip.Line && re.looks {
+        has_skip = true;
+        format(out, "inline fn ", skip_fn, "(text: const u8[:], i: i64) -> i64 {\n");
+        out.append("    if i == 0 || text[i - 1] == '\\n' { return i; }\n");
+        out.append("    let k = find_byte(text[i..], '\\n');\n");
+        out.append("    return if k >= 0 { i + k + 1 } else { text.len };\n}\n");
+    }
+
     let n_cols = (re.fwd.eoi as i64) + (if re.looks { 1 } else { 0 });
     let n_states = if n_cols > 0 { re.fwd.trans.len / n_cols } else { 0 };
     var nz_edges: i64 = 0;
@@ -1974,11 +2060,25 @@ fn bake(fn_name: const u8[:], pat: const u8[:]) -> u8[>..] {
         bake_i32_const(out, str(pfx, "RSTARTS"), re.rev.starts[..]);
         format(out, "fn ", fn_name, "_find_end(text: const u8[:], at: i64 = 0) -> i64 {\n");
         out.append("    if at < 0 || at > text.len { return -1; }\n");
-        out.append("    var last: i64 = -1;\n    var i = at;\n");
+        out.append("    var last: i64 = -1;\n");
+        if has_skip {
+            format(out, "    var i = ", skip_fn, "(text, at);\n");
+        } else {
+            out.append("    var i = at;\n");
+        }
         format(out, "    var s = ", pfx, "FSTARTS[if i == 0 { 0 } else { regex::KINDS[text[i - 1]] as i64 }];\n");
         out.append("    while i < text.len {\n");
         format(out, "        s = ", pfx, "FWD[s + ", pfx, "CLS[text[i]]];\n");
-        format(out, "        if s < ", re.fwd.match_end as i64, " {\n            if s == 0 { return last; }\n            last = i;\n        }\n");
+        if has_skip && re.fwd.special > re.fwd.match_end {
+            format(out, "        if s < ", re.fwd.special as i64, " {\n");
+            out.append("            if s == 0 { return last; }\n");
+            format(out, "            if s < ", re.fwd.match_end as i64, " {\n                last = i;\n            } else {\n");
+            format(out, "                i = ", skip_fn, "(text, i + 1);\n");
+            format(out, "                s = ", pfx, "FSTARTS[if i == 0 { 0 } else { regex::KINDS[text[i - 1]] as i64 }];\n");
+            out.append("                continue;\n            }\n        }\n");
+        } else {
+            format(out, "        if s < ", re.fwd.match_end as i64, " {\n            if s == 0 { return last; }\n            last = i;\n        }\n");
+        }
         out.append("        i += 1;\n    }\n");
         format(out, "    s = ", pfx, "FWD[s + ", re.fwd.eoi as i64, "];\n");
         format(out, "    if s != 0 && s < ", re.fwd.match_end as i64, " { last = text.len; }\n    return last;\n}\n");
@@ -1994,10 +2094,15 @@ fn bake(fn_name: const u8[:], pat: const u8[:]) -> u8[>..] {
     } else {
         let start_st = re.fwd.start / n_cols;
         let match_st = re.fwd.match_end / n_cols;
+        let spec_st  = re.fwd.special / n_cols;
         format(out, "fn ", fn_name, "_find_end(text: const u8[:], at: i64 = 0) -> i64 {\n");
         out.append("    if at < 0 || at > text.len { return -1; }\n");
         format(out, "    var last: i64 = ", if re.nullable { "at" } else { "-1" }, ";\n");
-        out.append("    var i = at;\n");
+        if has_skip {
+            format(out, "    var i = ", skip_fn, "(text, at);\n");
+        } else {
+            out.append("    var i = at;\n");
+        }
         if use_switch {
             format(out, "    var s: i32 = ", start_st, ";\n");
             out.append("    while i < text.len {\n");
@@ -2014,13 +2119,21 @@ fn bake(fn_name: const u8[:], pat: const u8[:]) -> u8[>..] {
                 out.append("                _ => 0,\n            },\n");
             }
             out.append("            _ => 0,\n        };\n        i += 1;\n");
-            format(out, "        if s < ", match_st, " { if s == 0 { return last; } last = i; }\n");
+            if has_skip && spec_st > match_st {
+                format(out, "        if s < ", spec_st, " { if s >= ", match_st, " { i = ", skip_fn, "(text, i); } else if s == 0 { return last; } else { last = i; } }\n");
+            } else {
+                format(out, "        if s < ", match_st, " { if s == 0 { return last; } last = i; }\n");
+            }
             out.append("    }\n    return last;\n}\n");
         } else {
             format(out, "    var s: i32 = ", re.fwd.start as i64, ";\n");
             out.append("    while i < text.len {\n");
             format(out, "        s = ", pfx, "FWD[s + ", pfx, "CLS[text[i]]];\n        i += 1;\n");
-            format(out, "        if s < ", re.fwd.match_end as i64, " { if s == 0 { return last; } last = i; }\n");
+            if has_skip && re.fwd.special > re.fwd.match_end {
+                format(out, "        if s < ", re.fwd.special as i64, " { if s >= ", re.fwd.match_end as i64, " { i = ", skip_fn, "(text, i); } else if s == 0 { return last; } else { last = i; } }\n");
+            } else {
+                format(out, "        if s < ", re.fwd.match_end as i64, " { if s == 0 { return last; } last = i; }\n");
+            }
             out.append("    }\n    return last;\n}\n");
         }
         format(out, "fn ", fn_name, "_find(text: const u8[:], at: i64 = 0) -> i64, i64 {\n");

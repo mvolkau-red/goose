@@ -1,7 +1,7 @@
 // Stage 47B: Universal Pure-Goose Polyglot Bindgen CLI (`tools/bindgen.goose`).
 // Invoked via `goose bindgen <src.goose> --lang=<lang> --out <dir> [--prefix=<pfx>] [--lib=<name>]`.
 // Runs Stage-2 `#check #run` over `packages/gfork_bridge/glue.goose` (0 per-language C++ codegen in `src/`!).
-import os, fs, proc, cli, json;
+import os, fs, proc, cli, json, comptime;
 import bind_emit from "../packages/gfork_bridge";
 
 fn print_usage() {
@@ -79,33 +79,51 @@ fn find_bridge_pkg_dir(out: u8[>..]&) -> bool {
     return false;
 }
 
-// Finds byte offset right after a top-level `namespace ...;` line (if present) so injected imports are syntactically valid.
-pure fn after_leading_namespace(src: const u8[:]) -> i64 {
+// Rewrites relative `import ... from "./..."` / `"../..."` paths against `src_dir` so the temporary
+// reflection driver can live cleanly inside `temp_dir()` without touching read-only source trees.
+fn rewrite_rel_imports(src: const u8[:], src_dir: const u8[:], out: u8[>..]&) {
+    out.clear();
+    if src_dir.len == 0 { out.append(src); return; }
     var i: i64 = 0;
     while i < src.len {
-        while i < src.len && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1; }
-        if i + 1 < src.len && src[i] == '/' && src[i + 1] == '/' {
-            while i < src.len && src[i] != '\n' { i += 1; }
+        let ws = ct_skip_goose_ws_comments(src, i);
+        if ws > i {
+            out.append(src[i..ws]);
+            i = ws;
             continue;
         }
-        if i + 1 < src.len && src[i] == '/' && src[i + 1] == '*' {
-            i += 2;
-            while i + 1 < src.len && !(src[i] == '*' && src[i + 1] == '/') { i += 1; }
-            if i + 1 < src.len { i += 2; }
+        if src[i] == '"' || src[i] == '\'' {
+            let ns = ct_skip_goose_string(src, i);
+            out.append(src[i..ns]);
+            i = ns;
             continue;
         }
-        break;
-    }
-    if i + 10 <= src.len && src[i..i + 9] == "namespace" && (src[i + 9] == ' ' || src[i + 9] == '\t') {
-        while i < src.len && src[i] != ';' { i += 1; }
-        if i < src.len && src[i] == ';' {
-            i += 1;
-            if i < src.len && src[i] == '\r' { i += 1; }
-            if i < src.len && src[i] == '\n' { i += 1; }
-            return i;
+        if i + 4 <= src.len && src[i..i + 4] == "from" &&
+           (i + 4 == src.len || src[i + 4] == ' ' || src[i + 4] == '\t' || src[i + 4] == '\r' || src[i + 4] == '\n' || src[i + 4] == '/') &&
+           (i == 0 || !((src[i - 1] >= 'a' && src[i - 1] <= 'z') || (src[i - 1] >= 'A' && src[i - 1] <= 'Z') ||
+                        (src[i - 1] >= '0' && src[i - 1] <= '9') || src[i - 1] == '_')) {
+            let q = ct_skip_goose_ws_comments(src, i + 4);
+            if q < src.len && src[q] == '"' && !(q + 2 < src.len && src[q + 1] == '"' && src[q + 2] == '"') {
+                let qend = ct_skip_goose_string(src, q);
+                if qend > q + 1 && src[qend - 1] == '"' {
+                    let inner = src[q + 1..qend - 1];
+                    if inner == "." || inner == ".." || starts_with(inner, "./") || starts_with(inner, "../") {
+                        out.append(src[i..q + 1]);
+                        var joined: u8[>..] = [];
+                        fs::join(joined, src_dir, inner);
+                        var jesc: u8[>..] = [];
+                        escape_goose_path(joined[..], jesc);
+                        out.append(jesc[..]);
+                        out.push('"');
+                        i = qend;
+                        continue;
+                    }
+                }
+            }
         }
+        out.push(src[i]);
+        i += 1;
     }
-    return 0;
 }
 
 fn main() {
@@ -200,7 +218,15 @@ fn main() {
             if r.out.len > 0 { write_stderr(r.out[..]); }
             exit(r.code);
         }
-        print("goose bindgen: wrote ", hdr_path[..], "\n");
+        if as_json {
+            var jo: u8[>..] = [];
+            jo.append("{\"ok\":true,\"tool\":\"bindgen\",\"lang\":\"c\",\"header\":");
+            json::format_string(jo, hdr_path[..]);
+            jo.append("}\n");
+            print(jo[..]);
+        } else {
+            print("goose bindgen: wrote ", hdr_path[..], "\n");
+        }
         return;
     }
 
@@ -239,11 +265,7 @@ fn main() {
     norm_slashes(abs_src[..], norm_src);
     let src_dir = fs::dir(norm_src[..]);
     var drv_path: u8[>..] = [];
-    if src_dir.len > 0 {
-        fs::join(drv_path, src_dir, str(".__gfork_bindgen_", pid(), "_", clock_ns(), ".goose"));
-    } else {
-        format(drv_path, ".__gfork_bindgen_", pid(), "_", clock_ns(), ".goose");
-    }
+    fs::join(drv_path, glue_dir[..], str("gfork_bindgen_drv_", pid(), "_", clock_ns(), ".goose"));
 
     var abi_path: u8[>..] = [];
     fs::join(abi_path, norm_out[..], str(lib_name[..], ".abi.json"));
@@ -256,11 +278,13 @@ fn main() {
     var bridge_esc: u8[>..] = [];
     escape_goose_path(glue_dir[..], bridge_esc);
 
-    let split_at = after_leading_namespace(src_bytes[..]);
+    var rewritten_src: u8[>..] = [];
+    rewrite_rel_imports(src_bytes[..], src_dir, rewritten_src);
+    let split_at = ct_after_leading_namespace(rewritten_src[..]);
     var drv: u8[>..] = [];
-    if split_at > 0 { drv.append(src_bytes[..split_at]); }
+    if split_at > 0 { drv.append(rewritten_src[..split_at]); }
     format(drv, "import glue from \"", bridge_esc[..], "\";\n");
-    drv.append(src_bytes[split_at..]);
+    drv.append(rewritten_src[split_at..]);
     drv.append("\n");
     format(drv, "#check #run gfork_glue::write_abi_v1(\"", abi_esc[..], "\", \"", lib_esc[..], "\", \"", pfx_esc[..], "\");\n");
 

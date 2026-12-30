@@ -12,17 +12,19 @@ struct Params {
     db:         bool = false,
     allow_quit: bool = false,
     sandbox:    bool = false,
+    metrics:    bool = false,
 }
 
 fn prelude(p: Params) {
     emit("import std, os, fs, html, http, http_io, io_ring, sse, crypto, json, gzip, sim, web_routes, web_rt");
     if p.db { emit(", sqlite"); }
+    if p.metrics { emit(", metrics"); }
     emit(";\ntype WebRes = web_rt::Ctx&;\n");
 }
 
 // `emit_router()` now lives in `stdlib/web_routes.goose` (shared by `#platform web` and composable `web::p()`).
 fn entry(p: Params) {
-    emit_router();
+    emit_router(p.metrics);
     emit("struct __WebWorkerInit { port: i64, writer_tid: i64, db_engine: i64, max_conns: i64, allow_quit: bool, use_db: bool, enable_gz: bool, host: u8[], db_path: u8[], tls_cert: u8[], tls_key: u8[], tls_ca: u8[], peer_tids: i64[] }\n");
     emit("thread_fn __web_worker(wid: i64) {\n");
     emit("    let cfg = mget<__WebWorkerInit>();\n");
@@ -88,8 +90,7 @@ fn entry(p: Params) {
 }
 
 fn entry_test(p: Params) {
-    let _ = p;
-    emit_router();
+    emit_router(p.metrics);
     let pool = decl_pool();
     let fns = decl_fns();
     let params = decl_params();
@@ -109,7 +110,7 @@ fn entry_test(p: Params) {
 }
 
 fn entry_sim(p: Params) {
-    emit_router();
+    emit_router(p.metrics);
     let pool = decl_pool();
     let rnotes = notes<web::Route>(pool);
     let rcount = rnotes.len;

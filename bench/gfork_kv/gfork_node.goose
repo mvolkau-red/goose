@@ -7,7 +7,7 @@
 // Usage:
 //   gfork_node --port 19101 --data .work/node1.img --dir .work --shards 4 --durability quorum|volatile
 //   gfork_node --node-id 0 --port 19101 --peer 127.0.0.1:19102 --peer 127.0.0.1:19103 --data .work/n0.img
-import std, os, fs, sim, time, binary, blake3, crypto, csr, ilp, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_vsr, merkle_log, cert_admit, trace_ir, learner, io_ring, tcp, tls_crypto, web_rt;
+import std, os, fs, sim, time, binary, blake3, crypto, csr, ilp, storage_sim, gfork_core, gfork_kv, gfork_wire, gfork_vsr, merkle_log, cert_admit, trace_ir, learner, io_ring, tcp, tls_crypto, web_rt, metrics;
 
 const NODE_MAX_SLOTS:      i64 = 1024;
 const NODE_MAX_PEERS:      i64 = 5;
@@ -743,6 +743,10 @@ pure fn match_http_probe_path(buf: const u8[:], exact_path: const u8[:]) -> bool
     return nxt == ' ' || nxt == '?';
 }
 
+// Persistent per-worker cumulative Prometheus latency histogram for `/metrics` scrapes (monotonic `_count`/`_bucket`).
+var g_scrape_hist: metrics::Histogram = default<metrics::Histogram>();
+var g_scrape_hist_ready: bool = false;
+
 // Built-in HTTP/1.1 `/healthz`, `/metrics` (Prometheus text!), & `/v1/immu/*` (Pack 1 Verifiable Ledger) responder.
 fn try_dispatch_http_probe<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
                               dev: D&, s: sim::Sim&, wsc: const gfork_wire::WireScratch&,
@@ -767,6 +771,7 @@ fn try_dispatch_http_probe<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCor
         return true, hdr_end + 4, true;
     }
     if match_http_probe_path(buf, "/metrics") {
+        let scrape_t0 = time_ns();
         if !http_bearer_ok(buf[..hdr_end], auth_token) {
             record_sec_audit(sec_mlog, merkle_log::SecAuditKind.AuthFail,
                              0, 0, 101, time_ns() / time::NS_PER_SEC);
@@ -775,17 +780,33 @@ fn try_dispatch_http_probe<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCor
                    un.len, "\r\nConnection: close\r\n\r\n", un);
             return true, hdr_end + 4, true;
         }
-        format(body,
-               "gfork_lsn ", kv.global_lsn, "\n",
-               "gfork_keys ", kv.ents.len, "\n",
-               "gfork_arena_bytes ", kv.arena.len, "\n",
-               "gfork_wal_tail_bytes ", core.wal_tail_off, "\n",
-               "gfork_active_conns ", active_conns, "\n",
-               "gfork_vsr_view ", rep.state.view, "\n",
-               "gfork_vsr_commit_no ", rep.state.commit_no, "\n",
-               "gfork_sec_audit_lsn ", sec_mlog.last_lsn, "\n",
-               "gfork_sec_audit_events ", sec_mlog.tail.len, "\n");
-        format(tx, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ",
+        metrics::append_prom_header(body, "gfork_lsn", "Current committed GforkKV log sequence number", "counter");
+        metrics::format_prometheus_counter_value(body, "gfork_lsn", kv.global_lsn);
+        metrics::append_prom_header(body, "gfork_keys", "Current number of live keys in GforkKV", "gauge");
+        metrics::format_prometheus_gauge_value(body, "gfork_keys", kv.ents.len);
+        metrics::append_prom_header(body, "gfork_arena_bytes", "Live value arena bytes in GforkKV", "gauge");
+        metrics::format_prometheus_gauge_value(body, "gfork_arena_bytes", kv.arena.len);
+        metrics::append_prom_header(body, "gfork_wal_tail_bytes", "Current WAL tail byte offset", "gauge");
+        metrics::format_prometheus_gauge_value(body, "gfork_wal_tail_bytes", core.wal_tail_off as! i64);
+        metrics::append_prom_header(body, "gfork_active_conns", "Current active client connections", "gauge");
+        metrics::format_prometheus_gauge_value(body, "gfork_active_conns", active_conns);
+        metrics::append_prom_header(body, "gfork_vsr_view", "Current VSR consensus view number", "counter");
+        metrics::format_prometheus_counter_value(body, "gfork_vsr_view", rep.state.view);
+        metrics::append_prom_header(body, "gfork_vsr_commit_no", "Current VSR committed op number", "counter");
+        metrics::format_prometheus_counter_value(body, "gfork_vsr_commit_no", rep.state.commit_no);
+        metrics::append_prom_header(body, "gfork_sec_audit_lsn", "Latest security audit Merkle log LSN", "counter");
+        metrics::format_prometheus_counter_value(body, "gfork_sec_audit_lsn", sec_mlog.last_lsn);
+        metrics::append_prom_header(body, "gfork_sec_audit_events", "Buffered security audit events", "gauge");
+        metrics::format_prometheus_gauge_value(body, "gfork_sec_audit_events", sec_mlog.tail.len);
+        if !g_scrape_hist_ready {
+            g_scrape_hist = metrics::histogram_latency_ms();
+            g_scrape_hist_ready = true;
+        }
+        let scrape_ms = ((time_ns() - scrape_t0) as f64) / 1000000.0;
+        metrics::histogram_observe(g_scrape_hist, if scrape_ms >= 0.0 { scrape_ms } else { 0.0 });
+        metrics::format_prometheus_histogram(body, "gfork_metrics_scrape_duration_ms",
+                                             "Duration of /metrics Prometheus scrape in milliseconds", g_scrape_hist);
+        format(tx, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ",
                body.len, "\r\nConnection: close\r\n\r\n");
         tx.append(body[..]);
         return true, hdr_end + 4, true;

@@ -492,6 +492,108 @@ pure fn ct_is_valid_ident(s: const u8[:]) -> bool {
     return true;
 }
 
+// ============================================================================
+// Canonical Zero-Alloc Goose Source Lexer (`53C-WEB-PE-HYGIENE-V2`)
+// Handles nested `/* /* */ */` block comments, `//` line comments, `"..."`,
+// `'...'`, `"""..."""` literals, and balanced delimiters without regex drift.
+// ============================================================================
+
+// Advances past a Goose string/char literal starting at `pos` (`"`, `'`, or `"""`).
+pure fn ct_skip_goose_string(src: const u8[:], pos: i64) -> i64 {
+    if pos < 0 || pos >= src.len { return pos; }
+    let q = src[pos];
+    if q == '"' && pos + 2 < src.len && src[pos + 1] == '"' && src[pos + 2] == '"' {
+        // Goose `"""..."""` triple-quoted strings are raw (no backslash escapes; next `"""` closes).
+        var i = pos + 3;
+        while i + 2 < src.len {
+            if src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"' { return i + 3; }
+            i += 1;
+        }
+        return src.len;
+    }
+    if q == '"' || q == '\'' {
+        var i = pos + 1;
+        while i < src.len {
+            if src[i] == '\\' && i + 1 < src.len { i += 2; continue; }
+            if src[i] == q { return i + 1; }
+            i += 1;
+        }
+        return src.len;
+    }
+    return pos;
+}
+
+// Skips whitespace, `//` line comments, and arbitrarily nested `/* /* */ */` block comments.
+pure fn ct_skip_goose_ws_comments(src: const u8[:], pos: i64) -> i64 {
+    var i = pos;
+    while i < src.len {
+        while i < src.len && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1; }
+        if i + 1 < src.len && src[i] == '/' && src[i + 1] == '/' {
+            i += 2;
+            while i < src.len && src[i] != '\n' { i += 1; }
+            continue;
+        }
+        if i + 1 < src.len && src[i] == '/' && src[i + 1] == '*' {
+            i += 2;
+            var depth: i64 = 1;
+            while i + 1 < src.len && depth > 0 {
+                if src[i] == '/' && src[i + 1] == '*' { depth += 1; i += 2; }
+                else if src[i] == '*' && src[i + 1] == '/' { depth -= 1; i += 2; }
+                else { i += 1; }
+            }
+            if depth > 0 { return src.len; }
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+// Returns byte offset right after a leading `namespace ...;` declaration (skipping leading comments, including nested `/* */`), or 0.
+pure fn ct_after_leading_namespace(src: const u8[:]) -> i64 {
+    var i = ct_skip_goose_ws_comments(src, 0);
+    if i + 10 <= src.len && src[i..i + 9] == "namespace" &&
+       (src[i + 9] == ' ' || src[i + 9] == '\t' || src[i + 9] == '\r' || src[i + 9] == '\n') {
+        i += 9;
+        while i < src.len && src[i] != ';' {
+            let nxt = ct_skip_goose_ws_comments(src, i);
+            if nxt > i { i = nxt; continue; }
+            i += 1;
+        }
+        if i < src.len && src[i] == ';' {
+            i += 1;
+            if i < src.len && src[i] == '\r' { i += 1; }
+            if i < src.len && src[i] == '\n' { i += 1; }
+            return i;
+        }
+    }
+    return 0;
+}
+
+// Scans balanced `open_ch ... close_ch` starting at `open_pos`, skipping Goose comments & string/char literals.
+// Returns index of matching `close_ch`, or -1 if unterminated.
+pure fn ct_skip_goose_delim(src: const u8[:], open_pos: i64, open_ch: u8, close_ch: u8) -> i64 {
+    if open_pos < 0 || open_pos >= src.len || src[open_pos] != open_ch { return -1; }
+    var i = open_pos + 1;
+    var depth: i64 = 1;
+    while i < src.len && depth > 0 {
+        let ws = ct_skip_goose_ws_comments(src, i);
+        if ws > i { i = ws; continue; }
+        let c = src[i];
+        if c == '"' || c == '\'' {
+            i = ct_skip_goose_string(src, i);
+            continue;
+        }
+        if c == open_ch { depth += 1; }
+        else if c == close_ch {
+            depth -= 1;
+            if depth == 0 { return i; }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
 pure fn ct_note_arg(args: const u8[:], key: const u8[:]) -> const u8[:], bool {
     var i: i64 = 0;
     while i < args.len {

@@ -9,7 +9,7 @@
 //       and Z3-verified `#migrate(from = V1, to = V2, ver = N)`!
 namespace gfork_records;
 
-import std, math, binary, bits, comptime, app, sim, gfork_core, gfork_kv, vsimd, dictionary, ilp, sort_simd;
+import std, math, binary, bits, comptime, app, sim, storage_sim, gfork_core, gfork_kv, vsimd, dictionary, ilp, sort_simd;
 
 const I32_MAX: i64 = 2147483647;
 const MAX_IDX_CAP: i64 = 1073741824; // 1 << 30
@@ -1488,27 +1488,344 @@ fn apply_version_fence<D>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
     return true;
 }
 
+// `53C-WEB-PE-HYGIENE-V2`: Real VOPR mixed-version WAL + corrupt-frame + version-fence + crash-recovery verifier
+// invoked by every auto-synthesized `@spec::scenario("migrate_<fn>_mixed_wal")`!
+fn wal_verify_mixed_migrate(target_ver: u32, seed: u64) -> bool {
+    if target_ver < 2 || target_ver > 65535 { return false; }
+    var core = gfork_core::GforkCore { .. };
+    var dev = storage_sim::SimBlockDev { .. };
+    var env = sim::Sim { .. };
+    sim::init_seed(env, seed, 1000);
+    let cfg = gfork_core::CoreConfig {
+        wal_zone_bytes: 32768,
+        disk_cap_bytes: 262144,
+        n_workers:      1,
+        schema_ver:     1, ..
+    };
+    if !gfork_core::open_sim(core, dev, env, cfg, storage_sim::FaultConfig { .. }) { return false; }
+    if core.cfg.schema_ver != 1 { return false; }
+
+    // 1. Write mixed-version WAL records: legacy v1 (`wal_put_record`) + migrated vN (`wal_put_versioned`).
+    let v1_pay: const u8[:] = "v1_row_payload";
+    let v2_pay: const u8[:] = "vN_row_payload";
+    let l1, ok1 = wal_put_record(core, dev, env, 1, 101, v1_pay, 100);
+    if !ok1 || l1 == 0 { return false; }
+    let l2, ok2 = wal_put_versioned(core, dev, env, 1, 202, target_ver as! u16, v2_pay, 200);
+    if !ok2 || l2 <= l1 { return false; }
+
+    var got_v1: u16 = 0; var out_v1: u8[>..] = [];
+    let f1, r1 = wal_get_versioned(core, dev, env, 1, 101, got_v1, out_v1);
+    if !r1 || !f1 || got_v1 != 1 || out_v1[..] != v1_pay { return false; }
+    var got_v2: u16 = 0; var out_v2: u8[>..] = [];
+    let f2, r2 = wal_get_versioned(core, dev, env, 1, 202, got_v2, out_v2);
+    if !r2 || !f2 || got_v2 != target_ver || out_v2[..] != v2_pay { return false; }
+
+    // 2. Corrupt WAL frame & malformed inline/PK rejection (fail-closed!).
+    let _, bad_in0 = wal_unwrap_inline("");
+    let bad_tag: u8[2] = [0x7F, 0x01];
+    let _, bad_in1 = wal_unwrap_inline(bad_tag[..]);
+    let _, bad_pk  = wal_decode_pk_key("short");
+    if bad_in0 || bad_in1 || bad_pk { return false; }
+    var bad_pg: u8[>..] = [];
+    bad_pg.resize(64, 0xAB);
+    var cur = GwalCursor {};
+    let bad_gwal, _ = wal_apply_gwal_bytes(bad_pg[..], cur) { _op, _tid, _k, _v, _lsn => true };
+    if bad_gwal { return false; }
+
+    // 3. Apply atomic `apply_version_fence` upgrade, reject downgrade & same-version, verify I/O rollback!
+    if !apply_version_fence(core, dev, env, target_ver) { return false; }
+    if core.cfg.schema_ver != target_ver { return false; }
+    if apply_version_fence(core, dev, env, target_ver - 1) { return false; }
+    if apply_version_fence(core, dev, env, target_ver) { return false; }
+    dev.open = false;
+    let io_ok = apply_version_fence(core, dev, env, target_ver + 1);
+    dev.open = true;
+    if io_ok || core.cfg.schema_ver != target_ver { return false; }
+
+    // 4. Crash & recover on a fresh `GforkCore`: `schema_ver` AND both mixed-version rows survive!
+    storage_sim::sim_dev_crash(dev, env);
+    var core2 = gfork_core::GforkCore { .. };
+    if !gfork_core::recover(core2, dev, env) { return false; }
+    if core2.cfg.schema_ver != target_ver { return false; }
+    let rf1, ro1 = wal_get_versioned(core2, dev, env, 1, 101, got_v1, out_v1);
+    let rf2, ro2 = wal_get_versioned(core2, dev, env, 1, 202, got_v2, out_v2);
+    if !ro1 || !rf1 || got_v1 != 1 || out_v1[..] != v1_pay { return false; }
+    if !ro2 || !rf2 || got_v2 != target_ver || out_v2[..] != v2_pay { return false; }
+    return true;
+}
+
 // ============================================================================
-// 7. Acadia-Inspired Compile-Time `#policy` Residual Classes (Capped to <= 3)
+// 7. Comptime 6-Variable Exact ROBDD `#policy` Partial Evaluator (`u64` Truth Table)
 // ============================================================================
 
 const POLICY_ALWAYS_ALLOW: i64 = 0; // 0 ns runtime overhead; `shared_view = true` allowed
 const POLICY_ALWAYS_DENY:  i64 = 1; // short-circuits before storage; `shared_view = true` allowed
-const POLICY_ROW_PRED:     i64 = 2; // inline register compare (`is_admin || (uid > 0 && owner == uid)`); `shared_view = true` FORBIDDEN
+const POLICY_ROW_PRED:     i64 = 2; // BDD-specialized residual predicate; `shared_view = true` FORBIDDEN
 const POLICY_UNKNOWN:      i64 = -1;
 
-// Stage-1 symbolic evaluator mapping policy rules to <= 3 residual classes (fail-closed on unknown!).
-pure fn classify_policy_expr(expr: const u8[:]) -> i64 {
-    if expr == "allow" || expr == "public" || expr == "true" { return POLICY_ALWAYS_ALLOW; }
-    if expr == "deny" || expr == "none" || expr == "false" { return POLICY_ALWAYS_DENY; }
-    if expr == "owner" || expr == "owner_or_admin" || expr == "tenant" {
-        return POLICY_ROW_PRED;
+// Exact 6-variable ROBDD truth-table constants (64 rows in one `u64`!).
+const BDD_SUPER_ADMIN: u64 = 0xAAAAAAAAAAAAAAAA; // v0: super_admin (`(roles & 1) != 0` / `is_admin`)
+const BDD_ORG_ADMIN:   u64 = 0xCCCCCCCCCCCCCCCC; // v1: org_admin (`(roles & 32) != 0 && same_tenant`)
+const BDD_OWNER:       u64 = 0xF0F0F0F0F0F0F0F0; // v2: same tenant / row owner
+const BDD_AUTH:        u64 = 0xFF00FF00FF00FF00; // v3: authenticated (`sub_len > 0` / `viewer_uid > 0`)
+const BDD_ROLE_OK:     u64 = 0xFFFF0000FFFF0000; // v4: `(roles & req_role) != 0`
+const BDD_ACR_OK:      u64 = 0xFFFFFFFF00000000; // v5: `acr >= min_acr`
+const BDD_TRUE:        u64 = 0xFFFFFFFFFFFFFFFF;
+const BDD_FALSE:       u64 = 0;
+
+struct PolicyBdd {
+    tt:       u64  = 0,
+    cls:      i64  = POLICY_UNKNOWN,
+    req_role: u64  = 0,
+    min_acr:  u8   = 0,
+    has_role: bool = false,
+    has_acr:  bool = false,
+    ok:       bool = false,
+}
+
+pure fn bdd_cofactor(tt: u64, v: i64, val: bool) -> u64 {
+    if v == 0 {
+        let m: u64 = if val { 0xAAAAAAAAAAAAAAAA } else { 0x5555555555555555 };
+        let x = tt & m;
+        return if val { x | (x >> 1) } else { x | (x << 1) };
     }
-    return POLICY_UNKNOWN;
+    if v == 1 {
+        let m: u64 = if val { 0xCCCCCCCCCCCCCCCC } else { 0x3333333333333333 };
+        let x = tt & m;
+        return if val { x | (x >> 2) } else { x | (x << 2) };
+    }
+    if v == 2 {
+        let m: u64 = if val { 0xF0F0F0F0F0F0F0F0 } else { 0x0F0F0F0F0F0F0F0F };
+        let x = tt & m;
+        return if val { x | (x >> 4) } else { x | (x << 4) };
+    }
+    if v == 3 {
+        let m: u64 = if val { 0xFF00FF00FF00FF00 } else { 0x00FF00FF00FF00FF };
+        let x = tt & m;
+        return if val { x | (x >> 8) } else { x | (x << 8) };
+    }
+    if v == 4 {
+        let m: u64 = if val { 0xFFFF0000FFFF0000 } else { 0x0000FFFF0000FFFF };
+        let x = tt & m;
+        return if val { x | (x >> 16) } else { x | (x << 16) };
+    }
+    let m: u64 = if val { 0xFFFFFFFF00000000 } else { 0x00000000FFFFFFFF };
+    let x = tt & m;
+    return if val { x | (x >> 32) } else { x | (x << 32) };
+}
+
+pure fn bdd_is_monotone_in(tt: u64, v: i64) -> bool {
+    let lo = bdd_cofactor(tt, v, false);
+    let hi = bdd_cofactor(tt, v, true);
+    return (lo & ~hi) == 0;
+}
+
+// Universal quantification (`forall v. tt`): fail-closed projection when variable `v` is absent from a helper signature.
+pure fn bdd_forall(tt: u64, v: i64) -> u64 {
+    return bdd_cofactor(tt, v, false) & bdd_cofactor(tt, v, true);
+}
+
+pure fn bdd_rejects_anon_and_cross_tenant(tt: u64) -> bool {
+    // When unauthenticated (`v3 = 0`), result must be false; when non-super-admin & non-owner (`v0=0,v1=0,v2=0`), false.
+    return (tt & ~BDD_AUTH) == 0 && (tt & ~BDD_SUPER_ADMIN & ~BDD_ORG_ADMIN & ~BDD_OWNER) == 0;
+}
+
+pure fn parse_policy_role_mask(tok: const u8[:]) -> u64, bool {
+    if tok == "super_admin" || tok == "admin" { return 1, true; }
+    if tok == "editor" { return 2, true; }
+    if tok == "viewer" { return 4, true; }
+    if tok == "auditor" { return 8, true; }
+    if tok == "operator" { return 16, true; }
+    if tok == "org_admin" { return 32, true; }
+    if tok.len == 0 || tok.len > 18 { return 0, false; }
+    var v: u64 = 0;
+    for b in tok {
+        if b < '0' || b > '9' { return 0, false; }
+        v = v * 10 + (b - '0');
+    }
+    return v, v != 0;
+}
+
+fn bdd_skip_ws(s: const u8[:], pos: i64&) {
+    while pos < s.len && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r') { pos += 1; }
+}
+
+pure fn bdd_is_ident_ch(b: u8) -> bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+}
+
+recursive fn bdd_parse_or(s: const u8[:], pos: i64&, st: PolicyBdd&) -> u64 {
+    var lhs = bdd_parse_and(s, pos, st);
+    while st.ok {
+        bdd_skip_ws(s, pos);
+        if pos + 1 < s.len && s[pos] == '|' && s[pos + 1] == '|' {
+            pos += 2;
+            let rhs = bdd_parse_and(s, pos, st);
+            lhs |= rhs;
+        } else {
+            break;
+        }
+    }
+    return lhs;
+}
+
+recursive fn bdd_parse_and(s: const u8[:], pos: i64&, st: PolicyBdd&) -> u64 {
+    var lhs = bdd_parse_not(s, pos, st);
+    while st.ok {
+        bdd_skip_ws(s, pos);
+        if pos + 1 < s.len && s[pos] == '&' && s[pos + 1] == '&' {
+            pos += 2;
+            let rhs = bdd_parse_not(s, pos, st);
+            lhs &= rhs;
+        } else {
+            break;
+        }
+    }
+    return lhs;
+}
+
+recursive fn bdd_parse_not(s: const u8[:], pos: i64&, st: PolicyBdd&) -> u64 {
+    bdd_skip_ws(s, pos);
+    if pos >= s.len { st.ok = false; return 0; }
+    if s[pos] == '!' {
+        pos += 1;
+        return ~bdd_parse_not(s, pos, st);
+    }
+    if s[pos] == '(' {
+        pos += 1;
+        let v = bdd_parse_or(s, pos, st);
+        bdd_skip_ws(s, pos);
+        if pos >= s.len || s[pos] != ')' { st.ok = false; return 0; }
+        pos += 1;
+        return v;
+    }
+    let start = pos;
+    while pos < s.len && bdd_is_ident_ch(s[pos]) { pos += 1; }
+    if pos == start { st.ok = false; return 0; }
+    let tok = s[start..pos];
+    if tok == "allow" || tok == "public" || tok == "true" { return BDD_TRUE; }
+    if tok == "deny" || tok == "none" || tok == "false" { return BDD_FALSE; }
+    if tok == "owner" || tok == "owner_or_admin" || tok == "tenant" {
+        return BDD_AUTH & (BDD_SUPER_ADMIN | BDD_OWNER);
+    }
+    if tok == "self_only" || tok == "strict_owner" { return BDD_AUTH & BDD_OWNER; }
+    if tok == "super_admin" || tok == "admin" { return BDD_AUTH & BDD_SUPER_ADMIN; }
+    if tok == "org_admin" { return BDD_AUTH & BDD_ORG_ADMIN; }
+    if tok == "authenticated" || tok == "viewer" { return BDD_AUTH; }
+    if tok == "role" {
+        bdd_skip_ws(s, pos);
+        if pos >= s.len || s[pos] != '(' { st.ok = false; return 0; }
+        pos += 1;
+        bdd_skip_ws(s, pos);
+        let rs = pos;
+        while pos < s.len && bdd_is_ident_ch(s[pos]) { pos += 1; }
+        let rtok = s[rs..pos];
+        bdd_skip_ws(s, pos);
+        if pos >= s.len || s[pos] != ')' { st.ok = false; return 0; }
+        pos += 1;
+        let rm, ok_r = parse_policy_role_mask(rtok);
+        if !ok_r || (st.has_role && st.req_role != rm) { st.ok = false; return 0; }
+        st.has_role = true;
+        st.req_role = rm;
+        return BDD_AUTH & BDD_ROLE_OK;
+    }
+    if tok == "acr" {
+        bdd_skip_ws(s, pos);
+        if pos + 1 >= s.len || s[pos] != '>' || s[pos + 1] != '=' { st.ok = false; return 0; }
+        pos += 2;
+        bdd_skip_ws(s, pos);
+        let ns = pos;
+        var av: i64 = 0;
+        while pos < s.len && s[pos] >= '0' && s[pos] <= '9' {
+            av = av * 10 + (s[pos] - '0');
+            if av > 255 { st.ok = false; return 0; }
+            pos += 1;
+        }
+        if pos == ns { st.ok = false; return 0; }
+        let au = av as! u8;
+        if st.has_acr && st.min_acr != au { st.ok = false; return 0; }
+        st.has_acr = true;
+        st.min_acr = au;
+        return BDD_AUTH & BDD_ACR_OK;
+    }
+    st.ok = false;
+    return 0;
+}
+
+fn parse_policy_bdd(expr: const u8[:]) -> PolicyBdd {
+    var st = PolicyBdd { ok: true, .. };
+    var pos: i64 = 0;
+    let tt = bdd_parse_or(expr, pos, st);
+    bdd_skip_ws(expr, pos);
+    if !st.ok || pos != expr.len {
+        return PolicyBdd { tt: 0, cls: POLICY_UNKNOWN, ok: false, .. };
+    }
+    st.tt = tt;
+    if tt == BDD_TRUE { st.cls = POLICY_ALWAYS_ALLOW; }
+    else if tt == BDD_FALSE { st.cls = POLICY_ALWAYS_DENY; }
+    else { st.cls = POLICY_ROW_PRED; }
+    return st;
+}
+
+// Stage-1 symbolic BDD evaluator mapping policy rules to <= 3 canonical residual classes (fail-closed!).
+fn classify_policy_expr(expr: const u8[:]) -> i64 {
+    return parse_policy_bdd(expr).cls;
 }
 
 pure fn policy_is_shared_safe(cls: i64) -> bool {
     return cls == POLICY_ALWAYS_ALLOW || cls == POLICY_ALWAYS_DENY;
+}
+
+// Minimal Shannon-expanded boolean AST emitter from a canonical 6-variable `u64` ROBDD
+// (automatic dead-variable elimination; 100% pure boolean `&&`/`||`/`!` for instant Z3 proof!).
+recursive fn emit_bdd_expr(out: u8[>..]&, tt: u64, depth: i64,
+                         v0: const u8[:], v1: const u8[:], v2: const u8[:],
+                         v3: const u8[:], v4: const u8[:], v5: const u8[:]) {
+    if tt == BDD_TRUE { out.append("true"); return; }
+    if tt == BDD_FALSE { out.append("false"); return; }
+    if depth >= 6 { out.append("false"); return; }
+    // Order: `v3` (auth), `v0` (super_admin), `v2` (owner), `v1` (org_admin), `v4` (role), `v5` (acr).
+    let order: i64[6] = [3, 0, 2, 1, 4, 5];
+    let vk = order[depth];
+    let lo = bdd_cofactor(tt, vk, false);
+    let hi = bdd_cofactor(tt, vk, true);
+    if lo == hi {
+        emit_bdd_expr(out, lo, depth + 1, v0, v1, v2, v3, v4, v5);
+        return;
+    }
+    let vn = if vk == 0 { v0 } else if vk == 1 { v1 } else if vk == 2 { v2 }
+             else if vk == 3 { v3 } else if vk == 4 { v4 } else { v5 };
+    if lo == BDD_FALSE && hi == BDD_TRUE { out.append(vn); return; }
+    if lo == BDD_TRUE && hi == BDD_FALSE { out.append("(!("); out.append(vn); out.append("))"); return; }
+    if lo == BDD_FALSE {
+        out.append("("); out.append(vn); out.append(" && ");
+        emit_bdd_expr(out, hi, depth + 1, v0, v1, v2, v3, v4, v5);
+        out.push(')');
+        return;
+    }
+    if hi == BDD_TRUE {
+        out.append("("); out.append(vn); out.append(" || ");
+        emit_bdd_expr(out, lo, depth + 1, v0, v1, v2, v3, v4, v5);
+        out.push(')');
+        return;
+    }
+    if hi == BDD_FALSE {
+        out.append("((!("); out.append(vn); out.append(")) && ");
+        emit_bdd_expr(out, lo, depth + 1, v0, v1, v2, v3, v4, v5);
+        out.push(')');
+        return;
+    }
+    if lo == BDD_TRUE {
+        out.append("((!("); out.append(vn); out.append(")) || ");
+        emit_bdd_expr(out, hi, depth + 1, v0, v1, v2, v3, v4, v5);
+        out.push(')');
+        return;
+    }
+    out.append("(if "); out.append(vn); out.append(" { ");
+    emit_bdd_expr(out, hi, depth + 1, v0, v1, v2, v3, v4, v5);
+    out.append(" } else { ");
+    emit_bdd_expr(out, lo, depth + 1, v0, v1, v2, v3, v4, v5);
+    out.append(" })");
 }
 
 // ============================================================================
@@ -1573,12 +1890,14 @@ pure fn ct_note_arg_found(args: const u8[:], key: const u8[:]) -> const u8[:], b
 }
 
 // Returns the first unrecognized, duplicated, or bare (missing `=`) key — failing closed on typos/duplicates!
-pure fn ct_note_bad_key(args: const u8[:], k0: const u8[:], k1: const u8[:], k2: const u8[:]) -> const u8[:] {
+pure fn ct_note_bad_key(args: const u8[:], k0: const u8[:], k1: const u8[:], k2: const u8[:],
+                        k3: const u8[:] = "") -> const u8[:] {
     var i: i64 = 0;
     let n = args.len;
     var s0 = false;
     var s1 = false;
     var s2 = false;
+    var s3 = false;
     while i < n {
         while i < n && (ct_is_ws(args[i]) || args[i] == ',') { i += 1; }
         if i >= n { break; }
@@ -1596,6 +1915,9 @@ pure fn ct_note_bad_key(args: const u8[:], k0: const u8[:], k1: const u8[:], k2:
         } else if k == k2 {
             if s2 { return k; }
             s2 = true;
+        } else if k3.len > 0 && k == k3 {
+            if s3 { return k; }
+            s3 = true;
         } else {
             return k;
         }
@@ -1620,17 +1942,55 @@ pure fn ct_note_bad_key(args: const u8[:], k0: const u8[:], k1: const u8[:], k2:
     return args[0..0];
 }
 
-// Strict decimal u32 parser for `#migrate(..., ver = N)` (rejects injection, negative, overflow, `ver < 2`).
+// Strict decimal u16 parser (`2..65535`, matching `wal_put_versioned` u16 header) for `#migrate(..., ver = N)`.
 pure fn ct_parse_schema_ver(s: const u8[:]) -> u64, bool {
-    if s.len == 0 || s.len > 10 { return 0, false; }
+    if s.len == 0 || s.len > 5 { return 0, false; }
     var v: u64 = 0;
     for i in 0..s.len {
         let b = s[i];
         if b < '0' || b > '9' { return 0, false; }
         v = v * 10 + (b - '0');
-        if v > 4294967295 { return 0, false; }
+        if v > 65535 { return 0, false; }
     }
     return v, v >= 2;
+}
+
+// Shared validator locating a pure `(v_to) -> v_from` rollback function for `#migrate(..., rollback = fn)`.
+// Returns `(fn_idx, found_pure_fn, sig_ok)`.
+fn ct_find_valid_rollback(pool: const u8[:], fns: const DeclFn[:], params: const DeclParam[:],
+                          rets: const DeclRet[:], owner: const u8[:], rb_s: const u8[:],
+                          v_from: const u8[:], v_to: const u8[:]) -> i64, bool, bool {
+    if rb_s.len == 0 { return -1, false, false; }
+    let owner_ns = ct_ns_prefix(owner);
+    var rb_idx: i64 = -1;
+    for i in 0..fns.len {
+        let fn_q = decl_str(pool, fns[i].name);
+        if fn_q == rb_s || (find_bytes(rb_s, "::") < 0 && ct_ns_prefix(fn_q) == owner_ns && ct_short_name(fn_q) == rb_s) {
+            rb_idx = i;
+            break;
+        }
+    }
+    if rb_idx < 0 || (fns[rb_idx].flags & DECL_PURE) == 0 ||
+       (fns[rb_idx].flags & (DECL_GENERIC | DECL_EXTERN)) != 0 {
+        return rb_idx, false, false;
+    }
+    var rpcnt: i64 = 0; var rp0_ty: const u8[:] = pool[0..0]; var rp0_var: i64 = 0;
+    for pr in params {
+        if pr.fn_ == rb_idx {
+            if rpcnt == 0 { rp0_ty = decl_str(pool, pr.ty); rp0_var = pr.isvar & 1; }
+            rpcnt += 1;
+        }
+    }
+    var rrcnt: i64 = 0; var rret_ty: const u8[:] = pool[0..0];
+    for rt in rets {
+        if rt.fn_ == rb_idx {
+            if rrcnt == 0 { rret_ty = decl_str(pool, rt.ty); }
+            rrcnt += 1;
+        }
+    }
+    let sig_ok = rpcnt == 1 && rrcnt == 1 && rp0_var == 0 &&
+                 ct_ty_matches(owner, rp0_ty, v_to) && ct_ty_matches(owner, rret_ty, v_from);
+    return rb_idx, true, sig_ok;
 }
 
 pure fn ct_short_name(qname: const u8[:]) -> const u8[:] {
@@ -2249,6 +2609,66 @@ fn emit_records() {
         emit_line_reset(out);
     }
 
+    // Emit thin `@spec::scenario` wrappers for `#policy` & `#migrate` in Phase 0 (`produce`) when
+    // `spec` is imported so `spec::wire_models()` in Phase 1 (`assemble`) sees them regardless of plugin order!
+    var has_spec_p0 = false;
+    for st in sts {
+        let sn = decl_str(pool, st.name);
+        if sn == "spec::ScenarioNote" || sn == "ScenarioNote" { has_spec_p0 = true; break; }
+    }
+    if has_spec_p0 {
+        let pol_n0 = decl_notes_by(pool, "policy");
+        var sp0: (const u8[:])[>..] = [];
+        for pn in pol_n0 {
+            let owner = decl_str(pool, pn.owner);
+            if owner.len == 0 || find_byte(owner, '.') >= 0 || !ct_struct_exists(pool, sts[..], owner, owner) { continue; }
+            let sname = ct_short_name(owner);
+            if !ct_is_valid_ident(sname) { continue; }
+            var dup = false;
+            for x in sp0 { if x == sname { dup = true; break; } }
+            if dup { continue; }
+            let args = decl_str(pool, pn.args);
+            if ct_note_bad_key(args, "read", "write", "shared_view").len > 0 { continue; }
+            let rs, hr = ct_note_arg_found(args, "read");
+            let ws, hw = ct_note_arg_found(args, "write");
+            let ss, hs = ct_note_arg_found(args, "shared_view");
+            if hs && ss != "true" && ss != "false" { continue; }
+            if hr && (rs.len == 0 || classify_policy_expr(rs) < 0) { continue; }
+            if hw && (ws.len == 0 || classify_policy_expr(ws) < 0) { continue; }
+            if ss == "true" && !hr { continue; }
+            sp0.push(sname);
+            format(out, "#if !BUILD_RELEASE {\n@spec::scenario(\"", sname, "_authz_matrix\", \"sim\", 1)\n");
+            format(out, "fn __scenario_", sname, "_authz_matrix(ctx: spec::ScenarioCtx&) { let _ = spec::scenario_then(ctx, \"", sname, "_authz_matrix\", ", sname, "_verify_authz_matrix()); }\n}\n");
+        }
+        let mig_n0 = decl_notes_by(pool, "migrate");
+        var sm0: (const u8[:])[>..] = [];
+        for mn in mig_n0 {
+            let owner = decl_str(pool, mn.owner);
+            if owner.len == 0 || find_byte(owner, '.') >= 0 { continue; }
+            let fname = ct_short_name(owner);
+            if !ct_is_valid_ident(fname) { continue; }
+            var dup = false;
+            for x in sm0 { if x == fname { dup = true; break; } }
+            if dup { continue; }
+            let args = decl_str(pool, mn.args);
+            if ct_note_bad_key(args, "from", "to", "ver", "rollback").len > 0 { continue; }
+            let vf, hf = ct_note_arg_found(args, "from");
+            let vt, ht = ct_note_arg_found(args, "to");
+            let vs, hv = ct_note_arg_found(args, "ver");
+            if !hf || !ht || vf.len == 0 || vt.len == 0 { continue; }
+            if hv {
+                let _, ok_v = ct_parse_schema_ver(vs);
+                if !ok_v { continue; }
+            }
+            sm0.push(fname);
+            format(out, "#if !BUILD_RELEASE {\n@spec::scenario(\"migrate_", fname, "_mixed_wal\", \"sim\", 1)\n");
+            format(out, "fn __scenario_migrate_", fname, "_mixed_wal(ctx: spec::ScenarioCtx&) { let _ = spec::scenario_then(ctx, \"migrate_", fname, "_mixed_wal\", migrate_", fname, "_verify_mixed_wal(ctx.seed)); }\n}\n");
+        }
+        if sp0.len > 0 || sm0.len > 0 {
+            out.append("fn __gfork_rec_p0_scens() {}\n");
+        }
+    }
+
     if out.len > 0 { emit(out); }
 }
 
@@ -2294,27 +2714,52 @@ fn ct_subst_self(ctxt: const u8[:], repl: const u8[:], out: u8[>..]&) {
     }
 }
 
-// Phase 1 (`assemble`): emits compile-time `#policy` residual classifiers, `shared_view` compile-time
-// gate, Z3 tenant/owner non-interference proof functions, and Z3-verified `#migrate` wrappers!
+pure fn bdd_eval_row(b: const PolicyBdd&, super_admin: bool, org_admin: bool,
+                     owner: bool, auth: bool, roles: u64, acr: u8) -> bool {
+    let r_ok = !b.has_role || (roles & b.req_role) != 0;
+    let a_ok = !b.has_acr || acr >= b.min_acr;
+    var idx: u64 = 0;
+    if super_admin { idx |= 1; }
+    if org_admin { idx |= 2; }
+    if owner { idx |= 4; }
+    if auth { idx |= 8; }
+    if r_ok { idx |= 16; }
+    if a_ok { idx |= 32; }
+    return ((b.tt >> idx) & 1) != 0;
+}
+
+// Phase 1 (`assemble`): emits compile-time `#policy` BDD residual classifiers, `shared_view` compile-time
+// gate, Z3 tenant/owner/confused-deputy non-interference proof functions, auto-wired `@spec::scenario`s,
+// and Z3-verified `#migrate` wrappers!
 fn emit_policies_and_migrations() {
     let pool = decl_pool();
     let sts = decl_structs();
+    let fns_m = decl_fns();
+    let params_m = decl_params();
+    let rets_m = decl_rets();
+    let clauses_m = decl_clauses();
     let pol_notes = decl_notes_by(pool, "policy");
     let mig_notes = decl_notes_by(pool, "migrate");
 
     var out: u8[>..] = [];
     var seen_pol: (const u8[:])[>..] = [];
 
-    // Zero-coupling detection of `oidc::VerifiedViewer` (NEVER `import oidc` in `gfork_records.goose`!).
+    // Zero-coupling detection of `oidc::VerifiedViewer`, `oidc::DelegatedViewer`, and `spec::ScenarioNote`.
     var has_verified_viewer = false;
+    var has_delegated_viewer = false;
+    var has_spec = false;
     for st in sts {
-        if decl_str(pool, st.name) == "oidc::VerifiedViewer" {
-            has_verified_viewer = true;
-            break;
-        }
+        let sn = decl_str(pool, st.name);
+        if sn == "oidc::VerifiedViewer" { has_verified_viewer = true; }
+        else if sn == "oidc::DelegatedViewer" { has_delegated_viewer = true; }
+        else if sn == "spec::ScenarioNote" || sn == "ScenarioNote" { has_spec = true; }
+    }
+    var p0_scens_emitted = false;
+    for f in fns_m {
+        if ct_short_name(decl_str(pool, f.name)) == "__gfork_rec_p0_scens" { p0_scens_emitted = true; break; }
     }
     if has_verified_viewer && pol_notes.len > 0 {
-        out.append("import oidc;\n");
+        out.append("import oidc, time;\n");
     }
 
     // 1. `#policy(read = "...", write = "...", shared_view = true|false)`
@@ -2335,8 +2780,10 @@ fn emit_policies_and_migrations() {
         if has_shared && shared_s != "true" && shared_s != "false" { continue; }
         if has_read && read_s.len == 0 { continue; }
         if has_write && write_s.len == 0 { continue; }
-        let read_cls = if has_read { classify_policy_expr(read_s) } else { POLICY_ALWAYS_DENY };
-        let write_cls = if has_write { classify_policy_expr(write_s) } else { POLICY_ALWAYS_DENY };
+        let read_bdd = if has_read { parse_policy_bdd(read_s) } else { PolicyBdd { tt: BDD_FALSE, cls: POLICY_ALWAYS_DENY, ok: true, .. } };
+        let write_bdd = if has_write { parse_policy_bdd(write_s) } else { PolicyBdd { tt: BDD_FALSE, cls: POLICY_ALWAYS_DENY, ok: true, .. } };
+        let read_cls = read_bdd.cls;
+        let write_cls = write_bdd.cls;
         if read_cls < 0 || write_cls < 0 { continue; }
         if shared_s == "true" && !has_read { continue; } // Diagnosed fail-closed in `check_records()`!
         seen_pol.push(sname);
@@ -2350,57 +2797,136 @@ fn emit_policies_and_migrations() {
             format(out, "#assert false, \"gfork_records: shared_view = true forbidden on viewer-dependent #policy for ", sname, "\";\n");
         }
 
-        // Emit zero-overhead residual read/write policy checks (0 ns when AlwaysAllow / AlwaysDeny!).
+        // Emit zero-overhead BDD-specialized residual read/write policy checks (0 ns when AlwaysAllow / AlwaysDeny!).
+        // Variables absent from legacy 3-arg signatures (`v4=role`, `v5=acr`) are universally quantified (`bdd_forall`)
+        // so negated expressions like `!role(...)` or `!(acr >= 2)` ALWAYS fail closed!
+        let std_owner_tt = BDD_AUTH & (BDD_SUPER_ADMIN | BDD_OWNER);
+        let read_tt3  = bdd_forall(bdd_forall(read_bdd.tt, 4), 5);
+        let write_tt3 = bdd_forall(bdd_forall(write_bdd.tt, 4), 5);
         format(out, "pure inline fn ", sname, "_can_read(row_owner: i64, viewer_uid: i64, is_admin: bool) -> bool {\n");
-        if read_cls == POLICY_ALWAYS_ALLOW {
+        if read_tt3 == BDD_TRUE {
             out.append("    let _ = row_owner; let _ = viewer_uid; let _ = is_admin;\n    return true;\n}\n");
-        } else if read_cls == POLICY_ALWAYS_DENY {
+        } else if read_tt3 == BDD_FALSE {
             out.append("    let _ = row_owner; let _ = viewer_uid; let _ = is_admin;\n    return false;\n}\n");
-        } else {
+        } else if read_tt3 == std_owner_tt {
             out.append("    return is_admin || (viewer_uid > 0 && row_owner == viewer_uid);\n}\n");
+        } else {
+            out.append("    let _ = row_owner; let _ = viewer_uid; let _ = is_admin;\n    return ");
+            emit_bdd_expr(out, read_tt3, 0,
+                          "is_admin", "(is_admin && viewer_uid > 0 && row_owner == viewer_uid)",
+                          "(viewer_uid > 0 && row_owner == viewer_uid)", "(is_admin || viewer_uid > 0)",
+                          "false", "false");
+            out.append(";\n}\n");
         }
 
         format(out, "pure inline fn ", sname, "_can_write(row_owner: i64, viewer_uid: i64, is_admin: bool) -> bool {\n");
-        if write_cls == POLICY_ALWAYS_ALLOW {
+        if write_tt3 == BDD_TRUE {
             out.append("    let _ = row_owner; let _ = viewer_uid; let _ = is_admin;\n    return true;\n}\n");
-        } else if write_cls == POLICY_ALWAYS_DENY {
+        } else if write_tt3 == BDD_FALSE {
             out.append("    let _ = row_owner; let _ = viewer_uid; let _ = is_admin;\n    return false;\n}\n");
-        } else {
+        } else if write_tt3 == std_owner_tt {
             out.append("    return is_admin || (viewer_uid > 0 && row_owner == viewer_uid);\n}\n");
+        } else {
+            out.append("    let _ = row_owner; let _ = viewer_uid; let _ = is_admin;\n    return ");
+            emit_bdd_expr(out, write_tt3, 0,
+                          "is_admin", "(is_admin && viewer_uid > 0 && row_owner == viewer_uid)",
+                          "(viewer_uid > 0 && row_owner == viewer_uid)", "(is_admin || viewer_uid > 0)",
+                          "false", "false");
+            out.append(";\n}\n");
         }
 
-        // Emit Z3-provable non-interference obligation covering BOTH anonymous (`actor_uid <= 0`) AND cross-user!
-        if write_cls == POLICY_ROW_PRED || write_cls == POLICY_ALWAYS_DENY {
+        // Emit Z3-provable non-interference obligation whenever BDD proves anon + cross-user rejection!
+        if bdd_rejects_anon_and_cross_tenant(write_bdd.tt) {
             format(out, "pure fn __z3_policy_", sname, "_write_noninterference(row_owner: i64, actor_uid: i64, is_admin: bool) -> bool\n");
             out.append("    requires !is_admin && (actor_uid <= 0 || actor_uid != row_owner)\n");
             out.append("    ensures result == false\n{\n");
             format(out, "    return ", sname, "_can_write(row_owner, actor_uid, is_admin);\n}\n");
         }
-        if read_cls == POLICY_ROW_PRED || read_cls == POLICY_ALWAYS_DENY {
+        if bdd_rejects_anon_and_cross_tenant(read_bdd.tt) {
             format(out, "pure fn __z3_policy_", sname, "_read_noninterference(row_owner: i64, actor_uid: i64, is_admin: bool) -> bool\n");
             out.append("    requires !is_admin && (actor_uid <= 0 || actor_uid != row_owner)\n");
             out.append("    ensures result == false\n{\n");
             format(out, "    return ", sname, "_can_read(row_owner, actor_uid, is_admin);\n}\n");
         }
 
-        // Stage 42B Seam 3 + `53A-SEC-P0`/`53A-SEC-WEB-POL` (`POL-02` + `POL-04`):
+        // Stage 42B Seam 3 + `53A-SEC-P0`/`53A-SEC-WEB-POL` (`POL-02` + `POL-04`) + `53C-WEB-PE-HYGIENE-V2` (BDD):
         // Split `ROLE_SUPER_ADMIN` (`1`) vs tenant-scoped `ROLE_ORG_ADMIN` (`32`): `org_admin` MUST STILL
-        // satisfy `row_tenant == tenant_id` (Z3 proves cross-tenant non-interference even with `ROLE_ORG_ADMIN`!).
-        format(out, "pure inline fn ", sname, "_can_read_scalars(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, super_admin_bit: u64) -> bool {\n");
+        // satisfy `row_tenant == tenant_id`!
+        let r_role_expr = if read_bdd.has_role { str("((roles_mask & ", read_bdd.req_role, ") != 0)") } else { str("true") };
+        let r_acr_expr  = if read_bdd.has_acr  { str("(acr >= ", read_bdd.min_acr as i64, ")") } else { str("true") };
+        let w_role_expr = if write_bdd.has_role { str("((roles_mask & ", write_bdd.req_role, ") != 0)") } else { str("true") };
+        let w_acr_expr  = if write_bdd.has_acr  { str("(acr >= ", write_bdd.min_acr as i64, ")") } else { str("true") };
+
+        format(out, "pure inline fn ", sname, "_can_read_v2_scalars(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, acr: u8, req_roles: u64, min_acr: u8) -> bool {\n");
+        out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = acr;\n");
+        out.append("    let __base = ");
         if read_cls == POLICY_ALWAYS_ALLOW {
-            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return true;\n}\n");
+            out.append("true");
         } else if read_cls == POLICY_ALWAYS_DENY {
-            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return false;\n}\n");
+            out.append("false");
         } else {
+            emit_bdd_expr(out, read_bdd.tt, 0,
+                          "((roles_mask & 1) != 0)",
+                          "((roles_mask & 32) != 0 && tenant_id != 0 && row_tenant == tenant_id)",
+                          "(tenant_id != 0 && row_tenant == tenant_id)",
+                          "(sub_len > 0)",
+                          r_role_expr[..], r_acr_expr[..]);
+        }
+        out.append(";\n    return __base && (req_roles == 0 || (roles_mask & req_roles) != 0) && acr >= min_acr;\n}\n");
+
+        format(out, "pure inline fn ", sname, "_can_write_v2_scalars(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, acr: u8, req_roles: u64, min_acr: u8) -> bool {\n");
+        out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = acr;\n");
+        out.append("    let __base = ");
+        if write_cls == POLICY_ALWAYS_ALLOW {
+            out.append("true");
+        } else if write_cls == POLICY_ALWAYS_DENY {
+            out.append("false");
+        } else {
+            emit_bdd_expr(out, write_bdd.tt, 0,
+                          "((roles_mask & 1) != 0)",
+                          "((roles_mask & 32) != 0 && tenant_id != 0 && row_tenant == tenant_id)",
+                          "(tenant_id != 0 && row_tenant == tenant_id)",
+                          "(sub_len > 0)",
+                          w_role_expr[..], w_acr_expr[..]);
+        }
+        out.append(";\n    return __base && (req_roles == 0 || (roles_mask & req_roles) != 0) && acr >= min_acr;\n}\n");
+
+        // Legacy 5-arg scalars lack `acr` (`v5`): universally quantify `v5` via `bdd_forall` so `!(acr >= N)` fails closed!
+        let read_tt5  = bdd_forall(read_bdd.tt, 5);
+        let write_tt5 = bdd_forall(write_bdd.tt, 5);
+        format(out, "pure inline fn ", sname, "_can_read_scalars(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, super_admin_bit: u64) -> bool {\n");
+        if read_tt5 == BDD_TRUE {
+            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return true;\n}\n");
+        } else if read_tt5 == BDD_FALSE {
+            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return false;\n}\n");
+        } else if read_tt5 == std_owner_tt {
             out.append("    return sub_len > 0 && (((roles_mask & super_admin_bit) != 0) || (tenant_id != 0 && row_tenant == tenant_id));\n}\n");
+        } else {
+            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return ");
+            emit_bdd_expr(out, read_tt5, 0,
+                          "((roles_mask & super_admin_bit) != 0)",
+                          "((roles_mask & 32) != 0 && tenant_id != 0 && row_tenant == tenant_id)",
+                          "(tenant_id != 0 && row_tenant == tenant_id)",
+                          "(sub_len > 0)",
+                          r_role_expr[..], "false");
+            out.append(";\n}\n");
         }
         format(out, "pure inline fn ", sname, "_can_write_scalars(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64, super_admin_bit: u64) -> bool {\n");
-        if write_cls == POLICY_ALWAYS_ALLOW {
+        if write_tt5 == BDD_TRUE {
             out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return true;\n}\n");
-        } else if write_cls == POLICY_ALWAYS_DENY {
+        } else if write_tt5 == BDD_FALSE {
             out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return false;\n}\n");
-        } else {
+        } else if write_tt5 == std_owner_tt {
             out.append("    return sub_len > 0 && (((roles_mask & super_admin_bit) != 0) || (tenant_id != 0 && row_tenant == tenant_id));\n}\n");
+        } else {
+            out.append("    let _ = row_tenant; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = super_admin_bit;\n    return ");
+            emit_bdd_expr(out, write_tt5, 0,
+                          "((roles_mask & super_admin_bit) != 0)",
+                          "((roles_mask & 32) != 0 && tenant_id != 0 && row_tenant == tenant_id)",
+                          "(tenant_id != 0 && row_tenant == tenant_id)",
+                          "(sub_len > 0)",
+                          w_role_expr[..], "false");
+            out.append(";\n}\n");
         }
         // Acadia-Superset `#policy` v2 (`POL-04`): Role bitmask + `min_acr` + immutable `pk`/`tenant_id`/`owner_id` mass-assignment guard!
         format(out, "pure inline fn ", sname, "_can_update_immutable(old_pk: u64, new_pk: u64, old_tenant: u64, new_tenant: u64, old_owner: u64, new_owner: u64, roles_mask: u64) -> bool {\n");
@@ -2410,37 +2936,122 @@ fn emit_policies_and_migrations() {
         out.append("    requires (roles_mask & 1) == 0 && (old_pk != new_pk || old_tenant != new_tenant || old_owner != new_owner)\n");
         out.append("    ensures result == false\n{\n");
         format(out, "    return ", sname, "_can_update_immutable(old_pk, new_pk, old_tenant, new_tenant, old_owner, new_owner, roles_mask);\n}\n");
+
+        // Unconditional Confused-Deputy Z3 proof: for monotone policies, `eff_ok => root_ok` holds directly;
+        // for non-monotone policies (e.g. `owner && !super_admin`), delegated checks intersect `root_ok && eff_ok`
+        // so attenuation can NEVER escalate privileges under ANY boolean `#policy` expression!
+        let r_mono = bdd_is_monotone_in(read_bdd.tt, 0) && bdd_is_monotone_in(read_bdd.tt, 1) &&
+                     bdd_is_monotone_in(read_bdd.tt, 4) && bdd_is_monotone_in(read_bdd.tt, 5);
+        let w_mono = bdd_is_monotone_in(write_bdd.tt, 0) && bdd_is_monotone_in(write_bdd.tt, 1) &&
+                     bdd_is_monotone_in(write_bdd.tt, 4) && bdd_is_monotone_in(write_bdd.tt, 5);
+        format(out, "pure fn __z3_policy_", sname, "_no_confused_deputy(row_tenant: u64, sub_len: i32, tenant_id: u64, root_roles: u64, eff_roles: u64, req_roles: u64, root_acr: u8, eff_acr: u8, min_acr: u8) -> bool\n");
+        out.append("    requires (eff_roles & ~root_roles) == 0 && eff_acr <= root_acr\n");
+        out.append("    ensures result == true\n{\n");
+        format(out, "    let rr = ", sname, "_can_read_v2_scalars(row_tenant, sub_len, tenant_id, root_roles, root_acr, req_roles, min_acr);\n");
+        format(out, "    let er = ", sname, "_can_read_v2_scalars(row_tenant, sub_len, tenant_id, eff_roles, eff_acr, req_roles, min_acr);\n");
+        format(out, "    let dr = ", if r_mono { "er" } else { "(rr && er)" }, ";\n");
+        format(out, "    let rw = ", sname, "_can_write_v2_scalars(row_tenant, sub_len, tenant_id, root_roles, root_acr, req_roles, min_acr);\n");
+        format(out, "    let ew = ", sname, "_can_write_v2_scalars(row_tenant, sub_len, tenant_id, eff_roles, eff_acr, req_roles, min_acr);\n");
+        format(out, "    let dw = ", if w_mono { "ew" } else { "(rw && ew)" }, ";\n");
+        out.append("    return (!dr || rr) && (!dw || rw);\n}\n");
+
         if has_verified_viewer {
             format(out, "pure inline fn ", sname, "_can_read(row_tenant: u64, v: const oidc::VerifiedViewer&) -> bool {\n");
-            format(out, "    return ", sname, "_can_read_scalars(row_tenant, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), oidc::ROLE_SUPER_ADMIN);\n}\n");
+            format(out, "    return ", sname, "_can_read_v2_scalars(row_tenant, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), oidc::viewer_acr(v), 0, 0);\n}\n");
             format(out, "pure inline fn ", sname, "_can_write(row_tenant: u64, v: const oidc::VerifiedViewer&) -> bool {\n");
-            format(out, "    return ", sname, "_can_write_scalars(row_tenant, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), oidc::ROLE_SUPER_ADMIN);\n}\n");
+            format(out, "    return ", sname, "_can_write_v2_scalars(row_tenant, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), oidc::viewer_acr(v), 0, 0);\n}\n");
             format(out, "pure inline fn ", sname, "_can_read_v2(row_tenant: u64, v: const oidc::VerifiedViewer&, req_roles: u64, min_acr: u8) -> bool {\n");
-            format(out, "    return ", sname, "_can_read(row_tenant, v) && (req_roles == 0 || (oidc::viewer_roles_mask(v) & req_roles) != 0) && oidc::viewer_acr(v) >= min_acr;\n}\n");
+            format(out, "    return ", sname, "_can_read_v2_scalars(row_tenant, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), oidc::viewer_acr(v), req_roles, min_acr);\n}\n");
             format(out, "pure inline fn ", sname, "_can_write_v2(row_tenant: u64, v: const oidc::VerifiedViewer&, req_roles: u64, min_acr: u8) -> bool {\n");
-            format(out, "    return ", sname, "_can_write(row_tenant, v) && (req_roles == 0 || (oidc::viewer_roles_mask(v) & req_roles) != 0) && oidc::viewer_acr(v) >= min_acr;\n}\n");
-            if write_cls == POLICY_ROW_PRED || write_cls == POLICY_ALWAYS_DENY {
+            format(out, "    return ", sname, "_can_write_v2_scalars(row_tenant, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), oidc::viewer_acr(v), req_roles, min_acr);\n}\n");
+            if has_delegated_viewer {
+                format(out, "pure inline fn ", sname, "_can_read_delegated(row_tenant: u64, dv: const oidc::DelegatedViewer&, req_roles: u64 = 0, min_acr: u8 = 0) -> bool {\n");
+                out.append("    if oidc::delegated_hop_depth(dv) < 1 || oidc::delegated_hop_depth(dv) > oidc::DELEGATED_MAX_HOPS { return false; }\n");
+                if r_mono {
+                    format(out, "    return ", sname, "_can_read_v2_scalars(row_tenant, oidc::delegated_sub(dv).len as! i32, oidc::delegated_tenant_id(dv), oidc::delegated_roles_mask(dv), oidc::delegated_acr(dv), req_roles, min_acr);\n}\n");
+                } else {
+                    format(out, "    let sl = oidc::delegated_sub(dv).len as! i32; let tid = oidc::delegated_tenant_id(dv);\n");
+                    format(out, "    return ", sname, "_can_read_v2_scalars(row_tenant, sl, tid, oidc::delegated_root_roles(dv), oidc::delegated_root_acr(dv), req_roles, min_acr) && ", sname, "_can_read_v2_scalars(row_tenant, sl, tid, oidc::delegated_roles_mask(dv), oidc::delegated_acr(dv), req_roles, min_acr);\n}\n");
+                }
+                format(out, "pure inline fn ", sname, "_can_write_delegated(row_tenant: u64, dv: const oidc::DelegatedViewer&, req_roles: u64 = 0, min_acr: u8 = 0) -> bool {\n");
+                out.append("    if oidc::delegated_hop_depth(dv) < 1 || oidc::delegated_hop_depth(dv) > oidc::DELEGATED_MAX_HOPS { return false; }\n");
+                if w_mono {
+                    format(out, "    return ", sname, "_can_write_v2_scalars(row_tenant, oidc::delegated_sub(dv).len as! i32, oidc::delegated_tenant_id(dv), oidc::delegated_roles_mask(dv), oidc::delegated_acr(dv), req_roles, min_acr);\n}\n");
+                } else {
+                    format(out, "    let sl = oidc::delegated_sub(dv).len as! i32; let tid = oidc::delegated_tenant_id(dv);\n");
+                    format(out, "    return ", sname, "_can_write_v2_scalars(row_tenant, sl, tid, oidc::delegated_root_roles(dv), oidc::delegated_root_acr(dv), req_roles, min_acr) && ", sname, "_can_write_v2_scalars(row_tenant, sl, tid, oidc::delegated_roles_mask(dv), oidc::delegated_acr(dv), req_roles, min_acr);\n}\n");
+                }
+            }
+            if bdd_rejects_anon_and_cross_tenant(write_bdd.tt) {
                 format(out, "pure fn __z3_policy_", sname, "_viewer_write_noninterference(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64) -> bool\n");
                 out.append("    requires (roles_mask & 1) == 0 && (sub_len <= 0 || tenant_id == 0 || tenant_id != row_tenant)\n");
                 out.append("    ensures result == false\n{\n");
                 format(out, "    return ", sname, "_can_write_scalars(row_tenant, sub_len, tenant_id, roles_mask, 1);\n}\n");
             }
-            if read_cls == POLICY_ROW_PRED || read_cls == POLICY_ALWAYS_DENY {
+            if bdd_rejects_anon_and_cross_tenant(read_bdd.tt) {
                 format(out, "pure fn __z3_policy_", sname, "_viewer_read_noninterference(row_tenant: u64, sub_len: i32, tenant_id: u64, roles_mask: u64) -> bool\n");
                 out.append("    requires (roles_mask & 1) == 0 && (sub_len <= 0 || tenant_id == 0 || tenant_id != row_tenant)\n");
                 out.append("    ensures result == false\n{\n");
                 format(out, "    return ", sname, "_can_read_scalars(row_tenant, sub_len, tenant_id, roles_mask, 1);\n}\n");
             }
         }
+
+        // Auto-synthesized 7-vector AuthZ Matrix verifier (anon, same-tenant, cross-tenant,
+        // org-admin same/cross-tenant, super-admin, confused-deputy, pk/tenant/owner tamper)!
+        let r_anon  = bdd_eval_row(read_bdd,  false, false, false, false, 0,  0);
+        let w_anon  = bdd_eval_row(write_bdd, false, false, false, false, 0,  0);
+        let r_same  = bdd_eval_row(read_bdd,  false, false, true,  true,  4,  1);
+        let w_same  = bdd_eval_row(write_bdd, false, false, true,  true,  4,  1);
+        let r_cross = bdd_eval_row(read_bdd,  false, false, false, true,  4,  1);
+        let w_cross = bdd_eval_row(write_bdd, false, false, false, true,  4,  1);
+        let r_oas   = bdd_eval_row(read_bdd,  false, true,  true,  true,  32, 2);
+        let w_oas   = bdd_eval_row(write_bdd, false, true,  true,  true,  32, 2);
+        let r_oac   = bdd_eval_row(read_bdd,  false, false, false, true,  32, 2);
+        let w_oac   = bdd_eval_row(write_bdd, false, false, false, true,  32, 2);
+        let r_sa    = bdd_eval_row(read_bdd,  true,  false, false, true,  1,  3);
+        let w_sa    = bdd_eval_row(write_bdd, true,  false, false, true,  1,  3);
+        format(out, "fn ", sname, "_verify_authz_matrix() -> bool {\n");
+        format(out, "    if ", sname, "_can_read_v2_scalars(42, 0, 0, 0, 0, 0, 0) != ", if r_anon { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_write_v2_scalars(42, 0, 0, 0, 0, 0, 0) != ", if w_anon { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_read_v2_scalars(42, 5, 42, 4, 1, 0, 0) != ", if r_same { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_write_v2_scalars(42, 5, 42, 4, 1, 0, 0) != ", if w_same { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_read_v2_scalars(42, 5, 99, 4, 1, 0, 0) != ", if r_cross { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_write_v2_scalars(42, 5, 99, 4, 1, 0, 0) != ", if w_cross { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_read_v2_scalars(42, 5, 42, 32, 2, 0, 0) != ", if r_oas { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_write_v2_scalars(42, 5, 42, 32, 2, 0, 0) != ", if w_oas { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_read_v2_scalars(42, 5, 99, 32, 2, 0, 0) != ", if r_oac { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_write_v2_scalars(42, 5, 99, 32, 2, 0, 0) != ", if w_oac { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_read_v2_scalars(42, 5, 99, 1, 3, 0, 0) != ", if r_sa { "true" } else { "false" }, " { return false; }\n");
+        format(out, "    if ", sname, "_can_write_v2_scalars(42, 5, 99, 1, 3, 0, 0) != ", if w_sa { "true" } else { "false" }, " { return false; }\n");
+        if has_verified_viewer && has_delegated_viewer {
+            let r_rv = bdd_eval_row(read_bdd,  true, false, false, true, 5, 3);
+            let w_rv = bdd_eval_row(write_bdd, true, false, false, true, 5, 3);
+            let r_del_exp = if r_mono { r_cross } else { r_rv && r_cross };
+            let w_del_exp = if w_mono { w_cross } else { w_rv && w_cross };
+            out.append("    let __rv, __rok = oidc::viewer_from_mtls_spiffe(\"spiffe://acme.test/ns/prod/sa/root\", \"acme.test\", oidc::ROLE_SUPER_ADMIN | oidc::ROLE_VIEWER, time::wall_from_sec(2000));\n");
+            out.append("    if !__rok { return false; }\n");
+            out.append("    let __dv, __dok = oidc::delegate_viewer(__rv, \"spiffe://acme.test/ns/prod/sa/agent\", oidc::ROLE_VIEWER, 1, time::wall_from_sec(1000), 300);\n");
+            out.append("    if !__dok { return false; }\n");
+            out.append("    let __other_t = oidc::viewer_tenant_id(__rv) + 1;\n");
+            format(out, "    if ", sname, "_can_read_delegated(__other_t, __dv) != ", if r_del_exp { "true" } else { "false" }, " { return false; }\n");
+            format(out, "    if ", sname, "_can_write_delegated(__other_t, __dv) != ", if w_del_exp { "true" } else { "false" }, " { return false; }\n");
+        }
+        format(out, "    if ", sname, "_can_update_immutable(1, 2, 42, 42, 7, 7, 32) { return false; }\n");
+        format(out, "    if ", sname, "_can_update_immutable(1, 1, 42, 99, 7, 7, 32) { return false; }\n");
+        format(out, "    if ", sname, "_can_update_immutable(1, 1, 42, 42, 7, 8, 32) { return false; }\n");
+        format(out, "    if !", sname, "_can_update_immutable(1, 1, 42, 42, 7, 7, 4) { return false; }\n");
+        format(out, "    if !", sname, "_can_update_immutable(1, 2, 42, 99, 7, 8, 1) { return false; }\n");
+        out.append("    return true;\n}\n");
+        if has_spec && !p0_scens_emitted {
+            let scen_fn = str("__scenario_", sname, "_authz_matrix");
+            format(out, "#if !BUILD_RELEASE {\n@spec::scenario(\"", sname, "_authz_matrix\", \"sim\", 1)\n");
+            format(out, "fn ", scen_fn[..], "(ctx: spec::ScenarioCtx&) { let _ = spec::scenario_then(ctx, \"", sname, "_authz_matrix\", ", sname, "_verify_authz_matrix()); }\n}\n");
+        }
         emit_line_reset(out);
     }
 
-    // 2. `#migrate(from = V1, to = V2, ver = N)` -> validated `GforkCore` `version_fence` helper +
-    //    Stage 42D Static Z3 `#migrate` Invariant Proof (`__z3_migrate_<fname>` proving `V1::inv(old) => V2::inv(new)`!).
-    let fns_m = decl_fns();
-    let params_m = decl_params();
-    let rets_m = decl_rets();
-    let clauses_m = decl_clauses();
+    // 2. `#migrate(from = V1, to = V2, ver = N[, rollback = fn])` -> validated `GforkCore` `version_fence` helper,
+    //    Stage 42D Static Z3 `#migrate` Invariant Proof, & auto-synthesized `@spec::scenario("migrate_<fn>_mixed_wal")`!
     var seen_mig: (const u8[:])[>..] = [];
     for mn in mig_notes {
         let owner = decl_str(pool, mn.owner);
@@ -2452,10 +3063,11 @@ fn emit_policies_and_migrations() {
         if dup { continue; }
 
         let args = decl_str(pool, mn.args);
-        if ct_note_bad_key(args, "from", "to", "ver").len > 0 { continue; }
+        if ct_note_bad_key(args, "from", "to", "ver", "rollback").len > 0 { continue; }
         let v_from, has_from = ct_note_arg_found(args, "from");
         let v_to, has_to = ct_note_arg_found(args, "to");
         let ver_s, has_ver = ct_note_arg_found(args, "ver");
+        let rb_s, has_rb = ct_note_arg_found(args, "rollback");
         if !has_from || !has_to || v_from.len == 0 || v_to.len == 0 { continue; }
         var ver_val: u64 = 2;
         if has_ver {
@@ -2492,6 +3104,7 @@ fn emit_policies_and_migrations() {
                 to_si = si;
             }
         }
+        var from_has_inv = false;
         if m_match_cnt == 1 && m_fi >= 0 &&
            (fns_m[m_fi].flags & DECL_PURE) != 0 &&
            (fns_m[m_fi].flags & (DECL_GENERIC | DECL_EXTERN)) == 0 &&
@@ -2521,7 +3134,8 @@ fn emit_policies_and_migrations() {
                 let to_key   = -(to_si + 1);
                 var has_to_inv = false;
                 for cl in clauses_m {
-                    if cl.ensures == CLAUSE_INVARIANT && cl.fn_ == to_key { has_to_inv = true; break; }
+                    if cl.ensures == CLAUSE_INVARIANT && cl.fn_ == from_key { from_has_inv = true; }
+                    if cl.ensures == CLAUSE_INVARIANT && cl.fn_ == to_key { has_to_inv = true; }
                 }
                 if has_to_inv {
                     format(out, "pure fn __z3_migrate_", fname, "(__mig_old: ", from_q, ") -> ", to_q, "\n");
@@ -2541,7 +3155,38 @@ fn emit_policies_and_migrations() {
                     }
                     format(out, "{\n    return ", owner, "(__mig_old);\n}\n");
                 }
+                if has_rb && rb_s.len > 0 {
+                    let rb_fi, rb_pure, rb_sig = ct_find_valid_rollback(pool, fns_m[..], params_m[..], rets_m[..], owner, rb_s, v_from, v_to);
+                    if rb_fi >= 0 && rb_pure && rb_sig {
+                        let rb_q = decl_str(pool, fns_m[rb_fi].name);
+                        if from_has_inv {
+                            format(out, "pure fn __z3_migrate_", fname, "_rollback(__mig_v2: ", to_q, ") -> ", from_q, "\n");
+                            for cl in clauses_m {
+                                if cl.ensures == CLAUSE_INVARIANT && cl.fn_ == to_key {
+                                    out.append("    requires ");
+                                    ct_subst_self(decl_str(pool, cl.text), "__mig_v2", out);
+                                    out.push('\n');
+                                }
+                            }
+                            for cl in clauses_m {
+                                if cl.ensures == CLAUSE_INVARIANT && cl.fn_ == from_key {
+                                    out.append("    ensures ");
+                                    ct_subst_self(decl_str(pool, cl.text), "result", out);
+                                    out.push('\n');
+                                }
+                            }
+                            format(out, "{\n    return ", rb_q, "(__mig_v2);\n}\n");
+                        }
+                    }
+                }
             }
+        }
+        format(out, "fn migrate_", fname, "_verify_mixed_wal(seed: u64 = 1) -> bool {\n");
+        format(out, "    return gfork_records::wal_verify_mixed_migrate(", fname, "_TARGET_SCHEMA_VER, seed);\n}\n");
+        if has_spec && !p0_scens_emitted {
+            let mscen = str("__scenario_migrate_", fname, "_mixed_wal");
+            format(out, "#if !BUILD_RELEASE {\n@spec::scenario(\"migrate_", fname, "_mixed_wal\", \"sim\", 1)\n");
+            format(out, "fn ", mscen[..], "(ctx: spec::ScenarioCtx&) { let _ = spec::scenario_then(ctx, \"migrate_", fname, "_mixed_wal\", migrate_", fname, "_verify_mixed_wal(ctx.seed)); }\n}\n");
         }
         emit_line_reset(out);
     }
@@ -2728,7 +3373,7 @@ fn check_records() {
         seen_mig.push(fname);
 
         let args = decl_str(pool, mn.args);
-        let bad_k = ct_note_bad_key(args, "from", "to", "ver");
+        let bad_k = ct_note_bad_key(args, "from", "to", "ver", "rollback");
         if bad_k.len > 0 {
             check_error(file, mn.line, str("gfork_records: unknown #migrate key `", bad_k, "` (fail-closed)")[..]);
             continue;
@@ -2736,6 +3381,7 @@ fn check_records() {
         let v_from, has_from = ct_note_arg_found(args, "from");
         let v_to, has_to = ct_note_arg_found(args, "to");
         let ver_s, has_ver = ct_note_arg_found(args, "ver");
+        let rb_s, has_rb = ct_note_arg_found(args, "rollback");
         if !has_from || !has_to || v_from.len == 0 || v_to.len == 0 {
             check_error(file, mn.line, str("gfork_records: #migrate on `", owner, "` requires `from = ..., to = ...`")[..]);
             continue;
@@ -2786,6 +3432,21 @@ fn check_records() {
         if pcnt != 1 || rcnt != 1 || !ct_ty_matches(owner, p0_ty, v_from) || !ct_ty_matches(owner, ret_ty, v_to) {
             check_error(file, mn.line, str("gfork_records: #migrate fn `", owner, "` signature must be (", v_from, ") -> ", v_to)[..]);
             continue;
+        }
+        if has_rb {
+            if rb_s.len == 0 {
+                check_error(file, mn.line, str("gfork_records: #migrate `rollback` on `", owner, "` must name a pure (", v_to, ") -> ", v_from, " function")[..]);
+                continue;
+            }
+            let _, rb_pure, rb_sig = ct_find_valid_rollback(pool, fns[..], params[..], rets[..], owner, rb_s, v_from, v_to);
+            if !rb_pure {
+                check_error(file, mn.line, str("gfork_records: #migrate rollback fn `", rb_s, "` must be a known pure function")[..]);
+                continue;
+            }
+            if !rb_sig {
+                check_error(file, mn.line, str("gfork_records: #migrate rollback fn `", rb_s, "` signature must be (", v_to, ") -> ", v_from)[..]);
+                continue;
+            }
         }
         ct_badge_sym(owner, str("@migrate ", v_from, " -> ", v_to)[..]);
     }

@@ -303,6 +303,119 @@ trusted fn viewer_from_mtls_spiffe(spiffe_uri: const u8[:], expected_trust_domai
     return v, true;
 }
 
+// `53C-WEB-PE-HYGIENE-V2`: Z3-proved RFC 8693 / OWASP ASI02+ASI03 Confused-Deputy defense.
+// Monotonic attenuation invariant proved statically by Z3 on every construction:
+//   - `(eff_roles & ~root_roles) == 0` (agent/delegate can NEVER amplify root viewer roles)
+//   - `eff_acr <= root_acr` and `eff_exp_sec <= root_exp_sec`
+//   - `1 <= hop_depth <= 4` (bounded delegation chain)
+//   - `tenant_id == root_tenant_id` (cross-tenant hopping unrepresentable)
+const DELEGATED_MAX_HOPS: u8 = 4;
+
+sealed struct DelegatedViewer
+    invariant (self.eff_roles & ~self.root_roles) == 0 &&
+              self.eff_acr <= self.root_acr &&
+              self.eff_exp_sec <= self.root_exp_sec &&
+              self.hop_depth >= 1 && self.hop_depth <= 4 &&
+              self.tenant_id == self.root_tenant_id &&
+              self.root_sub_len >= 0 && self.root_sub_len <= 128 &&
+              self.act_sub_len >= 0 && self.act_sub_len <= 128
+{
+    root_sub:       u8[128] = [0; 128],
+    root_sub_len:   i32     = 0,
+    act_sub:        u8[128] = [0; 128],
+    act_sub_len:    i32     = 0,
+    root_tenant_id: u64     = 0,
+    tenant_id:      u64     = 0,
+    root_roles:     u64     = 0,
+    eff_roles:      u64     = 0,
+    root_acr:       u8      = 0,
+    eff_acr:        u8      = 0,
+    root_exp_sec:   i64     = 0,
+    eff_exp_sec:    i64     = 0,
+    hop_depth:      u8      = 1,
+}
+
+pure fn empty_delegated_viewer() -> DelegatedViewer = DelegatedViewer {}
+pure fn delegated_sub(dv: const DelegatedViewer&) -> const u8[:] { dv.root_sub[..dv.root_sub_len] }
+pure fn delegated_actor(dv: const DelegatedViewer&) -> const u8[:] { dv.act_sub[..dv.act_sub_len] }
+pure fn delegated_tenant_id(dv: const DelegatedViewer&) -> u64 { dv.tenant_id }
+pure fn delegated_root_roles(dv: const DelegatedViewer&) -> u64 { dv.root_roles }
+pure fn delegated_root_acr(dv: const DelegatedViewer&) -> u8 { dv.root_acr }
+pure fn delegated_roles_mask(dv: const DelegatedViewer&) -> u64 { dv.eff_roles }
+pure fn delegated_acr(dv: const DelegatedViewer&) -> u8 { dv.eff_acr }
+pure fn delegated_exp(dv: const DelegatedViewer&) -> time::WallSec { time::wall_from_sec(dv.eff_exp_sec) }
+pure fn delegated_hop_depth(dv: const DelegatedViewer&) -> u8 { dv.hop_depth }
+
+trusted fn delegate_viewer(root: const VerifiedViewer&, act_sub: const u8[:],
+                           cap_roles: u64, max_acr: u8,
+                           now: time::WallSec, ttl_sec: i64) -> DelegatedViewer, bool {
+    let rsub = viewer_sub(root);
+    if rsub.len <= 0 || rsub.len > 128 || act_sub.len <= 0 || act_sub.len > 128 ||
+       ttl_sec <= 0 || cap_roles == 0 || time::wall_expired(root.exp, now) {
+        return DelegatedViewer {}, false;
+    }
+    let req_exp, ok_add = safe_wall_add(now.sec, ttl_sec);
+    if !ok_add { return DelegatedViewer {}, false; }
+    let eff_exp = if req_exp < root.exp.sec { req_exp } else { root.exp.sec };
+    if eff_exp <= now.sec { return DelegatedViewer {}, false; }
+    let eff_roles = root.roles_mask & cap_roles;
+    if eff_roles == 0 { return DelegatedViewer {}, false; }
+    let eff_acr = if max_acr < root.acr_level { max_acr } else { root.acr_level };
+    var dv = DelegatedViewer {
+        root_sub_len:   rsub.len as! i32,
+        act_sub_len:    act_sub.len as! i32,
+        root_tenant_id: root.tenant_id,
+        tenant_id:      root.tenant_id,
+        root_roles:     root.roles_mask,
+        eff_roles:      eff_roles,
+        root_acr:       root.acr_level,
+        eff_acr:        eff_acr,
+        root_exp_sec:   root.exp.sec,
+        eff_exp_sec:    eff_exp,
+        hop_depth:      1,
+        ..
+    };
+    copy_from(dv.root_sub[0..rsub.len], rsub);
+    copy_from(dv.act_sub[0..act_sub.len], act_sub);
+    return dv, true;
+}
+
+trusted fn delegate_further(parent: const DelegatedViewer&, next_act_sub: const u8[:],
+                            cap_roles: u64, max_acr: u8,
+                            now: time::WallSec, ttl_sec: i64) -> DelegatedViewer, bool {
+    if parent.root_sub_len <= 0 || parent.root_sub_len > 128 ||
+       parent.hop_depth < 1 || parent.hop_depth >= DELEGATED_MAX_HOPS ||
+       next_act_sub.len <= 0 || next_act_sub.len > 128 ||
+       ttl_sec <= 0 || cap_roles == 0 || now.sec >= parent.eff_exp_sec {
+        return DelegatedViewer {}, false;
+    }
+    let req_exp, ok_add = safe_wall_add(now.sec, ttl_sec);
+    if !ok_add { return DelegatedViewer {}, false; }
+    let eff_exp = if req_exp < parent.eff_exp_sec { req_exp } else { parent.eff_exp_sec };
+    if eff_exp <= now.sec { return DelegatedViewer {}, false; }
+    let eff_roles = parent.eff_roles & cap_roles;
+    if eff_roles == 0 { return DelegatedViewer {}, false; }
+    let eff_acr = if max_acr < parent.eff_acr { max_acr } else { parent.eff_acr };
+    var dv = DelegatedViewer {
+        root_sub_len:   parent.root_sub_len,
+        act_sub_len:    next_act_sub.len as! i32,
+        root_tenant_id: parent.root_tenant_id,
+        tenant_id:      parent.root_tenant_id,
+        root_roles:     parent.root_roles,
+        eff_roles:      eff_roles,
+        root_acr:       parent.root_acr,
+        eff_acr:        eff_acr,
+        root_exp_sec:   parent.root_exp_sec,
+        eff_exp_sec:    eff_exp,
+        hop_depth:      parent.hop_depth + 1,
+        ..
+    };
+    let rl = parent.root_sub_len as i64;
+    copy_from(dv.root_sub[0..rl], parent.root_sub[0..rl]);
+    copy_from(dv.act_sub[0..next_act_sub.len], next_act_sub);
+    return dv, true;
+}
+
 // One-shot OAuth 2.1 authorization transaction (field-granular `#secret code_verifier` + `linear` at API boundary).
 // Statically prevents PKCE verifier reuse, Mix-Up cross-wiring, or secret logging!
 sealed struct PendingAuthTx {
@@ -428,30 +541,8 @@ root struct DiscoveryWire {
     pushed_authorization_request_endpoint: u8[>..] = [],
 }
 
-// Strict loopback-HTTP validator: requires exact `http://127.0.0.1:<1..65535>` or
-// `http://localhost:<1..65535>` followed ONLY by end-of-string, `/`, or `?` (blocks `@` / `\` SSRF!).
-pure fn is_loopback_http(u: const u8[:]) -> bool {
-    var p: i64 = 0;
-    if starts_with(u, "http://127.0.0.1:") { p = 17; }
-    else if starts_with(u, "http://localhost:") { p = 17; }
-    else { return false; }
-    if p >= u.len || u[p] == '0' { return false; }
-    var port: i64 = 0;
-    var digits: i64 = 0;
-    while p < u.len && u[p] >= '0' && u[p] <= '9' {
-        port = port * 10 + (u[p] - '0');
-        digits += 1;
-        if digits > 5 || port > 65535 { return false; }
-        p += 1;
-    }
-    if digits == 0 || port <= 0 || port > 65535 { return false; }
-    if p < u.len && u[p] != '/' && u[p] != '?' { return false; }
-    for i in p..u.len {
-        let c = u[i];
-        if c <= 0x20 || c >= 0x7f || c == '#' || c == '\\' { return false; }
-    }
-    return true;
-}
+// Delegates to canonical `url::is_loopback_http` (`53C-WEB-PE-HYGIENE-V2`).
+pure fn is_loopback_http(u: const u8[:]) -> bool = url::is_loopback_http(u);
 
 fn endpoint_url_ok(u: const u8[:], allow_http_loopback: bool) -> bool {
     if u.len == 0 || u.len > 2048 || find_byte(u, '#') >= 0 { return false; }

@@ -278,3 +278,165 @@ fn normalize_http(raw: const u8[:], out: u8[>..]&, include_query: bool = false) 
     }
     return true;
 }
+
+// ============================================================================
+// Canonical URL / Authority Validators (`53C-WEB-PE-HYGIENE-V2`)
+// Single source of truth shared across `html`, `oidc`, `cap`, and `secret`.
+// ============================================================================
+
+// Strict URL allowlist for HTML `href`/`src`/`action`/`formaction` attributes (`https://`, `http://`, `/`, `#`, relative path).
+// Rejects `javascript:`, `vbscript:`, `data:`, protocol-relative `//`, backslash `\\` / `/\`, and control bytes.
+pure fn safe_web_url(raw_u: const u8[:]) -> const u8[:] {
+    let s = trim(raw_u);
+    if s.len == 0 { return "#"; }
+    for b in s {
+        if b < 0x20 || b == 0x7F { return "#"; }
+    }
+    if s[0] == '#' { return s; }
+    if s[0] == '\\' { return "#"; }
+    if s[0] == '/' {
+        if s.len >= 2 && (s[1] == '/' || s[1] == '\\') { return "#"; }
+        return s;
+    }
+    if s.len >= 8 && eq_ignore_ascii_case(s[0..8], "https://") { return s; }
+    if s.len >= 7 && eq_ignore_ascii_case(s[0..7], "http://") { return s; }
+    for b in s {
+        if b == ':' || b == '\\' { return "#"; }
+        if b == '/' || b == '?' || b == '#' { return s; }
+    }
+    return s;
+}
+
+// Strict loopback-HTTP validator: requires exact `http://127.0.0.1:<1..65535>` or
+// `http://localhost:<1..65535>` followed ONLY by end-of-string, `/`, or `?` (blocks `@`/`\`/`#` SSRF).
+pure fn is_loopback_http(u: const u8[:]) -> bool {
+    var p: i64 = 0;
+    if starts_with(u, "http://127.0.0.1:") { p = 17; }
+    else if starts_with(u, "http://localhost:") { p = 17; }
+    else { return false; }
+    if p >= u.len || u[p] == '0' { return false; }
+    var pe = p;
+    while pe < u.len && u[pe] >= '0' && u[pe] <= '9' { pe += 1; }
+    let _, ok_p = parse_port(u[p..pe]);
+    if !ok_p { return false; }
+    if pe < u.len && u[pe] != '/' && u[pe] != '?' { return false; }
+    for i in pe..u.len {
+        let c = u[i];
+        if c <= 0x20 || c >= 0x7f || c == '#' || c == '\\' { return false; }
+    }
+    return true;
+}
+
+pure fn is_valid_host_bytes(s: const u8[:], is_v6: bool) -> bool {
+    if s.len == 0 { return false; }
+    if is_v6 {
+        if find_byte(s, ':') < 0 { return false; }
+        for b in s {
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.';
+            if !ok { return false; }
+        }
+        return true;
+    }
+    for b in s {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+// Canonical authority parser (`host`, `host:port`, `[ipv6]`, `[ipv6]:port`, bare IPv6).
+// Rejects control bytes, spaces, `@`, `\`, `?`, `#`, and `/` (unless `allow_path` is true).
+fn parse_authority(raw: const u8[:], allow_path: bool, host_out: u8[>..]&, port_out: i64&) -> bool {
+    host_out.clear();
+    port_out = -1;
+    if raw.len == 0 || has_ctrl_or_space(raw) { return false; }
+    var auth_end = raw.len;
+    for i in 0..raw.len {
+        let c = raw[i];
+        if c == '@' || c == '\\' || c == '?' || c == '#' { return false; }
+        if c == '/' {
+            if !allow_path { return false; }
+            auth_end = i;
+            break;
+        }
+    }
+    let auth = raw[..auth_end];
+    if auth.len == 0 { return false; }
+    var raw_host = auth;
+    var is_v6 = false;
+    if auth[0] == '[' {
+        let rb = find_byte(auth, ']');
+        if rb < 3 || rb - 1 > 45 { return false; }
+        raw_host = auth[1..rb];
+        is_v6 = true;
+        if rb + 1 < auth.len {
+            if auth[rb + 1] != ':' { return false; }
+            let p, pok = parse_port(auth[rb + 2..]);
+            if !pok { return false; }
+            port_out = p;
+        }
+    } else {
+        let first_col = find_byte(auth, ':');
+        let last_col = rfind_byte(auth, ':');
+        if first_col >= 0 && first_col != last_col {
+            // Bare IPv6 literal (`::1`, `fe80::1`).
+            is_v6 = true;
+            raw_host = auth;
+        } else if first_col >= 0 {
+            raw_host = auth[..first_col];
+            let p, pok = parse_port(auth[first_col + 1..]);
+            if !pok { return false; }
+            port_out = p;
+        }
+    }
+    if !is_valid_host_bytes(raw_host, is_v6) { return false; }
+    for b in raw_host {
+        host_out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b });
+    }
+    return true;
+}
+
+// Zero-alloc strict `https://` authority extractor returning exact host & path byte offsets + port (default 443).
+fn parse_https_authority(raw: const u8[:], host_start: i64&, host_end: i64&,
+                         path_start: i64&, port_out: i64&) -> bool {
+    host_start = 0;
+    host_end = 0;
+    path_start = 0;
+    port_out = 443;
+    if raw.len < 9 || !starts_with(raw, "https://") || has_ctrl_or_space(raw) { return false; }
+    if find_byte(raw, '\\') >= 0 { return false; }
+    var auth_end = raw.len;
+    for i in 8..raw.len {
+        let c = raw[i];
+        if c == '/' || c == '?' || c == '#' { auth_end = i; break; }
+        if c == '@' { return false; }
+    }
+    if auth_end <= 8 { return false; }
+    path_start = auth_end;
+    var is_v6 = false;
+    if raw[8] == '[' {
+        let rb = find_byte(raw[8..auth_end], ']');
+        if rb < 3 || rb - 1 > 45 { return false; }
+        host_start = 9;
+        host_end = 8 + rb;
+        is_v6 = true;
+        if host_end + 1 < auth_end {
+            if raw[host_end + 1] != ':' { return false; }
+            let p, pok = parse_port(raw[host_end + 2..auth_end]);
+            if !pok { return false; }
+            port_out = p;
+        }
+    } else {
+        let col = find_byte(raw[8..auth_end], ':');
+        host_start = 8;
+        if col >= 0 {
+            host_end = 8 + col;
+            let p, pok = parse_port(raw[host_end + 1..auth_end]);
+            if !pok { return false; }
+            port_out = p;
+        } else {
+            host_end = auth_end;
+        }
+    }
+    return is_valid_host_bytes(raw[host_start..host_end], is_v6);
+}
