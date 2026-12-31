@@ -4094,11 +4094,48 @@ fn kv_idx_encode_val_key(coll: const u8[:], idx_name: const u8[:], val_v: const 
     return true;
 }
 
+struct KvDocIndexAudit {
+    total_keys:      i64 = 0,
+    null_keys:       i64 = 0,
+    est_waste_bytes: i64 = 0,
+}
+
+pure fn kv_idx_valid_seg(s: const u8[:]) -> bool {
+    return s.len > 0 && find_byte(s, '/') < 0;
+}
+
+pure fn kv_doc_valid_idx_args(coll: const u8[:], pk: const u8[:],
+                              idx_names: const u8[:][:], idx_paths: const u8[:][:]) -> bool {
+    if !kv_idx_valid_seg(coll) || pk.len == 0 || idx_names.len != idx_paths.len { return false; }
+    for nm in idx_names { if !kv_idx_valid_seg(nm) { return false; } }
+    return true;
+}
+
+// Resolves existing secondary index key for `old_doc` at `idx_path`. Always probes `kv_get` when
+// `ov` is `JSONB_NULL` so both `skip_nulls=false->true` AND `true->false` transitions agree with
+// actual KV state (zero silent missing index entries, zero spurious WAL tombstones).
+fn kv_doc_old_idx_key<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                         coll: const u8[:], idx_name: const u8[:], idx_path: const u8[:],
+                         old_doc: const u8[:], pk: const u8[:],
+                         old_ik: u8[>..]&, probe_v: u8[>..]&) -> bool, bool {
+    let ov, ok_o = json::jsonb_get_path(old_doc, idx_path);
+    if !ok_o || !kv_idx_encode_val_key(coll, idx_name, ov, pk, old_ik) { return false, true; }
+    if json::jsonb_val_is_null(ov) {
+        probe_v.clear();
+        return kv_get(kv, core, dev, s, old_ik[..], probe_v);
+    }
+    return true, true;
+}
+
 // Durable same-WAL Document + Secondary Index (`_idx/<coll>/<idx>/<val>/<pk>`) atomic upsert!
+// `53C-KV-SPARSE-IDX`: defaults `skip_nulls = true` (95/5 default; `false` = 5% unblock) so explicit
+// `JSONB_NULL` fields are omitted from `_idx/` instead of bloating WAL/RAM/SST, while probing actual
+// `_idx/` existence on old `JSONB_NULL` values so both `false->true` and `true->false` transitions are exact.
 fn kv_doc_put_indexed<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                          coll: const u8[:], pk: const u8[:], doc_jsonb: const u8[:],
-                         idx_names: const u8[:][:], idx_paths: const u8[:][:]) -> u64, bool {
-    if idx_names.len != idx_paths.len { return 0, false; }
+                         idx_names: const u8[:][:], idx_paths: const u8[:][:],
+                         skip_nulls: bool = true) -> u64, bool {
+    if !kv_doc_valid_idx_args(coll, pk, idx_names, idx_paths) { return 0, false; }
     let dkey = str("_doc/", coll, "/", pk);
     var old_doc: u8[>..] = [];
     let had_old, ok_g = kv_get(kv, core, dev, s, dkey[..], old_doc);
@@ -4112,15 +4149,21 @@ fn kv_doc_put_indexed<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s:
 
     var old_ik: u8[>..] = [];
     var new_ik: u8[>..] = [];
+    var probe_v: u8[>..] = [];
     for i in 0..idx_names.len {
         var has_old = false;
         if had_old {
-            let ov, ok_o = json::jsonb_get_path(old_doc[..], idx_paths[i]);
-            if ok_o && kv_idx_encode_val_key(coll, idx_names[i], ov, pk, old_ik) { has_old = true; }
+            let ho, ok_o = kv_doc_old_idx_key(kv, core, dev, s, coll, idx_names[i], idx_paths[i],
+                                              old_doc[..], pk, old_ik, probe_v);
+            if !ok_o { return 0, false; }
+            has_old = ho;
         }
         var has_new = false;
         let nv, ok_n = json::jsonb_get_path(doc_jsonb, idx_paths[i]);
-        if ok_n && kv_idx_encode_val_key(coll, idx_names[i], nv, pk, new_ik) { has_new = true; }
+        if ok_n && !(skip_nulls && json::jsonb_val_is_null(nv)) &&
+           kv_idx_encode_val_key(coll, idx_names[i], nv, pk, new_ik) {
+            has_new = true;
+        }
         if has_old && has_new && old_ik[..] == new_ik[..] { continue; }
         if has_old {
             let ko = wbuf.len; wbuf.append(old_ik[..]);
@@ -4135,14 +4178,82 @@ fn kv_doc_put_indexed<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s:
     return kv_batch_commit_view(kv, core, dev, s, wbuf[..], wops[..]);
 }
 
+// Durable same-WAL Document + Secondary Index atomic delete (cleans up any non-null or legacy null
+// `_idx/` entries without emitting spurious tombstones for already-skipped sparse nulls).
+fn kv_doc_del_indexed<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                         coll: const u8[:], pk: const u8[:],
+                         idx_names: const u8[:][:], idx_paths: const u8[:][:]) -> u64, bool {
+    if !kv_doc_valid_idx_args(coll, pk, idx_names, idx_paths) { return 0, false; }
+    let dkey = str("_doc/", coll, "/", pk);
+    var old_doc: u8[>..] = [];
+    let had_old, ok_g = kv_get(kv, core, dev, s, dkey[..], old_doc);
+    if !ok_g { return 0, false; }
+    if !had_old { return 0, true; }
+
+    var wbuf: u8[>..] = [];
+    var wops: KvBatchOp[>..] = [];
+    let dko = wbuf.len; wbuf.append(dkey[..]);
+    wops.push(KvBatchOp { is_del: true, key_off: dko, key_len: dkey.len, val_off: 0, val_len: 0 });
+
+    var old_ik: u8[>..] = [];
+    var probe_v: u8[>..] = [];
+    for i in 0..idx_names.len {
+        let has_old, ok_o = kv_doc_old_idx_key(kv, core, dev, s, coll, idx_names[i], idx_paths[i],
+                                               old_doc[..], pk, old_ik, probe_v);
+        if !ok_o { return 0, false; }
+        if has_old {
+            let ko = wbuf.len; wbuf.append(old_ik[..]);
+            wops.push(KvBatchOp { is_del: true, key_off: ko, key_len: old_ik.len, val_off: 0, val_len: 0 });
+        }
+    }
+    return kv_batch_commit_view(kv, core, dev, s, wbuf[..], wops[..]);
+}
+
 // Scans durable secondary index `_idx/<coll>/<idx>/` in sorted keyset order (optional `after_key` cursor!).
 fn kv_doc_scan_index<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                         coll: const u8[:], idx_name: const u8[:], after_key: const u8[:],
                         limit: i64, out_pks: u8[][>..]&, out_idx_keys: u8[][>..]&) -> bool {
+    if !kv_idx_valid_seg(coll) || !kv_idx_valid_seg(idx_name) { return false; }
     let pfx = str("_idx/", coll, "/", idx_name, "/");
     var end_k: u8[>..] = [];
     tuple_subspace_end(pfx[..], end_k);
     return kv_scan_cursor(kv, core, dev, s, pfx[..], end_k[..], after_key, limit, false, out_idx_keys, out_pks);
+}
+
+// Audits `_idx/<coll>/<idx_name>/` in bounded 256-key cursor pages, reporting `(total_keys, null_keys,
+// est_waste_bytes)` where null entries have `jsonb_encode_keyset` type tag `0` right after the prefix.
+fn kv_doc_index_audit<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                         coll: const u8[:], idx_name: const u8[:]) -> KvDocIndexAudit, bool {
+    var res = KvDocIndexAudit {};
+    if !kv_idx_valid_seg(coll) || !kv_idx_valid_seg(idx_name) { return res, false; }
+    let pfx = str("_idx/", coll, "/", idx_name, "/");
+    var end_k: u8[>..] = [];
+    tuple_subspace_end(pfx[..], end_k);
+    var cursor: u8[>..] = [];
+    var k_buf: u8[>..] = []; var k_offs: i64[>..] = []; var k_lens: i64[>..] = [];
+    var v_buf: u8[>..] = []; var v_offs: i64[>..] = []; var v_lens: i64[>..] = [];
+    const PAGE_LIM: i64 = 256;
+    loop {
+        if !kv_scan_cursor_flat(kv, core, dev, s, pfx[..], end_k[..], cursor[..], PAGE_LIM, false,
+                                k_buf, k_offs, k_lens, v_buf, v_offs, v_lens) {
+            return res, false;
+        }
+        let n = k_offs.len;
+        for i in 0..n {
+            res.total_keys += 1;
+            let ko = k_offs[i];
+            let kl = k_lens[i];
+            if kl > pfx.len && k_buf[ko + pfx.len] == 0 {
+                res.null_keys += 1;
+                res.est_waste_bytes += kl + v_lens[i] + 32;
+            }
+        }
+        if n < PAGE_LIM { break; }
+        let last = n - 1;
+        cursor.clear();
+        cursor.append(k_buf[k_offs[last]..k_offs[last] + k_lens[last]]);
+    }
+    return res, true;
 }
 
 // ---- Streaming Multipart `BlobWriter` (`<= 4 MiB` Fixed RAM, BLAKE3 OOB Extents `>64 KiB`, Refcount GC) ----
