@@ -359,8 +359,9 @@ fn main() {
         var vo: u8[>..] = []; var ve: u8[>..] = [];
         let rc_vc = if b_vc { proc::run_args([vc_s, "--self-test", "--json"], vo, ve) } else { 1 };
         let ms_vc = time::mono_elapsed_ms(time::clock_mono(clk), t0);
-        test::check(t, "3a: verify_claims --self-test rejects 5/5 planted faults (<500 ms)",
-                    b_vc && rc_vc == 0 && find_bytes(vo[..], "\"killed\":5") >= 0 && ms_vc < 500);
+        test::check(t, "3a: verify_claims --self-test rejects all planted faults (<500 ms)",
+                    b_vc && rc_vc == 0 && find_bytes(vo[..], "\"ok\":true") >= 0 &&
+                    find_bytes(vo[..], "\"killed\":") >= 0 && find_bytes(vo[..], "\"killed\":0") < 0 && ms_vc < 500);
 
         // 3b: `cert_admit::self_test_cert_admit()` in-process (5/5 `.note.gfork.cert` faults).
         var cerr: u8[>..] = [];

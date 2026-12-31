@@ -216,8 +216,8 @@ fn run_selftest(goose_s: const u8[:]) -> i64 {
     assert(!check_candidate_fails_6oracle(goose_s, work, "clean_probe", clean_src, reason));
     assert(!check_candidate_fails_6oracle(goose_s, work, "syntax_err_probe", "}\n", reason));
 
-    let z3_fail_src = "import os;\npure fn bad(x: i64) -> i64 requires x > 10 { return x; }\nfn main() { print(bad(arg_count() + 11)); }\n";
-    // `arg_count()` is unbounded in Z3 so `x > 10` is kept (Oracle 6 fails), while runtime passes!
+    let z3_fail_src = "import os;\nfn bad() -> i64 ensures result != 0 { return time_ns(); }\nfn main() { let _ = bad(); print(11); }\n";
+    // Runtime passes deterministically (`time_ns() != 0` -> `11`), while Z3 Oracle 6 marks `ensures` kept (`z3_rc=1`)!
     assert(check_candidate_fails_6oracle(goose_s, work, "z3_fail_probe", z3_fail_src, reason));
     assert(find_bytes(reason[..], "z3_rc=1") >= 0);
 

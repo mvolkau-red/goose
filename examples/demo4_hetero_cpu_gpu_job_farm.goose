@@ -37,6 +37,12 @@ fn k_demo_ring_bfs_u32(cur: const u32[:], cur_len: u32,
     if viol.len > 0 && st == 999999 { let _ = gpu::atomic_or_u32(meta, 1, 1); }
 }
 
+pure fn demo4_fence_monotonic(old_f: u64, new_f: u64) -> bool
+requires old_f > 0
+ensures result == (new_f > old_f) {
+    return new_f > old_f;
+}
+
 fn main() {
     var s = sim::Sim {}; sim::init_seed(s, 454, 1000);
     var dev = storage_sim::SimBlockDev {}; storage_sim::sim_dev_init(dev, 8192);
@@ -64,7 +70,8 @@ fn main() {
     assert(reaped == 1);
     var c_live = gfork_stream::ClaimedMsg {};
     assert(gfork_stream::claim_wal(jobs, core, dev, s, t_exp, 2000, 5000, c_live));
-    assert(c_live.offset == c_dead.offset && c_live.fence_token == 2);
+    assert(c_live.offset == c_dead.offset && c_live.fence_token == 2 &&
+           demo4_fence_monotonic(c_dead.fence_token, c_live.fence_token));
     // Stale zombie ack MUST be rejected!
     assert(!gfork_stream::ack_wal(jobs, core, dev, s, c_dead.offset, c_dead.fence_token, t_exp));
 

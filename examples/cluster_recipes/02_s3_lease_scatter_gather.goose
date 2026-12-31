@@ -2,6 +2,12 @@
 // (`If-None-Match` / `If-Match` CAS) + Associative Fold.
 import std, time, storage_sim, shard_router;
 
+pure fn leases_partition_complete(a: i64, b: i64, n: i64) -> bool
+requires a >= 0 && b >= 0 && n > 0
+ensures result == (a + b == n) {
+    return a + b == n;
+}
+
 fn main() {
     var s3 = storage_sim::SimS3 {};
     let t0 = time::WallSec { sec: 1000 };
@@ -11,7 +17,7 @@ fn main() {
     var p_w2: i64[>..] = []; var l_w2: shard_router::S3Lease[>..] = [];
     let c1 = shard_router::s3_scatter_claim_partitions(s3, "jobs/batch-9", 4, 1001, 30, t0, 2, p_w1, l_w1);
     let c2 = shard_router::s3_scatter_claim_partitions(s3, "jobs/batch-9", 4, 1002, 30, t0, 4, p_w2, l_w2);
-    assert(c1 == 2 && c2 == 2); // Disjoint ownership: 0 duplicate partition work!
+    assert(c1 == 2 && c2 == 2 && leases_partition_complete(c1, c2, 4)); // Disjoint ownership: 0 duplicate partition work!
 
     // Renew & fold partial partition counts using associative monoid reduction.
     assert(shard_router::s3_lease_renew(s3, l_w1[0], 30, time::WallSec { sec: 1010 }));

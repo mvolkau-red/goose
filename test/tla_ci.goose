@@ -53,7 +53,7 @@ fn main() {
         let stem = nm[..nm.len - 4];
         let sp = str("docs/design/", nm);
         let cp = str("docs/design/", stem, ".cfg");
-        if stem != "addressed_queues" {
+        if stem != "addressed_queues" && stem != "gfork_sdlc" {
             test::check(t, str(nm, " has paired .cfg"), file_exists(cp), str("missing ", cp));
             if file_exists(cp) {
                 check_spec_ok(t, tlc, str(nm, " verified (0 errors)"), sp, cp);
@@ -77,6 +77,21 @@ fn main() {
     test::check(t, "addressed_queues kills all 7 seeded faults via --faults (0 temp cfg)",
                 aq_rep.faults_checked == 7 && aq_rep.faults_killed == 7 && aq_rep.faults_uncaught == 0,
                 aq_rep.summary_text);
+
+    // Stage 53C (`53C-VERIF-CI-DOGFOOD`): Expand negative `--faults` + `--unfair` beyond `addressed_queues.tla`
+    // by auditing `docs/design/gfork_sdlc.tla`'s 6 seeded protocol faults (`M_SDLC1..M_SDLC6`)!
+    var sd_opts = gfork_tla::AuditOpts { unfair: true, timeout_ms: 60000 };
+    sd_opts.tlc_bin.append(tlc);
+    sd_opts.faults.push("Fault=M_SDLC1_Overwrite,M_SDLC2_SelfApprove,M_SDLC3_StaleSpecMerge,M_SDLC4_ReworkLivelock,M_SDLC5_ConeCollision,M_SDLC6_WipFlood");
+    var sd_rep = gfork_tla::AuditReport {};
+    let sd_ok = gfork_tla::audit("docs/design/gfork_sdlc.tla", "docs/design/gfork_sdlc.cfg", sd_opts, sd_rep);
+    test::check(t, "gfork_sdlc.tla verified via gfork_tla::audit (0 errors)",
+                sd_ok && sd_rep.errors == 0 && sd_rep.states_distinct > 0, sd_rep.summary_text);
+    test::check(t, "gfork_sdlc --unfair fails liveness without fairness (0 temp cfg)",
+                sd_rep.unfair_checked && sd_rep.unfair_failed, sd_rep.summary_text);
+    test::check(t, "gfork_sdlc kills all 6 seeded faults via --faults (0 temp cfg)",
+                sd_rep.faults_checked == 6 && sd_rep.faults_killed == 6 && sd_rep.faults_uncaught == 0,
+                sd_rep.summary_text);
 
     // Verify @sometimes catches an UNREACHABLE predicate!
     var td: u8[>..] = [];

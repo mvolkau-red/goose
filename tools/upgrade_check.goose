@@ -1872,6 +1872,7 @@ Usage: goose run tools/upgrade_check.goose -- [options]
   --replicas <3|5>        Cluster size for VOPR & Mermaid (default: 3; BFS always checks 3 & 5)
   --seeds <N>             Deterministic VOPR seeds (default: 16, range 1..200)
   --verify-z3             Run `goose check --verdict=claims --format=json` on target `#migrate` file(s)
+  --static-only           Skip VOPR simulation (run static contract diff + exact 3/5-node BFS in <50 ms)
   --out-mermaid <file>    Emit Mermaid sequenceDiagram (upgrade timeline or BFS counterexample)
   --format=json|text      Output format (default: text)
   --selftest              Run built-in Stage 46B self-test
@@ -1883,6 +1884,7 @@ struct CliCfg {
     seeds:       i64  = 16,
     format_json: bool = false,
     verify_z3:   bool = false,
+    static_only: bool = false,
     selftest:    bool = false,
 }
 
@@ -1904,6 +1906,7 @@ fn main() {
         if cf == cli::CommonFlag.Help { print_usage(); return; }
         if cf == cli::CommonFlag.SelfTest { cfg.selftest = true; i += 1; continue; }
         if a == "--verify-z3" { cfg.verify_z3 = true; i += 1; continue; }
+        if a == "--static-only" { cfg.static_only = true; i += 1; continue; }
         if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { cfg.format_json = true; i += 1; continue; }
         if cf == cli::CommonFlag.FormatText { cfg.format_json = false; i += 1; continue; }
         if i + 1 >= av.len {
@@ -2013,9 +2016,9 @@ fn main() {
     let bfs_main = if !bfs3.safe { bfs3 } else if !bfs5.safe { bfs5 } else if cfg.replicas == 5 { bfs5 } else { bfs3 };
     let bfs_safe = bfs3.safe && bfs5.safe;
 
-    // Live heterogeneous VSR + VSR2 + `[2][ver:u16le]` VOPR (3-node or 5-node!).
-    var vopr = VoprUpgradeStats {};
-    if bfs_safe {
+    // Live heterogeneous VSR + VSR2 + `[2][ver:u16le]` VOPR (skipped when `--static-only` <50 ms mode is set!).
+    var vopr = VoprUpgradeStats { ok: false };
+    if bfs_safe && !cfg.static_only {
         vopr = if cfg.replicas == 5 { run_mixed_version_vopr_5(cfg.seeds) } else { run_mixed_version_vopr_3(cfg.seeds) };
     }
 
@@ -2028,7 +2031,7 @@ fn main() {
         }
     }
 
-    let safe = !diff.has_breaking_wire && bfs_safe && vopr.ok && z3_ok;
+    let safe = !diff.has_breaking_wire && bfs_safe && (cfg.static_only || vopr.ok) && z3_ok;
     var viol: u8[>..] = [];
     if !safe {
         if reason.len > 0 { viol.append(reason[..]); }
@@ -2053,6 +2056,7 @@ fn main() {
         var jw = json::Writer { out: jout, indent: 0 };
         json::write_object(jw) {
             json::write_key(jw, "safe");                  json::write_bool(jw, safe);
+            json::write_key(jw, "static_only");           json::write_bool(jw, cfg.static_only);
             json::write_key(jw, "bfs_safe");              json::write_bool(jw, bfs_safe);
             json::write_key(jw, "vopr_safe");             json::write_bool(jw, vopr.ok);
             json::write_key(jw, "z3_ok");                 json::write_bool(jw, z3_ok);

@@ -5,6 +5,12 @@
 //   - Real 2-process loopback TCP + `gfork_pack::riblt` 1-RTT partition heal reconciling diverged region keys!
 import std, os, proc, tcp, binary, sim, time, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, gfork_wire, merkle_log, trace_ir, gfork_pack.riblt;
 
+pure fn demo3_diff_count_ok(n_a: i64, n_b: i64) -> bool
+requires n_a >= 0 && n_b >= 0
+ensures result == (n_a == 4 && n_b == 4) {
+    return n_a == 4 && n_b == 4;
+}
+
 fn tcp_send_frame(conn: i64, payload: const u8[:]) -> bool {
     var hdr: u8[4] = [0; 4];
     binary::put_u32le(hdr[..], 0, payload.len as! u32);
@@ -57,7 +63,7 @@ fn run_riblt_tcp_peer() {
     var only_apac: u64[>..] = [];
     var only_us: u64[>..] = [];
     assert(riblt::decode_diff(local_syms[..], remote_syms[..], only_apac, only_us));
-    assert(only_apac.len == 4 && only_us.len == 4);
+    assert(demo3_diff_count_ok(only_apac.len, only_us.len));
 
     // Reply in 1 RTT with `[n_apac:u32, apac_keys..., n_us:u32, us_keys...]`.
     var reply: u8[>..] = [];

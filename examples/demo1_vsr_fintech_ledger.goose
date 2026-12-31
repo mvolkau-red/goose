@@ -36,6 +36,12 @@ fn deliver_all_vsr(r0: gfork_vsr::VsrReplica&, r1: gfork_vsr::VsrReplica&, r2: g
     }
 }
 
+pure fn demo1_quorum_size(n: u32) -> u32
+requires n >= 1 && n <= 15
+ensures result == (n / 2) + 1 && result <= n {
+    return (n / 2) + 1;
+}
+
 fn main() {
     var s = sim::Sim {}; sim::init_seed(s, 451, 10000);
     var tr = trace_ir::TraceLog { enabled: false };
@@ -48,7 +54,7 @@ fn main() {
     assert(gfork_core::open_sim(core0, dev0, s));
     assert(gfork_core::open_sim(core1, dev1, s));
     assert(gfork_core::open_sim(core2, dev2, s));
-    gfork_vsr::replica_init_durable(rep0, 0, 3, 2, false, false, 0, t0);
+    gfork_vsr::replica_init_durable(rep0, 0, 3, demo1_quorum_size(3), false, false, 0, t0);
     gfork_vsr::replica_init_durable(rep1, 1, 3, 2, false, false, 0, t0);
     gfork_vsr::replica_init_durable(rep2, 2, 3, 2, false, false, 0, t0);
     var alive: bool[3] = [true, true, true];

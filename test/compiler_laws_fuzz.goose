@@ -533,7 +533,7 @@ fn main() {
         #if TARGET_OS == "windows" { goose.append("build_win/goose.exe"); }
         else { goose.append("build/goose"); }
     }
-    var cases: i64 = 6;
+    var cases: i64 = 12;
     var base_seed: u64 = 20261216;
     var only_family: i64 = -1;
     var keep_fail: u8[>..] = [];

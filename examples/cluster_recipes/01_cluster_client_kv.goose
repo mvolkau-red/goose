@@ -2,6 +2,12 @@
 // Jump/Rendezvous Consistent Hashing, `ST_MOVED` Auto-Retry & Hedged Reads.
 import std, storage_sim, shard_router, gfork_wire;
 
+pure fn valid_shard_id(id: i64, n: i64) -> bool
+requires n > 0
+ensures result == (id >= 0 && id < n) {
+    return id >= 0 && id < n;
+}
+
 fn main() {
     var cc = shard_router::ClusterClient {};
     defer shard_router::cluster_close(cc);
@@ -16,7 +22,7 @@ fn main() {
 
     // 2. Consistent Jump Hash & fault-tolerant Rendezvous Hash (skips down nodes without rebuilding!).
     let j = shard_router::jump_hash(shard_router::fnv1a_u64("tenant:acme:order:42"), 3);
-    assert(j < 3);
+    assert(valid_shard_id(j, 3));
     let nids: u64[3] = [101, 102, 103];
     let alive_all: bool[3] = [true, true, true];
     let alive_drop: bool[3] = [true, false, true];

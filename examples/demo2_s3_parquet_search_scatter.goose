@@ -5,6 +5,12 @@
 //   - Cross-shard `gfork_search::rrf_fuse` hybrid dense+lexical merge -> zero-copy `arrow_ipc::write_stream` + Flight-lite H2
 import std, time, csr, storage_sim, gfork_columns, parquet, arrow_ipc, gfork_search, shard_router, web_rt, gfork_bridge.lakehouse_relays;
 
+pure fn demo2_partitions_valid(n_parts: i64, total_bytes: i64) -> bool
+requires n_parts > 0
+ensures result == (total_bytes > 0) {
+    return total_bytes > 0;
+}
+
 fn main() {
     var s3 = storage_sim::SimS3 {};
     let t0 = time::WallSec { sec: 1700000000 };
@@ -32,6 +38,7 @@ fn main() {
 
     // 2. Stateless workers claim partitions via `S3Lease`, read ONLY the Parquet footer suffix (`obj_get_suffix`),
     //    prune 7/8 partitions via min/max zone maps, and download ONLY the 1 matching partition (<15% bytes scanned)!
+    assert(demo2_partitions_valid(8, total_parquet_bytes));
     var pout = csr::CsrBytes {};
     assert(gfork_relays::delta_list_active_files(s3, "lake/docs", pout) == 8 && csr::csr_len(pout) == 8);
     var claimed: i64[>..] = []; var leases: shard_router::S3Lease[>..] = [];

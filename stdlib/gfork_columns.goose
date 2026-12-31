@@ -1822,7 +1822,7 @@ pure fn pick_rare_pair(needle: const u8[:]) -> i64, i64 {
 
 // Hoisted 2-byte rare-pair AVX2 substring search (`EXP-ZD3`: 1.39x Win11 / 8.61x vs memmem Zen 2).
 simd fn str_contains_avx2_2b(sv: const u8[:], needle: const u8[:],
-                             p0: i64, p1: i64, v0: u8x32, v1: u8x32, b0: u8, b1: u8) -> bool {
+                             p0: i64, p1: i64, v0: vsimd::u8x32, v1: vsimd::u8x32, b0: u8, b1: u8) -> bool {
     let nlen = needle.len;
     if nlen == 0 { return true; }
     if sv.len < nlen { return false; }

@@ -559,10 +559,10 @@ fn main() {
         return;
     }
 
-    // `53A-VERIF-FLOW-PERF`: Sound CAS short-circuit keyed on compiler binary + all tested leaf sources + OS/arch + live `vsimd::caps()`!
+    // `53A-VERIF-FLOW-PERF` + `53C-VERIF-CI-DOGFOOD`: Sound CAS short-circuit keyed on compiler binary + all leaf/support sources + OS/arch + live `vsimd::caps()`!
     let live_caps = vsimd::caps();
     var fast_key_in: u8[>..] = [];
-    format(fast_key_in, "hw_leaves.fast.v3|", TARGET_OS, "|", TARGET_ARCH, "|", live_caps);
+    format(fast_key_in, "hw_leaves.fast.v5|", TARGET_OS, "|", TARGET_ARCH, "|", live_caps);
     var gbin_k: u8[>..] = [];
     find_goose_bin(gbin_k);
     var src_raw: u8[>..] = [];
@@ -572,11 +572,14 @@ fn main() {
         digest_hex(src_raw[..], src_hex);
         format(fast_key_in, "|bin:", src_hex[..]);
         all_hashed = true;
-        let leaf_srcs: (const u8[:])[11] = [
+        let leaf_srcs: (const u8[:])[19] = [
             "tools/verify_hw_leaves.goose", "stdlib/vsimd.goose", "stdlib/blake3.goose",
             "stdlib/crypto.goose", "stdlib/ct_sort.goose", "stdlib/zstd.goose",
             "stdlib/gzip.goose", "stdlib/gfork_columns.goose", "stdlib/prof.goose",
             "stdlib/search.goose", "tools/tla/tla_text.goose",
+            "stdlib/std.goose", "stdlib/os.goose", "stdlib/cas.goose",
+            "stdlib/json.goose", "stdlib/proc.goose",
+            "stdlib/cli.goose", "stdlib/checks.goose", "packages/gfork_opt/gfork_opt.goose",
         ];
         for ls in leaf_srcs {
             src_raw.clear();
@@ -587,9 +590,9 @@ fn main() {
     }
     var fast_key: u8[>..] = [];
     digest_hex(fast_key_in[..], fast_key);
-    if !no_cache && self_bin.len == 0 && all_hashed {
+    if !no_cache && !cas::is_cold_judge() && self_bin.len == 0 && all_hashed {
         var cached_rcpt: u8[>..] = [];
-        if cas::get_receipt(fast_key[..], cached_rcpt, cas_dir[..]) && cas::verify_receipt(cached_rcpt[..], true) {
+        if cas::get_receipt(fast_key[..], cached_rcpt, cas_dir[..]) && cas::verify_receipt(cached_rcpt[..], true, fast_key[..]) {
             if as_json {
                 print("{\"schema\":\"gfork.hw_leaves.v1\",\"ok\":true,\"cache_hit\":true,\"hw_caps\":",
                       live_caps, ",\"receipt_key\":\"", fast_key[..], "\"}");
@@ -638,6 +641,34 @@ fn main() {
     let req_hw = (TARGET_ARCH == "x86_64" || TARGET_ARCH == "aarch64");
     var mm: u8[>..] = [];
     var ok, hw_caps, sw_caps, n_leaves = verify_ab_outputs(r_hw.out[..], r_sw.out[..], req_hw, mm);
+    // `53C-VERIF-CI-DOGFOOD`: Intermediate ISA parity sweep (`GOOSE_NO_HW=avx2` / `avx512`) gated on clean child `hw_caps`
+    // with non-vacuity cap assertions so mid-tier dispatch bugs cannot hide!
+    if ok && (hw_caps & vsimd::CAP_AVX2) != 0 {
+        let r_mid = proc::run([sb, "--child"], "", "GOOSE_NO_HW=avx2\0");
+        var mm_mid: u8[>..] = [];
+        var ok_mid = false;
+        if r_mid.code == 0 {
+            let m_ok, mid_caps, _, _ = verify_ab_outputs(r_mid.out[..], r_sw.out[..], false, mm_mid);
+            ok_mid = m_ok && (mid_caps & vsimd::CAP_AVX2) == 0;
+            if m_ok && (mid_caps & vsimd::CAP_AVX2) != 0 { mm_mid.append("avx2_not_disabled"); }
+        } else {
+            format(mm_mid, "rc=", r_mid.code);
+        }
+        if !ok_mid { ok = false; if mm.len > 0 { mm.append("; "); } format(mm, "mid_isa_avx2_mismatch:", mm_mid[..]); }
+    }
+    if ok && (hw_caps & vsimd::CAP_AVX512) != 0 {
+        let r_mid5 = proc::run([sb, "--child"], "", "GOOSE_NO_HW=avx512\0");
+        var mm_mid5: u8[>..] = [];
+        var ok_mid5 = false;
+        if r_mid5.code == 0 {
+            let m_ok5, mid5_caps, _, _ = verify_ab_outputs(r_mid5.out[..], r_sw.out[..], false, mm_mid5);
+            ok_mid5 = m_ok5 && (mid5_caps & vsimd::CAP_AVX512) == 0;
+            if m_ok5 && (mid5_caps & vsimd::CAP_AVX512) != 0 { mm_mid5.append("avx512_not_disabled"); }
+        } else {
+            format(mm_mid5, "rc=", r_mid5.code);
+        }
+        if !ok_mid5 { ok = false; if mm.len > 0 { mm.append("; "); } format(mm, "mid_isa_avx512_mismatch:", mm_mid5[..]); }
+    }
     // `53A-VERIF-SOUNDNESS`: Also run `dudect` CT + 4-Law PMU scaling in normal mode (not only --self-test)!
     var hw_pmu_ok = false;
     let ct_ok = leaf_ct_dudect_ok();

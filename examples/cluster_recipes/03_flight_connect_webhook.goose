@@ -2,6 +2,12 @@
 // Verified HMAC Webhook ACL & W3C `traceparent` Propagation.
 import std, crypto, log, gfork_columns, arrow_ipc, web_rt;
 
+pure fn arrow_frame_grew(framed: i64, raw: i64) -> bool
+requires raw > 0
+ensures result == (framed > raw) {
+    return framed > raw;
+}
+
 fn main() {
     // 1. Flight-lite HTTP/2 + HTTP/1.1 multi-batch Arrow IPC framing (DuckDB/Polars zero-copy wire).
     var tbl = gfork_columns::Table {};
@@ -12,7 +18,7 @@ fn main() {
     var h2_out: u8[>..] = [];
     web_rt::flight_write_h2_start(h2_out, 1);
     web_rt::flight_write_h2_batch(h2_out, 1, arrow[..], true);
-    assert(h2_out.len > arrow.len);
+    assert(arrow_frame_grew(h2_out.len, arrow.len));
 
     // 2. Connect-JSON route parser (`POST /acme.ledger.v1.LedgerService/Transfer`).
     let svc, meth, ok_c = web_rt::connect_parse_route("/acme.ledger.v1.LedgerService/Transfer");

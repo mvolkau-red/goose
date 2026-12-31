@@ -13,7 +13,7 @@
 //       --admit-check   (live production wiring of `cert_admit::vsr_admit_node_join` & `cert_admit::s3_dr_admit_restore`!)
 //       --format=text|json|agent (<= 2 KB)
 //       --self-test
-import std, os, fs, proc, binary, blake3, cas, json, comptime, cli, csr;
+import std, os, fs, proc, binary, blake3, cas, json, comptime, cli, csr, secret;
 import gfork_cluster.cert_admit;
 import gfork_mem.sdlc, gfork_mem.sdlc_sm, gfork_mem.sdlc_meta;
 
@@ -299,16 +299,17 @@ fn diff_capability_escalations(base_s: const CapSnapshot&, head_s: const CapSnap
     return escalations;
 }
 
-// ---- 3. Live `--audit-matrix` Recomputation of the 7 Ratchet Floors (`verification_gap_matrix.md`) ----
+// ---- 3. Live `--audit-matrix` Recomputation of the Ratchet Floors (`verification_gap_matrix.md`) ----
 struct MatrixMetrics {
-    checks_prod_callers: i64 = 0,
-    shadow_kernels:      i64 = 0,
-    examples_annotated:  i64 = 0,
-    examples_total:      i64 = 0,
-    receipt_verifiers:   i64 = 0,
-    receipt_total:       i64 = 0,
-    stdlib_specs_ci:     i64 = 0,
-    stdlib_specs_total:  i64 = 0,
+    checks_prod_callers:   i64 = 0,
+    shadow_kernels:        i64 = 0,
+    examples_annotated:    i64 = 0,
+    examples_with_scenario: i64 = 0,
+    examples_total:        i64 = 0,
+    receipt_verifiers:     i64 = 0,
+    receipt_total:         i64 = 0,
+    stdlib_specs_ci:       i64 = 0,
+    stdlib_specs_total:    i64 = 0,
 }
 
 fn count_file_pattern(path: const u8[:], needle: const u8[:]) -> i64 {
@@ -345,16 +346,17 @@ fn compute_live_matrix(root: const u8[:], m: MatrixMetrics&) {
             };
         }
     }
-    // 2. `examples/**/*.goose` with real verification annotations
+    // 2. `examples/**/*.goose` with real verification annotations (skipping `comptime-generated/`)
     var ex_dir: u8[>..] = []; fs::join(ex_dir, root, "examples");
     var ex_fl: u8[>..] = [];
     if fs::walk_dir(ex_dir[..], ex_fl) {
         each_split(ex_fl[..], '\n') { p_raw =>
             let p = trim(p_raw);
-            if ends_with(p, ".goose") {
+            if ends_with(p, ".goose") && find_bytes(p, "comptime-generated") < 0 {
                 m.examples_total += 1;
                 var src: u8[>..] = [];
                 if read_file(p, src) {
+                    if find_bytes(src[..], "@spec::scenario") >= 0 { m.examples_with_scenario += 1; }
                     let has_v = find_bytes(src[..], "#check") >= 0 || find_bytes(src[..], "#policy") >= 0 ||
                                 find_bytes(src[..], "@spec") >= 0 || find_bytes(src[..], "@law") >= 0 ||
                                 find_bytes(src[..], "@verify") >= 0 || find_bytes(src[..], "requires ") >= 0 ||
@@ -409,9 +411,500 @@ fn run_live_admit_gate() -> bool {
     return cert_admit::self_test_cert_admit(err_st);
 }
 
-// ---- 5. Fast-Fail Pyramid + Axis Dispatcher ----
+// ---- 5. Fast-Fail Pyramid + Axis Dispatcher + Tier-0 Secret Diff + Reverse-Import Diff-Tests + Parallel Mutate ----
+pure fn is_safe_git_ref(r: const u8[:]) -> bool {
+    if r.len == 0 || r.len > 128 || r[0] == '-' { return false; }
+    for i in 0..r.len {
+        let c = r[i];
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                 c == '.' || c == '_' || c == '/' || c == '-' || c == '^' || c == '~' ||
+                 c == ':' || c == '@' || c == '{' || c == '}';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+// Normalizes `\` -> `/`, strips leading `./`, and rejects NUL bytes or `..` path traversal segments.
+fn normalize_rel_path(p: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    if p.len == 0 { return false; }
+    var start: i64 = 0;
+    while start + 1 < p.len && p[start] == '.' && (p[start + 1] == '/' || p[start + 1] == '\\') {
+        start += 2;
+    }
+    for i in start..p.len {
+        let b = p[i];
+        if b == 0 { out.clear(); return false; }
+        out.push(if b == '\\' { '/' } else { b });
+    }
+    if out.len == 0 { return false; }
+    // Reject any `..` path segment!
+    var seg_start: i64 = 0;
+    for i in 0..out.len + 1 {
+        if i == out.len || out[i] == '/' {
+            if i - seg_start == 2 && out[seg_start] == '.' && out[seg_start + 1] == '.' {
+                out.clear();
+                return false;
+            }
+            seg_start = i + 1;
+        }
+    }
+    return true;
+}
+
+fn scan_diff_secrets(diff_text: const u8[:], notes_buf: u8[>..]&) -> i64 {
+    var hits: i64 = 0;
+    var cur_file: u8[>..] = [];
+    var line_no: i64 = 0;
+    each_split(diff_text, '\n') { ln_raw =>
+        let ln = if ln_raw.len > 0 && ln_raw[ln_raw.len - 1] == '\r' { ln_raw[..ln_raw.len - 1] } else { ln_raw };
+        line_no += 1;
+        if starts_with(ln, "+++ b/") {
+            cur_file.clear(); cur_file.append(ln[6..]);
+            if secret::is_forbidden_secret_filename(cur_file[..]) {
+                hits += 1;
+                format(notes_buf, "SECRET_FILE ", cur_file[..], "\n");
+            }
+        } else if starts_with(ln, "+") && !starts_with(ln, "+++") {
+            let added = ln[1..];
+            let lm = secret::scan_leak(added, 0);
+            if lm.found {
+                hits += 1;
+                format(notes_buf, "SECRET_LEAK ", lm.rule_tag, " file=",
+                       if cur_file.len > 0 { cur_file[..] } else { "<diff>" }, " diff_line=", line_no, "\n");
+            }
+        }
+    };
+    return hits;
+}
+
+pure fn file_has_upgrade_contract(src: const u8[:], path: const u8[:]) -> bool {
+    return find_bytes(path, "gfork_wire.goose") >= 0 ||
+           find_bytes(src, "#record") >= 0 ||
+           find_bytes(src, "#migrate") >= 0 ||
+           find_bytes(src, "#sm::machine") >= 0;
+}
+
+fn mod_name_from_path(p: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    var np: u8[>..] = [];
+    if !normalize_rel_path(p, np) || !ends_with(np[..], ".goose") { return false; }
+    let body = np[..np.len - 6];
+    let p_std = find_bytes(body, "stdlib/");
+    if p_std >= 0 {
+        let base = body[p_std + 7..];
+        for i in 0..base.len { out.push(if base[i] == '/' { '.' } else { base[i] }); }
+        return out.len > 0;
+    }
+    let p_pkg = find_bytes(body, "packages/");
+    if p_pkg >= 0 {
+        let base = body[p_pkg + 9..];
+        for i in 0..base.len { out.push(if base[i] == '/' { '.' } else { base[i] }); }
+        return out.len > 0;
+    }
+    return false;
+}
+
+fn extract_import_targets(src: const u8[:], out_mods: csr::CsrBytes&) {
+    each_split(src, '\n') { ln_raw =>
+        let ln = trim(ln_raw);
+        let imp_off: i64 = if starts_with(ln, "import ") { 7 }
+                           else if starts_with(ln, "#import ") { 8 }
+                           else { -1 };
+        if imp_off > 0 {
+            let semi = find_byte(ln, ';');
+            let body = if semi > imp_off { ln[imp_off..semi] } else { ln[imp_off..] };
+            each_split(body, ',') { tok_r =>
+                let tok = trim(tok_r);
+                if tok.len > 0 {
+                    let sp = find_byte(tok, ' ');
+                    let nm = if sp > 0 { tok[..sp] } else { tok };
+                    if nm.len > 0 { let _ = csr::csr_push(out_mods, nm); }
+                }
+            };
+        }
+    };
+}
+
+fn csr_contains_str(c: const csr::CsrBytes&, s: const u8[:]) -> bool {
+    for i in 0..csr::csr_len(c) {
+        if csr::csr_get(c, i) == s { return true; }
+    }
+    return false;
+}
+
+fn add_dirty_mod(dirty_mods: csr::CsrBytes&, m: const u8[:]) -> bool {
+    var added = false;
+    if !csr_contains_str(dirty_mods, m) {
+        let _ = csr::csr_push(dirty_mods, m);
+        added = true;
+    }
+    let dot = find_byte(m, '.');
+    if dot > 0 && !csr_contains_str(dirty_mods, m[..dot]) {
+        let _ = csr::csr_push(dirty_mods, m[..dot]);
+        added = true;
+    }
+    return added;
+}
+
+// Reverse-import fixed-point BFS test selector (`53C-VERIF-CI-DOGFOOD` `--diff-tests`):
+// single disk pass over `stdlib/`/`packages/` -> exact transitive closure -> impacted normalized `test/*.goose`.
+fn select_diff_tests(root: const u8[:], changed_files: const (const u8[:])[:], out_tests: csr::CsrBytes&) {
+    var dirty_mods = csr::CsrBytes {};
+    var mod_tmp: u8[>..] = [];
+    var norm_f: u8[>..] = [];
+    for cf in changed_files {
+        if !normalize_rel_path(cf, norm_f) { continue; }
+        let nf = norm_f[..];
+        if ends_with(nf, ".goose") && (starts_with(nf, "test/") || find_bytes(nf, "/test/") >= 0) {
+            if !csr_contains_str(out_tests, nf) { let _ = csr::csr_push(out_tests, nf); }
+        }
+        if mod_name_from_path(nf, mod_tmp) {
+            let _ = add_dirty_mod(dirty_mods, mod_tmp[..]);
+        }
+    }
+    if csr::csr_len(dirty_mods) == 0 { return; }
+
+    // Single pass: load each `stdlib/` + `packages/` module's name and imports once into flat CSR tables!
+    var m_names = csr::CsrBytes {};
+    var m_imp_start: i64[>..] = [];
+    var m_imp_end: i64[>..] = [];
+    var all_imps = csr::CsrBytes {};
+    let mod_dirs: (const u8[:])[2] = ["stdlib", "packages"];
+    for md in mod_dirs {
+        var dp: u8[>..] = []; fs::join(dp, root, md);
+        var fl: u8[>..] = [];
+        if !fs::walk_dir(dp[..], fl) { continue; }
+        each_split(fl[..], '\n') { p_raw =>
+            let p = trim(p_raw);
+            if ends_with(p, ".goose") && find_bytes(p, "comptime-generated") < 0 && mod_name_from_path(p, mod_tmp) {
+                var src: u8[>..] = [];
+                if read_file(p, src) {
+                    let s0 = csr::csr_len(all_imps);
+                    extract_import_targets(src[..], all_imps);
+                    let _ = csr::csr_push(m_names, mod_tmp[..]);
+                    m_imp_start.push(s0);
+                    m_imp_end.push(csr::csr_len(all_imps));
+                }
+            }
+        };
+    }
+
+    // Iterate to exact fixed point (handles arbitrary hop depth, 0 extra disk I/O)!
+    let nm = csr::csr_len(m_names);
+    var dirty_flag: bool[>..] = [];
+    dirty_flag.resize(nm, false);
+    for mi in 0..nm {
+        if csr_contains_str(dirty_mods, csr::csr_get(m_names, mi)) { dirty_flag[mi] = true; }
+    }
+    var changed_pass = true;
+    while changed_pass {
+        changed_pass = false;
+        for mi in 0..nm {
+            if dirty_flag[mi] { continue; }
+            for ii in m_imp_start[mi]..m_imp_end[mi] {
+                if csr_contains_str(dirty_mods, csr::csr_get(all_imps, ii)) {
+                    dirty_flag[mi] = true;
+                    let _ = add_dirty_mod(dirty_mods, csr::csr_get(m_names, mi));
+                    changed_pass = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Select all `test/*.goose` importing any dirty module (deduped via normalized relative paths!)
+    var tdir: u8[>..] = []; fs::join(tdir, root, "test");
+    var tfl: u8[>..] = [];
+    if fs::walk_dir(tdir[..], tfl) {
+        each_split(tfl[..], '\n') { p_raw =>
+            let p = trim(p_raw);
+            if ends_with(p, ".goose") && find_bytes(p, "comptime-generated") < 0 && normalize_rel_path(p, norm_f) {
+                let nf = norm_f[..];
+                if !csr_contains_str(out_tests, nf) {
+                    var src: u8[>..] = [];
+                    if read_file(p, src) {
+                        var imps = csr::CsrBytes {};
+                        extract_import_targets(src[..], imps);
+                        for ii in 0..csr::csr_len(imps) {
+                            if csr_contains_str(dirty_mods, csr::csr_get(imps, ii)) {
+                                let _ = csr::csr_push(out_tests, nf);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+    }
+}
+
+struct MutJob {
+    idx:      i64  = 0,
+    use_z3:   bool = false,
+    id:       u8[] = [],
+    file:     u8[] = [],
+    find_s:   u8[] = [],
+    repl_s:   u8[] = [],
+    target:   u8[] = [],
+    gbin:     u8[] = [],
+    repo:     u8[] = [],
+    work_dir: u8[] = [],
+}
+
+struct MutRes {
+    idx:      i64  = 0,
+    killed:   bool = false,
+    bad_spec: bool = false,
+    rc:       i64  = 0,
+    ms:       i64  = 0,
+}
+
+fn own_u8(s: const u8[:]) -> u8[] {
+    var b: u8[>..] = [];
+    b.append(s);
+    return b[..];
+}
+
+fn copy_dir_sources(src_dir_raw: const u8[:], dst_dir: const u8[:], include_pkg_meta: bool) -> bool {
+    var src_len = src_dir_raw.len;
+    while src_len > 0 && (src_dir_raw[src_len - 1] == '/' || src_dir_raw[src_len - 1] == '\\') { src_len -= 1; }
+    if src_len == 0 { return false; }
+    let src_dir = src_dir_raw[..src_len];
+    if !fs::make_dirs(dst_dir) { return false; }
+    var fl: u8[>..] = [];
+    if !fs::walk_dir(src_dir, fl) { return false; }
+    var ok = true;
+    each_split(fl[..], '\n') { p_raw =>
+        let p = trim(p_raw);
+        let keep = ends_with(p, ".goose") ||
+                   (include_pkg_meta && (ends_with(p, ".build") || ends_with(p, ".c") || ends_with(p, ".h")));
+        if keep && find_bytes(p, "comptime-generated") < 0 {
+            if p.len > src_dir.len + 1 {
+                let rel = p[src_dir.len + 1..];
+                var dst: u8[>..] = []; fs::join(dst, dst_dir, rel);
+                let par = fs::dir(dst[..]);
+                if par.len > 0 { let _ = fs::make_dirs(par); }
+                var data: u8[>..] = [];
+                if !read_file(p, data) || !write_file(dst[..], data[..]) { ok = false; }
+            }
+        }
+    };
+    return ok;
+}
+
+thread_fn mutate_worker(job: MutJob) {
+    let t0 = clock_ns();
+    var res = MutRes { idx: job.idx };
+    var norm_file: u8[>..] = [];
+    if !normalize_rel_path(job.file[..], norm_file) || !ends_with(norm_file[..], ".goose") ||
+       job.find_s.len == 0 || job.find_s[..] == job.repl_s[..] {
+        res.bad_spec = true;
+        res.ms = (clock_ns() - t0) / 1000000;
+        let _ = mput(-1, res);
+        return;
+    }
+    var orig: u8[>..] = [];
+    if !read_file(job.file[..], orig) {
+        res.bad_spec = true;
+        res.ms = (clock_ns() - t0) / 1000000;
+        let _ = mput(-1, res);
+        return;
+    }
+    let hit = find_bytes(orig[..], job.find_s[..]);
+    if hit < 0 {
+        res.bad_spec = true;
+        res.ms = (clock_ns() - t0) / 1000000;
+        let _ = mput(-1, res);
+        return;
+    }
+    var mutated: u8[>..] = [];
+    mutated.append(orig[..hit]);
+    mutated.append(job.repl_s[..]);
+    mutated.append(orig[hit + job.find_s.len..]);
+
+    let _ = fs::remove_tree(job.work_dir[..]);
+    var mut_home: u8[>..] = []; fs::join(mut_home, job.work_dir[..], "goose_home");
+    if !fs::make_dirs(mut_home[..]) {
+        res.bad_spec = true;
+        let _ = mput(-1, res);
+        return;
+    }
+    defer { let _ = fs::remove_tree(job.work_dir[..]); }
+
+    var env_nul: u8[>..] = [];
+    var repo_std: u8[>..] = []; fs::join(repo_std, job.repo[..], "stdlib");
+    var repo_pkg: u8[>..] = []; fs::join(repo_pkg, job.repo[..], "packages");
+    var run_target: u8[>..] = [];
+    run_target.append(job.target[..]);
+    let in_std = starts_with(norm_file[..], "stdlib/");
+    let in_pkg = starts_with(norm_file[..], "packages/");
+
+    if in_std || in_pkg {
+        if run_target.len == 0 {
+            res.bad_spec = true;
+            let _ = mput(-1, res);
+            return;
+        }
+        var mut_std: u8[>..] = []; fs::join(mut_std, job.work_dir[..], "stdlib");
+        var mut_pkg: u8[>..] = []; fs::join(mut_pkg, job.work_dir[..], "packages");
+        if !copy_dir_sources(repo_std[..], mut_std[..], false) ||
+           (is_dir(repo_pkg[..]) && !copy_dir_sources(repo_pkg[..], mut_pkg[..], true)) {
+            res.bad_spec = true;
+            let _ = mput(-1, res);
+            return;
+        }
+        var dst_f: u8[>..] = []; fs::join(dst_f, job.work_dir[..], norm_file[..]);
+        if !write_file(dst_f[..], mutated[..]) {
+            res.bad_spec = true;
+            let _ = mput(-1, res);
+            return;
+        }
+        format(env_nul, "GOOSE_STDLIB=", mut_std[..], "\0GOOSE_HOME=", mut_home[..], "\0GOOSE_NO_Z3_CACHE=1\0");
+    } else {
+        var norm_tgt: u8[>..] = [];
+        if run_target.len > 0 && (!normalize_rel_path(run_target[..], norm_tgt) || norm_tgt[..] != norm_file[..]) {
+            // Standalone non-stdlib/non-package file cannot override a different target's import cleanly -> fail closed!
+            res.bad_spec = true;
+            let _ = mput(-1, res);
+            return;
+        }
+        var mut_f: u8[>..] = []; fs::join(mut_f, job.work_dir[..], fs::base(norm_file[..]));
+        if !write_file(mut_f[..], mutated[..]) {
+            res.bad_spec = true;
+            let _ = mput(-1, res);
+            return;
+        }
+        run_target.clear(); run_target.append(mut_f[..]);
+        format(env_nul, "GOOSE_STDLIB=", repo_std[..], "\0GOOSE_HOME=", mut_home[..], "\0GOOSE_NO_Z3_CACHE=1\0");
+    }
+
+    var argv: (const u8[:])[>..] = [job.gbin[..], "run"];
+    if job.use_z3 { argv.push("--no-cache"); }
+    else { argv.push("--no-z3"); }
+    argv.push(run_target[..]);
+    let rr = proc::run(argv[..], "", env_nul[..], 60000);
+    res.rc = rr.code;
+    if rr.code == -1 {
+        res.bad_spec = true;
+    } else {
+        res.killed = rr.code != 0;
+    }
+    res.ms = (clock_ns() - t0) / 1000000;
+    let _ = mput(-1, res);
+}
+
+fn run_mutate_batch(gbin: const u8[:], spec_json: const u8[:], jobs: i64,
+                    killed_out: i64&, total_out: i64&, bad_out: i64&,
+                    summary_out: u8[>..]&) -> bool {
+    killed_out = 0; total_out = 0; bad_out = 0; summary_out.clear();
+    var m_id = csr::CsrBytes {};
+    var m_file = csr::CsrBytes {};
+    var m_find = csr::CsrBytes {};
+    var m_repl = csr::CsrBytes {};
+    var m_tgt = csr::CsrBytes {};
+    var m_z3: bool[>..] = [];
+
+    var jr = json::reader(spec_json);
+    var scratch: u8[>..] = [];
+    var id_b: u8[>..] = []; var f_b: u8[>..] = []; var fn_b: u8[>..] = [];
+    var rp_b: u8[>..] = []; var tg_b: u8[>..] = [];
+    fn read_mut_array(r: json::Reader&, scratch: u8[>..]&, id_b: u8[>..]&, f_b: u8[>..]&,
+                      fn_b: u8[>..]&, rp_b: u8[>..]&, tg_b: u8[>..]&,
+                      m_id: csr::CsrBytes&, m_file: csr::CsrBytes&, m_find: csr::CsrBytes&,
+                      m_repl: csr::CsrBytes&, m_tgt: csr::CsrBytes&, m_z3: bool[>..]&) {
+        json::each_element(r) {
+            id_b.clear(); f_b.clear(); fn_b.clear(); rp_b.clear(); tg_b.clear();
+            var want_z3 = false;
+            json::each_member_decoded(r) { mk =>
+                scratch.clear();
+                if mk == "id" { id_b.append(json::read_string(r, scratch)); }
+                else if mk == "file" { f_b.append(json::read_string(r, scratch)); }
+                else if mk == "find" { fn_b.append(json::read_string(r, scratch)); }
+                else if mk == "replace" { rp_b.append(json::read_string(r, scratch)); }
+                else if mk == "target" { tg_b.append(json::read_string(r, scratch)); }
+                else if mk == "use_z3" || mk == "is_cpp" { want_z3 = json::read_bool(r); }
+                else { json::skip(r); }
+            };
+            if id_b.len == 0 { format(id_b, "M", csr::csr_len(m_id) + 1); }
+            let _ = csr::csr_push(m_id, id_b[..]);
+            let _ = csr::csr_push(m_file, f_b[..]);
+            let _ = csr::csr_push(m_find, fn_b[..]);
+            let _ = csr::csr_push(m_repl, rp_b[..]);
+            let _ = csr::csr_push(m_tgt, tg_b[..]);
+            m_z3.push(want_z3);
+        };
+    }
+
+    let ts = trim(spec_json);
+    if ts.len > 0 && ts[0] == '[' {
+        read_mut_array(jr, scratch, id_b, f_b, fn_b, rp_b, tg_b, m_id, m_file, m_find, m_repl, m_tgt, m_z3);
+    } else {
+        json::each_member_decoded(jr) { k =>
+            if k == "mutants" {
+                read_mut_array(jr, scratch, id_b, f_b, fn_b, rp_b, tg_b, m_id, m_file, m_find, m_repl, m_tgt, m_z3);
+            } else {
+                json::skip(jr);
+            }
+        };
+    }
+    let n = csr::csr_len(m_id);
+    if !json::finish(jr) || n == 0 { return false; }
+    total_out = n;
+
+    let max_j = if jobs < 1 { 1 } else if jobs > 8 { 8 } else { jobs };
+    var repo: u8[>..] = [];
+    if !cwd(repo) { repo.append("."); }
+    let tdir = temp_dir();
+    let stamp = clock_ns();
+
+    var results: MutRes[>..] = [];
+    results.resize(n, MutRes {});
+    var launched: i64 = 0;
+    var done_cnt: i64 = 0;
+    var active_tids: i64[>..] = [];
+    while done_cnt < n {
+        while launched < n && (launched - done_cnt) < max_j {
+            var wd: u8[>..] = [];
+            format(wd, tdir, "/gfork_mut_", pid(), "_", stamp, "_", launched);
+            let tid = thread_spawn(mutate_worker, MutJob {
+                idx: launched,
+                use_z3: m_z3[launched],
+                id: own_u8(csr::csr_get(m_id, launched)),
+                file: own_u8(csr::csr_get(m_file, launched)),
+                find_s: own_u8(csr::csr_get(m_find, launched)),
+                repl_s: own_u8(csr::csr_get(m_repl, launched)),
+                target: own_u8(csr::csr_get(m_tgt, launched)),
+                gbin: own_u8(gbin),
+                repo: own_u8(repo[..]),
+                work_dir: own_u8(wd[..]),
+            });
+            active_tids.push(tid);
+            launched += 1;
+        }
+        let r = mget<MutRes>();
+        if r.idx >= 0 && r.idx < n { results[r.idx] = r; }
+        done_cnt += 1;
+    }
+    for tid in active_tids { thread_wait(tid); }
+
+    for k in 0..n {
+        let r = results[k];
+        if r.bad_spec {
+            bad_out += 1;
+            format(summary_out, "BAD_SPEC ", csr::csr_get(m_id, k), " ", csr::csr_get(m_file, k), "\n");
+        } else if r.killed {
+            killed_out += 1;
+            format(summary_out, "KILLED ", csr::csr_get(m_id, k), " rc=", r.rc, " (", r.ms, "ms)\n");
+        } else {
+            format(summary_out, "SURVIVOR ", csr::csr_get(m_id, k), " ", csr::csr_get(m_file, k), " (", r.ms, "ms)\n");
+        }
+    }
+    return bad_out == 0 && killed_out == total_out;
+}
+
 fn run_tool_selftests(gbin: const u8[:], fail_log: u8[>..]&) -> i64, i64 {
-    let tools: (const u8[:])[7] = [
+    let tools: (const u8[:])[11] = [
         "tools/verify_claims.goose",
         "tools/evidence_bundle.goose",
         "tools/verify_hw_leaves.goose",
@@ -419,14 +912,27 @@ fn run_tool_selftests(gbin: const u8[:], fail_log: u8[>..]&) -> i64, i64 {
         "tools/sympathy.goose",
         "tools/dr_gameday.goose",
         "tools/metal_probe.goose",
+        "tools/tune.goose",
+        "tools/replay.goose",
+        "tools/upgrade_check.goose",
+        "tools/regression_watchdog.goose",
     ];
     var passed: i64 = 0;
     var failed: i64 = 0;
     for tp in tools {
         if !file_exists(tp) { failed += 1; format(fail_log, "MISSING ", tp, "\n"); continue; }
-        let r = proc::run([gbin, "run", tp, "--", "--self-test"]);
+        let r = proc::run([gbin, "run", "--no-z3", tp, "--", "--self-test"]);
         if r.code == 0 { passed += 1; }
         else { failed += 1; format(fail_log, "FAIL ", tp, " (rc=", r.code, ")\n"); }
+    }
+    // 12th selftest: pure-Goose browser harness `--offline-check` (`53C-GOOSE-WRIGHT`)!
+    let gw = "examples/goose_wright/goose_wright.goose";
+    if !file_exists(gw) {
+        failed += 1; format(fail_log, "MISSING ", gw, "\n");
+    } else {
+        let rg = proc::run([gbin, "run", "--no-z3", gw, "--", "--offline-check"]);
+        if rg.code == 0 { passed += 1; }
+        else { failed += 1; format(fail_log, "FAIL ", gw, " (rc=", rg.code, ")\n"); }
     }
     return passed, failed;
 }
@@ -524,7 +1030,7 @@ fn run_self_test() -> bool {
         return false;
     }
     var ftmp: u8[>..] = [];
-    format(ftmp, ".work/sdlc_verif_st_f_", pid());
+    format(ftmp, temp_dir(), "/sdlc_verif_st_f_", pid());
     let _ = fs::remove_tree(ftmp[..]);
     let _ = fs::make_dirs(ftmp[..]);
     var fid_a: u8[>..] = [];
@@ -533,6 +1039,42 @@ fn run_self_test() -> bool {
     let ok_fb = gfork_mem::sdlc_emit_friction_dedup(ftmp[..], "static", "HOT_PATH_PROOF_BLINDSPOT", "hot_bad", "kept_checks=2", fid_b);
     let _ = fs::remove_tree(ftmp[..]);
     if !ok_fa || ok_fb || fid_a[..] != fid_b[..] || !starts_with(fid_a[..], "friction:verif:") {
+        return false;
+    }
+
+    // 5. Stage 53C (`53C-VERIF-CI-DOGFOOD`): Tier-0 `secret::scan_leak` + forbidden filenames + `--diff-tests` + `mutate`!
+    var s_notes: u8[>..] = [];
+    let tok_syn = str("ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+    let d_clean = str("+++ b/foo.goose\n-let old = \"", tok_syn, "\";\n+let ok = 42;\n");
+    if scan_diff_secrets(d_clean[..], s_notes) != 0 { return false; }
+    let d_leak = str("+++ b/foo.goose\n+let tok = \"", tok_syn, "\";\n");
+    if scan_diff_secrets(d_leak[..], s_notes) != 1 || find_bytes(s_notes[..], "SECRET_LEAK") < 0 ||
+       find_bytes(s_notes[..], tok_syn[..]) >= 0 {
+        return false;
+    }
+    s_notes.clear();
+    if scan_diff_secrets("+++ b/.env\n+FOO=bar\n", s_notes) != 1 || find_bytes(s_notes[..], "SECRET_FILE") < 0 {
+        return false;
+    }
+    var gbin_st: u8[>..] = [];
+    resolve_goose_bin(gbin_st);
+    var mtmp: u8[>..] = [];
+    format(mtmp, temp_dir(), "/sdlc_mut_st_", pid(), ".goose");
+    defer { let _ = delete_file(mtmp[..]); }
+    if !write_file(mtmp[..], "fn main() { let x = 2 + 2; assert(x == 4); }\n") { return false; }
+    var sp_kill: u8[>..] = [];
+    sp_kill.append("[{\"id\":\"M_KILL\",\"file\":");
+    json::format_string(sp_kill, mtmp[..]);
+    sp_kill.append(",\"find\":\"2 + 2\",\"replace\":\"2 + 3\"}]");
+    var mk: i64 = 0; var mt: i64 = 0; var mb: i64 = 0; var msum: u8[>..] = [];
+    if !run_mutate_batch(gbin_st[..], sp_kill[..], 2, mk, mt, mb, msum) || mk != 1 || mt != 1 || mb != 0 {
+        return false;
+    }
+    var sp_surv: u8[>..] = [];
+    sp_surv.append("[{\"id\":\"M_SURV\",\"file\":");
+    json::format_string(sp_surv, mtmp[..]);
+    sp_surv.append(",\"find\":\"2 + 2\",\"replace\":\"1 + 3\"}]");
+    if run_mutate_batch(gbin_st[..], sp_surv[..], 2, mk, mt, mb, msum) || mk != 0 || mt != 1 {
         return false;
     }
     return true;
@@ -789,6 +1331,55 @@ fn main() {
         sub = av[i];
         i += 1;
     }
+    // `53C-VERIF-CI-DOGFOOD`: Parallel mutant batch runner (`goose sdlc mutate --spec=<json> --jobs=4`).
+    if sub == "mutate" {
+        var spec_path: u8[>..] = [];
+        var jobs: i64 = 4;
+        var mfmt: u8[>..] = []; mfmt.append("text");
+        while i < av.len {
+            let a = av[i];
+            let cf = cli::parse_common_flag(a);
+            if cf == cli::CommonFlag.Help {
+                print("Usage: goose sdlc mutate --spec=<mutants.json> [--jobs=1..8] [--format=text|json|agent]\n");
+                return;
+            }
+            if cf == cli::CommonFlag.FormatJson { mfmt.clear(); mfmt.append("json"); i += 1; continue; }
+            if cf == cli::CommonFlag.FormatAgent { mfmt.clear(); mfmt.append("agent"); i += 1; continue; }
+            if cf == cli::CommonFlag.FormatText { mfmt.clear(); mfmt.append("text"); i += 1; continue; }
+            if starts_with(a, "--spec=") { spec_path.clear(); spec_path.append(a[7..]); i += 1; continue; }
+            if a == "--spec" && i + 1 < av.len { spec_path.clear(); spec_path.append(av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--jobs=") {
+                let v, ok = parse_int(a[7..]);
+                if !ok || v < 1 || v > 8 { eprint("sdlc mutate: --jobs must be 1..8"); exit(2); }
+                jobs = v; i += 1; continue;
+            }
+            if a == "--jobs" && i + 1 < av.len {
+                let v, ok = parse_int(av[i + 1]);
+                if !ok || v < 1 || v > 8 { eprint("sdlc mutate: --jobs must be 1..8"); exit(2); }
+                jobs = v; i += 2; continue;
+            }
+            eprint("sdlc mutate: unknown option: ", a);
+            exit(2);
+        }
+        if spec_path.len == 0 { eprint("sdlc mutate: --spec=<mutants.json> is required"); exit(2); }
+        var spec_raw: u8[>..] = [];
+        if !read_file(spec_path[..], spec_raw) { eprint("sdlc mutate: cannot read ", spec_path[..]); exit(2); }
+        var gbin_m: u8[>..] = [];
+        resolve_goose_bin(gbin_m);
+        var mk: i64 = 0; var mt: i64 = 0; var mb: i64 = 0; var msum: u8[>..] = [];
+        let ok_m = run_mutate_batch(gbin_m[..], spec_raw[..], jobs, mk, mt, mb, msum);
+        var mpay: u8[>..] = [];
+        format(mpay, "{\"schema\":\"gfork.mutate.v1\",\"ok\":", if ok_m { "true" } else { "false" },
+               ",\"killed\":", mk, ",\"total\":", mt, ",\"survivors\":", mt - mk - mb, ",\"bad_spec\":", mb, ",\"jobs\":", jobs, "}");
+        var mkey: u8[>..] = [];
+        cas::key_hex2("sdlc_mutate1", spec_raw[..], mpay[..], mkey);
+        let _ = cas::put_receipt(mkey[..], "sdlc_mutate", ok_m, mpay[..]);
+        if mfmt[..] == "json" || mfmt[..] == "agent" { print(mpay[..]); }
+        else { print("goose sdlc mutate: ", if ok_m { "PASS" } else { "FAIL" }, " (", mk, "/", mt, " killed, bad_spec=", mb, ")\n", msum[..]); }
+        if !ok_m { exit(1); }
+        return;
+    }
+
     // Forward non-verify subcommands (`status|claim|submit|merge|fold|charter|plan|leaderboard|ask`) to `gmem sdlc`
     // IMMEDIATELY BEFORE parsing `verify`-specific flags so `goose sdlc claim ID --actor=x` works cleanly!
     if sub != "verify" {
@@ -827,6 +1418,7 @@ fn main() {
     var audit_matrix = false;
     var admit_check = false;
     var anomaly_joins = false;
+    var diff_tests = false;
     var log_friction = false;
     var friction_root: u8[>..] = []; friction_root.append(".");
     var self_test = false;
@@ -836,10 +1428,11 @@ fn main() {
         let a = av[i];
         let cf = cli::parse_common_flag(a);
         if cf == cli::CommonFlag.Help {
-            print("Usage: goose sdlc verify [files...] [--diff-base=<ref>] [--req=<id>] [--tier=0|1|2]\n",
+            print("Usage: goose sdlc verify [files...] [--diff-base=<ref>] [--diff-tests] [--req=<id>] [--tier=0|1|2]\n",
                   "                         [--axis=static|selftest] [--audit-matrix] [--anomaly-joins]\n",
                   "                         [--log-friction] [--friction-root=<dir>]\n",
-                  "                         [--admit-check] [--format=text|json|agent] [--self-test]\n");
+                  "                         [--admit-check] [--format=text|json|agent] [--self-test]\n",
+                  "       goose sdlc mutate --spec=<mutants.json> [--jobs=1..8] [--format=text|json|agent]\n");
             return;
         }
         if cf == cli::CommonFlag.SelfTest { self_test = true; i += 1; continue; }
@@ -849,6 +1442,7 @@ fn main() {
         if a == "--audit-matrix" { audit_matrix = true; i += 1; continue; }
         if a == "--admit-check" { admit_check = true; i += 1; continue; }
         if a == "--anomaly-joins" { anomaly_joins = true; i += 1; continue; }
+        if a == "--diff-tests" { diff_tests = true; i += 1; continue; }
         if a == "--log-friction" { log_friction = true; i += 1; continue; }
         if starts_with(a, "--friction-root=") { friction_root.clear(); friction_root.append(a[16..]); i += 1; continue; }
         if a == "--friction-root" && i + 1 < av.len { friction_root.clear(); friction_root.append(av[i + 1]); i += 2; continue; }
@@ -899,12 +1493,15 @@ fn main() {
                      m.stdlib_specs_total >= 8 &&
                      m.shadow_kernels >= 11 &&
                      m.checks_prod_callers >= 3 &&
-                     m.examples_annotated >= 4;
+                     m.examples_annotated >= 15 &&
+                     m.examples_with_scenario >= 8;
         var mpay: u8[>..] = [];
         format(mpay, "{\"schema\":\"gfork.vgap_matrix.v1\",\"ok\":", if ok_mat { "true" } else { "false" },
                ",\"checks_prod_callers\":", m.checks_prod_callers,
                ",\"shadow_hot_kernels\":", m.shadow_kernels,
-               ",\"examples_annotated\":", m.examples_annotated, ",\"examples_total\":", m.examples_total,
+               ",\"examples_annotated\":", m.examples_annotated,
+               ",\"examples_with_scenario\":", m.examples_with_scenario,
+               ",\"examples_total\":", m.examples_total,
                ",\"receipt_v1_verifiers\":", m.receipt_verifiers, ",\"receipt_v1_total\":", m.receipt_total,
                ",\"stdlib_specs_in_ci\":", m.stdlib_specs_ci, ",\"stdlib_specs_total\":", m.stdlib_specs_total, "}");
         var mkey: u8[>..] = [];
@@ -918,7 +1515,8 @@ fn main() {
                   " | stdlib_specs=", m.stdlib_specs_ci, "/", m.stdlib_specs_total,
                   " | shadow=", m.shadow_kernels,
                   " | checks_prod=", m.checks_prod_callers,
-                  " | examples=", m.examples_annotated, "/", m.examples_total);
+                  " | examples=", m.examples_annotated, "/", m.examples_total,
+                  " | scenarios=", m.examples_with_scenario, "/", m.examples_total);
         }
         if !ok_mat { exit(1); }
         return;
@@ -1018,13 +1616,18 @@ fn main() {
     }
 
     // 30-Line Static Fast-Fail Pyramid (Tier 0 -> Tier 1 -> Tier 2) over target files (or git diff / workspace scan)!
+    if diff_base.len > 0 && !is_safe_git_ref(diff_base[..]) {
+        eprint("sdlc verify: unsafe --diff-base ref: ", diff_base[..]);
+        exit(2);
+    }
+    let head_ok = diff_base.len == 0 || diff_base[..] != "HEAD" ||
+                  proc::run(["git", "rev-parse", "--verify", "HEAD"]).code == 0;
     var diff_buf: u8[>..] = [];
     var ws_pool = csr::CsrBytes {};
     if target_files.len == 0 {
         if diff_base.len > 0 {
-            let head_ok = diff_base[..] != "HEAD" || proc::run(["git", "rev-parse", "--verify", "HEAD"]).code == 0;
             if head_ok {
-                let gr = proc::run(["git", "diff", "--name-only", diff_base[..]]);
+                let gr = proc::run(["git", "diff", "--name-only", diff_base[..], "--"]);
                 if gr.code != 0 {
                     eprint("sdlc verify: git diff --name-only ", diff_base[..], " failed (exit ", gr.code, "): ", gr.err[..]);
                     exit(1);
@@ -1049,12 +1652,72 @@ fn main() {
         files_scan.push(csr::csr_get(ws_pool, wi));
     }
 
+    if diff_tests {
+        var sel = csr::CsrBytes {};
+        select_diff_tests(".", files_scan[..], sel);
+        let nt = csr::csr_len(sel);
+        if fmt[..] == "json" || fmt[..] == "agent" {
+            var dj: u8[>..] = [];
+            dj.append("{\"schema\":\"gfork.diff_tests.v1\",\"count\":");
+            format(dj, nt, ",\"tests\":[");
+            for ti in 0..nt {
+                if ti > 0 { dj.push(','); }
+                json::format_string(dj, csr::csr_get(sel, ti));
+            }
+            dj.append("]}");
+            print(dj[..]);
+        } else {
+            print("sdlc verify --diff-tests: selected ", nt, " test(s)");
+            for ti in 0..nt { print("  ", csr::csr_get(sel, ti)); }
+        }
+        return;
+    }
+
     var bidi_hits: i64 = 0;
+    var secret_hits: i64 = 0;
+    var upgrade_fails: i64 = 0;
     var fmt_fails: i64 = 0;
     var check_fails: i64 = 0;
     var notes_buf: u8[>..] = [];
 
-    // Tier 0 (<250ms): Bidi Trojan-Source scan + `goose format --verify`!
+    // Tier 0 (<250ms): Secret diff scan (`git diff -U0`) + Bidi Trojan-Source + `upgrade_check --static-only` + `format --verify`!
+    if diff_base.len > 0 && head_ok {
+        let gd = proc::run(["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                            "--src-prefix=a/", "--dst-prefix=b/", "-U0", diff_base[..], "--"]);
+        if gd.code != 0 {
+            secret_hits += 1;
+            format(notes_buf, "GIT_DIFF_FAIL rc=", gd.code, "\n");
+        } else if gd.out.len > 0 {
+            secret_hits = scan_diff_secrets(gd.out[..], notes_buf);
+        }
+        // Auto-dispatch cached `<50ms` `upgrade_check --static-only` if EITHER cur or prev touches `#record`/`#migrate`/`#sm::machine`/`gfork_wire`!
+        if file_exists("tools/upgrade_check.goose") {
+            var norm_f: u8[>..] = [];
+            for f in files_scan {
+                if !normalize_rel_path(f, norm_f) { continue; }
+                var cur_src: u8[>..] = [];
+                if !read_file(f, cur_src) { continue; }
+                var rev_spec: u8[>..] = [];
+                format(rev_spec, diff_base[..], ":", norm_f[..]);
+                let cur_has = file_has_upgrade_contract(cur_src[..], norm_f[..]);
+                let gprev = proc::run(["git", "show", rev_spec[..]]);
+                if gprev.code == 0 && gprev.out.len > 0 &&
+                   (cur_has || file_has_upgrade_contract(gprev.out[..], norm_f[..])) {
+                    var prev_tmp: u8[>..] = [];
+                    format(prev_tmp, temp_dir(), "/gfork_upg_prev_", pid(), "_", clock_ns(), ".goose");
+                    if write_file(prev_tmp[..], gprev.out[..]) {
+                        let ru = proc::run([gbin_s, "run", "--cache", "--no-z3", "tools/upgrade_check.goose", "--",
+                                            "--from-file", prev_tmp[..], "--to-file", f, "--static-only"]);
+                        let _ = delete_file(prev_tmp[..]);
+                        if ru.code != 0 {
+                            upgrade_fails += 1;
+                            format(notes_buf, "UPGRADE_BREAK ", f, "\n");
+                        }
+                    }
+                }
+            }
+        }
+    }
     for f in files_scan {
         var fsrc: u8[>..] = [];
         if read_file(f, fsrc) {
@@ -1067,7 +1730,7 @@ fn main() {
             }
         }
     }
-    if files_scan.len > 0 && bidi_hits == 0 {
+    if files_scan.len > 0 && bidi_hits == 0 && secret_hits == 0 && upgrade_fails == 0 {
         var fav: (const u8[:])[>..] = [gbin_s, "format", "--verify"];
         for f in files_scan { fav.push(f); }
         let r_fmt = proc::run(fav[..]);
@@ -1075,7 +1738,7 @@ fn main() {
     }
     // Tier 1/2: Typecheck / `--verdict=full` on target `.goose` files when Tier 0 passed!
     var agent_diag: u8[>..] = [];
-    if tier >= 1 && bidi_hits == 0 && fmt_fails == 0 && files_scan.len > 0 {
+    if tier >= 1 && bidi_hits == 0 && secret_hits == 0 && upgrade_fails == 0 && fmt_fails == 0 && files_scan.len > 0 {
         for f in files_scan {
             let r_ck = if tier >= 2 {
                 proc::run([gbin_s, "check", "--verdict=full", f])
@@ -1124,10 +1787,11 @@ fn main() {
     let no_files_fail = target_files.len == 0 && diff_base.len == 0 && files_scan.len == 0;
     if no_files_fail { notes_buf.append("NO_GOOSE_FILES in workspace\n"); }
 
-    let ok_all = bidi_hits == 0 && fmt_fails == 0 && check_fails == 0 && req_fails == 0 && !no_files_fail;
+    let ok_all = bidi_hits == 0 && secret_hits == 0 && upgrade_fails == 0 && fmt_fails == 0 && check_fails == 0 && req_fails == 0 && !no_files_fail;
     if !ok_all && log_friction {
         var fid_s: u8[>..] = [];
-        let fk: const u8[:] = if bidi_hits > 0 { "BIDI_TROJAN" } else if fmt_fails > 0 { "FORMAT_FAIL" }
+        let fk: const u8[:] = if secret_hits > 0 { "SECRET_LEAK" } else if upgrade_fails > 0 { "UPGRADE_BREAK" }
+                              else if bidi_hits > 0 { "BIDI_TROJAN" } else if fmt_fails > 0 { "FORMAT_FAIL" }
                               else if no_files_fail { "NO_GOOSE_FILES" }
                               else if req_fails > 0 { "REQ_UNVERIFIED" } else { "CHECK_FAIL" };
         let ft: const u8[:] = if files_scan.len > 0 { files_scan[0] } else { "workspace" };
@@ -1138,7 +1802,8 @@ fn main() {
            ",\"req\":");
     json::format_string(pay, if req_id.len <= 128 { req_id[..] } else { req_id[..128] });
     format(pay, ",\"tier\":", tier, ",\"files\":", files_scan.len,
-           ",\"bidi_hits\":", bidi_hits, ",\"fmt_fails\":", fmt_fails, ",\"check_fails\":", check_fails,
+           ",\"bidi_hits\":", bidi_hits, ",\"secret_hits\":", secret_hits, ",\"upgrade_fails\":", upgrade_fails,
+           ",\"fmt_fails\":", fmt_fails, ",\"check_fails\":", check_fails,
            ",\"req_scenarios\":", req_matched, ",\"req_fails\":", req_fails, "}");
     var rkey: u8[>..] = [];
     cas::key_hex("sdlc_verify1", pay[..], rkey);
@@ -1150,7 +1815,7 @@ fn main() {
             print("PASS tier=", tier, " files=", files_scan.len);
             if agent_diag.len > 0 { write_stdout(agent_diag[..]); }
         } else {
-            if bidi_hits > 0 || fmt_fails > 0 || req_fails > 0 || no_files_fail {
+            if bidi_hits > 0 || secret_hits > 0 || upgrade_fails > 0 || fmt_fails > 0 || req_fails > 0 || no_files_fail {
                 each_split(notes_buf[..], '\n') { nln_raw =>
                     let nln = trim(nln_raw);
                     if nln.len > 0 { print("FAIL ", nln[..gfork_mem::utf8_floor_cut(nln, 120)]); }
@@ -1163,6 +1828,7 @@ fn main() {
     } else {
         print("goose sdlc verify: ", if ok_all { "PASS" } else { "FAIL" },
               " (tier=", tier, " files=", files_scan.len, " bidi=", bidi_hits,
+              " secrets=", secret_hits, " upgrade=", upgrade_fails,
               " fmt_fails=", fmt_fails, " check_fails=", check_fails, ")");
         if notes_buf.len > 0 { write_stderr(notes_buf[..]); }
     }

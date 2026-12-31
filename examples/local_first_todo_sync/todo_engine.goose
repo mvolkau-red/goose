@@ -10,8 +10,13 @@ var g_sim = sim::Sim {};
 var g_out_buf: u8[>..] = [];
 var g_delta_buf: u8[>..] = [];
 
+pure fn clamp_disk_kib(kib: i64) -> i64
+ensures result >= 1 && result <= 1048576 {
+    return if kib <= 0 { 4096 } else if kib > 1048576 { 1048576 } else { kib };
+}
+
 export fn db_open(replica_id: u32, create_fresh: bool, in_ram_fallback: bool, disk_cap_kib: i64) -> bool {
-    let clamped_kib: i64 = if disk_cap_kib <= 0 { 4096 } else if disk_cap_kib > 1048576 { 1048576 } else { disk_cap_kib };
+    let clamped_kib = clamp_disk_kib(disk_cap_kib);
     let cap = clamped_kib * 1024;
     let wal = if cap >= 4194304 { cap / 2 } else if cap >= 1048576 { 524288 } else { 131072 };
     return sync_wasm::open_opfs(g_state, g_core, g_dev, g_sim, replica_id as! u16, create_fresh, in_ram_fallback, cap, wal);

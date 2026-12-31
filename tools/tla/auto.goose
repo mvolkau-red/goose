@@ -373,6 +373,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     var tlc_arg: u8[>..] = [];
     var t2g_arg: u8[>..] = [];
     var goose_arg: u8[>..] = [];
+    var no_cache = false;
     var spec_path: u8[>..] = [];
     var cfg_path: u8[>..] = [];
 
@@ -397,6 +398,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         if a == "--coverage" { coverage_mode = true; i += 1; continue; }
         if a == "--check-coverage" { coverage_mode = true; check_coverage = true; i += 1; continue; }
         if a == "--unfair" { unfair_mode = true; i += 1; continue; }
+        if a == "--no-cache" { no_cache = true; i += 1; continue; }
         if a == "--spacer" { use_spacer = true; i += 1; continue; }
         if a == "--no-spacer" { use_spacer = false; i += 1; continue; }
         if a == "--format" && i + 1 < av.len { format_s.clear(); format_s.append(av[i + 1]); i += 2; continue; }
@@ -628,8 +630,9 @@ fn run_main(av: u8[:][:]) -> i64 {
     blake3::to_hex(env_dig, env_hex);
 
     // Stage 42A + 47B (`CP-165`/`CP-166`) Split `tla_graph2`/`tla_inv1` PASS CAS + `tla_verdict1` PASS/FAIL `gfork.receipt.v1`!
-    // Soundness: NEVER cache `--trace`, `--emit-test`, `--override`, `--unfair`, or `--max-states`.
-    let can_cache_pass = trace_path.len == 0 && emit_test_s.len == 0 && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0;
+    // Soundness: NEVER cache `--trace`, `--emit-test`, `--override`, `--unfair`, `--max-states`, `--no-cache`, or cold-judge env.
+    let use_cas = !no_cache && !cas::is_cold_judge();
+    let can_cache_pass = use_cas && trace_path.len == 0 && emit_test_s.len == 0 && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0;
     var flags_sig: u8[>..] = [];
     if no_deadlock { push_arg(flags_sig, "--no-deadlock"); }
     if int32_mode { push_arg(flags_sig, "--int32"); }
@@ -826,7 +829,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         var mask_v: i64 = 0; var okm = false;
         var safe_v: i64 = 0; var oks = false;
         var scode: i64 = -1;
-        if cas::get(prove_key[..], "prove", cached_p, cas_root[..]) {
+        if use_cas && cas::get(prove_key[..], "prove", cached_p, cas_root[..]) {
             nprops, okp = parse_u64_after(cached_p[..], "props=");
             dlock, okd  = parse_u64_after(cached_p[..], "deadlock=");
             mask_v, okm = parse_u64_after(cached_p[..], "mask=");
@@ -866,14 +869,14 @@ fn run_main(av: u8[:][:]) -> i64 {
                     mask_v, okm = parse_u64_after(sout, "mask=");
                     safe_v, oks = parse_u64_after(sout, "safe=");
                     have_p = true;
-                    if scode >= 0 && scode <= 125 && okp && okd && okm && oks {
+                    if use_cas && scode >= 0 && scode <= 125 && okp && okd && okm && oks {
                         var pval: u8[>..] = [];
                         format(pval, "props=", nprops, " deadlock=", dlock, " mask=", mask_v,
                                " safe=", safe_v, " rc=", scode, "\n");
                         let _ = cas::put(prove_key[..], "prove", pval[..], cas_root[..]);
                     }
                 }
-            } else if ccode > 0 && ccode <= 125 {
+            } else if use_cas && ccode > 0 && ccode <= 125 {
                 // Only cache clean unsupported exits (never crashes/signals/timeouts!).
                 let _ = cas::put(prove_key[..], "prove", "props=1 deadlock=1 mask=0 safe=0 rc=1\n", cas_root[..]);
             }
@@ -933,7 +936,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         fs::join(bin_path, shard_dir, str(hash_hex, ".tla"));
         fs::join(tmp_path, shard_dir, str(".", hash_hex, ".", pid_v, ".tmp"));
     }
-    let warm_bin_exists = path_exists(bin_path[..]);
+    let warm_bin_exists = use_cas && path_exists(bin_path[..]);
     plan.warm_bin = warm_bin_exists;
 
     // Phase 1: Try interpreted `tlc` within budget unless `--compile` is forced OR a warm Tier-2 binary already exists!
@@ -1010,7 +1013,7 @@ fn run_main(av: u8[:][:]) -> i64 {
             var gtmp: u8[>..] = [];
             fs::join(gsrc, gshard, str(ghex, ".tla_gpu.goose"));
             fs::join(gtmp, gshard, str(".", ghex, ".", gpid, ".gpu.tmp.goose"));
-            var gpu_ready = path_exists(gsrc);
+            var gpu_ready = use_cas && path_exists(gsrc);
             if !gpu_ready {
                 var lgcmd: u8[>..] = [];
                 push_arg(lgcmd, t2g_bin);
@@ -1134,7 +1137,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         return if frc == -1 { 2 } else { frc };
     }
 
-    if !path_exists(bin_path) {
+    if !use_cas || !path_exists(bin_path) {
         var work_dir: u8[>..] = [];
         fs::join(work_dir, cas_root, str("tmp/tla_", hash_hex[..12], "_", pid_v));
         if !fs::make_dirs(work_dir) {
