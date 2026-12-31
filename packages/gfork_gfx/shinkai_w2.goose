@@ -255,30 +255,66 @@ fn k_lut9_tetra_grade(in_rgb: const u32[:], in_aux: const u32[:],
     out_rgb[idx] = pack_bgra_f32(f_mix(r, lr, st), f_mix(g, lg, st), f_mix(b, lb, st));
 }
 
-// Shared host helper: blend 128 cloud puffs ONCE onto sky dome (`0.00 ms/frame` runtime!)
-fn dispatch_blend_cloud_puffs(ctx: const gpu::DeviceContext&, k_puffs: const gpu::Kernel&,
-                              d_sky: const gpu::GpuBuf<u32>&, d_puffs: const gpu::GpuBuf<f32>&,
-                              sky_w: i64, sky_h: i64, puff_gain: f32) -> f64 {
-    let args: u64[7] = [
+// Enqueue startup sky dome bake onto an open compute pass (`0.00 ms/frame` runtime!)
+fn enqueue_bake_sky(pass: gpu::ComputePass&, k_sky: const gpu::Kernel&,
+                    d_sky: const gpu::GpuBuf<u32>&, sky_w: i64, sky_h: i64) {
+    if sky_w <= 0 || sky_h <= 0 || sky_w > 4096 || sky_h > 4096 { return; }
+    let a_sky: u64[4] = [
+        gpu::buf_ptr<u32>(d_sky), gpu::arg_u32((sky_w * sky_h) as! u32),
+        gpu::arg_u32(sky_w as! u32), gpu::arg_u32(sky_h as! u32),
+    ];
+    gpu::dispatch(pass, k_sky, ((sky_w + 15) / 16) as! u32, ((sky_h + 15) / 16) as! u32, 1, 16, 16, 1, 0, a_sky[..]);
+}
+
+// Enqueue 128 cloud-puff composite onto an open compute pass (`puff_gain <= 0` is a no-op).
+fn enqueue_blend_cloud_puffs(pass: gpu::ComputePass&, k_puffs: const gpu::Kernel&,
+                             d_sky: const gpu::GpuBuf<u32>&, d_puffs: const gpu::GpuBuf<f32>&,
+                             sky_w: i64, sky_h: i64, puff_gain: f32) {
+    if sky_w <= 0 || sky_h <= 0 || sky_w > 4096 || sky_h > 4096 || puff_gain <= 0.0 { return; }
+    let a_pf: u64[7] = [
         gpu::buf_ptr<u32>(d_sky), gpu::arg_u32((sky_w * sky_h) as! u32),
         gpu::buf_ptr<f32>(d_puffs), gpu::arg_u32(896),
         gpu::arg_u32(sky_w as! u32), gpu::arg_u32(sky_h as! u32),
         gpu::arg_f32(puff_gain),
     ];
-    let gx: u32 = ((sky_w + 15) / 16) as! u32;
-    let gy: u32 = ((sky_h + 15) / 16) as! u32;
+    gpu::dispatch(pass, k_puffs, ((sky_w + 15) / 16) as! u32, ((sky_h + 15) / 16) as! u32, 1, 16, 16, 1, 0, a_pf[..]);
+}
+
+fn dispatch_bake_sky_only(ctx: const gpu::DeviceContext&, k_sky: const gpu::Kernel&,
+                          d_sky: const gpu::GpuBuf<u32>&, sky_w: i64, sky_h: i64) -> f64 {
     var pass = gpu::begin_compute(ctx);
-    gpu::dispatch(pass, k_puffs, gx, gy, 1, 16, 16, 1, 0, args[..]);
+    enqueue_bake_sky(pass, k_sky, d_sky, sky_w, sky_h);
     let _, ms = gpu::end_compute(pass);
     return ms;
 }
 
-// Shared host helper: Pass-2A `60x34` bilateral neck + Pass-2B `K=4` `9^3` tetrahedral LUT + `NTC-Lite`!
-fn dispatch_w2_shinkai_grade(ctx: const gpu::DeviceContext&, k_neck: const gpu::Kernel&, k_lut: const gpu::Kernel&,
-                             d_in_rgb: const gpu::GpuBuf<u32>&, d_in_aux: const gpu::GpuBuf<u32>&,
-                             d_neck: const gpu::GpuBuf<u32>&, d_lut9: const gpu::GpuBuf<u32>&, d_ntc64: const gpu::GpuBuf<u32>&,
-                             d_out_rgb: const gpu::GpuBuf<u32>&, w: i64, h: i64,
-                             strength: f32, ntc_gain: f32) -> f64 {
+fn dispatch_blend_cloud_puffs(ctx: const gpu::DeviceContext&, k_puffs: const gpu::Kernel&,
+                              d_sky: const gpu::GpuBuf<u32>&, d_puffs: const gpu::GpuBuf<f32>&,
+                              sky_w: i64, sky_h: i64, puff_gain: f32) -> f64 {
+    var pass = gpu::begin_compute(ctx);
+    enqueue_blend_cloud_puffs(pass, k_puffs, d_sky, d_puffs, sky_w, sky_h, puff_gain);
+    let _, ms = gpu::end_compute(pass);
+    return ms;
+}
+
+// Shared host helper: startup sky bake + 128 cloud-puff composite in 1 compute pass (`0.00 ms/frame` runtime!)
+fn dispatch_bake_sky(ctx: const gpu::DeviceContext&, k_sky: const gpu::Kernel&, k_puffs: const gpu::Kernel&,
+                     d_sky: const gpu::GpuBuf<u32>&, d_puffs: const gpu::GpuBuf<f32>&,
+                     sky_w: i64, sky_h: i64, puff_gain: f32) -> f64 {
+    var pass = gpu::begin_compute(ctx);
+    enqueue_bake_sky(pass, k_sky, d_sky, sky_w, sky_h);
+    enqueue_blend_cloud_puffs(pass, k_puffs, d_sky, d_puffs, sky_w, sky_h, puff_gain);
+    let _, ms = gpu::end_compute(pass);
+    return ms;
+}
+
+// Enqueue Pass-2A `60x34` bilateral neck + Pass-2B `K=4` `9^3` tetrahedral LUT + `NTC-Lite` onto an open compute pass!
+fn enqueue_w2_shinkai_grade(pass: gpu::ComputePass&, k_neck: const gpu::Kernel&, k_lut: const gpu::Kernel&,
+                            d_in_rgb: const gpu::GpuBuf<u32>&, d_in_aux: const gpu::GpuBuf<u32>&,
+                            d_neck: const gpu::GpuBuf<u32>&, d_lut9: const gpu::GpuBuf<u32>&, d_ntc64: const gpu::GpuBuf<u32>&,
+                            d_out_rgb: const gpu::GpuBuf<u32>&, w: i64, h: i64,
+                            strength: f32, ntc_gain: f32) {
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 { return; }
     let n_px: u32 = (w * h) as! u32;
     let a_neck: u64[8] = [
         gpu::buf_ptr<u32>(d_in_rgb), gpu::arg_u32(n_px),
@@ -298,9 +334,18 @@ fn dispatch_w2_shinkai_grade(ctx: const gpu::DeviceContext&, k_neck: const gpu::
     ];
     let gx: u32 = ((w + 15) / 16) as! u32;
     let gy: u32 = ((h + 15) / 16) as! u32;
-    var pass = gpu::begin_compute(ctx);
     gpu::dispatch(pass, k_neck, 8, 5, 1, 8, 8, 1, 0, a_neck[..]);
     gpu::dispatch(pass, k_lut, gx, gy, 1, 16, 16, 1, 0, a_lut[..]);
+}
+
+// Shared host helper: Pass-2A `60x34` bilateral neck + Pass-2B `K=4` `9^3` tetrahedral LUT + `NTC-Lite`!
+fn dispatch_w2_shinkai_grade(ctx: const gpu::DeviceContext&, k_neck: const gpu::Kernel&, k_lut: const gpu::Kernel&,
+                             d_in_rgb: const gpu::GpuBuf<u32>&, d_in_aux: const gpu::GpuBuf<u32>&,
+                             d_neck: const gpu::GpuBuf<u32>&, d_lut9: const gpu::GpuBuf<u32>&, d_ntc64: const gpu::GpuBuf<u32>&,
+                             d_out_rgb: const gpu::GpuBuf<u32>&, w: i64, h: i64,
+                             strength: f32, ntc_gain: f32) -> f64 {
+    var pass = gpu::begin_compute(ctx);
+    enqueue_w2_shinkai_grade(pass, k_neck, k_lut, d_in_rgb, d_in_aux, d_neck, d_lut9, d_ntc64, d_out_rgb, w, h, strength, ntc_gain);
     let _, ms = gpu::end_compute(pass);
     return ms;
 }

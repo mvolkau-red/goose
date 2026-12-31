@@ -31,30 +31,8 @@ const CCTV_H:      i64 = 135;
 @z3::opaque pure fn f_sin(x: f32) -> f32 = sin(x);
 @z3::opaque pure fn f_cos(x: f32) -> f32 = cos(x);
 
-// Polynomial smooth-minimum (IQ smin), smoothstep, and exact 2D SDF primitives for volumetric FX & crisp AA HUD/reticle.
-@z3::opaque
-pure fn f_smin(a: f32, b: f32, k: f32) -> f32 {
-    let kk = f_max(1.0e-5, k);
-    let h = f_clamp(0.5 + 0.5 * (b - a) / kk, 0.0, 1.0);
-    return b * (1.0 - h) + a * h - kk * h * (1.0 - h);
-}
-
-@z3::opaque
-pure fn f_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let d = e1 - e0;
-    let denom: f32 = if d >= 0.0 { f_max(1.0e-6, d) } else { f_min(-1.0e-6, d) };
-    let t = f_clamp((x - e0) / denom, 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-@z3::opaque
-pure fn sd_box2d(px: f32, py: f32, bx: f32, by: f32) -> f32 {
-    let dx = f_abs(px) - bx; let dy = f_abs(py) - by;
-    let ox = f_max(dx, 0.0); let oy = f_max(dy, 0.0);
-    return f_sqrt(ox * ox + oy * oy) + f_min(f_max(dx, dy), 0.0);
-}
-
-// Unified 2D SDF HUD pip evaluator: returns `+alpha` for filled pip, `-alpha` for empty pip, `0.0` outside.
+// Unified 2D SDF HUD pip evaluator (uses shared `gfork_gfx::sd_box2d` + `f_smoothstep`):
+// returns `+alpha` for filled pip, `-alpha` for empty pip, `0.0` outside.
 @z3::opaque
 pure fn hud_pip_signed_a(px_s: f32, py_s: f32, x0: f32, bw: f32, cy: f32, hh: f32,
                          n: f32, frac: f32, w_k: f32, v_pad: f32) -> f32 {
@@ -63,53 +41,14 @@ pure fn hud_pip_signed_a(px_s: f32, py_s: f32, x0: f32, bw: f32, cy: f32, hh: f3
     let slot_w = f_max(1.0e-3, bw / nn);
     let fi_f = f_clamp(f_floor((px_s - x0) / slot_w), 0.0, nn - 1.0);
     let sx = (px_s - x0) - (fi_f + 0.5) * slot_w;
-    let d_pip = sd_box2d(sx, py_s - cy, slot_w * w_k - 0.6, hh - v_pad) - 0.6;
-    let a = 1.0 - f_smoothstep(-0.6, 0.6, d_pip);
+    let d_pip = gfork_gfx::sd_box2d(sx, py_s - cy, slot_w * w_k - 0.6, hh - v_pad, 0.0) - 0.6;
+    let a = 1.0 - gfork_gfx::f_smoothstep(-0.6, 0.6, d_pip);
     if a <= 0.005 { return 0.0; }
     return if (fi_f + 0.5) / nn <= frac { a } else { -a };
 }
 
-@z3::opaque
-pure fn sd_seg2d(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let pax = px - ax; let pay = py - ay;
-    let bax = bx - ax; let bay = by - ay;
-    let h = f_clamp((pax * bax + pay * bay) / f_max(1.0e-5, bax * bax + bay * bay), 0.0, 1.0);
-    let dx = pax - bax * h; let dy = pay - bay * h;
-    return f_sqrt(dx * dx + dy * dy);
-}
-
-// Pure-ALU cross-GPU deterministic hash (eliminates 12-16 SFU sin.approx ops/px on GP107!)
-@z3::opaque
-pure fn f_hash2(px: f32, pz: f32) -> f32 {
-    var x = f_fract(px * 0.1031);
-    var y = f_fract(pz * 0.1030);
-    var z = f_fract((px + pz) * 0.0973);
-    let d = x * (y + 33.33) + y * (z + 33.33) + z * (x + 33.33);
-    x += d; y += d; z += d;
-    return f_fract((x + y) * z);
-}
-
-@z3::opaque
-pure fn f_noise2(px: f32, pz: f32) -> f32 {
-    let ix = f_floor(px); let iz = f_floor(pz);
-    let fx = px - ix;     let fz = pz - iz;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uz = fz * fz * (3.0 - 2.0 * fz);
-    let a = f_hash2(ix, iz);
-    let b = f_hash2(ix + 1.0, iz);
-    let c = f_hash2(ix, iz + 1.0);
-    let d = f_hash2(ix + 1.0, iz + 1.0);
-    return (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uz;
-}
-
-@z3::opaque
-pure fn f_fbm2(px: f32, pz: f32) -> f32 {
-    return f_noise2(px, pz) * 0.58
-         + f_noise2(px * 2.07 + 7.1, pz * 2.07 - 3.7) * 0.28
-         + f_noise2(px * 4.21 - 2.3, pz * 4.21 + 5.9) * 0.14;
-}
-
-// Scale-gated `fbm2_px` + LEADR/Toksvig roughness deduplicated to `gfork_gfx::math_sdf` (`PR2-GFX-MAPSYNTH-MAT`)!
+// `f_smin`, `f_smoothstep`, `sd_box2d`, `sd_seg2d`, `hash21`, `vnoise2`, `fbm2`, `fbm2_px` + LEADR/Toksvig
+// roughness all live in shared `gfork_gfx::math_sdf`!
 
 // ---- Exact Floating-Point Analytic Primitives (Zero Voxel Staircasing!) ----
 
@@ -1084,7 +1023,7 @@ fn k_render_arena(w: u32, h: u32,
                 let sun_disk: f32 = if sd > 0.996 { 1.0 } else { 0.0 };
                 let cu = rdx / (sh + 0.28) * 1.4 + time_s * 0.012;
                 let cv = rdz / (sh + 0.28) * 1.4 - time_s * 0.008;
-                let cl = f_clamp((f_fbm2(cu, cv) - 0.46) * 2.4, 0.0, 1.0) * f_clamp(sh * 3.5, 0.0, 1.0) * 0.65;
+                let cl = f_clamp((gfork_gfx::fbm2(cu, cv) - 0.46) * 2.4, 0.0, 1.0) * f_clamp(sh * 3.5, 0.0, 1.0) * 0.65;
                 let br = 0.30 * omh2 + 0.045 * sh + 0.055;
                 let bg = 0.22 * omh2 + 0.075 * sh + 0.068;
                 let bb = 0.17 * omh2 + 0.145 * sh + 0.105;
@@ -1130,14 +1069,14 @@ fn k_render_arena(w: u32, h: u32,
                     let tx = hx * 0.5; let tz = hz * 0.5;
                     let bx = f_floor(tx); let bz = f_floor(tz);
                     let fx = tx - bx; let fz = tz - bz;
-                    let bvar = (f_hash2(bx, bz) - 0.5) * 0.055;
+                    let bvar = (gfork_gfx::hash21(bx, bz) - 0.5) * 0.055;
                     let checker: f32 = if (((bx as! i32) ^ (bz as! i32)) & 1) == 0 { 0.020 } else { -0.016 };
                     let grain = (gfork_gfx::fbm2_px(hx * 0.95, hz * 0.95, px, 0.95) - 0.5) * 0.095;
                     let w_fine = f_clamp(1.0 - px * 7.6, 0.0, 1.0);
-                    let fine: f32 = if w_fine > 0.01 { (f_noise2(hx * 3.8, hz * 3.8) - 0.5) * 0.045 * w_fine } else { 0.0 };
+                    let fine: f32 = if w_fine > 0.01 { (gfork_gfx::vnoise2(hx * 3.8, hz * 3.8) - 0.5) * 0.045 * w_fine } else { 0.0 };
                     let gw = f_max(0.012, px * 0.50);
-                    let gx_m = 1.0 - f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fx, 1.0 - fx));
-                    let gz_m = 1.0 - f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fz, 1.0 - fz));
+                    let gx_m = 1.0 - gfork_gfx::f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fx, 1.0 - fx));
+                    let gz_m = 1.0 - gfork_gfx::f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fz, 1.0 - fz));
                     let grout = f_max(gx_m, gz_m) * f_clamp(1.0 - px * 1.4, 0.0, 1.0);
                     // Analytical slab bevel + micro-relief bump normals with Toksvig variance folding into GGX roughness
                     let gx: f32 = ((if fx < 0.055 { -0.26 } else if fx > 0.945 { 0.26 } else { 0.0 }) * lod2 + fine * 2.2);
@@ -1205,11 +1144,11 @@ fn k_render_arena(w: u32, h: u32,
                         let tx = hx * 0.5; let tz = hz * 0.5;
                         let bx = f_floor(tx); let bz = f_floor(tz);
                         let fx = tx - bx; let fz = tz - bz;
-                        let bvar = (f_hash2(bx, bz) - 0.5) * 0.05;
+                        let bvar = (gfork_gfx::hash21(bx, bz) - 0.5) * 0.05;
                         let gr = (gfork_gfx::fbm2_px(hx * 0.90, hz * 0.90, px, 0.90) - 0.5) * 0.08;
                         let gw = f_max(0.012, px * 0.50);
-                        let grout = f_max(1.0 - f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fx, 1.0 - fx)),
-                                          1.0 - f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fz, 1.0 - fz))) * f_clamp(1.0 - px * 1.4, 0.0, 1.0);
+                        let grout = f_max(1.0 - gfork_gfx::f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fx, 1.0 - fx)),
+                                          1.0 - gfork_gfx::f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fz, 1.0 - fz))) * f_clamp(1.0 - px * 1.4, 0.0, 1.0);
                         al_r = 0.21 + bvar + gr - grout * 0.10;
                         al_g = 0.20 + bvar + gr - grout * 0.095;
                         al_b = 0.185 + bvar + gr - grout * 0.09;
@@ -1221,11 +1160,11 @@ fn k_render_arena(w: u32, h: u32,
                         let col = f_floor(u_m * 0.42 + stg);
                         let fu = f_fract(u_m * 0.42 + stg);
                         let fv = f_fract(v_m * 0.75);
-                        let bvar = (f_hash2(col, row) - 0.5) * 0.075;
+                        let bvar = (gfork_gfx::hash21(col, row) - 0.5) * 0.075;
                         let gwu = f_max(0.012, px * 0.42);
                         let gwv = f_max(0.015, px * 0.75);
-                        let mu = 1.0 - f_smoothstep(0.038 - gwu, 0.038 + gwu, f_min(fu, 1.0 - fu));
-                        let mv = 1.0 - f_smoothstep(0.052 - gwv, 0.052 + gwv, f_min(fv, 1.0 - fv));
+                        let mu = 1.0 - gfork_gfx::f_smoothstep(0.038 - gwu, 0.038 + gwu, f_min(fu, 1.0 - fu));
+                        let mv = 1.0 - gfork_gfx::f_smoothstep(0.052 - gwv, 0.052 + gwv, f_min(fv, 1.0 - fv));
                         let mortar = f_max(mu, mv) * f_clamp(1.0 - px * 1.3, 0.0, 1.0);
                         let stn = (gfork_gfx::fbm2_px(u_m * 0.95, v_m * 0.95, px, 0.95) - 0.5) * 0.095;
                         let streak = (gfork_gfx::fbm2_px(u_m * 1.6, v_m * 0.22, px, 1.6) - 0.5) * 0.05;
@@ -1261,8 +1200,8 @@ fn k_render_arena(w: u32, h: u32,
                 } else if hit_mat == 4 || hit_mat == 8 {
                     // Riveted Brushed Steel Catwalks & Non-Slip Ribbed Ramps (`px`-filtered!)
                     let gw = f_max(0.012, px * 0.50);
-                    let seam = f_max(1.0 - f_smoothstep(0.045 - gw, 0.045 + gw, f_min(f_fract(hx * 0.5), 1.0 - f_fract(hx * 0.5))),
-                                     1.0 - f_smoothstep(0.045 - gw, 0.045 + gw, f_min(f_fract(hz * 0.5), 1.0 - f_fract(hz * 0.5)))) * f_clamp(1.0 - px * 1.4, 0.0, 1.0);
+                    let seam = f_max(1.0 - gfork_gfx::f_smoothstep(0.045 - gw, 0.045 + gw, f_min(f_fract(hx * 0.5), 1.0 - f_fract(hx * 0.5))),
+                                     1.0 - gfork_gfx::f_smoothstep(0.045 - gw, 0.045 + gw, f_min(f_fract(hz * 0.5), 1.0 - f_fract(hz * 0.5)))) * f_clamp(1.0 - px * 1.4, 0.0, 1.0);
                     let gr = (gfork_gfx::fbm2_px(hx * 1.5, hz * 1.5, px, 1.5) - 0.5) * 0.05;
                     let w_rib = f_clamp(1.0 - px * 6.0, 0.0, 1.0);
                     let rib: f32 = if hit_mat == 8 && w_rib > 0.01 { (if f_fract((hx + hz) * 3.0) < 0.30 { 0.035 } else { -0.025 }) * w_rib } else { 0.0 };
@@ -1305,7 +1244,7 @@ fn k_render_arena(w: u32, h: u32,
                     let in_n = f_rsqrt(nx * nx + ny * ny + nz * nz);
                     nx *= in_n; ny *= in_n; nz *= in_n;
                     if frac_n > 0.61 {
-                        let glow = f_smoothstep(0.61, 0.78, frac_n);
+                        let glow = gfork_gfx::f_smoothstep(0.61, 0.78, frac_n);
                         em_r = glow * 1.15; em_g = glow * 0.38; em_b = glow * 0.05;
                     }
                 }
@@ -1322,7 +1261,7 @@ fn k_render_arena(w: u32, h: u32,
                         let d2 = dx * dx + dy * dy + dz * dz;
                         let r_out = wr * 1.80;
                         if d2 < r_out * r_out {
-                            let b_w = f_smoothstep(r_out, wr * 0.90, f_sqrt(d2));
+                            let b_w = gfork_gfx::f_smoothstep(r_out, wr * 0.90, f_sqrt(d2));
                             if b_w > burn { burn = b_w; }
                         }
                     }
@@ -1355,7 +1294,7 @@ fn k_render_arena(w: u32, h: u32,
                     al_r = 0.02; al_g = 0.02; al_b = 0.02;
                 } else {
                     let sid = if hit_kind == 5 { hit_id } else { hit_id - 1 };
-                    let gn = f_noise2(hit_u * 8.0 + sid, hit_v * 5.0);
+                    let gn = gfork_gfx::vnoise2(hit_u * 8.0 + sid, hit_v * 5.0);
                     let t_off: f32 = if sid == 3 { time_s * 0.35 } else { 0.0 };
                     let is_lv = f_fract(hit_v * 18.0 + t_off) < 0.12;
                     let is_sm = f_fract(hit_u * 10.0) < 0.03;
@@ -1555,14 +1494,14 @@ fn k_render_arena(w: u32, h: u32,
                             let proj = ox * rdx + oy * rdy + oz * rdz;
                             if proj > 0.15 && proj < best_t {
                                 let px = ox - rdx * proj; let py = oy - rdy * proj; let pz = oz - rdz * proj;
-                                let turb = f_fbm2(px * 4.5 + time_s * 9.0 + pf * 2.1, py * 4.5 - pz * 4.5) * 0.34;
+                                let turb = gfork_gfx::fbm2(px * 4.5 + time_s * 9.0 + pf * 2.1, py * 4.5 - pz * 4.5) * 0.34;
                                 let rad: f32 = (if pf == 0 { f_min(0.20, 0.055 + proj * 0.028) } else { f_min(0.34 + pf * 0.14, 0.09 + proj * 0.05) }) * (0.82 + turb);
                                 let dp = f_sqrt(px * px + py * py + pz * pz) - rad;
                                 if pf == 0 {
                                     if dp < 0.0 { hot_f = -dp / f_max(0.02, rad); }
                                     d_smk = dp + 0.04;
                                 } else {
-                                    d_smk = f_smin(d_smk, dp, 0.20);
+                                    d_smk = gfork_gfx::f_smin(d_smk, dp, 0.20);
                                     if dp < 0.20 { smk_t = f_max(smk_t, (0.58 - pf * 0.12)); }
                                 }
                             }
@@ -1572,7 +1511,7 @@ fn k_render_arena(w: u32, h: u32,
                             sr += hot * 2.6; sg += hot * hot_f * 1.25; sb += hot * hot * 0.32;
                         }
                         if d_smk < 0.0 && smk_t > 0.01 {
-                            let dens = f_smoothstep(0.0, -0.38, d_smk);
+                            let dens = gfork_gfx::f_smoothstep(0.0, -0.38, d_smk);
                             let a = f_clamp(dens * dens * smk_t * 1.32, 0.0, 0.72);
                             sr = sr * (1.0 - a) + (0.07 + dens * 0.09 + hot_f * 0.45) * a;
                             sg = sg * (1.0 - a) + (0.06 + dens * 0.05 + hot_f * 0.18) * a;
@@ -1596,7 +1535,7 @@ fn k_render_arena(w: u32, h: u32,
                     let bound_r = erad * 1.48;
                     if d_raw2 < bound_r * bound_r {
                         // Organic 3-lobe `f_smin` billowing fireball + rising smoke plume!
-                        let turb = f_fbm2(px * 2.2 + time_s * 5.0 + ei * 1.7, py * 2.2 + pz * 2.2);
+                        let turb = gfork_gfx::fbm2(px * 2.2 + time_s * 5.0 + ei * 1.7, py * 2.2 + pz * 2.2);
                         let er_eff = erad * (0.74 + turb * 0.42);
                         let d0 = f_sqrt(d_raw2) - er_eff;
                         let sw = (1.0 - ein) * erad * 0.48;
@@ -1608,11 +1547,11 @@ fn k_render_arena(w: u32, h: u32,
                         let s2y = py + sw * 0.35;
                         let s2z = pz + f_sin(ei * 1.9 - time_s * 2.5) * sw;
                         let d2 = f_sqrt(s2x * s2x + s2y * s2y + s2z * s2z) - er_eff * 0.66;
-                        let d_exp = f_smin(d0, f_smin(d1, d2, er_eff * 0.40), er_eff * 0.42);
+                        let d_exp = gfork_gfx::f_smin(d0, gfork_gfx::f_smin(d1, d2, er_eff * 0.40), er_eff * 0.42);
                         if d_exp < 0.0 {
                             let f = f_clamp(-d_exp / f_max(0.10, er_eff), 0.0, 1.0);
                             let core = f * f * ein * (0.72 + turb * 0.58);
-                            let smk = f_clamp((1.0 - ein * 0.78) * f_smoothstep(0.0, 0.75, f) * 0.90, 0.0, 0.80);
+                            let smk = f_clamp((1.0 - ein * 0.78) * gfork_gfx::f_smoothstep(0.0, 0.75, f) * 0.90, 0.0, 0.80);
                             sr = sr * (1.0 - smk) + 0.05 * smk + core * 4.8;
                             sg = sg * (1.0 - smk) + 0.05 * smk + core * 1.75;
                             sb = sb * (1.0 - smk) + 0.06 * smk + core * 0.32;
@@ -1855,17 +1794,17 @@ fn k_render_arena(w: u32, h: u32,
         if px_s >= hx0 - 2.0 && px_s <= hx1 + 2.0 && py_s >= hy0 - 2.0 && py_s <= hy1 + 2.0 {
             let hcx = 0.5 * (hx0 + hx1); let hcy = 0.5 * (hy0 + hy1);
             let hbx = 0.5 * (hx1 - hx0); let hby = 0.5 * (hy1 - hy0);
-            let d_rect = sd_box2d(px_s - hcx, py_s - hcy, hbx - 2.0, hby - 2.0) - 2.0;
+            let d_rect = gfork_gfx::sd_box2d(px_s - hcx, py_s - hcy, hbx, hby, 2.0);
             // Exact 45-deg pixel chamfer cut passing through `(0.215*wf, 0.830*hf)`
             let d_ch = ((px_s - 0.215 * wf) + (0.830 * hf - py_s)) * 0.707107;
             let d_hud = f_max(d_rect, d_ch);
-            let hud_a = 1.0 - f_smoothstep(-0.65, 0.65, d_hud);
+            let hud_a = 1.0 - gfork_gfx::f_smoothstep(-0.65, 0.65, d_hud);
             if hud_a > 0.005 {
                 var hr = acc_r * 0.18 + 0.012;
                 var hg = acc_g * 0.18 + 0.016;
                 var hb = acc_b * 0.18 + 0.020;
                 // Smooth 1.5-px AA brushed-brass outer frame stroke
-                let bdr_a = (1.0 - f_smoothstep(0.0, 1.15, f_abs(d_hud + 1.1) - 0.65)) * hud_a;
+                let bdr_a = (1.0 - gfork_gfx::f_smoothstep(0.0, 1.15, f_abs(d_hud + 1.1) - 0.65)) * hud_a;
                 hr = hr * (1.0 - bdr_a) + 0.28 * bdr_a;
                 hg = hg * (1.0 - bdr_a) + 0.21 * bdr_a;
                 hb = hb * (1.0 - bdr_a) + 0.12 * bdr_a;
@@ -1875,9 +1814,9 @@ fn k_render_arena(w: u32, h: u32,
                 let hp_cy = 0.838 * hf; let hp_hh = 0.014 * hf;
                 if f_abs(py_s - hp_cy) <= hp_hh + 1.5 {
                     let ic_x = 0.037 * wf;
-                    let d_plus = f_min(sd_box2d(px_s - ic_x, py_s - hp_cy, 0.0070 * wf, 0.0034 * hf),
-                                       sd_box2d(px_s - ic_x, py_s - hp_cy, 0.0024 * wf, 0.0115 * hf)) - 0.5;
-                    let pa = 1.0 - f_smoothstep(-0.6, 0.6, d_plus);
+                    let d_plus = f_min(gfork_gfx::sd_box2d(px_s - ic_x, py_s - hp_cy, 0.0070 * wf, 0.0034 * hf, 0.0),
+                                       gfork_gfx::sd_box2d(px_s - ic_x, py_s - hp_cy, 0.0024 * wf, 0.0115 * hf, 0.0)) - 0.5;
+                    let pa = 1.0 - gfork_gfx::f_smoothstep(-0.6, 0.6, d_plus);
                     if pa > 0.005 {
                         hr = hr * (1.0 - pa) + 0.62 * pa;
                         hg = hg * (1.0 - pa) + 0.68 * pa;
@@ -1899,8 +1838,8 @@ fn k_render_arena(w: u32, h: u32,
                 // Smooth SDF Armor Shield Icon & 10 Rounded Armor Pips
                 let ar_cy = 0.883 * hf; let ar_hh = 0.013 * hf;
                 if f_abs(py_s - ar_cy) <= ar_hh + 1.5 {
-                    let d_sh = sd_box2d(px_s - 0.037 * wf, py_s - ar_cy, 0.0055 * wf, 0.0090 * hf) - 1.0;
-                    let sa = 1.0 - f_smoothstep(-0.6, 0.6, d_sh);
+                    let d_sh = gfork_gfx::sd_box2d(px_s - 0.037 * wf, py_s - ar_cy, 0.0055 * wf, 0.0090 * hf, 0.0) - 1.0;
+                    let sa = 1.0 - gfork_gfx::f_smoothstep(-0.6, 0.6, d_sh);
                     if sa > 0.005 {
                         hr = hr * (1.0 - sa) + 0.68 * sa;
                         hg = hg * (1.0 - sa) + 0.40 * sa;
@@ -1937,8 +1876,8 @@ fn k_render_arena(w: u32, h: u32,
                 let rl_cy = 0.9395 * hf; let rl_hh = 0.0025 * hf;
                 if p_reload > 0.01 && f_abs(py_s - rl_cy) <= rl_hh + 1.5 && px_s >= bar_x0 - 1.5 && px_s <= bar_x0 + bar_w + 1.5 {
                     let rl_w = f_max(0.5, bar_w * p_reload);
-                    let d_rl = sd_box2d(px_s - (bar_x0 + 0.5 * rl_w), py_s - rl_cy, 0.5 * rl_w, rl_hh);
-                    let ra = 1.0 - f_smoothstep(-0.5, 0.5, d_rl);
+                    let d_rl = gfork_gfx::sd_box2d(px_s - (bar_x0 + 0.5 * rl_w), py_s - rl_cy, 0.5 * rl_w, rl_hh, 0.0);
+                    let ra = 1.0 - gfork_gfx::f_smoothstep(-0.5, 0.5, d_rl);
                     if ra > 0.005 {
                         hr = hr * (1.0 - ra) + 0.46 * ra;
                         hg = hg * (1.0 - ra) + 0.34 * ra;
@@ -1956,13 +1895,13 @@ fn k_render_arena(w: u32, h: u32,
         let cdx = f_abs(px_s - 0.5 * wf);
         let cdy = f_abs(py_s - 0.5 * hf);
         if cdx < 14.0 && cdy < 14.0 {
-            let d_xh = f_min(sd_seg2d(cdx, cdy, 4.0, 0.0, 10.0, 0.0), sd_seg2d(cdx, cdy, 0.0, 4.0, 0.0, 10.0));
-            let xh_out = 1.0 - f_smoothstep(0.70, 1.05, d_xh);
-            let xh_core = 1.0 - f_smoothstep(0.32, 0.68, d_xh);
+            let d_xh = f_min(gfork_gfx::sd_seg2d(cdx, cdy, 4.0, 0.0, 10.0, 0.0), gfork_gfx::sd_seg2d(cdx, cdy, 0.0, 4.0, 0.0, 10.0));
+            let xh_out = 1.0 - gfork_gfx::f_smoothstep(0.70, 1.05, d_xh);
+            let xh_core = 1.0 - gfork_gfx::f_smoothstep(0.32, 0.68, d_xh);
             var hit_a: f32 = 0.0;
             if p_hitc > 0.02 {
-                let d_hit = sd_seg2d(cdx, cdy, 4.5, 4.5, 11.5, 11.5);
-                hit_a = (1.0 - f_smoothstep(0.50, 0.95, d_hit)) * f_clamp(p_hitc * 3.0, 0.0, 1.0);
+                let d_hit = gfork_gfx::sd_seg2d(cdx, cdy, 4.5, 4.5, 11.5, 11.5);
+                hit_a = (1.0 - gfork_gfx::f_smoothstep(0.50, 0.95, d_hit)) * f_clamp(p_hitc * 3.0, 0.0, 1.0);
             }
             let ret_a = f_max(xh_out, hit_a);
             if ret_a > 0.005 {
@@ -2126,10 +2065,6 @@ fn pack_scene_uniforms(st: const gsim::ArenaSim&, w: const world::ArenaWorld&,
     scene_f[319] = nwc;
 }
 
-// Probes available heterogeneous GPUs (`GTX 1050 Ti` CUDA/Vulkan + `Intel UHD 630` Vulkan UMA)!
-fn probe_gpus(has_cuda_out: bool&, has_vk_igpu_out: bool&, igpu_idx_out: i64&) =
-    gfork_gfx::probe_gpus(has_cuda_out, has_vk_igpu_out, igpu_idx_out);
-
 // Unpacks GPU G-buffer into per-instance GT labels, quantized surface UVs, and FG occluder mask.
 fn unpack_gbuf(gbuf: const u32[:], w: i64, gt_inst: u16[:], gt_u8: u8[:], gt_v8: u8[:], fg_mask: u8[:]) {
     if w <= 0 || w > 2048 || gt_inst.len < gbuf.len || gt_u8.len < gbuf.len || gt_v8.len < gbuf.len || fg_mask.len < gbuf.len { return; }
@@ -2214,15 +2149,8 @@ fn unpack_gbuf(gbuf: const u32[:], w: i64, gt_inst: u16[:], gt_u8: u8[:], gt_v8:
 }
 
 // ============================================================================
-// Canonical Multi-GPU Open, World Upload & 2-Pass CCTV+Main Dispatch Helpers
+// Canonical World Upload & 2-Pass CCTV+Main Dispatch Helpers
 // ============================================================================
-fn open_arena_gpu(use_igpu: bool, has_igpu: bool, igpu_idx: i64, use_cuda: bool) -> linear gpu::DeviceContext, bool {
-    return gfork_gfx::open_best_gpu(use_igpu, has_igpu, igpu_idx, use_cuda);
-}
-
-fn open_vulkan_or_best() -> linear gpu::DeviceContext, bool {
-    return gfork_gfx::open_vulkan_or_best();
-}
 
 fn upload_world_if_dirty(ctx: const gpu::DeviceContext&, d_macro: const gpu::GpuBuf<u32>&,
                          d_bricks: const gpu::GpuBuf<u32>&, aw: world::ArenaWorld&) {

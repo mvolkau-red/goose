@@ -844,3 +844,42 @@ fn slug_bin_tiles(glyph_inst: const u32[:], n_inst: i64, w: i64, h: i64,
         }
     }
 }
+
+// Shared host helper: upload `SlugFont` curves/bands + 3D sign text & homography `hinv[9]` to GPU buffers!
+fn slug_upload_sign(ctx: const gpu::DeviceContext&, sfont: const SlugFont&,
+                    txt: const u8[:], hinv: const f32[:],
+                    d_sc: const gpu::GpuBuf<u32>&, d_sb: const gpu::GpuBuf<u32>&,
+                    d_sh: const gpu::GpuBuf<u32>&, d_hp: const gpu::GpuBuf<f32>&,
+                    d_ch: const gpu::GpuBuf<u32>&) -> u32 {
+    if hinv.len < 9 { return 0; }
+    gpu::upload_slice<u32>(ctx, d_sc, sfont.curves[..]);
+    gpu::upload_slice<u32>(ctx, d_sb, sfont.bands[..]);
+    gpu::upload_slice<u32>(ctx, d_sh, sfont.band_hdr[..]);
+    var ch: u32[24] = [0; 24];
+    let n = min(txt.len, 24);
+    for i in 0..n { ch[i] = slug_char_id(txt[i]); }
+    gpu::upload_slice<u32>(ctx, d_ch, ch[..]);
+    gpu::upload_slice<f32>(ctx, d_hp, hinv[0..9]);
+    return n as! u32;
+}
+
+// Shared host helper: enqueue `k_slug_draw_quad_3d` onto an open compute pass (eliminates 20-arg copy-paste!)
+fn enqueue_slug_quad_3d(pass: gpu::ComputePass&, k_slug: const gpu::Kernel&,
+                        d_sc: const gpu::GpuBuf<u32>&, sc_len: u32,
+                        d_sb: const gpu::GpuBuf<u32>&, sb_len: u32,
+                        d_sh: const gpu::GpuBuf<u32>&, sh_len: u32,
+                        d_hp: const gpu::GpuBuf<f32>&, d_ch: const gpu::GpuBuf<u32>&,
+                        d_fb: const gpu::GpuBuf<u32>&, w: i64, h: i64,
+                        bx0: u32, by0: u32, bw: u32, bh: u32, n_chars: u32, col: u32) {
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 || bw == 0 || bh == 0 || n_chars == 0 || n_chars > 24 { return; }
+    let n_px: u32 = (w * h) as! u32;
+    let a_sl: u64[20] = [
+        gpu::buf_ptr<u32>(d_sc), gpu::arg_u32(sc_len), gpu::buf_ptr<u32>(d_sb), gpu::arg_u32(sb_len),
+        gpu::buf_ptr<u32>(d_sh), gpu::arg_u32(sh_len), gpu::buf_ptr<f32>(d_hp), gpu::arg_u32(9),
+        gpu::buf_ptr<u32>(d_ch), gpu::arg_u32(24), gpu::buf_ptr<u32>(d_fb), gpu::arg_u32(n_px),
+        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
+        gpu::arg_u32(bx0), gpu::arg_u32(by0), gpu::arg_u32(bw), gpu::arg_u32(bh),
+        gpu::arg_u32(n_chars), gpu::arg_u32(col),
+    ];
+    gpu::dispatch(pass, k_slug, ((w + 15) / 16) as! u32, ((h + 15) / 16) as! u32, 1, 16, 16, 1, 0, a_sl[..]);
+}

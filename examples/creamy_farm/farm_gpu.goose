@@ -272,9 +272,7 @@ fn k_farm_gbuf(vol: const u32[:], sky_tex: const u32[:],
     let emask: u32 = tp & 0xFFFF;
     var t: f32 = ((tp >> 16) & 0xFFFF) * (1.0 / 512.0);
     if t > 85.0 {
-        let su: u32 = (gfork_gfx::f_clamp(gfork_gfx::f_fract(gfork_gfx::f_atan2(rdx, -rdz) * (0.5 / 3.14159265) + 0.5) * 1023.0, 0.0, 1023.0) as! u32) & 1023;
-        let sv: u32 = gfork_gfx::f_clamp(gfork_gfx::f_clamp01((gfork_gfx::f_asin(gfork_gfx::f_clamp(rdy, -0.999, 0.999)) + 0.10) / 1.6707963) * 383.0, 0.0, 383.0) as! u32;
-        out_alb[idx] = sky_tex[(if sv < 384 { sv } else { 383 }) * 1024 + su];
+        out_alb[idx] = sky_tex[gfork_gfx::sky_eq_idx(rdx, rdy, rdz, SKY_W, SKY_H)];
         out_aux[idx] = 65535;
         return;
     }
@@ -383,9 +381,7 @@ fn k_farm_gbuf(vol: const u32[:], sky_tex: const u32[:],
     }
 
     if hit_kind == 0 {
-        let su: u32 = (gfork_gfx::f_clamp(gfork_gfx::f_fract(gfork_gfx::f_atan2(rdx, -rdz) * (0.5 / 3.14159265) + 0.5) * 1023.0, 0.0, 1023.0) as! u32) & 1023;
-        let sv: u32 = gfork_gfx::f_clamp(gfork_gfx::f_clamp01((gfork_gfx::f_asin(gfork_gfx::f_clamp(rdy, -0.999, 0.999)) + 0.10) / 1.6707963) * 383.0, 0.0, 383.0) as! u32;
-        out_alb[idx] = sky_tex[(if sv < 384 { sv } else { 383 }) * 1024 + su];
+        out_alb[idx] = sky_tex[gfork_gfx::sky_eq_idx(rdx, rdy, rdz, SKY_W, SKY_H)];
         out_aux[idx] = 65535;
         return;
     }
@@ -749,12 +745,7 @@ fn k_farm_upsample_shade(in_alb: const u32[:], in_aux: const u32[:], shgi_half: 
 fn pack_farm_scene(st: const farm_sim::FarmSim&, cam_x: f32, cam_y: f32, cam_z: f32,
                    yaw: f32, pitch: f32, hide_player: bool, scene_f: f32[:]) -> u32 {
     for i in 0..144 { scene_f[i] = 0.0; }
-    let cp = cos(pitch); let sp = sin(pitch);
-    let sy = sin(yaw);   let cy = cos(yaw);
-    scene_f[0] = cam_x;      scene_f[1] = cam_y; scene_f[2] = cam_z;
-    scene_f[3] = sy * cp;    scene_f[4] = sp;    scene_f[5] = -cy * cp;
-    scene_f[6] = cy;         scene_f[7] = 0.0;   scene_f[8] = sy;
-    scene_f[9] = -sy * sp;   scene_f[10] = cp;   scene_f[11] = cy * sp;
+    gfork_gfx::pack_cam_basis(scene_f, cam_x, cam_y, cam_z, yaw, pitch);
     scene_f[12] = 0.68;      scene_f[13] = st.sim_time;
     scene_f[14] = farm_world::POND_Y; scene_f[15] = farm_world::OUTER_HILL_MAX_Y;
 
@@ -792,29 +783,16 @@ fn pack_farm_scene(st: const farm_sim::FarmSim&, cam_x: f32, cam_y: f32, cam_z: 
 fn bake_farm_sky(ctx: const gpu::DeviceContext&, k_sky: const gpu::Kernel&, k_puff: const gpu::Kernel&,
                  d_sky: const gpu::GpuBuf<u32>&, d_puff: const gpu::GpuBuf<f32>&) -> f64 {
     gpu::upload_slice<f32>(ctx, d_puff, gfork_gfx::SHINKAI_CLOUD_PUFFS[..]);
-    let a_sky: u64[4] = [gpu::buf_ptr<u32>(d_sky), gpu::arg_u32(SKY_N),
-                         gpu::arg_u32(SKY_W as! u32), gpu::arg_u32(SKY_H as! u32)];
-    var psky = gpu::begin_compute(ctx);
-    gpu::dispatch(psky, k_sky, 64, 24, 1, 16, 16, 1, 0, a_sky[..]);
-    let _, sky_ms = gpu::end_compute(psky);
-    return sky_ms + gfork_gfx::dispatch_blend_cloud_puffs(ctx, k_puff, d_sky, d_puff, SKY_W, SKY_H, 0.78);
+    return gfork_gfx::dispatch_bake_sky(ctx, k_sky, k_puff, d_sky, d_puff, SKY_W, SKY_H, 0.78);
 }
 
 fn upload_farm_sign(ctx: const gpu::DeviceContext&, sfont: const gfork_ui::SlugFont&,
                     d_sc: const gpu::GpuBuf<u32>&, d_sb: const gpu::GpuBuf<u32>&,
                     d_sh: const gpu::GpuBuf<u32>&, d_hp: const gpu::GpuBuf<f32>&,
                     d_ch: const gpu::GpuBuf<u32>&) -> u32 {
-    gpu::upload_slice<u32>(ctx, d_sc, sfont.curves[..]);
-    gpu::upload_slice<u32>(ctx, d_sb, sfont.bands[..]);
-    gpu::upload_slice<u32>(ctx, d_sh, sfont.band_hdr[..]);
-    let sign_txt = "CREAMY FARM";
-    var sign_ch: u32[24] = [0; 24];
-    for i in 0..sign_txt.len { sign_ch[i] = gfork_ui::slug_char_id(sign_txt[i]); }
-    gpu::upload_slice<u32>(ctx, d_ch, sign_ch[..]);
     let sign_hinv: f32[9] = [1.0 / 260.0, 0.00014, -(28.0 / 260.0 + 0.00014 * 452.0),
                              0.00006, 1.0 / 34.0, -(452.0 / 34.0 + 0.00006 * 28.0), 0.00012, 0.0, 0.96];
-    gpu::upload_slice<f32>(ctx, d_hp, sign_hinv[..]);
-    return sign_txt.len as! u32;
+    return gfork_ui::slug_upload_sign(ctx, sfont, "CREAMY FARM", sign_hinv[..], d_sc, d_sb, d_sh, d_hp, d_ch);
 }
 
 // Single shared fused frame pass (Dirty-Only Stamps & mip12 + Cone + G-Buf + Half-Res Shadow/GI + 2p A-Trous + Upsample + Muon LUT9 + Slug!)
@@ -909,36 +887,14 @@ fn dispatch_farm_frame(
         gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(144), gpu::buf_ptr<u32>(d_rgb), gpu::arg_u32(n_px),
         gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32), gpu::arg_u32(hw), gpu::arg_u32(hh),
     ];
-    let a_nk: u64[8] = [
-        gpu::buf_ptr<u32>(d_rgb), gpu::arg_u32(n_px), gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px),
-        gpu::buf_ptr<u32>(d_neck), gpu::arg_u32(gfork_gfx::W2_NECK_LEN), gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
-    ];
-    let a_lt: u64[16] = [
-        gpu::buf_ptr<u32>(d_rgb), gpu::arg_u32(n_px), gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px),
-        gpu::buf_ptr<u32>(d_neck), gpu::arg_u32(gfork_gfx::W2_NECK_LEN),
-        gpu::buf_ptr<u32>(d_lut9), gpu::arg_u32(gfork_gfx::W2_LUT_TOTAL),
-        gpu::buf_ptr<u32>(d_ntc), gpu::arg_u32(gfork_gfx::W2_NTC_TOTAL),
-        gpu::buf_ptr<u32>(d_fb), gpu::arg_u32(n_px), gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
-        gpu::arg_f32(lut_strength), gpu::arg_f32(0.022),
-    ];
-    let a_sl: u64[20] = [
-        gpu::buf_ptr<u32>(d_sc), gpu::arg_u32(sc_len), gpu::buf_ptr<u32>(d_sb), gpu::arg_u32(sb_len),
-        gpu::buf_ptr<u32>(d_sh), gpu::arg_u32(sh_len), gpu::buf_ptr<f32>(d_hp), gpu::arg_u32(9),
-        gpu::buf_ptr<u32>(d_ch), gpu::arg_u32(24), gpu::buf_ptr<u32>(d_fb), gpu::arg_u32(n_px),
-        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
-        gpu::arg_u32(20), gpu::arg_u32(442), gpu::arg_u32(340), gpu::arg_u32(56),
-        gpu::arg_u32(n_chars), gpu::arg_u32(0xFF5A2E44),
-    ];
-
     gpu::dispatch(pass, k_cone, (tx_n + 7) / 8, (ty_n + 7) / 8, 1, 8, 8, 1, 0, a_cn[..]);
     gpu::dispatch(pass, k_gbuf, gx,  gy,  1, 16, 16, 1, 0, a_gb[..]);
     gpu::dispatch(pass, k_hsh,  hgx, hgy, 1, 16, 16, 1, 0, a_hs[..]);
     gpu::dispatch(pass, k_atr,  hgx, hgy, 1, 16, 16, 1, 0, a_at1[..]);
     gpu::dispatch(pass, k_atr,  hgx, hgy, 1, 16, 16, 1, 0, a_at2[..]);
     gpu::dispatch(pass, k_ups,  gx,  gy,  1, 16, 16, 1, 0, a_up[..]);
-    gpu::dispatch(pass, k_neck, 8,   5,   1,  8,  8, 1, 0, a_nk[..]);
-    gpu::dispatch(pass, k_lut,  gx,  gy,  1, 16, 16, 1, 0, a_lt[..]);
-    gpu::dispatch(pass, k_slug, gx,  gy,  1, 16, 16, 1, 0, a_sl[..]);
+    gfork_gfx::enqueue_w2_shinkai_grade(pass, k_neck, k_lut, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb, w, h, lut_strength, 0.022);
+    gfork_ui::enqueue_slug_quad_3d(pass, k_slug, d_sc, sc_len, d_sb, sb_len, d_sh, sh_len, d_hp, d_ch, d_fb, w, h, 20, 442, 340, 56, n_chars, 0xFF5A2E44);
     let _, kms = gpu::end_compute(pass);
     return kms;
 }

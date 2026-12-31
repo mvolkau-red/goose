@@ -111,16 +111,8 @@ fn verify_ravine_on_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu
     let d_hp, s3 = gpu::alloc<f32>(ctx, 9);                  defer gpu::free<f32>(d_hp);
     let d_ch, s4 = gpu::alloc<u32>(ctx, 24);                 defer gpu::free<u32>(d_ch);
     assert(s0 && s1 && s2 && s3 && s4);
-    gpu::upload_slice<u32>(ctx, d_sc, sfont.curves[..]);
-    gpu::upload_slice<u32>(ctx, d_sb, sfont.bands[..]);
-    gpu::upload_slice<u32>(ctx, d_sh, sfont.band_hdr[..]);
     let sign_txt = "GFORK RAVINE 97/3";
-    var sign_ch: u32[24] = [0; 24];
-    for i in 0..sign_txt.len { sign_ch[i] = gfork_ui::slug_char_id(sign_txt[i]); }
-    gpu::upload_slice<u32>(ctx, d_ch, sign_ch[..]);
-    let sign_hinv: f32[9] = [1.0 / 340.0, 0.00018, -(28.0 / 340.0 + 0.00018 * 486.0),
-                             0.00008, 1.0 / 38.0, -(486.0 / 38.0 + 0.00008 * 28.0), 0.00014, 0.0, 0.96];
-    gpu::upload_slice<f32>(ctx, d_hp, sign_hinv[..]);
+    let sign_n = ravine_gpu::upload_ravine_sign(ctx, sfont, d_sc, d_sb, d_sh, d_hp, d_ch);
 
     // Verify `slug_bin_tiles` bounds + off-screen skip + `k_slug_render_tiles` GPU tile-LUT pass!
     var t_inst: u32[>..] = [];
@@ -159,27 +151,13 @@ fn verify_ravine_on_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu
     gpu::upload_slice<f32>(ctx, d_puff, gfork_gfx::SHINKAI_CLOUD_PUFFS[..]);
     gpu::upload_slice<u32>(ctx, d_lut9, gfork_gfx::SHINKAI_LUT9_U32[..]);
     gpu::upload_slice<u32>(ctx, d_ntc,  gfork_gfx::SHINKAI_NTC64_U32[..]);
-    let a_sky: u64[4] = [gpu::buf_ptr<u32>(d_sky), gpu::arg_u32(393216), gpu::arg_u32(1024), gpu::arg_u32(384)];
-    var psky = gpu::begin_compute(ctx);
-    gpu::dispatch(psky, k_sky, 64, 24, 1, 16, 16, 1, 0, a_sky[..]);
-    let _, _ = gpu::end_compute(psky);
-    let _ = gfork_gfx::dispatch_blend_cloud_puffs(ctx, k_puff, d_sky, d_puff, 1024, 384, 0.72);
+    let _ = gfork_gfx::dispatch_bake_sky(ctx, k_sky, k_puff, d_sky, d_puff, ravine_gpu::SKY_W, ravine_gpu::SKY_H, 0.72);
 
     var h_ter: f32[>..] = []; h_ter.resize(n_ter, 0.0);
     var h_wat: f32[>..] = []; h_wat.resize(n_ter, 0.0);
-    var zeros: f32[>..] = []; zeros.resize(n_ter, 0.0);
-    ravine_gpu::build_initial_ravine(h_ter[..], h_wat[..]);
-    gpu::upload_slice<f32>(ctx, d_ta, h_ter[..]); gpu::upload_slice<f32>(ctx, d_wa, h_wat[..]);
-    gpu::upload_slice<f32>(ctx, d_fL, zeros[..]); gpu::upload_slice<f32>(ctx, d_fR, zeros[..]);
-    gpu::upload_slice<f32>(ctx, d_fT, zeros[..]); gpu::upload_slice<f32>(ctx, d_fB, zeros[..]);
-    gpu::upload_slice<f32>(ctx, d_px, zeros[0..4096]); gpu::upload_slice<f32>(ctx, d_py, zeros[0..4096]);
-    gpu::upload_slice<f32>(ctx, d_pz, zeros[0..4096]); gpu::upload_slice<f32>(ctx, d_pa, zeros[0..4096]);
-    let ero_ms = gfork_gfx::run_erosion_chunked(ctx, k_flux, k_erode, d_ta, d_tb, d_wa, d_wb, d_fL, d_fR, d_fT, d_fB, 256, 256, 200, 0.08, 0.35, 0.012);
+    let ero_ms = ravine_gpu::init_ravine_gpu_state(ctx, k_flux, k_erode, d_ta, d_tb, d_wa, d_wb, d_fL, d_fR, d_fT, d_fB, d_px, d_py, d_pz, d_pa, h_ter[..], h_wat[..]);
 
     // Closed-system SWE mass conservation gate (`src_rate = 0.0` -> `mass_drift < 1e-4%`, `neg = 0`)
-    gpu::upload_slice<f32>(ctx, d_wa, h_wat[..]);
-    gpu::upload_slice<f32>(ctx, d_fL, zeros[..]); gpu::upload_slice<f32>(ctx, d_fR, zeros[..]);
-    gpu::upload_slice<f32>(ctx, d_fT, zeros[..]); gpu::upload_slice<f32>(ctx, d_fB, zeros[..]);
     var mass0: f64 = 0.0;
     for i in 0..n_ter { mass0 += h_wat[i]; }
     var pswe = gpu::begin_compute(ctx);
@@ -217,7 +195,7 @@ fn verify_ravine_on_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu
             d_px, d_py, d_pz, d_pa, d_c0, d_c1, d_c2, d_c3, d_gi, d_cam, d_rgb, d_aux,
             d_neck, d_lut9, d_ntc, d_fb, d_sc, sfont.curves.len as! u32,
             d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
-            d_hp, d_ch, sign_txt.len as! u32, w, h, f, 1.0 + f * 0.016, 1, 0.82);
+            d_hp, d_ch, sign_n, w, h, f, 1.0 + f * 0.016, 1, 0.82);
         if f >= 2 { ms_sum += kms; }
     }
     let avg_ms = ms_sum / 10.0;
@@ -247,20 +225,12 @@ fn verify_ravine_on_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu
         gpu::buf_ptr<u32>(d_gi), gpu::arg_u32(16384), gpu::buf_ptr<f32>(d_cam), gpu::arg_u32(16),
         gpu::buf_ptr<u32>(d_rgb), gpu::arg_u32(n_px), gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px),
         gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32), gpu::arg_u32(1)];
-    let a_sl2: u64[20] = [gpu::buf_ptr<u32>(d_sc), gpu::arg_u32(sfont.curves.len as! u32),
-        gpu::buf_ptr<u32>(d_sb), gpu::arg_u32(sfont.bands.len as! u32), gpu::buf_ptr<u32>(d_sh), gpu::arg_u32(sfont.band_hdr.len as! u32),
-        gpu::buf_ptr<f32>(d_hp), gpu::arg_u32(9), gpu::buf_ptr<u32>(d_ch), gpu::arg_u32(24),
-        gpu::buf_ptr<u32>(d_fb), gpu::arg_u32(n_px), gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
-        gpu::arg_u32(18), gpu::arg_u32(472), gpu::arg_u32(390), gpu::arg_u32(60),
-        gpu::arg_u32(sign_txt.len as! u32), gpu::arg_u32(0xFFFFF8E4)];
     for run in 0..2 {
         var pd = gpu::begin_compute(ctx);
         gpu::dispatch(pd, k_ren, gx, gy, 1, 16, 16, 1, 0, a_rn_det[..]);
+        gfork_gfx::enqueue_w2_shinkai_grade(pd, k_neck, k_lut, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb, w, h, 0.82, 0.035);
+        gfork_ui::enqueue_slug_quad_3d(pd, k_slug, d_sc, sfont.curves.len as! u32, d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32, d_hp, d_ch, d_fb, w, h, 18, 472, 390, 60, sign_n, 0xFFFFF8E4);
         let _, _ = gpu::end_compute(pd);
-        let _ = gfork_gfx::dispatch_w2_shinkai_grade(ctx, k_neck, k_lut, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb, w, h, 0.82, 0.035);
-        var ps2 = gpu::begin_compute(ctx);
-        gpu::dispatch(ps2, k_slug, gx, gy, 1, 16, 16, 1, 0, a_sl2[..]);
-        let _, _ = gpu::end_compute(ps2);
         if run == 0 { gpu::readback_u32s(ctx, d_fb, fb1[..]); } else { gpu::readback_u32s(ctx, d_fb, fb2[..]); }
     }
     var det_diffs: i64 = 0;

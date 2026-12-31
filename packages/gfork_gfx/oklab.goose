@@ -90,35 +90,35 @@ pure inline fn oklab_to_lin_g(l3: f32, m3: f32, s3: f32) -> f32 =
 pure inline fn oklab_to_lin_b(l3: f32, m3: f32, s3: f32) -> f32 =
     -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
 
-// Unpack octahedral normal from 32-bit `pack_gbuf_anime` word (single-scalar GPU accessors!)
-pure inline fn unpack_gbuf_nx(gb: u32) -> f32 {
-    let ox: f32 = (((gb >> 16) & 31) * (1.0 / 31.0)) * 2.0 - 1.0;
-    let oy: f32 = (((gb >> 21) & 31) * (1.0 / 31.0)) * 2.0 - 1.0;
+// Unpack octahedral normal from 32-bit `pack_gbuf_anime` word (1 `sqrt` via shared `oct_unfold_x/y`).
+pure inline fn unpack_gbuf_normal(gb: u32) -> f32, f32, f32 {
+    let ox: f32 = unpack_gbuf_oct_x(gb);
+    let oy: f32 = unpack_gbuf_oct_y(gb);
     let nz: f32 = 1.0 - f_abs(ox) - f_abs(oy);
-    var nx: f32 = ox;
-    if nz < 0.0 { nx = (1.0 - f_abs(oy)) * (if ox >= 0.0 { 1.0 } else { -1.0 }); }
-    let ny: f32 = if nz < 0.0 { (1.0 - f_abs(ox)) * (if oy >= 0.0 { 1.0 } else { -1.0 }) } else { oy };
-    let nl = f_max(1.0e-5, sqrt(nx * nx + ny * ny + nz * nz));
-    return nx / nl;
+    let nx: f32 = oct_unfold_x(ox, oy, nz);
+    let ny: f32 = oct_unfold_y(ox, oy, nz);
+    let inv: f32 = 1.0 / f_max(1.0e-5, sqrt(nx * nx + ny * ny + nz * nz));
+    return nx * inv, ny * inv, nz * inv;
 }
-pure inline fn unpack_gbuf_ny(gb: u32) -> f32 {
-    let ox: f32 = (((gb >> 16) & 31) * (1.0 / 31.0)) * 2.0 - 1.0;
-    let oy: f32 = (((gb >> 21) & 31) * (1.0 / 31.0)) * 2.0 - 1.0;
-    let nz: f32 = 1.0 - f_abs(ox) - f_abs(oy);
-    let nx: f32 = if nz < 0.0 { (1.0 - f_abs(oy)) * (if ox >= 0.0 { 1.0 } else { -1.0 }) } else { ox };
-    var ny: f32 = oy;
-    if nz < 0.0 { ny = (1.0 - f_abs(ox)) * (if oy >= 0.0 { 1.0 } else { -1.0 }); }
-    let nl = f_max(1.0e-5, sqrt(nx * nx + ny * ny + nz * nz));
-    return ny / nl;
+
+// Host-convenience RGB <-> OKLab tuple converters (exact match to GPU scalar accessors above).
+pure fn rgb_to_oklab_f64(r_in: f32, g_in: f32, b_in: f32) -> f64, f64, f64 {
+    let lr = srgb_to_lin(r_in);
+    let lg = srgb_to_lin(g_in);
+    let lb = srgb_to_lin(b_in);
+    let l_ = oklab_lms_l(lr, lg, lb);
+    let m_ = oklab_lms_m(lr, lg, lb);
+    let s_ = oklab_lms_s(lr, lg, lb);
+    return oklab_L(l_, m_, s_), oklab_a(l_, m_, s_), oklab_b(l_, m_, s_);
 }
-pure inline fn unpack_gbuf_nz(gb: u32) -> f32 {
-    let ox: f32 = (((gb >> 16) & 31) * (1.0 / 31.0)) * 2.0 - 1.0;
-    let oy: f32 = (((gb >> 21) & 31) * (1.0 / 31.0)) * 2.0 - 1.0;
-    let nz: f32 = 1.0 - f_abs(ox) - f_abs(oy);
-    let nx: f32 = if nz < 0.0 { (1.0 - f_abs(oy)) * (if ox >= 0.0 { 1.0 } else { -1.0 }) } else { ox };
-    let ny: f32 = if nz < 0.0 { (1.0 - f_abs(ox)) * (if oy >= 0.0 { 1.0 } else { -1.0 }) } else { oy };
-    let nl = f_max(1.0e-5, sqrt(nx * nx + ny * ny + nz * nz));
-    return nz / nl;
+
+pure fn oklab_to_rgb_f32(L: f32, a: f32, b: f32) -> f32, f32, f32 {
+    let l3 = oklab_inv_l3(L, a, b);
+    let m3 = oklab_inv_m3(L, a, b);
+    let s3 = oklab_inv_s3(L, a, b);
+    return lin_to_srgb(oklab_to_lin_r(l3, m3, s3)),
+           lin_to_srgb(oklab_to_lin_g(l3, m3, s3)),
+           lin_to_srgb(oklab_to_lin_b(l3, m3, s3));
 }
 
 // Pack signed OKLab residual `(dL, da, db) in [-0.25, +0.25]` with exact zero (`127 -> 0.0`, 0 DC bias!).

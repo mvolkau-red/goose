@@ -250,7 +250,7 @@ fn eval_models(tag: const u8[:], ev: const Sample[:],
 
 fn main() {
     let t_start = clock();
-    let ctx, ok_gpu = render_gpu::open_vulkan_or_best();
+    let ctx, ok_gpu = gfork_gfx::open_vulkan_or_best();
     defer gpu::close(ctx);
     assert(ok_gpu);
     let bdl = gpu_bundle(render_gpu::k_render_arena);

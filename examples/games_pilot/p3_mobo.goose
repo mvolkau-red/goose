@@ -19,6 +19,7 @@
 //   4. Report exact 2D Hypervolume (`pareto_hv_2d`) lift vs Pass-2 baseline and print the winning Stability-Knee config!
 import std, time, gpu;
 import gfork_opt;
+import gfork_ui from "../../packages/gfork_ui";
 import gfork_gfx from "../../packages/gfork_gfx";
 import world, gsim, render_gpu, p3_ml;
 
@@ -201,7 +202,7 @@ fn print_cfg_row(tag: const u8[:], cfg: const p3_ml::P3TuneConfig&, m: const Eva
 
 fn main() {
     let t_start = clock();
-    let ctx, ok_gpu = render_gpu::open_vulkan_or_best();
+    let ctx, ok_gpu = gfork_gfx::open_vulkan_or_best();
     assert(ok_gpu);
     defer gpu::close(ctx);
     let bdl = gpu_bundle(render_gpu::k_render_arena);

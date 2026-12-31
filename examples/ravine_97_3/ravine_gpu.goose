@@ -9,6 +9,7 @@ namespace ravine_gpu;
 
 import std, math, gpu;
 import gfork_gfx from "../../packages/gfork_gfx";
+import gfork_ui from "../../packages/gfork_ui";
 
 const SKY_W: i64 = 1024;
 const SKY_H: i64 = 384;
@@ -127,17 +128,11 @@ fn k_render_ravine(sky_tex: const u32[:], terrain: const f32[:], water: const f3
     rdx *= rinv; rdy *= rinv; rdz *= rinv;
 
     // Sample Pass-0 Shinkai + 128 Gaussian Cloud Puff sky dome (`0.00 ms` cloud cost!)
-    let sky_u: f32 = gfork_gfx::f_fract(gfork_gfx::f_atan2(rdx, -rdz) * (0.5 / 3.14159265) + 0.5);
-    let sky_v: f32 = gfork_gfx::f_clamp01((gfork_gfx::f_asin(gfork_gfx::f_clamp(rdy, -0.999, 0.999)) + 0.10) / 1.6707963);
-    let su_r: u32 = gfork_gfx::f_clamp(sky_u * 1023.0, 0.0, 1023.0) as! u32;
-    let sv_r: u32 = gfork_gfx::f_clamp(sky_v * 383.0, 0.0, 383.0) as! u32;
-    let su_i: u32 = if su_r < 1024 { su_r } else { 1023 };
-    let sv_i: u32 = if sv_r < 384 { sv_r } else { 383 };
-    let sk_p: u32 = sky_tex[sv_i * 1024 + su_i];
-    let inv255: f32 = 1.0 / 255.0;
-    var col_r: f32 = ((sk_p >> 16) & 255) * inv255;
-    var col_g: f32 = ((sk_p >> 8) & 255) * inv255;
-    var col_b: f32 = (sk_p & 255) * inv255;
+    let sk_i: u32 = gfork_gfx::sky_eq_idx(rdx, rdy, rdz, SKY_W, SKY_H);
+    let sk_p: u32 = if sk_i < sky_tex.len { sky_tex[sk_i] } else { 0xFF7CB2F5 };
+    var col_r: f32 = gfork_gfx::px_r(sk_p);
+    var col_g: f32 = gfork_gfx::px_g(sk_p);
+    var col_b: f32 = gfork_gfx::px_b(sk_p);
 
     // 44-step adaptive bilinear heightfield raymarch over GPU-eroded `256^2` canyon + live SWE surface!
     var t_cur: f32 = 0.6;
@@ -228,6 +223,7 @@ fn k_render_ravine(sky_tex: const u32[:], terrain: const f32[:], water: const f3
         nx *= ninv; ny *= ninv; nz *= ninv;
 
         // O(1) lookup into `128x128` 4-cascade 2.5D Radiance Cascades GI buffer!
+        let inv255: f32 = 1.0 / 255.0;
         let rcx: u32 = ((c_hi % 256) >> 1) & 127;
         let rcy: u32 = ((c_hi / 256) >> 1) & 127;
         let gip: u32 = rc_gi[rcy * 128 + rcx];
@@ -331,13 +327,41 @@ fn k_render_ravine(sky_tex: const u32[:], terrain: const f32[:], water: const f3
 // Pack fly-camera basis vectors + time into 16 floats (`cam_p[0..15]`)
 fn pack_cam(cam_x: f32, cam_y: f32, cam_z: f32, yaw: f32, pitch: f32, sim_t: f32, out: f32[:]) {
     if out.len < 16 { return; }
-    let cy = cos(yaw); let sy = sin(yaw);
-    let cp = cos(pitch); let sp = sin(pitch);
-    out[0] = cam_x; out[1] = cam_y; out[2] = cam_z;
-    out[3] = sy * cp; out[4] = sp; out[5] = -cy * cp;  // fwd
-    out[6] = cy;      out[7] = 0.0; out[8] = sy;       // right
-    out[9] = -sy * sp; out[10] = cp; out[11] = cy * sp; // up
+    gfork_gfx::pack_cam_basis(out, cam_x, cam_y, cam_z, yaw, pitch);
     out[12] = sim_t; out[13] = 0.0; out[14] = 0.0; out[15] = 0.0;
+}
+
+// Shared Pass-0 terrain/water/spray upload + 200-step GPU hydraulic erosion + clean SWE reset!
+fn init_ravine_gpu_state(ctx: const gpu::DeviceContext&, k_flux: const gpu::Kernel&, k_erode: const gpu::Kernel&,
+                         d_ta: const gpu::GpuBuf<f32>&, d_tb: const gpu::GpuBuf<f32>&,
+                         d_wa: const gpu::GpuBuf<f32>&, d_wb: const gpu::GpuBuf<f32>&,
+                         d_fL: const gpu::GpuBuf<f32>&, d_fR: const gpu::GpuBuf<f32>&,
+                         d_fT: const gpu::GpuBuf<f32>&, d_fB: const gpu::GpuBuf<f32>&,
+                         d_px: const gpu::GpuBuf<f32>&, d_py: const gpu::GpuBuf<f32>&,
+                         d_pz: const gpu::GpuBuf<f32>&, d_pa: const gpu::GpuBuf<f32>&,
+                         h_ter: f32[:], h_wat: f32[:]) -> f64 {
+    if h_ter.len < TER_N || h_wat.len < TER_N { return 0.0; }
+    var zeros: f32[>..] = []; zeros.resize(256 * 256, 0.0);
+    build_initial_ravine(h_ter, h_wat);
+    gpu::upload_slice<f32>(ctx, d_ta, h_ter[0..TER_N]); gpu::upload_slice<f32>(ctx, d_wa, h_wat[0..TER_N]);
+    gpu::upload_slice<f32>(ctx, d_fL, zeros[..]); gpu::upload_slice<f32>(ctx, d_fR, zeros[..]);
+    gpu::upload_slice<f32>(ctx, d_fT, zeros[..]); gpu::upload_slice<f32>(ctx, d_fB, zeros[..]);
+    gpu::upload_slice<f32>(ctx, d_px, zeros[0..4096]); gpu::upload_slice<f32>(ctx, d_py, zeros[0..4096]);
+    gpu::upload_slice<f32>(ctx, d_pz, zeros[0..4096]); gpu::upload_slice<f32>(ctx, d_pa, zeros[0..4096]);
+    let ero_ms = gfork_gfx::run_erosion_chunked(ctx, k_flux, k_erode, d_ta, d_tb, d_wa, d_wb, d_fL, d_fR, d_fT, d_fB, 256, 256, 200, 0.08, 0.35, 0.012);
+    gpu::upload_slice<f32>(ctx, d_wa, h_wat[0..TER_N]);
+    gpu::upload_slice<f32>(ctx, d_fL, zeros[..]); gpu::upload_slice<f32>(ctx, d_fR, zeros[..]);
+    gpu::upload_slice<f32>(ctx, d_fT, zeros[..]); gpu::upload_slice<f32>(ctx, d_fB, zeros[..]);
+    return ero_ms;
+}
+
+fn upload_ravine_sign(ctx: const gpu::DeviceContext&, sfont: const gfork_ui::SlugFont&,
+                      d_sc: const gpu::GpuBuf<u32>&, d_sb: const gpu::GpuBuf<u32>&,
+                      d_sh: const gpu::GpuBuf<u32>&, d_hp: const gpu::GpuBuf<f32>&,
+                      d_ch: const gpu::GpuBuf<u32>&) -> u32 {
+    let sign_hinv: f32[9] = [1.0 / 340.0, 0.00018, -(28.0 / 340.0 + 0.00018 * 486.0),
+                             0.00008, 1.0 / 38.0, -(486.0 / 38.0 + 0.00008 * 28.0), 0.00014, 0.0, 0.96];
+    return gfork_ui::slug_upload_sign(ctx, sfont, "GFORK RAVINE 97/3", sign_hinv[..], d_sc, d_sb, d_sh, d_hp, d_ch);
 }
 
 // Single shared fused frame pass (SWE + 4096 Vortex Spray + 2f-Amortized RC4 GI + Ravine + Wave-2 LUT9 + 3D Slug!)
@@ -379,28 +403,14 @@ fn dispatch_ravine_frame(
         gpu::buf_ptr<u32>(d_gi), gpu::arg_u32(16384), gpu::buf_ptr<f32>(d_cam), gpu::arg_u32(16),
         gpu::buf_ptr<u32>(d_rgb), gpu::arg_u32(n_px), gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px),
         gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32), gpu::arg_u32(gi_on)];
-    let a_nk: u64[8] = [gpu::buf_ptr<u32>(d_rgb), gpu::arg_u32(n_px), gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px),
-        gpu::buf_ptr<u32>(d_neck), gpu::arg_u32(gfork_gfx::W2_NECK_LEN), gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32)];
-    let a_lt: u64[16] = [gpu::buf_ptr<u32>(d_rgb), gpu::arg_u32(n_px), gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px),
-        gpu::buf_ptr<u32>(d_neck), gpu::arg_u32(gfork_gfx::W2_NECK_LEN), gpu::buf_ptr<u32>(d_lut9), gpu::arg_u32(gfork_gfx::W2_LUT_TOTAL),
-        gpu::buf_ptr<u32>(d_ntc), gpu::arg_u32(gfork_gfx::W2_NTC_TOTAL), gpu::buf_ptr<u32>(d_fb), gpu::arg_u32(n_px),
-        gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32), gpu::arg_f32(lut_strength), gpu::arg_f32(0.035)];
-    let a_sl: u64[20] = [gpu::buf_ptr<u32>(d_sc), gpu::arg_u32(sc_len),
-        gpu::buf_ptr<u32>(d_sb), gpu::arg_u32(sb_len), gpu::buf_ptr<u32>(d_sh), gpu::arg_u32(sh_len),
-        gpu::buf_ptr<f32>(d_hp), gpu::arg_u32(9), gpu::buf_ptr<u32>(d_ch), gpu::arg_u32(24),
-        gpu::buf_ptr<u32>(d_fb), gpu::arg_u32(n_px), gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32),
-        gpu::arg_u32(18), gpu::arg_u32(472), gpu::arg_u32(390), gpu::arg_u32(60),
-        gpu::arg_u32(n_chars), gpu::arg_u32(0xFFFFF8E4)];
-
     var pass = gpu::begin_compute(ctx);
     gfork_gfx::enqueue_swe_step(pass, k_flux, k_swe, d_ta, w_src, w_dst, d_fL, d_fR, d_fT, d_fB, d_waux, 256, 256, 0.05, 4.2, 0.96, 1.4);
     gpu::dispatch(pass, k_spray, 16, 1, 1, 256, 1, 1, 0, a_sp[..]);
     gfork_gfx::enqueue_rc25d_update(pass, k_rct, k_rcm, d_ta, d_waux, d_c0, d_c1, d_c2, d_c3, d_gi,
                                     256, 256, ((frame_idx & 1) * 2) as! u32, 2, SUN_X, SUN_Y, SUN_Z);
-    gpu::dispatch(pass, k_ren,  gx, gy, 1, 16, 16, 1, 0, a_rn[..]);
-    gpu::dispatch(pass, k_neck, 8, 5, 1, 8, 8, 1, 0, a_nk[..]);
-    gpu::dispatch(pass, k_lut,  gx, gy, 1, 16, 16, 1, 0, a_lt[..]);
-    gpu::dispatch(pass, k_slug, gx, gy, 1, 16, 16, 1, 0, a_sl[..]);
+    gpu::dispatch(pass, k_ren, gx, gy, 1, 16, 16, 1, 0, a_rn[..]);
+    gfork_gfx::enqueue_w2_shinkai_grade(pass, k_neck, k_lut, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb, w, h, lut_strength, 0.035);
+    gfork_ui::enqueue_slug_quad_3d(pass, k_slug, d_sc, sc_len, d_sb, sb_len, d_sh, sh_len, d_hp, d_ch, d_fb, w, h, 18, 472, 390, 60, n_chars, 0xFFFFF8E4);
     let _, kms = gpu::end_compute(pass);
     return kms;
 }

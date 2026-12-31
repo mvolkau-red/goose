@@ -162,32 +162,8 @@ pure fn step_ad_slot_machine(s: AdSlotMachine, detected: bool, high_occ: bool, b
     return evolve(s, out);
 }
 
-#if !BUILD_RELEASE {
-    pure fn ad_slot_invariant_ok(s: const AdSlotMachine&) -> bool {
-        return s.opacity_milli >= 0 && s.opacity_milli <= 1000
-            && (s.phase_code != 0 || s.opacity_milli == 0)
-            && (s.phase_code != 4 || s.opacity_milli == 0)
-            && (!s.bleed_alarm || s.opacity_milli <= 250);
-    }
-
-    pure fn ad_slot_harness_step(s: const AdSlotMachine&, ci: i64, accept: bool) -> sm::HarnessStep<AdSlotMachine> {
-        if ci < 0 {
-            let ok = ad_slot_invariant_ok(s);
-            return sm::HarnessStep<AdSlotMachine> { next: s, status: if ok { sm::HARNESS_OK } else { sm::HARNESS_VIOLATION } };
-        }
-        let det = (ci & 1) == 0;
-        let occ = (ci & 2) != 0;
-        let alm = (ci & 4) != 0 || !accept;
-        let nxt = step_ad_slot_machine(s, det, occ, alm);
-        if !ad_slot_invariant_ok(nxt) {
-            return sm::HarnessStep<AdSlotMachine> { next: nxt, status: sm::HARNESS_VIOLATION };
-        }
-        return sm::HarnessStep<AdSlotMachine> { next: nxt, status: sm::HARNESS_OK };
-    }
-}
-
 // ============================================================================
-// 2. Compact 5x7 Pixel Font + Procedural Arbitrary External Consumer Ad Bank
+// 2. Shared Lengyel Slug Vector Text (`gfork_ui::draw_text_*`) + Procedural Ad Bank
 //    Packed once into immutable `linear SharedPage<u8>` (0 allocs per frame!):
 //      - Static Ad 0 (`256x128`): "GFORK // Z3 GPU" (cyan/gold Blade Runner billboard)
 //      - Static Ad 1 (`256x128`): "ATOMIC GFORK // #SM" (Soviet-brass crimson/gold poster)
@@ -207,16 +183,7 @@ pure inline fn pack_bgra(r: i64, g: i64, b: i64) -> u32 {
     return 0xFF000000 | (cr << 16) | (cg << 8) | cb;
 }
 
-// Legacy 5x7 font (`-108L`) superseded by shared Lengyel Slug vector text (`gfork_ui::draw_text_rgb` / `draw_text_bgra`)!
-fn draw_text_rgb_buf(buf: u8[:], off: i64, w: i64, h: i64, x0: i64, y0: i64, sc: i64,
-                     txt: const u8[:], cr: u8, cg: u8, cb: u8) {
-    gfork_ui::draw_text_rgb(buf, off, w, h, x0, y0, sc, txt, cr, cg, cb);
-}
-
-fn draw_text_bgra(fb: u32[:], w: i64, h: i64, x0: i64, y0: i64, sc: i64,
-                  txt: const u8[:], col_bgra: u32) {
-    gfork_ui::draw_text_bgra(fb, w, h, x0, y0, sc, txt, col_bgra);
-}
+// Vector text rendered directly via shared Lengyel Slug (`gfork_ui::draw_text_rgb` / `draw_text_bgra`).
 
 struct AdCreativeSpec {
     preset:        i64    = 0, // 0=GFORK SUITE, 1=GFORK Z3, 2=ATOMIC #SM, 3=FUTAMURA LIVE, 4=MINIMAL STUDIO, 5=CUSTOM TEXT
@@ -254,8 +221,8 @@ fn fill_custom_ad(buf: u8[:], off: i64, spec: const AdCreativeSpec&, style: i64)
     let x1 = max(14, (AD_W - h1.len * 6 * sc1) / 2);
     let sc2: i64 = if h2.len <= 18 { 2 } else { 1 };
     let x2 = max(14, (AD_W - h2.len * 6 * sc2) / 2);
-    draw_text_rgb_buf(buf, off, AD_W, AD_H, x1, 30, sc1, h1[..], 216, 196, 152);
-    draw_text_rgb_buf(buf, off, AD_W, AD_H, x2, 74, sc2, h2[..], 178, 188, 192);
+    gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, x1, 30, sc1, h1[..], 216, 196, 152);
+    gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, x2, 74, sc2, h2[..], 178, 188, 192);
 }
 
 fn fill_static_ad(buf: u8[:], off: i64, style: i64) {
@@ -297,17 +264,17 @@ fn fill_static_ad(buf: u8[:], off: i64, style: i64) {
         }
     }
     if style == 0 {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 20, 22, 4, "GFORK Z3", 232, 210, 158);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 62, 2, "PTX + SPIRV SFU", 174, 206, 210);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 88, 2, "0-MALLOC GPU", 210, 214, 218);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 20, 22, 4, "GFORK Z3", 232, 210, 158);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 24, 62, 2, "PTX + SPIRV SFU", 174, 206, 210);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 24, 88, 2, "0-MALLOC GPU", 210, 214, 218);
     } else if style == 2 {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 18, 26, 3, "SECTOR-09", 232, 222, 198);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 22, 62, 2, "CALM STUDIO", 188, 198, 202);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 22, 88, 2, "GFORK ENGINE", 208, 186, 146);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 18, 26, 3, "SECTOR-09", 232, 222, 198);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 22, 62, 2, "CALM STUDIO", 188, 198, 202);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 22, 88, 2, "GFORK ENGINE", 208, 186, 146);
     } else {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 4, "ATOMIC", 234, 210, 156);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 20, 62, 3, "GFORK #SM", 228, 222, 210);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 94, 2, "TLA+ VERIFIED", 208, 166, 110);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 16, 22, 4, "ATOMIC", 234, 210, 156);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 20, 62, 3, "GFORK #SM", 228, 222, 210);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 24, 94, 2, "TLA+ VERIFIED", 208, 166, 110);
     }
 }
 
@@ -339,19 +306,19 @@ fn fill_video_ad_frame(buf: u8[:], off: i64, vf: i64) {
     }
     let seg = vf / 4;
     if seg == 0 {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "FUTAMURA #RUN", 210, 188, 134);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "0-MALLOC ML BAKE", 154, 182, 186);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 16, 22, 3, "FUTAMURA #RUN", 210, 188, 134);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 24, 58, 2, "0-MALLOC ML BAKE", 154, 182, 186);
     } else if seg == 1 {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 18, 22, 3, "T-MAC INT4", 160, 190, 192);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "BLACK-BOX STREAM", 198, 162, 106);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 18, 22, 3, "T-MAC INT4", 160, 190, 192);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 24, 58, 2, "BLACK-BOX STREAM", 198, 162, 106);
     } else if seg == 2 {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "#SM TLA+ OK", 206, 178, 128);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "0 B RELEASE COST", 164, 186, 164);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 16, 22, 3, "#SM TLA+ OK", 206, 178, 128);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 24, 58, 2, "0 B RELEASE COST", 164, 186, 164);
     } else {
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 16, 22, 3, "GFORK ENGINE", 208, 182, 126);
-        draw_text_rgb_buf(buf, off, AD_W, AD_H, 24, 58, 2, "DUAL-GPU + AVX2", 156, 186, 190);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 16, 22, 3, "GFORK ENGINE", 208, 182, 126);
+        gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 24, 58, 2, "DUAL-GPU + AVX2", 156, 186, 190);
     }
-    draw_text_rgb_buf(buf, off, AD_W, AD_H, 18, 90, 2, "LIVE VIDEO FEED", 176, 132, 82);
+    gfork_ui::draw_text_rgb(buf, off, AD_W, AD_H, 18, 90, 2, "LIVE VIDEO FEED", 176, 132, 82);
 }
 
 fn fill_bot_ad_frame(buf: u8[:], off: i64, bf: i64, spec: const AdCreativeSpec&) {
@@ -371,25 +338,25 @@ fn fill_bot_ad_frame(buf: u8[:], off: i64, bf: i64, spec: const AdCreativeSpec&)
     if spec.preset == 5 && spec.custom_h1_len > 0 {
         var b1: u8[>..] = [];
         for i in 0..min(spec.custom_h1_len, 6) { b1.push(spec.custom_h1[i]); }
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 10, 22, 3, b1[..], 210, 188, 136);
+        gfork_ui::draw_text_rgb(buf, off, BOT_AD_W, BOT_AD_H, 10, 22, 3, b1[..], 210, 188, 136);
         var b2: u8[>..] = [];
         for i in 0..min(spec.custom_h2_len, 9) { b2.push(spec.custom_h2[i]); }
-        if b2.len > 0 { draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 12, 58, 2, b2[..], 162, 186, 184); }
+        if b2.len > 0 { gfork_ui::draw_text_rgb(buf, off, BOT_AD_W, BOT_AD_H, 12, 58, 2, b2[..], 162, 186, 184); }
         return;
     }
     let idx = bf / 2;
     if idx == 0 {
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 20, 3, "GFORK", 208, 184, 126);
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 18, 56, 2, "Z3 OK", 154, 186, 184);
+        gfork_ui::draw_text_rgb(buf, off, BOT_AD_W, BOT_AD_H, 14, 20, 3, "GFORK", 208, 184, 126);
+        gfork_ui::draw_text_rgb(buf, off, BOT_AD_W, BOT_AD_H, 18, 56, 2, "Z3 OK", 154, 186, 184);
     } else if idx == 1 {
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 20, 3, "0-ALC", 160, 190, 188);
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 56, 2, "AVX2+", 202, 174, 120);
+        gfork_ui::draw_text_rgb(buf, off, BOT_AD_W, BOT_AD_H, 14, 20, 3, "0-ALC", 160, 190, 188);
+        gfork_ui::draw_text_rgb(buf, off, BOT_AD_W, BOT_AD_H, 16, 56, 2, "AVX2+", 202, 174, 120);
     } else if idx == 2 {
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 20, 3, "T-MAC", 202, 166, 104);
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 16, 56, 2, "INT4!", 194, 188, 176);
+        gfork_ui::draw_text_rgb(buf, off, BOT_AD_W, BOT_AD_H, 16, 20, 3, "T-MAC", 202, 166, 104);
+        gfork_ui::draw_text_rgb(buf, off, BOT_AD_W, BOT_AD_H, 16, 56, 2, "INT4!", 194, 188, 176);
     } else {
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 18, 20, 3, "#RUN!", 168, 192, 162);
-        draw_text_rgb_buf(buf, off, BOT_AD_W, BOT_AD_H, 14, 56, 2, "GFORK", 208, 184, 126);
+        gfork_ui::draw_text_rgb(buf, off, BOT_AD_W, BOT_AD_H, 18, 20, 3, "#RUN!", 168, 192, 162);
+        gfork_ui::draw_text_rgb(buf, off, BOT_AD_W, BOT_AD_H, 14, 56, 2, "GFORK", 208, 184, 126);
     }
 }
 
@@ -2326,8 +2293,8 @@ fn compose_stacked_frame(raw_fb: const u32[:], p3_fb: const u32[:], matte: const
     let top_hdr = str("RAW GAME | ", game_fps, " FPS (", gms10 / 10, ".", gms10 % 10, "MS) | F", fi, " | HUD + DESTRUCTION");
     let bot_hdr = str("P3 | ", p3_fps, " FPS (", pms10 / 10, ".", pms10 % 10, "MS) | E2E ", e2e_fps,
                       " FPS | LAG ", tel.sim_lag_frames, "F | DRIFT ", drift10 / 10, ".", drift10 % 10, "PX | 0MB");
-    draw_text_bgra(stacked_out, w, sh, 10, 6, 2, top_hdr[..], 0xFFE4DDD0);
-    draw_text_bgra(stacked_out, w, sh, 10, h + 10, 2, bot_hdr[..], 0xFFE6BE78);
+    gfork_ui::draw_text_bgra(stacked_out, w, sh, 10, 6, 2, top_hdr[..], 0xFFE4DDD0);
+    gfork_ui::draw_text_bgra(stacked_out, w, sh, 10, h + 10, 2, bot_hdr[..], 0xFFE6BE78);
 
     // Crisp bottom-right Occlusion & Surface Matte Inset on Panel 2 (keeps lower-left tactical HUD 100% unobstructed!)
     let iw: i64 = 148; let ih: i64 = 84;
@@ -2348,7 +2315,7 @@ fn compose_stacked_frame(raw_fb: const u32[:], p3_fb: const u32[:], matte: const
             }
         }
     }
-    draw_text_bgra(stacked_out, w, sh, ix0 + 6, iy0 + 6, 1, "BLIND ML MATTE", 0xFFE6BE78);
+    gfork_ui::draw_text_bgra(stacked_out, w, sh, ix0 + 6, iy0 + 6, 1, "BLIND ML MATTE", 0xFFE6BE78);
 }
 
 // ============================================================================

@@ -29,16 +29,6 @@ struct TrainSample {
     y: f64[3]  = [0.0; 3],
 }
 
-fn rgb_to_oklab_f64(r_in: f32, g_in: f32, b_in: f32) -> f64, f64, f64 {
-    let lr = gfork_gfx::srgb_to_lin(r_in);
-    let lg = gfork_gfx::srgb_to_lin(g_in);
-    let lb = gfork_gfx::srgb_to_lin(b_in);
-    let l_ = gfork_gfx::oklab_lms_l(lr, lg, lb);
-    let m_ = gfork_gfx::oklab_lms_m(lr, lg, lb);
-    let s_ = gfork_gfx::oklab_lms_s(lr, lg, lb);
-    return gfork_gfx::oklab_L(l_, m_, s_), gfork_gfx::oklab_a(l_, m_, s_), gfork_gfx::oklab_b(l_, m_, s_);
-}
-
 // Parse binary P6 PPM (`P6\nW H\n255\n<RGB...>`) into `(w, h, data_off, ok)` with overflow & whitespace guards.
 fn parse_ppm_p6(raw: const u8[:]) -> i64, i64, i64, bool {
     if raw.len < 12 || raw[0] != 'P' || raw[1] != '6' { return 0, 0, 0, false; }
@@ -98,7 +88,7 @@ fn measure_shinkai_refs(ref_dir: const u8[:], st: ShinkaiStats&) -> i64 {
             let yf = (y as f64) / rh;
             for x in 0..rw {
                 let p = off + (y * rw + x) * 3;
-                let L, a, b = rgb_to_oklab_f64(raw[p] / 255.0, raw[p + 1] / 255.0, raw[p + 2] / 255.0);
+                let L, a, b = gfork_gfx::rgb_to_oklab_f64(raw[p] / 255.0, raw[p + 1] / 255.0, raw[p + 2] / 255.0);
                 st.n_px += 1;
                 if yf < 0.36 && b < -0.05 && L > 0.35 && L < 0.82 {
                     sL += L; sa += a; sb += b; sn += 1;
@@ -257,16 +247,14 @@ fn load_tier2_distill_dataset(dir: const u8[:], out: TrainSample[>..]&) -> i64 {
         while pi < rw * rh {
             let p1 = o1 + pi * 3;
             let p2 = o2 + pi * 3;
-            let L0, a0, b0 = rgb_to_oklab_f64(b_raw[p1] / 255.0, b_raw[p1 + 1] / 255.0, b_raw[p1 + 2] / 255.0);
-            let L1, a1, b1 = rgb_to_oklab_f64(b_tch[p2] / 255.0, b_tch[p2 + 1] / 255.0, b_tch[p2 + 2] / 255.0);
+            let L0, a0, b0 = gfork_gfx::rgb_to_oklab_f64(b_raw[p1] / 255.0, b_raw[p1 + 1] / 255.0, b_raw[p1 + 2] / 255.0);
+            let L1, a1, b1 = gfork_gfx::rgb_to_oklab_f64(b_tch[p2] / 255.0, b_tch[p2 + 1] / 255.0, b_tch[p2 + 2] / 255.0);
             let g0 = pi * 4;
             let gb: u32 = b_gb[g0] | ((b_gb[g0 + 1] as! u32) << 8)
                         | ((b_gb[g0 + 2] as! u32) << 16) | ((b_gb[g0 + 3] as! u32) << 24);
             let d16 = gb & 65535;
             let oid = (gb >> 26) & 63;
-            let nx = gfork_gfx::unpack_gbuf_nx(gb);
-            let ny = gfork_gfx::unpack_gbuf_ny(gb);
-            let nz = gfork_gfx::unpack_gbuf_nz(gb);
+            let nx, ny, nz = gfork_gfx::unpack_gbuf_normal(gb);
             let ndotl = nx * 0.625 + ny * 0.545 + nz * (-0.558);
             var smp = TrainSample {};
             smp.x[0] = L0; smp.x[1] = a0; smp.x[2] = b0;
@@ -548,7 +536,7 @@ fn fit_128_cloud_puffs(ref_dir: const u8[:], puffs_out: f32[:]) -> f64, f64, f64
                 for x in 0..cw {
                     let sx = clamp((x * rw) / cw, 0, rw - 1);
                     let p = off + (sy * rw + sx) * 3;
-                    let L, _, b = rgb_to_oklab_f64(raw[p] / 255.0, raw[p + 1] / 255.0, raw[p + 2] / 255.0);
+                    let L, _, b = gfork_gfx::rgb_to_oklab_f64(raw[p] / 255.0, raw[p + 1] / 255.0, raw[p + 2] / 255.0);
                     // Extract cloud brightness excess above deep cobalt sky floor (`L_sky ~ 0.44`)
                     tgt_L[y * cw + x] = clamp((L - 0.44) * 1.75, 0.0, 1.0);
                     tgt_b[y * cw + x] = clamp(b + 0.12, -0.15, 0.15);
@@ -708,7 +696,7 @@ fn bake_lut9_tetra(wts: const f64[:], lut_out: u32[:]) -> f64 {
                 let g_rgb: f32 = (gi as f32) / (LUT_N - 1);
                 for ri in 0..LUT_N {
                     let r_rgb: f32 = (ri as f32) / (LUT_N - 1);
-                    let L, a, b = rgb_to_oklab_f64(r_rgb, g_rgb, b_rgb);
+                    let L, a, b = gfork_gfx::rgb_to_oklab_f64(r_rgb, g_rgb, b_rgb);
                     var x: f64[10] = [0.0; 10];
                     x[0] = L; x[1] = a; x[2] = b;
                     x[3] = if k == 0 { 1.0 } else { 0.25 };
@@ -722,12 +710,7 @@ fn bake_lut9_tetra(wts: const f64[:], lut_out: u32[:]) -> f64 {
                     let Ln = clamp(L + yp[0], 0.0, 1.0) as! f32;
                     let an = (a + yp[1]) as! f32;
                     let bn = (b + yp[2]) as! f32;
-                    let l3 = gfork_gfx::oklab_inv_l3(Ln, an, bn);
-                    let m3 = gfork_gfx::oklab_inv_m3(Ln, an, bn);
-                    let s3 = gfork_gfx::oklab_inv_s3(Ln, an, bn);
-                    let ro = gfork_gfx::lin_to_srgb(gfork_gfx::oklab_to_lin_r(l3, m3, s3));
-                    let go = gfork_gfx::lin_to_srgb(gfork_gfx::oklab_to_lin_g(l3, m3, s3));
-                    let bo = gfork_gfx::lin_to_srgb(gfork_gfx::oklab_to_lin_b(l3, m3, s3));
+                    let ro, go, bo = gfork_gfx::oklab_to_rgb_f32(Ln, an, bn);
                     let idx = ((k * LUT_N + bi) * LUT_N + gi) * LUT_N + ri;
                     lut_out[idx] = gfork_gfx::pack_bgra_f32(ro, go, bo);
                 }

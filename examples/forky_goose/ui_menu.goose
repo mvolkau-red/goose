@@ -3,7 +3,11 @@
 namespace ui_menu;
 
 import std, gfork_ui;
-import ui_baked;
+#import comptime;
+#import gfork_ui from "../../packages/gfork_ui";
+#import ui_layout;
+
+#insert #run emit(ui_layout::bake_forky_menu(gfork_ui::UiRect { x: 0, y: 0, w: 1000, h: 1000 })[..]);
 
 const SCREEN_START: i64 = 0;
 const SCREEN_PLAY:  i64 = 1;
@@ -28,10 +32,10 @@ struct MenuState {
 }
 
 pure inline fn card_px(w: i64, h: i64) -> gfork_ui::UiRect =
-    gfork_ui::rect_from_milli(ui_baked::FK_CARD_M[..], 0, w, h);
+    gfork_ui::rect_from_milli(FK_CARD_M[..], 0, w, h);
 
 pure inline fn slot_px(idx: i64, w: i64, h: i64) -> gfork_ui::UiRect =
-    gfork_ui::rect_from_milli(ui_baked::FK_SLOTS_M[..], clamp(idx, 0, 9), w, h);
+    gfork_ui::rect_from_milli(FK_SLOTS_M[..], clamp(idx, 0, 9), w, h);
 
 pure fn diff_label(d: i64) -> const u8[:] =
     if d == 0 { "CALM SUMMER" } else if d == 2 { "ANIME STORM" } else { "BREEZY DUEL" };

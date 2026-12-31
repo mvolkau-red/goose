@@ -18,26 +18,6 @@ struct Sample {
     y: f64[3]  = [0.0; 3],
 }
 
-fn rgb_to_oklab(r: f32, g: f32, b: f32) -> f64, f64, f64 {
-    let lr = gfork_gfx::srgb_to_lin(r);
-    let lg = gfork_gfx::srgb_to_lin(g);
-    let lb = gfork_gfx::srgb_to_lin(b);
-    let l_ = gfork_gfx::oklab_lms_l(lr, lg, lb);
-    let m_ = gfork_gfx::oklab_lms_m(lr, lg, lb);
-    let s_ = gfork_gfx::oklab_lms_s(lr, lg, lb);
-    return gfork_gfx::oklab_L(l_, m_, s_), gfork_gfx::oklab_a(l_, m_, s_), gfork_gfx::oklab_b(l_, m_, s_);
-}
-
-fn oklab_to_rgb(L: f64, a: f64, b: f64) -> f32, f32, f32 {
-    let Lf: f32 = L as! f32; let af: f32 = a as! f32; let bf: f32 = b as! f32;
-    let l_ = gfork_gfx::oklab_inv_l3(Lf, af, bf);
-    let m_ = gfork_gfx::oklab_inv_m3(Lf, af, bf);
-    let s_ = gfork_gfx::oklab_inv_s3(Lf, af, bf);
-    return gfork_gfx::lin_to_srgb(gfork_gfx::f_clamp01(gfork_gfx::oklab_to_lin_r(l_, m_, s_))),
-           gfork_gfx::lin_to_srgb(gfork_gfx::f_clamp01(gfork_gfx::oklab_to_lin_g(l_, m_, s_))),
-           gfork_gfx::lin_to_srgb(gfork_gfx::f_clamp01(gfork_gfx::oklab_to_lin_b(l_, m_, s_)));
-}
-
 // Target Ice-Creamy Gelato Pastel OKLab delta per semantic class `cls in 0..3`:
 //   - Class 0 (Sky):     Crisp airy baby-blue zenith + warm vanilla-peach glow
 //   - Class 1 (Pond):    Luminous pastel turquoise-mint water sparkle
@@ -79,7 +59,7 @@ fn build_dataset(samples: Sample[>..]&, seed: u64, n: i64) {
         rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
         let b = ((rng >> 40) * (1.0 / 16777216.0)) as! f32;
         let cls = i % 4;
-        let L, a, bb = rgb_to_oklab(r, g, b);
+        let L, a, bb = gfork_gfx::rgb_to_oklab_f64(r, g, b);
         let dL, da, db = gelato_target_delta(L, a, bb, cls);
         var s = Sample {};
         s.x[0] = L; s.x[1] = a * 2.5; s.x[2] = bb * 2.5;
@@ -226,11 +206,11 @@ fn main() {
                 let gf: f32 = gi * (1.0 / 8.0);
                 for ri in 0..9 {
                     let rf: f32 = ri * (1.0 / 8.0);
-                    let L, a, bb = rgb_to_oklab(rf, gf, bf);
+                    let L, a, bb = gfork_gfx::rgb_to_oklab_f64(rf, gf, bf);
                     var x: f64[10] = [L, a * 2.5, bb * 2.5, 0.5, 0.5, 0.25, 0.0, 0.0, 0.0, 0.0];
                     x[6 + cls] = 1.0;
                     mlp_fwd(w_muon[..], x, h1, h2, out);
-                    let nr, ng, nb = oklab_to_rgb(clamp(L + out[0], 0.0, 1.0), a + out[1], bb + out[2]);
+                    let nr, ng, nb = gfork_gfx::oklab_to_rgb_f32(clamp(L + out[0], 0.0, 1.0) as! f32, (a + out[1]) as! f32, (bb + out[2]) as! f32);
                     lut[base + (bi * 9 + gi) * 9 + ri] = gfork_gfx::pack_bgra_f32(nr, ng, nb);
                 }
             }

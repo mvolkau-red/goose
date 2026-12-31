@@ -12,7 +12,6 @@
 import std, math, time, blake3, gpu, gfork_ml, gfork_prism, gfork_opt;
 import gfork_ui from "../../packages/gfork_ui";
 import gfork_gfx from "../../packages/gfork_gfx";
-import goose_brain;
 import sim;
 import shinkai_weights;
 import render_gpu;
@@ -48,14 +47,8 @@ fn verify_oklab_and_weights() {
     assert(gfork_gfx::gbuf_semantic_cls(4096,  0,  0.01,  0.04) == 0); // Sand / stone path
 
     let r0: f32 = 0.18; let g0: f32 = 0.62; let b0: f32 = 0.92;
-    let lr = gfork_gfx::srgb_to_lin(r0); let lg = gfork_gfx::srgb_to_lin(g0); let lb = gfork_gfx::srgb_to_lin(b0);
-    let l_ = gfork_gfx::oklab_lms_l(lr, lg, lb);
-    let m_ = gfork_gfx::oklab_lms_m(lr, lg, lb);
-    let s_ = gfork_gfx::oklab_lms_s(lr, lg, lb);
-    let L = gfork_gfx::oklab_L(l_, m_, s_); let a = gfork_gfx::oklab_a(l_, m_, s_); let b = gfork_gfx::oklab_b(l_, m_, s_);
-    let rr = gfork_gfx::lin_to_srgb(gfork_gfx::oklab_to_lin_r(gfork_gfx::oklab_inv_l3(L, a, b), gfork_gfx::oklab_inv_m3(L, a, b), gfork_gfx::oklab_inv_s3(L, a, b)));
-    let rg = gfork_gfx::lin_to_srgb(gfork_gfx::oklab_to_lin_g(gfork_gfx::oklab_inv_l3(L, a, b), gfork_gfx::oklab_inv_m3(L, a, b), gfork_gfx::oklab_inv_s3(L, a, b)));
-    let rb = gfork_gfx::lin_to_srgb(gfork_gfx::oklab_to_lin_b(gfork_gfx::oklab_inv_l3(L, a, b), gfork_gfx::oklab_inv_m3(L, a, b), gfork_gfx::oklab_inv_s3(L, a, b)));
+    let L, a, b = gfork_gfx::rgb_to_oklab_f64(r0, g0, b0);
+    let rr, rg, rb = gfork_gfx::oklab_to_rgb_f32(L as! f32, a as! f32, b as! f32);
     assert(abs(rr - r0) < 0.015 && abs(rg - g0) < 0.015 && abs(rb - b0) < 0.015);
 
     // 0B. Verify baked `1,996 B` TinyMLP weights: BLAKE3 content pin + outward-rounded Banach contraction!
@@ -85,7 +78,7 @@ fn verify_oklab_and_weights() {
 fn verify_mhc_trm_and_titans() {
     // 1. `54B-MHC-TRM-LOOP`: 2,000 tactical states w/ 20% 4x OOD spikes -> 0/2,000 divergence!
     var br = gfork_ml::SquadTrmBrain {};
-    goose_brain::init_squad_brain(br, 7077);
+    sim::init_squad_brain(br, 7077);
     assert(br.banach_norm < 1.0);
 
     var rng: u64 = 0x54B2000;
@@ -490,7 +483,7 @@ fn main() {
     assert(a0 && a1 && a2 && a3 && aw && ad && a4);
     gpu::upload_slice<f32>(ctx, d_wts, shinkai_weights::SHINKAI_TINYMLP_WTS[..]);
 
-    let sky_ms = render_gpu::bake_sky_once(ctx, k_sky, d_sky);
+    let sky_ms = gfork_gfx::dispatch_bake_sky_only(ctx, k_sky, d_sky, render_gpu::SKY_W, render_gpu::SKY_H);
     var scene_f: f32[>..] = []; scene_f.resize(render_gpu::SCENE_F_LEN, 0.0);
     var fb1: u32[>..] = []; fb1.resize(w * h, 0);
     var fb2: u32[>..] = []; fb2.resize(w * h, 0);

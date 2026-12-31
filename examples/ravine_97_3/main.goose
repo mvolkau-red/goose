@@ -92,41 +92,17 @@ fn main() {
     let d_hp, s3 = gpu::alloc<f32>(ctx, 9);                  defer gpu::free<f32>(d_hp);
     let d_ch, s4 = gpu::alloc<u32>(ctx, 24);                 defer gpu::free<u32>(d_ch);
     assert(s0 && s1 && s2 && s3 && s4);
-    gpu::upload_slice<u32>(ctx, d_sc, sfont.curves[..]);
-    gpu::upload_slice<u32>(ctx, d_sb, sfont.bands[..]);
-    gpu::upload_slice<u32>(ctx, d_sh, sfont.band_hdr[..]);
-    let sign_txt = "GFORK RAVINE 97/3";
-    var sign_ch: u32[24] = [0; 24];
-    for i in 0..sign_txt.len { sign_ch[i] = gfork_ui::slug_char_id(sign_txt[i]); }
-    gpu::upload_slice<u32>(ctx, d_ch, sign_ch[..]);
-    let sign_hinv: f32[9] = [1.0 / 340.0, 0.00018, -(28.0 / 340.0 + 0.00018 * 486.0),
-                             0.00008, 1.0 / 38.0, -(486.0 / 38.0 + 0.00008 * 28.0), 0.00014, 0.0, 0.96];
-    gpu::upload_slice<f32>(ctx, d_hp, sign_hinv[..]);
+    let sign_n = ravine_gpu::upload_ravine_sign(ctx, sfont, d_sc, d_sb, d_sh, d_hp, d_ch);
 
     // Pass 0 Startup: Sky + 128 Cloud Puffs + Zero-Init Spray/Water + 200-step Hydraulic Erosion + Seed SWE/RC4 GI!
     gpu::upload_slice<f32>(ctx, d_puff, gfork_gfx::SHINKAI_CLOUD_PUFFS[..]);
     gpu::upload_slice<u32>(ctx, d_lut9, gfork_gfx::SHINKAI_LUT9_U32[..]);
     gpu::upload_slice<u32>(ctx, d_ntc,  gfork_gfx::SHINKAI_NTC64_U32[..]);
-    let a_sky: u64[4] = [gpu::buf_ptr<u32>(d_sky), gpu::arg_u32((ravine_gpu::SKY_W * ravine_gpu::SKY_H) as! u32),
-                         gpu::arg_u32(ravine_gpu::SKY_W as! u32), gpu::arg_u32(ravine_gpu::SKY_H as! u32)];
-    var psky = gpu::begin_compute(ctx);
-    gpu::dispatch(psky, k_sky, 64, 24, 1, 16, 16, 1, 0, a_sky[..]);
-    let _, sky_ms = gpu::end_compute(psky);
-    let puff_ms = gfork_gfx::dispatch_blend_cloud_puffs(ctx, k_puff, d_sky, d_puff, ravine_gpu::SKY_W, ravine_gpu::SKY_H, 0.72);
+    let sky_tot_ms = gfork_gfx::dispatch_bake_sky(ctx, k_sky, k_puff, d_sky, d_puff, ravine_gpu::SKY_W, ravine_gpu::SKY_H, 0.72);
 
     var h_ter: f32[>..] = []; h_ter.resize(n_ter, 0.0);
     var h_wat: f32[>..] = []; h_wat.resize(n_ter, 0.0);
-    var zeros: f32[>..] = []; zeros.resize(n_ter, 0.0);
-    ravine_gpu::build_initial_ravine(h_ter[..], h_wat[..]);
-    gpu::upload_slice<f32>(ctx, d_ta, h_ter[..]); gpu::upload_slice<f32>(ctx, d_wa, h_wat[..]);
-    gpu::upload_slice<f32>(ctx, d_fL, zeros[..]); gpu::upload_slice<f32>(ctx, d_fR, zeros[..]);
-    gpu::upload_slice<f32>(ctx, d_fT, zeros[..]); gpu::upload_slice<f32>(ctx, d_fB, zeros[..]);
-    gpu::upload_slice<f32>(ctx, d_px, zeros[0..4096]); gpu::upload_slice<f32>(ctx, d_py, zeros[0..4096]);
-    gpu::upload_slice<f32>(ctx, d_pz, zeros[0..4096]); gpu::upload_slice<f32>(ctx, d_pa, zeros[0..4096]);
-    let ero_ms = gfork_gfx::run_erosion_chunked(ctx, k_flux, k_erode, d_ta, d_tb, d_wa, d_wb, d_fL, d_fR, d_fT, d_fB, 256, 256, 200, 0.08, 0.35, 0.012);
-    gpu::upload_slice<f32>(ctx, d_wa, h_wat[..]);
-    gpu::upload_slice<f32>(ctx, d_fL, zeros[..]); gpu::upload_slice<f32>(ctx, d_fR, zeros[..]);
-    gpu::upload_slice<f32>(ctx, d_fT, zeros[..]); gpu::upload_slice<f32>(ctx, d_fB, zeros[..]);
+    let ero_ms = ravine_gpu::init_ravine_gpu_state(ctx, k_flux, k_erode, d_ta, d_tb, d_wa, d_wb, d_fL, d_fR, d_fT, d_fB, d_px, d_py, d_pz, d_pa, h_ter[..], h_wat[..]);
 
     // Run 1 initial SWE step first so `d_waux` is populated before seeding all 4 RC GI cascades!
     var pseed = gpu::begin_compute(ctx);
@@ -137,7 +113,7 @@ fn main() {
     gfork_gfx::enqueue_rc25d_update(pseed, k_rct, k_rcm, d_ta, d_waux, d_c0, d_c1, d_c2, d_c3, d_gi,
                                     256, 256, 0, 4, ravine_gpu::SUN_X, ravine_gpu::SUN_Y, ravine_gpu::SUN_Z);
     let _, _ = gpu::end_compute(pseed);
-    print("RAVINE_INIT: backend=", gpu::backend(ctx), " sky_ms=", sky_ms + puff_ms, " ero200_ms=", ero_ms, " slug_B=", gfork_ui::slug_font_bytes(sfont));
+    print("RAVINE_INIT: backend=", gpu::backend(ctx), " sky_ms=", sky_tot_ms, " ero200_ms=", ero_ms, " slug_B=", gfork_ui::slug_font_bytes(sfont));
 
     var cam_f: f32[16] = [0.0; 16];
     var host_fb: u32[>..] = []; host_fb.resize(w * h, 0);
@@ -163,7 +139,7 @@ fn main() {
                 d_px, d_py, d_pz, d_pa, d_c0, d_c1, d_c2, d_c3, d_gi, d_cam, d_rgb, d_aux,
                 d_neck, d_lut9, d_ntc, d_fb, d_sc, sfont.curves.len as! u32,
                 d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
-                d_hp, d_ch, sign_txt.len as! u32, w, h, f, sim_t, gi_on, 0.82);
+                d_hp, d_ch, sign_n, w, h, f, sim_t, gi_on, 0.82);
             if f >= 2 { gpu_ms_sum += kms; }
             if rec_dir.len > 0 && (f == 0 || f == n_frames / 2 || f == n_frames - 1) {
                 gpu::readback_u32s(ctx, d_fb, host_fb[..]);
@@ -237,7 +213,7 @@ fn main() {
             d_px, d_py, d_pz, d_pa, d_c0, d_c1, d_c2, d_c3, d_gi, d_cam, d_rgb, d_aux,
             d_neck, d_lut9, d_ntc, d_fb, d_sc, sfont.curves.len as! u32,
             d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
-            d_hp, d_ch, sign_txt.len as! u32, w, h, fidx, sim_t, gi_on, if lut_on { 0.82 } else { 0.0 });
+            d_hp, d_ch, sign_n, w, h, fidx, sim_t, gi_on, if lut_on { 0.82 } else { 0.0 });
         gpu::readback_u32s(ctx, d_fb, host_fb[..]);
         let hud = str("RAVINE 97/3  |  SWE + RC4 GI:", if gi_on != 0 { "ON[T]" } else { "OFF[T]" },
                       "  |  W2 LUT9:", if lut_on { "ON[C]" } else { "OFF[C]" }, "  |  ", smooth_fps as! i64, " FPS");

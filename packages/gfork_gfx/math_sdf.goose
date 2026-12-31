@@ -182,13 +182,6 @@ pure inline fn fbm2(x: f32, y: f32) -> f32 {
     return a + b + c + d;
 }
 
-pure inline fn fbm3(x: f32, y: f32, z: f32) -> f32 {
-    let a = vnoise3(x, y, z) * 0.54;
-    let b = vnoise3(x * 2.02 + 13.7, y * 2.02 + 7.3, z * 2.02 + 19.1) * 0.28;
-    let c = vnoise3(x * 4.05 + 29.4, y * 4.05 + 41.2, z * 4.05 + 11.8) * 0.18;
-    return a + b + c;
-}
-
 // Clean-room Olano & Baker (2010) scale-gated band-limiting weight (`0` when feature width `w <= px`, `1` when `w >= 3*px`)
 pure inline fn band_keep(w: f32, px: f32) -> f32 =
     f_smoothstep(1.0, 3.0, w / f_max(px, 1.0e-6));
@@ -336,4 +329,56 @@ pure inline fn oct_dot_aux(cnx: f32, cny: f32, cnz: f32, aux: u32) -> f32 {
     let ry: f32 = oct_unfold_y(ox, oy, oz);
     let inv: f32 = 1.0 / f_max(1.0e-5, sqrt(rx * rx + ry * ry + oz * oz));
     return f_clamp01((cnx * rx + cny * ry + cnz * oz) * inv);
+}
+
+// Shared analytic ray-sphere entry distance (`< 0.0` on miss, `0.02` when inside)
+pure inline fn hit_sphere_t0(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
+                             cx: f32, cy: f32, cz: f32, r: f32) -> f32 {
+    let lx = ox - cx; let ly = oy - cy; let lz = oz - cz;
+    let b = lx * dx + ly * dy + lz * dz;
+    let c = lx * lx + ly * ly + lz * lz - r * r;
+    let disc = b * b - c;
+    if disc < 0.0 { return -1.0; }
+    let s = sqrt(disc);
+    let t0 = -b - s;
+    if t0 > 0.02 { return t0; }
+    let t1 = -b + s;
+    return if t1 > 0.02 { 0.02 } else { -1.0 };
+}
+
+// Shared equirectangular sky-dome (`el in [-0.10, pi/2]`) scalar UV, nearest-index & bilinear BGRA helpers
+pure inline fn sky_eq_fx(rdx: f32, rdz: f32, sky_w: i64) -> f32 =
+    f_fract(f_atan2(rdx, -rdz) * (0.5 / 3.14159265) + 1.5) * (sky_w - 1);
+
+pure inline fn sky_eq_fy(rdy: f32, sky_h: i64) -> f32 =
+    f_clamp01((f_asin(f_clamp(rdy, -0.999, 0.999)) + 0.10) / 1.6707963) * (sky_h - 1);
+
+pure inline fn sky_idx_clamp(ix: u32, iy: u32, sky_w: i64, sky_h: i64) -> u32 {
+    if sky_w <= 0 || sky_h <= 0 || sky_w > 16384 || sky_h > 16384 { return 0; }
+    return (if iy < (sky_h as! u32) { iy } else { (sky_h - 1) as! u32 }) * (sky_w as! u32) + (ix % (sky_w as! u32));
+}
+
+pure inline fn sky_eq_idx(rdx: f32, rdy: f32, rdz: f32, sky_w: i64, sky_h: i64) -> u32 {
+    if sky_w <= 0 || sky_h <= 0 || sky_w > 16384 || sky_h > 16384 { return 0; }
+    let ix = f_clamp(floor(sky_eq_fx(rdx, rdz, sky_w)), 0.0, sky_w - 1) as! u32;
+    let iy = f_clamp(floor(sky_eq_fy(rdy, sky_h)), 0.0, sky_h - 1) as! u32;
+    return sky_idx_clamp(ix, iy, sky_w, sky_h);
+}
+
+pure inline fn sky_bilerp_bgra(p00: u32, p10: u32, p01: u32, p11: u32, tx: f32, ty: f32) -> u32 {
+    let r = f_mix(f_mix(px_r(p00), px_r(p10), tx), f_mix(px_r(p01), px_r(p11), tx), ty);
+    let g = f_mix(f_mix(px_g(p00), px_g(p10), tx), f_mix(px_g(p01), px_g(p11), tx), ty);
+    let b = f_mix(f_mix(px_b(p00), px_b(p10), tx), f_mix(px_b(p01), px_b(p11), tx), ty);
+    return pack_bgra_f32(r, g, b);
+}
+
+// Shared `-Z`-forward camera basis packer (`out[0..12] = [pos, fwd, rgt, up]`) for outdoor pilots!
+fn pack_cam_basis(out: f32[:], cam_x: f32, cam_y: f32, cam_z: f32, yaw: f32, pitch: f32) {
+    if out.len < 12 { return; }
+    let cp = cos(pitch); let sp = sin(pitch);
+    let sy = sin(yaw);   let cy = cos(yaw);
+    out[0] = cam_x;      out[1] = cam_y; out[2] = cam_z;
+    out[3] = sy * cp;    out[4] = sp;    out[5] = -cy * cp;
+    out[6] = cy;         out[7] = 0.0;   out[8] = sy;
+    out[9] = -sy * sp;   out[10] = cp;   out[11] = cy * sp;
 }

@@ -37,9 +37,6 @@ fn blend_for_mood(mood: i64, base_blend: const p3_ml::AdBlendConfig&) -> p3_ml::
     return base_blend;
 }
 
-fn write_ppm_bgra(path: const u8[:], fb: const u32[:], w: i64, h: i64) -> bool =
-    gfork_ui::write_ppm_bgra(path, fb, w, h);
-
 // Applies shared live Stream Ad-Embed Hood hotkeys (`T`, `Tab`, `M`, `C`, `V`) for BOTH Gameplay & Replay Player!
 fn apply_embed_hotkeys(hk: i32, menu: ui_futamura::MenuState&, pov_cctv: bool&) {
     if (hk & gfork_win::HK_TOGGLE_P3) != 0 {
@@ -162,10 +159,10 @@ fn main() {
     if rec_dir.len > 0 { let _ = make_dir(rec_dir[..]); }
 
     var has_cuda = false; var has_igpu = false; var igpu_idx: i64 = -1;
-    render_gpu::probe_gpus(has_cuda, has_igpu, igpu_idx);
+    gfork_gfx::probe_gpus(has_cuda, has_igpu, igpu_idx);
     print("GPUS: cuda=", has_cuda, " vk_igpu=", has_igpu, " igpu_idx=", igpu_idx);
 
-    let ctx, ok_gpu = render_gpu::open_arena_gpu(use_igpu, has_igpu, igpu_idx, use_cuda);
+    let ctx, ok_gpu = gfork_gfx::open_best_gpu(use_igpu, has_igpu, igpu_idx, use_cuda);
     defer gpu::close(ctx);
     assert(ok_gpu);
     let bdl = gpu_bundle(render_gpu::k_render_arena);
@@ -316,23 +313,23 @@ fn main() {
                 let fnum = if rec_i < 10 { str("00", rec_i) } else if rec_i < 100 { str("0", rec_i) } else { str(rec_i) };
                 if enable_p3 {
                     p3_ml::compose_stacked_frame(host_fb[..], p3_fb[..], p3_matte[..], w, h, fi, gpu_e2e, tel, stacked_fb[..]);
-                    assert(write_ppm_bgra(str(rec_dir[..], "/stacked_", fnum[..], ".ppm")[..], stacked_fb[..], w, h * 2 + 4));
+                    assert(gfork_ui::write_ppm_bgra(str(rec_dir[..], "/stacked_", fnum[..], ".ppm")[..], stacked_fb[..], w, h * 2 + 4));
                 } else {
-                    assert(write_ppm_bgra(str(rec_dir[..], "/raw_", fnum[..], ".ppm")[..], host_fb[..], w, h));
+                    assert(gfork_ui::write_ppm_bgra(str(rec_dir[..], "/raw_", fnum[..], ".ppm")[..], host_fb[..], w, h));
                 }
                 rec_i += 1;
             }
             if rec_menu_path.len > 0 && fi == min(12, n_frames - 1) {
                 p3_ml::compose_embed_hood(host_fb[..], p3_fb[..], p3_matte[..], w, h, if enable_p3 { 0 } else { 3 }, disp_fb[..]);
                 ui_futamura::render_menu_overlay(disp_fb[..], w, h, menu, st.player.frags, st.player_deaths, st.target_frags, st.match_won);
-                assert(write_ppm_bgra(rec_menu_path[..], disp_fb[..], w, h));
+                assert(gfork_ui::write_ppm_bgra(rec_menu_path[..], disp_fb[..], w, h));
             }
             if rec_replay_ui_path.len > 0 && fi == min(12, n_frames - 1) {
                 p3_ml::compose_embed_hood(host_fb[..], p3_fb[..], p3_matte[..], w, h, menu.embed_mode, disp_fb[..]);
                 let tot_t = if use_replay { play_log.ticks.len } else { n_frames * 4 };
                 let cur_t = if use_replay { rep_cursor } else { (fi + 1) * 4 };
                 ui_futamura::render_replay_hud_bar(disp_fb[..], w, h, menu, cur_t, tot_t);
-                assert(write_ppm_bgra(rec_replay_ui_path[..], disp_fb[..], w, h));
+                assert(gfork_ui::write_ppm_bgra(rec_replay_ui_path[..], disp_fb[..], w, h));
             }
         }
         if save_headless_rec && !use_replay {

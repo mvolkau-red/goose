@@ -11,6 +11,7 @@
 //   3. Shrinks the worst failing episode to the EXACT earliest failing frame + culprit bbox + actionable fix guidance!
 //   4. Runs a 13-Mutant Visual Red-Team Gate proving `visual_vopr` KILLS every failure mode (`0` survivors)!
 import std, time, os, gpu, sim, gfork_opt;
+import gfork_ui from "../../packages/gfork_ui";
 import gfork_gfx from "../../packages/gfork_gfx";
 import world, gsim, render_gpu, p3_ml;
 
@@ -22,7 +23,7 @@ fn main() {
     for ai in 1..av.len {
         if av[ai] == "--720p" { vw = 1280; vh = 720; }
     }
-    let ctx, ok_gpu = render_gpu::open_vulkan_or_best();
+    let ctx, ok_gpu = gfork_gfx::open_vulkan_or_best();
     assert(ok_gpu);
     defer gpu::close(ctx);
     let bdl = gpu_bundle(render_gpu::k_render_arena);

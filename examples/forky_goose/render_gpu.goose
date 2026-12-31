@@ -326,26 +326,6 @@ pure inline fn eval_pav_roof_shell_dist(lx: f32, by: f32, lz: f32) -> f32 {
 pure inline fn eval_pav_roof_dist(lx: f32, by: f32, lz: f32) -> f32 =
     gfork_gfx::f_min(eval_pav_roof_shell_dist(lx, by, lz), eval_pav_roof_beam_dist(lx, by, lz));
 
-// Single-scalar GPU helpers for sampling the startup-baked Shinkai sky panorama (`0.05 ms`!)
-pure inline fn sky_fx(rdx: f32, rdz: f32) -> f32 =
-    gfork_gfx::f_fract((gfork_gfx::f_atan2(rdx, -rdz) / 6.2831853) + 1.5) * (SKY_W - 1);
-
-pure inline fn sky_fy(rdy: f32) -> f32 =
-    gfork_gfx::f_clamp01((gfork_gfx::f_asin(rdy) + 0.10) / 1.6707963) * (SKY_H - 1);
-
-pure inline fn sky_bilerp_bgra(p00: u32, p10: u32, p01: u32, p11: u32, tx: f32, ty: f32) -> u32 {
-    let r = gfork_gfx::f_mix(gfork_gfx::f_mix(gfork_gfx::px_r(p00), gfork_gfx::px_r(p10), tx),
-                             gfork_gfx::f_mix(gfork_gfx::px_r(p01), gfork_gfx::px_r(p11), tx), ty);
-    let g = gfork_gfx::f_mix(gfork_gfx::f_mix(gfork_gfx::px_g(p00), gfork_gfx::px_g(p10), tx),
-                             gfork_gfx::f_mix(gfork_gfx::px_g(p01), gfork_gfx::px_g(p11), tx), ty);
-    let b = gfork_gfx::f_mix(gfork_gfx::f_mix(gfork_gfx::px_b(p00), gfork_gfx::px_b(p10), tx),
-                             gfork_gfx::f_mix(gfork_gfx::px_b(p01), gfork_gfx::px_b(p11), tx), ty);
-    return gfork_gfx::pack_bgra_f32(r, g, b);
-}
-
-pure inline fn sky_idx_clamp(ix: u32, iy: u32) -> u32 =
-    (if iy < (SKY_H as! u32) { iy } else { (SKY_H - 1) as! u32 }) * (SKY_W as! u32) + (ix % (SKY_W as! u32));
-
 // ============================================================================
 // 2. Sculpted Articulated 3D SDF Geese (White & Gray) + Big 4-Tine Silver Fork!
 // ============================================================================
@@ -442,19 +422,7 @@ pure inline fn eval_big_fork_local(lx: f32, ly: f32, lz: f32) -> f32 {
     return gfork_gfx::f_min(gfork_gfx::f_smin(gfork_gfx::f_min(d_pommel, d_handle), d_sh, 0.03), d_tines);
 }
 
-// Single-scalar bounding sphere & AABB entry helpers (`< 0.0` on miss)
-pure inline fn hit_sphere_t0(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
-                             cx: f32, cy: f32, cz: f32, r: f32) -> f32 {
-    let rx = ox - cx; let ry = oy - cy; let rz = oz - cz;
-    let b = rx * dx + ry * dy + rz * dz;
-    let c = rx * rx + ry * ry + rz * rz - r * r;
-    let disc = b * b - c;
-    if disc < 0.0 { return -1.0; }
-    let s = sqrt(disc);
-    if -b + s < 0.02 { return -1.0; }
-    return gfork_gfx::f_max(0.02, -b - s);
-}
-
+// Single-scalar bounding AABB entry helper (`< 0.0` on miss; ray-sphere uses shared `gfork_gfx::hit_sphere_t0`)
 pure inline fn hit_aabb_t0(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32,
                            bmin_x: f32, bmin_y: f32, bmin_z: f32,
                            bmax_x: f32, bmax_y: f32, bmax_z: f32) -> f32 {
@@ -540,12 +508,12 @@ fn k_render_forky_scene(w: u32, h: u32,
 
     let sun_x: f32 = SUN_X; let sun_y: f32 = SUN_Y; let sun_z: f32 = SUN_Z;
 
-    let sfx0 = sky_fx(rdx, rdz); let sfy0 = sky_fy(rdy);
+    let sfx0 = gfork_gfx::sky_eq_fx(rdx, rdz, SKY_W); let sfy0 = gfork_gfx::sky_eq_fy(rdy, SKY_H);
     let sx0 = gfork_gfx::f_clamp(floor(sfx0), 0.0, SKY_W - 1) as! u32;
     let sy0 = gfork_gfx::f_clamp(floor(sfy0), 0.0, SKY_H - 1) as! u32;
-    let si00 = sky_idx_clamp(sx0, sy0);     let si10 = sky_idx_clamp(sx0 + 1, sy0);
-    let si01 = sky_idx_clamp(sx0, sy0 + 1); let si11 = sky_idx_clamp(sx0 + 1, sy0 + 1);
-    let sky_p = sky_bilerp_bgra(
+    let si00 = gfork_gfx::sky_idx_clamp(sx0, sy0, SKY_W, SKY_H);     let si10 = gfork_gfx::sky_idx_clamp(sx0 + 1, sy0, SKY_W, SKY_H);
+    let si01 = gfork_gfx::sky_idx_clamp(sx0, sy0 + 1, SKY_W, SKY_H); let si11 = gfork_gfx::sky_idx_clamp(sx0 + 1, sy0 + 1, SKY_W, SKY_H);
+    let sky_p = gfork_gfx::sky_bilerp_bgra(
         if si00 < sky_tex.len { sky_tex[si00] } else { 0xFF4090FF },
         if si10 < sky_tex.len { sky_tex[si10] } else { 0xFF4090FF },
         if si01 < sky_tex.len { sky_tex[si01] } else { 0xFF4090FF },
@@ -744,7 +712,7 @@ fn k_render_forky_scene(w: u32, h: u32,
         let is_clue = scene_f[tb + 5] > 1.0;
         let can_y = tgy + th + 0.55;
 
-        let st0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, tx, tgy + th * 0.68, tz, cr_t + 2.6);
+        let st0 = gfork_gfx::hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, tx, tgy + th * 0.68, tz, cr_t + 2.6);
         if st0 < 0.0 || st0 >= best_t { continue; }
         let st_max = st0 + (cr_t + 2.6) * 2.05;
         var tt = st0;
@@ -819,7 +787,7 @@ fn k_render_forky_scene(w: u32, h: u32,
             ghonk = scene_f[gb + 8]; gflash = scene_f[gb + 9];
         }
 
-        let sg0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, gx, gy + 0.72, gz, 1.32);
+        let sg0 = gfork_gfx::hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, gx, gy + 0.72, gz, 1.32);
         if sg0 < 0.0 || sg0 >= best_t { continue; }
         let sg_max = sg0 + 2.7;
         let cy = cos(gyaw); let sy = sin(gyaw);
@@ -874,7 +842,7 @@ fn k_render_forky_scene(w: u32, h: u32,
             let fl = gfork_gfx::f_max(1.0e-4, sqrt(fdx * fdx + fdy * fdy + fdz * fdz));
             fdx /= fl; fdy /= fl; fdz /= fl;
         }
-        let sf0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, fx, fy, fz, 0.88);
+        let sf0 = gfork_gfx::hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, fx, fy, fz, 0.88);
         if sf0 < 0.0 || sf0 >= best_t { continue; }
         let sf_max = sf0 + 1.8;
         let hl = sqrt(fdx * fdx + fdz * fdz);
@@ -923,7 +891,7 @@ fn k_render_forky_scene(w: u32, h: u32,
         let px_p = scene_f[pb];
         let py_p = scene_f[pb + 1] + sin(sim_t * 3.1 + pi) * 0.14;
         let pz_p = scene_f[pb + 2];
-        let sp0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, px_p, py_p, pz_p, 0.34);
+        let sp0 = gfork_gfx::hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, px_p, py_p, pz_p, 0.34);
         if sp0 > 0.0 && sp0 < best_t {
             let hx = cam_x + rdx * sp0 - px_p;
             let hy = cam_y + rdy * sp0 - py_p;
@@ -1031,12 +999,12 @@ fn k_render_forky_scene(w: u32, h: u32,
                 let rfl_y = gfork_gfx::f_abs(rdy) + 0.04;
                 let rfl_z = rdz + rnz;
                 let rfl_l = sqrt(rfl_x * rfl_x + rfl_y * rfl_y + rfl_z * rfl_z);
-                let pfx = sky_fx(rfl_x / rfl_l, rfl_z / rfl_l); let pfy = sky_fy(rfl_y / rfl_l);
+                let pfx = gfork_gfx::sky_eq_fx(rfl_x / rfl_l, rfl_z / rfl_l, SKY_W); let pfy = gfork_gfx::sky_eq_fy(rfl_y / rfl_l, SKY_H);
                 let px0 = gfork_gfx::f_clamp(floor(pfx), 0.0, SKY_W - 1) as! u32;
                 let py0 = gfork_gfx::f_clamp(floor(pfy), 0.0, SKY_H - 1) as! u32;
-                let pi00 = sky_idx_clamp(px0, py0);     let pi10 = sky_idx_clamp(px0 + 1, py0);
-                let pi01 = sky_idx_clamp(px0, py0 + 1); let pi11 = sky_idx_clamp(px0 + 1, py0 + 1);
-                let rp = sky_bilerp_bgra(
+                let pi00 = gfork_gfx::sky_idx_clamp(px0, py0, SKY_W, SKY_H);     let pi10 = gfork_gfx::sky_idx_clamp(px0 + 1, py0, SKY_W, SKY_H);
+                let pi01 = gfork_gfx::sky_idx_clamp(px0, py0 + 1, SKY_W, SKY_H); let pi11 = gfork_gfx::sky_idx_clamp(px0 + 1, py0 + 1, SKY_W, SKY_H);
+                let rp = gfork_gfx::sky_bilerp_bgra(
                     if pi00 < sky_tex.len { sky_tex[pi00] } else { 0xFF4090FF },
                     if pi10 < sky_tex.len { sky_tex[pi10] } else { 0xFF4090FF },
                     if pi01 < sky_tex.len { sky_tex[pi01] } else { 0xFF4090FF },
@@ -1228,8 +1196,7 @@ fn k_render_forky_scene(w: u32, h: u32,
                 let rx_m = rdx - 2.0 * dn * best_nx;
                 let ry_m = gfork_gfx::f_max(0.05, rdy - 2.0 * dn * best_ny);
                 let rz_m = rdz - 2.0 * dn * best_nz;
-                let mi = sky_idx_clamp(gfork_gfx::f_clamp(floor(sky_fx(rx_m, rz_m)), 0.0, SKY_W - 1) as! u32,
-                                       gfork_gfx::f_clamp(floor(sky_fy(ry_m)), 0.0, SKY_H - 1) as! u32);
+                let mi = gfork_gfx::sky_eq_idx(rx_m, ry_m, rz_m, SKY_W, SKY_H);
                 let rp = if mi < sky_tex.len { sky_tex[mi] } else { 0xFF88CCFF };
                 cr = gfork_gfx::px_r(rp) * 0.82 + 0.25;
                 cg = gfork_gfx::px_g(rp) * 0.85 + 0.26;
@@ -1255,8 +1222,7 @@ fn k_render_forky_scene(w: u32, h: u32,
             let rfl_x = rdx - 2.0 * dn * best_nx;
             let rfl_y = gfork_gfx::f_max(0.04, rdy - 2.0 * dn * best_ny);
             let rfl_z = rdz - 2.0 * dn * best_nz;
-            let fi_s = sky_idx_clamp(gfork_gfx::f_clamp(floor(sky_fx(rfl_x, rfl_z)), 0.0, SKY_W - 1) as! u32,
-                                     gfork_gfx::f_clamp(floor(sky_fy(rfl_y)), 0.0, SKY_H - 1) as! u32);
+            let fi_s = gfork_gfx::sky_eq_idx(rfl_x, rfl_y, rfl_z, SKY_W, SKY_H);
             let rp = if fi_s < sky_tex.len { sky_tex[fi_s] } else { 0xFF88CCFF };
             let spec = gfork_gfx::f_pow16(gfork_gfx::f_clamp01(rfl_x * sun_x + rfl_y * sun_y + rfl_z * sun_z));
             let cel = gfork_gfx::cel_band3(best_nx * sun_x + best_ny * sun_y + best_nz * sun_z);
@@ -1337,12 +1303,12 @@ fn k_render_forky_scene(w: u32, h: u32,
             let rfl_x = rdx - 2.0 * dn_w * wnx;
             let rfl_y = gfork_gfx::f_max(0.02, rdy - 2.0 * dn_w * wny);
             let rfl_z = rdz - 2.0 * dn_w * wnz;
-            let wfx = sky_fx(rfl_x, rfl_z); let wfy = sky_fy(rfl_y);
+            let wfx = gfork_gfx::sky_eq_fx(rfl_x, rfl_z, SKY_W); let wfy = gfork_gfx::sky_eq_fy(rfl_y, SKY_H);
             let wx0 = gfork_gfx::f_clamp(floor(wfx), 0.0, SKY_W - 1) as! u32;
             let wy0 = gfork_gfx::f_clamp(floor(wfy), 0.0, SKY_H - 1) as! u32;
-            let wi00 = sky_idx_clamp(wx0, wy0);     let wi10 = sky_idx_clamp(wx0 + 1, wy0);
-            let wi01 = sky_idx_clamp(wx0, wy0 + 1); let wi11 = sky_idx_clamp(wx0 + 1, wy0 + 1);
-            let rp = sky_bilerp_bgra(
+            let wi00 = gfork_gfx::sky_idx_clamp(wx0, wy0, SKY_W, SKY_H);     let wi10 = gfork_gfx::sky_idx_clamp(wx0 + 1, wy0, SKY_W, SKY_H);
+            let wi01 = gfork_gfx::sky_idx_clamp(wx0, wy0 + 1, SKY_W, SKY_H); let wi11 = gfork_gfx::sky_idx_clamp(wx0 + 1, wy0 + 1, SKY_W, SKY_H);
+            let rp = gfork_gfx::sky_bilerp_bgra(
                 if wi00 < sky_tex.len { sky_tex[wi00] } else { 0xFF4090FF },
                 if wi10 < sky_tex.len { sky_tex[wi10] } else { 0xFF4090FF },
                 if wi01 < sky_tex.len { sky_tex[wi01] } else { 0xFF4090FF },
@@ -1385,7 +1351,7 @@ fn k_render_forky_scene(w: u32, h: u32,
         let fx = scene_f[fb + 2]; let fy = scene_f[fb + 3]; let fz = scene_f[fb + 4];
         let age = scene_f[fb + 5];
         let rad = 0.35 + age * 1.55;
-        let sf0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, fx, fy + age * 0.45, fz, rad);
+        let sf0 = gfork_gfx::hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, fx, fy + age * 0.45, fz, rad);
         if sf0 > 0.0 && sf0 < best_t {
             let hx = cam_x + rdx * sf0 - fx;
             let hy = cam_y + rdy * sf0 - (fy + age * 0.45);
@@ -1409,7 +1375,7 @@ fn k_render_forky_scene(w: u32, h: u32,
         let hx_w = scene_f[507]; let hy_w = scene_f[508]; let hz_w = scene_f[509];
         let h_age = scene_f[510];
         let h_rad = 0.55 + h_age * 7.2;
-        let sh0 = hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, hx_w, hy_w, hz_w, h_rad);
+        let sh0 = gfork_gfx::hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, hx_w, hy_w, hz_w, h_rad);
         if sh0 > 0.0 && sh0 < best_t {
             let px_h = cam_x + rdx * sh0 - hx_w;
             let py_h = cam_y + rdy * sh0 - hy_w;
@@ -1481,8 +1447,7 @@ fn k_render_forky_scene(w: u32, h: u32,
                     let rfl_x = rdx - 2.0 * dn * wnx;
                     let rfl_y = gfork_gfx::f_max(0.06, rdy - 2.0 * dn * wny);
                     let rfl_z = rdz - 2.0 * dn * wnz;
-                    let vmi = sky_idx_clamp(gfork_gfx::f_clamp(floor(sky_fx(rfl_x, rfl_z)), 0.0, SKY_W - 1) as! u32,
-                                            gfork_gfx::f_clamp(floor(sky_fy(rfl_y)), 0.0, SKY_H - 1) as! u32);
+                    let vmi = gfork_gfx::sky_eq_idx(rfl_x, rfl_y, rfl_z, SKY_W, SKY_H);
                     let rp = if vmi < sky_tex.len { sky_tex[vmi] } else { 0xFF88CCFF };
                     let spec = gfork_gfx::f_pow16(gfork_gfx::f_clamp01(rfl_x * sun_x + rfl_y * sun_y + rfl_z * sun_z));
                     let cel = gfork_gfx::cel_band3(wnx * sun_x + wny * sun_y + wnz * sun_z);
@@ -1857,19 +1822,14 @@ fn pack_uniforms(st: const sim::ForkySim&, aspect: f32, out: f32[:]) {
     for i in 0..SCENE_F_LEN { out[i] = 0.0; }
     for ri in 0..12 { out[458 + ri * 4 + 2] = -1.0; }
 
-    let sy = sin(st.pyaw); let cy = cos(st.pyaw);
-    let sp = sin(st.ppitch); let cp = cos(st.ppitch);
-    let fwd_x = sy * cp; let fwd_y = sp; let fwd_z = -cy * cp;
-    let rgt_x = cy; let rgt_y: f32 = 0.0; let rgt_z = sy;
-    let up_x = -sy * sp; let up_y = cp; let up_z = cy * sp;
-
-    var cam_x = st.px;
-    var cam_y = st.py + 1.18;
-    var cam_z = st.pz;
+    gfork_gfx::pack_cam_basis(out, st.px, st.py + 1.18, st.pz, st.pyaw, st.ppitch);
+    let fwd_x = out[3]; let fwd_y = out[4]; let fwd_z = out[5];
+    let rgt_x = out[6]; let rgt_y = out[7]; let rgt_z = out[8];
+    let up_x  = out[9]; let up_y  = out[10]; let up_z = out[11];
     if st.third_person {
-        cam_x = st.px - fwd_x * 4.35 + rgt_x * 0.55;
-        cam_z = st.pz - fwd_z * 4.35 + rgt_z * 0.55;
-        cam_y = max(world::terrain_h(cam_x, cam_z) + 0.65, st.py + 2.05 - fwd_y * 2.2);
+        out[0] = st.px - fwd_x * 4.35 + rgt_x * 0.55;
+        out[2] = st.pz - fwd_z * 4.35 + rgt_z * 0.55;
+        out[1] = max(world::terrain_h(out[0], out[2]) + 0.65, st.py + 2.05 - fwd_y * 2.2);
     }
 
     let sun_x: f32 = SUN_X; let sun_y: f32 = SUN_Y; let sun_z: f32 = SUN_Z;
@@ -1883,10 +1843,6 @@ fn pack_uniforms(st: const sim::ForkySim&, aspect: f32, out: f32[:]) {
         sun_sy = (sy_c / sz_c) / FOV_S;
     }
 
-    out[0]  = cam_x; out[1]  = cam_y; out[2]  = cam_z;
-    out[3]  = fwd_x; out[4]  = fwd_y; out[5]  = fwd_z;
-    out[6]  = rgt_x; out[7]  = rgt_y; out[8]  = rgt_z;
-    out[9]  = up_x;  out[10] = up_y;  out[11] = up_z;
     out[12] = st.sim_time;
     out[13] = st.php;
     out[14] = st.pshield;
@@ -1995,18 +1951,6 @@ fn pack_uniforms(st: const sim::ForkySim&, aspect: f32, out: f32[:]) {
         }
     }
     out[511] = st.nn_mode;
-}
-
-fn bake_sky_once(ctx: const gpu::DeviceContext&, k_sky: const gpu::Kernel&,
-                 d_sky: const gpu::GpuBuf<u32>&) -> f32 {
-    let args: u64[4] = [
-        gpu::buf_ptr<u32>(d_sky), gpu::arg_u32((SKY_W * SKY_H) as! u32),
-        gpu::arg_u32(SKY_W as! u32), gpu::arg_u32(SKY_H as! u32),
-    ];
-    var p = gpu::begin_compute(ctx);
-    gpu::dispatch(p, k_sky, ((SKY_W + 15) / 16) as! u32, ((SKY_H + 15) / 16) as! u32, 1, 16, 16, 1, 0, args[..]);
-    let _, ms = gpu::end_compute(p);
-    return ms;
 }
 
 fn dispatch_forky_frame(ctx: const gpu::DeviceContext&,

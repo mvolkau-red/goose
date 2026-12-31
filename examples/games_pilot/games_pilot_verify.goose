@@ -16,7 +16,6 @@ import gsim;
 import render_gpu;
 import p3_ml;
 import percept;
-import ui_layout;
 import ui_futamura;
 import replay;
 
@@ -153,7 +152,7 @@ const VH: i64 = 540;
 // 3. End-to-End Live GPU + Strictly Black-Box P3 Livestream Gate!
 fn verify_live_blackbox_p3() {
     let w: i64 = VW; let h: i64 = VH; let n_frames: i64 = 24;
-    let ctx, ok_gpu = render_gpu::open_vulkan_or_best();
+    let ctx, ok_gpu = gfork_gfx::open_vulkan_or_best();
     defer gpu::close(ctx);
     assert(ok_gpu);
     let bdl = gpu_bundle(render_gpu::k_render_arena);
@@ -365,14 +364,14 @@ fn verify_pass9_match_ui_and_custom_ads() {
     ui_futamura::menu_handle_input(m, 960, 540, pb1.x + 12, pb1.y + 5, true, 0, no_ch[..], 0);
     assert(m.want_quit && !m.want_restart);
 
-    // Zero-trap `ui_layout::split_axis` degenerate bounds check (tiny span & negative gap stay inside + disjoint!)
-    let tiny_p = ui_layout::UiRect { x: 10, y: 20, w: 6, h: 12 };
-    let d_cons: ui_layout::UiConstraint[4] = [ui_layout::UiConstraint { kind: ui_layout::CON_FILL, val: 1 }; 4];
-    var d_out: ui_layout::UiRect[4] = [ui_layout::UiRect {}; 4];
-    assert(ui_layout::split_h(tiny_p, d_cons[..], 10, d_out[..]) == 4);
-    ui_layout::verify_siblings(tiny_p, d_out[..], 4);
-    assert(ui_layout::split_h(tiny_p, d_cons[..], -5, d_out[..]) == 4);
-    ui_layout::verify_siblings(tiny_p, d_out[..], 4);
+    // Zero-trap `gfork_ui::split_axis` degenerate bounds check (tiny span & negative gap stay inside + disjoint!)
+    let tiny_p = gfork_ui::UiRect { x: 10, y: 20, w: 6, h: 12 };
+    let d_cons: gfork_ui::UiConstraint[4] = [gfork_ui::UiConstraint { kind: gfork_ui::CON_FILL, val: 1 }; 4];
+    var d_out: gfork_ui::UiRect[4] = [gfork_ui::UiRect {}; 4];
+    assert(gfork_ui::split_h(tiny_p, d_cons[..], 10, d_out[..]) == 4);
+    gfork_ui::verify_siblings(tiny_p, d_out[..], 4);
+    assert(gfork_ui::split_h(tiny_p, d_cons[..], -5, d_out[..]) == 4);
+    gfork_ui::verify_siblings(tiny_p, d_out[..], 4);
 
     // Replay Player Transport Bar: click Ad-Embed Hood ON/OFF toggle + timeline scrubber + speed + play/pause!
     let rh = ui_futamura::replay_slot_px(3, 960, 540);
@@ -423,7 +422,7 @@ fn verify_pass9_match_ui_and_custom_ads() {
 //    0/129,600 det diffs, non-zero OKLab residual) + Sinkhorn-mHC TRM-16 P3 temporal hysteresis & mutant!
 fn verify_shared_tinymlp_and_mhc_hysteresis() {
     // 4A. Shared `gfork_gfx::k_tinymlp_oklab` GPU ad-relight kernel determinism + non-vacuity check
-    let ctx, ok_gpu = render_gpu::open_vulkan_or_best();
+    let ctx, ok_gpu = gfork_gfx::open_vulkan_or_best();
     defer gpu::close(ctx);
     assert(ok_gpu);
     let b_nn = gpu_bundle(gfork_gfx::k_tinymlp_oklab);

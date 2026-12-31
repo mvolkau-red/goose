@@ -5,7 +5,7 @@
 // automated visual-quality regression auditing!
 namespace percept;
 
-import std, math;
+import std, math, gfork_opt;
 
 struct OkLab {
     l: f64 = 0.0,
@@ -90,33 +90,6 @@ pure fn oklab_to_rgb(lab: const OkLab&) -> f64, f64, f64 {
     return lin_to_srgb(lr), lin_to_srgb(lg), lin_to_srgb(lb);
 }
 
-// Polarity-aware APCA-W3 (`SAPC 0.0.98G-4g`) perceptual lightness contrast `Lc` in [-108, +106].
-pure fn apca_y(r: f64, g: f64, b: f64) -> f64 {
-    let lr = srgb_to_lin(r);
-    let lg = srgb_to_lin(g);
-    let lb = srgb_to_lin(b);
-    let y = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb;
-    if y <= 0.022 { return y + exp(log(max(0.022 - y, 1e-12)) * 1.414); }
-    return y;
-}
-
-pure fn apca_lc(fg_r: f64, fg_g: f64, fg_b: f64, bg_r: f64, bg_g: f64, bg_b: f64) -> f64 {
-    let yt = apca_y(fg_r, fg_g, fg_b);
-    let yb = apca_y(bg_r, bg_g, bg_b);
-    if abs(yb - yt) < 0.0005 { return 0.0; }
-    if yb > yt {
-        // Dark ink on light background (positive Lc)
-        let sapc = (exp(log(max(yb, 1e-9)) * 0.56) - exp(log(max(yt, 1e-9)) * 0.57)) * 1.14;
-        if sapc < 0.1 { return 0.0; }
-        return (sapc - 0.027) * 100.0;
-    } else {
-        // Light ink on dark background (negative Lc)
-        let sapc = (exp(log(max(yb, 1e-9)) * 0.65) - exp(log(max(yt, 1e-9)) * 0.62)) * 1.14;
-        if sapc > -0.1 { return 0.0; }
-        return (sapc + 0.027) * 100.0;
-    }
-}
-
 // Machado (2009) severe deuteranopia simulation -> OKLab perceptual distance `Delta-E` (`dm-style` target >= 0.085!)
 pure fn machado_deuteranopia_de(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
     let lr1 = srgb_to_lin(r1); let lg1 = srgb_to_lin(g1); let lb1 = srgb_to_lin(b1);
@@ -165,7 +138,7 @@ fn audit_frame_perception(p3_fb: const u32[:], gbuf: const u32[:], matte: const 
             if sid >= 6 && sid <= 9 {
                 let bgp = p3_fb[max(0, y - 14) * w + max(0, x - 14)];
                 let br = bgra_r(bgp); let bg_ = bgra_g(bgp); let bb = bgra_b(bgp);
-                bot_lc_sum += abs(apca_lc(pr, pg, pb, br, bg_, bb));
+                bot_lc_sum += abs(gfork_opt::vis_apca_lc(pr, pg, pb, br, bg_, bb));
                 bot_de_sum += machado_deuteranopia_de(pr, pg, pb, br, bg_, bb);
                 bot_n += 1;
             } else if mv == 1 {
@@ -174,7 +147,7 @@ fn audit_frame_perception(p3_fb: const u32[:], gbuf: const u32[:], matte: const 
                 if matte[ay * w + x] == 0 {
                     let bgp = p3_fb[ay * w + x];
                     let br = bgra_r(bgp); let bg_ = bgra_g(bgp); let bb = bgra_b(bgp);
-                    ad_lc_sum += abs(apca_lc(pr, pg, pb, br, bg_, bb));
+                    ad_lc_sum += abs(gfork_opt::vis_apca_lc(pr, pg, pb, br, bg_, bb));
                     ad_n += 1;
                 }
             } else if is_fg == 0 && sid == 0 {
@@ -217,7 +190,7 @@ fn audit_frame_perception(p3_fb: const u32[:], gbuf: const u32[:], matte: const 
         hy += 2;
     }
     if hud_hi_n > 0 && hud_lo_n > 0 {
-        out.hud_apca_lc = abs(apca_lc(
+        out.hud_apca_lc = abs(gfork_opt::vis_apca_lc(
             hud_hi_r / hud_hi_n, hud_hi_g / hud_hi_n, hud_hi_b / hud_hi_n,
             hud_lo_r / hud_lo_n, hud_lo_g / hud_lo_n, hud_lo_b / hud_lo_n));
     }
