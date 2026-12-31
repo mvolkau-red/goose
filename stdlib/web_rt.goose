@@ -6,7 +6,7 @@
 //   - HTTP/1.1 (`KnownHeaders`, `BodyPort`, `ChunkPort`, `gzip`) + HTTP/2 (`H2Req`, `H2_DATA` buffering,
 //     `WINDOW_UPDATE`, multiplexed H2 SSE) + optional TLS 1.3 ALPN/kTLS (`--tls-cert`/`--tls-key`)
 //   - Async SQLite WAL `writer_actor` with Linux `eventfd` wakeup (zero busy-spin) & Tier-1 `GOOSE_DEV_LISTEN_FD` handoff.
-import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, blake3, sim, storage_sim, gfork_core, crypto, secret, tls_crypto, log, metrics, gzip, zstd, brotli, sqlite, slot_pool, dictionary, json;
+import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, blake3, sim, storage_sim, gfork_core, crypto, secret, tls_crypto, log, metrics, gzip, zstd, brotli, sqlite, slot_pool, dictionary, json, spec;
 
 namespace web_rt;
 
@@ -3154,6 +3154,486 @@ fn inject_h1<F>(raw_req: const u8[:], out_resp: u8[>..]&,
     return inject_h1_ctx(ctx, raw_req, out_resp, enable_gz, max_body_bytes) { c => F(c); };
 }
 
+// ---- `53C-TEST-STORY-WEB-AUTH`: Socket-Free HTTP/1.1 & HTTP/2 `TestClient` + Race-Free Live Server Handles ----
+
+const READY_PORT_NONE: i64 = -2;
+
+struct LiveServerReady {
+    port:       i64 = 0,
+    wake_ring:  i64 = 0,
+    worker_tid: i64 = -1,
+}
+
+struct LiveServerStop {
+    code: i64 = 1,
+}
+
+fn wait_live_server_ready(timeout_ms: i64 = 5000) -> LiveServerReady, bool {
+    return mget<LiveServerReady>(timeout_ms);
+}
+
+fn stop_live_server(srv: LiveServerReady) {
+    if srv.worker_tid >= 0 { mput(srv.worker_tid, LiveServerStop { code: 1 }); }
+    if srv.wake_ring > 0 { io_ring::wake(srv.wake_ring); }
+}
+
+pure fn is_h1_tchar_name(nm: const u8[:]) -> bool {
+    if nm.len == 0 { return false; }
+    for b in nm {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+                 b == '-' || b == '_' || b == '.' || b == '!' || b == '#' || b == '$' ||
+                 b == '%' || b == '&' || b == '\'' || b == '*' || b == '+' || b == '^' ||
+                 b == '`' || b == '|' || b == '~';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+fn h2_stage_from_h2req(ctx: Ctx&, body: const u8[:]) {
+    ctx.h2_from_buf = true;
+    ctx.h2_in_method.clear(); ctx.h2_in_method.append(http::h2_req_method(ctx.h2_req));
+    ctx.h2_in_path.clear(); ctx.h2_in_path.append(http::h2_req_path(ctx.h2_req));
+    ctx.h2_in_query.clear(); ctx.h2_in_query.append(http::h2_req_query(ctx.h2_req));
+    ctx.h2_in_auth.clear(); ctx.h2_in_auth.append(http::h2_req_auth(ctx.h2_req));
+    ctx.h2_in_traceparent.clear(); ctx.h2_in_traceparent.append(http::h2_req_traceparent(ctx.h2_req));
+    ctx.h2_in_gfork_lsn.clear(); ctx.h2_in_gfork_lsn.append(http::h2_req_gfork_lsn(ctx.h2_req));
+    ctx.h2_in_last_event_id.clear(); ctx.h2_in_last_event_id.append(http::h2_req_last_event_id(ctx.h2_req));
+    ctx.h2_in_cookie.clear(); ctx.h2_in_cookie.append(http::h2_req_cookie(ctx.h2_req));
+    ctx.h2_in_origin.clear(); ctx.h2_in_origin.append(http::h2_req_origin(ctx.h2_req));
+    ctx.h2_in_sec_fetch_site.clear(); ctx.h2_in_sec_fetch_site.append(http::h2_req_sec_fetch_site(ctx.h2_req));
+    ctx.h2_in_host.clear(); ctx.h2_in_host.append(http::h2_req_host(ctx.h2_req));
+    ctx.h2_in_if_none_match.clear(); ctx.h2_in_if_none_match.append(http::h2_req_if_none_match(ctx.h2_req));
+    ctx.h2_in_range.clear(); ctx.h2_in_range.append(http::h2_req_range(ctx.h2_req));
+    ctx.h2_in_body.clear(); ctx.h2_in_body.append(body);
+}
+
+// Socket-free HTTP/2 request injector: encodes real HPACK HEADERS (RFC 7541 §6.2.2 literal without indexing)
+// + stages optional `body` into `ctx.h2_in_body`, decodes via `http::hpack_decode_req`, invokes `F(ctx)`,
+// and strictly parses all emitted H2 HEADERS + DATA response frames.
+fn inject_h2_ctx<F>(ctx: Ctx&, method: const u8[:], path: const u8[:], body: const u8[:],
+                    extra_headers: const u8[:], out_status: i64&, out_body: u8[>..]&,
+                    out_hdr_buf: u8[>..]&, out_n_off: i64[>..]&, out_n_len: i64[>..]&,
+                    out_v_off: i64[>..]&, out_v_len: i64[>..]&, sid: u32 = 1,
+                    authority: const u8[:] = "", enable_gz: bool = false) -> bool {
+    out_status = 0;
+    out_body.clear();
+    out_hdr_buf.clear();
+    out_n_off.clear(); out_n_len.clear();
+    out_v_off.clear(); out_v_len.clear();
+
+    var hblk: u8[>..] = [];
+    http::hpack_encode_request(hblk, method, path);
+    if authority.len > 0 {
+        if !http::valid_http_field_val(authority) { return false; }
+        http::hpack_encode_int(hblk, 1, 4, 0); // RFC 7541 static index 1 = `:authority` (before regular headers!)
+        http::hpack_encode_str(hblk, authority);
+    }
+    // Encode any `\r\n` or `\n`-delimited `Name: Value` headers strictly as RFC 7541 §6.2.2 literal fields.
+    if extra_headers.len > 0 {
+        var lo_nm: u8[>..] = [];
+        var hdr_ok = true;
+        each_split(extra_headers, '\n') { ln_r =>
+            if hdr_ok {
+                var ln = ln_r;
+                if ln.len > 0 && ln[ln.len - 1] == '\r' { ln = ln[..ln.len - 1]; }
+                if ln.len > 0 {
+                    let col = find_byte(ln, ':');
+                    if col <= 0 {
+                        hdr_ok = false;
+                    } else {
+                        let nm = trim(ln[..col]);
+                        let val = trim(ln[col + 1..]);
+                        if !is_h1_tchar_name(nm) || !http::valid_http_field_val(val) {
+                            hdr_ok = false;
+                        } else {
+                            lo_nm.clear();
+                            for ch in nm { lo_nm.push(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }); }
+                            hblk.push(0x00); // RFC 7541 §6.2.2 Literal Header Field without Indexing - New Name
+                            http::hpack_encode_str(hblk, lo_nm[..]);
+                            http::hpack_encode_str(hblk, val);
+                        }
+                    }
+                }
+            }
+        };
+        if !hdr_ok { return false; }
+    }
+
+    var wire: u8[>..] = [];
+    let hdr_flags: u8 = if body.len == 0 { http::H2_FLAG_END_HEADERS | http::H2_FLAG_END_STREAM }
+                        else { http::H2_FLAG_END_HEADERS };
+    http::h2_write_frame(wire, http::H2_HEADERS, hdr_flags, sid, hblk[..]);
+    var fh = http::H2FrameHeader {};
+    let n_hdr = http::h2_read_frame(wire[..], 0, fh);
+    if n_hdr != wire.len || fh.ftype != http::H2_HEADERS { return false; }
+
+    var htbl = http::HpackTable { .. };
+    ctx.h2_req = http::H2Req { .. };
+    if !http::hpack_decode_req(htbl, wire[9..9 + fh.length], ctx.h2_req) { return false; }
+
+    ctx.wbuf.clear();
+    ctx.rx_view_ptr = 0; ctx.rx_view_len = 0;
+    ctx.auth_off = 0; ctx.auth_len = 0;
+    ctx.quit_req = false;
+    ctx.enable_gz = enable_gz;
+    ctx.accept_enc = if enable_gz { ctx.h2_req.accept_enc } else { http::ENC_NONE };
+    ctx.is_h2 = true;
+    ctx.h2_flow_on = false;
+    ctx.h2_fast_win = -1;
+    ctx.h2_sid = sid;
+    ctx.h2_has_body = false;
+    ctx.h2_no_end_stream = false;
+    if body.len > 0 { h2_stage_from_h2req(ctx, body); } else { ctx.h2_from_buf = false; }
+    ctx.keep_alive = true;
+    ctx.gfork_lsn = 0;
+    ctx.conn_fd = 0;
+    ctx.conn_sidx = 0;
+    ctx.conn_gen = 1;
+    ctx.close_after = false;
+    ctx.paused = false;
+    ctx.upgrade_mode = CONN_HTTP;
+    ctx.last_status = 0;
+    ctx.is_head = (method == "HEAD");
+    F(ctx);
+    if !ctx.paused && ctx.last_status > 0 { record_metrics_status(ctx.w_metrics, ctx.last_status as i64); }
+
+    // Strictly parse all emitted H2 HEADERS + DATA frames from `ctx.wbuf` (fail closed on truncated/malformed frames).
+    var rtbl = http::HpackTable { .. };
+    var pos: i64 = 0;
+    var rfh = http::H2FrameHeader {};
+    var got_hdr = false;
+    while pos < ctx.wbuf.len {
+        let got = http::h2_read_frame(ctx.wbuf[..], pos, rfh);
+        if got <= 0 { return false; }
+        let pay = ctx.wbuf[pos + 9..pos + 9 + rfh.length];
+        if rfh.ftype == http::H2_HEADERS && rfh.stream_id == sid {
+            got_hdr = true;
+            let h_start = out_n_off.len;
+            if !http::hpack_decode_block(rtbl, pay, out_hdr_buf, out_n_off, out_n_len, out_v_off, out_v_len) {
+                return false;
+            }
+            for hi in h_start..out_n_off.len {
+                let nm = out_hdr_buf[out_n_off[hi]..out_n_off[hi] + out_n_len[hi]];
+                if nm == ":status" {
+                    let sv = out_hdr_buf[out_v_off[hi]..out_v_off[hi] + out_v_len[hi]];
+                    let st_i, ok_s = parse_int(sv);
+                    if ok_s { out_status = st_i; }
+                }
+            }
+        } else if rfh.ftype == http::H2_DATA && rfh.stream_id == sid {
+            out_body.append(pay);
+        }
+        pos += got;
+    }
+    return got_hdr && out_status > 0;
+}
+
+root struct TestClient {
+    host:           u8[>..] = [],
+    cookie:         u8[>..] = [],
+    bearer:         u8[>..] = [],
+    dpop:           u8[>..] = [],
+    origin:         u8[>..] = [],
+    sec_fetch_site: u8[>..] = [],
+    gfork_lsn:      u64     = 0,
+    last_ctx_lsn:   u64     = 0,
+    enable_gz:      bool    = false,
+    use_h2:         bool    = false,
+    next_h2_sid:    u32     = 1,
+    auto_cookies:   bool    = true,
+}
+
+root struct TestRes {
+    status:    i64      = 0,
+    raw:       u8[>..]  = [],
+    body:      u8[>..]  = [],
+    hdr_buf:   u8[>..]  = [],
+    n_off:     i64[>..] = [],
+    n_len:     i64[>..] = [],
+    v_off:     i64[>..] = [],
+    v_len:     i64[>..] = [],
+    is_h2:     bool     = false,
+    gfork_lsn: u64      = 0,
+    ok:        bool     = false,
+}
+
+fn test_client_init(c: TestClient&, host: const u8[:] = "test.local", use_h2: bool = false) {
+    c.host.clear(); c.host.append(host);
+    c.cookie.clear(); c.bearer.clear(); c.dpop.clear();
+    c.origin.clear(); c.sec_fetch_site.clear();
+    c.gfork_lsn = 0; c.last_ctx_lsn = 0;
+    c.enable_gz = false; c.use_h2 = use_h2;
+    c.next_h2_sid = 1; c.auto_cookies = true;
+}
+
+fn test_client_set_bearer(c: TestClient&, tok: const u8[:]) {
+    c.bearer.clear(); c.bearer.append(tok);
+}
+
+fn test_client_set_dpop(c: TestClient&, proof: const u8[:]) {
+    c.dpop.clear(); c.dpop.append(proof);
+}
+
+fn test_client_set_cookie(c: TestClient&, cookie_val: const u8[:]) {
+    c.cookie.clear(); c.cookie.append(cookie_val);
+}
+
+fn test_client_set_lsn(c: TestClient&, lsn: u64) {
+    c.gfork_lsn = lsn;
+}
+
+fn test_client_same_origin(c: TestClient&, orig: const u8[:] = "") {
+    c.origin.clear();
+    if orig.len > 0 { c.origin.append(orig); }
+    else { format(c.origin, "https://", if c.host.len > 0 { c.host[..] } else { "test.local" }); }
+    c.sec_fetch_site.clear();
+    c.sec_fetch_site.append("same-origin");
+}
+
+fn test_res_header(res: const TestRes&, name: const u8[:]) -> const u8[:], bool {
+    for i in 0..res.n_off.len {
+        let nm = res.hdr_buf[res.n_off[i]..res.n_off[i] + res.n_len[i]];
+        if eq_ignore_ascii_case(nm, name) {
+            return res.hdr_buf[res.v_off[i]..res.v_off[i] + res.v_len[i]], true;
+        }
+    }
+    return "", false;
+}
+
+fn test_res_json<T>(res: const TestRes&, out: T&) -> bool {
+    let ok, _ = json::decode<T>(res.body[..], out);
+    return ok;
+}
+
+// Upserts or clears one `Set-Cookie` header in `c.cookie` (`name=val; name2=val2`).
+// Deletes `name` when value is empty or `Max-Age <= 0` (matching RFC 6265 / BFF logout semantics!).
+fn test_client_apply_set_cookie(c: TestClient&, sc: const u8[:]) {
+    let semi = find_byte(sc, ';');
+    let head = trim(if semi >= 0 { sc[..semi] } else { sc });
+    let eq = find_byte(head, '=');
+    if eq <= 0 { return; }
+    let nm = trim(head[..eq]);
+    let val = trim(head[eq + 1..]);
+    if nm.len == 0 { return; }
+    var should_del = (val.len == 0);
+    if !should_del && semi >= 0 {
+        each_split(sc[semi + 1..], ';') { attr_r =>
+            let attr = trim(attr_r);
+            let ae = find_byte(attr, '=');
+            if ae > 0 && eq_ignore_ascii_case(trim(attr[..ae]), "max-age") {
+                let ma, ok_m = parse_int(trim(attr[ae + 1..]));
+                if ok_m && ma <= 0 { should_del = true; }
+            }
+        };
+    }
+    var rebuilt: u8[>..] = [];
+    if c.cookie.len > 0 {
+        each_split(c.cookie[..], ';') { part_r =>
+            let part = trim(part_r);
+            let pe = find_byte(part, '=');
+            if pe > 0 && trim(part[..pe]) != nm {
+                if rebuilt.len > 0 { rebuilt.append("; "); }
+                rebuilt.append(part);
+            }
+        };
+    }
+    if !should_del {
+        if rebuilt.len > 0 { rebuilt.append("; "); }
+        rebuilt.append(nm);
+        rebuilt.push('=');
+        rebuilt.append(val);
+    }
+    c.cookie.clear();
+    c.cookie.append(rebuilt[..]);
+}
+
+// Parses an H1 response for `test_call`, supporting standard `Content-Length`, `HEAD` (0 wire body bytes),
+// and `Transfer-Encoding: chunked` (including open live SSE streams without trailing `0\r\n\r\n`).
+fn parse_h1_test_response(raw: const u8[:], is_head: bool, res: TestRes&) -> bool {
+    if !is_head {
+        var h1_resp = http::Response {};
+        if http::parse_response(raw, h1_resp) > 0 {
+            res.status = h1_resp.status;
+            res.body.append(http::resp_body(raw, h1_resp));
+            res.hdr_buf.append(raw[0..h1_resp.body_off]);
+            for h in h1_resp.headers {
+                res.n_off.push(h.name_off); res.n_len.push(h.name_len);
+                res.v_off.push(h.val_off);  res.v_len.push(h.val_len);
+            }
+            return true;
+        }
+    }
+    let hdr_end = find_bytes(raw, "\r\n\r\n");
+    if hdr_end < 12 || !starts_with(raw, "HTTP/1.") { return false; }
+    let sp = find_byte(raw[..hdr_end], ' ');
+    if sp < 0 || sp + 4 > hdr_end { return false; }
+    let st_i, ok_s = parse_int(raw[sp + 1..sp + 4]);
+    if !ok_s || st_i < 100 || st_i > 599 { return false; }
+    res.status = st_i;
+    res.hdr_buf.append(raw[0..hdr_end + 4]);
+    var is_chunked = false;
+    let first_nl = find_bytes(raw[..hdr_end], "\r\n");
+    if first_nl >= 0 {
+        var p = first_nl + 2;
+        while p < hdr_end {
+            let nl_rel = find_bytes(raw[p..hdr_end], "\r\n");
+            let e = if nl_rel >= 0 { p + nl_rel } else { hdr_end };
+            let col = find_byte(raw[p..e], ':');
+            if col > 0 {
+                let n_off = p;
+                let n_len = col;
+                var vs = p + col + 1;
+                while vs < e && (raw[vs] == ' ' || raw[vs] == '\t') { vs += 1; }
+                var ve = e;
+                while ve > vs && (raw[ve - 1] == ' ' || raw[ve - 1] == '\t') { ve -= 1; }
+                res.n_off.push(n_off); res.n_len.push(n_len);
+                res.v_off.push(vs);    res.v_len.push(ve - vs);
+                if eq_ignore_ascii_case(raw[n_off..n_off + n_len], "transfer-encoding") &&
+                   eq_ignore_ascii_case(raw[vs..ve], "chunked") {
+                    is_chunked = true;
+                }
+            }
+            p = e + 2;
+        }
+    }
+    if is_head { return true; }
+    if !is_chunked { return false; }
+    // Decode RFC 9112 chunked frames (tolerates open live SSE stream without trailing `0\r\n\r\n`).
+    var cp = hdr_end + 4;
+    while cp < raw.len {
+        let crlf = find_bytes(raw[cp..], "\r\n");
+        if crlf < 0 { return false; }
+        let sz_line = raw[cp..cp + crlf];
+        let semi = find_byte(sz_line, ';');
+        let hex_s = trim(if semi >= 0 { sz_line[..semi] } else { sz_line });
+        if hex_s.len == 0 { return false; }
+        var csz: i64 = 0;
+        for ch in hex_s {
+            var d: i64 = -1;
+            if ch >= '0' && ch <= '9' { d = ch - '0'; }
+            else if ch >= 'a' && ch <= 'f' { d = 10 + (ch - 'a'); }
+            else if ch >= 'A' && ch <= 'F' { d = 10 + (ch - 'A'); }
+            else { return false; }
+            if csz > 0x0FFFFFFF { return false; }
+            csz = csz * 16 + d;
+        }
+        cp = cp + crlf + 2;
+        if csz == 0 { break; }
+        if cp + csz + 2 > raw.len || raw[cp + csz] != '\r' || raw[cp + csz + 1] != '\n' { return false; }
+        res.body.append(raw[cp..cp + csz]);
+        cp = cp + csz + 2;
+    }
+    return true;
+}
+
+fn test_call<F>(c: TestClient&, method: const u8[:], path: const u8[:], res: TestRes&,
+                body: const u8[:] = "", content_type: const u8[:] = "",
+                extra_headers: const u8[:] = "") -> bool {
+    res.status = 0; res.raw.clear(); res.body.clear();
+    res.hdr_buf.clear(); res.n_off.clear(); res.n_len.clear();
+    res.v_off.clear(); res.v_len.clear();
+    res.is_h2 = c.use_h2; res.gfork_lsn = 0; res.ok = false;
+    let host_s: const u8[:] = if c.host.len > 0 { c.host[..] } else { "test.local" };
+    // Fail closed on empty/CTL/space `path` or CR/LF/CTL in any header value (blocks H1 assert/smuggling & guarantees H1/H2 parity).
+    if path.len == 0 { return false; }
+    for pb in path { if pb <= 0x20 || pb >= 0x7F { return false; } }
+    if !is_h1_tchar_name(method) || !http::valid_http_field_val(host_s) ||
+       !http::valid_http_field_val(c.cookie[..]) || !http::valid_http_field_val(c.bearer[..]) ||
+       !http::valid_http_field_val(c.dpop[..]) || !http::valid_http_field_val(c.origin[..]) ||
+       !http::valid_http_field_val(c.sec_fetch_site[..]) || !http::valid_http_field_val(content_type) {
+        return false;
+    }
+    var hdrs: u8[>..] = [];
+    if c.cookie.len > 0 { format(hdrs, "Cookie: ", c.cookie[..], "\r\n"); }
+    if c.bearer.len > 0 {
+        if c.dpop.len > 0 { format(hdrs, "Authorization: DPoP ", c.bearer[..], "\r\nDPoP: ", c.dpop[..], "\r\n"); }
+        else { format(hdrs, "Authorization: Bearer ", c.bearer[..], "\r\n"); }
+    } else if c.dpop.len > 0 {
+        format(hdrs, "DPoP: ", c.dpop[..], "\r\n");
+    }
+    if c.gfork_lsn > 0 { format(hdrs, "X-Gfork-LSN: ", c.gfork_lsn, "\r\n"); }
+    if c.origin.len > 0 { format(hdrs, "Origin: ", c.origin[..], "\r\n"); }
+    if c.sec_fetch_site.len > 0 { format(hdrs, "Sec-Fetch-Site: ", c.sec_fetch_site[..], "\r\n"); }
+    var eff_host: u8[>..] = [];
+    eff_host.append(host_s);
+    var extra_has_host = false;
+    if extra_headers.len > 0 {
+        var extra_ok = true;
+        each_split(extra_headers, '\n') { ln_r =>
+            if extra_ok {
+                var ln = ln_r;
+                if ln.len > 0 && ln[ln.len - 1] == '\r' { ln = ln[..ln.len - 1]; }
+                if ln.len > 0 {
+                    let col = find_byte(ln, ':');
+                    if col <= 0 {
+                        extra_ok = false;
+                    } else {
+                        let nm = trim(ln[..col]);
+                        let val = trim(ln[col + 1..]);
+                        if !is_h1_tchar_name(nm) || !http::valid_http_field_val(val) {
+                            extra_ok = false;
+                        } else if eq_ignore_ascii_case(nm, "host") {
+                            if extra_has_host { extra_ok = false; }
+                            else { extra_has_host = true; eff_host.clear(); eff_host.append(val); }
+                        } else {
+                            format(hdrs, nm, ": ", val, "\r\n");
+                        }
+                    }
+                }
+            }
+        };
+        if !extra_ok { return false; }
+    }
+    var ctx = Ctx { .. };
+    if c.use_h2 {
+        if content_type.len > 0 { format(hdrs, "content-type: ", content_type, "\r\n"); }
+        let sid = c.next_h2_sid;
+        c.next_h2_sid += 2;
+        res.ok = inject_h2_ctx(ctx, method, path, body, hdrs[..], res.status, res.body,
+                               res.hdr_buf, res.n_off, res.n_len, res.v_off, res.v_len,
+                               sid, eff_host[..], c.enable_gz) { cx => F(cx); };
+        if ctx.wbuf.len > 0 { res.raw.append(ctx.wbuf[..]); }
+    } else {
+        var wire: u8[>..] = [];
+        http::write_request(wire, method, path, eff_host[..], body, content_type, hdrs[..], true);
+        let n_in = inject_h1_ctx(ctx, wire[..], res.raw, c.enable_gz) { cx => F(cx); };
+        if n_in > 0 && res.raw.len > 0 {
+            res.ok = parse_h1_test_response(res.raw[..], method == "HEAD", res);
+        }
+    }
+    c.last_ctx_lsn = ctx.gfork_lsn;
+    if res.ok {
+        if c.auto_cookies {
+            for hi in 0..res.n_off.len {
+                let hnm = res.hdr_buf[res.n_off[hi]..res.n_off[hi] + res.n_len[hi]];
+                if eq_ignore_ascii_case(hnm, "set-cookie") {
+                    test_client_apply_set_cookie(c, res.hdr_buf[res.v_off[hi]..res.v_off[hi] + res.v_len[hi]]);
+                }
+            }
+        }
+        let lsn_v, has_lsn = test_res_header(res, "X-Gfork-LSN");
+        if has_lsn {
+            let lv, ok_l = parse_ascii_uint(trim(lsn_v));
+            if ok_l && lv > 0 {
+                res.gfork_lsn = lv;
+                if res.gfork_lsn > c.gfork_lsn { c.gfork_lsn = res.gfork_lsn; }
+            }
+        }
+    }
+    return res.ok;
+}
+
+// Scenario-aware overload: dispatches via `test_call` AND auto-narrates `client -> api` trace edge!
+fn test_call_ctx<F>(sc: spec::ScenarioCtx&, c: TestClient&, method: const u8[:], path: const u8[:],
+                    res: TestRes&, body: const u8[:] = "", content_type: const u8[:] = "",
+                    extra_headers: const u8[:] = "") -> bool {
+    let ok = test_call(c, method, path, res, body, content_type, extra_headers) { cx => F(cx); };
+    var lbl: u8[>..] = [];
+    format(lbl, method, " ", path, " -> ", res.status, if c.use_h2 { " (h2)" } else { "" });
+    spec::scenario_when(sc, "client", "api", lbl[..]);
+    return ok;
+}
+
 // ============================================================================
 // Tier 1 Linear Response Handle (`linear web_rt::Ctx&` / `linear WebRes`)
 // ============================================================================
@@ -4279,7 +4759,8 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                                             peer_tids: const i64[:] = [],
                                             pin_workers: bool = false,
                                             reuseport_cpu_cbpf: bool = false,
-                                            n_workers: i64 = 1) {
+                                            n_workers: i64 = 1,
+                                            ready_port_tid: i64 = READY_PORT_NONE) {
     if pin_workers { let _ = pin_thread(wid); }
     var ctx = Ctx {
         wid:      wid, reply_tid: reply_tid, writer_tid: writer_tid, db_engine: db_engine,
@@ -4340,6 +4821,9 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     }
     let max_h2_drain = max(16384, min(H2_MAX_DRAIN_BYTES_DEF, tx_cap - 16384));
     let bound_port = io_ring::local_port(ring);
+    if unlikely(ready_port_tid >= -1) {
+        mput(ready_port_tid, LiveServerReady { port: bound_port, wake_ring: ring, worker_tid: worker_id() });
+    }
     if wid == 0 {
         let _ = dev_signal_ready();
         print("READY ", bound_port, " backend=", io_ring::backend_name(ring),
@@ -5243,6 +5727,10 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     }
 
     while running {
+        if unlikely(ready_port_tid >= -1) {
+            let _, got_stop = mpoll<LiveServerStop>();
+            if got_stop { running = false; break; }
+        }
         if !ctx.draining && signal_fired() != 0 {
             ctx.draining = true;
             // Stage 53B (WireLab M8): Stop accepting new connections immediately & send H2 GOAWAY(NO_ERROR)!
@@ -5644,6 +6132,10 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                     }
                 }
             } else if k == io_ring::EV_WAKE {
+                if unlikely(ready_port_tid >= -1) {
+                    let _, got_stop = mpoll<LiveServerStop>();
+                    if got_stop { running = false; break; }
+                }
                 apply_gfork_wake();
             } else if k == io_ring::EV_CLOSE {
                 if sidx >= 0 && sidx < slots.len && slots[sidx].gen == g {
@@ -5677,10 +6169,10 @@ fn serve_worker_loop<F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i
                         tls_cert_path: const u8[:] = "", tls_key_path: const u8[:] = "",
                         tls_ca_path: const u8[:] = "", peer_tids: const i64[:] = [],
                         pin_workers: bool = false, reuseport_cpu_cbpf: bool = false,
-                        n_workers: i64 = 1) {
+                        n_workers: i64 = 1, ready_port_tid: i64 = READY_PORT_NONE) {
     if enable_gz {
-        serve_worker_proactor<true>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns, tls_cert_path, tls_key_path, tls_ca_path, peer_tids, pin_workers, reuseport_cpu_cbpf, n_workers) { c => F(c); };
+        serve_worker_proactor<true>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns, tls_cert_path, tls_key_path, tls_ca_path, peer_tids, pin_workers, reuseport_cpu_cbpf, n_workers, ready_port_tid) { c => F(c); };
     } else {
-        serve_worker_proactor<false>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns, tls_cert_path, tls_key_path, tls_ca_path, peer_tids, pin_workers, reuseport_cpu_cbpf, n_workers) { c => F(c); };
+        serve_worker_proactor<false>(wid, reply_tid, host, req_port, writer_tid, db_path, use_db, allow_quit, db_engine, 0, tls_ctx, max_conns, tls_cert_path, tls_key_path, tls_ca_path, peer_tids, pin_workers, reuseport_cpu_cbpf, n_workers, ready_port_tid) { c => F(c); };
     }
 }

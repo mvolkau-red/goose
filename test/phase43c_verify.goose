@@ -1033,23 +1033,15 @@ thread_fn mock_idp_server(args: MockIdpArgs) {
         } else if starts_with(rx[..], "GET /jwks") {
             format(body, "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"kid\":\"k1\",\"x\":\"", args.jwk_x, "\"}]}");
         } else if starts_with(rx[..], "POST /token") {
-            // Mint a real Ed25519-signed ID Token bound to `expected_nonce`!
+            // Mint a real Ed25519-signed ID Token bound to `expected_nonce` via canonical `oidc::make_jws_compact`!
             let hdr_j = "{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"k1\"}";
             var pay_j: u8[>..] = [];
             format(pay_j,
                    "{\"iss\":\"", iss, "\",\"sub\":\"user-43c\",\"aud\":\"app-43c\",",
                    "\"nonce\":\"", args.expected_nonce, "\",\"iat\":", args.now_sec,
                    ",\"exp\":", args.now_sec + 3600, ",\"org_id\":\"org-43c\"}");
-            var sign_in: u8[>..] = [];
-            base64::encode_url(sign_in, hdr_j);
-            sign_in.push('.');
-            base64::encode_url(sign_in, pay_j[..]);
-            var sig: u8[>..] = [];
-            let _ = tls_crypto::jws_sign(tls_crypto::JwsAlg.Ed25519, args.priv_pem[..], sign_in[..], sig);
             var id_tok: u8[>..] = [];
-            id_tok.append(sign_in[..]);
-            id_tok.push('.');
-            base64::encode_url(id_tok, sig[..]);
+            let _ = oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, args.priv_pem[..], hdr_j, pay_j[..], id_tok);
             format(body, "{\"id_token\":\"", id_tok, "\",\"access_token\":\"at-43c\",\"refresh_token\":\"rt-43c\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
         }
         var resp: u8[>..] = [];
@@ -1062,22 +1054,14 @@ thread_fn mock_idp_server(args: MockIdpArgs) {
 }
 
 fn test_10_oidc_live_bff_and_idp_http() -> bool {
-    // Generate real Ed25519 keypair + extract raw 32-byte JWK public `x` from PEM SPKI!
+    // Generate real Ed25519 keypair + extract raw 32-byte JWK public `x` via canonical `oidc::ed25519_pub_raw32_from_pem`!
     var priv_pem: u8[>..] = [];
     var pub_pem: u8[>..] = [];
     assert(tls_crypto::keygen_pem(tls_crypto::ALG_ED25519, priv_pem, pub_pem) == 1);
-    var b64_clean: u8[>..] = [];
-    let p_nl = find(pub_pem[..], "\n");
-    let p_end = find(pub_pem[..], "-----END");
-    assert(p_nl >= 0 && p_end > p_nl);
-    for i in p_nl + 1..p_end {
-        let c = pub_pem[i];
-        if c != '\r' && c != '\n' && c != ' ' { b64_clean.push(c); }
-    }
-    var pub_spki: u8[>..] = [];
-    assert(base64::decode(pub_spki, b64_clean[..]) && pub_spki.len >= 32);
+    var pub_raw32: u8[32] = [0; 32];
+    assert(oidc::ed25519_pub_raw32_from_pem(pub_pem[..], pub_raw32));
     var jwk_x: u8[>..] = [];
-    base64::encode_url(jwk_x, pub_spki[pub_spki.len - 32..]);
+    base64::encode_url(jwk_x, pub_raw32[..]);
 
     let lfd, ok_l = tcp::listen("127.0.0.1", 0);
     assert(ok_l && lfd >= 0);

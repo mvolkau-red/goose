@@ -10,8 +10,8 @@
 import std, os, fs, tcp, http, io_ring, crypto, tls_crypto, gfork_core, slot_pool, web_rt;
 
 struct TlsSrvArgs {
-    port:    i64,
-    tls_ctx: i64,
+    ready_tid: i64,
+    tls_ctx:   i64,
 }
 
 fn test_route(c: web_rt::Ctx&) {
@@ -36,17 +36,10 @@ fn test_route(c: web_rt::Ctx&) {
 
 thread_fn tls_server_worker(_unused: i64) {
     let a = mget<TlsSrvArgs>();
-    web_rt::serve_worker_loop(0, -1, "127.0.0.1", a.port, -1, "", false, true, false, a.tls_ctx, 0, 2048) { c =>
+    web_rt::serve_worker_loop(0, -1, "127.0.0.1", 0, -1, "", false, true, false, a.tls_ctx, 0, 2048,
+                              "", "", "", [], false, false, 1, a.ready_tid) { c =>
         test_route(c);
     };
-}
-
-fn pick_free_port() -> i64 {
-    let probe = io_ring::ring_new(8, 8, 4096);
-    assert(io_ring::listen(probe, "127.0.0.1", 0, false) >= 0);
-    let port = io_ring::local_port(probe);
-    io_ring::ring_free(probe);
-    return port;
 }
 
 fn tls_cli_connect(port: i64, cctx: const tls_crypto::TlsCtx&, alpn: const u8[:],
@@ -185,11 +178,12 @@ fn test_2_potato_scale_invariants() {
     slots[200] = web_rt::ConnSlot { fd: 200, gen: 2, last_rx_sec: 18, seen_data: true, .. }; // Fresh alive
     slots[250] = web_rt::ConnSlot { fd: 250, gen: 3, last_rx_sec: 1, seen_data: false, .. }; // Slowloris expired
     var h2p = bitmap_pool<web_rt::H2ConnState> {};
+    let no_ws: i32[0] = [];
     var cur: i64 = 0;
     var ev: i64[>..] = [];
     var evicted: i64[>..] = [];
     for _ in 0..4 {
-        web_rt::sweep_idle_conns_chunk_cold(slots, h2p, 20, 10, 60, cur, ev);
+        web_rt::sweep_idle_conns_chunk_cold(slots, h2p, no_ws[..], 20, 10, 60, cur, ev);
         for si in ev { evicted.push(si); }
     }
     assert(cur == 0);
@@ -223,9 +217,11 @@ fn test_3_live_unified_tls_proactor() {
     assert(tls_ctx != 0);
     defer web_rt::tls_ctx_free(tls_ctx);
 
-    let port = pick_free_port();
     let srv = thread_spawn(tls_server_worker, 0);
-    assert(mput(srv, TlsSrvArgs { port: port, tls_ctx: tls_ctx }));
+    assert(mput(srv, TlsSrvArgs { ready_tid: -1, tls_ctx: tls_ctx }));
+    let ready, ok_r = web_rt::wait_live_server_ready(5000);
+    assert(ok_r && ready.port > 0);
+    let port = ready.port;
 
     let cctx, ok_ctx = tls_crypto::ctx_client(false, true, "", "", "");
     assert(ok_ctx);

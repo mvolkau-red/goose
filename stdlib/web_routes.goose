@@ -341,6 +341,11 @@ recursive fn ct_emit_mp_trie(out: u8[>..]&, mp_meths: const csr::CsrBytes&, mp_p
     }
 }
 
+pure fn ct_is_web_ctx_ty(ty: const u8[:]) -> bool {
+    let t = ct_trim(ty);
+    return t == "web_rt::Ctx&" || t == "const web_rt::Ctx&" || t == "Ctx&" || t == "const Ctx&";
+}
+
 fn emit_router(enable_metrics: bool = false) {
     let pool = decl_pool();
     let rnotes = notes<web::Route>(pool);
@@ -351,10 +356,36 @@ fn emit_router(enable_metrics: bool = false) {
     var di = DeclIndex {};
     decl_index_build(di, pool[..], [], [], fns[..], params[..], [], all_notes[..]);
 
-    let has_extract_root = di_find_fn_exact(di, pool[..], fns[..], "oidc_extract_viewer") >= 0;
-    let has_extract_ns   = di_find_fn_exact(di, pool[..], fns[..], "oidc::oidc_extract_viewer") >= 0;
+    // O(1) short-name bucket lookup for 1-arg `oidc_extract_viewer(ctx: web_rt::Ctx&)`:
+    // precedence: root > `oidc::oidc_extract_viewer` > unique `ns::oidc_extract_viewer`.
+    var has_extract_root = false;
+    var has_extract_oidc = false;
+    var extract_ns_name: const u8[:] = pool[..0];
+    var extract_ns_count: i64 = 0;
+    if di.fn_short_head.len > 0 {
+        var cur = di.fn_short_head[(ptrhash_fnv1a("oidc_extract_viewer") & di.fn_mask) as i64];
+        while cur >= 0 {
+            if (fns[cur].flags & (DECL_EXTERN | DECL_GENERIC | DECL_THREAD)) == 0 {
+                let fnm = decl_str(pool, fns[cur].name);
+                if ct_short_name(fnm) == "oidc_extract_viewer" {
+                    let p_lo, p_hi = di_fn_params(di, cur);
+                    if p_hi - p_lo == 1 && ct_is_web_ctx_ty(decl_str(pool, params[di.prm_idx[p_lo]].ty)) {
+                        if fnm == "oidc_extract_viewer" { has_extract_root = true; }
+                        else if fnm == "oidc::oidc_extract_viewer" { has_extract_oidc = true; }
+                        else { extract_ns_name = fnm; extract_ns_count += 1; }
+                    }
+                }
+            }
+            cur = di.fn_short_next[cur];
+        }
+    }
+    if !has_extract_root && !has_extract_oidc && extract_ns_count > 1 {
+        abort("web platform: multiple namespaced `oidc_extract_viewer(ctx: web_rt::Ctx&)` definitions found; define a single root `oidc_extract_viewer`");
+    }
     let extract_fn: const u8[:] = if has_extract_root { "oidc_extract_viewer" }
-                                  else if has_extract_ns { "oidc::oidc_extract_viewer" } else { "" };
+                                  else if has_extract_oidc { "oidc::oidc_extract_viewer" }
+                                  else if extract_ns_count == 1 { extract_ns_name }
+                                  else { "" };
     let has_ryw_wait     = di_find_fn_exact(di, pool[..], fns[..], "web_ryw_wait_lsn") >= 0;
     let has_cur_lsn      = di_find_fn_exact(di, pool[..], fns[..], "web_current_lsn") >= 0;
 
@@ -503,12 +534,13 @@ fn emit_router(enable_metrics: bool = false) {
                 }
                 bcode.append("if ctx.dbr_on && !ctx.shed_tracked { ctx.dbr_seq += 1; if !ilp::dbr_admit(ctx.dbr_rope, path, ctx.dbr_priority_hi, ctx.dbr_seq) { http::abort_response(port); web_rt::send_503_retry_after(ctx, ctx.wbuf, 1, \"overloaded\"); return; } } ");
                 format(bcode, "let __v, __vok = ", extract_fn, "(ctx); if !__vok || oidc::viewer_sub(__v).len == 0 { web_rt::send_401_cold(ctx, port); return; } ");
-                if has_ryw_wait {
-                    bcode.append("let __rlsn = web_rt::req_gfork_lsn(ctx); if __rlsn > 0 { web_ryw_wait_lsn(__rlsn); } ");
-                }
-                if has_cur_lsn {
-                    bcode.append("if ctx.gfork_lsn == 0 { ctx.gfork_lsn = web_current_lsn(); } ");
-                }
+            }
+            // `53C-TEST-STORY-WEB-AUTH`: Honor `X-Gfork-LSN` RYW wait & stamp across ALL route arities (1, 2, & 3)!
+            if has_ryw_wait {
+                bcode.append("let __rlsn = web_rt::req_gfork_lsn(ctx); if __rlsn > 0 { web_ryw_wait_lsn(__rlsn); } ");
+            }
+            if has_cur_lsn {
+                bcode.append("if ctx.gfork_lsn == 0 { ctx.gfork_lsn = web_current_lsn(); } ");
             }
             if hfile.len > 0 && hline > 0 {
                 bcode.push('\n');

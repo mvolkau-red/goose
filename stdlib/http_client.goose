@@ -951,9 +951,7 @@ fn now_mono() -> time::MonoNs {
     return time::clock_mono(sc);
 }
 
-fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
-                  opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
-                  is_cross_origin_redir: bool, method_rewritten_get: bool, resp: Response&) {
+fn reset_response(resp: Response&, url: const u8[:] = "") {
     resp.ok = false;
     resp.transport_err = false;
     resp.status = 0;
@@ -963,7 +961,13 @@ fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], 
     resp.headers.clear();
     resp.body.clear();
     resp.final_url.clear();
-    resp.final_url.append(url);
+    if url.len > 0 { resp.final_url.append(url); }
+}
+
+fn send_http_once(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
+                  opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
+                  is_cross_origin_redir: bool, method_rewritten_get: bool, resp: Response&) {
+    reset_response(resp, url);
 
     let max_body = if opts.max_response_bytes < 0 { 0 }
                    else if opts.max_response_bytes > 1073741824 { 1073741824 }
@@ -1419,6 +1423,148 @@ fn request(method: const u8[:], url: const u8[:], hdrs: const Header[:], body: c
     request_ctx(method, url, hdrs, body, opts, ctx, cache, resp);
 }
 
+// Shared RFC 9110 §15.4 + SSRF + HTTPS-downgrade + cross-origin redirect validator used by BOTH
+// real-socket `request_ctx_core` and zero-WireMock `request_with_transport`.
+// Returns: 0 = final response (not a redirect), 1 = follow redirect (`cur_*` updated), -1 = blocked/error in `resp`.
+fn advance_redirect_hop(opts: const RequestOpts&, use_net_cap: bool, net: const cap::Net&,
+                        have_orig: bool, orig_pu: const ParsedUrl&, hops: i64&,
+                        cur_url: u8[>..]&, cur_method: u8[>..]&, cur_body: u8[>..]&,
+                        cross_origin: bool&, method_rewritten_get: bool&, resp: Response&) -> i64 {
+    let is_redir = resp.status == 301 || resp.status == 302 || resp.status == 303 ||
+                   resp.status == 307 || resp.status == 308;
+    if !is_redir { return 0; }
+    var loc: u8[>..] = [];
+    if !get_header(resp.headers[..], "location", loc) || loc.len == 0 { return 0; }
+    if hops >= opts.max_redirects {
+        resp.ok = false; resp.err.clear(); resp.err.append("too many redirects");
+        return -1;
+    }
+    var cur_pu = ParsedUrl {};
+    var cur_err: u8[>..] = [];
+    if !parse_url_any(cur_url[..], opts.allow_local, cur_pu, cur_err) {
+        resp.ok = false; resp.err.clear(); resp.err.append(cur_err[..]);
+        return -1;
+    }
+    var next_url: u8[>..] = [];
+    resolve_redirect_url(cur_pu, loc[..], next_url);
+    var npu = ParsedUrl {};
+    var nerr: u8[>..] = [];
+    if !parse_url_any(next_url[..], opts.allow_local, npu, nerr) {
+        resp.ok = false; resp.err.clear(); resp.err.append(nerr[..]);
+        return -1;
+    }
+    if use_net_cap && !cap::net_check(net, npu.host[..], npu.port) {
+        resp.ok = false; resp.err.clear(); resp.err.append("cap::Net denied redirect host");
+        return -1;
+    }
+    // Always refuse `https:// -> http://` downgrade redirects BEFORE public->local check (accurate diagnostics!).
+    if cur_pu.is_https && !npu.is_https {
+        resp.ok = false; resp.err.clear(); resp.err.append("blocked HTTPS to HTTP downgrade redirect");
+        return -1;
+    }
+    // `53A-SEC-P0` (WEB-06): NEVER allow public -> local/private redirect even when `allow_local == true`!
+    if is_public_to_local_redirect(cur_url[..], next_url[..], opts.allow_local) {
+        resp.ok = false; resp.err.clear(); resp.err.append("blocked public-to-local redirect");
+        return -1;
+    }
+    if have_orig &&
+       (npu.is_https != orig_pu.is_https || npu.port != orig_pu.port ||
+        !eq_ignore_ascii_case(npu.host[..], orig_pu.host[..])) {
+        cross_origin = true;
+    }
+    // Method & body rewrite per RFC 9110 §15.4 + cross-origin body-leak guard.
+    if resp.status == 303 && cur_method[..] != "GET" && cur_method[..] != "HEAD" {
+        cur_method.clear(); cur_method.append("GET"); cur_body.clear();
+        method_rewritten_get = true;
+    } else if (resp.status == 301 || resp.status == 302) && cur_method[..] == "POST" {
+        cur_method.clear(); cur_method.append("GET"); cur_body.clear();
+        method_rewritten_get = true;
+    } else if cross_origin && cur_body.len > 0 {
+        resp.ok = false; resp.err.clear(); resp.err.append("refusing cross-origin body redirect");
+        return -1;
+    }
+    cur_url.clear(); cur_url.append(next_url[..]);
+    hops += 1;
+    return 1;
+}
+
+// `53C-TEST-STORY-WEB-AUTH`: Zero-WireMock outbound HTTP transport hook with FULL SSRF, downgrade,
+// method/header/framing validation, cross-origin header-stripping, and RFC 9110 §15.4 redirect-loop parity!
+// Dispatches each hop to `F(cur_method, cur_url, eff_hdrs, cur_body, resp)` with 0 sockets.
+fn request_with_transport<F>(method: const u8[:], url: const u8[:], hdrs: const Header[:],
+                             body: const u8[:], opts: const RequestOpts&, resp: Response&) {
+    reset_response(resp, url);
+    if !is_http_token(method) { resp.err.append("invalid HTTP method"); return; }
+    var cur_url: u8[>..] = [];
+    cur_url.append(url);
+    var cur_method: u8[>..] = [];
+    cur_method.append(method);
+    var cur_body: u8[>..] = [];
+    cur_body.append(body);
+    var orig_pu = ParsedUrl {};
+    var orig_err: u8[>..] = [];
+    if !parse_url_any(url, opts.allow_local, orig_pu, orig_err) {
+        resp.err.append(orig_err[..]);
+        return;
+    }
+    var cross_origin = false;
+    var method_rewritten_get = false;
+    var hops: i64 = 0;
+    var eff_hdrs: Header[>..] = [];
+    let dummy_net = cap::Net {};
+    loop {
+        reset_response(resp, cur_url[..]);
+        eff_hdrs.clear();
+        for h in hdrs {
+            if !is_http_token(h.name) || !is_valid_header_value(h.value) {
+                resp.err.append("invalid header name or CR/LF/CTL in header value");
+                return;
+            }
+            if eq_ignore_ascii_case(h.name, "host") || eq_ignore_ascii_case(h.name, "connection") ||
+               eq_ignore_ascii_case(h.name, "transfer-encoding") || eq_ignore_ascii_case(h.name, "content-length") {
+                resp.err.append("caller cannot override framing header (Host/Connection/Transfer-Encoding/Content-Length)");
+                return;
+            }
+            if cross_origin &&
+               (eq_ignore_ascii_case(h.name, "authorization") ||
+                eq_ignore_ascii_case(h.name, "proxy-authorization") ||
+                eq_ignore_ascii_case(h.name, "cookie")) {
+                continue;
+            }
+            if method_rewritten_get && eq_ignore_ascii_case(h.name, "content-type") {
+                continue;
+            }
+            eff_hdrs.push(h);
+        }
+        F(cur_method[..], cur_url[..], eff_hdrs[..], cur_body[..], resp);
+        if !resp.ok { return; }
+        if advance_redirect_hop(opts, false, dummy_net, true, orig_pu, hops,
+                                cur_url, cur_method, cur_body,
+                                cross_origin, method_rewritten_get, resp) != 1 {
+            return;
+        }
+    }
+}
+
+// Circuit-breaker + deterministic `time::MonoNs` (`SimClock`) wrapper around `request_with_transport<F>`!
+fn request_with_transport_cb<F>(cb: CircuitBreaker&, now: time::MonoNs,
+                                method: const u8[:], url: const u8[:], hdrs: const Header[:],
+                                body: const u8[:], opts: const RequestOpts&, resp: Response&) -> bool {
+    if !cb_allow(cb, now) {
+        reset_response(resp, url);
+        resp.transport_err = true;
+        resp.err.append("circuit breaker open");
+        return false;
+    }
+    request_with_transport(method, url, hdrs, body, opts, resp) { m, u, hs, b, r => F(m, u, hs, b, r); };
+    if resp.ok && resp.status >= 200 && resp.status < 500 {
+        cb_record_success(cb);
+    } else {
+        cb_record_failure(cb, now);
+    }
+    return resp.ok;
+}
+
 fn request_ctx_core(use_pool: bool, use_net_cap: bool, net: const cap::Net&,
                     method: const u8[:], url: const u8[:], hdrs: const Header[:], body: const u8[:],
                     opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
@@ -1433,10 +1579,7 @@ fn request_ctx_core(use_pool: bool, use_net_cap: bool, net: const cap::Net&,
     var orig_err: u8[>..] = [];
     let have_orig = parse_url_any(url, opts.allow_local, orig_pu, orig_err);
     if use_net_cap && (!have_orig || !cap::net_check(net, orig_pu.host[..], orig_pu.port)) {
-        resp.ok = false;
-        resp.transport_err = false;
-        resp.status = 0;
-        resp.err.clear();
+        reset_response(resp, url);
         resp.err.append(if !have_orig { orig_err[..] } else { "cap::Net denied target host" });
         return;
     }
@@ -1453,80 +1596,11 @@ fn request_ctx_core(use_pool: bool, use_net_cap: bool, net: const cap::Net&,
                            cross_origin, method_rewritten_get, resp);
         }
         if !resp.ok { return; }
-        let is_redir = resp.status == 301 || resp.status == 302 || resp.status == 303 ||
-                       resp.status == 307 || resp.status == 308;
-        if !is_redir { return; }
-        var loc: u8[>..] = [];
-        if !get_header(resp.headers[..], "location", loc) || loc.len == 0 { return; }
-        if hops >= opts.max_redirects {
-            resp.ok = false;
-            resp.err.clear();
-            resp.err.append("too many redirects");
+        if advance_redirect_hop(opts, use_net_cap, net, have_orig, orig_pu, hops,
+                                cur_url, cur_method, cur_body,
+                                cross_origin, method_rewritten_get, resp) != 1 {
             return;
         }
-        var cur_pu = ParsedUrl {};
-        var cur_err: u8[>..] = [];
-        if !parse_url_any(cur_url[..], opts.allow_local, cur_pu, cur_err) {
-            resp.ok = false;
-            resp.err.clear();
-            resp.err.append(cur_err[..]);
-            return;
-        }
-        var next_url: u8[>..] = [];
-        resolve_redirect_url(cur_pu, loc[..], next_url);
-        var npu = ParsedUrl {};
-        var nerr: u8[>..] = [];
-        if !parse_url_any(next_url[..], opts.allow_local, npu, nerr) {
-            resp.ok = false;
-            resp.err.clear();
-            resp.err.append(nerr[..]);
-            return;
-        }
-        if use_net_cap && !cap::net_check(net, npu.host[..], npu.port) {
-            resp.ok = false;
-            resp.err.clear();
-            resp.err.append("cap::Net denied redirect host");
-            return;
-        }
-        // `53A-SEC-P0` (WEB-06): NEVER allow public -> local/private redirect even when `allow_local == true`!
-        if is_public_to_local_redirect(cur_url[..], next_url[..], opts.allow_local) {
-            resp.ok = false;
-            resp.err.clear();
-            resp.err.append("blocked public-to-local redirect");
-            return;
-        }
-        // Always refuse `https:// -> http://` downgrade redirects (even in `allow_local` mode).
-        if cur_pu.is_https && !npu.is_https {
-            resp.ok = false;
-            resp.err.clear();
-            resp.err.append("blocked HTTPS to HTTP downgrade redirect");
-            return;
-        }
-        if have_orig &&
-           (npu.is_https != orig_pu.is_https || npu.port != orig_pu.port ||
-            !eq_ignore_ascii_case(npu.host[..], orig_pu.host[..])) {
-            cross_origin = true;
-        }
-        // Method & body rewrite per RFC 9110 §15.4 + cross-origin body-leak guard.
-        if resp.status == 303 && cur_method[..] != "GET" && cur_method[..] != "HEAD" {
-            cur_method.clear();
-            cur_method.append("GET");
-            cur_body.clear();
-            method_rewritten_get = true;
-        } else if (resp.status == 301 || resp.status == 302) && cur_method[..] == "POST" {
-            cur_method.clear();
-            cur_method.append("GET");
-            cur_body.clear();
-            method_rewritten_get = true;
-        } else if cross_origin && cur_body.len > 0 {
-            resp.ok = false;
-            resp.err.clear();
-            resp.err.append("refusing cross-origin body redirect");
-            return;
-        }
-        cur_url.clear();
-        cur_url.append(next_url[..]);
-        hops += 1;
     }
 }
 
@@ -1742,10 +1816,7 @@ fn send_http_once_pooled(method: const u8[:], url: const u8[:], hdrs: const Head
                          opts: const RequestOpts&, ctx: const CancelCtx&, cache: DnsCache&,
                          pool: HttpConnPool&, is_cross_origin_redir: bool, method_rewritten_get: bool,
                          resp: Response&) {
-    resp.ok = false; resp.transport_err = false; resp.status = 0;
-    resp.headers.clear(); resp.body.clear(); resp.err.clear();
-    resp.final_url.clear(); resp.final_url.append(url);
-    resp.ttfb_ms = 0; resp.total_ms = 0;
+    reset_response(resp, url);
     let now0 = now_mono();
     if is_cancelled(ctx, now0) { resp.transport_err = true; resp.err.append("request cancelled/expired"); return; }
     if !is_http_token(method) { resp.err.append("invalid HTTP method"); return; }

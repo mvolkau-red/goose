@@ -163,19 +163,23 @@ fn verify_arrow_pgwire_oracle() {
 }
 
 fn verify_oidc_cap_secret_ws_html_sm() {
-    // 4. OIDC JWKS + DPoP replay shield + BFF `<1 ms` BCL session revoke
-    var sk: u8[>..] = []; var pk: u8[>..] = [];
-    assert(tls_crypto::keygen_ed25519(sk, pk) == 1);
-    defer secure_zero(sk[..]);
+    // 4. Real-crypto `oidc::TestIdp` JWKS + DPoP-bound token & replay shield + BFF `<1 ms` BCL session revoke
+    var tidp = oidc::TestIdp {};
+    assert(oidc::test_idp_new(tidp, "https://idp.acme.example", "gw-k1"));
+    defer oidc::test_idp_zeroize(tidp);
     var jwks_c = oidc::jwks_cache_new();
-    var snap = oidc::JwksSnapshot {};
-    assert(oidc::jwks_add_key(snap, "gw-k1", oidc::JwksKeyKind.Ed25519, pk[..]));
-    assert(oidc::jwks_publish(jwks_c, snap) >= 1);
+    assert(oidc::jwks_publish(jwks_c, tidp.jwks) >= 1);
     var dpop_c = oidc::dpop_replay_new();
     var jkt: u8[>..] = [];
     let now_w = time::wall_from_sec(1735000000);
     let now_m = time::MonoNs { ns: 1000 * time::NS_PER_MS };
     assert(!oidc::verify_dpop_proof("not.a.jwt", "POST", "https://gw.example/api", "tok", oidc::ALG_FAPI20_MASK, now_w, now_m, 60, dpop_c, jkt));
+    var at_jwt: u8[>..] = []; var dp_jwt: u8[>..] = [];
+    assert(oidc::test_idp_mint_dpop_pair(tidp, "gw-user", "gw-api", "POST", "https://gw.example/api", now_w.sec, at_jwt, dp_jwt));
+    var dp_claims = oidc::OidcClaims {};
+    assert(oidc::verify_dpop_bound_access_token(at_jwt[..], dp_jwt[..], tidp.jwks, "https://idp.acme.example", "gw-api",
+                                                "POST", "https://gw.example/api", oidc::IdpAdapter.StandardOidc, oidc::ALG_FAPI20_MASK,
+                                                now_w, now_m, 60, 300, dpop_c, dp_claims));
     var kv = gfork_kv::GforkKV {}; var core = gfork_core::GforkCore {}; var dev = storage_sim::SimBlockDev {}; var s = sim::Sim {};
     assert(gfork_kv::kv_open_sim(kv, core, dev, s, gfork_kv::KvConfig { ordered: true, .. }));
     var sid_tok: u8[>..] = []; var fam_tok: u8[>..] = [];

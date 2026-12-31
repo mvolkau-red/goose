@@ -35,8 +35,9 @@ fn tcp_send_recv_all(port: i64, req: const u8[:], out: u8[>..]&, timeout_ms: i64
     return out.len > 0;
 }
 
-thread_fn wirelab_test_server(req_port: i64) {
-    web_rt::serve_worker_proactor<false>(0, -1, "127.0.0.1", req_port, -1, "", false, true, 0, 10, 0, 64) { c =>
+thread_fn wirelab_test_server(ready_tid: i64) {
+    web_rt::serve_worker_proactor<false>(0, -1, "127.0.0.1", 0, -1, "", false, true, 0, 10, 0, 64,
+                                         "", "", "", [], false, false, 1, ready_tid) { c =>
         let port = http::open_response(c.conn_fd);
         let p = web_rt::path(c);
         if p == "/quit" {
@@ -56,15 +57,6 @@ thread_fn wirelab_test_server(req_port: i64) {
             web_rt::send_bytes(c, port, c.wbuf, 404, "text/plain", "nope");
         }
     };
-}
-
-fn find_free_port() -> i64 {
-    let lfd, ok = tcp::listen("127.0.0.1", 0);
-    assert(ok);
-    let p, okp = tcp::local_port(lfd);
-    let _ = tcp::close(lfd);
-    assert(okp && p > 0);
-    return p;
 }
 
 fn test_wirelab_m1_phaseclock_and_m9_ws() {
@@ -114,18 +106,13 @@ fn test_wirelab_m1_phaseclock_and_m9_ws() {
 }
 
 fn test_wirelab_live_http_h2() {
-    let port = find_free_port();
-    let tid = thread_spawn(wirelab_test_server, port);
-    // Wait for server bind
-    var up = false;
+    let tid = thread_spawn(wirelab_test_server, -1);
+    let ready, ok_r = web_rt::wait_live_server_ready(5000);
+    assert(ok_r && ready.port > 0);
+    let port = ready.port;
     var resp: u8[>..] = [];
-    for _ in 0..40 {
-        if tcp_send_recv_all(port, "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp, 200) {
-            up = true; break;
-        }
-        sleep_ms(25);
-    }
-    assert(up && find_bytes(resp[..], "200 OK") >= 0 && find_bytes(resp[..], "hello") >= 0);
+    assert(tcp_send_recv_all(port, "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp, 2000));
+    assert(find_bytes(resp[..], "200 OK") >= 0 && find_bytes(resp[..], "hello") >= 0);
 
     // M3: 20 KiB POST (>16 KiB RemBuf -> cold big_rem staging) -> 200 OK with exact 20480B echo!
     var body20k: u8[>..] = [];

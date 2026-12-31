@@ -64,7 +64,17 @@ pure fn evolve(s: AuctionLot, o: LotOut) -> AuctionLot {
     return AuctionLot { id: s.id, phase: if o.closed { LotPhase.Closed } else { s.phase }, reserve_price: s.reserve_price, highest_bid: o.next_bid, highest_bidder: o.next_bidder };
 }
 
-fn oidc_extract_viewer(ctx: web_rt::Ctx&) -> oidc::VerifiedViewer, bool { let _ = ctx; return oidc::empty_viewer(), false; }
+// Live real-crypto OIDC viewer extractor (`53C-TEST-STORY-WEB-AUTH`): verifies signed Bearer JWTs
+// through unmodified `oidc::verify_bearer_viewer` against the active JWKS snapshot (0 auth bypasses!).
+var g_auction_jwks = oidc::JwksSnapshot {};
+var g_auction_now_sec: i64 = 1735000000;
+
+fn oidc_extract_viewer(ctx: web_rt::Ctx&) -> oidc::VerifiedViewer, bool {
+    let auth = web_rt::req_header(ctx, "authorization");
+    if auth.len == 0 || g_auction_jwks.n_keys == 0 { return oidc::empty_viewer(), false; }
+    return oidc::verify_bearer_viewer(auth, g_auction_jwks, "https://idp.auction.local",
+                                      "live-auction", time::wall_from_sec(g_auction_now_sec));
+}
 
 @public #web::sse("/lots/:id/stream", true, "LotBoard")
 fn http_lot_stream(r: linear WebRes) { web_rt::text(r, 200, "sse-ready"); }
@@ -201,6 +211,33 @@ fn run_auction(mode: const u8[:], stream: sse::SharedStream&) -> i64 {
     }
     let _jwks = oidc_default_jwks_cache();
     assert(clamp_bid_floor(-50) == 0 && clamp_bid_floor(50000) == 50000 && AuctionLot_verb_id("bid") == 0);
+
+    // `53C-TEST-STORY-WEB-AUTH`: Socket-free real-crypto HTTP/H2 route tests over `#web::post` & `#web::sse`!
+    var tidp = oidc::TestIdp {};
+    assert(oidc::test_idp_new(tidp, "https://idp.auction.local", "auc-k1"));
+    defer oidc::test_idp_zeroize(tidp);
+    g_auction_jwks = tidp.jwks;
+    g_auction_now_sec = 1735000000;
+    var tc = web_rt::TestClient {};
+    web_rt::test_client_init(tc, "auction.local", false);
+    web_rt::test_client_same_origin(tc);
+    var tres = web_rt::TestRes {};
+    // 1. Public `#web::sse` route succeeds without auth (`200`).
+    assert(web_rt::test_call(tc, "GET", "/lots/1/stream", tres) { c => __web_dispatch(c); });
+    assert(tres.status == 200 && tres.body[..] == "sse-ready");
+    // 2. Authenticated `#web::post` rejects unauthenticated caller (`401`).
+    assert(web_rt::test_call(tc, "POST", "/lots/1/bid", tres, "{\"amount\":65000}", "application/json") { c => __web_dispatch(c); });
+    assert(tres.status == 401);
+    // 3. Real Ed25519 JWT minted by `oidc::TestIdp` passes unmodified `verify_jwt` -> `200`.
+    var bidder_jwt: u8[>..] = [];
+    assert(oidc::test_idp_mint_jwt(tidp, "bidder-42", "live-auction", g_auction_now_sec, bidder_jwt, 3600, "", "sid-42", "acme"));
+    web_rt::test_client_set_bearer(tc, bidder_jwt[..]);
+    assert(web_rt::test_call(tc, "POST", "/lots/1/bid", tres, "{\"amount\":65000}", "application/json") { c => __web_dispatch(c); });
+    assert(tres.status == 200 && tres.body[..] == "bid-recorded");
+    // 4. Key rotation / revoked JWKS rejects old token (`401`).
+    g_auction_jwks = oidc::JwksSnapshot {};
+    assert(web_rt::test_call(tc, "POST", "/lots/1/bid", tres, "{\"amount\":70000}", "application/json") { c => __web_dispatch(c); });
+    assert(tres.status == 401);
 
     // Stage 53B (Pack 4 Reactive): KeyedDeltaRing late-join + ZSetSubHub fast/slow + TenantPushRouter private bids + cap::Fs/Net + /_dash!
     var dring = sse::KeyedDeltaRing {};

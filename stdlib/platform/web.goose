@@ -94,19 +94,53 @@ fn entry_test(p: Params) {
     let pool = decl_pool();
     let fns = decl_fns();
     let params = decl_params();
+    let note_vals = decl_note_vals();
     var has_param: bool[>..] = [];
     has_param.resize(fns.len, false);
     for pr in params { if pr.fn_ >= 0 && pr.fn_ < has_param.len { has_param[pr.fn_] = true; } }
+    var has_spec_scens = false;
+    for nv in note_vals {
+        let tn = decl_str(pool, nv.type_name);
+        if tn == "spec::ScenarioNote" || tn == "ScenarioNote" { has_spec_scens = true; break; }
+    }
+    var has_spec_runner = false;
+    var has_spec_run = false;
+    for i in 0..fns.len {
+        let nm = decl_str(pool, fns[i].name);
+        if nm == "test_spec_scenarios" { has_spec_runner = true; }
+        else if nm == "spec_run_scenarios" { has_spec_run = true; }
+        if has_spec_runner && has_spec_run { break; }
+    }
     var out: u8[>..] = [];
-    out.append("fn main() {\n    var __ran: i64 = 0;\n");
+    if has_spec_scens && !has_spec_runner {
+        out.append("#import spec;\n");
+        out.append("#insert(whole_program, assemble) #run spec::wire_models();\n");
+        out.append("#check #run spec::check_annotations();\n");
+    }
+    out.append("fn main() {\n    let __argv = args();\n    var __flt: const u8[:] = \"\";\n");
+    out.append("    if __argv.len > 1 { __flt = __argv[1]; }\n");
+    if p.db {
+        out.append("    let __test_db = sqlite::open(\":memory:\");\n");
+        out.append("    assert(__test_db != 0);\n");
+        out.append("    defer sqlite::close(__test_db);\n");
+        out.append("    __web_init_db(__test_db);\n");
+    }
+    out.append("    var __ran: i64 = 0;\n");
     for i in 0..fns.len {
         if (fns[i].flags & (DECL_EXTERN | DECL_GENERIC | DECL_THREAD)) != 0 || has_param[i] { continue; }
         let nm = decl_str(pool, fns[i].name);
-        if nm.len >= 5 && nm[..5] == "test_" {
+        let base = ct_short_name(nm);
+        if base.len >= 5 && base[..5] == "test_" {
             emit_line_dir(out, decl_str(pool, fns[i].file), fns[i].line);
-            format(out, "    ", nm, "();\n    __ran += 1;\n");
+            format(out, "    if __flt.len == 0 || find(\"", nm, "\", __flt) >= 0 { ", nm, "(); __ran += 1; }\n");
             emit_line_reset(out);
         }
+    }
+    if has_spec_scens && !has_spec_runner {
+        out.append("    if __flt.len == 0 || find(\"test_spec_scenarios\", __flt) >= 0 { ::test_spec_scenarios(); __ran += 1; }\n");
+        out.append("    else { assert(::spec_run_scenarios(__flt)); }\n");
+    } else if has_spec_scens && has_spec_runner && has_spec_run {
+        out.append("    if __flt.len > 0 && find(\"test_spec_scenarios\", __flt) < 0 { assert(::spec_run_scenarios(__flt)); }\n");
     }
     out.append("    print(\"web entry_test: \", __ran, \" passed\");\n}\n");
     emit(out[..]);

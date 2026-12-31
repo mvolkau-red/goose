@@ -146,17 +146,7 @@ pure fn spec_temp(st: const OidcBffState&, idx: i64, is_q: bool) -> bool {
 
 fn mint_test_jwt(alg: oidc::JwksKeyKind, priv_pem: const u8[:], hdr_json: const u8[:],
                  pay_json: const u8[:], out: u8[>..]&) -> bool {
-    var signing: u8[>..] = [];
-    base64::encode_url(signing, hdr_json);
-    signing.push('.');
-    base64::encode_url(signing, pay_json);
-    var sig: u8[>..] = [];
-    if !tls_crypto::jws_sign(oidc::alg_to_tls(alg), priv_pem, signing[..], sig) { return false; }
-    out.clear();
-    out.append(signing[..]);
-    out.push('.');
-    base64::encode_url(out, sig[..]);
-    return true;
+    return oidc::make_jws_compact(oidc::alg_to_tls(alg), priv_pem, hdr_json, pay_json, out);
 }
 
 fn mint_unsigned_jwt(hdr_json: const u8[:], pay_json: const u8[:], sig_raw: const u8[:], out: u8[>..]&) {

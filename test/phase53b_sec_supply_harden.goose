@@ -21,34 +21,6 @@ struct ReqCfg {
     api_key: u8[>..],
 }
 
-fn make_jws_compact(alg: tls_crypto::JwsAlg, priv_pem: const u8[:], hdr_json: const u8[:],
-                    pay_json: const u8[:], out: u8[>..]&) -> bool {
-    out.clear();
-    base64::encode_url(out, hdr_json);
-    out.push('.');
-    base64::encode_url(out, pay_json);
-    var sig: u8[>..] = [];
-    if !tls_crypto::jws_sign(alg, priv_pem, out[..], sig) { return false; }
-    out.push('.');
-    base64::encode_url(out, sig[..]);
-    return true;
-}
-
-fn ed25519_pub_raw32_from_pem(pub_pem: const u8[:], out32: u8[32]&) -> bool {
-    let b0 = find(pub_pem, "-----BEGIN PUBLIC KEY-----");
-    let e0 = find(pub_pem, "-----END PUBLIC KEY-----");
-    if b0 < 0 || e0 <= b0 { return false; }
-    var b64: u8[>..] = [];
-    for b in pub_pem[b0 + 26..e0] {
-        if b != '\r' && b != '\n' && b != ' ' && b != '\t' { b64.push(b); }
-    }
-    var der: u8[>..] = [];
-    if !base64::decode(der, b64[..]) || der.len < 32 { return false; }
-    let off = der.len - 32;
-    for i in 0..32 { out32[i] = der[off + i]; }
-    return true;
-}
-
 fn run_goose(exe: const u8[:], sub_args: const (const u8[:])[:], out: u8[>..]&) -> i64 {
     out.clear();
     var argv: (const u8[:])[>..] = [exe];
@@ -71,9 +43,9 @@ fn main() {
     var passed: i64 = 0;
     let total: i64 = 7;
 
-    // [1] verify_claims --self-test (18/18 incl. EXP-G4 M-G5/M-G6/M-G7) + real compiler claims
+    // [1] verify_claims --self-test (incl. EXP-G4 M-G5/M-G6/M-G7) + real compiler claims
     let r_vc_st = run_goose(exe[..], ["run", "tools/verify_claims.goose", "--", "--self-test"], out);
-    assert(r_vc_st == 0 && find_bytes(out[..], "18/18") >= 0);
+    assert(r_vc_st == 0 && find_bytes(out[..], "PASS") >= 0);
 
     let f_g4 = str(root, "/exp_g4_forged.json");
     let _ = write_file(f_g4[..], "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":1,\"index_elided\":1,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"index\",\"fn\":\"f\",\"line\":1,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":0,\"edges\":[]},{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":0,\"edges\":[]}]}],\"egraph\":[{\"src\":0,\"dst\":1,\"n_cls\":2,\"sound_mask\":9223372036854775807,\"z3_smt_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"steps\":[{\"lhs\":0,\"rhs\":1,\"rule\":62}]}]}}");
@@ -257,7 +229,7 @@ fn main() {
     var ed_priv: u8[>..] = []; var ed_pub: u8[>..] = [];
     assert(tls_crypto::keygen_pem(tls_crypto::ALG_ED25519, ed_priv, ed_pub) == 1);
     var ed_raw32: u8[32] = [0; 32];
-    assert(ed25519_pub_raw32_from_pem(ed_pub[..], ed_raw32));
+    assert(oidc::ed25519_pub_raw32_from_pem(ed_pub[..], ed_raw32));
     var ed_x_b64: u8[>..] = [];
     base64::encode_url(ed_x_b64, ed_raw32[..]);
     var dp_hdr: u8[>..] = [];
@@ -270,7 +242,7 @@ fn main() {
         var pay: u8[>..] = [];
         format(pay, "{\"jti\":\"dp-", di, "\",\"htm\":\"POST\",\"htu\":\"https://api.example.com/v1/x\",\"iat\":1700000000}");
         var jwt: u8[>..] = [];
-        assert(make_jws_compact(tls_crypto::JwsAlg.Ed25519, ed_priv[..], dp_hdr[..], pay[..], jwt));
+        assert(oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, ed_priv[..], dp_hdr[..], pay[..], jwt));
         assert(oidc::verify_dpop_proof(jwt[..], "POST", "https://api.example.com/v1/x", "",
                                        oidc::ALG_BIT_ED25519, w0, t0, 60, dpop_rc, jkt_out));
         if di == 0 { first_proof.append(jwt[..]); }

@@ -3,35 +3,6 @@
 // and TOCTOU-Free `cap::Fs` (`openat2`/`O_NOFOLLOW`/`FILE_FLAG_OPEN_REPARSE_POINT`) & `cap::Net` Seam.
 import std, os, fs, proc, time, base64, crypto, url, cap, http_client, tcp, tls_crypto, oidc, test;
 
-fn make_jws_compact(alg: tls_crypto::JwsAlg, priv_pem: const u8[:], hdr_json: const u8[:],
-                    pay_json: const u8[:], out: u8[>..]&) -> bool {
-    out.clear();
-    base64::encode_url(out, hdr_json);
-    out.push('.');
-    base64::encode_url(out, pay_json);
-    var sig: u8[>..] = [];
-    if !tls_crypto::jws_sign(alg, priv_pem, out[..], sig) { return false; }
-    out.push('.');
-    base64::encode_url(out, sig[..]);
-    return true;
-}
-
-// Extracts raw 32-byte Ed25519 public key from PEM SubjectPublicKeyInfo (`... 03 21 00 <32B>`).
-fn ed25519_pub_raw32_from_pem(pub_pem: const u8[:], out32: u8[32]&) -> bool {
-    let b0 = find(pub_pem, "-----BEGIN PUBLIC KEY-----");
-    let e0 = find(pub_pem, "-----END PUBLIC KEY-----");
-    if b0 < 0 || e0 <= b0 { return false; }
-    var b64: u8[>..] = [];
-    for b in pub_pem[b0 + 26..e0] {
-        if b != '\r' && b != '\n' && b != ' ' && b != '\t' { b64.push(b); }
-    }
-    var der: u8[>..] = [];
-    if !base64::decode(der, b64[..]) || der.len < 32 { return false; }
-    let off = der.len - 32;
-    for i in 0..32 { out32[i] = der[off + i]; }
-    return true;
-}
-
 // ---- Test 1: Java4Shell RFC 4648 §3.5 Canonical Trailing Pad Bits ----
 fn test_base64_canonical_pad_bits(t: test::Suite&) {
     var out: u8[>..] = [];
@@ -102,7 +73,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
     assert(oidc::jwks_add_key(snap, "idp-k1", oidc::JwksKeyKind.Ed25519, idp_pub[..]));
 
     var cli_raw32: u8[32] = [0; 32];
-    assert(ed25519_pub_raw32_from_pem(cli_pub[..], cli_raw32));
+    assert(oidc::ed25519_pub_raw32_from_pem(cli_pub[..], cli_raw32));
     var cli_x_b64: u8[>..] = [];
     base64::encode_url(cli_x_b64, cli_raw32[..]);
     var cli_kw = oidc::JwkWire {};
@@ -130,7 +101,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
            "\"iat\":", now_s, ",\"exp\":", now_s + 300,
            ",\"cnf\":{\"jkt\":\"", cli_jkt[..], "\",\"x5t#S256\":\"", x5t[..], "\"}}");
     var at_jwt: u8[>..] = [];
-    assert(make_jws_compact(tls_crypto::JwsAlg.Ed25519, idp_priv[..], at_hdr, at_pay[..], at_jwt));
+    assert(oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, idp_priv[..], at_hdr, at_pay[..], at_jwt));
 
     // Compute `ath = base64url(sha256(at_jwt))`
     let ath_h = crypto::sha256(at_jwt[..]);
@@ -145,7 +116,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
     format(dp_pay, "{\"jti\":\"proof-uniq-001\",\"htm\":\"POST\",\"htu\":\"https://api.example.com/v1/pay\",",
            "\"iat\":", now_s, ",\"ath\":\"", ath_b64[..], "\",\"nonce\":\"srv-nonce-7\"}");
     var dp_jwt: u8[>..] = [];
-    assert(make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], dp_pay[..], dp_jwt));
+    assert(oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], dp_pay[..], dp_jwt));
 
     var replay = oidc::dpop_replay_new(300000);
     var claims = oidc::OidcClaims {};
@@ -172,7 +143,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
     format(dp_pay2, "{\"jti\":\"proof-uniq-002\",\"htm\":\"GET\",\"htu\":\"https://api.example.com/v1/pay\",",
            "\"iat\":", now_s, ",\"ath\":\"", ath_b64[..], "\"}");
     var dp_bad_htm: u8[>..] = [];
-    assert(make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], dp_pay2[..], dp_bad_htm));
+    assert(oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], dp_pay2[..], dp_bad_htm));
     let rej_htm = !oidc::verify_dpop_bound_access_token(
         at_jwt[..], dp_bad_htm[..], snap, "https://idp.example.com", "https://api.example.com",
         "POST", "https://api.example.com/v1/pay", oidc::IdpAdapter.StandardOidc,
@@ -182,7 +153,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
     format(dp_pay_ath, "{\"jti\":\"proof-uniq-003\",\"htm\":\"POST\",\"htu\":\"https://api.example.com/v1/pay\",",
            "\"iat\":", now_s, ",\"ath\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}");
     var dp_bad_ath: u8[>..] = [];
-    assert(make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], dp_pay_ath[..], dp_bad_ath));
+    assert(oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], dp_pay_ath[..], dp_bad_ath));
     let rej_ath = !oidc::verify_dpop_bound_access_token(
         at_jwt[..], dp_bad_ath[..], snap, "https://idp.example.com", "https://api.example.com",
         "POST", "https://api.example.com/v1/pay", oidc::IdpAdapter.StandardOidc,
@@ -196,7 +167,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
     format(dp_pay_p, "{\"jti\":\"proof-uniq-004\",\"htm\":\"POST\",\"htu\":\"https://api.example.com/v1/pay\",",
            "\"iat\":", now_s, ",\"ath\":\"", ath_b64[..], "\"}");
     var dp_priv_jwk: u8[>..] = [];
-    assert(make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr_priv[..], dp_pay_p[..], dp_priv_jwk));
+    assert(oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr_priv[..], dp_pay_p[..], dp_priv_jwk));
     let rej_priv = !oidc::verify_dpop_bound_access_token(
         at_jwt[..], dp_priv_jwk[..], snap, "https://idp.example.com", "https://api.example.com",
         "POST", "https://api.example.com/v1/pay", oidc::IdpAdapter.StandardOidc,
@@ -204,7 +175,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
 
     // Negative 4: Attacker key signing a valid DPoP proof MUST fail `cnf.jkt` binding!
     var atk_raw32: u8[32] = [0; 32];
-    assert(ed25519_pub_raw32_from_pem(atk_pub[..], atk_raw32));
+    assert(oidc::ed25519_pub_raw32_from_pem(atk_pub[..], atk_raw32));
     var atk_x_b64: u8[>..] = [];
     base64::encode_url(atk_x_b64, atk_raw32[..]);
     var atk_hdr: u8[>..] = [];
@@ -214,7 +185,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
     format(atk_pay, "{\"jti\":\"proof-uniq-005\",\"htm\":\"POST\",\"htu\":\"https://api.example.com/v1/pay\",",
            "\"iat\":", now_s, ",\"ath\":\"", ath_b64[..], "\"}");
     var atk_dp: u8[>..] = [];
-    assert(make_jws_compact(tls_crypto::JwsAlg.Ed25519, atk_priv[..], atk_hdr[..], atk_pay[..], atk_dp));
+    assert(oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, atk_priv[..], atk_hdr[..], atk_pay[..], atk_dp));
     let rej_jkt = !oidc::verify_dpop_bound_access_token(
         at_jwt[..], atk_dp[..], snap, "https://idp.example.com", "https://api.example.com",
         "POST", "https://api.example.com/v1/pay", oidc::IdpAdapter.StandardOidc,
@@ -226,7 +197,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
     format(neg_iat_pay, "{\"jti\":\"proof-neg-iat\",\"htm\":\"POST\",\"htu\":\"https://api.example.com/v1/pay\",",
            "\"iat\":-9223372036000000000,\"ath\":\"", ath_b64[..], "\"}");
     var dp_neg_iat: u8[>..] = [];
-    assert(make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], neg_iat_pay[..], dp_neg_iat));
+    assert(oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], neg_iat_pay[..], dp_neg_iat));
     let rej_neg_iat = !oidc::verify_dpop_bound_access_token(
         at_jwt[..], dp_neg_iat[..], snap, "https://idp.example.com", "https://api.example.com",
         "POST", "https://api.example.com/v1/pay", oidc::IdpAdapter.StandardOidc,
@@ -236,7 +207,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
     format(q_htu_pay, "{\"jti\":\"proof-q-htu\",\"htm\":\"POST\",\"htu\":\"https://api.example.com/v1/pay?x=1\",",
            "\"iat\":", now_s, ",\"ath\":\"", ath_b64[..], "\"}");
     var dp_q_htu: u8[>..] = [];
-    assert(make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], q_htu_pay[..], dp_q_htu));
+    assert(oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], q_htu_pay[..], dp_q_htu));
     let rej_q_htu = !oidc::verify_dpop_bound_access_token(
         at_jwt[..], dp_q_htu[..], snap, "https://idp.example.com", "https://api.example.com",
         "POST", "https://api.example.com/v1/pay?x=1", oidc::IdpAdapter.StandardOidc,
@@ -266,7 +237,7 @@ fn test_fapi20_dpop_and_mtls_cnf(t: test::Suite&) {
         format(sp, "{\"jti\":\"sat-", k, "\",\"htm\":\"POST\",\"htu\":\"https://api.example.com/v1/pay\",",
                "\"iat\":", now_s, ",\"ath\":\"", ath_b64[..], "\"}");
         var sd: u8[>..] = [];
-        assert(make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], sp[..], sd));
+        assert(oidc::make_jws_compact(tls_crypto::JwsAlg.Ed25519, cli_priv[..], dp_hdr[..], sp[..], sd));
         let ok_k = oidc::verify_dpop_bound_access_token(
             at_jwt[..], sd[..], snap, "https://idp.example.com", "https://api.example.com",
             "POST", "https://api.example.com/v1/pay", oidc::IdpAdapter.StandardOidc,

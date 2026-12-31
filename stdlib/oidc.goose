@@ -2591,7 +2591,8 @@ fn exchange_code_http(token_endpoint: const u8[:], client_id: const u8[:],
     ];
     var resp = http_client::Response {};
     defer secure_zero(resp.body[..]);
-    http_client::request("POST", token_endpoint, hdrs[..], form[..], opts, dns, resp);
+    // Explicit audited RFC 7636 PKCE `code_verifier` wire transmission to validated OIDC token endpoint.
+    http_client::request("POST", token_endpoint, hdrs[..], secret::declassify(form[..]), opts, dns, resp);
     if !resp.ok || resp.status != 200 || resp.body.len == 0 || resp.body.len > 65536 {
         return false;
     }
@@ -2825,6 +2826,243 @@ fn verify_host_tx_cookie(cookie_hdr: const u8[:], expected_tx: const u8[:]) -> b
     return crypto::ct_eq(got[..], expected_tx);
 }
 
+// ---- `53C-TEST-STORY-WEB-AUTH`: Stateless Bearer Viewer Extraction + Real-Crypto `TestIdp` ----
+// Zero auth-bypass backdoors: every token is signed with an ephemeral real Ed25519/ES256/RS256/PS256
+// keypair and verified through unmodified `verify_jwt` / `verify_dpop_bound_access_token`!
+
+// Strips `"Bearer "` (ASCII case-insensitive) and verifies the JWT against `snap` via unmodified `verify_jwt`,
+// returning a real sealed `VerifiedViewer` (or `empty_viewer(), false` on any failure).
+fn verify_bearer_viewer(auth_hdr: const u8[:], snap: const JwksSnapshot&,
+                        expected_issuer: const u8[:], expected_aud: const u8[:],
+                        now_wall: time::WallSec,
+                        allowed_algs: u8 = ALG_DEFAULT_MASK,
+                        clock_skew_sec: i64 = DEFAULT_SKEW_SEC,
+                        adapter: IdpAdapter = IdpAdapter.StandardOidc) -> VerifiedViewer, bool {
+    let trimmed = trim(auth_hdr);
+    var tok: const u8[:] = trimmed;
+    if trimmed.len > 7 && eq_ignore_ascii_case(trimmed[..7], "bearer ") {
+        tok = trim(trimmed[7..]);
+    }
+    if tok.len < 16 || tok.len > MAX_JWT_BYTES { return VerifiedViewer {}, false; }
+    var claims = OidcClaims {};
+    if !verify_jwt(tok, snap, expected_issuer, expected_aud, "",
+                   adapter, allowed_algs, now_wall, clock_skew_sec, claims, false) {
+        return VerifiedViewer {}, false;
+    }
+    // RFC 9449 §7.1 / RFC 8705 §3: refuse sender-constrained (`cnf.jkt`/`cnf.x5t#S256`) tokens over plain Bearer!
+    if claims.cnf_jkt.len > 0 || claims.cnf_x5t_s256.len > 0 {
+        return VerifiedViewer {}, false;
+    }
+    if claims.sub.len == 0 || claims.sub.len > 128 || claims.org_id.len > 64 || claims.sid.len > 64 {
+        return VerifiedViewer {}, false;
+    }
+    var v = VerifiedViewer {
+        sub_len:    claims.sub.len as! i32,
+        org_len:    claims.org_id.len as! i32,
+        tenant_id:  tenant_id_from_org(claims.org_id[..]),
+        sid_len:    claims.sid.len as! i32,
+        roles_mask: claims.roles_mask,
+        acr_level:  acr_level_from_str(claims.acr[..]),
+        exp:        claims.exp,
+        ..
+    };
+    copy_from(v.sub[0..claims.sub.len], claims.sub[..]);
+    if claims.org_id.len > 0 { copy_from(v.org_id[0..claims.org_id.len], claims.org_id[..]); }
+    if claims.sid.len > 0 { copy_from(v.session_id[0..claims.sid.len], claims.sid[..]); }
+    return v, true;
+}
+
+// Extracts raw 32-byte Ed25519 public key strictly from an RFC 8410 PEM `PUBLIC KEY` SPKI block.
+fn ed25519_pub_raw32_from_pem(pub_pem: const u8[:], out32: u8[32]&) -> bool {
+    let b_hdr = "-----BEGIN PUBLIC KEY-----";
+    let e_hdr = "-----END PUBLIC KEY-----";
+    let p0 = find_bytes(pub_pem, b_hdr);
+    if p0 < 0 { return false; }
+    let body_start = p0 + b_hdr.len;
+    let p1_rel = find_bytes(pub_pem[body_start..], e_hdr);
+    if p1_rel <= 0 { return false; }
+    let body = pub_pem[body_start..body_start + p1_rel];
+    var b64: u8[>..] = [];
+    for c in body {
+        if c == '\r' || c == '\n' || c == ' ' || c == '\t' { continue; }
+        b64.push(c);
+    }
+    var der: u8[>..] = [];
+    if !base64::decode(der, b64[..]) || der.len != 44 { return false; }
+    // Exact RFC 8410 §4 Ed25519 SubjectPublicKeyInfo 12-byte DER header.
+    let spki_hdr: u8[12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    if der[..12] != spki_hdr[..] { return false; }
+    copy_from(out32[..], der[12..44]);
+    return true;
+}
+
+// Signs an arbitrary compact JWS (`base64url(hdr).base64url(pay).base64url(sig)`) with real crypto.
+fn make_jws_compact(alg: tls_crypto::JwsAlg, priv_pem: const u8[:],
+                    hdr_json: const u8[:], pay_json: const u8[:], out_jwt: u8[>..]&) -> bool {
+    out_jwt.clear();
+    base64::encode_url(out_jwt, hdr_json);
+    out_jwt.push('.');
+    base64::encode_url(out_jwt, pay_json);
+    var sig: u8[>..] = [];
+    if !tls_crypto::jws_sign(alg, priv_pem, out_jwt[..], sig) {
+        out_jwt.clear();
+        return false;
+    }
+    out_jwt.push('.');
+    base64::encode_url(out_jwt, sig[..]);
+    return true;
+}
+
+root struct TestIdp {
+    issuer:         u8[>..]      = [],
+    kid:            u8[>..]      = [],
+    kind:           JwksKeyKind  = JwksKeyKind.Ed25519,
+    priv_pem:       u8[>..]      = [],
+    pub_pem:        u8[>..]      = [],
+    pub_raw32:      u8[32]       = [0; 32],
+    has_pub_raw32:  bool         = false,
+    jwks:           JwksSnapshot = JwksSnapshot {},
+    jwks_json:      u8[>..]      = [],
+    dpop_priv_pem:  u8[>..]      = [],
+    dpop_pub_pem:   u8[>..]      = [],
+    dpop_pub_raw32: u8[32]       = [0; 32],
+    dpop_jkt:       u8[>..]      = [],
+    next_jti:       i64          = 1,
+}
+
+fn test_idp_zeroize(idp: TestIdp&) {
+    secure_zero(idp.priv_pem[..]);
+    secure_zero(idp.dpop_priv_pem[..]);
+    idp.priv_pem.clear();
+    idp.dpop_priv_pem.clear();
+}
+
+// Creates an ephemeral real-crypto `TestIdp` (Ed25519 default, or ES256/RS256/PS256) with valid
+// `JwksSnapshot`, `jwks_json` (for Ed25519), and ephemeral Ed25519 DPoP client key + RFC 7638 `jkt`.
+fn test_idp_new(idp: TestIdp&, issuer: const u8[:] = "https://idp.test",
+                kid: const u8[:] = "test-k1", kind: JwksKeyKind = JwksKeyKind.Ed25519,
+                fetched_at_ns: i64 = 1000) -> bool {
+    test_idp_zeroize(idp);
+    idp.issuer.clear(); idp.issuer.append(issuer);
+    idp.kid.clear(); idp.kid.append(kid);
+    idp.kind = kind;
+    idp.pub_pem.clear();
+    idp.jwks = JwksSnapshot { fetched_at: time::MonoNs { ns: fetched_at_ns }, .. };
+    idp.jwks_json.clear();
+    idp.dpop_pub_pem.clear();
+    idp.dpop_jkt.clear();
+    idp.has_pub_raw32 = false;
+    idp.next_jti = 1;
+
+    if tls_crypto::keygen_pem(tls_crypto::alg_id(alg_to_tls(kind)), idp.priv_pem, idp.pub_pem) != 1 {
+        test_idp_zeroize(idp);
+        return false;
+    }
+    if !jwks_add_key(idp.jwks, kid, kind, idp.pub_pem[..]) { test_idp_zeroize(idp); return false; }
+    if kind == JwksKeyKind.Ed25519 {
+        if !ed25519_pub_raw32_from_pem(idp.pub_pem[..], idp.pub_raw32) { test_idp_zeroize(idp); return false; }
+        idp.has_pub_raw32 = true;
+        var x_b64: u8[>..] = [];
+        base64::encode_url(x_b64, idp.pub_raw32[..]);
+        format(idp.jwks_json, "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"kid\":");
+        json::format_string(idp.jwks_json, kid);
+        format(idp.jwks_json, ",\"x\":\"", x_b64[..], "\"}]}");
+    }
+    // Ephemeral Ed25519 DPoP client keypair + canonical RFC 7638 JWK thumbprint (`dpop_jkt`).
+    if tls_crypto::keygen_pem(tls_crypto::ALG_ED25519, idp.dpop_priv_pem, idp.dpop_pub_pem) != 1 {
+        test_idp_zeroize(idp);
+        return false;
+    }
+    if !ed25519_pub_raw32_from_pem(idp.dpop_pub_pem[..], idp.dpop_pub_raw32) { test_idp_zeroize(idp); return false; }
+    var dx: u8[>..] = [];
+    base64::encode_url(dx, idp.dpop_pub_raw32[..]);
+    var kw = JwkWire {};
+    kw.kty.append("OKP"); kw.crv.append("Ed25519"); kw.x.append(dx[..]);
+    if !jwk_thumbprint_s256(kw, idp.dpop_jkt) { test_idp_zeroize(idp); return false; }
+    return true;
+}
+
+fn test_idp_mint_jws(idp: const TestIdp&, hdr_json: const u8[:], pay_json: const u8[:],
+                     out_jwt: u8[>..]&) -> bool {
+    return make_jws_compact(alg_to_tls(idp.kind), idp.priv_pem[..], hdr_json, pay_json, out_jwt);
+}
+
+fn test_idp_mint_jwt(idp: TestIdp&, sub: const u8[:], aud: const u8[:],
+                     now_wall_sec: i64, out_jwt: u8[>..]&,
+                     ttl_sec: i64 = 3600, nonce: const u8[:] = "", sid: const u8[:] = "",
+                     org_id: const u8[:] = "", extra_claims_json: const u8[:] = "",
+                     typ: const u8[:] = "JWT") -> bool {
+    var hdr: u8[>..] = [];
+    format(hdr, "{\"alg\":\"", alg_name(idp.kind), "\",\"typ\":");
+    json::format_string(hdr, typ);
+    hdr.append(",\"kid\":");
+    json::format_string(hdr, idp.kid[..]);
+    hdr.push('}');
+
+    var pay: u8[>..] = [];
+    pay.append("{\"iss\":"); json::format_string(pay, idp.issuer[..]);
+    pay.append(",\"sub\":"); json::format_string(pay, sub);
+    pay.append(",\"aud\":"); json::format_string(pay, aud);
+    format(pay, ",\"iat\":", now_wall_sec, ",\"exp\":", now_wall_sec + ttl_sec);
+    format(pay, ",\"jti\":\"test-jti-", idp.next_jti, "\"");
+    idp.next_jti += 1;
+    if nonce.len > 0 { pay.append(",\"nonce\":"); json::format_string(pay, nonce); }
+    if sid.len > 0 { pay.append(",\"sid\":"); json::format_string(pay, sid); }
+    if org_id.len > 0 { pay.append(",\"org_id\":"); json::format_string(pay, org_id); }
+    if extra_claims_json.len > 0 { pay.push(','); pay.append(extra_claims_json); }
+    pay.push('}');
+    return test_idp_mint_jws(idp, hdr[..], pay[..], out_jwt);
+}
+
+// Mints a real RFC 9449 DPoP-bound `at+jwt` access token + matching `dpop+jwt` proof signed by `idp.dpop_priv_pem`!
+fn test_idp_mint_dpop_pair(idp: TestIdp&, sub: const u8[:], aud: const u8[:],
+                           htm: const u8[:], htu: const u8[:], now_wall_sec: i64,
+                           out_access_jwt: u8[>..]&, out_dpop_jwt: u8[>..]&,
+                           ttl_sec: i64 = 3600, nonce: const u8[:] = "") -> bool {
+    var cnf: u8[>..] = [];
+    format(cnf, "\"cnf\":{\"jkt\":\"", idp.dpop_jkt[..], "\"}");
+    if !test_idp_mint_jwt(idp, sub, aud, now_wall_sec, out_access_jwt, ttl_sec, "", "", "", cnf[..], "at+jwt") {
+        return false;
+    }
+    var dx: u8[>..] = [];
+    base64::encode_url(dx, idp.dpop_pub_raw32[..]);
+    var dhdr: u8[>..] = [];
+    format(dhdr, "{\"typ\":\"dpop+jwt\",\"alg\":\"EdDSA\",\"jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"", dx[..], "\"}}");
+    var ath_b64: u8[>..] = [];
+    let ath_d = crypto::sha256(out_access_jwt[..]);
+    base64::encode_url(ath_b64, ath_d[..]);
+    var dpay: u8[>..] = [];
+    format(dpay, "{\"jti\":\"dpop-jti-", idp.next_jti, "\",\"htm\":");
+    idp.next_jti += 1;
+    json::format_string(dpay, htm);
+    dpay.append(",\"htu\":");
+    json::format_string(dpay, htu);
+    format(dpay, ",\"iat\":", now_wall_sec, ",\"ath\":\"", ath_b64[..], "\"");
+    if nonce.len > 0 { dpay.append(",\"nonce\":"); json::format_string(dpay, nonce); }
+    dpay.push('}');
+    return make_jws_compact(tls_crypto::JwsAlg.Ed25519, idp.dpop_priv_pem[..], dhdr[..], dpay[..], out_dpop_jwt);
+}
+
+// Mints a real OIDC Back-Channel Logout token (`typ: logout+jwt`, `events[BCL_EVENT_URI]`, no `nonce`)!
+fn test_idp_mint_bcl_logout(idp: TestIdp&, aud: const u8[:], sub: const u8[:], sid: const u8[:],
+                            now_wall_sec: i64, out_jwt: u8[>..]&, ttl_sec: i64 = 600) -> bool {
+    var hdr: u8[>..] = [];
+    format(hdr, "{\"alg\":\"", alg_name(idp.kind), "\",\"typ\":\"logout+jwt\",\"kid\":");
+    json::format_string(hdr, idp.kid[..]);
+    hdr.push('}');
+    var pay: u8[>..] = [];
+    pay.append("{\"iss\":"); json::format_string(pay, idp.issuer[..]);
+    pay.append(",\"aud\":"); json::format_string(pay, aud);
+    if sub.len > 0 { pay.append(",\"sub\":"); json::format_string(pay, sub); }
+    if sid.len > 0 { pay.append(",\"sid\":"); json::format_string(pay, sid); }
+    format(pay, ",\"iat\":", now_wall_sec, ",\"exp\":", now_wall_sec + ttl_sec,
+           ",\"jti\":\"bcl-jti-", idp.next_jti, "\",\"events\":{\"");
+    pay.append(BCL_EVENT_URI);
+    pay.append("\":{}}}");
+    idp.next_jti += 1;
+    return test_idp_mint_jws(idp, hdr[..], pay[..], out_jwt);
+}
+
 fn emit_plugin_wiring() {
     var out: u8[>..] = [];
     out.append("fn oidc_default_jwks_cache() -> oidc::JwksCache {\n");
@@ -2836,7 +3074,8 @@ fn emit_plugin_wiring() {
     out.append("fn oidc_bff_logout<KV, C, D, S>(cfg: const oidc::BffConfig&, method: const u8[:], sfs: const u8[:], orig: const u8[:], cookie: const u8[:], kv: KV&, core: C&, dev: D&, s: S&, reply: oidc::BffHttpReply&) -> bool {\n");
     out.append("    return oidc::bff_handle_logout(cfg, method, sfs, orig, cookie, kv, core, dev, s, reply);\n");
     out.append("}\n");
-    out.append("fn oidc_extract_viewer<KV, C, D, S>(kv: KV&, core: C&, dev: D&, s: S&, cookie: const u8[:], now_wall_sec: i64, rev_count: i64 = -1) -> oidc::VerifiedViewer, bool {\n");
+    // Renamed from 7-arg `oidc_extract_viewer` -> `oidc_bff_extract_viewer` so it never collides with `web_routes` 1-arg `oidc_extract_viewer(ctx: web_rt::Ctx&)`!
+    out.append("fn oidc_bff_extract_viewer<KV, C, D, S>(kv: KV&, core: C&, dev: D&, s: S&, cookie: const u8[:], now_wall_sec: i64, rev_count: i64 = -1) -> oidc::VerifiedViewer, bool {\n");
     out.append("    return oidc::bff_extract_viewer_sec(kv, core, dev, s, cookie, now_wall_sec, rev_count);\n");
     out.append("}\n");
     emit(out[..]);
