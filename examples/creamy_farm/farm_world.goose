@@ -34,7 +34,7 @@ pure inline fn in_pond_xz(x: f32, z: f32) -> bool {
     return dx * dx + dz * dz < 1.0;
 }
 
-// Single-source rolling meadow heightfield shared by `build_farm_clay` and `farm_gpu` (0 border seam at +-15.6 m!)
+// Single-source rolling meadow heightfield shared by `build_farm_clay` and `farm_gpu` (0 border seam at +-12.4 m!)
 const OUTER_HILL_MAX_Y: f32 = 4.0; // Conservative upper bound (`<= 3.962 m`) for `k_clay_cone_prepass`!
 pure inline fn outer_hill_y(wx: f32, wz: f32) -> f32 {
     let r2: f32 = wx * wx + wz * wz;
@@ -74,8 +74,9 @@ fn build_farm_clay(vol: u32[:]) {
                 let h_hill: f32 = outer_hill_y(wx, wz);
                 let d: f32 = wy - h_hill;
                 let courtyard: f32 = 1.0 - gfork_gfx::f_smoothstep(22.0, 68.0, wx * wx + (wz + 1.0) * (wz + 1.0));
-                let grass_m = if ((x + z) & 7) < 3 { m_mint } else { m_pist };
-                let mat16 = if courtyard > 0.45 { gfork_gfx::mix_clay_rgb16(grass_m, m_van, courtyard * 0.85) } else { grass_m };
+                let sw: f32 = 0.5 + 0.5 * sin(wx * 0.42 + wz * 0.35);
+                let grass_m = gfork_gfx::mix_clay_rgb16(m_pist, m_mint, sw * 0.65);
+                let mat16 = if courtyard > 0.05 { gfork_gfx::mix_clay_rgb16(grass_m, m_van, courtyard * 0.85) } else { grass_m };
                 vol[zb | x] = gfork_gfx::pack_clay_vox(d, mat16);
             }
         }

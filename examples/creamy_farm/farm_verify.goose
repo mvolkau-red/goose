@@ -163,33 +163,41 @@ fn verify_farm_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu_idx:
     defer gpu::close(ctx);
     assert(ok);
 
-    let k_sky,   o0 = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_bake_pastel_sky), "k_bake_pastel_sky");         defer gpu::unload(k_sky);
-    let k_puff,  o1 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_blend_cloud_puffs_sky), "k_blend_cloud_puffs_sky"); defer gpu::unload(k_puff);
-    let k_stamp, o2 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_stamp), "k_clay_stamp");                  defer gpu::unload(k_stamp);
-    let k_cone,  o3 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_cone_prepass), "k_clay_cone_prepass");    defer gpu::unload(k_cone);
-    let k_ren,   o4 = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_render_creamy_farm), "k_render_creamy_farm");   defer gpu::unload(k_ren);
-    let k_neck,  o5 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_bilat_neck_60x34), "k_bilat_neck_60x34");      defer gpu::unload(k_neck);
-    let k_lut,   o6 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_lut9_tetra_grade), "k_lut9_tetra_grade");      defer gpu::unload(k_lut);
-    let k_slug,  o7 = gpu::load_bundle(ctx, gpu_bundle(gfork_ui::k_slug_draw_quad_3d), "k_slug_draw_quad_3d");     defer gpu::unload(k_slug);
-    assert(o0 && o1 && o2 && o3 && o4 && o5 && o6 && o7);
+    let k_sky,   o0  = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_bake_pastel_sky), "k_bake_pastel_sky");         defer gpu::unload(k_sky);
+    let k_puff,  o1  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_blend_cloud_puffs_sky), "k_blend_cloud_puffs_sky"); defer gpu::unload(k_puff);
+    let k_stamp, o2  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_stamp), "k_clay_stamp");                  defer gpu::unload(k_stamp);
+    let k_ml1,   o3  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_mip_l1), "k_clay_mip_l1");                defer gpu::unload(k_ml1);
+    let k_mpk,   o4  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_mip_pack12), "k_clay_mip_pack12");        defer gpu::unload(k_mpk);
+    let k_cone,  o5  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_cone_prepass), "k_clay_cone_prepass");    defer gpu::unload(k_cone);
+    let k_gbuf,  o6  = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_farm_gbuf), "k_farm_gbuf");                     defer gpu::unload(k_gbuf);
+    let k_hsh,   o7  = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_farm_half_shgi), "k_farm_half_shgi");           defer gpu::unload(k_hsh);
+    let k_atr,   o8  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_atrous_half), "k_atrous_half");                defer gpu::unload(k_atr);
+    let k_ups,   o9  = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_farm_upsample_shade), "k_farm_upsample_shade"); defer gpu::unload(k_ups);
+    let k_neck,  o10 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_bilat_neck_60x34), "k_bilat_neck_60x34");      defer gpu::unload(k_neck);
+    let k_lut,   o11 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_lut9_tetra_grade), "k_lut9_tetra_grade");      defer gpu::unload(k_lut);
+    let k_slug,  o12 = gpu::load_bundle(ctx, gpu_bundle(gfork_ui::k_slug_draw_quad_3d), "k_slug_draw_quad_3d");     defer gpu::unload(k_slug);
+    assert(o0 && o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8 && o9 && o10 && o11 && o12);
 
     let w: i64 = 960; let h: i64 = 540;
     let tx_n = (w + 7) / 8; let ty_n = (h + 7) / 8;
+    let n_hpx = (w / 2) * (h / 2);
     let d_vol,   a0  = gpu::alloc<u32>(ctx, gfork_gfx::CLAY_N);            defer gpu::free<u32>(d_vol);
-    let d_sky,   a1  = gpu::alloc<u32>(ctx, farm_gpu::SKY_W * farm_gpu::SKY_H); defer gpu::free<u32>(d_sky);
-    let d_puff,  a2  = gpu::alloc<f32>(ctx, 896);                          defer gpu::free<f32>(d_puff);
-    let d_t0,    a3  = gpu::alloc<f32>(ctx, tx_n * ty_n);                  defer gpu::free<f32>(d_t0);
-    let d_tmask, a4  = gpu::alloc<u32>(ctx, tx_n * ty_n);                  defer gpu::free<u32>(d_tmask);
-    let d_cam,   a5  = gpu::alloc<f32>(ctx, 16);                           defer gpu::free<f32>(d_cam);
-    let d_act4,  a6  = gpu::alloc<f32>(ctx, 64);                           defer gpu::free<f32>(d_act4);
-    let d_ent8,  a7  = gpu::alloc<f32>(ctx, 128);                          defer gpu::free<f32>(d_ent8);
-    let d_rgb,   a8  = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_rgb);
-    let d_aux,   a9  = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_aux);
-    let d_neck,  a10 = gpu::alloc<u32>(ctx, gfork_gfx::W2_NECK_LEN);       defer gpu::free<u32>(d_neck);
-    let d_lut9,  a11 = gpu::alloc<u32>(ctx, gfork_gfx::W2_LUT_TOTAL);      defer gpu::free<u32>(d_lut9);
-    let d_ntc,   a12 = gpu::alloc<u32>(ctx, gfork_gfx::W2_NTC_TOTAL);      defer gpu::free<u32>(d_ntc);
-    let d_fb,    a13 = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_fb);
-    assert(a0 && a1 && a2 && a3 && a4 && a5 && a6 && a7 && a8 && a9 && a10 && a11 && a12 && a13);
+    let d_l1t,   a1  = gpu::alloc<u32>(ctx, gfork_gfx::CLAY_L1_N);         defer gpu::free<u32>(d_l1t);
+    let d_mip12, a2  = gpu::alloc<u32>(ctx, gfork_gfx::CLAY_MIP12_N);      defer gpu::free<u32>(d_mip12);
+    let d_sky,   a3  = gpu::alloc<u32>(ctx, farm_gpu::SKY_W * farm_gpu::SKY_H); defer gpu::free<u32>(d_sky);
+    let d_puff,  a4  = gpu::alloc<f32>(ctx, 896);                          defer gpu::free<f32>(d_puff);
+    let d_tpack, a5  = gpu::alloc<u32>(ctx, tx_n * ty_n);                  defer gpu::free<u32>(d_tpack);
+    let d_scene, a6  = gpu::alloc<f32>(ctx, 144);                          defer gpu::free<f32>(d_scene);
+    let d_alb,   a7  = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_alb);
+    let d_aux,   a8  = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_aux);
+    let d_sh_a,  a9  = gpu::alloc<u32>(ctx, n_hpx);                        defer gpu::free<u32>(d_sh_a);
+    let d_sh_b,  a10 = gpu::alloc<u32>(ctx, n_hpx);                        defer gpu::free<u32>(d_sh_b);
+    let d_rgb,   a11 = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_rgb);
+    let d_neck,  a12 = gpu::alloc<u32>(ctx, gfork_gfx::W2_NECK_LEN);       defer gpu::free<u32>(d_neck);
+    let d_lut9,  a13 = gpu::alloc<u32>(ctx, gfork_gfx::W2_LUT_TOTAL);      defer gpu::free<u32>(d_lut9);
+    let d_ntc,   a14 = gpu::alloc<u32>(ctx, gfork_gfx::W2_NTC_TOTAL);      defer gpu::free<u32>(d_ntc);
+    let d_fb,    a15 = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_fb);
+    assert(a0 && a1 && a2 && a3 && a4 && a5 && a6 && a7 && a8 && a9 && a10 && a11 && a12 && a13 && a14 && a15);
     gpu::upload_slice<u32>(ctx, d_lut9, farm_lut9::GELATO_LUT9_U32[..]);
     gpu::upload_slice<u32>(ctx, d_ntc,  gfork_gfx::SHINKAI_NTC64_U32[..]);
 
@@ -266,31 +274,33 @@ fn verify_farm_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu_idx:
     st.projs[1] = farm_sim::FarmProj { active: true, kind: farm_sim::PROJ_PIE,  owner: 2, x: -2.2, y: 1.95, z: 0.6, vx: 8.0,  vy: 2.0, vz:  4.0, age: 0.3, bounces: 0 };
     st.projs[2] = farm_sim::FarmProj { active: true, kind: farm_sim::PROJ_WOOL, owner: 3, x:  2.0, y: 1.05, z: 1.0, vx: -9.0, vy: 1.0, vz:  5.0, age: 0.2, bounces: 0 };
 
-    var cam_f: f32[16]  = [0.0; 16];
-    var act4:  f32[64]  = [0.0; 64];
-    var ent8:  f32[128] = [0.0; 128];
-    let ne = farm_gpu::pack_farm_scene(st, 0.2, 3.8, 9.6, -0.02, -0.22, false, cam_f[..], act4[..], ent8[..]);
-    gpu::upload_slice<f32>(ctx, d_cam, cam_f[..]);
-    gpu::upload_slice<f32>(ctx, d_act4, act4[..]);
-    gpu::upload_slice<f32>(ctx, d_ent8, ent8[..]);
+    var scene_f: f32[144] = [0.0; 144];
+    let ne = farm_gpu::pack_farm_scene(st, 0.2, 3.8, 9.6, -0.02, -0.22, false, scene_f[..]);
+    gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
+    st.mip_dirty = true;
 
     var sum_ms: f64 = 0.0;
     for f in 0..34 {
         let kms = farm_gpu::dispatch_farm_frame(
-            ctx, k_stamp, k_cone, k_ren, k_neck, k_lut, k_slug,
-            d_vol, d_sky, d_t0, d_tmask, d_cam, d_act4, d_ent8, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb,
+            ctx, k_stamp, k_ml1, k_mpk, k_cone, k_gbuf, k_hsh, k_atr, k_ups, k_neck, k_lut, k_slug,
+            d_vol, d_l1t, d_mip12, d_sky, d_tpack, d_scene, d_alb, d_aux, d_sh_a, d_sh_b, d_rgb,
+            d_neck, d_lut9, d_ntc, d_fb,
             d_sc, sfont.curves.len as! u32, d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
             d_hp, d_ch, sign_len, vol[..], st, w, h, ne, 0.72);
         if f >= 2 { sum_ms += kms; }
     }
+    assert(!st.mip_dirty);
     let avg_ms = sum_ms / 32.0;
 
-    // Gate M3 (Grazing-tile safety): lower-half ground tiles MUST have `0` false `tile_t0 > 85.0` sky dropouts!
-    var h_t0: f32[>..] = []; h_t0.resize(tx_n * ty_n, 0.0);
-    gpu::readback_f32s(ctx, d_t0, h_t0[..]);
+    // Gate M3 (Grazing-tile safety): lower-half ground tiles MUST have `0` false `t0 > 85.0` sky dropouts!
+    var h_tp: u32[>..] = []; h_tp.resize(tx_n * ty_n, 0);
+    gpu::readback_u32s(ctx, d_tpack, h_tp[..]);
     var false_sky_tiles: i64 = 0;
     for ty in (ty_n / 2)..ty_n {
-        for tx in 0..tx_n { if h_t0[ty * tx_n + tx] > 85.0 { false_sky_tiles += 1; } }
+        for tx in 0..tx_n {
+            let t0_m: f32 = ((h_tp[ty * tx_n + tx] >> 16) & 0xFFFF) * (1.0 / 512.0);
+            if t0_m > 85.0 { false_sky_tiles += 1; }
+        }
     }
     assert(false_sky_tiles == 0);
 
@@ -301,8 +311,9 @@ fn verify_farm_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu_idx:
     gpu::readback_u32s(ctx, d_rgb, fb_raw[..]);
     gpu::readback_u32s(ctx, d_fb, fb_a[..]);
     let _ = farm_gpu::dispatch_farm_frame(
-        ctx, k_stamp, k_cone, k_ren, k_neck, k_lut, k_slug,
-        d_vol, d_sky, d_t0, d_tmask, d_cam, d_act4, d_ent8, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb,
+        ctx, k_stamp, k_ml1, k_mpk, k_cone, k_gbuf, k_hsh, k_atr, k_ups, k_neck, k_lut, k_slug,
+        d_vol, d_l1t, d_mip12, d_sky, d_tpack, d_scene, d_alb, d_aux, d_sh_a, d_sh_b, d_rgb,
+        d_neck, d_lut9, d_ntc, d_fb,
         d_sc, sfont.curves.len as! u32, d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
         d_hp, d_ch, sign_len, vol[..], st, w, h, ne, 0.72);
     gpu::readback_u32s(ctx, d_fb, fb_b[..]);
@@ -315,14 +326,143 @@ fn verify_farm_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu_idx:
     assert(lut_changed > 300000);
     // Verify `lut_strength = 0.0` (`[C]` off) matches raw `d_rgb` outside Slug sign rect (`y < 442`)!
     let _ = farm_gpu::dispatch_farm_frame(
-        ctx, k_stamp, k_cone, k_ren, k_neck, k_lut, k_slug,
-        d_vol, d_sky, d_t0, d_tmask, d_cam, d_act4, d_ent8, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb,
+        ctx, k_stamp, k_ml1, k_mpk, k_cone, k_gbuf, k_hsh, k_atr, k_ups, k_neck, k_lut, k_slug,
+        d_vol, d_l1t, d_mip12, d_sky, d_tpack, d_scene, d_alb, d_aux, d_sh_a, d_sh_b, d_rgb,
+        d_neck, d_lut9, d_ntc, d_fb,
         d_sc, sfont.curves.len as! u32, d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
         d_hp, d_ch, sign_len, vol[..], st, w, h, ne, 0.0);
     gpu::readback_u32s(ctx, d_fb, fb_b[..]);
     var off_diff: i64 = 0;
     for i in 0..(w * 442) { if fb_b[i] != fb_raw[i] { off_diff += 1; } }
     assert(off_diff == 0);
+
+    // Gate M4 (Dreamy Shadow Smoothness & Contact Grounding): catches blocky shadow stepping & floating-animal regressions!
+    var lap_sum: f64 = 0.0; var lap_n: i64 = 0;
+    for py in 350..465 {
+        for px in 300..600 {
+            let c = gfork_gfx::px_g(fb_a[py * w + px]);
+            let l = gfork_gfx::px_g(fb_a[py * w + px - 1]);
+            let r = gfork_gfx::px_g(fb_a[py * w + px + 1]);
+            let u = gfork_gfx::px_g(fb_a[(py - 1) * w + px]);
+            let d = gfork_gfx::px_g(fb_a[(py + 1) * w + px]);
+            lap_sum += gfork_gfx::f_abs(4.0 * c - l - r - u - d);
+            lap_n += 1;
+        }
+    }
+    let floor_rough = lap_sum / lap_n;
+    var foot_lum: f64 = 0.0; var foot_n: i64 = 0;
+    for py in 388..406 {
+        for px in 392..424 {
+            let p = fb_a[py * w + px];
+            foot_lum += (gfork_gfx::px_r(p) + gfork_gfx::px_g(p) + gfork_gfx::px_b(p)) * 0.3333;
+            foot_n += 1;
+        }
+    }
+    var open_lum: f64 = 0.0; var open_n: i64 = 0;
+    for py in 395..415 {
+        for px in 468..500 {
+            let p = fb_a[py * w + px];
+            open_lum += (gfork_gfx::px_r(p) + gfork_gfx::px_g(p) + gfork_gfx::px_b(p)) * 0.3333;
+            open_n += 1;
+        }
+    }
+    let foot_contact = (open_lum / open_n) - (foot_lum / foot_n);
+    assert(floor_rough < 0.0165 && foot_contact > 0.012);
+
+    // Gate M4b (Direct A-Trous Denoise & Entity-Shadow Mutant Killers — 0 screen-box fragility!):
+    //   1. Compare `d_sh_a` (post 2-pass A-Trous) vs pre-A-Trous `k_farm_half_shgi` -> roughness MUST drop >= 30% & have contrast!
+    //   2. Compare `k_farm_half_shgi` with `n_ents = ne` vs `n_ents = 0` -> entity shadows MUST darken ground by > 0.15!
+    let hw: u32 = (w / 2) as! u32; let hh: u32 = (h / 2) as! u32;
+    let hgx: u32 = (hw + 15) / 16; let hgy: u32 = (hh + 15) / 16;
+    let n_px_u: u32 = (w * h) as! u32; let n_hpx_u: u32 = hw * hh;
+    var sh_post: u32[>..] = []; sh_post.resize(n_hpx, 0);
+    var sh_pre:  u32[>..] = []; sh_pre.resize(n_hpx, 0);
+    var sh_noen: u32[>..] = []; sh_noen.resize(n_hpx, 0);
+    gpu::readback_u32s(ctx, d_sh_a, sh_post[..]);
+    let a_pre: u64[15] = [
+        gpu::buf_ptr<u32>(d_vol), gpu::arg_u32(gfork_gfx::CLAY_N), gpu::buf_ptr<u32>(d_mip12), gpu::arg_u32(gfork_gfx::CLAY_MIP12_N),
+        gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px_u), gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(144),
+        gpu::buf_ptr<u32>(d_sh_b), gpu::arg_u32(n_hpx_u), gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32), gpu::arg_u32(hw), gpu::arg_u32(hh), gpu::arg_u32(ne),
+    ];
+    var p_pre = gpu::begin_compute(ctx);
+    gpu::dispatch(p_pre, k_hsh, hgx, hgy, 1, 16, 16, 1, 0, a_pre[..]);
+    let _, _ = gpu::end_compute(p_pre);
+    gpu::readback_u32s(ctx, d_sh_b, sh_pre[..]);
+    let a_noen: u64[15] = [
+        gpu::buf_ptr<u32>(d_vol), gpu::arg_u32(gfork_gfx::CLAY_N), gpu::buf_ptr<u32>(d_mip12), gpu::arg_u32(gfork_gfx::CLAY_MIP12_N),
+        gpu::buf_ptr<u32>(d_aux), gpu::arg_u32(n_px_u), gpu::buf_ptr<f32>(d_scene), gpu::arg_u32(144),
+        gpu::buf_ptr<u32>(d_sh_b), gpu::arg_u32(n_hpx_u), gpu::arg_u32(w as! u32), gpu::arg_u32(h as! u32), gpu::arg_u32(hw), gpu::arg_u32(hh), gpu::arg_u32(0),
+    ];
+    var p_noen = gpu::begin_compute(ctx);
+    gpu::dispatch(p_noen, k_hsh, hgx, hgy, 1, 16, 16, 1, 0, a_noen[..]);
+    let _, _ = gpu::end_compute(p_noen);
+    gpu::readback_u32s(ctx, d_sh_b, sh_noen[..]);
+    var sh_r_pre: f64 = 0.0; var sh_r_post: f64 = 0.0;
+    var sh_min: f64 = 1.0; var sh_max: f64 = 0.0; var max_ent_d: f64 = 0.0;
+    var gi_min: f64 = 1.0; var gi_max: f64 = 0.0;
+    let hw_i: i64 = hw;
+    for hy in 140..235 {
+        for hx in 100..360 {
+            let i = hy * hw_i + hx;
+            let sp = ((sh_post[i] >> 24) & 255) / 255.0;
+            if sp < sh_min { sh_min = sp; }
+            if sp > sh_max { sh_max = sp; }
+            let gi_r = ((sh_post[i] >> 16) & 255) / 255.0;
+            if gi_r < gi_min { gi_min = gi_r; }
+            if gi_r > gi_max { gi_max = gi_r; }
+            let d_en = (((sh_noen[i] >> 24) & 255) / 255.0) - (((sh_pre[i] >> 24) & 255) / 255.0);
+            if d_en > max_ent_d { max_ent_d = d_en; }
+            let c0 = ((sh_pre[i] >> 24) & 255) / 255.0;
+            let l0 = ((sh_pre[i - 1] >> 24) & 255) / 255.0; let r0 = ((sh_pre[i + 1] >> 24) & 255) / 255.0;
+            let u0 = ((sh_pre[i - hw_i] >> 24) & 255) / 255.0; let d0 = ((sh_pre[i + hw_i] >> 24) & 255) / 255.0;
+            sh_r_pre += abs(4.0 * c0 - l0 - r0 - u0 - d0);
+            let l1 = ((sh_post[i - 1] >> 24) & 255) / 255.0; let r1 = ((sh_post[i + 1] >> 24) & 255) / 255.0;
+            let u1 = ((sh_post[i - hw_i] >> 24) & 255) / 255.0; let d1 = ((sh_post[i + hw_i] >> 24) & 255) / 255.0;
+            sh_r_post += abs(4.0 * sp - l1 - r1 - u1 - d1);
+        }
+    }
+    let atrous_ratio = sh_r_post / max(1.0e-6, sh_r_pre);
+    assert(sh_r_post < sh_r_pre * 0.70 && sh_min < 0.75 && sh_max > 0.90 && max_ent_d > 0.15 && gi_min < 0.65 && gi_max > 0.30 && (gi_max - gi_min) > 0.08);
+
+    // Gate M4c (Pond Reflection Mutant Killer): verify `oid==0 && d16<62500` pond pixels render aqua-mint, never raw `(depth_w, foam, 0)`!
+    var aux_h: u32[>..] = []; aux_h.resize(w * h, 0);
+    gpu::readback_u32s(ctx, d_aux, aux_h[..]);
+    var pond_n: i64 = 0; var p_r: f64 = 0.0; var p_g: f64 = 0.0; var p_b: f64 = 0.0;
+    for i in 0..(w * h) {
+        let ax = aux_h[i];
+        if ((ax >> 26) & 63) == 0 && (ax & 65535) < 62500 {
+            pond_n += 1;
+            p_r += gfork_gfx::px_r(fb_a[i]); p_g += gfork_gfx::px_g(fb_a[i]); p_b += gfork_gfx::px_b(fb_a[i]);
+        }
+    }
+    assert(pond_n > 200 && (p_b / pond_n) > (p_r / pond_n) + 0.08 && (p_g / pond_n) > (p_r / pond_n) + 0.08);
+
+    // Gate M5 (Dirty-Only `mip12` Live-Stamp Proof): live `apply_live_stamp` MUST rebuild BOTH `L1` & `L2` (SDF + RGB555) and clear `mip_dirty`!
+    let mip_n: i64 = gfork_gfx::CLAY_MIP12_N;
+    var mip_before: u32[>..] = []; mip_before.resize(mip_n, 0);
+    var mip_after:  u32[>..] = []; mip_after.resize(mip_n, 0);
+    gpu::readback_u32s(ctx, d_mip12, mip_before[..]);
+    farm_sim::apply_live_stamp(st, vol[..], gfork_gfx::CLAY_PRIM_SPHERE, gfork_gfx::CLAY_OP_SUB,
+                               0.0, 0.3, 0.0, 2.2, 2.2, 2.2, 0.45, farm_world::mat_berry_jam());
+    assert(st.mip_dirty);
+    let _ = farm_gpu::dispatch_farm_frame(
+        ctx, k_stamp, k_ml1, k_mpk, k_cone, k_gbuf, k_hsh, k_atr, k_ups, k_neck, k_lut, k_slug,
+        d_vol, d_l1t, d_mip12, d_sky, d_tpack, d_scene, d_alb, d_aux, d_sh_a, d_sh_b, d_rgb,
+        d_neck, d_lut9, d_ntc, d_fb,
+        d_sc, sfont.curves.len as! u32, d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
+        d_hp, d_ch, sign_len, vol[..], st, w, h, ne, 0.72);
+    assert(!st.mip_dirty);
+    gpu::readback_u32s(ctx, d_mip12, mip_after[..]);
+    var l1_chg: i64 = 0; var l2_chg: i64 = 0; var l1_rgb: i64 = 0; var l2_rgb: i64 = 0;
+    for i in 0..16384 {
+        if mip_after[i] != mip_before[i] { l1_chg += 1; }
+        if (mip_after[i] & 0xFFFF) != (mip_before[i] & 0xFFFF) { l1_rgb += 1; }
+    }
+    for i in 16384..mip_n {
+        if mip_after[i] != mip_before[i] { l2_chg += 1; }
+        if (mip_after[i] & 0xFFFF) != (mip_before[i] & 0xFFFF) { l2_rgb += 1; }
+    }
+    assert(l1_chg > 0 && l2_chg > 0 && l1_rgb > 0 && l2_rgb > 0);
 
     var rep = gfork_opt::VisualReport {};
     let th = gfork_opt::VisualThresholds {};
@@ -332,6 +472,9 @@ fn verify_farm_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu_idx:
     print("GATE_FARM_GPU[", label, "]: backend=", gpu::backend(ctx), " avg_gpu_ms=", avg_ms,
           " fps=", 1000.0 / max(0.1, avg_ms), " stamp32_avg_ms=", stamp_ms_sum / 32.0,
           " cpu_gpu_sdf_err=", max_sdf_err, " lut_changed=", lut_changed,
+          " floor_rough=", floor_rough, " foot_contact=", foot_contact,
+          " atrous_ratio=", atrous_ratio, " ent_sh_d=", max_ent_d, " pond_n=", pond_n,
+          " mip_chg=", l1_chg, "/", l2_chg, " rgb=", l1_rgb, "/", l2_rgb,
           " det_diff=", det_diff, " alias_db=", rep.alias_ratio_db, " margin_db=", margin_db);
     assert(avg_ms <= 16.67 && det_diff == 0 && margin_db >= 0.0);
 }

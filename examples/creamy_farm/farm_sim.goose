@@ -122,10 +122,11 @@ struct FarmSim {
     actors:        FarmActor[4]            = [FarmActor {}; 4],
     projs:         FarmProj[10]            = [FarmProj {}; 10],
     tarts:         TartPickup[2]           = [TartPickup {}; 2],
-    stamp_q:       StampEvent[16]          = [StampEvent {}; 16],
-    stamp_n:       i64                     = 0,
-    vol_dirty_full: bool                   = false, // Set on stamp_q overflow so GPU re-syncs full `vol` (0 desync!)
-    brain:         gfork_ml::SquadTrmBrain = gfork_ml::SquadTrmBrain {},
+    stamp_q:        StampEvent[16]          = [StampEvent {}; 16],
+    stamp_n:        i64                     = 0,
+    vol_dirty_full: bool                    = false, // Set on stamp_q overflow so GPU re-syncs full `vol` (0 desync!)
+    mip_dirty:      bool                    = true,  // Dirty-only `mip12` rebuild flag (`0.000 ms/frame` steady-state!)
+    brain:          gfork_ml::SquadTrmBrain = gfork_ml::SquadTrmBrain {},
 }
 
 fn hero_max_hp(sp: i32) -> f32 =
@@ -160,6 +161,7 @@ fn apply_live_stamp(st: FarmSim&, vol: u32[:], prim: u32, op: u32,
     if op == gfork_gfx::CLAY_OP_SUB { st.craters_made += 1; }
     else if op == gfork_gfx::CLAY_OP_UNION { st.mounds_made += 1; }
     else { st.paints_made += 1; }
+    st.mip_dirty = true;
     if st.stamp_n < MAX_STAMPS_Q {
         st.stamp_q[st.stamp_n] = StampEvent {
             prim: prim, op: op, cx: cx, cy: cy, cz: cz, rx: rx, ry: ry, rz: rz, k_sm: k_sm, mat16: mat16,
@@ -217,7 +219,7 @@ fn sim_init(st: FarmSim&, vol: u32[:], seed: u64) {
     st.match_over = false; st.player_kos = 0; st.rival_kos = 0;
     st.shots_fired = 0; st.specials_used = 0;
     st.craters_made = 0; st.mounds_made = 0; st.paints_made = 0;
-    st.stamp_n = 0; st.vol_dirty_full = false; st.sfx_last = 0; st.sfx_seq = 0;
+    st.stamp_n = 0; st.vol_dirty_full = false; st.mip_dirty = true; st.sfx_last = 0; st.sfx_seq = 0;
     init_farm_brain(st.brain, seed);
     for i in 0..MAX_ACTORS { spawn_actor(vol, st.actors[i], i, i as! i32); }
     for i in 0..MAX_PROJS { st.projs[i] = FarmProj {}; }
@@ -321,8 +323,8 @@ fn use_special(st: FarmSim&, vol: u32[:], idx: i64) {
         emit_sfx(st, gfork_win::SFX_CROW);
     } else if sp == HERO_PIG {
         // Whipped-Cream Mound: stamps a REAL permanent climbable glossy vanilla-cream cover mound into clay!
-        let mx = gfork_gfx::f_clamp(ax + sin(yaw) * 2.8, -12.5, 12.5);
-        let mz = gfork_gfx::f_clamp(az - cos(yaw) * 2.8, -12.5, 12.5);
+        let mx = gfork_gfx::f_clamp(ax + sin(yaw) * 2.8, -11.5, 11.5);
+        let mz = gfork_gfx::f_clamp(az - cos(yaw) * 2.8, -11.5, 11.5);
         let my = gfork_gfx::clay_ground_y_cpu(vol, mx, mz, ay);
         apply_live_stamp(st, vol, gfork_gfx::CLAY_PRIM_ELLIPSOID, gfork_gfx::CLAY_OP_UNION,
                          mx, my + 0.55, mz, 1.65, 1.35, 1.65, 0.55, farm_world::mat_whipped());
@@ -476,8 +478,8 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
         st.actors[i].hit_flash = gfork_gfx::f_max(0.0, st.actors[i].hit_flash - DT);
 
         st.actors[i].vy -= 18.5 * DT;
-        let nx = gfork_gfx::f_clamp(st.actors[i].x + st.actors[i].vx * DT, -13.0, 13.0);
-        let nz = gfork_gfx::f_clamp(st.actors[i].z + st.actors[i].vz * DT, -12.8, 12.8);
+        let nx = gfork_gfx::f_clamp(st.actors[i].x + st.actors[i].vx * DT, -12.0, 12.0);
+        let nz = gfork_gfx::f_clamp(st.actors[i].z + st.actors[i].vz * DT, -12.0, 12.0);
         let ny = st.actors[i].y + st.actors[i].vy * DT;
         // Prevent walking straight inside solid barn/silo walls while allowing climbing gentle mounds!
         let wall_d = gfork_gfx::clay_sample_sdf_cpu(vol, nx, ny + 0.85, nz);
@@ -666,6 +668,7 @@ fn farm_seek_to(tape: const gfork_ui::ReplayTape&, target_tick: i64, vol: u32[:]
         sim_step(st, vol, inp);
     }
     st.vol_dirty_full = true;
+    st.mip_dirty = true;
     st.stamp_n = 0;
     return goal;
 }

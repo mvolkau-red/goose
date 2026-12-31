@@ -96,32 +96,40 @@ fn main() {
     defer gpu::close(ctx);
     if !ok_gpu { print("FATAL: GPU open failed"); return; }
 
-    let k_sky,   o0 = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_bake_pastel_sky), "k_bake_pastel_sky");         defer gpu::unload(k_sky);
-    let k_puff,  o1 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_blend_cloud_puffs_sky), "k_blend_cloud_puffs_sky"); defer gpu::unload(k_puff);
-    let k_stamp, o2 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_stamp), "k_clay_stamp");                  defer gpu::unload(k_stamp);
-    let k_cone,  o3 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_cone_prepass), "k_clay_cone_prepass");    defer gpu::unload(k_cone);
-    let k_ren,   o4 = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_render_creamy_farm), "k_render_creamy_farm");   defer gpu::unload(k_ren);
-    let k_neck,  o5 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_bilat_neck_60x34), "k_bilat_neck_60x34");      defer gpu::unload(k_neck);
-    let k_lut,   o6 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_lut9_tetra_grade), "k_lut9_tetra_grade");      defer gpu::unload(k_lut);
-    let k_slug,  o7 = gpu::load_bundle(ctx, gpu_bundle(gfork_ui::k_slug_draw_quad_3d), "k_slug_draw_quad_3d");     defer gpu::unload(k_slug);
-    assert(o0 && o1 && o2 && o3 && o4 && o5 && o6 && o7);
+    let k_sky,   o0  = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_bake_pastel_sky), "k_bake_pastel_sky");         defer gpu::unload(k_sky);
+    let k_puff,  o1  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_blend_cloud_puffs_sky), "k_blend_cloud_puffs_sky"); defer gpu::unload(k_puff);
+    let k_stamp, o2  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_stamp), "k_clay_stamp");                  defer gpu::unload(k_stamp);
+    let k_ml1,   o3  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_mip_l1), "k_clay_mip_l1");                defer gpu::unload(k_ml1);
+    let k_mpk,   o4  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_mip_pack12), "k_clay_mip_pack12");        defer gpu::unload(k_mpk);
+    let k_cone,  o5  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_clay_cone_prepass), "k_clay_cone_prepass");    defer gpu::unload(k_cone);
+    let k_gbuf,  o6  = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_farm_gbuf), "k_farm_gbuf");                     defer gpu::unload(k_gbuf);
+    let k_hsh,   o7  = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_farm_half_shgi), "k_farm_half_shgi");           defer gpu::unload(k_hsh);
+    let k_atr,   o8  = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_atrous_half), "k_atrous_half");                defer gpu::unload(k_atr);
+    let k_ups,   o9  = gpu::load_bundle(ctx, gpu_bundle(farm_gpu::k_farm_upsample_shade), "k_farm_upsample_shade"); defer gpu::unload(k_ups);
+    let k_neck,  o10 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_bilat_neck_60x34), "k_bilat_neck_60x34");      defer gpu::unload(k_neck);
+    let k_lut,   o11 = gpu::load_bundle(ctx, gpu_bundle(gfork_gfx::k_lut9_tetra_grade), "k_lut9_tetra_grade");      defer gpu::unload(k_lut);
+    let k_slug,  o12 = gpu::load_bundle(ctx, gpu_bundle(gfork_ui::k_slug_draw_quad_3d), "k_slug_draw_quad_3d");     defer gpu::unload(k_slug);
+    assert(o0 && o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8 && o9 && o10 && o11 && o12);
 
     let tx_n = (w + 7) / 8; let ty_n = (h + 7) / 8;
+    let n_hpx = (w / 2) * (h / 2);
     let d_vol,   a0  = gpu::alloc<u32>(ctx, gfork_gfx::CLAY_N);            defer gpu::free<u32>(d_vol);
-    let d_sky,   a1  = gpu::alloc<u32>(ctx, farm_gpu::SKY_W * farm_gpu::SKY_H); defer gpu::free<u32>(d_sky);
-    let d_puff,  a2  = gpu::alloc<f32>(ctx, 896);                          defer gpu::free<f32>(d_puff);
-    let d_t0,    a3  = gpu::alloc<f32>(ctx, tx_n * ty_n);                  defer gpu::free<f32>(d_t0);
-    let d_tmask, a4  = gpu::alloc<u32>(ctx, tx_n * ty_n);                  defer gpu::free<u32>(d_tmask);
-    let d_cam,   a5  = gpu::alloc<f32>(ctx, 16);                           defer gpu::free<f32>(d_cam);
-    let d_act4,  a6  = gpu::alloc<f32>(ctx, 64);                           defer gpu::free<f32>(d_act4);
-    let d_ent8,  a7  = gpu::alloc<f32>(ctx, 128);                          defer gpu::free<f32>(d_ent8);
-    let d_rgb,   a8  = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_rgb);
-    let d_aux,   a9  = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_aux);
-    let d_neck,  a10 = gpu::alloc<u32>(ctx, gfork_gfx::W2_NECK_LEN);       defer gpu::free<u32>(d_neck);
-    let d_lut9,  a11 = gpu::alloc<u32>(ctx, gfork_gfx::W2_LUT_TOTAL);      defer gpu::free<u32>(d_lut9);
-    let d_ntc,   a12 = gpu::alloc<u32>(ctx, gfork_gfx::W2_NTC_TOTAL);      defer gpu::free<u32>(d_ntc);
-    let d_fb,    a13 = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_fb);
-    assert(a0 && a1 && a2 && a3 && a4 && a5 && a6 && a7 && a8 && a9 && a10 && a11 && a12 && a13);
+    let d_l1t,   a1  = gpu::alloc<u32>(ctx, gfork_gfx::CLAY_L1_N);         defer gpu::free<u32>(d_l1t);
+    let d_mip12, a2  = gpu::alloc<u32>(ctx, gfork_gfx::CLAY_MIP12_N);      defer gpu::free<u32>(d_mip12);
+    let d_sky,   a3  = gpu::alloc<u32>(ctx, farm_gpu::SKY_W * farm_gpu::SKY_H); defer gpu::free<u32>(d_sky);
+    let d_puff,  a4  = gpu::alloc<f32>(ctx, 896);                          defer gpu::free<f32>(d_puff);
+    let d_tpack, a5  = gpu::alloc<u32>(ctx, tx_n * ty_n);                  defer gpu::free<u32>(d_tpack);
+    let d_scene, a6  = gpu::alloc<f32>(ctx, 144);                          defer gpu::free<f32>(d_scene);
+    let d_alb,   a7  = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_alb);
+    let d_aux,   a8  = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_aux);
+    let d_sh_a,  a9  = gpu::alloc<u32>(ctx, n_hpx);                        defer gpu::free<u32>(d_sh_a);
+    let d_sh_b,  a10 = gpu::alloc<u32>(ctx, n_hpx);                        defer gpu::free<u32>(d_sh_b);
+    let d_rgb,   a11 = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_rgb);
+    let d_neck,  a12 = gpu::alloc<u32>(ctx, gfork_gfx::W2_NECK_LEN);       defer gpu::free<u32>(d_neck);
+    let d_lut9,  a13 = gpu::alloc<u32>(ctx, gfork_gfx::W2_LUT_TOTAL);      defer gpu::free<u32>(d_lut9);
+    let d_ntc,   a14 = gpu::alloc<u32>(ctx, gfork_gfx::W2_NTC_TOTAL);      defer gpu::free<u32>(d_ntc);
+    let d_fb,    a15 = gpu::alloc<u32>(ctx, w * h);                        defer gpu::free<u32>(d_fb);
+    assert(a0 && a1 && a2 && a3 && a4 && a5 && a6 && a7 && a8 && a9 && a10 && a11 && a12 && a13 && a14 && a15);
     gpu::upload_slice<u32>(ctx, d_lut9, farm_lut9::GELATO_LUT9_U32[..]);
     gpu::upload_slice<u32>(ctx, d_ntc,  gfork_gfx::SHINKAI_NTC64_U32[..]);
 
@@ -160,9 +168,7 @@ fn main() {
     print("CREAMY_FARM_INIT: backend=", gpu::backend(ctx), " sky_ms=", sky_ms,
           " banach=", st.brain.banach_norm, " clay_KiB=", (gfork_gfx::CLAY_N * 4) / 1024, " lut9=", lut_on);
 
-    var cam_f: f32[16]  = [0.0; 16];
-    var act4:  f32[64]  = [0.0; 64];
-    var ent8:  f32[128] = [0.0; 128];
+    var scene_f: f32[144] = [0.0; 144];
     var host_fb: u32[>..] = []; host_fb.resize(w * h, 0);
 
     if headless {
@@ -191,13 +197,12 @@ fn main() {
             let cam_y: f32 = 4.1 + sin(st.sim_time * 0.55) * 0.45;
             let cam_z: f32 = cos(ang) * 9.8;
             let cam_yaw: f32 = -ang * 0.92;
-            let ne = farm_gpu::pack_farm_scene(st, cam_x, cam_y, cam_z, cam_yaw, -0.24, false, cam_f[..], act4[..], ent8[..]);
-            gpu::upload_slice<f32>(ctx, d_cam, cam_f[..]);
-            gpu::upload_slice<f32>(ctx, d_act4, act4[..]);
-            gpu::upload_slice<f32>(ctx, d_ent8, ent8[..]);
+            let ne = farm_gpu::pack_farm_scene(st, cam_x, cam_y, cam_z, cam_yaw, -0.24, false, scene_f[..]);
+            gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
             let kms = farm_gpu::dispatch_farm_frame(
-                ctx, k_stamp, k_cone, k_ren, k_neck, k_lut, k_slug,
-                d_vol, d_sky, d_t0, d_tmask, d_cam, d_act4, d_ent8, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb,
+                ctx, k_stamp, k_ml1, k_mpk, k_cone, k_gbuf, k_hsh, k_atr, k_ups, k_neck, k_lut, k_slug,
+                d_vol, d_l1t, d_mip12, d_sky, d_tpack, d_scene, d_alb, d_aux, d_sh_a, d_sh_b, d_rgb,
+                d_neck, d_lut9, d_ntc, d_fb,
                 d_sc, sfont.curves.len as! u32, d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
                 d_hp, d_ch, sign_len, vol[..], st, w, h, ne, if lut_on { 0.72 } else { 0.0 });
             if f >= 2 { gpu_ms_sum += kms; }
@@ -299,10 +304,9 @@ fn main() {
             if (wi.hotkeys & gfork_win::HK_RECORD) != 0 {
                 if !rec_on {
                     farm_sim::sim_init(st, vol[..], 54321);
-                    gpu::upload_slice<u32>(ctx, d_vol, vol[..]);
                     farm_sim::farm_tape_begin(tape, 54321, st.actors[0].species);
                     rec_on = true; prev_sfx_seq = 0; pend_yaw = 0.0; pend_pitch = 0.0; pend_swap = -1;
-                    acc_sec = 0.0; st.vol_dirty_full = false;
+                    acc_sec = 0.0; st.vol_dirty_full = true;
                 } else {
                     rec_on = false;
                     let _ = gfork_ui::tape_save(rec_out, tape);
@@ -310,9 +314,8 @@ fn main() {
             }
             if (wi.hotkeys & gfork_win::HK_RESET_ARENA) != 0 {
                 farm_sim::sim_init(st, vol[..], 54321);
-                gpu::upload_slice<u32>(ctx, d_vol, vol[..]);
                 prev_sfx_seq = 0; pend_yaw = 0.0; pend_pitch = 0.0; pend_swap = -1;
-                acc_sec = 0.0; st.vol_dirty_full = false;
+                acc_sec = 0.0; st.vol_dirty_full = true;
                 if rec_on { farm_sim::farm_tape_begin(tape, 54321, st.actors[0].species); }
             }
             if (wi.keys & gfork_win::KEY_E) != 0 { inp.special = true; }
@@ -366,13 +369,12 @@ fn main() {
             if !cam_ok { hide_p = true; }
             cpitch = gfork_gfx::f_clamp(p.pitch - 0.18, -0.75, 0.45);
         }
-        let ne = farm_gpu::pack_farm_scene(st, cam_x, cam_y, cam_z, p.yaw, cpitch, hide_p, cam_f[..], act4[..], ent8[..]);
-        gpu::upload_slice<f32>(ctx, d_cam, cam_f[..]);
-        gpu::upload_slice<f32>(ctx, d_act4, act4[..]);
-        gpu::upload_slice<f32>(ctx, d_ent8, ent8[..]);
+        let ne = farm_gpu::pack_farm_scene(st, cam_x, cam_y, cam_z, p.yaw, cpitch, hide_p, scene_f[..]);
+        gpu::upload_slice<f32>(ctx, d_scene, scene_f[..]);
         let _ = farm_gpu::dispatch_farm_frame(
-            ctx, k_stamp, k_cone, k_ren, k_neck, k_lut, k_slug,
-            d_vol, d_sky, d_t0, d_tmask, d_cam, d_act4, d_ent8, d_rgb, d_aux, d_neck, d_lut9, d_ntc, d_fb,
+            ctx, k_stamp, k_ml1, k_mpk, k_cone, k_gbuf, k_hsh, k_atr, k_ups, k_neck, k_lut, k_slug,
+            d_vol, d_l1t, d_mip12, d_sky, d_tpack, d_scene, d_alb, d_aux, d_sh_a, d_sh_b, d_rgb,
+            d_neck, d_lut9, d_ntc, d_fb,
             d_sc, sfont.curves.len as! u32, d_sb, sfont.bands.len as! u32, d_sh, sfont.band_hdr.len as! u32,
             d_hp, d_ch, sign_len, vol[..], st, w, h, ne, if lut_on { 0.72 } else { 0.0 });
         gpu::readback_u32s(ctx, d_fb, host_fb[..]);

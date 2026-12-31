@@ -237,3 +237,35 @@ pure inline fn pack_gbuf_anime(depth: f32, nx: f32, ny: f32, nz: f32, oid: u32) 
     let qy = f_clamp((oy * 0.5 + 0.5) * 31.0 + 0.5, 0.0, 31.0) as! u32;
     return (d16 & 65535) | ((qx & 31) << 16) | ((qy & 31) << 21) | ((oid & 63) << 26);
 }
+
+// Interleaved Gradient Noise (Jimenez 2014 — 0 textures, 0 temporal ghosting, ideal for A-Trous blur!)
+pure inline fn ign_noise(px: f32, py: f32) -> f32 =
+    f_fract(52.9829189 * f_fract(0.06711056 * px + 0.00583715 * py));
+
+// Pack 4 normalized `[0..1]` floats into `RGBA8` (`(a<<24)|(r<<16)|(g<<8)|b`)
+pure inline fn pack_rgba8(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let ri = f_clamp(r * 255.0 + 0.5, 0.0, 255.0) as! u32;
+    let gi = f_clamp(g * 255.0 + 0.5, 0.0, 255.0) as! u32;
+    let bi = f_clamp(b * 255.0 + 0.5, 0.0, 255.0) as! u32;
+    let ai = f_clamp(a * 255.0 + 0.5, 0.0, 255.0) as! u32;
+    return (ai << 24) | (ri << 16) | (gi << 8) | bi;
+}
+
+// Exact inverse of `pack_gbuf_anime` 5+5-bit octahedral normal (1 `sqrt` per normal instead of 3!)
+pure inline fn unpack_gbuf_oct_x(aux: u32) -> f32 = ((aux >> 16) & 31) * (2.0 / 31.0) - 1.0;
+pure inline fn unpack_gbuf_oct_y(aux: u32) -> f32 = ((aux >> 21) & 31) * (2.0 / 31.0) - 1.0;
+pure inline fn oct_unfold_x(ox: f32, oy: f32, oz: f32) -> f32 =
+    if oz < 0.0 { (1.0 - f_abs(oy)) * (if ox >= 0.0 { 1.0 } else { -1.0 }) } else { ox };
+pure inline fn oct_unfold_y(ox: f32, oy: f32, oz: f32) -> f32 =
+    if oz < 0.0 { (1.0 - f_abs(ox)) * (if oy >= 0.0 { 1.0 } else { -1.0 }) } else { oy };
+
+// Single-`sqrt` dot product between unit normal `(cnx,cny,cnz)` and packed `pack_gbuf_anime` normal in `aux`!
+pure inline fn oct_dot_aux(cnx: f32, cny: f32, cnz: f32, aux: u32) -> f32 {
+    let ox: f32 = unpack_gbuf_oct_x(aux);
+    let oy: f32 = unpack_gbuf_oct_y(aux);
+    let oz: f32 = 1.0 - f_abs(ox) - f_abs(oy);
+    let rx: f32 = oct_unfold_x(ox, oy, oz);
+    let ry: f32 = oct_unfold_y(ox, oy, oz);
+    let inv: f32 = 1.0 / f_max(1.0e-5, sqrt(rx * rx + ry * ry + oz * oz));
+    return f_clamp01((cnx * rx + cny * ry + cnz * oz) * inv);
+}

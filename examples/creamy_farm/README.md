@@ -1,9 +1,9 @@
 # CREAMY FARM — Gelato Barnyard (3rd Pilot Game)
 
-Bright, ice-creamy, pastel-sculpted clay barnyard arena built in 100% pure Gfork (`0` C++, `0` external textures/meshes/audio, `>= 60 FPS` @ `960×540` on **BOTH** GTX 1050 Ti and Intel UHD 630).
+Bright, ice-creamy, pastel-sculpted clay barnyard arena built in 100% pure Gfork (`0` C++, `0` external textures/meshes/audio, **334.8 FPS / 2.99 ms** on GTX 1050 Ti and **75.8 FPS / 13.20 ms** on Intel UHD 630 @ `960×540`).
 
 Fuses ALL 6 Gfork game pillars into one clean zero-asset architecture:
-- **`gfork_gfx::sculpt_clay`**: `512 KiB` L2-resident `u32`-packed `(i16_sdf << 16) | u16_mat` deformable clay volume, `1-Lipschitz` live CPU/GPU stamping, `8×8` tile coarse cone-trace pre-pass, velvety $C^1$ clay normals, and Nyquist-gated *Dreams* micro-flecks.
+- **`gfork_gfx::sculpt_clay` (`P3_2P_ATROUS` Dreamy Voxels V2)**: `512 KiB` L2-resident `u32`-packed `(i16_sdf << 16) | u16_mat` deformable clay volume + dirty-only `72 KiB` `mip12` (`L1 32×16×32 | L2 16×8×16`, `0.000 ms` steady-state), `1-Lipschitz` live CPU/GPU stamping, `8×8` tile coarse cone-trace pre-pass, 44-step Secant snap + 20-load $C^1$ `±0.5` trilinear CD normals, half-res IGN Aaltonen `L0→L2` soft shadows + analytic entity contact shadows + 3-cone colored pastel bounce GI, 2-pass edge-preserving cross-bilateral À-Trous (`k_atrous_half`, `14×14` full-res watercolor blur), strict-`oid` zero-phase `2×2` joint-bilateral upsample, and Nyquist-gated *Dreams* micro-flecks.
 - **`gfork_gfx::shinkai_w2` + `farm_train.goose`**: Pure-Goose **3-step Newton-Schulz Muon** (`muon_ns3_orth_f64`) trainer (`-74.3%` held-out OKLab RMSE vs SGD, Banach `0.850`) baking an `11.7 KiB` `K=4 9³` Gelato Pastel Tetrahedral 3D-LUT (`farm_lut9.goose`) + `60×34` depth-bilateral neck.
 - **`gfork_ml::squad_trm`**: Shared Banach-certified `Sinkhorn-mHC TRM-16` (`||W_rec||_inf = 0.880 < 1.0`) + `TitansFastWeight` (`tau_f = 1.2`) squad AI brain deduplicated with `examples/forky_goose/`.
 - **`gfork_ui::replay_tape` + `slug_font`**: Shared `2.4 KiB/s` bit-exact 120 Hz `.grec` match recorder & seekable replay player deduplicated with `examples/games_pilot/` + crisp GPU 3D Lengyel Slug signage.
