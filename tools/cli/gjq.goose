@@ -337,6 +337,43 @@ fn dedup_obj_scratch(d: JDoc&, mark: i64) {
     d.scratch.resize(w, 0);
 }
 
+// Deduplicates `d.scratch[mark..]` (0-alloc linear fast path <=16 pairs, O(K) hash table >16 pairs),
+// builds the `JV_OBJ`, and restores `d.scratch` to `mark`.
+fn finish_obj_scratch(d: JDoc&, mark: i64) -> i32 {
+    let n_pairs = (d.scratch.len - mark) >> 1;
+    if n_pairs > 16 {
+        dedup_obj_scratch(d, mark);
+    } else if n_pairs > 1 {
+        var w = mark;
+        var qi = mark;
+        while qi < d.scratch.len {
+            let kid = d.scratch[qi];
+            let vid = d.scratch[qi + 1];
+            let ks = jdoc_str_slice(d, kid);
+            var rep = false;
+            var pi = mark;
+            while pi < w {
+                if jdoc_str_slice(d, d.scratch[pi]) == ks {
+                    d.scratch[pi + 1] = vid;
+                    rep = true;
+                    break;
+                }
+                pi += 2;
+            }
+            if !rep {
+                d.scratch[w] = kid;
+                d.scratch[w + 1] = vid;
+                w += 2;
+            }
+            qi += 2;
+        }
+        d.scratch.resize(w, 0);
+    }
+    let id = jdoc_obj(d, d.scratch[mark..]);
+    d.scratch.resize(mark, 0);
+    return id;
+}
+
 // Parses one JSON value from `s[p0..end]` into `JDoc`. Returns `val_id, next_pos` (`val_id < 0` on error).
 recursive fn parse_jval(s: const u8[:], p0: i64, end: i64, d: JDoc&, tmp_s: u8[>..]&) -> i32, i64 {
     let p = skip_ws(s, p0, end);
@@ -385,7 +422,6 @@ recursive fn parse_jval(s: const u8[:], p0: i64, end: i64, d: JDoc&, tmp_s: u8[>
         var cur = skip_ws(s, p + 1, end);
         let mark = d.scratch.len;
         if cur < end && s[cur] == '}' { return jdoc_obj(d, d.scratch[mark..]), cur + 1; }
-        var defer_dedup = false;
         loop {
             cur = skip_ws(s, cur, end);
             if cur >= end || s[cur] != '"' { d.scratch.resize(mark, 0); return -1, cur; }
@@ -403,32 +439,12 @@ recursive fn parse_jval(s: const u8[:], p0: i64, end: i64, d: JDoc&, tmp_s: u8[>
             if cur >= end || s[cur] != ':' { d.scratch.resize(mark, 0); return -1, cur; }
             let vid, np = parse_jval(s, cur + 1, end, d, tmp_s);
             if vid < 0 { d.scratch.resize(mark, 0); return -1, np; }
-            // jq semantics: duplicate key overwrites previous key in place (<=16 linear, >16 O(1) hash dedup at `}`).
-            if !defer_dedup && (d.scratch.len - mark) < 32 {
-                let kslice = jdoc_str_slice(d, kid);
-                var replaced = false;
-                var qi = mark;
-                while qi < d.scratch.len {
-                    if jdoc_str_slice(d, d.scratch[qi]) == kslice {
-                        d.scratch[qi + 1] = vid;
-                        replaced = true;
-                        break;
-                    }
-                    qi += 2;
-                }
-                if !replaced { d.scratch.push(kid); d.scratch.push(vid); }
-            } else {
-                defer_dedup = true;
-                d.scratch.push(kid);
-                d.scratch.push(vid);
-            }
+            d.scratch.push(kid);
+            d.scratch.push(vid);
             cur = skip_ws(s, np, end);
             if cur >= end { d.scratch.resize(mark, 0); return -1, cur; }
             if s[cur] == '}' {
-                if defer_dedup { dedup_obj_scratch(d, mark); }
-                let id = jdoc_obj(d, d.scratch[mark..]);
-                d.scratch.resize(mark, 0);
-                return id, cur + 1;
+                return finish_obj_scratch(d, mark), cur + 1;
             }
             if s[cur] != ',' { d.scratch.resize(mark, 0); return -1, cur; }
             cur += 1;
@@ -1169,7 +1185,7 @@ pure inline fn cmp_jnum_pair(a_int: bool, a_i: i64, a_f: f64,
     return if a_f < b_f { -1 } else if a_f > b_f { 1 } else { 0 };
 }
 
-recursive fn jval_cmp(d: const JDoc&, a: i32, b: i32) -> i64 {
+recursive fn jval_cmp(d: const JDoc&, a: i32, b: i32, work: i32[>..]&) -> i64 {
     let va = d.vals[a];
     let vb = d.vals[b];
     if va.kind != vb.kind { return (va.kind as i64) - vb.kind; }
@@ -1183,12 +1199,48 @@ recursive fn jval_cmp(d: const JDoc&, a: i32, b: i32) -> i64 {
     if va.kind == JV_ARR {
         let n = min(va.len, vb.len);
         for i in 0..n {
-            let c = jval_cmp(d, d.items[va.off + i], d.items[vb.off + i]);
+            let c = jval_cmp(d, d.items[va.off + i], d.items[vb.off + i], work);
             if c != 0 { return c; }
         }
         return (va.len as i64) - vb.len;
     }
-    // jq object comparison: compare sorted key arrays lexicographically first, then values in sorted-key order (0 allocs).
+    // jq object comparison: compare sorted key arrays lexicographically first, then values in sorted-key order.
+    if va.len == 0 || vb.len == 0 { return (va.len as i64) - vb.len; }
+    if va.len > 16 || vb.len > 16 {
+        let ma = work.len;
+        for i in 0..va.len { work.push(i); }
+        let mb = work.len;
+        for i in 0..vb.len { work.push(i); }
+        sort(work[ma..mb]) { x, y =>
+            let xi: i64 = x;
+            let yi: i64 = y;
+            cmp_bytes(jdoc_str_slice(d, d.items[va.off + xi * 2]),
+                      jdoc_str_slice(d, d.items[va.off + yi * 2])) < 0
+        };
+        sort(work[mb..]) { x, y =>
+            let xi: i64 = x;
+            let yi: i64 = y;
+            cmp_bytes(jdoc_str_slice(d, d.items[vb.off + xi * 2]),
+                      jdoc_str_slice(d, d.items[vb.off + yi * 2])) < 0
+        };
+        let n = min(va.len, vb.len);
+        for i in 0..n {
+            let ai: i64 = work[ma + i];
+            let bi: i64 = work[mb + i];
+            let ck = cmp_bytes(jdoc_str_slice(d, d.items[va.off + ai * 2]),
+                               jdoc_str_slice(d, d.items[vb.off + bi * 2]));
+            if ck != 0 { work.resize(ma, 0); return ck; }
+        }
+        if va.len != vb.len { work.resize(ma, 0); return (va.len as i64) - vb.len; }
+        for i in 0..va.len {
+            let ai: i64 = work[ma + i];
+            let bi: i64 = work[mb + i];
+            let cv = jval_cmp(d, d.items[va.off + ai * 2 + 1], d.items[vb.off + bi * 2 + 1], work);
+            if cv != 0 { work.resize(ma, 0); return cv; }
+        }
+        work.resize(ma, 0);
+        return 0;
+    }
     let n = min(va.len, vb.len);
     var pa: i64 = -1;
     var pb: i64 = -1;
@@ -1205,7 +1257,7 @@ recursive fn jval_cmp(d: const JDoc&, a: i32, b: i32) -> i64 {
     for _ in 0..va.len {
         pa = obj_next_sorted_key(d, va, pa);
         pb = obj_next_sorted_key(d, vb, pb);
-        let cv = jval_cmp(d, d.items[va.off + pa * 2 + 1], d.items[vb.off + pb * 2 + 1]);
+        let cv = jval_cmp(d, d.items[va.off + pa * 2 + 1], d.items[vb.off + pb * 2 + 1], work);
         if cv != 0 { return cv; }
     }
     return 0;
@@ -1264,30 +1316,24 @@ fn jdoc_add(d: JDoc&, a: i32, b: i32) -> i32 {
         return jdoc_str(d, buf[..]);
     }
     if va.kind == JV_ARR && vb.kind == JV_ARR {
-        var es: i32[>..] = [];
-        for i in 0..va.len { es.push(d.items[va.off + i]); }
-        for i in 0..vb.len { es.push(d.items[vb.off + i]); }
-        return jdoc_arr(d, es[..]);
+        let mark = d.scratch.len;
+        for i in 0..va.len { d.scratch.push(d.items[va.off + i]); }
+        for i in 0..vb.len { d.scratch.push(d.items[vb.off + i]); }
+        let id = jdoc_arr(d, d.scratch[mark..]);
+        d.scratch.resize(mark, 0);
+        return id;
     }
     if va.kind == JV_OBJ && vb.kind == JV_OBJ {
-        var kv: i32[>..] = [];
+        let mark = d.scratch.len;
         for i in 0..va.len {
-            kv.push(d.items[va.off + i * 2]);
-            kv.push(d.items[va.off + i * 2 + 1]);
+            d.scratch.push(d.items[va.off + i * 2]);
+            d.scratch.push(d.items[va.off + i * 2 + 1]);
         }
         for i in 0..vb.len {
-            let bk = d.items[vb.off + i * 2];
-            let bv = d.items[vb.off + i * 2 + 1];
-            let ks = jdoc_str_slice(d, bk);
-            var found = false;
-            var qi: i64 = 0;
-            while qi < kv.len {
-                if jdoc_str_slice(d, kv[qi]) == ks { kv[qi + 1] = bv; found = true; break; }
-                qi += 2;
-            }
-            if !found { kv.push(bk); kv.push(bv); }
+            d.scratch.push(d.items[vb.off + i * 2]);
+            d.scratch.push(d.items[vb.off + i * 2 + 1]);
         }
-        return jdoc_obj(d, kv[..]);
+        return finish_obj_scratch(d, mark);
     }
     return jdoc_null(d);
 }
@@ -1406,19 +1452,12 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
             eval_expr(pr, ve, cur, d, env, vdoc, stk);
             let vid = if stk.len > v_mark { stk[v_mark] } else { jdoc_null(d) };
             stk.resize(v_mark, 0);
-            let ks = jdoc_str_slice(d, kid);
-            var replaced = false;
-            var qi = kv_mark;
-            while qi < stk.len {
-                if jdoc_str_slice(d, stk[qi]) == ks { stk[qi + 1] = vid; replaced = true; break; }
-                qi += 2;
-            }
-            if !replaced {
-                stk.push(kid);
-                stk.push(vid);
-            }
+            stk.push(kid);
+            stk.push(vid);
         }
-        let oid = jdoc_obj(d, stk[kv_mark..]);
+        let s_mark = d.scratch.len;
+        for qi in kv_mark..stk.len { d.scratch.push(stk[qi]); }
+        let oid = finish_obj_scratch(d, s_mark);
         stk.resize(kv_mark, 0);
         stk.push(oid);
         return;
@@ -1474,17 +1513,21 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
         let r_mark = stk.len;
         eval_expr(pr, e.right, cur, d, env, vdoc, stk);
         let r_end = stk.len;
+        var cwork: i32[>..] = [];
         for li in l_mark..r_mark {
             let a = stk[li];
             for ri in r_mark..r_end {
                 let b = stk[ri];
-                if e.aux == OP_EQ { stk.push(jdoc_bool(d, jval_cmp(d, a, b) == 0)); }
-                else if e.aux == OP_NE { stk.push(jdoc_bool(d, jval_cmp(d, a, b) != 0)); }
-                else if e.aux == OP_LT { stk.push(jdoc_bool(d, jval_cmp(d, a, b) < 0)); }
-                else if e.aux == OP_LE { stk.push(jdoc_bool(d, jval_cmp(d, a, b) <= 0)); }
-                else if e.aux == OP_GT { stk.push(jdoc_bool(d, jval_cmp(d, a, b) > 0)); }
-                else if e.aux == OP_GE { stk.push(jdoc_bool(d, jval_cmp(d, a, b) >= 0)); }
-                else if e.aux == OP_AND { stk.push(jdoc_bool(d, jval_truthy(d, a) && jval_truthy(d, b))); }
+                if e.aux >= OP_EQ && e.aux <= OP_GE {
+                    let c = jval_cmp(d, a, b, cwork);
+                    let ok = if e.aux == OP_EQ { c == 0 }
+                             else if e.aux == OP_NE { c != 0 }
+                             else if e.aux == OP_LT { c < 0 }
+                             else if e.aux == OP_LE { c <= 0 }
+                             else if e.aux == OP_GT { c > 0 }
+                             else { c >= 0 };
+                    stk.push(jdoc_bool(d, ok));
+                } else if e.aux == OP_AND { stk.push(jdoc_bool(d, jval_truthy(d, a) && jval_truthy(d, b))); }
                 else if e.aux == OP_OR { stk.push(jdoc_bool(d, jval_truthy(d, a) || jval_truthy(d, b))); }
                 else if e.aux == OP_ADD { stk.push(jdoc_add(d, a, b)); }
                 else if d.vals[a].kind == JV_NUM && d.vals[b].kind == JV_NUM {
@@ -1680,7 +1723,7 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
             },
             BI_FROM_ENTRIES => {
                 let v = d.vals[cur];
-                var kv: i32[>..] = [];
+                let mark = d.scratch.len;
                 if v.kind == JV_ARR {
                     for i in 0..v.len {
                         let elem = d.items[v.off + i];
@@ -1691,27 +1734,63 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
                         var vid = jdoc_obj_get(d, elem, "value");
                         if d.vals[vid].kind == JV_NULL { vid = jdoc_obj_get(d, elem, "Value"); }
                         if d.vals[kid].kind == JV_STR {
-                            let ks = jdoc_str_slice(d, kid);
-                            var rep = false;
-                            var qi: i64 = 0;
-                            while qi < kv.len {
-                                if jdoc_str_slice(d, kv[qi]) == ks { kv[qi + 1] = vid; rep = true; break; }
-                                qi += 2;
-                            }
-                            if !rep { kv.push(kid); kv.push(vid); }
+                            d.scratch.push(kid);
+                            d.scratch.push(vid);
                         }
                     }
                 }
-                stk.push(jdoc_obj(d, kv[..]));
+                stk.push(finish_obj_scratch(d, mark));
                 return;
             },
             BI_ADD => {
                 let v = d.vals[cur];
                 if v.kind == JV_ARR {
                     if v.len == 0 { stk.push(jdoc_null(d)); return; }
-                    var acc = d.items[v.off];
-                    for i in 1..v.len { acc = jdoc_add(d, acc, d.items[v.off + i]); }
-                    stk.push(acc);
+                    var k0: u8 = 0;
+                    var all_same = true;
+                    for i in 0..v.len {
+                        let ek = d.vals[d.items[v.off + i]].kind;
+                        if ek == JV_NULL { continue; }
+                        if k0 == 0 { k0 = ek; }
+                        else if ek != k0 { all_same = false; break; }
+                    }
+                    if k0 == 0 {
+                        stk.push(jdoc_null(d));
+                    } else if all_same && k0 == JV_STR {
+                        var sbuf: u8[>..] = [];
+                        for i in 0..v.len {
+                            let id = d.items[v.off + i];
+                            if d.vals[id].kind == JV_STR { sbuf.append(jdoc_str_slice(d, id)); }
+                        }
+                        stk.push(jdoc_str(d, sbuf[..]));
+                    } else if all_same && k0 == JV_ARR {
+                        let mark = d.scratch.len;
+                        for i in 0..v.len {
+                            let ev = d.vals[d.items[v.off + i]];
+                            if ev.kind == JV_ARR {
+                                for j in 0..ev.len { d.scratch.push(d.items[ev.off + j]); }
+                            }
+                        }
+                        let aid = jdoc_arr(d, d.scratch[mark..]);
+                        d.scratch.resize(mark, 0);
+                        stk.push(aid);
+                    } else if all_same && k0 == JV_OBJ {
+                        let mark = d.scratch.len;
+                        for i in 0..v.len {
+                            let ev = d.vals[d.items[v.off + i]];
+                            if ev.kind == JV_OBJ {
+                                for j in 0..ev.len {
+                                    d.scratch.push(d.items[ev.off + j * 2]);
+                                    d.scratch.push(d.items[ev.off + j * 2 + 1]);
+                                }
+                            }
+                        }
+                        stk.push(finish_obj_scratch(d, mark));
+                    } else {
+                        var acc = d.items[v.off];
+                        for i in 1..v.len { acc = jdoc_add(d, acc, d.items[v.off + i]); }
+                        stk.push(acc);
+                    }
                 } else {
                     stk.push(jdoc_null(d));
                 }
@@ -1720,11 +1799,12 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
             BI_SORT | BI_UNIQUE | BI_REVERSE | BI_MIN | BI_MAX => {
                 let v = d.vals[cur];
                 if v.kind != JV_ARR { stk.push(jdoc_null(d)); return; }
+                var cwork: i32[>..] = [];
                 if e.aux == BI_MIN || e.aux == BI_MAX {
                     if v.len == 0 { stk.push(jdoc_null(d)); return; }
                     var best = d.items[v.off];
                     for i in 1..v.len {
-                        let c = jval_cmp(d, d.items[v.off + i], best);
+                        let c = jval_cmp(d, d.items[v.off + i], best, cwork);
                         if (e.aux == BI_MIN && c < 0) || (e.aux == BI_MAX && c > 0) { best = d.items[v.off + i]; }
                     }
                     stk.push(best);
@@ -1739,11 +1819,11 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
                     stk.push(jdoc_arr(d, es[..]));
                     return;
                 }
-                if es.len > 1 { sort(es[..]) { a, b => jval_cmp(d, a, b) < 0 }; }
+                if es.len > 1 { sort(es[..]) { a, b => jval_cmp(d, a, b, cwork) < 0 }; }
                 if e.aux == BI_UNIQUE {
                     var u: i32[>..] = [];
                     for i in 0..es.len {
-                        if i == 0 || jval_cmp(d, es[i], es[i - 1]) != 0 { u.push(es[i]); }
+                        if i == 0 || jval_cmp(d, es[i], es[i - 1], cwork) != 0 { u.push(es[i]); }
                     }
                     stk.push(jdoc_arr(d, u[..]));
                     return;
@@ -2795,6 +2875,7 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
     loop {
         // 1-step `64 KiB -> 4 MiB` read ramp (`EXP-BLSD-1`: instant `| head -1` latency!).
         let req_sz: i64 = if first_chunk { 65536 } else { read_sz };
+        let prev_len = buf.len;
         let nr = ReadFn(buf, req_sz);
         let is_eof = nr <= 0;
         if is_eof && buf.len == 0 { break; }
@@ -2802,9 +2883,10 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
                           && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF { 3 } else { 0 };
         var cut = buf.len;
         if !is_eof {
-            let lnl = rfind_byte(buf[bom..], '\n');
+            let scan_from = max(bom, prev_len);
+            let lnl = rfind_byte(buf[scan_from..], '\n');
             if lnl < 0 { continue; }
-            cut = bom + lnl + 1;
+            cut = scan_from + lnl + 1;
         }
         first_chunk = false;
         let start_out = out.len;
