@@ -75,6 +75,108 @@ fn int_of(v: i64, ln: i64) -> i64 {
     return vint(v);
 }
 
+// `53C-TLA-FIX-TURBO`: `stlaplus` Quick unboxed integer & boolean fast paths (0 `mk_int`/`intern` boxing on hot arithmetic/comparisons)
+// + `Once` (`cur_ver`-stamped) 1-slot memo for pure 0-arg unprimed `N_DEF`s.
+var def_once_ok: i8[>..] = [];    // 0=uncomputed, 1=cacheable, -1=not cacheable
+var def_once_ver: i64[>..] = [];
+var def_once_val: i64[>..] = [];
+
+recursive fn def_once_scan(n: i64, depth: i64 = 24) -> bool {
+    if n < 0 { return true; }
+    if depth <= 0 { return false; }
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_PRIME || k == N_ENABLED || k == N_UNCHANGED { return false; }
+    if k == N_SUBST { return def_once_scan(nd.a, depth - 1); }
+    if k == N_BUILTIN && (nd.a == B_PRINT || nd.a == B_PRINTT || nd.a == B_ASSERT || nd.a == B_RANDOMELEM) { return false; }
+    if k == N_DEF { return !defs[nd.a].is_rec && def_once_scan(defs[nd.a].body, depth - 1); }
+    if k == N_APPLY {
+        for i in 0..nd.n { if !def_once_scan(kid(n, i), depth - 1) { return false; } }
+        return !defs[nd.a].is_rec && def_once_scan(defs[nd.a].body, depth - 1);
+    }
+    if !node_raw_kids(n) {
+        for i in 0..nd.n { if !def_once_scan(kid(n, i), depth - 1) { return false; } }
+    }
+    if a_ref(n) && !def_once_scan(nd.a, depth - 1) { return false; }
+    if b_ref(k) && nd.b >= 0 && !def_once_scan(nd.b, depth - 1) { return false; }
+    if k == N_IF && nd.c >= 0 && !def_once_scan(nd.c, depth - 1) { return false; }
+    return true;
+}
+
+recursive fn eval_i64(n: i64, env: i64) -> i64, bool {
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_NUM { return vint(nd.a), true; }
+    if k == N_CONSTV {
+        if vk(nd.a) == V_INT { return vint(nd.a), true; }
+        return 0, false;
+    }
+    if k == N_VAR {
+        let v = if initmode || primed { nxt[nd.a] } else { cur[nd.a] };
+        if v >= 0 && vk(v) == V_INT { return vint(v), true; }
+        return 0, false;
+    }
+    if k == N_PRIME {
+        let t = nd.a;
+        if nodes[t].k == N_VAR {
+            let v = nxt[nodes[t].a];
+            if v >= 0 && vk(v) == V_INT { return vint(v), true; }
+        }
+        return 0, false;
+    }
+    if k == N_BOUND || k == N_AT {
+        if env < 0 { return 0, false; }
+        let v = lookup(nd.b, env);
+        if vk(v) == V_INT { return vint(v), true; }
+        return 0, false;
+    }
+    if k == N_PLUS || k == N_MINUS || k == N_STAR {
+        let a, ok1 = eval_i64(nd.a, env);
+        if !ok1 { return 0, false; }
+        let b, ok2 = eval_i64(nd.b, env);
+        if !ok2 { return 0, false; }
+        var r: i64 = 0;
+        var ok = false;
+        if k == N_PLUS { r, ok = rt_add(a, b, tla_int32); }
+        else if k == N_MINUS { r, ok = rt_sub(a, b, tla_int32); }
+        else { r, ok = rt_mul(a, b, tla_int32); }
+        if !ok { fail(nd.line, if tla_int32 { "integer overflow (--int32 range)" } else { "64-bit integer overflow" }); }
+        return r, true;
+    }
+    if k == N_DEF && !defs[nd.a].is_rec {
+        return eval_i64(defs[nd.a].body, -1);
+    }
+    return 0, false;
+}
+
+// Pure closed-constant integer evaluator (never reads `cur[]`, `nxt[]`, or `envs[]`).
+fn static_eval_i64(n: i64) -> i64, bool {
+    if n < 0 { return 0, false; }
+    let k = nodes[n].k;
+    if k != N_NUM && k != N_CONSTV && nodes[n].isk != 1 { return 0, false; }
+    return eval_i64(n, -1);
+}
+
+// Soundness & OOM guard: true iff `s` is a small static set (`<= 4096` elems) safe to materialize via `eval(s, -1)`
+// during radix inference or auto-symmetry discovery (blocks giant `1..1000000000`, `SUBSET`, or `FUNCSET` explosions!).
+recursive fn small_static_set(s: i64, depth: i64 = 8) -> bool {
+    if s < 0 || depth <= 0 || nodes[s].isk != 1 || infinite_set(s) { return false; }
+    let nd .= nodes[s];
+    let k = nd.k;
+    if k == N_CONSTV { return vk(nd.a) == V_SET && vlen(nd.a) <= 4096; }
+    if k == N_SETENUM { return nd.n <= 4096; }
+    if k == N_DOTDOT {
+        let a, ok1 = eval_i64(nd.a, -1);
+        let b, ok2 = eval_i64(nd.b, -1);
+        return ok1 && ok2 && b >= a && ((b as! u64) - (a as! u64)) <= 4095;
+    }
+    if k == N_DEF { return !defs[nd.a].is_rec && small_static_set(defs[nd.a].body, depth - 1); }
+    if k == N_CUP || k == N_CAP || k == N_SETMINUS {
+        return small_static_set(nd.a, depth - 1) && small_static_set(nd.b, depth - 1);
+    }
+    return false;
+}
+
 recursive fn eval(n: i64, env: i64) -> i64 {
     if nodes[n].isk == 1 {
         let c = nodes[n].cache;
@@ -86,7 +188,37 @@ recursive fn eval(n: i64, env: i64) -> i64 {
     return eval_raw(n, env);
 }
 
-recursive fn eval_bool(n: i64, env: i64) -> bool { bool_of(eval(n, env), nodes[n].line) }
+recursive fn eval_bool(n: i64, env: i64) -> bool {
+    let nd .= nodes[n];
+    let k = nd.k;
+    if k == N_AND {
+        for i in 0..nd.n { if !eval_bool(kid(n, i), env) { return false; } }
+        return true;
+    }
+    if k == N_OR {
+        for i in 0..nd.n { if eval_bool(kid(n, i), env) { return true; } }
+        return false;
+    }
+    if k == N_NOT { return !eval_bool(nd.a, env); }
+    if k == N_IMPLIES { return !eval_bool(nd.a, env) || eval_bool(nd.b, env); }
+    if k == N_EQUIV { return eval_bool(nd.a, env) == eval_bool(nd.b, env); }
+    if k == N_LT || k == N_LE || k == N_GT || k == N_GE {
+        let a, ok1 = eval_i64(nd.a, env);
+        if ok1 {
+            let b, ok2 = eval_i64(nd.b, env);
+            if ok2 {
+                return if k == N_LT { a < b } else if k == N_LE { a <= b } else if k == N_GT { a > b } else { a >= b };
+            }
+        }
+    } else if k == N_EQ || k == N_NEQ {
+        let a, ok1 = eval_i64(nd.a, env);
+        if ok1 {
+            let b, ok2 = eval_i64(nd.b, env);
+            if ok2 { return (a == b) == (k == N_EQ); }
+        }
+    }
+    return bool_of(eval(n, env), nd.line);
+}
 
 // Is the set expression one that cannot be built (Nat, Int, STRING, Seq(S), a record set or SUBSET over one)?
 recursive fn infinite_set(s: i64) -> bool {
@@ -468,9 +600,30 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
         },
         N_SUBST => { return eval(nd.a, -1); },
         N_DEF => {
+            let did = nd.a;
+            if !initmode && !primed && cur_ver > 0 && did < defs.len {
+                if def_once_ok.len <= did {
+                    def_once_ok.resize(defs.len, 0);
+                    def_once_ver.resize(defs.len, -1);
+                    def_once_val.resize(defs.len, 0);
+                }
+                if def_once_ok[did] == 0 {
+                    def_once_ok[did] = if !defs[did].is_rec && def_once_scan(defs[did].body) { 1 } else { -1 };
+                }
+                if def_once_ok[did] == 1 {
+                    if def_once_ver[did] == cur_ver { return def_once_val[did]; }
+                    if eval_depth >= MAX_EVAL_DEPTH { fail(ln, "recursion depth exceeded (1024)"); }
+                    eval_depth += 1;
+                    let v = eval(defs[did].body, -1);
+                    eval_depth -= 1;
+                    def_once_ver[did] = cur_ver;
+                    def_once_val[did] = v;
+                    return v;
+                }
+            }
             if eval_depth >= MAX_EVAL_DEPTH { fail(ln, "recursion depth exceeded (1024)"); }
             eval_depth += 1;
-            let v = eval(defs[nd.a].body, -1);
+            let v = eval(defs[did].body, -1);
             eval_depth -= 1;
             return v;
         },
@@ -521,7 +674,7 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                     }
                     return mk_int(cnt);
                 },
-                B_FOLDSET, B_FOLDLEFT, B_FOLDRIGHT, B_REDUCESET, B_APAFOLDSET, B_APAFOLDSEQL => {
+                B_FOLDSET, B_FOLDLEFT, B_FOLDRIGHT, B_REDUCESET, B_APAFOLDSET, B_APAFOLDSEQL, B_FOLDFUNCTIONONSET, B_FOLDFUNCTION => {
                     let op = kid(n, 0);
                     let okind = nodes[op].k;
                     fn apply2(op_n: i64, ok_k: i64, va: i64, vb: i64, cur_env: i64, fln: i64) -> i64 {
@@ -544,6 +697,29 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                         }
                         fail(fln, "Fold first argument must be a 2-arg operator or LAMBDA");
                         return 0;
+                    }
+                    if nd.a == B_FOLDFUNCTIONONSET {
+                        var acc = eval(kid(n, 1), env);
+                        let fv = eval(kid(n, 2), env);
+                        let setv = eval(kid(n, 3), env);
+                        if vk(fv) != V_FUN { fail(ln, "FoldFunctionOnSet third argument must be a function"); }
+                        if vk(setv) != V_SET { fail(ln, "FoldFunctionOnSet fourth argument must be a set"); }
+                        for j in 0..vlen(setv) {
+                            let y = fun_at(fv, velem(setv, j));
+                            if y < 0 { fail(ln, "FoldFunctionOnSet element not in DOMAIN f"); }
+                            acc = apply2(op, okind, y, acc, env, ln);
+                        }
+                        return acc;
+                    }
+                    if nd.a == B_FOLDFUNCTION {
+                        var acc = eval(kid(n, 1), env);
+                        let fv = eval(kid(n, 2), env);
+                        if vk(fv) != V_FUN { fail(ln, "FoldFunction third argument must be a function"); }
+                        let npairs = vlen(fv) / 2;
+                        for j in 0..npairs {
+                            acc = apply2(op, okind, velem(fv, 2 * j + 1), acc, env, ln);
+                        }
+                        return acc;
                     }
                     if nd.a == B_FOLDSET {
                         var acc = eval(kid(n, 1), env);
@@ -1102,6 +1278,9 @@ recursive fn eval_raw(n: i64, env: i64) -> i64 {
                     return mk_int(if r < 0 { r + b } else { r });
                 },
                 N_DIV => {
+                    if nd.c == 1 {
+                        fail(ln, "real division '/' is unsupported in explicit integer BFS (use \\div for integer floor division)");
+                    }
                     let q, err = rt_div(a, b, tla_int32);
                     if err == -1 { fail(ln, "\\div by zero"); }
                     if err == -2 { fail(ln, "integer overflow in \\div"); }
@@ -1685,15 +1864,28 @@ struct AndPlan {
     inv: i64[32] = [-1; 32],
 }
 
-// Core `N_AND` planner over flat slice `seq[0..cn]` (in-place rewrite into `out_nodes`/`out_inv`).
-// Returns true iff equality-to-membership inversion or early pure-guard pushdown fired.
-fn plan_and_slice(seq: const i64[:], did_kahn: bool, pre_assigned: VMask, pre_nxt_int: VMask,
-                  out_nodes: i64[:], out_inv: i64[:], out_m: i64&) -> bool {
+// `53C-TLA-FIX-TURBO`: Direct-mapped memo cache for `plan_and_conjs_fast` (kills 54x `N_AND` regression!).
+const AND_PC_SIZE: i64 = 4096;
+struct AndPlanCacheEnt {
+    node: i64 = -1,
+    init: bool = false,
+    asgn: VMask = VMask {},
+    nint: VMask = VMask {},
+    res: i64 = 0,
+    plan: AndPlan = AndPlan {},
+}
+var and_pc: AndPlanCacheEnt[>..] = [];
+
+fn vm_hash(a: VMask) -> u64 {
+    return a.w[0] * 0x9e3779b97f4a7c15 ^ a.w[1] * 0xbf58476d1ce4e5b9 ^ a.w[2] * 0x94d049bb133111eb ^ a.w[3] * 0x517cc1b727220a95;
+}
+
+// Unified core `N_AND` planner over flat slice `seq[0..cn]` using caller-owned scratch slices
+// (stack arrays for `cn <= 32` fast path, dynamic buffers for `> 32` fallback — 0 duplication, 0 fast-path allocs).
+fn plan_and_slice_core(seq: const i64[:], did_kahn: bool, pre_assigned: VMask, pre_nxt_int: VMask,
+                       inv_rhs: i64[:], skip: bool[:], pre_asgn: VMask[:], pre_nint: VMask[:],
+                       out_nodes: i64[:], out_inv: i64[:], out_m: i64&) -> bool {
     let cn = seq.len;
-    var inv_rhs: i64[>..] = [];
-    var skip: bool[>..] = [];
-    inv_rhs.resize(cn, -1);
-    skip.resize(cn, false);
     var did_opt = did_kahn;
     var assigned = pre_assigned;
     var nxt_int = pre_nxt_int;
@@ -1717,7 +1909,6 @@ fn plan_and_slice(seq: const i64[:], did_kahn: bool, pre_assigned: VMask, pre_nx
                     let r_reads = if initmode { read_mask(rhs) } else { prime_mask(rhs) };
                     if vm_has(r_reads, v) || !vm_is_subset(r_reads, assigned) { continue; }
                     if expr_safe_kind(rhs, vm_zero(), nxt_int, assigned, 0, 12) < 1 { continue; }
-                    // Soundness: incrementally track `gap_asgn`/`gap_nint` so no skipped conjunct can write v or fail.
                     var gap_asgn = assigned;
                     var gap_nint = conj_update_int_mask(ci, vm_zero(), nxt_int, assigned);
                     vm_set(gap_asgn, v);
@@ -1753,11 +1944,6 @@ fn plan_and_slice(seq: const i64[:], did_kahn: bool, pre_assigned: VMask, pre_nx
             m += 1;
         }
     }
-    // Precompute incremental `pre_asgn`/`pre_nint` before each compacted slot for sound pure-guard pushdown.
-    var pre_asgn: VMask[>..] = [];
-    var pre_nint: VMask[>..] = [];
-    pre_asgn.resize(m + 1, vm_zero());
-    pre_nint.resize(m + 1, vm_zero());
     pre_asgn[0] = pre_assigned;
     pre_nint[0] = pre_nxt_int;
     for i in 0..m {
@@ -1802,34 +1988,73 @@ fn plan_and_slice(seq: const i64[:], did_kahn: bool, pre_assigned: VMask, pre_nx
     return did_opt;
 }
 
+fn plan_and_slice_fast(seq: const i64[:], did_kahn: bool, pre_assigned: VMask, pre_nxt_int: VMask,
+                       out_nodes: i64[:], out_inv: i64[:], out_m: i64&) -> bool {
+    var inv_rhs: i64[32] = [-1; 32];
+    var skip: bool[32] = [false; 32];
+    var pre_asgn: VMask[33] = [VMask {}; 33];
+    var pre_nint: VMask[33] = [VMask {}; 33];
+    return plan_and_slice_core(seq, did_kahn, pre_assigned, pre_nxt_int,
+        inv_rhs[..], skip[..], pre_asgn[..], pre_nint[..], out_nodes, out_inv, out_m);
+}
+
+fn plan_and_slice(seq: const i64[:], did_kahn: bool, pre_assigned: VMask, pre_nxt_int: VMask,
+                  out_nodes: i64[:], out_inv: i64[:], out_m: i64&) -> bool {
+    let cn = seq.len;
+    var inv_rhs: i64[>..] = [];
+    var skip: bool[>..] = [];
+    var pre_asgn: VMask[>..] = [];
+    var pre_nint: VMask[>..] = [];
+    inv_rhs.resize(cn, -1);
+    skip.resize(cn, false);
+    pre_asgn.resize(cn + 1, vm_zero());
+    pre_nint.resize(cn + 1, vm_zero());
+    return plan_and_slice_core(seq, did_kahn, pre_assigned, pre_nxt_int,
+        inv_rhs[..], skip[..], pre_asgn[..], pre_nint[..], out_nodes, out_inv, out_m);
+}
+
 // Fast stack-only `N_AND` planner (`<= 32` conjuncts, reuses `kahn_order_and_fast`):
 // returns `0` = unchanged, `1` = planned in `out`, `-1` = `> 32` conjuncts (use dynamic `plan_and_conjs`).
 fn plan_and_conjs_fast(n: i64, pre_assigned: VMask, pre_nxt_int: VMask, out: AndPlan&) -> i64 {
+    if and_pc.len == 0 { and_pc.resize(AND_PC_SIZE, AndPlanCacheEnt {}); }
+    let h = hash_mix(((n as! u64) * 0x9e3779b97f4a7c15) ^ (if initmode { 1 } else { 0 }) ^ vm_hash(pre_assigned) ^ (vm_hash(pre_nxt_int) * 31));
+    let slot = (h & ((AND_PC_SIZE - 1) as! u64)) as! i64;
+    let ent .= and_pc[slot];
+    if ent.node == n && ent.init == initmode && vm_eq(ent.asgn, pre_assigned) && vm_eq(ent.nint, pre_nxt_int) {
+        if ent.res == 1 { out = ent.plan; }
+        return ent.res;
+    }
     var flat_s: i64[32] = [0; 32];
     var ord_s: i64[32] = [0; 32];
     var cn: i64 = 0;
     let kr = kahn_order_and_fast(n, flat_s[..], ord_s[..], cn);
-    if kr < 0 { return -1; }
-    if cn <= 1 { return 0; }
-    var seq_s: i64[32] = [0; 32];
-    if kr == 1 {
-        for i in 0..cn { seq_s[i] = flat_s[ord_s[i]]; }
-    } else {
-        for i in 0..cn { seq_s[i] = flat_s[i]; }
-    }
-    // Quick zero-alloc skip if no `N_IN` and no pure guard to hoist and `!did_kahn`.
-    if kr == 0 {
-        var interesting = false;
-        for i in 0..cn {
-            let ck = nodes[seq_s[i]].k;
-            if ck == N_IN || (i > 0 && !vm_any(act_writes_mask(seq_s[i]))) { interesting = true; break; }
+    var res: i64 = 0;
+    if kr < 0 {
+        res = -1;
+    } else if cn > 1 {
+        var seq_s: i64[32] = [0; 32];
+        if kr == 1 {
+            for i in 0..cn { seq_s[i] = flat_s[ord_s[i]]; }
+        } else {
+            for i in 0..cn { seq_s[i] = flat_s[i]; }
         }
-        if !interesting { return 0; }
+        var interesting = kr == 1;
+        if !interesting {
+            for i in 0..cn {
+                let ck = nodes[seq_s[i]].k;
+                if ck == N_IN || (i > 0 && !vm_any(act_writes_mask(seq_s[i]))) { interesting = true; break; }
+            }
+        }
+        if interesting {
+            var m: i64 = 0;
+            if plan_and_slice_fast(seq_s[0..cn], kr == 1, pre_assigned, pre_nxt_int, out.nodes[..], out.inv[..], m) {
+                out.m = m;
+                res = 1;
+            }
+        }
     }
-    var m: i64 = 0;
-    if !plan_and_slice(seq_s[0..cn], kr == 1, pre_assigned, pre_nxt_int, out.nodes[..], out.inv[..], m) { return 0; }
-    out.m = m;
-    return 1;
+    and_pc[slot] = AndPlanCacheEnt { node: n, init: initmode, asgn: pre_assigned, nint: pre_nxt_int, res: res, plan: if res == 1 { out } else { AndPlan {} } };
+    return res;
 }
 
 // Dynamic fallback `N_AND` planner for `> 32` conjuncts.
@@ -1928,7 +2153,42 @@ struct ExistsPlan {
     conj_lvl: i64[32] = [0; 32],
 }
 
+const EX_PC_SIZE: i64 = 2048;
+struct ExistsPlanCacheEnt {
+    node: i64 = -1,
+    act: bool = false,
+    init: bool = false,
+    asgn: VMask = VMask {},
+    ok: bool = false,
+    plan: ExistsPlan = ExistsPlan {},
+}
+var ex_pc: ExistsPlanCacheEnt[>..] = [];
+
+fn plan_cache_clear() {
+    and_pc.clear();
+    ex_pc.clear();
+    def_once_ok.clear();
+    def_once_ver.clear();
+    def_once_val.clear();
+}
+
 fn plan_exists(n: i64, pre_assigned: VMask, action_mode: bool, out: ExistsPlan&) -> bool {
+    let nb = nodes[n].n;
+    if nb < 1 || nb > 32 || nodes[n].a < 0 || nodes[nodes[n].a].k != N_AND { return false; }
+    if ex_pc.len == 0 { ex_pc.resize(EX_PC_SIZE, ExistsPlanCacheEnt {}); }
+    let h = hash_mix(((n as! u64) * 0xbf58476d1ce4e5b9) ^ (if action_mode { 2 } else { 0 }) ^ (if initmode { 1 } else { 0 }) ^ vm_hash(pre_assigned));
+    let slot = (h & ((EX_PC_SIZE - 1) as! u64)) as! i64;
+    let ent .= ex_pc[slot];
+    if ent.node == n && ent.act == action_mode && ent.init == initmode && vm_eq(ent.asgn, pre_assigned) {
+        if ent.ok { out = ent.plan; }
+        return ent.ok;
+    }
+    let ok = plan_exists_compute(n, pre_assigned, action_mode, out);
+    ex_pc[slot] = ExistsPlanCacheEnt { node: n, act: action_mode, init: initmode, asgn: pre_assigned, ok: ok, plan: if ok { out } else { ExistsPlan {} } };
+    return ok;
+}
+
+fn plan_exists_compute(n: i64, pre_assigned: VMask, action_mode: bool, out: ExistsPlan&) -> bool {
     let nb = nodes[n].n;
     if nb < 1 || nb > 32 || nodes[n].a < 0 || nodes[nodes[n].a].k != N_AND { return false; }
     var w: i64[32] = [0; 32];
@@ -2227,6 +2487,9 @@ recursive fn expand_bind(n: i64, bi: i64, env: i64, mode: i64, d: i64) {
     }
 }
 
+var accept_spec_ltl: bool = false;
+var ispec_ltls: i64[>..] = [];
+
 recursive fn expand_temporal(n: i64, env: i64, mode: i64, d: i64) {
     let k = nodes[n].k;
     let ln = nodes[n].line;
@@ -2256,6 +2519,10 @@ recursive fn expand_temporal(n: i64, env: i64, mode: i64, d: i64) {
                 lfs.push(LFair { kind: 2, an: nodes[ba].a, env: env, sub_node: nodes[ba].b, sub_u: unchanged_info(ba) });
                 return;
             }
+        }
+        if accept_spec_ltl {
+            ispec_ltls.push(compile_tla_ltl(n, env, ln));
+            return;
         }
         fail(ln, "unsupported temporal formula in the specification: only WF_v(A), SF_v(A) and <>[][~A]_v");
     }
@@ -2364,6 +2631,8 @@ recursive fn il_neg(id: i64) -> i64 {
         5 => il_mk(4, il_neg(nd.a), il_neg(nd.b)),
         6 => il_mk(6, il_neg(nd.a), 0),
         7 => il_mk(8, il_neg(nd.a), il_neg(nd.b)),
+        9 => il_mk(10, nd.a, 0),
+        10 => il_mk(9, nd.a, 0),
         _ => il_mk(7, il_neg(nd.a), il_neg(nd.b)),
     };
 }
@@ -2471,6 +2740,18 @@ recursive fn compile_tla_ltl(n: i64, env: i64, ln: i64) -> i64 {
     }
     if k == N_TEMPORAL && nd.c == 1 { return il_box(compile_tla_ltl(nd.a, env, ln)); }
     if k == N_TEMPORAL && nd.c == 2 { return il_dia(compile_tla_ltl(nd.a, env, ln)); }
+    if k == N_BOXACT {
+        let fi = lfs.len;
+        if fi >= 64 { fail(ln, "more than 64 fairness/action-AP instances"); }
+        if nd.c == 1 {
+            // `<><<A>>_v`: bit `fi` set iff edge satisfies `<<A>>_v` (`A /\ v' # v`).
+            lfs.push(LFair { kind: 3, an: nd.a, env: env, sub_node: nd.b, sub_u: unchanged_info(n) });
+            return il_dia(il_mk(9, fi, 0));
+        }
+        // `[][A]_v`: bit `fi` set iff edge VIOLATES `[A]_v` (`v' # v /\ ~A`), so `G(~bit_fi)`.
+        lfs.push(LFair { kind: 4, an: nd.a, env: env, sub_node: nd.b, sub_u: unchanged_info(n) });
+        return il_box(il_mk(10, fi, 0));
+    }
     fail(ln, "unsupported temporal operator in LTL formula");
     return il_mk(0, 0, 0);
 }
@@ -2564,6 +2845,8 @@ fn load_temporal() {
     ap_preds.clear();
     il_nodes.clear();
     il_props.clear();
+    ispec_ltls.clear();
+    plan_cache_clear();
     ic_props.clear();
     ip_props.clear();
     icond_props.clear();
@@ -2615,4 +2898,204 @@ fn load_temporal() {
         else { format(il_labels, "P(<> <= ", ps.bound_steps, " ", name_text(ps.targ_name), ") ", op_s, " ", ps.threshold); }
         ip_props.push(IProbProp { bound_steps: ps.bound_steps, targ_ap: tap, op: ps.op, threshold: ps.threshold, label_off: loff, label_len: il_labels.len - loff });
     }
+}
+
+// ---------------------------------------------------------------- Shared M12 Static Soundness Verifier (`tlc` + `tla2goose`)
+var m12_seen_defs: bool[>..] = [];
+
+fn m12_reset_walk() {
+    m12_seen_defs.clear();
+    m12_seen_defs.resize(defs.len, false);
+}
+
+fn m12_visit_def(d: i64) -> bool {
+    if d < 0 || d >= defs.len { return false; }
+    if m12_seen_defs.len <= d { m12_seen_defs.resize(defs.len, false); }
+    if m12_seen_defs[d] { return false; }
+    m12_seen_defs[d] = true;
+    return true;
+}
+
+fn is_size_expr(n: i64) -> bool {
+    if n < 0 { return false; }
+    let nd = nodes[n];
+    return nd.k == N_BUILTIN && (nd.a == B_CARD || nd.a == B_LEN || nd.a == B_BAGCARD);
+}
+
+recursive fn val_has_int(v: i64) -> bool {
+    let k = vk(v);
+    if k == V_INT { return true; }
+    if k == V_SET || k == V_FUN {
+        for i in 0..vlen(v) { if val_has_int(velem(v, i)) { return true; } }
+    }
+    return false;
+}
+
+fn is_int_const_node(n: i64) -> bool {
+    if n < 0 { return false; }
+    let nd = nodes[n];
+    if nd.k == N_NUM || nd.k == N_DOTDOT { return true; }
+    if nd.k == N_CONSTV { return val_has_int(nd.a); }
+    if nd.isk == 1 && !infinite_set(n) {
+        let _, ok = eval_i64(n, -1);
+        if ok { return true; }
+        if small_static_set(n) { return val_has_int(eval(n, -1)); }
+    }
+    return false;
+}
+
+// Returns true iff `n` is a difference `a - b` of two non-constant expressions (shift-invariant under `-min`).
+fn is_m12_diff(n: i64) -> bool {
+    if n < 0 { return false; }
+    let nd = nodes[n];
+    return nd.k == N_MINUS && nd.isk == 0 && !is_int_const_node(nd.a) && !is_int_const_node(nd.b);
+}
+
+// Shared M12 comparison validator for `<,<=,>,>=` and (outside Init) `=, #`:
+// exempts pure size-vs-const/size (`Cardinality(s) < 2`) and under monotonic `-min` pure diff comparisons `(x-y) op c`.
+recursive fn m12_scan_cmp(nd: Node, in_init: bool, sym_mode: i64, bad_reason: i64&) -> bool {
+    let sa = is_size_expr(nd.a);
+    let sb = is_size_expr(nd.b);
+    let ca = is_int_const_node(nd.a);
+    let cb = is_int_const_node(nd.b);
+    if (sa && (cb || sb)) || (sb && (ca || sa)) {
+        if sa { m12_scan_rec(kid(nd.a, 0), in_init, sym_mode, bad_reason); }
+        if sb { m12_scan_rec(kid(nd.b, 0), in_init, sym_mode, bad_reason); }
+        return true;
+    }
+    if sym_mode == 1 {
+        let da = is_m12_diff(nd.a);
+        let db = is_m12_diff(nd.b);
+        if (da && (cb || db)) || (db && (ca || da)) {
+            if da {
+                m12_scan_rec(nodes[nd.a].a, in_init, sym_mode, bad_reason);
+                m12_scan_rec(nodes[nd.a].b, in_init, sym_mode, bad_reason);
+            }
+            if db {
+                m12_scan_rec(nodes[nd.b].a, in_init, sym_mode, bad_reason);
+                m12_scan_rec(nodes[nd.b].b, in_init, sym_mode, bad_reason);
+            }
+            return true;
+        }
+    }
+    if ca || cb || sa || sb { bad_reason = 2; return true; }
+    return false;
+}
+
+// `bad_reason`: 0=ok, 1=arithmetic, 2=literal/constant/index comparison, 3=symmetry-breaking builtin, 4=sequence/tuple/bag operator
+recursive fn m12_scan_rec(n: i64, in_init: bool, sym_mode: i64, bad_reason: i64&) {
+    if n < 0 || bad_reason != 0 { return; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_CHOOSE || (k == N_BUILTIN && (nd.a == B_TOSTRING || nd.a == B_SORTSEQ || nd.a == B_RANDOMELEM)) {
+        bad_reason = 3;
+        return;
+    }
+    // P0 M12 soundness: ban sequences/tuples/bags whose domain indices `1..Len(s)` or bag counts are shifted by `ordinal_collect_ints`!
+    if k == N_TUPLE || k == N_SEQSET || k == N_BAGADD || k == N_BAGSUB || k == N_SQSUBEQ || k == N_CIRC {
+        bad_reason = 4;
+        return;
+    }
+    if k == N_BUILTIN && (nd.a == B_LEN || nd.a == B_HEAD || nd.a == B_TAIL || nd.a == B_APPEND || nd.a == B_SUBSEQ ||
+       nd.a == B_SELECTSEQ || nd.a == B_FRONT || nd.a == B_LAST || nd.a == B_CONS || nd.a == B_REVERSE ||
+       nd.a == B_REMOVEAT || nd.a == B_INSERTAT || nd.a == B_SNOC || nd.a == B_ISPREFIX || nd.a == B_ISSUFFIX ||
+       nd.a == B_REMOVE || nd.a == B_REPLACEAT || nd.a == B_SETTOS || nd.a == B_ISABAG || nd.a == B_BAGTOS ||
+       nd.a == B_STOBAG || nd.a == B_BAGIN || nd.a == B_BAGCARD || nd.a == B_BAGUNION || nd.a == B_SUBBAG ||
+       nd.a == B_BAGADD || nd.a == B_BAGREMOVE || nd.a == B_BAGREMOVEALL) {
+        bad_reason = 4;
+        return;
+    }
+    // Reject non-unit-covariant aggregate/count builtins (shift-unsafe under both monotonic & ordinal!).
+    if k == N_BUILTIN && nd.isk == 0 && (nd.a == B_SUM || nd.a == B_SUMBAG || nd.a == B_COPIESIN ||
+       nd.a == B_QUANTIFY || nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT ||
+       nd.a == B_REDUCESET || nd.a == B_APAFOLDSET || nd.a == B_APAFOLDSEQL || nd.a == B_FOLDFUNCTIONONSET || nd.a == B_FOLDFUNCTION) {
+        bad_reason = 1;
+        return;
+    }
+    if (k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD || k == N_POW) && nd.isk == 0 {
+        if sym_mode == 1 {
+            // `-min` monotonic transposition (tlaplus#854): shift-covariant `x + c`, `c + x`, and `x - c` are sound!
+            let ca = is_int_const_node(nd.a);
+            let cb = is_int_const_node(nd.b);
+            if k == N_PLUS && ca != cb {
+                m12_scan_rec(if ca { nd.b } else { nd.a }, in_init, sym_mode, bad_reason);
+                return;
+            }
+            if k == N_MINUS && !ca && cb {
+                m12_scan_rec(nd.a, in_init, sym_mode, bad_reason);
+                return;
+            }
+        }
+        bad_reason = 1;
+        return;
+    }
+    if k == N_LT || k == N_LE || k == N_GT || k == N_GE {
+        if m12_scan_cmp(nd, in_init, sym_mode, bad_reason) { return; }
+    }
+    if !in_init {
+        if is_size_expr(n) { bad_reason = 2; return; }
+        if k == N_NUM || k == N_DOTDOT || k == N_NAT || (k == N_CONSTV && val_has_int(nd.a)) {
+            bad_reason = 2;
+            return;
+        }
+        if k == N_EQ || k == N_NEQ {
+            if m12_scan_cmp(nd, in_init, sym_mode, bad_reason) { return; }
+        }
+        if (k == N_IN || k == N_NOTIN) && (is_int_const_node(nd.a) || is_int_const_node(nd.b)) {
+            bad_reason = 2;
+            return;
+        }
+        if k == N_INDEX && is_int_const_node(nd.b) {
+            bad_reason = 2;
+            return;
+        }
+    }
+    if k == N_SUBST { m12_scan_rec(nd.a, in_init, sym_mode, bad_reason); return; }
+    if k == N_DEF {
+        if !in_init && is_int_const_node(n) { bad_reason = 2; return; }
+        if m12_visit_def(nd.a) { m12_scan_rec(defs[nd.a].body, in_init, sym_mode, bad_reason); }
+        return;
+    }
+    if k == N_APPLY {
+        for i in 0..nd.n { m12_scan_rec(kid(n, i), in_init, sym_mode, bad_reason); }
+        if m12_visit_def(nd.a) { m12_scan_rec(defs[nd.a].body, in_init, sym_mode, bad_reason); }
+        return;
+    }
+    if !node_raw_kids(n) {
+        for i in 0..nd.n { m12_scan_rec(kid(n, i), in_init, sym_mode, bad_reason); }
+    }
+    if a_ref(n) { m12_scan_rec(nd.a, in_init, sym_mode, bad_reason); }
+    if b_ref(k) && nd.b >= 0 { m12_scan_rec(nd.b, in_init, sym_mode, bad_reason); }
+    if k == N_IF && nd.c >= 0 { m12_scan_rec(nd.c, in_init, sym_mode, bad_reason); }
+}
+
+// Evaluates M12 static soundness for `sym_mode` (`1` = monotonic `-min`, `2` = ordinal). Returns 0 if sound, 1..4 if refused.
+fn sym_check_m12_reason(sym_mode: i64) -> i64 {
+    if sym_mode == 0 { return 0; }
+    var bad_reason: i64 = 0;
+    m12_reset_walk(); m12_scan_rec(init_n, true, sym_mode, bad_reason);
+    m12_reset_walk(); m12_scan_rec(next_n, false, sym_mode, bad_reason);
+    for d in invariants { m12_reset_walk(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in props { m12_reset_walk(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in tprops { m12_reset_walk(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in constraints { m12_reset_walk(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in action_constraints { m12_reset_walk(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in sometimes_defs { m12_reset_walk(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    for d in init_preds { m12_reset_walk(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
+    if postcondition_def >= 0 { m12_reset_walk(); m12_scan_rec(defs[postcondition_def].body, false, sym_mode, bad_reason); }
+    if view_def >= 0 { m12_reset_walk(); m12_scan_rec(defs[view_def].body, false, sym_mode, bad_reason); }
+    if symmetry_def >= 0 { m12_reset_walk(); m12_scan_rec(defs[symmetry_def].body, false, sym_mode, bad_reason); }
+    for ap in ap_preds { m12_reset_walk(); m12_scan_rec(ap.node, false, sym_mode, bad_reason); }
+    return bad_reason;
+}
+
+fn sym_m12_reason_msg(sym_mode: i64, bad_reason: i64) -> u8[>..] {
+    let mname: const u8[:] = if sym_mode == 1 { "monotonic" } else { "ordinal" };
+    let why: const u8[:] = if bad_reason == 1 { "arithmetic operator" }
+                           else if bad_reason == 2 { "literal/constant/index comparison" }
+                           else if bad_reason == 4 { "sequence/tuple/bag operator" }
+                           else if bad_reason == 5 { "integer SYMMETRY permutation (Permutations over V_INT)" }
+                           else if bad_reason == 6 { "temporal/liveness property (M13 fail-closed)" }
+                           else { "symmetry-breaking operator (CHOOSE/ToString/SortSeq/RandomElement)" };
+    return str("Symmetry mode '", mname, "' refused (M12): spec uses ", why, ".");
 }

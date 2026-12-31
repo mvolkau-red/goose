@@ -109,12 +109,43 @@ fn has_another_positional_after(av: u8[:][:], idx: i64, already_pos: i64) -> boo
     return false;
 }
 
+fn print_verb_help(verb: const u8[:]) {
+    if verb == "check" {
+        print("usage: goose tla check [options] <Spec[.tla]|dir> [Spec.cfg]");
+        print("  --workers N|auto       Parallel BFS workers");
+        print("  --exact | --no-exact   Toggle exact state comparison");
+        print("  --por | --no-deadlock  Partial-order reduction / disable deadlock check");
+        print("  --coverage             Report action coverage (exit 0)");
+        print("  --check-coverage       Fail (exit 12) on dead actions");
+        print("  --check-machine-closed Abadi-Lamport machine-closedness check");
+        print("  --symmetry-mode M      full | monotonic | ordinal");
+        print("  --auto-symmetry        Zero-annotation TLX auto-symmetry & 1-WL canon");
+        print("  --mode M               bfs | hunt | qd-hunt");
+        print("  --max-states N         State budget (INCONCLUSIVE exit 13)");
+        print("  --gpu | --adaptive | --no-adaptive | --unfair | --int32 | --format text|json|sarif");
+        return;
+    }
+    if verb == "prove" {
+        print("usage: goose tla prove <Spec> [Cfg] [--chc] [--param] [--k N] [--bmc N] [--rlimit N]");
+        return;
+    }
+    print("usage: goose tla ", verb, " [options] <Spec[.tla]> [Spec.cfg]  (see `goose tla --help` for full verb list)");
+}
+
 fn cli_main_argv(av: u8[:][:]) {
     if av.len < 2 || av[1] == "-h" || av[1] == "--help" || av[1] == "help" {
         print_help();
         return;
     }
     let verb = av[1];
+    // `-h` / `--help` on any of the 23 sub-verbs exits 0 cleanly!
+    for hi in 2..av.len {
+        if av[hi] == "--" { break; }
+        if av[hi] == "-h" || av[hi] == "--help" {
+            print_verb_help(verb);
+            return;
+        }
+    }
     if verb == "--self-test" || verb == "--selftest" || verb == "self-test" {
         var smsg: u8[>..] = [];
         let ok = gfork_tla::run_tla_17_self_test(smsg);
@@ -338,7 +369,16 @@ fn cli_main_argv(av: u8[:][:]) {
             if a == "--gpu" || a == "--gpu=auto" { opts.gpu = true; i += 1; continue; }
             if a == "--exact" { opts.exact = true; i += 1; continue; }
             if a == "--no-exact" { opts.exact = false; i += 1; continue; }
-            if a == "--coverage" || a == "--check-coverage" { opts.coverage = true; i += 1; continue; }
+            if a == "--por" { opts.por = true; i += 1; continue; }
+            if a == "--no-deadlock" || a == "-deadlock" { opts.no_deadlock = true; i += 1; continue; }
+            if a == "--coverage" { opts.coverage = true; i += 1; continue; }
+            if a == "--check-coverage" { opts.coverage = true; opts.check_coverage = true; i += 1; continue; }
+            if a == "--check-machine-closed" { opts.check_machine_closed = true; i += 1; continue; }
+            if a == "--auto-symmetry" { opts.auto_symmetry = true; i += 1; continue; }
+            if a == "--symmetry-mode" && i + 1 < av.len { set_str(opts.symmetry_mode, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--symmetry-mode=") { set_str(opts.symmetry_mode, a[16..]); i += 1; continue; }
+            if a == "--mode" && i + 1 < av.len { set_str(opts.mode, av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--mode=") { set_str(opts.mode, a[7..]); i += 1; continue; }
             if a == "--unfair" { opts.unfair = true; i += 1; continue; }
             if (a == "--workers" || a == "-w") && i + 1 < av.len { set_str(opts.workers, av[i + 1]); i += 2; continue; }
             if a == "--max-states" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--max-states takes a positive integer"); exit(2); } opts.max_states = v; i += 2; continue; }
@@ -728,11 +768,13 @@ fn cli_main_argv(av: u8[:][:]) {
         var bmc: i64 = 16;
         var rlimit: i64 = 2000000;
         var param_mode = false;
+        var chc_mode = false;
         var pos: (const u8[:])[>..] = [];
         var i: i64 = 2;
         while i < av.len {
             let a = av[i];
             if a == "--param" { param_mode = true; i += 1; continue; }
+            if a == "--chc" { chc_mode = true; i += 1; continue; }
             if a == "--k" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--k takes a positive integer"); exit(2); } k = v; i += 2; continue; }
             if (a == "--bmc" || a == "--triage-depth") && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v < 0 { eprint("--bmc/--triage-depth takes a non-negative integer"); exit(2); } bmc = v; i += 2; continue; }
             if a == "--rlimit" && i + 1 < av.len { let v, ok = parse_int(av[i + 1]); if !ok || v <= 0 { eprint("--rlimit takes a positive integer"); exit(2); } rlimit = v; i += 2; continue; }
@@ -741,8 +783,14 @@ fn cli_main_argv(av: u8[:][:]) {
             pos.push(a);
             i += 1;
         }
-        if pos.len == 0 { eprint("usage: goose tla prove <Spec> [Cfg] [--param] [--k N] [--bmc N]"); exit(2); }
+        if pos.len == 0 { eprint("usage: goose tla prove <Spec> [Cfg] [--chc] [--param] [--k N] [--bmc N]"); exit(2); }
         let cfg_arg: const u8[:] = if pos.len >= 2 { pos[1] } else { "" };
+        if chc_mode {
+            let rc, out = gfork_tla::prove_chc_spec(pos[0], cfg_arg, rlimit, tlc_bin, timeout_ms);
+            print(out);
+            if rc != 0 { exit(rc); }
+            return;
+        }
         if param_mode {
             let rc, out = gfork_tla::prove_param_spec(pos[0], cfg_arg, rlimit, fmt, tlc_bin, timeout_ms);
             print(out);

@@ -358,6 +358,12 @@ fn run_main(av: u8[:][:]) -> i64 {
     var por_mode = false;
     var coverage_mode = false;
     var check_coverage = false;
+    var check_mc = false;
+    var auto_sym = false;
+    var sym_mode_s: u8[>..] = [];
+    var mode_s: u8[>..] = [];
+    var few_states: i64 = 0;
+    var fast_compile = false;
     var use_spacer = true;
     var spacer_rlimit: i64 = 500000;
     var format_s: u8[>..] = [];
@@ -380,7 +386,20 @@ fn run_main(av: u8[:][:]) -> i64 {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
+        if a == "-h" || a == "--help" {
+            print("usage: tla-auto [options] Spec.tla [Spec.cfg]");
+            print("  --budget <ms>          Tier-1 tlc time budget before escalating (default 2000)");
+            print("  --few-states <N>       Deterministic Few-state gate before Tier-2/GPU escalation");
+            print("  --compile | --fast     Force Tier-2 compiled checker (--fast uses libtcc)");
+            print("  --gpu | --tier 1|2|3   Select BFS tier / GPU acceleration");
+            print("  --workers N|auto       Parallel BFS workers");
+            print("  --exact | --por | --no-deadlock | --coverage | --check-coverage | --unfair");
+            print("  --check-machine-closed | --auto-symmetry | --symmetry-mode M | --mode M");
+            print("  --max-states N | --format text|json|sarif | --no-cache | --spacer | --no-spacer");
+            return 0;
+        }
         if a == "--compile" { force_compile = true; i += 1; continue; }
+        if a == "--fast" { fast_compile = true; i += 1; continue; }
         if a == "--gpu" || a == "--gpu=auto" { gpu_mode = 1; i += 1; continue; }
         if a == "--gpu=off" { gpu_mode = 0; i += 1; continue; }
         if a == "--tier" && i + 1 < av.len {
@@ -397,6 +416,18 @@ fn run_main(av: u8[:][:]) -> i64 {
         if a == "--por" { por_mode = true; i += 1; continue; }
         if a == "--coverage" { coverage_mode = true; i += 1; continue; }
         if a == "--check-coverage" { coverage_mode = true; check_coverage = true; i += 1; continue; }
+        if a == "--check-machine-closed" { check_mc = true; i += 1; continue; }
+        if a == "--auto-symmetry" { auto_sym = true; i += 1; continue; }
+        if a == "--symmetry-mode" && i + 1 < av.len { sym_mode_s.clear(); sym_mode_s.append(av[i + 1]); i += 2; continue; }
+        if a.len >= 16 && a[..16] == "--symmetry-mode=" { sym_mode_s.clear(); sym_mode_s.append(a[16..]); i += 1; continue; }
+        if a == "--mode" && i + 1 < av.len { mode_s.clear(); mode_s.append(av[i + 1]); i += 2; continue; }
+        if a.len >= 7 && a[..7] == "--mode=" { mode_s.clear(); mode_s.append(a[7..]); i += 1; continue; }
+        if a == "--few-states" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if ok && v >= 0 { few_states = v; }
+            i += 2;
+            continue;
+        }
         if a == "--unfair" { unfair_mode = true; i += 1; continue; }
         if a == "--no-cache" { no_cache = true; i += 1; continue; }
         if a == "--spacer" { use_spacer = true; i += 1; continue; }
@@ -511,6 +542,10 @@ fn run_main(av: u8[:][:]) -> i64 {
 
     fn push_tlc_extra_flags(cmd: u8[>..]&) {
         if unfair_mode { push_arg(cmd, "--unfair"); }
+        if check_mc { push_arg(cmd, "--check-machine-closed"); }
+        if auto_sym { push_arg(cmd, "--auto-symmetry"); }
+        if sym_mode_s.len > 0 { push_arg(cmd, "--symmetry-mode"); push_arg(cmd, sym_mode_s); }
+        if mode_s.len > 0 { push_arg(cmd, "--mode"); push_arg(cmd, mode_s); }
         if max_states_s.len > 0 { push_arg(cmd, "--max-states"); push_arg(cmd, max_states_s); }
         if emit_test_s.len > 0 { push_arg(cmd, "--emit-test"); push_arg(cmd, emit_test_s); }
         var op: i64 = 0;
@@ -639,6 +674,10 @@ fn run_main(av: u8[:][:]) -> i64 {
     if exact_mode { push_arg(flags_sig, "--exact"); }
     if por_mode { push_arg(flags_sig, "--por"); }
     if check_coverage { push_arg(flags_sig, "--check-coverage"); } else if coverage_mode { push_arg(flags_sig, "--coverage"); }
+    if check_mc { push_arg(flags_sig, "--check-machine-closed"); }
+    if auto_sym { push_arg(flags_sig, "--auto-symmetry"); }
+    if sym_mode_s.len > 0 { push_arg(flags_sig, "--symmetry-mode"); push_arg(flags_sig, sym_mode_s); }
+    if mode_s.len > 0 { push_arg(flags_sig, "--mode"); push_arg(flags_sig, mode_s); }
     if !use_spacer { push_arg(flags_sig, "--no-spacer"); }
     if format_s.len > 0 {
         push_arg(flags_sig, "--format");
@@ -647,12 +686,11 @@ fn run_main(av: u8[:][:]) -> i64 {
     }
 
     // Stage 48A (`CP-167`): `AutoPlanState` `#sm::machine` governs tier escalation & cache-publish soundness!
-    let force_interp = overrides_s.len > 0 || unfair_mode || max_states_s.len > 0 || emit_test_s.len > 0;
-    let can_use_gpu = gpu_mode > 0 && trace_path.len == 0 && !coverage_mode && !por_mode
-                      && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0
+    let force_interp = overrides_s.len > 0 || unfair_mode || max_states_s.len > 0 || emit_test_s.len > 0
+                       || check_mc || auto_sym || sym_mode_s.len > 0 || mode_s.len > 0;
+    let can_use_gpu = gpu_mode > 0 && !force_interp && trace_path.len == 0 && !coverage_mode && !por_mode
                       && !int32_mode && (format_s.len == 0 || format_s == "text");
-    let allow_z3_cfg = !int32_mode && use_spacer && trace_path.len == 0 && !coverage_mode
-                       && overrides_s.len == 0 && !unfair_mode && max_states_s.len == 0 && emit_test_s.len == 0;
+    let allow_z3_cfg = !int32_mode && !force_interp && use_spacer && trace_path.len == 0 && !coverage_mode;
     var plan = AutoPlanState {
         can_cache: can_cache_pass,
         allow_gpu: can_use_gpu,
@@ -920,6 +958,7 @@ fn run_main(av: u8[:][:]) -> i64 {
     blake3::update(h_bin, "\0ENV\0");
     blake3::update(h_bin, env_hex);
     blake3::update(h_bin, str("\0SKIP\0", skip_inv_mask));
+    if fast_compile { blake3::update(h_bin, "\0FAST"); }
     var digest: u8[32] = [0; 32];
     blake3::finalize(h_bin, digest);
     var hash_hex: u8[>..] = [];
@@ -949,6 +988,10 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
         push_checker_flags(cmd);
         push_tlc_extra_flags(cmd);
+        if !force_interp && few_states > 0 && max_states_s.len == 0 {
+            push_arg(cmd, "--max-states");
+            push_arg(cmd, str(few_states));
+        }
         push_arg(cmd, spec_path);
         push_arg(cmd, cfg_path);
         push_lib_args(cmd);
@@ -960,7 +1003,8 @@ fn run_main(av: u8[:][:]) -> i64 {
             eprint("error: failed to execute ", tlc_bin);
             return 2;
         }
-        if code != -2 {
+        let few_hit = !force_interp && few_states > 0 && max_states_s.len == 0 && code == 13;
+        if code != -2 && !few_hit {
             if code == 0 {
                 let dec = decide(plan, AutoPlanCmd.TlcPass);
                 plan = evolve(plan, AutoPlanCmd.TlcPass);
@@ -978,7 +1022,11 @@ fn run_main(av: u8[:][:]) -> i64 {
         }
         plan = evolve(plan, AutoPlanCmd.TlcTimeout);
         if format_s.len == 0 || format_s == "text" {
-            eprint("[tla-auto] interpreter budget (", budget_ms, " ms) exceeded; compiling specialized checker...");
+            if few_hit {
+                eprint("[tla-auto] --few-states (", few_states, ") hit; compiling specialized checker...");
+            } else {
+                eprint("[tla-auto] interpreter budget (", budget_ms, " ms) exceeded; compiling specialized checker...");
+            }
         }
     } else if plan.stage == AP_STAGE_TLC_BUDGET {
         plan = evolve(plan, AutoPlanCmd.TlcTimeout);
@@ -1065,7 +1113,7 @@ fn run_main(av: u8[:][:]) -> i64 {
                     push_arg(rpl_cmd, tlc_bin);
                     push_checker_flags(rpl_cmd);
                     if gpu_states > 0 {
-                        let cap_st = if gpu_states < 50000 { gpu_states * 2 + 64 } else { 100000 };
+                        let cap_st = min(gpu_states * 2 + 64, 2000000);
                         push_arg(rpl_cmd, "--max-states");
                         push_arg(rpl_cmd, str(cap_st));
                     }
@@ -1074,7 +1122,7 @@ fn run_main(av: u8[:][:]) -> i64 {
                     push_lib_args(rpl_cmd);
                     var rpl_out: u8[>..] = [];
                     var rpl_err: u8[>..] = [];
-                    let rpl_rc = if dec.replay_gpu_12 { exec_raw(rpl_cmd, "", "", 3000, rpl_out, rpl_err) } else { -1 };
+                    let rpl_rc = if dec.replay_gpu_12 { exec_raw(rpl_cmd, "", "", 15000, rpl_out, rpl_err) } else { -1 };
                     if rpl_rc == 12 && rpl_out.len > 0 {
                         if dec.publish_viol { publish_tla_verdict(12, rpl_out[..]); }
                         write_stdout(rpl_out);
@@ -1192,6 +1240,7 @@ fn run_main(av: u8[:][:]) -> i64 {
         var bcmd: u8[>..] = [];
         push_arg(bcmd, goose_bin);
         push_arg(bcmd, "build");
+        if fast_compile { push_arg(bcmd, "--fast"); }
         push_arg(bcmd, gen_path);
         push_arg(bcmd, "-o");
         push_arg(bcmd, tmp_path);

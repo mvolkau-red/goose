@@ -398,7 +398,8 @@ fn handle_tsts2_plan_jsonl(s: const u8[:], snap: gpu_bfs::Tsts2Snapshot&, stats:
         }
     }
     let cmp_init = if req_has_init { req_init_hash } else { snap.init_hash };
-    let plan, lvl, dmask = gpu_bfs::tsts2_plan(snap, req_acts[..], has_live, cmp_init);
+    let plan, lvl, dm2048 = gpu_bfs::tsts2_plan_2048(snap, req_acts[..], has_live, cmp_init);
+    let dmask = dm2048.words[0];
     var pname: const u8[:] = "full_bfs";
     if plan == gpu_bfs::Tsts2Plan.InvRescanOnly { pname = "inv_rescan"; stats.inv_rescans += 1; }
     else if plan == gpu_bfs::Tsts2Plan.MonotoneDelta { pname = "monotone_delta"; stats.delta_bfs += 1; }

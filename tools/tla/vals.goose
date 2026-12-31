@@ -6,6 +6,7 @@ import vsimd;
 
 // The state the engine searches and the code that expands it reads and writes: nv slots, each a number.
 var nv: i64 = 0;
+var cur_ver: i64 = 0; // state version counter shared by engine.goose & interp.goose Once memo
 var cur: i64[>..<] = [];     // the state being expanded
 var nxt: i64[>..<] = [];     // the successor being built, -1 = unassigned
 var initmode = false;        // unprimed variables are assigned (Init)

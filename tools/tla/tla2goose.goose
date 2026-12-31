@@ -273,9 +273,9 @@ fn mk_shape(kind: i64, dom: i64, child: i64, size: i64) -> i64 {
     return shapes.len - 1;
 }
 var g_in_prop = false;        // generating a property: a primed expression is read after the successor is complete
-var g_cur: i64 = 0;            // 0: unprimed variables are read from cur; 3: from chk (invariants)
-fn curn() -> const u8[:] { return if g_cur == 3 { "chk" } else { "cur" }; }
-fn curv() -> const u8[:] { return if g_cur == 3 { "chk_ver" } else { "cur_ver" }; }
+var g_cur: i64 = 0;            // 0: cur; 3: chk (alias/ginit_pred); 4: nxt (zero-copy inv_nxt_direct!)
+fn curn() -> const u8[:] { return if g_cur == 3 { "chk" } else if g_cur == 4 { "nxt" } else { "cur" }; }
+fn curv() -> const u8[:] { return if g_cur == 3 { "chk_ver" } else if g_cur == 4 { "nxt_ver" } else { "cur_ver" }; }
 fn wslot(src: i64, slot: i64, dt: i64) {
     format(g, if src == 0 { curn() } else if src == 1 { "nxt" } else if src == 2 { "st" } else { "chk" }, "[", slot);
     if dt > 0 { format(g, " + t", dt); }
@@ -318,10 +318,10 @@ recursive fn shape_of_set(s: i64) -> i64 {
     let t = deref_def_subst(s);
     if nodes[t].k == N_FUNCSET && is_static(nodes[t].a, -1) {
         let d = fold(nodes[t].a, -1);
-        if vk(d) == V_SET && vlen(d) > 0 && vlen(d) <= 16 {
+        if vk(d) == V_SET && vlen(d) > 0 && vlen(d) <= 64 {
             let c = shape_of_set(nodes[t].b);
             let size = vlen(d) * shapes[c].size;
-            if size <= 32 { return mk_shape(SH_ARR, d, c, size); }
+            if size <= 256 { return mk_shape(SH_ARR, d, c, size); }
         }
     }
     return 0;
@@ -511,8 +511,9 @@ recursive fn goutline_apply(n: i64, env: i64) -> i64, i64 {
         ftmp.push(ak);
         ftmp.push(ax);
     }
-    let key = nodes[n].a * 16 + (if primed { 1 } else { 0 }) + (if g_cur == 3 { 2 } else { 0 })
-              + (if initmode { 4 } else { 0 }) + (if g_ehit >= 0 { 8 } else { 0 });
+    let cur_tag = if g_cur == 4 { 2 } else if g_cur == 3 { 1 } else { 0 };
+    let key = nodes[n].a * 32 + (if primed { 1 } else { 0 }) + cur_tag * 2
+              + (if initmode { 8 } else { 0 }) + (if g_ehit >= 0 { 16 } else { 0 });
     var f: i64 = -1;
     for i in 0..oa_key.len {
         if oa_key[i] == key {
@@ -584,7 +585,8 @@ recursive fn goutline_apply(n: i64, env: i64) -> i64, i64 {
 
 recursive fn goutline(n: i64) -> i64, i64 {
     let body = if nodes[n].k == N_SUBST { nodes[n].a } else { defs[nodes[n].a].body };
-    let key = n * 4 + (if primed { 1 } else { 0 }) + (if g_cur == 3 { 2 } else { 0 });
+    let cur_tag = if g_cur == 4 { 2 } else if g_cur == 3 { 1 } else { 0 };
+    let key = n * 8 + (if primed { 1 } else { 0 }) + cur_tag * 2;
     var f: i64 = -1;
     for i in 0..ol_key.len { if ol_key[i] == key { f = ol_fn[i]; } }
     if f < 0 {
@@ -661,7 +663,7 @@ recursive fn gxl(n: i64, env: i64) -> i64, i64 {
         let k = nodes[n].k;
         if k == N_VAR && shapes[vinfo[nodes[n].a].shape].kind != SH_ATOM {
             let v = nodes[n].a;
-            var src: i64 = if g_cur == 3 { 3 } else { 0 };
+            var src: i64 = if g_cur == 3 { 3 } else if g_cur == 4 { 1 } else { 0 };
             if initmode || primed {
                 if !vm_has(g_assigned, v) { wfail(n, "variable read before it is assigned"); return K_CONST, v_false; }
                 src = 1;
@@ -1077,6 +1079,9 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
             return K_INT, r;
         }
         if k == N_DIV {
+            if nodes[n].c == 1 {
+                fail(nodes[n].line, "real division '/' is unsupported for discrete integer BFS; use '\\div' for integer floor division");
+            }
             let r = tmpn();
             let e = tmpn();
             format(g, "let n", r, ", e", e, " = rt_div(");
@@ -1701,7 +1706,7 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         end_stmt();
         return K_ID, out_t;
     }
-    if nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT {
+    if nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT || nd.a == B_FOLDFUNCTIONONSET || nd.a == B_FOLDFUNCTION {
         let pn = kid(n, 0);
         let pnd .= nodes[pn];
         let is_lam = pnd.k == N_LAMBDA;
@@ -1731,6 +1736,23 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
             wfail(n, "FoldSet third argument must be a set");
             g.append("}\n");
             format(g, "for j", j, " in 0..vlen(t", col, ") {\nlet t", el, ": i64 = velem(t", col, ", j", j, ");\n");
+        } else if nd.a == B_FOLDFUNCTIONONSET {
+            let sk0, sx0 = gx(kid(n, 3), env);
+            let sset = begin_id();
+            wref(sk0, sx0);
+            end_stmt();
+            format(g, "if vk(t", col, ") != V_FUN { ");
+            wfail(n, "FoldFunctionOnSet third argument must be a function");
+            format(g, "}\nif vk(t", sset, ") != V_SET { ");
+            wfail(n, "FoldFunctionOnSet fourth argument must be a set");
+            format(g, "}\nfor j", j, " in 0..vlen(t", sset, ") {\nlet t", el, ": i64 = fun_at(t", col, ", velem(t", sset, ", j", j, "));\nif t", el, " < 0 { ");
+            wfail(n, "FoldFunctionOnSet element not in DOMAIN f");
+            g.append("}\n");
+        } else if nd.a == B_FOLDFUNCTION {
+            format(g, "if vk(t", col, ") != V_FUN { ");
+            wfail(n, "FoldFunction third argument must be a function");
+            g.append("}\n");
+            format(g, "for j", j, " in 0..vlen(t", col, ") / 2 {\nlet t", el, ": i64 = velem(t", col, ", 2 * j", j, " + 1);\n");
         } else if nd.a == B_FOLDLEFT {
             format(g, "if vk(t", col, ") != V_FUN { ");
             wfail(n, "FoldLeft third argument must be a sequence");
@@ -2995,9 +3017,12 @@ recursive fn genabled_body(a: i64, env: i64) -> i64 {
     let sm = tmpn();
     format(g, "let sm", sm, " = tmp.len;\nfor v in 0..nv { tmp.push(nxt[v]); nxt[v] = -1; }\nvar eh", h, ": bool = false;\n");
     let in_init = initmode;
-    if in_init {
+    let swap_nxt = in_init || g_cur == 4;
+    let save_cur = g_cur;
+    if swap_nxt {
         format(g, "for v in 0..nv { tmp.push(cur[v]); cur[v] = tmp[sm", sm, " + v]; }\ncur_ver += 1;\n");
         initmode = false;
+        g_cur = 0;
     }
     let save_assigned = g_assigned;
     let save_int_vars = g_int_vars;
@@ -3015,9 +3040,10 @@ recursive fn genabled_body(a: i64, env: i64) -> i64 {
     g_ehit = save_ehit;
     g_int_vars = save_int_vars;
     g_assigned = save_assigned;
-    if in_init {
+    if swap_nxt {
         format(g, "for v in 0..nv { cur[v] = tmp[sm", sm, " + nv + v]; }\ncur_ver += 1;\n");
-        initmode = true;
+        initmode = in_init;
+        g_cur = save_cur;
     }
     format(g, "for v in 0..nv { nxt[v] = tmp[sm", sm, " + v]; }\ntmp.resize(sm", sm, ");\n");
     let b = begin_bool();
@@ -3032,7 +3058,8 @@ recursive fn genabled(n: i64, env: i64) -> i64, i64 {
         let b = genabled_body(a, env);
         return K_BOOL, b;
     }
-    let key = n * 8 + (if g_cur == 3 { 2 } else { 0 }) + (if initmode { 4 } else { 0 });
+    let cur_tag = if g_cur == 4 { 2 } else if g_cur == 3 { 1 } else { 0 };
+    let key = n * 16 + cur_tag * 2 + (if initmode { 8 } else { 0 });
     var f: i64 = -1;
     for i in 0..oe_key.len { if oe_key[i] == key { f = oe_fn[i]; } }
     if f < 0 {
@@ -3577,6 +3604,15 @@ var smt_param_mode: bool = false;
 
 fn main() {
     let av = args();
+    if av.len >= 2 && (av[1] == "-h" || av[1] == "--help") {
+        print("usage: tla2goose [options] Spec.tla Spec.cfg [libdir ...]");
+        print("  --tier 1|2             Tier-1 (value-ID) or Tier-2 (flat array/bitmask) codegen");
+        print("  --prove | --prove-param | --chc  Z3 inductive / parameterized / CHC proof emitter");
+        print("  --contracts            Emit Goose Z3 contract stubs");
+        print("  --lift | --lift-gpu | --lift-sm  Emit native Goose / GPU / state-machine code");
+        print("  --exact | --no-deadlock | --int32 | --idbits N | --skip-inv MASK");
+        return;
+    }
     var a0: i64 = 1;
     var contracts_mode = false;
     var chc_mode = false;
@@ -3669,6 +3705,14 @@ fn main() {
             if av[a0] == "--unroll" { unroll = w; } else { vunroll = w; }
             a0 += 2;
             continue;
+        }
+        if av.len > a0 && (av[a0] == "-h" || av[a0] == "--help") {
+            print("usage: tla2goose [options] Spec.tla Spec.cfg [libdir ...]");
+            return;
+        }
+        if av.len > a0 && av[a0].len > 0 && av[a0][0] == '-' {
+            eprint("tla2goose: unknown option '", av[a0], "' (use --help)\n");
+            exit(2);
         }
         break;
     }
@@ -4624,6 +4668,9 @@ recursive fn sexpr(n: i64) {
     if k == N_EQ || k == N_LT || k == N_LE || k == N_GT || k == N_GE
         || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD {
         let is_real = smt_expr_is_real(nd.a, 12) || smt_expr_is_real(nd.b, 12);
+        if k == N_DIV && nd.c == 1 && !is_real {
+            fail(nd.line, "--prove/--chc: real division '/' requires Real-sorted variable (declare x \\in Real) — refusing silent integer floor div");
+        }
         if k == N_DIV || k == N_MOD {
             let bk = nodes[nd.b].k;
             let pos_const = (bk == N_NUM && vint(nodes[nd.b].a) > 0) ||
@@ -5768,6 +5815,9 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
         return;
     }
     if nd.k == N_DIV || nd.k == N_MOD {
+        if nd.k == N_DIV && nd.c == 1 {
+            fail(nd.line, "real division '/' is unsupported for discrete integer lifting; use '\\div' for integer floor division");
+        }
         out.append(if nd.k == N_DIV { "tla_div(" } else { "tla_mod(" });
         lift_emit_expr(out, nd.a, env);
         out.append(", ");
@@ -8730,7 +8780,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     for ci in 0..num_act_comps { format(prog, ci, " => ", if comp_ample[ci] { "true" } else { "false" }, ",\n"); }
     prog.append("_ => false,\n}\n}\n");
     format(prog, "fn hook_user_nvars() -> i64 { return ", user_nv, "; }\n");
-    format(prog, "fn hook_has_view_or_sym() -> bool { return ", if view_def >= 0 || symmetry_def >= 0 { "true" } else { "false" }, "; }\n");
+    format(prog, "fn hook_has_view_or_sym() -> bool { return ", if view_def >= 0 || symmetry_def >= 0 { "true" } else { "sym_ord_mode != 0 || sym_use_1wl" }, "; }\n");
     prog.append("\nfn hook_init() { gen_init(); }\n");
     format(prog, "\nfn hook_nvars() -> i64 { return ", nv, "; }\n");
     prog.append("\nfn hook_var_value(v: i64, st: i64[:]) -> i64 {\nmatch v {\n");
@@ -8750,7 +8800,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     fn emit_state_pred(name: const u8[:], body: i64, env: i64) {
         begin_fn(name, " -> bool", body);
         g_assigned = vm_zero();
-        g_cur = 3;
+        g_cur = 4;
         let bk, bx = gx(body, env);
         g.append("return ");
         wbool(bk, bx);
@@ -8793,21 +8843,20 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     }
     prog.append("\nfn hook_constraint() -> bool {\n");
     if constraints.len > 0 {
-        prog.append("for v in 0..nv { chk[v] = nxt[v]; }\nchk_ver += 1;\n");
         for i in 0..constraints.len { format(prog, "if !gen_con", i, "() { return false; }\n"); }
     }
     prog.append("return true;\n}\n");
     if view_def >= 0 {
         begin_fn("gen_view", " -> i64", defs[view_def].body);
         g_assigned = vm_zero();
-        g_cur = 3;
+        g_cur = 4;
         let vk0, vx0 = gx(defs[view_def].body, -1);
         g.append("return ");
         wref(vk0, vx0);
         g.append(";\n");
         end_fn();
         g_cur = 0;
-        prog.append("\nfn hook_view() -> u64 {\nfor v in 0..nv { chk[v] = nxt[v]; }\nchk_ver += 1;\nreturn struct_hash(gen_view()) | 1;\n}\n");
+        prog.append("\nfn hook_view() -> u64 {\nreturn struct_hash(gen_view()) | 1;\n}\n");
     } else {
         prog.append("\nfn hook_view() -> u64 { return 0; }\n");
     }
@@ -8852,7 +8901,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
             format(out, "let sh", rid, ": u64 = hash_mix(hash_mix((V_FUN as! u64) + 101) ^ fa", rid, ") | 1;\n");
             return rid;
         }
-        prog.append("\nfn hook_sym_fp(st: i64[:]) -> u64 {\nif sym_perms.len == 0 { return 0; }\nvar best: u64 = 0;\nfor pi in -1..sym_perms.len {\nvar h: u64 = 17;\n");
+        prog.append("\nfn hook_sym_fp(st: i64[:]) -> u64 {\nif sym_ord_mode != 0 || sym_use_1wl { return sym_fp(st); }\nif sym_perms.len == 0 { return 0; }\nvar best: u64 = 0;\nfor pi in -1..sym_perms.len {\nvar h: u64 = 17;\n");
         for v in 0..nv {
             let rid = emit_sym_shape(prog, vinfo[v].shape, vinfo[v].slot, sym_fn_cnt);
             format(prog, "h = hash_mix(h ^ sh", rid, ");\n");
@@ -8974,12 +9023,12 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         if lfs[i].sub_u >= 0 {
             let uk, ux = gunchanged(lfs[i].sub_u, genv_of(lfs[i].env), lfs[i].an);
             g.append("if "); wbool(uk, ux); g.append(" { return ");
-            g.append(if lfs[i].kind == 2 { "true" } else { "false" });
+            g.append(if lfs[i].kind == 2 || lfs[i].kind == 4 { "true" } else { "false" });
             g.append("; }\n");
         } else {
             let user_ns = if user_nv > 0 && user_nv < nv { vinfo[user_nv].slot } else { ns };
             format(g, "var _chg = false;\nfor _v in 0..", user_ns, " { if nxt[_v] != cur[_v] { _chg = true; break; } }\nif !_chg { return ");
-            g.append(if lfs[i].kind == 2 { "true" } else { "false" });
+            g.append(if lfs[i].kind == 2 || lfs[i].kind == 4 { "true" } else { "false" });
             g.append("; }\n");
         }
         let fk, fx = gx(lfs[i].an, genv_of(lfs[i].env));
@@ -8992,7 +9041,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     prog.append("\nfn hook_ebits() -> u64 {\nvar b: u64 = 0;\n");
     for i in 0..lfs.len {
         let bit: u64 = (1 as u64) << (i as! u64);
-        format(prog, "if gen_fair", i, "() != ", if lfs[i].kind == 2 { "true" } else { "false" }, " { b |= ", bit, "; }\n");
+        format(prog, "if gen_fair", i, "() != ", if lfs[i].kind == 2 || lfs[i].kind == 4 { "true" } else { "false" }, " { b |= ", bit, "; }\n");
     }
     prog.append("return b;\n}\n");
 
@@ -9086,6 +9135,49 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     for v in 0..nv { mark_raw(vinfo[v].shape, vinfo[v].slot); }
     for s in 0..ns { if raw_slot_mark[s] { head.append("raw_slot.push(true);\n"); } else { head.append("raw_slot.push(false);\n"); } }
     for s in 0..ns { format(head, "slot_bits.push(", slot_w[s], ");\n"); }
+    // `53C-TLA-FIX-TURBO`: infer tight `slot_radices` from static `TypeOK`/`Init` domains so `cpu_bm_try_init()`
+    // activates the <=28b 1-bit exact bitmap in compiled checkers (self-heals via `cpu_bm_disable_and_backfill` if exceeded!).
+    var t2_rad: i64[>..] = [];
+    t2_rad.resize(ns, 0);
+    for s in 0..ns { if raw_slot_mark[s] && slot_w[s] > 0 && slot_w[s] <= 26 { t2_rad[s] = (1 as! i64) << (slot_w[s] as! u64); } }
+    recursive fn infer_t2_rad(n: i64) {
+        if n < 0 { return; }
+        let nd .= nodes[n];
+        if nd.k == N_AND { for i in 0..nd.n { infer_t2_rad(kid(n, i)); } return; }
+        if nd.k == N_DEF && !defs[nd.a].is_rec { infer_t2_rad(defs[nd.a].body); return; }
+        if nd.k == N_IN {
+            let v = var_of(nd.a);
+            if v >= 0 && v < nv && shapes[vinfo[v].shape].kind == SH_ATOM && is_static(nd.b, -1) && small_static_set(nd.b) {
+                let dset = fold(nd.b, -1);
+                if vk(dset) == V_SET && vlen(dset) > 0 {
+                    var mx: i64 = 0;
+                    var has_unranked = false;
+                    for j in 0..vlen(dset) {
+                        let ev = velem(dset, j);
+                        if ev < rank_of.len && used[ev] {
+                            let rk = rank_of[ev];
+                            if rk + 1 > mx { mx = rk + 1; }
+                        } else {
+                            has_unranked = true;
+                        }
+                    }
+                    if has_unranked {
+                        let est = rank + vlen(dset) + 8;
+                        if est > mx { mx = est; }
+                    }
+                    let sl = vinfo[v].slot;
+                    if mx > 0 && (t2_rad[sl] == 0 || mx < t2_rad[sl]) { t2_rad[sl] = mx; }
+                }
+            }
+        }
+    }
+    for inv_d in invariants { infer_t2_rad(defs[inv_d].body); }
+    infer_t2_rad(init_n);
+    var all_rad_ok = ns > 0;
+    for s in 0..ns { if t2_rad[s] <= 0 { all_rad_ok = false; break; } }
+    if all_rad_ok {
+        for s in 0..ns { format(head, "slot_radices.push(", t2_rad[s], ");\n"); }
+    }
     format(head, "live_checks = ", lps.len, ";\nlive_words = ", max(1, (2 * lps.len + 63) / 64),
            ";\nlive_fair = ", lfs.len, ";\nlive_naps = ", ap_preds.len, ";\nlive_ap_words = ", (ap_preds.len + 63) / 64,
            ";\nsometimes_count = ", sometimes_defs.len, ";\nsometimes_hit = 0;\n");
@@ -9144,9 +9236,32 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     head.append("spec_label_buf.clear(); spec_label_buf.append(\"");
     append_escaped_str(head, spec);
     head.append("\");\n");
-    head.append("inv_direct = true;\ntrust_assigned = true;\nfor v in 0..nv { chk.push(-1); }\n");
+    head.append("inv_nxt_direct = true;\ntrust_assigned = true;\nfor v in 0..nv { chk.push(-1); }\n");
     if tla_int32 { head.append("tla_int32 = true;\n"); }
-    head.append("var workers: i64 = 0;\nvar trace_arg: i64 = -1;\nvar ai: i64 = 1;\nwhile ai < av.len {\n    if (av[ai] == \"--workers\" || av[ai] == \"-workers\" || av[ai] == \"-w\") && ai + 1 < av.len {\n        if av[ai + 1] == \"auto\" { let ht = hardware_threads(); workers = if ht > 1 { ht } else { 1 }; } else { let w, ok = parse_int(av[ai + 1]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n        ai += 2; continue;\n    }\n    if av[ai] == \"--no-deadlock\" { check_deadlock = false; ai += 1; continue; }\n    if av[ai] == \"--int32\" { tla_int32 = true; ai += 1; continue; }\n    if av[ai] == \"--exact\" { exact_mode = true; ai += 1; continue; }\n    if av[ai] == \"--por\" { por_mode = true; ai += 1; continue; }\n    if av[ai] == \"--coverage\" { coverage_mode = true; ai += 1; continue; }\n    if av[ai] == \"--check-coverage\" { coverage_mode = true; check_coverage = true; ai += 1; continue; }\n    if av[ai] == \"--emit-test\" && ai + 1 < av.len { emit_test_path.clear(); emit_test_path.append(av[ai + 1]); ai += 2; continue; }\n    if av[ai] == \"--trace\" && ai + 1 < av.len { trace_arg = ai + 1; ai += 2; continue; }\n    if av[ai] == \"--trace-max-stutter\" && ai + 1 < av.len { let ms, ok = parse_int(av[ai + 1]); if !ok || ms < 1 { print(\"--trace-max-stutter takes a positive integer\"); exit(2); } trace_max_stutter = ms; ai += 2; continue; }\n    if av[ai] == \"--format\" && ai + 1 < av.len {\n        let f = av[ai + 1]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 2; continue;\n    }\n    if av[ai].len >= 9 && av[ai][..9] == \"--format=\" {\n        let f = av[ai][9..]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 1; continue;\n    }\n    ai += 1;\n}\n");
+    head.append("var workers: i64 = 0;\nvar trace_arg: i64 = -1;\nvar ai: i64 = 1;\nwhile ai < av.len {\n    if (av[ai] == \"--workers\" || av[ai] == \"-workers\" || av[ai] == \"-w\") && ai + 1 < av.len {\n        if av[ai + 1] == \"auto\" { let ht = hardware_threads(); workers = if ht > 1 { ht } else { 1 }; } else { let w, ok = parse_int(av[ai + 1]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n        ai += 2; continue;\n    }\n    if av[ai] == \"--no-deadlock\" { check_deadlock = false; ai += 1; continue; }\n    if av[ai] == \"--int32\" { tla_int32 = true; ai += 1; continue; }\n    if av[ai] == \"--exact\" { exact_mode = true; ai += 1; continue; }\n    if av[ai] == \"--por\" { por_mode = true; ai += 1; continue; }\n    if av[ai] == \"--coverage\" { coverage_mode = true; ai += 1; continue; }\n    if av[ai] == \"--check-coverage\" { coverage_mode = true; check_coverage = true; ai += 1; continue; }\n    if av[ai] == \"--symmetry-mode\" && ai + 1 < av.len { let m = av[ai + 1]; sym_ord_mode = if m == \"monotonic\" { 1 } else if m == \"ordinal\" { 2 } else if m == \"full\" { 0 } else { print(\"unknown --symmetry-mode\"); exit(2); 0 }; ai += 2; continue; }\n    if av[ai].len >= 16 && av[ai][..16] == \"--symmetry-mode=\" { let m = av[ai][16..]; sym_ord_mode = if m == \"monotonic\" { 1 } else if m == \"ordinal\" { 2 } else if m == \"full\" { 0 } else { print(\"unknown --symmetry-mode\"); exit(2); 0 }; ai += 1; continue; }\n    if av[ai] == \"--emit-test\" && ai + 1 < av.len { emit_test_path.clear(); emit_test_path.append(av[ai + 1]); ai += 2; continue; }\n    if av[ai] == \"--trace\" && ai + 1 < av.len { trace_arg = ai + 1; ai += 2; continue; }\n    if av[ai] == \"--trace-max-stutter\" && ai + 1 < av.len { let ms, ok = parse_int(av[ai + 1]); if !ok || ms < 1 { print(\"--trace-max-stutter takes a positive integer\"); exit(2); } trace_max_stutter = ms; ai += 2; continue; }\n    if av[ai] == \"--format\" && ai + 1 < av.len {\n        let f = av[ai + 1]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 2; continue;\n    }\n    if av[ai].len >= 9 && av[ai][..9] == \"--format=\" {\n        let f = av[ai][9..]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 1; continue;\n    }\n    ai += 1;\n}\n");
+    // Compile-time M12/M13 static soundness gates baked into compiled checker so `--symmetry-mode=monotonic|ordinal`
+    // can NEVER bypass M12/M13 refusal at runtime!
+    let t2_has_live = lps.len > 0 || ic_props.len > 0 || il_props.len > 0 || iwp_props.len > 0
+        || ip_props.len > 0 || icond_props.len > 0 || lfs.len > 0 || iee_props.len > 0;
+    var t2_vint_sym = false;
+    if sym_ps >= 0 {
+        for pi in 0..vlen(sym_ps) {
+            let p = velem(sym_ps, pi);
+            let pm = vlen(p) / 2;
+            for j in 0..pm { if vk(velem(p, 2 * j)) == V_INT { t2_vint_sym = true; break; } }
+            if t2_vint_sym { break; }
+        }
+    }
+    for sm in 1..3 {
+        let bad = if t2_has_live { 6 } else if t2_vint_sym { 5 } else { sym_check_m12_reason(sm) };
+        if bad != 0 {
+            let msg = sym_m12_reason_msg(sm, bad);
+            let rule: const u8[:] = if bad == 6 { "tla/symmetry/unsound_liveness" } else { "tla/symmetry/unsound_mode" };
+            format(head, "if sym_ord_mode == ", sm, " { let msg = \"");
+            append_escaped_str(head, msg[..]);
+            format(head, "\"; if output_format == 0 { eprint(\"Error: \", msg, \"\\n\"); } emit_verdict_and_exit(false, \"", rule, "\", msg, 2); }\n");
+        }
+    }
     head.append("if trace_arg > 0 { validate_trace_v2(av[trace_arg]); return; }\n");
     head.append("let t0 = clock();\nsearch(workers);\nif output_format == 0 {\n    print(\"values interned: \", vh.len);\n    print(\"search \", ((t_end - t0) * 1000.0) as! i64, \" ms\");\n}\n}\n");
     emit(head);

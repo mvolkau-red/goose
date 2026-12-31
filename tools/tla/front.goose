@@ -129,8 +129,13 @@ fn ascii_kind(i: i64) -> i64, i64 {
 fn builtin_lookup(s: const u8[:]) -> i64, i64 {
     let idx = bi_op_idx(s);
     if idx >= 0 { return idx, BI_OP_V2[idx]; }
+    if s == "FoldFunctionOnSet" { return B_FOLDFUNCTIONONSET, 4; }
+    if s == "FoldFunction" { return B_FOLDFUNCTION, 3; }
     return -1, 0;
 }
+
+var spec_has_reals: bool = false;
+var spec_has_realtime: bool = false;
 
 // Optional comment annotations:
 //   \* @type: var : type
@@ -787,6 +792,8 @@ let B_APASKOLEM = 58;
 let B_APAFOLDSET = 59;
 let B_APAFOLDSEQL = 60;
 let B_APASETASFUN = 61;
+let B_FOLDFUNCTIONONSET = 62;
+let B_FOLDFUNCTION = 63;
 
 // Stage 50A-1: 32-byte Hot-AoS `Node` (2 nodes / 64 B cache line, 0 split-loads) + cold `node_rm`/`node_pm`!
 struct Node { k: u8, isk: i8 = 0, n: i16 = 0, a: i32 = 0, b: i32 = 0, c: i32 = 0, kid: i32 = 0, line: u32 = 0, cache: i32 = -1, rsv: u32 = 0 }
@@ -1100,7 +1107,7 @@ recursive fn build_instance(m: i64, parent: i64, s0: i64, ns: i64) -> i64 {
         let d = imap[j].decl;
         if d < 0 || imap[j].np > 0 { continue; }
         let sub_mod = mod_named(nodes[d].a);
-        if sub_mod < 0 { fail(nodes[d].line, str("module ", name_text(nodes[d].a), " not loaded")); }
+        if sub_mod < 0 { continue; }
         let sub0 = isubs.len;
         for i in 0..nodes[d].n {
             let sd = kid(d, i);
@@ -1192,6 +1199,7 @@ recursive fn parse_expr(minp: i64) -> i64 {
             if junction >= 0 && junction != k { fail(ln, "infix ∧ and ∨ mixed without parentheses"); }
             junction = k;
         }
+        let op_tok = toks[pos];
         pos += 1;
         if k == T_TIMES {
             // A × B × C is the set of triples, not of pairs of pairs: the chain is one node
@@ -1210,6 +1218,9 @@ recursive fn parse_expr(minp: i64) -> i64 {
             lhs = node_kids(binnode(k), 0, mark, ln);
         } else {
             lhs = node(binnode(k), lhs, rhs, ln);
+            if k == T_DIV && op_tok.b - op_tok.a == 1 && src[op_tok.a] == '/' {
+                nodes[lhs].c = 1;
+            }
         }
     }
     return lhs;
@@ -1251,10 +1262,74 @@ recursive fn parse_binders() {
     }
 }
 
+recursive fn ast_mentions_name(n: i64, nm: i64) -> bool {
+    if n < 0 { return false; }
+    let nd = nodes[n];
+    if nd.k == N_NAME { return nd.a == nm; }
+    if nd.k == N_APPLY && nd.a == nm { return true; }
+    if !node_raw_kids(n) {
+        for i in 0..nd.n { if ast_mentions_name(kid(n, i), nm) { return true; } }
+    }
+    if a_ref(n) && ast_mentions_name(nd.a, nm) { return true; }
+    if b_ref(nd.k) && ast_mentions_name(nd.b, nm) { return true; }
+    if nd.k == N_IF && ast_mentions_name(nd.c, nm) { return true; }
+    return false;
+}
+
+recursive fn rewrite_rfunc_idx(n: i64, fn_nm: i64, helper_nm: i64, nb: i64) {
+    if n < 0 { return; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_INDEX && nodes[nd.a].k == N_NAME && nodes[nd.a].a == fn_nm {
+        let arg = nd.b;
+        rewrite_rfunc_idx(arg, fn_nm, helper_nm, nb);
+        if nb == 1 {
+            let am = pstk.len;
+            pstk.push(arg);
+            let ap = node_kids(N_APPLY, helper_nm, am, nd.line);
+            nodes[n] = nodes[ap];
+            return;
+        }
+        if nodes[arg].k == N_TUPLE && nodes[arg].n == nb {
+            let am = pstk.len;
+            for i in 0..nb { pstk.push(kid(arg, i)); }
+            let ap = node_kids(N_APPLY, helper_nm, am, nd.line);
+            nodes[n] = nodes[ap];
+            return;
+        }
+        return;
+    }
+    if !node_raw_kids(n) {
+        for i in 0..nd.n { rewrite_rfunc_idx(kid(n, i), fn_nm, helper_nm, nb); }
+    }
+    if a_ref(n) { rewrite_rfunc_idx(nd.a, fn_nm, helper_nm, nb); }
+    if b_ref(k) { rewrite_rfunc_idx(nd.b, fn_nm, helper_nm, nb); }
+    if k == N_IF { rewrite_rfunc_idx(nd.c, fn_nm, helper_nm, nb); }
+}
+
 recursive fn parse_prefix() -> i64 {
     let t = toks[pos];
     let k = kind();
     let ln = t.line;
+    // TLA+2 labeled sub-expression: `P0:: expr` or `P0(x, y):: expr` (transparent to TLC evaluation).
+    if k == T_ID {
+        if toks[pos + 1].k == T_COLON && toks[pos + 2].k == T_COLON {
+            pos += 3;
+            return parse_expr(0);
+        }
+        if toks[pos + 1].k == T_LP {
+            var q = pos + 2;
+            let ok_lbl = toks[q].k == T_ID;
+            if ok_lbl {
+                q += 1;
+                while toks[q].k == T_COMMA && toks[q + 1].k == T_ID { q += 2; }
+                if toks[q].k == T_RP && toks[q + 1].k == T_COLON && toks[q + 2].k == T_COLON {
+                    pos = q + 3;
+                    return parse_expr(0);
+                }
+            }
+        }
+    }
     if k == T_AND || k == T_OR {
         // A junction list: every bullet at this column, each item fenced by it.
         let save = fence;
@@ -1408,6 +1483,48 @@ recursive fn parse_prefix() -> i64 {
                 let dln = line();
                 let nm = ident();
                 let pmark = pstk.len;
+                if kind() == T_LB {
+                    // `LET f[x \in S] == body`: non-recursive -> `[x \in S |-> body]`;
+                    // recursive (`Max[T \in SUBSET S] == ... Max[T \ {x}] ...`) -> lifted RECURSIVE helper + function!
+                    pos += 1;
+                    let bmark = pstk.len;
+                    parse_binders();
+                    let nb = pstk.len - bmark;
+                    expect(T_RB, "]");
+                    expect(T_DEFEQ, "==");
+                    let fbody = parse_expr(0);
+                    var simple_binders = nb > 0;
+                    for bi in 0..nb { if nodes[pstk[bmark + bi]].c != 0 { simple_binders = false; } }
+                    if simple_binders && ast_mentions_name(fbody, nm) {
+                        var bnodes: i64[>..] = [];
+                        for bi in 0..nb { bnodes.push(pstk[bmark + bi]); }
+                        pstk.resize(bmark);
+                        let hnm = name_id_str(str("__rfn_", nm, "_", dln, "_", nodes.len));
+                        rewrite_rfunc_idx(fbody, nm, hnm, nb);
+                        let hpm = pstk.len;
+                        for bi in 0..nb { pstk.push(nodes[bnodes[bi]].a); }
+                        let hld = node_kids(N_LETDEF, hnm, hpm, dln);
+                        nodes[hld].b = fbody as! i32;
+                        nodes[hld].c = 1;
+                        pstk.push(hld);
+                        let apm = pstk.len;
+                        for bi in 0..nb { pstk.push(node(N_NAME, nodes[bnodes[bi]].a, 0, dln)); }
+                        let call_h = node_kids(N_APPLY, hnm, apm, dln);
+                        let fm = pstk.len;
+                        for bi in 0..nb { pstk.push(bnodes[bi]); }
+                        let fn_node = node_kids(N_FUNC, call_h, fm, dln);
+                        let ld = node_kids(N_LETDEF, nm, pstk.len, dln);
+                        nodes[ld].b = fn_node as! i32;
+                        nodes[ld].c = 2; // tag recursive function wrapper so LET body can rewrite f[e] -> hnm(e)
+                        pstk.push(ld);
+                    } else {
+                        let fn_node = node_kids(N_FUNC, fbody, bmark, dln);
+                        let ld = node_kids(N_LETDEF, nm, pmark, dln);
+                        nodes[ld].b = fn_node as! i32;
+                        pstk.push(ld);
+                    }
+                    continue;
+                }
                 if kind() == T_LP {
                     pos += 1;
                     loop {
@@ -1431,7 +1548,22 @@ recursive fn parse_prefix() -> i64 {
                 pstk.push(ld);
             }
             rec_stk.resize(rmark);
-            return node_kids(N_LET, parse_expr(0), mark, ln);
+            let let_body = parse_expr(0);
+            // Rewrite direct `f[e]` calls to recursive LET functions (`nodes[ld].c == 2`) in the LET body
+            // and subsequent LET defs to `helper(e)` so `Max[S]` avoids exponential `SUBSET S` materialization.
+            for li in mark..pstk.len {
+                let ld = pstk[li];
+                if nodes[ld].c == 2 && li > mark {
+                    let hld = pstk[li - 1];
+                    let fn_nm = nodes[ld].a;
+                    let hnm = nodes[hld].a;
+                    let nb = nodes[hld].n;
+                    for lj in li + 1..pstk.len { rewrite_rfunc_idx(nodes[pstk[lj]].b, fn_nm, hnm, nb); }
+                    rewrite_rfunc_idx(let_body, fn_nm, hnm, nb);
+                    nodes[ld].c = 0;
+                }
+            }
+            return node_kids(N_LET, let_body, mark, ln);
         }
         if is_kw("LAMBDA") {
             pos += 1;
@@ -1870,7 +2002,17 @@ fn parse_module() {
         pos += 1;
         let p0 = params.len;
         var has_ho = false;
-        if toks[pos].k == T_LP {
+        var rfunc_b: i64[>..] = [];
+        if toks[pos].k == T_LB {
+            pos += 1;
+            fence = 0;
+            let bm = pstk.len;
+            parse_binders();
+            for bi in bm..pstk.len { rfunc_b.push(pstk[bi]); }
+            pstk.resize(bm);
+            expect(T_RB, "]");
+            fence = -1;
+        } else if toks[pos].k == T_LP {
             pos += 1;
             loop {
                 let p = toks[pos];
@@ -1903,6 +2045,28 @@ fn parse_module() {
         }
         fence = -1;
         if toks[pos].k != T_END && toks[pos].col != 0 { fail(toks[pos].line, "expression continues past its end"); }
+        if rfunc_b.len > 0 {
+            let nb = rfunc_b.len;
+            var simple_b = true;
+            for bi in 0..nb { if nodes[rfunc_b[bi]].c != 0 { simple_b = false; } }
+            if simple_b && ast_mentions_name(body, nm) {
+                let hnm = name_id_str(str("__rfn_", nm, "_", t.line, "_", nodes.len));
+                rewrite_rfunc_idx(body, nm, hnm, nb);
+                let hp0 = params.len;
+                for bi in 0..nb { params.push(nodes[rfunc_b[bi]].a); }
+                rawdefs.push(RawDef { name: hnm, p0: hp0, np: nb, body: body, has_ho: false, is_local: true });
+                let apm = pstk.len;
+                for bi in 0..nb { pstk.push(node(N_NAME, nodes[rfunc_b[bi]].a, 0, t.line)); }
+                let call_h = node_kids(N_APPLY, hnm, apm, t.line);
+                let fm = pstk.len;
+                for bi in 0..nb { pstk.push(rfunc_b[bi]); }
+                body = node_kids(N_FUNC, call_h, fm, t.line);
+            } else {
+                let fm = pstk.len;
+                for bi in 0..nb { pstk.push(rfunc_b[bi]); }
+                body = node_kids(N_FUNC, body, fm, t.line);
+            }
+        }
         rawdefs.push(RawDef { name: nm, p0: p0, np: params.len - p0, body: body, has_ho: has_ho, is_local: is_local });
     }
     mods[m].nd = rawdefs.len - mods[m].d0;
@@ -2459,7 +2623,13 @@ recursive fn resolve(n: i64) {
         }
         if k == N_INSTREF {
             let e = inst_lookup(cinst, nodes[n].a);
-            if e < 0 || (imap[e].inst < 0 && imap[e].np == 0) { fail(nodes[n].line, str("no instance ", name_text(nodes[n].a))); }
+            if e < 0 { fail(nodes[n].line, str("no instance ", name_text(nodes[n].a))); }
+            if imap[e].inst < 0 && imap[e].np == 0 {
+                if imap[e].decl >= 0 {
+                    fail(nodes[n].line, str("module ", name_text(nodes[imap[e].decl].a), " not loaded"));
+                }
+                fail(nodes[n].line, str("no instance ", name_text(nodes[n].a)));
+            }
             if imap[e].np > 0 {
                 // Parameterized INSTANCE: I(a1..ak)!Op(b1..bm)
                 let icall = nodes[n].c;
@@ -2544,7 +2714,7 @@ recursive fn resolve(n: i64) {
                     let od = def_in(ins, nodes[op].a);
                     if od >= 0 { nodes[op].k = N_DEF; nodes[op].a = od as! i32; }
                 }
-                if (b == B_FOLDSET || b == B_FOLDLEFT || b == B_FOLDRIGHT || b == B_REDUCESET || b == B_APAFOLDSET || b == B_APAFOLDSEQL) && nodes[kid(n, 0)].k == N_NAME {
+                if (b == B_FOLDSET || b == B_FOLDLEFT || b == B_FOLDRIGHT || b == B_REDUCESET || b == B_APAFOLDSET || b == B_APAFOLDSEQL || b == B_FOLDFUNCTIONONSET || b == B_FOLDFUNCTION) && nodes[kid(n, 0)].k == N_NAME {
                     let op = kid(n, 0);
                     let od = def_in(ins, nodes[op].a);
                     if od >= 0 { nodes[op].k = N_DEF; nodes[op].a = od as! i32; }
@@ -3182,6 +3352,8 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
     dir.append(spec_path[..slash + 1]);
     // Every module named by EXTENDS or INSTANCE, each loaded once.
     var wanted: i64[>..] = [];
+    spec_has_reals = false;
+    spec_has_realtime = false;
     var qi: i64 = 0;
     while qi < starts.len {
         var j = starts[qi];
@@ -3195,10 +3367,15 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
             let w = src[t.a..t.b];
             if w == "EXTENDS" { in_ext = true; continue; }
             var r = t;
-            if w == "INSTANCE" && toks[j].k == T_ID { r = toks[j]; } else if !in_ext { continue; }
+            let is_inst = w == "INSTANCE" && toks[j].k == T_ID;
+            if is_inst { r = toks[j]; } else if !in_ext { continue; }
             let m = src[r.a..r.b];
+            if m == "Reals" { spec_has_reals = true; continue; }
+            if m == "RealTime" { spec_has_realtime = true; continue; }
             if m == "Naturals" || m == "Integers" || m == "FiniteSets" || m == "Sequences" || m == "TLC" || m == "Bags"
-                || m == "BagsExt" || m == "SequencesExt" || m == "FiniteSetsExt" || m == "Functions" || m == "TLCExt" || m == "Reals" || m == "Apalache" { continue; }
+                || m == "BagsExt" || m == "SequencesExt" || m == "FiniteSetsExt" || m == "Functions" || m == "TLCExt" || m == "Apalache"
+                || m == "TLAPS" || m == "NaturalsInduction" || m == "WellFoundedInduction"
+                || m == "FiniteSetTheorems" || m == "SequenceTheorems" || m == "SequencesExtTheorems" || m == "FunctionTheorems" { continue; }
             let mid = name_id(r.a, r.b);
             var seen = false;
             for x in wanted { if x == mid { seen = true; } }
@@ -3233,8 +3410,11 @@ fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
                 }
                 lp = le;
             }
-            if !ok { print("cannot find module ", mname); exit(2); }
+            if !ok && !is_inst { print("cannot find module ", mname); exit(2); }
         }
+    }
+    if spec_has_realtime {
+        fail(0, "RealTime module requires dense-time DBM engine (fail-closed; not supported in discrete-time explicit BFS)");
     }
     t_lex = clock();
     let has_cfg = cfg_path.len > 0;

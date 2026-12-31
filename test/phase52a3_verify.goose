@@ -282,7 +282,7 @@ fn main() {
                 var src: u8[>..] = [];
                 assert(read_file(fp[..], src));
                 assert(find(src[..], "\"tar\", \"-xf\"") < 0);
-                if find(src[..], "tar_util::tar_extract_to_dir") >= 0 { has_extract = true; }
+                if find(src[..], "tar_util::tar_extract_fd") >= 0 || find(src[..], "tar_util::tar_extract_to_dir") >= 0 { has_extract = true; }
                 scanned += 1;
             }
         };

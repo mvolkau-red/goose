@@ -256,12 +256,15 @@ fn run_dump_graph(fmt_kind: const u8[:]) {
     exact_mode = true;
     check_deadlock = false;
     live_force_graph = true;
+    let saved_rec_act = live_record_actions;
+    live_record_actions = true;
     let saved_fmt = output_format;
     output_format = 3;
     suppress_pass_verdict = true;
     search(0);
     suppress_pass_verdict = false;
     output_format = saved_fmt;
+    live_record_actions = saved_rec_act;
     live_force_graph = false;
     let n = s_fp.len;
     if fmt_kind == "mermaid" {
@@ -291,9 +294,14 @@ fn run_dump_graph(fmt_kind: const u8[:]) {
             }
             print("  s", s, " [label=\"", lbl, "\"];");
         }
+        let na = hook_nactions();
         for s in 0..n {
             for e in g_off[s]..g_off[s + 1] {
-                print("  s", s, " -> s", g_dst[e], ";");
+                if e < e_act.len && e_act[e] >= 0 && e_act[e] < na {
+                    print("  s", s, " -> s", g_dst[e], " [label=\"", hook_action_name(e_act[e]), "\"];");
+                } else {
+                    print("  s", s, " -> s", g_dst[e], ";");
+                }
             }
         }
         print("}");
@@ -412,18 +420,43 @@ fn collect_vars_primed(n: i64, mask: VMask&) {
     collect_vars_primed_rec(n, mask);
 }
 
+// True iff constant value `v` mentions any element of `sym_set` without being equal to `sym_set` itself.
+recursive fn val_breaks_sym_set(v: i64, sym_set: i64) -> bool {
+    if v == sym_set { return false; }
+    let k = vk(v);
+    if k == V_MVAL { return set_has(sym_set, v); }
+    if k == V_SET || k == V_FUN {
+        for i in 0..vlen(v) {
+            if val_breaks_sym_set(velem(v, i), sym_set) { return true; }
+        }
+    }
+    return false;
+}
+
+// True iff constant value `v` (other than `sym_set` itself) mentions any integer in `[lo_v, hi_v]`.
+recursive fn val_breaks_int_range(v: i64, lo_v: i64, hi_v: i64, sym_set: i64) -> bool {
+    if v == sym_set { return false; }
+    let k = vk(v);
+    if k == V_INT {
+        let iv = vint(v);
+        return iv >= lo_v && iv <= hi_v;
+    }
+    if k == V_SET || k == V_FUN {
+        for i in 0..vlen(v) {
+            if val_breaks_int_range(velem(v, i), lo_v, hi_v, sym_set) { return true; }
+        }
+    }
+    return false;
+}
+
 // Sound 3-condition SYMMETRY scan: returns true if AST uses any symmetry-breaking operator
-// (CHOOSE, ToString, SortSeq, RandomElement) or directly compares/references any individual MVAL in `sym_set`.
+// (CHOOSE, ToString, SortSeq, RandomElement) or directly compares/references any individual MVAL (or subset/function) of `sym_set`.
 recursive fn ast_breaks_symmetry_rec(n: i64, sym_def: i64, sym_set: i64) -> bool {
     if n < 0 { return false; }
     let nd = nodes[n];
     if nd.k == N_CHOOSE { return true; }
     if nd.k == N_BUILTIN && (nd.a == B_TOSTRING || nd.a == B_SORTSEQ || nd.a == B_RANDOMELEM) { return true; }
-    if nd.k == N_CONSTV && vk(nd.a) == V_MVAL {
-        for i in 0..vlen(sym_set) {
-            if velem(sym_set, i) == nd.a { return true; }
-        }
-    }
+    if nd.k == N_CONSTV && val_breaks_sym_set(nd.a, sym_set) { return true; }
     if nd.k == N_SUBST { return ast_breaks_symmetry_rec(nd.a, sym_def, sym_set); }
     if nd.k == N_DEF {
         if nd.a == sym_def { return false; }
@@ -445,19 +478,151 @@ recursive fn ast_breaks_symmetry_rec(n: i64, sym_def: i64, sym_set: i64) -> bool
 }
 
 fn spec_breaks_symmetry(sym_def: i64, sym_set: i64) -> bool {
-    walk_reset();
-    if ast_breaks_symmetry_rec(init_n, sym_def, sym_set) { return true; }
-    walk_reset();
-    if ast_breaks_symmetry_rec(next_n, sym_def, sym_set) { return true; }
-    for d in invariants {
-        walk_reset();
-        if ast_breaks_symmetry_rec(defs[d].body, sym_def, sym_set) { return true; }
-    }
-    for d in props {
-        walk_reset();
-        if ast_breaks_symmetry_rec(defs[d].body, sym_def, sym_set) { return true; }
-    }
+    walk_reset(); if ast_breaks_symmetry_rec(init_n, sym_def, sym_set) { return true; }
+    walk_reset(); if ast_breaks_symmetry_rec(next_n, sym_def, sym_set) { return true; }
+    for d in invariants { walk_reset(); if ast_breaks_symmetry_rec(defs[d].body, sym_def, sym_set) { return true; } }
+    for d in props { walk_reset(); if ast_breaks_symmetry_rec(defs[d].body, sym_def, sym_set) { return true; } }
+    for d in constraints { walk_reset(); if ast_breaks_symmetry_rec(defs[d].body, sym_def, sym_set) { return true; } }
+    for d in action_constraints { walk_reset(); if ast_breaks_symmetry_rec(defs[d].body, sym_def, sym_set) { return true; } }
+    for d in sometimes_defs { walk_reset(); if ast_breaks_symmetry_rec(defs[d].body, sym_def, sym_set) { return true; } }
+    for d in init_preds { walk_reset(); if ast_breaks_symmetry_rec(defs[d].body, sym_def, sym_set) { return true; } }
+    if view_def >= 0 { walk_reset(); if ast_breaks_symmetry_rec(defs[view_def].body, sym_def, sym_set) { return true; } }
+    if postcondition_def >= 0 { walk_reset(); if ast_breaks_symmetry_rec(defs[postcondition_def].body, sym_def, sym_set) { return true; } }
     return false;
+}
+
+// `53C-TLA-AUTO-SYM`: Scan whether an integer set `sym_set` (`1..N` or `0..N-1`) is used with any ordering/arithmetic/literal,
+// sequence/tuple/bag/cardinality/fold operator, or non-ring modular expression outside `(x +- c) % N`.
+// Returns bitmask: bit 0 = breaks full S_N int symmetry, bit 1 = breaks cyclic Z_N ring symmetry.
+recursive fn ast_int_sym_flags(n: i64, sym_def: i64, sym_set: i64, lo_v: i64, hi_v: i64, ring_n: i64) -> i64 {
+    if n < 0 { return 0; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_CHOOSE || k == N_TUPLE || k == N_SEQSET || k == N_BAGADD || k == N_BAGSUB || k == N_SQSUBEQ || k == N_CIRC { return 3; }
+    if k == N_BUILTIN && (nd.a == B_TOSTRING || nd.a == B_SORTSEQ || nd.a == B_RANDOMELEM || nd.a == B_MIN || nd.a == B_MAX ||
+       nd.a == B_SUM || nd.a == B_CARD || nd.a == B_LEN || nd.a == B_HEAD || nd.a == B_TAIL || nd.a == B_APPEND || nd.a == B_SUBSEQ ||
+       nd.a == B_SELECTSEQ || nd.a == B_FRONT || nd.a == B_LAST || nd.a == B_CONS || nd.a == B_REVERSE || nd.a == B_REMOVEAT ||
+       nd.a == B_INSERTAT || nd.a == B_SNOC || nd.a == B_ISPREFIX || nd.a == B_ISSUFFIX || nd.a == B_REMOVE || nd.a == B_REPLACEAT ||
+       nd.a == B_SETTOS || nd.a == B_ISABAG || nd.a == B_BAGTOS || nd.a == B_STOBAG || nd.a == B_BAGIN || nd.a == B_BAGCARD ||
+       nd.a == B_BAGUNION || nd.a == B_SUBBAG || nd.a == B_BAGADD || nd.a == B_BAGREMOVE || nd.a == B_BAGREMOVEALL ||
+       nd.a == B_SUMBAG || nd.a == B_COPIESIN || nd.a == B_QUANTIFY || nd.a == B_FOLDSET || nd.a == B_FOLDLEFT ||
+       nd.a == B_FOLDRIGHT || nd.a == B_REDUCESET || nd.a == B_APAFOLDSET || nd.a == B_APAFOLDSEQL ||
+       nd.a == B_FOLDFUNCTIONONSET || nd.a == B_FOLDFUNCTION) { return 3; }
+    if k == N_LT || k == N_LE || k == N_GT || k == N_GE { return 3; }
+    if k == N_MOD {
+        // Allow ONLY `(x + c) % N`, `(c + x) % N`, or `(x - c) % N` for cyclic `Z_N` ring (`0..N-1`),
+        // scanning the non-constant operand strictly without disabling any checks!
+        let mod_v, mod_ok = static_eval_i64(nd.b);
+        if lo_v == 0 && ring_n >= 2 && mod_ok && mod_v == ring_n {
+            let ak = nodes[nd.a].k;
+            if ak == N_PLUS || ak == N_MINUS {
+                let _, ca = static_eval_i64(nodes[nd.a].a);
+                let _, cb = static_eval_i64(nodes[nd.a].b);
+                if (ak == N_PLUS && ca != cb) || (ak == N_MINUS && !ca && cb) {
+                    let var_side = if ca { nodes[nd.a].b } else { nodes[nd.a].a };
+                    return 1 | ast_int_sym_flags(var_side, sym_def, sym_set, lo_v, hi_v, ring_n);
+                }
+            }
+        }
+        return 3;
+    }
+    if k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_POW { return 3; }
+    if k == N_NUM {
+        let iv = vint(nd.a);
+        if iv >= lo_v && iv <= hi_v { return 3; }
+    }
+    if k == N_CONSTV && val_breaks_int_range(nd.a, lo_v, hi_v, sym_set) { return 3; }
+    if k == N_SUBST { return ast_int_sym_flags(nd.a, sym_def, sym_set, lo_v, hi_v, ring_n); }
+    if k == N_DEF {
+        if nd.a == sym_def { return 0; }
+        if walk_visit_def(nd.a) { return ast_int_sym_flags(defs[nd.a].body, sym_def, sym_set, lo_v, hi_v, ring_n); }
+        return 0;
+    }
+    if k == N_APPLY {
+        var fl: i64 = 0;
+        for i in 0..nd.n { fl |= ast_int_sym_flags(kid(n, i), sym_def, sym_set, lo_v, hi_v, ring_n); }
+        if walk_visit_def(nd.a) { fl |= ast_int_sym_flags(defs[nd.a].body, sym_def, sym_set, lo_v, hi_v, ring_n); }
+        return fl;
+    }
+    var fl: i64 = 0;
+    if !has_raw_kids(n) {
+        for i in 0..nd.n { fl |= ast_int_sym_flags(kid(n, i), sym_def, sym_set, lo_v, hi_v, ring_n); }
+    }
+    if a_ref(n) { fl |= ast_int_sym_flags(nd.a, sym_def, sym_set, lo_v, hi_v, ring_n); }
+    if b_ref(k) && nd.b >= 0 { fl |= ast_int_sym_flags(nd.b, sym_def, sym_set, lo_v, hi_v, ring_n); }
+    if k == N_IF && nd.c >= 0 { fl |= ast_int_sym_flags(nd.c, sym_def, sym_set, lo_v, hi_v, ring_n); }
+    return fl;
+}
+
+// Discover zero-annotation TLX-style symmetries:
+//   kind 0 = S_N model-value set
+//   kind 1 = S_N equality-only contiguous integer ID set (`1..N` or `0..N-1`)
+//   kind 2 = Z_N cyclic ring (`0..N-1` with only `(x +- 1) % N` modular arithmetic)
+fn discover_auto_symmetry(out_defs: i64[>..]&, out_vals: i64[>..]&, out_kinds: i64[>..]&) {
+    out_defs.clear();
+    out_vals.clear();
+    out_kinds.clear();
+    if root_inst < 0 { return; }
+    let rm = mods.len - 1;
+    for ri in mods[rm].d0..mods[rm].d0 + mods[rm].nd {
+        let r = rawdefs[ri];
+        if r.np != 0 || r.body < 0 || r.name < 0 { continue; }
+        let d = def_in(root_inst, r.name);
+        if d < 0 || !small_static_set(defs[d].body) { continue; }
+        let v = eval(defs[d].body, -1);
+        if vk(v) != V_SET || vlen(v) < 2 { continue; }
+        // Skip duplicate or overlapping constant sets (keep pairwise disjoint groups!).
+        var overlaps = false;
+        for prev_v in out_vals {
+            for ei in 0..vlen(v) {
+                if set_has(prev_v, velem(v, ei)) { overlaps = true; break; }
+            }
+            if overlaps { break; }
+        }
+        if overlaps { continue; }
+        var all_mval = true;
+        var all_int = true;
+        for ei in 0..vlen(v) {
+            let ek = vk(velem(v, ei));
+            if ek != V_MVAL { all_mval = false; }
+            if ek != V_INT { all_int = false; }
+        }
+        if all_mval {
+            if !spec_breaks_symmetry(d, v) {
+                out_defs.push(d);
+                out_vals.push(v);
+                out_kinds.push(0);
+            }
+            continue;
+        }
+        if all_int && vlen(v) >= 2 && vlen(v) <= 16 {
+            var lo_v = vint(velem(v, 0));
+            var hi_v = lo_v;
+            for ei in 1..vlen(v) {
+                let iv = vint(velem(v, ei));
+                if iv < lo_v { lo_v = iv; }
+                if iv > hi_v { hi_v = iv; }
+            }
+            if hi_v - lo_v + 1 == vlen(v) && (lo_v == 0 || lo_v == 1) {
+                var fl: i64 = 0;
+                walk_reset(); fl |= ast_int_sym_flags(init_n, d, v, lo_v, hi_v, vlen(v));
+                walk_reset(); fl |= ast_int_sym_flags(next_n, d, v, lo_v, hi_v, vlen(v));
+                for id in invariants { walk_reset(); fl |= ast_int_sym_flags(defs[id].body, d, v, lo_v, hi_v, vlen(v)); }
+                for pd in props { walk_reset(); fl |= ast_int_sym_flags(defs[pd].body, d, v, lo_v, hi_v, vlen(v)); }
+                for cd in constraints { walk_reset(); fl |= ast_int_sym_flags(defs[cd].body, d, v, lo_v, hi_v, vlen(v)); }
+                for ad in action_constraints { walk_reset(); fl |= ast_int_sym_flags(defs[ad].body, d, v, lo_v, hi_v, vlen(v)); }
+                for sd in sometimes_defs { walk_reset(); fl |= ast_int_sym_flags(defs[sd].body, d, v, lo_v, hi_v, vlen(v)); }
+                for ip in init_preds { walk_reset(); fl |= ast_int_sym_flags(defs[ip].body, d, v, lo_v, hi_v, vlen(v)); }
+                if view_def >= 0 { walk_reset(); fl |= ast_int_sym_flags(defs[view_def].body, d, v, lo_v, hi_v, vlen(v)); }
+                if postcondition_def >= 0 { walk_reset(); fl |= ast_int_sym_flags(defs[postcondition_def].body, d, v, lo_v, hi_v, vlen(v)); }
+                if (fl & 1) == 0 {
+                    out_defs.push(d); out_vals.push(v); out_kinds.push(1);
+                } else if lo_v == 0 && (fl & 2) == 0 {
+                    out_defs.push(d); out_vals.push(v); out_kinds.push(2);
+                }
+            }
+        }
+    }
 }
 
 fn is_bool_root_kind(k: i64) -> bool {
@@ -995,25 +1160,12 @@ fn run_fast_audit_json() {
         }
     }
 
-    // 8. Sound 3-condition SYMMETRY hint:
-    //    (1) model-value constant set `|S| >= 2`,
-    //    (2) no liveness/temporal properties & no existing SYMMETRY,
-    //    (3) no symmetry-breaking operators (CHOOSE/ToString/SortSeq/RandomElement) or element literals in spec!
+    // 8. Sound TLX-style auto-symmetry discovery (model-value S_N, equality-only int S_N, cyclic Z_N, product groups):
     var sym_hints: i64[>..] = [];
-    if symmetry_def < 0 && !live_need_graph() && root_inst >= 0 {
-        let rm = mods.len - 1;
-        for ri in mods[rm].d0..mods[rm].d0 + mods[rm].nd {
-            let r = rawdefs[ri];
-            if r.np != 0 || r.body < 0 || r.name < 0 { continue; }
-            let d = def_in(root_inst, r.name);
-            if d < 0 || nodes[defs[d].body].isk != 1 { continue; }
-            let v = eval(defs[d].body, -1);
-            if vk(v) == V_SET && vlen(v) >= 2 {
-                var all_mval = true;
-                for ei in 0..vlen(v) { if vk(velem(v, ei)) != V_MVAL { all_mval = false; break; } }
-                if all_mval && !spec_breaks_symmetry(d, v) { sym_hints.push(d); }
-            }
-        }
+    if symmetry_def < 0 && root_inst >= 0 {
+        var sh_vals: i64[>..] = [];
+        var sh_kinds: i64[>..] = [];
+        discover_auto_symmetry(sym_hints, sh_vals, sh_kinds);
     }
 
     var post_fault_states: i64 = 0;
@@ -1799,6 +1951,7 @@ fn apply_mutant_site_checked(m: MutantSite, exit_on_skip: bool = true) -> bool {
     }
     rmasks.clear();
     pmasks.clear();
+    plan_cache_clear();
     mark_constants();
     return true;
 }
@@ -2341,6 +2494,7 @@ fn run_mutant_batch_inproc(ids_csv: const u8[:]) {
         if node_pm.len > 0 { for k in 0..node_pm.len { node_pm[k] = -1; } }
         rmasks.clear();
         pmasks.clear();
+        plan_cache_clear();
         jiti_ast_gen += 1;
         reset_search_state();
 
@@ -2376,6 +2530,7 @@ fn run_probe_mutant_batch_on_sts(ids_csv: const u8[:]) {
         if node_pm.len > 0 { for k in 0..node_pm.len { node_pm[k] = -1; } }
         rmasks.clear();
         pmasks.clear();
+        plan_cache_clear();
         run_probe_mutant_on_sts(mid, true);
     }
 }

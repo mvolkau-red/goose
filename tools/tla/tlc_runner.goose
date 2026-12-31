@@ -723,7 +723,7 @@ fn hook_next_action(a: i64) {
 fn hook_var_name(v: i64) -> const u8[:] { name_text(var_names[v]) }
 fn hook_nvars() -> i64 { nv }
 fn hook_user_nvars() -> i64 { user_nv }
-fn hook_has_view_or_sym() -> bool { return view_def >= 0 || sym_perms.len > 0 || sym_ord_mode != 0; }
+fn hook_has_view_or_sym() -> bool { return view_def >= 0 || sym_perms.len > 0 || sym_ord_mode != 0 || sym_use_1wl; }
 fn hook_nactions() -> i64 { return act_nodes.len; }
 fn hook_action_name(a: i64) -> const u8[:] { return name_text(act_name_ids[a]); }
 fn hook_action_weight(a: i64) -> f64 { return if a >= 0 && a < act_weights.len { act_weights[a] } else { 1.0 }; }
@@ -987,6 +987,8 @@ fn wire_live_tables() {
         let lo, ll = live_add_label(il_labels[l.label_off..l.label_off + l.label_len]);
         live_ltls.push(LiveLtl { root: l.root, has_next: l.has_next, label_off: lo, label_len: ll });
     }
+    live_spec_ltls.clear();
+    for sl in ispec_ltls { live_spec_ltls.push(sl); }
     live_while_plus.clear();
     for wp in iwp_props {
         let lo, ll = live_add_label(il_labels[wp.label_off..wp.label_off + wp.label_len]);
@@ -1001,165 +1003,24 @@ fn wire_live_tables() {
 }
 
 // ---------------------------------------------------------------- Stage 52A-2: M12, M13 (`G_prop`), & `PAC`-Backed `\EE`
-fn is_size_expr(n: i64) -> bool {
-    if n < 0 { return false; }
-    let nd = nodes[n];
-    return nd.k == N_BUILTIN && (nd.a == B_CARD || nd.a == B_LEN || nd.a == B_BAGCARD);
-}
-
-recursive fn val_has_int(v: i64) -> bool {
-    let k = vk(v);
-    if k == V_INT { return true; }
-    if k == V_SET || k == V_FUN {
-        for i in 0..vlen(v) { if val_has_int(velem(v, i)) { return true; } }
-    }
-    return false;
-}
-
-fn is_int_const_node(n: i64) -> bool {
-    if n < 0 { return false; }
-    let nd = nodes[n];
-    if nd.k == N_NUM { return true; }
-    if nd.isk == 1 && !infinite_set(n) { return val_has_int(eval(n, -1)); }
-    return false;
-}
-
-// Returns true iff `n` is a difference `a - b` of two non-constant expressions (shift-invariant under `-min`).
-fn is_m12_diff(n: i64) -> bool {
-    if n < 0 { return false; }
-    let nd = nodes[n];
-    return nd.k == N_MINUS && nd.isk == 0 && !is_int_const_node(nd.a) && !is_int_const_node(nd.b);
-}
-
-// Shared M12 comparison validator for `<,<=,>,>=` and (outside Init) `=, #`:
-// exempts pure size-vs-const/size (`Cardinality(s) < 2`) and under monotonic `-min` pure diff comparisons `(x-y) op c`.
-recursive fn m12_scan_cmp(nd: Node, in_init: bool, sym_mode: i64, bad_reason: i64&) -> bool {
-    let sa = is_size_expr(nd.a);
-    let sb = is_size_expr(nd.b);
-    let ca = is_int_const_node(nd.a);
-    let cb = is_int_const_node(nd.b);
-    if (sa && (cb || sb)) || (sb && (ca || sa)) {
-        if sa { m12_scan_rec(kid(nd.a, 0), in_init, sym_mode, bad_reason); }
-        if sb { m12_scan_rec(kid(nd.b, 0), in_init, sym_mode, bad_reason); }
-        return true;
-    }
-    if sym_mode == 1 {
-        let da = is_m12_diff(nd.a);
-        let db = is_m12_diff(nd.b);
-        if (da && (cb || db)) || (db && (ca || da)) {
-            if da {
-                m12_scan_rec(nodes[nd.a].a, in_init, sym_mode, bad_reason);
-                m12_scan_rec(nodes[nd.a].b, in_init, sym_mode, bad_reason);
-            }
-            if db {
-                m12_scan_rec(nodes[nd.b].a, in_init, sym_mode, bad_reason);
-                m12_scan_rec(nodes[nd.b].b, in_init, sym_mode, bad_reason);
-            }
-            return true;
-        }
-    }
-    if ca || cb || sa || sb { bad_reason = 2; return true; }
-    return false;
-}
-
-// `bad_reason`: 0=ok, 1=arithmetic, 2=literal/constant/index comparison, 3=symmetry-breaking builtin
-recursive fn m12_scan_rec(n: i64, in_init: bool, sym_mode: i64, bad_reason: i64&) {
-    if n < 0 || bad_reason != 0 { return; }
-    let nd = nodes[n];
-    let k = nd.k;
-    if k == N_CHOOSE || (k == N_BUILTIN && (nd.a == B_TOSTRING || nd.a == B_SORTSEQ || nd.a == B_RANDOMELEM)) {
-        bad_reason = 3;
-        return;
-    }
-    // Reject non-unit-covariant aggregate/count builtins (shift-unsafe under both monotonic & ordinal!).
-    if k == N_BUILTIN && nd.isk == 0 && (nd.a == B_SUM || nd.a == B_SUMBAG || nd.a == B_COPIESIN ||
-       nd.a == B_QUANTIFY || nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT ||
-       nd.a == B_REDUCESET || nd.a == B_APAFOLDSET || nd.a == B_APAFOLDSEQL) {
-        bad_reason = 1;
-        return;
-    }
-    if (k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD || k == N_POW) && nd.isk == 0 {
-        if sym_mode == 1 {
-            // `-min` monotonic transposition (tlaplus#854): shift-covariant `x + c`, `c + x`, and `x - c` are sound!
-            let ca = is_int_const_node(nd.a);
-            let cb = is_int_const_node(nd.b);
-            if k == N_PLUS && ca != cb {
-                m12_scan_rec(if ca { nd.b } else { nd.a }, in_init, sym_mode, bad_reason);
-                return;
-            }
-            if k == N_MINUS && !ca && cb {
-                m12_scan_rec(nd.a, in_init, sym_mode, bad_reason);
-                return;
-            }
-        }
-        bad_reason = 1;
-        return;
-    }
-    if k == N_LT || k == N_LE || k == N_GT || k == N_GE {
-        if m12_scan_cmp(nd, in_init, sym_mode, bad_reason) { return; }
-    }
-    if !in_init {
-        // Any size builtin reaching here was NOT an exempt `Cardinality(s) op c/Cardinality(t)` comparison!
-        if is_size_expr(n) { bad_reason = 2; return; }
-        if k == N_NUM || k == N_DOTDOT || k == N_NAT || (k == N_CONSTV && val_has_int(nd.a)) {
-            bad_reason = 2;
-            return;
-        }
-        if k == N_EQ || k == N_NEQ {
-            if m12_scan_cmp(nd, in_init, sym_mode, bad_reason) { return; }
-        }
-        if (k == N_IN || k == N_NOTIN) && (is_int_const_node(nd.a) || is_int_const_node(nd.b)) {
-            bad_reason = 2;
-            return;
-        }
-        if k == N_INDEX && is_int_const_node(nd.b) {
-            bad_reason = 2;
-            return;
-        }
-    }
-    if k == N_SUBST { m12_scan_rec(nd.a, in_init, sym_mode, bad_reason); return; }
-    if k == N_DEF {
-        if !in_init && nd.isk == 1 && !infinite_set(n) && val_has_int(eval(n, -1)) { bad_reason = 2; return; }
-        if walk_visit_def(nd.a) { m12_scan_rec(defs[nd.a].body, in_init, sym_mode, bad_reason); }
-        return;
-    }
-    if k == N_APPLY {
-        for i in 0..nd.n { m12_scan_rec(kid(n, i), in_init, sym_mode, bad_reason); }
-        if walk_visit_def(nd.a) { m12_scan_rec(defs[nd.a].body, in_init, sym_mode, bad_reason); }
-        return;
-    }
-    if !has_raw_kids(n) {
-        for i in 0..nd.n { m12_scan_rec(kid(n, i), in_init, sym_mode, bad_reason); }
-    }
-    if a_ref(n) { m12_scan_rec(nd.a, in_init, sym_mode, bad_reason); }
-    if b_ref(k) && nd.b >= 0 { m12_scan_rec(nd.b, in_init, sym_mode, bad_reason); }
-    if k == N_IF && nd.c >= 0 { m12_scan_rec(nd.c, in_init, sym_mode, bad_reason); }
-}
-
-// M12: Static soundness gate for `--symmetry-mode=monotonic|ordinal` (ordinal bans all arithmetic & literal
-// comparisons; monotonic `-min` permits shift-covariant `x+c`/`x-c` and shift-invariant `(x-y) op c`!).
+// M12: Static soundness gate for `--symmetry-mode=monotonic|ordinal` (shared analyzer in `interp.goose`!).
 fn sym_check_m12_static(sym_mode: i64) {
     if sym_mode == 0 { return; }
-    var bad_reason: i64 = 0;
-    walk_reset(); m12_scan_rec(init_n, true, sym_mode, bad_reason);
-    walk_reset(); m12_scan_rec(next_n, false, sym_mode, bad_reason);
-    for d in invariants { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
-    for d in props { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
-    for d in tprops { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
-    for d in constraints { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
-    for d in action_constraints { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
-    for d in sometimes_defs { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
-    for d in init_preds { walk_reset(); m12_scan_rec(defs[d].body, false, sym_mode, bad_reason); }
-    if postcondition_def >= 0 { walk_reset(); m12_scan_rec(defs[postcondition_def].body, false, sym_mode, bad_reason); }
-    for ap in ap_preds { walk_reset(); m12_scan_rec(ap.node, false, sym_mode, bad_reason); }
+    var bad_reason = sym_check_m12_reason(sym_mode);
+    // P0 M12 soundness: refuse combining `Permutations(V_INT)` with `monotonic`/`ordinal` (`ordinal_val_hash` skips `V_INT` perm lookup!).
+    if bad_reason == 0 && sym_perms.len > 0 {
+        for p in sym_perms {
+            let m = vlen(p) / 2;
+            for i in 0..m {
+                if vk(velem(p, 2 * i)) == V_INT { bad_reason = 5; break; }
+            }
+            if bad_reason != 0 { break; }
+        }
+    }
     if bad_reason != 0 {
-        let mname: const u8[:] = if sym_mode == 1 { "monotonic" } else { "ordinal" };
-        let why: const u8[:] = if bad_reason == 1 { "arithmetic operator" }
-                               else if bad_reason == 2 { "literal/constant/index comparison" }
-                               else { "symmetry-breaking operator (CHOOSE/ToString/SortSeq/RandomElement)" };
-        let msg = str("Symmetry mode '", mname, "' refused (M12): spec uses ", why, ".");
+        let msg = sym_m12_reason_msg(sym_mode, bad_reason);
         if output_format == 0 { eprint("Error: ", msg, "\n"); }
-        emit_verdict_and_exit(false, "tla/symmetry/unsound_mode", msg, 2);
+        emit_verdict_and_exit(false, "tla/symmetry/unsound_mode", msg[..], 2);
     }
     sym_ord_mode = sym_mode;
 }
@@ -1243,7 +1104,7 @@ recursive fn sym_collect_consts_rec(n: i64, env: i64, local_depth: i64, out: i64
 // (in text, JSON, AND SARIF!) whenever fairness actions are not `G_prop`-closed or `\EE` runs under symmetry.
 fn sym_apply_gprop_and_check_fairness() {
     if !live_need_graph() { return; }
-    if iee_props.len > 0 && (sym_ord_mode != 0 || sym_perms.len > 0) {
+    if iee_props.len > 0 && (sym_ord_mode != 0 || sym_perms.len > 0 || sym_use_1wl) {
         let msg = "SYMMETRY / ordinal reduction is refused under \\EE refinement (quotient graph collapses visible steps into stuttering).";
         if output_format == 0 { eprint("Error: ", msg, "\n"); }
         emit_verdict_and_exit(false, "tla/symmetry/unsound_liveness", msg, 2);
@@ -1253,7 +1114,7 @@ fn sym_apply_gprop_and_check_fairness() {
         if output_format == 0 { eprint("Error: ", msg, "\n"); }
         emit_verdict_and_exit(false, "tla/symmetry/unsound_liveness", msg, 2);
     }
-    if sym_perms.len == 0 { return; }
+    if sym_perms.len == 0 && !sym_use_1wl { return; }
     var prop_consts: i64[>..] = [];
     var prop_break = false;
     for lp in lps {
@@ -1272,7 +1133,7 @@ fn sym_apply_gprop_and_check_fairness() {
         }
     }
     let _ = sym_filter_stabilizer(prop_consts[..]);
-    if sym_perms.len == 0 { return; } // Reduced cleanly to exact search (`G_prop = {id}`)!
+    if sym_perms.len == 0 && !sym_use_1wl { return; } // Reduced cleanly to exact search (`G_prop = {id}`)!
     if prop_break {
         let msg = "SYMMETRY reduction refused (M13): temporal property uses symmetry-breaking operator (CHOOSE/ToString/SortSeq).";
         if output_format == 0 { eprint("Error: ", msg, "\n"); }
@@ -1293,20 +1154,101 @@ fn sym_apply_gprop_and_check_fairness() {
     }
 }
 
-recursive fn ee_unpack_spec(n: i64, abs_inits: i64[>..]&, abs_nexts: i64[>..]&, has_live: bool&, depth: i64 = 32) {
+var ee_def_old: i64[>..] = [];
+var ee_def_new: i64[>..] = [];
+
+// Clone an AST under `\EE h : Spec`, expanding any 0-arg `N_DEF` or cloning any parameterized `N_APPLY`
+// whose body references a hidden variable's concrete slot (`old_slots`) or unresolved name (`h_names`)
+// and remapping to `new_slots` so inline, named, AND parameterized `\EE` helpers bind cleanly!
+recursive fn ee_rebind_ast(n: i64, old_slots: const i64[:], h_names: const i64[:], new_slots: const i64[:], depth: i64 = 24) -> i64 {
+    if n < 0 { return n; }
+    let nd = nodes[n];
+    let k = nd.k;
+    if k == N_VAR {
+        for i in 0..old_slots.len {
+            if old_slots[i] >= 0 && nd.a == old_slots[i] {
+                return node(N_VAR, new_slots[i], 0, nd.line);
+            }
+        }
+        return clone(n);
+    }
+    if k == N_NAME {
+        for i in 0..h_names.len {
+            if nd.a == h_names[i] {
+                return node(N_VAR, new_slots[i], 0, nd.line);
+            }
+        }
+        return clone(n);
+    }
+    if k == N_DEF && defs[nd.a].np == 0 && !defs[nd.a].is_rec && depth > 0 {
+        let rm = vm_or(read_mask(defs[nd.a].body), prime_mask(defs[nd.a].body));
+        var needs = false;
+        for os in old_slots { if os >= 0 && vm_has(rm, os) { needs = true; break; } }
+        if !needs {
+            for hn in h_names { if ast_mentions_name(defs[nd.a].body, hn) { needs = true; break; } }
+        }
+        if needs { return ee_rebind_ast(defs[nd.a].body, old_slots, h_names, new_slots, depth - 1); }
+        return clone(n);
+    }
+    if k == N_APPLY && !defs[nd.a].is_rec && depth > 0 {
+        let rm = vm_or(read_mask(defs[nd.a].body), prime_mask(defs[nd.a].body));
+        var needs = false;
+        for os in old_slots { if os >= 0 && vm_has(rm, os) { needs = true; break; } }
+        if !needs {
+            for hn in h_names { if ast_mentions_name(defs[nd.a].body, hn) { needs = true; break; } }
+        }
+        var target_def: i64 = nd.a;
+        if needs {
+            var found: i64 = -1;
+            for j in 0..ee_def_old.len { if ee_def_old[j] == nd.a { found = ee_def_new[j]; break; } }
+            if found >= 0 {
+                target_def = found;
+            } else {
+                let nb = ee_rebind_ast(defs[nd.a].body, old_slots, h_names, new_slots, depth - 1);
+                var dc = defs[nd.a];
+                dc.body = nb;
+                target_def = defs.len;
+                defs.push(dc);
+                ee_def_old.push(nd.a);
+                ee_def_new.push(target_def);
+            }
+        }
+        let mark = pstk.len;
+        for i in 0..nd.n { pstk.push(ee_rebind_ast(kid(n, i), old_slots, h_names, new_slots, depth)); }
+        return node_kids(N_APPLY, target_def, mark, nd.line);
+    }
+    if k == N_SUBST { return ee_rebind_ast(nd.a, old_slots, h_names, new_slots, depth - 1); }
+    let mark = pstk.len;
+    if !node_raw_kids(n) {
+        for i in 0..nd.n { pstk.push(ee_rebind_ast(kid(n, i), old_slots, h_names, new_slots, depth)); }
+    } else {
+        for i in 0..nd.n { pstk.push(kid(n, i)); }
+    }
+    let r = node_kids(k, if a_ref(n) { ee_rebind_ast(nd.a, old_slots, h_names, new_slots, depth) } else { nd.a }, mark, nd.line);
+    nodes[r].b = (if b_ref(k) && nd.b >= 0 { ee_rebind_ast(nd.b, old_slots, h_names, new_slots, depth) } else { nd.b }) as! i32;
+    nodes[r].c = (if k == N_IF && nd.c >= 0 { ee_rebind_ast(nd.c, old_slots, h_names, new_slots, depth) } else { nd.c }) as! i32;
+    return r;
+}
+
+recursive fn ee_unpack_spec(n: i64, abs_inits: i64[>..]&, abs_nexts: i64[>..]&, extra_hvars: i64[>..]&, has_live: bool&, depth: i64 = 32) {
     if n < 0 || depth <= 0 { has_live = true; return; }
     let nd = nodes[n];
     let k = nd.k;
+    if k == N_EE {
+        for i in 0..nd.n { extra_hvars.push(kid(n, i)); }
+        ee_unpack_spec(nd.a, abs_inits, abs_nexts, extra_hvars, has_live, depth - 1);
+        return;
+    }
     if k == N_AND {
-        for i in 0..nd.n { ee_unpack_spec(kid(n, i), abs_inits, abs_nexts, has_live, depth - 1); }
+        for i in 0..nd.n { ee_unpack_spec(kid(n, i), abs_inits, abs_nexts, extra_hvars, has_live, depth - 1); }
         return;
     }
     if k == N_SUBST {
-        ee_unpack_spec(nd.a, abs_inits, abs_nexts, has_live, depth - 1);
+        ee_unpack_spec(nd.a, abs_inits, abs_nexts, extra_hvars, has_live, depth - 1);
         return;
     }
     if k == N_DEF && defs[nd.a].np == 0 {
-        ee_unpack_spec(defs[nd.a].body, abs_inits, abs_nexts, has_live, depth - 1);
+        ee_unpack_spec(defs[nd.a].body, abs_inits, abs_nexts, extra_hvars, has_live, depth - 1);
         return;
     }
     if k == N_BOXACT && nd.c == 0 {
@@ -1317,7 +1259,7 @@ recursive fn ee_unpack_spec(n: i64, abs_inits: i64[>..]&, abs_nexts: i64[>..]&, 
         abs_inits.push(n);
         return;
     }
-    // Any WF/SF/<>/~>/-+->/nested \EE inside `\EE` triggers fail-closed liveness refusal (`reason_code = 3`)!
+    // Any WF/SF/<>/~>/-+-> inside `\EE` triggers fail-closed liveness refusal (`reason_code = 3`)!
     has_live = true;
 }
 
@@ -1346,10 +1288,35 @@ fn run_ee_props() {
 
     for ep in iee_props {
         let lbl = il_labels[ep.label_off..ep.label_off + ep.label_len];
+        var h_slots: i64[>..] = [];
+        for hi in 0..ep.hn { h_slots.push(iee_hvars[ep.h0 + hi]); }
         var abs_inits: i64[>..] = [];
         var abs_nexts: i64[>..] = [];
+        var extra_hvars: i64[>..] = [];
         var has_live = false;
-        ee_unpack_spec(ep.body, abs_inits, abs_nexts, has_live);
+        // Collect all hidden slots (outer + nested \EE) and rebind N_DEF hidden-var references before unpacking!
+        ee_unpack_spec(ep.body, abs_inits, abs_nexts, extra_hvars, has_live);
+        for eh in extra_hvars { h_slots.push(eh); }
+        var old_slots: i64[>..] = [];
+        var h_names: i64[>..] = [];
+        for hs in h_slots {
+            let hidx = hs - conc_nv;
+            let hnm = if hidx >= 0 && hidx < ee_hidden_names.len { ee_hidden_names[hidx] } else { -1 };
+            h_names.push(hnm);
+            var os: i64 = -1;
+            if hnm >= 0 {
+                for v, vi in var_names { if v == hnm { os = vi; break; } }
+            }
+            old_slots.push(os);
+        }
+        ee_def_old.clear();
+        ee_def_new.clear();
+        let body_rebound = ee_rebind_ast(ep.body, old_slots[..], h_names[..], h_slots[..]);
+        abs_inits.clear();
+        abs_nexts.clear();
+        extra_hvars.clear();
+        has_live = false;
+        ee_unpack_spec(body_rebound, abs_inits, abs_nexts, extra_hvars, has_live);
         if has_live {
             let msg = str("\\EE property ", lbl, " refused (reason_code=3): liveness/temporal operators inside \\EE are fail-closed.");
             if output_format == 0 { eprint("Error: ", msg, "\n"); }
@@ -1368,13 +1335,13 @@ fn run_ee_props() {
             emit_verdict_and_exit(false, "tla/ee/unsupported_next", msg, 2);
             return;
         }
-        // Visible vars = concrete vars referenced by `ep.body`; abs_vars = vis_vars ++ hid_vars.
-        let used = vm_or(read_mask(ep.body), prime_mask(ep.body));
+        // Visible vars = concrete vars referenced by `body_rebound`; abs_vars = vis_vars ++ h_slots.
+        let used = vm_or(read_mask(body_rebound), prime_mask(body_rebound));
         var vis_vars: i64[>..] = [];
         for v in 0..conc_nv { if vm_has(used, v) { vis_vars.push(v); } }
         var abs_vars: i64[>..] = [];
         for v in vis_vars { abs_vars.push(v); }
-        for hi in 0..ep.hn { abs_vars.push(iee_hvars[ep.h0 + hi]); }
+        for hs in h_slots { abs_vars.push(hs); }
         // Verify `[][NextA]_sub` subscript covers all `abs_vars` (so stuttering never leaves hidden vars unconstrained!).
         let sub_rm = read_mask(nodes[abs_nexts[0]].b);
         for v in abs_vars {
@@ -1596,6 +1563,26 @@ fn tlc_main_argv(av: u8[:][:]) {
     v_empty = mk_set(tmp.len);
     if av.len == 2 && av[1] == "--selftest" { selftest(); run_parser_selftest(); return; }
     if av.len == 2 && av[1] == "--parser-selftest" { run_parser_selftest(); return; }
+    if av.len >= 2 && (av[1] == "-h" || av[1] == "--help") {
+        print("usage: tlc [options] Spec.tla [Spec.cfg] [libdir ...]");
+        print("  --workers N|auto       Parallel BFS workers");
+        print("  --exact                Exact state comparison (0 hash-collision risk)");
+        print("  --por                  Partial-order reduction");
+        print("  --no-deadlock          Disable deadlock checking");
+        print("  --coverage             Report action coverage (exit 0)");
+        print("  --check-coverage       Fail (exit 12) if any action never fires");
+        print("  --check-machine-closed Abadi-Lamport machine-closed fairness check");
+        print("  --symmetry-mode M      full | monotonic | ordinal (M12 static soundness gate)");
+        print("  --auto-symmetry        Zero-annotation TLX auto-symmetry & 1-WL orbit canon");
+        print("  --mode M               bfs | hunt | qd-hunt");
+        print("  --max-states N         State budget cap (INCONCLUSIVE exit 13)");
+        print("  --format F             text | json | sarif");
+        print("  --trace file.jsonl     Validate execution trace against Spec.tla");
+        print("  --dump-graph dot|mermaid  Dump state graph (with action edge labels)");
+        print("  --audit-json           Emit fast static+BFS audit JSON");
+        print("  --selftest             Run built-in engine & parser self-tests");
+        return;
+    }
     // --ast Name: also print the resolved node tree of definition Name
     var a0: i64 = 1;
     var ast_arg: i64 = -1;
@@ -1628,6 +1615,7 @@ fn tlc_main_argv(av: u8[:][:]) {
     var emit_apalache_types_mode = false;
     var session_stdio_mode = false;
     var sym_mode: i64 = 0; // 0=full, 1=monotonic (M12), 2=ordinal (M12)
+    var auto_sym_mode = false; // 53C-TLA-AUTO-SYM: zero-annotation TLX auto-symmetry & 1-WL orbit canon
     var partial_retain_var: u8[>..] = [];
     loop {
         if av.len > a0 + 1 && av[a0] == "--ast" { ast_arg = a0 + 1; a0 += 2; continue; }
@@ -1657,6 +1645,7 @@ fn tlc_main_argv(av: u8[:][:]) {
         if av.len > a0 && av[a0] == "--emit-typeok" { infer_types_mode = true; emit_typeok_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--emit-apalache-types" { infer_types_mode = true; emit_apalache_types_mode = true; a0 += 1; continue; }
         if av.len > a0 && av[a0] == "--check-machine-closed" { live_check_mc = true; a0 += 1; continue; }
+        if av.len > a0 && av[a0] == "--auto-symmetry" { auto_sym_mode = true; a0 += 1; continue; }
         if av.len > a0 && starts_with(av[a0], "--symmetry-mode=") {
             sym_mode = parse_sym_mode(av[a0][16..]);
             a0 += 1;
@@ -1799,6 +1788,14 @@ fn tlc_main_argv(av: u8[:][:]) {
             a0 += 2;
             continue;
         }
+        if av.len > a0 && (av[a0] == "-h" || av[a0] == "--help") {
+            print("usage: tlc [options] Spec.tla [Spec.cfg] [libdir ...]");
+            return;
+        }
+        if av.len > a0 && av[a0].len > 0 && av[a0][0] == '-' {
+            eprint("tlc: unknown option '", av[a0], "' (use --help)\n");
+            exit(2);
+        }
         break;
     }
     if trace_arg > 0 {
@@ -1818,7 +1815,14 @@ fn tlc_main_argv(av: u8[:][:]) {
                 if file_exists(guess) { cfg_path.append(guess); }
             }
         }
-        for i in lib_from..av.len { if libs_text.len > 0 { libs_text.push('\n'); } libs_text.append(av[i]); }
+        for i in lib_from..av.len {
+        if av[i].len > 0 && av[i][0] == '-' {
+            eprint("tlc: unknown option '", av[i], "' (use --help)\n");
+            exit(2);
+        }
+        if libs_text.len > 0 { libs_text.push('\n'); }
+        libs_text.append(av[i]);
+    }
         load_model(av[a0], cfg_path);
         validate_trace_v2(av[trace_arg]);
         return;
@@ -1840,7 +1844,14 @@ fn tlc_main_argv(av: u8[:][:]) {
         }
     }
     let t_start = clock();
-    for i in lib_from..av.len { if libs_text.len > 0 { libs_text.push('\n'); } libs_text.append(av[i]); }
+    for i in lib_from..av.len {
+        if av[i].len > 0 && av[i][0] == '-' {
+            eprint("tlc: unknown option '", av[i], "' (use --help)\n");
+            exit(2);
+        }
+        if libs_text.len > 0 { libs_text.push('\n'); }
+        libs_text.append(av[i]);
+    }
     load_model(av[a0], cfg_path);
     if cli_no_deadlock { check_deadlock = false; }
     sym_perms.clear();
@@ -1854,8 +1865,117 @@ fn tlc_main_argv(av: u8[:][:]) {
         let err = sym_load(ps);
         if err.len > 0 { fail(nodes[defs[symmetry_def].body].line, err); }
     }
+    accept_spec_ltl = live_check_mc;
     load_temporal();
     wire_live_tables();
+    // `53C-TLA-AUTO-SYM`: Zero-annotation TLX auto-symmetry discovery (S_N model values, equality-only int sets,
+    // cyclic Z_N rings, product groups, + M13 liveness stabilizer G_prop!) with 1-WL canonicalization for |G| > 24.
+    if auto_sym_mode && symmetry_def < 0 && sym_perms.len == 0 && !sym_use_1wl {
+        var adefs: i64[>..] = [];
+        var avals: i64[>..] = [];
+        var akinds: i64[>..] = [];
+        discover_auto_symmetry(adefs, avals, akinds);
+        if avals.len > 0 {
+            // Collect any constants pinned by temporal/liveness properties or fairness (M13 G_prop stabilizer!).
+            var pinned: i64[>..] = [];
+            var lbreak = false;
+            if live_need_graph() {
+                for p in lps {
+                    if p.pn >= 0 && p.kind != 3 { walk_reset(); sym_collect_consts_rec(p.pn, p.env, 0, pinned, lbreak); }
+                    if p.qn >= 0 { walk_reset(); sym_collect_consts_rec(p.qn, p.env, 0, pinned, lbreak); }
+                }
+                for ap in ap_preds { walk_reset(); sym_collect_consts_rec(ap.node, ap.env, 0, pinned, lbreak); }
+                for lf in lfs {
+                    walk_reset(); sym_collect_consts_rec(lf.an, lf.env, 0, pinned, lbreak);
+                    if lf.sub_node >= 0 { walk_reset(); sym_collect_consts_rec(lf.sub_node, lf.env, 0, pinned, lbreak); }
+                }
+            }
+            if !lbreak {
+                var total_ord: i64 = 1;
+                var has_cyclic = false;
+                var gflat: i64[>..] = [];
+                var goff: i64[>..] = [];
+                goff.push(0);
+                let perm_sets_m = tmp.len;
+                for gi in 0..avals.len {
+                    let s = avals[gi];
+                    let kd = akinds[gi];
+                    if kd == 2 {
+                        // Cyclic Z_N ring: if any atom is pinned under liveness, only identity fixes it -> skip ring!
+                        var ring_pinned = false;
+                        for pi in 0..vlen(s) {
+                            let a = velem(s, pi);
+                            for pv in pinned { if pv != s && val_mentions_atom(pv, a) { ring_pinned = true; break; } }
+                            if ring_pinned { break; }
+                        }
+                        if ring_pinned { continue; }
+                        has_cyclic = true;
+                        let rn = vlen(s);
+                        if total_ord <= 4096 { total_ord *= rn; }
+                        for rot in 0..rn {
+                            let fm = tmp.len;
+                            for j in 0..rn {
+                                tmp.push(mk_int(j));
+                                tmp.push(mk_int((j + rot) % rn));
+                            }
+                            tmp.push(mk_fun(fm));
+                        }
+                    } else {
+                        // Full S_N (stabilizer of `pinned` in S_N is exact S_{N - |pinned|} on unpinned atoms!).
+                        var free_a: i64[>..] = [];
+                        for ei in 0..vlen(s) {
+                            let a = velem(s, ei);
+                            var is_p = false;
+                            for pv in pinned { if pv != s && val_mentions_atom(pv, a) { is_p = true; break; } }
+                            if !is_p { free_a.push(a); }
+                        }
+                        if free_a.len < 2 { continue; }
+                        for a in free_a { gflat.push(a); }
+                        goff.push(gflat.len);
+                        for k in 2..free_a.len + 1 {
+                            if total_ord <= 1000000 { total_ord *= k; }
+                        }
+                    }
+                }
+                let n_cyc_perms = tmp.len - perm_sets_m;
+                if !has_cyclic && total_ord > 24 && gflat.len >= 2 {
+                    // Direct 1-WL orbit canonicalizer without enumerating N! permutations!
+                    tmp.resize(perm_sets_m);
+                    sym_load_1wl_groups(gflat[..], goff[..]);
+                } else if (n_cyc_perms > 0 || gflat.len >= 2) && total_ord <= 4096 {
+                    // Materialize small product group (<= 24 or cyclic Z_N) into `sym_perms` (uses staged prefix pruning!).
+                    for gi in 0..goff.len - 1 {
+                        let lo = goff[gi];
+                        let hi = goff[gi + 1];
+                        let k = hi - lo;
+                        var p_ord: i64[>..] = [];
+                        for j in 0..k { p_ord.push(j); }
+                        loop {
+                            let fm = tmp.len;
+                            for j in 0..k {
+                                tmp.push(gflat[lo + j]);
+                                tmp.push(gflat[lo + p_ord[j]]);
+                            }
+                            tmp.push(mk_fun(fm));
+                            // Next lexicographic permutation of `p_ord[0..k]`
+                            var pi = k - 2;
+                            while pi >= 0 && p_ord[pi] >= p_ord[pi + 1] { pi -= 1; }
+                            if pi < 0 { break; }
+                            var pj = k - 1;
+                            while p_ord[pj] <= p_ord[pi] { pj -= 1; }
+                            let tv = p_ord[pi]; p_ord[pi] = p_ord[pj]; p_ord[pj] = tv;
+                            var l = pi + 1; var r = k - 1;
+                            while l < r { let t2 = p_ord[l]; p_ord[l] = p_ord[r]; p_ord[r] = t2; l += 1; r -= 1; }
+                        }
+                    }
+                    let all_ps = mk_set(perm_sets_m);
+                    let _ = sym_load(all_ps);
+                } else {
+                    tmp.resize(perm_sets_m);
+                }
+            }
+        }
+    }
     if eval_expr_arg > 0 {
         let st_s = if state_json_arg > 0 { av[state_json_arg] } else { "" };
         run_eval_cmd(av[eval_expr_arg], st_s, stdin_jsonl);
@@ -1991,6 +2111,40 @@ fn tlc_main_argv(av: u8[:][:]) {
     }
     sym_check_m12_static(sym_mode);
     sym_apply_gprop_and_check_fairness();
+    // `53C-TLA-FIX-TURBO`: wire `slot_radices` from static `TypeOK`/`Init` domains so `cpu_bm_try_init()`
+    // activates the <=28b 1-bit exact bitmap in `tlc` (self-heals via `cpu_bm_disable_and_backfill` if exceeded!).
+    slot_radices.clear();
+    if nv > 0 && !hook_has_view_or_sym() {
+        var inf_r: i64[>..] = [];
+        inf_r.resize(nv, 0);
+        recursive fn infer_tlc_rad(n: i64) {
+            if n < 0 { return; }
+            let nd .= nodes[n];
+            if nd.k == N_AND { for i in 0..nd.n { infer_tlc_rad(kid(n, i)); } return; }
+            if nd.k == N_DEF && !defs[nd.a].is_rec { infer_tlc_rad(defs[nd.a].body); return; }
+            if nd.k == N_IN && nodes[nd.a].k == N_VAR && small_static_set(nd.b) {
+                let v = nodes[nd.a].a;
+                if v >= 0 && v < nv {
+                    let dset = eval(nd.b, -1);
+                    if vk(dset) == V_SET && vlen(dset) > 0 {
+                        var mx: i64 = 0;
+                        for j in 0..vlen(dset) {
+                            let id = velem(dset, j);
+                            if id >= mx { mx = id + 1; }
+                        }
+                        if mx > 0 && (inf_r[v] == 0 || mx < inf_r[v]) { inf_r[v] = mx; }
+                    }
+                }
+            }
+        }
+        for inv_d in invariants { infer_tlc_rad(defs[inv_d].body); }
+        infer_tlc_rad(init_n);
+        var all_ok = true;
+        for v in 0..nv { if inf_r[v] <= 0 { all_ok = false; break; } }
+        if all_ok {
+            for v in 0..nv { slot_radices.push(inf_r[v]); }
+        }
+    }
     if ast_arg > 0 { let d = def_named(av[ast_arg]); dump(defs[d].body, 0); }
     t_parse = clock();   // the end of loading; the search takes it from here
     if do_sim {
@@ -2002,7 +2156,7 @@ fn tlc_main_argv(av: u8[:][:]) {
         // `g_enab_true` AND `PAC`-backed `\EE` safety refinement complete!
         var has_fair_ctl = false;
         for q in live_ctls { if q.kind == CTL_EF_FAIR { has_fair_ctl = true; break; } }
-        let defer_enab_true = (live_check_mc || has_fair_ctl || live_while_plus.len > 0) && (live_wf | live_sf) != 0;
+        let defer_enab_true = (live_check_mc || has_fair_ctl || live_while_plus.len > 0 || live_forbid != 0) && (live_wf | live_sf) != 0;
         let defer_post = defer_enab_true || iee_props.len > 0;
         if defer_post { live_defer_check = true; }
         search(workers);

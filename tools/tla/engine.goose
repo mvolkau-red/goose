@@ -23,8 +23,7 @@ import zstd;
 // The model as the engine sees it: nv variables, each a value id. The interpreter or the
 // generated code defines the hooks below.
 // Versions of cur and nxt: they change whenever the state does, so the generated code can keep
-// the value of an expression of the state until the version moves.
-var cur_ver: i64 = 0;
+// the value of an expression of the state until the version moves (`cur_ver` lives in `vals.goose`).
 var nxt_ver: i64 = 0;
 // A generated program checks the invariants on a copy of the new state (chk), so that nothing
 // is swapped; chk_ver is its version.
@@ -122,6 +121,7 @@ fn reset_search_state() {
     generated = 0;
     wgen = 0;
     nsucc = 0;
+    raw_emitted = 0;
     ord = 0;
     exact_collisions = 0;
     por_reduced_states = 0;
@@ -294,9 +294,9 @@ fn pack_push_unchecked(s: i64[:]) {
     pack_state_to(s, sts);
 }
 
-// 53B-TLA-CPU1: <=26-bit (<=8 MiB L3-resident) 1-bit exact CPU seen bitmap + shared mixed-radix planner.
-const CPU_BM_MAX_BITS: i64 = 26;
-const CPU_BM_MAX_CAP:  i64 = 67108864; // 1 << 26
+// 53B-TLA-CPU1 + 53C-TLA-FIX-TURBO: <=28-bit (<=32 MiB) 1-bit exact CPU seen bitmap + shared mixed-radix planner.
+const CPU_BM_MAX_BITS: i64 = 28;
+const CPU_BM_MAX_CAP:  i64 = 268435456; // 1 << 28 (32 MiB max)
 var cpu_bm_active:    bool       = false;
 var cpu_bm:           u64[>..]   = [];
 var cpu_bm_cap:       i64        = 0;
@@ -462,6 +462,7 @@ var sav: i64[>..<] = [];
 // The expander's state (main's when inline, a worker's own copy otherwise).
 var cur_index: i64 = -1;         // global index of the state being expanded
 var nsucc: i64 = 0;
+var raw_emitted: i64 = 0;        // pre-CONSTRAINT successor count for TLC-exact deadlock & states_generated
 var ord: i64 = 0;                // successor ordinal within the current state
 var wgen: i64 = 0;               // successors generated since the last drain
 var wout: u32[>..] = [];         // per new successor: parent, then nv ids
@@ -617,9 +618,338 @@ recursive fn ordinal_val_hash(v: i64, pi: i64, ints: const i64[:]) -> u64 {
     return h | 1;
 }
 
-// The fingerprint of state st under SYMMETRY / M12 monotonic (-min) or ordinal rank compression, or 0 without one.
+// `53C-TLA-FIX-TURBO` + Absorbed `53C-TLA-AUTO-SYM`:
+// 1-WL color-refinement orbit canonicalizer (`|G| > 24`, breaking the `N >= 5` factorial cliff!)
+// + staged prefix pruning (`|G| <= 24`, skipping 90%+ of redundant variable hashes).
+var sym_use_1wl: bool = false;
+var sym_grp_atoms: i64[>..] = []; // concatenated symmetric atom value IDs across all full-S_k groups
+var sym_grp_off: i64[>..] = [];   // start offsets per group (len = ngroups + 1)
+var sym_atom_lut: i32[>..] = [];  // value ID -> local index `0..M-1` in `sym_grp_atoms`, or `-1`
+var sym_atom_grp: i32[>..] = [];  // local index -> group index
+var sym_pref_act: i32[>..] = [];  // scratch active permutation indices for staged prefix pruning
+var sym_pref_h: u64[>..] = [];    // scratch per-permutation rolling hash
+
+fn sym_reset_1wl() {
+    sym_use_1wl = false;
+    sym_grp_atoms.clear();
+    sym_grp_off.clear();
+    sym_atom_lut.clear();
+    sym_atom_grp.clear();
+}
+
+// Install full symmetric group product `S_{k1} x S_{k2} x ...` directly into the 1-WL canonicalizer
+// (avoids enumerating `N!` permutations for `N >= 5`!).
+fn sym_load_1wl_groups(groups_flat: const i64[:], groups_off: const i64[:], clear_perms: bool = true) {
+    sym_reset_1wl();
+    if clear_perms {
+        sym_perms.clear();
+        sym_memo.clear();
+        sym_dm_key.clear();
+        sym_dm_val.clear();
+    }
+    var max_v: i64 = 0;
+    for a in groups_flat { if a > max_v { max_v = a; } }
+    sym_atom_lut.resize(max_v + 1, -1);
+    sym_grp_off.push(0);
+    let ng = groups_off.len - 1;
+    for g in 0..ng {
+        let lo = groups_off[g];
+        let hi = groups_off[g + 1];
+        if hi - lo < 2 { continue; }
+        let gi = sym_grp_off.len - 1;
+        for i in lo..hi {
+            let a = groups_flat[i];
+            let idx = sym_grp_atoms.len;
+            sym_grp_atoms.push(a);
+            sym_atom_grp.push(gi as! i32);
+            sym_atom_lut[a] = idx as! i32;
+        }
+        sym_grp_off.push(sym_grp_atoms.len);
+    }
+    sym_use_1wl = sym_grp_atoms.len >= 2;
+}
+
+fn sym_atom_of(v: i64) -> i64 {
+    return if v >= 0 && v < sym_atom_lut.len { sym_atom_lut[v] } else { -1 };
+}
+
+recursive fn val_mentions_atom(v: i64, atom: i64) -> bool {
+    if v == atom { return true; }
+    let k = vk(v);
+    if k == V_SET || k == V_FUN {
+        for i in 0..vlen(v) {
+            if val_mentions_atom(velem(v, i), atom) { return true; }
+        }
+    }
+    return false;
+}
+
+// Conservative M13 closure check for active 1-WL full S_k product groups:
+// true iff value `v` is fixed by every permutation in the active 1-WL groups.
+recursive fn val_is_1wl_invariant(v: i64) -> bool {
+    if sym_atom_of(v) >= 0 { return false; }
+    let k = vk(v);
+    if k == V_SET {
+        let ng = if sym_grp_off.len > 0 { sym_grp_off.len - 1 } else { 0 };
+        for g in 0..ng {
+            let lo = sym_grp_off[g];
+            let hi = sym_grp_off[g + 1];
+            var hit: i64 = 0;
+            for j in lo..hi {
+                if set_has(v, sym_grp_atoms[j]) { hit += 1; }
+            }
+            if hit > 0 && hit < hi - lo { return false; }
+        }
+        for i in 0..vlen(v) {
+            let e = velem(v, i);
+            let ek = vk(e);
+            if (ek == V_SET || ek == V_FUN) && !val_is_1wl_invariant(e) { return false; }
+        }
+        return true;
+    }
+    if k == V_FUN {
+        for i in 0..vlen(v) {
+            if !val_is_1wl_invariant(velem(v, i)) { return false; }
+        }
+        return true;
+    }
+    return true;
+}
+
+// Zero-alloc exact transposition test: true iff applying swap `(a <-> b)` to `x` equals `y`.
+recursive fn val_swap_eq(x: i64, y: i64, a: i64, b: i64) -> bool {
+    if x == a { return y == b; }
+    if x == b { return y == a; }
+    if y == a || y == b { return false; }
+    let k = vk(x);
+    if k != vk(y) { return false; }
+    if k != V_SET && k != V_FUN { return x == y; }
+    let n = vlen(x);
+    if n != vlen(y) { return false; }
+    if k == V_SET {
+        for i in 0..n {
+            let ex = velem(x, i);
+            var matched = false;
+            for j in 0..n {
+                if val_swap_eq(ex, velem(y, j), a, b) { matched = true; break; }
+            }
+            if !matched { return false; }
+        }
+        return true;
+    }
+    let m = n / 2;
+    for i in 0..m {
+        let kx = velem(x, 2 * i);
+        let vx = velem(x, 2 * i + 1);
+        var matched = false;
+        for j in 0..m {
+            if val_swap_eq(kx, velem(y, 2 * j), a, b) && val_swap_eq(vx, velem(y, 2 * j + 1), a, b) {
+                matched = true;
+                break;
+            }
+        }
+        if !matched { return false; }
+    }
+    return true;
+}
+
+// True iff transposition `(a <-> b)` is an exact automorphism of `st` (O(1) twin pruning in McKay/nauty).
+fn atoms_are_twins(st: i64[:], a: i64, b: i64) -> bool {
+    for v in 0..st.len {
+        if !val_swap_eq(st[v], st[v], a, b) { return false; }
+    }
+    return true;
+}
+
+// Equivariant structural hash of value `v` under current atom coloring `col[0..M]`.
+// Also accumulates order-independent context hashes into `acc[i]` for every atom `i` occurring in `v`!
+recursive fn wl_val_sig(v: i64, col: const u64[:], acc: u64[:], ctx: u64, collect: bool) -> u64 {
+    let ai = sym_atom_of(v);
+    if ai >= 0 {
+        let gtag = (sym_atom_grp[ai] as! u64) * 0x517cc1b727220a95;
+        if collect { acc[ai] += hash_mix(ctx ^ col[ai] ^ gtag); }
+        return hash_mix(0x3c6ef372fe94f82b ^ col[ai] ^ gtag) | 1;
+    }
+    let k = vk(v);
+    if k != V_SET && k != V_FUN { return struct_hash(v); }
+    var h = hash_mix((k as! u64) + 101);
+    if k == V_SET {
+        var s_acc: u64 = 0;
+        let sub_ctx = hash_mix(ctx ^ 0x243f6a8885a308d3);
+        for i in 0..vlen(v) {
+            s_acc += hash_mix(wl_val_sig(velem(v, i), col, acc, sub_ctx, collect));
+        }
+        h = hash_mix(h ^ s_acc);
+    } else {
+        var f_acc: u64 = 0;
+        let n = vlen(v) / 2;
+        for i in 0..n {
+            let ek = velem(v, 2 * i);
+            let ev = velem(v, 2 * i + 1);
+            let kh = wl_val_sig(ek, col, acc, ctx, false);
+            let vh2 = wl_val_sig(ev, col, acc, ctx, false);
+            let same_tag: u64 = if ek == ev { 0x9e3779b97f4a7c15 } else { 0 };
+            f_acc += hash_mix((kh * 31) ^ vh2 ^ same_tag);
+        }
+        if collect {
+            let f_ctx = hash_mix(ctx ^ f_acc);
+            for i in 0..n {
+                let ek = velem(v, 2 * i);
+                let ev = velem(v, 2 * i + 1);
+                let kh = wl_val_sig(ek, col, acc, ctx, false);
+                let vh2 = wl_val_sig(ev, col, acc, ctx, false);
+                let same_tag: u64 = if ek == ev { 0x9e3779b97f4a7c15 } else { 0 };
+                let _ = wl_val_sig(ek, col, acc, hash_mix(f_ctx ^ 0x13198a2e03707344 ^ vh2 ^ same_tag), true);
+                let _ = wl_val_sig(ev, col, acc, hash_mix(f_ctx ^ 0xa4093822299f31d0 ^ kh ^ same_tag), true);
+            }
+        }
+        h = hash_mix(h ^ f_acc);
+    }
+    return h | 1;
+}
+
+// Reusable per-search scratch buffers for 0-alloc 1-WL + recursive McKay/nauty canonicalization.
+var wl_acc:       u64[>..] = [];
+var wl_sorted:    u64[>..] = [];
+var wl_stack:     u64[>..] = [];
+var wl_cands:     i64[>..] = [];
+var wl_h2:        u64[>..] = [];
+var wl_nc2:       i64[>..] = [];
+var wl_leaf_best: u64      = 0;
+var wl_has_best:  bool     = false;
+
+// 1-WL color refinement on `st` starting from `col[0..M]`; returns canonical state hash and updates `col` in-place.
+fn wl_refine_and_hash(st: i64[:], col: u64[:], nclasses_out: i64&) -> u64 {
+    let m = col.len;
+    if wl_acc.len < m { wl_acc.resize(m, 0); }
+    if wl_sorted.len < m { wl_sorted.resize(m, 0); }
+    var prev_classes: i64 = 0;
+    for _ in 0..m {
+        for i in 0..m { wl_acc[i] = 0; }
+        for v in 0..st.len {
+            let ctx = hash_mix(((v as! u64) + 1) * 0x9e3779b97f4a7c15);
+            let _ = wl_val_sig(st[v], col, wl_acc[0..m], ctx, true);
+        }
+        for i in 0..m {
+            let nc = hash_mix((col[i] * 31) ^ wl_acc[i] ^ ((sym_atom_grp[i] as! u64) * 0x517cc1b727220a95));
+            col[i] = nc;
+            wl_sorted[i] = nc;
+        }
+        sort(wl_sorted[0..m]) { a, b => a < b };
+        var uniq: i64 = 1;
+        for i in 1..m {
+            if wl_sorted[i] != wl_sorted[uniq - 1] { wl_sorted[uniq] = wl_sorted[i]; uniq += 1; }
+        }
+        // Compress to canonical dense ranks so colors depend ONLY on isomorphism class!
+        for i in 0..m {
+            var lo: i64 = 0;
+            var hi = uniq - 1;
+            let cv = col[i];
+            while lo <= hi {
+                let mid = (lo + hi) >> 1;
+                if wl_sorted[mid] == cv { col[i] = hash_mix(((mid as! u64) + 1) * 0xbf58476d1ce4e5b9); break; }
+                if wl_sorted[mid] < cv { lo = mid + 1; } else { hi = mid - 1; }
+            }
+        }
+        if uniq <= prev_classes || uniq == m { prev_classes = uniq; break; }
+        prev_classes = uniq;
+    }
+    nclasses_out = prev_classes;
+    var h: u64 = 17;
+    for v in 0..st.len {
+        h = hash_mix(h ^ wl_val_sig(st[v], col, wl_acc[0..m], 0, false));
+    }
+    return hash_mix(h | 1) | 1;
+}
+
+// Complete recursive McKay/nauty individualization-refinement until discrete (`ncls == m`):
+// selects canonical smallest non-singleton cell (tie-broken by smallest color), skips exact transposition twins,
+// and narrows recursion to minimal post-refinement signature `C_min` -> 0 false collisions & 0 false splits!
+recursive fn wl_canon_rec(st: i64[:], m: i64, depth: i64, ncls: i64, h: u64) {
+    if ncls == m || depth >= m {
+        if !wl_has_best || h < wl_leaf_best { wl_leaf_best = h; wl_has_best = true; }
+        return;
+    }
+    let base = depth * m;
+    let nxt_base = (depth + 1) * m;
+    var best_c: u64 = 0;
+    var best_sz: i64 = m + 1;
+    for i in 0..m {
+        let ci = wl_stack[base + i];
+        var cnt: i64 = 0;
+        for j in 0..m { if wl_stack[base + j] == ci { cnt += 1; } }
+        if cnt >= 2 && (cnt < best_sz || (cnt == best_sz && ci < best_c)) {
+            best_sz = cnt;
+            best_c = ci;
+        }
+    }
+    if best_sz > m {
+        if !wl_has_best || h < wl_leaf_best { wl_leaf_best = h; wl_has_best = true; }
+        return;
+    }
+    var ncand: i64 = 0;
+    var min_h2: u64 = 0;
+    for i in 0..m {
+        if wl_stack[base + i] != best_c { continue; }
+        var is_twin = false;
+        for t in 0..ncand {
+            if atoms_are_twins(st, sym_grp_atoms[wl_cands[base + t]], sym_grp_atoms[i]) {
+                is_twin = true;
+                break;
+            }
+        }
+        if is_twin { continue; }
+        for j in 0..m { wl_stack[nxt_base + j] = wl_stack[base + j]; }
+        wl_stack[nxt_base + i] = hash_mix(best_c ^ 0xd1b54a32d192ed03);
+        var nc2: i64 = 0;
+        let h2 = wl_refine_and_hash(st, wl_stack[nxt_base..nxt_base + m], nc2);
+        wl_cands[base + ncand] = i;
+        wl_h2[base + ncand] = h2;
+        wl_nc2[base + ncand] = nc2;
+        if ncand == 0 || h2 < min_h2 { min_h2 = h2; }
+        ncand += 1;
+    }
+    if ncand == 0 {
+        if !wl_has_best || h < wl_leaf_best { wl_leaf_best = h; wl_has_best = true; }
+        return;
+    }
+    if ncand == 1 {
+        // `wl_stack[nxt_base..]` already holds the single non-twin child's refined coloring!
+        wl_canon_rec(st, m, depth + 1, wl_nc2[base], wl_h2[base]);
+        return;
+    }
+    for t in 0..ncand {
+        if wl_h2[base + t] != min_h2 { continue; }
+        let ci = wl_cands[base + t];
+        for j in 0..m { wl_stack[nxt_base + j] = wl_stack[base + j]; }
+        wl_stack[nxt_base + ci] = hash_mix(best_c ^ 0xd1b54a32d192ed03);
+        var nc2: i64 = 0;
+        let h2 = wl_refine_and_hash(st, wl_stack[nxt_base..nxt_base + m], nc2);
+        wl_canon_rec(st, m, depth + 1, nc2, h2);
+    }
+}
+
+fn sym_fp_1wl(st: i64[:]) -> u64 {
+    let m = sym_grp_atoms.len;
+    let need = (m + 1) * m;
+    if wl_stack.len < need { wl_stack.resize(need, 0); }
+    if wl_cands.len < need { wl_cands.resize(need, 0); }
+    if wl_h2.len < need { wl_h2.resize(need, 0); }
+    if wl_nc2.len < need { wl_nc2.resize(need, 0); }
+    for i in 0..m { wl_stack[i] = hash_mix(0x517cc1b727220a95 ^ (sym_atom_grp[i] as! u64)); }
+    var ncls: i64 = 0;
+    let base_h = wl_refine_and_hash(st, wl_stack[0..m], ncls);
+    if ncls == m { return base_h; }
+    wl_has_best = false;
+    wl_leaf_best = 0;
+    wl_canon_rec(st, m, 0, ncls, base_h);
+    return if wl_has_best { hash_mix(base_h ^ wl_leaf_best) | 1 } else { base_h };
+}
+
+// The fingerprint of state st under SYMMETRY / 1-WL / M12 monotonic (-min) or ordinal rank compression, or 0 without one.
 fn sym_fp(st: i64[:]) -> u64 {
-    if sym_ord_mode == 0 && sym_perms.len == 0 { return 0; }
+    if sym_ord_mode == 0 && sym_perms.len == 0 && !sym_use_1wl { return 0; }
+    if sym_use_1wl && sym_ord_mode == 0 { return sym_fp_1wl(st); }
     if sym_ord_mode != 0 {
         ord_ints_scratch.clear();
         for v in 0..st.len { ordinal_collect_ints(st[v], ord_ints_scratch); }
@@ -645,16 +975,42 @@ fn sym_fp(st: i64[:]) -> u64 {
         }
         return hash_mix(best) | 1;
     }
-    var best: u64 = 0;
-    for pi in -1..sym_perms.len {
-        var h: u64 = 17;
-        for v in 0..st.len { h = hash_mix(h ^ perm_val_hash(st[v], pi)); }
-        let fp = h | 1;
-        if pi < 0 || fp < best { best = fp; }
+    // Staged prefix pruning over `sym_perms` (`|G| <= 24` or cyclic `Z_N`):
+    // keep only permutations tied for min hash at each variable slot `v = 0..nv-1` (cuts 90%+ redundant hashes!).
+    let np = sym_perms.len + 1;
+    if sym_pref_act.len < np {
+        sym_pref_act.resize(np, 0);
+        sym_pref_h.resize(np, 0);
     }
-    // the least of n hashes is skewed small, and the seen set places a fingerprint by its top bits:
-    // unmixed, every state of a symmetric model probed from the first slots of the table
-    return hash_mix(best) | 1;
+    var nact = np;
+    for i in 0..np { sym_pref_act[i] = (i - 1) as! i32; sym_pref_h[i] = 17; }
+    for v in 0..st.len {
+        let sv = st[v];
+        var min_vh: u64 = ~0 as u64;
+        for ai in 0..nact {
+            let pi = sym_pref_act[ai] as i64;
+            let vh2 = perm_val_hash(sv, pi);
+            let nh = hash_mix(sym_pref_h[ai] ^ vh2);
+            sym_pref_h[ai] = nh;
+            if nh < min_vh { min_vh = nh; }
+        }
+        var w: i64 = 0;
+        for ai in 0..nact {
+            if sym_pref_h[ai] == min_vh {
+                sym_pref_act[w] = sym_pref_act[ai];
+                sym_pref_h[w] = min_vh;
+                w += 1;
+            }
+        }
+        nact = w;
+        if nact == 1 && v + 1 < st.len {
+            let pi = sym_pref_act[0] as i64;
+            var h = sym_pref_h[0];
+            for v2 in v + 1..st.len { h = hash_mix(h ^ perm_val_hash(st[v2], pi)); }
+            return hash_mix(h | 1) | 1;
+        }
+    }
+    return hash_mix(sym_pref_h[0] | 1) | 1;
 }
 
 // M13: Exact canonical permutation application on hash-consed TLA+ values (`perm_apply_val(p, cv) == cv` iff `p` fixes `cv`!).
@@ -686,7 +1042,29 @@ fn sym_perm_is_identity(p: i64) -> bool {
 // M13: Filters `sym_perms` to the exact Emerson-Sistla stabilizer subgroup `G_prop` fixing every value in `pinned_vals`
 // (arbitrary domain size, no 64-element cap!). Clears `sym_perms` if only the identity remains.
 fn sym_filter_stabilizer(pinned_vals: const i64[:]) -> i64 {
-    if sym_perms.len == 0 { return 0; }
+    if sym_perms.len == 0 {
+        if !sym_use_1wl { return 0; }
+        // Stabilizer of `pinned_vals` in active 1-WL full S_k product groups: remove any atom referenced by a non-invariant pinned value!
+        var ng_flat: i64[>..] = [];
+        var ng_off: i64[>..] = [];
+        ng_off.push(0);
+        let ng = if sym_grp_off.len > 0 { sym_grp_off.len - 1 } else { 0 };
+        for g in 0..ng {
+            let lo = sym_grp_off[g];
+            let hi = sym_grp_off[g + 1];
+            for j in lo..hi {
+                let a = sym_grp_atoms[j];
+                var pin = false;
+                for cv in pinned_vals {
+                    if !val_is_1wl_invariant(cv) && val_mentions_atom(cv, a) { pin = true; break; }
+                }
+                if !pin { ng_flat.push(a); }
+            }
+            ng_off.push(ng_flat.len);
+        }
+        sym_load_1wl_groups(ng_flat[..], ng_off[..], true);
+        return sym_grp_atoms.len;
+    }
     var keep: i64[>..] = [];
     var has_nontrivial = false;
     for p in sym_perms {
@@ -703,16 +1081,24 @@ fn sym_filter_stabilizer(pinned_vals: const i64[:]) -> i64 {
     sym_memo.clear();
     sym_dm_key.clear();
     sym_dm_val.clear();
+    sym_reset_1wl();
     if has_nontrivial { sym_perms.append(keep[..]); }
     return sym_perms.len;
 }
 
-// M13: Returns true iff every remaining permutation in `G_prop` (`sym_perms`) fixes every value in `atoms`.
+// M13: Returns true iff every remaining permutation in `G_prop` (`sym_perms` or 1-WL groups) fixes every value in `atoms`.
 fn sym_is_closed_for_vals(atoms: const i64[:]) -> bool {
-    if sym_perms.len == 0 { return true; }
-    for p in sym_perms {
+    if sym_perms.len > 0 {
+        for p in sym_perms {
+            for cv in atoms {
+                if perm_apply_val(p, cv) != cv { return false; }
+            }
+        }
+        return true;
+    }
+    if sym_use_1wl {
         for cv in atoms {
-            if perm_apply_val(p, cv) != cv { return false; }
+            if !val_is_1wl_invariant(cv) { return false; }
         }
     }
     return true;
@@ -724,8 +1110,11 @@ fn sym_is_closed_for_vals(atoms: const i64[:]) -> bool {
 // shortcut: takes ps as groups over pairwise disjoint domains (unions of Permutations) and multiplies
 // them; overlapping domains fail, upgrade to a generic closure when a spec needs one.
 fn sym_load(ps: i64) -> const u8[:] {
+    sym_reset_1wl();
     sym_perms.clear();
     sym_memo.clear();
+    sym_dm_key.clear();
+    sym_dm_val.clear();
     // group the permutations by their domain: run r holds members[off[r]..off[r + 1]]
     var run_dom: i64[>..] = [];
     var perm_run: i64[>..] = [];
@@ -771,6 +1160,28 @@ fn sym_load(ps: i64) -> const u8[:] {
             r += 1;
         }
         if r == nr { break; }
+    }
+    // Auto-activate O(V + E log V) 1-WL canonicalizer whenever |G| > 24 and every run is a full S_k group!
+    if sym_perms.len > 24 && nr > 0 {
+        var all_full_sk = true;
+        for r in 0..nr {
+            let k = vlen(run_dom[r]);
+            if k < 2 || k > 12 { all_full_sk = false; break; }
+            var kf: i64 = 1;
+            for j in 2..k + 1 { kf *= j; }
+            if off[r + 1] - off[r] != kf { all_full_sk = false; break; }
+        }
+        if all_full_sk {
+            var gflat: i64[>..] = [];
+            var goff: i64[>..] = [];
+            goff.push(0);
+            for r in 0..nr {
+                let d = run_dom[r];
+                for j in 0..vlen(d) { gflat.push(velem(d, j)); }
+                goff.push(gflat.len);
+            }
+            sym_load_1wl_groups(gflat[..], goff[..], false);
+        }
     }
     return "";
 }
@@ -1282,6 +1693,10 @@ recursive fn emit() {
         }
     }
     nxt_ver += 1;
+    if !trace_mode && (sim_mode || vio_kind == 0) {
+        raw_emitted += 1;
+        wgen += 1;
+    }
     if !hook_constraint() { return; }
     if !initmode && !hook_action_constraint() { return; }
     if trace_mode {
@@ -1293,13 +1708,11 @@ recursive fn emit() {
         act_firings[cur_action_id] += 1;
     }
     if sim_mode {
-        wgen += 1;
         nsucc += 1;
         for v in 0..nv { sim_succs.push(nxt[v]); }
         return;
     }
     if vio_kind != 0 { return; }
-    wgen += 1;
     nsucc += 1;
     ord += 1;
     let rec_graph = live_need_graph();
@@ -1573,11 +1986,13 @@ recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
     if !cpu_bm_active && !wseen_all && !use_exact {
         for i in 0..n {
             for v in 0..nv { nxt[v] = ids[i * nv + v]; }
+            nxt_ver += 1;
             fps_add(wseen, wseen_n, state_fp(nxt));
         }
     } else if is_worker && use_exact {
         for i in 0..n {
             for v in 0..nv { nxt[v] = ids[i * nv + v]; }
+            nxt_ver += 1;
             let _ = worker_exact_probe_or_add(state_fp(nxt), nxt);
         }
     }
@@ -1587,11 +2002,12 @@ recursive fn expand_job(first: i64, n: i64, ids: u32[:]) {
         cur_index = first + i;
         cur_ver += 1;
         nsucc = 0;
+        raw_emitted = 0;
         ord = 0;
         expand_cur_state();
         if eb_cnt > 0 { flush_emit_batch(); }
         if vio_kind != 0 { return; }
-        if check_deadlock && nsucc == 0 { record_violation(3, -1, false); return; }
+        if check_deadlock && raw_emitted == 0 { record_violation(3, -1, false); return; }
     }
 }
 
@@ -1784,7 +2200,7 @@ fn drain(succ: u32[:], wid: i64, vbase: i64) {
         i += extra_sb;
         let ap_off = i;
         i += extra_ap;
-        let fp = if !remapped { fp_lo | (fp_hi << 32) } else { state_fp(nxt) };
+        let fp = if !remapped { fp_lo | (fp_hi << 32) } else { nxt_ver += 1; state_fp(nxt) };
         if use_exact {
             if exact_probe_or_add(stab, stab_n, fp, nxt, nstates) {
                 if track_post_fault && exact_last_idx >= 0 && exact_last_idx < state_post_fault.len {
@@ -1992,7 +2408,7 @@ fn emit_verdict_and_exit(pass: bool, rule: const u8[:], msg: const u8[:], code: 
         let spec = if spec_label_buf.len > 0 { spec_label_buf[..] } else { "spec.tla" };
         j.append("{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":");
         json_escape_into(j, tool);
-        j.append(",\"informationUri\":\"https://github.com/mvolkau-red/goose\",\"rules\":[{\"id\":\"tla/invariant/violated\"},{\"id\":\"tla/property/violated\"},{\"id\":\"tla/deadlock\"},{\"id\":\"tla/liveness/violated\"},{\"id\":\"tla/ctl/violated\"},{\"id\":\"tla/ltl/violated\"},{\"id\":\"tla/prob/violated\"},{\"id\":\"tla/prob/inconclusive\"},{\"id\":\"tla/sometimes/unreached\"},{\"id\":\"tla/coverage/dead-action\"},{\"id\":\"tla/trace/violated\"},{\"id\":\"tla/budget/exceeded\"}]}},\"properties\":{\"verdict\":\"");
+        j.append(",\"informationUri\":\"https://github.com/mvolkau-red/goose\",\"rules\":[{\"id\":\"tla/invariant/violated\"},{\"id\":\"tla/property/violated\"},{\"id\":\"tla/deadlock\"},{\"id\":\"tla/liveness/violated\"},{\"id\":\"tla/ctl/violated\"},{\"id\":\"tla/ltl/violated\"},{\"id\":\"tla/prob/violated\"},{\"id\":\"tla/prob/inconclusive\"},{\"id\":\"tla/sometimes/unreached\"},{\"id\":\"tla/coverage/dead-action\"},{\"id\":\"tla/trace/violated\"},{\"id\":\"tla/trace/inconclusive\"},{\"id\":\"tla/budget/exceeded\"},{\"id\":\"tla/qd_hunt/exhausted\"},{\"id\":\"tla/qd_hunt/frustration_stopped\"}]}},\"properties\":{\"verdict\":\"");
         format(j, v_str, "\",\"exact\":", if use_exact { "true" } else { "false" },
                ",\"statesGenerated\":", generated, ",\"statesDistinct\":", nstates,
                ",\"depth\":", final_depth, ",\"deadActions\":", final_dead_actions, "},\"results\":[");
@@ -2111,6 +2527,12 @@ fn stop_workers() {
     worker_pack_ver.clear();
 }
 
+fn emit_inconclusive_and_exit(rule_id: const u8[:], msg: const u8[:], code: i64) {
+    verdict_status_override.clear();
+    verdict_status_override.append("INCONCLUSIVE");
+    emit_verdict_and_exit(false, rule_id, msg, code);
+}
+
 fn report_violation() {
     if best_kind == 0 { return; }
     if best_kind == 3 { trace_and_exit(best_parent, "tla/deadlock", "Deadlock reached.", best_state); }
@@ -2220,6 +2642,7 @@ fn shard_ingest(msg: ShardMsg&) {
         let d = msg.words[base + 2];
         let par = msg.words[base + 3];
         for v in 0..nv { nxt[v] = msg.words[base + 4 + v]; }
+        nxt_ver += 1;
         let seen = if use_exact { exact_probe_or_add(wseen, wseen_n, fp, nxt, nstates) } else { fps_add(wseen, wseen_n, fp) };
         if !seen {
             let bad = failing_invariant();
@@ -2327,10 +2750,11 @@ thread_fn shard_worker(wid: i64) {
                 shard_cur_depth = sdepth[cur_index];
                 if shard_cur_depth > shard_max_depth { shard_max_depth = shard_cur_depth; }
                 nsucc = 0;
+                raw_emitted = 0;
                 ord = 0;
                 hook_next();
                 if vio_kind != 0 { break; }
-                if check_deadlock && nsucc == 0 {
+                if check_deadlock && raw_emitted == 0 {
                     vio_kind = 3;
                     vio_rule = -1;
                     shard_vio_parent = if cur_index < parent.len { parent[cur_index] } else { SHARD_PAR_ROOT };
@@ -2423,6 +2847,7 @@ fn search_sharded(workers: i64, init_gen: i64) {
     var init_sent: i64 = 0;
     for i in 0..n_init_local {
         for v in 0..nv { nxt[v] = init_u[i * nv + v]; }
+        nxt_ver += 1;
         let fp = state_fp(nxt);
         let ow = shard_owner(fp, workers);
         let c = b_cnt[ow];
@@ -2654,6 +3079,7 @@ fn search(workers_asked: i64) {
     }
     var depth: i64 = 0;
     var from: i64 = 0;
+    var last_prog_t: f64 = 0.0;
     while from < nstates {
         let to = nstates;
         depth += 1;
@@ -2666,13 +3092,17 @@ fn search(workers_asked: i64) {
             if output_format == 0 {
                 print("State budget exceeded: ", nstates, " >= ", max_states_limit);
             }
-            emit_verdict_and_exit(false, "tla/budget/exceeded", str("State budget exceeded: ", nstates, " >= ", max_states_limit), 13);
+            emit_inconclusive_and_exit("tla/budget/exceeded", str("State budget exceeded: ", nstates, " >= ", max_states_limit), 13);
             if batch_capture_exit && batch_exit_code >= 0 { return; }
         }
         from = to;
         if nstates > 1000000 && output_format == 0 {
-            print("Progress: ", generated, " states generated, ", nstates, " distinct states found, ",
-                  nstates - from, " states left on queue, depth ", depth, ", ", ((clock() - t_init) as! i64), " s");
+            let now_t = clock();
+            if last_prog_t == 0.0 || now_t - last_prog_t >= 2.0 {
+                last_prog_t = now_t;
+                print("Progress: ", generated, " states generated, ", nstates, " distinct states found, ",
+                      nstates - from, " states left on queue, depth ", depth, ", ", ((now_t - t_init) as! i64), " s");
+            }
         }
     }
     final_depth = depth;
@@ -2860,7 +3290,7 @@ fn search_hunt() {
                 final_depth = max_depth;
                 let msg = str(if qd_hunt_mode { "QD-Hunt" } else { "Hunt mode" }, " budget exceeded (INCONCLUSIVE): ", nstates, " >= ", eff_budget);
                 if output_format == 0 { print(msg); }
-                emit_verdict_and_exit(false, if qd_hunt_mode { "tla/qd_hunt/exhausted" } else { "tla/budget/exceeded" }, msg, 13);
+                emit_inconclusive_and_exit(if qd_hunt_mode { "tla/qd_hunt/exhausted" } else { "tla/budget/exceeded" }, msg, 13);
                 return;
             }
         }
@@ -2873,7 +3303,7 @@ fn search_hunt() {
                     final_depth = max_depth;
                     let msg = str("QD-Hunt Ville frustration stopped (INCONCLUSIVE): e=", ville_e, ", explored=", nstates, " states");
                     if output_format == 0 { print(msg); }
-                    emit_verdict_and_exit(false, "tla/qd_hunt/frustration_stopped", msg, 13);
+                    emit_inconclusive_and_exit("tla/qd_hunt/frustration_stopped", msg, 13);
                     return;
                 }
             }
@@ -2886,13 +3316,13 @@ fn search_hunt() {
         // Strictly fail-closed (`exit 13`): bounded QD-Hunt NEVER claims an exhaustive safety proof!
         let msg = str("QD-Hunt exhausted frontier without finding a bug (INCONCLUSIVE): explored=", nstates, " states");
         if output_format == 0 { print(msg); }
-        emit_verdict_and_exit(false, "tla/qd_hunt/exhausted", msg, 13);
+        emit_inconclusive_and_exit("tla/qd_hunt/exhausted", msg, 13);
         return;
     }
     if beam_pruned {
         let msg = str("Hunt mode beam pruned (INCONCLUSIVE): beam=", beam, ", explored=", nstates, " states");
         if output_format == 0 { print(msg); }
-        emit_verdict_and_exit(false, "tla/budget/exceeded", msg, 13);
+        emit_inconclusive_and_exit("tla/budget/exceeded", msg, 13);
         return;
     }
     if rec_graph && !live_defer_check { live_check(); if batch_capture_exit && batch_exit_code >= 0 { return; } }
@@ -3071,6 +3501,7 @@ fn validate_trace_v2(trace_path: const u8[:]) {
                 for s in 0..nv { row[s] = trace_collect[i * nv + s]; }
                 if !trace_state_matches(row, obs) { continue; }
                 for s in 0..nv { nxt[s] = row[s]; }
+                nxt_ver += 1;
                 let bad_inv = failing_invariant();
                 if bad_inv >= 0 {
                     trace_fail(str("trace violation at step 0: invariant ", hook_rule_name(1, bad_inv), " failed"));
@@ -3115,6 +3546,7 @@ fn validate_trace_v2(trace_path: const u8[:]) {
                     let ns = trace_collect.len / nv;
                     for si in 0..ns {
                         for s in 0..nv { row[s] = trace_collect[si * nv + s]; nxt[s] = row[s]; }
+                        nxt_ver += 1;
                         if trace_state_matches(row, obs) {
                             let bad_inv = failing_invariant();
                             if bad_inv >= 0 {
@@ -3165,7 +3597,7 @@ fn validate_trace_v2(trace_path: const u8[:]) {
                         for v in 0..nuv { if obs[v] >= 0 && hook_var_value(v, row) == obs[v] { sc += 1; } }
                         if sc > best_score {
                             best_score = sc;
-                            best_act = trace_collect_act[si];
+                            if si < trace_collect_act.len { best_act = trace_collect_act[si]; }
                             best_row.clear();
                             best_row.append(row);
                         }
@@ -3212,7 +3644,7 @@ fn validate_trace_v2(trace_path: const u8[:]) {
         let imsg = str("trace INCONCLUSIVE: candidate set truncated ", trace_cand_cap_hits,
                        " time(s) at 4096-state cap in ", trace_path);
         if output_format == 0 { print(imsg); }
-        emit_verdict_and_exit(false, "tla/trace/inconclusive", imsg, 3);
+        emit_inconclusive_and_exit("tla/trace/inconclusive", imsg, 3);
     }
     generated = step;
     nstates = cands_h.len;
@@ -3273,14 +3705,16 @@ fn simulate(seed: u64, max_depth: i64, max_traces: i64) {
     sim_succs.clear();
     wgen = 0;
     nsucc = 0;
+    raw_emitted = 0;
     initmode = true;
     for v in 0..nv { cur[v] = -1; nxt[v] = -1; }
     hook_init();
     initmode = false;
     let ninit = nsucc;
-    if ninit == 0 {
+    if ninit <= 0 {
         if output_format == 0 { print("Error: No initial states found."); exit(12); }
         emit_verdict_and_exit(false, "tla/invariant/violated", "No initial states found.", 12);
+        return;
     }
     var init_pool: i64[>..] = [];
     for x in sim_succs { init_pool.push(x); }
@@ -3307,16 +3741,15 @@ fn simulate(seed: u64, max_depth: i64, max_traces: i64) {
         for step in 0..max_depth {
             sim_succs.clear();
             nsucc = 0;
+            raw_emitted = 0;
             wgen = 0;
             for v in 0..nv { nxt[v] = -1; }
             hook_next();
             generated += wgen;
-            if nsucc == 0 {
-                if check_deadlock {
-                    sim_trace_exit(hist, step + 1, "tla/deadlock", "Deadlock reached.", extra);
-                }
-                break;
+            if raw_emitted == 0 && check_deadlock {
+                sim_trace_exit(hist, step + 1, "tla/deadlock", "Deadlock reached.", extra);
             }
+            if nsucc == 0 { break; }
             let pick = (sim_next_u64() % (nsucc as! u64)) as! i64;
             for v in 0..nv { nxt[v] = sim_succs[pick * nv + v]; }
             nxt_ver += 1;

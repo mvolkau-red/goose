@@ -342,10 +342,13 @@ struct HarnessStep<S> {
     status: i8 = 0,
 }
 
-// 53B-VERIF-UNIFY + 53C-CAUSAL-CEX-V2: Exact BFS over canonical `spec::ExactStateSet<S>` with:
-//   - Replayable-from-`init` prefix CEX trace (`cex_cmds[0..min(total,16)]`, `cex_total_len`, `cex_truncated`)
-//   - Deadlock state count (`deadlock_states`) and unreachable/dead command tracking (`dead_cmds`, `dead_cmd_mask`)!
-fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
+pure fn sm_id_canon<S>(s: const S&) -> S = s
+
+// 53B-VERIF-UNIFY + 53C-CAUSAL-CEX-V2 + 53C-TLA-AUTO-SYM: Exact BFS over canonical `spec::ExactStateSet<S>`
+// with zero-cost monomorphized symmetry/orbit canonicalization hook `CanonFn`, quotient-replayable prefix CEX
+// (exact from `init` under `sm_id_canon`; modulo `CanonFn` per step under non-identity symmetry), deadlock count,
+// and unreachable/dead command tracking!
+fn flow_harness_bfs_sym<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>, CanonFn: fn(const S&) -> S>(
     init: S, n_cmds: i64, neuro_cmd_mask: u64 = 0, max_states: i64 = 65536,
 ) -> HarnessReport {
     var rep = HarnessReport {};
@@ -356,7 +359,8 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
     let eff_max = if max_states > 524288 { 524288 } else { max_states };
     var seen = spec::ExactStateSet<S> {};
     spec::exact_init(seen, if eff_max < 1024 { 256 } else { 1024 });
-    let _, _ = spec::exact_insert(seen, init, -1, -1, 0);
+    let canon_init = CanonFn(init);
+    let _, _ = spec::exact_insert(seen, canon_init, -1, -1, 0);
     rep.states = 1;
     let s0 = StepFn(init, -1, true);
     if s0.status == HARNESS_VIOLATION {
@@ -408,7 +412,8 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
                     rep.transitions += 1;
                     out_ok += 1;
                     cmd_fired[ci] = 1;
-                    let _, is_new = spec::exact_insert(seen, st.next, cur_idx, ci as! i32, cur_d + 1);
+                    let canon_next = CanonFn(st.next);
+                    let _, is_new = spec::exact_insert(seen, canon_next, cur_idx, ci as! i32, cur_d + 1);
                     if is_new {
                         if rep.states >= eff_max {
                             cap_hit = true;
@@ -433,6 +438,12 @@ fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
         }
     }
     return rep;
+}
+
+fn flow_harness_bfs<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
+    init: S, n_cmds: i64, neuro_cmd_mask: u64 = 0, max_states: i64 = 65536,
+) -> HarnessReport {
+    return flow_harness_bfs_sym(init, n_cmds, neuro_cmd_mask, max_states, StepFn, sm_id_canon);
 }
 
 // ============================================================================
