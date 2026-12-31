@@ -6,6 +6,20 @@
 namespace goose {
 
 const char *CompilerVersion();
+const char *CompilerSemHash();
+
+// Unified worker-thread cap across all compiler thread pools (parser, codegen, Z3, parallel test runner).
+// Honors `GOOSE_JOBS` when set (>= 1) so nested child `goose` invocations never oversubscribe (`8x8=64`).
+inline unsigned EffectiveCompilerJobs(size_t task_count, unsigned max_cap = 8u) {
+    unsigned hw = std::thread::hardware_concurrency();
+    size_t cap = std::min<size_t>(hw ? (size_t)hw : 4u, (size_t)max_cap);
+    if (auto gj = getenv("GOOSE_JOBS"); gj && *gj) {
+        int j = atoi(gj);
+        if (j >= 1) cap = (size_t)j;
+    }
+    if (task_count > 0) cap = std::min<size_t>(cap, task_count);
+    return (unsigned)std::max<size_t>(1u, cap);
+}
 
 // An `import a.b.c;` (path a/b/c.goose relative to the importing file's
 // package root, §11.1), `import .a.b;` (relative to the importing file), or
@@ -246,7 +260,8 @@ OptStats RunOptimizer(Ast &ast, int optlevel, string *dumpspecs = nullptr, bool 
                       int opt_limit = -1, int *opt_used = nullptr);
 
 // Bounds-check elimination & Claims (tu_bce.cpp)
-map<FnSpec *, BceEffects> RunBceRefuteAll(Ast &ast, bool strict_no_extern_bce = false);
+map<FnSpec *, BceEffects> RunBceRefuteAll(Ast &ast, bool strict_no_extern_bce = false,
+                                          bool skip_stdlib_internal = false);
 BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims = false,
                       bool defer_checkfree = false, int opt_limit = -1, int *opt_used = nullptr,
                       bool strict_no_extern_bce = false,

@@ -282,7 +282,7 @@ struct ContractProver {
     int unused_assumptions_total = 0;
     int admitted_by_assert = 0;
     int rlimit_headroom_warns = 0;
-    int z3fn_hits = 0, z3fn_misses = 0;
+    int z3fn_hits = 0, z3fn_misses = 0, z3fn_uncacheable = 0, z3fn_precheck = 0;
     int quake_total = 0, quake_passed = 0, quake_flaky = 0;
     uint64_t prev_ctx_rlimit = 0;
     struct FnZ3Stat {
@@ -804,6 +804,35 @@ struct ContractProver {
                 return true;
         }
         return false;
+    }
+
+    void TranslateContractsTo(ContractProver &w) const {
+        auto tr = [&](Z3_ast a) -> Z3_ast { return a ? Z3_translate(c, a, w.c) : nullptr; };
+        w.contracts.clear();
+        for (const auto &[sp, k] : contracts) {
+            Contract nk;
+            nk.req.reserve(k.req.size());
+            for (const auto &r : k.req) nk.req.push_back({ r.key, tr(r.f) });
+            nk.ens.reserve(k.ens.size());
+            for (const auto &e : k.ens) nk.ens.push_back({ tr(e.f), e.rv });
+            for (const auto &[vd, a] : k.v1) nk.v1[vd] = tr(a);
+            for (const auto &[vd, a] : k.v2) nk.v2[vd] = tr(a);
+            for (const auto &[vd, a] : k.l1) nk.l1[vd] = tr(a);
+            for (const auto &[vd, a] : k.l2) nk.l2[vd] = tr(a);
+            for (const auto &[kf, a] : k.f1) nk.f1[kf] = tr(a);
+            for (const auto &[kf, a] : k.f2) nk.f2[kf] = tr(a);
+            for (const auto &[kf, a] : k.fl1) nk.fl1[kf] = tr(a);
+            for (const auto &[kf, a] : k.fl2) nk.fl2[kf] = tr(a);
+            nk.c1.reserve(k.c1.size());
+            for (auto a : k.c1) nk.c1.push_back(tr(a));
+            nk.c2.reserve(k.c2.size());
+            for (auto a : k.c2) nk.c2.push_back(tr(a));
+            nk.olds = k.olds;
+            nk.unstable = k.unstable;
+            nk.selfcalls = k.selfcalls;
+            nk.has_uf = k.has_uf;
+            w.contracts.emplace(sp, std::move(nk));
+        }
     }
 
     // Reads the clauses of every function that has some, on the typechecked bodies before the
@@ -1331,6 +1360,14 @@ struct ContractProver {
     Call *lastcall = nullptr;
     map<pair<FnSpec *, CK>, set<Call *>> siteok;   // the calls that proved a callee's requires clause
     set<pair<FnSpec *, CK>> sitebad;               // the clauses some call did not prove
+    struct SiteOutcome {
+        Call *call = nullptr;
+        FnSpec *callee = nullptr;
+        int req_idx = -1;
+        CK key {};
+        bool ok = false;
+    };
+    vector<SiteOutcome> spec_site_outcomes;
 
     Z3_ast ModularCall(Call *call, Site &s) {
         auto sp = call->spec;
@@ -1412,11 +1449,12 @@ struct ContractProver {
         auto all_req_ok = true;
         bool any_req_admitted = false;
         pair<int, int> req_admit_loc = { 0, 0 };
-        for (auto &r : k.req) {
+        for (size_t ri = 0; ri < k.req.size(); ri++) {
+            auto &r = k.req[ri];
             auto f = r.f ? subst(r.f) : nullptr;
             auto ok = f != nullptr;
             bool req_admitted = false;
-            if (!dry) ok = JudgeSite(call, sp, r.key, f, &req_admitted);
+            if (!dry) ok = JudgeSite(call, sp, r.key, f, &req_admitted, (int)ri);
             else {
                 if (sp->sf->isextern) ok = (f && Query(f, nullptr) == 0);
                 if (f && !st.unproved_assert_pc_ids.empty() && !ProvedWithoutUnprovedAsserts(f))
@@ -1634,7 +1672,7 @@ struct ContractProver {
     }
 
     // The outcome of one requires clause at one call. Returns true iff proved.
-    bool JudgeSite(Call *call, FnSpec *sp, const CK &key, Z3_ast f, bool *admitted_out = nullptr) {
+    bool JudgeSite(Call *call, FnSpec *sp, const CK &key, Z3_ast f, bool *admitted_out = nullptr, int req_idx = -1) {
         string model;
         map<string, string> binds;
         auto r = f ? Query(f, &model, nullptr, nullptr, true, &binds) : 3;
@@ -1654,6 +1692,7 @@ struct ContractProver {
         siteproven += r == 0;
         if (r == 0 && !admitted) siteok[{ sp, key }].insert(call);
         else sitebad.insert({ sp, key });
+        if (!dry && req_idx >= 0) spec_site_outcomes.push_back({ call, sp, req_idx, key, (r == 0 && !admitted) });
         // Step 42-0 (G3): mandatory caller-discharged `requires` on `checkfree` callees!
         if (!dry && sp->sf && sp->sf->checkfree && (r != 0 || admitted)) {
             string why = admitted ? "relies on unproved assert"
@@ -1926,7 +1965,13 @@ struct ContractProver {
         return EvalPureCall(sp, { lhs, rhs });
     }
 
-    void VerifyAlgebraicNotes() {
+    void VerifyAlgebraicNotes(ast_hash::AstSemanticHasher *shared_hasher = nullptr) {
+        unique_ptr<ast_hash::AstSemanticHasher> local_hasher;
+        auto get_hasher = [&]() -> ast_hash::AstSemanticHasher & {
+            if (shared_hasher) return *shared_hasher;
+            if (!local_hasher) local_hasher = make_unique<ast_hash::AstSemanticHasher>(ast);
+            return *local_hasher;
+        };
         set<FnSpec *> checked_specs;
         for (auto sp : ast.fnspecs) {
             if (!sp->body || !sp->sf || !checked_specs.insert(sp).second) continue;
@@ -1994,6 +2039,72 @@ struct ContractProver {
                     continue;
                 }
             }
+            string law_key;
+            if (enable_fn_cache && !cache_dir.empty() && !report && dump_smt_dir.empty()) {
+                Blake3 lkh;
+                lkh.Update("z3law1\n");
+                lkh.Update(CompilerSemHash()); lkh.UpdateByte(0);
+                lkh.Update(z3_ver); lkh.UpdateByte(0);
+                lkh.Update(cat(rlimit, "|", is_assoc ? 1 : 0, "|", is_comm ? 1 : 0, "|",
+                               monoid_note ? monoid_note->args : string(), "\n"));
+                lkh.Update(get_hasher().HashFnSpecModular(sp));
+                lkh.UpdateByte('\n');
+                if (!const_globals.empty() || !const_global_tables.empty()) {
+                    vector<pair<string, string>> cg_entries;
+                    cg_entries.reserve(const_globals.size() + const_global_tables.size());
+                    for (auto &[vd, av] : const_globals)
+                        if (vd && av) cg_entries.push_back({ string(vd->name), cat("G:", Z3_ast_to_string(c, av)) });
+                    for (auto &[vd, h] : const_global_tables)
+                        if (vd) cg_entries.push_back({ string(vd->name),
+                            cat("T:", h.is_uns ? 1 : 0, ":", h.is_uns ? (int64_t)h.ulo : h.lo, ":",
+                                h.is_uns ? (int64_t)h.uhi : h.hi, ":", h.len) });
+                    std::sort(cg_entries.begin(), cg_entries.end());
+                    for (auto &[nm, val] : cg_entries) {
+                        lkh.Update(nm); lkh.UpdateByte('='); lkh.Update(val); lkh.UpdateByte(';');
+                    }
+                    lkh.UpdateByte('\n');
+                }
+                law_key = cas::KeyHex("z3law1", lkh.Hex());
+                string lbuf;
+                if (cas::Get(law_key, lbuf, "z3law") && lbuf.rfind("z3law 1\n", 0) == 0) {
+                    size_t p = 8;
+                    auto nl = lbuf.find('\n', p);
+                    if (nl != string::npos) {
+                        int dl_tot = 0, dl_prv = 0, dl_mon = 0, dl_comm = 0, dl_ass = 0;
+                        long long dl_id = 0;
+                        if (sscanf(lbuf.substr(p, nl - p).c_str(), "%d %d %d %lld %d %d",
+                                   &dl_tot, &dl_prv, &dl_mon, &dl_id, &dl_comm, &dl_ass) == 6) {
+                            lawtotal += dl_tot;
+                            lawproven += dl_prv;
+                            if (dl_mon) {
+                                ast.proved_monoids[sp] = { (int64_t)dl_id, dl_comm != 0 };
+                                ast.proved_assoc.insert(sp);
+                            } else if (dl_ass) {
+                                ast.proved_assoc.insert(sp);
+                            }
+                            p = nl + 1;
+                            while (p < lbuf.size()) {
+                                auto nl2 = lbuf.find('\n', p);
+                                auto ln = nl2 == string::npos ? lbuf.substr(p) : lbuf.substr(p, nl2 - p);
+                                p = nl2 == string::npos ? lbuf.size() : nl2 + 1;
+                                if (ln.rfind("badge\t", 0) == 0) {
+                                    NoteBadge(sp->sf->line.fileidx, sp->sf->line.line, ln.substr(6));
+                                } else if (ln.rfind("vitem\t", 0) == 0) {
+                                    auto tb = ln.find('\t', 6);
+                                    if (tb != string::npos)
+                                        vitems.push_back({ sp->sf->line.fileidx, sp->sf->line.line, sp->sf->line.col,
+                                                           ln.substr(6, tb - 6), "note", ln.substr(tb + 1) });
+                                }
+                            }
+                            z3fn_hits++;
+                            continue;
+                        }
+                    }
+                }
+            }
+            int b_ltot = lawtotal, b_lprv = lawproven, b_lf = lawfailed, b_ob = overbudget;
+            size_t b_lvi = vitems.size();
+            vector<string> law_badges;
             auto pt = sp->params[0]->type;
             bool monoid_ok = true;
             auto check_eq = [&](const char *kind, Z3_ast lhs, Z3_ast rhs) {
@@ -2011,8 +2122,9 @@ struct ContractProver {
                     vitems.push_back({ sp->sf->line.fileidx, sp->sf->line.line, sp->sf->line.col,
                                        cat("goose/law/", kind), "note",
                                        cat("@", kind, " proved for ", sp->sf->qname) });
-                    NoteBadge(sp->sf->line.fileidx, sp->sf->line.line,
-                              monoid_note ? "✓ monoid" : cat("✓ @", kind));
+                    string bt = monoid_note ? string("✓ monoid") : cat("✓ @", kind);
+                    NoteBadge(sp->sf->line.fileidx, sp->sf->line.line, bt);
+                    law_badges.push_back(std::move(bt));
                     if (report) fprintf(out, "law %s: @%s proved\n", string(sp->sf->qname).c_str(), kind);
                 } else {
                     monoid_ok = false;
@@ -2031,6 +2143,8 @@ struct ContractProver {
             if (is_comm) {
                 check_eq("commutative", EvalPureBinary(sp, a, b), EvalPureBinary(sp, b, a));
             }
+            int64_t saved_id_val = 0;
+            bool saved_comm_ok = false;
             if (monoid_note) {
                 string arg = monoid_note->args;
                 while (!arg.empty() && (arg.front() == ' ' || arg.front() == '(')) arg.erase(arg.begin());
@@ -2063,10 +2177,24 @@ struct ContractProver {
                         bool comm_ok = ab && ba && Query(Z3_mk_eq(c, ab, ba), nullptr) == 0;
                         ast.proved_monoids[sp] = { id_val, comm_ok };
                         ast.proved_assoc.insert(sp);
+                        saved_id_val = id_val;
+                        saved_comm_ok = comm_ok;
                     }
                 }
             } else if (is_assoc && monoid_ok) {
                 ast.proved_assoc.insert(sp);
+            }
+            if (!law_key.empty() && monoid_ok && lawfailed == b_lf && overbudget == b_ob) {
+                z3fn_misses++;
+                string payload = cat("z3law 1\n", lawtotal - b_ltot, " ", lawproven - b_lprv, " ",
+                                     monoid_note ? 1 : 0, " ", (long long)saved_id_val, " ",
+                                     saved_comm_ok ? 1 : 0, " ", is_assoc ? 1 : 0, "\n");
+                for (auto &bt : law_badges) Append(payload, "badge\t", bt, "\n");
+                for (size_t vi = b_lvi; vi < vitems.size(); vi++)
+                    Append(payload, "vitem\t", vitems[vi].rule_id, "\t", vitems[vi].msg, "\n");
+                cas::Put(law_key, payload, "z3law");
+            } else if (!law_key.empty()) {
+                z3fn_misses++;
             }
         }
     }
@@ -2485,13 +2613,14 @@ struct ContractProver {
             cur_decreases_unsigned = false;
             if (!cur_decreases_arg.empty())
                 cur_decreases_entry = EvalDecreasesExpr(cur_decreases_arg, sp, nullptr, nullptr, nullptr, nullptr, cur_decreases_unsigned);
+            auto saved_dry = dry;
             try {
                 if (Exec(sp->body)) {
                     if (sp->body->tail) VerifyReturnedSealed(sp->body->tail, "return");
                     CheckMutatorExitInvariants(sp->body);
                 }
             } catch (OutOfBudget &) {
-                dry = nullptr;
+                dry = saved_dry;
                 in_vacuous = false;
                 if (has_sealed_invs && sp->sf) {
                     for (auto si : ast.structinsts)
@@ -2500,6 +2629,7 @@ struct ContractProver {
                 }
                 if (!sealed_precheck) overbudget++;
             }
+            dry = saved_dry;
             assume_entry_req = prev_aer_cf;
             bounds_mode = saved_bm;
             cur_decreases_arg.clear();
@@ -2515,14 +2645,20 @@ struct ContractProver {
         if (fast_escalated_only) {
             unordered_set<FnSpec *> req_targets;
             for (auto sp : ast.fnspecs) {
-                if (!sp || !sp->sf || !sp->body) continue;
+                if (!sp || !sp->sf) continue;
                 int sfi = sp->sf->line.fileidx;
                 bool is_user_fn = (sfi == 0 || !ast.StdlibFile(sfi));
+                if (sp->sf->isextern && (!sp->sf->requires_.empty() || sp->sf->clause != nullptr)) {
+                    req_targets.insert(sp);
+                }
+                if (!sp->body) continue;
                 bool is_gpu = Ast::IsGpuKernel(sp->sf) || gpu_req_specs.count(sp) > 0;
                 bool is_cf = sp->sf->checkfree || sp->sf->abortfree || sp_has_cf_fail(sp);
                 bool is_sec = pure && pure->secret_trap_specs.count(sp) > 0;
                 bool is_user_c = is_user_fn && (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty() ||
-                                                sp->sf->clause != nullptr || (has_sealed_invs && SpUsesSealedInv(sp)));
+                                                sp->sf->clause != nullptr || FnHasPostContract(sp) ||
+                                                HasContract(ast, sp->body, bounds_mode, hotset) ||
+                                                (has_sealed_invs && SpUsesSealedInv(sp)));
                 if (is_gpu || is_cf || is_sec || is_user_c) fast_keep_specs.insert(sp);
                 if ((sp->sf->checkfree || sp->sf->abortfree || is_sec || is_user_fn) &&
                     (!sp->sf->requires_.empty() || sp->sf->clause != nullptr))
@@ -2583,45 +2719,9 @@ struct ContractProver {
             }
         }
 
-        // Pass 0 (precheck): when sealed struct invariants exist, silently verify ALL declaring-file
-        // & trusted mutators/constructors (including -O1 inlined ones) to finalize `broken_sealed`
-        // BEFORE any function (even in the same declaring file) is allowed to assume an invariant.
-        if (has_sealed_invs && (!fast_escalated_only || fast_needs_sealed_precheck)) {
-            set<IfExpr *> precheck_dry;
-            dry = &precheck_dry;
-            sealed_precheck = true;
-            for (auto sp : ast.fnspecs) {
-                if (!sp || !sp->sf || !sp->body) continue;
-                if (!sp->live && !inlined_muts.count(sp)) continue;
-                bool is_mut = false;
-                for (auto si : ast.structinsts)
-                    if (si && !si->invariants.empty() && MayMutateSealed(si->st, sp->sf)) { is_mut = true; break; }
-                if (!is_mut || !SpUsesSealedInv(sp)) continue;
-                run_spec(sp, false);
-            }
-            sealed_precheck = false;
-            dry = nullptr;
-        }
-
-        // Main pass: verify all specs using finalized `broken_sealed`.
-        // Step 44-0 (CP-138c): Unified modular `z3fn9` CAS + share-nothing parallel worker dispatch
-        // covering regular, sealed, and `--verdict=claims|audit|full` specs with alpha-normalized params.
         unique_ptr<ast_hash::AstSemanticHasher> fn_hasher;
-        auto check_z3fn_cache = [&](FnSpec *sp, bool is_gpu, bool uses_sealed,
-                                    vector<Node *> &nodes_out, string &key_out, bool &can_cache_out,
-                                    vector<IfExpr *> *defer_elide = nullptr) -> bool {
-            can_cache_out = false;
+        auto collect_spec_nodes = [&](FnSpec *sp, vector<Node *> &nodes_out) {
             nodes_out.clear();
-            key_out.clear();
-            bool has_req = !sp->sf->requires_.empty() || sp->sf->clause != nullptr;
-            bool is_cf_req = sp->sf && sp->sf->checkfree && has_req;
-            bool cf_req_ok = is_cf_req && bce && !sp->sf->isexport &&
-                             !bce->opaquesites.count(sp) && !cf_global_called.count(sp);
-            if (!enable_fn_cache || cache_dir.empty() || sealed_precheck || dry ||
-                report || is_gpu || !dump_smt_dir.empty() || (Closed(sp) && has_req && !is_cf_req))
-                return false;
-            if (is_cf_req && !cf_req_ok) return false;
-            bool has_closed_callee_req = false;
             function<void(Node *)> collect = [&](Node *x) {
                 if (!x) return;
                 nodes_out.push_back(x);
@@ -2631,31 +2731,12 @@ struct ContractProver {
                     });
                     return;
                 }
-                if (auto cl = Is<Call>(x); cl && cl->builtin < 0 && cl->spec &&
-                    Closed(cl->spec) && (!cl->spec->sf->requires_.empty() || cl->spec->sf->clause != nullptr))
-                    has_closed_callee_req = true;
                 x->Children(collect);
             };
             collect(sp->body);
-            if (has_closed_callee_req) return false;
-            auto &nodes = nodes_out;
-
+        };
+        auto hash_spec_env = [&](Blake3 &kh, FnSpec *sp, const vector<Node *> &nodes, bool uses_sealed) {
             if (!fn_hasher) fn_hasher = make_unique<ast_hash::AstSemanticHasher>(ast);
-            Blake3 kh;
-            kh.Update("z3fn13\n");
-            kh.Update(CompilerVersion()); kh.UpdateByte(0);
-            kh.Update(z3_ver); kh.UpdateByte(0);
-            uint64_t dist_bits = 0;
-            for (size_t pi = 0; pi < sp->sf->params.size() && pi < 64; pi++)
-                if (sp->sf->params[pi].isdistinct) dist_bits |= (1ULL << pi);
-            kh.Update(cat(rlimit, "|", bounds_mode, "|", sp->sf->isexport ? 1 : 0, "|", dist_bits, "|",
-                          (assume_entry_req || cf_req_ok) ? 1 : 0, "|", FnHasPostContract(sp) ? 1 : 0, "|",
-                          IsZ3Opaque(sp) ? 1 : 0, "|", Z3FuelOf(sp), "|", Z3DecreasesArg(sp), "|",
-                          collect_claims ? 1 : 0, "|", spec_audit ? 1 : 0, "|",
-                          want_failures ? 1 : 0, "|", check_refute_user ? 1 : 0, "|",
-                          uses_sealed ? 1 : 0, "|", sp->sf->checkfree ? 1 : 0, "|",
-                          sp->sf->abortfree ? 1 : 0, "|", sp->sf->clause ? 1 : 0, "|",
-                          nodes.size(), "\n"));
             kh.Update(fn_hasher->HashFnSpecModular(sp));
             kh.UpdateByte('\n');
             if (uses_sealed) {
@@ -2705,7 +2786,9 @@ struct ContractProver {
                     auto kit = contracts.find(csp);
                     bool has_snap = kit != contracts.end();
                     bool is_tr = has_snap && Trusted(csp, kit->second);
+                    size_t nreq = has_snap ? kit->second.req.size() : 0;
                     kh.Update(cat("C", ni, ":", is_p ? 1 : 0, has_c ? 1 : 0, has_snap ? 1 : 0, is_tr ? 1 : 0,
+                                  Closed(csp) ? 1 : 0, ":", nreq, ":",
                                   IsZ3Opaque(csp) ? 1 : 0, opaque_proved.count(csp) ? 1 : 0,
                                   csp->sf->checkfree ? 1 : 0, ":", Z3FuelOf(csp)));
                     if ((has_c || has_snap) && bce) {
@@ -2738,8 +2821,95 @@ struct ContractProver {
                                   Z3FuelOf(ib->spec), ";"));
                 }
             }
+        };
+
+        // Pass 0 (precheck): when sealed struct invariants exist, silently verify ALL declaring-file
+        // & trusted mutators/constructors (including -O1 inlined ones) to finalize `broken_sealed`
+        // BEFORE any function (even in the same declaring file) is allowed to assume an invariant.
+        // `53C-FAST-DEV-BUILD-CAS`: `z3seal1` CAS caches clean mutators (`broken_sealed` unchanged).
+        if (has_sealed_invs && (!fast_escalated_only || fast_needs_sealed_precheck)) {
+            set<IfExpr *> precheck_dry;
+            dry = &precheck_dry;
+            sealed_precheck = true;
+            vector<Node *> pnodes;
+            for (auto sp : ast.fnspecs) {
+                if (!sp || !sp->sf || !sp->body) continue;
+                if (!sp->live && !inlined_muts.count(sp)) continue;
+                bool is_mut = false;
+                for (auto si : ast.structinsts)
+                    if (si && !si->invariants.empty() && MayMutateSealed(si->st, sp->sf)) { is_mut = true; break; }
+                if (!is_mut || !SpUsesSealedInv(sp)) continue;
+                string skey;
+                if (enable_fn_cache && !cache_dir.empty() && !report && dump_smt_dir.empty()) {
+                    collect_spec_nodes(sp, pnodes);
+                    Blake3 skh;
+                    skh.Update("z3seal1\n");
+                    skh.Update(CompilerSemHash()); skh.UpdateByte(0);
+                    skh.Update(z3_ver); skh.UpdateByte(0);
+                    uint64_t dist_bits = 0;
+                    for (size_t pi = 0; pi < sp->sf->params.size() && pi < 64; pi++)
+                        if (sp->sf->params[pi].isdistinct) dist_bits |= (1ULL << pi);
+                    skh.Update(cat(rlimit, "|", bounds_mode, "|", sp->sf->isexport ? 1 : 0, "|",
+                                   dist_bits, "|", sp->sf->abortfree ? 1 : 0, "|",
+                                   assume_entry_req ? 1 : 0, "|", Z3FuelOf(sp), "|",
+                                   Z3DecreasesArg(sp), "|", pnodes.size(), "\n"));
+                    hash_spec_env(skh, sp, pnodes, true);
+                    skey = cas::KeyHex("z3seal1", skh.Hex());
+                    string scached;
+                    if (cas::Get(skey, scached, "z3seal") && scached == "ok\n") {
+                        z3fn_hits++;
+                        continue;
+                    }
+                }
+                z3fn_precheck++;
+                size_t b_br = broken_sealed.size();
+                int b_ob = overbudget;
+                run_spec(sp, false);
+                if (!skey.empty() && broken_sealed.size() == b_br && overbudget == b_ob)
+                    cas::Put(skey, "ok\n", "z3seal");
+            }
+            sealed_precheck = false;
+            dry = nullptr;
+        }
+
+        // Main pass: verify all specs using finalized `broken_sealed`.
+        // Step 44-0 (CP-138c) + `53C-FAST-DEV-BUILD-CAS`: Unified modular `z3fn14` CAS + share-nothing
+        // parallel worker dispatch covering regular, sealed, callers-of-Closed, and `--verdict` specs.
+        auto check_z3fn_cache = [&](FnSpec *sp, bool is_gpu, bool uses_sealed,
+                                    vector<Node *> &nodes_out, string &key_out, bool &can_cache_out,
+                                    vector<IfExpr *> *defer_elide = nullptr) -> bool {
+            can_cache_out = false;
+            nodes_out.clear();
+            key_out.clear();
+            bool has_req = !sp->sf->requires_.empty() || sp->sf->clause != nullptr;
+            bool is_cf_req = sp->sf && sp->sf->checkfree && has_req;
+            bool cf_req_ok = is_cf_req && bce && !sp->sf->isexport &&
+                             !bce->opaquesites.count(sp) && !cf_global_called.count(sp);
+            if (!enable_fn_cache || cache_dir.empty() || sealed_precheck || dry ||
+                report || is_gpu || !dump_smt_dir.empty() || (Closed(sp) && has_req && !is_cf_req))
+                return false;
+            if (is_cf_req && !cf_req_ok) return false;
+            collect_spec_nodes(sp, nodes_out);
+            auto &nodes = nodes_out;
+
+            Blake3 kh;
+            kh.Update("z3fn14\n");
+            kh.Update(CompilerSemHash()); kh.UpdateByte(0);
+            kh.Update(z3_ver); kh.UpdateByte(0);
+            uint64_t dist_bits = 0;
+            for (size_t pi = 0; pi < sp->sf->params.size() && pi < 64; pi++)
+                if (sp->sf->params[pi].isdistinct) dist_bits |= (1ULL << pi);
+            kh.Update(cat(rlimit, "|", bounds_mode, "|", sp->sf->isexport ? 1 : 0, "|", dist_bits, "|",
+                          (assume_entry_req || cf_req_ok) ? 1 : 0, "|", FnHasPostContract(sp) ? 1 : 0, "|",
+                          IsZ3Opaque(sp) ? 1 : 0, "|", Z3FuelOf(sp), "|", Z3DecreasesArg(sp), "|",
+                          collect_claims ? 1 : 0, "|", spec_audit ? 1 : 0, "|",
+                          want_failures ? 1 : 0, "|", check_refute_user ? 1 : 0, "|",
+                          uses_sealed ? 1 : 0, "|", sp->sf->checkfree ? 1 : 0, "|",
+                          sp->sf->abortfree ? 1 : 0, "|", sp->sf->clause ? 1 : 0, "|",
+                          nodes.size(), "\n"));
+            hash_spec_env(kh, sp, nodes, uses_sealed);
             can_cache_out = true;
-            key_out = cas::KeyHex("z3fn11", kh.Hex());
+            key_out = cas::KeyHex("z3fn14", kh.Hex());
             string cached;
             if (cas::Get(key_out, cached, "z3fn")) {
                 auto nl1 = cached.find('\n');
@@ -2776,6 +2946,7 @@ struct ContractProver {
                             };
                             vector<size_t> if_idxs, bc_idxs, chk_idxs;
                             vector<IfExpr *> cfe_nodes;
+                            vector<SiteOutcome> cached_sites;
                             vector<string> tail_lines;
                             bool tail_ok = parse_idxs(l_if, "if_true", if_idxs) &&
                                            parse_idxs(l_bc, "nobc", bc_idxs) &&
@@ -2790,6 +2961,28 @@ struct ContractProver {
                                             auto ife = Is<IfExpr>(nodes[idx]);
                                             if (!ife) { tail_ok = false; break; }
                                             cfe_nodes.push_back(ife);
+                                        }
+                                        if (!tail_ok) break;
+                                    } else if (bln.rfind("site ", 0) == 0) {
+                                        const char *p = bln.c_str() + 5;
+                                        while (*p) {
+                                            while (*p == ' ') p++;
+                                            if (!*p) break;
+                                            unsigned long long ni = 0;
+                                            int ridx = 0, sok = 0;
+                                            int nch = 0;
+                                            if (sscanf(p, "%llu:%d:%d%n", &ni, &ridx, &sok, &nch) != 3 ||
+                                                nch <= 0 || ni >= nodes.size() || ridx < 0) {
+                                                tail_ok = false; break;
+                                            }
+                                            auto cl = Is<Call>(nodes[(size_t)ni]);
+                                            if (!cl || !cl->spec) { tail_ok = false; break; }
+                                            auto kit = contracts.find(cl->spec);
+                                            if (kit == contracts.end() || (size_t)ridx >= kit->second.req.size()) {
+                                                tail_ok = false; break;
+                                            }
+                                            cached_sites.push_back({ cl, cl->spec, ridx, kit->second.req[(size_t)ridx].key, sok != 0 });
+                                            p += nch;
                                         }
                                         if (!tail_ok) break;
                                     } else {
@@ -2841,6 +3034,10 @@ struct ContractProver {
                                     else if (auto id = Is<IncDec>(x)) id->nochk = true;
                                 }
                                 for (auto ife : cfe_nodes) cf_entry_checks.push_back({ sp, ife });
+                                for (auto &so : cached_sites) {
+                                    if (so.ok) siteok[{ so.callee, so.key }].insert(so.call);
+                                    else sitebad.insert({ so.callee, so.key });
+                                }
                                 int fi = sp->sf->line.fileidx, base_ln = sp->sf->line.line;
                                 auto resolve_loc = [&](bool by_node, const string &tok, int &out_fi, int &out_ln) -> bool {
                                     if (by_node) {
@@ -2931,6 +3128,7 @@ struct ContractProver {
             size_t b_vi = vitems.size();
             size_t b_zc = z3_claims.size();
             size_t b_cfe = cf_entry_checks.size();
+            size_t b_so = spec_site_outcomes.size();
             size_t b_pr = partial_recursive_fns.size();
             size_t b_pe = pending_elide_ifs.size();
             int b[19] = { total, proven, refuted, unknown, vacuous, sitetotal, siteproven,
@@ -2973,7 +3171,8 @@ struct ContractProver {
                 if (SerializeZ3FnCachePayload(sp, nodes, pre_flags, newly_elided, d_cnt,
                                               captured_badges, partial_recursive_fns, b_pr,
                                               vitems, b_vi, z3_claims, b_zc,
-                                              cf_entry_checks, b_cfe, true, payload)) {
+                                              cf_entry_checks, b_cfe,
+                                              spec_site_outcomes, b_so, true, payload)) {
                     cas::Put(fn_key, payload, "z3fn");
                 }
             }
@@ -3015,7 +3214,8 @@ struct ContractProver {
                 opaque_proved.insert(sp);
         }
 
-        // CP-138c: Identify parallel-safe specs (independent non-GPU, non-sealed, non-Closed-caller specs).
+        // CP-138c + `53C-FAST-DEV-BUILD-CAS`: Identify parallel-safe specs (independent non-GPU,
+        // non-sealed specs; callers of `Closed`/checkfree callees now collect `site_outcomes` cleanly!).
         struct ParJob { FnSpec *sp; vector<Node *> nodes; string fn_key; bool can_cache = false; };
         vector<ParJob> par_jobs;
         vector<pair<FnSpec *, pair<bool, bool>>> serial_specs;
@@ -3024,19 +3224,7 @@ struct ContractProver {
             bool has_req = sp->sf && (!sp->sf->requires_.empty() || sp->sf->clause != nullptr);
             if (sp->sf && (sp->sf->abortfree || (sp->sf->checkfree && has_req))) return false;
             if (Closed(sp) && has_req) return false;
-            bool touches_shared = false;
-            function<void(Node *)> scan = [&](Node *x) {
-                if (touches_shared || !x) return;
-                if (auto cl = Is<Call>(x); cl && cl->builtin < 0 && cl->spec) {
-                    if ((Closed(cl->spec) || (cl->spec->sf && cl->spec->sf->checkfree)) &&
-                        cl->spec->sf && (!cl->spec->sf->requires_.empty() || cl->spec->sf->clause != nullptr)) {
-                        touches_shared = true; return;
-                    }
-                }
-                x->Children(scan);
-            };
-            scan(sp->body);
-            return !touches_shared;
+            return true;
         };
 
         vector<IfExpr *> par_hit_elides;
@@ -3060,13 +3248,7 @@ struct ContractProver {
         }
         bool allow_par = (par_jobs.size() >= 2 && getenv("GOOSE_Z3_SERIAL") == nullptr);
         if (allow_par) {
-            unsigned hw = std::thread::hardware_concurrency();
-            size_t cap = min<size_t>(hw ? hw : 4, 8);
-            if (auto gj = getenv("GOOSE_JOBS"); gj && *gj) {
-                int j = atoi(gj);
-                if (j >= 1) cap = (size_t)j;
-            }
-            size_t nthreads = min<size_t>(par_jobs.size(), max<size_t>(1, cap));
+            size_t nthreads = EffectiveCompilerJobs(par_jobs.size(), 8u);
             // 3-line LPT (`largest_first`) scheduling preserves deterministic AST-order merge below.
             vector<size_t> order(par_jobs.size());
             std::iota(order.begin(), order.end(), 0);
@@ -3085,12 +3267,14 @@ struct ContractProver {
                 vector<Node *> nobc_nodes, nochk_nodes;
                 vector<Diagnostic> diags;
                 vector<string> part_rec;
+                vector<SiteOutcome> site_outcomes;
                 map<pair<int, int>, array<int, 3>> vacuity;
                 map<pair<int, int>, pair<int, int>> lineout, idxlines, ovflines;
                 map<FnSpec *, FnZ3Stat> fn_stats;
             };
             vector<WorkerSpecOut> outs(par_jobs.size());
             std::atomic<size_t> next_job{ 0 };
+            std::mutex translate_mu;
             vector<std::thread> threads;
             threads.reserve(nthreads);
             for (size_t t = 0; t < nthreads; t++) {
@@ -3112,7 +3296,10 @@ struct ContractProver {
                     w.opaque_proved = opaque_proved;
                     w.broken_sealed = broken_sealed;
                     w.worker_readonly_ast = true;
-                    w.Snapshot();
+                    {
+                        std::lock_guard<std::mutex> lk(translate_mu);
+                        TranslateContractsTo(w);
+                    }
                     for (;;) {
                         size_t slot = next_job.fetch_add(1, std::memory_order_relaxed);
                         if (slot >= order.size()) break;
@@ -3127,6 +3314,11 @@ struct ContractProver {
             for (size_t oi = 0; oi < outs.size(); oi++) {
                 auto &o = outs[oi];
                 if (par_jobs[oi].can_cache) z3fn_misses++;
+                else z3fn_uncacheable++;
+                for (auto &so : o.site_outcomes) {
+                    if (so.ok) siteok[{ so.callee, so.key }].insert(so.call);
+                    else sitebad.insert({ so.callee, so.key });
+                }
                 total += o.cnt[0]; proven += o.cnt[1]; refuted += o.cnt[2]; unknown += o.cnt[3]; vacuous += o.cnt[4];
                 sitetotal += o.cnt[5]; siteproven += o.cnt[6]; ovftotal += o.cnt[7]; ovfproved += o.cnt[8];
                 idxtotal += o.cnt[9]; idxproved += o.cnt[10]; poptotal += o.cnt[11]; popproved += o.cnt[12];
@@ -3175,18 +3367,20 @@ struct ContractProver {
         } else {
             for (auto &job : par_jobs) {
                 if (job.can_cache) run_and_publish_z3fn(job.sp, false, job.nodes, job.fn_key);
-                else run_spec(job.sp, false);
+                else { z3fn_uncacheable++; run_spec(job.sp, false); }
             }
         }
         for (auto ife : par_hit_elides) MarkContractProved(ife);
         for (auto &[sp, flags] : serial_specs) {
-            if (!try_z3fn_cache(sp, flags.first, flags.second))
+            if (!try_z3fn_cache(sp, flags.first, flags.second)) {
+                z3fn_uncacheable++;
                 run_spec(sp, flags.first);
+            }
         }
         cur = nullptr;
         gpu_coords.clear();
         Finish();
-        VerifyAlgebraicNotes();
+        VerifyAlgebraicNotes(fn_hasher.get());
     }
 
     // Shared `z3fn 3` CAS serializer for both serial and parallel Z3 verification paths (`53B-FAST-ITER`).
@@ -3199,6 +3393,7 @@ struct ContractProver {
                                    const vector<VerdictItem> &vitems_v, size_t b_vi,
                                    const vector<Z3Claim> &claims_v, size_t b_zc,
                                    const vector<pair<FnSpec *, IfExpr *>> &cfe_v, size_t b_cfe,
+                                   const vector<SiteOutcome> &sites_v, size_t b_so,
                                    bool check_ast_bool_lit, string &payload) const {
         payload = "z3fn 3\n";
         for (int k = 0; k < 19; k++) {
@@ -3302,17 +3497,29 @@ struct ContractProver {
                 Append(payload, j ? "," : "", zc.core_ids[j]);
             payload.push_back('\n');
         }
-        if (cfe_v.size() > b_cfe) {
+        if (cfe_v.size() > b_cfe || sites_v.size() > b_so) {
             unordered_map<Node *, size_t> node_idx;
             node_idx.reserve(nodes.size());
             for (size_t ni = 0; ni < nodes.size(); ni++) node_idx[nodes[ni]] = ni;
-            string l_cfe = "cf_entry";
-            for (size_t ci = b_cfe; ci < cfe_v.size(); ci++) {
-                auto it = node_idx.find(cfe_v[ci].second);
-                if (cfe_v[ci].first != sp || it == node_idx.end()) return false;
-                Append(l_cfe, ' ', it->second);
+            if (cfe_v.size() > b_cfe) {
+                string l_cfe = "cf_entry";
+                for (size_t ci = b_cfe; ci < cfe_v.size(); ci++) {
+                    auto it = node_idx.find(cfe_v[ci].second);
+                    if (cfe_v[ci].first != sp || it == node_idx.end()) return false;
+                    Append(l_cfe, ' ', it->second);
+                }
+                Append(payload, l_cfe, "\n");
             }
-            Append(payload, l_cfe, "\n");
+            if (sites_v.size() > b_so) {
+                string l_site = "site";
+                for (size_t si = b_so; si < sites_v.size(); si++) {
+                    auto &so = sites_v[si];
+                    auto it = node_idx.find(so.call);
+                    if (it == node_idx.end() || so.req_idx < 0) return false;
+                    Append(l_site, ' ', it->second, ':', so.req_idx, ':', so.ok ? 1 : 0);
+                }
+                Append(payload, l_site, "\n");
+            }
         }
         return true;
     }
@@ -3324,12 +3531,12 @@ struct ContractProver {
         ovftotal = ovfproved = idxtotal = idxproved = poptotal = popproved = 0;
         slicetotal = sliceproved = assertproved = overbudget = 0;
         unused_assumptions_total = rlimit_headroom_warns = 0;
-        admitted_by_assert = checkfree_req_errors = decreases_failed = inconsistent_recursive = 0;
+        admitted_by_assert = checkfree_req_errors = check_refute_errors = decreases_failed = inconsistent_recursive = 0;
         quake_total = quake_passed = quake_flaky = 0;
         vitems.clear(); z3_claims.clear(); failures.clear();
         pending_elide_ifs.clear(); pending_nobc.clear(); pending_nochk.clear();
         local_elided_ifs.clear(); local_nobc.clear(); local_nochk.clear();
-        deferred_diags.clear(); partial_recursive_fns.clear();
+        deferred_diags.clear(); partial_recursive_fns.clear(); spec_site_outcomes.clear();
         vacuity.clear(); lineout.clear(); idxlines.clear(); ovflines.clear(); fn_z3_stats.clear();
         file_badges.clear();
 
@@ -3405,7 +3612,8 @@ struct ContractProver {
             string payload;
             if (SerializeZ3FnCachePayload(sp, nodes, pre_flags, newly_elided, cnt,
                                           captured_badges, partial_recursive_fns, 0,
-                                          vitems, 0, z3_claims, 0, no_cfe, 0, false, payload)) {
+                                          vitems, 0, z3_claims, 0, no_cfe, 0,
+                                          spec_site_outcomes, 0, false, payload)) {
                 cas::Put(fn_key, payload, "z3fn");
             }
         }
@@ -3426,6 +3634,7 @@ struct ContractProver {
         out_r.nochk_nodes = std::move(pending_nochk);
         out_r.diags = std::move(deferred_diags);
         out_r.part_rec = std::move(partial_recursive_fns);
+        out_r.site_outcomes = std::move(spec_site_outcomes);
         out_r.vacuity = std::move(vacuity);
         out_r.lineout = std::move(lineout);
         out_r.idxlines = std::move(idxlines);
@@ -7899,7 +8108,8 @@ struct ContractProver {
                 !ast.StdlibFile(cur->sf->line.fileidx) &&
                 !ast.StdlibFile(ife->Origin()->line.fileidx)) {
                 bool must_fail = (!inl && ife->contract == 2) ||
-                                 (ife->contract == 1 && IsBool(cond) && Query(Z3_mk_not(c, cond), nullptr) == 0);
+                                 ((ife->contract == 1 || ife->contract == 3) && IsBool(cond) &&
+                                  Query(Z3_mk_not(c, cond), nullptr) == 0);
                 if (must_fail) {
                     string flatm = model;
                     for (auto &ch : flatm) if (ch == '\n') ch = ' ';
@@ -8085,8 +8295,9 @@ struct ContractProver {
                 fprintf(cfg.msgs, "mutants: %d made, %d killed, %d survived; %d of %d clause(s) no mutant breaks\n",
                         mut_total, mut_killed, mut_survived, unbroken, (int)breaks.size());
             }
-            if (z3fn_hits || z3fn_misses)
-                fprintf(cfg.msgs, "z3fn11: %d hit, %d miss\n", z3fn_hits, z3fn_misses);
+            if (z3fn_hits || z3fn_misses || z3fn_uncacheable || z3fn_precheck)
+                fprintf(cfg.msgs, "z3fn14: %d hit, %d miss, %d uncacheable, %d precheck\n",
+                        z3fn_hits, z3fn_misses, z3fn_uncacheable, z3fn_precheck);
         }
         if (cfg.z3_stats) {
             vector<const FnZ3Stat *> rows;

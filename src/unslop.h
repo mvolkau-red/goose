@@ -1029,7 +1029,7 @@ inline void HashCommentStrippedSource(Blake3 &kh, const string &src) {
 inline string ComputeUnslopCasKey(const Ast &ast, const UnslopConfig &cfg, const string &cwd_lo, bool library) {
     Blake3 kh;
     kh.Update("unslop1\nv7\n");
-    kh.Update(CompilerVersion()); kh.UpdateByte(0);
+    kh.Update(CompilerSemHash()); kh.UpdateByte(0);
     kh.Update(cfg.level); kh.UpdateByte(0);
     kh.Update(cfg.fn_pat); kh.UpdateByte(0);
 #ifdef GOOSE_Z3

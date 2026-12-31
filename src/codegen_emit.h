@@ -1728,6 +1728,7 @@ GOOSE_IMPL CodeGen::ChunkScope::ChunkScope(CodeGen &_cg, ForLoop *x, const strin
 }
 
 GOOSE_IMPL void CodeGen::GenParFork(ForLoop *x) {
+    BailIfWorker();
     auto it = parloopof.find(x);
     if (it == parloopof.end())
         Fail(x->line, cat("a ",

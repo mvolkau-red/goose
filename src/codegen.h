@@ -2450,8 +2450,7 @@ struct CodeGen {
             sp.shard_specs[idx] = std::move(rs.specs);
         };
         if (raw_shards.size() >= 4) {
-            unsigned nt = std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
-            nt = (unsigned)std::min<size_t>(nt, raw_shards.size());
+            unsigned nt = EffectiveCompilerJobs(raw_shards.size(), 8u);
             atomic<size_t> si { 0 };
             vector<std::thread> spool;
             spool.reserve(nt);
@@ -2727,6 +2726,7 @@ struct CodeGen {
         };
         for (size_t i = 0; i < livespecs.size(); i++) {
             auto sp = livespecs[i];
+            if (IsParBody(sp)) continue;
             if (fromids.count(sp)) EnsureFromChannels(sp);
             if (i >= prewarm_items.size()) continue;
             auto &pw = prewarm_items[i];
@@ -2751,10 +2751,9 @@ struct CodeGen {
             bool bailed = true;
         };
         vector<SpecResult> results(n);
-        unsigned nthreads = std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
-        nthreads = (unsigned)std::min<size_t>(nthreads, (n + 15) / 16);
+        unsigned nthreads = EffectiveCompilerJobs((n + 15) / 16, 8u);
         if (nthreads <= 1) {
-            for (auto sp : livespecs) EmitSpec(sp);
+            for (auto sp : livespecs) if (!IsParBody(sp)) EmitSpec(sp);
             return;
         }
         // Launch workers directly; SliceRestrict is per-spec and reads only `sp`.
@@ -2777,6 +2776,7 @@ struct CodeGen {
                     size_t end = std::min(n, start + chunk);
                     for (size_t i = start; i < end; i++) {
                         auto sp = livespecs[i];
+                        if (IsParBody(sp)) { results[i].bailed = false; continue; }
                         w.code.clear();
                         w.spectexts.clear();
                         w.stackcalls.clear();
@@ -2820,6 +2820,7 @@ struct CodeGen {
         unordered_set<string> added_globals;
         for (size_t i = 0; i < n; i++) {
             auto sp = livespecs[i];
+            if (IsParBody(sp)) continue;
             auto &r = results[i];
             bool conflict = false;
             if (!r.bailed && !added_globals.empty()) {
@@ -2866,7 +2867,7 @@ struct CodeGen {
             bool _flat_c_abi = false, const string &_symbol_prefix = "",
             const unordered_set<FnSpec *> *_checkfree_exports = nullptr,
             bool _spmdreport = false, bool checkonly = false, bool _spmdon = true,
-            bool _reportaborts = false)
+            bool _reportaborts = false, bool _skip_merge_specs = false)
         : ast(_ast), slim_ext(_slim_ext), library(_library), sharedlibrary(_sharedlibrary),
           flat_c_abi(_flat_c_abi), symbol_prefix(_symbol_prefix),
           checkfree_exports(_checkfree_exports),
@@ -2937,7 +2938,7 @@ struct CodeGen {
         }
         auto t_pr = chrono::steady_clock::now();
         for (auto sp : livespecs) deadloops.Of(sp);
-        bool can_parallel = !linedirs && !reportaborts && livespecs.size() >= 64 && parloops.empty();
+        bool can_parallel = !linedirs && !reportaborts && livespecs.size() >= 64;
         if (can_parallel) PreWarmSpecs();
         auto t_pw = chrono::steady_clock::now();
         if (can_parallel && !getenv("GOOSE_SERIAL_CG")) EmitSpecsParallel();
@@ -2960,7 +2961,7 @@ struct CodeGen {
         EmitProgramInit();
         EmitExports();
         if (!library) EmitMain();
-        MergeSpecs();
+        if (!_skip_merge_specs) MergeSpecs();
         if ((usesthreads || usespar) && IsWasmTarget())
             throw CompileError { cat("threads (`thread_spawn` / `thread_wait` / `par for` / `mput` / `qput`) are not supported on WebAssembly target `", ast.target.arch, "`") };
         if ((usesthreads || library) && !IsWasmTarget()) predefs = "#define GS_NEED_THREADS 1\n";

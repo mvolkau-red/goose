@@ -630,7 +630,7 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         walk(walk, sp->body);
     };
     if (livespecs.size() >= 64) {
-        unsigned nt = std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
+        unsigned nt = EffectiveCompilerJobs(livespecs.size(), 8u);
         atomic<size_t> next { 0 };
         vector<std::thread> spool;
         spool.reserve(nt);

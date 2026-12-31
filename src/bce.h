@@ -4430,7 +4430,8 @@ struct BCE {
     // that the verdicts are the same at every level. Each specialization is
     // judged where the facts allow the operation to run. Returns what the
     // bodies do (`written`).
-    static map<FnSpec *, Effects> RefuteAll(Ast &ast, bool strict_no_extern_bce = false) {
+    static map<FnSpec *, Effects> RefuteAll(Ast &ast, bool strict_no_extern_bce = false,
+                                            bool skip_stdlib_internal = false) {
         BCE b(ast);
         b.unoptimized = true;
         b.strict_no_extern_bce = strict_no_extern_bce;
@@ -4448,6 +4449,9 @@ struct BCE {
         b.ComputeEffects();
         for (auto sp : ast.fnspecs) {
             if (!sp->body || (sp->promises.empty() && !b.HasChecks(sp->body))) continue;
+            if (skip_stdlib_internal && sp->sf && ast.StdlibFile(sp->sf->line.fileidx) &&
+                sp->promises.empty() && !sp->sf->clause)
+                continue;
             ast.CheckCancel();
             b.livecalls[sp];
             b.RunSpec(sp);

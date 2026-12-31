@@ -168,10 +168,12 @@ endif()
 # The compiler's version (src/version.cpp): GOOSE_VERSION where given, as a
 # release gives its tag, else `git describe` of this tree at each build.
 set(GOOSE_VERSION "" CACHE STRING "The compiler's version; empty for git describe")
+option(GOOSE_VERSION_FAST "Use fast git rev-parse --short HEAD instead of git describe (avoids WSL2 9P stalls)" OFF)
 set(goose_version_h "${CMAKE_CURRENT_BINARY_DIR}/version/goose_version.h")
 add_custom_target(goose_version
     COMMAND "${CMAKE_COMMAND}" "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUT=${goose_version_h}"
-            "-DVERSION=${GOOSE_VERSION}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.cmake"
+            "-DVERSION=${GOOSE_VERSION}" "-DFAST=${GOOSE_VERSION_FAST}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.cmake"
     BYPRODUCTS "${goose_version_h}")
 add_dependencies(goose goose_version)
 target_include_directories(goose PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/version")
@@ -335,6 +337,9 @@ else()
     # initialised with a prefix of its fields, which is deliberate throughout:
     # the rest are value-initialised.
     target_compile_options(goose PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT CMAKE_DISABLE_PRECOMPILE_HEADERS AND NOT MINGW)
+        target_compile_options(goose PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
+    endif()
 endif()
 
 if(NOT GOOSE_UNITY_BUILD)

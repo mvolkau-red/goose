@@ -1686,7 +1686,7 @@ inline void RunUnslopStructural(Ast &ast, const Purity &purity, const UnslopConf
                         Z3_get_version(&zmaj, &zmin, &zbld, &zrev);
                         Blake3 dkh;
                         dkh.Update("unslop_deep1\nv2\n");
-                        dkh.Update(CompilerVersion()); dkh.UpdateByte(0);
+                        dkh.Update(CompilerSemHash()); dkh.UpdateByte(0);
                         dkh.Update(cat(zmaj, ".", zmin, ".", zbld, ".", zrev)); dkh.UpdateByte(0);
                         dkh.Update(sf->qname); dkh.UpdateByte(0);
                         for (auto p : sp->params) { dkh.Update(p->name); dkh.UpdateByte(0); }

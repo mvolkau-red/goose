@@ -8,37 +8,12 @@
 
 #include "libtcc.h"
 #include "jit_runtime.h"
-#include "build_paths.h"   // GOOSE_TCC_LIB_PATH, GOOSE_STDLIB_PATH
 #include <filesystem>
 
 namespace goose {
 
-// Where TinyCC's own headers and its libtcc1 support archive were staged: an
-// explicit override for a moved build tree, next to the compiler binary for an
-// installed one, and otherwise the directory CMake wrote them to.
-inline string JitLibPath(const string &exedir) {
-    if (auto env = getenv("GOOSE_TCCLIB")) return env;
-    #ifdef GOOSE_TCC_LIB_PATH
-        auto staged = string(GOOSE_TCC_LIB_PATH);
-    #else
-        auto staged = string();
-    #endif
-    auto beside = cat(exedir, "tcclib");
-    // Installed next to the binary wins, so a copied build tree keeps working
-    // even though the configure-time path still exists on this machine.
-    if (auto f = fopen(cat(beside, "/include/tccdefs.h").c_str(), "rb")) {
-        fclose(f);
-        return beside;
-    }
-    #ifdef GOOSE_INSTALL_TCC_LIB_PATH
-        auto installed = (filesystem::path(exedir) / GOOSE_INSTALL_TCC_LIB_PATH).generic_string();
-        if (auto f = fopen(cat(installed, "/include/tccdefs.h").c_str(), "rb")) {
-            fclose(f);
-            return installed;
-        }
-    #endif
-    return staged;
-}
+// Defined in `src/main.cpp` (keeps `build_paths.h` out of 16/17 modular TUs for cross-worktree ccache!).
+string JitLibPath(const string &exedir);
 
 // TinyCC reports through a callback rather than a return value, so its
 // diagnostics are collected and raised as one CompileError.

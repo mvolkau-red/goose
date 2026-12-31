@@ -17,8 +17,9 @@ struct BceSession {
 
 void BceSessionDeleter::operator()(BceSession *p) const { delete p; }
 
-map<FnSpec *, BceEffects> RunBceRefuteAll(Ast &ast, bool strict_no_extern_bce) {
-    return BCE::RefuteAll(ast, strict_no_extern_bce);
+map<FnSpec *, BceEffects> RunBceRefuteAll(Ast &ast, bool strict_no_extern_bce,
+                                          bool skip_stdlib_internal) {
+    return BCE::RefuteAll(ast, strict_no_extern_bce, skip_stdlib_internal);
 }
 
 BceSummary RunBcePass(Ast &ast, bool verify_annotations, bool collect_claims,

@@ -2,7 +2,6 @@
 #pragma once
 
 #include "includes.h"
-#include "build_paths.h"
 #include "utils.h"
 #include "blake3.h"
 #include "cas.h"

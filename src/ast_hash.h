@@ -26,6 +26,13 @@ struct AstSemanticHasher {
     unordered_map<const SEnum *, string> en_memo;
     unordered_map<const SAlias *, string> al_memo;
     unordered_map<const VarDecl *, string> gl_memo;
+    struct ModularSpecSelf {
+        string self_hex;
+        vector<const FnSpec *> direct_callees;
+        vector<const FnSpec *> opaque_callees;
+    };
+    unordered_map<const FnSpec *, ModularSpecSelf> spec_self_memo;
+    unordered_map<const FnSpec *, string> opq_sig_memo;
     unordered_map<const void *, int> active;  // Recursion cycle breaker -> $rec<k>
     int cur_min_rec = INT32_MAX;              // Shallowest active id touched in current frame
     string_view cur_fn_qname = "<global>";    // Enclosing fn qname for `src_func()` CAS soundness
@@ -1317,57 +1324,85 @@ struct AstSemanticHasher {
         for (auto &gh : ghashes) Str(h, gh);
     }
 
-    // Step 42-0 (G1): Modular Z3 FnSpec hasher for `z3fn8` CAS.
-    // Alpha-normalizes param names and cuts off `@z3::opaque` callees at their contract
-    // signature (never pushing opaque callee bodies onto `work`), while still hashing
-    // `root->body` so Pass 1 verifies `@z3::opaque` bodies themselves!
+    // Step 42-0 (G1) + `53C-FAST-DEV-BUILD-CAS`: Memoized modular Z3 FnSpec hasher (`O(|V|+|E|)`).
+    // Caches each `FnSpec`'s self header+body hash and direct/opaque callees in `spec_self_memo`
+    // so shared stdlib callees are hashed ONCE per `AstSemanticHasher` instead of once per root!
+    const ModularSpecSelf &GetModularSpecSelf(const FnSpec *sp) {
+        if (auto it = spec_self_memo.find(sp); it != spec_self_memo.end()) return it->second;
+        ModularSpecSelf entry;
+        Blake3 sh;
+        Scope sc;
+        bool prev_mod = modular_opaque;
+        modular_opaque = true;
+        HashSpecHeader(sh, "SP", sp, sc);
+        if (sp->body) {
+            sh.UpdateByte(1);
+            auto prev_fn = cur_fn_qname;
+            cur_fn_qname = sp->sf->qname;
+            HashNode(sh, sp->body, sc, 0, true);
+            cur_fn_qname = prev_fn;
+            set<const FnSpec *> seen_dir, seen_opq;
+            auto record_callee = [&](const FnSpec *csp) {
+                if (!csp || !csp->sf) return;
+                if (HasNoteName(csp->sf->notes, "z3::opaque")) {
+                    if (seen_opq.insert(csp).second) entry.opaque_callees.push_back(csp);
+                } else if (seen_dir.insert(csp).second) {
+                    entry.direct_callees.push_back(csp);
+                }
+            };
+            function<void(const Node *)> walk = [&](const Node *n) {
+                if (!n) return;
+                if (auto ib = Is<InlineBlock>(n); ib && IsPureImmutableOpaqueInline(ib)) {
+                    ForEachOpaqueHeaderStmt(ib, [&](const Node *s0) { walk(s0); });
+                    return;
+                }
+                if (auto c = Is<Call>(n)) {
+                    record_callee(c->spec);
+                    for (auto d : c->dispatch) record_callee(d);
+                }
+                RunChildren(const_cast<Node *>(n), [&](Node *ch) { walk(ch); });
+            };
+            walk(sp->body);
+        } else {
+            sh.UpdateByte(0);
+        }
+        modular_opaque = prev_mod;
+        entry.self_hex = sh.Hex();
+        return spec_self_memo.emplace(sp, std::move(entry)).first->second;
+    }
+
+    const string &GetOpaqueSigHex(const FnSpec *csp) {
+        if (auto it = opq_sig_memo.find(csp); it != opq_sig_memo.end()) return it->second;
+        Blake3 oh;
+        HashOpaqueSpecSig(oh, csp);
+        return opq_sig_memo.emplace(csp, oh.Hex()).first->second;
+    }
+
     string HashFnSpecModular(const FnSpec *root) {
         if (!root || !root->sf) return "";
         Blake3 h;
-        Tag(h, "Z3_SPEC");
+        Tag(h, "Z3_SPEC_M2");
         set<const FnSpec *> visited;
         set<const FnSpec *> opq_hashed;
         vector<const FnSpec *> work = { root };
         visited.insert(root);
-        bool prev_mod = modular_opaque;
-        modular_opaque = true;
         for (size_t wi = 0; wi < work.size(); wi++) {
             auto sp = work[wi];
             if (!sp || !sp->sf) continue;
-            Scope sc;
-            HashSpecHeader(h, "SP", sp, sc);
-            if (sp->body) {
-                h.UpdateByte(1);
-                auto prev_fn = cur_fn_qname;
-                cur_fn_qname = sp->sf->qname;
-                HashNode(h, sp->body, sc, 0, true);
-                cur_fn_qname = prev_fn;
-                auto visit_callee = [&](const FnSpec *csp) {
-                    if (!csp || !csp->sf) return;
-                    if (HasNoteName(csp->sf->notes, "z3::opaque")) {
-                        if (opq_hashed.insert(csp).second) HashOpaqueSpecSig(h, csp);
-                    } else if (visited.insert(csp).second) {
-                        work.push_back(csp);
-                    }
-                };
-                function<void(const Node *)> walk = [&](const Node *n) {
-                    if (!n) return;
-                    if (auto ib = Is<InlineBlock>(n); ib && IsPureImmutableOpaqueInline(ib)) {
-                        ForEachOpaqueHeaderStmt(ib, [&](const Node *s0) { walk(s0); });
-                        return;
-                    }
-                    if (auto c = Is<Call>(n)) {
-                        visit_callee(c->spec);
-                        for (auto d : c->dispatch) visit_callee(d);
-                    }
-                    RunChildren(const_cast<Node *>(n), [&](Node *ch) { walk(ch); });
-                };
-                walk(sp->body);
-            } else {
-                h.UpdateByte(0);
+            const auto &ms = GetModularSpecSelf(sp);
+            h.Update(ms.self_hex);
+            h.UpdateByte('\n');
+            for (auto osp : ms.opaque_callees) {
+                if (opq_hashed.insert(osp).second) {
+                    h.Update("OPQ:");
+                    h.Update(GetOpaqueSigHex(osp));
+                    h.UpdateByte('\n');
+                }
+            }
+            for (auto csp : ms.direct_callees) {
+                if (visited.insert(csp).second) work.push_back(csp);
             }
         }
-        modular_opaque = prev_mod;
         return h.Hex();
     }
 };
@@ -1477,7 +1512,14 @@ inline void SaveCasVerdictBadges(const Ast &ast, int fileidx,
         }
         return;
     }
-    cas::PutMutable(file_key, cas::SerializeBadgeMap(lines), "badges");
+    auto put_if_changed = [](string_view key, const string &payload) {
+        string existing;
+        if (cas::Get(key, existing, "badges") && existing == payload) return;
+        cas::PutMutable(key, payload, "badges");
+    };
+    string file_payload = cas::SerializeBadgeMap(lines);
+    if (string existing; cas::Get(file_key, existing, "badges") && existing == file_payload) return;
+    cas::PutMutable(file_key, file_payload, "badges");
 
     AstSemanticHasher hasher(ast);
     for (auto sf : ast.functions) {
@@ -1492,7 +1534,7 @@ inline void SaveCasVerdictBadges(const Ast &ast, int fileidx,
         if (auto it = ast.pre_opt_fn_hashes.find(sf); it != ast.pre_opt_fn_hashes.end()) fn_hex = it->second;
         if (fn_hex.empty()) fn_hex = hasher.HashFunction(sf);
         auto fn_key = cas::KeyHex("fn_badge", fn_hex);
-        cas::PutMutable(fn_key, cas::SerializeBadgeMap(rel_badges, end_ln - start_ln), "badges");
+        put_if_changed(fn_key, cas::SerializeBadgeMap(rel_badges, end_ln - start_ln));
     }
     for (auto st : ast.structs) {
         if (!st || st->line.fileidx != fileidx || st->line.line <= 0) continue;
@@ -1503,7 +1545,7 @@ inline void SaveCasVerdictBadges(const Ast &ast, int fileidx,
             rel_badges[it->first - start_ln] = it->second;
         if (rel_badges.empty()) continue;
         auto st_key = cas::KeyHex("st_badge", hasher.HashStruct(st));
-        cas::PutMutable(st_key, cas::SerializeBadgeMap(rel_badges, end_ln - start_ln), "badges");
+        put_if_changed(st_key, cas::SerializeBadgeMap(rel_badges, end_ln - start_ln));
     }
 }
 

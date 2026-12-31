@@ -13,13 +13,28 @@ inline string NormalizeBase(string p) {
     return p;
 }
 
+struct BaseDirCache {
+    std::mutex mu;
+    bool valid = false;
+    string key;
+    string dir;
+};
+
+inline BaseDirCache &BaseDirCacheRef() {
+    static BaseDirCache c;
+    return c;
+}
+
 inline string &TargetHintRef() {
     static string hint;
     return hint;
 }
 
 inline void SetTargetHint(string_view path) {
+    auto &c = BaseDirCacheRef();
+    std::lock_guard<std::mutex> lk(c.mu);
     TargetHintRef() = string(path);
+    c.valid = false;
 }
 
 inline string WalkUpGforkStore(string_view start_path) {
@@ -114,7 +129,20 @@ inline string DiscoverStoreCasDir(string_view hint_override = "") {
 }
 
 inline string BaseDir() {
-    return DiscoverStoreCasDir();
+    auto env_sv = [](const char *k) -> string_view {
+        const char *v = getenv(k);
+        return v ? string_view(v) : string_view();
+    };
+    auto &c = BaseDirCacheRef();
+    std::lock_guard<std::mutex> lk(c.mu);
+    string cur_key = cat(TargetHintRef(), '\0', env_sv("GFORK_STORE"), '\0',
+                         env_sv("GOOSE_CAS_DIR"), '\0', env_sv("GOOSE_HOME"), '\0',
+                         env_sv("USERPROFILE"), '\0', env_sv("HOME"));
+    if (c.valid && c.key == cur_key) return c.dir;
+    c.dir = DiscoverStoreCasDir();
+    c.key = std::move(cur_key);
+    c.valid = true;
+    return c.dir;
 }
 
 inline void FeedLenPrefixed(Blake3 &b3, string_view s) {

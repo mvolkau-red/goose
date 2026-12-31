@@ -2181,7 +2181,7 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
     auto fail = [&](const string &what) {
         throw CompileError { cat(what, "\n  the program for `", rq.call, "`: ", vpath) };
     };
-    string key_meta = cat("ct4\n", CompilerVersion(), RuntimeVersion(),
+    string key_meta = cat("ct4\n", CompilerSemHash(), RuntimeVersion(),
                           tgt.os, '\0', tgt.arch, '\0', tgt.ptr_bits);
     if (env.steps > 0) Append(key_meta, '\0', "steps:", env.steps);
     for (auto &[file, hash] : inp.filehashes) Append(key_meta, '\0', file, ':', hash);
@@ -2511,7 +2511,7 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         auto dir = DirOf(first.rq.origin);
         auto &tgt = env.outer->target;
         string abs_dir = ForwardSlashes(AbsolutePath(dir.empty() ? "." : dir));
-        string base_meta = cat("ct4\n", CompilerVersion(), RuntimeVersion(),
+        string base_meta = cat("ct4\n", CompilerSemHash(), RuntimeVersion(),
                                tgt.os, '\0', tgt.arch, '\0', tgt.ptr_bits);
         if (env.steps > 0) Append(base_meta, '\0', "steps:", env.steps);
 
@@ -3834,7 +3834,7 @@ void RunConstChecks(Ast &ast, const ComptimeEnv &env) {
     }
     if (sites.empty()) return;
 
-    string env_sig = cat(CompilerVersion(), '\0', RuntimeVersion(), '\0', steps, '\0',
+    string env_sig = cat(CompilerSemHash(), '\0', RuntimeVersion(), '\0', steps, '\0',
                          ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
                          ast.target.debug ? "1" : "0", '\0', ast.target.release ? "1" : "0",
                          '\0', ast.target.mode);
@@ -3969,7 +3969,7 @@ int RunExpects(Ast &ast, const ComptimeEnv &env) {
     }
     if (expects.empty() || !ast.errors.empty()) return 0;
 
-    string env_sig = cat(CompilerVersion(), '\0', RuntimeVersion(), '\0', steps, '\0',
+    string env_sig = cat(CompilerSemHash(), '\0', RuntimeVersion(), '\0', steps, '\0',
                          ast.target.os, '\0', ast.target.arch, '\0', ast.target.ptr_bits, '\0',
                          ast.target.debug ? "1" : "0", '\0', ast.target.release ? "1" : "0",
                          '\0', ast.target.mode);
@@ -4260,14 +4260,14 @@ bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
             src_sig = cat("ast:", sb.Hex());
         }
         // Binary hash depends ONLY on checker code & compiler/target/cdefines — NOT `tables_hash_hex`.
-        it.bin_hex = ComptimeHashHex(cat("checkbin3\n", CompilerVersion(), RuntimeVersion(),
+        it.bin_hex = ComptimeHashHex(cat("checkbin3\n", CompilerSemHash(), RuntimeVersion(),
                                          target_sig, '\0', cdef_sig, "\n", src_sig));
         // Result key omits `tables_hash_hex`: reflection table dependencies are verified via
         // `@decls_mask` / `@decls` in the cache header (comment & unrelated-table immune!).
         Blake3 cb3;
         for (auto &[_, fh] : it.inp.filehashes) cb3.UpdateSep(fh);
         cb3.UpdateSep(it.want_native ? "check4-native\n" : "check4\n");
-        cb3.Update(CompilerVersion()); cb3.Update(RuntimeVersion());
+        cb3.Update(CompilerSemHash()); cb3.Update(RuntimeVersion());
         cb3.Update(target_sig); cb3.UpdateByte(0);
         if (it.want_native && !cdef_sig.empty()) { cb3.Update(cdef_sig); cb3.UpdateByte(0); }
         cb3.Update(cat(env.steps, '\0', env.stack_depth, "\n", src_sig));

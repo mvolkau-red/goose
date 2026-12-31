@@ -3905,7 +3905,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
     ast_hash::AstSemanticHasher hasher(ast);
     for (auto &rq : ast.gpu_reqs) {
         if (rq.kind == Ast::GpuEmitReq::PTX) {
-            auto key = cas::KeyHex2("ptx", cat(CompilerVersion(), "|v4|", rq.block_x, ",", rq.block_y, ",",
+            auto key = cas::KeyHex2("ptx", cat(CompilerSemHash(), "|v4|", rq.block_x, ",", rq.block_y, ",",
                                                rq.block_z, "|", rq.smem_max, "|", rq.fast_math ? "1" : "0"),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
@@ -3919,7 +3919,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
             if (!em.bad && !ptx.empty()) cas::Put(key, ptx, "ptx");
             ast.shaders[rq.key] = std::move(ptx);
         } else if (rq.kind == Ast::GpuEmitReq::GLSL) {
-            auto key = cas::KeyHex2("glsl", cat(CompilerVersion(), "|v3|", rq.block_x, ",", rq.block_y, ",",
+            auto key = cas::KeyHex2("glsl", cat(CompilerSemHash(), "|v3|", rq.block_x, ",", rq.block_y, ",",
                                                 rq.block_z, "|", rq.smem_max),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
@@ -3932,7 +3932,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
             if (!em.bad && !glsl.empty()) cas::Put(key, glsl, "glsl");
             ast.shaders[rq.key] = std::move(glsl);
         } else if (rq.kind == Ast::GpuEmitReq::SPIRV) {
-            auto key = cas::KeyHex2("spv", cat(CompilerVersion(), "|v3|", rq.block_x, ",", rq.block_y, ",",
+            auto key = cas::KeyHex2("spv", cat(CompilerSemHash(), "|v3|", rq.block_x, ",", rq.block_y, ",",
                                                rq.block_z, "|", rq.smem_max),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
@@ -3954,7 +3954,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
                 ast.Report(d);
             }
         } else if (rq.kind == Ast::GpuEmitReq::WGSL) {
-            auto key = cas::KeyHex2("wgsl", cat(CompilerVersion(), "|v1|", rq.block_x, ",", rq.block_y, ",",
+            auto key = cas::KeyHex2("wgsl", cat(CompilerSemHash(), "|v1|", rq.block_x, ",", rq.block_y, ",",
                                                 rq.block_z, "|", rq.smem_max),
                                     hasher.HashFnSpec(rq.spec));
             string cached;
@@ -3983,7 +3983,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
         } else if (rq.kind == Ast::GpuEmitReq::REDUCE_PTX) {
             auto it = ast.proved_monoids.find(rq.spec);
             if (it == ast.proved_monoids.end()) continue; // Already reported in VerifyGpuAbortFree.
-            auto key = cas::KeyHex2("ptx_red", cat(CompilerVersion(), "|v2|", rq.block_x, "|",
+            auto key = cas::KeyHex2("ptx_red", cat(CompilerSemHash(), "|v2|", rq.block_x, "|",
                                                    rq.smem_max, "|", it->second.first, "|",
                                                    it->second.second ? "1" : "0"),
                                     hasher.HashFnSpec(rq.spec));
@@ -4005,7 +4005,7 @@ inline void EmitGpuKernels(Ast &ast, const function<string(const string &, const
                 is_comm = it->second.second;
             }
             bool pure_elem = !rq.is_reduce && ast.gpu_pure_elem.count(rq.spec) > 0;
-            auto key = cas::KeyHex2("bundle", cat(CompilerVersion(), "|v6|", rq.is_reduce ? "r|" : "k|",
+            auto key = cas::KeyHex2("bundle", cat(CompilerSemHash(), "|v6|", rq.is_reduce ? "r|" : "k|",
                                                   rq.block_x, ",", rq.block_y, ",", rq.block_z, "|",
                                                   rq.smem_max, "|", rq.fast_math ? "1" : "0", "|",
                                                   id_val, "|", is_comm ? "1" : "0", "|", pure_elem ? "1" : "0"),
