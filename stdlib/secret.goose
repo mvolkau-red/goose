@@ -10,7 +10,7 @@
 //   Teredo, and IPv4-mapped/compatible IPv6 SSRF & DNS-rebinding attacks.
 namespace secret;
 
-import std, os, math, crypto;
+import std, os, math, crypto, blake3;
 
 #secret
 sealed struct SecretBytes {
@@ -49,11 +49,15 @@ pure fn len(s: const SecretBytes&) -> i64 { s.len }
 // Narrow explicit escape hatch for passing raw secret bytes into crypto/TLS primitives.
 pure fn expose(s: const SecretBytes&) -> const u8[:] { s.data[..s.len] }
 
-// Barrier-hardened constant-time equality over all 512 bytes + length (hides secret length too).
+// Barrier-first constant-time equality over all 512 bytes + length (zero pre-barrier bools).
 @constant_time
 pure abortfree fn eq(a: const SecretBytes&, b: const SecretBytes&) -> bool {
-    let bytes_same = crypto::ct_eq(a.data[..], b.data[..]);
-    return (ct_mask(bytes_same) & ct_mask(a.len == b.len)) != 0;
+    var diff: u64 = (a.len ^ b.len) as! u64;
+    for k in 0..64 {
+        let i = k * 8;
+        diff |= load_le64(a.data[..], i) ^ load_le64(b.data[..], i);
+    }
+    return (~u64_nz_mask(diff)) != 0;
 }
 
 // Consumes `linear SecretBytes` and wipes all 512 bytes through a compiler barrier.
@@ -95,11 +99,25 @@ fn buf_zeroize(s: SecretBuf&) {
     s.len = 0;
 }
 
-// ---- `53A-SEC-CRYPTO` (SEC-06): Unified Multi-`kid` `KeyRing` & `EnvelopeSeal` (Active + 4 Retired Keys) ----
-// Supersedes fragmented single-key AEAD silos (s3_dr, OIDC GDPR DEK wrapping, Cold-segment AEAD, KMS unwrap)!
-// Wire format: `magic "GFE1"(4) || kid(u32 LE) || salt16(16) || nonce12(12) || ct || tag16` (52 B overhead).
-const ENVELOPE_MAGIC: const u8[:] = "GFE1";
-const KEYRING_MAX_KEYS: i64 = 5; // 1 active + up to 4 retired keys for zero-downtime rotation!
+// ---- `53A-SEC-CRYPTO` + `53C-HYDRO-SECRET-HARDEN`: Sealed Purpose-Tagged `KeyRing`, `GFE2` BLAKE3-SIV-ChaCha20 (CMT-4 + NMR + O(1) Probe) & Master-Key `pwhash` ----
+// - `GFE2` wire format (74 B overhead, zero heap AAD concat):
+//   `magic "GFE2"(4) || kid(u32 LE) || purpose(u8) || flags(u8) || nonce16(16) || siv_tag32(32) || probe16(16) || ct`
+//   - CMT-4: commits to key, kid, purpose, 8B context, nonce16, aad, and plaintext.
+//   - NMR: ChaCha20 nonce12 derived from `siv_tag32[0..12]` (safe even under catastrophic nonce reuse).
+//   - O(1) Probe: `probe16 = BLAKE3_keyed(k_probe, "gfe2.prb\0" || hdr26 || siv_tag32)[0..16]` rejects forged
+//     or wrong-key/wrong-purpose ciphertexts in ~60 ns regardless of ciphertext length.
+// - Backward compatible: `envelope_open` seamlessly opens legacy `GFE1` envelopes when `purpose == KEY_ENVELOPE`.
+const ENVELOPE_MAGIC:    const u8[:] = "GFE1";
+const ENVELOPE_MAGIC_V2: const u8[:] = "GFE2";
+const GFE2_HDR_BYTES:    i64 = 26; // 4 magic + 4 kid + 1 purpose + 1 flags + 16 nonce16
+const GFE2_OVERHEAD:     i64 = 74; // 26 hdr + 32 siv_tag + 16 probe16
+const KEYRING_MAX_KEYS:  i64 = 5;  // 1 active + up to 4 retired keys for zero-downtime rotation!
+
+const KEY_ENVELOPE: u8 = 1;
+const KEY_PWHASH:   u8 = 2;
+const KEY_SESSION:  u8 = 3;
+
+const PWHASH_AAD: const u8[:] = "gfork.pwhash.v1";
 
 struct KeyRingEntry {
     kid:   u32    = 0,
@@ -108,15 +126,33 @@ struct KeyRingEntry {
     #secret key32: u8[32] = [0; 32],
 }
 
-struct KeyRing {
+sealed struct KeyRing {
+    purpose:    u8               = KEY_ENVELOPE,
+    context:    u8[8]            = ['g', 'f', 'o', 'r', 'k', 'e', 'n', 'v'],
     active_kid: u32              = 0,
     next_seq:   u64              = 1,
     count:      i64              = 0,
     keys:       KeyRingEntry[5]  = [KeyRingEntry {}; 5],
 }
 
+fn keyring_new(purpose: u8 = KEY_ENVELOPE, ctx: const u8[:] = "gforkenv") -> KeyRing {
+    var kr = KeyRing {};
+    for i in 0..8 { kr.context[i] = 0; }
+    if purpose < KEY_ENVELOPE || purpose > KEY_SESSION || ctx.len > 8 {
+        kr.purpose = 0; // Fail closed on invalid purpose or overlong context (prevents silent truncation collisions!).
+        return kr;
+    }
+    kr.purpose = purpose;
+    let src = if ctx.len > 0 { ctx } else { "gforkenv" };
+    for i in 0..src.len { kr.context[i] = src[i]; }
+    return kr;
+}
+
+pure fn keyring_purpose(kr: const KeyRing&) -> u8 = kr.purpose;
+pure fn keyring_active_kid(kr: const KeyRing&) -> u32 = kr.active_kid;
+
 fn keyring_add(kr: KeyRing&, kid: u32, key32: const u8[:], make_active: bool = true) -> bool {
-    if kid == 0 || key32.len != 32 { return false; }
+    if kr.purpose < KEY_ENVELOPE || kr.purpose > KEY_SESSION || kid == 0 || key32.len != 32 { return false; }
     for i in 0..kr.count {
         if kr.keys[i].valid && kr.keys[i].kid == kid {
             kr.keys[i].key32[..].copy_from(key32);
@@ -180,37 +216,182 @@ fn keyring_derive_subkey(master32: const u8[:], kid: u32, salt16: const u8[:], s
     return true;
 }
 
-// Seals `plain` + `aad` under `kr.active_kid` with per-object HKDF subkey + random salt16 & nonce12!
-fn envelope_seal(kr: const KeyRing&, aad: const u8[:], plain: const u8[:], out: u8[>..]&) -> bool {
+// Derives 96 bytes `(k_mac[32], k_enc[32], k_probe[32])` via single BLAKE3 keyed XOF bound to `(kid, purpose, ctx8, nonce16)`.
+fn gfe2_derive_keys(master32: const u8[32]&, kid: u32, purpose: u8, ctx8: const u8[8]&, nonce16: const u8[:],
+                    k_mac: u8[32]&, k_enc: u8[32]&, k_probe: u8[32]&) {
+    var msg: u8[38] = [0; 38];
+    msg[0] = 'g'; msg[1] = 'f'; msg[2] = 'e'; msg[3] = '2';
+    msg[4] = '.'; msg[5] = 'k'; msg[6] = 'd'; msg[7] = 'f'; msg[8] = 0;
+    store_le32(msg[..], 9, kid);
+    msg[13] = purpose;
+    msg[14..22].copy_from(ctx8[..]);
+    msg[22..38].copy_from(nonce16[0..16]);
+    var kdf96: u8[96] = [0; 96];
+    blake3::keyed_xof(master32, msg[..], kdf96[..]);
+    k_mac[..].copy_from(kdf96[0..32]);
+    k_enc[..].copy_from(kdf96[32..64]);
+    k_probe[..].copy_from(kdf96[64..96]);
+    secure_zero(kdf96[..]);
+    secure_zero(msg[..]);
+}
+
+// Computes 32B CMT-4 SIV tag committing to `(k_mac, hdr26, len(aad), aad, len(plain), plain)` with 0 heap allocs.
+fn gfe2_compute_siv(k_mac: const u8[32]&, hdr26: const u8[:], aad: const u8[:], plain: const u8[:], tag_out: u8[32]&) {
+    var h = blake3::Hasher {};
+    defer blake3::hasher_zeroize(h);
+    blake3::init_keyed(h, k_mac);
+    blake3::update(h, "gfe2.siv\0");
+    blake3::update(h, hdr26[0..GFE2_HDR_BYTES]);
+    var len_buf: u8[8] = [0; 8];
+    store_le64(len_buf[..], 0, aad.len as! u64);
+    blake3::update(h, len_buf[..]);
+    if aad.len > 0 { blake3::update(h, aad); }
+    store_le64(len_buf[..], 0, plain.len as! u64);
+    blake3::update(h, len_buf[..]);
+    if plain.len > 0 { blake3::update(h, plain); }
+    blake3::finalize(h, tag_out);
+}
+
+// Computes O(1) 16B pre-decryption probe over fixed 58B `(hdr26 || siv_tag32)`.
+fn gfe2_compute_probe(k_probe: const u8[32]&, hdr26: const u8[:], siv_tag32: const u8[:], probe_out: u8[16]&) {
+    var msg: u8[67] = [0; 67];
+    defer secure_zero(msg[..]);
+    msg[0] = 'g'; msg[1] = 'f'; msg[2] = 'e'; msg[3] = '2';
+    msg[4] = '.'; msg[5] = 'p'; msg[6] = 'r'; msg[7] = 'b'; msg[8] = 0;
+    msg[9..35].copy_from(hdr26[0..GFE2_HDR_BYTES]);
+    msg[35..67].copy_from(siv_tag32[0..32]);
+    var full = blake3::keyed_hash(k_probe, msg[..]);
+    defer secure_zero(full[..]);
+    probe_out[..].copy_from(full[0..16]);
+}
+
+fn gfe2_seal_for_purpose(kr: const KeyRing&, expected_purpose: u8, nonce16: const u8[:],
+                         aad: const u8[:], plain: const u8[:], out: u8[>..]&) -> bool {
+    if kr.purpose != expected_purpose || nonce16.len != 16 || plain.len > crypto::CHACHA20_MAX_LEN { return false; }
     let slot = keyring_find_slot(kr, kr.active_kid);
     if slot < 0 { return false; }
-    var salt16: u8[16] = [0; 16];
-    var nonce12: u8[12] = [0; 12];
-    if !random_bytes(salt16[..]) || !random_bytes(nonce12[..]) { return false; }
-    var subkey: u8[32] = [0; 32];
-    defer secure_zero(subkey[..]);
-    if !keyring_derive_subkey(kr.keys[slot].key32[..], kr.active_kid, salt16[..], subkey) { return false; }
 
-    var hdr: u8[36] = [0; 36];
-    hdr[0] = 'G'; hdr[1] = 'F'; hdr[2] = 'E'; hdr[3] = '1';
+    var k_mac: u8[32] = [0; 32];
+    var k_enc: u8[32] = [0; 32];
+    var k_probe: u8[32] = [0; 32];
+    defer { secure_zero(k_mac[..]); secure_zero(k_enc[..]); secure_zero(k_probe[..]); }
+    gfe2_derive_keys(kr.keys[slot].key32, kr.active_kid, kr.purpose, kr.context, nonce16, k_mac, k_enc, k_probe);
+
+    var hdr: u8[26] = [0; 26];
+    hdr[0] = 'G'; hdr[1] = 'F'; hdr[2] = 'E'; hdr[3] = '2';
     store_le32(hdr[..], 4, kr.active_kid);
-    hdr[8..24].copy_from(salt16[..]);
-    hdr[24..36].copy_from(nonce12[..]);
-    var full_aad: u8[>..] = [];
-    full_aad.append(hdr[..]);
-    full_aad.append(aad);
+    hdr[8] = kr.purpose;
+    hdr[9] = 0;
+    hdr[10..26].copy_from(nonce16[0..16]);
+
+    var siv_tag: u8[32] = [0; 32];
+    var probe16: u8[16] = [0; 16];
+    defer { secure_zero(siv_tag[..]); secure_zero(probe16[..]); }
+    gfe2_compute_siv(k_mac, hdr[..], aad, plain, siv_tag);
+    gfe2_compute_probe(k_probe, hdr[..], siv_tag[..], probe16);
 
     let start = out.len;
-    out.append(hdr[..]);
-    if !crypto::chacha20_poly1305_seal(subkey[..], nonce12[..], full_aad[..], plain, out) {
-        out.resize(start, 0);
-        return false;
+    out.resize(start + GFE2_OVERHEAD + plain.len, 0);
+    out[start..start + GFE2_HDR_BYTES].copy_from(hdr[..]);
+    out[start + GFE2_HDR_BYTES..start + GFE2_HDR_BYTES + 32].copy_from(siv_tag[..]);
+    out[start + GFE2_HDR_BYTES + 32..start + GFE2_OVERHEAD].copy_from(probe16[..]);
+    if plain.len > 0 {
+        crypto::chacha20_xor(k_enc[..], 1, siv_tag[0..12], plain, out[start + GFE2_OVERHEAD..start + GFE2_OVERHEAD + plain.len]);
     }
     return true;
 }
 
-// Opens a `GFE1` envelope using active OR any retired `kid` in `kr` (returns `(used_kid, ok)`).
+fn gfe2_probe_for_purpose(kr: const KeyRing&, expected_purpose: u8, env_bytes: const u8[:]) -> u32, bool {
+    if kr.purpose != expected_purpose || env_bytes.len < GFE2_OVERHEAD { return 0, false; }
+    if env_bytes[0..4] != ENVELOPE_MAGIC_V2 { return 0, false; }
+    if env_bytes[8] != expected_purpose || env_bytes[9] != 0 { return 0, false; }
+    let kid = load_le32(env_bytes, 4) as! u32;
+    let slot = keyring_find_slot(kr, kid);
+    if slot < 0 { return 0, false; }
+
+    var k_mac: u8[32] = [0; 32];
+    var k_enc: u8[32] = [0; 32];
+    var k_probe: u8[32] = [0; 32];
+    defer { secure_zero(k_mac[..]); secure_zero(k_enc[..]); secure_zero(k_probe[..]); }
+    gfe2_derive_keys(kr.keys[slot].key32, kid, kr.purpose, kr.context, env_bytes[10..26], k_mac, k_enc, k_probe);
+
+    var expected_probe: u8[16] = [0; 16];
+    defer secure_zero(expected_probe[..]);
+    gfe2_compute_probe(k_probe, env_bytes[0..GFE2_HDR_BYTES], env_bytes[GFE2_HDR_BYTES..GFE2_HDR_BYTES + 32], expected_probe);
+    if !crypto::ct_eq(expected_probe[..], env_bytes[GFE2_HDR_BYTES + 32..GFE2_OVERHEAD]) {
+        return 0, false;
+    }
+    return kid, true;
+}
+
+fn gfe2_open_for_purpose(kr: const KeyRing&, expected_purpose: u8, aad: const u8[:],
+                         env_bytes: const u8[:], out: u8[>..]&) -> u32, bool {
+    if kr.purpose != expected_purpose || env_bytes.len < GFE2_OVERHEAD { return 0, false; }
+    if env_bytes[0..4] != ENVELOPE_MAGIC_V2 { return 0, false; }
+    if env_bytes[8] != expected_purpose || env_bytes[9] != 0 { return 0, false; }
+    let kid = load_le32(env_bytes, 4) as! u32;
+    let slot = keyring_find_slot(kr, kid);
+    if slot < 0 { return 0, false; }
+
+    var k_mac: u8[32] = [0; 32];
+    var k_enc: u8[32] = [0; 32];
+    var k_probe: u8[32] = [0; 32];
+    defer { secure_zero(k_mac[..]); secure_zero(k_enc[..]); secure_zero(k_probe[..]); }
+    gfe2_derive_keys(kr.keys[slot].key32, kid, kr.purpose, kr.context, env_bytes[10..26], k_mac, k_enc, k_probe);
+
+    // O(1) ~60 ns pre-decryption probe rejects forged/wrong-key headers before decrypting multi-MiB payloads!
+    let siv_in = env_bytes[GFE2_HDR_BYTES..GFE2_HDR_BYTES + 32];
+    var expected_probe: u8[16] = [0; 16];
+    defer secure_zero(expected_probe[..]);
+    gfe2_compute_probe(k_probe, env_bytes[0..GFE2_HDR_BYTES], siv_in, expected_probe);
+    if !crypto::ct_eq(expected_probe[..], env_bytes[GFE2_HDR_BYTES + 32..GFE2_OVERHEAD]) {
+        return 0, false;
+    }
+
+    let ct = env_bytes[GFE2_OVERHEAD..];
+    if ct.len > crypto::CHACHA20_MAX_LEN { return 0, false; }
+    let start = out.len;
+    out.resize(start + ct.len, 0);
+    if ct.len > 0 {
+        crypto::chacha20_xor(k_enc[..], 1, siv_in[0..12], ct, out[start..start + ct.len]);
+    }
+    var siv_calc: u8[32] = [0; 32];
+    defer secure_zero(siv_calc[..]);
+    gfe2_compute_siv(k_mac, env_bytes[0..GFE2_HDR_BYTES], aad, out[start..start + ct.len], siv_calc);
+    if !crypto::ct_eq(siv_calc[..], siv_in) {
+        if ct.len > 0 { secure_zero(out[start..start + ct.len]); }
+        out.resize(start, 0);
+        return 0, false;
+    }
+    return kid, true;
+}
+
+// 95% default: seals `plain` + `aad` under `kr.active_kid` (`KEY_ENVELOPE`) with GFE2 BLAKE3-SIV-ChaCha20 & CSPRNG nonce16.
+fn envelope_seal(kr: const KeyRing&, aad: const u8[:], plain: const u8[:], out: u8[>..]&) -> bool {
+    if kr.purpose != KEY_ENVELOPE { return false; }
+    var nonce16: u8[16] = [0; 16];
+    defer secure_zero(nonce16[..]);
+    if !random_bytes(nonce16[..]) { return false; }
+    return gfe2_seal_for_purpose(kr, KEY_ENVELOPE, nonce16[..], aad, plain, out);
+}
+
+// 5% explicit unblock: deterministic SIV seal with caller-supplied `nonce16` (safe against nonce reuse by SIV construction).
+fn envelope_seal_nonce16(kr: const KeyRing&, nonce16: const u8[:], aad: const u8[:], plain: const u8[:], out: u8[>..]&) -> bool {
+    return gfe2_seal_for_purpose(kr, KEY_ENVELOPE, nonce16, aad, plain, out);
+}
+
+// O(1) ~60 ns pre-decryption probe over `GFE2` header + tag (rejects wrong key/purpose/context/forged prefix without decrypting).
+fn envelope_probe(kr: const KeyRing&, env_bytes: const u8[:]) -> u32, bool {
+    return gfe2_probe_for_purpose(kr, KEY_ENVELOPE, env_bytes);
+}
+
+// Opens a `GFE2` (or legacy `GFE1`) envelope using active OR any retired `kid` in `kr` (`KEY_ENVELOPE`).
 fn envelope_open(kr: const KeyRing&, aad: const u8[:], env_bytes: const u8[:], out: u8[>..]&) -> u32, bool {
+    if kr.purpose != KEY_ENVELOPE || env_bytes.len < 4 { return 0, false; }
+    if env_bytes[0..4] == ENVELOPE_MAGIC_V2 {
+        return gfe2_open_for_purpose(kr, KEY_ENVELOPE, aad, env_bytes, out);
+    }
+    // Legacy `GFE1` read-only backward compatibility.
     if env_bytes.len < 52 || env_bytes[0..4] != ENVELOPE_MAGIC { return 0, false; }
     let kid = load_le32(env_bytes, 4) as! u32;
     let slot = keyring_find_slot(kr, kid);
@@ -227,6 +408,45 @@ fn envelope_open(kr: const KeyRing&, aad: const u8[:], env_bytes: const u8[:], o
         return 0, false;
     }
     return kid, true;
+}
+
+// ---- Master-Key-Encrypted Rotatable Password Hashing (`KEY_PWHASH`, libhydrogen2 pattern) ----
+// Stored password records are `GFE2`-encrypted PBKDF2-HMAC-SHA256 PHC strings under a `KEY_PWHASH` `KeyRing`:
+// - Offline database dump cannot be cracked without the server master key.
+// - `pwhash_reencrypt` rotates stored records to `kr.active_kid` offline without knowing user plaintext passwords.
+fn pwhash_create(kr: const KeyRing&, password: const u8[:], out: u8[>..]&, rounds: i64 = 100000) -> bool {
+    if kr.purpose != KEY_PWHASH || rounds < 100000 || rounds > 5000000 { return false; }
+    if keyring_find_slot(kr, kr.active_kid) < 0 { return false; }
+    var salt16: u8[16] = [0; 16];
+    var nonce16: u8[16] = [0; 16];
+    defer { secure_zero(salt16[..]); secure_zero(nonce16[..]); }
+    if !random_bytes(salt16[..]) || !random_bytes(nonce16[..]) { return false; }
+    var phc: u8[>..] = [];
+    defer secure_zero(phc[..]);
+    if !crypto::password_hash_pbkdf2(password, salt16[..], rounds, phc) { return false; }
+    return gfe2_seal_for_purpose(kr, KEY_PWHASH, nonce16[..], PWHASH_AAD, phc[..], out);
+}
+
+fn pwhash_verify(kr: const KeyRing&, password: const u8[:], stored: const u8[:]) -> u32, bool {
+    if kr.purpose != KEY_PWHASH { return 0, false; }
+    var phc: u8[>..] = [];
+    defer secure_zero(phc[..]);
+    let kid, ok_open = gfe2_open_for_purpose(kr, KEY_PWHASH, PWHASH_AAD, stored, phc);
+    if !ok_open { return 0, false; }
+    if !crypto::password_verify_pbkdf2(password, phc[..]) { return 0, false; }
+    return kid, true;
+}
+
+fn pwhash_reencrypt(kr: const KeyRing&, stored: const u8[:], out: u8[>..]&) -> bool {
+    if kr.purpose != KEY_PWHASH { return false; }
+    var phc: u8[>..] = [];
+    defer secure_zero(phc[..]);
+    let _, ok_open = gfe2_open_for_purpose(kr, KEY_PWHASH, PWHASH_AAD, stored, phc);
+    if !ok_open { return false; }
+    var nonce16: u8[16] = [0; 16];
+    defer secure_zero(nonce16[..]);
+    if !random_bytes(nonce16[..]) { return false; }
+    return gfe2_seal_for_purpose(kr, KEY_PWHASH, nonce16[..], PWHASH_AAD, phc[..], out);
 }
 
 // ---- Track 39B-F*: HACL*-Style Opaque Constant-Time Scalar (`#secret sealed struct SecretU64`) ----

@@ -6,7 +6,7 @@
 //   - HTTP/1.1 (`KnownHeaders`, `BodyPort`, `ChunkPort`, `gzip`) + HTTP/2 (`H2Req`, `H2_DATA` buffering,
 //     `WINDOW_UPDATE`, multiplexed H2 SSE) + optional TLS 1.3 ALPN/kTLS (`--tls-cert`/`--tls-key`)
 //   - Async SQLite WAL `writer_actor` with Linux `eventfd` wakeup (zero busy-spin) & Tier-1 `GOOSE_DEV_LISTEN_FD` handoff.
-import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, blake3, sim, storage_sim, gfork_core, crypto, tls_crypto, log, metrics, gzip, zstd, brotli, sqlite, slot_pool, dictionary, json;
+import std, os, fs, http, http_io, io_ring, ilp, sse, ws, binary, blake3, sim, storage_sim, gfork_core, crypto, secret, tls_crypto, log, metrics, gzip, zstd, brotli, sqlite, slot_pool, dictionary, json;
 
 namespace web_rt;
 
@@ -3207,10 +3207,15 @@ fn signals<T>(c: Ctx&, out: T&, param_name: const u8[:] = "", strict: bool = tru
     return sse::signals<T>(ctx_method(c), ctx_query(c), ctx_body(c), out, c.scratch, param_name, strict);
 }
 
-fn hash_password(c: Ctx&, pw: const u8[:], salt: const u8[:], iters: i64) -> const u8[:] {
+// `53C-HYDRO-SECRET-HARDEN`: Master-key-encrypted rotatable password hashing (retires legacy unencrypted `crypto::password_hash`).
+fn pwhash_create(c: Ctx&, kr: const secret::KeyRing&, pw: const u8[:], rounds: i64 = 100000) -> const u8[:], bool {
     c.scratch.clear();
-    crypto::password_hash(pw, salt, iters, c.scratch);
-    return c.scratch[..];
+    let ok = secret::pwhash_create(kr, pw, c.scratch, rounds);
+    return c.scratch[..], ok;
+}
+
+fn pwhash_verify(kr: const secret::KeyRing&, pw: const u8[:], stored: const u8[:]) -> u32, bool {
+    return secret::pwhash_verify(kr, pw, stored);
 }
 
 fn jwt_sign(c: Ctx&, payload: const u8[:], secret: const u8[:]) -> const u8[:] {

@@ -3013,6 +3013,12 @@ static GS_INLINE void gs_ct_zero_u64(uint64_t *p) {
     _ReadWriteBarrier();
 #endif
 }
+static GS_INLINE void gs_secure_zero_elems(void *p, int64_t n, int64_t elem_sz) {
+    if (p && n > 0 && n <= INT64_MAX / elem_sz) gs_secure_zero(p, n * elem_sz);
+}
+static GS_INLINE void gs_secure_zero_i16(int16_t *p, int64_t n) { gs_secure_zero_elems((void *)p, n, (int64_t)sizeof(int16_t)); }
+static GS_INLINE void gs_secure_zero_u32(uint32_t *p, int64_t n) { gs_secure_zero_elems((void *)p, n, (int64_t)sizeof(uint32_t)); }
+static GS_INLINE void gs_secure_zero_u64(uint64_t *p, int64_t n) { gs_secure_zero_elems((void *)p, n, (int64_t)sizeof(uint64_t)); }
 
 )GSRT"
 R"GSRT(/* Stage 37C-Perf: Optimization barriers, LLVM-MCA loop markers, and opt-in
@@ -9947,14 +9953,19 @@ static GS_INLINE void gs_v32_copy(const void *src, void *dst) { memcpy(dst, src,
 )GSRT"
 R"GSRT(/* --- Scalar GF(2) carryless multiply (clmul64) & BMI2 pext/pdep --- */
 static GS_INLINE uint64_t gs_clmul64_sw(uint64_t a, uint64_t b) {
-    if (b == ~0ULL) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__CPPGM__)
+    if (__builtin_constant_p(b) && b == ~0ULL) {
         a ^= a << 1; a ^= a << 2; a ^= a << 4;
         a ^= a << 8; a ^= a << 16; a ^= a << 32;
         return a;
     }
-    uint64_t r = 0;
+#endif
+    uint64_t r = 0, av = a, bv = gs_ct_barrier_u64(b);
     for (int i = 0; i < 64; i++) {
-        if ((b >> i) & 1ULL) r ^= (a << i);
+        uint64_t m = 0ULL - gs_ct_barrier_u64(bv & 1ULL);
+        r ^= av & m;
+        av <<= 1;
+        bv >>= 1;
     }
     return r;
 }

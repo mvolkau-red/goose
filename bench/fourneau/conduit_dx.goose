@@ -4,7 +4,7 @@
 //               + `#view` (`ArticleCountView`) + loop-free `#query` (`q_article_stats`) + `JunctionStore` bitmap favorites.
 //   - 15% Workflow: `#sm::machine` (`AuthSession` pure decider/evolver) + CALM Concern #8 monotone pruning (`flow`).
 //   - 20% Freehand: Zero-alloc `json::format_string` Conduit feed/CRUD/SSR + Dragrace routes (`0.0%` tax vs `server.goose`).
-import std, app, comptime, json, html, time, binary, sim, storage_sim, gfork_core, gfork_kv, gfork_records, gfork_views, gfork_query, gfork_stream, flow, web_routes;
+import std, app, comptime, crypto, json, html, time, binary, sim, storage_sim, gfork_core, gfork_kv, gfork_records, gfork_views, gfork_query, gfork_stream, flow, web_routes;
 import gfork_sm from "../../packages/gfork_sm";
 #insert #run app::wire([sm::p(), gfork_records::p(), gfork_views::p(), gfork_query::p(), web::p()], BUILD_MODE, "fused");
 
@@ -416,7 +416,8 @@ fn write_article_json(ar: i64, viewer_row: i64, with_body: bool, out: u8[>..]&) 
         G_LSN += 1; r.set_gfork_lsn(G_LSN);
         r.json(200) { out => format(out, "{\"revoked\":true,\"lsn\":", G_LSN, "}"); }; return;
     }
-    let _ = r.hash_password("s3cr3t!", "salt42", 4);
+    var pw_h: u8[>..] = [];
+    crypto::password_hash("s3cr3t!", "salt42", 4, pw_h);
     let tok = r.jwt_sign("{\"sub\":\"bench@fourneau.dev\"}", JWT_SECRET);
     G_LSN += 1; r.set_gfork_lsn(G_LSN);
     r.json(201) { out =>

@@ -11,6 +11,16 @@ import base64;
 
 namespace crypto;
 
+pure extern fn ct_barrier_u64(x: u64) -> u64 = "gs_ct_barrier_u64";
+extern fn secure_zero_u32_raw(p: u32&, n: i64) = "gs_secure_zero_u32";
+
+@constant_time("strict")
+pure abortfree fn ct_u64_nz_mask(x: u64) -> u64 {
+    let v = ct_barrier_u64(x);
+    let nz = (v | (0 - v)) >> 63;
+    return 0 - ct_barrier_u64(nz);
+}
+
 const SHA256_IV: u32[8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -27,7 +37,7 @@ const SHA256_K: u32[64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-pure fn sha256_block(h0: u32[8], blk: const u8[:], off: i64) -> u32[8] {
+fn sha256_block(h0: u32[8], blk: const u8[:], off: i64) -> u32[8] {
     var h = h0;
     var w: u32[64] = [0; 64];
     for i in 0..16 {
@@ -52,10 +62,11 @@ pure fn sha256_block(h0: u32[8], blk: const u8[:], off: i64) -> u32[8] {
     }
     h[0] += a; h[1] += b; h[2] += c; h[3] += d;
     h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    secure_zero_u32_raw(w[0], 64);
     return h;
 }
 
-pure fn sha256_finish(h0: u32[8], msg: const u8[:], total_len: i64) -> u8[32] {
+fn sha256_finish(h0: u32[8], msg: const u8[:], total_len: i64) -> u8[32] {
     var h = h0;
     var off: i64 = 0;
     while off + 64 <= msg.len {
@@ -73,6 +84,7 @@ pure fn sha256_finish(h0: u32[8], msg: const u8[:], total_len: i64) -> u8[32] {
     }
     h = sha256_block(h, tail[..], 0);
     if total_blk == 128 { h = sha256_block(h, tail[..], 64); }
+    secure_zero(tail[..]);
 
     var out: u8[32] = [0; 32];
     for i in 0..8 {
@@ -81,11 +93,12 @@ pure fn sha256_finish(h0: u32[8], msg: const u8[:], total_len: i64) -> u8[32] {
         out[i * 4 + 2] = ((h[i] >> 8) & 255) as! u8;
         out[i * 4 + 3] = (h[i] & 255) as! u8;
     }
+    secure_zero_u32_raw(h[0], 8);
     return out;
 }
 
 // Computes raw 32-byte SHA-256 digest of `msg`.
-pure fn sha256(msg: const u8[:]) -> u8[32] {
+fn sha256(msg: const u8[:]) -> u8[32] {
     return sha256_finish(SHA256_IV, msg, msg.len);
 }
 
@@ -155,7 +168,7 @@ fn sha256_hex(msg: const u8[:], out: u8[>..]&) {
     to_hex(d[..], out);
 }
 
-// Constant-time byte-slice equality (8-byte SWAR XOR + overlapping tail word + barrier `ct_mask`).
+// Constant-time byte-slice equality (8-byte SWAR XOR + overlapping tail word + barrier-first mask).
 @constant_time
 pure abortfree fn ct_eq(a: const u8[:], b: const u8[:]) -> bool {
     if a.len != b.len { return false; }
@@ -167,11 +180,11 @@ pure abortfree fn ct_eq(a: const u8[:], b: const u8[:]) -> bool {
             i += 8;
         }
         diff64 |= load_le64(a, a.len - 8) ^ load_le64(b, a.len - 8);
-        return ct_mask(diff64 == 0) != 0;
+        return (~ct_u64_nz_mask(diff64)) != 0;
     }
     var diff8: u64 = 0;
     for i in 0..a.len { diff8 |= a[i] ^ b[i]; }
-    return ct_mask(diff8 == 0) != 0;
+    return (~ct_u64_nz_mask(diff8)) != 0;
 }
 
 // Precomputed HMAC-SHA256 key midstate (eliminates 2 SHA-256 compression blocks per verify!).
@@ -180,11 +193,12 @@ sealed struct HmacSha256Key {
     opad_h: u32[8] = SHA256_IV,
 }
 
-pure fn hmac_sha256_key(key: const u8[:]) -> HmacSha256Key {
+fn hmac_sha256_key(key: const u8[:]) -> HmacSha256Key {
     var kblk: u8[64] = [0; 64];
     if key.len > 64 {
-        let kh = sha256(key);
+        var kh = sha256(key);
         for i in 0..32 { kblk[i] = kh[i]; }
+        secure_zero(kh[..]);
     } else {
         for i in 0..key.len { kblk[i] = key[i]; }
     }
@@ -198,7 +212,15 @@ pure fn hmac_sha256_key(key: const u8[:]) -> HmacSha256Key {
         ipad_h: sha256_block(SHA256_IV, ipad[..], 0),
         opad_h: sha256_block(SHA256_IV, opad[..], 0),
     };
+    secure_zero(kblk[..]);
+    secure_zero(ipad[..]);
+    secure_zero(opad[..]);
     return res;
+}
+
+fn hmac_sha256_key_zeroize(k: HmacSha256Key&) {
+    secure_zero_u32_raw(k.ipad_h[0], 8);
+    secure_zero_u32_raw(k.opad_h[0], 8);
 }
 
 // `53A-SEC-P0` (WEB-05): Zero-alloc streaming HMAC-SHA256 using precomputed `HmacSha256Key` midstate!
@@ -211,18 +233,21 @@ fn hmac_sha256_update(st: Sha256&, data: const u8[:]) {
 }
 
 fn hmac_sha256_final(k: const HmacSha256Key&, st: const Sha256&) -> u8[32] {
-    let ih = sha256_final(st);
+    var ih = sha256_final(st);
+    defer secure_zero(ih[..]);
     return sha256_finish(k.opad_h, ih[..], 96);
 }
 
-pure fn hmac_sha256_with_key(k: const HmacSha256Key&, msg: const u8[:]) -> u8[32] {
-    let ih = sha256_finish(k.ipad_h, msg, 64 + msg.len);
+fn hmac_sha256_with_key(k: const HmacSha256Key&, msg: const u8[:]) -> u8[32] {
+    var ih = sha256_finish(k.ipad_h, msg, 64 + msg.len);
+    defer secure_zero(ih[..]);
     return sha256_finish(k.opad_h, ih[..], 96);
 }
 
 // RFC 2104 HMAC-SHA256 (zero heap allocations).
-pure fn hmac_sha256(key: const u8[:], msg: const u8[:]) -> u8[32] {
-    let hk = hmac_sha256_key(key);
+fn hmac_sha256(key: const u8[:], msg: const u8[:]) -> u8[32] {
+    var hk = hmac_sha256_key(key);
+    defer hmac_sha256_key_zeroize(hk);
     return hmac_sha256_with_key(hk, msg);
 }
 
@@ -251,7 +276,8 @@ pure fn b64url_encode32(mac: const u8[32]&) -> u8[43] {
 
 // Signs an HS256 JWT (`header.payload.sig`) for Conduit authentication.
 fn jwt_sign_hs256(payload_json: const u8[:], secret: const u8[:], out: u8[>..]&) {
-    let hk = hmac_sha256_key(secret);
+    var hk = hmac_sha256_key(secret);
+    defer hmac_sha256_key_zeroize(hk);
     jwt_sign_hs256_key(payload_json, hk, out);
 }
 
@@ -386,7 +412,8 @@ fn jwt_verify_hs256_key(token: const u8[:], key: const HmacSha256Key&, payload_o
 
 // Verifies an HS256 JWT signature in constant time and decodes its JSON payload into `payload_out`.
 fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], payload_out: u8[>..]&) -> bool {
-    let hk = hmac_sha256_key(secret);
+    var hk = hmac_sha256_key(secret);
+    defer hmac_sha256_key_zeroize(hk);
     return jwt_verify_hs256_key(token, hk, payload_out);
 }
 
@@ -394,8 +421,10 @@ fn jwt_verify_hs256(token: const u8[:], secret: const u8[:], payload_out: u8[>..
 fn password_hash(password: const u8[:], salt: const u8[:], rounds: i64, out: u8[>..]&)
     requires rounds >= 1
 {
-    let hk = hmac_sha256_key(salt);
+    var hk = hmac_sha256_key(salt);
+    defer hmac_sha256_key_zeroize(hk);
     var cur = hmac_sha256_with_key(hk, password);
+    defer secure_zero(cur[..]);
     var r: i64 = 1;
     while r < rounds {
         cur = hmac_sha256_with_key(hk, cur[..]);
@@ -418,7 +447,8 @@ fn password_verify(password: const u8[:], stored: const u8[:], rounds: i64) -> b
 // RFC 2898 PBKDF2-HMAC-SHA256 (`53A-SEC-CRYPTO` AUTH-05): standard password-based KDF (PHC format).
 fn pbkdf2_hmac_sha256(password: const u8[:], salt: const u8[:], rounds: i64, dk_out: u8[32]&) -> bool {
     if rounds < 1 || salt.len == 0 { return false; }
-    let hk = hmac_sha256_key(password);
+    var hk = hmac_sha256_key(password);
+    defer hmac_sha256_key_zeroize(hk);
     var msg: u8[>..] = [];
     msg.append(salt);
     msg.push(0); msg.push(0); msg.push(0); msg.push(1);
@@ -510,7 +540,8 @@ fn hkdf_expand(prk: const u8[:], info: const u8[:], out_len: i64, out: u8[>..]&)
 }
 
 fn hkdf_sha256(salt: const u8[:], ikm: const u8[:], info: const u8[:], out_len: i64, out: u8[>..]&) -> bool {
-    let prk = hkdf_extract(salt, ikm);
+    var prk = hkdf_extract(salt, ikm);
+    defer secure_zero(prk[..]);
     return hkdf_expand(prk[..], info, out_len, out);
 }
 
@@ -908,7 +939,7 @@ abortfree fn poly1305_finish(st: const Poly1305&) -> u8[16] {
     let g0, gc0 = add_carry(r0, 5, 0);
     let g1, gc1 = add_carry(r1, 0, gc0);
     let g2 = r2 + gc1;
-    let mask = ct_mask((g2 >> 2) != 0);
+    let mask = ct_u64_nz_mask(g2 >> 2);
     let nmask = ~mask;
     let f0 = (r0 & nmask) | (g0 & mask);
     let f1 = (r1 & nmask) | (g1 & mask);

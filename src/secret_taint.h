@@ -219,6 +219,14 @@ struct SecretTaintChecker {
                 for (auto ft : vf)
                     if (TypeHasMutableRefOrSlice(ft, depth + 1)) return true;
         }
+        if (t->kind == TY_VARIANT && t->var && t->var->adt && t->var->adt->enu && t->var->adt->enu->en) {
+            auto te = t->var->adt->enu;
+            int vi = te->en->VariantIndex(t->var->variant);
+            if (te->inst && vi >= 0 && (size_t)vi < te->inst->vftypes.size()) {
+                for (auto ft : te->inst->vftypes[vi])
+                    if (TypeHasMutableRefOrSlice(ft, depth + 1)) return true;
+            }
+        }
         return false;
     }
 
@@ -608,12 +616,15 @@ struct SecretTaintChecker {
                 add_field_dep(dst_v, it->first.second, cur_sp, fd, changed);
             }
         };
-        auto record_alias_sources = [&](const VarDef *dst_v, Node *init_n) {
+        auto record_alias_sources = [&](const VarDef *dst_v, Node *init_n, bool &changed) {
             if (!dst_v || !init_n || !TypeHasMutableRefOrSlice(dst_v->type)) return;
             auto add_src = [&](const VarDef *src_v) {
                 if (!src_v || src_v == dst_v) return;
                 auto &vec = alias_targets[dst_v];
-                if (std::find(vec.begin(), vec.end(), src_v) == vec.end()) vec.push_back(src_v);
+                if (std::find(vec.begin(), vec.end(), src_v) == vec.end()) {
+                    vec.push_back(src_v);
+                    changed = true;
+                }
             };
             function<void(Node *)> collect_src = [&](Node *x) {
                 if (!x) return;
@@ -1058,7 +1069,7 @@ struct SecretTaintChecker {
                         for (size_t i = 0; i < vd->defs.size(); i++) {
                             if (dsec) add_var_dep(vd->defs[i], cur_sp, DEP_SECRET, changed);
                             if (i < vd->inits.size()) {
-                                record_alias_sources(vd->defs[i], vd->inits[i]);
+                                record_alias_sources(vd->defs[i], vd->inits[i], changed);
                                 if (auto id = Is<Ident>(vd->inits[i]); id && id->vdef && vd->defs[i])
                                     copy_var_deps(id->vdef, vd->defs[i], cur_sp, changed);
                                 if (auto sl = Is<StructLit>(vd->inits[i]); sl && vd->defs[i] &&
@@ -1081,8 +1092,10 @@ struct SecretTaintChecker {
                         }
                     }
                 } else if (auto a = Is<Assign>(n)) {
-                    if (!a->pointee) {
-                        if (auto rv = RootVarOf(a->lval)) record_alias_sources(rv, a->rhs);
+                    const TypeExpr *wt = a->lval ? a->lval->exprtype : nullptr;
+                    if (a->pointee && wt && wt->kind == TY_REF && wt->ref) wt = wt->ref->sub;
+                    if (wt && TypeHasMutableRefOrSlice(wt)) {
+                        if (auto rv = RootVarOf(a->lval)) record_alias_sources(rv, a->rhs, changed);
                     }
                     if (auto id = Is<Ident>(a->rhs); id && id->vdef) {
                         if (auto lid = Is<Ident>(a->lval); lid && lid->vdef)

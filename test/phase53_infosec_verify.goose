@@ -1001,8 +1001,8 @@ fn main() {
     // Section G: Remaining Security Mutants (M4..M6, M10..M12) + TLA+ / `@spec` Closure
     // ========================================================================
     {
-        // M4: `secret::KeyRing` tampered `GFE1` envelope
-        var kr = secret::KeyRing {};
+        // M4: `secret::KeyRing` tampered `GFE2` envelope
+        var kr = secret::keyring_new();
         var k32: u8[32] = [0x77; 32];
         assert(secret::keyring_add(kr, 1, k32[..], true));
         var env: u8[>..] = [];

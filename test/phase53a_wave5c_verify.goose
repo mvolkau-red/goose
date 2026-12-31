@@ -175,7 +175,7 @@ fn test_2_sec_taint_cpp_and_hygiene_gates() {
 
 fn test_3_sec_crypto_keyring_scrypt_pbkdf2_cached_pkey() {
     // 3a. Unified `secret::KeyRing` + `EnvelopeSeal` multi-`kid` rotation + AAD tamper rejection!
-    var kr = secret::KeyRing {};
+    var kr = secret::keyring_new();
     let k1: u8[32] = [0x11; 32];
     let k2: u8[32] = [0x22; 32];
     assert(secret::keyring_add(kr, 1, k1[..], true));
@@ -198,7 +198,7 @@ fn test_3_sec_crypto_keyring_scrypt_pbkdf2_cached_pkey() {
         var kx: u8[32] = [rk as! u8; 32];
         assert(secret::keyring_add(kr, rk as! u32, kx[..], true));
     }
-    assert(kr.active_kid == 6);
+    assert(secret::keyring_active_kid(kr) == 6);
     var pt_ev: u8[>..] = [];
     let _, ok_ev1 = secret::envelope_open(kr, "tenant=7", env1[..], pt_ev);
     assert(!ok_ev1); // oldest retired kid=1 was evicted!

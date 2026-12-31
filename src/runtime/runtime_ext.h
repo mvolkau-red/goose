@@ -1013,14 +1013,19 @@ static GS_INLINE void gs_v32_copy(const void *src, void *dst) { memcpy(dst, src,
 
 /* --- Scalar GF(2) carryless multiply (clmul64) & BMI2 pext/pdep --- */
 static GS_INLINE uint64_t gs_clmul64_sw(uint64_t a, uint64_t b) {
-    if (b == ~0ULL) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__CPPGM__)
+    if (__builtin_constant_p(b) && b == ~0ULL) {
         a ^= a << 1; a ^= a << 2; a ^= a << 4;
         a ^= a << 8; a ^= a << 16; a ^= a << 32;
         return a;
     }
-    uint64_t r = 0;
+#endif
+    uint64_t r = 0, av = a, bv = gs_ct_barrier_u64(b);
     for (int i = 0; i < 64; i++) {
-        if ((b >> i) & 1ULL) r ^= (a << i);
+        uint64_t m = 0ULL - gs_ct_barrier_u64(bv & 1ULL);
+        r ^= av & m;
+        av <<= 1;
+        bv >>= 1;
     }
     return r;
 }

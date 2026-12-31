@@ -206,7 +206,7 @@ fn verify_oidc_cap_secret_ws_html_sm() {
     var rng = cap::sub_rng(rcap, 999);
     assert(cap::rng_u64(rng) != 0);
 
-    var kr = secret::KeyRing {};
+    var kr = secret::keyring_new();
     defer secret::keyring_zeroize(kr);
     let k32: u8[32] = [0x3C; 32];
     assert(secret::keyring_add(kr, 1, k32[..], true));

@@ -2839,6 +2839,12 @@ static GS_INLINE void gs_ct_zero_u64(uint64_t *p) {
     _ReadWriteBarrier();
 #endif
 }
+static GS_INLINE void gs_secure_zero_elems(void *p, int64_t n, int64_t elem_sz) {
+    if (p && n > 0 && n <= INT64_MAX / elem_sz) gs_secure_zero(p, n * elem_sz);
+}
+static GS_INLINE void gs_secure_zero_i16(int16_t *p, int64_t n) { gs_secure_zero_elems((void *)p, n, (int64_t)sizeof(int16_t)); }
+static GS_INLINE void gs_secure_zero_u32(uint32_t *p, int64_t n) { gs_secure_zero_elems((void *)p, n, (int64_t)sizeof(uint32_t)); }
+static GS_INLINE void gs_secure_zero_u64(uint64_t *p, int64_t n) { gs_secure_zero_elems((void *)p, n, (int64_t)sizeof(uint64_t)); }
 
 /* Stage 37C-Perf: Optimization barriers, LLVM-MCA loop markers, and opt-in
    `-DGS_ALLOC_PROF=1` bump-allocator profiler (0 instructions in release!). */
