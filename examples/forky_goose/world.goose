@@ -1,6 +1,6 @@
 // FORKY-GOOSE: "GFORK COVE" — Open Coastal Summer Anime Sanctuary World (`examples/forky_goose/world.goose`)
 // Analytic continuous heightfield + crystal turquoise coral lagoon + coastal boardwalk/railway +
-// mirror rain-puddle lane + terracotta summer pavilion + wooden arch cove bridge + 5 Ghibli puff trees.
+// mirror rain-puddle lane + sculpted cedar hipped pavilion + wooden arch cove bridge + 5 Ghibli puff trees.
 // Identical `terrain_h(x, z)` shared by CPU physics and GPU raymarching -> 0 CPU/GPU desync!
 namespace world;
 
@@ -12,13 +12,16 @@ const MAX_TREES:    i64 = 5;
 const MAX_PUDDLES:  i64 = 5;
 const MAX_PICKUPS:  i64 = 6;
 
-// Pavilion bounds (warm terracotta-roofed coastal overlook deck)
+// Pavilion bounds (sculpted Japanese coastal timber hipped-pyramid overlook deck)
 const PAV_CX: f32 = -10.5;
 const PAV_CZ: f32 = -9.0;
 const PAV_HX: f32 = 3.4;
 const PAV_HZ: f32 = 2.8;
 const PAV_FLOOR_Y: f32 = 2.65;
 const PAV_ROOF_Y:  f32 = 5.45;
+const PAV_ROOF_EX: f32 = 4.45; // PAV_HX (3.4) + 1.05 eave overhang
+const PAV_ROOF_EZ: f32 = 3.85; // PAV_HZ (2.8) + 1.05 eave overhang
+const PAV_RIDGE_X: f32 = 0.85;
 
 // Wooden arch bridge spanning the crystal turquoise lagoon to the rocky coral islet
 const BRG_X0: f32 = 11.2;
@@ -105,7 +108,19 @@ pure inline fn bridge_deck_y(x: f32) -> f32 {
     return 1.32 + sin(t * 3.14159265) * 1.15;
 }
 
-// Effective walkable ground height (exact CPU/GPU parity on terrain, bridge, & 4-tier hipped pavilion roof!)
+pure inline fn pav_roof_u(lx: f32, lz: f32) -> f32 {
+    let ux = gfork_gfx::f_max(0.0, gfork_gfx::f_abs(lx) - PAV_RIDGE_X) / (PAV_ROOF_EX - PAV_RIDGE_X);
+    let uz = gfork_gfx::f_abs(lz) / PAV_ROOF_EZ;
+    return gfork_gfx::f_clamp01(gfork_gfx::f_max(ux, uz));
+}
+
+pure inline fn pav_roof_y(lx: f32, lz: f32) -> f32 {
+    let u = pav_roof_u(lx, lz);
+    // Graceful Japanese coastal hipped-pyramid slope (`+2.10 m` peak with concave sori eaves flare!)
+    return PAV_ROOF_Y + 0.14 + 2.10 * (1.0 - u) * (1.0 - 0.22 * u);
+}
+
+// Effective walkable ground height (exact CPU/GPU parity on terrain, bridge, & hipped wooden pavilion roof!)
 pure fn walkable_y(x: f32, z: f32, cur_y: f32) -> f32 {
     var gy = terrain_h(x, z);
     if gy < -0.35 { gy = -0.35; }
@@ -116,15 +131,8 @@ pure fn walkable_y(x: f32, z: f32, cur_y: f32) -> f32 {
     let px_a = gfork_gfx::f_abs(x - PAV_CX);
     let pz_a = gfork_gfx::f_abs(z - PAV_CZ);
     if px_a <= PAV_HX && pz_a <= PAV_HZ && PAV_FLOOR_Y > gy { gy = PAV_FLOOR_Y; }
-    // Exact 4-tier hipped terracotta roof surface (compute actual `roof_top` first, then gate once -> 0 snap-through!)
-    if cur_y >= PAV_ROOF_Y - 0.10 && px_a <= PAV_HX + 0.85 && pz_a <= PAV_HZ + 0.85 {
-        var roof_top: f32 = 0.0;
-        for rt in 0..4 {
-            let frac: f32 = rt * 0.25;
-            let ex: f32 = (PAV_HX + 0.85) * (1.0 - frac * 0.72);
-            let ez: f32 = (PAV_HZ + 0.85) * (1.0 - frac * 0.72);
-            if px_a <= ex && pz_a <= ez { roof_top = PAV_ROOF_Y + rt * 0.34 + 0.36; }
-        }
+    if cur_y >= PAV_ROOF_Y - 0.10 && px_a <= PAV_ROOF_EX && pz_a <= PAV_ROOF_EZ {
+        let roof_top = pav_roof_y(x - PAV_CX, z - PAV_CZ);
         if roof_top > gy && cur_y >= roof_top - 0.42 { gy = roof_top; }
     }
     return gy;

@@ -1,6 +1,6 @@
 // FORKY-GOOSE: 4-Pass Pure-Gfork Procedural + Contractive TinyMLP Shinkai Anime GPU Renderer
 // (`examples/forky_goose/render_gpu.goose`)
-//   Pass 0 (`k_bake_shinkai_sky`):       Startup-baked 1024x384 sculpted cauliflower cumulus sky dome (<3 ms once!).
+//   Pass 0 (`k_bake_shinkai_sky`):       Startup-baked 1536x576 Perlin-Worley volumetric cumulonimbus sky dome.
 //   Pass 1 (`k_render_forky_scene`):     Full-res heightfield + turquoise coral lagoon + mirror rain puddles + Ghibli
 //                                        puff trees + articulated 3D geese + gleaming silver forks -> 8 B/px G-buf.
 //   Pass 1.5 (`gfork_gfx::k_tinymlp_oklab`): Shared H=16 (`1,996 B`, Banach < 1.0) contractive Shinkai OKLab residual!
@@ -12,8 +12,8 @@ import std, math, gpu, gfork_gfx;
 import world;
 import sim;
 
-const SKY_W:       i64 = 1024;
-const SKY_H:       i64 = 384;
+const SKY_W:       i64 = 1536;
+const SKY_H:       i64 = 576;
 const SCENE_F_LEN: i64 = 512;
 const SUN_X:       f32 = 0.625;
 const SUN_Y:       f32 = 0.545;
@@ -35,58 +35,118 @@ const OID_GOOSE_0: u32 = 10; // +bot_idx (10..16 for player/bots)
 //    (Terrain/bridge calls `world::terrain_h` & `world::bridge_deck_y` directly — 0 CPU/GPU duplication!)
 // ============================================================================
 
-// Evaluates Sculpted Makoto Shinkai Cumulus Cloud SDF for Pass 0 (`k_bake_shinkai_sky`)
-// Sphere-traced sculpted cauliflower puffs -> ZERO onion-ring slicing, crisp painted anime billowing towers!
-pure inline fn cloud_sdf_sky(px: f32, py: f32, pz: f32) -> f32 {
-    // 1. Iconic colossal Makoto Shinkai thunderhead tower over the northern/northeastern sea (screenshots 2, 3, 5, 6!)
-    let t0 = gfork_gfx::sd_sphere(px - 6.0,  py - 11.5, pz + 37.0, 9.5);
-    let t1 = gfork_gfx::sd_sphere(px - 2.5,  py - 20.5, pz + 36.0, 7.8);
-    let t2 = gfork_gfx::sd_sphere(px - 8.0,  py - 27.5, pz + 37.5, 6.4);
-    let t3 = gfork_gfx::sd_sphere(px - 3.5,  py - 33.8, pz + 38.0, 4.9);
-    let t4 = gfork_gfx::sd_sphere(px - 15.0, py - 14.0, pz + 35.0, 7.2);
-    let t5 = gfork_gfx::sd_sphere(px + 5.5,  py - 12.5, pz + 36.0, 6.8);
-    let t6 = gfork_gfx::sd_sphere(px - 11.5, py - 21.5, pz + 36.0, 5.6);
-    var d = gfork_gfx::f_smin(gfork_gfx::f_smin(t0, t1, 2.8), gfork_gfx::f_smin(t2, t3, 2.2), 2.4);
-    d = gfork_gfx::f_smin(d, gfork_gfx::f_smin(t4, gfork_gfx::f_smin(t5, t6, 2.4), 2.4), 2.6);
+// Fast 2x2x2 Jittered 3D Cellular Worley Puff (`1 - min_dist`, Nubis/Schneider billowing cumulus lobes, 0 grid dimples!)
+pure inline fn cloud_worley3(px: f32, py: f32, pz: f32) -> f32 {
+    let bx = floor(px - 0.5);
+    let by = floor(py - 0.5);
+    let bz = floor(pz - 0.5);
+    let fx = px - bx;
+    let fy = py - by;
+    let fz = pz - bz;
+    var md2: f32 = 4.0;
+    for k in 0..8 {
+        let ox: f32 = k & 1;
+        let oy: f32 = (k >> 1) & 1;
+        let oz: f32 = (k >> 2) & 1;
+        let cx = bx + ox; let cy = by + oy; let cz = bz + oz;
+        let rx = ox + 0.26 + 0.48 * gfork_gfx::hash31(cx, cy, cz);
+        let ry = oy + 0.26 + 0.48 * gfork_gfx::hash31(cx + 17.3, cy + 31.7, cz + 11.1);
+        let rz = oz + 0.26 + 0.48 * gfork_gfx::hash31(cx + 43.1, cy + 7.9,  cz + 29.3);
+        let dx = fx - rx; let dy = fy - ry; let dz = fz - rz;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < md2 { md2 = d2; }
+    }
+    // `(0.5 + 0.26) * 1.32 = 1.0032 >= 1.0` -> mathematically 0.000 2x2x2 cell-boundary pop!
+    return gfork_gfx::f_clamp01(1.0 - sqrt(md2) * 1.32);
+}
 
-    // 2. Dramatic floating cumulus islands to the northwest & east (leaving ~55% electric cobalt sky open!)
-    let b0 = gfork_gfx::sd_sphere(px + 27.0, py - 18.5, pz + 16.0, 6.8);
-    let b1 = gfork_gfx::sd_sphere(px + 31.5, py - 24.5, pz + 18.0, 4.8);
-    let b2 = gfork_gfx::sd_sphere(px - 33.0, py - 12.5, pz + 10.0, 6.5);
-    let b3 = gfork_gfx::sd_sphere(px - 36.0, py - 18.5, pz + 12.0, 4.4);
-    d = gfork_gfx::f_min(d, gfork_gfx::f_smin(b0, b1, 2.0));
-    d = gfork_gfx::f_min(d, gfork_gfx::f_smin(b2, b3, 1.8));
+// Perlin-Worley 3-Octave Cumulonimbus Billow Field (Schneider *Nubis* style: macro + mid + fine cumulus puffs, 0 waffle grid!)
+pure inline fn cloud_pw_fbm(px: f32, py: f32, pz: f32) -> f32 {
+    let w0 = cloud_worley3(px, py, pz);
+    let x1 = (px * 0.80 - pz * 0.60) * 2.25 + 11.3;
+    let y1 = (py * 0.86 + (px * 0.60 + pz * 0.80) * 0.51) * 2.25 + 5.7;
+    let z1 = ((px * 0.60 + pz * 0.80) * 0.86 - py * 0.51) * 2.25 + 17.9;
+    let w1 = cloud_worley3(x1, y1, z1);
+    let x2 = (x1 * 0.80 - y1 * 0.60) * 2.18 + 23.1;
+    let y2 = (x1 * 0.60 + y1 * 0.80) * 2.18 - 14.7;
+    let z2 = z1 * 2.18 + 9.4;
+    let w2 = cloud_worley3(x2, y2, z2);
+    return w0 * 0.48 + w1 * 0.32 + w2 * 0.20;
+}
 
-    // 3. Low sunlit horizon cloud ribbon circling the distant ocean
+// Macro Cumulonimbus Envelope SDF (shared by full volumetric density AND fast coarse sun-shadow march!)
+pure inline fn cloud_macro_sdf(px: f32, py: f32, pz: f32) -> f32 {
+    // Gentle horizontal wind-shear & convective lean (breaks spherical snowman symmetry!)
+    let shear = (py - 8.0) * 0.08;
+    let qx = px + shear;
+    let qy = py;
+    let qz = pz;
+
+    // 1. Stately Makoto Shinkai summer cumulonimbus thunderhead (flat wide lower shelf + terraced rising turrets!)
+    let shelf_l = gfork_gfx::sd_ellipsoid(qx + 4.5,  qy - 8.8,  qz + 38.5, 13.0, 3.8, 9.0);
+    let shelf_r = gfork_gfx::sd_ellipsoid(qx - 11.5, qy - 9.4,  qz + 38.0, 11.5, 4.0, 8.5);
+    let mid_c   = gfork_gfx::sd_ellipsoid(qx - 3.0,  qy - 15.8, qz + 38.0,  9.2, 6.4, 8.0);
+    let mid_l   = gfork_gfx::sd_ellipsoid(qx + 5.2,  qy - 14.2, qz + 37.0,  6.5, 4.8, 6.2);
+    let mid_r   = gfork_gfx::sd_ellipsoid(qx - 11.2, qy - 16.5, qz + 37.5,  6.4, 5.2, 6.0);
+    let spire_1 = gfork_gfx::sd_ellipsoid(qx - 4.8,  qy - 23.2, qz + 38.5,  6.8, 6.2, 6.5);
+    let spire_2 = gfork_gfx::sd_ellipsoid(qx - 1.2,  qy - 28.8, qz + 39.2,  4.9, 4.8, 4.9);
+    let spire_3 = gfork_gfx::sd_ellipsoid(qx - 7.8,  qy - 27.0, qz + 38.5,  4.4, 4.2, 4.4);
+    var d = gfork_gfx::f_smin(shelf_l, shelf_r, 3.2);
+    d = gfork_gfx::f_smin(d, gfork_gfx::f_smin(mid_c, gfork_gfx::f_smin(mid_l, mid_r, 2.5), 2.8), 3.0);
+    d = gfork_gfx::f_smin(d, gfork_gfx::f_smin(spire_1, gfork_gfx::f_smin(spire_2, spire_3, 2.2), 2.5), 2.6);
+
+    // 2. Flanking coastal cumulus humilis islands (flat bases, crisp sunlit tops, wide cobalt sky around!)
+    let isl_w0 = gfork_gfx::sd_ellipsoid(qx + 27.5, qy - 13.5, qz + 18.0, 8.8, 3.4, 6.2);
+    let isl_w1 = gfork_gfx::sd_ellipsoid(qx + 30.8, qy - 17.6, qz + 19.2, 5.0, 3.6, 4.6);
+    let isl_e0 = gfork_gfx::sd_ellipsoid(qx - 33.5, qy - 11.2, qz + 12.0, 9.2, 3.3, 6.2);
+    let isl_e1 = gfork_gfx::sd_ellipsoid(qx - 36.2, qy - 15.2, qz + 13.2, 5.2, 3.6, 4.6);
+    d = gfork_gfx::f_min(d, gfork_gfx::f_smin(isl_w0, isl_w1, 2.2));
+    d = gfork_gfx::f_min(d, gfork_gfx::f_smin(isl_e0, isl_e1, 2.2));
+
+    // 3. Low distant horizon cumulus bank circling the summer sea
     let rr = sqrt(px * px + pz * pz);
-    let d_bank = gfork_gfx::f_max(gfork_gfx::f_abs(rr - 48.0) - 6.8, gfork_gfx::f_abs(py - 4.8) - 2.8);
+    let d_bank = gfork_gfx::f_max(gfork_gfx::f_abs(rr - 50.0) - 6.8, gfork_gfx::f_abs(qy - 5.2) - 2.3);
     d = gfork_gfx::f_smin(d, d_bank, 2.0);
 
     // 4. Subtle Hidden Gfork Sky Clue: organic 3-prong cumulus puff tucked high in eastern sky!
     let gx = px - 25.5; let gy = py - 17.5; let gz = pz + 14.5;
-    if gfork_gfx::f_abs(gx) < 8.5 && gfork_gfx::f_abs(gy) < 7.5 && gfork_gfx::f_abs(gz) < 8.5 {
-        let d_st = gfork_gfx::sd_capsule(gx, gy, gz, 0.0, -4.5, 0.0, 0.0, -0.5, 0.0, 1.35);
-        let d_br = gfork_gfx::sd_capsule(gx, gy, gz, -2.8, -0.5, 0.0, 2.8, -0.5, 0.0, 1.25);
-        let d_p1 = gfork_gfx::sd_capsule(gx, gy, gz, -2.8, -0.5, 0.0, -2.8, 3.8, 0.0, 1.15);
-        let d_p2 = gfork_gfx::sd_capsule(gx, gy, gz,  0.0, -0.5, 0.0,  0.0, 4.3, 0.0, 1.15);
-        let d_p3 = gfork_gfx::sd_capsule(gx, gy, gz,  2.8, -0.5, 0.0,  2.8, 3.8, 0.0, 1.15);
+    if gfork_gfx::f_abs(gx) < 10.0 && gfork_gfx::f_abs(gy) < 10.0 && gfork_gfx::f_abs(gz) < 10.0 {
+        let d_st = gfork_gfx::sd_capsule(gx, gy, gz, 0.0, -4.5, 0.0, 0.0, -0.5, 0.0, 1.40);
+        let d_br = gfork_gfx::sd_capsule(gx, gy, gz, -2.8, -0.5, 0.0, 2.8, -0.5, 0.0, 1.30);
+        let d_p1 = gfork_gfx::sd_capsule(gx, gy, gz, -2.8, -0.5, 0.0, -2.8, 3.8, 0.0, 1.20);
+        let d_p2 = gfork_gfx::sd_capsule(gx, gy, gz,  0.0, -0.5, 0.0,  0.0, 4.3, 0.0, 1.20);
+        let d_p3 = gfork_gfx::sd_capsule(gx, gy, gz,  2.8, -0.5, 0.0,  2.8, 3.8, 0.0, 1.20);
         d = gfork_gfx::f_smin(d, gfork_gfx::f_min(d_st, gfork_gfx::f_min(d_br, gfork_gfx::f_min(d_p1, gfork_gfx::f_min(d_p2, d_p3)))), 0.9);
     }
+    return d;
+}
 
-    if d > 4.6 { return d - 1.5; }
-    // Multi-scale sculpted cauliflower billow puffs (macro tufts + crisp mid-billows + fine painted rim curls!)
-    let n1 = gfork_gfx::fbm3(px * 0.13 + 2.1, py * 0.15, pz * 0.13 - 1.7);
-    let n2 = gfork_gfx::vnoise3(px * 0.34 - 5.2, py * 0.38 + 2.3, pz * 0.34 + 7.1);
-    let n3 = gfork_gfx::vnoise3(px * 0.78 + 9.4, py * 0.82 - 4.1, pz * 0.78 + 3.2);
-    // Rounded billowing bumps (`1 - |2*n - 1|` creates authentic convex cumulus puffs!)
-    let puff = (1.0 - gfork_gfx::f_abs(n1 * 2.0 - 1.0)) * 2.4
-             + (1.0 - gfork_gfx::f_abs(n2 * 2.0 - 1.0)) * 1.15
-             + (1.0 - gfork_gfx::f_abs(n3 * 2.0 - 1.0)) * 0.48;
-    return d - (puff - 1.85);
+pure inline fn cloud_density_sky_at(px: f32, py: f32, pz: f32, d: f32) -> f32 {
+    if py < 2.6 || py > 38.0 || d > 3.6 { return 0.0; }
+    let base_flat = gfork_gfx::f_smoothstep(3.4, 6.8, py);
+    // Deep opaque cloud core saturates smoothstep to `1.0` regardless of `pw` -> early-out skips 16-24 hashes!
+    if d < -1.1 { return base_flat; }
+    let pw = cloud_pw_fbm(px * 0.155 + 2.3, py * 0.165 - 1.1, pz * 0.155 + 4.7);
+    // Unclamped lower `shape` vanishes smoothly before `d = 3.6` (0 detached air bubbles, 0 cliff!)
+    let shape = gfork_gfx::f_min(1.0, (-d + 2.5) * 0.25);
+    let erode = (1.0 - pw) * 0.78;
+    return gfork_gfx::f_smoothstep(0.16, 0.36, shape + 0.30 - erode) * base_flat;
+}
+
+// Fast coarse density for volumetric sun-shadow marching (1 Worley tap -> 4x faster startup sky bake!)
+pure inline fn cloud_density_shadow(px: f32, py: f32, pz: f32) -> f32 {
+    if py < 2.6 || py > 38.0 { return 0.0; }
+    let d = cloud_macro_sdf(px, py, pz);
+    if d > 3.0 { return 0.0; }
+    let base_flat = gfork_gfx::f_smoothstep(3.4, 7.2, py);
+    if d < -1.4 { return base_flat; }
+    let w0 = cloud_worley3(px * 0.155 + 2.3, py * 0.165 - 1.1, pz * 0.155 + 4.7);
+    let shape = gfork_gfx::f_min(1.0, (-d + 2.2) * 0.24);
+    return gfork_gfx::f_smoothstep(0.14, 0.48, shape + 0.22 - (1.0 - w0) * 0.58) * base_flat;
 }
 
 // ============================================================================
-// PASS 0 KERNEL: Startup-Baked Makoto Shinkai Celestial Summer Sky Panorama
+// PASS 0 KERNEL: Startup-Baked Perlin-Worley Volumetric Makoto Shinkai Sky Panorama
 // ============================================================================
 #gpu::kernel(16, 16, 1, 32768, true)
 fn k_bake_shinkai_sky(sky_out: u32[:], sky_w: u32, sky_h: u32) {
@@ -122,11 +182,11 @@ fn k_bake_shinkai_sky(sky_out: u32[:], sky_w: u32, sky_h: u32) {
     sb = gfork_gfx::f_mix(sb, 1.00, horizon_mix * 0.95);
 
     // Crisp sun atmospheric glow & dazzling white core disc
-    let sun_halo = gfork_gfx::f_pow8(sun_dot) * 0.36 + gfork_gfx::f_pow32(sun_dot) * 0.72;
-    let sun_disc = gfork_gfx::f_smoothstep(0.9968, 0.9994, sun_dot) * 1.35;
-    sr += sun_halo * 0.78 + sun_disc * 1.15;
-    sg += sun_halo * 0.84 + sun_disc * 1.12;
-    sb += sun_halo * 0.74 + sun_disc * 1.00;
+    let sun_halo = gfork_gfx::f_pow8(sun_dot) * 0.30 + gfork_gfx::f_pow32(sun_dot) * 0.62;
+    let sun_disc = gfork_gfx::f_smoothstep(0.9968, 0.9994, sun_dot) * 1.25;
+    sr += sun_halo * 0.78 + sun_disc * 1.12;
+    sg += sun_halo * 0.84 + sun_disc * 1.10;
+    sb += sun_halo * 0.74 + sun_disc * 0.98;
 
     // Sweeping high-altitude diagonal anime cirrus wisps (screenshots 1 & 4!)
     if rdy > 0.06 {
@@ -136,95 +196,135 @@ fn k_bake_shinkai_sky(sky_out: u32[:], sky_w: u32, sky_h: u32) {
         let c_rot_y = -cu * 0.60 + cv * 0.80;
         let cn = gfork_gfx::fbm2(c_rot_x * 1.45 + 3.2, c_rot_y * 5.4 - 1.1);
         let cn2 = gfork_gfx::vnoise2(c_rot_x * 3.4 + cn * 2.4, c_rot_y * 10.5);
-        let cirrus = gfork_gfx::f_smoothstep(0.60, 0.84, cn * 0.62 + cn2 * 0.38)
+        let cirrus = gfork_gfx::f_smoothstep(0.62, 0.86, cn * 0.62 + cn2 * 0.38)
                    * gfork_gfx::f_smoothstep(0.06, 0.25, rdy)
-                   * (1.0 - gfork_gfx::f_smoothstep(0.74, 0.96, rdy)) * 0.68;
+                   * (1.0 - gfork_gfx::f_smoothstep(0.74, 0.96, rdy)) * 0.58;
         sr = gfork_gfx::f_mix(sr, 0.98, cirrus);
         sg = gfork_gfx::f_mix(sg, 0.99, cirrus);
         sb = gfork_gfx::f_mix(sb, 1.02, cirrus);
     }
 
-    // Crisp Sphere-Traced Sculpted Shinkai Cumulonimbus Tower (ZERO onion-rings, true cauliflower lighting!)
+    // Adaptive 56-Step Perlin-Worley Volumetric Shinkai Cumulonimbus March (baked ONCE -> 0.000 ms/frame!)
     if rdy > 0.012 {
-        var t: f32 = 14.0;
-        var hit_c = false;
-        var min_d: f32 = 9.0;
-        for step in 0..46 {
+        let cos_th = rdx * sx + rdy * sy + rdz * sz;
+        let hg_d = gfork_gfx::f_max(0.18, 1.32 - 1.14 * cos_th);
+        let hg_phase = 0.78 + (0.22 / (hg_d * sqrt(hg_d))) * 0.32;
+        let ign = gfork_gfx::ign_noise(px, py);
+        var t: f32 = 15.0 + ign * 0.72;
+        var acc_r: f32 = 0.0;
+        var acc_g: f32 = 0.0;
+        var acc_b: f32 = 0.0;
+        var trans: f32 = 1.0;
+
+        for _ in 0..56 {
             let cx = rdx * t;
             let cy = rdy * t + 1.0;
             let cz = rdz * t;
-            let dc = cloud_sdf_sky(cx, cy, cz);
-            if dc < min_d { min_d = dc; }
-            if dc < 0.08 {
-                hit_c = true;
-                break;
+            let dm = cloud_macro_sdf(cx, cy, cz);
+            if dm > 3.6 {
+                // Conservative empty-space leap stopping cleanly at cloud envelope `dm == 3.6` (0 overshoot!)
+                t += gfork_gfx::f_max(0.62, (dm - 3.6) * 0.85);
+                if t > 68.0 { break; }
+                continue;
             }
-            t += gfork_gfx::f_max(0.28, dc * 0.62);
-            if t > 66.0 { break; }
+            let dt: f32 = 0.62;
+            let dens = cloud_density_sky_at(cx, cy, cz, dm);
+            if dens > 0.01 {
+                // Rolled 4-tap directional sun + 1-tap zenith sky-light optical depth (lean SPIR-V/PTX!)
+                var tau_acc: f32 = 0.0;
+                for si in 0..4 {
+                    let sd: f32 = if si == 0 { 0.85 } else if si == 1 { 2.2 } else if si == 2 { 4.8 } else { 9.0 };
+                    let sw: f32 = if si == 0 { 1.2 } else if si == 1 { 1.9 } else if si == 2 { 2.8 } else { 3.6 };
+                    tau_acc += cloud_density_shadow(cx + sx * sd, cy + sy * sd, cz + sz * sd) * sw;
+                }
+                let tau_sun = tau_acc * 0.30;
+                // Zenith sky-dome illumination (lights upper puff tops & terraces even on the shadow side!)
+                let top_occ = cloud_density_shadow(cx, cy + 1.8, cz);
+                let sky_top = exp(-top_occ * 1.45);
+
+                // Dual-octave multi-scattering + crisp local puff crevice relief (Schneider *Nubis* + Shinkai palette!)
+                let beer = gfork_gfx::f_max(exp(-tau_sun * 1.65), exp(-tau_sun * 0.32) * 0.46);
+                let powder = 0.58 + 0.42 * (1.0 - exp(-dens * 3.2));
+                let alt_h = gfork_gfx::f_smoothstep(4.5, 28.0, cy);
+                let lit = gfork_gfx::f_clamp01(beer * powder * hg_phase * 0.80 + sky_top * (0.18 + 0.20 * alt_h));
+
+                // Painterly 3-stop Makoto Shinkai cumulus shading (rich cobalt belly -> soft periwinkle mid -> crisp cream-white crown!)
+                let b1 = gfork_gfx::f_smoothstep(0.18, 0.44, lit);
+                let b2 = gfork_gfx::f_smoothstep(0.42, 0.72, lit);
+                var cr = gfork_gfx::f_mix(0.30, 0.64, b1);
+                var cg = gfork_gfx::f_mix(0.46, 0.76, b1);
+                var cb = gfork_gfx::f_mix(0.78, 0.93, b1);
+                cr = gfork_gfx::f_mix(cr, 1.02, b2);
+                cg = gfork_gfx::f_mix(cg, 1.01, b2);
+                cb = gfork_gfx::f_mix(cb, 0.97, b2);
+
+                // Subtle silver-lining on thin sunlit wisps without blowing out highlights
+                let rim = gfork_gfx::f_pow4(sun_dot) * (1.0 - dens) * 0.14;
+                cr += rim; cg += rim * 0.98; cb += rim * 0.90;
+
+                let step_t = exp(-dens * dt * 1.48);
+                let contrib = trans * (1.0 - step_t);
+                acc_r += contrib * cr;
+                acc_g += contrib * cg;
+                acc_b += contrib * cb;
+                trans *= step_t;
+                if trans < 0.015 { break; }
+            }
+            t += dt;
+            if t > 68.0 { break; }
         }
-        if hit_c {
-            let cx = rdx * t; let cy = rdy * t + 1.0; let cz = rdz * t;
-            // Smooth 3-tap sculpted cauliflower normal!
-            let e: f32 = 0.28;
-            let dc0 = cloud_sdf_sky(cx, cy, cz);
-            var nx: f32 = 0.0; var ny: f32 = 1.0; var nz: f32 = 0.0;
-            for k in 0..3 {
-                let ox: f32 = if k == 0 { e } else { 0.0 };
-                let oy: f32 = if k == 1 { e } else { 0.0 };
-                let oz: f32 = if k == 2 { e } else { 0.0 };
-                let dv = cloud_sdf_sky(cx + ox, cy + oy, cz + oz) - dc0;
-                if k == 0 { nx = dv; } else if k == 1 { ny = dv; } else { nz = dv; }
-            }
-            let nl = gfork_gfx::f_max(1.0e-4, sqrt(nx * nx + ny * ny + nz * nz));
-            nx /= nl; ny /= nl; nz /= nl;
-
-            // Directional sun self-shadow tap (soft painted anime cloud-to-cloud occlusion!)
-            let d_sh1 = cloud_sdf_sky(cx + sx * 2.6, cy + sy * 2.6, cz + sz * 2.6);
-            let d_sh2 = cloud_sdf_sky(cx + sx * 5.8, cy + sy * 5.8, cz + sz * 5.8);
-            let sun_occ = gfork_gfx::f_clamp01(gfork_gfx::f_smoothstep(-1.4, 1.8, d_sh1) * 0.65
-                                             + gfork_gfx::f_smoothstep(-1.8, 2.6, d_sh2) * 0.35);
-
-            let ndl = nx * sx + ny * sy + nz * sz;
-            let alt_lit = gfork_gfx::f_smoothstep(4.0, 26.0, cy);
-            let fine_puff = (gfork_gfx::vnoise3(cx * 0.85, cy * 0.85, cz * 0.85) - 0.5) * 0.14;
-            let raw_lit = gfork_gfx::f_clamp01((ndl * 0.5 + 0.5) * 0.62 * (0.55 + 0.45 * sun_occ)
-                                             + alt_lit * 0.34 + ny * 0.16 + fine_puff + 0.12);
-
-            // Painterly 4-stop Makoto Shinkai cumulus color palette (dazzling white sunlit crests + cobalt bellies!):
-            let b1 = gfork_gfx::f_smoothstep(0.22, 0.36, raw_lit);
-            let b2 = gfork_gfx::f_smoothstep(0.44, 0.56, raw_lit);
-            let b3 = gfork_gfx::f_smoothstep(0.60, 0.72, raw_lit);
-            var cr = gfork_gfx::f_mix(0.28, 0.52, b1);
-            var cg = gfork_gfx::f_mix(0.42, 0.66, b1);
-            var cb = gfork_gfx::f_mix(0.76, 0.90, b1);
-            cr = gfork_gfx::f_mix(cr, 0.88, b2);
-            cg = gfork_gfx::f_mix(cg, 0.93, b2);
-            cb = gfork_gfx::f_mix(cb, 0.99, b2);
-            cr = gfork_gfx::f_mix(cr, 1.04, b3);
-            cg = gfork_gfx::f_mix(cg, 1.03, b3);
-            cb = gfork_gfx::f_mix(cb, 1.00, b3);
-
-            // Radiant sunlit silver-lining on grazing puff edges facing the sun
-            let rim = gfork_gfx::f_pow3(1.0 - gfork_gfx::f_clamp01(-(nx * rdx + ny * rdy + nz * rdz)))
-                    * (0.35 + 0.65 * gfork_gfx::f_pow2(sun_dot)) * 0.32;
-            cr += rim * 1.05; cg += rim * 1.02; cb += rim * 0.94;
-
-            // Soft feathered cloud silhouette edge & horizon atmospheric fade
-            let haz = gfork_gfx::f_smoothstep(0.012, 0.10, rdy);
-            sr = gfork_gfx::f_mix(sr, cr, haz);
-            sg = gfork_gfx::f_mix(sg, cg, haz);
-            sb = gfork_gfx::f_mix(sb, cb, haz);
-        } else if min_d < 0.75 {
-            // Subtle wispy sunlit cloud halo along silhouette fringes
-            let wisp = (1.0 - gfork_gfx::f_smoothstep(0.08, 0.75, min_d)) * 0.32 * gfork_gfx::f_smoothstep(0.02, 0.12, rdy);
-            sr = gfork_gfx::f_mix(sr, 0.98, wisp);
-            sg = gfork_gfx::f_mix(sg, 0.99, wisp);
-            sb = gfork_gfx::f_mix(sb, 1.02, wisp);
+        let cov = (1.0 - trans) * gfork_gfx::f_smoothstep(0.012, 0.09, rdy);
+        if cov > 0.002 {
+            let inv_a = 1.0 / gfork_gfx::f_max(1.0e-4, 1.0 - trans);
+            let aer = 1.0 - gfork_gfx::f_smoothstep(0.02, 0.15, rdy);
+            let cr_f = gfork_gfx::f_mix(acc_r * inv_a, 0.66, aer * 0.34);
+            let cg_f = gfork_gfx::f_mix(acc_g * inv_a, 0.88, aer * 0.34);
+            let cb_f = gfork_gfx::f_mix(acc_b * inv_a, 1.00, aer * 0.30);
+            sr = gfork_gfx::f_mix(sr, cr_f, cov);
+            sg = gfork_gfx::f_mix(sg, cg_f, cov);
+            sb = gfork_gfx::f_mix(sb, cb_f, cov);
         }
     }
 
     sky_out[idx] = gfork_gfx::pack_bgra_f32(sr, sg, sb);
 }
+
+// Sculpted Japanese Coastal Timber Hipped-Pyramid Pavilion Roof SDF (7 overlapping cedar shingle tiers +
+// exposed ridge beam + 4 diagonal corner hip rafters + under-eave timber tie-beams!)
+pure inline fn eval_pav_roof_beam_dist(lx: f32, by: f32, lz: f32) -> f32 {
+    let ax = gfork_gfx::f_abs(lx);
+    let az = gfork_gfx::f_abs(lz);
+    let d_ridge = gfork_gfx::sd_round_box(lx, by - (world::PAV_ROOF_Y + 2.27), lz, world::PAV_RIDGE_X + 0.24, 0.13, 0.14, 0.03);
+    let d_hip = gfork_gfx::sd_capsule(ax, by, az,
+        world::PAV_RIDGE_X, world::PAV_ROOF_Y + 2.22, 0.0,
+        world::PAV_ROOF_EX + 0.02, world::PAV_ROOF_Y + 0.08, world::PAV_ROOF_EZ + 0.02, 0.12);
+    // Solid dark-walnut perimeter eave fascia trim (eliminates thin eave shimmer & closes corner gap!)
+    let d_fas_x = gfork_gfx::sd_round_box(lx, by - (world::PAV_ROOF_Y + 0.04), az - (world::PAV_ROOF_EZ - 0.08),
+                                          world::PAV_ROOF_EX, 0.14, 0.12, 0.02);
+    let d_fas_z = gfork_gfx::sd_round_box(ax - (world::PAV_ROOF_EX - 0.08), by - (world::PAV_ROOF_Y + 0.04), lz,
+                                          0.12, 0.14, world::PAV_ROOF_EZ, 0.02);
+    let d_tie_x = gfork_gfx::sd_round_box(lx, by - (world::PAV_ROOF_Y - 0.08), az - (world::PAV_HZ - 0.35),
+                                          world::PAV_HX - 0.15, 0.12, 0.12, 0.02);
+    let d_tie_z = gfork_gfx::sd_round_box(ax - (world::PAV_HX - 0.35), by - (world::PAV_ROOF_Y - 0.08), lz,
+                                          0.12, 0.12, world::PAV_HZ - 0.15, 0.02);
+    return gfork_gfx::f_min(gfork_gfx::f_min(d_ridge, d_hip),
+                            gfork_gfx::f_min(gfork_gfx::f_min(d_fas_x, d_fas_z), gfork_gfx::f_min(d_tie_x, d_tie_z)));
+}
+
+pure inline fn eval_pav_roof_shell_dist(lx: f32, by: f32, lz: f32) -> f32 {
+    let ax = gfork_gfx::f_abs(lx);
+    let az = gfork_gfx::f_abs(lz);
+    let u = world::pav_roof_u(lx, lz);
+    let step_u = gfork_gfx::f_fract(u * 7.0);
+    // Real 3D downhill-overlapping cedar shingle course ledges (`step_u` rises toward lower butt edge!)
+    let lip = step_u * 0.075 * gfork_gfx::f_smoothstep(0.03, 0.12, u) * gfork_gfx::f_smoothstep(0.99, 0.92, u);
+    let y_top = world::pav_roof_y(lx, lz) + lip;
+    let d_foot = gfork_gfx::f_max(ax - world::PAV_ROOF_EX, az - world::PAV_ROOF_EZ);
+    return gfork_gfx::f_max(d_foot, gfork_gfx::f_abs(by - (y_top - 0.18)) - 0.18) * 0.76;
+}
+
+pure inline fn eval_pav_roof_dist(lx: f32, by: f32, lz: f32) -> f32 =
+    gfork_gfx::f_min(eval_pav_roof_shell_dist(lx, by, lz), eval_pav_roof_beam_dist(lx, by, lz));
 
 // Single-scalar GPU helpers for sampling the startup-baked Shinkai sky panorama (`0.05 ms`!)
 pure inline fn sky_fx(rdx: f32, rdz: f32) -> f32 =
@@ -507,7 +607,7 @@ fn k_render_forky_scene(w: u32, h: u32,
         }
     }
 
-    // B1. Terracotta Summer Coastal Pavilion
+    // B1. Sculpted Timber Summer Coastal Pavilion
     let p_t0 = hit_aabb_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz,
         world::PAV_CX - world::PAV_HX, world::PAV_FLOOR_Y - 0.55, world::PAV_CZ - world::PAV_HZ,
         world::PAV_CX + world::PAV_HX, world::PAV_FLOOR_Y, world::PAV_CZ + world::PAV_HZ);
@@ -543,29 +643,45 @@ fn k_render_forky_scene(w: u32, h: u32,
             hit_kind = 2; hit_mat = 2; best_oid = OID_WOOD;
         }
     }
-    // Sloped Japanese coastal hipped terracotta roof (4 stepped graceful eaves!)
-    for rt in 0..4 {
-        let frac: f32 = rt * 0.25;
-        let ex: f32 = (world::PAV_HX + 0.85) * (1.0 - frac * 0.72);
-        let ez: f32 = (world::PAV_HZ + 0.85) * (1.0 - frac * 0.72);
-        let y0: f32 = world::PAV_ROOF_Y + rt * 0.34;
-        let y1: f32 = y0 + 0.36;
-        let rf0 = hit_aabb_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz,
-            world::PAV_CX - ex, y0, world::PAV_CZ - ez,
-            world::PAV_CX + ex, y1, world::PAV_CZ + ez);
-        if rf0 > 0.0 && rf0 < best_t {
-            let hx = cam_x + rdx * rf0 - world::PAV_CX;
-            let hy = cam_y + rdy * rf0 - (y0 + y1) * 0.5;
-            let hz = cam_z + rdz * rf0 - world::PAV_CZ;
-            best_t = rf0;
-            if gfork_gfx::f_abs(hy) / 0.18 > gfork_gfx::f_max(gfork_gfx::f_abs(hx) / ex, gfork_gfx::f_abs(hz) / ez) {
-                best_nx = 0.0; best_ny = if hy > 0.0 { 1.0 } else { -1.0 }; best_nz = 0.0;
-            } else if gfork_gfx::f_abs(hx) / ex > gfork_gfx::f_abs(hz) / ez {
-                best_nx = if hx > 0.0 { 0.88 } else { -0.88 }; best_ny = 0.47; best_nz = 0.0;
-            } else {
-                best_nx = 0.0; best_ny = 0.47; best_nz = if hz > 0.0 { 0.88 } else { -0.88 };
+    // Sculpted Japanese coastal timber hipped-pyramid roof (7 overlapping cedar shingle escalations + hip rafters!)
+    let rf_a0 = hit_aabb_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz,
+        world::PAV_CX - world::PAV_ROOF_EX - 0.25, world::PAV_ROOF_Y - 0.26, world::PAV_CZ - world::PAV_ROOF_EZ - 0.25,
+        world::PAV_CX + world::PAV_ROOF_EX + 0.25, world::PAV_ROOF_Y + 2.55, world::PAV_CZ + world::PAV_ROOF_EZ + 0.25);
+    if rf_a0 > 0.0 && rf_a0 < best_t {
+        var tr = rf_a0;
+        var tr_prev = rf_a0; var dr_prev: f32 = 1.0;
+        for _ in 0..40 {
+            if tr >= best_t || tr > rf_a0 + 13.5 { break; }
+            let rx_p = cam_x + rdx * tr - world::PAV_CX;
+            let ry_p = cam_y + rdy * tr;
+            let rz_p = cam_z + rdz * tr - world::PAV_CZ;
+            let dr = eval_pav_roof_dist(rx_p, ry_p, rz_p);
+            if dr < 0.014 {
+                best_t = gfork_gfx::secant_snap(tr_prev, dr_prev, tr, dr);
+                let hrx = cam_x + rdx * best_t - world::PAV_CX;
+                let hry = cam_y + rdy * best_t;
+                let hrz = cam_z + rdz * best_t - world::PAV_CZ;
+                let d_sh0 = eval_pav_roof_shell_dist(hrx, hry, hrz);
+                let d_bm0 = eval_pav_roof_beam_dist(hrx, hry, hrz);
+                let dr0 = gfork_gfx::f_min(d_sh0, d_bm0);
+                let ep: f32 = 0.022;
+                var nx_r: f32 = 0.0; var ny_r: f32 = 1.0; var nz_r: f32 = 0.0;
+                for k in 0..3 {
+                    let ox: f32 = if k == 0 { ep } else { 0.0 };
+                    let oy: f32 = if k == 1 { ep } else { 0.0 };
+                    let oz: f32 = if k == 2 { ep } else { 0.0 };
+                    let dv = eval_pav_roof_dist(hrx + ox, hry + oy, hrz + oz) - dr0;
+                    if k == 0 { nx_r = dv; } else if k == 1 { ny_r = dv; } else { nz_r = dv; }
+                }
+                let nl = gfork_gfx::f_max(1.0e-5, sqrt(nx_r * nx_r + ny_r * ny_r + nz_r * nz_r));
+                best_nx = nx_r / nl; best_ny = ny_r / nl; best_nz = nz_r / nl;
+                hit_kind = 2;
+                hit_mat = if d_bm0 <= d_sh0 + 0.015 { 4 } else { 3 };
+                best_oid = OID_PAV;
+                break;
             }
-            hit_kind = 2; hit_mat = 3; best_oid = OID_PAV;
+            tr_prev = tr; dr_prev = dr;
+            tr += gfork_gfx::f_max(0.024 + tr * 0.002, dr * 0.88);
         }
     }
 
@@ -833,8 +949,8 @@ fn k_render_forky_scene(w: u32, h: u32,
         if hy + 0.08 < world::PAV_ROOF_Y - 0.1 {
             let t_roof = (world::PAV_ROOF_Y - (hy + 0.08)) / sun_y;
             if t_roof > 0.1 && t_roof < 18.0 {
-                let dp = gfork_gfx::f_max(gfork_gfx::f_abs(hx + sun_x * t_roof - world::PAV_CX) - (world::PAV_HX + 0.55),
-                                          gfork_gfx::f_abs(hz + sun_z * t_roof - world::PAV_CZ) - (world::PAV_HZ + 0.55));
+                let dp = gfork_gfx::f_max(gfork_gfx::f_abs(hx + sun_x * t_roof - world::PAV_CX) - world::PAV_ROOF_EX,
+                                          gfork_gfx::f_abs(hz + sun_z * t_roof - world::PAV_CZ) - world::PAV_ROOF_EZ);
                 shad = gfork_gfx::f_min(shad, gfork_gfx::f_smoothstep(-0.35, 0.35, dp) * 0.72 + 0.28);
             }
         }
@@ -1029,14 +1145,45 @@ fn k_render_forky_scene(w: u32, h: u32,
             }
         } else if hit_kind == 2 {
             var ar: f32 = 0.88; var ag: f32 = 0.84; var ab: f32 = 0.76;
+            var r_shad = shad;
             if hit_mat == 2 {
                 let g = gfork_gfx::fbm2_px(hx * 3.0 + hz * 3.0, hy * 3.0, px_foot, 2.2);
                 ar = 0.56 + g * 0.12; ag = 0.36 + g * 0.08; ab = 0.22 + g * 0.05;
-            } else if hit_mat == 3 {
-                let rib = sin((hx + hz) * 9.0) * 0.05;
-                ar = 0.86 + rib; ag = 0.36 + rib * 0.5; ab = 0.28 + rib * 0.4;
+            } else if hit_mat == 3 || hit_mat == 4 {
+                // Sculpted cedar-shingle hipped roof & dark structural hip rafters with true 3D self-shadowing!
+                let rlx = hx - world::PAV_CX;
+                let rlz = hz - world::PAV_CZ;
+                var self_sh: f32 = 1.0;
+                for si in 0..2 {
+                    let sd: f32 = if si == 0 { 0.28 } else { 0.75 };
+                    let lo_s: f32 = if si == 0 { -0.04 } else { -0.06 };
+                    let hi_s: f32 = if si == 0 {  0.10 } else {  0.18 };
+                    let sv = eval_pav_roof_dist(rlx + sun_x * sd, hy + sun_y * sd, rlz + sun_z * sd);
+                    self_sh = gfork_gfx::f_min(self_sh, gfork_gfx::f_smoothstep(lo_s, hi_s, sv));
+                }
+                r_shad = gfork_gfx::f_min(r_shad, 0.32 + 0.68 * self_sh);
+                let grain = gfork_gfx::fbm2_px(rlx * 2.4 + rlz * 2.4, hy * 5.0, px_foot, 2.6);
+                if hit_mat == 3 {
+                    let u_r = world::pav_roof_u(rlx, rlz);
+                    let tier_f = gfork_gfx::f_fract(u_r * 7.0);
+                    let sh_keep = gfork_gfx::band_keep(0.14, px_foot);
+                    let tier_ao = gfork_gfx::f_mix(0.86, gfork_gfx::f_smoothstep(0.0, 0.22, tier_f) * 0.42 + 0.58, sh_keep);
+                    let tier_hi = gfork_gfx::f_smoothstep(0.84, 0.98, tier_f) * 0.16 * sh_keep;
+                    let seam_keep = gfork_gfx::band_keep(0.12, px_foot);
+                    let plank_seam = gfork_gfx::f_mix(1.0, gfork_gfx::f_smoothstep(0.0, 0.10, gfork_gfx::f_abs(gfork_gfx::f_fract((rlx + rlz) * 2.1) - 0.5)), seam_keep);
+                    let under_eave = gfork_gfx::f_smoothstep(-0.20, 0.15, best_ny);
+                    let facet_sun = gfork_gfx::f_clamp01(best_nx * sun_x + best_ny * sun_y + best_nz * sun_z);
+                    let w_mul = tier_ao * (0.82 + 0.18 * plank_seam) * (0.44 + 0.56 * under_eave);
+                    ar = (0.74 + grain * 0.16 + tier_hi + facet_sun * 0.14) * w_mul;
+                    ag = (0.45 + grain * 0.12 + tier_hi * 0.8 + facet_sun * 0.10) * w_mul;
+                    ab = (0.25 + grain * 0.08 + tier_hi * 0.5) * w_mul;
+                } else {
+                    ar = 0.34 + grain * 0.10;
+                    ag = 0.21 + grain * 0.07;
+                    ab = 0.13 + grain * 0.05;
+                }
             }
-            let sp = shade_anime_bgra(ar, ag, ab, best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, shad, 0.22);
+            let sp = shade_anime_bgra(ar, ag, ab, best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, r_shad, 0.24);
             cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
         } else if hit_kind == 3 {
             let bn = gfork_gfx::fbm2_px(hx * 4.0 + hz * 4.0, hy * 2.0, px_foot, 2.5);

@@ -618,7 +618,7 @@ fn main() {
     gpu::upload_slice<f32>(ctx, d_puffs, gfork_gfx::SHINKAI_CLOUD_PUFFS[..]);
     gpu::upload_slice<u32>(ctx, d_lut9,  gfork_gfx::SHINKAI_LUT9_U32[..]);
     gpu::upload_slice<u32>(ctx, d_ntc64, gfork_gfx::SHINKAI_NTC64_U32[..]);
-    let puff_ms = gfork_gfx::dispatch_blend_cloud_puffs(ctx, k_puffs, d_sky, d_puffs, render_gpu::SKY_W, render_gpu::SKY_H, 0.55);
+    let puff_ms = gfork_gfx::dispatch_blend_cloud_puffs(ctx, k_puffs, d_sky, d_puffs, render_gpu::SKY_W, render_gpu::SKY_H, 0.22);
     // Warmup + timed 5-run average of full-res `960x540` Pass-2A + Pass-2B Wave-2 Shinkai grading!
     let _ = gfork_gfx::dispatch_w2_shinkai_grade(ctx, k_neck, k_lut9, d_fb, d_gbuf, d_neck, d_lut9, d_ntc64, d_col, w, h, 0.85, 0.04);
     var w2_ms_sum: f64 = 0.0;

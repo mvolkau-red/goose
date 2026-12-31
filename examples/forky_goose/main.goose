@@ -145,9 +145,9 @@ fn main() {
     gpu::upload_slice<u32>(ctx, d_lut9, gfork_gfx::SHINKAI_LUT9_U32[..]);
     gpu::upload_slice<u32>(ctx, d_ntc64, gfork_gfx::SHINKAI_NTC64_U32[..]);
 
-    // Pass 0: Bake 28-step Makoto Shinkai Celestial Summer Sky Dome + 128 Cloud Puffs ONCE (`0.00 ms/frame`!)
+    // Pass 0: Bake Volumetric Makoto Shinkai Celestial Summer Sky Dome + 128 Subtle Cloud Puffs ONCE (`0.00 ms/frame`!)
     let sky_ms = render_gpu::bake_sky_once(ctx, k_sky, d_sky)
-               + gfork_gfx::dispatch_blend_cloud_puffs(ctx, k_puffs, d_sky, d_puffs, render_gpu::SKY_W, render_gpu::SKY_H, 0.55);
+               + gfork_gfx::dispatch_blend_cloud_puffs(ctx, k_puffs, d_sky, d_puffs, render_gpu::SKY_W, render_gpu::SKY_H, 0.22);
     print("SKY_BAKE_MS=", sky_ms);
 
     var st = sim::ForkySim {};
