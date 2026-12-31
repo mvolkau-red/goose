@@ -621,6 +621,16 @@ int64_t goose_tcp_recv(int64_t s, gs_rref out, int64_t timeout_ms) {
     return n;
 }
 
+/* 5% unblock: explicitly toggle TCP_NODELAY on AF_INET/AF_INET6 sockets (skips AF_UNIX cleanly). */
+uint8_t goose_tcp_set_nodelay(int64_t s, uint8_t enabled) {
+    uint8_t is_unix = 0;
+    tcp_fd f = tcp_acquire_ex(s, &is_unix);
+    if (f == TCP_INVALID_FD) return 0;
+    int v = enabled ? 1 : 0;
+    int ok = !is_unix && setsockopt(f, IPPROTO_TCP, TCP_NODELAY, (const char *)&v, sizeof v) == 0;
+    return (uint8_t)(tcp_release(s) && ok);
+}
+
 /* Invalidate the handle now. The last pinned operation closes the descriptor. */
 uint8_t goose_tcp_close(int64_t s) {
     if (s <= 0 || (uint32_t)s == 0) return 0;

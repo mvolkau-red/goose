@@ -5,7 +5,7 @@
 //   3. `gfork_stream` v2 O(log N) 4-band priority/delayed queue (`produce + claim + ack` in-mem & WAL)
 //   4. `gfork_crdt` AVX2 `gcounter_merge_bulk_avx2` (GB/s) + `AWSet` delta-merge (ops/s)
 //   5. `GforkOpt` `AtomicSnap` wait-free control-plane rollback sanity (ns/op)
-import std, os, sim, time, binary, comptime, app, sse, storage_sim, gfork_core, gfork_records, gfork_views;
+import std, os, fs, sim, time, binary, comptime, app, sse, storage_sim, gfork_core, gfork_records, gfork_views;
 import gfork_cluster.learner, gfork_cluster.gfork_stream, gfork_cluster.gfork_vsr;
 import merkle_log, trace_ir;
 import gfork_crdt from "../../packages/gfork_crdt";
@@ -95,8 +95,63 @@ fn bench_fused_eda() {
         }
     }
     let ops_s = (n_ops as f64) * 1e9 / best_ns;
-    print("BENCH_FUSED_EDA ops_s=", ops_s as i64, " p50_ns=", best_p50, " p99_ns=", best_p99,
+    print("BENCH_FUSED_EDA [In-Memory Sim] ops_s=", ops_s as i64, " p50_ns=", best_p50, " p99_ns=", best_p99,
           " us_sum=", OrderRegionSumView_get(v_reg, "us"));
+}
+
+fn bench_fused_eda_direct() {
+    // Real durable `DirectIoRing` (`O_DIRECT` + `fdatasync`) WAL -> DBSP `#view` -> SSE (not in-memory sim!).
+    let n_ops: i64 = 128;
+    let tmp_dir: const u8[:] = if TARGET_OS == "windows" { ".work/p41_direct_tmp" } else { "/tmp/p41_direct_tmp" };
+    let _ = fs::make_dirs(tmp_dir);
+    let img = str(tmp_dir, "/p41_fused_direct.gfc");
+    let _ = delete_file(img[..]);
+    var s = sim::Sim {};
+    sim::init_seed(s, 41905, 100000);
+    s.buggify_on = false;
+    var dev = storage_sim::DirectIoRing {};
+    var core = gfork_core::GforkCore {};
+    assert(gfork_core::open_direct(core, dev, s, tmp_dir, img[..],
+                                   gfork_core::CoreConfig { wal_zone_bytes: 1048576, disk_cap_bytes: 4194304 }, true));
+    var p_tbl = OrderRecTable {};
+    var l_tbl = OrderRecTable {};
+    var v_reg = OrderRegionSumViewState {};
+    var lr = learner::WalLearner {};
+    learner::learner_init(lr, 1);
+    var stream = sse::SharedStream {};
+    let sub_slot, _ = sse::shared_subscribe(stream, "");
+    let proof = sse::prove_shared_view(true);
+    var raw_rec: u8[>..] = [];
+    var payload: u8[>..] = [];
+    var lats: i64[>..] = [];
+    let t0 = clock_ns();
+    for i in 0..n_ops {
+        let op0 = clock_ns();
+        let id = i + 1;
+        let reg = if (i & 1) == 0 { "us" } else { "eu" };
+        let ridx = OrderRec_insert(p_tbl, id, reg, 100 + (i % 50));
+        assert(ridx >= 0 && OrderRec_encode_wal(p_tbl, ridx, raw_rec));
+        let lsn, wok = gfork_records::wal_put_record(core, dev, s, OrderRec_TABLE_ID, id, raw_rec[..], id as u64);
+        assert(wok);
+        let lst, applied = learner::learner_pull_sim_with(lr, core) { op, tid, wl, k, v =>
+            OrderRec_apply_wal_op(l_tbl, v_reg, op, tid, wl, k, v)
+        };
+        assert(lst == learner::LearnerPullStatus.Ok && applied == 1 && lr.applied_lsn >= lsn);
+        payload.clear();
+        format(payload, "us=", OrderRegionSumView_get(v_reg, "us"), ",lsn=", lsn);
+        let prev_raw = stream.raw_bytes;
+        assert(sse::view_push_sse(stream, proof, "order_sum", payload[..], lsn) == 1);
+        sse::shared_ack(stream, sub_slot, stream.raw_bytes - prev_raw);
+        lats.push(clock_ns() - op0);
+    }
+    let dt = max(1, clock_ns() - t0);
+    let fsyncs = dev.stat_fsyncs;
+    storage_sim::direct_close(dev);
+    let _ = delete_file(img[..]);
+    sort_i64(lats[..]);
+    let ops_s = (n_ops as f64) * 1e9 / dt;
+    print("BENCH_FUSED_EDA [Real O_DIRECT+fdatasync] ops_s=", ops_s as i64, " p50_us=", lats[n_ops / 2] / 1000,
+          " p99_us=", lats[(n_ops * 99) / 100] / 1000, " fsyncs=", fsyncs, " us_sum=", OrderRegionSumView_get(v_reg, "us"));
 }
 
 fn bench_durable_vsr() {
@@ -149,7 +204,7 @@ fn bench_durable_vsr() {
     let dt = clock_ns() - t0;
     sort_i64(lats[..]);
     let tps = (n_ops as f64) * 1e9 / dt;
-    print("BENCH_VSR_3NODE_DURABLE tps=", tps as i64, " p50_ns=", lats[n_ops / 2], " p99_ns=", lats[(n_ops * 99) / 100],
+    print("BENCH_VSR_3NODE_DURABLE [In-Memory Sim] tps=", tps as i64, " p50_ns=", lats[n_ops / 2], " p99_ns=", lats[(n_ops * 99) / 100],
           " committed=", r0.state.commit_no);
 }
 
@@ -238,6 +293,7 @@ fn bench_crdt_avx2_and_awset() {
 fn main() {
     print("=== Phase 41 Close Benchmark Suite (--release --cpu=native) ===");
     bench_fused_eda();
+    bench_fused_eda_direct();
     bench_durable_vsr();
     bench_gfork_stream_v2();
     bench_crdt_avx2_and_awset();

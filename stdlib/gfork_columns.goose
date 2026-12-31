@@ -1851,6 +1851,136 @@ simd fn str_contains_avx2_2b(sv: const u8[:], needle: const u8[:],
     return false;
 }
 
+// Locate the row owning byte offset `cand` inside a monotonic `RawVarlen`/`Plain` string slab.
+pure fn slab_row_for_pos(str_offs: const u32[:], cm_off: i64, cm_len: i64,
+                         off0: i64, cur_row: i64, cand: i64) -> i64 {
+    var r = cur_row;
+    if r < cm_len && str_offs[cm_off + r + 1] - off0 > cand { return r; }
+    r += 1;
+    if r < cm_len && str_offs[cm_off + r + 1] - off0 > cand { return r; }
+    var lo = r;
+    var hi = cm_len - 1;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if str_offs[cm_off + mid + 1] - off0 <= cand { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+// Clean-room contiguous RG-slab 2-byte rare-pair AVX2 prefilter for `RawVarlen`/`Plain` strings.
+// Strictly rejects cross-row matches (`cand + needle.len <= row_end`).
+simd fn scan_raw_slab_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[:],
+                               p0: i64, p1: i64, v0: vsimd::u8x32, v1: vsimd::u8x32,
+                               b0: u8, b1: u8, m: SelMask&) -> bool {
+    let nlen = needle.len;
+    if nlen <= 0 || p0 < 0 || p1 < 0 || p0 >= nlen || p1 >= nlen { return false; }
+    if cm.len <= 0 || cm.len > RG_ROWS || cm.off < 0 || cm.off + cm.len >= tbl.str_offs.len { return false; }
+    let off0 = tbl.str_offs[cm.off] as i64;
+    let off_end = tbl.str_offs[cm.off + cm.len] as i64;
+    if off_end < off0 || cm.str_base < 0 || cm.str_base + off_end > tbl.str_data.len { return false; }
+    let slab = tbl.str_data[cm.str_base + off0..cm.str_base + off_end];
+    if slab.len < nlen { return true; }
+    let lim = slab.len - nlen + 1;
+    var pos: i64 = 0;
+    var row: i64 = 0;
+    while pos + 32 <= lim {
+        let eq0 = vsimd::cmpeq_u8x32(vsimd::load_u8x32(slab, pos + p0), v0);
+        let eq1 = vsimd::cmpeq_u8x32(vsimd::load_u8x32(slab, pos + p1), v1);
+        var bm = vsimd::movemask_u8x32(vsimd::and_u8x32(eq0, eq1));
+        while bm != 0 {
+            let bit = ctz(bm);
+            bm &= bm - 1;
+            let cand = pos + bit;
+            row = slab_row_for_pos(tbl.str_offs[..], cm.off, cm.len, off0, row, cand);
+            let wbit = (1 as u64) << ((row & 63) as! u64);
+            if (m.words[row >> 6] & wbit) != 0 { continue; }
+            let row_end = tbl.str_offs[cm.off + row + 1] - off0;
+            if cand + nlen <= row_end && (nlen <= 2 || compare(slab[cand..cand + nlen], needle) == 0)
+               && chunk_is_valid(tbl, cm, row) {
+                m.words[row >> 6] |= wbit;
+            }
+        }
+        pos += 32;
+    }
+    while pos < lim {
+        if slab[pos + p0] == b0 && slab[pos + p1] == b1 {
+            row = slab_row_for_pos(tbl.str_offs[..], cm.off, cm.len, off0, row, pos);
+            let wbit = (1 as u64) << ((row & 63) as! u64);
+            if (m.words[row >> 6] & wbit) == 0 {
+                let row_end = tbl.str_offs[cm.off + row + 1] - off0;
+                if pos + nlen <= row_end && (nlen <= 2 || compare(slab[pos..pos + nlen], needle) == 0)
+                   && chunk_is_valid(tbl, cm, row) {
+                    m.words[row >> 6] |= wbit;
+                }
+            }
+        }
+        pos += 1;
+    }
+    return true;
+}
+
+// Clean-room contiguous RG-slab `PrefixLit` AVX2 prefilter for `filter_str_regex` on `RawVarlen`/`Plain`.
+simd fn scan_raw_slab_regex_prefix(tbl: const Table&, cm: const ChunkMeta&,
+                                   re: const regex::Regex&, m: SelMask&) -> bool {
+    if re.nullable || re.skip != regex::Skip.PrefixLit || re.prefix_lit.len < 2 { return false; }
+    if cm.len <= 0 || cm.len > RG_ROWS || cm.off < 0 || cm.off + cm.len >= tbl.str_offs.len { return false; }
+    let off0 = tbl.str_offs[cm.off] as i64;
+    let off_end = tbl.str_offs[cm.off + cm.len] as i64;
+    if off_end < off0 || cm.str_base < 0 || cm.str_base + off_end > tbl.str_data.len { return false; }
+    let slab = tbl.str_data[cm.str_base + off0..cm.str_base + off_end];
+    let lit = re.prefix_lit[..];
+    let llen = lit.len;
+    if slab.len < llen { return true; }
+    let p0, p1 = pick_rare_pair(lit);
+    let b0 = lit[p0];
+    let b1 = lit[p1];
+    let v0 = vsimd::splat_u8x32(b0);
+    let v1 = vsimd::splat_u8x32(b1);
+    let lim = slab.len - llen + 1;
+    var pos: i64 = 0;
+    var row: i64 = 0;
+    var last_checked: i64 = -1;
+    while pos + 32 <= lim {
+        let eq0 = vsimd::cmpeq_u8x32(vsimd::load_u8x32(slab, pos + p0), v0);
+        let eq1 = vsimd::cmpeq_u8x32(vsimd::load_u8x32(slab, pos + p1), v1);
+        var bm = vsimd::movemask_u8x32(vsimd::and_u8x32(eq0, eq1));
+        while bm != 0 {
+            let bit = ctz(bm);
+            bm &= bm - 1;
+            let cand = pos + bit;
+            row = slab_row_for_pos(tbl.str_offs[..], cm.off, cm.len, off0, row, cand);
+            if row == last_checked { continue; }
+            let row_start = tbl.str_offs[cm.off + row] - off0;
+            let row_end = tbl.str_offs[cm.off + row + 1] - off0;
+            if cand + llen <= row_end && (llen <= 2 || compare(slab[cand..cand + llen], lit) == 0) {
+                last_checked = row;
+                if chunk_is_valid(tbl, cm, row) && regex::matches(re, slab[row_start..row_end]) {
+                    m.words[row >> 6] |= (1 as u64) << ((row & 63) as! u64);
+                }
+            }
+        }
+        pos += 32;
+    }
+    while pos < lim {
+        if slab[pos + p0] == b0 && slab[pos + p1] == b1 {
+            row = slab_row_for_pos(tbl.str_offs[..], cm.off, cm.len, off0, row, pos);
+            if row != last_checked {
+                let row_start = tbl.str_offs[cm.off + row] - off0;
+                let row_end = tbl.str_offs[cm.off + row + 1] - off0;
+                if pos + llen <= row_end && (llen <= 2 || compare(slab[pos..pos + llen], lit) == 0) {
+                    last_checked = row;
+                    if chunk_is_valid(tbl, cm, row) && regex::matches(re, slab[row_start..row_end]) {
+                        m.words[row >> 6] |= (1 as u64) << ((row & 63) as! u64);
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    return true;
+}
+
 fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[:]) -> SelMask {
     var m = SelMask { len: cm.len, words: [0; 32] };
     if cm.zone.non_null_count == 0 { return m; }
@@ -1913,11 +2043,14 @@ fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8
             }
         }
     } else {
-        for i in 0..cm.len {
-            if chunk_is_valid(tbl, cm, i) {
-                let sv = str_get(tbl, cm, i);
-                if str_contains_avx2_2b(sv, needle, p0, p1, v0, v1, b0, b1) {
-                    m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+        if !((cm.codec == Codec.RawVarlen || cm.codec == Codec.Plain)
+             && scan_raw_slab_contains(tbl, cm, needle, p0, p1, v0, v1, b0, b1, m)) {
+            for i in 0..cm.len {
+                if chunk_is_valid(tbl, cm, i) {
+                    let sv = str_get(tbl, cm, i);
+                    if str_contains_avx2_2b(sv, needle, p0, p1, v0, v1, b0, b1) {
+                        m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+                    }
                 }
             }
         }
@@ -1976,9 +2109,12 @@ fn filter_str_regex(tbl: const Table&, cm: const ChunkMeta&, re: const regex::Re
             }
         }
     } else {
-        for i in 0..cm.len {
-            if chunk_is_valid(tbl, cm, i) && regex::matches(re, str_get(tbl, cm, i)) {
-                m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+        if !((cm.codec == Codec.RawVarlen || cm.codec == Codec.Plain)
+             && scan_raw_slab_regex_prefix(tbl, cm, re, m)) {
+            for i in 0..cm.len {
+                if chunk_is_valid(tbl, cm, i) && regex::matches(re, str_get(tbl, cm, i)) {
+                    m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+                }
             }
         }
     }
@@ -4887,10 +5023,13 @@ simd fn alp_decode_f64(src: const u8[:], out: f64[>..]&, max_n: i64 = 67108864) 
     if packed_bytes > src.len - 17 || exc_bytes > src.len - 17 - packed_bytes { return false; }
     out.resize(n, 0.0);
     if n == 0 { return true; }
-    var deltas: u32[>..] = []; deltas.resize(n, 0);
+    var stack_deltas: u32[2048] = [0; 2048];
+    var heap_deltas: u32[>..] = [];
+    if n > 2048 { heap_deltas.resize(n, 0); }
+    let deltas = if n <= 2048 { stack_deltas[..n] } else { heap_deltas[..n] };
     var pos: i64 = 17;
     if bw > 0 {
-        if !bitunpack_u32(src, pos, n, bw, deltas[..]) { return false; }
+        if !bitunpack_u32(src, pos, n, bw, deltas) { return false; }
     }
     let vf = vsimd::splat_f64x4(ALP_POW10[f]);
     let vie = vsimd::splat_f64x4(ALP_INV10[e]);
@@ -4915,7 +5054,6 @@ simd fn alp_decode_f64(src: const u8[:], out: f64[>..]&, max_n: i64 = 67108864) 
         out[i] = alp_dec_scalar(d, e, f);
         i += 1;
     }
-    let exc_bytes = exc_cnt * 10;
     if exc_bytes > src.len - pos { return false; }
     let bits_off = pos + exc_cnt * 2;
     for k in 0..exc_cnt {
@@ -5893,12 +6031,17 @@ fn filter_dict_fastlanes_gt_sum(tbl: const Table&, cm: const ChunkMeta&, thresh:
             }
             return 0, 0;
         }
-        let sum, cnt = col_fl_unpack_filter_sum_u8_par(tbl.ts_slab[cm.off..cm.off + cm.len], cm.len, thresh);
-        if cnt > 0 {
-            let base = tbl.ts_slab[cm.off..cm.off + cm.len];
-            for i in 0..cm.len {
-                let v = base[i] as u32;
-                if v > thresh { out_vals.push(v); }
+        if thresh >= 255 { return 0, 0; }
+        let t8 = thresh as! u8;
+        let base = tbl.ts_slab[cm.off..cm.off + cm.len];
+        var sum: u64 = 0;
+        var cnt: i64 = 0;
+        for i in 0..cm.len {
+            let b = base[i];
+            if b > t8 {
+                out_vals.push(b);
+                sum += b;
+                cnt += 1;
             }
         }
         return sum, cnt;

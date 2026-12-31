@@ -4063,6 +4063,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     bool json_out = (fmt == "json");
     size_t total_insns = 0, simd_ops = 0, cmov_ops = 0, stack_ops = 0, trap_calls = 0;
     size_t branch_ops = 0, jcc_32b_cliffs = 0;
+    size_t avx_sse_transitions = 0, false_dep_ops = 0;
     uint64_t code_bytes = 0;
     vector<string> matched_syms;
     string mca_body, mca_scoped;
@@ -4103,6 +4104,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         if (any_exact && !m.exact) continue;
         matched_syms.push_back(m.sym);
         mca_in_region = false;
+        bool avx_dirty = false;
         uint64_t first_addr = 0, last_addr = 0;
         bool has_addr = false;
         if (!json_out) printf("; ==== %s (%s) ====\n", m.sym.c_str(), disasm.c_str());
@@ -4138,15 +4140,34 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 (!is_x86 && insn.find("[sp") != string::npos)) stack_ops++;
             if (InsnIsRuntimeTrap(insn))
                 trap_calls++;
-            // CP-188a: 32-byte JCC boundary cliff scanner (Intel JCC erratum / DSB line split).
+            // CP-188a: 32-byte JCC boundary cliff scanner + Travis Downs x86 microarch hazard counters (0 allocs).
             if (is_x86) {
+                auto ascii_lo = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; };
+                auto ieq = [&](string_view a, string_view b) -> bool {
+                    if (a.size() != b.size()) return false;
+                    for (size_t i = 0; i < a.size(); i++) if (ascii_lo(a[i]) != b[i]) return false;
+                    return true;
+                };
+                auto is_ident = [](char c) -> bool {
+                    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+                };
+                auto has_simd_reg = [&](string_view s, char fam) -> bool {
+                    for (size_t i = 0; i + 3 < s.size(); i++) {
+                        if (ascii_lo(s[i]) == fam && ascii_lo(s[i + 1]) == 'm' && ascii_lo(s[i + 2]) == 'm' &&
+                            s[i + 3] >= '0' && s[i + 3] <= '9' && (i == 0 || !is_ident(s[i - 1])))
+                            return true;
+                    }
+                    return false;
+                };
                 string_view iv = insn;
                 string_view mn;
                 for (;;) {
                     auto sp = iv.find_first_of(" \t");
                     auto tok = sp == string_view::npos ? iv : iv.substr(0, sp);
-                    if (tok == "rep" || tok == "repz" || tok == "repne" || tok == "bnd" ||
-                        tok == "notrack" || tok == "cs" || tok == "ds" || tok == "data16" || tok == "lock") {
+                    if (ieq(tok, "rep") || ieq(tok, "repz") || ieq(tok, "repe") || ieq(tok, "repne") ||
+                        ieq(tok, "repnz") || ieq(tok, "bnd") || ieq(tok, "notrack") || ieq(tok, "cs") ||
+                        ieq(tok, "ds") || ieq(tok, "data16") || ieq(tok, "lock") || ieq(tok, "{vex}") ||
+                        ieq(tok, "{evex}")) {
                         if (sp == string_view::npos) { mn = {}; break; }
                         iv.remove_prefix(sp);
                         auto n2 = iv.find_first_not_of(" \t");
@@ -4167,6 +4188,37 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                             jcc_32b_cliffs++;
                     }
                 }
+                // `53C-BENCH-REAVAL-RIVALS` (Travis Downs microarch hazard counters, zero-alloc string_view):
+                // (1) AVX-256/512 -> legacy non-VEX SSE transitions without `vzeroupper`,
+                // (2) Partial-register / false-dependency instructions (both SSE and VEX scalar forms + AT&T suffixes).
+                if (!mn.empty()) {
+                    string_view ops_raw = (iv.size() > mn.size()) ? iv.substr(mn.size()) : string_view{};
+                    if (auto hc = ops_raw.find('#'); hc != string_view::npos) ops_raw = ops_raw.substr(0, hc);
+                    if (auto sc = ops_raw.find(';'); sc != string_view::npos) ops_raw = ops_raw.substr(0, sc);
+                    if (auto ac = ops_raw.find('<'); ac != string_view::npos) ops_raw = ops_raw.substr(0, ac);
+                    char m0 = ascii_lo(mn[0]);
+                    if (ieq(mn, "vzeroupper") || ieq(mn, "vzeroall") || ieq(mn, "ret") || ieq(mn, "retq")) {
+                        avx_dirty = false;
+                    } else if (m0 == 'v' && (has_simd_reg(ops_raw, 'y') || has_simd_reg(ops_raw, 'z'))) {
+                        avx_dirty = true;
+                    } else if (avx_dirty && m0 != 'v' && has_simd_reg(ops_raw, 'x')) {
+                        avx_sse_transitions++;
+                        avx_dirty = false;
+                    }
+                    string_view core = (m0 == 'v' && mn.size() > 1) ? mn.substr(1) : mn;
+                    bool is_fdep = false;
+                    if (m0 != 'v') {
+                        is_fdep = ieq(mn, "popcnt") || ieq(mn, "popcntw") || ieq(mn, "popcntl") || ieq(mn, "popcntq") ||
+                                  ieq(mn, "tzcnt")  || ieq(mn, "tzcntw")  || ieq(mn, "tzcntl")  || ieq(mn, "tzcntq")  ||
+                                  ieq(mn, "lzcnt")  || ieq(mn, "lzcntw")  || ieq(mn, "lzcntl")  || ieq(mn, "lzcntq");
+                    }
+                    if (!is_fdep) {
+                        is_fdep = ieq(core, "cvtsi2sd") || ieq(core, "cvtsi2sdl") || ieq(core, "cvtsi2sdq") ||
+                                  ieq(core, "cvtsi2ss") || ieq(core, "cvtsi2ssl") || ieq(core, "cvtsi2ssq") ||
+                                  ieq(core, "sqrtsd")   || ieq(core, "sqrtss");
+                    }
+                    if (is_fdep) false_dep_ops++;
+                }
             }
             auto clean = insn;
             if (insn.find("<gs_mca_begin") != string::npos || insn.find("<_gs_mca_begin") != string::npos) {
@@ -4185,8 +4237,8 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         if (has_addr && last_addr >= first_addr) code_bytes += (last_addr - first_addr) + 4;
     }
     if (!json_out)
-        printf("\n; [goose asm summary] insns=%zu simd=%zu cmov=%zu stack_mem=%zu traps=%zu\n",
-               total_insns, simd_ops, cmov_ops, stack_ops, trap_calls);
+        printf("\n; [goose asm summary] insns=%zu simd=%zu cmov=%zu stack_mem=%zu traps=%zu avx_sse=%zu false_dep=%zu\n",
+               total_insns, simd_ops, cmov_ops, stack_ops, trap_calls, avx_sse_transitions, false_dep_ops);
     size_t ct_insns = 0, ct_callees = 0;
     vector<string> ct_violations;
     if (!ct_mode.empty()) {
@@ -4280,12 +4332,13 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                JsonQ(file).c_str(), JsonQ(cpu.empty() ? "native" : cpu).c_str(), JsonQ(disasm).c_str());
         for (size_t i = 0; i < matched_syms.size(); i++)
             printf("%s%s", i ? "," : "", JsonQ(matched_syms[i]).c_str());
-        printf("],\"insns\":%zu,\"code_bytes\":%llu,\"dsb_safe\":%s,\"simd\":%zu,\"cmov\":%zu,\"stack_mem\":%zu,\"stack_ratio\":%.4f,\"branch_ops\":%zu,\"jcc_32b_cliffs\":%zu,\"traps\":%zu,"
+        printf("],\"insns\":%zu,\"code_bytes\":%llu,\"dsb_safe\":%s,\"simd\":%zu,\"cmov\":%zu,\"stack_mem\":%zu,\"stack_ratio\":%.4f,\"branch_ops\":%zu,\"jcc_32b_cliffs\":%zu,\"avx_sse_transitions\":%zu,\"false_dep_ops\":%zu,\"traps\":%zu,"
                "\"mca_requested\":%s,\"mca_available\":%s,\"mca_ok\":%s,\"mca_scoped\":%s,"
                "\"ipc\":%.4f,\"block_rthroughput\":%.4f,\"uops_per_cycle\":%.4f,\"total_cycles\":%d,\"total_uops\":%d,"
                "\"dep_cycles_pct\":%.2f,\"res_pressure_pct\":%.2f,\"bottleneck_stage\":%s",
                total_insns, (unsigned long long)code_bytes, code_bytes <= 4096 ? "true" : "false",
-               simd_ops, cmov_ops, stack_ops, stack_ratio, branch_ops, jcc_32b_cliffs, trap_calls,
+               simd_ops, cmov_ops, stack_ops, stack_ratio, branch_ops, jcc_32b_cliffs,
+               avx_sse_transitions, false_dep_ops, trap_calls,
                use_mca ? "true" : "false", mca_available ? "true" : "false", mca_ok ? "true" : "false",
                (mca_has_region && !mca_scoped.empty()) ? "true" : "false",
                mca_ipc, mca_rthroughput, mca_uops_per_cycle, mca_total_cycles, mca_total_uops,

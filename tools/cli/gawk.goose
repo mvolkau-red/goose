@@ -113,6 +113,10 @@ const OP_FORIN_STEP: u8 = 43; // a = iter var slot, b = jump-on-done ip
 const OP_ARR_INC:    u8 = 44; // a = arr slot, b = delta (+1/-1), c = 1 if post-inc (pops key)
 const OP_ARR_OP_ASN: u8 = 45; // a = arr slot, b = op (OP_ADD..OP_MOD), pops val, key
 const OP_FORIN_POP:  u8 = 46; // pops active for-in iterator on break
+const OP_ARR_INC_FC: u8 = 47; // superinstruction: (++|--)? arrs[a][$b] (++|--)? (c bit0: +1/-1, bit1: post)
+
+const ARR_EMPTY:   u8 = 128; // SwissTable empty control byte (MSB 1)
+const ARR_DELETED: u8 = 254; // SwissTable tombstone control byte (MSB 1)
 
 const BI_LENGTH:  i32 = 1;
 const BI_SUBSTR:  i32 = 2;
@@ -770,11 +774,18 @@ recursive fn parse_unary(src: const u8[:], lx: Lexer&, pr: AwkProg&) {
         if lx.pos < src.len && src[lx.pos] == '[' {
             lx.pos += 1;
             let aid = ap_add_arr(pr, name);
+            let code_mark = pr.code.len;
             parse_expr(src, lx, pr);
             lex_skip_hws(src, lx);
             if lx.pos >= src.len || src[lx.pos] != ']' { lx.err = true; return; }
             lx.pos += 1;
-            let _ = ap_emit(pr, OP_ARR_INC, aid, delta, 0);
+            if pr.code.len == code_mark + 1 && pr.code[code_mark].op == OP_LOAD_FLDC {
+                let kf = pr.code[code_mark].a;
+                pr.code.resize(code_mark, Instr { .. });
+                let _ = ap_emit(pr, OP_ARR_INC_FC, aid, kf, if delta > 0 { 1 } else { 0 });
+            } else {
+                let _ = ap_emit(pr, OP_ARR_INC, aid, delta, 0);
+            }
         } else {
             let vid = ap_add_var(pr, name);
             if vid == VAR_NF { pr.has_dyn_field = true; }
@@ -963,6 +974,7 @@ recursive fn parse_primary(src: const u8[:], lx: Lexer&, pr: AwkProg&) {
         if lx.pos < src.len && src[lx.pos] == '[' {
             lx.pos += 1;
             let aid = ap_add_arr(pr, name);
+            let code_mark = pr.code.len;
             parse_expr(src, lx, pr);
             lex_skip_hws(src, lx);
             while lx.pos < src.len && src[lx.pos] == ',' {
@@ -980,7 +992,13 @@ recursive fn parse_primary(src: const u8[:], lx: Lexer&, pr: AwkProg&) {
                || (src[lx.pos] == '-' && src[lx.pos + 1] == '-')) {
                 let delta: i32 = if src[lx.pos] == '+' { 1 } else { -1 };
                 lx.pos += 2;
-                let _ = ap_emit(pr, OP_ARR_INC, aid, delta, 1);
+                if pr.code.len == code_mark + 1 && pr.code[code_mark].op == OP_LOAD_FLDC {
+                    let kf = pr.code[code_mark].a;
+                    pr.code.resize(code_mark, Instr { .. });
+                    let _ = ap_emit(pr, OP_ARR_INC_FC, aid, kf, (if delta > 0 { 1 } else { 0 }) | 2);
+                } else {
+                    let _ = ap_emit(pr, OP_ARR_INC, aid, delta, 1);
+                }
             } else {
                 let _ = ap_emit(pr, OP_LOAD_ARR, aid);
             }
@@ -1272,15 +1290,16 @@ struct ForInIter {
 
 root struct AwkRt {
     vars: AwkVal[>..],
-    // Unified flat open-addressed associative array table keyed by `(arr_id, key_bytes)`.
+    // Unified flat SwissTable associative array table keyed by `(arr_id, key_bytes)`.
     arr_keys_buf: u8[>..],
     arr_ids:      i32[>..],
     arr_k_offs:   i32[>..],
     arr_k_lens:   i32[>..],
     arr_vals:     AwkVal[>..],
-    arr_used:     u8[>..],
-    arr_len:      i64 = 0,
-    arr_tomb:     i64 = 0,
+    arr_ctrl:        u8[>..],
+    arr_len:         i64 = 0,
+    arr_tomb:        i64 = 0,
+    arr_dead_kbytes: i64 = 0,
     strs:         u8[>..],        // persistent string storage (vars, constants, modified $0)
     strs_gc_lim:  i64 = 4194304,  // compacting GC threshold for `rt.strs` (4 MiB initial)
     line_strs:    u8[>..],        // per-line scratch strings (cleared every line => O(1) RAM!)
@@ -1318,100 +1337,202 @@ root struct AwkRt {
     dyn_re_base: i32 = -1,
 }
 
-fn arr_grow(rt: AwkRt&) {
-    let old_cap = rt.arr_used.len;
-    // Rehash in-place at same capacity when tombstones dominate (prevents unbounded growth after deletes).
-    let new_cap = if old_cap == 0 { 64 } else if rt.arr_len * 4 < old_cap { old_cap } else { old_cap * 2 };
-    var n_keys: u8[>..]     = [];
-    var n_ids:  i32[>..]    = [];
-    var n_offs: i32[>..]    = [];
-    var n_lens: i32[>..]    = [];
-    var n_vals: AwkVal[>..] = [];
-    var n_used: u8[>..]     = [];
-    n_ids.resize(new_cap, 0);
-    n_offs.resize(new_cap, 0);
-    n_lens.resize(new_cap, 0);
-    n_vals.resize(new_cap, AwkVal { .. });
-    n_used.resize(new_cap, 0);
-    let mask = (new_cap - 1) as! u64;
-    for i in 0..old_cap {
-        if rt.arr_used[i] == 1 {
-            let ks = rt.arr_keys_buf[rt.arr_k_offs[i]..rt.arr_k_offs[i] + rt.arr_k_lens[i]];
-            var slot = (fnv1a_arr_key(rt.arr_ids[i], ks) & mask) as i64;
-            while n_used[slot] != 0 { slot = (slot + 1) & (new_cap - 1); }
+fn arr_first_open(rt: const AwkRt&, h: u64) -> i64 {
+    let gmask = (rt.arr_ctrl.len >> 4) - 1;
+    var g = (h as! i64) & gmask;
+    var step: i64 = 0;
+    loop {
+        let base = g << 4;
+        let nf = match_high_bit16(rt.arr_ctrl[..], base);
+        if nf != 0 { return base + ctz(nf); }
+        step += 1;
+        g = (g + step) & gmask;
+    }
+}
+
+fn arr_compact_keys(rt: AwkRt&) {
+    var n_keys: u8[>..] = [];
+    for i in 0..rt.arr_ctrl.len {
+        if rt.arr_ctrl[i] < 128 {
             let ko = n_keys.len as! i32;
-            n_keys.append(ks);
-            n_ids[slot] = rt.arr_ids[i];
-            n_offs[slot] = ko;
-            n_lens[slot] = ks.len as! i32;
-            n_vals[slot] = rt.arr_vals[i];
-            n_used[slot] = 1;
+            let kl = rt.arr_k_lens[i];
+            n_keys.append(rt.arr_keys_buf[rt.arr_k_offs[i]..rt.arr_k_offs[i] + kl]);
+            rt.arr_k_offs[i] = ko;
         }
     }
     rt.arr_keys_buf = copy(n_keys);
-    rt.arr_ids = copy(n_ids);
-    rt.arr_k_offs = copy(n_offs);
-    rt.arr_k_lens = copy(n_lens);
-    rt.arr_vals = copy(n_vals);
-    rt.arr_used = copy(n_used);
+    rt.arr_dead_kbytes = 0;
+}
+
+// In-place SwissTable cycle-chasing rehash (zero secondary table allocation or `copy()`).
+fn arr_grow(rt: AwkRt&) {
+    let old_cap = rt.arr_ctrl.len;
+    let new_cap = if old_cap == 0 { 64 } else if rt.arr_len * 4 < old_cap { old_cap } else { old_cap * 2 };
+    if old_cap == 0 {
+        rt.arr_ids.resize(new_cap, 0);
+        rt.arr_k_offs.resize(new_cap, 0);
+        rt.arr_k_lens.resize(new_cap, 0);
+        rt.arr_vals.resize(new_cap, AwkVal { .. });
+        rt.arr_ctrl.resize(new_cap, ARR_EMPTY);
+        rt.arr_tomb = 0;
+        rt.arr_dead_kbytes = 0;
+        return;
+    }
+    if rt.arr_len == 0 {
+        for i in 0..old_cap { rt.arr_ctrl[i] = ARR_EMPTY; }
+        rt.arr_keys_buf.clear();
+        rt.arr_tomb = 0;
+        rt.arr_dead_kbytes = 0;
+        return;
+    }
+    // Compact dead key bytes whenever deleted bytes dominate so delete-heavy loops stay O(live) and <2 GiB.
+    if rt.arr_dead_kbytes > 65536 && rt.arr_dead_kbytes * 2 >= rt.arr_keys_buf.len {
+        arr_compact_keys(rt);
+    }
+    if new_cap > old_cap {
+        rt.arr_ids.resize(new_cap, 0);
+        rt.arr_k_offs.resize(new_cap, 0);
+        rt.arr_k_lens.resize(new_cap, 0);
+        rt.arr_vals.resize(new_cap, AwkVal { .. });
+        rt.arr_ctrl.resize(new_cap, ARR_EMPTY);
+    }
+    for i in 0..old_cap {
+        let c = rt.arr_ctrl[i];
+        if c < 128 {
+            rt.arr_ctrl[i] = ARR_DELETED;
+        } else if c == ARR_DELETED {
+            rt.arr_ctrl[i] = ARR_EMPTY;
+        }
+    }
+    for i in 0..old_cap {
+        if rt.arr_ctrl[i] != ARR_DELETED { continue; }
+        var cur_id = rt.arr_ids[i];
+        var cur_ko = rt.arr_k_offs[i];
+        var cur_kl = rt.arr_k_lens[i];
+        var cur_val = rt.arr_vals[i];
+        rt.arr_ctrl[i] = ARR_EMPTY;
+        loop {
+            let ks = rt.arr_keys_buf[cur_ko..cur_ko + cur_kl];
+            let h = fnv1a_arr_key(cur_id, ks);
+            let h2 = (h >> 57) as! u8;
+            let j = arr_first_open(rt, h);
+            if rt.arr_ctrl[j] == ARR_EMPTY {
+                rt.arr_ctrl[j] = h2;
+                rt.arr_ids[j] = cur_id;
+                rt.arr_k_offs[j] = cur_ko;
+                rt.arr_k_lens[j] = cur_kl;
+                rt.arr_vals[j] = cur_val;
+                break;
+            }
+            let nid = rt.arr_ids[j];
+            let nko = rt.arr_k_offs[j];
+            let nkl = rt.arr_k_lens[j];
+            let nval = rt.arr_vals[j];
+            rt.arr_ctrl[j] = h2;
+            rt.arr_ids[j] = cur_id;
+            rt.arr_k_offs[j] = cur_ko;
+            rt.arr_k_lens[j] = cur_kl;
+            rt.arr_vals[j] = cur_val;
+            cur_id = nid;
+            cur_ko = nko;
+            cur_kl = nkl;
+            cur_val = nval;
+        }
+    }
     rt.arr_tomb = 0;
 }
 
 fn arr_slot(rt: AwkRt&, aid: i32, key: const u8[:], create: bool) -> i64 {
-    if rt.arr_used.len == 0 {
+    if rt.arr_ctrl.len == 0 {
         if !create { return -1; }
         arr_grow(rt);
-    } else if create && (rt.arr_len + rt.arr_tomb + 1) * 10 >= rt.arr_used.len * 7 {
+    } else if create && (rt.arr_len + rt.arr_tomb + 1) * 8 >= rt.arr_ctrl.len * 7 {
         arr_grow(rt);
     }
-    let cap = rt.arr_used.len;
-    let mask = (cap - 1) as! u64;
-    var slot = (fnv1a_arr_key(aid, key) & mask) as i64;
-    var first_tomb: i64 = -1;
+    let h = fnv1a_arr_key(aid, key);
+    let h2 = (h >> 57) as! u8;
+    let gmask = (rt.arr_ctrl.len >> 4) - 1;
+    var g = (h as! i64) & gmask;
+    var step: i64 = 0;
+    var first_open: i64 = -1;
     loop {
-        let u = rt.arr_used[slot];
-        if u == 0 {
+        let base = g << 4;
+        var m = match_byte16(rt.arr_ctrl[..], base, h2);
+        while m != 0 {
+            let idx = base + ctz(m);
+            if rt.arr_ids[idx] == aid && rt.arr_k_lens[idx] == key.len
+               && rt.arr_keys_buf[rt.arr_k_offs[idx]..rt.arr_k_offs[idx] + rt.arr_k_lens[idx]] == key {
+                return idx;
+            }
+            m &= m - 1;
+        }
+        if create && first_open < 0 {
+            let nf = match_high_bit16(rt.arr_ctrl[..], base);
+            if nf != 0 { first_open = base + ctz(nf); }
+        }
+        if match_byte16(rt.arr_ctrl[..], base, ARR_EMPTY) != 0 {
             if !create { return -1; }
-            let dst = if first_tomb >= 0 { rt.arr_tomb -= 1; first_tomb } else { slot };
+            let dst = first_open;
+            if rt.arr_ctrl[dst] == ARR_DELETED { rt.arr_tomb -= 1; }
             let ko = rt.arr_keys_buf.len as! i32;
             rt.arr_keys_buf.append(key);
             rt.arr_ids[dst] = aid;
             rt.arr_k_offs[dst] = ko;
             rt.arr_k_lens[dst] = key.len as! i32;
             rt.arr_vals[dst] = AwkVal { .. };
-            rt.arr_used[dst] = 1;
+            rt.arr_ctrl[dst] = h2;
             rt.arr_len += 1;
             return dst;
         }
-        if u == 1 {
-            if rt.arr_ids[slot] == aid && rt.arr_k_lens[slot] == key.len
-               && rt.arr_keys_buf[rt.arr_k_offs[slot]..rt.arr_k_offs[slot] + rt.arr_k_lens[slot]] == key {
-                return slot;
-            }
-        } else if first_tomb < 0 {
-            first_tomb = slot;
-        }
-        slot = (slot + 1) & (cap - 1);
+        step += 1;
+        g = (g + step) & gmask;
     }
 }
 
-fn arr_delete(rt: AwkRt&, aid: i32, key: const u8[:]) {
-    let s = arr_slot(rt, aid, key, false);
+fn arr_slot_val(rt: AwkRt&, src: const u8[:], aid: i32, kv: AwkVal, create: bool) -> i64 {
+    if kv.kind == VK_STR || kv.kind == VK_STRNUM {
+        if kv.in_src { return arr_slot(rt, aid, src[kv.off..kv.off + kv.len], create); }
+        if kv.off < 0 {
+            let lo = -(kv.off + 1);
+            return arr_slot(rt, aid, rt.line_strs[lo..lo + kv.len], create);
+        }
+        return arr_slot(rt, aid, rt.strs[kv.off..kv.off + kv.len], create);
+    }
+    rt.tmp1.clear();
+    val_append_str(rt.tmp1, rt, src, kv);
+    return arr_slot(rt, aid, rt.tmp1[..], create);
+}
+
+fn arr_delete_slot(rt: AwkRt&, s: i64) {
     if s >= 0 {
-        rt.arr_used[s] = 2;
+        let gbase = s & ~15;
+        if match_byte16(rt.arr_ctrl[..], gbase, ARR_EMPTY) != 0 {
+            rt.arr_ctrl[s] = ARR_EMPTY;
+        } else {
+            rt.arr_ctrl[s] = ARR_DELETED;
+            rt.arr_tomb += 1;
+        }
+        rt.arr_dead_kbytes += rt.arr_k_lens[s];
         rt.arr_vals[s] = AwkVal { .. };
         rt.arr_len -= 1;
-        rt.arr_tomb += 1;
+        if rt.arr_len == 0 {
+            rt.arr_keys_buf.clear();
+            rt.arr_dead_kbytes = 0;
+        } else if rt.arr_dead_kbytes > 65536 && rt.arr_dead_kbytes * 2 >= rt.arr_keys_buf.len {
+            arr_compact_keys(rt);
+        }
     }
+}
+
+fn arr_delete_val(rt: AwkRt&, src: const u8[:], aid: i32, kv: AwkVal) {
+    let s = arr_slot_val(rt, src, aid, kv, false);
+    arr_delete_slot(rt, s);
 }
 
 fn arr_clear(rt: AwkRt&, aid: i32) {
-    for i in 0..rt.arr_used.len {
-        if rt.arr_used[i] == 1 && rt.arr_ids[i] == aid {
-            rt.arr_used[i] = 2;
-            rt.arr_vals[i] = AwkVal { .. };
-            rt.arr_len -= 1;
-            rt.arr_tomb += 1;
+    for i in 0..rt.arr_ctrl.len {
+        if rt.arr_ctrl[i] < 128 && rt.arr_ids[i] == aid {
+            arr_delete_slot(rt, i);
         }
     }
 }
@@ -1455,8 +1576,8 @@ fn rt_compact_strs(rt: AwkRt&) {
             rt.vars[i].off = noff;
         }
     }
-    for i in 0..rt.arr_used.len {
-        if rt.arr_used[i] == 1 {
+    for i in 0..rt.arr_ctrl.len {
+        if rt.arr_ctrl[i] < 128 {
             let v = rt.arr_vals[i];
             if (v.kind == VK_STR || v.kind == VK_STRNUM) && !v.in_src && v.off >= 0 {
                 let noff = nstrs.len as! i32;
@@ -2219,18 +2340,31 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
             rt.stack.push(nv);
             continue;
         }
+        if op == OP_ARR_INC_FC {
+            let kv = get_field_val(rt, src, pr, fs_res, ins.b);
+            let s = arr_slot_val(rt, src, ins.a, kv, true);
+            let cur = rt.arr_vals[s];
+            let delta: i64 = if (ins.c & 1) != 0 { 1 } else { -1 };
+            let is_post = (ins.c & 2) != 0;
+            if cur.kind == VK_NUM && cur.is_int && cur.inum >= -SAFE_INT_MAX && cur.inum <= SAFE_INT_MAX {
+                let ni = cur.inum + delta;
+                let nv = AwkVal { kind: VK_NUM, is_int: true, inum: ni, num: ni, .. };
+                rt.arr_vals[s] = nv;
+                rt.stack.push(if is_post { cur } else { nv });
+            } else {
+                let lf, l_int, li = val_to_num(rt, src, cur);
+                let nv = safe_awk_add(lf, l_int, li, delta, true, delta);
+                rt.arr_vals[s] = nv;
+                rt.stack.push(if is_post { AwkVal { kind: VK_NUM, is_int: l_int, inum: li, num: lf, .. } } else { nv });
+            }
+            continue;
+        }
         if op == OP_ARR_ADD_FC {
             // Superinstruction: `arrs[a][$b] += num($c)` (zero-copy key slice + inline int parse!).
             let kv = get_field_val(rt, src, pr, fs_res, ins.b);
             let vv = get_field_val(rt, src, pr, fs_res, ins.c);
             let rf, r_int, ri = val_to_num(rt, src, vv);
-            let s = if kv.in_src {
-                arr_slot(rt, ins.a, src[kv.off..kv.off + kv.len], true)
-            } else {
-                rt.tmp1.clear();
-                val_append_str(rt.tmp1, rt, src, kv);
-                arr_slot(rt, ins.a, rt.tmp1[..], true)
-            };
+            let s = arr_slot_val(rt, src, ins.a, kv, true);
             let lf, l_int, li = val_to_num(rt, src, rt.arr_vals[s]);
             let nv = safe_awk_add(lf, l_int, li, rf, r_int, ri);
             rt.arr_vals[s] = nv;
@@ -2280,16 +2414,12 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
             rt.stack.push(val);
         } else if op == OP_LOAD_ARR {
             let kv = rt.stack.pop();
-            rt.tmp1.clear();
-            val_append_str(rt.tmp1, rt, src, kv);
-            let s = arr_slot(rt, ins.a, rt.tmp1[..], false);
+            let s = arr_slot_val(rt, src, ins.a, kv, false);
             rt.stack.push(if s >= 0 { rt.arr_vals[s] } else { AwkVal { .. } });
         } else if op == OP_STORE_ARR {
             let val = rt.stack.pop();
             let kv = rt.stack.pop();
-            rt.tmp1.clear();
-            val_append_str(rt.tmp1, rt, src, kv);
-            let s = arr_slot(rt, ins.a, rt.tmp1[..], true);
+            let s = arr_slot_val(rt, src, ins.a, kv, true);
             let pv = rt_persist_val(rt, src, val);
             rt.arr_vals[s] = pv;
             rt.stack.push(pv);
@@ -2297,9 +2427,7 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
         } else if op == OP_ARR_OP_ASN {
             let rhs = rt.stack.pop();
             let kv = rt.stack.pop();
-            rt.tmp1.clear();
-            val_append_str(rt.tmp1, rt, src, kv);
-            let s = arr_slot(rt, ins.a, rt.tmp1[..], true);
+            let s = arr_slot_val(rt, src, ins.a, kv, true);
             let lf, l_int, li = val_to_num(rt, src, rt.arr_vals[s]);
             let rf, r_int, ri = val_to_num(rt, src, rhs);
             var nv = AwkVal { .. };
@@ -2325,24 +2453,18 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
             rt.stack.push(nv);
         } else if op == OP_ARR_INC {
             let kv = rt.stack.pop();
-            rt.tmp1.clear();
-            val_append_str(rt.tmp1, rt, src, kv);
-            let s = arr_slot(rt, ins.a, rt.tmp1[..], true);
+            let s = arr_slot_val(rt, src, ins.a, kv, true);
             let lf, l_int, li = val_to_num(rt, src, rt.arr_vals[s]);
             let nv = safe_awk_add(lf, l_int, li, ins.b, true, ins.b);
             rt.arr_vals[s] = nv;
             rt.stack.push(if ins.c != 0 { AwkVal { kind: VK_NUM, is_int: l_int, inum: li, num: lf, .. } } else { nv });
         } else if op == OP_IN_ARR {
             let kv = rt.stack.pop();
-            rt.tmp1.clear();
-            val_append_str(rt.tmp1, rt, src, kv);
-            let hit: i64 = if arr_slot(rt, ins.a, rt.tmp1[..], false) >= 0 { 1 } else { 0 };
+            let hit: i64 = if arr_slot_val(rt, src, ins.a, kv, false) >= 0 { 1 } else { 0 };
             rt.stack.push(AwkVal { kind: VK_NUM, is_int: true, inum: hit, num: hit, .. });
         } else if op == OP_DEL_ARR {
             let kv = rt.stack.pop();
-            rt.tmp1.clear();
-            val_append_str(rt.tmp1, rt, src, kv);
-            arr_delete(rt, ins.a, rt.tmp1[..]);
+            arr_delete_val(rt, src, ins.a, kv);
         } else if op == OP_DUP {
             rt.stack.push(rt.stack[rt.stack.len - 1]);
         } else if op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD || op == OP_POW {
@@ -2473,8 +2595,8 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
             let ii = rt.iters.len - 1;
             let aid = rt.iters[ii].arr_id;
             var s = rt.iters[ii].slot;
-            let cap = rt.arr_used.len;
-            while s < cap && (rt.arr_used[s] != 1 || rt.arr_ids[s] != aid) { s += 1; }
+            let cap = rt.arr_ctrl.len;
+            while s < cap && (rt.arr_ctrl[s] >= 128 || rt.arr_ids[s] != aid) { s += 1; }
             if s >= cap {
                 let _ = rt.iters.pop();
                 ip = ins.b;
@@ -2491,8 +2613,8 @@ fn exec_range(pr: const AwkProg&, rt: AwkRt&, src: const u8[:], res: regex::Rege
                 let aid = if argc >= 1 { rt.stack[base].inum as! i32 } else { -1 };
                 rt.stack.resize(base, AwkVal { .. });
                 var cnt: i64 = 0;
-                for si in 0..rt.arr_used.len {
-                    if rt.arr_used[si] == 1 && rt.arr_ids[si] == aid { cnt += 1; }
+                for si in 0..rt.arr_ctrl.len {
+                    if rt.arr_ctrl[si] < 128 && rt.arr_ids[si] == aid { cnt += 1; }
                 }
                 rt.stack.push(AwkVal { kind: VK_NUM, is_int: true, inum: cnt, num: cnt, .. });
             } else if bi == BI_LENGTH {
@@ -2947,7 +3069,7 @@ fn check_monoid_range(pr: const AwkProg&, s: i32, e: i32,
             if ins.a < 0 || ins.a >= 64 { return false; }
             if ip + 1 >= e || pr.code[ip + 1].op != OP_POP { return false; }
             w_arrs[ins.a] = 1;
-        } else if op == OP_ARR_INC {
+        } else if op == OP_ARR_INC || op == OP_ARR_INC_FC {
             if ins.a < 0 || ins.a >= 64 { return false; }
             if ip + 1 >= e || pr.code[ip + 1].op != OP_POP { return false; }
             w_arrs[ins.a] = 1;
@@ -2977,8 +3099,8 @@ fn rt_monoid_state_ok(pr: const AwkProg&, rt: const AwkRt&,
             }
         }
     }
-    for i in 0..rt.arr_used.len {
-        if rt.arr_used[i] == 1 {
+    for i in 0..rt.arr_ctrl.len {
+        if rt.arr_ctrl[i] < 128 {
             let aid = rt.arr_ids[i];
             if aid >= 0 && aid < 64 && w_arrs[aid] != 0 {
                 let cv = rt.arr_vals[i];
@@ -3046,7 +3168,7 @@ fn check_stateless_range(pr: const AwkProg&, s: i32, e: i32, has_print: bool&) -
         if op == OP_EXIT || op == OP_DEL_ARR || op == OP_FORIN_INIT || op == OP_FORIN_STEP
            || op == OP_FORIN_POP || op == OP_STORE_VAR || op == OP_STORE_ARR
            || op == OP_VAR_INC || op == OP_VAR_ADD_FC || op == OP_ARR_ADD_FC
-           || op == OP_ARR_INC || op == OP_ARR_OP_ASN || op == OP_LOAD_ARR || op == OP_IN_ARR {
+           || op == OP_ARR_INC || op == OP_ARR_INC_FC || op == OP_ARR_OP_ASN || op == OP_LOAD_ARR || op == OP_IN_ARR {
             return false;
         }
         if op == OP_CALL_BI {
@@ -3438,8 +3560,8 @@ fn run_par_monoid_slice(prog_src: const u8[:], fs_str: const u8[:], init_blob: c
         }
     }
     var n_wa: i32 = 0;
-    for i in 0..rt.arr_used.len {
-        if rt.arr_used[i] == 1 {
+    for i in 0..rt.arr_ctrl.len {
+        if rt.arr_ctrl[i] < 128 {
             let aid = rt.arr_ids[i];
             if aid < 0 || aid >= 64 || w_arrs[aid] == 0 { return false, 0; }
             let cv = rt.arr_vals[i];
@@ -3463,8 +3585,8 @@ fn run_par_monoid_slice(prog_src: const u8[:], fs_str: const u8[:], init_blob: c
         }
     }
     push_i32_le(out_pay, n_wa);
-    for i in 0..rt.arr_used.len {
-        if rt.arr_used[i] == 1 && rt.arr_vals[i].kind == VK_NUM {
+    for i in 0..rt.arr_ctrl.len {
+        if rt.arr_ctrl[i] < 128 && rt.arr_vals[i].kind == VK_NUM {
             let ks = rt.arr_keys_buf[rt.arr_k_offs[i]..rt.arr_k_offs[i] + rt.arr_k_lens[i]];
             push_i32_le(out_pay, rt.arr_ids[i]);
             push_i32_le(out_pay, ks.len as! i32);
@@ -3699,8 +3821,8 @@ fn try_run_file_par_monoid(f: const u8[:], prog_src: const u8[:], pr: const AwkP
             }
         }
         var m_rt = AwkRt { .. };
-        for i in 0..rt.arr_used.len {
-            if rt.arr_used[i] == 1 {
+        for i in 0..rt.arr_ctrl.len {
+            if rt.arr_ctrl[i] < 128 {
                 let aid = rt.arr_ids[i];
                 if aid >= 0 && aid < 64 && w_arrs[aid] != 0 && rt.arr_vals[i].kind == VK_NUM {
                     let ks = rt.arr_keys_buf[rt.arr_k_offs[i]..rt.arr_k_offs[i] + rt.arr_k_lens[i]];
@@ -3759,8 +3881,8 @@ fn try_run_file_par_monoid(f: const u8[:], prog_src: const u8[:], pr: const AwkP
                 rt.vars[v] = AwkVal { kind: VK_NUM, is_int: true, inum: s, num: s, .. };
             }
         }
-        for i in 0..m_rt.arr_used.len {
-            if m_rt.arr_used[i] == 1 {
+        for i in 0..m_rt.arr_ctrl.len {
+            if m_rt.arr_ctrl[i] < 128 {
                 let ks = m_rt.arr_keys_buf[m_rt.arr_k_offs[i]..m_rt.arr_k_offs[i] + m_rt.arr_k_lens[i]];
                 let ds = arr_slot(rt, m_rt.arr_ids[i], ks, true);
                 rt.arr_vals[ds] = m_rt.arr_vals[i];

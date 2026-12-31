@@ -31,6 +31,8 @@ def run_pipe(cmd, cwd=None, stdin_bytes=None):
 
 
 def bench_pipe(cmd, runs=3, cwd=None, stdin_bytes=None):
+    # 1 unmeasured warmup to avoid cold-cache bias before timing `runs` iterations.
+    run_pipe(cmd, cwd=cwd, stdin_bytes=stdin_bytes)
     times = []
     last_out = ""
     last_rc = 0
@@ -175,39 +177,50 @@ def main():
             "tok_per_fact": round(tok_m / max(1, facts_2), 1),
         })
 
-        # Task 3: Minified JS Context Search (`ggrep --max-columns 160 --cas-spill` vs unbounded grep vs lossy rtk head-truncate)
+        # Task 3: Minified JS Context Search (`ggrep --max-columns 160 --cas-spill` vs fair `rg --max-columns 160 --max-columns-preview`)
         rc_3, ms_3, out_3 = bench_pipe([
             ggrep, "-n", "-F", "--max-columns", "160", "--max-total", "20", "--cas-spill=1",
             "FENCE_OK_49C", str(poly / "src")
         ], runs=args.runs)
-        unb_cmd = [rg, "-n", "-F", "FENCE_OK_49C", str(poly / "src")] if rg else [ggrep, "-n", "-F", "FENCE_OK_49C", str(poly / "src")]
-        _, ms_u, out_u = bench_pipe(unb_cmd, runs=args.runs)
-        rtk_lossy = out_u[:400]  # simulated lossy head-truncation drops match past col 15,000!
-        rtk_has_fact = "FENCE_OK_49C" in rtk_lossy
+        if rg:
+            rival_cmd_3 = [rg, "-n", "-F", "--max-columns", "160", "--max-columns-preview", "FENCE_OK_49C", str(poly / "src")]
+            rname3 = "rg --max-columns 160"
+        else:
+            rival_cmd_3 = [ggrep, "-n", "-F", "--max-columns", "160", "FENCE_OK_49C", str(poly / "src")]
+            rname3 = "ggrep --max-columns 160 (no CAS)"
+        _, ms_u, out_u = bench_pipe(rival_cmd_3, runs=args.runs)
         gfork_has_cas = ("cas:" in out_3) or ("FENCE_OK_49C" in out_3)
         tok_3 = count_tokens(out_3)
         tok_u = count_tokens(out_u)
         rows.append({
             "task": "T3 Minified JS (18KB line, lossless CAS)",
             "gfork_ms": round(ms_3, 2), "gfork_tok": tok_3,
-            "rival_name": f"{'rg' if rg else 'unbounded'} (rtk recall={0 if not rtk_has_fact else 100}%)",
+            "rival_name": rname3,
             "rival_ms": round(ms_u, 2), "rival_tok": tok_u,
             "tok_reduction": round(tok_u / max(1, tok_3), 2),
             "recall_pct": 100.0 if gfork_has_cas else 0.0,
             "tok_per_fact": round(tok_3, 1),
         })
 
-        # Task 4: Compressed `.log.gz` Error Triage (`ggrep -z` vs `rg -z` / raw gunzip)
+        # Task 4: Compressed `.log.gz` Error Triage (`ggrep -z` vs fair `rg -z` / filtered gzip scan)
         rc_4, ms_4, out_4 = bench_pipe([ggrep, "-z", "-F", '"status":500', "--max-total", "50", str(poly / "logs" / "cluster.log.gz")], runs=args.runs)
         if rg:
             _, ms_4r, out_4r = bench_pipe([rg, "-z", "-F", '"status":500', str(poly / "logs" / "cluster.log.gz")], runs=args.runs)
             rname4 = "rg -z"
         else:
             import gzip
-            t0 = time.perf_counter()
-            out_4r = gzip.open(poly / "logs" / "cluster.log.gz", "rt", encoding="utf-8").read()
-            ms_4r = (time.perf_counter() - t0) * 1000.0
-            rname4 = "raw gunzip read"
+            def _py_gz_filter():
+                with gzip.open(poly / "logs" / "cluster.log.gz", "rt", encoding="utf-8") as fh:
+                    return "".join(ln for ln in fh if '"status":500' in ln)
+            _py_gz_filter()  # warmup
+            t_gz = []
+            out_4r = ""
+            for _ in range(args.runs):
+                t0 = time.perf_counter()
+                out_4r = _py_gz_filter()
+                t_gz.append((time.perf_counter() - t0) * 1000.0)
+            ms_4r = statistics.median(t_gz)
+            rname4 = "python gzip filtered"
         tok_4 = count_tokens(out_4)
         tok_4r = count_tokens(out_4r)
         facts_4 = out_4.count("WAL_CRC_MISMATCH_")

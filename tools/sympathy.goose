@@ -11,7 +11,7 @@
 //   R3: 4-Stage MCA Bottleneck Classifier (`frontend` / `dep_chain` / `port_pressure` / `balanced`, `jcc_32b_cliffs`, `stack_ratio`)
 //   R4: STLB / Page-Density Guidance (`os::alloc_huge` / `u32` slab coalescing when `stlb_cliff_cyc > 20`)
 
-import std, os, proc, json, blake3, binary, comptime, cli, cas, dictionary;
+import std, os, proc, json, blake3, binary, comptime, cli, cas, dictionary, prof;
 import gfork_pack from "../packages/gfork_pack";
 
 const DT_STRUCT:       u8 = 1;
@@ -38,20 +38,23 @@ struct SymStructInfo {
 }
 
 struct SymAsmFn {
-    name_off:         i64  = 0,
-    name_len:         i64  = 0,
-    code_bytes:       i64  = 0,
-    dsb_safe:         bool = true,
-    ipc:              f64  = 0.0,
-    rthroughput:      f64  = 0.0,
-    dep_cycles_pct:   f64  = 0.0,
-    res_pressure_pct: f64  = 0.0,
-    stack_ratio:      f64  = 0.0,
-    branch_ops:       i64  = 0,
-    jcc_32b_cliffs:   i64  = 0,
-    stage_off:        i64  = 0,
-    stage_len:        i64  = 0,
-    mca_ok:           bool = false,
+    name_off:            i64  = 0,
+    name_len:            i64  = 0,
+    code_bytes:          i64  = 0,
+    dsb_safe:            bool = true,
+    ipc:                 f64  = 0.0,
+    rthroughput:         f64  = 0.0,
+    dep_cycles_pct:      f64  = 0.0,
+    res_pressure_pct:    f64  = 0.0,
+    stack_ratio:         f64  = 0.0,
+    cmov_ops:            i64  = 0,
+    branch_ops:          i64  = 0,
+    jcc_32b_cliffs:      i64  = 0,
+    avx_sse_transitions: i64  = 0,
+    false_dep_ops:       i64  = 0,
+    stage_off:           i64  = 0,
+    stage_len:           i64  = 0,
+    mca_ok:              bool = false,
 }
 
 fn run_cmd(av: const (const u8[:])[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
@@ -349,8 +352,11 @@ fn inspect_asm_mca(gbin: const u8[:], target: const u8[:], fn_name: const u8[:],
     let dep_pct, _ = parse_json_f64(out[..], "\"dep_cycles_pct\":");
     let res_pct, _ = parse_json_f64(out[..], "\"res_pressure_pct\":");
     let sratio, _ = parse_json_f64(out[..], "\"stack_ratio\":");
+    let cmovs, _ = parse_json_i64(out[..], "\"cmov\":");
     let bops, _ = parse_json_i64(out[..], "\"branch_ops\":");
     let cliffs, _ = parse_json_i64(out[..], "\"jcc_32b_cliffs\":");
+    let avx_sse, _ = parse_json_i64(out[..], "\"avx_sse_transitions\":");
+    let fdep, _ = parse_json_i64(out[..], "\"false_dep_ops\":");
     let mca_ok = find_bytes(out[..], "\"mca_ok\":true") >= 0;
     var stage: u8[>..] = [];
     if !parse_json_str(out[..], "\"bottleneck_stage\":", stage) { stage.append("balanced"); }
@@ -364,7 +370,8 @@ fn inspect_asm_mca(gbin: const u8[:], target: const u8[:], fn_name: const u8[:],
         dsb_safe: ok_cb && cb > 0 && cb <= dsb_max,
         ipc: ipc, rthroughput: rtp,
         dep_cycles_pct: dep_pct, res_pressure_pct: res_pct, stack_ratio: sratio,
-        branch_ops: bops, jcc_32b_cliffs: cliffs,
+        cmov_ops: cmovs, branch_ops: bops, jcc_32b_cliffs: cliffs,
+        avx_sse_transitions: avx_sse, false_dep_ops: fdep,
         stage_off: soff, stage_len: stage.len, mca_ok: mca_ok,
     });
 }
@@ -478,7 +485,8 @@ fn count_live_law4_tombstones(path: const u8[:] = ".gfork/sdlc.jsonl") -> i64 {
     return seen_off.len;
 }
 
-// `53A-FUTHARK-TUNE`: Strictly advisory `<20`-tok scans (`METAL-XLANE`, `METAL-STLF-BANK`, `METAL-MORSEL-CARRIER`).
+// `53A-FUTHARK-TUNE` / `53C-BENCH-REAVAL-RIVALS`: Strictly advisory `<20`-tok scans
+// (`METAL-XLANE`, `METAL-STLF-BANK`, `METAL-MORSEL-CARRIER`, `METAL-4K-ALIAS`).
 // Never triggers hard `metal_oracle_fail` (avoids false positives on valid `permd_u32x8` sorts!).
 fn collect_metal_advisories(src: const u8[:], out: (const u8[:])[>..]&) {
     out.clear();
@@ -494,6 +502,13 @@ fn collect_metal_advisories(src: const u8[:], out: (const u8[:])[>..]&) {
     if (find_bytes(src, "maddubs_u8_i8") >= 0 || find_bytes(src, "madd_i16") >= 0) &&
        find_bytes(src, "i16") >= 0 && find_bytes(src, "2048") < 0 && find_bytes(src, "inner < 64") < 0 {
         out.push("METAL-MORSEL-CARRIER");
+    }
+    // 4 KiB store-to-load aliasing hazard (power-of-2 4K stride without stagger pad).
+    let has_4k_stride = find_bytes(src, "+ 4096]") >= 0 || find_bytes(src, "* 4096]") >= 0 ||
+                        find_bytes(src, "stride = 4096") >= 0 || find_bytes(src, "i64[512]") >= 0 ||
+                        find_bytes(src, "u64[512]") >= 0;
+    if has_4k_stride && !has_stagger && find_bytes(src, "4160") < 0 && find_bytes(src, "520") < 0 {
+        out.push("METAL-4K-ALIAS");
     }
 }
 
@@ -697,6 +712,7 @@ fn main() {
     var prof_l1i_mpki: f64 = 0.0;
     var prof_dtlb_mpki: f64 = 0.0;
     var prof_ctx_sw: f64 = 0.0;
+    var prof_brmiss_ok = false;
     var prof_page_faults: f64 = 0.0;
     if profile_cmd.len > 0 {
         var cmd_parts: (const u8[:])[>..] = [];
@@ -757,7 +773,7 @@ fn main() {
                         }
                     };
                     if cyc_v > 0.0 && ins_v > 0.0 { prof_ipc = ins_v / cyc_v; }
-                    if br_v > 0.0 && brm_v >= 0.0 { prof_brmiss_pct = (brm_v * 100.0) / br_v; }
+                    if br_v > 0.0 && brm_v >= 0.0 { prof_brmiss_pct = (brm_v * 100.0) / br_v; prof_brmiss_ok = true; }
                     if ins_v > 0.0 && l1i_v > 0.0 { prof_l1i_mpki = (l1i_v * 1000.0) / ins_v; }
                     if ins_v > 0.0 && dtlb_v > 0.0 { prof_dtlb_mpki = (dtlb_v * 1000.0) / ins_v; }
                 }
@@ -797,6 +813,45 @@ fn main() {
     }
     var advisories: (const u8[:])[>..] = [];
     collect_metal_advisories(src[..], advisories);
+    var n_avx_sse: i64 = 0;
+    var n_false_dep: i64 = 0;
+    var n_w2_cmov: i64 = 0;
+    var max_cmov_ops: i64 = 0;
+    for ar in asm_results {
+        if ar.cmov_ops > max_cmov_ops { max_cmov_ops = ar.cmov_ops; }
+        n_avx_sse += ar.avx_sse_transitions;
+        n_false_dep += ar.false_dep_ops;
+    }
+    if prof_brmiss_ok && prof_brmiss_pct <= 0.5 && max_cmov_ops >= gfork_pack::DEFAULT_CMOV_WARN_MIN_OPS {
+        n_w2_cmov += 1;
+        advisories.push("W2-CMOV");
+    } else if has_prof && max_cmov_ops >= gfork_pack::DEFAULT_CMOV_WARN_MIN_OPS {
+        var prof_rec_w2 = false;
+        let est_b0 = if asm_results.len > 0 { asm_results[0].code_bytes } else { 0 };
+        each_split(prof_recs[..], '\n') { rln =>
+            let t = gfork_pack::trim_ws(rln);
+            if t.len > 0 && t[0] == '{' {
+                let br_ki, ok_br = parse_json_f64(t, "\"br_miss_per_ki\":");
+                let pmu_ok = find_bytes(t, "\"hw_pmu_ok\":true") >= 0;
+                let bdec = gfork_pack::evaluate_branch_policy(
+                    pmu_ok && ok_br, br_ki, est_b0,
+                    gfork_pack::BranchEntropyPolicy { max_dsb_bytes: dsb_max, .. },
+                    max_cmov_ops);
+                if bdec.warn_predictable_cmov { n_w2_cmov += 1; prof_rec_w2 = true; }
+            }
+        };
+        if prof_rec_w2 { advisories.push("W2-CMOV"); }
+    }
+    var prof_runq_sat_pct: f64 = 0.0;
+    if has_prof {
+        let rq, ok_rq = parse_json_f64(prof_recs[..], "\"runq_sat_pct\":");
+        if ok_rq && rq >= 0.0 { prof_runq_sat_pct = rq; }
+    }
+    if prof_ran && prof_runq_sat_pct == 0.0 && TARGET_OS == "linux" {
+        let ig = prof::idle_gate_check(prof::IdleGateCfg { max_wait_ms: 0, .. });
+        prof_runq_sat_pct = ig.runq_sat_pct;
+    }
+    if prof_runq_sat_pct > 5.0 { advisories.push("RUNQ-SAT"); }
     let live_tombstones = count_live_law4_tombstones();
     let metal_oracle_fail = (!simd_report_ok || n_split64_warns > 0 || stlf_hits > 0 || n_dsb_warns > 0 || fallbacks.len > 0);
     let fallbacks_exceeded = max_fallbacks >= 0 && fallbacks.len > max_fallbacks;
@@ -878,7 +933,8 @@ fn main() {
                             let est_b = if asm_results.len > 0 { asm_results[0].code_bytes } else { 0 };
                             let bdec = gfork_pack::evaluate_branch_policy(
                                 pmu_ok && ok_br, br_ki, est_b,
-                                gfork_pack::BranchEntropyPolicy { max_dsb_bytes: dsb_max, .. });
+                                gfork_pack::BranchEntropyPolicy { max_dsb_bytes: dsb_max, .. },
+                                max_cmov_ops);
                             if r_cnt > 0 { out.push(','); }
                             out.append("{\"class\":");
                             json::format_string(out, cls);
@@ -897,6 +953,10 @@ fn main() {
                ",\"split64_warnings\":", n_split64_warns,
                ",\"stlf_warnings\":", stlf_hits,
                ",\"jcc_32b_cliffs\":", n_jcc_cliffs,
+               ",\"avx_sse_transitions\":", n_avx_sse,
+               ",\"false_dep_ops\":", n_false_dep,
+               ",\"w2_cmov_warnings\":", n_w2_cmov,
+               ",\"profile_runq_sat_pct\":", prof_runq_sat_pct,
                ",\"stlb_cliff_cyc\":", stlb_cliff_cyc,
                ",\"dsb_warning_count\":", n_dsb_warns,
                ",\"simd_lowered\":", simd_lowered,

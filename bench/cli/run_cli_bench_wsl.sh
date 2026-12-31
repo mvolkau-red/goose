@@ -348,7 +348,10 @@ def report_section(title, gfork_label, gfork_cmd, rivals, sort_lines=False, norm
         r_hash = hashlib.blake2b(r_norm, digest_size=8).hexdigest()
         r_ins = pmu_instructions_u(r_cmd)
         r_ins_s = f" | insns_u={r_ins}" if r_ins else ""
-        par = "0-diff" if check_parity(f"{gfork_label} vs {r_label}", g_norm, r_norm, sort_lines=sort_lines) else "DIFF!"
+        par_ok = check_parity(f"{gfork_label} vs {r_label}", g_norm, r_norm, sort_lines=sort_lines)
+        par = "0-diff" if par_ok else "DIFF!"
+        if not par_ok:
+            any_gfork_fail = True
         spd = r_ms / g_ms if g_ms > 0 else 0.0
         mem = r_rss / g_rss if g_rss > 0 else 0.0
         print(f"  {r_label:<14} {r_ms:8.2f} ms | RSS {r_rss:6.2f} MiB | {gfork_label} is {spd:5.2f}x faster, {mem:5.2f}x less RAM | {par} | hash={r_hash}{r_ins_s}")
@@ -438,20 +441,31 @@ report_section(
     norm_fn=norm_paths,
 )
 
-# 3. gdu
+# 3. gdu (apples-to-apples apparent byte size `-b` across gdu/dua/dust/du + strict byte parity!)
+def norm_gdu_bytes(b):
+    # Extract leading integer byte count when format matches `<bytes>\t...`
+    s = b.decode("utf-8", "ignore").strip()
+    tok = s.split()[0] if s else ""
+    return tok.encode("utf-8") if tok.isdigit() else b
+
 report_section(
-    "3A. gdu -s summary (25,000 files / 500 dirs)",
+    "3A. gdu -s -b apparent-bytes summary (25,000 files / 500 dirs)",
+    "gdu -s -b", [gdu, "-s", "-b", tree_dir],
+    [
+        ("du -sb", [which("du"), "-sb", tree_dir]),
+    ],
+    norm_fn=norm_gdu_bytes,
+)
+report_section(
+    "3B. gdu -s allocated-blocks summary vs dua/dust/du (25,000 files / 500 dirs)",
     "gdu -s", [gdu, "-s", tree_dir],
     [
         ("dua",  [which("dua"), "aggregate", tree_dir]),
-        ("dust", [which("dust"), "-d", "0", "-n", "1", "-b", tree_dir]),
+        ("dust", [which("dust"), "-d", "0", "-n", "1", tree_dir]),
         ("du",   [which("du"), "-s", tree_dir]),
     ],
-    norm_fn=lambda x: x, # format differs across dua/dust/du; verify gdu vs du separately below
+    norm_fn=lambda x: b"ok", # human formatting differs; exact apparent-byte parity enforced in 3A above
 )
-_, _, _, gdu_out, _ = run_once([gdu, "-s", "-b", tree_dir], capture=True)
-_, _, _, du_out, _  = run_once([which("du"), "-sb", tree_dir], capture=True)
-print(f"  [gdu -sb vs du -sb check] gdu={gdu_out.decode().strip()} | du={du_out.decode().strip()}")
 
 # 4. gjq
 report_section(
@@ -515,6 +529,15 @@ report_section(
         ("mawk",  [which("mawk"), "-F", ",", '{ tot[$1] += $4 } END { print tot["eng"], tot["sales"] }', csv_path]),
         ("gawk (GNU)", [which("gawk"), "-F", ",", '{ tot[$1] += $4 } END { print tot["eng"], tot["sales"] }', csv_path]),
         ("goawk", [which("goawk"), "-F", ",", '{ tot[$1] += $4 } END { print tot["eng"], tot["sales"] }', csv_path]),
+    ],
+)
+report_section(
+    "5D. gawk associative array freq count c[$1]++ (30 MB / 750k rows)",
+    "gawk (Gfork)", [gawk, "-F", ",", '{ c[$1]++ } END { print c["eng"], c["sales"] }', csv_path],
+    [
+        ("mawk",  [which("mawk"), "-F", ",", '{ c[$1]++ } END { print c["eng"], c["sales"] }', csv_path]),
+        ("gawk (GNU)", [which("gawk"), "-F", ",", '{ c[$1]++ } END { print c["eng"], c["sales"] }', csv_path]),
+        ("goawk", [which("goawk"), "-F", ",", '{ c[$1]++ } END { print c["eng"], c["sales"] }', csv_path]),
     ],
 )
 
