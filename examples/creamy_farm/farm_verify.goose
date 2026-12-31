@@ -424,18 +424,24 @@ fn verify_farm_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu_idx:
     let atrous_ratio = sh_r_post / max(1.0e-6, sh_r_pre);
     assert(sh_r_post < sh_r_pre * 0.70 && sh_min < 0.75 && sh_max > 0.90 && max_ent_d > 0.15 && gi_min < 0.65 && gi_max > 0.30 && (gi_max - gi_min) > 0.08);
 
-    // Gate M4c (Pond Reflection Mutant Killer): verify `oid==0 && d16<62500` pond pixels render aqua-mint, never raw `(depth_w, foam, 0)`!
+    // Gate M4c (Pond Reflection Mutant Killer) + Gate M6 (Zero Below-Horizon Silhouette Sky-Leak Mutant Killer!):
     var aux_h: u32[>..] = []; aux_h.resize(w * h, 0);
     gpu::readback_u32s(ctx, d_aux, aux_h[..]);
     var pond_n: i64 = 0; var p_r: f64 = 0.0; var p_g: f64 = 0.0; var p_b: f64 = 0.0;
+    var sky_leak_px: i64 = 0;
     for i in 0..(w * h) {
         let ax = aux_h[i];
-        if ((ax >> 26) & 63) == 0 && (ax & 65535) < 62500 {
+        let oid = (ax >> 26) & 63;
+        let d16 = ax & 65535;
+        if oid == 0 && d16 < 62500 {
             pond_n += 1;
             p_r += gfork_gfx::px_r(fb_a[i]); p_g += gfork_gfx::px_g(fb_a[i]); p_b += gfork_gfx::px_b(fb_a[i]);
+        } else if oid == 0 && d16 >= 62500 && (i / w) >= 245 {
+            sky_leak_px += 1;
         }
     }
     assert(pond_n > 200 && (p_b / pond_n) > (p_r / pond_n) + 0.08 && (p_g / pond_n) > (p_r / pond_n) + 0.08);
+    assert(sky_leak_px == 0);
 
     // Gate M5 (Dirty-Only `mip12` Live-Stamp Proof): live `apply_live_stamp` MUST rebuild BOTH `L1` & `L2` (SDF + RGB555) and clear `mip_dirty`!
     let mip_n: i64 = gfork_gfx::CLAY_MIP12_N;
@@ -489,7 +495,7 @@ fn verify_farm_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu_idx:
           " fps=", 1000.0 / max(0.1, avg_ms), " stamp32_avg_ms=", stamp_ms_sum / 32.0,
           " cpu_gpu_sdf_err=", max_sdf_err, " lut_changed=", lut_changed,
           " floor_rough=", floor_rough, " foot_contact=", foot_contact,
-          " atrous_ratio=", atrous_ratio, " ent_sh_d=", max_ent_d, " pond_n=", pond_n,
+          " atrous_ratio=", atrous_ratio, " ent_sh_d=", max_ent_d, " pond_n=", pond_n, " sky_leak=", sky_leak_px,
           " mip_chg=", l1_chg, "/", l2_chg, " rgb=", l1_rgb, "/", l2_rgb,
           " det_diff=", det_diff, " alias_db=", rep.alias_ratio_db, " margin_db=", margin_db);
     assert(avg_ms <= 16.67 && det_diff == 0 && margin_db >= 0.0);

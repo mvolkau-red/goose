@@ -270,8 +270,9 @@ fn k_farm_gbuf(vol: const u32[:], sky_tex: const u32[:],
     var hit_kind: u32 = 0; var hit_m16: u32 = 0; var hit_ent: u32 = 0; var t_best: f32 = 76.0;
     var t_prev: f32 = t; var d_prev: f32 = 1.0;
 
-    // 1. 44-step conservative clay raymarch + 0-load Secant root snap!
-    for _ in 0..44 {
+    // 1. 64-step pixel-cone adaptive conservative clay raymarch + 0-load Secant root snap!
+    //    Adaptive min step `0.022 + t * 0.0035` + 64 steps eliminates grazing-silhouette step exhaustion (0 sky bleed!).
+    for _ in 0..64 {
         let hx = cam_x + rdx * t; let hy = cam_y + rdy * t; let hz = cam_z + rdz * t;
         var d_clay: f32 = hy - farm_world::outer_hill_y(hx, hz);
         if hx > gfork_gfx::CLAY_OX + 0.35 && hx < -gfork_gfx::CLAY_OX - 0.35 && hy > gfork_gfx::CLAY_OY + 0.35 && hy < 10.45 && hz > gfork_gfx::CLAY_OZ + 0.35 && hz < -gfork_gfx::CLAY_OZ - 0.35 {
@@ -298,8 +299,24 @@ fn k_farm_gbuf(vol: const u32[:], sky_tex: const u32[:],
             break;
         }
         t_prev = t; d_prev = d_clay;
-        t += gfork_gfx::f_max(0.022, d_clay * 0.88);
+        t += gfork_gfx::f_max(0.022 + t * 0.0035, d_clay * 0.92);
         if t > 74.0 { break; }
+    }
+    // Analytic outer-hill fallback (`0` SSBO loads, runs only on `<0.1%` extreme grazing misses -> guarantees 0 below-horizon sky bleed!)
+    if hit_kind == 0 && rdy < 0.06 && t < 74.0 {
+        for _ in 0..16 {
+            let hx = cam_x + rdx * t; let hy = cam_y + rdy * t; let hz = cam_z + rdz * t;
+            let dh = hy - farm_world::outer_hill_y(hx, hz);
+            if dh < 0.03 * (1.0 + t * 0.03) {
+                let dn = d_prev - dh;
+                t_best = if dn > 1.0e-4 && d_prev > 0.0 { gfork_gfx::f_clamp(t_prev + (t - t_prev) * d_prev / dn, t_prev, t) } else { t };
+                hit_kind = 1;
+                break;
+            }
+            t_prev = t; d_prev = dh;
+            t += gfork_gfx::f_max(0.25, dh * 0.90);
+            if t > 74.0 { break; }
+        }
     }
 
     // 2. Analytic Ray-Sphere Culled Sculpted Farm Animals (with Secant snap!)
