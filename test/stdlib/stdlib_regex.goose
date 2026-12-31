@@ -224,7 +224,7 @@ fn main() {
     // Errors, and the regex a malformed pattern gives.
     let bad = ["[", "[a", "(", "(a", "a)", "*a", "+", "a{", "a{1", "a{x}", "a{2,1}", "a{1001}",
                "\\", "\\q", "\\xg1", "[z-a]", "(?x)", "(?P<n", "[[a]]", "[a--b]", "[\\w&&x]", "\\b{start}", "\\<", "\\>", "(?R)",
-               "(?:a{1000}){20}", "[ab]*a[ab]{20}"];
+               "(?:a{1000}){20}"];
     for p in bad {
         var err: u8[>..] = [];
         let re = regex::compile(p, err);

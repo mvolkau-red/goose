@@ -35,10 +35,10 @@
 // need none of this.
 //
 // Not supported: CRLF mode (?R), the other word boundaries (`\b{start}`,
-// `\<` and the like), class set operations, and patterns too large to
-// compile: whose programs would need more than MAX_INSTS instructions, or
-// whose DFAs more than MAX_STATES states or more than MAX_WORK steps to
-// build.
+// `\<` and the like), class set operations, and patterns whose NFA programs
+// exceed MAX_INSTS instructions. Patterns whose DFAs exceed EAGER_MAX_STATES
+// (256) compile cleanly via Hybrid Lazy-DFA (<= LAZY_MAX_STATES = 4096) with
+// guaranteed O(N*M) PikeVM fallback (`regex::bake` remains eager <= MAX_STATES).
 //
 // Known differences: the crate factors a prefix that every alternative
 // shares out of an alternation, `a*ab|a*c?` becoming `a*(?:ab|c?)`, which
@@ -54,11 +54,20 @@ import std;
 import dictionary;
 import search;
 
-const MAX_STATES = 10000;     // per DFA
-const MAX_WORK = 50000000;    // per DFA: its states' threads times its columns
-const MAX_INSTS = 10000;      // per program
-const MAX_PREFIX = 8;         // leading byte positions the prefix test considers
-const MAX_REPEAT = 1000;      // the largest count a {n,m} may give
+const MAX_STATES = 10000;        // per eager DFA (used by compile-time `bake`)
+const EAGER_MAX_STATES = 256;    // fast eager DFA cap for `compile`; larger DFAs use Hybrid Lazy-DFA + PikeVM
+const LAZY_MAX_STATES = 4096;    // bounded cache cap for Hybrid Lazy-DFA before PikeVM fallback
+const LAZY_MAX_LISTS: i64 = 131072; // 512 KiB cap on stored NFA thread lists before PikeVM fallback
+const LAZY_UNKNOWN: i32 = -1;
+const LAZY_THRASH:  i32 = -2;
+const LAZY_MATCH_BIT: i32 = 0x40000000; // packed in LazyDfa transition targets (0 idiv, 0 side loads!)
+const LAZY_START_BIT: i32 = 0x20000000;
+const LAZY_ROW_MASK:  i32 = 0x1FFFFFFF;
+const BACKTRACK_MAX_BYTES: i64 = 262144; // 256 KiB packed bitset cap (2,097,152 bits) before PikeVM fallback
+const MAX_WORK = 50000000;     // per DFA: its states' threads times its columns
+const MAX_INSTS = 10000;       // per program
+const MAX_PREFIX = 8;          // leading byte positions the prefix test considers
+const MAX_REPEAT = 1000;       // the largest count a {n,m} may give
 
 // --- the syntax tree ---------------------------------------------------------
 
@@ -183,8 +192,11 @@ struct Regex {
     looks:      bool,         // whether the pattern has assertions
     placed:     bool,         // whether every group has a fixed place
     pure_teddy: bool,         // true when entire pattern is a pure multi-literal alternation (skips DFA!)
+    lazy:       bool,         // true when eager DFA > EAGER_MAX_STATES -> uses Hybrid Lazy-DFA + PikeVM
     lit_anchor: u8,           // 1 = ^lit/\Alit, 2 = lit$/lit\z, 3 = ^lit$/\Alit\z (single-line)
     entry:      i32,          // where the program starts an anchored match
+    head:       i32,          // where the forward unanchored program starts
+    rentry:     i32,          // where the reverse anchored program starts
     classes:    u8[256],      // byte -> its column in the DFAs
     skip:       Skip,
     filter:     Prefilter,
@@ -199,6 +211,7 @@ struct Regex {
     before:  Dfa,
     places:  Place[],
     prog:    Inst[],
+    rprog:   Inst[],         // populated only when `lazy == true` (0 B overhead for eager patterns)
     sets:    (bool[256])[],
     literal:    u8[],        // non-empty when the entire pattern is an exact literal
     prefix_lit: u8[],        // non-empty (len >= 3) when every match starts with this exact prefix literal
@@ -260,13 +273,13 @@ fn escaped_byte(c: u8) -> i64 {
 // Regex::new would.
 fn compile(pattern: u8[:]) -> Regex {
     var err: u8[>..] = [];
-    return build(pattern, err, true);
+    return build(pattern, err, true, EAGER_MAX_STATES, true);
 }
 
 // Compiles a pattern that may be malformed: a syntax error, or a pattern too
 // large to compile, appends its message to `err` and gives a regex that
 // matches nothing.
-fn compile(pattern: u8[:], err: u8[>..]&) -> Regex { build(pattern, err, false) }
+fn compile(pattern: u8[:], err: u8[>..]&) -> Regex { build(pattern, err, false, EAGER_MAX_STATES, true) }
 
 // A regex that matches nothing, as compile gives for a malformed pattern:
 // its forward DFA starts in the dead state.
@@ -274,15 +287,17 @@ fn nothing() -> Regex {
     let dead = Dfa { start: 0, match_end: 1, special: 1, eoi: 0, starts: [0; 4], trans: [0] };
     let none: ByteSet = byte_set([false; 256]);
     return Regex {
-        groups:  1, nullable: false, looks: false, placed: false, pure_teddy: false, lit_anchor: 0, entry: 0, classes: [0; 256],
+        groups:  1, nullable: false, looks: false, placed: false, pure_teddy: false, lazy: false,
+        lit_anchor: 0, entry: 0, head: 0, rentry: 0,
+        classes: [0; 256],
         skip:    Skip.Scan,
         filter:  Prefilter { len: 0, at1: 0, at2: 0, set1: none, set2: none },
         teddy:   search::teddy_empty(), inner: none,
-        fwd:     dead, rev: dead, before: dead, places: [], prog: [Inst.Match], sets: [], literal: [], prefix_lit: [],
+        fwd:     dead, rev: dead, before: dead, places: [], prog: [Inst.Match], rprog: [], sets: [], literal: [], prefix_lit: [],
     };
 }
 
-fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
+fn build(pattern: u8[:], err: u8[>..]&, aborts: bool, eager_limit: i64, allow_lazy: bool) -> Regex {
     var nodes: Node[>..]        = [];
     var sets:  (bool[256])[>..] = [];
     var pos = 0;
@@ -959,31 +974,44 @@ fn build(pattern: u8[:], err: u8[>..]&, aborts: bool) -> Regex {
     }
     let dead = Dfa { start: 0, match_end: 1, special: 1, eoi: 0, starts: [0; 4], trans: [0] };
     let classes = if no_dfa { [0 as u8; 256] } else { byte_classes(sets) };
+    var before_too_big = false;
+    let before_raw = if skip != Skip.Inner { copy(dead) }
+                     else { build_dfa(bprog, sets, classes, bentry, false, false, looks, eager_limit, before_too_big) };
+    if before_too_big {
+        skip = if filter_share < 0.1 { Skip.Prefix } else { Skip.Scan };
+    }
     let scans = skip != Skip.Scan;
     var too_big = false;
+    let fwd_raw = if no_dfa { copy(dead) } else { build_dfa(prog, sets, classes, head, true, scans, looks, eager_limit, too_big) };
+    let rev_raw = if no_dfa || too_big { copy(dead) } else { build_dfa(rprog, sets, classes, rentry, false, false, looks, eager_limit, too_big) };
+    if too_big && !allow_lazy { stop(str("regex: the pattern's DFA would be too large: ", pattern)); }
+    let use_lazy = too_big && allow_lazy && !no_dfa;
     let re = Regex {
         groups:     groups,
         nullable:   !no_dfa && !has_teddy && prefix.len == 0,
         looks:      looks,
         placed:     placed,
         pure_teddy: pure_teddy,
+        lazy:       use_lazy,
         lit_anchor: lit_anchor,
         entry:      entry,
+        head:       head,
+        rentry:     rentry,
         classes:    classes,
         skip:       skip,
         filter:     filter,
         teddy:      if has_teddy { search::teddy_build(tpats[..]) } else { search::teddy_empty() },
         inner:      byte_set(inner),
-        fwd:        if no_dfa { copy(dead) } else { build_dfa(prog, sets, classes, head, true, scans, looks, too_big) },
-        rev:        if no_dfa { copy(dead) } else { build_dfa(rprog, sets, classes, rentry, false, false, looks, too_big) },
-        before:     if skip != Skip.Inner { copy(dead) } else { build_dfa(bprog, sets, classes, bentry, false, false, looks, too_big) },
+        fwd:        if use_lazy { copy(dead) } else { copy(fwd_raw) },
+        rev:        if use_lazy { copy(dead) } else { copy(rev_raw) },
+        before:     if before_too_big { copy(dead) } else { copy(before_raw) },
         places:     copy(places),
         prog:       copy(prog),
+        rprog:      if use_lazy { copy(rprog) } else { [] },
         sets:       copy(sets),
         literal:    copy(lit_buf),
         prefix_lit: copy(plit_buf),
     };
-    if too_big { stop(str("regex: the pattern's DFA would be too large: ", pattern)); }
     return re;
 }
 
@@ -1122,16 +1150,7 @@ fn byte_classes(sets: (bool[256])[:]) -> u8[256] {
 // into the next state's list, and a Match matches. The list must hold the
 // instructions between as well, the order of preference depending on which
 // thread reaches an instruction first.
-fn build_dfa(prog: Inst[:], sets: (bool[256])[:], classes: u8[256], start_pc: i32,
-             leftmost: bool, skip_start: bool, looks: bool, too_big: bool&) -> Dfa {
-    var reps: u8[>..] = [];         // the first byte of each class
-    for b in 256 { if classes[b] == reps.len { reps.push(b as u8); } }
-    let stride = reps.len;
-    let columns = if looks { stride + 1 } else { stride };     // and the end of the text
-
-    // The kinds of byte before a position that the program's assertions
-    // tell apart: each kind stands for the first kind like it, so states
-    // that differ only in kinds alike are one.
+fn compute_canon(prog: Inst[:]) -> i64[4] {
     var canon: i64[4] = [0, 1, 2, 3];
     for k in 1..4 {
         for j in k {
@@ -1145,6 +1164,20 @@ fn build_dfa(prog: Inst[:], sets: (bool[256])[:], classes: u8[256], start_pc: i3
             if alike { canon[k] = canon[j]; break; }
         }
     }
+    return canon;
+}
+
+fn build_dfa(prog: Inst[:], sets: (bool[256])[:], classes: u8[256], start_pc: i32,
+             leftmost: bool, skip_start: bool, looks: bool, max_states: i64, too_big: bool&) -> Dfa {
+    var reps: u8[>..] = [];         // the first byte of each class
+    for b in 256 { if classes[b] == reps.len { reps.push(b as u8); } }
+    let stride = reps.len;
+    let columns = if looks { stride + 1 } else { stride };     // and the end of the text
+
+    // The kinds of byte before a position that the program's assertions
+    // tell apart: each kind stands for the first kind like it, so states
+    // that differ only in kinds alike are one.
+    let canon = compute_canon(prog);
 
     var lists:    i32[>..]  = [];   // every state's instructions, back to back
     var bounds:   i64[>..]  = [0];  // state k's are lists[bounds[k]..bounds[k + 1]]
@@ -1253,7 +1286,7 @@ fn build_dfa(prog: Inst[:], sets: (bool[256])[:], classes: u8[256], start_pc: i3
         bounds.push(lists.len);
         matching.push(matched);
         kinds.push(kept);
-        guard matching.len <= MAX_STATES && lists.len * columns <= MAX_WORK else {
+        guard matching.len <= max_states && lists.len * columns <= MAX_WORK else {
             too_big = true;
             return Dfa { start: 0, match_end: 1, special: 1, eoi: 0, starts: [0; 4], trans: [0] } from build_dfa;
         }
@@ -1444,11 +1477,485 @@ pure fn anchored_lit_find(re: const Regex&, text: const u8[:], at: i64) -> i64, 
     return -1, -1;
 }
 
+// --- Hybrid Lazy-DFA (<= LAZY_MAX_STATES, bit-tagged transitions, 0 idiv) & O(N*M) PikeVM Fallback ---
+
+root struct LazyDfa {
+    ready:      bool                         = false,
+    thrashed:   bool                         = false,
+    is_rev:     bool                         = false,
+    stride:     i64                          = 0,
+    columns:    i64                          = 0,
+    n_states:   i64                          = 0,
+    reps:       u8[256]                      = [0; 256],
+    canon:      i64[4]                       = [0, 1, 2, 3],
+    starts:     i32[4]                       = [0; 4],
+    lists:      i32[>..]                     = [],
+    bounds:     i64[>..]                     = [],
+    state_tags: i32[>..]                     = [], // packed row | LAZY_MATCH_BIT | LAZY_START_BIT
+    kinds:      i64[>..]                     = [],
+    keys:       u8[>..]                      = [],
+    index:      dictionary<const u8[:], i32> = dictionary<const u8[:], i32> {},
+    trans:      i32[>..]                     = [],
+    seen:       i32[>..]                     = [],
+    here:       i32[>..]                     = [],
+    round:      i32                          = 0,
+    here_round: i32                          = 0,
+    stack:      i32[>..<]                    = [],
+    pending:    i32[>..<]                    = [],
+    list:       i32[>..]                     = [],
+    probe:      u8[>..]                      = [],
+}
+
+fn lazy_follow(prog: Inst[:], c: LazyDfa&, looks: bool, leftmost: bool, pc0: i32, matched: bool&) -> bool {
+    c.stack.push(pc0);
+    while c.stack.len > 0 {
+        let pc = c.stack.pop();
+        if c.seen[pc] == c.round { continue; }
+        c.seen[pc] = c.round;
+        if looks { c.list.push(pc); }
+        match prog[pc] {
+            Byte => if !looks { c.list.push(pc); },
+            Look => {},
+            Split sp => { c.stack.push(sp.second); c.stack.push(sp.first); },
+            Save sv => c.stack.push(sv.next),
+            Match => {
+                if !looks { matched = true; }
+                if leftmost { c.stack.clear(); return true; }
+            },
+        }
+    }
+    return false;
+}
+
+fn lazy_settle(prog: Inst[:], sets: (bool[256])[:], c: LazyDfa&,
+               looks: bool, leftmost: bool, pc0: i32, kind_before: i64, kind_after: i64, col: i64,
+               matched: bool&) -> bool {
+    c.pending.push(pc0);
+    while c.pending.len > 0 {
+        let pc = c.pending.pop();
+        if c.here[pc] == c.here_round { continue; }
+        c.here[pc] = c.here_round;
+        match prog[pc] {
+            Byte b => if col < c.stride && sets[b.set][c.reps[col]] && lazy_follow(prog, c, looks, leftmost, b.next, matched) {
+                c.pending.clear();
+                return true;
+            },
+            Look l => if holds(l.look, kind_before, kind_after) { c.pending.push(l.next); },
+            Split sp => { c.pending.push(sp.second); c.pending.push(sp.first); },
+            Save sv => c.pending.push(sv.next),
+            Match => {
+                matched = true;
+                if leftmost { c.pending.clear(); return true; }
+            },
+        }
+    }
+    return false;
+}
+
+fn lazy_intern(prog: Inst[:], c: LazyDfa&, looks: bool, matched: bool, before: i64) -> i32 {
+    var kept: i64 = 0;
+    if looks {
+        var waits = false;
+        for pc in c.list { match prog[pc] { Look => { waits = true; }, _ => {} } }
+        if waits {
+            kept = c.canon[before];
+        } else {
+            var n: i64 = 0;
+            for pc in c.list {
+                match prog[pc] {
+                    Byte => { c.list[n] = pc; n += 1; },
+                    Match => { c.list[n] = pc; n += 1; },
+                    _ => {},
+                }
+            }
+            c.list.resize(n, 0);
+        }
+    }
+    c.probe.clear();
+    for pc in c.list { format_uleb(c.probe, pc); }
+    c.probe.push(if matched { 1 } else { 0 });
+    c.probe.push(kept as u8);
+    let known = c.index.get(c.probe);
+    if known { return known; }
+    if c.n_states >= LAZY_MAX_STATES || c.lists.len + c.list.len > LAZY_MAX_LISTS {
+        c.thrashed = true;
+        return LAZY_THRASH;
+    }
+    let id = c.n_states as i32;
+    c.n_states += 1;
+    let k = c.keys.len;
+    c.keys.append(c.probe);
+    c.index.insert(c.keys[k..], id);
+    c.lists.append(c.list);
+    c.bounds.push(c.lists.len);
+    var tag = id * (c.columns as i32);
+    if matched { tag |= LAZY_MATCH_BIT; }
+    c.state_tags.push(tag);
+    c.kinds.push(kept);
+    let fill_val = if id == 0 { 0 as i32 } else { LAZY_UNKNOWN };
+    for _ in 0..c.columns { c.trans.push(fill_val); }
+    return id;
+}
+
+fn lazy_init(re: const Regex&, c: LazyDfa&, is_rev: bool) {
+    if c.ready { return; }
+    c.ready = true;
+    c.thrashed = false;
+    c.is_rev = is_rev;
+    c.stride = 0;
+    for b in 256 {
+        if re.classes[b] == c.stride {
+            c.reps[c.stride] = b as u8;
+            c.stride += 1;
+        }
+    }
+    c.columns = if re.looks { c.stride + 1 } else { c.stride };
+    let prog = if is_rev { re.rprog[..] } else { re.prog[..] };
+    if re.looks { c.canon = compute_canon(prog); }
+    let start_pc = if is_rev { re.rentry } else { re.head };
+    let leftmost = !is_rev;
+    c.bounds.push(0);
+    c.seen.resize(prog.len, -1);
+    c.here.resize(prog.len, -1);
+    c.round = 0;
+    c.here_round = 0;
+    // State 0: dead state (empty list, tag == 0, self-looping transitions = 0).
+    c.list.clear();
+    let _ = lazy_intern(prog, c, re.looks, false, AT_EDGE);
+    let n_starts = if re.looks { 4 } else { 1 };
+    for b in 0..n_starts {
+        c.list.clear();
+        c.round += 1;
+        var matched = false;
+        let _ = lazy_follow(prog, c, re.looks, leftmost, start_pc, matched);
+        let sid = lazy_intern(prog, c, re.looks, matched, b);
+        if sid < 0 { c.thrashed = true; return; }
+        if !is_rev && re.skip != Skip.Scan && (c.state_tags[sid] & LAZY_MATCH_BIT) == 0 {
+            c.state_tags[sid] |= LAZY_START_BIT;
+        }
+        c.starts[b] = c.state_tags[sid];
+    }
+}
+
+fn lazy_step(re: const Regex&, c: LazyDfa&, s_tag: i32, col: i64) -> i32 {
+    let row = s_tag & LAZY_ROW_MASK;
+    let idx = row + col;
+    let cached = c.trans[idx];
+    if cached != LAZY_UNKNOWN { return cached; }
+    let prog = if c.is_rev { re.rprog[..] } else { re.prog[..] };
+    let leftmost = !c.is_rev;
+    let sid = row / c.columns;
+    c.list.clear();
+    c.round += 1;
+    var matched = false;
+    var before: i64 = AT_EDGE;
+    let b0 = c.bounds[sid];
+    let b1 = c.bounds[sid + 1];
+    if re.looks {
+        c.here_round += 1;
+        let after = if col == c.stride { AT_EDGE } else { kind(c.reps[col]) };
+        for at in b0..b1 {
+            if lazy_settle(prog, re.sets, c, true, leftmost, c.lists[at], c.kinds[sid], after, col, matched) {
+                break;
+            }
+        }
+        before = after;
+    } else {
+        for at in b0..b1 {
+            match prog[c.lists[at]] {
+                Byte b => if re.sets[b.set][c.reps[col]] && lazy_follow(prog, c, false, leftmost, b.next, matched) { break; },
+                _ => {},
+            }
+        }
+    }
+    let next_sid = lazy_intern(prog, c, re.looks, matched, before);
+    if next_sid < 0 { return LAZY_THRASH; }
+    let next_tag = c.state_tags[next_sid];
+    c.trans[idx] = next_tag;
+    return next_tag;
+}
+
+enum PikeFrame { Visit { pc: i32 }, Unsave { slot: i32, old: i64 } }
+
+// Guaranteed O(N * M) Thompson/Cox PikeVM fallback (used on Lazy-DFA cache thrash AND >256 KiB capture spans).
+// Uses 2-buffer ping-pong (`pc0`/`pc1`, `sl0`/`sl1`) for zero per-byte thread list copying.
+fn pikevm_exec(re: const Regex&, text: const u8[:], start_at: i64, end_limit: i64,
+               anchored: bool, need_slots: bool, slots_out: i64[:]) -> i64, i64 {
+    if start_at < 0 || end_limit > text.len || start_at > end_limit { return -1, -1; }
+    let prog = re.prog;
+    let sets = re.sets;
+    let n_slots: i64 = if need_slots { 2 * re.groups } else { 2 };
+    var pc0: i32[>..] = [];
+    var pc1: i32[>..] = [];
+    var sl0: i64[>..] = [];
+    var sl1: i64[>..] = [];
+    var tmp_slots: i64[>..] = [];
+    tmp_slots.resize(n_slots, -1);
+    var best_slots: i64[>..] = [];
+    best_slots.resize(n_slots, -1);
+    var seen: i32[>..] = [];
+    seen.resize(prog.len, -1);
+    var round: i32 = 0;
+    var stack: PikeFrame[>..<] = [];
+    var have_match = false;
+    var best_start: i64 = -1;
+    var best_end: i64 = -1;
+
+    fn add_thread(pc_init: i32, pos: i64, dst_pc: i32[>..]&, dst_slots: i64[>..]&) -> bool {
+        stack.push(PikeFrame.Visit { pc: pc_init });
+        while stack.len > 0 {
+            match stack.pop() {
+                Unsave u => { tmp_slots[u.slot] = u.old; },
+                Visit v => {
+                    if seen[v.pc] == round { continue; }
+                    seen[v.pc] = round;
+                    match prog[v.pc] {
+                        Byte => {
+                            dst_pc.push(v.pc);
+                            dst_slots.append(tmp_slots[..]);
+                        },
+                        Split sp => {
+                            stack.push(PikeFrame.Visit { pc: sp.second });
+                            stack.push(PikeFrame.Visit { pc: sp.first });
+                        },
+                        Save sv => {
+                            if sv.slot < n_slots {
+                                stack.push(PikeFrame.Unsave { slot: sv.slot, old: tmp_slots[sv.slot] });
+                                tmp_slots[sv.slot] = pos;
+                            }
+                            stack.push(PikeFrame.Visit { pc: sv.next });
+                        },
+                        Look l => {
+                            if holds(l.look, kind_before(text, pos), kind_at(text, pos)) {
+                                stack.push(PikeFrame.Visit { pc: l.next });
+                            }
+                        },
+                        Match => {
+                            if !anchored || pos == end_limit {
+                                best_slots[..].copy_from(tmp_slots[..]);
+                                best_start = best_slots[0];
+                                best_end = pos;
+                                have_match = true;
+                                while stack.len > 0 {
+                                    match stack.pop() {
+                                        Unsave u => { tmp_slots[u.slot] = u.old; },
+                                        _ => {},
+                                    }
+                                }
+                                return true;
+                            }
+                        },
+                    }
+                },
+            }
+        }
+        return false;
+    }
+
+    fn step_pos(pos: i64, src_pc: i32[>..]&, src_sl: i64[>..]&, dst_pc: i32[>..]&, dst_sl: i64[>..]&) -> bool {
+        if src_pc.len == 0 && (anchored || have_match) { return false; }
+        let ch = text[pos];
+        round += 1;
+        dst_pc.clear();
+        dst_sl.clear();
+        var cut = false;
+        for ti in 0..src_pc.len {
+            match prog[src_pc[ti]] {
+                Byte b => {
+                    if sets[b.set][ch] {
+                        let base = ti * n_slots;
+                        tmp_slots[..].copy_from(src_sl[base..base + n_slots]);
+                        if add_thread(b.next, pos + 1, dst_pc, dst_sl) {
+                            cut = true;
+                            break;
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !cut && !anchored && !have_match {
+            fill(tmp_slots[..], -1);
+            let _ = add_thread(re.entry, pos + 1, dst_pc, dst_sl);
+        }
+        return true;
+    }
+
+    round += 1;
+    fill(tmp_slots[..], -1);
+    let _ = add_thread(re.entry, start_at, pc0, sl0);
+
+    var use_0 = true;
+    for pos in start_at..end_limit {
+        let keep = if use_0 { step_pos(pos, pc0, sl0, pc1, sl1) } else { step_pos(pos, pc1, sl1, pc0, sl0) };
+        if !keep { break; }
+        use_0 = !use_0;
+    }
+    if have_match && need_slots {
+        slots_out[..n_slots].copy_from(best_slots[..]);
+    }
+    return best_start, best_end;
+}
+
+inline fn pikevm_find(re: const Regex&, text: const u8[:], lo: i64, hi: i64) -> i64, i64 {
+    var dummy: i64[2] = [-1, -1];
+    return pikevm_exec(re, text, lo, hi, false, false, dummy[..]);
+}
+
+// Finds match end via bit-tagged Hybrid Lazy-DFA (0 idiv, 0 side-array loads per byte!).
+// Sets `out_start >= 0` when falling back to PikeVM so callers can skip a redundant reverse scan.
+fn find_end_lazy_cached(re: Regex&, c: LazyDfa&, text: u8[:], at: i64, out_start: i64&) -> i64 {
+    out_start = -1;
+    if !c.ready { lazy_init(re, c, false); }
+    if c.thrashed {
+        let ps, pe = pikevm_find(re, text, at, text.len);
+        out_start = ps;
+        return pe;
+    }
+    if re.looks {
+        fn resume_l(i: i64) -> i64 {
+            match re.skip {
+                Prefix => skip_prefix(re.filter, text, i),
+                PrefixLit => skip_prefix_lit(re.filter, re.prefix_lit, text, i),
+                Line => skip_line(re, text, i),
+                Teddy => skip_teddy(re.teddy, text, i),
+                _ => i,
+            }
+        }
+        var last: i64 = -1;
+        var i = resume_l(at);
+        var s = c.starts[kind_before(text, i)];
+        while i < text.len {
+            let col = re.classes[text[i]] as i64;
+            var nxt = c.trans[(s & LAZY_ROW_MASK) + col];
+            if nxt < 0 {
+                nxt = lazy_step(re, c, s, col);
+                if nxt == LAZY_THRASH {
+                    let ps, pe = pikevm_find(re, text, at, text.len);
+                    out_start = ps;
+                    return pe;
+                }
+            }
+            s = nxt;
+            if s == 0 { return last; }
+            if (s & LAZY_MATCH_BIT) != 0 {
+                last = i;
+            } else if (s & LAZY_START_BIT) != 0 {
+                i = resume_l(i + 1);
+                s = c.starts[kind_before(text, i)];
+                continue;
+            }
+            i += 1;
+        }
+        var se = c.trans[(s & LAZY_ROW_MASK) + c.stride];
+        if se < 0 {
+            se = lazy_step(re, c, s, c.stride);
+            if se == LAZY_THRASH {
+                let ps, pe = pikevm_find(re, text, at, text.len);
+                out_start = ps;
+                return pe;
+            }
+        }
+        if (se & LAZY_MATCH_BIT) != 0 { last = text.len; }
+        return last;
+    }
+    let start_tag = c.starts[0];
+    var s = start_tag;
+    var last: i64 = -1;
+    if re.nullable { last = at; }
+    var i = resume(re, text, at);
+    while i < text.len {
+        let col = re.classes[text[i]] as i64;
+        var nxt = c.trans[(s & LAZY_ROW_MASK) + col];
+        if nxt < 0 {
+            nxt = lazy_step(re, c, s, col);
+            if nxt == LAZY_THRASH {
+                let ps, pe = pikevm_find(re, text, at, text.len);
+                out_start = ps;
+                return pe;
+            }
+        }
+        s = nxt;
+        i += 1;
+        if s == 0 { return last; }
+        if (s & LAZY_START_BIT) != 0 {
+            i = resume(re, text, i);
+        } else if (s & LAZY_MATCH_BIT) != 0 {
+            last = i;
+        }
+    }
+    return last;
+}
+
+fn scan_back_lazy_cached(re: Regex&, c: LazyDfa&, text: u8[:], lo: i64, end: i64) -> i64 {
+    if !c.ready { lazy_init(re, c, true); }
+    if c.thrashed {
+        let ps, _ = pikevm_find(re, text, lo, end);
+        return ps;
+    }
+    if re.looks {
+        var s = c.starts[kind_at(text, end)];
+        var first: i64 = -1;
+        var i = end;
+        while i > lo {
+            let col = re.classes[text[i - 1]] as i64;
+            var nxt = c.trans[(s & LAZY_ROW_MASK) + col];
+            if nxt < 0 {
+                nxt = lazy_step(re, c, s, col);
+                if nxt == LAZY_THRASH {
+                    let ps, _ = pikevm_find(re, text, lo, end);
+                    return ps;
+                }
+            }
+            s = nxt;
+            if s == 0 { return first; }
+            if (s & LAZY_MATCH_BIT) != 0 { first = i; }
+            i -= 1;
+        }
+        let ecol = if lo == 0 { c.stride } else { re.classes[text[lo - 1]] as i64 };
+        var se = c.trans[(s & LAZY_ROW_MASK) + ecol];
+        if se < 0 {
+            se = lazy_step(re, c, s, ecol);
+            if se == LAZY_THRASH {
+                let ps, _ = pikevm_find(re, text, lo, end);
+                return ps;
+            }
+        }
+        if (se & LAZY_MATCH_BIT) != 0 { first = lo; }
+        return first;
+    }
+    var s = c.starts[0];
+    var first: i64 = -1;
+    if (s & LAZY_MATCH_BIT) != 0 { first = end; }
+    var i = end;
+    while i > lo {
+        let col = re.classes[text[i - 1]] as i64;
+        var nxt = c.trans[(s & LAZY_ROW_MASK) + col];
+        if nxt < 0 {
+            nxt = lazy_step(re, c, s, col);
+            if nxt == LAZY_THRASH {
+                let ps, _ = pikevm_find(re, text, lo, end);
+                return ps;
+            }
+        }
+        s = nxt;
+        i -= 1;
+        if s == 0 { break; }
+        if (s & LAZY_MATCH_BIT) != 0 { first = i; }
+    }
+    return first;
+}
+
 // The end of the leftmost-first match that starts at or after `at`, or -1.
 fn find_end(re: Regex&, text: u8[:], at: i64) -> i64 {
     if re.lit_anchor != 0 {
         let _, e = anchored_lit_find(re, text, at);
         return e;
+    }
+    if re.lazy {
+        var fc = LazyDfa {};
+        var dummy_s: i64 = -1;
+        return find_end_lazy_cached(re, fc, text, at, dummy_s);
     }
     if re.looks { return find_end_looks(re, text, at); }
     if re.literal.len > 0 {
@@ -1589,6 +2096,10 @@ fn find_start(re: Regex&, text: u8[:], at: i64, end: i64) -> i64 {
         }
         return best;
     }
+    if re.lazy {
+        var rc = LazyDfa {};
+        return scan_back_lazy_cached(re, rc, text, at, end);
+    }
     return scan_back(re, re.rev, text, at, end);
 }
 
@@ -1605,6 +2116,15 @@ fn find_from(re: Regex&, text: u8[:], at: i64) -> i64, i64 {
         let p, pid = search::teddy_find(re.teddy, text, at);
         if p >= 0 { return p, p + re.teddy.pat_lens[pid]; }
         return -1, -1;
+    }
+    if re.lazy {
+        var fc = LazyDfa {};
+        var ps: i64 = -1;
+        let e = find_end_lazy_cached(re, fc, text, at, ps);
+        if e < 0 { return -1, -1; }
+        if ps >= 0 { return ps, e; }
+        var rc = LazyDfa {};
+        return scan_back_lazy_cached(re, rc, text, at, e), e;
     }
     let e = find_end(re, text, at);
     if e < 0 { return -1, -1; }
@@ -1628,6 +2148,30 @@ fn each_match<F>(re: Regex&, text: u8[:]) {
             let e = s + re.teddy.pat_lens[pid];
             F(s, e);
             at = e;
+        }
+        return;
+    }
+    if re.lazy {
+        var fc = LazyDfa {};
+        var rc = LazyDfa {};
+        var at = 0;
+        var last_end = -1;
+        while at <= text.len {
+            var ps: i64 = -1;
+            var e = find_end_lazy_cached(re, fc, text, at, ps);
+            if e < 0 { break; }
+            var s = if ps >= 0 { ps } else { scan_back_lazy_cached(re, rc, text, at, e) };
+            if s < 0 { break; }
+            if s == e && e == last_end {
+                if at == text.len { break; }
+                e = find_end_lazy_cached(re, fc, text, at + 1, ps);
+                if e < 0 { break; }
+                s = if ps >= 0 { ps } else { scan_back_lazy_cached(re, rc, text, at + 1, e) };
+                if s < 0 { break; }
+            }
+            F(s, e);
+            at = e;
+            last_end = e;
         }
         return;
     }
@@ -1669,6 +2213,18 @@ fn count(re: Regex&, text: u8[:]) -> i64 {
         each_match(re, text) { s, e => n++; };
         return n;
     }
+    if re.lazy {
+        var fc = LazyDfa {};
+        var at = 0;
+        var dummy_s: i64 = -1;
+        loop {
+            let e = find_end_lazy_cached(re, fc, text, at, dummy_s);
+            if e < 0 { break; }
+            n++;
+            at = e;
+        }
+        return n;
+    }
     var at = 0;
     loop {
         let e = find_end(re, text, at);
@@ -1698,17 +2254,23 @@ fn group(c: Captures, k: i64) -> const u8[:] {
 enum Frame { Explore { pc: i32, at: i64 }, Restore { slot: i32, old: i64 } }
 
 // The capture slots of the leftmost-first match [start, end), by
-// backtracking over the program from `start` in priority order: the first
-// thread to reach the match instruction is the one the match took. Each
-// (instruction, position) pair is explored once at most, which `visited`,
-// the caller's scratch, records.
-fn backtrack(re: Regex&, text: u8[:], start: i64, end: i64, slots: i64[:], visited: bool[>..]&) {
+// backtracking over the program from `start` in priority order using a
+// <=256 KiB packed u64 bitset (8x smaller than bool[]), falling back to
+// O(N * M) PikeVM whenever `prog.len * width` exceeds 2,097,152 bits!
+fn backtrack(re: Regex&, text: u8[:], start: i64, end: i64, slots: i64[:], visited: u64[>..]&) {
     let prog = re.prog;
     let sets = re.sets;
     let width = end - start + 1;
-    let need = prog.len * width;
-    if visited.len < need { visited.resize(need, false); }
-    fill(visited[..need], false);
+    let max_bits = BACKTRACK_MAX_BYTES * 8;
+    if width <= 0 || prog.len <= 0 || prog.len > max_bits / width {
+        fill(slots, -1);
+        let _, _ = pikevm_exec(re, text, start, end, true, true, slots);
+        return;
+    }
+    let need_bits = prog.len * width;
+    let need_words = (need_bits + 63) / 64;
+    if visited.len < need_words { visited.resize(need_words, 0); }
+    fill(visited[..need_words], 0);
     var stack: Frame[>..<] = [];
     fill(slots, -1);
     stack.push(Frame.Explore { pc: re.entry, at: start });
@@ -1720,8 +2282,10 @@ fn backtrack(re: Regex&, text: u8[:], start: i64, end: i64, slots: i64[:], visit
                 var i = x.at;
                 loop {
                     let k = pc * width + (i - start);
-                    if visited[k] { break; }
-                    visited[k] = true;
+                    let w = k >> 6;
+                    let bit = (1 as u64) << ((k & 63) as! u64);
+                    if (visited[w] & bit) != 0 { break; }
+                    visited[w] |= bit;
                     match prog[pc] {
                         Byte b => {
                             guard i < end && sets[b.set][text[i]] else { break; }
@@ -1750,8 +2314,8 @@ fn backtrack(re: Regex&, text: u8[:], start: i64, end: i64, slots: i64[:], visit
 }
 
 // The capture slots of the match [start, end): from the groups' places
-// where every group has a fixed one, and by backtracking where not.
-fn captures(re: Regex&, text: u8[:], start: i64, end: i64, slots: i64[:], visited: bool[>..]&) {
+// where every group has a fixed one, and by bounded backtracking / PikeVM where not.
+fn captures(re: Regex&, text: u8[:], start: i64, end: i64, slots: i64[:], visited: u64[>..]&) {
     guard re.placed else { backtrack(re, text, start, end, slots, visited); return; }
     for &p, k in re.places {
         slots[2 * k] = if p.start_back { end - p.start } else { start + p.start };
@@ -1764,7 +2328,7 @@ fn captures(re: Regex&, text: u8[:], start: i64, end: i64, slots: i64[:], visite
 fn each_captures<F>(re: Regex&, text: u8[:]) {
     var slots: i64[>..] = [];
     slots.resize(2 * re.groups, -1);
-    var visited: bool[>..] = [];
+    var visited: u64[>..] = [];
     each_match(re, text) { s, e =>
         captures(re, text, s, e, slots, visited);
         F(Captures { text: text, slots: slots });
@@ -1915,7 +2479,10 @@ fn bake_byteset_const(out: u8[>..]&, name: const u8[:], bs: const ByteSet&) {
 }
 
 fn bake(fn_name: const u8[:], pat: const u8[:]) -> u8[>..] {
-    let re = from_quote(pat);
+    var err_b: u8[>..] = [];
+    var pat_b: u8[>..] = [];
+    pat_b.append(pat);
+    let re = build(pat_b, err_b, true, MAX_STATES, false);
     var out: u8[>..] = [];
     let pfx = str("_rx_", fn_name, "_");
 

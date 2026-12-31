@@ -74,6 +74,7 @@ fn parse(s: const u8[:]) -> Url, bool {
         let slash = find_byte(s[pos..end], '/');
         let auth_end = if slash < 0 { end } else { pos + slash };
         var auth = s[pos..auth_end];
+        if find_byte(auth, '\\') >= 0 { return bad, false; }
         let at = rfind_byte(auth, '@');
         if at >= 0 {
             userinfo = auth[..at];
@@ -214,20 +215,9 @@ fn parse_http(raw: const u8[:], is_https_out: bool&, host_out: u8[>..]&, port_ou
             port_out = p;
         }
     }
-    if raw_host.len == 0 { return false; }
-    if is_v6 {
-        if find_byte(raw_host, ':') < 0 { return false; }
-        for b in raw_host {
-            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.';
-            if !ok { return false; }
-            host_out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b });
-        }
-    } else {
-        for b in raw_host {
-            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-';
-            if !ok { return false; }
-            host_out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b });
-        }
+    if !is_valid_host_bytes(raw_host, is_v6) { return false; }
+    for b in raw_host {
+        host_out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b });
     }
     // Strip `#fragment`, then split `?query` from `path`.
     let tail0 = if auth_end < rest.len { rest[auth_end..] } else { "" };
@@ -247,9 +237,80 @@ fn parse_http(raw: const u8[:], is_https_out: bool&, host_out: u8[>..]&, port_ou
     return true;
 }
 
+// RFC 3986 §5.2.4 `remove_dot_segments`: collapses `.` and `..` path segments into `out` (appending after `out.len`).
+fn remove_dot_segments_into(path: const u8[:], out: u8[>..]&) {
+    let base_len = out.len;
+    var i: i64 = 0;
+    var lead_slash = false;
+    while lead_slash || i < path.len {
+        let vlen = (if lead_slash { 1 } else { 0 }) + (path.len - i);
+        let c0 = if lead_slash { '/' as u8 } else { path[i] };
+        let c1 = if vlen > 1 { if lead_slash { path[i] } else { path[i + 1] } } else { 0 as u8 };
+        let c2 = if vlen > 2 { if lead_slash { path[i + 1] } else { path[i + 2] } } else { 0 as u8 };
+        let c3 = if vlen > 3 { if lead_slash { path[i + 2] } else { path[i + 3] } } else { 0 as u8 };
+        // Step A: strip leading `../` or `./`
+        if !lead_slash {
+            if vlen >= 3 && c0 == '.' && c1 == '.' && c2 == '/' { i += 3; continue; }
+            if vlen >= 2 && c0 == '.' && c1 == '/' { i += 2; continue; }
+        }
+        // Step B: replace leading `/./` or `/.` with `/`
+        if c0 == '/' && vlen >= 2 && c1 == '.' {
+            if vlen >= 3 && c2 == '/' {
+                i += if lead_slash { 2 } else { 3 };
+                lead_slash = true;
+                continue;
+            }
+            if vlen == 2 {
+                i = path.len;
+                lead_slash = true;
+                continue;
+            }
+        }
+        // Step C: replace leading `/../` or `/..` with `/` and pop last output segment
+        if c0 == '/' && vlen >= 3 && c1 == '.' && c2 == '.' {
+            if (vlen >= 4 && c3 == '/') || vlen == 3 {
+                var cut = out.len;
+                while cut > base_len && out[cut - 1] != '/' { cut -= 1; }
+                if cut > base_len && out[cut - 1] == '/' { cut -= 1; }
+                out.resize(cut, 0);
+                if vlen == 3 {
+                    i = path.len;
+                } else {
+                    i += if lead_slash { 3 } else { 4 };
+                }
+                lead_slash = true;
+                continue;
+            }
+        }
+        // Step D: strip bare `.` or `..`
+        if !lead_slash && ((vlen == 1 && c0 == '.') || (vlen == 2 && c0 == '.' && c1 == '.')) {
+            i = path.len;
+            break;
+        }
+        // Step E: move first path segment (including initial `/` if present) into `out`
+        if lead_slash {
+            out.push('/');
+            lead_slash = false;
+        } else if i < path.len && path[i] == '/' {
+            out.push('/');
+            i += 1;
+        }
+        while i < path.len && path[i] != '/' {
+            out.push(path[i]);
+            i += 1;
+        }
+    }
+}
+
+fn remove_dot_segments(path: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    remove_dot_segments_into(path, out);
+    return out;
+}
+
 // Canonicalizes an HTTP/HTTPS URL into `out` (lowercase scheme & host, default `:80`/`:443`
-// omitted, `#fragment` stripped, empty path -> `"/"`). With `include_query == false` (default),
-// produces the exact RFC 9449 §4.2 DPoP `htu` canonical URI!
+// omitted, `#fragment` stripped, RFC 3986 §5.2.4 dot-segments removed, empty path -> `"/"`).
+// With `include_query == false` (default), produces the exact RFC 9449 §4.2 DPoP `htu` canonical URI!
 fn normalize_http(raw: const u8[:], out: u8[>..]&, include_query: bool = false) -> bool {
     out.clear();
     var is_https = false;
@@ -271,7 +332,9 @@ fn normalize_http(raw: const u8[:], out: u8[>..]&, include_query: bool = false) 
         out.push(':');
         format(out, port);
     }
-    out.append(path[..]);
+    let p_start = out.len;
+    remove_dot_segments_into(path[..], out);
+    if out.len == p_start { out.push('/'); }
     if include_query && query.len > 0 {
         out.push('?');
         out.append(query[..]);
@@ -307,14 +370,14 @@ pure fn safe_web_url(raw_u: const u8[:]) -> const u8[:] {
     return s;
 }
 
-// Strict loopback-HTTP validator: requires exact `http://127.0.0.1:<1..65535>` or
-// `http://localhost:<1..65535>` followed ONLY by end-of-string, `/`, or `?` (blocks `@`/`\`/`#` SSRF).
+// Strict loopback-HTTP validator: requires exact `http://127.0.0.1:<1..65535>`,
+// `http://localhost:<1..65535>`, or `http://[::1]:<1..65535>` followed ONLY by end-of-string, `/`, or `?`.
 pure fn is_loopback_http(u: const u8[:]) -> bool {
     var p: i64 = 0;
     if starts_with(u, "http://127.0.0.1:") { p = 17; }
     else if starts_with(u, "http://localhost:") { p = 17; }
+    else if starts_with(u, "http://[::1]:") { p = 13; }
     else { return false; }
-    if p >= u.len || u[p] == '0' { return false; }
     var pe = p;
     while pe < u.len && u[pe] >= '0' && u[pe] <= '9' { pe += 1; }
     let _, ok_p = parse_port(u[p..pe]);
@@ -327,19 +390,127 @@ pure fn is_loopback_http(u: const u8[:]) -> bool {
     return true;
 }
 
+// Strict RFC 4291 / RFC 3986 IPv6 literal validator (1-4 hex digits/group, <=1 `::`, canonical IPv4 tail).
+pure fn is_valid_ipv6(s: const u8[:]) -> bool {
+    if s.len < 2 || s.len > 45 { return false; }
+    var groups: i64 = 0;
+    var has_dc = false;
+    var i: i64 = 0;
+    if s[0] == ':' {
+        if s.len < 2 || s[1] != ':' { return false; }
+        has_dc = true;
+        i = 2;
+        if i == s.len { return true; } // `::`
+    }
+    while i < s.len {
+        // Check if remaining suffix is an embedded canonical IPv4 tail (`::ffff:127.0.0.1`).
+        let dot = find_byte(s[i..], '.');
+        let col = find_byte(s[i..], ':');
+        if dot >= 0 && (col < 0 || dot < col) {
+            if !is_canonical_ipv4(s[i..]) { return false; }
+            groups += 2;
+            i = s.len;
+            break;
+        }
+        let gstart = i;
+        while i < s.len && s[i] != ':' {
+            let b = s[i];
+            let hx = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+            if !hx { return false; }
+            i += 1;
+        }
+        let glen = i - gstart;
+        if glen < 1 || glen > 4 { return false; }
+        groups += 1;
+        if groups > 8 { return false; }
+        if i < s.len {
+            i += 1; // consume ':'
+            if i == s.len { return false; } // trailing single ':'
+            if s[i] == ':' {
+                if has_dc { return false; }
+                has_dc = true;
+                i += 1;
+                if i == s.len { break; } // trailing `::`
+                if s[i] == ':' { return false; } // `:::`
+            }
+        }
+    }
+    return if has_dc { groups <= 7 } else { groups == 8 };
+}
+
+// Strict canonical 4-octet decimal IPv4 (`0..255` each, no leading zeros except `"0"`, no trailing dot).
+pure fn is_canonical_ipv4(s: const u8[:]) -> bool {
+    var parts: i64 = 0;
+    var i: i64 = 0;
+    while i < s.len {
+        if parts >= 4 { return false; }
+        let start = i;
+        var val: i64 = 0;
+        while i < s.len && s[i] != '.' {
+            let b = s[i];
+            if b < '0' || b > '9' { return false; }
+            val = val * 10 + (b - '0');
+            i += 1;
+            if i - start > 3 || val > 255 { return false; }
+        }
+        let dlen = i - start;
+        if dlen == 0 || (dlen > 1 && s[start] == '0') { return false; }
+        parts += 1;
+        if i < s.len {
+            i += 1; // skip '.'
+            if i == s.len { return false; } // trailing dot forbidden on IPv4
+        }
+    }
+    return parts == 4;
+}
+
 pure fn is_valid_host_bytes(s: const u8[:], is_v6: bool) -> bool {
     if s.len == 0 { return false; }
     if is_v6 {
-        if find_byte(s, ':') < 0 { return false; }
-        for b in s {
-            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.';
-            if !ok { return false; }
-        }
-        return true;
+        return is_valid_ipv6(s);
     }
-    for b in s {
-        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-';
-        if !ok { return false; }
+    if s[0] == '.' { return false; }
+    let had_trail = s[s.len - 1] == '.';
+    let chk = if had_trail { s[..s.len - 1] } else { s };
+    if chk.len == 0 || chk.len > 253 { return false; }
+    var label_len: i64 = 0;
+    var prev_hyphen = false;
+    for b in chk {
+        if b == '.' {
+            if label_len == 0 || prev_hyphen { return false; }
+            label_len = 0;
+            prev_hyphen = false;
+        } else if b == '-' {
+            if label_len == 0 { return false; }
+            label_len += 1;
+            if label_len > 63 { return false; }
+            prev_hyphen = true;
+        } else {
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9');
+            if !ok { return false; }
+            label_len += 1;
+            if label_len > 63 { return false; }
+            prev_hyphen = false;
+        }
+    }
+    if label_len == 0 || prev_hyphen { return false; }
+    // WHATWG / RFC 3986 / curl "ends in a number" rule: reject octal/hex/all-numeric/shorthand IPv4!
+    let last_dot = rfind_byte(chk, '.');
+    let last_lbl = if last_dot < 0 { chk } else { chk[last_dot + 1..] };
+    var all_digits = last_lbl.len > 0;
+    for b in last_lbl {
+        if b < '0' || b > '9' { all_digits = false; break; }
+    }
+    var is_hex_num = last_lbl.len >= 2 && last_lbl[0] == '0' && (last_lbl[1] == 'x' || last_lbl[1] == 'X');
+    if is_hex_num {
+        for j in 2..last_lbl.len {
+            let b = last_lbl[j];
+            let hx = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+            if !hx { is_hex_num = false; break; }
+        }
+    }
+    if all_digits || is_hex_num {
+        return !had_trail && is_canonical_ipv4(chk);
     }
     return true;
 }

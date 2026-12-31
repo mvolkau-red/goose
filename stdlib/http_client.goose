@@ -1331,24 +1331,64 @@ pure fn has_uri_scheme(loc: const u8[:]) -> bool {
     return false;
 }
 
+// RFC 3986 §3.2 authority end: first index of `/`, `?`, or `#` (or `s.len`).
+pure fn find_authority_end(s: const u8[:]) -> i64 {
+    for i in 0..s.len {
+        let c = s[i];
+        if c == '/' || c == '?' || c == '#' { return i; }
+    }
+    return s.len;
+}
+
+// Splits off `?query` / `#fragment` suffix and appends RFC 3986 §5.2.4 dot-segment-normalized path + suffix.
+fn append_normalized_path_tail(raw_path_and_tail: const u8[:], out: u8[>..]&) {
+    var split = raw_path_and_tail.len;
+    for i in 0..raw_path_and_tail.len {
+        let c = raw_path_and_tail[i];
+        if c == '?' || c == '#' { split = i; break; }
+    }
+    let p_start = out.len;
+    url::remove_dot_segments_into(raw_path_and_tail[..split], out);
+    if out.len == p_start { out.push('/'); }
+    if split < raw_path_and_tail.len { out.append(raw_path_and_tail[split..]); }
+}
+
 // RFC 3986 redirect target resolution supporting absolute/explicit schemes (passed verbatim so
 // `parse_url_any` fails closed on non-HTTP(S) schemes like `file:`/`ftp:`/`gopher:`),
-// `//scheme-relative`, `/root-relative`, `?query-relative`, `#fragment-only`, and relative paths.
+// `//scheme-relative`, `/root-relative`, `?query-relative`, `#fragment-only`, and relative paths,
+// collapsing `.` / `..` segments per RFC 3986 §5.2.4 on HTTP(S) paths without touching `?query`/`#frag`.
 fn resolve_redirect_url(cur_pu: const ParsedUrl&, loc: const u8[:], out: u8[>..]&) {
     out.clear();
     if loc.len == 0 { return; }
     if has_uri_scheme(loc) {
+        var scheme_len: i64 = 0;
+        if loc.len >= 8 && eq_ignore_ascii_case(loc[..8], "https://") { scheme_len = 8; }
+        else if loc.len >= 7 && eq_ignore_ascii_case(loc[..7], "http://") { scheme_len = 7; }
+        if scheme_len > 0 {
+            let ae = scheme_len + find_authority_end(loc[scheme_len..]);
+            if ae < loc.len && loc[ae] == '/' {
+                out.append(loc[..ae]);
+                append_normalized_path_tail(loc[ae..], out);
+                return;
+            }
+        }
         out.append(loc);
         return;
     }
     if loc.len >= 2 && loc[0] == '/' && loc[1] == '/' {
         out.append(if cur_pu.is_https { "https:" } else { "http:" });
+        let ae = 2 + find_authority_end(loc[2..]);
+        if ae < loc.len && loc[ae] == '/' {
+            out.append(loc[..ae]);
+            append_normalized_path_tail(loc[ae..], out);
+            return;
+        }
         out.append(loc);
         return;
     }
     append_origin(cur_pu, out);
     if loc[0] == '/' {
-        out.append(loc);
+        append_normalized_path_tail(loc, out);
     } else if loc[0] == '#' {
         out.append(cur_pu.path[..]);
         out.append(loc);
@@ -1358,15 +1398,17 @@ fn resolve_redirect_url(cur_pu: const ParsedUrl&, loc: const u8[:], out: u8[>..]
         out.append(base_p);
         out.append(loc);
     } else {
-        // Relative path against directory of current path.
+        // Relative path against directory of current path, collapsed via RFC 3986 §5.2.4.
         let qpos = find_byte(cur_pu.path[..], '?');
         let base_p = if qpos >= 0 { cur_pu.path[..qpos] } else { cur_pu.path[..] };
         var last_sl: i64 = -1;
         for i in 0..base_p.len {
             if base_p[i] == '/' { last_sl = i; }
         }
-        if last_sl >= 0 { out.append(base_p[..last_sl + 1]); } else { out.push('/'); }
-        out.append(loc);
+        var merged: u8[>..] = [];
+        if last_sl >= 0 { merged.append(base_p[..last_sl + 1]); } else { merged.push('/'); }
+        merged.append(loc);
+        append_normalized_path_tail(merged[..], out);
     }
 }
 

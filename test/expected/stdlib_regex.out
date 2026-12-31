@@ -144,7 +144,6 @@ regex: unsupported word boundary at offset 0 in \< / false 0 -1 -1
 regex: unsupported word boundary at offset 0 in \> / false 0 -1 -1
 regex: unsupported flag at offset 2 in (?R) / false 0 -1 -1
 regex: the pattern is too large: (?:a{1000}){20} / false 0 -1 -1
-regex: the pattern's DFA would be too large: [ab]*a[ab]{20} / false 0 -1 -1
 > Hi you, <x><y> {{ z
 -1 -1 true false
 a [a] [] 0 -1
