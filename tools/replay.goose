@@ -36,6 +36,9 @@ struct ReplayConfig {
     allow_local:  bool = false,
     flight_ring:  bool = false,
     log_friction: bool = false,
+    tail_p99:     bool = false,
+    tail_min_ns:  u64  = 0,
+    coz_target:   i64  = -1,
     start_lsn:    u64  = 1,
     end_lsn:      u64  = gfork_core::U64_MAX,
     inv_mode:     i64  = 0, // 0 = kv_neg_bal, 1 = val_contains
@@ -1661,7 +1664,29 @@ fn print_usage() {
           "  [--s3-endpoint <url> --bucket <bkt> [--region <r>] [--salt <s|GFORK_REPLAY_SALT>] [--allow-local] [--access-key AK] [--secret-key SK]]\n",
           "  [--wal <file>] [--target <app.goose>] [--out-scenario <file.goose>] [--out-mermaid <file.mmd>] [--out-trace <file.jsonl>]\n",
           "  [--trace-in <trace.jsonl> --tla-spec <Spec.tla> [--tla-cfg <Spec.cfg>]] [--confirm-z3 <verdict.json>]\n",
+          "  [--diff-flame <base.jsonl> <curr.jsonl>] [--heatmap <trace.jsonl>] [--coz <trace.jsonl> [--coz-target <idx>]]\n",
+          "  [--flamegraph [out|-]] [--tail-min-ns <ns>] [--tail-p99]\n",
           "  [--log-friction] [--friction-root <dir>] [--inv-mode kv_neg_bal|val_contains] [--inv-arg <str>] [--format=text|json|--json]\n");
+}
+
+fn load_trace_jsonl_file(path: const u8[:], log: trace_ir::TraceLog&) -> bool {
+    var raw: u8[>..] = [];
+    if !read_file(path, raw) { return false; }
+    return trace_ir::read_jsonl(raw[..], log) >= 0;
+}
+
+fn resolve_tail_min_ns(cfg: ReplayConfig, log: const trace_ir::TraceLog&) -> u64 {
+    if cfg.tail_p99 {
+        let p99 = trace_ir::trace_p99_dur_ns(log);
+        return if p99 > cfg.tail_min_ns { p99 } else { cfg.tail_min_ns };
+    }
+    return cfg.tail_min_ns;
+}
+
+fn write_json_u64(jw: json::Writer&, v: u64) {
+    var nb: u8[>..] = [];
+    format(nb, v);
+    json::write_raw(jw, nb[..]);
 }
 
 fn main() {
@@ -1680,6 +1705,10 @@ fn main() {
     var out_mmd: u8[>..] = [];
     var out_trace: u8[>..] = [];
     var out_flame: u8[>..] = [];
+    var diff_base: u8[>..] = [];
+    var diff_curr: u8[>..] = [];
+    var heatmap_in: u8[>..] = [];
+    var coz_in: u8[>..] = [];
     var trace_in: u8[>..] = [];
     var tla_spec: u8[>..] = [];
     var tla_cfg: u8[>..] = [];
@@ -1711,6 +1740,36 @@ fn main() {
         if a == "--allow-local" { cfg.allow_local = true; i += 1; continue; }
         if a == "--flight-ring" { cfg.flight_ring = true; i += 1; continue; }
         if a == "--log-friction" { cfg.log_friction = true; i += 1; continue; }
+        if a == "--tail-p99" { cfg.tail_p99 = true; i += 1; continue; }
+        if starts_with(a, "--tail-min-ns=") {
+            let tv, ok_t = s3_dr::parse_u64_strict(a[14..]);
+            if !ok_t { eprint("goose replay: invalid --tail-min-ns"); exit(2); }
+            cfg.tail_min_ns = tv; i += 1; continue;
+        }
+        if starts_with(a, "--diff-flame=") {
+            let rest = a[13..];
+            let cm = find_byte(rest, ',');
+            if cm <= 0 || cm + 1 >= rest.len { eprint("goose replay: --diff-flame requires base,curr"); exit(2); }
+            diff_base.clear(); diff_base.append(rest[..cm]);
+            diff_curr.clear(); diff_curr.append(rest[cm + 1..]);
+            i += 1; continue;
+        }
+        if starts_with(a, "--heatmap=") { heatmap_in.clear(); heatmap_in.append(a[10..]); i += 1; continue; }
+        if starts_with(a, "--coz=") { coz_in.clear(); coz_in.append(a[6..]); i += 1; continue; }
+        if starts_with(a, "--coz-target=") {
+            let tv, ok_t = s3_dr::parse_u64_strict(a[13..]);
+            if !ok_t || tv > 9223372036854775807 { eprint("goose replay: invalid --coz-target"); exit(2); }
+            cfg.coz_target = tv as! i64; i += 1; continue;
+        }
+        if a == "--diff-flame" {
+            if i + 2 >= av.len || starts_with(av[i + 1], "-") || starts_with(av[i + 2], "-") {
+                eprint("goose replay: --diff-flame requires <base.jsonl> <curr.jsonl>");
+                exit(2);
+            }
+            diff_base.clear(); diff_base.append(av[i + 1]);
+            diff_curr.clear(); diff_curr.append(av[i + 2]);
+            i += 3; continue;
+        }
         if starts_with(a, "--friction-root=") { friction_root.clear(); friction_root.append(a[16..]); i += 1; continue; }
         if a == "--flamegraph" && i + 1 < av.len && (av[i + 1] == "-" || !starts_with(av[i + 1], "-")) {
             out_flame.clear(); out_flame.append(av[i + 1]); i += 2; continue;
@@ -1744,6 +1803,18 @@ fn main() {
         if a == "--tla-spec" { tla_spec.clear(); tla_spec.append(v); i += 2; continue; }
         if a == "--tla-cfg" { tla_cfg.clear(); tla_cfg.append(v); i += 2; continue; }
         if a == "--confirm-z3" { confirm_z3_path.clear(); confirm_z3_path.append(v); i += 2; continue; }
+        if a == "--heatmap" { heatmap_in.clear(); heatmap_in.append(v); i += 2; continue; }
+        if a == "--coz" { coz_in.clear(); coz_in.append(v); i += 2; continue; }
+        if a == "--coz-target" {
+            let tv, ok_t = s3_dr::parse_u64_strict(v);
+            if !ok_t || tv > 9223372036854775807 { eprint("goose replay: invalid --coz-target"); exit(2); }
+            cfg.coz_target = tv as! i64; i += 2; continue;
+        }
+        if a == "--tail-min-ns" {
+            let tv, ok_t = s3_dr::parse_u64_strict(v);
+            if !ok_t { eprint("goose replay: invalid --tail-min-ns"); exit(2); }
+            cfg.tail_min_ns = tv; i += 2; continue;
+        }
         if a == "--friction-root" { friction_root.clear(); friction_root.append(v); i += 2; continue; }
         if a == "--salt" { salt.clear(); salt.append(v); i += 2; continue; }
         if a == "--inv-arg" { inv_arg.clear(); inv_arg.append(v); i += 2; continue; }
@@ -1779,6 +1850,124 @@ fn main() {
 
     if cfg.selftest {
         if !run_selftest() { exit(1); }
+        return;
+    }
+
+    // Standalone Mode C (`53C-TRACE-DIFF-HEATMAP-COZ`): Differential FlameGraph + <=30-tok Agent Digest.
+    if diff_base.len > 0 && diff_curr.len > 0 {
+        var blog = trace_ir::TraceLog {};
+        var clog = trace_ir::TraceLog {};
+        if !load_trace_jsonl_file(diff_base[..], blog) || !load_trace_jsonl_file(diff_curr[..], clog) {
+            eprint("goose replay: failed to load --diff-flame trace JSONL files");
+            exit(2);
+        }
+        let eff_min = if trace_ir::event_count(blog) > 0 {
+            resolve_tail_min_ns(cfg, blog)
+        } else {
+            resolve_tail_min_ns(cfg, clog)
+        };
+        var diff_out: u8[>..] = [];
+        var dig_out: u8[>..] = [];
+        let n_chg = trace_ir::diff_flamegraph(blog, clog, diff_out, dig_out, 3, eff_min);
+        if cfg.format_json {
+            var jout: u8[>..] = [];
+            var jw = json::Writer { out: jout, indent: 0 };
+            json::write_object(jw) {
+                json::write_key(jw, "schema");      json::write_string(jw, "gfork.diff_flame.v1");
+                json::write_key(jw, "changed");     json::write_int(jw, n_chg);
+                json::write_key(jw, "tail_min_ns"); write_json_u64(jw, eff_min);
+                json::write_key(jw, "digest");      json::write_string(jw, trim_ascii(dig_out[..]));
+                json::write_key(jw, "diff");        json::write_string(jw, diff_out[..]);
+            };
+            jout.push('\n');
+            write_stdout(jout[..]);
+        } else {
+            write_stdout(dig_out[..]);
+            write_stdout(diff_out[..]);
+        }
+        return;
+    }
+
+    // Standalone Mode D (`53C-TRACE-DIFF-HEATMAP-COZ`): 960B 20x24 Subsecond FlameScope Heatmap.
+    if heatmap_in.len > 0 {
+        var hlog = trace_ir::TraceLog {};
+        if !load_trace_jsonl_file(heatmap_in[..], hlog) {
+            eprint("goose replay: failed to load --heatmap trace JSONL file");
+            exit(2);
+        }
+        let eff_min = resolve_tail_min_ns(cfg, hlog);
+        var hm = trace_ir::FlameHeatmap960 {};
+        let _ = trace_ir::build_subsecond_heatmap(hlog, hm, eff_min);
+        var hout: u8[>..] = [];
+        if cfg.format_json {
+            trace_ir::emit_heatmap_json(hm, hout);
+            hout.push('\n');
+        } else {
+            trace_ir::emit_heatmap_ascii(hm, hout);
+        }
+        write_stdout(hout[..]);
+        return;
+    }
+
+    // Standalone Mode E (`53C-TRACE-DIFF-HEATMAP-COZ`): Portable Offline CSR-DAG Critical-Path COZ.
+    if coz_in.len > 0 {
+        var clog = trace_ir::TraceLog {};
+        if !load_trace_jsonl_file(coz_in[..], clog) {
+            eprint("goose replay: failed to load --coz trace JSONL file");
+            exit(2);
+        }
+        var lbls = csr::CsrBytes {};
+        var ents: trace_ir::CozEntry[>..] = [];
+        let base_cp, ok_coz = trace_ir::causal_coz_sensitivity(clog, cfg.coz_target, lbls, ents);
+        if !ok_coz {
+            eprint("goose replay: --coz failed (empty trace, invalid target, or cyclic causal graph)");
+            exit(2);
+        }
+        var cout: u8[>..] = [];
+        if cfg.format_json {
+            var jw = json::Writer { out: cout, indent: 0 };
+            json::write_object(jw) {
+                json::write_key(jw, "schema");     json::write_string(jw, "gfork.coz.v1");
+                json::write_key(jw, "base_cp_ns"); write_json_u64(jw, base_cp);
+                json::write_key(jw, "entries");
+                json::write_array(jw) {
+                    for e in ents {
+                        json::write_object(jw) {
+                            json::write_key(jw, "label");     json::write_string(jw, csr::csr_get(lbls, e.label_id));
+                            json::write_key(jw, "base_ns");   write_json_u64(jw, e.base_ns);
+                            json::write_key(jw, "save10_ns"); write_json_u64(jw, e.save10_ns);
+                            json::write_key(jw, "save25_ns"); write_json_u64(jw, e.save25_ns);
+                            json::write_key(jw, "save50_ns"); write_json_u64(jw, e.save50_ns);
+                        };
+                    }
+                };
+            };
+            cout.push('\n');
+        } else {
+            format(cout, "COZ base_cp=", base_cp, "ns\n");
+            for e in ents {
+                cout.append("  ");
+                cout.append(csr::csr_get(lbls, e.label_id));
+                format(cout, " base=", e.base_ns, "ns save10=", e.save10_ns,
+                       "ns save25=", e.save25_ns, "ns save50=", e.save50_ns, "ns\n");
+            }
+        }
+        write_stdout(cout[..]);
+        return;
+    }
+
+    // Standalone Mode F: `--trace-in <f> --flamegraph [out|-]` (supports `--tail-min-ns` / `--tail-p99`!).
+    if trace_in.len > 0 && tla_spec.len == 0 && out_flame.len > 0 {
+        var flog = trace_ir::TraceLog {};
+        if !load_trace_jsonl_file(trace_in[..], flog) {
+            eprint("goose replay: failed to load --trace-in JSONL file");
+            exit(2);
+        }
+        let eff_min = resolve_tail_min_ns(cfg, flog);
+        var fg: u8[>..] = [];
+        trace_ir::emit_flamegraph_folded(flog, fg, eff_min);
+        if out_flame[..] == "-" { write_stdout(fg[..]); }
+        else if !write_file(out_flame[..], fg[..]) { eprint("goose replay: failed to write --flamegraph"); exit(2); }
         return;
     }
 
@@ -2038,7 +2227,8 @@ fn main() {
     }
     if out_flame.len > 0 {
         var fg: u8[>..] = [];
-        trace_ir::emit_flamegraph_folded(tlog, fg);
+        let eff_min = resolve_tail_min_ns(cfg, tlog);
+        trace_ir::emit_flamegraph_folded(tlog, fg, eff_min);
         if !audit_zero_leaks(fg[..], seen_raw) {
             print("goose replay: FAIL-CLOSED raw PII/secret leak detected in --flamegraph output!\n");
             exit(3);
