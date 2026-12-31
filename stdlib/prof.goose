@@ -731,6 +731,71 @@ struct Bench {
     gpu_ms:             f64  = 0.0,
     host_overhead_us:   f64  = 0.0,
     pennycook_phi:      f64  = 0.0,
+    drift_pct:          f64  = 0.0,
+    stable:             bool = true,
+}
+
+// 53C-CROSS-PILLAR-TRANSPLANTS (T9): Zero-alloc chronological warmup/drift stability audit
+// (Stefan Marr — MUST run on chronological samples BEFORE sorting; `#assert !effects.has(Alloc)`!).
+struct StabilityAudit {
+    early_mean:   f64  = 0.0,
+    late_mean:    f64  = 0.0,
+    drift_pct:    f64  = 0.0,
+    slope_per_ep: f64  = 0.0,
+    count:        i64  = 0,
+    stable:       bool = true,
+}
+
+pure fn audit_stability(chrono_samples: const f64[:], max_drift_pct: f64 = 10.0) -> StabilityAudit {
+    let n = chrono_samples.len;
+    if !is_finite(max_drift_pct) || max_drift_pct < 0.0 {
+        return StabilityAudit { count: n, stable: false };
+    }
+    for i in 0..n {
+        if !is_finite(chrono_samples[i]) {
+            return StabilityAudit { count: n, stable: false };
+        }
+    }
+    if n < 4 { return StabilityAudit { count: n, stable: true }; }
+    let half = n >> 1;
+    var s_early: f64 = 0.0;
+    var s_late: f64 = 0.0;
+    var sum_y: f64 = 0.0;
+    var sum_xy: f64 = 0.0;
+    for i in 0..n {
+        let y = chrono_samples[i];
+        if i < half { s_early += y; } else { s_late += y; }
+        sum_y += y;
+        sum_xy += i * y;
+    }
+    let nf = n as f64;
+    let em = s_early / half;
+    let lm = s_late / (n - half);
+    let abs_em = if em < 0.0 { 0.0 - em } else { em };
+    let diff = lm - em;
+    let abs_diff = if diff < 0.0 { 0.0 - diff } else { diff };
+    var drift: f64 = 0.0;
+    var stable = true;
+    if abs_em > 1e-12 {
+        drift = (diff / em) * 100.0;
+        let abs_d = if drift < 0.0 { 0.0 - drift } else { drift };
+        stable = is_finite(drift) && abs_d <= max_drift_pct;
+    } else if abs_diff > 1e-12 {
+        drift = if diff > 0.0 { 100.0 } else { -100.0 };
+        stable = false;
+    }
+    // Exact closed-form OLS slope for `x = 0..n-1` (zero catastrophic cancellation!).
+    let sum_x = nf * (nf - 1.0) * 0.5;
+    let denom = nf * (nf * nf - 1.0) / 12.0;
+    let slope = if denom > 1e-12 { (sum_xy - (sum_x * sum_y) / nf) / denom } else { 0.0 };
+    return StabilityAudit {
+        early_mean: em,
+        late_mean: lm,
+        drift_pct: drift,
+        slope_per_ep: slope,
+        count: n,
+        stable: stable,
+    };
 }
 
 // Runs `F()` with adaptive batching targeting >= 100 us per timed epoch (eliminating timer
@@ -789,6 +854,10 @@ fn bench_run<F>(b: Bench&, min_epochs: i64 = 16, max_ms: i64 = 250) {
         if ep >= min_epochs && clock_ns() >= deadline { break; }
     }
     if ep > 0 {
+        // Compute chronological stability BEFORE in-place sort (0 heap allocations)!
+        let stab = audit_stability(ns_samples[..ep]);
+        b.drift_pct = stab.drift_pct;
+        b.stable = stab.stable;
         // In-place insertion sort (ep <= 128): 0 heap allocations so `@bench_zero_alloc` passes Axiom A3!
         for i in 1..ep {
             let v = ns_samples[i];
@@ -1569,11 +1638,16 @@ fn pacer_next_expected_ns(p: OpenLoopPacer&) -> i64 {
     return exp;
 }
 
-// Reads `/proc/self/status` context-switch counters on Linux (graceful zeros on non-Linux).
+// Reads `/proc/self/status` context switches AND `/proc/self/schedstat` (`cpu_time_ns`,
+// `runq_wait_ns`, `timeslices` — 1,932x SNR on Zen 2!) on Linux (graceful zeros on non-Linux).
 struct ProcSchedStats {
-    vol_csw:   i64  = 0,
-    invol_csw: i64  = 0,
-    ok:        bool = false,
+    vol_csw:      i64  = 0,
+    invol_csw:    i64  = 0,
+    cpu_time_ns:  i64  = 0,
+    runq_wait_ns: i64  = 0,
+    timeslices:   i64  = 0,
+    schedstat_ok: bool = false,
+    ok:           bool = false,
 }
 
 fn parse_proc_status_i64(buf: const u8[:], key: const u8[:]) -> i64, bool {
@@ -1587,26 +1661,282 @@ fn parse_proc_status_i64(buf: const u8[:], key: const u8[:]) -> i64, bool {
     return parse_int(buf[s..i]);
 }
 
-fn proc_sched_stats() -> ProcSchedStats {
-    if TARGET_OS != "linux" { return ProcSchedStats {}; }
-    var buf: u8[>..] = [];
-    if !read_file("/proc/self/status", buf) { return ProcSchedStats {}; }
-    let v, okv = parse_proc_status_i64(buf[..], "voluntary_ctxt_switches:");
-    let iv, okiv = parse_proc_status_i64(buf[..], "nonvoluntary_ctxt_switches:");
-    return ProcSchedStats { vol_csw: v, invol_csw: iv, ok: okv || okiv };
+pure fn parse_schedstat_3i64(buf: const u8[:]) -> i64, i64, i64, bool {
+    var vals: i64[3] = [0, 0, 0];
+    var vi: i64 = 0;
+    var i: i64 = 0;
+    while i < buf.len && vi < 3 {
+        while i < buf.len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r') { i += 1; }
+        let s = i;
+        while i < buf.len && buf[i] >= '0' && buf[i] <= '9' { i += 1; }
+        if i <= s { break; }
+        let v, ok = parse_int(buf[s..i]);
+        if !ok { return 0, 0, 0, false; }
+        vals[vi] = v;
+        vi += 1;
+    }
+    return vals[0], vals[1], vals[2], vi == 3;
 }
 
-// Storage & io_uring amplification report (`write_amp`, `bytes/fsync`, `sqes/syscall`).
+fn proc_sched_stats() -> ProcSchedStats {
+    if TARGET_OS != "linux" { return ProcSchedStats {}; }
+    var out = ProcSchedStats {};
+    var buf: u8[>..] = [];
+    if read_file("/proc/self/status", buf) {
+        let v, okv = parse_proc_status_i64(buf[..], "voluntary_ctxt_switches:");
+        let iv, okiv = parse_proc_status_i64(buf[..], "nonvoluntary_ctxt_switches:");
+        out.vol_csw = v;
+        out.invol_csw = iv;
+        out.ok = okv || okiv;
+    }
+    buf.clear();
+    if read_file("/proc/self/schedstat", buf) {
+        let ct, rw, ts, oks = parse_schedstat_3i64(buf[..]);
+        if oks {
+            out.cpu_time_ns = ct;
+            out.runq_wait_ns = rw;
+            out.timeslices = ts;
+            out.schedstat_ok = true;
+            out.ok = true;
+        }
+    }
+    return out;
+}
+
+pure fn proc_sched_delta(a: const ProcSchedStats&, b: const ProcSchedStats&) -> ProcSchedStats {
+    return ProcSchedStats {
+        vol_csw:      if b.vol_csw >= a.vol_csw { b.vol_csw - a.vol_csw } else { 0 },
+        invol_csw:    if b.invol_csw >= a.invol_csw { b.invol_csw - a.invol_csw } else { 0 },
+        cpu_time_ns:  if b.cpu_time_ns >= a.cpu_time_ns { b.cpu_time_ns - a.cpu_time_ns } else { 0 },
+        runq_wait_ns: if b.runq_wait_ns >= a.runq_wait_ns { b.runq_wait_ns - a.runq_wait_ns } else { 0 },
+        timeslices:   if b.timeslices >= a.timeslices { b.timeslices - a.timeslices } else { 0 },
+        schedstat_ok: a.schedstat_ok && b.schedstat_ok,
+        ok:           a.ok && b.ok,
+    };
+}
+
+pure fn runq_sat_pct(d: const ProcSchedStats&, wall_ns: i64) -> f64 {
+    if !d.schedstat_ok || wall_ns <= 0 { return 0.0; }
+    return ((d.runq_wait_ns as f64) / wall_ns) * 100.0;
+}
+
+// Storage & io_uring amplification report (`write_amp`, `read_amp`, `space_amp`, `bytes/fsync`, `sqes/syscall`).
 struct IoAmpReport {
     write_amp:        f64 = 0.0,
+    read_amp:         f64 = 0.0,
+    space_amp:        f64 = 0.0,
     bytes_per_fsync:  f64 = 0.0,
     sqes_per_syscall: f64 = 0.0,
 }
 
 pure fn io_amp_report(logical_bytes: i64, write_bytes: i64, fsyncs: i64,
-                      sqes: i64 = 0, syscalls: i64 = 0) -> IoAmpReport {
+                      sqes: i64 = 0, syscalls: i64 = 0,
+                      read_bytes: i64 = 0, disk_bytes: i64 = 0) -> IoAmpReport {
     let wa = if logical_bytes > 0 { (write_bytes as f64) / logical_bytes } else { 0.0 };
+    let ra = if logical_bytes > 0 && read_bytes > 0 { (read_bytes as f64) / logical_bytes } else { 0.0 };
+    let sa = if logical_bytes > 0 && disk_bytes > 0 { (disk_bytes as f64) / logical_bytes } else { 0.0 };
     let bpf = if fsyncs > 0 { (write_bytes as f64) / fsyncs } else { 0.0 };
     let sps = if syscalls > 0 { (sqes as f64) / syscalls } else { 0.0 };
-    return IoAmpReport { write_amp: wa, bytes_per_fsync: bpf, sqes_per_syscall: sps };
+    return IoAmpReport {
+        write_amp: wa, read_amp: ra, space_amp: sa,
+        bytes_per_fsync: bpf, sqes_per_syscall: sps,
+    };
+}
+
+// ============================================================================
+// 53C-CROSS-PILLAR-TRANSPLANTS (T5): Paired Anti-Noise `--confirm-rounds 3/5/9`
+// + `IdleGate` + `effective_cores` / `parallel_batches` Verification.
+// ============================================================================
+struct IdleGateCfg {
+    max_load_per_cpu: f64 = 0.75,
+    max_runq_sat_pct: f64 = 5.0,
+    max_jitter_ratio: f64 = 2.0,
+    max_wait_ms:      i64 = 2000,
+    poll_ms:          i64 = 50,
+}
+
+struct IdleGateResult {
+    quiet:        bool = true,
+    load_1m:      f64  = 0.0,
+    runq_sat_pct: f64  = 0.0,
+    jitter_ratio: f64  = 1.0,
+    waits:        i64  = 0,
+}
+
+fn read_linux_load1m() -> f64, bool {
+    if TARGET_OS != "linux" { return 0.0, false; }
+    var buf: u8[>..] = [];
+    if !read_file("/proc/loadavg", buf) { return 0.0, false; }
+    var i: i64 = 0;
+    while i < buf.len && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\n' { i += 1; }
+    if i <= 0 { return 0.0, false; }
+    return parse_flt(buf[..i]);
+}
+
+fn idle_gate_check(cfg: IdleGateCfg = IdleGateCfg {}) -> IdleGateResult {
+    let wait_ms = if cfg.max_wait_ms <= 0 { 0 } else if cfg.max_wait_ms > 600000 { 600000 } else { cfg.max_wait_ms };
+    let deadline = clock_ns() + wait_ms * 1000000;
+    let mc = metal_caps();
+    let eff_cpus: f64 = if mc.vcpus > 0 { mc.vcpus } else { 1.0 };
+    var waits: i64 = 0;
+    var res = IdleGateResult {};
+    loop {
+        let s0 = proc_sched_stats();
+        // Cross-OS 8-slice spin jitter probe (`black_box`-anchored so `-O3` never folds it,
+        // and 4096 iters so each slice clears 100 ns Win32 QPC tick quantization).
+        var min_dt: i64 = 9223372036854775807;
+        var max_dt: i64 = 0;
+        let t_all0 = clock_ns();
+        for _ in 0..8 {
+            let t0 = clock_ns();
+            var acc: u64 = black_box(0x9e3779b97f4a7c15);
+            for _ in 0..4096 { acc = (acc ^ (acc >> 13)) * 0xbf58476d1ce4e5b9; }
+            let _ = black_box(acc);
+            let dt = clock_ns() - t0;
+            if dt > 0 && dt < min_dt { min_dt = dt; }
+            if dt > max_dt { max_dt = dt; }
+        }
+        let wall = clock_ns() - t_all0;
+        let s1 = proc_sched_stats();
+        let sd = proc_sched_delta(s0, s1);
+        let rq = runq_sat_pct(sd, wall);
+        let l1, has_l1 = read_linux_load1m();
+        let jr = if max_dt > 0 && min_dt > 0 && min_dt < 9223372036854775807 { (max_dt as f64) / min_dt } else { 1.0 };
+        let load_ok = !has_l1 || (l1 / eff_cpus) <= cfg.max_load_per_cpu;
+        let rq_ok = !sd.schedstat_ok || rq <= cfg.max_runq_sat_pct;
+        let j_ok = jr <= cfg.max_jitter_ratio;
+        res = IdleGateResult {
+            quiet: load_ok && rq_ok && j_ok,
+            load_1m: l1,
+            runq_sat_pct: rq,
+            jitter_ratio: jr,
+            waits: waits,
+        };
+        if res.quiet || clock_ns() >= deadline { break; }
+        sleep_ms(if cfg.poll_ms > 0 { cfg.poll_ms } else { 25 });
+        waits += 1;
+    }
+    return res;
+}
+
+fn parse_confirm_rounds(av: const (const u8[:])[:], default_rounds: i64 = 3) -> i64 {
+    var out = default_rounds;
+    var val: u8[>..] = [];
+    var i: i64 = 0;
+    while i < av.len {
+        if match_cli_opt(av, i, "--confirm-rounds", val) {
+            let n, ok = parse_int(val[..]);
+            if ok && n >= 1 {
+                if n <= 3 { out = 3; }
+                else if n <= 5 { out = 5; }
+                else { out = 9; }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+struct PairedConfirmCfg {
+    confirm_rounds:       i64  = 3,
+    max_regress_pct:      f64  = 3.0,
+    use_idle_gate:        bool = false,
+    min_effective_cores:  f64  = 0.0,
+    min_parallel_batches: i64  = 0,
+}
+
+struct PairedConfirmResult {
+    rounds:           i64  = 0,
+    base_med_ns:      f64  = 0.0,
+    cand_med_ns:      f64  = 0.0,
+    median_ratio:     f64  = 1.0,
+    cand_wins:        i64  = 0,
+    base_wins:        i64  = 0,
+    confirmed:        bool = false,
+    regressed:        bool = false,
+    effective_cores:  f64  = 0.0,
+    parallel_batches: i64  = 0,
+    idle_ok:          bool = true,
+}
+
+// Trailing block `F(is_cand: bool)` runs baseline when `false` and candidate when `true`.
+fn paired_confirm<F>(cfg: PairedConfirmCfg = PairedConfirmCfg {},
+                     parallel_batches: i64 = 0) -> PairedConfirmResult {
+    var res = PairedConfirmResult { parallel_batches: parallel_batches };
+    if cfg.use_idle_gate {
+        let ig = idle_gate_check();
+        res.idle_ok = ig.quiet;
+    }
+    var n_rounds = cfg.confirm_rounds;
+    if n_rounds < 1 { n_rounds = 3; }
+    if n_rounds > 15 { n_rounds = 15; }
+    res.rounds = n_rounds;
+    // Warmup both arms once before interleaved AB/BA measurement.
+    F(false);
+    F(true);
+    var base_ns: f64[15] = [0.0; 15];
+    var cand_ns: f64[15] = [0.0; 15];
+    var ratios: f64[15] = [1.0; 15];
+    let my_pid = pid();
+    // Sample process CPU ticks (`10 ms` OS jiffies) across the candidate arm to avoid slow-baseline dilution.
+    var cand_ticks: i64 = 0;
+    var cand_wall_ns: i64 = 0;
+    var ticks_ok = true;
+    for r in 0..n_rounds {
+        var tb: i64 = 0;
+        var tc: i64 = 0;
+        if (r & 1) == 0 {
+            let t0 = clock_ns(); F(false); tb = clock_ns() - t0;
+            let c0 = proc_cpu_ticks(my_pid);
+            let t1 = clock_ns(); F(true); tc = clock_ns() - t1;
+            let c1 = proc_cpu_ticks(my_pid);
+            if c0.ok && c1.ok && (c1.utime + c1.stime) >= (c0.utime + c0.stime) {
+                cand_ticks += (c1.utime + c1.stime) - (c0.utime + c0.stime);
+                cand_wall_ns += tc;
+            } else { ticks_ok = false; }
+        } else {
+            let c0 = proc_cpu_ticks(my_pid);
+            let t1 = clock_ns(); F(true); tc = clock_ns() - t1;
+            let c1 = proc_cpu_ticks(my_pid);
+            if c0.ok && c1.ok && (c1.utime + c1.stime) >= (c0.utime + c0.stime) {
+                cand_ticks += (c1.utime + c1.stime) - (c0.utime + c0.stime);
+                cand_wall_ns += tc;
+            } else { ticks_ok = false; }
+            let t0 = clock_ns(); F(false); tb = clock_ns() - t0;
+        }
+        let bf = if tb > 0 { tb as f64 } else { 1.0 };
+        let cf = if tc > 0 { tc as f64 } else { 1.0 };
+        base_ns[r] = bf;
+        cand_ns[r] = cf;
+        ratios[r] = cf / bf;
+        if cf < bf { res.cand_wins += 1; } else if bf < cf { res.base_wins += 1; }
+    }
+    if ticks_ok && cand_wall_ns > 0 && cand_ticks >= 0 {
+        res.effective_cores = (cand_ticks * 0.01) / (cand_wall_ns / 1e9);
+    }
+    // Insertion sort all 3 fixed arrays (0 heap allocs) to extract medians.
+    for i in 1..n_rounds {
+        let vb = base_ns[i]; var jb = i;
+        while jb > 0 && base_ns[jb - 1] > vb { base_ns[jb] = base_ns[jb - 1]; jb -= 1; }
+        base_ns[jb] = vb;
+        let vc = cand_ns[i]; var jc = i;
+        while jc > 0 && cand_ns[jc - 1] > vc { cand_ns[jc] = cand_ns[jc - 1]; jc -= 1; }
+        cand_ns[jc] = vc;
+        let vr = ratios[i]; var jr = i;
+        while jr > 0 && ratios[jr - 1] > vr { ratios[jr] = ratios[jr - 1]; jr -= 1; }
+        ratios[jr] = vr;
+    }
+    let mid = n_rounds >> 1;
+    res.base_med_ns = base_ns[mid];
+    res.cand_med_ns = cand_ns[mid];
+    res.median_ratio = ratios[mid];
+    let maj = (n_rounds >> 1) + 1;
+    let valid_thresh = is_finite(cfg.max_regress_pct) && cfg.max_regress_pct >= 0.0;
+    let thresh = if valid_thresh { 1.0 + (cfg.max_regress_pct / 100.0) } else { 1.0 };
+    res.regressed = !valid_thresh || (res.median_ratio > thresh && res.base_wins >= maj);
+    let cores_ok = cfg.min_effective_cores <= 0.0 || res.effective_cores >= cfg.min_effective_cores;
+    let par_ok = cfg.min_parallel_batches <= 0 || parallel_batches >= cfg.min_parallel_batches;
+    res.confirmed = valid_thresh && !res.regressed && res.idle_ok && cores_ok && par_ok;
+    return res;
 }

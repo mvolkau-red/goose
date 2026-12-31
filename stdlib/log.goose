@@ -177,13 +177,6 @@ struct TsCache {
     buf:      u8[32] = [0; 32],
 }
 
-fn write_2d_stack(buf: u8[:], off: i64, v: i64) {
-    if off >= 0 && off + 2 <= buf.len {
-        buf[off]     = ('0' + (v / 10) % 10) as! u8;
-        buf[off + 1] = ('0' + (v % 10)) as! u8;
-    }
-}
-
 fn write_ts_cached(out: u8[>..]&, tc: TsCache&, wall: time::WallSec) {
     if !tc.valid || tc.last_sec != wall.sec {
         if wall.sec >= -62167219200 && wall.sec <= 253402300799 {
@@ -191,24 +184,7 @@ fn write_ts_cached(out: u8[>..]&, tc: TsCache&, wall: time::WallSec) {
             var rem = wall.sec - days * 86400;
             if rem < 0 { days -= 1; rem += 86400; }
             let y, mo, da = time::civil_from_days(days);
-            let h = rem / 3600;
-            let mi = (rem / 60) % 60;
-            let sc = rem % 60;
-            let yy = if y < 0 { 0 } else { y };
-            tc.buf[0] = ('0' + (yy / 1000) % 10) as! u8;
-            tc.buf[1] = ('0' + (yy / 100) % 10) as! u8;
-            tc.buf[2] = ('0' + (yy / 10) % 10) as! u8;
-            tc.buf[3] = ('0' + (yy % 10)) as! u8;
-            tc.buf[4] = '-';
-            write_2d_stack(tc.buf[..], 5, mo);
-            tc.buf[7] = '-';
-            write_2d_stack(tc.buf[..], 8, da);
-            tc.buf[10] = 'T';
-            write_2d_stack(tc.buf[..], 11, h);
-            tc.buf[13] = ':';
-            write_2d_stack(tc.buf[..], 14, mi);
-            tc.buf[16] = ':';
-            write_2d_stack(tc.buf[..], 17, sc);
+            time::write_ymdhms(tc.buf[..], y, mo, da, rem / 3600, (rem / 60) % 60, rem % 60);
             tc.buf[19] = 'Z';
             tc.len = 20;
         } else {

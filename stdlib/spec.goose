@@ -7,7 +7,7 @@
 // `sim` trace conformance, Stage 2/3 Z3 refinement injection, and LSP inline badges.
 namespace spec;
 
-import std, os, comptime, sim, trace_ir, app, json, cas, fs;
+import std, os, binary, comptime, sim, trace_ir, app, json, cas, fs;
 
 // ---- Declarative `@spec::*` typed verification note descriptors ----
 struct ModelNote {
@@ -169,13 +169,115 @@ pure fn is_selected(select: const u8[:], name: const u8[:]) -> bool {
     return false;
 }
 
+// 53C-CROSS-PILLAR-TRANSPLANTS (T2): `1–2 B/state` Varint Delta `StopPath` Lineage Log
+// Replaces 16 B/state (`parents: i64` + `act_in: i32` + `depths: i32`) with ~1.05 B/state:
+//   - Fast 1-byte code (MSB=0): `dp = parent - last_parent` in `0..1`, `act` in `0..63` -> `(dp << 6) | act`.
+//   - Escaped code (MSB=1): `0x80` = root (`parent=-1, act=-1`), `0x81` = zigzag-LEB128 `dp` + LEB128 `act+1`.
+//   - Checkpoint every `1024` states (`0.012 B/state`) -> O(1) parent lookup (`<= 1023` bytes scanned).
+const LINEAGE_CKPT_SHIFT: i64 = 10;
+const LINEAGE_CKPT_MASK:  i64 = 1023;
+
+root struct StopPathLineage {
+    bytes:       u8[>..]  = [],
+    ckpt_off:    u32[>..] = [],
+    ckpt_parent: i64[>..] = [],
+    count:       i64      = 0,
+    last_parent: i64      = 0,
+}
+
+fn lineage_clear_parts(bytes: u8[>..]&, ckpt_off: u32[>..]&, ckpt_parent: i64[>..]&,
+                       count: i64&, last_parent: i64&) {
+    bytes.clear();
+    ckpt_off.clear();
+    ckpt_parent.clear();
+    count = 0;
+    last_parent = 0;
+}
+
+fn lineage_clear(lin: StopPathLineage&) {
+    lineage_clear_parts(lin.bytes, lin.ckpt_off, lin.ckpt_parent, lin.count, lin.last_parent);
+}
+
+fn lineage_push_parts(bytes: u8[>..]&, ckpt_off: u32[>..]&, ckpt_parent: i64[>..]&,
+                      count: i64&, last_parent: i64&, parent: i64, act: i32) {
+    if (count & LINEAGE_CKPT_MASK) == 0 {
+        ckpt_off.push(bytes.len as! u32);
+        ckpt_parent.push(last_parent);
+    }
+    if parent < 0 && act < 0 {
+        bytes.push(0x80);
+    } else {
+        let dp = parent - last_parent;
+        if parent >= 0 && dp >= 0 && dp <= 1 && act >= 0 && act < 64 {
+            bytes.push((((dp as! u32) << 6) | (act as! u32)) as! u8);
+        } else {
+            bytes.push(0x81);
+            // Zigzag encode signed `dp`, bias `act + 1` to unsigned.
+            let zz: u64 = if dp >= 0 { (dp as! u64) << 1 } else { (((0 - dp) as! u64) << 1) - 1 };
+            let au: u64 = if act >= -1 { (act as i64 + 1) as! u64 } else { 0 };
+            binary::write_uleb128(bytes, zz);
+            binary::write_uleb128(bytes, au);
+        }
+        if parent >= 0 { last_parent = parent; }
+    }
+    count += 1;
+}
+
+fn lineage_push(lin: StopPathLineage&, parent: i64, act: i32) {
+    lineage_push_parts(lin.bytes, lin.ckpt_off, lin.ckpt_parent, lin.count, lin.last_parent, parent, act);
+}
+
+fn lineage_get_parts(bytes: const u8[:], ckpt_off: const u32[:], ckpt_parent: const i64[:],
+                     count: i64, state_idx: i64) -> i64, i32 {
+    if state_idx < 0 || state_idx >= count { return -1, -1; }
+    let ci = state_idx >> LINEAGE_CKPT_SHIFT;
+    if ci >= ckpt_off.len { return -1, -1; }
+    var pos = ckpt_off[ci] as i64;
+    var last_p = ckpt_parent[ci];
+    let steps = state_idx & LINEAGE_CKPT_MASK;
+    var cur_p: i64 = -1;
+    var cur_a: i32 = -1;
+    for _ in 0..steps + 1 {
+        if pos >= bytes.len { return -1, -1; }
+        let tag = bytes[pos];
+        pos += 1;
+        if (tag & 0x80) == 0 {
+            let dp = ((tag >> 6) & 1) as i64;
+            cur_p = last_p + dp;
+            cur_a = tag & 63;
+            last_p = cur_p;
+        } else if tag == 0x80 {
+            cur_p = -1;
+            cur_a = -1;
+        } else {
+            let zz, n1, ok1 = binary::read_uleb128(bytes, pos);
+            if !ok1 { return -1, -1; }
+            pos += n1;
+            let au, n2, ok2 = binary::read_uleb128(bytes, pos);
+            if !ok2 { return -1, -1; }
+            pos += n2;
+            let dp: i64 = if (zz & 1) == 0 { (zz >> 1) as! i64 } else { 0 - (((zz >> 1) + 1) as! i64) };
+            cur_p = last_p + dp;
+            cur_a = (au as! i64 - 1) as! i32;
+            if cur_p >= 0 { last_p = cur_p; }
+        }
+    }
+    return cur_p, cur_a;
+}
+
+fn lineage_get(lin: const StopPathLineage&, state_idx: i64) -> i64, i32 {
+    return lineage_get_parts(lin.bytes[..], lin.ckpt_off[..], lin.ckpt_parent[..], lin.count, state_idx);
+}
+
 root struct ExactStateSet<M> {
-    states:  M[>..]   = [],
-    hashes:  u64[>..] = [],
-    parents: i64[>..] = [],
-    act_in:  i32[>..] = [],
-    depths:  i32[>..] = [],
-    ht:      i64[>..] = [], // open-addressed table storing state_idx + 1 (0 = empty)
+    states:          M[>..]   = [],
+    hashes:          u64[>..] = [],
+    lin_bytes:       u8[>..]  = [],
+    lin_ckpt_off:    u32[>..] = [],
+    lin_ckpt_parent: i64[>..] = [],
+    lin_count:       i64      = 0,
+    lin_last_parent: i64      = 0,
+    ht:              i64[>..] = [], // open-addressed table storing state_idx + 1 (0 = empty)
 }
 
 fn exact_init<M>(ss: ExactStateSet<M>&, cap_pow2: i64 = 1024) {
@@ -183,9 +285,7 @@ fn exact_init<M>(ss: ExactStateSet<M>&, cap_pow2: i64 = 1024) {
     while c < cap_pow2 { c *= 2; }
     ss.states.clear();
     ss.hashes.clear();
-    ss.parents.clear();
-    ss.act_in.clear();
-    ss.depths.clear();
+    lineage_clear_parts(ss.lin_bytes, ss.lin_ckpt_off, ss.lin_ckpt_parent, ss.lin_count, ss.lin_last_parent);
     ss.ht.clear();
     ss.ht.resize(c, 0);
 }
@@ -204,8 +304,12 @@ fn exact_rehash<M>(ss: ExactStateSet<M>&) {
     }
 }
 
+fn exact_parent_act<M>(ss: const ExactStateSet<M>&, state_idx: i64) -> i64, i32 {
+    return lineage_get_parts(ss.lin_bytes[..], ss.lin_ckpt_off[..], ss.lin_ckpt_parent[..], ss.lin_count, state_idx);
+}
+
 // Returns `(state_idx, inserted)` with 0 hash-collision risk (full structural equality on match).
-fn exact_insert<M>(ss: ExactStateSet<M>&, s: M, parent: i64, act: i32, depth: i32) -> i64, bool {
+fn exact_insert<M>(ss: ExactStateSet<M>&, s: M, parent: i64, act: i32, _depth: i32 = 0) -> i64, bool {
     if (ss.states.len + 1) * 10 >= ss.ht.len * 7 {
         exact_rehash(ss);
     }
@@ -219,9 +323,8 @@ fn exact_insert<M>(ss: ExactStateSet<M>&, s: M, parent: i64, act: i32, depth: i3
             let idx = ss.states.len;
             ss.states.push(s);
             ss.hashes.push(h);
-            ss.parents.push(parent);
-            ss.act_in.push(act);
-            ss.depths.push(depth);
+            lineage_push_parts(ss.lin_bytes, ss.lin_ckpt_off, ss.lin_ckpt_parent,
+                               ss.lin_count, ss.lin_last_parent, parent, act);
             ss.ht[slot] = idx + 1;
             return idx, true;
         }
@@ -238,10 +341,13 @@ fn reconstruct_trace<M>(ss: const ExactStateSet<M>&, target_idx: i64, rep: Verif
     var rev_st:  i64[>..] = [];
     var rev_act: i32[>..] = [];
     var cur = target_idx;
-    while cur >= 0 {
+    var steps: i64 = 0;
+    while cur >= 0 && steps <= ss.states.len {
+        let p, a = exact_parent_act(ss, cur);
         rev_st.push(cur);
-        rev_act.push(ss.act_in[cur]);
-        cur = ss.parents[cur];
+        rev_act.push(a);
+        cur = p;
+        steps += 1;
     }
     rep.trace_states.clear();
     rep.trace_actions.clear();
@@ -465,10 +571,15 @@ fn verify_exact<M>(inits: const M[:],
 
     var em = Emitter<M> {};
     var head: i64 = 0;
+    var cur_depth: i32 = 0;
+    var level_end: i64 = ss.states.len;
     while head < ss.states.len {
+        if head >= level_end {
+            cur_depth += 1;
+            level_end = ss.states.len;
+        }
         let cur_idx = head;
         head += 1;
-        let cur_depth = ss.depths[cur_idx];
         if cur_depth > rep.max_depth { rep.max_depth = cur_depth; }
         if opts.progress_every > 0 && (head % opts.progress_every) == 0 {
             progress("spec::verify_exact", head, ss.states.len);

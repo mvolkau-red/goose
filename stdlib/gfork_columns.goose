@@ -17,6 +17,8 @@ import blake3;
 import ilp;
 import time;
 import json;
+import csr;
+import crc32;
 
 namespace gfork_columns;
 
@@ -5074,14 +5076,22 @@ fn pgm_build_u64_dedup(keys: const u64[:], eps0: i64 = 16) -> PgmIndex128 {
     return idx;
 }
 
+// 53C-CROSS-PILLAR-TRANSPLANTS (T6): Deduplicated PGM segment + residual window lookups
+// backed by `std::lower_bound` (<= 1024 Skarupke branchless `select`, > 1024 `#inline(never)` branchy).
 pure fn pgm_find_seg(idx: const PgmIndex128&, k: u64) -> i64 {
-    var lo: i64 = 0;
-    var hi = idx.segs.len;
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if idx.segs[mid].key0 <= k { lo = mid + 1; } else { hi = mid; }
-    }
-    return if lo > 0 { lo - 1 } else { 0 };
+    let at = lower_bound(idx.segs[..]) { s => s.key0 <= k };
+    return if at > 0 { at - 1 } else { 0 };
+}
+
+pure fn pgm_residual<T, F>(idx: const PgmIndex128&, raw: const T[:], si: i64, k: u64) -> i64 {
+    let n = raw.len;
+    let pred = pgm_predict_seg(idx.segs[si], k, n);
+    var lo = pgm_window_lo(pred, idx.eps, n);
+    var hi = pgm_window_hi(pred, idx.eps, n);
+    let next_start = if si + 1 < idx.segs.len { idx.segs[si + 1].intercept } else { n };
+    if hi < next_start && F(&raw[hi]) { hi = next_start; }
+    if lo > 0 && !F(&raw[lo - 1]) { lo = idx.segs[si].intercept; }
+    return lo + lower_bound(raw[lo..hi]) { v => F(v) };
 }
 
 fn pgm_build_i64(w: SortedI64Slice, eps: i64 = 16) -> PgmIndex128 {
@@ -5096,28 +5106,10 @@ pure fn pgm_lower_bound_i64(idx: const PgmIndex128&, w: SortedI64Slice, target: 
     let raw = sorted_i64_view(w);
     let n = raw.len;
     if n == 0 { return 0; }
-    if idx.segs.len == 0 || idx.n != n {
-        var lo0: i64 = 0; var hi0 = n;
-        while lo0 < hi0 {
-            let mid = lo0 + ((hi0 - lo0) >> 1);
-            if raw[mid] < target { lo0 = mid + 1; } else { hi0 = mid; }
-        }
-        return lo0;
-    }
+    if idx.segs.len == 0 || idx.n != n { return lower_bound(raw) { v => v < target }; }
     let k = i64_to_sortable_u64(target);
     if k <= idx.segs[0].key0 { return 0; }
-    let si = pgm_find_seg(idx, k);
-    let pred = pgm_predict_seg(idx.segs[si], k, n);
-    var lo = pgm_window_lo(pred, idx.eps, n);
-    var hi = pgm_window_hi(pred, idx.eps, n);
-    let next_start = if si + 1 < idx.segs.len { idx.segs[si + 1].intercept } else { n };
-    if hi < next_start && raw[hi] < target { hi = next_start; }
-    if lo > 0 && raw[lo - 1] >= target { lo = idx.segs[si].intercept; }
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if raw[mid] < target { lo = mid + 1; } else { hi = mid; }
-    }
-    return lo;
+    return pgm_residual(idx, raw, pgm_find_seg(idx, k), k) { v => v < target };
 }
 
 fn pgm_build_f64(w: NoNullNoNanF64Slice, eps: i64 = 16) -> PgmIndex128, bool {
@@ -5138,27 +5130,9 @@ pure fn pgm_lower_bound_f64(idx: const PgmIndex128&, w: NoNullNoNanF64Slice, tar
     let n = raw.len;
     if n == 0 || target != target { return n; }
     let k = f64_to_zone_u64(target);
-    if idx.segs.len == 0 || idx.n != n {
-        var lo0: i64 = 0; var hi0 = n;
-        while lo0 < hi0 {
-            let mid = lo0 + ((hi0 - lo0) >> 1);
-            if f64_to_zone_u64(raw[mid]) < k { lo0 = mid + 1; } else { hi0 = mid; }
-        }
-        return lo0;
-    }
+    if idx.segs.len == 0 || idx.n != n { return lower_bound(raw) { v => f64_to_zone_u64(v) < k }; }
     if k <= idx.segs[0].key0 { return 0; }
-    let si = pgm_find_seg(idx, k);
-    let pred = pgm_predict_seg(idx.segs[si], k, n);
-    var lo = pgm_window_lo(pred, idx.eps, n);
-    var hi = pgm_window_hi(pred, idx.eps, n);
-    let next_start = if si + 1 < idx.segs.len { idx.segs[si + 1].intercept } else { n };
-    if hi < next_start && f64_to_zone_u64(raw[hi]) < k { hi = next_start; }
-    if lo > 0 && f64_to_zone_u64(raw[lo - 1]) >= k { lo = idx.segs[si].intercept; }
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if f64_to_zone_u64(raw[mid]) < k { lo = mid + 1; } else { hi = mid; }
-    }
-    return lo;
+    return pgm_residual(idx, raw, pgm_find_seg(idx, k), k) { v => f64_to_zone_u64(v) < k };
 }
 
 // 2-Level Recursive `RecPgm128` (`CP-194b`): strictly gated on `lvl0.segs.len > 2048` so small
@@ -5203,34 +5177,48 @@ pure fn rec_pgm_find_seg(r: const RecPgm128&, k: u64) -> i64 {
     var hi = pgm_window_hi(pred, r.lvl1.eps, n0);
     while lo > 0 && r.lvl0.segs[lo].key0 > k { lo = if lo > r.lvl1.eps { lo - r.lvl1.eps } else { 0 }; }
     while hi < n0 && r.lvl0.segs[hi].key0 <= k { hi = if hi + r.lvl1.eps < n0 { hi + r.lvl1.eps } else { n0 }; }
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if r.lvl0.segs[mid].key0 <= k { lo = mid + 1; } else { hi = mid; }
-    }
-    return if lo > 0 { lo - 1 } else { 0 };
+    let at = lo + lower_bound(r.lvl0.segs[lo..hi]) { s => s.key0 <= k };
+    return if at > 0 { at - 1 } else { 0 };
 }
 
 pure fn rec_pgm_lower_bound_i64(r: const RecPgm128&, w: SortedI64Slice, target: i64) -> i64 {
     let raw = sorted_i64_view(w);
     let n = raw.len;
     if n == 0 { return 0; }
-    if r.lvl0.segs.len == 0 || r.lvl0.n != n {
-        return pgm_lower_bound_i64(r.lvl0, w, target);
-    }
+    if r.lvl0.segs.len == 0 || r.lvl0.n != n { return lower_bound(raw) { v => v < target }; }
     let k = i64_to_sortable_u64(target);
     if k <= r.lvl0.segs[0].key0 { return 0; }
-    let si = rec_pgm_find_seg(r, k);
-    let pred = pgm_predict_seg(r.lvl0.segs[si], k, n);
-    var lo = pgm_window_lo(pred, r.lvl0.eps, n);
-    var hi = pgm_window_hi(pred, r.lvl0.eps, n);
-    let next_start = if si + 1 < r.lvl0.segs.len { r.lvl0.segs[si + 1].intercept } else { n };
-    if hi < next_start && raw[hi] < target { hi = next_start; }
-    if lo > 0 && raw[lo - 1] >= target { lo = r.lvl0.segs[si].intercept; }
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if raw[mid] < target { lo = mid + 1; } else { hi = mid; }
+    return pgm_residual(r.lvl0, raw, rec_pgm_find_seg(r, k), k) { v => v < target };
+}
+
+// 53C-CROSS-PILLAR-TRANSPLANTS (T3 + T4): Budget-balanced row-group morsel splitting (`csr`)
+// + zero-alloc `par for` chunk CRC32C folded via GF(2) `crc32::crc32c_combine`.
+fn par_morsel_spans_by_rows(row_counts: const i64[:], target_rows: i64, spans_out: csr::WorkSpan[>..]&) {
+    csr::csr_split_by_budget(row_counts, target_rows, spans_out);
+}
+
+fn par_crc32c_bytes(data: const u8[:], chunk_bytes: i64 = 4096) -> u32 {
+    if data.len == 0 { return 0; }
+    let min_c = if chunk_bytes > 0 { chunk_bytes } else { 4096 };
+    if data.len <= min_c || data.len < 65536 { return crc32::crc32c_checksum(data); }
+    // Partition into <=64 coarse chunks stored on stack (0 heap allocs!) for multi-core `par for`.
+    let ceil64 = (data.len + 63) / 64;
+    let csz = if ceil64 > min_c { ceil64 } else { min_c };
+    let n_chunks = (data.len + csz - 1) / csz;
+    var crcs: u32[64] = [0; 64];
+    par for ci in 0..n_chunks {
+        let s = ci * csz;
+        let e = if s + csz <= data.len { s + csz } else { data.len };
+        crcs[ci] = crc32::crc32c_checksum(data[s..e]);
     }
-    return lo;
+    var acc = crcs[0];
+    for ci in 1..n_chunks {
+        let s = ci * csz;
+        let len2 = if s + csz <= data.len { csz } else { data.len - s };
+        acc = if len2 == 4096 { crc32::crc32c_combine_4k(acc, crcs[ci]) }
+              else { crc32::crc32c_combine(acc, crcs[ci], len2) };
+    }
+    return acc;
 }
 
 // Compact 64-register HyperLogLog++ distinct-count estimator (`CP-194b` Orphaned Diamond -> `select_codec_with`).

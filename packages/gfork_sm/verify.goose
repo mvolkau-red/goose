@@ -376,7 +376,6 @@ fn flow_harness_bfs_sym<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>, Ca
     while qh < seen.states.len && !cap_hit {
         let cur_idx = qh;
         let cur = seen.states[cur_idx];
-        let cur_d = seen.depths[cur_idx];
         qh += 1;
         var out_ok: i64 = 0;
         for ci in 0..n_cmds {
@@ -397,8 +396,9 @@ fn flow_harness_bfs_sym<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>, Ca
                     var walk = cur_idx;
                     var steps: i64 = 0;
                     while walk > 0 && steps < seen.states.len {
-                        rev.push(seen.act_in[walk]);
-                        walk = seen.parents[walk];
+                        let p, a = spec::exact_parent_act(seen, walk);
+                        rev.push(a);
+                        walk = p;
                         steps += 1;
                     }
                     let total = rev.len;
@@ -413,7 +413,7 @@ fn flow_harness_bfs_sym<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>, Ca
                     out_ok += 1;
                     cmd_fired[ci] = 1;
                     let canon_next = CanonFn(st.next);
-                    let _, is_new = spec::exact_insert(seen, canon_next, cur_idx, ci as! i32, cur_d + 1);
+                    let _, is_new = spec::exact_insert(seen, canon_next, cur_idx, ci as! i32);
                     if is_new {
                         if rep.states >= eff_max {
                             cap_hit = true;

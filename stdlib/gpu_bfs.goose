@@ -1439,3 +1439,398 @@ fn run_inv_rescan_gpu(ctx: const gpu::DeviceContext&, arena: GpuEpochArena&,
     rep.total_ms = (clock() - t0) * 1000.0;
     if rep.kernel_ms > 0.0 { rep.states_per_s = n_states / (rep.kernel_ms / 1000.0); }
 }
+
+// ============================================================================
+// 53C-CROSS-PILLAR-TRANSPLANTS (T1): Portable Slot-Relative `2×u32` CAS 64-Bit
+// GPU Seen Table + On-GPU `ws_rehash` + 16-Level `ws_step` Compute-Pass Batching
+// (0 `u64`, 0 `atomic_cas_u64` inside kernels -> 100% CUDA + Vulkan + WGSL + CpuEmu!)
+// ============================================================================
+
+// Pure-`u32` bijective Murmur3 finalizer (exact inverse via 2-round Feistel).
+pure inline fn ws_mix32(x: u32) -> u32 {
+    var z = x;
+    z ^= z >> 16;
+    z *= 0x7feb352d;
+    z ^= z >> 15;
+    z *= 0x846ca68b;
+    return z ^ (z >> 16);
+}
+
+pure inline fn ws_feistel_fwd(k_lo: u32, k_hi: u32) -> u32, u32 {
+    let h_hi = k_hi ^ ws_mix32(k_lo);
+    let h_lo = k_lo ^ ws_mix32(h_hi);
+    return h_lo, h_hi;
+}
+
+pure inline fn ws_feistel_inv(h_lo: u32, h_hi: u32) -> u32, u32 {
+    let k_lo = h_lo ^ ws_mix32(h_hi);
+    let k_hi = h_hi ^ ws_mix32(k_lo);
+    return k_lo, k_hi;
+}
+
+// Slot-relative `2×u32` encoding (`6 <= table_bits <= 29`, `probe_dist in 0..61`):
+//   `home = h_lo & ((1 << B) - 1)` is implicit in `(slot - probe_dist) & mask`.
+//   `w1 = (h_lo >> B) | (h_hi << (32 - B))`
+//   `w0 = ((probe_dist + 1) << 26) | ((h_hi >> B) & 0x03FFFFFF)` (`!= 0` and `!= 0xFFFFFFFF`).
+pure inline fn ws_encode_2x32(h_lo: u32, h_hi: u32, table_bits: u32, probe_dist: u32) -> u32, u32 {
+    let rem_hi = (h_hi >> table_bits) & 0x03FFFFFF;
+    let w0 = ((probe_dist + 1) << 26) | rem_hi;
+    let w1 = (h_lo >> table_bits) | (h_hi << (32 - table_bits));
+    return w0, w1;
+}
+
+pure inline fn ws_decode_2x32(slot: u32, w0: u32, w1: u32, table_bits: u32) -> u32, u32 {
+    let mask: u32 = (1 << table_bits) - 1;
+    let p = (w0 >> 26) - 1;
+    let home = (slot - p) & mask;
+    let h_lo = home | (w1 << table_bits);
+    let h_hi = (w1 >> (32 - table_bits)) | ((w0 & 0x03FFFFFF) << table_bits);
+    return h_lo, h_hi;
+}
+
+// On-GPU `ws_rehash` kernel: doubles slot-relative `2×u32` table from `old_bits` to `new_bits`
+// directly in VRAM (0 host copy, 0 `u64` atomics, `ctrl[0]` = moved count, `ctrl[1]` = overflow).
+// Every occupied slot in `old_w0` is already unique, so a direct `CAS(new_w0, 0 -> w0)` claim
+// followed by `new_w1` publish requires zero lock-sentinel spin and is 100% PTX+SPIR-V portable.
+#gpu::kernel(256)
+fn k_ws_rehash_2x32(old_w0: const u32[:], old_w1: const u32[:], old_bits: u32,
+                    new_w0: distinct u32[:], new_w1: distinct u32[:], new_bits: u32, ctrl: distinct u32[:]) {
+    let gid = gpu::gid_x();
+    if gid >= old_w0.len || gid >= old_w1.len { return; }
+    if old_bits < 6 || old_bits > 28 || new_bits < 6 || new_bits > 29 { return; }
+    let ow0 = old_w0[gid];
+    if ow0 == 0 || ow0 == 0xFFFFFFFF { return; }
+    let ow1 = old_w1[gid];
+
+    let old_mask: u32 = (1 << old_bits) - 1;
+    let op = (ow0 >> 26) - 1;
+    let ohome = (gid - op) & old_mask;
+    let h_lo = ohome | (ow1 << old_bits);
+    let h_hi = (ow1 >> (32 - old_bits)) | ((ow0 & 0x03FFFFFF) << old_bits);
+
+    let new_mask: u32 = (1 << new_bits) - 1;
+    let ncap: u32 = 1 << new_bits;
+    if new_w0.len < ncap || new_w1.len < ncap { return; }
+    let w1 = (h_lo >> new_bits) | (h_hi << (32 - new_bits));
+    let rem_hi = (h_hi >> new_bits) & 0x03FFFFFF;
+    var slot = h_lo & new_mask;
+    var inserted = false;
+    for p_i in 0..62 {
+        let p = p_i as! u32;
+        let w0 = ((p + 1) << 26) | rem_hi;
+        if slot < new_w0.len && slot < new_w1.len {
+            if gpu::atomic_cas_u32(new_w0, slot, 0, w0) == 0 {
+                let _ = gpu::atomic_cas_u32(new_w1, slot, 0, w1);
+                inserted = true;
+                break;
+            }
+        }
+        slot = (slot + 1) & new_mask;
+    }
+    if ctrl.len >= 2 {
+        if inserted {
+            let _ = gpu::atomic_add_u32(ctrl, 0, 1);
+        } else {
+            let _ = gpu::atomic_cas_u32(ctrl, 1, 0, 1);
+        }
+    }
+}
+
+// On-GPU initial-state seeder for `2×u32` BFS tables (0 host table allocation/upload even at `2^24`!).
+#gpu::kernel(64)
+fn k_ws_seed_2x32(init_lo: const u32[:], init_hi: const u32[:],
+                  fa_lo: distinct u32[:], fa_hi: distinct u32[:],
+                  tab_w0: distinct u32[:], tab_w1: distinct u32[:], table_bits: u32, ctrl: distinct u32[:]) {
+    let gid = gpu::gid_x();
+    if gid >= init_lo.len || gid >= init_hi.len || ctrl.len < 8 { return; }
+    if table_bits < 6 || table_bits > 28 { return; }
+    let cap: u32 = 1 << table_bits;
+    if tab_w0.len < cap || tab_w1.len < cap { return; }
+    let kl = init_lo[gid];
+    let kh = init_hi[gid];
+    let h_hi = kh ^ ws_mix32(kl);
+    let h_lo = kl ^ ws_mix32(h_hi);
+    let mask = cap - 1;
+    let w1 = (h_lo >> table_bits) | (h_hi << (32 - table_bits));
+    let rem_hi = (h_hi >> table_bits) & 0x03FFFFFF;
+    var slot = h_lo & mask;
+    var is_new = false;
+    var ok_ins = false;
+    for p_i in 0..62 {
+        let p = p_i as! u32;
+        let w0 = ((p + 1) << 26) | rem_hi;
+        if slot < tab_w0.len && slot < tab_w1.len {
+            var cur0 = gpu::atomic_load_u32(tab_w0, slot);
+            if cur0 == 0 {
+                let prev = gpu::atomic_cas_u32(tab_w0, slot, 0, 0xFFFFFFFF);
+                if prev == 0 {
+                    let _ = gpu::atomic_cas_u32(tab_w1, slot, 0, w1);
+                    let _ = gpu::atomic_cas_u32(tab_w0, slot, 0xFFFFFFFF, w0);
+                    is_new = true;
+                    ok_ins = true;
+                    break;
+                }
+                cur0 = prev;
+            }
+            for _ in 0..1024 {
+                if cur0 != 0xFFFFFFFF { break; }
+                cur0 = gpu::atomic_load_u32(tab_w0, slot);
+            }
+            if cur0 == 0xFFFFFFFF { break; }
+            if cur0 == w0 {
+                let cur1 = gpu::atomic_or_u32(tab_w1, slot, 0);
+                if cur1 == w1 {
+                    ok_ins = true;
+                    break;
+                }
+            }
+        }
+        slot = (slot + 1) & mask;
+    }
+    if !ok_ins {
+        let _ = gpu::atomic_cas_u32(ctrl, 3, 0, 1);
+    } else if is_new {
+        let idx = gpu::atomic_add_u32(ctrl, 0, 1);
+        let _ = gpu::atomic_add_u32(ctrl, 4, 1);
+        if idx < fa_lo.len && idx < fa_hi.len {
+            fa_lo[idx] = kl;
+            fa_hi[idx] = kh;
+        } else {
+            let _ = gpu::atomic_cas_u32(ctrl, 3, 0, 1);
+        }
+    }
+}
+
+// 1-thread device control advance between batched ping-pong BFS levels inside ONE compute pass.
+// `ctrl`: `[0]=cur_len, [1]=nxt_len, [2]=viol_flag, [3]=ovf_flag, [4]=total_new, [5]=levels_done`.
+#gpu::kernel(64)
+fn k_ws_advance_ctrl(ctrl: u32[:]) {
+    if gpu::gid_x() != 0 || ctrl.len < 6 { return; }
+    let cur = gpu::atomic_load_u32(ctrl, 0);
+    let viol = gpu::atomic_load_u32(ctrl, 2);
+    let ovf = gpu::atomic_load_u32(ctrl, 3);
+    if cur == 0 || viol != 0 || ovf != 0 { return; }
+    let nxt = gpu::atomic_load_u32(ctrl, 1);
+    let _ = gpu::atomic_add_u32(ctrl, 4, nxt);
+    let _ = gpu::atomic_cas_u32(ctrl, 0, cur, nxt);
+    let _ = gpu::atomic_cas_u32(ctrl, 1, nxt, 0);
+    let _ = gpu::atomic_add_u32(ctrl, 5, 1);
+}
+
+// Host driver for on-GPU `ws_rehash` (`old_bits -> new_bits`, 0 host state readback on GPU;
+// exact CPU fallback on `Backend.CpuEmu`).
+fn run_ws_rehash_2x32_gpu(ctx: const gpu::DeviceContext&,
+                          old_w0: const gpu::GpuBuf<u32>&, old_w1: const gpu::GpuBuf<u32>&, old_bits: u32,
+                          new_w0: const gpu::GpuBuf<u32>&, new_w1: const gpu::GpuBuf<u32>&, new_bits: u32) -> i64, bool {
+    if old_bits < 6 || old_bits > 28 || new_bits <= old_bits || new_bits > 29 { return 0, false; }
+    let old_cap: u32 = 1 << old_bits;
+    let new_cap: u32 = 1 << new_bits;
+    if gpu::buf_len<u32>(old_w0) < old_cap || gpu::buf_len<u32>(old_w1) < old_cap ||
+       gpu::buf_len<u32>(new_w0) < new_cap || gpu::buf_len<u32>(new_w1) < new_cap {
+        return 0, false;
+    }
+    if gpu::backend(ctx) == gpu::Backend.CpuEmu {
+        var h_ow0: u32[>..] = []; h_ow0.resize(old_cap as i64, 0);
+        var h_ow1: u32[>..] = []; h_ow1.resize(old_cap as i64, 0);
+        var h_nw0: u32[>..] = []; h_nw0.resize(new_cap as i64, 0);
+        var h_nw1: u32[>..] = []; h_nw1.resize(new_cap as i64, 0);
+        gpu::readback_u32s(ctx, old_w0, h_ow0[..]);
+        gpu::readback_u32s(ctx, old_w1, h_ow1[..]);
+        let nmask = new_cap - 1;
+        var moved: i64 = 0;
+        for s in 0..(old_cap as i64) {
+            let ow0 = h_ow0[s];
+            if ow0 == 0 || ow0 == 0xFFFFFFFF { continue; }
+            let hl, hh = ws_decode_2x32(s as! u32, ow0, h_ow1[s], old_bits);
+            var slot = hl & nmask;
+            var ok = false;
+            for p_i in 0..62 {
+                let p = p_i as! u32;
+                let w0, w1 = ws_encode_2x32(hl, hh, new_bits, p);
+                if h_nw0[slot as i64] == 0 {
+                    h_nw0[slot as i64] = w0;
+                    h_nw1[slot as i64] = w1;
+                    moved += 1;
+                    ok = true;
+                    break;
+                }
+                slot = (slot + 1) & nmask;
+            }
+            if !ok { return moved, false; }
+        }
+        gpu::upload_slice<u32>(ctx, new_w0, h_nw0[..]);
+        gpu::upload_slice<u32>(ctx, new_w1, h_nw1[..]);
+        return moved, true;
+    }
+    let bdl = gpu_bundle(k_ws_rehash_2x32);
+    let k, ok_k = gpu::load_bundle(ctx, bdl, "k_ws_rehash_2x32");
+    if !ok_k { gpu::unload(k); return 0, false; }
+    let d_ctrl, ok_c = gpu::alloc_shared<u32>(ctx, 4);
+    if !ok_c { gpu::free<u32>(d_ctrl); gpu::unload(k); return 0, false; }
+    gpu::memset_u32<u32>(ctx, new_w0, 0);
+    gpu::memset_u32<u32>(ctx, new_w1, 0);
+    gpu::memset_u32<u32>(ctx, d_ctrl, 0);
+    var pass = gpu::begin_compute(ctx);
+    let args: u64[12] = [
+        gpu::buf_ptr<u32>(old_w0), gpu::arg_u32(old_cap),
+        gpu::buf_ptr<u32>(old_w1), gpu::arg_u32(old_cap),
+        gpu::arg_u32(old_bits),
+        gpu::buf_ptr<u32>(new_w0), gpu::arg_u32(new_cap),
+        gpu::buf_ptr<u32>(new_w1), gpu::arg_u32(new_cap),
+        gpu::arg_u32(new_bits),
+        gpu::buf_ptr<u32>(d_ctrl), gpu::arg_u32(4),
+    ];
+    gpu::dispatch(pass, k, gpu::grid_1d(old_cap, 256), 1, 1, 256, 1, 1, 0, args[..]);
+    let _ = gpu::end_compute(pass);
+    var h_ctrl: u32[4] = [0, 0, 0, 0];
+    gpu::readback_u32s(ctx, d_ctrl, h_ctrl[..]);
+    gpu::free<u32>(d_ctrl);
+    gpu::unload(k);
+    return h_ctrl[0], h_ctrl[1] == 0;
+}
+
+// 16-Level `ws_step` Batched 64-Bit BFS Runner (`2×u32` CAS table, 16x fewer host syncs!).
+// Step kernel signature (`15` u64 ABI slots):
+//   `(fa_lo, fa_hi, fb_lo, fb_hi, tab_w0, tab_w1, table_bits: u32, ctrl: u32[:])`
+//   where `ctrl[0]=cur_len, [1]=nxt_len, [2]=viol, [3]=ovf, [4]=total_new, [5]=levels_done, [6]=viol_lo, [7]=viol_hi`.
+fn run_exact_bfs_2x32_batched(ctx: const gpu::DeviceContext&, k_step: const gpu::Kernel&,
+                              init_lo: const u32[:], init_hi: const u32[:],
+                              init_bits: u32, frontier_cap: u32,
+                              batch_levels: i64, max_levels: i64, rep: GpuBfsReport&) {
+    let t0 = clock();
+    reset_report(rep);
+    if init_lo.len == 0 || init_lo.len != init_hi.len || init_lo.len > 0xFFFFFFFF ||
+       init_bits < 6 || init_bits > 28 || frontier_cap == 0 {
+        rep.ok = false; rep.err.append("invalid 2x32 batched BFS parameters");
+        return;
+    }
+    if gpu::backend(ctx) == gpu::Backend.CpuEmu {
+        rep.ok = false; rep.err.append("2x32 batched BFS requires a hardware GPU backend");
+        return;
+    }
+    let blvls = if batch_levels < 1 { 1 } else if batch_levels > 16 { 16 } else { batch_levels };
+    let adv_bdl = gpu_bundle(k_ws_advance_ctrl);
+    let seed_bdl = gpu_bundle(k_ws_seed_2x32);
+    let k_adv, ok_adv = gpu::load_bundle(ctx, adv_bdl, "k_ws_advance_ctrl");
+    let k_seed, ok_seed = gpu::load_bundle(ctx, seed_bdl, "k_ws_seed_2x32");
+    if !ok_adv || !ok_seed {
+        gpu::unload(k_adv); gpu::unload(k_seed);
+        rep.ok = false; rep.err.append("failed to load 2x32 batched BFS support kernels");
+        return;
+    }
+    let bsz: u32 = 256;
+    let grid_f = gpu::grid_1d(frontier_cap, bsz);
+    let cur_bits = init_bits;
+    let tab_cap: u32 = 1 << cur_bits;
+
+    let d_w0, o1 = gpu::alloc_shared<u32>(ctx, tab_cap);
+    let d_w1, o2 = gpu::alloc_shared<u32>(ctx, tab_cap);
+    let d_fa_lo, o3 = gpu::alloc_shared<u32>(ctx, frontier_cap);
+    let d_fa_hi, o4 = gpu::alloc_shared<u32>(ctx, frontier_cap);
+    let d_fb_lo, o5 = gpu::alloc_shared<u32>(ctx, frontier_cap);
+    let d_fb_hi, o6 = gpu::alloc_shared<u32>(ctx, frontier_cap);
+    let d_ctrl, o7 = gpu::alloc_shared<u32>(ctx, 8);
+    let d_ilo, o8 = gpu::alloc_shared<u32>(ctx, init_lo.len);
+    let d_ihi, o9 = gpu::alloc_shared<u32>(ctx, init_hi.len);
+    if !(o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8 && o9) {
+        gpu::free<u32>(d_w0); gpu::free<u32>(d_w1);
+        gpu::free<u32>(d_fa_lo); gpu::free<u32>(d_fa_hi);
+        gpu::free<u32>(d_fb_lo); gpu::free<u32>(d_fb_hi);
+        gpu::free<u32>(d_ctrl); gpu::free<u32>(d_ilo); gpu::free<u32>(d_ihi);
+        gpu::unload(k_adv); gpu::unload(k_seed);
+        rep.ok = false; rep.err.append("VRAM alloc failed for 2x32 batched BFS");
+        return;
+    }
+
+    // Zero VRAM table + seed initial frontier directly on GPU (0 host table alloc/upload!).
+    gpu::memset_u32<u32>(ctx, d_w0, 0);
+    gpu::memset_u32<u32>(ctx, d_w1, 0);
+    gpu::memset_u32<u32>(ctx, d_ctrl, 0);
+    gpu::upload_slice<u32>(ctx, d_ilo, init_lo);
+    gpu::upload_slice<u32>(ctx, d_ihi, init_hi);
+    let n_init_u = init_lo.len as! u32;
+    var spass = gpu::begin_compute(ctx);
+    let seed_args: u64[15] = [
+        gpu::buf_ptr<u32>(d_ilo), gpu::arg_u32(n_init_u),
+        gpu::buf_ptr<u32>(d_ihi), gpu::arg_u32(n_init_u),
+        gpu::buf_ptr<u32>(d_fa_lo), gpu::arg_u32(frontier_cap),
+        gpu::buf_ptr<u32>(d_fa_hi), gpu::arg_u32(frontier_cap),
+        gpu::buf_ptr<u32>(d_w0), gpu::arg_u32(tab_cap),
+        gpu::buf_ptr<u32>(d_w1), gpu::arg_u32(tab_cap),
+        gpu::arg_u32(cur_bits),
+        gpu::buf_ptr<u32>(d_ctrl), gpu::arg_u32(8),
+    ];
+    gpu::dispatch(spass, k_seed, gpu::grid_1d(n_init_u, 64), 1, 1, 64, 1, 1, 0, seed_args[..]);
+    let _, sms = gpu::end_compute(spass);
+    rep.kernel_ms += sms;
+    gpu::free<u32>(d_ilo); gpu::free<u32>(d_ihi);
+    gpu::unload(k_seed);
+
+    var h_ctrl: u32[8] = [0; 8];
+    gpu::readback_u32s(ctx, d_ctrl, h_ctrl[..]);
+    if h_ctrl[3] != 0 {
+        rep.overflowed = true;
+        rep.ok = false;
+        rep.err.append("2x32 batched BFS overflowed during initial seeding");
+        h_ctrl[0] = 0;
+    }
+
+    var use_a = true;
+    var levels_done: i64 = 0;
+    while h_ctrl[0] > 0 && h_ctrl[2] == 0 && (max_levels <= 0 || levels_done < max_levels) {
+        let prev_levels = levels_done;
+        let rem_lvls = if max_levels > 0 { max_levels - levels_done } else { blvls };
+        let steps_now = if rem_lvls < blvls { rem_lvls } else { blvls };
+        // Ensure even parity of `use_a` tracking across batched dispatches inside ONE pass.
+        var pass = gpu::begin_compute(ctx);
+        for _ in 0..steps_now {
+            let ca_lo = if use_a { gpu::buf_ptr<u32>(d_fa_lo) } else { gpu::buf_ptr<u32>(d_fb_lo) };
+            let ca_hi = if use_a { gpu::buf_ptr<u32>(d_fa_hi) } else { gpu::buf_ptr<u32>(d_fb_hi) };
+            let cb_lo = if use_a { gpu::buf_ptr<u32>(d_fb_lo) } else { gpu::buf_ptr<u32>(d_fa_lo) };
+            let cb_hi = if use_a { gpu::buf_ptr<u32>(d_fb_hi) } else { gpu::buf_ptr<u32>(d_fa_hi) };
+            let sargs: u64[15] = [
+                ca_lo, gpu::arg_u32(frontier_cap),
+                ca_hi, gpu::arg_u32(frontier_cap),
+                cb_lo, gpu::arg_u32(frontier_cap),
+                cb_hi, gpu::arg_u32(frontier_cap),
+                gpu::buf_ptr<u32>(d_w0), gpu::arg_u32(tab_cap),
+                gpu::buf_ptr<u32>(d_w1), gpu::arg_u32(tab_cap),
+                gpu::arg_u32(cur_bits),
+                gpu::buf_ptr<u32>(d_ctrl), gpu::arg_u32(8),
+            ];
+            gpu::dispatch(pass, k_step, grid_f, 1, 1, bsz, 1, 1, 0, sargs[..]);
+            let aargs: u64[2] = [gpu::buf_ptr<u32>(d_ctrl), gpu::arg_u32(8)];
+            gpu::dispatch(pass, k_adv, 1, 1, 1, 64, 1, 1, 0, aargs[..]);
+            use_a = !use_a;
+        }
+        let _, kms = gpu::end_compute(pass);
+        rep.kernel_ms += kms;
+        gpu::readback_u32s(ctx, d_ctrl, h_ctrl[..]);
+        levels_done = h_ctrl[5];
+        if h_ctrl[3] != 0 {
+            rep.overflowed = true;
+            rep.ok = false;
+            format(rep.err, "2x32 batched BFS overflowed at level ", levels_done);
+            break;
+        }
+        if levels_done == prev_levels && h_ctrl[0] > 0 && h_ctrl[2] == 0 {
+            rep.ok = false;
+            rep.err.append("2x32 batched BFS stalled with no level progress");
+            break;
+        }
+    }
+
+    rep.states = h_ctrl[4];
+    rep.levels = levels_done;
+    if h_ctrl[2] != 0 {
+        rep.ok = false;
+        rep.violation = true;
+        rep.viol_key = ((h_ctrl[7] as u64) << 32) | h_ctrl[6];
+    }
+    gpu::free<u32>(d_w0); gpu::free<u32>(d_w1);
+    gpu::free<u32>(d_fa_lo); gpu::free<u32>(d_fa_hi);
+    gpu::free<u32>(d_fb_lo); gpu::free<u32>(d_fb_hi);
+    gpu::free<u32>(d_ctrl); gpu::unload(k_adv);
+    rep.total_ms = (clock() - t0) * 1000.0;
+    if rep.kernel_ms > 0.0 { rep.states_per_s = rep.states / (rep.kernel_ms / 1000.0); }
+}

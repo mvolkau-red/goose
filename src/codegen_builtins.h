@@ -54,7 +54,10 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
     auto ln = c->line;
     // An element or fill value that cannot complete (§7.3) ends the call: a
     // result something is written to use is a zero that nothing reads.
-    if (an.size() > 1 && IsVoidT(an.back()->exprtype)) {
+    // Guard `exprtype != nullptr` so compile-time-only builtins whose syntactic
+    // arguments are not value-typed (e.g. `gpu_bundle(monoid_fn, 256)`) never
+    // fall through to `RecvLoc(an[0])` on a function identifier.
+    if (an.size() > 1 && an.back()->exprtype && an.back()->exprtype->kind == TY_VOID) {
         RecvLoc(an[0]);
         for (size_t i = 1; i + 1 < an.size(); i++) GenPure(an[i]);
         GenAny(an.back(), Dst {});

@@ -289,6 +289,7 @@ GOOSE_IMPL Val TypeCheck::CheckBuiltin(Call *c, const BuiltinDef &d, vector<Node
                     auto il = Is<IntLit>(args[1]);
                     if (!il || il->val < 32 || il->val > 1024 || (il->val & (il->val - 1)) != 0)
                         Error(args[1], cat(d.name, " block size must be a power-of-two integer literal in 32..1024"));
+                    il->exprtype = ast.inttypes[IS_I64];
                     req.block_x = (int)il->val;
                 }
             } else {

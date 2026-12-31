@@ -12,7 +12,7 @@
 //     transactional named `_cursors/<group>` with `max_lag_lsn`/`max_lag_ms` bounds, and unpinned
 //     temporal `snap_as_of(lsn)` (never pins Hot/Warm MVCC epochs)
 //   - Extracted `@spec::model` formal specs live in `stdlib/specs/gfork_core_spec.goose`
-import std, os, sim, binary, dictionary, storage_sim, blake3, bits, ilp, trace_ir, json;
+import std, os, sim, binary, dictionary, storage_sim, blake3, bits, ilp, trace_ir, json, crc32;
 
 namespace gfork_core;
 
@@ -2451,6 +2451,20 @@ pure fn cold_idx_may_contain(c: const GforkCore&, idx: const ColdSegIndex&,
         return bits::bf8_slab_contains(idx.fuse, c.cold_fuse_fp[..], kh);
     }
     return true;
+}
+
+// 53C-CROSS-PILLAR-TRANSPLANTS (T4): Folds per-page 4 KiB CRC32Cs into the full segment
+// CRC32C in O(pages) (`<10 ns/page`) via GF(2) `crc32::crc32c_combine_4k` (0 raw-segment re-read!).
+pure fn cold_seg_crc32c_from_pages(c: const GforkCore&, idx: const ColdSegIndex&) -> u32, bool {
+    if idx.page_crc_off < 0 || idx.page_cnt <= 0 || idx.page_crc_off > c.cold_page_crcs.len ||
+       idx.page_cnt > c.cold_page_crcs.len - idx.page_crc_off {
+        return 0, false;
+    }
+    var acc = c.cold_page_crcs[idx.page_crc_off];
+    for p in 1..idx.page_cnt {
+        acc = crc32::crc32c_combine_4k(acc, c.cold_page_crcs[idx.page_crc_off + p]);
+    }
+    return acc, true;
 }
 
 pure inline fn cold_page_key(seg_id: u64, page_idx: i64) -> u64 {

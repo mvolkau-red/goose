@@ -501,3 +501,136 @@ fn csr_topo_sort(g: const CsrSlice<u32>&, s: GraphScratch&, order_out: u32[>..]&
     }
     return order_out.len == n;
 }
+
+// ============================================================================
+// 53C-CROSS-PILLAR-TRANSPLANTS (T3): Adaptive Successor-Budget Parallel Span
+// Splitting (`#648`) + 4K L1-Resident Exact-Tag Recent-Key Filter (`32 KiB`).
+// ============================================================================
+struct WorkSpan {
+    lo:       i64 = 0,
+    hi:       i64 = 0,
+    est_work: i64 = 0,
+}
+
+// Partitions `0..weights.len` into balanced contiguous `[lo, hi)` spans whose
+// cumulative weight stays `<= target_budget` (always guaranteeing `hi >= lo + 1`
+// on any single heavy item so skewed graphs/row-groups never starve workers).
+fn csr_split_by_budget(weights: const i64[:], target_budget: i64, spans_out: WorkSpan[>..]&) {
+    spans_out.clear();
+    let n = weights.len;
+    if n <= 0 { return; }
+    let budget = if target_budget > 0 { target_budget } else { 1 };
+    var lo: i64 = 0;
+    while lo < n {
+        var acc: i64 = 0;
+        var hi = lo;
+        while hi < n {
+            let w = if weights[hi] > 0 { weights[hi] } else { 1 };
+            if hi > lo && w > budget - acc { break; }
+            acc += w;
+            hi += 1;
+        }
+        spans_out.push(WorkSpan { lo: lo, hi: hi, est_work: acc });
+        lo = hi;
+    }
+}
+
+// Splits a `CsrSlice<u32>` vertex range by out-degree (`g.offs[u+1] - g.offs[u]`)
+// targeting `max(min_budget, total_edges / max(1, n_workers * 4))`.
+fn csr_split_graph_spans(g: const CsrSlice<u32>&, n_workers: i64, spans_out: WorkSpan[>..]&, min_budget: i64 = 64) {
+    spans_out.clear();
+    let n = slice_len(g);
+    if n <= 0 { return; }
+    let total_edges = g.offs[n] as i64;
+    let nw = if n_workers <= 0 { 1 } else if n_workers > 1048576 { 1048576 } else { n_workers };
+    let denom = nw * 4;
+    let avg = (total_edges + denom - 1) / denom;
+    let min_b = if min_budget > 0 { min_budget } else { 1 };
+    let budget = if avg > min_b { avg } else { min_b };
+    var lo: i64 = 0;
+    while lo < n {
+        var acc: i64 = 0;
+        var hi = lo;
+        while hi < n {
+            let deg = (g.offs[hi + 1] - g.offs[hi]) as i64;
+            let w = if deg > 0 { deg } else { 1 };
+            if hi > lo && w > budget - acc { break; }
+            acc += w;
+            hi += 1;
+        }
+        spans_out.push(WorkSpan { lo: lo, hi: hi, est_work: acc });
+        lo = hi;
+    }
+}
+
+// Adaptive integer EWMA successor-budget controller (`#648`): tunes next worker
+// batch size inversely to measured successor fanout (`ewma_fanout_x256`).
+struct SpanBudgetState {
+    budget:           i64 = 256,
+    min_budget:       i64 = 16,
+    max_budget:       i64 = 4096,
+    target_succ:      i64 = 2048,
+    ewma_fanout_x256: i64 = 256, // fixed-point 1.00x
+}
+
+fn span_budget_update(st: SpanBudgetState&, items_done: i64, emitted_succ: i64) -> i64 {
+    if items_done <= 0 { return st.budget; }
+    // Monotonic fixed-point fanout (x256): 0 emitted successors hits 0.25x floor (64),
+    // and overflow-safe quotient caps at 256.0x (65536).
+    let inst_x256 = if emitted_succ <= 0 {
+        64
+    } else if (emitted_succ / items_done) >= 256 {
+        65536
+    } else {
+        (emitted_succ * 256) / items_done
+    };
+    let clamped_inst = if inst_x256 < 64 { 64 } else if inst_x256 > 65536 { 65536 } else { inst_x256 };
+    // EWMA: 0.75 * old + 0.25 * new
+    st.ewma_fanout_x256 = (st.ewma_fanout_x256 * 3 + clamped_inst) >> 2;
+    if st.ewma_fanout_x256 < 64 { st.ewma_fanout_x256 = 64; }
+    var next_b = (st.target_succ * 256) / st.ewma_fanout_x256;
+    if next_b < st.min_budget { next_b = st.min_budget; }
+    if next_b > st.max_budget { next_b = st.max_budget; }
+    st.budget = next_b;
+    return next_b;
+}
+
+// 4K-entry L1-resident (`32 KiB`) exact-tag direct-mapped recent-key dedup filter
+// (0 false positives: stores exact 64-bit tag XOR'd with sentinel so key `0` is valid!).
+struct RecentKeyFilter4K {
+    slots:  u64[4096] = [0; 4096],
+    hits:   i64       = 0,
+    probes: i64       = 0,
+}
+
+const RKF4K_SENTINEL: u64 = 0x9e3779b97f4a7c15;
+
+pure inline fn rkf4k_slot(key: u64) -> i64 {
+    var h = key ^ (key >> 30);
+    h *= 0xbf58476d1ce4e5b9;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111eb;
+    h ^= h >> 31;
+    return (h & 4095) as! i64;
+}
+
+fn rkf4k_reset(f: RecentKeyFilter4K&) {
+    for i in 0..4096 { f.slots[i] = 0; }
+    f.hits = 0;
+    f.probes = 0;
+}
+
+// Returns `true` iff `key` is already resident in the 4K L1 filter; otherwise inserts it and returns `false`.
+// Key `RKF4K_SENTINEL` (encoded to `0`) is never cached (still 0 false positives, returns `false`).
+fn rkf4k_seen_or_insert(f: RecentKeyFilter4K&, key: u64) -> bool {
+    f.probes += 1;
+    let enc = key ^ RKF4K_SENTINEL;
+    if enc == 0 { return false; }
+    let idx = rkf4k_slot(key);
+    if f.slots[idx] == enc {
+        f.hits += 1;
+        return true;
+    }
+    f.slots[idx] = enc;
+    return false;
+}
