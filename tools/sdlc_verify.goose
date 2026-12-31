@@ -1724,7 +1724,7 @@ fn main() {
         let cf = cli::parse_common_flag(a);
         if cf == cli::CommonFlag.Help {
             print("Usage: goose sdlc verify [files...] [--diff-base=<ref>] [--diff-tests] [--req=<id>] [--tier=0|1|2]\n",
-                  "                         [--axis=static|selftest] [--regime=<csv>] [--audit-matrix] [--audit-surface]\n",
+                  "                         [--axis=static|selftest|abi] [--regime=<csv>] [--audit-matrix] [--audit-surface]\n",
                   "                         [--anomaly-joins] [--human-spec-ack=<reason>] [--log-friction] [--friction-root=<dir>]\n",
                   "                         [--admit-check] [--format=text|json|agent] [--self-test]\n",
                   "       goose sdlc mutate --spec=<mutants.json> [--jobs=1..8] [--format=text|json|agent]\n");
@@ -1944,8 +1944,33 @@ fn main() {
         else { print("sdlc verify --axis=selftest: ", if ok_st { "PASS" } else { "FAIL" }, " (", np, "/", np + nf, ")\n", flog[..]); }
         if !ok_st { exit(1); }
         return;
+    } else if axis[..] == "abi" {
+        var abi_av: (const u8[:])[>..] = [gbin_s, "run", "--cache", "--no-z3", "tools/verify_claims.goose", "--", "--abi", "--format=json"];
+        if target_files.len > 0 {
+            abi_av.push("--abi-root");
+            abi_av.push(target_files[0]);
+        }
+        let ar = proc::run(abi_av[..]);
+        let pay_trim = trim(ar.out[..]);
+        let ok_abi = ar.code == 0;
+        let receipt_json: const u8[:] = if pay_trim.len > 0 && pay_trim[0] == '{' {
+            pay_trim
+        } else {
+            if ok_abi { "{\"schema\":\"gfork.abi_check.v1\",\"ok\":true}" } else { "{\"schema\":\"gfork.abi_check.v1\",\"ok\":false}" }
+        };
+        var akey: u8[>..] = [];
+        cas::key_hex("sdlc_abi1", receipt_json, akey);
+        let _ = cas::put_receipt(akey[..], "sdlc_verify", ok_abi, receipt_json, "", "", 0, cas::VERIFIER_EPOCH);
+        if fmt[..] == "json" || fmt[..] == "agent" {
+            print(receipt_json);
+        } else {
+            print("sdlc verify --axis=abi: ", if ok_abi { "PASS" } else { "FAIL" }, " ", receipt_json);
+        }
+        write_stderr(ar.err[..]);
+        if !ok_abi { exit(if ar.code > 0 { ar.code } else { 1 }); }
+        return;
     } else if axis.len > 0 && axis[..] != "static" {
-        eprint("sdlc verify: unsupported --axis `", axis[..], "` (supported: static, selftest)");
+        eprint("sdlc verify: unsupported --axis `", axis[..], "` (supported: static, selftest, abi)");
         exit(2);
     }
 

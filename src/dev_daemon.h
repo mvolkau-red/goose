@@ -101,7 +101,7 @@ struct ResidentDevSession {
         return s;
     }
 
-    static bool FileStamp(const string &p, uint64_t &mt, uint64_t &sz) {
+    static bool FileStamp(const string &p, uint64_t &mt, uint64_t &sz, bool *is_recent = nullptr) {
         std::error_code ec;
         auto wt = filesystem::last_write_time(p, ec);
         if (ec) return false;
@@ -109,6 +109,10 @@ struct ResidentDevSession {
         if (ec) return false;
         mt = (uint64_t)wt.time_since_epoch().count();
         sz = (uint64_t)fsz;
+        if (is_recent) {
+            auto now = filesystem::file_time_type::clock::now();
+            *is_recent = (wt > now) || (now - wt) <= chrono::seconds(2);
+        }
         return true;
     }
     vector<TrackedFile> files;
@@ -246,8 +250,9 @@ struct ResidentDevSession {
         if (changed_idx < 0) {
             for (size_t i = 0; i < files.size(); i++) {
                 uint64_t mt = 0, sz = 0;
-                if (FileStamp(files[i].abs_path, mt, sz) &&
-                    mt == files[i].mtime && sz == files[i].fsize)
+                bool is_recent = false;
+                if (FileStamp(files[i].abs_path, mt, sz, &is_recent) &&
+                    mt == files[i].mtime && sz == files[i].fsize && !is_recent)
                     continue;
                 string cur;
                 if (!LoadFile(files[i].abs_path, cur)) return -1;
@@ -271,14 +276,17 @@ struct ResidentDevSession {
         // Match changed spans against pre-indexed top-level non-extern functions in `tf.fileidx`.
         const auto &fns_by_name = tf.fns_by_name;
 
-        // Token-level body equality (skips comments and whitespace for comment-immune 0 ms saves).
-        auto body_tokens_equal = [](string_view a, string_view b) -> bool {
+        // Token-level body equality (skips comments and whitespace for comment-immune 0 ms saves),
+        // also tracking whether any token shifted line number within the body (catches zero-net-newline shifts).
+        auto body_tokens_equal = [](string_view a, string_view b, bool *tok_lines_shifted = nullptr) -> bool {
+            if (tok_lines_shifted) *tok_lines_shifted = false;
             if (a == b) return true;
             try {
                 string sa(a), sb(b);
                 Lexer la("", sa.c_str()), lb("", sb.c_str());
                 while (la.tok != T_EOF && lb.tok != T_EOF) {
                     if (la.tok != lb.tok || la.attr != lb.attr) return false;
+                    if (tok_lines_shifted && la.line != lb.line) *tok_lines_shifted = true;
                     la.Next();
                     lb.Next();
                 }
@@ -289,11 +297,30 @@ struct ResidentDevSession {
         };
 
         // Find which functions changed body tokens (comment & whitespace edits are ignored,
-        // EXCEPT when `src_line` or `//#line` is present and line numbers shifted!).
+        // EXCEPT when `src_line`, `//#line`, or a trap/abort location in the function's shard shifted lines!).
         auto count_lines_before = [](const string &s, size_t off) -> size_t {
             size_t n = 0;
             for (size_t k = 0; k < off && k < s.size(); k++) if (s[k] == '\n') n++;
             return n;
+        };
+        auto fn_has_trap_loc = [&](SFunction *sf) -> bool {
+            if (!sf || sf->specs.size() != 1 || !sf->specs[0]) return true;
+            auto sp = sf->specs[0];
+            for (size_t s = 0; s < cap.sharded.shard_specs.size(); s++) {
+                for (auto &sr : cap.sharded.shard_specs[s]) {
+                    if (sr.sp != sp) continue;
+                    const auto &sb = cap.sharded.shards[s].second;
+                    if (sr.off + sr.len > sb.size()) return true;
+                    string_view fn_c(sb.data() + sr.off, sr.len);
+                    return fn_c.find("gs_abort_loc(") != string_view::npos ||
+                           fn_c.find("gs_loc") != string_view::npos ||
+                           fn_c.find("gs_file") != string_view::npos ||
+                           fn_c.find("gs_abort(") != string_view::npos ||
+                           fn_c.find("gs_trap") != string_view::npos;
+                }
+            }
+            // Fail closed if spec was merged or inlined into callers (`!sp->live` non-inline is dead).
+            return sp->live || sf->isinline || ParseFnHintNotes(sf->notes).inl || sp->cinline;
         };
         bool file_has_linedir = (tf.source.find("//#line ") != string::npos || new_src.find("//#line ") != string::npos);
         vector<pair<size_t, SFunction *>> changed_fns;
@@ -302,14 +329,25 @@ struct ResidentDevSession {
             auto &ns = new_spans[i];
             string_view ob(tf.source.data() + os.open_off, os.close_off - os.open_off + 1);
             string_view nb(new_src.data() + ns.open_off, ns.close_off - ns.open_off + 1);
+            bool tok_shifted = false;
             bool loc_sensitive = file_has_linedir ||
                                  ob.find("src_line") != string_view::npos ||
                                  nb.find("src_line") != string_view::npos;
             bool changed = loc_sensitive
                 ? (ob != nb || count_lines_before(tf.source, os.open_off) != count_lines_before(new_src, ns.open_off))
-                : !body_tokens_equal(ob, nb);
+                : !body_tokens_equal(ob, nb, &tok_shifted);
+            bool lines_shifted = tok_shifted ||
+                                 count_lines_before(tf.source, os.open_off) != count_lines_before(new_src, ns.open_off);
+            auto it = fns_by_name.find(ns.name);
+            if (!changed && lines_shifted) {
+                if (it == fns_by_name.end()) return -1;
+                if (it->second.size() != 1) {
+                    for (auto *ov : it->second) if (fn_has_trap_loc(ov)) return -1;
+                } else if (fn_has_trap_loc(it->second[0])) {
+                    changed = true;
+                }
+            }
             if (changed) {
-                auto it = fns_by_name.find(ns.name);
                 if (it == fns_by_name.end() || it->second.size() != 1) return -1;
                 changed_fns.push_back({ i, it->second[0] });
             }
@@ -348,8 +386,8 @@ struct ResidentDevSession {
         unordered_map<FnSpec *, size_t> edit_by_spec;
         for (auto &[edit_fi, sf] : changed_fns) {
             if (sf->IsGeneric() || sf->isnested || sf->iscoro || sf->coro || sf->isthread ||
-                sf->issimd || sf->isextern || sf->specs.size() != 1 ||
-                Ast::IsGpuKernel(sf))
+                sf->issimd || sf->isextern || sf->isinline || ParseFnHintNotes(sf->notes).inl ||
+                sf->specs.size() != 1 || Ast::IsGpuKernel(sf))
                 return -1;
             // Sound non-comptime `pure fn` incremental recheck: fall back if any comptime/auto-bake
             // or top-level const assert could depend on `sf`.
@@ -360,7 +398,7 @@ struct ResidentDevSession {
                 return -1;
             auto sp = sf->specs[0];
             if (!sp || !sp->live || sp->inprogress || sp->incycle || sp->failed ||
-                cap.cg->merged_reps.count(sp))
+                sp->cinline || cap.cg->merged_reps.count(sp))
                 return -1;
             size_t s_idx = (size_t)-1, p_idx = (size_t)-1;
             for (size_t si = 0; si < cap.sharded.shard_specs.size() && s_idx == (size_t)-1; si++) {
@@ -571,6 +609,18 @@ struct ResidentDevSession {
         }
         auto &sbody = cap.sharded.shards[found_s].second;
         auto &sranges = cap.sharded.shard_specs[found_s];
+        string saved_sbody = sbody;
+        auto saved_sranges = sranges;
+        auto rollback_shard = [&](const string &bad_obj) {
+            sbody = std::move(saved_sbody);
+            sranges = std::move(saved_sranges);
+            rollback_all();
+            if (!bad_obj.empty()) {
+                std::error_code rmec;
+                filesystem::remove(filesystem::path(bad_obj), rmec);
+                filesystem::remove(filesystem::path(cat(bad_obj, ".pdb")), rmec);
+            }
+        };
         string prefix;
         for (auto &ed : edits) {
             CollectMissingProtos(ed.fn_c, sbody, prefix);
@@ -610,8 +660,7 @@ struct ResidentDevSession {
             csrc.append(sbody);
             string err;
             if (!CompileJitObject(csrc, cap.tcc_libpath, obj_path, false, cap.builddir, err, true)) {
-                std::error_code rmec;
-                filesystem::remove(filesystem::path(obj_path), rmec);
+                rollback_shard(obj_path);
                 fprintf(stderr, "goose dev: incremental libtcc compile failed (%s), falling back to full rebuild\n",
                         err.c_str());
                 return -1;
@@ -619,38 +668,33 @@ struct ResidentDevSession {
         } else {
             string cpath = cat(cap.builddir, "/res_shard_", dev_pid, "_", found_s, "_", edit_seq, ".c");
             string csrc = cat("#include \"gs_shard_common.h\"\n", sbody);
-            if (!WriteFileAtomic(cpath, csrc)) return -1;
+            if (!WriteFileAtomic(cpath, csrc)) { rollback_shard(obj_path); return -1; }
             Builder b { cap.link_info.tc, cap.link_info.opts, stderr };
             string log = cat(cap.builddir, "/dev_cc.log");
             if (!b.CompileObject(cpath, obj_path, "compiling dirty shard", log, {}, "", false)) {
                 std::error_code rmec;
-                filesystem::remove(filesystem::path(obj_path), rmec);
                 filesystem::remove(filesystem::path(cpath), rmec);
+                rollback_shard(obj_path);
                 return -1;
             }
             std::error_code rmec;
             filesystem::remove(filesystem::path(cpath), rmec);
         }
-        auto &old_obj = cap.link_info.shard_objs[found_s];
-        if (old_obj.find("/res_shard_") != string::npos) {
-            std::error_code rmec;
-            filesystem::remove(filesystem::path(old_obj), rmec);
-            filesystem::remove(filesystem::path(cat(old_obj, ".pdb")), rmec);
-        }
-        old_obj = std::move(obj_path);
 
         last_cc_ms = ms_since(t_cc);
         auto t_link = chrono::steady_clock::now();
         vector<string> objects;
         objects.reserve(cap.link_info.shard_objs.size() + 3);
         objects.push_back(cap.link_info.main_obj);
-        for (auto &o : cap.link_info.shard_objs) objects.push_back(o);
+        for (size_t si = 0; si < cap.link_info.shard_objs.size(); si++)
+            objects.push_back(si == found_s ? obj_path : cap.link_info.shard_objs[si]);
         objects.push_back(cap.link_info.runtime_obj);
         if (!cap.link_info.tcc_support_lib.empty()) objects.push_back(cap.link_info.tcc_support_lib);
 
         if (!cap.link_info.use_sys_linker && cap.link_info.nativersps.empty()) {
             string link_err;
             if (!CompileJitExecutable("", objects, cap.tcc_libpath, out_bin, false, cap.builddir, link_err)) {
+                rollback_shard(obj_path);
                 fprintf(stderr, "goose dev: incremental libtcc link failed (%s), falling back to full rebuild\n",
                         link_err.c_str());
                 return -1;
@@ -659,10 +703,19 @@ struct ResidentDevSession {
             Builder b { cap.link_info.tc, cap.link_info.opts, stderr };
             if (!b.Link("", objects, cap.link_info.nativersps, out_bin, cap.builddir,
                         cat(cap.builddir, "/dev_link.log"))) {
+                rollback_shard(obj_path);
                 return -1;
             }
         }
         last_link_ms = ms_since(t_link);
+
+        auto &old_obj = cap.link_info.shard_objs[found_s];
+        if (old_obj.find("/res_shard_") != string::npos) {
+            std::error_code rmec;
+            filesystem::remove(filesystem::path(old_obj), rmec);
+            filesystem::remove(filesystem::path(cat(old_obj, ".pdb")), rmec);
+        }
+        old_obj = std::move(obj_path);
 
         tf.source = std::move(new_src);
         tf.spans = std::move(new_spans);

@@ -200,7 +200,7 @@ struct Builder {
             return f;
         }
         if (tc.style == "msvc") {
-            f = { "/nologo" };
+            f = { "/nologo", "/Brepro" };
             if (opts.debug) f.push_back("/Od"), f.push_back("/Zi");
             else if (opts.fast) f.push_back("/Od");
             else if (opts.release || opts.checked) { f.push_back("/O2"); f.push_back("/Ob3"); }
@@ -472,6 +472,45 @@ struct Builder {
     // not make's rule: cl's, where clang-cl writes make's through /clang:.
     bool DepFileIsJson() const { return tc.style == "msvc" && tc.name != "clang-cl"; }
 
+    // 53C-ABI-REPRO-DETERMINISM: Remap host paths to canonical virtual roots so 2-dir builds
+    // produce bit-for-bit identical object files & executables across directories.
+    void AppendPrefixMap(vector<string> &argv, const string &from_dir, const string &to_prefix) const {
+        if (from_dir.empty() || tc.name == "tcc" || tc.name == "ftlc" || tc.name == "cppgm") return;
+        if (tc.style == "msvc" && !IsClangCl()) return;
+        string d = from_dir;
+        for (char &ch : d) if (ch == '\\') ch = '/';
+        while (d.size() > 1 && d.back() == '/') d.pop_back();
+        if (d.empty()) return;
+        if (IsClangCl()) argv.push_back(cat("/clang:-ffile-prefix-map=", d, "=", to_prefix));
+        else argv.push_back(cat("-ffile-prefix-map=", d, "=", to_prefix));
+    }
+
+    void AppendReproCompileFlags(vector<string> &argv, const string &src_file) const {
+        if (tc.name == "tcc" || tc.name == "ftlc" || tc.name == "cppgm") return;
+        if (tc.style == "msvc" && !IsClangCl()) return;
+        auto norm_dir = [](string d) -> string {
+            for (char &ch : d) if (ch == '\\') ch = '/';
+            while (d.size() > 1 && d.back() == '/') d.pop_back();
+            return d;
+        };
+        vector<pair<string, string>> maps;
+        if (!src_file.empty()) {
+            auto sdir = norm_dir(DirOf(src_file));
+            if (!sdir.empty()) maps.push_back({ std::move(sdir), "/goose-build" });
+        }
+        auto ghome = norm_dir(GooseHome());
+        if (!ghome.empty()) maps.push_back({ std::move(ghome), "/goose-home" });
+        std::error_code ec;
+        auto cwd = norm_dir(filesystem::current_path(ec).lexically_normal().generic_string());
+        if (!ec && !cwd.empty()) maps.push_back({ std::move(cwd), "/goose-src" });
+        // GCC evaluates -ffile-prefix-map LIFO (last flag wins); emit shortest/most-general
+        // prefixes first and longest/most-specific (e.g. build dir) last so both GCC & Clang match!
+        sort(maps.begin(), maps.end(), [](const auto &a, const auto &b) {
+            return a.first.size() < b.first.size();
+        });
+        for (const auto &m : maps) AppendPrefixMap(argv, m.first, m.second);
+    }
+
     // Compiles the C file `src` to the object `obj`, with `extra` flags
     // (a package's includes and defines) after the usual ones. With a
     // `depfile`, the compiler writes there the files it read besides `src`
@@ -484,6 +523,7 @@ struct Builder {
         bool emit_rmk = opts.opt_remarks && what.find("runtime") == string::npos;
         vector<string> argv = CcPrefix();
         for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
+        AppendReproCompileFlags(argv, src);
         for (auto &f : extra) argv.push_back(f);
         if (!depfile.empty()) {
             if (DepFileIsJson()) {
@@ -619,12 +659,13 @@ struct Builder {
             if (libtool.empty()) libtool = "lib";
             argv.push_back(libtool);
             argv.push_back("/nologo");
+            argv.push_back("/Brepro");
             argv.push_back(cat("/OUT:", outlib));
             for (auto &o : all_objs) argv.push_back(o);
         } else if (tc.name == "zig") {
             argv.push_back(tc.cc);
             argv.push_back("ar");
-            argv.push_back("rcs");
+            argv.push_back("rcsD");
             argv.push_back(outlib);
             for (auto &o : all_objs) argv.push_back(o);
         } else {
@@ -654,7 +695,12 @@ struct Builder {
             }
             if (ar.empty()) ar = "ar";
             argv.push_back(ar);
-            argv.push_back("rcs");
+#ifdef __APPLE__
+            bool host_bsd_ar = ar.find("llvm-ar") == string::npos;
+            argv.push_back(host_bsd_ar ? "rcs" : "rcsD");
+#else
+            argv.push_back("rcsD");
+#endif
             argv.push_back(outlib);
             for (auto &o : all_objs) argv.push_back(o);
         }
@@ -671,7 +717,10 @@ struct Builder {
         bool emit_rmk = !src.empty() && opts.opt_remarks;
         vector<string> argv = CcPrefix();
         for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
-        if (!src.empty()) for (auto &f : SimdFlags()) argv.push_back(f);
+        if (!src.empty()) {
+            AppendReproCompileFlags(argv, src);
+            for (auto &f : SimdFlags()) argv.push_back(f);
+        }
         auto norm_slashes = [](string s) {
             for (char &ch : s) if (ch == '\\') ch = '/';
             return s;
@@ -715,6 +764,7 @@ struct Builder {
             if (IsClangCl()) {
                 if (!eff_lto.empty()) argv.push_back("-fuse-ld=lld");
                 else if (!tc.ldflag.empty()) argv.push_back(tc.ldflag);
+                argv.push_back("/clang:-Wl,/Brepro");
                 if (opts.release && !opts.debug && !opts.fast) {
                     argv.push_back("/clang:-Wl,/OPT:REF");
                     argv.push_back("/clang:-Wl,/OPT:ICF");
@@ -724,16 +774,13 @@ struct Builder {
                     argv.push_back("/clang:-Wl,/lldltocachepolicy:cache_size_bytes=536870912");
                 }
             } else {
-                vector<string> msvc_link;
+                argv.push_back("/link");
+                argv.push_back("/Brepro");
                 if (opts.release && !opts.debug && !opts.fast) {
-                    msvc_link.push_back("/OPT:REF");
-                    msvc_link.push_back("/OPT:ICF");
+                    argv.push_back("/OPT:REF");
+                    argv.push_back("/OPT:ICF");
                 }
-                if (!eff_lto.empty()) msvc_link.push_back("/LTCG");
-                if (!msvc_link.empty()) {
-                    argv.push_back("/link");
-                    for (auto &mf : msvc_link) argv.push_back(mf);
-                }
+                if (!eff_lto.empty()) argv.push_back("/LTCG");
             }
         } else {
             // Select effective linker flag: ThinLTO requires ld.lld/lld-link on Linux/Windows (even if mold/wild won ldflag).
@@ -749,6 +796,12 @@ struct Builder {
                 if (!opts.shared) argv.push_back("-no-pie");
             }
             bool is_win_msvc = IsWindowsMsvcAbi();
+            if (tc.name != "tcc" && tc.name != "ftlc") {
+                if (TargetOs() == "linux") argv.push_back("-Wl,--build-id=none");
+                else if (TargetOs() == "macos") argv.push_back("-Wl,-no_uuid");
+                else if (TargetOs() == "windows")
+                    argv.push_back(is_win_msvc ? "-Wl,/Brepro" : "-Wl,--no-insert-timestamp");
+            }
             if (opts.release && !opts.debug && tc.name != "tcc" && tc.name != "ftlc") {
                 if (TargetOs() == "linux") {
                     argv.push_back("-Wl,--gc-sections");
@@ -2226,8 +2279,29 @@ inline int RunMachoCodeSigSelfTest(FILE *msgs) {
         WriteFileChecked(p, b);
         if (PatchBinaryTextBlake3(p, quiet)) { fprintf(msgs, "FAIL: macho_codesig scatter reject\n"); fails++; }
     }
+    // 7. 53C-ABI-REPRO-DETERMINISM (Jolt #3): 2-dir bit-for-bit LC_CODE_SIGNATURE determinism (0 leaked paths/timings)
+    {
+        auto da = cat(tdir, "/dir_alpha_111");
+        auto db = cat(tdir, "/dir_beta_999999");
+        filesystem::create_directories(filesystem::path(da), ec);
+        filesystem::create_directories(filesystem::path(db), ec);
+        auto ba = make_macho(4012, 0x0002u, 2, -1, cs0, ho, np);
+        uint64_t cs1 = 0, ho1 = 0, np1 = 0;
+        auto bb = make_macho(4012, 0x0002u, 2, -1, cs1, ho1, np1);
+        auto pa = cat(da, "/app.bin");
+        auto pb = cat(db, "/app.bin");
+        WriteFileChecked(pa, ba);
+        WriteFileChecked(pb, bb);
+        string aa, ab;
+        if (!PatchBinaryTextBlake3(pa, msgs) || !PatchBinaryTextBlake3(pb, msgs) ||
+            !LoadFile(pa, aa) || !LoadFile(pb, ab) || aa != ab ||
+            !check_hashes(aa, cs0, ho, np) ||
+            aa.find("dir_alpha_111") != string::npos || ab.find("dir_beta_999999") != string::npos) {
+            fprintf(msgs, "FAIL: macho_codesig 2-dir determinism\n"); fails++;
+        }
+    }
     if (devnull) fclose(devnull);
-    if (fails == 0) fprintf(msgs, "macho_codesig self-test: PASS (6/6: single-page, cross-4KiB, cms-rej, non-adhoc-rej, sha1-rej, scatter-rej)\n");
+    if (fails == 0) fprintf(msgs, "macho_codesig self-test: PASS (7/7: single-page, cross-4KiB, cms-rej, non-adhoc-rej, sha1-rej, scatter-rej, 2dir-repro)\n");
     return fails == 0 ? 0 : 1;
 }
 

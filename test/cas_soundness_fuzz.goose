@@ -50,12 +50,18 @@ fn main() {
     assert(fs::make_dirs(wdir));
     defer { let _ = fs::remove_tree(wdir); }
 
-    // Isolated CAS home so cold vs warm hits are 100% deterministic!
+    // Isolated CAS home + store so cold vs warm hits are 100% deterministic (never touch repo `.gfork/store.v1`)!
     var home_dir: u8[>..] = [];
     fs::join(home_dir, wdir, "goose_home");
     assert(fs::make_dirs(home_dir));
     var env_buf: u8[>..] = [];
     env_buf.append("GOOSE_HOME=");
+    env_buf.append(home_dir[..]);
+    env_buf.push(0);
+    env_buf.append("GOOSE_CAS_DIR=");
+    env_buf.append(home_dir[..]);
+    env_buf.push(0);
+    env_buf.append("GFORK_STORE=");
     env_buf.append(home_dir[..]);
     env_buf.push(0);
     let env_s: const u8[:] = env_buf[..];
@@ -239,6 +245,71 @@ fn main() { print(where_am_i()); }
     test::check(t, "B4_src_line_shift_guaranteed_cache_miss",
                 rc5a == 0 && rc5b == 0 && o5a[..] != o5b[..] && find(o5a[..], "2") >= 0 && find(o5b[..], "3") >= 0,
                 str("o5a=", o5a[..], " o5b=", o5b[..])[..]);
+
+    // ---- (C1) `test_pass2` hermetic CAS: warm hit -> imported module mutation forces guaranteed miss ----
+    let p_c1_mod = fs::join(wdir, "c1_mod.goose");
+    let p_c1_main = fs::join(wdir, "c1_test.goose");
+    assert(write_file(p_c1_mod[..], "pure fn c1_val() -> i64 = 100\n"));
+    assert(write_file(p_c1_main[..], "import std;\nimport c1_mod;\nfn main() { assert(c1_val() == 100); print(\"C1_OK\"); }\n"));
+    var c1_o1: u8[>..] = []; var c1_e1: u8[>..] = [];
+    let c1_r1 = proc::run_args([g_s, "test", "--stats", p_c1_main[..]], c1_o1, c1_e1, "", env_s);
+    var c1_o2: u8[>..] = []; var c1_e2: u8[>..] = [];
+    let c1_r2 = proc::run_args([g_s, "test", "--stats", p_c1_main[..]], c1_o2, c1_e2, "", env_s);
+    assert(write_file(p_c1_mod[..], "pure fn c1_val() -> i64 = 200\n"));
+    var c1_o3: u8[>..] = []; var c1_e3: u8[>..] = [];
+    let c1_r3 = proc::run_args([g_s, "test", "--stats", p_c1_main[..]], c1_o3, c1_e3, "", env_s);
+    test::check(t, "C1_test_pass2_hermetic_cas_hit_and_import_invalidation",
+                c1_r1 == 0 && c1_r2 == 0 && c1_r3 != 0 && find(c1_e2[..], "test_pass2") >= 0,
+                str("r1=", c1_r1, " r2=", c1_r2, " r3=", c1_r3, " e2=", c1_e2[..])[..]);
+
+    // ---- (C2) Sharded `script3` CAS (`>=4` sources): warm hit (`--stats`) -> imported helper edit yields new output ----
+    let p_c2_a = fs::join(wdir, "c2_a.goose");
+    let p_c2_b = fs::join(wdir, "c2_b.goose");
+    let p_c2_c = fs::join(wdir, "c2_c.goose");
+    let p_c2_m = fs::join(wdir, "c2_main.goose");
+    assert(write_file(p_c2_a[..], "fn c2_fa() -> i64 { return 10; }\n"));
+    assert(write_file(p_c2_b[..], "fn c2_fb() -> i64 { return 20; }\n"));
+    assert(write_file(p_c2_c[..], "fn c2_fc() -> i64 { return 30; }\n"));
+    assert(write_file(p_c2_m[..], "import std;\nimport c2_a;\nimport c2_b;\nimport c2_c;\nfn main() { print(c2_fa() + c2_fb() + c2_fc()); }\n"));
+    var c2_o1: u8[>..] = []; var c2_e1: u8[>..] = [];
+    let c2_r1 = proc::run_args([g_s, "run", "--cache", "--stats", p_c2_m[..]], c2_o1, c2_e1, "", env_s);
+    var c2_o2: u8[>..] = []; var c2_e2: u8[>..] = [];
+    let c2_r2 = proc::run_args([g_s, "run", "--cache", "--stats", p_c2_m[..]], c2_o2, c2_e2, "", env_s);
+    assert(write_file(p_c2_c[..], "fn c2_fc() -> i64 { return 99; }\n"));
+    var c2_o3: u8[>..] = []; var c2_e3: u8[>..] = [];
+    let c2_r3 = proc::run_args([g_s, "run", "--cache", "--stats", p_c2_m[..]], c2_o3, c2_e3, "", env_s);
+    let c2_warm_hit = find(c2_e1[..], "built ") >= 0 && find(c2_e2[..], "built ") < 0 && find(c2_e3[..], "built ") >= 0;
+    test::check(t, "C2_sharded_script3_cas_hit_and_invalidation",
+                c2_r1 == 0 && c2_r2 == 0 && c2_r3 == 0 && c2_warm_hit &&
+                find(c2_o1[..], "60") >= 0 && find(c2_o2[..], "60") >= 0 && find(c2_o3[..], "129") >= 0,
+                str("o1=", c2_o1[..], " o2=", c2_o2[..], " o3=", c2_o3[..], " e1=", c2_e1[..], " e2=", c2_e2[..], " e3=", c2_e3[..])[..]);
+
+    // ---- (C3) `B_BAKED` `#run` shaderblob CAS invalidation via imported helper (root `c3_baked.goose` unchanged!) ----
+    let p_c3_mod = fs::join(wdir, "c3_mod.goose");
+    let p_c3 = fs::join(wdir, "c3_baked.goose");
+    assert(write_file(p_c3_mod[..], "pure fn c3_seed() -> i64 = 7\n"));
+    assert(write_file(p_c3[..], """
+import std;
+import c3_mod;
+struct C3Cfg { v: i64 = #run { c3_seed() * 6 } }
+fn main() { let c = C3Cfg {}; assert(c.v == 42); print(c.v); }
+"""));
+    var c3_o1: u8[>..] = []; var c3_e1: u8[>..] = [];
+    let c3_r1 = proc::run_args([g_s, "run", "--cache", p_c3[..]], c3_o1, c3_e1, "", env_s);
+    var c3_t1o: u8[>..] = []; var c3_t1e: u8[>..] = [];
+    let c3_t1 = proc::run_args([g_s, "test", "--stats", p_c3[..]], c3_t1o, c3_t1e, "", env_s);
+    var c3_t1b_o: u8[>..] = []; var c3_t1b_e: u8[>..] = [];
+    let c3_t1b = proc::run_args([g_s, "test", "--stats", p_c3[..]], c3_t1b_o, c3_t1b_e, "", env_s);
+    // Mutate ONLY `c3_mod.goose` (`c3_baked.goose` stays byte-identical -> isolates baked blob & import CAS invalidation!)
+    assert(write_file(p_c3_mod[..], "pure fn c3_seed() -> i64 = 9\n"));
+    var c3_o2: u8[>..] = []; var c3_e2: u8[>..] = [];
+    let c3_r2 = proc::run_args([g_s, "run", "--cache", p_c3[..]], c3_o2, c3_e2, "", env_s);
+    var c3_t2o: u8[>..] = []; var c3_t2e: u8[>..] = [];
+    let c3_t2 = proc::run_args([g_s, "test", p_c3[..]], c3_t2o, c3_t2e, "", env_s);
+    test::check(t, "C3_baked_shaderblob_cas_invalidation_run_and_test",
+                c3_r1 == 0 && find(c3_o1[..], "42") >= 0 && c3_t1 == 0 && c3_t1b == 0 &&
+                find(c3_t1b_e[..], "test_pass2") >= 0 && c3_r2 != 0 && c3_t2 != 0,
+                str("r1=", c3_r1, " t1=", c3_t1, " t1b=", c3_t1b, " t1be=", c3_t1b_e[..], " r2=", c3_r2, " t2=", c3_t2)[..]);
 
     let rc = test::finish(t, "cas_soundness_fuzz");
     let _ = fs::remove_tree(wdir);

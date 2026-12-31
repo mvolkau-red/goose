@@ -250,25 +250,113 @@ struct CodeGen {
     void MapType(TypeExpr *t);
     string DebugMap();
 
-    string AbsPath(const string &f) {   // Absolute and normalized, with forward slashes.
+    string AbsPath(const string &f) const {   // Absolute and normalized, with forward slashes.
         std::error_code ec;
         auto abs = filesystem::absolute(filesystem::path(f), ec);
         return ec ? f : abs.lexically_normal().generic_string();
+    }
+    // 53C-ABI-REPRO-DETERMINISM: Workspace- and build-dir-independent path for `#line`, `FileRef` `.rodata`,
+    // and `common.h` headers (keeps `.goose` suffix & exact basename for `line_directives.py` & panic UX).
+    string ReproPath(const string &raw, int fileidx = -1) const {
+        if (raw.empty() || raw == "?" || raw[0] == '<') return raw;
+        auto norm_s = [](const string &p) {
+            string s = p;
+            for (char &ch : s) if (ch == '\\') ch = '/';
+            return s;
+        };
+        auto strip_prefix = [](const string &full, const string &pref, string &rel_out) -> bool {
+            if (pref.empty()) return false;
+            string p = pref;
+            if (p.back() != '/') p.push_back('/');
+            if (full.size() <= p.size()) return false;
+            for (size_t i = 0; i < p.size(); i++) {
+                char a = full[i], b = p[i];
+                #ifdef _WIN32
+                    a = (char)tolower((unsigned char)a);
+                    b = (char)tolower((unsigned char)b);
+                #endif
+                if (a != b) return false;
+            }
+            rel_out = full.substr(p.size());
+            return true;
+        };
+        auto canon_path = [](const string &p) -> string {
+            std::error_code ec;
+            auto cp = filesystem::weakly_canonical(filesystem::path(p), ec);
+            if (!ec) return cp.generic_string();
+            return {};
+        };
+        string raw_norm = norm_s(raw);
+        bool is_abs = (!raw_norm.empty() && raw_norm[0] == '/') ||
+                      (raw_norm.size() >= 2 && isalpha((unsigned char)raw_norm[0]) && raw_norm[1] == ':');
+        string full = AbsPath(raw);
+        string full_canon = canon_path(full);
+        auto match_root = [&](const string &root_dir, string &rel_out) -> bool {
+            if (root_dir.empty()) return false;
+            if (strip_prefix(full, AbsPath(root_dir), rel_out)) return true;
+            if (!full_canon.empty()) {
+                auto rc = canon_path(root_dir);
+                if (!rc.empty() && strip_prefix(full_canon, rc, rel_out)) return true;
+            }
+            return false;
+        };
+        auto try_pkg = [&](int pkg, string &out, size_t &root_len) -> bool {
+            if (pkg < 0 || pkg >= (int)ast.packages.size()) return false;
+            auto &pk = ast.packages[pkg];
+            if (pk.root.empty()) return false;
+            string rel;
+            if (!match_root(pk.root, rel)) return false;
+            root_len = pk.root.size();
+            if (pk.stdlib) out = cat("stdlib/", rel);
+            else if (pkg > 0 && !pk.name.empty()) out = cat(pk.name, "/", rel);
+            else out = rel;
+            return true;
+        };
+        string out;
+        size_t best_len = 0;
+        if (fileidx >= 0 && fileidx < (int)ast.filepkg.size() && try_pkg(ast.filepkg[fileidx], out, best_len))
+            return out;
+        string best_out;
+        best_len = 0;
+        for (int pkg = 0; pkg < (int)ast.packages.size(); pkg++) {
+            string cand;
+            size_t clen = 0;
+            if (try_pkg(pkg, cand, clen) && clen >= best_len) {
+                best_len = clen;
+                best_out = std::move(cand);
+            }
+        }
+        if (best_len > 0) return best_out;
+        if (!ast.sources.empty() && !ast.sources[0].first.empty()) {
+            auto rdir = filesystem::path(AbsPath(ast.sources[0].first)).parent_path().generic_string();
+            string rel;
+            if (match_root(rdir, rel)) return rel;
+        }
+        if (is_abs) {
+            std::error_code ec;
+            auto cwd = filesystem::current_path(ec).lexically_normal().generic_string();
+            string rel;
+            if (!ec && match_root(cwd, rel)) return rel;
+            auto slash = full.find_last_of('/');
+            return slash == string::npos ? full : full.substr(slash + 1);
+        }
+        return raw_norm;
     }
     string SourcePath(int fileidx) {
         return AbsPath(fileidx >= 0 && fileidx < (int)ast.sources.size() ? ast.sources[fileidx].first
                                                                           : string("?"));
     }
     // The file of a line's #line: a spliced text's `//#line` names another (PlaceOf).
-    string LineFile(const string &file) {
+    string LineFile(const string &file, int fileidx = -1) {
         auto it = linefiles.find(file);
         if (it != linefiles.end()) return it->second;
-        return linefiles.emplace(file, CStr(AbsPath(file))).first->second;
+        return linefiles.emplace(file, CStr(ReproPath(file, fileidx))).first->second;
     }
     void LineDir(string &s, Line l) {
         if (!linedirs || l.line <= 0) return;
         auto [file, line] = PlaceOf(l);
-        Append(s, "#line ", line, " ", LineFile(file), "\n");
+        int fidx = (ast.linemaps.empty() || !ast.linemaps.count(l.fileidx)) ? l.fileidx : -1;
+        Append(s, "#line ", line, " ", LineFile(file, fidx), "\n");
     }
     // The assembled C made exact. Inside a function every line of code
     // gets a #line of its own, the one before it repeated where the line
@@ -379,9 +467,9 @@ struct CodeGen {
         auto it = filerefs.find(f);
         if (it == filerefs.end()) {
             auto key = f;
-            for (auto &c : f) if (c == '\\') c = '/';
+            auto rf = ReproPath(f, fast ? l.fileidx : -1);
             auto name = Unique(cat("gs_file", filerefs.size()));
-            StaticData(data, cat("const char ", name, "[]"), CStr(f));
+            StaticData(data, cat("const char ", name, "[]"), CStr(rf));
             it = filerefs.emplace(key, name).first;
         }
         if (fast) fileidx_refs[l.fileidx] = it->second;
@@ -2342,7 +2430,7 @@ struct CodeGen {
             collect_protos_with(body_text, proto_seen, proto_stamp, matched_protos, out);
         };
 
-        Append(sp.common_h, "/* Generated by the Goose compiler from ", filename, " (common.h) */\n",
+        Append(sp.common_h, "/* Generated by the Goose compiler from ", ReproPath(filename, 0), " (common.h) */\n",
                preamble,
                "\n/* ---- types ---- */\n#pragma pack(push, 1)\n", tdecls, ext_pdata,
                "#pragma pack(pop)\n\n/* ---- data decls ---- */\n", ext_data,
