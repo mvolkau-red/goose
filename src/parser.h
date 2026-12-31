@@ -842,6 +842,7 @@ struct Parser {
     };
     vector<PendingBake> pending_bakes;
     bool in_type_size = false;
+    bool in_run_scan = false;
 
     void FlushPendingBakes() {
         if (pending_bakes.empty() || !ast.comptime_batch) { pending_bakes.clear(); return; }
@@ -1788,7 +1789,7 @@ struct Parser {
     }
 
     bool RunProgram(Ast::ComptimeRequest &rq, Line line, string &name, string &result) {
-        if (!ast.comptime || !addsource) return false;
+        if (in_run_scan || !ast.comptime || !addsource) return false;
         if (tentative) Error("#run in a place the parser tries before it knows what it is");
         PopulateRequest(rq);
         auto depth = 0;
@@ -2099,13 +2100,31 @@ struct Parser {
         if (!AtWord("run")) Error("expected #run or #insert #run after #");
         lex.Next();
         auto begin = lex.attr.data();
+        bool scan_broken = false;
         {
-            auto sub = Sub();
-            ParsePostfix();
+            auto sub = Sub(lex.tok == T_LCURLY ? false : no_struct_lit);
+            auto mark = ast.Mark();
+            bool saved_rs = in_run_scan;
+            in_run_scan = true;
+            try {
+                if (lex.tok == T_LCURLY) {
+                    auto blk = ParseBlockExpr("#run block");
+                    scan_broken = blk && blk->brokenat >= 0;
+                } else {
+                    ParsePostfix();
+                }
+            } catch (...) {
+                in_run_scan = saved_rs;
+                ast.DropSince(mark);
+                throw;
+            }
+            in_run_scan = saved_rs;
+            ast.DropSince(mark);
         }
+        auto end = PrevEnd();
+        if (in_run_scan || scan_broken) return Finish(New<IntLit>(line, 0), end);
         auto rq = MakeRequest(line, begin, lex.prevend);
         rq.value = !insert;
-        auto end = PrevEnd();
         if (!insert && !in_type_size && ast.comptime_batch && !tentative) {
             PopulateRequest(rq);
             auto c = New<Call>(line, Finish(New<Ident>(line, "__baked", curns), end));
@@ -2842,9 +2861,13 @@ struct Parser {
                                   req ? "call meets" : "return establishes", section));
                     auto from = lex.attr.data();
                     size_t olds_before = sf->olds.size();
+                    auto saved_ts = in_type_size;
+                    in_type_size = true;
                     oldsink = req ? nullptr : &sf->olds;
-                    auto clause = ParseScrutinee();
+                    Node *clause = nullptr;
+                    try { clause = ParseScrutinee(); } catch (...) { oldsink = nullptr; in_type_size = saved_ts; throw; }
                     oldsink = nullptr;
+                    in_type_size = saved_ts;
                     auto src = string_view(from, lex.prevend - from);
                     if (lex.tok == T_ASSIGN && !sf->isextern) {
                         // Distinguish expression-bodied functions (`requires cond = expr;`) from

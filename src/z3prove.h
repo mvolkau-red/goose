@@ -4115,6 +4115,48 @@ struct ContractProver {
                     if (last_snode == call->defaultinit && last_sval.si) last_snode = n;
                     return r;
                 }
+                if (call->builtin == B_BAKED) {
+                    if (call->shaderblob && n->exprtype) {
+                        auto bt = (!call->rettypes.empty() && call->rettypes[0]) ? call->rettypes[0] : n->exprtype;
+                        if (bt->kind == TY_BOOL && n->exprtype->kind == TY_BOOL && call->shaderblob->size() == 1)
+                            return (*call->shaderblob)[0] ? Z3_mk_true(c) : Z3_mk_false(c);
+                        if (IsIntT(bt) && IsIntT(n->exprtype)) {
+                            int sbits = IntBits(bt->intstorage);
+                            size_t bytes = (size_t)(sbits / 8);
+                            if (bytes >= 1 && bytes <= 8 && call->shaderblob->size() == bytes) {
+                                uint64_t raw = 0;
+                                memcpy(&raw, call->shaderblob->data(), bytes);
+                                Z3_ast v = Z3_mk_unsigned_int64(c, raw, Z3_mk_bv_sort(c, sbits));
+                                int dbits = IntBits(n->exprtype->intstorage);
+                                if (dbits == sbits) return v;
+                                if (dbits > sbits)
+                                    return IsUnsigned(bt->intstorage)
+                                               ? Z3_mk_zero_ext(c, (unsigned)(dbits - sbits), v)
+                                               : Z3_mk_sign_ext(c, (unsigned)(dbits - sbits), v);
+                            }
+                        }
+                    }
+                    return Fresh(n->exprtype, "baked");
+                }
+                if (call->builtin == B_DEFAULT) {
+                    if (auto sl = Is<StructLit>(call->defaultinit);
+                        sl && n->exprtype && n->exprtype->kind != TY_ARRAY) {
+                        auto r = E(sl);
+                        if (last_snode == sl && last_sval.si) last_snode = n;
+                        return r;
+                    }
+                    if (call->defaultinit) E(call->defaultinit);
+                    else if (auto si = SealedInvInst(n->exprtype); si && cur && MayMutateSealed(si->st, cur->sf, n)) {
+                        VarDef tmp {};
+                        tmp.type = n->exprtype;
+                        VerifyStructInv(call, si, &tmp, "default");
+                        EraseVar(&tmp);
+                    }
+                    if (n->exprtype && n->exprtype->kind == TY_BOOL) return Z3_mk_false(c);
+                    if (n->exprtype && IsIntT(n->exprtype) && !IsIndexOpt(n->exprtype))
+                        return Z3_mk_int64(c, 0, Z3_mk_bv_sort(c, IntBits(n->exprtype->intstorage)));
+                    return Fresh(n->exprtype, "default");
+                }
                 if (call->builtin == B_SECURE_ZERO) {
                     auto dot = Is<Dot>(call->callee);
                     Node *recv = dot ? dot->obj : (!call->args.empty() ? call->args[0] : nullptr);
@@ -4491,30 +4533,6 @@ struct ContractProver {
                             if (auto si = SealedInvInst(tv->type); si && (!cur || !MayMutateSealed(si->st, cur->sf)))
                                 AssumeStructInv(si, tv);
                     }
-                if (b == B_DEFAULT) {
-                    if (auto si = SealedInvInst(n->exprtype); si && cur && MayMutateSealed(si->st, cur->sf, n)) {
-                        VarDef tmp {};
-                        tmp.type = n->exprtype;
-                        auto bv64 = Z3_mk_bv_sort(c, 64);
-                        for (size_t fi = 0; fi < si->st->fields.size(); fi++) {
-                            auto &fld = si->st->fields[fi];
-                            if (fld.ispad || fi >= si->ftypes.size() || !si->ftypes[fi]) continue;
-                            auto ft = si->ftypes[fi];
-                            if (fld.defaultval) {
-                                auto fval = E(fld.defaultval);
-                                if (fval && SortOf(ft)) {
-                                    auto wv = WidenTo(fval, fld.defaultval, ft);
-                                    if (wv) st.fields[{ &tmp, (int)fi }] = wv;
-                                }
-                            } else if (ft->kind == TY_BOOL) st.fields[{ &tmp, (int)fi }] = Z3_mk_false(c);
-                            else if (IsIntT(ft)) st.fields[{ &tmp, (int)fi }] = Z3_mk_int64(c, 0, Z3_mk_bv_sort(c, IntBits(ft->intstorage)));
-                            else if (ft->kind == TY_SLICE || (ft->kind == TY_ARRAY && ft->arr->akind != A_FIXED))
-                                st.flens[{ &tmp, (int)fi }] = Z3_mk_int64(c, 0, bv64);
-                        }
-                        VerifyStructInv(call, si, &tmp, "default");
-                        EraseVar(&tmp);
-                    }
-                }
                 auto res = Fresh(n->exprtype, "call");
                 if (res && call->spec && IsZ3Opaque(call->spec) && call->spec->sf)
                     opaque_ast_origin[res] = string(call->spec->sf->qname);

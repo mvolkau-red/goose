@@ -574,6 +574,25 @@ struct AstSemanticHasher {
                     U64(h, (uint64_t)x->dispatch.size());
                     for (auto d : x->dispatch) if (d && d->sf) Str(h, d->sf->qname);
                 }
+                // 53C-COMPTIME-RUN-STRUCT-SOUNDNESS: hash baked/embedded byte blobs in BOTH pre-TC (`__baked<T>(id)`)
+                // and post-TC (`x->shaderblob`) so editing a `#run` helper invalidates `test_fn1` & concrete CAS keys.
+                const string *blob = x->shaderblob;
+                if (!blob && !ast.shaders.empty() && x->args.size() == 1 && x->tyargs.size() == 1) {
+                    auto cid = Is<Ident>(x->callee);
+                    if (x->builtin == B_BAKED || (x->builtin < 0 && cid && GlobalLeaf(cid->name) == "__baked")) {
+                        if (auto id = Is<IntLit>(x->args[0])) {
+                            auto it = ast.shaders.find(cat("bake\n", id->val));
+                            if (it != ast.shaders.end()) blob = &it->second;
+                        }
+                    }
+                }
+                if (blob) {
+                    h.UpdateByte(1);
+                    Tag(h, "BLOB");
+                    Str(h, *blob);
+                } else {
+                    h.UpdateByte(0);
+                }
                 // Stage 38B: CAS soundness for `src_file()` / `src_line()` / `src_func()` (both pre-TC & post-TC).
                 // Note: `Ident::ns` is the enclosing module's namespace, so check `GlobalLeaf(cid->name)`!
                 if (x->args.empty() && x->tyargs.empty() && !x->trailing) {

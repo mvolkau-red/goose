@@ -3332,7 +3332,8 @@ GOOSE_IMPL bool TypeCheck::InitOrderStoreSafe(Node *n, TypeExpr *dest) {
     else if (auto id = Is<Ident>(n); id && id->vdef) from = id->vdef->type;
     else if (auto c = Is<Call>(n)) {
         if (c->defaultinit) return InitOrderStoreSafe(c->defaultinit, dest);
-        if (c->spec && c->spec->rets.size() == 1) from = c->spec->rets[0];
+        if (c->builtin == B_BAKED && c->rettypes.size() == 1) from = c->rettypes[0];
+        else if (c->spec && c->spec->rets.size() == 1) from = c->spec->rets[0];
     } else if (auto u = Is<Unary>(n); u && u->op == T_BITAND)
         return InitOrderStoreSafe(u->child, dest);
     if (from) from = LoadType(from->kind == TY_REF ? from->ref->sub : from);
@@ -3386,6 +3387,7 @@ GOOSE_IMPL bool TypeCheck::InitOrderSafe(Node *n, set<FnSpec *> &visiting, FnSpe
     }
     if (auto c = Is<Call>(n)) {
         if (c->defaultinit) return safe(c->defaultinit);
+        if (c->builtin == B_BAKED) return true;
         auto sp = c->spec;
         if (!sp || !sp->body || sp->inprogress || !visiting.insert(sp).second) return false;
         auto args = c->ArgNodes();
