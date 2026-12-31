@@ -467,6 +467,22 @@ fn verify_farm_gpu(label: const u8[:], use_igpu: bool, has_igpu: bool, igpu_idx:
     var rep = gfork_opt::VisualReport {};
     let th = gfork_opt::VisualThresholds {};
     let margin_db = gfork_opt::audit_spectral_aliasing(fb_a[..], w, h, 54321, 1, th, rep);
+    let sp_ms = gfork_opt::vis_octave_spectrum(fb_a[..], w, h, 0, 0, w, h, 1);
+    assert(sp_ms.tiles > 0 && sp_ms.grain_coh >= 0.0 && sp_ms.grain_coh <= 1.0 && sp_ms.slope_db[0] < sp_ms.slope_db[3] + 10.0);
+    // Clean-room `PR2-GFX-MAPSYNTH-MAT` primitive sanity (both close-up non-zero & far band-limited zero, killing `return 0.0` mutants!):
+    assert(gfork_gfx::band_keep(0.24, 0.02) > 0.99 && gfork_gfx::band_keep(0.24, 0.30) < 0.01);
+    assert(gfork_gfx::leadr_rough_fold(0.25, 0.04, 0.0) > gfork_gfx::leadr_rough_fold(0.25, 0.04, 1.0) + 0.10);
+    assert(gfork_gfx::leadr_rough_fold(0.25, 0.04, -2.0) == gfork_gfx::leadr_rough_fold(0.25, 0.04, 0.0));
+    assert(gfork_gfx::strata_wet_rough(0.65, 0.30, 0.50) < 0.06 && gfork_gfx::strata_wet_rough(0.65, 0.70, 0.20) > 0.60);
+    assert(gfork_gfx::fbm3_px(1.2, 0.4, -0.7, 0.01, 1.0) != 0.5 && gfork_gfx::fbm3_px(1.2, 0.4, -0.7, 2.0, 1.0) == 0.5);
+    var glint_max: f32 = 0.0;
+    for gi in 0..16 {
+        let gv = gfork_gfx::micro_glint_spark(gi * 0.11, 0.3, 2.2, 0.0, 1.0, 0.0, 0.01, 0.08);
+        if gv > glint_max { glint_max = gv; }
+    }
+    assert(glint_max > 0.0 && glint_max <= 1.0 && gfork_gfx::micro_glint_spark(1.1, 0.3, 2.2, 0.0, 1.0, 0.0, 2.0, 0.08) == 0.0);
+    let st_near = gfork_gfx::strata_solid_band(1.0, 0.5, 2.0, 0.01);
+    assert(abs(st_near) > 0.01 && abs(st_near) <= 1.0 && gfork_gfx::strata_solid_band(1.0, 0.5, 2.0, 2.0) == 0.0);
     if save_ppm.len > 0 { let _ = gfork_ui::write_ppm_bgra(save_ppm, fb_a[..], w, h); }
 
     print("GATE_FARM_GPU[", label, "]: backend=", gpu::backend(ctx), " avg_gpu_ms=", avg_ms,

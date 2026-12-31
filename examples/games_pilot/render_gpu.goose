@@ -109,33 +109,7 @@ pure fn f_fbm2(px: f32, pz: f32) -> f32 {
          + f_noise2(px * 4.21 - 2.3, pz * 4.21 + 5.9) * 0.14;
 }
 
-// Nyquist pixel-footprint-gated 3-octave FBM: smoothly attenuates and warp-skips octaves finer than `2 * px`!
-@z3::opaque
-pure fn f_fbm2_px(u: f32, v: f32, px: f32, base_f: f32) -> f32 {
-    var acc: f32 = 0.5;
-    let pf = px * base_f;
-    let w0 = f_clamp(1.0 - 2.0 * pf, 0.0, 1.0);
-    if w0 > 0.01 {
-        let uu = u * base_f; let vv = v * base_f;
-        acc += (f_noise2(uu, vv) - 0.5) * 0.58 * w0;
-        let w1 = f_clamp(1.0 - 4.14 * pf, 0.0, 1.0);
-        if w1 > 0.01 {
-            acc += (f_noise2(uu * 2.07 + 7.1, vv * 2.07 - 3.7) - 0.5) * 0.28 * w1;
-            let w2 = f_clamp(1.0 - 8.42 * pf, 0.0, 1.0);
-            if w2 > 0.01 {
-                acc += (f_noise2(uu * 4.21 - 2.3, vv * 4.21 + 5.9) - 0.5) * 0.14 * w2;
-            }
-        }
-    }
-    return acc;
-}
-
-// Exact GGX Toksvig/LEAN normal-variance -> roughness fold (`ggx_spec` uses `alpha = rough^2`, `alpha^2 = rough^4`).
-@z3::opaque
-pure fn toksvig_rough(rough: f32, var_s: f32) -> f32 {
-    let r2 = rough * rough;
-    return f_sqrt(f_sqrt(f_min(0.85, r2 * r2 + f_max(0.0, var_s))));
-}
+// Scale-gated `fbm2_px` + LEADR/Toksvig roughness deduplicated to `gfork_gfx::math_sdf` (`PR2-GFX-MAPSYNTH-MAT`)!
 
 // ---- Exact Floating-Point Analytic Primitives (Zero Voxel Staircasing!) ----
 
@@ -1158,7 +1132,7 @@ fn k_render_arena(w: u32, h: u32,
                     let fx = tx - bx; let fz = tz - bz;
                     let bvar = (f_hash2(bx, bz) - 0.5) * 0.055;
                     let checker: f32 = if (((bx as! i32) ^ (bz as! i32)) & 1) == 0 { 0.020 } else { -0.016 };
-                    let grain = (f_fbm2_px(hx, hz, px, 0.95) - 0.5) * 0.095;
+                    let grain = (gfork_gfx::fbm2_px(hx * 0.95, hz * 0.95, px, 0.95) - 0.5) * 0.095;
                     let w_fine = f_clamp(1.0 - px * 7.6, 0.0, 1.0);
                     let fine: f32 = if w_fine > 0.01 { (f_noise2(hx * 3.8, hz * 3.8) - 0.5) * 0.045 * w_fine } else { 0.0 };
                     let gw = f_max(0.012, px * 0.50);
@@ -1181,12 +1155,14 @@ fn k_render_arena(w: u32, h: u32,
                     al_g = 0.195 + checker + bvar + grain + fine - grout * 0.105 + wear * 0.014;
                     al_b = 0.185 + checker + bvar * 0.8 + grain + fine - grout * 0.095 + wear * 0.011;
                     let var_fl = (1.0 - lod2 * lod2) * 0.032 + (1.0 - w_fine * w_fine) * 0.014;
-                    rough = toksvig_rough(f_clamp(0.42 + grout * 0.40 - grain * 1.4 - wear * 0.09, 0.14, 0.92), var_fl);
+                    rough = gfork_gfx::strata_wet_rough(
+                        gfork_gfx::toksvig_rough(f_clamp(0.42 + grout * 0.40 - grain * 1.4 - wear * 0.09, 0.14, 0.92), var_fl),
+                        0.22 + grain * 2.0 + grout * 0.12, wear * 0.32 * lod);
                     metal = 0.08;
 
                     // Recessed bronze arena compass ring around central plinth (`r in [6.0..7.5]`)
                     if cd >= 6.0 && cd <= 7.5 {
-                        al_r = 0.34; al_g = 0.24; al_b = 0.12; rough = toksvig_rough(0.28, (1.0 - lod2) * 0.010); metal = 0.82;
+                        al_r = 0.34; al_g = 0.24; al_b = 0.12; rough = gfork_gfx::toksvig_rough(0.28, (1.0 - lod2) * 0.010); metal = 0.82;
                         if cd >= 6.58 && cd <= 6.92 { em_r = 0.42; em_g = 0.21; em_b = 0.04; }
                     }
                     // Ground contact shadows directly under active bots!
@@ -1210,15 +1186,15 @@ fn k_render_arena(w: u32, h: u32,
                         let fl: f32 = if w_fl > 0.01 { f_sin(f_abs(hit_nx * 6.0) + f_abs(hit_nz * 6.0) + (hx - hit_u) * 5.2 - (hz - hit_v) * 5.2) * w_fl } else { 0.0 };
                         let fl_band: f32 = if hy > 2.2 && hy < 12.1 { 1.0 } else { 0.0 };
                         if f_abs(hy - 5.5) < 0.24 || f_abs(hy - 9.5) < 0.24 {
-                            al_r = 0.36; al_g = 0.26; al_b = 0.13; rough = toksvig_rough(0.26, (1.0 - lod2) * 0.012); metal = 0.88;
+                            al_r = 0.36; al_g = 0.26; al_b = 0.13; rough = gfork_gfx::toksvig_rough(0.26, (1.0 - lod2) * 0.012); metal = 0.88;
                         } else {
-                            let stn = (f_fbm2_px(hx, hy, px, 1.15) - 0.5) * 0.11;
-                            let streak = (f_fbm2_px(hx, hy * 0.1136, px, 2.2) - 0.5) * 0.055;
+                            let stn = (gfork_gfx::fbm2_px(hx * 1.15, hy * 1.15, px, 1.15) - 0.5) * 0.11;
+                            let streak = (gfork_gfx::fbm2_px(hx * 2.2, hy * 0.25, px, 2.2) - 0.5) * 0.055;
                             let flute_sh = fl * 0.048 * fl_band;
                             al_r = 0.27 + stn + streak + flute_sh;
                             al_g = 0.25 + stn + streak + flute_sh;
                             al_b = 0.22 + stn + streak + flute_sh;
-                            rough = toksvig_rough(f_clamp(0.62 - stn * 1.2, 0.22, 0.92), (1.0 - w_fl * w_fl) * 0.038 * fl_band);
+                            rough = gfork_gfx::leadr_rough_fold(f_clamp(0.62 - stn * 1.2, 0.22, 0.92), 0.038 * fl_band, w_fl);
                             nx += (-hit_nz) * fl * 0.28 * fl_band * lod;
                             nz += hit_nx * fl * 0.28 * fl_band * lod;
                             let in_n = f_rsqrt(nx * nx + ny * ny + nz * nz);
@@ -1230,14 +1206,14 @@ fn k_render_arena(w: u32, h: u32,
                         let bx = f_floor(tx); let bz = f_floor(tz);
                         let fx = tx - bx; let fz = tz - bz;
                         let bvar = (f_hash2(bx, bz) - 0.5) * 0.05;
-                        let gr = (f_fbm2_px(hx, hz, px, 0.90) - 0.5) * 0.08;
+                        let gr = (gfork_gfx::fbm2_px(hx * 0.90, hz * 0.90, px, 0.90) - 0.5) * 0.08;
                         let gw = f_max(0.012, px * 0.50);
                         let grout = f_max(1.0 - f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fx, 1.0 - fx)),
                                           1.0 - f_smoothstep(0.040 - gw, 0.040 + gw, f_min(fz, 1.0 - fz))) * f_clamp(1.0 - px * 1.4, 0.0, 1.0);
                         al_r = 0.21 + bvar + gr - grout * 0.10;
                         al_g = 0.20 + bvar + gr - grout * 0.095;
                         al_b = 0.185 + bvar + gr - grout * 0.09;
-                        rough = toksvig_rough(0.50 + grout * 0.35, (1.0 - lod2) * 0.022); metal = 0.06;
+                        rough = gfork_gfx::toksvig_rough(0.50 + grout * 0.35, (1.0 - lod2) * 0.022); metal = 0.06;
                     } else {
                         u_m = if f_abs(hit_nx) > 0.5 { hz } else { hx };
                         let row = f_floor(v_m * 0.75);
@@ -1251,16 +1227,16 @@ fn k_render_arena(w: u32, h: u32,
                         let mu = 1.0 - f_smoothstep(0.038 - gwu, 0.038 + gwu, f_min(fu, 1.0 - fu));
                         let mv = 1.0 - f_smoothstep(0.052 - gwv, 0.052 + gwv, f_min(fv, 1.0 - fv));
                         let mortar = f_max(mu, mv) * f_clamp(1.0 - px * 1.3, 0.0, 1.0);
-                        let stn = (f_fbm2_px(u_m, v_m, px, 0.95) - 0.5) * 0.095;
-                        let streak = (f_fbm2_px(u_m, v_m * 0.1375, px, 1.6) - 0.5) * 0.05;
+                        let stn = (gfork_gfx::fbm2_px(u_m * 0.95, v_m * 0.95, px, 0.95) - 0.5) * 0.095;
+                        let streak = (gfork_gfx::fbm2_px(u_m * 1.6, v_m * 0.22, px, 1.6) - 0.5) * 0.05;
                         let trim = f_abs(hy - 6.85) < 0.28 || f_abs(hy - 13.85) < 0.28 || f_abs(hy - 2.15) < 0.20;
                         if trim {
-                            al_r = 0.24; al_g = 0.21; al_b = 0.18; rough = toksvig_rough(0.48, (1.0 - lod2) * 0.015);
+                            al_r = 0.24; al_g = 0.21; al_b = 0.18; rough = gfork_gfx::toksvig_rough(0.48, (1.0 - lod2) * 0.015);
                         } else {
                             al_r = 0.265 + bvar + stn + streak - mortar * 0.135;
                             al_g = 0.248 + bvar + stn + streak - mortar * 0.125;
                             al_b = 0.225 + bvar * 0.8 + stn + streak - mortar * 0.11;
-                            rough = toksvig_rough(0.68 + mortar * 0.25, (1.0 - lod2 * lod2) * 0.042);
+                            rough = gfork_gfx::leadr_rough_fold(0.68 + mortar * 0.25, 0.042, lod2);
                         }
                         let bv: f32 = (if fv < 0.065 { -0.30 } else if fv > 0.935 { 0.30 } else { 0.0 }) * lod2;
                         ny += bv;
@@ -1269,9 +1245,12 @@ fn k_render_arena(w: u32, h: u32,
                     }
                 } else if hit_mat == 3 {
                     // Brushed Antique Bronze / Gunmetal Structural Trim & Central Dais
-                    let br = (f_fbm2_px((hx + hz) * 0.54, hy, px, 4.44) - 0.5) * 0.065;
-                    al_r = 0.31 + br; al_g = 0.235 + br; al_b = 0.135 + br;
-                    rough = toksvig_rough(0.28, (1.0 - lod2) * 0.018); metal = 0.86;
+                    let br = (gfork_gfx::fbm2_px((hx + hz) * 2.40, hy * 4.44, px, 4.44) - 0.5) * 0.065;
+                    let ghx = 0.35 - rdx; let ghy = 0.85 - rdy; let ghz = 0.40 - rdz;
+                    let ghi = f_rsqrt(ghx * ghx + ghy * ghy + ghz * ghz);
+                    let gl_sp = gfork_gfx::micro_glint_spark(hx, hy, hz, ghx * ghi, ghy * ghi, ghz * ghi, px, 0.06) * 0.10;
+                    al_r = 0.31 + br + gl_sp; al_g = 0.235 + br + gl_sp * 0.8; al_b = 0.135 + br + gl_sp * 0.4;
+                    rough = gfork_gfx::toksvig_rough(0.28, (1.0 - lod2) * 0.018); metal = 0.86;
                     if hy >= 1.95 && hy <= 2.05 && f_abs(hx - 32.0) < 2.2 && f_abs(hz - 32.0) < 2.2 {
                         let d2 = (hx - 32.0) * (hx - 32.0) + (hz - 32.0) * (hz - 32.0);
                         if d2 < 3.6 {
@@ -1284,13 +1263,13 @@ fn k_render_arena(w: u32, h: u32,
                     let gw = f_max(0.012, px * 0.50);
                     let seam = f_max(1.0 - f_smoothstep(0.045 - gw, 0.045 + gw, f_min(f_fract(hx * 0.5), 1.0 - f_fract(hx * 0.5))),
                                      1.0 - f_smoothstep(0.045 - gw, 0.045 + gw, f_min(f_fract(hz * 0.5), 1.0 - f_fract(hz * 0.5)))) * f_clamp(1.0 - px * 1.4, 0.0, 1.0);
-                    let gr = (f_fbm2_px(hx, hz, px, 1.5) - 0.5) * 0.05;
+                    let gr = (gfork_gfx::fbm2_px(hx * 1.5, hz * 1.5, px, 1.5) - 0.5) * 0.05;
                     let w_rib = f_clamp(1.0 - px * 6.0, 0.0, 1.0);
                     let rib: f32 = if hit_mat == 8 && w_rib > 0.01 { (if f_fract((hx + hz) * 3.0) < 0.30 { 0.035 } else { -0.025 }) * w_rib } else { 0.0 };
                     al_r = 0.20 + rib + gr - seam * 0.08;
                     al_g = 0.215 + rib + gr - seam * 0.08;
                     al_b = 0.24 + rib + gr - seam * 0.08;
-                    rough = toksvig_rough(0.34, (1.0 - w_rib * w_rib) * (if hit_mat == 8 { 0.024 } else { 0.010 })); metal = 0.80;
+                    rough = gfork_gfx::leadr_rough_fold(0.34, if hit_mat == 8 { 0.024 } else { 0.010 }, w_rib); metal = 0.80;
                 } else if hit_mat == 6 {
                     // Armored Military Tactical Supply Crates (beveled gunmetal + olive X-brace!)
                     let fx = f_fract(hx * 0.3333); let fy = f_fract((hy - 1.0) * 0.5); let fz = f_fract(hz * 0.3333);
@@ -1313,14 +1292,14 @@ fn k_render_arena(w: u32, h: u32,
                         al_r = 0.42; al_g = 0.32; al_b = 0.18; rough = 0.30; metal = 0.85;
                     }
                 } else if hit_mat == 9 {
-                    // Unified 3D Solid `face_broken=true` interior stone strata + fractured micro-relief + scorched ember veins!
-                    let strata = f_fbm2_px((hx + hz * 0.6) * 0.714, hy, px, 2.52);
-                    let frac_n = f_fbm2_px(hx * 0.778 - hz * 0.630, hy * 0.852 + hz * 0.407, px, 5.94);
+                    // Unified 3D Solid `face_broken=true` interior stone strata (`strata_solid_band` + scale-gated `fbm2_px`)!
+                    let strata = 0.5 + gfork_gfx::strata_solid_band(hx, hy, hz, px) * 0.45;
+                    let frac_n = gfork_gfx::fbm2_px((hx * 0.778 - hz * 0.630) * 5.94, (hy * 0.852 + hz * 0.407) * 5.94, px, 5.94);
                     // Raw fractured interior mineral grain (strictly warm/neutral gamut r >= g >= b for P3 firewall!)
                     al_r = 0.11 + strata * 0.09 + frac_n * 0.04;
                     al_g = 0.095 + strata * 0.075 + frac_n * 0.03;
                     al_b = 0.080 + strata * 0.060 + frac_n * 0.025;
-                    rough = toksvig_rough(0.88, (1.0 - lod2) * 0.06);
+                    rough = gfork_gfx::toksvig_rough(0.88, (1.0 - lod2) * 0.06);
                     let f_bump = (frac_n - 0.5) * 0.55 * lod;
                     nx += f_bump; ny -= f_bump * 0.6; nz += (strata - 0.5) * 0.45 * lod;
                     let in_n = f_rsqrt(nx * nx + ny * ny + nz * nz);

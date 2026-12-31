@@ -1,7 +1,7 @@
 // Shared Certified Squad Tactical Brain (`packages/gfork_ml/squad_trm.goose`)
 // Deduplicated across `examples/forky_goose/` and `examples/creamy_farm/`:
 //   1. `54B-MHC-TRM-LOOP`: 3-step Sinkhorn-`mHC` Banach-contractive `TRM-16` (`||W_rec||_inf = 0.880 < 1.0`, 0 divergence).
-//   2. `54B-TITANS-FASTWEIGHT`: Surprise-gated rank-1 fast-weight residual inside `tau_f = 1.2` Frobenius ball.
+//   2. `54B-TITANS-FASTWEIGHT`: `AnchoredFalcon-2` per-channel NLMS fast-weight residual inside `tau_f = 1.2` Frobenius ball.
 namespace gfork_ml;
 
 import std, math, gfork_prism, kernels;
@@ -15,7 +15,8 @@ struct SquadTrmBrain {
     w_rec:       f64[256]         = [0.0; 256], // `[16 x 16]`, Sinkhorn-`mHC` projected `||W_rec||_inf < 1.0`
     w_head:      f64[64]          = [0.0; 64],  // `[4 x 16]`
     fast_w:      TitansFastWeight = TitansFastWeight {
-        in_d: 8, out_d: 4, tau_f: 1.2, lr: 0.10, awd_decay: 0.985, surprise_thresh: 0.35, x_clip: 2.0, ..
+        in_d: 8, out_d: 4, tau_f: 1.2, beta: 0.55, lam_bar: 0.08, per_channel: true,
+        beta_ch: [0.55, 0.55, 0.65, 0.45, 0.0, 0.0, 0.0, 0.0], surprise_thresh: 0.35, x_clip: 2.0, ..
     },
     banach_norm: f64              = 0.0,
     decisions:   i64              = 0,
@@ -52,8 +53,8 @@ fn squad_trm_init(br: SquadTrmBrain&, seed_mixed: u64, in_scale: f64 = 0.45, rec
         }
     }
     br.fast_w = TitansFastWeight {
-        in_d: SQUAD_IN, out_d: SQUAD_ACT, tau_f: 1.2, lr: 0.10, awd_decay: 0.985,
-        surprise_thresh: 0.35, x_clip: 2.0, ..
+        in_d: SQUAD_IN, out_d: SQUAD_ACT, tau_f: 1.2, beta: 0.55, lam_bar: 0.08, per_channel: true,
+        beta_ch: [0.55, 0.55, 0.65, 0.45, 0.0, 0.0, 0.0, 0.0], surprise_thresh: 0.35, x_clip: 2.0, ..
     };
     br.decisions = 0; br.tot_steps = 0; br.diverged = 0;
 }

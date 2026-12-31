@@ -183,22 +183,84 @@ pure inline fn fbm3(x: f32, y: f32, z: f32) -> f32 {
     return a + b + c;
 }
 
-// Nyquist-gated 3-octave FBM (eliminates sub-pixel texture moire at grazing/distant hits)
+// Clean-room Olano & Baker (2010) scale-gated band-limiting weight (`0` when feature width `w <= px`, `1` when `w >= 3*px`)
+pure inline fn band_keep(w: f32, px: f32) -> f32 =
+    f_smoothstep(1.0, 3.0, w / f_max(px, 1.0e-6));
+
+// Scale-gated 3-octave 2D FBM with nested early-out warp skip (`0` ALU on sub-pixel octaves!)
 pure inline fn fbm2_px(x: f32, y: f32, px: f32, base_f: f32) -> f32 {
-    let w1 = 1.0 - f_smoothstep(0.28, 0.72, px * base_f);
-    let w2 = 1.0 - f_smoothstep(0.28, 0.72, px * base_f * 2.03);
-    let w3 = 1.0 - f_smoothstep(0.28, 0.72, px * base_f * 4.09);
+    let inv_f: f32 = 1.0 / f_max(base_f, 1.0e-5);
     var acc: f32 = 0.5;
-    if w1 > 0.01 { acc += (vnoise2(x, y) - 0.5) * 0.56 * w1; }
-    if w2 > 0.01 { acc += (vnoise2(x * 2.03 + 11.7, y * 2.03 + 5.3) - 0.5) * 0.28 * w2; }
-    if w3 > 0.01 { acc += (vnoise2(x * 4.09 + 29.1, y * 4.09 + 19.7) - 0.5) * 0.16 * w3; }
+    let w1 = band_keep(inv_f, px);
+    if w1 > 0.01 {
+        acc += (vnoise2(x, y) - 0.5) * 0.56 * w1;
+        let w2 = band_keep(inv_f * 0.4926, px);
+        if w2 > 0.01 {
+            acc += (vnoise2(x * 2.03 + 11.7, y * 2.03 + 5.3) - 0.5) * 0.28 * w2;
+            let w3 = band_keep(inv_f * 0.2445, px);
+            if w3 > 0.01 { acc += (vnoise2(x * 4.09 + 29.1, y * 4.09 + 19.7) - 0.5) * 0.16 * w3; }
+        }
+    }
     return acc;
 }
 
-// Exact GGX Toksvig normal-variance-to-roughness folding
-pure inline fn toksvig_rough(r0: f32, slope_var: f32) -> f32 {
+// Scale-gated 3-octave 3D FBM with nested early-out warp skip (UV-free solid materials!)
+pure inline fn fbm3_px(x: f32, y: f32, z: f32, px: f32, base_f: f32) -> f32 {
+    let inv_f: f32 = 1.0 / f_max(base_f, 1.0e-5);
+    var acc: f32 = 0.5;
+    let w1 = band_keep(inv_f, px);
+    if w1 > 0.01 {
+        acc += (vnoise3(x, y, z) - 0.5) * 0.54 * w1;
+        let w2 = band_keep(inv_f * 0.4950, px);
+        if w2 > 0.01 {
+            acc += (vnoise3(x * 2.02 + 13.7, y * 2.02 + 7.3, z * 2.02 + 19.1) - 0.5) * 0.28 * w2;
+            let w3 = band_keep(inv_f * 0.2469, px);
+            if w3 > 0.01 { acc += (vnoise3(x * 4.05 + 29.4, y * 4.05 + 41.2, z * 4.05 + 11.8) - 0.5) * 0.18 * w3; }
+        }
+    }
+    return acc;
+}
+
+// Clean-room LEADR / Toksvig normal-variance-to-GGX-roughness folding (`(1 - keep^2) * slope_var` -> `alpha^2 = r0^4`)
+pure inline fn leadr_rough_fold(r0: f32, slope_var: f32, keep: f32) -> f32 {
     let a2 = r0 * r0 * r0 * r0;
-    return sqrt(sqrt(f_clamp(a2 + slope_var, 0.002, 0.96)));
+    let k = f_clamp01(keep);
+    let lost = f_max(slope_var, 0.0) * (1.0 - k * k);
+    return sqrt(sqrt(f_clamp(a2 + lost, 0.002, 0.96)));
+}
+
+pure inline fn toksvig_rough(r0: f32, slope_var: f32) -> f32 =
+    leadr_rough_fold(r0, slope_var, 0.0);
+
+// Distance-blended hash-cell micro-glint sparkle (crisp close up, 0 Nyquist shimmer for `px >= cell`!)
+pure inline fn micro_glint_spark(wx: f32, wy: f32, wz: f32,
+                                 hx: f32, hy: f32, hz: f32, px: f32, cell: f32) -> f32 {
+    let k = band_keep(cell, px);
+    if k <= 0.01 { return 0.0; }
+    let inv_c: f32 = 1.0 / f_max(cell, 1.0e-4);
+    let ix = floor(wx * inv_c); let iy = floor(wy * inv_c); let iz = floor(wz * inv_c);
+    let gx = hash31(ix, iy, iz) - 0.5;
+    let gy = hash31(ix + 17.3, iy + 5.1, iz + 11.7) - 0.5;
+    let gz = hash31(ix + 31.1, iy + 23.7, iz + 7.9) - 0.5;
+    let inv_g = 1.0 / f_max(sqrt(gx * gx + gy * gy + gz * gz), 1.0e-4);
+    let align = f_clamp01((gx * hx + gy * hy + gz * hz) * inv_g);
+    return f_pow16(align) * k;
+}
+
+// Clean-room 1-pass UV-free 3D stratified solid band (`[-1..1]`, 0 extra SSBOs, 0 finite-diff Voronoi, SIMD16-lean!)
+// Smoothly warps 3D layers so carved `CLAY_OP_SUB` craters & CSG stone cliffs auto-expose organic marbled interiors.
+pure inline fn strata_solid_band(wx: f32, wy: f32, wz: f32, px: f32) -> f32 {
+    let k_st = band_keep(0.24, px);
+    if k_st <= 0.01 { return 0.0; }
+    let w1 = sin(wx * 1.15 + wz * 0.85) * cos(wz * 1.35 - wx * 0.70);
+    let w2 = sin(wx * 2.40 - wy * 1.10 + wz * 1.90) * 0.45;
+    return sin(wy * 5.8 + (w1 + w2) * 1.65 + wx * 0.25 - wz * 0.20) * k_st;
+}
+
+// Wet / syrup glaze puddle roughness flattening (`wet_film > micro_h` smoothly flattens roughness -> `0.04`!)
+pure inline fn strata_wet_rough(base_rough: f32, micro_h: f32, wet_film: f32) -> f32 {
+    let sub = f_smoothstep(micro_h - 0.06, micro_h + 0.06, wet_film);
+    return f_mix(base_rough, 0.04, sub);
 }
 
 // 3-band Makoto Shinkai / Studio Ghibli cel-shading light ramp (never harsh aliasing, never muddy!)

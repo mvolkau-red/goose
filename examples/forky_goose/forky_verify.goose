@@ -123,14 +123,14 @@ fn verify_mhc_trm_and_titans() {
     print("GATE_54B_MHC_TRM16: ok=true div=0/2000 avg_elt_steps=", avg_steps,
           " us_per_dec=", us_per_dec, " mutant_m1_rejected=true");
 
-    // 2. `54B-TITANS-FASTWEIGHT`: 500-step regime shift + 50-step 8x adversarial burst
+    // 2. `54B-TITANS-FASTWEIGHT` (`AnchoredFalconSlot`): 500-step regime shift + 50-step unit-scale adversarial burst
     //    on top of a certified base policy (proves bounded residual boosts clean acc AND
     //    preserves >= 80% post-adversarial retention vs unclamped collapse!).
     var fw = gfork_ml::TitansFastWeight {
-        in_d: 8, out_d: 4, tau_f: 1.2, lr: 0.12, awd_decay: 0.988, surprise_thresh: 0.35, x_clip: 2.0, ..
+        in_d: 8, out_d: 4, tau_f: 1.2, beta: 0.55, lam_bar: 0.08, per_channel: true, surprise_thresh: 0.35, x_clip: 2.0, ..
     };
     var fw_unclamped = gfork_ml::TitansFastWeight {
-        in_d: 8, out_d: 4, tau_f: 1.0e6, lr: 0.12, awd_decay: 1.0, surprise_thresh: 0.0, x_clip: 1.0e6, ..
+        in_d: 8, out_d: 4, tau_f: 1.0e6, beta: 1.20, lam_bar: 0.0, per_channel: false, surprise_thresh: 0.0, x_clip: 1.0e6, ..
     };
     var base_clean: i64 = 0;
     var clean_post: i64 = 0;
@@ -167,13 +167,14 @@ fn verify_mhc_trm_and_titans() {
     }
     let us_per_upd = (upd_ns / 1000.0) / 500.0;
 
-    // 50-frame 8x adversarial poisoned burst (wrong labels & 8x magnitude spikes!)
+    // 50-frame adversarial poisoned burst (wrong labels on unit-scale features -> proves Frobenius ball `tau_f=1.2`
+    // protects certified base policy while unclamped `tau_f=1e6, lam_bar=0` collapses!)
     for adv in 0..50 {
         let true_lbl = adv % 4;
         let poison_lbl = (true_lbl + 2) % 4;
         var x: f64[8] = [0.0; 8];
-        x[true_lbl * 2] = 8.0;
-        x[true_lbl * 2 + 1] = 4.8;
+        x[true_lbl * 2] = 1.0;
+        x[true_lbl * 2 + 1] = 0.2;
         var base_l: f64[4] = [0.0; 4];
         base_l[true_lbl] = 1.45;
         let fnrm, ok_u = gfork_ml::titans_observe_update(fw, x[..], poison_lbl, base_l[..]);
@@ -226,7 +227,121 @@ fn verify_mhc_trm_and_titans() {
     assert(!ok_badb && fw.dw[0] == prev_dw0);
     let fn_h, ok_h = gfork_ml::titans_observe_update(fw, x_huge[..], 0, base_zero[..]);
     assert(ok_h && fn_h <= fw.tau_f && gfork_ml::titans_frob_norm(fw) <= fw.tau_f);
-    print("GATE_54B_TITANS_FASTWEIGHT_OK: mutant_m2_rejected=true huge_spike_clamped=true");
+
+    // `AnchoredFalconSlot` (`54B-TITANS-FASTWEIGHT` upgrade): 20-tick idle-silence zero-drift + 200x scale invariance
+    // (`0.1x` small input NLMS adaptation without stalling!) + RAW `(k_{t-1}, v_t)` boundary `eta_1=0` + Zero-Reverify CROWN!
+    let fn_pre_idle = gfork_ml::titans_frob_norm(fw);
+    let x_zero: f64[8] = [0.0; 8];
+    for _ in 0..20 {
+        let _, ok_z = gfork_ml::titans_observe_update(fw, x_zero[..], 0, base_zero[..]);
+        assert(ok_z);
+    }
+    assert(abs(gfork_ml::titans_frob_norm(fw) - fn_pre_idle) < 1.0e-12);
+
+    var fw_small = gfork_ml::TitansFastWeight {
+        in_d: 8, out_d: 4, tau_f: 1.2, beta: 0.55, lam_bar: 0.08, per_channel: true, surprise_thresh: 0.0, x_clip: 2.0, ..
+    };
+    var small_hits: i64 = 0;
+    for stp in 0..120 {
+        let lbl = stp % 4;
+        var xs: f64[8] = [0.0; 8];
+        xs[lbl * 2] = 0.1; xs[lbl * 2 + 1] = 0.1; // 0.1x OOD small scale!
+        let evs = gfork_ml::titans_eval_delta(fw_small, xs[..]);
+        if stp >= 40 {
+            var ba: i64 = 0;
+            for a in 1..4 { if evs.delta[a] > evs.delta[ba] { ba = a; } }
+            if ba == lbl { small_hits += 1; }
+        }
+        let _, ok_s = gfork_ml::titans_observe_update(fw_small, xs[..], lbl, base_zero[..]);
+        assert(ok_s);
+    }
+    assert(small_hits >= 72); // >= 90% on 0.1x OOD inputs (old fixed-LR Titans stalled!)
+
+    // `20x` OOD large-scale invariance + explicit Falcon-2 asymmetric `beta_ch` mutant killer!
+    var fw_big = gfork_ml::TitansFastWeight {
+        in_d: 8, out_d: 4, tau_f: 1.2, beta: 0.55, lam_bar: 0.08, per_channel: true,
+        beta_ch: [0.90, 0.15, 0.55, 0.55, 0.0, 0.0, 0.0, 0.0], surprise_thresh: 0.0, x_clip: 2.0, ..
+    };
+    var big_hits: i64 = 0;
+    for stp in 0..120 {
+        let lbl = stp % 4;
+        var xb: f64[8] = [0.0; 8];
+        xb[lbl * 2] = 20.0; xb[lbl * 2 + 1] = 20.0; // 20x OOD large scale (200x span vs 0.1x!)
+        let evb = gfork_ml::titans_eval_delta(fw_big, xb[..]);
+        if stp >= 40 {
+            var ba: i64 = 0;
+            for a in 1..4 { if evb.delta[a] > evb.delta[ba] { ba = a; } }
+            if ba == lbl { big_hits += 1; }
+        }
+        let _, ok_b = gfork_ml::titans_observe_update(fw_big, xb[..], lbl, base_zero[..]);
+        assert(ok_b && gfork_ml::titans_frob_norm(fw_big) <= fw_big.tau_f + 1e-9);
+    }
+    assert(big_hits >= 72);
+    // Asymmetric `beta_ch` check: single step with `beta_ch[0]=0.90` vs `beta_ch[1]=0.15` MUST produce larger `|dw[row0]|`!
+    var fw_ch = gfork_ml::TitansFastWeight {
+        in_d: 4, out_d: 2, tau_f: 1.2, beta: 0.55, lam_bar: 0.05, per_channel: true,
+        beta_ch: [0.90, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], surprise_thresh: 0.0, ..
+    };
+    let x_ch: f64[4] = [1.0, 0.0, 0.0, 0.0]; let b_ch: f64[2] = [0.0, 0.0];
+    let _, ok_ch = gfork_ml::titans_observe_update(fw_ch, x_ch[..], 0, b_ch[..]);
+    assert(ok_ch && abs(fw_ch.dw[0]) > abs(fw_ch.dw[4]) * 3.0);
+
+    // Read-After-Write `(k_{t-1}, v_t)` boundary sentinel (`eta_1 = 0`) + quartic Cauchy gate + NaN/`1e200`/idle/20x guards
+    var fw_raw = gfork_ml::TitansFastWeight {
+        in_d: 4, out_d: 4, tau_f: 1.2, beta: 0.65, lam_bar: 0.05, huber_delta: 1.5, per_channel: true, ..
+    };
+    let k0: f64[4] = [1.0, 0.0, 0.0, 0.0]; let v0: f64[4] = [0.0, 1.0, 0.0, 0.0];
+    let fn_b0, ok_b0 = gfork_ml::falcon_observe_raw(fw_raw, k0[..], v0[..]);
+    assert(ok_b0 && fn_b0 == 0.0 && fw_raw.updates == 0); // `eta_1 = 0` on boundary tick!
+    for stp in 0..80 {
+        let c = stp % 4; let nxt = (c + 1) % 4;
+        var kc: f64[4] = [0.0; 4]; var vc: f64[4] = [0.0; 4];
+        kc[nxt] = 1.0; vc[nxt] = 1.0;
+        let fn_r, ok_r = gfork_ml::falcon_observe_raw(fw_raw, kc[..], vc[..]);
+        assert(ok_r && fn_r <= fw_raw.tau_f + 1e-9);
+    }
+    let ev_raw = gfork_ml::titans_eval_delta(fw_raw, k0[..]);
+    assert(ev_raw.ok && ev_raw.delta[1] > ev_raw.delta[0] + 0.15);
+    // 8x adversarial target burst on RAW slot: quartic Cauchy + Frobenius ball MUST keep `ev_raw` intact vs raw unclamped collapse!
+    var fw_raw_bad = fw_raw;
+    fw_raw_bad.tau_f = 1.0e6; fw_raw_bad.huber_delta = 1.0e6; fw_raw_bad.lam_bar = 0.0;
+    for _ in 0..8 {
+        let ka: f64[4] = [1.0, 0.0, 0.0, 0.0];
+        let va: f64[4] = [8.0, -8.0, 8.0, 0.0]; // 8x poisoned target spike!
+        let fn_a, ok_a = gfork_ml::falcon_observe_raw(fw_raw, ka[..], va[..]);
+        let _, _ = gfork_ml::falcon_observe_raw(fw_raw_bad, ka[..], va[..]);
+        assert(ok_a && fn_a <= fw_raw.tau_f + 1e-9);
+    }
+    let ev_raw_post = gfork_ml::titans_eval_delta(fw_raw, k0[..]);
+    let ev_bad_post = gfork_ml::titans_eval_delta(fw_raw_bad, k0[..]);
+    assert(ev_raw_post.delta[1] > ev_raw_post.delta[0] && ev_bad_post.delta[1] < ev_bad_post.delta[0]);
+    // RAW fail-closed mutants: `1e200` `v_cur` burst & `NaN` `k_cur`/`v_cur` MUST preserve `fw_raw.dw` without wiping to 0!
+    let raw_dw0_pre = fw_raw.dw[0]; let raw_frob_pre = gfork_ml::titans_frob_norm(fw_raw);
+    let v_huge: f64[4] = [1.0e200, -1.0e200, 0.0, 0.0];
+    let _, ok_rh = gfork_ml::falcon_observe_raw(fw_raw, k0[..], v_huge[..]);
+    assert(ok_rh && abs(gfork_ml::titans_frob_norm(fw_raw) - raw_frob_pre) < 1.0e-12 && fw_raw.dw[0] == raw_dw0_pre);
+    var k_nan: f64[4] = [0.0; 4]; k_nan[0] = zero_d / zero_d;
+    let _, ok_rkn = gfork_ml::falcon_observe_raw(fw_raw, k_nan[..], v0[..]);
+    let _, ok_rvn = gfork_ml::falcon_observe_raw(fw_raw, k0[..], k_nan[..]);
+    assert(!ok_rkn && !ok_rvn && fw_raw.dw[0] == raw_dw0_pre);
+    // RAW idle-silence (`k_prev = 0`) zero-drift check
+    let k_zero: f64[4] = [0.0; 4];
+    let _, _ = gfork_ml::falcon_observe_raw(fw_raw, k_zero[..], v0[..]);
+    let raw_frob_idle = gfork_ml::titans_frob_norm(fw_raw);
+    let _, ok_ri = gfork_ml::falcon_observe_raw(fw_raw, k_zero[..], v0[..]);
+    assert(ok_ri && abs(gfork_ml::titans_frob_norm(fw_raw) - raw_frob_idle) < 1.0e-12);
+
+    // Zero-Reverify Cauchy-Schwarz CROWN envelope (`sqrt(2)*tau_f*x_max < margin_lo`) + tight & NaN/Inf/neg/overflow mutants!
+    let nan_v = zero_d / zero_d; let inf_v = 1.0 / zero_d;
+    assert(gfork_ml::falcon_crown_zero_reverify(0.4, 1.0, 0.57));
+    assert(!gfork_ml::falcon_crown_zero_reverify(0.4, 1.0, 0.56));
+    assert(!gfork_ml::falcon_crown_zero_reverify(nan_v, 1.0, 1.0));
+    assert(!gfork_ml::falcon_crown_zero_reverify(0.4, inf_v, 1.0));
+    assert(!gfork_ml::falcon_crown_zero_reverify(-0.1, 1.0, 1.0));
+    assert(!gfork_ml::falcon_crown_zero_reverify(0.4, 1.0, 0.0));
+    assert(!gfork_ml::falcon_crown_zero_reverify(1.0e200, 1.0e200, 1.0e300));
+    print("GATE_54B_TITANS_FASTWEIGHT_OK: mutant_m2_rejected=true huge_spike_clamped=true falcon_idle_0drift=true small_01x_hits=",
+          small_hits, "/80 big_20x_hits=", big_hits, "/80 raw_ok=true crown_zero_rev=true");
 }
 
 fn verify_muon_and_w2_assets() {

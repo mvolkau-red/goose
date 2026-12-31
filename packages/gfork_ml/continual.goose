@@ -357,19 +357,24 @@ trusted fn continual_admit_or_rollback(ring: ModelSlotRing&, prev_handle: ModelH
 }
 
 // ============================================================================
-// `54B-TITANS-FASTWEIGHT`: Surprise-Gated Rank-1 Fast-Weight Slot in Frobenius Ball
-// (`EXP-NN3` Verified: `0.70 us/update`, `+6.0%` clean acc, `89%` vs `31%` post-adversarial
-//  retention, `0%` ball violation, `0` autograd, `0` heap allocs!)
+// `54B-TITANS-FASTWEIGHT` (`AnchoredFalconSlot`): Falcon-1/2 NLMS + Scale-Coupled Anchor Ridge
+// + Idle-Silence Guard + Scale-Invariant Residual Gate + Frobenius Ball + RAW `(k_{t-1}, v_t)`
+// + Zero-Reverify Cauchy-Schwarz CROWN Envelope (`EXP-FWA1..7`: `0.24-0.29 us`, `0` allocs!)
 // ============================================================================
 struct TitansFastWeight {
     in_d:            i64      = 8,
     out_d:           i64      = 4,
-    tau_f:           f64      = 1.2,   // Frobenius ball radius `||dW||_F <= tau_f`
-    lr:              f64      = 0.10,  // Rank-1 fast-weight step size
-    awd_decay:       f64      = 0.985, // Anchored weight decay toward certified `0` delta
-    surprise_thresh: f64      = 0.35,  // Surprise gate threshold (`S = -ln(p_target)`)
-    x_clip:          f64      = 2.0,   // L2 input-norm clip defeating `8x` adversarial bursts!
+    tau_f:           f64      = 1.2,    // Anchor-relative Frobenius ball radius `||dW||_F <= tau_f`
+    beta:            f64      = 0.55,   // Falcon-1/2 NLMS step parameter `beta in (0, 1.9]`
+    lam_bar:         f64      = 0.08,   // Scale-coupled anchor-centered ridge `lam_t = lam_bar * ||x||^2`
+    huber_delta:     f64      = 1.5,    // Scale-invariant quartic Cauchy residual threshold on `rho = ||r|| / ||x||`
+    surprise_thresh: f64      = 0.35,   // Surprise gate threshold (`S = -ln(p_target)`)
+    x_clip:          f64      = 2.0,    // Overflow-safe L2 clip ceiling (`||x_c||_2 <= x_clip`)
+    per_channel:     bool     = false,  // `false` = Falcon-1 scalar NLMS; `true` = Falcon-2 per-channel `beta_ch` (>0 overrides `beta`)
+    beta_ch:         f64[8]   = [0.0; 8],
     dw:              f64[128] = [0.0; 128], // `[out_d x in_d]` (`out_d <= 8, in_d <= 16`)
+    prev_x:          f64[16]  = [0.0; 16],  // Read-After-Write `(k_{t-1}, v_t)` key buffer (`eta_1 = 0` sentinel)
+    has_prev:        bool     = false,
     updates:         i64      = 0,
     clamps:          i64      = 0,
     max_frob:        f64      = 0.0,
@@ -382,12 +387,22 @@ pure fn titans_frob_norm(fw: const TitansFastWeight&) -> f64 {
     return if f64_is_finite(s) { sqrt(s) } else { 1e30 };
 }
 
+// Emergent Free Feature (`EXP-FWA4/7`): Zero-Reverify Cauchy-Schwarz CROWN Envelope!
+// For `o = (S_anchor + dW)^T x` with `||dW||_F <= tau_f`, pairwise logit margin shift is bounded by
+// `sqrt(2) * tau_f * ||x||_max`; when strictly `< margin_lo`, live updates need 0 runtime re-verification!
+pure fn falcon_crown_zero_reverify(tau_f: f64, x_max_l2: f64, margin_lo: f64) -> bool {
+    if !f64_is_finite(tau_f) || !f64_is_finite(x_max_l2) || !f64_is_finite(margin_lo) { return false; }
+    if tau_f < 0.0 || x_max_l2 < 0.0 || margin_lo <= 0.0 { return false; }
+    let env = (1.4142135623730951 * (1.0 + 1.0e-12)) * tau_f * x_max_l2;
+    return f64_is_finite(env) && env < margin_lo;
+}
+
 struct TitansDeltaOut {
     ok:    bool   = false,
     delta: f64[8] = [0.0; 8],
 }
 
-// Overflow-safe hypot-style L2 clip scale (`||x * sc||_2 <= xc`, immune to `1e155..1e308` overflow!).
+// Overflow-safe hypot-style L2 clip scale & norm (`||x * sc||_2 <= xc`, immune to `1e155..1e308` overflow!).
 pure fn titans_l2_clip_scale(x: const f64[:], in_d: i64, xc: f64) -> f64, bool {
     if in_d < 0 || x.len < in_d || !f64_is_finite(xc) || !(xc > 0.0) { return 0.0, false; }
     var max_a: f64 = 0.0;
@@ -414,7 +429,7 @@ pure fn titans_eval_delta(fw: const TitansFastWeight&, x: const f64[:]) -> Titan
     var res = TitansDeltaOut {};
     if fw.in_d < 1 || fw.in_d > 16 || fw.out_d < 2 || fw.out_d > 8 { return res; }
     if x.len < fw.in_d { return res; }
-    let xc = if f64_is_finite(fw.x_clip) && fw.x_clip > 0.0 { fw.x_clip } else { 2.0 };
+    let xc = clamp(if f64_is_finite(fw.x_clip) && fw.x_clip > 0.0 { fw.x_clip } else { 2.0 }, 1.0e-3, 1.0e6);
     let x_sc, ok_x = titans_l2_clip_scale(x, fw.in_d, xc);
     if !ok_x { return res; }
     for a in 0..fw.out_d {
@@ -428,68 +443,8 @@ pure fn titans_eval_delta(fw: const TitansFastWeight&, x: const f64[:]) -> Titan
     return res;
 }
 
-// Surprise-gated rank-1 fast-weight update with AWD decay, overflow-safe L2 input-norm clip, and strict
-// `||dW||_F <= tau_f` Frobenius-ball projection (`0` autograd, `0` allocs, `< 1 us`!).
-fn titans_observe_update(fw: TitansFastWeight&, x: const f64[:],
-                         target_act: i64, base_logits: const f64[:]) -> f64, bool {
-    if fw.in_d < 1 || fw.in_d > 16 || fw.out_d < 2 || fw.out_d > 8 { return 0.0, false; }
-    if target_act < 0 || target_act >= fw.out_d || x.len < fw.in_d || base_logits.len < fw.out_d {
-        return 0.0, false;
-    }
-    let tau = if f64_is_finite(fw.tau_f) && fw.tau_f > 0.0 { fw.tau_f } else { 1.2 };
-    let lr  = clamp(if f64_is_finite(fw.lr) { fw.lr } else { 0.10 }, 1e-4, 0.5);
-    let dec = clamp(if f64_is_finite(fw.awd_decay) { fw.awd_decay } else { 0.985 }, 0.5, 1.0);
-    let xc  = if f64_is_finite(fw.x_clip) && fw.x_clip > 0.0 { fw.x_clip } else { 2.0 };
-
-    // 1. Overflow-safe L2 input-norm clip (`||x_c||_2 <= x_clip`) defeats `8x`..`1e200` adversarial bursts!
-    var x_c: f64[16] = [0.0; 16];
-    let x_sc, ok_x = titans_l2_clip_scale(x, fw.in_d, xc);
-    if !ok_x { return 0.0, false; }
-    for d in 0..fw.in_d { x_c[d] = x[d] * x_sc; }
-
-    // 2. Compute combined logits `base + dW * x_c` & surprise `S = -ln(p[target_act])` BEFORE mutating `dw`!
-    var logits: f64[8] = [0.0; 8];
-    var mx: f64 = 0.0;
-    for a in 0..fw.out_d {
-        if !f64_is_finite(base_logits[a]) { return 0.0, false; }
-        let row = a * fw.in_d;
-        var acc = base_logits[a];
-        for d in 0..fw.in_d { acc += fw.dw[row + d] * x_c[d]; }
-        if !f64_is_finite(acc) { return 0.0, false; }
-        logits[a] = acc;
-        if a == 0 || acc > mx { mx = acc; }
-    }
-    var probs: f64[8] = [0.0; 8];
-    var se: f64 = 0.0;
-    for a in 0..fw.out_d {
-        probs[a] = exp(clamp(logits[a] - mx, -30.0, 0.0));
-        se += probs[a];
-    }
-    let inv_se = if se > 1e-12 { 1.0 / se } else { 1.0 / (fw.out_d as f64) };
-    for a in 0..fw.out_d { probs[a] *= inv_se; }
-    let p_tgt = clamp(probs[target_act], 1e-6, 1.0);
-    let surprise = -log(p_tgt);
-
-    // 3. Surprise gate (`0..1`): only writes fast weights when prediction is genuinely surprised!
-    let sth = if f64_is_finite(fw.surprise_thresh) { fw.surprise_thresh } else { 0.35 };
-    let gate = 1.0 / (1.0 + exp(-clamp((surprise - sth) * 4.0, -20.0, 20.0)));
-    let step = lr * gate;
-    let n_w = fw.out_d * fw.in_d;
-
-    // 4. Rank-1 delta-rule fast-weight update + AWD decay toward certified anchor `0`.
-    var f_sq: f64 = 0.0;
-    for a in 0..fw.out_d {
-        let row = a * fw.in_d;
-        let err = (if a == target_act { 1.0 } else { 0.0 }) - probs[a];
-        let ea = step * err;
-        for d in 0..fw.in_d {
-            let nw = fw.dw[row + d] * dec + ea * x_c[d];
-            fw.dw[row + d] = nw;
-            f_sq += nw * nw;
-        }
-    }
-
-    // 5. Fail-closed Frobenius ball projection (`||dW||_F <= tau_f`): 0% violation guaranteed even after FP rounding!
+// Internal fail-closed Frobenius ball projector (`||dW||_F <= tau_f * (1 - 1e-12)`): 0% ball violation!
+fn falcon_project_ball(fw: TitansFastWeight&, f_sq: f64, tau: f64, n_w: i64) -> f64, bool {
     if !f64_is_finite(f_sq) {
         for i in 0..n_w { fw.dw[i] = 0.0; }
         fw.clamps += 1;
@@ -512,5 +467,159 @@ fn titans_observe_update(fw: TitansFastWeight&, x: const f64[:],
     return fnrm, true;
 }
 
+// Shared AnchoredFalcon-1/2 rank-1 NLMS + scale-coupled anchor ridge + positive-decay + Frobenius-ball tail!
+fn falcon_apply_rank1(fw: TitansFastWeight&, x_c: const f64[16]&, x_n2: f64,
+                      err: const f64[8]&, scale_gate: f64, tau: f64, lbar: f64, b0: f64) -> f64, bool {
+    let lam_t = lbar * x_n2;
+    let inv_den = 1.0 / (x_n2 + lam_t + 1.0e-12);
+    let n_w = fw.out_d * fw.in_d;
+    var f_sq: f64 = 0.0;
+    for a in 0..fw.out_d {
+        let row = a * fw.in_d;
+        let ba = if fw.per_channel && f64_is_finite(fw.beta_ch[a]) && fw.beta_ch[a] > 0.0 { clamp(fw.beta_ch[a], 1e-3, 1.9) } else { b0 };
+        let eta_a = (ba * scale_gate) * inv_den;
+        let gamma_a = 1.0 - clamp(eta_a * lam_t, 0.0, 0.95);
+        let ea = eta_a * err[a];
+        for d in 0..fw.in_d {
+            let nw = fw.dw[row + d] * gamma_a + ea * x_c[d];
+            fw.dw[row + d] = nw;
+            f_sq += nw * nw;
+        }
+    }
+    return falcon_project_ball(fw, f_sq, tau, n_w);
+}
+
+// AnchoredFalcon-1/2 online classification update:
+//   - Smoothness-matched NLMS (`eta = beta / (||x_c||^2 + lam_t + eps)`) -> invariant across `0.1x..20x` scale!
+//   - Scale-coupled anchor-centered ridge (`lam_t = lam_bar * ||x_c||^2`) + positive-decay clamp (`gamma >= 0.05`)
+//   - `||x_c||^2 < 1e-12` idle-silence guard (`0.0` drift on silent frames!)
+//   - Surprise gate + hard Frobenius ball projection (`||dW||_F <= tau_f`, 0% violation!)
+fn titans_observe_update(fw: TitansFastWeight&, x: const f64[:],
+                         target_act: i64, base_logits: const f64[:]) -> f64, bool {
+    if fw.in_d < 1 || fw.in_d > 16 || fw.out_d < 2 || fw.out_d > 8 { return 0.0, false; }
+    if target_act < 0 || target_act >= fw.out_d || x.len < fw.in_d || base_logits.len < fw.out_d {
+        return 0.0, false;
+    }
+    let tau  = if f64_is_finite(fw.tau_f) && fw.tau_f > 0.0 { fw.tau_f } else { 1.2 };
+    let xc   = clamp(if f64_is_finite(fw.x_clip) && fw.x_clip > 0.0 { fw.x_clip } else { 2.0 }, 1.0e-3, 1.0e6);
+    let lbar = clamp(if f64_is_finite(fw.lam_bar) { fw.lam_bar } else { 0.08 }, 0.0, 2.0);
+    let b0   = clamp(if f64_is_finite(fw.beta) && fw.beta > 0.0 { fw.beta } else { 0.55 }, 1e-3, 1.9);
+
+    // 1. Overflow-safe L2 clip (`||x_c||_2 <= x_clip`) + idle-silence guard (`||x_c||^2 < 1e-12` -> zero drift!)
+    var x_c: f64[16] = [0.0; 16];
+    let x_sc, ok_x = titans_l2_clip_scale(x, fw.in_d, xc);
+    if !ok_x { return 0.0, false; }
+    var x_n2: f64 = 0.0;
+    for d in 0..fw.in_d {
+        let xd = x[d] * x_sc;
+        x_c[d] = xd;
+        x_n2 += xd * xd;
+    }
+    if x_n2 < 1.0e-12 {
+        for a in 0..fw.out_d { if !f64_is_finite(base_logits[a]) { return 0.0, false; } }
+        return titans_frob_norm(fw), true;
+    }
+
+    // 2. Combined logits `base + dW * x_c` & surprise `S = -ln(p[target_act])` BEFORE mutating `dw`!
+    var logits: f64[8] = [0.0; 8];
+    var mx: f64 = 0.0;
+    for a in 0..fw.out_d {
+        if !f64_is_finite(base_logits[a]) { return 0.0, false; }
+        let row = a * fw.in_d;
+        var acc = base_logits[a];
+        for d in 0..fw.in_d { acc += fw.dw[row + d] * x_c[d]; }
+        if !f64_is_finite(acc) { return 0.0, false; }
+        logits[a] = acc;
+        if a == 0 || acc > mx { mx = acc; }
+    }
+    var probs: f64[8] = [0.0; 8];
+    var se: f64 = 0.0;
+    for a in 0..fw.out_d {
+        probs[a] = exp(clamp(logits[a] - mx, -30.0, 0.0));
+        se += probs[a];
+    }
+    let inv_se = if se > 1e-12 { 1.0 / se } else { 1.0 / (fw.out_d as f64) };
+    for a in 0..fw.out_d { probs[a] *= inv_se; }
+    let p_tgt = clamp(probs[target_act], 1e-6, 1.0);
+    let surprise = -log(p_tgt);
+
+    // 3. Surprise gate + shared Falcon-1/2 smoothness-matched NLMS rank-1 tail
+    let sth = if f64_is_finite(fw.surprise_thresh) { fw.surprise_thresh } else { 0.35 };
+    let gate = 1.0 / (1.0 + exp(-clamp((surprise - sth) * 4.0, -20.0, 20.0)));
+    var err: f64[8] = [0.0; 8];
+    for a in 0..fw.out_d { err[a] = (if a == target_act { 1.0 } else { 0.0 }) - probs[a]; }
+    return falcon_apply_rank1(fw, x_c, x_n2, err, gate, tau, lbar, b0);
+}
+
+// Read-After-Write `(k_{t-1}, v_t)` AnchoredFalcon-1/2 next-latent transition update (`EXP-FWA2/5`):
+// Boundary sentinel `eta_1 = 0` on first tick (`!has_prev`) + scale-invariant Cauchy gate on `rho = ||r|| / ||x||`!
+fn falcon_observe_raw(fw: TitansFastWeight&, k_cur: const f64[:], v_cur: const f64[:]) -> f64, bool {
+    if fw.in_d < 1 || fw.in_d > 16 || fw.out_d < 2 || fw.out_d > 8 { return 0.0, false; }
+    if k_cur.len < fw.in_d || v_cur.len < fw.out_d { return 0.0, false; }
+    for d in 0..fw.in_d { if !f64_is_finite(k_cur[d]) { return 0.0, false; } }
+    for a in 0..fw.out_d { if !f64_is_finite(v_cur[a]) { return 0.0, false; } }
+
+    // Boundary tick `t = 0`: store `k_0` and apply `eta_1 = 0` (zero decay of carried anchor state!)
+    if !fw.has_prev {
+        for d in 0..fw.in_d { fw.prev_x[d] = k_cur[d]; }
+        fw.has_prev = true;
+        return titans_frob_norm(fw), true;
+    }
+
+    let tau  = if f64_is_finite(fw.tau_f) && fw.tau_f > 0.0 { fw.tau_f } else { 1.2 };
+    let xc   = clamp(if f64_is_finite(fw.x_clip) && fw.x_clip > 0.0 { fw.x_clip } else { 2.0 }, 1.0e-3, 1.0e6);
+    let lbar = clamp(if f64_is_finite(fw.lam_bar) { fw.lam_bar } else { 0.08 }, 0.0, 2.0);
+    let b0   = clamp(if f64_is_finite(fw.beta) && fw.beta > 0.0 { fw.beta } else { 0.55 }, 1e-3, 1.9);
+    let hd   = clamp(if f64_is_finite(fw.huber_delta) && fw.huber_delta > 0.0 { fw.huber_delta } else { 1.5 }, 0.1, 1.0e6);
+
+    var x_c: f64[16] = [0.0; 16];
+    let x_sc, ok_x = titans_l2_clip_scale(fw.prev_x[..], fw.in_d, xc);
+    if !ok_x { return 0.0, false; }
+    var x_n2: f64 = 0.0;
+    for d in 0..fw.in_d {
+        let xd = fw.prev_x[d] * x_sc;
+        x_c[d] = xd;
+        x_n2 += xd * xd;
+    }
+    if x_n2 < 1.0e-12 {
+        for d in 0..fw.in_d { fw.prev_x[d] = k_cur[d]; }
+        return titans_frob_norm(fw), true;
+    }
+
+    // Overflow-safe residual & hypot norm BEFORE mutating `fw.dw` or `fw.prev_x` (defeats `1e155..1e308` target bursts!)
+    var err: f64[8] = [0.0; 8];
+    var max_e: f64 = 0.0;
+    for a in 0..fw.out_d {
+        let row = a * fw.in_d;
+        var pred: f64 = 0.0;
+        for d in 0..fw.in_d { pred += fw.dw[row + d] * x_c[d]; }
+        let ea_v = v_cur[a] * x_sc - pred;
+        if !f64_is_finite(ea_v) { return 0.0, false; }
+        err[a] = ea_v;
+        let ae = abs(ea_v);
+        if ae > max_e { max_e = ae; }
+    }
+    for d in 0..fw.in_d { fw.prev_x[d] = k_cur[d]; }
+    var r_norm: f64 = 0.0;
+    if max_e > 0.0 {
+        var es2: f64 = 0.0;
+        for a in 0..fw.out_d {
+            let q = err[a] / max_e;
+            es2 += q * q;
+        }
+        r_norm = max_e * sqrt(es2);
+        if !f64_is_finite(r_norm) { return titans_frob_norm(fw), true; }
+    }
+    let rho = r_norm / max(1.0e-6, sqrt(x_n2));
+    let u_r = rho / hd;
+    // Extreme outlier fast-skip: prevents `u2*u2` Inf overflow and `0.0 * err[a]` NaN!
+    if !f64_is_finite(u_r) || u_r >= 1.0e8 { return titans_frob_norm(fw), true; }
+    let u2 = u_r * u_r;
+    let w_rob = 1.0 / (1.0 + u2 * u2); // Quartic redescending gate: full NLMS on clean residuals, ~0 on 8x target bursts!
+    return falcon_apply_rank1(fw, x_c, x_n2, err, w_rob, tau, lbar, b0);
+}
+
 #assert !effects<titans_eval_delta>().has(Alloc) && !effects<titans_eval_delta>().has(Blocking);
 #assert !effects<titans_observe_update>().has(Alloc) && !effects<titans_observe_update>().has(Blocking);
+#assert !effects<falcon_observe_raw>().has(Alloc) && !effects<falcon_observe_raw>().has(Blocking);
+#assert !effects<falcon_crown_zero_reverify>().has(Alloc) && !effects<falcon_crown_zero_reverify>().has(Blocking);

@@ -408,11 +408,14 @@ pure inline fn clay_gelato_shade(alb_r: f32, alb_g: f32, alb_b: f32, gloss: f32,
                                  sx: f32, sy: f32, sz: f32,
                                  soft_sh: f32, amb_r: f32, amb_g: f32, amb_b: f32,
                                  wx: f32, wy: f32, wz: f32, px_w: f32, depth: f32) -> u32 {
-    let flk_fade: f32 = 1.0 - f_smoothstep(0.032, 0.13, px_w);
-    let flk: f32 = if flk_fade > 0.01 { (vnoise3(wx * 4.5, wy * 4.5, wz * 4.5) - 0.5) * 0.070 * flk_fade } else { 0.0 };
-    let ar: f32 = f_clamp01(alb_r + flk);
-    let ag: f32 = f_clamp01(alb_g + flk * 0.85);
-    let ab: f32 = f_clamp01(alb_b - flk * 0.45);
+    // Scale-gated MapSynth band_keep micro-flecks + 1-pass UV-free 3D gelato strata (auto-reveals layers in CLAY_OP_SUB craters!)
+    let flk_k: f32 = band_keep(0.22, px_w);
+    let flk: f32 = if flk_k > 0.01 { (vnoise3(wx * 4.5, wy * 4.5, wz * 4.5) - 0.5) * 0.068 * flk_k } else { 0.0 };
+    let slope_k: f32 = f_clamp01((1.0 - f_abs(ny)) * 1.15 + f_smoothstep(0.15, -0.45, wy) * 0.65);
+    let strata: f32 = if slope_k > 0.05 { strata_solid_band(wx, wy, wz, px_w) * 0.042 * slope_k } else { 0.0 };
+    let ar: f32 = f_clamp01(alb_r + flk + strata);
+    let ag: f32 = f_clamp01(alb_g + flk * 0.85 + strata * 0.55);
+    let ab: f32 = f_clamp01(alb_b - flk * 0.45 + strata * 0.35);
 
     let lit: f32 = wrap * (0.24 + 0.76 * soft_sh);
     let sky_h: f32 = 0.5 + 0.5 * ny;
@@ -423,7 +426,9 @@ pure inline fn clay_gelato_shade(alb_r: f32, alb_g: f32, alb_b: f32, gloss: f32,
     let hx: f32 = sx - rdx; let hy: f32 = sy - rdy; let hz: f32 = sz - rdz;
     let hinv: f32 = 1.0 / f_max(1.0e-4, sqrt(hx * hx + hy * hy + hz * hz));
     let ndh: f32 = f_clamp01((nx * hx + ny * hy + nz * hz) * hinv);
-    let spec: f32 = (f_pow32(ndh) * 0.64 * gloss + f_pow8(ndh) * 0.14 * (1.0 - gloss)) * soft_sh;
+    // Register-lean LEADR distance gloss softening (`flk_k` band_keep preserves UHD 630 SIMD16!)
+    let gloss_eff: f32 = gloss * (0.68 + 0.32 * flk_k);
+    let spec: f32 = (f_pow32(ndh) * 0.64 * gloss_eff + f_pow8(ndh) * 0.14 * (1.0 - gloss_eff)) * soft_sh;
     let sss: f32 = f_clamp01(0.32 + 0.68 * f_clamp01(rdx * sx + rdy * sy + rdz * sz));
     let sh_fill: f32 = 1.0 - lit;
 

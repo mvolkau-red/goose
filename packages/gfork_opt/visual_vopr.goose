@@ -160,9 +160,11 @@ struct VisualThresholds {
     max_alias_db:       f64 = 2.5,   // I12: max Nyquist octave-0 minus octave-1 spectral inversion (dB)
 }
 
-// Phase-invariant 4-octave dyadic Haar power spectrum (`0` FFT, `0` heap allocs, reusable by `gfork_opt::mobo` & `visual_vopr`!).
+// Phase-invariant 4-octave dyadic Haar power + slope-band + 2x2 structure-tensor anisotropy spectrum (`0` FFT, `0` allocs!)
 struct OctaveSpectrum {
-    db:             f64[4] = [-90.0; 4], // Band 0 (2px) .. Band 3 (16px) luminance energy in dB
+    db:             f64[4] = [-90.0; 4], // Band 0 (2px) .. Band 3 (16px) total Haar detail energy in dB
+    slope_db:       f64[4] = [-90.0; 4], // Band 0..3 directional slope-band energy (`lh^2 + hl^2`) in dB
+    grain_coh:      f64    = 0.0,        // 2x2 structure-tensor anisotropy coherence `[0..1]` (0=isotropic, 1=aligned grain)
     alias_ratio_db: f64    = -30.0,      // `db[0] - db[1]` (> max_alias_db => Nyquist aliasing inversion!)
     tiles:          i64    = 0,
 }
@@ -1144,7 +1146,10 @@ pure fn vis_octave_spectrum(rgba: const u32[:], w: i64, h: i64,
     if rx1 - rx0 < step || ry1 - ry0 < step { return sp; }
     var tile: f64[256] = [0.0; 256];
     var be: f64[4] = [0.0; 4];
+    var se: f64[4] = [0.0; 4];
     var bn: i64[4] = [0; 4];
+    var coh_sum: f64 = 0.0;
+    var active_tiles: i64 = 0;
     var ty = ry0;
     while ty + step <= ry1 {
         var tx = rx0;
@@ -1155,6 +1160,22 @@ pure fn vis_octave_spectrum(rgba: const u32[:], w: i64, h: i64,
                     let p = rgba[row_off + lx * st];
                     tile[ly * 16 + lx] = 0.299 * vis_bgra_r(p) + 0.587 * vis_bgra_g(p) + 0.114 * vis_bgra_b(p);
                 }
+            }
+            // 2x2 structure-tensor grain anisotropy (`Harris/Forstner`, 0 heap allocs) on interior 14x14 tile gradients
+            var jxx: f64 = 0.0; var jyy: f64 = 0.0; var jxy: f64 = 0.0;
+            for ly in 1..15 {
+                let r = ly * 16;
+                for lx in 1..15 {
+                    let gx = 0.5 * (tile[r + lx + 1] - tile[r + lx - 1]);
+                    let gy = 0.5 * (tile[r + 16 + lx] - tile[r - 16 + lx]);
+                    jxx += gx * gx; jyy += gy * gy; jxy += gx * gy;
+                }
+            }
+            let tr = jxx + jyy;
+            if tr > 1.0e-8 {
+                let diff = jxx - jyy;
+                coh_sum += sqrt(diff * diff + 4.0 * jxy * jxy) / tr;
+                active_tiles += 1;
             }
             var sz: i64 = 16;
             for lv in 0..4 {
@@ -1170,7 +1191,9 @@ pure fn vis_octave_spectrum(rgba: const u32[:], w: i64, h: i64,
                         let hl = 0.25 * ((a + b) - (c + d));
                         let hh = 0.25 * ((a - b) - (c - d));
                         tile[by * hs + bx] = ll;
-                        be[lv] += lh * lh + hl * hl + hh * hh;
+                        let sl = lh * lh + hl * hl;
+                        be[lv] += sl + hh * hh;
+                        se[lv] += sl;
                         bn[lv] += 1;
                     }
                 }
@@ -1185,8 +1208,11 @@ pure fn vis_octave_spectrum(rgba: const u32[:], w: i64, h: i64,
     let inv_ln10 = 1.0 / 2.302585092994046;
     for lv in 0..4 {
         let mean_e = be[lv] / max(1, bn[lv]);
+        let mean_s = se[lv] / max(1, bn[lv]);
         sp.db[lv] = 10.0 * log(max(1.0e-9, mean_e)) * inv_ln10;
+        sp.slope_db[lv] = 10.0 * log(max(1.0e-9, mean_s)) * inv_ln10;
     }
+    sp.grain_coh = if active_tiles > 0 { clamp(coh_sum / active_tiles, 0.0, 1.0) } else { 0.0 };
     let e0 = be[0] / max(1, bn[0]);
     sp.alias_ratio_db = if e0 < 1.0e-5 { -30.0 } else { sp.db[0] - sp.db[1] };
     return sp;
@@ -1493,6 +1519,32 @@ fn visual_vopr_self_test() -> bool {
     var k15 = false;
     for i in 0..rep.n_findings { if rep.findings[i].code == VDEF_ALIAS_BAND { k15 = true; } }
     if !(k15 && rep.rho < 0.0 && sp_clean.alias_ratio_db <= th.max_alias_db && vis_spectral_dist_db(sp_clean, sp_bad) > 5.0) { return false; }
+
+    // VM16: MapSynth Slope-Band Octave Spectrum + Structure-Tensor Anisotropy (`grain_coh`):
+    // (a) Isotropic 8-px wave (`tr > 1e-8`, kills hardcoded `1.0` mutant!) -> `grain_coh < 0.10`;
+    // (b) 45-deg diagonal stripe (`jxx == jyy`, `jxy != 0`, kills deleted `+4*jxy^2` mutant!) -> `grain_coh > 0.80`;
+    // (c) Half-flat sky + half-stripe -> `grain_coh > 0.80` (kills flat-tile dilution mutant!);
+    // (d) 1-px checkerboard (`hh`-only) -> `db[0] > slope_db[0] + 20.0` (kills `se = be` mutant!).
+    var m_iso: u32[>..] = []; m_iso.resize(n, 0);
+    var m_diag: u32[>..] = []; m_diag.resize(n, 0);
+    var m_half: u32[>..] = []; m_half.resize(n, 0);
+    for y in 0..h {
+        let vh = (((sin(y * 0.785398) * 0.35 + 0.5) * 255.0) as! u32) & 255;
+        let px_h = 0xFF000000 | (vh << 16) | (vh << 8) | vh;
+        for x in 0..w {
+            let vi = (((0.5 + 0.22 * sin(x * 0.785398) + 0.22 * sin(y * 0.785398)) * 255.0) as! u32) & 255;
+            let vd = (((0.5 + 0.35 * sin((x + y) * 0.785398)) * 255.0) as! u32) & 255;
+            m_iso[y * w + x]  = 0xFF000000 | (vi << 16) | (vi << 8) | vi;
+            m_diag[y * w + x] = 0xFF000000 | (vd << 16) | (vd << 8) | vd;
+            m_half[y * w + x] = if y < h / 2 { 0xFF808080 } else { px_h };
+        }
+    }
+    let sp_iso  = vis_octave_spectrum(m_iso[..],  w, h, 0, 0, w, h, 1);
+    let sp_diag = vis_octave_spectrum(m_diag[..], w, h, 0, 0, w, h, 1);
+    let sp_half = vis_octave_spectrum(m_half[..], w, h, 0, 0, w, h, 1);
+    if !(sp_iso.grain_coh < 0.10 && sp_diag.grain_coh > 0.80 && sp_half.grain_coh > 0.80) { return false; }
+    if !(sp_half.slope_db[2] > sp_half.slope_db[0] + 6.0 && sp_bad.db[0] > sp_bad.slope_db[0] + 20.0) { return false; }
+
     // Edge-case guards: stride > w/16, inverted ROI (x0 >= x1), and undersized image must return 0 tiles safely!
     if vis_octave_spectrum(rgba[..], w, h, 0, 0, w, h, 5).tiles != 0 { return false; }
     if vis_octave_spectrum(rgba[..], w, h, 40, 0, 20, h, 1).tiles != 0 { return false; }
