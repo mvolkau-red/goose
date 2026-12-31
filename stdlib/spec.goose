@@ -70,12 +70,13 @@ struct TemporalDesc {
 }
 
 struct VerifyOpts {
-    select:         const u8[:] = "",   // "" = .All, or comma-separated names e.g. "durability,monotonic_wal"
-    max_states:     i64         = 0,
-    check_deadlock: bool        = false,
-    check_coverage: bool        = false,
-    check_temporal: bool        = true,
-    progress_every: i64         = 65536,
+    select:          const u8[:] = "",   // "" = .All, or comma-separated names e.g. "durability,monotonic_wal"
+    max_states:      i64         = 0,    // <= 0 = unlimited
+    check_deadlock:  bool        = false,
+    check_coverage:  bool        = false,
+    check_temporal:  bool        = true,
+    progress_every:  i64         = 65536,
+    allow_truncated: bool        = false, // 5% opt-in for bounded smoke runs (default fail-closed!)
 }
 
 // Successor collector passed to a model's transition expander.
@@ -112,6 +113,7 @@ fn clear_emitter<M>(em: Emitter<M>&) {
 
 root struct VerifyReport {
     ok:             bool       = true,
+    truncated:      bool       = false,
     states:         i64        = 0,
     transitions:    i64        = 0,
     max_depth:      i64        = 0,
@@ -402,6 +404,20 @@ fn check_temporals_csr<M>(ss: const ExactStateSet<M>&,
     }
 }
 
+pure fn exact_find<M>(ss: const ExactStateSet<M>&, st: const M&) -> i64 {
+    let ncap = ss.ht.len;
+    if ncap == 0 { return -1; }
+    let h = hash_state(st);
+    let mask = (ncap - 1) as u64;
+    var slot = (h & mask) as i64;
+    while ss.ht[slot] != 0 {
+        let idx = ss.ht[slot] - 1;
+        if ss.hashes[idx] == h && ss.states[idx] == st { return idx; }
+        slot = (slot + 1) & (ncap - 1);
+    }
+    return -1;
+}
+
 // Exhaustive 0-collision exact BFS model checker for any fixed-size Goose `@spec::model` struct `M`.
 // Dispatches model hooks via zero-overhead Goose ADL on `M`:
 //   `fn spec_step(cur: const M&, em: spec::Emitter<M>&)`
@@ -418,6 +434,7 @@ fn verify_exact<M>(inits: const M[:],
     let t0 = clock();
     let n_actions = action_names.len;
     rep.ok = true;
+    rep.truncated = false;
     rep.states = 0;
     rep.transitions = 0;
     rep.max_depth = 0;
@@ -434,6 +451,10 @@ fn verify_exact<M>(inits: const M[:],
     var ss = ExactStateSet<M> {};
     exact_init(ss, 1024);
     for init_s in inits {
+        if opts.max_states > 0 && ss.states.len >= opts.max_states {
+            if exact_find(ss, init_s) < 0 { rep.truncated = true; break; }
+            continue;
+        }
         let _, _ = exact_insert(ss, init_s, -1, -1, 0);
     }
     let n_init = ss.states.len;
@@ -443,7 +464,6 @@ fn verify_exact<M>(inits: const M[:],
     if rec_graph { g_off.push(0); }
 
     var em = Emitter<M> {};
-    var truncated = false;
     var head: i64 = 0;
     while head < ss.states.len {
         let cur_idx = head;
@@ -475,8 +495,8 @@ fn verify_exact<M>(inits: const M[:],
             }
         }
 
-        // If already truncated by `max_states`, skip expanding successors but keep draining queued states for safety.
-        if truncated { continue; }
+        // If already truncated by `max_states`, skip expanding successors (keep draining queued states for safety & deadlock).
+        if rep.truncated && !opts.check_deadlock { continue; }
 
         // Expand enabled actions.
         clear_emitter(em);
@@ -491,6 +511,7 @@ fn verify_exact<M>(inits: const M[:],
             reconstruct_trace(ss, cur_idx, rep);
             return;
         }
+        if rep.truncated { continue; }
         for k in 0..em.states.len {
             let aid = em.actions[k];
             if aid >= 0 && aid < rep.action_hits.len {
@@ -499,17 +520,8 @@ fn verify_exact<M>(inits: const M[:],
             rep.transitions += 1;
             if opts.max_states > 0 && ss.states.len >= opts.max_states {
                 // Only mark truncated if this successor is actually unseen.
-                let h = hash_state(em.states[k]);
-                let ncap = ss.ht.len;
-                let mask = (ncap - 1) as u64;
-                var slot = (h & mask) as i64;
-                var found_idx: i64 = -1;
-                while ss.ht[slot] != 0 {
-                    let idx = ss.ht[slot] - 1;
-                    if ss.hashes[idx] == h && ss.states[idx] == em.states[k] { found_idx = idx; break; }
-                    slot = (slot + 1) & (ncap - 1);
-                }
-                if found_idx < 0 { truncated = true; }
+                let found_idx = exact_find(ss, em.states[k]);
+                if found_idx < 0 { rep.truncated = true; break; }
                 else if rec_graph { g_dst.push(found_idx); }
                 continue;
             }
@@ -520,7 +532,15 @@ fn verify_exact<M>(inits: const M[:],
     }
 
     rep.states = ss.states.len;
-    if !truncated {
+    if rep.truncated {
+        if !opts.allow_truncated {
+            rep.ok = false;
+            rep.failed_kind.append("budget_exceeded");
+            rep.failed_name.append("max_states");
+            format(rep.detail, "state exploration truncated at max_states=", opts.max_states,
+                   " (set allow_truncated: true for bounded smoke runs)");
+        }
+    } else {
         // Check `@sometimes` witnesses.
         for si in 0..sometimes_names.len {
             if !is_selected(opts.select, sometimes_names[si]) { continue; }
@@ -627,13 +647,17 @@ fn json_esc_into(out: u8[>..]&, s: const u8[:]) {
 }
 
 fn format_verdict(out: u8[>..]&, model_name: const u8[:], rep: const VerifyReport&, fmt: const u8[:]) {
+    let is_trunc_fail = !rep.ok && rep.failed_kind[..] == "budget_exceeded";
+    let vstr = if rep.ok { "PASS" } else if is_trunc_fail { "INCONCLUSIVE" } else { "FAIL" };
     if fmt == "json" {
         out.append("{\"spec\":\"");
         json_esc_into(out, model_name);
-        format(out, "\",\"verdict\":\"", if rep.ok { "PASS" } else { "FAIL" },
-               "\",\"exact\":true,\"states\":", rep.states,
+        format(out, "\",\"verdict\":\"", vstr,
+               "\",\"exact\":", if rep.truncated { "false" } else { "true" },
+               ",\"states\":", rep.states,
                ",\"transitions\":", rep.transitions,
-               ",\"max_depth\":", rep.max_depth);
+               ",\"max_depth\":", rep.max_depth,
+               ",\"truncated\":", if rep.truncated { "true" } else { "false" });
         if !rep.ok {
             out.append(",\"failed_kind\":\"");
             json_esc_into(out, rep.failed_kind[..]);
@@ -656,10 +680,11 @@ fn format_verdict(out: u8[>..]&, model_name: const u8[:], rep: const VerifyRepor
         out.append("]}]}\n");
     } else {
         if rep.ok {
-            format(out, "spec ", model_name, ": OK (", rep.states, " exact states, ",
+            format(out, "spec ", model_name, ": OK (", rep.states,
+                   if rep.truncated { " bounded states, " } else { " exact states, " },
                    rep.transitions, " transitions, depth ", rep.max_depth, ")\n");
         } else {
-            format(out, "spec ", model_name, ": FAIL [", rep.failed_kind[..], "] ",
+            format(out, "spec ", model_name, ": ", vstr, " [", rep.failed_kind[..], "] ",
                    rep.detail[..], " (", rep.states, " states)\n");
         }
     }
@@ -717,7 +742,13 @@ fn find_fn_loc(pool: const u8[:], fns: const DeclFn[:], locs: const FnLocRow[:],
 fn emit_report_badge(model_qname: const u8[:], rep: const VerifyReport&) {
     var b: u8[>..] = [];
     if rep.ok {
-        format(b, "@spec ", rep.states, " exact states (depth ", rep.max_depth, ")");
+        if rep.truncated {
+            format(b, "@spec ", rep.states, " bounded states (truncated, depth ", rep.max_depth, ")");
+        } else {
+            format(b, "@spec ", rep.states, " exact states (depth ", rep.max_depth, ")");
+        }
+    } else if rep.failed_kind[..] == "budget_exceeded" {
+        format(b, "⚠ @spec INCONCLUSIVE: ", rep.failed_name[..]);
     } else {
         format(b, "⚠ @spec FAIL: ", rep.failed_name[..]);
     }
