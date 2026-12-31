@@ -810,8 +810,9 @@ fn mark_seen_bit(seen: u32&, bit: u32, r: json::Reader&) -> bool {
 // Rejects malformed JSON, escaped-key smuggling (`\u0061lg`), AND duplicate security keys!
 fn parse_claims_json(raw: const u8[:], expected_aud: const u8[:], adapter: IdpAdapter,
                      client_id: const u8[:], out: OidcClaims&) -> bool {
-    var r = json::reader(raw);
     claims_clear(out);
+    if !json::validate_unique_keys(raw) { return false; }
+    var r = json::reader(raw);
     var scratch: u8[>..] = [];
     var seen: u32 = 0;
     json::each_member_decoded(r) { key =>
@@ -1051,6 +1052,7 @@ fn verify_jwt(jwt: const u8[:], snap: const JwksSnapshot&, expected_issuer: cons
 
     var hdr_raw: u8[>..] = [];
     if !base64::decode_url(hdr_raw, hdr_b64) || hdr_raw.len == 0 || hdr_raw.len > 2048 { return false; }
+    if !json::validate_unique_keys(hdr_raw[..]) { return false; }
 
     // Parse header strictly (decoding escaped keys, rejecting ANY duplicate header key & `crit`).
     var hp = json::reader(hdr_raw[..]);
@@ -1299,6 +1301,7 @@ fn verify_dpop_proof(proof_jwt: const u8[:], expected_htm: const u8[:], expected
 
     var hdr_raw: u8[>..] = [];
     if !base64::decode_url(hdr_raw, proof_jwt[..d1]) || hdr_raw.len == 0 || hdr_raw.len > 4096 { return false; }
+    if !json::validate_unique_keys(hdr_raw[..]) { return false; }
 
     var hp = json::reader(hdr_raw[..]);
     var alg_s: u8[>..] = [];
@@ -1359,6 +1362,7 @@ fn verify_dpop_proof(proof_jwt: const u8[:], expected_htm: const u8[:], expected
     if !base64::decode_url(pay_raw, proof_jwt[d1 + 1..d2]) || pay_raw.len == 0 || pay_raw.len > MAX_JWT_BYTES {
         return false;
     }
+    if !json::validate_unique_keys(pay_raw[..]) { return false; }
     var pr = json::reader(pay_raw[..]);
     var jti: u8[>..] = [];
     var htm: u8[>..] = [];
@@ -1460,7 +1464,7 @@ fn verify_dpop_bound_access_token(access_token: const u8[:], dpop_proof: const u
 // ============================================================================
 
 fn pkce_s256_challenge(verifier: const u8[:], out: u8[>..]&) {
-    let h = crypto::sha256(verifier);
+    let h = secret::declassify(crypto::sha256(verifier));
     base64::encode_url(out, h[..]);
 }
 

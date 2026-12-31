@@ -155,7 +155,7 @@ fn test_wirelab_live_http_h2() {
     // M3: Error status codes (413, 501, 505, 400)!
     assert(tcp_send_recv_all(port, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000000\r\n\r\n", resp));
     assert(find_bytes(resp[..], "413 Payload Too Large") >= 0);
-    assert(tcp_send_recv_all(port, "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n", resp));
+    assert(tcp_send_recv_all(port, "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n", resp));
     assert(find_bytes(resp[..], "501 Not Implemented") >= 0);
     assert(tcp_send_recv_all(port, "GET /hello HTTP/2.0\r\nHost: localhost\r\n\r\n", resp));
     assert(find_bytes(resp[..], "505 HTTP Version Not Supported") >= 0);

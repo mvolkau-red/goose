@@ -27,14 +27,14 @@ fn test_1_sec_p0_http_html_sse_web_config_log_cert() {
     assert((r.kh_mask & ((1 as u32) << (http::KH_SEC_FETCH_SITE as! u32))) != 0);
     assert((r.kh_mask & ((1 as u32) << (http::KH_RANGE as! u32))) != 0);
     let dup_auth = "GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer 1\r\nAuthorization: Bearer 2\r\n\r\n";
-    assert(http::parse_request(dup_auth, r) == -1);
+    assert(http::parse_request(dup_auth, r) == http::PARSE_ERR_BAD_REQ);
     let dup_host = "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n";
-    assert(http::parse_request(dup_host, r) == -1);
+    assert(http::parse_request(dup_host, r) == http::PARSE_ERR_BAD_REQ);
     var flood: u8[>..] = [];
     flood.append("GET / HTTP/1.1\r\nHost: a\r\n");
     for i in 0..130 { format(flood, "X-H", i, ": v\r\n"); }
     flood.append("\r\n");
-    assert(http::parse_request(flood[..], r) == -1);
+    assert(http::parse_request(flood[..], r) == http::PARSE_ERR_TOO_LARGE_HDR);
 
     // 1b. `html::safe_url` & `check_segments` XSS guards + `sse::dmax_redirect` scheme guard!
     assert(html::safe_url("https://example.com/a") == "https://example.com/a");
@@ -112,7 +112,7 @@ fn test_1_sec_p0_http_html_sse_web_config_log_cert() {
     let ok_dup, _ = config::apply_json(mc, "{\"port\":1,\"port\":2}");
     assert(!ok_dup);
     let ok_bad, err_bad = config::apply_env_kv(mc, "APP", ["APP_API_SECRET=super_leak_999"]);
-    assert(!ok_bad && find(err_bad[..], "super_leak_999") < 0 && find(err_bad[..], "<redacted>") >= 0);
+    assert(!ok_bad && find(err_bad[..], "super_leak_999") < 0 && find(err_bad[..], "[REDACTED]") >= 0);
     var scrubbed: u8[>..] = [];
     log::scrub_log_msg("auth Bearer eyJsecret123\r\nnext __Host-sid=abc123", scrubbed);
     assert(find(scrubbed[..], "eyJsecret123") < 0 && find(scrubbed[..], "abc123") < 0 && find(scrubbed[..], "\n") < 0);

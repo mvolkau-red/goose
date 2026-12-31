@@ -64,11 +64,17 @@ root struct DirectIoRing {
     stash_dlens:  i64[>..] = [],
     stash_data:   u8[>..]  = [],
     // CP-203: 4 non-atomic per-ring I/O telemetry counters (owned by single ring thread).
-    stat_writes:      i64 = 0,
-    stat_write_bytes: i64 = 0,
-    stat_fsyncs:      i64 = 0,
-    stat_fsync_ns:    i64 = 0,
+    stat_writes:      i64  = 0,
+    stat_write_bytes: i64  = 0,
+    stat_fsyncs:      i64  = 0,
+    stat_fsync_ns:    i64  = 0,
+    // M2 fsyncgate fail-closed latch: once a write/fsync returns EIO, subsequent writes/fsyncs
+    // fail closed with EIO until explicit recovery (`direct_reset_poison` / reopen) because Linux
+    // clears page-cache writeback error flags after the first failed fsync.
+    io_poisoned:      bool = false,
 }
+
+fn direct_reset_poison(d: DirectIoRing&) { d.io_poisoned = false; }
 
 fn direct_reset_stats(d: DirectIoRing&) {
     d.stat_writes = 0;
@@ -103,6 +109,7 @@ pure fn round_up_sector(n: i64) -> i64 {
 }
 
 fn direct_close(d: DirectIoRing&) {
+    d.io_poisoned = false;
     if d.ring_h >= 0 && d.fd >= 0 {
         let _ = io_ring::register_file_fd(d.ring_h, -1);
     }
@@ -267,6 +274,7 @@ fn direct_read_block(d: DirectIoRing&, offset: i64, len: i64, out: u8[>..]&) -> 
 
 fn direct_write_block(d: DirectIoRing&, offset: i64, data: const u8[:]) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     if !direct_aligned(d, offset, data.len) { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
     var dummy: u8[>..] = [];
     var total: i64 = 0;
@@ -276,10 +284,12 @@ fn direct_write_block(d: DirectIoRing&, offset: i64, data: const u8[:]) -> IoRes
         let tag = d.next_tag;
         d.next_tag += 1;
         if !io_ring::submit_file_write(d.ring_h, d.fd, offset + total, data[total..total + chunk], tag) {
+            d.io_poisoned = true;
             return IoResult { status: IoStatus.Eio, bytes: -1 };
         }
         let r = direct_wait_tag(d, io_ring::EV_FILE_WRITE, tag, dummy, false);
         if !io_ok(r) || r.bytes <= 0 {
+            d.io_poisoned = true;
             return IoResult { status: IoStatus.Eio, bytes: if r.bytes < 0 { r.bytes } else { -1 } };
         }
         total += r.bytes;
@@ -291,10 +301,12 @@ fn direct_write_block(d: DirectIoRing&, offset: i64, data: const u8[:]) -> IoRes
 
 fn direct_fsync(d: DirectIoRing&, datasync: bool = true) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     let tag = d.next_tag;
     d.next_tag += 1;
     let t0 = clock_ns();
     if !io_ring::submit_file_fsync(d.ring_h, d.fd, datasync, tag) {
+        d.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     var dummy: u8[>..] = [];
@@ -303,6 +315,8 @@ fn direct_fsync(d: DirectIoRing&, datasync: bool = true) -> IoResult {
         d.stat_fsyncs += 1;
         let dt = clock_ns() - t0;
         if dt > 0 { d.stat_fsync_ns += dt; }
+    } else if r.status == IoStatus.Eio {
+        d.io_poisoned = true;
     }
     return r;
 }
@@ -310,6 +324,7 @@ fn direct_fsync(d: DirectIoRing&, datasync: bool = true) -> IoResult {
 // Linked single-syscall `WRITE_FIXED -> FDATASYNC` for `<= d.max_io_bytes` aligned blocks (Linux `IOSQE_IO_LINK`).
 fn direct_write_sync(d: DirectIoRing&, offset: i64, data: const u8[:], datasync: bool = true) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     if !direct_aligned(d, offset, data.len) { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
     if data.len > d.max_io_bytes {
         // Stage 39A: Pipeline 1-4 MiB multi-page WAL writes across zero-alloc stack waves + 1 `fsync`!
@@ -351,12 +366,14 @@ fn direct_write_sync(d: DirectIoRing&, offset: i64, data: const u8[:], datasync:
     d.next_tag += 2;
     let t_fs0 = clock_ns();
     if !io_ring::submit_file_write_sync(d.ring_h, d.fd, offset, data, datasync, wtag, ftag) {
+        d.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     var dummy: u8[>..] = [];
     let wr = direct_wait_tag(d, io_ring::EV_FILE_WRITE, wtag, dummy, false);
     let fr = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, ftag, dummy, false);
     if !io_ok(wr) || wr.bytes != data.len || !io_ok(fr) {
+        d.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     d.stat_writes += 1;
@@ -372,6 +389,7 @@ fn direct_write_sync(d: DirectIoRing&, offset: i64, data: const u8[:], datasync:
 // `fdatasync` execute concurrently (`1.47x` speedup vs serial)!
 fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:], datasync: bool = true) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     if !direct_aligned(d, offset, data.len) { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
     if data.len > d.max_io_bytes {
         let step = if d.align > 0 && d.max_io_bytes >= d.align {
@@ -407,13 +425,14 @@ fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:]
         d.next_tag += 1;
         let t_fs0 = clock_ns();
         if !io_ring::submit_file_fsync(d.ring_h, d.fd, datasync, ftag) {
+            d.io_poisoned = true;
             return IoResult { status: IoStatus.Eio, bytes: -1 };
         }
         let _ = io_ring::submit_now(d.ring_h);
         F();
         var dummy: u8[>..] = [];
         let fr = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, ftag, dummy, false);
-        if !io_ok(fr) { return fr; }
+        if !io_ok(fr) { d.io_poisoned = true; return fr; }
         d.stat_fsyncs += 1;
         let dt_fs = clock_ns() - t_fs0;
         if dt_fs > 0 { d.stat_fsync_ns += dt_fs; }
@@ -424,6 +443,7 @@ fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:]
     d.next_tag += 2;
     let t_fs0 = clock_ns();
     if !io_ring::submit_file_write_sync(d.ring_h, d.fd, offset, data, datasync, wtag, ftag) {
+        d.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     let _ = io_ring::submit_now(d.ring_h);
@@ -432,6 +452,7 @@ fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:]
     let wr = direct_wait_tag(d, io_ring::EV_FILE_WRITE, wtag, dummy, false);
     let fr = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, ftag, dummy, false);
     if !io_ok(wr) || wr.bytes != data.len || !io_ok(fr) {
+        d.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     d.stat_writes += 1;
@@ -448,6 +469,7 @@ fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:]
 fn direct_write_batch(d: DirectIoRing&, offsets: const i64[:], data: const u8[:],
                       data_offs: const i64[:], lens: const i64[:]) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     let n = offsets.len;
     if data_offs.len != n || lens.len != n { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     if n == 0 { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
@@ -493,6 +515,7 @@ fn direct_write_batch(d: DirectIoRing&, offsets: const i64[:], data: const u8[:]
             }
         }
         if submitted < batch || done < submitted || any_err {
+            d.io_poisoned = true;
             return IoResult { status: IoStatus.Eio, bytes: -1 };
         }
         d.stat_writes += submitted;
@@ -979,6 +1002,7 @@ root struct SimBlockDev {
     n_sectors:        i64               = 0,
     align:            i64               = SECTOR_SIZE,
     open:             bool              = false,
+    io_poisoned:      bool              = false,
     dir_dirty:        bool              = false,
     file_vanished:    bool              = false,
     cfg:              FaultConfig       = FaultConfig { .. },
@@ -1033,6 +1057,7 @@ fn sim_dev_init(dev: SimBlockDev&, capacity_bytes: i64, cfg: FaultConfig = Fault
     dev.n_sectors = nsec;
     dev.align = round_up_sector(align);
     dev.open = true;
+    dev.io_poisoned = false;
     dev.dir_dirty = created_new;
     dev.file_vanished = false;
     dev.cfg = cfg;
@@ -1079,7 +1104,7 @@ fn sim_dev_init(dev: SimBlockDev&, capacity_bytes: i64, cfg: FaultConfig = Fault
 }
 
 fn sim_dev_close(dev: SimBlockDev&) { dev.open = false; }
-fn sim_dev_reopen(dev: SimBlockDev&) { dev.open = true; }
+fn sim_dev_reopen(dev: SimBlockDev&) { dev.open = true; dev.io_poisoned = false; }
 
 fn sim_dev_check_bounds(dev: const SimBlockDev&, offset: i64, len: i64) -> IoStatus {
     if !dev.open { return IoStatus.Closed; }
@@ -1170,6 +1195,7 @@ fn sim_dev_write_block(dev: SimBlockDev&, s: sim::Sim&, offset: i64, data: const
         .Ok => {},
         _   => { return IoResult { status: st, bytes: 0 }; },
     };
+    if dev.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     dev.stat_writes += 1;
     sim_dev_advance_clock(dev, s, false, data.len);
 
@@ -1292,13 +1318,18 @@ fn sim_dev_vanish(dev: SimBlockDev&) {
     dev.pending_data.clear();
 }
 
+fn sim_dev_reset_poison(dev: SimBlockDev&) { dev.io_poisoned = false; }
+
 fn sim_dev_fsync(dev: SimBlockDev&, s: sim::Sim&, datasync: bool = true) -> IoResult {
     if !dev.open { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if dev.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     dev.stat_fsyncs += 1;
     sim_dev_advance_clock(dev, s, true);
     if dev.cfg.fsync_eio_ppm > 0 && sim_roll(s, dev.cfg.fsync_eio_ppm) {
-        // fsyncgate (POSIX/Linux): failed fsync returns EIO and does NOT guarantee pending writes are durable!
+        // fsyncgate (POSIX/Linux): failed fsync returns EIO, latches io_poisoned fail-closed,
+        // and does NOT guarantee pending writes are durable!
         dev.stat_fsync_eios += 1;
+        dev.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     if dev.recording {
@@ -1378,6 +1409,7 @@ fn sim_dev_commit_torn_write(dev: SimBlockDev&, pw: PendingWrite, sector_mask: u
 //   - Unfsynced volatile writes may drop, survive out-of-order, or tear on 512 B boundaries (any write size!).
 fn sim_dev_crash(dev: SimBlockDev&, s: sim::Sim&) {
     dev.stat_crashes += 1;
+    dev.io_poisoned = false;
     if dev.dir_dirty && dev.cfg.drop_unfsynced_dir_create {
         sim_dev_vanish(dev);
         return;

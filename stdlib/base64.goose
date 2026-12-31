@@ -60,27 +60,22 @@ inline fn encode_impl(out: u8[>..]&, src: const u8[:], url: bool) {
     var s_off: i64 = 0;
     var d_off: i64 = 0;
 
-    if (vsimd::caps() & vsimd::CAP_AVX2) != 0 && src.len >= 34 && dst.len >= 40 {
-        // Process 2 scalar groups (6 -> 8 B) so `s_off >= 4` allows `-4` lane-aligned 32B loads.
-        for _ in 0..2 {
-            let b0 = src[s_off];
-            let b1 = src[s_off + 1];
-            let b2 = src[s_off + 2];
-            dst[d_off]     = symbol(b0 >> 2, url);
-            dst[d_off + 1] = symbol(((b0 & 3) << 4) | (b1 >> 4), url);
-            dst[d_off + 2] = symbol(((b1 & 15) << 2) | (b2 >> 6), url);
-            dst[d_off + 3] = symbol(b2 & 63, url);
-            s_off += 3;
-            d_off += 4;
-        }
+    if (vsimd::caps() & vsimd::CAP_AVX2) != 0 && src.len >= 28 && dst.len >= 32 {
+        // 5-op Muła AVX2 encode (`EXP-AP2`: `mulhi_u16` + `mullo_i16`, 100% `#secret`-safe):
+        // Lowered guard `34 -> 28B` handles 32B SHA-256/OIDC/S3 digests via zero-OOB
+        // two-16B-lane load at offsets `(0, 12)` (`src[0..28]`), then `-4` aligned 32B loads!
+        let shuf0 = vsimd::u8x32 { v: [
+            1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+            1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+        ] };
         let shuf = vsimd::u8x32 { v: [
             5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14,
             1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
         ] };
-        let m0 = vsimd::splat_u32x8(0x0000FC00);
-        let m1 = vsimd::splat_u32x8(0x000003F0);
-        let m2 = vsimd::splat_u32x8(0x0FC00000);
-        let m3 = vsimd::splat_u32x8(0x003F0000);
+        let m_ac = vsimd::splat_u32x8(0x0FC0FC00);
+        let k_ac = vsimd::splat_u32x8(0x04000040);
+        let m_bd = vsimd::splat_u32x8(0x003F03F0);
+        let k_bd = vsimd::splat_u32x8(0x01000010);
         let v51 = vsimd::splat_u8x32(51);
         let v25 = vsimd::splat_u8x32(25);
         let v13 = vsimd::splat_u8x32(13);
@@ -90,18 +85,25 @@ inline fn encode_impl(out: u8[>..]&, src: const u8[:], url: bool) {
             71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, c62, c63, 65, 0, 0,
             71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, c62, c63, 65, 0, 0,
         ] };
+        // Peel the first 24 B iteration (zero-OOB `load_u8x32_pair(0, 12)` + `shuf0`) so the
+        // hot loop runs branch-free with aligned `-4` 32 B loads!
+        {
+            let v = vsimd::pshufb_u8x32(vsimd::load_u8x32_pair(src, 0, 12), shuf0);
+            let w = vsimd::u8x32_as_u32x8(v);
+            let idx = vsimd::u32x8_as_u8x32(vsimd::mulhi_u16_u32x8(w & m_ac, k_ac) | vsimd::mullo_i16_u32x8(w & m_bd, k_bd));
+            let ge51 = vsimd::max_u8x32(idx, v51) - v51;
+            let lt26 = vsimd::cmpeq_u8x32(vsimd::min_u8x32(idx, v25), idx);
+            vsimd::store_u8x32(dst, 0, idx + vsimd::pshufb_u8x32(lut, ge51 + (lt26 & v13)));
+            s_off = 24;
+            d_off = 32;
+        }
         while s_off + 28 <= src.len && d_off + 32 <= dst.len {
             let v = vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s_off - 4), shuf);
             let w = vsimd::u8x32_as_u32x8(v);
-            let o0 = vsimd::rotr_u32x8(w & m0, 10);
-            let o1 = vsimd::rotr_u32x8(w & m1, 28);
-            let o2 = vsimd::rotr_u32x8(w & m2, 6);
-            let o3 = vsimd::rotr_u32x8(w & m3, 24);
-            let idx = vsimd::u32x8_as_u8x32(o0 | o1 | o2 | o3);
+            let idx = vsimd::u32x8_as_u8x32(vsimd::mulhi_u16_u32x8(w & m_ac, k_ac) | vsimd::mullo_i16_u32x8(w & m_bd, k_bd));
             let ge51 = vsimd::max_u8x32(idx, v51) - v51;
             let lt26 = vsimd::cmpeq_u8x32(vsimd::min_u8x32(idx, v25), idx);
-            let lut_idx = ge51 + (lt26 & v13);
-            vsimd::store_u8x32(dst, d_off, idx + vsimd::pshufb_u8x32(lut, lut_idx));
+            vsimd::store_u8x32(dst, d_off, idx + vsimd::pshufb_u8x32(lut, ge51 + (lt26 & v13)));
             s_off += 24;
             d_off += 32;
         }

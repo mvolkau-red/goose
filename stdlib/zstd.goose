@@ -1443,9 +1443,15 @@ fn zstd_dict_load(raw: const u8[:], dict: ZstdDict&) -> bool {
 
 // ---- Streaming Pull-Iterator Zstd Decoder (`ZstdDec` — 128 KiB L2-hot blocks, 0 materialization) ----
 
+const DEFAULT_MAX_WIN:   i64 = 8388608; // 8 MiB default window cap (explicit 5% unblock via `max_win`)
+const DEFAULT_MAX_RATIO: i64 = 512;     // 512:1 bomb guard after `RATIO_MIN_OUT` (kills 1032:1..66,000:1 bombs; `0` = disabled)
+const RATIO_MIN_OUT:     i64 = 65536;   // 64 KiB grace floor so tiny legitimate payloads never trip ratio
+
 struct ZstdDec {
     p:           i64        = 0,
     max_out:     i64        = 268435456,
+    max_win:     i64        = DEFAULT_MAX_WIN,
+    max_ratio:   i64        = DEFAULT_MAX_RATIO,
     total_out:   i64        = 0,
     in_frame:    bool       = false,
     has_cksum:   bool       = false,
@@ -1463,9 +1469,19 @@ struct ZstdDec {
     win:         u8[>..],
 }
 
-fn zstd_dec_init(d: ZstdDec&, max_out: i64 = 268435456) {
+pure inline fn zstd_ratio_exceeded(total_out: i64, src_len: i64, max_ratio: i64) -> bool {
+    if max_ratio <= 0 || total_out <= RATIO_MIN_OUT { return false; }
+    let in_sz = if src_len > 0 { src_len } else { 1 };
+    if in_sz > 9223372036854775807 / max_ratio { return false; }
+    return total_out > max_ratio * in_sz;
+}
+
+fn zstd_dec_init(d: ZstdDec&, max_out: i64 = 268435456,
+                 max_win: i64 = DEFAULT_MAX_WIN, max_ratio: i64 = DEFAULT_MAX_RATIO) {
     d.p = 0;
     d.max_out = if max_out < 0 { 0 } else { max_out };
+    d.max_win = if max_win < 0 { 0 } else { max_win };
+    d.max_ratio = if max_ratio < 0 { 0 } else { max_ratio };
     d.total_out = 0;
     d.in_frame = false;
     d.has_cksum = false;
@@ -1477,7 +1493,7 @@ fn zstd_dec_init(d: ZstdDec&, max_out: i64 = 268435456) {
     d.hist_base = 0;
     d.op = 0;
     d.done = false;
-    d.err = max_out < 0;
+    d.err = max_out < 0 || max_win < 0 || max_ratio < 0;
     d.fs.rep[0] = 1;
     d.fs.rep[1] = 4;
     d.fs.rep[2] = 8;
@@ -1605,7 +1621,12 @@ fn zstd_dec_start_frame(d: ZstdDec&, src: const u8[:], has_dict: bool, dict_id_e
             if fcs > 4026531840 { d.err = true; return -1, false, 0; }
             win_size = if fcs > 0 { fcs } else { MAX_BLOCK_SIZE };
         }
+        if d.max_win > 0 && win_size > d.max_win { d.err = true; return -1, false, 0; }
         if fcs >= 0 && fcs > d.max_out - d.total_out { d.err = true; return -1, false, 0; }
+        if fcs >= 0 && zstd_ratio_exceeded(d.total_out + fcs, src.len, d.max_ratio) {
+            d.err = true;
+            return -1, false, 0;
+        }
 
         d.fcs = fcs;
         d.win_size = win_size;
@@ -1674,6 +1695,10 @@ fn zstd_dec_decode_one_block(d: ZstdDec&, src: const u8[:]) -> i64, i64, i64 {
     let produced = d.op - blk_start;
     d.frame_out += produced;
     d.total_out += produced;
+    if zstd_ratio_exceeded(d.total_out, src.len, d.max_ratio) {
+        d.err = true;
+        return 0, 0, -1;
+    }
     if d.has_cksum && produced > 0 {
         xxh64_update(d.xxh, d.win[blk_start..d.op]);
     }
@@ -1743,11 +1768,13 @@ fn zstd_dec_next(d: ZstdDec&, src: const u8[:]) -> i64, i64, i64 {
 }
 
 // Decompresses one or more RFC 8878 Zstandard frames in `src` using `dict`, appending to `out`.
-fn decompress_with_dict(src: const u8[:], dict: const ZstdDict&, out: u8[>..]&, max_out: i64 = 268435456) -> bool {
+fn decompress_with_dict(src: const u8[:], dict: const ZstdDict&, out: u8[>..]&,
+                        max_out: i64 = 268435456, max_win: i64 = DEFAULT_MAX_WIN,
+                        max_ratio: i64 = DEFAULT_MAX_RATIO) -> bool {
     let orig_len = out.len;
     if max_out < orig_len || src.len < 4 { return false; }
     var d = ZstdDec { .. };
-    zstd_dec_init(d, max_out - orig_len);
+    zstd_dec_init(d, max_out - orig_len, max_win, max_ratio);
     loop {
         let s, e, st = zstd_dec_next_dict(d, src, dict);
         if st < 0 { out.resize(orig_len, 0); return false; }
@@ -1757,11 +1784,12 @@ fn decompress_with_dict(src: const u8[:], dict: const ZstdDict&, out: u8[>..]&, 
 }
 
 // Decompresses one or more RFC 8878 Zstandard frames in `src`, appending to `out`.
-fn decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = 268435456) -> bool {
+fn decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = 268435456,
+              max_win: i64 = DEFAULT_MAX_WIN, max_ratio: i64 = DEFAULT_MAX_RATIO) -> bool {
     let orig_len = out.len;
     if max_out < orig_len || src.len < 4 { return false; }
     var d = ZstdDec { .. };
-    zstd_dec_init(d, max_out - orig_len);
+    zstd_dec_init(d, max_out - orig_len, max_win, max_ratio);
     loop {
         let s, e, st = zstd_dec_next(d, src);
         if st < 0 { out.resize(orig_len, 0); return false; }
@@ -1771,9 +1799,10 @@ fn decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = 268435456) -> bool
 }
 
 // Returning overload (NRVO): decompresses `src` into a fresh `u8[>..]`.
-fn decompress(src: const u8[:], max_out: i64 = 268435456) -> u8[>..], bool {
+fn decompress(src: const u8[:], max_out: i64 = 268435456,
+              max_win: i64 = DEFAULT_MAX_WIN, max_ratio: i64 = DEFAULT_MAX_RATIO) -> u8[>..], bool {
     var out: u8[>..] = [];
-    let ok = decompress(src, out, max_out);
+    let ok = decompress(src, out, max_out, max_win, max_ratio);
     return out, ok;
 }
 

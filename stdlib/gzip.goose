@@ -731,6 +731,9 @@ const FIX_DIST_TABLE: HuffTable = HuffTable {
     ],
 };
 
+const DEFAULT_MAX_RATIO: i64 = 512;   // 512:1 bomb guard after `RATIO_MIN_OUT` (kills 1032:1 DEFLATE bombs; `0` = disabled)
+const RATIO_MIN_OUT:     i64 = 65536; // 64 KiB grace floor so tiny legitimate payloads never trip ratio
+
 // Stateful pull-iterator decompressor with zero-`memset` 32 KiB + 128 KiB rolling window.
 struct GzipDec {
     br:         BitReader,
@@ -741,6 +744,7 @@ struct GzipDec {
     crc:        u32       = 0,
     total_out:  i64       = 0,
     max_out:    i64       = 67108864,
+    max_ratio:  i64       = DEFAULT_MAX_RATIO,
     member_out: i64       = 0,
     next_pos:   i64       = 0,
     stored_rem: i64       = 0,
@@ -751,9 +755,17 @@ struct GzipDec {
     buf:        u8[164160],
 }
 
-fn deflate_dec_init(d: GzipDec&, start_pos: i64 = 0, max_out: i64 = 67108864) {
+pure inline fn gzip_ratio_exceeded(total_out: i64, src_len: i64, max_ratio: i64) -> bool {
+    if max_ratio <= 0 || total_out <= RATIO_MIN_OUT { return false; }
+    let in_sz = if src_len > 0 { src_len } else { 1 };
+    if in_sz > 9223372036854775807 / max_ratio { return false; }
+    return total_out > max_ratio * in_sz;
+}
+
+fn deflate_dec_init(d: GzipDec&, start_pos: i64 = 0, max_out: i64 = 67108864,
+                    max_ratio: i64 = DEFAULT_MAX_RATIO) {
     d.br = BitReader { pos: start_pos };
-    d.mode = 0;
+    d.mode = if max_ratio < 0 { -1 } else { 0 };
     d.bfinal = 0;
     d.is_gzip = false;
     d.use_dyn = false;
@@ -762,6 +774,7 @@ fn deflate_dec_init(d: GzipDec&, start_pos: i64 = 0, max_out: i64 = 67108864) {
     d.member_out = 0;
     d.next_pos = 0;
     d.max_out = max_out;
+    d.max_ratio = if max_ratio < 0 { 0 } else { max_ratio };
     d.stored_rem = 0;
     d.win_len = 0;
     d.op = 0;
@@ -793,10 +806,11 @@ fn gzip_parse_member_hdr(src: const u8[:], start: i64) -> i64 {
     return pos;
 }
 
-fn gzip_dec_init(d: GzipDec&, src: const u8[:], max_out: i64 = 67108864) -> bool {
+fn gzip_dec_init(d: GzipDec&, src: const u8[:], max_out: i64 = 67108864,
+                 max_ratio: i64 = DEFAULT_MAX_RATIO) -> bool {
     let pos = gzip_parse_member_hdr(src, 0);
-    if pos < 0 { return false; }
-    deflate_dec_init(d, pos, max_out);
+    if pos < 0 || max_ratio < 0 { return false; }
+    deflate_dec_init(d, pos, max_out, max_ratio);
     d.is_gzip = true;
     return true;
 }
@@ -1107,6 +1121,10 @@ fn gzip_dec_next(d: GzipDec&, src: const u8[:]) -> i64, i64, i64 {
             }
             d.total_out += produced;
             d.member_out += produced;
+            if gzip_ratio_exceeded(d.total_out, src.len, d.max_ratio) {
+                d.mode = -1;
+                return 0, 0, -1;
+            }
         }
 
         if d.mode == 3 && d.is_gzip {
@@ -1135,10 +1153,11 @@ fn gzip_dec_next(d: GzipDec&, src: const u8[:]) -> i64, i64, i64 {
     }
 }
 
-fn deflate_decompress_from(src: const u8[:], br: BitReader&, out: u8[>..]&, max_out: i64) -> bool {
+fn deflate_decompress_from(src: const u8[:], br: BitReader&, out: u8[>..]&, max_out: i64,
+                           max_ratio: i64 = DEFAULT_MAX_RATIO) -> bool {
     let start_len = out.len;
     var d = GzipDec { .. };
-    deflate_dec_init(d, br.pos, max_out);
+    deflate_dec_init(d, br.pos, max_out, max_ratio);
     d.br = br;
     loop {
         let s, e, st = gzip_dec_next(d, src);
@@ -1151,16 +1170,18 @@ fn deflate_decompress_from(src: const u8[:], br: BitReader&, out: u8[>..]&, max_
     }
 }
 
-fn deflate_decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = 67108864) -> bool {
+fn deflate_decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = 67108864,
+                      max_ratio: i64 = DEFAULT_MAX_RATIO) -> bool {
     var br = BitReader {};
-    return deflate_decompress_from(src, br, out, max_out);
+    return deflate_decompress_from(src, br, out, max_out, max_ratio);
 }
 
 // Decompresses an RFC 1952 GZIP stream into `out` and verifies CRC-32 and ISIZE.
-fn decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = 67108864) -> bool {
+fn decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = 67108864,
+              max_ratio: i64 = DEFAULT_MAX_RATIO) -> bool {
     let start_len = out.len;
     var d = GzipDec { .. };
-    if !gzip_dec_init(d, src, max_out) { return false; }
+    if !gzip_dec_init(d, src, max_out, max_ratio) { return false; }
     loop {
         let s, e, st = gzip_dec_next(d, src);
         if st < 0 { out.resize(start_len, 0); return false; }

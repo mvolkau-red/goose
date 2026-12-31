@@ -47,6 +47,10 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #ifdef __has_include
+#if __has_include(<linux/filter.h>)
+#include <linux/filter.h>
+#define IOR_HAS_CBPF 1
+#endif
 #if __has_include(<linux/tls.h>)
 #include <linux/tls.h>
 #define IOR_HAS_KTLS 1
@@ -211,12 +215,41 @@ static uint32_t ior_nt_caps(void) {
     return c;
 }
 
-/* Allocates 2 MiB-aligned THP-backed fslab when >= 2 MiB (`1024 -> 2` pinned pages in `IORING_REGISTER_BUFFERS`). */
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+static int ior_no_thp(void) {
+    static int cached = -1;
+#if defined(__GNUC__) || defined(__clang__)
+    int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+#else
+    int v = cached;
+#endif
+    if (v < 0) {
+        const char *e = getenv("GOOSE_NO_THP");
+        v = (e && e[0] && !(e[0] == '0' && e[1] == 0)) ? 1 : 0;
+#if defined(__GNUC__) || defined(__clang__)
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+#else
+        cached = v;
+#endif
+    }
+    return v;
+}
+#endif
+
+/* Allocates 2 MiB-aligned THP-backed fslab when >= 2 MiB (`1024 -> 2` pinned pages in `IORING_REGISTER_BUFFERS`),
+   with `MADV_DONTFORK` (closes Linux fork()+O_DIRECT DMA CoW corruption) and `GOOSE_NO_THP` gate. */
 static uint8_t *ior_alloc_fslab(size_t fslab_bytes) {
     size_t align = (fslab_bytes >= (2u << 20)) ? (2u << 20) : 4096u;
     uint8_t *p = (uint8_t *)ior_aligned_alloc(align, fslab_bytes);
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (p && fslab_bytes >= (2u << 20)) (void)madvise(p, fslab_bytes, MADV_HUGEPAGE);
+#ifdef __linux__
+    if (p && fslab_bytes > 0) {
+#ifdef MADV_DONTFORK
+        (void)madvise(p, fslab_bytes, MADV_DONTFORK);
+#endif
+#ifdef MADV_HUGEPAGE
+        if (fslab_bytes >= (2u << 20) && !ior_no_thp()) (void)madvise(p, fslab_bytes, MADV_HUGEPAGE);
+#endif
+    }
 #endif
     return p;
 }
@@ -516,7 +549,8 @@ uint32_t goose_ior_copy_nt_crc32c(uint32_t init_crc, ior_bytes_mut dst, ior_byte
 #define IOR_SLOT_ACTIVE  1
 #define IOR_SLOT_CLOSING 2
 
-#define IOR_MAX_RINGS      64
+#define IOR_MAX_RINGS      256
+#define IOR_MAX_LISTENERS  8
 #define IOR_MAX_TIMERS     64
 #define IOR_MAX_FILEOPS    256
 #define IOR_MAX_SLOTS      65536
@@ -737,6 +771,7 @@ static int ior_tx_pool_load(ior_tx_pool *p, int64_t *hits, int64_t *fallbacks,
 #define IOR_WIN_ADDR_SZ      (sizeof(struct sockaddr_in) + 16)
 
 typedef struct ior_ring_s ior_ring;
+typedef struct ior_win_listener_s ior_win_listener;
 
 typedef struct {
     OVERLAPPED ov;
@@ -747,10 +782,11 @@ typedef struct {
 } ior_win_ov;
 
 typedef struct {
-    OVERLAPPED ov;
-    SOCKET     accept_sock;
-    uint8_t    in_flight;
-    uint8_t    addr_buf[IOR_WIN_ADDR_SZ * 2];
+    OVERLAPPED        ov;
+    ior_win_listener *lst;
+    SOCKET            accept_sock;
+    uint8_t           in_flight;
+    uint8_t           addr_buf[IOR_WIN_ADDR_SZ * 2];
 } ior_win_accept_ctx;
 
 typedef struct {
@@ -809,7 +845,7 @@ typedef struct {
     uint8_t    do_fsync;
 } ior_win_file_io;
 
-typedef struct {
+struct ior_win_listener_s {
     SOCKET         listen_sock;
     uint32_t       host_ip;
     uint16_t       port;
@@ -821,7 +857,7 @@ typedef struct {
     ior_win_accept_ctx accepts[IOR_WIN_ACCEPT_POOL];
     int            active;
     int            stopped;
-} ior_win_listener;
+};
 
 struct ior_ring_s {
     HANDLE            iocp;
@@ -849,6 +885,9 @@ struct ior_ring_s {
     int32_t           file_io_in_flight;
     ior_win_listener *listener;
     int               owns_listener;
+    ior_win_listener *extra_listeners[IOR_MAX_LISTENERS - 1];
+    int               n_extra_listeners;
+    uint8_t           owns_extra_mask;
     ior_timer         timers[IOR_MAX_TIMERS];
     ior_ev_item      *q;
     int32_t           q_count;
@@ -863,10 +902,11 @@ struct ior_ring_s {
     int64_t           st_tx_sp_fallbacks;
 };
 
+#define IOR_MAX_WIN_LISTENERS 64
 static SRWLOCK ior_mu = SRWLOCK_INIT;
 static int ior_wsa_ready = 0;
 static ior_ring *ior_rings[IOR_MAX_RINGS];
-static ior_win_listener ior_win_listeners[16];
+static ior_win_listener ior_win_listeners[IOR_MAX_WIN_LISTENERS];
 
 static void ior_win_q_push(ior_ring *r, int64_t k, int64_t s, int64_t g, int64_t a, int64_t l) {
     ior_evq_push(&r->q, &r->q_count, &r->q_cap, k, s, g, a, l);
@@ -1129,21 +1169,42 @@ int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_si
     return (int64_t)(ridx + 1);
 }
 
-static int ior_win_has_pending_io(ior_ring *r, ior_win_listener *owned_lst) {
+static int ior_win_has_pending_io(ior_ring *r, ior_win_listener **owned_lsts, int n_owned) {
     if (r->file_io_in_flight > 0) return 1;
     for (int32_t i = 0; i < r->max_slots; i++) {
         if (r->slots[i].rx_in_flight || r->slots[i].tx_in_flight) return 1;
     }
-    if (owned_lst) {
+    for (int k = 0; k < n_owned; k++) {
+        ior_win_listener *lst = owned_lsts[k];
+        if (!lst) continue;
         for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
-            if (owned_lst->accepts[i].in_flight) return 1;
+            if (lst->accepts[i].in_flight) return 1;
         }
     }
     return 0;
 }
 
+static void ior_win_detach_owned_listener(ior_win_listener *lst, ior_win_listener **owned_lsts, int *n_owned) {
+    owned_lsts[(*n_owned)++] = lst;
+    for (LONG i = 0; i < lst->n_workers; i++) {
+        ior_ring *wr = lst->workers[i];
+        if (!wr) continue;
+        if (wr->listener == lst) wr->listener = NULL;
+        for (int j = 0; j < wr->n_extra_listeners; j++) {
+            if (wr->extra_listeners[j] == lst) wr->extra_listeners[j] = NULL;
+        }
+    }
+    lst->n_workers = 0;
+    if (lst->listen_sock != INVALID_SOCKET) {
+        CancelIoEx((HANDLE)lst->listen_sock, NULL);
+        closesocket(lst->listen_sock);
+        lst->listen_sock = INVALID_SOCKET;
+    }
+}
+
 void goose_ior_ring_free(int64_t h) {
-    ior_win_listener *owned_lst = NULL;
+    ior_win_listener *owned_lsts[IOR_MAX_LISTENERS];
+    int n_owned = 0;
     AcquireSRWLockExclusive(&ior_mu);
     ior_ring *r = ior_get(h);
     if (!r) { ReleaseSRWLockExclusive(&ior_mu); return; }
@@ -1156,16 +1217,7 @@ void goose_ior_ring_free(int64_t h) {
     if (r->listener) {
         ior_win_listener *lst = r->listener;
         if (r->owns_listener) {
-            owned_lst = lst;
-            for (LONG i = 0; i < lst->n_workers; i++) {
-                if (lst->workers[i]) lst->workers[i]->listener = NULL;
-            }
-            lst->n_workers = 0;
-            if (lst->listen_sock != INVALID_SOCKET) {
-                CancelIoEx((HANDLE)lst->listen_sock, NULL);
-                closesocket(lst->listen_sock);
-                lst->listen_sock = INVALID_SOCKET;
-            }
+            ior_win_detach_owned_listener(lst, owned_lsts, &n_owned);
         } else {
             for (LONG i = 0; i < lst->n_workers; i++) {
                 if (lst->workers[i] == r) {
@@ -1176,6 +1228,23 @@ void goose_ior_ring_free(int64_t h) {
             r->listener = NULL;
         }
     }
+    for (int k = 0; k < r->n_extra_listeners; k++) {
+        ior_win_listener *lst = r->extra_listeners[k];
+        if (!lst) continue;
+        if (r->owns_extra_mask & (uint8_t)(1u << k)) {
+            ior_win_detach_owned_listener(lst, owned_lsts, &n_owned);
+        } else {
+            for (LONG i = 0; i < lst->n_workers; i++) {
+                if (lst->workers[i] == r) {
+                    lst->workers[i] = lst->workers[--lst->n_workers];
+                    break;
+                }
+            }
+        }
+        r->extra_listeners[k] = NULL;
+    }
+    r->n_extra_listeners = 0;
+    r->owns_extra_mask = 0;
     ReleaseSRWLockExclusive(&ior_mu);
 
     /* Cancel and close all active sockets, then drain all in-flight OVERLAPPEDs before freeing memory. */
@@ -1187,7 +1256,7 @@ void goose_ior_ring_free(int64_t h) {
         }
     }
     for (int attempt = 0; attempt < 256; attempt++) {
-        int pending = ior_win_has_pending_io(r, owned_lst);
+        int pending = ior_win_has_pending_io(r, owned_lsts, n_owned);
         OVERLAPPED_ENTRY entries[64];
         ULONG removed = 0;
         BOOL ok = GetQueuedCompletionStatusEx(r->iocp, entries, 64, &removed, pending ? 20 : 0, FALSE);
@@ -1208,7 +1277,7 @@ void goose_ior_ring_free(int64_t h) {
                 if (r->file_io_in_flight > 0) r->file_io_in_flight--;
                 if (fio->own_buf && fio->buf) ior_aligned_free(fio->buf);
                 free(fio);
-            } else if (key == IOR_WIN_KEY_ACCEPT && ov && owned_lst) {
+            } else if (key == IOR_WIN_KEY_ACCEPT && ov && n_owned > 0) {
                 ior_win_accept_ctx *ac = (ior_win_accept_ctx *)ov;
                 ac->in_flight = 0;
                 if (ac->accept_sock != INVALID_SOCKET) {
@@ -1224,15 +1293,18 @@ void goose_ior_ring_free(int64_t h) {
             }
         }
     }
-    if (owned_lst) {
+    if (n_owned > 0) {
         AcquireSRWLockExclusive(&ior_mu);
-        for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
-            if (owned_lst->accepts[i].accept_sock != INVALID_SOCKET) {
-                closesocket(owned_lst->accepts[i].accept_sock);
-                owned_lst->accepts[i].accept_sock = INVALID_SOCKET;
+        for (int k = 0; k < n_owned; k++) {
+            ior_win_listener *ol = owned_lsts[k];
+            for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
+                if (ol->accepts[i].accept_sock != INVALID_SOCKET) {
+                    closesocket(ol->accepts[i].accept_sock);
+                    ol->accepts[i].accept_sock = INVALID_SOCKET;
+                }
             }
+            ol->active = 0;
         }
-        owned_lst->active = 0;
         ReleaseSRWLockExclusive(&ior_mu);
     }
     for (int32_t i = 0; i < r->max_slots; i++) {
@@ -1253,9 +1325,8 @@ void goose_ior_ring_free(int64_t h) {
     free(r);
 }
 
-int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
-    ior_ring *r = ior_get(h);
-    if (!r || r->listener || port < 0 || port > 65535 || host.len < 0 || host.len >= 64 || (host.len > 0 && !host.data)) return -1;
+static int64_t ior_win_listen_impl(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport, int is_extra) {
+    if (port < 0 || port > 65535 || host.len < 0 || host.len >= 64 || (host.len > 0 && !host.data)) return -1;
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -1269,8 +1340,13 @@ int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reusep
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     }
     AcquireSRWLockExclusive(&ior_mu);
+    ior_ring *r = ior_get(h);
+    if (!r) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
+    if (is_extra < 0) is_extra = (r->listener != NULL) ? 1 : 0;
+    if (!is_extra && r->listener) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
+    if (is_extra && r->n_extra_listeners >= IOR_MAX_LISTENERS - 1) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
     if (reuseport && port > 0) {
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < IOR_MAX_WIN_LISTENERS; i++) {
             ior_win_listener *lst = &ior_win_listeners[i];
             if (lst->active && !lst->stopped && lst->listen_sock != INVALID_SOCKET &&
                 lst->port == (uint16_t)port && lst->host_ip == addr.sin_addr.s_addr) {
@@ -1279,8 +1355,12 @@ int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reusep
                     return -1;
                 }
                 lst->workers[lst->n_workers++] = r;
-                r->listener = lst;
-                r->owns_listener = 0;
+                if (is_extra) {
+                    r->extra_listeners[r->n_extra_listeners++] = lst;
+                } else {
+                    r->listener = lst;
+                    r->owns_listener = 0;
+                }
                 SOCKET ls = lst->listen_sock;
                 ReleaseSRWLockExclusive(&ior_mu);
                 return (int64_t)ls;
@@ -1288,7 +1368,7 @@ int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reusep
         }
     }
     int lslot = -1;
-    for (int i = 0; i < 16; i++) if (!ior_win_listeners[i].active) { lslot = i; break; }
+    for (int i = 0; i < IOR_MAX_WIN_LISTENERS; i++) if (!ior_win_listeners[i].active) { lslot = i; break; }
     if (lslot < 0) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
     SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (s == INVALID_SOCKET) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
@@ -1330,13 +1410,24 @@ int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reusep
     lst->n_workers = 1;
     lst->active = 1;
     for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
+        lst->accepts[i].lst = lst;
         lst->accepts[i].accept_sock = INVALID_SOCKET;
         ior_win_post_accept(lst, &lst->accepts[i]);
     }
-    r->listener = lst;
-    r->owns_listener = 1;
+    if (is_extra) {
+        int idx = r->n_extra_listeners++;
+        r->extra_listeners[idx] = lst;
+        r->owns_extra_mask |= (uint8_t)(1u << idx);
+    } else {
+        r->listener = lst;
+        r->owns_listener = 1;
+    }
     ReleaseSRWLockExclusive(&ior_mu);
     return (int64_t)s;
+}
+
+int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
+    return ior_win_listen_impl(h, host, port, reuseport, 0);
 }
 
 uint8_t goose_ior_adopt_listen(int64_t h, int64_t listen_fd) {
@@ -1344,20 +1435,41 @@ uint8_t goose_ior_adopt_listen(int64_t h, int64_t listen_fd) {
     return 0;
 }
 
+int64_t goose_ior_add_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
+    return ior_win_listen_impl(h, host, port, reuseport, -1);
+}
+
+uint8_t goose_ior_attach_reuseport_cbpf(int64_t fd, int64_t n_workers) {
+    (void)fd; (void)n_workers;
+    return 0;
+}
+
 uint8_t goose_ior_stop_accept(int64_t h) {
     AcquireSRWLockExclusive(&ior_mu);
     ior_ring *r = ior_get(h);
-    if (!r || !r->listener) {
+    if (!r || (!r->listener && r->n_extra_listeners == 0)) {
         ReleaseSRWLockExclusive(&ior_mu);
         return 0;
     }
-    ior_win_listener *lst = r->listener;
-    /* Keep lst->active = 1 until goose_ior_ring_free drains all in-flight AcceptEx OVERLAPPEDs! */
-    lst->stopped = 1;
-    if (r->owns_listener && lst->listen_sock != INVALID_SOCKET) {
-        CancelIoEx((HANDLE)lst->listen_sock, NULL);
-        closesocket(lst->listen_sock);
-        lst->listen_sock = INVALID_SOCKET;
+    if (r->listener) {
+        ior_win_listener *lst = r->listener;
+        /* Keep lst->active = 1 until goose_ior_ring_free drains all in-flight AcceptEx OVERLAPPEDs! */
+        lst->stopped = 1;
+        if (r->owns_listener && lst->listen_sock != INVALID_SOCKET) {
+            CancelIoEx((HANDLE)lst->listen_sock, NULL);
+            closesocket(lst->listen_sock);
+            lst->listen_sock = INVALID_SOCKET;
+        }
+    }
+    for (int k = 0; k < r->n_extra_listeners; k++) {
+        ior_win_listener *lst = r->extra_listeners[k];
+        if (!lst) continue;
+        lst->stopped = 1;
+        if ((r->owns_extra_mask & (uint8_t)(1u << k)) && lst->listen_sock != INVALID_SOCKET) {
+            CancelIoEx((HANDLE)lst->listen_sock, NULL);
+            closesocket(lst->listen_sock);
+            lst->listen_sock = INVALID_SOCKET;
+        }
     }
     ReleaseSRWLockExclusive(&ior_mu);
     return 1;
@@ -2068,11 +2180,21 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
     if (!r) return -1;
     int64_t nev = 0;
     ior_win_drain_q(r, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev);
-    if (r->owns_listener && r->listener && r->listener->active) {
+    AcquireSRWLockShared(&ior_mu);
+    if (r->owns_listener && r->listener && r->listener->active && !r->listener->stopped) {
         for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
             if (!r->listener->accepts[i].in_flight) ior_win_post_accept(r->listener, &r->listener->accepts[i]);
         }
     }
+    for (int k = 0; k < r->n_extra_listeners; k++) {
+        ior_win_listener *el = r->extra_listeners[k];
+        if ((r->owns_extra_mask & (uint8_t)(1u << k)) && el && el->active && !el->stopped) {
+            for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
+                if (!el->accepts[i].in_flight) ior_win_post_accept(el, &el->accepts[i]);
+            }
+        }
+    }
+    ReleaseSRWLockShared(&ior_mu);
 
     uint64_t now = ior_now_ms();
     DWORD wait_ms = timeout_ms < 0 ? INFINITE : (DWORD)(timeout_ms > 60000 ? 60000 : timeout_ms);
@@ -2204,9 +2326,10 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
             ior_win_adopt_client(r, cfd, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev);
             continue;
         }
-        if (key == IOR_WIN_KEY_ACCEPT && ov && r->listener) {
-            ior_win_listener *lst = r->listener;
+        if (key == IOR_WIN_KEY_ACCEPT && ov) {
             ior_win_accept_ctx *ac = (ior_win_accept_ctx *)ov;
+            ior_win_listener *lst = ac->lst ? ac->lst : r->listener;
+            if (!lst) { continue; }
             ac->in_flight = 0;
             SOCKET cfd = ac->accept_sock;
             ac->accept_sock = INVALID_SOCKET;
@@ -2623,6 +2746,8 @@ typedef struct {
 typedef struct {
     int             backend;
     int             listen_fd;
+    int             extra_listen_fds[IOR_MAX_LISTENERS - 1];
+    int             n_extra_listeners;
     int             wake_fd;
     int             wake_wfd;     /* POSIX self-pipe write end (non-Linux) */
     uint64_t        wake_buf;
@@ -2655,8 +2780,8 @@ typedef struct {
     int32_t         poll_cap;
 #ifdef IOR_HAS_URING_PROACTOR
     ior_uring_hw    u;
-    int             accept_armed;
-    int             accept_rearm;
+    uint8_t         accept_armed_mask;
+    uint8_t         accept_rearm_mask;
     int             any_recv_rearm;
     int             any_close_rearm;
     int32_t         recv_rearm_q[1024];
@@ -2785,20 +2910,27 @@ static inline void ior_u_commit(ior_uring_hw *u, uint32_t new_tail) {
     atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, new_tail, memory_order_release);
 }
 
-static int ior_u_arm_accept(ior_ring *r) {
-    if (r->listen_fd < 0) return 0;
+static int ior_u_arm_accept_idx(ior_ring *r, int li) {
+    int lfd = (li == 0) ? r->listen_fd
+              : (li > 0 && li < IOR_MAX_LISTENERS ? r->extra_listen_fds[li - 1] : -1);
+    if (lfd < 0) return 0;
     uint32_t t = 0;
     if (!ior_u_reserve_sqes(&r->u, 1, &t)) return 0;
     struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
     sqe->opcode = IORING_OP_ACCEPT;
-    sqe->fd = r->listen_fd;
+    sqe->fd = lfd;
     sqe->ioprio = IORING_ACCEPT_MULTISHOT;
     sqe->file_index = r->keep_fd ? 0u : IORING_FILE_INDEX_ALLOC;
-    sqe->user_data = ior_pack_ud(IOR_UD_ACCEPT, 0, 0);
+    sqe->user_data = ior_pack_ud(IOR_UD_ACCEPT, (uint32_t)li, 0);
     ior_u_commit(&r->u, t + 1);
-    r->accept_armed = 1;
-    r->accept_rearm = 0;
+    uint8_t bit = (uint8_t)(1u << li);
+    r->accept_armed_mask |= bit;
+    r->accept_rearm_mask &= (uint8_t)(~bit);
     return 1;
+}
+
+static int ior_u_arm_accept(ior_ring *r) {
+    return ior_u_arm_accept_idx(r, 0);
 }
 
 static int ior_u_arm_wake(ior_ring *r) {
@@ -3110,39 +3242,27 @@ static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
         close(fd);
         return 0;
     }
-    /* Auto-raise soft RLIMIT_NOFILE up to min(rlim_max, max_slots + 1024) so stock Linux
-       ulimit -Sn=1024 does not trigger -EMFILE in IORING_REGISTER_FILES and silently
-       downgrade io_uring to epoll! Clamp local `max_slots` (deferring `r->max_slots` update
-       until `ior_u_init` succeeds so epoll fallback keeps original slot capacity!). */
+    /* `ior_raise_nofile` already raised soft RLIMIT_NOFILE before `ior_u_init`; clamp local
+       `max_slots` if the hard limit still caps `IORING_REGISTER_FILES` (deferring `r->max_slots`
+       update until `ior_u_init` succeeds so epoll fallback keeps original slot capacity!). */
     int32_t clamped_slots = 0;
     {
         struct rlimit rl;
-        if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-            rlim_t want = (rlim_t)max_slots + 1024u;
-            if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want &&
-                (rl.rlim_max == RLIM_INFINITY || rl.rlim_cur < rl.rlim_max)) {
-                rlim_t target = (rl.rlim_max == RLIM_INFINITY || want <= rl.rlim_max) ? want : rl.rlim_max;
-                struct rlimit nrl;
-                nrl.rlim_cur = target;
-                nrl.rlim_max = rl.rlim_max;
-                if (setrlimit(RLIMIT_NOFILE, &nrl) == 0) rl.rlim_cur = target;
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (rlim_t)max_slots >= rl.rlim_cur) {
+            if (rl.rlim_cur <= 16u) {
+                munmap(sqes, sqes_sz);
+                if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz);
+                munmap(sq_ptr, sring_sz);
+                close(fd);
+                return 0;
             }
-            if (rl.rlim_cur != RLIM_INFINITY && (rlim_t)max_slots >= rl.rlim_cur) {
-                if (rl.rlim_cur <= 16u) {
-                    munmap(sqes, sqes_sz);
-                    if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz);
-                    munmap(sq_ptr, sring_sz);
-                    close(fd);
-                    return 0;
-                }
-                int32_t clamped = (rl.rlim_cur > 64u) ? (int32_t)(rl.rlim_cur - 64u) : (int32_t)(rl.rlim_cur - 1u);
-                if (clamped < 16) clamped = (int32_t)(rl.rlim_cur - 1u);
-                if (clamped < max_slots) {
-                    fprintf(stderr, "io_ring: RLIMIT_NOFILE soft=%llu caps IORING_REGISTER_FILES %d->%d (raise ulimit -n)\n",
-                            (unsigned long long)rl.rlim_cur, max_slots, clamped);
-                    max_slots = clamped;
-                    clamped_slots = clamped;
-                }
+            int32_t clamped = (rl.rlim_cur > 64u) ? (int32_t)(rl.rlim_cur - 64u) : (int32_t)(rl.rlim_cur - 1u);
+            if (clamped < 16) clamped = (int32_t)(rl.rlim_cur - 1u);
+            if (clamped < max_slots) {
+                fprintf(stderr, "io_ring: RLIMIT_NOFILE soft=%llu caps IORING_REGISTER_FILES %d->%d (raise ulimit -n)\n",
+                        (unsigned long long)rl.rlim_cur, max_slots, clamped);
+                max_slots = clamped;
+                clamped_slots = clamped;
             }
         }
     }
@@ -3292,7 +3412,7 @@ static int32_t ior_round_pow2(int64_t n) {
 static void ior_raise_nofile(int32_t max_slots) {
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
-    rlim_t want = (rlim_t)max_slots + 1024u;
+    rlim_t want = (rlim_t)max_slots + 2048u;
     if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want &&
         (rl.rlim_max == RLIM_INFINITY || rl.rlim_cur < rl.rlim_max)) {
         rlim_t target = (rl.rlim_max == RLIM_INFINITY || want <= rl.rlim_max) ? want : rl.rlim_max;
@@ -3323,6 +3443,8 @@ int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_si
     ior_ring *r = (ior_ring *)calloc(1, sizeof(ior_ring));
     if (!r) { pthread_mutex_unlock(&ior_mu); return -1; }
     r->listen_fd = -1;
+    for (int li = 0; li < IOR_MAX_LISTENERS - 1; li++) r->extra_listen_fds[li] = -1;
+    r->n_extra_listeners = 0;
     r->tx_q_max = IOR_DEFAULT_TX_CAP;
     r->wake_fd = -1;
     r->wake_wfd = -1;
@@ -3420,6 +3542,9 @@ void goose_ior_ring_free(int64_t h) {
     if (r->epfd >= 0) close(r->epfd);
 #endif
     if (r->listen_fd >= 0) close(r->listen_fd);
+    for (int li = 0; li < r->n_extra_listeners; li++) {
+        if (r->extra_listen_fds[li] >= 0) close(r->extra_listen_fds[li]);
+    }
     if (r->wake_fd >= 0) close(r->wake_fd);
     if (r->wake_wfd >= 0) close(r->wake_wfd);
     for (int32_t i = 0; i < r->max_slots; i++) {
@@ -3448,17 +3573,22 @@ void goose_ior_ring_free(int64_t h) {
 static void ior_tune_tcp_sock(int s) {
     int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#if defined(__linux__) && defined(TCP_NOTSENT_LOWAT)
-    int lowat = 32768;
+#if (defined(__linux__) || defined(__APPLE__)) && defined(TCP_NOTSENT_LOWAT)
+    int lowat = 65536;
     setsockopt(s, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
 #endif
 }
 
-static int ior_register_listen(ior_ring *r, int s) {
-    r->listen_fd = s;
+static int ior_register_listen_idx(ior_ring *r, int s, int li) {
+    if (li == 0) r->listen_fd = s;
+    else if (li > 0 && li < IOR_MAX_LISTENERS) r->extra_listen_fds[li - 1] = s;
+    else return 0;
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
-        if (!ior_u_arm_accept(r)) { r->listen_fd = -1; return 0; }
+        if (!ior_u_arm_accept_idx(r, li)) {
+            if (li == 0) r->listen_fd = -1; else r->extra_listen_fds[li - 1] = -1;
+            return 0;
+        }
         return 1;
     }
 #endif
@@ -3467,17 +3597,23 @@ static int ior_register_listen(ior_ring *r, int s) {
         struct epoll_event ev;
         memset(&ev, 0, sizeof(ev));
         ev.events = EPOLLIN;
-        ev.data.u64 = ior_pack_ud(IOR_UD_ACCEPT, 0, 0);
-        if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, s, &ev) != 0) { r->listen_fd = -1; return 0; }
+        ev.data.u64 = ior_pack_ud(IOR_UD_ACCEPT, (uint32_t)li, 0);
+        if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, s, &ev) != 0) {
+            if (li == 0) r->listen_fd = -1; else r->extra_listen_fds[li - 1] = -1;
+            return 0;
+        }
         return 1;
     }
 #endif
     return 1;
 }
 
-int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
-    ior_ring *r = ior_get(h);
-    if (!r || r->listen_fd >= 0 || port < 0 || port > 65535 || host.len < 0 || host.len >= 64 || (host.len > 0 && !host.data)) return -1;
+static int ior_register_listen(ior_ring *r, int s) {
+    return ior_register_listen_idx(r, s, 0);
+}
+
+static int ior_bind_tcp_listener(ior_bytes host, int64_t port, uint8_t reuseport) {
+    if (port < 0 || port > 65535 || host.len < 0 || host.len >= 64 || (host.len > 0 && !host.data)) return -1;
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -1;
     int one = 1;
@@ -3504,12 +3640,56 @@ int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reusep
         close(s);
         return -1;
     }
+    return s;
+}
+
+int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
+    ior_ring *r = ior_get(h);
+    if (!r || r->listen_fd >= 0) return -1;
+    int s = ior_bind_tcp_listener(host, port, reuseport);
+    if (s < 0) return -1;
     if ((r->backend != IOR_BE_URING && !ior_set_nb(s)) || !ior_register_listen(r, s)) {
         close(s);
         r->listen_fd = -1;
         return -1;
     }
     return (int64_t)s;
+}
+
+/* Multi-Listener Single Worker Ring (up to 8 listeners on 1 io_ring per worker). */
+int64_t goose_ior_add_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
+    ior_ring *r = ior_get(h);
+    if (!r) return -1;
+    if (r->listen_fd < 0) return goose_ior_listen(h, host, port, reuseport);
+    if (r->n_extra_listeners >= IOR_MAX_LISTENERS - 1) return -1;
+    int s = ior_bind_tcp_listener(host, port, reuseport);
+    if (s < 0) return -1;
+    int li = 1 + r->n_extra_listeners;
+    if ((r->backend != IOR_BE_URING && !ior_set_nb(s)) || !ior_register_listen_idx(r, s, li)) {
+        close(s);
+        return -1;
+    }
+    r->n_extra_listeners++;
+    return (int64_t)s;
+}
+
+/* Opt-in 3-insn SO_ATTACH_REUSEPORT_CBPF (SKF_AD_CPU % n_workers) for bare-metal multi-core locality. */
+uint8_t goose_ior_attach_reuseport_cbpf(int64_t fd, int64_t n_workers) {
+#if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF) && defined(IOR_HAS_CBPF) && defined(SKF_AD_OFF) && defined(SKF_AD_CPU)
+    if (fd < 0 || n_workers <= 1 || n_workers > 65535) return 0;
+    struct sock_filter code[3] = {
+        { (uint16_t)(BPF_LD | BPF_W | BPF_ABS), 0, 0, (uint32_t)(SKF_AD_OFF + SKF_AD_CPU) },
+        { (uint16_t)(BPF_ALU | BPF_MOD | BPF_K), 0, 0, (uint32_t)n_workers },
+        { (uint16_t)(BPF_RET | BPF_A), 0, 0, 0 },
+    };
+    struct sock_fprog prog;
+    prog.len = 3;
+    prog.filter = code;
+    return setsockopt((int)fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &prog, sizeof(prog)) == 0 ? 1 : 0;
+#else
+    (void)fd; (void)n_workers;
+    return 0;
+#endif
 }
 
 uint8_t goose_ior_adopt_listen(int64_t h, int64_t listen_fd) {
@@ -3522,30 +3702,44 @@ uint8_t goose_ior_adopt_listen(int64_t h, int64_t listen_fd) {
 
 uint8_t goose_ior_stop_accept(int64_t h) {
     ior_ring *r = ior_get(h);
-    if (!r || r->listen_fd < 0) return 0;
-    int fd = r->listen_fd;
+    if (!r || (r->listen_fd < 0 && r->n_extra_listeners == 0)) return 0;
+    int fds[IOR_MAX_LISTENERS];
+    fds[0] = r->listen_fd;
     r->listen_fd = -1;
-    r->accept_rearm = 0;
-    r->accept_armed = 0;
-#ifdef IOR_HAS_URING_PROACTOR
-    if (r->backend == IOR_BE_URING) {
-        uint32_t t = 0;
-        if (ior_u_reserve_sqes(&r->u, 1, &t)) {
-            struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
-            sqe->opcode = IORING_OP_ASYNC_CANCEL;
-            sqe->addr = ior_pack_ud(IOR_UD_ACCEPT, 0, 0);
-            sqe->user_data = ior_pack_ud(IOR_UD_NONE, 0, 0);
-            ior_u_commit(&r->u, t + 1);
-            ior_u_flush(&r->u);
-        }
+    for (int k = 0; k < IOR_MAX_LISTENERS - 1; k++) {
+        fds[1 + k] = r->extra_listen_fds[k];
+        r->extra_listen_fds[k] = -1;
     }
+    r->n_extra_listeners = 0;
+#ifdef IOR_HAS_URING_PROACTOR
+    r->accept_rearm_mask = 0;
+    r->accept_armed_mask = 0;
+#endif
+    for (int li = 0; li < IOR_MAX_LISTENERS; li++) {
+        int fd = fds[li];
+        if (fd < 0) continue;
+#ifdef IOR_HAS_URING_PROACTOR
+        if (r->backend == IOR_BE_URING) {
+            uint32_t t = 0;
+            if (ior_u_reserve_sqes(&r->u, 1, &t)) {
+                struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
+                sqe->opcode = IORING_OP_ASYNC_CANCEL;
+                sqe->addr = ior_pack_ud(IOR_UD_ACCEPT, (uint32_t)li, 0);
+                sqe->user_data = ior_pack_ud(IOR_UD_NONE, 0, 0);
+                ior_u_commit(&r->u, t + 1);
+            }
+        }
 #endif
 #ifdef __linux__
-    if (r->backend == IOR_BE_EPOLL && r->epfd >= 0) {
-        epoll_ctl(r->epfd, EPOLL_CTL_DEL, fd, NULL);
-    }
+        if (r->backend == IOR_BE_EPOLL && r->epfd >= 0) {
+            epoll_ctl(r->epfd, EPOLL_CTL_DEL, fd, NULL);
+        }
 #endif
-    close(fd);
+        close(fd);
+    }
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) ior_u_flush(&r->u);
+#endif
     return 1;
 }
 
@@ -4629,7 +4823,10 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
     if (r->backend == IOR_BE_URING) {
         ior_uring_hw *u = &r->u;
         ior_u_pbuf_flush(u);
-        if (r->accept_rearm && !r->accept_armed) ior_u_arm_accept(r);
+        uint8_t need_rearm = (uint8_t)(r->accept_rearm_mask & (uint8_t)(~r->accept_armed_mask));
+        for (int li = 0; need_rearm && li < IOR_MAX_LISTENERS; li++) {
+            if (need_rearm & (uint8_t)(1u << li)) (void)ior_u_arm_accept_idx(r, li);
+        }
         int32_t tmp_rearm[1024];
         if (r->any_close_rearm) {
             int ovf = r->close_rearm_ovf;
@@ -4722,14 +4919,16 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
             int32_t slot = (int32_t)((cqe.user_data >> 4) & 0xFFFFFFu);
             uint64_t gen = cqe.user_data >> 28;
             if (op == IOR_UD_ACCEPT) {
+                int li = (slot >= 0 && slot < IOR_MAX_LISTENERS) ? slot : 0;
+                uint8_t lbit = (uint8_t)(1u << li);
                 if (!(cqe.flags & IORING_CQE_F_MORE)) {
-                    r->accept_armed = 0;
+                    r->accept_armed_mask &= (uint8_t)(~lbit);
                     if (cqe.res == -EBADF || cqe.res == -EINVAL || cqe.res == -ECANCELED) {
-                        r->accept_rearm = 0; /* fatal listener error; do not spin */
+                        r->accept_rearm_mask &= (uint8_t)(~lbit); /* fatal listener error; do not spin */
                     } else if (cqe.res == -ENFILE || cqe.res == -EMFILE || cqe.res == -ENOSPC || cqe.res == -EAGAIN) {
-                        r->accept_rearm = 1; /* defer until next close/wait instead of spinning */
+                        r->accept_rearm_mask |= lbit; /* defer until next close/wait instead of spinning */
                     } else {
-                        ior_u_arm_accept(r);
+                        ior_u_arm_accept_idx(r, li);
                     }
                 }
                 if (r->keep_fd && cqe.res >= 0) {
@@ -4753,7 +4952,6 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                         }
                     }
                     if (didx < 0) { close(cfd); continue; }
-                    ior_tune_tcp_sock(cfd);
                     (void)ior_set_nb(cfd);
                     struct io_uring_files_update up;
                     memset(&up, 0, sizeof(up));
@@ -4792,7 +4990,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                     ior_push_i64(ev_slots, didx);
                     ior_push_i64(ev_gens, sl->gen);
                     ior_push_i64(ev_aux, didx);
-                    ior_push_i64(ev_lens, 0);
+                    ior_push_i64(ev_lens, (int64_t)li);
                     nev++;
                 } else if (!r->keep_fd && cqe.res >= 0 && cqe.res < r->max_slots) {
                     int32_t didx = cqe.res;
@@ -4824,7 +5022,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                     ior_push_i64(ev_slots, didx);
                     ior_push_i64(ev_gens, sl->gen);
                     ior_push_i64(ev_aux, didx);
-                    ior_push_i64(ev_lens, 0);
+                    ior_push_i64(ev_lens, (int64_t)li);
                     nev++;
                 }
             } else if (op == IOR_UD_RECV) {
@@ -5087,8 +5285,12 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                 ior_push_i64(ev_lens, 0);
                 nev++;
             } else if (op == IOR_UD_ACCEPT) {
+                int li = (slot >= 0 && slot < IOR_MAX_LISTENERS) ? slot : 0;
+                int lfd = (li == 0) ? r->listen_fd
+                          : (li <= r->n_extra_listeners ? r->extra_listen_fds[li - 1] : -1);
+                if (lfd < 0) continue;
                 for (;;) {
-                    int cfd = accept4(r->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
                     if (cfd < 0) break;
                     if (r->slot_free_top <= 0) { close(cfd); break; }
                     int32_t sidx = r->slot_free[--r->slot_free_top];
@@ -5114,7 +5316,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                     ior_push_i64(ev_slots, sidx);
                     ior_push_i64(ev_gens, sl->gen);
                     ior_push_i64(ev_aux, cfd);
-                    ior_push_i64(ev_lens, 0);
+                    ior_push_i64(ev_lens, (int64_t)li);
                     nev++;
                 }
             } else if (op == IOR_UD_RECV && slot >= 0 && slot < r->max_slots) {
@@ -5209,7 +5411,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
 #endif
 
     /* Generic POSIX `poll()` fallback (macOS / BSD) with cached pollfd/map arrays. */
-    int32_t cap_p = r->max_slots + 2;
+    int32_t cap_p = r->max_slots + 1 + IOR_MAX_LISTENERS;
     if (r->poll_cap < cap_p) {
         struct pollfd *npf = (struct pollfd *)realloc(r->poll_fds, (size_t)cap_p * sizeof(struct pollfd));
         int32_t *npm = (int32_t *)realloc(r->poll_map, (size_t)cap_p * sizeof(int32_t));
@@ -5226,7 +5428,13 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
     int32_t *pmap = r->poll_map;
     int np = 0;
     if (r->wake_fd >= 0) { pfds[np].fd = r->wake_fd; pfds[np].events = POLLIN; pfds[np].revents = 0; pmap[np++] = -2; }
-    if (r->listen_fd >= 0) { pfds[np].fd = r->listen_fd; pfds[np].events = POLLIN; pfds[np].revents = 0; pmap[np++] = -1; }
+    if (r->listen_fd >= 0) { pfds[np].fd = r->listen_fd; pfds[np].events = POLLIN; pfds[np].revents = 0; pmap[np++] = -10; }
+    for (int li = 0; li < r->n_extra_listeners; li++) {
+        if (r->extra_listen_fds[li] >= 0) {
+            pfds[np].fd = r->extra_listen_fds[li]; pfds[np].events = POLLIN; pfds[np].revents = 0;
+            pmap[np++] = -11 - li;
+        }
+    }
     for (int32_t s = 0; s < r->max_slots; s++) {
         if (r->slots[s].state == IOR_SLOT_ACTIVE && r->slots[s].fd >= 0) {
             pfds[np].fd = r->slots[s].fd;
@@ -5251,9 +5459,13 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
             ior_push_i64(ev_kinds, IOR_EV_WAKE);
             ior_push_i64(ev_slots, -1); ior_push_i64(ev_gens, 0); ior_push_i64(ev_aux, 0); ior_push_i64(ev_lens, 0);
             nev++;
-        } else if (tag == -1) {
+        } else if (tag <= -10) {
+            int li = -10 - tag;
+            int lfd = (li == 0) ? r->listen_fd
+                      : (li > 0 && li <= r->n_extra_listeners ? r->extra_listen_fds[li - 1] : -1);
+            if (lfd < 0) continue;
             for (;;) {
-                int cfd = accept(r->listen_fd, NULL, NULL);
+                int cfd = accept(lfd, NULL, NULL);
                 if (cfd < 0) break;
                 if (!ior_set_nb(cfd) || r->slot_free_top <= 0) { close(cfd); break; }
                 ior_tune_tcp_sock(cfd);
@@ -5266,7 +5478,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                 sl->tx_in_flight = 0; sl->tx_after = IOR_AFTER_NONE; sl->want_write = 0;
                 ior_push_i64(ev_kinds, IOR_EV_ACCEPT);
                 ior_push_i64(ev_slots, sidx); ior_push_i64(ev_gens, sl->gen);
-                ior_push_i64(ev_aux, cfd); ior_push_i64(ev_lens, 0);
+                ior_push_i64(ev_aux, cfd); ior_push_i64(ev_lens, (int64_t)li);
                 nev++;
             }
         } else {
@@ -5382,8 +5594,7 @@ int64_t goose_ior_connect(int64_t h, ior_bytes host, int64_t port, int64_t timeo
     freeaddrinfo(res);
     if (cfd < 0) return -1;
 
-    int one = 1;
-    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    ior_tune_tcp_sock(cfd);
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
         if (r->listen_fd >= 0 && !r->alloc_range_set) { close(cfd); return -1; }

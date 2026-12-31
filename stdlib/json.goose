@@ -29,28 +29,87 @@ fn format_key(out: u8[>..]&, key: u8[:]) {
     out.append("\":");
 }
 
-// s with its quotes, backslashes and control characters escaped via `search::scan_fast`.
+const JSON_MAX_DEPTH: i64 = 128;
+
+// Helper emitting a single JSON escape sequence for `c` (`c < 0x20 || c == '"' || c == '\\'`).
+inline fn format_escape_byte(out: u8[>..]&, c: u8) {
+    if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
+    else if c == '\n' { out.append("\\n"); }
+    else if c == '\r' { out.append("\\r"); }
+    else if c == '\t' { out.append("\\t"); }
+    else if c == 8 { out.append("\\b"); }
+    else if c == 12 { out.append("\\f"); }
+    else {
+        out.append("\\u00");
+        out.push("0123456789abcdef"[c >> 4]);
+        out.push("0123456789abcdef"[c & 15]);
+    }
+}
+
+// Single-pass L1d-windowed AVX2 scan-and-flush JSON string escaper (`>= 32 B`, never shrinks `out` -> §5.1 safe!).
+simd fn format_escaped_simd(out: u8[>..]&, s: const u8[:]) {
+    let v_qt = vsimd::splat_u8x32('"');
+    let v_bs = vsimd::splat_u8x32('\\');
+    let v_1f = vsimd::splat_u8x32(0x1F);
+    var start: i64 = 0;
+    var i:     i64 = 0;
+    while i + 32 <= s.len {
+        let v = vsimd::load_u8x32(s, i);
+        let m_ctl = vsimd::cmpeq_u8x32(vsimd::min_u8x32(v, v_1f), v);
+        let mask = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v, v_qt))
+                 | vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(v, v_bs))
+                 | vsimd::movemask_u8x32(m_ctl);
+        if mask == 0 {
+            i += 32;
+            // Flush every 4 KiB while `s[start..i]` stays 100% L1d-hot (eliminates 2nd DRAM read!).
+            if i - start >= 4096 {
+                out.append(s[start..i]);
+                start = i;
+            }
+            continue;
+        }
+        var m = mask;
+        while m != 0 {
+            let hit = ctz(m);
+            let pos = i + hit;
+            if pos > start { out.append(s[start..pos]); }
+            format_escape_byte(out, s[pos]);
+            start = pos + 1;
+            m &= m - 1;
+        }
+        i += 32;
+        if i - start >= 4096 {
+            out.append(s[start..i]);
+            start = i;
+        }
+    }
+    while i < s.len {
+        let clean = search::scan_fast(search::LUT_JSON_ESC, s[i..]);
+        i += clean;
+        if i >= s.len { break; }
+        if i > start { out.append(s[start..i]); }
+        format_escape_byte(out, s[i]);
+        i += 1;
+        start = i;
+    }
+    if start < s.len { out.append(s[start..]); }
+}
+
+// s with its quotes, backslashes and control characters escaped (single-pass AVX2 copy-and-scan for >= 32 B).
 fn format_escaped(out: u8[>..]&, s: u8[:]) {
+    if s.len >= 32 {
+        format_escaped_simd(out, s);
+        return;
+    }
     var start: i64 = 0;
     var i:     i64 = 0;
     while i < s.len {
         let clean = search::scan_fast(search::LUT_JSON_ESC, s[i..]);
         i += clean;
         if i >= s.len { break; }
-        let c = s[i];
         out.append(s[start..i]);
         start = i + 1;
-        if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c == 8 { out.append("\\b"); }
-        else if c == 12 { out.append("\\f"); }
-        else {
-            out.append("\\u00");
-            out.push("0123456789abcdef"[c >> 4]);
-            out.push("0123456789abcdef"[c & 15]);
-        }
+        format_escape_byte(out, s[i]);
         i += 1;
     }
     out.append(s[start..]);
@@ -289,9 +348,11 @@ fn scan_structural(text: const u8[:], out: u32[>..]&) {
 }
 
 // Updates hybrid 64-bit bitset + overflow stack on a structural brace/bracket token.
-// Returns `1` when depth returns to 0, `-1` on mismatched closer, `0` to keep scanning.
-fn skip_step_delim(ch: u8, depth: i64&, brace_bits: u64&, deep_stack: u8[>..]&) -> i64 {
+// Returns `1` when depth returns to 0, `-1` on mismatched closer or depth > `max_depth`, `0` to keep scanning.
+fn skip_step_delim(ch: u8, depth: i64&, brace_bits: u64&, deep_stack: u8[>..]&,
+                   max_depth: i64 = JSON_MAX_DEPTH) -> i64 {
     if ch == '{' || ch == '[' {
+        if depth >= max_depth { return -1; }
         if depth < 64 {
             if ch == '{' { brace_bits |= (1 as u64) << (depth as! u64); }
             else { brace_bits &= ~((1 as u64) << (depth as! u64)); }
@@ -315,10 +376,9 @@ fn skip_step_delim(ch: u8, depth: i64&, brace_bits: u64&, deep_stack: u8[>..]&) 
 
 // Fast AVX2 + `clmul64` depth-0 JSON container (`{...}` or `[...]`) skipper (structural-only,
 // for trusted/pre-validated JSON via opt-in `json::skip_unchecked`):
-//   - Guards against out-of-string `\` (falling back to exact scalar scan) and supports arbitrary
-//     nesting depth (`>= 64` spills cleanly into `deep_stack` with 0 allocs for depth `< 64`).
-simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
-    if at < 0 || at >= text.len || (text[at] != '{' && text[at] != '[') { return -1; }
+//   - Guards against out-of-string `\` (falling back to exact scalar scan) and enforces `max_depth` (`JSON_MAX_DEPTH = 128`).
+simd fn skip_container_simd(text: const u8[:], at: i64, max_depth: i64 = JSON_MAX_DEPTH) -> i64 {
+    if at < 0 || at >= text.len || max_depth <= 0 || (text[at] != '{' && text[at] != '[') { return -1; }
     let lo_lut = vsimd::u8x32 { v: [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0
@@ -350,7 +410,7 @@ simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
         var br = vsimd::structural_mask64_avx2(text, off, lo_lut, hi_lut) & ~in_str;
         while br != 0 {
             let bit = ctz(br);
-            let st = skip_step_delim(text[off + bit], depth, brace_bits, deep_stack);
+            let st = skip_step_delim(text[off + bit], depth, brace_bits, deep_stack, max_depth);
             if st < 0 { return -1; }
             if st > 0 { return off + bit + 1; }
             br &= br - 1;
@@ -368,7 +428,7 @@ simd fn skip_container_simd(text: const u8[:], at: i64) -> i64 {
         } else if c == '"' {
             in_s = !in_s;
         } else if !in_s && (c == '{' || c == '[' || c == '}' || c == ']') {
-            let st = skip_step_delim(c, depth, brace_bits, deep_stack);
+            let st = skip_step_delim(c, depth, brace_bits, deep_stack, max_depth);
             if st < 0 { return -1; }
             if st > 0 { return off + 1; }
         }
@@ -382,7 +442,9 @@ fn skip_unchecked(r: Reader&) {
     if r.error.len > 0 { return; }
     let c = peek(r);
     if c == '{' || c == '[' {
-        let end = skip_container_simd(r.text, r.pos);
+        let rem_depth = JSON_MAX_DEPTH - r.depth;
+        if rem_depth <= 0 { fail(r, "max nesting depth exceeded"); return; }
+        let end = skip_container_simd(r.text, r.pos, rem_depth);
         if end < 0 { fail(r, "malformed container in skip_unchecked"); return; }
         r.pos = end;
         return;
@@ -852,6 +914,7 @@ fn parse(text: u8[:], doc: Node[>..]&, decoded: u8[>..]&) -> Node?, u8[>..] {
         last .= node;
         count++;
         if c == '{' || c == '[' {
+            if outer.len >= JSON_MAX_DEPTH { return parse_error("max nesting depth exceeded", pos); }
             outer.push(Open { node: parent, last: last, count: count, is_obj: is_obj });
             parent .= node;
             last .= null;
@@ -963,7 +1026,7 @@ fn as_string(n: Node?) -> const u8[:], bool {
 // meets malformed text records what it expected and where, and moves the
 // cursor to the end of the text, so that every read after it fails too and
 // every loop ends: the parser checks once, with `finish`, when it is done.
-struct Reader { text: const u8[:], pos: i64 = 0, error: const u8[:] = "", error_at: i64 = 0 }
+struct Reader { text: const u8[:], pos: i64 = 0, depth: i64 = 0, error: const u8[:] = "", error_at: i64 = 0 }
 
 fn reader(text: const u8[:]) -> Reader { Reader { text: text, .. } }
 
@@ -1080,20 +1143,23 @@ fn read_string(r: Reader&, scratch: u8[>..]&) -> const u8[:] {
 // a plain one.
 fn each_member<F>(r: Reader&) {
     if peek(r) != '{' { fail(r, "expected '{'"); return; }
+    if r.depth >= JSON_MAX_DEPTH { fail(r, "max nesting depth exceeded"); return; }
     r.pos++;
-    if peek(r) == '}' { r.pos++; return; }
+    r.depth++;
+    if peek(r) == '}' { r.pos++; r.depth--; return; }
     loop {
-        if peek(r) != '"' { fail(r, "expected a key"); return; }
+        if peek(r) != '"' { fail(r, "expected a key"); r.depth--; return; }
         let start = r.pos + 1;
         let end, escaped = scan_string(r.text, start);
-        if end < 0 || (escaped && !valid_escapes(r.text, start, end)) { fail(r, "bad string"); return; }
+        if end < 0 || (escaped && !valid_escapes(r.text, start, end)) { fail(r, "bad string"); r.depth--; return; }
         r.pos = end + 1;
-        if peek(r) != ':' { fail(r, "expected ':'"); return; }
+        if peek(r) != ':' { fail(r, "expected ':'"); r.depth--; return; }
         r.pos++;
         F(r.text[start..end]);
         let c = peek(r);
         if c == ',' { r.pos++; continue; }
         if c == '}' { r.pos++; } else { fail(r, "expected ',' or '}'"); }
+        r.depth--;
         return;
     }
 }
@@ -1102,45 +1168,51 @@ fn each_member<F>(r: Reader&) {
 // (zero allocation on the common unescaped key path).
 fn each_member_decoded<F>(r: Reader&) {
     if peek(r) != '{' { fail(r, "expected '{'"); return; }
+    if r.depth >= JSON_MAX_DEPTH { fail(r, "max nesting depth exceeded"); return; }
     r.pos++;
-    if peek(r) == '}' { r.pos++; return; }
+    r.depth++;
+    if peek(r) == '}' { r.pos++; r.depth--; return; }
     var kbuf: u8[>..] = [];
     loop {
-        if peek(r) != '"' { fail(r, "expected a key"); return; }
+        if peek(r) != '"' { fail(r, "expected a key"); r.depth--; return; }
         let start = r.pos + 1;
         let end, escaped = scan_string(r.text, start);
-        if end < 0 { fail(r, "bad string"); return; }
+        if end < 0 { fail(r, "bad string"); r.depth--; return; }
         if !escaped {
             r.pos = end + 1;
-            if peek(r) != ':' { fail(r, "expected ':'"); return; }
+            if peek(r) != ':' { fail(r, "expected ':'"); r.depth--; return; }
             r.pos++;
             F(r.text[start..end]);
         } else {
             kbuf.clear();
             let dec, ok = decode_string(r.text, start, end, kbuf);
-            if !ok { r.pos = start - 1; fail(r, "bad escape"); return; }
+            if !ok { r.pos = start - 1; fail(r, "bad escape"); r.depth--; return; }
             r.pos = end + 1;
-            if peek(r) != ':' { fail(r, "expected ':'"); return; }
+            if peek(r) != ':' { fail(r, "expected ':'"); r.depth--; return; }
             r.pos++;
             F(dec);
         }
-        if r.error.len > 0 { return; }
+        if r.error.len > 0 { r.depth--; return; }
         let c = peek(r);
         if c == ',' { r.pos++; continue; }
         if c == '}' { r.pos++; } else { fail(r, "expected ',' or '}'"); }
+        r.depth--;
         return;
     }
 }
 // F() for each element of the array at the cursor; F reads the element.
 fn each_element<F>(r: Reader&) {
     if peek(r) != '[' { fail(r, "expected '['"); return; }
+    if r.depth >= JSON_MAX_DEPTH { fail(r, "max nesting depth exceeded"); return; }
     r.pos++;
-    if peek(r) == ']' { r.pos++; return; }
+    r.depth++;
+    if peek(r) == ']' { r.pos++; r.depth--; return; }
     loop {
         F();
         let c = peek(r);
         if c == ',' { r.pos++; continue; }
         if c == ']' { r.pos++; } else { fail(r, "expected ',' or ']'"); }
+        r.depth--;
         return;
     }
 }
@@ -1176,6 +1248,7 @@ fn skip_value(r: Reader&) {
         }
         let c = peek(r);
         if c == '{' || c == '[' {
+            if r.depth + open.len >= JSON_MAX_DEPTH { fail(r, "max nesting depth exceeded"); return; }
             r.pos++;
             open.push(c == '{');
             if peek(r) != (if c == '{' { '}' } else { ']' }) {
@@ -1671,12 +1744,14 @@ fn decode_val<T>(s: StrictJson&, v: T&) {
         let unit = peek(s.r) == '"';
         if !unit {
             if peek(s.r) != '{' { fail(s.r, "expected a variant"); return; }
+            if s.r.depth >= JSON_MAX_DEPTH { fail(s.r, "max nesting depth exceeded"); return; }
             s.r.pos++;
+            s.r.depth++;
         }
         let name = read_string(s.r, scratch);
-        if s.r.error.len > 0 { return; }
+        if s.r.error.len > 0 { if !unit { s.r.depth--; } return; }
         if !unit {
-            if peek(s.r) != ':' { fail(s.r, "expected ':'"); return; }
+            if peek(s.r) != ':' { fail(s.r, "expected ':'"); s.r.depth--; return; }
             s.r.pos++;
         }
         var known = false;
@@ -1687,7 +1762,7 @@ fn decode_val<T>(s: StrictJson&, v: T&) {
                     var has_fields = false;
                     const for <M, A> in fields<V> { has_fields = true; }
                     if unit && has_fields { fail(s.r, "a variant with fields is an object"); return; }
-                    if !unit && !has_fields { fail(s.r, "unit variant must be a string"); return; }
+                    if !unit && !has_fields { fail(s.r, "unit variant must be a string"); s.r.depth--; return; }
                     var p = default<V>();
                     if !unit {
                         strict_push_member(s, N);
@@ -1699,9 +1774,12 @@ fn decode_val<T>(s: StrictJson&, v: T&) {
             },
             _ => {},
         };
-        if !known { fail(s.r, "unknown variant"); return; }
-        if !unit && s.r.error.len == 0 {
-            if peek(s.r) == '}' { s.r.pos++; } else { fail(s.r, "expected '}'"); }
+        if !known { fail(s.r, "unknown variant"); if !unit { s.r.depth--; } return; }
+        if !unit {
+            if s.r.error.len == 0 {
+                if peek(s.r) == '}' { s.r.pos++; } else { fail(s.r, "expected '}'"); }
+            }
+            s.r.depth--;
         }
     } else {
         decode_array(s, v);
@@ -1881,33 +1959,195 @@ root struct JsonbWork {
     ktmp:    u8[>..]         = [],
 }
 
+// Strictly validates RFC 8259 JSON syntax, `JSON_MAX_DEPTH = 128`, AND unique decoded keys
+// across EVERY object at EVERY nesting depth in O(N) worst-case time (zero O(K^2) DoS).
+fn validate_unique_keys(raw: const u8[:]) -> bool {
+    var r = reader(raw);
+    var open_is_obj:  bool[>..] = [];
+    var open_fid:     u32[>..]  = [];
+    var open_kbase:   i64[>..]  = [];
+    var open_sbase:   i64[>..]  = [];
+    var k_slab:       u8[>..]   = [];
+    var live_fid:     u32[>..]  = [];
+    var live_h:       u32[>..]  = [];
+    var live_off:     u32[>..]  = [];
+    var live_len:     u32[>..]  = [];
+    var tab_idx:      i32[>..]  = [];
+    tab_idx.resize(64, -1);
+    var tab_used:     i64 = 0;
+    var next_fid:     u32 = 1;
+    var member = false;
+
+    loop {
+        if member {
+            if peek(r) != '"' { return false; }
+            let start = r.pos + 1;
+            let end, escaped = scan_string(r.text, start);
+            if end < 0 { return false; }
+            let koff = k_slab.len;
+            if !escaped {
+                k_slab.append(r.text[start..end]);
+            } else {
+                let _, ok = decode_string(r.text, start, end, k_slab);
+                if !ok { return false; }
+            }
+            let klen = k_slab.len - koff;
+            let kslice = k_slab[koff..koff + klen];
+            let kh = jsonb_key_hash32(kslice);
+            let cur_fid = open_fid[open_fid.len - 1];
+            if tab_used * 2 >= tab_idx.len {
+                var ncap = tab_idx.len;
+                while live_fid.len * 4 >= ncap { ncap <<= 1; }
+                tab_idx.clear();
+                tab_idx.resize(ncap, -1);
+                tab_used = 0;
+                let nmask = ncap - 1;
+                for li in 0..live_fid.len {
+                    var sl: i64 = (live_h[li] ^ (live_fid[li] * 2654435761)) & (nmask as! u32);
+                    while tab_idx[sl] >= 0 { sl = (sl + 1) & nmask; }
+                    tab_idx[sl] = li as! i32;
+                    tab_used += 1;
+                }
+            }
+            let mask = tab_idx.len - 1;
+            var sl: i64 = (kh ^ (cur_fid * 2654435761)) & (mask as! u32);
+            while tab_idx[sl] >= 0 {
+                let li = tab_idx[sl] as i64;
+                if li < live_fid.len && live_fid[li] == cur_fid && live_h[li] == kh &&
+                   live_len[li] == klen {
+                    let lo: i64 = live_off[li];
+                    if k_slab[lo..lo + klen] == kslice { return false; }
+                }
+                sl = (sl + 1) & mask;
+            }
+            let new_li = live_fid.len;
+            live_fid.push(cur_fid);
+            live_h.push(kh);
+            live_off.push(koff as! u32);
+            live_len.push(klen as! u32);
+            tab_idx[sl] = new_li as! i32;
+            tab_used += 1;
+
+            r.pos = end + 1;
+            if peek(r) != ':' { return false; }
+            r.pos++;
+        }
+
+        let c = peek(r);
+        if c == '{' || c == '[' {
+            if open_is_obj.len >= JSON_MAX_DEPTH { return false; }
+            let is_o = c == '{';
+            r.pos++;
+            if peek(r) == (if is_o { '}' } else { ']' }) {
+                r.pos++;
+            } else {
+                open_is_obj.push(is_o);
+                open_fid.push(if is_o { next_fid } else { 0 });
+                if is_o { next_fid += 1; }
+                open_kbase.push(live_fid.len);
+                open_sbase.push(k_slab.len);
+                member = is_o;
+                continue;
+            }
+        } else if c == '"' {
+            let end, escaped = scan_string(r.text, r.pos + 1);
+            if end < 0 || (escaped && !valid_escapes(r.text, r.pos + 1, end)) { return false; }
+            r.pos = end + 1;
+        } else if c == 't' {
+            if r.pos + 4 <= r.text.len && load_le32(r.text, r.pos) == 0x65757274 { r.pos += 4; }
+            else { return false; }
+        } else if c == 'f' {
+            if r.pos + 5 <= r.text.len && load_le32(r.text, r.pos + 1) == 0x65736C61 { r.pos += 5; }
+            else { return false; }
+        } else if c == 'n' {
+            if r.pos + 4 <= r.text.len && load_le32(r.text, r.pos) == 0x6C6C756E { r.pos += 4; }
+            else { return false; }
+        } else if c == '-' || ascii::is_digit(c) {
+            let _ = read_number(r);
+            if r.error.len > 0 { return false; }
+        } else {
+            return false;
+        }
+
+        member = false;
+        loop {
+            if open_is_obj.len == 0 { return finish(r); }
+            let top = open_is_obj.len - 1;
+            let in_obj = open_is_obj[top];
+            let d = peek(r);
+            if d == ',' {
+                r.pos++;
+                member = in_obj;
+                break;
+            }
+            if d != (if in_obj { '}' } else { ']' }) { return false; }
+            r.pos++;
+            let kb = open_kbase[top];
+            let sb = open_sbase[top];
+            if live_fid.len > kb {
+                live_fid.resize(kb, 0);
+                live_h.resize(kb, 0);
+                live_off.resize(kb, 0);
+                live_len.resize(kb, 0);
+            }
+            if k_slab.len > sb { k_slab.resize(sb, 0); }
+            open_is_obj.pop();
+            open_fid.pop();
+            open_kbase.pop();
+            open_sbase.pop();
+        }
+    }
+}
+
+inline fn jsonb_kv_gt(k_slab: const u8[:], items: const JsonbObjKv[:], a: i64, b: i64) -> bool {
+    let ia = items[a];
+    let ib = items[b];
+    if ia.k_hash != ib.k_hash { return ia.k_hash > ib.k_hash; }
+    let cmp = binary::bytes_cmp(k_slab[ia.k_off..ia.k_off + ia.k_len],
+                                k_slab[ib.k_off..ib.k_off + ib.k_len]);
+    return cmp > 0 || (cmp == 0 && a > b);
+}
+
 // Emits a sorted-directory JSONB Object value from flat key/value slabs (`last-key-wins` on duplicate keys!).
 fn jsonb_emit_object(k_slab: const u8[:], v_slab: const u8[:], items: JsonbObjKv[:], out: u8[>..]&) -> bool {
-    // Sort by `(k_hash, key_bytes)` with stable last-occurrence preference via index tie-break.
+    // Guaranteed worst-case O(K log K) in-place Heapsort by `(k_hash, key_bytes, orig_idx)` (kills Shell-sort Theta(K^2) DoS!).
     var order: i64[>..] = [];
-    for i in 0..items.len { order.push(i); }
-    var gap = order.len >> 1;
-    while gap > 0 {
-        for i in gap..order.len {
-            let cur = order[i];
-            let ci = items[cur];
-            let ck = k_slab[ci.k_off..ci.k_off + ci.k_len];
-            var j = i;
-            while j >= gap {
-                let pv = order[j - gap];
-                let pi = items[pv];
-                var gt = false;
-                if pi.k_hash > ci.k_hash {
-                    gt = true;
-                } else if pi.k_hash == ci.k_hash {
-                    let cmp = binary::bytes_cmp(k_slab[pi.k_off..pi.k_off + pi.k_len], ck);
-                    if cmp > 0 || (cmp == 0 && pv > cur) { gt = true; }
+    let n = items.len;
+    for i in 0..n { order.push(i); }
+    if n > 1 {
+        var start = (n >> 1) - 1;
+        while start >= 0 {
+            var root = start;
+            loop {
+                let child = (root << 1) + 1;
+                if child >= n { break; }
+                var best = child;
+                if child + 1 < n && jsonb_kv_gt(k_slab, items, order[child + 1], order[child]) {
+                    best = child + 1;
                 }
-                if gt { order[j] = pv; j -= gap; } else { break; }
+                if !jsonb_kv_gt(k_slab, items, order[best], order[root]) { break; }
+                let tmp = order[root]; order[root] = order[best]; order[best] = tmp;
+                root = best;
             }
-            order[j] = cur;
+            start -= 1;
         }
-        gap >>= 1;
+        var end = n - 1;
+        while end > 0 {
+            let tmp = order[0]; order[0] = order[end]; order[end] = tmp;
+            var root: i64 = 0;
+            loop {
+                let child = (root << 1) + 1;
+                if child >= end { break; }
+                var best = child;
+                if child + 1 < end && jsonb_kv_gt(k_slab, items, order[child + 1], order[child]) {
+                    best = child + 1;
+                }
+                if !jsonb_kv_gt(k_slab, items, order[best], order[root]) { break; }
+                let sw = order[root]; order[root] = order[best]; order[best] = sw;
+                root = best;
+            }
+            end -= 1;
+        }
     }
     // Deduplicate equal keys (keeping the last occurrence in input order).
     var dedup: i64[>..] = [];

@@ -644,7 +644,7 @@ fn main() {
 
         // HTTP/2 Frame + HPACK HEADERS chunk-split equivalence
         var h2_hdr_blk: u8[>..] = [];
-        h2_hdr_blk.push(0x82); h2_hdr_blk.push(0x84); // :method GET, :path /
+        h2_hdr_blk.push(0x82); h2_hdr_blk.push(0x84); h2_hdr_blk.push(0x86); // :method GET, :path /, :scheme http
         var h2_wire: u8[>..] = [];
         http::h2_write_frame(h2_wire, http::H2_HEADERS, http::H2_FLAG_END_HEADERS | http::H2_FLAG_END_STREAM, 1, h2_hdr_blk[..]);
         let ok_eq_h2 = law::check_chunk_split_equiv(h2_wire[..], false, true) { inp, cuts, out =>

@@ -25,6 +25,8 @@ extern fn write_file(path: const u8[:], data: const u8[:]) -> bool = "gs_os_writ
 // All or nothing: a new file beside `path`, flushed to disk and renamed over it.
 extern fn write_file_atomic(path: const u8[:], data: const u8[:]) -> bool = "gs_os_write_file_atomic";
 extern fn append_file(path: const u8[:], data: const u8[:]) -> bool = "gs_os_append_file";
+// Durable atomic append (O_APPEND/FILE_APPEND_DATA + fsync/FlushFileBuffers + dir sync).
+extern fn append_file_sync(path: const u8[:], data: const u8[:]) -> bool = "gs_os_append_file_sync";
 extern fn file_exists(path: const u8[:]) -> bool = "gs_os_file_exists";    // a file, not a directory
 extern fn delete_file(path: const u8[:]) -> bool = "gs_os_remove_file";
 // Replaces `to`, if there is one, in a single step.

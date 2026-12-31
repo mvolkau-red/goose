@@ -764,6 +764,7 @@ GS_API int64_t gs_os_read_file_range(sl_u8 path, int64_t offset, int64_t max, gs
 GS_API uint8_t gs_os_write_file(sl_u8 path, sl_u8 data);
 GS_API uint8_t gs_os_write_file_atomic(sl_u8 path, sl_u8 data);
 GS_API uint8_t gs_os_append_file(sl_u8 path, sl_u8 data);
+GS_API uint8_t gs_os_append_file_sync(sl_u8 path, sl_u8 data);
 GS_API uint8_t gs_os_file_exists(sl_u8 path);
 GS_API uint8_t gs_os_remove_file(sl_u8 path);
 GS_API uint8_t gs_os_rename_file(sl_u8 from, sl_u8 to);
@@ -1493,6 +1494,18 @@ static GS_INLINE void gs_v32_sign_i8_sw(const void *a, const void *b, void *out)
     }
     memcpy(out, r, 32);
 }
+static GS_INLINE void gs_v32_mulhi_u16_sw(const void *a, const void *b, void *out) {
+    uint16_t pa[16], pb[16], r[16];
+    memcpy(pa, a, 32); memcpy(pb, b, 32);
+    for (int i = 0; i < 16; i++) r[i] = (uint16_t)(((uint32_t)pa[i] * (uint32_t)pb[i]) >> 16);
+    memcpy(out, r, 32);
+}
+static GS_INLINE void gs_v32_mullo_i16_sw(const void *a, const void *b, void *out) {
+    uint16_t pa[16], pb[16], r[16];
+    memcpy(pa, a, 32); memcpy(pb, b, 32);
+    for (int i = 0; i < 16; i++) r[i] = (uint16_t)((uint32_t)pa[i] * (uint32_t)pb[i]);
+    memcpy(out, r, 32);
+}
 
 #ifndef GS_RESTRICT
 #if defined(_MSC_VER)
@@ -1743,6 +1756,16 @@ static GS_TGT_AVX2 GS_INLINE void gs_v32_sign_i8_hw(const void *GS_RESTRICT a, c
     _mm256_storeu_si256((__m256i *)out,
                         _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)a),
                                          _mm256_loadu_si256((const __m256i *)b)));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_mulhi_u16_hw(const void *GS_RESTRICT a, const void *GS_RESTRICT b, void *GS_RESTRICT out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_mulhi_epu16(_mm256_loadu_si256((const __m256i *)a),
+                                           _mm256_loadu_si256((const __m256i *)b)));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_mullo_i16_hw(const void *GS_RESTRICT a, const void *GS_RESTRICT b, void *GS_RESTRICT out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_mullo_epi16(_mm256_loadu_si256((const __m256i *)a),
+                                           _mm256_loadu_si256((const __m256i *)b)));
 }
 static GS_TGT_AVX2 GS_INLINE void gs_v32_unpacklo_u32_hw(const void *GS_RESTRICT a, const void *GS_RESTRICT b, void *GS_RESTRICT out) {
     _mm256_storeu_si256((__m256i *)out,
@@ -2081,6 +2104,13 @@ static GS_INLINE v128_t gs_w_sign_i8_16(v128_t va, v128_t vb) {
     return wasm_v128_or(wasm_v128_and(va, gt), wasm_v128_and(wasm_i8x16_neg(va), lt));
 }
 GS_W2_BIN(gs_v32_sign_i8_hw, gs_w_sign_i8_16)
+static GS_INLINE v128_t gs_w_mulhi_u16_8(v128_t va, v128_t vb) {
+    v128_t lo = wasm_i32x4_mul(wasm_u32x4_extend_low_u16x8(va), wasm_u32x4_extend_low_u16x8(vb));
+    v128_t hi = wasm_i32x4_mul(wasm_u32x4_extend_high_u16x8(va), wasm_u32x4_extend_high_u16x8(vb));
+    return wasm_i16x8_shuffle(lo, hi, 1, 3, 5, 7, 9, 11, 13, 15);
+}
+GS_W2_BIN(gs_v32_mulhi_u16_hw, gs_w_mulhi_u16_8)
+GS_W2_BIN(gs_v32_mullo_i16_hw, wasm_i16x8_mul)
 #undef GS_W2_BIN
 #endif
 
@@ -2134,6 +2164,8 @@ GS_W2_BIN(gs_v32_sign_i8_hw, gs_w_sign_i8_16)
 #define gs_v32_madd_i16(a, b, o) GS_SIMD_CAT(gs_v32_madd_i16_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_maddubs_u8_i8(a, b, o) GS_SIMD_CAT(gs_v32_maddubs_u8_i8_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_sign_i8(a, b, o) GS_SIMD_CAT(gs_v32_sign_i8_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_mulhi_u16(a, b, o) GS_SIMD_CAT(gs_v32_mulhi_u16_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_mullo_i16(a, b, o) GS_SIMD_CAT(gs_v32_mullo_i16_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_unpacklo_u32(a, b, o) GS_SIMD_CAT(gs_v32_unpacklo_u32_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_unpackhi_u32(a, b, o) GS_SIMD_CAT(gs_v32_unpackhi_u32_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_unpacklo_u64(a, b, o) GS_SIMD_CAT(gs_v32_unpacklo_u64_, GS_SIMD_AVX2_MODE)((a), (b), (o))

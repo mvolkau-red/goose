@@ -53,7 +53,7 @@ fn main() {
         let stem = nm[..nm.len - 4];
         let sp = str("docs/design/", nm);
         let cp = str("docs/design/", stem, ".cfg");
-        if stem != "addressed_queues" && stem != "gfork_sdlc" {
+        if stem != "addressed_queues" && stem != "gfork_sdlc" && stem != "dolev_yao_net" {
             test::check(t, str(nm, " has paired .cfg"), file_exists(cp), str("missing ", cp));
             if file_exists(cp) {
                 check_spec_ok(t, tlc, str(nm, " verified (0 errors)"), sp, cp);

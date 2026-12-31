@@ -838,8 +838,8 @@ fn sdlc_flush_inbox(root_dir: const u8[:]) -> i64, bool {
         var gdir: u8[>..] = [];
         fs::join(gdir, root_dir, ".gfork");
         let _ = fs::make_dirs(gdir[..]);
-        // Race-free O_APPEND: concurrent flushers never clobber each other's events!
-        if !append_file(log_p[..], delta[..]) { return 0, false; }
+        // M1 Dan Luu durability fix: atomic O_APPEND/FILE_APPEND_DATA + fsync + dir-sync BEFORE inbox unlink!
+        if !append_file_sync(log_p[..], delta[..]) { return 0, false; }
     }
     for di in 0..csr::csr_len(to_del) { let _ = delete_file(csr::csr_get(to_del, di)); }
     return flushed, !bad_inbox;

@@ -616,79 +616,12 @@ fn parse_dec_i64(s: const u8[:]) -> i64, bool {
     return v, true;
 }
 
-// RFC 9112 §7.1 strict chunk-size line parser:
-// - forbids leading OWS before chunk-size hex digits
-// - forbids bare CR/LF and CTLs in chunk-ext
-// - permits optional BWS (SP/HTAB) only before `;` chunk-ext delimiter
-pure fn parse_chunk_size_line(line: const u8[:]) -> i64, bool {
-    if line.len == 0 || has_cr_or_lf(line) { return 0, false; }
-    let semi = find_byte(line, ';');
-    let sz_raw = if semi >= 0 { line[..semi] } else { line };
-    if semi >= 0 && !is_valid_header_value(line[semi + 1..]) { return 0, false; }
-    if sz_raw.len == 0 || ascii::hex_value(sz_raw[0]) < 0 { return 0, false; }
-    let sz_s = if semi >= 0 { trim_ht_sp_right(sz_raw) } else { sz_raw };
-    if sz_s.len == 0 || sz_s.len > 15 { return 0, false; }
-    var sz: i64 = 0;
-    for b in sz_s {
-        let d = ascii::hex_value(b);
-        if d < 0 { return 0, false; }
-        sz = (sz << 4) | d;
-    }
-    return sz, true;
-}
+const MAX_INTERIM_1XX: i64 = 16;
 
-// Strict RFC 9112 §7.1.2 trailer field line validation (no bare CR/LF, no obs-fold, valid token: value).
-pure fn valid_trailer_line(line: const u8[:]) -> bool {
-    if line.len == 0 || line[0] == ' ' || line[0] == '\t' || has_cr_or_lf(line) { return false; }
-    let col = find_byte(line, ':');
-    if col <= 0 { return false; }
-    if !is_http_token(line[..col]) { return false; }
-    return is_valid_header_value(trim_ht_sp(line[col + 1..]));
-}
-
-const MAX_CHUNK_TRAILERS: i64 = 64;
-const MAX_INTERIM_1XX:    i64 = 16;
-
-// Decodes RFC 9112 §7.1 chunked transfer coding, requiring final CRLF after `0\r\n` + optional valid trailers.
-// Returns `(consumed_bytes, complete, ok)` — `complete == false && ok == true` means more bytes are needed.
+// Delegates to shared `http::decode_chunked_consumed` (`strict_req = false`, allows valid RFC 9112 response trailers/ext).
 fn decode_chunked_consumed(raw: const u8[:], max_bytes: i64, out: u8[>..]&) -> i64, bool, bool {
-    out.clear();
-    var p: i64 = 0;
-    loop {
-        let rel_crlf = find(raw[p..], "\r\n");
-        if rel_crlf < 0 {
-            if has_cr_or_lf(raw[p..]) && raw[raw.len - 1] != '\r' { return p, false, false; }
-            return p, false, true;
-        }
-        let e = p + rel_crlf;
-        let sz, ok_sz = parse_chunk_size_line(raw[p..e]);
-        if !ok_sz { return p, false, false; }
-        p = e + 2;
-        if sz == 0 {
-            // Validate optional trailer lines (capped at MAX_CHUNK_TRAILERS) until empty line `\r\n`.
-            var n_trail: i64 = 0;
-            loop {
-                if p >= raw.len { return p, false, true; }
-                if p + 1 < raw.len && raw[p] == '\r' && raw[p + 1] == '\n' { return p + 2, true, true; }
-                let t_rel = find(raw[p..], "\r\n");
-                if t_rel < 0 {
-                    if has_cr_or_lf(raw[p..]) && raw[raw.len - 1] != '\r' { return p, false, false; }
-                    return p, false, true;
-                }
-                n_trail += 1;
-                if n_trail > MAX_CHUNK_TRAILERS || !valid_trailer_line(raw[p..p + t_rel]) {
-                    return p, false, false;
-                }
-                p += t_rel + 2;
-            }
-        }
-        if sz > max_bytes || out.len > max_bytes - sz { return p, false, false; }
-        if p + sz + 2 > raw.len { return p, false, true; }
-        out.append(raw[p..p + sz]);
-        p += sz;
-        if raw[p] != '\r' || raw[p + 1] != '\n' { return p, false, false; }
-        p += 2;
-    }
+    let consumed, done, err_rc = http::decode_chunked_consumed(raw, max_bytes, out, false);
+    return consumed, done, err_rc == 0;
 }
 
 fn decode_chunked_status(raw: const u8[:], max_bytes: i64, out: u8[>..]&) -> bool, bool {
@@ -904,7 +837,7 @@ fn recv_framing_advance(st: RecvFraming&, raw: const u8[:], method: const u8[:],
                     return false;
                 }
                 st.trailer_count += 1;
-                if st.trailer_count > MAX_CHUNK_TRAILERS || !valid_trailer_line(body[st.chunk_pos..st.chunk_pos + rel_te]) {
+                if st.trailer_count > http::MAX_CHUNK_TRAILERS || !http::valid_trailer_line(body[st.chunk_pos..st.chunk_pos + rel_te]) {
                     st.complete = true;
                     return true;
                 }
@@ -920,7 +853,7 @@ fn recv_framing_advance(st: RecvFraming&, raw: const u8[:], method: const u8[:],
                 return false;
             }
             let e = st.chunk_pos + rel_e;
-            let sz, ok_sz = parse_chunk_size_line(body[st.chunk_pos..e]);
+            let sz, ok_sz = http::parse_chunk_size_line(body[st.chunk_pos..e], false);
             if !ok_sz { st.complete = true; return true; }
             let data_start = e + 2;
             if sz == 0 {

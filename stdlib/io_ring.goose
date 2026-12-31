@@ -89,6 +89,10 @@ fn ring_free(h: i64) { http_io::ior_ring_free(h); }
 
 fn listen(h: i64, host: const u8[:], port: i64, reuseport: bool = true) -> i64 =
     http_io::ior_listen(h, host, port, reuseport);
+fn add_listen(h: i64, host: const u8[:], port: i64, reuseport: bool = true) -> i64 =
+    http_io::ior_add_listen(h, host, port, reuseport);
+fn attach_reuseport_cbpf(fd: i64, n_workers: i64) -> bool =
+    http_io::ior_attach_reuseport_cbpf(fd, n_workers);
 
 // Stage 45B (`CP-030`): Outbound non-blocking connect adopting socket directly into the ring.
 // Returns `(slot, gen, ok)`.

@@ -162,6 +162,8 @@ extern fn simd_raw::v32_cvtepi8_i16(a: const u8x16&, o: i16x16&) = "gs_v32_cvtep
 extern fn simd_raw::v32_madd_i16(a: const i16x16&, b: const i16x16&, o: u32x8&) = "gs_v32_madd_i16";
 extern fn simd_raw::v32_maddubs_u8_i8(a: const u8x32&, b: const u8x32&, o: i16x16&) = "gs_v32_maddubs_u8_i8";
 extern fn simd_raw::v32_sign_i8(a: const u8x32&, b: const u8x32&, o: u8x32&) = "gs_v32_sign_i8";
+extern fn simd_raw::v32_mulhi_u16(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_mulhi_u16";
+extern fn simd_raw::v32_mullo_i16(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_mullo_i16";
 extern fn simd_raw::v32_unpacklo_u32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_unpacklo_u32";
 extern fn simd_raw::v32_unpackhi_u32(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_unpackhi_u32";
 extern fn simd_raw::v32_unpacklo_u64(a: const u32x8&, b: const u32x8&, o: u32x8&) = "gs_v32_unpacklo_u64";
@@ -468,6 +470,35 @@ pure inline fn madd_i16(a: i16x16, b: i16x16) -> u32x8 { var o = u32x8 { v: [0; 
 pure inline fn maddubs_u8_i8(a: u8x32, b: u8x32) -> i16x16 { var o = i16x16 { v: [0; 16] }; simd_raw::v32_maddubs_u8_i8(a, b, o); return o; }
 @verify::shadow("vsimd::sign_i8x32_ref")
 pure inline fn sign_i8x32(a: u8x32, b: u8x32) -> u8x32 { var o = u8x32 { v: [0; 32] }; simd_raw::v32_sign_i8(a, b, o); return o; }
+@verify::shadow("vsimd::mulhi_u16_u32x8_ref")
+pure inline fn mulhi_u16_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_mulhi_u16(a, b, o); return o; }
+@verify::shadow("vsimd::mullo_i16_u32x8_ref")
+pure inline fn mullo_i16_u32x8(a: u32x8, b: u32x8) -> u32x8 { var o = u32x8 { v: [0; 8] }; simd_raw::v32_mullo_i16(a, b, o); return o; }
+pure inline fn load_u8x32_pair(s: const u8[:], off0: i64, off1: i64) -> u8x32
+    requires off0 >= 0 && off0 <= s.len - 16 && off1 >= 0 && off1 <= s.len - 16
+{
+    var o = u8x32 { v: [0; 32] };
+    for i in 0..16 { o.v[i] = s[off0 + i]; o.v[16 + i] = s[off1 + i]; }
+    return o;
+}
+pure fn mulhi_u16_u32x8_ref(a: u32x8, b: u32x8) -> u32x8 {
+    var o = u32x8 { v: [0; 8] };
+    for i in 0..8 {
+        let lo = ((a.v[i] & 0xFFFF) * (b.v[i] & 0xFFFF)) >> 16;
+        let hi = ((a.v[i] >> 16) * (b.v[i] >> 16)) >> 16;
+        o.v[i] = (hi << 16) | (lo & 0xFFFF);
+    }
+    return o;
+}
+pure fn mullo_i16_u32x8_ref(a: u32x8, b: u32x8) -> u32x8 {
+    var o = u32x8 { v: [0; 8] };
+    for i in 0..8 {
+        let lo = ((a.v[i] & 0xFFFF) * (b.v[i] & 0xFFFF)) & 0xFFFF;
+        let hi = ((a.v[i] >> 16) * (b.v[i] >> 16)) & 0xFFFF;
+        o.v[i] = (hi << 16) | lo;
+    }
+    return o;
+}
 
 // Pure reference implementations (used with `@verify::shadow` and Z3 `QF_BV` equivalence proofs).
 pure fn fma_f32x8_ref(a: f32x8, b: f32x8, c: f32x8) -> f32x8 {

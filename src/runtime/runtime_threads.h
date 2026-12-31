@@ -42,19 +42,70 @@ static int64_t gs_os_threads(void) { return 1; }
    fewer than the machine has. Linux asks the system call itself: glibc
    declares sched_getaffinity and CPU_COUNT only under _GNU_SOURCE. ftlc's
    headers do not number that call. */
+/* Linux cgroup v2 (`cpu.max`) / v1 (`cpu.cfs_quota_us`/`cpu.cfs_period_us`) ceiling.
+   Returns > 0 when a finite quota cap is active, else 0. Uses raw O_CLOEXEC open + overflow-free ceiling. */
+#if defined(__linux__) && !defined(__TINYC__)
+static int64_t gs_os_cgroup_read_buf(const char *path, char *buf, size_t cap) {
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    return (int64_t)n;
+}
+
+static int64_t gs_os_cgroup_ceil_div(long long q, long long p) {
+    if (q <= 0 || p <= 0) return 0;
+    uint64_t cap = ((uint64_t)(q - 1) / (uint64_t)p) + 1ULL;
+    return cap > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)cap;
+}
+#endif
+
+static int64_t gs_os_cgroup_cpu_cap(void) {
+#if defined(__linux__) && !defined(__TINYC__)
+    char buf[64];
+    if (gs_os_cgroup_read_buf("/sys/fs/cgroup/cpu.max", buf, sizeof(buf)) > 0) {
+        if (strncmp(buf, "max", 3) != 0) {
+            long long q = 0, p = 0;
+            if (sscanf(buf, "%lld %lld", &q, &p) == 2 && q > 0 && p > 0) {
+                return gs_os_cgroup_ceil_div(q, p);
+            }
+        }
+    }
+    char qb[32], pb[32];
+    if (gs_os_cgroup_read_buf("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", qb, sizeof(qb)) > 0 &&
+        gs_os_cgroup_read_buf("/sys/fs/cgroup/cpu/cpu.cfs_period_us", pb, sizeof(pb)) > 0) {
+        long long q = -1, p = 0;
+        if (sscanf(qb, "%lld", &q) == 1 && sscanf(pb, "%lld", &p) == 1 && q > 0 && p > 0) {
+            return gs_os_cgroup_ceil_div(q, p);
+        }
+    }
+#endif
+    return 0;
+}
+
 static int64_t gs_os_threads(void) {
+    int64_t n = 0;
     #ifdef SYS_sched_getaffinity
         unsigned long mask[1024 / (8 * sizeof(unsigned long))];
         long len = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
         if (len > 0) {
-            int64_t n = 0;
             for (long i = 0; i < len / (long)sizeof(unsigned long); i++)
                 for (unsigned long w = mask[i]; w; w &= w - 1) n++;
-            if (n > 0) return n;
         }
     #endif
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (int64_t)n : 1;
+    if (n <= 0) {
+        long s = sysconf(_SC_NPROCESSORS_ONLN);
+        n = s > 0 ? (int64_t)s : 1;
+    }
+    int64_t cg = gs_os_cgroup_cpu_cap();
+    if (cg > 0 && cg < n) n = cg;
+    return n > 0 ? n : 1;
 }
 #endif
 
