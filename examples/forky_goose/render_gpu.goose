@@ -462,12 +462,12 @@ fn k_render_forky_scene(w: u32, h: u32,
     var hit_sub: i32 = 0;
     var hit_ex: f32 = 0.0; var hit_ey: f32 = 0.0; var hit_ez: f32 = 0.0;
 
-    // A. Adaptive Heightfield Terrain March (48 steps + 4-step bisection)
+    // A. Adaptive Heightfield Terrain March (60 steps + 4-step bisection -> 0 grazing hill dropouts!)
     if rdy < 0.28 {
         var t_prev: f32 = 0.35;
         var t_cur: f32 = 0.35;
         var hit_ter = false;
-        for st in 0..48 {
+        for st in 0..60 {
             let hx = cam_x + rdx * t_cur;
             let hy = cam_y + rdy * t_cur;
             let hz = cam_z + rdz * t_cur;
@@ -484,9 +484,9 @@ fn k_render_forky_scene(w: u32, h: u32,
                 break;
             }
             t_prev = t_cur;
-            let step = gfork_gfx::f_clamp((hy - th) * 0.42 + t_cur * 0.025, 0.24, 4.2);
+            let step = gfork_gfx::f_clamp((hy - th) * 0.40 + t_cur * 0.022, 0.20, 4.0);
             t_cur += step;
-            if t_cur > 140.0 { break; }
+            if t_cur > 148.0 { break; }
         }
         if hit_ter {
             let hx = cam_x + rdx * best_t;
@@ -569,13 +569,14 @@ fn k_render_forky_scene(w: u32, h: u32,
         }
     }
 
-    // B2. Wooden Arch Lagoon Footbridge (solid 30-step march w/ timber pilings into the turquoise lagoon!)
+    // B2. Wooden Arch Lagoon Footbridge (52-step adaptive march + Secant snap + smooth 3D timber normals -> 0 bridge holes!)
     let ba0 = hit_aabb_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz,
         world::BRG_X0 - 0.5, -1.5, world::BRG_CZ - world::BRG_HZ - 0.25,
         world::BRG_X1 + 0.5,  3.6, world::BRG_CZ + world::BRG_HZ + 0.25);
     if ba0 > 0.0 && ba0 < best_t {
         var tb = ba0;
-        for bs in 0..30 {
+        var tb_prev = ba0; var db_prev: f32 = 1.0;
+        for bs in 0..52 {
             if tb >= best_t || tb > ba0 + 18.0 { break; }
             let bx = cam_x + rdx * tb;
             let by = cam_y + rdy * tb;
@@ -595,14 +596,24 @@ fn k_render_forky_scene(w: u32, h: u32,
                                         0.10, 1.18, 0.10, 0.02)
             } else { 9.0 };
             let d_b = gfork_gfx::f_min(gfork_gfx::f_min(d_deck, d_rail), d_post);
-            if d_b < 0.028 {
-                best_t = tb;
-                best_nx = 0.0; best_ny = if d_deck <= d_rail && d_deck <= d_post { 1.0 } else { 0.35 };
-                best_nz = if d_deck <= d_rail && d_deck <= d_post { 0.0 } else if bz > world::BRG_CZ { 0.94 } else { -0.94 };
+            if d_b < 0.018 {
+                best_t = gfork_gfx::secant_snap(tb_prev, db_prev, tb, d_b);
+                let s_dx = world::bridge_deck_y(bx + 0.20) - deck_y;
+                if d_deck <= d_rail && d_deck <= d_post {
+                    let nl = 1.0 / sqrt(s_dx * s_dx + 0.04);
+                    best_nx = -s_dx * nl; best_ny = 0.20 * nl; best_nz = 0.0;
+                } else {
+                    let side_z: f32 = if bz > world::BRG_CZ { 1.0 } else { -1.0 };
+                    best_nx = if d_post < d_rail { (if post_x > 0.0 { 0.72 } else { -0.72 }) } else { 0.0 };
+                    best_ny = 0.38; best_nz = side_z * 0.62;
+                    let nl = 1.0 / sqrt(best_nx * best_nx + best_ny * best_ny + best_nz * best_nz);
+                    best_nx *= nl; best_ny *= nl; best_nz *= nl;
+                }
                 hit_kind = 2; hit_mat = 2; best_oid = OID_WOOD;
                 break;
             }
-            tb += gfork_gfx::f_max(0.045, d_b * 0.78);
+            tb_prev = tb; db_prev = d_b;
+            tb += gfork_gfx::f_max(0.032 + tb * 0.0025, d_b * 0.88);
         }
     }
 
@@ -621,7 +632,8 @@ fn k_render_forky_scene(w: u32, h: u32,
         if st0 < 0.0 || st0 >= best_t { continue; }
         let st_max = st0 + (cr_t + 2.6) * 2.05;
         var tt = st0;
-        for ms in 0..20 {
+        var tt_prev = st0; var dt_prev: f32 = 1.0;
+        for ms in 0..34 {
             if tt >= st_max || tt >= best_t { break; }
             let px = cam_x + rdx * tt;
             let py = cam_y + rdy * tt;
@@ -653,8 +665,8 @@ fn k_render_forky_scene(w: u32, h: u32,
             d_can -= (gfork_gfx::vnoise3(qx * 1.75, qy * 1.75, qz * 1.75) - 0.48) * 0.46;
 
             let d_all = gfork_gfx::f_min(d_tr, d_can);
-            if d_all < 0.03 {
-                best_t = tt;
+            if d_all < 0.025 {
+                best_t = gfork_gfx::secant_snap(tt_prev, dt_prev, tt, d_all);
                 best_oid = OID_TREE;
                 if d_tr < d_can {
                     hit_kind = 3;
@@ -667,7 +679,8 @@ fn k_render_forky_scene(w: u32, h: u32,
                 }
                 break;
             }
-            tt += gfork_gfx::f_max(0.07, d_all * 0.78);
+            tt_prev = tt; dt_prev = d_all;
+            tt += gfork_gfx::f_max(0.055, d_all * 0.72);
         }
     }
 
@@ -695,7 +708,8 @@ fn k_render_forky_scene(w: u32, h: u32,
         let sg_max = sg0 + 2.7;
         let cy = cos(gyaw); let sy = sin(gyaw);
         var tg = sg0;
-        for ms in 0..22 {
+        var tg_prev = sg0; var dg_prev: f32 = 1.0;
+        for ms in 0..32 {
             if tg >= sg_max || tg >= best_t { break; }
             let wx = cam_x + rdx * tg - gx;
             let wy = cam_y + rdy * tg - gy;
@@ -703,7 +717,8 @@ fn k_render_forky_scene(w: u32, h: u32,
             let lx =  wx * cy + wz * sy;
             let lz =  wx * sy - wz * cy;
             let dg = eval_goose_dist(lx, wy, lz, ggait, gflap, ghonk);
-            if dg < 0.015 {
+            if dg < 0.014 {
+                best_t = gfork_gfx::secant_snap(tg_prev, dg_prev, tg, dg);
                 let e: f32 = 0.012;
                 var lnx: f32 = 0.0; var lny: f32 = 0.0; var lnz: f32 = 0.0;
                 for k in 0..3 {
@@ -716,7 +731,6 @@ fn k_render_forky_scene(w: u32, h: u32,
                 let wnx =  lnx * cy + lnz * sy;
                 let wnz =  lnx * sy - lnz * cy;
                 let nl = gfork_gfx::f_max(1.0e-5, sqrt(wnx * wnx + lny * lny + wnz * wnz));
-                best_t = tg;
                 best_nx = wnx / nl; best_ny = lny / nl; best_nz = wnz / nl;
                 hit_kind = 5;
                 hit_mat = eval_goose_mat(lx, wy, lz, ggait, gflap, ghonk);
@@ -725,7 +739,8 @@ fn k_render_forky_scene(w: u32, h: u32,
                 best_oid = OID_GOOSE_0 + (gi as! u32);
                 break;
             }
-            tg += gfork_gfx::f_max(0.02, dg * 0.85);
+            tg_prev = tg; dg_prev = dg;
+            tg += gfork_gfx::f_max(0.018, dg * 0.85);
         }
     }
 
@@ -823,7 +838,35 @@ fn k_render_forky_scene(w: u32, h: u32,
                 shad = gfork_gfx::f_min(shad, gfork_gfx::f_smoothstep(-0.35, 0.35, dp) * 0.72 + 0.28);
             }
         }
-        if world::terrain_h(hx + sun_x * 2.4, hz + sun_z * 2.4) > hy + 0.08 + sun_y * 2.4 + 0.25 { shad *= 0.45; }
+        // Smooth terrain sun penumbra (eliminates harsh binary hillside shadow cutoffs!)
+        let dh_sun = world::terrain_h(hx + sun_x * 2.4, hz + sun_z * 2.4) - (hy + 0.08 + sun_y * 2.4);
+        shad *= 1.0 - gfork_gfx::f_smoothstep(-0.35, 0.55, dh_sun) * 0.55;
+        // Soft grounded goose contact-shadow puddles & directional drop shadows (grounds all 7 geese on grass/sand!)
+        if hit_kind != 5 {
+            for gi in 0..7 {
+                if gi == 6 && third_p <= 0.5 { break; }
+                var gsx: f32 = 0.0; var gsy: f32 = 0.0; var gsz: f32 = 0.0;
+                if gi == 6 { gsx = scene_f[25]; gsy = scene_f[26]; gsz = scene_f[27]; }
+                else {
+                    let gb: u32 = (122 + gi * 12) as! u32;
+                    if scene_f[gb] < 0.5 { continue; }
+                    gsx = scene_f[gb + 2]; gsy = scene_f[gb + 3]; gsz = scene_f[gb + 4];
+                }
+                let cdy = (gsy + 0.25) - hy;
+                if cdy > -0.35 && cdy < 3.4 {
+                    let cdx = hx - (gsx - sun_x * gfork_gfx::f_max(0.0, cdy) * 0.55);
+                    let cdz = hz - (gsz - sun_z * gfork_gfx::f_max(0.0, cdy) * 0.55);
+                    let pr = 0.72 + gfork_gfx::f_max(0.0, cdy) * 0.28;
+                    let r2 = cdx * cdx + cdz * cdz;
+                    if r2 < pr * pr {
+                        let rad = gfork_gfx::f_smoothstep(0.0, pr * pr, r2);
+                        let hf_g = gfork_gfx::f_smoothstep(3.2, 0.0, gfork_gfx::f_max(0.0, cdy))
+                                 * gfork_gfx::f_smoothstep(-0.35, 0.05, cdy);
+                        shad = gfork_gfx::f_min(shad, gfork_gfx::f_mix(1.0, gfork_gfx::f_mix(0.36, 1.0, rad), hf_g));
+                    }
+                }
+            }
+        }
 
         if hit_kind == 1 {
             let lane_dx = hx - world::lane_center_x(hz);
@@ -941,7 +984,8 @@ fn k_render_forky_scene(w: u32, h: u32,
                 cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
             } else if best_ny < 0.76 {
                 let st_n = gfork_gfx::fbm2_px(hx * 0.8 + hz * 0.8, hy * 1.8, px_foot, 1.4);
-                let sp = shade_anime_bgra(0.42 + st_n * 0.16, 0.44 + st_n * 0.14, 0.46 + st_n * 0.12,
+                let strata_c = gfork_gfx::strata_solid_band(hx, hy, hz, px_foot) * 0.065;
+                let sp = shade_anime_bgra(0.42 + st_n * 0.16 + strata_c, 0.44 + st_n * 0.14 + strata_c * 0.8, 0.46 + st_n * 0.12 + strata_c * 0.5,
                                           best_nx, best_ny, best_nz, rdx, rdy, rdz, sun_x, sun_y, sun_z, shad, 0.18);
                 cr = gfork_gfx::px_r(sp); cg = gfork_gfx::px_g(sp); cb = gfork_gfx::px_b(sp);
             } else {
@@ -1095,8 +1139,12 @@ fn k_render_forky_scene(w: u32, h: u32,
             let bed_y = world::terrain_h(wx, wz);
             let water_d = gfork_gfx::f_max(0.0, world::WATER_Y - bed_y);
 
-            var wnx = gfork_gfx::eval_water_ripple_nx(wx, wz, sim_t);
-            var wnz = gfork_gfx::eval_water_ripple_nz(wx, wz, sim_t);
+            let px_w = tw * (fov_s * 2.0 / hf);
+            // Foreshortened horizontal-plane footprint (`px_w / max(0.06, -rdy)`) eliminates distant grazing moire!
+            let px_w_plane = px_w / gfork_gfx::f_max(0.06, -rdy);
+            let w_keep = gfork_gfx::band_keep(1.4, px_w_plane);
+            var wnx = gfork_gfx::eval_water_ripple_nx(wx, wz, sim_t) * w_keep;
+            var wnz = gfork_gfx::eval_water_ripple_nz(wx, wz, sim_t) * w_keep;
             var w_rip_foam: f32 = 0.0;
             for ri in 0..12 {
                 let rb: u32 = (458 + ri * 4) as! u32;
@@ -1118,7 +1166,6 @@ fn k_render_forky_scene(w: u32, h: u32,
             let wnl = sqrt(wnx * wnx + 1.0 + wnz * wnz);
             wnx /= wnl; let wny = 1.0 / wnl; wnz /= wnl;
 
-            let px_w = tw * (fov_s * 2.0 / hf);
             let caust_fade = 1.0 - gfork_gfx::f_smoothstep(0.06, 0.22, px_w);
             let caust = if caust_fade > 0.02 && water_d < 3.4 {
                 gfork_gfx::eval_water_caustic(wx, wz, sim_t) * caust_fade
@@ -1168,8 +1215,9 @@ fn k_render_forky_scene(w: u32, h: u32,
             wb = gfork_gfx::f_mix(wb, 1.04, foam);
 
             let sun_rfl = gfork_gfx::f_clamp01(rfl_x * sun_x + rfl_y * sun_y + rfl_z * sun_z);
-            let glint_n = gfork_gfx::vnoise2(wx * 2.4 + sim_t * 0.8, wz * 2.4 - sim_t * 0.6);
-            let sparkle = gfork_gfx::f_pow16(sun_rfl) * gfork_gfx::f_smoothstep(0.62, 0.88, glint_n) * 1.8
+            let glint_k = gfork_gfx::band_keep(0.42, px_w_plane);
+            let glint_n = if glint_k > 0.01 { gfork_gfx::vnoise2(wx * 2.4 + sim_t * 0.8, wz * 2.4 - sim_t * 0.6) } else { 0.5 };
+            let sparkle = gfork_gfx::f_pow16(sun_rfl) * gfork_gfx::f_smoothstep(0.62, 0.88, glint_n) * 1.8 * glint_k
                         + gfork_gfx::f_pow32(sun_rfl) * gfork_gfx::f_pow2(sun_rfl) * 1.2;
             wr += sparkle * 1.1; wg += sparkle * 1.06; wb += sparkle * 0.92;
 

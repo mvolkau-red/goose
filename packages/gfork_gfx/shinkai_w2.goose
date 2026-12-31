@@ -43,7 +43,9 @@ fn k_blend_cloud_puffs_sky(sky_fb: distinct u32[:], puffs: const f32[:],
     var acc_w: f32 = 0.0;
     for k: u32 in 0..W2_PUFFS_N {
         let po: u32 = k * 7;
-        let dx: f32 = (cu - puffs[po + 0]) * puffs[po + 2];
+        var du: f32 = cu - puffs[po + 0];
+        if du > 0.5 { du -= 1.0; } else if du < -0.5 { du += 1.0; }
+        let dx: f32 = du * puffs[po + 2];
         let dy: f32 = (cv - puffs[po + 1]) * puffs[po + 3];
         let d2: f32 = dx * dx + dy * dy;
         if d2 < 9.0 {

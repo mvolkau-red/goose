@@ -65,6 +65,8 @@ struct FarmActor {
     respawn_t:  f32  = 0.0,
     grounded:   bool = true,
     flutter_ok: bool = true, // Goose double-wing flutter jump
+    squash:     f32  = 0.0,  // Volume-preserving gelatinous squash/stretch (`<0` landing squish, `>0` launch stretch)
+    squash_v:   f32  = 0.0,  // Damped harmonic bounce velocity
     ai_timer:   f32  = 0.0,
     tactic:     i32  = 0,    // 0=FLANK, 1=HIGHGROUND, 2=SPECIAL_PRESSURE, 3=KITE
 }
@@ -126,8 +128,13 @@ struct FarmSim {
     stamp_n:        i64                     = 0,
     vol_dirty_full: bool                    = false, // Set on stamp_q overflow so GPU re-syncs full `vol` (0 desync!)
     mip_dirty:      bool                    = true,  // Dirty-only `mip12` rebuild flag (`0.000 ms/frame` steady-state!)
+    cam_bounce_y:   f32                     = 0.0,   // Physical landing camera cushion offset
+    cam_bounce_v:   f32                     = 0.0,
     brain:          gfork_ml::SquadTrmBrain = gfork_ml::SquadTrmBrain {},
 }
+
+fn hero_bounce_e(sp: i32) -> f32 =
+    if sp == HERO_SHEEP { 0.42 } else if sp == HERO_PIG { 0.30 } else if sp == HERO_GOOSE { 0.24 } else { 0.22 };
 
 fn hero_max_hp(sp: i32) -> f32 =
     if sp == HERO_PIG { 130.0 } else if sp == HERO_SHEEP { 120.0 } else if sp == HERO_GOOSE { 100.0 } else { 90.0 };
@@ -191,7 +198,8 @@ fn spawn_actor(vol: const u32[:], a: FarmActor&, slot: i64, sp: i32) {
     a.yaw = if slot == 0 { 0.0 } else if slot == 1 { 2.5 } else if slot == 2 { -2.4 } else { 3.14 };
     a.pitch = 0.0; a.hp = mhp; a.max_hp = mhp;
     a.fire_cd = 0.35; a.spec_cd = 0.5; a.surge_t = 0.0; a.hit_flash = 0.0;
-    a.respawn_t = 0.0; a.grounded = true; a.flutter_ok = true; a.ai_timer = 0.1 * (slot + 1);
+    a.respawn_t = 0.0; a.grounded = true; a.flutter_ok = true;
+    a.squash = 0.0; a.squash_v = 0.0; a.anim_ph = 0.0; a.tactic = 0; a.ai_timer = 0.1 * (slot + 1);
 }
 
 // Reassign player to `new_sp` and distribute the other 3 species across AI slots 1..3 so all 4 are always present!
@@ -220,6 +228,7 @@ fn sim_init(st: FarmSim&, vol: u32[:], seed: u64) {
     st.shots_fired = 0; st.specials_used = 0;
     st.craters_made = 0; st.mounds_made = 0; st.paints_made = 0;
     st.stamp_n = 0; st.vol_dirty_full = false; st.mip_dirty = true; st.sfx_last = 0; st.sfx_seq = 0;
+    st.cam_bounce_y = 0.0; st.cam_bounce_v = 0.0;
     init_farm_brain(st.brain, seed);
     for i in 0..MAX_ACTORS { spawn_actor(vol, st.actors[i], i, i as! i32); }
     for i in 0..MAX_PROJS { st.projs[i] = FarmProj {}; }
@@ -334,6 +343,7 @@ fn use_special(st: FarmSim&, vol: u32[:], idx: i64) {
         // Fluffy Sheep Fluff-Hop Slam: springy mega-bounce + radial boing knockback!
         st.actors[idx].vy = 9.2;
         st.actors[idx].grounded = false;
+        st.actors[idx].squash_v += 9.0;
         st.actors[idx].spec_cd = 2.6;
         emit_sfx(st, gfork_win::SFX_WOOL_BOING);
         for oi in 0..MAX_ACTORS {
@@ -367,6 +377,7 @@ fn damage_actor(st: FarmSim&, target: i64, attacker: i32, dmg: f32, kx: f32, kz:
     st.actors[target].vx += kx;
     st.actors[target].vz += kz;
     st.actors[target].vy += 2.6;
+    st.actors[target].squash_v -= 5.0;
     if st.actors[target].hp <= 0.0 {
         st.actors[target].alive = false;
         st.actors[target].hp = 0.0;
@@ -427,6 +438,7 @@ fn step_ai(st: FarmSim&, vol: u32[:], idx: i64) {
     if st.actors[idx].grounded && (st.actors[idx].tactic == 1 || next_rng(st) < 0.008) {
         st.actors[idx].vy = if st.actors[idx].species == HERO_ROOSTER { 8.4 } else { 6.8 };
         st.actors[idx].grounded = false;
+        st.actors[idx].squash_v += 7.2;
     }
     if st.actors[idx].fire_cd <= 0.0 && dist < 16.5 { fire_weapon(st, idx); }
     if st.actors[idx].spec_cd <= 0.0 && dist < 9.5 && (st.actors[idx].tactic == 2 || st.actors[idx].species == HERO_PIG) {
@@ -453,9 +465,11 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
             if st.actors[0].grounded {
                 st.actors[0].vy = if st.actors[0].species == HERO_ROOSTER { 8.8 } else { 7.2 };
                 st.actors[0].grounded = false;
+                st.actors[0].squash_v += 7.5;
             } else if st.actors[0].species == HERO_GOOSE && st.actors[0].flutter_ok && st.actors[0].vy < 2.2 {
                 st.actors[0].vy = 6.2;
                 st.actors[0].flutter_ok = false;
+                st.actors[0].squash_v += 5.5;
             }
         }
         if inp.fire && st.actors[0].fire_cd <= 0.0 { fire_weapon(st, 0); }
@@ -477,6 +491,8 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
         st.actors[i].surge_t   = gfork_gfx::f_max(0.0, st.actors[i].surge_t - DT);
         st.actors[i].hit_flash = gfork_gfx::f_max(0.0, st.actors[i].hit_flash - DT);
 
+        let prev_vy = st.actors[i].vy;
+        let was_ground = st.actors[i].grounded;
         st.actors[i].vy -= 18.5 * DT;
         let nx = gfork_gfx::f_clamp(st.actors[i].x + st.actors[i].vx * DT, -12.0, 12.0);
         let nz = gfork_gfx::f_clamp(st.actors[i].z + st.actors[i].vz * DT, -12.0, 12.0);
@@ -491,19 +507,45 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
         let gy = gfork_gfx::clay_ground_y_cpu(vol, st.actors[i].x, st.actors[i].z, st.actors[i].y);
         if ny <= gy + 0.04 {
             st.actors[i].y = gy + 0.04;
-            if st.actors[i].vy < -4.5 && farm_world::in_pond_xz(st.actors[i].x, st.actors[i].z) {
-                emit_sfx(st, gfork_win::SFX_SPLASH);
+            let impact = -prev_vy;
+            if !was_ground && impact > 1.8 {
+                // Physical gelatinous landing squash impulse + camera cushion + elastic rebound hop on high drops!
+                st.actors[i].squash_v -= gfork_gfx::f_clamp(impact * 1.45, 2.2, 11.5);
+                if i == 0 { st.cam_bounce_v -= gfork_gfx::f_clamp(impact * 0.42, 0.5, 3.8); }
+                if impact > 4.5 && farm_world::in_pond_xz(st.actors[i].x, st.actors[i].z) {
+                    emit_sfx(st, gfork_win::SFX_SPLASH);
+                } else if impact > 5.8 && st.actors[i].species == HERO_SHEEP {
+                    emit_sfx(st, gfork_win::SFX_WOOL_BOING);
+                }
+                let reb = impact * hero_bounce_e(st.actors[i].species);
+                if impact > 4.2 && reb >= 1.35 {
+                    st.actors[i].vy = reb;
+                    st.actors[i].grounded = false;
+                } else {
+                    st.actors[i].vy = 0.0;
+                    st.actors[i].grounded = true;
+                    st.actors[i].flutter_ok = true;
+                }
+            } else {
+                st.actors[i].vy = 0.0;
+                st.actors[i].grounded = true;
+                st.actors[i].flutter_ok = true;
             }
-            st.actors[i].vy = 0.0;
-            st.actors[i].grounded = true;
-            st.actors[i].flutter_ok = true;
         } else {
             st.actors[i].y = ny;
             st.actors[i].grounded = false;
         }
+        // Underdamped gelatinous squash-and-stretch harmonic spring (`k=140, c=10.5` -> 2-3 juicy wobbles!)
+        let sq_tgt: f32 = if !st.actors[i].grounded { gfork_gfx::f_clamp(st.actors[i].vy * 0.018, -0.10, 0.16) } else { 0.0 };
+        let sq_acc: f32 = (sq_tgt - st.actors[i].squash) * 140.0 - st.actors[i].squash_v * 10.5;
+        st.actors[i].squash_v = gfork_gfx::f_clamp(st.actors[i].squash_v + sq_acc * DT, -16.0, 16.0);
+        st.actors[i].squash   = gfork_gfx::f_clamp(st.actors[i].squash + st.actors[i].squash_v * DT, -0.32, 0.30);
         let hspd = sqrt(st.actors[i].vx * st.actors[i].vx + st.actors[i].vz * st.actors[i].vz);
         st.actors[i].anim_ph += DT * (2.5 + hspd * 1.45);
     }
+    let cb_acc: f32 = -st.cam_bounce_y * 95.0 - st.cam_bounce_v * 12.0;
+    st.cam_bounce_v = gfork_gfx::f_clamp(st.cam_bounce_v + cb_acc * DT, -6.0, 6.0);
+    st.cam_bounce_y = gfork_gfx::f_clamp(st.cam_bounce_y + st.cam_bounce_v * DT, -0.38, 0.20);
 
     // 4. Integrate projectiles & live clay craters/paint splats!
     for pi in 0..MAX_PROJS {
@@ -611,7 +653,7 @@ fn demo_input(st: const FarmSim&) -> FarmInput {
     inp.strafe = 0.65 * sin(t * 0.9);
     inp.yaw_d = 0.008 * sin(t * 0.65);
     inp.fire = (st.tick % 42) == 8;
-    inp.special = (st.tick % 110) == 25;
+    inp.special = (st.tick % 85) == 25;
     inp.jump = (st.tick % 95) == 15;
     if st.tick == 150 { inp.swap_hero = HERO_ROOSTER; }
     else if st.tick == 300 { inp.swap_hero = HERO_PIG; }
@@ -681,10 +723,11 @@ fn sim_digest(st: const FarmSim&) -> u8[32] {
         let qy: i64 = (st.actors[i].y * 1000.0) as! i64;
         let qz: i64 = (st.actors[i].z * 1000.0) as! i64;
         let qh: i64 = (st.actors[i].hp * 100.0) as! i64;
+        let qs: i64 = ((st.actors[i].squash + 1.0) * 1000.0) as! i64;
         b.push((qx & 255) as! u8); b.push(((qx >> 8) & 255) as! u8);
         b.push((qy & 255) as! u8); b.push(((qy >> 8) & 255) as! u8);
         b.push((qz & 255) as! u8); b.push(((qz >> 8) & 255) as! u8);
-        b.push((qh & 255) as! u8); b.push((st.actors[i].species & 255) as! u8);
+        b.push((qh & 255) as! u8); b.push((qs & 255) as! u8); b.push((st.actors[i].species & 255) as! u8);
     }
     b.push((st.shots_fired & 255) as! u8);
     b.push((st.craters_made & 255) as! u8);

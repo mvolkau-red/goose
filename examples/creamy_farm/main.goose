@@ -351,7 +351,7 @@ fn main() {
         gfork_win::audio_pump(ah, synth, aud_pcm[..]);
 
         let p = st.actors[0];
-        var cam_x: f32 = p.x; var cam_y: f32 = p.y + 1.35; var cam_z: f32 = p.z;
+        var cam_x: f32 = p.x; var cam_y: f32 = p.y + 1.35 + st.cam_bounce_y; var cam_z: f32 = p.z;
         var cpitch: f32 = p.pitch;
         var hide_p = !st.third_person;
         if st.third_person {
@@ -360,7 +360,7 @@ fn main() {
             for _ in 0..4 {
                 let tx = p.x - sin(p.yaw) * boom;
                 let tz = p.z + cos(p.yaw) * boom;
-                let ty = gfork_gfx::f_max(p.y + 2.85, gfork_gfx::clay_ground_y_cpu(vol[..], tx, tz, p.y) + 0.55);
+                let ty = gfork_gfx::f_max(p.y + 2.85 + st.cam_bounce_y, gfork_gfx::clay_ground_y_cpu(vol[..], tx, tz, p.y) + 0.55);
                 if gfork_gfx::clay_sample_sdf_cpu(vol[..], tx, ty, tz) >= 0.35 {
                     cam_x = tx; cam_y = ty; cam_z = tz; cam_ok = true; break;
                 }

@@ -57,9 +57,32 @@ fn verify_sim_and_ai() {
     for i in 0..32 { if dm[i] != d1_120[i] { m1_diff = true; break; } }
     assert(m1_diff);
 
+    // Gate M7 (Physical Gravity & Gelato Bounce): isolate Sheep drop from `+3.5 m` -> landing squish + elastic rebound + settle!
+    var sb = farm_sim::FarmSim {};
+    farm_sim::sim_init(sb, v1[..], 7777);
+    farm_sim::swap_player_species(sb, farm_sim::HERO_SHEEP);
+    for ai in 1..farm_sim::MAX_ACTORS { sb.actors[ai].alive = false; sb.actors[ai].respawn_t = 99.0; }
+    sb.actors[0].x = 0.0; sb.actors[0].z = 1.5;
+    let gy_b = gfork_gfx::clay_ground_y_cpu(v1[..], 0.0, 1.5, 1.0);
+    sb.actors[0].y = gy_b + 3.5; sb.actors[0].vy = 0.0; sb.actors[0].grounded = false;
+    var min_sq: f32 = 0.0; var max_sq: f32 = 0.0; var max_reb_vy: f32 = 0.0; var min_cam_y: f32 = 0.0; var lifted = false;
+    let idle_inp = farm_sim::FarmInput {};
+    for _ in 0..260 {
+        farm_sim::sim_step(sb, v1[..], idle_inp);
+        if sb.actors[0].squash < min_sq { min_sq = sb.actors[0].squash; }
+        if sb.actors[0].squash > max_sq { max_sq = sb.actors[0].squash; }
+        if sb.actors[0].vy > max_reb_vy { max_reb_vy = sb.actors[0].vy; }
+        if sb.cam_bounce_y < min_cam_y { min_cam_y = sb.cam_bounce_y; }
+        if max_reb_vy > 1.35 && sb.actors[0].y > gy_b + 0.25 { lifted = true; }
+    }
+    assert(min_sq < -0.10 && max_reb_vy > 3.0 && max_reb_vy < 6.5 && lifted && max_sq > 0.02
+           && sb.actors[0].grounded && abs(sb.actors[0].squash) < 0.03
+           && min_cam_y < -0.05 && abs(sb.cam_bounce_y) < 0.02);
+
     print("GATE_FARM_SIM: ok=true ticks=600 shots=", s1.shots_fired, " craters=", s1.craters_made,
           " mounds=", s1.mounds_made, " paints=", s1.paints_made, " trm_dec=", s1.brain.decisions,
-          " banach=", s1.brain.banach_norm, " gy_sub=", gy_sub, " gy_add=", gy_add, " blake3_exact=true");
+          " banach=", s1.brain.banach_norm, " gy_sub=", gy_sub, " gy_add=", gy_add,
+          " bounce_sq=[", min_sq, ",", max_sq, "] reb_vy=", max_reb_vy, " blake3_exact=true");
 }
 
 fn verify_replay_tape(tmp_tape: const u8[:]) {

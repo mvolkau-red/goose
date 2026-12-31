@@ -78,13 +78,25 @@ fn k_bake_pastel_sky(sky_out: distinct u32[:], sky_w: u32, sky_h: u32) {
 }
 
 // Articulated Sculpted Farm Animal & Weapon SDF Evaluator (`pure inline`, GPU-callable)
+// For animals (`kind < 3.5`), `extra` packs `floor(flash_q*15+0.5)*4.0 + (squash + 1.0)` for exact volume-preserving
+// feet-glued squash-and-stretch (`sxz^2 * sy == 1.0`, 1-Lipschitz scaled by `min(sy, sxz)` -> 0 extra SSBO floats!)
 pure inline fn eval_farm_entity(wx: f32, wy: f32, wz: f32,
                                 ex: f32, ey: f32, ez: f32, yaw: f32,
                                 kind: f32, anim: f32, extra: f32) -> u32 {
-    let dx0: f32 = wx - ex; let dy: f32 = wy - ey; let dz0: f32 = wz - ez;
+    let dx0: f32 = wx - ex; var dy: f32 = wy - ey; let dz0: f32 = wz - ez;
     let sy: f32 = sin(yaw); let cy: f32 = cos(yaw);
-    let lx: f32 =  dx0 * cy + dz0 * sy;
-    let lz: f32 = -dx0 * sy + dz0 * cy;
+    var lx: f32 =  dx0 * cy + dz0 * sy;
+    var lz: f32 = -dx0 * sy + dz0 * cy;
+    var d_sc: f32 = 1.0;
+    if kind < 3.5 {
+        let fl_i: f32 = floor(extra * 0.25);
+        let sq: f32 = gfork_gfx::f_clamp(extra - fl_i * 4.0 - 1.0, -0.32, 0.30);
+        let sy_s: f32 = 1.0 + sq;
+        let inv_xz: f32 = sqrt(sy_s);
+        let sxz_s: f32 = 1.0 / inv_xz;
+        lx *= inv_xz; dy /= sy_s; lz *= inv_xz;
+        d_sc = gfork_gfx::f_min(sy_s, sxz_s);
+    }
 
     if kind < 0.5 {
         let bob: f32 = sin(anim * 2.0) * 0.05;
@@ -110,7 +122,7 @@ pure inline fn eval_farm_entity(wx: f32, wy: f32, wz: f32,
         if d_org < best_d { best_d = d_org; m16 = gfork_gfx::pack_clay_rgb16(1.00, 0.56, 0.18, 1); }
         if d_eye < best_d { best_d = d_eye; m16 = gfork_gfx::pack_clay_rgb16(0.08, 0.08, 0.12, 1); }
         if d_frk < best_d { best_d = d_frk; m16 = gfork_gfx::pack_clay_rgb16(0.86, 0.91, 0.98, 1); }
-        return gfork_gfx::pack_clay_vox(best_d, m16);
+        return gfork_gfx::pack_clay_vox(best_d * d_sc, m16);
     }
 
     if kind < 1.5 {
@@ -129,7 +141,7 @@ pure inline fn eval_farm_entity(wx: f32, wy: f32, wz: f32,
         if d_tail < best_d { best_d = d_tail; m16 = gfork_gfx::pack_clay_rgb16(0.32, 0.80, 0.78, 0); }
         if d_beak < best_d { best_d = d_beak; m16 = gfork_gfx::pack_clay_rgb16(1.00, 0.76, 0.20, 1); }
         if d_eye  < best_d { best_d = d_eye;  m16 = gfork_gfx::pack_clay_rgb16(0.08, 0.08, 0.12, 1); }
-        return gfork_gfx::pack_clay_vox(best_d, m16);
+        return gfork_gfx::pack_clay_vox(best_d * d_sc, m16);
     }
 
     if kind < 2.5 {
@@ -145,7 +157,7 @@ pure inline fn eval_farm_entity(wx: f32, wy: f32, wz: f32,
         var m16: u32 = gfork_gfx::pack_clay_rgb16(1.00, 0.72, 0.80, 0);
         if d_snout < best_d { best_d = d_snout; m16 = gfork_gfx::pack_clay_rgb16(1.00, 0.56, 0.68, 1); }
         if d_eye   < best_d { best_d = d_eye;   m16 = gfork_gfx::pack_clay_rgb16(0.08, 0.08, 0.12, 1); }
-        return gfork_gfx::pack_clay_vox(best_d, m16);
+        return gfork_gfx::pack_clay_vox(best_d * d_sc, m16);
     }
 
     if kind < 3.5 {
@@ -163,7 +175,7 @@ pure inline fn eval_farm_entity(wx: f32, wy: f32, wz: f32,
         let d_dark = gfork_gfx::f_min(gfork_gfx::f_smin(d_face, d_ears, 0.06), d_legs);
         if d_dark < best_d { best_d = d_dark; m16 = gfork_gfx::pack_clay_rgb16(0.46, 0.40, 0.54, 0); }
         if d_eye  < best_d { best_d = d_eye;  m16 = gfork_gfx::pack_clay_rgb16(0.99, 0.98, 0.95, 1); }
-        return gfork_gfx::pack_clay_vox(best_d, m16);
+        return gfork_gfx::pack_clay_vox(best_d * d_sc, m16);
     }
 
     if kind < 4.5 {
@@ -293,8 +305,7 @@ fn k_farm_gbuf(vol: const u32[:], sky_tex: const u32[:],
             }
         }
         if d_clay < 0.008 * (1.0 + t * 0.03) {
-            let dn = d_prev - d_clay;
-            t_best = if dn > 1.0e-4 && d_prev > 0.0 { gfork_gfx::f_clamp(t_prev + (t - t_prev) * d_prev / dn, t_prev, t) } else { t };
+            t_best = gfork_gfx::secant_snap(t_prev, d_prev, t, d_clay);
             hit_kind = 1;
             break;
         }
@@ -308,8 +319,7 @@ fn k_farm_gbuf(vol: const u32[:], sky_tex: const u32[:],
             let hx = cam_x + rdx * t; let hy = cam_y + rdy * t; let hz = cam_z + rdz * t;
             let dh = hy - farm_world::outer_hill_y(hx, hz);
             if dh < 0.03 * (1.0 + t * 0.03) {
-                let dn = d_prev - dh;
-                t_best = if dn > 1.0e-4 && d_prev > 0.0 { gfork_gfx::f_clamp(t_prev + (t - t_prev) * d_prev / dn, t_prev, t) } else { t };
+                t_best = gfork_gfx::secant_snap(t_prev, d_prev, t, dh);
                 hit_kind = 1;
                 break;
             }
@@ -343,8 +353,7 @@ fn k_farm_gbuf(vol: const u32[:], sky_tex: const u32[:],
                 let ev = eval_farm_entity(cam_x + rdx * te, cam_y + rdy * te, cam_z + rdz * te, ex, ey, ez, eyaw, ek, ea, ext);
                 let de = gfork_gfx::unpack_clay_sdf(ev);
                 if de < 0.007 {
-                    let dn = de_prev - de;
-                    t_best = if dn > 1.0e-4 && de_prev > 0.0 { gfork_gfx::f_clamp(te_prev + (te - te_prev) * de_prev / dn, te_prev, te) } else { te };
+                    t_best = gfork_gfx::secant_snap(te_prev, de_prev, te, de);
                     hit_kind = 2; hit_m16 = ev & 0xFFFF; hit_ent = ei;
                     break;
                 }
@@ -398,9 +407,11 @@ fn k_farm_gbuf(vol: const u32[:], sky_tex: const u32[:],
         let k2 = gfork_gfx::unpack_clay_sdf(eval_farm_entity(hx - eps, hy + eps, hz - eps, ex, ey, ez, eyaw, ek, ea, ext));
         let k3 = gfork_gfx::unpack_clay_sdf(eval_farm_entity(hx + eps, hy + eps, hz + eps, ex, ey, ez, eyaw, ek, ea, ext));
         nx = k0 - k1 - k2 + k3; ny = -k0 - k1 + k2 + k3; nz = -k0 + k1 - k2 + k3;
-        if ek < 3.5 && ext > 0.01 {
-            let hf = gfork_gfx::f_clamp01(ext * 3.0);
-            ar = gfork_gfx::f_mix(ar, 1.0, hf); ag = gfork_gfx::f_mix(ag, 0.92, hf); ab = gfork_gfx::f_mix(ab, 0.95, hf);
+        if ek < 3.5 {
+            let hf = gfork_gfx::f_clamp01(floor(ext * 0.25) * (1.0 / 15.0));
+            if hf > 0.01 {
+                ar = gfork_gfx::f_mix(ar, 1.0, hf); ag = gfork_gfx::f_mix(ag, 0.92, hf); ab = gfork_gfx::f_mix(ab, 0.95, hf);
+            }
         }
     } else if hx > gfork_gfx::CLAY_OX + 0.5 && hx < -gfork_gfx::CLAY_OX - 0.5 && hy > gfork_gfx::CLAY_OY + 0.5 && hy < 10.3 && hz > gfork_gfx::CLAY_OZ + 0.5 && hz < -gfork_gfx::CLAY_OZ - 0.5 {
         let fx = gfork_gfx::f_clamp((hx - gfork_gfx::CLAY_OX) * gfork_gfx::CLAY_INV_C, 1.0, 61.99);
@@ -752,9 +763,11 @@ fn pack_farm_scene(st: const farm_sim::FarmSim&, cam_x: f32, cam_y: f32, cam_z: 
         if !st.actors[i].alive || (hide_player && i == 0) { continue; }
         if n >= MAX_ENTS { break; }
         let o = 16 + n * 8;
+        let flash_q = floor(gfork_gfx::f_clamp01(st.actors[i].hit_flash * 3.0) * 15.0 + 0.5);
+        let sq_c = gfork_gfx::f_clamp(st.actors[i].squash, -0.32, 0.30);
         scene_f[o + 0] = st.actors[i].x; scene_f[o + 1] = st.actors[i].y; scene_f[o + 2] = st.actors[i].z;
-        scene_f[o + 3] = 1.45;           scene_f[o + 4] = st.actors[i].yaw; scene_f[o + 5] = st.actors[i].species;
-        scene_f[o + 6] = st.actors[i].anim_ph; scene_f[o + 7] = st.actors[i].hit_flash;
+        scene_f[o + 3] = 1.68;           scene_f[o + 4] = st.actors[i].yaw; scene_f[o + 5] = st.actors[i].species;
+        scene_f[o + 6] = st.actors[i].anim_ph; scene_f[o + 7] = flash_q * 4.0 + (sq_c + 1.0);
         n += 1;
     }
     for i in 0..farm_sim::MAX_PROJS {

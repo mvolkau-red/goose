@@ -65,6 +65,12 @@ pure inline fn f_smin(a: f32, b: f32, k: f32) -> f32 {
 
 pure inline fn f_smax(a: f32, b: f32, k: f32) -> f32 = -f_smin(-a, -b, k);
 
+// Shared 1-step Secant root refinement for raymarchers (sub-voxel silhouette snapping, zero register bloat)
+pure inline fn secant_snap(t_prev: f32, d_prev: f32, t: f32, d: f32) -> f32 {
+    let dn = d_prev - d;
+    return if dn > 1.0e-4 && d_prev > 0.0 { f_clamp(t_prev + (t - t_prev) * d_prev / dn, t_prev, t) } else { t };
+}
+
 // 2D Analytic SDFs (AA HUDs, reticles, decals, UI badges)
 pure inline fn sd_box2d(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
     let qx = f_abs(px) - bx + r;
