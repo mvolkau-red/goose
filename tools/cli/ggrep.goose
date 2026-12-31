@@ -24,6 +24,7 @@ struct GrepOpts {
     matrix_mode:   bool = false, // CP-171c: 1-pass AVX2 FatTeddy multi-pattern hit matrix
     scrub_out:     bool = false, // CP-171c: 64-bit bloom + keyed-BLAKE3 PII/secret firewall
     cas_spill:     bool = false, // CP-171c: lossless `.gfork/cas` zoom handle on overflow
+    tracked_only:  bool = false, // 53C-GIT-DIRC-FASTWALK: opt-in .git/index (DIRC) tracked files only
     cas_spill_at:  i64  = 8192,
     max_depth:     i64  = -1,
     max_count:     i64  = -1,
@@ -1345,6 +1346,44 @@ fn scan_matrix_buf(path: const u8[:], data: const u8[:], td: const search::Teddy
     return total;
 }
 
+pure fn glob_path_accepts(gf: const GlobFilter&, rel: const u8[:], name: const u8[:]) -> bool {
+    if gf.offs.len == 0 { return true; }
+    var seg_s: i64 = 0;
+    for i in 0..rel.len {
+        if rel[i] == '/' || rel[i] == '\\' {
+            if i > seg_s && glob_dir_pruned(gf, rel[..i], rel[seg_s..i]) { return false; }
+            seg_s = i + 1;
+        }
+    }
+    return glob_accepts(gf, rel, name);
+}
+
+// Streams tracked regular files from `.git/index` under `root`, enforcing `max_depth` and `gf`
+// (including ancestor directory pruning for negative `-g '!dir/'` / `-g '!dir'` globs).
+fn each_tracked_file<Cb>(root: const u8[:], opts: GrepOpts, gf: const GlobFilter&) -> bool {
+    var idx_nul: u8[>..] = [];
+    if !fs::read_git_index(root, idx_nul, true) { return false; }
+    if opts.max_depth == 0 { return true; }
+    var full: u8[>..] = [];
+    var pos: i64 = 0;
+    while pos < idx_nul.len {
+        let z = find_byte(idx_nul[pos..], 0);
+        let end = if z < 0 { idx_nul.len } else { pos + z };
+        let rec = idx_nul[pos..end];
+        pos = if z < 0 { idx_nul.len } else { end + 1 };
+        if rec.len < 2 || rec[0] != 'f' { continue; }
+        let rel = rec[1..];
+        let d = fs::rel_depth(rel);
+        if opts.max_depth >= 0 && d > opts.max_depth { continue; }
+        let name = fs::base(rel);
+        if !glob_path_accepts(gf, rel, name) { continue; }
+        full.clear();
+        if root == "." { full.append(rel); } else { fs::join(full, root, rel); }
+        if !Cb(full[..], rel, d) { break; }
+    }
+    return true;
+}
+
 fn run_matrix_mode(paths: const (const u8[:])[:], pats: const (const u8[:])[:],
                    opts: GrepOpts, gf: const GlobFilter&, cap: GrepOutCap&) -> i64, bool {
     if pats.len == 0 || pats.len > 64 {
@@ -1375,6 +1414,27 @@ fn run_matrix_mode(paths: const (const u8[:])[:], pats: const (const u8[:])[:],
             total += h;
             if out.len > 0 { cap_emit_chunk(cap, out[..], 1, opts); }
         } else if is_dir(p) {
+            if opts.tracked_only {
+                let ok_idx = each_tracked_file(p, opts, gf) { full, _rel, _d =>
+                    if cap.truncated && (!opts.cas_spill || cap.spill_capped) {
+                        false
+                    } else {
+                        fbuf.clear();
+                        if read_file(full, fbuf) {
+                            out.clear();
+                            let h = scan_matrix_buf(full, fbuf[..], td, pats, opts, out);
+                            total += h;
+                            if out.len > 0 { cap_emit_chunk(cap, out[..], 1, opts); }
+                        }
+                        true
+                    }
+                };
+                if !ok_idx {
+                    write_stderr(str("ggrep: ", p, ": not a git repository (or unsupported/missing .git/index)\n")[..]);
+                    had_err = true;
+                }
+                continue;
+            }
             let base_gi = fs::GitIgnore { .. };
             let _ = fs::walk_subtree_with(p, "", 0, base_gi, wopts) { kind, full, rel, name, cur_fd, _d =>
                 if kind == 'd' {
@@ -1415,47 +1475,64 @@ fn run_matrix_mode(paths: const (const u8[:])[:], pats: const (const u8[:])[:],
 
 fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
                        gf: const GlobFilter&, re: regex::Regex&, needle: const u8[:],
-                       cap: GrepOutCap&) -> i64 {
-    if opts.max_depth == 0 { return 0; }
-    var raw: u8[>..] = [];
-    if !read_dir_fast(root, raw) { return 0; }
+                       cap: GrepOutCap&) -> i64, bool {
     var root_gi = fs::GitIgnore { .. };
-    var scratch: u8[>..] = [];
-    if !opts.no_ignore { fs::ignore_load_from_raw(root_gi, "", root, raw[..], scratch); }
-
     var seed_text: u8[>..]       = [];
     var seeds:     SeedItem[>..] = [];
-    expand_dir_from_raw(root, "", 0, root_gi, gf, opts, raw[..], seed_text, seeds);
-    if seeds.len == 0 { return 0; }
-
     let hw = if opts.threads > 0 { opts.threads } else { min(hardware_threads(), 8) };
     var nw = if hw > 1 { hw } else { 1 };
 
-    // Expand one level only when top-level dir has fewer seeds than `nw * 2` (preserves `parent_fd` `openat`).
-    if nw > 1 && seeds.len < nw * 2 && (opts.max_depth < 0 || opts.max_depth > 2) {
-        var expanded: SeedItem[>..] = [];
-        var sub_raw:  u8[>..]       = [];
-        for i in 0..seeds.len {
-            let s = seeds[i];
-            if s.kind == 'd' {
-                let d_full = seed_text[s.full_off..s.full_off + s.full_len];
-                let d_rel = seed_text[s.rel_off..s.rel_off + s.rel_len];
-                sub_raw.clear();
-                if !read_dir_fast(d_full, sub_raw) { continue; }
-                var sub_gi = fs::GitIgnore { .. };
-                if !opts.no_ignore { fs::ignore_load_from_raw(sub_gi, d_rel, d_full, sub_raw[..], scratch); }
-                if sub_gi.rules.len == 0 {
-                    expand_dir_from_raw(d_full, d_rel, s.depth, root_gi, gf, opts,
-                                        sub_raw[..], seed_text, expanded);
+    if opts.tracked_only {
+        let ok_idx = each_tracked_file(root, opts, gf) { full, rel, d =>
+            let fo = seed_text.len as! i32;
+            seed_text.append(full);
+            let ro = seed_text.len as! i32;
+            seed_text.append(rel);
+            seeds.push(SeedItem {
+                kind: 'f', full_off: fo, full_len: full.len as! i32,
+                rel_off: ro, rel_len: rel.len as! i32, depth: d as! i32,
+            });
+            true
+        };
+        if !ok_idx { return 0, false; }
+        if seeds.len == 0 { return 0, true; }
+        if opts.list_files { nw = 1; }
+    } else {
+        if opts.max_depth == 0 { return 0, true; }
+        var raw: u8[>..] = [];
+        if !read_dir_fast(root, raw) { return 0, true; }
+        var scratch: u8[>..] = [];
+        if !opts.no_ignore { fs::ignore_load_from_raw(root_gi, "", root, raw[..], scratch); }
+
+        expand_dir_from_raw(root, "", 0, root_gi, gf, opts, raw[..], seed_text, seeds);
+        if seeds.len == 0 { return 0, true; }
+
+        // Expand one level only when top-level dir has fewer seeds than `nw * 2` (preserves `parent_fd` `openat`).
+        if nw > 1 && seeds.len < nw * 2 && (opts.max_depth < 0 || opts.max_depth > 2) {
+            var expanded: SeedItem[>..] = [];
+            var sub_raw:  u8[>..]       = [];
+            for i in 0..seeds.len {
+                let s = seeds[i];
+                if s.kind == 'd' {
+                    let d_full = seed_text[s.full_off..s.full_off + s.full_len];
+                    let d_rel = seed_text[s.rel_off..s.rel_off + s.rel_len];
+                    sub_raw.clear();
+                    if !read_dir_fast(d_full, sub_raw) { continue; }
+                    var sub_gi = fs::GitIgnore { .. };
+                    if !opts.no_ignore { fs::ignore_load_from_raw(sub_gi, d_rel, d_full, sub_raw[..], scratch); }
+                    if sub_gi.rules.len == 0 {
+                        expand_dir_from_raw(d_full, d_rel, s.depth, root_gi, gf, opts,
+                                            sub_raw[..], seed_text, expanded);
+                    } else {
+                        expanded.push(s);
+                    }
                 } else {
                     expanded.push(s);
                 }
-            } else {
-                expanded.push(s);
             }
+            seeds = copy(expanded);
+            if seeds.len == 0 { return 0, true; }
         }
-        seeds = copy(expanded);
-        if seeds.len == 0 { return 0; }
     }
 
     if nw > seeds.len { nw = seeds.len; }
@@ -1510,7 +1587,7 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
                 }
             }
             for tid in wids { thread_wait(tid); }
-            return total;
+            return total, true;
         }
     }
 
@@ -1566,11 +1643,11 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
         }
     }
     if out.len > 0 || out_hits > 0 { cap_emit_chunk(cap, out[..], out_hits, opts); }
-    return total;
+    return total, true;
 }
 
 fn print_help() {
-    write_stdout("ggrep — pure-Goose parallel search (AVX2 literal + DFA + O(N*M) PikeVM + in-proc .zst/.gz/.lz4)\nUsage: ggrep [OPTIONS] PATTERN [PATH...]\nOptions:\n  -F, --fixed-strings       Treat pattern as a literal string\n  -i, --ignore-case         Case-insensitive search\n  -w, --word-regexp         Match whole words only\n  -n, --line-number         Show 1-based line numbers\n  -H, --with-filename       Always print file path\n  -h, --no-filename         Never print file path\n  -l, --files-with-matches  Print only paths of matching files\n  -c, --count               Print count of matching lines per file\n  -v, --invert-match        Select non-matching lines\n  -m, --max-count N         Stop after N matches per file\n  -A, --after-context N     Show N lines after each match\n  -B, --before-context N    Show N lines before each match\n  -C, --context N           Show N lines before and after each match\n      --max-columns N       Truncate emitted lines longer than N bytes\n      --max-total N         Stop globally after N matching lines\n      --max-bytes N         Stop globally after N output bytes\n  -z, --search-zip          Decompress .zst/.gz/.lz4 in-process\n  -a, --text                Search binary files\n  -g, --glob GLOB           Include/exclude (!GLOB) file glob\n  -d, --max-depth N         Maximum directory recursion depth\n  -j, --threads N           Number of worker threads\n  -e, --regexp PATTERN      Specify pattern explicitly (repeatable)\n      --files               Print each file that would be searched\n  -., --hidden              Search hidden files and directories\n  -u, --no-ignore           Do not respect .gitignore files\n      --json                Emit structured NDJSON agent output\n      --matrix              1-pass AVX2 FatTeddy multi-pattern hit matrix (1..64 -e patterns)\n      --cas-spill[=N]       Spill full output to .gfork/cas on overflow (default 8192 B)\n      --scrub               Redact PII/secrets with keyed-BLAKE3 tags before stdout\n");
+    write_stdout("ggrep — pure-Goose parallel search (AVX2 literal + DFA + O(N*M) PikeVM + in-proc .zst/.gz/.lz4)\nUsage: ggrep [OPTIONS] PATTERN [PATH...]\nOptions:\n  -F, --fixed-strings       Treat pattern as a literal string\n  -i, --ignore-case         Case-insensitive search\n  -w, --word-regexp         Match whole words only\n  -n, --line-number         Show 1-based line numbers\n  -H, --with-filename       Always print file path\n  -h, --no-filename         Never print file path\n  -l, --files-with-matches  Print only paths of matching files\n  -c, --count               Print count of matching lines per file\n  -v, --invert-match        Select non-matching lines\n  -m, --max-count N         Stop after N matches per file\n  -A, --after-context N     Show N lines after each match\n  -B, --before-context N    Show N lines before each match\n  -C, --context N           Show N lines before and after each match\n      --max-columns N       Truncate emitted lines longer than N bytes\n      --max-total N         Stop globally after N matching lines\n      --max-bytes N         Stop globally after N output bytes\n  -z, --search-zip          Decompress .zst/.gz/.lz4 in-process\n  -a, --text                Search binary files\n  -g, --glob GLOB           Include/exclude (!GLOB) file glob\n  -d, --max-depth N         Maximum directory recursion depth\n  -j, --threads N           Number of worker threads\n  -e, --regexp PATTERN      Specify pattern explicitly (repeatable)\n      --files               Print each file that would be searched\n      --tracked             Only search git-tracked files directly from .git/index (DIRC v2/v3/v4)\n  -., --hidden              Search hidden files and directories\n  -u, --no-ignore           Do not respect .gitignore files\n      --json                Emit structured NDJSON agent output\n      --matrix              1-pass AVX2 FatTeddy multi-pattern hit matrix (1..64 -e patterns)\n      --cas-spill[=N]       Spill full output to .gfork/cas on overflow (default 8192 B)\n      --scrub               Redact PII/secrets with keyed-BLAKE3 tags before stdout\n");
 }
 
 fn run_cli_paths<Z, G>(paths: const (const u8[:])[:], pat: const u8[:], opts: GrepOpts,
@@ -1597,7 +1674,12 @@ fn run_cli_paths<Z, G>(paths: const (const u8[:])[:], pat: const u8[:], opts: Gr
             total += mcnt;
             cap_emit_chunk(cap, out[..], mcnt, opts);
         } else if is_dir(p) {
-            total += search_dir_parallel(p, pat, opts, gf, re, needle, cap);
+            let dh, ok = search_dir_parallel(p, pat, opts, gf, re, needle, cap);
+            total += dh;
+            if !ok {
+                write_stderr(str("ggrep: ", p, ": not a git repository (or unsupported/missing .git/index)\n")[..]);
+                had_err = true;
+            }
         } else if file_exists(p) {
             out.clear();
             let mcnt = process_file(p, opts, re, needle, zdec, gdec, fbuf, dbuf, out, true);
@@ -1639,6 +1721,7 @@ fn main() {
             else if a == "--search-zip" { opts.search_zip = true; }
             else if a == "--text" { opts.text_mode = true; }
             else if a == "--files" { opts.list_files = true; }
+            else if a == "--tracked" { opts.tracked_only = true; }
             else if a == "--hidden" { opts.hidden = true; }
             else if a == "--no-ignore" { opts.no_ignore = true; }
             else if a == "--json" || a == "--format=json" { opts.json_out = true; }
@@ -1772,7 +1855,7 @@ fn main() {
     }
 
     if paths.len == 0 {
-        if !opts.list_files && !is_tty(0) {
+        if !opts.list_files && !opts.tracked_only && !is_tty(0) {
             paths.push("-");
         } else {
             paths.push(".");
