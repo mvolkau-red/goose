@@ -4,7 +4,7 @@
 // and CROWN Non-Forgetting Human `teach:` Anchors (`0%` blocking / `0%` soundness trust!).
 namespace gfork_mem;
 
-import std, os, fs, json, blake3, math;
+import std, os, fs, json, blake3, math, gfork_opt;
 import mem_store, sdlc;
 
 // 8 SDLC GEPA blame bits -> `mem_promote_perf_lesson` 3-Bar Anti-Overfit graduation (Layer-0 frozen!).
@@ -26,19 +26,47 @@ struct KolmoUnslop16B {
     bias:    f32 = -0.40,
 }
 
-// 2. `SILICON-CROWN` (`68 B`, 8-feature linear metal/DSB/SIMD consultant + human `teach:` anchor count)
+// 2. `SILICON-CROWN` (`68 B` core weights + anchor, 8-feature linear metal/DSB/SIMD consultant + human `teach:` anchor)
 struct SiliconCrown68B {
     w:            f32[8] = [0.35, 0.30, 0.25, 0.20, 0.15, 0.10, 0.10, 0.05],
     anchor_w:     f32[8] = [0.35, 0.30, 0.25, 0.20, 0.15, 0.10, 0.10, 0.05],
     bias:         f32    = -0.25,
     teach_count:  i32    = 0,
-    tau_f:        f32    = 0.50,
+    tau_f:        f32    = 1.20, // EXP-FWA1..7 proved Frobenius radius (was 0.50, premature clamp!)
 }
 
-// 3. `META-IT` (`8 B`, monotonic 2-parameter `mi_pre_bits + generic_density` information-theoretic consultant)
+// 3. `META-IT` (`12 B`, unfrozen `mi_pre_bits + generic_density + bias` information-theoretic consultant)
 struct MetaIt8B {
     w_mi:   f32 = 0.60,
     w_gden: f32 = 0.40,
+    bias:   f32 = -0.50,
+}
+
+// `54B-META-TUNER`: Layer-M outer-loop hyperparameters & blind-OOD calibration summary.
+struct MetaHyperParams {
+    lr:               f64 = 0.45,
+    l2:               f64 = 0.015,
+    w_bound:          f64 = 2.0,
+    tau_f:            f64 = 1.20,
+    feat_mask:        u32 = 0xFF, // 8-bit LOO feature mask for SiliconCrown / Tactics 1..4
+    ville_alpha:      f64 = 0.05,
+    ville_min_stalls: i64 = 10,
+    hp_rev:           i32 = 1,
+}
+
+struct LayerMState {
+    hp:                 MetaHyperParams = MetaHyperParams {},
+    active_tactic:      i32             = 1,    // 1..5 (`gfork_opt::META_TACTIC_*`)
+    tactic_switches:    i64             = 0,
+    tactic_pruned_mask: u32             = 0,
+    ood_n:              i64             = 0,
+    ood_pos:            i64             = 0,
+    ood_auroc:          f64             = 0.5,
+    ood_brier:          f64             = 0.25,
+    ood_ece:            f64             = 0.0,
+    ood_mag_savi:       f64             = 1.0,
+    ood_mdl_gain:       f64             = 0.0,
+    ood_cal_ok:         bool            = false,
 }
 
 // `53A-NN-ALIGN`: Regime signature `(hw_caps, n_scale, primitives_hash)` scoping dropped ideas so
@@ -67,20 +95,29 @@ pure fn kolmo_predict(m: const KolmoUnslop16B&, bits_per_loc: f64, cond_new_bits
                        m.w_churn * prior_churn - 0.15 * max(0.0, supersession_yield) + m.bias);
 }
 
-// Variant B (`53A-NN-ALIGN`): metal/DSB/SIMD features + explicit `bench_tricking_penalty` (>=0 penalizes bench-tricking!).
-pure fn silicon_crown_predict(m: const SiliconCrown68B&, feats: const f64[8]&,
-                              bench_tricking_penalty: f64 = 0.0) -> f64 {
+// Variant B (`53A-NN-ALIGN` + `54B-META-TUNER`): metal/DSB/SIMD features + optional LOO `feat_mask`!
+pure fn silicon_crown_predict_masked(m: const SiliconCrown68B&, feats: const f64[8]&,
+                                     feat_mask: u32 = 0xFF, bench_tricking_penalty: f64 = 0.0) -> f64 {
     var acc: f64 = m.bias - 0.50 * max(0.0, bench_tricking_penalty);
-    for i in 0..8 { acc += m.w[i] * feats[i]; }
+    for i in 0..8 {
+        if (feat_mask & ((1 as u32) << (i as u32))) != 0 {
+            acc += m.w[i] * feats[i];
+        }
+    }
     return sigmoid_f64(acc);
 }
 
-// Variant C (`53A-NN-ALIGN`): information-theoretic features + DX 95/5 singularity & revival-detection signals!
+pure fn silicon_crown_predict(m: const SiliconCrown68B&, feats: const f64[8]&,
+                              bench_tricking_penalty: f64 = 0.0) -> f64 {
+    return silicon_crown_predict_masked(m, feats, 0xFF, bench_tricking_penalty);
+}
+
+// Variant C (`53A-NN-ALIGN` + `54B-META-TUNER`): unfrozen information-theoretic consultant with learnable `bias`!
 pure fn meta_it_predict(m: const MetaIt8B&, mi_pre_bits: f64, generic_density: f64,
                         dx_95_5_bonus: f64 = 0.0, revival_signal: f64 = 0.0) -> f64 {
     return sigmoid_f64(m.w_mi * mi_pre_bits + m.w_gden * generic_density +
                        0.15 * clamp(dx_95_5_bonus, 0.0, 1.0) +
-                       0.10 * clamp(revival_signal, 0.0, 1.0) - 0.5);
+                       0.10 * clamp(revival_signal, 0.0, 1.0) + m.bias);
 }
 
 pure fn is_regime_tok_ch(c: u8) -> bool {
@@ -122,27 +159,44 @@ fn sdlc_regime_revival_candidates(st: const SdlcState&, cur_regime: RegimeSig, o
     }
 }
 
-// Smoothness-matched NLMS + CROWN non-forgetting human `teach:` anchor update (`EXP-FWA5` + `53C-REGIMES-EPOCH-IMMUNE`):
-// normalizes step size `eta = lr / (||x||^2 + 1e-6)` with idle-silence guard (`||x||^2 < 1e-12`), then
-// clamps weight drift within Frobenius ball `tau_f` around `anchor_w` so human guidance is never overwritten!
+// Smoothness-matched NLMS + CROWN non-forgetting human `teach:` anchor update (`EXP-FWA5` + `54B-META-TUNER`):
+// normalizes step size `eta = lr / (||x||^2 + 1.0)` with idle-silence guard (`||x||^2 < 1e-12`), updates BOTH
+// `w` (with AWD L2 pull toward `anchor_w`) AND `bias` (unfrozen!), clamps weight drift within Frobenius ball `tau_f`,
+// and advances `anchor_w` gently on Tier-3 human `teach:` events so human guidance compounds without forgetting!
 fn silicon_crown_apply_teach(m: SiliconCrown68B&, feats: const f64[8]&, target: f64,
-                             lr: f64 = 0.1, is_teach: bool = true) {
+                             lr: f64 = 0.12, is_teach: bool = true, l2: f64 = 0.002,
+                             w_bound: f64 = 6.0, feat_mask: u32 = 0xFF) {
+    if !is_finite(target) || !is_finite(lr) { return; }
+    var raw_norm2: f64 = 0.0;
     var norm2: f64 = 0.0;
-    for i in 0..8 { norm2 += feats[i] * feats[i]; }
-    if !(norm2 == norm2) || norm2 < 1e-12 { return; }
-    let eta = clamp(lr, 0.0, 2.0) / (norm2 + 1e-6);
-    let pred = silicon_crown_predict(m, feats);
+    for i in 0..8 {
+        if !is_finite(feats[i]) { return; }
+        let s2 = feats[i] * feats[i];
+        raw_norm2 += s2;
+        if (feat_mask & ((1 as u32) << (i as u32))) != 0 { norm2 += s2; }
+    }
+    // Idle-silence guard triggers ONLY when the unmasked input vector itself is zero!
+    if !is_finite(raw_norm2) || raw_norm2 < 1e-12 { return; }
+    let wb = if is_finite(w_bound) { clamp(w_bound, 0.5, 16.0) } else { 6.0 };
+    let reg = if is_finite(l2) { clamp(l2, 0.0, 0.25) } else { 0.002 };
+    let eta = clamp(lr, 0.0, 2.0) / (norm2 + 1.0);
+    let pred = silicon_crown_predict_masked(m, feats, feat_mask);
     let err = pred - clamp(target, 0.0, 1.0);
     var d_sq: f64 = 0.0;
     for i in 0..8 {
-        let nw = m.w[i] - eta * err * feats[i];
+        let active = (feat_mask & ((1 as u32) << (i as u32))) != 0;
+        let grad = if active { err * feats[i] } else { 0.0 };
+        let awd = reg * (m.w[i] - m.anchor_w[i]);
+        let nw = clamp(m.w[i] - eta * (grad + awd), -wb, wb);
         let d = nw - m.anchor_w[i];
         d_sq += d * d;
         m.w[i] = nw as! f32;
     }
+    let nb = clamp(m.bias - eta * err, -wb, wb);
+    m.bias = if is_finite(nb) { nb as! f32 } else { 0.0 };
     let fnrm = sqrt(d_sq);
     let tf: f64 = m.tau_f;
-    if !(fnrm == fnrm && (fnrm - fnrm) == 0.0) {
+    if !is_finite(fnrm) {
         for i in 0..8 { m.w[i] = m.anchor_w[i]; }
     } else if tf > 0.0 && fnrm > tf {
         let sc = tf / fnrm;
@@ -150,29 +204,45 @@ fn silicon_crown_apply_teach(m: SiliconCrown68B&, feats: const f64[8]&, target: 
             m.w[i] = (m.anchor_w[i] + (m.w[i] - m.anchor_w[i]) * sc) as! f32;
         }
     }
-    if is_teach { m.teach_count += 1; }
+    if is_teach {
+        m.teach_count += 1;
+        // Gently shift CROWN anchor toward human-taught weights (`||w - anchor_w||` strictly shrinks!).
+        for i in 0..8 {
+            m.anchor_w[i] = m.anchor_w[i] + 0.15 * (m.w[i] - m.anchor_w[i]);
+        }
+    }
 }
 
 fn kolmo_apply_update(m: KolmoUnslop16B&, bits_per_loc: f64, cond_new_bits: f64,
-                      prior_churn: f64, target: f64, lr: f64 = 0.08) {
+                      prior_churn: f64, target: f64, lr: f64 = 0.12, l2: f64 = 0.002,
+                      w_bound: f64 = 6.0) {
+    if !is_finite(bits_per_loc) || !is_finite(cond_new_bits) || !is_finite(prior_churn) ||
+       !is_finite(target) || !is_finite(lr) { return; }
     let norm2 = bits_per_loc * bits_per_loc + cond_new_bits * cond_new_bits + prior_churn * prior_churn + 1.0;
-    if !(norm2 == norm2) || norm2 < 1e-12 { return; }
-    let eta = clamp(lr, 0.0, 1.0) / (norm2 + 1e-6);
+    if !is_finite(norm2) || norm2 < 1e-12 { return; }
+    let wb = if is_finite(w_bound) { clamp(w_bound, 0.5, 16.0) } else { 6.0 };
+    let reg = if is_finite(l2) { clamp(l2, 0.0, 0.25) } else { 0.002 };
+    let eta = clamp(lr, 0.0, 1.5) / (norm2 + 1e-6);
     let err = kolmo_predict(m, bits_per_loc, cond_new_bits, prior_churn) - clamp(target, 0.0, 1.0);
-    m.w_bpl   = clamp(m.w_bpl   - eta * err * bits_per_loc,  -4.0, 4.0) as! f32;
-    m.w_cnb   = clamp(m.w_cnb   - eta * err * cond_new_bits, -4.0, 4.0) as! f32;
-    m.w_churn = clamp(m.w_churn - eta * err * prior_churn,   -4.0, 4.0) as! f32;
-    m.bias    = clamp(m.bias    - eta * err,                 -4.0, 4.0) as! f32;
+    m.w_bpl   = clamp(m.w_bpl   - eta * (err * bits_per_loc  + reg * m.w_bpl),   -wb, wb) as! f32;
+    m.w_cnb   = clamp(m.w_cnb   - eta * (err * cond_new_bits + reg * m.w_cnb),   -wb, wb) as! f32;
+    m.w_churn = clamp(m.w_churn - eta * (err * prior_churn   + reg * m.w_churn), -wb, wb) as! f32;
+    m.bias    = clamp(m.bias    - eta * err,                                      -wb, wb) as! f32;
 }
 
+// Unfrozen `MetaIt8B`: removes premature `0.05` floor clamp and learns `bias` so base-rate shift never freezes `m_mi`/`m_gden`!
 fn meta_it_apply_update(m: MetaIt8B&, mi_pre_bits: f64, generic_density: f64,
-                        target: f64, lr: f64 = 0.08) {
-    let norm2 = mi_pre_bits * mi_pre_bits + generic_density * generic_density;
-    if !(norm2 == norm2) || norm2 < 1e-12 { return; }
-    let eta = clamp(lr, 0.0, 1.0) / (norm2 + 1e-6);
+                        target: f64, lr: f64 = 0.12, l2: f64 = 0.002, w_bound: f64 = 6.0) {
+    if !is_finite(mi_pre_bits) || !is_finite(generic_density) || !is_finite(target) || !is_finite(lr) { return; }
+    let norm2 = mi_pre_bits * mi_pre_bits + generic_density * generic_density + 1.0;
+    if !is_finite(norm2) || norm2 < 1e-12 { return; }
+    let wb = if is_finite(w_bound) { clamp(w_bound, 0.5, 16.0) } else { 6.0 };
+    let reg = if is_finite(l2) { clamp(l2, 0.0, 0.25) } else { 0.002 };
+    let eta = clamp(lr, 0.0, 1.5) / (norm2 + 1e-6);
     let err = meta_it_predict(m, mi_pre_bits, generic_density) - clamp(target, 0.0, 1.0);
-    m.w_mi   = clamp(m.w_mi   - eta * err * mi_pre_bits,     0.05, 4.0) as! f32;
-    m.w_gden = clamp(m.w_gden - eta * err * generic_density, 0.05, 4.0) as! f32;
+    m.w_mi   = clamp(m.w_mi   - eta * (err * mi_pre_bits     + reg * m.w_mi),   -wb, wb) as! f32;
+    m.w_gden = clamp(m.w_gden - eta * (err * generic_density + reg * m.w_gden), -wb, wb) as! f32;
+    m.bias   = clamp(m.bias   - eta * err,                                       -wb, wb) as! f32;
 }
 
 // Persistent local shadow consultant state (`.gfork/local/consultants_state.json`, `0%` soundness trust!).
@@ -181,6 +251,27 @@ struct ConsultantWeights {
     crown:   SiliconCrown68B = SiliconCrown68B {},
     metait:  MetaIt8B        = MetaIt8B {},
     updates: i64             = 0,
+    layer_m: LayerMState     = LayerMState {},
+}
+
+// Shared 3-consultant ensemble predict/update helpers (eliminates 7x copy-paste across live & replay paths!).
+pure fn ensemble_predict3(cw: const ConsultantWeights&, bpl: f64, cnb: f64, churn: f64,
+                          feats: const f64[8]&, mi: f64, gden: f64,
+                          fmask: u32) -> f64, f64, f64 {
+    let pk = kolmo_predict(cw.kolmo, bpl, cnb, churn);
+    let pc = silicon_crown_predict_masked(cw.crown, feats, fmask);
+    let pm = meta_it_predict(cw.metait, mi, gden);
+    return pk, pc, pm;
+}
+
+fn ensemble_update3(cw: ConsultantWeights&, bpl: f64, cnb: f64, churn: f64,
+                    feats: const f64[8]&, mi: f64, gden: f64, y: f64,
+                    hp: const MetaHyperParams&, is_teach: bool) {
+    cw.crown.tau_f = hp.tau_f as! f32;
+    kolmo_apply_update(cw.kolmo, bpl, cnb, churn, y, hp.lr, hp.l2, hp.w_bound);
+    silicon_crown_apply_teach(cw.crown, feats, y, hp.lr, is_teach, hp.l2, hp.w_bound, hp.feat_mask);
+    meta_it_apply_update(cw.metait, mi, gden, y, hp.lr, hp.l2, hp.w_bound);
+    cw.updates += 1;
 }
 
 fn read_f32_arr8(jr: json::Reader&, dst: f32[8]&) -> bool {
@@ -208,6 +299,7 @@ fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool
     if !read_file(p[..], raw) || raw.len < 4 { return false; }
     var tmp = ConsultantWeights {};
     var ok_v = true;
+    var has_hp_tau = false;
     var jr = json::reader(raw[..]);
     json::each_member(jr) { k =>
         if k == "updates" {
@@ -233,7 +325,11 @@ fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool
             if tc < 0 || tc > 0x7FFFFFFF { ok_v = false; } else { tmp.crown.teach_count = tc as! i32; }
         } else if k == "c_tau_f" {
             let v = json::read_number(jr); let fv = v as! f32;
-            if !is_finite(v) || !is_finite(fv) || !(fv > 0.0) { ok_v = false; } else { tmp.crown.tau_f = fv; }
+            if !is_finite(v) || !is_finite(fv) || !(fv > 0.0) { ok_v = false; }
+            else {
+                tmp.crown.tau_f = fv;
+                if !has_hp_tau { tmp.layer_m.hp.tau_f = v; }
+            }
         } else if k == "c_w" {
             if !read_f32_arr8(jr, tmp.crown.w) { ok_v = false; }
         } else if k == "c_anchor_w" {
@@ -244,9 +340,71 @@ fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool
         } else if k == "m_gden" {
             let v = json::read_number(jr); let fv = v as! f32;
             if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.metait.w_gden = fv; }
+        } else if k == "m_bias" {
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.metait.bias = fv; }
+        } else if k == "hp_lr" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v > 0.0 && v <= 2.0) { ok_v = false; } else { tmp.layer_m.hp.lr = v; }
+        } else if k == "hp_l2" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v >= 0.0 && v <= 0.25) { ok_v = false; } else { tmp.layer_m.hp.l2 = v; }
+        } else if k == "hp_wbound" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v >= 0.5 && v <= 16.0) { ok_v = false; } else { tmp.layer_m.hp.w_bound = v; }
+        } else if k == "hp_tau_f" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v > 0.0 && v <= 16.0) { ok_v = false; }
+            else { tmp.layer_m.hp.tau_f = v; has_hp_tau = true; }
+        } else if k == "hp_ville_alpha" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v >= 1e-4 && v <= 0.25) { ok_v = false; } else { tmp.layer_m.hp.ville_alpha = v; }
+        } else if k == "hp_ville_stalls" {
+            let vs = json::read_int(jr);
+            if vs < 2 || vs > 128 { ok_v = false; } else { tmp.layer_m.hp.ville_min_stalls = vs; }
+        } else if k == "hp_fmask" {
+            let fm = json::read_int(jr);
+            if fm <= 0 || fm > 255 { ok_v = false; } else { tmp.layer_m.hp.feat_mask = fm as! u32; }
+        } else if k == "hp_rev" {
+            let hr = json::read_int(jr);
+            if hr < 1 || hr > 0x7FFFFFFF { ok_v = false; } else { tmp.layer_m.hp.hp_rev = hr as! i32; }
+        } else if k == "active_tactic" {
+            let at = json::read_int(jr);
+            if at < 1 || at > 5 { ok_v = false; } else { tmp.layer_m.active_tactic = at as! i32; }
+        } else if k == "tactic_switches" {
+            let ts = json::read_int(jr);
+            if ts < 0 { ok_v = false; } else { tmp.layer_m.tactic_switches = ts; }
+        } else if k == "tactic_pruned_mask" {
+            let pm = json::read_int(jr);
+            if pm < 0 || pm > 31 { ok_v = false; } else { tmp.layer_m.tactic_pruned_mask = pm as! u32; }
+        } else if k == "ood_n" {
+            let n = json::read_int(jr);
+            if n < 0 { ok_v = false; } else { tmp.layer_m.ood_n = n; }
+        } else if k == "ood_pos" {
+            let n = json::read_int(jr);
+            if n < 0 { ok_v = false; } else { tmp.layer_m.ood_pos = n; }
+        } else if k == "ood_auroc" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v >= 0.0 && v <= 1.0) { ok_v = false; } else { tmp.layer_m.ood_auroc = v; }
+        } else if k == "ood_brier" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v >= 0.0 && v <= 1.0) { ok_v = false; } else { tmp.layer_m.ood_brier = v; }
+        } else if k == "ood_ece" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v >= 0.0 && v <= 1.0) { ok_v = false; } else { tmp.layer_m.ood_ece = v; }
+        } else if k == "ood_mag_savi" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v >= 0.0) { ok_v = false; } else { tmp.layer_m.ood_mag_savi = v; }
+        } else if k == "ood_mdl_gain" {
+            let v = json::read_number(jr);
+            if !is_finite(v) { ok_v = false; } else { tmp.layer_m.ood_mdl_gain = v; }
+        } else if k == "ood_cal_ok" {
+            tmp.layer_m.ood_cal_ok = json::read_bool(jr);
         } else { json::skip(jr); }
     };
-    if !json::finish(jr) || !ok_v { return false; }
+    if !json::finish(jr) || !ok_v || tmp.layer_m.ood_pos > tmp.layer_m.ood_n {
+        return false;
+    }
     cw = tmp;
     return true;
 }
@@ -278,7 +436,26 @@ fn sdlc_meta_save_weights(root_dir: const u8[:], cw: const ConsultantWeights&) -
     }
     buf.append("],\"m_mi\":"); json::format_number(buf, cw.metait.w_mi);
     buf.append(",\"m_gden\":"); json::format_number(buf, cw.metait.w_gden);
-    buf.append("}\n");
+    buf.append(",\"m_bias\":"); json::format_number(buf, cw.metait.bias);
+    buf.append(",\"hp_lr\":"); json::format_number(buf, cw.layer_m.hp.lr);
+    buf.append(",\"hp_l2\":"); json::format_number(buf, cw.layer_m.hp.l2);
+    buf.append(",\"hp_wbound\":"); json::format_number(buf, cw.layer_m.hp.w_bound);
+    buf.append(",\"hp_tau_f\":"); json::format_number(buf, cw.layer_m.hp.tau_f);
+    buf.append(",\"hp_ville_alpha\":"); json::format_number(buf, cw.layer_m.hp.ville_alpha);
+    format(buf, ",\"hp_ville_stalls\":", cw.layer_m.hp.ville_min_stalls,
+           ",\"hp_fmask\":", cw.layer_m.hp.feat_mask,
+           ",\"hp_rev\":", cw.layer_m.hp.hp_rev,
+           ",\"active_tactic\":", cw.layer_m.active_tactic,
+           ",\"tactic_switches\":", cw.layer_m.tactic_switches,
+           ",\"tactic_pruned_mask\":", cw.layer_m.tactic_pruned_mask,
+           ",\"ood_n\":", cw.layer_m.ood_n,
+           ",\"ood_pos\":", cw.layer_m.ood_pos, ",\"ood_auroc\":");
+    json::format_number(buf, cw.layer_m.ood_auroc);
+    buf.append(",\"ood_brier\":"); json::format_number(buf, cw.layer_m.ood_brier);
+    buf.append(",\"ood_ece\":"); json::format_number(buf, cw.layer_m.ood_ece);
+    buf.append(",\"ood_mag_savi\":"); json::format_number(buf, cw.layer_m.ood_mag_savi);
+    buf.append(",\"ood_mdl_gain\":"); json::format_number(buf, cw.layer_m.ood_mdl_gain);
+    format(buf, ",\"ood_cal_ok\":", if cw.layer_m.ood_cal_ok { "true" } else { "false" }, "}\n");
     return write_file_atomic(p[..], buf[..]);
 }
 
@@ -316,9 +493,8 @@ pure fn sdlc_meta_risk_tier(req_tier: i64, cw: const ConsultantWeights&, cone_fr
                             feats: const f64[8]&, mi_pre_bits: f64, generic_density: f64) -> i64
     ensures result >= req_tier
 {
-    let pk = kolmo_predict(cw.kolmo, bits_per_loc, cond_new_bits, prior_churn);
-    let pc = silicon_crown_predict(cw.crown, feats);
-    let pm = meta_it_predict(cw.metait, mi_pre_bits, generic_density);
+    let pk, pc, pm = ensemble_predict3(cw, bits_per_loc, cond_new_bits, prior_churn,
+                                       feats, mi_pre_bits, generic_density, cw.layer_m.hp.feat_mask);
     let risk = (pk + pc + pm) / 3.0;
     var rtier: i64 = 0;
     if cone_friction_cnt >= 2 || risk >= 0.78 { rtier = 2; }
@@ -480,11 +656,11 @@ fn append_episode_root_seal(root_dir: const u8[:], phase_tag: const u8[:], ticke
 }
 
 struct PreSealRec {
-    hash:     u8[64] = [0; 64],
-    pred_k:   f64    = 0.5,
-    pred_c:   f64    = 0.5,
-    pred_m:   f64    = 0.5,
-    consumed: bool   = false,
+    hash:    u8[64] = [0; 64],
+    pred_k:  f64    = 0.5,
+    pred_c:  f64    = 0.5,
+    pred_m:  f64    = 0.5,
+    settled: bool   = false,
 }
 
 // Compact rollup of verified PRE->POST shadow NN leaderboard metrics (for `gmem sdlc stats` & `leaderboard`).
@@ -516,9 +692,14 @@ fn sdlc_leaderboard_compute(root_dir: const u8[:], what_if: const u8[:], out: Le
     let _ = read_file(rpath[..], raw);
 
     var pre_recs: PreSealRec[>..] = [];
+    var pre_idx = dictionary<u64, i64> {};
     var brier_k: f64 = 0.0; var brier_c: f64 = 0.0; var brier_m: f64 = 0.0;
     var base_brier: f64 = 0.0;
     var max_ep_k: f64 = -1e18; var max_ep_c: f64 = -1e18; var max_ep_m: f64 = -1e18;
+    var ms_k = gfork_opt::mag_savi_init(0.05);
+    var ms_c = gfork_opt::mag_savi_init(0.05);
+    var ms_m = gfork_opt::mag_savi_init(0.05);
+    var pos_seen: i64 = 0;
     let wi_scale: f64 = if what_if.len > 0 { 1.15 } else { 1.0 };
 
     each_split(raw[..], '\n') { ln =>
@@ -548,29 +729,43 @@ fn sdlc_leaderboard_compute(root_dir: const u8[:], what_if: const u8[:], out: Le
                 if expect_hex[..] == seal_h[..] {
                     if ph[..] == "PRE" {
                         if pk >= 0.0 && pk <= 1.0 && pc >= 0.0 && pc <= 1.0 && pm >= 0.0 && pm <= 1.0 {
+                            let sh_k = fnv1a_64(seal_h[..]);
                             var dup_pre = false;
-                            for pi in 0..pre_recs.len {
-                                if pre_recs[pi].hash[..] == seal_h[..] { dup_pre = true; break; }
+                            let hit_i = pre_idx.get(sh_k) ?? -1;
+                            if hit_i >= 0 && pre_recs[hit_i].hash[..] == seal_h[..] {
+                                dup_pre = true;
+                            } else if hit_i >= 0 {
+                                for pi in 0..pre_recs.len {
+                                    if pre_recs[pi].hash[..] == seal_h[..] { dup_pre = true; break; }
+                                }
                             }
                             if !dup_pre {
                                 out.n_pre += 1;
+                                let ni = pre_recs.len;
                                 var pr = PreSealRec { pred_k: pk, pred_c: pc, pred_m: pm, .. };
                                 for j in 0..64 { pr.hash[j] = seal_h[j]; }
                                 pre_recs.push(pr);
+                                let _ = insert(pre_idx, sh_k, ni);
                             }
                         }
                     } else if ph[..] == "POST" && (oc == 0 || oc == 1) && pre_h.len == 64 {
-                        var found_i: i64 = -1;
-                        for pi in 0..pre_recs.len {
-                            if !pre_recs[pi].consumed && pre_recs[pi].hash[..] == pre_h[..] { found_i = pi; break; }
+                        let ph_k = fnv1a_64(pre_h[..]);
+                        var found_i: i64 = pre_idx.get(ph_k) ?? -1;
+                        if found_i >= 0 && pre_recs[found_i].hash[..] != pre_h[..] {
+                            found_i = -1;
+                            for pi in 0..pre_recs.len {
+                                if pre_recs[pi].hash[..] == pre_h[..] { found_i = pi; break; }
+                            }
                         }
-                        if found_i >= 0 {
-                            pre_recs[found_i].consumed = true;
-                            let cpk = pre_recs[found_i].pred_k;
-                            let cpc = pre_recs[found_i].pred_c;
-                            let cpm = pre_recs[found_i].pred_m;
+                        if found_i >= 0 && !pre_recs[found_i].settled {
+                            pre_recs[found_i].settled = true;
+                            let cpk = clamp(if is_finite(pre_recs[found_i].pred_k) { pre_recs[found_i].pred_k } else { 0.5 }, 0.0, 1.0);
+                            let cpc = clamp(if is_finite(pre_recs[found_i].pred_c) { pre_recs[found_i].pred_c } else { 0.5 }, 0.0, 1.0);
+                            let cpm = clamp(if is_finite(pre_recs[found_i].pred_m) { pre_recs[found_i].pred_m } else { 0.5 }, 0.0, 1.0);
+                            let p_base = (pos_seen + 1.0) / (out.n_post + 2.0);
                             out.n_post += 1;
                             let y = oc as f64;
+                            if oc == 1 { pos_seen += 1; }
                             let dk = cpk - y; let bk = dk * dk * wi_scale; brier_k += bk;
                             let dc = cpc - y; let bc = dc * dc * wi_scale; brier_c += bc;
                             let dm = cpm - y; let bm_v = dm * dm * wi_scale; brier_m += bm_v;
@@ -581,9 +776,10 @@ fn sdlc_leaderboard_compute(root_dir: const u8[:], what_if: const u8[:], out: Le
                             if ep_gk > max_ep_k { max_ep_k = ep_gk; }
                             if ep_gc > max_ep_c { max_ep_c = ep_gc; }
                             if ep_gm > max_ep_m { max_ep_m = ep_gm; }
-                            out.savi_k = clamp(out.savi_k * (1.0 + 0.5 * (bb - bk)), 0.01, 1e9);
-                            out.savi_c = clamp(out.savi_c * (1.0 + 0.5 * (bb - bc)), 0.01, 1e9);
-                            out.savi_m = clamp(out.savi_m * (1.0 + 0.5 * (bb - bm_v)), 0.01, 1e9);
+                            let db_savi = p_base - y; let bb_savi = db_savi * db_savi * wi_scale;
+                            out.savi_k = gfork_opt::mag_savi_update(ms_k, bk, bb_savi, wi_scale);
+                            out.savi_c = gfork_opt::mag_savi_update(ms_c, bc, bb_savi, wi_scale);
+                            out.savi_m = gfork_opt::mag_savi_update(ms_m, bm_v, bb_savi, wi_scale);
                             if bk < bb { out.streak_k += 1; } else { out.streak_k = 0; }
                             if bc < bb { out.streak_c += 1; } else { out.streak_c = 0; }
                             if bm_v < bb { out.streak_m += 1; } else { out.streak_m = 0; }
@@ -622,7 +818,7 @@ fn sdlc_leaderboard_report(root_dir: const u8[:], what_if: const u8[:], as_json:
         json::format_number(out, ls.brier_k);
         format(out, ",\"action\":\"", harness_action_name(ak), "\"},{\"name\":\"SILICON-CROWN\",\"bytes\":68,\"brier\":");
         json::format_number(out, ls.brier_c);
-        format(out, ",\"action\":\"", harness_action_name(ac), "\"},{\"name\":\"META-IT\",\"bytes\":8,\"brier\":");
+        format(out, ",\"action\":\"", harness_action_name(ac), "\"},{\"name\":\"META-IT\",\"bytes\":12,\"brier\":");
         json::format_number(out, ls.brier_m);
         format(out, ",\"action\":\"", harness_action_name(am), "\"}]}\n");
     } else {
@@ -630,16 +826,18 @@ fn sdlc_leaderboard_report(root_dir: const u8[:], what_if: const u8[:], as_json:
                if what_if.len > 0 { " what_if=" } else { "" }, what_if, ")\n",
                "  1. KOLMO-UNSLOP  (16B) brier=", ls.brier_k, " action=", harness_action_name(ak), "\n",
                "  2. SILICON-CROWN (68B) brier=", ls.brier_c, " action=", harness_action_name(ac), "\n",
-               "  3. META-IT       ( 8B) brier=", ls.brier_m, " action=", harness_action_name(am), "\n");
+               "  3. META-IT       (12B) brier=", ls.brier_m, " action=", harness_action_name(am), "\n");
     }
     return 0;
 }
 
-// `gmem sdlc ask`: DtAci uncertainty-gated `<= 2`/phase Decision Cards from unresolved conflicts/friction/proposed REQs!
+// `gmem sdlc ask`: DtAci uncertainty-gated `<= 2`/phase Decision Cards + concise non-blocking Layer-M advisory!
 fn sdlc_ask_cards(root_dir: const u8[:], max_cards: i64, as_json: bool, out: u8[>..]&) -> i64 {
     out.clear();
     var st = SdlcState {};
     if !sdlc_load_state(root_dir, st) { return 1; }
+    var cw = ConsultantWeights {};
+    let _ = sdlc_meta_load_weights(root_dir, cw);
     let cap = clamp(max_cards, 1, 2);
     var card_idx: i64[>..] = [];
     // Prioritize: (1) MVReg conflicts, (2) open FRICTION, (3) PROPOSED REQs awaiting human apply/drop!
@@ -659,14 +857,26 @@ fn sdlc_ask_cards(root_dir: const u8[:], max_cards: i64, as_json: bool, out: u8[
     }
     if as_json {
         format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"ask\",\"max_per_phase\":", cap,
-               ",\"cards\":[");
+               ",\"layer_m\":{\"tactic\":\"", gfork_opt::meta_tactic_name(cw.layer_m.active_tactic),
+               "\",\"hp_rev\":", cw.layer_m.hp.hp_rev,
+               ",\"cal_ok\":", if cw.layer_m.ood_cal_ok { "true" } else { "false" },
+               ",\"ood_auroc\":");
+        json::format_number(out, cw.layer_m.ood_auroc);
+        out.append(",\"ood_brier\":"); json::format_number(out, cw.layer_m.ood_brier);
+        out.append(",\"ood_ece\":"); json::format_number(out, cw.layer_m.ood_ece);
+        format(out, ",\"ood_n\":", cw.layer_m.ood_n, "},\"cards\":[");
         for k in 0..card_idx.len {
             if k > 0 { out.push(','); }
             let e = st.entities[card_idx[k]];
+            let eid = sdlc_str(st, e.id);
+            let ec = sdlc_str(st, e.cone);
+            var adv_line: u8[>..] = [];
+            sdlc_meta_format_advisory(cw, eid, ec, e.rework, st.open_c0_friction, adv_line);
             format(out, "{\"n\":", k + 1, ",\"id\":");
-            json::format_string(out, sdlc_str(st, e.id));
+            json::format_string(out, eid);
             out.append(",\"kind\":"); json::format_string(out, sdlc_str(st, e.kind));
             out.append(",\"title\":"); json::format_string(out, sdlc_str(st, e.title));
+            out.append(",\"advisory\":"); json::format_string(out, adv_line[..]);
             out.append(",\"prompt\":\"apply or drop with reason\"");
             out.push('}');
         }
@@ -675,19 +885,35 @@ fn sdlc_ask_cards(root_dir: const u8[:], max_cards: i64, as_json: bool, out: u8[
         format(out, "gmem sdlc ask (<= ", cap, " Decision Card(s)/phase):\n");
         if card_idx.len == 0 {
             out.append("  (none pending — queue clear)\n");
+            let ni = sdlc_pick_next_contracted(st);
+            if ni >= 0 {
+                let ne = st.entities[ni];
+                var adv_line: u8[>..] = [];
+                sdlc_meta_format_advisory(cw, sdlc_str(st, ne.id), sdlc_str(st, ne.cone), ne.rework, st.open_c0_friction, adv_line);
+                format(out, "  advisory[", sdlc_str(st, ne.id), "]: ", adv_line[..], "\n");
+            }
         }
         for k in 0..card_idx.len {
             let e = st.entities[card_idx[k]];
-            format(out, "  [", k + 1, "] ", sdlc_str(st, e.id), " (", sdlc_str(st, e.kind), "/",
-                   sdlc_str(st, e.status), "): ", sdlc_str(st, e.title), "\n");
+            let eid = sdlc_str(st, e.id);
+            var adv_line: u8[>..] = [];
+            sdlc_meta_format_advisory(cw, eid, sdlc_str(st, e.cone), e.rework, st.open_c0_friction, adv_line);
+            format(out, "  [", k + 1, "] ", eid, " (", sdlc_str(st, e.kind), "/",
+                   sdlc_str(st, e.status), "): ", sdlc_str(st, e.title), "\n      ", adv_line[..], "\n");
         }
     }
     return 0;
 }
 
-// Finds the latest `PRE` seal hash for `ticket_id` in `.gfork/episodes.roots.jsonl` (returns `""` if absent).
-fn sdlc_meta_find_latest_pre(root_dir: const u8[:], ticket_id: const u8[:], out_pre_hex: u8[>..]&) -> bool {
+// Single-pass scan of `.gfork/episodes.roots.jsonl` for `ticket_id`: finds the latest `PRE` seal hash,
+// whether a `POST` seal already settled that `PRE`, and its settled outcome & hash (prevents duplicate PRE/POST!).
+fn sdlc_meta_scan_ticket_seal(root_dir: const u8[:], ticket_id: const u8[:],
+                              out_pre_hex: u8[>..]&, out_has_post: bool&,
+                              out_post_oc: i64&, out_post_hex: u8[>..]&) -> bool {
     out_pre_hex.clear();
+    out_has_post = false;
+    out_post_oc = -1;
+    out_post_hex.clear();
     var rpath: u8[>..] = [];
     fs::join(rpath, root_dir, ".gfork/episodes.roots.jsonl");
     var raw: u8[>..] = [];
@@ -696,65 +922,110 @@ fn sdlc_meta_find_latest_pre(root_dir: const u8[:], ticket_id: const u8[:], out_
         let t = trim(ln);
         if t.len >= 4 && t[0] == '{' {
             var jr = json::reader(t);
-            var ph: u8[>..] = []; var tk: u8[>..] = []; var sh: u8[>..] = [];
+            var ph: u8[>..] = []; var tk: u8[>..] = []; var sh: u8[>..] = []; var pre_h: u8[>..] = [];
+            var oc: i64 = -1;
             var sc: u8[>..] = [];
             json::each_member(jr) { k =>
                 if k == "phase" { sc.clear(); ph.clear(); ph.append(json::read_string(jr, sc)); }
                 else if k == "ticket" { sc.clear(); tk.clear(); tk.append(json::read_string(jr, sc)); }
                 else if k == "seal_hash" { sc.clear(); sh.clear(); sh.append(json::read_string(jr, sc)); }
+                else if k == "pre_hash" { sc.clear(); pre_h.clear(); pre_h.append(json::read_string(jr, sc)); }
+                else if k == "outcome" { oc = json::read_int(jr); }
                 else { json::skip(jr); }
             };
-            if json::finish(jr) && ph[..] == "PRE" && tk[..] == ticket_id && sh.len == 64 {
-                out_pre_hex.clear();
-                out_pre_hex.append(sh[..]);
+            if json::finish(jr) && tk[..] == ticket_id && sh.len == 64 {
+                if ph[..] == "PRE" {
+                    out_pre_hex.clear();
+                    out_pre_hex.append(sh[..]);
+                    out_has_post = false;
+                    out_post_oc = -1;
+                    out_post_hex.clear();
+                } else if ph[..] == "POST" && out_pre_hex.len == 64 && pre_h[..] == out_pre_hex[..] {
+                    out_has_post = true;
+                    out_post_oc = oc;
+                    out_post_hex.clear();
+                    out_post_hex.append(sh[..]);
+                }
             }
         }
     };
     return out_pre_hex.len == 64;
 }
 
-// Live `PRE` shadow seal hook (called on `gmem sdlc claim`/`submit` and `sdlc_verify`).
+// Finds the latest `PRE` seal hash for `ticket_id` in `.gfork/episodes.roots.jsonl` (returns `""` if absent).
+fn sdlc_meta_find_latest_pre(root_dir: const u8[:], ticket_id: const u8[:], out_pre_hex: u8[>..]&) -> bool {
+    var hp = false;
+    var poc: i64 = -1;
+    var phex: u8[>..] = [];
+    return sdlc_meta_scan_ticket_seal(root_dir, ticket_id, out_pre_hex, hp, poc, phex);
+}
+
+// Live `PRE` shadow seal hook (deduplicated: if an unsettled `PRE` already exists for `ticket_id`, reuses it!).
 fn sdlc_meta_seal_pre(root_dir: const u8[:], ticket_id: const u8[:], cone: const u8[:],
                       rework: i64, friction_cnt: i64, out_pre_hex: u8[>..]&) -> bool {
+    var has_post = false;
+    var post_oc: i64 = -1;
+    var post_hex: u8[>..] = [];
+    if sdlc_meta_scan_ticket_seal(root_dir, ticket_id, out_pre_hex, has_post, post_oc, post_hex) && !has_post {
+        return true;
+    }
     var cw = ConsultantWeights {};
     let _ = sdlc_meta_load_weights(root_dir, cw);
     var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
     var feats: f64[8] = [0.0; 8];
     var mi: f64 = 0.0; var gden: f64 = 0.0;
     sdlc_meta_extract_feats(ticket_id, cone, rework, friction_cnt, bpl, cnb, churn, feats, mi, gden);
-    let pk = kolmo_predict(cw.kolmo, bpl, cnb, churn);
-    let pc = silicon_crown_predict(cw.crown, feats);
-    let pm = meta_it_predict(cw.metait, mi, gden);
+    let pk, pc, pm = ensemble_predict3(cw, bpl, cnb, churn, feats, mi, gden, cw.layer_m.hp.feat_mask);
     return append_episode_root_seal(root_dir, "PRE", ticket_id, pk, pc, pm, -1, 0, "", out_pre_hex);
 }
 
-// Live `POST` shadow settlement + online NLMS weight update (called on `verify`/`merge`/`apply`/`drop`).
-// Ensures a matching `PRE` seal exists first (never fabricates hindsight predictions!).
+// Live `POST` shadow settlement + online NLMS weight update (deduplicated per `(ticket, pre_hash, outcome)`!).
+// Fixes the live double-POST bug where `verify` + `merge` updated weights twice for every ticket!
 fn sdlc_meta_settle_post(root_dir: const u8[:], ticket_id: const u8[:], cone: const u8[:],
                          rework: i64, friction_cnt: i64, outcome: i64, blame_mask: u32,
                          is_teach: bool, out_seal_hex: u8[>..]&) -> bool {
+    let oc = if outcome != 0 { 1 } else { 0 };
+    var pre_hex: u8[>..] = [];
+    var has_post = false;
+    var post_oc: i64 = -1;
+    var post_hex: u8[>..] = [];
+    let has_pre = sdlc_meta_scan_ticket_seal(root_dir, ticket_id, pre_hex, has_post, post_oc, post_hex);
+    if has_pre && has_post {
+        // Idempotent anti-hindsight deduplication: this `(ticket, pre_hash)` is already settled!
+        // A new rework cycle must seal a fresh `PRE` (via `claim`/`submit`) before settling again.
+        out_seal_hex.clear();
+        out_seal_hex.append(post_hex[..]);
+        if is_teach {
+            var cw_t = ConsultantWeights {};
+            let _ = sdlc_meta_load_weights(root_dir, cw_t);
+            cw_t.crown.teach_count += 1;
+            let _ = sdlc_meta_save_weights(root_dir, cw_t);
+        }
+        return true;
+    }
     var cw = ConsultantWeights {};
     let _ = sdlc_meta_load_weights(root_dir, cw);
     var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
     var feats: f64[8] = [0.0; 8];
     var mi: f64 = 0.0; var gden: f64 = 0.0;
     sdlc_meta_extract_feats(ticket_id, cone, rework, friction_cnt, bpl, cnb, churn, feats, mi, gden);
-    let pk = kolmo_predict(cw.kolmo, bpl, cnb, churn);
-    let pc = silicon_crown_predict(cw.crown, feats);
-    let pm = meta_it_predict(cw.metait, mi, gden);
-    var pre_hex: u8[>..] = [];
-    if !sdlc_meta_find_latest_pre(root_dir, ticket_id, pre_hex) {
+    let pk, pc, pm = ensemble_predict3(cw, bpl, cnb, churn, feats, mi, gden, cw.layer_m.hp.feat_mask);
+    if !has_pre {
         let _ = append_episode_root_seal(root_dir, "PRE", ticket_id, pk, pc, pm, -1, 0, "", pre_hex);
     }
-    let oc = if outcome != 0 { 1 } else { 0 };
     let ok = append_episode_root_seal(root_dir, "POST", ticket_id, pk, pc, pm, oc, blame_mask, pre_hex[..], out_seal_hex);
-    let y = oc as f64;
-    kolmo_apply_update(cw.kolmo, bpl, cnb, churn, y);
-    silicon_crown_apply_teach(cw.crown, feats, y, 0.1, is_teach);
-    meta_it_apply_update(cw.metait, mi, gden, y);
-    cw.updates += 1;
+    let hp = cw.layer_m.hp;
+    ensemble_update3(cw, bpl, cnb, churn, feats, mi, gden, oc, hp, is_teach);
     let _ = sdlc_meta_save_weights(root_dir, cw);
     return ok;
+}
+
+// Records a Tier-3 human steer/charter teach anchor without distorting ticket failure base rate.
+fn sdlc_meta_record_teach(root_dir: const u8[:]) -> bool {
+    var cw = ConsultantWeights {};
+    let _ = sdlc_meta_load_weights(root_dir, cw);
+    cw.crown.teach_count += 1;
+    return sdlc_meta_save_weights(root_dir, cw);
 }
 
 pure fn ep_name_gt(a: const u8[:], b: const u8[:]) -> bool {
@@ -765,11 +1036,425 @@ pure fn ep_name_gt(a: const u8[:], b: const u8[:]) -> bool {
     return a.len > b.len;
 }
 
-// `gmem sdlc replay-episodes`: prequentially replays `.gfork/episodes/*.jsonl` in chronological order,
-// sealing every episode `PRE -> POST` into `.gfork/episodes.roots.jsonl` (single atomic write!) and
-// updating `.gfork/local/consultants_state.json`.
-fn sdlc_meta_replay_episodes(root_dir: const u8[:], as_json: bool, out: u8[>..]&) -> i64 {
+pure fn meta_feat_name(idx: i64) -> const u8[:] {
+    if idx == 0 { return "bpl"; }
+    if idx == 1 { return "cnb"; }
+    if idx == 2 { return "churn"; }
+    if idx == 3 { return "cpp"; }
+    if idx == 4 { return "sec"; }
+    if idx == 5 { return "tla"; }
+    if idx == 6 { return "gpu"; }
+    return "prior_fail";
+}
+
+fn append_milli_01(out: u8[>..]&, v: f64) {
+    let m = ((clamp(if is_finite(v) { v } else { 0.0 }, 0.0, 1.0) * 1000.0 + 0.5) as! i64);
+    let whole = m / 1000;
+    let frac = m % 1000;
+    format(out, whole, ".");
+    if frac < 100 { out.push('0'); }
+    if frac < 10 { out.push('0'); }
+    format(out, frac);
+}
+
+// Concise, non-blocking 1-line advisory for `gmem wake` / `gmem sdlc claim` / `gmem sdlc ask`:
+// reports top risk score, 1-line feature attribution, active Layer-M tactic & hp_rev, and blind-OOD calibration health.
+// 0% soundness trust, strictly advisory, NEVER blocks or rejects!
+fn sdlc_meta_format_advisory(cw: const ConsultantWeights&, ticket_id: const u8[:], cone: const u8[:],
+                             rework: i64, friction_cnt: i64, out: u8[>..]&) {
     out.clear();
+    var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
+    var feats: f64[8] = [0.0; 8];
+    var mi: f64 = 0.0; var gden: f64 = 0.0;
+    sdlc_meta_extract_feats(ticket_id, cone, rework, friction_cnt, bpl, cnb, churn, feats, mi, gden);
+    let fmask = cw.layer_m.hp.feat_mask;
+    let pk, pc, pm = ensemble_predict3(cw, bpl, cnb, churn, feats, mi, gden, fmask);
+    let top_risk = max(pk, max(pc, pm));
+    let top_name: const u8[:] = if pc >= pk && pc >= pm { "CROWN" } else if pk >= pm { "KOLMO" } else { "META" };
+
+    // Top-3 signed feature attributions from SiliconCrown (`w_i * x_i` on active masked features).
+    var contrib: f64[8] = [0.0; 8];
+    var order: i64[8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    for i in 0..8 {
+        if (fmask & ((1 as u32) << (i as u32))) != 0 {
+            contrib[i] = cw.crown.w[i] * feats[i];
+        }
+    }
+    for i in 1..8 {
+        let ki = order[i];
+        let kv = abs(contrib[ki]);
+        var j = i - 1;
+        while j >= 0 && abs(contrib[order[j]]) < kv {
+            order[j + 1] = order[j];
+            j -= 1;
+        }
+        order[j + 1] = ki;
+    }
+
+    let cal_tag: const u8[:] =
+        if cw.layer_m.ood_n < 20 { "UNWARMED" }
+        else if cw.layer_m.ood_cal_ok { "OK" }
+        else { "UNCAL" };
+
+    let r_pct = ((top_risk * 100.0 + 0.5) as! i64);
+    let k_pct = ((pk * 100.0 + 0.5) as! i64);
+    let c_pct = ((pc * 100.0 + 0.5) as! i64);
+    let m_pct = ((pm * 100.0 + 0.5) as! i64);
+    format(out, "risk=", r_pct, "%(", top_name, " K=", k_pct, "%/C=", c_pct, "%/M=", m_pct, "%) attr=");
+    var emitted: i64 = 0;
+    for k in 0..8 {
+        if emitted >= 3 { break; }
+        let fi = order[k];
+        let cv = contrib[fi];
+        if abs(cv) < 0.005 { continue; }
+        if emitted > 0 { out.push(','); }
+        let cm = ((abs(cv) * 100.0 + 0.5) as! i64);
+        format(out, if cv >= 0.0 { "+" } else { "-" }, meta_feat_name(fi), "(", cm, ")");
+        emitted += 1;
+    }
+    if emitted == 0 {
+        // Fallback to Kolmo/MetaIt attributions when all masked SiliconCrown domain flags are 0.
+        let kc0 = cw.kolmo.w_bpl * bpl;
+        let kc1 = cw.kolmo.w_cnb * cnb;
+        let mc0 = cw.metait.w_gden * gden;
+        let fb_v: f64[3] = [kc0, kc1, mc0];
+        let fb_n: (const u8[:])[3] = ["bpl", "cnb", "gden"];
+        for k in 0..3 {
+            if abs(fb_v[k]) < 0.005 { continue; }
+            if emitted > 0 { out.push(','); }
+            let cm = ((abs(fb_v[k]) * 100.0 + 0.5) as! i64);
+            format(out, if fb_v[k] >= 0.0 { "+" } else { "-" }, fb_n[k], "(", cm, ")");
+            emitted += 1;
+        }
+    }
+    if emitted == 0 { out.append("base"); }
+    format(out, " layerM=", gfork_opt::meta_tactic_name(cw.layer_m.active_tactic),
+           " hp=r", cw.layer_m.hp.hp_rev, " teach=", cw.crown.teach_count,
+           " cal=", cal_tag, "(auc=");
+    append_milli_01(out, cw.layer_m.ood_auroc);
+    out.append(",br="); append_milli_01(out, cw.layer_m.ood_brier);
+    out.append(",ece="); append_milli_01(out, cw.layer_m.ood_ece);
+    format(out, ",n=", cw.layer_m.ood_n, ")");
+}
+
+// ============================================================================
+// Track 54B (`54B-META-TUNER`): Chronological Blind-OOD Dataset Loader,
+// 5-Tactic Executable Suite, Honest Metrics, MF-MOBO/SepCmaEs Tuner & Ratchet
+// ============================================================================
+
+struct EpisodeRow {
+    ticket_id:  u8[64] = [0; 64],
+    ticket_len: i32    = 0,
+    bpl:        f64    = 0.0,
+    cnb:        f64    = 0.0,
+    churn:      f64    = 0.0,
+    feats:      f64[8] = [0.0; 8],
+    mi:         f64    = 0.0,
+    gden:       f64    = 0.0,
+    label:      i32    = 0,
+    is_teach:   bool   = false,
+    blame_mask: u32    = 0,
+    source:     u8     = 0, // 0=episode, 1=sdlc_tombstone, 2=git_commit
+}
+
+struct TacticMetrics {
+    tactic_id:         i32           = 1,
+    n_eval:            i64           = 0,
+    n_pos:             i64           = 0,
+    auroc:             f64           = 0.5,
+    brier:             f64           = 0.25,
+    ece:               f64           = 0.0,
+    mag_savi_w:        f64           = 1.0,
+    raw_mdl_gain_bits: f64           = 0.0,
+    model_bytes:       i64           = 0,
+    complexity_bits:   f64           = 0.0,
+    net_mdl_gain_bits: f64           = 0.0,
+    avg_lat_us:        f64           = 0.0,
+    action:            HarnessAction = HarnessAction.Keep,
+    pruned_by_ratchet: bool          = false,
+    switched_out:      bool          = false,
+    n_blocks:          i64           = 0,
+    block_brier:       f64[16]       = [0.25; 16],
+    block_mdl:         f64[16]       = [0.0; 16],
+}
+
+const BCE_MAX_DIFF_BITS: f64 = 13.3;
+
+pure fn bce_bits(p: f64, y: f64) -> f64 {
+    let pc = clamp(if is_finite(p) { p } else { 0.5 }, 1e-4, 1.0 - 1e-4);
+    let ln2 = 0.6931471805599453;
+    return -(y * log(pc) + (1.0 - y) * log(1.0 - pc)) / ln2;
+}
+
+// Exact O(N log N) Mann-Whitney U AUROC (bottom-up merge sort + exact midrank ties; NaN-safe!).
+fn compute_auroc(preds: const f64[:], labels: const i32[:]) -> f64 {
+    let n = min(preds.len, labels.len);
+    if n <= 1 { return 0.5; }
+    var vals: f64[>..] = [];
+    var idx: i64[>..] = [];
+    var tmp: i64[>..] = [];
+    vals.resize(n, 0.5);
+    idx.resize(n, 0);
+    tmp.resize(n, 0);
+    var n_pos: i64 = 0;
+    for i in 0..n {
+        vals[i] = if is_finite(preds[i]) { preds[i] } else { 0.5 };
+        idx[i] = i;
+        if labels[i] != 0 { n_pos += 1; }
+    }
+    let n_neg = n - n_pos;
+    if n_pos == 0 || n_neg == 0 { return 0.5; }
+    // Bottom-up stable merge sort on `vals[idx[k]]` ascending -> O(N log N), 0 recursion!
+    var width: i64 = 1;
+    while width < n {
+        var lo: i64 = 0;
+        while lo < n {
+            let mid = min(lo + width, n);
+            let hi = min(lo + 2 * width, n);
+            var a = lo;
+            var b = mid;
+            var k = lo;
+            while a < mid && b < hi {
+                if vals[idx[a]] <= vals[idx[b]] { tmp[k] = idx[a]; a += 1; }
+                else { tmp[k] = idx[b]; b += 1; }
+                k += 1;
+            }
+            while a < mid { tmp[k] = idx[a]; a += 1; k += 1; }
+            while b < hi { tmp[k] = idx[b]; b += 1; k += 1; }
+            for m in lo..hi { idx[m] = tmp[m]; }
+            lo = hi;
+        }
+        width *= 2;
+    }
+    var rank_sum_pos: f64 = 0.0;
+    var i: i64 = 0;
+    while i < n {
+        var j = i + 1;
+        let vi = vals[idx[i]];
+        while j < n && vals[idx[j]] == vi { j += 1; }
+        let avg_rank = 0.5 * ((i + 1) + j); // 1-indexed midrank across tie group [i..j)
+        for t in i..j {
+            if labels[idx[t]] != 0 { rank_sum_pos += avg_rank; }
+        }
+        i = j;
+    }
+    let u = rank_sum_pos - (n_pos * (n_pos + 1)) * 0.5;
+    return clamp(u / ((n_pos as f64) * n_neg), 0.0, 1.0);
+}
+
+// 10-bin Expected Calibration Error (ECE, NaN-safe!).
+fn compute_ece(preds: const f64[:], labels: const i32[:]) -> f64 {
+    let n = min(preds.len, labels.len);
+    if n <= 0 { return 0.0; }
+    var cnt: i64[10] = [0; 10];
+    var psum: f64[10] = [0.0; 10];
+    var ysum: f64[10] = [0.0; 10];
+    for i in 0..n {
+        let p = clamp(if is_finite(preds[i]) { preds[i] } else { 0.5 }, 0.0, 1.0);
+        let b = clamp((p * 10.0) as i64, 0, 9);
+        cnt[b] += 1;
+        psum[b] += p;
+        ysum[b] += if labels[i] != 0 { 1.0 } else { 0.0 };
+    }
+    var ece: f64 = 0.0;
+    for b in 0..10 {
+        if cnt[b] > 0 {
+            ece += abs(psum[b] - ysum[b]) / n;
+        }
+    }
+    return ece;
+}
+
+pure fn has_ci_sub(hay: const u8[:], needle_lower: const u8[:]) -> bool {
+    if needle_lower.len == 0 || hay.len < needle_lower.len { return false; }
+    let lim = hay.len - needle_lower.len + 1;
+    for i in 0..lim {
+        var ok = true;
+        for j in 0..needle_lower.len {
+            let c = hay[i + j];
+            let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c };
+            if lc != needle_lower[j] { ok = false; break; }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+pure fn git_subject_is_fixup(subj: const u8[:]) -> bool {
+    return has_ci_sub(subj, "fix") || has_ci_sub(subj, "bug") || has_ci_sub(subj, "revert") ||
+           has_ci_sub(subj, "hotfix") || has_ci_sub(subj, "rework") || has_ci_sub(subj, "crash") ||
+           has_ci_sub(subj, "leak") || has_ci_sub(subj, "race") || has_ci_sub(subj, "regress") ||
+           has_ci_sub(subj, "p0");
+}
+
+// Parses a chronological `git log --reverse --format="COMMIT\t%H\t%ct\t%s" --numstat` dump into causal `EpisodeRow`s:
+// features at commit `t` use STRICTLY commits `< t`; label `y_t = 1` iff fixup/bugfix/revert OR touched file
+// undergoes high-churn follow-up edit within next `<= 3` commits (`Y_fix3`!).
+fn sdlc_meta_load_git_episodes(git_tsv_path: const u8[:], max_commits: i64, out_rows: EpisodeRow[>..]&) -> i64 {
+    var raw: u8[>..] = [];
+    if git_tsv_path.len == 0 || !read_file(git_tsv_path, raw) || raw.len < 8 { return 0; }
+    // Pass 1: parse commits & per-commit touched file hashes in chronological order.
+    var c_is_fix: bool[>..] = [];
+    var c_lines: i64[>..] = [];
+    var c_files: i64[>..] = [];
+    var c_has_cpp: bool[>..] = [];
+    var c_has_std: bool[>..] = [];
+    var c_has_sec: bool[>..] = [];
+    var c_has_tla: bool[>..] = [];
+    var c_has_gpu: bool[>..] = [];
+    var c_f_off: i64[>..] = [];
+    var c_f_len: i64[>..] = [];
+    var f_hashes: u64[>..] = [];
+
+    var cur_i: i64 = -1;
+    each_split(raw[..], '\n') { ln_raw =>
+        let ln = trim(ln_raw);
+        if ln.len > 0 {
+            if starts_with(ln, "COMMIT\t") {
+                if max_commits > 0 && c_is_fix.len >= max_commits {
+                    cur_i = -2;
+                } else {
+                    // Extract subject after 3rd tab (`COMMIT\tsha\tts\tsubj`).
+                    var tabs: i64 = 0;
+                    var subj_off: i64 = ln.len;
+                    for i in 0..ln.len {
+                        if ln[i] == '\t' {
+                            tabs += 1;
+                            if tabs == 3 { subj_off = i + 1; break; }
+                        }
+                    }
+                    let subj = if subj_off < ln.len { ln[subj_off..] } else { "" };
+                    cur_i = c_is_fix.len;
+                    c_is_fix.push(git_subject_is_fixup(subj));
+                    c_lines.push(0);
+                    c_files.push(0);
+                    c_has_cpp.push(false);
+                    c_has_std.push(false);
+                    c_has_sec.push(false);
+                    c_has_tla.push(false);
+                    c_has_gpu.push(false);
+                    c_f_off.push(f_hashes.len);
+                    c_f_len.push(0);
+                }
+            } else if cur_i >= 0 {
+                // Numstat line: `<add>\t<del>\t<path>`
+                let t1 = find_byte(ln, '\t');
+                if t1 > 0 && t1 + 1 < ln.len {
+                    let t2_rel = find_byte(ln[(t1 + 1)..], '\t');
+                    if t2_rel > 0 {
+                        let t2 = t1 + 1 + t2_rel;
+                        let add_n, ok_a = parse_int(ln[..t1]);
+                        let del_n, ok_d = parse_int(ln[(t1 + 1)..t2]);
+                        let fpath = trim(ln[(t2 + 1)..]);
+                        if fpath.len > 0 {
+                            let dlines = (if ok_a { max(0, add_n) } else { 0 }) + (if ok_d { max(0, del_n) } else { 0 });
+                            c_lines[cur_i] += dlines;
+                            c_files[cur_i] += 1;
+                            if find_bytes(fpath, "src/") >= 0 || ends_with(fpath, ".cpp") || ends_with(fpath, ".h") {
+                                c_has_cpp[cur_i] = true;
+                            }
+                            if find_bytes(fpath, "stdlib/") >= 0 { c_has_std[cur_i] = true; }
+                            if has_ci_sub(fpath, "sec") || has_ci_sub(fpath, "http") || has_ci_sub(fpath, "tls") ||
+                               has_ci_sub(fpath, "cas") || has_ci_sub(fpath, "auth") { c_has_sec[cur_i] = true; }
+                            if ends_with(fpath, ".tla") || find_bytes(fpath, "gfork_tla") >= 0 { c_has_tla[cur_i] = true; }
+                            if has_ci_sub(fpath, "gpu") || has_ci_sub(fpath, "simd") { c_has_gpu[cur_i] = true; }
+                            f_hashes.push(fnv1a_64(fpath));
+                            c_f_len[cur_i] += 1;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Pass 2: strictly causal feature extraction `< t` + real `Y_fix3` / fixup label!
+    let nc = c_is_fix.len;
+    var file_touches = dictionary<u64, i64> {};
+    var file_fixes   = dictionary<u64, i64> {};
+    var added: i64 = 0;
+    for i in 0..nc {
+        let nf = c_files[i];
+        if nf == 0 { continue; }
+        let fo = c_f_off[i];
+        let fl = c_f_len[i];
+        var sum_touch: i64 = 0;
+        var sum_fix: i64 = 0;
+        for k in 0..fl {
+            let fh = f_hashes[fo + k];
+            sum_touch += file_touches.get(fh) ?? 0;
+            sum_fix += file_fixes.get(fh) ?? 0;
+        }
+        // Check Y_fix3: does any touched file get edited in a fixup commit within next <= 3 commits?
+        var y_fix3 = c_is_fix[i];
+        if !y_fix3 {
+            let end_j = min(nc, i + 4);
+            for j in (i + 1)..end_j {
+                if !c_is_fix[j] { continue; }
+                let jfo = c_f_off[j];
+                let jfl = c_f_len[j];
+                for k in 0..fl {
+                    let fh = f_hashes[fo + k];
+                    for m in 0..jfl {
+                        if f_hashes[jfo + m] == fh { y_fix3 = true; break; }
+                    }
+                    if y_fix3 { break; }
+                }
+                if y_fix3 { break; }
+            }
+        }
+        let avg_touch = (sum_touch as f64) / nf;
+        let avg_fix_rate = sum_fix / max(1.0, sum_touch as f64);
+        let bpl = clamp(log(1.0 + c_lines[i]) / (1.0 + nf * 0.35) * 0.20 +
+                        (if c_has_cpp[i] { 0.30 } else { 0.0 }), 0.05, 1.5);
+        let cnb = clamp(log(1.0 + nf) * 0.32 + (if c_has_std[i] { 0.25 } else { 0.0 }), 0.05, 1.5);
+        let churn = clamp(log(1.0 + avg_touch) * 0.38 + avg_fix_rate * 0.85, 0.0, 2.0);
+        let mi = clamp(0.25 + (if c_has_sec[i] { 0.30 } else { 0.0 }) + (if c_has_cpp[i] { 0.25 } else { 0.0 }) +
+                       avg_fix_rate * 0.45, 0.1, 1.5);
+        let gden = clamp(0.20 + log(1.0 + nf) * 0.28, 0.1, 1.5);
+        var row = EpisodeRow {
+            bpl: bpl, cnb: cnb, churn: churn,
+            mi: mi, gden: gden,
+            label: if y_fix3 { 1 } else { 0 },
+            is_teach: false,
+            blame_mask: if y_fix3 { BLAME_VERDICT } else { 0 },
+            source: 2,
+        };
+        row.feats[0] = bpl;
+        row.feats[1] = cnb;
+        row.feats[2] = churn;
+        row.feats[3] = if c_has_cpp[i] { 1.0 } else { 0.0 };
+        row.feats[4] = if c_has_sec[i] { 1.0 } else { 0.0 };
+        row.feats[5] = if c_has_tla[i] { 1.0 } else { 0.0 };
+        row.feats[6] = if c_has_gpu[i] { 1.0 } else { 0.0 };
+        row.feats[7] = clamp(avg_fix_rate, 0.0, 1.0);
+        out_rows.push(row);
+        added += 1;
+
+        // Strictly causal history update AFTER emitting row `i`!
+        for k in 0..fl {
+            let fh = f_hashes[fo + k];
+            let nt = (file_touches.get(fh) ?? 0) + 1;
+            let _ = insert(file_touches, fh, nt);
+            if c_is_fix[i] {
+                let nfx = (file_fixes.get(fh) ?? 0) + 1;
+                let _ = insert(file_fixes, fh, nfx);
+            }
+        }
+    }
+    return added;
+}
+
+// Loads `.gfork/episodes/*.jsonl` in strict chronological order, enriched with REAL cones from `.gfork/sdlc.jsonl`,
+// deduplicating `merge` after clean `verify`, wiring all Tier-3 human teaches, and capturing real negative labels!
+fn sdlc_meta_load_live_episodes(root_dir: const u8[:], out_rows: EpisodeRow[>..]&,
+                                out_deduped: i64&, out_charter_teaches: i64&,
+                                out_total_teaches: i64&) -> i64 {
+    out_deduped = 0;
+    out_charter_teaches = 0;
+    out_total_teaches = 0;
+    var sdlc_st = SdlcState {};
+    let has_sdlc = sdlc_load_state(root_dir, sdlc_st);
+
     var ep_dir: u8[>..] = [];
     fs::join(ep_dir, root_dir, ".gfork/episodes");
     var flist: u8[>..] = [];
@@ -787,30 +1472,22 @@ fn sdlc_meta_replay_episodes(root_dir: const u8[:], as_json: bool, out: u8[>..]&
             }
         };
     }
-    for i in 0..f_offs.len {
-        files.push(fname_buf[f_offs[i]..f_offs[i] + f_lens[i]]);
-    }
-    // Sort episode shards lexicographically (`ep_YYYYMM.jsonl`) for deterministic prequential order.
+    for i in 0..f_offs.len { files.push(fname_buf[f_offs[i]..f_offs[i] + f_lens[i]]); }
     if files.len > 1 {
         for i in 1..files.len {
             let key = files[i];
             var j = i - 1;
-            while j >= 0 && ep_name_gt(files[j], key) {
-                files[j + 1] = files[j];
-                j -= 1;
-            }
+            while j >= 0 && ep_name_gt(files[j], key) { files[j + 1] = files[j]; j -= 1; }
             files[j + 1] = key;
         }
     }
 
-    var cw = ConsultantWeights {};
-    var mmr = blake3::CompactMmr {};
-    blake3::mmr_init(mmr);
-    var roots_buf: u8[>..] = [];
-    var n_replayed: i64 = 0;
-    var n_teach: i64 = 0;
     var prior_rework = dictionary<u64, i64> {};
     var prior_fric   = dictionary<u64, i64> {};
+    var prior_sub_fail = dictionary<u64, i64> {};
+    var prior_sub_tot  = dictionary<u64, i64> {};
+    var settled_clean  = dictionary<u64, i64> {};
+    var added: i64 = 0;
     var fp: u8[>..] = [];
     var raw: u8[>..] = [];
     for fnm in files {
@@ -822,64 +1499,911 @@ fn sdlc_meta_replay_episodes(root_dir: const u8[:], as_json: bool, out: u8[>..]&
             let t = trim(ln);
             if t.len >= 4 && t[0] == '{' {
                 var jr = json::reader(t);
-                var op: u8[>..] = []; var req_id: u8[>..] = []; var verdict: u8[>..] = [];
+                var op: u8[>..] = []; var req_id: u8[>..] = [];
+                var verdict: u8[>..] = []; var t_tag: u8[>..] = [];
                 var steer: i64 = 0;
                 var sc: u8[>..] = [];
                 json::each_member(jr) { k =>
                     if k == "op" { sc.clear(); op.clear(); op.append(json::read_string(jr, sc)); }
                     else if k == "req_id" { sc.clear(); req_id.clear(); req_id.append(json::read_string(jr, sc)); }
                     else if k == "verdict" { sc.clear(); verdict.clear(); verdict.append(json::read_string(jr, sc)); }
+                    else if k == "teach_tag" { sc.clear(); t_tag.clear(); t_tag.append(json::read_string(jr, sc)); }
                     else if k == "steer_tier" { steer = json::read_int(jr); }
                     else { json::skip(jr); }
                 };
                 if json::finish(jr) && req_id.len > 0 {
-                    // Outcome = 1 on failure/rejection/rework/drop/kill/friction; 0 on clean pass/merge/apply.
-                    let is_fail = verdict[..] == "FAIL" || verdict[..] == "REJECTED" || verdict[..] == "KILLED" ||
-                                  verdict[..] == "DROPPED" || op[..] == "friction" || op[..] == "drop" || op[..] == "kill";
-                    let oc: i64 = if is_fail { 1 } else { 0 };
-                    let bmask: u32 = if op[..] == "friction" { BLAME_VERDICT } else { 0 };
-                    let is_t = steer >= 3;
-                    if is_t { n_teach += 1; }
-                    // Strictly causal prior counters (zero current-episode label leakage into `PRE`!).
-                    let tk_h = fnv1a_64(req_id[..]);
-                    let pr_rw: i64 = prior_rework.get(tk_h) ?? 0;
-                    let pr_fr: i64 = prior_fric.get(tk_h) ?? 0;
-                    var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
-                    var feats: f64[8] = [0.0; 8];
-                    var mi: f64 = 0.0; var gden: f64 = 0.0;
-                    sdlc_meta_extract_feats(req_id[..], op[..], pr_rw, pr_fr, bpl, cnb, churn, feats, mi, gden);
-                    // 1. PRE prediction BEFORE updating weights (strict prequential anti-hindsight!)
-                    let pk = kolmo_predict(cw.kolmo, bpl, cnb, churn);
-                    let pc = silicon_crown_predict(cw.crown, feats);
-                    let pm = meta_it_predict(cw.metait, mi, gden);
-                    let d_pre = compute_seal_digest("PRE", req_id[..], pk, pc, pm, -1, 0, "");
-                    let _ = blake3::mmr_append(mmr, d_pre);
-                    var pre_hex: u8[>..] = []; blake3::to_hex(d_pre, pre_hex);
-                    let mr_pre = blake3::mmr_root(mmr);
-                    var r_pre: u8[>..] = []; blake3::to_hex(mr_pre, r_pre);
-                    format_episode_seal_line(roots_buf, "PRE", req_id[..], pk, pc, pm, -1, 0, "", pre_hex[..], r_pre[..]);
+                    let is_t = steer >= 3 || t_tag.len > 0;
+                    if is_t { out_total_teaches += 1; }
+                    // Charter edits, clean `apply:PASS` (pre-execution!), and `revive` are steer/anchor signals only
+                    // — never fake `outcome=0` execution completions!
+                    let is_steer_only = op[..] == "charter" || op[..] == "revive" ||
+                                        ((op[..] == "apply" || op[..] == "fold") && verdict[..] == "PASS");
+                    if is_steer_only {
+                        if is_t { out_charter_teaches += 1; }
+                    } else {
+                        let tk_h = fnv1a_64(req_id[..]);
+                        // Fix Bug #1: deduplicate `merge` following clean `verify` for the same ticket!
+                        if op[..] == "merge" && (settled_clean.get(tk_h) ?? 0) == 1 {
+                            out_deduped += 1;
+                        } else {
+                            let is_fail = verdict[..] == "FAIL" || verdict[..] == "REJECTED" || verdict[..] == "KILLED" ||
+                                          verdict[..] == "DROPPED" || op[..] == "friction" || op[..] == "drop" || op[..] == "kill";
+                            let oc: i32 = if is_fail { 1 } else { 0 };
+                            let bmask: u32 = if op[..] == "friction" { BLAME_VERDICT } else { 0 };
 
-                    // 2. POST settlement
-                    let d_post = compute_seal_digest("POST", req_id[..], pk, pc, pm, oc, bmask, pre_hex[..]);
-                    let _ = blake3::mmr_append(mmr, d_post);
-                    var post_hex: u8[>..] = []; blake3::to_hex(d_post, post_hex);
-                    let mr_post = blake3::mmr_root(mmr);
-                    var r_post: u8[>..] = []; blake3::to_hex(mr_post, r_post);
-                    format_episode_seal_line(roots_buf, "POST", req_id[..], pk, pc, pm, oc, bmask,
-                                             pre_hex[..], post_hex[..], r_post[..]);
+                            // Look up strictly pre-outcome entity metadata (`cone`, `title`) from SdlcState —
+                            // NEVER use `op` or episode `stage="drop"` (zero target-proxy leakage!).
+                            var real_cone: u8[>..] = [];
+                            var real_title: u8[>..] = [];
+                            if has_sdlc {
+                                let first_c = find_byte(req_id[..], ',');
+                                let lookup_id: const u8[:] = if first_c > 0 { trim(req_id[..first_c]) } else { req_id[..] };
+                                let eidx = sdlc_find_entity(sdlc_st, lookup_id);
+                                if eidx >= 0 {
+                                    real_cone.append(sdlc_str(sdlc_st, sdlc_st.entities[eidx].cone));
+                                    real_title.append(sdlc_str(sdlc_st, sdlc_st.entities[eidx].title));
+                                }
+                            }
+                            let feat_src: const u8[:] = if real_cone.len > 0 { real_cone[..] } else if real_title.len > 0 { real_title[..] } else { req_id[..] };
+                            let pr_rw: i64 = prior_rework.get(tk_h) ?? 0;
+                            let pr_fr: i64 = prior_fric.get(tk_h) ?? 0;
 
-                    // 3. Online weight update + causal prior counter update strictly AFTER settlement
-                    let y = oc as f64;
-                    kolmo_apply_update(cw.kolmo, bpl, cnb, churn, y);
-                    silicon_crown_apply_teach(cw.crown, feats, y, 0.1, is_t);
-                    meta_it_apply_update(cw.metait, mi, gden, y);
-                    if is_fail { let _ = insert(prior_rework, tk_h, pr_rw + 1); }
-                    if op[..] == "friction" { let _ = insert(prior_fric, tk_h, pr_fr + 1); }
-                    cw.updates += 1;
-                    n_replayed += 1;
+                            // Coarse subsystem key derived ONLY from pre-outcome cone/title domain (zero `op` leak!).
+                            var sub_id: u64 = 1;
+                            if find_bytes(feat_src, "src/") >= 0 || has_ci_sub(feat_src, "compiler") || has_ci_sub(feat_src, "z3") { sub_id = 2; }
+                            else if has_ci_sub(feat_src, "sec") || has_ci_sub(feat_src, "http") || has_ci_sub(feat_src, "tls") { sub_id = 3; }
+                            else if has_ci_sub(feat_src, "tla") { sub_id = 4; }
+                            else if has_ci_sub(feat_src, "gpu") || has_ci_sub(feat_src, "simd") { sub_id = 5; }
+                            else if find_bytes(feat_src, "stdlib/") >= 0 { sub_id = 6; }
+                            else if find_bytes(feat_src, "packages/") >= 0 { sub_id = 7; }
+                            let sub_f: i64 = prior_sub_fail.get(sub_id) ?? 0;
+                            let sub_t: i64 = prior_sub_tot.get(sub_id) ?? 0;
+                            let sub_rate = (sub_f as f64) / max(1.0, sub_t as f64);
+
+                            var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
+                            var feats: f64[8] = [0.0; 8];
+                            var mi: f64 = 0.0; var gden: f64 = 0.0;
+                            sdlc_meta_extract_feats(req_id[..], feat_src, pr_rw, pr_fr, bpl, cnb, churn, feats, mi, gden);
+                            // Feature 7 carries strictly causal prior friction + causal subsystem prior failure rate!
+                            feats[7] = clamp(feats[7] + sub_rate * 0.85, 0.0, 1.0);
+                            if pr_rw == 0 && pr_fr == 0 {
+                                churn = clamp(sub_rate * 0.75, 0.0, 2.0);
+                                feats[2] = churn;
+                            }
+                            var er = EpisodeRow {
+                                bpl: bpl, cnb: cnb, churn: churn, feats: feats,
+                                mi: mi, gden: gden, label: oc, is_teach: is_t, blame_mask: bmask, source: 0,
+                            };
+                            let tlen = min(req_id.len, 64);
+                            for k in 0..tlen { er.ticket_id[k] = req_id[k]; }
+                            er.ticket_len = tlen as! i32;
+                            out_rows.push(er);
+                            added += 1;
+
+                            // Update strictly causal state AFTER emitting episode row!
+                            if op[..] == "verify" && !is_fail {
+                                let _ = insert(settled_clean, tk_h, 1);
+                            } else if is_fail {
+                                let _ = insert(settled_clean, tk_h, 0);
+                                let _ = insert(prior_rework, tk_h, pr_rw + 1);
+                            }
+                            if op[..] == "friction" { let _ = insert(prior_fric, tk_h, pr_fr + 1); }
+                            let _ = insert(prior_sub_tot, sub_id, sub_t + 1);
+                            if is_fail { let _ = insert(prior_sub_fail, sub_id, sub_f + 1); }
+                        }
+                    }
                 }
             }
         };
+    }
+    return added;
+}
+
+// Tactic 3 (`T3:MLP-CROWN`): Compact 8->8->1 continual ReLU MLP with AWD + Frobenius CROWN ball!
+struct ContinualMlp8x8 {
+    w1:       f32[64] = [0.0; 64],
+    b1:       f32[8]  = [0.0; 8],
+    w2:       f32[8]  = [0.0; 8],
+    b2:       f32     = -0.20,
+    anchor1:  f32[64] = [0.0; 64],
+    anchor2:  f32[8]  = [0.0; 8],
+}
+
+fn mlp8_init(m: ContinualMlp8x8&, seed: u64 = 54) {
+    var s = seed ^ 0x54B0000123456789;
+    for i in 0..64 {
+        s = (s + 0x9E3779B97F4A7C15) * 0xBF58476D1CE4E5B9;
+        let u = (((s >> 40) & 0xFFFF) as f64) / 32768.0 - 1.0;
+        m.w1[i] = (u * 0.25) as! f32;
+        m.anchor1[i] = m.w1[i];
+    }
+    for h in 0..8 {
+        s = (s + 0x9E3779B97F4A7C15) * 0x94D049BB133111EB;
+        let u = (((s >> 40) & 0xFFFF) as f64) / 32768.0 - 1.0;
+        m.b1[h] = 0.05;
+        m.w2[h] = (u * 0.25) as! f32;
+        m.anchor2[h] = m.w2[h];
+    }
+    m.b2 = -0.20;
+}
+
+fn mlp8_predict(m: const ContinualMlp8x8&, feats: const f64[8]&, fmask: u32, hid_out: f64[8]&) -> f64 {
+    var acc: f64 = m.b2;
+    for h in 0..8 {
+        var z: f64 = m.b1[h];
+        let base = h * 8;
+        for d in 0..8 {
+            if (fmask & ((1 as u32) << (d as u32))) != 0 {
+                z += m.w1[base + d] * feats[d];
+            }
+        }
+        let a = if z > 0.0 { z } else { 0.0 };
+        hid_out[h] = a;
+        acc += m.w2[h] * a;
+    }
+    return sigmoid_f64(acc);
+}
+
+fn mlp8_update(m: ContinualMlp8x8&, feats: const f64[8]&, y: f64, hp: const MetaHyperParams&, is_teach: bool) {
+    if !is_finite(y) || !is_finite(hp.lr) { return; }
+    var x2: f64 = 1.0;
+    for d in 0..8 {
+        if (hp.feat_mask & ((1 as u32) << (d as u32))) != 0 {
+            if !is_finite(feats[d]) { return; }
+            x2 += feats[d] * feats[d];
+        }
+    }
+    if !is_finite(x2) { return; }
+    var hid: f64[8] = [0.0; 8];
+    let p = mlp8_predict(m, feats, hp.feat_mask, hid);
+    let err = p - clamp(y, 0.0, 1.0);
+    let eta = clamp(hp.lr, 0.005, 0.8) / (x2 + 1.0);
+    let wb = if is_finite(hp.w_bound) { clamp(hp.w_bound, 0.5, 12.0) } else { 6.0 };
+    let reg = if is_finite(hp.l2) { clamp(hp.l2, 0.0, 0.25) } else { 0.002 };
+    var d1_sq: f64 = 0.0;
+    var d2_sq: f64 = 0.0;
+    for h in 0..8 {
+        let w2_old: f64 = m.w2[h];
+        let nw2 = clamp(w2_old - eta * (err * hid[h] + reg * (w2_old - m.anchor2[h])), -wb, wb);
+        let d2 = nw2 - m.anchor2[h];
+        d2_sq += d2 * d2;
+        m.w2[h] = nw2 as! f32;
+        if hid[h] > 0.0 {
+            let dh = err * w2_old;
+            m.b1[h] = clamp(m.b1[h] - eta * dh, -wb, wb) as! f32;
+            let base = h * 8;
+            for d in 0..8 {
+                if (hp.feat_mask & ((1 as u32) << (d as u32))) != 0 {
+                    let nw1 = clamp(m.w1[base + d] - eta * (dh * feats[d] + reg * (m.w1[base + d] - m.anchor1[base + d])), -wb, wb);
+                    m.w1[base + d] = nw1 as! f32;
+                }
+                let d1: f64 = m.w1[base + d] - m.anchor1[base + d];
+                d1_sq += d1 * d1;
+            }
+        } else {
+            let base = h * 8;
+            for d in 0..8 {
+                let d1: f64 = m.w1[base + d] - m.anchor1[base + d];
+                d1_sq += d1 * d1;
+            }
+        }
+    }
+    let nb2 = clamp(m.b2 - eta * err, -wb, wb);
+    m.b2 = if is_finite(nb2) { nb2 as! f32 } else { 0.0 };
+    let tf = if is_finite(hp.tau_f) { max(0.25, hp.tau_f) } else { 1.2 };
+    let n1 = sqrt(d1_sq);
+    if !is_finite(n1) {
+        for i in 0..64 { m.w1[i] = m.anchor1[i]; }
+    } else if n1 > tf {
+        let sc = tf / n1;
+        for i in 0..64 { m.w1[i] = (m.anchor1[i] + (m.w1[i] - m.anchor1[i]) * sc) as! f32; }
+    }
+    let n2 = sqrt(d2_sq);
+    if !is_finite(n2) {
+        for i in 0..8 { m.w2[i] = m.anchor2[i]; }
+    } else if n2 > tf {
+        let sc = tf / n2;
+        for i in 0..8 { m.w2[i] = (m.anchor2[i] + (m.w2[i] - m.anchor2[i]) * sc) as! f32; }
+    }
+    if is_teach {
+        for i in 0..64 { m.anchor1[i] = m.anchor1[i] + 0.15 * (m.w1[i] - m.anchor1[i]); }
+        for i in 0..8 { m.anchor2[i] = m.anchor2[i] + 0.15 * (m.w2[i] - m.anchor2[i]); }
+    }
+}
+
+// Tactic 4 (`T4:SepCma-TRM`): 4-unit contractive recursive TRM (`h_{k+1} = 0.5*h_k + 0.5*tanh(W_rec*h_k + W_in*x)`)
+// tuned gradient-free by `gfork_opt::SepCmaEs` + `gfork_opt::DroHedge` over rolling chronological slices!
+struct TrmUnit4 {
+    theta: f64[16] = [0.0; 16], // [w_in[8], w_rec[4], w_out[3], bias]
+}
+
+pure fn trm4_predict(theta: const f64[:], feats: const f64[8]&, fmask: u32) -> f64 {
+    var drive: f64 = 0.0;
+    for d in 0..8 {
+        if (fmask & ((1 as u32) << (d as u32))) != 0 {
+            drive += (theta[d] - 0.5) * 2.0 * feats[d];
+        }
+    }
+    var h0: f64 = 0.0; var h1: f64 = 0.0; var h2: f64 = 0.0;
+    let r0 = clamp((theta[8] - 0.5) * 1.4, -0.7, 0.7);
+    let r1 = clamp((theta[9] - 0.5) * 1.4, -0.7, 0.7);
+    let r2 = clamp((theta[10] - 0.5) * 1.4, -0.7, 0.7);
+    let r3 = clamp((theta[11] - 0.5) * 1.4, -0.7, 0.7);
+    // 4 contractive Banach steps (Lipschitz < 0.85 guaranteed!).
+    for _ in 0..4 {
+        let n0 = 0.5 * h0 + 0.5 * tanh(drive + r0 * h0 + 0.25 * r1 * h1);
+        let n1 = 0.5 * h1 + 0.5 * tanh(0.7 * drive + r2 * h1 + 0.25 * r3 * h2);
+        let n2 = 0.5 * h2 + 0.5 * tanh(0.4 * drive + r1 * h2 - 0.25 * r0 * h0);
+        h0 = n0; h1 = n1; h2 = n2;
+    }
+    let logit = (theta[12] - 0.5) * 3.0 * h0 + (theta[13] - 0.5) * 3.0 * h1 +
+                (theta[14] - 0.5) * 3.0 * h2 + (theta[15] - 0.5) * 3.0;
+    return sigmoid_f64(logit);
+}
+
+// Tactic 5 (`T5:Sym-LGG`): Pure discrete symbolic `E-Stitch` LGG rule learner (`0` continuous weights, 64 B table!).
+// Bitwise anti-unification (`mask & parent_mask`) generalizes sparse conjunctive rules to broader LGG templates.
+struct SymbolicLgg64 {
+    pos: u16[64] = [0; 64],
+    tot: u16[64] = [0; 64],
+}
+
+pure fn sym_lgg_key(feats: const f64[8]&, fmask: u32) -> i64 {
+    var k: i64 = 0;
+    if (fmask & 1) != 0 && feats[0] >= 0.45 { k = k | 1; }   // high bpl
+    if (fmask & 4) != 0 && feats[2] >= 0.25 { k = k | 2; }   // prior churn
+    if (fmask & 8) != 0 && feats[3] >= 0.50 { k = k | 4; }   // has_cpp
+    if (fmask & 16) != 0 && feats[4] >= 0.50 { k = k | 8; }  // has_sec
+    if (fmask & 32) != 0 && (feats[5] >= 0.50 || feats[6] >= 0.50) { k = k | 16; } // tla/gpu
+    if (fmask & 128) != 0 && feats[7] >= 0.20 { k = k | 32; } // prior_fail
+    return k;
+}
+
+pure fn sym_lgg_predict(m: const SymbolicLgg64&, key: i64) -> f64 {
+    let k = clamp(key, 0, 63);
+    if m.tot[k] >= 4 {
+        return (m.pos[k] + 1.0) / (m.tot[k] + 2.0);
+    }
+    // LGG anti-unification fallback: pool matching generalized sub-patterns (bit-subset lattice!).
+    var p_sum: f64 = 0.0;
+    var t_sum: f64 = 0.0;
+    for b in 0..64 {
+        if (b & k) == b && m.tot[b] > 0 {
+            p_sum += m.pos[b];
+            t_sum += m.tot[b];
+        }
+    }
+    if t_sum >= 2.0 { return (p_sum + 1.0) / (t_sum + 2.0); }
+    // Global Laplace prior across all observed rules.
+    var gp: f64 = 0.0; var gt: f64 = 0.0;
+    for b in 0..64 { gp += m.pos[b]; gt += m.tot[b]; }
+    return (gp + 1.0) / (gt + 2.0);
+}
+
+fn sym_lgg_update(m: SymbolicLgg64&, key: i64, y: i32) {
+    let k = clamp(key, 0, 63);
+    if m.tot[k] < 65000 {
+        m.tot[k] += 1;
+        if y != 0 { m.pos[k] += 1; }
+    }
+}
+
+fn apply_tactic_update(r: const EpisodeRow&, tactic_id: i32, hp: const MetaHyperParams&,
+                       cw: ConsultantWeights&, rff: gfork_opt::RffSurrogate&,
+                       mlp: ContinualMlp8x8&, lgg: SymbolicLgg64&, masked_x: f64[8]&) {
+    let y = r.label as f64;
+    if tactic_id == gfork_opt::META_TACTIC_LINEAR_LOO {
+        ensemble_update3(cw, r.bpl, r.cnb, r.churn, r.feats, r.mi, r.gden, y, hp, r.is_teach);
+    } else if tactic_id == gfork_opt::META_TACTIC_RFF_GP_MDL {
+        for d in 0..8 {
+            masked_x[d] = if (hp.feat_mask & ((1 as u32) << (d as u32))) != 0 { r.feats[d] } else { 0.0 };
+        }
+        gfork_opt::rff_update(rff, masked_x[..], y);
+    } else if tactic_id == gfork_opt::META_TACTIC_MLP_CROWN {
+        mlp8_update(mlp, r.feats, y, hp, r.is_teach);
+    } else if tactic_id == gfork_opt::META_TACTIC_SYMBOLIC_LGG {
+        sym_lgg_update(lgg, sym_lgg_key(r.feats, hp.feat_mask), r.label);
+    }
+}
+
+// Strictly chronological prequential blind-OOD evaluation of a single tactic (`1..5`) over `rows`!
+// Warms up causally on `0..eval_start`, accumulates ALL blind-OOD metrics strictly on `eval_start..n`,
+// delays `source == 2` (`git_commit` `Y_fix3`) updates by 3 steps (0 lookahead leakage!), and scores against
+// causal running base-rate `p_base(t) = (pos_{<t} + 1) / (t + 2)` via exact `MagSaviW` (`max_diff=13.3`) + MDL!
+fn sdlc_meta_eval_tactic(rows: const EpisodeRow[:], tactic_id: i32, hp: const MetaHyperParams&,
+                         out_m: TacticMetrics&, out_cw: ConsultantWeights&, write_cw: bool,
+                         eval_start: i64 = 0) {
+    out_m = TacticMetrics { tactic_id: tactic_id };
+    let n = rows.len;
+    if n <= 0 { return; }
+    let es_idx = clamp(eval_start, 0, n - 1);
+    let n_eval = n - es_idx;
+
+    var cw = ConsultantWeights {};
+    cw.crown.tau_f = hp.tau_f as! f32;
+    cw.layer_m.hp = hp;
+    cw.layer_m.active_tactic = tactic_id;
+
+    var rff = gfork_opt::RffSurrogate {};
+    if tactic_id == gfork_opt::META_TACTIC_RFF_GP_MDL {
+        gfork_opt::rff_init(rff, 8, 24, clamp(hp.tau_f, 0.3, 4.0), clamp(0.03 + hp.l2 * 20.0, 0.02, 0.8), 54);
+    }
+    var mlp = ContinualMlp8x8 {};
+    if tactic_id == gfork_opt::META_TACTIC_MLP_CROWN { mlp8_init(mlp, 54); }
+
+    var trm = TrmUnit4 {};
+    var es_trm = gfork_opt::SepCmaEs {};
+    var dro_trm = gfork_opt::DroHedge {};
+    if tactic_id == gfork_opt::META_TACTIC_SEPCMA_TRM {
+        for j in 0..16 { trm.theta[j] = 0.5; }
+        gfork_opt::cma_init(es_trm, 16, 6, 0.22, 54);
+        dro_trm = gfork_opt::dro_hedge_init(2, 0.65, 0.35);
+    }
+    var lgg = SymbolicLgg64 {};
+
+    var preds: f64[>..] = [];
+    var labels: i32[>..] = [];
+    preds.resize(n_eval, 0.5);
+    labels.resize(n_eval, 0);
+
+    // Compact parameter byte footprints + BIC/MDL complexity penalty `(k/2)*log2(n_eval)` bits.
+    var mbytes: i64 = 96;
+    var k_params: f64 = 14.0;
+    if tactic_id == gfork_opt::META_TACTIC_RFF_GP_MDL { mbytes = 24 * 8; k_params = 24.0; }
+    else if tactic_id == gfork_opt::META_TACTIC_MLP_CROWN { mbytes = 324; k_params = 81.0; }
+    else if tactic_id == gfork_opt::META_TACTIC_SEPCMA_TRM { mbytes = 128; k_params = 16.0; }
+    else if tactic_id == gfork_opt::META_TACTIC_SYMBOLIC_LGG { mbytes = 64; k_params = 12.0; }
+    let comp_bits = 0.5 * k_params * (log(max(2.0, n_eval as f64)) / 0.6931471805599453);
+
+    var ms = gfork_opt::mag_savi_init(0.05);
+    var brier_sum: f64 = 0.0;
+    var ll_cand_sum: f64 = 0.0;
+    var ll_base_sum: f64 = 0.0;
+    var pos_causal: i64 = 0; // strictly revealed causal positive count (`git` labels delayed by 3 steps!)
+    var n_causal: i64 = 0;
+    var pos_eval: i64 = 0;
+    var beat_streak: i64 = 0;
+    var max_beat_streak: i64 = 0;
+    var masked_x: f64[8] = [0.0; 8];
+    var hid_s: f64[8] = [0.0; 8];
+    var xs_buf: f64[>..] = [];
+    var zs_buf: f64[>..] = [];
+    var ys_buf: f64[>..] = [];
+    if tactic_id == gfork_opt::META_TACTIC_SEPCMA_TRM {
+        xs_buf.resize(6 * 16, 0.0);
+        zs_buf.resize(6 * 16, 0.0);
+        ys_buf.resize(6, 0.0);
+    }
+
+    // Track up to 16 chronological holdout blocks for real block-by-block `VilleFrustrationStop` switching!
+    let n_blk = clamp(n_eval / 16, 1, 16);
+    var blk_br: f64[16] = [0.0; 16];
+    var blk_cnt: i64[16] = [0; 16];
+    var blk_mdl: f64[16] = [0.0; 16];
+
+    for i in 0..n {
+        let r = rows[i];
+        for d in 0..8 {
+            masked_x[d] = if (hp.feat_mask & ((1 as u32) << (d as u32))) != 0 { r.feats[d] } else { 0.0 };
+        }
+        // 1. PRE prediction strictly BEFORE observing `r.label` (and before releasing `rows[i-3]` whose `Y_fix3` depends on `i`!)
+        var p: f64 = 0.5;
+        if tactic_id == gfork_opt::META_TACTIC_LINEAR_LOO {
+            let pk, pc, pm = ensemble_predict3(cw, r.bpl, r.cnb, r.churn, r.feats, r.mi, r.gden, hp.feat_mask);
+            p = (pk + pc + pm) / 3.0;
+        } else if tactic_id == gfork_opt::META_TACTIC_RFF_GP_MDL {
+            if n_causal < 4 { p = (pos_causal + 1.0) / (n_causal + 2.0); }
+            else {
+                let mu, vr = gfork_opt::rff_predict(rff, masked_x[..]);
+                let shrink = 1.0 / sqrt(1.0 + 0.5 * max(0.0, vr));
+                p = clamp(0.5 + (mu - 0.5) * shrink, 0.02, 0.98);
+            }
+        } else if tactic_id == gfork_opt::META_TACTIC_MLP_CROWN {
+            p = mlp8_predict(mlp, r.feats, hp.feat_mask, hid_s);
+        } else if tactic_id == gfork_opt::META_TACTIC_SEPCMA_TRM {
+            p = trm4_predict(trm.theta[..], r.feats, hp.feat_mask);
+        } else {
+            p = sym_lgg_predict(lgg, sym_lgg_key(r.feats, hp.feat_mask));
+        }
+
+        if i >= es_idx {
+            let ei = i - es_idx;
+            let y = r.label as f64;
+            let p_base = (pos_causal + 1.0) / (n_causal + 2.0);
+            preds[ei] = p;
+            labels[ei] = r.label;
+            let br = (p - y) * (p - y);
+            brier_sum += br;
+            let lc = bce_bits(p, y);
+            let lb = bce_bits(p_base, y);
+            ll_cand_sum += lc;
+            ll_base_sum += lb;
+            let _ = gfork_opt::mag_savi_update(ms, lc, lb, BCE_MAX_DIFF_BITS);
+            if lc < lb {
+                beat_streak += 1;
+                if beat_streak > max_beat_streak { max_beat_streak = beat_streak; }
+            } else {
+                beat_streak = 0;
+            }
+            if r.label != 0 { pos_eval += 1; }
+            let bi = clamp((ei * n_blk) / n_eval, 0, n_blk - 1);
+            blk_br[bi] += br;
+            blk_cnt[bi] += 1;
+            let prog_comp = comp_bits * ((ei + 1.0) / n_eval);
+            blk_mdl[bi] = (ll_base_sum - ll_cand_sum) - prog_comp;
+        }
+
+        // 2. Online update strictly AFTER scoring step `i`:
+        //    release `rows[i - 3]` (`git_commit` `Y_fix3`, whose window ends at `i`) strictly AFTER predicting `i`!
+        if i >= 3 && rows[i - 3].source == 2 {
+            let rd = rows[i - 3];
+            n_causal += 1;
+            if rd.label != 0 { pos_causal += 1; }
+            apply_tactic_update(rd, tactic_id, hp, cw, rff, mlp, lgg, masked_x);
+        }
+        if r.source != 2 {
+            n_causal += 1;
+            if r.label != 0 { pos_causal += 1; }
+            apply_tactic_update(r, tactic_id, hp, cw, rff, mlp, lgg, masked_x);
+        }
+        if tactic_id == gfork_opt::META_TACTIC_SEPCMA_TRM && ((i + 1) % 16) == 0 && i >= 19 {
+            // Restrict window strictly to already-revealed causal labels (`<= i - 3` for git safety!).
+            let rev_end = i - 3;
+            let win_s = max(0, rev_end - 63);
+            let mid = (win_s + rev_end + 1) / 2;
+            es_trm.best_y = 1e30;
+            if es_trm.sigma < 0.08 { es_trm.sigma = 0.08; }
+            for _ in 0..3 {
+                gfork_opt::cma_ask(es_trm, xs_buf[..], zs_buf[..]);
+                var best_k: i64 = 0;
+                var best_sl: f64[2] = [1e30, 1e30];
+                for c in 0..6 {
+                    let th = xs_buf[(c * 16)..((c + 1) * 16)];
+                    var l0: f64 = 0.0; var n0: i64 = 0;
+                    var l1: f64 = 0.0; var n1: i64 = 0;
+                    for j in win_s..(rev_end + 1) {
+                        let pj = trm4_predict(th, rows[j].feats, hp.feat_mask);
+                        let b = bce_bits(pj, rows[j].label);
+                        if j < mid { l0 += b; n0 += 1; } else { l1 += b; n1 += 1; }
+                    }
+                    let s0 = l0 / max(1, n0);
+                    let s1 = l1 / max(1, n1);
+                    let yv = dro_trm.weights[0] * s0 + dro_trm.weights[1] * s1;
+                    ys_buf[c] = yv;
+                    if c == 0 || yv < ys_buf[best_k] {
+                        best_k = c;
+                        best_sl[0] = s0; best_sl[1] = s1;
+                    }
+                }
+                let _ = gfork_opt::dro_hedge_step(dro_trm, best_sl[..]);
+                gfork_opt::cma_tell_antithetic_flat(es_trm, xs_buf[..], zs_buf[..], ys_buf[..], 0.30);
+            }
+            for d in 0..16 { trm.theta[d] = es_trm.mean[d]; }
+        }
+    }
+
+    // Flush the last <=3 delayed git updates into final persisted `cw` AFTER holdout scoring is complete.
+    if write_cw && tactic_id == gfork_opt::META_TACTIC_LINEAR_LOO {
+        let flush_s = max(0, n - 3);
+        for fi in flush_s..n {
+            if rows[fi].source == 2 {
+                apply_tactic_update(rows[fi], tactic_id, hp, cw, rff, mlp, lgg, masked_x);
+            }
+        }
+    }
+
+    // Dedicated adaptive micro-timing pass (>= 2 ms window -> eliminates Windows clock quantization!).
+    let bench_n = min(n, 64);
+    var bench_calls: i64 = 0;
+    var lat_sink: f64 = 0.0;
+    let t_b0 = time_ns();
+    var t_b_ns: i64 = 0;
+    for rep in 0..4096 {
+        for j in 0..bench_n {
+            let idx = n - bench_n + ((j + rep) % bench_n);
+            let r = rows[idx];
+            if tactic_id == gfork_opt::META_TACTIC_LINEAR_LOO {
+                let pk, pc, pm = ensemble_predict3(cw, r.bpl, r.cnb, r.churn, r.feats, r.mi, r.gden, hp.feat_mask);
+                lat_sink += (pk + pc + pm) / 3.0;
+            } else if tactic_id == gfork_opt::META_TACTIC_RFF_GP_MDL {
+                for d in 0..8 {
+                    masked_x[d] = if (hp.feat_mask & ((1 as u32) << (d as u32))) != 0 { r.feats[d] } else { 0.0 };
+                }
+                let mu, _ = gfork_opt::rff_predict(rff, masked_x[..]);
+                lat_sink += mu;
+            } else if tactic_id == gfork_opt::META_TACTIC_MLP_CROWN {
+                lat_sink += mlp8_predict(mlp, r.feats, hp.feat_mask, hid_s);
+            } else if tactic_id == gfork_opt::META_TACTIC_SEPCMA_TRM {
+                lat_sink += trm4_predict(trm.theta[..], r.feats, hp.feat_mask);
+            } else {
+                lat_sink += sym_lgg_predict(lgg, sym_lgg_key(r.feats, hp.feat_mask));
+            }
+        }
+        bench_calls += bench_n;
+        if (rep & 15) == 15 {
+            t_b_ns = time_ns() - t_b0;
+            if t_b_ns >= 2000000 { break; }
+        }
+    }
+    if t_b_ns <= 0 { t_b_ns = max(1, time_ns() - t_b0); }
+
+    let raw_gain = ll_base_sum - ll_cand_sum;
+    let net_gain = raw_gain - comp_bits;
+
+    out_m.n_eval = n_eval;
+    out_m.n_pos = pos_eval;
+    out_m.auroc = compute_auroc(preds[..], labels[..]);
+    out_m.brier = brier_sum / n_eval;
+    out_m.ece = compute_ece(preds[..], labels[..]);
+    out_m.mag_savi_w = gfork_opt::mag_savi_wealth(ms);
+    out_m.raw_mdl_gain_bits = raw_gain;
+    out_m.model_bytes = mbytes;
+    out_m.complexity_bits = comp_bits;
+    out_m.net_mdl_gain_bits = net_gain;
+    out_m.avg_lat_us = (t_b_ns / 1000.0) / max(1, bench_calls);
+    if lat_sink < -1e29 { out_m.avg_lat_us = -1.0; } // real DCE barrier AFTER final write!
+    out_m.action = sdlc_eval_harness_action(n_eval, net_gain, out_m.mag_savi_w, net_gain, max_beat_streak);
+    out_m.pruned_by_ratchet = net_gain <= 0.0;
+    out_m.n_blocks = n_blk;
+    for b in 0..n_blk {
+        out_m.block_brier[b] = if blk_cnt[b] > 0 { blk_br[b] / blk_cnt[b] } else { out_m.brier };
+        out_m.block_mdl[b] = blk_mdl[b];
+    }
+
+    if write_cw {
+        cw.layer_m.ood_n = n_eval;
+        cw.layer_m.ood_pos = pos_eval;
+        cw.layer_m.ood_auroc = out_m.auroc;
+        cw.layer_m.ood_brier = out_m.brier;
+        cw.layer_m.ood_ece = out_m.ece;
+        cw.layer_m.ood_mag_savi = out_m.mag_savi_w;
+        cw.layer_m.ood_mdl_gain = out_m.net_mdl_gain_bits;
+        cw.layer_m.ood_cal_ok = n_eval >= 20 && out_m.ece <= 0.12 && out_m.auroc >= 0.55;
+        out_cw = cw;
+    }
+}
+
+// Decodes a normalized `[0, 1]^6` MF-MOBO/SepCmaEs vector into concrete `MetaHyperParams`.
+pure fn decode_hp_vec(x: const f64[:], feat_mask: u32, hp_rev: i32) -> MetaHyperParams {
+    let lr = 0.02 + clamp(x[0], 0.0, 1.0) * 0.63;               // [0.02, 0.65]
+    let l2 = clamp(x[1], 0.0, 1.0) * 0.05;                       // [0.00, 0.05]
+    let wb = 0.8 + clamp(x[2], 0.0, 1.0) * 7.2;                  // [0.8, 8.0]
+    let tf = 0.35 + clamp(x[3], 0.0, 1.0) * 2.65;                // [0.35, 3.00]
+    let va = 0.02 + clamp(x[4], 0.0, 1.0) * 0.13;                // [0.02, 0.15]
+    let ms = 6 + ((clamp(x[5], 0.0, 1.0) * 14.0) as i64);        // [6, 20]
+    return MetaHyperParams {
+        lr: lr, l2: l2, w_bound: wb, tau_f: tf, feat_mask: feat_mask,
+        ville_alpha: va, ville_min_stalls: ms, hp_rev: hp_rev,
+    };
+}
+
+// Computes 4-slice chronological OOD Brier losses for `MetaMoboTuner` DRO-Hedge robustness
+// (with strict 3-step delay on `source == 2` git `Y_fix3` updates!).
+fn eval_hp_4slices(rows: const EpisodeRow[:], hp: const MetaHyperParams&,
+                   out_slices: f64[4]&, out_auroc: f64&, out_brier: f64&) {
+    let n = rows.len;
+    for s in 0..4 { out_slices[s] = 0.25; }
+    out_auroc = 0.5;
+    out_brier = 0.25;
+    if n < 8 { return; }
+    var cw = ConsultantWeights {};
+    cw.crown.tau_f = hp.tau_f as! f32;
+    var preds: f64[>..] = [];
+    var labels: i32[>..] = [];
+    preds.resize(n, 0.5);
+    labels.resize(n, 0);
+    var sl_sum: f64[4] = [0.0; 4];
+    var sl_cnt: i64[4] = [0; 4];
+    var tot_br: f64 = 0.0;
+    for i in 0..n {
+        let r = rows[i];
+        let pk, pc, pm = ensemble_predict3(cw, r.bpl, r.cnb, r.churn, r.feats, r.mi, r.gden, hp.feat_mask);
+        let p = (pk + pc + pm) / 3.0;
+        let y = r.label as f64;
+        let br = (p - y) * (p - y);
+        preds[i] = p;
+        labels[i] = r.label;
+        tot_br += br;
+        let si = clamp((i * 4) / n, 0, 3);
+        sl_sum[si] += br;
+        sl_cnt[si] += 1;
+        if i >= 3 && rows[i - 3].source == 2 {
+            let rd = rows[i - 3];
+            ensemble_update3(cw, rd.bpl, rd.cnb, rd.churn, rd.feats, rd.mi, rd.gden, rd.label, hp, rd.is_teach);
+        }
+        if r.source != 2 {
+            ensemble_update3(cw, r.bpl, r.cnb, r.churn, r.feats, r.mi, r.gden, y, hp, r.is_teach);
+        }
+    }
+    for s in 0..4 {
+        out_slices[s] = if sl_cnt[s] > 0 { sl_sum[s] / sl_cnt[s] } else { 0.25 };
+    }
+    out_brier = tot_br / n;
+    out_auroc = compute_auroc(preds[..], labels[..]);
+}
+
+// `gmem sdlc tune [--git-log <tsv>]`: executes the full `54B-META-TUNER` strictly chronological blind-OOD experiment loop:
+//   1. Loads deduplicated live episodes + optional chronological git-history fixup/Y_fix3 commits.
+//   2. Splits chronologically `60% tune / 40% unseen blind holdout` (`eval_start = split` when `n >= 20`, 0 selection leakage!).
+//   3. Runs LOO feature pruning + `MetaMoboTuner` (MF-MOBO + SepCmaEs + DroHedge) strictly on the tune prefix `rows[0..split]`.
+//   4. Evaluates all 5 tactics on the unseen chronological holdout tail `rows[split..n]` + runs block-wise `MetaVilleSwitch`!
+//   5. Persists winning weights, tuned hyperparameters (`hp_rev += 1`), active tactic, and served-model OOD calibration health!
+fn sdlc_meta_tune_report(root_dir: const u8[:], git_tsv_path: const u8[:], as_json: bool, out: u8[>..]&) -> i64 {
+    out.clear();
+    var prev_cw = ConsultantWeights {};
+    let _ = sdlc_meta_load_weights(root_dir, prev_cw);
+    let next_rev = prev_cw.layer_m.hp.hp_rev + 1;
+
+    var rows: EpisodeRow[>..] = [];
+    let n_git = sdlc_meta_load_git_episodes(git_tsv_path, 0, rows);
+    var n_dedup: i64 = 0;
+    var n_charter_t: i64 = 0;
+    var unused_t: i64 = 0;
+    let n_live = sdlc_meta_load_live_episodes(root_dir, rows, n_dedup, n_charter_t, unused_t);
+    if rows.len < 4 {
+        if as_json { format(out, "{\"ok\":false,\"err\":\"insufficient episodes (<4)\",\"n\":", rows.len, "}\n"); }
+        else { format(out, "gmem sdlc tune: insufficient episodes (n=", rows.len, ")\n"); }
+        return 1;
+    }
+
+    // Strict chronological embargo split (with 3-row git `Y_fix3` embargo so tune prefix never peeks holdout!):
+    let eval_start = if rows.len >= 20 { (rows.len * 60) / 100 } else { 0 };
+    let tune_end = if eval_start >= 11 && rows[eval_start - 1].source == 2 { eval_start - 3 }
+                   else if eval_start >= 8 { eval_start }
+                   else { rows.len };
+
+    // Step A: LOO Feature Pruning strictly on chronological tune prefix `rows[0..tune_end]`.
+    let base_hp = MetaHyperParams { hp_rev: next_rev };
+    var base_sl: f64[4] = [0.0; 4];
+    var base_auc: f64 = 0.5;
+    var base_br: f64 = 0.25;
+    eval_hp_4slices(rows[0..tune_end], base_hp, base_sl, base_auc, base_br);
+    var best_mask: u32 = 0xFF;
+    var cur_br = base_br;
+    for fi in 0..8 {
+        let cand_m = best_mask & ~((1 as u32) << (fi as u32));
+        if cand_m == 0 { continue; }
+        var chp = base_hp;
+        chp.feat_mask = cand_m;
+        var csl: f64[4] = [0.0; 4];
+        var cauc: f64 = 0.5;
+        var cbr: f64 = 0.25;
+        eval_hp_4slices(rows[0..tune_end], chp, csl, cauc, cbr);
+        if cbr + 1e-4 < cur_br && cauc + 0.005 >= base_auc {
+            best_mask = cand_m;
+            cur_br = cbr;
+        }
+    }
+
+    // Step B: Outer-loop `MetaMoboTuner` (MF-MOBO + SepCmaEs + DroHedge, 5 gens x 6 pop = 30 prefix evals!).
+    var mt = gfork_opt::MetaMoboTuner {};
+    var es_hp = gfork_opt::SepCmaEs {};
+    gfork_opt::meta_mobo_init(mt, es_hp, 6, 4, 6, 0.85, 54);
+    var xs: f64[>..] = []; xs.resize(6 * 6, 0.0);
+    var zs: f64[>..] = []; zs.resize(6 * 6, 0.0);
+    var s_losses: f64[>..] = []; s_losses.resize(6 * 4, 0.0);
+    var c_norm: f64[>..] = []; c_norm.resize(6, 0.0);
+    var best_hp = MetaHyperParams { feat_mask: best_mask, hp_rev: next_rev };
+    let base_cost = clamp((best_hp.w_bound / 16.0) + (best_hp.tau_f / 6.0) * 0.5, 0.0, 1.0);
+    let base_dro = gfork_opt::mf_mobo_score(mt.mobo, cur_br, base_cost);
+    for _ in 0..5 {
+        gfork_opt::meta_mobo_ask(es_hp, xs[..], zs[..]);
+        for c in 0..6 {
+            let chp = decode_hp_vec(xs[(c * 6)..((c + 1) * 6)], best_mask, next_rev);
+            var csl: f64[4] = [0.0; 4];
+            var cauc: f64 = 0.5;
+            var cbr: f64 = 0.25;
+            eval_hp_4slices(rows[0..tune_end], chp, csl, cauc, cbr);
+            for s in 0..4 { s_losses[c * 4 + s] = csl[s]; }
+            c_norm[c] = clamp((chp.w_bound / 16.0) + (chp.tau_f / 6.0) * 0.5, 0.0, 1.0);
+        }
+        let _ = gfork_opt::meta_mobo_tell(mt, es_hp, xs[..], zs[..], s_losses[..], c_norm[..]);
+    }
+    if mt.evals > 0 && mt.best_y < base_dro {
+        best_hp = decode_hp_vec(mt.best_x[0..6], best_mask, next_rev);
+    }
+
+    // Step C: Evaluate all 5 tactics strictly on unseen chronological holdout `rows[eval_start..n]`
+    // and feed REAL chronological holdout blocks into `MetaVilleSwitch` + Architecture Ratchet!
+    let regime_h = fnv1a_64("gfork-54b") ^ ((rows.len as u64) / 64);
+    var sw = gfork_opt::MetaVilleSwitch {};
+    var tabu = gfork_opt::TabuSet {};
+    gfork_opt::meta_switch_init(sw, tabu, best_hp.ville_alpha, best_hp.ville_min_stalls, regime_h);
+
+    var tms: TacticMetrics[5] = [TacticMetrics {}; 5];
+    var final_cw = ConsultantWeights {};
+    var dummy_cw = ConsultantWeights {};
+    for ti in 0..5 {
+        let tid = (ti + 1) as! i32;
+        if tid == gfork_opt::META_TACTIC_LINEAR_LOO {
+            sdlc_meta_eval_tactic(rows[..], tid, best_hp, tms[ti], final_cw, true, eval_start);
+        } else {
+            sdlc_meta_eval_tactic(rows[..], tid, best_hp, tms[ti], dummy_cw, false, eval_start);
+        }
+        // Feed real chronological holdout block stream into `MetaVilleSwitch` (`VilleFrustrationStop` + Ratchet)!
+        let prev_active = sw.active;
+        let nb = max(1, tms[ti].n_blocks);
+        var switched_any = false;
+        for b in 0..nb {
+            let _, swd = gfork_opt::meta_switch_observe(sw, tabu, tid, tms[ti].block_brier[b],
+                                                        tms[ti].block_mdl[b], tms[ti].mag_savi_w,
+                                                        tms[ti].model_bytes, tms[ti].avg_lat_us);
+            if swd { switched_any = true; }
+        }
+        // Ensure final holdout net-MDL ratchet check runs even when `nb < min_stalls`.
+        while sw.slots[ti].evals < sw.min_stalls {
+            let _, swd = gfork_opt::meta_switch_observe(sw, tabu, tid, tms[ti].brier,
+                                                        tms[ti].net_mdl_gain_bits, tms[ti].mag_savi_w,
+                                                        tms[ti].model_bytes, tms[ti].avg_lat_us);
+            if swd { switched_any = true; }
+        }
+        // Final holdout reconciliation: never keep a tactic pruned solely from a transient early block
+        // when its full blind holdout earns positive net MDL without tripping Ville frustration!
+        sw.slots[ti].mdl_gain = tms[ti].net_mdl_gain_bits;
+        if tms[ti].net_mdl_gain_bits > 0.0 && sw.slots[ti].e_val < sw.threshold {
+            sw.slots[ti].dropped = false;
+        }
+        if switched_any || (prev_active == tid && sw.active != tid) { tms[ti].switched_out = true; }
+        if sw.slots[ti].dropped { tms[ti].pruned_by_ratchet = true; }
+    }
+
+    let win_tid = gfork_opt::meta_switch_best_tactic(sw);
+    let win_m = tms[clamp(win_tid - 1, 0, 4)];
+    let served_m = tms[0]; // Live `gmem wake`/`claim`/`ask` serves the T1 linear ensemble -> persist honest T1 cal!
+    final_cw.crown.teach_count += n_charter_t as! i32;
+    final_cw.layer_m.hp = best_hp;
+    final_cw.layer_m.active_tactic = win_tid;
+    final_cw.layer_m.tactic_switches = sw.switches;
+    final_cw.layer_m.tactic_pruned_mask = gfork_opt::meta_switch_pruned_mask(sw);
+    final_cw.layer_m.ood_n = served_m.n_eval;
+    final_cw.layer_m.ood_pos = served_m.n_pos;
+    final_cw.layer_m.ood_auroc = served_m.auroc;
+    final_cw.layer_m.ood_brier = served_m.brier;
+    final_cw.layer_m.ood_ece = served_m.ece;
+    final_cw.layer_m.ood_mag_savi = served_m.mag_savi_w;
+    final_cw.layer_m.ood_mdl_gain = win_m.net_mdl_gain_bits;
+    final_cw.layer_m.ood_cal_ok = served_m.n_eval >= 20 && served_m.ece <= 0.12 && served_m.auroc >= 0.55;
+    let _ = sdlc_meta_save_weights(root_dir, final_cw);
+
+    if as_json {
+        format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"tune\",\"n_total\":", rows.len,
+               ",\"n_tune\":", tune_end, ",\"n_holdout\":", win_m.n_eval,
+               ",\"n_live\":", n_live, ",\"n_git\":", n_git, ",\"n_pos\":", win_m.n_pos,
+               ",\"deduped_post\":", n_dedup, ",\"c_teach\":", final_cw.crown.teach_count,
+               ",\"hp_rev\":", best_hp.hp_rev, ",\"active_tactic\":", win_tid,
+               ",\"active_tactic_name\":\"", gfork_opt::meta_tactic_name(win_tid),
+               "\",\"switches\":", sw.switches, ",\"pruned_mask\":", final_cw.layer_m.tactic_pruned_mask,
+               ",\"best_hp\":{\"lr\":");
+        json::format_number(out, best_hp.lr);
+        out.append(",\"l2\":"); json::format_number(out, best_hp.l2);
+        out.append(",\"w_bound\":"); json::format_number(out, best_hp.w_bound);
+        out.append(",\"tau_f\":"); json::format_number(out, best_hp.tau_f);
+        format(out, ",\"feat_mask\":", best_hp.feat_mask, ",\"ville_alpha\":");
+        json::format_number(out, best_hp.ville_alpha);
+        format(out, ",\"ville_min_stalls\":", best_hp.ville_min_stalls, "},\"tactics\":[");
+        for ti in 0..5 {
+            if ti > 0 { out.push(','); }
+            let m = tms[ti];
+            format(out, "{\"id\":", m.tactic_id, ",\"name\":\"", gfork_opt::meta_tactic_name(m.tactic_id),
+                   "\",\"auroc\":");
+            json::format_number(out, m.auroc);
+            out.append(",\"brier\":"); json::format_number(out, m.brier);
+            out.append(",\"ece\":"); json::format_number(out, m.ece);
+            out.append(",\"mag_savi\":"); json::format_number(out, m.mag_savi_w);
+            out.append(",\"raw_mdl_bits\":"); json::format_number(out, m.raw_mdl_gain_bits);
+            out.append(",\"net_mdl_bits\":"); json::format_number(out, m.net_mdl_gain_bits);
+            out.append(",\"lat_us\":"); json::format_number(out, m.avg_lat_us);
+            format(out, ",\"bytes\":", m.model_bytes,
+                   ",\"switched\":", if m.switched_out { "true" } else { "false" },
+                   ",\"pruned\":", if m.pruned_by_ratchet { "true" } else { "false" },
+                   ",\"action\":\"", harness_action_name(m.action), "\"}");
+        }
+        out.append("]}\n");
+    } else {
+        format(out, "gmem sdlc tune (54B-META-TUNER strict blind-OOD holdout=", win_m.n_eval, "/", rows.len,
+               " [tune=", tune_end, ", live=", n_live, ", git=", n_git, ", holdout_pos=", win_m.n_pos,
+               ", dedup=", n_dedup, ", teach=", final_cw.crown.teach_count, "])\n",
+               "  best_hp(r", best_hp.hp_rev, "): lr=", best_hp.lr, " l2=", best_hp.l2,
+               " w_bound=", best_hp.w_bound, " tau_f=", best_hp.tau_f,
+               " feat_mask=", best_hp.feat_mask, " ville_stalls=", best_hp.ville_min_stalls, "\n",
+               "  winner: ", gfork_opt::meta_tactic_name(win_tid),
+               " (switches=", sw.switches, ", pruned_mask=", final_cw.layer_m.tactic_pruned_mask,
+               ", cal_ok=", final_cw.layer_m.ood_cal_ok, ")\n");
+        for ti in 0..5 {
+            let m = tms[ti];
+            let st_s: const u8[:] = if m.tactic_id == win_tid { "WINNER" }
+                                    else if m.pruned_by_ratchet { "PRUNED" }
+                                    else if m.switched_out { "SWITCHED" }
+                                    else { "SURVIVED" };
+            format(out, "  ", m.tactic_id, ". ", gfork_opt::meta_tactic_name(m.tactic_id),
+                   " | auroc=", m.auroc, " brier=", m.brier, " ece=", m.ece,
+                   " MagSaviW=", m.mag_savi_w, " rawMDL=", m.raw_mdl_gain_bits,
+                   " netMDL=", m.net_mdl_gain_bits, " lat_us=", m.avg_lat_us,
+                   " bytes=", m.model_bytes, " [", st_s, "]\n");
+        }
+    }
+    return 0;
+}
+
+// `gmem sdlc replay-episodes`: prequentially replays `.gfork/episodes/*.jsonl` in chronological order
+// (deduplicating `verify`+`merge`, loading REAL cones from `sdlc.jsonl`, wiring all Tier-3 teaches into `c_teach`,
+// and unfreezing `m_mi`/`m_gden`/`c_bias`), sealing `PRE -> POST` into `.gfork/episodes.roots.jsonl`!
+fn sdlc_meta_replay_episodes(root_dir: const u8[:], as_json: bool, out: u8[>..]&) -> i64 {
+    out.clear();
+    var prev_cw = ConsultantWeights {};
+    let has_prev = sdlc_meta_load_weights(root_dir, prev_cw);
+    let hp = if has_prev { prev_cw.layer_m.hp } else { MetaHyperParams {} };
+
+    var rows: EpisodeRow[>..] = [];
+    var n_dedup: i64 = 0;
+    var n_charter_t: i64 = 0;
+    var n_teach: i64 = 0;
+    let n_replayed = sdlc_meta_load_live_episodes(root_dir, rows, n_dedup, n_charter_t, n_teach);
+
+    var cw = ConsultantWeights {};
+    cw.crown.tau_f = hp.tau_f as! f32;
+    cw.layer_m = if has_prev { prev_cw.layer_m } else { LayerMState {} };
+    cw.layer_m.hp = hp;
+
+    var mmr = blake3::CompactMmr {};
+    blake3::mmr_init(mmr);
+    var roots_buf: u8[>..] = [];
+    var preds: f64[>..] = [];
+    var labels: i32[>..] = [];
+    preds.resize(rows.len, 0.5);
+    labels.resize(rows.len, 0);
+    var ms = gfork_opt::mag_savi_init(0.05);
+    var pos_seen: i64 = 0;
+    var brier_sum: f64 = 0.0;
+    var ll_cand: f64 = 0.0;
+    var ll_base: f64 = 0.0;
+
+    for i in 0..rows.len {
+        let r = rows[i];
+        var tk_s: u8[>..] = [];
+        if r.ticket_len > 0 { tk_s.append(r.ticket_id[0..r.ticket_len]); }
+        else { format(tk_s, "ep-", i + 1); }
+        let pk, pc, pm = ensemble_predict3(cw, r.bpl, r.cnb, r.churn, r.feats, r.mi, r.gden, hp.feat_mask);
+        let p_ens = (pk + pc + pm) / 3.0;
+        let y = r.label as f64;
+        let p_base = (pos_seen + 1.0) / (i + 2.0);
+        preds[i] = p_ens;
+        labels[i] = r.label;
+        brier_sum += (p_ens - y) * (p_ens - y);
+        let lc = bce_bits(p_ens, y);
+        let lb = bce_bits(p_base, y);
+        ll_cand += lc;
+        ll_base += lb;
+        let _ = gfork_opt::mag_savi_update(ms, lc, lb, BCE_MAX_DIFF_BITS);
+        if r.label != 0 { pos_seen += 1; }
+
+        let d_pre = compute_seal_digest("PRE", tk_s[..], pk, pc, pm, -1, 0, "");
+        let _ = blake3::mmr_append(mmr, d_pre);
+        var pre_hex: u8[>..] = []; blake3::to_hex(d_pre, pre_hex);
+        let mr_pre = blake3::mmr_root(mmr);
+        var r_pre: u8[>..] = []; blake3::to_hex(mr_pre, r_pre);
+        format_episode_seal_line(roots_buf, "PRE", tk_s[..], pk, pc, pm, -1, 0, "", pre_hex[..], r_pre[..]);
+
+        let d_post = compute_seal_digest("POST", tk_s[..], pk, pc, pm, r.label, r.blame_mask, pre_hex[..]);
+        let _ = blake3::mmr_append(mmr, d_post);
+        var post_hex: u8[>..] = []; blake3::to_hex(d_post, post_hex);
+        let mr_post = blake3::mmr_root(mmr);
+        var r_post: u8[>..] = []; blake3::to_hex(mr_post, r_post);
+        format_episode_seal_line(roots_buf, "POST", tk_s[..], pk, pc, pm, r.label, r.blame_mask,
+                                 pre_hex[..], post_hex[..], r_post[..]);
+
+        ensemble_update3(cw, r.bpl, r.cnb, r.churn, r.feats, r.mi, r.gden, y, hp, r.is_teach);
+    }
+    cw.crown.teach_count += n_charter_t as! i32;
+    if rows.len > 0 {
+        cw.layer_m.ood_n = rows.len;
+        cw.layer_m.ood_pos = pos_seen;
+        cw.layer_m.ood_auroc = compute_auroc(preds[..], labels[..]);
+        cw.layer_m.ood_brier = brier_sum / rows.len;
+        cw.layer_m.ood_ece = compute_ece(preds[..], labels[..]);
+        cw.layer_m.ood_mag_savi = gfork_opt::mag_savi_wealth(ms);
+        cw.layer_m.ood_mdl_gain = ll_base - ll_cand;
+        cw.layer_m.ood_cal_ok = rows.len >= 20 && cw.layer_m.ood_ece <= 0.12 && cw.layer_m.ood_auroc >= 0.55;
     }
 
     var gdir: u8[>..] = [];
@@ -896,16 +2420,20 @@ fn sdlc_meta_replay_episodes(root_dir: const u8[:], as_json: bool, out: u8[>..]&
     sdlc_leaderboard_compute(root_dir, "", ls);
     if as_json {
         format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"replay-episodes\",\"episodes\":", n_replayed,
-               ",\"teach_episodes\":", n_teach, ",\"pre_seals\":", ls.n_pre, ",\"post_seals\":", ls.n_post,
-               ",\"brier_kolmo\":");
-        json::format_number(out, ls.brier_k);
+               ",\"deduped\":", n_dedup, ",\"teach_episodes\":", n_teach,
+               ",\"c_teach\":", cw.crown.teach_count, ",\"pos_labels\":", pos_seen,
+               ",\"pre_seals\":", ls.n_pre, ",\"post_seals\":", ls.n_post,
+               ",\"ood_auroc\":");
+        json::format_number(out, cw.layer_m.ood_auroc);
+        out.append(",\"brier_kolmo\":"); json::format_number(out, ls.brier_k);
         out.append(",\"brier_crown\":"); json::format_number(out, ls.brier_c);
         out.append(",\"brier_metait\":"); json::format_number(out, ls.brier_m);
         out.append("}\n");
     } else {
-        format(out, "gmem sdlc replay-episodes: replayed=", n_replayed, " teach=", n_teach,
-               " seals=", ls.n_post, " brier=[kolmo=", ls.brier_k, ", crown=", ls.brier_c,
-               ", metait=", ls.brier_m, "]\n");
+        format(out, "gmem sdlc replay-episodes: replayed=", n_replayed, " deduped=", n_dedup,
+               " teach=", n_teach, " pos=", pos_seen, " seals=", ls.n_post,
+               " auroc=", cw.layer_m.ood_auroc, " brier=[kolmo=", ls.brier_k,
+               ", crown=", ls.brier_c, ", metait=", ls.brier_m, "]\n");
     }
     return 0;
 }

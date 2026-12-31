@@ -183,7 +183,7 @@ fn t6_sdlc_meta_nlms_monotone_and_replay(tmp_dir: const u8[:]) {
     var cw_bad = gfork_mem::ConsultantWeights {};
     assert(!gfork_mem::sdlc_meta_load_weights(bad_root[..], cw_bad) && cw_bad.updates == 0);
 
-    // Synthetic `.gfork/episodes/ep_202612.jsonl` prequential replay (incl. REJECTED verdict!)
+    // Synthetic `.gfork/episodes/ep_202612.jsonl` prequential replay (incl. REJECTED verdict + `54B-META-TUNER` verify+merge POST dedup!)
     var epd: u8[>..] = []; fs::join(epd, mroot[..], ".gfork/episodes");
     let _ = fs::make_dirs(epd[..]);
     var epf: u8[>..] = []; fs::join(epf, epd[..], "ep_202612.jsonl");
@@ -191,12 +191,12 @@ fn t6_sdlc_meta_nlms_monotone_and_replay(tmp_dir: const u8[:]) {
         "{\"v\":1,\"ts_ms\":1,\"op\":\"verify\",\"req_id\":\"R-1\",\"stage\":\"53C\",\"verdict\":\"VERIFIED\",\"steer_tier\":0}\n{\"v\":1,\"ts_ms\":2,\"op\":\"verify\",\"req_id\":\"R-2\",\"stage\":\"53C\",\"verdict\":\"REJECTED\",\"steer_tier\":3}\n{\"v\":1,\"ts_ms\":3,\"op\":\"merge\",\"req_id\":\"R-1\",\"stage\":\"53C\",\"verdict\":\"MERGED\",\"steer_tier\":0}\n"));
     var rep_out: u8[>..] = [];
     assert(gfork_mem::sdlc_meta_replay_episodes(mroot[..], true, rep_out) == 0);
-    assert(find_bytes(rep_out[..], "\"episodes\":3") >= 0 && find_bytes(rep_out[..], "\"teach_episodes\":1") >= 0);
+    assert(find_bytes(rep_out[..], "\"episodes\":2") >= 0 && find_bytes(rep_out[..], "\"deduped\":1") >= 0 && find_bytes(rep_out[..], "\"teach_episodes\":1") >= 0);
     var rroots: u8[>..] = [];
     var rpath: u8[>..] = []; fs::join(rpath, mroot[..], ".gfork/episodes.roots.jsonl");
     assert(read_file(rpath[..], rroots) && find_bytes(rroots[..], "\"ticket\":\"R-2\"") >= 0 && find_bytes(rroots[..], "\"outcome\":1") >= 0);
     gfork_mem::sdlc_leaderboard_compute(mroot[..], "", ls);
-    assert(ls.n_pre == 3 && ls.n_post == 3);
+    assert(ls.n_pre == 2 && ls.n_post == 2);
 }
 
 fn t7_sdlc_epoch_reeval_and_z3_top5(tmp_dir: const u8[:]) {
