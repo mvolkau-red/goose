@@ -1237,6 +1237,35 @@ fn kv_recover<D>(kv: GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Si
     return true;
 }
 
+// `53C-TEST-STORY-SCENARIO-STORAGE-RECIPES`: Exhaustive 4-mode crash-boundary checker over a
+// recorded `SimBlockDev` (`sim_dev_begin_record` after `kv_open_sim` .. `sim_dev_end_record`).
+// Materializes EVERY write/fsync boundary (before-write, torn-prefix, torn-suffix, reorder-latest),
+// runs full `kv_recover`, and verifies caller invariant `F(rec_kv, rec_core, d, rs) -> bool`.
+fn kv_check_all_crash_boundaries<F>(dev: const storage_sim::SimBlockDev&,
+                                    cfg: KvConfig = KvConfig {}) -> storage_sim::BoundaryReport {
+    var scratch = storage_sim::SimBlockDev {};
+    var rec_kv = GforkKV {};
+    var rec_core = gfork_core::GforkCore {};
+    var rs = sim::Sim {};
+    var scfg = cfg;
+    scfg.pin_cores = false;
+    if scfg.hash_seed == 0 { scfg.hash_seed = 0x517CC1B727220A95; }
+    var rep = storage_sim::sim_dev_check_all_boundaries(dev, scratch) { d =>
+        sim::init_seed(rs, 1, 100000);
+        kv_reset_mem(rec_kv, scfg);
+        let ccfg = gfork_core::CoreConfig {
+            wal_zone_bytes: cfg.wal_zone_bytes,
+            disk_cap_bytes: if d.capacity > 0 { d.capacity } else { cfg.disk_cap_bytes },
+            tamper_evident: cfg.tamper_evident,
+        };
+        gfork_core::reset_core_state(rec_core, ccfg);
+        if !kv_recover(rec_kv, rec_core, d, rs) { false }
+        else { F(rec_kv, rec_core, d, rs) }
+    };
+    if rep.total_checked == 0 { rep.ok = false; }
+    return rep;
+}
+
 // Prunes watch-ring entries with `lsn < min_lsn` (and optional `max_events` cap) in place.
 fn kv_prune_events(kv: GforkKV&, min_lsn: u64, max_events: i64 = 0) -> i64 {
     let n = kv.ev_lsn.len;

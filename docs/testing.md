@@ -1,5 +1,8 @@
 # Compiler and runtime tests
 
+> **Testing your own Goose / Gfork applications (HTTP, OIDC/Auth, Storage, TLA+, Browser E2E)?**
+> Read the **[HTTP, Auth & Storage Testing Playbook](recipes/testing_http_auth_storage.md)** for the zero-container 7-layer pyramid (`goose test`, `web_rt::test_call_ctx`, `oidc::TestIdp`, `kv_check_all_crash_boundaries`, `@spec::scenario` ↔ `goose tla trace`, and `GooseWright`). This page documents the upstream C++ compiler fixture runner (`test/run_tests.py`).
+
 > **Deprecated language features:** `reusable` and `reusable[]`. Use
 > [`slot_pool<T>`](stdlib.md#slot_pool) for slots and
 > [`slice_pool<T>`](stdlib.md#slice_pool) for contiguous runs.

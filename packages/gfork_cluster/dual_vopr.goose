@@ -279,10 +279,12 @@ fn env_maybe_restart(e: RealOsEnv&) -> bool {
 fn env_set_partition(e: RealOsEnv&, cut: bool) { e.partitioned = cut; }
 
 // ---- Single Polymorphic Dual-Mode VOPR Harness (Runs Identically on `SimEnv` AND `RealOsEnv`!) ----
-// Exercises idempotent monotonic state delivery across packet drops, temporary network partition,
-// partition heal, and node restarts, asserting monotonic sequence delivery & zero corrupted payloads!
-fn run_dual_vopr<Env>(env: Env&, rounds: i64, rep: DualReport&) -> bool {
+// Parameterized `run_dual_vopr_with<Env, StepFn>` (`53C-TEST-STORY-SCENARIO-STORAGE-RECIPES`) lets any
+// real workload (`gfork_kv`, `gfork_vsr`, `#sm::machine`) execute identically across simulated packet
+// drops/partitions/restarts (`SimEnv`) AND real kernel TCP + `SIGKILL` (`RealOsEnv`) with exact PRNG parity!
+fn run_dual_vopr_with<Env, StepFn>(env: Env&, rounds: i64, rep: DualReport&) -> bool {
     rep = DualReport { ok: true };
+    defer env_set_partition(env, false);
     var pay: u8[>..] = [];
     var recv_buf: u8[>..] = [];
     var last_seq: u64 = 0;
@@ -293,12 +295,14 @@ fn run_dual_vopr<Env>(env: Env&, rounds: i64, rep: DualReport&) -> bool {
         format(pay, "op:", r);
         let sent_ok = env_send(env, 0, 1, r as! u64, pay[..]);
         rep.sent += 1;
+        var delivered_this = false;
+        var seq: u64 = 0;
+        recv_buf.clear();
         if !sent_ok {
             rep.dropped += 1;
         } else {
             var fn_id: i64 = -1;
             var tn_id: i64 = -1;
-            var seq: u64 = 0;
             if env_recv(env, fn_id, tn_id, seq, recv_buf) {
                 if fn_id != 0 || tn_id != 1 || seq <= last_seq || recv_buf[..] != pay[..] {
                     rep.ok = false;
@@ -307,15 +311,25 @@ fn run_dual_vopr<Env>(env: Env&, rounds: i64, rep: DualReport&) -> bool {
                 last_seq = seq;
                 rep.delivered += 1;
                 rep.state_acc = (rep.state_acc * 1315423911) ^ seq;
+                delivered_this = true;
             } else {
                 rep.ok = false;
                 return false;
             }
         }
-        if env_maybe_restart(env) {
+        let restarted = env_maybe_restart(env);
+        if restarted {
             rep.restarts += 1;
         }
+        if !StepFn(r, delivered_this, restarted, seq, recv_buf[..]) {
+            rep.ok = false;
+            return false;
+        }
     }
-    env_set_partition(env, false);
-    return rep.ok && rep.delivered > 0;
+    if rep.delivered == 0 { rep.ok = false; }
+    return rep.ok;
+}
+
+fn run_dual_vopr<Env>(env: Env&, rounds: i64, rep: DualReport&) -> bool {
+    return run_dual_vopr_with(env, rounds, rep) { _r, _del, _rst, _seq, _pay => true };
 }

@@ -359,6 +359,7 @@ fn extract_living_sections(raw_src: const u8[:], md_out: u8[>..]&, skip_static_s
         }
         let g = find(line, "scenario_given(");
         let w = find(line, "scenario_when(");
+        let ob = find(line, "scenario_observe(");
         let f = find(line, "scenario_fault(");
         let fa = find(line, "scenario_fault_after(");
         let th = find(line, "scenario_then(");
@@ -397,6 +398,19 @@ fn extract_living_sections(raw_src: const u8[:], md_out: u8[>..]&, skip_static_s
                     trace_ir::record(tlog, step_id, step_id, 1, step_id,
                                      trace_ir::EventKind.Call, tmp1[..], tmp2[..], tmp3[..]);
                 }
+            }
+        } else if ob >= 0 {
+            var q = ob + 17;
+            if read_next_arg(line, q, skip_ctx) && read_next_arg(line, q, tmp1) && read_next_arg(line, q, tmp2) && read_next_arg(line, q, tmp3) {
+                var skip_st: u8[>..] = [];
+                var opt_lbl: u8[>..] = [];
+                if read_next_arg(line, q, skip_st) { let _ = read_next_arg(line, q, opt_lbl); }
+                let eff_lbl: const u8[:] = if opt_lbl.len > 0 { opt_lbl[..] }
+                                           else if tmp3.len > 0 { tmp3[..] }
+                                           else { "observe" };
+                step_id += 1;
+                let knd = if tmp2.len > 0 { trace_ir::EventKind.Call } else { trace_ir::EventKind.Checkpoint };
+                trace_ir::record(tlog, step_id, step_id, 1, step_id, knd, tmp1[..], tmp2[..], eff_lbl);
             }
         } else if f >= 0 {
             var q = f + 15;
@@ -438,6 +452,161 @@ fn extract_living_sections(raw_src: const u8[:], md_out: u8[>..]&, skip_static_s
     return count;
 }
 
+// Renders inline Markdown spans (`code`, **bold**, and PASS/FAIL/UNEXECUTED/sometimes OKLCH pills)
+// using SIMD-batched `html::escape` spans (zero JS, safe under strict CSP).
+fn render_inline_md_html(s: const u8[:], out: u8[>..]&) {
+    var i: i64 = 0;
+    var plain_start: i64 = 0;
+    while i < s.len {
+        if s[i] == '`' {
+            let end_rel = find_byte(s[i + 1..], '`');
+            if end_rel >= 0 {
+                if i > plain_start { html::escape(out, s[plain_start..i]); }
+                let inner = s[i + 1..i + 1 + end_rel];
+                if inner == "PASS" {
+                    out.append("<span class=\"pill pill-pass\">PASS</span>");
+                } else if inner == "FAIL" {
+                    out.append("<span class=\"pill pill-fail\">FAIL</span>");
+                } else if inner == "UNEXECUTED" {
+                    out.append("<span class=\"pill pill-warn\">UNEXECUTED</span>");
+                } else {
+                    out.append("<code>");
+                    html::escape(out, inner);
+                    out.append("</code>");
+                }
+                i = i + 2 + end_rel;
+                plain_start = i;
+                continue;
+            }
+        }
+        if i + 1 < s.len && s[i] == '*' && s[i + 1] == '*' {
+            let end_rel = find_bytes(s[i + 2..], "**");
+            if end_rel > 0 {
+                if i > plain_start { html::escape(out, s[plain_start..i]); }
+                out.append("<strong>");
+                html::escape(out, s[i + 2..i + 2 + end_rel]);
+                out.append("</strong>");
+                i = i + 4 + end_rel;
+                plain_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if plain_start < s.len { html::escape(out, s[plain_start..]); }
+}
+
+pure fn is_md_table_sep(ln: const u8[:]) -> bool {
+    if ln.len < 3 || ln[0] != '|' { return false; }
+    var has_dash = false;
+    for ch in ln {
+        if ch == '-' { has_dash = true; }
+        else if ch != '|' && ch != ':' && ch != ' ' && ch != '\t' { return false; }
+    }
+    return has_dash;
+}
+
+fn render_md_table_row(ln: const u8[:], is_hdr: bool, out: u8[>..]&) {
+    var inner = trim(ln);
+    if inner.len > 0 && inner[0] == '|' { inner = inner[1..]; }
+    if inner.len > 0 && inner[inner.len - 1] == '|' { inner = inner[..inner.len - 1]; }
+    out.append("<tr>");
+    each_split(inner, '|') { cell_r =>
+        let cell = trim(cell_r);
+        out.append(if is_hdr { "<th>" } else { "<td>" });
+        if !is_hdr && (cell == "PASS" || cell == "FAIL" || cell == "UNEXECUTED" || starts_with(cell, "sometimes ")) {
+            let cls: const u8[:] = if cell == "PASS" { "pill-pass" }
+                                   else if cell == "FAIL" { "pill-fail" }
+                                   else if cell == "UNEXECUTED" { "pill-warn" }
+                                   else { "pill-info" };
+            out.append("<span class=\"pill "); out.append(cls); out.append("\">");
+            html::escape(out, cell);
+            out.append("</span>");
+        } else {
+            render_inline_md_html(cell, out);
+        }
+        out.append(if is_hdr { "</th>" } else { "</td>" });
+    };
+    out.append("</tr>\n");
+}
+
+// Styled zero-JS OKLCH HTML renderer for Gfork Living Spec Markdown (tables, PASS/FAIL/sometimes pills,
+// REQ receipt callouts, & Mermaid cards — replaces the raw `<pre>` dump while keeping 100% XSS safety!).
+fn render_living_md_html(md: const u8[:], out: u8[>..]&) {
+    var in_code = false;
+    var code_is_mermaid = false;
+    var in_table = false;
+    var table_has_body = false;
+    var in_list = false;
+    each_split(md, '\n') { ln_r =>
+        var ln = ln_r;
+        if ln.len > 0 && ln[ln.len - 1] == '\r' { ln = ln[..ln.len - 1]; }
+        let tr = trim(ln);
+        if starts_with(tr, "```") {
+            if in_table { out.append(if table_has_body { "</tbody></table>\n" } else { "</table>\n" }); in_table = false; table_has_body = false; }
+            if in_list { out.append("</ul>\n"); in_list = false; }
+            if !in_code {
+                in_code = true;
+                code_is_mermaid = find_bytes(tr, "mermaid") >= 0;
+                if code_is_mermaid {
+                    out.append("<figure class=\"mermaid-card\"><figcaption>Mermaid Sequence / State Contract</figcaption><pre class=\"mermaid\">");
+                } else {
+                    out.append("<pre><code>");
+                }
+            } else {
+                out.append(if code_is_mermaid { "</pre></figure>\n" } else { "</code></pre>\n" });
+                in_code = false;
+                code_is_mermaid = false;
+            }
+        } else if in_code {
+            html::escape(out, ln);
+            out.push('\n');
+        } else if tr.len >= 2 && tr[0] == '|' && tr[tr.len - 1] == '|' {
+            if in_list { out.append("</ul>\n"); in_list = false; }
+            if !in_table {
+                out.append("<table class=\"spec-tbl\"><thead>\n");
+                render_md_table_row(tr, true, out);
+                out.append("</thead>\n");
+                in_table = true;
+                table_has_body = false;
+            } else if is_md_table_sep(tr) {
+                if !table_has_body { out.append("<tbody>\n"); table_has_body = true; }
+            } else {
+                if !table_has_body { out.append("<tbody>\n"); table_has_body = true; }
+                render_md_table_row(tr, false, out);
+            }
+        } else {
+            if in_table { out.append(if table_has_body { "</tbody></table>\n" } else { "</table>\n" }); in_table = false; table_has_body = false; }
+            if starts_with(tr, "- ") || starts_with(tr, "* ") {
+                if !in_list { out.append("<ul>\n"); in_list = true; }
+                out.append("<li>");
+                render_inline_md_html(tr[2..], out);
+                out.append("</li>\n");
+            } else {
+                if in_list { out.append("</ul>\n"); in_list = false; }
+                if tr.len == 0 {
+                    // Blank line separator
+                } else if starts_with(tr, "### ") {
+                    out.append("<h3>"); render_inline_md_html(tr[4..], out); out.append("</h3>\n");
+                } else if starts_with(tr, "## ") {
+                    out.append("<h2>"); render_inline_md_html(tr[3..], out); out.append("</h2>\n");
+                } else if starts_with(tr, "# ") {
+                    out.append("<h2>"); render_inline_md_html(tr[2..], out); out.append("</h2>\n");
+                } else if starts_with(tr, "> ") {
+                    out.append("<blockquote>"); render_inline_md_html(tr[2..], out); out.append("</blockquote>\n");
+                } else if find_bytes(tr, "Execution Verdict:") >= 0 || find_bytes(tr, "Receipt:") >= 0 || find_bytes(tr, "REQ-") >= 0 {
+                    out.append("<p class=\"verdict-bar\">"); render_inline_md_html(tr, out); out.append("</p>\n");
+                } else {
+                    out.append("<p>"); render_inline_md_html(tr, out); out.append("</p>\n");
+                }
+            }
+        }
+    };
+    if in_code { out.append(if code_is_mermaid { "</pre></figure>\n" } else { "</code></pre>\n" }); }
+    if in_table { out.append(if table_has_body { "</tbody></table>\n" } else { "</table>\n" }); }
+    if in_list { out.append("</ul>\n"); }
+}
+
 fn render_html_page(target: const u8[:], api_doc: const u8[:], spec_md: const u8[:],
                     digest_hex: const u8[:], html_out: u8[>..]&) {
     html_out.clear();
@@ -445,14 +614,14 @@ fn render_html_page(target: const u8[:], api_doc: const u8[:], spec_md: const u8
     html::escape(html_out, digest_hex);
     html_out.append("\">\n<title>Gfork Living Doc: ");
     html::escape(html_out, target);
-    html_out.append("</title>\n<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;line-height:1.5}pre{background:#f5f6f8;padding:1rem;border-radius:6px;overflow-x:auto}code{font-family:ui-monospace,monospace}.badge{display:inline-block;padding:2px 8px;border-radius:4px;background:#e6f4ea;color:#137333;font-size:12px}</style></head><body>\n");
+    html_out.append("</title>\n<style>:root{--bg:oklch(0.985 0.004 250);--fg:oklch(0.22 0.015 255);--muted:oklch(0.48 0.015 255);--card:oklch(0.998 0.002 250);--border:oklch(0.89 0.01 250);--thead:oklch(0.95 0.01 250)}@media(prefers-color-scheme:dark){:root{--bg:oklch(0.16 0.012 255);--fg:oklch(0.93 0.008 250);--muted:oklch(0.70 0.012 250);--card:oklch(0.21 0.014 255);--border:oklch(0.32 0.015 255);--thead:oklch(0.26 0.015 255)}}body{font-family:system-ui,-apple-system,sans-serif;max-width:980px;margin:2rem auto;padding:0 1.25rem;line-height:1.55;background:var(--bg);color:var(--fg)}h1,h2,h3{letter-spacing:-0.01em}pre{background:var(--card);border:1px solid var(--border);padding:0.9rem 1rem;border-radius:8px;overflow-x:auto}code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:0.92em}.badge,.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}.badge,.pill-pass{background:oklch(0.92 0.07 148);color:oklch(0.28 0.09 148)}.pill-fail{background:oklch(0.92 0.08 25);color:oklch(0.34 0.14 25)}.pill-warn{background:oklch(0.94 0.08 85);color:oklch(0.34 0.10 75)}.pill-info{background:oklch(0.92 0.05 245);color:oklch(0.30 0.09 245)}.spec-tbl{width:100%;border-collapse:collapse;margin:1rem 0;background:var(--card);border:1px solid var(--border);border-radius:8px;overflow:hidden}.spec-tbl th,.spec-tbl td{padding:0.5rem 0.75rem;border-bottom:1px solid var(--border);text-align:left}.spec-tbl thead{background:var(--thead)}.verdict-bar{padding:0.6rem 0.9rem;border-radius:8px;background:var(--card);border:1px solid var(--border)}.mermaid-card{margin:1rem 0;border:1px solid var(--border);border-radius:8px;background:var(--card);overflow:hidden}.mermaid-card figcaption{padding:0.45rem 0.85rem;font-size:12px;color:var(--muted);border-bottom:1px solid var(--border)}.mermaid-card pre{margin:0;border:0;border-radius:0}blockquote{margin:0.8rem 0;padding:0.5rem 1rem;border-left:3px solid oklch(0.60 0.12 245);background:var(--card)}</style></head><body>\n");
     html_out.append("<h1>Living Specification: <code>");
     html::escape(html_out, target);
     html_out.append("</code></h1>\n<p><span class=\"badge\">BLAKE3: ");
     html::escape(html_out, digest_hex);
-    html_out.append("</span></p>\n<h2>Rendered Living Spec &amp; Scenarios (Markdown + Mermaid)</h2>\n<pre>");
-    html::escape(html_out, spec_md);
-    html_out.append("</pre>\n");
+    html_out.append("</span></p>\n<section class=\"living-spec\">\n");
+    render_living_md_html(spec_md, html_out);
+    html_out.append("</section>\n");
     if api_doc.len > 0 {
         html_out.append("<h2>API Reference (<code>goose doc</code>)</h2>\n<pre>");
         html::escape(html_out, api_doc);
@@ -560,13 +729,16 @@ fn selftest() -> bool {
     if find(md[..], "> Line 1\n> Line 2\n") < 0 || find(md[..], "client->>primary: put bid") < 0 { return false; }
     if find_byte(md[..], '\r') >= 0 { return false; }
 
-    // 2. HTML XSS escaping + digest embedding
+    // 2. HTML XSS escaping (target + table/bold/code/blockquote/mermaid) + digest embedding
     var dig: u8[>..] = [];
     doc::digest_hex(md[..], dig);
     if dig.len != 64 { return false; }
+    var xss_md: u8[>..] = [];
+    xss_md.append(md[..]);
+    xss_md.append("\n### Heading <script>h</script>\n> Quote <img onerror=1>\n**bold <img onerror=2>** `<script>c</script>`\n| Col | Val |\n| --- | --- |\n| k | sometimes <script>s</script> |\n```mermaid\nA->>B: <script>m</script>\n```\n");
     var page: u8[>..] = [];
-    render_html_page("<script>alert(1)</script>", "fn f()", md[..], dig[..], page);
-    if find(page[..], "<script>") >= 0 || find(page[..], "&lt;script&gt;") < 0 { return false; }
+    render_html_page("<script>alert(1)</script>", "fn f()", xss_md[..], dig[..], page);
+    if find(page[..], "<script>") >= 0 || find(page[..], "<img ") >= 0 || find(page[..], "&lt;script&gt;") < 0 { return false; }
     if find(page[..], "gfork-doc-blake3") < 0 || find(page[..], dig[..]) < 0 { return false; }
 
     // 3. HTTP response framing (GET vs HEAD vs 404)

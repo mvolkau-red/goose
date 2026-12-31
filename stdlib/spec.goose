@@ -1556,6 +1556,8 @@ root struct ScenarioCtx {
     // Flat embedded trace buffer (POD `TraceEvent` + byte pool — never nested `root struct`).
     events:        trace_ir::TraceEvent[>..] = [],
     ev_pool:       u8[>..]               = [],
+    ev_extra_off:  i64[>..]              = [],
+    ev_extra_len:  i64[>..]              = [],
     last_lsn:      u64                   = 0,
     trace_id:      u64                   = 1,
     seed:          u64                   = 1,
@@ -1578,7 +1580,8 @@ fn ctx_pool_add(pool: u8[>..]&, s: const u8[:]) -> i64, i64 {
 }
 
 fn ctx_record(ctx: ScenarioCtx&, kind: trace_ir::EventKind, actor: const u8[:],
-              peer: const u8[:], label: const u8[:], cause_override: u64 = 0) -> u64 {
+              peer: const u8[:], label: const u8[:], cause_override: u64 = 0,
+              extra_json: const u8[:] = "") -> u64 {
     ctx.steps += 1;
     let lsn = ctx.steps as! u64;
     let cause = if cause_override > 0 { cause_override } else { ctx.last_lsn };
@@ -1595,6 +1598,7 @@ fn ctx_record(ctx: ScenarioCtx&, kind: trace_ir::EventKind, actor: const u8[:],
     let ao, al = ctx_pool_add(ctx.ev_pool, actor);
     let po, pl = ctx_pool_add(ctx.ev_pool, peer);
     let lo, ll = ctx_pool_add(ctx.ev_pool, label);
+    let eo, el = ctx_pool_add(ctx.ev_pool, extra_json);
     ctx.events.push(trace_ir::TraceEvent {
         ts: ts_ms,
         lsn: lsn,
@@ -1609,6 +1613,8 @@ fn ctx_record(ctx: ScenarioCtx&, kind: trace_ir::EventKind, actor: const u8[:],
         label_off: lo,
         label_len: ll,
     });
+    ctx.ev_extra_off.push(eo);
+    ctx.ev_extra_len.push(el);
     ctx.last_lsn = lsn;
     return lsn;
 }
@@ -1630,6 +1636,8 @@ fn scenario_begin(ctx: ScenarioCtx&, name: const u8[:], tier: ScenarioTier = Sce
     ctx.fail_msg.clear();
     ctx.events.clear();
     ctx.ev_pool.clear();
+    ctx.ev_extra_off.clear();
+    ctx.ev_extra_len.clear();
     ctx.last_lsn = 0;
     ctx.seed = seed;
     let eff_seed: u64 = if seed > 0 { seed } else { 1 };
@@ -1896,10 +1904,55 @@ fn scenario_to_trace_log(ctx: const ScenarioCtx&, tlog: trace_ir::TraceLog&) {
     }
 }
 
+// Unified `gfork.trace.v1` <-> `goose tla trace` observation verb (`53C-TEST-STORY-SCENARIO-STORAGE-RECIPES`):
+// emits optional `"_action"` (omitted when empty so Init/stutter lines validate cleanly!) plus flat TLA+ state
+// fields from `S` alongside swimlane `actor`/`peer`/`label`. One run feeds `doc_serve`, `studio --trace`, & `goose tla trace`.
+fn scenario_observe<S>(ctx: ScenarioCtx&, actor: const u8[:], peer: const u8[:],
+                       tla_action: const u8[:], state: S, label: const u8[:] = "")
+#requires is_struct<S> && !holds_note<S, "secret">, "scenario_observe requires a non-#secret struct" {
+    var extra: u8[>..] = [];
+    if tla_action.len > 0 {
+        extra.append(",\"_action\":");
+        json::format_string(extra, tla_action);
+    }
+    const for <F, A> in fields<S> {
+        const if F != "schema" && F != "scenario" && F != "tier" && F != "seed" && F != "ok" &&
+                 F != "ts" && F != "lsn" && F != "trace_id" && F != "span_id" &&
+                 F != "parent_span_id" && F != "cause_lsn" && F != "kind" &&
+                 F != "actor" && F != "peer" && F != "label" && F != "_action" {
+            extra.append(",\"");
+            extra.append(F);
+            extra.append("\":");
+            json::encode_val(extra, state.A);
+        }
+    }
+    let eff_lbl: const u8[:] = if label.len > 0 { label }
+                               else if tla_action.len > 0 { tla_action }
+                               else { "observe" };
+    let kind = if peer.len > 0 { trace_ir::EventKind.Call } else { trace_ir::EventKind.Checkpoint };
+    let _ = ctx_record(ctx, kind, actor, peer, eff_lbl, 0, extra[..]);
+}
+
+// Typed BDD Scenario Outlines (`53C-TEST-STORY-SCENARIO-STORAGE-RECIPES`): executes `F(ctx, row)` for
+// every statically typed `Row` in `rows` and records per-row `PASS`/`FAIL` trace events (0 regex/.feature glue).
+fn scenario_examples<Row, F>(ctx: ScenarioCtx&, rows: const Row[:], table_name: const u8[:] = "examples") {
+    let tbl: const u8[:] = if table_name.len > 0 { table_name } else { "examples" };
+    var lbl: u8[>..] = [];
+    for i in 0..rows.len {
+        let before_fail = ctx.failed;
+        F(ctx, rows[i]);
+        let row_ok = ctx.failed == before_fail;
+        lbl.clear();
+        format(lbl, tbl, "[", i, "] ", if row_ok { "PASS" } else { "FAIL" });
+        let _ = ctx_record(ctx, trace_ir::EventKind.Note, "examples", "", lbl[..]);
+    }
+}
+
 // Emits `gfork.trace.v1` JSONL compatible with `trace_ir`, `doc_serve --traces`, `goose tla trace`, & `studio --trace`.
 fn scenario_emit_jsonl(ctx: const ScenarioCtx&, out: u8[>..]&, ok_override: i64 = -1) {
     let ok = if ok_override >= 0 { ok_override != 0 } else { scenario_ok(ctx) };
-    for ev in ctx.events {
+    for ei in 0..ctx.events.len {
+        let ev = ctx.events[ei];
         out.append("{\"schema\":\"gfork.trace.v1\",\"scenario\":");
         json::format_string(out, ctx.name[..]);
         out.append(",\"tier\":");
@@ -1915,6 +1968,9 @@ fn scenario_emit_jsonl(ctx: const ScenarioCtx&, out: u8[>..]&, ok_override: i64 
         json::format_string(out, trace_ir::span_str(ctx.ev_pool[..], ev.peer_off, ev.peer_len));
         out.append(",\"label\":");
         json::format_string(out, trace_ir::span_str(ctx.ev_pool[..], ev.label_off, ev.label_len));
+        if ei < ctx.ev_extra_len.len && ctx.ev_extra_len[ei] > 0 {
+            out.append(trace_ir::span_str(ctx.ev_pool[..], ctx.ev_extra_off[ei], ctx.ev_extra_len[ei]));
+        }
         out.append("}\n");
     }
 }

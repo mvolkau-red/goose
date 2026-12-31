@@ -13,6 +13,7 @@ fn scen_immu_tamper_evident(ctx: spec::ScenarioCtx&) {
     var kv = gfork_kv::GforkKV {}; var core = gfork_core::GforkCore {};
     let kcfg = gfork_kv::KvConfig { n_shards: 1, durability: gfork_kv::Durability.QuorumSync, ordered: true, tamper_evident: true, .. };
     assert(gfork_kv::kv_open_sim(kv, core, dev, s, kcfg));
+    storage_sim::sim_dev_begin_record(dev);
     var sc = gfork_wire::WireScratch {};
     var resp: u8[>..] = [];
     spec::scenario_given(ctx, "ledger", "tamper_evident_open");
@@ -22,6 +23,41 @@ fn scen_immu_tamper_evident(ctx: spec::ScenarioCtx&) {
         let st, _ = wire_rpc(kv, core, dev, s, sc, gfork_wire::OP_IMMU_SET, (1 + i) as! u32, k[..], v[..], resp);
         let _ = spec::scenario_always(ctx, "immu_set_ok", st == gfork_wire::ST_OK && resp.len == 48);
     }
+    storage_sim::sim_dev_end_record(dev);
+    // `53C-TEST-STORY-SCENARIO-STORAGE-RECIPES`: Exhaustive 4-mode torn-write / reorder crash-boundary proof!
+    spec::scenario_when(ctx, "auditor", "ledger", "check_all_crash_boundaries");
+    let seed_i = ctx.seed as! i64;
+    let brep = gfork_kv::kv_check_all_crash_boundaries(dev, kcfg) { rkv, rcore, rdev, rs =>
+        var ck: u8[>..] = []; gfork_wire::wire_immu_count_key(ck);
+        var cv: u8[>..] = [];
+        let cf, cok = gfork_kv::kv_get(rkv, rcore, rdev, rs, ck[..], cv);
+        var ok_b = cok;
+        var cnt: i64 = 0;
+        if cf {
+            if cv.len != 8 { ok_b = false; }
+            else { cnt = binary::u64le(cv[..], 0) as! i64; }
+        }
+        if cnt < 0 || cnt > n_ops { ok_b = false; }
+        var rv: u8[>..] = [];
+        var lk: u8[>..] = [];
+        var lv: u8[>..] = [];
+        for j in 0..n_ops {
+            if !ok_b { break; }
+            let kj = str("sk:", j);
+            let vj = str("val:", j + seed_i);
+            let f_k, g_k = gfork_kv::kv_get(rkv, rcore, rdev, rs, kj[..], rv);
+            gfork_wire::wire_immu_leaf_key(j as! u64, lk);
+            let f_l, g_l = gfork_kv::kv_get(rkv, rcore, rdev, rs, lk[..], lv);
+            if !g_k || !g_l { ok_b = false; }
+            else if j < cnt {
+                if !f_k || rv[..] != vj[..] || !f_l || lv.len != 32 { ok_b = false; }
+            } else {
+                if f_k || f_l { ok_b = false; }
+            }
+        }
+        ok_b
+    };
+    let _ = spec::scenario_always(ctx, "crash_boundaries_atomic", brep.ok && brep.total_checked > 0);
     spec::scenario_when(ctx, "auditor", "ledger", "check_nonexist_existing_reject");
     let st_bad, _ = wire_rpc(kv, core, dev, s, sc, gfork_wire::OP_IMMU_NONEXIST, 99, "sk:0", "", resp);
     let _ = spec::scenario_then(ctx, "existing_key_nonexist_fails_closed", st_bad == gfork_wire::ST_ERR);
