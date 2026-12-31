@@ -5,6 +5,9 @@ description: 98/2 deterministic TLA+ pre-push & MR review workflow backed by `go
 
 # TLA+ Pre-Push & MR Review (98/2 Deterministic Skill)
 
+- **Use when**: reviewing, auditing, or gating `.tla`/`.cfg` specs prior to push or merge via `goose tla review`.
+- **Do NOT use when**: editing non-TLA+ application code or writing initial exploratory sketches before any `.tla` spec exists.
+
 Move 98% of verification compute into deterministic Gfork tooling (`goose tla review`); spend agent tokens **only** on irreducible Tier-C prose and design semantics.
 
 ## Step 1 — Run the Deterministic Engine First (Unconditional)

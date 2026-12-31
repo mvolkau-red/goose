@@ -4,7 +4,7 @@
 //   gmem wake   [--dir <root>] [--query <q>] [--budget <tok>] [--role=researcher|implementor|verifier] [--next] [--tenant <id>] [--format=text|json]
 //   gmem find   <query> [--dir <root>] [--top <k>] [--mode=all|files|grep|mem] [--format=text|json]
 //   gmem zoom   <node_id> [--level=0|1|2|3] [--dir <root>] [--tenant <id>]
-//   gmem note   <title> <summary> [--raw <t>] [--tier=draft|user|untrusted] [--essential] [--ast-file <f>] [--dir <root>] [--tenant <id>]
+//   gmem note   <title> <summary> [--raw <t>] [--tier=draft|user|untrusted] [--essential] [--supersedes <id>] [--ast-file <f>] [--dir <root>] [--tenant <id>]
 //   gmem link   <src_id> <dst_id> [--kind=call|field|import|rel] [--dir <root>]
 //   gmem nap    [--mode=fast] [--keep-head <n>] [--keep-tail <n>] [--dir <root>]
 //   gmem sync   <fork|merge|conflicts|export|import> [arg] [--dir <root>]
@@ -15,7 +15,7 @@
 //   gmem serve  --mcp [--dir <root>]
 //   gmem serve  --uds <sock> [--dir <root>] [--max-reqs <N>]
 //   gmem ping   --uds <sock>
-import std, os, fs, proc, json, blake3, binary, cas, gfork_pack.pac;
+import std, os, fs, proc, json, blake3, binary, cas, gfork_pack.pac, secret;
 import gfork_search.code_features;
 import gfork_mem;
 import sidecar;
@@ -103,6 +103,397 @@ pure fn has_cmd_prefix_ci(s: const u8[:], kw: const u8[:]) -> bool {
     if s.len == kw.len { return true; }
     let nx = s[kw.len];
     return nx == ' ' || nx == '\t' || nx == '\r' || nx == '\n' || nx == ':';
+}
+
+// `53C-AGENT-GUARD-HYGIENE`: Deterministic PreToolUse helpers & CMU compaction-thrash digest helpers.
+pure fn is_hook_write_tool(nm: const u8[:]) -> bool {
+    return eq_ignore_ascii_case(nm, "write_file") || eq_ignore_ascii_case(nm, "edit_file") ||
+           eq_ignore_ascii_case(nm, "replace_file_content") || eq_ignore_ascii_case(nm, "multi_replace_file_content") ||
+           eq_ignore_ascii_case(nm, "write_to_file") || eq_ignore_ascii_case(nm, "write") ||
+           eq_ignore_ascii_case(nm, "edit") || eq_ignore_ascii_case(nm, "multiedit") ||
+           eq_ignore_ascii_case(nm, "notebookedit") || eq_ignore_ascii_case(nm, "create_file") ||
+           eq_ignore_ascii_case(nm, "apply_patch") || eq_ignore_ascii_case(nm, "str_replace_editor") ||
+           eq_ignore_ascii_case(nm, "delete_file") || eq_ignore_ascii_case(nm, "remove_file") ||
+           eq_ignore_ascii_case(nm, "rename_file") || eq_ignore_ascii_case(nm, "move_file");
+}
+
+pure fn is_forbidden_hook_path(p: const u8[:]) -> bool {
+    if secret::is_forbidden_secret_filename(p) { return true; }
+    return wake_ascii_ci_contains(p, ".aws/credentials") ||
+           wake_ascii_ci_contains(p, ".aws\\credentials") ||
+           wake_ascii_ci_contains(p, "/etc/shadow");
+}
+
+// Tokenizes a single unquoted shell command segment into up to 32 unquoted word spans and checks
+// destructive verbs/flags (`rm -rf`, `git reset --hard`, `git clean -fd/-fx`, `del/rmdir/rd /s /q`,
+// `Remove-Item/ri -Recurse -Force`). Zero false positives on `git commit -m "rm -rf"` or `ggrep "rm -rf"`.
+pure fn is_destructive_shell_segment(seg: const u8[:]) -> bool {
+    var ts: i64[32] = [0; 32];
+    var te: i64[32] = [0; 32];
+    var tq: u8[32]  = [0; 32];
+    var nt: i64 = 0;
+    var i: i64 = 0;
+    while i < seg.len && nt < 32 {
+        while i < seg.len && (seg[i] == ' ' || seg[i] == '\t' || seg[i] == '\r') { i += 1; }
+        if i >= seg.len { break; }
+        let s0 = i;
+        var quoted: u8 = 0;
+        if seg[i] == '"' || seg[i] == '\'' {
+            let q = seg[i];
+            quoted = 1;
+            i += 1;
+            let qs = i;
+            while i < seg.len && seg[i] != q {
+                if seg[i] == '\\' && q == '"' && i + 1 < seg.len { i += 2; continue; }
+                i += 1;
+            }
+            ts[nt] = qs; te[nt] = i; tq[nt] = quoted; nt += 1;
+            if i < seg.len { i += 1; }
+        } else {
+            while i < seg.len && seg[i] != ' ' && seg[i] != '\t' && seg[i] != '\r' { i += 1; }
+            ts[nt] = s0; te[nt] = i; tq[nt] = 0; nt += 1;
+        }
+    }
+    if nt == 0 { return false; }
+    // Skip leading env assignments (`FOO=1`) or `sudo`/`env`/`command`/`&`.
+    var vi: i64 = 0;
+    while vi < nt {
+        let w = seg[ts[vi]..te[vi]];
+        if eq_ignore_ascii_case(w, "sudo") || eq_ignore_ascii_case(w, "env") ||
+           eq_ignore_ascii_case(w, "command") || w == "&" || find_byte(w, '=') > 0 {
+            vi += 1;
+        } else { break; }
+    }
+    if vi >= nt { return false; }
+    let verb_raw = seg[ts[vi]..te[vi]];
+    // Strip path prefix (`/bin/rm` -> `rm`).
+    var vstart: i64 = 0;
+    for k in 0..verb_raw.len {
+        if verb_raw[k] == '/' || verb_raw[k] == '\\' { vstart = k + 1; }
+    }
+    let verb = verb_raw[vstart..];
+
+    if eq_ignore_ascii_case(verb, "rm") {
+        var has_r = false;
+        var has_f = false;
+        for k in (vi + 1)..nt {
+            if tq[k] != 0 { continue; }
+            let a = seg[ts[k]..te[k]];
+            if a == "--" { break; }
+            if eq_ignore_ascii_case(a, "--recursive") || eq_ignore_ascii_case(a, "-recurse") { has_r = true; }
+            else if eq_ignore_ascii_case(a, "--force") || eq_ignore_ascii_case(a, "-force") || eq_ignore_ascii_case(a, "-fo") { has_f = true; }
+            else if a.len >= 2 && a[0] == '-' && a[1] != '-' {
+                for j in 1..a.len {
+                    let c = a[j];
+                    if c == 'r' || c == 'R' { has_r = true; }
+                    if c == 'f' { has_f = true; }
+                }
+            }
+        }
+        return has_r && has_f;
+    }
+    if eq_ignore_ascii_case(verb, "git") || eq_ignore_ascii_case(verb, "git.exe") {
+        // Skip global git flags (`-C <dir>`, `-c k=v`, `--git-dir=...`, `--no-pager`, etc.)
+        var si = vi + 1;
+        while si < nt {
+            let a = seg[ts[si]..te[si]];
+            if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" { si += 2; continue; }
+            if a.len > 0 && a[0] == '-' { si += 1; continue; }
+            break;
+        }
+        if si >= nt { return false; }
+        let sub = seg[ts[si]..te[si]];
+        if eq_ignore_ascii_case(sub, "reset") {
+            for k in (si + 1)..nt {
+                if tq[k] == 0 && eq_ignore_ascii_case(seg[ts[k]..te[k]], "--hard") { return true; }
+            }
+        } else if eq_ignore_ascii_case(sub, "clean") {
+            var has_f = false;
+            var has_dx = false;
+            for k in (si + 1)..nt {
+                if tq[k] != 0 { continue; }
+                let a = seg[ts[k]..te[k]];
+                if eq_ignore_ascii_case(a, "--force") { has_f = true; }
+                else if a.len >= 2 && a[0] == '-' && a[1] != '-' {
+                    for j in 1..a.len {
+                        let c = a[j];
+                        if c == 'f' { has_f = true; }
+                        if c == 'd' || c == 'x' || c == 'X' { has_dx = true; }
+                    }
+                }
+            }
+            return has_f && has_dx;
+        }
+        return false;
+    }
+    if eq_ignore_ascii_case(verb, "del") || eq_ignore_ascii_case(verb, "erase") ||
+       eq_ignore_ascii_case(verb, "rmdir") || eq_ignore_ascii_case(verb, "rd") {
+        var has_s = false;
+        var has_q = false;
+        for k in (vi + 1)..nt {
+            if tq[k] != 0 { continue; }
+            let a = seg[ts[k]..te[k]];
+            if eq_ignore_ascii_case(a, "/s") { has_s = true; }
+            else if eq_ignore_ascii_case(a, "/q") { has_q = true; }
+        }
+        if has_s && has_q { return true; }
+    }
+    if eq_ignore_ascii_case(verb, "remove-item") || eq_ignore_ascii_case(verb, "ri") ||
+       eq_ignore_ascii_case(verb, "del") || eq_ignore_ascii_case(verb, "erase") ||
+       eq_ignore_ascii_case(verb, "rd") || eq_ignore_ascii_case(verb, "rmdir") {
+        var has_r = false;
+        var has_f = false;
+        for k in (vi + 1)..nt {
+            if tq[k] != 0 { continue; }
+            let a = seg[ts[k]..te[k]];
+            if eq_ignore_ascii_case(a, "-recurse") || eq_ignore_ascii_case(a, "-r") { has_r = true; }
+            else if eq_ignore_ascii_case(a, "-force") || eq_ignore_ascii_case(a, "-fo") { has_f = true; }
+        }
+        return has_r && has_f;
+    }
+    return false;
+}
+
+pure fn is_destructive_shell_cmd(cmd: const u8[:]) -> bool {
+    if cmd.len < 4 { return false; }
+    var in_sq = false;
+    var in_dq = false;
+    var seg_s: i64 = 0;
+    var i: i64 = 0;
+    while i <= cmd.len {
+        var is_sep = i == cmd.len;
+        if i < cmd.len {
+            let c = cmd[i];
+            if in_sq {
+                if c == '\'' { in_sq = false; }
+            } else if in_dq {
+                if c == '\\' && i + 1 < cmd.len { i += 2; continue; }
+                if c == '"' { in_dq = false; }
+            } else {
+                if c == '\'' { in_sq = true; }
+                else if c == '"' { in_dq = true; }
+                else if c == ';' || c == '|' || c == '&' || c == '\n' { is_sep = true; }
+            }
+        }
+        if is_sep {
+            if i > seg_s && is_destructive_shell_segment(cmd[seg_s..i]) { return true; }
+            seg_s = i + 1;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Canonicalizes `\` -> `/`, collapses `//`, resolves `.` and `..` segments cleanly (preserving drive/leading `/`).
+fn canonicalize_slash_path(raw: const u8[:], out: u8[>..]&) {
+    out.clear();
+    if raw.len == 0 { return; }
+    var norm: u8[>..] = [];
+    for b in raw { norm.push(if b == '\\' { '/' } else { b }); }
+    var prefix_len: i64 = 0;
+    var is_abs = false;
+    if norm.len >= 2 && norm[1] == ':' && ((norm[0] >= 'A' && norm[0] <= 'Z') || (norm[0] >= 'a' && norm[0] <= 'z')) {
+        out.push(norm[0]);
+        out.push(':');
+        prefix_len = 2;
+        if norm.len >= 3 && norm[2] == '/' {
+            out.push('/');
+            prefix_len = 3;
+            is_abs = true;
+        }
+    } else if norm[0] == '/' {
+        out.push('/');
+        prefix_len = 1;
+        is_abs = true;
+    }
+    var seg_s: i64[>..] = [];
+    var seg_e: i64[>..] = [];
+    var pos = prefix_len;
+    while pos < norm.len {
+        while pos < norm.len && norm[pos] == '/' { pos += 1; }
+        if pos >= norm.len { break; }
+        let s = pos;
+        while pos < norm.len && norm[pos] != '/' { pos += 1; }
+        let seg = norm[s..pos];
+        if seg == "." { continue; }
+        if seg == ".." {
+            if seg_s.len > 0 {
+                let last_seg = norm[seg_s[seg_s.len - 1]..seg_e[seg_e.len - 1]];
+                if last_seg != ".." {
+                    let _ = seg_s.pop();
+                    let _ = seg_e.pop();
+                    continue;
+                }
+            }
+            if is_abs { continue; }
+        }
+        seg_s.push(s);
+        seg_e.push(pos);
+    }
+    for k in 0..seg_s.len {
+        if k > 0 { out.push('/'); }
+        out.append(norm[seg_s[k]..seg_e[k]]);
+    }
+}
+
+fn normalize_hook_rel_path(repo_r: const u8[:], raw_p: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    if raw_p.len == 0 { return false; }
+    var r_abs_raw: u8[>..] = [];
+    if !fs::abs(r_abs_raw, repo_r) { r_abs_raw.append(repo_r); }
+    var r_can: u8[>..] = [];
+    canonicalize_slash_path(r_abs_raw[..], r_can);
+    while r_can.len > 1 && r_can[r_can.len - 1] == '/' { let _ = r_can.pop(); }
+    var p_joined: u8[>..] = [];
+    if fs::is_abs_path(raw_p) {
+        p_joined.append(raw_p);
+    } else {
+        fs::join(p_joined, r_can[..], raw_p);
+    }
+    var p_can: u8[>..] = [];
+    canonicalize_slash_path(p_joined[..], p_can);
+    if p_can.len > r_can.len && eq_ignore_ascii_case(p_can[..r_can.len], r_can[..]) && p_can[r_can.len] == '/' {
+        out.append(p_can[r_can.len + 1..]);
+    } else if eq_ignore_ascii_case(p_can[..], r_can[..]) {
+        return false;
+    } else {
+        out.append(p_can[..]);
+    }
+    return out.len > 0;
+}
+
+fn cone_matches_path(cone_csv: const u8[:], rel_p: const u8[:]) -> bool {
+    if cone_csv.len == 0 || rel_p.len == 0 { return false; }
+    var seg_can: u8[>..] = [];
+    var pos: i64 = 0;
+    while pos <= cone_csv.len {
+        var end = pos;
+        while end < cone_csv.len && cone_csv[end] != ',' { end += 1; }
+        let seg_raw = trim(cone_csv[pos..end]);
+        pos = end + 1;
+        if seg_raw.len == 0 { continue; }
+        canonicalize_slash_path(seg_raw, seg_can);
+        while seg_can.len > 1 && seg_can[seg_can.len - 1] == '/' { let _ = seg_can.pop(); }
+        if seg_can.len == 0 { continue; }
+        if eq_ignore_ascii_case(rel_p, seg_can[..]) { return true; }
+        if rel_p.len > seg_can.len && eq_ignore_ascii_case(rel_p[..seg_can.len], seg_can[..]) && rel_p[seg_can.len] == '/' {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn hex16_of_bytes(b: const u8[:], out_hex: u8[>..]&) {
+    out_hex.clear();
+    let digs: const u8[:] = "0123456789abcdef";
+    let n = min(b.len, 8);
+    for i in 0..n {
+        let v = b[i] as i64;
+        out_hex.push(digs[(v >> 4) & 15]);
+        out_hex.push(digs[v & 15]);
+    }
+}
+
+fn compute_git_diff_hex16(repo_r: const u8[:], out_hex: u8[>..]&) {
+    var h = blake3::Hasher { .. };
+    blake3::init(h);
+    blake3::update(h, "gmem.hook.gdiff.v2");
+    var oid: u8[>..] = [];
+    if read_git_head_oid(repo_r, oid) { blake3::update(h, oid[..]); }
+    blake3::update(h, "|");
+    var dirty: u8[>..] = [];
+    if fs::git_dirty_paths(repo_r, dirty, true) {
+        blake3::update(h, dirty[..]);
+        // Also fold `(size, mtime_ns)` of each dirty file so in-place edits to an already-dirty file
+        // register as real progress and never falsely trigger `COMPACTION_THRASH_HALT`!
+        var pos: i64 = 0;
+        var fp: u8[>..] = [];
+        var sb: u8[16] = [0; 16];
+        while pos < dirty.len {
+            let z = find_byte(dirty[pos..], 0);
+            let end = if z < 0 { dirty.len } else { pos + z };
+            if end > pos {
+                fp.clear();
+                fs::join(fp, repo_r, dirty[pos..end]);
+                var fsz: i64 = 0; var fmt: i64 = 0; var fk: u8 = 0;
+                if stat_raw(fp[..], fsz, fmt, fk) {
+                    store_le64(sb[..], 0, fsz as! u64);
+                    store_le64(sb[..], 8, fmt as! u64);
+                    blake3::update(h, sb[..]);
+                }
+            }
+            pos = if z < 0 { dirty.len } else { end + 1 };
+        }
+    }
+    var dig: u8[32] = [0; 32];
+    blake3::finalize(h, dig);
+    hex16_of_bytes(dig[..], out_hex);
+}
+
+pure fn jit_is_stopword(t: const u8[:]) -> bool {
+    return t.len < 4 ||
+           eq_ignore_ascii_case(t, "this") || eq_ignore_ascii_case(t, "that") ||
+           eq_ignore_ascii_case(t, "with") || eq_ignore_ascii_case(t, "from") ||
+           eq_ignore_ascii_case(t, "have") || eq_ignore_ascii_case(t, "will") ||
+           eq_ignore_ascii_case(t, "into") || eq_ignore_ascii_case(t, "only") ||
+           eq_ignore_ascii_case(t, "when") || eq_ignore_ascii_case(t, "then") ||
+           eq_ignore_ascii_case(t, "else") || eq_ignore_ascii_case(t, "code") ||
+           eq_ignore_ascii_case(t, "file") || eq_ignore_ascii_case(t, "files") ||
+           eq_ignore_ascii_case(t, "line") || eq_ignore_ascii_case(t, "make") ||
+           eq_ignore_ascii_case(t, "rename") || eq_ignore_ascii_case(t, "variable") ||
+           eq_ignore_ascii_case(t, "update") || eq_ignore_ascii_case(t, "change") ||
+           eq_ignore_ascii_case(t, "please") || eq_ignore_ascii_case(t, "check") ||
+           eq_ignore_ascii_case(t, "goose") || eq_ignore_ascii_case(t, "stdlib") ||
+           eq_ignore_ascii_case(t, "packages") || eq_ignore_ascii_case(t, "tools") ||
+           eq_ignore_ascii_case(t, "test");
+}
+
+pure fn wake_ascii_ci_word(hay: const u8[:], needle: const u8[:]) -> bool {
+    if needle.len == 0 || needle.len > hay.len { return false; }
+    for i in 0..(hay.len - needle.len + 1) {
+        if i > 0 && !wake_is_sep(hay[i - 1]) { continue; }
+        let e = i + needle.len;
+        if e < hay.len && !wake_is_sep(hay[e]) { continue; }
+        var eq = true;
+        for j in 0..needle.len {
+            var a = hay[i + j];
+            var b = needle[j];
+            if a >= 'A' && a <= 'Z' { a += 32; }
+            if b >= 'A' && b <= 'Z' { b += 32; }
+            if a != b { eq = false; break; }
+        }
+        if eq { return true; }
+    }
+    return false;
+}
+
+// Word-boundary, stopword-filtered JIT relevance scorer so unrelated prompts emit strictly 0 tokens!
+pure fn jit_rule_score(prompt_s: const u8[:], id_s: const u8[:], cone_s: const u8[:],
+                       title_s: const u8[:], sum_s: const u8[:]) -> i64 {
+    if prompt_s.len == 0 { return 0; }
+    var score: i64 = 0;
+    var i: i64 = 0;
+    while i < prompt_s.len {
+        while i < prompt_s.len && wake_is_sep(prompt_s[i]) { i += 1; }
+        let s = i;
+        while i < prompt_s.len && !wake_is_sep(prompt_s[i]) { i += 1; }
+        let tok = prompt_s[s..i];
+        if jit_is_stopword(tok) { continue; }
+        if wake_ascii_ci_word(cone_s, tok) { score += 5; }
+        if wake_ascii_ci_word(id_s, tok) { score += 4; }
+        if wake_ascii_ci_word(title_s, tok) { score += 3; }
+        if wake_ascii_ci_word(sum_s, tok) { score += 2; }
+    }
+    return score;
+}
+
+fn emit_pretool_deny(reason: const u8[:], out_s: u8[>..]&) {
+    out_s.clear();
+    out_s.append("{\"decision\":\"block\",\"reason\":");
+    json::format_string(out_s, reason);
+    out_s.append(",\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":");
+    json::format_string(out_s, reason);
+    out_s.append("}}\n");
 }
 
 fn cmd_init(root_dir: const u8[:], as_json: bool) -> i64 {
@@ -478,7 +869,7 @@ fn cmd_zoom(root_dir: const u8[:], id_str: const u8[:], level: u8, tenant: u32,
 
 fn cmd_note(root_dir: const u8[:], title: const u8[:], summary: const u8[:], raw_in: const u8[:],
             tier_s: const u8[:], essential: bool, ast_file: const u8[:], tenant: u32,
-            as_json: bool, out_s: u8[>..]&) -> i64 {
+            as_json: bool, out_s: u8[>..]&, supersedes_id: i64 = -1) -> i64 {
     var st = gfork_mem::MemStore { .. };
     if !load_store(root_dir, st) { return 1; }
     var tier = gfork_mem::TrustTier.UntrustedTool;
@@ -500,21 +891,31 @@ fn cmd_note(root_dir: const u8[:], title: const u8[:], summary: const u8[:], raw
         ast_h = code_features::ast_structural_hash(fsrc[..], code_features::detect_lang_from_ext(ast_file));
     }
     let raw_use: const u8[:] = if raw_in.len > 0 { raw_in } else { summary };
-    let nid, ok = gfork_mem::mem_put_node(st, tenant, tier, flags, title, summary, raw_use, ast_h, 0, now_ms_u64(), true);
+    let nid, ok = gfork_mem::mem_put_superseding(st, tenant, tier, flags, title, summary, raw_use,
+                                                 ast_h, 0, now_ms_u64(), true, supersedes_id);
     if !ok {
-        eprint("gmem note: rejected by OWASP ASI06 trust/drift barrier");
+        eprint("gmem note: rejected by OWASP ASI06 trust/drift or superseding barrier");
         return 1;
     }
     if !save_store(root_dir, st) {
         eprint("gmem note: failed to persist store");
         return 1;
     }
+    let sup_v = if nid < st.supersedes.len { st.supersedes[nid] } else { gfork_mem::MEM_NO_SUPERSEDE };
     out_s.clear();
     if as_json {
         format(out_s, "{\"ok\":true,\"verb\":\"note\",\"id\":", nid,
-               ",\"ast_hash\":", ast_h, ",\"scrubbed\":", st.scrubbed_writes > 0, "}\n");
+               ",\"ast_hash\":", ast_h, ",\"scrubbed\":", st.scrubbed_writes > 0);
+        if sup_v != gfork_mem::MEM_NO_SUPERSEDE {
+            format(out_s, ",\"supersedes\":", sup_v);
+        }
+        out_s.append("}\n");
     } else {
-        format(out_s, "gmem note: saved #", nid, " (", title, ")\n");
+        format(out_s, "gmem note: saved #", nid, " (", title, ")");
+        if sup_v != gfork_mem::MEM_NO_SUPERSEDE {
+            format(out_s, " [supersedes #", sup_v, "]");
+        }
+        out_s.push('\n');
     }
     return 0;
 }
@@ -1506,15 +1907,25 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         return 0;
     }
     if sub == "hook" {
-        // `53A-WAKE-HOOK`: Pure-Goose fail-open Antigravity / Claude Code stdio JSON hook handler!
-        // Zero PowerShell / zero Python required in consumer repos. Always emits `{}\n` on skip/error.
+        // `53A-WAKE-HOOK` + `53C-AGENT-GUARD-HYGIENE`: Pure-Goose Antigravity / Claude Code stdio JSON hook handler:
+        //   - `PreToolUse`: deterministic boundary gate (locked CLAIMED/IMPL_SUBMITTED cones, secret files, destructive deletes)
+        //   - `UserPromptSubmit`: JIT cone-matched LESSON/KILL restatement (<= 3 rules, 0 tok on miss)
+        //   - `SessionStart`/`PreInvocation`/`PostCompact`: O(delta) <=256 KiB tail-read wake + CMU compaction-thrash halt
         var raw_in: u8[>..] = [];
         var ln_buf: u8[>..] = [];
+        var truncated_in = false;
         while read_line(ln_buf) {
             raw_in.append(ln_buf[..]);
             raw_in.push('\n');
             ln_buf.clear();
-            if raw_in.len > 262144 { break; }
+            if raw_in.len > 4194304 { truncated_in = true; break; }
+        }
+        if truncated_in {
+            if find_bytes(raw_in[..], "PreToolUse") >= 0 {
+                emit_pretool_deny("PreToolUse blocked: hook payload exceeded 4 MiB safety limit", out_s);
+                return 0;
+            }
+            out_s.append("{}\n"); return 0;
         }
         let body = trim(raw_in[..]);
         if body.len < 2 || body[0] != '{' { out_s.append("{}\n"); return 0; }
@@ -1524,51 +1935,194 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         var h_art: u8[>..] = [];
         var h_cid: u8[>..] = [];
         var h_last: u8[>..] = [];
+        var h_prompt: u8[>..] = [];
+        var h_tool: u8[>..] = [];
+        // Collect ALL path/command keys seen in `toolInput` (`NUL`-delimited) so duplicate/secondary keys cannot mask `.env` or `rm -rf`!
+        var h_tpaths: u8[>..] = [];
+        var h_cmds: u8[>..] = [];
+        var h_actor: u8[>..] = [];
+        var h_ticket: u8[>..] = [];
         var h_inv: i64 = 0;
         var jr = json::reader(body);
         var jtmp: u8[>..] = [];
         json::each_member(jr) { k =>
             let pk = json::peek(jr);
-            if k == "hookEventName" && pk == '"' { jtmp.clear(); ev_name.append(json::read_string(jr, jtmp)); }
-            else if k == "cwd" && pk == '"' { jtmp.clear(); h_cwd.append(json::read_string(jr, jtmp)); }
-            else if k == "transcriptPath" && pk == '"' { jtmp.clear(); h_tp.append(json::read_string(jr, jtmp)); }
-            else if k == "artifactDirectoryPath" && pk == '"' { jtmp.clear(); h_art.append(json::read_string(jr, jtmp)); }
-            else if k == "conversationId" && pk == '"' { jtmp.clear(); h_cid.append(json::read_string(jr, jtmp)); }
-            else if k == "lastUserInput" && pk == '"' { jtmp.clear(); h_last.append(json::read_string(jr, jtmp)); }
+            if k == "hookEventName" && pk == '"' { jtmp.clear(); ev_name.clear(); ev_name.append(json::read_string(jr, jtmp)); }
+            else if k == "cwd" && pk == '"' { jtmp.clear(); h_cwd.clear(); h_cwd.append(json::read_string(jr, jtmp)); }
+            else if k == "transcriptPath" && pk == '"' { jtmp.clear(); h_tp.clear(); h_tp.append(json::read_string(jr, jtmp)); }
+            else if k == "artifactDirectoryPath" && pk == '"' { jtmp.clear(); h_art.clear(); h_art.append(json::read_string(jr, jtmp)); }
+            else if k == "conversationId" && pk == '"' { jtmp.clear(); h_cid.clear(); h_cid.append(json::read_string(jr, jtmp)); }
+            else if k == "lastUserInput" && pk == '"' { jtmp.clear(); h_last.clear(); h_last.append(json::read_string(jr, jtmp)); }
+            else if k == "prompt" && pk == '"' { jtmp.clear(); h_prompt.clear(); h_prompt.append(json::read_string(jr, jtmp)); }
+            else if (k == "toolName" || k == "tool_name") && pk == '"' { jtmp.clear(); h_tool.clear(); h_tool.append(json::read_string(jr, jtmp)); }
+            else if k == "actor" && pk == '"' { jtmp.clear(); h_actor.clear(); h_actor.append(json::read_string(jr, jtmp)); }
+            else if (k == "ticketId" || k == "ticket_id") && pk == '"' { jtmp.clear(); h_ticket.clear(); h_ticket.append(json::read_string(jr, jtmp)); }
+            else if (k == "toolInput" || k == "tool_input") && pk == '{' {
+                json::each_member(jr) { tk =>
+                    let tpk = json::peek(jr);
+                    if (tk == "path" || tk == "file_path" || tk == "filePath" || tk == "Path" ||
+                        tk == "TargetFile" || tk == "AbsolutePath" || tk == "target_file" ||
+                        tk == "notebook_path" || tk == "destination" || tk == "new_path") && tpk == '"' {
+                        jtmp.clear();
+                        let ps = json::read_string(jr, jtmp);
+                        if ps.len > 0 { h_tpaths.append(ps); h_tpaths.push(0); }
+                    } else if (tk == "command" || tk == "CommandLine" || tk == "cmd") && tpk == '"' {
+                        jtmp.clear();
+                        let cs = json::read_string(jr, jtmp);
+                        if cs.len > 0 { h_cmds.append(cs); h_cmds.push(0); }
+                    } else { json::skip(jr); }
+                };
+            }
             else if k == "invocationNum" && (pk == '-' || (pk >= '0' && pk <= '9')) { h_inv = json::read_int(jr); }
             else { json::skip(jr); }
         };
         if !json::finish(jr) { out_s.append("{}\n"); return 0; }
-        if ev_name[..] == "PreInvocation" && h_inv > 0 { out_s.append("{}\n"); return 0; }
         var repo_r: u8[>..] = [];
         if h_cwd.len > 0 { repo_r.append(h_cwd[..]); } else { repo_r.append(root_dir); }
+
+        // 1. Deterministic `PreToolUse` boundary gate (runs even without `.gfork/sdlc.jsonl` for secrets/rm -rf!).
+        if ev_name[..] == "PreToolUse" {
+            var pp: i64 = 0;
+            var tp_can: u8[>..] = [];
+            while pp < h_tpaths.len {
+                let z = find_byte(h_tpaths[pp..], 0);
+                let pe = if z < 0 { h_tpaths.len } else { pp + z };
+                let tp_one = h_tpaths[pp..pe];
+                canonicalize_slash_path(tp_one, tp_can);
+                if tp_one.len > 0 && (is_forbidden_hook_path(tp_one) || is_forbidden_hook_path(tp_can[..])) {
+                    var rsn: u8[>..] = [];
+                    format(rsn, "PreToolUse blocked: forbidden secret filename (", tp_one, ")");
+                    emit_pretool_deny(rsn[..], out_s);
+                    return 0;
+                }
+                pp = if z < 0 { h_tpaths.len } else { pe + 1 };
+            }
+            var cp: i64 = 0;
+            while cp < h_cmds.len {
+                let z = find_byte(h_cmds[cp..], 0);
+                let ce = if z < 0 { h_cmds.len } else { cp + z };
+                let cmd_one = h_cmds[cp..ce];
+                if cmd_one.len > 0 && is_destructive_shell_cmd(cmd_one) {
+                    emit_pretool_deny("PreToolUse blocked: destructive delete/reset command requires explicit human confirmation", out_s);
+                    return 0;
+                }
+                cp = if z < 0 { h_cmds.len } else { ce + 1 };
+            }
+            if is_hook_write_tool(h_tool[..]) && h_tpaths.len > 0 {
+                var sdlc_f0: u8[>..] = [];
+                fs::join(sdlc_f0, repo_r[..], ".gfork/sdlc.jsonl");
+                var st0 = gfork_mem::SdlcState {};
+                if file_exists(sdlc_f0[..]) && gfork_mem::sdlc_load_state(repo_r[..], st0) {
+                    var eff_actor: u8[>..] = [];
+                    if h_actor.len > 0 { eff_actor.append(h_actor[..]); }
+                    else { let _ = env("GMEM_ACTOR", eff_actor); }
+                    var eff_ticket: u8[>..] = [];
+                    if h_ticket.len > 0 { eff_ticket.append(h_ticket[..]); }
+                    else { let _ = env("GMEM_TICKET", eff_ticket); }
+                    var wp: i64 = 0;
+                    var rel_p: u8[>..] = [];
+                    while wp < h_tpaths.len {
+                        let z = find_byte(h_tpaths[wp..], 0);
+                        let we = if z < 0 { h_tpaths.len } else { wp + z };
+                        let tp_one = h_tpaths[wp..we];
+                        if normalize_hook_rel_path(repo_r[..], tp_one, rel_p) {
+                            for e in st0.entities {
+                                if gfork_mem::sdlc_str(st0, e.kind) != "REQ" { continue; }
+                                let es = gfork_mem::sdlc_str(st0, e.status);
+                                if es != "CLAIMED" && es != "IMPL_SUBMITTED" { continue; }
+                                if !cone_matches_path(gfork_mem::sdlc_str(st0, e.cone), rel_p[..]) { continue; }
+                                let eid = gfork_mem::sdlc_str(st0, e.id);
+                                let eact = gfork_mem::sdlc_str(st0, e.impl_actor);
+                                let blocked =
+                                    (eff_ticket.len > 0 && eff_ticket[..] != eid) ||
+                                    (eff_actor.len > 0 && eact.len > 0 && eff_actor[..] != eact) ||
+                                    (eff_actor.len == 0 && eff_ticket.len == 0 && eact.len > 0 && eact != "implementor");
+                                if blocked {
+                                    var rsn: u8[>..] = [];
+                                    format(rsn, "PreToolUse blocked: ", rel_p[..], " is in locked ", es,
+                                           " cone of [", eid, "] (owner=", eact, ")");
+                                    emit_pretool_deny(rsn[..], out_s);
+                                    return 0;
+                                }
+                            }
+                        }
+                        wp = if z < 0 { h_tpaths.len } else { we + 1 };
+                    }
+                }
+            }
+            out_s.append("{}\n");
+            return 0;
+        }
+
+        if ev_name[..] == "PreInvocation" && h_inv > 0 { out_s.append("{}\n"); return 0; }
         var sdlc_f: u8[>..] = [];
         fs::join(sdlc_f, repo_r[..], ".gfork/sdlc.jsonl");
         if !file_exists(sdlc_f[..]) { out_s.append("{}\n"); return 0; }
         var st = gfork_mem::SdlcState {};
         if !gfork_mem::sdlc_load_state(repo_r[..], st) { out_s.append("{}\n"); return 0; }
-        let cur_rev = st.active_charter.rev;
-        var ckpt: i64 = 0;
-        if h_tp.len > 0 && file_exists(h_tp[..]) {
-            var tp_raw: u8[>..] = [];
-            if read_file(h_tp[..], tp_raw) {
-                var sp: i64 = 0;
-                while sp < tp_raw.len {
-                    let h1 = find(tp_raw[sp..], "\"type\":\"CHECKPOINT\"");
-                    let h2 = find(tp_raw[sp..], "\"type\": \"CHECKPOINT\"");
-                    let hit = if h1 >= 0 && (h2 < 0 || h1 < h2) { h1 } else { h2 };
-                    if hit < 0 { break; }
-                    ckpt += 1;
-                    sp += hit + 19;
+
+        // 2. `UserPromptSubmit`: Word-boundary stopword-filtered JIT LESSON / KILL restatement (<= 3 rules, 0 tok on miss).
+        if ev_name[..] == "UserPromptSubmit" {
+            let qp = trim(if h_prompt.len > 0 { h_prompt[..] } else { h_last[..] });
+            if qp.len == 0 { out_s.append("{}\n"); return 0; }
+            var r_idxs: i64[>..] = [];
+            var r_scores: i64[>..] = [];
+            for ei in 0..st.entities.len {
+                let e = st.entities[ei];
+                let ek = gfork_mem::sdlc_str(st, e.kind);
+                let es = gfork_mem::sdlc_str(st, e.status);
+                if ek != "LESSON" && ek != "KILL" && es != "KILLED" && es != "DROPPED" { continue; }
+                let sc = jit_rule_score(qp, gfork_mem::sdlc_str(st, e.id),
+                                        gfork_mem::sdlc_str(st, e.cone),
+                                        gfork_mem::sdlc_str(st, e.title),
+                                        gfork_mem::sdlc_str(st, e.summary));
+                if sc >= 4 {
+                    r_idxs.push(ei);
+                    r_scores.push(sc);
                 }
             }
+            var top_r: i64[>..] = [];
+            wake_select_top(r_idxs[..], r_scores[..], 3, top_r);
+            if top_r.len == 0 { out_s.append("{}\n"); return 0; }
+            var jmsg: u8[>..] = [];
+            jmsg.append("[gmem JIT rules]\n");
+            for ri in top_r {
+                let e = st.entities[ri];
+                let ek = gfork_mem::sdlc_str(st, e.kind);
+                let es = gfork_mem::sdlc_str(st, e.status);
+                let tag: const u8[:] = if es == "KILLED" || ek == "KILL" { "KILL" }
+                                       else if es == "DROPPED" { "DROPPED" }
+                                       else { "LESSON" };
+                let sum_s = gfork_mem::sdlc_str(st, e.summary);
+                let cap_s = gfork_mem::utf8_floor_cut(sum_s, 120);
+                format(jmsg, "- [", tag, "] ", gfork_mem::sdlc_str(st, e.title), ": ", sum_s[..cap_s], "\n");
+            }
+            out_s.append("{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":");
+            json::format_string(out_s, jmsg[..]);
+            out_s.append("},\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":");
+            json::format_string(out_s, jmsg[..]);
+            out_s.append("}}]}\n");
+            return 0;
         }
+
+        // 3. Load persisted hook state (`ckpt`, `rev`, `tp_off`, `mmr`, `gdiff`, `thrash`) BEFORE reading transcript!
+        let cur_rev = st.active_charter.rev;
         var prev_ckpt: i64 = -1;
         var prev_rev: i64 = -1;
+        var prev_tp_off: i64 = -1;
+        var prev_thrash: i64 = 0;
+        var prev_mmr: u8[>..] = [];
+        var prev_gdiff: u8[>..] = [];
         var st_p: u8[>..] = [];
+        var sc_dir: u8[>..] = [];
         if h_art.len > 0 {
-            var sc_dir: u8[>..] = [];
             fs::join(sc_dir, h_art[..], "scratch");
+        } else {
+            var gf_dir: u8[>..] = [];
+            fs::join(gf_dir, repo_r[..], ".gfork");
+            if is_dir(gf_dir[..]) { fs::join(sc_dir, gf_dir[..], "scratch"); }
+        }
+        if sc_dir.len > 0 {
             var safe_cid: u8[>..] = [];
             sanitize_hook_cid(h_cid[..], safe_cid);
             var fname: u8[>..] = [];
@@ -1577,28 +2131,120 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
             var old_st: u8[>..] = [];
             if file_exists(st_p[..]) && read_file(st_p[..], old_st) {
                 var sr = json::reader(trim(old_st[..]));
+                var stmp: u8[>..] = [];
                 json::each_member(sr) { sk =>
                     let spk = json::peek(sr);
                     if sk == "ckpt" && (spk == '-' || (spk >= '0' && spk <= '9')) { prev_ckpt = json::read_int(sr); }
                     else if sk == "rev" && (spk == '-' || (spk >= '0' && spk <= '9')) { prev_rev = json::read_int(sr); }
+                    else if sk == "tp_off" && (spk == '-' || (spk >= '0' && spk <= '9')) { prev_tp_off = json::read_int(sr); }
+                    else if sk == "thrash" && (spk == '-' || (spk >= '0' && spk <= '9')) { prev_thrash = json::read_int(sr); }
+                    else if sk == "mmr" && spk == '"' { stmp.clear(); prev_mmr.append(json::read_string(sr, stmp)); }
+                    else if sk == "gdiff" && spk == '"' { stmp.clear(); prev_gdiff.append(json::read_string(sr, stmp)); }
                     else { json::skip(sr); }
                 };
                 let _ = json::finish(sr);
             }
-            let _ = fs::make_dirs(sc_dir[..]);
-            var nw: u8[>..] = [];
-            format(nw, "{\"ckpt\":", ckpt, ",\"rev\":", cur_rev, "}\n");
-            let _ = write_file(st_p[..], nw[..]);
         }
+
+        // 4. O(delta) <=256 KiB tail-read of `transcriptPath` (handles rotation, unchanged size, & short reads!).
+        var ckpt: i64 = if prev_ckpt >= 0 { prev_ckpt } else { 0 };
+        var new_tp_off: i64 = if prev_tp_off >= 0 { prev_tp_off } else { 0 };
+        var rotated = false;
+        if h_tp.len > 0 {
+            var tp_sz: i64 = 0;
+            var tp_mt: i64 = 0;
+            var tp_k: u8 = 0;
+            if stat_raw(h_tp[..], tp_sz, tp_mt, tp_k) && tp_k == 1 {
+                let cap_tail: i64 = 262144;
+                rotated = prev_tp_off >= 0 && tp_sz < prev_tp_off;
+                let incremental = !rotated && prev_tp_off >= 0 && prev_ckpt >= 0;
+                if incremental && tp_sz == prev_tp_off {
+                    // Unchanged transcript size: zero file I/O!
+                } else {
+                    var start_off: i64 = 0;
+                    if incremental {
+                        let delta_sz = tp_sz - prev_tp_off;
+                        start_off = if delta_sz <= cap_tail - 32 {
+                            if prev_tp_off > 32 { prev_tp_off - 32 } else { 0 }
+                        } else {
+                            tp_sz - cap_tail
+                        };
+                    } else {
+                        ckpt = 0;
+                        start_off = if tp_sz > cap_tail { tp_sz - cap_tail } else { 0 };
+                    }
+                    let want_len = tp_sz - start_off;
+                    if want_len > 0 {
+                        var tp_raw: u8[>..] = [];
+                        let got = read_file(h_tp[..], start_off, min(want_len, cap_tail), tp_raw);
+                        if got > 0 {
+                            var sp: i64 = 0;
+                            while sp < tp_raw.len {
+                                let h1 = find(tp_raw[sp..], "\"type\":\"CHECKPOINT\"");
+                                let h2 = find(tp_raw[sp..], "\"type\": \"CHECKPOINT\"");
+                                let hit = if h1 >= 0 && (h2 < 0 || h1 < h2) { h1 } else { h2 };
+                                if hit < 0 { break; }
+                                let hit_len: i64 = if h1 >= 0 && hit == h1 { 19 } else { 20 };
+                                let abs_end = start_off + sp + hit + hit_len;
+                                if !incremental || abs_end > prev_tp_off {
+                                    ckpt += 1;
+                                }
+                                sp += hit + hit_len;
+                            }
+                            new_tp_off = start_off + got;
+                        }
+                    } else {
+                        new_tp_off = tp_sz;
+                    }
+                }
+            }
+        }
+
         let ltrim = trim(h_last[..]);
         let reason: const u8[:] =
             if ev_name[..] == "SessionStart" { "sessionstart" }
             else if ev_name[..] == "PostCompact" { "postcompact" }
+            else if rotated && ckpt > 0 { "post_compaction" }
             else if prev_ckpt >= 0 && ckpt > prev_ckpt { "post_compaction" }
             else if has_cmd_prefix_ci(ltrim, "/compact") { "compact_command" }
             else if prev_rev >= 0 && cur_rev > prev_rev { "charter_updated" }
             else if prev_ckpt < 0 && ckpt > 0 { "post_compaction" }
             else { "" };
+
+        // 5. CMU `arXiv:2612.29384` Compaction-Thrash Monitor:
+        //    Only refresh `(mmr, gdiff)` baseline on `SessionStart`, `is_compact_ev`, or first init —
+        //    never clobbering baseline or spawning `git` on ordinary non-compact turns!
+        let is_compact_ev = ev_name[..] == "PostCompact" || reason == "post_compaction" || reason == "compact_command";
+        var save_mmr: u8[>..] = [];
+        var save_gdiff: u8[>..] = [];
+        var next_thrash: i64 = if prev_thrash > 0 { prev_thrash } else { 0 };
+        if ev_name[..] == "SessionStart" || is_compact_ev || prev_mmr.len == 0 {
+            hex16_of_bytes(st.mmr_root[..], save_mmr);
+            compute_git_diff_hex16(repo_r[..], save_gdiff);
+            if ev_name[..] == "SessionStart" {
+                next_thrash = 0;
+            } else if is_compact_ev {
+                let made_progress = prev_mmr.len > 0 && (save_mmr[..] != prev_mmr[..] || save_gdiff[..] != prev_gdiff[..]);
+                if prev_mmr.len > 0 && !made_progress { next_thrash += 1; }
+                else { next_thrash = 0; }
+            }
+        } else {
+            save_mmr.append(prev_mmr[..]);
+            save_gdiff.append(prev_gdiff[..]);
+        }
+        if sc_dir.len > 0 && (ev_name[..] == "SessionStart" || is_compact_ev || prev_mmr.len == 0 ||
+                              new_tp_off != prev_tp_off || ckpt != prev_ckpt || cur_rev != prev_rev) {
+            let _ = fs::make_dirs(sc_dir[..]);
+            var nw: u8[>..] = [];
+            format(nw, "{\"ckpt\":", ckpt, ",\"rev\":", cur_rev, ",\"tp_off\":", new_tp_off,
+                   ",\"thrash\":", next_thrash, ",\"mmr\":");
+            json::format_string(nw, save_mmr[..]);
+            nw.append(",\"gdiff\":");
+            json::format_string(nw, save_gdiff[..]);
+            nw.append("}\n");
+            let _ = write_file(st_p[..], nw[..]);
+        }
+
         if reason.len == 0 { out_s.append("{}\n"); return 0; }
         let is_res = has_cmd_prefix_ci(ltrim, "/btw") || has_cmd_prefix_ci(ltrim, "btw") ||
                      has_cmd_prefix_ci(ltrim, "research");
@@ -1606,6 +2252,11 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         var w_out: u8[>..] = [];
         let _ = cmd_wake(repo_r[..], "", 512, 0, role, !is_res, false, w_out);
         var msg: u8[>..] = [];
+        if next_thrash >= 2 {
+            format(msg, "[COMPACTION_THRASH_HALT thrash=", next_thrash,
+                   "] Zero git-diff & SDLC-MMR progress across ", next_thrash,
+                   " consecutive compactions -- STOP repeating the same loop; escalate or switch approach.\n");
+        }
         format(msg, "[Auto gmem wake (", reason, ", role=", role, ")]\n", trim(w_out[..]));
         if is_res {
             var st_out: u8[>..] = [];
@@ -1695,7 +2346,7 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
 }
 
 // Stdio MCP JSON-RPC 2.0 server (`gmem serve --mcp`) exposing the 9-verb ~340-tok tool schema (NO 10th verb!).
-const MCP_TOOLS_SCHEMA: const u8[:] = "{\"tools\":[{\"name\":\"wake\",\"description\":\"Budgeted trusted wake pack with optional role-sliced CHARTER\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"role\":{\"type\":\"string\"},\"next\":{\"type\":\"boolean\"}}}},{\"name\":\"find\",\"description\":\"Fuzzy file, multi-grep, sig, and memory search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"}},\"required\":[\"query\"]}},{\"name\":\"zoom\",\"description\":\"Merkle-Zoom L0-L3 node read\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"level\":{\"type\":\"integer\"}},\"required\":[\"id\"]}},{\"name\":\"note\",\"description\":\"Persist scrubbed verified memory node (defaults to draft tier)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\"},\"essential\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"summary\"]}},{\"name\":\"link\",\"description\":\"Add typed edge with PPR trust firewall\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"integer\"},\"dst\":{\"type\":\"integer\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"src\",\"dst\"]}},{\"name\":\"nap\",\"description\":\"Zero-LLM fast compaction and optional clone compression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"compress\":{\"type\":\"boolean\"}}}},{\"name\":\"sync\",\"description\":\"CRDT fork/merge/conflicts/export/import\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"sub\"]}},{\"name\":\"verify\",\"description\":\"Verify store integrity and compiler tables\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}}}},{\"name\":\"sdlc\",\"description\":\"Multiplexed SDLC ledger (status|stats|add|claim|submit|verify|merge|charter|apply|drop|revive|fold|hook|plan|leaderboard|ask|reeval|replay-episodes)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"sub\"]}}]}";
+const MCP_TOOLS_SCHEMA: const u8[:] = "{\"tools\":[{\"name\":\"wake\",\"description\":\"Budgeted trusted wake pack with optional role-sliced CHARTER\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"role\":{\"type\":\"string\"},\"next\":{\"type\":\"boolean\"}}}},{\"name\":\"find\",\"description\":\"Fuzzy file, multi-grep, sig, and memory search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"}},\"required\":[\"query\"]}},{\"name\":\"zoom\",\"description\":\"Merkle-Zoom L0-L3 node read\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"level\":{\"type\":\"integer\"}},\"required\":[\"id\"]}},{\"name\":\"note\",\"description\":\"Persist scrubbed verified memory node (defaults to draft tier)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\"},\"essential\":{\"type\":\"boolean\"},\"supersedes\":{\"type\":\"integer\"}},\"required\":[\"title\",\"summary\"]}},{\"name\":\"link\",\"description\":\"Add typed edge with PPR trust firewall\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"src\":{\"type\":\"integer\"},\"dst\":{\"type\":\"integer\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"src\",\"dst\"]}},{\"name\":\"nap\",\"description\":\"Zero-LLM fast compaction and optional clone compression\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"compress\":{\"type\":\"boolean\"}}}},{\"name\":\"sync\",\"description\":\"CRDT fork/merge/conflicts/export/import\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"sub\"]}},{\"name\":\"verify\",\"description\":\"Verify store integrity and compiler tables\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"}}}},{\"name\":\"sdlc\",\"description\":\"Multiplexed SDLC ledger (status|stats|add|claim|submit|verify|merge|charter|apply|drop|revive|fold|hook|plan|leaderboard|ask|reeval|replay-episodes)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"sub\"]}}]}";
 const MCP_PROMPTS_LIST: const u8[:] = "{\"prompts\":[{\"name\":\"gfork_workflow\",\"description\":\"Wake, inspect next contracted SDLC ticket, verify diffs, and merge cleanly\"},{\"name\":\"tla_review\",\"description\":\"98/2 deterministic goose tla review pre-push & MR verification workflow\"}]}";
 
 fn serve_mcp(root_dir: const u8[:]) -> i64 {
@@ -1740,6 +2391,8 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
         var a_top: i64 = 5;
         var a_src: i64 = -1;
         var a_dst: i64 = -1;
+        var a_sup: i64 = -1;
+        var a_has_sup = false;
         var a_ess = false;
         var sc: u8[>..] = [];
         json::each_member(jr) { k =>
@@ -1785,6 +2438,7 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
                             else if ak == "top" { a_top = json::read_int(jr); }
                             else if ak == "src" { a_src = json::read_int(jr); }
                             else if ak == "dst" { a_dst = json::read_int(jr); }
+                            else if ak == "supersedes" { a_sup = json::read_int(jr); a_has_sup = true; }
                             else if ak == "essential" { a_ess = json::read_bool(jr); }
                             else { json::skip(jr); }
                         };
@@ -1838,7 +2492,8 @@ fn serve_mcp(root_dir: const u8[:]) -> i64 {
                     rc = cmd_zoom(root_dir, ids[..], a_lvl as! u8, 1, true, body);
                 }
             } else if tool_name[..] == "note" {
-                rc = cmd_note(root_dir, a_title[..], a_summary[..], "", a_tier[..], a_ess, a_file[..], 1, true, body);
+                if a_has_sup && a_sup < 0 { rc = 2; body.append("{\"ok\":false,\"error\":\"supersedes must be >= 0\"}"); }
+                else { rc = cmd_note(root_dir, a_title[..], a_summary[..], "", a_tier[..], a_ess, a_file[..], 1, true, body, a_sup); }
             } else if tool_name[..] == "link" {
                 var ss: u8[>..] = []; format(ss, a_src);
                 var ds: u8[>..] = []; format(ds, a_dst);
@@ -1980,7 +2635,7 @@ fn main() {
               "  wake    Pack high-value context notes & hot files within `--budget <tok>`\n",
               "  find    Fuzzy file + grep + memory search (`--mode=all|files|grep|mem --top <k>`)\n",
               "  zoom    Inspect a memory node or file at `--level=0|1|2|3`\n",
-              "  note    Record a verified note (`--tier=draft|user|untrusted --essential --ast-file <f>`)\n",
+              "  note    Record a verified note (`--tier=draft|user|untrusted --essential --supersedes <id> --ast-file <f>`)\n",
               "  link    Add a typed graph edge (`--kind=call|field|import|rel`)\n",
               "  nap     Compact old session notes (`--mode=fast --keep-head <n> --keep-tail <n>`)\n",
               "  sync    Branch/merge/export/import memory stores (`fork|merge|conflicts|export|import`)\n",
@@ -2033,6 +2688,7 @@ fn main() {
     var kh: i64 = 2;
     var kt: i64 = 2;
     var max_reqs: i64 = 0;
+    var supersedes_id: i64 = -1;
     var essential = false;
     var as_json = false;
     var serve_mcp_flag = false;
@@ -2105,6 +2761,17 @@ fn main() {
             if !ok || v < 0 { eprint("gmem: invalid --max-reqs: ", av[i + 1]); exit(2); }
             max_reqs = v; i += 1;
         }
+        else if a == "--supersedes" {
+            if i + 1 >= av.len { eprint("gmem: --supersedes requires a non-negative integer"); exit(2); }
+            let v, ok = parse_int(av[i + 1]);
+            if !ok || v < 0 { eprint("gmem: invalid --supersedes: ", av[i + 1]); exit(2); }
+            supersedes_id = v; i += 1;
+        }
+        else if starts_with(a, "--supersedes=") {
+            let v, ok = parse_int(a[13..]);
+            if !ok || v < 0 { eprint("gmem: invalid --supersedes: ", a[13..]); exit(2); }
+            supersedes_id = v;
+        }
         else if a.len > 0 && a[0] == '-' {
             eprint("gmem: unknown option: ", a);
             exit(2);
@@ -2155,7 +2822,7 @@ fn main() {
     } else if verb == "note" {
         if pos_args.len < 2 { eprint("gmem note <title> <summary>"); exit(2); }
         rc = cmd_note(root_dir[..], pos_args[0], pos_args[1], raw_in[..], tier_s[..],
-                      essential, ast_file[..], tenant as! u32, as_json, out_s);
+                      essential, ast_file[..], tenant as! u32, as_json, out_s, supersedes_id);
         if out_s.len > 0 { write_stdout(out_s[..]); }
     } else if verb == "link" {
         if pos_args.len < 2 { eprint("gmem link <src_id> <dst_id>"); exit(2); }

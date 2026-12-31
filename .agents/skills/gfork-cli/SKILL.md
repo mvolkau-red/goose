@@ -5,6 +5,9 @@ description: Portable Gfork Agent Toolkit — zero-overwrite `gmem` memory & SDL
 
 # Gfork Portable Agent Toolkit (`gmem` + 5 CLIs + 98/2 `goose`)
 
+- **Use when**: waking a session, querying/updating `.gfork/sdlc.jsonl` or `MemStore`, bulk searching/analyzing files with `ggrep`/`gfd`/`gdu`/`gjq`/`gawk`, or running 98/2 `goose` checks/tests/mutations.
+- **Do NOT use when**: editing Gfork maintainer PR/release/benchmark playbooks (use `gfork`) or running standalone TLA+ pre-push review (use `tla-review`).
+
 Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PATH` or local build dir) instead of unbounded `Select-String`/`Get-ChildItem`/`grep`/`find`. Keep output bounded, lossless, and token-cheap; prefer plain compact output over `--json` unless downstream code parses JSON.
 
 ## 1. Session Wake, Verified Memory & SDLC Ledger (`gmem`)
@@ -19,7 +22,7 @@ Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PAT
   - `gmem init` — initialize portable `.gfork/store.v1` (`store_id`) + `.gfork/mem/store.gfmem`.
   - `gmem find '<query>' --top 8 [--mode=all|files|grep|mem]` — fuzzy file + multi-grep + memory recall.
   - `gmem zoom <id> --level=0|1|2|3` — Merkle-Zoom progressive read.
-  - `gmem note <title> <summary> [--tier=user|draft|untrusted] [--essential] [--ast-file <f>]` — OWASP ASI06 scrubbed write.
+  - `gmem note <title> <summary> [--tier=user|draft|untrusted] [--essential] [--supersedes <id>] [--ast-file <f>]` — OWASP ASI06 scrubbed bi-temporal write.
   - `gmem link <src> <dst> [--kind=call|field|import|rel]` — PPR-firewalled edge.
   - `gmem nap` · `gmem sync <fork|merge|conflicts|export|import>` · `gmem verify [--file <f.goose>]`.
 - **Zero-Loss SDLC Ledger (`gmem sdlc`, atomic `.gfork/mem/inbox/` -> `.gfork/sdlc.jsonl`)**:
@@ -43,7 +46,7 @@ Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PAT
   ```
 - **7-Step Deterministic Apply/Drop Auto-Fold & Plan Verification** *(human says `apply` or `apply 1, 3; drop 2`)*:
   ```bash
-  gmem sdlc fold --accept id1,id2 --skip id3 --kill id4 --by human --teach "<tag>:<why>"   # maps human `apply`/`drop` onto ledger (`53A` adds `apply`/`drop`/`revive` aliases)
+  gmem sdlc fold --accept id1,id2 --skip id3 --kill id4 --by human --teach "<tag>:<why>"   # maps human `apply`/`drop` onto ledger (`apply`/`drop`/`revive` aliases supported)
   gmem sdlc plan render [--out <file>]
   gmem sdlc plan check                                      # enforces 0 drift, 0 CRLF, 0 mojibake
   ```
@@ -75,12 +78,16 @@ Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PAT
 - **Streaming NDJSON / schema (`gjq`)**: `gjq --schema < events.ndjson` or `gjq -c 'select(.level=="error") | {ts,msg}' < events.ndjson`
 - **CSV / tabular aggregation (`gawk` `@monoid`)**: `gawk -F, 'NR>1 { sum[$2] += $4 } END { for (k in sum) print k, sum[k] }' metrics.csv`
 
-## 4. 98/2 Compiler-Proved Queries (`goose`)
+## 4. 98/2 Compiler-Proved Queries & Fast Sound Inner Loop (`goose`)
 
-- Never grep compiler-proved semantics when `goose` computes them deterministically:
+- **Fast Sound Inner Loop (Consumer 95/5 Rules)**:
+  - **Preflight**: Query `goose doc <mod>` or `gmem find '<sym>' --top 8` before writing unfamiliar stdlib/package calls to avoid compile-retry churn.
+  - **`goose check <file>`**: Run **plain** `goose check` (already uses fast `-O0` with sound post-TC auto-escalation; **NEVER** pass explicit `--no-z3 --no-bce` to `goose check`, which disables escalation -> false-PASS on contracts & false-FAIL on `#secret`/`#gpu::kernel`/`effects<F>()`).
+  - **Parallel `goose test [f1 f2 ...]`**: Runs `min(nfiles, min(hw, 8))` workers in parallel (including `fn main()` files; zero args auto-discovers `test/*.goose`). For inner loops on **pure-runtime** tests, `--no-z3 --no-bce` is `3–14×` faster while keeping all runtime bounds & contract checks active (never confuse with `--contracts=off`); keep full Z3+BCE ON for the 5 proof-sensitive classes: (1) proof/refutation (`--verdict`, `--contracts=prove|test|mutate`, `--bce-test`, `*z3_proofs*`, `checkfree`/`abortfree`/`promise`); (2) live `#gpu::kernel`; (3) `#secret` contracts/asserts; (4) `effects<F>()` denying `Abort`; (5) `@monoid`/`@associative`/`@commutative`. Serialize GPU tests; never pass duplicate files.
+  - **Built-in fast-fail & mutation gates**: `goose sdlc verify --diff-base=HEAD [--diff-tests] [--format=agent]` · `goose sdlc mutate --spec=<json> --jobs=4` · `goose tla review --format=agent` (see `tla-review` skill).
+  - **Worktrees & compiler mutations**: Never copy `goose.exe` into a worktree (misses `libz3.dll`/CRT/`tcclib/`); invoke the original binary with `GOOSE_STDLIB="<wt>/stdlib"`, `GOOSE_BIN`, and `GOOSE_HOME="<wt>/.work/goose_home"`. Pass `GOOSE_NO_Z3_CACHE=1 --no-cache` when testing uncommitted compiler mutations.
+- **Compiler-proved read-only queries** (never grep semantics when `goose` computes them deterministically):
   - `goose query tables <file> --table=fns,effects,call_edges --format=jsonl|slab`
   - `goose query effects <file>` · `goose query validity <file> <fn|*> <src> <inv>`
   - `goose check --unslop --fail-on-proven --format=json <file>`
-  - `goose run tools/conformance_scan.goose -- <dir_or_file> --sim-mirage` (0-caller dead / test-only islands / stubs / `SimBlockDev` mirages)
-  - `goose run tools/tune.goose -- --oracle-cmd="<worker>" [--mode=thresholds] [--batch-k=K] [--fixtures=f1,f2]` (universal persistent NDJSON `gfork.oracle.v1` superopt/threshold engine with B-C-B cold judge & frozen `judge_manifest_blake3`; see `docs/recipes/verified_program_superopt.md`)
-  - `goose tla review --format=agent` (see `tla-review` skill)
+  - *(Gfork repo tools)* `goose run tools/conformance_scan.goose -- <dir_or_file> --sim-mirage` (dead/stub/`SimBlockDev` scan) · `goose run tools/tune.goose -- --oracle-cmd="<worker>" [--mode=thresholds] [--batch-k=K] [--fixtures=f1,f2]` (persistent `gfork.oracle.v1` superopt/threshold engine; see `docs/recipes/verified_program_superopt.md`)

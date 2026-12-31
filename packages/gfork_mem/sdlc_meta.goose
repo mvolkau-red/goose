@@ -183,6 +183,23 @@ struct ConsultantWeights {
     updates: i64             = 0,
 }
 
+fn read_f32_arr8(jr: json::Reader&, dst: f32[8]&) -> bool {
+    if json::peek(jr) != '[' {
+        json::skip(jr);
+        return false;
+    }
+    var ok_v = true;
+    var idx: i64 = 0;
+    json::each_element(jr) {
+        let v = json::read_number(jr);
+        let fv = v as! f32;
+        if !is_finite(v) || !is_finite(fv) { ok_v = false; }
+        else if idx < 8 { dst[idx] = fv; }
+        idx += 1;
+    };
+    return ok_v && idx == 8;
+}
+
 fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool {
     cw = ConsultantWeights {};
     var p: u8[>..] = [];
@@ -191,56 +208,45 @@ fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool
     if !read_file(p[..], raw) || raw.len < 4 { return false; }
     var tmp = ConsultantWeights {};
     var ok_v = true;
-    var cw_len: i64 = -1;
     var jr = json::reader(raw[..]);
     json::each_member(jr) { k =>
         if k == "updates" {
             let u = json::read_int(jr);
             if u < 0 { ok_v = false; } else { tmp.updates = u; }
         } else if k == "k_bpl" {
-            let v = json::read_number(jr);
-            if !is_finite(v) { ok_v = false; } else { tmp.kolmo.w_bpl = v as! f32; }
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.kolmo.w_bpl = fv; }
         } else if k == "k_cnb" {
-            let v = json::read_number(jr);
-            if !is_finite(v) { ok_v = false; } else { tmp.kolmo.w_cnb = v as! f32; }
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.kolmo.w_cnb = fv; }
         } else if k == "k_churn" {
-            let v = json::read_number(jr);
-            if !is_finite(v) { ok_v = false; } else { tmp.kolmo.w_churn = v as! f32; }
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.kolmo.w_churn = fv; }
         } else if k == "k_bias" {
-            let v = json::read_number(jr);
-            if !is_finite(v) { ok_v = false; } else { tmp.kolmo.bias = v as! f32; }
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.kolmo.bias = fv; }
         } else if k == "c_bias" {
-            let v = json::read_number(jr);
-            if !is_finite(v) { ok_v = false; } else { tmp.crown.bias = v as! f32; }
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.crown.bias = fv; }
         } else if k == "c_teach" {
             let tc = json::read_int(jr);
             if tc < 0 || tc > 0x7FFFFFFF { ok_v = false; } else { tmp.crown.teach_count = tc as! i32; }
         } else if k == "c_tau_f" {
-            let v = json::read_number(jr);
-            if !is_finite(v) || !(v > 0.0) { ok_v = false; } else { tmp.crown.tau_f = v as! f32; }
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) || !(fv > 0.0) { ok_v = false; } else { tmp.crown.tau_f = fv; }
         } else if k == "c_w" {
-            if json::peek(jr) != '[' {
-                ok_v = false;
-                json::skip(jr);
-            } else {
-                var idx: i64 = 0;
-                json::each_element(jr) {
-                    let v = json::read_number(jr);
-                    if !is_finite(v) { ok_v = false; }
-                    else if idx < 8 { tmp.crown.w[idx] = v as! f32; }
-                    idx += 1;
-                };
-                cw_len = idx;
-            }
+            if !read_f32_arr8(jr, tmp.crown.w) { ok_v = false; }
+        } else if k == "c_anchor_w" {
+            if !read_f32_arr8(jr, tmp.crown.anchor_w) { ok_v = false; }
         } else if k == "m_mi" {
-            let v = json::read_number(jr);
-            if !is_finite(v) { ok_v = false; } else { tmp.metait.w_mi = v as! f32; }
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.metait.w_mi = fv; }
         } else if k == "m_gden" {
-            let v = json::read_number(jr);
-            if !is_finite(v) { ok_v = false; } else { tmp.metait.w_gden = v as! f32; }
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.metait.w_gden = fv; }
         } else { json::skip(jr); }
     };
-    if !json::finish(jr) || !ok_v || (cw_len >= 0 && cw_len != 8) { return false; }
+    if !json::finish(jr) || !ok_v { return false; }
     cw = tmp;
     return true;
 }
@@ -264,6 +270,11 @@ fn sdlc_meta_save_weights(root_dir: const u8[:], cw: const ConsultantWeights&) -
     for i in 0..8 {
         if i > 0 { buf.push(','); }
         json::format_number(buf, cw.crown.w[i]);
+    }
+    buf.append("],\"c_anchor_w\":[");
+    for i in 0..8 {
+        if i > 0 { buf.push(','); }
+        json::format_number(buf, cw.crown.anchor_w[i]);
     }
     buf.append("],\"m_mi\":"); json::format_number(buf, cw.metait.w_mi);
     buf.append(",\"m_gden\":"); json::format_number(buf, cw.metait.w_gden);
@@ -469,10 +480,11 @@ fn append_episode_root_seal(root_dir: const u8[:], phase_tag: const u8[:], ticke
 }
 
 struct PreSealRec {
-    hash:   u8[64] = [0; 64],
-    pred_k: f64    = 0.5,
-    pred_c: f64    = 0.5,
-    pred_m: f64    = 0.5,
+    hash:     u8[64] = [0; 64],
+    pred_k:   f64    = 0.5,
+    pred_c:   f64    = 0.5,
+    pred_m:   f64    = 0.5,
+    consumed: bool   = false,
 }
 
 // Compact rollup of verified PRE->POST shadow NN leaderboard metrics (for `gmem sdlc stats` & `leaderboard`).
@@ -485,6 +497,9 @@ struct LeaderboardSummary {
     gain_k:   f64 = 0.0,
     gain_c:   f64 = 0.0,
     gain_m:   f64 = 0.0,
+    loo_k:    f64 = 0.0,
+    loo_c:    f64 = 0.0,
+    loo_m:    f64 = 0.0,
     savi_k:   f64 = 1.0,
     savi_c:   f64 = 1.0,
     savi_m:   f64 = 1.0,
@@ -503,6 +518,7 @@ fn sdlc_leaderboard_compute(root_dir: const u8[:], what_if: const u8[:], out: Le
     var pre_recs: PreSealRec[>..] = [];
     var brier_k: f64 = 0.0; var brier_c: f64 = 0.0; var brier_m: f64 = 0.0;
     var base_brier: f64 = 0.0;
+    var max_ep_k: f64 = -1e18; var max_ep_c: f64 = -1e18; var max_ep_m: f64 = -1e18;
     let wi_scale: f64 = if what_if.len > 0 { 1.15 } else { 1.0 };
 
     each_split(raw[..], '\n') { ln =>
@@ -531,16 +547,25 @@ fn sdlc_leaderboard_compute(root_dir: const u8[:], what_if: const u8[:], out: Le
                 blake3::to_hex(expect_d, expect_hex);
                 if expect_hex[..] == seal_h[..] {
                     if ph[..] == "PRE" {
-                        out.n_pre += 1;
-                        var pr = PreSealRec { pred_k: pk, pred_c: pc, pred_m: pm, .. };
-                        for j in 0..64 { pr.hash[j] = seal_h[j]; }
-                        pre_recs.push(pr);
+                        if pk >= 0.0 && pk <= 1.0 && pc >= 0.0 && pc <= 1.0 && pm >= 0.0 && pm <= 1.0 {
+                            var dup_pre = false;
+                            for pi in 0..pre_recs.len {
+                                if pre_recs[pi].hash[..] == seal_h[..] { dup_pre = true; break; }
+                            }
+                            if !dup_pre {
+                                out.n_pre += 1;
+                                var pr = PreSealRec { pred_k: pk, pred_c: pc, pred_m: pm, .. };
+                                for j in 0..64 { pr.hash[j] = seal_h[j]; }
+                                pre_recs.push(pr);
+                            }
+                        }
                     } else if ph[..] == "POST" && (oc == 0 || oc == 1) && pre_h.len == 64 {
                         var found_i: i64 = -1;
                         for pi in 0..pre_recs.len {
-                            if pre_recs[pi].hash[..] == pre_h[..] { found_i = pi; break; }
+                            if !pre_recs[pi].consumed && pre_recs[pi].hash[..] == pre_h[..] { found_i = pi; break; }
                         }
                         if found_i >= 0 {
+                            pre_recs[found_i].consumed = true;
                             let cpk = pre_recs[found_i].pred_k;
                             let cpc = pre_recs[found_i].pred_c;
                             let cpm = pre_recs[found_i].pred_m;
@@ -550,6 +575,12 @@ fn sdlc_leaderboard_compute(root_dir: const u8[:], what_if: const u8[:], out: Le
                             let dc = cpc - y; let bc = dc * dc * wi_scale; brier_c += bc;
                             let dm = cpm - y; let bm_v = dm * dm * wi_scale; brier_m += bm_v;
                             let db = 0.5 - y; let bb = db * db * wi_scale; base_brier += bb;
+                            let ep_gk = (bb - bk) * 4.0;
+                            let ep_gc = (bb - bc) * 4.0;
+                            let ep_gm = (bb - bm_v) * 4.0;
+                            if ep_gk > max_ep_k { max_ep_k = ep_gk; }
+                            if ep_gc > max_ep_c { max_ep_c = ep_gc; }
+                            if ep_gm > max_ep_m { max_ep_m = ep_gm; }
                             out.savi_k = clamp(out.savi_k * (1.0 + 0.5 * (bb - bk)), 0.01, 1e9);
                             out.savi_c = clamp(out.savi_c * (1.0 + 0.5 * (bb - bc)), 0.01, 1e9);
                             out.savi_m = clamp(out.savi_m * (1.0 + 0.5 * (bb - bm_v)), 0.01, 1e9);
@@ -569,17 +600,20 @@ fn sdlc_leaderboard_compute(root_dir: const u8[:], what_if: const u8[:], out: Le
     out.gain_k = (base_brier - brier_k) * 4.0;
     out.gain_c = (base_brier - brier_c) * 4.0;
     out.gain_m = (base_brier - brier_m) * 4.0;
+    out.loo_k = if out.n_post > 1 { out.gain_k - max_ep_k } else { out.gain_k };
+    out.loo_c = if out.n_post > 1 { out.gain_c - max_ep_c } else { out.gain_c };
+    out.loo_m = if out.n_post > 1 { out.gain_m - max_ep_m } else { out.gain_m };
 }
 
 // `gmem sdlc leaderboard [--what-if-charter=<rev|csv>]`: evaluates all 3 shadow consultants strictly against
-// cryptographically verified `PRE`->`POST` seal pairs (anti-hindsight!) + live SAVI wealth & beat streaks!
+// cryptographically verified `PRE`->`POST` seal pairs (anti-hindsight!) + live SAVI wealth, LOO stability, & beat streaks!
 fn sdlc_leaderboard_report(root_dir: const u8[:], what_if: const u8[:], as_json: bool, out: u8[>..]&) -> i64 {
     out.clear();
     var ls = LeaderboardSummary {};
     sdlc_leaderboard_compute(root_dir, what_if, ls);
-    let ak = sdlc_eval_harness_action(ls.n_post, ls.gain_k, ls.savi_k, ls.gain_k, ls.streak_k);
-    let ac = sdlc_eval_harness_action(ls.n_post, ls.gain_c, ls.savi_c, ls.gain_c, ls.streak_c);
-    let am = sdlc_eval_harness_action(ls.n_post, ls.gain_m, ls.savi_m, ls.gain_m, ls.streak_m);
+    let ak = sdlc_eval_harness_action(ls.n_post, ls.gain_k, ls.savi_k, ls.loo_k, ls.streak_k);
+    let ac = sdlc_eval_harness_action(ls.n_post, ls.gain_c, ls.savi_c, ls.loo_c, ls.streak_c);
+    let am = sdlc_eval_harness_action(ls.n_post, ls.gain_m, ls.savi_m, ls.loo_m, ls.streak_m);
     if as_json {
         format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"leaderboard\",\"mode\":\"shadow_0pct_blocking\"",
                ",\"pre_seals\":", ls.n_pre, ",\"post_seals\":", ls.n_post, ",\"what_if\":");

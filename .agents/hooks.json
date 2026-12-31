@@ -3,14 +3,28 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File hooks/gmem_wake_hook.ps1",
+        "command": "gmem sdlc hook",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File hooks/gmem_wake_hook.ps1",
+        "command": "gmem sdlc hook",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "type": "command",
+        "command": "gmem sdlc hook",
+        "timeout": 10
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "type": "command",
+        "command": "gmem sdlc hook",
         "timeout": 10
       }
     ]

@@ -11,6 +11,9 @@ version: "2026-12-24.1"
 
 # Gfork Development Playbook
 
+- **Use when**: implementing Gfork compiler/stdlib/package phases, syncing upstream `aardappel/goose`, running `/ponytails` + mutant audits, benchmarking, or syncing docs/PR #1.
+- **Do NOT use when**: working in unrelated non-Goose repos or answering quick general Q&A (use `gfork-cli` for portable CLI usage or `ponytails` for general craft).
+
 **Gfork** is this Goose fork (`origin/fork`, PR #1, tracking upstream `aardappel/goose` `master`).
 Always pair this skill with [ponytails](../ponytails/SKILL.md) and [gfork-cli](../gfork-cli/SKILL.md) (for `gmem` wake/SDLC/Charter/Fold, 5 CLIs, and 98/2 queries). Local machine build/venv paths live in untracked `.gfork/local/machine.md`; live operational gotchas live as seeded `LESSON` nodes in `gmem` (`.gfork/sdlc.jsonl`).
 
