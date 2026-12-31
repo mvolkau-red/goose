@@ -459,8 +459,7 @@ fn run_base_audit(tlc_bin: const u8[:], spec: const u8[:], cfg: const u8[:], bas
         var a_out: u8[>..] = [];
         var a_err: u8[>..] = [];
         if proc::run_args(["git", "archive", "--format=tar", "-o", tar_path, ref_s, "--", sdir], a_out, a_err, "", "", 10000) == 0 && file_exists(tar_path) {
-            var tar_raw: u8[>..] = [];
-            if read_file(tar_path[..], tar_raw) && tar_util::tar_extract_to_dir(tar_raw[..], work[..]) {
+            if tar_util::tar_extract_fd(tar_path[..], work[..]) {
                 fs::join(b_spec, work, g_spec);
                 if g_cfg.len > 0 { fs::join(b_cfg, work, g_cfg); }
                 if file_exists(b_spec) { arc_ok = true; }

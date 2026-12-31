@@ -2644,6 +2644,30 @@ pure fn bdd_eval_row(b: const PolicyBdd&, super_admin: bool, org_admin: bool,
     return ((b.tt >> idx) & 1) != 0;
 }
 
+// Shared emitter for `<Struct>_can_{read,write}_rebac` (`53C-PERF-ON-FLOOR`): substitutes `owner` in
+// the compiled BDD with `(same_tenant || (sub_len > 0 && prop_graph_rebac_allow(...)))` so
+// `ALWAYS_DENY`, `super_admin`, `auth`, `role(...)`, and `acr >= N` invariants stay strictly enforced.
+fn emit_rebac_policy_fn(out: u8[>..]&, sname: const u8[:], op: const u8[:], cls: i64, tt: u64,
+                        role_expr: const u8[:], acr_expr: const u8[:]) {
+    let rebac_owner_expr = "((tenant_id != 0 && row_tenant == tenant_id) || (sub_len > 0 && gfork_mem::prop_graph_rebac_allow(pg, subject, row_obj, member_label, perm_label)))";
+    format(out, "inline fn ", sname, "_can_", op, "_rebac(row_tenant: u64, row_obj: u32, subject: u32, pg: const gfork_mem::PropGraph&, member_label: u16, perm_label: u16, sub_len: i32, tenant_id: u64, roles_mask: u64, acr: u8, req_roles: u64 = 0, min_acr: u8 = 0) -> bool {\n");
+    out.append("    let _ = row_tenant; let _ = row_obj; let _ = subject; let _ = pg.n_nodes; let _ = member_label; let _ = perm_label; let _ = sub_len; let _ = tenant_id; let _ = roles_mask; let _ = acr;\n");
+    out.append("    let __base = ");
+    if cls == POLICY_ALWAYS_ALLOW {
+        out.append("true");
+    } else if cls == POLICY_ALWAYS_DENY {
+        out.append("false");
+    } else {
+        emit_bdd_expr(out, tt, 0,
+                      "((roles_mask & 1) != 0)",
+                      "((roles_mask & 32) != 0 && tenant_id != 0 && row_tenant == tenant_id)",
+                      rebac_owner_expr,
+                      "(sub_len > 0)",
+                      role_expr, acr_expr);
+    }
+    out.append(";\n    return __base && (req_roles == 0 || (roles_mask & req_roles) != 0) && acr >= min_acr;\n}\n");
+}
+
 // Phase 1 (`assemble`): emits compile-time `#policy` BDD residual classifiers, `shared_view` compile-time
 // gate, Z3 tenant/owner/confused-deputy non-interference proof functions, auto-wired `@spec::scenario`s,
 // and Z3-verified `#migrate` wrappers!
@@ -2660,14 +2684,16 @@ fn emit_policies_and_migrations() {
     var out: u8[>..] = [];
     var seen_pol: (const u8[:])[>..] = [];
 
-    // Zero-coupling detection of `oidc::VerifiedViewer`, `oidc::DelegatedViewer`, and `spec::ScenarioNote`.
+    // Zero-coupling detection of `oidc::VerifiedViewer`, `oidc::DelegatedViewer`, `gfork_mem::PropGraph`, and `spec::ScenarioNote`.
     var has_verified_viewer = false;
     var has_delegated_viewer = false;
+    var has_prop_graph = false;
     var has_spec = false;
     for st in sts {
         let sn = decl_str(pool, st.name);
         if sn == "oidc::VerifiedViewer" { has_verified_viewer = true; }
         else if sn == "oidc::DelegatedViewer" { has_delegated_viewer = true; }
+        else if sn == "gfork_mem::PropGraph" { has_prop_graph = true; }
         else if sn == "spec::ScenarioNote" || sn == "ScenarioNote" { has_spec = true; }
     }
     var p0_scens_emitted = false;
@@ -2676,6 +2702,9 @@ fn emit_policies_and_migrations() {
     }
     if has_verified_viewer && pol_notes.len > 0 {
         out.append("import oidc, time;\n");
+    }
+    if has_prop_graph && pol_notes.len > 0 {
+        out.append("import gfork_mem.ppr_graph;\n");
     }
 
     // 1. `#policy(read = "...", write = "...", shared_view = true|false)`
@@ -2909,6 +2938,17 @@ fn emit_policies_and_migrations() {
                 out.append("    requires (roles_mask & 1) == 0 && (sub_len <= 0 || tenant_id == 0 || tenant_id != row_tenant)\n");
                 out.append("    ensures result == false\n{\n");
                 format(out, "    return ", sname, "_can_read_scalars(row_tenant, sub_len, tenant_id, roles_mask, 1);\n}\n");
+            }
+        }
+
+        if has_prop_graph {
+            emit_rebac_policy_fn(out, sname, "read",  read_cls,  read_bdd.tt,  r_role_expr[..], r_acr_expr[..]);
+            emit_rebac_policy_fn(out, sname, "write", write_cls, write_bdd.tt, w_role_expr[..], w_acr_expr[..]);
+            if has_verified_viewer {
+                format(out, "inline fn ", sname, "_can_read_rebac_viewer(row_tenant: u64, row_obj: u32, subject: u32, pg: const gfork_mem::PropGraph&, member_label: u16, perm_label: u16, v: const oidc::VerifiedViewer&, req_roles: u64 = 0, min_acr: u8 = 0) -> bool {\n");
+                format(out, "    return ", sname, "_can_read_rebac(row_tenant, row_obj, subject, pg, member_label, perm_label, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), oidc::viewer_acr(v), req_roles, min_acr);\n}\n");
+                format(out, "inline fn ", sname, "_can_write_rebac_viewer(row_tenant: u64, row_obj: u32, subject: u32, pg: const gfork_mem::PropGraph&, member_label: u16, perm_label: u16, v: const oidc::VerifiedViewer&, req_roles: u64 = 0, min_acr: u8 = 0) -> bool {\n");
+                format(out, "    return ", sname, "_can_write_rebac(row_tenant, row_obj, subject, pg, member_label, perm_label, oidc::viewer_sub(v).len as! i32, oidc::viewer_tenant_id(v), oidc::viewer_roles_mask(v), oidc::viewer_acr(v), req_roles, min_acr);\n}\n");
             }
         }
 

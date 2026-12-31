@@ -60,106 +60,99 @@ fn ingest_gftbl_slab(slab: const u8[:], root_is_test: bool, str_pool: u8[>..]&,
                      edge_src: u32[>..]&, edge_dst: u32[>..]&) -> bool {
     if slab.len < 48 { return false; }
     let dig = blake3::hash(slab[40..]);
-    var pool_off: i64 = 0;
-    var pool_len: i64 = 0;
-    var tabs: GftblTable[>..] = [];
-    if !gftbl_parse_slab(slab, dig, pool_off, pool_len, tabs) { return false; }
-    let pool = slab[pool_off..pool_off + pool_len];
+    var gs = GftblSlab {};
+    if !gftbl_load_slab(slab, dig, gs) { return false; }
+    let pool = gftbl_pool(slab, gs);
+    let b_fn,   ok_fn = gftbl_tab(slab, gs, GFTBL_DT_FN, GFTBL_W_FN);
+    let b_edge, ok_ed = gftbl_tab(slab, gs, GFTBL_DT_CALL_EDGE, GFTBL_W_CALL_EDGE);
+    let b_body, ok_bd = gftbl_tab(slab, gs, GFTBL_DT_BODY_NODE, GFTBL_W_BODY_NODE);
+    if !ok_fn || !ok_ed || !ok_bd { return false; }
 
     var local_to_global: i64[>..] = [];
     var local_is_test:   u8[>..]  = [];
     var fp: u8[>..] = [];
-    for t in tabs {
-        if t.id != 7 { continue; } // DT_FN = 7 (6 i64 words = 48 B)
-        let b = slab[t.off..t.off + t.len];
-        if (b.len % 48) != 0 { return false; }
-        let nrows = b.len / 48;
-        for r in 0..nrows {
-            let noff = binary::u64le(b, r * 48) as! i64;
-            let nlen = binary::u64le(b, r * 48 + 8) as! i64;
-            let flgs = binary::u64le(b, r * 48 + 16) as! i64;
-            let foff = binary::u64le(b, r * 48 + 24) as! i64;
-            let flen = binary::u64le(b, r * 48 + 32) as! i64;
-            let line = binary::u64le(b, r * 48 + 40) as! i64;
-            if noff < 0 || nlen < 0 || noff > pool.len || nlen > pool.len - noff { return false; }
-            if foff < 0 || flen < 0 || foff > pool.len || flen > pool.len - foff { return false; }
-            let nm = pool[noff..noff + nlen];
-            norm_path(pool[foff..foff + flen], fp);
-            // O(1) lookup keyed on `(name, file, line)` with linear-probe fallback on hash collision!
-            let kh = fn_key_hash(nm, fp[..], line);
-            var gi: i64 = -1;
-            let ei = get(fn_map, kh) ?? -1;
-            if ei >= 0 && fn_name(str_pool[..], fns[ei]) == nm && fn_file(str_pool[..], fns[ei]) == fp[..] &&
-               fns[ei].line == line {
-                gi = ei;
-            } else if ei >= 0 {
-                for si in 0..fns.len {
-                    if fns[si].line == line && fn_name(str_pool[..], fns[si]) == nm &&
-                       fn_file(str_pool[..], fns[si]) == fp[..] {
-                        gi = si;
-                        break;
-                    }
+    let fn_row_b = GFTBL_W_FN * 8;
+    let n_fn = gftbl_row_count(b_fn, GFTBL_W_FN);
+    for r in 0..n_fn {
+        let base = r * fn_row_b;
+        let noff = binary::u64le(b_fn, base) as! i64;
+        let nlen = binary::u64le(b_fn, base + 8) as! i64;
+        let flgs = binary::u64le(b_fn, base + 16) as! i64;
+        let foff = binary::u64le(b_fn, base + 24) as! i64;
+        let flen = binary::u64le(b_fn, base + 32) as! i64;
+        let line = binary::u64le(b_fn, base + 40) as! i64;
+        if noff < 0 || nlen < 0 || noff > pool.len || nlen > pool.len - noff { return false; }
+        if foff < 0 || flen < 0 || foff > pool.len || flen > pool.len - foff { return false; }
+        let nm = pool[noff..noff + nlen];
+        norm_path(pool[foff..foff + flen], fp);
+        // O(1) lookup keyed on `(name, file, line)` with linear-probe fallback on hash collision!
+        let kh = fn_key_hash(nm, fp[..], line);
+        var gi: i64 = -1;
+        let ei = get(fn_map, kh) ?? -1;
+        if ei >= 0 && fn_name(str_pool[..], fns[ei]) == nm && fn_file(str_pool[..], fns[ei]) == fp[..] &&
+           fns[ei].line == line {
+            gi = ei;
+        } else if ei >= 0 {
+            for si in 0..fns.len {
+                if fns[si].line == line && fn_name(str_pool[..], fns[si]) == nm &&
+                   fn_file(str_pool[..], fns[si]) == fp[..] {
+                    gi = si;
+                    break;
                 }
             }
-            if gi < 0 {
-                let no = str_pool.len as! i32; str_pool.append(nm);
-                let fo = str_pool.len as! i32; str_pool.append(fp[..]);
-                gi = fns.len;
-                fns.push(ScanFn {
-                    name_off: no, name_len: nm.len as! i32,
-                    file_off: fo, file_len: fp.len as! i32,
-                    line: line, flags: flgs,
-                });
-                if ei < 0 { let _ = insert(fn_map, kh, gi); }
-            }
-            local_to_global.push(gi);
-            // Classify caller strictly by its OWN source file path (NOT `root_is_test` on imported packages!).
-            let caller_is_test = if fp.len == 0 { root_is_test } else { is_test_path(fp[..]) };
-            local_is_test.push(if caller_is_test { 1 } else { 0 });
+        }
+        if gi < 0 {
+            let no = str_pool.len as! i32; str_pool.append(nm);
+            let fo = str_pool.len as! i32; str_pool.append(fp[..]);
+            gi = fns.len;
+            fns.push(ScanFn {
+                name_off: no, name_len: nm.len as! i32,
+                file_off: fo, file_len: fp.len as! i32,
+                line: line, flags: flgs,
+            });
+            if ei < 0 { let _ = insert(fn_map, kh, gi); }
+        }
+        local_to_global.push(gi);
+        // Classify caller strictly by its OWN source file path (NOT `root_is_test` on imported packages!).
+        let caller_is_test = if fp.len == 0 { root_is_test } else { is_test_path(fp[..]) };
+        local_is_test.push(if caller_is_test { 1 } else { 0 });
+    }
+
+    // Ingest `DT_CALL_EDGE` (6 i64 words: caller, callee, file_off, file_len, line, discarded).
+    let ed_row_b = GFTBL_W_CALL_EDGE * 8;
+    let n_ed = gftbl_row_count(b_edge, GFTBL_W_CALL_EDGE);
+    for r in 0..n_ed {
+        let base = r * ed_row_b;
+        let caller = binary::u64le(b_edge, base) as! i64;
+        let callee = binary::u64le(b_edge, base + 8) as! i64;
+        if caller < 0 || caller >= local_to_global.len { continue; }
+        if callee < 0 || callee >= local_to_global.len { continue; }
+        let g_caller = local_to_global[caller];
+        let g_callee = local_to_global[callee];
+        if g_caller == g_callee { continue; }
+        edge_src.push(g_caller as! u32);
+        edge_dst.push(g_callee as! u32);
+        if local_is_test[caller] != 0 {
+            fns[g_callee].test_callers += 1;
+        } else {
+            fns[g_callee].prod_callers += 1;
         }
     }
 
-    // Ingest DT_CALL_EDGE = 12 (6 i64 words = 48 B: caller, callee, file_off, file_len, line, discarded).
-    for t in tabs {
-        if t.id != 12 { continue; }
-        let b = slab[t.off..t.off + t.len];
-        if (b.len % 48) != 0 { return false; }
-        let nrows = b.len / 48;
-        for r in 0..nrows {
-            let caller = binary::u64le(b, r * 48) as! i64;
-            let callee = binary::u64le(b, r * 48 + 8) as! i64;
-            if caller < 0 || caller >= local_to_global.len { continue; }
-            if callee < 0 || callee >= local_to_global.len { continue; }
-            let g_caller = local_to_global[caller];
-            let g_callee = local_to_global[callee];
-            if g_caller == g_callee { continue; }
-            edge_src.push(g_caller as! u32);
-            edge_dst.push(g_callee as! u32);
-            if local_is_test[caller] != 0 {
-                fns[g_callee].test_callers += 1;
-            } else {
-                fns[g_callee].prod_callers += 1;
-            }
-        }
-    }
-
-    // Ingest DT_BODY_NODE = 15 (5 i64 words = 40 B: fn_idx, kind, target_off, target_len, line) for Call(kind=1) todo() stubs.
-    for t in tabs {
-        if t.id != 15 { continue; }
-        let b = slab[t.off..t.off + t.len];
-        if (b.len % 40) != 0 { return false; }
-        let nrows = b.len / 40;
-        for r in 0..nrows {
-            let fi = binary::u64le(b, r * 40) as! i64;
-            let bkind = binary::u64le(b, r * 40 + 8) as! i64;
-            let toff = binary::u64le(b, r * 40 + 16) as! i64;
-            let tlen = binary::u64le(b, r * 40 + 24) as! i64;
-            if bkind != 1 || fi < 0 || fi >= local_to_global.len { continue; }
-            if toff >= 0 && tlen > 0 && toff <= pool.len && tlen <= pool.len - toff {
-                let tgt = pool[toff..toff + tlen];
-                if tgt == "todo" || tgt == "std::todo" {
-                    fns[local_to_global[fi]].has_todo = true;
-                }
+    // Ingest `DT_BODY_NODE` (5 i64 words: fn_idx, kind, target_off, target_len, line) for Call(kind=1) todo() stubs.
+    let bd_row_b = GFTBL_W_BODY_NODE * 8;
+    let n_bd = gftbl_row_count(b_body, GFTBL_W_BODY_NODE);
+    for r in 0..n_bd {
+        let base = r * bd_row_b;
+        let fi = binary::u64le(b_body, base) as! i64;
+        let bkind = binary::u64le(b_body, base + 8) as! i64;
+        let toff = binary::u64le(b_body, base + 16) as! i64;
+        let tlen = binary::u64le(b_body, base + 24) as! i64;
+        if bkind != 1 || fi < 0 || fi >= local_to_global.len { continue; }
+        if toff >= 0 && tlen > 0 && toff <= pool.len && tlen <= pool.len - toff {
+            let tgt = pool[toff..toff + tlen];
+            if tgt == "todo" || tgt == "std::todo" {
+                fns[local_to_global[fi]].has_todo = true;
             }
         }
     }

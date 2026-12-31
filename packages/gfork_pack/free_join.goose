@@ -8,7 +8,7 @@
 //   4. Incremental DBSP $\Delta$-triangle join (`triangle_delta_count`) using the exact same Leapfrog core!
 namespace free_join;
 
-import std;
+import std, sort_simd;
 
 enum JoinStrategy {
     HashJoin,
@@ -267,7 +267,7 @@ fn build_oriented_csr(n_nodes: i64, eu: const u32[:], ev: const u32[:],
         let lo = off_out[u];
         let hi = off_out[u + 1];
         if hi > lo {
-            sort(dst_out[lo..hi]) { x, y => x < y };
+            sort_simd::sort_u32(dst_out[lo..hi]);
             for i in lo..hi {
                 if i == lo || dst_out[i] != dst_out[i - 1] {
                     dst_out[wr] = dst_out[i];

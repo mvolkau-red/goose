@@ -11,13 +11,13 @@ pure inline fn bytes_cmp(a: const u8[:], b: const u8[:]) -> i64 {
 
 // Negative offsets/sizes wrap above every valid slice length. Check the
 // offset before subtracting, so even extreme inputs cannot wrap the range.
-fn range_ok(data: const u8[:], at: i64, size: i64) -> bool {
+pure fn range_ok(data: const u8[:], at: i64, size: i64) -> bool {
     let start = at as! u64;
     start <= data.len as u64 && (size as! u64) <= data.len as u64 - start
 }
 
 // Offset reads return zero/an empty slice and false on an invalid range.
-fn read_bytes(data: const u8[:], at: i64, size: i64) -> const u8[:], bool {
+pure fn read_bytes(data: const u8[:], at: i64, size: i64) -> const u8[:], bool {
     if !range_ok(data, at, size) { return data[..0], false; }
     return data[at..at + size], true;
 }
@@ -44,82 +44,82 @@ pure extern fn f64_of_bits(bits: u64) -> f64 = "gs_f64_from_bits";
 pure extern fn bits_of_f32(v: f32) -> u32 = "gs_f32_to_bits";
 pure extern fn bits_of_f64(v: f64) -> u64 = "gs_f64_to_bits";
 
-fn read_u8(data: const u8[:], at: i64) -> u8, bool {
+pure fn read_u8(data: const u8[:], at: i64) -> u8, bool {
     if !range_ok(data, at, 1) { return 0, false; }
     return data[at], true;
 }
-fn read_i8(data: const u8[:], at: i64) -> i8, bool {
+pure fn read_i8(data: const u8[:], at: i64) -> i8, bool {
     let value, ok = read_u8(data, at);
     return value as! i8, ok;
 }
-fn read_u16le(data: const u8[:], at: i64) -> u16, bool {
+pure fn read_u16le(data: const u8[:], at: i64) -> u16, bool {
     if !range_ok(data, at, 2) { return 0, false; }
     return u16le(data, at), true;
 }
-fn read_i16le(data: const u8[:], at: i64) -> i16, bool {
+pure fn read_i16le(data: const u8[:], at: i64) -> i16, bool {
     let value, ok = read_u16le(data, at);
     return value as! i16, ok;
 }
-fn read_u32le(data: const u8[:], at: i64) -> u32, bool {
+pure fn read_u32le(data: const u8[:], at: i64) -> u32, bool {
     if !range_ok(data, at, 4) { return 0, false; }
     return u32le(data, at), true;
 }
-fn read_i32le(data: const u8[:], at: i64) -> i32, bool {
+pure fn read_i32le(data: const u8[:], at: i64) -> i32, bool {
     let value, ok = read_u32le(data, at);
     return value as! i32, ok;
 }
-fn read_u64le(data: const u8[:], at: i64) -> u64, bool {
+pure fn read_u64le(data: const u8[:], at: i64) -> u64, bool {
     if !range_ok(data, at, 8) { return 0, false; }
     return u64le(data, at), true;
 }
-fn read_i64le(data: const u8[:], at: i64) -> i64, bool {
+pure fn read_i64le(data: const u8[:], at: i64) -> i64, bool {
     let value, ok = read_u64le(data, at);
     return value as! i64, ok;
 }
-fn read_f32le(data: const u8[:], at: i64) -> f32, bool {
+pure fn read_f32le(data: const u8[:], at: i64) -> f32, bool {
     let bits, ok = read_u32le(data, at);
     return f32_of_bits(bits), ok;
 }
-fn read_f64le(data: const u8[:], at: i64) -> f64, bool {
+pure fn read_f64le(data: const u8[:], at: i64) -> f64, bool {
     let bits, ok = read_u64le(data, at);
     return f64_of_bits(bits), ok;
 }
-fn read_u16be(data: const u8[:], at: i64) -> u16, bool {
+pure fn read_u16be(data: const u8[:], at: i64) -> u16, bool {
     if !range_ok(data, at, 2) { return 0, false; }
     return u16be(data, at), true;
 }
-fn read_i16be(data: const u8[:], at: i64) -> i16, bool {
+pure fn read_i16be(data: const u8[:], at: i64) -> i16, bool {
     let value, ok = read_u16be(data, at);
     return value as! i16, ok;
 }
-fn read_u32be(data: const u8[:], at: i64) -> u32, bool {
+pure fn read_u32be(data: const u8[:], at: i64) -> u32, bool {
     if !range_ok(data, at, 4) { return 0, false; }
     return u32be(data, at), true;
 }
-fn read_i32be(data: const u8[:], at: i64) -> i32, bool {
+pure fn read_i32be(data: const u8[:], at: i64) -> i32, bool {
     let value, ok = read_u32be(data, at);
     return value as! i32, ok;
 }
-fn read_u64be(data: const u8[:], at: i64) -> u64, bool {
+pure fn read_u64be(data: const u8[:], at: i64) -> u64, bool {
     if !range_ok(data, at, 8) { return 0, false; }
     return u64be(data, at), true;
 }
-fn read_i64be(data: const u8[:], at: i64) -> i64, bool {
+pure fn read_i64be(data: const u8[:], at: i64) -> i64, bool {
     let value, ok = read_u64be(data, at);
     return value as! i64, ok;
 }
-fn read_f32be(data: const u8[:], at: i64) -> f32, bool {
+pure fn read_f32be(data: const u8[:], at: i64) -> f32, bool {
     let bits, ok = read_u32be(data, at);
     return f32_of_bits(bits), ok;
 }
-fn read_f64be(data: const u8[:], at: i64) -> f64, bool {
+pure fn read_f64be(data: const u8[:], at: i64) -> f64, bool {
     let bits, ok = read_u64be(data, at);
     return f64_of_bits(bits), ok;
 }
 
 // Validate the entire field, then trim at its first NUL (or keep the full
 // width if none). These are bytes: no encoding or padding validation is done.
-fn read_name(data: const u8[:], at: i64, width: i64) -> const u8[:], bool {
+pure fn read_name(data: const u8[:], at: i64, width: i64) -> const u8[:], bool {
     let field, ok = read_bytes(data, at, width);
     if !ok { return field, false; }
     let z = find_byte(field, 0);
@@ -127,7 +127,7 @@ fn read_name(data: const u8[:], at: i64, width: i64) -> const u8[:], bool {
 }
 
 // A variable-width byte string must end in a NUL within this slice.
-fn read_cstring(data: const u8[:], at: i64) -> const u8[:], bool {
+pure fn read_cstring(data: const u8[:], at: i64) -> const u8[:], bool {
     if !range_ok(data, at, 1) { return data[..0], false; }
     let tail = data[at..];
     let size = position(tail, 0);
@@ -137,7 +137,7 @@ fn read_cstring(data: const u8[:], at: i64) -> const u8[:], bool {
 
 // Bounded 64-bit unsigned LEB128 (1..10 bytes); returns value, bytes consumed, ok.
 // Accepts padded encodings up to 10 bytes; rejects truncation and values > u64.max.
-fn read_uleb128(data: const u8[:], at: i64) -> u64, i64, bool {
+pure fn read_uleb128(data: const u8[:], at: i64) -> u64, i64, bool {
     if at < 0 || at >= data.len { return 0, 0, false; }
     let b0 = data[at];
     if b0 < 0x80 { return b0, 1, true; }
@@ -158,7 +158,7 @@ fn read_uleb128(data: const u8[:], at: i64) -> u64, i64, bool {
 
 // Bounded 64-bit signed LEB128 (1..10 bytes); returns value, bytes consumed, ok.
 // Accepts padded encodings up to 10 bytes; rejects truncation and values outside i64.
-fn read_sleb128(data: const u8[:], at: i64) -> i64, i64, bool {
+pure fn read_sleb128(data: const u8[:], at: i64) -> i64, i64, bool {
     if at < 0 || at >= data.len { return 0, 0, false; }
     let b0 = data[at];
     if b0 < 0x80 {
@@ -305,50 +305,37 @@ fn subreader(r: Reader&, size: i64) -> Reader, bool {
     return reader(data), ok;
 }
 
-// Writes append to out, the inverse of the reads: the le writes put the least
-// significant byte first, the be writes the most significant.
-fn write_u8(out: u8[>..]&, v: u8) { out.push(v); }
-fn write_i8(out: u8[>..]&, v: i8) { out.push(v as! u8); }
-fn write_u16le(out: u8[>..]&, v: u16) {
-    var b: u8[2] = [v as! u8, (v >> 8) as! u8];
-    out.append(b[..]);
+// Writes append to out via direct word stores (zero stack array + append overhead!).
+inline fn write_u8(out: u8[>..]&, v: u8) { out.push(v); }
+inline fn write_i8(out: u8[>..]&, v: i8) { out.push(v as! u8); }
+inline fn write_u16le(out: u8[>..]&, v: u16) {
+    let p = out.len; out.resize(p + 2, 0);
+    out[p] = v as! u8; out[p + 1] = (v >> 8) as! u8;
 }
-fn write_i16le(out: u8[>..]&, v: i16) { write_u16le(out, v as! u16); }
-fn write_u32le(out: u8[>..]&, v: u32) {
-    var b: u8[4] = [v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8];
-    out.append(b[..]);
+inline fn write_i16le(out: u8[>..]&, v: i16) { write_u16le(out, v as! u16); }
+inline fn write_u32le(out: u8[>..]&, v: u32) {
+    let p = out.len; out.resize(p + 4, 0);
+    store_le32(out[..], p, v);
 }
-fn write_i32le(out: u8[>..]&, v: i32) { write_u32le(out, v as! u32); }
-fn write_u64le(out: u8[>..]&, v: u64) {
-    var b: u8[8] = [
-        v as! u8, (v >> 8) as! u8, (v >> 16) as! u8, (v >> 24) as! u8,
-        (v >> 32) as! u8, (v >> 40) as! u8, (v >> 48) as! u8, (v >> 56) as! u8,
-    ];
-    out.append(b[..]);
+inline fn write_i32le(out: u8[>..]&, v: i32) { write_u32le(out, v as! u32); }
+inline fn write_u64le(out: u8[>..]&, v: u64) {
+    let p = out.len; out.resize(p + 8, 0);
+    store_le64(out[..], p, v);
 }
-fn write_i64le(out: u8[>..]&, v: i64) { write_u64le(out, v as! u64); }
-fn write_f32le(out: u8[>..]&, v: f32) { write_u32le(out, bits_of_f32(v)); }
-fn write_f64le(out: u8[>..]&, v: f64) { write_u64le(out, bits_of_f64(v)); }
-fn write_u16be(out: u8[>..]&, v: u16) {
-    var b: u8[2] = [(v >> 8) as! u8, v as! u8];
-    out.append(b[..]);
+inline fn write_i64le(out: u8[>..]&, v: i64) { write_u64le(out, v as! u64); }
+inline fn write_f32le(out: u8[>..]&, v: f32) { write_u32le(out, bits_of_f32(v)); }
+inline fn write_f64le(out: u8[>..]&, v: f64) { write_u64le(out, bits_of_f64(v)); }
+inline fn write_u16be(out: u8[>..]&, v: u16) {
+    let p = out.len; out.resize(p + 2, 0);
+    out[p] = (v >> 8) as! u8; out[p + 1] = v as! u8;
 }
-fn write_i16be(out: u8[>..]&, v: i16) { write_u16be(out, v as! u16); }
-fn write_u32be(out: u8[>..]&, v: u32) {
-    var b: u8[4] = [(v >> 24) as! u8, (v >> 16) as! u8, (v >> 8) as! u8, v as! u8];
-    out.append(b[..]);
-}
-fn write_i32be(out: u8[>..]&, v: i32) { write_u32be(out, v as! u32); }
-fn write_u64be(out: u8[>..]&, v: u64) {
-    var b: u8[8] = [
-        (v >> 56) as! u8, (v >> 48) as! u8, (v >> 40) as! u8, (v >> 32) as! u8,
-        (v >> 24) as! u8, (v >> 16) as! u8, (v >> 8) as! u8, v as! u8,
-    ];
-    out.append(b[..]);
-}
-fn write_i64be(out: u8[>..]&, v: i64) { write_u64be(out, v as! u64); }
-fn write_f32be(out: u8[>..]&, v: f32) { write_u32be(out, bits_of_f32(v)); }
-fn write_f64be(out: u8[>..]&, v: f64) { write_u64be(out, bits_of_f64(v)); }
+inline fn write_i16be(out: u8[>..]&, v: i16) { write_u16be(out, v as! u16); }
+inline fn write_u32be(out: u8[>..]&, v: u32) { write_u32le(out, byte_swap(v)); }
+inline fn write_i32be(out: u8[>..]&, v: i32) { write_u32be(out, v as! u32); }
+inline fn write_u64be(out: u8[>..]&, v: u64) { write_u64le(out, byte_swap(v)); }
+inline fn write_i64be(out: u8[>..]&, v: i64) { write_u64be(out, v as! u64); }
+inline fn write_f32be(out: u8[>..]&, v: f32) { write_u32be(out, bits_of_f32(v)); }
+inline fn write_f64be(out: u8[>..]&, v: f64) { write_u64be(out, bits_of_f64(v)); }
 
 // ---- Stage 36B: Zero-temp linear length-prefix PatchScope (Axiom A1) ----
 // Reserves a fixed 4-byte or 8-byte length prefix directly in `out`, then patches
@@ -360,12 +347,9 @@ sealed struct PatchScope {
     start: i64,
 }
 
-fn put_u32be(dst: u8[:], off: i64, v: u32) {
+inline fn put_u32be(dst: u8[:], off: i64, v: u32) {
     assert(off >= 0 && off <= dst.len - 4);
-    dst[off] = (v >> 24) as! u8;
-    dst[off + 1] = (v >> 16) as! u8;
-    dst[off + 2] = (v >> 8) as! u8;
-    dst[off + 3] = v as! u8;
+    store_le32(dst, off, byte_swap(v));
 }
 
 trusted fn open_u32_scope(out: u8[>..]&) -> linear PatchScope {

@@ -635,7 +635,7 @@ fn write_soa_inner<R>(rows: const R[>..]&, use_zstd: bool, as_file: bool) -> u8[
         else const if same<FTy, u64> { types.push(gfork_columns::ColType.U64); }
         else const if same<FTy, f32> { types.push(gfork_columns::ColType.F32); }
         else const if same<FTy, f64> { types.push(gfork_columns::ColType.F64); }
-        else const if same<FTy, u128> { types.push(gfork_columns::ColType.Dec128); }
+        else const if same<FTy, U128> { types.push(gfork_columns::ColType.Dec128); }
         else const if same<FTy, const u8[:]> { types.push(gfork_columns::ColType.Str); }
         else { #assert false, "arrow_ipc::write_soa<R>: unsupported field type"; }
     }
@@ -664,46 +664,44 @@ fn write_soa_inner<R>(rows: const R[>..]&, use_zstd: bool, as_file: bool) -> u8[
             for r in 0..nrows { if rows[r].A { raw[r >> 3] |= (1 as u8) << ((r & 7) as! u8); } }
             bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
         } else const if same<FTy, i32> {
-            raw.clear();
-            for r in 0..nrows { binary::write_i32le(raw, rows[r].A); }
+            raw.resize(nrows * 4, 0);
+            for r in 0..nrows { store_le32(raw[..], r * 4, rows[r].A as! u32); }
             bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
         } else const if same<FTy, u32> {
-            raw.clear();
-            for r in 0..nrows { binary::write_u32le(raw, rows[r].A); }
+            raw.resize(nrows * 4, 0);
+            for r in 0..nrows { store_le32(raw[..], r * 4, rows[r].A); }
             bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
         } else const if same<FTy, i64> {
-            raw.clear();
-            for r in 0..nrows { binary::write_i64le(raw, rows[r].A); }
+            raw.resize(nrows * 8, 0);
+            for r in 0..nrows { store_le64(raw[..], r * 8, rows[r].A as! u64); }
             bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
         } else const if same<FTy, u64> {
-            raw.clear();
-            for r in 0..nrows { binary::write_u64le(raw, rows[r].A); }
+            raw.resize(nrows * 8, 0);
+            for r in 0..nrows { store_le64(raw[..], r * 8, rows[r].A); }
             bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
         } else const if same<FTy, f32> {
-            raw.clear();
-            for r in 0..nrows { binary::write_f32le(raw, rows[r].A); }
+            raw.resize(nrows * 4, 0);
+            for r in 0..nrows { store_le32(raw[..], r * 4, binary::bits_of_f32(rows[r].A)); }
             bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
         } else const if same<FTy, f64> {
-            raw.clear();
-            for r in 0..nrows { binary::write_f64le(raw, rows[r].A); }
+            raw.resize(nrows * 8, 0);
+            for r in 0..nrows { store_le64(raw[..], r * 8, binary::bits_of_f64(rows[r].A)); }
             bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
-        } else const if same<FTy, u128> {
-            raw.clear();
-            var tmp16: u8[16] = [0; 16];
+        } else const if same<FTy, U128> {
+            raw.resize(nrows * 16, 0);
             for r in 0..nrows {
                 let v = rows[r].A;
-                binary::put_u64le(tmp16[..], 0, v as! u64);
-                binary::put_u64le(tmp16[..], 8, (v >> 64) as! u64);
-                raw.append(tmp16[..]);
+                store_le64(raw[..], r * 16, v.lo);
+                store_le64(raw[..], r * 16 + 8, v.hi);
             }
             bufs.push(push_body_buf(body, raw[..], use_zstd, zws, comp));
         } else const if same<FTy, const u8[:]> {
-            offs.clear();
+            offs.resize((nrows + 1) * 4, 0);
             data.clear();
-            binary::write_i32le(offs, 0);
+            store_le32(offs[..], 0, 0);
             for r in 0..nrows {
                 data.append(rows[r].A);
-                binary::write_i32le(offs, data.len as! i32);
+                store_le32(offs[..], (r + 1) * 4, data.len as! u32);
             }
             bufs.push(push_body_buf(body, offs[..], use_zstd, zws, comp));
             bufs.push(push_body_buf(body, data[..], use_zstd, zws, comp));
@@ -745,7 +743,7 @@ fn write_cols_inner<S>(cols: const S&, use_zstd: bool, as_file: bool) -> u8[>..]
         else const if same<FTy, u64[>..]> || same<FTy, const u64[:]> || same<FTy, u64[:]> { types.push(gfork_columns::ColType.U64); }
         else const if same<FTy, f32[>..]> || same<FTy, const f32[:]> || same<FTy, f32[:]> { types.push(gfork_columns::ColType.F32); }
         else const if same<FTy, f64[>..]> || same<FTy, const f64[:]> || same<FTy, f64[:]> { types.push(gfork_columns::ColType.F64); }
-        else const if same<FTy, u128[>..]> || same<FTy, const u128[:]> || same<FTy, u128[:]> { types.push(gfork_columns::ColType.Dec128); }
+        else const if same<FTy, U128[>..]> || same<FTy, const U128[:]> || same<FTy, U128[:]> { types.push(gfork_columns::ColType.Dec128); }
         else { #assert false, "arrow_ipc::write_cols<S>: unsupported column type"; }
     }
     if nrows < 0 { nrows = 0; }

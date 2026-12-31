@@ -1,6 +1,7 @@
 // Stage 36B Track 3: Native TLA+ Fast Audit, Query (eval/step/blame/reach/graph),
 // Init-Core conflict extraction, and AST Mutation engine shared by `tlc.goose` & `packages/gfork_tla/`.
 import std;
+import sort_simd;
 import os;
 import json;
 import vals;
@@ -652,7 +653,7 @@ fn run_fast_audit_json() {
             }
             loo_hashes.push(h);
         }
-        loo_hashes.sort();
+        sort_simd::sort_u64(loo_hashes[..]);
         var uniq: i64 = 0;
         for i in 0..loo_hashes.len {
             if i == 0 || loo_hashes[i] != loo_hashes[i - 1] { uniq += 1; }
@@ -1873,7 +1874,7 @@ fn synthesize_and_apply_partial_retain(var_name: const u8[:]) -> bool {
 // ---- Stage 48A (`CP-168b`): Zero-BFS `tla_sts1` Survivor Equivalence Probes ----
 fn compute_fps_set_sig(fps: u64[>..]&) -> u64, u64, i64 {
     if fps.len == 0 { return 0, 0, 0; }
-    sort(fps[..]);
+    sort_simd::sort_u64(fps[..]);
     var h1: u64 = 14695981039346656037;
     var h2: u64 = 0x9e3779b97f4a7c15;
     var cnt: i64 = 0;

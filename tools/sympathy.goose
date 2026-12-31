@@ -207,32 +207,16 @@ fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
                       "--format=slab"], slab, err);
     if rc != 0 || slab.len < 48 { return false; }
     let dig = blake3::hash(slab[40..]);
-    var pool_off: i64 = 0;
-    var pool_len: i64 = 0;
-    var tabs: GftblTable[>..] = [];
-    if !gftbl_parse_slab(slab[..], dig, pool_off, pool_len, tabs) { return false; }
-    let pool = slab[pool_off..pool_off + pool_len];
-
-    var o_lays:  i64 = 0; var l_lays:  i64 = 0;
-    var o_flays: i64 = 0; var l_flays: i64 = 0;
-    var o_notes: i64 = 0; var l_notes: i64 = 0;
-    var o_flds:  i64 = 0; var l_flds:  i64 = 0;
-    var o_facc:  i64 = 0; var l_facc:  i64 = 0;
-    var o_fns:   i64 = 0; var l_fns:   i64 = 0;
-    for t in tabs {
-        if t.id == DT_LAYOUT { if (t.len % (5 * 8)) != 0 { return false; } o_lays = t.off; l_lays = t.len; }
-        else if t.id == DT_FIELD_LAYOUT { if (t.len % (7 * 8)) != 0 { return false; } o_flays = t.off; l_flays = t.len; }
-        else if t.id == DT_NOTE { if (t.len % (9 * 8)) != 0 { return false; } o_notes = t.off; l_notes = t.len; }
-        else if t.id == DT_FIELD { if (t.len % (9 * 8)) != 0 { return false; } o_flds = t.off; l_flds = t.len; }
-        else if t.id == DT_FIELD_ACCESS { if (t.len % (7 * 8)) != 0 { return false; } o_facc = t.off; l_facc = t.len; }
-        else if t.id == DT_FN { if (t.len % (6 * 8)) != 0 { return false; } o_fns = t.off; l_fns = t.len; }
-    }
-    let t_lays  = slab[o_lays..o_lays + l_lays];
-    let t_flays = slab[o_flays..o_flays + l_flays];
-    let t_notes = slab[o_notes..o_notes + l_notes];
-    let t_flds  = slab[o_flds..o_flds + l_flds];
-    let t_facc  = slab[o_facc..o_facc + l_facc];
-    let t_fns   = slab[o_fns..o_fns + l_fns];
+    var gs = GftblSlab {};
+    if !gftbl_load_slab(slab[..], dig, gs) { return false; }
+    let pool = gftbl_pool(slab[..], gs);
+    let t_lays,  ok_l  = gftbl_tab(slab[..], gs, DT_LAYOUT, GFTBL_W_LAYOUT);
+    let t_flays, ok_fl = gftbl_tab(slab[..], gs, DT_FIELD_LAYOUT, GFTBL_W_FIELD_LAYOUT);
+    let t_notes, ok_n  = gftbl_tab(slab[..], gs, DT_NOTE, GFTBL_W_NOTE);
+    let t_flds,  ok_fd = gftbl_tab(slab[..], gs, DT_FIELD, GFTBL_W_FIELD);
+    let t_facc,  ok_fa = gftbl_tab(slab[..], gs, DT_FIELD_ACCESS, GFTBL_W_FIELD_ACCESS);
+    let t_fns,   ok_fn = gftbl_tab(slab[..], gs, DT_FN, GFTBL_W_FN);
+    if !ok_l || !ok_fl || !ok_n || !ok_fd || !ok_fa || !ok_fn { return false; }
 
     // Build O(1) collision-free index over `DT_FN` and `DT_LAYOUT` once!
     var fn_heads = dictionary<u64, i64> {};

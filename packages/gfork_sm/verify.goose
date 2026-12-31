@@ -3,7 +3,7 @@
 // Strictly 1 cone (`std, comptime, core`): ZERO web/storage/ML/prism/opt imports!
 namespace sm;
 
-import std, comptime, core, spec, blake3, csr;
+import std, comptime, core, spec, blake3, csr, sort_simd, trace_ir, sim;
 
 // Zero-alloc 2-pass namespace-local-first alias lookup via `decl_aliases()` (never shadowed by root aliases!).
 fn ct_resolve_alias(pool: const u8[:], aliases: const DeclAlias[:], scope_owner: const u8[:],
@@ -834,7 +834,7 @@ fn sm_populate_transition_csr(n_phases: i64, n_cmds: i64, src_ph: const i64[:], 
         row_tmp.clear();
         let sl = csr::slice_get(raw, cell);
         for v in sl { row_tmp.push(v); }
-        if row_tmp.len > 1 { sort(row_tmp[..]) { a, b => a < b }; }
+        if row_tmp.len > 1 { sort_simd::sort_u32(row_tmp[..]); }
         for k in 0..row_tmp.len {
             if k == 0 || row_tmp[k] != row_tmp[k - 1] {
                 csr::slice_push_elem(out_csr, row_tmp[k]);
@@ -948,4 +948,30 @@ fn classify_step_iconfluence(spec: StepAlgebraSpec) -> VerifiedStepMeta {
     format(buf, "gfork.iconfluence.v1|", spec.op_name_hash, "|", out.can_elide_vsr, "|", out.use_escrow);
     blake3::hash_into(buf[..], out.proof_digest);
     return out;
+}
+
+// Stage 53C (`53C-PERF-ON-FLOOR`): Causal pre-`ddmin` trace shrinker.
+// Runs O(N + E) backward causal CSR cone (`trace_ir::causal_slice_to`) to discard unrelated trace
+// events BEFORE `sim::shrink_ops_ddmin`, falling back safely to the full index range if causal edges
+// are incomplete (`check_pass` returns `true` = PASS / no failure, `false` = BUG reproduced).
+fn sm_shrink_trace_causal<Run: fn(const i64[:]) -> bool>(
+    log: const trace_ir::TraceLog&, target_idx: i64, out_idxs: i64[>..]&
+) -> bool {
+    out_idxs.clear();
+    let n = trace_ir::event_count(log);
+    if n <= 0 || target_idx < 0 || target_idx >= n { return false; }
+    var cone: i64[>..] = [];
+    let c_len = trace_ir::causal_slice_to(log, target_idx, cone);
+    if c_len > 0 && !Run(cone[..]) {
+        let ok = sim::shrink_ops_ddmin(cone[..], out_idxs) { cand => Run(cand) };
+        if !ok { out_idxs.clear(); }
+        return ok;
+    }
+    if c_len == n { return false; }
+    var full: i64[>..] = [];
+    full.resize(n, 0);
+    for i in 0..n { full[i] = i; }
+    let ok = sim::shrink_ops_ddmin(full[..], out_idxs) { cand => Run(cand) };
+    if !ok { out_idxs.clear(); }
+    return ok;
 }

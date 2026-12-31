@@ -122,19 +122,16 @@ pure fn build_rule_bloom(fields: const csr::CsrBytes&) -> u64 {
     return mask;
 }
 
-// 53C-CAUSAL-CEX-V2: Shared zero-hand-lexer `GFTBLv1\0` slab reflection helper (`goose query tables --format=slab`).
+// 53C-CAUSAL-CEX-V2 + 53C-PERF-ON-FLOOR: Shared indexed `GFTBLv1\0` slab reflection helper (`goose query tables --format=slab`).
 fn query_target_slab(gbin: const u8[:], target: const u8[:], tables_arg: const u8[:],
-                     slab_out: u8[>..]&, pool_off: i64&, pool_len: i64&,
-                     tabs_out: GftblTable[>..]&) -> bool {
+                     slab_out: u8[>..]&, gs_out: GftblSlab&) -> bool {
     slab_out.clear();
-    tabs_out.clear();
-    pool_off = 0;
-    pool_len = 0;
+    gs_out = GftblSlab {};
     let r = proc::run([gbin, "query", "tables", target, tables_arg, "--format=slab"], "", "", 10000);
     if r.code != 0 || r.out.len < 48 { return false; }
     slab_out.append(r.out[..]);
     let dig = blake3::hash(slab_out[40..]);
-    return gftbl_parse_slab(slab_out[..], dig, pool_off, pool_len, tabs_out);
+    return gftbl_load_slab(slab_out[..], dig, gs_out);
 }
 
 fn load_default_scrub_rules(fields: csr::CsrBytes&, kinds: u8[>..]&) {
@@ -193,22 +190,14 @@ fn load_scrub_rules(target_path: const u8[:], fields: csr::CsrBytes&, kinds: u8[
     var gbin: u8[>..] = [];
     resolve_goose_bin(gbin);
     var slab: u8[>..] = [];
-    var pool_off: i64 = 0;
-    var pool_len: i64 = 0;
-    var tabs: GftblTable[>..] = [];
-    if !query_target_slab(gbin[..], target_path, "--table=fields,notes",
-                          slab, pool_off, pool_len, tabs) {
+    var gs = GftblSlab {};
+    if !query_target_slab(gbin[..], target_path, "--table=fields,notes", slab, gs) {
         return false;
     }
-    let pool = slab[pool_off..pool_off + pool_len];
-    var o_notes: i64 = 0; var l_notes: i64 = 0;
-    var o_flds:  i64 = 0; var l_flds:  i64 = 0;
-    for t in tabs {
-        if t.id == DT_NOTE { if (t.len % (9 * 8)) != 0 { return false; } o_notes = t.off; l_notes = t.len; }
-        else if t.id == DT_FIELD { if (t.len % (9 * 8)) != 0 { return false; } o_flds = t.off; l_flds = t.len; }
-    }
-    let t_notes = slab[o_notes..o_notes + l_notes];
-    let t_flds  = slab[o_flds..o_flds + l_flds];
+    let pool = gftbl_pool(slab[..], gs);
+    let t_notes, ok_n = gftbl_tab(slab[..], gs, DT_NOTE, GFTBL_W_NOTE);
+    let t_flds, ok_f  = gftbl_tab(slab[..], gs, DT_FIELD, GFTBL_W_FIELD);
+    if !ok_n || !ok_f { return false; }
 
     // Collect `#secret`/`#pii` note owners once, then match direct fields, whole structs, whole enums & variants!
     var sens_own:  (const u8[:])[>..] = [];
@@ -842,54 +831,6 @@ pure fn utf8_trunc(s: const u8[:], max_b: i64) -> const u8[:] {
     return s[..n];
 }
 
-// Read-only BLAKE3-deduped `.gfork/mem/inbox/` FRICTION emitter (never overwrites `.gfork/sdlc.jsonl`).
-// todo: @clean hoist shared helper into `gfork_mem::sdlc_emit_friction_dedup` when touching `packages/gfork_mem/`.
-fn emit_replay_friction_dedup(root_dir: const u8[:], axis: const u8[:], kind: const u8[:],
-                              target: const u8[:], detail: const u8[:], out_id: u8[>..]&) -> bool {
-    out_id.clear();
-    var mat: u8[>..] = [];
-    format(mat, axis, "|", kind, "|", target, "|", detail);
-    let dig = blake3::hash(mat[..]);
-    out_id.append("friction:verif:");
-    hex_append_bytes(dig[..6], out_id);
-    var needle: u8[>..] = [];
-    format(needle, "\"id\":\"", out_id[..], "\"");
-    var log_p: u8[>..] = [];
-    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
-    var raw: u8[>..] = [];
-    if file_exists(log_p[..]) && read_file(log_p[..], raw) && find(raw[..], needle[..]) >= 0 {
-        return false;
-    }
-    var inbox_d: u8[>..] = [];
-    fs::join(inbox_d, root_dir, ".gfork/mem/inbox");
-    var fl: u8[>..] = [];
-    var dup = false;
-    if list_dir(inbox_d[..], fl) {
-        each_split(fl[..], '\n') { nm_raw =>
-            if !dup {
-                let nm = trim(nm_raw);
-                if ends_with(nm, ".ev.jsonl") {
-                    var fp: u8[>..] = []; fs::join(fp, inbox_d[..], nm);
-                    var fb: u8[>..] = [];
-                    if read_file(fp[..], fb) && find(fb[..], needle[..]) >= 0 { dup = true; }
-                }
-            }
-        };
-    }
-    if dup { return false; }
-    var ev = gfork_mem::SdlcEvent {};
-    ev.kind.append("FRICTION");
-    ev.id.append(out_id[..]);
-    ev.status.append("PROPOSED");
-    ev.actor.append("replay");
-    ev.tier.append("verifier");
-    ev.hlc = gfork_mem::sdlc_now_ms();
-    format(ev.title, "[", axis, "] ", kind, " on ", target);
-    format(ev.summary, kind, " (", axis, ", ", target, "): ", utf8_trunc(detail, 240));
-    var eh: u8[>..] = [];
-    return gfork_mem::sdlc_emit_inbox(root_dir, ev, eh);
-}
-
 // Writes a validated raw JSON value for `tlc --trace`: keeps i64 integers verbatim and quotes
 // floats / `u64 > i64::MAX` (e.g. `latency_ms`, high-bit `trace_id`) as strings so `tlc` `jread_val` accepts them!
 fn write_tla_raw_val(jw: json::Writer&, raw_val: const u8[:]) {
@@ -1282,9 +1223,7 @@ fn confirm_z3_cex_file(verdict_path: const u8[:], target_override: const u8[:],
     // Cache `GFTBLv1\0` slab per target source file across multiple failure rows in one verdict JSON!
     var slab_path: u8[>..] = [];
     var slab_buf:  u8[>..] = [];
-    var slab_poff: i64 = 0;
-    var slab_plen: i64 = 0;
-    var slab_tabs: GftblTable[>..] = [];
+    var slab_gs = GftblSlab {};
     var slab_ok = false;
     json::write_array(jw) {
         json::each_member_decoded(r) { topk =>
@@ -1349,21 +1288,13 @@ fn confirm_z3_cex_file(verdict_path: const u8[:], target_override: const u8[:],
                         if slab_path[..] != src_path {
                             slab_path.clear();
                             slab_path.append(src_path);
-                            slab_ok = query_target_slab(gb, src_path, "--table=fns,params",
-                                                        slab_buf, slab_poff, slab_plen, slab_tabs);
+                            slab_ok = query_target_slab(gb, src_path, "--table=fns,params", slab_buf, slab_gs);
                         }
                         if slab_ok {
-                            let pool = slab_buf[slab_poff..slab_poff + slab_plen];
-                            var o_fns: i64 = 0; var l_fns: i64 = 0;
-                            var o_par: i64 = 0; var l_par: i64 = 0;
-                            var widths_ok = true;
-                            for t in slab_tabs {
-                                if t.id == DT_FN { if (t.len % (6 * 8)) != 0 { widths_ok = false; } o_fns = t.off; l_fns = t.len; }
-                                else if t.id == DT_PARAM { if (t.len % (6 * 8)) != 0 { widths_ok = false; } o_par = t.off; l_par = t.len; }
-                            }
-                            let t_fns    = slab_buf[o_fns..o_fns + l_fns];
-                            let t_params = slab_buf[o_par..o_par + l_par];
-                            if widths_ok {
+                            let pool = gftbl_pool(slab_buf[..], slab_gs);
+                            let t_fns, ok_fns    = gftbl_tab(slab_buf[..], slab_gs, DT_FN, GFTBL_W_FN);
+                            let t_params, ok_par = gftbl_tab(slab_buf[..], slab_gs, DT_PARAM, GFTBL_W_PARAM);
+                            if ok_fns && ok_par {
                                 let mfi = find_pure_fn_params_from_slab(
                                     pool, t_fns, t_params, src_path, call_fn[..], f_line, pnames, ptypes);
                                 if mfi >= 0 {
@@ -1671,18 +1602,12 @@ fn run_selftest() -> bool {
     var gbin_st: u8[>..] = [];
     resolve_goose_bin(gbin_st);
     var st_slab: u8[>..] = [];
-    var st_poff: i64 = 0; var st_plen: i64 = 0;
-    var st_tabs: GftblTable[>..] = [];
-    assert(query_target_slab(gbin_st[..], st_src[..], "--table=fns,params", st_slab, st_poff, st_plen, st_tabs));
-    let st_pool = st_slab[st_poff..st_poff + st_plen];
-    var o_sfns: i64 = 0; var l_sfns: i64 = 0;
-    var o_spar: i64 = 0; var l_spar: i64 = 0;
-    for t in st_tabs {
-        if t.id == DT_FN { o_sfns = t.off; l_sfns = t.len; }
-        else if t.id == DT_PARAM { o_spar = t.off; l_spar = t.len; }
-    }
-    let st_tfns = st_slab[o_sfns..o_sfns + l_sfns];
-    let st_tpar = st_slab[o_spar..o_spar + l_spar];
+    var st_gs = GftblSlab {};
+    assert(query_target_slab(gbin_st[..], st_src[..], "--table=fns,params", st_slab, st_gs));
+    let st_pool = gftbl_pool(st_slab[..], st_gs);
+    let st_tfns, ok_sf = gftbl_tab(st_slab[..], st_gs, DT_FN, GFTBL_W_FN);
+    let st_tpar, ok_sp = gftbl_tab(st_slab[..], st_gs, DT_PARAM, GFTBL_W_PARAM);
+    assert(ok_sf && ok_sp);
     var pns = csr::CsrBytes {};
     var pts = csr::CsrBytes {};
     let mfi_f = find_pure_fn_params_from_slab(st_pool, st_tfns, st_tpar, st_src[..], "f", 4, pns, pts);
@@ -1720,8 +1645,8 @@ fn run_selftest() -> bool {
     let _ = fs::make_dirs(ftmp[..]);
     var fid1: u8[>..] = [];
     var fid2: u8[>..] = [];
-    let ok_f1 = emit_replay_friction_dedup(ftmp[..], "tla", "IMPL_BUG", "spec.tla", "step 1", fid1);
-    let ok_f2 = emit_replay_friction_dedup(ftmp[..], "tla", "IMPL_BUG", "spec.tla", "step 1", fid2);
+    let ok_f1 = gfork_mem::sdlc_emit_friction_dedup(ftmp[..], "tla", "IMPL_BUG", "spec.tla", "step 1", fid1);
+    let ok_f2 = gfork_mem::sdlc_emit_friction_dedup(ftmp[..], "tla", "IMPL_BUG", "spec.tla", "step 1", fid2);
     let _ = fs::remove_tree(ftmp[..]);
     assert(ok_f1 && !ok_f2 && fid1[..] == fid2[..] && starts_with(fid1[..], "friction:verif:"));
 
@@ -1869,7 +1794,7 @@ fn main() {
         var fid: u8[>..] = [];
         var fric_emitted = false;
         if cfg.log_friction && (verdict[..] == "IMPL_BUG" || verdict[..] == "SPEC_BUG") {
-            fric_emitted = emit_replay_friction_dedup(friction_root[..], "tla", verdict[..], tla_spec[..], detail[..], fid);
+            fric_emitted = gfork_mem::sdlc_emit_friction_dedup(friction_root[..], "tla", verdict[..], tla_spec[..], detail[..], fid);
         }
         var rcpt_t: u8[>..] = [];
         var jw_t = json::Writer { out: rcpt_t, indent: 0 };
@@ -1907,7 +1832,7 @@ fn main() {
             var zdet: u8[>..] = [];
             format(zdet, "confirmed=", n_conf);
             let tgt_lbl = if target_path.len > 0 { target_path[..] } else { confirm_z3_path[..] };
-            fric_emitted = emit_replay_friction_dedup(friction_root[..], "static", "CONFIRMED_IMPL_BUG", tgt_lbl, zdet[..], fid);
+            fric_emitted = gfork_mem::sdlc_emit_friction_dedup(friction_root[..], "static", "CONFIRMED_IMPL_BUG", tgt_lbl, zdet[..], fid);
         }
         var rcpt_z: u8[>..] = [];
         var jw_z = json::Writer { out: rcpt_z, indent: 0 };
@@ -2175,7 +2100,7 @@ fn main() {
         let ftgt = if tla_spec.len > 0 { tla_spec[..] } else if branch.len > 0 { branch[..] } else { wal_path[..] };
         var fdet: u8[>..] = [];
         format(fdet, "ops_min=", min_ops.len, " ", tla_det[..]);
-        fric_emitted = emit_replay_friction_dedup(friction_root[..], "sim", fkind, ftgt, fdet[..], fric_id);
+        fric_emitted = gfork_mem::sdlc_emit_friction_dedup(friction_root[..], "sim", fkind, ftgt, fdet[..], fric_id);
     }
 
     var rcpt_j: u8[>..] = [];

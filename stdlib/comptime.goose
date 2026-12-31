@@ -1171,6 +1171,60 @@ fn gftbl_parse_slab(slab: const u8[:], payload_digest: const u8[32]&,
     return true;
 }
 
+// Stage 53C (`53C-PERF-ON-FLOOR`): Indexed O(1) `GFTBLv1\0` slab view eliminating per-tool
+// `for t in tabs { if t.id == ... }` table-dispatch loops and duplicate stride-validation boilerplate.
+struct GftblSlab {
+    pool_off: i64     = 0,
+    pool_len: i64     = 0,
+    tab_off:  i64[32] = [0; 32],
+    tab_len:  i64[32] = [0; 32],
+    present:  u32     = 0,
+}
+
+fn gftbl_load_slab(slab: const u8[:], payload_digest: const u8[32]&, out: GftblSlab&) -> bool {
+    out = GftblSlab {};
+    var po: i64 = 0;
+    var pl: i64 = 0;
+    var tabs: GftblTable[>..] = [];
+    if !gftbl_parse_slab(slab, payload_digest, po, pl, tabs) { return false; }
+    out.pool_off = po;
+    out.pool_len = pl;
+    for t in tabs {
+        let tid = t.id as i64;
+        if tid >= 32 { out = GftblSlab {}; return false; }
+        let bit = (1 as u32) << (tid as! u32);
+        if (out.present & bit) != 0 { out = GftblSlab {}; return false; }
+        out.tab_off[tid] = t.off;
+        out.tab_len[tid] = t.len;
+        out.present |= bit;
+    }
+    return true;
+}
+
+pure inline fn gftbl_pool(slab: const u8[:], gs: const GftblSlab&) -> const u8[:] {
+    if gs.pool_off < 0 || gs.pool_len < 0 || gs.pool_off > slab.len || gs.pool_len > slab.len - gs.pool_off {
+        return slab[0..0];
+    }
+    return slab[gs.pool_off..gs.pool_off + gs.pool_len];
+}
+
+pure inline fn gftbl_has_tab(gs: const GftblSlab&, dt: i64) -> bool {
+    if dt < 0 || dt >= 32 { return false; }
+    return ((gs.present >> (dt as! u32)) & 1) != 0;
+}
+
+// Returns `(slice, ok)` for table `dt` validated against `stride_w * 8` byte alignment and `slab` bounds.
+// Missing table returns `(empty, true)`; misaligned or out-of-bounds table returns `(empty, false)`.
+pure inline fn gftbl_tab(slab: const u8[:], gs: const GftblSlab&, dt: i64, stride_w: i64 = 1) -> const u8[:], bool {
+    if dt < 0 || dt >= 32 || stride_w <= 0 || stride_w > 1048576 { return slab[0..0], false; }
+    let ln = gs.tab_len[dt];
+    if ln == 0 { return slab[0..0], true; }
+    let off = gs.tab_off[dt];
+    if off < 0 || ln < 0 || off > slab.len || ln > slab.len - off { return slab[0..0], false; }
+    if (ln % (stride_w * 8)) != 0 { return slab[0..0], false; }
+    return slab[off..off + ln], true;
+}
+
 pure inline fn gftbl_i64(tab: const u8[:], word_idx: i64) -> i64 {
     return load_le64(tab, word_idx * 8) as! i64;
 }
@@ -1192,6 +1246,14 @@ const GFTBL_W_NOTE:         i64 = 9;
 const GFTBL_W_LAYOUT:       i64 = 5;
 const GFTBL_W_FIELD_LAYOUT: i64 = 7;
 const GFTBL_W_FIELD_ACCESS: i64 = 7;
+const GFTBL_W_CALL_EDGE:    i64 = 6;
+const GFTBL_W_EFFECT:       i64 = 7;
+const GFTBL_W_BODY_NODE:    i64 = 5;
+
+const GFTBL_DT_FN:          i64 = 7;
+const GFTBL_DT_CALL_EDGE:   i64 = 12;
+const GFTBL_DT_EFFECT:      i64 = 13;
+const GFTBL_DT_BODY_NODE:   i64 = 15;
 
 pure inline fn gftbl_row_count(tab: const u8[:], stride_w: i64) -> i64 {
     if stride_w <= 0 { return 0; }

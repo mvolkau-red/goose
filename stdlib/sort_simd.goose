@@ -82,32 +82,32 @@ simd fn compact_f32(src: const f32[:], mask: const u64[:], dst: f32[:]) -> i64 {
     return out_n;
 }
 
-simd fn compact_u64(src: const u64[:], mask: const u64[:], dst: u64[:]) -> i64 {
+simd fn compact_i32(src: const i32[:], mask: const u64[:], dst: i32[:]) -> i64 {
     let n = src.len;
     if n == 0 || dst.len == 0 { return 0; }
     var out_n: i64 = 0;
     var i: i64 = 0;
-    while i + 4 <= n && out_n + 4 <= dst.len {
+    while i + 8 <= n && out_n + 8 <= dst.len {
         let wi = i >> 6;
         if wi >= mask.len { break; }
-        let nib = ((mask[wi] >> ((i & 63) as! u64)) & 15) as! i64;
-        if nib == 0 {
-            i += 4;
+        let b = ((mask[wi] >> ((i & 63) as! u64)) & 255) as! i64;
+        if b == 0 {
+            i += 8;
             continue;
         }
-        if nib == 15 {
-            vsimd::store_u64x4(dst, out_n, vsimd::load_u64x4(src, i));
-            out_n += 4;
-            i += 4;
+        if b == 255 {
+            for k in 0..8 { dst[out_n + k] = src[i + k]; }
+            out_n += 8;
+            i += 8;
             continue;
         }
-        let base = nib * 8;
-        let cnt = popcount(nib as! u64);
-        for k in 0..cnt {
-            dst[out_n + k] = src[i + vsimd::COMPACT_LUT_8[base + k]];
-        }
-        out_n += cnt;
-        i += 4;
+        var lane = vsimd::u32x8 { v: [0; 8] };
+        for k in 0..8 { lane.v[k] = src[i + k] as! u32; }
+        let perm = vsimd::compact_lut_u32x8(b);
+        let v = vsimd::permd_u32x8(lane, perm);
+        for k in 0..8 { dst[out_n + k] = v.v[k] as! i32; }
+        out_n += popcount(b as! u64);
+        i += 8;
     }
     while i < n && out_n < dst.len {
         let wi = i >> 6;
@@ -119,6 +119,67 @@ simd fn compact_u64(src: const u64[:], mask: const u64[:], dst: u64[:]) -> i64 {
         i += 1;
     }
     return out_n;
+}
+
+// Unified bitmap compaction for all 32-bit & 64-bit numeric columns:
+// `u32`/`i32`/`f32` use 8-wide AVX2 `permd` compaction; `u64`/`i64`/`f64` use 4-wide nibble compaction
+// (with AVX2 `load_u64x4`/`store_u64x4` fast path on dense `nib == 15` runs for `u64`).
+simd fn compact_by_mask<T>(src: const T[:], mask: const u64[:], dst: T[:]) -> i64 {
+    const if same<T, u32> {
+        return compact_u32(src, mask, dst);
+    } else const if same<T, i32> {
+        return compact_i32(src, mask, dst);
+    } else const if same<T, f32> {
+        return compact_f32(src, mask, dst);
+    } else {
+        let n = src.len;
+        if n == 0 || dst.len == 0 { return 0; }
+        var out_n: i64 = 0;
+        var i: i64 = 0;
+        while i + 4 <= n && out_n + 4 <= dst.len {
+            let wi = i >> 6;
+            if wi >= mask.len { break; }
+            let nib = ((mask[wi] >> ((i & 63) as! u64)) & 15) as! i64;
+            if nib == 0 {
+                i += 4;
+                continue;
+            }
+            if nib == 15 {
+                const if same<T, u64> {
+                    vsimd::store_u64x4(dst, out_n, vsimd::load_u64x4(src, i));
+                } else {
+                    dst[out_n] = src[i];
+                    dst[out_n + 1] = src[i + 1];
+                    dst[out_n + 2] = src[i + 2];
+                    dst[out_n + 3] = src[i + 3];
+                }
+                out_n += 4;
+                i += 4;
+                continue;
+            }
+            let base = nib * 8;
+            let cnt = popcount(nib as! u64);
+            for k in 0..cnt {
+                dst[out_n + k] = src[i + vsimd::COMPACT_LUT_8[base + k]];
+            }
+            out_n += cnt;
+            i += 4;
+        }
+        while i < n && out_n < dst.len {
+            let wi = i >> 6;
+            if wi >= mask.len { break; }
+            if ((mask[wi] >> ((i & 63) as! u64)) & 1) != 0 {
+                dst[out_n] = src[i];
+                out_n += 1;
+            }
+            i += 1;
+        }
+        return out_n;
+    }
+}
+
+simd fn compact_u64(src: const u64[:], mask: const u64[:], dst: u64[:]) -> i64 {
+    return compact_by_mask<u64>(src, mask, dst);
 }
 
 // Fused SIMD predicate filter + zero-`pext` compaction (`src[i] > thresh`).

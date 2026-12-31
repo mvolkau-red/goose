@@ -12,6 +12,7 @@ import zstd;
 import gzip;
 import lz4;
 import gfork_columns;
+import sort_simd;
 
 namespace parquet;
 
@@ -503,6 +504,18 @@ fn write_dict_page(out: u8[>..]&, tbl: const gfork_columns::Table&,
     return hdr_len + raw.len, hdr_len + payload.len;
 }
 
+// Bulk zero-copy or SIMD-compacted numeric column appender for `parquet::write_table`.
+fn append_compact_col<T>(raw_vals: u8[>..]&, src: const T[:], valid_words: const u64[:],
+                         has_null: bool, valid_off: i64, scratch: T[>..]&) {
+    if !has_null || valid_off < 0 {
+        raw_vals.append(bytes_of(src));
+    } else {
+        scratch.resize(src.len, default<T>());
+        let nc = sort_simd::compact_by_mask<T>(src, valid_words[valid_off..], scratch[..]);
+        raw_vals.append(bytes_of(scratch[..nc]));
+    }
+}
+
 fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>..] {
     var out: u8[>..] = [];
     out.append("PAR1");
@@ -531,6 +544,12 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
     var mat_u32s: u32[>..] = [];
     var mat_i64s: i64[>..] = [];
     var mat_f64s: f64[>..] = [];
+    var cmp_i32s: i32[>..] = [];
+    var cmp_u32s: u32[>..] = [];
+    var cmp_i64s: i64[>..] = [];
+    var cmp_u64s: u64[>..] = [];
+    var cmp_f32s: f32[>..] = [];
+    var cmp_f64s: f64[>..] = [];
     var s_scratch: u8[>..] = [];
     var zws = zstd::ZstdWorkspace { .. };
 
@@ -591,17 +610,14 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
                             if code > max_code { max_code = code; }
                         }
                     }
-                } else if !c.has_null {
+                } else if !c.has_null || c.valid_off < 0 {
                     nn_codes.append(tbl.u32s[c.off..c.off + nrows]);
                     for code in nn_codes { if code > max_code { max_code = code; } }
                 } else {
-                    for r in 0..nrows {
-                        if gfork_columns::chunk_is_valid(tbl, c, r) {
-                            let code = tbl.u32s[c.off + r];
-                            nn_codes.push(code);
-                            if code > max_code { max_code = code; }
-                        }
-                    }
+                    nn_codes.resize(nrows, 0);
+                    let nc = sort_simd::compact_by_mask<u32>(tbl.u32s[c.off..c.off + nrows], tbl.valid_words[c.valid_off..], nn_codes[..]);
+                    nn_codes.resize(nc, 0);
+                    for code in nn_codes { if code > max_code { max_code = code; } }
                 }
                 let bw = gfork_columns::bit_width_u64(max_code);
                 raw_vals.push(bw as! u8);
@@ -624,93 +640,39 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
                         if b_cnt > 0 { raw_vals.push(b_acc); }
                     },
                     .I32 => {
-                        if !c.has_null {
-                            raw_vals.append(bytes_of(tbl.i32s[c.off..c.off + nrows]));
-                        } else {
-                            for r in 0..nrows {
-                                if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_i32le(raw_vals, tbl.i32s[c.off + r]); }
-                            }
-                        }
+                        append_compact_col<i32>(raw_vals, tbl.i32s[c.off..c.off + nrows], tbl.valid_words[..], c.has_null, c.valid_off, cmp_i32s);
                     },
                     .U32 => {
                         if c.codec == gfork_columns::Codec.Plain {
-                            if !c.has_null {
-                                raw_vals.append(bytes_of(tbl.u32s[c.off..c.off + nrows]));
-                            } else {
-                                for r in 0..nrows {
-                                    if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_u32le(raw_vals, tbl.u32s[c.off + r]); }
-                                }
-                            }
+                            append_compact_col<u32>(raw_vals, tbl.u32s[c.off..c.off + nrows], tbl.valid_words[..], c.has_null, c.valid_off, cmp_u32s);
                         } else {
                             let ok_u = gfork_columns::chunk_materialize_u32(tbl, c, mat_u32s);
                             assert(ok_u);
-                            if !c.has_null {
-                                raw_vals.append(bytes_of(mat_u32s[..nrows]));
-                            } else {
-                                for r in 0..nrows {
-                                    if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_u32le(raw_vals, mat_u32s[r]); }
-                                }
-                            }
+                            append_compact_col<u32>(raw_vals, mat_u32s[..nrows], tbl.valid_words[..], c.has_null, c.valid_off, cmp_u32s);
                         }
                     },
                     .I64 => {
                         if c.codec == gfork_columns::Codec.Plain {
-                            if !c.has_null {
-                                raw_vals.append(bytes_of(tbl.i64s[c.off..c.off + nrows]));
-                            } else {
-                                for r in 0..nrows {
-                                    if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_i64le(raw_vals, tbl.i64s[c.off + r]); }
-                                }
-                            }
+                            append_compact_col<i64>(raw_vals, tbl.i64s[c.off..c.off + nrows], tbl.valid_words[..], c.has_null, c.valid_off, cmp_i64s);
                         } else {
                             let ok_i = gfork_columns::chunk_materialize_i64(tbl, c, mat_i64s);
                             assert(ok_i);
-                            if !c.has_null {
-                                raw_vals.append(bytes_of(mat_i64s[..nrows]));
-                            } else {
-                                for r in 0..nrows {
-                                    if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_i64le(raw_vals, mat_i64s[r]); }
-                                }
-                            }
+                            append_compact_col<i64>(raw_vals, mat_i64s[..nrows], tbl.valid_words[..], c.has_null, c.valid_off, cmp_i64s);
                         }
                     },
                     .U64 => {
-                        if !c.has_null {
-                            raw_vals.append(bytes_of(tbl.u64s[c.off..c.off + nrows]));
-                        } else {
-                            for r in 0..nrows {
-                                if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_u64le(raw_vals, tbl.u64s[c.off + r]); }
-                            }
-                        }
+                        append_compact_col<u64>(raw_vals, tbl.u64s[c.off..c.off + nrows], tbl.valid_words[..], c.has_null, c.valid_off, cmp_u64s);
                     },
                     .F32 => {
-                        if !c.has_null {
-                            raw_vals.append(bytes_of(tbl.f32s[c.off..c.off + nrows]));
-                        } else {
-                            for r in 0..nrows {
-                                if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_f32le(raw_vals, tbl.f32s[c.off + r]); }
-                            }
-                        }
+                        append_compact_col<f32>(raw_vals, tbl.f32s[c.off..c.off + nrows], tbl.valid_words[..], c.has_null, c.valid_off, cmp_f32s);
                     },
                     .F64 => {
                         if c.codec == gfork_columns::Codec.Plain {
-                            if !c.has_null {
-                                raw_vals.append(bytes_of(tbl.f64s[c.off..c.off + nrows]));
-                            } else {
-                                for r in 0..nrows {
-                                    if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_f64le(raw_vals, tbl.f64s[c.off + r]); }
-                                }
-                            }
+                            append_compact_col<f64>(raw_vals, tbl.f64s[c.off..c.off + nrows], tbl.valid_words[..], c.has_null, c.valid_off, cmp_f64s);
                         } else {
                             let ok_f = gfork_columns::chunk_materialize_f64(tbl, c, mat_f64s);
                             assert(ok_f);
-                            if !c.has_null {
-                                raw_vals.append(bytes_of(mat_f64s[..nrows]));
-                            } else {
-                                for r in 0..nrows {
-                                    if gfork_columns::chunk_is_valid(tbl, c, r) { binary::write_f64le(raw_vals, mat_f64s[r]); }
-                                }
-                            }
+                            append_compact_col<f64>(raw_vals, mat_f64s[..nrows], tbl.valid_words[..], c.has_null, c.valid_off, cmp_f64s);
                         }
                     },
                     .Str, .Jsonb => {
@@ -994,9 +956,10 @@ fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true) -> u8[>..]
             pt = PT_INT32;
             var lo: i32 = 2147483647;
             var hi: i32 = -2147483648;
+            raw_vals.resize(nrows * 4, 0);
             for r in 0..nrows {
                 let v = rows[r].A;
-                binary::write_i32le(raw_vals, v);
+                store_le32(raw_vals[..], r * 4, v as! u32);
                 if v < lo { lo = v; }
                 if v > hi { hi = v; }
             }
@@ -1009,9 +972,10 @@ fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true) -> u8[>..]
             pt = PT_INT32; conv = CONV_UINT_32;
             var lo: u32 = 4294967295;
             var hi: u32 = 0;
+            raw_vals.resize(nrows * 4, 0);
             for r in 0..nrows {
                 let v = rows[r].A;
-                binary::write_u32le(raw_vals, v);
+                store_le32(raw_vals[..], r * 4, v);
                 if v < lo { lo = v; }
                 if v > hi { hi = v; }
             }
@@ -1024,9 +988,10 @@ fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true) -> u8[>..]
             pt = PT_INT64;
             var lo: i64 = 9223372036854775807;
             var hi: i64 = -9223372036854775807 - 1;
+            raw_vals.resize(nrows * 8, 0);
             for r in 0..nrows {
                 let v = rows[r].A;
-                binary::write_i64le(raw_vals, v);
+                store_le64(raw_vals[..], r * 8, v as! u64);
                 if v < lo { lo = v; }
                 if v > hi { hi = v; }
             }
@@ -1039,9 +1004,10 @@ fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true) -> u8[>..]
             pt = PT_INT64; conv = CONV_UINT_64;
             var lo: u64 = 0xFFFFFFFFFFFFFFFF;
             var hi: u64 = 0;
+            raw_vals.resize(nrows * 8, 0);
             for r in 0..nrows {
                 let v = rows[r].A;
-                binary::write_u64le(raw_vals, v);
+                store_le64(raw_vals[..], r * 8, v);
                 if v < lo { lo = v; }
                 if v > hi { hi = v; }
             }
@@ -1052,17 +1018,16 @@ fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true) -> u8[>..]
             }
         } else const if same<FTy, f32> {
             pt = PT_FLOAT;
-            for r in 0..nrows { binary::write_f32le(raw_vals, rows[r].A); }
+            raw_vals.resize(nrows * 4, 0);
+            for r in 0..nrows { store_le32(raw_vals[..], r * 4, binary::bits_of_f32(rows[r].A)); }
         } else const if same<FTy, f64> {
             pt = PT_DOUBLE;
-            for r in 0..nrows { binary::write_f64le(raw_vals, rows[r].A); }
-        } else const if same<FTy, u128> {
+            raw_vals.resize(nrows * 8, 0);
+            for r in 0..nrows { store_le64(raw_vals[..], r * 8, binary::bits_of_f64(rows[r].A)); }
+        } else const if same<FTy, U128> {
             pt = PT_FLBA; tlen = 16;
-            var tmp16: u8[16] = [0; 16];
-            for r in 0..nrows {
-                u128_to_le_bytes(tmp16[..], 0, rows[r].A);
-                raw_vals.append(tmp16[..]);
-            }
+            raw_vals.resize(nrows * 16, 0);
+            for r in 0..nrows { u128_to_le_bytes(raw_vals[..], r * 16, rows[r].A); }
         } else const if same<FTy, const u8[:]> {
             pt = PT_BYTE_ARRAY; conv = CONV_UTF8;
             for r in 0..nrows {
@@ -1137,7 +1102,7 @@ fn write_cols<S>(cols: const S&, use_zstd: bool = true) -> u8[>..]
                 pt = PT_FLOAT;
             } else const if same<FTy, f64[>..]> || same<FTy, const f64[:]> || same<FTy, f64[:]> {
                 pt = PT_DOUBLE;
-            } else const if same<FTy, u128[>..]> || same<FTy, const u128[:]> || same<FTy, u128[:]> {
+            } else const if same<FTy, U128[>..]> || same<FTy, const U128[:]> || same<FTy, U128[:]> {
                 pt = PT_FLBA; tlen = 16;
             } else {
                 #assert false, "parquet::write_cols<S>: unsupported column type";

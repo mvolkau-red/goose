@@ -4313,7 +4313,7 @@ fn lex_compress_postings_ef(lex: const LexicalIndex&, tenant_id: u32, term_id: u
         bi = lex.blocks[bi].next_blk;
     }
     if doc_ids.len == 0 { return 0, false; }
-    sort(doc_ids[..]) { a, b => a < b };
+    sort_simd::sort_u64(doc_ids[..]);
     var wr: i64 = 1;
     for i in 1..doc_ids.len {
         if doc_ids[i] != doc_ids[wr - 1] {

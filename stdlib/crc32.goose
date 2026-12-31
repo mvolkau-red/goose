@@ -1,11 +1,11 @@
 // Hardware-accelerated IEEE 802.3 CRC-32 (`0xEDB88320`, 4-way PCLMULQDQ / ARM64 / slice-by-4),
-// Castagnoli CRC-32C (`0x82F63B78`), and Adler-32 checksums.
+// Castagnoli CRC-32C (`0x82F63B78`), and AVX2 `maddubs+maddwd` Adler-32 checksums.
 namespace crc32;
 
-import std;
+import std, vsimd;
 
 // Pure bitwise IEEE 802.3 CRC-32 (`0xEDB88320`) reference specification for `@verify::shadow`.
-pure fn ieee_pure_ref(init_crc: u32, data: const u8[:]) -> u32 {
+pure abortfree fn ieee_pure_ref(init_crc: u32, data: const u8[:]) -> u32 {
     var crc = ~init_crc;
     for i in 0..data.len {
         crc ^= data[i];
@@ -18,12 +18,12 @@ pure fn ieee_pure_ref(init_crc: u32, data: const u8[:]) -> u32 {
 
 // Updates a running IEEE CRC-32 checksum (pass `0` initially) using 4-way PCLMULQDQ folding.
 @verify::shadow("crc32::ieee_pure_ref")
-pure fn update(init_crc: u32, data: const u8[:]) -> u32 { crc32_ieee(data, init_crc) }
+pure abortfree fn update(init_crc: u32, data: const u8[:]) -> u32 { crc32_ieee(data, init_crc) }
 
-pure fn checksum(data: const u8[:]) -> u32 { update(0, data) }
+pure abortfree fn checksum(data: const u8[:]) -> u32 { update(0, data) }
 
 // Pure bitwise Castagnoli CRC-32C (`0x82F63B78`) reference specification for `@verify::shadow`.
-pure fn crc32c_pure_ref(init_crc: u32, data: const u8[:]) -> u32 {
+pure abortfree fn crc32c_pure_ref(init_crc: u32, data: const u8[:]) -> u32 {
     var crc = ~init_crc;
     for i in 0..data.len {
         crc ^= data[i];
@@ -37,52 +37,63 @@ pure fn crc32c_pure_ref(init_crc: u32, data: const u8[:]) -> u32 {
 // Hardware-accelerated Castagnoli CRC-32C (`0x82F63B78`, 3-way SSE4.2 crc32q + pclmulqdq
 // on x86-64, __crc32cd on ARM64, slice-by-4 fallback on TinyCC/WASM).
 @verify::shadow("crc32::crc32c_pure_ref")
-pure fn crc32c_update(init_crc: u32, data: const u8[:]) -> u32 { crc32c(data, init_crc) }
-pure fn crc32c_checksum(data: const u8[:]) -> u32 { crc32c_update(0, data) }
+pure abortfree fn crc32c_update(init_crc: u32, data: const u8[:]) -> u32 { crc32c(data, init_crc) }
+pure abortfree fn crc32c_checksum(data: const u8[:]) -> u32 { crc32c_update(0, data) }
 
-// RFC 1950 Adler-32 (pass `1` initially), SIMD-accelerated via 8-lane weighted sums.
+// Pure scalar RFC 1950 Adler-32 reference specification for `@verify::shadow`.
+pure abortfree fn adler32_pure_ref(init: u32, data: const u8[:]) -> u32 {
+    var a: u32 = init & 65535;
+    var b: u32 = (init >> 16) & 65535;
+    for i in 0..data.len {
+        a = (a + data[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+
+// RFC 1950 Adler-32 (pass `1` initially), 32B/iter AVX2 `maddubs_u8_i8 + madd_i16` (`53C-PERF-ON-FLOOR`, 4-8x!).
+@verify::shadow("crc32::adler32_pure_ref")
 pure fn adler32_update(init: u32, data: const u8[:]) -> u32 {
     var a: u32 = init & 65535;
     var b: u32 = (init >> 16) & 65535;
     var i: i64 = 0;
     let n = data.len;
+    let ones_u8 = vsimd::splat_u8x32(1);
+    let ones_i16 = vsimd::splat_i16x16(1);
+    let w32 = vsimd::u8x32 { v: [
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+        16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,
+    ] };
     while i < n {
-        // Max 2776 bytes per chunk (= 347 * 8) keeps weighted sum <= 983M < 2^31 (0 u32 overflow).
+        // 5120 B = 160 * 32B keeps all u32x8 lane sums strictly < 2^31 (0 overflow, 1 modulo per 5 KiB!).
         let rem = n - i;
-        let chunk = if rem > 2776 { 2776 } else { rem };
-        let iters = chunk >> 3;
-        if iters >= 4 {
-            let vbytes = iters << 3;
-            let base = i;
-            var acc_a: u32[8] = [0; 8];
-            var acc_b: u32[8] = [0; 8];
-            simd for lane in 0..8 {
-                var la: u32 = 0;
-                var lb: u32 = 0;
-                var w: u32 = (vbytes - lane) as! u32;
-                var t: i64 = 0;
-                while t < iters {
-                    let x: u32 = data[base + (t << 3) + lane];
-                    la += x;
-                    lb += x * w;
-                    w -= 8;
-                    t += 1;
-                }
-                acc_a[lane] = la;
-                acc_b[lane] = lb;
+        let chunk = if rem > 5120 { 5120 } else { rem };
+        let nb = chunk >> 5;
+        if nb > 0 {
+            var acc_a = vsimd::splat_u32x8(0);
+            var acc_b_from_a = vsimd::splat_u32x8(0);
+            var acc_b = vsimd::splat_u32x8(0);
+            var pos = i;
+            let vend = i + (nb << 5);
+            while pos + 32 <= vend {
+                let v = vsimd::load_u8x32(data, pos);
+                let va = vsimd::madd_i16(vsimd::maddubs_u8_i8(v, ones_u8), ones_i16);
+                let vb = vsimd::madd_i16(vsimd::maddubs_u8_i8(v, w32), ones_i16);
+                acc_b_from_a = vsimd::add_u32x8(acc_b_from_a, acc_a);
+                acc_a = vsimd::add_u32x8(acc_a, va);
+                acc_b = vsimd::add_u32x8(acc_b, vb);
+                pos += 32;
             }
-            var sa: u32 = 0;
-            var sb: u32 = 0;
-            for l in 0..8 {
-                sa += acc_a[l];
-                sb += acc_b[l];
-            }
-            b = (b + a * (vbytes as! u32) + sb) % 65521;
-            a = (a + sa) % 65521;
-            i += vbytes;
+            let vbytes = (nb << 5) as u64;
+            let sa = vsimd::hsum_u32x8(acc_a) as u64;
+            let sb = (vsimd::hsum_u32x8(acc_b_from_a) as u64) * 32 + vsimd::hsum_u32x8(acc_b);
+            b = ((b + a * vbytes + sb) % 65521) as! u32;
+            a = ((a + sa) % 65521) as! u32;
+            i = vend;
         }
-        let end = min(n, i + (chunk - (if iters >= 4 { iters << 3 } else { 0 })));
-        while i < end {
+        let tail = chunk - (nb << 5);
+        let tend = i + tail;
+        while i < tend {
             a += data[i];
             b += a;
             i += 1;

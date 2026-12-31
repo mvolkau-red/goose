@@ -21,6 +21,7 @@ import tls_crypto;
 import zstd;
 import gzip;
 import json;
+import search;
 
 namespace http_client;
 
@@ -476,9 +477,16 @@ pure fn is_http_token(s: const u8[:]) -> bool {
 }
 
 // RFC 9110 §5.5 field-value validation (rejects CR/LF/NUL and CTLs except HTAB).
+// Uses `search::LUT_HTTP_CTL` (`< 0x20 | 0x7F | ':'`) AVX2/SSSE3 fast-skip with exact HTAB/`:` pass-through.
 pure fn is_valid_header_value(s: const u8[:]) -> bool {
-    for b in s {
-        if (b < 0x20 && b != '\t') || b == 0x7f { return false; }
+    var off: i64 = 0;
+    while off < s.len {
+        let step = search::scan_fast(search::LUT_HTTP_CTL, s[off..]);
+        off += step;
+        if off >= s.len { break; }
+        let b = s[off];
+        if b != '\t' && b != ':' { return false; }
+        off += 1;
     }
     return true;
 }

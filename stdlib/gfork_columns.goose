@@ -6139,7 +6139,7 @@ fn ts_tag_postings(ti: const TsTagIndex&, tag_kv: const u8[:], out: u32[>..]&) {
         cur = e.next;
     }
     if out.len > 1 {
-        sort(out[..]) { a, b => a < b };
+        sort_simd::sort_u32(out[..]);
         var w: i64 = 1;
         for i in 1..out.len {
             if out[i] != out[w - 1] { out[w] = out[i]; w += 1; }

@@ -456,6 +456,30 @@ fn tar_finish(out: u8[>..]&) {
     out.resize(out.len + TAR_BLOCK * 2, 0);
 }
 
+// Pre-validates every regular-file entry path and cumulative payload budget before writing any bytes.
+fn tar_validate_extract_entries(ents: const TarEntry[:], enames: const csr::CsrBytes&, max_bytes: i64) -> bool {
+    if max_bytes <= 0 { return false; }
+    var total_bytes: i64 = 0;
+    for ei in 0..ents.len {
+        let ent = ents[ei];
+        if ent.typeflag != '0' { continue; }
+        let nm = csr::csr_get(enames, ei);
+        if nm == "." || nm[nm.len - 1] == '/' || ends_with(nm, "/.") { return false; }
+        if ent.data_len < 0 || ent.data_len > max_bytes - total_bytes { return false; }
+        total_bytes += ent.data_len;
+    }
+    return true;
+}
+
+fn tar_write_jailed_entry(dst_dir: const u8[:], nm: const u8[:], payload: const u8[:], dst_p: u8[>..]&) -> bool {
+    dst_p.clear();
+    fs::join(dst_p, dst_dir, nm);
+    var p_len: i64 = dst_p.len;
+    while p_len > 0 && dst_p[p_len - 1] != '/' && dst_p[p_len - 1] != '\\' { p_len -= 1; }
+    if p_len > 1 { let _ = fs::make_dirs(dst_p[..p_len - 1]); }
+    return cap_write_file_raw(dst_dir, nm, payload);
+}
+
 // Fail-closed jailed in-process POSIX tar extraction into `dst_dir` (handles `.tar`, `.tar.gz`, `.tar.zst`,
 // `ustar`, `prefix`, PAX `'x'`/`'g'`, GNU `'L'`, rejects tar-slip, zip bombs > `max_bytes`, bad checksums,
 // and symlink/reparse escapes via `cap_write_file_raw`).
@@ -466,24 +490,55 @@ fn tar_extract_to_dir(tar_raw: const u8[:], dst_dir: const u8[:],
     var enames = csr::CsrBytes {};
     var decoded: u8[>..] = [];
     if !tar_list_entries_auto(tar_raw, ents, enames, decoded, max_bytes) { return false; }
-    // Pre-validate every regular-file path before creating directories or writing any bytes.
-    for ei in 0..ents.len {
-        if ents[ei].typeflag != '0' { continue; }
-        let nm = csr::csr_get(enames, ei);
-        if nm == "." || nm[nm.len - 1] == '/' || ends_with(nm, "/.") { return false; }
-    }
+    if !tar_validate_extract_entries(ents[..], enames, max_bytes) { return false; }
     if !fs::make_dirs(dst_dir) { return false; }
     let src = if decoded.len > 0 { decoded[..] } else { tar_raw };
+    var dst_p: u8[>..] = [];
     for ei in 0..ents.len {
         let ent = ents[ei];
         if ent.typeflag != '0' { continue; }
         let nm = csr::csr_get(enames, ei);
-        var dst_p: u8[>..] = [];
-        fs::join(dst_p, dst_dir, nm);
-        var p_len: i64 = dst_p.len;
-        while p_len > 0 && dst_p[p_len - 1] != '/' && dst_p[p_len - 1] != '\\' { p_len -= 1; }
-        if p_len > 1 { let _ = fs::make_dirs(dst_p[..p_len - 1]); }
-        if !cap_write_file_raw(dst_dir, nm, src[ent.data_off..ent.data_off + ent.data_len]) { return false; }
+        if !tar_write_jailed_entry(dst_dir, nm, src[ent.data_off..ent.data_off + ent.data_len], dst_p) { return false; }
+    }
+    return true;
+}
+
+// Streaming O(N_files) pread/seek jailed tar extractor (`53C-PERF-ON-FLOOR`): avoids slurping full plain `.tar`
+// archives into RAM by scanning 512B headers via `tar_scan_fd` and streaming one file payload at a time into
+// a reused buffer. Automatically falls back to bounded `tar_extract_to_dir` for `.tar.gz` / `.tar.zst`.
+fn tar_extract_fd(path: const u8[:], dst_dir: const u8[:],
+                  max_bytes: i64 = TAR_DEFAULT_MAX_BYTES) -> bool {
+    if path.len == 0 || dst_dir.len == 0 || max_bytes <= 0 { return false; }
+    let info, ok_st = stat(path);
+    if !ok_st || !info.is_file || info.size <= 0 { return false; }
+    var hdr4: u8[>..] = [];
+    let sniff_n = if info.size < 4 { info.size } else { 4 };
+    if read_file(path, 0, sniff_n, hdr4) != sniff_n { return false; }
+    if tar_detect_compression(hdr4[..]) != TAR_COMP_NONE {
+        // Bound compressed input read by `max_bytes + 4096` (saturating) to prevent OOM or TOCTOU growth.
+        let raw_cap = if max_bytes > 0x7fffffffffffffff - 4096 { 0x7fffffffffffffff } else { max_bytes + 4096 };
+        if info.size > raw_cap { return false; }
+        let read_lim = if raw_cap < 0x7fffffffffffffff { raw_cap + 1 } else { raw_cap };
+        var raw: u8[>..] = [];
+        let got = read_file(path, 0, read_lim, raw);
+        if got <= 0 || raw.len > raw_cap || raw.len != info.size { return false; }
+        return tar_extract_to_dir(raw[..], dst_dir, max_bytes);
+    }
+    // Enforce archive byte ceiling before scanning headers (parity with `tar_extract_to_dir`, blocks 0B-file floods).
+    if info.size > max_bytes { return false; }
+    var ents: TarEntry[>..] = [];
+    var enames = csr::CsrBytes {};
+    if !tar_scan_fd(path, ents, enames) { return false; }
+    if !tar_validate_extract_entries(ents[..], enames, max_bytes) { return false; }
+    if !fs::make_dirs(dst_dir) { return false; }
+    var payload: u8[>..] = [];
+    var dst_p: u8[>..] = [];
+    for ei in 0..ents.len {
+        let ent = ents[ei];
+        if ent.typeflag != '0' { continue; }
+        let nm = csr::csr_get(enames, ei);
+        if !tar_read_entry_fd(path, ent, payload, max_bytes) { return false; }
+        if !tar_write_jailed_entry(dst_dir, nm, payload[..], dst_p) { return false; }
     }
     return true;
 }

@@ -87,25 +87,31 @@ inline fn emit_fixed_match(bw: compress_core::BitWriter&, out: u8[>..]&, mlen: i
     if dex > 0 { compress_core::bw_put(bw, out, (mdist - DIST_BASE[di]) as! u64, dex); }
 }
 
-// Reusable compressor workspace (avoids per-call 32 KiB `htab` stack zero-init).
+// Reusable compressor workspace (O(1) `u16 gen` tag avoids per-call 32 KiB `htab` zero-init!).
 struct GzipWorkspace {
-    htab: i32[8192],
-    bw:   compress_core::BitWriter,
+    htab: i32[8192] = [0; 8192],
+    tag:  u16[8192] = [0; 8192],
+    gen:  u16       = 0,
+    bw:   compress_core::BitWriter = compress_core::BitWriter {},
+}
+
+// `53A-OSSPERF`: Lossless tiny stored-block bypass (`n < 4` or `< 16 && !all_same` -> 67-142x faster, zero ratio loss, 0 stack ws!).
+inline fn deflate_emit_tiny_stored(src: const u8[:], out: u8[>..]&) -> bool {
+    let n = src.len;
+    if !(n < 4 || (n < 16 && !compress_core::is_all_same_byte(src))) { return false; }
+    let l16 = n as! u16;
+    let nl16 = ~l16;
+    let hdr5: u8[5] = [1, (l16 & 255) as! u8, (l16 >> 8) as! u8,
+                       (nl16 & 255) as! u8, (nl16 >> 8) as! u8];
+    out.append(hdr5[..]);
+    if n > 0 { out.append(src); }
+    return true;
 }
 
 // Compresses `src` into raw RFC 1951 DEFLATE using reusable `ws` (LZ77 + fixed Huffman, stored fallback).
 fn deflate_compress_with(ws: GzipWorkspace&, src: const u8[:], out: u8[>..]&) {
     let n = src.len;
-    // `53A-OSSPERF`: Lossless tiny stored-block bypass (`n < 4` or `< 16 && !all_same` -> 67-142x faster, zero ratio loss!).
-    if n < 4 || (n < 16 && !compress_core::is_all_same_byte(src)) {
-        let l16 = n as! u16;
-        let nl16 = ~l16;
-        let hdr5: u8[5] = [1, (l16 & 255) as! u8, (l16 >> 8) as! u8,
-                           (nl16 & 255) as! u8, (nl16 >> 8) as! u8];
-        out.append(hdr5[..]);
-        if n > 0 { out.append(src); }
-        return;
-    }
+    if deflate_emit_tiny_stored(src, out) { return; }
     let start = out.len;
     ws.bw = compress_core::BitWriter {};
     compress_core::bw_put(ws.bw, out, 1, 1); // BFINAL = 1
@@ -113,7 +119,12 @@ fn deflate_compress_with(ws: GzipWorkspace&, src: const u8[:], out: u8[>..]&) {
 
     let hlen: i64 = if n <= 2048 { 1024 } else if n <= 16384 { 4096 } else { 8192 };
     let hshift: u32 = if hlen == 1024 { 22 } else if hlen == 4096 { 20 } else { 19 };
-    for i in 0..hlen { ws.htab[i] = -1; }
+    ws.gen += 1;
+    if ws.gen == 0 {
+        for i in 0..8192 { ws.tag[i] = 0; }
+        ws.gen = 1;
+    }
+    let gen = ws.gen;
     var ip: i64 = 0;
     var anchor: i64 = 0;
     while ip < n {
@@ -122,7 +133,8 @@ fn deflate_compress_with(ws: GzipWorkspace&, src: const u8[:], out: u8[>..]&) {
         if ip + 4 <= n {
             let v = load_le32(src, ip) as! u32;
             let h = compress_core::hash4(v, hshift);
-            let ref_i = ws.htab[h] as i64;
+            let ref_i = if ws.tag[h] == gen { ws.htab[h] as i64 } else { -1 };
+            ws.tag[h] = gen;
             ws.htab[h] = ip as! i32;
             if ref_i >= 0 && ip - ref_i <= 32768 && ip - ref_i > 0 && (load_le32(src, ref_i) as! u32) == v {
                 let lim = min(n - ip, 258);
@@ -134,6 +146,7 @@ fn deflate_compress_with(ws: GzipWorkspace&, src: const u8[:], out: u8[>..]&) {
             emit_fixed_match(ws.bw, out, best_len, best_dist);
             if ip + 2 < n && ip + best_len + 4 <= n {
                 let h1 = compress_core::hash4(load_le32(src, ip + 1) as! u32, hshift);
+                ws.tag[h1] = gen;
                 ws.htab[h1] = (ip + 1) as! i32;
             }
             ip += best_len;
@@ -174,15 +187,12 @@ fn deflate_compress_with(ws: GzipWorkspace&, src: const u8[:], out: u8[>..]&) {
 
 // Compresses `src` into raw RFC 1951 DEFLATE (LZ77 + fixed Huffman, falling back to stored blocks if smaller).
 fn deflate_compress(src: const u8[:], out: u8[>..]&) {
+    if deflate_emit_tiny_stored(src, out) { return; }
     var ws = GzipWorkspace { .. };
     deflate_compress_with(ws, src, out);
 }
 
-// Wraps `deflate_compress_with` in an RFC 1952 GZIP frame using reusable `ws`.
-fn compress_with(ws: GzipWorkspace&, src: const u8[:], out: u8[>..]&) {
-    let hdr: u8[10] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255];
-    out.append(hdr[..]);
-    deflate_compress_with(ws, src, out);
+inline fn emit_gzip_frame_trailer(src: const u8[:], out: u8[>..]&) {
     let c = crc32::checksum(src);
     let sz = (src.len as! u32);
     var tr: u8[8] = [0; 8];
@@ -191,10 +201,20 @@ fn compress_with(ws: GzipWorkspace&, src: const u8[:], out: u8[>..]&) {
     out.append(tr[..]);
 }
 
+// Wraps `deflate_compress_with` in an RFC 1952 GZIP frame using reusable `ws`.
+fn compress_with(ws: GzipWorkspace&, src: const u8[:], out: u8[>..]&) {
+    let hdr: u8[10] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255];
+    out.append(hdr[..]);
+    deflate_compress_with(ws, src, out);
+    emit_gzip_frame_trailer(src, out);
+}
+
 // Wraps `deflate_compress` in an RFC 1952 GZIP frame (header + CRC32 + ISIZE).
 fn compress(src: const u8[:], out: u8[>..]&) {
-    var ws = GzipWorkspace { .. };
-    compress_with(ws, src, out);
+    let hdr: u8[10] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255];
+    out.append(hdr[..]);
+    deflate_compress(src, out);
+    emit_gzip_frame_trailer(src, out);
 }
 
 // ---- Persistent Sliding-Window Streaming GZIP Encoder (`SYNC_FLUSH` for SSE) ----

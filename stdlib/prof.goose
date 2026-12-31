@@ -122,7 +122,7 @@ fn summarize(samples: const f64[:]) -> Stats {
         p99 = tmp[i99];
         hi = tmp[n - 1];
     } else if n <= 64 {
-        sort(tmp[..]);
+        sort_simd::sort_f64(tmp[..]);
         lo = tmp[0];
         p50 = tmp[i50];
         p95 = tmp[i95];
@@ -1432,8 +1432,8 @@ fn audit_scaling_pmu<F: fn(i64) -> u64>(n1: i64, n2: i64, max_exp: f64,
         i1_s.push(s1.instructions); i2_s.push(s2.instructions);
         t1_s.push(max(1, s1.elapsed_ns)); t2_s.push(max(1, s2.elapsed_ns));
     }
-    sort(i1_s[..]); sort(i2_s[..]);
-    sort(t1_s[..]); sort(t2_s[..]);
+    sort_simd::sort_i64(i1_s[..]); sort_simd::sort_i64(i2_s[..]);
+    sort_simd::sort_i64(t1_s[..]); sort_simd::sort_i64(t2_s[..]);
     let mid = k / 2;
     let m1 = if pmu_ok { max(1.0, i1_s[mid] as f64) } else { max(1.0, t1_s[mid] as f64) };
     let m2 = if pmu_ok { max(1.0, i2_s[mid] as f64) } else { max(1.0, t2_s[mid] as f64) };

@@ -3,7 +3,7 @@
 // (`packages/gfork_mem/ppr_graph.goose`, 0 C++, 0 new `stdlib/` files).
 namespace gfork_mem;
 
-import std, binary, sim, vsimd, gfork_core, gfork_views, gfork_opt, gfork_pack.pac, gfork_pack.free_join;
+import std, binary, sim, vsimd, sort_simd, gfork_core, gfork_views, gfork_opt, gfork_pack.pac, gfork_pack.free_join;
 import sketch;
 import code_index;
 import mem_store;
@@ -746,7 +746,7 @@ fn prop_graph_live_fwd(pg: const PropGraph&, u: u32, label_filter: i64, out_dsts
     }
     for x in p_nbr { out_dsts.push(x); }
     if out_dsts.len > 1 {
-        sort(out_dsts[..]) { a, b => a < b };
+        sort_simd::sort_u32(out_dsts[..]);
         var w: i64 = 1;
         for i in 1..out_dsts.len {
             if out_dsts[i] != out_dsts[w - 1] { out_dsts[w] = out_dsts[i]; w += 1; }
@@ -818,7 +818,7 @@ fn prop_graph_live_rev(pg: const PropGraph&, v: u32, label_filter: i64, out_srcs
     }
     for x in p_nbr { out_srcs.push(x); }
     if out_srcs.len > 1 {
-        sort(out_srcs[..]) { a, b => a < b };
+        sort_simd::sort_u32(out_srcs[..]);
         var w: i64 = 1;
         for i in 1..out_srcs.len {
             if out_srcs[i] != out_srcs[w - 1] { out_srcs[w] = out_srcs[i]; w += 1; }
@@ -903,7 +903,7 @@ fn prop_graph_compact_cold(pg: PropGraph&) {
     for u in 0..n {
         let s0 = pg.fwd_offs[u];
         let s1 = pg.fwd_offs[u + 1];
-        if s1 - s0 > 1 { sort(fpacked[s0..s1]) { a, b => a < b }; }
+        if s1 - s0 > 1 { sort_simd::sort_u64(fpacked[s0..s1]); }
         for i in s0..s1 {
             pg.fwd_labels[i] = (fpacked[i] >> 32) as! u16;
             pg.fwd_dsts[i] = (fpacked[i] & 0xFFFFFFFF) as! u32;
@@ -930,7 +930,7 @@ fn prop_graph_compact_cold(pg: PropGraph&) {
     for v in 0..n {
         let s0 = pg.rev_offs[v];
         let s1 = pg.rev_offs[v + 1];
-        if s1 - s0 > 1 { sort(rpacked[s0..s1]) { a, b => a < b }; }
+        if s1 - s0 > 1 { sort_simd::sort_u64(rpacked[s0..s1]); }
         for i in s0..s1 {
             pg.rev_labels[i] = (rpacked[i] >> 32) as! u16;
             pg.rev_srcs[i] = (rpacked[i] & 0xFFFFFFFF) as! u32;

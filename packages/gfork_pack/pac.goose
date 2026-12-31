@@ -10,7 +10,7 @@
 // Zero C/C++, 0 storage coupling (strict `gfork_pack` Cone Foundation for `52A` `\EE` + `52B` storage!).
 namespace pac;
 
-import std, binary, blake3, bits, vsimd;
+import std, binary, blake3, bits, vsimd, sort_simd;
 
 const PAC_MAGIC:         u32 = 0x31434150; // "PAC1"
 const PAC_TAG_ARRAY:     u8  = 1;
@@ -306,7 +306,7 @@ fn pac_from_u32s(vals: const u32[:], out: Pac&) {
     if vals.len == 0 { return; }
     var tmp: u32[>..] = [];
     tmp.append(vals);
-    sort(tmp[..]) { a, b => a < b };
+    sort_simd::sort_u32(tmp[..]);
     pac_from_sorted(tmp[..], out);
 }
 

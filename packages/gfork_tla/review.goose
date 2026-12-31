@@ -1176,8 +1176,7 @@ fn run_finalize(opts: const ReviewOpts&, rep: ReviewReport&) -> bool {
             var patch_ok = false;
             var patch_err: u8[>..] = [];
             if arc_rc == 0 && file_exists(tar_p) {
-                var tar_raw: u8[>..] = [];
-                if read_file(tar_p[..], tar_raw) && tar_util::tar_extract_to_dir(tar_raw[..], scratch[..]) {
+                if tar_util::tar_extract_fd(tar_p[..], scratch[..]) {
                     let _ = delete_file(tar_p);
                     var aout: u8[>..] = [];
                     var aerr: u8[>..] = [];
