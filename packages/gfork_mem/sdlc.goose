@@ -173,8 +173,10 @@ root struct SdlcEvent {
     deps:        u8[>..]        = [],
     edge:        u8[>..]        = [],
     spec_hash:   u8[>..]        = [],
-    mutants:     i64            = 0,
-    teach:       u8[>..]        = [],
+    mutants:        i64            = 0,
+    verifier_epoch: i64            = 0,
+    compiler_ver:   u8[>..]        = [],
+    teach:          u8[>..]        = [],
     weights:     CharterWeights = CharterWeights {},
     has_weights: bool           = false,
     max_wip:     i64            = 2,
@@ -185,13 +187,13 @@ root struct SdlcEvent {
 }
 
 fn sdlc_reset_event(ev: SdlcEvent&) {
-    ev.v = 1; ev.rev = 1; ev.hlc = 0; ev.mutants = 0;
+    ev.v = 1; ev.rev = 1; ev.hlc = 0; ev.mutants = 0; ev.verifier_epoch = 0;
     ev.weights = CharterWeights {}; ev.has_weights = false;
     ev.max_wip = 2; ev.max_vq = 2; ev.auto_cont = true; ev.phase_sync = true;
     ev.kind.clear(); ev.id.clear(); ev.status.clear(); ev.stage.clear();
     ev.cone.clear(); ev.actor.clear(); ev.tier.clear(); ev.prev.clear();
     ev.title.clear(); ev.summary.clear(); ev.deps.clear(); ev.edge.clear();
-    ev.spec_hash.clear(); ev.teach.clear(); ev.ev_hash.clear();
+    ev.spec_hash.clear(); ev.compiler_ver.clear(); ev.teach.clear(); ev.ev_hash.clear();
 }
 
 pure fn clamp_weight_milli(x: f32) -> i64 {
@@ -241,6 +243,12 @@ fn sdlc_compute_ev_hash(ev: const SdlcEvent&, out_hex: u8[>..]&) {
         feed_i64_le(h, if ev.auto_cont { 1 } else { 0 });
         feed_i64_le(h, if ev.phase_sync { 1 } else { 0 });
     }
+    // Backward-compatible `53C-REGIMES-EPOCH-IMMUNE` extension: only folded into BLAKE3 when present!
+    if ev.verifier_epoch > 0 || ev.compiler_ver.len > 0 {
+        blake3::update(h, "ve1");
+        feed_i64_le(h, ev.verifier_epoch);
+        cas::feed_len_prefixed(h, ev.compiler_ver[..]);
+    }
     cas::finish_hex(h, out_hex);
 }
 
@@ -265,6 +273,8 @@ fn sdlc_serialize_event(ev: const SdlcEvent&, out: u8[>..]&) {
     if ev.edge.len > 0 { out.append(",\"edge\":"); json::format_string(out, ev.edge[..]); }
     if ev.spec_hash.len > 0 { out.append(",\"spec_hash\":"); json::format_string(out, ev.spec_hash[..]); }
     if ev.mutants != 0 { out.append(",\"mutants\":"); format(out, ev.mutants); }
+    if ev.verifier_epoch > 0 { out.append(",\"verifier_epoch\":"); format(out, ev.verifier_epoch); }
+    if ev.compiler_ver.len > 0 { out.append(",\"compiler_ver\":"); json::format_string(out, ev.compiler_ver[..]); }
     if ev.teach.len > 0 { out.append(",\"teach\":"); json::format_string(out, ev.teach[..]); }
     if ev.has_weights || ev.kind[..] == "CHARTER" {
         format(out, ",\"weights\":[", ev.weights.w_simplicity, ",", ev.weights.w_perf_enabler, ",",
@@ -306,6 +316,8 @@ fn sdlc_parse_event(line: const u8[:], ev: SdlcEvent&) -> bool {
         else if k == "edge" { sc.clear(); ev.edge.clear(); ev.edge.append(json::read_string(r, sc)); }
         else if k == "spec_hash" { sc.clear(); ev.spec_hash.clear(); ev.spec_hash.append(json::read_string(r, sc)); }
         else if k == "mutants" { ev.mutants = json::read_int(r); }
+        else if k == "verifier_epoch" { ev.verifier_epoch = json::read_int(r); }
+        else if k == "compiler_ver" { sc.clear(); ev.compiler_ver.clear(); ev.compiler_ver.append(json::read_string(r, sc)); }
         else if k == "teach" { sc.clear(); ev.teach.clear(); ev.teach.append(json::read_string(r, sc)); }
         else if k == "ev_hash" { sc.clear(); ev.ev_hash.clear(); ev.ev_hash.append(json::read_string(r, sc)); }
         else if k == "auto_continue" { ev.auto_cont = json::read_bool(r); }
@@ -342,6 +354,7 @@ fn sdlc_parse_event(line: const u8[:], ev: SdlcEvent&) -> bool {
     if ev.id.len == 0 || !is_valid_sdlc_kind(ev.kind[..]) { return false; }
     if ev.status.len > 0 && !is_valid_sdlc_status(ev.status[..]) { return false; }
     if !is_valid_sdlc_edge(ev.edge[..]) { return false; }
+    if ev.verifier_epoch < 0 { return false; }
     // Mandatory cryptographic ev_hash verification (no omission or truncation allowed!).
     if ev.ev_hash.len != 64 { return false; }
     var expect: u8[>..] = [];
@@ -355,6 +368,7 @@ pure fn sdlc_event_admitted(ev: const SdlcEvent&) -> bool {
     if ev.status.len > 0 && !is_valid_sdlc_status(ev.status[..]) { return false; }
     if !is_valid_sdlc_edge(ev.edge[..]) { return false; }
     if !is_valid_sdlc_tier(ev.tier[..]) { return false; }
+    if ev.verifier_epoch < 0 { return false; }
     if ev.kind[..] == "CHARTER" {
         if ev.tier[..] != "user" { return false; }
         if !charter_weights_valid(ev.weights) { return false; }
@@ -382,6 +396,8 @@ struct SdlcEntity {
     verify_hash:   StrSpan = StrSpan {},
     verify_ok:     bool    = false,
     verify_hlc:    u64     = 0,
+    verify_epoch:  i64     = 0,
+    verify_cver:   StrSpan = StrSpan {},
     verify_stale:  bool    = false,
     stale_cause:   StrSpan = StrSpan {},
     mutants:       i64     = 0,
@@ -650,6 +666,8 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
             if ev.status[..] == "VERIFIED" {
                 st.entities[idx].verify_ok = true;
                 st.entities[idx].verify_hlc = ev.hlc;
+                if ev.verifier_epoch > 0 { st.entities[idx].verify_epoch = ev.verifier_epoch; }
+                if ev.compiler_ver.len > 0 { st.entities[idx].verify_cver = span_put(st.pool, ev.compiler_ver[..]); }
                 st.entities[idx].verify_stale = false;
                 st.entities[idx].stale_cause = StrSpan {};
                 st.entities[idx].status = span_put(st.pool, "VERIFIED");
@@ -708,7 +726,7 @@ fn sdlc_emit_inbox(root_dir: const u8[:], ev_in: const SdlcEvent&, out_hash: u8[
     var ev = SdlcEvent {
         v: ev_in.v, rev: ev_in.rev,
         hlc: if ev_in.hlc > 0 { ev_in.hlc } else { sdlc_now_ms() },
-        mutants: ev_in.mutants, weights: ev_in.weights,
+        mutants: ev_in.mutants, verifier_epoch: ev_in.verifier_epoch, weights: ev_in.weights,
         has_weights: ev_in.has_weights || ev_in.kind[..] == "CHARTER",
         max_wip: ev_in.max_wip, max_vq: ev_in.max_vq,
         auto_cont: ev_in.auto_cont, phase_sync: ev_in.phase_sync,
@@ -726,6 +744,7 @@ fn sdlc_emit_inbox(root_dir: const u8[:], ev_in: const SdlcEvent&, out_hash: u8[
     ev.deps.append(ev_in.deps[..]);
     ev.edge.append(ev_in.edge[..]);
     ev.spec_hash.append(ev_in.spec_hash[..]);
+    ev.compiler_ver.append(ev_in.compiler_ver[..]);
     ev.teach.append(ev_in.teach[..]);
     if !sdlc_event_admitted(ev) { return false; }
     sdlc_compute_ev_hash(ev, ev.ev_hash);
@@ -2029,36 +2048,150 @@ fn sdlc_count_entities(st: const SdlcState&) -> SdlcEntityCounts {
     return c;
 }
 
+// `53C-REGIMES-EPOCH-IMMUNE`: Ranks `VERIFIED`/`MERGED` REQs whose `verify_epoch < since_epoch`
+// by `dep_blast_radius * (1 + rework) * (1 + friction_hits)` for retroactive `gmem sdlc reeval` sweeps!
+fn sdlc_reeval_candidates(st: const SdlcState&, since_epoch: i64,
+                          out_idxs: i64[>..]&, out_scores: i64[>..]&) {
+    out_idxs.clear();
+    out_scores.clear();
+    let n = st.entities.len;
+    if n == 0 || since_epoch <= 0 { return; }
+
+    var dep_g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    let has_g = sdlc_build_dep_csr(st, dep_g, gs);
+    // Reverse graph via canonical `csr::csr_transpose`: `u -> v` means `v` depends on `u` (blast radius of `u`).
+    var rev_g = csr::CsrSlice<u32> {};
+    var rgs = csr::GraphScratch {};
+    if has_g { csr::csr_transpose(dep_g, rev_g, rgs); }
+    let has_rev = has_g;
+    var cone: u32[>..] = [];
+    let empty_stop: u8[0] = [];
+
+    // Pre-collect open `FRICTION` indices once (`O(N)` instead of `O(N^2)`).
+    var open_frics: i64[>..] = [];
+    for j in 0..n {
+        let fe = st.entities[j];
+        if sdlc_str(st, fe.kind) != "FRICTION" { continue; }
+        let fs = sdlc_str(st, fe.status);
+        if fs == "MERGED" || fs == "KILLED" || fs == "DROPPED" { continue; }
+        open_frics.push(j);
+    }
+
+    for i in 0..n {
+        let e = st.entities[i];
+        if sdlc_str(st, e.kind) != "REQ" { continue; }
+        let es = sdlc_str(st, e.status);
+        if es != "VERIFIED" && es != "MERGED" { continue; }
+        if e.verify_epoch >= since_epoch { continue; }
+        var blast: i64 = 1;
+        if has_rev {
+            let seed: u32[1] = [i as! u32];
+            csr::csr_bfs_cone(rev_g, rgs, seed[..], empty_stop[..], cone);
+            blast = if cone.len > 0 { cone.len } else { 1 };
+        }
+        let eid = sdlc_str(st, e.id);
+        let econe = sdlc_str(st, e.cone);
+        var fhits: i64 = 0;
+        for fi in open_frics {
+            let fe = st.entities[fi];
+            let fsum = sdlc_str(st, fe.summary);
+            let ftit = sdlc_str(st, fe.title);
+            if (eid.len > 0 && (find_bytes(fsum, eid) >= 0 || find_bytes(ftit, eid) >= 0)) ||
+               (econe.len > 0 && (find_bytes(fsum, econe) >= 0 || find_bytes(ftit, econe) >= 0)) {
+                fhits += 1;
+            }
+        }
+        let stale_w: i64 = if e.verify_stale { 3 } else { 1 };
+        let score = blast * (1 + e.rework) * (1 + fhits) * stale_w;
+        out_idxs.push(i);
+        out_scores.push(score);
+    }
+    // Insertion sort descending by score (stable by entity order).
+    for i in 1..out_idxs.len {
+        let ki = out_idxs[i];
+        let ks = out_scores[i];
+        var j = i - 1;
+        while j >= 0 && out_scores[j] < ks {
+            out_idxs[j + 1] = out_idxs[j];
+            out_scores[j + 1] = out_scores[j];
+            j -= 1;
+        }
+        out_idxs[j + 1] = ki;
+        out_scores[j + 1] = ks;
+    }
+}
+
+// Collects open Z3 `unknown` friction hotspots (`top <= 5`) for `gmem sdlc status`.
+fn sdlc_collect_z3_unknown_top5(st: const SdlcState&, out_idxs: i64[>..]&) {
+    out_idxs.clear();
+    for i in 0..st.entities.len {
+        let e = st.entities[i];
+        if sdlc_str(st, e.kind) != "FRICTION" { continue; }
+        let es = sdlc_str(st, e.status);
+        if es == "MERGED" || es == "KILLED" || es == "DROPPED" { continue; }
+        let tit = sdlc_str(st, e.title);
+        let sum = sdlc_str(st, e.summary);
+        if find_bytes(tit, "Z3_UNKNOWN") >= 0 || find_bytes(sum, "Z3_UNKNOWN") >= 0 ||
+           find_bytes(tit, "[z3]") >= 0 {
+            out_idxs.push(i);
+            if out_idxs.len >= 5 { break; }
+        }
+    }
+}
+
 // ---- Compact 15-Line Status Board (`gmem sdlc status`) ----
 
 fn sdlc_format_status(st: const SdlcState&, as_json: bool, out: u8[>..]&) {
     out.clear();
     let cnt = sdlc_count_entities(st);
     let next_i = sdlc_pick_next_contracted(st);
+    let cur_ep = cas::VERIFIER_EPOCH;
+    var stale_ep: i64 = 0;
+    for e in st.entities {
+        if sdlc_str(st, e.kind) != "REQ" { continue; }
+        let es = sdlc_str(st, e.status);
+        if (es == "VERIFIED" || es == "MERGED") && e.verify_epoch < cur_ep { stale_ep += 1; }
+    }
+    var z3_top: i64[>..] = [];
+    sdlc_collect_z3_unknown_top5(st, z3_top);
     var mmr_hx: u8[>..] = [];
     blake3::to_hex(st.mmr_root, mmr_hx);
     if as_json {
         format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"status\",\"events\":", st.events_total,
                ",\"mmr\":\"", mmr_hx[..16], "\",\"charter_rev\":", st.active_charter.rev,
+               ",\"verifier_epoch\":", cur_ep, ",\"stale_epoch\":", stale_ep,
                ",\"done\":", cnt.done, ",\"in_progress\":", cnt.in_prog, ",\"planned\":", cnt.planned,
                ",\"friction\":", st.open_c0_friction, ",\"killed\":", cnt.killed,
                ",\"lessons\":", cnt.lessons, ",\"conflicts\":", st.conflict_count,
                ",\"unverified_done\":", st.unverified_done, ",\"killed_revival\":", st.killed_revival,
                ",\"wip_claimed\":", st.wip_claimed, ",\"max_wip\":", st.active_charter.max_wip,
                ",\"wip_verify\":", st.wip_verify_queue, ",\"max_verify\":", st.active_charter.max_vq,
-               ",\"next\":");
+               ",\"z3_unknown_top5\":[");
+        for zi in 0..z3_top.len {
+            if zi > 0 { out.push(','); }
+            json::format_string(out, sdlc_str(st, st.entities[z3_top[zi]].title));
+        }
+        out.append("],\"next\":");
         if next_i >= 0 { json::format_string(out, sdlc_str(st, st.entities[next_i].id)); }
         else { out.append("null"); }
         out.append("}\n");
         return;
     }
     format(out, "gmem sdlc status (rev=", st.active_charter.rev, " mmr=", mmr_hx[..12],
-           " events=", st.events_total, ")\n");
+           " events=", st.events_total, " vepoch=", cur_ep, " stale=", stale_ep, ")\n");
     format(out, "  DONE=", cnt.done, "  IN_PROG=", cnt.in_prog, "  PLANNED=", cnt.planned,
            "  FRICTION=", st.open_c0_friction, "  KILLED=", cnt.killed, "  LESSONS=", cnt.lessons, "\n");
     format(out, "  TOC WIP: claimed=", st.wip_claimed, "/", st.active_charter.max_wip,
            " verify=", st.wip_verify_queue, "/", st.active_charter.max_vq,
            "  conflicts=", st.conflict_count, "  unverified_done=", st.unverified_done, "\n");
+    if z3_top.len > 0 {
+        out.append("  Z3_UNKNOWN top-5:\n");
+        for zi in 0..z3_top.len {
+            let ze = st.entities[z3_top[zi]];
+            format(out, "    - ", sdlc_str(st, ze.id), ": ", sdlc_str(st, ze.title), "\n");
+        }
+    }
     if next_i >= 0 {
         let ne = st.entities[next_i];
         format(out, "  NEXT: [", sdlc_str(st, ne.id), "] (", sdlc_str(st, ne.stage),

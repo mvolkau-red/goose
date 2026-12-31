@@ -108,10 +108,12 @@ fn main() {
         var sc: u8[>..] = [];
         var cfg0: f64 = 1.0; var cfg1: f64 = 128.0; var cfg2: f64 = 0.0; var cfg3: f64 = 0.0;
         var n_pairs: i64 = 8; var sz_n: i64 = 256;
+        var is_canary = false;
         var var_costs: f64[>..] = [];
         var var_szs: f64[>..] = [];
         json::each_member(jr) { key =>
             if key == "op" { op.clear(); op.append(json::read_string(jr, sc)); }
+            else if key == "canary" { is_canary = json::read_bool(jr); }
             else if key == "n" { n_pairs = json::read_int(jr); }
             else if key == "size" { sz_n = json::read_int(jr); }
             else if key == "cfg" {
@@ -136,9 +138,14 @@ fn main() {
             } else { json::skip(jr); }
         };
         let _ = json::finish(jr);
+        line.clear();
         if op[..] == "quit" { break; }
         var resp: u8[>..] = [];
         if op[..] == "eval" {
+            if is_canary || cfg0 <= 0.0 {
+                write_stdout("{\"ok\":true,\"exact\":false,\"cost\":1e12}\n");
+                continue;
+            }
             var c0 = 100.0 / max(1.0, cfg0) + cfg1 * 0.05 - cfg3 * 5.0;
             if drift_mode && is_cold {
                 b_eval_calls += 1;

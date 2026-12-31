@@ -122,14 +122,20 @@ fn sdlc_regime_revival_candidates(st: const SdlcState&, cur_regime: RegimeSig, o
     }
 }
 
-// CROWN non-forgetting human `teach:` anchor update: clamps weight drift within Frobenius ball `tau_f`
-// around `anchor_w` so new lessons never overwrite verified human guidance!
-fn silicon_crown_apply_teach(m: SiliconCrown68B&, feats: const f64[8]&, target: f64, lr: f64 = 0.1) {
+// Smoothness-matched NLMS + CROWN non-forgetting human `teach:` anchor update (`EXP-FWA5` + `53C-REGIMES-EPOCH-IMMUNE`):
+// normalizes step size `eta = lr / (||x||^2 + 1e-6)` with idle-silence guard (`||x||^2 < 1e-12`), then
+// clamps weight drift within Frobenius ball `tau_f` around `anchor_w` so human guidance is never overwritten!
+fn silicon_crown_apply_teach(m: SiliconCrown68B&, feats: const f64[8]&, target: f64,
+                             lr: f64 = 0.1, is_teach: bool = true) {
+    var norm2: f64 = 0.0;
+    for i in 0..8 { norm2 += feats[i] * feats[i]; }
+    if !(norm2 == norm2) || norm2 < 1e-12 { return; }
+    let eta = clamp(lr, 0.0, 2.0) / (norm2 + 1e-6);
     let pred = silicon_crown_predict(m, feats);
     let err = pred - clamp(target, 0.0, 1.0);
     var d_sq: f64 = 0.0;
     for i in 0..8 {
-        let nw = m.w[i] - lr * err * feats[i];
+        let nw = m.w[i] - eta * err * feats[i];
         let d = nw - m.anchor_w[i];
         d_sq += d * d;
         m.w[i] = nw as! f32;
@@ -144,7 +150,169 @@ fn silicon_crown_apply_teach(m: SiliconCrown68B&, feats: const f64[8]&, target: 
             m.w[i] = (m.anchor_w[i] + (m.w[i] - m.anchor_w[i]) * sc) as! f32;
         }
     }
-    m.teach_count += 1;
+    if is_teach { m.teach_count += 1; }
+}
+
+fn kolmo_apply_update(m: KolmoUnslop16B&, bits_per_loc: f64, cond_new_bits: f64,
+                      prior_churn: f64, target: f64, lr: f64 = 0.08) {
+    let norm2 = bits_per_loc * bits_per_loc + cond_new_bits * cond_new_bits + prior_churn * prior_churn + 1.0;
+    if !(norm2 == norm2) || norm2 < 1e-12 { return; }
+    let eta = clamp(lr, 0.0, 1.0) / (norm2 + 1e-6);
+    let err = kolmo_predict(m, bits_per_loc, cond_new_bits, prior_churn) - clamp(target, 0.0, 1.0);
+    m.w_bpl   = clamp(m.w_bpl   - eta * err * bits_per_loc,  -4.0, 4.0) as! f32;
+    m.w_cnb   = clamp(m.w_cnb   - eta * err * cond_new_bits, -4.0, 4.0) as! f32;
+    m.w_churn = clamp(m.w_churn - eta * err * prior_churn,   -4.0, 4.0) as! f32;
+    m.bias    = clamp(m.bias    - eta * err,                 -4.0, 4.0) as! f32;
+}
+
+fn meta_it_apply_update(m: MetaIt8B&, mi_pre_bits: f64, generic_density: f64,
+                        target: f64, lr: f64 = 0.08) {
+    let norm2 = mi_pre_bits * mi_pre_bits + generic_density * generic_density;
+    if !(norm2 == norm2) || norm2 < 1e-12 { return; }
+    let eta = clamp(lr, 0.0, 1.0) / (norm2 + 1e-6);
+    let err = meta_it_predict(m, mi_pre_bits, generic_density) - clamp(target, 0.0, 1.0);
+    m.w_mi   = clamp(m.w_mi   - eta * err * mi_pre_bits,     0.05, 4.0) as! f32;
+    m.w_gden = clamp(m.w_gden - eta * err * generic_density, 0.05, 4.0) as! f32;
+}
+
+// Persistent local shadow consultant state (`.gfork/local/consultants_state.json`, `0%` soundness trust!).
+struct ConsultantWeights {
+    kolmo:   KolmoUnslop16B  = KolmoUnslop16B {},
+    crown:   SiliconCrown68B = SiliconCrown68B {},
+    metait:  MetaIt8B        = MetaIt8B {},
+    updates: i64             = 0,
+}
+
+fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool {
+    cw = ConsultantWeights {};
+    var p: u8[>..] = [];
+    fs::join(p, root_dir, ".gfork/local/consultants_state.json");
+    var raw: u8[>..] = [];
+    if !read_file(p[..], raw) || raw.len < 4 { return false; }
+    var tmp = ConsultantWeights {};
+    var ok_v = true;
+    var cw_len: i64 = -1;
+    var jr = json::reader(raw[..]);
+    json::each_member(jr) { k =>
+        if k == "updates" {
+            let u = json::read_int(jr);
+            if u < 0 { ok_v = false; } else { tmp.updates = u; }
+        } else if k == "k_bpl" {
+            let v = json::read_number(jr);
+            if !is_finite(v) { ok_v = false; } else { tmp.kolmo.w_bpl = v as! f32; }
+        } else if k == "k_cnb" {
+            let v = json::read_number(jr);
+            if !is_finite(v) { ok_v = false; } else { tmp.kolmo.w_cnb = v as! f32; }
+        } else if k == "k_churn" {
+            let v = json::read_number(jr);
+            if !is_finite(v) { ok_v = false; } else { tmp.kolmo.w_churn = v as! f32; }
+        } else if k == "k_bias" {
+            let v = json::read_number(jr);
+            if !is_finite(v) { ok_v = false; } else { tmp.kolmo.bias = v as! f32; }
+        } else if k == "c_bias" {
+            let v = json::read_number(jr);
+            if !is_finite(v) { ok_v = false; } else { tmp.crown.bias = v as! f32; }
+        } else if k == "c_teach" {
+            let tc = json::read_int(jr);
+            if tc < 0 || tc > 0x7FFFFFFF { ok_v = false; } else { tmp.crown.teach_count = tc as! i32; }
+        } else if k == "c_tau_f" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v > 0.0) { ok_v = false; } else { tmp.crown.tau_f = v as! f32; }
+        } else if k == "c_w" {
+            if json::peek(jr) != '[' {
+                ok_v = false;
+                json::skip(jr);
+            } else {
+                var idx: i64 = 0;
+                json::each_element(jr) {
+                    let v = json::read_number(jr);
+                    if !is_finite(v) { ok_v = false; }
+                    else if idx < 8 { tmp.crown.w[idx] = v as! f32; }
+                    idx += 1;
+                };
+                cw_len = idx;
+            }
+        } else if k == "m_mi" {
+            let v = json::read_number(jr);
+            if !is_finite(v) { ok_v = false; } else { tmp.metait.w_mi = v as! f32; }
+        } else if k == "m_gden" {
+            let v = json::read_number(jr);
+            if !is_finite(v) { ok_v = false; } else { tmp.metait.w_gden = v as! f32; }
+        } else { json::skip(jr); }
+    };
+    if !json::finish(jr) || !ok_v || (cw_len >= 0 && cw_len != 8) { return false; }
+    cw = tmp;
+    return true;
+}
+
+fn sdlc_meta_save_weights(root_dir: const u8[:], cw: const ConsultantWeights&) -> bool {
+    var ldir: u8[>..] = [];
+    fs::join(ldir, root_dir, ".gfork/local");
+    let _ = fs::make_dirs(ldir[..]);
+    var p: u8[>..] = [];
+    fs::join(p, ldir[..], "consultants_state.json");
+    var buf: u8[>..] = [];
+    format(buf, "{\"schema\":\"gfork.consultants.v1\",\"updates\":", cw.updates, ",\"k_bpl\":");
+    json::format_number(buf, cw.kolmo.w_bpl);
+    buf.append(",\"k_cnb\":"); json::format_number(buf, cw.kolmo.w_cnb);
+    buf.append(",\"k_churn\":"); json::format_number(buf, cw.kolmo.w_churn);
+    buf.append(",\"k_bias\":"); json::format_number(buf, cw.kolmo.bias);
+    buf.append(",\"c_bias\":"); json::format_number(buf, cw.crown.bias);
+    format(buf, ",\"c_teach\":", cw.crown.teach_count, ",\"c_tau_f\":");
+    json::format_number(buf, cw.crown.tau_f);
+    buf.append(",\"c_w\":[");
+    for i in 0..8 {
+        if i > 0 { buf.push(','); }
+        json::format_number(buf, cw.crown.w[i]);
+    }
+    buf.append("],\"m_mi\":"); json::format_number(buf, cw.metait.w_mi);
+    buf.append(",\"m_gden\":"); json::format_number(buf, cw.metait.w_gden);
+    buf.append("}\n");
+    return write_file_atomic(p[..], buf[..]);
+}
+
+// Deterministic bounded feature extractor for ticket/cone risk & shadow NN prediction.
+fn sdlc_meta_extract_feats(ticket_id: const u8[:], cone: const u8[:], rework: i64,
+                                friction_cnt: i64, out_bpl: f64&, out_cnb: f64&, out_churn: f64&,
+                                out_feats: f64[8]&, out_mi: f64&, out_gden: f64&) {
+    var n_files: i64 = if cone.len > 0 { 1 } else { 0 };
+    for b in cone { if b == ',' { n_files += 1; } }
+    let has_cpp = find_bytes(cone, "src/") >= 0;
+    let has_std = find_bytes(cone, "stdlib/") >= 0;
+    let has_sec = find_bytes(cone, "sec") >= 0 || find_bytes(cone, "http") >= 0 || find_bytes(cone, "tls") >= 0 ||
+                  find_bytes(cone, "cas") >= 0 || find_bytes(cone, "checks") >= 0;
+    let has_tla = find_bytes(cone, ".tla") >= 0 || find_bytes(cone, "gfork_tla") >= 0;
+    let has_gpu = find_bytes(cone, "gpu") >= 0 || find_bytes(cone, "simd") >= 0;
+    out_bpl   = clamp(n_files * 0.12 + (if has_cpp { 0.35 } else { 0.0 }), 0.05, 1.5);
+    out_cnb   = clamp(ticket_id.len * 0.02 + (if has_std { 0.25 } else { 0.0 }), 0.05, 1.5);
+    out_churn = clamp(rework * 0.30 + friction_cnt * 0.40, 0.0, 2.0);
+    out_feats[0] = out_bpl;
+    out_feats[1] = out_cnb;
+    out_feats[2] = out_churn;
+    out_feats[3] = if has_cpp { 1.0 } else { 0.0 };
+    out_feats[4] = if has_sec { 1.0 } else { 0.0 };
+    out_feats[5] = if has_tla { 1.0 } else { 0.0 };
+    out_feats[6] = if has_gpu { 1.0 } else { 0.0 };
+    out_feats[7] = clamp(friction_cnt * 0.5, 0.0, 1.0);
+    out_mi   = clamp(0.35 + (if has_sec { 0.30 } else { 0.0 }) + (if has_cpp { 0.25 } else { 0.0 }), 0.1, 1.5);
+    out_gden = clamp(0.25 + n_files * 0.08, 0.1, 1.5);
+}
+
+// Monotone-Only Risk Governor (`53C-REGIMES-EPOCH-IMMUNE`): computes `effective_tier = max(req_tier, risk_tier)`.
+// `0%` ML soundness trust: can ONLY escalate verification tier (`0 -> 1 -> 2`), NEVER downgrade!
+pure fn sdlc_meta_risk_tier(req_tier: i64, cw: const ConsultantWeights&, cone_friction_cnt: i64,
+                            bits_per_loc: f64, cond_new_bits: f64, prior_churn: f64,
+                            feats: const f64[8]&, mi_pre_bits: f64, generic_density: f64) -> i64
+    ensures result >= req_tier
+{
+    let pk = kolmo_predict(cw.kolmo, bits_per_loc, cond_new_bits, prior_churn);
+    let pc = silicon_crown_predict(cw.crown, feats);
+    let pm = meta_it_predict(cw.metait, mi_pre_bits, generic_density);
+    let risk = (pk + pc + pm) / 3.0;
+    var rtier: i64 = 0;
+    if cone_friction_cnt >= 2 || risk >= 0.78 { rtier = 2; }
+    else if cone_friction_cnt >= 1 || risk >= 0.62 { rtier = 1; }
+    return if rtier > req_tier { rtier } else { req_tier };
 }
 
 // 4-Action Self-Simplifying Harness (`Kill` / `LooPrune` / `Ratchet` / `Graduate` / `Keep`)
@@ -239,6 +407,21 @@ fn compute_seal_digest(phase_tag: const u8[:], ticket_id: const u8[:],
     return blake3::hash(pre[..]);
 }
 
+fn format_episode_seal_line(out: u8[>..]&, phase_tag: const u8[:], ticket_id: const u8[:],
+                            pred_k: f64, pred_c: f64, pred_m: f64, outcome: i64, blame_mask: u32,
+                            pre_hash_hex: const u8[:], seal_hex: const u8[:], mmr_hex: const u8[:]) {
+    out.append("{\"schema\":\"gfork.episode_seal.v1\",\"phase\":");
+    json::format_string(out, phase_tag);
+    out.append(",\"ticket\":");
+    json::format_string(out, ticket_id);
+    out.append(",\"pred_kolmo\":"); json::format_number(out, pred_k);
+    out.append(",\"pred_crown\":"); json::format_number(out, pred_c);
+    out.append(",\"pred_metait\":"); json::format_number(out, pred_m);
+    format(out, ",\"outcome\":", outcome, ",\"blame_mask\":", blame_mask, ",\"pre_hash\":");
+    json::format_string(out, pre_hash_hex);
+    format(out, ",\"seal_hash\":\"", seal_hex, "\",\"mmr_root\":\"", mmr_hex, "\"}\n");
+}
+
 fn append_episode_root_seal(root_dir: const u8[:], phase_tag: const u8[:], ticket_id: const u8[:],
                             pred_k: f64, pred_c: f64, pred_m: f64, outcome: i64, blame_mask: u32,
                             pre_hash_hex: const u8[:], out_seal_hex: u8[>..]&) -> bool {
@@ -278,16 +461,8 @@ fn append_episode_root_seal(root_dir: const u8[:], phase_tag: const u8[:], ticke
     blake3::to_hex(dig, out_seal_hex);
 
     var line: u8[>..] = [];
-    line.append("{\"schema\":\"gfork.episode_seal.v1\",\"phase\":");
-    json::format_string(line, phase_tag);
-    line.append(",\"ticket\":");
-    json::format_string(line, ticket_id);
-    line.append(",\"pred_kolmo\":"); json::format_number(line, pred_k);
-    line.append(",\"pred_crown\":"); json::format_number(line, pred_c);
-    line.append(",\"pred_metait\":"); json::format_number(line, pred_m);
-    format(line, ",\"outcome\":", outcome, ",\"blame_mask\":", blame_mask, ",\"pre_hash\":");
-    json::format_string(line, pre_hash_hex);
-    format(line, ",\"seal_hash\":\"", out_seal_hex[..], "\",\"mmr_root\":\"", mhex[..], "\"}\n");
+    format_episode_seal_line(line, phase_tag, ticket_id, pred_k, pred_c, pred_m, outcome, blame_mask,
+                             pre_hash_hex, out_seal_hex[..], mhex[..]);
 
     existing.append(line[..]);
     return write_file_atomic(rpath[..], existing[..]);
@@ -472,6 +647,231 @@ fn sdlc_ask_cards(root_dir: const u8[:], max_cards: i64, as_json: bool, out: u8[
             format(out, "  [", k + 1, "] ", sdlc_str(st, e.id), " (", sdlc_str(st, e.kind), "/",
                    sdlc_str(st, e.status), "): ", sdlc_str(st, e.title), "\n");
         }
+    }
+    return 0;
+}
+
+// Finds the latest `PRE` seal hash for `ticket_id` in `.gfork/episodes.roots.jsonl` (returns `""` if absent).
+fn sdlc_meta_find_latest_pre(root_dir: const u8[:], ticket_id: const u8[:], out_pre_hex: u8[>..]&) -> bool {
+    out_pre_hex.clear();
+    var rpath: u8[>..] = [];
+    fs::join(rpath, root_dir, ".gfork/episodes.roots.jsonl");
+    var raw: u8[>..] = [];
+    if !read_file(rpath[..], raw) || raw.len < 4 { return false; }
+    each_split(raw[..], '\n') { ln =>
+        let t = trim(ln);
+        if t.len >= 4 && t[0] == '{' {
+            var jr = json::reader(t);
+            var ph: u8[>..] = []; var tk: u8[>..] = []; var sh: u8[>..] = [];
+            var sc: u8[>..] = [];
+            json::each_member(jr) { k =>
+                if k == "phase" { sc.clear(); ph.clear(); ph.append(json::read_string(jr, sc)); }
+                else if k == "ticket" { sc.clear(); tk.clear(); tk.append(json::read_string(jr, sc)); }
+                else if k == "seal_hash" { sc.clear(); sh.clear(); sh.append(json::read_string(jr, sc)); }
+                else { json::skip(jr); }
+            };
+            if json::finish(jr) && ph[..] == "PRE" && tk[..] == ticket_id && sh.len == 64 {
+                out_pre_hex.clear();
+                out_pre_hex.append(sh[..]);
+            }
+        }
+    };
+    return out_pre_hex.len == 64;
+}
+
+// Live `PRE` shadow seal hook (called on `gmem sdlc claim`/`submit` and `sdlc_verify`).
+fn sdlc_meta_seal_pre(root_dir: const u8[:], ticket_id: const u8[:], cone: const u8[:],
+                      rework: i64, friction_cnt: i64, out_pre_hex: u8[>..]&) -> bool {
+    var cw = ConsultantWeights {};
+    let _ = sdlc_meta_load_weights(root_dir, cw);
+    var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
+    var feats: f64[8] = [0.0; 8];
+    var mi: f64 = 0.0; var gden: f64 = 0.0;
+    sdlc_meta_extract_feats(ticket_id, cone, rework, friction_cnt, bpl, cnb, churn, feats, mi, gden);
+    let pk = kolmo_predict(cw.kolmo, bpl, cnb, churn);
+    let pc = silicon_crown_predict(cw.crown, feats);
+    let pm = meta_it_predict(cw.metait, mi, gden);
+    return append_episode_root_seal(root_dir, "PRE", ticket_id, pk, pc, pm, -1, 0, "", out_pre_hex);
+}
+
+// Live `POST` shadow settlement + online NLMS weight update (called on `verify`/`merge`/`apply`/`drop`).
+// Ensures a matching `PRE` seal exists first (never fabricates hindsight predictions!).
+fn sdlc_meta_settle_post(root_dir: const u8[:], ticket_id: const u8[:], cone: const u8[:],
+                         rework: i64, friction_cnt: i64, outcome: i64, blame_mask: u32,
+                         is_teach: bool, out_seal_hex: u8[>..]&) -> bool {
+    var cw = ConsultantWeights {};
+    let _ = sdlc_meta_load_weights(root_dir, cw);
+    var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
+    var feats: f64[8] = [0.0; 8];
+    var mi: f64 = 0.0; var gden: f64 = 0.0;
+    sdlc_meta_extract_feats(ticket_id, cone, rework, friction_cnt, bpl, cnb, churn, feats, mi, gden);
+    let pk = kolmo_predict(cw.kolmo, bpl, cnb, churn);
+    let pc = silicon_crown_predict(cw.crown, feats);
+    let pm = meta_it_predict(cw.metait, mi, gden);
+    var pre_hex: u8[>..] = [];
+    if !sdlc_meta_find_latest_pre(root_dir, ticket_id, pre_hex) {
+        let _ = append_episode_root_seal(root_dir, "PRE", ticket_id, pk, pc, pm, -1, 0, "", pre_hex);
+    }
+    let oc = if outcome != 0 { 1 } else { 0 };
+    let ok = append_episode_root_seal(root_dir, "POST", ticket_id, pk, pc, pm, oc, blame_mask, pre_hex[..], out_seal_hex);
+    let y = oc as f64;
+    kolmo_apply_update(cw.kolmo, bpl, cnb, churn, y);
+    silicon_crown_apply_teach(cw.crown, feats, y, 0.1, is_teach);
+    meta_it_apply_update(cw.metait, mi, gden, y);
+    cw.updates += 1;
+    let _ = sdlc_meta_save_weights(root_dir, cw);
+    return ok;
+}
+
+pure fn ep_name_gt(a: const u8[:], b: const u8[:]) -> bool {
+    let n = min(a.len, b.len);
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] > b[i]; }
+    }
+    return a.len > b.len;
+}
+
+// `gmem sdlc replay-episodes`: prequentially replays `.gfork/episodes/*.jsonl` in chronological order,
+// sealing every episode `PRE -> POST` into `.gfork/episodes.roots.jsonl` (single atomic write!) and
+// updating `.gfork/local/consultants_state.json`.
+fn sdlc_meta_replay_episodes(root_dir: const u8[:], as_json: bool, out: u8[>..]&) -> i64 {
+    out.clear();
+    var ep_dir: u8[>..] = [];
+    fs::join(ep_dir, root_dir, ".gfork/episodes");
+    var flist: u8[>..] = [];
+    var files: (const u8[:])[>..] = [];
+    var fname_buf: u8[>..] = [];
+    var f_offs: i64[>..] = [];
+    var f_lens: i64[>..] = [];
+    if list_dir(ep_dir[..], flist) {
+        each_split(flist[..], '\n') { nm_raw =>
+            let nm = trim(nm_raw);
+            if ends_with(nm, ".jsonl") {
+                f_offs.push(fname_buf.len);
+                f_lens.push(nm.len);
+                fname_buf.append(nm);
+            }
+        };
+    }
+    for i in 0..f_offs.len {
+        files.push(fname_buf[f_offs[i]..f_offs[i] + f_lens[i]]);
+    }
+    // Sort episode shards lexicographically (`ep_YYYYMM.jsonl`) for deterministic prequential order.
+    if files.len > 1 {
+        for i in 1..files.len {
+            let key = files[i];
+            var j = i - 1;
+            while j >= 0 && ep_name_gt(files[j], key) {
+                files[j + 1] = files[j];
+                j -= 1;
+            }
+            files[j + 1] = key;
+        }
+    }
+
+    var cw = ConsultantWeights {};
+    var mmr = blake3::CompactMmr {};
+    blake3::mmr_init(mmr);
+    var roots_buf: u8[>..] = [];
+    var n_replayed: i64 = 0;
+    var n_teach: i64 = 0;
+    var prior_rework = dictionary<u64, i64> {};
+    var prior_fric   = dictionary<u64, i64> {};
+    var fp: u8[>..] = [];
+    var raw: u8[>..] = [];
+    for fnm in files {
+        fp.clear();
+        fs::join(fp, ep_dir[..], fnm);
+        raw.clear();
+        if !read_file(fp[..], raw) { continue; }
+        each_split(raw[..], '\n') { ln =>
+            let t = trim(ln);
+            if t.len >= 4 && t[0] == '{' {
+                var jr = json::reader(t);
+                var op: u8[>..] = []; var req_id: u8[>..] = []; var verdict: u8[>..] = [];
+                var steer: i64 = 0;
+                var sc: u8[>..] = [];
+                json::each_member(jr) { k =>
+                    if k == "op" { sc.clear(); op.clear(); op.append(json::read_string(jr, sc)); }
+                    else if k == "req_id" { sc.clear(); req_id.clear(); req_id.append(json::read_string(jr, sc)); }
+                    else if k == "verdict" { sc.clear(); verdict.clear(); verdict.append(json::read_string(jr, sc)); }
+                    else if k == "steer_tier" { steer = json::read_int(jr); }
+                    else { json::skip(jr); }
+                };
+                if json::finish(jr) && req_id.len > 0 {
+                    // Outcome = 1 on failure/rejection/rework/drop/kill/friction; 0 on clean pass/merge/apply.
+                    let is_fail = verdict[..] == "FAIL" || verdict[..] == "REJECTED" || verdict[..] == "KILLED" ||
+                                  verdict[..] == "DROPPED" || op[..] == "friction" || op[..] == "drop" || op[..] == "kill";
+                    let oc: i64 = if is_fail { 1 } else { 0 };
+                    let bmask: u32 = if op[..] == "friction" { BLAME_VERDICT } else { 0 };
+                    let is_t = steer >= 3;
+                    if is_t { n_teach += 1; }
+                    // Strictly causal prior counters (zero current-episode label leakage into `PRE`!).
+                    let tk_h = fnv1a_64(req_id[..]);
+                    let pr_rw: i64 = prior_rework.get(tk_h) ?? 0;
+                    let pr_fr: i64 = prior_fric.get(tk_h) ?? 0;
+                    var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
+                    var feats: f64[8] = [0.0; 8];
+                    var mi: f64 = 0.0; var gden: f64 = 0.0;
+                    sdlc_meta_extract_feats(req_id[..], op[..], pr_rw, pr_fr, bpl, cnb, churn, feats, mi, gden);
+                    // 1. PRE prediction BEFORE updating weights (strict prequential anti-hindsight!)
+                    let pk = kolmo_predict(cw.kolmo, bpl, cnb, churn);
+                    let pc = silicon_crown_predict(cw.crown, feats);
+                    let pm = meta_it_predict(cw.metait, mi, gden);
+                    let d_pre = compute_seal_digest("PRE", req_id[..], pk, pc, pm, -1, 0, "");
+                    let _ = blake3::mmr_append(mmr, d_pre);
+                    var pre_hex: u8[>..] = []; blake3::to_hex(d_pre, pre_hex);
+                    let mr_pre = blake3::mmr_root(mmr);
+                    var r_pre: u8[>..] = []; blake3::to_hex(mr_pre, r_pre);
+                    format_episode_seal_line(roots_buf, "PRE", req_id[..], pk, pc, pm, -1, 0, "", pre_hex[..], r_pre[..]);
+
+                    // 2. POST settlement
+                    let d_post = compute_seal_digest("POST", req_id[..], pk, pc, pm, oc, bmask, pre_hex[..]);
+                    let _ = blake3::mmr_append(mmr, d_post);
+                    var post_hex: u8[>..] = []; blake3::to_hex(d_post, post_hex);
+                    let mr_post = blake3::mmr_root(mmr);
+                    var r_post: u8[>..] = []; blake3::to_hex(mr_post, r_post);
+                    format_episode_seal_line(roots_buf, "POST", req_id[..], pk, pc, pm, oc, bmask,
+                                             pre_hex[..], post_hex[..], r_post[..]);
+
+                    // 3. Online weight update + causal prior counter update strictly AFTER settlement
+                    let y = oc as f64;
+                    kolmo_apply_update(cw.kolmo, bpl, cnb, churn, y);
+                    silicon_crown_apply_teach(cw.crown, feats, y, 0.1, is_t);
+                    meta_it_apply_update(cw.metait, mi, gden, y);
+                    if is_fail { let _ = insert(prior_rework, tk_h, pr_rw + 1); }
+                    if op[..] == "friction" { let _ = insert(prior_fric, tk_h, pr_fr + 1); }
+                    cw.updates += 1;
+                    n_replayed += 1;
+                }
+            }
+        };
+    }
+
+    var gdir: u8[>..] = [];
+    fs::join(gdir, root_dir, ".gfork");
+    let _ = fs::make_dirs(gdir[..]);
+    var rpath: u8[>..] = [];
+    fs::join(rpath, gdir[..], "episodes.roots.jsonl");
+    if n_replayed > 0 {
+        let _ = write_file_atomic(rpath[..], roots_buf[..]);
+        let _ = sdlc_meta_save_weights(root_dir, cw);
+    }
+
+    var ls = LeaderboardSummary {};
+    sdlc_leaderboard_compute(root_dir, "", ls);
+    if as_json {
+        format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"replay-episodes\",\"episodes\":", n_replayed,
+               ",\"teach_episodes\":", n_teach, ",\"pre_seals\":", ls.n_pre, ",\"post_seals\":", ls.n_post,
+               ",\"brier_kolmo\":");
+        json::format_number(out, ls.brier_k);
+        out.append(",\"brier_crown\":"); json::format_number(out, ls.brier_c);
+        out.append(",\"brier_metait\":"); json::format_number(out, ls.brier_m);
+        out.append("}\n");
+    } else {
+        format(out, "gmem sdlc replay-episodes: replayed=", n_replayed, " teach=", n_teach,
+               " seals=", ls.n_post, " brier=[kolmo=", ls.brier_k, ", crown=", ls.brier_c,
+               ", metait=", ls.brier_m, "]\n");
     }
     return 0;
 }

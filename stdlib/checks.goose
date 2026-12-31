@@ -387,6 +387,90 @@ fn trace_noted(note_name: const u8[:]) {
     }
 }
 
+pure fn ct_is_valid_qident(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    var seg_start = true;
+    var i: i64 = 0;
+    while i < s.len {
+        let c = s[i];
+        if c == ':' {
+            if seg_start || i + 1 >= s.len || s[i + 1] != ':' { return false; }
+            seg_start = true;
+            i += 2;
+            continue;
+        }
+        let is_a = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        let is_d = c >= '0' && c <= '9';
+        if seg_start {
+            if !is_a { return false; }
+            seg_start = false;
+        } else if !is_a && !is_d {
+            return false;
+        }
+        i += 1;
+    }
+    return !seg_start;
+}
+
+// 7b. `53C-REGIMES-EPOCH-IMMUNE`: Zero-alloc Stage-3 counter instrumentation for `@<note_name>` functions.
+fn instrument_metrics(note_name: const u8[:], counter_var: const u8[:]) {
+    if note_name.len == 0 { return; }
+    if !ct_is_valid_qident(counter_var) {
+        check_error("<checks::instrument_metrics>", 1,
+                    str("checks::instrument_metrics: invalid counter_var identifier `", counter_var, "`"));
+        return;
+    }
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    var di = DeclIndex {};
+    decl_index_build(di, pool, [], [], fns, [], [], []);
+    for n in decl_notes() {
+        if decl_str(pool, n.name) != note_name { continue; }
+        let owner = decl_str(pool, n.owner);
+        let fi = di_find_fn_exact(di, pool, fns, owner);
+        if fi < 0 { continue; }
+        if fi < locs.len && (locs[fi].flags & (FN_LOC_STDLIB | FN_LOC_EXTERN)) != 0 { continue; }
+        if (fns[fi].flags & (DECL_EXTERN | DECL_PURE | DECL_GENERIC | DECL_THREAD)) != 0 { continue; }
+        ct_insert_before(owner, str(counter_var, " += 1;"));
+    }
+}
+
+// 7c. `53C-REGIMES-EPOCH-IMMUNE`: Zero-alloc Stage-3 flight-recorder instrumentation via `trace_ir::record_loc`.
+fn instrument_flight(note_name: const u8[:], ring_var: const u8[:]) {
+    if note_name.len == 0 { return; }
+    if !ct_is_valid_qident(ring_var) {
+        check_error("<checks::instrument_flight>", 1,
+                    str("checks::instrument_flight: invalid ring_var identifier `", ring_var, "`"));
+        return;
+    }
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    var di = DeclIndex {};
+    decl_index_build(di, pool, [], [], fns, [], [], []);
+    for n in decl_notes() {
+        if decl_str(pool, n.name) != note_name { continue; }
+        let owner = decl_str(pool, n.owner);
+        let fi = di_find_fn_exact(di, pool, fns, owner);
+        if fi < 0 { continue; }
+        if fi < locs.len && (locs[fi].flags & (FN_LOC_STDLIB | FN_LOC_EXTERN)) != 0 { continue; }
+        if (fns[fi].flags & (DECL_EXTERN | DECL_PURE | DECL_GENERIC | DECL_THREAD)) != 0 { continue; }
+        var oesc: u8[>..] = [];
+        for ch in owner {
+            if ch == '\\' || ch == '"' { oesc.push('\\'); }
+            oesc.push(ch);
+        }
+        var pre: u8[>..] = [];
+        var post: u8[>..] = [];
+        format(pre,  "trace_ir::record_loc(", ring_var, ", clock_ns() as! u64, 0, 0, 0, trace_ir::EventKind.Call, \"",
+               oesc[..], "\", \"", oesc[..], "\", \"enter\");");
+        format(post, "trace_ir::record_loc(", ring_var, ", clock_ns() as! u64, 0, 0, 0, trace_ir::EventKind.Return, \"",
+               oesc[..], "\", \"", oesc[..], "\", \"exit\");");
+        ct_wrap_fn(owner, pre[..], post[..]);
+    }
+}
+
 // 8. Instruments every non-stdlib, non-extern, non-`main` function with `<counter_var> += 1;`.
 fn fn_coverage(counter_var: const u8[:]) {
     let pool = decl_pool();
@@ -1520,7 +1604,7 @@ fn no_false_sharing(min_stride: i64 = 64) {
 // 17. Stage 37C-Perf (Bucket D): `#secret` DSE-Safe Zeroing Lint (`checks::secret_zero_check`).
 //     Flags non-stdlib functions (unless `@secret_zero_exempt`) accepting mutable `#secret`
 //     parameters that contain a manual loop without directly or transitively calling `secure_zero`.
-fn secret_zero_check() {
+fn secret_zero_check(skip_pkg: bool = false) {
     let pool = decl_pool();
     let fns = decl_fns();
     let locs = decl_fn_locs();
@@ -1562,6 +1646,7 @@ fn secret_zero_check() {
 
     for i in 0..nf {
         if i < locs.len && (locs[i].flags & FN_LOC_STDLIB) != 0 { continue; }
+        if skip_pkg && i < locs.len && (locs[i].flags & FN_LOC_PKG) != 0 { continue; }
         if !has_loop[i] || calls_sz[i] || exempt[i] { continue; }
         var mut_secret = false;
         for p in params {
@@ -2594,22 +2679,32 @@ fn no_alloc_hot(file_substr: const u8[:], include_pkgs: bool = false) {
     }
 }
 
-// `CP-202` Law 1: Audits all `checkfree` / `@constant_time` / `#gpu::kernel` functions (including dormant
-// package fns when `include_pkgs == true`) so zero dormant BCE/abort regressions hide uncompiled!
+// `CP-202` Law 1 + `53C-REGIMES-EPOCH-IMMUNE`: Audits all `checkfree` / `@constant_time` / `#gpu::kernel`
+// functions (including dormant package fns when `include_pkgs == true`) so zero dormant BCE/abort regressions hide!
 fn audit_dormant_verified(include_pkgs: bool = false) {
     let pool = decl_pool();
     let fns = decl_fns();
     let locs = decl_fn_locs();
     let claims = decl_claims();
+    let notes = decl_notes();
+    var di = DeclIndex {};
+    decl_index_build(di, pool, [], [], fns, [], [], notes);
     for i in 0..claims.len {
         if i >= fns.len { continue; }
         if !include_pkgs && i < locs.len && (locs[i].flags & (FN_LOC_STDLIB | FN_LOC_PKG)) != 0 { continue; }
-        if (fns[i].flags & DECL_CHECKFREE) != 0 && claims[i].kept_check_cnt > 0 {
+        let nm = decl_str(pool, fns[i].name);
+        let is_cf = (fns[i].flags & DECL_CHECKFREE) != 0;
+        let is_ct = di_has_note(di, pool, notes, nm, "constant_time");
+        let is_gk = di_has_note(di, pool, notes, nm, "gpu::kernel");
+        if !is_cf && !is_ct && !is_gk { continue; }
+        let has_abort = (claims[i].abort_mask & EF_ABORT) != 0;
+        if claims[i].kept_check_cnt > 0 || ((is_ct || is_gk) && has_abort) {
             let ff = if i < locs.len { decl_str(pool, locs[i].file) } else { decl_str(pool, fns[i].file) };
             let fl = if i < locs.len { locs[i].line } else { fns[i].line };
-            check_error(ff, fl, str("checks::audit_dormant_verified: checkfree fn `",
-                                    decl_str(pool, fns[i].name), "` retains kept_check_cnt=",
-                                    claims[i].kept_check_cnt));
+            let kind: const u8[:] = if is_ct { "@constant_time" } else if is_gk { "#gpu::kernel" } else { "checkfree" };
+            check_error(ff, fl, str("checks::audit_dormant_verified: ", kind, " fn `",
+                                    nm, "` retains kept_check_cnt=", claims[i].kept_check_cnt,
+                                    " abort=", if has_abort { 1 } else { 0 }));
         }
     }
 }
@@ -2852,32 +2947,60 @@ fn noabort_strict_module(file_substr: const u8[:], max_kept_checks: i64 = 0) {
     cap_check_noabort_cone(file_substr, vis[..], max_kept_checks);
 }
 
-// `53A-CHECKS-HYGIENE`: Self-activating 95/5 whole-program check suite (`#check #run checks::suite()`).
-// Inspects live `decl_notes` & `profile` ("default"|"web"|"fullstack"|"gpu"|"wasm"|"stdlib") to
-// auto-activate applicable high-ROI checks with zero vacuous noise!
+// `53A-CHECKS-HYGIENE` + `53C-REGIMES-EPOCH-IMMUNE`: Self-activating 95/5 whole-program check suite
+// (`#check #run checks::suite()`). Builds ONE shared `DeclIndex` to auto-activate applicable high-ROI checks
+// (`verify_shadow_externs`, `no_alloc_hot`, `constant_time`, `secret_zero_check`, `policy_enforced`,
+// `no_false_sharing`, `actor_topology`) with zero vacuous noise!
 fn suite(profile: const u8[:] = "default") {
     must_use();
     let pool = decl_pool();
+    let fns = decl_fns();
     let notes = decl_notes();
+    let edges = decl_call_edges();
+    var di = DeclIndex {};
+    decl_index_build(di, pool, [], [], fns, [], [], notes);
     var has_shadow = false;
     var has_hot = false;
     var has_web_route = false;
+    var has_ct = false;
+    var has_secret = false;
+    var has_policy = false;
+    var has_shared = false;
     for n in notes {
+        let nf = decl_str(pool, n.file);
+        let is_lib = path_contains(nf, "stdlib/") || path_contains(nf, "packages/");
         let nm = decl_str(pool, n.name);
         if nm == "verify::shadow" || nm == "shadow" { has_shadow = true; }
         else if nm == "hot" { has_hot = true; }
-        else if nm == "web::Route" { has_web_route = true; }
+        else if nm == "web::Route" || starts_with(nm, "web::") || nm == "route" || nm == "route_mut" { has_web_route = true; }
+        else if !is_lib && nm == "constant_time" { has_ct = true; }
+        else if !is_lib && nm == "secret" { has_secret = true; }
+        else if nm == "policy" || nm == "gfork::policy" { has_policy = true; }
+        else if !is_lib && nm == "shared" { has_shared = true; }
+    }
+    var has_mput = false;
+    for e in edges {
+        if e.callee >= 0 && e.callee < fns.len && base_name(decl_str(pool, fns[e.callee].name)) == "mput" {
+            has_mput = true;
+            break;
+        }
     }
     if has_shadow { verify_shadow_externs(); }
     if has_hot { no_alloc_hot(""); }
+    if has_ct { constant_time(); }
+    if has_secret { secret_zero_check(true); }
+    if has_shared { no_false_sharing(); }
+    if has_mput { actor_topology(); }
     if profile == "default" {
         if has_web_route { forbid_blocking_in_handlers("handle_", "web::Route", true); }
+        if has_policy && has_web_route { policy_enforced_with_idx(pool, fns, notes, edges, di); }
     } else if profile == "web" {
         forbid_blocking_in_handlers("handle_", "web::Route");
+        if has_policy { policy_enforced_with_idx(pool, fns, notes, edges, di); }
     } else if profile == "fullstack" {
         forbid_blocking_in_handlers("handle_", "web::Route");
         sec_hygiene();
-        policy_enforced();
+        policy_enforced_with_idx(pool, fns, notes, edges, di);
     } else if profile == "gpu" {
         if !has_hot { no_alloc_hot(""); }
     } else if profile == "wasm" {
@@ -2888,6 +3011,218 @@ fn suite(profile: const u8[:] = "default") {
         check_error("<checks::suite>", 1,
                     str("checks::suite: unknown profile `", profile,
                         "` (expected default|web|fullstack|gpu|wasm|stdlib)"));
+    }
+}
+
+// ---- `53C-REGIMES-EPOCH-IMMUNE`: 6 Composable Zero-Keyword Compiler Regimes + Auditable `@checks::waiver` ----
+
+struct WaiverNote {
+    rule:         const u8[:] = "",
+    reason:       const u8[:] = "",
+    expiry_epoch: i64         = 0,
+}
+
+pure fn waiver(rule: const u8[:], reason: const u8[:], expiry_epoch: i64) -> WaiverNote {
+    return WaiverNote { rule: rule, reason: reason, expiry_epoch: expiry_epoch };
+}
+
+// Parses `@checks::waiver("regime:rule", "reason", expiry_epoch)` or `@waiver(rule=..., reason=..., expiry_epoch=N)`.
+// Returns `(has_match, valid_unexpired)` and fills `err_out` when expired or missing reason.
+fn check_fn_waiver(pool: const u8[:], notes: const DeclNote[:], fn_name: const u8[:],
+                   rule_id: const u8[:], cur_epoch: i64, err_out: u8[>..]&) -> bool, bool {
+    err_out.clear();
+    for n in notes {
+        let nn = decl_str(pool, n.name);
+        if nn != "checks::waiver" && nn != "allow::waiver" && nn != "waiver" { continue; }
+        let own = decl_str(pool, n.owner);
+        if own != fn_name { continue; }
+        let args = decl_str(pool, n.args);
+        let r_k, has_rk = ct_note_arg(args, "rule");
+        let rsn_k, has_rsn = ct_note_arg(args, "reason");
+        let exp_k, has_exp = ct_note_arg(args, "expiry_epoch");
+        var rule_s: const u8[:] = r_k;
+        var reason_s: const u8[:] = rsn_k;
+        var exp_s: const u8[:] = exp_k;
+        if !has_rk {
+            // Positional `"regime:rule", "reason", N` fallback
+            var p0: i64 = 0;
+            let e0, ok0 = ct_note_scan_seg(args, p0);
+            if ok0 && e0 > p0 {
+                rule_s = ct_unquote(ct_trim(args[p0..e0]));
+                if e0 + 1 < args.len {
+                    let e1, ok1 = ct_note_scan_seg(args, e0 + 1);
+                    if ok1 {
+                        reason_s = ct_unquote(ct_trim(args[e0 + 1..e1]));
+                        if e1 + 1 < args.len {
+                            let e2, ok2 = ct_note_scan_seg(args, e1 + 1);
+                            if ok2 { exp_s = ct_unquote(ct_trim(args[e1 + 1..e2])); }
+                        }
+                    }
+                }
+            }
+            let _ = has_rsn; let _ = has_exp;
+        }
+        if rule_s != rule_id { continue; }
+        if ct_trim(reason_s).len == 0 {
+            format(err_out, "EXPIRED_OR_INVALID_WAIVER: @allow::waiver(", rule_id, ") on `", fn_name, "` requires non-empty reason");
+            return true, false;
+        }
+        let exp_ep, ok_ep = parse_int(exp_s);
+        if !ok_ep || exp_ep < cur_epoch {
+            format(err_out, "EXPIRED_OR_INVALID_WAIVER: @allow::waiver(", rule_id, ") on `", fn_name,
+                   "` expired (expiry_epoch=", exp_s, " < cur_epoch=", cur_epoch, ")");
+            return true, false;
+        }
+        return true, true;
+    }
+    return false, false;
+}
+
+// Composes any subset of 6 zero-keyword compiler regimes (`total|deterministic|zero-trust|crypto|kernel|hostile-world`),
+// separated by `,` or `|`, over non-stdlib functions matching `file_substr` (empty = all non-stdlib/non-pkg fns).
+fn regime(spec_csv: const u8[:], file_substr: const u8[:] = "", cur_epoch: i64 = 2) {
+    var r_total = false;
+    var r_det = false;
+    var r_zt = false;
+    var r_crypto = false;
+    var r_kernel = false;
+    var r_hostile = false;
+    var n_toks: i64 = 0;
+
+    var pos: i64 = 0;
+    while pos <= spec_csv.len {
+        var end = pos;
+        while end < spec_csv.len && spec_csv[end] != ',' && spec_csv[end] != '|' { end += 1; }
+        let tok = ct_trim(spec_csv[pos..end]);
+        pos = end + 1;
+        if tok.len == 0 { continue; }
+        n_toks += 1;
+        if tok == "total" { r_total = true; }
+        else if tok == "deterministic" { r_det = true; }
+        else if tok == "zero-trust" { r_zt = true; }
+        else if tok == "crypto" { r_crypto = true; }
+        else if tok == "kernel" { r_kernel = true; }
+        else if tok == "hostile-world" { r_hostile = true; r_zt = true; r_det = true; }
+        else {
+            check_error("<checks::regime>", 1,
+                        str("checks::regime: unknown regime `", tok,
+                            "` (expected total|deterministic|zero-trust|crypto|kernel|hostile-world)"));
+            return;
+        }
+    }
+    if n_toks == 0 {
+        check_error("<checks::regime>", 1, "checks::regime: empty regime spec");
+        return;
+    }
+
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let effs = decl_effects();
+    let claims = decl_claims();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
+
+    // Precompute per-function effect bitmask once (`O(E)`): `ef.kind == 5` carries packed `EF_*` mask,
+    // combined with `claims[fi].abort_mask` (exact compiler-proved transitive `EF_*` mask).
+    var fn_eff: i64[>..] = [];
+    fn_eff.resize(fns.len, 0);
+    for ef in effs {
+        if ef.fn_ >= 0 && ef.fn_ < fns.len && ef.kind == 5 {
+            fn_eff[ef.fn_] |= ef.line;
+        }
+    }
+    for ci in 0..min(claims.len, fns.len) {
+        fn_eff[ci] |= claims[ci].abort_mask;
+    }
+
+    // Mutual-recursion cycle check via `csr::tarjan_scc` when `total` is active.
+    var in_cycle: bool[>..] = [];
+    in_cycle.resize(fns.len, false);
+    if r_total && fns.len > 0 {
+        var es: u32[>..] = []; var ed: u32[>..] = [];
+        for e in edges {
+            if e.caller >= 0 && e.caller < fns.len && e.callee >= 0 && e.callee < fns.len {
+                if e.caller == e.callee { in_cycle[e.caller] = true; }
+                es.push(e.caller as! u32); ed.push(e.callee as! u32);
+            }
+        }
+        var cg = csr::CsrSlice<u32> {};
+        var cgs = csr::GraphScratch {};
+        if csr::csr_build_directed(cg, cgs, fns.len, es[..], ed[..]) {
+            var comp: u32[>..] = [];
+            var csz: u32[>..] = [];
+            let nc = csr::csr_tarjan_scc(cg, cgs, comp, csz);
+            for fi in 0..fns.len {
+                if fi < comp.len && comp[fi] < nc && csz[comp[fi]] > 1 { in_cycle[fi] = true; }
+            }
+        }
+    }
+
+    var werr: u8[>..] = [];
+    for fi in 0..fns.len {
+        let ffile = if fi < locs.len { decl_str(pool, locs[fi].file) } else { decl_str(pool, fns[fi].file) };
+        let fline = if fi < locs.len { locs[fi].line } else { fns[fi].line };
+        if fi < locs.len && (locs[fi].flags & (FN_LOC_STDLIB | FN_LOC_EXTERN)) != 0 { continue; }
+        if file_substr.len == 0 && fi < locs.len && (locs[fi].flags & FN_LOC_PKG) != 0 { continue; }
+        if file_substr.len > 0 && !path_contains(ffile, file_substr) { continue; }
+        let fnm = decl_str(pool, fns[fi].name);
+        if fnm == "main" { continue; }
+        let em = fn_eff[fi];
+        let kc = if fi < claims.len { claims[fi].kept_check_cnt } else { 0 };
+        let ab = (em & EF_ABORT) != 0;
+
+        if r_total {
+            if (fns[fi].flags & DECL_RECURSIVE) != 0 || in_cycle[fi] {
+                let m, ok = check_fn_waiver(pool, notes, fnm, "total:recursion", cur_epoch, werr);
+                if !m { check_error(ffile, fline, str("checks::regime(total): recursive fn `", fnm, "` forbidden")); }
+                else if !ok { check_error(ffile, fline, werr[..]); }
+            }
+            if ab || kc > 0 {
+                let m, ok = check_fn_waiver(pool, notes, fnm, "total:abort", cur_epoch, werr);
+                if !m { check_error(ffile, fline, str("checks::regime(total): fn `", fnm, "` may abort (kept_checks=", kc, ")")); }
+                else if !ok { check_error(ffile, fline, werr[..]); }
+            }
+        }
+        if r_det {
+            let det_bad = em & (EF_OS_TIME | EF_FS | EF_NET | EF_THREAD | EF_EXTERN);
+            if det_bad != 0 {
+                let m, ok = check_fn_waiver(pool, notes, fnm, "deterministic:nondet", cur_epoch, werr);
+                if !m { check_error(ffile, fline, str("checks::regime(deterministic): fn `", fnm, "` uses non-deterministic effect mask=", det_bad)); }
+                else if !ok { check_error(ffile, fline, werr[..]); }
+            }
+        }
+        if r_zt {
+            let zt_bad = em & (EF_TRUSTED | EF_EXTERN | EF_AS_NARROW);
+            if zt_bad != 0 {
+                let m, ok = check_fn_waiver(pool, notes, fnm, "zero-trust:unsafe", cur_epoch, werr);
+                if !m { check_error(ffile, fline, str("checks::regime(zero-trust): fn `", fnm, "` uses forbidden effect mask=", zt_bad)); }
+                else if !ok { check_error(ffile, fline, werr[..]); }
+            }
+        }
+        if r_kernel {
+            let k_bad = em & (EF_ALLOC | EF_BLOCKING | EF_ABORT);
+            if k_bad != 0 {
+                let m, ok = check_fn_waiver(pool, notes, fnm, "kernel:noalloc_noabort", cur_epoch, werr);
+                if !m { check_error(ffile, fline, str("checks::regime(kernel): fn `", fnm, "` uses alloc/blocking/abort mask=", k_bad)); }
+                else if !ok { check_error(ffile, fline, werr[..]); }
+            }
+        }
+    }
+
+    if r_zt {
+        sec_hygiene();
+        policy_enforced();
+    }
+    if r_crypto {
+        constant_time();
+        secret_zero_check();
+    }
+    if r_hostile {
+        must_use();
+    }
+    if r_crypto || r_hostile {
+        audit_dormant_verified();
     }
 }
 
@@ -2927,19 +3262,27 @@ fn sec_hygiene() {
     }
 }
 
-// `53A-SEC-WEB-POL` + `53B-CSR-VERIFY-BLAME` (EXP-W2 295x): Unbypassable transitive `#policy`
-// Enforcement Gate on `#web::*` Route Handlers over canonical `stdlib/csr.goose` CSR graph!
+// `53A-SEC-WEB-POL` + `53B-CSR-VERIFY-BLAME` + `53C-REGIMES-EPOCH-IMMUNE`:
+// Unbypassable transitive `#policy` Write + Read-IDOR + Discarded-Bool Enforcement Gate on `#web::*`
+// Route Handlers over canonical `stdlib/csr.goose` CSR graph + `DeclIndex`!
 // Rejects any `#web::*` handler that:
-//   (1) transitively mutates a `#policy` record without calling `<Rec>_can_write` (with shortest
-//       call-path blame witness `h -> helper -> Rec_insert`), OR
-//   (2) mutates BEFORE the earliest `<Rec>_can_write` policy gate in source/CFG order!
+//   (1) discards the boolean result of `<Rec>_can_write*` / `<Rec>_can_read*` (`e.discarded != 0`), OR
+//   (2) transitively mutates (`_insert`/`_update`/`_delete`/`_put`) without `<Rec>_can_write*`, OR
+//   (3) transitively reads (`_get`/`_find_*`/`_scan`) without `<Rec>_can_read*` (Read-IDOR / BOLA!), OR
+//   (4) accesses the record BEFORE the earliest policy gate in source/CFG order!
 fn policy_enforced() {
     let pool = decl_pool();
     let fns = decl_fns();
-    let locs = decl_fn_locs();
     let notes = decl_notes();
     let edges = decl_call_edges();
+    var di = DeclIndex {};
+    decl_index_build(di, pool, [], [], fns, [], [], notes);
+    policy_enforced_with_idx(pool, fns, notes, edges, di);
+}
 
+fn policy_enforced_with_idx(pool: const u8[:], fns: const DeclFn[:], notes: const DeclNote[:],
+                            edges: const CallEdgeRow[:], di: const DeclIndex&) {
+    let locs = decl_fn_locs();
     var pol_recs: (const u8[:])[>..] = [];
     for n in notes {
         let nn = decl_str(pool, n.name);
@@ -2957,19 +3300,54 @@ fn policy_enforced() {
     for n in notes {
         let nn = decl_str(pool, n.name);
         let own = decl_str(pool, n.owner);
-        if starts_with(nn, "web::") || nn == "web" || nn == "route" || nn == "route_mut" {
-            for i in 0..fns.len { if decl_str(pool, fns[i].name) == own { is_web_h[i] = true; } }
-        } else if nn == "unchecked_policy" {
-            for i in 0..fns.len { if decl_str(pool, fns[i].name) == own { is_exempt[i] = true; } }
+        let want_web = starts_with(nn, "web::") || nn == "web" || nn == "route" || nn == "route_mut";
+        let want_ex = nn == "unchecked_policy";
+        if (want_web || want_ex) && di.fn_head.len > 0 {
+            var cur = di.fn_head[(ptrhash_fnv1a(own) & di.fn_mask) as i64];
+            while cur >= 0 {
+                if decl_str(pool, fns[cur].name) == own {
+                    if want_web { is_web_h[cur] = true; }
+                    if want_ex { is_exempt[cur] = true; }
+                }
+                cur = di.fn_next[cur];
+            }
         }
     }
     let nvals = decl_note_vals();
     for nv in nvals {
         let tn = decl_str(pool, nv.type_name);
         let own = decl_str(pool, nv.owner);
-        if own.len > 0 && (tn == "web::Route" || base_name(tn) == "Route") {
-            for i in 0..fns.len { if decl_str(pool, fns[i].name) == own { is_web_h[i] = true; } }
+        if own.len > 0 && (tn == "web::Route" || base_name(tn) == "Route") && di.fn_head.len > 0 {
+            var cur = di.fn_head[(ptrhash_fnv1a(own) & di.fn_mask) as i64];
+            while cur >= 0 {
+                if decl_str(pool, fns[cur].name) == own { is_web_h[cur] = true; }
+                cur = di.fn_next[cur];
+            }
         }
+    }
+
+    // Close discarded-bool policy crack: precompute `is_pol_gate` once over `fns` (0 per-edge allocations!).
+    var is_pol_gate: u8[>..] = [];
+    is_pol_gate.resize(fns.len, 0);
+    for fi in 0..fns.len {
+        let cn = base_name(decl_str(pool, fns[fi].name));
+        if find_bytes(cn, "_can_") < 0 { continue; }
+        for pr in pol_recs {
+            if cn.len >= pr.len + 9 && cn[..pr.len] == pr &&
+               (starts_with(cn[pr.len..], "_can_write") || starts_with(cn[pr.len..], "_can_read")) {
+                is_pol_gate[fi] = 1;
+                break;
+            }
+        }
+    }
+    for e in edges {
+        if e.discarded == 0 || e.caller < 0 || e.caller >= fns.len || e.callee < 0 || e.callee >= fns.len { continue; }
+        if is_exempt[e.caller] || is_pol_gate[e.callee] == 0 { continue; }
+        let ef = decl_str(pool, e.file);
+        check_error(ef, e.line,
+                    str("checks::policy_enforced: discarded return value of policy gate `",
+                        base_name(decl_str(pool, fns[e.callee].name)), "` in `",
+                        decl_str(pool, fns[e.caller].name), "`"));
     }
 
     // Build ONE O(V+E) CSR call graph + per-caller CSR edge-line table (eliminates cubic BFS!).
@@ -2986,7 +3364,6 @@ fn policy_enforced() {
     var g = csr::CsrSlice<u32> {};
     var gs = csr::GraphScratch {};
     if !csr::csr_build_directed(g, gs, fns.len, e_src[..], e_dst[..]) { return; }
-    // Parallel CSR of call-site line numbers aligned with `g` (`for e in 0..e_src.len` scatter order).
     var g_lines = csr::CsrSlice<i64> {};
     var ln_wp: u32[>..] = [];
     ln_wp.resize(fns.len, 0);
@@ -3006,129 +3383,140 @@ fn policy_enforced() {
     ord_seen.resize(fns.len, 0);
     let empty_stop: u8[>..] = [];
     var chk_mask: u8[>..] = [];
-    var mut_mask: u8[>..] = [];
+    var acc_mask: u8[>..] = [];
     chk_mask.resize(fns.len, 0);
-    mut_mask.resize(fns.len, 0);
+    acc_mask.resize(fns.len, 0);
 
+    // Check BOTH modes per `#policy` record: mode 0 = Write (`_insert/_update/_delete/_put` -> `_can_write`),
+    // mode 1 = Read-IDOR/BOLA (`_get/_find_*/_scan` -> `_can_read`).
     for pr in pol_recs {
-        let ins_nm = str(pr, "_insert");
-        let upd_nm = str(pr, "_update");
-        let del_nm = str(pr, "_delete");
-        let put_nm = str(pr, "_put");
-        let chk_nm = str(pr, "_can_write");
-        var any_mut = false;
-        for vi in 0..fns.len {
-            let cn = base_name(decl_str(pool, fns[vi].name));
-            if cn == ins_nm[..] || cn == upd_nm[..] || cn == del_nm[..] || cn == put_nm[..] {
-                mut_mask[vi] = 1;
-                chk_mask[vi] = 0;
-                any_mut = true;
-            } else if starts_with(cn, chk_nm[..]) {
-                chk_mask[vi] = 1;
-                mut_mask[vi] = 0;
-            } else {
-                mut_mask[vi] = 0;
-                chk_mask[vi] = 0;
-            }
-        }
-        if !any_mut { continue; }
+        let ins_nm  = str(pr, "_insert");
+        let upd_nm  = str(pr, "_update");
+        let del_nm  = str(pr, "_delete");
+        let put_nm  = str(pr, "_put");
+        let get_nm  = str(pr, "_get");
+        let find_px = str(pr, "_find_");
+        let scan_nm = str(pr, "_scan");
+        let cw_nm   = str(pr, "_can_write");
+        let cr_nm   = str(pr, "_can_read");
 
-        for fi in 0..fns.len {
-            if !is_web_h[fi] || is_exempt[fi] { continue; }
-            let seed: u32[1] = [fi as! u32];
-            csr::csr_bfs_cone(g, gs, seed[..], empty_stop[..], cone);
-            var first_mut: i64 = -1;
-            var has_chk = false;
-            for vu in cone {
-                let v = vu as i64;
-                if v == fi { continue; }
-                if first_mut < 0 && mut_mask[v] != 0 { first_mut = v; }
-                if chk_mask[v] != 0 { has_chk = true; }
+        for mode in 0..2 {
+            let chk_nm: const u8[:] = if mode == 0 { cw_nm[..] } else { cr_nm[..] };
+            let verb: const u8[:]   = if mode == 0 { "mutates" } else { "reads" };
+            var any_acc = false;
+            for vi in 0..fns.len {
+                let cn = base_name(decl_str(pool, fns[vi].name));
+                let is_acc = if mode == 0 {
+                    cn == ins_nm[..] || cn == upd_nm[..] || cn == del_nm[..] || cn == put_nm[..]
+                } else {
+                    cn == get_nm[..] || starts_with(cn, find_px[..]) || cn == scan_nm[..]
+                };
+                if is_acc {
+                    acc_mask[vi] = 1;
+                    chk_mask[vi] = 0;
+                    any_acc = true;
+                } else if starts_with(cn, chk_nm) {
+                    chk_mask[vi] = 1;
+                    acc_mask[vi] = 0;
+                } else {
+                    acc_mask[vi] = 0;
+                    chk_mask[vi] = 0;
+                }
             }
-            if first_mut < 0 { continue; }
-            let mut_line: i64 = if fi < locs.len { locs[fi].line } else { 1 };
-            let mut_file: const u8[:] = if fi < locs.len { decl_str(pool, locs[fi].file) } else { "<policy>" };
+            if !any_acc { continue; }
 
-            if !has_chk {
-                let _ = csr::csr_reconstruct_path(gs, first_mut as! u32, blame);
-                var bpath: u8[>..] = [];
-                for bi in 0..blame.len {
-                    if bi > 0 { bpath.append(" -> "); }
-                    bpath.append(decl_str(pool, fns[blame[bi]].name));
+            for fi in 0..fns.len {
+                if !is_web_h[fi] || is_exempt[fi] { continue; }
+                let seed: u32[1] = [fi as! u32];
+                csr::csr_bfs_cone(g, gs, seed[..], empty_stop[..], cone);
+                var first_acc: i64 = -1;
+                var has_chk = false;
+                for vu in cone {
+                    let v = vu as i64;
+                    if v == fi { continue; }
+                    if first_acc < 0 && acc_mask[v] != 0 { first_acc = v; }
+                    if chk_mask[v] != 0 { has_chk = true; }
                 }
-                check_error(mut_file, mut_line,
-                            str("checks::policy_enforced: #web handler `", decl_str(pool, fns[fi].name),
-                                "` mutates #policy record `", pr, "` without calling `", chk_nm[..],
-                                "` [blame: ", bpath[..], "] (call policy gate or annotate `#unchecked_policy`)"));
-                continue;
-            }
+                if first_acc < 0 { continue; }
+                let acc_line: i64 = if fi < locs.len { locs[fi].line } else { 1 };
+                let acc_file: const u8[:] = if fi < locs.len { decl_str(pool, locs[fi].file) } else { "<policy>" };
 
-            // Check-before-mutate dominance: verify earliest call edge reaching a policy gate
-            // (`chk_mask`) precedes earliest unguarded call edge reaching a mutator (`mut_mask`),
-            // descending into non-gate helper callees that reach both gate & mutator.
-            // shortcut: `CallEdgeRow` carries `(caller, callee, file, line)` without CFG basic
-            // blocks, so line order along the earliest gate-reaching call chain is used.
-            ord_q.clear();
-            for oi in 0..fns.len { ord_seen[oi] = 0; }
-            ord_q.push(fi as! u32);
-            ord_seen[fi] = 1;
-            var oqh: i64 = 0;
-            var ord_viol_ln: i64 = -1;
-            var ord_chk_ln: i64 = -1;
-            var ord_fn_idx: i64 = fi;
-            while oqh < ord_q.len && ord_viol_ln < 0 {
-                let cur_u = ord_q[oqh];
-                oqh += 1;
-                var min_chk_ln: i64 = 0x7FFFFFFFFFFFFFFF;
-                var min_mut_ln: i64 = 0x7FFFFFFFFFFFFFFF;
-                let lo = g.offs[cur_u];
-                let hi = g.offs[cur_u + 1];
-                for ei in lo..hi {
-                    let c = g.data[ei];
-                    let ln = g_lines.data[ei];
-                    if ln <= 0 { continue; }
-                    let cseed: u32[1] = [c];
-                    csr::csr_bfs_cone(g, gs, cseed[..], empty_stop[..], sub_cone);
-                    var reaches_chk = false;
-                    var reaches_mut = false;
-                    for sv in sub_cone {
-                        if chk_mask[sv] != 0 { reaches_chk = true; }
-                        if mut_mask[sv] != 0 { reaches_mut = true; }
+                if !has_chk {
+                    let _ = csr::csr_reconstruct_path(gs, first_acc as! u32, blame);
+                    var bpath: u8[>..] = [];
+                    for bi in 0..blame.len {
+                        if bi > 0 { bpath.append(" -> "); }
+                        bpath.append(decl_str(pool, fns[blame[bi]].name));
                     }
-                    if reaches_chk && ln < min_chk_ln { min_chk_ln = ln; }
-                    if !reaches_chk && reaches_mut && ln < min_mut_ln { min_mut_ln = ln; }
+                    check_error(acc_file, acc_line,
+                                str("checks::policy_enforced: #web handler `", decl_str(pool, fns[fi].name),
+                                    "` ", verb, " #policy record `", pr, "` without calling `", chk_nm,
+                                    "` [blame: ", bpath[..], "] (call policy gate or annotate `#unchecked_policy`)"));
+                    continue;
                 }
-                if min_mut_ln < min_chk_ln && min_chk_ln < 0x7FFFFFFFFFFFFFFF {
-                    ord_viol_ln = min_mut_ln;
-                    ord_chk_ln = min_chk_ln;
-                    ord_fn_idx = cur_u;
-                    break;
-                }
-                // Descend into non-gate callees on or before `min_chk_ln` that reach both gate & mutator.
-                for ei in lo..hi {
-                    let c = g.data[ei];
-                    let ln = g_lines.data[ei];
-                    if ln <= 0 || ln > min_chk_ln || chk_mask[c] != 0 || ord_seen[c] != 0 { continue; }
-                    let cseed: u32[1] = [c];
-                    csr::csr_bfs_cone(g, gs, cseed[..], empty_stop[..], sub_cone);
-                    var reaches_chk = false;
-                    var reaches_mut = false;
-                    for sv in sub_cone {
-                        if chk_mask[sv] != 0 { reaches_chk = true; }
-                        if mut_mask[sv] != 0 { reaches_mut = true; }
+
+                // Check-before-access dominance along earliest gate-reaching call chain.
+                ord_q.clear();
+                for oi in 0..fns.len { ord_seen[oi] = 0; }
+                ord_q.push(fi as! u32);
+                ord_seen[fi] = 1;
+                var oqh: i64 = 0;
+                var ord_viol_ln: i64 = -1;
+                var ord_chk_ln: i64 = -1;
+                var ord_fn_idx: i64 = fi;
+                while oqh < ord_q.len && ord_viol_ln < 0 {
+                    let cur_u = ord_q[oqh];
+                    oqh += 1;
+                    var min_chk_ln: i64 = 0x7FFFFFFFFFFFFFFF;
+                    var min_acc_ln: i64 = 0x7FFFFFFFFFFFFFFF;
+                    let lo = g.offs[cur_u];
+                    let hi = g.offs[cur_u + 1];
+                    for ei in lo..hi {
+                        let c = g.data[ei];
+                        let ln = g_lines.data[ei];
+                        if ln <= 0 { continue; }
+                        let cseed: u32[1] = [c];
+                        csr::csr_bfs_cone(g, gs, cseed[..], empty_stop[..], sub_cone);
+                        var reaches_chk = false;
+                        var reaches_acc = false;
+                        for sv in sub_cone {
+                            if chk_mask[sv] != 0 { reaches_chk = true; }
+                            if acc_mask[sv] != 0 { reaches_acc = true; }
+                        }
+                        if reaches_chk && ln < min_chk_ln { min_chk_ln = ln; }
+                        if !reaches_chk && reaches_acc && ln < min_acc_ln { min_acc_ln = ln; }
                     }
-                    if reaches_chk && reaches_mut {
-                        ord_seen[c] = 1;
-                        ord_q.push(c);
+                    if min_acc_ln < min_chk_ln && min_chk_ln < 0x7FFFFFFFFFFFFFFF {
+                        ord_viol_ln = min_acc_ln;
+                        ord_chk_ln = min_chk_ln;
+                        ord_fn_idx = cur_u;
+                        break;
+                    }
+                    for ei in lo..hi {
+                        let c = g.data[ei];
+                        let ln = g_lines.data[ei];
+                        if ln <= 0 || ln > min_chk_ln || chk_mask[c] != 0 || ord_seen[c] != 0 { continue; }
+                        let cseed: u32[1] = [c];
+                        csr::csr_bfs_cone(g, gs, cseed[..], empty_stop[..], sub_cone);
+                        var reaches_chk = false;
+                        var reaches_acc = false;
+                        for sv in sub_cone {
+                            if chk_mask[sv] != 0 { reaches_chk = true; }
+                            if acc_mask[sv] != 0 { reaches_acc = true; }
+                        }
+                        if reaches_chk && reaches_acc {
+                            ord_seen[c] = 1;
+                            ord_q.push(c);
+                        }
                     }
                 }
-            }
-            if ord_viol_ln >= 0 {
-                let vf: const u8[:] = if ord_fn_idx < locs.len { decl_str(pool, locs[ord_fn_idx].file) } else { mut_file };
-                check_error(vf, ord_viol_ln,
-                            str("checks::policy_enforced: #web handler `", decl_str(pool, fns[fi].name),
-                                "` mutates #policy record `", pr, "` at line ", ord_viol_ln,
-                                " before policy gate `", chk_nm[..], "` at line ", ord_chk_ln));
+                if ord_viol_ln >= 0 {
+                    let vf: const u8[:] = if ord_fn_idx < locs.len { decl_str(pool, locs[ord_fn_idx].file) } else { acc_file };
+                    check_error(vf, ord_viol_ln,
+                                str("checks::policy_enforced: #web handler `", decl_str(pool, fns[fi].name),
+                                    "` ", verb, " #policy record `", pr, "` at line ", ord_viol_ln,
+                                    " before policy gate `", chk_nm, "` at line ", ord_chk_ln));
+                }
             }
         }
     }

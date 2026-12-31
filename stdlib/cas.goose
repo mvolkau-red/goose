@@ -627,17 +627,26 @@ pure fn is_valid_hex64(s: const u8[:]) -> bool {
     return true;
 }
 
-// Canonical `gfork.receipt.v1` BLAKE3 digest helper (`53A-FASTCHECK` — closes OWASP ASI06 receipt forgery!).
+const VERIFIER_EPOCH: i64 = 2;
+
+pure fn verifier_epoch() -> i64 { return VERIFIER_EPOCH; }
+
+// Canonical `gfork.receipt.v1` BLAKE3 digest helper (`53A-FASTCHECK` + `53C-REGIMES-EPOCH-IMMUNE`).
 // Uses length-prefixed framing (`len:value`) so delimiter collisions are impossible even if `tool` contains `|`.
+// Preserves exact v1 hash compatibility when `verifier_epoch == 0 && compiler_ver.len == 0`.
 fn receipt_canonical_digest(tool: const u8[:], verdict: const u8[:], key_hex: const u8[:],
                             refused_count: i64, source_manifest_blake3: const u8[:],
-                            payload_json: const u8[:], out_hex: u8[>..]&) {
+                            payload_json: const u8[:], out_hex: u8[>..]&,
+                            verifier_epoch: i64 = 0, compiler_ver: const u8[:] = "") {
     let pay: const u8[:] = if payload_json.len > 0 { payload_json } else { "{}" };
     var pre: u8[>..] = [];
     format(pre, "gfork.receipt.v1|", tool.len, ":", tool, "|", verdict.len, ":", verdict,
            "|", key_hex.len, ":", key_hex, "|", refused_count,
            "|", source_manifest_blake3.len, ":", source_manifest_blake3,
            "|", pay.len, ":", pay);
+    if verifier_epoch > 0 || compiler_ver.len > 0 {
+        format(pre, "|ve:", verifier_epoch, "|cv:", compiler_ver.len, ":", compiler_ver);
+    }
     let d = blake3::hash(pre[..]);
     out_hex.clear();
     blake3::to_hex(d, out_hex);
@@ -646,13 +655,15 @@ fn receipt_canonical_digest(tool: const u8[:], verdict: const u8[:], key_hex: co
 // Formats a canonical BLAKE3-signed `gfork.receipt.v1` JSON object into `out_json`.
 fn format_receipt(hex: const u8[:], tool: const u8[:], ok: bool, payload_json: const u8[:],
                   out_json: u8[>..]&, source_manifest_blake3: const u8[:] = "",
-                  refused_count: i64 = 0) -> bool {
-    if !is_valid_hex64(hex) || refused_count < 0 { return false; }
+                  refused_count: i64 = 0, verifier_epoch: i64 = 0,
+                  compiler_ver: const u8[:] = "") -> bool {
+    if !is_valid_hex64(hex) || refused_count < 0 || verifier_epoch < 0 { return false; }
     if source_manifest_blake3.len > 0 && !is_valid_hex64(source_manifest_blake3) { return false; }
     let verdict: const u8[:] = if ok && refused_count == 0 { "PASS" } else { "FAIL" };
     let pay: const u8[:] = if payload_json.len > 0 { payload_json } else { "{}" };
     var dig_hex: u8[>..] = [];
-    receipt_canonical_digest(tool, verdict, hex, refused_count, source_manifest_blake3, pay, dig_hex);
+    receipt_canonical_digest(tool, verdict, hex, refused_count, source_manifest_blake3, pay, dig_hex,
+                             verifier_epoch, compiler_ver);
     out_json.clear();
     out_json.append("{\"schema\":\"gfork.receipt.v1\",\"tool\":\"");
     json::format_escaped(out_json, tool);
@@ -664,7 +675,16 @@ fn format_receipt(hex: const u8[:], tool: const u8[:], ok: bool, payload_json: c
     out_json.append(hex);
     format(out_json, "\",\"refused_count\":", refused_count, ",\"source_manifest_blake3\":\"");
     out_json.append(source_manifest_blake3);
-    out_json.append("\",\"digest\":\"");
+    out_json.append("\"");
+    if verifier_epoch > 0 {
+        format(out_json, ",\"verifier_epoch\":", verifier_epoch);
+    }
+    if compiler_ver.len > 0 {
+        out_json.append(",\"compiler_version\":\"");
+        json::format_escaped(out_json, compiler_ver);
+        out_json.push('"');
+    }
+    out_json.append(",\"digest\":\"");
     out_json.append(dig_hex[..]);
     out_json.append("\",\"payload\":");
     out_json.append(pay);
@@ -673,22 +693,25 @@ fn format_receipt(hex: const u8[:], tool: const u8[:], ok: bool, payload_json: c
 }
 
 // Fail-closed verifier for `gfork.receipt.v1` using strict top-level JSON parsing (`json::each_member_decoded`):
-// requires exact count == 1 for all 9 canonical fields, 0 unknown keys, valid single JSON payload,
-// exact canonical BLAKE3 `digest`, optional `expected_key` match, and (when `require_pass`) `verdict == "PASS"`,
-// `ok == true`, `refused_count == 0`. Safe even when nested `payload` contains `"schema"`/`"verdict"`/`"digest"`!
-fn verify_receipt(receipt_json: const u8[:], require_pass: bool = true,
-                  expected_key: const u8[:] = "") -> bool {
+// requires exact count == 1 for all 9 canonical fields, optional `verifier_epoch`/`compiler_version` (`<= 1`),
+// 0 unknown keys, valid single JSON payload, exact canonical BLAKE3 `digest`, optional `expected_key` match,
+// and (when `require_pass`) `verdict == "PASS"`, `ok == true`, `refused_count == 0`.
+fn verify_receipt_ext(receipt_json: const u8[:], require_pass: bool, expected_key: const u8[:],
+                      out_epoch: i64&) -> bool {
+    out_epoch = 0;
     if receipt_json.len < 64 { return false; }
     var jr = json::reader(receipt_json);
     var c_sch: i64 = 0; var c_tool: i64 = 0; var c_ok: i64 = 0; var c_ver: i64 = 0;
     var c_key: i64 = 0; var c_ref: i64 = 0; var c_sm: i64 = 0; var c_dig: i64 = 0;
-    var c_pay: i64 = 0; var c_unk: i64 = 0;
+    var c_pay: i64 = 0; var c_ve: i64 = 0; var c_cv: i64 = 0; var c_unk: i64 = 0;
     var schema_s: u8[>..] = [];
     var tool_s: u8[>..] = [];
     var ok_val = false;
     var verdict_s: u8[>..] = [];
     var key_s: u8[>..] = [];
     var ref_cnt: i64 = -1;
+    var ve_val: i64 = 0;
+    var cv_s: u8[>..] = [];
     var sm_s: u8[>..] = [];
     var dig_s: u8[>..] = [];
     var pay_s: i64 = -1;
@@ -721,6 +744,14 @@ fn verify_receipt(receipt_json: const u8[:], require_pass: bool = true,
         } else if k == "refused_count" {
             c_ref += 1;
             ref_cnt = json::read_int(jr);
+        } else if k == "verifier_epoch" {
+            c_ve += 1;
+            ve_val = json::read_int(jr);
+        } else if k == "compiler_version" {
+            c_cv += 1;
+            vbuf.clear();
+            cv_s.clear();
+            cv_s.append(json::read_string(jr, vbuf));
         } else if k == "source_manifest_blake3" {
             c_sm += 1;
             vbuf.clear();
@@ -747,9 +778,11 @@ fn verify_receipt(receipt_json: const u8[:], require_pass: bool = true,
     };
     if !json::finish(jr) { return false; }
     if c_sch != 1 || c_tool != 1 || c_ok != 1 || c_ver != 1 || c_key != 1 ||
-       c_ref != 1 || c_sm != 1 || c_dig != 1 || c_pay != 1 || c_unk != 0 {
+       c_ref != 1 || c_sm != 1 || c_dig != 1 || c_pay != 1 || c_ve > 1 || c_cv > 1 || c_unk != 0 {
         return false;
     }
+    if c_ve == 1 && ve_val <= 0 { return false; }
+    if c_cv == 1 && cv_s.len == 0 { return false; }
     if schema_s[..] != "gfork.receipt.v1" { return false; }
     if verdict_s[..] != "PASS" && verdict_s[..] != "FAIL" { return false; }
     if require_pass && verdict_s[..] != "PASS" { return false; }
@@ -761,19 +794,36 @@ fn verify_receipt(receipt_json: const u8[:], require_pass: bool = true,
     if pay_s < 0 || pay_e <= pay_s || pay_e > receipt_json.len { return false; }
     let pay = receipt_json[pay_s..pay_e];
     var want_hex: u8[>..] = [];
-    receipt_canonical_digest(tool_s[..], verdict_s[..], key_s[..], ref_cnt, sm_s[..], pay, want_hex);
+    receipt_canonical_digest(tool_s[..], verdict_s[..], key_s[..], ref_cnt, sm_s[..], pay, want_hex,
+                             ve_val, cv_s[..]);
     if want_hex.len != 64 { return false; }
     var diff: u8 = 0;
     for i in 0..64 { diff |= want_hex[i] ^ dig_s[i]; }
-    return diff == 0;
+    if diff != 0 { return false; }
+    out_epoch = ve_val;
+    return true;
 }
 
-// Canonical `gfork.receipt.v1` CAS helpers (`CP-166` + `53A-FASTCHECK`: caches both PASS and FAIL receipts with BLAKE3 digest).
+fn verify_receipt(receipt_json: const u8[:], require_pass: bool = true,
+                  expected_key: const u8[:] = "") -> bool {
+    var ep: i64 = 0;
+    return verify_receipt_ext(receipt_json, require_pass, expected_key, ep);
+}
+
+fn receipt_verifier_epoch(receipt_json: const u8[:]) -> i64 {
+    var ep: i64 = 0;
+    if !verify_receipt_ext(receipt_json, false, "", ep) { return -1; }
+    return ep;
+}
+
+// Canonical `gfork.receipt.v1` CAS helpers (`CP-166` + `53A-FASTCHECK` + `53C-REGIMES-EPOCH-IMMUNE`).
 fn put_receipt(hex: const u8[:], tool: const u8[:], ok: bool, payload_json: const u8[:],
                base_override: const u8[:] = "", source_manifest_blake3: const u8[:] = "",
-               refused_count: i64 = 0) -> bool {
+               refused_count: i64 = 0, verifier_epoch: i64 = 0,
+               compiler_ver: const u8[:] = "") -> bool {
     var body: u8[>..] = [];
-    if !format_receipt(hex, tool, ok, payload_json, body, source_manifest_blake3, refused_count) {
+    if !format_receipt(hex, tool, ok, payload_json, body, source_manifest_blake3, refused_count,
+                       verifier_epoch, compiler_ver) {
         return false;
     }
     return put(hex, "receipt.json", body[..], base_override);

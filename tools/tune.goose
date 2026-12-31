@@ -730,6 +730,35 @@ fn oracle_pair_eval(c: proc::Child&, a_sc: TuneSchedule, b_sc: TuneSchedule, n_p
     return json::finish(jr) && ok_flag && finite_ok && out_a.len > 0 && out_a.len == out_b.len;
 }
 
+// Stage-A Inverted-Oracle / Pessimized Canary (`53C-REGIMES-EPOCH-IMMUNE`):
+// Parses one canary response JSON; returns `true` ONLY when the external oracle properly rejects
+// the known-bad canary (`!ok || !exact`). A trivial always-pass oracle (`ok:true, exact:true`) fails closed!
+fn oracle_canary_response_rejected(resp_line: const u8[:]) -> bool {
+    let otrim = gfork_pack::trim_ws(resp_line);
+    if otrim.len == 0 || otrim[0] != '{' { return false; }
+    var jr = json::reader(otrim);
+    var ok_flag = true;
+    var exact_flag = true;
+    var saw_ok = false;
+    var saw_exact = false;
+    json::each_member(jr) { key =>
+        if key == "ok" { ok_flag = json::read_bool(jr); saw_ok = true; }
+        else if key == "exact" { exact_flag = json::read_bool(jr); saw_exact = true; }
+        else { json::skip(jr); }
+    };
+    if !json::finish(jr) { return false; }
+    return (saw_ok && !ok_flag) || (saw_exact && !exact_flag);
+}
+
+// Sends a known-bad / pessimized canary schedule (`cfg=[0,0,0,0], canary=true, pessimized=true`)
+// to an external `--oracle-cmd` worker before search begins. Rejects trivial always-pass cheat oracles!
+fn oracle_inverted_canary_check(c: proc::Child&, timeout_ms: i64, err_sink: u8[>..]&) -> bool {
+    let req = "{\"op\":\"eval\",\"cfg\":[0,0,0,0],\"canary\":true,\"pessimized\":true,\"unroll\":0,\"tile_bytes\":0,\"lto_thin\":0,\"branchless\":0}\n";
+    var line: u8[>..] = [];
+    if !oracle_roundtrip(c, req, timeout_ms, line, err_sink) { return false; }
+    return oracle_canary_response_rejected(line[..]);
+}
+
 fn oracle_close(c: linear proc::Child, timeout_ms: i64) {
     var dummy: u8[>..] = [];
     let _ = proc::write(c, "{\"op\":\"quit\"}\n");
@@ -907,7 +936,14 @@ fn run_tune_self_test() -> bool {
     let _ = write_file(fix_p[..], "v2_tampered");
     let ok_m2 = compute_judge_manifest_blake3("echo ok", "", fix_p[..], m2);
     let _ = fs::remove_tree(wt_root[..]);
-    if !ok_wt || !ok_cenv || !ok_g1 || bad_g2 || s_w1 == s_w2 || !ok_m1 || !ok_m2 || m1[..] == m2[..] {
+    // 10. Stage-A Inverted-Oracle / Pessimized Canary must reject always-pass cheat oracles (incl. omitted `exact`) & accept rejecting oracles!
+    let canary_cheat  = oracle_canary_response_rejected("{\"ok\":true,\"exact\":true,\"cost\":1.0}");
+    let canary_cheat2 = oracle_canary_response_rejected("{\"ok\":true,\"cost\":1.0}");
+    let canary_good1  = oracle_canary_response_rejected("{\"ok\":true,\"exact\":false,\"cost\":1e12}");
+    let canary_good2  = oracle_canary_response_rejected("{\"ok\":false,\"exact\":false,\"cost\":1e12}");
+    let canary_bad_j  = oracle_canary_response_rejected("not-json");
+    if !ok_wt || !ok_cenv || !ok_g1 || bad_g2 || s_w1 == s_w2 || !ok_m1 || !ok_m2 || m1[..] == m2[..] ||
+       canary_cheat || canary_cheat2 || !canary_good1 || !canary_good2 || canary_bad_j {
         return false;
     }
     return true;
@@ -1104,10 +1140,10 @@ fn main() {
     if self_test {
         let ok = run_tune_self_test();
         if as_json {
-            write_stdout(if ok { "{\"schema\":\"gfork.tune.self_test.v1\",\"pass\":true,\"checks\":9}\n" }
-                         else  { "{\"schema\":\"gfork.tune.self_test.v1\",\"pass\":false,\"checks\":9}\n" });
+            write_stdout(if ok { "{\"schema\":\"gfork.tune.self_test.v1\",\"pass\":true,\"checks\":10}\n" }
+                         else  { "{\"schema\":\"gfork.tune.self_test.v1\",\"pass\":false,\"checks\":10}\n" });
         } else {
-            write_stdout(if ok { "goose tune --self-test: PASS (9/9)\n" } else { "goose tune --self-test: FAIL\n" });
+            write_stdout(if ok { "goose tune --self-test: PASS (10/10)\n" } else { "goose tune --self-test: FAIL\n" });
         }
         if !ok { exit(1); }
         return;
@@ -1512,6 +1548,7 @@ fn main() {
     var host_fp: u8[>..] = [];
     gfork_opt::opt_eval_host_fp(host_fp);
 
+    var oracle_canary_ok = oracle_cmd.len == 0;
     if oracle_cmd.len > 0 {
         // Persistent NDJSON `gfork.oracle.v1` search (`dmax_superopt #2` + `MatrixSearch #3` + `jrysana #1` K-batching)!
         // Bypasses CPU-only pruners (`helion_prune_tile_ok`, `opcache_budget_ok`) for cross-stack external targets.
@@ -1526,6 +1563,13 @@ fn main() {
             exit(1);
         }
         var esink: u8[>..] = [];
+        // Stage-A Inverted-Oracle / Pessimized Canary (`53C-REGIMES-EPOCH-IMMUNE`): fail-closed on always-pass cheat oracles!
+        if !oracle_inverted_canary_check(ch, oracle_timeout_ms, esink) {
+            oracle_close(ch, oracle_timeout_ms);
+            eprint("goose tune: INVERTED_ORACLE_CANARY_FAILED (external --oracle-cmd accepted known-bad canary; refusing trivial always-pass oracle)");
+            exit(1);
+        }
+        oracle_canary_ok = true;
         var pend_sc: TuneSchedule[>..] = [];
         var pend_x:  f64[>..]          = [];
         var cand_x: f64[4] = [0.0; 4];
@@ -1775,8 +1819,8 @@ fn main() {
         if cand_confirmed && dsb_ok && cur_ns < best.median_ns {
             best = TuneEvalResult {
                 sched: sc, median_ns: cur_ns, code_bytes: 512, dsb_safe: true,
-                verdict_pass: demo || oracle_cmd.len > 0 || stage_a_ev.verdict_pass,
-                gates_pass: demo || oracle_cmd.len > 0 || stage_a_ev.gates_pass,
+                verdict_pass: demo || (oracle_cmd.len > 0 && oracle_canary_ok) || stage_a_ev.verdict_pass,
+                gates_pass: demo || (oracle_cmd.len > 0 && oracle_canary_ok) || stage_a_ev.gates_pass,
                 diff_exact: true,
                 savi_wealth: gfork_opt::savi_wealth(cand_savi),
             };
