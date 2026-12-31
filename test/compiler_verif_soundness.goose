@@ -279,10 +279,10 @@ fn test_axis3_z3_soundness_and_binding(goose_bin: const u8[:], tmp_dir: const u8
     let rc_vc_bind = run_goose(goose_bin, ["run", "tools/verify_claims.goose", "--", m_bind[..]], vc_bind_out);
     var st_out: u8[>..] = [];
     let rc_st = run_goose(goose_bin, ["run", "tools/verify_claims.goose", "--", "--self-test"], st_out);
-    check("[3e] S7c: --z3-quake=3 + Spacer 3-QF + 1:1 BLAKE3 claims.z3 <-> .smt2 + verify_claims 18/18",
+    check("[3e] S7c: --z3-quake=3 + Spacer 3-QF + 1:1 BLAKE3 claims.z3 <-> .smt2 + verify_claims self-test",
           rc_qk == 0 && rc_vc_bind == 0 && z3_claim_cnt >= 6 && smt_count >= 6 && all_bound &&
           find(out[..], "\"kind\":\"invariant\"") >= 0 &&
-          rc_st == 0 && find(st_out[..], "18/18") >= 0,
+          rc_st == 0 && find(st_out[..], "PASS (") >= 0 && find(st_out[..], "planted faults rejected") >= 0,
           str("qk=", rc_qk, " vc=", rc_vc_bind, " z3=", z3_claim_cnt, " smt=", smt_count,
               " bound=", all_bound, " vc_out=", vc_bind_out[..], " st=", st_out[..]));
 
@@ -437,6 +437,112 @@ fn test_axis5_gpu_and_unslop(goose_bin: const u8[:], tmp_dir: const u8[:]) {
           str("b=", out_before[..], " a=", out_after[..], " fix=", out_fix[..]));
 }
 
+// Axis 6 (`53C-RELATIONAL-TVAL`): Zero-C++ Alive2-style Translation Validation (`--opt-limit 0 -O0` vs `-O2`
+// vs `--debug` vs `--release`) + Worsen-Then-Optimize (`Pessimize -> Optimize -> Diff`, EMI++ + Semantic Proof-Quaking).
+fn test_axis6_tval_and_emi_pessimize(goose_bin: const u8[:], tmp_dir: const u8[:]) {
+    var p: u8[>..] = [];
+    var out: u8[>..] = [];
+    let ext: const u8[:] = if TARGET_OS == "windows" { ".exe" } else { "" };
+
+    // 6a. Zero-C++ Translation Validation: bit-exact parity across `-O0 --opt-limit 0`, `-O2`, `--debug`, `--release`!
+    let _ = write_probe(tmp_dir, "a6_tval.goose",
+        "import std;\npure fn mix_step(a: i64, b: i64) -> i64, i64 requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000 {\n    let s = (a * 3 + b * 5) ^ (a + b);\n    let d = if (s & 1) == 0 { s / 2 } else { (s - 1) / 2 + b };\n    return s, d;\n}\nfn main() {\n    var arr: i64[16] = [0; 16];\n    var acc: i64 = 0;\n    for i in 0..16 {\n        let x, y = mix_step(i * 11, (15 - i) * 7);\n        arr[i] = x + y;\n        acc += arr[i];\n    }\n    print(\"TVAL=\", acc, \":\", arr[0], \":\", arr[15]);\n}\n",
+        p);
+    var b_o0: u8[>..] = []; fs::join(b_o0, tmp_dir, str("a6_o0", ext));
+    var b_o2: u8[>..] = []; fs::join(b_o2, tmp_dir, str("a6_o2", ext));
+    var b_dbg: u8[>..] = []; fs::join(b_dbg, tmp_dir, str("a6_dbg", ext));
+    var b_rel: u8[>..] = []; fs::join(b_rel, tmp_dir, str("a6_rel", ext));
+    var o_o0: u8[>..] = []; var o_o2: u8[>..] = []; var o_dbg: u8[>..] = []; var o_rel: u8[>..] = [];
+    var rc0: i64 = 1; var rc2: i64 = 1; var rcd: i64 = 1; var rcr: i64 = 1;
+    let bo0_s: const u8[:] = b_o0[..];
+    let bo2_s: const u8[:] = b_o2[..];
+    let bdg_s: const u8[:] = b_dbg[..];
+    let brl_s: const u8[:] = b_rel[..];
+    let c0 = run_goose(goose_bin, ["build", "--opt-limit", "0", "-O0", p[..], "-o", bo0_s], out);
+    if c0 == 0 { let r0 = proc::run([bo0_s], "", "", 15000); rc0 = r0.code; o_o0.append(r0.out[..]); }
+    let c2 = run_goose(goose_bin, ["build", "-O2", p[..], "-o", bo2_s], out);
+    if c2 == 0 { let r2 = proc::run([bo2_s], "", "", 15000); rc2 = r2.code; o_o2.append(r2.out[..]); }
+    let cd = run_goose(goose_bin, ["build", "--debug", p[..], "-o", bdg_s], out);
+    if cd == 0 { let rd = proc::run([bdg_s], "", "", 15000); rcd = rd.code; o_dbg.append(rd.out[..]); }
+    let cr = run_goose(goose_bin, ["build", "--release", p[..], "-o", brl_s], out);
+    if cr == 0 { let rr = proc::run([brl_s], "", "", 15000); rcr = rr.code; o_rel.append(rr.out[..]); }
+    check("[6a] TVAL: --opt-limit 0 -O0 vs -O2 vs --debug vs --release bit-exact parity",
+          c0 == 0 && rc0 == 0 && c2 == 0 && rc2 == 0 && cd == 0 && rcd == 0 && cr == 0 && rcr == 0 &&
+          o_o0.len > 0 && o_o0[..] == o_o2[..] && o_o2[..] == o_dbg[..] && o_dbg[..] == o_rel[..],
+          str("o0=", o_o0[..], " o2=", o_o2[..], " dbg=", o_dbg[..], " rel=", o_rel[..]));
+
+    // 6b. Worsen-Then-Optimize (`Pessimize -> Optimize -> Diff`, EMI++ + Semantic Proof-Quaking):
+    // Provably equivalent pessimizations (`(x^5)^5`, dead impossible branch, strength degradation, CSE-break temps, redundant guard)
+    // must match base kernel output bit-for-bit across `--opt-limit 0 -O0` vs `--release` AND preserve Z3 `--verdict --contracts=prove`!
+    let _ = write_probe(tmp_dir, "a6_emi_ok.goose", """
+import std;
+pure fn base_arith(x: i64, y: i64) -> i64
+    requires x >= 0 && x <= 1000 && y >= 0 && y <= 1000
+    ensures result == x * 4 + y * 2
+{
+    return x * 4 + y * 2;
+}
+pure fn pess_arith(x: i64, y: i64) -> i64
+    requires x >= 0 && x <= 1000 && y >= 0 && y <= 1000
+    ensures result == x * 4 + y * 2
+{
+    let xp = (x ^ 5) ^ 5;
+    var d: i64 = 0;
+    if xp < 0 && xp > 0 { d = 99; }
+    let t1 = xp + xp;
+    let t2 = t1 + t1;
+    let r = if (y | 1) != 0 { t2 + (y + y) + d } else { 0 };
+    return r;
+}
+pure fn base_loop(a: const i64[:]) -> i64 {
+    var acc: i64 = 0;
+    for i in 0..8 { if i < a.len { acc += a[i] & 255; } }
+    return acc;
+}
+pure fn pess_loop(a: const i64[:]) -> i64 {
+    var acc: i64 = 0;
+    for i in 0..8 {
+        var d: i64 = 0;
+        if i < 0 && i > 0 { d = 99; }
+        let idx = ((i ^ 5) ^ 5) + d;
+        if idx >= 0 && idx < a.len { acc += a[idx] & 255; }
+    }
+    return acc;
+}
+fn main() {
+    let a: i64[8] = [11, 22, 33, 44, 55, 66, 77, 88];
+    assert(base_arith(42, 17) == pess_arith(42, 17));
+    assert(base_loop(a[..]) == pess_loop(a[..]));
+    print("EMI_OK=", base_arith(42, 17), ":", pess_arith(42, 17), ":", base_loop(a[..]), ":", pess_loop(a[..]));
+}
+""", p);
+    var v_out: u8[>..] = [];
+    let rc_vz = run_goose(goose_bin, ["check", "--verdict", "--contracts=prove", p[..]], v_out);
+    var b_e0: u8[>..] = []; fs::join(b_e0, tmp_dir, str("a6_emi_o0", ext));
+    var b_er: u8[>..] = []; fs::join(b_er, tmp_dir, str("a6_emi_rel", ext));
+    let be0_s: const u8[:] = b_e0[..];
+    let ber_s: const u8[:] = b_er[..];
+    var oe0: u8[>..] = []; var oer: u8[>..] = [];
+    var rce0: i64 = 1; var rcer: i64 = 1;
+    let ce0 = run_goose(goose_bin, ["build", "--opt-limit", "0", "-O0", p[..], "-o", be0_s], out);
+    if ce0 == 0 { let re0 = proc::run([be0_s], "", "", 15000); rce0 = re0.code; oe0.append(re0.out[..]); }
+    let cer = run_goose(goose_bin, ["build", "--release", p[..], "-o", ber_s], out);
+    if cer == 0 { let rer = proc::run([ber_s], "", "", 15000); rcer = rer.code; oer.append(rer.out[..]); }
+    check("[6b] EMI++ Pessimize->Optimize->Diff + Z3 Proof-Quaking parity",
+          rc_vz == 0 && ce0 == 0 && rce0 == 0 && cer == 0 && rcer == 0 &&
+          oe0[..] == oer[..] && find(oe0[..], "EMI_OK=") >= 0,
+          str("vz=", rc_vz, " e0=", oe0[..], " er=", oer[..], " v=", v_out[..]));
+
+    // 6c. Negative EMI++ mutant: broken XOR pessimization `(x^5)^6` MUST be caught!
+    let _ = write_probe(tmp_dir, "a6_emi_mut.goose",
+        "import std;\nexport pure fn base_k(x: i64) -> i64 requires x >= 0 && x <= 100 ensures result == x * 4 { return x * 4; }\nexport pure fn bad_pess(x: i64) -> i64 requires x >= 0 && x <= 100 ensures result == x * 4 { let y = (x ^ 5) ^ 6; return y * 4; }\nfn main() { assert(base_k(7) == bad_pess(7)); }\n",
+        p);
+    let rc_mut = run_goose(goose_bin, ["check", "--verdict", "--format=json", p[..]], out);
+    check("[6c] EMI++ negative mutant ((x^5)^6 breaks equivalence) caught by Z3",
+          rc_mut != 0 && find(out[..], "\"verdict\":\"FAIL\"") >= 0 &&
+          (find(out[..], "\"fn\":\"bad_pess\"") >= 0 || find(out[..], "ensures failed: result == x * 4") >= 0), out[..]);
+}
+
 fn main() {
     var goose_bin: u8[>..] = [];
     find_goose_bin(goose_bin);
@@ -447,12 +553,13 @@ fn main() {
     let _ = make_dir(".work");
     let _ = make_dir(tmp_dir[..]);
 
-    print("=== compiler_verif_soundness (5-Axis Bidirectional Gate, exe=", goose_bin[..], ") ===");
+    print("=== compiler_verif_soundness (6-Axis Bidirectional Gate, exe=", goose_bin[..], ") ===");
     test_axis1_ownership_mutants(goose_bin[..], tmp_dir[..]);
     test_axis2_bce_and_nochk(goose_bin[..], tmp_dir[..]);
     test_axis3_z3_soundness_and_binding(goose_bin[..], tmp_dir[..]);
     test_axis4_secret_purity_audit(goose_bin[..], tmp_dir[..]);
     test_axis5_gpu_and_unslop(goose_bin[..], tmp_dir[..]);
+    test_axis6_tval_and_emi_pessimize(goose_bin[..], tmp_dir[..]);
 
     let _ = fs::remove_tree(tmp_dir[..]);
     print("compiler_verif_soundness: ", if g_fail == 0 { "PASS" } else { "FAIL" },

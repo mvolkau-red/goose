@@ -41,6 +41,7 @@ const idempotent       = LawSpec { kind: "idempotent" };
 const commutative      = LawSpec { kind: "commutative" };
 const associative      = LawSpec { kind: "associative" };
 const order_preserving = LawSpec { kind: "order_preserving" };
+const deterministic    = LawSpec { kind: "deterministic" };
 pure fn roundtrip(target: const u8[:]) -> LawSpec { return LawSpec { kind: "roundtrip", target: target }; }
 pure fn non_malleable(target: const u8[:]) -> LawSpec { return LawSpec { kind: "non_malleable", target: target }; }
 pure fn equiv(target: const u8[:]) -> LawSpec { return LawSpec { kind: "equiv", target: target }; }
@@ -48,6 +49,12 @@ pure fn conservation(target: const u8[:]) -> LawSpec { return LawSpec { kind: "c
 pure fn inflationary(leq_fn: const u8[:]) -> LawSpec { return LawSpec { kind: "inflationary", target: leq_fn }; }
 pure fn delta_sound(mut_full: const u8[:], join_fn: const u8[:]) -> LawSpec {
     return LawSpec { kind: "delta_sound", target: mut_full, target2: join_fn };
+}
+pure fn metamorphic(xform_in: const u8[:], rel_out: const u8[:]) -> LawSpec {
+    return LawSpec { kind: "metamorphic", target: xform_in, target2: rel_out };
+}
+pure fn non_interference(pub_eq: const u8[:] = "", out_eq: const u8[:] = "") -> LawSpec {
+    return LawSpec { kind: "non_interference", target: pub_eq, target2: out_eq };
 }
 
 pure fn is_z3_scalar_ty(ty: const u8[:]) -> bool {
@@ -275,6 +282,14 @@ recursive fn is_prop_type(pool: const u8[:], structs: const DeclStruct[:], flds:
 
 pure fn same_prop_ty(a: const u8[:], b: const u8[:]) -> bool {
     return a == b || (is_byte_buf_ty(a) && is_byte_buf_ty(b));
+}
+
+pure fn fn_ret0_ty(pool: const u8[:], di: const DeclIndex&, rets: const DeclRet[:],
+                   fn_idx: i64, fallback: const u8[:]) -> const u8[:] {
+    if fn_idx < 0 { return fallback; }
+    let r_lo, r_hi = di_fn_rets(di, fn_idx);
+    if r_lo < r_hi { return decl_str(pool, rets[di.ret_idx[r_lo]].ty); }
+    return fallback;
 }
 
 fn emit_eq_expr(a: const u8[:], ta: const u8[:], b: const u8[:], tb: const u8[:], out: u8[>..]&) {
@@ -574,6 +589,77 @@ fn emit_proofs() {
                            ") -> bool ensures result { ", g_s[..], "return ", cmp_p, " == (", owner, "(a) < ", owner, "(b)); }\n");
                 }
                 z3_count += 1;
+            } else if kind == "deterministic" {
+                if p_tys.len < 1 || p_tys.len > 2 {
+                    fail(str("@law::deterministic on `", owner, "` requires 1 or 2 parameters"), ffile, fline);
+                }
+                var g_s: u8[>..] = [];
+                if req_cond.len > 0 { format(g_s, "if !(", req_cond[..], ") { return true; } "); }
+                if p_tys.len == 1 {
+                    let pn = p_names[0];
+                    format(code, "@verify_only export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0],
+                           ") -> bool ensures result { ", g_s[..], "return ", owner, "(", pn, ") == ", owner, "(", pn, "); }\n");
+                } else {
+                    let p0 = p_names[0]; let p1 = p_names[1];
+                    format(code, "@verify_only export fn law_z3_", z3_count, "_", safe_nm[..], "(", p0, ": ", p_tys[0], ", ", p1, ": ", p_tys[1],
+                           ") -> bool ensures result { ", g_s[..], "return ", owner, "(", p0, ", ", p1, ") == ", owner, "(", p0, ", ", p1, "); }\n");
+                }
+                z3_count += 1;
+            } else if kind == "metamorphic" {
+                if p_tys.len != 1 || !is_valid_qident(arg) || !is_valid_qident(arg2) {
+                    fail(str("@law::metamorphic on `", owner, "` requires fn(T) -> U and valid (xform_in, rel_out) identifiers"), ffile, fline);
+                }
+                let pn = p_names[0];
+                var g1: u8[>..] = [];
+                var g2: u8[>..] = [];
+                if req_cond.len > 0 {
+                    format(g1, "if !(", req_cond[..], ") { return true; } ");
+                    var rtx: u8[>..] = []; subst_idents(req_cond[..], pn, "__law_tx", "", "", rtx);
+                    format(g2, "if !(", rtx[..], ") { return true; } ");
+                }
+                format(code, "@verify_only export fn law_z3_", z3_count, "_", safe_nm[..], "(", pn, ": ", p_tys[0],
+                       ") -> bool ensures result { ", g1[..], "let __law_tx = ", targ, "(", pn, "); ", g2[..],
+                       "return ", targ2, "(", owner, "(", pn, "), ", owner, "(__law_tx)); }\n");
+                z3_count += 1;
+            } else if kind == "non_interference" {
+                let has_out = arg2.len > 0;
+                if has_out && !is_valid_qident(arg2) {
+                    fail(str("@law::non_interference on `", owner, "` has invalid out_eq identifier"), ffile, fline);
+                }
+                if arg.len == 0 {
+                    if p_tys.len != 2 {
+                        fail(str("@law::non_interference() on `", owner, "` without pub_eq requires fn(Pub, Sec) -> Out"), ffile, fline);
+                    }
+                    let p0 = p_names[0]; let p1 = p_names[1];
+                    var g_s: u8[>..] = [];
+                    if req_cond.len > 0 {
+                        var r1: u8[>..] = []; subst_idents(req_cond[..], p1, "__law_s1", "", "", r1);
+                        var r2: u8[>..] = []; subst_idents(req_cond[..], p1, "__law_s2", "", "", r2);
+                        format(g_s, "if !((", r1[..], ") && (", r2[..], ")) { return true; } ");
+                    }
+                    format(code, "@verify_only export fn law_z3_", z3_count, "_", safe_nm[..], "(", p0, ": ", p_tys[0],
+                           ", __law_s1: ", p_tys[1], ", __law_s2: ", p_tys[1], ") -> bool ensures result { ", g_s[..],
+                           "let __y1 = ", owner, "(", p0, ", __law_s1); let __y2 = ", owner, "(", p0, ", __law_s2); return ");
+                    if has_out { format(code, targ2, "(__y1, __y2)"); } else { code.append("__y1 == __y2"); }
+                    code.append("; }\n");
+                } else {
+                    if p_tys.len != 1 || !is_valid_qident(arg) {
+                        fail(str("@law::non_interference(pub_eq) on `", owner, "` requires fn(T) -> Out and valid pub_eq identifier"), ffile, fline);
+                    }
+                    var g_s: u8[>..] = [];
+                    if req_cond.len > 0 {
+                        var ra: u8[>..] = []; subst_idents(req_cond[..], p_names[0], "__law_a", "", "", ra);
+                        var rb: u8[>..] = []; subst_idents(req_cond[..], p_names[0], "__law_b", "", "", rb);
+                        format(g_s, "if !((", ra[..], ") && (", rb[..], ")) { return true; } ");
+                    }
+                    format(code, "@verify_only export fn law_z3_", z3_count, "_", safe_nm[..], "(__law_a: ", p_tys[0],
+                           ", __law_b: ", p_tys[0], ") -> bool ensures result { ", g_s[..],
+                           "if !", targ, "(__law_a, __law_b) { return true; } let __y1 = ", owner,
+                           "(__law_a); let __y2 = ", owner, "(__law_b); return ");
+                    if has_out { format(code, targ2, "(__y1, __y2)"); } else { code.append("__y1 == __y2"); }
+                    code.append("; }\n");
+                }
+                z3_count += 1;
             } else {
                 fail(str("unknown @law kind `", kind, "` on `", owner, "`"), ffile, fline);
             }
@@ -813,6 +899,82 @@ fn emit_proofs() {
                     format(call_code, "        let __rhs = ", targ, "(", p_names[0], ", ", p_names[1], ");\n");
                 }
                 emit_eq_expr("__lhs", rty, "__rhs", rty, pred_expr);
+            } else if kind == "deterministic" {
+                if p_tys.len < 1 || p_tys.len > 2 {
+                    fail(str("@law::deterministic on `", owner, "` requires 1 or 2 parameters"), ffile, fline);
+                }
+                emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[0], p_tys[0], arg_code);
+                if p_tys.len == 2 { emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[1], p_tys[1], arg_code); }
+                if req_cond.len > 0 { req_guard.append(req_cond[..]); }
+                if p_tys.len == 1 {
+                    format(call_code, "        let __r1 = ", owner, "(", p_names[0], ");\n");
+                    format(call_code, "        let __r2 = ", owner, "(", p_names[0], ");\n");
+                } else {
+                    format(call_code, "        let __r1 = ", owner, "(", p_names[0], ", ", p_names[1], ");\n");
+                    format(call_code, "        let __r2 = ", owner, "(", p_names[0], ", ", p_names[1], ");\n");
+                }
+                emit_eq_expr("__r1", rty, "__r2", rty, pred_expr);
+            } else if kind == "metamorphic" {
+                if p_tys.len != 1 || !is_valid_qident(arg) || !is_valid_qident(arg2) {
+                    fail(str("@law::metamorphic on `", owner, "` requires fn(T) -> U and valid (xform_in, rel_out) identifiers"), ffile, fline);
+                }
+                emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[0], p_tys[0], arg_code);
+                if req_cond.len > 0 { req_guard.append(req_cond[..]); }
+                let tx_rty = fn_ret0_ty(pool[..], di, rets[..], targ_idx, p_tys[0]);
+                let tx_in = if tx_rty == "u8[>..]" && p_tys[0] != "u8[>..]" { "__tx[..]" } else { "__tx" };
+                let tx_kw = if tx_rty == "u8[>..]" && p_tys[0] == "u8[:]" { "var" } else { "let" };
+                format(call_code, "        ", tx_kw, " __tx = ", targ, "(", p_names[0], ");\n");
+                if req_cond.len > 0 {
+                    var rtx: u8[>..] = []; subst_idents(req_cond[..], p_names[0], tx_in, "", "", rtx);
+                    format(call_code, "        if !(", rtx[..], ") { continue; }\n");
+                }
+                let y1_in = if rty == "u8[>..]" { "__y1[..]" } else { "__y1" };
+                let y2_in = if rty == "u8[>..]" { "__y2[..]" } else { "__y2" };
+                format(call_code, "        let __y1 = ", owner, "(", p_names[0], ");\n");
+                format(call_code, "        let __y2 = ", owner, "(", tx_in, ");\n");
+                format(pred_expr, targ2, "(", y1_in, ", ", y2_in, ")");
+            } else if kind == "non_interference" {
+                let has_out = arg2.len > 0;
+                if has_out && !is_valid_qident(arg2) {
+                    fail(str("@law::non_interference on `", owner, "` has invalid out_eq identifier"), ffile, fline);
+                }
+                if arg.len == 0 {
+                    if p_tys.len != 2 {
+                        fail(str("@law::non_interference() on `", owner, "` without pub_eq requires fn(Pub, Sec) -> Out"), ffile, fline);
+                    }
+                    emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, p_names[0], p_tys[0], arg_code);
+                    emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, "__s1", p_tys[1], arg_code);
+                    emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, "__s2", p_tys[1], arg_code);
+                    if req_cond.len > 0 {
+                        var r1: u8[>..] = []; subst_idents(req_cond[..], p_names[1], "__s1", "", "", r1);
+                        var r2: u8[>..] = []; subst_idents(req_cond[..], p_names[1], "__s2", "", "", r2);
+                        format(req_guard, "(", r1[..], ") && (", r2[..], ")");
+                    }
+                    format(call_code, "        let __y1 = ", owner, "(", p_names[0], ", __s1);\n");
+                    format(call_code, "        let __y2 = ", owner, "(", p_names[0], ", __s2);\n");
+                } else {
+                    if p_tys.len != 1 || !is_valid_qident(arg) {
+                        fail(str("@law::non_interference(pub_eq) on `", owner, "` requires fn(T) -> Out and valid pub_eq identifier"), ffile, fline);
+                    }
+                    emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, "__a", p_tys[0], arg_code);
+                    emit_prop_arg(pool[..], structs[..], enums[..], owner_ns, "__b", p_tys[0], arg_code);
+                    if req_cond.len > 0 {
+                        var ra: u8[>..] = []; subst_idents(req_cond[..], p_names[0], "__a", "", "", ra);
+                        var rb: u8[>..] = []; subst_idents(req_cond[..], p_names[0], "__b", "", "", rb);
+                        format(req_guard, "(", ra[..], ") && (", rb[..], ") && ", targ, "(__a, __b)");
+                    } else {
+                        format(req_guard, targ, "(__a, __b)");
+                    }
+                    format(call_code, "        let __y1 = ", owner, "(__a);\n");
+                    format(call_code, "        let __y2 = ", owner, "(__b);\n");
+                }
+                if has_out {
+                    let y1_in = if rty == "u8[>..]" { "__y1[..]" } else { "__y1" };
+                    let y2_in = if rty == "u8[>..]" { "__y2[..]" } else { "__y2" };
+                    format(pred_expr, targ2, "(", y1_in, ", ", y2_in, ")");
+                } else {
+                    emit_eq_expr("__y1", rty, "__y2", rty, pred_expr);
+                }
             } else {
                 fail(str("@law::", kind, " on `", owner, "` is not supported for non-scalar types"), ffile, fline);
             }
@@ -835,7 +997,8 @@ fn emit_proofs() {
             code.append("        __checked += 1;\n");
             format(code, "        if !(", pred_expr[..], ") {\n");
             // Deterministic shrink on byte-slice 1st arg via `law::shrink_i64` toward minimal failing prefix length!
-            if p_tys.len == 1 && (p_tys[0] == "u8[:]" || p_tys[0] == "const u8[:]") && (kind == "roundtrip" || kind == "equiv") {
+            if p_tys.len == 1 && (p_tys[0] == "u8[:]" || p_tys[0] == "const u8[:]") &&
+               (kind == "roundtrip" || kind == "equiv" || kind == "idempotent" || kind == "deterministic" || kind == "metamorphic") {
                 let p0n = p_names[0];
                 format(code, "            let __min_len = law::shrink_i64(__buf_", p0n, ".len) { __sl =>\n");
                 if p_tys[0] == "u8[:]" {
@@ -850,15 +1013,45 @@ fn emit_proofs() {
                 }
                 if kind == "roundtrip" {
                     let ea = if rty == "u8[>..]" { "__e[..]" } else { "__e" };
-                    var drty: const u8[:] = p_tys[0];
-                    if targ_idx >= 0 {
-                        let dr_lo, dr_hi = di_fn_rets(di, targ_idx);
-                        if dr_lo < dr_hi { drty = decl_str(pool, rets[di.ret_idx[dr_lo]].ty); }
-                    }
+                    let drty = fn_ret0_ty(pool[..], di, rets[..], targ_idx, p_tys[0]);
                     format(code, "                    let __e = ", owner, "(__sub); let __d = ", targ, "(", ea, ");\n",
                            "                    ");
                     emit_eq_expr("__d", drty, "__sub", p_tys[0], code);
                     code.append("\n");
+                } else if kind == "idempotent" {
+                    let f1a = if rty == "u8[>..]" { "__f1[..]" } else { "__f1" };
+                    let f1_kw = if rty == "u8[>..]" && p_tys[0] == "u8[:]" { "var" } else { "let" };
+                    format(code, "                    ", f1_kw, " __f1 = ", owner, "(__sub);\n");
+                    if req_cond.len > 0 {
+                        var rf1: u8[>..] = []; subst_idents(req_cond[..], p0n, f1a, "", "", rf1);
+                        format(code, "                    if !(", rf1[..], ") { true } else { let __f2 = ", owner, "(", f1a, "); ");
+                        emit_eq_expr("__f2", rty, "__f1", rty, code);
+                        code.append(" }\n");
+                    } else {
+                        format(code, "                    let __f2 = ", owner, "(", f1a, ");\n                    ");
+                        emit_eq_expr("__f2", rty, "__f1", rty, code);
+                        code.append("\n");
+                    }
+                } else if kind == "deterministic" {
+                    format(code, "                    let __a = ", owner, "(__sub); let __b = ", owner, "(__sub);\n",
+                           "                    ");
+                    emit_eq_expr("__a", rty, "__b", rty, code);
+                    code.append("\n");
+                } else if kind == "metamorphic" {
+                    let tx_rty2 = fn_ret0_ty(pool[..], di, rets[..], targ_idx, p_tys[0]);
+                    let txa = if tx_rty2 == "u8[>..]" && p_tys[0] != "u8[>..]" { "__tx[..]" } else { "__tx" };
+                    let tx_kw2 = if tx_rty2 == "u8[>..]" && p_tys[0] == "u8[:]" { "var" } else { "let" };
+                    let y1a = if rty == "u8[>..]" { "__a[..]" } else { "__a" };
+                    let y2a = if rty == "u8[>..]" { "__b[..]" } else { "__b" };
+                    format(code, "                    ", tx_kw2, " __tx = ", targ, "(__sub);\n");
+                    if req_cond.len > 0 {
+                        var rtx2: u8[>..] = []; subst_idents(req_cond[..], p0n, txa, "", "", rtx2);
+                        format(code, "                    if !(", rtx2[..], ") { true } else { let __a = ", owner,
+                               "(__sub); let __b = ", owner, "(", txa, "); ", targ2, "(", y1a, ", ", y2a, ") }\n");
+                    } else {
+                        format(code, "                    let __a = ", owner, "(__sub); let __b = ", owner, "(", txa, ");\n",
+                               "                    ", targ2, "(", y1a, ", ", y2a, ")\n");
+                    }
                 } else {
                     format(code, "                    let __a = ", owner, "(__sub); let __b = ", targ, "(__sub);\n",
                            "                    ");
