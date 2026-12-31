@@ -11,22 +11,30 @@ namespace shard_router;
 
 import std, time, binary, csr, tcp, gfork_wire;
 
-const MAX_SHARDS:             i64 = 64;
-const MAX_LEARNERS_PER_SHARD: i64 = 8;
+const MAX_SHARDS:                i64 = 64;
+const MAX_LEARNERS_PER_SHARD:    i64 = 8;
+const LEARNER_PROBATION_BASE_NS: i64 = 250000000;  // 250 ms initial cooldown on timeout/error
+const LEARNER_PROBATION_MAX_NS:  i64 = 4000000000; // 4 s bounded max cooldown (allows healed recovery)
+const LEARNER_DECAY_WINDOW_NS:   i64 = 2000000000; // 2 s idle half-life for stale Peak-EWMA decay
+const HEDGE_TOKEN_COST:          i64 = 10;         // +1/read, -10/hedge => strict <=10% steady-state hedge rate
 
 struct ShardEndpoint {
-    shard_id:       u32     = 0,
-    primary_id:     i64     = 0,
-    learner_id:     i64     = -1,          // Legacy slot-0 mirror (100% compat)
-    learner_lsn:    u64     = 0,           // Legacy slot-0 mirror (100% compat)
-    learner_alive:  bool    = false,       // Legacy slot-0 mirror (100% compat)
-    learner_ids:    i64[8]  = [-1; 8],     // Stage 41B multi-learner pool (up to 8 read replicas/shard)
-    learner_lsns:   u64[8]  = [0; 8],
-    learner_alives: bool[8] = [false; 8],
-    learner_count:  i64     = 0,
-    learner_rr:     i64     = 0,
-    primary_alive:  bool    = true,
-    epoch:          u64     = 1,
+    shard_id:                u32     = 0,
+    primary_id:              i64     = 0,
+    learner_id:              i64     = -1,          // Legacy slot-0 mirror (100% compat)
+    learner_lsn:             u64     = 0,           // Legacy slot-0 mirror (100% compat)
+    learner_alive:           bool    = false,       // Legacy slot-0 mirror (100% compat)
+    learner_ids:             i64[8]  = [-1; 8],     // Stage 41B multi-learner pool (up to 8 read replicas/shard)
+    learner_lsns:            u64[8]  = [0; 8],
+    learner_alives:          bool[8] = [false; 8],
+    learner_ewma_us:         i64[8]  = [0; 8],      // 53C-SHARD-GRAY-FAILURE: Peak-EWMA RTT (us; 0 = unobserved)
+    learner_probation_until: i64[8]  = [0; 8],      // Bounded fail-open probation deadline (ns)
+    learner_strikes:         i32[8]  = [0; 8],      // Consecutive fail/timeout strikes (exponential backoff)
+    learner_last_probe_ns:   i64[8]  = [0; 8],      // Last observation timestamp for idle EWMA decay
+    learner_count:           i64     = 0,
+    learner_rr:              i64     = 0,
+    primary_alive:           bool    = true,
+    epoch:                   u64     = 1,
 }
 
 enum RouteTargetKind {
@@ -93,6 +101,10 @@ fn router_set_shard(rt: StaticShardRouter&, shard_id: u32, primary_id: i64,
         rt.shards[idx].learner_ids[j] = -1;
         rt.shards[idx].learner_lsns[j] = 0;
         rt.shards[idx].learner_alives[j] = false;
+        rt.shards[idx].learner_ewma_us[j] = 0;
+        rt.shards[idx].learner_probation_until[j] = 0;
+        rt.shards[idx].learner_strikes[j] = 0;
+        rt.shards[idx].learner_last_probe_ns[j] = 0;
     }
     if learner_id >= 0 {
         rt.shards[idx].learner_ids[0] = learner_id;
@@ -105,18 +117,31 @@ fn router_set_shard(rt: StaticShardRouter&, shard_id: u32, primary_id: i64,
     rt.shards[idx].learner_rr = 0;
 }
 
+fn router_reset_learner_health(ep: ShardEndpoint&, slot: i64) {
+    ep.learner_ewma_us[slot] = 0;
+    ep.learner_probation_until[slot] = 0;
+    ep.learner_strikes[slot] = 0;
+    ep.learner_last_probe_ns[slot] = 0;
+}
+
+fn router_update_learner_slot(ep: ShardEndpoint&, slot: i64, alive: bool, lsn: u64) {
+    let was_alive = ep.learner_alives[slot];
+    ep.learner_alives[slot] = alive;
+    if lsn > ep.learner_lsns[slot] { ep.learner_lsns[slot] = lsn; }
+    if alive && !was_alive { router_reset_learner_health(ep, slot); }
+    if slot == 0 {
+        ep.learner_alive = alive;
+        ep.learner_lsn = ep.learner_lsns[0];
+    }
+}
+
 // Adds a non-voting WAL learner to a shard's multi-learner pool (up to `MAX_LEARNERS_PER_SHARD = 8`).
 fn router_add_learner(rt: StaticShardRouter&, shard_id: u32, learner_id: i64, alive: bool = true, lsn: u64 = 0) -> bool {
     let idx = shard_id as i64;
     if rt.n_shards < 1 || rt.n_shards > MAX_SHARDS || idx < 0 || idx >= rt.n_shards || learner_id < 0 { return false; }
     for j in 0..rt.shards[idx].learner_count {
         if rt.shards[idx].learner_ids[j] == learner_id {
-            rt.shards[idx].learner_alives[j] = alive;
-            if lsn > rt.shards[idx].learner_lsns[j] { rt.shards[idx].learner_lsns[j] = lsn; }
-            if j == 0 {
-                rt.shards[idx].learner_alive = alive;
-                rt.shards[idx].learner_lsn = rt.shards[idx].learner_lsns[0];
-            }
+            router_update_learner_slot(rt.shards[idx], j, alive, lsn);
             return true;
         }
     }
@@ -125,6 +150,7 @@ fn router_add_learner(rt: StaticShardRouter&, shard_id: u32, learner_id: i64, al
     rt.shards[idx].learner_ids[cnt] = learner_id;
     rt.shards[idx].learner_lsns[cnt] = lsn;
     rt.shards[idx].learner_alives[cnt] = alive;
+    router_reset_learner_health(rt.shards[idx], cnt);
     rt.shards[idx].learner_count = cnt + 1;
     if cnt == 0 {
         rt.shards[idx].learner_id = learner_id;
@@ -139,12 +165,7 @@ fn router_set_learner_status(rt: StaticShardRouter&, shard_id: u32, learner_id: 
     if rt.n_shards < 1 || rt.n_shards > MAX_SHARDS || idx < 0 || idx >= rt.n_shards { return; }
     for j in 0..rt.shards[idx].learner_count {
         if rt.shards[idx].learner_ids[j] == learner_id {
-            rt.shards[idx].learner_alives[j] = alive;
-            if lsn > rt.shards[idx].learner_lsns[j] { rt.shards[idx].learner_lsns[j] = lsn; }
-            if j == 0 {
-                rt.shards[idx].learner_alive = alive;
-                rt.shards[idx].learner_lsn = rt.shards[idx].learner_lsns[0];
-            }
+            router_update_learner_slot(rt.shards[idx], j, alive, lsn);
             return;
         }
     }
@@ -181,36 +202,139 @@ fn route_write(rt: const StaticShardRouter&, key: const u8[:]) -> RouteDecision 
     return RouteDecision { kind: RouteTargetKind.Primary, shard_id: sid, node_id: ep.primary_id, epoch: ep.epoch };
 }
 
-// Routes a causal `min_lsn` read across the shard's multi-learner pool (`learner_ids[0..8]`) via round-robin
-// over healthy learners with `lsn >= min_lsn`, automatically falling back to primary otherwise!
-fn route_read(rt: StaticShardRouter&, key: const u8[:], min_lsn: u64, prefer_learner: bool = true) -> RouteDecision {
+// Computes idle time-decayed Peak-EWMA RTT (us) so a healed learner's stale high peak decays
+// over idle windows (`LEARNER_DECAY_WINDOW_NS`) and earns a periodic canary probe.
+pure fn learner_effective_ewma_us(ewma_us: i64, last_probe_ns: i64, now_ns: i64) -> i64 {
+    if ewma_us <= 0 { return 0; }
+    if last_probe_ns <= 0 || now_ns <= last_probe_ns { return ewma_us; }
+    let dt = now_ns - last_probe_ns;
+    let shifts = dt / LEARNER_DECAY_WINDOW_NS;
+    if shifts <= 0 { return ewma_us; }
+    if shifts >= 20 { return 0; }
+    return ewma_us >> shifts;
+}
+
+// Records a learner RPC outcome into Peak-EWMA + bounded fail-open probation cooldown.
+// Instant Peak-EWMA rise catches 14ms gray-slow learners immediately; exponential cooldown
+// (`250ms -> 4s` cap) eliminates 20ms timeout/error reconnect storms without permanent ejection.
+fn router_observe_learner(rt: StaticShardRouter&, shard_id: u32, learner_id: i64,
+                          rtt_us: i64, ok: bool, now_ns: i64 = 0) {
+    let idx = shard_id as i64;
+    if rt.n_shards < 1 || rt.n_shards > MAX_SHARDS || idx < 0 || idx >= rt.n_shards { return; }
+    let ts = if now_ns > 0 { now_ns } else { clock_ns() };
+    let sample = max(1, rtt_us);
+    for j in 0..rt.shards[idx].learner_count {
+        if rt.shards[idx].learner_ids[j] != learner_id { continue; }
+        let base = learner_effective_ewma_us(rt.shards[idx].learner_ewma_us[j],
+                                             rt.shards[idx].learner_last_probe_ns[j], ts);
+        rt.shards[idx].learner_last_probe_ns[j] = ts;
+        if ok {
+            if base <= 0 || sample >= base {
+                rt.shards[idx].learner_ewma_us[j] = sample;
+            } else {
+                rt.shards[idx].learner_ewma_us[j] = base - max(1, (base - sample) / 4);
+            }
+            rt.shards[idx].learner_strikes[j] = 0;
+            rt.shards[idx].learner_probation_until[j] = 0;
+        } else {
+            // Never reward fast errors (`ECONNREFUSED` / instant `ST_ERR`) by decaying Peak-EWMA downward!
+            rt.shards[idx].learner_ewma_us[j] = max(base, sample);
+            let st: i32 = if rt.shards[idx].learner_strikes[j] < 5 {
+                rt.shards[idx].learner_strikes[j] + 1
+            } else {
+                5
+            };
+            rt.shards[idx].learner_strikes[j] = st;
+            let shift = (st - 1) as i64;
+            let cd = min(LEARNER_PROBATION_MAX_NS, LEARNER_PROBATION_BASE_NS << shift);
+            rt.shards[idx].learner_probation_until[j] = ts + cd;
+        }
+        return;
+    }
+}
+
+// Shared pure P2C-lowest-Peak-EWMA + fail-open probation target picker for both `route_read_at`
+// and wait-free `route_read_snap`. Returns `(decision, used_ready_pool)`.
+pure fn pick_read_target(ep: const ShardEndpoint&, sid: u32, min_lsn: u64,
+                         prefer_learner: bool, rr_seed: i64, ts: i64) -> RouteDecision, bool {
+    let cnt = ep.learner_count;
+    if prefer_learner && cnt > 0 {
+        var ready: i64[8] = [0; 8];
+        var n_ready: i64 = 0;
+        var failopen_slot: i64 = -1;
+        var failopen_score: i64 = 0;
+        for slot in 0..cnt {
+            if !ep.learner_alives[slot] || ep.learner_ids[slot] < 0 || ep.learner_lsns[slot] < min_lsn {
+                continue;
+            }
+            let prob = ep.learner_probation_until[slot];
+            let eff = learner_effective_ewma_us(ep.learner_ewma_us[slot], ep.learner_last_probe_ns[slot], ts);
+            if prob <= ts {
+                ready[n_ready] = slot;
+                n_ready += 1;
+            } else if failopen_slot < 0 || eff < failopen_score ||
+                      (eff == failopen_score && prob < ep.learner_probation_until[failopen_slot]) {
+                failopen_slot = slot;
+                failopen_score = eff;
+            }
+        }
+        if n_ready > 0 {
+            let rr = if rr_seed >= 0 { rr_seed } else { 0 };
+            var pick = ready[rr % n_ready];
+            if n_ready >= 2 {
+                let i1 = rr % n_ready;
+                let step = 1 + ((rr / n_ready) % (n_ready - 1));
+                let i2 = (i1 + step) % n_ready;
+                let s1 = ready[i1];
+                let s2 = ready[i2];
+                let e1 = learner_effective_ewma_us(ep.learner_ewma_us[s1], ep.learner_last_probe_ns[s1], ts);
+                let e2 = learner_effective_ewma_us(ep.learner_ewma_us[s2], ep.learner_last_probe_ns[s2], ts);
+                pick = if e2 < e1 { s2 } else { s1 };
+            }
+            return RouteDecision {
+                kind: RouteTargetKind.Learner,
+                shard_id: sid,
+                node_id: ep.learner_ids[pick],
+                epoch: ep.epoch,
+            }, true;
+        }
+        // Fail-open guard: never return Unavailable while an alive causal learner exists!
+        if !ep.primary_alive && failopen_slot >= 0 {
+            return RouteDecision {
+                kind: RouteTargetKind.Learner,
+                shard_id: sid,
+                node_id: ep.learner_ids[failopen_slot],
+                epoch: ep.epoch,
+            }, false;
+        }
+    }
+    if !ep.primary_alive {
+        return RouteDecision { kind: RouteTargetKind.Unavailable, shard_id: sid, node_id: -1, epoch: ep.epoch }, false;
+    }
+    return RouteDecision { kind: RouteTargetKind.Primary, shard_id: sid, node_id: ep.primary_id, epoch: ep.epoch }, false;
+}
+
+// Routes a causal `min_lsn` read across the shard's multi-learner pool (`learner_ids[0..8]`) via
+// Power-of-Two-Choices (P2C) lowest Peak-EWMA over non-probation healthy learners with `lsn >= min_lsn`.
+// Fails open to the best alive learner if all learners are on probation and primary is unavailable!
+fn route_read_at(rt: StaticShardRouter&, key: const u8[:], min_lsn: u64,
+                 prefer_learner: bool = true, now_ns: i64 = 0) -> RouteDecision {
     if rt.n_shards <= 0 || rt.n_shards > MAX_SHARDS { return RouteDecision {}; }
     let sid = shard_of_key(key, rt.n_shards);
     let sidx = sid as i64;
-    let cnt = rt.shards[sidx].learner_count;
-    if prefer_learner && cnt > 0 {
-        let start = rt.shards[sidx].learner_rr % cnt;
-        for step in 0..cnt {
-            let slot = (start + step) % cnt;
-            if rt.shards[sidx].learner_alives[slot] &&
-               rt.shards[sidx].learner_ids[slot] >= 0 &&
-               rt.shards[sidx].learner_lsns[slot] >= min_lsn {
-                rt.shards[sidx].learner_rr = (slot + 1) % cnt;
-                return RouteDecision {
-                    kind: RouteTargetKind.Learner,
-                    shard_id: sid,
-                    node_id: rt.shards[sidx].learner_ids[slot],
-                    epoch: rt.shards[sidx].epoch,
-                };
-            }
-        }
+    let ts = if now_ns > 0 { now_ns } else { clock_ns() };
+    let rr = if rt.shards[sidx].learner_rr >= 0 { rt.shards[sidx].learner_rr } else { 0 };
+    let dec, used_ready = pick_read_target(rt.shards[sidx], sid, min_lsn, prefer_learner, rr, ts);
+    if used_ready {
+        rt.shards[sidx].learner_rr = rr + 1;
+    } else if prefer_learner && dec.kind == RouteTargetKind.Primary {
+        rt.fallbacks += 1;
     }
-    let ep = rt.shards[sidx];
-    if !ep.primary_alive {
-        return RouteDecision { kind: RouteTargetKind.Unavailable, shard_id: sid, node_id: -1, epoch: ep.epoch };
-    }
-    if prefer_learner { rt.fallbacks += 1; }
-    return RouteDecision { kind: RouteTargetKind.Primary, shard_id: sid, node_id: ep.primary_id, epoch: ep.epoch };
+    return dec;
+}
+
+fn route_read(rt: StaticShardRouter&, key: const u8[:], min_lsn: u64, prefer_learner: bool = true) -> RouteDecision {
+    return route_read_at(rt, key, min_lsn, prefer_learner, 0);
 }
 
 // Applies a `gfork_wire::ST_MOVED` redirect payload (`epoch, target_shard, addr`) with per-shard
@@ -279,29 +403,23 @@ fn route_write_snap(snap: const AtomicSnap<RoutingTableSnap>&, key: const u8[:])
 }
 
 fn route_read_snap(snap: const AtomicSnap<RoutingTableSnap>&, key: const u8[:],
-                   min_lsn: u64, prefer_learner: bool = true, rr_hint: i64 = 0) -> RouteDecision {
+                   min_lsn: u64, prefer_learner: bool = true, rr_hint: i64 = 0,
+                   now_ns: i64 = 0) -> RouteDecision {
     let rt = atomic_snap_read(snap);
     if rt.n_shards <= 0 || rt.n_shards > MAX_SHARDS { return RouteDecision {}; }
     let sid = shard_of_key(key, rt.n_shards);
     let ep = rt.shards[sid as i64];
-    if prefer_learner && ep.learner_count > 0 {
-        let start = (if rr_hint >= 0 { rr_hint } else { 0 }) % ep.learner_count;
-        for step in 0..ep.learner_count {
-            let slot = (start + step) % ep.learner_count;
-            if ep.learner_alives[slot] && ep.learner_ids[slot] >= 0 && ep.learner_lsns[slot] >= min_lsn {
-                return RouteDecision {
-                    kind: RouteTargetKind.Learner,
-                    shard_id: sid,
-                    node_id: ep.learner_ids[slot],
-                    epoch: ep.epoch,
-                };
+    var ts = now_ns;
+    if ts <= 0 && prefer_learner && ep.learner_count > 0 {
+        for slot in 0..ep.learner_count {
+            if ep.learner_probation_until[slot] > 0 || ep.learner_ewma_us[slot] > 0 {
+                ts = clock_ns();
+                break;
             }
         }
     }
-    if !ep.primary_alive {
-        return RouteDecision { kind: RouteTargetKind.Unavailable, shard_id: sid, node_id: -1, epoch: ep.epoch };
-    }
-    return RouteDecision { kind: RouteTargetKind.Primary, shard_id: sid, node_id: ep.primary_id, epoch: ep.epoch };
+    let dec, _ = pick_read_target(ep, sid, min_lsn, prefer_learner, rr_hint, ts);
+    return dec;
 }
 
 // ============================================================================
@@ -372,10 +490,13 @@ root struct ClusterClient {
     timeout_ms:      i64               = 2000,
     hedge_delay_ms:  i64               = 15,
     max_moved_hops:  i64               = 3,
-    auth_token:      u8[>..]           = [],
-    rpc_calls:       i64               = 0,
-    moved_retries:   i64               = 0,
-    hedged_wins:     i64               = 0,
+    auth_token:       u8[>..]           = [],
+    rpc_calls:        i64               = 0,
+    moved_retries:    i64               = 0,
+    hedged_wins:      i64               = 0,
+    hedge_tokens:     i64               = 50,  // 53C-SHARD-GRAY-FAILURE: <=10% retry-storm budget (10 tok/hedge, +1/read)
+    hedge_max_tokens: i64               = 100, // Max burst = 10 hedges
+    hedge_suppressed: i64               = 0,   // Count of hedges suppressed by token bucket
 }
 
 fn parse_host_port(addr: const u8[:], host_out: u8[>..]&, port_out: i64&) -> bool {
@@ -624,6 +745,37 @@ fn cluster_rpc_node(cc: ClusterClient&, node_id: i64, op: u8, key: const u8[:], 
     return gfork_wire::ST_ERR;
 }
 
+// Adaptive hedge delay (`ms`): scales to `2 * min_healthy_learner_ewma + 2ms` clamped to
+// `[1, cc.hedge_delay_ms]`, falling back to `cc.hedge_delay_ms` when unobserved.
+fn cluster_adaptive_hedge_ms(cc: const ClusterClient&, shard_id: u32, now_ns: i64 = 0) -> i64 {
+    let base_ms = max(1, cc.hedge_delay_ms);
+    let idx = shard_id as i64;
+    if cc.router.n_shards < 1 || cc.router.n_shards > MAX_SHARDS || idx < 0 || idx >= cc.router.n_shards {
+        return base_ms;
+    }
+    let ts = if now_ns > 0 { now_ns } else { clock_ns() };
+    let cnt = cc.router.shards[idx].learner_count;
+    var best_us: i64 = 0;
+    for j in 0..cnt {
+        if !cc.router.shards[idx].learner_alives[j] || cc.router.shards[idx].learner_probation_until[j] > ts {
+            continue;
+        }
+        let eff = learner_effective_ewma_us(cc.router.shards[idx].learner_ewma_us[j],
+                                            cc.router.shards[idx].learner_last_probe_ns[j], ts);
+        if eff > 0 && (best_us == 0 || eff < best_us) { best_us = eff; }
+    }
+    if best_us <= 0 { return base_ms; }
+    let adapt_ms = (best_us * 2) / 1000 + 2;
+    return max(1, min(base_ms, adapt_ms));
+}
+
+// Replenishes +1 hedge token per read (clamped to `hedge_max_tokens`) and returns whether
+// budget allows firing a hedge (`>= HEDGE_TOKEN_COST = 10`, enforcing <=10% steady-state rate).
+fn cluster_hedge_budget_ready(cc: ClusterClient&) -> bool {
+    cc.hedge_tokens = min(cc.hedge_max_tokens, cc.hedge_tokens + 1);
+    return cc.hedge_tokens >= HEDGE_TOKEN_COST;
+}
+
 fn cluster_call_from_dec(cc: ClusterClient&, dec_in: RouteDecision, key: const u8[:], op: u8,
                          val: const u8[:], resp_val_out: u8[>..]&, lsn_out: u64&) -> u8 {
     var dec = dec_in;
@@ -631,7 +783,15 @@ fn cluster_call_from_dec(cc: ClusterClient&, dec_in: RouteDecision, key: const u
     cc.router.max_moved_hops = cc.max_moved_hops;
     var hop: i64 = 0;
     while hop <= cc.max_moved_hops {
+        let is_lr = dec.kind == RouteTargetKind.Learner;
+        let t0 = if is_lr { clock_ns() } else { 0 };
         let st = cluster_rpc_node(cc, dec.node_id, op, key, val, resp_val_out, lsn_out);
+        if is_lr && st != gfork_wire::ST_MOVED {
+            let now = clock_ns();
+            let ok_l = st == gfork_wire::ST_OK || st == gfork_wire::ST_NOT_FOUND;
+            router_observe_learner(cc.router, dec.shard_id, dec.node_id, max(1, (now - t0) / 1000), ok_l, now);
+            if ok_l { router_update_learner_node_lsn(cc.router, dec.shard_id, dec.node_id, lsn_out); }
+        }
         if st != gfork_wire::ST_MOVED { return st; }
         var new_addr: u8[>..] = [];
         let ok_m, ndec = handle_moved(cc.router, resp_val_out[..], hop, new_addr);
@@ -655,15 +815,22 @@ fn cluster_call(cc: ClusterClient&, key: const u8[:], op: u8, val: const u8[:],
     return cluster_call_from_dec(cc, dec, key, op, val, resp_val_out, lsn_out);
 }
 
-// Hedged read (`CP-146`): tries learner/primary with short `hedge_delay_ms`, hedges to distinct shard primary on timeout/miss/stale!
+// Hedged read (`CP-146` + `53C-SHARD-GRAY-FAILURE`): P2C-EWMA learner selection, adaptive hedge delay,
+// <=10% retry-storm token-bucket cap, & Peak-EWMA + bounded probation feedback eliminating reconnect storms!
 fn cluster_read_hedged(cc: ClusterClient&, key: const u8[:], min_lsn: u64,
                        resp_val_out: u8[>..]&, lsn_out: u64&) -> u8 {
-    let d1 = route_read(cc.router, key, min_lsn, true);
+    let now0 = clock_ns();
+    let d1 = route_read_at(cc.router, key, min_lsn, true, now0);
     if d1.kind == RouteTargetKind.Unavailable { return gfork_wire::ST_ERR; }
     let d2 = route_write(cc.router, key);
     let has_distinct_hedge = d2.kind != RouteTargetKind.Unavailable && d2.node_id != d1.node_id;
-    let t1 = if has_distinct_hedge { cc.hedge_delay_ms } else { cc.timeout_ms };
+    let budget_ok = cluster_hedge_budget_ready(cc);
+    let can_hedge = has_distinct_hedge && budget_ok;
+    let adapt_ms = if has_distinct_hedge { cluster_adaptive_hedge_ms(cc, d1.shard_id, now0) } else { cc.timeout_ms };
+    let t1 = if can_hedge { adapt_ms } else { cc.timeout_ms };
     let st1 = cluster_rpc_node(cc, d1.node_id, gfork_wire::OP_GET, key, "", resp_val_out, lsn_out, t1, false);
+    let t_done = clock_ns();
+    let rtt_us = max(1, (t_done - now0) / 1000);
     if st1 == gfork_wire::ST_MOVED {
         let stm = cluster_call_from_dec(cc, d1, key, gfork_wire::OP_GET, "", resp_val_out, lsn_out);
         if (stm == gfork_wire::ST_OK || stm == gfork_wire::ST_NOT_FOUND) && lsn_out >= min_lsn {
@@ -672,14 +839,21 @@ fn cluster_read_hedged(cc: ClusterClient&, key: const u8[:], min_lsn: u64,
         resp_val_out.clear();
         return gfork_wire::ST_ERR;
     }
-    if (st1 == gfork_wire::ST_OK || st1 == gfork_wire::ST_NOT_FOUND) && lsn_out >= min_lsn {
-        return st1;
+    let fresh_ok = (st1 == gfork_wire::ST_OK || st1 == gfork_wire::ST_NOT_FOUND) && lsn_out >= min_lsn;
+    if has_distinct_hedge && !budget_ok && (!fresh_ok || rtt_us >= adapt_ms * 1000) {
+        cc.hedge_suppressed += 1;
     }
-    if !has_distinct_hedge {
+    if d1.kind == RouteTargetKind.Learner {
+        router_observe_learner(cc.router, d1.shard_id, d1.node_id, rtt_us, fresh_ok, t_done);
+        if fresh_ok { router_update_learner_node_lsn(cc.router, d1.shard_id, d1.node_id, lsn_out); }
+    }
+    if fresh_ok { return st1; }
+    if !can_hedge {
         resp_val_out.clear();
         return gfork_wire::ST_ERR;
     }
-    // Hedge to owning shard primary (guaranteed fresh LSN)!
+    // Spend <=10% retry-storm budget token and hedge to owning shard primary (guaranteed fresh LSN)!
+    cc.hedge_tokens -= HEDGE_TOKEN_COST;
     let st2 = cluster_call_from_dec(cc, d2, key, gfork_wire::OP_GET, "", resp_val_out, lsn_out);
     if (st2 == gfork_wire::ST_OK || st2 == gfork_wire::ST_NOT_FOUND) && lsn_out >= min_lsn {
         cc.hedged_wins += 1;
