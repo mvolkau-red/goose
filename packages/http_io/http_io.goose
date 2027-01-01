@@ -82,6 +82,7 @@ extern fn ior_enable_ktls_ex(h: i64, slot: i64, gen: i64, is_tx: bool,
                              key: const u8[:], iv: const u8[:], salt: const u8[:], rec_seq: const u8[:]) -> i64 = "goose_ior_enable_ktls_ex";
 extern fn ior_send_tls_ctrl(h: i64, slot: i64, gen: i64, rec_type: i64, data: const u8[:]) -> bool = "goose_ior_send_tls_ctrl";
 extern fn ior_copy_nt_crc32c(init_crc: u32, dst: u8[:], src: const u8[:]) -> u32 = "goose_ior_copy_nt_crc32c";
+extern fn ior_nt_caps() -> u32 = "goose_ior_nt_caps";
 
 fn loop_new(max_conns: i64 = 1024) -> i64 { return loop_new_raw(max_conns); }
 fn listen(h: i64, host: const u8[:], port: i64, reuseport: bool = true) -> i64 { return listen_raw(h, host, port, reuseport); }

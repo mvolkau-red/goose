@@ -673,6 +673,7 @@ void _WriteBarrier(void);
 #define GS_CAP_NT       (1ull << 12)
 #define GS_CAP_AES      (1ull << 13)
 #define GS_CAP_SHA      (1ull << 14)
+#define GS_CAP_VICTIM_L3 (1ull << 15)
 
 #if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64))
 #include <intrin.h>
@@ -682,28 +683,48 @@ static inline uint64_t gs_hw_caps_detect(void) {
     uint64_t caps = 0;
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
     caps |= GS_CAP_NT;
-    uint32_t r[4] = {0, 0, 0, 0};
+    uint32_t v_b = 0, v_c = 0, v_d = 0, c1 = 0;
 #if defined(_MSC_VER) && !defined(__clang__)
     int ri[4];
     __cpuid(ri, 0);
     uint32_t max_leaf = (uint32_t)ri[0];
+    v_b = (uint32_t)ri[1]; v_c = (uint32_t)ri[2]; v_d = (uint32_t)ri[3];
     if (max_leaf >= 1) {
         __cpuid(ri, 1);
-        r[2] = (uint32_t)ri[2];
+        c1 = (uint32_t)ri[2];
     }
 #else
+    uint32_t r[4] = {0, 0, 0, 0};
     __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0), "c"(0));
     uint32_t max_leaf = r[0];
-    if (max_leaf >= 1)
+    v_b = r[1]; v_c = r[2]; v_d = r[3];
+    if (max_leaf >= 1) {
         __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(1), "c"(0));
-    else
-        r[2] = 0;
+        c1 = r[2];
+    }
 #endif
-    if (r[2] & (1u << 9))  caps |= GS_CAP_SSSE3;
-    if (r[2] & (1u << 20)) caps |= GS_CAP_SSE42;
-    if (r[2] & (1u << 1))  caps |= GS_CAP_PCLMUL;
-    if (r[2] & (1u << 23)) caps |= GS_CAP_POPCNT;
-    if (max_leaf >= 7 && ((r[2] & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
+    /* AuthenticAMD victim L3 enables +256B PREFETCHNTA on cold linear scans (never Intel!). */
+    if (v_b == 0x68747541u && v_d == 0x69746e65u && v_c == 0x444d4163u)
+        caps |= GS_CAP_VICTIM_L3;
+    if (c1 & (1u << 9))  caps |= GS_CAP_SSSE3;
+    if (c1 & (1u << 20)) caps |= GS_CAP_SSE42;
+    if (c1 & (1u << 1))  caps |= GS_CAP_PCLMUL;
+    if (c1 & (1u << 23)) caps |= GS_CAP_POPCNT;
+    if (c1 & (1u << 25)) caps |= GS_CAP_AES;
+    /* Probe CPUID leaf 7 unconditionally outside AVX/xcr0 gate: SHA-NI and BMI1/2 do not require AVX! */
+    uint32_t b7 = 0;
+    if (max_leaf >= 7) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        __cpuidex(ri, 7, 0);
+        b7 = (uint32_t)ri[1];
+#else
+        __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(7), "c"(0));
+        b7 = r[1];
+#endif
+        if (b7 & (1u << 29)) caps |= GS_CAP_SHA;
+        if ((b7 & ((1u << 3) | (1u << 8))) == ((1u << 3) | (1u << 8))) caps |= GS_CAP_BMI12;
+    }
+    if (max_leaf >= 1 && ((c1 & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
 #if defined(_MSC_VER) && !defined(__clang__)
         uint32_t xcr0 = (uint32_t)_xgetbv(0);
 #else
@@ -712,21 +733,14 @@ static inline uint64_t gs_hw_caps_detect(void) {
         (void)xhi;
 #endif
         if ((xcr0 & 0x6u) == 0x6u) {
-            if (r[2] & (1u << 12)) caps |= GS_CAP_FMA;
-            uint32_t b7 = 0;
-#if defined(_MSC_VER) && !defined(__clang__)
-            __cpuidex(ri, 7, 0);
-            b7 = (uint32_t)ri[1];
-#else
-            __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(7), "c"(0));
-            b7 = r[1];
-#endif
-            if (b7 & (1u << 5)) caps |= GS_CAP_AVX2;
-            if ((b7 & ((1u << 3) | (1u << 8))) == ((1u << 3) | (1u << 8))) caps |= GS_CAP_BMI12;
-            if ((xcr0 & 0xe0u) == 0xe0u &&
-                (b7 & (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31)) ==
-                    (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31))
-                caps |= GS_CAP_AVX512;
+            if (c1 & (1u << 12)) caps |= GS_CAP_FMA;
+            if (max_leaf >= 7) {
+                if (b7 & (1u << 5)) caps |= GS_CAP_AVX2;
+                if ((xcr0 & 0xe0u) == 0xe0u &&
+                    (b7 & (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31)) ==
+                        (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31))
+                    caps |= GS_CAP_AVX512;
+            }
         }
     }
     uint32_t ext_max = 0;
@@ -761,26 +775,29 @@ static inline uint64_t gs_hw_caps_detect(void) {
             uint64_t mask = 0;
             const char *p = nohw;
             while (*p) {
-                while (*p == ',' || *p == ' ' || *p == '\t') p++;
+                while (*p == ',' || *p == ' ' || *p == '\t' || *p == ';' || *p == '|') p++;
                 const char *s = p;
-                while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+                while (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != ';' && *p != '|') p++;
                 size_t n = (size_t)(p - s);
                 if (n == 3 && memcmp(s, "all", 3) == 0) mask = ~(uint64_t)0;
-                else if (n == 4 && memcmp(s, "avx2", 4) == 0) mask |= GS_CAP_AVX2 | GS_CAP_AVX512 | GS_CAP_FMA;
+                else if (n == 4 && memcmp(s, "avx2", 4) == 0) mask |= GS_CAP_AVX2;
                 else if (n == 6 && memcmp(s, "avx512", 6) == 0) mask |= GS_CAP_AVX512;
-                else if (n == 5 && memcmp(s, "ssse3", 5) == 0) mask |= GS_CAP_SSSE3 | GS_CAP_AVX2 | GS_CAP_AVX512;
+                else if (n == 5 && memcmp(s, "ssse3", 5) == 0) mask |= GS_CAP_SSSE3;
                 else if (n == 5 && memcmp(s, "sse42", 5) == 0) mask |= GS_CAP_SSE42;
-                else if (n == 5 && memcmp(s, "crc32", 5) == 0) mask |= GS_CAP_SSE42 | GS_CAP_PCLMUL;
+                else if ((n == 5 && memcmp(s, "crc32", 5) == 0) || (n == 3 && memcmp(s, "crc", 3) == 0))
+                    mask |= GS_CAP_SSE42 | GS_CAP_PCLMUL;
                 else if (n == 6 && memcmp(s, "pclmul", 6) == 0) mask |= GS_CAP_PCLMUL;
                 else if (n == 4 && memcmp(s, "bmi2", 4) == 0) mask |= GS_CAP_BMI12 | GS_CAP_LZCNT;
                 else if (n == 3 && memcmp(s, "fma", 3) == 0) mask |= GS_CAP_FMA;
                 else if (n == 4 && memcmp(s, "neon", 4) == 0) mask |= GS_CAP_NEON;
-                else if (n == 2 && memcmp(s, "nt", 2) == 0) mask |= GS_CAP_NT;
+                else if (n == 2 && memcmp(s, "nt", 2) == 0) mask |= GS_CAP_NT | GS_CAP_VICTIM_L3;
                 else if (n == 3 && memcmp(s, "aes", 3) == 0) mask |= GS_CAP_AES;
                 else if (n == 3 && memcmp(s, "sha", 3) == 0) mask |= GS_CAP_SHA;
+                else if (n == 4 && memcmp(s, "pnta", 4) == 0) mask |= GS_CAP_VICTIM_L3;
+                else if (n == 9 && memcmp(s, "victim_l3", 9) == 0) mask |= GS_CAP_VICTIM_L3;
             }
             /* Enforce x86 ISA dependency closure so caps never disagrees with gs_scan_init(). */
-            if (mask & GS_CAP_SSSE3) mask |= GS_CAP_AVX2 | GS_CAP_AVX512 | GS_CAP_FMA;
+            if (mask & GS_CAP_SSSE3) mask |= GS_CAP_AVX2 | GS_CAP_SHA;
             if (mask & GS_CAP_AVX2)  mask |= GS_CAP_AVX512 | GS_CAP_FMA;
             caps &= ~mask;
         }
@@ -2801,6 +2818,27 @@ GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
 GS_API uint32_t gs_crc32_ieee_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
 GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n);
 GS_API void gs_zero_nt_bytes(uint8_t *dst, int64_t n);
+/* 54A-HW-CRYPTO-AEAD: SHA-NI block compression, keyed AES-NI 64-bit hash,
+   triple-fused NT+AES-128-CTR+CRC32C, and 1-pass NT+AES-128-GCM AEAD (runtime_impl.h). */
+GS_API int64_t gs_sha256_blocks_bytes(uint32_t *st, const uint8_t *blocks, int64_t blocks_len);
+GS_API uint64_t gs_aes_hash64_bytes(const uint8_t *p, int64_t n, uint64_t seed0, uint64_t seed1);
+GS_API uint32_t gs_aes128_ctr_nt_crc32c_bytes(const uint8_t *key, int64_t key_len,
+                                              const uint8_t *nonce, int64_t nonce_len,
+                                              uint32_t init_ctr, uint32_t init_crc,
+                                              uint8_t *dst, int64_t dst_len,
+                                              const uint8_t *src, int64_t src_len);
+GS_API int64_t gs_aes128_gcm_seal_nt_bytes(const uint8_t *key, int64_t key_len,
+                                           const uint8_t *nonce, int64_t nonce_len,
+                                           const uint8_t *aad, int64_t aad_len,
+                                           uint8_t *dst, int64_t dst_len,
+                                           const uint8_t *src, int64_t src_len,
+                                           uint8_t *tag, int64_t tag_len);
+GS_API int64_t gs_aes128_gcm_open_bytes(const uint8_t *key, int64_t key_len,
+                                        const uint8_t *nonce, int64_t nonce_len,
+                                        const uint8_t *aad, int64_t aad_len,
+                                        uint8_t *dst, int64_t dst_len,
+                                        const uint8_t *src, int64_t src_len,
+                                        const uint8_t *tag, int64_t tag_len);
 
 /* Cache-line prefetch hints behind prefetch_read / prefetch_write (locality 0=NTA..3=T0).
    CP-189a: Lower prefetch_write to architectural x86 PREFETCHW (0F 0D /1, NOP on pre-PRFCHW CPUs)
@@ -2822,6 +2860,12 @@ static GS_INLINE void gs_prefetch_write_x86(const void *p) {
 #define GS_PREFETCH_READ(p, loc)  ((void)(p), (void)(loc))
 #define GS_PREFETCH_WRITE(p, loc) ((void)(p), (void)(loc))
 #endif
+/* AMD victim-L3-only PREFETCHNTA (zero-cost NOP on Intel inclusive L3!). */
+static GS_INLINE void gs_prefetch_nta_amd(const void *p) {
+    if (gs_hw_caps() & GS_CAP_VICTIM_L3) {
+        GS_PREFETCH_READ(p, 0);
+    }
+}
 
 /* CPU spin-wait hint behind cpu_pause(): avoids memory-order pipeline nukes. */
 static GS_INLINE void gs_cpu_pause(void) {

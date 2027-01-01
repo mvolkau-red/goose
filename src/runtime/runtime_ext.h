@@ -528,6 +528,35 @@ GS_API int64_t gs_avx2_teddy_find(sl_u8 lo0, sl_u8 hi0, sl_u8 lo1, sl_u8 hi1, in
                                   sl_u8 hay, int64_t at, uint64_t *mask_out);
 GS_API void gs_avx2_fastscan32_lut4_acc(sl_u8 lut32, sl_u8 packed, int64_t cbytes, uint32_t *totals32);
 GS_API void gs_avx2_blake3_hash8(sl_u8 blk8k, uint64_t base_counter, const uint32_t *key8, uint32_t flags, uint32_t *out_cvs64);
+/* 54A-HW-CRYPTO-AEAD: SHA-NI, keyed AES-NI hash, triple-fused NT+AES-CTR+CRC32C,
+   1-pass NT+AES-GCM AEAD, and AuthenticAMD-only PREFETCHNTA slice wrappers. */
+static GS_INLINE int64_t gs_sha256_blocks(uint32_t *state8, sl_u8 blocks) {
+    return gs_sha256_blocks_bytes(state8, blocks.data, blocks.len);
+}
+static GS_INLINE uint64_t gs_aes_hash64(sl_u8 data, uint64_t seed0, uint64_t seed1) {
+    return gs_aes_hash64_bytes(data.data, data.len, seed0, seed1);
+}
+static GS_INLINE uint32_t gs_aes128_ctr_nt_crc32c(sl_u8 key16, sl_u8 nonce12, uint32_t init_ctr,
+                                                  uint32_t init_crc, sl_u8 dst, sl_u8 src) {
+    return gs_aes128_ctr_nt_crc32c_bytes(key16.data, key16.len, nonce12.data, nonce12.len,
+                                         init_ctr, init_crc, dst.data, dst.len, src.data, src.len);
+}
+static GS_INLINE int64_t gs_aes128_gcm_seal_nt(sl_u8 key16, sl_u8 nonce12, sl_u8 aad,
+                                               sl_u8 dst, sl_u8 src, sl_u8 tag16) {
+    return gs_aes128_gcm_seal_nt_bytes(key16.data, key16.len, nonce12.data, nonce12.len,
+                                       aad.data, aad.len, dst.data, dst.len, src.data, src.len,
+                                       tag16.data, tag16.len);
+}
+static GS_INLINE int64_t gs_aes128_gcm_open(sl_u8 key16, sl_u8 nonce12, sl_u8 aad,
+                                            sl_u8 dst, sl_u8 src, sl_u8 tag16) {
+    return gs_aes128_gcm_open_bytes(key16.data, key16.len, nonce12.data, nonce12.len,
+                                    aad.data, aad.len, dst.data, dst.len, src.data, src.len,
+                                    tag16.data, tag16.len);
+}
+static GS_INLINE void gs_prefetch_nta_amd_slice(sl_u8 buf, int64_t off) {
+    if (!buf.data || off < 0 || off >= buf.len) return;
+    gs_prefetch_nta_amd(buf.data + off);
+}
 
 #if !defined(__TINYC__) && !defined(__CPPGM__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 #include <immintrin.h>

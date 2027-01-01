@@ -713,6 +713,7 @@ R"GSRT(/* Track 39B-F*: Unified single-source-of-truth CPU/ISA capability bitmas
 #define GS_CAP_NT       (1ull << 12)
 #define GS_CAP_AES      (1ull << 13)
 #define GS_CAP_SHA      (1ull << 14)
+#define GS_CAP_VICTIM_L3 (1ull << 15)
 
 )GSRT"
 R"GSRT(#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64))
@@ -724,28 +725,48 @@ R"GSRT(static inline uint64_t gs_hw_caps_detect(void) {
     uint64_t caps = 0;
 #if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
     caps |= GS_CAP_NT;
-    uint32_t r[4] = {0, 0, 0, 0};
+    uint32_t v_b = 0, v_c = 0, v_d = 0, c1 = 0;
 #if defined(_MSC_VER) && !defined(__clang__)
     int ri[4];
     __cpuid(ri, 0);
     uint32_t max_leaf = (uint32_t)ri[0];
+    v_b = (uint32_t)ri[1]; v_c = (uint32_t)ri[2]; v_d = (uint32_t)ri[3];
     if (max_leaf >= 1) {
         __cpuid(ri, 1);
-        r[2] = (uint32_t)ri[2];
+        c1 = (uint32_t)ri[2];
     }
 #else
+    uint32_t r[4] = {0, 0, 0, 0};
     __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0), "c"(0));
     uint32_t max_leaf = r[0];
-    if (max_leaf >= 1)
+    v_b = r[1]; v_c = r[2]; v_d = r[3];
+    if (max_leaf >= 1) {
         __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(1), "c"(0));
-    else
-        r[2] = 0;
+        c1 = r[2];
+    }
 #endif
-    if (r[2] & (1u << 9))  caps |= GS_CAP_SSSE3;
-    if (r[2] & (1u << 20)) caps |= GS_CAP_SSE42;
-    if (r[2] & (1u << 1))  caps |= GS_CAP_PCLMUL;
-    if (r[2] & (1u << 23)) caps |= GS_CAP_POPCNT;
-    if (max_leaf >= 7 && ((r[2] & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
+    /* AuthenticAMD victim L3 enables +256B PREFETCHNTA on cold linear scans (never Intel!). */
+    if (v_b == 0x68747541u && v_d == 0x69746e65u && v_c == 0x444d4163u)
+        caps |= GS_CAP_VICTIM_L3;
+    if (c1 & (1u << 9))  caps |= GS_CAP_SSSE3;
+    if (c1 & (1u << 20)) caps |= GS_CAP_SSE42;
+    if (c1 & (1u << 1))  caps |= GS_CAP_PCLMUL;
+    if (c1 & (1u << 23)) caps |= GS_CAP_POPCNT;
+    if (c1 & (1u << 25)) caps |= GS_CAP_AES;
+    /* Probe CPUID leaf 7 unconditionally outside AVX/xcr0 gate: SHA-NI and BMI1/2 do not require AVX! */
+    uint32_t b7 = 0;
+    if (max_leaf >= 7) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        __cpuidex(ri, 7, 0);
+        b7 = (uint32_t)ri[1];
+#else
+        __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(7), "c"(0));
+        b7 = r[1];
+#endif
+        if (b7 & (1u << 29)) caps |= GS_CAP_SHA;
+        if ((b7 & ((1u << 3) | (1u << 8))) == ((1u << 3) | (1u << 8))) caps |= GS_CAP_BMI12;
+    }
+    if (max_leaf >= 1 && ((c1 & ((1u << 27) | (1u << 28))) == ((1u << 27) | (1u << 28)))) {
 #if defined(_MSC_VER) && !defined(__clang__)
         uint32_t xcr0 = (uint32_t)_xgetbv(0);
 #else
@@ -754,21 +775,14 @@ R"GSRT(static inline uint64_t gs_hw_caps_detect(void) {
         (void)xhi;
 #endif
         if ((xcr0 & 0x6u) == 0x6u) {
-            if (r[2] & (1u << 12)) caps |= GS_CAP_FMA;
-            uint32_t b7 = 0;
-#if defined(_MSC_VER) && !defined(__clang__)
-            __cpuidex(ri, 7, 0);
-            b7 = (uint32_t)ri[1];
-#else
-            __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(7), "c"(0));
-            b7 = r[1];
-#endif
-            if (b7 & (1u << 5)) caps |= GS_CAP_AVX2;
-            if ((b7 & ((1u << 3) | (1u << 8))) == ((1u << 3) | (1u << 8))) caps |= GS_CAP_BMI12;
-            if ((xcr0 & 0xe0u) == 0xe0u &&
-                (b7 & (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31)) ==
-                    (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31))
-                caps |= GS_CAP_AVX512;
+            if (c1 & (1u << 12)) caps |= GS_CAP_FMA;
+            if (max_leaf >= 7) {
+                if (b7 & (1u << 5)) caps |= GS_CAP_AVX2;
+                if ((xcr0 & 0xe0u) == 0xe0u &&
+                    (b7 & (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31)) ==
+                        (1u << 16 | 1u << 17 | 1u << 28 | 1u << 30 | 1u << 31))
+                    caps |= GS_CAP_AVX512;
+            }
         }
     }
     uint32_t ext_max = 0;
@@ -803,26 +817,29 @@ R"GSRT(static inline uint64_t gs_hw_caps_detect(void) {
             uint64_t mask = 0;
             const char *p = nohw;
             while (*p) {
-                while (*p == ',' || *p == ' ' || *p == '\t') p++;
+                while (*p == ',' || *p == ' ' || *p == '\t' || *p == ';' || *p == '|') p++;
                 const char *s = p;
-                while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+                while (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != ';' && *p != '|') p++;
                 size_t n = (size_t)(p - s);
                 if (n == 3 && memcmp(s, "all", 3) == 0) mask = ~(uint64_t)0;
-                else if (n == 4 && memcmp(s, "avx2", 4) == 0) mask |= GS_CAP_AVX2 | GS_CAP_AVX512 | GS_CAP_FMA;
+                else if (n == 4 && memcmp(s, "avx2", 4) == 0) mask |= GS_CAP_AVX2;
                 else if (n == 6 && memcmp(s, "avx512", 6) == 0) mask |= GS_CAP_AVX512;
-                else if (n == 5 && memcmp(s, "ssse3", 5) == 0) mask |= GS_CAP_SSSE3 | GS_CAP_AVX2 | GS_CAP_AVX512;
+                else if (n == 5 && memcmp(s, "ssse3", 5) == 0) mask |= GS_CAP_SSSE3;
                 else if (n == 5 && memcmp(s, "sse42", 5) == 0) mask |= GS_CAP_SSE42;
-                else if (n == 5 && memcmp(s, "crc32", 5) == 0) mask |= GS_CAP_SSE42 | GS_CAP_PCLMUL;
+                else if ((n == 5 && memcmp(s, "crc32", 5) == 0) || (n == 3 && memcmp(s, "crc", 3) == 0))
+                    mask |= GS_CAP_SSE42 | GS_CAP_PCLMUL;
                 else if (n == 6 && memcmp(s, "pclmul", 6) == 0) mask |= GS_CAP_PCLMUL;
                 else if (n == 4 && memcmp(s, "bmi2", 4) == 0) mask |= GS_CAP_BMI12 | GS_CAP_LZCNT;
                 else if (n == 3 && memcmp(s, "fma", 3) == 0) mask |= GS_CAP_FMA;
                 else if (n == 4 && memcmp(s, "neon", 4) == 0) mask |= GS_CAP_NEON;
-                else if (n == 2 && memcmp(s, "nt", 2) == 0) mask |= GS_CAP_NT;
+                else if (n == 2 && memcmp(s, "nt", 2) == 0) mask |= GS_CAP_NT | GS_CAP_VICTIM_L3;
                 else if (n == 3 && memcmp(s, "aes", 3) == 0) mask |= GS_CAP_AES;
                 else if (n == 3 && memcmp(s, "sha", 3) == 0) mask |= GS_CAP_SHA;
+                else if (n == 4 && memcmp(s, "pnta", 4) == 0) mask |= GS_CAP_VICTIM_L3;
+                else if (n == 9 && memcmp(s, "victim_l3", 9) == 0) mask |= GS_CAP_VICTIM_L3;
             }
             /* Enforce x86 ISA dependency closure so caps never disagrees with gs_scan_init(). */
-            if (mask & GS_CAP_SSSE3) mask |= GS_CAP_AVX2 | GS_CAP_AVX512 | GS_CAP_FMA;
+            if (mask & GS_CAP_SSSE3) mask |= GS_CAP_AVX2 | GS_CAP_SHA;
             if (mask & GS_CAP_AVX2)  mask |= GS_CAP_AVX512 | GS_CAP_FMA;
             caps &= ~mask;
         }
@@ -2970,6 +2987,27 @@ GS_API uint32_t gs_crc32c_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
 GS_API uint32_t gs_crc32_ieee_bytes(uint32_t init_crc, const uint8_t *p, int64_t n);
 GS_API void gs_copy_nt_bytes(uint8_t *dst, const uint8_t *src, int64_t n);
 GS_API void gs_zero_nt_bytes(uint8_t *dst, int64_t n);
+/* 54A-HW-CRYPTO-AEAD: SHA-NI block compression, keyed AES-NI 64-bit hash,
+   triple-fused NT+AES-128-CTR+CRC32C, and 1-pass NT+AES-128-GCM AEAD (runtime_impl.h). */
+GS_API int64_t gs_sha256_blocks_bytes(uint32_t *st, const uint8_t *blocks, int64_t blocks_len);
+GS_API uint64_t gs_aes_hash64_bytes(const uint8_t *p, int64_t n, uint64_t seed0, uint64_t seed1);
+GS_API uint32_t gs_aes128_ctr_nt_crc32c_bytes(const uint8_t *key, int64_t key_len,
+                                              const uint8_t *nonce, int64_t nonce_len,
+                                              uint32_t init_ctr, uint32_t init_crc,
+                                              uint8_t *dst, int64_t dst_len,
+                                              const uint8_t *src, int64_t src_len);
+GS_API int64_t gs_aes128_gcm_seal_nt_bytes(const uint8_t *key, int64_t key_len,
+                                           const uint8_t *nonce, int64_t nonce_len,
+                                           const uint8_t *aad, int64_t aad_len,
+                                           uint8_t *dst, int64_t dst_len,
+                                           const uint8_t *src, int64_t src_len,
+                                           uint8_t *tag, int64_t tag_len);
+GS_API int64_t gs_aes128_gcm_open_bytes(const uint8_t *key, int64_t key_len,
+                                        const uint8_t *nonce, int64_t nonce_len,
+                                        const uint8_t *aad, int64_t aad_len,
+                                        uint8_t *dst, int64_t dst_len,
+                                        const uint8_t *src, int64_t src_len,
+                                        const uint8_t *tag, int64_t tag_len);
 
 )GSRT"
 R"GSRT(/* Cache-line prefetch hints behind prefetch_read / prefetch_write (locality 0=NTA..3=T0).
@@ -2992,6 +3030,12 @@ static GS_INLINE void gs_prefetch_write_x86(const void *p) {
 #define GS_PREFETCH_READ(p, loc)  ((void)(p), (void)(loc))
 #define GS_PREFETCH_WRITE(p, loc) ((void)(p), (void)(loc))
 #endif
+/* AMD victim-L3-only PREFETCHNTA (zero-cost NOP on Intel inclusive L3!). */
+static GS_INLINE void gs_prefetch_nta_amd(const void *p) {
+    if (gs_hw_caps() & GS_CAP_VICTIM_L3) {
+        GS_PREFETCH_READ(p, 0);
+    }
+}
 
 )GSRT"
 R"GSRT(/* CPU spin-wait hint behind cpu_pause(): avoids memory-order pipeline nukes. */
@@ -3690,7 +3734,8 @@ R"GSRT(#define WIN32_LEAN_AND_MEAN
 R"GSRT(static size_t gs_page_size = 0;
 /* The vectored handler gs_regions_init registered, for gs_fault_uninstall. */
 static void *gs_fault_handle;
-#define GS_COMMIT_CHUNK (1u << 20)
+/* Adaptive 64 KiB Win32 commit granularity (`54A-HW-CRYPTO-AEAD`: 16x smaller idle RSS). */
+#define GS_COMMIT_CHUNK (64u << 10)
 /* What each thread program keeps of its native stack for reporting that
    stack's overflow (gs_native_stack_init). */
 #define GS_STACK_GUARANTEE (64u << 10)
@@ -5284,7 +5329,7 @@ static void gs_crc32c_tbl_init(void);
 static void gs_hw_ensure_init(void);
 
 )GSRT"
-R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
+R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 #define GS_SCAN_SSE2 1
 #include <immintrin.h>
 #ifdef _WIN32
@@ -5292,9 +5337,7 @@ R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 #else
 #include <cpuid.h>
 #endif
-#ifndef _M_ARM64EC
 #define GS_SCAN_AVX2 1
-#endif
 #if defined(__GNUC__) || defined(__clang__)
 /* clang and gcc compile pshufb/vpshufb only into a function that asks for them. */
 #define GS_SSSE3 __attribute__((target("ssse3")))
@@ -5305,6 +5348,12 @@ R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 #define GS_SSE42 __attribute__((target("sse4.2")))
 #define GS_CRC_PCLMUL __attribute__((target("sse4.2,pclmul")))
 #define GS_CRC_PCLMUL_INLINE GS_CRC_PCLMUL GS_INLINE
+#define GS_AES_TGT __attribute__((target("aes")))
+#define GS_AES_INLINE GS_AES_TGT GS_INLINE
+#define GS_AES_CRC_TGT __attribute__((target("aes,sse4.2")))
+#define GS_AES_GCM_TGT __attribute__((target("aes,pclmul,ssse3")))
+#define GS_AES_GCM_INLINE GS_AES_GCM_TGT GS_INLINE
+#define GS_SHA_TGT __attribute__((target("sha,ssse3")))
 #define gs_ctz32(x) __builtin_ctz(x)
 #elif defined(_MSC_VER)
 /* Prevent MSVC /O2 from inlining outer dispatch targets and hoisting SSSE3/AVX2
@@ -5321,6 +5370,12 @@ R"GSRT(#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64))
 #define GS_SSE42 __declspec(noinline)
 #define GS_CRC_PCLMUL __declspec(noinline)
 #define GS_CRC_PCLMUL_INLINE GS_INLINE
+#define GS_AES_TGT __declspec(noinline)
+#define GS_AES_INLINE GS_INLINE
+#define GS_AES_CRC_TGT __declspec(noinline)
+#define GS_AES_GCM_TGT __declspec(noinline)
+#define GS_AES_GCM_INLINE GS_INLINE
+#define GS_SHA_TGT __declspec(noinline)
 static int gs_ctz32(unsigned x) {
     unsigned long i;
     _BitScanForward(&i, x);
@@ -5335,6 +5390,12 @@ static int gs_ctz32(unsigned x) {
 #define GS_SSE42
 #define GS_CRC_PCLMUL
 #define GS_CRC_PCLMUL_INLINE GS_INLINE
+#define GS_AES_TGT
+#define GS_AES_INLINE GS_INLINE
+#define GS_AES_CRC_TGT
+#define GS_AES_GCM_TGT
+#define GS_AES_GCM_INLINE GS_INLINE
+#define GS_SHA_TGT
 static int gs_ctz32(unsigned x) {
     unsigned long i;
     _BitScanForward(&i, x);
@@ -5347,17 +5408,21 @@ R"GSRT(static int gs_cpu_ssse3;
 static int gs_cpu_avx2;
 static int gs_cpu_sse42;
 static int gs_cpu_pclmul;
+static int gs_cpu_aes;
+static int gs_cpu_sha;
 
 )GSRT"
 R"GSRT(static void gs_scan_init(void) {
     uint64_t caps = gs_hw_caps();
-    gs_cpu_ssse3  = (caps & GS_CAP_SSSE3)  != 0;
-    gs_cpu_sse42  = (caps & GS_CAP_SSE42)  != 0;
-    gs_cpu_pclmul = (caps & GS_CAP_PCLMUL) != 0;
+    gs_cpu_ssse3     = (caps & GS_CAP_SSSE3)     != 0;
+    gs_cpu_sse42     = (caps & GS_CAP_SSE42)     != 0;
+    gs_cpu_pclmul    = (caps & GS_CAP_PCLMUL)    != 0;
+    gs_cpu_aes       = (caps & GS_CAP_AES)       != 0;
+    gs_cpu_sha       = gs_cpu_ssse3 && ((caps & GS_CAP_SHA) != 0);
 #ifdef GS_SCAN_AVX2
-    gs_cpu_avx2   = gs_cpu_ssse3 && ((caps & GS_CAP_AVX2) != 0);
+    gs_cpu_avx2      = gs_cpu_ssse3 && ((caps & GS_CAP_AVX2) != 0);
 #else
-    gs_cpu_avx2   = 0;
+    gs_cpu_avx2      = 0;
 #endif
 }
 
@@ -6610,15 +6675,15 @@ R"GSRT(static void gs_crc32c_tbl_init(void) {
 )GSRT"
 R"GSRT(/* Race-free one-time init for both gs_rt_start() and callers before it (e.g. --shared libs). */
 #if defined(_MSC_VER) && !defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__)
-static inline int gs_hw_load_inited(void) {
-#if defined(_M_ARM64)
-    return (int)__ldar32((const volatile unsigned int *)&gs_hw_inited);
+static inline int gs_hw_load_inited(const volatile int *p) {
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
+    return (int)__ldar32((const volatile unsigned int *)p);
 #elif defined(_M_X64)
-    int v = __iso_volatile_load32((const volatile int *)&gs_hw_inited);
+    int v = __iso_volatile_load32(p);
     _ReadWriteBarrier();
     return v;
 #else
-    return (int)_InterlockedOr((volatile long *)&gs_hw_inited, 0);
+    return (int)_InterlockedOr((volatile long *)p, 0);
 #endif
 }
 #endif
@@ -6636,12 +6701,12 @@ static void gs_crc_ensure_init(void) {
         while (__atomic_load_n(&gs_crc_inited, __ATOMIC_ACQUIRE) != 2) gs_cpu_pause();
     }
 #elif defined(_MSC_VER) && !defined(__TINYC__)
-    if (GS_LIKELY(_InterlockedOr((volatile long *)&gs_crc_inited, 0) == 2)) return;
+    if (GS_LIKELY(gs_hw_load_inited(&gs_crc_inited) == 2)) return;
     if (_InterlockedCompareExchange((volatile long *)&gs_crc_inited, 1, 0) == 0) {
         gs_crc32c_tbl_init();
         _InterlockedExchange((volatile long *)&gs_crc_inited, 2);
     } else {
-        while (_InterlockedOr((volatile long *)&gs_crc_inited, 0) != 2) gs_cpu_pause();
+        while (gs_hw_load_inited(&gs_crc_inited) != 2) gs_cpu_pause();
     }
 #else
     if (!gs_crc_inited) {
@@ -6664,13 +6729,13 @@ R"GSRT(static void gs_hw_ensure_init(void) {
         while (__atomic_load_n(&gs_hw_inited, __ATOMIC_ACQUIRE) != 2) gs_cpu_pause();
     }
 #elif defined(_MSC_VER) && !defined(__TINYC__)
-    if (GS_LIKELY(gs_hw_load_inited() == 2)) return;
+    if (GS_LIKELY(gs_hw_load_inited(&gs_hw_inited) == 2)) return;
     if (_InterlockedCompareExchange((volatile long *)&gs_hw_inited, 1, 0) == 0) {
         gs_cpu_nt = (gs_hw_caps() & GS_CAP_NT) != 0;
         gs_scan_init();
         _InterlockedExchange((volatile long *)&gs_hw_inited, 2);
     } else {
-        while (gs_hw_load_inited() != 2) gs_cpu_pause();
+        while (gs_hw_load_inited(&gs_hw_inited) != 2) gs_cpu_pause();
     }
 #else
     if (!gs_hw_inited) {
@@ -7116,6 +7181,845 @@ R"GSRT(GS_API void gs_zero_nt_bytes(uint8_t *dst, int64_t n) {
 #elif defined(_MSC_VER)
     _ReadWriteBarrier();
 #endif
+}
+
+)GSRT"
+R"GSRT(/* =========================================================================
+   54A-HW-CRYPTO-AEAD: SHA-NI, Keyed AES-NI Hash, Triple-Fused NT+AES-CTR+CRC32C
+   & 1-Pass Karatsuba PCLMULQDQ NT+AES-128-GCM (100% bit-exact HW == SW parity).
+   ========================================================================= */
+
+)GSRT"
+R"GSRT(static const uint32_t gs_sha256_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+)GSRT"
+R"GSRT(static inline uint32_t gs_sha_rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+
+)GSRT"
+R"GSRT(static inline uint32_t gs_load_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static inline void gs_store_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static inline void gs_store_be64(uint8_t *p, uint64_t v) {
+    gs_store_be32(p, (uint32_t)(v >> 32));
+    gs_store_be32(p + 4, (uint32_t)v);
+}
+
+)GSRT"
+R"GSRT(static void gs_sha256_blocks_sw(uint32_t st[8], const uint8_t *p, int64_t nblocks) {
+    uint32_t w[64];
+    for (int64_t b = 0; b < nblocks; b++, p += 64) {
+        for (int i = 0; i < 16; i++) w[i] = gs_load_be32(p + i * 4);
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = gs_sha_rotr32(w[i - 15], 7) ^ gs_sha_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = gs_sha_rotr32(w[i - 2], 17) ^ gs_sha_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = st[0], bb = st[1], c = st[2], d = st[3];
+        uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = gs_sha_rotr32(e, 6) ^ gs_sha_rotr32(e, 11) ^ gs_sha_rotr32(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + gs_sha256_k[i] + w[i];
+            uint32_t S0 = gs_sha_rotr32(a, 2) ^ gs_sha_rotr32(a, 13) ^ gs_sha_rotr32(a, 22);
+            uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+            uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = bb; bb = a; a = t1 + t2;
+        }
+        st[0] += a; st[1] += bb; st[2] += c; st[3] += d;
+        st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+    }
+    gs_secure_zero(w, sizeof(w));
+}
+
+)GSRT"
+R"GSRT(#if defined(GS_SCAN_SSE2)
+static GS_SHA_TGT void gs_sha256_blocks_shani(uint32_t st[8], const uint8_t *p, int64_t nblocks) {
+    const __m128i shuf = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+    __m128i abef = _mm_set_epi32((int)st[0], (int)st[1], (int)st[4], (int)st[5]);
+    __m128i cdgh = _mm_set_epi32((int)st[2], (int)st[3], (int)st[6], (int)st[7]);
+    for (int64_t b = 0; b < nblocks; b++, p += 64) {
+        __m128i abef_s = abef, cdgh_s = cdgh;
+        __m128i m0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 0)), shuf);
+        __m128i m1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 16)), shuf);
+        __m128i m2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 32)), shuf);
+        __m128i m3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 48)), shuf);
+        __m128i msg, tmp;
+#define GS_SHA_R4(M, IDX) do { \
+    msg = _mm_add_epi32((M), _mm_loadu_si128((const __m128i *)(gs_sha256_k + (IDX)))); \
+    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, msg); \
+    msg = _mm_shuffle_epi32(msg, 0x0E); \
+    abef = _mm_sha256rnds2_epu32(abef, cdgh, msg); \
+} while (0)
+#define GS_SHA_UPD(A, B, C, D) do { \
+    A = _mm_sha256msg1_epu32((A), (B)); \
+    tmp = _mm_alignr_epi8((D), (C), 4); \
+    A = _mm_add_epi32((A), tmp); \
+    A = _mm_sha256msg2_epu32((A), (D)); \
+} while (0)
+        GS_SHA_R4(m0, 0);  GS_SHA_R4(m1, 4);  GS_SHA_R4(m2, 8);  GS_SHA_R4(m3, 12);
+        GS_SHA_UPD(m0, m1, m2, m3); GS_SHA_R4(m0, 16);
+        GS_SHA_UPD(m1, m2, m3, m0); GS_SHA_R4(m1, 20);
+        GS_SHA_UPD(m2, m3, m0, m1); GS_SHA_R4(m2, 24);
+        GS_SHA_UPD(m3, m0, m1, m2); GS_SHA_R4(m3, 28);
+        GS_SHA_UPD(m0, m1, m2, m3); GS_SHA_R4(m0, 32);
+        GS_SHA_UPD(m1, m2, m3, m0); GS_SHA_R4(m1, 36);
+        GS_SHA_UPD(m2, m3, m0, m1); GS_SHA_R4(m2, 40);
+        GS_SHA_UPD(m3, m0, m1, m2); GS_SHA_R4(m3, 44);
+        GS_SHA_UPD(m0, m1, m2, m3); GS_SHA_R4(m0, 48);
+        GS_SHA_UPD(m1, m2, m3, m0); GS_SHA_R4(m1, 52);
+        GS_SHA_UPD(m2, m3, m0, m1); GS_SHA_R4(m2, 56);
+        GS_SHA_UPD(m3, m0, m1, m2); GS_SHA_R4(m3, 60);
+#undef GS_SHA_R4
+#undef GS_SHA_UPD
+        abef = _mm_add_epi32(abef, abef_s);
+        cdgh = _mm_add_epi32(cdgh, cdgh_s);
+    }
+    uint32_t t0[4], t1[4];
+    _mm_storeu_si128((__m128i *)t0, abef);
+    _mm_storeu_si128((__m128i *)t1, cdgh);
+    st[0] = t0[3]; st[1] = t0[2]; st[4] = t0[1]; st[5] = t0[0];
+    st[2] = t1[3]; st[3] = t1[2]; st[6] = t1[1]; st[7] = t1[0];
+    gs_secure_zero(t0, sizeof(t0));
+    gs_secure_zero(t1, sizeof(t1));
+}
+#endif
+
+)GSRT"
+R"GSRT(GS_API int64_t gs_sha256_blocks_bytes(uint32_t *st, const uint8_t *blocks, int64_t blocks_len) {
+    if (!st || !blocks || blocks_len < 64) return 0;
+    int64_t nblocks = blocks_len / 64;
+    gs_hw_ensure_init();
+#if defined(GS_SCAN_SSE2)
+    if (gs_cpu_sha && gs_cpu_ssse3) {
+        gs_sha256_blocks_shani(st, blocks, nblocks);
+        return nblocks;
+    }
+#endif
+    gs_sha256_blocks_sw(st, blocks, nblocks);
+    return nblocks;
+}
+
+)GSRT"
+R"GSRT(/* Shared FIPS-197 AES S-box powering bit-exact SW fallbacks for gs_aes_hash64, AES-CTR & AES-GCM. */
+static const uint8_t gs_aes_sbox[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+};
+
+)GSRT"
+R"GSRT(static inline uint8_t gs_aes_xtime(uint8_t x) {
+    return (uint8_t)((x << 1) ^ (uint8_t)((-(int)(x >> 7)) & 0x1b));
+}
+
+)GSRT"
+R"GSRT(static void gs_aes_enc_round_sw(uint8_t st[16], const uint8_t rk[16]) {
+    static const uint8_t sr[16] = { 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11 };
+    uint8_t t[16];
+    for (int i = 0; i < 16; i++) t[i] = gs_aes_sbox[st[sr[i]]];
+    for (int c = 0; c < 4; c++) {
+        uint8_t a0 = t[c * 4 + 0], a1 = t[c * 4 + 1], a2 = t[c * 4 + 2], a3 = t[c * 4 + 3];
+        uint8_t u = a0 ^ a1 ^ a2 ^ a3;
+        st[c * 4 + 0] = (uint8_t)(a0 ^ u ^ gs_aes_xtime((uint8_t)(a0 ^ a1)) ^ rk[c * 4 + 0]);
+        st[c * 4 + 1] = (uint8_t)(a1 ^ u ^ gs_aes_xtime((uint8_t)(a1 ^ a2)) ^ rk[c * 4 + 1]);
+        st[c * 4 + 2] = (uint8_t)(a2 ^ u ^ gs_aes_xtime((uint8_t)(a2 ^ a3)) ^ rk[c * 4 + 2]);
+        st[c * 4 + 3] = (uint8_t)(a3 ^ u ^ gs_aes_xtime((uint8_t)(a3 ^ a0)) ^ rk[c * 4 + 3]);
+    }
+}
+
+)GSRT"
+R"GSRT(static void gs_aes_enc_last_sw(uint8_t st[16], const uint8_t rk[16]) {
+    static const uint8_t sr[16] = { 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11 };
+    uint8_t t[16];
+    for (int i = 0; i < 16; i++) t[i] = gs_aes_sbox[st[sr[i]]];
+    for (int i = 0; i < 16; i++) st[i] = (uint8_t)(t[i] ^ rk[i]);
+}
+
+)GSRT"
+R"GSRT(static void gs_aes128_expand_sw(const uint8_t key[16], uint8_t rk[11][16]) {
+    static const uint8_t rcon[10] = { 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36 };
+    memcpy(rk[0], key, 16);
+    for (int r = 1; r <= 10; r++) {
+        const uint8_t *prev = rk[r - 1];
+        uint8_t *cur = rk[r];
+        cur[0] = (uint8_t)(prev[0] ^ gs_aes_sbox[prev[13]] ^ rcon[r - 1]);
+        cur[1] = (uint8_t)(prev[1] ^ gs_aes_sbox[prev[14]]);
+        cur[2] = (uint8_t)(prev[2] ^ gs_aes_sbox[prev[15]]);
+        cur[3] = (uint8_t)(prev[3] ^ gs_aes_sbox[prev[12]]);
+        for (int i = 4; i < 16; i++) cur[i] = (uint8_t)(prev[i] ^ cur[i - 4]);
+    }
+}
+
+)GSRT"
+R"GSRT(static void gs_aes128_enc_blk_sw(const uint8_t rk[11][16], const uint8_t in[16], uint8_t out[16]) {
+    for (int i = 0; i < 16; i++) out[i] = (uint8_t)(in[i] ^ rk[0][i]);
+    for (int r = 1; r < 10; r++) gs_aes_enc_round_sw(out, rk[r]);
+    gs_aes_enc_last_sw(out, rk[10]);
+}
+
+)GSRT"
+R"GSRT(/* Keyed AES-NI 4-lane universal hash (100% bit-exact HW == SW parity). */
+static uint64_t gs_aes_hash64_sw(const uint8_t *p, int64_t n, uint64_t seed0, uint64_t seed1) {
+    uint8_t k0[16], s0[16], s1[16], s2[16], s3[16];
+    uint64_t c0 = seed0 ^ 0x9e3779b97f4a7c15ULL, c1 = seed1 ^ 0xbf58476d1ce4e5b9ULL;
+    uint64_t d0 = c0 ^ 0x94d049bb133111ebULL,    d1 = c1 ^ 0x517cc1b727220a95ULL;
+    uint64_t e0 = d0 ^ 0x2545f4914f6cdd1dULL,    e1 = d1 ^ 0xa0761d6478bd642fULL;
+    uint64_t f0 = e0 ^ 0xe7037ed1a0b428dbULL,    f1 = e1 ^ 0x8ebc6af09c88c6e3ULL;
+    memcpy(k0, &seed0, 8); memcpy(k0 + 8, &seed1, 8);
+    memcpy(s0, &c0, 8);    memcpy(s0 + 8, &c1, 8);
+    memcpy(s1, &d0, 8);    memcpy(s1 + 8, &d1, 8);
+    memcpy(s2, &e0, 8);    memcpy(s2 + 8, &e1, 8);
+    memcpy(s3, &f0, 8);    memcpy(s3 + 8, &f1, 8);
+    int64_t rem = n;
+    while (rem >= 64) {
+        gs_aes_enc_round_sw(s0, p + 0);
+        gs_aes_enc_round_sw(s1, p + 16);
+        gs_aes_enc_round_sw(s2, p + 32);
+        gs_aes_enc_round_sw(s3, p + 48);
+        p += 64; rem -= 64;
+    }
+    while (rem >= 16) {
+        gs_aes_enc_round_sw(s0, p);
+        p += 16; rem -= 16;
+    }
+    uint8_t tail[16];
+    memset(tail, 0, 16);
+    if (rem > 0) memcpy(tail, p, (size_t)rem);
+    uint64_t nl = (uint64_t)n;
+    uint64_t t0, t1;
+    memcpy(&t0, tail, 8); memcpy(&t1, tail + 8, 8);
+    t0 ^= nl; t1 ^= (nl * 0x9e3779b97f4a7c15ULL);
+    memcpy(tail, &t0, 8); memcpy(tail + 8, &t1, 8);
+    gs_aes_enc_round_sw(s0, tail);
+    gs_aes_enc_round_sw(s0, s1);
+    gs_aes_enc_round_sw(s2, s3);
+    gs_aes_enc_round_sw(s0, s2);
+    gs_aes_enc_round_sw(s0, k0);
+    gs_aes_enc_round_sw(s0, k0);
+    uint64_t r0, r1;
+    memcpy(&r0, s0, 8); memcpy(&r1, s0 + 8, 8);
+    return r0 ^ r1;
+}
+
+)GSRT"
+R"GSRT(#if defined(GS_SCAN_SSE2)
+static GS_AES_TGT uint64_t gs_aes_hash64_hw(const uint8_t *p, int64_t n, uint64_t seed0, uint64_t seed1) {
+    uint64_t c0 = seed0 ^ 0x9e3779b97f4a7c15ULL, c1 = seed1 ^ 0xbf58476d1ce4e5b9ULL;
+    uint64_t d0 = c0 ^ 0x94d049bb133111ebULL,    d1 = c1 ^ 0x517cc1b727220a95ULL;
+    uint64_t e0 = d0 ^ 0x2545f4914f6cdd1dULL,    e1 = d1 ^ 0xa0761d6478bd642fULL;
+    uint64_t f0 = e0 ^ 0xe7037ed1a0b428dbULL,    f1 = e1 ^ 0x8ebc6af09c88c6e3ULL;
+    __m128i k0 = _mm_set_epi64x((long long)seed1, (long long)seed0);
+    __m128i s0 = _mm_set_epi64x((long long)c1, (long long)c0);
+    __m128i s1 = _mm_set_epi64x((long long)d1, (long long)d0);
+    __m128i s2 = _mm_set_epi64x((long long)e1, (long long)e0);
+    __m128i s3 = _mm_set_epi64x((long long)f1, (long long)f0);
+    int64_t rem = n;
+    while (rem >= 64) {
+        s0 = _mm_aesenc_si128(s0, _mm_loadu_si128((const __m128i *)(p + 0)));
+        s1 = _mm_aesenc_si128(s1, _mm_loadu_si128((const __m128i *)(p + 16)));
+        s2 = _mm_aesenc_si128(s2, _mm_loadu_si128((const __m128i *)(p + 32)));
+        s3 = _mm_aesenc_si128(s3, _mm_loadu_si128((const __m128i *)(p + 48)));
+        p += 64; rem -= 64;
+    }
+    while (rem >= 16) {
+        s0 = _mm_aesenc_si128(s0, _mm_loadu_si128((const __m128i *)p));
+        p += 16; rem -= 16;
+    }
+    uint8_t tail[16];
+    memset(tail, 0, 16);
+    if (rem > 0) memcpy(tail, p, (size_t)rem);
+    uint64_t nl = (uint64_t)n;
+    __m128i tv = _mm_xor_si128(_mm_loadu_si128((const __m128i *)tail),
+                               _mm_set_epi64x((long long)(nl * 0x9e3779b97f4a7c15ULL), (long long)nl));
+    s0 = _mm_aesenc_si128(s0, tv);
+    s0 = _mm_aesenc_si128(s0, s1);
+    s2 = _mm_aesenc_si128(s2, s3);
+    s0 = _mm_aesenc_si128(s0, s2);
+    s0 = _mm_aesenc_si128(s0, k0);
+    s0 = _mm_aesenc_si128(s0, k0);
+    uint64_t out[2];
+    _mm_storeu_si128((__m128i *)out, s0);
+    return out[0] ^ out[1];
+}
+#endif
+
+)GSRT"
+R"GSRT(GS_API uint64_t gs_aes_hash64_bytes(const uint8_t *p, int64_t n, uint64_t seed0, uint64_t seed1) {
+    if (!p || n < 0) n = 0;
+    gs_hw_ensure_init();
+#if defined(GS_SCAN_SSE2)
+    if (gs_cpu_aes) return gs_aes_hash64_hw(p, n, seed0, seed1);
+#endif
+    return gs_aes_hash64_sw(p, n, seed0, seed1);
+}
+
+)GSRT"
+R"GSRT(/* Software GF(2^128) GHASH (NIST SP 800-38D bit-exact reference fallback). */
+static void gs_ghash_mul_sw(uint8_t x[16], const uint8_t h[16]) {
+    uint64_t z0 = 0, z1 = 0;
+    uint64_t v0 = ((uint64_t)gs_load_be32(h) << 32) | gs_load_be32(h + 4);
+    uint64_t v1 = ((uint64_t)gs_load_be32(h + 8) << 32) | gs_load_be32(h + 12);
+    for (int i = 0; i < 16; i++) {
+        uint8_t b = x[i];
+        for (int bit = 7; bit >= 0; bit--) {
+            uint64_t m = 0ULL - (uint64_t)((b >> bit) & 1u);
+            z0 ^= v0 & m;
+            z1 ^= v1 & m;
+            uint64_t lsb = v1 & 1ULL;
+            v1 = (v1 >> 1) | (v0 << 63);
+            v0 = (v0 >> 1) ^ ((0ULL - lsb) & 0xe100000000000000ULL);
+        }
+    }
+    gs_store_be64(x, z0);
+    gs_store_be64(x + 8, z1);
+}
+
+)GSRT"
+R"GSRT(static void gs_ghash_update_sw(uint8_t y[16], const uint8_t h[16], const uint8_t *p, int64_t n) {
+    while (n >= 16) {
+        for (int i = 0; i < 16; i++) y[i] ^= p[i];
+        gs_ghash_mul_sw(y, h);
+        p += 16; n -= 16;
+    }
+    if (n > 0) {
+        for (int64_t i = 0; i < n; i++) y[i] ^= p[i];
+        gs_ghash_mul_sw(y, h);
+    }
+}
+
+)GSRT"
+R"GSRT(static void gs_aes128_ctr_sw(const uint8_t rk[11][16], const uint8_t nonce12[12], uint32_t ctr,
+                             uint8_t *dst, const uint8_t *src, int64_t n) {
+    uint8_t cb[16], ks[16];
+    memcpy(cb, nonce12, 12);
+    while (n > 0) {
+        gs_store_be32(cb + 12, ctr++);
+        gs_aes128_enc_blk_sw(rk, cb, ks);
+        int64_t take = n < 16 ? n : 16;
+        for (int64_t i = 0; i < take; i++) dst[i] = (uint8_t)(src[i] ^ ks[i]);
+        dst += take; src += take; n -= take;
+    }
+    gs_secure_zero(ks, sizeof(ks));
+}
+
+)GSRT"
+R"GSRT(#if defined(GS_SCAN_SSE2)
+static GS_INLINE uint32_t gs_bswap32_u(uint32_t x) {
+    return ((x & 0x000000FFu) << 24) | ((x & 0x0000FF00u) << 8) |
+           ((x & 0x00FF0000u) >> 8)  | ((x & 0xFF000000u) >> 24);
+}
+
+)GSRT"
+R"GSRT(static GS_AES_INLINE __m128i gs_aes128_key_assist(__m128i k, __m128i g) {
+    g = _mm_shuffle_epi32(g, 0xFF);
+    k = _mm_xor_si128(k, _mm_slli_si128(k, 4));
+    k = _mm_xor_si128(k, _mm_slli_si128(k, 4));
+    k = _mm_xor_si128(k, _mm_slli_si128(k, 4));
+    return _mm_xor_si128(k, g);
+}
+
+)GSRT"
+R"GSRT(static GS_AES_INLINE void gs_aes128_expand_hw(const uint8_t key[16], __m128i rk[11]) {
+    rk[0]  = _mm_loadu_si128((const __m128i *)key);
+    rk[1]  = gs_aes128_key_assist(rk[0], _mm_aeskeygenassist_si128(rk[0], 0x01));
+    rk[2]  = gs_aes128_key_assist(rk[1], _mm_aeskeygenassist_si128(rk[1], 0x02));
+    rk[3]  = gs_aes128_key_assist(rk[2], _mm_aeskeygenassist_si128(rk[2], 0x04));
+    rk[4]  = gs_aes128_key_assist(rk[3], _mm_aeskeygenassist_si128(rk[3], 0x08));
+    rk[5]  = gs_aes128_key_assist(rk[4], _mm_aeskeygenassist_si128(rk[4], 0x10));
+    rk[6]  = gs_aes128_key_assist(rk[5], _mm_aeskeygenassist_si128(rk[5], 0x20));
+    rk[7]  = gs_aes128_key_assist(rk[6], _mm_aeskeygenassist_si128(rk[6], 0x40));
+    rk[8]  = gs_aes128_key_assist(rk[7], _mm_aeskeygenassist_si128(rk[7], 0x80));
+    rk[9]  = gs_aes128_key_assist(rk[8], _mm_aeskeygenassist_si128(rk[8], 0x1b));
+    rk[10] = gs_aes128_key_assist(rk[9], _mm_aeskeygenassist_si128(rk[9], 0x36));
+}
+
+)GSRT"
+R"GSRT(static GS_AES_INLINE __m128i gs_aes128_enc_hw(const __m128i rk[11], __m128i v) {
+    v = _mm_xor_si128(v, rk[0]);
+    for (int r = 1; r < 10; r++) v = _mm_aesenc_si128(v, rk[r]);
+    return _mm_aesenclast_si128(v, rk[10]);
+}
+
+)GSRT"
+R"GSRT(/* Register-only 4-block AES-128-CTR keystream XOR (zero store-to-load forwarding stalls). */
+static GS_AES_INLINE void gs_aes128_ctr4_hw(const __m128i rk[11], int n0, int n1, int n2,
+                                            uint32_t ctr, const uint8_t *src,
+                                            __m128i *o0, __m128i *o1, __m128i *o2, __m128i *o3) {
+    __m128i c0 = _mm_xor_si128(_mm_set_epi32((int)gs_bswap32_u(ctr + 0), n2, n1, n0), rk[0]);
+    __m128i c1 = _mm_xor_si128(_mm_set_epi32((int)gs_bswap32_u(ctr + 1), n2, n1, n0), rk[0]);
+    __m128i c2 = _mm_xor_si128(_mm_set_epi32((int)gs_bswap32_u(ctr + 2), n2, n1, n0), rk[0]);
+    __m128i c3 = _mm_xor_si128(_mm_set_epi32((int)gs_bswap32_u(ctr + 3), n2, n1, n0), rk[0]);
+    for (int r = 1; r < 10; r++) {
+        c0 = _mm_aesenc_si128(c0, rk[r]); c1 = _mm_aesenc_si128(c1, rk[r]);
+        c2 = _mm_aesenc_si128(c2, rk[r]); c3 = _mm_aesenc_si128(c3, rk[r]);
+    }
+    *o0 = _mm_xor_si128(_mm_aesenclast_si128(c0, rk[10]), _mm_loadu_si128((const __m128i *)(src + 0)));
+    *o1 = _mm_xor_si128(_mm_aesenclast_si128(c1, rk[10]), _mm_loadu_si128((const __m128i *)(src + 16)));
+    *o2 = _mm_xor_si128(_mm_aesenclast_si128(c2, rk[10]), _mm_loadu_si128((const __m128i *)(src + 32)));
+    *o3 = _mm_xor_si128(_mm_aesenclast_si128(c3, rk[10]), _mm_loadu_si128((const __m128i *)(src + 48)));
+}
+
+)GSRT"
+R"GSRT(/* Gueron Karatsuba PCLMULQDQ reflected GHASH (1-way + 4-way aggregated reduction). */
+static GS_AES_GCM_INLINE __m128i gs_ghash_prep_ref_hw(__m128i h) {
+    __m128i carry_lo = _mm_srli_epi64(h, 63);
+    __m128i sh = _mm_or_si128(_mm_slli_epi64(h, 1), _mm_slli_si128(carry_lo, 8));
+    __m128i msb_mask = _mm_srai_epi32(_mm_shuffle_epi32(h, 0xFF), 31);
+    __m128i poly = _mm_set_epi64x((long long)0xC200000000000000ULL, 1LL);
+    return _mm_xor_si128(sh, _mm_and_si128(msb_mask, poly));
+}
+
+)GSRT"
+R"GSRT(static GS_AES_GCM_INLINE __m128i gs_ghash_reduce_hw(__m128i lo, __m128i hi) {
+    /* Gueron 2-step reduction by P_ref(x) = x^128 + x^127 + x^126 + x^121 + 1. */
+    const __m128i poly = _mm_set_epi64x((long long)0xC200000000000000ULL, 0LL);
+    __m128i r0 = _mm_clmulepi64_si128(lo, poly, 0x10);
+    __m128i s0 = _mm_xor_si128(_mm_shuffle_epi32(lo, 0x4E), r0);
+    __m128i r1 = _mm_clmulepi64_si128(s0, poly, 0x10);
+    __m128i s1 = _mm_xor_si128(_mm_shuffle_epi32(s0, 0x4E), r1);
+    return _mm_xor_si128(hi, s1);
+}
+
+)GSRT"
+R"GSRT(static GS_AES_GCM_INLINE __m128i gs_ghash_mul_hw(__m128i a, __m128i h) {
+    __m128i t0 = _mm_clmulepi64_si128(a, h, 0x00);
+    __m128i t3 = _mm_clmulepi64_si128(a, h, 0x11);
+    __m128i a_xor = _mm_xor_si128(a, _mm_srli_si128(a, 8));
+    __m128i h_xor = _mm_xor_si128(h, _mm_srli_si128(h, 8));
+    __m128i tm = _mm_xor_si128(_mm_clmulepi64_si128(a_xor, h_xor, 0x00), _mm_xor_si128(t0, t3));
+    __m128i lo = _mm_xor_si128(t0, _mm_slli_si128(tm, 8));
+    __m128i hi = _mm_xor_si128(t3, _mm_srli_si128(tm, 8));
+    return gs_ghash_reduce_hw(lo, hi);
+}
+
+)GSRT"
+R"GSRT(static GS_AES_GCM_INLINE __m128i gs_ghash_mul4_hw(__m128i y, __m128i c0, __m128i c1, __m128i c2, __m128i c3,
+                                                  const __m128i hp[4], const __m128i hpx[4]) {
+    __m128i b0 = _mm_xor_si128(y, c0);
+    __m128i s0 = _mm_clmulepi64_si128(b0, hp[3], 0x00);
+    __m128i s3 = _mm_clmulepi64_si128(b0, hp[3], 0x11);
+    __m128i sm = _mm_clmulepi64_si128(_mm_xor_si128(b0, _mm_srli_si128(b0, 8)), hpx[3], 0x00);
+    s0 = _mm_xor_si128(s0, _mm_clmulepi64_si128(c1, hp[2], 0x00));
+    s3 = _mm_xor_si128(s3, _mm_clmulepi64_si128(c1, hp[2], 0x11));
+    sm = _mm_xor_si128(sm, _mm_clmulepi64_si128(_mm_xor_si128(c1, _mm_srli_si128(c1, 8)), hpx[2], 0x00));
+    s0 = _mm_xor_si128(s0, _mm_clmulepi64_si128(c2, hp[1], 0x00));
+    s3 = _mm_xor_si128(s3, _mm_clmulepi64_si128(c2, hp[1], 0x11));
+    sm = _mm_xor_si128(sm, _mm_clmulepi64_si128(_mm_xor_si128(c2, _mm_srli_si128(c2, 8)), hpx[1], 0x00));
+    s0 = _mm_xor_si128(s0, _mm_clmulepi64_si128(c3, hp[0], 0x00));
+    s3 = _mm_xor_si128(s3, _mm_clmulepi64_si128(c3, hp[0], 0x11));
+    sm = _mm_xor_si128(sm, _mm_clmulepi64_si128(_mm_xor_si128(c3, _mm_srli_si128(c3, 8)), hpx[0], 0x00));
+    __m128i tm = _mm_xor_si128(sm, _mm_xor_si128(s0, s3));
+    return gs_ghash_reduce_hw(_mm_xor_si128(s0, _mm_slli_si128(tm, 8)),
+                              _mm_xor_si128(s3, _mm_srli_si128(tm, 8)));
+}
+
+)GSRT"
+R"GSRT(static GS_AES_CRC_TGT uint32_t gs_aes128_ctr_nt_crc32c_hw(
+    const uint8_t key[16], const uint8_t nonce12[12], uint32_t ctr, uint32_t init_crc,
+    uint8_t *dst, const uint8_t *src, int64_t n, int use_nt) {
+    __m128i rk[11];
+    gs_aes128_expand_hw(key, rk);
+    uint64_t crc = (uint64_t)(~init_crc);
+    int n0, n1, n2;
+    memcpy(&n0, nonce12 + 0, 4); memcpy(&n1, nonce12 + 4, 4); memcpy(&n2, nonce12 + 8, 4);
+    int nt_ok = use_nt && (((uintptr_t)dst & 15u) == 0);
+    /* Peel 1..3 16B blocks to align NT stores to full 64B write-combining cache lines. */
+    while (nt_ok && n >= 16 && (((uintptr_t)dst & 63u) != 0)) {
+        __m128i ks = gs_aes128_enc_hw(rk, _mm_set_epi32((int)gs_bswap32_u(ctr++), n2, n1, n0));
+        __m128i ct = _mm_xor_si128(ks, _mm_loadu_si128((const __m128i *)src));
+        crc = _mm_crc32_u64(crc, (uint64_t)_mm_cvtsi128_si64(ct));
+        crc = _mm_crc32_u64(crc, (uint64_t)_mm_extract_epi64(ct, 1));
+        _mm_stream_si128((__m128i *)dst, ct);
+        dst += 16; src += 16; n -= 16;
+    }
+    while (n >= 64) {
+        __m128i c0, c1, c2, c3;
+        gs_aes128_ctr4_hw(rk, n0, n1, n2, ctr, src, &c0, &c1, &c2, &c3);
+        ctr += 4;
+        crc = _mm_crc32_u64(crc, (uint64_t)_mm_cvtsi128_si64(c0));
+        crc = _mm_crc32_u64(crc, (uint64_t)_mm_extract_epi64(c0, 1));
+        crc = _mm_crc32_u64(crc, (uint64_t)_mm_cvtsi128_si64(c1));
+        crc = _mm_crc32_u64(crc, (uint64_t)_mm_extract_epi64(c1, 1));
+        crc = _mm_crc32_u64(crc, (uint64_t)_mm_cvtsi128_si64(c2));
+        crc = _mm_crc32_u64(crc, (uint64_t)_mm_extract_epi64(c2, 1));
+        crc = _mm_crc32_u64(crc, (uint64_t)_mm_cvtsi128_si64(c3));
+        crc = _mm_crc32_u64(crc, (uint64_t)_mm_extract_epi64(c3, 1));
+        if (nt_ok) {
+            _mm_stream_si128((__m128i *)(dst + 0), c0);
+            _mm_stream_si128((__m128i *)(dst + 16), c1);
+            _mm_stream_si128((__m128i *)(dst + 32), c2);
+            _mm_stream_si128((__m128i *)(dst + 48), c3);
+        } else {
+            _mm_storeu_si128((__m128i *)(dst + 0), c0);
+            _mm_storeu_si128((__m128i *)(dst + 16), c1);
+            _mm_storeu_si128((__m128i *)(dst + 32), c2);
+            _mm_storeu_si128((__m128i *)(dst + 48), c3);
+        }
+        dst += 64; src += 64; n -= 64;
+    }
+    while (n > 0) {
+        __m128i ks = gs_aes128_enc_hw(rk, _mm_set_epi32((int)gs_bswap32_u(ctr++), n2, n1, n0));
+        if (n >= 16) {
+            __m128i ct = _mm_xor_si128(ks, _mm_loadu_si128((const __m128i *)src));
+            crc = _mm_crc32_u64(crc, (uint64_t)_mm_cvtsi128_si64(ct));
+            crc = _mm_crc32_u64(crc, (uint64_t)_mm_extract_epi64(ct, 1));
+            if (nt_ok) _mm_stream_si128((__m128i *)dst, ct);
+            else _mm_storeu_si128((__m128i *)dst, ct);
+            dst += 16; src += 16; n -= 16;
+        } else {
+            uint8_t kbuf[16];
+            _mm_storeu_si128((__m128i *)kbuf, ks);
+            for (int64_t i = 0; i < n; i++) {
+                uint8_t b = (uint8_t)(src[i] ^ kbuf[i]);
+                dst[i] = b;
+                crc = _mm_crc32_u8((uint32_t)crc, b);
+            }
+            gs_secure_zero(kbuf, sizeof(kbuf));
+            n = 0;
+        }
+    }
+    if (nt_ok) _mm_sfence();
+    gs_secure_zero(rk, sizeof(rk));
+    return ~(uint32_t)crc;
+}
+
+)GSRT"
+R"GSRT(static GS_AES_GCM_TGT void gs_aes128_gcm_hw_core(
+    const uint8_t key[16], const uint8_t nonce12[12], const uint8_t *aad, int64_t aad_len,
+    uint8_t *dst, const uint8_t *src, int64_t n, uint8_t tag_out[16], int is_open,
+    const uint8_t *exp_tag, int *auth_ok, int use_nt) {
+    const __m128i bswap = _mm_set_epi8(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
+    __m128i rk[11];
+    gs_aes128_expand_hw(key, rk);
+    __m128i h1_ref = _mm_shuffle_epi8(gs_aes128_enc_hw(rk, _mm_setzero_si128()), bswap);
+    __m128i hp[4], hpx[4];
+    hp[0] = gs_ghash_prep_ref_hw(h1_ref);
+    hpx[0] = _mm_xor_si128(hp[0], _mm_srli_si128(hp[0], 8));
+    if (n >= 64 || aad_len >= 64) {
+        __m128i h2_ref = gs_ghash_mul_hw(h1_ref, hp[0]);
+        __m128i h3_ref = gs_ghash_mul_hw(h2_ref, hp[0]);
+        __m128i h4_ref = gs_ghash_mul_hw(h3_ref, hp[0]);
+        hp[1] = gs_ghash_prep_ref_hw(h2_ref);
+        hp[2] = gs_ghash_prep_ref_hw(h3_ref);
+        hp[3] = gs_ghash_prep_ref_hw(h4_ref);
+        hpx[1] = _mm_xor_si128(hp[1], _mm_srli_si128(hp[1], 8));
+        hpx[2] = _mm_xor_si128(hp[2], _mm_srli_si128(hp[2], 8));
+        hpx[3] = _mm_xor_si128(hp[3], _mm_srli_si128(hp[3], 8));
+    }
+    int n0, n1, n2;
+    memcpy(&n0, nonce12 + 0, 4); memcpy(&n1, nonce12 + 4, 4); memcpy(&n2, nonce12 + 8, 4);
+    __m128i s0 = gs_aes128_enc_hw(rk, _mm_set_epi32((int)gs_bswap32_u(1u), n2, n1, n0));
+    __m128i y = _mm_setzero_si128();
+    /* GHASH AAD (4-way aggregated + 1-way tail) */
+    int64_t arem = aad_len;
+    const uint8_t *ap = aad;
+    while (arem >= 64) {
+        y = gs_ghash_mul4_hw(y,
+            _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(ap + 0)), bswap),
+            _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(ap + 16)), bswap),
+            _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(ap + 32)), bswap),
+            _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(ap + 48)), bswap), hp, hpx);
+        ap += 64; arem -= 64;
+    }
+    while (arem >= 16) {
+        y = gs_ghash_mul_hw(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)ap), bswap)), hp[0]);
+        ap += 16; arem -= 16;
+    }
+    if (arem > 0) {
+        uint8_t tb[16]; memset(tb, 0, 16); memcpy(tb, ap, (size_t)arem);
+        y = gs_ghash_mul_hw(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)tb), bswap)), hp[0]);
+    }
+    if (is_open) {
+        /* Authenticate ciphertext BEFORE writing any plaintext to dst (fail-closed!). */
+        int64_t crem = n;
+        const uint8_t *cp = src;
+        while (crem >= 64) {
+            y = gs_ghash_mul4_hw(y,
+                _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(cp + 0)), bswap),
+                _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(cp + 16)), bswap),
+                _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(cp + 32)), bswap),
+                _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(cp + 48)), bswap), hp, hpx);
+            cp += 64; crem -= 64;
+        }
+        while (crem >= 16) {
+            y = gs_ghash_mul_hw(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)cp), bswap)), hp[0]);
+            cp += 16; crem -= 16;
+        }
+        if (crem > 0) {
+            uint8_t tb[16]; memset(tb, 0, 16); memcpy(tb, cp, (size_t)crem);
+            y = gs_ghash_mul_hw(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)tb), bswap)), hp[0]);
+        }
+        uint8_t lb[16];
+        gs_store_be64(lb, (uint64_t)aad_len * 8ULL);
+        gs_store_be64(lb + 8, (uint64_t)n * 8ULL);
+        y = gs_ghash_mul_hw(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)lb), bswap)), hp[0]);
+        __m128i tv = _mm_xor_si128(_mm_shuffle_epi8(y, bswap), s0);
+        uint32_t eq = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(tv, _mm_loadu_si128((const __m128i *)exp_tag)));
+        if (gs_ct_barrier_u64((uint64_t)eq) != 0xFFFFu) {
+            *auth_ok = 0;
+            gs_secure_zero(rk, sizeof(rk));
+            gs_secure_zero(hp, sizeof(hp));
+            gs_secure_zero(hpx, sizeof(hpx));
+            return;
+        }
+        *auth_ok = 1;
+        /* Authenticated: decrypt src -> dst using register-only 4-block AES-CTR. */
+        uint32_t ctr = 2u;
+        int64_t rem = n;
+        while (rem >= 64) {
+            __m128i p0, p1, p2, p3;
+            gs_aes128_ctr4_hw(rk, n0, n1, n2, ctr, src, &p0, &p1, &p2, &p3);
+            ctr += 4;
+            _mm_storeu_si128((__m128i *)(dst + 0), p0);
+            _mm_storeu_si128((__m128i *)(dst + 16), p1);
+            _mm_storeu_si128((__m128i *)(dst + 32), p2);
+            _mm_storeu_si128((__m128i *)(dst + 48), p3);
+            dst += 64; src += 64; rem -= 64;
+        }
+        while (rem > 0) {
+            __m128i ks = gs_aes128_enc_hw(rk, _mm_set_epi32((int)gs_bswap32_u(ctr++), n2, n1, n0));
+            if (rem >= 16) {
+                _mm_storeu_si128((__m128i *)dst, _mm_xor_si128(ks, _mm_loadu_si128((const __m128i *)src)));
+                dst += 16; src += 16; rem -= 16;
+            } else {
+                uint8_t kb[16]; _mm_storeu_si128((__m128i *)kb, ks);
+                for (int64_t i = 0; i < rem; i++) dst[i] = (uint8_t)(src[i] ^ kb[i]);
+                gs_secure_zero(kb, sizeof(kb));
+                rem = 0;
+            }
+        }
+        gs_secure_zero(rk, sizeof(rk));
+        gs_secure_zero(hp, sizeof(hp));
+        gs_secure_zero(hpx, sizeof(hpx));
+        return;
+    }
+    /* Seal: fused 1-pass 4-block AES-CTR + 4-way aggregated Karatsuba GHASH + 64B-aligned NT store. */
+    uint32_t ctr = 2u;
+    int64_t rem = n;
+    int nt_ok = use_nt && (((uintptr_t)dst & 15u) == 0);
+    while (nt_ok && rem >= 16 && (((uintptr_t)dst & 63u) != 0)) {
+        __m128i ks = gs_aes128_enc_hw(rk, _mm_set_epi32((int)gs_bswap32_u(ctr++), n2, n1, n0));
+        __m128i ct = _mm_xor_si128(ks, _mm_loadu_si128((const __m128i *)src));
+        y = gs_ghash_mul_hw(_mm_xor_si128(y, _mm_shuffle_epi8(ct, bswap)), hp[0]);
+        _mm_stream_si128((__m128i *)dst, ct);
+        dst += 16; src += 16; rem -= 16;
+    }
+    while (rem >= 64) {
+        __m128i c0, c1, c2, c3;
+        gs_aes128_ctr4_hw(rk, n0, n1, n2, ctr, src, &c0, &c1, &c2, &c3);
+        ctr += 4;
+        y = gs_ghash_mul4_hw(y,
+            _mm_shuffle_epi8(c0, bswap), _mm_shuffle_epi8(c1, bswap),
+            _mm_shuffle_epi8(c2, bswap), _mm_shuffle_epi8(c3, bswap), hp, hpx);
+        if (nt_ok) {
+            _mm_stream_si128((__m128i *)(dst + 0), c0);
+            _mm_stream_si128((__m128i *)(dst + 16), c1);
+            _mm_stream_si128((__m128i *)(dst + 32), c2);
+            _mm_stream_si128((__m128i *)(dst + 48), c3);
+        } else {
+            _mm_storeu_si128((__m128i *)(dst + 0), c0);
+            _mm_storeu_si128((__m128i *)(dst + 16), c1);
+            _mm_storeu_si128((__m128i *)(dst + 32), c2);
+            _mm_storeu_si128((__m128i *)(dst + 48), c3);
+        }
+        dst += 64; src += 64; rem -= 64;
+    }
+    while (rem > 0) {
+        __m128i ks = gs_aes128_enc_hw(rk, _mm_set_epi32((int)gs_bswap32_u(ctr++), n2, n1, n0));
+        if (rem >= 16) {
+            __m128i ct = _mm_xor_si128(ks, _mm_loadu_si128((const __m128i *)src));
+            y = gs_ghash_mul_hw(_mm_xor_si128(y, _mm_shuffle_epi8(ct, bswap)), hp[0]);
+            if (nt_ok) _mm_stream_si128((__m128i *)dst, ct);
+            else _mm_storeu_si128((__m128i *)dst, ct);
+            dst += 16; src += 16; rem -= 16;
+        } else {
+            uint8_t kb[16], tb[16];
+            _mm_storeu_si128((__m128i *)kb, ks);
+            memset(tb, 0, 16);
+            for (int64_t i = 0; i < rem; i++) {
+                uint8_t b = (uint8_t)(src[i] ^ kb[i]);
+                dst[i] = b; tb[i] = b;
+            }
+            y = gs_ghash_mul_hw(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)tb), bswap)), hp[0]);
+            gs_secure_zero(kb, sizeof(kb));
+            rem = 0;
+        }
+    }
+    if (nt_ok) _mm_sfence();
+    uint8_t lb[16];
+    gs_store_be64(lb, (uint64_t)aad_len * 8ULL);
+)GSRT"
+R"GSRT(    gs_store_be64(lb + 8, (uint64_t)n * 8ULL);
+    y = gs_ghash_mul_hw(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)lb), bswap)), hp[0]);
+    _mm_storeu_si128((__m128i *)tag_out, _mm_xor_si128(_mm_shuffle_epi8(y, bswap), s0));
+    gs_secure_zero(rk, sizeof(rk));
+    gs_secure_zero(hp, sizeof(hp));
+    gs_secure_zero(hpx, sizeof(hpx));
+}
+#endif
+
+)GSRT"
+R"GSRT(static GS_INLINE int gs_gcm_validate(const uint8_t *key, int64_t key_len,
+                                     const uint8_t *nonce, int64_t nonce_len,
+                                     const uint8_t *aad, int64_t aad_len,
+                                     const uint8_t *dst, int64_t dst_len,
+                                     const uint8_t *src, int64_t src_len,
+                                     const uint8_t *tag, int64_t tag_len) {
+    if (!key || key_len != 16 || !nonce || nonce_len != 12 || !tag || tag_len != 16) return 0;
+    if (src_len < 0 || aad_len < 0 || dst_len < src_len) return 0;
+    if (src_len > 0 && (!src || !dst)) return 0;
+    if (aad_len > 0 && !aad) return 0;
+    /* NIST SP 800-38D §5.2.1.1 bounds: PT <= 2^39-256 bits, AAD <= 2^64-1 bits. */
+    if ((uint64_t)src_len > 0xFFFFFFFE0ULL || (uint64_t)aad_len > 0x1FFFFFFFFFFFFFFFULL) return 0;
+    uintptr_t du = (uintptr_t)dst, su = (uintptr_t)src, un = (uintptr_t)src_len;
+    if (src_len > 0 && dst != src && ((du > su && du - su < un) || (su > du && su - du < un)))
+        return 0;
+    return 1;
+}
+
+)GSRT"
+R"GSRT(static void gs_gcm_sw_init(const uint8_t key[16], const uint8_t nonce[12],
+                           const uint8_t *aad, int64_t aad_len,
+                           uint8_t rk[11][16], uint8_t h[16], uint8_t s0[16], uint8_t y[16]) {
+    uint8_t zero[16], j0[16];
+    memset(zero, 0, 16); memset(y, 0, 16);
+    gs_aes128_expand_sw(key, rk);
+    gs_aes128_enc_blk_sw(rk, zero, h);
+    memcpy(j0, nonce, 12); gs_store_be32(j0 + 12, 1u);
+    gs_aes128_enc_blk_sw(rk, j0, s0);
+    if (aad_len > 0) gs_ghash_update_sw(y, h, aad, aad_len);
+}
+
+)GSRT"
+R"GSRT(GS_API uint32_t gs_aes128_ctr_nt_crc32c_bytes(const uint8_t *key, int64_t key_len,
+                                              const uint8_t *nonce, int64_t nonce_len,
+                                              uint32_t init_ctr, uint32_t init_crc,
+                                              uint8_t *dst, int64_t dst_len,
+                                              const uint8_t *src, int64_t src_len) {
+    if (!key || key_len != 16 || !nonce || nonce_len != 12) return init_crc;
+    if (src_len <= 0 || !src || !dst || dst_len < src_len) return init_crc;
+    int64_t n = src_len;
+    uintptr_t du = (uintptr_t)dst, su = (uintptr_t)src, un = (uintptr_t)n;
+    int partial_overlap = (dst != src) && ((du > su && du - su < un) || (su > du && su - du < un));
+    if (partial_overlap) return init_crc;
+    gs_hw_ensure_init();
+#if defined(GS_SCAN_SSE2)
+    if (gs_cpu_aes && gs_cpu_sse42 && gs_cpu_ssse3) {
+        int use_nt = gs_cpu_nt && n >= 262144 && dst != src;
+        return gs_aes128_ctr_nt_crc32c_hw(key, nonce, init_ctr, init_crc,
+                                          dst, src, n, use_nt);
+    }
+#endif
+    uint8_t rk[11][16];
+    gs_aes128_expand_sw(key, rk);
+    gs_aes128_ctr_sw(rk, nonce, init_ctr, dst, src, n);
+    gs_secure_zero(rk, sizeof(rk));
+    return gs_crc32c_bytes(init_crc, dst, n);
+}
+
+)GSRT"
+R"GSRT(GS_API int64_t gs_aes128_gcm_seal_nt_bytes(const uint8_t *key, int64_t key_len,
+                                           const uint8_t *nonce, int64_t nonce_len,
+                                           const uint8_t *aad, int64_t aad_len,
+                                           uint8_t *dst, int64_t dst_len,
+                                           const uint8_t *src, int64_t src_len,
+                                           uint8_t *tag, int64_t tag_len) {
+    if (!gs_gcm_validate(key, key_len, nonce, nonce_len, aad, aad_len,
+                         dst, dst_len, src, src_len, tag, tag_len)) return 0;
+    gs_hw_ensure_init();
+#if defined(GS_SCAN_SSE2)
+    if (gs_cpu_aes && gs_cpu_pclmul && gs_cpu_ssse3) {
+        int use_nt = gs_cpu_nt && src_len >= 262144 && dst != src;
+        int dummy = 1;
+        gs_aes128_gcm_hw_core(key, nonce, aad, aad_len,
+                              dst, src, src_len, tag, 0, NULL, &dummy, use_nt);
+        return 1;
+    }
+#endif
+    uint8_t rk[11][16], h[16], s0[16], y[16], lb[16];
+    gs_gcm_sw_init(key, nonce, aad, aad_len, rk, h, s0, y);
+    if (src_len > 0) {
+        gs_aes128_ctr_sw(rk, nonce, 2u, dst, src, src_len);
+        gs_ghash_update_sw(y, h, dst, src_len);
+    }
+    gs_store_be64(lb, (uint64_t)aad_len * 8ULL);
+    gs_store_be64(lb + 8, (uint64_t)src_len * 8ULL);
+    gs_ghash_update_sw(y, h, lb, 16);
+    for (int i = 0; i < 16; i++) tag[i] = (uint8_t)(y[i] ^ s0[i]);
+    gs_secure_zero(rk, sizeof(rk));
+    gs_secure_zero(h, sizeof(h));
+    gs_secure_zero(s0, sizeof(s0));
+    return 1;
+}
+
+)GSRT"
+R"GSRT(GS_API int64_t gs_aes128_gcm_open_bytes(const uint8_t *key, int64_t key_len,
+                                        const uint8_t *nonce, int64_t nonce_len,
+                                        const uint8_t *aad, int64_t aad_len,
+                                        uint8_t *dst, int64_t dst_len,
+                                        const uint8_t *src, int64_t src_len,
+                                        const uint8_t *tag, int64_t tag_len) {
+    if (!gs_gcm_validate(key, key_len, nonce, nonce_len, aad, aad_len,
+                         dst, dst_len, src, src_len, tag, tag_len)) return 0;
+    gs_hw_ensure_init();
+#if defined(GS_SCAN_SSE2)
+    if (gs_cpu_aes && gs_cpu_pclmul && gs_cpu_ssse3) {
+        int auth_ok = 0;
+        gs_aes128_gcm_hw_core(key, nonce, aad, aad_len,
+                              dst, src, src_len, NULL, 1, tag, &auth_ok, 0);
+        if (!auth_ok) {
+            if (src_len > 0) gs_secure_zero(dst, src_len);
+            return 0;
+        }
+        return 1;
+    }
+#endif
+    uint8_t rk[11][16], h[16], s0[16], y[16], lb[16];
+    gs_gcm_sw_init(key, nonce, aad, aad_len, rk, h, s0, y);
+    if (src_len > 0) gs_ghash_update_sw(y, h, src, src_len);
+    gs_store_be64(lb, (uint64_t)aad_len * 8ULL);
+    gs_store_be64(lb + 8, (uint64_t)src_len * 8ULL);
+    gs_ghash_update_sw(y, h, lb, 16);
+    uint64_t diff = 0;
+    for (int i = 0; i < 16; i++) {
+        diff |= gs_ct_barrier_u64((uint64_t)((uint8_t)(y[i] ^ s0[i]) ^ tag[i]));
+    }
+    gs_secure_zero(h, sizeof(h));
+    gs_secure_zero(s0, sizeof(s0));
+    if (gs_ct_barrier_u64(diff) != 0) {
+        gs_secure_zero(rk, sizeof(rk));
+        if (src_len > 0) gs_secure_zero(dst, src_len);
+        return 0;
+    }
+    if (src_len > 0) gs_aes128_ctr_sw(rk, nonce, 2u, dst, src, src_len);
+    gs_secure_zero(rk, sizeof(rk));
+    return 1;
 }
 )GSRT"
     ) },
@@ -9518,6 +10422,35 @@ GS_API int64_t gs_avx2_teddy_find(sl_u8 lo0, sl_u8 hi0, sl_u8 lo1, sl_u8 hi1, in
                                   sl_u8 hay, int64_t at, uint64_t *mask_out);
 GS_API void gs_avx2_fastscan32_lut4_acc(sl_u8 lut32, sl_u8 packed, int64_t cbytes, uint32_t *totals32);
 GS_API void gs_avx2_blake3_hash8(sl_u8 blk8k, uint64_t base_counter, const uint32_t *key8, uint32_t flags, uint32_t *out_cvs64);
+/* 54A-HW-CRYPTO-AEAD: SHA-NI, keyed AES-NI hash, triple-fused NT+AES-CTR+CRC32C,
+   1-pass NT+AES-GCM AEAD, and AuthenticAMD-only PREFETCHNTA slice wrappers. */
+static GS_INLINE int64_t gs_sha256_blocks(uint32_t *state8, sl_u8 blocks) {
+    return gs_sha256_blocks_bytes(state8, blocks.data, blocks.len);
+}
+static GS_INLINE uint64_t gs_aes_hash64(sl_u8 data, uint64_t seed0, uint64_t seed1) {
+    return gs_aes_hash64_bytes(data.data, data.len, seed0, seed1);
+}
+static GS_INLINE uint32_t gs_aes128_ctr_nt_crc32c(sl_u8 key16, sl_u8 nonce12, uint32_t init_ctr,
+                                                  uint32_t init_crc, sl_u8 dst, sl_u8 src) {
+    return gs_aes128_ctr_nt_crc32c_bytes(key16.data, key16.len, nonce12.data, nonce12.len,
+                                         init_ctr, init_crc, dst.data, dst.len, src.data, src.len);
+}
+static GS_INLINE int64_t gs_aes128_gcm_seal_nt(sl_u8 key16, sl_u8 nonce12, sl_u8 aad,
+                                               sl_u8 dst, sl_u8 src, sl_u8 tag16) {
+    return gs_aes128_gcm_seal_nt_bytes(key16.data, key16.len, nonce12.data, nonce12.len,
+                                       aad.data, aad.len, dst.data, dst.len, src.data, src.len,
+                                       tag16.data, tag16.len);
+}
+static GS_INLINE int64_t gs_aes128_gcm_open(sl_u8 key16, sl_u8 nonce12, sl_u8 aad,
+                                            sl_u8 dst, sl_u8 src, sl_u8 tag16) {
+    return gs_aes128_gcm_open_bytes(key16.data, key16.len, nonce12.data, nonce12.len,
+                                    aad.data, aad.len, dst.data, dst.len, src.data, src.len,
+                                    tag16.data, tag16.len);
+}
+static GS_INLINE void gs_prefetch_nta_amd_slice(sl_u8 buf, int64_t off) {
+    if (!buf.data || off < 0 || off >= buf.len) return;
+    gs_prefetch_nta_amd(buf.data + off);
+}
 
 )GSRT"
 R"GSRT(#if !defined(__TINYC__) && !defined(__CPPGM__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)

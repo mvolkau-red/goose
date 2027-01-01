@@ -142,6 +142,39 @@ static void ior_aligned_free(void *p) {
 
 static volatile uint32_t ior_nt_caps_cache = 0;
 
+/* Deduplicate CPUID / GOOSE_NO_HW against Goose runtime's single-source-of-truth
+   `gs_hw_caps_rt()` (ELF weak symbol, Mach-O dlsym, Win32 GetProcAddress). */
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+__attribute__((weak)) extern uint64_t gs_hw_caps_rt(void);
+#endif
+
+static int ior_try_runtime_caps(uint64_t *out) {
+#if defined(_WIN32)
+    typedef uint64_t (*caps_fn_t)(void);
+    HMODULE hm = GetModuleHandleA(NULL);
+    if (hm) {
+        union { FARPROC fp; caps_fn_t fn; } u;
+        u.fp = GetProcAddress(hm, "gs_hw_caps_rt");
+        if (u.fn) { *out = u.fn(); return 1; }
+    }
+    return 0;
+#elif defined(__APPLE__)
+    typedef uint64_t (*caps_fn_t)(void);
+    union { void *vp; caps_fn_t fn; } u;
+    u.vp = dlsym(RTLD_DEFAULT, "gs_hw_caps_rt");
+    if (u.fn) { *out = u.fn(); return 1; }
+    return 0;
+#elif defined(__GNUC__) || defined(__clang__)
+    if (gs_hw_caps_rt) { *out = gs_hw_caps_rt(); return 1; }
+    return 0;
+#else
+    (void)out;
+    return 0;
+#endif
+}
+
 static int ior_nohw_has(const char *env, const char *tok) {
     if (!env || !*env) return 0;
     size_t tl = strlen(tok);
@@ -166,46 +199,54 @@ static uint32_t ior_nt_caps(void) {
 #endif
     if (v & IOR_CAP_READY) return v;
     uint32_t c = 0;
-    const char *nohw = getenv("GOOSE_NO_HW");
+    uint64_t rt_caps = 0;
+    if (ior_try_runtime_caps(&rt_caps)) {
+        if (rt_caps & (1ull << 12)) c |= IOR_CAP_NT;
+        if (rt_caps & (1ull << 5))  c |= IOR_CAP_AVX2;
+        if (rt_caps & (1ull << 1))  c |= IOR_CAP_SSE42;
+        if (rt_caps & (1ull << 2))  c |= IOR_CAP_PCLMUL;
+    } else {
+        const char *nohw = getenv("GOOSE_NO_HW");
 #if defined(IOR_HAS_X86_INTRIN)
 #if defined(__GNUC__) || defined(__clang__)
-    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
-        if (edx & (1u << 26)) c |= IOR_CAP_NT;
-        if (ecx & (1u << 20)) c |= IOR_CAP_SSE42;
-        if (ecx & (1u << 1))  c |= IOR_CAP_PCLMUL;
-        if ((ecx & (1u << 27)) && (ecx & (1u << 28))) {
-            uint32_t xlo = 0, xhi = 0;
-            __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
-            if ((xlo & 0x6u) == 0x6u) {
-                unsigned int a7 = 0, b7 = 0, c7 = 0, d7 = 0;
-                if (__get_cpuid_count(7, 0, &a7, &b7, &c7, &d7) && (b7 & (1u << 5)))
-                    c |= IOR_CAP_AVX2;
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+            if (edx & (1u << 26)) c |= IOR_CAP_NT;
+            if (ecx & (1u << 20)) c |= IOR_CAP_SSE42;
+            if (ecx & (1u << 1))  c |= IOR_CAP_PCLMUL;
+            if ((ecx & (1u << 27)) && (ecx & (1u << 28))) {
+                uint32_t xlo = 0, xhi = 0;
+                __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+                if ((xlo & 0x6u) == 0x6u) {
+                    unsigned int a7 = 0, b7 = 0, c7 = 0, d7 = 0;
+                    if (__get_cpuid_count(7, 0, &a7, &b7, &c7, &d7) && (b7 & (1u << 5)))
+                        c |= IOR_CAP_AVX2;
+                }
             }
         }
-    }
 #elif defined(_MSC_VER)
-    int r0[4] = {0}, r1[4] = {0}, r7[4] = {0};
-    __cpuid(r0, 0);
-    if (r0[0] >= 1) {
-        __cpuid(r1, 1);
-        if (r1[3] & (1 << 26)) c |= IOR_CAP_NT;
-        if (r1[2] & (1 << 20)) c |= IOR_CAP_SSE42;
-        if (r1[2] & (1 << 1))  c |= IOR_CAP_PCLMUL;
-        if (r0[0] >= 7 && (r1[2] & (1 << 27)) && (r1[2] & (1 << 28)) && ((_xgetbv(0) & 0x6ULL) == 0x6ULL)) {
-            __cpuidex(r7, 7, 0);
-            if (r7[1] & (1 << 5)) c |= IOR_CAP_AVX2;
+        int r0[4] = {0}, r1[4] = {0}, r7[4] = {0};
+        __cpuid(r0, 0);
+        if (r0[0] >= 1) {
+            __cpuid(r1, 1);
+            if (r1[3] & (1 << 26)) c |= IOR_CAP_NT;
+            if (r1[2] & (1 << 20)) c |= IOR_CAP_SSE42;
+            if (r1[2] & (1 << 1))  c |= IOR_CAP_PCLMUL;
+            if (r0[0] >= 7 && (r1[2] & (1 << 27)) && (r1[2] & (1 << 28)) && ((_xgetbv(0) & 0x6ULL) == 0x6ULL)) {
+                __cpuidex(r7, 7, 0);
+                if (r7[1] & (1 << 5)) c |= IOR_CAP_AVX2;
+            }
         }
-    }
 #endif
 #elif defined(__aarch64__) && !defined(__TINYC__) && !defined(_MSC_VER)
-    c |= IOR_CAP_NT;
+        c |= IOR_CAP_NT;
 #endif
-    if (ior_nohw_has(nohw, "nt"))     c &= ~(IOR_CAP_NT);
-    if (ior_nohw_has(nohw, "avx2") || ior_nohw_has(nohw, "ssse3")) c &= ~(IOR_CAP_AVX2);
-    if (ior_nohw_has(nohw, "sse42"))  c &= ~(IOR_CAP_SSE42);
-    if (ior_nohw_has(nohw, "pclmul")) c &= ~(IOR_CAP_PCLMUL);
-    if (ior_nohw_has(nohw, "crc32") || ior_nohw_has(nohw, "crc")) c &= ~(IOR_CAP_SSE42 | IOR_CAP_PCLMUL);
+        if (ior_nohw_has(nohw, "nt"))     c &= ~(IOR_CAP_NT);
+        if (ior_nohw_has(nohw, "avx2") || ior_nohw_has(nohw, "ssse3")) c &= ~(IOR_CAP_AVX2);
+        if (ior_nohw_has(nohw, "sse42"))  c &= ~(IOR_CAP_SSE42);
+        if (ior_nohw_has(nohw, "pclmul")) c &= ~(IOR_CAP_PCLMUL);
+        if (ior_nohw_has(nohw, "crc32") || ior_nohw_has(nohw, "crc")) c &= ~(IOR_CAP_SSE42 | IOR_CAP_PCLMUL);
+    }
     c |= IOR_CAP_READY;
 #if defined(__GNUC__) || defined(__clang__)
     __atomic_store_n(&ior_nt_caps_cache, c, __ATOMIC_RELEASE);
@@ -213,6 +254,10 @@ static uint32_t ior_nt_caps(void) {
     ior_nt_caps_cache = c;
 #endif
     return c;
+}
+
+uint32_t goose_ior_nt_caps(void) {
+    return ior_nt_caps() & ~IOR_CAP_READY;
 }
 
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
