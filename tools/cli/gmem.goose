@@ -117,11 +117,76 @@ pure fn is_hook_write_tool(nm: const u8[:]) -> bool {
            eq_ignore_ascii_case(nm, "rename_file") || eq_ignore_ascii_case(nm, "move_file");
 }
 
+// Strips Win32 NTFS ADS `:stream` (preserving 2-char drive roots `C:`) and trailing `.`/` ` on a path segment.
+pure fn normalize_hook_segment(seg: const u8[:]) -> const u8[:] {
+    var e = seg.len;
+    if !(e == 2 && seg[1] == ':') {
+        let colon = find_byte(seg, ':');
+        if colon >= 0 { e = colon; }
+    }
+    while e > 0 && (seg[e - 1] == '.' || seg[e - 1] == ' ') { e -= 1; }
+    return seg[..e];
+}
+
+// Single-pass O(N) zero-syscall / zero-dir-walk forbidden-path guard covering:
+//   - Win32/NT/macOS device & magic roots (`\\?\`, `\\.\`, `//?/`, `//./`, `\??\`, `/??/`, `///?/`, `/.vol/`, `/System/Volumes/Data`)
+//   - Sensitive user credential dirs & rc files (`.ssh`, `.gnupg`, `.kube`, `.docker`, `.bashrc`, `.zshrc`,
+//     `.bash_profile`, `.zprofile`, `.gitconfig`, `.netrc`, `.npmrc`, `.pypirc`, `.aws/{credentials,config}`,
+//     `/etc/{shadow,sudoers,master.passwd}`), resilient to Win32 trailing `.`/` ` and NTFS `:$DATA` ADS!
 pure fn is_forbidden_hook_path(p: const u8[:]) -> bool {
     if secret::is_forbidden_secret_filename(p) { return true; }
-    return wake_ascii_ci_contains(p, ".aws/credentials") ||
-           wake_ascii_ci_contains(p, ".aws\\credentials") ||
-           wake_ascii_ci_contains(p, "/etc/shadow");
+    // Device / NT object-manager namespace prefixes: `\\?\`, `\\.\`, `//?/`, `//./`, `\??\`, `/??/`, `\\??\`, `//??/`, `///+/?.`.
+    if p.len >= 4 && (p[0] == '\\' || p[0] == '/') {
+        var sl: i64 = 0;
+        while sl < p.len && (p[sl] == '\\' || p[sl] == '/') { sl += 1; }
+        if sl >= 1 && sl + 2 < p.len && p[sl] == '?' && p[sl + 1] == '?' &&
+           (p[sl + 2] == '\\' || p[sl + 2] == '/') {
+            return true;
+        }
+        if sl >= 2 && sl + 1 < p.len && (p[sl] == '?' || p[sl] == '.') &&
+           (p[sl + 1] == '\\' || p[sl + 1] == '/') {
+            return true;
+        }
+    }
+    // 1-register FSM over normalized segments: 0=other, 1=.aws, 2=etc, 3=system, 4=system/volumes.
+    var prev_kind: i64 = 0;
+    var i:         i64 = 0;
+    // Strip leading ASCII drive prefix once so drive-relative paths (`C:.ssh\config`, `C:.env`) tokenize cleanly!
+    if p.len >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' {
+        i = 2;
+    }
+    while i < p.len {
+        while i < p.len && (p[i] == '/' || p[i] == '\\') { i += 1; }
+        let s = i;
+        while i < p.len && p[i] != '/' && p[i] != '\\' { i += 1; }
+        if i <= s { continue; }
+        let seg = normalize_hook_segment(p[s..i]);
+        if seg.len == 0 { continue; }
+        if secret::is_forbidden_secret_filename(seg) { return true; }
+        if eq_ignore_ascii_case(seg, ".vol") || eq_ignore_ascii_case(seg, ".ssh") ||
+           eq_ignore_ascii_case(seg, ".gnupg") || eq_ignore_ascii_case(seg, ".kube") ||
+           eq_ignore_ascii_case(seg, ".docker") || eq_ignore_ascii_case(seg, ".bashrc") ||
+           eq_ignore_ascii_case(seg, ".zshrc") || eq_ignore_ascii_case(seg, ".bash_profile") ||
+           eq_ignore_ascii_case(seg, ".zprofile") || eq_ignore_ascii_case(seg, ".gitconfig") ||
+           eq_ignore_ascii_case(seg, ".netrc") || eq_ignore_ascii_case(seg, ".npmrc") ||
+           eq_ignore_ascii_case(seg, ".pypirc") {
+            return true;
+        }
+        if prev_kind == 1 && (eq_ignore_ascii_case(seg, "credentials") || eq_ignore_ascii_case(seg, "config")) {
+            return true;
+        }
+        if prev_kind == 2 && (eq_ignore_ascii_case(seg, "shadow") || eq_ignore_ascii_case(seg, "sudoers") ||
+                              eq_ignore_ascii_case(seg, "master.passwd")) {
+            return true;
+        }
+        if prev_kind == 4 && eq_ignore_ascii_case(seg, "data") { return true; }
+        prev_kind = if eq_ignore_ascii_case(seg, ".aws") { 1 }
+                    else if eq_ignore_ascii_case(seg, "etc") { 2 }
+                    else if eq_ignore_ascii_case(seg, "system") { 3 }
+                    else if prev_kind == 3 && eq_ignore_ascii_case(seg, "volumes") { 4 }
+                    else { 0 };
+    }
+    return false;
 }
 
 // Tokenizes a single unquoted shell command segment into up to 32 unquoted word spans and checks
@@ -1453,7 +1518,7 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
     }
     let sub = av[0];
     if sub == "-h" || sub == "--help" || sub == "help" {
-        out_s.append("Usage: gmem sdlc <status|stats|add|claim|submit|verify|merge|charter|apply|drop|revive|fold|hook|plan|leaderboard|ask|reeval|replay-episodes> [options]\nOptions:\n  --dir PATH             Repo root (default .)\n  --json                 Emit JSON output\n  --actor NAME           Actor identity (implementor|verifier|researcher)\n  --summary TEXT         Submission or ticket summary\n  --pass / --mutants=N   Verification verdict & surviving mutant count\n  --since-epoch=N        Epoch threshold for `reeval` (default VERIFIER_EPOCH)\n");
+        out_s.append("Usage: gmem sdlc <status|stats|add|claim|submit|verify|merge|charter|apply|drop|revive|fold|hook|plan|leaderboard|ask|reeval|replay-episodes> [options]\nOptions:\n  --dir PATH             Repo root (default .)\n  --json                 Emit JSON output\n  --actor NAME           Actor identity (implementor|verifier|researcher)\n  --summary TEXT         Submission or ticket summary\n  --pass / --mutants=N   Verification verdict & surviving mutant count\n  --since-epoch=N        Epoch threshold for `reeval` (default VERIFIER_EPOCH)\n  --vs PATH              Baseline replay JSON, episodes.roots.jsonl, or repo dir for `replay-episodes`\n");
         return 0;
     }
     // Parse shared `gmem sdlc` options (including `--dir` safely so option values never hijack `--dir`!).
@@ -1488,6 +1553,8 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
     var s_reject = false;
     var s_force_overlap = false;
     var s_git_log: u8[>..]            = [];
+    var s_vs:      u8[>..]            = [];
+    var has_vs = false;
     var pos:       (const u8[:])[>..] = [];
     var i:         i64                = 1;
     while i < av.len {
@@ -1545,6 +1612,15 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         else if a == "--what-if-charter" && i + 1 < av.len { s_what_if.clear(); s_what_if.append(av[i + 1]); i += 1; }
         else if starts_with(a, "--git-log=") { s_git_log.clear(); s_git_log.append(a[10..]); }
         else if a == "--git-log" && i + 1 < av.len { s_git_log.clear(); s_git_log.append(av[i + 1]); i += 1; }
+        else if starts_with(a, "--vs=") {
+            if a.len <= 5 { eprint("gmem sdlc: --vs requires a non-empty path"); return 2; }
+            has_vs = true; s_vs.clear(); s_vs.append(a[5..]);
+        } else if a == "--vs" {
+            if i + 1 >= av.len || av[i + 1].len == 0 {
+                eprint("gmem sdlc: --vs requires a non-empty path"); return 2;
+            }
+            has_vs = true; s_vs.clear(); s_vs.append(av[i + 1]); i += 1;
+        }
         else if starts_with(a, "--compiler-ver=") { s_cver.clear(); s_cver.append(a[15..]); }
         else if a == "--compiler-ver" && i + 1 < av.len { s_cver.clear(); s_cver.append(av[i + 1]); i += 1; }
         else if starts_with(a, "--since-epoch=") {
@@ -2604,6 +2680,9 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         return cmd_sdlc_close_digest(root_dir, tid, as_json, out_s);
     }
     if sub == "replay-episodes" {
+        if has_vs {
+            return cmd_sdlc_replay_episodes_vs(root_dir, s_vs[..], as_json, out_s);
+        }
         return gfork_mem::sdlc_meta_replay_episodes(root_dir, as_json, out_s);
     }
     if sub == "tune" {
@@ -2611,6 +2690,184 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
     }
     eprint("gmem sdlc: unknown subcommand: ", sub);
     return 2;
+}
+
+// ---- `54A-CAS-SPILL-TAINT-REPLAY`: `gmem sdlc replay-episodes --vs <baseline>` ----
+struct ReplayMetrics {
+    episodes:   i64  = 0,
+    pos_labels: i64  = 0,
+    post_seals: i64  = 0,
+    auroc:      f64  = 0.5,
+    brier_k:    f64  = 0.0,
+    brier_c:    f64  = 0.0,
+    brier_m:    f64  = 0.0,
+    has_auroc:  bool = false,
+}
+
+pure fn is_unit_metric(v: f64) -> bool { return v >= 0.0 && v <= 1.0 && (v - v == 0.0); }
+
+fn parse_replay_json_obj(raw: const u8[:], m: ReplayMetrics&) -> bool {
+    m = ReplayMetrics {};
+    var jr = json::reader(raw);
+    if json::peek(jr) != '{' { return false; }
+    var mask: u32 = 0;
+    var dup = false;
+    json::each_member_decoded(jr) { k =>
+        if k == "episodes" { if (mask & 32) != 0 { dup = true; } mask |= 32; m.episodes = json::read_int(jr); }
+        else if k == "pos_labels" { if (mask & 64) != 0 { dup = true; } mask |= 64; m.pos_labels = json::read_int(jr); }
+        else if k == "post_seals" { if (mask & 16) != 0 { dup = true; } mask |= 16; m.post_seals = json::read_int(jr); }
+        else if k == "ood_auroc" { if (mask & 8) != 0 { dup = true; } mask |= 8; m.auroc = json::read_number(jr); m.has_auroc = true; }
+        else if k == "brier_kolmo" { if (mask & 1) != 0 { dup = true; } mask |= 1; m.brier_k = json::read_number(jr); }
+        else if k == "brier_crown" { if (mask & 2) != 0 { dup = true; } mask |= 2; m.brier_c = json::read_number(jr); }
+        else if k == "brier_metait" { if (mask & 4) != 0 { dup = true; } mask |= 4; m.brier_m = json::read_number(jr); }
+        else { json::skip(jr); }
+    };
+    if !json::finish(jr) || dup || (mask & 7) != 7 { return false; }
+    if !is_unit_metric(m.brier_k) || !is_unit_metric(m.brier_c) || !is_unit_metric(m.brier_m) { return false; }
+    if !m.has_auroc || !is_unit_metric(m.auroc) { return false; }
+    if m.episodes < 0 || m.pos_labels < 0 || m.post_seals < 0 { return false; }
+    if (mask & 16) != 0 && m.post_seals == 0 { return false; }
+    return true;
+}
+
+fn parse_replay_roots_jsonl(raw: const u8[:], m: ReplayMetrics&) -> bool {
+    m = ReplayMetrics {};
+    var sum_k:   f64                 = 0.0;
+    var sum_c:   f64                 = 0.0;
+    var sum_m:   f64                 = 0.0;
+    var preds:   f64[>..]            = [];
+    var labels:  i32[>..]            = [];
+    var seen_ph: dictionary<u64, u8> = dictionary<u64, u8> {};
+    var pos:     i64                 = 0;
+    while pos < raw.len {
+        var eol = pos;
+        while eol < raw.len && raw[eol] != '\n' { eol += 1; }
+        let line = trim(raw[pos..eol]);
+        pos = eol + 1;
+        if line.len == 0 { continue; }
+        if line.len < 2 || line[0] != '{' { return false; }
+        var jr = json::reader(line);
+        var ph:      u8[>..] = [];
+        var pre_h:   u8[>..] = [];
+        var tk:      u8[>..] = [];
+        var seal_h:  u8[>..] = [];
+        var vbuf:    u8[>..] = [];
+        var pk:      f64     = 0.0;
+        var pc:      f64     = 0.0;
+        var pm:      f64     = 0.0;
+        var outc:    i64     = -1;
+        var bmask_v: i64     = 0;
+        var pmask:   u32     = 0;
+        var dup = false;
+        json::each_member_decoded(jr) { k =>
+            if k == "phase" { if (pmask & 16) != 0 { dup = true; } pmask |= 16; vbuf.clear(); ph.clear(); ph.append(json::read_string(jr, vbuf)); }
+            else if k == "ticket" { if (pmask & 32) != 0 { dup = true; } pmask |= 32; vbuf.clear(); tk.clear(); tk.append(json::read_string(jr, vbuf)); }
+            else if k == "pre_hash" { if (pmask & 64) != 0 { dup = true; } pmask |= 64; vbuf.clear(); pre_h.clear(); pre_h.append(json::read_string(jr, vbuf)); }
+            else if k == "seal_hash" { if (pmask & 128) != 0 { dup = true; } pmask |= 128; vbuf.clear(); seal_h.clear(); seal_h.append(json::read_string(jr, vbuf)); }
+            else if k == "pred_kolmo" { if (pmask & 1) != 0 { dup = true; } pmask |= 1; pk = json::read_number(jr); }
+            else if k == "pred_crown" { if (pmask & 2) != 0 { dup = true; } pmask |= 2; pc = json::read_number(jr); }
+            else if k == "pred_metait" { if (pmask & 4) != 0 { dup = true; } pmask |= 4; pm = json::read_number(jr); }
+            else if k == "outcome" { if (pmask & 8) != 0 { dup = true; } pmask |= 8; outc = json::read_int(jr); }
+            else if k == "blame_mask" { if (pmask & 256) != 0 { dup = true; } pmask |= 256; bmask_v = json::read_int(jr); }
+            else { json::skip(jr); }
+        };
+        if !json::finish(jr) || dup { return false; }
+        if ph[..] != "POST" { continue; }
+        if (pmask & 15) != 15 || (outc != 0 && outc != 1) || bmask_v < 0 || bmask_v > 4294967295 { return false; }
+        if !is_unit_metric(pk) || !is_unit_metric(pc) || !is_unit_metric(pm) { return false; }
+        // Require and verify cryptographic `seal_hash` unconditionally on `POST` seals!
+        if seal_h.len != 64 { return false; }
+        let want = gfork_mem::compute_seal_digest("POST", tk[..], pk, pc, pm, outc,
+                                                  bmask_v as! u32, pre_h[..]);
+        var want_hex: u8[>..] = [];
+        blake3::to_hex(want, want_hex);
+        if want_hex[..] != seal_h[..] { return false; }
+        // Deduplicate `POST` seals by `pre_hash` (matches `sdlc_leaderboard_compute`).
+        if pre_h.len > 0 {
+            let dk = fnv1a_64(pre_h[..]);
+            if contains(seen_ph, dk) { continue; }
+            let _ = seen_ph.insert(dk, 1);
+        }
+        let y = outc as f64;
+        sum_k += (pk - y) * (pk - y);
+        sum_c += (pc - y) * (pc - y);
+        sum_m += (pm - y) * (pm - y);
+        m.post_seals += 1;
+        m.episodes += 1;
+        if outc != 0 { m.pos_labels += 1; }
+        preds.push((pk + pc + pm) / 3.0);
+        labels.push(outc as! i32);
+    }
+    if m.post_seals == 0 { return false; }
+    let n = m.post_seals as f64;
+    m.brier_k = sum_k / n;
+    m.brier_c = sum_c / n;
+    m.brier_m = sum_m / n;
+    m.auroc = gfork_mem::compute_auroc(preds[..], labels[..]);
+    m.has_auroc = true;
+    return true;
+}
+
+fn load_replay_baseline(vs_path: const u8[:], m: ReplayMetrics&) -> bool {
+    var raw: u8[>..] = [];
+    if is_dir(vs_path) {
+        var rp: u8[>..] = [];
+        fs::join(rp, vs_path, ".gfork/episodes.roots.jsonl");
+        if !read_file(rp[..], raw) || raw.len == 0 { return false; }
+        return parse_replay_roots_jsonl(raw[..], m);
+    }
+    if !read_file(vs_path, raw) || raw.len == 0 { return false; }
+    if parse_replay_json_obj(raw[..], m) { return true; }
+    return parse_replay_roots_jsonl(raw[..], m);
+}
+
+fn cmd_sdlc_replay_episodes_vs(root_dir: const u8[:], vs_path: const u8[:], as_json: bool,
+                               out_s: u8[>..]&) -> i64 {
+    var base = ReplayMetrics {};
+    if !load_replay_baseline(vs_path, base) {
+        eprint("gmem sdlc replay-episodes: invalid or unreadable --vs baseline: ", vs_path);
+        return 1;
+    }
+    var cur_json: u8[>..] = [];
+    let rc = gfork_mem::sdlc_meta_replay_episodes(root_dir, true, cur_json);
+    if rc != 0 { return rc; }
+    var cur = ReplayMetrics {};
+    if !parse_replay_json_obj(cur_json[..], cur) || cur.post_seals <= 0 {
+        eprint("gmem sdlc replay-episodes: no current episodes to compare");
+        return 1;
+    }
+    let d_bk = cur.brier_k - base.brier_k;
+    let d_bc = cur.brier_c - base.brier_c;
+    let d_bm = cur.brier_m - base.brier_m;
+    let mean_db = (d_bk + d_bc + d_bm) / 3.0;
+    let d_auroc = cur.auroc - base.auroc;
+    let d_seals = cur.post_seals - base.post_seals;
+    let verdict: const u8[:] = if mean_db < -0.000001 { "IMPROVED" }
+                               else if mean_db > 0.000001 { "REGRESSED" }
+                               else { "TIED" };
+    if as_json {
+        out_s.append("{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"replay-episodes\",\"vs\":");
+        json::format_string(out_s, vs_path);
+        format(out_s, ",\"verdict\":\"", verdict, "\",\"episodes\":", cur.episodes,
+               ",\"base_episodes\":", base.episodes, ",\"delta_seals\":", d_seals,
+               ",\"ood_auroc\":"); json::format_number(out_s, cur.auroc);
+        out_s.append(",\"base_auroc\":"); json::format_number(out_s, base.auroc);
+        out_s.append(",\"delta_auroc\":"); json::format_number(out_s, d_auroc);
+        out_s.append(",\"brier_kolmo\":"); json::format_number(out_s, cur.brier_k);
+        out_s.append(",\"brier_crown\":"); json::format_number(out_s, cur.brier_c);
+        out_s.append(",\"brier_metait\":"); json::format_number(out_s, cur.brier_m);
+        out_s.append(",\"delta_brier_kolmo\":"); json::format_number(out_s, d_bk);
+        out_s.append(",\"delta_brier_crown\":"); json::format_number(out_s, d_bc);
+        out_s.append(",\"delta_brier_metait\":"); json::format_number(out_s, d_bm);
+        out_s.append(",\"mean_delta_brier\":"); json::format_number(out_s, mean_db);
+        out_s.append("}\n");
+    } else {
+        format(out_s, "gmem sdlc replay-episodes --vs ", vs_path, ": verdict=", verdict,
+               " delta_seals=", d_seals, " d_auroc=", d_auroc,
+               " d_brier=[kolmo=", d_bk, ", crown=", d_bc, ", metait=", d_bm,
+               "] mean_d_brier=", mean_db, "\n");
+    }
+    return 0;
 }
 
 // `54A-0-META-SIGNAL`: Fast BFS CAS size probe using `read_dir_du` (0 per-file stats, short-circuits > limit).

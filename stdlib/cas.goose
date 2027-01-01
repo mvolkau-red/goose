@@ -834,3 +834,189 @@ fn get_receipt(hex: const u8[:], out_data: u8[>..]&, base_override: const u8[:] 
     if !get(hex, "receipt.json", out_data, base_override) { return false; }
     return verify_receipt(out_data[..], false, hex);
 }
+
+// ---- `54A-CAS-SPILL-TAINT-REPLAY`: Shared UTF-8/Line-Aligned Head+Tail CAS Spill & Untrusted Taint Frame ----
+
+// Floors `limit` down to the start of a UTF-8 codepoint (never cuts inside `10xxxxxx` continuation bytes).
+pure fn utf8_floor(s: const u8[:], limit: i64) -> i64 {
+    var p = if limit < 0 { 0 } else if limit > s.len { s.len } else { limit };
+    while p > 0 && p < s.len && (s[p] & 0xC0) == 0x80 { p -= 1; }
+    return p;
+}
+
+// Advances `start` up to the next UTF-8 lead byte (never starts inside `10xxxxxx` continuation bytes).
+pure fn utf8_ceil(s: const u8[:], start: i64) -> i64 {
+    var p = if start < 0 { 0 } else if start > s.len { s.len } else { start };
+    while p < s.len && (s[p] & 0xC0) == 0x80 { p += 1; }
+    return p;
+}
+
+pure fn cas_count_nl(s: const u8[:]) -> i64 {
+    var n: i64 = 0;
+    for b in s { if b == '\n' { n += 1; } }
+    return n;
+}
+
+pure fn cas_count_lines(s: const u8[:]) -> i64 {
+    if s.len == 0 { return 0; }
+    var n = cas_count_nl(s);
+    if s[s.len - 1] != '\n' { n += 1; }
+    return n;
+}
+
+pure fn cas_match_ci_ascii(s: const u8[:], pos: i64, lit_lower: const u8[:]) -> bool {
+    if pos < 0 || pos + lit_lower.len > s.len { return false; }
+    for i in 0..lit_lower.len {
+        var c = s[pos + i];
+        if c >= 'A' && c <= 'Z' { c += 32; }
+        if c != lit_lower[i] { return false; }
+    }
+    return true;
+}
+
+// Losslessly spills `data` into CAS when `data.len > head_bytes + tail_bytes`, emitting UTF-8 & line-aligned
+// head (`default 4 KiB`) + zoomable `cas:<hex64>` marker + tail (`default 12 KiB`) into `out`.
+// In `json_mode`, never splits a JSON line mid-object (only complete NDJSON lines surround the spill record).
+// Returns `true` iff `data` overflowed AND was durably published to CAS (`out_hex` populated).
+fn spill_head_tail(data: const u8[:], out: u8[>..]&, out_hex: u8[>..]&,
+                   head_bytes: i64 = 4096, tail_bytes: i64 = 12288,
+                   base_override: const u8[:] = "", domain: const u8[:] = "cli_spill1",
+                   ext: const u8[:] = "txt", json_mode: bool = false) -> bool {
+    out_hex.clear();
+    let hb = if head_bytes < 0 { 0 } else { head_bytes };
+    let tb = if tail_bytes < 0 { 0 } else { tail_bytes };
+    if data.len == 0 || hb >= data.len || tb >= data.len - hb {
+        out.append(data);
+        return false;
+    }
+    // 1. UTF-8-safe + line-aligned head cut (`json_mode` refuses mid-line cuts).
+    let h0 = utf8_floor(data, hb);
+    var h_end = if json_mode { 0 } else { h0 };
+    if h0 > 0 {
+        var k = h0 - 1;
+        while k >= 0 {
+            if data[k] == '\n' { h_end = k + 1; break; }
+            k -= 1;
+        }
+    }
+    // 2. UTF-8-safe + line-aligned tail cut (preserves line if `t0` already starts after `\n`).
+    let raw_t0 = if data.len - tb > h_end { data.len - tb } else { h_end };
+    let t0 = utf8_ceil(data, raw_t0);
+    var t_start = t0;
+    if t0 > h_end && t0 < data.len {
+        if t0 > 0 && data[t0 - 1] == '\n' {
+            t_start = t0;
+        } else {
+            var found_nl = false;
+            var k = t0;
+            while k < data.len {
+                if data[k] == '\n' {
+                    if k + 1 < data.len { t_start = k + 1; found_nl = true; }
+                    break;
+                }
+                k += 1;
+            }
+            if !found_nl && json_mode { t_start = data.len; }
+        }
+    }
+    if h_end >= t_start {
+        out.append(data);
+        return false;
+    }
+    var cas_dir: u8[>..] = [];
+    if base_override.len > 0 { cas_dir.append(base_override); } else { base_dir(cas_dir); }
+    key_hex(domain, data, out_hex);
+    let stored = put(out_hex[..], ext, data, cas_dir[..]);
+    if !stored { out_hex.clear(); }
+
+    let omitted_bytes = t_start - h_end;
+    let total_lines = cas_count_lines(data);
+    let head_lines = cas_count_lines(data[..h_end]);
+    let tail_lines = cas_count_lines(data[t_start..]);
+    let shown_lines = if head_lines + tail_lines > total_lines { total_lines } else { head_lines + tail_lines };
+    let omitted_lines = if total_lines > shown_lines { total_lines - shown_lines } else { 0 };
+    let tail_start_line = if t_start < data.len { 1 + cas_count_nl(data[..t_start]) } else { total_lines + 1 };
+
+    if h_end > 0 {
+        out.append(data[..h_end]);
+        if data[h_end - 1] != '\n' { out.push('\n'); }
+    }
+    if stored {
+        if json_mode {
+            out.append("{\"type\":\"cas_spill\",\"handle\":\"cas:");
+            out.append(out_hex[..]);
+            if head_lines > 0 { format(out, ":L1-", head_lines); }
+            format(out, "\",\"head_bytes\":", h_end, ",\"tail_bytes\":", data.len - t_start,
+                   ",\"omitted_bytes\":", omitted_bytes, ",\"shown_lines\":", shown_lines,
+                   ",\"total_lines\":", total_lines, ",\"total_bytes\":", data.len, "}\n");
+        } else {
+            out.append("[cas-spill: cas:");
+            out.append(out_hex[..]);
+            if head_lines > 0 && t_start < data.len {
+                format(out, ":L1-", head_lines, "..L", tail_start_line, "-", total_lines);
+            } else if head_lines > 0 {
+                format(out, ":L1-", head_lines, "/", total_lines);
+            } else if t_start < data.len {
+                format(out, ":L", tail_start_line, "-", total_lines, "/", total_lines);
+            } else {
+                format(out, ":L0/", total_lines);
+            }
+            format(out, " omitted=", omitted_bytes, "B/", omitted_lines, "L total=",
+                   data.len, "B | zoom: gmem zoom cas:", out_hex[..], "]\n");
+        }
+    } else if json_mode {
+        format(out, "{\"type\":\"cas_spill\",\"handle\":\"\",\"omitted_bytes\":", omitted_bytes,
+               ",\"total_bytes\":", data.len, "}\n");
+    } else {
+        format(out, "[cas-spill: unavailable omitted=", omitted_bytes, "B total=", data.len, "B]\n");
+    }
+    if t_start < data.len { out.append(data[t_start..]); }
+    return stored;
+}
+
+// Wraps untrusted external/tool content in a non-closable `<untrusted-data source="...">...</untrusted-data>`
+// taint envelope, spilling oversized payloads via `spill_head_tail` and escaping every case/whitespace variant
+// of `</untrusted-data` so attacker payloads can never close or break out of the envelope.
+// Returns `true` iff `data` was spilled to CAS.
+fn frame_untrusted(source: const u8[:], data: const u8[:], out: u8[>..]&,
+                   max_head: i64 = 4096, max_tail: i64 = 12288,
+                   base_override: const u8[:] = "") -> bool {
+    out.append("<untrusted-data source=\"");
+    for b in source {
+        if b == '"' || b == '<' || b == '>' || b == '\r' || b == '\n' || b == 0 { out.push('_'); }
+        else { out.push(b); }
+    }
+    out.append("\">\n");
+    var spilled_buf: u8[>..] = [];
+    var hex: u8[>..] = [];
+    var spilled = false;
+    let hb = if max_head < 0 { 0 } else { max_head };
+    let tb = if max_tail < 0 { 0 } else { max_tail };
+    let want_spill = !(max_head < 0 && max_tail < 0) && data.len > 0 && hb < data.len && tb < data.len - hb;
+    let body: const u8[:] = if want_spill {
+        spilled = spill_head_tail(data, spilled_buf, hex, hb, tb, base_override);
+        spilled_buf[..]
+    } else {
+        data
+    };
+    var i: i64 = 0;
+    while i < body.len {
+        if body[i] == '<' && i + 1 < body.len && body[i + 1] == '/' {
+            var j = i + 2;
+            while j < body.len && (body[j] == ' ' || body[j] == '\t' || body[j] == '\r' ||
+                                   body[j] == '\n' || body[j] == 0x0c || body[j] == 0x0b) {
+                j += 1;
+            }
+            if cas_match_ci_ascii(body, j, "untrusted-data") {
+                out.append("&lt;");
+                i += 1;
+                continue;
+            }
+        }
+        out.push(body[i]);
+        i += 1;
+    }
+    if body.len > 0 && body[body.len - 1] != '\n' { out.push('\n'); }
+    out.append("</untrusted-data>\n");
+    return spilled;
+}

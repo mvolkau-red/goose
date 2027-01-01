@@ -23,9 +23,9 @@ struct GrepOpts {
     json_out:      bool = false,
     matrix_mode:   bool = false, // CP-171c: 1-pass AVX2 FatTeddy multi-pattern hit matrix
     scrub_out:     bool = false, // CP-171c: 64-bit bloom + keyed-BLAKE3 PII/secret firewall
-    cas_spill:     bool = false, // CP-171c: lossless `.gfork/cas` zoom handle on overflow
+    cas_spill:     bool = false, // CP-171c + 54A: lossless `.gfork/cas` head+tail zoom handle on overflow
     tracked_only:  bool = false, // 53C-GIT-DIRC-FASTWALK: opt-in .git/index (DIRC) tracked files only
-    cas_spill_at:  i64  = 8192,
+    cas_spill_at:  i64  = 16384, // default 16 KiB (4 KiB head + 12 KiB tail)
     max_depth:     i64  = -1,
     max_count:     i64  = -1,
     before:        i64  = 0,
@@ -1177,28 +1177,46 @@ fn cap_emit_chunk(cap: GrepOutCap&, chunk: const u8[:], chunk_matches: i64, opts
     if opts.cas_spill {
         cap.total_lines += count_newlines(chunk);
         if !cap.spill_capped {
-            if cap.spill_buf.len + chunk.len <= 16777216 {
-                if tagged {
-                    var untagged: u8[>..] = [];
-                    strip_ctx_tags_into(chunk, untagged);
-                    if opts.scrub_out {
-                        var sc: u8[>..] = [];
-                        scrub_chunk(untagged[..], sc);
-                        cap.spill_buf.append(sc[..]);
-                    } else {
-                        cap.spill_buf.append(untagged[..]);
-                    }
-                } else if opts.scrub_out {
-                    var sc: u8[>..] = [];
-                    scrub_chunk(chunk, sc);
-                    cap.spill_buf.append(sc[..]);
-                } else {
-                    cap.spill_buf.append(chunk);
-                }
+            var untagged: u8[>..] = [];
+            let raw_s: const u8[:] = if tagged {
+                strip_ctx_tags_into(chunk, untagged);
+                untagged[..]
             } else {
+                chunk
+            };
+            var sc: u8[>..] = [];
+            let src_s: const u8[:] = if opts.scrub_out {
+                scrub_chunk(raw_s, sc);
+                sc[..]
+            } else {
+                raw_s
+            };
+            let spill_cap_max: i64 = 16777216;
+            if cap.spill_buf.len + src_s.len <= spill_cap_max {
+                cap.spill_buf.append(src_s);
+            } else {
+                let rem = spill_cap_max - cap.spill_buf.len;
+                if rem > 0 {
+                    var cut = cas::utf8_floor(src_s, rem);
+                    var found_nl = false;
+                    var k = cut - 1;
+                    while k >= 0 {
+                        if src_s[k] == '\n' { cut = k + 1; found_nl = true; break; }
+                        k -= 1;
+                    }
+                    if !found_nl && (opts.json_out || cap.spill_buf.len > 0) { cut = 0; }
+                    if cut > 0 { cap.spill_buf.append(src_s[..cut]); }
+                }
                 cap.spill_capped = true;
+                cap.truncated = true;
             }
         }
+    }
+    if opts.cas_spill && cap.max_total < 0 && cap.max_bytes < 0 {
+        cap.shown_matches += unit_matches;
+        cap.shown_bytes += chunk.len;
+        if cap.spill_buf.len > opts.cas_spill_at { cap.truncated = true; }
+        return;
     }
     let eff_max_bytes = if cap.max_bytes >= 0 { cap.max_bytes }
                         else if opts.cas_spill { opts.cas_spill_at }
@@ -1206,7 +1224,6 @@ fn cap_emit_chunk(cap: GrepOutCap&, chunk: const u8[:], chunk_matches: i64, opts
     if cap.max_total < 0 && eff_max_bytes < 0 {
         cap.shown_matches += unit_matches;
         cap.shown_bytes += chunk.len;
-        if opts.cas_spill { cap.shown_lines += count_newlines(chunk); }
         emit_out_bytes(chunk, opts);
         return;
     }
@@ -1258,7 +1275,31 @@ fn cap_emit_chunk(cap: GrepOutCap&, chunk: const u8[:], chunk_matches: i64, opts
     if take_end < chunk.len { cap.truncated = true; }
 }
 
+fn append_spill_capped_marker(out: u8[>..]&, json_out: bool) {
+    if json_out {
+        out.append("{\"type\":\"cas_spill_capped\",\"capped\":true,\"cap_bytes\":16777216}\n");
+    } else {
+        if out.len > 0 && out[out.len - 1] != '\n' { out.push('\n'); }
+        out.append("[cas-spill-capped: 16MiB capture limit reached; stream truncated]\n");
+    }
+}
+
 fn emit_cap_footer(cap: const GrepOutCap&, opts: GrepOpts) {
+    if opts.cas_spill && cap.max_total < 0 && cap.max_bytes < 0 {
+        if cap.spill_buf.len == 0 && !cap.spill_capped { return; }
+        let lim = if opts.cas_spill_at < 0 { 0 } else { opts.cas_spill_at };
+        let head_b = lim / 4;
+        let tail_b = lim - head_b;
+        var out: u8[>..] = [];
+        var hex: u8[>..] = [];
+        if cap.spill_buf.len > 0 {
+            let _ = cas::spill_head_tail(cap.spill_buf[..], out, hex, head_b, tail_b, "", "cli_spill1",
+                                         "txt", opts.json_out);
+        }
+        if cap.spill_capped { append_spill_capped_marker(out, opts.json_out); }
+        if out.len > 0 { write_stdout(out[..]); }
+        return;
+    }
     if !cap.truncated { return; }
     var foot: u8[>..] = [];
     if opts.cas_spill && cap.spill_buf.len > 0 {
@@ -1275,6 +1316,7 @@ fn emit_cap_footer(cap: const GrepOutCap&, opts: GrepOpts) {
                 format(foot, "[cas-spill: cas:", hex[..], ":L1-", cap.shown_lines, "/", cap.total_lines,
                        " bytes=", cap.spill_buf.len, " | zoom: gmem zoom cas:", hex[..], "]\n");
             }
+            if cap.spill_capped { append_spill_capped_marker(foot, opts.json_out); }
             write_stdout(foot[..]);
             return;
         }
@@ -1647,7 +1689,7 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
 }
 
 fn print_help() {
-    write_stdout("ggrep — pure-Goose parallel search (AVX2 literal + DFA + O(N*M) PikeVM + in-proc .zst/.gz/.lz4)\nUsage: ggrep [OPTIONS] PATTERN [PATH...]\nOptions:\n  -F, --fixed-strings       Treat pattern as a literal string\n  -E, --extended-regexp     Interpret pattern as extended regex (default)\n  -i, --ignore-case         Case-insensitive search\n  -w, --word-regexp         Match whole words only\n  -n, --line-number         Show 1-based line numbers\n  -H, --with-filename       Always print file path\n  -h, --no-filename         Never print file path\n  -l, --files-with-matches  Print only paths of matching files\n  -c, --count               Print count of matching lines per file\n  -v, --invert-match        Select non-matching lines\n  -m, --max-count N         Stop after N matches per file\n  -A, --after-context N     Show N lines after each match\n  -B, --before-context N    Show N lines before each match\n  -C, --context N           Show N lines before and after each match\n      --max-columns N       Truncate emitted lines longer than N bytes\n      --max-total N         Stop globally after N matching lines\n      --max-bytes N         Stop globally after N output bytes\n  -z, --search-zip          Decompress .zst/.gz/.lz4 in-process\n  -a, --text                Search binary files\n  -g, --glob GLOB           Include/exclude (!GLOB) file glob\n  -d, --max-depth N         Maximum directory recursion depth\n  -j, --threads N           Number of worker threads\n  -e, --regexp PATTERN      Specify pattern explicitly (repeatable)\n      --files               Print each file that would be searched\n      --tracked             Only search git-tracked files directly from .git/index (DIRC v2/v3/v4)\n  -., --hidden              Search hidden files and directories\n  -u, --no-ignore           Do not respect .gitignore files\n      --json                Emit structured NDJSON agent output\n      --matrix              1-pass AVX2 FatTeddy multi-pattern hit matrix (1..64 -e patterns)\n      --cas-spill[=N]       Spill full output to .gfork/cas on overflow (default 8192 B)\n      --scrub               Redact PII/secrets with keyed-BLAKE3 tags before stdout\n");
+    write_stdout("ggrep — pure-Goose parallel search (AVX2 literal + DFA + O(N*M) PikeVM + in-proc .zst/.gz/.lz4)\nUsage: ggrep [OPTIONS] PATTERN [PATH...]\nOptions:\n  -F, --fixed-strings       Treat pattern as a literal string\n  -E, --extended-regexp     Interpret pattern as extended regex (default)\n  -i, --ignore-case         Case-insensitive search\n  -w, --word-regexp         Match whole words only\n  -n, --line-number         Show 1-based line numbers\n  -H, --with-filename       Always print file path\n  -h, --no-filename         Never print file path\n  -l, --files-with-matches  Print only paths of matching files\n  -c, --count               Print count of matching lines per file\n  -v, --invert-match        Select non-matching lines\n  -m, --max-count N         Stop after N matches per file\n  -A, --after-context N     Show N lines after each match\n  -B, --before-context N    Show N lines before each match\n  -C, --context N           Show N lines before and after each match\n      --max-columns N       Truncate emitted lines longer than N bytes\n      --max-total N         Stop globally after N matching lines\n      --max-bytes N         Stop globally after N output bytes\n  -z, --search-zip          Decompress .zst/.gz/.lz4 in-process\n  -a, --text                Search binary files\n  -g, --glob GLOB           Include/exclude (!GLOB) file glob\n  -d, --max-depth N         Maximum directory recursion depth\n  -j, --threads N           Number of worker threads\n  -e, --regexp PATTERN      Specify pattern explicitly (repeatable)\n      --files               Print each file that would be searched\n      --tracked             Only search git-tracked files directly from .git/index (DIRC v2/v3/v4)\n  -., --hidden              Search hidden files and directories\n  -u, --no-ignore           Do not respect .gitignore files\n      --json                Emit structured NDJSON agent output\n      --matrix              1-pass AVX2 FatTeddy multi-pattern hit matrix (1..64 -e patterns)\n      --cas-spill[=N]       Spill full output to .gfork/cas with head+tail view (default 16384 B: 4 KiB+12 KiB)\n      --scrub               Redact PII/secrets with keyed-BLAKE3 tags before stdout\n");
 }
 
 fn run_cli_paths<Z, G>(paths: const (const u8[:])[:], pat: const u8[:], opts: GrepOpts,
