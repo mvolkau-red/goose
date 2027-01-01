@@ -487,7 +487,7 @@ fn main() {
                         acc_t = 0.0;
                         gfork_win::set_capture(wh, 0);
                     }
-                } else if menu.want_start || menu.want_restart {
+                } else if menu.want_start || menu.want_restart || (menu.screen == ui_futamura::SCREEN_END && (hk & gfork_win::HK_RESET_ARENA) != 0) {
                     if menu.replay_active && menu.want_restart {
                         rep_cursor = replay::seek_to(play_log, 0, aw, st);
                         p3_ml::engine_reset_cfg(p3_st, p3_st.cfg);

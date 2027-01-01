@@ -19,6 +19,8 @@ const SFX_BUBBLE:      i32 = 5; // Rising pitch-chirp plunge-pool bubble pop
 const SFX_CROW:        i32 = 6; // Rooster dawn crow (sweeping formant reed)
 const SFX_PIE_SPLAT:   i32 = 7; // Creamy berry-pie splat + soft clay thud
 const SFX_WOOL_BOING:  i32 = 8; // Elastic wool-roll bowling bounce!
+const SFX_CHIME:       i32 = 9; // Pure additive pentatonic combo/parry bell (unconditionally stable at high pitch!)
+const SFX_WINDUP:      i32 = 10; // Rising AI telegraph chirp (`320 -> 680 Hz`, readable pre-fire audio cue!)
 
 const MAX_VOICES: i64 = 8;
 const REV_LEN_L:  i64 = 389;
@@ -103,8 +105,15 @@ fn synth_init(s: ProcSynth&, seed: u32, wind_gain: f32, waterfall_gain: f32, bub
 
 fn synth_trigger(s: ProcSynth&, kind: i32, gain: f32, pan: f32, pitch: f32) {
     if kind <= SFX_NONE { return; }
-    let slot = s.next_voice % MAX_VOICES;
-    s.next_voice += 1;
+    // Prefer an idle voice slot first so simultaneous combo chimes & hits never prematurely evict each other!
+    var slot: i64 = -1;
+    for vi in 0..MAX_VOICES {
+        if s.voices[vi].kind == SFX_NONE { slot = vi; break; }
+    }
+    if slot < 0 {
+        slot = s.next_voice % MAX_VOICES;
+        s.next_voice += 1;
+    }
     let dur: f32 = if kind == SFX_HONK { 0.34 }
                    else if kind == SFX_FORK_CLANG { 0.42 }
                    else if kind == SFX_ROCKET_BOOM { 0.65 }
@@ -112,6 +121,8 @@ fn synth_trigger(s: ProcSynth&, kind: i32, gain: f32, pan: f32, pitch: f32) {
                    else if kind == SFX_CROW { 0.52 }
                    else if kind == SFX_PIE_SPLAT { 0.28 }
                    else if kind == SFX_WOOL_BOING { 0.30 }
+                   else if kind == SFX_CHIME { 0.24 }
+                   else if kind == SFX_WINDUP { 0.18 }
                    else { 0.11 };
     s.voices[slot] = SynthVoice {
         kind:  kind,
@@ -274,6 +285,17 @@ fn synth_render_block(s: ProcSynth&, out_pcm: i16[:]) -> i64 {
                 let f0: f32 = (180.0 + 150.0 * sin(frac * 9.4247)) * pit;
                 s.voices[vi].ph0 += f0 * tau * dt;
                 vs = sin(s.voices[vi].ph0) * env * 0.78;
+            } else if k == SFX_CHIME {
+                // Pure additive harmonic pentatonic bell (`523 Hz` C5 + 2nd/3rd harmonics — 0 SVF ringing at pitch 2.0!)
+                let env: f32 = (if frac < 0.03 { frac / 0.03 } else { 1.0 }) * exp(-frac * 5.8);
+                let ph: f32 = age * tau * 523.25 * pit;
+                vs = (sin(ph) * 0.58 + sin(ph * 2.0) * 0.28 + sin(ph * 3.0) * 0.14) * env * 0.72;
+            } else if k == SFX_WINDUP {
+                // Rising AI telegraph chirp (`320 -> 680 Hz`) warning players 250-350 ms before bot attack!
+                let env: f32 = sin(frac * 3.14159265) * 0.55;
+                let f0: f32 = (320.0 + 360.0 * frac) * pit;
+                s.voices[vi].ph0 += f0 * tau * dt;
+                vs = sin(s.voices[vi].ph0) * env * 0.65;
             }
 
             let vg = vs * s.voices[vi].gain;

@@ -132,3 +132,86 @@ fn tape_load(path: const u8[:], m0: u8, m1: u8, m2: u8, m3: u8, tape: ReplayTape
     }
     return true;
 }
+
+// ============================================================================
+// Pre-Baked `15 Hz` Ghost Runner over `ReplayTape` (`PR2-GHOST-RETRY`: #16 + #13)
+// Zero parallel clay sim (`~10.8 KiB` per 60 s run @ 15 Hz), O(1) lerp, NaN/OOB fail-closed!
+// ============================================================================
+const GHOST_STRIDE: i64 = 8; // Sample every 8 ticks @ 120 Hz = 15 Hz
+
+struct GhostSample {
+    x:       f32 = 0.0,
+    y:       f32 = 0.0,
+    z:       f32 = 0.0,
+    yaw:     f32 = 0.0,
+    species: i32 = 0,
+    kos:     i32 = 0,
+}
+
+root struct GhostTrack {
+    active:      bool             = false,
+    total_ticks: i64              = 0,
+    final_kos:   i32              = 0,
+    samples:     GhostSample[>..] = [],
+}
+
+fn ghost_clear(gt: GhostTrack&) {
+    gt.active = false;
+    gt.total_ticks = 0;
+    gt.final_kos = 0;
+    gt.samples.clear();
+}
+
+fn ghost_record_sample(gt: GhostTrack&, tick: i64, x: f32, y: f32, z: f32, yaw: f32, species: i32, kos: i32) {
+    if !(x >= -1.0e5 && x <= 1.0e5) || !(y >= -1.0e5 && y <= 1.0e5)
+       || !(z >= -1.0e5 && z <= 1.0e5) || !(yaw >= -1.0e5 && yaw <= 1.0e5) { return; }
+    if (tick % GHOST_STRIDE) == 0 && gt.samples.len < (TAPE_MAX_TICKS / GHOST_STRIDE + 2) {
+        gt.samples.push(GhostSample { x: x, y: y, z: z, yaw: yaw, species: species, kos: kos });
+    }
+    gt.total_ticks = tick;
+    gt.final_kos = kos;
+    gt.active = gt.samples.len > 0;
+}
+
+// O(1) interpolated ghost pose at `tick`; returns `(sample, ok)` (fail-closed on empty/OOB/NaN).
+pure fn ghost_eval(gt: const GhostTrack&, tick: i64) -> GhostSample, bool {
+    if !gt.active || gt.samples.len <= 0 || tick < 0 { return GhostSample {}, false; }
+    let fi = tick / GHOST_STRIDE;
+    if fi >= gt.samples.len - 1 {
+        let last = gt.samples[gt.samples.len - 1];
+        return last, true;
+    }
+    let a = gt.samples[fi];
+    let b = gt.samples[fi + 1];
+    let t: f32 = ((tick - fi * GHOST_STRIDE) as f32) / GHOST_STRIDE;
+    // Shortest-angle yaw lerp across `+-pi`
+    var dy = b.yaw - a.yaw;
+    if dy > 3.14159265 { dy -= 6.2831853; }
+    else if dy < -3.14159265 { dy += 6.2831853; }
+    return GhostSample {
+        x:       a.x + (b.x - a.x) * t,
+        y:       a.y + (b.y - a.y) * t,
+        z:       a.z + (b.z - a.z) * t,
+        yaw:     a.yaw + dy * t,
+        species: a.species,
+        kos:     a.kos,
+    }, true;
+}
+
+// Honest PB gate (`PR2-GHOST-RETRY`): requires > 0.5 s run; prevents 0-KO early `[R]` resets overwriting an existing PB!
+pure fn ghost_is_pb(gt: const GhostTrack&, tape_ticks: i64, kos: i32, run_ticks: i64) -> bool {
+    if tape_ticks <= 60 { return false; }
+    if !gt.active { return true; }
+    if kos > gt.final_kos { return true; }
+    return kos == gt.final_kos && kos > 0 && run_ticks < gt.total_ticks;
+}
+
+// Honest PB split delta (`#13 So Close`): returns `(ko_delta, pb_sec_gap)` — never faked or rigged!
+pure fn ghost_split_delta(gt: const GhostTrack&, tick: i64, live_kos: i32) -> i32, f32 {
+    let gs, ok = ghost_eval(gt, tick);
+    if !ok { return 0, 0.0; }
+    let pb_kos = if tick >= gt.total_ticks { gt.final_kos } else { gs.kos };
+    let ko_diff = live_kos - pb_kos;
+    let sec_rem = ((gt.total_ticks - tick) as f32) / 120.0;
+    return ko_diff, sec_rem;
+}

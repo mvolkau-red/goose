@@ -12,16 +12,20 @@ import render_gpu;
 import shinkai_weights;
 import ui_menu;
 
-fn draw_hud_labels(fb: u32[:], w: i64, h: i64, st: const sim::ForkySim&, fps: i64) {
+fn draw_hud_labels(fb: u32[:], w: i64, h: i64, st: const sim::ForkySim&, gt: const gfork_ui::GhostTrack&, fps: i64, rec_on: bool) {
     let sc: i64 = if w >= 1200 { 2 } else { 1 };
     let clues_n = ((st.clues_found & 1) + ((st.clues_found >> 1) & 1) + ((st.clues_found >> 2) & 1)) as! i64;
     let nn_tag = if st.nn_mode == 0 { "NN:OFF[C]" }
                  else if st.nn_mode == 2 { "NN:H16R2[C]" }
                  else if st.nn_mode == 3 { "W2:LUT9[C]" }
                  else { "NN:H16R1[C]" };
+    let combo_s = if st.feel.combo >= 2 { str("  |  x", st.feel.combo) } else { str("") };
+    let kd, _ = gfork_ui::ghost_split_delta(gt, st.tick, st.frags);
+    let pb_s = if gt.active { str("  |  PB:", if kd >= 0 { "+" } else { "" }, kd) } else { str("") };
+    let rec_s = if rec_on { "  |  [REC F5]" } else { "" };
     let bar = str("FORKY-GOOSE  |  FRAGS ", st.frags, "/", sim::MATCH_TARGET,
-                  "  |  FORKS ", st.ammo, "/8  |  CLUES ", clues_n, "/3  |  ",
-                  if st.third_person { "3RD[V]" } else { "1ST[V]" },
+                  "  |  FORKS ", st.ammo, "/8  |  CLUES ", clues_n, "/3", combo_s[..], pb_s[..], rec_s,
+                  "  |  ", if st.third_person { "3RD[V]" } else { "1ST[V]" },
                   "  |  ", nn_tag, "  |  ", fps, " FPS");
     gfork_ui::fill_rect_alpha(fb, w, h, gfork_ui::UiRect { x: 0, y: 0, w: w, h: 12 * sc + 8 }, 12, 34, 72, 148);
     gfork_ui::draw_text_bgra(fb, w, h, 10, 4, sc, bar[..], 0xFFFFF8E4);
@@ -203,7 +207,8 @@ fn main() {
                 dumped += 1;
             }
             let fps_est = if e2e > 0.1 { (1000.0 / e2e) as! i64 } else { 60 };
-            draw_hud_labels(host_fb[..], w, h, st, fps_est);
+            let no_gt = gfork_ui::GhostTrack {};
+            draw_hud_labels(host_fb[..], w, h, st, no_gt, fps_est, false);
 
             if f == menu_f && start_menu_png.len > 0 {
                 var mfb: u32[>..] = []; mfb.resize(w * h, 0);
@@ -243,9 +248,11 @@ fn main() {
     var synth = gfork_win::ProcSynth {};
     gfork_win::synth_init(synth, 7077, 0.16, 0.08, 1.2);
     var aud_pcm: i16[960] = [0; 960];
-    var prev_honks: i64 = st.honks_cast;
-    var prev_forks: i64 = st.forks_fired;
-    var prev_stuck: i64 = st.forks_stuck;
+    var tape = gfork_ui::ReplayTape {};
+    var ghost = gfork_ui::GhostTrack {};
+    var rec_on = false;
+    var tape_ok = true;
+    sim::forky_tape_begin(tape, 7077, 0, menu.difficulty as! i32, menu.bot_count as! i32);
 
     var wi = gfork_win::WinInput {};
     var prev_ns = clock_ns();
@@ -280,6 +287,22 @@ fn main() {
                     st.nn_mode = (st.nn_mode + 1) % 4;
                     menu.nn_mode = st.nn_mode;
                 }
+                if (wi.hotkeys & gfork_win::HK_RECORD) != 0 {
+                    if !rec_on {
+                        sim::sim_init(st, 7077, 0, menu.difficulty as! i32, menu.bot_count as! i32);
+                        st.third_person = menu.third_person;
+                        st.outlines_on  = menu.outlines_on;
+                        st.nn_mode      = clamp(menu.nn_mode as! i32, 0, 3);
+                        sim::forky_tape_begin(tape, 7077, 0, menu.difficulty as! i32, menu.bot_count as! i32);
+                        rec_on = true; tape_ok = true; acc_sec = 0.0;
+                    } else {
+                        rec_on = false;
+                        let _ = gfork_ui::tape_save("forky_goose_match.grec", tape);
+                        if gfork_ui::ghost_is_pb(ghost, tape.ticks.len, st.frags, st.tick) {
+                            sim::forky_bake_ghost(tape, ghost);
+                        }
+                    }
+                }
                 var inp = sim::PlayerInput {
                     fwd:     (if (wi.keys & gfork_win::KEY_W) != 0 { 1.0 } else { 0.0 })
                            - (if (wi.keys & gfork_win::KEY_S) != 0 { 1.0 } else { 0.0 }),
@@ -295,12 +318,21 @@ fn main() {
                 acc_sec = min(acc_sec + dt, sim::DT * 6.0);
                 var sub: i64 = 0;
                 while acc_sec >= sim::DT && sub < 6 {
-                    sim::sim_step(st, inp);
+                    let step_in = if tape_ok && tape.ticks.len < gfork_ui::TAPE_MAX_TICKS { sim::forky_record_input(tape, inp) } else { inp };
+                    sim::sim_step(st, step_in);
                     inp.yaw_d = 0.0; inp.pitch_d = 0.0; inp.reload = false;
                     acc_sec -= sim::DT;
                     sub += 1;
                 }
+                if rec_on && tape.ticks.len >= gfork_ui::TAPE_MAX_TICKS {
+                    rec_on = false;
+                    let _ = gfork_ui::tape_save("forky_goose_match.grec", tape);
+                }
                 if st.match_over {
+                    if rec_on { rec_on = false; let _ = gfork_ui::tape_save("forky_goose_match.grec", tape); }
+                    if gfork_ui::ghost_is_pb(ghost, tape.ticks.len, st.frags, st.tick) {
+                        sim::forky_bake_ghost(tape, ghost);
+                    }
                     menu.screen = ui_menu::SCREEN_END;
                     if is_captured { gfork_win::set_capture(win, 0); is_captured = false; }
                 }
@@ -309,8 +341,18 @@ fn main() {
             if is_captured { gfork_win::set_capture(win, 0); is_captured = false; }
             ui_menu::handle_input(menu, w, h, wi.mx, wi.my, click_l, wi.nav);
             if menu.want_quit { break; }
+            if menu.screen == ui_menu::SCREEN_END && (wi.hotkeys & gfork_win::HK_RESET_ARENA) != 0 {
+                menu.want_restart = true;
+            }
             if menu.want_start || menu.want_restart {
+                if rec_on && tape.ticks.len > 0 { let _ = gfork_ui::tape_save("forky_goose_match.grec", tape); }
+                if gfork_ui::ghost_is_pb(ghost, tape.ticks.len, st.frags, st.tick) {
+                    sim::forky_bake_ghost(tape, ghost);
+                }
                 sim::sim_init(st, 7077, 0, menu.difficulty as! i32, menu.bot_count as! i32);
+                sim::forky_tape_begin(tape, 7077, 0, menu.difficulty as! i32, menu.bot_count as! i32);
+                rec_on = false;
+                tape_ok = true;
                 st.third_person = menu.third_person;
                 st.outlines_on  = menu.outlines_on;
                 st.nn_mode      = clamp(menu.nn_mode as! i32, 0, 3);
@@ -319,8 +361,15 @@ fn main() {
                 gfork_win::set_capture(win, 1); is_captured = true;
             } else if menu.want_resume {
                 let prev_bc = st.bot_count;
+                let prev_df = st.difficulty;
                 st.difficulty   = clamp(menu.difficulty as! i32, 0, 2);
                 st.bot_count    = clamp(menu.bot_count as! i32, 1, sim::MAX_BOTS as! i32);
+                if st.difficulty != prev_df || st.bot_count != prev_bc {
+                    if rec_on && tape.ticks.len > 0 { let _ = gfork_ui::tape_save("forky_goose_match.grec", tape); }
+                    rec_on = false;
+                    tape_ok = false;
+                    tape.ticks.clear();
+                }
                 for bi in prev_bc..st.bot_count { if !st.bots[bi].alive { sim::spawn_bot(st, bi); } }
                 for bi in st.bot_count..sim::MAX_BOTS { st.bots[bi].alive = false; }
                 st.third_person = menu.third_person;
@@ -341,17 +390,18 @@ fn main() {
                 ctx, k_scene, k_nn1, k_nn2, k_post, d_sky, d_scene, d_col, d_gbuf, d_wts, d_delta, d_fb,
                 st, w, h, nn_scale_div, scene_f[..], host_fb[..]);
         }
-        draw_hud_labels(host_fb[..], w, h, st, smooth_fps as! i64);
+        draw_hud_labels(host_fb[..], w, h, st, ghost, smooth_fps as! i64, rec_on);
         if menu.screen != ui_menu::SCREEN_PLAY {
             ui_menu::render_overlay(host_fb[..], w, h, menu, st.frags, st.deaths, sim::MATCH_TARGET, st.clues_found);
         }
-        if st.honks_cast > prev_honks { gfork_win::synth_trigger(synth, gfork_win::SFX_HONK, 0.85, 0.0, 1.0); }
-        prev_honks = st.honks_cast;
-        if st.forks_fired > prev_forks { gfork_win::synth_trigger(synth, gfork_win::SFX_FORK_CLANG, 0.45, 0.25, 1.18); }
-        prev_forks = st.forks_fired;
-        if st.forks_stuck > prev_stuck { gfork_win::synth_trigger(synth, gfork_win::SFX_FORK_CLANG, 0.72, -0.2, 0.92); }
-        prev_stuck = st.forks_stuck;
+        for si in 0..(st.feel.sfx_n as i64) {
+            let ev = st.feel.sfx_q[si];
+            gfork_win::synth_trigger(synth, ev.kind, ev.gain, ev.pan, ev.pitch);
+        }
+        st.feel.sfx_n = 0;
+        synth.wind_gain = 0.14 - st.feel.tension * 0.06;
         gfork_win::audio_pump(ah, synth, aud_pcm[..]);
         let _ = gfork_win::present_bgra(win, host_fb[..], w as! i32, h as! i32);
     }
+    if rec_on && tape.ticks.len > 0 { let _ = gfork_ui::tape_save("forky_goose_match.grec", tape); }
 }

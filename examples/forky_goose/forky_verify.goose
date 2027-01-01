@@ -12,6 +12,7 @@
 import std, math, time, blake3, gpu, gfork_ml, gfork_prism, gfork_opt;
 import gfork_ui from "../../packages/gfork_ui";
 import gfork_gfx from "../../packages/gfork_gfx";
+import gfork_win from "../../packages/gfork_win";
 import sim;
 import shinkai_weights;
 import render_gpu;
@@ -449,6 +450,45 @@ fn main() {
     let jump_gain = sj.max_y - y0;
     assert(jump_gain >= 2.2);
     print("GATE_WING_FLAP_JUMP: ok=true gain_m=", jump_gain);
+
+    // 2B. `PR2-FEEL-TIMING` + `PR2-CLAY-COLLIDE` + `PR2-GHOST-RETRY` + Instant Retry (`< 1 ms`) on FORKY-GOOSE!
+    assert(s1.telegraphs >= 1);
+    let tr0 = clock_ns();
+    var sf = sim::ForkySim {};
+    for _ in 0..10 { sim::sim_init(sf, 7077, 0, 1, 5); }
+    let forky_reset_ms = ((clock_ns() - tr0) / 1000000.0) / 10.0;
+    assert(forky_reset_ms < 2.0);
+    // Perfect-Parry Honk (`2.5x` super-reflect + 3-tick hitstop) + Stuck-Fork Pluck + Ammo Retrieval!
+    sf.forks[0] = sim::ForkProj { active: true, owner: 0, x: sf.px + 1.8, y: sf.py + 1.0, z: sf.pz, vx: -12.0, vy: 0.0, vz: 0.0, age: 0.1 };
+    sf.stuck[0] = sim::StuckFork { active: true, x: sf.px + 3.0, y: sf.py + 0.5, z: sf.pz, dx: 0.0, dy: 1.0, dz: 0.0, twang: 0.5 };
+    sf.honk_cd = 0.0;
+    let in_honk = sim::PlayerInput { honk: true, .. };
+    sim::sim_step(sf, in_honk);
+    assert(sf.forks[0].owner < 0 && sf.feel.perfect_parries == 1 && sf.feel.hitstop_ticks == gfork_ui::HITSTOP_TICKS);
+    assert(!sf.stuck[0].active && sf.reactions_hit >= 1); // Stuck fork plucked back into flight!
+    // Retrievable stuck fork restores ammo & clears reload_t (#8 One Resource Two Uses)
+    sf.feel.hitstop_ticks = 0;
+    sf.ammo = 5;
+    sf.reload_t = 0.5;
+    sf.stuck[1] = sim::StuckFork { active: true, x: sf.px + 0.5, y: sf.py + 0.4, z: sf.pz, dx: 0.0, dy: 1.0, dz: 0.0, twang: 0.2 };
+    let in_idle = sim::PlayerInput {};
+    sim::sim_step(sf, in_idle);
+    assert(sf.ammo == 6 && sf.reload_t == 0.0 && !sf.stuck[1].active);
+    // Shared `gfork_ui::ReplayTape` + `15 Hz` `GhostTrack` parity (3/3 playable pilots!)
+    var ftape = gfork_ui::ReplayTape {};
+    sim::forky_tape_begin(ftape, 7077, 0, 1, 3);
+    sim::sim_init(sf, 7077, 0, 1, 3);
+    for t in 0..96 {
+        let in_run = sim::PlayerInput { fwd: 0.8, strafe: if t < 48 { 0.3 } else { -0.3 }, .. };
+        let r_in = sim::forky_record_input(ftape, in_run);
+        sim::sim_step(sf, r_in);
+    }
+    var fgt = gfork_ui::GhostTrack {};
+    sim::forky_bake_ghost(ftape, fgt);
+    let fgs, fgok = gfork_ui::ghost_eval(fgt, 96);
+    assert(fgok && abs(fgs.x - sf.px) < 0.05 && abs(fgs.z - sf.pz) < 0.05);
+    print("GATE_FORKY_FEEL_GHOST_COLLIDE: ok=true reset_ms=", forky_reset_ms,
+          " telegraphs=", s1.telegraphs, " parries=", sf.feel.perfect_parries, " ghost_samples=", fgt.samples.len);
 
     // 3. Live 4-Pass Vulkan GPU Render (`TinyMLP H=16` R=1/2 + Spectral I12 + Determinism!)
     let ctx, ok_gpu = gfork_gfx::open_vulkan_or_best();

@@ -5,6 +5,8 @@
 namespace sim;
 
 import std, math, blake3, gfork_ml;
+import gfork_ui from "../../packages/gfork_ui";
+import gfork_win from "../../packages/gfork_win";
 import world;
 
 // Coordinated Goose Squad Tactics (`gfork_ml::SquadTrmBrain`)
@@ -58,6 +60,7 @@ struct GooseBot {
     honk_t:     f32  = 0.0,
     hit_flash:  f32  = 0.0,
     fire_cd:    f32  = 0.6,
+    windup_t:   f32  = 0.0,  // 0.25 s AI pre-throw telegraph (#9 Telegraphed Danger!)
     strafe_dir: f32  = 1.0,
     ai_timer:   f32  = 0.0,
     react_cd:   f32  = 0.0,
@@ -131,6 +134,9 @@ struct ForkySim {
     forks_stuck:  i32                   = 0,
     honks_cast:   i32                   = 0,
     clues_found:  u32                   = 0,    // bit0=sky, bit1=tree, bit2=puddle
+    telegraphs:   i32                   = 0,
+    reactions_hit: i32                  = 0,
+    feel:         gfork_ui::FeelState   = gfork_ui::FeelState {},
 
     // Player goose state (Snow-White Goose!)
     px:           f32                   = -4.0,
@@ -262,6 +268,9 @@ fn sim_init(st: ForkySim&, seed: u64, scene_id: i32, difficulty: i32, bot_count:
     st.forks_stuck = 0;
     st.honks_cast = 0;
     st.clues_found = 0;
+    st.telegraphs = 0;
+    st.reactions_hit = 0;
+    gfork_ui::feel_reset(st.feel);
 
     world::fill_trees(st.trees[..]);
     world::fill_puddles(st.puddles[..]);
@@ -459,13 +468,43 @@ pure fn build_bot_features(st: const ForkySim&, bi: i64, p_hspd: f32, fork_near:
         clamp(p_hspd / 9.2, 0.0, 1.5),
         if st.on_ground { 0.0 } else { 1.0 },
         if (bi % 2) == 0 { 1.0 } else { -1.0 },
-        (st.difficulty - 1) * 0.5,
+        gfork_ui::feel_spam_score(st.feel),
     ];
+}
+
+// Active player fork parry/deflect check: runs on Honk press (`allow_normal=true`) AND across the full
+// `100 ms` (`parry_t > 0`) window (`allow_normal=false`), requiring strictly approaching closing speed!
+fn check_fork_parry(st: ForkySim&, puddle_boost: f32, allow_normal: bool) {
+    var parried = false;
+    for fi in 0..MAX_FORKS {
+        if !st.forks[fi].active || st.forks[fi].owner < 0 { continue; }
+        let dx = st.forks[fi].x - st.px;
+        let dy = st.forks[fi].y - (st.py + 1.0);
+        let dz = st.forks[fi].z - st.pz;
+        let dist = sqrt(dx * dx + dy * dy + dz * dz);
+        let closing = -(dx * st.forks[fi].vx + dy * st.forks[fi].vy + dz * st.forks[fi].vz) / max(0.01, dist);
+        let pt = gfork_ui::feel_check_parry(st.feel.parry_t, dist, closing);
+        if (pt == 2 || (allow_normal && pt == 1)) && dist > 0.01 {
+            let spd_out: f32 = (if pt == 2 { 38.0 } else { 28.0 }) * puddle_boost;
+            let inv = spd_out / dist;
+            st.forks[fi].vx = dx * inv;
+            st.forks[fi].vy = abs(dy * inv) + 4.0;
+            st.forks[fi].vz = dz * inv;
+            st.forks[fi].owner = -2; // Distinct parried/plucked fork source (`< 0` = player-owned!)
+            if pt == 2 { parried = true; }
+        }
+    }
+    if parried {
+        let pit = gfork_ui::feel_on_hit(st.feel, 10, true);
+        st.honk_cd *= 0.35;
+        gfork_ui::feel_push_sfx(st.feel, gfork_win::SFX_CHIME, 0.90, 0.0, pit);
+    }
 }
 
 fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
     st.tick += 1;
     st.sim_time = st.tick * DT;
+    if gfork_ui::feel_tick(st.feel, DT) { return; }
 
     // Periodic ambient summer raindrop ripples in the 5 puddles!
     if (st.tick % 42) == 0 {
@@ -588,30 +627,72 @@ fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
             let adx = tx - mx; let ady = ty - my; let adz = tz - mz;
             let al = max(0.001, sqrt(adx * adx + ady * ady + adz * adz));
             spawn_fork(st, -1, mx, my, mz, adx / al, ady / al, adz / al);
+            gfork_ui::feel_push_sfx(st.feel, gfork_win::SFX_FORK_CLANG, 0.45, 0.20, 1.18);
             if st.ammo == 0 { st.reload_t = 0.75; }
         }
     }
 
-    // 3. Expressive Goose HONK (`[E]` / RMB) — shockwave deflects enemy forks + discovers nearby clues!
+    // 3. Expressive Goose HONK (`[E]` / RMB) — 100 ms Perfect-Parry (#4) + Puddle Splash & Stuck-Fork Pluck (#20)!
     if inp.honk && st.honk_cd <= 0.0 {
         st.honk_t = 1.0;
         st.honk_cd = 1.15;
+        st.feel.parry_t = gfork_ui::PARRY_WINDOW_SEC;
         st.wing_flap = max(st.wing_flap, 0.75);
         emit_honk(st, st.px, st.py + 1.05, st.pz);
+        gfork_ui::feel_push_sfx(st.feel, gfork_win::SFX_HONK, 0.85, 0.0, 1.0);
         check_clue_discovery(st);
-        // Deflect incoming enemy forks within 5.5 m!
-        for fi in 0..MAX_FORKS {
-            if st.forks[fi].active && st.forks[fi].owner >= 0 {
-                let dx = st.forks[fi].x - st.px;
-                let dy = st.forks[fi].y - (st.py + 1.0);
-                let dz = st.forks[fi].z - st.pz;
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 < 30.25 && d2 > 0.01 {
-                    let inv = 28.0 / sqrt(d2);
-                    st.forks[fi].vx = dx * inv;
-                    st.forks[fi].vy = abs(dy * inv) + 4.0;
-                    st.forks[fi].vz = dz * inv;
-                    st.forks[fi].owner = -1; // Reflected back at bots!
+        // Colliding System (#20): HONK + PUDDLE -> giant radial spray ripple & knockback boost!
+        var puddle_boost: f32 = 1.0;
+        for pi in 0..world::MAX_PUDDLES {
+            let pd = st.puddles[pi];
+            let dx = st.px - pd.x; let dz = st.pz - pd.z;
+            if dx * dx + dz * dz < (pd.rx + 1.2) * (pd.rx + 1.2) {
+                let peff, pmul = gfork_ui::tag_react_lookup(gfork_ui::TAG_SONIC, gfork_ui::TAG_WATER);
+                if peff == gfork_ui::REACT_SPLASH_WAVE {
+                    puddle_boost = pmul;
+                    st.reactions_hit += 1;
+                    emit_ripple(st, st.px, st.pz, 2.0);
+                    gfork_ui::feel_push_sfx(st.feel, gfork_win::SFX_SPLASH, 0.82, 0.0, 1.08);
+                    break;
+                }
+            }
+        }
+        check_fork_parry(st, puddle_boost, true);
+        // Colliding System (#20): HONK + STUCK_FORK -> plucks nearby vibrating stuck forks back into flight!
+        let pl_eff, pl_mul = gfork_ui::tag_react_lookup(gfork_ui::TAG_SONIC, gfork_ui::TAG_STUCK_FORK);
+        if pl_eff == gfork_ui::REACT_PLUCK_FORK {
+            for si in 0..MAX_STUCK {
+                if !st.stuck[si].active { continue; }
+                let dx = st.stuck[si].x - st.px; let dz = st.stuck[si].z - st.pz;
+                if dx * dx + dz * dz < 36.0 {
+                    let fx = st.stuck[si].x; let fy = st.stuck[si].y + 0.35; let fz = st.stuck[si].z;
+                    st.stuck[si].active = false;
+                    let dlen = max(0.01, sqrt(dx * dx + dz * dz));
+                    spawn_fork(st, -2, fx, fy, fz, (dx / dlen) * pl_mul, 0.16, (dz / dlen) * pl_mul);
+                    st.reactions_hit += 1;
+                    gfork_ui::feel_push_sfx(st.feel, gfork_win::SFX_FORK_CLANG, 0.72,
+                        gfork_ui::feel_spatial_pan(st.px, st.pz, st.pyaw, fx, fz), 1.35);
+                    break;
+                }
+            }
+        }
+    } else if st.feel.parry_t > 0.0 {
+        check_fork_parry(st, 1.0, false);
+    }
+    // Colliding System (#8 One Resource Two Uses): running over a reachable stuck fork retrieves it as live ammo!
+    if st.ammo < 8 {
+        let rt_eff, _ = gfork_ui::tag_react_lookup(gfork_ui::TAG_ACTOR, gfork_ui::TAG_STUCK_FORK);
+        if rt_eff == gfork_ui::REACT_RETRIEVE_AMMO {
+            for si in 0..MAX_STUCK {
+                if !st.stuck[si].active { continue; }
+                let dx = st.stuck[si].x - st.px; let dz = st.stuck[si].z - st.pz;
+                if dx * dx + dz * dz < 2.56 && abs(st.stuck[si].y - (st.py + 0.6)) < 1.8 {
+                    st.stuck[si].active = false;
+                    st.ammo += 1;
+                    st.reload_t = 0.0;
+                    st.reactions_hit += 1;
+                    gfork_ui::feel_push_sfx(st.feel, gfork_win::SFX_CHIME, 0.55, 0.0, 1.12);
+                    break;
                 }
             }
         }
@@ -691,6 +772,8 @@ fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
             } else if act == ACT_HONK_DEFLECT && st.bots[bi].honk_t <= 0.05 {
                 st.bots[bi].honk_t = 1.0;
                 emit_honk(st, st.bots[bi].x, st.bots[bi].y + 0.95, st.bots[bi].z);
+                gfork_ui::feel_push_sfx(st.feel, gfork_win::SFX_HONK, 0.55,
+                    gfork_ui::feel_spatial_pan(st.px, st.pz, st.pyaw, st.bots[bi].x, st.bots[bi].z), 1.08);
             } else if act == ACT_KITE_SNIPE {
                 st.bots[bi].strafe_dir = -st.bots[bi].strafe_dir;
             }
@@ -735,24 +818,34 @@ fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
             st.bots[bi].step_cd = 0.35;
         }
 
-        // Bot throws a big silver fork!
-        if st.bots[bi].fire_cd <= 0.0 && dist < 30.0 && !st.match_over {
-            st.bots[bi].fire_cd = bot_cd_base + rand01(st) * 0.65;
-            st.bots[bi].wing_flap = max(st.bots[bi].wing_flap, 0.65);
-            let spread: f32 = if st.difficulty == 0 { 0.14 } else if st.difficulty == 2 { 0.04 } else { 0.08 };
-            let jitter_x = (rand01(st) * 2.0 - 1.0) * spread;
-            let jitter_y = (rand01(st) * 2.0 - 1.0) * spread * 0.5;
-            let aim_y = (st.py + 0.85) - (st.bots[bi].y + 0.88);
-            let ad = max(0.001, sqrt(to_px * to_px + aim_y * aim_y + to_pz * to_pz));
-            let fdx = to_px / ad + jitter_x;
-            let fdy = aim_y / ad + jitter_y;
-            let fdz = to_pz / ad;
-            let fl = max(0.001, sqrt(fdx * fdx + fdy * fdy + fdz * fdz));
-            spawn_fork(st, bi,
-                       st.bots[bi].x + (fdx / fl) * 0.85,
-                       st.bots[bi].y + 0.92,
-                       st.bots[bi].z + (fdz / fl) * 0.85,
-                       fdx / fl, fdy / fl, fdz / fl);
+        // Readable 0.25 s AI Telegraph Wind-Up (#9) before throwing a big silver fork!
+        if st.bots[bi].windup_t > 0.0 {
+            st.bots[bi].windup_t -= DT;
+            if st.bots[bi].windup_t <= 0.0 && !st.match_over {
+                st.bots[bi].windup_t = 0.0;
+                st.bots[bi].fire_cd = bot_cd_base + rand01(st) * 0.65;
+                st.bots[bi].wing_flap = max(st.bots[bi].wing_flap, 0.65);
+                let spread: f32 = if st.difficulty == 0 { 0.14 } else if st.difficulty == 2 { 0.04 } else { 0.08 };
+                let jitter_x = (rand01(st) * 2.0 - 1.0) * spread;
+                let jitter_y = (rand01(st) * 2.0 - 1.0) * spread * 0.5;
+                let aim_y = (st.py + 0.85) - (st.bots[bi].y + 0.88);
+                let ad = max(0.001, sqrt(to_px * to_px + aim_y * aim_y + to_pz * to_pz));
+                let fdx = to_px / ad + jitter_x;
+                let fdy = aim_y / ad + jitter_y;
+                let fdz = to_pz / ad;
+                let fl = max(0.001, sqrt(fdx * fdx + fdy * fdy + fdz * fdz));
+                spawn_fork(st, bi,
+                           st.bots[bi].x + (fdx / fl) * 0.85,
+                           st.bots[bi].y + 0.92,
+                           st.bots[bi].z + (fdz / fl) * 0.85,
+                           fdx / fl, fdy / fl, fdz / fl);
+            }
+        } else if st.bots[bi].fire_cd <= 0.0 && dist < 30.0 && !st.match_over {
+            st.bots[bi].windup_t = gfork_ui::WINDUP_MIN_SEC;
+            st.bots[bi].wing_flap = max(st.bots[bi].wing_flap, 0.85);
+            st.telegraphs += 1;
+            gfork_ui::feel_push_sfx(st.feel, gfork_win::SFX_WINDUP, 0.32,
+                gfork_ui::feel_spatial_pan(st.px, st.pz, st.pyaw, st.bots[bi].x, st.bots[bi].z), 1.05);
         }
     }
 
@@ -788,6 +881,10 @@ fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
                 emit_feathers(st, nx, ny, nz, st.bots[bi].plumage);
                 if st.forks[fi].owner < 0 {
                     st.hit_confirm = 1.0;
+                    let act_id: i32 = if st.forks[fi].owner == -2 { 2 } else { 1 };
+                    let pit = gfork_ui::feel_on_hit(st.feel, act_id, false);
+                    gfork_ui::feel_push_sfx(st.feel, gfork_win::SFX_CHIME, 0.72,
+                        gfork_ui::feel_spatial_pan(st.px, st.pz, st.pyaw, nx, nz), pit);
                     let fb_feat = build_bot_features(st, bi, p_hspd, 1.0);
                     let reward = if st.bots[bi].hp < 45.0 { ACT_KITE_SNIPE } else { ACT_HONK_DEFLECT };
                     gfork_ml::squad_trm_observe(st.brain, fb_feat, reward);
@@ -855,6 +952,8 @@ fn sim_step(st: ForkySim&, inp: const PlayerInput&) {
             } else {
                 check_puddle_splash(st, nx, fgy, nz, 1.15);
                 emit_stuck_fork(st, nx, max(ny, fgy), nz, st.forks[fi].vx / vl, st.forks[fi].vy / vl, st.forks[fi].vz / vl);
+                gfork_ui::feel_push_sfx(st.feel, gfork_win::SFX_FORK_CLANG, 0.62,
+                    gfork_ui::feel_spatial_pan(st.px, st.pz, st.pyaw, nx, nz), 0.92);
             }
             st.forks[fi].active = false;
         }
@@ -912,4 +1011,49 @@ fn sim_digest(st: const ForkySim&) -> u64 {
     var out: u64 = 0;
     for i in 0..8 { out |= (h[i] as u64) << ((i * 8) as! u64); }
     return out;
+}
+
+// Shared `gfork_ui::ReplayTape` & `15 Hz` `GhostTrack` parity (`FKGR` magic, 3/3 playable pilots!)
+const FORKY_TAPE_M0: u8 = 'F';
+const FORKY_TAPE_M1: u8 = 'K';
+const FORKY_TAPE_M2: u8 = 'G';
+const FORKY_TAPE_M3: u8 = 'R';
+
+fn forky_tape_begin(tape: gfork_ui::ReplayTape&, seed: u64, scene_id: i32, diff: i32, bots: i32) {
+    gfork_ui::tape_begin(tape, FORKY_TAPE_M0, FORKY_TAPE_M1, FORKY_TAPE_M2, FORKY_TAPE_M3, seed,
+                         scene_id as! u32, diff as! u32, bots as! u32, 0);
+}
+
+pure fn forky_unpack_tick(tk: const gfork_ui::TapeTick&) -> PlayerInput = PlayerInput {
+    fwd:     gfork_ui::tape_dequant_f32(tk.fwd_q),
+    strafe:  gfork_ui::tape_dequant_f32(tk.strafe_q),
+    yaw_d:   gfork_ui::tape_dequant_f32(tk.yaw_q),
+    pitch_d: gfork_ui::tape_dequant_f32(tk.pitch_q),
+    jump:    (tk.flags & 1) != 0,
+    fire:    (tk.flags & 2) != 0,
+    honk:    (tk.flags & 4) != 0,
+    reload:  (tk.flags & 8) != 0,
+};
+
+fn forky_record_input(tape: gfork_ui::ReplayTape&, inp: const PlayerInput&) -> PlayerInput {
+    var fl: u32 = 0;
+    if inp.jump   { fl |= 1; }
+    if inp.fire   { fl |= 2; }
+    if inp.honk   { fl |= 4; }
+    if inp.reload { fl |= 8; }
+    let tk = gfork_ui::tape_push(tape, inp.fwd, inp.strafe, inp.yaw_d, inp.pitch_d, fl);
+    return forky_unpack_tick(tk);
+}
+
+fn forky_bake_ghost(tape: const gfork_ui::ReplayTape&, gt: gfork_ui::GhostTrack&) {
+    gfork_ui::ghost_clear(gt);
+    if tape.ticks.len <= 0 { return; }
+    var gst = ForkySim {};
+    sim_init(gst, tape.seed, tape.meta0 as! i32, tape.meta1 as! i32, tape.meta2 as! i32);
+    for i in 0..tape.ticks.len {
+        gfork_ui::ghost_record_sample(gt, gst.tick, gst.px, gst.py, gst.pz, gst.pyaw, 0, gst.frags);
+        let uin = forky_unpack_tick(tape.ticks[i]);
+        sim_step(gst, uin);
+    }
+    gfork_ui::ghost_record_sample(gt, gst.tick, gst.px, gst.py, gst.pz, gst.pyaw, 0, gst.frags);
 }

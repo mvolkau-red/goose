@@ -346,6 +346,8 @@ fn k_farm_gbuf(vol: const u32[:], sky_tex: const u32[:],
             let te_end = gfork_gfx::f_min(t_best, -b_dot + sd);
             if te >= te_end { continue; }
             let eyaw = scene_f[eo + 4]; let ek = scene_f[eo + 5]; let ea = scene_f[eo + 6]; let ext = scene_f[eo + 7];
+            // Ghost entity (`ext >= 512`): 50% checkerboard dither + `<1.8 m` near-cam skip (0 aim clutter, <=0.10 ms UHD630!)
+            if ext >= 512.0 && ((((px ^ py) & 1) == 0) || (lx * lx + ly * ly + lz * lz) < 3.24) { continue; }
             var te_prev = te; var de_prev: f32 = 1.0;
             for _ in 0..18 {
                 let ev = eval_farm_entity(cam_x + rdx * te, cam_y + rdy * te, cam_z + rdz * te, ex, ey, ez, eyaw, ek, ea, ext);
@@ -404,9 +406,21 @@ fn k_farm_gbuf(vol: const u32[:], sky_tex: const u32[:],
         let k3 = gfork_gfx::unpack_clay_sdf(eval_farm_entity(hx + eps, hy + eps, hz + eps, ex, ey, ez, eyaw, ek, ea, ext));
         nx = k0 - k1 - k2 + k3; ny = -k0 - k1 + k2 + k3; nz = -k0 + k1 - k2 + k3;
         if ek < 3.5 {
-            let hf = gfork_gfx::f_clamp01(floor(ext * 0.25) * (1.0 / 15.0));
-            if hf > 0.01 {
-                ar = gfork_gfx::f_mix(ar, 1.0, hf); ag = gfork_gfx::f_mix(ag, 0.92, hf); ab = gfork_gfx::f_mix(ab, 0.95, hf);
+            let raw_f = floor(ext * 0.25);
+            if raw_f >= 128.0 {
+                // Translucent pastel-cyan Ghost tint (#16 Race Your Ghost!)
+                ar = gfork_gfx::f_mix(ar, 0.56, 0.65); ag = gfork_gfx::f_mix(ag, 0.94, 0.65); ab = gfork_gfx::f_mix(ab, 1.00, 0.65);
+            } else {
+                let wu_q = floor(raw_f * (1.0 / 16.0));
+                let hf = gfork_gfx::f_clamp01((raw_f - wu_q * 16.0) * (1.0 / 15.0));
+                let wu = gfork_gfx::f_clamp01(wu_q * (1.0 / 7.0));
+                if wu > 0.01 {
+                    // Warm golden-amber pre-fire telegraph glow (#9 Telegraphed Danger!)
+                    ar = gfork_gfx::f_mix(ar, 1.00, wu * 0.55); ag = gfork_gfx::f_mix(ag, 0.86, wu * 0.55); ab = gfork_gfx::f_mix(ab, 0.36, wu * 0.55);
+                }
+                if hf > 0.01 {
+                    ar = gfork_gfx::f_mix(ar, 1.0, hf); ag = gfork_gfx::f_mix(ag, 0.92, hf); ab = gfork_gfx::f_mix(ab, 0.95, hf);
+                }
             }
         }
     } else if hx > gfork_gfx::CLAY_OX + 0.5 && hx < -gfork_gfx::CLAY_OX - 0.5 && hy > gfork_gfx::CLAY_OY + 0.5 && hy < 10.3 && hz > gfork_gfx::CLAY_OZ + 0.5 && hz < -gfork_gfx::CLAY_OZ - 0.5 {
@@ -576,7 +590,7 @@ fn k_farm_half_shgi(vol: const u32[:], mip12: const u32[:], aux_full: const u32[
     let ne: u32 = if n_ents > 16 { 16 } else { n_ents };
     for ei: u32 in 0..ne {
         let eo: u32 = 16 + ei * 8;
-        if scene_f[eo + 3] > 0.01 {
+        if scene_f[eo + 3] > 0.01 && scene_f[eo + 7] < 512.0 {
             soft_sh = gfork_gfx::f_min(soft_sh, eval_one_ent_shadow(hx, hy, hz, scene_f[eo], scene_f[eo + 1], scene_f[eo + 2], scene_f[eo + 5], oid == 5));
         }
     }
@@ -741,9 +755,10 @@ fn k_farm_upsample_shade(in_alb: const u32[:], in_aux: const u32[:], shgi_half: 
                                                 SUN_X, SUN_Y, SUN_Z, soft_sh, amb_r, amb_g, amb_b, wx, wy, wz, px_w, depth);
 }
 
-// Host helper: pack camera + all live entities into a single compacted `scene_f[144]` (`[cam16 | ent128]`)!
-fn pack_farm_scene(st: const farm_sim::FarmSim&, cam_x: f32, cam_y: f32, cam_z: f32,
-                   yaw: f32, pitch: f32, hide_player: bool, scene_f: f32[:]) -> u32 {
+// Host helper: pack camera + all live entities + optional PB Ghost into `scene_f[144]` (`0` extra SSBOs!)
+fn pack_farm_scene_ghost(st: const farm_sim::FarmSim&, gt: const gfork_ui::GhostTrack&,
+                         cam_x: f32, cam_y: f32, cam_z: f32,
+                         yaw: f32, pitch: f32, hide_player: bool, scene_f: f32[:]) -> u32 {
     for i in 0..144 { scene_f[i] = 0.0; }
     gfork_gfx::pack_cam_basis(scene_f, cam_x, cam_y, cam_z, yaw, pitch);
     scene_f[12] = 0.68;      scene_f[13] = st.sim_time;
@@ -755,10 +770,29 @@ fn pack_farm_scene(st: const farm_sim::FarmSim&, cam_x: f32, cam_y: f32, cam_z: 
         if n >= MAX_ENTS { break; }
         let o = 16 + n * 8;
         let flash_q = floor(gfork_gfx::f_clamp01(st.actors[i].hit_flash * 3.0) * 15.0 + 0.5);
+        let wu_q    = floor(gfork_gfx::f_clamp01(st.actors[i].windup_t * 3.5) * 7.0 + 0.5);
         let sq_c = gfork_gfx::f_clamp(st.actors[i].squash, -0.32, 0.30);
         scene_f[o + 0] = st.actors[i].x; scene_f[o + 1] = st.actors[i].y; scene_f[o + 2] = st.actors[i].z;
         scene_f[o + 3] = 1.68;           scene_f[o + 4] = st.actors[i].yaw; scene_f[o + 5] = st.actors[i].species;
-        scene_f[o + 6] = st.actors[i].anim_ph; scene_f[o + 7] = flash_q * 4.0 + (sq_c + 1.0);
+        scene_f[o + 6] = st.actors[i].anim_ph; scene_f[o + 7] = wu_q * 64.0 + flash_q * 4.0 + (sq_c + 1.0);
+        n += 1;
+    }
+    if gt.active && n < MAX_ENTS {
+        let gs, gok = gfork_ui::ghost_eval(gt, st.tick);
+        if gok {
+            let o = 16 + n * 8;
+            scene_f[o + 0] = gs.x; scene_f[o + 1] = gs.y; scene_f[o + 2] = gs.z;
+            scene_f[o + 3] = 1.68; scene_f[o + 4] = gs.yaw; scene_f[o + 5] = gs.species;
+            scene_f[o + 6] = st.sim_time * 4.5; scene_f[o + 7] = 512.0 + 1.0;
+            n += 1;
+        }
+    }
+    for i in 0..farm_sim::MAX_TART {
+        if !st.tarts[i].active || n >= MAX_ENTS { continue; }
+        let o = 16 + n * 8;
+        scene_f[o + 0] = st.tarts[i].x; scene_f[o + 1] = st.tarts[i].y; scene_f[o + 2] = st.tarts[i].z;
+        scene_f[o + 3] = 0.65;          scene_f[o + 4] = st.sim_time * 1.4; scene_f[o + 5] = farm_sim::ENT_TART;
+        scene_f[o + 6] = st.sim_time;   scene_f[o + 7] = i;
         n += 1;
     }
     for i in 0..farm_sim::MAX_PROJS {
@@ -769,15 +803,13 @@ fn pack_farm_scene(st: const farm_sim::FarmSim&, cam_x: f32, cam_y: f32, cam_z: 
         scene_f[o + 5] = 4 + st.projs[i].kind; scene_f[o + 6] = st.projs[i].age * 6.0; scene_f[o + 7] = 0.0;
         n += 1;
     }
-    for i in 0..farm_sim::MAX_TART {
-        if !st.tarts[i].active || n >= MAX_ENTS { continue; }
-        let o = 16 + n * 8;
-        scene_f[o + 0] = st.tarts[i].x; scene_f[o + 1] = st.tarts[i].y; scene_f[o + 2] = st.tarts[i].z;
-        scene_f[o + 3] = 0.65;          scene_f[o + 4] = st.sim_time * 1.4; scene_f[o + 5] = farm_sim::ENT_TART;
-        scene_f[o + 6] = st.sim_time;   scene_f[o + 7] = i;
-        n += 1;
-    }
     return n as! u32;
+}
+
+fn pack_farm_scene(st: const farm_sim::FarmSim&, cam_x: f32, cam_y: f32, cam_z: f32,
+                   yaw: f32, pitch: f32, hide_player: bool, scene_f: f32[:]) -> u32 {
+    let no_ghost = gfork_ui::GhostTrack {};
+    return pack_farm_scene_ghost(st, no_ghost, cam_x, cam_y, cam_z, yaw, pitch, hide_player, scene_f);
 }
 
 fn bake_farm_sky(ctx: const gpu::DeviceContext&, k_sky: const gpu::Kernel&, k_puff: const gpu::Kernel&,

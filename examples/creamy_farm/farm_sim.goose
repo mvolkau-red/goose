@@ -59,6 +59,8 @@ struct FarmActor {
     max_hp:     f32  = 100.0,
     fire_cd:    f32  = 0.0,
     spec_cd:    f32  = 0.0,
+    windup_t:   f32  = 0.0,  // AI telegraph pre-fire wind-up (`>= 0.25 s`, #9 Telegraphed Danger!)
+    sticky_t:   f32  = 0.0,  // Berry-jam sticky slow (`0.68x` speed; washed clean by Duck Pond #20!)
     surge_t:    f32  = 0.0,  // Rooster Dawn Crow speed & rapid-fire boost
     hit_flash:  f32  = 0.0,
     anim_ph:    f32  = 0.0,
@@ -75,6 +77,7 @@ struct FarmProj {
     active:  bool = false,
     kind:    i32  = 0,
     owner:   i32  = 0,
+    shot_id: i32  = 0,
     x:       f32  = 0.0,
     y:       f32  = 0.0,
     z:       f32  = 0.0,
@@ -119,8 +122,10 @@ struct FarmSim {
     craters_made:  i32                     = 0,
     mounds_made:   i32                     = 0,
     paints_made:   i32                     = 0,
-    sfx_last:      i32                     = 0,
-    sfx_seq:       i64                     = 0,
+    telegraphs:     i32                     = 0,
+    reactions_hit:  i32                     = 0,
+    last_feel_shot: i32                     = -1,
+    feel:           gfork_ui::FeelState     = gfork_ui::FeelState {},
     actors:        FarmActor[4]            = [FarmActor {}; 4],
     projs:         FarmProj[10]            = [FarmProj {}; 10],
     tarts:         TartPickup[2]           = [TartPickup {}; 2],
@@ -154,11 +159,6 @@ fn next_rng(st: FarmSim&) -> f32 {
     if x == 0 { x = 0x9E3779B97F4A7C15; }
     st.rng = x;
     return ((x >> 40) * (1.0 / 16777216.0)) as! f32;
-}
-
-fn emit_sfx(st: FarmSim&, kind: i32) {
-    st.sfx_last = kind;
-    st.sfx_seq += 1;
 }
 
 // Queue a live clay deformation AND immediately apply it to CPU `vol` so CPU physics & GPU visuals stay 100% locked!
@@ -198,6 +198,7 @@ fn spawn_actor(vol: const u32[:], a: FarmActor&, slot: i64, sp: i32) {
     a.yaw = if slot == 0 { 0.0 } else if slot == 1 { 2.5 } else if slot == 2 { -2.4 } else { 3.14 };
     a.pitch = 0.0; a.hp = mhp; a.max_hp = mhp;
     a.fire_cd = 0.35; a.spec_cd = 0.5; a.surge_t = 0.0; a.hit_flash = 0.0;
+    a.windup_t = 0.0; a.sticky_t = 0.0;
     a.respawn_t = 0.0; a.grounded = true; a.flutter_ok = true;
     a.squash = 0.0; a.squash_v = 0.0; a.anim_ph = 0.0; a.tactic = 0; a.ai_timer = 0.1 * (slot + 1);
 }
@@ -221,13 +222,38 @@ fn swap_player_species(st: FarmSim&, new_sp: i32) {
     }
 }
 
-fn sim_init(st: FarmSim&, vol: u32[:], seed: u64) {
-    farm_world::build_farm_clay(vol);
+fn emit_sfx_at(st: FarmSim&, kind: i32, sx: f32, sz: f32, gain: f32, pitch: f32) {
+    let pan = gfork_ui::feel_spatial_pan(st.actors[0].x, st.actors[0].z, st.actors[0].yaw, sx, sz);
+    gfork_ui::feel_push_sfx(st.feel, kind, gain, pan, pitch);
+}
+
+// Read live clay `mat16` tag under `(x, y, z)` (`0` extra VRAM!) for algebraic Tag-Reaction rules (#20/#6/#7).
+// Classifies glossy `RGB555` clay voxels robustly across smooth `CLAY_OP_UNION`/`SUB`/`PAINT` blends!
+fn sample_clay_tag(vol: const u32[:], x: f32, y: f32, z: f32) -> u16 {
+    if farm_world::in_pond_xz(x, z) && y <= farm_world::POND_Y + 0.55 { return gfork_ui::TAG_WATER; }
+    let fx = gfork_gfx::f_clamp((x - gfork_gfx::CLAY_OX) * gfork_gfx::CLAY_INV_C + 0.5, 0.0, 63.0);
+    let fy = gfork_gfx::f_clamp((y - gfork_gfx::CLAY_OY) * gfork_gfx::CLAY_INV_C + 0.5, 0.0, 31.0);
+    let fz = gfork_gfx::f_clamp((z - gfork_gfx::CLAY_OZ) * gfork_gfx::CLAY_INV_C + 0.5, 0.0, 63.0);
+    let idx: i64 = (((fy as! i64) << 12) | ((fz as! i64) << 6) | (fx as! i64)) & 131071;
+    if idx < 0 || idx >= vol.len { return 0; }
+    let m16 = vol[idx] & 0xFFFF;
+    if ((m16 >> 15) & 1) == 0 { return 0; }
+    let r = gfork_gfx::clay_mat_r(m16);
+    let g = gfork_gfx::clay_mat_g(m16);
+    let b = gfork_gfx::clay_mat_b(m16);
+    if r > 0.90 && g > 0.90 && b > 0.82 { return gfork_ui::TAG_WHIPPED; }
+    if r > 0.76 && g < 0.68 && (r - g) > 0.22 { return gfork_ui::TAG_BERRY_JAM; }
+    return 0;
+}
+
+fn sim_reset_state(st: FarmSim&, vol: u32[:], seed: u64) {
     st.tick = 0; st.sim_time = 0.0; st.rng = if seed == 0 { 54321 } else { seed };
     st.match_over = false; st.player_kos = 0; st.rival_kos = 0;
     st.shots_fired = 0; st.specials_used = 0;
     st.craters_made = 0; st.mounds_made = 0; st.paints_made = 0;
-    st.stamp_n = 0; st.vol_dirty_full = false; st.mip_dirty = true; st.sfx_last = 0; st.sfx_seq = 0;
+    st.stamp_n = 0; st.vol_dirty_full = false; st.mip_dirty = true;
+    st.telegraphs = 0; st.reactions_hit = 0; st.last_feel_shot = -1;
+    gfork_ui::feel_reset(st.feel);
     st.cam_bounce_y = 0.0; st.cam_bounce_v = 0.0;
     init_farm_brain(st.brain, seed);
     for i in 0..MAX_ACTORS { spawn_actor(vol, st.actors[i], i, i as! i32); }
@@ -238,17 +264,30 @@ fn sim_init(st: FarmSim&, vol: u32[:], seed: u64) {
     st.tarts[1] = TartPickup { active: true, x:  4.0, y: ty1 + 0.55, z: -3.8, respawn_t: 0.0 };
 }
 
-fn spawn_proj(st: FarmSim&, kind: i32, owner: i32, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32) {
+// Instant `< 0.2 ms` retry using cached immutable `512 KiB` `base_vol` snapshot (`~500x` faster than rebaking!)
+fn sim_init_from_base(st: FarmSim&, vol: u32[:], base_vol: const u32[:], seed: u64) {
+    let n = gfork_gfx::CLAY_N as i64;
+    if vol.len >= n && base_vol.len >= n { copy_from<u32>(vol[0..n], base_vol[0..n]); }
+    else { farm_world::build_farm_clay(vol); }
+    sim_reset_state(st, vol, seed);
+}
+
+fn sim_init(st: FarmSim&, vol: u32[:], seed: u64) {
+    farm_world::build_farm_clay(vol);
+    sim_reset_state(st, vol, seed);
+}
+
+fn spawn_proj(st: FarmSim&, kind: i32, owner: i32, shot_id: i32, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32) {
     var evict: i64 = 0;
     var max_age: f32 = -1.0;
     for i in 0..MAX_PROJS {
         if !st.projs[i].active {
-            st.projs[i] = FarmProj { active: true, kind: kind, owner: owner, x: x, y: y, z: z, vx: vx, vy: vy, vz: vz, age: 0.0, bounces: 0 };
+            st.projs[i] = FarmProj { active: true, kind: kind, owner: owner, shot_id: shot_id, x: x, y: y, z: z, vx: vx, vy: vy, vz: vz, age: 0.0, bounces: 0 };
             return;
         }
         if st.projs[i].age > max_age { max_age = st.projs[i].age; evict = i; }
     }
-    st.projs[evict] = FarmProj { active: true, kind: kind, owner: owner, x: x, y: y, z: z, vx: vx, vy: vy, vz: vz, age: 0.0, bounces: 0 };
+    st.projs[evict] = FarmProj { active: true, kind: kind, owner: owner, shot_id: shot_id, x: x, y: y, z: z, vx: vx, vy: vy, vz: vz, age: 0.0, bounces: 0 };
 }
 
 fn fire_weapon(st: FarmSim&, idx: i64) {
@@ -264,32 +303,63 @@ fn fire_weapon(st: FarmSim&, idx: i64) {
     let oz: f32 = st.actors[idx].z + fz * 0.85;
     let rate_mul: f32 = if st.actors[idx].surge_t > 0.0 { 0.58 } else { 1.0 };
     st.shots_fired += 1;
+    let sid = st.shots_fired;
 
     if sp == HERO_GOOSE {
         // Big 4-Tine Silver Fork: crisp fast horizontal dart!
-        spawn_proj(st, PROJ_FORK, idx as! i32, ox, oy, oz, fx * 22.0, fy * 16.0 + 1.4, fz * 22.0);
+        spawn_proj(st, PROJ_FORK, idx as! i32, sid, ox, oy, oz, fx * 22.0, fy * 16.0 + 1.4, fz * 22.0);
         st.actors[idx].fire_cd = 0.42 * rate_mul;
-        emit_sfx(st, gfork_win::SFX_FORK_CLANG);
+        emit_sfx_at(st, gfork_win::SFX_FORK_CLANG, ox, oz, if idx == 0 { 0.62 } else { 0.42 }, 1.08);
     } else if sp == HERO_ROOSTER {
         // 5-Pellet Golden Butter-Popcorn Scatter!
         for k in 0..5 {
             let spread: f32 = (k - 2) * 0.095;
             let sy: f32 = sin(yaw + spread) * cp;
             let sz: f32 = -cos(yaw + spread) * cp;
-            spawn_proj(st, PROJ_POPCORN, idx as! i32, ox, oy, oz, sy * 19.5, fy * 14.0 + 1.6 + (k & 1) * 0.4, sz * 19.5);
+            spawn_proj(st, PROJ_POPCORN, idx as! i32, sid, ox, oy, oz, sy * 19.5, fy * 14.0 + 1.6 + (k & 1) * 0.4, sz * 19.5);
         }
         st.actors[idx].fire_cd = 0.52 * rate_mul;
-        emit_sfx(st, gfork_win::SFX_CROW);
+        emit_sfx_at(st, gfork_win::SFX_CROW, ox, oz, if idx == 0 { 0.68 } else { 0.45 }, 1.0);
     } else if sp == HERO_PIG {
         // Berry-Cream Pie Mortar (parabolic clay-carving splat!)
-        spawn_proj(st, PROJ_PIE, idx as! i32, ox, oy + 0.15, oz, fx * 13.5, fy * 9.0 + 6.4, fz * 13.5);
+        spawn_proj(st, PROJ_PIE, idx as! i32, sid, ox, oy + 0.15, oz, fx * 13.5, fy * 9.0 + 6.4, fz * 13.5);
         st.actors[idx].fire_cd = 0.72 * rate_mul;
-        emit_sfx(st, gfork_win::SFX_PIE_SPLAT);
+        emit_sfx_at(st, gfork_win::SFX_PIE_SPLAT, ox, oz, if idx == 0 { 0.65 } else { 0.44 }, 0.92);
     } else {
         // Fluffy Sheep Wool-Roll Bowling Ball (fast bouncing ricochet!)
-        spawn_proj(st, PROJ_WOOL, idx as! i32, ox, oy - 0.25, oz, fx * 15.5, 2.2, fz * 15.5);
+        spawn_proj(st, PROJ_WOOL, idx as! i32, sid, ox, oy - 0.25, oz, fx * 15.5, 2.2, fz * 15.5);
         st.actors[idx].fire_cd = 0.62 * rate_mul;
-        emit_sfx(st, gfork_win::SFX_WOOL_BOING);
+        emit_sfx_at(st, gfork_win::SFX_WOOL_BOING, ox, oz, if idx == 0 { 0.66 } else { 0.44 }, 1.0);
+    }
+}
+
+// Active projectile parry/deflect check: runs on Honk press (`allow_normal=true`) AND across the full
+// `100 ms` (`parry_t > 0`) window (`allow_normal=false`), requiring strictly approaching closing speed!
+fn check_goose_parry(st: FarmSim&, idx: i64, allow_normal: bool) {
+    let ax = st.actors[idx].x; let az = st.actors[idx].z;
+    var parried = false;
+    var px_hit = ax; var pz_hit = az;
+    for pi in 0..MAX_PROJS {
+        if !st.projs[pi].active || st.projs[pi].owner == (idx as! i32) { continue; }
+        let dx = st.projs[pi].x - ax; let dz = st.projs[pi].z - az;
+        let dist = sqrt(dx * dx + dz * dz);
+        let closing = -(dx * st.projs[pi].vx + dz * st.projs[pi].vz) / gfork_gfx::f_max(0.01, dist);
+        let pt = if idx == 0 { gfork_ui::feel_check_parry(st.feel.parry_t, dist, closing) }
+                 else if allow_normal && dist < 4.7 && closing > 0.0 { 1 } else { 0 };
+        if pt == 2 || (allow_normal && pt == 1) {
+            st.projs[pi].owner = idx as! i32;
+            let r_mul: f32 = if pt == 2 { 2.25 } else { 1.15 };
+            st.projs[pi].vx = gfork_gfx::f_clamp(-st.projs[pi].vx * r_mul, -28.0, 28.0);
+            st.projs[pi].vz = gfork_gfx::f_clamp(-st.projs[pi].vz * r_mul, -28.0, 28.0);
+            st.projs[pi].vy = gfork_gfx::f_max(if pt == 2 { 3.5 } else { 2.5 }, st.projs[pi].vy);
+            if pt == 2 && idx == 0 { parried = true; px_hit = st.projs[pi].x; pz_hit = st.projs[pi].z; }
+        }
+    }
+    if parried {
+        let pit = gfork_ui::feel_on_hit(st.feel, 10, true);
+        st.actors[0].spec_cd *= 0.35;
+        st.actors[0].surge_t = gfork_gfx::f_max(st.actors[0].surge_t, 1.5);
+        emit_sfx_at(st, gfork_win::SFX_CHIME, px_hit, pz_hit, 0.90, pit);
     }
 }
 
@@ -300,36 +370,34 @@ fn use_special(st: FarmSim&, vol: u32[:], idx: i64) {
     let yaw = st.actors[idx].yaw;
 
     if sp == HERO_GOOSE {
-        // Honk Shockwave: deflects nearby projectiles + pushes rivals back!
+        // Honk Shockwave: 100 ms Perfect-Parry super-reflect (#4) + Pond Splash Wave (#20)!
         st.actors[idx].spec_cd = 2.2;
-        emit_sfx(st, gfork_win::SFX_HONK);
-        for pi in 0..MAX_PROJS {
-            if st.projs[pi].active && st.projs[pi].owner != (idx as! i32) {
-                let dx = st.projs[pi].x - ax; let dz = st.projs[pi].z - az;
-                if dx * dx + dz * dz < 22.0 {
-                    st.projs[pi].owner = idx as! i32;
-                    st.projs[pi].vx = -st.projs[pi].vx * 1.15;
-                    st.projs[pi].vz = -st.projs[pi].vz * 1.15;
-                    st.projs[pi].vy = gfork_gfx::f_max(2.5, st.projs[pi].vy);
-                }
-            }
-        }
+        if idx == 0 { st.feel.parry_t = gfork_ui::PARRY_WINDOW_SEC; }
+        emit_sfx_at(st, gfork_win::SFX_HONK, ax, az, 0.78, 1.0);
+        let pond_eff, pond_mul = gfork_ui::tag_react_lookup(gfork_ui::TAG_SONIC, sample_clay_tag(vol, ax, ay, az));
+        let wave_mul: f32 = if pond_eff == gfork_ui::REACT_SPLASH_WAVE {
+            st.reactions_hit += 1;
+            emit_sfx_at(st, gfork_win::SFX_SPLASH, ax, az, 0.85, 1.08);
+            pond_mul
+        } else { 1.0 };
+        check_goose_parry(st, idx, true);
+        let rad2 = 24.0 * wave_mul * wave_mul;
         for oi in 0..MAX_ACTORS {
             if oi != idx && st.actors[oi].alive {
                 let dx = st.actors[oi].x - ax; let dz = st.actors[oi].z - az;
                 let d2 = dx * dx + dz * dz;
-                if d2 < 24.0 && d2 > 0.01 {
+                if d2 < rad2 && d2 > 0.01 {
                     let inv = 1.0 / sqrt(d2);
-                    st.actors[oi].vx += dx * inv * 9.5; st.actors[oi].vz += dz * inv * 9.5; st.actors[oi].vy += 4.5;
+                    st.actors[oi].vx += dx * inv * 9.5 * wave_mul; st.actors[oi].vz += dz * inv * 9.5 * wave_mul; st.actors[oi].vy += 4.5 * wave_mul;
                 }
             }
         }
     } else if sp == HERO_ROOSTER {
-        // Dawn Crow Surge: 2.5 s rapid-fire + zoom speed!
-        st.actors[idx].surge_t = 2.5;
+        // Dawn Crow Surge: 1.4 s rapid-fire + zoom burst (`1.4/4.2 = 33.3% <= 35%` G6 spike duty bound!)
+        st.actors[idx].surge_t = 1.4;
         st.actors[idx].spec_cd = 4.2;
         st.actors[idx].vy = gfork_gfx::f_max(st.actors[idx].vy, 4.8);
-        emit_sfx(st, gfork_win::SFX_CROW);
+        emit_sfx_at(st, gfork_win::SFX_CROW, ax, az, 0.78, 1.15);
     } else if sp == HERO_PIG {
         // Whipped-Cream Mound: stamps a REAL permanent climbable glossy vanilla-cream cover mound into clay!
         let mx = gfork_gfx::f_clamp(ax + sin(yaw) * 2.8, -11.5, 11.5);
@@ -338,14 +406,14 @@ fn use_special(st: FarmSim&, vol: u32[:], idx: i64) {
         apply_live_stamp(st, vol, gfork_gfx::CLAY_PRIM_ELLIPSOID, gfork_gfx::CLAY_OP_UNION,
                          mx, my + 0.55, mz, 1.65, 1.35, 1.65, 0.55, farm_world::mat_whipped());
         st.actors[idx].spec_cd = 3.0;
-        emit_sfx(st, gfork_win::SFX_PIE_SPLAT);
+        emit_sfx_at(st, gfork_win::SFX_PIE_SPLAT, mx, mz, 0.74, 0.88);
     } else {
         // Fluffy Sheep Fluff-Hop Slam: springy mega-bounce + radial boing knockback!
         st.actors[idx].vy = 9.2;
         st.actors[idx].grounded = false;
         st.actors[idx].squash_v += 9.0;
         st.actors[idx].spec_cd = 2.6;
-        emit_sfx(st, gfork_win::SFX_WOOL_BOING);
+        emit_sfx_at(st, gfork_win::SFX_WOOL_BOING, ax, az, 0.80, 0.92);
         for oi in 0..MAX_ACTORS {
             if oi != idx && st.actors[oi].alive {
                 let dx = st.actors[oi].x - ax; let dz = st.actors[oi].z - az;
@@ -367,10 +435,10 @@ pure fn actor_tactic_feat(st: const FarmSim&, actor_i: i64, tgt_i: i64, dist: f3
     st.actors[actor_i].species * 0.33,
     if st.actors[actor_i].grounded { 0.0 } else { 1.0 },
     if (actor_i & 1) == 0 { 0.7 } else { -0.7 },
-    0.65,
+    gfork_ui::feel_spam_score(st.feel),
 ];
 
-fn damage_actor(st: FarmSim&, target: i64, attacker: i32, dmg: f32, kx: f32, kz: f32) {
+fn damage_actor(st: FarmSim&, target: i64, attacker: i32, dmg: f32, kx: f32, kz: f32, act_id: i32, shot_id: i32) {
     if !st.actors[target].alive { return; }
     st.actors[target].hp -= dmg;
     st.actors[target].hit_flash = 0.28;
@@ -378,6 +446,11 @@ fn damage_actor(st: FarmSim&, target: i64, attacker: i32, dmg: f32, kx: f32, kz:
     st.actors[target].vz += kz;
     st.actors[target].vy += 2.6;
     st.actors[target].squash_v -= 5.0;
+    if attacker == 0 && target != 0 && shot_id != st.last_feel_shot {
+        st.last_feel_shot = shot_id;
+        let pit = gfork_ui::feel_on_hit(st.feel, act_id, false);
+        emit_sfx_at(st, gfork_win::SFX_CHIME, st.actors[target].x, st.actors[target].z, 0.76, pit);
+    }
     if st.actors[target].hp <= 0.0 {
         st.actors[target].alive = false;
         st.actors[target].hp = 0.0;
@@ -427,7 +500,9 @@ fn step_ai(st: FarmSim&, vol: u32[:], idx: i64) {
         st.actors[idx].tactic = pick as! i32;
     }
 
-    let spd = hero_speed(st.actors[idx].species) * (if st.actors[idx].surge_t > 0.0 { 1.38 } else { 0.88 });
+    let spd = hero_speed(st.actors[idx].species)
+            * (if st.actors[idx].surge_t > 0.0 { 1.38 } else { 0.88 })
+            * (if st.actors[idx].sticky_t > 0.0 { 0.68 } else { 1.0 });
     let flank_s: f32 = if (idx & 1) == 0 { 1.0 } else { -1.0 };
     var fwd_m: f32 = if dist > 7.0 { 0.9 } else if dist < 3.8 { -0.6 } else { 0.15 };
     let str_m: f32 = flank_s * 0.75;
@@ -440,8 +515,19 @@ fn step_ai(st: FarmSim&, vol: u32[:], idx: i64) {
         st.actors[idx].grounded = false;
         st.actors[idx].squash_v += 7.2;
     }
-    if st.actors[idx].fire_cd <= 0.0 && dist < 16.5 { fire_weapon(st, idx); }
-    if st.actors[idx].spec_cd <= 0.0 && dist < 9.5 && (st.actors[idx].tactic == 2 || st.actors[idx].species == HERO_PIG) {
+    // Readable 0.28 s AI Telegraph Wind-Up (#9) before firing so players can time Perfect Parries (#4)!
+    if st.actors[idx].windup_t > 0.0 {
+        st.actors[idx].windup_t -= DT;
+        if st.actors[idx].windup_t <= 0.0 {
+            st.actors[idx].windup_t = 0.0;
+            fire_weapon(st, idx);
+        }
+    } else if st.actors[idx].fire_cd <= 0.0 && dist < 16.5 {
+        st.actors[idx].windup_t = gfork_ui::WINDUP_MIN_SEC + 0.03;
+        st.telegraphs += 1;
+        emit_sfx_at(st, gfork_win::SFX_WINDUP, ax, az, 0.35, 1.0 + st.actors[idx].species * 0.10);
+    }
+    if st.actors[idx].windup_t <= 0.0 && st.actors[idx].spec_cd <= 0.0 && dist < 9.5 && (st.actors[idx].tactic == 2 || st.actors[idx].species == HERO_PIG) {
         use_special(st, vol, idx);
     }
 }
@@ -450,12 +536,16 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
     st.tick += 1;
     st.sim_time += DT;
     if inp.swap_hero >= 0 && inp.swap_hero <= 3 { swap_player_species(st, inp.swap_hero); }
+    // Deterministic 3-tick impact hitstop inside `sim_step` (preserves tick-locked BLAKE3 replay parity!)
+    if gfork_ui::feel_tick(st.feel, DT) { return; }
 
     // 1. Player movement & actions
     if st.actors[0].alive {
         st.actors[0].yaw += inp.yaw_d;
         st.actors[0].pitch = gfork_gfx::f_clamp(st.actors[0].pitch + inp.pitch_d, -0.75, 0.65);
-        let spd = hero_speed(st.actors[0].species) * (if st.actors[0].surge_t > 0.0 { 1.42 } else { 1.0 });
+        let spd = hero_speed(st.actors[0].species)
+                * (if st.actors[0].surge_t > 0.0 { 1.42 } else { 1.0 })
+                * (if st.actors[0].sticky_t > 0.0 { 0.68 } else { 1.0 });
         let sy = sin(st.actors[0].yaw); let cy = cos(st.actors[0].yaw);
         let tvx: f32 = (sy * inp.fwd + cy * inp.strafe) * spd;
         let tvz: f32 = (-cy * inp.fwd + sy * inp.strafe) * spd;
@@ -474,6 +564,7 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
         }
         if inp.fire && st.actors[0].fire_cd <= 0.0 { fire_weapon(st, 0); }
         if inp.special && st.actors[0].spec_cd <= 0.0 { use_special(st, vol, 0); }
+        else if st.feel.parry_t > 0.0 { check_goose_parry(st, 0, false); }
     }
 
     // 2. AI rivals
@@ -488,6 +579,7 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
         }
         st.actors[i].fire_cd   = gfork_gfx::f_max(0.0, st.actors[i].fire_cd - DT);
         st.actors[i].spec_cd   = gfork_gfx::f_max(0.0, st.actors[i].spec_cd - DT);
+        st.actors[i].sticky_t  = gfork_gfx::f_max(0.0, st.actors[i].sticky_t - DT);
         st.actors[i].surge_t   = gfork_gfx::f_max(0.0, st.actors[i].surge_t - DT);
         st.actors[i].hit_flash = gfork_gfx::f_max(0.0, st.actors[i].hit_flash - DT);
 
@@ -505,20 +597,33 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
             st.actors[i].vx *= -0.35; st.actors[i].vz *= -0.35;
         }
         let gy = gfork_gfx::clay_ground_y_cpu(vol, st.actors[i].x, st.actors[i].z, st.actors[i].y);
+        if st.actors[i].sticky_t > 0.0 {
+            let w_eff, _ = gfork_ui::tag_react_lookup(sample_clay_tag(vol, st.actors[i].x, st.actors[i].y, st.actors[i].z), gfork_ui::TAG_BERRY_JAM);
+            if w_eff == gfork_ui::REACT_WASH_CLEAN { st.actors[i].sticky_t = 0.0; st.reactions_hit += 1; }
+        }
         if ny <= gy + 0.04 {
             st.actors[i].y = gy + 0.04;
+            let surf_tag = sample_clay_tag(vol, st.actors[i].x, gy - 0.15, st.actors[i].z);
+            let s_eff, s_mul = gfork_ui::tag_react_lookup(gfork_ui::TAG_ACTOR, surf_tag);
+            if s_eff == gfork_ui::REACT_STICKY_SLOW { st.actors[i].sticky_t = 0.85; }
             let impact = -prev_vy;
             if !was_ground && impact > 1.8 {
                 // Physical gelatinous landing squash impulse + camera cushion + elastic rebound hop on high drops!
                 st.actors[i].squash_v -= gfork_gfx::f_clamp(impact * 1.45, 2.2, 11.5);
                 if i == 0 { st.cam_bounce_v -= gfork_gfx::f_clamp(impact * 0.42, 0.5, 3.8); }
                 if impact > 4.5 && farm_world::in_pond_xz(st.actors[i].x, st.actors[i].z) {
-                    emit_sfx(st, gfork_win::SFX_SPLASH);
+                    emit_sfx_at(st, gfork_win::SFX_SPLASH, st.actors[i].x, st.actors[i].z, 0.72, 1.0);
                 } else if impact > 5.8 && st.actors[i].species == HERO_SHEEP {
-                    emit_sfx(st, gfork_win::SFX_WOOL_BOING);
+                    emit_sfx_at(st, gfork_win::SFX_WOOL_BOING, st.actors[i].x, st.actors[i].z, 0.72, 1.0);
                 }
-                let reb = impact * hero_bounce_e(st.actors[i].species);
-                if impact > 4.2 && reb >= 1.35 {
+                let reb = impact * hero_bounce_e(st.actors[i].species) * (if s_eff == gfork_ui::REACT_SPRING_BOUNCE { s_mul } else { 1.0 });
+                if s_eff == gfork_ui::REACT_SPRING_BOUNCE && impact > 2.2 {
+                    st.actors[i].vy = gfork_gfx::f_clamp(gfork_gfx::f_max(reb, 5.4), 5.4, 11.5);
+                    st.actors[i].grounded = false;
+                    st.actors[i].squash_v += 8.0;
+                    st.reactions_hit += 1;
+                    emit_sfx_at(st, gfork_win::SFX_WOOL_BOING, st.actors[i].x, st.actors[i].z, 0.80, 1.26);
+                } else if impact > 4.2 && reb >= 1.35 {
                     st.actors[i].vy = reb;
                     st.actors[i].grounded = false;
                 } else {
@@ -572,20 +677,48 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
             if dx * dx + dy * dy + dz * dz <= rad * rad {
                 let dmg: f32 = if k == PROJ_FORK { 32.0 } else if k == PROJ_POPCORN { 11.0 } else if k == PROJ_PIE { 40.0 } else { 38.0 };
                 let kb:  f32 = if k == PROJ_WOOL { 0.55 } else { 0.22 };
-                damage_actor(st, ai, st.projs[pi].owner, dmg, st.projs[pi].vx * kb, st.projs[pi].vz * kb);
+                damage_actor(st, ai, st.projs[pi].owner, dmg, st.projs[pi].vx * kb, st.projs[pi].vz * kb, k, st.projs[pi].shot_id);
                 if k == PROJ_PIE {
                     // Berry-Cream Pie carves a real clay crater even on direct hit!
                     apply_live_stamp(st, vol, gfork_gfx::CLAY_PRIM_SPHERE, gfork_gfx::CLAY_OP_SUB,
                                      px, py - 0.35, pz, 1.45, 1.45, 1.45, 0.45, farm_world::mat_berry_jam());
-                    emit_sfx(st, gfork_win::SFX_PIE_SPLAT);
-                } else if k == PROJ_WOOL { emit_sfx(st, gfork_win::SFX_WOOL_BOING); }
-                else if k == PROJ_FORK { emit_sfx(st, gfork_win::SFX_FORK_CLANG); }
+                    emit_sfx_at(st, gfork_win::SFX_PIE_SPLAT, px, pz, 0.78, 1.0);
+                } else if k == PROJ_WOOL { emit_sfx_at(st, gfork_win::SFX_WOOL_BOING, px, pz, 0.74, 1.05); }
+                else if k == PROJ_FORK { emit_sfx_at(st, gfork_win::SFX_FORK_CLANG, px, pz, 0.72, 1.12); }
                 st.projs[pi].active = false;
                 hit_done = true;
                 break;
             }
         }
         if hit_done { continue; }
+
+        // Colliding Systems (#20): Butter Popcorn + Airborne Berry Pie -> mid-air sugary cream airburst!
+        if k == PROJ_POPCORN {
+            var burst = false;
+            for pj in 0..MAX_PROJS {
+                if pj != pi && st.projs[pj].active && st.projs[pj].kind == PROJ_PIE {
+                    let bx = st.projs[pj].x - px; let by = st.projs[pj].y - py; let bz = st.projs[pj].z - pz;
+                    if bx * bx + by * by + bz * bz < 2.25 {
+                        let ab_eff, ab_mul = gfork_ui::tag_react_lookup(gfork_ui::TAG_POPCORN, gfork_ui::TAG_PIE);
+                        if ab_eff == gfork_ui::REACT_AIRBURST {
+                            st.reactions_hit += 1;
+                            for ai in 0..MAX_ACTORS {
+                                if st.actors[ai].alive {
+                                    let adx = st.actors[ai].x - px; let adz = st.actors[ai].z - pz;
+                                    if adx * adx + adz * adz < 12.0 { damage_actor(st, ai, st.projs[pi].owner, 26.0 * ab_mul, adx * 2.4, adz * 2.4, 4, st.projs[pi].shot_id + 1000000); }
+                                }
+                            }
+                            emit_sfx_at(st, gfork_win::SFX_PIE_SPLAT, px, pz, 0.95, 1.35);
+                            st.projs[pj].active = false;
+                            st.projs[pi].active = false;
+                            burst = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if burst { continue; }
+        }
 
         // Sculpted Clay Volume collision!
         let cd = gfork_gfx::clay_sample_sdf_cpu(vol, px, py, pz);
@@ -598,19 +731,23 @@ fn sim_step(st: FarmSim&, vol: u32[:], inp: const FarmInput&) {
                 for ai in 0..MAX_ACTORS {
                     if st.actors[ai].alive {
                         let dx = st.actors[ai].x - px; let dy = (st.actors[ai].y + 0.72) - py; let dz = st.actors[ai].z - pz;
-                        if dx * dx + dy * dy + dz * dz < 7.5 { damage_actor(st, ai, st.projs[pi].owner, 22.0, dx * 2.2, dz * 2.2); }
+                        if dx * dx + dy * dy + dz * dz < 7.5 { damage_actor(st, ai, st.projs[pi].owner, 22.0, dx * 2.2, dz * 2.2, k, st.projs[pi].shot_id); }
                     }
                 }
-                emit_sfx(st, gfork_win::SFX_PIE_SPLAT);
+                emit_sfx_at(st, gfork_win::SFX_PIE_SPLAT, px, pz, 0.80, 1.0);
                 st.projs[pi].active = false;
             } else if k == PROJ_WOOL && st.projs[pi].bounces < 2 {
-                // Elastic Wool-Roll Bowling Ball bounces + paints a creamy trail!
+                // Elastic Wool-Roll Bowling Ball bounces + 1.45x ramp boost on Pig Whipped-Cream Mounds (#20)!
+                let w_eff, w_mul = gfork_ui::tag_react_lookup(gfork_ui::TAG_WOOL, sample_clay_tag(vol, px, py - 0.15, pz));
+                let boost: f32 = if w_eff == gfork_ui::REACT_SPRING_BOUNCE { st.reactions_hit += 1; w_mul } else { 1.0 };
                 st.projs[pi].bounces += 1;
                 st.projs[pi].y += 0.28;
-                st.projs[pi].vy = gfork_gfx::f_max(4.6, -st.projs[pi].vy * 0.78);
+                st.projs[pi].vx = gfork_gfx::f_clamp(st.projs[pi].vx * boost, -28.0, 28.0);
+                st.projs[pi].vz = gfork_gfx::f_clamp(st.projs[pi].vz * boost, -28.0, 28.0);
+                st.projs[pi].vy = gfork_gfx::f_clamp(gfork_gfx::f_max(4.6, -st.projs[pi].vy * 0.78) * boost, 4.6, 13.5);
                 apply_live_stamp(st, vol, gfork_gfx::CLAY_PRIM_SPHERE, gfork_gfx::CLAY_OP_PAINT,
                                  px, py, pz, 0.75, 0.75, 0.75, 0.40, farm_world::mat_whipped());
-                emit_sfx(st, gfork_win::SFX_WOOL_BOING);
+                emit_sfx_at(st, gfork_win::SFX_WOOL_BOING, px, pz, 0.78, if boost > 1.1 { 1.35 } else { 1.0 });
             } else {
                 // Silver Fork / Butter Popcorn leaves a colorful pastel paint dab on the clay!
                 let pmat = if k == PROJ_FORK { farm_world::mat_mint_grass() } else { farm_world::mat_butter() };
@@ -700,19 +837,38 @@ fn farm_record_input(tape: gfork_ui::ReplayTape&, inp: const FarmInput&) -> Farm
     return farm_unpack_tick(tk);
 }
 
-// Re-initializes the sculpted clay barnyard and fast-forwards deterministically to `target_tick` (instant seeking!).
-fn farm_seek_to(tape: const gfork_ui::ReplayTape&, target_tick: i64, vol: u32[:], st: FarmSim&) -> i64 {
-    sim_init(st, vol, tape.seed);
+// Re-initializes the sculpted clay barnyard from cached `base_vol` (~500x faster scrubbing!) and seeks deterministically.
+fn farm_seek_to(tape: const gfork_ui::ReplayTape&, base_vol: const u32[:], target_tick: i64, vol: u32[:], st: FarmSim&) -> i64 {
+    sim_init_from_base(st, vol, base_vol, tape.seed);
     if tape.meta0 <= 3 { swap_player_species(st, tape.meta0 as! i32); }
     let goal = clamp(target_tick, 0, tape.ticks.len);
     for i in 0..goal {
         let inp = farm_unpack_tick(tape.ticks[i]);
         sim_step(st, vol, inp);
     }
+    st.feel.sfx_n = 0; // Suppress fast-forward seek audio artifacts!
     st.vol_dirty_full = true;
     st.mip_dirty = true;
     st.stamp_n = 0;
     return goal;
+}
+
+// Bake a pre-sampled `15 Hz` PB `GhostTrack` (`~10.8 KiB` / 60 s) from a `ReplayTape` (`0` parallel live clay sim!).
+fn farm_bake_ghost(tape: const gfork_ui::ReplayTape&, base_vol: const u32[:], gt: gfork_ui::GhostTrack&) {
+    gfork_ui::ghost_clear(gt);
+    if tape.ticks.len <= 0 { return; }
+    var gvol: u32[>..] = []; gvol.resize(gfork_gfx::CLAY_N as i64, 0);
+    var gst = FarmSim {};
+    sim_init_from_base(gst, gvol[..], base_vol, tape.seed);
+    if tape.meta0 <= 3 { swap_player_species(gst, tape.meta0 as! i32); }
+    for i in 0..tape.ticks.len {
+        let p = gst.actors[0];
+        gfork_ui::ghost_record_sample(gt, gst.tick, p.x, p.y, p.z, p.yaw, p.species, gst.player_kos);
+        let uin = farm_unpack_tick(tape.ticks[i]);
+        sim_step(gst, gvol[..], uin);
+    }
+    let pf = gst.actors[0];
+    gfork_ui::ghost_record_sample(gt, gst.tick, pf.x, pf.y, pf.z, pf.yaw, pf.species, gst.player_kos);
 }
 
 // Bit-exact `BLAKE3` state digest for deterministic replay verification

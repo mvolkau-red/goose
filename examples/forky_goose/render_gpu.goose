@@ -784,7 +784,7 @@ fn k_render_forky_scene(w: u32, h: u32,
             gplum = scene_f[gb + 1] as! i32;
             gx = scene_f[gb + 2]; gy = scene_f[gb + 3]; gz = scene_f[gb + 4];
             gyaw = scene_f[gb + 5]; ggait = scene_f[gb + 6]; gflap = scene_f[gb + 7];
-            ghonk = scene_f[gb + 8]; gflash = scene_f[gb + 9];
+            ghonk = scene_f[gb + 8]; gflash = gfork_gfx::f_max(scene_f[gb + 9], scene_f[gb + 11] * 2.4);
         }
 
         let sg0 = gfork_gfx::hit_sphere_t0(cam_x, cam_y, cam_z, rdx, rdy, rdz, gx, gy + 0.72, gz, 1.32);
@@ -1888,7 +1888,7 @@ fn pack_uniforms(st: const sim::ForkySim&, aspect: f32, out: f32[:]) {
         out[b + 1] = bt.plumage;
         out[b + 2] = bt.x; out[b + 3] = bt.y; out[b + 4] = bt.z;
         out[b + 5] = bt.yaw; out[b + 6] = bt.gait_phase; out[b + 7] = bt.wing_flap;
-        out[b + 8] = bt.honk_t; out[b + 9] = bt.hit_flash; out[b + 10] = bt.hp;
+        out[b + 8] = bt.honk_t; out[b + 9] = bt.hit_flash; out[b + 10] = bt.hp; out[b + 11] = bt.windup_t;
     }
     // Unified 27-slot fork table `[active, cx, cy, cz, dx, dy, dz, twang]` (0..11 flying, 12..26 stuck)
     for i in 0..12 {
