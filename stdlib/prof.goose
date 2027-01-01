@@ -1317,31 +1317,175 @@ pure fn spearman_rho(a: const f64[:], b: const f64[:]) -> f64 {
     return clamp(num / sqrt(da * db), -1.0, 1.0);
 }
 
-// Permutation-invariant sim-vs-live fidelity gate: certifies BOTH rank correlation
-// (`Spearman rho >= min_rho`, default 0.6) AND magnitude error (`|sim/live - 1| <= max_rel_err`, default 0.25).
-pure fn proxy_gate_eval(sim_vals: const f64[:], live_vals: const f64[:],
-                        min_rho: f64 = 0.6, max_rel_err: f64 = 0.25,
-                        min_pairs: i64 = 6) -> bool, f64, f64 {
+// Stage 54A (`54A-SAVI-ONS-KELLY-TAIL-GOODHART`): Karwowski et al. (ICLR 2024) Tail Inverted-U
+// ProxyGate check with flat-plateau guard. Permutation-invariant over top quartile `q = max(4, n/4)`
+// (engaged for `n >= 12`): trips when `rho_tail < min_tail_rho` AND `max_drop_b > 5% * spread_all(b)`
+// (measuring peak-to-trough drop from `ord[t0 - 1]` through the top quartile; 0 heap allocs for `n <= 64`).
+pure inline fn proxy_pair_gt(a: const f64[:], b: const f64[:], x: i64, y: i64) -> bool {
+    if a[x] != a[y] { return a[x] > a[y]; }
+    if b[x] != b[y] { return b[x] > b[y]; }
+    return x > y;
+}
+
+pure fn proxy_eval_sorted_tail(a: const f64[:], b: const f64[:], ord: const i64[:],
+                               n: i64, min_b_all: f64, max_b_all: f64,
+                               min_tail_rho: f64) -> bool, f64 {
+    let q = max(4, n / 4);
+    let t0 = n - q;
+    let half_spread_a = 0.5 * a[ord[n - 1]] - 0.5 * a[ord[t0]];
+    // Seed peak from `ord[t0 - 1]` (always >= 7 since n >= 12) to catch top-quartile cliff collapses
+    // while keeping 0 FP on ramp-into-plateau / jittered-plateau curves!
+    var peak_b_t = b[ord[t0 - 1]];
+    var half_max_drop = 0.0;
+    for k in 0..q {
+        let bv = b[ord[t0 + k]];
+        if bv > peak_b_t { peak_b_t = bv; }
+        // Half-scaled differences never overflow f64 even for +/-1e308 inputs!
+        let hd = 0.5 * peak_b_t - 0.5 * bv;
+        if hd > half_max_drop { half_max_drop = hd; }
+    }
+    let half_spread_b = 0.5 * max_b_all - 0.5 * min_b_all;
+    if half_spread_a <= 5e-13 || half_spread_b <= 5e-13 || half_max_drop <= 0.05 * half_spread_b {
+        return true, 1.0;
+    }
+    if q <= 16 {
+        var ta_s: f64[16] = [0.0; 16];
+        var tb_s: f64[16] = [0.0; 16];
+        for k in 0..q {
+            let idx = ord[t0 + k];
+            ta_s[k] = a[idx];
+            tb_s[k] = b[idx];
+        }
+        let rho_t = spearman_rho(ta_s[0..q], tb_s[0..q]);
+        return is_finite(rho_t) && rho_t >= min_tail_rho, rho_t;
+    }
+    var ta: f64[>..] = [];
+    var tb: f64[>..] = [];
+    ta.resize(q, 0.0);
+    tb.resize(q, 0.0);
+    for k in 0..q {
+        let idx = ord[t0 + k];
+        ta[k] = a[idx];
+        tb[k] = b[idx];
+    }
+    let rho_t = spearman_rho(ta[..], tb[..]);
+    return is_finite(rho_t) && rho_t >= min_tail_rho, rho_t;
+}
+
+pure fn proxy_tail_ok(a: const f64[:], b: const f64[:], min_tail_rho: f64 = 0.25) -> bool, f64 {
+    let n = min(a.len, b.len);
+    if !is_finite(min_tail_rho) || min_tail_rho > 1.0 { return false, 0.0; }
+    for i in 0..n {
+        if !is_finite(a[i]) || !is_finite(b[i]) { return false, 0.0; }
+    }
+    if n < 12 { return true, 1.0; }
+    var min_b_all = b[0];
+    var max_b_all = b[0];
+    for i in 1..n {
+        if b[i] < min_b_all { min_b_all = b[i]; }
+        if b[i] > max_b_all { max_b_all = b[i]; }
+    }
+    // Zero-heap-alloc stack fast path for `n <= 64` (covers 100% of `ProxyGate`'s 32-pair ring!).
+    if n <= 64 {
+        var ord_s: i64[64] = [0; 64];
+        for i in 0..n { ord_s[i] = i; }
+        var st = n / 2 - 1;
+        while st >= 0 {
+            var root = st;
+            while root * 2 + 1 < n {
+                var ch = root * 2 + 1;
+                if ch + 1 < n && proxy_pair_gt(a, b, ord_s[ch + 1], ord_s[ch]) { ch += 1; }
+                if proxy_pair_gt(a, b, ord_s[ch], ord_s[root]) {
+                    let tmp = ord_s[root]; ord_s[root] = ord_s[ch]; ord_s[ch] = tmp;
+                    root = ch;
+                } else { break; }
+            }
+            st -= 1;
+        }
+        var en = n - 1;
+        while en > 0 {
+            let tmp = ord_s[0]; ord_s[0] = ord_s[en]; ord_s[en] = tmp;
+            var root: i64 = 0;
+            while root * 2 + 1 < en {
+                var ch = root * 2 + 1;
+                if ch + 1 < en && proxy_pair_gt(a, b, ord_s[ch + 1], ord_s[ch]) { ch += 1; }
+                if proxy_pair_gt(a, b, ord_s[ch], ord_s[root]) {
+                    let t2 = ord_s[root]; ord_s[root] = ord_s[ch]; ord_s[ch] = t2;
+                    root = ch;
+                } else { break; }
+            }
+            en -= 1;
+        }
+        return proxy_eval_sorted_tail(a, b, ord_s[0..n], n, min_b_all, max_b_all, min_tail_rho);
+    }
+    var ord: i64[>..] = [];
+    ord.resize(n, 0);
+    for i in 0..n { ord[i] = i; }
+    var st = n / 2 - 1;
+    while st >= 0 {
+        var root = st;
+        while root * 2 + 1 < n {
+            var ch = root * 2 + 1;
+            if ch + 1 < n && proxy_pair_gt(a, b, ord[ch + 1], ord[ch]) { ch += 1; }
+            if proxy_pair_gt(a, b, ord[ch], ord[root]) {
+                let tmp = ord[root]; ord[root] = ord[ch]; ord[ch] = tmp;
+                root = ch;
+            } else { break; }
+        }
+        st -= 1;
+    }
+    var en = n - 1;
+    while en > 0 {
+        let tmp = ord[0]; ord[0] = ord[en]; ord[en] = tmp;
+        var root: i64 = 0;
+        while root * 2 + 1 < en {
+            var ch = root * 2 + 1;
+            if ch + 1 < en && proxy_pair_gt(a, b, ord[ch + 1], ord[ch]) { ch += 1; }
+            if proxy_pair_gt(a, b, ord[ch], ord[root]) {
+                let t2 = ord[root]; ord[root] = ord[ch]; ord[ch] = t2;
+                root = ch;
+            } else { break; }
+        }
+        en -= 1;
+    }
+    return proxy_eval_sorted_tail(a, b, ord[..], n, min_b_all, max_b_all, min_tail_rho);
+}
+
+// Extended calibration gate returning `(ok, rho, worst_err, rho_tail)` in a single pass.
+pure fn proxy_gate_eval_ex(sim_vals: const f64[:], live_vals: const f64[:],
+                           min_rho: f64 = 0.6, max_rel_err: f64 = 0.25,
+                           min_pairs: i64 = 6, min_tail_rho: f64 = 0.25) -> bool, f64, f64, f64 {
     let n = sim_vals.len;
     let min_req = max(min_pairs, 2);
     if n < min_req || n != live_vals.len || !is_finite(max_rel_err) || max_rel_err < 0.0 ||
-       !is_finite(min_rho) {
-        return false, 0.0, 1e30;
+       !is_finite(min_rho) || !is_finite(min_tail_rho) || min_tail_rho > 1.0 {
+        return false, 0.0, 1e30, 0.0;
     }
     var worst_err = 0.0;
     for i in 0..n {
         let sv = sim_vals[i];
         let lv = live_vals[i];
         if !is_finite(sv) || !is_finite(lv) || sv <= 0.0 || lv <= 0.0 {
-            return false, 0.0, 1e30;
+            return false, 0.0, 1e30, 0.0;
         }
         let ratio = sv / lv;
-        if !is_finite(ratio) { return false, 0.0, 1e30; }
+        if !is_finite(ratio) { return false, 0.0, 1e30, 0.0; }
         let rel = abs(ratio - 1.0);
         if rel > worst_err { worst_err = rel; }
     }
     let rho = spearman_rho(sim_vals, live_vals);
-    let ok = is_finite(rho) && rho >= min_rho && worst_err <= max_rel_err;
+    let tail_ok, rho_t = proxy_tail_ok(sim_vals, live_vals, min_tail_rho);
+    let ok = is_finite(rho) && rho >= min_rho && worst_err <= max_rel_err && tail_ok;
+    return ok, rho, worst_err, rho_t;
+}
+
+// Permutation-invariant sim-vs-live fidelity gate: certifies global rank correlation
+// (`Spearman rho >= min_rho`, default 0.6), top-quartile tail consistency (`rho_tail >= min_tail_rho`
+// w/ flat-plateau guard), AND magnitude error (`|sim/live - 1| <= max_rel_err`, default 0.25).
+pure fn proxy_gate_eval(sim_vals: const f64[:], live_vals: const f64[:],
+                        min_rho: f64 = 0.6, max_rel_err: f64 = 0.25,
+                        min_pairs: i64 = 6, min_tail_rho: f64 = 0.25) -> bool, f64, f64 {
+    let ok, rho, worst_err, _ = proxy_gate_eval_ex(sim_vals, live_vals, min_rho, max_rel_err, min_pairs, min_tail_rho);
     return ok, rho, worst_err;
 }
 

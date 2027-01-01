@@ -3,7 +3,7 @@
 // (CRN + antithetic pairs + centered rank shaping + SAVI early-kill).
 namespace gfork_opt;
 
-import std, math, vsimd, prof;
+import std, math, vsimd, prof, savi;
 
 // Ament et al. (NeurIPS 2023) exact stabilized log(phi(z) + z * Phi(z)) — 0 underflow down to z = -1000!
 pure fn log_h(z: f64) -> f64 {
@@ -331,21 +331,24 @@ fn gp_propose_qlogei(
     return best_acq;
 }
 
-// Mandatory Spearman >= 0.6 Lying-Proxy Circuit Breaker (0 heap allocs, true 32-pair sliding ring!).
+// Mandatory Spearman >= 0.6 + Tail Inverted-U (rho_tail >= 0.25) Lying-Proxy Circuit Breaker (0 heap allocs, 32-pair ring!).
 struct ProxyGate {
-    min_rho:   f64     = 0.6,
-    min_pairs: i64     = 6,
-    n_pairs:   i64     = 0,
-    disabled:  bool    = false,
-    last_rho:  f64     = 1.0,
-    lo_vals:   f64[32] = [0.0; 32],
-    hi_vals:   f64[32] = [0.0; 32],
+    min_rho:       f64     = 0.6,
+    min_tail_rho:  f64     = 0.25,
+    min_pairs:     i64     = 6,
+    n_pairs:       i64     = 0,
+    disabled:      bool    = false,
+    last_rho:      f64     = 1.0,
+    last_tail_rho: f64     = 1.0,
+    lo_vals:       f64[32] = [0.0; 32],
+    hi_vals:       f64[32] = [0.0; 32],
 }
 
 fn proxy_gate_reset(pg: ProxyGate&) {
     pg.n_pairs = 0;
     pg.disabled = false;
     pg.last_rho = 1.0;
+    pg.last_tail_rho = 1.0;
     for k in 0..32 {
         pg.lo_vals[k] = 0.0;
         pg.hi_vals[k] = 0.0;
@@ -353,6 +356,12 @@ fn proxy_gate_reset(pg: ProxyGate&) {
 }
 
 fn proxy_gate_record(pg: ProxyGate&, f_lo: f64, f_hi: f64) -> bool {
+    if !is_finite(f_lo) || !is_finite(f_hi) {
+        pg.disabled = true;
+        pg.last_rho = 0.0;
+        pg.last_tail_rho = 0.0;
+        return false;
+    }
     let slot = pg.n_pairs % 32;
     pg.lo_vals[slot] = f_lo;
     pg.hi_vals[slot] = f_hi;
@@ -360,23 +369,26 @@ fn proxy_gate_record(pg: ProxyGate&, f_lo: f64, f_hi: f64) -> bool {
     let win = min(pg.n_pairs, 32);
     if win >= pg.min_pairs {
         pg.last_rho = spearman_rho(pg.lo_vals[0..win], pg.hi_vals[0..win]);
-        if pg.last_rho < pg.min_rho {
+        let tail_ok, trho = prof::proxy_tail_ok(pg.lo_vals[0..win], pg.hi_vals[0..win], pg.min_tail_rho);
+        pg.last_tail_rho = trho;
+        if !is_finite(pg.min_rho) || !is_finite(pg.last_rho) || pg.last_rho < pg.min_rho || !tail_ok {
             pg.disabled = true;
         }
     }
     return !pg.disabled;
 }
 
-// Stage 41D / Phase 43B shared sim-vs-live fidelity gate (`ProxyGate` calibration):
-// Permutation-invariant full-batch calibration certifying BOTH rank correlation
-// (`Spearman rho >= pg.min_rho`, default 0.6) AND relative magnitude fidelity (`|sim/live - 1| <= max_rel_err`,
-// default 0.25) across ALL `n` pairs without mid-loop prefix poisoning or stale-ring pollution!
+// Stage 41D / Phase 43B / Stage 54A shared sim-vs-live fidelity gate (`ProxyGate` calibration):
+// Permutation-invariant full-batch calibration certifying global rank correlation (`rho >= pg.min_rho`),
+// top-quartile tail consistency (`rho_tail >= pg.min_tail_rho` w/ plateau guard), AND relative magnitude
+// fidelity (`|sim/live - 1| <= max_rel_err`, default 0.25) across ALL `n` pairs!
 fn proxy_gate_check_calibration(pg: ProxyGate&, sim_vals: const f64[:], live_vals: const f64[:],
                                 max_rel_err: f64 = 0.25) -> bool, f64, f64 {
-    let ok, rho, worst_err = prof::proxy_gate_eval(sim_vals, live_vals, pg.min_rho, max_rel_err, pg.min_pairs);
+    let ok, rho, worst_err, trho = prof::proxy_gate_eval_ex(sim_vals, live_vals, pg.min_rho, max_rel_err, pg.min_pairs, pg.min_tail_rho);
     if worst_err >= 1e29 {
         pg.disabled = true;
         pg.last_rho = 0.0;
+        pg.last_tail_rho = 0.0;
         return false, 0.0, 1e30;
     }
     // Reset & sync `ProxyGate` ring with the tail `min(n, 32)` pairs of this calibrated batch!
@@ -393,6 +405,7 @@ fn proxy_gate_check_calibration(pg: ProxyGate&, sim_vals: const f64[:], live_val
     }
     pg.n_pairs = keep;
     pg.last_rho = rho;
+    pg.last_tail_rho = trho;
     pg.disabled = !ok;
     return ok, rho, worst_err;
 }
@@ -761,13 +774,14 @@ pure fn meta_tactic_name(tid: i32) -> const u8[:] {
     return "T1:Linear-LOO";
 }
 
-// Strictly proper, bounded magnitude-only betting e-process (`MagSaviW`):
+// Strictly proper, bounded magnitude-only ONS-Kelly betting e-process (`MagSaviW`):
 // immune to imbalanced binary `W_sign` gaming; supermartingale under E[loss_base - loss_cand] <= 0.
 struct MagSaviTest {
     alpha:      f64  = 0.05,
     log_wealth: f64  = 0.0,
     bet_lam:    f64  = 0.0,
     diff_ema:   f64  = 0.0,
+    ons_a:      f64  = 1.0, // default-init for PR2 compat (Waudby-Smith & Ramdas ONS-Kelly)
     n_obs:      i64  = 0,
     rejected:   bool = false,
 }
@@ -778,37 +792,39 @@ pure fn mag_savi_init(alpha: f64 = 0.05) -> MagSaviTest {
 }
 
 // Observe one prequential paired loss `(loss_cand, loss_base)` (lower is better).
-// Uses strictly predictable `bet_lam` from `t-1` before updating `diff_ema`/`bet_lam` for `t+1`.
+// Uses strictly F_{t-1}-predictable ONS-Kelly `bet_lam` in [0, 0.75] (absorbing at -50)
+// before updating `diff_ema`/`bet_lam`/`ons_a` for `t+1`.
 fn mag_savi_update(st: MagSaviTest&, loss_cand: f64, loss_base: f64, max_diff: f64 = 2.0) -> f64 {
     if !is_finite(loss_cand) || !is_finite(loss_base) { return mag_savi_wealth(st); }
     let sc = if is_finite(max_diff) && max_diff > 1e-9 { max_diff } else { 2.0 };
     let d = clamp((loss_base - loss_cand) / sc, -1.0, 1.0);
-    let mult = 1.0 + st.bet_lam * d;
-    if mult > 1e-12 { st.log_wealth = clamp(st.log_wealth + log(mult), -50.0, 50.0); }
-    else { st.log_wealth = -50.0; }
+    st.log_wealth = ons_log_wealth_step(st.log_wealth, st.bet_lam, d);
     st.n_obs += 1;
     let w = max(0.08, 1.0 / (st.n_obs + 4));
     st.diff_ema = (1.0 - w) * st.diff_ema + w * d;
-    st.bet_lam = clamp(st.diff_ema * 2.5, 0.0, 0.5);
-    if st.log_wealth >= -log(st.alpha) { st.rejected = true; }
+    st.bet_lam, st.ons_a = ons_kelly_step(st.bet_lam, st.ons_a, d, ONS_MAX_LAM);
+    if st.log_wealth >= ons_log_thresh(st.alpha) { st.rejected = true; }
     return mag_savi_wealth(st);
 }
 
 pure fn mag_savi_wealth(st: const MagSaviTest&) -> f64 {
-    return exp(clamp(st.log_wealth, -50.0, 50.0));
+    return exp(clamp(st.log_wealth, ONS_LOG_FLOOR, ONS_LOG_CEIL));
 }
 
 struct MetaTacticSlot {
-    evals:        i64  = 0,
-    stalls:       i64  = 0,
-    e_val:        f64  = 1.0,
-    best_loss:    f64  = 1e30,
-    last_loss:    f64  = 1e30,
-    mdl_gain:     f64  = 0.0,
-    mag_savi:     f64  = 1.0,
-    model_bytes:  i64  = 0,
-    lat_us:       f64  = 0.0,
-    dropped:      bool = false,
+    evals:          i64            = 0,
+    stalls:         i64            = 0,
+    e_val:          f64            = 1.0,
+    frust:          OnsFrustration = OnsFrustration {},
+    pair_prev_loss: f64            = 0.0,
+    has_pair_prev:  bool           = false,
+    best_loss:      f64            = 1e30,
+    last_loss:      f64            = 1e30,
+    mdl_gain:       f64            = 0.0,
+    mag_savi:       f64            = 1.0,
+    model_bytes:    i64            = 0,
+    lat_us:         f64            = 0.0,
+    dropped:        bool           = false,
 }
 
 // 5-Tactic `VilleFrustrationStop` + `TabuSet` Regime-Scoped Switching Ladder (POD; caller passes `TabuSet&`).
@@ -841,7 +857,9 @@ fn meta_switch_init(sw: MetaVilleSwitch&, tabu: TabuSet&, alpha: f64 = 0.05,
     for i in 0..1024 { tabu.hashes[i] = 0; }
     for i in 0..256 { tabu.rr[i] = 0; }
     tabu.len = 0;
-    for i in 0..5 { sw.slots[i] = MetaTacticSlot {}; }
+    for i in 0..5 {
+        sw.slots[i] = MetaTacticSlot { frust: ons_frustration_init(a) };
+    }
 }
 
 // Revives regime-scoped dropped tactics whenever `(hw_caps, N_bucket, class_balance, primitives_hash)` shifts.
@@ -851,7 +869,7 @@ fn meta_switch_sync_regime(sw: MetaVilleSwitch&, new_regime_hash: u64) -> bool {
     var revived = false;
     for i in 0..5 {
         if sw.slots[i].dropped {
-            sw.slots[i] = MetaTacticSlot {};
+            sw.slots[i] = MetaTacticSlot { frust: ons_frustration_init(sw.alpha) };
             revived = true;
         }
     }
@@ -910,14 +928,31 @@ fn meta_switch_observe(sw: MetaVilleSwitch&, tabu: TabuSet&, tactic_id: i32, ood
     if (is_finite(ood_loss) && ood_loss + 1e-6 < sl.best_loss) || sl.mdl_gain > 0.0 {
         if is_finite(ood_loss) && ood_loss < sl.best_loss { sl.best_loss = ood_loss; }
         sl.stalls = 0;
-        sl.e_val = max(1.0, sl.e_val * 0.5);
     } else {
         sl.stalls += 1;
-        if sl.stalls >= sw.min_stalls {
-            sl.e_val = min(1e12, sl.e_val * 1.18);
-        }
     }
-    let frustrated = sl.e_val >= sw.threshold;
+    // Valid ONS-Kelly supermartingale frustration over independent non-overlapping loss pairs (L_{2k-1}, L_{2k}):
+    // Under any stationary i.i.d. (even Cauchy!) stream, E[d_pair] == 0 -> exact Ville bound <= alpha (kills `*= 1.18`!).
+    let a_safe = if is_finite(sw.alpha) { clamp(sw.alpha, 1e-4, 0.25) } else { 0.05 };
+    sw.alpha = a_safe;
+    sw.threshold = 1.0 / a_safe;
+    sl.frust.alpha = a_safe;
+    if !is_finite(ood_loss) {
+        sl.e_val = ons_frustration_update(sl.frust, 1.0);
+        sl.has_pair_prev = false;
+    } else if !sl.has_pair_prev {
+        sl.pair_prev_loss = ood_loss;
+        sl.has_pair_prev = true;
+        sl.e_val = ons_frustration_wealth(sl.frust);
+    } else {
+        let prev = sl.pair_prev_loss;
+        sl.has_pair_prev = false;
+        let sgn = if ood_loss > prev { 1.0 } else if ood_loss < prev { -1.0 } else { 0.0 };
+        let rel = ons_bounded_ratio(ood_loss, prev);
+        let d_pair = 0.5 * sgn + 0.5 * rel;
+        sl.e_val = ons_frustration_update(sl.frust, d_pair);
+    }
+    let frustrated = sl.frust.frustrated || sl.frust.log_wealth >= -log(a_safe);
     let ratchet_fail = sl.evals >= sw.min_stalls && sl.mdl_gain <= 0.0;
     let tkey = meta_tactic_regime_key(tid, sw.regime_hash);
     if frustrated || ratchet_fail {
