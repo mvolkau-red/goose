@@ -157,33 +157,33 @@ fn yyyymm_from_ms(ts_ms: u64, out: u8[>..]&) {
 }
 
 root struct SdlcEvent {
-    v:           i64            = 1,
-    kind:        u8[>..]        = [],
-    id:          u8[>..]        = [],
-    rev:         i64            = 1,
-    status:      u8[>..]        = [],
-    stage:       u8[>..]        = [],
-    cone:        u8[>..]        = [],
-    actor:       u8[>..]        = [],
-    tier:        u8[>..]        = [], // "user" | "draft" | "verifier"
-    hlc:         u64            = 0,
-    prev:        u8[>..]        = [],
-    title:       u8[>..]        = [],
-    summary:     u8[>..]        = [],
-    deps:        u8[>..]        = [],
-    edge:        u8[>..]        = [],
-    spec_hash:   u8[>..]        = [],
+    v:              i64            = 1,
+    kind:           u8[>..]        = [],
+    id:             u8[>..]        = [],
+    rev:            i64            = 1,
+    status:         u8[>..]        = [],
+    stage:          u8[>..]        = [],
+    cone:           u8[>..]        = [],
+    actor:          u8[>..]        = [],
+    tier:           u8[>..]        = [], // "user" | "draft" | "verifier"
+    hlc:            u64            = 0,
+    prev:           u8[>..]        = [],
+    title:          u8[>..]        = [],
+    summary:        u8[>..]        = [],
+    deps:           u8[>..]        = [],
+    edge:           u8[>..]        = [],
+    spec_hash:      u8[>..]        = [],
     mutants:        i64            = 0,
     verifier_epoch: i64            = 0,
     compiler_ver:   u8[>..]        = [],
     teach:          u8[>..]        = [],
-    weights:     CharterWeights = CharterWeights {},
-    has_weights: bool           = false,
-    max_wip:     i64            = 2,
-    max_vq:      i64            = 2,
-    auto_cont:   bool           = true,
-    phase_sync:  bool           = true,
-    ev_hash:     u8[>..]        = [],
+    weights:        CharterWeights = CharterWeights {},
+    has_weights:    bool           = false,
+    max_wip:        i64            = 2,
+    max_vq:         i64            = 2,
+    auto_cont:      bool           = true,
+    phase_sync:     bool           = true,
+    ev_hash:        u8[>..]        = [],
 }
 
 fn sdlc_reset_event(ev: SdlcEvent&) {
@@ -293,9 +293,9 @@ fn sdlc_parse_event(line: const u8[:], ev: SdlcEvent&) -> bool {
     if tr.len < 2 || tr[0] != '{' { return false; }
     sdlc_reset_event(ev);
     var r = json::reader(tr);
-    var sc: u8[>..] = [];
-    var wi: i64 = 0;
-    var wpi: i64 = 0;
+    var sc:  u8[>..] = [];
+    var wi:  i64     = 0;
+    var wpi: i64     = 0;
     var has_wip = false;
     var bad_arr = false;
     json::each_member(r) { k =>
@@ -431,22 +431,22 @@ struct SdlcCharterRev {
 }
 
 root struct SdlcState {
-    pool:              u8[>..]                     = [],
-    events_total:      i64                         = 0,
-    mmr:               gfork_columns::RgCompactMmr = gfork_columns::RgCompactMmr {},
-    mmr_root:          u8[32]                      = [0; 32],
-    entities:          SdlcEntity[>..]             = [],
-    edges:             SdlcEdgeRec[>..]            = [],
-    charter_revs:      SdlcCharterRev[>..]         = [],
-    active_charter:    SdlcCharterRev              = SdlcCharterRev {},
+    pool:           u8[>..]                     = [],
+    events_total:   i64                         = 0,
+    mmr:            gfork_columns::RgCompactMmr = gfork_columns::RgCompactMmr {},
+    mmr_root:       u8[32]                      = [0; 32],
+    entities:       SdlcEntity[>..]             = [],
+    edges:          SdlcEdgeRec[>..]            = [],
+    charter_revs:   SdlcCharterRev[>..]         = [],
+    active_charter: SdlcCharterRev              = SdlcCharterRev {},
     // 3 O(delta) DBSP incremental counters:
-    unverified_done:   i64                         = 0,
-    killed_revival:    i64                         = 0,
-    open_c0_friction:  i64                         = 0,
+    unverified_done:  i64 = 0,
+    killed_revival:   i64 = 0,
+    open_c0_friction: i64 = 0,
     // Live TOC Drum-Buffer-Rope & MVReg counts:
-    wip_claimed:       i64                         = 0,
-    wip_verify_queue:  i64                         = 0,
-    conflict_count:    i64                         = 0,
+    wip_claimed:      i64 = 0,
+    wip_verify_queue: i64 = 0,
+    conflict_count:   i64 = 0,
 }
 
 pure inline fn sdlc_str(st: const SdlcState&, sp: StrSpan) -> const u8[:] {
@@ -519,8 +519,8 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
     let idx = sdlc_find_entity(st, ev.id[..]);
     if idx < 0 {
         let init_st: const u8[:] = if ev.kind[..] == "KILL" {
-                                       if ev.status[..] == "DROPPED" { "DROPPED" } else { "KILLED" }
-                                   } else if ev.status.len > 0 { ev.status[..] }
+            if ev.status[..] == "DROPPED" { "DROPPED" } else { "KILLED" }
+        } else if ev.status.len > 0 { ev.status[..] }
                                    else { "DRAFT" };
         let sh_s: const u8[:] = if ev.spec_hash.len > 0 { ev.spec_hash[..] }
                                 else if ev.kind[..] == "KILL" { "" }
@@ -580,8 +580,8 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
     //   - Otherwise keep EVERY unseen existing head `h != ev.prev && h != eh`, then add `eh`!
     //   - Non-resolve lifecycle events (`IMPL`/`VERIFY`) never silently clear an existing conflict!
     let cur_heads = sdlc_str(st, st.entities[idx].head_hashes);
-    var new_heads: u8[>..] = [];
-    var new_n_heads: i64 = 0;
+    var new_heads:   u8[>..] = [];
+    var new_n_heads: i64     = 0;
     if ev.prev[..] == "*" {
         new_heads.append(eh[..]);
         new_n_heads = 1;
@@ -724,12 +724,12 @@ var g_sdlc_seq: i64 = 0;
 fn sdlc_emit_inbox(root_dir: const u8[:], ev_in: const SdlcEvent&, out_hash: u8[>..]&) -> bool {
     out_hash.clear();
     var ev = SdlcEvent {
-        v: ev_in.v, rev: ev_in.rev,
-        hlc: if ev_in.hlc > 0 { ev_in.hlc } else { sdlc_now_ms() },
-        mutants: ev_in.mutants, verifier_epoch: ev_in.verifier_epoch, weights: ev_in.weights,
+        v:           ev_in.v, rev: ev_in.rev,
+        hlc:         if ev_in.hlc > 0 { ev_in.hlc } else { sdlc_now_ms() },
+        mutants:     ev_in.mutants, verifier_epoch: ev_in.verifier_epoch, weights: ev_in.weights,
         has_weights: ev_in.has_weights || ev_in.kind[..] == "CHARTER",
-        max_wip: ev_in.max_wip, max_vq: ev_in.max_vq,
-        auto_cont: ev_in.auto_cont, phase_sync: ev_in.phase_sync,
+        max_wip:     ev_in.max_wip, max_vq: ev_in.max_vq,
+        auto_cont:   ev_in.auto_cont, phase_sync: ev_in.phase_sync,
     };
     ev.kind.append(ev_in.kind[..]);
     ev.id.append(ev_in.id[..]);
@@ -804,8 +804,8 @@ fn sdlc_flush_inbox(root_dir: const u8[:]) -> i64, bool {
         }
     };
 
-    var delta: u8[>..] = [];
-    var flushed: i64 = 0;
+    var delta:   u8[>..] = [];
+    var flushed: i64     = 0;
     var bad_inbox = false;
     var to_del = csr::CsrBytes {};
     var fbuf: u8[>..] = [];
@@ -892,7 +892,7 @@ fn sdlc_load_state(root_dir: const u8[:], st: SdlcState&, flush_inbox: bool = tr
                 for i in 0..nfiles { ord.push(i); }
                 sort(ord[..]) { a, b => bytes_lt(csr::csr_get(files, a), csr::csr_get(files, b)) };
                 var fbuf: u8[>..] = [];
-                var fp: u8[>..] = [];
+                var fp:   u8[>..] = [];
                 for oi in 0..ord.len {
                     fp.clear();
                     fs::join(fp, inbox_dir[..], csr::csr_get(files, ord[oi]));
@@ -1012,7 +1012,7 @@ fn sdlc_append_episode(root_dir: const u8[:], op: const u8[:], req_id: const u8[
 // `54A-0-META-SIGNAL`: Deduped `verify_round`/`mutate_round` signal episode emitter (`<=1` per `(op, req_id, diff_h16, tier, verdict)`).
 // NEVER writes to `.gfork/episodes.roots.jsonl` (preserves canonical 1-PRE/1-POST ticket seals!).
 fn sdlc_append_signal_episode(root_dir: const u8[:], op: const u8[:], req_id: const u8[:],
-                              verdict: const u8[:], blame_mask: u32, tier: i64,
+                              verdict:  const u8[:], blame_mask: u32, tier: i64,
                               diff_h16: const u8[:], zstd_bpl: f64, del_ratio: f64,
                               slab_fns: i64, slab_kc: i64, cone: const u8[:]) -> bool {
     var ldir: u8[>..] = [];
@@ -1196,13 +1196,13 @@ fn sdlc_load_locked_cones_cached(root_dir: const u8[:], out: SdlcLocksSnapshot&,
     // Cache miss or non-empty inbox: seqlock double-check around `sdlc_load_state` (flushes inbox!) so a concurrent
     // writer cannot stamp a newer `V2` header onto older `V1` locks!
     let _, ok_f = sdlc_flush_inbox(root_dir);
-    var sz1: i64 = 0; var mt1: i64 = 0; var kd1: u8 = 0;
+    var sz1:      i64     = 0; var mt1: i64 = 0; var kd1: u8 = 0;
     var tail_hx1: u8[>..] = [];
     let ok_pre = ok_f && stat_raw(log_p[..], sz1, mt1, kd1) && kd1 == 1 &&
                  sdlc_tail_blake3_hex16(log_p[..], sz1, tail_hx1);
     var st = SdlcState {};
     if !sdlc_load_state(root_dir, st) { return false; }
-    var sz2: i64 = 0; var mt2: i64 = 0; var kd2: u8 = 0;
+    var sz2:      i64     = 0; var mt2: i64 = 0; var kd2: u8 = 0;
     var tail_hx2: u8[>..] = [];
     var can_write = ok_pre && stat_raw(log_p[..], sz2, mt2, kd2) && kd2 == 1 &&
                     sz1 == sz2 && mt1 == mt2 &&
@@ -1287,7 +1287,7 @@ fn sdlc_format_charter_slice(st: const SdlcState&, role: const u8[:], agents_hx:
         tmp.append("  ethos: DX 95/5; synergy/fusion; no bench-tricking; remote_exp=auto-for-metal; 0 kw/0 new stdlib; apply/drop (revivable); run till queue empty.\n");
     }
     if role == "researcher" {
-        tmp.append("  role[researcher]: 3-Spectre Trio + Judge-Call hunting synergy/fusion/emergent-features/supersession/revivals (remote_exp=auto-for-metal); NEVER touch locked cones; emit numbered apply/drop Decision Card; overlap-guarded apply.\n");
+        tmp.append("  role[researcher]: 3-Spectre+Judge (synergy/fusion/supersede/revive, remote_exp=auto-for-metal); NEVER touch locked cones; 4-Tag(Seam:sym@file, Reuse/Del<=8f/600ch, Fail-closed, Hazard); apply/drop Card.\n");
     } else if role == "verifier" {
         tmp.append("  role[verifier]: independent (verifier!=impl), fresh spec_hash/charter_hash, 0 mutants, 0 unwired islands, Layer-0 frozen, emit GEPA blame bits on reject.\n");
     } else {
@@ -1381,8 +1381,8 @@ fn sdlc_propagate_jtms_stale(st: SdlcState&) {
     if !sdlc_build_dep_csr(st, g, gs) { return; }
     csr::csr_transpose(g, rev, gs);
     let empty_stop: u8[>..] = [];
-    var cone: u32[>..] = [];
-    var seeds: u32[1] = [0];
+    var cone:  u32[>..] = [];
+    var seeds: u32[1]   = [0];
     for u in 0..n {
         let ust = sdlc_str(st, st.entities[u].status);
         let u_killed = ust == "KILLED" || ust == "DROPPED";
@@ -1471,7 +1471,7 @@ fn sdlc_find_node_cycle(g: const csr::CsrSlice<u32>&, gs: csr::GraphScratch&, st
             let w = g.data[ei];
             if w == su {
                 var rev: u32[>..] = [];
-                var cur: i64 = u;
+                var cur: i64      = u;
                 while cur >= 0 {
                     rev.push(cur as! u32);
                     cur = gs.parent[cur];
@@ -1554,7 +1554,7 @@ fn sdlc_deps_satisfied(st: const SdlcState&, deps_csv: const u8[:]) -> bool {
     var cone: u32[>..] = [];
     let empty_stop: u8[>..] = [];
     csr::csr_bfs_cone(g, gs, seeds[..], empty_stop[..], cone);
-    var comp_id: u32[>..] = [];
+    var comp_id:    u32[>..] = [];
     var comp_sizes: u32[>..] = [];
     let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes);
     var miss: u8[>..] = [];
@@ -1574,7 +1574,7 @@ fn sdlc_entity_deps_satisfied(st: const SdlcState&, ent_idx: i64) -> bool {
     var g = csr::CsrSlice<u32> {};
     var gs = csr::GraphScratch {};
     if !sdlc_build_dep_csr(st, g, gs) { return false; }
-    var comp_id: u32[>..] = [];
+    var comp_id:    u32[>..] = [];
     var comp_sizes: u32[>..] = [];
     let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes);
     return sdlc_entity_deps_satisfied_csr(st, g, gs, comp_id[..], comp_sizes[..], ent_idx);
@@ -1589,7 +1589,7 @@ fn sdlc_explain(st: const SdlcState&, id: const u8[:], out: u8[>..]&) -> bool {
     var g = csr::CsrSlice<u32> {};
     var gs = csr::GraphScratch {};
     if sdlc_build_dep_csr(st, g, gs) {
-        var comp_id: u32[>..] = [];
+        var comp_id:    u32[>..] = [];
         var comp_sizes: u32[>..] = [];
         let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes);
         var cyc: u32[>..] = [];
@@ -1607,11 +1607,11 @@ fn sdlc_explain(st: const SdlcState&, id: const u8[:], out: u8[>..]&) -> bool {
             return true;
         }
         // 2. Indirect reachable cycle `idx -> ... -> c0 -> ... -> c0` (P0-2: 1:1 parity with `sdlc_entity_deps_satisfied`!).
-        var is_cyc: u8[>..] = []; is_cyc.resize(n, 0);
-        var is_kill: u8[>..] = []; is_kill.resize(n, 0);
+        var is_cyc:   u8[>..] = []; is_cyc.resize(n, 0);
+        var is_kill:  u8[>..] = []; is_kill.resize(n, 0);
         var is_unmet: u8[>..] = []; is_unmet.resize(n, 0);
-        var is_miss: u8[>..] = []; is_miss.resize(n, 0);
-        var mtmp: u8[>..] = [];
+        var is_miss:  u8[>..] = []; is_miss.resize(n, 0);
+        var mtmp:     u8[>..] = [];
         for i in 0..n {
             if sdlc_first_missing_dep(st, sdlc_str(st, st.entities[i].deps), mtmp) { is_miss[i] = 1; }
             if i == idx { continue; }
@@ -1677,13 +1677,13 @@ fn sdlc_explain(st: const SdlcState&, id: const u8[:], out: u8[>..]&) -> bool {
 }
 
 fn sdlc_pick_next_contracted(st: const SdlcState&) -> i64 {
-    var best_i: i64 = -1;
+    var best_i:  i64 = -1;
     var best_sc: f64 = -1.0e9;
     // P1-2: Build dep CSR + Tarjan SCC ONCE before candidate loop (eliminates O(C * N * E) rebuilds!).
     var g = csr::CsrSlice<u32> {};
     var gs = csr::GraphScratch {};
     let has_g = sdlc_build_dep_csr(st, g, gs);
-    var comp_id: u32[>..] = [];
+    var comp_id:    u32[>..] = [];
     var comp_sizes: u32[>..] = [];
     if has_g { let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes); }
     for i in 0..st.entities.len {
@@ -1869,7 +1869,7 @@ pure fn sdlc_prim_mask(cone: const u8[:], title: const u8[:], summary: const u8[
 }
 
 fn sdlc_bloom_add_tokens(bf: SymbolSpillBloom&, text: const u8[:]) {
-    var i: i64 = 0;
+    var i:   i64     = 0;
     var tok: u8[>..] = [];
     while i < text.len {
         while i < text.len && !sdlc_is_word_ch(text[i]) { i += 1; }
@@ -1887,10 +1887,10 @@ fn sdlc_bloom_add_tokens(bf: SymbolSpillBloom&, text: const u8[:]) {
 // Deduplicated bloom token overlap (filters repo stopwords & counts each matching token at most once!).
 fn sdlc_bloom_overlap(bf: const SymbolSpillBloom&, text: const u8[:]) -> i64 {
     if bf.inserted == 0 || bf.saturated { return 0; }
-    var hits: i64 = 0;
-    var seen_h: u64[8] = [0; 8];
-    var i: i64 = 0;
-    var tok: u8[>..] = [];
+    var hits:   i64     = 0;
+    var seen_h: u64[8]  = [0; 8];
+    var i:      i64     = 0;
+    var tok:    u8[>..] = [];
     while i < text.len && hits < 8 {
         while i < text.len && !sdlc_is_word_ch(text[i]) { i += 1; }
         let s = i;
@@ -1959,12 +1959,12 @@ fn sdlc_cone_target_spec(tok_norm: const u8[:], pkg_out: u8[>..]&, mod_out: u8[>
     return 0;
 }
 
-// Extracts top-40-line `import ...;` items ONCE per `.goose` file, properly stripping `/* ... */` (single & multi-line) and `//`.
+// Extracts top-40-line `import ...;` items ONCE per `.goose` file (8 KiB range read), properly stripping `/* ... */` and `//`.
 fn sdlc_extract_file_imports(file_path: const u8[:], out_imps: csr::CsrBytes&) {
     csr::csr_clear(out_imps);
     var raw: u8[>..] = [];
-    if !read_file(file_path, raw) { return; }
-    var pos: i64 = 0;
+    if read_file(file_path, 0, 8192, raw) < 0 { return; }
+    var pos:        i64 = 0;
     var lines_read: i64 = 0;
     var in_block_c = false;
     var clean: u8[>..] = [];
@@ -2045,16 +2045,198 @@ fn sdlc_imports_match_target(src_norm: const u8[:], imps: const csr::CsrBytes&,
     return false;
 }
 
+// `54A-SPEC-HYGIENE-PULSE`: 0%-FP cone path existence check (accepts existing files/dirs OR new files whose
+// immediate parent dir exists, e.g. brand-new `test/phase54a_*_verify.goose`; enforces only when `root_dir` has a source tree).
+fn sdlc_repo_has_source_tree(root_dir: const u8[:]) -> bool {
+    var p: u8[>..] = [];
+    let roots: (const u8[:])[6] = [".git", "src", "stdlib", "packages", "tools", "test"];
+    for r in roots {
+        p.clear(); fs::join(p, root_dir, r);
+        if is_dir(p[..]) || file_exists(p[..]) { return true; }
+    }
+    return false;
+}
+
+fn sdlc_check_cone_paths_exist(root_dir: const u8[:], cone: const u8[:], err_out: u8[>..]&) -> bool {
+    if cone.len == 0 { return true; }
+    let enforce_fs = sdlc_repo_has_source_tree(root_dir);
+    var ok_all = true;
+    var tok:   u8[>..] = [];
+    var full:  u8[>..] = [];
+    var pfull: u8[>..] = [];
+    each_split(cone, ',') { raw =>
+        if ok_all {
+            let t = trim(raw);
+            if t.len > 0 {
+                if fs::is_abs_path(t) || (t.len >= 2 && t[1] == ':') {
+                    format(err_out, "invalid cone path '", t, "' (absolute/drive path disallowed); ");
+                    ok_all = false;
+                } else {
+                    sdlc_norm_cone_tok(t, tok);
+                    if tok.len == 0 {
+                        // Ignore empty trailing slash
+                    } else if tok[..] == ".." || starts_with(tok[..], "../") ||
+                              ends_with(tok[..], "/..") || find(tok[..], "/../") >= 0 {
+                        format(err_out, "invalid cone path '", tok[..], "' (path traversal disallowed); ");
+                        ok_all = false;
+                    } else if enforce_fs {
+                        full.clear(); fs::join(full, root_dir, tok[..]);
+                        if !file_exists(full[..]) && !is_dir(full[..]) {
+                            let pdir = fs::dir(tok[..]);
+                            var parent_ok = false;
+                            if pdir.len == 0 || pdir == "." {
+                                parent_ok = is_dir(root_dir);
+                            } else {
+                                pfull.clear(); fs::join(pfull, root_dir, pdir);
+                                parent_ok = is_dir(pfull[..]);
+                            }
+                            if !parent_ok {
+                                format(err_out, "invalid cone path '", tok[..], "' (neither path nor parent '", pdir, "' exists); ");
+                                ok_all = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    return ok_all;
+}
+
+pure fn sdlc_count_word_plus(s: const u8[:]) -> i64 {
+    var cnt: i64 = 0;
+    var i:   i64 = 0;
+    while i + 4 <= s.len {
+        if s[i] == 'P' && s[i + 1] == 'L' && s[i + 2] == 'U' && s[i + 3] == 'S' {
+            let l_ok = i == 0 || !sdlc_is_word_ch(s[i - 1]);
+            let r_ok = i + 4 == s.len || !sdlc_is_word_ch(s[i + 4]);
+            if l_ok && r_ok { cnt += 1; i += 4; continue; }
+        }
+        i += 1;
+    }
+    return cnt;
+}
+
+pure fn sdlc_has_sym_at_file(s: const u8[:]) -> bool {
+    for i in 1..(s.len - 1) {
+        if s[i] == '@' && sdlc_is_word_ch(s[i - 1]) && sdlc_is_word_ch(s[i + 1]) { return true; }
+    }
+    return false;
+}
+
+// Strictly 0%-blocking 4-Tag Spec Hygiene & mega-cone/summary split advisory (`54A-SPEC-HYGIENE-PULSE`).
+fn sdlc_append_spec_hygiene(id: const u8[:], cone: const u8[:], summary: const u8[:], out_buf: u8[>..]&) {
+    var n_files: i64     = 0;
+    var tok:     u8[>..] = [];
+    each_split(cone, ',') { raw =>
+        sdlc_norm_cone_tok(raw, tok);
+        if tok.len > 0 { n_files += 1; }
+    };
+    let plus_cnt = sdlc_count_word_plus(summary);
+    if n_files > 8 || summary.len > 600 || plus_cnt >= 3 {
+        format(out_buf, "CONE_SPLIT_HINT(", id, ":");
+        if n_files > 8 { format(out_buf, " files=", n_files, ">8"); }
+        if summary.len > 600 { format(out_buf, " len=", summary.len, ">600"); }
+        if plus_cnt >= 3 { format(out_buf, " PLUS=", plus_cnt, ">=3"); }
+        out_buf.append("); ");
+    }
+    let has_seam = find(summary, "Seam:") >= 0 || find(summary, "seam:") >= 0 ||
+                   (summary.len >= 3 && sdlc_has_sym_at_file(summary));
+    let has_fc = find(summary, "Fail-closed:") >= 0 || find(summary, "fail-closed") >= 0 ||
+                 find(summary, "Fail-Closed") >= 0;
+    let has_haz = find(summary, "Hazard:") >= 0 || find(summary, "hazard") >= 0 || find(summary, "mutant") >= 0;
+    if !has_seam || !has_fc || !has_haz {
+        format(out_buf, "SPEC_HYGIENE(", id, ": missing ");
+        var first = true;
+        if !has_seam { out_buf.append("Seam"); first = false; }
+        if !has_fc { if !first { out_buf.push('/'); } out_buf.append("Fail-closed"); first = false; }
+        if !has_haz { if !first { out_buf.push('/'); } out_buf.append("Hazard"); }
+        out_buf.append("); ");
+    }
+}
+
+// Reuses `sdlc_cone_target_spec` + `sdlc_extract_file_imports` + `sdlc_imports_match_target` to list
+// `test/*.goose` files importing any module in `cone` (0 syscalls for C++/docs cones!).
+fn sdlc_append_blast_tests(root_dir: const u8[:], cone: const u8[:], out_buf: u8[>..]&) -> i64 {
+    if cone.len == 0 { return 0; }
+    var t_kinds: i64[>..] = [];
+    var t_pkgs = csr::CsrBytes {};
+    var t_mods = csr::CsrBytes {};
+    var t_dirs = csr::CsrBytes {};
+    var tn:     u8[>..] = [];
+    var tpkg:   u8[>..] = [];
+    var tmod:   u8[>..] = [];
+    var tdir_t: u8[>..] = [];
+    each_split(cone, ',') { raw =>
+        sdlc_norm_cone_tok(raw, tn);
+        if tn.len > 0 {
+            let tk = sdlc_cone_target_spec(tn[..], tpkg, tmod, tdir_t);
+            if tk > 0 {
+                t_kinds.push(tk);
+                let _ = csr::csr_push(t_pkgs, tpkg[..]);
+                let _ = csr::csr_push(t_mods, tmod[..]);
+                let _ = csr::csr_push(t_dirs, tdir_t[..]);
+            }
+        }
+    };
+    if t_kinds.len == 0 { return 0; }
+    var tdir: u8[>..] = [];
+    fs::join(tdir, root_dir, "test");
+    if !is_dir(tdir[..]) { return 0; }
+    var listing: u8[>..] = [];
+    if !list_dir(tdir[..], listing) { return 0; }
+    var tests = csr::CsrBytes {};
+    each_split(listing[..], '\n') { nm_raw =>
+        let nm = trim(nm_raw);
+        if ends_with(nm, ".goose") { let _ = csr::csr_push(tests, nm); }
+    };
+    let nt = csr::csr_len(tests);
+    if nt == 0 { return 0; }
+    var hits:  i64     = 0;
+    var rel:   u8[>..] = [];
+    var spath: u8[>..] = [];
+    var imps = csr::CsrBytes {};
+    // `list_dir` returns bytewise-sorted entries; iterate in reverse to surface newest `phase54*`/`phase53*` suites first!
+    var k = nt - 1;
+    while k >= 0 {
+        let nm = csr::csr_get(tests, k);
+        k -= 1;
+        rel.clear();
+        format(rel, "test/", nm);
+        if sdlc_cones_overlap(rel[..], cone) { continue; }
+        spath.clear();
+        fs::join(spath, root_dir, rel[..]);
+        sdlc_extract_file_imports(spath[..], imps);
+        if csr::csr_len(imps) == 0 { continue; }
+        var matched = false;
+        for ti in 0..t_kinds.len {
+            if sdlc_imports_match_target(rel[..], imps, t_kinds[ti], csr::csr_get(t_pkgs, ti),
+                                         csr::csr_get(t_mods, ti), csr::csr_get(t_dirs, ti)) {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            if hits == 0 { out_buf.append("BLAST_TESTS: "); }
+            else if hits < 6 { out_buf.append(", "); }
+            if hits < 6 { out_buf.append(rel[..]); }
+            hits += 1;
+        }
+    }
+    if hits > 6 { format(out_buf, " (+", hits - 6, " more)"); }
+    return hits;
+}
+
 // 100%-exact 1-hop import edge detector across disjoint cones (parses each source `.goose` file ONCE!).
 fn sdlc_cone_imports_target(root_dir: const u8[:], src_cone: const u8[:], target_cone: const u8[:]) -> bool {
     if src_cone.len == 0 || target_cone.len == 0 { return false; }
     var hit = false;
-    var sn: u8[>..] = [];
+    var sn:    u8[>..] = [];
     var spath: u8[>..] = [];
-    var tn: u8[>..] = [];
-    var tpkg: u8[>..] = [];
-    var tmod: u8[>..] = [];
-    var tdir: u8[>..] = [];
+    var tn:    u8[>..] = [];
+    var tpkg:  u8[>..] = [];
+    var tmod:  u8[>..] = [];
+    var tdir:  u8[>..] = [];
     var imps = csr::CsrBytes {};
     each_split(src_cone, ',') { s_raw =>
         if !hit {
@@ -2261,9 +2443,9 @@ fn sdlc_append_synergy_hints(root_dir: const u8[:], st: const SdlcState&, target
     sdlc_bloom_add_tokens(tbf, ttitle);
     sdlc_bloom_add_tokens(tbf, tsum);
 
-    var syn_cnt: i64 = 0;
+    var syn_cnt:  i64    = 0;
     var rev_idxs: i64[3] = [-1, -1, -1];
-    var rev_sc: i64[3] = [0, 0, 0];
+    var rev_sc:   i64[3] = [0, 0, 0];
     for oi in 0..st.entities.len {
         if oi == target_idx { continue; }
         let oe = st.entities[oi];
@@ -2325,14 +2507,14 @@ fn sdlc_format_merge_radar(root_dir: const u8[:], st: const SdlcState&, merged_i
     var g = csr::CsrSlice<u32> {};
     var gs = csr::GraphScratch {};
     let has_g = sdlc_build_dep_csr(st, g, gs);
-    var comp_id: u32[>..] = [];
+    var comp_id:    u32[>..] = [];
     var comp_sizes: u32[>..] = [];
     if has_g { let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes); }
-    var unb_cnt: i64 = 0;
+    var unb_cnt:  i64    = 0;
     var lev_idxs: i64[3] = [-1, -1, -1];
-    var lev_sc: i64[3] = [0, 0, 0];
+    var lev_sc:   i64[3] = [0, 0, 0];
     var rev_idxs: i64[3] = [-1, -1, -1];
-    var rev_sc: i64[3] = [0, 0, 0];
+    var rev_sc:   i64[3] = [0, 0, 0];
     for i in 0..n {
         if i == merged_idx { continue; }
         let e = st.entities[i];
@@ -2391,7 +2573,7 @@ fn sdlc_format_wake_radar(root_dir: const u8[:], st: const SdlcState&, role: con
         let npm = sdlc_prim_mask(ncone, sdlc_str(st, ne.title), sdlc_str(st, ne.summary));
         let empty_bf = SymbolSpillBloom {};
         var l_ids: i64[3] = [-1, -1, -1];
-        var l_sc: i64[3] = [0, 0, 0];
+        var l_sc:  i64[3] = [0, 0, 0];
         for i in 0..st.entities.len {
             if i == next_idx { continue; }
             let e = st.entities[i];
@@ -2410,10 +2592,10 @@ fn sdlc_format_wake_radar(root_dir: const u8[:], st: const SdlcState&, role: con
     }
     // Line 3 (researcher): top active cross-pillar synergy pair, falling back to top DROPPED revive candidate
     if role == "researcher" && lines < 3 {
-        var best_a: i64 = -1; var best_b: i64 = -1; var best_sc: i64 = 0;
-        var act_idxs: i64[>..] = [];
-        var act_pms: u64[>..] = [];
-        var merged_pm: u64 = 0;
+        var best_a:    i64      = -1; var best_b: i64 = -1; var best_sc: i64 = 0;
+        var act_idxs:  i64[>..] = [];
+        var act_pms:   u64[>..] = [];
+        var merged_pm: u64      = 0;
         for i in 0..st.entities.len {
             let e = st.entities[i];
             let es = sdlc_str(st, e.status);
@@ -2439,7 +2621,7 @@ fn sdlc_format_wake_radar(root_dir: const u8[:], st: const SdlcState&, role: con
             lines += 1;
         } else if merged_pm != 0 {
             var r_ids: i64[3] = [-1, -1, -1];
-            var r_sc: i64[3] = [0, 0, 0];
+            var r_sc:  i64[3] = [0, 0, 0];
             for i in 0..st.entities.len {
                 let e = st.entities[i];
                 if sdlc_str(st, e.status) != "DROPPED" { continue; }
@@ -2494,7 +2676,7 @@ fn sdlc_plan_check(root_dir: const u8[:], st: const SdlcState&, plan_file: const
         var vp: u8[>..] = []; fs::join(vp, root_dir, ".gfork/local/sdlc_plan_view.md");
         if file_exists(vp[..]) { let _ = csr::csr_push(files_to_check, vp[..]); }
     }
-    var raw: u8[>..] = [];
+    var raw:  u8[>..] = [];
     var uerr: u8[>..] = [];
     for fi in 0..csr::csr_len(files_to_check) {
         let f = csr::csr_get(files_to_check, fi);
@@ -2618,7 +2800,7 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
         return false;
     }
     let tier_s: const u8[:] = if is_human { "user" } else { "draft" };
-    let act_s: const u8[:] = if actor.len > 0 { actor } else if is_human { "human" } else { "agent" };
+    let act_s:  const u8[:] = if actor.len > 0 { actor } else if is_human { "human" } else { "agent" };
     var eh: u8[>..] = [];
     var ev = SdlcEvent {};
     var lev = SdlcEvent {};
@@ -2659,6 +2841,9 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
                 if st.entities[idx].n_heads <= 1 && cur_s != "KILLED" && cur_s != "DROPPED" && cur_s != "MERGED" &&
                    cur_s != "CONTRACTED" && cur_s != "CLAIMED" && cur_s != "IMPL_SUBMITTED" && cur_s != "VERIFIED" {
                     let cand_cone = sdlc_str(st, st.entities[idx].cone);
+                    if !sdlc_check_cone_paths_exist(root_dir, cand_cone, res.msg) {
+                        preflight_err = true;
+                    }
                     let cand_sum = sdlc_str(st, st.entities[idx].summary);
                     let cand_sk = if cand_sum.len >= 24 { sketch256_from_bytes(cand_sum) } else { Sketch256 {} };
                     var this_ov = false;
@@ -2695,7 +2880,7 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
             }
         }
     };
-    if res.overlap_blocked > 0 { return false; }
+    if preflight_err || res.overlap_blocked > 0 { return false; }
 
     // Step 0 (`53A-FOLD-OVERLAP`): Bury validated superseded active REQ tickets.
     each_split(supersede_csv, ',') { sid_raw =>
@@ -2847,14 +3032,21 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
         return false;
     }
     for ai in 0..csr::csr_len(accepted_ids) {
-        let aidx = sdlc_find_entity(st, csr::csr_get(accepted_ids, ai));
-        if aidx >= 0 { sdlc_append_synergy_hints(root_dir, st, aidx, res.msg); }
+        let aid = csr::csr_get(accepted_ids, ai);
+        let aidx = sdlc_find_entity(st, aid);
+        if aidx >= 0 {
+            let ae = st.entities[aidx];
+            let acone = sdlc_str(st, ae.cone);
+            sdlc_append_synergy_hints(root_dir, st, aidx, res.msg);
+            sdlc_append_spec_hygiene(aid, acone, sdlc_str(st, ae.summary), res.msg);
+            if sdlc_append_blast_tests(root_dir, acone, res.msg) > 0 { res.msg.append("; "); }
+        }
     }
     let rok = sdlc_plan_render(root_dir, st, out_plan);
     var perr: u8[>..] = [];
     res.plan_ok = rok && sdlc_plan_check(root_dir, st, out_plan, perr);
     if !res.plan_ok && perr.len > 0 { res.msg.append(perr[..]); }
-    let steer: i64 = if is_human || teach.len > 0 { 3 } else { 0 };
+    let steer:     i64         = if is_human || teach.len > 0 { 3 } else { 0 };
     let ep_target: const u8[:] = if accept_csv.len > 0 { accept_csv }
                                  else if supersede_csv.len > 0 { supersede_csv }
                                  else if skip_csv.len > 0 { skip_csv }
@@ -2971,12 +3163,12 @@ fn sdlc_revive(root_dir: const u8[:], id: const u8[:], reason: const u8[:], acto
 
 // Shared entity status rollup helper (`sdlc_format_status` + `sdlc_format_stats`).
 struct SdlcEntityCounts {
-    done:       i64 = 0,
-    in_prog:    i64 = 0,
-    planned:    i64 = 0,
-    killed:     i64 = 0,
-    lessons:    i64 = 0,
-    mut_surv:   i64 = 0,
+    done:     i64 = 0,
+    in_prog:  i64 = 0,
+    planned:  i64 = 0,
+    killed:   i64 = 0,
+    lessons:  i64 = 0,
+    mut_surv: i64 = 0,
 }
 
 fn sdlc_count_entities(st: const SdlcState&) -> SdlcEntityCounts {
@@ -3164,7 +3356,7 @@ fn sdlc_count_episodes(root_dir: const u8[:], ep_total: i64&, teach_t3: i64&) {
     if is_dir(ep_dir[..]) {
         var listing: u8[>..] = [];
         if list_dir(ep_dir[..], listing) {
-            var fp: u8[>..] = [];
+            var fp:   u8[>..] = [];
             var fbuf: u8[>..] = [];
             each_split(listing[..], '\n') { nm_raw =>
                 let nm = trim(nm_raw);
