@@ -11,16 +11,24 @@
 //   R3: 4-Stage MCA Bottleneck Classifier (`frontend` / `dep_chain` / `port_pressure` / `balanced`, `jcc_32b_cliffs`, `stack_ratio`)
 //   R4: STLB / Page-Density Guidance (`os::alloc_huge` / `u32` slab coalescing when `stlb_cliff_cyc > 20`)
 
-import std, os, proc, json, blake3, binary, comptime, cli, cas, dictionary, prof;
+import std, os, proc, json, blake3, binary, comptime, cli, cas, dictionary, prof, trace_ir;
 import gfork_pack from "../packages/gfork_pack";
 
 const DT_STRUCT:       u8 = 1;
 const DT_FIELD:        u8 = 2;
 const DT_FN:           u8 = 7;
 const DT_NOTE:         u8 = 11;
+const DT_EFFECT:       u8 = 13;
 const DT_LAYOUT:       u8 = 16;
 const DT_FIELD_LAYOUT: u8 = 17;
 const DT_FIELD_ACCESS: u8 = 20;
+
+struct SymFnEff {
+    name_off: i64 = 0,
+    name_len: i64 = 0,
+    line:     i64 = 0,
+    eff_mask: i64 = 0,
+}
 
 struct SymStructInfo {
     name_off:        i64  = 0,
@@ -199,14 +207,15 @@ fn append_waste_mask_csv(out: u8[>..]&, mask: u32) {
     }
 }
 
-// CP-188a + 53C-CAUSAL-CEX-V2: Zero-temp-file O(N) Stage-1 reflection via `GFTBLv1\0` slab + `dictionary` bucketing!
+// CP-188a + 53C-CAUSAL-CEX-V2 + 54A-REPLAY-DDMIN-FLAGGER: Zero-temp-file O(N) Stage-1 reflection via `GFTBLv1\0` slab + `DT_EFFECT`!
 fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
                        names: u8[>..]&, structs_out: SymStructInfo[>..]&,
-                       hot_fns_out: (const u8[:])[>..]&, hot_fn_names: u8[>..]&) -> bool {
+                       hot_fns_out: (const u8[:])[>..]&, hot_fn_names: u8[>..]&,
+                       fn_effs_out: SymFnEff[>..]&) -> bool {
     var slab: u8[>..] = [];
     var err: u8[>..] = [];
     let rc = run_cmd([gbin, "query", "tables", target,
-                      "--table=structs,fields,layouts,field_layouts,field_accesses,notes,fns",
+                      "--table=structs,fields,layouts,field_layouts,field_accesses,notes,fns,effects",
                       "--format=slab"], slab, err);
     if rc != 0 || slab.len < 48 { return false; }
     let dig = blake3::hash(slab[40..]);
@@ -219,7 +228,37 @@ fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
     let t_flds,  ok_fd = gftbl_tab(slab[..], gs, DT_FIELD, GFTBL_W_FIELD);
     let t_facc,  ok_fa = gftbl_tab(slab[..], gs, DT_FIELD_ACCESS, GFTBL_W_FIELD_ACCESS);
     let t_fns,   ok_fn = gftbl_tab(slab[..], gs, DT_FN, GFTBL_W_FN);
+    let t_effs,  ok_ef = gftbl_tab(slab[..], gs, DT_EFFECT, GFTBL_W_EFFECT);
     if !ok_l || !ok_fl || !ok_n || !ok_fd || !ok_fa || !ok_fn { return false; }
+
+    let n_fns = t_fns.len / (GFTBL_W_FN * 8);
+    var fn_masks: i64[>..] = [];
+    fn_masks.resize(n_fns, 0);
+    if ok_ef {
+        let n_eff = t_effs.len / (GFTBL_W_EFFECT * 8);
+        for ei in 0..n_eff {
+            let ew = ei * GFTBL_W_EFFECT;
+            let fidx = gftbl_i64(t_effs, ew);
+            let kind = gftbl_i64(t_effs, ew + 1);
+            if kind == 5 && fidx >= 0 && fidx < n_fns {
+                fn_masks[fidx] |= (gftbl_i64(t_effs, ew + 6) & 0x7FFFFFFF);
+            }
+        }
+    }
+    for fi in 0..n_fns {
+        let fw = fi * GFTBL_W_FN;
+        let fname = gftbl_str(pool, t_fns, fw);
+        if fname.len == 0 { continue; }
+        let ffile = gftbl_str(pool, t_fns, fw + 3);
+        if ffile.len > 0 && !trace_ir::path_matches_target(ffile, target) { continue; }
+        let noff = names.len;
+        names.append(fname);
+        fn_effs_out.push(SymFnEff {
+            name_off: noff, name_len: fname.len,
+            line: gftbl_i64(t_fns, fw + 5),
+            eff_mask: fn_masks[fi],
+        });
+    }
 
     // Build O(1) collision-free index over `DT_FN` and `DT_LAYOUT` once!
     var fn_heads = dictionary<u64, i64> {};
@@ -512,10 +551,72 @@ fn collect_metal_advisories(src: const u8[:], out: (const u8[:])[>..]&) {
     }
 }
 
+// `54A-REPLAY-DDMIN-FLAGGER`: Deterministic runtime-to-code join over `trace_ir::collect_trace_flags` + `GFTBLv1` + MCA + fallbacks.
+fn sympathy_join(log: const trace_ir::TraceLog&, target: const u8[:], budget_p999_ns: u64, tail_min_ns: u64,
+                 names: const u8[:], asm_results: const SymAsmFn[:], fallbacks: const OptFallback[:],
+                 fn_effs: const SymFnEff[:], n_split64: i64, stlf_hits: i64,
+                 flag_pool: u8[>..]&, flags_out: trace_ir::TraceFlag[>..]&) -> i64 {
+    let _, _ = trace_ir::collect_trace_flags(log, budget_p999_ns, tail_min_ns, flag_pool, flags_out);
+    for fi in 0..flags_out.len {
+        let fpath = flag_pool[flags_out[fi].file_off..flags_out[fi].file_off + flags_out[fi].file_len];
+        let ffunc = flag_pool[flags_out[fi].func_off..flags_out[fi].func_off + flags_out[fi].func_len];
+        let on_target = target.len == 0 || trace_ir::path_matches_target(fpath, target);
+        if !on_target { continue; }
+        var matched = false;
+        for ar in asm_results {
+            let anm = names[ar.name_off..ar.name_off + ar.name_len];
+            if trace_ir::func_short_eq(anm, ffunc) {
+                if !ar.dsb_safe {
+                    flags_out[fi].fix_class = "METAL-DSB"; flags_out[fi].patch_kind = "shrink_dsb_loop";
+                    matched = true; break;
+                }
+                if ar.jcc_32b_cliffs > 0 {
+                    flags_out[fi].fix_class = "METAL-JCC32"; flags_out[fi].patch_kind = "jcc_align";
+                    matched = true; break;
+                }
+                if ar.stack_ratio > 0.15 {
+                    flags_out[fi].fix_class = "W8:alloc_stack_spill"; flags_out[fi].patch_kind = "hoist_scratch";
+                    matched = true; break;
+                }
+            }
+        }
+        if !matched && flags_out[fi].line > 0 {
+            for fb in fallbacks {
+                if fb.line == flags_out[fi].line {
+                    flags_out[fi].fix_class = "METAL-SIMD-FALLBACK"; flags_out[fi].patch_kind = "fix_simd_loop";
+                    matched = true; break;
+                }
+            }
+        }
+        if !matched {
+            for fe in fn_effs {
+                let enm = names[fe.name_off..fe.name_off + fe.name_len];
+                if trace_ir::func_short_eq(enm, ffunc) ||
+                   (ffunc.len == 0 && flags_out[fi].line > 0 && fe.line == flags_out[fi].line) {
+                    let fc, pk, ok = trace_ir::classify_eff_fix(fe.eff_mask, EF_BLOCKING, EF_ALLOC, EF_ABORT);
+                    if ok {
+                        flags_out[fi].fix_class = fc; flags_out[fi].patch_kind = pk;
+                        matched = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if !matched && !flags_out[fi].has_fault && n_split64 > 0 {
+            flags_out[fi].fix_class = "R1:SPLIT64"; flags_out[fi].patch_kind = "align_struct_64b"; matched = true;
+        }
+        if !matched && !flags_out[fi].has_fault && stlf_hits > 0 {
+            flags_out[fi].fix_class = "R2:STLF"; flags_out[fi].patch_kind = "align_store_load_width";
+        }
+    }
+    return flags_out.len;
+}
+
 fn main() {
     let av = args();
     var target: u8[>..] = [];
     var prof_path: u8[>..] = [];
+    var trace_in_path: u8[>..] = [];
     var profile_cmd: u8[>..] = [];
     var asm_fns_cli: (const u8[:])[>..] = [];
     var as_json = false;
@@ -526,6 +627,8 @@ fn main() {
     var fail_vec = false;
     var fail_metal_oracle = false;
     var max_fallbacks: i64 = -1;
+    var budget_p999_ns: u64 = 0;
+    var tail_min_ns: u64 = 0;
     var dsb_max: i64 = gfork_pack::DEFAULT_DSB_MAX_BYTES;
     var max_hot: i64 = 64;
     var i: i64 = 1;
@@ -533,7 +636,7 @@ fn main() {
         let a = av[i];
         let cf = cli::parse_common_flag(a);
         if cf == cli::CommonFlag.Help {
-            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|agent|oneline|--json] [--profile=<jsonl>] [--profile-cmd=<bin args>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--fail-metal-oracle] [--max-fallbacks=<N>] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
+            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|agent|oneline|--json] [--profile=<jsonl>] [--trace-in=<trace.jsonl>] [--budget-p999-ns=<ns>] [--tail-min-ns=<ns>] [--profile-cmd=<bin args>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--fail-metal-oracle] [--max-fallbacks=<N>] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
             return;
         }
         if cf == cli::CommonFlag.FormatJson { as_json = true; as_oneline = false; i += 1; continue; }
@@ -556,6 +659,36 @@ fn main() {
         if a == "--profile" {
             if i + 1 >= av.len { eprint("sympathy: --profile requires a file path"); exit(2); }
             prof_path.clear(); prof_path.append(av[i + 1]); i += 2; continue;
+        }
+        if starts_with(a, "--trace-in=") {
+            if a.len <= 11 { eprint("sympathy: --trace-in requires a non-empty file path"); exit(2); }
+            trace_in_path.clear(); trace_in_path.append(a[11..]); i += 1; continue;
+        }
+        if a == "--trace-in" {
+            if i + 1 >= av.len || av[i + 1].len == 0 { eprint("sympathy: --trace-in requires a non-empty file path"); exit(2); }
+            trace_in_path.clear(); trace_in_path.append(av[i + 1]); i += 2; continue;
+        }
+        if starts_with(a, "--budget-p999-ns=") {
+            let v, ok = parse_int(a[17..]);
+            if !ok || v < 0 { eprint("sympathy: --budget-p999-ns requires non-negative integer"); exit(2); }
+            budget_p999_ns = v as! u64; i += 1; continue;
+        }
+        if a == "--budget-p999-ns" {
+            if i + 1 >= av.len { eprint("sympathy: --budget-p999-ns requires an integer"); exit(2); }
+            let v, ok = parse_int(av[i + 1]);
+            if !ok || v < 0 { eprint("sympathy: --budget-p999-ns requires non-negative integer"); exit(2); }
+            budget_p999_ns = v as! u64; i += 2; continue;
+        }
+        if starts_with(a, "--tail-min-ns=") {
+            let v, ok = parse_int(a[14..]);
+            if !ok || v < 0 { eprint("sympathy: --tail-min-ns requires non-negative integer"); exit(2); }
+            tail_min_ns = v as! u64; i += 1; continue;
+        }
+        if a == "--tail-min-ns" {
+            if i + 1 >= av.len { eprint("sympathy: --tail-min-ns requires an integer"); exit(2); }
+            let v, ok = parse_int(av[i + 1]);
+            if !ok || v < 0 { eprint("sympathy: --tail-min-ns requires non-negative integer"); exit(2); }
+            tail_min_ns = v as! u64; i += 2; continue;
         }
         if starts_with(a, "--dsb-max-bytes=") {
             let v, ok = parse_int(a[16..]);
@@ -589,6 +722,23 @@ fn main() {
         assert(rc2 == 64 && cs2 == (32 | 512));
         let rc3, cs3 = collapse_root_causes(2 | 128);
         assert(rc3 == (2 | 128) && cs3 == 0);
+        // Verify `sympathy_join`: 0 flags on clean trace, skips missing `file_len == 0`, classifies `EF_ALLOC`.
+        var tj = trace_ir::TraceLog {};
+        trace_ir::init_flight_ring(tj, 64);
+        trace_ir::record_loc(tj, 1000, 1, 1, 1, trace_ir::EventKind.Call, "w", "", "ok", true, 0, 0, 0, 500,
+                             SrcLoc { file: "app.goose", line: 10, func: "hot_alloc" });
+        var st_names: u8[>..] = []; st_names.append("hot_alloc");
+        let st_effs: SymFnEff[1] = [SymFnEff { name_off: 0, name_len: 9, line: 10, eff_mask: EF_ALLOC }];
+        let no_asm: SymAsmFn[0] = [];
+        var fpool: u8[>..] = [];
+        var tfl: trace_ir::TraceFlag[>..] = [];
+        assert(sympathy_join(tj, "app.goose", 5000, 0, st_names[..], no_asm[..], sfb[..], st_effs[..], 0, 0, fpool, tfl) == 0);
+        trace_ir::record(tj, 2000, 2, 1, 2, trace_ir::EventKind.Fault, "w", "", "no_loc", 0, 0, 0, 99000);
+        assert(sympathy_join(tj, "app.goose", 5000, 0, st_names[..], no_asm[..], sfb[..], st_effs[..], 0, 0, fpool, tfl) == 0);
+        trace_ir::record_loc(tj, 3000, 3, 1, 3, trace_ir::EventKind.Call, "w", "", "slow", true, 0, 0, 0, 9000,
+                             SrcLoc { file: "app.goose", line: 10, func: "hot_alloc" });
+        assert(sympathy_join(tj, "app.goose", 5000, 0, st_names[..], no_asm[..], sfb[..], st_effs[..], 0, 0, fpool, tfl) == 1 &&
+               tfl[0].fix_class == "ALLOC_ON_HOT_PATH");
         let st_pay = "{\"schema\":\"gfork.utilization.v1\",\"self_test\":true,\"ok\":true}";
         var skey: u8[>..] = [];
         cas::key_hex("sympathy_st1", st_pay, skey);
@@ -614,7 +764,8 @@ fn main() {
     var structs: SymStructInfo[>..] = [];
     var hot_fns: (const u8[:])[>..] = [];
     var hot_fn_names: u8[>..] = [];
-    let refl_ok = run_slab_reflection(gbin[..], target[..], names, structs, hot_fns, hot_fn_names);
+    var fn_effs: SymFnEff[>..] = [];
+    let refl_ok = run_slab_reflection(gbin[..], target[..], names, structs, hot_fns, hot_fn_names, fn_effs);
     let stlf_hits = detect_stlf_mismatches(src[..]);
 
     // R4 (CP-189a): Optional local `.gfork/local/metal_profile.json` STLB cliff check.
@@ -803,7 +954,7 @@ fn main() {
     var fallbacks: OptFallback[>..] = [];
     var simd_report_lowered: i64 = 0;
     var simd_report_ok = true;
-    if fail_metal_oracle || max_fallbacks >= 0 || as_oneline || as_json {
+    if fail_metal_oracle || max_fallbacks >= 0 || as_oneline || as_json || trace_in_path.len > 0 {
         if simd_rep_ran {
             simd_report_lowered = parse_simd_report_text(simd_rep_comb[..], names, fallbacks);
             simd_report_ok = simd_rep_ok;
@@ -853,6 +1004,23 @@ fn main() {
     }
     if prof_runq_sat_pct > 5.0 { advisories.push("RUNQ-SAT"); }
     let live_tombstones = count_live_law4_tombstones();
+    var trace_flag_pool: u8[>..] = [];
+    var trace_flags: trace_ir::TraceFlag[>..] = [];
+    if trace_in_path.len > 0 {
+        var tr_raw: u8[>..] = [];
+        if !read_file(trace_in_path[..], tr_raw) {
+            eprint("sympathy: cannot read --trace-in `", trace_in_path[..], "`");
+            exit(2);
+        }
+        var tlog = trace_ir::TraceLog {};
+        if trace_ir::read_jsonl(tr_raw[..], tlog) < 0 {
+            eprint("sympathy: invalid JSONL in --trace-in `", trace_in_path[..], "`");
+            exit(2);
+        }
+        let _ = sympathy_join(tlog, target[..], budget_p999_ns, tail_min_ns, names[..], asm_results[..],
+                              fallbacks[..], fn_effs[..], n_split64_warns, stlf_hits,
+                              trace_flag_pool, trace_flags);
+    }
     let metal_oracle_fail = (!simd_report_ok || n_split64_warns > 0 || stlf_hits > 0 || n_dsb_warns > 0 || fallbacks.len > 0);
     let fallbacks_exceeded = max_fallbacks >= 0 && fallbacks.len > max_fallbacks;
 
@@ -861,7 +1029,8 @@ fn main() {
         // `<20`-token terse metal-oracle line for `SILICON-CROWN` / agentic loops (`53A-FUTHARK-TUNE` / `CP-210b`).
         format(out, "METAL-ORACLE ", if metal_oracle_fail { "FAIL" } else { "PASS" },
                " split64=", n_split64_warns, " stlf=", stlf_hits, " dsb=", n_dsb_warns,
-               " fallbacks=", fallbacks.len, " tombstones=", live_tombstones, " roots=");
+               " fallbacks=", fallbacks.len, " flags=", trace_flags.len,
+               " tombstones=", live_tombstones, " roots=");
         append_waste_mask_csv(out, root_cause_mask);
         if collapsed_symptom_mask != 0 {
             out.append(" collapsed=");
@@ -995,7 +1164,22 @@ fn main() {
                ",\"profile_dtlb_mpki\":", prof_dtlb_mpki,
                ",\"profile_ctx_sw\":", prof_ctx_sw,
                ",\"profile_page_faults\":", prof_page_faults,
-               ",\"asm_gates_ok\":", if gates_ok { "true" } else { "false" });
+               ",\"trace_flag_count\":", trace_flags.len,
+               ",\"trace_flags\":[");
+        for tfi in 0..trace_flags.len {
+            let fl = trace_flags[tfi];
+            if tfi > 0 { out.push(','); }
+            out.append("{\"fix_class\":");
+            json::format_string(out, fl.fix_class);
+            out.append(",\"file\":");
+            json::format_string(out, trace_flag_pool[fl.file_off..fl.file_off + fl.file_len]);
+            format(out, ",\"line\":", fl.line, ",\"func\":");
+            json::format_string(out, trace_flag_pool[fl.func_off..fl.func_off + fl.func_len]);
+            out.append(",\"patch_kind\":");
+            json::format_string(out, fl.patch_kind);
+            format(out, ",\"max_dur_ns\":", fl.max_dur_ns, ",\"count\":", fl.count, "}");
+        }
+        format(out, "],\"asm_gates_ok\":", if gates_ok { "true" } else { "false" });
         if verify_gates && gates_json_valid {
             out.append(",\"asm_gates\":");
             out.append(gfork_pack::trim_ws(gates_json[..]));
@@ -1023,8 +1207,16 @@ fn main() {
             format(out, "  [METAL STLB] host 4K page-walk cliff=+", stlb_cliff_cyc,
                    " cyc (prefer os::alloc_huge or u32 slab coalescing on >6 MiB random tables)\n");
         }
+        for fl in trace_flags {
+            format(out, "  [FLAG ", fl.fix_class, "] ",
+                   trace_flag_pool[fl.file_off..fl.file_off + fl.file_len], ":", fl.line);
+            if fl.func_len > 0 {
+                format(out, ":", trace_flag_pool[fl.func_off..fl.func_off + fl.func_len]);
+            }
+            format(out, " patch=", fl.patch_kind, " max_dur_ns=", fl.max_dur_ns, " count=", fl.count, "\n");
+        }
         format(out, "summary: hot_warnings=", n_hot_warns, " split64=", n_split64_warns,
-               " stlf=", stlf_hits, " dsb_warnings=", n_dsb_warns,
+               " stlf=", stlf_hits, " dsb_warnings=", n_dsb_warns, " trace_flags=", trace_flags.len,
                " simd_lowered=", simd_lowered, " simd_not_lowered=", simd_not_lowered,
                " asm_gates_ok=", gates_ok, " root_causes=");
         append_waste_mask_csv(out, root_cause_mask);

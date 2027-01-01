@@ -434,6 +434,15 @@ fn emit_chrome_trace(log: const TraceLog&, out: u8[>..]&, pid_label: const u8[:]
         json::format_string(out, actor);
         out.append(",\"peer\":");
         json::format_string(out, peer);
+        if ev.file_len > 0 {
+            out.append(",\"file\":");
+            json::format_string(out, span_str(log.pool, ev.file_off, ev.file_len));
+            format(out, ",\"line\":", ev.line);
+            if ev.func_len > 0 {
+                out.append(",\"func\":");
+                json::format_string(out, span_str(log.pool, ev.func_off, ev.func_len));
+            }
+        }
         out.append("}}");
     }
     out.append("]}\n");
@@ -653,6 +662,21 @@ fn emit_otlp_json(log: const TraceLog&, service_name: const u8[:], out: u8[>..]&
             json::format_string(out, peer);
             out.append("}}");
         }
+        if ev.file_len > 0 {
+            out.append(",{\"key\":\"code.filepath\",\"value\":{\"stringValue\":");
+            json::format_string(out, span_str(log.pool, ev.file_off, ev.file_len));
+            out.append("}}");
+            if ev.line >= 0 {
+                out.append(",{\"key\":\"code.lineno\",\"value\":{\"intValue\":\"");
+                format(out, ev.line);
+                out.append("\"}}");
+            }
+            if ev.func_len > 0 {
+                out.append(",{\"key\":\"code.function\",\"value\":{\"stringValue\":");
+                json::format_string(out, span_str(log.pool, ev.func_off, ev.func_len));
+                out.append("}}");
+            }
+        }
         out.append("]}");
     }
     out.append("]}]}]}");
@@ -677,17 +701,131 @@ fn format_folded_stack(log: const TraceLog&, ev: TraceEvent, out: u8[>..]&) {
     out.append(kind_name(ev.kind));
     if peer.len > 0 { out.push(';'); append_folded_sanitized(out, peer); }
     if lbl.len > 0 { out.push(';'); append_folded_sanitized(out, lbl); }
+    if ev.file_len > 0 {
+        out.push(';');
+        append_folded_sanitized(out, span_str(log.pool, ev.file_off, ev.file_len));
+        format(out, ":", ev.line);
+        if ev.func_len > 0 {
+            out.push(':');
+            append_folded_sanitized(out, span_str(log.pool, ev.func_off, ev.func_len));
+        }
+    }
 }
 
-// `53C-TRACE-DIFF-HEATMAP-COZ`: Exact p99 `dur_ns` threshold for `--tail-p99` jank flamegraph filtering.
-fn trace_p99_dur_ns(log: const TraceLog&) -> u64 {
+// `53C-TRACE-DIFF-HEATMAP-COZ` + `54A-REPLAY-DDMIN-FLAGGER`: Exact percentile `dur_ns` threshold (`p99` / `p999`).
+fn trace_percentile_dur_ns(log: const TraceLog&, num: i64, den: i64) -> u64 {
     let n = event_count(log);
-    if n <= 0 { return 0; }
+    if n <= 0 || den <= 0 || num < 0 { return 0; }
     var durs: u64[>..] = [];
     for i in 0..n { durs.push(event_at(log, i).dur_ns); }
     sort(durs[..]) { a, b => a < b };
-    let idx = min(n - 1, (n * 99) / 100);
+    let idx = min(n - 1, (n * num) / den);
     return durs[idx];
+}
+
+fn trace_p99_dur_ns(log: const TraceLog&) -> u64 = trace_percentile_dur_ns(log, 99, 100);
+fn trace_p999_dur_ns(log: const TraceLog&) -> u64 = trace_percentile_dur_ns(log, 999, 1000);
+
+// `54A-REPLAY-DDMIN-FLAGGER`: Shared deterministic runtime-to-code flag collector (reused by `replay` & `sympathy`).
+struct TraceFlag {
+    file_off:   i64         = 0,
+    file_len:   i64         = 0,
+    line:       i64         = 0,
+    func_off:   i64         = 0,
+    func_len:   i64         = 0,
+    fix_class:  const u8[:] = "",
+    patch_kind: const u8[:] = "",
+    max_dur_ns: u64         = 0,
+    count:      i64         = 0,
+    has_fault:  bool        = false,
+    fric_off:   i64         = 0,
+    fric_len:   i64         = 0,
+    fric_new:   bool        = false,
+}
+
+pure fn func_short_eq(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len == 0 || b.len == 0 { return false; }
+    if a == b { return true; }
+    let sa = rfind_bytes(a, "::");
+    let sb = rfind_bytes(b, "::");
+    if sa >= 0 && sb >= 0 { return false; } // Both qualified and unequal (`a::f != b::f`)!
+    if sa >= 0 { return sa + 2 < a.len && a[sa + 2..] == b; }
+    if sb >= 0 { return sb + 2 < b.len && b[sb + 2..] == a; }
+    return false;
+}
+
+pure fn path_basename(p: const u8[:]) -> const u8[:] {
+    var s = rfind_byte(p, '/');
+    let bs = rfind_byte(p, '\\');
+    if bs > s { s = bs; }
+    return if s >= 0 && s + 1 < p.len { p[s + 1..] } else { p };
+}
+
+pure fn path_matches_target(ev_file: const u8[:], target: const u8[:]) -> bool {
+    if ev_file.len == 0 || target.len == 0 { return false; }
+    if ev_file == target { return true; }
+    let eb = path_basename(ev_file);
+    let tb = path_basename(target);
+    return eb.len > 0 && eb == tb;
+}
+
+pure fn classify_eff_fix(eff_mask: i64, ef_blocking: i64, ef_alloc: i64, ef_abort: i64) -> const u8[:], const u8[:], bool {
+    if (eff_mask & ef_blocking) != 0 { return "BLOCKING_ON_HOT_PATH", "move_off_hot_path", true; }
+    if (eff_mask & ef_alloc) != 0 { return "ALLOC_ON_HOT_PATH", "hoist_alloc", true; }
+    if (eff_mask & ef_abort) != 0 { return "UNPROVED_TRAP_ON_HOT_PATH", "prove_bounds_z3", true; }
+    return "", "", false;
+}
+
+// Fail-closed: skips any event with `file_len == 0`; emits `0` flags on clean traces; upgrades deduped
+// spike sites to `RUNTIME_FAULT_SRCLOC` if a subsequent `Fault`/`Crash` hits the same `(file, line, func)`.
+fn collect_trace_flags(log: const TraceLog&, budget_p999_ns: u64, tail_min_ns: u64,
+                       pool: u8[>..]&, out: TraceFlag[>..]&) -> u64, bool {
+    out.clear();
+    let n = event_count(log);
+    if n <= 0 { return 0, false; }
+    let p999_ns = trace_p999_dur_ns(log);
+    let spike = budget_p999_ns > 0 && p999_ns > budget_p999_ns;
+    for i in 0..n {
+        let ev = event_at(log, i);
+        let is_fault = ev.kind == EventKind.Fault || ev.kind == EventKind.Crash;
+        let is_spike = spike && ev.dur_ns > budget_p999_ns;
+        let is_tail = tail_min_ns > 0 && ev.dur_ns >= tail_min_ns;
+        if !is_fault && !is_spike && !is_tail { continue; }
+        if ev.file_len <= 0 { continue; }
+        let fpath = span_str(log.pool, ev.file_off, ev.file_len);
+        let ffunc = span_str(log.pool, ev.func_off, ev.func_len);
+        if fpath.len == 0 { continue; }
+        var dup_i: i64 = -1;
+        for fi in 0..out.len {
+            let ex = out[fi];
+            if ex.line == ev.line &&
+               pool[ex.file_off..ex.file_off + ex.file_len] == fpath &&
+               pool[ex.func_off..ex.func_off + ex.func_len] == ffunc {
+                dup_i = fi;
+                break;
+            }
+        }
+        if dup_i >= 0 {
+            out[dup_i].count += 1;
+            if ev.dur_ns > out[dup_i].max_dur_ns { out[dup_i].max_dur_ns = ev.dur_ns; }
+            if is_fault && !out[dup_i].has_fault {
+                out[dup_i].has_fault = true;
+                out[dup_i].fix_class = "RUNTIME_FAULT_SRCLOC";
+                out[dup_i].patch_kind = "inspect_fault_site";
+            }
+            continue;
+        }
+        let fo = pool.len; pool.append(fpath);
+        let uo = pool.len; pool.append(ffunc);
+        out.push(TraceFlag {
+            file_off: fo, file_len: fpath.len, line: ev.line,
+            func_off: uo, func_len: ffunc.len,
+            fix_class: if is_fault { "RUNTIME_FAULT_SRCLOC" } else { "P999_SPIKE_SRCLOC" },
+            patch_kind: if is_fault { "inspect_fault_site" } else { "optimize_hot_site" },
+            max_dur_ns: ev.dur_ns, count: 1, has_fault: is_fault,
+        });
+    }
+    return p999_ns, spike;
 }
 
 // CP-204 (`V5a`) + `53C-TRACE-DIFF-HEATMAP-COZ`: Brendan Gregg folded FlameGraph exporter

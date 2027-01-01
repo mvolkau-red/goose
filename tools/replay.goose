@@ -22,28 +22,34 @@
 import std, os, fs, proc, time, sim, binary, csr, dictionary, blake3, cas, json, trace_ir, comptime, s3, gfork_core, storage_sim, tls_crypto, s3_dr, cli;
 import gfork_mem.sdlc, gfork_mem.sdlc_meta;
 
-const DT_FIELD:  u8 = 2;
-const DT_FN:     u8 = 7;
-const DT_PARAM:  u8 = 8;
-const DT_NOTE:   u8 = 11;
+const DT_FIELD:        u8 = 2;
+const DT_FN:           u8 = 7;
+const DT_PARAM:        u8 = 8;
+const DT_NOTE:         u8 = 11;
+const DT_EFFECT:       u8 = 13;
+const DT_LAYOUT:       u8 = 16;
+const DT_FIELD_LAYOUT: u8 = 17;
 
 const SCRUB_PII:    u8 = 1;
 const SCRUB_SECRET: u8 = 2;
 
 struct ReplayConfig {
-    selftest:     bool = false,
-    format_json:  bool = false,
-    allow_local:  bool = false,
-    flight_ring:  bool = false,
-    log_friction: bool = false,
-    tail_p99:     bool = false,
-    tail_min_ns:  u64  = 0,
-    coz_target:   i64  = -1,
-    start_lsn:    u64  = 1,
-    end_lsn:      u64  = gfork_core::U64_MAX,
-    inv_mode:     i64  = 0, // 0 = kv_neg_bal, 1 = val_contains
-    tenant_id:    u64  = 0,
-    epoch:        u64  = 1,
+    selftest:       bool = false,
+    format_json:    bool = false,
+    allow_local:    bool = false,
+    flight_ring:    bool = false,
+    log_friction:   bool = false,
+    tail_p99:       bool = false,
+    tail_min_ns:    u64  = 0,
+    budget_p999_ns: u64  = 0,
+    coz_target:     i64  = -1,
+    max_iters:      i64  = 64,
+    timeout_ms:     i64  = 5000,
+    start_lsn:      u64  = 1,
+    end_lsn:        u64  = gfork_core::U64_MAX,
+    inv_mode:       i64  = 0, // 0 = kv_neg_bal, 1 = val_contains
+    tenant_id:      u64  = 0,
+    epoch:          u64  = 1,
 }
 
 pure fn is_ident_char(c: u8) -> bool {
@@ -1664,9 +1670,521 @@ fn print_usage() {
           "  [--s3-endpoint <url> --bucket <bkt> [--region <r>] [--salt <s|GFORK_REPLAY_SALT>] [--allow-local] [--access-key AK] [--secret-key SK]]\n",
           "  [--wal <file>] [--target <app.goose>] [--out-scenario <file.goose>] [--out-mermaid <file.mmd>] [--out-trace <file.jsonl>]\n",
           "  [--trace-in <trace.jsonl> --tla-spec <Spec.tla> [--tla-cfg <Spec.cfg>]] [--confirm-z3 <verdict.json>]\n",
+          "  [--flight-flag <trace.jsonl> [--target <app.goose>] [--budget-p999-ns <ns>] [--tail-min-ns <ns>]]\n",
+          "  [--shrink <file.goose> [--out-shrink <min.goose>] [--oracle-profile check|run|fast|release|diff-opt]\n",
+          "    [--oracle-cmd <bin> [--oracle-arg <arg>]... [--oracle-env <K=V>]...] [--expect-err <substr>] [--max-iters <N>] [--timeout-ms <ms>]]\n",
           "  [--diff-flame <base.jsonl> <curr.jsonl>] [--heatmap <trace.jsonl>] [--coz <trace.jsonl> [--coz-target <idx>]]\n",
           "  [--flamegraph [out|-]] [--tail-min-ns <ns>] [--tail-p99]\n",
           "  [--log-friction] [--friction-root <dir>] [--inv-mode kv_neg_bal|val_contains] [--inv-arg <str>] [--format=text|json|--json]\n");
+}
+
+// ============================================================================
+// `54A-REPLAY-DDMIN-FLAGGER`:
+//   (1) `flight_flag`: Native Runtime-to-Code Fix Flagger (0% FP on clean traces,
+//       skips `file_len == 0`, joins `GFTBLv1` + `unslop` -> `sdlc_emit_friction_dedup`)
+//   (2) `cmd_shrink`: Multi-Profile `.goose` `ddmin` Shrinker (argv/env-only, 0 shell
+//       interp, `--max-iters` + timeout + 2x repeat flaky-oracle fail-closed abort)
+// ============================================================================
+
+fn unslop_has_loc(unslop_json: const u8[:], ev_file: const u8[:], line_no: i64) -> bool {
+    if unslop_json.len == 0 || line_no <= 0 { return false; }
+    var jr = json::reader(unslop_json);
+    var hit = false;
+    var sb: u8[>..] = [];
+    json::each_member_decoded(jr) { k =>
+        if k == "findings" {
+            json::each_element(jr) {
+                var f_line: i64 = -1;
+                var f_file: u8[>..] = [];
+                json::each_member_decoded(jr) { fk =>
+                    if fk == "line" { f_line = json::read_int(jr); }
+                    else if fk == "file" { sb.clear(); f_file.append(json::read_string(jr, sb)); }
+                    else { json::skip(jr); }
+                };
+                if f_line == line_no &&
+                   (f_file.len == 0 || trace_ir::path_matches_target(f_file[..], ev_file)) {
+                    hit = true;
+                }
+            };
+        } else {
+            json::skip(jr);
+        }
+    };
+    return hit && json::finish(jr);
+}
+
+fn flight_flag(trace_path: const u8[:], target_path: const u8[:], cfg: ReplayConfig,
+               friction_root: const u8[:], out_buf: u8[>..]&) -> bool {
+    out_buf.clear();
+    var flog = trace_ir::TraceLog {};
+    if !load_trace_jsonl_file(trace_path, flog) {
+        eprint("goose replay: failed to load --flight-flag trace JSONL file");
+        return false;
+    }
+    let n = trace_ir::event_count(flog);
+    var fpool: u8[>..] = [];
+    var flags: trace_ir::TraceFlag[>..] = [];
+    let p999_ns, spike = trace_ir::collect_trace_flags(flog, cfg.budget_p999_ns, cfg.tail_min_ns, fpool, flags);
+
+    // Pass 2: Static join (`GFTBLv1` `DT_FN`/`DT_EFFECT`/`DT_NOTE`/`DT_FIELD_LAYOUT` + `goose query unslop`), ONLY when flags > 0!
+    if flags.len > 0 && target_path.len > 0 {
+        var gbin: u8[>..] = [];
+        resolve_goose_bin(gbin);
+        var slab: u8[>..] = [];
+        var gs = GftblSlab {};
+        var fn_names_off: i64[>..] = [];
+        var fn_names_len: i64[>..] = [];
+        var fn_lines: i64[>..] = [];
+        var fn_masks: i64[>..] = [];
+        var fn_masks_t: i64[>..] = [];
+        var fn_pool: u8[>..] = [];
+        var n_hot_split64: i64 = 0;
+        if query_target_slab(gbin[..], target_path, "--table=fns,effects,layouts,field_layouts,notes", slab, gs) {
+            let pool = gftbl_pool(slab[..], gs);
+            let t_fns, ok_fn = gftbl_tab(slab[..], gs, DT_FN, GFTBL_W_FN);
+            let t_eff, ok_ef = gftbl_tab(slab[..], gs, DT_EFFECT, GFTBL_W_EFFECT);
+            let t_fl,  ok_fl = gftbl_tab(slab[..], gs, DT_FIELD_LAYOUT, GFTBL_W_FIELD_LAYOUT);
+            let t_nt,  ok_nt = gftbl_tab(slab[..], gs, DT_NOTE, GFTBL_W_NOTE);
+            if ok_fn {
+                let nf = t_fns.len / (GFTBL_W_FN * 8);
+                fn_masks.resize(nf, 0);
+                if ok_ef {
+                    let ne = t_eff.len / (GFTBL_W_EFFECT * 8);
+                    for ei in 0..ne {
+                        let ew = ei * GFTBL_W_EFFECT;
+                        let fidx = gftbl_i64(t_eff, ew);
+                        if gftbl_i64(t_eff, ew + 1) == 5 && fidx >= 0 && fidx < nf {
+                            fn_masks[fidx] |= (gftbl_i64(t_eff, ew + 6) & 0x7FFFFFFF);
+                        }
+                    }
+                }
+                for fi in 0..nf {
+                    let fw = fi * GFTBL_W_FN;
+                    let fnm = gftbl_str(pool, t_fns, fw);
+                    if fnm.len == 0 { continue; }
+                    let ffile = gftbl_str(pool, t_fns, fw + 3);
+                    if ffile.len > 0 && !trace_ir::path_matches_target(ffile, target_path) { continue; }
+                    fn_names_off.push(fn_pool.len);
+                    fn_names_len.push(fnm.len);
+                    fn_pool.append(fnm);
+                    fn_lines.push(gftbl_i64(t_fns, fw + 5));
+                    fn_masks_t.push(fn_masks[fi]);
+                }
+            }
+            if ok_fl && ok_nt {
+                var hot_st = csr::CsrBytes {};
+                let nnt = t_nt.len / (GFTBL_W_NOTE * 8);
+                for ni in 0..nnt {
+                    let nw = ni * GFTBL_W_NOTE;
+                    if gftbl_str(pool, t_nt, nw + 2) == "hot" {
+                        let _ = csr::csr_push(hot_st, gftbl_str(pool, t_nt, nw));
+                    }
+                }
+                let nfl = t_fl.len / (GFTBL_W_FIELD_LAYOUT * 8);
+                for fli in 0..nfl {
+                    let w = fli * GFTBL_W_FIELD_LAYOUT;
+                    let owner = gftbl_str(pool, t_fl, w);
+                    var is_hot = false;
+                    for hi in 0..csr::csr_len(hot_st) {
+                        if csr::csr_get(hot_st, hi) == owner { is_hot = true; break; }
+                    }
+                    if !is_hot { continue; }
+                    let foff = gftbl_i64(t_fl, w + 4);
+                    let fsz = gftbl_i64(t_fl, w + 5);
+                    if fsz > 1 && fsz <= 8 && ((foff % 64) + fsz) > 64 { n_hot_split64 += 1; }
+                }
+            }
+        }
+        let gbin_s: const u8[:] = gbin[..];
+        let ur = proc::run([gbin_s, "query", "unslop", target_path, "--format=json"], "", "", 10000);
+        let unslop_js: const u8[:] = if ur.code == 0 { ur.out[..] } else { "" };
+
+        for fi in 0..flags.len {
+            let fpath = fpool[flags[fi].file_off..flags[fi].file_off + flags[fi].file_len];
+            if !trace_ir::path_matches_target(fpath, target_path) { continue; }
+            let ffunc = fpool[flags[fi].func_off..flags[fi].func_off + flags[fi].func_len];
+            var matched = false;
+            if unslop_has_loc(unslop_js, fpath, flags[fi].line) {
+                flags[fi].fix_class = "UNSLOP_HOT_SITE";
+                flags[fi].patch_kind = "apply_unslop_fix";
+                matched = true;
+            }
+            if !matched {
+                for j in 0..fn_names_off.len {
+                    let qnm = fn_pool[fn_names_off[j]..fn_names_off[j] + fn_names_len[j]];
+                    if trace_ir::func_short_eq(qnm, ffunc) ||
+                       (ffunc.len == 0 && flags[fi].line > 0 && fn_lines[j] == flags[fi].line) {
+                        let fc, pk, ok = trace_ir::classify_eff_fix(fn_masks_t[j], EF_BLOCKING, EF_ALLOC, EF_ABORT);
+                        if ok {
+                            flags[fi].fix_class = fc;
+                            flags[fi].patch_kind = pk;
+                            matched = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !matched && !flags[fi].has_fault && n_hot_split64 > 0 {
+                flags[fi].fix_class = "R1:SPLIT64";
+                flags[fi].patch_kind = "align_struct_64b";
+            }
+        }
+    }
+
+    // Pass 3: Optional BLAKE3-deduped `FRICTION` emission (`--log-friction`) using stable `detail` (no volatile `dur`/`count`!).
+    var fric_emitted_cnt: i64 = 0;
+    if cfg.log_friction {
+        for fi in 0..flags.len {
+            var loc_s: u8[>..] = [];
+            loc_s.append(fpool[flags[fi].file_off..flags[fi].file_off + flags[fi].file_len]);
+            format(loc_s, ":", flags[fi].line);
+            if flags[fi].func_len > 0 {
+                loc_s.push(':');
+                loc_s.append(fpool[flags[fi].func_off..flags[fi].func_off + flags[fi].func_len]);
+            }
+            var det_s: u8[>..] = [];
+            format(det_s, "patch=", flags[fi].patch_kind);
+            var fid: u8[>..] = [];
+            let emitted = gfork_mem::sdlc_emit_friction_dedup(friction_root, "obs", flags[fi].fix_class, loc_s[..], det_s[..], fid);
+            flags[fi].fric_off = fpool.len;
+            flags[fi].fric_len = fid.len;
+            fpool.append(fid[..]);
+            flags[fi].fric_new = emitted;
+            if emitted { fric_emitted_cnt += 1; }
+        }
+    }
+
+    var jbuf: u8[>..] = [];
+    var jw = json::Writer { out: jbuf, indent: 0 };
+    json::write_object(jw) {
+        json::write_key(jw, "schema");           json::write_string(jw, "gfork.flight_flag.v1");
+        json::write_key(jw, "events");           json::write_int(jw, n);
+        json::write_key(jw, "p999_ns");          write_json_u64(jw, p999_ns);
+        json::write_key(jw, "budget_p999_ns");   write_json_u64(jw, cfg.budget_p999_ns);
+        json::write_key(jw, "spike");            json::write_bool(jw, spike);
+        json::write_key(jw, "flag_count");       json::write_int(jw, flags.len);
+        json::write_key(jw, "friction_emitted"); json::write_int(jw, fric_emitted_cnt);
+        json::write_key(jw, "flags");
+        json::write_array(jw) {
+            for fl in flags {
+                json::write_object(jw) {
+                    json::write_key(jw, "fix_class");    json::write_string(jw, fl.fix_class);
+                    json::write_key(jw, "file");         json::write_string(jw, fpool[fl.file_off..fl.file_off + fl.file_len]);
+                    json::write_key(jw, "line");         json::write_int(jw, fl.line);
+                    json::write_key(jw, "func");         json::write_string(jw, fpool[fl.func_off..fl.func_off + fl.func_len]);
+                    json::write_key(jw, "patch_kind");   json::write_string(jw, fl.patch_kind);
+                    json::write_key(jw, "max_dur_ns");   write_json_u64(jw, fl.max_dur_ns);
+                    json::write_key(jw, "count");        json::write_int(jw, fl.count);
+                    if fl.fric_len > 0 {
+                        json::write_key(jw, "friction_id"); json::write_string(jw, fpool[fl.fric_off..fl.fric_off + fl.fric_len]);
+                    }
+                };
+            }
+        };
+    };
+    var rk: u8[>..] = [];
+    cas::key_hex("flight_flag1", jbuf[..], rk);
+    let _ = cas::put_receipt(rk[..], "flight_flag", flags.len == 0, jbuf[..]);
+
+    if cfg.format_json {
+        out_buf.append(jbuf[..]);
+        out_buf.push('\n');
+    } else {
+        format(out_buf, "goose replay flight-flag: events=", n, " p999_ns=", p999_ns,
+               " spike=", if spike { 1 } else { 0 }, " flags=", flags.len,
+               " friction_emitted=", fric_emitted_cnt, "\n");
+        for fl in flags {
+            format(out_buf, "  [", fl.fix_class, "] ",
+                   fpool[fl.file_off..fl.file_off + fl.file_len], ":", fl.line);
+            if fl.func_len > 0 {
+                format(out_buf, ":", fpool[fl.func_off..fl.func_off + fl.func_len]);
+            }
+            format(out_buf, " patch=", fl.patch_kind, " max_dur_ns=", fl.max_dur_ns, " count=", fl.count);
+            if fl.fric_len > 0 {
+                format(out_buf, " friction=", fpool[fl.fric_off..fl.fric_off + fl.fric_len]);
+            }
+            out_buf.push('\n');
+        }
+    }
+    return true;
+}
+
+struct LineSpan {
+    off: i64 = 0,
+    len: i64 = 0,
+}
+
+const SHRINK_PASS:  i64 = 0;
+const SHRINK_REPRO: i64 = 1;
+const SHRINK_ERR:   i64 = 2;
+
+pure fn oracle_matches_err(out: const u8[:], err: const u8[:], expect_err: const u8[:]) -> bool {
+    if expect_err.len == 0 { return true; }
+    return find_bytes(err, expect_err) >= 0 || find_bytes(out, expect_err) >= 0;
+}
+
+fn eval_shrink_oracle(gbin: const u8[:], cand_path: const u8[:], bin_path: const u8[:],
+                      profile: const u8[:], oracle_cmd: const u8[:],
+                      oracle_args: const csr::CsrBytes&, oracle_env_base: const u8[:],
+                      expect_err: const u8[:], timeout_ms: i64, require_compile_ok: bool) -> i64 {
+    var env_buf: u8[>..] = [];
+    env_buf.append(oracle_env_base);
+    env_buf.append("GOOSE_SHRINK_FILE=");
+    env_buf.append(cand_path);
+    env_buf.push(0);
+
+    if oracle_cmd.len > 0 {
+        var av: (const u8[:])[>..] = [oracle_cmd];
+        var saw_file = false;
+        let na = csr::csr_len(oracle_args);
+        for ai in 0..na {
+            let a = csr::csr_get(oracle_args, ai);
+            if a == "{FILE}" { av.push(cand_path); saw_file = true; }
+            else { av.push(a); }
+        }
+        if !saw_file { av.push(cand_path); }
+        let r = proc::run(av[..], "", env_buf[..], timeout_ms);
+        if r.code < 0 { return SHRINK_ERR; }
+        if r.code != 0 && oracle_matches_err(r.out[..], r.err[..], expect_err) { return SHRINK_REPRO; }
+        return SHRINK_PASS;
+    }
+    if profile == "diff-opt" {
+        if require_compile_ok {
+            let rc_chk = proc::run([gbin, "check", "--no-z3", "--no-bce", "--no-cache", cand_path], "", env_buf[..], timeout_ms);
+            if rc_chk.code < 0 { return SHRINK_ERR; }
+            if rc_chk.code != 0 { return SHRINK_PASS; }
+        }
+        let r0 = proc::run([gbin, "run", "-O0", "--no-z3", "--no-bce", "--no-cache", cand_path], "", env_buf[..], timeout_ms);
+        if r0.code < 0 { return SHRINK_ERR; }
+        let r2 = proc::run([gbin, "run", "-O2", "--no-z3", "--no-bce", "--no-cache", cand_path], "", env_buf[..], timeout_ms);
+        if r2.code < 0 { return SHRINK_ERR; }
+        let diff = r0.code != r2.code || r0.out[..] != r2.out[..];
+        if diff && (expect_err.len == 0 ||
+                    oracle_matches_err(r0.out[..], r0.err[..], expect_err) ||
+                    oracle_matches_err(r2.out[..], r2.err[..], expect_err)) {
+            return SHRINK_REPRO;
+        }
+        return SHRINK_PASS;
+    }
+    if profile == "release" {
+        let _ = delete_file(bin_path);
+        let rb = proc::run([gbin, "build", "--release", "--no-cache", cand_path, "-o", bin_path], "", env_buf[..], timeout_ms);
+        defer { let _ = delete_file(bin_path); }
+        if rb.code < 0 { return SHRINK_ERR; }
+        if rb.code != 0 {
+            if require_compile_ok { return SHRINK_PASS; }
+            return if oracle_matches_err(rb.out[..], rb.err[..], expect_err) { SHRINK_REPRO } else { SHRINK_PASS };
+        }
+        let rr = proc::run([bin_path], "", env_buf[..], timeout_ms);
+        if rr.code < 0 { return SHRINK_ERR; }
+        if rr.code != 0 && oracle_matches_err(rr.out[..], rr.err[..], expect_err) { return SHRINK_REPRO; }
+        return SHRINK_PASS;
+    }
+    if (profile == "run" || profile == "fast") && require_compile_ok {
+        let rc_chk = if profile == "fast" {
+            proc::run([gbin, "check", "--no-z3", "--no-bce", "--no-cache", cand_path], "", env_buf[..], timeout_ms)
+        } else {
+            proc::run([gbin, "check", "--no-cache", cand_path], "", env_buf[..], timeout_ms)
+        };
+        if rc_chk.code < 0 { return SHRINK_ERR; }
+        if rc_chk.code != 0 { return SHRINK_PASS; }
+    }
+    var av: (const u8[:])[>..] = [];
+    if profile == "run" {
+        av = [gbin, "run", "--no-cache", cand_path];
+    } else if profile == "fast" {
+        av = [gbin, "run", "--fast", "--no-cache", cand_path];
+    } else {
+        av = [gbin, "check", "--no-cache", cand_path];
+    }
+    let r = proc::run(av[..], "", env_buf[..], timeout_ms);
+    if r.code < 0 { return SHRINK_ERR; }
+    if r.code != 0 && oracle_matches_err(r.out[..], r.err[..], expect_err) { return SHRINK_REPRO; }
+    return SHRINK_PASS;
+}
+
+fn materialize_lines(src: const u8[:], spans: const LineSpan[:], out: u8[>..]&) {
+    out.clear();
+    for sp in spans {
+        out.append(src[sp.off..sp.off + sp.len]);
+    }
+}
+
+fn cmd_shrink(shrink_path: const u8[:], out_shrink: const u8[:], profile: const u8[:],
+              has_profile_flag: bool, oracle_cmd: const u8[:], oracle_args: const csr::CsrBytes&,
+              oracle_env_base: const u8[:], expect_err: const u8[:], cfg: ReplayConfig,
+              out_buf: u8[>..]&) -> i64 {
+    out_buf.clear();
+    if oracle_cmd.len > 0 && has_profile_flag {
+        eprint("goose replay: --oracle-cmd and --oracle-profile are mutually exclusive");
+        return 2;
+    }
+    if oracle_cmd.len == 0 && csr::csr_len(oracle_args) > 0 {
+        eprint("goose replay: --oracle-arg requires --oracle-cmd");
+        return 2;
+    }
+    if oracle_cmd.len == 0 && profile != "check" && profile != "run" &&
+       profile != "fast" && profile != "release" && profile != "diff-opt" {
+        eprint("goose replay: invalid --oracle-profile (expected check|run|fast|release|diff-opt): ", profile);
+        return 2;
+    }
+    if cfg.max_iters < 2 || cfg.max_iters > 4096 {
+        eprint("goose replay: --max-iters must be 2..4096");
+        return 2;
+    }
+    var src: u8[>..] = [];
+    if !read_file(shrink_path, src) {
+        eprint("goose replay: cannot read --shrink file: ", shrink_path);
+        return 2;
+    }
+    if src.len == 0 {
+        eprint("goose replay: --shrink input file is empty (0B)");
+        return 2;
+    }
+
+    var lines: LineSpan[>..] = [];
+    var pos: i64 = 0;
+    while pos < src.len {
+        let nl = find_byte(src[pos..], '\n');
+        let ln_len = if nl >= 0 { nl + 1 } else { src.len - pos };
+        lines.push(LineSpan { off: pos, len: ln_len });
+        pos += ln_len;
+    }
+
+    var gbin: u8[>..] = [];
+    resolve_goose_bin(gbin);
+    let tmp_dir, ok_td = fs::make_temp_dir("gfork_shrink_");
+    if !ok_td { eprint("goose replay: failed to create temp shrink dir"); return 2; }
+    defer { let _ = fs::remove_tree(tmp_dir[..]); }
+    let cand_path = fs::join(tmp_dir[..], "cand.goose");
+    let bin_path = fs::join(tmp_dir[..], if TARGET_OS == "windows" { "cand.exe" } else { "cand.bin" });
+
+    // Pre-shrink compile-vs-runtime disambiguation: if original file passes `check` under `run`/`fast`/`release`/`diff-opt`,
+    // require shrunk candidates to remain valid compiling programs so runtime bugs NEVER collapse to 1-line syntax errors!
+    if !write_file(cand_path[..], src[..]) { eprint("goose replay: failed to write temp shrink candidate"); return 2; }
+    let gbin_s: const u8[:] = gbin[..];
+    var require_compile_ok = false;
+    if oracle_cmd.len == 0 && (profile == "run" || profile == "fast" || profile == "release" || profile == "diff-opt") {
+        let chk0 = if profile == "diff-opt" || profile == "fast" {
+            proc::run([gbin_s, "check", "--no-z3", "--no-bce", "--no-cache", cand_path[..]], "", "", cfg.timeout_ms)
+        } else {
+            proc::run([gbin_s, "check", "--no-cache", cand_path[..]], "", "", cfg.timeout_ms)
+        };
+        if chk0.code == 0 { require_compile_ok = true; }
+    }
+
+    // Pre-shrink 2x repeat determinism check (fail-closed on flaky or non-reproducing oracles!).
+    let r1 = eval_shrink_oracle(gbin[..], cand_path[..], bin_path[..], profile, oracle_cmd, oracle_args, oracle_env_base, expect_err, cfg.timeout_ms, require_compile_ok);
+    var iters: i64 = 1;
+    var status: const u8[:] = "SHRUNK";
+    var flaky = false;
+    var budget_hit = false;
+    var exit_rc: i64 = 0;
+    var min_lines: LineSpan[>..] = [];
+    var min_src: u8[>..] = [];
+
+    if r1 == SHRINK_ERR {
+        status = "ORACLE_ERROR"; exit_rc = 2;
+    } else if r1 == SHRINK_PASS {
+        status = "NOT_REPRODUCED"; exit_rc = 1;
+    } else {
+        let r2 = eval_shrink_oracle(gbin[..], cand_path[..], bin_path[..], profile, oracle_cmd, oracle_args, oracle_env_base, expect_err, cfg.timeout_ms, require_compile_ok);
+        iters += 1;
+        if r2 == SHRINK_ERR {
+            status = "ORACLE_ERROR"; exit_rc = 2;
+        } else if r2 != SHRINK_REPRO {
+            status = "FLAKY_ORACLE"; flaky = true; exit_rc = 1;
+        } else {
+            var cbuf: u8[>..] = [];
+            var saw_init = false;
+            let shrunk = sim::shrink_ops_ddmin(lines[..], min_lines) { cand =>
+                if !saw_init && cand.len == lines.len {
+                    // Initial full-input callback already verified 2x above — skip duplicate evals!
+                    saw_init = true;
+                    false
+                } else if flaky || budget_hit { true }
+                else if cand.len == 0 { true } // Anti-collapse: never shrink `.goose` to 0B!
+                else if iters + 2 > cfg.max_iters { budget_hit = true; true }
+                else {
+                    materialize_lines(src[..], cand, cbuf);
+                    if cbuf.len == 0 || !write_file(cand_path[..], cbuf[..]) {
+                        true
+                    } else {
+                        iters += 1;
+                        let cr1 = eval_shrink_oracle(gbin[..], cand_path[..], bin_path[..], profile, oracle_cmd, oracle_args, oracle_env_base, expect_err, cfg.timeout_ms, require_compile_ok);
+                        if cr1 != SHRINK_REPRO {
+                            true
+                        } else {
+                            // 2x repeat confirmation on every shrunk candidate repro: catches mid-shrink flaky oracles!
+                            iters += 1;
+                            let cr2 = eval_shrink_oracle(gbin[..], cand_path[..], bin_path[..], profile, oracle_cmd, oracle_args, oracle_env_base, expect_err, cfg.timeout_ms, require_compile_ok);
+                            if cr2 != SHRINK_REPRO {
+                                flaky = true;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                }
+            };
+            if flaky {
+                status = "FLAKY_ORACLE";
+                min_lines.clear();
+                exit_rc = 1;
+            } else {
+                if !shrunk || min_lines.len == 0 {
+                    min_lines.clear();
+                    for sp in lines { min_lines.push(sp); }
+                }
+                materialize_lines(src[..], min_lines[..], min_src);
+                if min_src.len == 0 {
+                    status = "FLAKY_ORACLE";
+                    flaky = true;
+                    exit_rc = 1;
+                } else if out_shrink.len > 0 && !write_file(out_shrink, min_src[..]) {
+                    eprint("goose replay: failed to write --out-shrink: ", out_shrink);
+                    return 2;
+                }
+            }
+        }
+    }
+
+    var jbuf: u8[>..] = [];
+    var jw = json::Writer { out: jbuf, indent: 0 };
+    json::write_object(jw) {
+        json::write_key(jw, "schema");     json::write_string(jw, "gfork.shrink.v1");
+        json::write_key(jw, "status");     json::write_string(jw, status);
+        json::write_key(jw, "profile");    json::write_string(jw, if oracle_cmd.len > 0 { "custom" } else { profile });
+        json::write_key(jw, "orig_lines"); json::write_int(jw, lines.len);
+        json::write_key(jw, "min_lines");  json::write_int(jw, if exit_rc == 0 { min_lines.len } else { lines.len });
+        json::write_key(jw, "orig_bytes"); json::write_int(jw, src.len);
+        json::write_key(jw, "min_bytes");  json::write_int(jw, if exit_rc == 0 { min_src.len } else { src.len });
+        json::write_key(jw, "iters");      json::write_int(jw, iters);
+        json::write_key(jw, "max_iters");  json::write_int(jw, cfg.max_iters);
+        json::write_key(jw, "budget_hit"); json::write_bool(jw, budget_hit);
+        json::write_key(jw, "flaky");      json::write_bool(jw, flaky);
+        if out_shrink.len > 0 && exit_rc == 0 {
+            json::write_key(jw, "out_path"); json::write_string(jw, out_shrink);
+        }
+    };
+    var rk: u8[>..] = [];
+    cas::key_hex("shrink1", jbuf[..], rk);
+    let _ = cas::put_receipt(rk[..], "replay_shrink", exit_rc == 0, jbuf[..]);
+
+    if cfg.format_json {
+        out_buf.append(jbuf[..]);
+        out_buf.push('\n');
+    } else {
+        format(out_buf, "goose replay shrink: status=", status,
+               " lines=", lines.len, "->", if exit_rc == 0 { min_lines.len } else { lines.len },
+               " bytes=", src.len, "->", if exit_rc == 0 { min_src.len } else { src.len },
+               " iters=", iters, "/", cfg.max_iters, " flaky=", if flaky { 1 } else { 0 }, "\n");
+        if exit_rc == 0 && out_shrink.len == 0 {
+            out_buf.append(min_src[..]);
+        }
+    }
+    return exit_rc;
 }
 
 fn load_trace_jsonl_file(path: const u8[:], log: trace_ir::TraceLog&) -> bool {
@@ -1710,6 +2228,15 @@ fn main() {
     var heatmap_in: u8[>..] = [];
     var coz_in: u8[>..] = [];
     var trace_in: u8[>..] = [];
+    var flight_flag_in: u8[>..] = [];
+    var shrink_in: u8[>..] = [];
+    var out_shrink: u8[>..] = [];
+    var oracle_profile: u8[>..] = []; oracle_profile.append("check");
+    var has_profile_flag = false;
+    var oracle_cmd: u8[>..] = [];
+    var oracle_args = csr::CsrBytes {};
+    var oracle_env_buf: u8[>..] = [];
+    var expect_err: u8[>..] = [];
     var tla_spec: u8[>..] = [];
     var tla_cfg: u8[>..] = [];
     var confirm_z3_path: u8[>..] = [];
@@ -1745,6 +2272,50 @@ fn main() {
             let tv, ok_t = s3_dr::parse_u64_strict(a[14..]);
             if !ok_t { eprint("goose replay: invalid --tail-min-ns"); exit(2); }
             cfg.tail_min_ns = tv; i += 1; continue;
+        }
+        if starts_with(a, "--budget-p999-ns=") {
+            let tv, ok_t = s3_dr::parse_u64_strict(a[17..]);
+            if !ok_t { eprint("goose replay: invalid --budget-p999-ns"); exit(2); }
+            cfg.budget_p999_ns = tv; i += 1; continue;
+        }
+        if starts_with(a, "--flight-flag=") {
+            if a.len <= 14 { eprint("goose replay: --flight-flag requires a non-empty path"); exit(2); }
+            flight_flag_in.clear(); flight_flag_in.append(a[14..]); i += 1; continue;
+        }
+        if starts_with(a, "--shrink=") {
+            if a.len <= 9 { eprint("goose replay: --shrink requires a non-empty path"); exit(2); }
+            shrink_in.clear(); shrink_in.append(a[9..]); i += 1; continue;
+        }
+        if starts_with(a, "--out-shrink=") { out_shrink.clear(); out_shrink.append(a[13..]); i += 1; continue; }
+        if starts_with(a, "--oracle-profile=") {
+            oracle_profile.clear(); oracle_profile.append(a[17..]); has_profile_flag = true; i += 1; continue;
+        }
+        if starts_with(a, "--oracle-cmd=") {
+            let oc = a[13..];
+            if oc.len == 0 || find_byte(oc, 0) >= 0 { eprint("goose replay: invalid --oracle-cmd"); exit(2); }
+            oracle_cmd.clear(); oracle_cmd.append(oc); i += 1; continue;
+        }
+        if starts_with(a, "--oracle-arg=") {
+            let oa = a[13..];
+            if find_byte(oa, 0) >= 0 { eprint("goose replay: invalid --oracle-arg"); exit(2); }
+            let _ = csr::csr_push(oracle_args, oa); i += 1; continue;
+        }
+        if starts_with(a, "--oracle-env=") {
+            let oe = a[13..];
+            let eq = find_byte(oe, '=');
+            if eq <= 0 || find_byte(oe, 0) >= 0 { eprint("goose replay: --oracle-env requires KEY=VAL"); exit(2); }
+            oracle_env_buf.append(oe); oracle_env_buf.push(0); i += 1; continue;
+        }
+        if starts_with(a, "--expect-err=") { expect_err.clear(); expect_err.append(a[13..]); i += 1; continue; }
+        if starts_with(a, "--max-iters=") {
+            let mv, ok_m = parse_int(a[12..]);
+            if !ok_m || mv < 2 || mv > 4096 { eprint("goose replay: --max-iters must be 2..4096"); exit(2); }
+            cfg.max_iters = mv; i += 1; continue;
+        }
+        if starts_with(a, "--timeout-ms=") {
+            let tv, ok_t = parse_int(a[13..]);
+            if !ok_t || tv < 50 || tv > 120000 { eprint("goose replay: --timeout-ms must be 50..120000"); exit(2); }
+            cfg.timeout_ms = tv; i += 1; continue;
         }
         if starts_with(a, "--diff-flame=") {
             let rest = a[13..];
@@ -1815,6 +2386,45 @@ fn main() {
             if !ok_t { eprint("goose replay: invalid --tail-min-ns"); exit(2); }
             cfg.tail_min_ns = tv; i += 2; continue;
         }
+        if a == "--budget-p999-ns" {
+            let tv, ok_t = s3_dr::parse_u64_strict(v);
+            if !ok_t { eprint("goose replay: invalid --budget-p999-ns"); exit(2); }
+            cfg.budget_p999_ns = tv; i += 2; continue;
+        }
+        if a == "--flight-flag" {
+            if v.len == 0 { eprint("goose replay: --flight-flag requires a non-empty path"); exit(2); }
+            flight_flag_in.clear(); flight_flag_in.append(v); i += 2; continue;
+        }
+        if a == "--shrink" {
+            if v.len == 0 { eprint("goose replay: --shrink requires a non-empty path"); exit(2); }
+            shrink_in.clear(); shrink_in.append(v); i += 2; continue;
+        }
+        if a == "--out-shrink" { out_shrink.clear(); out_shrink.append(v); i += 2; continue; }
+        if a == "--oracle-profile" { oracle_profile.clear(); oracle_profile.append(v); has_profile_flag = true; i += 2; continue; }
+        if a == "--oracle-cmd" {
+            if v.len == 0 || find_byte(v, 0) >= 0 { eprint("goose replay: invalid --oracle-cmd"); exit(2); }
+            oracle_cmd.clear(); oracle_cmd.append(v); i += 2; continue;
+        }
+        if a == "--oracle-arg" {
+            if find_byte(v, 0) >= 0 { eprint("goose replay: invalid --oracle-arg"); exit(2); }
+            let _ = csr::csr_push(oracle_args, v); i += 2; continue;
+        }
+        if a == "--oracle-env" {
+            let eq = find_byte(v, '=');
+            if eq <= 0 || find_byte(v, 0) >= 0 { eprint("goose replay: --oracle-env requires KEY=VAL"); exit(2); }
+            oracle_env_buf.append(v); oracle_env_buf.push(0); i += 2; continue;
+        }
+        if a == "--expect-err" { expect_err.clear(); expect_err.append(v); i += 2; continue; }
+        if a == "--max-iters" {
+            let mv, ok_m = parse_int(v);
+            if !ok_m || mv < 2 || mv > 4096 { eprint("goose replay: --max-iters must be 2..4096"); exit(2); }
+            cfg.max_iters = mv; i += 2; continue;
+        }
+        if a == "--timeout-ms" {
+            let tv, ok_t = parse_int(v);
+            if !ok_t || tv < 50 || tv > 120000 { eprint("goose replay: --timeout-ms must be 50..120000"); exit(2); }
+            cfg.timeout_ms = tv; i += 2; continue;
+        }
         if a == "--friction-root" { friction_root.clear(); friction_root.append(v); i += 2; continue; }
         if a == "--salt" { salt.clear(); salt.append(v); i += 2; continue; }
         if a == "--inv-arg" { inv_arg.clear(); inv_arg.append(v); i += 2; continue; }
@@ -1850,6 +2460,27 @@ fn main() {
 
     if cfg.selftest {
         if !run_selftest() { exit(1); }
+        return;
+    }
+
+    // Standalone Mode G (`54A-REPLAY-DDMIN-FLAGGER`): Native Runtime-to-Code Fix Flagger.
+    if flight_flag_in.len > 0 {
+        var ff_out: u8[>..] = [];
+        if !flight_flag(flight_flag_in[..], target_path[..], cfg, friction_root[..], ff_out) {
+            exit(2);
+        }
+        write_stdout(ff_out[..]);
+        return;
+    }
+
+    // Standalone Mode H (`54A-REPLAY-DDMIN-FLAGGER`): Multi-Profile `.goose` `ddmin` Shrinker.
+    if shrink_in.len > 0 {
+        var sh_out: u8[>..] = [];
+        let sh_rc = cmd_shrink(shrink_in[..], out_shrink[..], oracle_profile[..], has_profile_flag,
+                               oracle_cmd[..], oracle_args, oracle_env_buf[..],
+                               expect_err[..], cfg, sh_out);
+        write_stdout(sh_out[..]);
+        if sh_rc != 0 { exit(sh_rc); }
         return;
     }
 
