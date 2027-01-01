@@ -25,10 +25,13 @@ import gfork_mem.sdlc, gfork_mem.sdlc_meta;
 const DT_FIELD:        u8 = 2;
 const DT_FN:           u8 = 7;
 const DT_PARAM:        u8 = 8;
+const DT_RET:          u8 = 9;
+const DT_CLAUSE:       u8 = 10;
 const DT_NOTE:         u8 = 11;
 const DT_EFFECT:       u8 = 13;
 const DT_LAYOUT:       u8 = 16;
 const DT_FIELD_LAYOUT: u8 = 17;
+const OC_W_CLAUSE:     i64 = 4;
 
 const SCRUB_PII:    u8 = 1;
 const SCRUB_SECRET: u8 = 2;
@@ -40,6 +43,8 @@ struct ReplayConfig {
     flight_ring:    bool = false,
     log_friction:   bool = false,
     tail_p99:       bool = false,
+    opt_pure_only:  bool = false,
+    no_bisect:      bool = false,
     tail_min_ns:    u64  = 0,
     budget_p999_ns: u64  = 0,
     coz_target:     i64  = -1,
@@ -1673,6 +1678,7 @@ fn print_usage() {
           "  [--flight-flag <trace.jsonl> [--target <app.goose>] [--budget-p999-ns <ns>] [--tail-min-ns <ns>]]\n",
           "  [--shrink <file.goose> [--out-shrink <min.goose>] [--oracle-profile check|run|fast|release|diff-opt]\n",
           "    [--oracle-cmd <bin> [--oracle-arg <arg>]... [--oracle-env <K=V>]...] [--expect-err <substr>] [--max-iters <N>] [--timeout-ms <ms>]]\n",
+          "  [--opt-check <file.goose> [--opt-check-fn <fn>] [--opt-check-pure] [--no-bisect] [--out-shrink <min.goose>] [--timeout-ms <ms>]]\n",
           "  [--diff-flame <base.jsonl> <curr.jsonl>] [--heatmap <trace.jsonl>] [--coz <trace.jsonl> [--coz-target <idx>]]\n",
           "  [--flamegraph [out|-]] [--tail-min-ns <ns>] [--tail-p99]\n",
           "  [--log-friction] [--friction-root <dir>] [--inv-mode kv_neg_bal|val_contains] [--inv-arg <str>] [--format=text|json|--json]\n");
@@ -1954,11 +1960,45 @@ fn eval_shrink_oracle(gbin: const u8[:], cand_path: const u8[:], bin_path: const
             if rc_chk.code < 0 { return SHRINK_ERR; }
             if rc_chk.code != 0 { return SHRINK_PASS; }
         }
-        let r0 = proc::run([gbin, "run", "-O0", "--no-z3", "--no-bce", "--no-cache", cand_path], "", env_buf[..], timeout_ms);
+        let has_exe = ends_with(bin_path, ".exe");
+        let stem = if has_exe { bin_path[..bin_path.len - 4] } else { bin_path };
+        let ext: const u8[:] = if has_exe || TARGET_OS == "windows" { ".exe" } else { "" };
+        let bin_a = str(stem, "_a", ext);
+        let bin_o = str(stem, "_o", ext);
+        let _ = delete_file(bin_a[..]);
+        let _ = delete_file(bin_o[..]);
+        defer {
+            let _ = delete_file(bin_a[..]);
+            let _ = delete_file(bin_o[..]);
+        }
+        let ba_s: const u8[:] = bin_a[..];
+        let bo_s: const u8[:] = bin_o[..];
+        var cas_env: u8[>..] = [];
+        cas_env.append(env_buf[..]);
+        cas_env.append("GOOSE_CAS_DIR=");
+        cas_env.append(stem);
+        cas_env.append("_cas");
+        cas_env.push(0);
+        defer { let _ = fs::remove_tree(str(stem, "_cas")[..]); }
+        let ba = proc::run([gbin, "build", "--fast", "--no-z3", "--no-bce", "--contracts=check", "--fp-contract=off", "--no-cache", "-o", ba_s, cand_path], "", cas_env[..], timeout_ms * 4);
+        if ba.code < 0 { return SHRINK_ERR; }
+        if ba.code != 0 { return SHRINK_PASS; }
+        let bo = proc::run([gbin, "build", "--release", "--fp-contract=off", "--no-cache", "-o", bo_s, cand_path], "", cas_env[..], timeout_ms * 8);
+        if bo.code < 0 { return SHRINK_ERR; }
+        if bo.code != 0 { return SHRINK_PASS; }
+        let r0 = proc::run([ba_s], "", env_buf[..], timeout_ms);
         if r0.code < 0 { return SHRINK_ERR; }
-        let r2 = proc::run([gbin, "run", "-O2", "--no-z3", "--no-bce", "--no-cache", cand_path], "", env_buf[..], timeout_ms);
+        let r2 = proc::run([bo_s], "", env_buf[..], timeout_ms);
         if r2.code < 0 { return SHRINK_ERR; }
-        let diff = r0.code != r2.code || r0.out[..] != r2.out[..];
+        var c0: u8[>..] = [];
+        var c2: u8[>..] = [];
+        var e0: u8[>..] = [];
+        var e2: u8[>..] = [];
+        canonicalize_nan_text(r0.out[..], c0);
+        canonicalize_nan_text(r2.out[..], c2);
+        canonicalize_nan_text(r0.err[..], e0);
+        canonicalize_nan_text(r2.err[..], e2);
+        let diff = r0.code != r2.code || c0[..] != c2[..] || e0[..] != e2[..];
         if diff && (expect_err.len == 0 ||
                     oracle_matches_err(r0.out[..], r0.err[..], expect_err) ||
                     oracle_matches_err(r2.out[..], r2.err[..], expect_err)) {
@@ -2187,6 +2227,774 @@ fn cmd_shrink(shrink_path: const u8[:], out_shrink: const u8[:], profile: const 
     return exit_rc;
 }
 
+// ============================================================================
+// `54A-OPT-CHECK-PROVER-ORACLE`:
+//   Zero-C++ Prover Self-Oracle (`--fast --no-bce --contracts=check` + `--bce-lines`)
+//   & Cross-OS Pure-Fn Differential `opt-check` (`GFTBLv1` `DT_EFFECT` pure filter,
+//   `--fp-contract=off`, NaN canonicalization, 2x fresh-process repeat, & `--opt-limit` bisect).
+// ============================================================================
+
+const OC_IMPURE_MASK: i64 = EF_ALLOC | EF_BLOCKING | EF_OS_TIME | EF_FS | EF_NET |
+                            EF_THREAD | EF_EXTERN | EF_TRUSTED | EF_IMPURE | EF_SUSPEND | EF_DEBUG;
+
+pure fn is_opt_check_pure_mask(eff_mask: i64) -> bool {
+    return (eff_mask & EF_PURE) != 0 && (eff_mask & OC_IMPURE_MASK) == 0;
+}
+
+pure fn is_opt_check_scalar_type(ty: const u8[:]) -> bool {
+    return ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" ||
+           ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" ||
+           ty == "bool" || ty == "f32" || ty == "f64";
+}
+
+// Canonicalizes NaN renderings (`-nan(ind)`, `nan(0x...)`, `-nan`, `nan`, `-NaN`, `NaN`) and `\r\n` -> `\n`
+// while preserving `-0.0` vs `0.0`, `inf`/`-inf`, and all finite outputs byte-for-byte.
+fn canonicalize_nan_text(src: const u8[:], out: u8[>..]&) {
+    out.clear();
+    var i: i64 = 0;
+    while i < src.len {
+        if src[i] == '\r' && i + 1 < src.len && src[i + 1] == '\n' {
+            out.push('\n');
+            i += 2;
+            continue;
+        }
+        let prev_ok = i == 0 || !is_ident_char(src[i - 1]);
+        if prev_ok {
+            var p = i;
+            if src[p] == '-' || src[p] == '+' { p += 1; }
+            if p + 3 <= src.len &&
+               ascii_lower(src[p]) == 'n' && ascii_lower(src[p + 1]) == 'a' && ascii_lower(src[p + 2]) == 'n' {
+                var e = p + 3;
+                if e < src.len && src[e] == '(' {
+                    var q = e + 1;
+                    while q < src.len && src[q] != ')' && src[q] != '\n' && src[q] != ' ' { q += 1; }
+                    if q < src.len && src[q] == ')' { e = q + 1; }
+                }
+                if e == src.len || !is_ident_char(src[e]) {
+                    out.append("NaN");
+                    i = e;
+                    continue;
+                }
+            }
+        }
+        out.push(src[i]);
+        i += 1;
+    }
+}
+
+// Splits `<file>:<line>` scanning backwards so Win32 drive letters (`C:/...`) never collide.
+pure fn split_file_line(s: const u8[:]) -> const u8[:], i64 {
+    var col = s.len - 1;
+    while col > 0 && s[col] != ':' { col -= 1; }
+    if col <= 0 || col + 1 >= s.len { return "", -1; }
+    let ln, ok = parse_int(s[col + 1..]);
+    if !ok || ln <= 0 { return "", -1; }
+    return trim_ascii(s[..col]), ln;
+}
+
+// Parses `bce-line: <file>:<line>: <elided> elided, <kept> kept` lines where `elided > 0`.
+fn parse_bce_elided_lines(bce_out: const u8[:], files: csr::CsrBytes&, lines: i64[>..]&) -> i64 {
+    csr::csr_clear(files);
+    lines.clear();
+    var pos: i64 = 0;
+    while pos < bce_out.len {
+        let nl = find_byte(bce_out[pos..], '\n');
+        let end = if nl >= 0 { pos + nl } else { bce_out.len };
+        let line = trim_ascii(bce_out[pos..end]);
+        pos = if nl >= 0 { end + 1 } else { bce_out.len };
+        let pfx = find(line, "bce-line: ");
+        if pfx < 0 { continue; }
+        let rest = line[pfx + 10..];
+        let sep = find(rest, ": ");
+        if sep <= 0 { continue; }
+        let fpath, lno = split_file_line(rest[..sep]);
+        if lno <= 0 || fpath.len == 0 { continue; }
+        let counts = trim_ascii(rest[sep + 2..]);
+        let sp = find_byte(counts, ' ');
+        if sp <= 0 { continue; }
+        let elided, ok_e = parse_int(counts[..sp]);
+        if ok_e && elided > 0 {
+            let _ = csr::csr_push(files, fpath);
+            lines.push(lno);
+        }
+    }
+    return lines.len;
+}
+
+// Parses `--fast --no-bce --contracts=check` runtime traps (`goose runtime error: ... (<file>:<line>)`).
+fn parse_trap_locations(err_out: const u8[:], files: csr::CsrBytes&, lines: i64[>..]&, kinds: csr::CsrBytes&) -> i64 {
+    csr::csr_clear(files);
+    lines.clear();
+    csr::csr_clear(kinds);
+    var pos: i64 = 0;
+    while pos < err_out.len {
+        let nl = find_byte(err_out[pos..], '\n');
+        let end = if nl >= 0 { pos + nl } else { err_out.len };
+        let line = trim_ascii(err_out[pos..end]);
+        pos = if nl >= 0 { end + 1 } else { err_out.len };
+        if !starts_with(line, "goose runtime error: ") { continue; }
+        if line.len < 6 || line[line.len - 1] != ')' { continue; }
+        var lp = line.len - 2;
+        while lp >= 0 && line[lp] != '(' { lp -= 1; }
+        if lp < 0 { continue; }
+        let fpath, lno = split_file_line(line[lp + 1..line.len - 1]);
+        if lno <= 0 || fpath.len == 0 { continue; }
+        let kind: const u8[:] = if find(line, "out of bounds") >= 0 || find(line, "out of range") >= 0 { "oob" }
+            else if find(line, "requires clause") >= 0 { "requires" }
+            else if find(line, "ensures clause") >= 0 { "ensures" }
+            else if find(line, "assert failed") >= 0 { "assert" }
+            else { "trap" };
+        let _ = csr::csr_push(files, fpath);
+        lines.push(lno);
+        let _ = csr::csr_push(kinds, kind);
+    }
+    return lines.len;
+}
+
+// Intersects `--bce-lines` elided checks (`elided > 0`) with `--fast --no-bce --contracts=check` traps.
+// Any hit proves BCE/Z3 elided a check that actually trapped at runtime (`PROVER_MISPROOF`).
+fn intersect_bce_traps(bce_out: const u8[:], fast_err: const u8[:], target_path: const u8[:],
+                       out_hits: csr::CsrBytes&) -> i64 {
+    csr::csr_clear(out_hits);
+    var b_files = csr::CsrBytes {};
+    var b_lines: i64[>..] = [];
+    if parse_bce_elided_lines(bce_out, b_files, b_lines) == 0 { return 0; }
+    var t_files = csr::CsrBytes {};
+    var t_lines: i64[>..] = [];
+    var t_kinds = csr::CsrBytes {};
+    if parse_trap_locations(fast_err, t_files, t_lines, t_kinds) == 0 { return 0; }
+    var rec: u8[>..] = [];
+    for ti in 0..t_lines.len {
+        let tf = csr::csr_get(t_files, ti);
+        let tl = t_lines[ti];
+        let tk = csr::csr_get(t_kinds, ti);
+        var matched = false;
+        for bi in 0..b_lines.len {
+            if b_lines[bi] != tl { continue; }
+            let bf = csr::csr_get(b_files, bi);
+            if trace_ir::path_matches_target(bf, tf) || trace_ir::path_matches_target(tf, bf) ||
+               (target_path.len > 0 && trace_ir::path_matches_target(bf, target_path) && trace_ir::path_matches_target(tf, target_path)) {
+                matched = true;
+                break;
+            }
+        }
+        if !matched { continue; }
+        rec.clear();
+        format(rec, tf, ":", tl, ":", tk);
+        var dup = false;
+        for hi in 0..csr::csr_len(out_hits) {
+            if csr::csr_get(out_hits, hi) == rec[..] { dup = true; break; }
+        }
+        if !dup { let _ = csr::csr_push(out_hits, rec[..]); }
+    }
+    return csr::csr_len(out_hits);
+}
+
+pure fn parse_opt_limit_applied(msg: const u8[:]) -> i64 {
+    let p = find(msg, "opt-limit: applied ");
+    if p < 0 { return -1; }
+    let rest = msg[p + 19..];
+    let sl = find_byte(rest, '/');
+    if sl <= 0 { return -1; }
+    let v, ok = parse_int(rest[..sl]);
+    return if ok && v >= 0 { v } else { -1 };
+}
+
+fn append_scalar_arg_expr(ty: const u8[:], slot: i64, out: u8[>..]&) {
+    if ty == "bool" { format(out, "(((__s", slot, " >> 3) & 1) != 0)"); }
+    else if ty == "f32" { format(out, "::__oc_gen_f32(__i, ", slot, ", __s", slot, ")"); }
+    else if ty == "f64" { format(out, "::__oc_gen_f64(__i, ", slot, ", __s", slot, ")"); }
+    else if ty == "i64" { format(out, "::__oc_gen_i64(__i, __s", slot, ")"); }
+    else if ty == "u64" { format(out, "::__oc_gen_u64(__i, __s", slot, ")"); }
+    else { format(out, "(::__oc_gen_i64(__i, __s", slot, ") as! ", ty, ")"); }
+}
+
+fn append_scalar_fold_expr(ty: const u8[:], var_nm: const u8[:], out: u8[>..]&) {
+    if ty == "bool" { format(out, "(if ", var_nm, " { 1 as u64 } else { 0 as u64 })"); }
+    else if ty == "f32" { format(out, "(if ", var_nm, " != ", var_nm, " { 0x7fc00000 as u64 } else { ::__oc_f32_bits(", var_nm, ") as u64 })"); }
+    else if ty == "f64" { format(out, "(if ", var_nm, " != ", var_nm, " { 0x7ff8000000000000 as u64 } else { ::__oc_f64_bits(", var_nm, ") })"); }
+    else { format(out, "(", var_nm, " as! u64)"); }
+}
+
+// Fail-closed guard against module-level impure global initializers (`let`/`var ... = call(...)`),
+// which execute in `gs_init_globals(1)` before `main()` and are outside per-fn `DT_EFFECT`.
+// Tracks `pdepth` (`var` params), braced initializers (`let g = S { t: f() };`), `'...'` char literals,
+// `"""..."""` raw strings, and nested `/* ... */` comments so neither bypasses nor false positives occur.
+pure fn has_impure_top_level_global(src: const u8[:]) -> bool {
+    var i: i64 = 0;
+    var depth: i64 = 0;
+    var pdepth: i64 = 0;
+    var bc_depth: i64 = 0;
+    var in_str = false;
+    var in_raw = false;
+    var in_chr = false;
+    var in_lc = false;
+    var in_global_init = false;
+    while i < src.len {
+        let c = src[i];
+        if in_lc {
+            if c == '\n' { in_lc = false; }
+            i += 1; continue;
+        }
+        if bc_depth > 0 {
+            if c == '/' && i + 1 < src.len && src[i + 1] == '*' { bc_depth += 1; i += 2; continue; }
+            if c == '*' && i + 1 < src.len && src[i + 1] == '/' { bc_depth -= 1; i += 2; continue; }
+            i += 1; continue;
+        }
+        if in_raw {
+            if c == '"' && i + 2 < src.len && src[i + 1] == '"' && src[i + 2] == '"' {
+                in_raw = false; i += 3; continue;
+            }
+            i += 1; continue;
+        }
+        if in_str {
+            if c == '\\' && i + 1 < src.len { i += 2; continue; }
+            if c == '"' { in_str = false; }
+            i += 1; continue;
+        }
+        if in_chr {
+            if c == '\\' && i + 1 < src.len { i += 2; continue; }
+            if c == '\'' { in_chr = false; }
+            i += 1; continue;
+        }
+        if c == '/' && i + 1 < src.len && src[i + 1] == '/' { in_lc = true; i += 2; continue; }
+        if c == '/' && i + 1 < src.len && src[i + 1] == '*' { bc_depth = 1; i += 2; continue; }
+        if c == '"' && i + 2 < src.len && src[i + 1] == '"' && src[i + 2] == '"' {
+            in_raw = true; i += 3; continue;
+        }
+        if c == '"' { in_str = true; i += 1; continue; }
+        if c == '\'' { in_chr = true; i += 1; continue; }
+        if in_global_init {
+            if c == '(' { return true; }
+            if c == '{' { depth += 1; }
+            else if c == '}' && depth > 0 { depth -= 1; }
+            else if c == ';' && depth == 0 { in_global_init = false; }
+            i += 1; continue;
+        }
+        if c == '{' { depth += 1; i += 1; continue; }
+        if c == '}' { if depth > 0 { depth -= 1; } i += 1; continue; }
+        if c == '(' { pdepth += 1; i += 1; continue; }
+        if c == ')' { if pdepth > 0 { pdepth -= 1; } i += 1; continue; }
+        if depth == 0 && pdepth == 0 {
+            let prev_ok = i == 0 || !is_ident_char(src[i - 1]);
+            if prev_ok && i + 3 < src.len && !is_ident_char(src[i + 3]) &&
+               ((src[i] == 'l' && src[i + 1] == 'e' && src[i + 2] == 't') ||
+                (src[i] == 'v' && src[i + 1] == 'a' && src[i + 2] == 'r')) {
+                in_global_init = true;
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Finds exact whole-token `fn` + ws + optional `::` + `main` + ws + `(` on a single line (skipping comments/strings).
+pure fn find_fn_main_ident_pos(ln: const u8[:]) -> i64 {
+    var i: i64 = 0;
+    var in_str = false;
+    var in_bc = false;
+    while i < ln.len {
+        let c = ln[i];
+        if in_bc {
+            if c == '*' && i + 1 < ln.len && ln[i + 1] == '/' { in_bc = false; i += 2; continue; }
+            i += 1; continue;
+        }
+        if in_str {
+            if c == '\\' && i + 1 < ln.len { i += 2; continue; }
+            if c == '"' { in_str = false; }
+            i += 1; continue;
+        }
+        if c == '/' && i + 1 < ln.len && ln[i + 1] == '/' { break; }
+        if c == '/' && i + 1 < ln.len && ln[i + 1] == '*' { in_bc = true; i += 2; continue; }
+        if c == '"' { in_str = true; i += 1; continue; }
+        let prev_ok = i == 0 || !is_ident_char(ln[i - 1]);
+        if prev_ok && i + 2 < ln.len && ln[i] == 'f' && ln[i + 1] == 'n' && is_ws(ln[i + 2]) {
+            var p = i + 2;
+            while p < ln.len && is_ws(ln[p]) { p += 1; }
+            if p + 2 <= ln.len && ln[p] == ':' && ln[p + 1] == ':' { p += 2; }
+            if p + 4 <= ln.len && ln[p..p + 4] == "main" {
+                var q = p + 4;
+                while q < ln.len && is_ws(ln[q]) { q += 1; }
+                if q < ln.len && ln[q] == '(' { return p; }
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Renames `fn main` on exact 1-based line `main_line` to `fn __oc_orig_main` without shifting line numbers!
+fn rewrite_orig_main_preserve_lines(src: const u8[:], main_line: i64, out: u8[>..]&) {
+    out.clear();
+    var pos: i64 = 0;
+    var cur_ln: i64 = 1;
+    while pos < src.len {
+        let nl = find_byte(src[pos..], '\n');
+        let end = if nl >= 0 { pos + nl + 1 } else { src.len };
+        let ln = src[pos..end];
+        if main_line > 0 && cur_ln == main_line {
+            let mp = find_fn_main_ident_pos(ln);
+            if mp >= 0 {
+                out.append(ln[..mp]);
+                out.append("__oc_orig_main");
+                out.append(ln[mp + 4..]);
+                pos = end;
+                cur_ln += 1;
+                continue;
+            }
+        }
+        out.append(ln);
+        pos = end;
+        cur_ln += 1;
+    }
+}
+
+root struct OptCheckRun {
+    code:      i64    = -1,
+    canon_out: u8[>..] = [],
+    canon_err: u8[>..] = [],
+    raw_err:   u8[>..] = [],
+}
+
+fn run_opt_bin_once(bin_path: const u8[:], timeout_ms: i64, res: OptCheckRun&) -> bool {
+    res.canon_out.clear();
+    res.canon_err.clear();
+    res.raw_err.clear();
+    let r = proc::run([bin_path], "", "", timeout_ms);
+    res.code = r.code;
+    if r.code < 0 { return false; }
+    canonicalize_nan_text(r.out[..], res.canon_out);
+    canonicalize_nan_text(r.err[..], res.canon_err);
+    res.raw_err.append(r.err[..]);
+    return true;
+}
+
+pure fn opt_runs_equal(a: const OptCheckRun&, b: const OptCheckRun&) -> bool {
+    return a.code == b.code && a.canon_out[..] == b.canon_out[..] && a.canon_err[..] == b.canon_err[..];
+}
+
+// Runs `bin_path` twice in two fresh processes; returns `(ok_exec, is_deterministic)`.
+fn run_opt_bin_2x(bin_path: const u8[:], timeout_ms: i64, r1: OptCheckRun&) -> bool, bool {
+    var r2 = OptCheckRun {};
+    if !run_opt_bin_once(bin_path, timeout_ms, r1) || !run_opt_bin_once(bin_path, timeout_ms, r2) {
+        return false, false;
+    }
+    return true, opt_runs_equal(r1, r2);
+}
+
+fn emit_opt_check_rejected(target_path: const u8[:], filter_fn: const u8[:], reason: const u8[:],
+                           format_json: bool, out_buf: u8[>..]&) -> i64 {
+    var jbuf: u8[>..] = [];
+    var jw = json::Writer { out: jbuf, indent: 0 };
+    json::write_object(jw) {
+        json::write_key(jw, "schema");   json::write_string(jw, "gfork.opt_check.v1");
+        json::write_key(jw, "status");   json::write_string(jw, "REJECTED_IMPURE");
+        json::write_key(jw, "target");   json::write_string(jw, target_path);
+        if filter_fn.len > 0 { json::write_key(jw, "fn"); json::write_string(jw, filter_fn); }
+        json::write_key(jw, "reason");   json::write_string(jw, reason);
+        json::write_key(jw, "pure_fns"); json::write_int(jw, 0);
+    };
+    if format_json { out_buf.append(jbuf[..]); out_buf.push('\n'); }
+    else { format(out_buf, "goose replay opt-check: status=REJECTED_IMPURE target=", target_path, " reason=", reason, "\n"); }
+    return 1;
+}
+
+fn build_opt_limit_bin(gbin_s: const u8[:], drv_s: const u8[:], bin_b: const u8[:],
+                       lim_s: const u8[:], with_stats: bool, build_env: const u8[:], timeout_ms: i64, msg_out: u8[>..]&) -> bool {
+    msg_out.clear();
+    let r = if with_stats {
+        proc::run([gbin_s, "build", "--release", "--fp-contract=off", "--stats", "--opt-limit", lim_s, "--no-cache", "-o", bin_b, drv_s], "", build_env, timeout_ms)
+    } else {
+        proc::run([gbin_s, "build", "--release", "--fp-contract=off", "--opt-limit", lim_s, "--no-cache", "-o", bin_b, drv_s], "", build_env, timeout_ms)
+    };
+    if r.code != 0 { return false; }
+    msg_out.append(r.out[..]);
+    msg_out.push('\n');
+    msg_out.append(r.err[..]);
+    return true;
+}
+
+fn cmd_opt_check(target_path: const u8[:], filter_fn: const u8[:], out_shrink: const u8[:],
+                 cfg: ReplayConfig, friction_root: const u8[:], out_buf: u8[>..]&) -> i64 {
+    out_buf.clear();
+    var src: u8[>..] = [];
+    if !read_file(target_path, src) {
+        eprint("goose replay: cannot read --opt-check file: ", target_path);
+        return 2;
+    }
+    if src.len == 0 {
+        eprint("goose replay: --opt-check input file is empty (0B)");
+        return 2;
+    }
+
+    var gbin: u8[>..] = [];
+    resolve_goose_bin(gbin);
+    let gbin_s: const u8[:] = gbin[..];
+
+    // Step 1: 1-shot `GFTBLv1` reflection (`DT_FN`, `DT_PARAM`, `DT_RET`, `DT_EFFECT`, `DT_CLAUSE`) — cross-OS, 0 seccomp!
+    var slab: u8[>..] = [];
+    var gs = GftblSlab {};
+    if !query_target_slab(gbin_s, target_path, "--table=fns,params,rets,effects,clauses", slab, gs) {
+        eprint("goose replay: --opt-check failed to query GFTBLv1 tables for ", target_path);
+        return 2;
+    }
+    let pool = gftbl_pool(slab[..], gs);
+    let t_fns, ok_fn = gftbl_tab(slab[..], gs, DT_FN, GFTBL_W_FN);
+    let t_prm, ok_pr = gftbl_tab(slab[..], gs, DT_PARAM, GFTBL_W_PARAM);
+    let t_ret, ok_rt = gftbl_tab(slab[..], gs, DT_RET, GFTBL_W_RET);
+    let t_eff, ok_ef = gftbl_tab(slab[..], gs, DT_EFFECT, GFTBL_W_EFFECT);
+    let t_cls, ok_cl = gftbl_tab(slab[..], gs, DT_CLAUSE, OC_W_CLAUSE);
+    if !ok_fn || !ok_ef {
+        eprint("goose replay: --opt-check missing fns/effects tables in GFTBLv1 slab");
+        return 2;
+    }
+
+    let nf = t_fns.len / (GFTBL_W_FN * 8);
+    var fn_eff: i64[>..] = [];
+    fn_eff.resize(nf, 0);
+    let ne = t_eff.len / (GFTBL_W_EFFECT * 8);
+    for ei in 0..ne {
+        let ew = ei * GFTBL_W_EFFECT;
+        let fidx = gftbl_i64(t_eff, ew);
+        if gftbl_i64(t_eff, ew + 1) == EFFECT_MASK && fidx >= 0 && fidx < nf {
+            fn_eff[fidx] |= gftbl_i64(t_eff, ew + 6);
+        }
+    }
+    var fn_has_req: u8[>..] = [];
+    fn_has_req.resize(nf, 0);
+    if ok_cl {
+        let nc = t_cls.len / (OC_W_CLAUSE * 8);
+        for ci in 0..nc {
+            let cw = ci * OC_W_CLAUSE;
+            let fidx = gftbl_i64(t_cls, cw);
+            if gftbl_i64(t_cls, cw + 1) == 0 && fidx >= 0 && fidx < nf {
+                fn_has_req[fidx] = 1;
+            }
+        }
+    }
+
+    var main_line: i64 = -1;
+    var pure_fidxs: i64[>..] = [];
+    var filter_found = false;
+    var filter_impure = false;
+    var filter_bad_sig = false;
+    var filter_has_req = false;
+
+    let np = if ok_pr { t_prm.len / (GFTBL_W_PARAM * 8) } else { 0 };
+    let nr = if ok_rt { t_ret.len / (GFTBL_W_RET * 8) } else { 0 };
+
+    for fi in 0..nf {
+        let fw = fi * GFTBL_W_FN;
+        let fnm = gftbl_str(pool, t_fns, fw);
+        let fflags = gftbl_i64(t_fns, fw + 2);
+        let ffile = gftbl_str(pool, t_fns, fw + 3);
+        let fline = gftbl_i64(t_fns, fw + 5);
+        if ffile.len > 0 && !trace_ir::path_matches_target(ffile, target_path) { continue; }
+        if fnm == "main" { main_line = fline; continue; }
+        if filter_fn.len > 0 && !trace_ir::func_short_eq(fnm, filter_fn) { continue; }
+        if filter_fn.len > 0 { filter_found = true; }
+        let is_bad_kind = (fflags & (DECL_EXTERN | DECL_THREAD | DECL_GENERIC)) != 0;
+        if is_bad_kind || !is_opt_check_pure_mask(fn_eff[fi]) {
+            if filter_fn.len > 0 { filter_impure = true; }
+            continue;
+        }
+        if fn_has_req[fi] != 0 {
+            if filter_fn.len > 0 { filter_has_req = true; }
+            continue;
+        }
+        // Check scalar param & single scalar return signature (0 ref/var params, <=4 params).
+        var pcnt: i64 = 0;
+        var sig_ok = true;
+        for pi in 0..np {
+            let pw = pi * GFTBL_W_PARAM;
+            if gftbl_i64(t_prm, pw) != fi { continue; }
+            let pty = gftbl_str(pool, t_prm, pw + 3);
+            let pflg = gftbl_i64(t_prm, pw + 5);
+            if (pflg & 1) != 0 || !is_opt_check_scalar_type(pty) { sig_ok = false; break; }
+            pcnt += 1;
+        }
+        if pcnt > 4 { sig_ok = false; }
+        var rcnt: i64 = 0;
+        for ri in 0..nr {
+            let rw = ri * GFTBL_W_RET;
+            if gftbl_i64(t_ret, rw) != fi { continue; }
+            let rty = gftbl_str(pool, t_ret, rw + 1);
+            if !is_opt_check_scalar_type(rty) { sig_ok = false; break; }
+            rcnt += 1;
+        }
+        if rcnt != 1 { sig_ok = false; }
+        if !sig_ok {
+            if filter_fn.len > 0 { filter_bad_sig = true; }
+            continue;
+        }
+        pure_fidxs.push(fi);
+    }
+
+    // Fail-closed explicit `--opt-check-fn` rejection (never execute impure functions -> 0 I/O leak!).
+    if filter_fn.len > 0 {
+        if !filter_found {
+            eprint("goose replay: --opt-check-fn not found in target: ", filter_fn);
+            return 2;
+        }
+        if filter_impure && pure_fidxs.len == 0 {
+            return emit_opt_check_rejected(target_path, filter_fn, "DT_EFFECT!=PURE", cfg.format_json, out_buf);
+        }
+        if filter_has_req && pure_fidxs.len == 0 {
+            eprint("goose replay: --opt-check-fn has unconstrained requires clause (use program mode): ", filter_fn);
+            return 2;
+        }
+        if filter_bad_sig && pure_fidxs.len == 0 {
+            eprint("goose replay: --opt-check-fn requires <=4 scalar params and 1 scalar return: ", filter_fn);
+            return 2;
+        }
+    }
+
+    let synth_pure = filter_fn.len > 0 || cfg.opt_pure_only || main_line < 0;
+    if synth_pure && has_impure_top_level_global(src[..]) {
+        return emit_opt_check_rejected(target_path, filter_fn, "IMPURE_GLOBAL_INIT", cfg.format_json, out_buf);
+    }
+    if synth_pure && pure_fidxs.len == 0 {
+        return emit_opt_check_rejected(target_path, filter_fn, "NO_PURE_FNS", cfg.format_json, out_buf);
+    }
+
+    let tmp_dir, ok_td = fs::make_temp_dir("gfork_optchk_");
+    if !ok_td { eprint("goose replay: failed to create temp opt-check dir"); return 2; }
+    defer { let _ = fs::remove_tree(tmp_dir[..]); }
+
+    var driver_path: u8[>..] = [];
+    if synth_pure {
+        driver_path.append(fs::join(tmp_dir[..], "driver.goose")[..]);
+        var drv: u8[>..] = [];
+        rewrite_orig_main_preserve_lines(src[..], main_line, drv);
+        // Append `::`-qualified helpers + `fn ::main()` at tail so `namespace foo;` modules compile cleanly
+        // AND original source lines `1..N` remain 100% unshifted!
+        drv.append("\nimport std;\n// Auto-synthesized 1-shot pure-fn differential opt-check driver\n");
+        drv.append("pure extern fn ::__oc_f32_bits(x: f32) -> u32 = \"gs_f32_to_bits\";\n");
+        drv.append("pure extern fn ::__oc_f64_bits(x: f64) -> u64 = \"gs_f64_to_bits\";\n");
+        drv.append("pure fn ::__oc_mix(x: u64) -> u64 {\n    var z = x + 0x9e3779b97f4a7c15;\n    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;\n    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;\n    return z ^ (z >> 31);\n}\n");
+        drv.append("pure fn ::__oc_gen_i64(idx: i64, s: u64) -> i64 {\n");
+        drv.append("    if idx == 0 { return 0; }\n    if idx == 1 { return 1; }\n    if idx == 2 { return -1; }\n");
+        drv.append("    if idx == 3 { return 9223372036854775807; }\n    if idx == 4 { return -9223372036854775807 - 1; }\n");
+        drv.append("    if idx == 5 { return 9223372036854775800; }\n    if idx == 6 { return -9223372036854775800; }\n");
+        drv.append("    return s as! i64;\n}\n");
+        drv.append("pure fn ::__oc_gen_u64(idx: i64, s: u64) -> u64 {\n");
+        drv.append("    if idx == 0 { return 0; }\n    if idx == 1 { return 1; }\n    if idx == 2 { return 18446744073709551615; }\n");
+        drv.append("    if idx == 3 { return 9223372036854775808; }\n    return s;\n}\n");
+        drv.append("pure fn ::__oc_gen_f64(idx: i64, sl: i64, s: u64) -> f64 {\n");
+        drv.append("    if idx == 0 { return 0.0; }\n    if idx == 1 { return -0.0; }\n    if idx == 2 { return 1.0; }\n");
+        drv.append("    if idx == 3 { return -1.0; }\n    if idx == 4 { var z: f64 = 0.0; return z / z; }\n");
+        drv.append("    if idx == 5 { return 1e12; }\n    let m: i64 = (((s >> ((sl * 7) as! u64)) & 1023) as! i64) - 512;\n    return m * 0.125;\n}\n");
+        drv.append("pure fn ::__oc_gen_f32(idx: i64, sl: i64, s: u64) -> f32 = ::__oc_gen_f64(idx, sl, s) as f32;\n");
+        drv.append("fn ::main() {\n");
+        for fi in pure_fidxs {
+            let fw = fi * GFTBL_W_FN;
+            let fnm = gftbl_str(pool, t_fns, fw);
+            var rty_buf: u8[>..] = [];
+            for ri in 0..nr {
+                let rw = ri * GFTBL_W_RET;
+                if gftbl_i64(t_ret, rw) == fi { rty_buf.append(gftbl_str(pool, t_ret, rw + 1)); break; }
+            }
+            if rty_buf.len == 0 { rty_buf.append("i64"); }
+            drv.append("    {\n        var __acc: u64 = 0x243f6a8885a308d3;\n        for __i in 0..16 {\n");
+            drv.append("            let __s0 = ::__oc_mix((__i as! u64) * 31 + 1);\n");
+            drv.append("            let __s1 = ::__oc_mix(__s0 + 17);\n");
+            drv.append("            let __s2 = ::__oc_mix(__s1 + 29);\n");
+            drv.append("            let __s3 = ::__oc_mix(__s2 + 43);\n");
+            format(drv, "            let __r = ", fnm, "(");
+            var pslot: i64 = 0;
+            for pi in 0..np {
+                let pw = pi * GFTBL_W_PARAM;
+                if gftbl_i64(t_prm, pw) != fi { continue; }
+                let pty = gftbl_str(pool, t_prm, pw + 3);
+                if pslot > 0 { drv.append(", "); }
+                append_scalar_arg_expr(pty, pslot, drv);
+                pslot += 1;
+            }
+            drv.append(");\n            __acc = ::__oc_mix(__acc ^ ");
+            append_scalar_fold_expr(rty_buf[..], "__r", drv);
+            drv.append(");\n        }\n        ::print(\"OPT_FN ");
+            append_goose_escaped(drv, fnm);
+            drv.append(" \", __acc, \"\\n\");\n    }\n");
+        }
+        drv.append("}\n");
+        if !write_file(driver_path[..], drv[..]) {
+            eprint("goose replay: failed to write opt-check driver");
+            return 2;
+        }
+    } else {
+        driver_path.append(target_path);
+    }
+
+    let bin_a = fs::join(tmp_dir[..], if TARGET_OS == "windows" { "ora_fast.exe" } else { "ora_fast" });
+    let bin_o = fs::join(tmp_dir[..], if TARGET_OS == "windows" { "ora_rel.exe" } else { "ora_rel" });
+    let bin_b = fs::join(tmp_dir[..], if TARGET_OS == "windows" { "ora_bis.exe" } else { "ora_bis" });
+    let drv_s: const u8[:] = driver_path[..];
+
+    // Step 2: Dual-Oracle Build — NEVER `--debug`/`-O0` (overflow trap)! Always `--fp-contract=off` + isolated `GOOSE_CAS_DIR`!
+    var build_env: u8[>..] = [];
+    build_env.append("GOOSE_CAS_DIR=");
+    build_env.append(fs::join(tmp_dir[..], "cas")[..]);
+    build_env.push(0);
+    let t_b0 = clock_ns();
+    let ba = proc::run([gbin_s, "build", "--fast", "--no-z3", "--no-bce", "--contracts=check", "--fp-contract=off", "--no-cache", "-o", bin_a[..], drv_s], "", build_env[..], cfg.timeout_ms * 4);
+    let fast_build_ms = (clock_ns() - t_b0) / 1000000;
+    if ba.code != 0 {
+        eprint("goose replay: --opt-check --fast oracle build failed: ", ba.err[..]);
+        return 2;
+    }
+    let t_b1 = clock_ns();
+    let bo = proc::run([gbin_s, "build", "--release", "--fp-contract=off", "--bce-lines", "--no-cache", "-o", bin_o[..], drv_s], "", build_env[..], cfg.timeout_ms * 8);
+    let rel_build_ms = (clock_ns() - t_b1) / 1000000;
+    if bo.code != 0 {
+        eprint("goose replay: --opt-check --release oracle build failed: ", bo.err[..]);
+        return 2;
+    }
+    var bce_all: u8[>..] = [];
+    bce_all.append(bo.out[..]);
+    bce_all.push('\n');
+    bce_all.append(bo.err[..]);
+
+    // Step 3: 2x Fresh-Process Repeat Confirmation (`a1 == a2 && o1 == o2 && a1 != o1`).
+    var a1 = OptCheckRun {};
+    var o1 = OptCheckRun {};
+    let a_ok, a_det = run_opt_bin_2x(bin_a[..], cfg.timeout_ms, a1);
+    let o_ok, o_det = run_opt_bin_2x(bin_o[..], cfg.timeout_ms, o1);
+    if !a_ok || !o_ok {
+        eprint("goose replay: --opt-check oracle execution timed out or failed to spawn");
+        return 2;
+    }
+
+    var trap_hits = csr::CsrBytes {};
+    let n_trap_hits = if a1.code != 0 {
+        intersect_bce_traps(bce_all[..], a1.raw_err[..], drv_s, trap_hits)
+    } else { 0 };
+
+    var status: const u8[:] = "OK";
+    var flaky = false;
+    var exit_rc: i64 = 0;
+    if !a_det || !o_det {
+        status = "FLAKY_NONDETERMINISTIC";
+        flaky = true;
+        exit_rc = 1;
+    } else if a1.code != 0 && n_trap_hits > 0 && !opt_runs_equal(a1, o1) {
+        status = "PROVER_MISPROOF";
+        exit_rc = 1;
+    } else if !opt_runs_equal(a1, o1) {
+        status = "OPT_MISMATCH";
+        exit_rc = 1;
+    }
+
+    // Step 4: Automatic `--opt-limit` binary-search bisection (w/ `--stats` + 2x repeat) on confirmed divergence!
+    var opt_limit_total: i64 = -1;
+    var opt_limit_blame: i64 = -1;
+    var opt_limit_zero_ok = false;
+    if (status == "OPT_MISMATCH" || status == "PROVER_MISPROOF") && !cfg.no_bisect {
+        var mmsg: u8[>..] = [];
+        var max_diverges = false;
+        if build_opt_limit_bin(gbin_s, drv_s, bin_b[..], "1000000", true, build_env[..], cfg.timeout_ms * 8, mmsg) {
+            opt_limit_total = parse_opt_limit_applied(mmsg[..]);
+            var rmax = OptCheckRun {};
+            let mx_ok, mx_det = run_opt_bin_2x(bin_b[..], cfg.timeout_ms, rmax);
+            if mx_ok && mx_det && !opt_runs_equal(rmax, a1) { max_diverges = true; }
+        }
+        if build_opt_limit_bin(gbin_s, drv_s, bin_b[..], "0", false, build_env[..], cfg.timeout_ms * 8, mmsg) {
+            var r0 = OptCheckRun {};
+            let z_ok, z_det = run_opt_bin_2x(bin_b[..], cfg.timeout_ms, r0);
+            if z_ok && z_det && opt_runs_equal(r0, a1) { opt_limit_zero_ok = true; }
+        }
+        if opt_limit_zero_ok && max_diverges && opt_limit_total > 0 {
+            var lo: i64 = 0;
+            var hi: i64 = opt_limit_total;
+            var steps: i64 = 0;
+            var bis_ok = true;
+            while lo + 1 < hi && steps < 24 {
+                steps += 1;
+                let mid = lo + (hi - lo) / 2;
+                let mid_s = str(mid);
+                if !build_opt_limit_bin(gbin_s, drv_s, bin_b[..], mid_s[..], false, build_env[..], cfg.timeout_ms * 8, mmsg) {
+                    bis_ok = false;
+                    break;
+                }
+                var rm = OptCheckRun {};
+                let m_ok, m_det = run_opt_bin_2x(bin_b[..], cfg.timeout_ms, rm);
+                if !m_ok || !m_det {
+                    bis_ok = false;
+                    break;
+                }
+                if opt_runs_equal(rm, a1) { lo = mid; } else { hi = mid; }
+            }
+            if bis_ok && lo + 1 == hi { opt_limit_blame = hi; }
+        }
+    }
+
+    // Optional `--out-shrink`: invoke `cmd_shrink` with `diff-opt` on confirmed divergence!
+    var shrink_status: u8[>..] = [];
+    if exit_rc != 0 && !flaky && out_shrink.len > 0 {
+        var sh_out: u8[>..] = [];
+        var empty_args = csr::CsrBytes {};
+        let sh_rc = cmd_shrink(drv_s, out_shrink, "diff-opt", false, "", empty_args, "", "", cfg, sh_out);
+        format(shrink_status, if sh_rc == 0 { "SHRUNK" } else { "SKIPPED" });
+    }
+
+    var fric_id: u8[>..] = [];
+    var fric_emitted = false;
+    if cfg.log_friction && (status == "OPT_MISMATCH" || status == "PROVER_MISPROOF") {
+        var det: u8[>..] = [];
+        format(det, "fast_rc=", a1.code, " rel_rc=", o1.code, " trap_hits=", n_trap_hits, " opt_blame=", opt_limit_blame);
+        fric_emitted = gfork_mem::sdlc_emit_friction_dedup(friction_root, "compiler", status, target_path, det[..], fric_id);
+    }
+
+    var jbuf: u8[>..] = [];
+    var jw = json::Writer { out: jbuf, indent: 0 };
+    json::write_object(jw) {
+        json::write_key(jw, "schema");                 json::write_string(jw, "gfork.opt_check.v1");
+        json::write_key(jw, "status");                 json::write_string(jw, status);
+        json::write_key(jw, "target");                 json::write_string(jw, target_path);
+        json::write_key(jw, "mode");                   json::write_string(jw, if synth_pure { "pure_fns" } else { "program" });
+        json::write_key(jw, "pure_fns");               json::write_int(jw, pure_fidxs.len);
+        json::write_key(jw, "fast_code");              json::write_int(jw, a1.code);
+        json::write_key(jw, "rel_code");               json::write_int(jw, o1.code);
+        json::write_key(jw, "flaky");                  json::write_bool(jw, flaky);
+        json::write_key(jw, "fast_build_ms");          json::write_int(jw, fast_build_ms);
+        json::write_key(jw, "rel_build_ms");           json::write_int(jw, rel_build_ms);
+        json::write_key(jw, "prover_trap_hits");       json::write_int(jw, n_trap_hits);
+        json::write_key(jw, "trap_hits");
+        json::write_array(jw) {
+            for hi in 0..csr::csr_len(trap_hits) {
+                json::write_string(jw, csr::csr_get(trap_hits, hi));
+            }
+        };
+        json::write_key(jw, "opt_limit_total");        json::write_int(jw, opt_limit_total);
+        json::write_key(jw, "opt_limit_zero_matches"); json::write_bool(jw, opt_limit_zero_ok);
+        json::write_key(jw, "opt_limit_blame");        json::write_int(jw, opt_limit_blame);
+        if shrink_status.len > 0 {
+            json::write_key(jw, "shrink_status");      json::write_string(jw, shrink_status[..]);
+        }
+        if fric_id.len > 0 {
+            json::write_key(jw, "friction_id");        json::write_string(jw, fric_id[..]);
+            json::write_key(jw, "friction_emitted");   json::write_bool(jw, fric_emitted);
+        }
+    };
+    var rk: u8[>..] = [];
+    cas::key_hex("opt_check1", jbuf[..], rk);
+    let _ = cas::put_receipt(rk[..], "opt_check", exit_rc == 0, jbuf[..]);
+
+    if cfg.format_json {
+        out_buf.append(jbuf[..]);
+        out_buf.push('\n');
+    } else {
+        format(out_buf, "goose replay opt-check: status=", status,
+               " mode=", if synth_pure { "pure_fns" } else { "program" },
+               " pure_fns=", pure_fidxs.len,
+               " fast_rc=", a1.code, " rel_rc=", o1.code,
+               " trap_hits=", n_trap_hits, " opt_blame=", opt_limit_blame,
+               " fast_ms=", fast_build_ms, " rel_ms=", rel_build_ms, "\n");
+    }
+    return exit_rc;
+}
+
 fn load_trace_jsonl_file(path: const u8[:], log: trace_ir::TraceLog&) -> bool {
     var raw: u8[>..] = [];
     if !read_file(path, raw) { return false; }
@@ -2230,6 +3038,8 @@ fn main() {
     var trace_in: u8[>..] = [];
     var flight_flag_in: u8[>..] = [];
     var shrink_in: u8[>..] = [];
+    var opt_check_in: u8[>..] = [];
+    var opt_check_fn: u8[>..] = [];
     var out_shrink: u8[>..] = [];
     var oracle_profile: u8[>..] = []; oracle_profile.append("check");
     var has_profile_flag = false;
@@ -2268,6 +3078,16 @@ fn main() {
         if a == "--flight-ring" { cfg.flight_ring = true; i += 1; continue; }
         if a == "--log-friction" { cfg.log_friction = true; i += 1; continue; }
         if a == "--tail-p99" { cfg.tail_p99 = true; i += 1; continue; }
+        if a == "--opt-check-pure" { cfg.opt_pure_only = true; i += 1; continue; }
+        if a == "--no-bisect" { cfg.no_bisect = true; i += 1; continue; }
+        if starts_with(a, "--opt-check=") {
+            if a.len <= 12 { eprint("goose replay: --opt-check requires a non-empty path"); exit(2); }
+            opt_check_in.clear(); opt_check_in.append(a[12..]); i += 1; continue;
+        }
+        if starts_with(a, "--opt-check-fn=") {
+            if a.len <= 15 { eprint("goose replay: --opt-check-fn requires a non-empty name"); exit(2); }
+            opt_check_fn.clear(); opt_check_fn.append(a[15..]); i += 1; continue;
+        }
         if starts_with(a, "--tail-min-ns=") {
             let tv, ok_t = s3_dr::parse_u64_strict(a[14..]);
             if !ok_t { eprint("goose replay: invalid --tail-min-ns"); exit(2); }
@@ -2399,6 +3219,14 @@ fn main() {
             if v.len == 0 { eprint("goose replay: --shrink requires a non-empty path"); exit(2); }
             shrink_in.clear(); shrink_in.append(v); i += 2; continue;
         }
+        if a == "--opt-check" {
+            if v.len == 0 { eprint("goose replay: --opt-check requires a non-empty path"); exit(2); }
+            opt_check_in.clear(); opt_check_in.append(v); i += 2; continue;
+        }
+        if a == "--opt-check-fn" {
+            if v.len == 0 { eprint("goose replay: --opt-check-fn requires a non-empty name"); exit(2); }
+            opt_check_fn.clear(); opt_check_fn.append(v); i += 2; continue;
+        }
         if a == "--out-shrink" { out_shrink.clear(); out_shrink.append(v); i += 2; continue; }
         if a == "--oracle-profile" { oracle_profile.clear(); oracle_profile.append(v); has_profile_flag = true; i += 2; continue; }
         if a == "--oracle-cmd" {
@@ -2470,6 +3298,15 @@ fn main() {
             exit(2);
         }
         write_stdout(ff_out[..]);
+        return;
+    }
+
+    // Standalone Mode I (`54A-OPT-CHECK-PROVER-ORACLE`): 0-C++ Prover Self-Oracle & Pure-Fn opt-check.
+    if opt_check_in.len > 0 {
+        var oc_out: u8[>..] = [];
+        let oc_rc = cmd_opt_check(opt_check_in[..], opt_check_fn[..], out_shrink[..], cfg, friction_root[..], oc_out);
+        write_stdout(oc_out[..]);
+        if oc_rc != 0 { exit(oc_rc); }
         return;
     }
 
