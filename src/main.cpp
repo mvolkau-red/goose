@@ -216,9 +216,10 @@ static Diagnostic ImportDiagnostic(const string &file, const Import &imp, const 
 // would have loaded: the names it would have declared are unknown where
 // they are used.
 void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlibdirs,
-                  const string &exedir, const SourceProvider &sources = {}) {
+                  const string &exedir, const SourceProvider &sources = {},
+                  const SourceProvider &overlay = {}) {
     auto available = [&](const string &path) {
-        return (sources && sources(path)) || FileExists(path);
+        return (sources && sources(path)) || (overlay && overlay(path)) || FileExists(path);
     };
     // The program is package 0; a standard library directory becomes a
     // package the first time a module in it is reached.
@@ -257,6 +258,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             auto load_if = [&](const string &cand) -> bool {
                 if (!available(cand)) return false;
                 if (auto text = sources ? sources(cand) : nullptr) body = *text;
+                else if (auto otext = overlay ? overlay(cand) : nullptr) body = *otext;
                 else LoadSource(cand, body);
                 return !body.empty();
             };
@@ -732,8 +734,16 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                     bi.pkg = pk;
                     batch.push_back(std::move(bi));
                 }
-                // Load files from disk in parallel first (stdlib hits immutable bytes+token cache).
+                // Load files from disk in parallel first (overlay wins over immutable stdlib cache & disk).
                 auto load_one = [&](size_t i) {
+                    if (auto otext = overlay ? overlay(batch[i].path) : nullptr) {
+                        auto c = make_shared<string>(*otext);
+                        StripBom(*c);
+                        batch[i].loaded_ok = true;
+                        batch[i].parallel_ok = can_parallel_parse(*c);
+                        batch[i].contents = std::move(c);
+                        return;
+                    }
                     if (batch[i].pkg >= 0 && batch[i].pkg < (int)ast.packages.size() &&
                         ast.packages[batch[i].pkg].stdlib) {
                         if (auto ce = StdlibFileCache::Instance().Get(batch[i].path, true)) {
@@ -837,6 +847,10 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             shared_ptr<const CachedStdlibFile> cached_std;
             if (auto text = sources ? sources(path) : nullptr) {
                 auto owned = make_shared<string>(*text);
+                StripBom(*owned);
+                contents = std::move(owned);
+            } else if (auto otext = overlay ? overlay(path) : nullptr) {
+                auto owned = make_shared<string>(*otext);
                 StripBom(*owned);
                 contents = std::move(owned);
             } else if (pkg >= 0 && pkg < (int)ast.packages.size() && ast.packages[pkg].stdlib) {
@@ -1044,7 +1058,9 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             auto imf_p = filesystem::path(imf.path);
             string resolved = (imf_p.is_absolute() ? imf_p : (filesystem::path(DirOf(origin)) / imf_p)).lexically_normal().generic_string();
             string bytes;
-            if (!LoadFile(resolved, bytes)) {
+            if (auto otext = overlay ? overlay(resolved) : nullptr) {
+                bytes = *otext;
+            } else if (!LoadFile(resolved, bytes)) {
                 if (!sources) {
                     Diagnostic d;
                     d.where = LocOf(imf.line);
@@ -1140,12 +1156,14 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
 // that gives back the same text: what `goose --dump` of the dump written to a
 // file would print. `path` is where the dump's diagnostics say they are.
 void CheckRoundtrip(const string &dumped, const string &path,
-                    const vector<string> &stdlibdirs, const string &exedir) {
+                    const vector<string> &stdlibdirs, const string &exedir,
+                    const SourceProvider &overlay = {}) {
     Ast again;
     again.sink = [](const Diagnostic &) {};
     try {
         ParseProgram(again, path, stdlibdirs, exedir,
-                     [&](const string &p) -> const string * { return p == path ? &dumped : nullptr; });
+                     [&](const string &p) -> const string * { return p == path ? &dumped : nullptr; },
+                     overlay);
         if (!again.errors.empty()) throw CompileError { again.errors.front().text };
     } catch (CompileError &e) {
         throw CompileError { cat("the dump does not parse again:\n", e.msg) };
@@ -1600,6 +1618,8 @@ R"(  --stats               Print what the compile did: the declarations parsed,
                         functions (stdlib, package, *, or path substrings).
   --expects             Run top-level `expect <expr>;` and `@expect pure fn`
                         checks in a batched, content-cached JIT pass.
+  --overlay REL=PATH    Virtually replace file REL (e.g. stdlib/foo.goose) with
+                        PATH in memory for this compile/run (repeatable).
 )";
 
 constexpr const char *DEBUGOPTION =
@@ -1844,7 +1864,7 @@ Options:
 R"(usage: goose query validity <file.goose> <Fn|*> <sources> <invalidators> [options]
        goose query effects <file.goose> [Fn|*] [--require CSV] [options]
        goose query goals <file.goose> [options]
-       goose query unslop <file.goose> [--fn=<pat>] [--level=proven|advisory|structural|deep] [options]
+       goose query unslop <file.goose> [file2.goose ...] [--fn=<pat>] [--level=proven|advisory|structural|deep] [options]
        goose query tables <file.goose> [--tables CSV] [options]
        goose query cache [file.goose] [options]
 
@@ -1857,7 +1877,7 @@ Subcommands:
       Reports transitive Axiom A3 effects and blame chains per matching function.
   goals <file>
       Lists contract verification goals, proof status, and Z3/BCE discharge summary.
-  unslop <file> [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven]
+  unslop <file> [file2 ...] [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven]
       Pre-optimizer zero-FP slop scan (`U1-U11`, `U2-Discard`, optional `advisory`) in ~50-300 ms.
   tables <file> [--tables CSV]
       Emits compact Stage-1 reflection tables (`GFTBLv1` / JSON) for tooling & agent cones.
@@ -5293,6 +5313,8 @@ int Main(int argc, char **argv) {
     string query_kind, query_fn, query_sources, query_invalidators, query_require, query_tables;
     bool has_query_tables = false;
     bool query_assumptions = false;
+    UnslopReport *unslop_collect = nullptr;
+    vector<pair<string, string>> overlays_raw;
     string dump_smt_dir;
     double comptimelimit = 0;
     int64_t comptimesteps = 0;
@@ -5504,6 +5526,14 @@ int Main(int argc, char **argv) {
             unslop_budget = (int)bv;
         } else if (arg.rfind("--diff-base=", 0) == 0 || (arg == "--diff-base" && i + 1 < argc)) {
             unslop_diff_base = arg.rfind("--diff-base=", 0) == 0 ? arg.substr(12) : string(argv[++i]);
+        } else if (arg.rfind("--overlay=", 0) == 0 || (arg == "--overlay" && i + 1 < argc)) {
+            string ov = arg.rfind("--overlay=", 0) == 0 ? arg.substr(10) : string(argv[++i]);
+            auto eq = ov.find('=');
+            if (eq == string::npos || eq == 0 || eq + 1 >= ov.size()) {
+                fprintf(stderr, "--overlay requires REL=PATH, not %s\n", ov.c_str());
+                return 1;
+            }
+            overlays_raw.emplace_back(ov.substr(0, eq), ov.substr(eq + 1));
         }
         else if (arg == "--expects") runexpects = true;
         else if (arg == "--steps" && i + 1 < argc) {
@@ -6370,10 +6400,12 @@ int Main(int argc, char **argv) {
             nocgen = true;
             nobce = true;
             noz3 = true;
-        } else if (!files.empty() && files[0] == "unslop" && files.size() == 2) {
+        } else if (!files.empty() && files[0] == "unslop" && files.size() >= 2) {
             query_kind = "unslop";
-            string qfile = ResolveGooseStem(files[1]);
-            files = { qfile };
+            vector<string> qfiles;
+            qfiles.reserve(files.size() - 1);
+            for (size_t qi = 1; qi < files.size(); qi++) qfiles.push_back(ResolveGooseStem(files[qi]));
+            files = std::move(qfiles);
             nocgen = true;
             nobce = true;
             noz3 = true;
@@ -6397,7 +6429,7 @@ int Main(int argc, char **argv) {
                     "  goose query effects <file.goose> [Fn|*] [--require ...] [--assumptions] [--format=text|json]\n"
                     "  goose query goals <file.goose> [--format=text|json]\n"
                     "  goose query tables <file.goose> [--table=<csv|all>] [--format=jsonl|slab]\n"
-                    "  goose query unslop <file.goose> [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven] [--format=text|json|sarif]\n"
+                    "  goose query unslop <file.goose> [file2.goose ...] [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven] [--format=text|json|sarif]\n"
                     "  goose query cache [file.goose] [--format=text|json]\n");
             return 1;
         }
@@ -6508,7 +6540,7 @@ int Main(int argc, char **argv) {
             }
         }
     }
-    if (files.size() > 1 && !multitest) {
+    if (files.size() > 1 && !multitest && !(verb == "query" && query_kind == "unslop")) {
         fprintf(stderr, "multiple input files given\n");
         return 1;
     }
@@ -6625,6 +6657,48 @@ int Main(int argc, char **argv) {
             };
         }
         auto stdlibdirs = StdlibDirs(stdlibdir, exe);
+        // `54A-0B-DEVLOOP-FAST`: Single-file virtual overlay `--overlay REL=PATH` (thread-safe read-only map).
+        unordered_map<string, shared_ptr<const string>> overlay_by_key;
+        auto overlay_key = [](const string &p) -> string {
+            std::error_code ec1, ec2;
+            auto abs_p = filesystem::absolute(filesystem::path(p), ec1);
+            auto can_p = ec1 ? filesystem::path(p) : filesystem::weakly_canonical(abs_p, ec2);
+            string s = ForwardSlashes((ec1 || ec2) ? p : can_p.generic_string());
+            #ifdef _WIN32
+            for (auto &ch : s) ch = (char)tolower((unsigned char)ch);
+            #endif
+            return s;
+        };
+        if (!overlays_raw.empty()) {
+            for (auto &[rel_raw, tmp_path] : overlays_raw) {
+                auto buf = make_shared<string>();
+                if (!LoadFile(tmp_path, *buf)) {
+                    fprintf(stderr, "--overlay: cannot open replacement file: %s\n", tmp_path.c_str());
+                    return 1;
+                }
+                string rel = ForwardSlashes(rel_raw);
+                while (rel.rfind("./", 0) == 0) rel.erase(0, 2);
+                auto bind = [&](const string &cand) {
+                    overlay_by_key[PathKey(cand)] = buf;
+                    overlay_by_key[overlay_key(cand)] = buf;
+                };
+                bind(rel);
+                if (rel.rfind("stdlib/", 0) == 0) {
+                    string tail = rel.substr(7);
+                    for (auto &sd : stdlibdirs) bind(cat(sd, tail));
+                } else if (rel.rfind("packages/", 0) == 0) {
+                    for (auto &sd : stdlibdirs) bind(cat(sd, "../", rel));
+                }
+            }
+        }
+        SourceProvider overlay_fn;
+        if (!overlay_by_key.empty()) {
+            overlay_fn = [&](const string &p) -> const string * {
+                if (auto it = overlay_by_key.find(PathKey(p)); it != overlay_by_key.end()) return it->second.get();
+                if (auto it = overlay_by_key.find(overlay_key(p)); it != overlay_by_key.end()) return it->second.get();
+                return nullptr;
+            };
+        }
         ComptimeStats ctstats;
         struct ComptimeTraceGuard {
             bool on;
@@ -6634,7 +6708,7 @@ int Main(int argc, char **argv) {
         auto make_ctenv = [&](ComptimeStats *s) {
             return ComptimeEnv { stdlibdirs, exe, dumpcomptime, s, astp.get(),
                                  comptimelimit, comptimesteps, false, comptimestrict, comptimepure,
-                                 comptimemem, comptimestackdepth, comptimetrace, comptimeopt, nullptr, cdefines };
+                                 comptimemem, comptimestackdepth, comptimetrace, comptimeopt, nullptr, cdefines, overlay_fn };
         };
         auto ctenv = make_ctenv(&ctstats);
         astp->target.os = targetspec.os;
@@ -6671,10 +6745,11 @@ int Main(int argc, char **argv) {
             if (optlevel < 0) optlevel = 0;
             nobce = noz3 = true;
             string text;
-            if (!LoadFile(filename, text)) throw CompileError { cat("cannot read ", filename) };
+            if (auto otext = overlay_fn ? overlay_fn(filename) : nullptr) text = *otext;
+            else if (!LoadFile(filename, text)) throw CompileError { cat("cannot read ", filename) };
             Ast tmp;
             tmp.sink = [](const Diagnostic &) {};
-            ParseProgram(tmp, filename, stdlibdirs, DirOf(exe));
+            ParseProgram(tmp, filename, stdlibdirs, DirOf(exe), {}, overlay_fn);
             if (tmp.errors.empty()) {
                 PropHarness h(tmp, filename, propopts);
                 proptext = h.SpliceMain(tmp, std::move(text));
@@ -6693,7 +6768,7 @@ int Main(int argc, char **argv) {
             ast.keep_parsed_bodies = true;
             unique_ptr<Purity> fix_purity;
             try {
-                ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc);
+                ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc, overlay_fn);
                 if (ast.errors.empty()) {
                     ResolveTypeNames(ast);
                     if (ast.errors.empty()) TypeCheckProgram(ast, library, true);
@@ -6751,7 +6826,7 @@ int Main(int argc, char **argv) {
             propsrc = [&](const string &path) -> const string * {
                 return path == filename ? &docsource : nullptr;
             };
-        ParseProgram(*astp, filename, stdlibdirs, DirOf(exe), propsrc);
+        ParseProgram(*astp, filename, stdlibdirs, DirOf(exe), propsrc, overlay_fn);
         st.parse_ms = ms_since(t_parse);
         if (stats && ctstats.runs + ctstats.hits)
             fprintf(msgs, "comptime: %d run(s), %d cache hit(s), %.1f ms, %d with a pure generator\n",
@@ -6827,7 +6902,7 @@ int Main(int argc, char **argv) {
         // it would without --roundtrip.
         if (roundtrip) {
             CheckRoundtrip(dumped, dumpfile.empty() ? cat(filename, ".dump") : dumpfile,
-                           stdlibdirs, DirOf(exe));
+                           stdlibdirs, DirOf(exe), overlay_fn);
             if (stats) fprintf(msgs, "roundtrip ok: %d bytes of dump\n", (int)dumped.size());
         }
         if (parseonly) { prepareoutputs(); print_stages(); return 0; }
@@ -6835,11 +6910,16 @@ int Main(int argc, char **argv) {
         // Only clean typechecked programs ever publish into `unslop1`, so an exact hit over
         // all loaded post-comptime sources + target + `--lib` skips TypeCheck/Purity.
         if (verb == "query" && query_kind == "unslop") {
-            UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
-                                unslop_fail_on_proven, true, unslop_level };
+            UnslopConfig ucfg { unslop_fn, unslop_collect ? 0 : unslop_budget, unslop_collect ? 0 : -1,
+                                unslop_diff_base, verdict_format, unslop_fail_on_proven, true, unslop_level };
             UnslopReport urep;
-            if (TryUnslopCasPreTc(*astp, ucfg, urep, library))
+            if (TryUnslopCasPreTc(*astp, ucfg, urep, library)) {
+                if (unslop_collect) {
+                    for (auto &f : urep.findings) unslop_collect->findings.push_back(std::move(f));
+                    return 0;
+                }
                 return EmitUnslopReport(urep, ucfg, stdout);
+            }
         }
         // `53C-FAST-DEV-BUILD-CAS`: Pre-TC `B_PRINT`-hermetic `test_pass2` CAS (supersedes `test_pass1`).
         // Soundness: hashes full post-comptime verbatim sources + embedded inputs + flags + CompilerSemHash;
@@ -6873,7 +6953,8 @@ int Main(int argc, char **argv) {
             if (astp->embeddedinputs) {
                 for (auto &ep : *astp->embeddedinputs) {
                     string eb;
-                    if (!LoadFile(ep, eb)) { emb_ok = false; break; }
+                    if (auto otext = overlay_fn ? overlay_fn(ep) : nullptr) eb = *otext;
+                    else if (!LoadFile(ep, eb)) { emb_ok = false; break; }
                     tkh.Update(cat("E:", ep, ":", eb.size(), ":"));
                     tkh.Update(eb);
                     tkh.UpdateByte('\n');
@@ -6942,9 +7023,13 @@ int Main(int argc, char **argv) {
             return RunQueryEffects(ast, *purity, query_fn, query_require, verdict_format, stdout, query_assumptions);
         }
         if (verb == "query" && query_kind == "unslop") {
-            UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
-                                unslop_fail_on_proven, true, unslop_level };
+            UnslopConfig ucfg { unslop_fn, unslop_collect ? 0 : unslop_budget, unslop_collect ? 0 : -1,
+                                unslop_diff_base, verdict_format, unslop_fail_on_proven, true, unslop_level };
             auto urep = RunUnslopPreOpt(ast, *purity, ucfg, library);
+            if (unslop_collect) {
+                for (auto &f : urep.findings) unslop_collect->findings.push_back(std::move(f));
+                return 0;
+            }
             return EmitUnslopReport(urep, ucfg, stdout);
         }
         if (verb == "fix") {
@@ -7506,33 +7591,135 @@ int Main(int argc, char **argv) {
             auto t_bce = chrono::steady_clock::now();
             bool want_bce_claims = verdict && (verdict_mode == "claims" || verdict_mode == "full");
             unordered_set<FnSpec *> bce_scope;
-            bool use_bce_scope = (was_fast_check || fast_build_skip_bce) && !verdict &&
+            bool use_bce_scope = (was_fast_check || fast_build_skip_bce) && !explicit_z3 && !verdict &&
                                  !bcetest && !bcelines && !bcehot && !contracts_require_proved &&
-                                 !reports && !reverseindep && !has_user_abortfree && !has_user_promise &&
-                                 !has_user_clause && !has_user_z3_contracts && !has_user_sealed_inv &&
+                                 !reports && !reverseindep && !has_user_abortfree &&
                                  !has_deferred_effects && auditpolicy.empty() && z3bounds == 0 &&
                                  !(verb == "query" && query_kind == "effects");
             if (use_bce_scope) {
-                deque<FnSpec *> q;
-                auto add_scope = [&](FnSpec *sp) {
-                    if (sp && sp->body && bce_scope.insert(sp).second) q.push_back(sp);
+                deque<pair<FnSpec *, bool>> q;
+                unordered_set<FnSpec *> expanded_std;
+                auto add_scope = [&](FnSpec *sp, bool need_std = false) {
+                    if (!sp) return;
+                    bool is_new = bce_scope.insert(sp).second;
+                    bool promoted = need_std && expanded_std.insert(sp).second;
+                    if (sp->body && (is_new || promoted)) q.push_back({ sp, need_std });
                 };
+                auto has_fn_contract = [](const SFunction *sf, const FnSpec *sp) -> bool {
+                    return sf && (!sf->requires_.empty() || !sf->ensures_.empty() || sf->clause ||
+                                  sf->promise || (sp && !sp->promises.empty()));
+                };
+                auto is_sealed_inv_ty = [](TypeExpr *t) -> bool {
+                    if (!t) return false;
+                    if (t->kind == TY_REF && t->ref) t = t->ref->sub;
+                    return t && t->kind == TY_STRUCT && t->struc && t->struc->inst &&
+                           t->struc->inst->st && t->struc->inst->st->issealed &&
+                           !t->struc->inst->invariants.empty();
+                };
+                auto sp_uses_sealed_inv = [&](FnSpec *sp) -> bool {
+                    if (!sp || !sp->sf) return false;
+                    for (auto *p : sp->params) if (p && is_sealed_inv_ty(p->type)) return true;
+                    for (auto *rt : sp->rets) if (is_sealed_inv_ty(rt)) return true;
+                    bool hit = false;
+                    function<void(Node *)> walk_si = [&](Node *n) {
+                        if (!n || hit) return;
+                        if (is_sealed_inv_ty(n->exprtype)) { hit = true; return; }
+                        if (auto *vd = Is<VarDecl>(n)) {
+                            for (auto *d : vd->defs) if (d && is_sealed_inv_ty(d->type)) { hit = true; return; }
+                        } else if (auto *sl = Is<StructLit>(n)) {
+                            if (sl->sinst && sl->sinst->st && sl->sinst->st->issealed && !sl->sinst->invariants.empty()) {
+                                hit = true; return;
+                            }
+                        } else if (auto *cl = Is<Call>(n); cl && cl->builtin == B_TUPLE_CTOR && cl->defaultinit) {
+                            if (auto *dsl = Is<StructLit>(cl->defaultinit); dsl && dsl->sinst &&
+                                dsl->sinst->st && dsl->sinst->st->issealed && !dsl->sinst->invariants.empty()) {
+                                hit = true; return;
+                            }
+                        }
+                        RunChildren(n, walk_si);
+                    };
+                    if (sp->body) walk_si(sp->body);
+                    return hit;
+                };
+                bool has_any_sealed_inv = false;
+                for (auto *si : ast.structinsts) {
+                    if (si && si->st && si->st->issealed && !si->invariants.empty()) { has_any_sealed_inv = true; break; }
+                }
                 bool has_mut_global = false;
                 for (auto g : ast.globals) {
                     if (!g) continue;
                     for (auto d : g->defs) if (d && d->isvar) { has_mut_global = true; break; }
                     if (has_mut_global) break;
                 }
+                unordered_set<FnSpec *> req_targets;
+                for (auto sp : ast.fnspecs) {
+                    if (!sp || !sp->sf) continue;
+                    bool is_user_fn = (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx));
+                    if ((sp->sf->isextern || sp->sf->checkfree || sp->sf->abortfree || is_user_fn ||
+                         (purity && purity->secret_trap_specs.count(sp))) &&
+                        (!sp->sf->requires_.empty() || sp->sf->clause)) {
+                        req_targets.insert(sp);
+                        add_scope(sp, true);
+                    }
+                }
                 for (auto sp : ast.fnspecs) {
                     if (!sp || !sp->live || !sp->body || !sp->sf) continue;
                     bool is_user_fn = (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx));
                     bool is_cf_esc = sp->sf->checkfree && (is_user_fn || !sp->sf->requires_.empty() || sp->sf->clause);
-                    if (is_cf_esc || Ast::IsGpuKernel(sp->sf)) {
-                        add_scope(sp);
+                    if (sp->sf->checkfree || Ast::IsGpuKernel(sp->sf)) {
+                        add_scope(sp, true);
                         if (purity && is_cf_esc) {
                             if (auto cit = purity->callers.find(sp); cit != purity->callers.end())
-                                for (auto &[caller, _] : cit->second) add_scope(caller);
+                                for (auto &[caller, _] : cit->second) add_scope(caller, true);
                         }
+                    }
+                    // `54A-0B-DEVLOOP-FAST`: Sound contract & sealed-invariant seeding (strict superset of Z3Prover!).
+                    if (is_user_fn) {
+                        if (has_fn_contract(sp->sf, sp)) {
+                            add_scope(sp, true);
+                        } else if (!bce_scope.count(sp)) {
+                            bool has_c = false;
+                            function<void(Node *)> scan_c = [&](Node *n) {
+                                if (!n || has_c) return;
+                                if (auto *ie = Is<IfExpr>(n); ie && ie->contract != 0) { has_c = true; return; }
+                                if (auto *ib = Is<InlineBlock>(n); ib && ib->spec && has_fn_contract(ib->spec->sf, ib->spec)) {
+                                    has_c = true; return;
+                                }
+                                if (auto *cl = Is<Call>(n)) {
+                                    if (cl->req) { has_c = true; return; }
+                                    auto wakes = [](FnSpec *cal) -> bool {
+                                        if (!cal || !cal->sf) return false;
+                                        return !cal->sf->requires_.empty() || cal->sf->clause ||
+                                               (!cal->sf->isextern && (!cal->sf->ensures_.empty() || cal->sf->promise || !cal->promises.empty()));
+                                    };
+                                    if (wakes(cl->spec)) { has_c = true; return; }
+                                    for (auto *dsp : cl->dispatch) {
+                                        if (wakes(dsp)) { has_c = true; return; }
+                                    }
+                                }
+                                RunChildren(n, scan_c);
+                            };
+                            scan_c(sp->body);
+                            if (has_c) add_scope(sp, false);
+                        }
+                    }
+                    if (has_any_sealed_inv && !expanded_std.count(sp) && sp_uses_sealed_inv(sp)) {
+                        add_scope(sp, true);
+                    }
+                    if (!req_targets.empty() && !bce_scope.count(sp)) {
+                        bool calls_req = false;
+                        function<void(Node *)> scan_rq = [&](Node *n) {
+                            if (!n || calls_req) return;
+                            if (auto *cl = Is<Call>(n)) {
+                                if (cl->spec && req_targets.count(cl->spec)) { calls_req = true; return; }
+                                for (auto *dsp : cl->dispatch) if (req_targets.count(dsp)) { calls_req = true; return; }
+                            } else if (auto *ib = Is<InlineBlock>(n); ib && ib->spec && req_targets.count(ib->spec)) {
+                                calls_req = true; return;
+                            }
+                            RunChildren(n, scan_rq);
+                        };
+                        scan_rq(sp->body);
+                        if (calls_req) add_scope(sp, false);
                     }
                     if (has_mut_global && !bce_scope.count(sp)) {
                         bool touches_mut_g = false;
@@ -7541,26 +7728,45 @@ int Main(int argc, char **argv) {
                             if (auto id = Is<Ident>(n); id && id->vdef && id->vdef->isglobal && id->vdef->isvar) {
                                 touches_mut_g = true; return;
                             }
-                            n->Children(scan_mg);
+                            RunChildren(n, scan_mg);
                         };
                         scan_mg(sp->body);
-                        if (touches_mut_g) add_scope(sp);
+                        if (touches_mut_g) add_scope(sp, false);
                     }
                 }
-                for (auto &rq : ast.gpu_reqs) add_scope(rq.spec);
                 if (purity) {
-                    for (auto sp : purity->secret_trap_specs) add_scope(sp);
+                    for (auto *rt : req_targets) {
+                        if (auto cit = purity->callers.find(rt); cit != purity->callers.end())
+                            for (auto &[caller, _] : cit->second) add_scope(caller, false);
+                    }
+                    for (auto sp : purity->secret_trap_specs) add_scope(sp, true);
                 }
+                for (auto &rq : ast.gpu_reqs) add_scope(rq.spec, true);
                 while (!q.empty()) {
-                    auto cur = q.front();
+                    auto [cur, cur_need_std] = q.front();
                     q.pop_front();
+                    bool prop_std = cur_need_std || (cur->sf &&
+                        (cur->sf->checkfree || Ast::IsGpuKernel(cur->sf) ||
+                         has_fn_contract(cur->sf, cur) ||
+                         (purity && purity->secret_trap_specs.count(cur))));
+                    auto add_callee = [&](FnSpec *cal) {
+                        if (!cal || !cal->sf) return;
+                        if (!prop_std && ast.StdlibFile(cal->sf->line.fileidx) &&
+                            !cal->sf->isextern && !cal->sf->checkfree && !has_fn_contract(cal->sf, cal)) {
+                            return;
+                        }
+                        add_scope(cal, prop_std);
+                    };
                     function<void(Node *)> walk_callees = [&](Node *n) {
                         if (!n) return;
                         if (auto cl = Is<Call>(n)) {
-                            if (cl->spec) add_scope(cl->spec);
-                            for (auto dsp : cl->dispatch) add_scope(dsp);
+                            if (cl->spec) add_callee(cl->spec);
+                            for (auto dsp : cl->dispatch) add_callee(dsp);
+                            for (auto &fsp : cl->fmtspecs) add_callee(fsp.second);
+                        } else if (auto ib = Is<InlineBlock>(n); ib && ib->spec) {
+                            add_callee(ib->spec);
                         }
-                        n->Children(walk_callees);
+                        RunChildren(n, walk_callees);
                     };
                     walk_callees(cur->body);
                 }
@@ -7607,8 +7813,7 @@ int Main(int argc, char **argv) {
             zcfg.fp_contract = fp_contract;
             zcfg.hw_leaves_receipt_blake3 = hw_leaves_receipt;
             zcfg.fast_escalated_only = (was_fast_check || fast_build_skip_z3) && !verdict &&
-                                       !contracts_require_proved && !has_deferred_effects &&
-                                       !has_user_promise && !has_user_clause;
+                                       !contracts_require_proved && !has_deferred_effects;
             zcfg.check_refute_user = was_fast_check && !verdict && !contractstest && !contracts_off &&
                                      (has_user_z3_contracts || has_user_sealed_inv || has_user_promise || has_user_clause);
             if (deliver_full) {
@@ -8134,6 +8339,7 @@ int Main(int argc, char **argv) {
         };
         bool want_script_cache = verb == "run" && !noscriptcache && !debuginfo && !nocgen && opt_limit < 0 &&
                                  !parseonly && !dump && !tokens && !multitest && !contractsprop &&
+                                 overlays_raw.empty() &&
                                  (scriptcache || script_has_shebang(file));
         string script_dir, script_bin, script_deps;
         build_script_cache = false;
@@ -8459,7 +8665,37 @@ int Main(int argc, char **argv) {
         return code;
     };
     if (!multitest) {
-        auto rc = run(files[0]);
+        int rc = 0;
+        if (verb == "query" && query_kind == "unslop" && files.size() > 1) {
+            struct ScopedDiffBatch {
+                ScopedDiffBatch() { BeginUnslopDiffBatch(); }
+                ~ScopedDiffBatch() { EndUnslopDiffBatch(); }
+            } diff_batch_guard;
+            UnslopReport collected;
+            unslop_collect = &collected;
+            bool any_err = false;
+            for (auto &f : files) {
+                int frc = run(f);
+                if (frc != 0) any_err = true;
+            }
+            unslop_collect = nullptr;
+            // Deduplicate findings from shared imported modules across multi-file runs, then finalize once.
+            vector<UnslopFinding> unique_f;
+            set<tuple<string, int, int, string, string>> seen_f;
+            for (auto &f : collected.findings) {
+                if (seen_f.emplace(f.file, f.line, f.col, f.rule, f.fix_id).second)
+                    unique_f.push_back(std::move(f));
+            }
+            UnslopReport merged;
+            merged.root_file = ForwardSlashes(files[0]);
+            UnslopConfig mcfg { unslop_fn, unslop_budget, -1, "", verdict_format,
+                                unslop_fail_on_proven, true, unslop_level };
+            FinalizeUnslopFindings(mcfg, unique_f, merged);
+            int erc = EmitUnslopReport(merged, mcfg, stdout);
+            rc = (any_err || erc != 0) ? 1 : 0;
+        } else {
+            rc = run(files[0]);
+        }
         // CLI leak-on-exit: OS reclaims the arena & AST slabs instantly; skip per-node teardown.
         (void)astp.release();
         #if !defined(GOOSE_ASAN) && !defined(__SANITIZE_ADDRESS__)

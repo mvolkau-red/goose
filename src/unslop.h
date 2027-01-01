@@ -698,24 +698,87 @@ inline bool IsSafeGitRef(const string &ref) {
     return true;
 }
 
+struct UnslopDiffBatchState {
+    bool active = false;
+    struct Entry {
+        bool ok = false;
+        bool has_toplevel = false;
+        bool warned = false;
+        unordered_map<string, vector<pair<int, int>>> ranges;
+    };
+    mutex mu;
+    unordered_map<string, string> dir_to_top;
+    unordered_map<string, Entry> by_key;
+};
+
+inline UnslopDiffBatchState &GetUnslopDiffBatch() {
+    static UnslopDiffBatchState s;
+    return s;
+}
+
 // Parse `git diff --unified=0 <diff_base>` changed line intervals keyed by canonical lowercased path.
+// Scoped-memoized ONLY during multi-file `goose query unslop` batches (keyed by git toplevel -> 1 git diff spawn!).
 inline bool LoadGitDiffRanges(const string &diff_base, const string &root_file,
                               unordered_map<string, vector<pair<int, int>>> &ranges,
-                              bool &has_toplevel) {
+                              bool &has_toplevel, bool *already_warned = nullptr) {
     has_toplevel = false;
-    if (!IsSafeGitRef(diff_base)) return false;
+    if (already_warned) *already_warned = false;
+    auto &batch = GetUnslopDiffBatch();
+    if (!IsSafeGitRef(diff_base)) {
+        if (batch.active) {
+            lock_guard<mutex> lk(batch.mu);
+            string ck = cat(diff_base, '\0', "<unsafe>");
+            auto &ent = batch.by_key[ck];
+            if (already_warned) *already_warned = ent.warned;
+            ent.warned = true;
+        }
+        return false;
+    }
     string rdir = DirOf(root_file);
-    vector<string> top_argv = { "git" };
-    if (!rdir.empty()) { top_argv.push_back("-C"); top_argv.push_back(rdir); }
-    top_argv.push_back("rev-parse");
-    top_argv.push_back("--show-toplevel");
+    string abs_rdir_lo;
     string toplevel;
-    if (auto tr = RunProcess(top_argv); tr.started && tr.code == 0) {
-        toplevel = tr.output;
-        while (!toplevel.empty() && (toplevel.back() == '\n' || toplevel.back() == '\r')) toplevel.pop_back();
-        toplevel = LowerPath(toplevel);
-        while (!toplevel.empty() && toplevel.back() == '/') toplevel.pop_back();
-        has_toplevel = !toplevel.empty();
+    bool resolved_top = false;
+    if (batch.active) {
+        std::error_code dec;
+        auto ap = filesystem::weakly_canonical(rdir.empty() ? filesystem::current_path(dec) : filesystem::path(rdir), dec);
+        abs_rdir_lo = LowerPath(dec ? rdir : ap.string());
+        lock_guard<mutex> lk(batch.mu);
+        if (auto dit = batch.dir_to_top.find(abs_rdir_lo); dit != batch.dir_to_top.end()) {
+            toplevel = dit->second;
+            has_toplevel = !toplevel.empty();
+            resolved_top = true;
+            string ck = cat(diff_base, '\0', toplevel.empty() ? abs_rdir_lo : toplevel);
+            if (auto it = batch.by_key.find(ck); it != batch.by_key.end()) {
+                has_toplevel = it->second.has_toplevel;
+                ranges = it->second.ranges;
+                if (already_warned) { *already_warned = it->second.warned; it->second.warned = true; }
+                return it->second.ok;
+            }
+        }
+    }
+    if (!resolved_top) {
+        vector<string> top_argv = { "git" };
+        if (!rdir.empty()) { top_argv.push_back("-C"); top_argv.push_back(rdir); }
+        top_argv.push_back("rev-parse");
+        top_argv.push_back("--show-toplevel");
+        if (auto tr = RunProcess(top_argv); tr.started && tr.code == 0) {
+            toplevel = tr.output;
+            while (!toplevel.empty() && (toplevel.back() == '\n' || toplevel.back() == '\r')) toplevel.pop_back();
+            toplevel = LowerPath(toplevel);
+            while (!toplevel.empty() && toplevel.back() == '/') toplevel.pop_back();
+            has_toplevel = !toplevel.empty();
+        }
+        if (batch.active) {
+            lock_guard<mutex> lk(batch.mu);
+            batch.dir_to_top[abs_rdir_lo] = toplevel;
+            string ck = cat(diff_base, '\0', toplevel.empty() ? abs_rdir_lo : toplevel);
+            if (auto it = batch.by_key.find(ck); it != batch.by_key.end()) {
+                has_toplevel = it->second.has_toplevel;
+                ranges = it->second.ranges;
+                if (already_warned) { *already_warned = it->second.warned; it->second.warned = true; }
+                return it->second.ok;
+            }
+        }
     }
 
     vector<string> argv = { "git" };
@@ -724,7 +787,14 @@ inline bool LoadGitDiffRanges(const string &diff_base, const string &root_file,
                               "-c", "diff.mnemonicPrefix=false",
                               "diff", "--no-ext-diff", "--unified=0", "--no-color", diff_base, "--" });
     auto res = RunProcess(argv);
-    if (!res.started || res.code != 0) return false;
+    if (!res.started || res.code != 0) {
+        if (batch.active) {
+            lock_guard<mutex> lk(batch.mu);
+            string ck = cat(diff_base, '\0', toplevel.empty() ? abs_rdir_lo : toplevel);
+            batch.by_key[ck] = UnslopDiffBatchState::Entry { false, has_toplevel, true, {} };
+        }
+        return false;
+    }
     string cur_file;
     for (size_t pos = 0; pos < res.output.size(); ) {
         size_t nl = res.output.find('\n', pos);
@@ -750,6 +820,11 @@ inline bool LoadGitDiffRanges(const string &diff_base, const string &root_file,
                 if (count > 0 && start > 0) ranges[cur_file].push_back({ start, start + count - 1 });
             }
         }
+    }
+    if (batch.active) {
+        lock_guard<mutex> lk(batch.mu);
+        string ck = cat(diff_base, '\0', toplevel.empty() ? abs_rdir_lo : toplevel);
+        batch.by_key[ck] = UnslopDiffBatchState::Entry { true, has_toplevel, false, ranges };
     }
     return true;
 }
@@ -1055,7 +1130,8 @@ inline string ComputeUnslopCasKey(const Ast &ast, const UnslopConfig &cfg, const
 
 inline void FinalizeUnslopReport(const UnslopConfig &cfg, vector<UnslopFinding> &all, UnslopReport &rep,
                                  const unordered_map<string, vector<pair<int, int>>> *preloaded_ranges = nullptr,
-                                 bool preloaded_ok = false, bool preloaded_has_toplevel = false) {
+                                 bool preloaded_ok = false, bool preloaded_has_toplevel = false,
+                                 bool preloaded_already_warned = false) {
     using namespace unslop_detail;
     auto abs_file_lo = [](const string &rf) -> string {
         std::error_code ec;
@@ -1066,8 +1142,9 @@ inline void FinalizeUnslopReport(const UnslopConfig &cfg, vector<UnslopFinding> 
     if (!cfg.diff_base.empty()) {
         unordered_map<string, vector<pair<int, int>>> local_ranges;
         bool has_toplevel = preloaded_has_toplevel;
+        bool already_warned = preloaded_already_warned;
         bool ok = preloaded_ranges ? preloaded_ok
-                                   : LoadGitDiffRanges(cfg.diff_base, rep.root_file, local_ranges, has_toplevel);
+                                   : LoadGitDiffRanges(cfg.diff_base, rep.root_file, local_ranges, has_toplevel, &already_warned);
         const auto &ranges = preloaded_ranges ? *preloaded_ranges : local_ranges;
         if (ok) {
             vector<UnslopFinding> filtered;
@@ -1076,8 +1153,10 @@ inline void FinalizeUnslopReport(const UnslopConfig &cfg, vector<UnslopFinding> 
                     filtered.push_back(std::move(f));
             all = std::move(filtered);
         } else {
-            fprintf(stderr, "warning: --diff-base=%s: invalid git ref or git diff failed; 0 findings emitted\n",
-                    cfg.diff_base.c_str());
+            if (!already_warned) {
+                fprintf(stderr, "warning: --diff-base=%s: invalid git ref or git diff failed; 0 findings emitted\n",
+                        cfg.diff_base.c_str());
+            }
             all.clear();
         }
     }
@@ -1100,6 +1179,26 @@ inline void FinalizeUnslopReport(const UnslopConfig &cfg, vector<UnslopFinding> 
         file_cnt[f.file]++;
         rep.findings.push_back(std::move(f));
     }
+}
+
+void FinalizeUnslopFindings(const UnslopConfig &cfg, vector<UnslopFinding> &all, UnslopReport &rep) {
+    FinalizeUnslopReport(cfg, all, rep);
+}
+
+void BeginUnslopDiffBatch() {
+    auto &b = unslop_detail::GetUnslopDiffBatch();
+    lock_guard<mutex> lk(b.mu);
+    b.dir_to_top.clear();
+    b.by_key.clear();
+    b.active = true;
+}
+
+void EndUnslopDiffBatch() {
+    auto &b = unslop_detail::GetUnslopDiffBatch();
+    lock_guard<mutex> lk(b.mu);
+    b.active = false;
+    b.dir_to_top.clear();
+    b.by_key.clear();
 }
 
 bool TryUnslopCasPreTc(const Ast &ast, const UnslopConfig &cfg, UnslopReport &rep, bool library) {
@@ -1138,7 +1237,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
     }
 
     unordered_map<string, vector<pair<int, int>>> diff_ranges_map;
-    bool diff_attempted = false, diff_preloaded = false, diff_ok = false, diff_has_toplevel = false;
+    bool diff_attempted = false, diff_preloaded = false, diff_ok = false, diff_has_toplevel = false, diff_already_warned = false;
     unordered_map<int, vector<pair<int, int>>> diff_fi_ranges;
     bool diff_empty_skip = false;
     auto span_in_diff = [&](int fi, int lo, int hi) -> bool {
@@ -1152,7 +1251,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
     };
     if (!unslop_cas_hit && !cfg.diff_base.empty()) {
         diff_attempted = true;
-        diff_ok = LoadGitDiffRanges(cfg.diff_base, rep.root_file, diff_ranges_map, diff_has_toplevel);
+        diff_ok = LoadGitDiffRanges(cfg.diff_base, rep.root_file, diff_ranges_map, diff_has_toplevel, &diff_already_warned);
         if (diff_ok) {
             diff_preloaded = true;
             if (diff_ranges_map.empty()) {
@@ -1873,7 +1972,7 @@ UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig 
     if (!unslop_cas_key.empty() && !diff_attempted) cas::Put(unslop_cas_key, SerializeUnslopFindings(all), "dat");
     }  // end if (!unslop_cas_hit && !diff_empty_skip)
 
-    FinalizeUnslopReport(cfg, all, rep, diff_attempted ? &diff_ranges_map : nullptr, diff_ok, diff_has_toplevel);
+    FinalizeUnslopReport(cfg, all, rep, diff_attempted ? &diff_ranges_map : nullptr, diff_ok, diff_has_toplevel, diff_already_warned);
     return rep;
 }
 

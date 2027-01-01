@@ -628,20 +628,91 @@ fn qp_match_kw(src: const u8[:], qp: QParser&, kw: const u8[:]) -> bool {
     return true;
 }
 
+fn qp_intern_str_seg(raw_seg: const u8[:], seg_esc: bool, pr: Prog&) -> i32, i32, bool {
+    if !seg_esc {
+        let so, sl = prog_str(pr, raw_seg);
+        return so, sl, true;
+    }
+    var tmp: u8[>..] = [];
+    if !unescape_jstr_into(raw_seg, tmp) { return 0, 0, false; }
+    let so, sl = prog_str(pr, tmp[..]);
+    return so, sl, true;
+}
+
 fn qp_read_str(src: const u8[:], qp: QParser&, pr: Prog&) -> i32, i32, bool {
     // Assumes src[qp.pos] == '"'.
     let cl, esc = scan_jstr(src, qp.pos + 1, src.len);
     if cl < 0 { qp.err = true; return 0, 0, false; }
     let inner = src[qp.pos + 1..cl];
     qp.pos = cl + 1;
-    if !esc {
-        let o, l = prog_str(pr, inner);
-        return o, l, true;
+    let so, sl, ok = qp_intern_str_seg(inner, esc, pr);
+    if !ok { qp.err = true; return 0, 0, false; }
+    return so, sl, true;
+}
+
+fn qp_append_str_seg(raw_seg: const u8[:], seg_esc: bool, acc: i32, pr: Prog&) -> i32, bool {
+    let so, sl, ok = qp_intern_str_seg(raw_seg, seg_esc, pr);
+    if !ok { return -1, false; }
+    let lit = prog_add(pr, Expr { kind: EX_LIT_STR, str_off: so, str_len: sl, .. });
+    return if acc < 0 { lit } else { prog_add(pr, Expr { kind: EX_BINOP, aux: OP_ADD, left: acc, right: lit, .. }) }, true;
+}
+
+// `54A-0B-DEVLOOP-FAST`: String expression parser supporting `jq` `"\(...)"` interpolation with 0 new AST nodes.
+// Fast-paths plain strings (no `\(`) to a single `EX_LIT_STR` so all `FastPlan` zero-DOM fast paths stay 100% intact!
+recursive fn qp_parse_str_expr(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 {
+    // Assumes src[qp.pos] == '"'.
+    qp.pos += 1;
+    var seg_start = qp.pos;
+    var seg_esc = false;
+    var has_interp = false;
+    var acc: i32 = -1;
+    loop {
+        if qp.pos >= src.len { qp.err = true; return -1; }
+        let ch = src[qp.pos];
+        if ch < 0x20 { qp.err = true; return -1; }
+        if ch == '\\' {
+            if qp.pos + 1 >= src.len { qp.err = true; return -1; }
+            if src[qp.pos + 1] == '(' {
+                if qp.pos > seg_start {
+                    let next_acc, ok = qp_append_str_seg(src[seg_start..qp.pos], seg_esc, acc, pr);
+                    if !ok { qp.err = true; return -1; }
+                    acc = next_acc;
+                }
+                has_interp = true;
+                qp.pos += 2;
+                let inner = qp_parse_pipe(src, qp, pr);
+                if qp.err || inner < 0 { return -1; }
+                qp_ws(src, qp);
+                if qp.pos >= src.len || src[qp.pos] != ')' { qp.err = true; return -1; }
+                qp.pos += 1;
+                let tostr = prog_add(pr, Expr { kind: EX_CALL, aux: BI_TOSTRING, left: -1, .. });
+                let part = prog_add(pr, Expr { kind: EX_PIPE, left: inner, right: tostr, .. });
+                acc = if acc < 0 { part } else { prog_add(pr, Expr { kind: EX_BINOP, aux: OP_ADD, left: acc, right: part, .. }) };
+                seg_start = qp.pos;
+                seg_esc = false;
+                continue;
+            }
+            seg_esc = true;
+            qp.pos += 2;
+            continue;
+        }
+        if ch == '"' {
+            let raw_seg = src[seg_start..qp.pos];
+            qp.pos += 1;
+            if !has_interp {
+                let so, sl, ok = qp_intern_str_seg(raw_seg, seg_esc, pr);
+                if !ok { qp.err = true; return -1; }
+                return prog_add(pr, Expr { kind: EX_LIT_STR, str_off: so, str_len: sl, .. });
+            }
+            if raw_seg.len > 0 {
+                let next_acc, ok = qp_append_str_seg(raw_seg, seg_esc, acc, pr);
+                if !ok { qp.err = true; return -1; }
+                acc = next_acc;
+            }
+            return acc;
+        }
+        qp.pos += 1;
     }
-    var tmp: u8[>..] = [];
-    if !unescape_jstr_into(inner, tmp) { qp.err = true; return 0, 0, false; }
-    let o, l = prog_str(pr, tmp[..]);
-    return o, l, true;
 }
 
 recursive fn qp_parse_pipe(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 {
@@ -937,9 +1008,8 @@ recursive fn qp_parse_primary(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 
             var kexpr: i32 = -1;
             var vexpr: i32 = -1;
             if qp.pos < src.len && src[qp.pos] == '"' {
-                let o, l, ok = qp_read_str(src, qp, pr);
-                if !ok { pr.scratch.resize(mark, 0); return -1; }
-                kexpr = prog_add(pr, Expr { kind: EX_LIT_STR, str_off: o, str_len: l, .. });
+                kexpr = qp_parse_str_expr(src, qp, pr);
+                if qp.err || kexpr < 0 { pr.scratch.resize(mark, 0); return -1; }
                 qp_ws(src, qp);
                 if qp.pos >= src.len || src[qp.pos] != ':' { qp.err = true; pr.scratch.resize(mark, 0); return -1; }
                 qp.pos += 1;
@@ -988,9 +1058,7 @@ recursive fn qp_parse_primary(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 
         return prog_add(pr, Expr { kind: EX_OBJ_CON, str_off: poff, str_len: (plen / 2) as! i32, .. });
     }
     if c == '"' {
-        let o, l, ok = qp_read_str(src, qp, pr);
-        if !ok { return -1; }
-        return prog_add(pr, Expr { kind: EX_LIT_STR, str_off: o, str_len: l, .. });
+        return qp_parse_str_expr(src, qp, pr);
     }
     if c == '$' {
         qp.pos += 1;

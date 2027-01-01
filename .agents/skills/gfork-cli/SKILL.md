@@ -80,14 +80,20 @@ Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PAT
 
 ## 4. 98/2 Compiler-Proved Queries & Fast Sound Inner Loop (`goose`)
 
-- **Fast Sound Inner Loop (Consumer 95/5 Rules)**:
+- **Fast Sound Inner Loop (Consumer 95/5 Build / Test / RSS Matrix)**:
+  | Workload | 95% Default | Peak RSS / Tradeoff | 5% Escape Hatch |
+  | :--- | :--- | :--- | :--- |
+  | Shallow logic / unit test | `goose run -O0 --no-z3 --no-bce <f>` | `~362 MB` (`2.05×` less RAM; **UNSAFE** on deep tail-recursion `tailloops=0`, `checkfree`, or benches) | `goose run <f>` (`-O2`) |
+  | Multi-file pure-runtime tests | `goose test --no-z3 --no-bce f1 f2 ...` | `~685 MB`/worker (`-O2` tail-calls + runtime bounds/contracts ON; keep full Z3+BCE on 5 proof classes below) | `goose test f1 f2 ...` |
+  | Proof / contract check | `goose check <f>` | `~700 MB` (fast `-O0` + sound post-TC escalation; **NEVER** pass `--no-z3 --no-bce` to `goose check`) | `goose check --verdict=full <f>` |
+  | Dev CLI binary | `goose build -O2 --no-z3 --no-bce` | `~744 MB` (**NEVER** ship `--fast` TCC `-O0` CLIs/hooks: `9.4×` slower runtime & `2.9×` larger) | `goose build --release` |
+  | Shipping CLIs / hooks / benches | `goose build --release` | `~808 MB` ThinLTO (cap concurrent `-O2`/`--release` builds so `N × 800 MB` does not page-thrash) | `--pgo-use` (Linux) |
   - **Preflight**: Query `goose doc <mod>` or `gmem find '<sym>' --top 8` before writing unfamiliar stdlib/package calls to avoid compile-retry churn.
-  - **`goose check <file>`**: Run **plain** `goose check` (already uses fast `-O0` with sound post-TC auto-escalation; **NEVER** pass explicit `--no-z3 --no-bce` to `goose check`, which disables escalation -> false-PASS on contracts & false-FAIL on `#secret`/`#gpu::kernel`/`effects<F>()`).
-  - **Parallel `goose test [f1 f2 ...]`**: Runs `min(nfiles, min(hw, 8))` workers in parallel (including `fn main()` files; zero args auto-discovers `test/*.goose`). For inner loops on **pure-runtime** tests, `--no-z3 --no-bce` is `3–14×` faster while keeping all runtime bounds & contract checks active (never confuse with `--contracts=off`); keep full Z3+BCE ON for the 5 proof-sensitive classes: (1) proof/refutation (`--verdict`, `--contracts=prove|test|mutate`, `--bce-test`, `*z3_proofs*`, `checkfree`/`abortfree`/`promise`); (2) live `#gpu::kernel`; (3) `#secret` contracts/asserts; (4) `effects<F>()` denying `Abort`; (5) `@monoid`/`@associative`/`@commutative`. Serialize GPU tests; never pass duplicate files.
-  - **Built-in fast-fail & mutation gates**: `goose sdlc verify --diff-base=HEAD [--diff-tests] [--format=agent]` · `goose sdlc mutate --spec=<json> --jobs=4` · `goose tla review --format=agent` (see `tla-review` skill).
+  - **5 Proof-Sensitive Classes (always keep full Z3+BCE ON)**: (1) proof/refutation (`--verdict`, `--contracts=prove|test|mutate`, `--bce-test`, `*z3_proofs*`, `checkfree`/`abortfree`/`promise`); (2) live `#gpu::kernel`; (3) `#secret` contracts/asserts; (4) `effects<F>()` denying `Abort`; (5) `@monoid`/`@associative`/`@commutative`. Serialize GPU tests; never pass duplicate files.
+  - **Built-in fast-fail, overlay & mutation gates**: `goose sdlc verify --diff-base=HEAD [--diff-tests] [--format=agent]` · `goose sdlc mutate --spec=<json> --jobs=4` (auto-uses single-file `--overlay REL=PATH` for zero-copy stdlib/package mutations) · `goose tla review --format=agent` (see `tla-review` skill).
   - **Worktrees & compiler mutations**: Never copy `goose.exe` into a worktree (misses `libz3.dll`/CRT/`tcclib/`); invoke the original binary with `GOOSE_STDLIB="<wt>/stdlib"`, `GOOSE_BIN`, and `GOOSE_HOME="<wt>/.work/goose_home"`. Pass `GOOSE_NO_Z3_CACHE=1 --no-cache` when testing uncommitted compiler mutations.
 - **Compiler-proved read-only queries** (never grep semantics when `goose` computes them deterministically):
   - `goose query tables <file> --table=fns,effects,call_edges --format=jsonl|slab`
   - `goose query effects <file>` · `goose query validity <file> <fn|*> <src> <inv>`
-  - `goose check --unslop --fail-on-proven --format=json <file>`
+  - `goose query unslop <f1> [f2 ...] --diff-base=HEAD --fail-on-proven --format=json` (`goose check --unslop` for single-file)
   - *(Gfork repo tools)* `goose run tools/conformance_scan.goose -- <dir_or_file> --sim-mirage` (dead/stub/`SimBlockDev` scan) · `goose run tools/tune.goose -- --oracle-cmd="<worker>" [--mode=thresholds] [--batch-k=K] [--fixtures=f1,f2]` (persistent `gfork.oracle.v1` superopt/threshold engine; see `docs/recipes/verified_program_superopt.md`)

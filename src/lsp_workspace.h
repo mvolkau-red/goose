@@ -15,7 +15,8 @@ void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const str
 void RunEditorChecks(Ast &ast, const Purity &purity, const vector<string> &stdlibdirs, const string &exe);
 vector<tuple<int, size_t, size_t, string>> RunLspUnslopEdits(Ast &ast, const Purity &purity);
 void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlibdirs,
-                  const string &exedir, const SourceProvider &sources);
+                  const string &exedir, const SourceProvider &sources,
+                  const SourceProvider &overlay);
 int RunOnCompilerStack(const function<int()> &fn);
 
 struct Document {
@@ -411,7 +412,7 @@ struct Workspace {
                 // recover from, which the sink collects; the passes after
                 // the check want a program without any.
                 InstallEditorComptime(*an->ast, stdlibdirs, exe, &r.last_good_inserts);
-                ParseProgram(*an->ast, r.path, stdlibdirs, DirOf(exe), sources);
+                ParseProgram(*an->ast, r.path, stdlibdirs, DirOf(exe), sources, {});
                 ResolveTypeNames(*an->ast);
                 an->parsed = true;
                 complete = an->ast->errors.empty();

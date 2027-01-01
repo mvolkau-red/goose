@@ -804,19 +804,31 @@ thread_fn mutate_worker(job: MutJob) {
         }
     } else {
         var norm_tgt: u8[>..] = [];
-        if run_target.len > 0 && (!normalize_rel_path(run_target[..], norm_tgt) || norm_tgt[..] != norm_file[..]) {
-            // Standalone non-stdlib/non-package file cannot override a different target's import cleanly -> fail closed!
-            res.bad_spec = true;
-            let _ = mput(-1, res);
-            return;
+        let diff_target = run_target.len > 0 && (!normalize_rel_path(run_target[..], norm_tgt) || norm_tgt[..] != norm_file[..]);
+        if diff_target {
+            if job.use_overlay {
+                var mut_f: u8[>..] = []; fs::join(mut_f, job.work_dir[..], "mutated.goose");
+                if !write_file(mut_f[..], mutated[..]) {
+                    res.bad_spec = true;
+                    let _ = mput(-1, res);
+                    return;
+                }
+                format(overlay_arg, norm_file[..], "=", mut_f[..]);
+            } else {
+                // Without `--overlay`, standalone file cannot override a different target's import cleanly -> fail closed!
+                res.bad_spec = true;
+                let _ = mput(-1, res);
+                return;
+            }
+        } else {
+            var mut_f: u8[>..] = []; fs::join(mut_f, job.work_dir[..], fs::base(norm_file[..]));
+            if !write_file(mut_f[..], mutated[..]) {
+                res.bad_spec = true;
+                let _ = mput(-1, res);
+                return;
+            }
+            run_target.clear(); run_target.append(mut_f[..]);
         }
-        var mut_f: u8[>..] = []; fs::join(mut_f, job.work_dir[..], fs::base(norm_file[..]));
-        if !write_file(mut_f[..], mutated[..]) {
-            res.bad_spec = true;
-            let _ = mput(-1, res);
-            return;
-        }
-        run_target.clear(); run_target.append(mut_f[..]);
     }
     // Clear `GFORK_STORE=` so `src/cas.h` uses isolated `GOOSE_CAS_DIR=mut_cas` instead of caller's global store!
     format(env_nul, "GOOSE_STDLIB=", std_dir[..], "\0GOOSE_HOME=", eff_home,
@@ -842,7 +854,7 @@ thread_fn mutate_worker(job: MutJob) {
 
 fn run_mutate_batch(gbin: const u8[:], spec_json: const u8[:], jobs: i64,
                     killed_out: i64&, total_out: i64&, bad_out: i64&,
-                    summary_out: u8[>..]&) -> bool {
+                    summary_out: u8[>..]&) -> bool, bool {
     killed_out = 0; total_out = 0; bad_out = 0; summary_out.clear();
     var m_id = csr::CsrBytes {};
     var m_file = csr::CsrBytes {};
@@ -895,7 +907,7 @@ fn run_mutate_batch(gbin: const u8[:], spec_json: const u8[:], jobs: i64,
         };
     }
     let n = csr::csr_len(m_id);
-    if !json::finish(jr) || n == 0 { return false; }
+    if !json::finish(jr) || n == 0 { return false, false; }
     total_out = n;
 
     let max_j = if jobs < 1 { 1 } else if jobs > 8 { 8 } else { jobs };
@@ -973,7 +985,7 @@ fn run_mutate_batch(gbin: const u8[:], spec_json: const u8[:], jobs: i64,
             format(summary_out, "SURVIVOR ", csr::csr_get(m_id, k), " ", csr::csr_get(m_file, k), " (", r.ms, "ms)\n");
         }
     }
-    return bad_out == 0 && killed_out == total_out;
+    return bad_out == 0 && killed_out == total_out, has_overlay;
 }
 
 fn run_tool_selftests(gbin: const u8[:], fail_log: u8[>..]&) -> i64, i64 {
@@ -1140,14 +1152,16 @@ fn run_self_test() -> bool {
     json::format_string(sp_kill, mtmp[..]);
     sp_kill.append(",\"find\":\"2 + 2\",\"replace\":\"2 + 3\"}]");
     var mk: i64 = 0; var mt: i64 = 0; var mb: i64 = 0; var msum: u8[>..] = [];
-    if !run_mutate_batch(gbin_st[..], sp_kill[..], 2, mk, mt, mb, msum) || mk != 1 || mt != 1 || mb != 0 {
+    let ok_mk, _ = run_mutate_batch(gbin_st[..], sp_kill[..], 2, mk, mt, mb, msum);
+    if !ok_mk || mk != 1 || mt != 1 || mb != 0 {
         return false;
     }
     var sp_surv: u8[>..] = [];
     sp_surv.append("[{\"id\":\"M_SURV\",\"file\":");
     json::format_string(sp_surv, mtmp[..]);
     sp_surv.append(",\"find\":\"2 + 2\",\"replace\":\"1 + 3\"}]");
-    if run_mutate_batch(gbin_st[..], sp_surv[..], 2, mk, mt, mb, msum) || mk != 0 || mt != 1 {
+    let ok_ms, _ = run_mutate_batch(gbin_st[..], sp_surv[..], 2, mk, mt, mb, msum);
+    if ok_ms || mk != 0 || mt != 1 {
         return false;
     }
 
@@ -2141,10 +2155,11 @@ fn main() {
         var gbin_m: u8[>..] = [];
         resolve_goose_bin(gbin_m);
         var mk: i64 = 0; var mt: i64 = 0; var mb: i64 = 0; var msum: u8[>..] = [];
-        let ok_m = run_mutate_batch(gbin_m[..], spec_raw[..], jobs, mk, mt, mb, msum);
+        let ok_m, ov_m = run_mutate_batch(gbin_m[..], spec_raw[..], jobs, mk, mt, mb, msum);
         var mpay: u8[>..] = [];
         format(mpay, "{\"schema\":\"gfork.mutate.v1\",\"ok\":", if ok_m { "true" } else { "false" },
-               ",\"killed\":", mk, ",\"total\":", mt, ",\"survivors\":", mt - mk - mb, ",\"bad_spec\":", mb, ",\"jobs\":", jobs, "}");
+               ",\"killed\":", mk, ",\"total\":", mt, ",\"survivors\":", mt - mk - mb, ",\"bad_spec\":", mb,
+               ",\"jobs\":", jobs, ",\"overlay\":", if ov_m { "true" } else { "false" }, "}");
         var mkey: u8[>..] = [];
         cas::key_hex2("sdlc_mutate1", spec_raw[..], mpay[..], mkey);
         let _ = cas::put_receipt(mkey[..], "sdlc_mutate", ok_m, mpay[..], "", "", 0, cas::VERIFIER_EPOCH);
@@ -2708,11 +2723,49 @@ fn main() {
             executed_mask |= 16;
             var db_arg: u8[>..] = [];
             format(db_arg, "--diff-base=", diff_base[..]);
-            for f in files_scan {
-                let r_us = proc::run([gbin_s, "query", "unslop", f, db_arg[..], "--fail-on-proven", "--budget=15", "--format=text"]);
-                if r_us.code != 0 {
+            var fi: i64 = 0;
+            while fi < files_scan.len {
+                var uav: (const u8[:])[>..] = [gbin_s, "query", "unslop"];
+                var batch_bytes: i64 = 0;
+                let batch_start = fi;
+                while fi < files_scan.len && (fi - batch_start) < 128 &&
+                      (fi == batch_start || batch_bytes + files_scan[fi].len + 4 <= 16000) {
+                    uav.push(files_scan[fi]);
+                    batch_bytes += files_scan[fi].len + 4;
+                    fi += 1;
+                }
+                let batch_len = fi - batch_start;
+                uav.push(db_arg[..]);
+                uav.push("--fail-on-proven");
+                uav.push("--budget=15");
+                uav.push("--format=text");
+                let r_us = proc::run(uav[..]);
+                if r_us.code != 0 && batch_len > 1 &&
+                   (find_bytes(r_us.err[..], "multiple input files") >= 0 ||
+                    (find_bytes(r_us.err[..], "usage:") >= 0 && find_bytes(r_us.err[..], "  goose query ") >= 0)) {
+                    // Older `goose` binary fallback: scan batch 1 file at a time.
+                    for bi in batch_start..fi {
+                        let r_one = proc::run([gbin_s, "query", "unslop", files_scan[bi], db_arg[..],
+                                               "--fail-on-proven", "--budget=15", "--format=text"]);
+                        if r_one.code != 0 {
+                            unslop_fails += 1;
+                            let o1 = trim(r_one.out[..]);
+                            let e1 = trim(r_one.err[..]);
+                            format(notes_buf, "UNSLOP_FAIL ", files_scan[bi]);
+                            if o1.len > 0 { format(notes_buf, " ", o1); }
+                            if e1.len > 0 { format(notes_buf, " ", e1); }
+                            notes_buf.push('\n');
+                        }
+                    }
+                } else if r_us.code != 0 {
                     unslop_fails += 1;
-                    format(notes_buf, "UNSLOP_FAIL ", f, "\n");
+                    let ob = trim(r_us.out[..]);
+                    let eb = trim(r_us.err[..]);
+                    notes_buf.append("UNSLOP_FAIL");
+                    if ob.len > 0 { format(notes_buf, " ", ob); }
+                    if eb.len > 0 { format(notes_buf, " ", eb); }
+                    if ob.len == 0 && eb.len == 0 { format(notes_buf, " rc=", r_us.code); }
+                    notes_buf.push('\n');
                 }
             }
             if unslop_fails > 0 { failed_mask |= 16; }
