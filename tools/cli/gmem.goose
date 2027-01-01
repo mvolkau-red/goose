@@ -637,7 +637,17 @@ fn cmd_wake(root_dir: const u8[:], query: const u8[:], budget_tok: i64, tenant: 
             scores.push(boost + sp.trust * 0.5);
         }
     }
-    let mem_budget = max(budget_tok - charter_tok, 0);
+    var wake_radar: u8[>..] = [];
+    var radar_tok: i64 = 0;
+    if has_sdlc && (role == "researcher" || role == "implementor" || next_i >= 0) {
+        let rt = gfork_mem::sdlc_format_wake_radar(root_dir, sdlc_st, role, next_i, wake_radar);
+        if charter_tok + rt <= budget_tok {
+            radar_tok = rt;
+        } else {
+            wake_radar.clear();
+        }
+    }
+    let mem_budget = max(budget_tok - charter_tok - radar_tok, 0);
     var packed: gfork_mem::ZoomPick[>..] = [];
     var evicted_pac = pac::Pac {};
     var spill = gfork_mem::PackSpillReport {};
@@ -740,8 +750,11 @@ fn cmd_wake(root_dir: const u8[:], query: const u8[:], budget_tok: i64, tenant: 
                ",\"evicted_essential\":", spill.evicted_essential, ",\"evicted_total\":", spill.evicted_total,
                ",\"spill_bloom_saturated\":", if spill.spill_bloom.saturated { "true" } else { "false" },
                ",\"nodes\":", packed.len,
-               ",\"used_tok\":", used_tok + charter_tok, ",\"budget_tok\":", budget_tok,
+               ",\"used_tok\":", used_tok + charter_tok + radar_tok, ",\"budget_tok\":", budget_tok,
                ",\"charter_tok\":", charter_tok);
+        if wake_radar.len > 0 {
+            out_s.append(",\"radar\":"); json::format_string(out_s, wake_radar[..]);
+        }
         if role.len > 0 {
             out_s.append(",\"role\":"); json::format_string(out_s, role);
         }
@@ -790,7 +803,7 @@ fn cmd_wake(root_dir: const u8[:], query: const u8[:], budget_tok: i64, tenant: 
         }
         out_s.append("]}\n");
     } else {
-        format(out_s, "gmem wake: ", packed.len, " item(s), ", used_tok + charter_tok, "/", budget_tok, " tok");
+        format(out_s, "gmem wake: ", packed.len, " item(s), ", used_tok + charter_tok + radar_tok, "/", budget_tok, " tok");
         if role.len > 0 { format(out_s, " [role=", role, ", charter_tok=", charter_tok, "]"); }
         out_s.push('\n');
         // `WITHIN_CAPACITY` emits ZERO extra wake tokens; `CAPACITY_EXCEEDED` surfaces exact truncation counts!
@@ -801,6 +814,7 @@ fn cmd_wake(root_dir: const u8[:], query: const u8[:], budget_tok: i64, tenant: 
                    " evicted_total=", spill.evicted_total, "\n");
         }
         if charter_txt.len > 0 { out_s.append(charter_txt[..]); }
+        if wake_radar.len > 0 { out_s.append(wake_radar[..]); }
         if next_i >= 0 {
             let ne = sdlc_st.entities[next_i];
             format(out_s, "NEXT TICKET: [", gfork_mem::sdlc_str(sdlc_st, ne.id), "] (",
@@ -1789,6 +1803,10 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
                 }
             }
         }
+        var merge_radar: u8[>..] = [];
+        if sub == "merge" && nidx >= 0 {
+            gfork_mem::sdlc_format_merge_radar(root_dir, st, nidx, merge_radar);
+        }
         if as_json {
             format(out_s, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"", sub, "\",\"id\":");
             json::format_string(out_s, ev.id[..]);
@@ -1797,11 +1815,18 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
                 out_s.append(",\"advisory\":");
                 json::format_string(out_s, claim_adv[..]);
             }
+            if merge_radar.len > 0 {
+                out_s.append(",\"radar\":");
+                json::format_string(out_s, merge_radar[..]);
+            }
             out_s.append("}\n");
         } else {
             format(out_s, "gmem sdlc ", sub, ": ", ev.id[..], " -> ", ev.status[..], "\n");
             if claim_adv.len > 0 {
                 format(out_s, "  advisory: ", claim_adv[..], "\n");
+            }
+            if merge_radar.len > 0 {
+                out_s.append(merge_radar[..]);
             }
         }
         return 0;
@@ -2013,9 +2038,15 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
         if as_json {
             format(out_s, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"drop\",\"id\":");
             json::format_string(out_s, s_id[..]);
-            format(out_s, ",\"status\":\"DROPPED\",\"ev_hash\":\"", dh[..], "\"}\n");
+            format(out_s, ",\"status\":\"DROPPED\",\"ev_hash\":\"", dh[..], "\"");
+            if derr.len > 0 {
+                out_s.append(",\"warning\":");
+                json::format_string(out_s, derr[..]);
+            }
+            out_s.append("}\n");
         } else {
             format(out_s, "gmem sdlc drop: ", s_id[..], " -> DROPPED (", dh[..12], ")\n");
+            if derr.len > 0 { format(out_s, "  ", derr[..], "\n"); }
         }
         return 0;
     }

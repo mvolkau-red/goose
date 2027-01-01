@@ -1521,20 +1521,15 @@ fn sdlc_entity_deps_satisfied_csr(st: const SdlcState&, g: const csr::CsrSlice<u
     var miss: u8[>..] = [];
     if sdlc_first_missing_dep(st, deps_csv, miss) { return false; }
     if sdlc_csr_node_in_cycle(g, comp_id, comp_sizes, ent_idx) { return false; }
-    var seeds: u32[>..] = [];
+    // Closed-milestone firewall: every direct dep `v` must be `MERGED` and cycle-free (`O(deg)`).
+    // Already-`MERGED` stages shield downstream phases from historical `DROPPED` deps of closed stages.
     let lo = g.offs[ent_idx];
     let hi = g.offs[ent_idx + 1];
-    for ei in lo..hi { seeds.push(g.data[ei]); }
-    if seeds.len == 0 { return true; }
-    var cone: u32[>..] = [];
-    let empty_stop: u8[>..] = [];
-    csr::csr_bfs_cone(g, gs, seeds[..], empty_stop[..], cone);
-    for vi_u in cone {
-        let vi = vi_u as i64;
-        if vi == ent_idx { return false; }
+    for ei in lo..hi {
+        let vi = g.data[ei] as i64;
+        if vi == ent_idx || vi < 0 || vi >= st.entities.len { return false; }
         if sdlc_str(st, st.entities[vi].status) != "MERGED" { return false; }
         if sdlc_csr_node_in_cycle(g, comp_id, comp_sizes, vi) { return false; }
-        if sdlc_first_missing_dep(st, sdlc_str(st, st.entities[vi].deps), miss) { return false; }
     }
     return true;
 }
@@ -1815,12 +1810,679 @@ fn sdlc_plan_render(root_dir: const u8[:], st: const SdlcState&, out_file: const
     return write_file_atomic(dst[..], rendered[..]);
 }
 
+// ---- `54A-AUTO-SYNERGY-RADAR`: Layer-A Automatic 98/2 Synergy, Revival & `DEADLOCK_DEP` Radar ----
+// Zero ML, zero C++, zero new stdlib, zero `.gfork/sdlc.jsonl` schema breaks!
+
+const SDLC_PRIM_NAMES: (const u8[:])[24] = [
+    "zstd", "pac", "csr", "tarjan", "linearize", "trace_ir",
+    "endive", "imdp", "choicetape", "policybdd", "gftbl", "egraph",
+    "gpu_bfs", "io_ring", "avx2", "blake3", "z3", "tla",
+    "vopr", "memstore", "unslop", "overlay", "bce", "tcc",
+];
+
+const SDLC_BLOOM_STOPWORDS: (const u8[:])[14] = [
+    "goose", "stdlib", "packages", "tools", "gfork", "phase", "verify",
+    "design", "research", "using", "check", "tests", "stage", "ticket",
+];
+
+pure fn sdlc_ascii_lo(c: u8) -> u8 {
+    return if c >= 'A' && c <= 'Z' { c + 32 } else { c };
+}
+
+pure fn sdlc_is_word_ch(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+pure fn sdlc_is_stopword(tok_lo: const u8[:]) -> bool {
+    for sw in SDLC_BLOOM_STOPWORDS {
+        if tok_lo == sw { return true; }
+    }
+    return false;
+}
+
+// Case-insensitive word-boundary ASCII match (avoids `"pac"` matching `"space"` or `"bce"` matching `"abce"`).
+pure fn sdlc_contains_word_ci(hay: const u8[:], needle_lo: const u8[:]) -> bool {
+    if needle_lo.len == 0 || hay.len < needle_lo.len { return false; }
+    let lim = hay.len - needle_lo.len;
+    for i in 0..(lim + 1) {
+        if i > 0 && sdlc_is_word_ch(hay[i - 1]) { continue; }
+        let end_i = i + needle_lo.len;
+        if end_i < hay.len && sdlc_is_word_ch(hay[end_i]) { continue; }
+        var ok = true;
+        for j in 0..needle_lo.len {
+            if sdlc_ascii_lo(hay[i + j]) != needle_lo[j] { ok = false; break; }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+pure fn sdlc_prim_mask(cone: const u8[:], title: const u8[:], summary: const u8[:]) -> u64 {
+    var m: u64 = 0;
+    for bi in 0..24 {
+        let p = SDLC_PRIM_NAMES[bi];
+        if sdlc_contains_word_ci(cone, p) || sdlc_contains_word_ci(title, p) || sdlc_contains_word_ci(summary, p) {
+            m |= (1 as u64) << (bi as! u64);
+        }
+    }
+    return m;
+}
+
+fn sdlc_bloom_add_tokens(bf: SymbolSpillBloom&, text: const u8[:]) {
+    var i: i64 = 0;
+    var tok: u8[>..] = [];
+    while i < text.len {
+        while i < text.len && !sdlc_is_word_ch(text[i]) { i += 1; }
+        let s = i;
+        while i < text.len && sdlc_is_word_ch(text[i]) { i += 1; }
+        let n = i - s;
+        if n >= 5 && n <= 48 {
+            tok.clear();
+            for k in s..i { tok.push(sdlc_ascii_lo(text[k])); }
+            if !sdlc_is_stopword(tok[..]) { spill_bloom_insert(bf, tok[..]); }
+        }
+    }
+}
+
+// Deduplicated bloom token overlap (filters repo stopwords & counts each matching token at most once!).
+fn sdlc_bloom_overlap(bf: const SymbolSpillBloom&, text: const u8[:]) -> i64 {
+    if bf.inserted == 0 || bf.saturated { return 0; }
+    var hits: i64 = 0;
+    var seen_h: u64[8] = [0; 8];
+    var i: i64 = 0;
+    var tok: u8[>..] = [];
+    while i < text.len && hits < 8 {
+        while i < text.len && !sdlc_is_word_ch(text[i]) { i += 1; }
+        let s = i;
+        while i < text.len && sdlc_is_word_ch(text[i]) { i += 1; }
+        let n = i - s;
+        if n >= 5 && n <= 48 {
+            tok.clear();
+            for k in s..i { tok.push(sdlc_ascii_lo(text[k])); }
+            if !sdlc_is_stopword(tok[..]) && spill_bloom_may_contain(bf, tok[..]) {
+                let h = fnv1a_64(tok[..]);
+                var dup = false;
+                for si in 0..hits { if seen_h[si] == h { dup = true; break; } }
+                if !dup {
+                    seen_h[hits] = h;
+                    hits += 1;
+                }
+            }
+        }
+    }
+    return hits;
+}
+
+// Target kind for exact 1-hop import scoping: 1=stdlib, 2=package, 3=local_dir.
+fn sdlc_cone_target_spec(tok_norm: const u8[:], pkg_out: u8[>..]&, mod_out: u8[>..]&, dir_out: u8[>..]&) -> i64 {
+    pkg_out.clear(); mod_out.clear(); dir_out.clear();
+    if tok_norm.len == 0 { return 0; }
+    var body = tok_norm;
+    let is_goose = ends_with(body, ".goose");
+    if is_goose { body = body[..body.len - 6]; }
+    if starts_with(body, "stdlib/") {
+        let rest = body[7..];
+        let sl = find_byte(rest, '/');
+        if sl >= 0 {
+            pkg_out.append(rest[..sl]);
+            if is_goose { mod_out.append(rest[sl + 1..]); }
+        } else if is_goose {
+            mod_out.append(rest);
+        } else {
+            pkg_out.append(rest);
+        }
+        return 1;
+    }
+    if starts_with(body, "packages/") {
+        let rest = body[9..];
+        let sl = find_byte(rest, '/');
+        if sl >= 0 {
+            pkg_out.append(rest[..sl]);
+            format(dir_out, "packages/", rest[..sl], "/");
+            let tail = rest[sl + 1..];
+            if find_byte(tail, '/') < 0 && is_goose { mod_out.append(tail); }
+        } else if !is_goose {
+            pkg_out.append(rest);
+            format(dir_out, "packages/", rest, "/");
+        }
+        return if pkg_out.len > 0 { 2 } else { 0 };
+    }
+    if is_goose {
+        let b = fs::base(body);
+        if b.len > 0 {
+            mod_out.append(b);
+            let d = fs::dir(tok_norm);
+            if d.len > 0 && d != "." { format(dir_out, d, "/"); }
+            return 3;
+        }
+    }
+    return 0;
+}
+
+// Extracts top-40-line `import ...;` items ONCE per `.goose` file, properly stripping `/* ... */` (single & multi-line) and `//`.
+fn sdlc_extract_file_imports(file_path: const u8[:], out_imps: csr::CsrBytes&) {
+    csr::csr_clear(out_imps);
+    var raw: u8[>..] = [];
+    if !read_file(file_path, raw) { return; }
+    var pos: i64 = 0;
+    var lines_read: i64 = 0;
+    var in_block_c = false;
+    var clean: u8[>..] = [];
+    while pos < raw.len && lines_read < 40 {
+        let nl = find_byte(raw[pos..], '\n');
+        let end_p = if nl >= 0 { pos + nl } else { raw.len };
+        let line = raw[pos..end_p];
+        pos = if nl >= 0 { end_p + 1 } else { raw.len };
+        lines_read += 1;
+        clean.clear();
+        var i: i64 = 0;
+        while i < line.len {
+            if in_block_c {
+                if i + 1 < line.len && line[i] == '*' && line[i + 1] == '/' {
+                    in_block_c = false;
+                    i += 2;
+                    clean.push(' ');
+                } else {
+                    i += 1;
+                }
+            } else if i + 1 < line.len && line[i] == '/' && line[i + 1] == '/' {
+                break;
+            } else if i + 1 < line.len && line[i] == '/' && line[i + 1] == '*' {
+                in_block_c = true;
+                i += 2;
+            } else {
+                clean.push(line[i]);
+                i += 1;
+            }
+        }
+        let ln = trim(clean[..]);
+        if !starts_with(ln, "import ") && !starts_with(ln, "import\t") { continue; }
+        var rest = trim(ln[7..]);
+        let semi = find_byte(rest, ';');
+        if semi >= 0 { rest = rest[..semi]; }
+        each_split(rest, ',') { item_raw =>
+            var it = trim(item_raw);
+            let sp = find_byte(it, ' ');
+            if sp >= 0 { it = trim(it[..sp]); }
+            let tb = find_byte(it, '\t');
+            if tb >= 0 { it = trim(it[..tb]); }
+            while starts_with(it, ".") { it = it[1..]; }
+            if it.len > 0 { let _ = csr::csr_push(out_imps, it); }
+        };
+    }
+}
+
+fn sdlc_imports_match_target(src_norm: const u8[:], imps: const csr::CsrBytes&,
+                             kind: i64, pkg: const u8[:], mod_name: const u8[:], dir_pref: const u8[:]) -> bool {
+    if kind == 0 || csr::csr_len(imps) == 0 { return false; }
+    var fq: u8[>..] = [];
+    if pkg.len > 0 && mod_name.len > 0 { format(fq, pkg, ".", mod_name); }
+    let same_pkg = dir_pref.len > 0 && starts_with(src_norm, dir_pref);
+    let same_dir = if dir_pref.len > 0 {
+        starts_with(src_norm, dir_pref) && find_byte(src_norm[dir_pref.len..], '/') < 0
+    } else {
+        find_byte(src_norm, '/') < 0
+    };
+    for ii in 0..csr::csr_len(imps) {
+        let it = csr::csr_get(imps, ii);
+        if kind == 1 {
+            // stdlib: exact `mod` or `pkg.mod` (NEVER cross-package bare match!)
+            if fq.len > 0 { if it == fq[..] { return true; } }
+            else if mod_name.len > 0 { if it == mod_name { return true; } }
+            else if pkg.len > 0 { if it == pkg || (starts_with(it, pkg) && it.len > pkg.len && it[pkg.len] == '.') { return true; } }
+        } else if kind == 2 {
+            // package: `pkg.mod`, `pkg`, or bare `mod` ONLY from inside `packages/<pkg>/`!
+            if fq.len > 0 {
+                if it == fq[..] || it == pkg || (same_pkg && it == mod_name) { return true; }
+            } else if pkg.len > 0 {
+                if it == pkg || (starts_with(it, pkg) && it.len > pkg.len && it[pkg.len] == '.') { return true; }
+            }
+        } else if kind == 3 {
+            // non-stdlib local file: bare `mod` ONLY from same directory!
+            if same_dir && it == mod_name { return true; }
+        }
+    }
+    return false;
+}
+
+// 100%-exact 1-hop import edge detector across disjoint cones (parses each source `.goose` file ONCE!).
+fn sdlc_cone_imports_target(root_dir: const u8[:], src_cone: const u8[:], target_cone: const u8[:]) -> bool {
+    if src_cone.len == 0 || target_cone.len == 0 { return false; }
+    var hit = false;
+    var sn: u8[>..] = [];
+    var spath: u8[>..] = [];
+    var tn: u8[>..] = [];
+    var tpkg: u8[>..] = [];
+    var tmod: u8[>..] = [];
+    var tdir: u8[>..] = [];
+    var imps = csr::CsrBytes {};
+    each_split(src_cone, ',') { s_raw =>
+        if !hit {
+            sdlc_norm_cone_tok(s_raw, sn);
+            if sn.len > 0 && ends_with(sn[..], ".goose") {
+                spath.clear();
+                fs::join(spath, root_dir, sn[..]);
+                if file_exists(spath[..]) {
+                    sdlc_extract_file_imports(spath[..], imps);
+                    if csr::csr_len(imps) > 0 {
+                        each_split(target_cone, ',') { t_raw =>
+                            if !hit {
+                                sdlc_norm_cone_tok(t_raw, tn);
+                                if tn.len > 0 && tn[..] != sn[..] {
+                                    let tk = sdlc_cone_target_spec(tn[..], tpkg, tmod, tdir);
+                                    if sdlc_imports_match_target(sn[..], imps, tk, tpkg[..], tmod[..], tdir[..]) {
+                                        hit = true;
+                                    }
+                                }
+                            }
+                        };
+                    }
+                }
+            }
+        }
+    };
+    return hit;
+}
+
+// Returns true iff normalized token `sub` is equal to or strictly inside directory token `sup`.
+fn sdlc_cone_tok_within(sub_raw: const u8[:], sup_raw: const u8[:]) -> bool {
+    var a: u8[>..] = [];
+    var b: u8[>..] = [];
+    sdlc_norm_cone_tok(sub_raw, a);
+    sdlc_norm_cone_tok(sup_raw, b);
+    if a.len == 0 || b.len == 0 { return false; }
+    if a[..] == b[..] { return true; }
+    return b.len < a.len && starts_with(a[..], b[..]) && a[b.len] == '/';
+}
+
+// Irreflexive strict cone subset: every non-empty normalized token of `sub_cone` lies within `sup_cone`,
+// AND `sup_cone` has at least one non-empty normalized token not covered by `sub_cone`.
+fn sdlc_cone_strict_subset(sub_cone: const u8[:], sup_cone: const u8[:]) -> bool {
+    if sub_cone.len == 0 || sup_cone.len == 0 { return false; }
+    var sub_cnt: i64 = 0;
+    var all_covered = true;
+    var na: u8[>..] = [];
+    var nb: u8[>..] = [];
+    each_split(sub_cone, ',') { a_raw =>
+        sdlc_norm_cone_tok(a_raw, na);
+        if na.len > 0 {
+            sub_cnt += 1;
+            var cov = false;
+            each_split(sup_cone, ',') { b_raw =>
+                sdlc_norm_cone_tok(b_raw, nb);
+                if nb.len > 0 && sdlc_cone_tok_within(na[..], nb[..]) { cov = true; }
+            };
+            if !cov { all_covered = false; }
+        }
+    };
+    if sub_cnt == 0 || !all_covered { return false; }
+    var extra_sup = false;
+    each_split(sup_cone, ',') { b_raw =>
+        if !extra_sup {
+            sdlc_norm_cone_tok(b_raw, nb);
+            if nb.len > 0 {
+                var rev_cov = false;
+                each_split(sub_cone, ',') { a_raw =>
+                    sdlc_norm_cone_tok(a_raw, na);
+                    if na.len > 0 && sdlc_cone_tok_within(nb[..], na[..]) { rev_cov = true; }
+                };
+                if !rev_cov { extra_sup = true; }
+            }
+        }
+    };
+    return extra_sup;
+}
+
+pure fn sdlc_is_active_req_status(st_s: const u8[:]) -> bool {
+    return st_s == "CONTRACTED" || st_s == "REJECTED" || st_s == "CLAIMED" ||
+           st_s == "IMPL_SUBMITTED" || st_s == "VERIFIED";
+}
+
+fn sdlc_top3_insert(idxs: i64[3]&, scores: i64[3]&, idx: i64, sc: i64) {
+    for slot in 0..3 {
+        if sc > scores[slot] {
+            var k = 2;
+            while k > slot {
+                scores[k] = scores[k - 1];
+                idxs[k] = idxs[k - 1];
+                k -= 1;
+            }
+            scores[slot] = sc;
+            idxs[slot] = idx;
+            return;
+        }
+    }
+}
+
+fn sdlc_append_id_list(st: const SdlcState&, idxs: const i64[3]&, sep: const u8[:], out_buf: u8[>..]&) {
+    for slot in 0..3 {
+        if idxs[slot] < 0 { break; }
+        if slot > 0 { out_buf.append(sep); }
+        out_buf.append(sdlc_str(st, st.entities[idxs[slot]].id));
+    }
+}
+
+// Single multi-source `O(V+E)` BFS on transposed dep CSR (stops at `MERGED` firewall nodes!).
+// When `only_seed >= 0`, checks only active tickets transitively depending on `only_seed` (for `sdlc_drop`).
+fn sdlc_find_deadlocked_deps_ex(st: const SdlcState&, only_seed: i64,
+                                out_ids: csr::CsrBytes&, out_causes: csr::CsrBytes&) -> i64 {
+    csr::csr_clear(out_ids);
+    csr::csr_clear(out_causes);
+    let n = st.entities.len;
+    if n <= 0 { return 0; }
+    var g = csr::CsrSlice<u32> {};
+    var rev = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    if !sdlc_build_dep_csr(st, g, gs) { return 0; }
+    csr::csr_transpose(g, rev, gs);
+    var stop_merged: u8[>..] = [];
+    stop_merged.resize(n, 0);
+    var seeds: u32[>..] = [];
+    if only_seed >= 0 && only_seed < n {
+        seeds.push(only_seed as! u32);
+    }
+    for i in 0..n {
+        let ist = sdlc_str(st, st.entities[i].status);
+        if ist == "MERGED" { stop_merged[i] = 1; }
+        else if only_seed < 0 && (ist == "DROPPED" || ist == "KILLED") { seeds.push(i as! u32); }
+    }
+    if seeds.len == 0 { return 0; }
+    var cone: u32[>..] = [];
+    csr::csr_bfs_cone(rev, gs, seeds[..], stop_merged[..], cone);
+    var total: i64 = 0;
+    for wi_u in cone {
+        let w = wi_u as i64;
+        if w < 0 || w >= n || gs.parent[w] < 0 { continue; } // skip root seeds themselves
+        if sdlc_str(st, st.entities[w].kind) != "REQ" { continue; }
+        if !sdlc_is_active_req_status(sdlc_str(st, st.entities[w].status)) { continue; }
+        var root = w;
+        var steps: i64 = 0;
+        while gs.parent[root] >= 0 && steps < n {
+            root = gs.parent[root];
+            steps += 1;
+        }
+        let _ = csr::csr_push(out_ids, sdlc_str(st, st.entities[w].id));
+        let _ = csr::csr_push(out_causes, sdlc_str(st, st.entities[root].id));
+        total += 1;
+    }
+    return total;
+}
+
+fn sdlc_find_deadlocked_deps(st: const SdlcState&, out_ids: csr::CsrBytes&, out_causes: csr::CsrBytes&) -> i64 {
+    return sdlc_find_deadlocked_deps_ex(st, -1, out_ids, out_causes);
+}
+
+fn sdlc_drop_deadlock_warn(st: const SdlcState&, target_idx: i64, warn_out: u8[>..]&) -> i64 {
+    warn_out.clear();
+    var ids = csr::CsrBytes {};
+    var causes = csr::CsrBytes {};
+    let cnt = sdlc_find_deadlocked_deps_ex(st, target_idx, ids, causes);
+    if cnt <= 0 { return 0; }
+    format(warn_out, "DEADLOCK_DEP_WARNING: dropping ", sdlc_str(st, st.entities[target_idx].id),
+           " deadlocks active ticket(s): ");
+    let show = min(cnt, 5);
+    for i in 0..show {
+        if i > 0 { warn_out.append(", "); }
+        warn_out.append(csr::csr_get(ids, i));
+    }
+    if cnt > 5 { format(warn_out, " (+", cnt - 5, " more)"); }
+    return cnt;
+}
+
+// Shared downstream leverage / revival scorer (hoists cheap cone/prim checks before file I/O!).
+fn sdlc_score_synergy_edge(root_dir: const u8[:], base_cone: const u8[:], base_pm: u64,
+                           cand_cone: const u8[:], cand_pm: u64,
+                           bf: const SymbolSpillBloom&, cand_title: const u8[:], is_revive: bool) -> i64 {
+    var sc: i64 = popcount(base_pm & cand_pm) * 15;
+    if sdlc_cones_overlap(base_cone, cand_cone) {
+        sc += 50;
+    } else if sdlc_cone_imports_target(root_dir, cand_cone, base_cone) {
+        sc += if is_revive { 40 } else { 45 };
+    } else if !is_revive && sdlc_cone_imports_target(root_dir, base_cone, cand_cone) {
+        sc += 30;
+    }
+    if is_revive {
+        sc += (sdlc_bloom_overlap(bf, cand_cone) + sdlc_bloom_overlap(bf, cand_title)) * 5;
+    }
+    return sc;
+}
+
+// Emits compact non-blocking `SYNERGY_CONE`, `SYNERGY_PRIM`, `SUPERSEDE_HINT`, & `REVIVE_HINT` for `target_idx`.
+fn sdlc_append_synergy_hints(root_dir: const u8[:], st: const SdlcState&, target_idx: i64, out_buf: u8[>..]&) {
+    if target_idx < 0 || target_idx >= st.entities.len { return; }
+    let te = st.entities[target_idx];
+    let tid = sdlc_str(st, te.id);
+    let tcone = sdlc_str(st, te.cone);
+    let ttitle = sdlc_str(st, te.title);
+    let tsum = sdlc_str(st, te.summary);
+    let tpm = sdlc_prim_mask(tcone, ttitle, tsum);
+    var tbf = SymbolSpillBloom {};
+    sdlc_bloom_add_tokens(tbf, tcone);
+    sdlc_bloom_add_tokens(tbf, ttitle);
+    sdlc_bloom_add_tokens(tbf, tsum);
+
+    var syn_cnt: i64 = 0;
+    var rev_idxs: i64[3] = [-1, -1, -1];
+    var rev_sc: i64[3] = [0, 0, 0];
+    for oi in 0..st.entities.len {
+        if oi == target_idx { continue; }
+        let oe = st.entities[oi];
+        let ost = sdlc_str(st, oe.status);
+        let is_act = sdlc_str(st, oe.kind) == "REQ" && sdlc_is_active_req_status(ost);
+        let is_drop = ost == "DROPPED";
+        if !is_act && !is_drop { continue; }
+        let oid = sdlc_str(st, oe.id);
+        let ocone = sdlc_str(st, oe.cone);
+        let otitle = sdlc_str(st, oe.title);
+        let osum = sdlc_str(st, oe.summary);
+        let opm: u64 = if tpm != 0 { sdlc_prim_mask(ocone, otitle, osum) } else { 0 };
+        let pm_bits = popcount(tpm & opm);
+        if is_act && syn_cnt < 4 {
+            let sub_o = sdlc_cone_strict_subset(ocone, tcone);
+            let sub_t = !sub_o && sdlc_cone_strict_subset(tcone, ocone);
+            if sub_o || sub_t {
+                format(out_buf, "SUPERSEDE_HINT(", if sub_o { oid } else { tid }, " subset-of ",
+                       if sub_o { tid } else { oid }, "); ");
+                syn_cnt += 1;
+            } else if sdlc_cones_overlap(tcone, ocone) ||
+                      sdlc_cone_imports_target(root_dir, tcone, ocone) ||
+                      sdlc_cone_imports_target(root_dir, ocone, tcone) {
+                format(out_buf, "SYNERGY_CONE(", tid, "<->", oid, "); ");
+                syn_cnt += 1;
+            } else if pm_bits >= 2 || (pm_bits >= 1 && (sdlc_bloom_overlap(tbf, otitle) + sdlc_bloom_overlap(tbf, osum)) >= 2) {
+                format(out_buf, "SYNERGY_PRIM(", tid, "<->", oid, " prim=", pm_bits, "); ");
+                syn_cnt += 1;
+            }
+        } else if is_drop {
+            let sc = sdlc_score_synergy_edge(root_dir, tcone, tpm, ocone, opm, tbf, otitle, true);
+            if sc >= 15 { sdlc_top3_insert(rev_idxs, rev_sc, oi, sc); }
+        }
+    }
+    if rev_idxs[0] >= 0 {
+        out_buf.append("REVIVE_HINT(");
+        sdlc_append_id_list(st, rev_idxs, ",", out_buf);
+        out_buf.append("); ");
+    }
+}
+
+// Post-merge radar: emits `UNBLOCKED:`, `LEVERAGE:` (top-3 active downstream consumers), & `REVIVE_CANDIDATES:` (top-3 DROPPED).
+fn sdlc_format_merge_radar(root_dir: const u8[:], st: const SdlcState&, merged_idx: i64, out_buf: u8[>..]&) {
+    out_buf.clear();
+    let n = st.entities.len;
+    if merged_idx < 0 || merged_idx >= n { return; }
+    let me = st.entities[merged_idx];
+    let mid = sdlc_str(st, me.id);
+    let mcone = sdlc_str(st, me.cone);
+    let mtitle = sdlc_str(st, me.title);
+    let msum = sdlc_str(st, me.summary);
+    let mpm = sdlc_prim_mask(mcone, mtitle, msum);
+    var mbf = SymbolSpillBloom {};
+    sdlc_bloom_add_tokens(mbf, mcone);
+    sdlc_bloom_add_tokens(mbf, mtitle);
+    sdlc_bloom_add_tokens(mbf, msum);
+
+    // 1. UNBLOCKED: active CONTRACTED tickets that depended on `mid` and now have 100% satisfied deps!
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    let has_g = sdlc_build_dep_csr(st, g, gs);
+    var comp_id: u32[>..] = [];
+    var comp_sizes: u32[>..] = [];
+    if has_g { let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes); }
+    var unb_cnt: i64 = 0;
+    var lev_idxs: i64[3] = [-1, -1, -1];
+    var lev_sc: i64[3] = [0, 0, 0];
+    var rev_idxs: i64[3] = [-1, -1, -1];
+    var rev_sc: i64[3] = [0, 0, 0];
+    for i in 0..n {
+        if i == merged_idx { continue; }
+        let e = st.entities[i];
+        let ek = sdlc_str(st, e.kind);
+        let es = sdlc_str(st, e.status);
+        let is_act = ek == "REQ" && sdlc_is_active_req_status(es);
+        let is_drop = es == "DROPPED";
+        if !is_act && !is_drop { continue; }
+        if es == "CONTRACTED" && is_act && sdlc_csv_contains(sdlc_str(st, e.deps), mid) {
+            let sat = if has_g { sdlc_entity_deps_satisfied_csr(st, g, gs, comp_id[..], comp_sizes[..], i) } else { true };
+            if sat {
+                if unb_cnt == 0 { out_buf.append("  UNBLOCKED: "); }
+                else if unb_cnt < 5 { out_buf.append(", "); }
+                if unb_cnt < 5 { out_buf.append(sdlc_str(st, e.id)); }
+                unb_cnt += 1;
+            }
+        }
+        let econe = sdlc_str(st, e.cone);
+        let etitle = sdlc_str(st, e.title);
+        let epm: u64 = if mpm != 0 { sdlc_prim_mask(econe, etitle, sdlc_str(st, e.summary)) } else { 0 };
+        let sc = sdlc_score_synergy_edge(root_dir, mcone, mpm, econe, epm, mbf, etitle, is_drop);
+        if is_act && sc >= 20 { sdlc_top3_insert(lev_idxs, lev_sc, i, sc); }
+        else if is_drop && sc >= 15 { sdlc_top3_insert(rev_idxs, rev_sc, i, sc); }
+    }
+    if unb_cnt > 5 { format(out_buf, " (+", unb_cnt - 5, ")"); }
+    if unb_cnt > 0 { out_buf.push('\n'); }
+    if lev_idxs[0] >= 0 {
+        out_buf.append("  LEVERAGE: ");
+        sdlc_append_id_list(st, lev_idxs, ", ", out_buf);
+        out_buf.push('\n');
+    }
+    if rev_idxs[0] >= 0 {
+        out_buf.append("  REVIVE_CANDIDATES: ");
+        sdlc_append_id_list(st, rev_idxs, ", ", out_buf);
+        out_buf.push('\n');
+    }
+}
+
+// Compact wake radar: strictly `<= 3` lines & `<= 45` tok (keeps `gmem wake` inside `<= 512` tok budget!).
+fn sdlc_format_wake_radar(root_dir: const u8[:], st: const SdlcState&, role: const u8[:],
+                          next_idx: i64, out_buf: u8[>..]&) -> i64 {
+    out_buf.clear();
+    var lines: i64 = 0;
+    // Line 1 (if any): DEADLOCK_DEP count
+    var dl_ids = csr::CsrBytes {};
+    var dl_causes = csr::CsrBytes {};
+    let n_dl = sdlc_find_deadlocked_deps(st, dl_ids, dl_causes);
+    if n_dl > 0 && lines < 3 {
+        format(out_buf, "  DEADLOCK_DEP: ", n_dl, " blocked (", csr::csr_get(dl_ids, 0), "<-", csr::csr_get(dl_causes, 0), ")\n");
+        lines += 1;
+    }
+    // Line 2: Implementor `LEVERAGE:` for `next_idx` (top-3 active downstream consumers)
+    if next_idx >= 0 && next_idx < st.entities.len && lines < 3 {
+        let ne = st.entities[next_idx];
+        let ncone = sdlc_str(st, ne.cone);
+        let npm = sdlc_prim_mask(ncone, sdlc_str(st, ne.title), sdlc_str(st, ne.summary));
+        let empty_bf = SymbolSpillBloom {};
+        var l_ids: i64[3] = [-1, -1, -1];
+        var l_sc: i64[3] = [0, 0, 0];
+        for i in 0..st.entities.len {
+            if i == next_idx { continue; }
+            let e = st.entities[i];
+            if sdlc_str(st, e.kind) != "REQ" || !sdlc_is_active_req_status(sdlc_str(st, e.status)) { continue; }
+            let econe = sdlc_str(st, e.cone);
+            let epm: u64 = if npm != 0 { sdlc_prim_mask(econe, sdlc_str(st, e.title), sdlc_str(st, e.summary)) } else { 0 };
+            let sc = sdlc_score_synergy_edge(root_dir, ncone, npm, econe, epm, empty_bf, "", false);
+            if sc >= 20 { sdlc_top3_insert(l_ids, l_sc, i, sc); }
+        }
+        if l_ids[0] >= 0 {
+            out_buf.append("  LEVERAGE: ");
+            sdlc_append_id_list(st, l_ids, ", ", out_buf);
+            out_buf.push('\n');
+            lines += 1;
+        }
+    }
+    // Line 3 (researcher): top active cross-pillar synergy pair, falling back to top DROPPED revive candidate
+    if role == "researcher" && lines < 3 {
+        var best_a: i64 = -1; var best_b: i64 = -1; var best_sc: i64 = 0;
+        var act_idxs: i64[>..] = [];
+        var act_pms: u64[>..] = [];
+        var merged_pm: u64 = 0;
+        for i in 0..st.entities.len {
+            let e = st.entities[i];
+            let es = sdlc_str(st, e.status);
+            if sdlc_str(st, e.kind) == "REQ" && sdlc_is_active_req_status(es) {
+                act_idxs.push(i);
+                act_pms.push(sdlc_prim_mask(sdlc_str(st, e.cone), sdlc_str(st, e.title), sdlc_str(st, e.summary)));
+            } else if es == "MERGED" {
+                merged_pm |= sdlc_prim_mask(sdlc_str(st, e.cone), sdlc_str(st, e.title), "");
+            }
+        }
+        let lim = min(act_idxs.len, 64);
+        for a in 0..lim {
+            for b in (a + 1)..lim {
+                let pb = popcount(act_pms[a] & act_pms[b]);
+                if pb >= 2 && pb > best_sc {
+                    best_sc = pb; best_a = act_idxs[a]; best_b = act_idxs[b];
+                }
+            }
+        }
+        if best_a >= 0 && best_b >= 0 {
+            format(out_buf, "  SYNERGY: ", sdlc_str(st, st.entities[best_a].id), "<->",
+                   sdlc_str(st, st.entities[best_b].id), " (prim=", best_sc, ")\n");
+            lines += 1;
+        } else if merged_pm != 0 {
+            var r_ids: i64[3] = [-1, -1, -1];
+            var r_sc: i64[3] = [0, 0, 0];
+            for i in 0..st.entities.len {
+                let e = st.entities[i];
+                if sdlc_str(st, e.status) != "DROPPED" { continue; }
+                let pb = popcount(merged_pm & sdlc_prim_mask(sdlc_str(st, e.cone), sdlc_str(st, e.title), sdlc_str(st, e.summary)));
+                if pb >= 2 { sdlc_top3_insert(r_ids, r_sc, i, pb); }
+            }
+            if r_ids[0] >= 0 {
+                out_buf.append("  REVIVE: ");
+                sdlc_append_id_list(st, r_ids, ", ", out_buf);
+                out_buf.push('\n');
+                lines += 1;
+            }
+        }
+    }
+    // Hard cap <= 180 bytes (~45 tokens) so wake budget is NEVER breached.
+    if out_buf.len > 180 {
+        let cut = utf8_floor_cut(out_buf[..], 176);
+        out_buf.resize(cut, 0);
+        out_buf.append("...\n");
+    }
+    return (out_buf.len + 3) / 4;
+}
+
 fn sdlc_plan_check(root_dir: const u8[:], st: const SdlcState&, plan_file: const u8[:],
                    err_out: u8[>..]&) -> bool {
     err_out.clear();
     if st.unverified_done > 0 { format(err_out, "unverified_done=", st.unverified_done); return false; }
     if st.killed_revival > 0 { format(err_out, "killed_revival=", st.killed_revival); return false; }
     if st.conflict_count > 0 { format(err_out, "unresolved MVReg conflicts=", st.conflict_count); return false; }
+    var dl_ids = csr::CsrBytes {};
+    var dl_causes = csr::CsrBytes {};
+    let n_dl = sdlc_find_deadlocked_deps(st, dl_ids, dl_causes);
+    if n_dl > 0 {
+        format(err_out, "DEADLOCK_DEP count=", n_dl, " (");
+        let show_n = min(n_dl, 4);
+        for di in 0..show_n {
+            if di > 0 { err_out.append(", "); }
+            format(err_out, csr::csr_get(dl_ids, di), "<-", csr::csr_get(dl_causes, di));
+        }
+        if n_dl > show_n { format(err_out, ", +", n_dl - show_n, " more"); }
+        err_out.push(')');
+        return false;
+    }
     var files_to_check = csr::CsrBytes {};
     if plan_file.len > 0 {
         let _ = csr::csr_push(files_to_check, plan_file);
@@ -2123,6 +2785,7 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
     };
 
     // Step 3-6: Dedup against HEAD/in-flight/tombstones, block conflicts, promote to CONTRACTED.
+    var accepted_ids = csr::CsrBytes {};
     each_split(accept_csv, ',') { id_raw =>
         let id = trim(id_raw);
         if id.len > 0 {
@@ -2172,15 +2835,20 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
                     ev.ev_hash.clear(); ev.ev_hash.append(eh[..]);
                     sdlc_apply_event(st, ev);
                     res.accepted += 1;
+                    let _ = csr::csr_push(accepted_ids, id);
                 }
             }
         }
     };
 
-    // Step 7: Flush, reload, deterministic UTF-8 LF plan render, Pass-2 plan check, passive episode!
+    // Step 7: Flush, reload, deterministic UTF-8 LF plan render, Pass-2 plan check, synergy hints, passive episode!
     if !sdlc_load_state(root_dir, st) {
         res.msg.append("reload failed after fold");
         return false;
+    }
+    for ai in 0..csr::csr_len(accepted_ids) {
+        let aidx = sdlc_find_entity(st, csr::csr_get(accepted_ids, ai));
+        if aidx >= 0 { sdlc_append_synergy_hints(root_dir, st, aidx, res.msg); }
     }
     let rok = sdlc_plan_render(root_dir, st, out_plan);
     var perr: u8[>..] = [];
@@ -2228,6 +2896,8 @@ fn sdlc_drop(root_dir: const u8[:], id: const u8[:], reason: const u8[:], actor:
             return false;
         }
     }
+    var drop_warn: u8[>..] = [];
+    if idx >= 0 { let _ = sdlc_drop_deadlock_warn(st, idx, drop_warn); }
     var ev = SdlcEvent { rev: if idx >= 0 { st.entities[idx].rev + 1 } else { 1 } };
     ev.kind.append("KILL");
     ev.id.append(id);
@@ -2242,6 +2912,7 @@ fn sdlc_drop(root_dir: const u8[:], id: const u8[:], reason: const u8[:], actor:
     if !sdlc_load_state(root_dir, st) { err_out.append("reload failed"); return false; }
     let _ = sdlc_append_episode(root_dir, "drop", id, "drop", "DROPPED",
                                 if is_human { 3 } else { 0 }, ev.teach[..], st.active_charter.rev, st.mmr_root);
+    if drop_warn.len > 0 { err_out.append(drop_warn[..]); }
     return true;
 }
 
