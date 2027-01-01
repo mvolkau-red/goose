@@ -85,18 +85,19 @@ fn t2_negative_labels_and_git_yfix3(tmp_dir: const u8[:]) {
     for row in rows { if row.label != 0 { n_pos += 1; } }
     assert(n_pos == 3); // drop + apply:FAIL + friction!
 
-    // Chronological git history with fixup + Y_fix3 follow-up edit within <=3 commits
+    // Chronological git history with fixup + Y_fix3 follow-up edit within <=3 commits (`54A-0-META-SIGNAL`: 3-step delayed fix_ema, no prior_touches!)
     var gtsv: u8[>..] = []; fs::join(gtsv, r[..], "git.tsv");
     assert(write_file(gtsv[..],
-        "COMMIT\taaa1\t100\tfeat: add parser\n50\t2\tsrc/parser.cpp\nCOMMIT\taaa2\t101\tfeat: clean docs\n10\t1\tdocs/readme.md\nCOMMIT\taaa3\t102\tfix: parser crash on empty\n5\t3\tsrc/parser.cpp\nCOMMIT\taaa4\t103\tfeat: new stdlib helper\n20\t0\tstdlib/math.goose\n"));
+        "COMMIT\taaa1\t100\tfeat: add parser\n50\t2\tsrc/parser.cpp\nCOMMIT\taaa2\t101\tfeat: clean docs\n10\t1\tdocs/readme.md\nCOMMIT\taaa3\t102\tfix: parser crash on empty\n5\t3\tsrc/parser.cpp\nCOMMIT\taaa4\t103\tfeat: new stdlib helper\n20\t0\tstdlib/math.goose\nCOMMIT\taaa5\t104\tfeat: touch parser again\n12\t4\tsrc/parser.cpp\n"));
     var git_rows: gfork_mem::EpisodeRow[>..] = [];
     let ng = gfork_mem::sdlc_meta_load_git_episodes(gtsv[..], 0, git_rows);
-    assert(ng == 4);
+    assert(ng == 5);
     // Commit 0 touched src/parser.cpp which got fixed in commit 2 (<=3 commits) -> Y_fix3=1!
-    // Commit 1 touched docs/readme.md only -> 0; Commit 2 is fixup -> 1; Commit 3 clean -> 0.
-    assert(git_rows[0].label == 1 && git_rows[1].label == 0 && git_rows[2].label == 1 && git_rows[3].label == 0);
-    // Causal check: commit 0 saw 0 prior touches (churn==0), commit 2 saw prior touch on src/parser.cpp (churn>0)!
-    assert(git_rows[0].churn == 0.0 && git_rows[2].churn > 0.0);
+    // Commit 1 touched docs/readme.md only -> 0; Commit 2 is fixup -> 1; Commit 3 & 4 clean -> 0.
+    assert(git_rows[0].label == 1 && git_rows[1].label == 0 && git_rows[2].label == 1 && git_rows[3].label == 0 && git_rows[4].label == 0);
+    // Strict 0-lookahead 3-step delayed fix_ema (no prior_touches!): commit 0 & 2 have churn==0.0 (window not yet closed!),
+    // commit 4 (i>=4) sees commit 0's revealed Y_fix3=1 on src/parser.cpp -> churn > 0.0!
+    assert(git_rows[0].churn == 0.0 && git_rows[2].churn == 0.0 && git_rows[4].churn > 0.0);
 
     pass("t2_negative_labels_and_git_yfix3");
 }

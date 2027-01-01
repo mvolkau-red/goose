@@ -845,31 +845,76 @@ fn sdlc_flush_inbox(root_dir: const u8[:]) -> i64, bool {
     return flushed, !bad_inbox;
 }
 
-fn sdlc_load_state(root_dir: const u8[:], st: SdlcState&) -> bool {
+fn sdlc_load_state(root_dir: const u8[:], st: SdlcState&, flush_inbox: bool = true) -> bool {
     sdlc_reset_state(st);
-    let _, ok_f = sdlc_flush_inbox(root_dir);
-    if !ok_f { return false; }
-    var log_p: u8[>..] = [];
-    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
-    if !file_exists(log_p[..]) { return true; }
-    var raw: u8[>..] = [];
-    if !read_file(log_p[..], raw) { return false; }
+    if flush_inbox {
+        let _, ok_f = sdlc_flush_inbox(root_dir);
+        if !ok_f { return false; }
+    }
     var seen = dictionary<u64, u8> {};
     var ok_all = true;
     var ev = SdlcEvent {};
-    each_split(raw[..], '\n') { ln =>
-        let tr = trim(ln);
-        if tr.len > 0 {
-            if !sdlc_parse_event(tr, ev) || !sdlc_event_admitted(ev) {
-                ok_all = false;
-            } else {
-                let hk = claim_ledger_fnv1a64(ev.ev_hash[..]);
-                if insert(seen, hk, 1) {
-                    sdlc_apply_event(st, ev);
+    var log_p: u8[>..] = [];
+    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
+    if file_exists(log_p[..]) {
+        var raw: u8[>..] = [];
+        if !read_file(log_p[..], raw) { return false; }
+        each_split(raw[..], '\n') { ln =>
+            let tr = trim(ln);
+            if tr.len > 0 {
+                if !sdlc_parse_event(tr, ev) || !sdlc_event_admitted(ev) {
+                    ok_all = false;
+                } else {
+                    let hk = claim_ledger_fnv1a64(ev.ev_hash[..]);
+                    if insert(seen, hk, 1) {
+                        sdlc_apply_event(st, ev);
+                    }
+                }
+            }
+        };
+    }
+    if !flush_inbox {
+        // Strict 0-write read-only path: replay sorted `.gfork/mem/inbox/*.ev.jsonl` in-memory without touching disk!
+        var inbox_dir: u8[>..] = [];
+        fs::join(inbox_dir, root_dir, ".gfork/mem/inbox");
+        var listing: u8[>..] = [];
+        if is_dir(inbox_dir[..]) && list_dir(inbox_dir[..], listing) {
+            var files = csr::CsrBytes {};
+            each_split(listing[..], '\n') { nm_raw =>
+                let nm = trim(nm_raw);
+                if ends_with(nm, ".ev.jsonl") && find(nm, ".tmp.") < 0 {
+                    let _ = csr::csr_push(files, nm);
+                }
+            };
+            let nfiles = csr::csr_len(files);
+            if nfiles > 0 {
+                var ord: i64[>..] = [];
+                for i in 0..nfiles { ord.push(i); }
+                sort(ord[..]) { a, b => bytes_lt(csr::csr_get(files, a), csr::csr_get(files, b)) };
+                var fbuf: u8[>..] = [];
+                var fp: u8[>..] = [];
+                for oi in 0..ord.len {
+                    fp.clear();
+                    fs::join(fp, inbox_dir[..], csr::csr_get(files, ord[oi]));
+                    fbuf.clear();
+                    if !read_file(fp[..], fbuf) { ok_all = false; continue; }
+                    each_split(fbuf[..], '\n') { ln =>
+                        let tr = trim(ln);
+                        if tr.len > 0 {
+                            if !sdlc_parse_event(tr, ev) || !sdlc_event_admitted(ev) {
+                                ok_all = false;
+                            } else {
+                                let hk = claim_ledger_fnv1a64(ev.ev_hash[..]);
+                                if insert(seen, hk, 1) {
+                                    sdlc_apply_event(st, ev);
+                                }
+                            }
+                        }
+                    };
                 }
             }
         }
-    };
+    }
     sdlc_propagate_jtms_stale(st);
     return ok_all;
 }
@@ -962,6 +1007,237 @@ fn sdlc_append_episode(root_dir: const u8[:], op: const u8[:], req_id: const u8[
     line.append(",\"mmr\":"); json::format_string(line, mmr_hx[..16]);
     line.append("}\n");
     return append_file(ep_p[..], line[..]);
+}
+
+// `54A-0-META-SIGNAL`: Deduped `verify_round`/`mutate_round` signal episode emitter (`<=1` per `(op, req_id, diff_h16, tier, verdict)`).
+// NEVER writes to `.gfork/episodes.roots.jsonl` (preserves canonical 1-PRE/1-POST ticket seals!).
+fn sdlc_append_signal_episode(root_dir: const u8[:], op: const u8[:], req_id: const u8[:],
+                              verdict: const u8[:], blame_mask: u32, tier: i64,
+                              diff_h16: const u8[:], zstd_bpl: f64, del_ratio: f64,
+                              slab_fns: i64, slab_kc: i64, cone: const u8[:]) -> bool {
+    var ldir: u8[>..] = [];
+    fs::join(ldir, root_dir, ".gfork/local");
+    let _ = fs::make_dirs(ldir[..]);
+    var dlog: u8[>..] = [];
+    fs::join(dlog, ldir[..], "verify_ep_dedup.log");
+    var dkey: u8[>..] = [];
+    format(dkey, op, "|", req_id, "|", diff_h16, "|", tier, "|", verdict, "\n");
+    let dkey_line = dkey[..dkey.len - 1];
+    var prev: u8[>..] = [];
+    if read_file(dlog[..], prev) && prev.len > 0 {
+        var dup = false;
+        each_split(prev[..], '\n') { ln =>
+            if !dup && trim(ln) == dkey_line { dup = true; }
+        };
+        if dup { return false; }
+    }
+    let safe_bpl: f64 = if is_finite(zstd_bpl) { zstd_bpl } else { -1.0 };
+    let safe_dr:  f64 = if is_finite(del_ratio) { clamp(del_ratio, 0.0, 1.0) } else { 0.0 };
+    var ep_dir: u8[>..] = [];
+    fs::join(ep_dir, root_dir, ".gfork/episodes");
+    if !fs::make_dirs(ep_dir[..]) { return false; }
+    let ts = sdlc_now_ms();
+    var ym: u8[>..] = [];
+    yyyymm_from_ms(ts, ym);
+    var ep_p: u8[>..] = [];
+    format(ep_p, ep_dir[..], "/ep_", ym[..], ".jsonl");
+    var line: u8[>..] = [];
+    format(line, "{\"v\":1,\"ts_ms\":", ts, ",\"op\":");
+    json::format_string(line, op);
+    line.append(",\"req_id\":"); json::format_string(line, req_id);
+    line.append(",\"verdict\":"); json::format_string(line, verdict);
+    format(line, ",\"steer_tier\":0,\"blame_mask\":", blame_mask, ",\"tier\":", tier, ",\"diff_h16\":");
+    json::format_string(line, diff_h16);
+    line.append(",\"zstd_bpl\":"); json::format_number(line, safe_bpl);
+    line.append(",\"del_ratio\":"); json::format_number(line, safe_dr);
+    format(line, ",\"slab_fns\":", slab_fns, ",\"slab_kc\":", slab_kc, ",\"cone\":");
+    json::format_string(line, cone);
+    line.append("}\n");
+    if !append_file(ep_p[..], line[..]) { return false; }
+    // Cap dedup log at 64 KiB so it never grows unbounded.
+    if prev.len > 65536 {
+        let cut_off = prev.len - 32768;
+        let nl = find_byte(prev[cut_off..], '\n');
+        var trimmed: u8[>..] = [];
+        if nl >= 0 { trimmed.append(prev[cut_off + nl + 1..]); }
+        if trimmed.len > 0 && trimmed[trimmed.len - 1] != '\n' { trimmed.push('\n'); }
+        trimmed.append(dkey[..]);
+        let _ = write_file_atomic(dlog[..], trimmed[..]);
+    } else if prev.len > 0 && prev[prev.len - 1] != '\n' {
+        var padded: u8[>..] = [];
+        padded.push('\n');
+        padded.append(dkey[..]);
+        let _ = append_file(dlog[..], padded[..]);
+    } else {
+        let _ = append_file(dlog[..], dkey[..]);
+    }
+    return true;
+}
+
+// `54A-0-META-SIGNAL`: Inbox-safe `<2 KiB` `.gfork/local/locks.cache` for `<2 ms` `PreToolUse` locked-cone checks!
+root struct SdlcLocksSnapshot {
+    pool:   u8[>..]      = [],
+    id:     StrSpan[>..] = [],
+    status: StrSpan[>..] = [],
+    actor:  StrSpan[>..] = [],
+    cone:   StrSpan[>..] = [],
+}
+
+fn sdlc_locks_str(ls: const SdlcLocksSnapshot&, sp: StrSpan) -> const u8[:] {
+    if sp.len <= 0 || sp.off < 0 || sp.off + sp.len > ls.pool.len { return ""; }
+    return ls.pool[sp.off..sp.off + sp.len];
+}
+
+fn sdlc_locks_clear(ls: SdlcLocksSnapshot&) {
+    ls.pool.clear();
+    ls.id.clear();
+    ls.status.clear();
+    ls.actor.clear();
+    ls.cone.clear();
+}
+
+fn sdlc_locks_intern(ls: SdlcLocksSnapshot&, s: const u8[:]) -> StrSpan {
+    let off = ls.pool.len as! i32;
+    ls.pool.append(s);
+    return StrSpan { off: off, len: s.len as! i32 };
+}
+
+fn sdlc_inbox_is_empty(root_dir: const u8[:]) -> bool {
+    var idir: u8[>..] = [];
+    fs::join(idir, root_dir, ".gfork/mem/inbox");
+    if !is_dir(idir[..]) { return true; }
+    var listing: u8[>..] = [];
+    if !list_dir(idir[..], listing) { return false; } // fail-closed!
+    var empty = true;
+    each_split(listing[..], '\n') { nm_raw =>
+        if empty {
+            let nm = trim(nm_raw);
+            if ends_with(nm, ".ev.jsonl") { empty = false; }
+        }
+    };
+    return empty;
+}
+
+fn sdlc_tail_blake3_hex16(log_p: const u8[:], sz: i64, out_hex: u8[>..]&) -> bool {
+    out_hex.clear();
+    if sz <= 0 {
+        out_hex.append("0000000000000000");
+        return true;
+    }
+    let off = max(0, sz - 4096);
+    let len = sz - off;
+    var tail_buf: u8[>..] = [];
+    if read_file(log_p, off, len, tail_buf) != len { return false; }
+    let dig = blake3::hash(tail_buf[..]);
+    var hx: u8[>..] = [];
+    blake3::to_hex(dig, hx);
+    if hx.len < 16 { return false; }
+    out_hex.append(hx[..16]);
+    return true;
+}
+
+pure fn has_cache_delim(s: const u8[:]) -> bool {
+    return find_byte(s, '\t') >= 0 || find_byte(s, '\n') >= 0 || find_byte(s, '\r') >= 0;
+}
+
+fn sdlc_load_locked_cones_cached(root_dir: const u8[:], out: SdlcLocksSnapshot&, out_hit: bool&) -> bool {
+    sdlc_locks_clear(out);
+    out_hit = false;
+    var log_p: u8[>..] = [];
+    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
+    let inbox_empty0 = sdlc_inbox_is_empty(root_dir);
+    var sz: i64 = 0; var mt: i64 = 0; var kd: u8 = 0;
+    let has_log0 = stat_raw(log_p[..], sz, mt, kd) && kd == 1;
+    if !has_log0 && inbox_empty0 { return true; }
+
+    var cache_p: u8[>..] = [];
+    fs::join(cache_p, root_dir, ".gfork/local/locks.cache");
+    var tail_hx: u8[>..] = [];
+    if has_log0 && inbox_empty0 && sdlc_tail_blake3_hex16(log_p[..], sz, tail_hx) {
+        var cbuf: u8[>..] = [];
+        if read_file(cache_p[..], cbuf) && cbuf.len > 0 && cbuf.len < 2048 {
+            var expect_hdr: u8[>..] = [];
+            format(expect_hdr, "v1\t", sz, "\t", mt, "\t", tail_hx[..]);
+            let nl0 = find_byte(cbuf[..], '\n');
+            if nl0 > 0 && cbuf[..nl0] == expect_hdr[..] {
+                var parse_ok = true;
+                var pos = nl0 + 1;
+                while pos < cbuf.len {
+                    let rel_nl = find_byte(cbuf[pos..], '\n');
+                    if rel_nl < 0 { parse_ok = false; break; }
+                    let eol = pos + rel_nl;
+                    let ln = cbuf[pos..eol];
+                    pos = eol + 1;
+                    if ln.len == 0 { parse_ok = false; break; }
+                    let t1 = find_byte(ln, '\t');
+                    if t1 <= 0 || t1 + 1 >= ln.len { parse_ok = false; break; }
+                    let t2r = find_byte(ln[t1 + 1..], '\t');
+                    if t2r <= 0 { parse_ok = false; break; }
+                    let t2 = t1 + 1 + t2r;
+                    let st_s = ln[t1 + 1..t2];
+                    if st_s != "CLAIMED" && st_s != "IMPL_SUBMITTED" { parse_ok = false; break; }
+                    let t3r = find_byte(ln[t2 + 1..], '\t');
+                    if t3r < 0 { parse_ok = false; break; }
+                    let t3 = t2 + 1 + t3r;
+                    out.id.push(sdlc_locks_intern(out, ln[..t1]));
+                    out.status.push(sdlc_locks_intern(out, st_s));
+                    out.actor.push(sdlc_locks_intern(out, ln[t2 + 1..t3]));
+                    out.cone.push(sdlc_locks_intern(out, ln[t3 + 1..]));
+                }
+                if parse_ok {
+                    out_hit = true;
+                    return true;
+                }
+                sdlc_locks_clear(out);
+            }
+        }
+    }
+
+    // Cache miss or non-empty inbox: seqlock double-check around `sdlc_load_state` (flushes inbox!) so a concurrent
+    // writer cannot stamp a newer `V2` header onto older `V1` locks!
+    let _, ok_f = sdlc_flush_inbox(root_dir);
+    var sz1: i64 = 0; var mt1: i64 = 0; var kd1: u8 = 0;
+    var tail_hx1: u8[>..] = [];
+    let ok_pre = ok_f && stat_raw(log_p[..], sz1, mt1, kd1) && kd1 == 1 &&
+                 sdlc_tail_blake3_hex16(log_p[..], sz1, tail_hx1);
+    var st = SdlcState {};
+    if !sdlc_load_state(root_dir, st) { return false; }
+    var sz2: i64 = 0; var mt2: i64 = 0; var kd2: u8 = 0;
+    var tail_hx2: u8[>..] = [];
+    var can_write = ok_pre && stat_raw(log_p[..], sz2, mt2, kd2) && kd2 == 1 &&
+                    sz1 == sz2 && mt1 == mt2 &&
+                    sdlc_inbox_is_empty(root_dir) && sdlc_tail_blake3_hex16(log_p[..], sz2, tail_hx2) &&
+                    tail_hx1[..] == tail_hx2[..];
+    var wbuf: u8[>..] = [];
+    if can_write { format(wbuf, "v1\t", sz2, "\t", mt2, "\t", tail_hx2[..], "\n"); }
+    for e in st.entities {
+        if sdlc_str(st, e.kind) != "REQ" { continue; }
+        let es = sdlc_str(st, e.status);
+        if es != "CLAIMED" && es != "IMPL_SUBMITTED" { continue; }
+        let eid = sdlc_str(st, e.id);
+        let eact = sdlc_str(st, e.impl_actor);
+        let ec = sdlc_str(st, e.cone);
+        out.id.push(sdlc_locks_intern(out, eid));
+        out.status.push(sdlc_locks_intern(out, es));
+        out.actor.push(sdlc_locks_intern(out, eact));
+        out.cone.push(sdlc_locks_intern(out, ec));
+        if can_write {
+            if eid.len == 0 || has_cache_delim(eid) || has_cache_delim(eact) || has_cache_delim(ec) {
+                can_write = false;
+            } else {
+                format(wbuf, eid, "\t", es, "\t", eact, "\t", ec, "\n");
+            }
+        }
+    }
+    if can_write && wbuf.len > 0 && wbuf.len < 2048 {
+        var ldir: u8[>..] = [];
+        fs::join(ldir, root_dir, ".gfork/local");
+        let _ = fs::make_dirs(ldir[..]);
+        let _ = write_file_atomic(cache_p[..], wbuf[..]);
+    } else if file_exists(cache_p[..]) {
+        let _ = delete_file(cache_p[..]);
+    }
+    return true;
 }
 
 // ---- AGENTS.md User-Prose Hash Sync & Role-Sliced CHARTER Injection (<= 195 tokens) ----
@@ -2208,13 +2484,10 @@ fn sdlc_format_status(st: const SdlcState&, as_json: bool, out: u8[>..]&) {
     }
 }
 
-// `53A-STATS`: Live SDLC & Meta-Learning Telemetry Dashboard (`gmem sdlc stats`).
-fn sdlc_format_stats(root_dir: const u8[:], st: const SdlcState&, as_json: bool, out: u8[>..]&) {
-    out.clear();
-    let cnt = sdlc_count_entities(st);
-    // Count live episodes & steer_tier=3 human teach events across `.gfork/episodes/*.jsonl`.
-    var ep_total: i64 = 0;
-    var teach_t3: i64 = 0;
+// Shared episode counter reused by `sdlc_format_stats` and `gmem sdlc close-digest`.
+fn sdlc_count_episodes(root_dir: const u8[:], ep_total: i64&, teach_t3: i64&) {
+    ep_total = 0;
+    teach_t3 = 0;
     var ep_dir: u8[>..] = [];
     fs::join(ep_dir, root_dir, ".gfork/episodes");
     if is_dir(ep_dir[..]) {
@@ -2242,6 +2515,15 @@ fn sdlc_format_stats(root_dir: const u8[:], st: const SdlcState&, as_json: bool,
             };
         }
     }
+}
+
+// `53A-STATS`: Live SDLC & Meta-Learning Telemetry Dashboard (`gmem sdlc stats`).
+fn sdlc_format_stats(root_dir: const u8[:], st: const SdlcState&, as_json: bool, out: u8[>..]&) {
+    out.clear();
+    let cnt = sdlc_count_entities(st);
+    var ep_total: i64 = 0;
+    var teach_t3: i64 = 0;
+    sdlc_count_episodes(root_dir, ep_total, teach_t3);
     var ahx: u8[>..] = [];
     let _ = sdlc_agents_prose_hash(root_dir, ahx);
     var ctxt: u8[>..] = [];

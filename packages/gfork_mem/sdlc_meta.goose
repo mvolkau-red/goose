@@ -16,6 +16,7 @@ const BLAME_TLA:         u32 = 16;
 const BLAME_METAL:       u32 = 32;
 const BLAME_MUTANT:      u32 = 64;
 const BLAME_SPEC_DRIFT:  u32 = 128;
+const META_FEAT_SCHEMA_VER: i32 = 2;
 
 // 1. `KOLMO-UNSLOP` (`16 B`, blind-OOD E-MDL winner: `bits_per_loc`, `cond_new_bits`, `prior_churn`,
 //    AUROC 0.7087 / MagSaviW=45.56; replaces OOD-poison `w_cone` pruned by LOO `-0.093`!)
@@ -31,6 +32,7 @@ struct SiliconCrown68B {
     w:            f32[8] = [0.35, 0.30, 0.25, 0.20, 0.15, 0.10, 0.10, 0.05],
     anchor_w:     f32[8] = [0.35, 0.30, 0.25, 0.20, 0.15, 0.10, 0.10, 0.05],
     bias:         f32    = -0.25,
+    anchor_bias:  f32    = -0.25,
     teach_count:  i32    = 0,
     tau_f:        f32    = 1.20, // EXP-FWA1..7 proved Frobenius radius (was 0.50, premature clamp!)
 }
@@ -67,6 +69,14 @@ struct LayerMState {
     ood_mag_savi:       f64             = 1.0,
     ood_mdl_gain:       f64             = 0.0,
     ood_cal_ok:         bool            = false,
+    // `54A-0-META-SIGNAL`: Early-unlocked AnchoredMixView (2-float Fixed-Share Hedge alpha=0.05, eta=0.25)
+    // + censored-safe Smith Tier-0 failure rates (`t0_p[6]`) + `merges_since_tune` stale nudge!
+    mix_w_adapt:        f32             = 0.50,
+    mix_w_frozen:       f32             = 0.50,
+    frozen_schema_ver:  i32             = 0,
+    frozen_auroc:       f64             = 0.5,
+    merges_since_tune:  i64             = 0,
+    t0_p:               f32[6]          = [0.08, 0.12, 0.15, 0.25, 0.18, 0.10],
 }
 
 // `53A-NN-ALIGN`: Regime signature `(hw_caps, n_scale, primitives_hash)` scoping dropped ideas so
@@ -210,6 +220,7 @@ fn silicon_crown_apply_teach(m: SiliconCrown68B&, feats: const f64[8]&, target: 
         for i in 0..8 {
             m.anchor_w[i] = m.anchor_w[i] + 0.15 * (m.w[i] - m.anchor_w[i]);
         }
+        m.anchor_bias = m.anchor_bias + 0.15 * (m.bias - m.anchor_bias);
     }
 }
 
@@ -274,7 +285,85 @@ fn ensemble_update3(cw: ConsultantWeights&, bpl: f64, cnb: f64, churn: f64,
     cw.updates += 1;
 }
 
-fn read_f32_arr8(jr: json::Reader&, dst: f32[8]&) -> bool {
+// Frozen anchor predictor (`54A-0-META-SIGNAL` AnchoredMixView) using `anchor_w` + `anchor_bias`.
+pure fn silicon_crown_predict_anchor(m: const SiliconCrown68B&, feats: const f64[8]&,
+                                     feat_mask: u32 = 0xFF) -> f64 {
+    var acc: f64 = m.anchor_bias;
+    for i in 0..8 {
+        if (feat_mask & ((1 as u32) << (i as u32))) != 0 {
+            acc += m.anchor_w[i] * feats[i];
+        }
+    }
+    return sigmoid_f64(acc);
+}
+
+// `54A-0-META-SIGNAL`: 2-float Fixed-Share Hedge (`alpha=0.05, eta=0.25`) over `(p_adapted, p_frozen)`.
+pure fn silicon_crown_predict_raw(w: const f32[8]&, bias: f32, feats: const f64[8]&,
+                                  feat_mask: u32 = 0xFF) -> f64 {
+    var acc: f64 = bias;
+    for i in 0..8 {
+        if (feat_mask & ((1 as u32) << (i as u32))) != 0 { acc += w[i] * feats[i]; }
+    }
+    return sigmoid_f64(acc);
+}
+
+pure fn mixview_predict(cw: const ConsultantWeights&, p_adapt: f64, p_frozen: f64) -> f64 {
+    let pa = if is_finite(p_adapt) { p_adapt } else { 0.5 };
+    let pf = if is_finite(p_frozen) { p_frozen } else { 0.5 };
+    let wa: f64 = cw.layer_m.mix_w_adapt;
+    let wf: f64 = cw.layer_m.mix_w_frozen;
+    let s = wa + wf;
+    if !(s > 1e-9) { return clamp(0.5 * (pa + pf), 1e-4, 1.0 - 1e-4); }
+    return clamp((wa * pa + wf * pf) / s, 1e-4, 1.0 - 1e-4);
+}
+
+fn mixview_hedge_update(lm: LayerMState&, p_adapt: f64, p_frozen: f64, y: f64) {
+    if !is_finite(p_adapt) || !is_finite(p_frozen) || !is_finite(y) { return; }
+    let la = bce_bits(p_adapt, y);
+    let lf = bce_bits(p_frozen, y);
+    let mn = min(la, lf);
+    let wa = clamp(lm.mix_w_adapt as f64, 0.001, 0.999);
+    let wf = clamp(lm.mix_w_frozen as f64, 0.001, 0.999);
+    let ua = wa * exp(-0.25 * (la - mn));
+    let uf = wf * exp(-0.25 * (lf - mn));
+    let tot = ua + uf;
+    if !(tot > 1e-12) {
+        lm.mix_w_adapt = 0.50;
+        lm.mix_w_frozen = 0.50;
+        return;
+    }
+    let va = ua / tot;
+    let vf = uf / tot;
+    // Fixed-Share (`alpha = 0.05` uniform mixing across 2 experts: `0.95 * v + 0.025`).
+    lm.mix_w_adapt = (0.95 * va + 0.025) as! f32;
+    lm.mix_w_frozen = (0.95 * vf + 0.025) as! f32;
+}
+
+// Fail-closed anchor validity gate (`EXP-MT3` Law #2): disagreement stays OFF until schema & anchor are proved!
+pure fn mixview_anchor_valid(cw: const ConsultantWeights&) -> bool {
+    return cw.layer_m.frozen_schema_ver == META_FEAT_SCHEMA_VER &&
+           ((cw.layer_m.ood_n >= 20 && cw.layer_m.frozen_auroc >= 0.52) || cw.crown.teach_count >= 5);
+}
+
+pure fn mixview_disagreement(cw: const ConsultantWeights&, p_adapt: f64, p_frozen: f64) -> f64 {
+    if !mixview_anchor_valid(cw) || !is_finite(p_adapt) || !is_finite(p_frozen) { return 0.0; }
+    return abs(p_adapt - p_frozen);
+}
+
+// Censored-safe Laplace EWMA for Smith Tier-0 failure rates (`[0.02, 0.80]`, updated ONLY for `executed_mask` bits!).
+fn sdlc_meta_update_t0_p(cw: ConsultantWeights&, executed_mask: u32, failed_mask: u32) {
+    for s in 0..6 {
+        let bit = (1 as u32) << (s as u32);
+        if (executed_mask & bit) == 0 { continue; }
+        let y: f64 = if (failed_mask & bit) != 0 { 1.0 } else { 0.0 };
+        let raw_cur = cw.layer_m.t0_p[s] as f64;
+        let cur = if is_finite(raw_cur) { clamp(raw_cur, 0.02, 0.80) } else { 0.15 };
+        let target = (y + 0.02) / 1.04;
+        cw.layer_m.t0_p[s] = clamp(0.85 * cur + 0.15 * target, 0.02, 0.80) as! f32;
+    }
+}
+
+fn read_f32_arr(jr: json::Reader&, dst: f32[:], check_bounds: bool, lo: f32, hi: f32) -> bool {
     if json::peek(jr) != '[' {
         json::skip(jr);
         return false;
@@ -284,11 +373,11 @@ fn read_f32_arr8(jr: json::Reader&, dst: f32[8]&) -> bool {
     json::each_element(jr) {
         let v = json::read_number(jr);
         let fv = v as! f32;
-        if !is_finite(v) || !is_finite(fv) { ok_v = false; }
-        else if idx < 8 { dst[idx] = fv; }
+        if !is_finite(v) || !is_finite(fv) || (check_bounds && !(fv >= lo && fv <= hi)) { ok_v = false; }
+        else if idx < dst.len { dst[idx] = fv; }
         idx += 1;
     };
-    return ok_v && idx == 8;
+    return ok_v && idx == dst.len;
 }
 
 fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool {
@@ -320,6 +409,9 @@ fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool
         } else if k == "c_bias" {
             let v = json::read_number(jr); let fv = v as! f32;
             if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.crown.bias = fv; }
+        } else if k == "c_anchor_bias" {
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.crown.anchor_bias = fv; }
         } else if k == "c_teach" {
             let tc = json::read_int(jr);
             if tc < 0 || tc > 0x7FFFFFFF { ok_v = false; } else { tmp.crown.teach_count = tc as! i32; }
@@ -331,9 +423,9 @@ fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool
                 if !has_hp_tau { tmp.layer_m.hp.tau_f = v; }
             }
         } else if k == "c_w" {
-            if !read_f32_arr8(jr, tmp.crown.w) { ok_v = false; }
+            if !read_f32_arr(jr, tmp.crown.w[..], false, 0.0, 0.0) { ok_v = false; }
         } else if k == "c_anchor_w" {
-            if !read_f32_arr8(jr, tmp.crown.anchor_w) { ok_v = false; }
+            if !read_f32_arr(jr, tmp.crown.anchor_w[..], false, 0.0, 0.0) { ok_v = false; }
         } else if k == "m_mi" {
             let v = json::read_number(jr); let fv = v as! f32;
             if !is_finite(v) || !is_finite(fv) { ok_v = false; } else { tmp.metait.w_mi = fv; }
@@ -400,9 +492,28 @@ fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool
             if !is_finite(v) { ok_v = false; } else { tmp.layer_m.ood_mdl_gain = v; }
         } else if k == "ood_cal_ok" {
             tmp.layer_m.ood_cal_ok = json::read_bool(jr);
+        } else if k == "mix_w_adapt" {
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) || !(v >= 0.0 && v <= 1.0) { ok_v = false; } else { tmp.layer_m.mix_w_adapt = fv; }
+        } else if k == "mix_w_frozen" {
+            let v = json::read_number(jr); let fv = v as! f32;
+            if !is_finite(v) || !is_finite(fv) || !(v >= 0.0 && v <= 1.0) { ok_v = false; } else { tmp.layer_m.mix_w_frozen = fv; }
+        } else if k == "frozen_schema_ver" {
+            let sv = json::read_int(jr);
+            if sv < 0 || sv > 0x7FFFFFFF { ok_v = false; } else { tmp.layer_m.frozen_schema_ver = sv as! i32; }
+        } else if k == "frozen_auroc" {
+            let v = json::read_number(jr);
+            if !is_finite(v) || !(v >= 0.0 && v <= 1.0) { ok_v = false; } else { tmp.layer_m.frozen_auroc = v; }
+        } else if k == "merges_since_tune" {
+            let mt = json::read_int(jr);
+            if mt < 0 { ok_v = false; } else { tmp.layer_m.merges_since_tune = mt; }
+        } else if k == "t0_p" {
+            if !read_f32_arr(jr, tmp.layer_m.t0_p[..], true, 0.02 as! f32, 0.80 as! f32) { ok_v = false; }
         } else { json::skip(jr); }
     };
-    if !json::finish(jr) || !ok_v || tmp.layer_m.ood_pos > tmp.layer_m.ood_n {
+    let mix_sum: f64 = (tmp.layer_m.mix_w_adapt as f64) + tmp.layer_m.mix_w_frozen;
+    if !json::finish(jr) || !ok_v || tmp.layer_m.ood_pos > tmp.layer_m.ood_n ||
+       !(abs(mix_sum - 1.0) <= 0.01) {
         return false;
     }
     cw = tmp;
@@ -422,6 +533,7 @@ fn sdlc_meta_save_weights(root_dir: const u8[:], cw: const ConsultantWeights&) -
     buf.append(",\"k_churn\":"); json::format_number(buf, cw.kolmo.w_churn);
     buf.append(",\"k_bias\":"); json::format_number(buf, cw.kolmo.bias);
     buf.append(",\"c_bias\":"); json::format_number(buf, cw.crown.bias);
+    buf.append(",\"c_anchor_bias\":"); json::format_number(buf, cw.crown.anchor_bias);
     format(buf, ",\"c_teach\":", cw.crown.teach_count, ",\"c_tau_f\":");
     json::format_number(buf, cw.crown.tau_f);
     buf.append(",\"c_w\":[");
@@ -455,25 +567,69 @@ fn sdlc_meta_save_weights(root_dir: const u8[:], cw: const ConsultantWeights&) -
     buf.append(",\"ood_ece\":"); json::format_number(buf, cw.layer_m.ood_ece);
     buf.append(",\"ood_mag_savi\":"); json::format_number(buf, cw.layer_m.ood_mag_savi);
     buf.append(",\"ood_mdl_gain\":"); json::format_number(buf, cw.layer_m.ood_mdl_gain);
-    format(buf, ",\"ood_cal_ok\":", if cw.layer_m.ood_cal_ok { "true" } else { "false" }, "}\n");
+    format(buf, ",\"ood_cal_ok\":", if cw.layer_m.ood_cal_ok { "true" } else { "false" }, ",\"mix_w_adapt\":");
+    json::format_number(buf, cw.layer_m.mix_w_adapt);
+    buf.append(",\"mix_w_frozen\":"); json::format_number(buf, cw.layer_m.mix_w_frozen);
+    format(buf, ",\"frozen_schema_ver\":", cw.layer_m.frozen_schema_ver, ",\"frozen_auroc\":");
+    json::format_number(buf, cw.layer_m.frozen_auroc);
+    format(buf, ",\"merges_since_tune\":", cw.layer_m.merges_since_tune, ",\"t0_p\":[");
+    for i in 0..6 {
+        if i > 0 { buf.push(','); }
+        json::format_number(buf, cw.layer_m.t0_p[i]);
+    }
+    buf.append("]}\n");
     return write_file_atomic(p[..], buf[..]);
 }
 
-// Deterministic bounded feature extractor for ticket/cone risk & shadow NN prediction.
+// Non-blocking merge counter bump (`>=25` merges triggers `tune_stale` advisory nudge).
+fn sdlc_meta_note_merge(root_dir: const u8[:]) -> bool {
+    var cw = ConsultantWeights {};
+    let _ = sdlc_meta_load_weights(root_dir, cw);
+    cw.layer_m.merges_since_tune += 1;
+    return sdlc_meta_save_weights(root_dir, cw);
+}
+
+// Shared subsystem domain classifier (zero train-serve skew between git loader and live feature extractor!).
+// Returns 5-bit mask: bit0=cpp, bit1=std, bit2=sec, bit3=tla, bit4=gpu.
+pure fn sdlc_meta_domain_mask(s: const u8[:]) -> u32 {
+    var m: u32 = 0;
+    if find_bytes(s, "src/") >= 0 || find_bytes(s, "src\\") >= 0 ||
+       find_bytes(s, ".cpp") >= 0 || find_bytes(s, ".h,") >= 0 || ends_with(s, ".h") { m |= 1; }
+    if find_bytes(s, "stdlib/") >= 0 { m |= 2; }
+    if has_ci_sub(s, "sec") || has_ci_sub(s, "http") || has_ci_sub(s, "tls") ||
+       has_ci_sub(s, "cas") || has_ci_sub(s, "auth") || has_ci_sub(s, "checks") { m |= 4; }
+    if ends_with(s, ".tla") || find_bytes(s, ".tla") >= 0 || find_bytes(s, "gfork_tla") >= 0 ||
+       find_bytes(s, "/tla/") >= 0 || find_bytes(s, "tla_") >= 0 { m |= 8; }
+    if has_ci_sub(s, "gpu") || has_ci_sub(s, "simd") { m |= 16; }
+    return m;
+}
+
+// Deterministic causal feature extractor (`54A-0-META-SIGNAL`):
+// Uses real `zstd_bpl`, `del_ratio`, and 3-step delayed `fix_ema` when available while preserving all 4
+// subsystem flags (`cpp/sec/tla/gpu`) and dropping noisy `ticket_id.len`/`prior_touches`/`dir_spread`/`branch_den`.
 fn sdlc_meta_extract_feats(ticket_id: const u8[:], cone: const u8[:], rework: i64,
-                                friction_cnt: i64, out_bpl: f64&, out_cnb: f64&, out_churn: f64&,
-                                out_feats: f64[8]&, out_mi: f64&, out_gden: f64&) {
+                           friction_cnt: i64, out_bpl: f64&, out_cnb: f64&, out_churn: f64&,
+                           out_feats: f64[8]&, out_mi: f64&, out_gden: f64&,
+                           zstd_bpl: f64 = -1.0, fix_ema: f64 = -1.0, del_ratio: f64 = 0.0) {
+    let _ = ticket_id.len;
     var n_files: i64 = if cone.len > 0 { 1 } else { 0 };
     for b in cone { if b == ',' { n_files += 1; } }
-    let has_cpp = find_bytes(cone, "src/") >= 0;
-    let has_std = find_bytes(cone, "stdlib/") >= 0;
-    let has_sec = find_bytes(cone, "sec") >= 0 || find_bytes(cone, "http") >= 0 || find_bytes(cone, "tls") >= 0 ||
-                  find_bytes(cone, "cas") >= 0 || find_bytes(cone, "checks") >= 0;
-    let has_tla = find_bytes(cone, ".tla") >= 0 || find_bytes(cone, "gfork_tla") >= 0;
-    let has_gpu = find_bytes(cone, "gpu") >= 0 || find_bytes(cone, "simd") >= 0;
-    out_bpl   = clamp(n_files * 0.12 + (if has_cpp { 0.35 } else { 0.0 }), 0.05, 1.5);
-    out_cnb   = clamp(ticket_id.len * 0.02 + (if has_std { 0.25 } else { 0.0 }), 0.05, 1.5);
-    out_churn = clamp(rework * 0.30 + friction_cnt * 0.40, 0.0, 2.0);
+    let dm = sdlc_meta_domain_mask(cone);
+    let has_cpp = (dm & 1) != 0;
+    let has_std = (dm & 2) != 0;
+    let has_sec = (dm & 4) != 0;
+    let has_tla = (dm & 8) != 0;
+    let has_gpu = (dm & 16) != 0;
+    let zb_ok = is_finite(zstd_bpl) && zstd_bpl >= 0.0;
+    let fe_ok = is_finite(fix_ema) && fix_ema >= 0.0;
+    let dr = if is_finite(del_ratio) { clamp(del_ratio, 0.0, 1.0) } else { 0.0 };
+    out_bpl = if zb_ok {
+        clamp(zstd_bpl, 0.05, 1.5)
+    } else {
+        clamp(0.15 + n_files * 0.08 + (if has_cpp { 0.35 } else { 0.0 }), 0.05, 1.5)
+    };
+    out_cnb = clamp(dr * 0.85 + (if has_std { 0.25 } else { 0.0 }) + (if n_files > 1 { 0.15 } else { 0.05 }), 0.05, 1.5);
+    out_churn = clamp(rework * 0.30 + friction_cnt * 0.40 + (if fe_ok { fix_ema * 0.90 } else { 0.0 }), 0.0, 2.0);
     out_feats[0] = out_bpl;
     out_feats[1] = out_cnb;
     out_feats[2] = out_churn;
@@ -481,9 +637,9 @@ fn sdlc_meta_extract_feats(ticket_id: const u8[:], cone: const u8[:], rework: i6
     out_feats[4] = if has_sec { 1.0 } else { 0.0 };
     out_feats[5] = if has_tla { 1.0 } else { 0.0 };
     out_feats[6] = if has_gpu { 1.0 } else { 0.0 };
-    out_feats[7] = clamp(friction_cnt * 0.5, 0.0, 1.0);
-    out_mi   = clamp(0.35 + (if has_sec { 0.30 } else { 0.0 }) + (if has_cpp { 0.25 } else { 0.0 }), 0.1, 1.5);
-    out_gden = clamp(0.25 + n_files * 0.08, 0.1, 1.5);
+    out_feats[7] = clamp(if fe_ok { fix_ema } else { friction_cnt * 0.5 }, 0.0, 1.0);
+    out_mi   = clamp(0.30 + dr * 0.35 + (if has_sec { 0.30 } else { 0.0 }) + (if has_cpp { 0.25 } else { 0.0 }), 0.1, 1.5);
+    out_gden = clamp(0.20 + dr * 0.40 + (if has_tla || has_gpu { 0.25 } else { 0.0 }), 0.1, 1.5);
 }
 
 // Monotone-Only Risk Governor (`53C-REGIMES-EPOCH-IMMUNE`): computes `effective_tier = max(req_tier, risk_tier)`.
@@ -831,6 +987,17 @@ fn sdlc_leaderboard_report(root_dir: const u8[:], what_if: const u8[:], as_json:
     return 0;
 }
 
+fn sdlc_meta_card_disagree(cw: const ConsultantWeights&, eid: const u8[:], ec: const u8[:],
+                           rework: i64, fric: i64) -> f64 {
+    if !mixview_anchor_valid(cw) { return 0.0; }
+    var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
+    var fv: f64[8] = [0.0; 8]; var mi: f64 = 0.0; var gd: f64 = 0.0;
+    sdlc_meta_extract_feats(eid, ec, rework, fric, bpl, cnb, churn, fv, mi, gd);
+    let pc = silicon_crown_predict_masked(cw.crown, fv, cw.layer_m.hp.feat_mask);
+    let pf = silicon_crown_predict_anchor(cw.crown, fv, cw.layer_m.hp.feat_mask);
+    return mixview_disagreement(cw, pc, pf);
+}
+
 // `gmem sdlc ask`: DtAci uncertainty-gated `<= 2`/phase Decision Cards + concise non-blocking Layer-M advisory!
 fn sdlc_ask_cards(root_dir: const u8[:], max_cards: i64, as_json: bool, out: u8[>..]&) -> i64 {
     out.clear();
@@ -840,19 +1007,42 @@ fn sdlc_ask_cards(root_dir: const u8[:], max_cards: i64, as_json: bool, out: u8[
     let _ = sdlc_meta_load_weights(root_dir, cw);
     let cap = clamp(max_cards, 1, 2);
     var card_idx: i64[>..] = [];
-    // Prioritize: (1) MVReg conflicts, (2) open FRICTION, (3) PROPOSED REQs awaiting human apply/drop!
+    let anchor_ok = mixview_anchor_valid(cw);
+    // Prioritize: (1) MVReg conflicts, (2) open FRICTION, (3) PROPOSED REQs (ranked by gated `AnchoredMixView` disagree!).
     for i in 0..st.entities.len {
         if card_idx.len >= cap { break; }
         let e = st.entities[i];
         if e.n_heads > 1 || sdlc_str(st, e.kind) == "FRICTION" { card_idx.push(i); }
     }
-    for i in 0..st.entities.len {
-        if card_idx.len >= cap { break; }
-        let e = st.entities[i];
-        if sdlc_str(st, e.kind) == "REQ" && sdlc_str(st, e.status) == "PROPOSED" {
+    if card_idx.len < cap {
+        var prop_idx: i64[>..] = [];
+        var prop_dis: f64[>..] = [];
+        for i in 0..st.entities.len {
+            let e = st.entities[i];
+            if sdlc_str(st, e.kind) != "REQ" || sdlc_str(st, e.status) != "PROPOSED" { continue; }
             var dup = false;
             for c in card_idx { if c == i { dup = true; break; } }
-            if !dup { card_idx.push(i); }
+            if dup { continue; }
+            let dsc = sdlc_meta_card_disagree(cw, sdlc_str(st, e.id), sdlc_str(st, e.cone), e.rework, st.open_c0_friction);
+            prop_idx.push(i);
+            prop_dis.push(dsc);
+        }
+        if anchor_ok && prop_idx.len > 1 {
+            for a in 1..prop_idx.len {
+                let ki = prop_idx[a]; let kd = prop_dis[a];
+                var b = a - 1;
+                while b >= 0 && prop_dis[b] < kd {
+                    prop_idx[b + 1] = prop_idx[b];
+                    prop_dis[b + 1] = prop_dis[b];
+                    b -= 1;
+                }
+                prop_idx[b + 1] = ki;
+                prop_dis[b + 1] = kd;
+            }
+        }
+        for pi in prop_idx {
+            if card_idx.len >= cap { break; }
+            card_idx.push(pi);
         }
     }
     if as_json {
@@ -860,6 +1050,7 @@ fn sdlc_ask_cards(root_dir: const u8[:], max_cards: i64, as_json: bool, out: u8[
                ",\"layer_m\":{\"tactic\":\"", gfork_opt::meta_tactic_name(cw.layer_m.active_tactic),
                "\",\"hp_rev\":", cw.layer_m.hp.hp_rev,
                ",\"cal_ok\":", if cw.layer_m.ood_cal_ok { "true" } else { "false" },
+               ",\"disagree_active\":", if anchor_ok { "true" } else { "false" },
                ",\"ood_auroc\":");
         json::format_number(out, cw.layer_m.ood_auroc);
         out.append(",\"ood_brier\":"); json::format_number(out, cw.layer_m.ood_brier);
@@ -870,12 +1061,15 @@ fn sdlc_ask_cards(root_dir: const u8[:], max_cards: i64, as_json: bool, out: u8[
             let e = st.entities[card_idx[k]];
             let eid = sdlc_str(st, e.id);
             let ec = sdlc_str(st, e.cone);
+            let dsc = sdlc_meta_card_disagree(cw, eid, ec, e.rework, st.open_c0_friction);
             var adv_line: u8[>..] = [];
             sdlc_meta_format_advisory(cw, eid, ec, e.rework, st.open_c0_friction, adv_line);
             format(out, "{\"n\":", k + 1, ",\"id\":");
             json::format_string(out, eid);
             out.append(",\"kind\":"); json::format_string(out, sdlc_str(st, e.kind));
             out.append(",\"title\":"); json::format_string(out, sdlc_str(st, e.title));
+            out.append(",\"disagree\":"); json::format_number(out, dsc);
+            format(out, ",\"disagree_active\":", if anchor_ok { "true" } else { "false" });
             out.append(",\"advisory\":"); json::format_string(out, adv_line[..]);
             out.append(",\"prompt\":\"apply or drop with reason\"");
             out.push('}');
@@ -896,10 +1090,17 @@ fn sdlc_ask_cards(root_dir: const u8[:], max_cards: i64, as_json: bool, out: u8[
         for k in 0..card_idx.len {
             let e = st.entities[card_idx[k]];
             let eid = sdlc_str(st, e.id);
+            let ec = sdlc_str(st, e.cone);
+            let dsc = sdlc_meta_card_disagree(cw, eid, ec, e.rework, st.open_c0_friction);
             var adv_line: u8[>..] = [];
-            sdlc_meta_format_advisory(cw, eid, sdlc_str(st, e.cone), e.rework, st.open_c0_friction, adv_line);
+            sdlc_meta_format_advisory(cw, eid, ec, e.rework, st.open_c0_friction, adv_line);
             format(out, "  [", k + 1, "] ", eid, " (", sdlc_str(st, e.kind), "/",
-                   sdlc_str(st, e.status), "): ", sdlc_str(st, e.title), "\n      ", adv_line[..], "\n");
+                   sdlc_str(st, e.status), "): ", sdlc_str(st, e.title), "\n      ", adv_line[..]);
+            if anchor_ok {
+                format(out, " disagree=", ((dsc * 100.0 + 0.5) as! i64), "%\n");
+            } else {
+                out.append(" disagree=OFF\n");
+            }
         }
     }
     return 0;
@@ -1015,6 +1216,10 @@ fn sdlc_meta_settle_post(root_dir: const u8[:], ticket_id: const u8[:], cone: co
     }
     let ok = append_episode_root_seal(root_dir, "POST", ticket_id, pk, pc, pm, oc, blame_mask, pre_hex[..], out_seal_hex);
     let hp = cw.layer_m.hp;
+    if mixview_anchor_valid(cw) {
+        let p_froz = silicon_crown_predict_anchor(cw.crown, feats, hp.feat_mask);
+        mixview_hedge_update(cw.layer_m, pc, p_froz, oc);
+    }
     ensemble_update3(cw, bpl, cnb, churn, feats, mi, gden, oc, hp, is_teach);
     let _ = sdlc_meta_save_weights(root_dir, cw);
     return ok;
@@ -1135,6 +1340,14 @@ fn sdlc_meta_format_advisory(cw: const ConsultantWeights&, ticket_id: const u8[:
     out.append(",br="); append_milli_01(out, cw.layer_m.ood_brier);
     out.append(",ece="); append_milli_01(out, cw.layer_m.ood_ece);
     format(out, ",n=", cw.layer_m.ood_n, ")");
+    if mixview_anchor_valid(cw) {
+        let p_froz = silicon_crown_predict_anchor(cw.crown, feats, fmask);
+        let p_mix = mixview_predict(cw, pc, p_froz);
+        format(out, " mix=", ((p_mix * 100.0 + 0.5) as! i64), "%");
+    }
+    if cw.layer_m.merges_since_tune >= 25 {
+        out.append(" tune_stale(run: gmem sdlc tune)");
+    }
 }
 
 // ============================================================================
@@ -1295,6 +1508,9 @@ fn sdlc_meta_load_git_episodes(git_tsv_path: const u8[:], max_commits: i64, out_
     if git_tsv_path.len == 0 || !read_file(git_tsv_path, raw) || raw.len < 8 { return 0; }
     // Pass 1: parse commits & per-commit touched file hashes in chronological order.
     var c_is_fix: bool[>..] = [];
+    var c_add: i64[>..] = [];
+    var c_del: i64[>..] = [];
+    var c_zstd_bpl: f64[>..] = [];
     var c_lines: i64[>..] = [];
     var c_files: i64[>..] = [];
     var c_has_cpp: bool[>..] = [];
@@ -1314,18 +1530,33 @@ fn sdlc_meta_load_git_episodes(git_tsv_path: const u8[:], max_commits: i64, out_
                 if max_commits > 0 && c_is_fix.len >= max_commits {
                     cur_i = -2;
                 } else {
-                    // Extract subject after 3rd tab (`COMMIT\tsha\tts\tsubj`).
+                    // Extract subject after 3rd tab (`COMMIT\tsha\tts\tsubj[\tzstd_bpl]`).
                     var tabs: i64 = 0;
                     var subj_off: i64 = ln.len;
+                    var bpl_off: i64 = -1;
                     for i in 0..ln.len {
                         if ln[i] == '\t' {
                             tabs += 1;
-                            if tabs == 3 { subj_off = i + 1; break; }
+                            if tabs == 3 { subj_off = i + 1; }
+                            else if tabs == 4 { bpl_off = i + 1; break; }
                         }
                     }
-                    let subj = if subj_off < ln.len { ln[subj_off..] } else { "" };
+                    let subj_end = if bpl_off > 0 { bpl_off - 1 } else { ln.len };
+                    let subj = if subj_off < subj_end { ln[subj_off..subj_end] } else { "" };
+                    var zbpl: f64 = -1.0;
+                    if bpl_off > 0 && bpl_off < ln.len {
+                        let bpl_s = trim(ln[bpl_off..]);
+                        if bpl_s.len > 0 {
+                            var jz = json::reader(bpl_s);
+                            let zv = json::read_number(jz);
+                            if json::finish(jz) && is_finite(zv) && zv >= 0.0 { zbpl = zv; }
+                        }
+                    }
                     cur_i = c_is_fix.len;
                     c_is_fix.push(git_subject_is_fixup(subj));
+                    c_add.push(0);
+                    c_del.push(0);
+                    c_zstd_bpl.push(zbpl);
                     c_lines.push(0);
                     c_files.push(0);
                     c_has_cpp.push(false);
@@ -1347,17 +1578,18 @@ fn sdlc_meta_load_git_episodes(git_tsv_path: const u8[:], max_commits: i64, out_
                         let del_n, ok_d = parse_int(ln[(t1 + 1)..t2]);
                         let fpath = trim(ln[(t2 + 1)..]);
                         if fpath.len > 0 {
-                            let dlines = (if ok_a { max(0, add_n) } else { 0 }) + (if ok_d { max(0, del_n) } else { 0 });
-                            c_lines[cur_i] += dlines;
+                            let an = if ok_a { max(0, add_n) } else { 0 };
+                            let dn = if ok_d { max(0, del_n) } else { 0 };
+                            c_add[cur_i] += an;
+                            c_del[cur_i] += dn;
+                            c_lines[cur_i] += an + dn;
                             c_files[cur_i] += 1;
-                            if find_bytes(fpath, "src/") >= 0 || ends_with(fpath, ".cpp") || ends_with(fpath, ".h") {
-                                c_has_cpp[cur_i] = true;
-                            }
-                            if find_bytes(fpath, "stdlib/") >= 0 { c_has_std[cur_i] = true; }
-                            if has_ci_sub(fpath, "sec") || has_ci_sub(fpath, "http") || has_ci_sub(fpath, "tls") ||
-                               has_ci_sub(fpath, "cas") || has_ci_sub(fpath, "auth") { c_has_sec[cur_i] = true; }
-                            if ends_with(fpath, ".tla") || find_bytes(fpath, "gfork_tla") >= 0 { c_has_tla[cur_i] = true; }
-                            if has_ci_sub(fpath, "gpu") || has_ci_sub(fpath, "simd") { c_has_gpu[cur_i] = true; }
+                            let dm = sdlc_meta_domain_mask(fpath);
+                            if (dm & 1) != 0 { c_has_cpp[cur_i] = true; }
+                            if (dm & 2) != 0 { c_has_std[cur_i] = true; }
+                            if (dm & 4) != 0 { c_has_sec[cur_i] = true; }
+                            if (dm & 8) != 0 { c_has_tla[cur_i] = true; }
+                            if (dm & 16) != 0 { c_has_gpu[cur_i] = true; }
                             f_hashes.push(fnv1a_64(fpath));
                             c_f_len[cur_i] += 1;
                         }
@@ -1367,26 +1599,35 @@ fn sdlc_meta_load_git_episodes(git_tsv_path: const u8[:], max_commits: i64, out_
         }
     };
 
-    // Pass 2: strictly causal feature extraction `< t` + real `Y_fix3` / fixup label!
+    // Pass 2 (`54A-0-META-SIGNAL`): strictly causal 3-step delayed `fix_ema` + `del_ratio` + real `zstd_bpl`!
+    // Drops noisy `prior_touches`/`dir_spread`/`branch_den`; preserves all 4 subsystem flags (`cpp/sec/tla/gpu`).
     let nc = c_is_fix.len;
-    var file_touches = dictionary<u64, i64> {};
-    var file_fixes   = dictionary<u64, i64> {};
+    var c_yfix3: bool[>..] = [];
+    c_yfix3.resize(nc, false);
+    var file_fix_ema = dictionary<u64, f64> {};
+    var glob_fix_ema: f64 = 0.0;
     var added: i64 = 0;
     for i in 0..nc {
-        let nf = c_files[i];
-        if nf == 0 { continue; }
-        let fo = c_f_off[i];
-        let fl = c_f_len[i];
-        var sum_touch: i64 = 0;
-        var sum_fix: i64 = 0;
-        for k in 0..fl {
-            let fh = f_hashes[fo + k];
-            sum_touch += file_touches.get(fh) ?? 0;
-            sum_fix += file_fixes.get(fh) ?? 0;
+        // Release commit `i - 4` strictly AFTER its 3-commit `Y_fix3` window `{i-3, i-2, i-1}` closed BEFORE `i` (0 lookahead!).
+        if i >= 4 {
+            let p_idx = i - 4;
+            if c_files[p_idx] > 0 {
+                let y_old: f64 = if c_yfix3[p_idx] { 1.0 } else { 0.0 };
+                glob_fix_ema = 0.70 * glob_fix_ema + 0.30 * y_old;
+                let pfo = c_f_off[p_idx];
+                let pfl = c_f_len[p_idx];
+                for k in 0..pfl {
+                    let fh = f_hashes[pfo + k];
+                    let prev_e = file_fix_ema.get(fh) ?? 0.0;
+                    let _ = insert(file_fix_ema, fh, 0.70 * prev_e + 0.30 * y_old);
+                }
+            }
         }
         // Check Y_fix3: does any touched file get edited in a fixup commit within next <= 3 commits?
+        let fo = c_f_off[i];
+        let fl = c_f_len[i];
         var y_fix3 = c_is_fix[i];
-        if !y_fix3 {
+        if !y_fix3 && fl > 0 {
             let end_j = min(nc, i + 4);
             for j in (i + 1)..end_j {
                 if !c_is_fix[j] { continue; }
@@ -1402,15 +1643,29 @@ fn sdlc_meta_load_git_episodes(git_tsv_path: const u8[:], max_commits: i64, out_
                 if y_fix3 { break; }
             }
         }
-        let avg_touch = (sum_touch as f64) / nf;
-        let avg_fix_rate = sum_fix / max(1.0, sum_touch as f64);
-        let bpl = clamp(log(1.0 + c_lines[i]) / (1.0 + nf * 0.35) * 0.20 +
-                        (if c_has_cpp[i] { 0.30 } else { 0.0 }), 0.05, 1.5);
-        let cnb = clamp(log(1.0 + nf) * 0.32 + (if c_has_std[i] { 0.25 } else { 0.0 }), 0.05, 1.5);
-        let churn = clamp(log(1.0 + avg_touch) * 0.38 + avg_fix_rate * 0.85, 0.0, 2.0);
-        let mi = clamp(0.25 + (if c_has_sec[i] { 0.30 } else { 0.0 }) + (if c_has_cpp[i] { 0.25 } else { 0.0 }) +
-                       avg_fix_rate * 0.45, 0.1, 1.5);
-        let gden = clamp(0.20 + log(1.0 + nf) * 0.28, 0.1, 1.5);
+        c_yfix3[i] = y_fix3;
+
+        let nf = c_files[i];
+        if nf == 0 { continue; }
+        var sum_ema: f64 = 0.0;
+        var hits_ema: i64 = 0;
+        for k in 0..fl {
+            let fh = f_hashes[fo + k];
+            let fe = file_fix_ema.get(fh);
+            if fe != null { sum_ema += fe; hits_ema += 1; }
+        }
+        let fix_ema = if hits_ema > 0 { sum_ema / hits_ema } else { glob_fix_ema };
+        let del_ratio = c_del[i] / max(1.0, (c_add[i] + c_del[i]) as f64);
+        let bpl = if c_zstd_bpl[i] >= 0.0 {
+            clamp(c_zstd_bpl[i], 0.05, 1.5)
+        } else {
+            clamp(log(1.0 + c_lines[i]) * 0.16 + (if c_has_cpp[i] { 0.30 } else { 0.0 }), 0.05, 1.5)
+        };
+        let cnb = clamp(del_ratio * 0.85 + (if c_has_std[i] { 0.25 } else { 0.0 }) + (if nf > 1 { 0.15 } else { 0.05 }), 0.05, 1.5);
+        let churn = clamp(fix_ema * 1.15, 0.0, 2.0);
+        let mi = clamp(0.25 + del_ratio * 0.35 + (if c_has_sec[i] { 0.30 } else { 0.0 }) +
+                       (if c_has_cpp[i] { 0.25 } else { 0.0 }) + fix_ema * 0.45, 0.1, 1.5);
+        let gden = clamp(0.20 + del_ratio * 0.40 + (if c_has_tla[i] || c_has_gpu[i] { 0.25 } else { 0.0 }), 0.1, 1.5);
         var row = EpisodeRow {
             bpl: bpl, cnb: cnb, churn: churn,
             mi: mi, gden: gden,
@@ -1426,20 +1681,9 @@ fn sdlc_meta_load_git_episodes(git_tsv_path: const u8[:], max_commits: i64, out_
         row.feats[4] = if c_has_sec[i] { 1.0 } else { 0.0 };
         row.feats[5] = if c_has_tla[i] { 1.0 } else { 0.0 };
         row.feats[6] = if c_has_gpu[i] { 1.0 } else { 0.0 };
-        row.feats[7] = clamp(avg_fix_rate, 0.0, 1.0);
+        row.feats[7] = clamp(fix_ema, 0.0, 1.0);
         out_rows.push(row);
         added += 1;
-
-        // Strictly causal history update AFTER emitting row `i`!
-        for k in 0..fl {
-            let fh = f_hashes[fo + k];
-            let nt = (file_touches.get(fh) ?? 0) + 1;
-            let _ = insert(file_touches, fh, nt);
-            if c_is_fix[i] {
-                let nfx = (file_fixes.get(fh) ?? 0) + 1;
-                let _ = insert(file_fixes, fh, nfx);
-            }
-        }
     }
     return added;
 }
@@ -1487,6 +1731,11 @@ fn sdlc_meta_load_live_episodes(root_dir: const u8[:], out_rows: EpisodeRow[>..]
     var prior_sub_fail = dictionary<u64, i64> {};
     var prior_sub_tot  = dictionary<u64, i64> {};
     var settled_clean  = dictionary<u64, i64> {};
+    var delay_y: i32[3] = [0, 0, 0];
+    var delay_sub: u64[3] = [0, 0, 0];
+    var delay_cnt: i64 = 0;
+    var live_fix_ema: f64 = 0.0;
+    var sub_fix_ema = dictionary<u64, f64> {};
     var added: i64 = 0;
     var fp: u8[>..] = [];
     var raw: u8[>..] = [];
@@ -1501,15 +1750,27 @@ fn sdlc_meta_load_live_episodes(root_dir: const u8[:], out_rows: EpisodeRow[>..]
                 var jr = json::reader(t);
                 var op: u8[>..] = []; var req_id: u8[>..] = [];
                 var verdict: u8[>..] = []; var t_tag: u8[>..] = [];
+                var ep_cone: u8[>..] = [];
                 var steer: i64 = 0;
+                var ep_bmask: i64 = 0;
+                var ep_zbpl: f64 = -1.0;
+                var ep_dr: f64 = 0.0;
                 var sc: u8[>..] = [];
                 json::each_member(jr) { k =>
                     if k == "op" { sc.clear(); op.clear(); op.append(json::read_string(jr, sc)); }
                     else if k == "req_id" { sc.clear(); req_id.clear(); req_id.append(json::read_string(jr, sc)); }
                     else if k == "verdict" { sc.clear(); verdict.clear(); verdict.append(json::read_string(jr, sc)); }
                     else if k == "teach_tag" { sc.clear(); t_tag.clear(); t_tag.append(json::read_string(jr, sc)); }
+                    else if k == "cone" { sc.clear(); ep_cone.clear(); ep_cone.append(json::read_string(jr, sc)); }
                     else if k == "steer_tier" { steer = json::read_int(jr); }
-                    else { json::skip(jr); }
+                    else if k == "blame_mask" { ep_bmask = json::read_int(jr); }
+                    else if k == "zstd_bpl" {
+                        let zv = json::read_number(jr);
+                        if is_finite(zv) && zv >= 0.0 { ep_zbpl = zv; }
+                    } else if k == "del_ratio" {
+                        let dv = json::read_number(jr);
+                        if is_finite(dv) && dv >= 0.0 { ep_dr = clamp(dv, 0.0, 1.0); }
+                    } else { json::skip(jr); }
                 };
                 if json::finish(jr) && req_id.len > 0 {
                     let is_t = steer >= 3 || t_tag.len > 0;
@@ -1529,13 +1790,17 @@ fn sdlc_meta_load_live_episodes(root_dir: const u8[:], out_rows: EpisodeRow[>..]
                             let is_fail = verdict[..] == "FAIL" || verdict[..] == "REJECTED" || verdict[..] == "KILLED" ||
                                           verdict[..] == "DROPPED" || op[..] == "friction" || op[..] == "drop" || op[..] == "kill";
                             let oc: i32 = if is_fail { 1 } else { 0 };
-                            let bmask: u32 = if op[..] == "friction" { BLAME_VERDICT } else { 0 };
+                            let bmask: u32 = if ep_bmask > 0 { ep_bmask as! u32 }
+                                             else if op[..] == "mutate_round" && is_fail { BLAME_MUTANT }
+                                             else if op[..] == "friction" { BLAME_VERDICT }
+                                             else { 0 };
 
                             // Look up strictly pre-outcome entity metadata (`cone`, `title`) from SdlcState —
                             // NEVER use `op` or episode `stage="drop"` (zero target-proxy leakage!).
                             var real_cone: u8[>..] = [];
                             var real_title: u8[>..] = [];
-                            if has_sdlc {
+                            if ep_cone.len > 0 { real_cone.append(ep_cone[..]); }
+                            if has_sdlc && real_cone.len == 0 {
                                 let first_c = find_byte(req_id[..], ',');
                                 let lookup_id: const u8[:] = if first_c > 0 { trim(req_id[..first_c]) } else { req_id[..] };
                                 let eidx = sdlc_find_entity(sdlc_st, lookup_id);
@@ -1559,14 +1824,16 @@ fn sdlc_meta_load_live_episodes(root_dir: const u8[:], out_rows: EpisodeRow[>..]
                             let sub_f: i64 = prior_sub_fail.get(sub_id) ?? 0;
                             let sub_t: i64 = prior_sub_tot.get(sub_id) ?? 0;
                             let sub_rate = (sub_f as f64) / max(1.0, sub_t as f64);
+                            let caus_ema = sub_fix_ema.get(sub_id) ?? live_fix_ema;
 
                             var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
                             var feats: f64[8] = [0.0; 8];
                             var mi: f64 = 0.0; var gden: f64 = 0.0;
-                            sdlc_meta_extract_feats(req_id[..], feat_src, pr_rw, pr_fr, bpl, cnb, churn, feats, mi, gden);
+                            sdlc_meta_extract_feats(req_id[..], feat_src, pr_rw, pr_fr, bpl, cnb, churn, feats, mi, gden,
+                                                    ep_zbpl, caus_ema, ep_dr);
                             // Feature 7 carries strictly causal prior friction + causal subsystem prior failure rate!
-                            feats[7] = clamp(feats[7] + sub_rate * 0.85, 0.0, 1.0);
-                            if pr_rw == 0 && pr_fr == 0 {
+                            feats[7] = clamp(feats[7] + sub_rate * 0.65, 0.0, 1.0);
+                            if pr_rw == 0 && pr_fr == 0 && caus_ema <= 0.0 {
                                 churn = clamp(sub_rate * 0.75, 0.0, 2.0);
                                 feats[2] = churn;
                             }
@@ -1590,6 +1857,18 @@ fn sdlc_meta_load_live_episodes(root_dir: const u8[:], out_rows: EpisodeRow[>..]
                             if op[..] == "friction" { let _ = insert(prior_fric, tk_h, pr_fr + 1); }
                             let _ = insert(prior_sub_tot, sub_id, sub_t + 1);
                             if is_fail { let _ = insert(prior_sub_fail, sub_id, sub_f + 1); }
+                            // 3-step delayed live `fix_ema` ring release!
+                            let rslot = (delay_cnt % 3) as i64;
+                            if delay_cnt >= 3 {
+                                let dy = delay_y[rslot] as f64;
+                                let dsub = delay_sub[rslot];
+                                live_fix_ema = 0.70 * live_fix_ema + 0.30 * dy;
+                                let prev_se = sub_fix_ema.get(dsub) ?? 0.0;
+                                let _ = insert(sub_fix_ema, dsub, 0.70 * prev_se + 0.30 * dy);
+                            }
+                            delay_y[rslot] = oc;
+                            delay_sub[rslot] = sub_id;
+                            delay_cnt += 1;
                         }
                     }
                 }
@@ -1842,9 +2121,12 @@ fn sdlc_meta_eval_tactic(rows: const EpisodeRow[:], tactic_id: i32, hp: const Me
     var lgg = SymbolicLgg64 {};
 
     var preds: f64[>..] = [];
+    var fpreds: f64[>..] = [];
     var labels: i32[>..] = [];
     preds.resize(n_eval, 0.5);
+    fpreds.resize(n_eval, 0.5);
     labels.resize(n_eval, 0);
+    var anchor_captured = false;
 
     // Compact parameter byte footprints + BIC/MDL complexity penalty `(k/2)*log2(n_eval)` bits.
     var mbytes: i64 = 96;
@@ -1881,16 +2163,36 @@ fn sdlc_meta_eval_tactic(rows: const EpisodeRow[:], tactic_id: i32, hp: const Me
     var blk_cnt: i64[16] = [0; 16];
     var blk_mdl: f64[16] = [0.0; 16];
 
+    var frozen_w: f32[8] = [0.0; 8];
+    var frozen_bias: f32 = 0.0;
     for i in 0..n {
+        if i == es_idx && es_idx > 0 && !anchor_captured && tactic_id == gfork_opt::META_TACTIC_LINEAR_LOO {
+            for d in 0..8 {
+                cw.crown.anchor_w[d] = cw.crown.w[d];
+                frozen_w[d] = cw.crown.w[d];
+            }
+            cw.crown.anchor_bias = cw.crown.bias;
+            frozen_bias = cw.crown.bias;
+            anchor_captured = true;
+        }
         let r = rows[i];
         for d in 0..8 {
             masked_x[d] = if (hp.feat_mask & ((1 as u32) << (d as u32))) != 0 { r.feats[d] } else { 0.0 };
         }
         // 1. PRE prediction strictly BEFORE observing `r.label` (and before releasing `rows[i-3]` whose `Y_fix3` depends on `i`!)
         var p: f64 = 0.5;
+        var pc_i: f64 = 0.5;
+        var pf_i: f64 = 0.5;
         if tactic_id == gfork_opt::META_TACTIC_LINEAR_LOO {
             let pk, pc, pm = ensemble_predict3(cw, r.bpl, r.cnb, r.churn, r.feats, r.mi, r.gden, hp.feat_mask);
-            p = (pk + pc + pm) / 3.0;
+            pc_i = pc;
+            pf_i = if anchor_captured {
+                silicon_crown_predict_raw(frozen_w, frozen_bias, r.feats, hp.feat_mask)
+            } else {
+                silicon_crown_predict_anchor(cw.crown, r.feats, hp.feat_mask)
+            };
+            let pc_eff = if anchor_captured { mixview_predict(cw, pc, pf_i) } else { pc };
+            p = (pk + pc_eff + pm) / 3.0;
         } else if tactic_id == gfork_opt::META_TACTIC_RFF_GP_MDL {
             if n_causal < 4 { p = (pos_causal + 1.0) / (n_causal + 2.0); }
             else {
@@ -1911,6 +2213,7 @@ fn sdlc_meta_eval_tactic(rows: const EpisodeRow[:], tactic_id: i32, hp: const Me
             let y = r.label as f64;
             let p_base = (pos_causal + 1.0) / (n_causal + 2.0);
             preds[ei] = p;
+            fpreds[ei] = pf_i;
             labels[ei] = r.label;
             let br = (p - y) * (p - y);
             brier_sum += br;
@@ -1939,11 +2242,19 @@ fn sdlc_meta_eval_tactic(rows: const EpisodeRow[:], tactic_id: i32, hp: const Me
             let rd = rows[i - 3];
             n_causal += 1;
             if rd.label != 0 { pos_causal += 1; }
+            if tactic_id == gfork_opt::META_TACTIC_LINEAR_LOO && anchor_captured && (i - 3) >= es_idx {
+                let pc_d = silicon_crown_predict_masked(cw.crown, rd.feats, hp.feat_mask);
+                let pf_d = silicon_crown_predict_raw(frozen_w, frozen_bias, rd.feats, hp.feat_mask);
+                mixview_hedge_update(cw.layer_m, pc_d, pf_d, rd.label);
+            }
             apply_tactic_update(rd, tactic_id, hp, cw, rff, mlp, lgg, masked_x);
         }
         if r.source != 2 {
             n_causal += 1;
             if r.label != 0 { pos_causal += 1; }
+            if tactic_id == gfork_opt::META_TACTIC_LINEAR_LOO && anchor_captured && i >= es_idx {
+                mixview_hedge_update(cw.layer_m, pc_i, pf_i, r.label);
+            }
             apply_tactic_update(r, tactic_id, hp, cw, rff, mlp, lgg, masked_x);
         }
         if tactic_id == gfork_opt::META_TACTIC_SEPCMA_TRM && ((i + 1) % 16) == 0 && i >= 19 {
@@ -2059,6 +2370,10 @@ fn sdlc_meta_eval_tactic(rows: const EpisodeRow[:], tactic_id: i32, hp: const Me
         cw.layer_m.ood_mag_savi = out_m.mag_savi_w;
         cw.layer_m.ood_mdl_gain = out_m.net_mdl_gain_bits;
         cw.layer_m.ood_cal_ok = n_eval >= 20 && out_m.ece <= 0.12 && out_m.auroc >= 0.55;
+        if tactic_id == gfork_opt::META_TACTIC_LINEAR_LOO && anchor_captured {
+            cw.layer_m.frozen_schema_ver = META_FEAT_SCHEMA_VER;
+            cw.layer_m.frozen_auroc = compute_auroc(fpreds[..], labels[..]);
+        }
         out_cw = cw;
     }
 }
@@ -2263,6 +2578,8 @@ fn sdlc_meta_tune_report(root_dir: const u8[:], git_tsv_path: const u8[:], as_js
     final_cw.layer_m.ood_mag_savi = served_m.mag_savi_w;
     final_cw.layer_m.ood_mdl_gain = win_m.net_mdl_gain_bits;
     final_cw.layer_m.ood_cal_ok = served_m.n_eval >= 20 && served_m.ece <= 0.12 && served_m.auroc >= 0.55;
+    final_cw.layer_m.merges_since_tune = 0;
+    for s in 0..6 { final_cw.layer_m.t0_p[s] = prev_cw.layer_m.t0_p[s]; }
     let _ = sdlc_meta_save_weights(root_dir, final_cw);
 
     if as_json {
@@ -2344,6 +2661,11 @@ fn sdlc_meta_replay_episodes(root_dir: const u8[:], as_json: bool, out: u8[>..]&
     cw.crown.tau_f = hp.tau_f as! f32;
     cw.layer_m = if has_prev { prev_cw.layer_m } else { LayerMState {} };
     cw.layer_m.hp = hp;
+    // Reset anchor validity after weight reset so untrained defaults never bypass `mixview_anchor_valid`!
+    cw.layer_m.frozen_schema_ver = 0;
+    cw.layer_m.frozen_auroc = 0.5;
+    cw.layer_m.mix_w_adapt = 0.50;
+    cw.layer_m.mix_w_frozen = 0.50;
 
     var mmr = blake3::CompactMmr {};
     blake3::mmr_init(mmr);

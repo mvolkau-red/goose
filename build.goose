@@ -122,7 +122,7 @@ if step_name == "cli-tools" {
         "packages/gfork_search/code_features.goose",
     ];
 
-    let gmem_deps: (const u8[:])[8] = [
+    let gmem_deps: (const u8[:])[14] = [
         "packages/gfork_mem/gfork_mem.goose",
         "packages/gfork_mem/mem_store.goose",
         "packages/gfork_mem/sync.goose",
@@ -131,6 +131,12 @@ if step_name == "cli-tools" {
         "packages/gfork_mem/sketch.goose",
         "packages/gfork_mem/sem_merge.goose",
         "packages/gfork_mem/sdlc.goose",
+        "packages/gfork_mem/sdlc_sm.goose",
+        "packages/gfork_mem/sdlc_meta.goose",
+        "packages/gfork_opt/gfork_opt.goose",
+        "packages/gfork_opt/mobo.goose",
+        "packages/gfork_opt/savi.goose",
+        "docs/agents.md",
     ];
 
     var cli_dag = build::Dag {};

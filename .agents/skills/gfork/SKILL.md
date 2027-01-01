@@ -41,6 +41,7 @@ Always pair this skill with [ponytails](../ponytails/SKILL.md) and [gfork-cli](.
 
 ### 3. Implement & Dogfood
 - Claim ticket via `gmem sdlc claim <id>` (respecting TOC WIP rope & disjoint cones); dogfood `gmem` + 5 CLIs (`gfork-cli` skill).
+- **Advisory Triage Cue (0% blocking)**: When `gmem wake`/`claim` reports `risk>=35%` with `cal=OK`, front-load `--tier=2` checks, invariants, and targeted mutants on the cited `attr=` subsystem.
 - **Fast Sound Inner Loop**: Follow the universal `goose check` / parallel `goose test` / `goose doc` rules in [gfork-cli](../gfork-cli/SKILL.md) §4. For C++ passes, build `--target goose` (skips the ~113s `goose_lsp_test` TU until Final Gate) in `build_win_fast/` (`-O1 -DNDEBUG`, `GOOSE_BUILD_LSP_TESTS=OFF`, shared `ccache`; see `.gfork/local/machine.md`) and reserve `build_win/` (`-O3`) + `goose_lsp_test` for the Final Gate.
 - Add focused tests (`test/phase<N>_verify.goose` propagating `exit(rc)`) testing both positive and negative/fail-closed guards.
 - Update `docs/design/*.tla` + `test/tla_ci.goose` for protocol changes and `tree-sitter/grammar.js` for syntax changes.
