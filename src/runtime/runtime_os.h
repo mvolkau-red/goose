@@ -1,12 +1,12 @@
-/* Goose runtime: the OS primitives behind stdlib/os.goose (spec §7.10),
+/* Goose runtime: the OS primitives behind stdlib/os.goose (spec В§7.10),
    and std's slice_pool's span tree, as runtime_ext.h declares them, which
    this follows. */
 
+#include <errno.h>
 #include <limits.h>
 #include <time.h>
 #include <sys/stat.h>
 #ifndef _WIN32
-#include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -1729,7 +1729,11 @@ static void gs_os_ignore_sigpipe_once(void) {
 static int gs_os_is_epipe_err(void) {
 #if defined(_WIN32)
     DWORD e = GetLastError();
+#ifdef EPIPE
     return (e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA || errno == EPIPE);
+#else
+    return (e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA);
+#endif
 #elif !defined(__wasi__) && !defined(__wasm__)
     return (errno == EPIPE);
 #else

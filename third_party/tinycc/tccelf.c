@@ -2418,7 +2418,7 @@ static ElfW(Phdr) *update_phdr(ElfW(Phdr) *ph, int type, Section *s, addr_t addr
 static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
 {
     Section *s;
-    addr_t addr, tmp, align, s_align, base;
+    addr_t addr, tmp, align, s_align, base, tbss_off = 0;
     ElfW(Phdr) *ph = NULL, *ph2;
     int i, f, n, phnum, phfill;
     int file_offset;
@@ -2487,6 +2487,24 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
             continue;
         }
 
+        if ((s->sh_flags & SHF_TLS) && s->sh_type == SHT_NOBITS) {
+            if (!(f & SHF_TLS)) {
+                s->sh_offset = file_offset;
+                s->sh_addr = addr + tbss_off;
+                continue;
+            }
+            if (!(f & SHFX_NEWPH)) {
+                tmp = (addr + tbss_off + align) & ~align;
+                s->sh_offset = file_offset;
+                s->sh_addr = tmp;
+                tbss_off = (tmp + s->sh_size) - addr;
+                ph2 = update_phdr(&d->phdr[d->tls], PT_TLS, s, addr + tbss_off, file_offset);
+                s1->tls_start = ph2->p_vaddr;
+                s1->tls_end = s1->tls_start + ph2->p_memsz + (-ph2->p_memsz & (ph2->p_align - 1));
+                continue;
+            }
+        }
+
         if ((f & SHFX_NEWPH) && n) {
             /* different rwx section flags */
             if (s1->output_format == TCC_OUTPUT_FORMAT_ELF) {
@@ -2506,7 +2524,10 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         s->sh_addr = addr;
 
         //printf("%d : %08x %08x %04x %03x %s %d\n", n, (int)file_offset, (int)addr, (int)s->sh_size, s->sh_type, s->name, align + 1);
-        addr += s->sh_size;
+        if ((f & SHF_TLS) && s->sh_type == SHT_NOBITS)
+            tbss_off = s->sh_size;
+        else
+            addr += s->sh_size;
         if (s->sh_type != SHT_NOBITS)
             file_offset += s->sh_size;
 
@@ -2536,9 +2557,7 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
             ph2->p_align = 1;
         }
         if (f & SHF_TLS) {
-            ph2 = update_phdr(&d->phdr[d->tls], PT_TLS, s, addr, file_offset);
-            if (s->sh_type == SHT_NOBITS)
-                addr -= s->sh_size;
+            ph2 = update_phdr(&d->phdr[d->tls], PT_TLS, s, addr + tbss_off, file_offset);
             /* for xxx-link.c:relocate() */
             s1->tls_start = ph2->p_vaddr;
             s1->tls_end = s1->tls_start + ph2->p_memsz + (-ph2->p_memsz & (ph2->p_align - 1));

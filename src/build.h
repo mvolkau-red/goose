@@ -986,40 +986,54 @@ inline string TccRuntimeObject(const string &tcc_libpath, bool debug, string *er
 // Reuses any already-built native-host ELF runtime object for this Goose version
 // on Linux so `goose build --fast` avoids spawning `cc --version` when cached.
 inline string FindCachedLinuxRuntimeObject(bool debug) {
-    auto root = cat(GooseHome(), "/build/runtime/", RuntimeVersion());
-    std::error_code ec;
-    if (!filesystem::is_directory(filesystem::path(root), ec)) return "";
-    string suffix = debug ? "-debug" : "-release";
 #if defined(__x86_64__)
     constexpr uint16_t kHostMachine = 62;   // EM_X86_64
 #elif defined(__aarch64__)
     constexpr uint16_t kHostMachine = 183;  // EM_AARCH64
+#elif defined(__riscv) && __riscv_xlen == 64
+    constexpr uint16_t kHostMachine = 243;  // EM_RISCV
 #else
-    constexpr uint16_t kHostMachine = 0;
+    return "";
 #endif
+    auto root = cat(GooseHome(), "/build/runtime/", RuntimeVersion());
+    std::error_code ec;
+    if (!filesystem::is_directory(filesystem::path(root), ec)) return "";
     auto is_native_elf = [&](const string &p) -> bool {
         FILE *f = fopen(p.c_str(), "rb");
         if (!f) return false;
         unsigned char hdr[20] = {};
         bool ok = fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
                   hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
-                  hdr[4] == 2 && hdr[5] == 1;   // ELFCLASS64, ELFDATA2LSB
+                  hdr[4] == 2 && hdr[5] == 1 &&         // ELFCLASS64, ELFDATA2LSB
+                  hdr[16] == 1 && hdr[17] == 0;         // ET_REL
         fclose(f);
         if (!ok) return false;
         uint16_t mach = (uint16_t)(hdr[18] | ((uint16_t)hdr[19] << 8));
-        return kHostMachine == 0 || mach == kHostMachine;
+        return mach == kHostMachine;
     };
+    auto has_suffix = [](const string &s, string_view suf) {
+        return s.size() > suf.size() &&
+               s.compare(s.size() - suf.size(), suf.size(), suf.data(), suf.size()) == 0;
+    };
+    string fallback;
     for (auto &ent : filesystem::directory_iterator(filesystem::path(root), ec)) {
         if (!ent.is_directory(ec)) continue;
         auto name = ent.path().filename().string();
-        if (name.size() > suffix.size() &&
-            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 &&
-            name.rfind("tcc-", 0) != 0) {
-            auto cand = cat(ent.path().string(), "/goose_runtime.o");
-            if (is_native_elf(cand)) return cand;
-        }
+        if (name.rfind("tcc-", 0) == 0) continue;
+        #ifdef __GLIBC__
+            if (name.find("-musl") != string::npos || name.find("-android") != string::npos) continue;
+        #else
+            if (name.find("-gnu") != string::npos || name.find("-android") != string::npos) continue;
+        #endif
+        bool preferred = debug ? has_suffix(name, "-debug") : has_suffix(name, "-O3");
+        bool secondary = !debug && fallback.empty() && has_suffix(name, "-release");
+        if (!preferred && !secondary) continue;
+        auto cand = cat(ent.path().string(), "/goose_runtime.o");
+        if (!is_native_elf(cand)) continue;
+        if (preferred) return cand;
+        fallback = std::move(cand);
     }
-    return "";
+    return fallback;
 }
 
 struct BuildTimings {
@@ -1191,11 +1205,15 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
             rtobj = FindCachedLinuxRuntimeObject(opts.debug);
             if (rtobj.empty()) {
                 if (!ensure_tc()) return 1;
-                // CP-151: Compile the cached Linux `--fast` runtime at `-O3` (`fast=false, release=!debug`)
-                // so TinyCC `--fast` links full-speed AVX2 `GS_API` kernels with zero warm-rebuild cost.
-                BuildOptions rt_opts = opts;
-                rt_opts.fast = false;
+                // CP-151: Compile the cached Linux `--fast` runtime at `-O3` (`lto=off`, `release=!debug`)
+                // so TinyCC `--fast` links full-speed native ELF AVX2 `GS_API` kernels with zero warm-rebuild cost.
+                BuildOptions rt_opts;
+                rt_opts.debug = opts.debug;
+                rt_opts.verbose = opts.verbose;
+                rt_opts.dryrun = opts.dryrun;
+                rt_opts.target = opts.target;
                 rt_opts.release = !opts.debug;
+                rt_opts.lto = "off";
                 Builder b { tc, rt_opts, msgs };
                 rtobj = RuntimeObject(b);
             }

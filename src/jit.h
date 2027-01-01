@@ -314,6 +314,11 @@ inline bool CompileJitExecutable(const string &csrc, const vector<string> &extra
         bool ok = tcc_set_output_type(s, TCC_OUTPUT_EXE) == 0 &&
                   tcc_add_file(s, cat(crtdir, "/crt1.o").c_str()) == 0 &&
                   tcc_add_file(s, cat(crtdir, "/crti.o").c_str()) == 0;
+        // GCC/Clang-compiled runtime.o may reference __dso_handle (normally from crtbegin.o).
+        // Compile without DWARF CU emission so -g1dwarf debug_aranges stays clean.
+        if (ok && debug) tcc_set_options(s, "-g0");
+        if (ok) ok = tcc_compile_string(s, "__attribute__((weak)) void *__dso_handle = (void *)0;\n") == 0;
+        if (ok && debug) tcc_set_options(s, "-g1dwarf");
         if (ok && !csrc.empty()) ok = tcc_compile_string(s, csrc.c_str()) == 0;
         if (ok) {
             for (auto &obj : extra_objs) {
