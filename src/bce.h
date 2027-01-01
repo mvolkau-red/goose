@@ -1050,13 +1050,7 @@ struct BCE {
             auto [k, u] = StorageAt(n);
             return UltTarget(k, u);
         };
-        auto a = target(x), b = target(y);
-        if (a.kind == TG_NONE || b.kind == TG_NONE) return true;
-        if (a.kind == TG_OPAQUE || b.kind == TG_OPAQUE) return false;
-        if (a.kind == TG_CLASS && b.kind == TG_CLASS) return ClassesApart(a.v, b.v);
-        if (a.kind == TG_CLASS) std::swap(a, b);
-        if (b.kind == TG_CLASS) return a.kind == TG_OWN && ownclasses.count(b.v);
-        return a.v != b.v;
+        return TargetsApart(target(x), target(y));
     }
 
     // ------------------------------------------------------------------
@@ -3113,6 +3107,15 @@ struct BCE {
         if (k == UK_STATIC) return { TG_NONE };
         if (k == UK_OWNED) return OwnerTarget(u);
         return u ? Target { TG_CLASS, u } : Target { TG_OPAQUE };
+    }
+
+    bool TargetsApart(Target a, Target b) {
+        if (a.kind == TG_NONE || b.kind == TG_NONE) return true;
+        if (a.kind == TG_OPAQUE || b.kind == TG_OPAQUE) return false;
+        if (a.kind == TG_CLASS && b.kind == TG_CLASS) return ClassesApart(a.v, b.v);
+        if (a.kind == TG_CLASS) std::swap(a, b);
+        if (b.kind == TG_CLASS) return a.kind == TG_OWN && ownclasses.count(b.v);
+        return a.v != b.v;
     }
 
     // A receiver or lvalue chain, followed down through fields and elements
@@ -5961,44 +5964,132 @@ struct BCE {
         flow.excluded.push_back({ x.b, lo.b, c });
     }
     // ------------------------------------------------------------------
-    // Speculation probes (Binary::specidx).
+    // Speculation probes (Binary::specidx & generalized IfExpr load speculation).
 
-    bool probing = false;       // Walking a right operand for ProbeRight.
+    bool probing = false;       // Walking an expression for ProbeExpr.
     bool probefail = false;     // A bounds check in it did not hold.
+    int par_depth = 0;          // Enclosing `par for` nesting depth (!in_par_write guard).
+    bool par_opaque_write = false;
+    vector<Target> par_written;
+    unordered_set<const IfExpr *> spec_if_failed;
 
-    // A right operand worth probing: operators, variables, fields, elements,
-    // casts and constants only, with an index among them. Walking these
-    // changes nothing but the flow and the memo of derived terms.
-    static bool ProbeShape(Node *n, bool &index) {
-        if (Is<Index>(n)) index = true;
-        else if (!Is<Binary>(n) && !Is<Unary>(n) && !Is<Ident>(n) && !Is<Dot>(n) &&
-                 !Is<AsCast>(n) && !Is<IntLit>(n) && !Is<FltLit>(n) && !Is<BoolLit>(n) &&
-                 !Is<NullLit>(n))
+    void CollectParWrites(Node *n) {
+        if (!n || par_opaque_write) return;
+        auto note_lval = [&](Node *lval) {
+            auto [k, u] = StorageAt(lval);
+            auto tg = UltTarget(k, u);
+            if (tg.kind == TG_OPAQUE) { par_opaque_write = true; return; }
+            if (tg.kind != TG_NONE) par_written.push_back(tg);
+        };
+        if (auto a = Is<Assign>(n)) note_lval(a->lval);
+        else if (auto ic = Is<IncDec>(n)) note_lval(ic->lval);
+        else if (auto cl = Is<Call>(n)) {
+            bool ro = cl->builtin >= 0
+                          ? !(builtindefs[cl->builtin].flags & (BF_WRITE | BF_OUTARG)) &&
+                                cl->builtin != B_CT_CSWAP && cl->builtin != B_RESUME && !cl->defaultinit
+                          : !cl->fvbody && cl->dispatch.empty() && cl->spec && cl->spec->sf->ispure;
+            if (!ro) { par_opaque_write = true; return; }
+        }
+        RunChildren(n, [&](Node *ch) { CollectParWrites(ch); });
+    }
+
+    bool ReadsParWritten(Node *n) {
+        if (par_depth <= 0 || !n) return false;
+        if (par_opaque_write) return true;
+        if (par_written.empty()) return false;
+        bool bad = false;
+        auto conflicts = [&](Target t) {
+            for (auto &w : par_written) if (!TargetsApart(t, w)) return true;
+            return false;
+        };
+        function<void(Node *)> scan = [&](Node *x) {
+            if (!x || bad) return;
+            if (auto ix = Is<Index>(x)) {
+                auto [k, u] = StorageAt(ix->obj);
+                if (conflicts(UltTarget(k, u))) { bad = true; return; }
+                scan(ix->obj);
+                scan(ix->idx);
+                return;
+            }
+            if (auto d = Is<Dot>(x)) {
+                if (ReadsStoredRef(d)) { bad = true; return; }
+                auto [k, u] = StorageAt(d);
+                if (conflicts(UltTarget(k, u))) { bad = true; return; }
+                scan(d->obj);
+                return;
+            }
+            if (auto id = Is<Ident>(x)) {
+                auto v = id->vdef;
+                if (!v) return;
+                bool is_mem = v->isglobal || addrof.count(v) ||
+                              (v->type && (v->type->kind == TY_REF || v->type->kind == TY_SLICE));
+                if (is_mem) {
+                    auto [k, u] = UltOf(v);
+                    if (conflicts(UltTarget(k, u))) { bad = true; return; }
+                } else {
+                    for (auto &w : par_written)
+                        if ((w.kind == TG_OWN || w.kind == TG_VAR) && w.v == v) {
+                            bad = true;
+                            return;
+                        }
+                }
+                return;
+            }
+            RunChildren(x, scan);
+        };
+        scan(n);
+        return bad;
+    }
+
+    // An expression worth probing: operators, variables, fields, elements,
+    // casts and constants only. `index` records an `Index` read; `checked` also
+    // includes checked `AsCast` to an `index(a)`/`bound(a)` type.
+    static bool ProbeShape(Node *n, bool &index, bool &checked) {
+        if (Is<Index>(n)) { index = true; checked = true; }
+        else if (auto ac = Is<AsCast>(n)) {
+            if (ac->totype && ac->totype->ix) checked = true;
+        } else if (!Is<Binary>(n) && !Is<Unary>(n) && !Is<Ident>(n) && !Is<Dot>(n) &&
+                   !Is<IntLit>(n) && !Is<FltLit>(n) && !Is<BoolLit>(n) && !Is<NullLit>(n))
             return false;
         auto ok = true;
-        n->Children([&](Node *ch) { ok = ok && ProbeShape(ch, index); });
+        n->Children([&](Node *ch) { ok = ok && ProbeShape(ch, index, checked); });
         return ok;
     }
 
-    // Whether every bounds check in the right operand of && or || holds in
-    // the state after the left operand, without the facts the left
-    // establishes or those of a && or || nested in the right operand, whose
-    // own right operands codegen may evaluate unconditionally too. The walk
-    // judges nothing for the program and leaves the state as it was.
-    void ProbeRight(Binary *bn) {
-        auto index = false;
-        if (!ProbeShape(bn->right, index) || !index) return;
+    // Generalized pre-branch speculation probe (`54A-CG-SPMD-BCE-SPEC`):
+    // Returns +1 if `e` fits `ProbeShape` and every bounds/index-cast check in `e`
+    // holds in the current flow state (without branch/short-circuit facts), -1 if a
+    // check failed, or 0 if `e` does not fit `ProbeShape`.
+    int8_t ProbeExpr(Node *e, bool &index) {
+        index = false;
+        bool checked = false;
+        if (!e || !ProbeShape(e, index, checked)) return 0;
+        if (!checked) return 1;
         auto savedflow = flow;
         auto savedderived = derived;
         auto savedslicelen = slicelen;
         probing = true;
         probefail = false;
-        Walk(bn->right);
+        Walk(e);
         probing = false;
         flow = std::move(savedflow);
         derived = std::move(savedderived);
         slicelen = savedslicelen;
-        bn->specidx = probefail || bn->specidx < 0 ? -1 : 1;
+        return probefail ? -1 : 1;
+    }
+
+    // Whether every bounds check in the right operand of && or || holds in
+    // the state after the left operand, without the facts the left establishes.
+    void ProbeRight(Binary *bn) {
+        auto index = false;
+        if (ReadsParWritten(bn->right)) {
+            bool chk = false;
+            if (ProbeShape(bn->right, index, chk) && index) bn->specidx = -1;
+            return;
+        }
+        auto r = ProbeExpr(bn->right, index);
+        if (!r || !index) return;
+        bn->specidx = r < 0 || bn->specidx < 0 ? -1 : 1;
     }
 
     // ------------------------------------------------------------------
@@ -7743,6 +7834,24 @@ GOOSE_IMPL bool IfExpr::BceWalk(BCE &b) {
         return true;
     }
     auto killfree = !b.HasKillEffects(cond);
+    // Generalized pre-branch load speculation (`54A-CG-SPMD-BCE-SPEC`):
+    // Probe both arms on the pre-branch flow (before `CondFacts`) with read-only `cond`
+    // and `!ReadsParWritten` race guard. Reuses `IfExpr::nobc` (otherwise unused when `contract == 0`).
+    if (contract == 0 && !flat && elseb && b.mode == BCE::M_JUDGE && !b.probing) {
+        Node *te = thenb && thenb->stmts.empty() ? thenb->tail : nullptr;
+        Node *ee = nullptr;
+        if (auto eb = Is<Block>(elseb)) { if (eb->stmts.empty()) ee = eb->tail; }
+        else ee = elseb;
+        bool ok = false;
+        if (te && ee && killfree && !b.ReadsParWritten(te) && !b.ReadsParWritten(ee)) {
+            bool ti = false, ei = false;
+            auto tr = b.ProbeExpr(te, ti);
+            auto er = b.ProbeExpr(ee, ei);
+            ok = (ti || ei) && tr > 0 && er > 0;
+        }
+        if (ok && !b.spec_if_failed.count(this)) nobc = true;
+        else { nobc = false; b.spec_if_failed.insert(this); }
+    }
     // Both outcomes are read here, before a write in the first branch
     // advances the generation the condition's terms are good for.
     auto base = b.flow;
@@ -8141,9 +8250,21 @@ GOOSE_IMPL bool ForLoop::BceWalk(BCE &b) {
     if ((iterkind == IK_RANGE || iterkind == IK_COUNT) && idxdef)
         b.AddFactB(BCE::Zero(), b.VarBase(idxdef), 0);
     b.mono_epoch++;
+    bool is_par = (par & PF_PAR) != 0 && b.mode == BCE::M_JUDGE;
+    auto saved_par_opaque = b.par_opaque_write;
+    size_t saved_par_written_sz = b.par_written.size();
+    if (is_par) {
+        b.par_depth++;
+        b.CollectParWrites(body);
+    }
     if (lanes) b.OpenLanes(this, lanecands, laneinside, iv);
     b.Walk(body);
     if (lanes) b.lanerecs.pop_back();
+    if (is_par) {
+        b.par_depth--;
+        b.par_opaque_write = saved_par_opaque;
+        b.par_written.resize(saved_par_written_sz);
+    }
     b.mono_epoch++;
     b.JudgeLoop(this);
     b.flow = std::move(exitf);

@@ -37,9 +37,11 @@ GOOSE_IMPL const CodeGen::ColInfo &CodeGen::Cols(TypeExpr *row) {
 }
 
 // Column k's address, given column 0's (128-byte aligned by gs_cols_place).
+// Guarded on non-null base for k >= 1 so empty SOA arrays (`base == NULL`, `len == 0`) never deref `NULL - 8k`.
 GOOSE_IMPL string CodeGen::ColPtr(const string &base, int k) {
     if (k == 0) return cat("((uint8_t *)GS_ASSUME_ALIGNED((", base, "), 128))");
-    return cat("((uint8_t *)GS_ASSUME_ALIGNED((*(uint8_t **)((uint8_t *)(", base, ") - ", 8 * k, ")), 128))");
+    return cat("((", base, ") ? (uint8_t *)GS_ASSUME_ALIGNED((*(uint8_t **)((uint8_t *)(", base, ") - ", 8 * k,
+               ")), 128) : (uint8_t *)0)");
 }
 
 // Field f of the row at index `ix`, as a C lvalue in its column.
@@ -214,7 +216,10 @@ GOOSE_IMPL string CodeGen::GenColumn(Dot *d) {
     L("int64_t ", len, " = ", v.len, ";");
     auto ft = SI(row)->ftypes[d->colidx];
     auto sct = CT(d->exprtype), ect = CT(ft);
-    L(sct, " ", t, " = { (", ect, " *)(", ColPtr(cb, ci.idx[d->colidx]), "), ", len, " };");
+    auto colk = ci.idx[d->colidx];
+    auto cptr = colk == 0 ? cat("(", ect, " *)(", ColPtr(cb, 0), ")")
+                          : cat("((", len, ") > 0 ? (", ect, " *)(", ColPtr(cb, colk), ") : (", ect, " *)0)");
+    L(sct, " ", t, " = { ", cptr, ", ", len, " };");
     return t;
 }
 

@@ -546,6 +546,34 @@ GOOSE_IMPL void Block::CgAny(CodeGen &cg, const Dst &d) {
 GOOSE_IMPL void IfExpr::CgAny(CodeGen &cg, const Dst &d) {
     if (lowered) { lowered->CgAny(cg, d); return; }
     if (contract == 1 && nobc && !cg.ast.propmode) return;
+    // Generalized pre-branch load speculation (`54A-CG-SPMD-BCE-SPEC`):
+    // When BCE's `ProbeExpr` proved every bounds check in both arms holds in the
+    // pre-branch flow (before `CondFacts` and without `!in_par_write` data race),
+    // evaluate both scalar arms unconditionally and emit branchless `?:` inside
+    // straight-line loops so Clang/GCC if-convert and auto-vectorize.
+    if (contract == 0 && nobc && !flat && elseb && d.k == DK_LVALUE && !d.pool && d.t &&
+        (IsIntT(d.t) || d.t->kind == TY_FLT || d.t->kind == TY_BOOL) &&
+        cg.InStraightLoop()) {
+        Node *te = thenb && thenb->stmts.empty() ? thenb->tail : nullptr;
+        Node *ee = nullptr;
+        if (auto eb = Is<Block>(elseb)) { if (eb->stmts.empty()) ee = eb->tail; }
+        else ee = elseb;
+        int budget = 24;
+        if (te && ee &&
+            cg.Speculatable(cond, true, true, budget) &&
+            cg.Speculatable(te, true, false, budget) &&
+            cg.Speculatable(ee, true, false, budget)) {
+            auto c = cg.GenTruth(cond);
+            auto ct = cg.T(), tv = cg.T(), ev = cg.T();
+            auto dt = cg.CT(d.t);
+            cg.L("uint8_t ", ct, " = (uint8_t)(", c,
+                 cond->exprtype->kind == TY_BOOL ? ");" : " != 0);");
+            cg.L(dt, " ", tv, " = (", dt, ")(", cg.GenXD(te, d.t), ");");
+            cg.L(dt, " ", ev, " = (", dt, ")(", cg.GenXD(ee, d.t), ");");
+            cg.L(d.s, " = ", ct, " ? ", tv, " : ", ev, ";");
+            return;
+        }
+    }
     // Both arms starting with the same bounds check (same array, same index,
     // nothing before it): one check ahead of the branch, after the
     // condition, reporting the line of the arm that is taken. The arms'

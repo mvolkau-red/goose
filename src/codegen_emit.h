@@ -1766,7 +1766,8 @@ GOOSE_IMPL void CodeGen::GenParFork(ForLoop *x) {
         auto lv = GenLoc(x->iter);
         if (lv.t->kind == TY_REF) DerefLoc(lv);
         auto v = ArrayView(lv);
-        seqct = IsFix(v.elem) && !IsBytesT(v.elem) ? cat(CT(v.elem), " *") : string("uint8_t *");
+        auto is_soa = IsColsArr(lv.t);
+        seqct = !is_soa && IsFix(v.elem) && !IsBytesT(v.elem) ? cat(CT(v.elem), " *") : string("uint8_t *");
         seq = T();
         L(seqct, seq, " = (", seqct, ")(", v.elems, ");");
         hi = T();
@@ -1949,11 +1950,12 @@ GOOSE_IMPL void CodeGen::EmitParBody(ParLoop &pl) {
         frees = kept.empty() ? "void" : kept;
     }
     auto range = x->iterkind == IK_RANGE || x->iterkind == IK_COUNT;
-    auto elem = range ? nullptr : x->iter->exprtype->kind == TY_REF
+    auto seqt = range ? nullptr : x->iter->exprtype->kind == TY_REF
                                       ? x->iter->exprtype->ref->sub : x->iter->exprtype;
-    if (elem && elem->kind == TY_REF) elem = elem->ref->sub;
-    if (elem) elem = elem->kind == TY_ARRAY ? elem->arr->sub : elem->sub;
-    auto typedelems = elem && !IsBytesT(elem) && IsFix(elem);
+    if (seqt && seqt->kind == TY_REF) seqt = seqt->ref->sub;
+    auto is_soa = !range && IsColsArr(seqt);
+    auto elem = !seqt ? nullptr : (seqt->kind == TY_ARRAY ? seqt->arr->sub : seqt->sub);
+    auto typedelems = !is_soa && elem && !IsBytesT(elem) && IsFix(elem);
     string params = "int64_t gs_lo, int64_t gs_hi, int64_t gs_base";
     if (blocked) Append(params, ", uint64_t gs_n, int64_t gs_nb");
     if (!range) Append(params, ", ", typedelems ? cat(CT(elem), " *") : string("uint8_t *"), "gs_seq");
@@ -2040,6 +2042,13 @@ GOOSE_IMPL void CodeGen::EmitParBody(ParLoop &pl) {
                 L(CT(x->idxdef->type), " ", ix, " = (", CT(x->idxdef->type), ")gs_i;");
             else
                 L("int64_t ", ix, " = gs_i;");
+        }
+        if (is_soa) {
+            if (!x->vdef->copybind)
+                Fail(x->line, "internal: a par for over an soa array binds elements by value");
+            FixedLocal(et, iv, ColGather(elem, "gs_seq", "gs_i"), true);
+            vnames[x->vdef] = iv;
+            return;
         }
         auto esz = FixedSize(elem);
         string el = typedelems ? cat("gs_seq[gs_i]")
@@ -2149,7 +2158,7 @@ GOOSE_IMPL void CodeGen::EmitParBody(ParLoop &pl) {
                 SpmdNote(x, cat("not lowered: a binder of a type of its own, or an index binder "
                                 "(line ", x->line.line, ")"));
             }
-        } else if (elem->kind != TY_REF &&
+        } else if (!is_soa && elem->kind != TY_REF &&
                    !(x->idxdef && (x->idxdef->type->intstorage != IS_I64 || x->idxdef->refwrite))) {
             ArrView v;
             v.elems = "gs_seq";
@@ -2163,8 +2172,9 @@ GOOSE_IMPL void CodeGen::EmitParBody(ParLoop &pl) {
                 else scalar(head);
             }, &v);
         } else {
-            SpmdNote(x, cat("not lowered: elements that are references, or an index binder of a "
-                            "type of its own (line ", x->line.line, ")"));
+            SpmdNote(x, cat(is_soa ? "not lowered: an soa array element loop (use index loop) (line "
+                                   : "not lowered: elements that are references, or an index binder of a "
+                                     "type of its own (line ", x->line.line, ")"));
         }
     }
     if (!lowered.empty()) {
