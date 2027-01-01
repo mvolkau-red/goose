@@ -137,7 +137,7 @@ inline string AuditReportJson(Ast &ast) {
     for (auto &[file, fns] : bymodule) {
         std::sort(fns.begin(), fns.end(), [](SFunction *a, SFunction *b) { return a->line.line < b->line.line; });
         auto fileidx = fns[0]->line.fileidx;
-        const char *scope = ast.StdlibFile(fileidx) ? "stdlib" : ast.FetchedOrBuiltinFile(fileidx) ? "package" : "program";
+        const char *scope = ast.StdlibFile(fileidx) ? "stdlib" : ast.IsExternalPackageFile(fileidx) ? "package" : "program";
         Append(jout, first_file ? "" : ",", "{\"file\":", JsonQ(file), ",\"scope\":\"", scope, "\",\"entries\":[");
         first_file = false;
         for (size_t i = 0; i < fns.size(); i++) {
@@ -285,7 +285,7 @@ inline void AuditReport(Ast &ast, FILE *out, const string &format = "text") {
         std::sort(fns.begin(), fns.end(), [](SFunction *a, SFunction *b) { return a->line.line < b->line.line; });
         auto fileidx = fns[0]->line.fileidx;
         fprintf(out, "%s (%s)\n", file.c_str(),
-                ast.StdlibFile(fileidx) ? "stdlib" : ast.FetchedOrBuiltinFile(fileidx) ? "package" : "program");
+                ast.StdlibFile(fileidx) ? "stdlib" : ast.IsExternalPackageFile(fileidx) ? "package" : "program");
         for (auto sf : fns) {
             if (sf->isextern) {
                 fprintf(out, "  %d: extern fn %s = \"%s\"", sf->line.line, string(sf->qname).c_str(), sf->cname.c_str());
@@ -323,17 +323,17 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
         d.message = d.text = std::move(msg);
         ast.Report(d);
     };
-    string text;
-    if (!LoadFile(policy_path, text)) {
-        report_err(cat("error: --audit-policy: cannot read policy file ", policy_path));
-        return;
-    }
     struct Rule { bool is_ext; bool is_allow; string pat; };
     struct EffRule { uint32_t bit; string eff_name; bool is_allow; string pat; };
+    struct GrantVia { string via; string target; }; // empty target => 1-arg grant-via <pkg>
     vector<Rule> rules;
     vector<EffRule> eff_rules;
+    vector<GrantVia> grant_vias;
     bool deny_ct_impure = false;
     bool deny_ct_native = false;
+    bool deny_extern_trans = false;
+    bool deny_trusted_trans = false;
+    bool require_pinned_remote = false;
     vector<string> allow_ct_dirs;
     auto canon_path = [](const string &p) -> string {
         std::error_code ec;
@@ -347,58 +347,91 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
         if (a == string::npos) return string();
         return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
     };
-    int lineno = 0;
-    for (size_t pos = 0; pos < text.size(); ) {
-        lineno++;
-        auto nl = text.find('\n', pos);
-        if (nl == string::npos) nl = text.size();
-        auto line = trim(text.substr(pos, nl - pos));
-        pos = nl + 1;
-        if (line.empty() || line[0] == '#') continue;
-        if (line == "deny-comptime-impure") { deny_ct_impure = true; continue; }
-        if (line == "deny-comptime-native") { deny_ct_native = true; continue; }
-        auto sp = line.find_first_of(" \t");
-        if (sp == string::npos) {
-            report_err(cat("audit-policy: ", policy_path, ":", lineno,
-                           ": malformed rule (expected '<verb> <pattern>'): ", line));
-            continue;
+    if (policy_path == "strict-prod") {
+        // Built-in `strict-prod` preset (`54A-ASM-CT-MEM-EXTERN`, 0 new CLI flags):
+        // denies transitive extern/trusted (`dep_depth >= 2`), impure/native comptime, & unpinned remote git deps.
+        deny_extern_trans = true;
+        deny_trusted_trans = true;
+        deny_ct_impure = true;
+        deny_ct_native = true;
+        require_pinned_remote = true;
+    } else {
+        string text;
+        if (!LoadFile(policy_path, text)) {
+            report_err(cat("error: --audit-policy: cannot read policy file ", policy_path));
+            return;
         }
-        auto verb = line.substr(0, sp);
-        auto rest = trim(line.substr(sp + 1));
-        if (rest.empty()) {
-            report_err(cat("audit-policy: ", policy_path, ":", lineno, ": missing pattern after ", verb));
-            continue;
-        }
-        if (verb == "allow-extern") rules.push_back({ true, true, rest });
-        else if (verb == "allow-trusted") rules.push_back({ false, true, rest });
-        else if (verb == "deny-extern") rules.push_back({ true, false, rest });
-        else if (verb == "deny-trusted") rules.push_back({ false, false, rest });
-        else if (verb == "allow-effect" || verb == "deny-effect") {
-            auto sp2 = rest.find_first_of(" \t");
-            if (sp2 == string::npos) {
+        int lineno = 0;
+        for (size_t pos = 0; pos < text.size(); ) {
+            lineno++;
+            auto nl = text.find('\n', pos);
+            if (nl == string::npos) nl = text.size();
+            auto line = trim(text.substr(pos, nl - pos));
+            pos = nl + 1;
+            if (line.empty() || line[0] == '#') continue;
+            if (line == "deny-comptime-impure") { deny_ct_impure = true; continue; }
+            if (line == "deny-comptime-native") { deny_ct_native = true; continue; }
+            if (line == "deny-extern-transitive") { deny_extern_trans = true; continue; }
+            if (line == "deny-trusted-transitive") { deny_trusted_trans = true; continue; }
+            if (line == "require-pinned-remote") { require_pinned_remote = true; continue; }
+            auto sp = line.find_first_of(" \t");
+            if (sp == string::npos) {
                 report_err(cat("audit-policy: ", policy_path, ":", lineno,
-                               ": expected '", verb, " <EffectName> <pattern>'"));
+                               ": malformed rule (expected '<verb> <pattern>'): ", line));
                 continue;
             }
-            auto ename = rest.substr(0, sp2);
-            auto pat = trim(rest.substr(sp2 + 1));
-            uint32_t bit = ParseEffectBit(ename);
-            if (!bit || bit == EF_PURE_SENTINEL || pat.empty()) {
-                report_err(cat("audit-policy: ", policy_path, ":", lineno,
-                               ": invalid effect name or pattern '", rest, "'"));
+            auto verb = line.substr(0, sp);
+            auto rest = trim(line.substr(sp + 1));
+            if (rest.empty()) {
+                report_err(cat("audit-policy: ", policy_path, ":", lineno, ": missing pattern after ", verb));
                 continue;
             }
-            eff_rules.push_back({ bit, ename, verb == "allow-effect", pat });
-        }
-        else if (verb == "allow-comptime-dir") {
-            if (rest == "*") allow_ct_dirs.push_back("*");
-            else {
-                auto pfx = canon_path(rest);
-                if (!pfx.empty() && pfx.back() != '/') pfx += '/';
-                allow_ct_dirs.push_back(std::move(pfx));
+            if (verb == "allow-extern") rules.push_back({ true, true, rest });
+            else if (verb == "allow-trusted") rules.push_back({ false, true, rest });
+            else if (verb == "deny-extern") rules.push_back({ true, false, rest });
+            else if (verb == "deny-trusted") rules.push_back({ false, false, rest });
+            else if (verb == "grant-via") {
+                auto sp2 = rest.find_first_of(" \t");
+                if (sp2 == string::npos) {
+                    grant_vias.push_back({ rest, "" });
+                } else {
+                    auto via = rest.substr(0, sp2);
+                    auto tgt = trim(rest.substr(sp2 + 1));
+                    if (tgt.empty() || tgt.find_first_of(" \t") != string::npos) {
+                        report_err(cat("audit-policy: ", policy_path, ":", lineno,
+                                       ": expected 'grant-via <pkg>' or 'grant-via <via_pkg> <target_pkg>'"));
+                        continue;
+                    }
+                    grant_vias.push_back({ via, tgt });
+                }
             }
+            else if (verb == "allow-effect" || verb == "deny-effect") {
+                auto sp2 = rest.find_first_of(" \t");
+                if (sp2 == string::npos) {
+                    report_err(cat("audit-policy: ", policy_path, ":", lineno,
+                                   ": expected '", verb, " <EffectName> <pattern>'"));
+                    continue;
+                }
+                auto ename = rest.substr(0, sp2);
+                auto pat = trim(rest.substr(sp2 + 1));
+                uint32_t bit = ParseEffectBit(ename);
+                if (!bit || bit == EF_PURE_SENTINEL || pat.empty()) {
+                    report_err(cat("audit-policy: ", policy_path, ":", lineno,
+                                   ": invalid effect name or pattern '", rest, "'"));
+                    continue;
+                }
+                eff_rules.push_back({ bit, ename, verb == "allow-effect", pat });
+            }
+            else if (verb == "allow-comptime-dir") {
+                if (rest == "*") allow_ct_dirs.push_back("*");
+                else {
+                    auto pfx = canon_path(rest);
+                    if (!pfx.empty() && pfx.back() != '/') pfx += '/';
+                    allow_ct_dirs.push_back(std::move(pfx));
+                }
+            }
+            else report_err(cat("audit-policy: ", policy_path, ":", lineno, ": unknown directive '", verb, "'"));
         }
-        else report_err(cat("audit-policy: ", policy_path, ":", lineno, ": unknown directive '", verb, "'"));
     }
     // `53B-SEC-SUPPLY-HARDEN`: canonical path-segment / prefix matching (never raw substring `norm.find`).
     auto norm_seg_path = [](const string &raw, bool &has_dotdot) -> string {
@@ -422,7 +455,7 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
     auto match_pat = [&](int fileidx, const string &norm, const string &p) -> bool {
         if (p == "*") return true;
         if (p == "stdlib") return ast.StdlibFile(fileidx);
-        if (p == "package") return ast.FetchedOrBuiltinFile(fileidx);
+        if (p == "package") return ast.IsExternalPackageFile(fileidx);
         bool p_dd = false, n_dd = false;
         string np = norm_seg_path(p, p_dd);
         if (np.empty() || np == "." || p_dd) return false;
@@ -451,6 +484,44 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
         }
         return best;
     };
+    // `54A-ASM-CT-MEM-EXTERN`: Build complete multi-edge reverse call graph (over reached specs + global inits)
+    // so dual-caller shadows (`good` + `evil` -> `leaf`), global-initializer callers in external packages,
+    // and mixed direct/transitive specs can NEVER bypass `deny-{extern,trusted}-transitive` or `grant-via`.
+    map<FnSpec *, vector<FnSpec *>> rev_callers;
+    map<FnSpec *, set<int>> global_caller_pkgs;
+    vector<AuditSnapshot::GlobalSnap> trans_gs_local;
+    const auto &trans_gs = snap ? snap->global_snaps
+                                : ((deny_extern_trans || deny_trusted_trans)
+                                       ? (AuditCollectGlobals(ast, trans_gs_local), trans_gs_local)
+                                       : trans_gs_local);
+    if (deny_extern_trans || deny_trusted_trans) {
+        auto add_edge = [&](FnSpec *from, FnSpec *to) {
+            if (from && to) rev_callers[to].push_back(from);
+        };
+        function<void(Node *, FnSpec *)> walk_edges = [&](Node *n, FnSpec *caller) {
+            if (!n) return;
+            if (auto c = Is<Call>(n)) {
+                add_edge(caller, c->spec);
+                for (auto &fs : c->fmtspecs) add_edge(caller, fs.second);
+                for (auto d : c->dispatch) add_edge(caller, d);
+                if (c->fvbody) walk_edges(c->fvbody, caller);
+                if (c->defaultinit) walk_edges(c->defaultinit, caller);
+            }
+            if (auto ib = Is<InlineBlock>(n)) {
+                add_edge(caller, ib->spec);
+                if (ib->body) walk_edges(ib->body, ib->spec ? ib->spec : caller);
+                return;
+            }
+            RunChildren(n, [&](Node *ch) { walk_edges(ch, caller); });
+        };
+        for (auto sp : reached_specs)
+            if (sp && sp->body) walk_edges(sp->body, sp);
+        for (auto &gs : trans_gs) {
+            int gpkg = ast.IsExternalPackageFile(gs.fileidx) ? ast.filepkg[gs.fileidx] : -1;
+            if (gpkg > 0)
+                for (auto cal : gs.callees) if (cal) global_caller_pkgs[cal].insert(gpkg);
+        }
+    }
     for (auto sf : found) {
         auto fidx = sf->line.fileidx;
         const auto &file = ast.sources[fidx].first;
@@ -475,6 +546,91 @@ inline void AuditCheckPolicy(Ast &ast, const string &policy_path, const Purity *
                             shortest_chain_for_sf(sf));
             d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
             ast.Report(d);
+            continue;
+        }
+        // `54A-ASM-CT-MEM-EXTERN`: Enforce `deny-extern-transitive` / `deny-trusted-transitive` (`dep_depth >= 2`),
+        // respecting `grant-via <pkg>` and direct `grant-via <via_pkg> <target_pkg>` over ALL caller paths!
+        bool check_trans = (sf->isextern && deny_extern_trans) || (sf->trusted && deny_trusted_trans);
+        if (check_trans && ast.IsExternalPackageFile(fidx)) {
+            int tgt_pkg = ast.filepkg[fidx];
+            const string &tgt_name = ast.packages[tgt_pkg].name;
+            int pkg_depth = ast.PackageDepth(fidx);
+            // Reverse-BFS through `tgt_pkg` (and stdlib) to collect EVERY immediate external caller package.
+            set<int> ext_caller_pkgs;
+            set<FnSpec *> rvis;
+            vector<FnSpec *> rq;
+            for (auto sp : sf->specs) {
+                if (reached_specs.count(sp) && rvis.insert(sp).second) rq.push_back(sp);
+            }
+            for (size_t ri = 0; ri < rq.size(); ri++) {
+                auto cur = rq[ri];
+                if (auto git = global_caller_pkgs.find(cur); git != global_caller_pkgs.end()) {
+                    for (int gpk : git->second) if (gpk != tgt_pkg) ext_caller_pkgs.insert(gpk);
+                }
+                auto cit = rev_callers.find(cur);
+                if (cit == rev_callers.end()) continue;
+                for (auto caller : cit->second) {
+                    if (!caller || !caller->sf) continue;
+                    int cf = caller->sf->line.fileidx;
+                    if (ast.IsExternalPackageFile(cf)) {
+                        int cpk = ast.filepkg[cf];
+                        if (cpk != tgt_pkg) ext_caller_pkgs.insert(cpk);
+                        else if (rvis.insert(caller).second) rq.push_back(caller);
+                    } else if (ast.StdlibFile(cf)) {
+                        if (rvis.insert(caller).second) rq.push_back(caller);
+                    }
+                }
+            }
+            auto caller_granted = [&](int cpk) -> bool {
+                const string &cname = (cpk >= 0 && cpk < (int)ast.packages.size()) ? ast.packages[cpk].name : string();
+                for (auto &gv : grant_vias) {
+                    if (gv.target.empty()) {
+                        if (gv.via == tgt_name || (!cname.empty() && gv.via == cname)) return true;
+                    } else if (gv.target == tgt_name) {
+                        if (!cname.empty() && gv.via == cname) return true;
+                    }
+                }
+                return false;
+            };
+            string ungranted_via;
+            for (int cpk : ext_caller_pkgs) {
+                if (!caller_granted(cpk)) {
+                    ungranted_via = ast.packages[cpk].name;
+                    break;
+                }
+            }
+            int eff_depth = std::max(pkg_depth, ext_caller_pkgs.empty() ? 1 : 2);
+            bool trans_blocked = !ungranted_via.empty() ||
+                                 (pkg_depth >= 2 && ext_caller_pkgs.empty() && !caller_granted(-1));
+            if (trans_blocked) {
+                Diagnostic d;
+                d.where = { fidx, sf->line.line, sf->line.col, sf->line.line, sf->line.col };
+                string via_note = ungranted_via.empty() ? shortest_chain_for_sf(sf)
+                                                        : cat(" [via package '", ungranted_via, "']",
+                                                              shortest_chain_for_sf(sf));
+                d.message = cat("--audit-policy: transitive ", sf->isextern ? "extern fn " : "trusted fn ",
+                                sf->qname, " in package '", tgt_name, "' (dep_depth=", eff_depth,
+                                ") is disallowed by ", policy_path, via_note);
+                d.text = RenderDiagnostic(d, file, *ast.sources[fidx].second);
+                ast.Report(d);
+            }
+        }
+    }
+    if (require_pinned_remote) {
+        auto is_sha40 = [](const string &r) -> bool {
+            if (r.size() != 40) return false;
+            for (char ch : r)
+                if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+            return true;
+        };
+        for (size_t pi = 1; pi < ast.packages.size(); pi++) {
+            const auto &p = ast.packages[pi];
+            if (p.stdlib || p.cachekey.empty()) continue;
+            if (!is_sha40(p.source_ref) && p.source_sha256.empty()) {
+                report_err(cat("--audit-policy: unpinned remote package '", p.name, "' (ref '",
+                               p.source_ref, "') requires a 40-hex commit SHA or #sha256: pin in ",
+                               policy_path));
+            }
         }
     }
     if (!eff_rules.empty() && purity) {

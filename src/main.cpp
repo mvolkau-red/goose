@@ -354,7 +354,11 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         checkroot(be.package, root);
         ast.packages.push_back(Package { be.package, root, false });
         auto &p = ast.packages.back();
-        if (!src.ispath) p.cachekey = GitCacheKey(src);
+        if (!src.ispath) {
+            p.cachekey = GitCacheKey(src);
+            p.source_ref = src.ref;
+        }
+        p.source_sha256 = src.sha256;
         if (builtin && root == builtindir) p.builtin = BuiltinIndex(builtin);
         LoadSidecar(p, false, ast.target.os);
         declared.emplace(be.package, DeclaredPackage { src, (int)ast.packages.size() - 1, 0 });
@@ -398,7 +402,11 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                     auto root = PackageRoot(src, imp.path);
                     checkroot(imp.path, root);
                     ast.packages.push_back(Package { imp.path, root, false });
-                    if (!src.ispath) ast.packages.back().cachekey = GitCacheKey(src);
+                    if (!src.ispath) {
+                        ast.packages.back().cachekey = GitCacheKey(src);
+                        ast.packages.back().source_ref = src.ref;
+                    }
+                    ast.packages.back().source_sha256 = src.sha256;
                     LoadSidecar(ast.packages.back(), false, ast.target.os);
                     declared.emplace(imp.path, DeclaredPackage { src, (int)ast.packages.size() - 1,
                                                                  imp.line.line });
@@ -1020,6 +1028,42 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             }
         }
     }
+    // `54A-ASM-CT-MEM-EXTERN`: Compute shortest dependency depth (`Package::dep_depth`) via BFS
+    // from root package `0` over non-stdlib package import edges (`importsof` + `Package::required`).
+    if (ast.packages.size() > 1) {
+        size_t np = ast.packages.size();
+        vector<vector<int>> padj(np);
+        auto add_pedge = [&](int u, int v) {
+            if (u < 0 || v <= 0 || u == v || (size_t)u >= np || (size_t)v >= np) return;
+            if (ast.packages[u].stdlib || ast.packages[v].stdlib) return;
+            auto &adj = padj[u];
+            if (std::find(adj.begin(), adj.end(), v) == adj.end()) adj.push_back(v);
+        };
+        for (size_t fi = 0; fi < importsof.size() && fi < ast.filepkg.size(); fi++) {
+            int up = ast.filepkg[fi];
+            for (const auto &ip : importsof[fi]) {
+                auto it = fileof.find(ip);
+                if (it != fileof.end() && it->second < (int)ast.filepkg.size())
+                    add_pedge(up, ast.filepkg[it->second]);
+            }
+        }
+        for (size_t u = 0; u < np; u++)
+            for (int v : ast.packages[u].required) add_pedge((int)u, v);
+        vector<int> depth(np, -1);
+        depth[0] = 0;
+        vector<int> bq = { 0 };
+        for (size_t qi = 0; qi < bq.size(); qi++) {
+            int u = bq[qi];
+            for (int v : padj[u]) {
+                if (depth[v] < 0) {
+                    depth[v] = depth[u] + 1;
+                    bq.push_back(v);
+                }
+            }
+        }
+        for (size_t u = 0; u < np; u++)
+            ast.packages[u].dep_depth = ast.packages[u].stdlib ? 0 : (depth[u] >= 0 ? depth[u] : 0);
+    }
     // A namespace alias's target must be a namespace some file declares,
     // which only now are all known. Where an error came first, a file that
     // would have declared it may be the one that failed to load or parse,
@@ -1614,8 +1658,12 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --audit               List the extern and trusted functions the program
                         reaches, by file (supports --format=json with native
                         C package sources and deterministic c_hash).
-  --audit-policy file   Enforce allow/deny policy rules for extern and trusted
-                        functions (stdlib, package, *, or path substrings).
+  --audit-policy file|strict-prod
+                        Enforce allow/deny/transitive/pin policy rules over
+                        extern/trusted functions (stdlib, package, *, or path
+                        substrings) and remote package SHA/hash pins.
+  --extern-check-ensures
+                        Wrap reached extern fn calls with runtime ensures checks.
   --expects             Run top-level `expect <expr>;` and `@expect pure fn`
                         checks in a batched, content-cached JIT pass.
   --overlay REL=PATH    Virtually replace file REL (e.g. stdlib/foo.goose) with
@@ -3013,7 +3061,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     struct GateTarget {
         string qname, leaf, mangled, src_base;
         int start_line = 0, end_line = 0;
-        bool is_checkfree = false, is_ct = false, is_ct_strict = false, is_secret = false, is_vec = false, is_gpu = false;
+        bool is_checkfree = false, is_ct = false, is_ct_strict = false, is_ct_loop = false, is_secret = false, is_vec = false, is_gpu = false;
         bool is_stdlib = false, has_secure_zero = false;
     };
     vector<GateTarget> gate_targets;
@@ -3074,12 +3122,13 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 if (!sf || sf->isextern || sf->isnested) continue;
                 bool is_std = gast.StdlibFile(sf->line.fileidx);
                 bool is_cf = !is_std && sf->checkfree;
-                bool is_ct = false, is_ct_strict = false, is_sec = false, is_hot = false, allow_vm = false;
+                bool is_ct = false, is_ct_strict = false, is_ct_loop = false, is_sec = false, is_hot = false, allow_vm = false;
                 bool is_gpu = !is_std && Ast::IsGpuKernel(sf);
                 for (auto &nt : sf->notes) {
                     if (nt.name == "constant_time") {
                         is_ct = true;
                         if (nt.args.find("strict") != string::npos) is_ct_strict = true;
+                        if (nt.args.find("loop") != string::npos) is_ct_loop = true;
                     }
                     if (!is_std && nt.name == "secret") is_sec = true;
                     if (!is_std && nt.name == "hot") is_hot = true;
@@ -3121,7 +3170,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                     sbase = sl == string::npos ? sp : sp.substr(sl + 1);
                 }
                 gate_targets.push_back({ string(sf->qname), string(sf->name), mg, sbase, sf->line.line, max_ln,
-                                         is_cf, is_ct, is_ct_strict, is_sec, is_vec, is_gpu, is_std, has_sz });
+                                         is_cf, is_ct, is_ct_strict, is_ct_loop, is_sec, is_vec, is_gpu, is_std, has_sz });
             }
         } catch (CompileError &e) {
             fprintf(stderr, "error: goose asm --verify-gates: parse failed: %s\n", e.msg.c_str());
@@ -3410,8 +3459,198 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 for (size_t k = 0; k < pin.size(); k++) if (pin[k].addr == a) return (int)k;
                 return -1;
             };
+            // `54A-ASM-CT-MEM-EXTERN`: Pre-scan public loop-induction registers (`pub_iv_regs`) in `--ct=loop`
+            // so constant-stride byte/word array walks (`crypto::ct_eq`, `blake3`) have 0% FP while
+            // secret/data-indexed memory table lookups (S-boxes, both straight-line & looped) are rejected!
+            auto ct_reg_fam = [&](string_view r) -> string {
+                while (!r.empty() && (r.front() == ' ' || r.front() == '\t')) r.remove_prefix(1);
+                while (!r.empty() && (r.back() == ' ' || r.back() == '\t' || r.back() == ',')) r.remove_suffix(1);
+                string s(r);
+                for (char &ch : s) ch = (char)tolower((unsigned char)ch);
+                if (is_x86) {
+                    if (s == "al" || s == "ah" || s == "ax" || s == "eax" || s == "rax") return "ax";
+                    if (s == "bl" || s == "bh" || s == "bx" || s == "ebx" || s == "rbx") return "bx";
+                    if (s == "cl" || s == "ch" || s == "cx" || s == "ecx" || s == "rcx") return "cx";
+                    if (s == "dl" || s == "dh" || s == "dx" || s == "edx" || s == "rdx") return "dx";
+                    if (s == "sil" || s == "si" || s == "esi" || s == "rsi") return "si";
+                    if (s == "dil" || s == "di" || s == "edi" || s == "rdi") return "di";
+                    if (s == "bpl" || s == "bp" || s == "ebp" || s == "rbp") return "bp";
+                    if (s == "spl" || s == "sp" || s == "esp" || s == "rsp") return "sp";
+                    if (s.size() >= 2 && s[0] == 'r' && isdigit((unsigned char)s[1])) {
+                        size_t j = 1;
+                        while (j < s.size() && isdigit((unsigned char)s[j])) j++;
+                        return s.substr(0, j);
+                    }
+                    return s;
+                }
+                if (s == "sp") return "sp";
+                if (s == "fp") return "x29";
+                if (s == "lr") return "x30";
+                if (s == "xzr" || s == "wzr") return "xzr";
+                if (s.size() >= 2 && (s[0] == 'x' || s[0] == 'w') && isdigit((unsigned char)s[1]))
+                    return cat("x", s.substr(1));
+                return s;
+            };
+            auto is_imm_tok = [](string_view t) -> bool {
+                while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.remove_prefix(1);
+                while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.remove_suffix(1);
+                if (t.empty()) return false;
+                if (t[0] == '#' || t[0] == '-' || t[0] == '+') t.remove_prefix(1);
+                if (t.size() >= 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) t.remove_prefix(2);
+                if (t.empty()) return false;
+                for (char ch : t) if (!isxdigit((unsigned char)ch)) return false;
+                return true;
+            };
+            auto is_reg_tok = [&](string_view t) -> bool {
+                while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.remove_prefix(1);
+                while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.remove_suffix(1);
+                if (t.empty() || !isalpha((unsigned char)t[0]) || is_imm_tok(t)) return false;
+                string s(t);
+                for (char &ch : s) ch = (char)tolower((unsigned char)ch);
+                if (is_x86) {
+                    if (s == "byte" || s == "word" || s == "dword" || s == "qword" ||
+                        s == "xmmword" || s == "ymmword" || s == "zmmword" || s == "ptr" ||
+                        s == "rip" || s == "eip" || s == "fs" || s == "gs" || s == "cs" || s == "ds")
+                        return false;
+                    return s == "rax" || s == "rbx" || s == "rcx" || s == "rdx" ||
+                           s == "rsi" || s == "rdi" || s == "rbp" || s == "rsp" ||
+                           s == "eax" || s == "ebx" || s == "ecx" || s == "edx" ||
+                           s == "esi" || s == "edi" || s == "ebp" || s == "esp" ||
+                           s == "ax" || s == "bx" || s == "cx" || s == "dx" ||
+                           s == "si" || s == "di" || s == "bp" || s == "sp" ||
+                           s == "al" || s == "ah" || s == "bl" || s == "bh" ||
+                           s == "cl" || s == "ch" || s == "dl" || s == "dh" ||
+                           s == "sil" || s == "dil" || s == "bpl" || s == "spl" ||
+                           (s.size() >= 2 && s[0] == 'r' && isdigit((unsigned char)s[1]));
+                }
+                return s == "sp" || s == "fp" || s == "lr" || s == "xzr" || s == "wzr" ||
+                       (s.size() >= 2 && (s[0] == 'x' || s[0] == 'w') && isdigit((unsigned char)s[1]));
+            };
+            auto collect_regs = [&](string_view s, vector<string> &out) {
+                size_t p = 0;
+                while (p < s.size()) {
+                    while (p < s.size() && !isalnum((unsigned char)s[p])) p++;
+                    size_t st = p;
+                    while (p < s.size() && isalnum((unsigned char)s[p])) p++;
+                    if (p > st) {
+                        auto tk = s.substr(st, p - st);
+                        if (is_reg_tok(tk)) out.push_back(ct_reg_fam(tk));
+                    }
+                }
+            };
+            auto is_arm_step = [&](const ParsedInsn &pi, const string &df, string_view rhs) -> bool {
+                if (is_x86 || (pi.mn != "add" && pi.mn != "sub" && pi.mn != "adds" && pi.mn != "subs")) return false;
+                auto c2 = rhs.find(',');
+                if (c2 == string_view::npos) return false;
+                return ct_reg_fam(rhs.substr(0, c2)) == df && is_imm_tok(rhs.substr(c2 + 1));
+            };
+            auto is_reg_branch = [&](const string &mn) -> bool {
+                return mn == "cbz" || mn == "cbnz" || mn == "tbz" || mn == "tbnz" ||
+                       mn == "jecxz" || mn == "jrcxz" || mn == "jcxz";
+            };
+            vector<unordered_set<string>> loop_iv_seeds(loops.size()), loop_tainted(loops.size()), loop_latch_regs(loops.size());
+            if (mode == "loop" && !loops.empty()) {
+                for (size_t li = 0; li < loops.size(); li++) {
+                    uint64_t lh = loops[li].first, lb = loops[li].second;
+                    // Identify registers tested by the loop back-edge latch (`cmp`/`test`/`subs` right before `lb`).
+                    int lbi = insn_idx_at(lb);
+                    if (lbi >= 0) {
+                        if (is_reg_branch(pin[lbi].mn)) {
+                            auto c1 = pin[lbi].ops.find(',');
+                            string fr = ct_reg_fam(c1 == string_view::npos ? string_view(pin[lbi].ops) : string_view(pin[lbi].ops).substr(0, c1));
+                            if (!fr.empty()) loop_latch_regs[li].insert(fr);
+                        } else {
+                            for (int bi = lbi - 1; bi >= 0 && bi >= lbi - 4 && pin[bi].addr >= lh; bi--) {
+                                if (pin[bi].mn == "cmp" || pin[bi].mn == "test" || pin[bi].mn == "subs" ||
+                                    pin[bi].mn == "adds" || pin[bi].mn == "dec" || pin[bi].mn == "sub") {
+                                    vector<string> lregs;
+                                    collect_regs(pin[bi].ops, lregs);
+                                    for (auto &lr : lregs) loop_latch_regs[li].insert(lr);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    unordered_set<string> stepped, tainted;
+                    for (auto &pi : pin) {
+                        if (pi.addr < lh || pi.addr > lb) continue;
+                        if (pi.mn == "call" || pi.mn == "callq" || (!is_x86 && (pi.mn == "bl" || pi.mn == "blr"))) {
+                            for (auto cr : {"ax","cx","dx","si","di","r8","r9","r10","r11","x0","x1","x2","x3","x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15"})
+                                tainted.insert(cr);
+                            continue;
+                        }
+                        auto c1 = pi.ops.find(',');
+                        string_view dst = c1 == string_view::npos ? string_view(pi.ops) : string_view(pi.ops).substr(0, c1);
+                        string_view rhs = c1 == string_view::npos ? string_view() : string_view(pi.ops).substr(c1 + 1);
+                        if (dst.find('[') != string_view::npos) continue;
+                        string df = ct_reg_fam(dst);
+                        if (df.empty()) continue;
+                        bool is_step = false;
+                        if (pi.mn == "inc" || pi.mn == "dec") is_step = true;
+                        else if (is_x86 && (pi.mn == "add" || pi.mn == "sub") && is_imm_tok(rhs)) is_step = true;
+                        else if (is_arm_step(pi, df, rhs)) is_step = true;
+                        else if (pi.mn == "lea" && rhs.find('[') != string_view::npos && rhs.find('*') == string_view::npos) {
+                            vector<string> sregs;
+                            collect_regs(rhs, sregs);
+                            if (sregs.size() == 1 && sregs[0] == df) is_step = true;
+                        }
+                        if (is_step) {
+                            stepped.insert(df);
+                        } else if (pi.mn != "cmp" && pi.mn != "test" && pi.mn != "push" && pi.mn != "nop" &&
+                                   !is_cond_branch(pi.mn)) {
+                            tainted.insert(df);
+                        }
+                    }
+                    for (auto &s : stepped) if (!tainted.count(s)) loop_iv_seeds[li].insert(s);
+                    loop_tainted[li] = std::move(tainted);
+                }
+            }
+            unordered_set<string> cur_pub, secret_regs, secret_addr_regs;
+            auto seed_frame_pub = [&]() {
+                cur_pub.insert("sp");
+                if (is_x86) cur_pub.insert("bp");
+                else { cur_pub.insert("x29"); cur_pub.insert("xzr"); }
+            };
+            seed_frame_pub();
+            bool flags_pub = false;
+            auto is_frame_r = [&](const string &r) { return r == "sp" || r == "bp" || (!is_x86 && r == "x29"); };
+            auto is_pure_pub_alu = [&](const string &mn) -> bool {
+                return mn == "mov" || mn == "movl" || mn == "movq" || mn == "movabs" || mn == "movzx" || mn == "movsx" ||
+                       mn == "movsxd" || mn == "lea" || mn == "and" || mn == "or" || mn == "xor" ||
+                       mn == "xorl" || mn == "add" || mn == "sub" || mn == "adds" || mn == "subs" ||
+                       mn == "shl" || mn == "shr" || mn == "sar" || mn == "inc" || mn == "dec" ||
+                       (!is_x86 && (mn == "ubfx" || mn == "uxtw" || mn == "sxtw" || mn == "lsl" || mn == "lsr" || mn == "movz"));
+            };
+            auto is_pure_overwrite = [&](const string &mn) -> bool {
+                return mn == "mov" || mn == "movl" || mn == "movq" || mn == "movabs" || mn == "movzx" || mn == "movsx" ||
+                       mn == "movsxd" || mn == "lea" || (!is_x86 && (mn == "movz" || mn == "uxtw" || mn == "sxtw"));
+            };
             for (auto &pi : pin) {
                 ct_insns++;
+                // Recompute enclosing loops dynamically so post-loop registers are NEVER immortally public.
+                unordered_set<string> active_iv_seeds;
+                if (mode == "loop" && !loops.empty()) {
+                    for (size_t li = 0; li < loops.size(); li++) {
+                        if (pi.addr >= loops[li].first && pi.addr <= loops[li].second) {
+                            if (pi.addr == loops[li].first) {
+                                // Only promote IV seeds that were NOT memory-tainted AND are either constant-initialized
+                                // (`cur_pub`) or directly tested by the loop back-edge latch (`loop_latch_regs`).
+                                for (auto &tr : loop_tainted[li]) cur_pub.erase(tr);
+                                for (auto &s : loop_iv_seeds[li]) {
+                                    if (!secret_regs.count(s) && (cur_pub.count(s) || loop_latch_regs[li].count(s))) {
+                                        active_iv_seeds.insert(s);
+                                        cur_pub.insert(s);
+                                    }
+                                }
+                                flags_pub = false;
+                            } else {
+                                for (auto &s : loop_iv_seeds[li]) {
+                                    if (cur_pub.count(s)) active_iv_seeds.insert(s);
+                                }
+                            }
+                        }
+                    }
+                }
                 if (is_forbidden_div(pi.mn)) {
                     ct_violations.push_back(cat(sb.sym, ": forbidden variable-latency op: ", pi.raw));
                     continue;
@@ -3420,9 +3659,240 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                     ct_violations.push_back(cat(sb.sym, ": forbidden trap instruction: ", pi.raw));
                     continue;
                 }
+                // `54A-ASM-CT-MEM-EXTERN`: Reject gather / xlat / data/secret-indexed memory addressing modes.
+                if (pi.mn == "xlat" || pi.mn == "xlatb" ||
+                    pi.mn.rfind("vpgather", 0) == 0 || pi.mn.rfind("vgather", 0) == 0 ||
+                    pi.mn.rfind("pgather", 0) == 0) {
+                    ct_violations.push_back(cat(sb.sym, ": forbidden secret-indexed memory access: ", pi.raw));
+                    continue;
+                }
+                if (pi.mn != "nop") {
+                    auto lb = pi.ops.find('[');
+                    auto rb = lb == string::npos ? string::npos : pi.ops.find(']', lb + 1);
+                    if (lb != string::npos && rb != string::npos && rb > lb + 1) {
+                        string_view mem = string_view(pi.ops).substr(lb + 1, rb - lb - 1);
+                        vector<string> mregs;
+                        string scaled_reg;
+                        bool arm_shifted = false;
+                        size_t mp = 0;
+                        while (mp < mem.size()) {
+                            while (mp < mem.size() && (mem[mp] == ' ' || mem[mp] == '\t' || mem[mp] == '+' ||
+                                                       mem[mp] == '-' || mem[mp] == ',')) mp++;
+                            size_t ms = mp;
+                            while (mp < mem.size() && mem[mp] != '+' && mem[mp] != '-' && mem[mp] != ',' &&
+                                   mem[mp] != ' ' && mem[mp] != '\t') mp++;
+                            if (mp <= ms) continue;
+                            string_view tok = mem.substr(ms, mp - ms);
+                            if (!is_x86 && (tok == "lsl" || tok == "uxtw" || tok == "sxtw" || tok == "sxtx" ||
+                                            tok == "LSL" || tok == "UXTW" || tok == "SXTW" || tok == "SXTX")) {
+                                arm_shifted = true;
+                                continue;
+                            }
+                            auto star = tok.find('*');
+                            if (star != string_view::npos) {
+                                string_view lhs = tok.substr(0, star);
+                                string_view rhs = tok.substr(star + 1);
+                                if (is_reg_tok(lhs)) {
+                                    string rf = ct_reg_fam(lhs);
+                                    mregs.push_back(rf);
+                                    scaled_reg = rf;
+                                } else if (is_reg_tok(rhs)) {
+                                    string rf = ct_reg_fam(rhs);
+                                    mregs.push_back(rf);
+                                    scaled_reg = rf;
+                                }
+                            } else if (is_reg_tok(tok)) {
+                                mregs.push_back(ct_reg_fam(tok));
+                            }
+                        }
+                        if (!is_x86 && arm_shifted && mregs.size() >= 2 && scaled_reg.empty())
+                            scaled_reg = mregs[1];
+                        bool mem_unsafe = false;
+                        for (auto &mr : mregs)
+                            if (secret_addr_regs.count(mr)) { mem_unsafe = true; break; }
+                        if (!mem_unsafe && (!scaled_reg.empty() || mregs.size() >= 2)) {
+                            bool all_frame = true;
+                            for (auto &mr : mregs) if (!is_frame_r(mr)) { all_frame = false; break; }
+                            if (!all_frame) {
+                                bool safe_iv = false;
+                                if (mode == "loop") {
+                                    if (!scaled_reg.empty()) {
+                                        safe_iv = cur_pub.count(scaled_reg) != 0 && !secret_regs.count(scaled_reg);
+                                        for (auto &mr : mregs)
+                                            if (mr != scaled_reg && secret_regs.count(mr)) safe_iv = false;
+                                    } else {
+                                        bool r0_f = is_frame_r(mregs[0]), r1_f = is_frame_r(mregs[1]);
+                                        if (r0_f) safe_iv = cur_pub.count(mregs[1]) != 0 && !secret_regs.count(mregs[1]);
+                                        else if (r1_f) safe_iv = cur_pub.count(mregs[0]) != 0 && !secret_regs.count(mregs[0]);
+                                        else safe_iv = (cur_pub.count(mregs[0]) && !secret_regs.count(mregs[1])) ||
+                                                       (cur_pub.count(mregs[1]) && !secret_regs.count(mregs[0]));
+                                    }
+                                }
+                                if (!safe_iv) mem_unsafe = true;
+                            }
+                        }
+                        if (pi.mn == "lea") {
+                            auto c1 = pi.ops.find(',');
+                            string df = ct_reg_fam(c1 == string_view::npos ? string_view(pi.ops) : string_view(pi.ops).substr(0, c1));
+                            if (!df.empty()) {
+                                if (mem_unsafe) secret_addr_regs.insert(df);
+                                else secret_addr_regs.erase(df);
+                            }
+                        } else if (mem_unsafe) {
+                            ct_violations.push_back(cat(sb.sym, ": forbidden secret-indexed memory access: ", pi.raw));
+                            continue;
+                        }
+                    }
+                }
+                // Track `secret_addr_regs` in BOTH strict & loop modes (catches `lea base; add base, secret; mov [base]`).
+                if (pi.mn == "ret" || pi.mn == "retq") {
+                    secret_addr_regs.clear();
+                } else if (pi.mn == "call" || pi.mn == "callq" || (!is_x86 && (pi.mn == "bl" || pi.mn == "blr"))) {
+                    for (auto cr : {"ax","cx","dx","si","di","r8","r9","r10","r11","x0","x1","x2","x3","x4","x5","x6","x7"})
+                        secret_addr_regs.erase(cr);
+                } else if (pi.mn == "xchg") {
+                    vector<string> xregs;
+                    collect_regs(pi.ops, xregs);
+                    if (!(xregs.size() == 2 && xregs[0] == xregs[1])) {
+                        bool any_sa = false;
+                        for (auto &xr : xregs) if (secret_addr_regs.count(xr)) any_sa = true;
+                        for (auto &xr : xregs) { if (any_sa) secret_addr_regs.insert(xr); else secret_addr_regs.erase(xr); }
+                    }
+                } else if (pi.mn != "lea" && pi.mn != "cmp" && pi.mn != "test" && pi.mn != "cmn" && pi.mn != "tst" &&
+                           pi.mn != "push" && pi.mn != "nop" && !is_cond_branch(pi.mn)) {
+                    auto c1 = pi.ops.find(',');
+                    string_view dst = c1 == string_view::npos ? string_view(pi.ops) : string_view(pi.ops).substr(0, c1);
+                    string_view rhs = c1 == string_view::npos ? string_view() : string_view(pi.ops).substr(c1 + 1);
+                    if (dst.find('[') == string_view::npos) {
+                        string df = ct_reg_fam(dst);
+                        if (!df.empty() && df != "xzr") {
+                            bool loads_mem = rhs.find('[') != string_view::npos;
+                            if (loads_mem) {
+                                secret_addr_regs.erase(df);
+                            } else if (pi.mn == "add" || pi.mn == "sub" || pi.mn == "adds" || pi.mn == "subs") {
+                                vector<string> sregs;
+                                collect_regs(rhs, sregs);
+                                bool has_reg_add = !sregs.empty();
+                                bool any_sa = secret_addr_regs.count(df) != 0;
+                                bool any_sec = secret_regs.count(df) != 0;
+                                bool all_rhs_pub = true;
+                                for (auto &sr : sregs) {
+                                    if (secret_addr_regs.count(sr)) any_sa = true;
+                                    if (secret_regs.count(sr)) any_sec = true;
+                                    if (!cur_pub.count(sr) || secret_regs.count(sr)) all_rhs_pub = false;
+                                }
+                                if (any_sa || (has_reg_add && any_sec) ||
+                                    (mode == "strict" && has_reg_add && !is_frame_r(df) && !all_rhs_pub))
+                                    secret_addr_regs.insert(df);
+                            } else if (is_pure_overwrite(pi.mn)) {
+                                vector<string> sregs;
+                                collect_regs(rhs, sregs);
+                                bool any_sa = false;
+                                for (auto &sr : sregs) if (secret_addr_regs.count(sr)) any_sa = true;
+                                if (any_sa) secret_addr_regs.insert(df);
+                                else secret_addr_regs.erase(df);
+                            } else if ((pi.mn == "xor" || pi.mn == "xorl") && ct_reg_fam(rhs) == df) {
+                                secret_addr_regs.erase(df);
+                            } else if (pi.mn == "pop") {
+                                secret_addr_regs.erase(df);
+                            }
+                        }
+                    }
+                }
+                // Update forward `cur_pub` / `secret_regs` / `flags_pub` tracking.
+                if (mode == "loop") {
+                    if (pi.mn == "cmp" || pi.mn == "test" || pi.mn == "cmn" || pi.mn == "tst") {
+                        if (pi.ops.find('[') == string::npos) {
+                            vector<string> cregs;
+                            collect_regs(pi.ops, cregs);
+                            bool all_p = !cregs.empty();
+                            for (auto &cr : cregs) if (!cur_pub.count(cr) || secret_regs.count(cr)) { all_p = false; break; }
+                            flags_pub = all_p;
+                        } else {
+                            flags_pub = false;
+                        }
+                    } else if (pi.mn == "jmp" || pi.mn == "jmpq" || pi.mn == "b") {
+                        flags_pub = false;
+                    } else if (pi.mn == "ret" || pi.mn == "retq") {
+                        flags_pub = false;
+                        cur_pub.clear();
+                        secret_regs.clear();
+                        seed_frame_pub();
+                    } else if (pi.mn != "push" && pi.mn != "nop" && !is_cond_branch(pi.mn)) {
+                        if (pi.mn != "mov" && pi.mn != "movl" && pi.mn != "movq" && pi.mn != "movabs" && pi.mn != "movzx" &&
+                            pi.mn != "movsx" && pi.mn != "movsxd" && pi.mn != "lea") {
+                            flags_pub = false;
+                        }
+                        if (pi.mn == "call" || pi.mn == "callq" || (!is_x86 && (pi.mn == "bl" || pi.mn == "blr"))) {
+                            cur_pub = active_iv_seeds;
+                            seed_frame_pub();
+                            for (auto cr : {"cx","si","di","r8","r9","r10","r11","x2","x3","x4","x5","x6","x7"})
+                                secret_regs.erase(cr);
+                            if (is_x86) { secret_regs.insert("ax"); secret_regs.insert("dx"); }
+                            else { secret_regs.insert("x0"); secret_regs.insert("x1"); }
+                        } else if (pi.mn == "xchg") {
+                            vector<string> xregs;
+                            collect_regs(pi.ops, xregs);
+                            if (!(xregs.size() == 2 && xregs[0] == xregs[1])) {
+                                for (auto &xr : xregs) { cur_pub.erase(xr); secret_regs.insert(xr); }
+                            }
+                        } else {
+                            auto c1 = pi.ops.find(',');
+                            string_view dst = c1 == string_view::npos ? string_view(pi.ops) : string_view(pi.ops).substr(0, c1);
+                            string_view rhs = c1 == string_view::npos ? string_view() : string_view(pi.ops).substr(c1 + 1);
+                            if (dst.find('[') == string_view::npos) {
+                                string df = ct_reg_fam(dst);
+                                if (!df.empty() && df != "xzr" && active_iv_seeds.count(df)) {
+                                    // Flag-setting immediate step on a verified public IV keeps `flags_pub` public!
+                                    if (cur_pub.count(df) && !secret_regs.count(df)) {
+                                        if (pi.mn == "inc" || pi.mn == "dec" ||
+                                            (is_x86 && (pi.mn == "add" || pi.mn == "sub") && is_imm_tok(rhs)) ||
+                                            (!is_x86 && (pi.mn == "adds" || pi.mn == "subs") && is_arm_step(pi, df, rhs)))
+                                            flags_pub = true;
+                                    }
+                                } else if (!df.empty() && df != "xzr") {
+                                    bool loads_mem = rhs.find('[') != string_view::npos && pi.mn != "lea";
+                                    if (!loads_mem && is_pure_pub_alu(pi.mn)) {
+                                        bool self_xor = (pi.mn == "xor" || pi.mn == "xorl") && ct_reg_fam(rhs) == df;
+                                        string_view trhs = rhs;
+                                        while (!trhs.empty() && (trhs.front() == ' ' || trhs.front() == '\t')) trhs.remove_prefix(1);
+                                        bool zero_and = (pi.mn == "and") && (trhs == "0" || trhs == "0x0" || trhs == "#0");
+                                        if (self_xor || zero_and || (is_pure_overwrite(pi.mn) && is_imm_tok(rhs))) {
+                                            cur_pub.insert(df);
+                                            secret_regs.erase(df);
+                                        } else {
+                                            vector<string> sregs;
+                                            collect_regs(rhs, sregs);
+                                            bool is_rmw = !is_pure_overwrite(pi.mn) && (rhs.find(',') == string_view::npos);
+                                            bool all_pub = !is_rmw || cur_pub.count(df) != 0;
+                                            bool any_sec = is_rmw && secret_regs.count(df) != 0;
+                                            for (auto &sr : sregs) {
+                                                if (!cur_pub.count(sr)) all_pub = false;
+                                                if (secret_regs.count(sr)) any_sec = true;
+                                            }
+                                            if (all_pub && !any_sec && (!sregs.empty() || is_rmw)) {
+                                                cur_pub.insert(df);
+                                                secret_regs.erase(df);
+                                                if (pi.mn == "adds" || pi.mn == "subs") flags_pub = true;
+                                            } else {
+                                                cur_pub.erase(df);
+                                                if (any_sec) secret_regs.insert(df);
+                                                else if (is_pure_overwrite(pi.mn)) secret_regs.erase(df);
+                                            }
+                                        }
+                                    } else {
+                                        cur_pub.erase(df);
+                                        if (loads_mem) secret_regs.insert(df);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 bool is_call = is_x86 ? (pi.mn == "call" || pi.mn == "callq") : (pi.mn == "bl" || pi.mn == "blr");
                 bool is_jmp  = is_x86 ? (pi.mn == "jmp"  || pi.mn == "jmpq")  : (pi.mn == "b"  || pi.mn == "br");
                 if (is_call || is_jmp) {
+                    if (pi.ops.find("__stack_chk_fail") != string::npos) continue;
                     auto lt = pi.ops.find('<');
                     auto gt = lt == string::npos ? string::npos : pi.ops.find('>', lt + 1);
                     if (pi.mn == "br" || pi.mn == "blr" ||
@@ -3473,7 +3943,18 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                     if (mode == "strict") {
                         ct_violations.push_back(cat(sb.sym, ": forbidden branch in --ct=strict: ", pi.raw));
                     } else {
+                        if (is_reg_branch(pi.mn)) {
+                            auto c1 = pi.ops.find(',');
+                            string fr = ct_reg_fam(c1 == string::npos ? string_view(pi.ops) : string_view(pi.ops).substr(0, c1));
+                            if (!fr.empty() && cur_pub.count(fr) && !secret_regs.count(fr)) continue;
+                        } else if (flags_pub) {
+                            continue;
+                        }
                         if (pi.ops.find("__stack_chk_fail") != string::npos) continue;
+                        if (has_tgt) {
+                            int sti = insn_idx_at(tgt);
+                            if (sti >= 0 && pin[sti].ops.find("__stack_chk_fail") != string::npos) continue;
+                        }
                         if (has_tgt && tgt <= pi.addr) continue;
                         bool inside_loop = false;
                         for (auto &[lh, lb] : loops) {
@@ -3778,30 +4259,30 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 if (rin) all_syms_rel[rcur.sym] = std::move(rcur);
             }
         }
+        auto trim_sv = [](string_view s) -> string_view {
+            while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
+            return s;
+        };
+        auto reg_family = [](string_view r) -> string {
+            if (r == "al" || r == "ah" || r == "ax" || r == "eax" || r == "rax") return "ax";
+            if (r == "bl" || r == "bh" || r == "bx" || r == "ebx" || r == "rbx") return "bx";
+            if (r == "cl" || r == "ch" || r == "cx" || r == "ecx" || r == "rcx") return "cx";
+            if (r == "dl" || r == "dh" || r == "dx" || r == "edx" || r == "rdx") return "dx";
+            if (r == "sil" || r == "si" || r == "esi" || r == "rsi") return "si";
+            if (r == "dil" || r == "di" || r == "edi" || r == "rdi") return "di";
+            if (r == "bpl" || r == "bp" || r == "ebp" || r == "rbp") return "bp";
+            if (r == "spl" || r == "sp" || r == "esp" || r == "rsp") return "sp";
+            if (r.size() >= 2 && r[0] == 'r' && isdigit((unsigned char)r[1])) {
+                size_t j = 1;
+                while (j < r.size() && isdigit((unsigned char)r[j])) j++;
+                return string(r.substr(0, j));
+            }
+            if (r.size() >= 4 && (r.rfind("xmm", 0) == 0 || r.rfind("ymm", 0) == 0 || r.rfind("zmm", 0) == 0))
+                return cat("v", r.substr(3));
+            return string(r);
+        };
         auto check_secure_zero_survived = [&](const vector<string> &roots) -> bool {
-            auto trim_sv = [](string_view s) -> string_view {
-                while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
-                while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
-                return s;
-            };
-            auto reg_family = [](string_view r) -> string {
-                if (r == "al" || r == "ah" || r == "ax" || r == "eax" || r == "rax") return "ax";
-                if (r == "bl" || r == "bh" || r == "bx" || r == "ebx" || r == "rbx") return "bx";
-                if (r == "cl" || r == "ch" || r == "cx" || r == "ecx" || r == "rcx") return "cx";
-                if (r == "dl" || r == "dh" || r == "dx" || r == "edx" || r == "rdx") return "dx";
-                if (r == "sil" || r == "si" || r == "esi" || r == "rsi") return "si";
-                if (r == "dil" || r == "di" || r == "edi" || r == "rdi") return "di";
-                if (r == "bpl" || r == "bp" || r == "ebp" || r == "rbp") return "bp";
-                if (r == "spl" || r == "sp" || r == "esp" || r == "rsp") return "sp";
-                if (r.size() >= 2 && r[0] == 'r' && isdigit((unsigned char)r[1])) {
-                    size_t j = 1;
-                    while (j < r.size() && isdigit((unsigned char)r[j])) j++;
-                    return string(r.substr(0, j));
-                }
-                if (r.size() >= 4 && (r.rfind("xmm", 0) == 0 || r.rfind("ymm", 0) == 0 || r.rfind("zmm", 0) == 0))
-                    return cat("v", r.substr(3));
-                return string(r);
-            };
             vector<string> q;
             unordered_set<string> vis;
             for (auto &rs : roots) if (vis.insert(rs).second) q.push_back(rs);
@@ -3920,6 +4401,258 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             }
             return false;
         };
+        // `54A-ASM-CT-MEM-EXTERN`: Reject un-scrubbed `#secret` local stack-frame spills across roots & local callees.
+        // Tracks per-slot dirty state & early returns so entry-time zero-init, unrelated single-slot zero stores,
+        // red-zone/home-space/ARM64 pre-index spills, and early returns before a wipe can NEVER mask unscrubbed secrets.
+        auto has_unscrubbed_secret_spill = [&](const vector<string> &roots) -> string {
+            auto is_callee_saved = [&](string_view r) -> bool {
+                if (is_x86) {
+                    if (r == "rbx" || r == "rbp" || r == "r12" || r == "r13" || r == "r14" || r == "r15")
+                        return true;
+                    #ifdef _WIN32
+                    if (r == "rdi" || r == "rsi") return true;
+                    if (r.size() >= 4 && r.rfind("xmm", 0) == 0) {
+                        int idx = atoi(string(r.substr(3)).c_str());
+                        return idx >= 6 && idx <= 15;
+                    }
+                    #endif
+                    return false;
+                }
+                if (r == "fp" || r == "lr") return true;
+                if (r.size() >= 2 && (r[0] == 'x' || r[0] == 'd' || r[0] == 'q') && isdigit((unsigned char)r[1])) {
+                    int idx = atoi(string(r.substr(1)).c_str());
+                    return r[0] == 'x' ? (idx >= 19 && idx <= 30) : (idx >= 8 && idx <= 15);
+                }
+                return false;
+            };
+            vector<string> q;
+            unordered_set<string> vis;
+            for (auto &rs : roots) if (vis.insert(rs).second) q.push_back(rs);
+            for (size_t qi = 0; qi < q.size(); qi++) {
+                const string &rs = q[qi];
+                auto it = all_syms.find(rs);
+                if (it == all_syms.end()) continue;
+                bool past_prologue = false;
+                unordered_set<string> zero_regs, stack_ptr_regs;
+                string canary_reg;
+                unordered_map<string, string> dirty_slots;
+                for (int64_t li = 0; li < (int64_t)it->second.lines.size(); li++) {
+                    const auto &ln = it->second.lines[li];
+                    string low = ln;
+                    for (char &ch : low) ch = (char)tolower((unsigned char)ch);
+                    if (low.find("gs_secure_zero") != string::npos ||
+                        low.find("gs_volatile_zero") != string::npos ||
+                        low.find("gs_zero_nt_bytes") != string::npos ||
+                        low.find("memset_s") != string::npos ||
+                        low.find("explicit_bzero") != string::npos ||
+                        low.find("rtlsecurezeromemory") != string::npos) {
+                        dirty_slots.clear();
+                        if (low.find("call") != string::npos ||
+                            (!is_x86 && (low.find("\tbl\t") != string::npos || low.find(" bl ") != string::npos ||
+                                         low.find("\tblr\t") != string::npos || low.find(" blr ") != string::npos))) {
+                            zero_regs.clear();
+                            stack_ptr_regs.clear();
+                        }
+                        continue;
+                    }
+                    auto colon = low.find(':');
+                    if (colon == string::npos) continue;
+                    string_view rest = trim_sv(string_view(low).substr(colon + 1));
+                    if (auto cm = rest.find('#'); cm != string_view::npos) rest = trim_sv(rest.substr(0, cm));
+                    if (auto sm = rest.find(';'); sm != string_view::npos) rest = trim_sv(rest.substr(0, sm));
+                    if (rest.empty() || rest[0] == '.') continue;
+                    string_view mn;
+                    for (;;) {
+                        auto sp = rest.find_first_of(" \t");
+                        auto tok = sp == string_view::npos ? rest : rest.substr(0, sp);
+                        if (tok == "rep" || tok == "repz" || tok == "repne" || tok == "bnd" ||
+                            tok == "notrack" || tok == "lock" || tok == "data16") {
+                            if (sp == string_view::npos) { rest = {}; break; }
+                            rest = trim_sv(rest.substr(sp));
+                            continue;
+                        }
+                        mn = tok;
+                        rest = sp == string_view::npos ? string_view() : trim_sv(rest.substr(sp));
+                        break;
+                    }
+                    if (mn.empty()) continue;
+                    if (mn == "stos" || mn == "stosb" || mn == "stosw" || mn == "stosd" || mn == "stosq") {
+                        if (zero_regs.count("ax")) dirty_slots.clear();
+                        continue;
+                    }
+                    if (mn == "ret" || mn == "retq") {
+                        if (!dirty_slots.empty())
+                            return cat(rs, ": forbidden unscrubbed #secret stack spill: ", dirty_slots.begin()->second);
+                        continue;
+                    }
+                    if (is_x86 && mn == "sub" && (rest.rfind("rsp,", 0) == 0 || rest.rfind("esp,", 0) == 0)) continue;
+                    if (!is_x86 && mn == "sub" && rest.rfind("sp, sp,", 0) == 0) continue;
+                    if (mn == "push" || mn == "endbr64" || (mn == "mov" && rest == "rbp, rsp") ||
+                        (mn == "lea" && rest.rfind("rbp, [rsp", 0) == 0) ||
+                        (!is_x86 && ((mn == "mov" && (rest == "x29, sp" || rest == "fp, sp")) ||
+                                     (mn == "add" && (rest.rfind("x29, sp,", 0) == 0 || rest.rfind("fp, sp,", 0) == 0)))))
+                        continue;
+                    if ((mn == "call" || mn == "callq" || (!is_x86 && (mn == "bl" || mn == "blr"))) && !rest.empty()) {
+                        auto lt = ln.find('<');
+                        auto gtp = lt == string::npos ? string::npos : ln.find('>', lt + 1);
+                        if (lt != string::npos && gtp != string::npos) {
+                            string ts = ln.substr(lt + 1, gtp - lt - 1);
+                            if (auto pl = ts.find('+'); pl != string::npos) ts.resize(pl);
+                            if (auto at = ts.find('@'); at != string::npos) ts.resize(at);
+                            if (all_syms.count(ts)) {
+                                if (check_secure_zero_survived({ ts })) dirty_slots.clear();
+                                else if (vis.insert(ts).second) q.push_back(ts);
+                            }
+                        }
+                        zero_regs.clear();
+                        stack_ptr_regs.clear();
+                        past_prologue = true;
+                        continue;
+                    }
+                    auto c1 = rest.find(',');
+                    string_view dst = c1 == string_view::npos ? rest : trim_sv(rest.substr(0, c1));
+                    string_view rhs = c1 == string_view::npos ? string_view() : trim_sv(rest.substr(c1 + 1));
+                    auto stack_slot_key = [&](string_view mem, bool &is_dyn) -> string {
+                        is_dyn = false;
+                        auto lb = mem.find('[');
+                        auto rb = lb == string_view::npos ? string_view::npos : mem.find(']', lb + 1);
+                        if (lb == string_view::npos || rb == string_view::npos) return "";
+                        string_view expr = trim_sv(mem.substr(lb + 1, rb - lb - 1));
+                        bool refs_stk = (mem.find("[rsp") != string_view::npos ||
+                                         mem.find("[rbp") != string_view::npos ||
+                                         (!is_x86 && (mem.find("[sp") != string_view::npos ||
+                                                      mem.find("[x29") != string_view::npos ||
+                                                      mem.find("[fp") != string_view::npos)));
+                        int reg_cnt = 0;
+                        size_t pos = 0;
+                        while (pos < expr.size()) {
+                            while (pos < expr.size() && !isalnum((unsigned char)expr[pos])) pos++;
+                            size_t st = pos;
+                            while (pos < expr.size() && isalnum((unsigned char)expr[pos])) pos++;
+                            if (pos > st && isalpha((unsigned char)expr[st])) {
+                                string_view tk = expr.substr(st, pos - st);
+                                if (tk != "x" && tk != "ptr") {
+                                    auto fam = reg_family(tk);
+                                    if (stack_ptr_regs.count(fam)) { refs_stk = true; is_dyn = true; }
+                                    if (fam != "sp" && fam != "bp" && fam != "x29" && fam != "fp") reg_cnt++;
+                                }
+                            }
+                        }
+                        if (!refs_stk) return "";
+                        if (reg_cnt > 0) is_dyn = true;
+                        if (is_dyn) return "*dyn*";
+                        string norm;
+                        for (char ch : expr) if (ch != ' ' && ch != '\t') norm += ch;
+                        return norm;
+                    };
+                    if (is_x86 && mn == "lea" && dst.find('[') == string_view::npos) {
+                        auto df = reg_family(dst);
+                        zero_regs.erase(df);
+                        bool dummy_dyn = false;
+                        if (!stack_slot_key(rhs, dummy_dyn).empty()) stack_ptr_regs.insert(df);
+                        else stack_ptr_regs.erase(df);
+                        past_prologue = true;
+                        continue;
+                    }
+                    if (!is_x86 && mn == "add" && dst.find('[') == string_view::npos) {
+                        auto df = reg_family(dst);
+                        auto c2 = rhs.find(',');
+                        string_view s1 = c2 == string_view::npos ? rhs : trim_sv(rhs.substr(0, c2));
+                        if (s1 == "sp" || s1 == "x29" || s1 == "fp" || stack_ptr_regs.count(reg_family(s1)))
+                            stack_ptr_regs.insert(df);
+                        else stack_ptr_regs.erase(df);
+                        past_prologue = true;
+                        continue;
+                    }
+                    bool is_x86_rmw_store = is_x86 && dst.find('[') != string_view::npos &&
+                                            (mn == "xor" || mn == "add" || mn == "sub" || mn == "or" || mn == "and");
+                    if (is_x86 && (mn.rfind("mov", 0) == 0 || mn.rfind("vmov", 0) == 0 || is_x86_rmw_store)) {
+                        if (dst.find('[') != string_view::npos && !rhs.empty()) {
+                            bool is_dyn = false;
+                            string sk = stack_slot_key(dst, is_dyn);
+                            if (!sk.empty()) {
+                                bool is_zero = !is_x86_rmw_store &&
+                                               (rhs == "0" || rhs == "0x0" || zero_regs.count(reg_family(rhs)));
+                                if (is_zero) {
+                                    if (is_dyn) dirty_slots.clear();
+                                    else dirty_slots.erase(sk);
+                                } else if (!canary_reg.empty() && reg_family(rhs) == canary_reg) {
+                                    canary_reg.clear(); // GCC -fstack-protector canary save (not user secret data)
+                                } else if (past_prologue || !is_callee_saved(rhs)) {
+                                    dirty_slots[sk] = ln;
+                                }
+                                if (!past_prologue && is_callee_saved(rhs)) continue;
+                            }
+                        } else if (!dst.empty() && dst.find('[') == string_view::npos) {
+                            auto df = reg_family(dst);
+                            if (rhs.find("fs:0x28") != string_view::npos || rhs.find("gs:0x28") != string_view::npos)
+                                canary_reg = df;
+                            else if (canary_reg == df)
+                                canary_reg.clear();
+                            if (rhs == "0" || rhs == "0x0" || zero_regs.count(reg_family(rhs)))
+                                zero_regs.insert(df);
+                            else
+                                zero_regs.erase(df);
+                            if (rhs == "rsp" || rhs == "rbp" || stack_ptr_regs.count(reg_family(rhs)))
+                                stack_ptr_regs.insert(df);
+                            else
+                                stack_ptr_regs.erase(df);
+                        }
+                    } else if (is_x86 && (mn == "xor" || mn == "pxor" || mn == "xorps" || mn == "xorpd" ||
+                                          mn == "vxorps" || mn == "vxorpd" || mn == "vpxor" || mn == "vpxord")) {
+                        auto c2 = rhs.find(',');
+                        if (!dst.empty() && dst.find('[') == string_view::npos) {
+                            auto df = reg_family(dst);
+                            stack_ptr_regs.erase(df);
+                            if (c2 == string_view::npos) {
+                                if (dst == rhs) zero_regs.insert(df);
+                                else zero_regs.erase(df);
+                            } else {
+                                auto s1 = trim_sv(rhs.substr(0, c2));
+                                auto s2 = trim_sv(rhs.substr(c2 + 1));
+                                if (!s1.empty() && s1 == s2) zero_regs.insert(df);
+                                else zero_regs.erase(df);
+                            }
+                        }
+                    } else if (!is_x86 && (mn == "str" || mn == "strb" || mn == "strh" ||
+                                           mn == "stur" || mn == "sturb" || mn == "sturh" || mn == "stp")) {
+                        bool is_dyn = false;
+                        string sk = stack_slot_key(rhs, is_dyn);
+                        if (!sk.empty()) {
+                            bool is_zero = (dst == "xzr" || dst == "wzr");
+                            bool cs_save = is_callee_saved(dst);
+                            if (mn == "stp") {
+                                auto c2 = rhs.find(',');
+                                string_view src2 = c2 == string_view::npos ? string_view() : trim_sv(rhs.substr(0, c2));
+                                is_zero = is_zero && (src2 == "xzr" || src2 == "wzr");
+                                cs_save = cs_save && is_callee_saved(src2);
+                            }
+                            if (is_zero) {
+                                if (is_dyn) dirty_slots.clear();
+                                else dirty_slots.erase(sk);
+                            } else if (past_prologue || !cs_save) {
+                                dirty_slots[sk] = ln;
+                            }
+                            if (!past_prologue && cs_save) continue;
+                        }
+                    } else if (!dst.empty() && dst.find('[') == string_view::npos &&
+                               mn != "cmp" && mn != "test" && mn != "push" && mn != "nop") {
+                        auto df = reg_family(dst);
+                        zero_regs.erase(df);
+                        bool keep_sp_arith = stack_ptr_regs.count(df) &&
+                                             (mn == "inc" || mn == "dec" ||
+                                              ((mn == "add" || mn == "sub") && !rhs.empty() &&
+                                               (isdigit((unsigned char)rhs[0]) || rhs[0] == '-' || rhs[0] == '+')));
+                        if (!keep_sp_arith) stack_ptr_regs.erase(df);
+                    }
+                    past_prologue = true;
+                }
+                if (!dirty_slots.empty()) {
+                    return cat(rs, ": forbidden unscrubbed #secret stack spill: ", dirty_slots.begin()->second);
+                }
+            }
+            return "";
+        };
         struct GateRes {
             string qname, status, detail;
             bool is_cf = false, is_ct = false, is_sec = false, is_vec = false, is_gpu = false, has_sz = false;
@@ -3929,7 +4662,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         vector<GateRes> gres;
         size_t n_checked = 0, n_passed = 0, n_failed = 0, release_syms_audited = 0;
         for (auto &gt : gate_targets) {
-            string eff_ct = !ct_mode.empty() ? ct_mode : ((gt.is_stdlib && !gt.is_ct_strict) ? "loop" : "strict");
+            string eff_ct = !ct_mode.empty() ? ct_mode : ((gt.is_ct_loop || (gt.is_stdlib && !gt.is_ct_strict)) ? "loop" : "strict");
             GateRes gr;
             gr.qname = gt.qname;
             gr.is_cf = gt.is_checkfree; gr.is_ct = gt.is_ct; gr.is_sec = gt.is_secret;
@@ -3960,6 +4693,10 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                     size_t ct_insns = 0, ct_callees = 0;
                     vector<string> ct_viols;
                     run_ct_check(syms, eff_ct, ct_insns, ct_callees, ct_viols);
+                    if (gt.is_secret) {
+                        auto sp_err = has_unscrubbed_secret_spill(syms);
+                        if (!sp_err.empty()) ct_viols.push_back(std::move(sp_err));
+                    }
                     gr.ct_viols = ct_viols.size();
                     if (!ct_viols.empty() && gr.detail.empty()) gr.detail = ct_viols[0];
                 }
@@ -3985,6 +4722,10 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                             size_t ct_insns = 0, ct_callees = 0;
                             vector<string> ct_viols;
                             run_ct_check(rel_syms, eff_ct, ct_insns, ct_callees, ct_viols);
+                            if (gt.is_secret) {
+                                auto sp_err = has_unscrubbed_secret_spill(rel_syms);
+                                if (!sp_err.empty()) ct_viols.push_back(std::move(sp_err));
+                            }
                             gr.ct_viols += ct_viols.size();
                             if (!ct_viols.empty() && gr.detail.empty()) gr.detail = cat("[release] ", ct_viols[0]);
                         }
@@ -5347,6 +6088,7 @@ int Main(int argc, char **argv) {
     unsigned z3_quake = 0;
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
     auto strict_no_extern_bce = false;
+    auto extern_check_ensures = false;
     string verdict_format = "text";
     string verdict_mode;
     string spec_lock_expected;
@@ -5500,6 +6242,7 @@ int Main(int argc, char **argv) {
             if (verdict_format == "json") json = true;
         }
         else if (arg == "--audit-policy" && i + 1 < argc) auditpolicy = argv[++i];
+        else if (arg.rfind("--audit-policy=", 0) == 0) auditpolicy = arg.substr(15);
         else if (arg == "--unslop") unslop = true;
         else if (arg == "--fail-on-proven") unslop_fail_on_proven = true;
         else if (arg == "--allow-todo") allow_todo = true;
@@ -5623,6 +6366,7 @@ int Main(int argc, char **argv) {
         }
         else if (arg == "--no-bce") { nobce = true; explicit_nobce = true; }
         else if (arg == "--strict-no-extern-bce") strict_no_extern_bce = true;
+        else if (arg == "--extern-check-ensures") extern_check_ensures = true;
         else if (arg == "--reverse-independent") reverseindep = true;
         else if (arg == "--no-z3") noz3 = true;
         else if (arg == "--contracts=prove") { noz3 = false; contracts_require_proved = true; contracts_off = false; }
@@ -5942,6 +6686,10 @@ int Main(int argc, char **argv) {
         if (files.size() == files_before) {
             for (int k = i_start; k <= i; k++) raw_opt_tokens.push_back(argv[k]);
         }
+    }
+    if (extern_check_ensures && contracts_off) {
+        fprintf(stderr, "error: --extern-check-ensures cannot be combined with --contracts=off\n");
+        return 1;
     }
     if (!tla_spacer_file.empty())
         return Z3CheckChcFile(tla_spacer_file.c_str(), tla_spacer_rlimit, stdout);
@@ -6937,7 +7685,8 @@ int Main(int argc, char **argv) {
         // / `embed_shader` additions) publish into `test_pass2`.
         size_t pre_tc_emb_count = astp->embeddedinputs ? astp->embeddedinputs->size() : 0;
         if (verb == "test" && jit && !nocgen && progargs.empty() && !debuginfo && opt_limit < 0 &&
-            !noscriptcache && cas::Z3CacheEnabled() && !explicit_z3 && !audit && !bcetest && !bcelines &&
+            !noscriptcache && cas::Z3CacheEnabled() && !explicit_z3 && !audit && auditpolicy.empty() &&
+            !bcetest && !bcelines &&
             !bcehot && !reverseindep && !noelide && !norfcheck && !specs && !stacks && !simdreport &&
             !claims && claimssince.empty() && !contractsprop && !unslop && !jsondiag &&
             astp->check_requests.empty()) {
@@ -6948,7 +7697,8 @@ int Main(int argc, char **argv) {
             tkh.Update(cat(astp->target.os, "|", astp->target.arch, "|", astp->target.ptr_bits, "|",
                            debug ? 1 : 0, "|", optlevel, "|", explicit_nobce ? 1 : 0, "|",
                            nobce ? 1 : 0, "|", noz3 ? 1 : 0, "|", contracts_off ? 1 : 0, "|",
-                           allow_todo ? 1 : 0, "|", strict_no_extern_bce ? 1 : 0, "\n"));
+                           allow_todo ? 1 : 0, "|", strict_no_extern_bce ? 1 : 0, "|",
+                           extern_check_ensures ? 1 : 0, "\n"));
             for (auto &d : cdefines) { tkh.Update(d); tkh.UpdateByte(0); }
             tkh.UpdateByte('\n');
             for (size_t fi = 0; fi < astp->sources.size(); fi++) {
@@ -7454,7 +8204,8 @@ int Main(int argc, char **argv) {
                         for (auto &s : ghashes) { gh.Update(s); gh.UpdateByte('\n'); }
                         auto tkey = cas::KeyHex2("test_fn1", gh.Hex(),
                             cat(CompilerSemHash(), "|", RuntimeVersion(), "|",
-                                debug ? "D" : "R", "|", optlevel, "|", ast.target.os, "|", ast.target.arch, "|", cdef_sig));
+                                debug ? "D" : "R", "|", optlevel, "|", ast.target.os, "|", ast.target.arch, "|",
+                                extern_check_ensures ? 1 : 0, "|", cdef_sig));
                         string cached_ok;
                         if (cas::Get(tkey, cached_ok, "ok") && cached_ok.rfind("ok\n", 0) == 0) {
                             string replay = cached_ok.substr(3);
@@ -7812,6 +8563,7 @@ int Main(int argc, char **argv) {
             }
         }
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
+        ast.extern_check_ensures = extern_check_ensures;
         string build_cert_json;
         if (!noz3 || contracts_off || verdict) {
             auto t_z3 = chrono::steady_clock::now();
@@ -7944,6 +8696,161 @@ int Main(int argc, char **argv) {
                             th.file.c_str(), th.line, th.col, th.detail.c_str(), th.fn.c_str());
                 }
                 return 1;
+            }
+        }
+        // `54A-ASM-CT-MEM-EXTERN`: `--extern-check-ensures` wraps every reached `extern fn`
+        // that declares `ensures` clauses in a runtime postcondition check right before CodeGen
+        // (post-Z3/post-BCE so checks can never be elided; 0% overhead when off).
+        if (ast.extern_check_ensures) {
+            auto *str_ty = ast.SliceOf(ast.ConstOf(ast.inttypes[IS_U8]), Line {});
+            // Only wrap extern specs actually referenced by live code (never emit unlinked platform-guarded externs!).
+            set<FnSpec *> called_ext;
+            function<void(Node *)> find_ext = [&](Node *n) {
+                if (!n) return;
+                if (auto *c = Is<Call>(n)) {
+                    if (c->spec && c->spec->sf && c->spec->sf->isextern && !c->spec->ext_ensures.empty())
+                        called_ext.insert(c->spec);
+                    for (auto d : c->dispatch)
+                        if (d && d->sf && d->sf->isextern && !d->ext_ensures.empty()) called_ext.insert(d);
+                }
+                RunChildren(n, find_ext);
+            };
+            size_t orig_specs = ast.fnspecs.size();
+            for (size_t si = 0; si < orig_specs; si++)
+                if (ast.fnspecs[si] && ast.fnspecs[si]->live && ast.fnspecs[si]->body) find_ext(ast.fnspecs[si]->body);
+            ast.ForEachRootTree(find_ext);
+            map<FnSpec *, FnSpec *> wrap_map;
+            for (size_t si = 0; si < orig_specs; si++) {
+                auto *ext_sp = ast.fnspecs[si];
+                if (!ext_sp || !called_ext.count(ext_sp)) continue;
+                auto ln = ext_sp->sf->line;
+                auto *wsf = new SFunction();
+                ast.functions.push_back(wsf);
+                wsf->name = ast.Intern(cat("__ext_chk_", ext_sp->sf->name, "_", si));
+                wsf->qname = ast.Intern(cat("__ext_chk_", ext_sp->sf->qname, "_", si));
+                wsf->line = ln;
+                wsf->ns = ext_sp->sf->ns;
+                wsf->params = ext_sp->sf->params;
+                wsf->rets = ext_sp->rets;
+                wsf->has_rets = !ext_sp->rets.empty();
+                auto *wsp = ast.NewFnSpec();
+                wsf->specs.push_back(wsp);
+                wsp->sf = wsf;
+                wsp->argtypes = ext_sp->argtypes;
+                wsp->roots = ext_sp->roots;
+                if (wsp->roots.size() < ext_sp->params.size()) wsp->roots.resize(ext_sp->params.size());
+                wsp->views = ext_sp->views;
+                if (wsp->views.size() < ext_sp->params.size()) wsp->views.resize(ext_sp->params.size());
+                wsp->rets = ext_sp->rets;
+                wsp->results.resize(ext_sp->rets.size(), nullptr);
+                wsp->retsknown = true;
+                wsp->live = true;
+                wsp->params = ext_sp->params;
+                for (auto *pv : wsp->params) if (pv) {
+                    pv->isparam = true;
+                    pv->assigned = pv->maybeassigned = true;
+                    pv->ownerspec = wsp;
+                }
+                auto *body = ast.New<Block>(ln);
+                body->exprtype = ast.voidtype;
+                wsp->body = body;
+                auto *ic = ast.New<Call>(ln, ast.New<Ident>(ln, ext_sp->sf->name));
+                ic->spec = ext_sp;
+                ic->rettypes = ext_sp->rets;
+                ic->exprtype = ext_sp->rets.empty() ? ast.voidtype : ext_sp->rets[0];
+                for (auto *pv : wsp->params) {
+                    auto *pid = ast.New<Ident>(ln, pv->name);
+                    pid->vdef = pv;
+                    pid->exprtype = pv->type;
+                    ic->args.push_back(pid);
+                }
+                VarDef *rvd = ext_sp->ext_result;
+                if (!ext_sp->rets.empty()) {
+                    if (!rvd) {
+                        rvd = ast.NewVarDef();
+                        rvd->name = "result";
+                        rvd->type = ext_sp->rets[0];
+                        rvd->line = ln;
+                        rvd->assigned = rvd->maybeassigned = true;
+                    }
+                    rvd->ownerspec = wsp;
+                    auto *decl = ast.New<VarDecl>(ln, false);
+                    decl->names.push_back("result");
+                    decl->inits.push_back(ic);
+                    decl->defs.push_back(rvd);
+                    decl->exprtype = ast.voidtype;
+                    body->stmts.push_back(decl);
+                } else {
+                    body->stmts.push_back(ic);
+                }
+                // Re-home all local VarDefs (incl. MatchExpr::Arm::captures) inside `ext_ensures` to `wsp`
+                // and revive `live = true` on any helper FnSpecs transitively called by `ext_ensures`.
+                vector<FnSpec *> revive_q;
+                auto mark_live = [&](FnSpec *cal) {
+                    if (cal && !cal->live) { cal->live = true; revive_q.push_back(cal); }
+                };
+                function<void(Node *, bool)> walk_ens = [&](Node *nd, bool do_rehome) {
+                    if (!nd) return;
+                    if (do_rehome) NodeVars(nd, [&](VarDef *d) { if (d && d->ownerspec == ext_sp) d->ownerspec = wsp; });
+                    if (auto *cl = Is<Call>(nd)) {
+                        mark_live(cl->spec);
+                        for (auto *d : cl->dispatch) mark_live(d);
+                        for (auto &fm : cl->fmtspecs) mark_live(fm.second);
+                    }
+                    RunChildren(nd, [&](Node *ch) { walk_ens(ch, do_rehome); });
+                };
+                for (size_t ei = 0; ei < ext_sp->ext_ensures.size(); ei++) {
+                    auto *cond = ext_sp->ext_ensures[ei];
+                    walk_ens(cond, true);
+                    for (size_t ri = 0; ri < revive_q.size(); ri++)
+                        if (revive_q[ri]->body) walk_ens(revive_q[ri]->body, false);
+                    revive_q.clear();
+                    auto *ab = ast.New<Call>(ln, ast.New<Ident>(ln, "abort"));
+                    ab->builtin = B_ABORT;
+                    ab->exprtype = ast.voidtype;
+                    string src_s = ei < ext_sp->sf->ensures_src.size()
+                                       ? string(ext_sp->sf->ensures_src[ei])
+                                       : string("ensures");
+                    auto *sl = ast.New<StrLit>(ln, cat("extern ensures failed: ", ext_sp->sf->qname, ": ", src_s));
+                    sl->exprtype = str_ty;
+                    ab->args.push_back(sl);
+                    auto *tb = ast.New<Block>(ln);
+                    tb->exprtype = ast.voidtype;
+                    auto *eb = ast.New<Block>(ln);
+                    eb->exprtype = ast.voidtype;
+                    eb->stmts.push_back(ab);
+                    auto *chk = ast.New<IfExpr>(ln, cond, tb, eb);
+                    chk->exprtype = ast.voidtype;
+                    chk->contract = 0;
+                    chk->nobc = false;
+                    body->stmts.push_back(chk);
+                }
+                auto *ret = ast.New<Return>(ln);
+                ret->target = wsf;
+                ret->targetspec = wsp;
+                ret->exprtype = ast.voidtype;
+                if (!ext_sp->rets.empty() && rvd) {
+                    auto *rid = ast.New<Ident>(ln, "result");
+                    rid->vdef = rvd;
+                    rid->exprtype = rvd->type;
+                    ret->vals.push_back(rid);
+                }
+                body->stmts.push_back(ret);
+                wrap_map[ext_sp] = wsp;
+            }
+            if (!wrap_map.empty()) {
+                function<void(Node *)> rewrite_ext = [&](Node *n) {
+                    if (!n) return;
+                    if (auto *c = Is<Call>(n)) {
+                        if (auto it = wrap_map.find(c->spec); it != wrap_map.end()) c->spec = it->second;
+                        for (auto &d : c->dispatch)
+                            if (auto it = wrap_map.find(d); it != wrap_map.end()) d = it->second;
+                    }
+                    RunChildren(n, rewrite_ext);
+                };
+                for (size_t si = 0; si < orig_specs; si++)
+                    if (ast.fnspecs[si] && ast.fnspecs[si]->body) rewrite_ext(ast.fnspecs[si]->body);
+                ast.ForEachRootTree(rewrite_ext);
             }
         }
         // Release `goose build`: optimize embedded SPIR-V (both `GSHD` & `GBDL` Vulkan bundles) with
@@ -8353,7 +9260,7 @@ int Main(int argc, char **argv) {
         };
         bool want_script_cache = verb == "run" && !noscriptcache && !debuginfo && !nocgen && opt_limit < 0 &&
                                  !parseonly && !dump && !tokens && !multitest && !contractsprop &&
-                                 overlays_raw.empty() &&
+                                 auditpolicy.empty() && overlays_raw.empty() &&
                                  (scriptcache || script_has_shebang(file));
         string script_dir, script_bin, script_deps;
         build_script_cache = false;
@@ -8365,7 +9272,8 @@ int Main(int argc, char **argv) {
             auto key = cas::KeyHex("script", cat("script3\n", root_name, "\n", root_hash, "\n",
                                                  CompilerSemHash(), "\n", RuntimeVersion(), "\n",
                                                  optlevel, "\n", nobce, "\n", noz3, "\n",
-                                                 contracts_off, "\n", contracts_require_proved,
+                                                 contracts_off, "\n", contracts_require_proved, "\n",
+                                                 extern_check_ensures ? 1 : 0,
                                                  "\n", ccrequest, "\n", dkey));
             #ifdef _WIN32
                 script_bin = cas::ObjectPath(key, "exe");

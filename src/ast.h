@@ -3655,6 +3655,9 @@ struct Package {
     vector<DylibSpelling> dylibs;           // The sidecar's, by name, each once.
     string output;                          // A program's executable, relative to its root.
     vector<int> required;                   // The packages its files require (§4.3), by index.
+    int dep_depth = 0;                      // 0 = root/stdlib, 1 = direct dep, >=2 = transitive dep (54A).
+    string source_ref;                      // Git ref as declared ("" for path/stdlib).
+    string source_sha256;                   // Optional `#sha256:<64hex>` content pin.
 
     bool HasNative() const { return !csources.empty() || !cmake_target.empty(); }
 };
@@ -3905,10 +3908,22 @@ struct Ast {
     }
     vector<Package> packages;
     vector<int> filepkg;                                // Per source, its package.
+    bool extern_check_ensures = false;                  // `--extern-check-ensures` runtime postcondition wrappers (54A).
     bool StdlibFile(int fileidx) const {
         if (fileidx < 0 || fileidx >= (int)filepkg.size()) return false;
         auto pkg = filepkg[fileidx];
         return pkg >= 0 && pkg < (int)packages.size() && packages[pkg].stdlib;
+    }
+    bool IsExternalPackageFile(int fileidx) const {
+        if (fileidx < 0 || fileidx >= (int)filepkg.size()) return false;
+        auto pkg = filepkg[fileidx];
+        return pkg > 0 && pkg < (int)packages.size() && !packages[pkg].stdlib;
+    }
+    int PackageDepth(int fileidx) const {
+        if (fileidx < 0 || fileidx >= (int)filepkg.size()) return 0;
+        auto pkg = filepkg[fileidx];
+        if (pkg <= 0 || pkg >= (int)packages.size() || packages[pkg].stdlib) return 0;
+        return packages[pkg].dep_depth;
     }
     // Whether this file is in a package fetched into GOOSE_HOME/pkg, whose
     // deprecated spellings are its authors' to change, not the program's:

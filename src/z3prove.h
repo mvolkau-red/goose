@@ -9015,8 +9015,10 @@ struct ContractProver {
                 emit_str_arr("comptime_tcb_fns", comptime_tcb_fns);
                 emit_str_arr("partial_recursive_fns", partial_recursive_fns);
                 fprintf(cfg.msgs, "\"mutants\":{\"killed\":%d,\"total\":%d,\"survived\":%d,\"unbroken\":%d,\"clauses_tested\":%d},"
+                        "\"extern_check_ensures\":%s,"
                         "\"spec_audit\":{\"folded_false\":%d,\"unbroken\":%d,\"unused_assumptions\":%d,\"admitted_by_assert\":%d,\"rlimit_headroom_warns\":%d,\"program_aborts\":%d,\"program_trusted\":%d,\"program_narrowing\":%d,\"unslop_proven\":%d,\"todo_dbg\":%d}",
                         mut_killed, mut_total, mut_survived, unbroken, (int)breaks.size(),
+                        ast.extern_check_ensures ? "true" : "false",
                         folded_false_contracts, unbroken, unused_assumptions_total, admitted_by_assert,
                         rlimit_headroom_warns, trap_counts_b[0][4], trusted_b[0], narrow_b[0],
                         cfg.unslop_proven, cfg.todo_dbg_count);
