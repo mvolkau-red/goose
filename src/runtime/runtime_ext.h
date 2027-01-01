@@ -784,6 +784,8 @@ GS_API uint8_t gs_os_read_file_at(int64_t parent_fd, sl_u8 name, gs_rref out);
 GS_API uint8_t gs_os_cap_read_file(sl_u8 root, sl_u8 rel, gs_rref out);
 GS_API uint8_t gs_os_cap_write_file(sl_u8 root, sl_u8 rel, sl_u8 data);
 GS_API uint64_t gs_os_cap_mmap_shared(sl_u8 root, sl_u8 rel);
+GS_API uint8_t gs_os_cap_entry_kind(sl_u8 dir, sl_u8 name);
+GS_API uint64_t gs_os_confine_process(sl_u8 fs_root, uint8_t allow_write, uint8_t allow_io, uint8_t allow_extern, uint8_t allow_thread);
 GS_API uint8_t gs_os_read_dir_du_fd(int64_t fd, gs_rref dirs_out, int64_t *bytes_out,
                                     int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out);
 GS_API uint8_t gs_os_cwd(gs_rref out);

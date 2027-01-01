@@ -30,6 +30,9 @@ extern fn backend_raw(h: i64) -> i64 = "goose_hio_backend";
 
 // General completion-based proactor I/O (`stdlib/io_ring.goose`) raw bindings.
 extern fn ior_ring_new(max_slots: i64, rx_bufs: i64, rx_buf_size: i64) -> i64 = "goose_ior_ring_new";
+extern fn ior_ring_new_confined(max_slots: i64, rx_bufs: i64, rx_buf_size: i64, require_confined: bool) -> i64 = "goose_ior_ring_new_confined";
+extern fn ior_ring_is_confined(h: i64) -> bool = "goose_ior_ring_is_confined";
+extern fn ior_probe_openat_denied(h: i64) -> i64 = "goose_ior_probe_openat_denied";
 extern fn ior_ring_free(h: i64) = "goose_ior_ring_free";
 extern fn ior_listen(h: i64, host: const u8[:], port: i64, reuseport: bool) -> i64 = "goose_ior_listen";
 extern fn ior_add_listen(h: i64, host: const u8[:], port: i64, reuseport: bool) -> i64 = "goose_ior_add_listen";

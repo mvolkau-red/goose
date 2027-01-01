@@ -9719,6 +9719,8 @@ GS_API uint8_t gs_os_read_file_at(int64_t parent_fd, sl_u8 name, gs_rref out);
 GS_API uint8_t gs_os_cap_read_file(sl_u8 root, sl_u8 rel, gs_rref out);
 GS_API uint8_t gs_os_cap_write_file(sl_u8 root, sl_u8 rel, sl_u8 data);
 GS_API uint64_t gs_os_cap_mmap_shared(sl_u8 root, sl_u8 rel);
+GS_API uint8_t gs_os_cap_entry_kind(sl_u8 dir, sl_u8 name);
+GS_API uint64_t gs_os_confine_process(sl_u8 fs_root, uint8_t allow_write, uint8_t allow_io, uint8_t allow_extern, uint8_t allow_thread);
 GS_API uint8_t gs_os_read_dir_du_fd(int64_t fd, gs_rref dirs_out, int64_t *bytes_out,
                                     int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out);
 GS_API uint8_t gs_os_cwd(gs_rref out);
@@ -9824,11 +9826,11 @@ GS_API uint64_t gs_os_alloc_huge_numa(int64_t bytes, int64_t node);
 GS_API void gs_os_free_huge(uint64_t ptr, int64_t bytes);
 GS_API uint8_t gs_os_huge_write(uint64_t ptr, int64_t cap, int64_t off, sl_u8 src);
 GS_API uint8_t gs_os_huge_read(uint64_t ptr, int64_t cap, int64_t off, sl_u8 dst);
-GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes);
+)GSRT"
+R"GSRT(GS_API uint64_t gs_os_shared_page_new(uint64_t ptr, int64_t bytes);
 GS_API uint64_t gs_os_shared_page_from_static(sl_u8 s);
 GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path);
-)GSRT"
-R"GSRT(GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager);
+GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager);
 GS_API void gs_os_shared_page_advise_willneed(uint64_t h);
 GS_API uint64_t gs_os_shared_page_add_refs(uint64_t h, int64_t n);
 GS_API uint64_t gs_os_shared_page_clone(uint64_t h);
@@ -11164,8 +11166,17 @@ R"GSRT(#include <errno.h>
 #include <sys/resource.h>
 #ifndef __TINYC__
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <linux/perf_event.h>
+#ifdef __has_include
+#if __has_include(<linux/filter.h>) && __has_include(<linux/seccomp.h>) && __has_include(<linux/audit.h>)
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#define GS_HAS_LINUX_SECCOMP 1
+#endif
+#endif
 #endif
 #elif defined(__APPLE__)
 #include <sys/resource.h>
@@ -12160,24 +12171,134 @@ static uint8_t gs_os_read_dir_du_fd_impl(int fd, gs_rref dirs_out, int64_t *byte
 #endif
 
 )GSRT"
-R"GSRT(/* `53B-SEC-DPOP-DSSE` (CAP-02): TOCTOU-free jailed file I/O for `cap::Fs`.
+R"GSRT(/* `53B-SEC-DPOP-DSSE` (CAP-02) + `54A-CAP-CONFINEMENT-STACK` (`EXP-OI1`):
+   TOCTOU-free jailed file I/O for `cap::Fs` + Win32 DOS/8.3/magic-root/hardlink hardening.
    Linux: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` with
    component-wise `openat(..., O_NOFOLLOW | O_CLOEXEC)` fallback on pre-5.6 kernels & POSIX.
    Windows: handle-chained `NtCreateFile(RootDirectory = cur_dir, FILE_OPEN_REPARSE_POINT)`
-   + `GetFileType == FILE_TYPE_DISK` + `GetFileInformationByHandle` (zero TOCTOU, zero DOS device
-   translation, zero UNC escape). */
-static int gs_os_cap_rel_safe(sl_u8 rel) {
+   + `GetFileType == FILE_TYPE_DISK` + `GetFileInformationByHandle` (`nNumberOfLinks > 1`
+   rejected on write ONLY, keeping read open for Nix/Git hardlinked stores — 0 extra syscalls!). */
+static int gs_os_is_win_dos_reserved(const uint8_t *s, int64_t n) {
+    /* Strip trailing spaces/dots, stop at first dot, then strip trailing spaces before dot (`CON .txt`). */
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '.')) n--;
+    int64_t base = n;
+    for (int64_t i = 0; i < n; i++) {
+        if (s[i] == '.') { base = i; break; }
+    }
+    while (base > 0 && s[base - 1] == ' ') base--;
+    if (base < 3 || base > 7) return 0;
+    uint8_t u[8];
+    for (int64_t i = 0; i < base; i++) {
+        uint8_t c = s[i];
+        u[i] = (c >= 'a' && c <= 'z') ? (uint8_t)(c - 32) : c;
+    }
+    if (base == 3) {
+        return (u[0] == 'C' && u[1] == 'O' && u[2] == 'N') ||
+               (u[0] == 'P' && u[1] == 'R' && u[2] == 'N') ||
+               (u[0] == 'A' && u[1] == 'U' && u[2] == 'X') ||
+               (u[0] == 'N' && u[1] == 'U' && u[2] == 'L');
+    }
+    if (base == 4 && u[3] >= '1' && u[3] <= '9') {
+        return (u[0] == 'C' && u[1] == 'O' && u[2] == 'M') ||
+               (u[0] == 'L' && u[1] == 'P' && u[2] == 'T');
+    }
+    if (base == 6 && u[0] == 'C' && u[1] == 'O' && u[2] == 'N' && u[3] == 'I' && u[4] == 'N' && u[5] == '$') return 1;
+    if (base == 7 && u[0] == 'C' && u[1] == 'O' && u[2] == 'N' && u[3] == 'O' && u[4] == 'U' && u[5] == 'T' && u[6] == '$') return 1;
+    return 0;
+}
+
+)GSRT"
+R"GSRT(#ifdef _WIN32
+static int gs_os_is_win_short83(const uint8_t *s, int64_t n) {
+    for (int64_t i = 1; i + 1 < n; i++) {
+        if (s[i] == '~' && s[i + 1] >= '0' && s[i + 1] <= '9') {
+            int64_t j = i + 1;
+            while (j < n && s[j] >= '0' && s[j] <= '9') j++;
+            if (j == n || s[j] == '.') return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
+)GSRT"
+R"GSRT(static int gs_os_ascii_ieq_prefix(const uint8_t *s, int64_t n, const char *pfx) {
+    int64_t plen = 0;
+    while (pfx[plen]) plen++;
+    if (n < plen) return 0;
+    for (int64_t i = 0; i < plen; i++) {
+        uint8_t a = s[i], b = (uint8_t)pfx[i];
+        if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (uint8_t)(b + 32);
+        if (a != b) return 0;
+    }
+    return n == plen || s[plen] == '/' || s[plen] == '\\';
+}
+
+)GSRT"
+R"GSRT(static int gs_os_cap_root_safe(sl_u8 root) {
+    if (root.len <= 0 || root.len >= GS_OS_PATH_MAX) return 0;
+    /* Block Windows extended/device/NT/UNC prefixes (`\\?\`, `\\.\`, `\??\`, `//`, `\\`). */
+    if (root.len >= 2 && (root.data[0] == '\\' || root.data[0] == '/') &&
+        (root.data[1] == '\\' || root.data[1] == '/' || root.data[1] == '?')) {
+        return 0;
+    }
+    /* Reject NUL, duplicate separators (`//`/`\\`), and `.`/`..` segments (preventing `/./proc`, `/tmp/../proc`). */
+    for (int64_t i = 0; i < root.len; i++) {
+        uint8_t c = root.data[i];
+        if (c == 0) return 0;
+        if ((c == '/' || c == '\\') && i + 1 < root.len &&
+            (root.data[i + 1] == '/' || root.data[i + 1] == '\\')) {
+            return 0;
+        }
+    }
+    int64_t pos = 0;
+    while (pos < root.len) {
+        if (root.data[pos] == '/' || root.data[pos] == '\\') { pos++; continue; }
+        int64_t st = pos;
+        while (pos < root.len && root.data[pos] != '/' && root.data[pos] != '\\') pos++;
+        int64_t sl = pos - st;
+        if ((sl == 1 && root.data[st] == '.') || (sl == 2 && root.data[st] == '.' && root.data[st + 1] == '.')) {
+            /* Allow standalone `"."` root? No: require explicit non-dot path except `"."` itself if len == 1. */
+            if (!(root.len == 1 && sl == 1)) return 0;
+        }
+    }
+    /* Block macOS volfs / APFS data shadow root and POSIX virtual pseudo-roots. */
+    if (gs_os_ascii_ieq_prefix(root.data, root.len, "/.vol") ||
+        gs_os_ascii_ieq_prefix(root.data, root.len, "/system/volumes/data") ||
+        gs_os_ascii_ieq_prefix(root.data, root.len, "/proc") ||
+        gs_os_ascii_ieq_prefix(root.data, root.len, "/dev") ||
+        gs_os_ascii_ieq_prefix(root.data, root.len, "/sys")) {
+        return 0;
+    }
+    return 1;
+}
+
+)GSRT"
+R"GSRT(static int gs_os_cap_rel_safe(sl_u8 rel) {
     if (rel.len <= 0 || rel.len >= GS_OS_PATH_MAX) return 0;
     if (rel.data[0] == '/' || rel.data[0] == '\\') return 0;
     if (rel.data[rel.len - 1] == '/' || rel.data[rel.len - 1] == '\\') return 0;
-    for (int64_t i = 0; i < rel.len; i++) {
-        uint8_t c = rel.data[i];
-        if (c == 0 || c == ':') return 0;
-        if (c == '.' && i + 1 < rel.len && rel.data[i + 1] == '.') {
-            int p_ok = (i == 0 || rel.data[i - 1] == '/' || rel.data[i - 1] == '\\');
-            int n_ok = (i + 2 == rel.len || rel.data[i + 2] == '/' || rel.data[i + 2] == '\\');
-            if (p_ok && n_ok) return 0;
+    int64_t pos = 0;
+    while (pos < rel.len) {
+        while (pos < rel.len && (rel.data[pos] == '/' || rel.data[pos] == '\\')) pos++;
+        if (pos >= rel.len) break;
+        int64_t st = pos;
+        while (pos < rel.len && rel.data[pos] != '/' && rel.data[pos] != '\\') {
+            uint8_t c = rel.data[pos];
+            if (c == 0 || c == ':') return 0;
+            pos++;
         }
+        int64_t sl = pos - st;
+        if (sl == 2 && rel.data[st] == '.' && rel.data[st + 1] == '.') return 0;
+        if (gs_os_is_win_dos_reserved(rel.data + st, sl)) return 0;
+#ifdef _WIN32
+        if (!(sl == 1 && rel.data[st] == '.') &&
+            (rel.data[st + sl - 1] == '.' || rel.data[st + sl - 1] == ' ')) {
+            return 0;
+        }
+        if (gs_os_is_win_short83(rel.data + st, sl)) return 0;
+#endif
     }
     return 1;
 }
@@ -12193,7 +12314,7 @@ struct gs_os_open_how { uint64_t flags, mode, resolve; };
 
 )GSRT"
 R"GSRT(static int gs_os_open_jailed_posix(sl_u8 root, sl_u8 rel, int for_write) {
-    if (!gs_os_cap_rel_safe(rel)) return -1;
+    if (!gs_os_cap_root_safe(root) || !gs_os_cap_rel_safe(rel)) return -1;
     for (int64_t i = 0; i < rel.len; i++) {
         if (rel.data[i] == '\\') return -1;
     }
@@ -12215,7 +12336,10 @@ R"GSRT(static int gs_os_open_jailed_posix(sl_u8 root, sl_u8 rel, int for_write) 
             close(dirfd);
             if (fd < 0) return -1;
             struct stat st;
-            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (for_write && st.st_nlink > 1)) {
+                close(fd);
+                return -1;
+            }
             return fd;
         }
     }
@@ -12250,7 +12374,10 @@ R"GSRT(static int gs_os_open_jailed_posix(sl_u8 root, sl_u8 rel, int for_write) 
             close(cur);
             if (fd < 0) return -1;
             struct stat st;
-            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (for_write && st.st_nlink > 1)) {
+                close(fd);
+                return -1;
+            }
             return fd;
         }
     }
@@ -12298,7 +12425,7 @@ R"GSRT(static gs_nt_create_file_fn gs_os_get_nt_create_file(void) {
 
 )GSRT"
 R"GSRT(static HANDLE gs_os_open_jailed_win32(sl_u8 root, sl_u8 rel, int for_write) {
-    if (!gs_os_cap_rel_safe(rel)) return INVALID_HANDLE_VALUE;
+    if (!gs_os_cap_root_safe(root) || !gs_os_cap_rel_safe(rel)) return INVALID_HANDLE_VALUE;
     gs_nt_create_file_fn nt_create = gs_os_get_nt_create_file();
     if (!nt_create) return INVALID_HANDLE_VALUE;
 
@@ -12394,7 +12521,8 @@ R"GSRT(    wchar_t wrel[GS_OS_PATH_MAX + 2];
             BY_HANDLE_FILE_INFORMATION fi;
             if (GetFileType(nxt) != FILE_TYPE_DISK ||
                 !GetFileInformationByHandle(nxt, &fi) ||
-                (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+                (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+                (for_write && fi.nNumberOfLinks > 1)) {
                 CloseHandle(nxt);
                 return INVALID_HANDLE_VALUE;
             }
@@ -12490,6 +12618,241 @@ R"GSRT(GS_API uint8_t gs_os_cap_write_file(sl_u8 root, sl_u8 rel, sl_u8 data) {
     }
     if (close(fd) != 0) ok = 0;
     return ok ? 1 : 0;
+#endif
+}
+
+)GSRT"
+R"GSRT(/* `54A-CAP-CONFINEMENT-STACK` (`EXP-OI1` T6): Single-component entry kind lookup (`'d'`/`'f'`/`'l'`/`0`/`255`).
+   Win32: `NtQueryDirectoryFile(ReturnSingleEntry=TRUE, FileName=&uname)` — O(log N) 1-syscall NTFS B-tree
+   lookup using exact kernel `$UpCase` folding matching BOTH long `FileName` and 8.3 `ShortName[12]`. */
+GS_API uint8_t gs_os_cap_entry_kind(sl_u8 dir, sl_u8 name) {
+    if (dir.len <= 0 || name.len <= 0 || name.len >= GS_OS_PATH_MAX) return 255;
+    if ((name.len == 1 && name.data[0] == '.') ||
+        (name.len == 2 && name.data[0] == '.' && name.data[1] == '.')) return 255;
+    for (int64_t i = 0; i < name.len; i++) {
+        uint8_t c = name.data[i];
+        if (c == 0 || c == '/' || c == '\\' || c == ':') return 255;
+#ifdef _WIN32
+        if (c == '*' || c == '?' || c == '<' || c == '>' || c == '"') return 255;
+#endif
+    }
+#ifdef _WIN32
+    wchar_t wdir[GS_OS_PATH_MAX + 2], wname[GS_OS_PATH_MAX + 2];
+    int dlen = gs_os_native(dir, wdir);
+    int nlen = gs_os_native(name, wname);
+    if (dlen <= 0 || nlen <= 0 || nlen > 32766) return 255;
+    gs_nt_qdf_fn qdf = gs_os_get_nt_qdf();
+    if (!qdf) return 255;
+    HANDLE h = CreateFileW(wdir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 255;
+    BY_HANDLE_FILE_INFORMATION dfi;
+    if (!GetFileInformationByHandle(h, &dfi) ||
+        !(dfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (dfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(h);
+        return 255;
+    }
+    gs_nt_ustr uname;
+    uname.Length = (USHORT)(nlen * (int)sizeof(wchar_t));
+    uname.MaximumLength = uname.Length;
+    uname.Buffer = wname;
+    uint64_t buf_q[128]; /* 1 KiB: fits single FileIdBothDirectoryInformation entry (max ~624 B). */
+    gs_nt_iosb iosb;
+    iosb.Status = 0;
+    iosb.Information = 0;
+    LONG st = qdf(h, NULL, NULL, NULL, &iosb, buf_q, (ULONG)sizeof(buf_q),
+                  37u /* FileIdBothDirectoryInformation */, TRUE, &uname, TRUE);
+    CloseHandle(h);
+    if (st == (LONG)0xC000000FL || st == (LONG)0x80000006L) return 0; /* NO_SUCH_FILE / NO_MORE_FILES */
+    if (st < 0 || (size_t)iosb.Information < offsetof(gs_file_id_both_dir_info, FileName)) return 255;
+    const gs_file_id_both_dir_info *info = (const gs_file_id_both_dir_info *)buf_q;
+    DWORD attr = info->FileAttributes;
+    return (attr & FILE_ATTRIBUTE_REPARSE_POINT) ? (uint8_t)'l'
+         : (attr & FILE_ATTRIBUTE_DIRECTORY)     ? (uint8_t)'d' : (uint8_t)'f';
+#else
+    char cdir[GS_OS_PATH_MAX + 2], cname[GS_OS_PATH_MAX + 2];
+    if (gs_os_native(dir, cdir) <= 0 || gs_os_native(name, cname) <= 0) return 255;
+    int dfd = open(cdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return 255;
+    struct stat st;
+    int rc = fstatat(dfd, cname, &st, AT_SYMLINK_NOFOLLOW);
+    int err = errno;
+    close(dfd);
+    if (rc != 0) return (err == ENOENT) ? 0 : 255;
+    if (S_ISLNK(st.st_mode)) return (uint8_t)'l';
+    if (S_ISDIR(st.st_mode)) return (uint8_t)'d';
+    if (S_ISREG(st.st_mode)) return (uint8_t)'f';
+    return (uint8_t)'o';
+#endif
+}
+
+)GSRT"
+R"GSRT(/* `54A-CAP-CONFINEMENT-STACK`: 0%-tax kernel process confinement lowering `cap::ConfinementProfile`
+   into Linux Landlock v1..v4 (FS + v4 Net) and `!allow_extern`/`!allow_thread` `seccomp-bpf`.
+   Status bits: 1=NO_NEW_PRIVS, 2=LANDLOCK_FS, 4=LANDLOCK_NET, 8=SECCOMP_NO_EXEC, 16=UNSUPPORTED. */
+GS_API uint64_t gs_os_confine_process(sl_u8 fs_root, uint8_t allow_write, uint8_t allow_io,
+                                      uint8_t allow_extern, uint8_t allow_thread) {
+#if defined(__linux__) && !defined(__TINYC__)
+    uint64_t mask = 0;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 16ULL;
+    mask |= 1ULL;
+
+)GSRT"
+R"GSRT(    /* 1. Linux Landlock (ABI v1..v4 via direct syscall numbers: 444/445/446 on x86_64 & aarch64).
+       Only install when FS is jailed (`fs_root.len > 0`) or unjailed I/O is disallowed (`!allow_io`). */
+#if defined(__x86_64__) || defined(__aarch64__)
+    if (!allow_io || fs_root.len > 0) {
+        struct gs_ll_ruleset_attr {
+            uint64_t handled_access_fs;
+            uint64_t handled_access_net;
+        };
+        struct gs_ll_path_beneath {
+            uint64_t allowed_access;
+            int32_t  parent_fd;
+        } __attribute__((packed));
+        const long nr_create   = 444L;
+        const long nr_add_rule = 445L;
+        const long nr_restrict = 446L;
+        long abi = syscall(nr_create, (void *)NULL, (size_t)0, 1U /* LANDLOCK_CREATE_RULESET_VERSION */);
+        if (abi >= 1) {
+            /* ABI v1 baseline FS rights (bits 0..12 = 0x1FFF), v2 adds REFER (bit 13), v3 adds TRUNCATE (bit 14). */
+            uint64_t fs_ro = (1ULL << 2) | (1ULL << 3); /* READ_FILE | READ_DIR */
+            uint64_t fs_all = 0x1FFFULL;
+            if (abi >= 2) fs_all |= (1ULL << 13);
+            if (abi >= 3) fs_all |= (1ULL << 14);
+            /* RW inside jail: regular files/dirs only (no EXECUTE/MAKE_CHAR/SOCK/FIFO/BLOCK/SYM). */
+            uint64_t fs_rw = fs_all & ~((1ULL << 0) | (1ULL << 6) | (1ULL << 9) | (1ULL << 10) | (1ULL << 11) | (1ULL << 12));
+            struct gs_ll_ruleset_attr rattr;
+            memset(&rattr, 0, sizeof(rattr));
+            rattr.handled_access_fs = fs_all;
+            size_t attr_sz = sizeof(uint64_t);
+            int want_net_block = (abi >= 4 && !allow_io);
+            if (want_net_block) {
+                rattr.handled_access_net = (1ULL << 0) | (1ULL << 1); /* BIND_TCP | CONNECT_TCP */
+                attr_sz = sizeof(rattr);
+            }
+            int rs_fd = (int)syscall(nr_create, &rattr, attr_sz, 0U);
+            if (rs_fd >= 0) {
+                int rules_ok = 1;
+                if (fs_root.len > 0) {
+                    char croot[GS_OS_PATH_MAX + 2];
+                    if (gs_os_cap_root_safe(fs_root) && gs_os_native(fs_root, croot) > 0) {
+#ifdef O_PATH
+                        int pfd = open(croot, O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+#else
+                        int pfd = open(croot, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+#endif
+                        if (pfd >= 0) {
+                            struct gs_ll_path_beneath pb;
+                            pb.allowed_access = allow_write ? fs_rw : fs_ro;
+                            pb.parent_fd = pfd;
+                            if (syscall(nr_add_rule, rs_fd, 1U /* PATH_BENEATH */, &pb, 0U) != 0)
+                                rules_ok = 0;
+                            close(pfd);
+                        } else {
+                            rules_ok = 0;
+                        }
+                    } else {
+                        rules_ok = 0;
+                    }
+                }
+                if (rules_ok && syscall(nr_restrict, rs_fd, 0U) == 0) {
+                    mask |= 2ULL;
+                    if (want_net_block) mask |= 4ULL;
+                }
+                close(rs_fd);
+            }
+        }
+    }
+#endif
+
+)GSRT"
+R"GSRT(    /* 2. Linux `seccomp-bpf` (`!allow_extern` blocks execve/ptrace/bpf/kexec/mount; `!allow_thread` blocks clone/fork/vfork/clone3). */
+#if defined(GS_HAS_LINUX_SECCOMP) && (defined(__x86_64__) || defined(__aarch64__))
+#ifndef SECCOMP_RET_KILL_PROCESS
+#define SECCOMP_RET_KILL_PROCESS SECCOMP_RET_KILL
+#endif
+    if (!allow_extern || !allow_thread) {
+#if defined(__x86_64__)
+        const uint32_t expected_arch = AUDIT_ARCH_X86_64;
+        const uint32_t deny_base[] = {
+            59u,  /* execve */
+            322u, /* execveat */
+            101u, /* ptrace */
+            311u, /* process_vm_writev */
+            321u, /* bpf */
+            246u, /* kexec_load */
+            320u, /* kexec_file_load */
+            175u, /* init_module */
+            313u, /* finit_module */
+            165u, /* mount */
+            166u, /* umount2 */
+            155u, /* pivot_root */
+            161u  /* chroot */
+        };
+        const uint32_t deny_thr[] = { 56u /* clone */, 57u /* fork */, 58u /* vfork */, 435u /* clone3 */ };
+#else
+        const uint32_t expected_arch = AUDIT_ARCH_AARCH64;
+        const uint32_t deny_base[] = {
+            221u, /* execve */
+            281u, /* execveat */
+            117u, /* ptrace */
+            271u, /* process_vm_writev */
+            280u, /* bpf */
+            104u, /* kexec_load */
+            294u, /* kexec_file_load */
+            105u, /* init_module */
+            273u, /* finit_module */
+            40u,  /* mount */
+            39u,  /* umount2 */
+            41u,  /* pivot_root */
+            51u   /* chroot */
+        };
+        const uint32_t deny_thr[] = { 220u /* clone */, 435u /* clone3 */ };
+#endif
+        struct sock_filter flt[64];
+        size_t n = 0;
+        /* Load & verify arch (fail-closed KILL on wrong ABI). */
+        flt[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch));
+        flt[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, expected_arch, 1, 0);
+        flt[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+        /* Load syscall nr. */
+        flt[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
+#if defined(__x86_64__)
+        /* Reject x32 ABI syscalls (`nr & __X32_SYSCALL_BIT` >= 0x40000000) fail-closed. */
+        flt[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1);
+        flt[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+#endif
+        size_t n_base = allow_extern ? 0u : (sizeof(deny_base) / sizeof(deny_base[0]));
+        size_t n_thr  = allow_thread ? 0u : (sizeof(deny_thr) / sizeof(deny_thr[0]));
+        size_t total_deny = n_base + n_thr;
+        for (size_t i = 0; i < n_base; i++) {
+            uint8_t jt = (uint8_t)(total_deny - i); /* jump to EPERM */
+            flt[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, deny_base[i], jt, 0);
+        }
+        for (size_t i = 0; i < n_thr; i++) {
+            uint8_t jt = (uint8_t)(n_thr - i); /* jump to EPERM */
+            flt[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, deny_thr[i], jt, 0);
+        }
+        flt[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        flt[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+        struct sock_fprog prog;
+        prog.len = (unsigned short)n;
+        prog.filter = flt;
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0) {
+            mask |= 8ULL;
+        }
+    }
+#else
+    (void)allow_extern; (void)allow_thread;
+#endif
+    return mask;
+#else
+    (void)fs_root; (void)allow_write; (void)allow_io; (void)allow_extern; (void)allow_thread;
+    return 16ULL;
 #endif
 }
 

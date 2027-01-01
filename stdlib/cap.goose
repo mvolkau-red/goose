@@ -59,24 +59,130 @@ fn root() -> RootCap {
 
 // Attenuate RootCap into a directory-jailed filesystem capability.
 fn sub_fs(r: RootCap, root_dir: const u8[:], allow_write: bool, out: Fs&) {
-    assert(root_dir.len > 0 && find_byte(root_dir, 0) < 0);
+    assert(is_safe_root(root_dir));
     out.root.clear();
     out.root.append(root_dir);
     out.allow_write = allow_write;
 }
 
+pure fn is_win_dos_reserved(seg: const u8[:]) -> bool {
+    var n = seg.len;
+    while n > 0 && (seg[n - 1] == ' ' || seg[n - 1] == '.') { n -= 1; }
+    var base = n;
+    for i in 0..n {
+        if seg[i] == '.' { base = i; break; }
+    }
+    while base > 0 && seg[base - 1] == ' ' { base -= 1; }
+    if base < 3 || base > 7 { return false; }
+    var u: u8[8] = [0; 8];
+    for i in 0..base {
+        let c = seg[i];
+        u[i] = if c >= 'a' && c <= 'z' { c - 32 } else { c };
+    }
+    if base == 3 {
+        return (u[0] == 'C' && u[1] == 'O' && u[2] == 'N') ||
+               (u[0] == 'P' && u[1] == 'R' && u[2] == 'N') ||
+               (u[0] == 'A' && u[1] == 'U' && u[2] == 'X') ||
+               (u[0] == 'N' && u[1] == 'U' && u[2] == 'L');
+    }
+    if base == 4 && u[3] >= '1' && u[3] <= '9' {
+        return (u[0] == 'C' && u[1] == 'O' && u[2] == 'M') ||
+               (u[0] == 'L' && u[1] == 'P' && u[2] == 'T');
+    }
+    if base == 6 && u[0] == 'C' && u[1] == 'O' && u[2] == 'N' && u[3] == 'I' && u[4] == 'N' && u[5] == '$' { return true; }
+    if base == 7 && u[0] == 'C' && u[1] == 'O' && u[2] == 'N' && u[3] == 'O' && u[4] == 'U' && u[5] == 'T' && u[6] == '$' { return true; }
+    return false;
+}
+
+pure fn is_win_short83(seg: const u8[:]) -> bool {
+    var i: i64 = 1;
+    while i + 1 < seg.len {
+        if seg[i] == '~' && seg[i + 1] >= '0' && seg[i + 1] <= '9' {
+            var j = i + 1;
+            while j < seg.len && seg[j] >= '0' && seg[j] <= '9' { j += 1; }
+            if j == seg.len || seg[j] == '.' { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pure fn has_magic_prefix(p: const u8[:], pfx: const u8[:]) -> bool {
+    if p.len < pfx.len { return false; }
+    if !eq_ignore_ascii_case(p[0..pfx.len], pfx) { return false; }
+    return p.len == pfx.len || p[pfx.len] == '/' || p[pfx.len] == '\\';
+}
+
+pure fn is_safe_root(root_dir: const u8[:]) -> bool {
+    if root_dir.len == 0 || find_byte(root_dir, 0) >= 0 { return false; }
+    // Reject Windows extended/device/NT/UNC prefixes (`\\?\`, `\\.\`, `\??\`, `//`, `\\`).
+    if root_dir.len >= 2 && (root_dir[0] == '\\' || root_dir[0] == '/') &&
+       (root_dir[1] == '\\' || root_dir[1] == '/' || root_dir[1] == '?') {
+        return false;
+    }
+    // Reject duplicate separators (`//`/`\\`) and `.`/`..` segments (blocks `/./proc`, `/tmp/../proc`).
+    for i in 0..root_dir.len {
+        let c = root_dir[i];
+        if (c == '/' || c == '\\') && i + 1 < root_dir.len &&
+           (root_dir[i + 1] == '/' || root_dir[i + 1] == '\\') {
+            return false;
+        }
+    }
+    var pos: i64 = 0;
+    while pos < root_dir.len {
+        if root_dir[pos] == '/' || root_dir[pos] == '\\' { pos += 1; continue; }
+        let st = pos;
+        while pos < root_dir.len && root_dir[pos] != '/' && root_dir[pos] != '\\' { pos += 1; }
+        let seg = root_dir[st..pos];
+        if seg == ".." || (seg == "." && root_dir.len > 1) { return false; }
+    }
+    // Reject macOS volfs / APFS data shadow root and POSIX virtual pseudo-roots.
+    if has_magic_prefix(root_dir, "/.vol") ||
+       has_magic_prefix(root_dir, "/System/Volumes/Data") ||
+       has_magic_prefix(root_dir, "/proc") ||
+       has_magic_prefix(root_dir, "/dev") ||
+       has_magic_prefix(root_dir, "/sys") {
+        return false;
+    }
+    return true;
+}
+
 pure fn is_safe_rel(p: const u8[:]) -> bool {
     if p.len == 0 || p[0] == '/' || p[0] == '\\' { return false; }
-    if find_byte(p, ':') >= 0 { return false; }      // Windows drive paths & NTFS alternate data streams (`:$DATA`)
+    if p[p.len - 1] == '/' || p[p.len - 1] == '\\' { return false; } // fail-closed parity with `gs_os_cap_rel_safe`
+    if find_byte(p, ':') >= 0 { return false; }                      // Windows drive paths & NTFS ADS (`:$DATA`)
     if find_byte(p, 0) >= 0 { return false; }
-    return !has_dotdot(p);
+    var pos: i64 = 0;
+    while pos < p.len {
+        while pos < p.len && (p[pos] == '/' || p[pos] == '\\') { pos += 1; }
+        if pos >= p.len { break; }
+        let st = pos;
+        while pos < p.len && p[pos] != '/' && p[pos] != '\\' { pos += 1; }
+        let seg = p[st..pos];
+        if seg == ".." { return false; }
+        if is_win_dos_reserved(seg) { return false; }
+        if TARGET_OS == "windows" {
+            if seg != "." && (seg[seg.len - 1] == '.' || seg[seg.len - 1] == ' ') { return false; }
+            if is_win_short83(seg) { return false; }
+        }
+    }
+    return true;
 }
 
 // Attenuate an existing Fs capability into a stricter subdirectory / read-only capability.
+// Fail-closed: `subdir` MUST resolve to an existing real directory (`k == 'd'`) or `"."`!
 fn narrow_fs(parent: const Fs&, subdir: const u8[:], allow_write: bool, out: Fs&) {
-    let ok = resolve_path(parent, subdir, out.root);
-    assert(ok);
+    assert(try_narrow_fs(parent, subdir, allow_write, out));
+}
+
+// Non-aborting variant for callers/tests inspecting narrow_fs rejection cleanly (safe on `&parent == &out`).
+fn try_narrow_fs(parent: const Fs&, subdir: const u8[:], allow_write: bool, out: Fs&) -> bool {
+    var nr: u8[>..] = [];
+    if !resolve_path_ex(parent, subdir, true, nr) { return false; }
+    out.root.clear();
+    out.root.append(nr[..]);
     out.allow_write = parent.allow_write && allow_write;
+    return true;
 }
 
 fn sub_clock(r: RootCap, deterministic: bool) -> Clock {
@@ -93,46 +199,27 @@ fn sub_net(r: RootCap, host_prefix: const u8[:], out: Net&) {
     out.host_prefix.append(host_prefix);
 }
 
-pure fn has_dotdot(p: const u8[:]) -> bool {
-    var i: i64 = 0;
-    while i < p.len {
-        if p[i] == '.' && i + 1 < p.len && p[i + 1] == '.' {
-            let prev_ok = i == 0 || p[i - 1] == '/' || p[i - 1] == '\\';
-            let next_ok = i + 2 == p.len || p[i + 2] == '/' || p[i + 2] == '\\';
-            if prev_ok && next_ok { return true; }
-        }
-        i += 1;
-    }
-    return false;
-}
+extern fn cap_entry_kind_raw(dir: const u8[:], name: const u8[:]) -> u8 = "gs_os_cap_entry_kind";
+extern fn cap_confine_process_raw(fs_root: const u8[:], allow_write: u8, allow_io: u8, allow_extern: u8, allow_thread: u8) -> u64 = "gs_os_confine_process";
 
 // Returns entry kind (`'d'`, `'f'`, `'l'`, `'o'`), `0` if directory was listed cleanly and entry is absent,
-// or `255` if listing failed (fail-closed against unreadable execute-only parent directories!).
+// or `255` if listing failed or `name` is not a single path component.
+// On Win32 uses `NtQueryDirectoryFile(ReturnSingleEntry=TRUE, FileName)` matching BOTH long & 8.3 short names.
 fn dir_entry_kind(dir: const u8[:], name: const u8[:]) -> u8 {
-    var buf: u8[>..] = [];
-    if !read_dir_fast(dir, buf) { return 255; }
-    var pos: i64 = 0;
-    let ci = TARGET_OS == "windows" || TARGET_OS == "macos";
-    while pos < buf.len {
-        let kind = buf[pos];
-        pos += 1;
-        let start = pos;
-        while pos < buf.len && buf[pos] != 0 { pos += 1; }
-        let entry = buf[start..pos];
-        if pos < buf.len { pos += 1; }
-        let hit = if ci { eq_ignore_ascii_case(entry, name) } else { entry == name };
-        if hit { return kind; }
+    if dir.len == 0 || name.len == 0 || name == "." || name == ".." { return 255; }
+    for b in name {
+        if b == 0 || b == '/' || b == '\\' || b == ':' { return 255; }
     }
-    return 0;
+    return cap_entry_kind_raw(dir, name);
 }
 
-fn resolve_path(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
-    if fs.root.len == 0 || !is_safe_rel(rel) {
+fn resolve_path_ex(fs: const Fs&, rel: const u8[:], require_dir: bool, out: u8[>..]&) -> bool {
+    if !is_safe_root(fs.root[..]) || !is_safe_rel(rel) {
         return false;
     }
     out.clear();
     out.append(fs.root);
-    // Component-by-component symlink/junction guard (uses `read_dir_fast` `'l'` tag across Win32/Linux/macOS).
+    // Component-by-component symlink/junction guard (checks both long & Win32 8.3 short names).
     var pos: i64 = 0;
     while pos < rel.len {
         while pos < rel.len && (rel[pos] == '/' || rel[pos] == '\\') { pos += 1; }
@@ -154,7 +241,7 @@ fn resolve_path(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
             out.clear();
             return false;
         }
-        if k == 0 && has_more {
+        if (has_more || require_dir) && k != 'd' {
             out.clear();
             return false;
         }
@@ -164,18 +251,22 @@ fn resolve_path(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
     return true;
 }
 
+fn resolve_path(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
+    return resolve_path_ex(fs, rel, false, out);
+}
+
 fn fs_mmap_shared(fs: const Fs&, rel: const u8[:]) -> linear SharedPage<u8>, bool {
-    if fs.root.len == 0 || !is_safe_rel(rel) { return shared_empty<u8>(), false; }
+    if !is_safe_root(fs.root[..]) || !is_safe_rel(rel) { return shared_empty<u8>(), false; }
     return cap_mmap_shared(fs.root[..], rel);
 }
 
 fn fs_read_file(fs: const Fs&, rel: const u8[:], out: u8[>..]&) -> bool {
-    if fs.root.len == 0 || !is_safe_rel(rel) { return false; }
+    if !is_safe_root(fs.root[..]) || !is_safe_rel(rel) { return false; }
     return cap_read_file_raw(fs.root[..], rel, out);
 }
 
 fn fs_write_file(fs: Fs&, rel: const u8[:], data: const u8[:]) -> bool {
-    if fs.root.len == 0 || !fs.allow_write || !is_safe_rel(rel) { return false; }
+    if !is_safe_root(fs.root[..]) || !fs.allow_write || !is_safe_rel(rel) { return false; }
     return cap_write_file_raw(fs.root[..], rel, data);
 }
 
@@ -300,6 +391,13 @@ fn net_allowed(n: const Net&, host: const u8[:]) -> bool {
     return eq_ignore_ascii_case(tgt_h[..], pfx_h[..]) && (pfx_p < 0 || tgt_p == pfx_p);
 }
 
+// `54A-CAP-CONFINEMENT-STACK`: Kernel confinement status bitmask returned by `confine_process`.
+const CONFINE_NO_NEW_PRIVS:    u64 = 1;
+const CONFINE_LANDLOCK_FS:     u64 = 2;
+const CONFINE_LANDLOCK_NET:    u64 = 4;
+const CONFINE_SECCOMP_NO_EXEC: u64 = 8;
+const CONFINE_UNSUPPORTED:     u64 = 16;
+
 // `53A-SEC-TAINT` (CAP-03): `<32 B` `.rodata` OS Confinement Profile manifest for `54A` Landlock/seccomp activation!
 struct ConfinementProfile {
     schema_v:     u32 = 1,
@@ -319,4 +417,19 @@ pure fn confinement_profile_from_caps(allowed_caps: u64) -> ConfinementProfile {
         allow_thread: if (allowed_caps & CAP_THREAD) != 0 { 1 } else { 0 },
         rsv0:         0,
     };
+}
+
+// Irreversibly lowers `ConfinementProfile` (+ jailed `Fs` root) into Linux Landlock v1..v4 + seccomp-bpf.
+// Returns `(status_mask, ok)`: when `require_kernel == true`, fails closed (`ok = false`) unless the kernel
+// actively enforced Landlock FS (when `fs.root` or `!allow_io`) and/or seccomp (when `!allow_extern` or `!allow_thread`).
+// `CONFINE_LANDLOCK_NET` is opportunistic on Linux kernels with Landlock ABI >= 4.
+fn confine_process(fs: const Fs&, prof: ConfinementProfile, require_kernel: bool = false) -> u64, bool {
+    if fs.root.len > 0 && !is_safe_root(fs.root[..]) { return 0, false; }
+    let aw: u8 = if fs.allow_write { 1 } else { 0 };
+    let mask = cap_confine_process_raw(fs.root[..], aw, prof.allow_io, prof.allow_extern, prof.allow_thread);
+    if !require_kernel { return mask, true; }
+    if (mask & CONFINE_UNSUPPORTED) != 0 || (mask & CONFINE_NO_NEW_PRIVS) == 0 { return mask, false; }
+    if (prof.allow_io == 0 || fs.root.len > 0) && (mask & CONFINE_LANDLOCK_FS) == 0 { return mask, false; }
+    if (prof.allow_extern == 0 || prof.allow_thread == 0) && (mask & CONFINE_SECCOMP_NO_EXEC) == 0 { return mask, false; }
+    return mask, true;
 }

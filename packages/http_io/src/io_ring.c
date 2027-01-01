@@ -1126,6 +1126,8 @@ static ior_ring *ior_get(int64_t h) {
 }
 
 int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_size) {
+    const char *cf = getenv("GOOSE_IOR_CONFINE");
+    if (cf && cf[0] == '1') return -1;
     AcquireSRWLockExclusive(&ior_mu);
     ior_win_init_wsa();
     int ridx = -1;
@@ -1168,6 +1170,14 @@ int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_si
     ReleaseSRWLockExclusive(&ior_mu);
     return (int64_t)(ridx + 1);
 }
+
+int64_t goose_ior_ring_new_confined(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_size, uint8_t require_confined) {
+    if (require_confined) return -1;
+    return goose_ior_ring_new(max_slots, rx_bufs, rx_buf_size);
+}
+
+uint8_t goose_ior_ring_is_confined(int64_t h) { (void)h; return 0; }
+int64_t goose_ior_probe_openat_denied(int64_t h) { (void)h; return -1; }
 
 static int ior_win_has_pending_io(ior_ring *r, ior_win_listener **owned_lsts, int n_owned) {
     if (r->file_io_in_flight > 0) return 1;
@@ -2682,6 +2692,7 @@ typedef struct {
     uint8_t  no_sqarray;
     uint8_t  multishot_recv;
     uint8_t  poll_first;
+    uint8_t  confined;
 } ior_uring_hw;
 #endif
 
@@ -3157,7 +3168,104 @@ static int ior_u_submit_tx_now(ior_ring *r, int32_t slot) {
     return 1;
 }
 
-static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
+static int ior_u_setup_try(uint32_t sq_req, uint32_t extra_flags, struct io_uring_params *p, uint8_t *used_no_sqarray) {
+    int fd = -1;
+    *used_no_sqarray = 0;
+#ifdef IORING_SETUP_SUBMIT_ALL
+    uint32_t submit_all_flag = IORING_SETUP_SUBMIT_ALL;
+#else
+    uint32_t submit_all_flag = 0u;
+#endif
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SETUP_CQSIZE) && defined(IORING_SETUP_NO_SQARRAY)
+    memset(p, 0, sizeof(*p));
+    p->flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE | IORING_SETUP_NO_SQARRAY | submit_all_flag | extra_flags;
+    p->cq_entries = sq_req * 4u;
+    fd = (int)syscall(__NR_io_uring_setup, sq_req, p);
+    if (fd >= 0) *used_no_sqarray = 1;
+#endif
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SETUP_CQSIZE)
+    if (fd < 0) {
+        memset(p, 0, sizeof(*p));
+        p->flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE | submit_all_flag | extra_flags;
+        p->cq_entries = sq_req * 4u;
+        fd = (int)syscall(__NR_io_uring_setup, sq_req, p);
+    }
+#endif
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
+    if (fd < 0) {
+        memset(p, 0, sizeof(*p));
+        p->flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | submit_all_flag | extra_flags;
+        fd = (int)syscall(__NR_io_uring_setup, 1024u, p);
+    }
+#endif
+#if defined(IORING_SETUP_COOP_TASKRUN)
+    if (fd < 0) {
+        memset(p, 0, sizeof(*p));
+        p->flags = IORING_SETUP_COOP_TASKRUN | submit_all_flag | extra_flags;
+        fd = (int)syscall(__NR_io_uring_setup, 1024u, p);
+    }
+#endif
+    if (fd < 0) {
+        memset(p, 0, sizeof(*p));
+        p->flags = extra_flags;
+        fd = (int)syscall(__NR_io_uring_setup, 1024u, p);
+    }
+    return fd;
+}
+
+/* 54A-CAP-CONFINEMENT-STACK: 0%-tax kernel io_uring opcode allowlist via IORING_REGISTER_RESTRICTIONS.
+   Allows ONLY the 13 SQE opcodes + register ops used by io_ring.c; permanently blocks OPENAT/OPENAT2/
+   UNLINKAT/RENAMEAT/SYMLINKAT/LINKAT/MKDIRAT/STATX/URING_CMD/SOCKET/CONNECT with -EACCES! */
+static int ior_u_apply_restrictions(int fd) {
+#ifdef IORING_SETUP_R_DISABLED
+    struct io_uring_restriction res[28];
+    unsigned n = 0;
+    static const uint8_t sqe_ops[] = {
+        IORING_OP_NOP, IORING_OP_ACCEPT, IORING_OP_POLL_ADD, IORING_OP_RECV, IORING_OP_SEND,
+        IORING_OP_CLOSE, IORING_OP_ASYNC_CANCEL, IORING_OP_READ, IORING_OP_READ_FIXED,
+        IORING_OP_WRITE, IORING_OP_WRITE_FIXED, IORING_OP_FSYNC, IORING_OP_TIMEOUT
+    };
+    memset(res, 0, sizeof(res));
+    for (unsigned i = 0; i < (unsigned)(sizeof(sqe_ops) / sizeof(sqe_ops[0])); i++) {
+        res[n].opcode = IORING_RESTRICTION_SQE_OP;
+        res[n].sqe_op = sqe_ops[i];
+        n++;
+    }
+    static const uint8_t reg_ops[] = {
+        IORING_REGISTER_FILES, IORING_REGISTER_FILES_UPDATE, IORING_REGISTER_PBUF_RING,
+        IORING_REGISTER_BUFFERS, IORING_UNREGISTER_BUFFERS
+#ifdef IORING_REGISTER_FILE_ALLOC_RANGE
+        , IORING_REGISTER_FILE_ALLOC_RANGE
+#endif
+#ifdef IORING_REGISTER_RING_FD
+        , IORING_REGISTER_RING_FD
+#endif
+#ifdef IORING_UNREGISTER_RING_FD
+        , IORING_UNREGISTER_RING_FD
+#endif
+    };
+    for (unsigned i = 0; i < (unsigned)(sizeof(reg_ops) / sizeof(reg_ops[0])); i++) {
+        res[n].opcode = IORING_RESTRICTION_REGISTER_OP;
+        res[n].register_op = reg_ops[i];
+        n++;
+    }
+    uint8_t allowed_flags = (uint8_t)(IOSQE_FIXED_FILE | IOSQE_IO_LINK | IOSQE_IO_HARDLINK | IOSQE_BUFFER_SELECT);
+#ifdef IOSQE_CQE_SKIP_SUCCESS
+    allowed_flags |= (uint8_t)IOSQE_CQE_SKIP_SUCCESS;
+#endif
+    res[n].opcode = IORING_RESTRICTION_SQE_FLAGS_ALLOWED;
+    res[n].sqe_flags = allowed_flags;
+    n++;
+    if (syscall(__NR_io_uring_register, fd, IORING_REGISTER_RESTRICTIONS, res, n) != 0) return 0;
+    if (syscall(__NR_io_uring_register, fd, IORING_REGISTER_ENABLE_RINGS, NULL, 0u) != 0) return 0;
+    return 1;
+#else
+    (void)fd;
+    return 0;
+#endif
+}
+
+static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs, int want_confine, int require_confine) {
     ior_uring_hw *u = &r->u;
     memset(u, 0, sizeof(*u));
     u->ring_fd = -1;
@@ -3165,43 +3273,25 @@ static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
     uint32_t sq_req = max_slots >= 4096 ? 4096u : 2048u;
     int fd = -1;
     uint8_t used_no_sqarray = 0;
-#ifdef IORING_SETUP_SUBMIT_ALL
-    uint32_t submit_all_flag = IORING_SETUP_SUBMIT_ALL;
+    uint8_t did_confine = 0;
+#ifdef IORING_SETUP_R_DISABLED
+    if (want_confine) {
+        fd = ior_u_setup_try(sq_req, IORING_SETUP_R_DISABLED, &p, &used_no_sqarray);
+        if (fd >= 0) {
+            if (ior_u_apply_restrictions(fd)) {
+                did_confine = 1;
+            } else {
+                close(fd);
+                fd = -1;
+            }
+        }
+    }
 #else
-    uint32_t submit_all_flag = 0u;
-#endif
-#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SETUP_CQSIZE) && defined(IORING_SETUP_NO_SQARRAY)
-    memset(&p, 0, sizeof(p));
-    p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE | IORING_SETUP_NO_SQARRAY | submit_all_flag;
-    p.cq_entries = sq_req * 4u;
-    fd = (int)syscall(__NR_io_uring_setup, sq_req, &p);
-    if (fd >= 0) used_no_sqarray = 1;
-#endif
-#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SETUP_CQSIZE)
-    if (fd < 0) {
-        memset(&p, 0, sizeof(p));
-        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE | submit_all_flag;
-        p.cq_entries = sq_req * 4u;
-        fd = (int)syscall(__NR_io_uring_setup, sq_req, &p);
-    }
-#endif
-#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
-    if (fd < 0) {
-        memset(&p, 0, sizeof(p));
-        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | submit_all_flag;
-        fd = (int)syscall(__NR_io_uring_setup, 1024u, &p);
-    }
-#endif
-#if defined(IORING_SETUP_COOP_TASKRUN)
-    if (fd < 0) {
-        memset(&p, 0, sizeof(p));
-        p.flags = IORING_SETUP_COOP_TASKRUN | submit_all_flag;
-        fd = (int)syscall(__NR_io_uring_setup, 1024u, &p);
-    }
+    (void)want_confine;
 #endif
     if (fd < 0) {
-        memset(&p, 0, sizeof(p));
-        fd = (int)syscall(__NR_io_uring_setup, 1024u, &p);
+        if (require_confine) return 0;
+        fd = ior_u_setup_try(sq_req, 0u, &p, &used_no_sqarray);
     }
     if (fd < 0) return 0;
 #ifdef IORING_FEAT_EXT_ARG
@@ -3354,6 +3444,7 @@ static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
     u->sq_mask = (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.ring_mask);
     u->sq_array = used_no_sqarray ? NULL : (uint32_t *)((uint8_t *)sq_ptr + p.sq_off.array);
     u->no_sqarray = used_no_sqarray;
+    u->confined = did_confine;
 #ifdef IORING_RECV_MULTISHOT
     u->multishot_recv = 1;
 #else
@@ -3424,7 +3515,8 @@ static void ior_raise_nofile(int32_t max_slots) {
 }
 #endif
 
-int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_size) {
+static int64_t goose_ior_ring_new_ex(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_size,
+                                     int want_confine, int require_confine) {
     pthread_mutex_lock(&ior_mu);
     signal(SIGPIPE, SIG_IGN);
     int ridx = -1;
@@ -3467,13 +3559,7 @@ int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_si
     r->rx_free = (int32_t *)malloc((size_t)p2_bufs * sizeof(int32_t));
     r->slots = (ior_posix_slot *)calloc((size_t)max_slots, sizeof(ior_posix_slot));
     r->slot_free = (int32_t *)malloc((size_t)max_slots * sizeof(int32_t));
-    if (!r->rx_slab || !r->rx_free || !r->slots || !r->slot_free) {
-        if (r->wake_fd >= 0) close(r->wake_fd);
-        if (r->wake_wfd >= 0) close(r->wake_wfd);
-        ior_aligned_free(r->rx_slab); free(r->rx_free); free(r->slots); free(r->slot_free); free(r);
-        pthread_mutex_unlock(&ior_mu);
-        return -1;
-    }
+    if (!r->rx_slab || !r->rx_free || !r->slots || !r->slot_free) goto fail;
     for (int32_t i = 0; i < r->max_slots; i++) {
         r->slots[i].fd = -1;
         r->slots[i].tx_pool_id = -1;
@@ -3488,24 +3574,20 @@ int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_si
 
     const char *fb = getenv("GOOSE_IOR_FALLBACK");
 #ifdef IOR_HAS_URING_PROACTOR
-    if ((!fb || fb[0] != '1') && ior_u_init(r, r->max_slots, r->rx_bufs)) {
+    if ((!fb || fb[0] != '1') && ior_u_init(r, r->max_slots, r->rx_bufs, want_confine, require_confine)) {
         r->backend = IOR_BE_URING;
         ior_u_arm_wake(r);
     }
 #else
-    (void)fb;
+    (void)fb; (void)want_confine;
 #endif
     if (r->backend == 0) {
+        if (require_confine) goto fail;
         for (int32_t i = 0; i < r->rx_bufs; i++) r->rx_free[i] = r->rx_bufs - 1 - i;
         r->rx_free_top = r->rx_bufs;
 #ifdef __linux__
         r->epfd = epoll_create1(EPOLL_CLOEXEC);
-        if (r->epfd < 0) {
-            if (r->wake_fd >= 0) close(r->wake_fd);
-            ior_aligned_free(r->rx_slab); free(r->rx_free); free(r->slots); free(r->slot_free); free(r);
-            pthread_mutex_unlock(&ior_mu);
-            return -1;
-        }
+        if (r->epfd < 0) goto fail;
         if (r->wake_fd >= 0) {
             struct epoll_event ev;
             memset(&ev, 0, sizeof(ev));
@@ -3521,6 +3603,95 @@ int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_si
     ior_rings[ridx] = r;
     pthread_mutex_unlock(&ior_mu);
     return (int64_t)(ridx + 1);
+fail:
+    if (r->wake_fd >= 0) close(r->wake_fd);
+    if (r->wake_wfd >= 0) close(r->wake_wfd);
+    ior_aligned_free(r->rx_slab); free(r->rx_free); free(r->slots); free(r->slot_free); free(r);
+    pthread_mutex_unlock(&ior_mu);
+    return -1;
+}
+
+int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_size) {
+    const char *cf = getenv("GOOSE_IOR_CONFINE");
+    int want = (!cf || cf[0] != '0') ? 1 : 0;
+    int req = (cf && cf[0] == '1') ? 1 : 0;
+    return goose_ior_ring_new_ex(max_slots, rx_bufs, rx_buf_size, want, req);
+}
+
+int64_t goose_ior_ring_new_confined(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_size, uint8_t require_confined) {
+    return goose_ior_ring_new_ex(max_slots, rx_bufs, rx_buf_size, 1, require_confined ? 1 : 0);
+}
+
+uint8_t goose_ior_ring_is_confined(int64_t h) {
+    ior_ring *r = ior_get(h);
+#ifdef IOR_HAS_URING_PROACTOR
+    return (r && r->backend == IOR_BE_URING && r->u.confined) ? 1 : 0;
+#else
+    (void)r;
+    return 0;
+#endif
+}
+
+/* Submits a disallowed IORING_OP_OPENAT SQE on an idle ring to verify kernel IORING_REGISTER_RESTRICTIONS returns -EACCES. */
+int64_t goose_ior_probe_openat_denied(int64_t h) {
+    ior_ring *r = ior_get(h);
+#ifdef IOR_HAS_URING_PROACTOR
+    if (!r || r->backend != IOR_BE_URING) return -1;
+    /* Fail closed on busy/non-idle rings so we never drop live completions or leak fds/pbufs. */
+    if (r->active_slots > 0 || r->listen_fd >= 0 || r->n_extra_listeners > 0) return -EBUSY;
+    for (int i = 0; i < IOR_MAX_FILEOPS; i++) if (r->file_ops[i].active) return -EBUSY;
+    for (int i = 0; i < IOR_MAX_TIMERS; i++) if (r->timers[i].active) return -EBUSY;
+    if (*r->u.cq_head != atomic_load_explicit((_Atomic uint32_t *)r->u.cq_tail, memory_order_acquire)) return -EBUSY;
+    uint32_t t = 0;
+    if (!ior_u_reserve_sqes(&r->u, 1, &t)) return -1;
+    static const char probe_path[] = "/etc/hosts";
+    const uint64_t probe_ud = 0x54A0CAFEULL;
+    struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
+    sqe->opcode = IORING_OP_OPENAT;
+    sqe->fd = AT_FDCWD;
+    sqe->addr = (uint64_t)(uintptr_t)probe_path;
+    sqe->open_flags = O_RDONLY;
+    sqe->len = 0;
+    sqe->user_data = probe_ud;
+    ior_u_commit(&r->u, t + 1);
+    int64_t res = -1;
+    int got_probe = 0;
+    while (!got_probe) {
+        uint32_t to_sub = ior_u_pending(&r->u);
+        int erc = (int)syscall(__NR_io_uring_enter, r->u.enter_fd, to_sub, 1u,
+                               r->u.enter_flags | IORING_ENTER_GETEVENTS, NULL, 0);
+        if (erc < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        uint32_t head = *r->u.cq_head;
+        uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)r->u.cq_tail, memory_order_acquire);
+        int rearm_wake = 0;
+        while (head != tail) {
+            struct io_uring_cqe *cqe = &r->u.cqes[head & *r->u.cq_mask];
+            uint64_t ud = cqe->user_data;
+            int32_t cres = cqe->res;
+            head++;
+            if (ud == probe_ud) {
+                res = (int64_t)cres;
+                if (res >= 0) close((int)res);
+                got_probe = 1;
+            } else if ((ud & 0xFu) == IOR_UD_WAKE) {
+                if (cres >= 0 && r->wake_fd >= 0) {
+                    uint64_t v = 0;
+                    while (read(r->wake_fd, &v, sizeof(v)) > 0) {}
+                }
+                if (cres != -ECANCELED && cres != -EBADF) rearm_wake = 1;
+            }
+        }
+        atomic_store_explicit((_Atomic uint32_t *)r->u.cq_head, head, memory_order_release);
+        if (rearm_wake) ior_u_arm_wake(r);
+    }
+    return res;
+#else
+    (void)r;
+    return -1;
+#endif
 }
 
 void goose_ior_ring_free(int64_t h) {
