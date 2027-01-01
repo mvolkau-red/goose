@@ -1776,6 +1776,110 @@ pure fn policy_is_shared_safe(cls: i64) -> bool {
     return cls == POLICY_ALWAYS_ALLOW || cls == POLICY_ALWAYS_DENY;
 }
 
+// ---- `54A-POLICY-BDD-DIFF`: 2-Instruction Exhaustive 64-Bit ROBDD `#policy` Diff & Witness Decode ----
+// Raw 64-cube ops (`bdd_eval_cube`, `bdd_decode_witness`, `policy_bdd_diff`) are also directly reusable
+// by `54B-DECISION-META-LAWS` (`<=6`-condition Decision Table gap/overlap/shadowing proofs).
+struct PolicyWitness {
+    cube_idx:    i64  = -1, // 0..63 when found, -1 when empty
+    found:       bool = false,
+    super_admin: bool = false,
+    org_admin:   bool = false,
+    owner:       bool = false,
+    auth:        bool = false,
+    role_ok:     bool = false,
+    acr_ok:      bool = false,
+}
+
+struct PolicyBddDiff {
+    escalations:  u64           = 0, // `new_tt & ~old_tt` (newly allowed assignments)
+    regressions:  u64           = 0, // `old_tt & ~new_tt` (newly denied assignments)
+    escalation_n: i64           = 0, // exact count in 0..64
+    regression_n: i64           = 0, // exact count in 0..64
+    esc_witness:  PolicyWitness = PolicyWitness {},
+    reg_witness:  PolicyWitness = PolicyWitness {},
+    unchanged:    bool          = false, // fail-closed default (`true` only on proved zero-diff)
+}
+
+pure abortfree fn bdd_eval_cube(tt: u64, cube_idx: i64) -> bool {
+    if cube_idx < 0 || cube_idx >= 64 { return false; }
+    return ((tt >> (cube_idx as! u64)) & 1) != 0;
+}
+
+// Decodes the minimal-index satisfying assignment (0..63) of a 6-variable `u64` truth table via `ctz()`.
+pure abortfree fn bdd_decode_witness(tt: u64) -> PolicyWitness {
+    if tt == 0 { return PolicyWitness {}; }
+    let idx = ctz(tt);
+    return PolicyWitness {
+        cube_idx:    idx,
+        found:       true,
+        super_admin: (idx & 1) != 0,
+        org_admin:   (idx & 2) != 0,
+        owner:       (idx & 4) != 0,
+        auth:        (idx & 8) != 0,
+        role_ok:     (idx & 16) != 0,
+        acr_ok:      (idx & 32) != 0,
+    };
+}
+
+// 2-instruction exhaustive 64/64 policy evolution diff (`escalations = new & ~old`, `regressions = old & ~new`).
+pure abortfree fn policy_bdd_diff(old_tt: u64, new_tt: u64) -> PolicyBddDiff {
+    let esc = new_tt & ~old_tt;
+    let reg = old_tt & ~new_tt;
+    return PolicyBddDiff {
+        escalations:  esc,
+        regressions:  reg,
+        escalation_n: popcount(esc),
+        regression_n: popcount(reg),
+        esc_witness:  bdd_decode_witness(esc),
+        reg_witness:  bdd_decode_witness(reg),
+        unchanged:    esc == 0 && reg == 0,
+    };
+}
+
+// Exact universally-sound reachable runtime domain mask across all `#policy` emitters (scalar & ReBAC):
+//   - `org_admin => owner` (`(roles & 32) != 0 && same_tenant` implies `same_tenant`, hence `owner`)
+//   - `req_role == 1 => (role_ok <=> super_admin)`; `(req_role & 1) != 0 => (super_admin => role_ok)`;
+//     `(req_role & 32) != 0 => (org_admin => role_ok)` (intentionally does NOT force `role_ok && owner => org_admin`,
+//     because ReBAC widens `owner` to `same_tenant || rebac_allows`!)
+//   - `min_acr == 0 => acr_ok == true` (`acr: u8` is always `>= 0`)
+pure abortfree fn policy_domain_mask(has_role: bool, req_role: u64, has_acr: bool, min_acr: u8) -> u64 {
+    var dom = ~(BDD_ORG_ADMIN & ~BDD_OWNER);
+    if has_role {
+        if req_role == 1 { dom &= ~(BDD_ROLE_OK ^ BDD_SUPER_ADMIN); }
+        else if (req_role & 1) != 0 { dom &= ~(BDD_SUPER_ADMIN & ~BDD_ROLE_OK); }
+        if (req_role & 32) != 0 { dom &= ~(BDD_ORG_ADMIN & ~BDD_ROLE_OK); }
+    }
+    if has_acr && min_acr == 0 { dom &= BDD_ACR_OK; }
+    return dom;
+}
+
+// Parses & diffs two `#policy` expressions over the exact reachable runtime domain
+// (fail-closed on invalid syntax OR incompatible `role(...)`/`acr >= N` bindings!).
+fn policy_expr_diff(old_expr: const u8[:], new_expr: const u8[:]) -> PolicyBddDiff, bool {
+    let ob = parse_policy_bdd(old_expr);
+    let nb = parse_policy_bdd(new_expr);
+    if !ob.ok || !nb.ok { return PolicyBddDiff {}, false; }
+    if ob.has_role && nb.has_role && ob.req_role != nb.req_role { return PolicyBddDiff {}, false; }
+    if ob.has_acr && nb.has_acr && ob.min_acr != nb.min_acr { return PolicyBddDiff {}, false; }
+    let has_role = ob.has_role || nb.has_role;
+    let req_role = if ob.has_role { ob.req_role } else { nb.req_role };
+    let has_acr = ob.has_acr || nb.has_acr;
+    let min_acr = if ob.has_acr { ob.min_acr } else { nb.min_acr };
+    let dom = policy_domain_mask(has_role, req_role, has_acr, min_acr);
+    return policy_bdd_diff(ob.tt & dom, nb.tt & dom), true;
+}
+
+fn format_policy_witness(out: u8[>..]&, w: PolicyWitness) {
+    if !w.found { out.append("none"); return; }
+    format(out, "cube=", w.cube_idx,
+           "(super_admin=", if w.super_admin { 1 } else { 0 },
+           ",org_admin=", if w.org_admin { 1 } else { 0 },
+           ",owner=", if w.owner { 1 } else { 0 },
+           ",auth=", if w.auth { 1 } else { 0 },
+           ",role=", if w.role_ok { 1 } else { 0 },
+           ",acr=", if w.acr_ok { 1 } else { 0 }, ")");
+}
+
 // Minimal Shannon-expanded boolean AST emitter from a canonical 6-variable `u64` ROBDD
 // (automatic dead-variable elimination; 100% pure boolean `&&`/`||`/`!` for instant Z3 proof!).
 recursive fn emit_bdd_expr(out: u8[>..]&, tt: u64, depth: i64,
