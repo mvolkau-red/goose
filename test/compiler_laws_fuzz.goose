@@ -1,11 +1,14 @@
 // Stage 36B Track 2 + Stage 37A Track 4 + Stage 38A V2/V3/V4: 9-Oracle Differential Compiler-Law Fuzzer.
-// Deterministically generates programs across 6 targeted bug-class families:
+// Deterministically generates programs across 9 targeted bug-class families:
 //   [0] `#554` multi-return + inlining + narrow `u8`/`u16` widening + Z3 contracts
 //   [1] recursive call-cycle & container reference stores (aliasing/provenance)
 //   [2] `linear` + `defer` + `replace` + move + early return ownership
 //   [3] `coro fn` generators + growing arrays + sub-slices + guarded `match`
 //   [4] wrapping `u64` bitwise masks + Euclidean signed `%` + `select` + `par for` reduction + Z3
 //   [5] Stage 38A V2: `vsimd` FMA (`fma_f32x8`) + `i16x16`/`i8x32` widening/dot + WASM `v128` bit-exact parity
+//   [6] `53C-RELATIONAL-TVAL` IssueMut mined historical bug motifs
+//   [7] `53C-RELATIONAL-TVAL` EMI++ Worsen-Then-Optimize + Proof-Quaking
+//   [8] `54A-PROVER-ARRAY-HULL-AND-CROSSCHECK` Prover-Alias & quantifier-free ArrayValHull fuzzing
 //
 // Runs EVERY generated program through all 9 soundness oracles:
 //   (1) TinyCC JIT (`goose run --no-cache`)
@@ -20,7 +23,7 @@
 //
 // Usage:
 //   goose run test/compiler_laws_fuzz.goose -- [<goose_exe>] [cases]
-//       [--seed <u64>] [--family <0..5>] [--keep-fail <dir>] [--check-file <path>]
+//       [--seed <u64>] [--family <0..8>] [--keep-fail <dir>] [--check-file <path>]
 import std;
 import os;
 import proc;
@@ -364,8 +367,66 @@ fn gen_family_emi_pessimize(seed: u64, out: u8[>..]&) {
     out.append("    print(b, \":\", p);\n}\n");
 }
 
+// Family 8 (`54A-PROVER-ARRAY-HULL-AND-CROSSCHECK`): Prover-Alias & Quantifier-Free ArrayValHull
+// fuzzing (0..len plain & struct-field hulls, mutable slice aliasing invalidation, `.=` rebind, 0 unknown vacuity).
+fn gen_family_prover_alias(seed: u64, out: u8[>..]&) {
+    var st = seed ^ 0xCAFEBABE13572468;
+    let m_sel = rng_next(st) % 3;
+    let mask: i64 = if m_sel == 0 { 0x7F } else if m_sel == 1 { 0xFF } else { 0x3F };
+    let bias: i64 = (rng_next(st) % 50) as! i64 - 25;
+    let lo_b: i64 = bias;
+    let hi_b: i64 = bias + mask;
+    let k_idx: i64 = (rng_next(st) % 16) as! i64;
+    let mut_idx: i64 = (rng_next(st) % 16) as! i64;
+    let big_v: i64 = 4000 + (rng_next(st) % 500) as! i64;
+    let seed_v: i64 = (rng_next(st) % 900) as! i64 + 17;
+    out.clear();
+    out.append("import std;\n");
+    out.append("struct HullBox { c: i16[16] = [0; 16], }\n");
+    format(out, "fn sweep_box(b: HullBox&, k: i64) -> i16 requires k >= 0 && k < 16 ensures result >= ", lo_b,
+           " && result <= ", hi_b, " {\n");
+    out.append("    for i in 0..16 {\n");
+    format(out, "        let v = (((b.c[i] as i64) & ", mask, ") + ", bias, ") as! i16;\n");
+    out.append("        b.c[i] = v;\n");
+    out.append("    }\n");
+    out.append("    return b.c[k];\n}\n");
+    format(out, "fn sweep_plain(a: i16[16]&, k: i64) -> i16 requires k >= 0 && k < 16 ensures result >= ", lo_b,
+           " && result <= ", hi_b, " {\n");
+    out.append("    for i in 0..16 {\n");
+    format(out, "        a[i] = (((a[i] as i64) & ", mask, ") + ", bias, ") as! i16;\n");
+    out.append("    }\n");
+    out.append("    return a[k];\n}\n");
+    // Mutable slice aliasing: sweep `p` into `[lo_b, hi_b]`, then write `q[idx] = big_v` (may alias `p`!),
+    // probing `if p[idx] > hi_b` so any stale hull mis-elision immediately diverges between oracles.
+    out.append("fn alias_clobber(p: i16[:], q: i16[:], idx: i64, big: i16) -> i64 requires p.len == 16 && q.len == 16 && idx >= 0 && idx < 16 {\n");
+    out.append("    for i in 0..p.len {\n");
+    format(out, "        p[i] = (((p[i] as i64) & ", mask, ") + ", bias, ") as! i16;\n");
+    out.append("    }\n");
+    out.append("    q[idx] = big;\n");
+    format(out, "    let over: i64 = if (p[idx] as i64) > ", hi_b, " { 1 } else { 0 };\n");
+    out.append("    return (p[idx] as i64) + (q[idx] as i64) + over * 100000;\n}\n");
+    out.append("fn main() {\n");
+    out.append("    var b = HullBox {};\n");
+    out.append("    var a: i16[16] = [0; 16];\n");
+    out.append("    var p: i16[16] = [0; 16];\n");
+    out.append("    var q: i16[16] = [0; 16];\n");
+    out.append("    for i in 0..16 {\n");
+    format(out, "        let x = ((i * 73 + ", seed_v, ") & 0x3FFF) as! i16;\n");
+    out.append("        b.c[i] = x; a[i] = x; p[i] = x; q[i] = x;\n");
+    out.append("    }\n");
+    format(out, "    let r1 = sweep_box(b, ", k_idx, ");\n");
+    format(out, "    let r2 = sweep_plain(a, ", k_idx, ");\n");
+    format(out, "    let r3 = alias_clobber(p[..], p[..], ", mut_idx, ", ", big_v, " as! i16);\n");
+    format(out, "    let r4 = alias_clobber(p[..], q[..], ", mut_idx, ", ", big_v, " as! i16);\n");
+    out.append("    for i in 0..16 { b.c[i] = (((b.c[i] as i64) & 31) as! i16); }\n");
+    out.append("    let r_alias .= b;\n");
+    format(out, "    b.c[", mut_idx, "] = ", big_v, " as! i16;\n");
+    format(out, "    let r5 = (r_alias.c[", mut_idx, "] as i64) + (if (r_alias.c[", mut_idx, "] as i64) > 31 { 100000 } else { 0 });\n");
+    out.append("    print(r1, \":\", r2, \":\", r3, \":\", r4, \":\", r5);\n}\n");
+}
+
 fn gen_program(family: i64, seed: u64, out: u8[>..]&) {
-    let f = family % 8;
+    let f = family % 9;
     if f == 0 { gen_family_multiret(seed, out); return; }
     if f == 1 { gen_family_cycle_stores(seed, out); return; }
     if f == 2 { gen_family_linear_defer(seed, out); return; }
@@ -373,7 +434,8 @@ fn gen_program(family: i64, seed: u64, out: u8[>..]&) {
     if f == 4 { gen_family_u64_par(seed, out); return; }
     if f == 5 { gen_family_vsimd_expect(seed, out); return; }
     if f == 6 { gen_family_issuemut(seed, out); return; }
-    gen_family_emi_pessimize(seed, out);
+    if f == 7 { gen_family_emi_pessimize(seed, out); return; }
+    gen_family_prover_alias(seed, out);
 }
 
 fn bin_ext() -> const u8[:] {
@@ -619,7 +681,7 @@ fn main() {
             i += 2;
         } else if av[i] == "--family" && i + 1 < av.len {
             let v, ok = parse_int(av[i + 1]);
-            if !ok || v < 0 || v >= 8 { eprint("error: invalid --family ", av[i + 1]); exit(2); }
+            if !ok || v < 0 || v >= 9 { eprint("error: invalid --family ", av[i + 1]); exit(2); }
             only_family = v;
             i += 2;
         } else if av[i] == "--keep-fail" && i + 1 < av.len {
@@ -696,7 +758,7 @@ fn main() {
         var sand_unique_sigs: i64 = 0;
         let ext = bin_ext();
         for ci in 0..cases {
-            let fam = if only_family >= 0 { only_family } else { ci % 8 };
+            let fam = if only_family >= 0 { only_family } else { ci % 9 };
             let seed: u64 = base_seed + (ci as! u64) * 7919;
             gen_program(fam, seed, src);
             var fpath: u8[>..] = [];
@@ -748,7 +810,7 @@ fn main() {
               " unique_sigs=", sand_unique_sigs);
     } else {
         for ci in 0..cases {
-            let fam = if only_family >= 0 { only_family } else { ci % 8 };
+            let fam = if only_family >= 0 { only_family } else { ci % 9 };
             let seed: u64 = base_seed + (ci as! u64) * 7919;
             gen_program(fam, seed, src);
             var fpath: u8[>..] = [];

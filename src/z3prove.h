@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // Contracts, Z3 tier (docs/design/contracts_smt_comptime.md §1.2, step C2a).
 //
@@ -60,6 +60,40 @@ struct ContractProver {
     // Per clause line (file, line): (copies proved, copies kept), for --contracts-test.
     map<pair<int, int>, pair<int, int>> lineout;
 
+    // Quantifier-free element value hull (`lo <= a[k] <= hi` for all `0 <= k < len`):
+    // populated for `const` global integer ArrayLits (`const_global_tables`) and
+    // full `0..len` loops (`st.arr_hulls`, key `{var, -1}` for plain arrays or `{var, fieldidx}` for struct fields).
+    struct ArrayValHull {
+        bool is_uns = false;
+        int bits = 0;
+        int64_t lo = 0, hi = 0;
+        uint64_t ulo = 0, uhi = 0;
+        int64_t len = 0;
+    };
+    static bool IsTightArrHull(const ArrayValHull &h) {
+        if (h.bits < 8 || h.bits > 64) return false;
+        if (h.is_uns) {
+            uint64_t umax = h.bits == 64 ? UINT64_MAX : ((1ull << h.bits) - 1ull);
+            return h.ulo <= h.uhi && (h.ulo > 0 || h.uhi < umax);
+        }
+        int64_t smin = h.bits == 64 ? INT64_MIN : -(1ll << (h.bits - 1));
+        int64_t smax = h.bits == 64 ? INT64_MAX : ((1ll << (h.bits - 1)) - 1ll);
+        return h.lo <= h.hi && (h.lo > smin || h.hi < smax);
+    }
+    static bool JoinArrHull(const ArrayValHull &a, const ArrayValHull &b, ArrayValHull &out) {
+        if (a.is_uns != b.is_uns || a.bits != b.bits) return false;
+        out = a;
+        out.len = 0;
+        if (a.is_uns) {
+            out.ulo = min(a.ulo, b.ulo);
+            out.uhi = max(a.uhi, b.uhi);
+        } else {
+            out.lo = min(a.lo, b.lo);
+            out.hi = max(a.hi, b.hi);
+        }
+        return IsTightArrHull(out);
+    }
+
     // The symbolic state of the path being walked.
     struct State {
         map<VarDef *, Z3_ast> vals;            // known values of scalar variables
@@ -68,6 +102,7 @@ struct ContractProver {
         map<pair<VarDef *, int>, Z3_ast> flens;  // known lengths of struct array/slice fields
         map<VarDef *, Z3_ast> arrs;            // QF_ABV array models (bv64 -> elem sort)
         map<pair<VarDef *, int>, Z3_ast> farrs;  // QF_ABV array models for struct fields
+        map<pair<VarDef *, int>, ArrayValHull> arr_hulls; // quantifier-free element hulls ({v,-1} or {v,fidx})
         map<VarDef *, VarDef *> alias;         // `let r .= x` / `.= &x`: r reads x
         map<VarDef *, Z3_ast> u128s;           // cached exact BV128 AST for U128 vars (avoids concat/extract)
         vector<Z3_ast> pc;                     // the path condition, as conjuncts
@@ -87,12 +122,15 @@ struct ContractProver {
             it = st.flens.erase(it);
         for (auto it = st.farrs.lower_bound({ v, 0 }); it != st.farrs.end() && it->first.first == v;)
             it = st.farrs.erase(it);
+        for (auto it = st.arr_hulls.lower_bound({ v, 0 }); it != st.arr_hulls.end() && it->first.first == v;)
+            it = st.arr_hulls.erase(it);
     }
     void EraseVar(VarDef *v) {
         if (!v) return;
         st.vals.erase(v);
         st.lens.erase(v);
         st.arrs.erase(v);
+        st.arr_hulls.erase({ v, -1 });
         st.u128s.erase(v);
         EraseFieldsOf(v);
     }
@@ -119,6 +157,10 @@ struct ContractProver {
     bool IsOwnedLocal(VarDef *v) const {
         return v && !v->isparam && !v->isglobal && v->ownerspec == cur && !v->captured &&
                v->type && !ContainsRefOrSlice(v->type);
+    }
+    bool IsPlainScalarOwnedLocal(VarDef *v) const {
+        return IsOwnedLocal(v) && !v->addrtaken && !v->ref.byteview && !v->contentbyteview &&
+               (v->type->kind == TY_INT || v->type->kind == TY_BOOL || v->type->kind == TY_FLT);
     }
     // Conservative root-class disjointness using FnSpec::roots / views, `distinct` params (CP-192a E3),
     // and non-byte-view typed storage disjointness (matching upstream TypeCheck::ApartByType).
@@ -188,6 +230,7 @@ struct ContractProver {
         for (auto &[k, _] : st.fields) collect(k.first);
         for (auto &[k, _] : st.flens) collect(k.first);
         for (auto &[k, _] : st.farrs) collect(k.first);
+        for (auto &[k, _] : st.arr_hulls) collect(k.first);
         for (auto w : to_erase) EraseVar(w);
     }
     void EraseAliasingOthers(VarDef *v) {
@@ -203,6 +246,7 @@ struct ContractProver {
         for (auto &[k, _] : st.fields) collect(k.first);
         for (auto &[k, _] : st.flens) collect(k.first);
         for (auto &[k, _] : st.farrs) collect(k.first);
+        for (auto &[k, _] : st.arr_hulls) collect(k.first);
         for (auto w : to_erase) EraseVar(w);
     }
     void EraseArrAliasing(VarDef *v) {
@@ -211,6 +255,8 @@ struct ContractProver {
             it = (it->first != v && MayAlias(v, it->first)) ? st.arrs.erase(it) : std::next(it);
         for (auto it = st.farrs.begin(); it != st.farrs.end(); )
             it = MayAlias(v, it->first.first) ? st.farrs.erase(it) : std::next(it);
+        for (auto it = st.arr_hulls.begin(); it != st.arr_hulls.end(); )
+            it = MayAlias(v, it->first.first) ? st.arr_hulls.erase(it) : std::next(it);
     }
     State st;
     // Purity verdicts (purity.h): a call of a pure function is an uninterpreted function of its
@@ -218,14 +264,7 @@ struct ContractProver {
     Purity *pure = nullptr;
     map<FnSpec *, Z3_func_decl> ufs;
     map<VarDef *, Z3_ast> const_globals;
-    // CP-192a E3: quantifier-free value hulls for `const` global integer ArrayLits (`lo <= LUT[k] <= hi`).
-    struct ConstTableHull {
-        bool is_uns = false;
-        int64_t lo = 0, hi = 0;
-        uint64_t ulo = 0, uhi = 0;
-        int64_t len = 0;
-    };
-    map<VarDef *, ConstTableHull> const_global_tables;
+    map<VarDef *, ArrayValHull> const_global_tables;
 
     string cache_dir;
     string z3_ver;
@@ -450,18 +489,28 @@ struct ContractProver {
                 IsIntT(vd->type->arr->sub)) {
                 auto es = vd->type->arr->sub->intstorage;
                 bool uns = IsUnsigned(es);
-                ConstTableHull h;
+                ArrayValHull h;
                 h.is_uns = uns;
-                bool ok = !al->elems.empty();
+                h.bits = IntBits(es);
+                bool ok = !al->elems.empty() &&
+                          (vd->type->arr->akind != A_FIXED || vd->type->arr->size <= 0 ||
+                           (int64_t)al->elems.size() == vd->type->arr->size);
                 for (size_t ei = 0; ei < al->elems.size() && ok; ei++) {
-                    auto il = Is<IntLit>(al->elems[ei]);
-                    if (!il) { ok = false; break; }
+                    int64_t sv = 0;
+                    uint64_t uv = 0;
+                    if (auto il = Is<IntLit>(al->elems[ei])) {
+                        uint64_t raw = (uint64_t)il->val;
+                        if (!uns && raw > (uint64_t)INT64_MAX) { ok = false; break; }
+                        uv = raw; sv = il->val;
+                    } else if (auto un = Is<Unary>(al->elems[ei]); !uns && un && un->op == T_MINUS) {
+                        if (auto il2 = Is<IntLit>(un->child); il2 && (uint64_t)il2->val <= (1ull << 63)) {
+                            sv = (int64_t)(0ull - (uint64_t)il2->val);
+                        } else { ok = false; break; }
+                    } else { ok = false; break; }
                     if (uns) {
-                        uint64_t uv = il->val;
                         if (ei == 0 || uv < h.ulo) h.ulo = uv;
                         if (ei == 0 || uv > h.uhi) h.uhi = uv;
                     } else {
-                        int64_t sv = (int64_t)il->val;
                         if (ei == 0 || sv < h.lo) h.lo = sv;
                         if (ei == 0 || sv > h.hi) h.hi = sv;
                     }
@@ -1263,6 +1312,7 @@ struct ContractProver {
                 st.fields.clear();
                 st.arrs.clear();
                 st.farrs.clear();
+                st.arr_hulls.clear();
                 st.u128s.clear();
             }
             return;
@@ -1289,6 +1339,7 @@ struct ContractProver {
                     } else {
                         st.arrs.clear();
                         st.farrs.clear();
+                        st.arr_hulls.clear();
                     }
                 } else if (pt->kind != TY_INT && pt->kind != TY_BOOL && pt->kind != TY_FLT && ContainsRefOrSlice(pt)) {
                     if (rv) {
@@ -1300,6 +1351,7 @@ struct ContractProver {
                         st.flens.clear();
                         st.arrs.clear();
                         st.farrs.clear();
+                        st.arr_hulls.clear();
                         st.u128s.clear();
                     }
                 }
@@ -3825,6 +3877,8 @@ struct ContractProver {
             it = it->first->isglobal ? st.arrs.erase(it) : std::next(it);
         for (auto it = st.farrs.begin(); it != st.farrs.end();)
             it = it->first.first->isglobal ? st.farrs.erase(it) : std::next(it);
+        for (auto it = st.arr_hulls.begin(); it != st.arr_hulls.end();)
+            it = (it->first.first && it->first.first->isglobal) ? st.arr_hulls.erase(it) : std::next(it);
         for (auto it = st.u128s.begin(); it != st.u128s.end();)
             it = it->first->isglobal ? st.u128s.erase(it) : std::next(it);
         st.lens.clear();
@@ -4047,7 +4101,9 @@ struct ContractProver {
             case NK_Block: {
                 auto b = static_cast<Block *>(n);
                 for (auto s : b->stmts) if (!Exec(s)) return nullptr;
-                return b->tail ? E(b->tail) : nullptr;
+                auto r = b->tail ? E(b->tail) : nullptr;
+                HavocBlockDefers(b);
+                return r;
             }
             case NK_Call: {
                 auto call = static_cast<Call *>(n);
@@ -4106,6 +4162,7 @@ struct ContractProver {
                         st.fields.clear();
                         st.arrs.clear();
                         st.farrs.clear();
+                        st.arr_hulls.clear();
                         st.u128s.clear();
                     }
                     return nullptr;
@@ -4169,6 +4226,7 @@ struct ContractProver {
                         } else {
                             st.arrs.clear();
                             st.farrs.clear();
+                            st.arr_hulls.clear();
                         }
                     }
                     return nullptr;
@@ -4197,6 +4255,9 @@ struct ContractProver {
                         for (auto it = st.farrs.begin(); it != st.farrs.end(); )
                             it = (it->first.first && Ast::IsSharedTileType(it->first.first->type))
                                      ? st.farrs.erase(it) : std::next(it);
+                        for (auto it = st.arr_hulls.begin(); it != st.arr_hulls.end(); )
+                            it = (it->first.first && Ast::IsSharedTileType(it->first.first->type))
+                                     ? st.arr_hulls.erase(it) : std::next(it);
                         return nullptr;
                     }
                     auto srct = SourceType(n);
@@ -4235,6 +4296,15 @@ struct ContractProver {
                                 ProveBound(call, call->nobc, in, idxtotal, idxproved);
                                 PushPcWithAdmitPropagation(in, false, 0, 0);
                             }
+                        }
+                        if (auto v = RootVar(StripRef(call->args[0]))) {
+                            auto tv = Target(v);
+                            st.arrs.erase(tv);
+                            EraseArrAliasing(tv);
+                        } else {
+                            st.arrs.clear();
+                            st.farrs.clear();
+                            st.arr_hulls.clear();
                         }
                         return Fresh(srct, "gpu_atom");
                     }
@@ -4509,6 +4579,9 @@ struct ContractProver {
                         if (newlen) st.flens[{ farr_v, farr_idx }] = newlen;
                     } else {
                         ForgetEffects();
+                        st.arrs.clear();
+                        st.farrs.clear();
+                        st.arr_hulls.clear();
                     }
                     auto res = Fresh(n->exprtype, "call");
                 if (res && call->spec && IsZ3Opaque(call->spec) && call->spec->sf)
@@ -4517,22 +4590,34 @@ struct ContractProver {
                 }
                 ForgetEffects();
                 bool non_extern_goose = call->spec && call->spec->sf && !call->spec->sf->isextern;
-                if (auto dot = Is<Dot>(call->callee))
+                bool unresolved_ref_arg = false;
+                if (auto dot = Is<Dot>(call->callee)) {
                     if (auto v = RootVar(dot->obj)) {
                         auto tv = Target(v);
                         EraseAliasing(tv);
                         if (non_extern_goose && Is<Ident>(StripRef(dot->obj)))
                             if (auto si = SealedInvInst(tv->type); si && (!cur || !MayMutateSealed(si->st, cur->sf)))
                                 AssumeStructInv(si, tv);
+                    } else if (dot->obj && ContainsRefOrSlice(dot->obj->exprtype)) {
+                        unresolved_ref_arg = true;
                     }
-                for (auto a : call->args)   // an argument passed by reference may be written
+                }
+                for (auto a : call->args) {   // an argument passed by reference may be written
                     if (auto v = RootVar(a)) {
                         auto tv = Target(v);
                         EraseAliasing(tv);
                         if (non_extern_goose && Is<Ident>(StripRef(a)))
                             if (auto si = SealedInvInst(tv->type); si && (!cur || !MayMutateSealed(si->st, cur->sf)))
                                 AssumeStructInv(si, tv);
+                    } else if (a && ContainsRefOrSlice(a->exprtype)) {
+                        unresolved_ref_arg = true;
                     }
+                }
+                if (unresolved_ref_arg || !non_extern_goose) {
+                    st.arrs.clear();
+                    st.farrs.clear();
+                    st.arr_hulls.clear();
+                }
                 auto res = Fresh(n->exprtype, "call");
                 if (res && call->spec && IsZ3Opaque(call->spec) && call->spec->sf)
                     opaque_ast_origin[res] = string(call->spec->sf->qname);
@@ -4910,18 +4995,29 @@ struct ContractProver {
                             sel = Z3_mk_select(c, FieldArrayOf(Target(sid->vdef), d->fieldidx, es), idx64);
                     if (sel) {
                         if (IsIndexT(et)) AssumeIndexBound(sel, et);
-                        // CP-192a E3: quantifier-free `lo <= LUT[k] <= hi` for `const` global integer ArrayLits.
-                        if (!snapping && !in_vacuous) {
-                            if (auto id = Is<Ident>(ix->obj); id && id->vdef && IsBv(sel)) {
-                                if (auto ct_it = const_global_tables.find(Target(id->vdef)); ct_it != const_global_tables.end()) {
-                                    auto &h = ct_it->second;
-                                    if (h.is_uns) {
-                                        st.pc.push_back(Z3_mk_bvuge(c, sel, Z3_mk_unsigned_int64(c, h.ulo, es)));
-                                        st.pc.push_back(Z3_mk_bvule(c, sel, Z3_mk_unsigned_int64(c, h.uhi, es)));
-                                    } else {
-                                        st.pc.push_back(Z3_mk_bvsge(c, sel, Z3_mk_int64(c, h.lo, es)));
-                                        st.pc.push_back(Z3_mk_bvsle(c, sel, Z3_mk_int64(c, h.hi, es)));
-                                    }
+                        // Quantifier-free `lo <= a[k] <= hi` for `const` global integer tables & proved `0..len` ArrayValHulls.
+                        if (!snapping && !in_vacuous && IsBv(sel) && IsIntT(et)) {
+                            const ArrayValHull *hp = nullptr;
+                            if (auto id = Is<Ident>(ix->obj); id && id->vdef) {
+                                auto tv = Target(id->vdef);
+                                if (auto ct_it = const_global_tables.find(tv); ct_it != const_global_tables.end())
+                                    hp = &ct_it->second;
+                                else if (auto ah_it = st.arr_hulls.find({ tv, -1 }); ah_it != st.arr_hulls.end())
+                                    hp = &ah_it->second;
+                            } else if (auto d = Is<Dot>(ix->obj); d && d->IsField()) {
+                                if (auto sid = Is<Ident>(StripRef(d->obj)); sid && sid->vdef) {
+                                    if (auto ah_it = st.arr_hulls.find({ Target(sid->vdef), d->fieldidx });
+                                        ah_it != st.arr_hulls.end())
+                                        hp = &ah_it->second;
+                                }
+                            }
+                            if (hp && hp->bits == (int)Width(sel) && hp->is_uns == IsUnsigned(et->intstorage)) {
+                                if (hp->is_uns) {
+                                    st.pc.push_back(Z3_mk_bvuge(c, sel, Z3_mk_unsigned_int64(c, hp->ulo, es)));
+                                    st.pc.push_back(Z3_mk_bvule(c, sel, Z3_mk_unsigned_int64(c, hp->uhi, es)));
+                                } else {
+                                    st.pc.push_back(Z3_mk_bvsge(c, sel, Z3_mk_int64(c, hp->lo, es)));
+                                    st.pc.push_back(Z3_mk_bvsle(c, sel, Z3_mk_int64(c, hp->hi, es)));
                                 }
                             }
                         }
@@ -5033,6 +5129,12 @@ struct ContractProver {
             if (a == it->second) m.farrs[k] = a;
             else if (IsBool(cond) && Z3_get_sort(c, a) == Z3_get_sort(c, it->second))
                 m.farrs[k] = Z3_mk_ite(c, cond, a, it->second);
+        }
+        for (auto &[k, h1] : thenst.arr_hulls) {
+            auto it = elsest.arr_hulls.find(k);
+            if (it == elsest.arr_hulls.end()) continue;
+            ArrayValHull joined;
+            if (JoinArrHull(h1, it->second, joined)) m.arr_hulls[k] = joined;
         }
         for (auto &[v, a] : thenst.alias) {
             auto it = elsest.alias.find(v);
@@ -5211,6 +5313,7 @@ struct ContractProver {
                 if (auto v = RootVar(id->lval)) EraseAliasing(Target(v));
                 else opaque_write = true;
             }
+            if (Is<Yield>(x)) opaque_write = true;
             if (auto d = Is<VarDecl>(x)) for (auto v : d->defs) if (v) EraseVar(v);
             if (auto cl = Is<Call>(x)) {
                 auto b = cl->builtin;
@@ -5231,10 +5334,14 @@ struct ContractProver {
                     if (SiteOf(cl, site)) ForgetByEffects(site, cl->spec);
                     else {
                         ForgetEffects();
-                        if (auto dot = Is<Dot>(cl->callee))
+                        if (auto dot = Is<Dot>(cl->callee)) {
                             if (auto v = RootVar(dot->obj)) EraseAliasing(Target(v));
-                        for (auto a : cl->args)
+                            else if (dot->obj && ContainsRefOrSlice(dot->obj->exprtype)) opaque_write = true;
+                        }
+                        for (auto a : cl->args) {
                             if (auto v = RootVar(a)) EraseAliasing(Target(v));
+                            else if (a && ContainsRefOrSlice(a->exprtype)) opaque_write = true;
+                        }
                         opaque_call = true;
                     }
                 }
@@ -5249,11 +5356,33 @@ struct ContractProver {
             st.fields.clear();
             st.flens.clear();
             st.farrs.clear();
+            st.arr_hulls.clear();
             st.u128s.clear();
             st.alias.clear();
         } else if (opaque_call) {
             st.lens.clear();
             st.flens.clear();
+            st.arr_hulls.clear();
+        }
+    }
+
+    void HavocBlockDefers(Block *b) {
+        if (!b) return;
+        for (auto s : b->stmts)
+            if (Is<Defer>(s)) Havoc(s);
+    }
+    void EraseFieldArrAndHulls(VarDef *tv, int fieldidx, TypeExpr *ft) {
+        auto key = pair<VarDef *, int> { tv, fieldidx };
+        auto st_ty = tv ? tv->type : nullptr;
+        if (st_ty && st_ty->kind == TY_REF && st_ty->ref) st_ty = st_ty->ref->sub;
+        if ((ft && ContainsRefOrSlice(ft)) || (st_ty && ContainsRefOrSlice(st_ty))) {
+            for (auto it = st.farrs.lower_bound({ tv, 0 }); it != st.farrs.end() && it->first.first == tv;)
+                it = st.farrs.erase(it);
+            for (auto it = st.arr_hulls.lower_bound({ tv, 0 }); it != st.arr_hulls.end() && it->first.first == tv;)
+                it = st.arr_hulls.erase(it);
+        } else {
+            st.farrs.erase(key);
+            st.arr_hulls.erase(key);
         }
     }
 
@@ -5266,7 +5395,8 @@ struct ContractProver {
             case NK_Block: {
                 auto b = static_cast<Block *>(n);
                 for (auto s : b->stmts) if (!Exec(s)) return false;
-                if (b->tail) E(b->tail);
+                if (b->tail && !Exec(b->tail)) return false;
+                HavocBlockDefers(b);
                 return true;
             }
             case NK_VarDecl: {
@@ -5428,7 +5558,15 @@ struct ContractProver {
                     return true;
                 }
                 auto v = RootVar(a->lval);
-                if (!v) return true;
+                if (!v) {
+                    st.vals.clear();
+                    st.fields.clear();
+                    st.arrs.clear();
+                    st.farrs.clear();
+                    st.arr_hulls.clear();
+                    st.u128s.clear();
+                    return true;
+                }
                 opaque_havoc_vars.erase(Target(v));
                 // xs[i] = ... or s.arr[i] = ...: the index is judged; an element write updates QF_ABV array model & leaves length alone.
                 if (auto ix = Is<Index>(a->lval); ix && CanLenObj(ix->obj) && !a->pointee) {
@@ -5443,6 +5581,7 @@ struct ContractProver {
                             st.arrs[tv] = Z3_mk_store(c, ArrayOf(tv, es), idx64, val);
                         else
                             st.arrs.erase(tv);
+                        st.arr_hulls.erase({ tv, -1 });
                         EraseAliasingOthers(tv);
                         st.vals.erase(tv);
                     } else if (auto d = Is<Dot>(ix->obj); d && d->IsField()) {
@@ -5452,10 +5591,15 @@ struct ContractProver {
                             auto new_arr = (val && Z3_get_sort(c, val) == es)
                                                ? Z3_mk_store(c, FieldArrayOf(tv, d->fieldidx, es), idx64, val)
                                                : nullptr;
+                            EraseFieldArrAndHulls(tv, d->fieldidx, d->exprtype);
                             EraseAliasingOthers(tv);
                             if (new_arr) st.farrs[key] = new_arr;
                             else st.farrs.erase(key);
+                        } else {
+                            EraseAliasing(Target(v));
                         }
+                    } else {
+                        EraseAliasing(Target(v));
                     }
                     return true;
                 }
@@ -5477,7 +5621,7 @@ struct ContractProver {
                             }
                         }
                         st.flens.erase(key);
-                        st.farrs.erase(key);
+                        EraseFieldArrAndHulls(tv, dot->fieldidx, dot->exprtype);
                         st.u128s.erase(tv);
                         EraseAliasingOthers(tv);
                         if (val) st.fields[key] = val; else st.fields.erase(key);
@@ -5490,15 +5634,18 @@ struct ContractProver {
                         auto tv = Target(v);
                         EraseAliasingOthers(tv);
                         st.arrs.erase(tv);
+                        st.arr_hulls.erase({ tv, -1 });
                         for (auto it = st.farrs.begin(); it != st.farrs.end(); )
                             it = (it->first.first == tv) ? st.farrs.erase(it) : std::next(it);
+                        for (auto it = st.arr_hulls.begin(); it != st.arr_hulls.end(); )
+                            it = (it->first.first == tv) ? st.arr_hulls.erase(it) : std::next(it);
                         st.vals.erase(tv);
                         return true;
                     }
                 }
                 auto tv = Target(v);
                 if (!id || a->pointee) { EraseAliasing(tv); return true; }
-                if (!IsOwnedLocal(tv)) EraseAliasingOthers(tv);
+                if (!IsPlainScalarOwnedLocal(tv)) EraseAliasingOthers(tv);
                 if (a->op == T_ASSIGN) {
                     if (auto sl = AsStructLit(a->rhs); sl && sl->sinst) {
                         EraseFieldsOf(tv);
@@ -5511,6 +5658,7 @@ struct ContractProver {
                 EraseFieldsOf(tv);
                 if (a->op == T_ASSIGN && rhs_sv.si) BindStructVal(tv, rhs_sv);
                 st.arrs.erase(tv);
+                st.arr_hulls.erase({ tv, -1 });
                 if (a->op == T_ASSIGN) st.lens.erase(tv);
                 Z3_ast val = nullptr;
                 if (a->op == T_ASSIGN) val = WidenTo(rhs, a->rhs, a->lval->exprtype);
@@ -5532,18 +5680,21 @@ struct ContractProver {
                 auto v = RootVar(d->lval);
                 if (auto ix = Is<Index>(d->lval); ix && CanLenObj(ix->obj)) {
                     IndexCheck(ix);
-                    if (v) { auto tv = Target(v); EraseAliasingOthers(tv); st.arrs.erase(tv); }
+                    if (v) { auto tv = Target(v); EraseAliasingOthers(tv); st.arrs.erase(tv); st.arr_hulls.erase({ tv, -1 }); EraseFieldsOf(tv); }
+                    else { st.arrs.clear(); st.farrs.clear(); st.arr_hulls.clear(); }
                     return true;
                 }
                 if (auto dot = Is<Dot>(d->lval); dot && dot->IsField()) {
                     if (auto ix = Is<Index>(dot->obj); ix && CanLenObj(ix->obj)) {
                         IndexCheck(ix);
-                        if (v) { auto tv = Target(v); EraseAliasingOthers(tv); st.arrs.erase(tv); }
+                        if (v) { auto tv = Target(v); EraseAliasingOthers(tv); st.arrs.erase(tv); st.arr_hulls.erase({ tv, -1 }); EraseFieldsOf(tv); }
+                        else { st.arrs.clear(); st.farrs.clear(); st.arr_hulls.clear(); }
                         return true;
                     }
                     if (auto sid = Is<Ident>(StripRef(dot->obj)); sid && sid->vdef) {
                         auto tv = Target(sid->vdef);
                         auto cur = FieldOf(tv, dot->fieldidx, d->lval->exprtype);
+                        EraseFieldArrAndHulls(tv, dot->fieldidx, dot->exprtype);
                         st.u128s.erase(tv);
                         EraseAliasingOthers(tv);
                         if (cur && IsBv(cur)) {
@@ -5564,11 +5715,18 @@ struct ContractProver {
                     Overflow(d->op == T_INC ? T_PLUS : T_MINUS, cur, one, d->lval->exprtype, d->nochk, d->line, false, d);
                     if (is_ref_inc) EraseAliasing(tv);
                     else {
-                        if (!IsOwnedLocal(tv)) EraseAliasingOthers(tv);
+                        if (!IsPlainScalarOwnedLocal(tv)) EraseAliasingOthers(tv);
                         st.vals[tv] = d->op == T_INC ? Z3_mk_bvadd(c, cur, one) : Z3_mk_bvsub(c, cur, one);
                     }
                 } else if (v) {
                     EraseAliasing(Target(v));
+                } else {
+                    st.vals.clear();
+                    st.fields.clear();
+                    st.arrs.clear();
+                    st.farrs.clear();
+                    st.arr_hulls.clear();
+                    st.u128s.clear();
                 }
                 return true;
             }
@@ -5725,6 +5883,542 @@ struct ContractProver {
             default:
                 E(n);
                 return true;
+        }
+    }
+
+    // Quantifier-free element value hull inference for a single post-iteration value `sel` in clean COI-sliced
+    // `st.pc` (excluding `st.unproved_assert_pc_ids`). Uses fresh non-incremental QF_BV/QF_AUFBV solvers with
+    // bounded `rlimit` and model-guided binary search; fails closed on UNSAT/UNKNOWN.
+    bool InferValHull(Z3_ast sel, TypeExpr *et, ArrayValHull &out) {
+        if (!sel || !et || !IsIntT(et) || !IsBv(sel)) return false;
+        int bits = IntBits(et->intstorage);
+        if (bits < 8 || bits > 64 || (int)Width(sel) != bits) return false;
+        bool uns = IsUnsigned(et->intstorage);
+        auto es = Z3_get_sort(c, sel);
+
+        // Sound COI slice of clean `st.pc` (dropping unrelated conjuncts from prior loops only weakens hypotheses)
+        // plus sound Ackermannization of unconstrained `select(arr, idx)` subterms so `QF_BV` runs at full speed.
+        auto collect_syms = [&](Z3_ast root, unordered_set<Z3_func_decl> &out_syms) {
+            unordered_set<Z3_ast> vis;
+            vector<Z3_ast> stk;
+            if (root) stk.push_back(root);
+            while (!stk.empty()) {
+                auto a = stk.back(); stk.pop_back();
+                if (!a || !vis.insert(a).second) continue;
+                if (Z3_get_ast_kind(c, a) != Z3_APP_AST) continue;
+                auto app = Z3_to_app(c, a);
+                auto d = Z3_get_app_decl(c, app);
+                if (Z3_get_decl_kind(c, d) == Z3_OP_UNINTERPRETED) out_syms.insert(d);
+                unsigned na = Z3_get_app_num_args(c, app);
+                for (unsigned ai = 0; ai < na; ai++) stk.push_back(Z3_get_app_arg(c, app, ai));
+            }
+        };
+        unordered_set<Z3_func_decl> need_syms;
+        collect_syms(sel, need_syms);
+        vector<Z3_ast> clean_pc;
+        vector<unordered_set<Z3_func_decl>> pc_syms;
+        for (size_t i = 0; i < st.pc.size(); i++) {
+            if (st.unproved_assert_pc_ids.count(i) || !st.pc[i]) continue;
+            clean_pc.push_back(st.pc[i]);
+            unordered_set<Z3_func_decl> ps;
+            collect_syms(st.pc[i], ps);
+            pc_syms.push_back(std::move(ps));
+        }
+        vector<bool> keep_pc(clean_pc.size(), false);
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t i = 0; i < clean_pc.size(); i++) {
+                if (keep_pc[i]) continue;
+                bool hit = false;
+                for (auto d : pc_syms[i]) if (need_syms.count(d)) { hit = true; break; }
+                if (hit) {
+                    keep_pc[i] = true;
+                    for (auto d : pc_syms[i]) need_syms.insert(d);
+                    changed = true;
+                }
+            }
+        }
+        vector<Z3_ast> rel_pc;
+        unordered_set<Z3_func_decl> rel_pc_syms;
+        for (size_t i = 0; i < clean_pc.size(); i++) {
+            if (!keep_pc[i]) continue;
+            rel_pc.push_back(clean_pc[i]);
+            for (auto d : pc_syms[i]) rel_pc_syms.insert(d);
+        }
+        // Sound over-approximation: replace each `select(A, idx)` in `sel` where `A` is an uninterpreted
+        // array symbol absent from `rel_pc` with a fresh BV constant (identical ASTs map to the same constant).
+        {
+            vector<Z3_ast> from_a, to_a;
+            unordered_set<Z3_ast> vis, seen_sel;
+            vector<Z3_ast> stk = { sel };
+            int tmp_id = 0;
+            while (!stk.empty()) {
+                auto a = stk.back(); stk.pop_back();
+                if (!a || !vis.insert(a).second) continue;
+                if (Z3_get_ast_kind(c, a) != Z3_APP_AST) continue;
+                auto app = Z3_to_app(c, a);
+                auto dk = Z3_get_decl_kind(c, Z3_get_app_decl(c, app));
+                unsigned na = Z3_get_app_num_args(c, app);
+                if (dk == Z3_OP_SELECT && na == 2 && IsBv(a)) {
+                    auto arr_a = Z3_get_app_arg(c, app, 0);
+                    if (Z3_get_ast_kind(c, arr_a) == Z3_APP_AST) {
+                        auto ad = Z3_get_app_decl(c, Z3_to_app(c, arr_a));
+                        if (Z3_get_decl_kind(c, ad) == Z3_OP_UNINTERPRETED && !rel_pc_syms.count(ad)) {
+                            if (seen_sel.insert(a).second) {
+                                from_a.push_back(a);
+                                auto nm = cat("hull_el_", ++tmp_id);
+                                to_a.push_back(Z3_mk_fresh_const(c, nm.c_str(), Z3_get_sort(c, a)));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                for (unsigned ai = 0; ai < na; ai++) stk.push_back(Z3_get_app_arg(c, app, ai));
+            }
+            if (!from_a.empty())
+                sel = Z3_substitute(c, sel, (unsigned)from_a.size(), from_a.data(), to_a.data());
+        }
+        // O(1) short-circuit: bare unconstrained symbol (e.g. `a[i] = b[i]`) spans the full integer range.
+        if (Z3_get_ast_kind(c, sel) == Z3_APP_AST) {
+            auto sapp = Z3_to_app(c, sel);
+            auto sd = Z3_get_app_decl(c, sapp);
+            if (Z3_get_app_num_args(c, sapp) == 0 && Z3_get_decl_kind(c, sd) == Z3_OP_UNINTERPRETED &&
+                !rel_pc_syms.count(sd))
+                return false;
+        }
+        auto has_arr_or_uf = [&](Z3_ast root) -> bool {
+            unordered_set<Z3_ast> vis;
+            vector<Z3_ast> stk;
+            if (root) stk.push_back(root);
+            while (!stk.empty()) {
+                auto a = stk.back(); stk.pop_back();
+                if (!a || !vis.insert(a).second) continue;
+                if (Z3_get_sort_kind(c, Z3_get_sort(c, a)) == Z3_ARRAY_SORT) return true;
+                if (Z3_get_ast_kind(c, a) != Z3_APP_AST) continue;
+                auto app = Z3_to_app(c, a);
+                auto dk = Z3_get_decl_kind(c, Z3_get_app_decl(c, app));
+                unsigned na = Z3_get_app_num_args(c, app);
+                if (dk == Z3_OP_SELECT || dk == Z3_OP_STORE || dk == Z3_OP_CONST_ARRAY) return true;
+                if (dk == Z3_OP_UNINTERPRETED && na > 0) return true;
+                for (unsigned ai = 0; ai < na; ai++) stk.push_back(Z3_get_app_arg(c, app, ai));
+            }
+            return false;
+        };
+        bool use_qfbv = !has_arr_or_uf(sel);
+        for (auto pc_a : rel_pc) if (use_qfbv && has_arr_or_uf(pc_a)) use_qfbv = false;
+
+        // Non-incremental fresh solver per check unlocks Z3's fast QF_BV SAT preprocessor (no push/pop overhead)
+        // and prevents cumulative rlimit exhaustion across binary-search steps.
+        unsigned eff_rl = rlimit ? rlimit : 1500000u;
+        auto eval_u64 = [&](Z3_model mdl, uint64_t &uv) -> bool {
+            Z3_ast mv = nullptr;
+            if (!Z3_model_eval(c, mdl, sel, true, &mv) || !mv) return false;
+            return Z3_get_numeral_uint64(c, mv, &uv);
+        };
+        auto to_s64 = [&](uint64_t uv) -> int64_t {
+            if (bits < 64 && (uv & (1ull << (bits - 1)))) uv |= (~0ull << bits);
+            return (int64_t)uv;
+        };
+
+        auto check_pred = [&](Z3_ast pred, uint64_t *sat_val) -> Z3_lbool {
+            auto s = Z3_mk_solver_for_logic(c, use_qfbv ? qf_bv_sym : qf_aufbv_sym);
+            Z3_solver_inc_ref(c, s);
+            auto p = Z3_mk_params(c);
+            Z3_params_inc_ref(c, p);
+            Z3_params_set_uint(c, p, rlimit_sym, eff_rl);
+            Z3_solver_set_params(c, s, p);
+            Z3_params_dec_ref(c, p);
+            for (auto pc_a : rel_pc) Z3_solver_assert(c, s, pc_a);
+            if (pred) Z3_solver_assert(c, s, pred);
+            auto r = Z3_solver_check(c, s);
+            if (r == Z3_L_TRUE && sat_val) {
+                auto mdl = Z3_solver_get_model(c, s);
+                if (mdl) {
+                    Z3_model_inc_ref(c, mdl);
+                    bool ok = eval_u64(mdl, *sat_val);
+                    Z3_model_dec_ref(c, mdl);
+                    if (!ok) r = Z3_L_UNDEF;
+                } else {
+                    r = Z3_L_UNDEF;
+                }
+            }
+            Z3_solver_dec_ref(c, s);
+            return r;
+        };
+
+        // Fail-closed against unreachable/vacuous loop bodies: require at least one concrete SAT model.
+        uint64_t mv0_u = 0;
+        if (check_pred(nullptr, &mv0_u) != Z3_L_TRUE) return false;
+
+        // Fast-path exact constant (e.g. `a[i] = 0` -> 1 check).
+        {
+            auto eq0 = Z3_mk_eq(c, sel, Z3_mk_unsigned_int64(c, mv0_u, es));
+            if (check_pred(Z3_mk_not(c, eq0), nullptr) == Z3_L_FALSE) {
+                out = ArrayValHull {};
+                out.is_uns = uns;
+                out.bits = bits;
+                if (uns) { out.ulo = mv0_u; out.uhi = mv0_u; }
+                else { out.lo = out.hi = to_s64(mv0_u); }
+                return IsTightArrHull(out);
+            }
+        }
+
+        // Scrape constant bounds from direct comparisons in clean `st.pc` (fast-path for `ensures`).
+        vector<uint64_t> pc_u_cands;
+        vector<int64_t> pc_s_cands;
+        auto scrape_pc = [&](Z3_ast a) {
+            if (!a || Z3_get_ast_kind(c, a) != Z3_APP_AST) return;
+            auto app = Z3_to_app(c, a);
+            auto dk = Z3_get_decl_kind(c, Z3_get_app_decl(c, app));
+            if (Z3_get_app_num_args(c, app) != 2) return;
+            if (dk != Z3_OP_SLEQ && dk != Z3_OP_SLT && dk != Z3_OP_SGEQ && dk != Z3_OP_SGT &&
+                dk != Z3_OP_ULEQ && dk != Z3_OP_ULT && dk != Z3_OP_UGEQ && dk != Z3_OP_UGT)
+                return;
+            for (unsigned ai = 0; ai < 2; ai++) {
+                auto arg = Z3_get_app_arg(c, app, ai);
+                if (!IsBv(arg) || (int)Width(arg) != bits) continue;
+                uint64_t kv = 0;
+                if (!Z3_get_numeral_uint64(c, arg, &kv)) continue;
+                if (uns) {
+                    pc_u_cands.push_back(kv);
+                    if (kv > 0) pc_u_cands.push_back(kv - 1);
+                } else {
+                    int64_t sv = to_s64(kv);
+                    pc_s_cands.push_back(sv);
+                    if (sv > (bits == 64 ? INT64_MIN : -(1ll << (bits - 1)))) pc_s_cands.push_back(sv - 1);
+                    if (sv < (bits == 64 ? INT64_MAX : ((1ll << (bits - 1)) - 1ll))) pc_s_cands.push_back(sv + 1);
+                }
+            }
+        };
+        for (auto pc_a : rel_pc) scrape_pc(pc_a);
+
+        out = ArrayValHull {};
+        out.is_uns = uns;
+        out.bits = bits;
+
+        if (uns) {
+            uint64_t umax = bits == 64 ? UINT64_MAX : ((1ull << bits) - 1ull);
+            static const uint64_t u_anchors[] = { 1, 15, 255, 4095, 65535, 0xFFFFFFFFull };
+            for (auto k : u_anchors) if (k <= umax) pc_u_cands.push_back(k);
+            sort(pc_u_cands.begin(), pc_u_cands.end());
+            pc_u_cands.erase(unique(pc_u_cands.begin(), pc_u_cands.end()), pc_u_cands.end());
+
+            uint64_t hi_lo = mv0_u, hi_hi = umax;
+            uint64_t sv = 0;
+            // Quick reachability check at umax.
+            if (mv0_u < umax && check_pred(Z3_mk_eq(c, sel, Z3_mk_unsigned_int64(c, umax, es)), nullptr) == Z3_L_TRUE) {
+                hi_lo = hi_hi = umax;
+            } else if (mv0_u < umax) {
+                for (auto k : pc_u_cands) {
+                    if (k < hi_lo || k >= hi_hi) continue;
+                    auto r = check_pred(Z3_mk_bvugt(c, sel, Z3_mk_unsigned_int64(c, k, es)), &sv);
+                    if (r == Z3_L_FALSE) { hi_hi = k; break; }
+                    if (r == Z3_L_TRUE && sv > hi_lo) hi_lo = sv;
+                    if (r == Z3_L_UNDEF) break;
+                }
+                for (int step = 0; step < 16 && hi_lo < hi_hi; step++) {
+                    uint64_t mid = hi_lo + (hi_hi - hi_lo) / 2;
+                    auto r = check_pred(Z3_mk_bvugt(c, sel, Z3_mk_unsigned_int64(c, mid, es)), &sv);
+                    if (r == Z3_L_FALSE) hi_hi = mid;
+                    else if (r == Z3_L_TRUE) hi_lo = max(mid + 1, sv);
+                    else break;
+                }
+            }
+            uint64_t lo_lo = 0, lo_hi = mv0_u;
+            if (mv0_u > 0 && check_pred(Z3_mk_eq(c, sel, Z3_mk_unsigned_int64(c, 0, es)), nullptr) == Z3_L_TRUE) {
+                lo_lo = lo_hi = 0;
+            } else if (mv0_u > 0) {
+                for (size_t ci = pc_u_cands.size(); ci-- > 0;) {
+                    uint64_t k = pc_u_cands[ci];
+                    if (k <= lo_lo || k > lo_hi) continue;
+                    auto r = check_pred(Z3_mk_bvult(c, sel, Z3_mk_unsigned_int64(c, k, es)), &sv);
+                    if (r == Z3_L_FALSE) { lo_lo = k; break; }
+                    if (r == Z3_L_TRUE && sv < lo_hi) lo_hi = sv;
+                    if (r == Z3_L_UNDEF) break;
+                }
+                for (int step = 0; step < 16 && lo_lo < lo_hi; step++) {
+                    uint64_t diff = lo_hi - lo_lo;
+                    uint64_t mid = lo_lo + diff / 2 + (diff & 1);
+                    auto r = check_pred(Z3_mk_bvult(c, sel, Z3_mk_unsigned_int64(c, mid, es)), &sv);
+                    if (r == Z3_L_FALSE) lo_lo = mid;
+                    else if (r == Z3_L_TRUE) lo_hi = min(mid - 1, sv);
+                    else break;
+                }
+            }
+            out.ulo = lo_lo;
+            out.uhi = hi_hi;
+        } else {
+            int64_t smin = bits == 64 ? INT64_MIN : -(1ll << (bits - 1));
+            int64_t smax = bits == 64 ? INT64_MAX : ((1ll << (bits - 1)) - 1ll);
+            int64_t mv0 = to_s64(mv0_u);
+            uint64_t svu = 0;
+
+            static const int64_t s_anchors[] = { -65536, -4096, -256, 0, 255, 4095, 65535 };
+            for (auto k : s_anchors) if (k >= smin && k <= smax) pc_s_cands.push_back(k);
+            sort(pc_s_cands.begin(), pc_s_cands.end());
+            pc_s_cands.erase(unique(pc_s_cands.begin(), pc_s_cands.end()), pc_s_cands.end());
+
+            int64_t hi_lo = mv0, hi_hi = smax;
+            if (mv0 < smax && check_pred(Z3_mk_eq(c, sel, Z3_mk_int64(c, smax, es)), nullptr) == Z3_L_TRUE) {
+                hi_lo = hi_hi = smax;
+            } else if (mv0 < smax) {
+                for (auto k : pc_s_cands) {
+                    if (k < hi_lo || k >= hi_hi) continue;
+                    auto r = check_pred(Z3_mk_bvsgt(c, sel, Z3_mk_int64(c, k, es)), &svu);
+                    if (r == Z3_L_FALSE) { hi_hi = k; break; }
+                    if (r == Z3_L_TRUE) { int64_t sv = to_s64(svu); if (sv > hi_lo) hi_lo = sv; }
+                    if (r == Z3_L_UNDEF) break;
+                }
+                for (int step = 0; step < 16 && hi_lo < hi_hi; step++) {
+                    uint64_t diff = (uint64_t)hi_hi - (uint64_t)hi_lo;
+                    int64_t mid = (int64_t)((uint64_t)hi_lo + diff / 2);
+                    auto r = check_pred(Z3_mk_bvsgt(c, sel, Z3_mk_int64(c, mid, es)), &svu);
+                    if (r == Z3_L_FALSE) hi_hi = mid;
+                    else if (r == Z3_L_TRUE) { int64_t sv = to_s64(svu); hi_lo = max(mid + 1, sv); }
+                    else break;
+                }
+            }
+
+            int64_t lo_lo = smin, lo_hi = mv0;
+            if (mv0 > smin && check_pred(Z3_mk_eq(c, sel, Z3_mk_int64(c, smin, es)), nullptr) == Z3_L_TRUE) {
+                lo_lo = lo_hi = smin;
+            } else if (mv0 > smin) {
+                for (size_t ci = pc_s_cands.size(); ci-- > 0;) {
+                    int64_t k = pc_s_cands[ci];
+                    if (k <= lo_lo || k > lo_hi) continue;
+                    auto r = check_pred(Z3_mk_bvslt(c, sel, Z3_mk_int64(c, k, es)), &svu);
+                    if (r == Z3_L_FALSE) { lo_lo = k; break; }
+                    if (r == Z3_L_TRUE) { int64_t sv = to_s64(svu); if (sv < lo_hi) lo_hi = sv; }
+                    if (r == Z3_L_UNDEF) break;
+                }
+                for (int step = 0; step < 16 && lo_lo < lo_hi; step++) {
+                    uint64_t diff = (uint64_t)lo_hi - (uint64_t)lo_lo;
+                    int64_t mid = (int64_t)((uint64_t)lo_lo + diff / 2 + (diff & 1));
+                    auto r = check_pred(Z3_mk_bvslt(c, sel, Z3_mk_int64(c, mid, es)), &svu);
+                    if (r == Z3_L_FALSE) lo_lo = mid;
+                    else if (r == Z3_L_TRUE) { int64_t sv = to_s64(svu); lo_hi = min(mid - 1, sv); }
+                    else break;
+                }
+            }
+            out.lo = lo_lo;
+            out.hi = hi_hi;
+        }
+
+        return IsTightArrHull(out);
+    }
+
+    // Fail-closed post-loop quantifier-free ArrayValHull extraction for full `0..len` loops.
+    void InferForLoopArrHulls(const State &pre_loop, ForLoop *f, Block *loopbody,
+                              Z3_ast lo, Z3_ast hi, Z3_ast counter,
+                              vector<pair<pair<VarDef *, int>, ArrayValHull>> &post_hulls) {
+        if (!f || !f->vdef || !loopbody || (f->iterkind != IK_RANGE && f->iterkind != IK_COUNT)) return;
+        if (!IsBv(lo) || !IsBv(hi) || Width(lo) != Width(hi) || !IsBv(counter) || Width(counter) != Width(lo)) return;
+        if (f->suspends || HasLoopBreak(loopbody) || HasNode<Continue>(loopbody) ||
+            HasNode<Defer>(loopbody) || HasNode<Yield>(loopbody)) return;
+
+        struct HullCand {
+            VarDef *tv = nullptr;
+            int fidx = -1;
+            Node *arr_obj = nullptr;
+            TypeExpr *et = nullptr;
+        };
+        vector<HullCand> cands;
+        vector<VarDef *> other_muts;
+        bool opaque_mut = false;
+        bool counter_mut = false;
+
+        auto extract_elem_type = [](Node *obj, TypeExpr *lval_t) -> TypeExpr * {
+            TypeExpr *et = nullptr;
+            if (auto ot = obj ? obj->exprtype : nullptr) {
+                if (ot->kind == TY_REF && ot->ref) ot = ot->ref->sub;
+                if (ot && ot->kind == TY_SLICE) et = ot->sub;
+                else if (ot && ot->kind == TY_ARRAY && ot->arr) et = ot->arr->sub;
+            }
+            return et ? et : lval_t;
+        };
+
+        function<void(Node *)> scan = [&](Node *x) {
+            if (!x || opaque_mut || counter_mut) return;
+            if (auto a = Is<Assign>(x)) {
+                if (a->op == T_DOTASSIGN) {
+                    if (auto id = Is<Ident>(a->lval); id && id->vdef) {
+                        if (Target(id->vdef) == f->vdef) { counter_mut = true; return; }
+                        other_muts.push_back(Target(id->vdef));
+                    } else opaque_mut = true;
+                    if (auto rv = RootVar(StripRef(a->rhs))) other_muts.push_back(Target(rv));
+                } else if (auto ix = Is<Index>(a->lval); ix && a->op == T_ASSIGN && !a->pointee && CanLenObj(ix->obj)) {
+                    auto idx_id = Is<Ident>(ix->idx);
+                    if (idx_id && idx_id->vdef && Target(idx_id->vdef) == f->vdef) {
+                        VarDef *tv = nullptr;
+                        int fidx = -1;
+                        if (auto id = Is<Ident>(ix->obj); id && id->vdef) {
+                            tv = Target(id->vdef); fidx = -1;
+                        } else if (auto d = Is<Dot>(ix->obj); d && d->IsField()) {
+                            if (auto sid = Is<Ident>(StripRef(d->obj)); sid && sid->vdef) {
+                                tv = Target(sid->vdef); fidx = d->fieldidx;
+                            }
+                        }
+                        auto et = extract_elem_type(ix->obj, a->lval->exprtype);
+                        if (tv && et && IsIntT(et)) {
+                            bool dup = false;
+                            for (auto &ec : cands)
+                                if (ec.tv == tv && ec.fidx == fidx) { dup = true; break; }
+                            if (!dup) cands.push_back({ tv, fidx, ix->obj, et });
+                        } else {
+                            if (auto rv = RootVar(a->lval)) other_muts.push_back(Target(rv));
+                            else opaque_mut = true;
+                        }
+                    } else {
+                        if (auto rv = RootVar(a->lval)) other_muts.push_back(Target(rv));
+                        else opaque_mut = true;
+                    }
+                } else {
+                    if (auto rv = RootVar(a->lval)) {
+                        if (Target(rv) == f->vdef) { counter_mut = true; return; }
+                        other_muts.push_back(Target(rv));
+                    } else opaque_mut = true;
+                }
+            } else if (auto id = Is<IncDec>(x)) {
+                if (auto rv = RootVar(id->lval)) {
+                    if (Target(rv) == f->vdef) { counter_mut = true; return; }
+                    other_muts.push_back(Target(rv));
+                } else opaque_mut = true;
+            } else if (auto cl = Is<Call>(x)) {
+                auto b = cl->builtin;
+                if (b == B_ASSERT || b == B_LEN || b == B_CAP ||
+                    b == B_LIKELY || b == B_UNLIKELY || b == B_SELECT ||
+                    b == B_CT_MASK || b == B_CT_SELECT ||
+                    b == B_CPU_PAUSE || b == B_PREFETCH_READ || b == B_PREFETCH_WRITE) {
+                    // Read-only builtin.
+                } else if (b == B_PUSH || b == B_POP || b == B_POP_N || b == B_CLEAR ||
+                           b == B_RESIZE || b == B_SECURE_ZERO) {
+                    auto dot = Is<Dot>(cl->callee);
+                    auto recv = dot ? dot->obj : cl->args.empty() ? nullptr : cl->args[0];
+                    if (auto rv = recv ? RootVar(StripRef(recv)) : nullptr) other_muts.push_back(Target(rv));
+                    else opaque_mut = true;
+                } else if (pure && b < 0 && cl->spec && pure->IsPure(cl->spec)) {
+                    // Pure call has no tracked side effects.
+                } else {
+                    Site site;
+                    if (b < 0 && cl->spec && cl->spec->sf && !cl->spec->sf->isextern &&
+                        !cl->spec->opaque && !(cl->spec->effects & E_EXTERN) &&
+                        SiteOf(cl, site) && site.ef) {
+                        auto &ef = *site.ef;
+                        if (ef.opaque || ef.intopaque) {
+                            opaque_mut = true;
+                        } else {
+                            for (auto v : ef.vars) if (v) other_muts.push_back(Target(v));
+                            for (auto v : ef.intvars) if (v) other_muts.push_back(Target(v));
+                            for (auto j : ef.params) {
+                                if (j >= 0 && (size_t)j < site.an.size()) {
+                                    if (auto rv = RootVar(site.an[j])) other_muts.push_back(Target(rv));
+                                    else opaque_mut = true;
+                                } else opaque_mut = true;
+                            }
+                            for (auto j : ef.intparams) {
+                                if (j >= 0 && (size_t)j < site.an.size()) {
+                                    if (auto rv = RootVar(site.an[j])) other_muts.push_back(Target(rv));
+                                    else opaque_mut = true;
+                                } else opaque_mut = true;
+                            }
+                            for (size_t j = 0; j < site.an.size() && j < cl->spec->argtypes.size(); j++) {
+                                auto pt = cl->spec->argtypes[j];
+                                if (!pt || pt->cq || ParamUnwrittenByClass(cl->spec, j)) continue;
+                                if (ContainsRefOrSlice(pt)) {
+                                    if (auto rv = RootVar(site.an[j])) other_muts.push_back(Target(rv));
+                                    else opaque_mut = true;
+                                }
+                            }
+                        }
+                    } else {
+                        opaque_mut = true;
+                    }
+                }
+            }
+            x->Children(scan);
+        };
+        scan(loopbody);
+        if (opaque_mut || counter_mut || cands.empty()) return;
+
+        // Filter out candidates touched by any other mutation or aliasing another candidate (blocks shifted-slice clobber).
+        vector<HullCand> safe_cands;
+        for (size_t ci = 0; ci < cands.size(); ci++) {
+            auto &cc = cands[ci];
+            bool bad = false;
+            for (auto mv : other_muts) {
+                // A non-global, non-param, non-ref, non-address-taken scalar local (including one from an inlined
+                // helper whose `ownerspec != cur`) owns its own stack slot and cannot alias any non-byteview target.
+                bool plain_scalar_local = mv && mv != cc.tv && !mv->isparam && !mv->isglobal && !mv->captured &&
+                                          !mv->addrtaken && !cc.tv->ref.byteview && !cc.tv->contentbyteview &&
+                                          mv->type && (mv->type->kind == TY_INT || mv->type->kind == TY_BOOL || mv->type->kind == TY_FLT);
+                if (!plain_scalar_local && MayAlias(cc.tv, mv)) { bad = true; break; }
+            }
+            for (size_t cj = 0; !bad && cj < cands.size(); cj++)
+                if (cj != ci && MayAlias(cc.tv, cands[cj].tv)) bad = true;
+            if (!bad) safe_cands.push_back(cc);
+        }
+        if (safe_cands.empty()) return;
+
+        // Prove `lo == 0` and `hi == pre_len` on `pre_loop` (without unproved asserts).
+        State post_body_st = std::move(st);
+        st = pre_loop;
+        auto is_zero_lo = [&]() -> bool {
+            uint64_t uv = 0;
+            if (Z3_get_numeral_uint64(c, lo, &uv)) return uv == 0;
+            auto eq0 = Z3_mk_eq(c, lo, Z3_mk_int64(c, 0, Z3_get_sort(c, lo)));
+            return Query(eq0, nullptr) == 0 && ProvedWithoutUnprovedAsserts(eq0);
+        };
+        if (!is_zero_lo()) {
+            st = std::move(post_body_st);
+            return;
+        }
+        bool cnt_uns = IsIntT(f->vdef->type) && IsUnsigned(f->vdef->type->intstorage);
+        Z3_ast hi64 = hi;
+        if (Width(hi64) < 64)
+            hi64 = cnt_uns ? Z3_mk_zero_ext(c, 64 - Width(hi64), hi64)
+                           : Z3_mk_sign_ext(c, 64 - Width(hi64), hi64);
+        vector<HullCand> full_cands;
+        if (hi64 && IsBv(hi64) && Width(hi64) == 64) {
+            for (auto &cc : safe_cands) {
+                Z3_ast pre_len = LenOfExpr(cc.arr_obj);
+                if (!pre_len || !IsBv(pre_len) || Width(pre_len) != 64) continue;
+                uint64_t hu = 0, lu = 0;
+                bool full = false;
+                if (Z3_get_numeral_uint64(c, hi64, &hu) && Z3_get_numeral_uint64(c, pre_len, &lu)) {
+                    full = (hu == lu);
+                } else {
+                    auto eq = Z3_mk_eq(c, hi64, pre_len);
+                    full = Query(eq, nullptr) == 0 && ProvedWithoutUnprovedAsserts(eq);
+                }
+                if (full) full_cands.push_back(cc);
+            }
+        }
+        st = std::move(post_body_st);
+        if (full_cands.empty()) return;
+
+        Z3_ast idx64 = counter;
+        if (Width(idx64) < 64) {
+            bool u = IsIntT(f->vdef->type) && IsUnsigned(f->vdef->type->intstorage);
+            idx64 = u ? Z3_mk_zero_ext(c, 64 - Width(idx64), idx64)
+                      : Z3_mk_sign_ext(c, 64 - Width(idx64), idx64);
+        }
+        if (Width(idx64) != 64) return;
+
+        for (auto &cc : full_cands) {
+            Z3_ast post_arr = nullptr;
+            if (cc.fidx < 0) {
+                auto it = st.arrs.find(cc.tv);
+                if (it != st.arrs.end()) post_arr = it->second;
+            } else {
+                auto it = st.farrs.find({ cc.tv, cc.fidx });
+                if (it != st.farrs.end()) post_arr = it->second;
+            }
+            if (!post_arr) continue;
+            auto sel = Z3_simplify(c, Z3_mk_select(c, post_arr, idx64));
+            ArrayValHull h;
+            if (InferValHull(sel, cc.et, h))
+                post_hulls.push_back({ { cc.tv, cc.fidx }, h });
         }
     }
 
@@ -6449,6 +7143,13 @@ struct ContractProver {
                                             : (body_tainted_unsat
                                                    ? st.unproved_assert_pc_ids.begin()->second
                                                    : pair<int, int>{ 0, 0 });
+        vector<pair<pair<VarDef *, int>, ArrayValHull>> post_hulls;
+        bool want_hulls = f && goes && !body_pruned && !snapping && !in_vacuous;
+        State post_body_for_hulls;
+        if (want_hulls) {
+            if (invs.empty()) InferForLoopArrHulls(pre_loop, f, loopbody, lo, hi, counter, post_hulls);
+            else post_body_for_hulls = st;
+        }
         // Kept by the body: after one pass (the counter one further), each still holds.
         // A `continue` ends paths this walk does not follow back, so it is not proved then.
         vector<int> kept(invs.size(), 3);
@@ -6660,8 +7361,20 @@ struct ContractProver {
                 if (still_unproved) try_loop_spacer(pre_loop, invs, entry, kept);
             }
         }
+        if (want_hulls && !invs.empty()) {
+            // Only treat invariants proved untainted on BOTH entry and preservation as clean hypotheses.
+            for (size_t k = 0; k < invs.size(); k++) {
+                if (inv_pc_idx[k] == (size_t)-1) continue;
+                bool clean_proved = (entry[k] == 0 && kept[k] == 0 && !entry_admitted[k] && !kept_admitted[k]);
+                if (!clean_proved)
+                    post_body_for_hulls.unproved_assert_pc_ids[inv_pc_idx[k]] = inv_admit_loc[k];
+            }
+            st = std::move(post_body_for_hulls);
+            InferForLoopArrHulls(pre_loop, f, loopbody, lo, hi, counter, post_hulls);
+        }
         st = saved;
         Havoc(n);
+        for (auto &[hk, hv] : post_hulls) st.arr_hulls[hk] = hv;
         auto nobreak = !HasLoopBreak(body);
         if (w && nobreak) {
             auto cond = E(w->cond);
@@ -6731,7 +7444,8 @@ struct ContractProver {
         if (!b) return true;
         if (auto blk = Is<Block>(b)) {
             for (auto s : blk->stmts) if (!Exec(s)) return false;
-            v = blk->tail ? E(blk->tail) : nullptr;
+            if (blk->tail && !Branch(blk->tail, v)) return false;
+            HavocBlockDefers(blk);
             return true;
         }
         if (auto ei = Is<IfExpr>(b)) {
@@ -7043,6 +7757,15 @@ struct ContractProver {
         merge_map([](State &s) -> auto & { return s.arrs; }, ms.arrs);
         merge_map([](State &s) -> auto & { return s.u128s; }, ms.u128s);
         merge_map([](State &s) -> auto & { return s.farrs; }, ms.farrs);
+        for (auto &[k, h0] : surv[0].st.arr_hulls) {
+            ArrayValHull acc = h0;
+            bool ok = true;
+            for (size_t i = 1; i < surv.size(); i++) {
+                auto it = surv[i].st.arr_hulls.find(k);
+                if (it == surv[i].st.arr_hulls.end() || !JoinArrHull(acc, it->second, acc)) { ok = false; break; }
+            }
+            if (ok) ms.arr_hulls[k] = acc;
+        }
         for (auto &[v, a0] : surv[0].st.alias) {
             auto same = true;
             for (size_t k = 1; k < surv.size(); k++) {

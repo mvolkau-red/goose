@@ -283,12 +283,13 @@ const ZETAS: i16[128] = [
 // Constant-time Montgomery reduction: computes `a * 2^-16 mod 3329` with 0 branches & 0 overflow traps across ALL `i32`.
 @constant_time("strict")
 pure abortfree inline fn mont_reduce(a: i32) -> i16 {
-    let t_u = (((a as! u32) * Q_INV_U) & 0xFFFF) as! u16;
-    let t = (t_u as! i16) as i64;
-    return ((a - t * Q) >> 16) as! i16;
+    let t_u = ((((a as! u32) & 0xFFFF) * Q_INV_U) & 0xFFFF) as! u16;
+    let t_s: i16 = t_u as! i16;
+    let tq: i32 = t_s * Q;
+    return ((a as i64 - tq) >> 16) as! i16;
 }
 
-// Constant-time Barrett reduction: reduces signed `a` near `(-q/2, q/2]`.
+// Constant-time Barrett reduction: reduces signed `a` into `[-1664, 1664]`.
 @constant_time("strict")
 pure abortfree inline fn barrett_reduce(a: i16) -> i16 {
     let v: i32 = 20159; // round(2^26 / 3329)
@@ -325,9 +326,11 @@ abortfree inline fn ntt_stage<const LEN: i64>(r: Poly&)
         let start = b * (2 * LEN);
         for j in 0..LEN {
             let idx = start + j;
-            let t = mont_reduce(zeta * r.c[idx + LEN]);
-            r.c[idx + LEN] = r.c[idx] - t;
-            r.c[idx] = r.c[idx] + t;
+            let u = r.c[idx + LEN] as i32;
+            let t = mont_reduce(zeta * u);
+            let cur = r.c[idx] as i32;
+            r.c[idx + LEN] = (cur - t) as! i16;
+            r.c[idx] = (cur + t) as! i16;
         }
     }
 }
@@ -356,9 +359,10 @@ abortfree inline fn inv_ntt_stage<const LEN: i64>(r: Poly&)
         let start = b * (2 * LEN);
         for j in 0..LEN {
             let idx = start + j;
-            let t = r.c[idx];
-            r.c[idx] = barrett_reduce(t + r.c[idx + LEN]);
-            r.c[idx + LEN] = mont_reduce(zeta * (r.c[idx + LEN] - t));
+            let t = r.c[idx] as i32;
+            let u = r.c[idx + LEN] as i32;
+            r.c[idx] = barrett_reduce((t + u) as! i16);
+            r.c[idx + LEN] = mont_reduce(zeta * (u - t));
         }
     }
 }
@@ -558,18 +562,56 @@ pure abortfree inline fn decompress_d<const D: u64>(y: u32) -> i16
     return num as! i16;
 }
 
-// Z3-verified range contracts for Montgomery/Barrett/canonical reduction & compression leaves (0 B in release!).
+// Z3-verified range contracts for Montgomery/Barrett/canonical reduction, NTT ArrayValHull & compression leaves (0 B in release!).
 pure fn prove_mont_range(a: i32) -> i16
-    requires a >= -109084672 && a <= 109084672
-    ensures result >= -3329 && result <= 3329
+    requires a >= -109084671 && a <= 109084671
+    ensures result >= -3328 && result <= 3328
 {
     return mont_reduce(a);
 }
 
 pure fn prove_barrett_range(a: i16) -> i16
-    ensures result >= -3329 && result <= 3329
+    ensures result >= -1664 && result <= 1664
 {
     return barrett_reduce(a);
+}
+
+fn prove_ntt_barrett_hull(r: Poly&, k: i64) -> i16
+    requires k >= 0 && k < 256
+    ensures result >= -1664 && result <= 1664
+{
+    ntt_stage<128>(r);
+    ntt_stage<64>(r);
+    ntt_stage<32>(r);
+    ntt_stage<16>(r);
+    ntt_stage<8>(r);
+    ntt_stage<4>(r);
+    ntt_stage<2>(r);
+    for i in 0..256 { r.c[i] = barrett_reduce(r.c[i]); }
+    return r.c[k];
+}
+
+fn prove_inv_ntt_mont_hull(r: Poly&, k: i64) -> i16
+    requires k >= 0 && k < 256
+    ensures result >= -3328 && result <= 3328
+{
+    inv_ntt_stage<2>(r);
+    inv_ntt_stage<4>(r);
+    inv_ntt_stage<8>(r);
+    inv_ntt_stage<16>(r);
+    inv_ntt_stage<32>(r);
+    inv_ntt_stage<64>(r);
+    inv_ntt_stage<128>(r);
+    for j in 0..256 { r.c[j] = mont_reduce(r.c[j] * F_INV); }
+    return r.c[k];
+}
+
+fn prove_csubq_hull(r: Poly&, out: u16[256]&, k: i64) -> u16
+    requires k >= 0 && k < 256
+    ensures result < 3329
+{
+    for i in 0..256 { out[i] = csubq_pos(r.c[i]); }
+    return out[k];
 }
 
 pure fn prove_csubq_range(a: i16) -> u16

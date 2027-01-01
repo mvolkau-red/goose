@@ -1236,6 +1236,20 @@ pure fn is_strict_unsat_output(out_s: const u8[:]) -> bool {
     return unsat_lines > 0;
 }
 
+pure fn is_strict_sat_output(out_s: const u8[:]) -> bool {
+    var sat_lines: i64 = 0;
+    var sp: i64 = 0;
+    while sp < out_s.len {
+        let nl = find_byte(out_s[sp..], '\n');
+        let ln = trim(if nl >= 0 { out_s[sp..sp + nl] } else { out_s[sp..] });
+        sp = if nl >= 0 { sp + nl + 1 } else { out_s.len };
+        if ln.len == 0 { continue; }
+        if ln != "sat" { return false; }
+        sat_lines += 1;
+    }
+    return sat_lines > 0;
+}
+
 pure fn has_sat_output(out_s: const u8[:]) -> bool {
     var sp: i64 = 0;
     while sp < out_s.len {
@@ -1247,41 +1261,78 @@ pure fn has_sat_output(out_s: const u8[:]) -> bool {
     return false;
 }
 
-// Stage 48A (`CP-141`) + Stage 53B/53C (`53B-COMP-VERIF-P0` S7 + `53C-VERIF-CI-DOGFOOD`):
+// Stage 48A (`CP-141`) + Stage 53B/53C (`53B-COMP-VERIF-P0` S7 + `53C-VERIF-CI-DOGFOOD`) + Stage 54A (`54A-PROVER-ARRAY-HULL-AND-CROSSCHECK`):
 // Independent SMT-LIB2 re-check across every `*.smt2` dumped by `--dump-smt=<dir>`, with optional
-// 1:1 cryptographic `--manifest` binding, `--require-claims`, & `--recheck-unknowns` portfolio retry!
-fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_path: const u8[:],
-                   strict_no_extern_bce: bool, require_claims: bool, portfolio_unknowns: bool,
-                   as_json: bool) -> i64 {
-    let cands: (const u8[:])[3] = ["bitwuzla", "cvc5", "z3"];
-    var avail_mask: u32 = 0;
-    var solver: u8[>..] = [];
-    if solver_override.len > 0 {
-        solver.append(solver_override);
+// 1:1 cryptographic `--manifest` binding, `--require-claims`, `--recheck-unknowns` portfolio retry,
+// and `--cross-check` multi-solver differential soundness check (fails ONLY on strict `sat`/`unsat` clash).
+fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], has_solver_override: bool,
+                   manifest_path: const u8[:], strict_no_extern_bce: bool, require_claims: bool,
+                   portfolio_unknowns: bool, cross_check: bool, as_json: bool) -> i64 {
+    let cands: (const u8[:])[3] = ["z3", "cvc5", "bitwuzla"];
+    var solvers_raw: u8[>..] = []; // NUL-separated solver commands
+    var solver_offs: i64[>..] = [];
+    var solver_lens: i64[>..] = [];
+    if has_solver_override {
+        var sp: i64 = 0;
+        while sp < solver_override.len {
+            let cm = find_byte(solver_override[sp..], ',');
+            let tok = trim(if cm >= 0 { solver_override[sp..sp + cm] } else { solver_override[sp..] });
+            sp = if cm >= 0 { sp + cm + 1 } else { solver_override.len };
+            if tok.len == 0 { continue; }
+            var dup = false;
+            for ei in 0..solver_offs.len {
+                if solvers_raw[solver_offs[ei]..solver_offs[ei] + solver_lens[ei]] == tok { dup = true; break; }
+            }
+            if dup { continue; }
+            solver_offs.push(solvers_raw.len);
+            solver_lens.push(tok.len);
+            solvers_raw.append(tok);
+            solvers_raw.push(0);
+        }
     } else {
+        // Preserve legacy single-solver preference order (`bitwuzla`, `cvc5`, `z3`) when not cross-checking.
+        let order: i64[3] = if cross_check { [0, 1, 2] } else { [2, 1, 0] };
         var out_p: u8[>..] = [];
         var err_p: u8[>..] = [];
-        for ci in 0..3 {
+        for oi in 0..3 {
+            let ci = order[oi];
             out_p.clear(); err_p.clear();
             let rc = proc::run_args([cands[ci], "--version"], out_p, err_p, "", "", 5000);
             if rc == 0 {
-                avail_mask |= (1 as u32) << (ci as u32);
-                if solver.len == 0 { solver.append(cands[ci]); }
-                if !portfolio_unknowns { break; }
+                solver_offs.push(solvers_raw.len);
+                solver_lens.push(cands[ci].len);
+                solvers_raw.append(cands[ci]);
+                solvers_raw.push(0);
+                if !portfolio_unknowns && !cross_check { break; }
             }
         }
     }
-    if solver.len == 0 {
+    if cross_check && solver_offs.len < 2 {
+        eprint("verify_claims --cross-check: need >=2 distinct SMT solvers (found ", solver_offs.len,
+               "; install cvc5 or bitwuzla alongside z3, or pass --solvers s1,s2)");
+        return 2;
+    }
+    if !cross_check && !portfolio_unknowns && solver_offs.len > 1 {
+        eprint("verify_claims --recheck-smt: expected 1 solver (got ", solver_offs.len,
+               "; use --cross-check or --recheck-unknowns for multiple solvers)");
+        return 2;
+    }
+    if solver_offs.len == 0 {
         eprint("verify_claims --recheck-smt: no SMT solver found (install bitwuzla, cvc5, or z3, or pass --solver <bin>)");
         return 2;
     }
     var raw_dir: u8[>..] = [];
     if !read_dir_fast(smt_dir, raw_dir) {
-        eprint("verify_claims --recheck-smt: cannot list directory: ", smt_dir);
+        eprint("verify_claims ", if cross_check { "--cross-check" } else { "--recheck-smt" },
+               ": cannot list directory: ", smt_dir);
         return 2;
     }
     var checked: i64 = 0;
     var failed:  i64 = 0;
+    var clashes: i64 = 0;
+    var agreed_unsat: i64 = 0;
+    var agreed_sat:   i64 = 0;
+    var unknown_partial: i64 = 0;
     var p: i64 = 0;
     var fpath: u8[>..] = [];
     var fbytes: u8[>..] = [];
@@ -1301,14 +1352,55 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_
         format(fpath, smt_dir, "/", nm);
         checked += 1;
         let s_arg: const u8[:] = fpath[..];
+        if cross_check {
+            var n_unsat: i64 = 0;
+            var n_sat:   i64 = 0;
+            var clash_detail: u8[>..] = [];
+            for si in 0..solver_offs.len {
+                let s_cmd: const u8[:] = solvers_raw[solver_offs[si]..solver_offs[si] + solver_lens[si]];
+                out_s.clear(); err_s.clear();
+                let rc = proc::run_args([s_cmd, s_arg], out_s, err_s, "", "", 15000);
+                if rc == -1 || rc == 127 {
+                    eprint("verify_claims --cross-check: cannot execute solver: ", s_cmd);
+                    return 2;
+                }
+                let is_u = rc == 0 && is_strict_unsat_output(out_s[..]);
+                let is_s = !is_u && rc == 0 && is_strict_sat_output(out_s[..]);
+                if is_u { n_unsat += 1; }
+                else if is_s { n_sat += 1; }
+                if si > 0 { clash_detail.push(','); }
+                format(clash_detail, s_cmd, "=", if is_u { "unsat" } else if is_s { "sat" } else { "unknown" });
+            }
+            if n_unsat > 0 && n_sat > 0 {
+                clashes += 1;
+                failed += 1;
+                if first_err.len == 0 {
+                    format(first_err, nm, ": SOUNDNESS CLASH (", clash_detail[..], ")");
+                }
+            } else {
+                if n_unsat == solver_offs.len { agreed_unsat += 1; }
+                else if n_sat == solver_offs.len { agreed_sat += 1; }
+                else { unknown_partial += 1; }
+                if n_unsat > 0 && manifest_path.len > 0 {
+                    fbytes.clear(); fhex.clear();
+                    if read_file(fpath[..], fbytes) {
+                        let dig = blake3::hash(fbytes[..]);
+                        blake3::to_hex(dig, fhex);
+                        verified_hashes.append(fhex[..]);
+                        verified_hashes.push('\n');
+                    }
+                }
+            }
+            continue;
+        }
         var is_unsat = false;
         var saw_sat = false;
         var last_rc: i64 = 0;
-        if portfolio_unknowns && solver_override.len == 0 {
-            for ci in 0..3 {
-                if (avail_mask & ((1 as u32) << (ci as u32))) == 0 { continue; }
+        if portfolio_unknowns && solver_offs.len > 1 {
+            for si in 0..solver_offs.len {
+                let s_cmd: const u8[:] = solvers_raw[solver_offs[si]..solver_offs[si] + solver_lens[si]];
                 out_s.clear(); err_s.clear();
-                last_rc = proc::run_args([cands[ci], s_arg], out_s, err_s, "", "", 15000);
+                last_rc = proc::run_args([s_cmd, s_arg], out_s, err_s, "", "", 15000);
                 if has_sat_output(out_s[..]) {
                     saw_sat = true;
                     is_unsat = false;
@@ -1321,7 +1413,7 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_
             }
         } else {
             out_s.clear(); err_s.clear();
-            let s_cmd: const u8[:] = solver[..];
+            let s_cmd: const u8[:] = solvers_raw[solver_offs[0]..solver_offs[0] + solver_lens[0]];
             last_rc = proc::run_args([s_cmd, s_arg], out_s, err_s, "", "", 15000);
             is_unsat = last_rc == 0 && is_strict_unsat_output(out_s[..]);
         }
@@ -1347,7 +1439,8 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_
     if manifest_path.len > 0 {
         var mbuf: u8[>..] = [];
         if !read_file(manifest_path, mbuf) {
-            eprint("verify_claims --recheck-smt --manifest: cannot read manifest: ", manifest_path);
+            eprint("verify_claims ", if cross_check { "--cross-check" } else { "--recheck-smt" },
+                   " --manifest: cannot read manifest: ", manifest_path);
             return 2;
         }
         var mst = VerifyStats {};
@@ -1375,19 +1468,43 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_
         }
     }
     let non_empty_ok = if require_claims { checked > 0 } else { checked > 0 || (manifest_path.len > 0 && bound_z3 == 0) };
-    let ok = non_empty_ok && failed == 0 && manifest_ok;
+    let ok = non_empty_ok && (if cross_check { clashes == 0 } else { failed == 0 }) && manifest_ok;
+    let first_solver: const u8[:] = solvers_raw[solver_offs[0]..solver_offs[0] + solver_lens[0]];
     if as_json {
         var j: u8[>..] = [];
-        format(j, "{\"ok\":", if ok { "true" } else { "false" }, ",\"solver\":");
-        json::format_string(j, if portfolio_unknowns && solver_override.len == 0 { "portfolio" } else { solver[..] });
-        format(j, ",\"checked\":", checked, ",\"failed\":", failed, ",\"bound_z3\":", bound_z3, "}");
+        format(j, "{\"ok\":", if ok { "true" } else { "false" });
+        if cross_check {
+            j.append(",\"mode\":\"cross-check\",\"solvers\":[");
+            for si in 0..solver_offs.len {
+                if si > 0 { j.push(','); }
+                json::format_string(j, solvers_raw[solver_offs[si]..solver_offs[si] + solver_lens[si]]);
+            }
+            format(j, "],\"checked\":", checked, ",\"agreed_unsat\":", agreed_unsat,
+                   ",\"agreed_sat\":", agreed_sat, ",\"unknown_partial\":", unknown_partial,
+                   ",\"clashes\":", clashes, ",\"bound_z3\":", bound_z3, "}");
+        } else {
+            j.append(",\"solver\":");
+            json::format_string(j, if portfolio_unknowns && solver_offs.len > 1 { "portfolio" } else { first_solver });
+            format(j, ",\"checked\":", checked, ",\"failed\":", failed, ",\"bound_z3\":", bound_z3, "}");
+        }
         print(j[..]);
     } else if ok {
-        print("verify_claims ", if portfolio_unknowns { "--recheck-unknowns" } else { "--recheck-smt" },
-              ": PASS (solver=", if portfolio_unknowns && solver_override.len == 0 { "portfolio" } else { solver[..] },
-              ", checked=", checked, ", bound_z3=", bound_z3, ", failed=0)");
+        if cross_check {
+            print("verify_claims --cross-check: PASS (solvers=", solver_offs.len,
+                  ", checked=", checked, ", agreed_unsat=", agreed_unsat,
+                  ", agreed_sat=", agreed_sat, ", unknown_partial=", unknown_partial,
+                  ", clashes=0, bound_z3=", bound_z3, ")");
+        } else {
+            print("verify_claims ", if portfolio_unknowns { "--recheck-unknowns" } else { "--recheck-smt" },
+                  ": PASS (solver=", if portfolio_unknowns && solver_offs.len > 1 { "portfolio" } else { first_solver },
+                  ", checked=", checked, ", bound_z3=", bound_z3, ", failed=0)");
+        }
     } else if checked == 0 && manifest_ok {
-        eprint("verify_claims --recheck-smt: FAIL (0 .smt2 files found in ", smt_dir, ")");
+        eprint("verify_claims ", if cross_check { "--cross-check" } else { "--recheck-smt" },
+               ": FAIL (0 .smt2 files found in ", smt_dir, ")");
+    } else if cross_check {
+        eprint("verify_claims --cross-check: FAIL (clashes=", clashes, "/", checked,
+               "; first=", first_err[..], ")");
     } else {
         eprint("verify_claims --recheck-smt: FAIL (", failed, "/", checked, " failed; first=", first_err[..], ")");
     }
@@ -2820,8 +2937,10 @@ fn main() {
     var spec_diff_ref: u8[>..] = [];
     var recheck_smt_dir: u8[>..] = [];
     var portfolio_unknowns = false;
+    var cross_check_smt = false;
     var manifest_path: u8[>..] = [];
     var solver_bin: u8[>..] = [];
+    var has_solver_override = false;
     var lrat_cnf: u8[>..] = [];
     var lrat_proof: u8[>..] = [];
     var use_stdin = false;
@@ -2840,7 +2959,7 @@ fn main() {
         let cf = cli::parse_common_flag(a);
         if cf == cli::CommonFlag.Help {
             print("Usage: verify_claims <manifest.json|--stdin> [--strict-no-extern-bce] [--require-claims] [--no-cache] [--format=text|json|agent|--json]");
-            print("       verify_claims --recheck-smt|--recheck-unknowns <smt_dir> [--manifest <manifest.json>] [--require-claims] [--strict-no-extern-bce] [--solver <bin>] [--json]");
+            print("       verify_claims --recheck-smt|--recheck-unknowns|--cross-check <smt_dir> [--manifest <manifest.json>] [--require-claims] [--strict-no-extern-bce] [--solver <bin>|--solvers <s1,s2>] [--json]");
             print("       verify_claims --verify-lrat <formula.cnf> <proof.lrat> [--json]");
             print("       verify_claims --abi [--abi-root <dir>] [--emit-abi-headers <dir>] [--json]");
             print("       verify_claims --self-test [--json]");
@@ -2859,20 +2978,40 @@ fn main() {
         else if a == "--strict-no-extern-bce" { strict_no_extern_bce = true; }
         else if a == "--require-claims" { require_claims = true; }
         else if a == "--no-cache" { no_cache = true; }
-        else if a == "--recheck-smt" && i + 1 < av.len {
-            recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); portfolio_unknowns = false; i += 1;
+        else if a == "--recheck-smt" {
+            if i + 1 >= av.len || av[i + 1].len == 0 { eprint("verify_claims: --recheck-smt requires <smt_dir>"); exit(2); }
+            recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); portfolio_unknowns = false; cross_check_smt = false; i += 1;
         } else if a.len >= 14 && a[0..14] == "--recheck-smt=" {
-            recheck_smt_dir.clear(); recheck_smt_dir.append(a[14..]); portfolio_unknowns = false;
-        } else if a == "--recheck-unknowns" && i + 1 < av.len {
-            recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); portfolio_unknowns = true; i += 1;
+            if a.len == 14 { eprint("verify_claims: --recheck-smt= requires <smt_dir>"); exit(2); }
+            recheck_smt_dir.clear(); recheck_smt_dir.append(a[14..]); portfolio_unknowns = false; cross_check_smt = false;
+        } else if a == "--recheck-unknowns" {
+            if i + 1 >= av.len || av[i + 1].len == 0 { eprint("verify_claims: --recheck-unknowns requires <smt_dir>"); exit(2); }
+            recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); portfolio_unknowns = true; cross_check_smt = false; i += 1;
         } else if a.len >= 19 && a[0..19] == "--recheck-unknowns=" {
-            recheck_smt_dir.clear(); recheck_smt_dir.append(a[19..]); portfolio_unknowns = true;
+            if a.len == 19 { eprint("verify_claims: --recheck-unknowns= requires <smt_dir>"); exit(2); }
+            recheck_smt_dir.clear(); recheck_smt_dir.append(a[19..]); portfolio_unknowns = true; cross_check_smt = false;
+        } else if a == "--cross-check" {
+            if i + 1 >= av.len || av[i + 1].len == 0 { eprint("verify_claims: --cross-check requires <smt_dir>"); exit(2); }
+            recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); portfolio_unknowns = false; cross_check_smt = true; i += 1;
+        } else if a.len >= 14 && a[0..14] == "--cross-check=" {
+            if a.len == 14 { eprint("verify_claims: --cross-check= requires <smt_dir>"); exit(2); }
+            recheck_smt_dir.clear(); recheck_smt_dir.append(a[14..]); portfolio_unknowns = false; cross_check_smt = true;
         } else if a == "--manifest" && i + 1 < av.len {
             manifest_path.clear(); manifest_path.append(av[i + 1]); i += 1;
         } else if a.len >= 11 && a[0..11] == "--manifest=" {
             manifest_path.clear(); manifest_path.append(a[11..]);
-        } else if a == "--solver" && i + 1 < av.len {
-            solver_bin.clear(); solver_bin.append(av[i + 1]); i += 1;
+        } else if a == "--solver" || a == "--solvers" {
+            if i + 1 >= av.len || trim(av[i + 1]).len == 0 { eprint("verify_claims: ", a, " requires non-empty solver list"); exit(2); }
+            if solver_bin.len > 0 { solver_bin.push(','); }
+            solver_bin.append(av[i + 1]); has_solver_override = true; i += 1;
+        } else if a.len >= 10 && a[0..10] == "--solvers=" {
+            if trim(a[10..]).len == 0 { eprint("verify_claims: --solvers= requires non-empty solver list"); exit(2); }
+            if solver_bin.len > 0 { solver_bin.push(','); }
+            solver_bin.append(a[10..]); has_solver_override = true;
+        } else if a.len >= 9 && a[0..9] == "--solver=" {
+            if trim(a[9..]).len == 0 { eprint("verify_claims: --solver= requires non-empty solver"); exit(2); }
+            if solver_bin.len > 0 { solver_bin.push(','); }
+            solver_bin.append(a[9..]); has_solver_override = true;
         } else if a == "--verify-lrat" && i + 2 < av.len {
             lrat_cnf.clear(); lrat_cnf.append(av[i + 1]);
             lrat_proof.clear(); lrat_proof.append(av[i + 2]);
@@ -2912,8 +3051,8 @@ fn main() {
         return;
     }
     if recheck_smt_dir.len > 0 {
-        let rc = run_recheck_smt(recheck_smt_dir[..], solver_bin[..], manifest_path[..],
-                                 strict_no_extern_bce, require_claims, portfolio_unknowns, as_json);
+        let rc = run_recheck_smt(recheck_smt_dir[..], solver_bin[..], has_solver_override, manifest_path[..],
+                                 strict_no_extern_bce, require_claims, portfolio_unknowns, cross_check_smt, as_json);
         if rc != 0 { exit(rc); }
         return;
     }
