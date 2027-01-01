@@ -19,13 +19,44 @@ namespace gfork_opt;
 import std, math;
 
 // ============================================================================
-// 1. Perceptual Color Science Core (Polarity-Aware APCA-W3 Lc)
+// 1. Perceptual Color Science Core (OKLab/OKLCH, Polarity-Aware APCA-W3 Lc, Machado 2009 CVD)
 // ============================================================================
+struct VisOkLab {
+    l: f64 = 0.0,
+    a: f64 = 0.0,
+    b: f64 = 0.0,
+}
+
 pure fn vis_srgb_to_lin(c: f64) -> f64 {
     let x = clamp(c, 0.0, 1.0);
     if x <= 0.04045 { return x / 12.92; }
     let t = (x + 0.055) / 1.055;
     return exp(log(max(t, 1e-12)) * 2.4);
+}
+
+pure fn vis_lin_to_srgb(c: f64) -> f64 {
+    let x = clamp(c, 0.0, 1.0);
+    if x <= 0.0031308 { return x * 12.92; }
+    return clamp(1.055 * exp(log(max(x, 1e-9)) * 0.4166666667) - 0.055, 0.0, 1.0);
+}
+
+pure fn vis_cbrt(x: f64) -> f64 {
+    if x <= 1e-12 { return 0.0; }
+    return exp(log(x) * 0.3333333333333333);
+}
+
+pure fn vis_rgb_to_oklab(r: f64, g: f64, b: f64) -> VisOkLab {
+    let lr = vis_srgb_to_lin(r);
+    let lg = vis_srgb_to_lin(g);
+    let lb = vis_srgb_to_lin(b);
+    let l_ = vis_cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
+    let m_ = vis_cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
+    let s_ = vis_cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
+    return VisOkLab {
+        l: 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        a: 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        b: 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    };
 }
 
 pure fn vis_apca_y(r: f64, g: f64, b: f64) -> f64 {
@@ -47,6 +78,21 @@ pure fn vis_apca_lc(fg_r: f64, fg_g: f64, fg_b: f64, bg_r: f64, bg_g: f64, bg_b:
         if sapc > -0.1 { return 0.0; }
         return (sapc + 0.027) * 100.0;
     }
+}
+
+pure fn vis_machado_deuteranopia_de(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
+    let lr1 = vis_srgb_to_lin(r1); let lg1 = vis_srgb_to_lin(g1); let lb1 = vis_srgb_to_lin(b1);
+    let lr2 = vis_srgb_to_lin(r2); let lg2 = vis_srgb_to_lin(g2); let lb2 = vis_srgb_to_lin(b2);
+    let o1 = vis_rgb_to_oklab(
+        vis_lin_to_srgb(0.367322 * lr1 + 0.860646 * lg1 - 0.227968 * lb1),
+        vis_lin_to_srgb(0.280085 * lr1 + 0.672501 * lg1 + 0.047413 * lb1),
+        vis_lin_to_srgb(-0.011820 * lr1 + 0.042940 * lg1 + 0.968881 * lb1));
+    let o2 = vis_rgb_to_oklab(
+        vis_lin_to_srgb(0.367322 * lr2 + 0.860646 * lg2 - 0.227968 * lb2),
+        vis_lin_to_srgb(0.280085 * lr2 + 0.672501 * lg2 + 0.047413 * lb2),
+        vis_lin_to_srgb(-0.011820 * lr2 + 0.042940 * lg2 + 0.968881 * lb2));
+    let dl = o1.l - o2.l; let da = o1.a - o2.a; let db = o1.b - o2.b;
+    return sqrt(dl * dl + da * da + db * db);
 }
 
 // ============================================================================
@@ -1299,9 +1345,81 @@ fn format_agent_packet(rep: const VisualReport&) -> u8[>..] {
 }
 
 // ============================================================================
-// 5. Pure-CPU 15-Mutant Visual Oracle Self-Test (< 4 ms, 0 GPU, CP-218 & WASM-Ready!)
+// 4b. `53C-GOOSE-WRIGHT`: Zero-Pixel DOM Perceptual Audit (`DomColorBox` + `audit_dom_nodes`)
+//     Audits live Blink/Lightpanda computed `(fg, bg, font_px, bbox)` boxes through APCA-W3 `|Lc|`
+//     & Machado Deuteranopia CVD `Delta-E` directly into canonical `VisualReport` (`format_agent_packet`!).
+// ============================================================================
+struct DomColorBox {
+    fg_r:    f64    = 0.0,
+    fg_g:    f64    = 0.0,
+    fg_b:    f64    = 0.0,
+    bg_r:    f64    = 1.0,
+    bg_g:    f64    = 1.0,
+    bg_b:    f64    = 1.0,
+    font_px: i64    = 16,
+    node_id: i64    = 0,
+    bbox:    i64[4] = [0, 0, 0, 0],
+}
+
+fn audit_dom_nodes(boxes: const DomColorBox[:], seed: u64, frame: i64, rep: VisualReport&,
+                   min_body_lc: f64 = 52.0, min_large_lc: f64 = 45.0, min_cvd_de: f64 = 0.085) -> f64 {
+    rep = VisualReport {};
+    if boxes.len == 0 {
+        rep.rho = 1.0;
+        rep.pq = 1.0; rep.sq = 1.0; rep.rq = 1.0;
+        return rep.rho;
+    }
+    var min_margin: f64 = 1.0;
+    var worst_lc: f64 = 999.0;
+    var pass_cnt: i64 = 0;
+    for i in 0..boxes.len {
+        let b = boxes[i];
+        let lc = abs(vis_apca_lc(b.fg_r, b.fg_g, b.fg_b, b.bg_r, b.bg_g, b.bg_b));
+        let de = vis_machado_deuteranopia_de(b.fg_r, b.fg_g, b.fg_b, b.bg_r, b.bg_g, b.bg_b);
+        let floor_lc = if b.font_px >= 18 { min_large_lc } else { min_body_lc };
+        if !is_finite(lc) || !is_finite(de) || !is_finite(floor_lc) || !is_finite(min_cvd_de) {
+            if -1.0 < min_margin { min_margin = -1.0; }
+            push_vis_finding(rep, VisualFinding {
+                code: VDEF_PERCEPT, inst_id: b.node_id, slot_id: i,
+                seed: seed, frame: frame, measured: 0.0,
+                bound: if is_finite(floor_lc) { floor_lc } else { 52.0 }, bbox: b.bbox,
+            });
+            continue;
+        }
+        if lc < worst_lc { worst_lc = lc; }
+        let m_lc = (lc - floor_lc) / max(floor_lc, 1.0);
+        let m_de = (de - min_cvd_de) / max(min_cvd_de, 1e-6);
+        let node_m = if m_lc < m_de { m_lc } else { m_de };
+        if node_m < min_margin { min_margin = node_m; }
+        if lc >= floor_lc && de >= min_cvd_de {
+            pass_cnt += 1;
+        } else if lc < floor_lc {
+            push_vis_finding(rep, VisualFinding {
+                code: VDEF_PERCEPT, inst_id: b.node_id, slot_id: i,
+                seed: seed, frame: frame, measured: lc, bound: floor_lc, bbox: b.bbox,
+            });
+        } else {
+            push_vis_finding(rep, VisualFinding {
+                code: VDEF_PERCEPT, inst_id: b.node_id, slot_id: i,
+                seed: seed, frame: frame, measured: de, bound: min_cvd_de, bbox: b.bbox,
+            });
+        }
+    }
+    rep.vis_inst_cnt = boxes.len;
+    rep.tp_inst = pass_cnt;
+    rep.fn_inst = boxes.len - pass_cnt;
+    rep.rq = (pass_cnt * 1.0) / boxes.len;
+    rep.sq = 1.0;
+    rep.pq = rep.rq;
+    rep.ad_ext_apca = if worst_lc < 998.0 { worst_lc } else { 0.0 };
+    rep.rho = if pass_cnt == boxes.len && min_margin == 0.0 { 1e-6 } else { min_margin };
+    return rep.rho;
+}
+
+// ============================================================================
+// 5. Pure-CPU 17-Mutant Visual Oracle Self-Test (< 4 ms, 0 GPU, CP-218 & WASM-Ready!)
 //    Proves `visual_vopr` passes clean frames (incl. mirror-X, smooth pan, rigid strafe reversal) and KILLS
-//    ALL 15 defect families on a synthetic 64x64 scene (VM1..VM15).
+//    ALL 17 defect families on a synthetic 64x64 scene (VM1..VM16 + VM17 `audit_dom_nodes`).
 // ============================================================================
 fn visual_vopr_self_test() -> bool {
     let w: i64 = 64; let h: i64 = 64; let n = w * h;
@@ -1551,5 +1669,27 @@ fn visual_vopr_self_test() -> bool {
     if vis_octave_spectrum(rgba[..], 8, 8, 0, 0, 8, 8, 1).tiles != 0 { return false; }
 
     let pkt = format_agent_packet(rep);
-    return pkt.len > 32 && pkt.len <= 4096;
+    if !(pkt.len > 32 && pkt.len <= 4096) { return false; }
+
+    // VM6 (`53C-GOOSE-WRIGHT`): Zero-pixel `audit_dom_nodes` clean pass + low-contrast/CVD fail!
+    let good_dom: DomColorBox[1] = [DomColorBox {
+        fg_r: 0.97, fg_g: 0.98, fg_b: 0.99, bg_r: 0.06, bg_g: 0.09, bg_b: 0.16,
+        font_px: 16, node_id: 1, bbox: [10, 10, 120, 40],
+    }];
+    var dom_rep = VisualReport {};
+    if !(audit_dom_nodes(good_dom[..], 7, 0, dom_rep) > 0.0 && dom_rep.n_findings == 0) { return false; }
+    let bad_dom: DomColorBox[1] = [DomColorBox {
+        fg_r: 0.47, fg_g: 0.47, fg_b: 0.47, bg_r: 0.50, bg_g: 0.50, bg_b: 0.50,
+        font_px: 14, node_id: 2, bbox: [20, 50, 140, 72],
+    }];
+    if !(audit_dom_nodes(bad_dom[..], 8, 1, dom_rep) <= 0.0 && dom_rep.n_findings == 1 &&
+         dom_rep.findings[0].code == VDEF_PERCEPT) { return false; }
+    let nan_v = 0.0 / 0.0;
+    let nan_dom: DomColorBox[1] = [DomColorBox {
+        fg_r: nan_v, fg_g: 0.5, fg_b: 0.5, bg_r: 0.1, bg_g: 0.1, bg_b: 0.1,
+        font_px: 16, node_id: 3, bbox: [0, 0, 50, 20],
+    }];
+    if !(audit_dom_nodes(nan_dom[..], 9, 2, dom_rep) < 0.0 && dom_rep.n_findings == 1) { return false; }
+    let dpkt = format_agent_packet(dom_rep);
+    return dpkt.len > 32 && dpkt.len <= 4096;
 }

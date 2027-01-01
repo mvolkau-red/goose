@@ -28,20 +28,27 @@ struct Target {
 }
 
 root struct CheckOpts {
-    exact:      bool      = true,
-    workers:    u8[>..]   = "auto",
-    coverage:   bool      = false,
-    unfair:     bool      = false,
-    max_states: i64       = 0,
-    timeout_ms: i64       = 0,
-    format:     u8[>..]   = "text",
-    tlc_bin:    u8[>..]   = "",
-    adaptive:   bool      = true,
-    budget_ms:  i64       = 2000,
-    overrides:  u8[][>..] = [],
-    libs:       u8[][>..] = [],
-    int32:      bool      = false,
-    gpu:        bool      = false,
+    exact:                bool      = true,
+    workers:              u8[>..]   = "auto",
+    coverage:             bool      = false,
+    check_coverage:       bool      = false,
+    unfair:               bool      = false,
+    por:                  bool      = false,
+    no_deadlock:          bool      = false,
+    check_machine_closed: bool      = false,
+    auto_symmetry:        bool      = false,
+    symmetry_mode:        u8[>..]   = "",
+    mode:                 u8[>..]   = "",
+    max_states:           i64       = 0,
+    timeout_ms:           i64       = 0,
+    format:               u8[>..]   = "text",
+    tlc_bin:              u8[>..]   = "",
+    adaptive:             bool      = true,
+    budget_ms:            i64       = 2000,
+    overrides:            u8[][>..] = [],
+    libs:                 u8[][>..] = [],
+    int32:                bool      = false,
+    gpu:                  bool      = false,
 }
 
 fn exe_suffix() -> const u8[:] {
@@ -597,7 +604,13 @@ fn check(spec: const u8[:], cfg: const u8[:], opts: const CheckOpts&) -> i64, u8
     if bud_i >= 0 { av.push("--budget"); av.push(csr::csr_get(owned, bud_i)); }
     if opts.exact { av.push("--exact"); }
     if opts.int32 { av.push("--int32"); }
-    if opts.coverage { av.push("--check-coverage"); }
+    if opts.por { av.push("--por"); }
+    if opts.no_deadlock { av.push("--no-deadlock"); }
+    if opts.check_coverage { av.push("--check-coverage"); } else if opts.coverage { av.push("--coverage"); }
+    if opts.check_machine_closed { av.push("--check-machine-closed"); }
+    if opts.auto_symmetry { av.push("--auto-symmetry"); }
+    if opts.symmetry_mode.len > 0 { av.push("--symmetry-mode"); av.push(opts.symmetry_mode); }
+    if opts.mode.len > 0 { av.push("--mode"); av.push(opts.mode); }
     if opts.unfair { av.push("--unfair"); }
     if opts.workers.len > 0 { av.push("--workers"); av.push(opts.workers); }
     if ms_i >= 0 { av.push("--max-states"); av.push(csr::csr_get(owned, ms_i)); }
@@ -874,6 +887,34 @@ fn prove_spec(spec: const u8[:], cfg: const u8[:], k: i64 = 4, bmc: i64 = 16, rl
               format: const u8[:] = "text", tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
     let no_libs: (const u8[:])[>..] = [];
     return prove_spec_libs(spec, cfg, k, bmc, rlimit, format, tlc_bin, timeout_ms, no_libs[..]);
+}
+
+// `53C-TLA-FIX-TURBO`: Expose Z3 Spacer CHC proof mode (`goose tla prove --chc`)!
+fn prove_chc_spec(spec: const u8[:], cfg: const u8[:], rlimit: i64 = 2000000,
+                  tlc_bin: const u8[:] = "", timeout_ms: i64 = 0) -> i64, u8[] {
+    let t = resolve_target(spec, cfg);
+    if t.err.len > 0 { return 2, copy(t.err); }
+    let tools = discover_tools(tlc_bin);
+    if tools.tla2goose.len == 0 || tools.goose.len == 0 { return 2, "tla2goose or goose binary not found"; }
+    var smt: u8[>..] = [];
+    var err1: u8[>..] = [];
+    var av1: (const u8[:])[>..] = [tools.tla2goose, "--chc", t.spec];
+    if t.cfg.len > 0 { av1.push(t.cfg); }
+    let rc1 = proc::run_args(av1, smt, err1, "", "", timeout_ms);
+    if rc1 != 0 { return norm_rc(rc1), if err1.len > 0 { err1[..] } else { smt[..] }; }
+    var tmp_dir: u8[>..] = [];
+    if !fs::make_temp_dir("gfork_tla_chc", tmp_dir) { return 2, "failed creating temp dir for CHC"; }
+    defer { let _ = fs::remove_tree(tmp_dir[..]); }
+    let smt_path = fs::join(tmp_dir[..], "chc.smt2");
+    if !write_file(smt_path[..], smt[..]) { return 2, "failed writing chc.smt2"; }
+    let rs = str(rlimit);
+    var av2: (const u8[:])[>..] = [tools.goose, "--tla-spacer", smt_path[..], "--rlimit", rs[..]];
+    var out2: u8[>..] = [];
+    var err2: u8[>..] = [];
+    let rc2 = proc::run_args(av2, out2, err2, "", "", timeout_ms);
+    if rc2 == -2 { return 124, "timeout exceeded"; }
+    if out2.len == 0 && err2.len > 0 { return norm_rc(rc2), err2[..]; }
+    return norm_rc(rc2), out2[..];
 }
 
 // Stage 50A-2 (`CP-175b`): 3-stage `infer-types` (Pass 1+2 HM+Row+Domain -> Pass 3 Z3 1-induction `PROVED_INDUCTIVE` vs `REACHABLE_IN_CFG`).

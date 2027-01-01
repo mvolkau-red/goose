@@ -391,7 +391,7 @@ GOOSE_IMPL string CodeGen::Sanitize(string_view name) {
     return s + "_g";
 }
 
-// A namespaced declaration (docs/design/namespaces.md): the namespace, the
+// A namespaced declaration (spec §7.10): the namespace, the
 // leaf, the suffix above, then the namespace's length. The digits are what
 // keep the mapping injective -- `a::b_c` and `a_b::c` differ in them, and no
 // global name's C form ends in a digit -- without a list of characters to
@@ -464,8 +464,7 @@ GOOSE_IMPL bool CodeGen::SameMangle(TypeExpr *a, TypeExpr *b) {
     };
     switch (a->kind) {
         case TY_INT:
-            return a->intstorage == b->intstorage && !a->ix == !b->ix &&
-                   (!a->ix || (a->ix->arr == b->ix->arr && a->ix->upto == b->ix->upto));
+            return a->intstorage == b->intstorage && SameIndexT(a->ix, b->ix);
         case TY_STRUCT:
             return a->struc->st == b->struc->st && sameargs(a->struc->args, b->struc->args);
         case TY_ENUM:
@@ -501,7 +500,8 @@ GOOSE_IMPL string CodeGen::RawMangle(TypeExpr *t) {
             // identity, which per-type artifacts such as a verifier depend on.
             auto [it, fresh] = ixmangles.try_emplace(t->ix->arr, (int)ixmangles.size());
             (void)fresh;
-            return cat(IntSfx(t->intstorage), t->ix->upto ? "b" : "x", it->second);
+            return cat(IntSfx(t->intstorage), t->ix->upto ? "b" : t->ix->opt ? "o" : "x",
+                       it->second);
         }
         case TY_FLT: return t->fltstorage == FS_F32 ? "f32" : "f64";
         case TY_BOOL: return "b";
@@ -1037,7 +1037,7 @@ GOOSE_IMPL int64_t CodeGen::MinBytes(TypeExpr *t, bool zero) {
 
 // ------------------------------------------------------------------
 // The verifier from_bytes runs over an untrusted image
-// (docs/design/serialization.md §5).
+// (docs/implementation.md §6.9).
 
 // Does a value of this type hold a relative reference at any depth? Unlike
 // HasRelRef this looks through variable-size types too, since an image's
@@ -1070,7 +1070,7 @@ GOOSE_IMPL void CodeGen::VNeed(string &b, const string &q, const string &bytes) 
 }
 
 // gs_verify_<T>(p, n, bm): the element count of the image at p, or -1 if
-// those bytes are not one (serialization.md §3). Fixed elements start at
+// those bytes are not one (docs/implementation.md §6.9). Fixed elements start at
 // multiples of their size, so their links are checked in the same pass that
 // frames them; variable ones need the framing pass to record the starts in
 // `bm` before a second pass can check a link against them.
@@ -1123,8 +1123,8 @@ GOOSE_IMPL string CodeGen::VerifyFn(TypeExpr *elem) {
 
 // One self-relative reference at field offset `q` holding `off`: the target
 // must be the start of an element of the image, and, where the reference is
-// typed at a variant of the element ADT, an element carrying that tag (§3
-// step 3). Offset 0 is null, and only an optional reference may hold it.
+// typed at a variant of the element ADT, an element carrying that tag.
+// Offset 0 is null, and only an optional reference may hold it.
 GOOSE_IMPL void CodeGen::EmitVerifyLink(string &b, TypeExpr *rt, TypeExpr *elem, const string &q,
                                     const string &off) {
     auto v = VTmp();
@@ -1214,10 +1214,12 @@ GOOSE_IMPL void CodeGen::EmitVerifyWalk(string &b, TypeExpr *t, TypeExpr *elem, 
                 auto sz = IntSize(t->intstorage);
                 auto v = VTmp();
                 VNeed(b, q, cat(sz));
+                auto notnull = t->ix->opt ? cat("(uint64_t)", v, " != ", IndexNull(t->intstorage),
+                                                "ull && ") : string();
                 Append(b, "    { ", IntCT(t->intstorage), " ", v, "; GS_MEMCPY(&", v, ", p + ", q,
-                       ", ", sz, "); if ((uint64_t)", v, t->ix->upto ? " > " : " >= ",
-                       "(uint64_t)", GlobalLenLv(t->ix->arr), ") return -1; ", q, " += ", sz,
-                       "; }\n");
+                       ", ", sz, "); if (", notnull, "(uint64_t)", v,
+                       t->ix->upto ? " > " : " >= ", "(uint64_t)", GlobalLenLv(t->ix->arr),
+                       ") return -1; ", q, " += ", sz, "; }\n");
                 return;
             }
             // A varint field: only its length matters to the walk.
@@ -1420,6 +1422,7 @@ GOOSE_IMPL bool CodeGen::HasFieldDefaults(TypeExpr *t) {
         case TY_ARRAY:
             return t->arr->akind == A_FIXED && ArrSize(t->arr) > 0 &&
                    HasFieldDefaults(t->arr->sub);
+        case TY_INT: return IsIndexOpt(t);   // Its null is not zero (§3.11).
         default: return false;
     }
 }

@@ -73,10 +73,13 @@ let LTL_OR = 5;
 let LTL_X = 6;
 let LTL_U = 7;
 let LTL_R = 8;
+let LTL_EAP = 9;
+let LTL_NEAP = 10;
 struct LtlNode { k: i64, a: i64, b: i64 }
 var ltl_nodes: LtlNode[>..] = [];
 struct LiveLtl { root: i64, has_next: bool, label_off: i64, label_len: i64 }
 var live_ltls: LiveLtl[>..] = [];
+var live_spec_ltls: i64[>..] = []; // arbitrary temporal spec conjuncts accepted under --check-machine-closed
 struct LiveWhilePlus { f_root: i64, g_root: i64, has_next: bool, label_off: i64, label_len: i64 }
 var live_while_plus: LiveWhilePlus[>..] = [];
 
@@ -88,7 +91,8 @@ var live_force_graph = false;
 
 fn live_need_graph() -> bool {
     return live_force_graph || live_record_actions || live_checks > 0 || live_ctls.len > 0 || live_ltls.len > 0
-        || live_while_plus.len > 0 || live_probs.len > 0 || live_cond_props.len > 0 || (live_check_mc && live_fair > 0);
+        || live_while_plus.len > 0 || live_probs.len > 0 || live_cond_props.len > 0
+        || (live_check_mc && (live_fair > 0 || live_spec_ltls.len > 0));
 }
 
 fn live_add_label(s: const u8[:]) -> i64, i64 {
@@ -121,6 +125,8 @@ recursive fn ltl_neg(id: i64) -> i64 {
         5 => ltl_mk(LTL_AND, ltl_neg(nd.a), ltl_neg(nd.b)),
         6 => ltl_mk(LTL_X, ltl_neg(nd.a), 0),
         7 => ltl_mk(LTL_R, ltl_neg(nd.a), ltl_neg(nd.b)),
+        9 => ltl_mk(LTL_NEAP, nd.a, 0),
+        10 => ltl_mk(LTL_EAP, nd.a, 0),
         _ => ltl_mk(LTL_U, ltl_neg(nd.a), ltl_neg(nd.b)),
     };
 }
@@ -303,6 +309,8 @@ fn leg(a: i64, b: i64, out: i64[>..]&, forbid_m: u64 = live_forbid) {
 fn live_print(mem: i64[:], c: i64, forbid_m: u64 = live_forbid) {
     let n = s_fp.len;
     let kind = live_kind[c];
+    let prop_forbid = if c < live_prop_bit.len { live_prop_bit[c] } else { 0 };
+    let use_true = g_enab_true.len == n;
     for s in mem { comp_id[s] = FINAL; }
     var par: i64[>..] = [];
     par.resize(n * 2, -2);
@@ -321,7 +329,9 @@ fn live_print(mem: i64[:], c: i64, forbid_m: u64 = live_forbid) {
         if ph == 0 && marked(v, c) && par[x + 1] == -2 { par[x + 1] = x; q.push(x + 1); }
         if ph == 1 && comp_id[v] == FINAL { target = x; break; }
         for e in g_off[v]..g_off[v + 1] {
-            if ph == 1 && !usable_for(e, forbid_m) { continue; }
+            // `live_forbid` (`<>[]~B`) is forbidden ONLY inside the infinite cycle, NOT in the finite prefix!
+            // `prop_forbid` (`<><<A>>_v` violation = `[]~<<A>>_v`) IS forbidden throughout prefix & cycle.
+            if ph == 1 && !usable_for(e, prop_forbid) { continue; }
             let w = g_dst[e] as i64;
             let y = w * 2 + ph;
             if par[y] != -2 { continue; }
@@ -361,7 +371,10 @@ fn live_print(mem: i64[:], c: i64, forbid_m: u64 = live_forbid) {
             }
         }
         if done { continue; }
-        for s in mem { if (g_enab[s] & bit) == 0 { leg(cur, s, cyc, forbid_m); cur = s; break; } }
+        for s in mem {
+            let en_s = if use_true { g_enab_true[s] } else { g_enab[s] };
+            if (en_s & bit) == 0 { leg(cur, s, cyc, forbid_m); cur = s; break; }
+        }
     }
     leg(cur, entry, cyc, forbid_m);
     let back = trace.len;
@@ -602,6 +615,8 @@ root struct Buchi {
     ap_w: i64 = 1,
     pos_ap: u64[>..] = [],
     neg_ap: u64[>..] = [],
+    pos_eb: u64[>..] = [],
+    neg_eb: u64[>..] = [],
     init_st: bool[>..] = [],
     tr_off: i64[>..] = [],
     tr_dst: i64[>..] = [],
@@ -685,13 +700,15 @@ fn buchi_build(neg_root: i64, out: Buchi&) {
             st_inc.push(inc); st_new.push(rest); st_old.push(om | bit); st_nxt.push(xm);
             continue;
         }
-        if nd.k == LTL_AP || nd.k == LTL_NAP {
+        if nd.k == LTL_AP || nd.k == LTL_NAP || nd.k == LTL_EAP || nd.k == LTL_NEAP {
             var clash = false;
             for j in 0..subs.len {
                 if ((om >> (j as! u64)) & 1) == 0 { continue; }
                 let oj = ltl_nodes[subs[j]];
                 if nd.k == LTL_AP && oj.k == LTL_NAP && oj.a == nd.a { clash = true; break; }
                 if nd.k == LTL_NAP && oj.k == LTL_AP && oj.a == nd.a { clash = true; break; }
+                if nd.k == LTL_EAP && oj.k == LTL_NEAP && oj.a == nd.a { clash = true; break; }
+                if nd.k == LTL_NEAP && oj.k == LTL_EAP && oj.a == nd.a { clash = true; break; }
             }
             if !clash { st_inc.push(inc); st_new.push(rest); st_old.push(om | bit); st_nxt.push(xm); }
             continue;
@@ -739,6 +756,8 @@ fn buchi_build(neg_root: i64, out: Buchi&) {
     let ap_w = max(1, live_ap_words);
     var pos_ap: u64[>..] = []; pos_ap.resize(nb * ap_w, 0);
     var neg_ap: u64[>..] = []; neg_ap.resize(nb * ap_w, 0);
+    var pos_eb: u64[>..] = []; pos_eb.resize(nb, 0);
+    var neg_eb: u64[>..] = []; neg_eb.resize(nb, 0);
     var init_st: bool[>..] = []; init_st.resize(nb, false);
     var acc_bits: u64[>..] = []; acc_bits.resize(nb, 0);
     for q in 0..nb {
@@ -753,6 +772,12 @@ fn buchi_build(neg_root: i64, out: Buchi&) {
             if nd.k == LTL_NAP {
                 let w = nd.a / 64;
                 if w < ap_w { neg_ap[q * ap_w + w] |= (1 as u64) << ((nd.a % 64) as! u64); }
+            }
+            if nd.k == LTL_EAP && nd.a >= 0 && nd.a < 64 {
+                pos_eb[q] |= (1 as u64) << (nd.a as! u64);
+            }
+            if nd.k == LTL_NEAP && nd.a >= 0 && nd.a < 64 {
+                neg_eb[q] |= (1 as u64) << (nd.a as! u64);
             }
         }
         var ab: u64 = 0;
@@ -795,6 +820,8 @@ fn buchi_build(neg_root: i64, out: Buchi&) {
     out.ap_w = ap_w;
     out.pos_ap.clear(); out.pos_ap.append(pos_ap);
     out.neg_ap.clear(); out.neg_ap.append(neg_ap);
+    out.pos_eb.clear(); out.pos_eb.append(pos_eb);
+    out.neg_eb.clear(); out.neg_eb.append(neg_eb);
     out.init_st.clear(); out.init_st.append(init_st);
     out.tr_off.clear(); out.tr_off.append(ctr_off);
     out.tr_dst.clear(); out.tr_dst.append(ctr_dst);
@@ -844,11 +871,11 @@ fn live_check_ltl_one(ltl: LiveLtl, rule_id: const u8[:] = "tla/ltl/violated") {
         let bq = p_buchi[u];
         pe_off.push(pe_dst.len);
         let deg = g_off[s + 1] - g_off[s];
-        // Model transitions
+        // Model transitions (DO NOT drop `live_forbid` in prefix BFS — `<>[]~B` forbids `B` only in the SCC!)
         for e in g_off[s]..g_off[s + 1] {
-            if !usable(e) { continue; }
-            let w = g_dst[e] as i64;
             let eb = e_bits[e];
+            if !buchi_edge_ok(b, eb, bq) { continue; }
+            let w = g_dst[e] as i64;
             for bi in b.tr_off[bq]..b.tr_off[bq + 1] {
                 let bq2 = b.tr_dst[bi];
                 if !buchi_state_ok(b, w, bq2) { continue; }
@@ -866,8 +893,8 @@ fn live_check_ltl_one(ltl: LiveLtl, rule_id: const u8[:] = "tla/ltl/violated") {
                 pe_ebits.push(eb);
             }
         }
-        // Stuttering self-loop on s -> s (always allowed in TLA+ stutter-free formulas or deadlock sinks)
-        if !ltl.has_next || deg == 0 {
+        // Stuttering self-loop on s -> s (always allowed in TLA+ stutter-free formulas or deadlock sinks; eb = 0)
+        if (!ltl.has_next || deg == 0) && buchi_edge_ok(b, 0, bq) {
             for bi in b.tr_off[bq]..b.tr_off[bq + 1] {
                 let bq2 = b.tr_dst[bi];
                 if !buchi_state_ok(b, s, bq2) { continue; }
@@ -918,6 +945,7 @@ fn live_check_ltl_one(ltl: LiveLtl, rule_id: const u8[:] = "tla/ltl/violated") {
                 let e = ce[top];
                 if e < pe_off[v + 1] {
                     ce[top] = e + 1;
+                    if (pe_ebits[e] & live_forbid) != 0 { continue; }
                     let w = pe_dst[e];
                     if p_reg[w] != r { continue; }
                     if pi_st[w] != run_id {
@@ -968,12 +996,15 @@ fn live_check_ltl_one(ltl: LiveLtl, rule_id: const u8[:] = "tla/ltl/violated") {
         var taken_m: u64 = 0;
         var any_en: u64 = 0;
         var all_en: u64 = live_wf | live_sf;
+        let use_true_en = g_enab_true.len == n;
         for u in mem {
             seen_acc |= b.acc_bits[p_buchi[u]];
             let ms = p_state[u];
-            any_en |= g_enab[ms];
-            all_en &= g_enab[ms];
+            let en_ms = if use_true_en { g_enab_true[ms] } else { g_enab[ms] };
+            any_en |= en_ms;
+            all_en &= en_ms;
             for e in pe_off[u]..pe_off[u + 1] {
+                if (pe_ebits[e] & live_forbid) != 0 { continue; }
                 if p_cid[pe_dst[e]] == cid {
                     has_edge = true;
                     taken_m |= pe_ebits[e];
@@ -995,7 +1026,9 @@ fn live_check_ltl_one(ltl: LiveLtl, rule_id: const u8[:] = "tla/ltl/violated") {
                     next_reg += 1;
                     var rest: i64[>..] = [];
                     for u in mem {
-                        if (g_enab[p_state[u]] & bit) == 0 { p_reg[u] = r; rest.push(u); } else { p_reg[u] = -1; }
+                        let ms = p_state[u];
+                        let en_ms = if use_true_en { g_enab_true[ms] } else { g_enab[ms] };
+                        if (en_ms & bit) == 0 { p_reg[u] = r; rest.push(u); } else { p_reg[u] = -1; }
                     }
                     p_tarjan(r, rest);
                     refined = true;
@@ -1027,6 +1060,7 @@ fn live_check_ltl_one(ltl: LiveLtl, rule_id: const u8[:] = "tla/ltl/violated") {
         var q2: i64[>..] = [];
         var cyc_end: i64 = -1;
         for e in pe_off[entry]..pe_off[entry + 1] {
+            if (pe_ebits[e] & live_forbid) != 0 { continue; }
             let w = pe_dst[e];
             if p_cid[w] != FINAL { continue; }
             if w == entry { cyc_end = entry; break; }
@@ -1036,6 +1070,7 @@ fn live_check_ltl_one(ltl: LiveLtl, rule_id: const u8[:] = "tla/ltl/violated") {
         while cyc_end < 0 && h2 < q2.len {
             let u = q2[h2]; h2 += 1;
             for e in pe_off[u]..pe_off[u + 1] {
+                if (pe_ebits[e] & live_forbid) != 0 { continue; }
                 let w = pe_dst[e];
                 if p_cid[w] != FINAL { continue; }
                 if w == entry { cyc_end = u; break; }
@@ -1168,12 +1203,17 @@ fn buchi_compute_alive(b: const Buchi&, alive: bool[>..]&) {
     }
 }
 
-fn buchi_step_mask(b: const Buchi&, alive: const bool[:], cur_mask: u64, s: i64) -> u64 {
+fn buchi_edge_ok(b: const Buchi&, eb: u64, q: i64) -> bool {
+    return (eb & b.pos_eb[q]) == b.pos_eb[q] && (eb & b.neg_eb[q]) == 0;
+}
+
+fn buchi_step_mask(b: const Buchi&, alive: const bool[:], cur_mask: u64, s: i64, eb: u64 = 0) -> u64 {
     var out: u64 = 0;
     var m = cur_mask;
     while m != 0 {
         let q = ctz(m);
         m &= m - 1;
+        if !buchi_edge_ok(b, eb, q) { continue; }
         for e in b.tr_off[q]..b.tr_off[q + 1] {
             let q2 = b.tr_dst[e];
             if alive[q2] && buchi_state_ok(b, s, q2) {
@@ -1296,16 +1336,17 @@ fn live_check_while_plus_one(wp: LiveWhilePlus) {
         for e in g_off[s]..g_off[s + 1] {
             let w = g_dst[e] as i64;
             if !can_fair[w] { continue; }
-            let mg2 = buchi_step_mask(b_g, alive_g[..], mg, w);
+            let eb = e_bits[e];
+            let mg2 = buchi_step_mask(b_g, alive_g[..], mg, w, eb);
             if mg2 == 0 { wp_fail(ci, w); return; }
-            let mf2 = buchi_step_mask(b_f, alive_f[..], mf, w);
+            let mf2 = buchi_step_mask(b_f, alive_f[..], mf, w, eb);
             if mf2 != 0 { wp_push(w, mf2, mg2, ci); }
         }
         if !wp.has_next || deg == 0 {
             if can_fair[s] {
-                let mg2 = buchi_step_mask(b_g, alive_g[..], mg, s);
+                let mg2 = buchi_step_mask(b_g, alive_g[..], mg, s, 0);
                 if mg2 == 0 { wp_fail(ci, s); return; }
-                let mf2 = buchi_step_mask(b_f, alive_f[..], mf, s);
+                let mf2 = buchi_step_mask(b_f, alive_f[..], mf, s, 0);
                 if mf2 != 0 { wp_push(s, mf2, mg2, ci); }
             }
         }
@@ -1637,12 +1678,202 @@ fn live_compute_can_fair(can_fair: bool[>..]&) {
 }
 
 // M11: Abadi-Lamport Machine-Closed Fairness Linter!
-// Every reachable state must be able to extend to a fair infinite behavior (honoring `live_forbid` & true `g_enab_true`).
+// Every reachable state must be able to extend to a fair infinite behavior (honoring `live_forbid`,
+// true `g_enab_true`, AND any arbitrary temporal spec conjuncts in `live_spec_ltls`).
 fn live_check_machine_closed() {
-    if !live_check_mc || live_fair == 0 { return; }
+    if !live_check_mc || (live_fair == 0 && live_spec_ltls.len == 0) { return; }
     let n = s_fp.len;
     var can_fair: bool[>..] = [];
-    live_compute_can_fair(can_fair);
+    if live_spec_ltls.len == 0 {
+        live_compute_can_fair(can_fair);
+    } else {
+        can_fair.resize(n, false);
+        var spec_root = live_spec_ltls[0];
+        for i in 1..live_spec_ltls.len { spec_root = ltl_mk(LTL_AND, spec_root, live_spec_ltls[i]); }
+        var b = Buchi { .. };
+        buchi_build(spec_root, b);
+        if b.nb > 0 {
+            let total_pairs = n * b.nb;
+            var pair_id: i64[>..] = []; pair_id.resize(total_pairs, -1);
+            var p_state: i64[>..] = [];
+            var p_buchi: i64[>..] = [];
+            var qbfs: i64[>..] = [];
+            for s0 in 0..n_init {
+                for q0 in 0..b.nb {
+                    if !b.init_st[q0] || !buchi_state_ok(b, s0, q0) { continue; }
+                    let k = s0 * b.nb + q0;
+                    if pair_id[k] < 0 {
+                        let pid = p_state.len;
+                        pair_id[k] = pid;
+                        p_state.push(s0); p_buchi.push(q0); qbfs.push(pid);
+                    }
+                }
+            }
+            var pe_off: i64[>..] = [];
+            var pe_dst: i64[>..] = [];
+            var pe_ebits: u64[>..] = [];
+            var h: i64 = 0;
+            while h < qbfs.len {
+                let u = qbfs[h]; h += 1;
+                let s = p_state[u];
+                let bq = p_buchi[u];
+                pe_off.push(pe_dst.len);
+                for e in g_off[s]..g_off[s + 1] {
+                    let eb = e_bits[e];
+                    if !buchi_edge_ok(b, eb, bq) { continue; }
+                    let w = g_dst[e] as i64;
+                    for bi in b.tr_off[bq]..b.tr_off[bq + 1] {
+                        let bq2 = b.tr_dst[bi];
+                        if !buchi_state_ok(b, w, bq2) { continue; }
+                        let k = w * b.nb + bq2;
+                        var v = pair_id[k];
+                        if v < 0 {
+                            v = p_state.len; pair_id[k] = v;
+                            p_state.push(w); p_buchi.push(bq2); qbfs.push(v);
+                        }
+                        pe_dst.push(v); pe_ebits.push(eb);
+                    }
+                }
+                if buchi_edge_ok(b, 0, bq) {
+                    for bi in b.tr_off[bq]..b.tr_off[bq + 1] {
+                        let bq2 = b.tr_dst[bi];
+                        if !buchi_state_ok(b, s, bq2) { continue; }
+                        let k = s * b.nb + bq2;
+                        var v = pair_id[k];
+                        if v < 0 {
+                            v = p_state.len; pair_id[k] = v;
+                            p_state.push(s); p_buchi.push(bq2); qbfs.push(v);
+                        }
+                        pe_dst.push(v); pe_ebits.push(0);
+                    }
+                }
+            }
+            pe_off.push(pe_dst.len);
+            let np = p_state.len;
+            if np > 0 {
+                var p_reg: i64[>..] = []; p_reg.resize(np, 0);
+                var p_cid: i64[>..] = []; p_cid.resize(np, -1);
+                var pi_idx: i64[>..] = []; pi_idx.resize(np, 0);
+                var pi_low: i64[>..] = []; pi_low.resize(np, 0);
+                var pi_st: i64[>..] = []; pi_st.resize(np, 0);
+                var pi_on: bool[>..] = []; pi_on.resize(np, false);
+                var run_id: i64 = 0;
+                var pwl_n: i64[>..] = [];
+                var pwl_o: i64[>..] = []; pwl_o.push(0);
+                fn smc_tarjan(r: i64, seeds: i64[:]) {
+                    run_id += 1;
+                    var ctr: i64 = 0;
+                    var st: i64[>..] = []; var cn: i64[>..] = []; var ce: i64[>..] = [];
+                    for sd in seeds {
+                        if p_reg[sd] != r || pi_st[sd] == run_id { continue; }
+                        pi_st[sd] = run_id; pi_idx[sd] = ctr; pi_low[sd] = ctr; ctr += 1;
+                        st.push(sd); pi_on[sd] = true; cn.push(sd); ce.push(pe_off[sd]);
+                        while cn.len > 0 {
+                            let top = cn.len - 1;
+                            let v = cn[top]; let e = ce[top];
+                            if e < pe_off[v + 1] {
+                                ce[top] = e + 1;
+                                if (pe_ebits[e] & live_forbid) != 0 { continue; }
+                                let w = pe_dst[e];
+                                if p_reg[w] != r { continue; }
+                                if pi_st[w] != run_id {
+                                    pi_st[w] = run_id; pi_idx[w] = ctr; pi_low[w] = ctr; ctr += 1;
+                                    st.push(w); pi_on[w] = true; cn.push(w); ce.push(pe_off[w]);
+                                } else if pi_on[w] && pi_idx[w] < pi_low[v] { pi_low[v] = pi_idx[w]; }
+                            } else {
+                                if pi_low[v] == pi_idx[v] {
+                                    var fr = st.len - 1;
+                                    while st[fr] != v { fr -= 1; }
+                                    for k in fr..st.len { pwl_n.push(st[k]); pi_on[st[k]] = false; }
+                                    pwl_o.push(pwl_n.len); st.resize(fr);
+                                }
+                                cn.pop(); ce.pop();
+                                if cn.len > 0 {
+                                    let u = cn[cn.len - 1];
+                                    if pi_low[v] < pi_low[u] { pi_low[u] = pi_low[v]; }
+                                }
+                            }
+                        }
+                    }
+                }
+                var all_p: i64[>..] = [];
+                for u in 0..np { all_p.push(u); }
+                smc_tarjan(0, all_p);
+                let full_acc: u64 = if b.n_acc == 0 { 0 } else if b.n_acc == 64 { ~0 as u64 } else { ((1 as u64) << (b.n_acc as! u64)) - 1 };
+                let use_true_en = g_enab_true.len == n;
+                var p_good: bool[>..] = []; p_good.resize(np, false);
+                var next_reg: i64 = 1; var next_cid: i64 = 1;
+                while pwl_o.len > 1 {
+                    let hi = pwl_o[pwl_o.len - 1]; let lo = pwl_o[pwl_o.len - 2];
+                    var mem: i64[>..] = [];
+                    for k in lo..hi { mem.push(pwl_n[k]); }
+                    pwl_n.resize(lo); pwl_o.pop();
+                    let cid = next_cid; next_cid += 1;
+                    for u in mem { p_cid[u] = cid; }
+                    var has_edge = false; var seen_acc: u64 = 0; var taken_m: u64 = 0;
+                    var any_en: u64 = 0; var all_en: u64 = live_wf | live_sf;
+                    for u in mem {
+                        seen_acc |= b.acc_bits[p_buchi[u]];
+                        let ms = p_state[u];
+                        let en_ms = if use_true_en { g_enab_true[ms] } else { g_enab[ms] };
+                        any_en |= en_ms; all_en &= en_ms;
+                        for e in pe_off[u]..pe_off[u + 1] {
+                            if (pe_ebits[e] & live_forbid) != 0 { continue; }
+                            if p_cid[pe_dst[e]] == cid { has_edge = true; taken_m |= pe_ebits[e]; }
+                        }
+                    }
+                    var ok = has_edge && (seen_acc & full_acc) == full_acc;
+                    var refined = false;
+                    if ok && live_fair > 0 {
+                        for i in 0..live_fair {
+                            if !ok || refined { break; }
+                            let bit = (1 as u64) << (i as! u64);
+                            if ((live_wf | live_sf) & bit) == 0 || (taken_m & bit) != 0 { continue; }
+                            if (live_wf & bit) != 0 {
+                                if (all_en & bit) != 0 { ok = false; }
+                            } else if (any_en & bit) != 0 {
+                                let r = next_reg; next_reg += 1;
+                                var rest: i64[>..] = [];
+                                for u in mem {
+                                    let ms = p_state[u];
+                                    let en_ms = if use_true_en { g_enab_true[ms] } else { g_enab[ms] };
+                                    if (en_ms & bit) == 0 { p_reg[u] = r; rest.push(u); } else { p_reg[u] = -1; }
+                                }
+                                smc_tarjan(r, rest);
+                                refined = true;
+                            }
+                        }
+                    }
+                    if ok && !refined { for u in mem { p_good[u] = true; } }
+                    for u in mem { p_cid[u] = -1; }
+                }
+                // Reverse BFS on product graph `P` to mark every `(s, q)` that can reach an accepting fair SCC.
+                var rpoff: i64[>..] = []; rpoff.resize(np + 1, 0);
+                for u in 0..np { for e in pe_off[u]..pe_off[u + 1] { rpoff[pe_dst[e] + 1] += 1; } }
+                for u in 0..np { rpoff[u + 1] += rpoff[u]; }
+                var rpdst: i64[>..] = []; rpdst.resize(rpoff[np], 0);
+                var rpfill: i64[>..] = [];
+                for u in 0..np { rpfill.push(rpoff[u]); }
+                for u in 0..np {
+                    for e in pe_off[u]..pe_off[u + 1] {
+                        let w = pe_dst[e];
+                        rpdst[rpfill[w]] = u; rpfill[w] += 1;
+                    }
+                }
+                var prq: i64[>..] = [];
+                for u in 0..np { if p_good[u] { prq.push(u); } }
+                var prh: i64 = 0;
+                while prh < prq.len {
+                    let v = prq[prh]; prh += 1;
+                    for e in rpoff[v]..rpoff[v + 1] {
+                        let u = rpdst[e];
+                        if !p_good[u] { p_good[u] = true; prq.push(u); }
+                    }
+                }
+                for u in 0..np { if p_good[u] { can_fair[p_state[u]] = true; } }
+            }
+        }
+    }
     for s in 0..n {
         if !can_fair[s] {
             if output_format == 0 {
@@ -1663,12 +1894,13 @@ fn live_check() {
         assert(((live_wf | live_sf | live_forbid | live_act_ev) & bit) != 0);
     }
     live_build();
-    if live_ctls.len > 0 || live_probs.len > 0 || live_while_plus.len > 0 || (live_check_mc && live_fair > 0) { live_build_reverse(); }
+    if live_ctls.len > 0 || live_probs.len > 0 || live_while_plus.len > 0 || (live_check_mc && (live_fair > 0 || live_spec_ltls.len > 0)) { live_build_reverse(); }
     live_check_cond_props();
     if batch_capture_exit && batch_exit_code >= 0 { return; }
     live_check_machine_closed();
     if batch_capture_exit && batch_exit_code >= 0 { return; }
     let n = s_fp.len;
+    let use_true_en = g_enab_true.len == n;
     if live_checks > 0 {
         comp_id.resize(n, -1);
         reg.resize(n, 0);
@@ -1676,13 +1908,30 @@ fn live_check() {
         t_low.resize(n, 0);
         t_stamp.resize(n, 0);
         t_on.resize(n, false);
+        var pvis: bool[>..] = [];
+        pvis.resize(n, false);
         for c in 0..live_checks {
             let kind = live_kind[c];
-            let forbid_m = live_forbid | (if c < live_prop_bit.len { live_prop_bit[c] } else { 0 });
-            for s in 0..n { reg[s] = 0; comp_id[s] = -1; }
+            let prop_forbid = if c < live_prop_bit.len { live_prop_bit[c] } else { 0 };
+            let forbid_m = live_forbid | prop_forbid;
+            for s in 0..n { reg[s] = 0; comp_id[s] = -1; pvis[s] = false; }
+            // Collect ALL states reachable via a finite prefix (allowing `live_forbid` edges in prefix,
+            // since `<>[]~B` forbids `B` only in the infinite cycle; `prop_forbid` IS forbidden in prefix!).
             var seeds: i64[>..] = [];
-            if kind == 1 { for s in 0..n { if marked(s, c) { seeds.push(s); } } }
-            else { for s in 0..n_init { seeds.push(s); } }
+            if kind == 1 {
+                for s in 0..n { if marked(s, c) && keep(s, c) && !pvis[s] { pvis[s] = true; seeds.push(s); } }
+            } else {
+                for s in 0..n_init { if keep(s, c) && !pvis[s] { pvis[s] = true; seeds.push(s); } }
+            }
+            var sh: i64 = 0;
+            while sh < seeds.len {
+                let u = seeds[sh]; sh += 1;
+                for e in g_off[u]..g_off[u + 1] {
+                    if !usable_for(e, prop_forbid) { continue; }
+                    let w = g_dst[e] as i64;
+                    if !pvis[w] && keep(w, c) { pvis[w] = true; seeds.push(w); }
+                }
+            }
             wl_nodes.clear();
             wl_off.clear();
             wl_off.push(0);
@@ -1710,10 +1959,11 @@ fn live_check() {
                 if ok && live_fair > 0 {
                     var taken_m: u64 = 0;
                     var any_en: u64 = 0;
-                    var all_en: u64 = ~live_forbid;
+                    var all_en: u64 = live_wf | live_sf;
                     for s in mem {
-                        any_en |= g_enab[s];
-                        all_en &= g_enab[s];
+                        let en_s = if use_true_en { g_enab_true[s] } else { g_enab[s] };
+                        any_en |= en_s;
+                        all_en &= en_s;
                         for e in g_off[s]..g_off[s + 1] {
                             if comp_id[g_dst[e] as i64] == cid && usable_for(e, forbid_m) { taken_m |= e_bits[e]; }
                         }
@@ -1729,7 +1979,8 @@ fn live_check() {
                             next_region += 1;
                             var rest: i64[>..] = [];
                             for s in mem {
-                                if (g_enab[s] & bit) == 0 { reg[s] = r; rest.push(s); } else { reg[s] = -1; }
+                                let en_s = if use_true_en { g_enab_true[s] } else { g_enab[s] };
+                                if (en_s & bit) == 0 { reg[s] = r; rest.push(s); } else { reg[s] = -1; }
                             }
                             tarjan_run(c, r, rest, forbid_m);
                             refined = true;

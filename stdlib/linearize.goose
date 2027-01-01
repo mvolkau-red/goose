@@ -9,15 +9,19 @@
 //   - ASCII and standalone SVG timeline renderers for counterexample diagnosis
 import std;
 import dictionary;
+import sim;
 
 namespace linearize;
 
 const MAX_OPS: i64 = 256;
 
 struct StepRes<S, Res> {
-    next: S,
-    res:  Res,
-    ok:   bool = true,
+    next:      S,
+    res:       Res,
+    ok:        bool = true,
+    // Global purity contract for Lowe/Wing-Gong τ-reduction: set `true` ONLY if `op` NEVER mutates
+    // state in ANY reachable state (`forall s: Step(s, op).next == s`), never for locally no-op writes!
+    read_only: bool = false,
 }
 
 struct OpEvent<Op, Res> {
@@ -96,9 +100,15 @@ pure fn mask_covers(m: Mask256, req: Mask256) -> bool {
         && (m.w[3] & req.w[3]) == req.w[3];
 }
 
-// 53B-VERIF-UNIFY: Unified Wing-Gong DFS core with `ctz(~m)` bitmask `min_fin`/`cand` scan (Zen2 163x!).
-// Serves `check_bounded` (`exact_eq=false`), `check_exact_bounded` (`exact_eq=true`), and
-// `collect_segment_finals` (`exact_eq=true, collect_all=true`) with zero duplicated DFS loops.
+pure fn mask_eq(a: Mask256, b: Mask256) -> bool {
+    return a.w[0] == b.w[0] && a.w[1] == b.w[1] && a.w[2] == b.w[2] && a.w[3] == b.w[3];
+}
+
+// 53B-VERIF-UNIFY + 53C-CAUSAL-CEX-V2: Unified Wing-Gong / Lowe DFS core with:
+//   - `ctz(~m)` bitmask `min_fin`/`cand` scan (Zen2 163x)
+//   - Sound post-`req_mask` indeterminate exploration under `collect_all` (explores both omitted & post-`req` indeterminate ops!)
+//   - Lowe/Wing-Gong τ-reduction (2^K -> K): forces state-preserving completed ops when either `step.read_only`
+//     or no concurrent unlinearized op (`call_t <= ev.ret_t`) can mutate `S`!
 fn wing_gong_core<S, Op, Res,
                   Step: fn(S, Op) -> StepRes<S, Res>,
                   ResEq: fn(Res, Res) -> bool,
@@ -108,16 +118,22 @@ fn wing_gong_core<S, Op, Res,
     in_states: const S[:],
     exact_eq: bool,
     collect_all: bool,
+    collect_masks: bool,
     order_out: i64[>..]&,
     out_states: S[>..]&,
+    out_masks: Mask256[>..]&,
     max_states: i64
 ) -> CheckReport {
     order_out.clear();
     out_states.clear();
+    out_masks.clear();
     let n = h.events.len;
     if n == 0 {
         if collect_all {
-            for s0 in in_states { out_states.push(s0); }
+            for s0 in in_states {
+                out_states.push(s0);
+                if collect_masks { out_masks.push(mask_zero()); }
+            }
             return CheckReport { linearizable: in_states.len > 0, budget_hit: false, states_seen: in_states.len };
         }
         return CheckReport { linearizable: in_states.len > 0, budget_hit: false, states_seen: 1 };
@@ -156,40 +172,148 @@ fn wing_gong_core<S, Op, Res,
     while st_mask.len > 0 {
         let top = st_mask.len - 1;
         let mask = st_mask[top];
-        if mask_covers(mask, req_mask) {
+        let req_done = mask_covers(mask, req_mask);
+        if req_done {
             if !collect_all {
                 for k in 1..st_chosen.len { order_out.push(st_chosen[k]); }
                 return CheckReport { linearizable: true, budget_hit: false, states_seen: states_seen };
             }
-            let fs = st_val[top];
-            let fh = StateHash(fs);
-            var dup_f = false;
-            for fi in 0..out_states.len {
-                if fin_hashes[fi] == fh && StateEq(out_states[fi], fs) { dup_f = true; break; }
-            }
-            if !dup_f {
-                if out_states.len < 64 {
-                    out_states.push(fs);
-                    fin_hashes.push(fh);
-                } else {
-                    truncated = true;
+            if st_cand[top] == 0 {
+                let fs = st_val[top];
+                let fh = StateHash(fs);
+                var dup_f = false;
+                for fi in 0..out_states.len {
+                    if fin_hashes[fi] == fh && StateEq(out_states[fi], fs) &&
+                       (!collect_masks || mask_eq(out_masks[fi], mask)) {
+                        dup_f = true;
+                        break;
+                    }
+                }
+                if !dup_f {
+                    if out_states.len < 64 {
+                        out_states.push(fs);
+                        fin_hashes.push(fh);
+                        if collect_masks { out_masks.push(mask); }
+                    } else {
+                        truncated = true;
+                    }
                 }
             }
-            st_mask.pop();
-            st_val.pop();
-            st_cand.pop();
-            continue;
+            // Only pop immediately if NO unlinearized indeterminate ops remain; otherwise
+            // fall through to explore post-`req_mask` indeterminate linearizations!
+            if mask_covers(mask, active_mask) {
+                st_mask.pop();
+                st_val.pop();
+                st_cand.pop();
+                continue;
+            }
         }
         // Wing-Gong rule via `ctz`: scan ONLY unlinearized completed ops (`req_mask & ~mask`).
         var has_fin = false;
         var min_fin: i64 = 0;
-        for wi in 0..nwords {
-            var rw = req_mask.w[wi] & ~mask.w[wi];
-            while rw != 0 {
-                let i = (wi << 6) + ctz(rw);
-                rw &= rw - 1;
-                let rt = h.events[i].ret_t;
-                if !has_fin || rt < min_fin { min_fin = rt; has_fin = true; }
+        if !req_done {
+            for wi in 0..nwords {
+                var rw = req_mask.w[wi] & ~mask.w[wi];
+                while rw != 0 {
+                    let i = (wi << 6) + ctz(rw);
+                    rw &= rw - 1;
+                    let rt = h.events[i].ret_t;
+                    if !has_fin || rt < min_fin { min_fin = rt; has_fin = true; }
+                }
+            }
+        }
+
+        // Lowe/Wing-Gong τ-reduction (`2^K -> K`): on first entry into a non-terminal frame (`!collect_all`),
+        // force any eligible completed state-preserving op `i` that either declares `read_only` OR has
+        // zero concurrent state-mutating ops (`call_t <= ev[i].ret_t`), pruning all sibling branches!
+        if !collect_all && !req_done && st_cand[top] == 0 {
+            let cur_s = st_val[top];
+            let cur_sh = StateHash(cur_s);
+            var forced_idx: i64 = -1;
+            var forced_next = cur_s;
+            var forced_sh: u64 = cur_sh;
+            for wi in 0..nwords {
+                var rw = req_mask.w[wi] & ~mask.w[wi];
+                while rw != 0 {
+                    let i = (wi << 6) + ctz(rw);
+                    rw &= rw - 1;
+                    let ev = h.events[i];
+                    if has_fin && ev.call_t > min_fin { continue; }
+                    let step = Step(cur_s, ev.op);
+                    if !step.ok || !ResEq(step.res, ev.res) { continue; }
+                    let nsh = StateHash(step.next);
+                    if nsh != cur_sh || (exact_eq && !StateEq(step.next, cur_s)) { continue; }
+                    var can_force = step.read_only;
+                    if !can_force {
+                        can_force = true;
+                        for wj in 0..nwords {
+                            var aw = active_mask.w[wj] & ~mask.w[wj];
+                            while aw != 0 {
+                                let j = (wj << 6) + ctz(aw);
+                                aw &= aw - 1;
+                                if j == i || h.events[j].call_t > ev.ret_t { continue; }
+                                let sj = Step(cur_s, h.events[j].op);
+                                if sj.ok {
+                                    let jsh = StateHash(sj.next);
+                                    if jsh != cur_sh || (exact_eq && !StateEq(sj.next, cur_s)) {
+                                        can_force = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !can_force { break; }
+                        }
+                    }
+                    if can_force {
+                        forced_idx = i;
+                        forced_next = step.next;
+                        forced_sh = nsh;
+                        break;
+                    }
+                }
+                if forced_idx >= 0 { break; }
+            }
+            if forced_idx >= 0 {
+                // Prune all siblings on backtrack: `forced_idx` strictly dominates every sibling ordering.
+                st_cand[top] = n;
+                let nmask = mask_set(mask, forced_idx);
+                let vkey = VisitKey {
+                    w0: nmask.w[0], w1: nmask.w[1], w2: nmask.w[2], w3: nmask.w[3],
+                    sh: forced_sh,
+                };
+                var dup_tau = false;
+                if exact_eq {
+                    let head = bucket_head.get(vkey) ?? -1;
+                    var cur = head;
+                    while cur >= 0 {
+                        if StateEq(seen_vals[cur], forced_next) { dup_tau = true; break; }
+                        cur = seen_next[cur];
+                    }
+                    if !dup_tau {
+                        let ni = seen_vals.len;
+                        seen_vals.push(forced_next);
+                        seen_next.push(head);
+                        let _ = bucket_head.insert(vkey, ni);
+                    }
+                } else {
+                    if !visited.insert(vkey, empty {}) { dup_tau = true; }
+                }
+                if dup_tau {
+                    st_mask.pop();
+                    st_val.pop();
+                    st_cand.pop();
+                    st_chosen.pop();
+                    continue;
+                }
+                states_seen += 1;
+                if max_states > 0 && states_seen > max_states {
+                    return CheckReport { linearizable: false, budget_hit: true, states_seen: states_seen };
+                }
+                st_mask.push(nmask);
+                st_val.push(forced_next);
+                st_cand.push(0);
+                st_chosen.push(forced_idx);
+                continue;
             }
         }
 
@@ -277,7 +401,8 @@ fn check_bounded<S, Op, Res,
 ) -> CheckReport {
     let in_s: S[1] = [init];
     var dummy_out: S[>..] = [];
-    return wing_gong_core(h, in_s[..], false, false, order_out, dummy_out, max_states,
+    var dummy_masks: Mask256[>..] = [];
+    return wing_gong_core(h, in_s[..], false, false, false, order_out, dummy_out, dummy_masks, max_states,
                           Step, ResEq, StateHash, linearize_eq_any);
 }
 
@@ -306,7 +431,8 @@ fn check_exact_bounded<S, Op, Res,
 ) -> CheckReport {
     let in_s: S[1] = [init];
     var dummy_out: S[>..] = [];
-    return wing_gong_core(h, in_s[..], true, false, order_out, dummy_out, max_states,
+    var dummy_masks: Mask256[>..] = [];
+    return wing_gong_core(h, in_s[..], true, false, false, order_out, dummy_out, dummy_masks, max_states,
                           Step, ResEq, StateHash, StateEq);
 }
 
@@ -323,7 +449,8 @@ fn collect_segment_finals<S, Op, Res,
     max_states: i64
 ) -> CheckReport {
     var dummy_ord: i64[>..] = [];
-    return wing_gong_core(h, in_states, true, true, dummy_ord, out_states, max_states,
+    var dummy_masks: Mask256[>..] = [];
+    return wing_gong_core(h, in_states, true, true, false, dummy_ord, out_states, dummy_masks, max_states,
                           Step, ResEq, StateHash, StateEq);
 }
 
@@ -449,42 +576,144 @@ fn check_partitioned<S, Op, Res,
         };
         cur_frontier.clear();
         cur_frontier.push(init);
+        var cur_used: u64[>..] = [0];
+        var nxt_used: u64[>..] = [];
+        var nxt_hashes: u64[>..] = [];
+        var pending_indet: i64[>..] = [];
+        var seg_indet_bit: i64[>..] = [];
+        var seg_out_s: S[>..] = [];
+        var seg_out_m: Mask256[>..] = [];
+        var dummy_ord: i64[>..] = [];
         var any_trunc = false;
         var s0: i64 = 0;
         while s0 < idxs.len {
+            // Quiescent cut over COMPLETED ops (`call_t > max_ret`), tracking unresolved indeterminate
+            // ops in `(state, used_indet_mask)` across cuts so a single crashed op NEVER disables cutting!
             var s1 = s0;
-            var max_ret = h.events[idxs[s0]].ret_t;
-            var has_indet = h.events[idxs[s0]].indeterminate;
+            var has_comp_ret = false;
+            var max_ret: i64 = 0;
+            if !h.events[idxs[s0]].indeterminate {
+                max_ret = h.events[idxs[s0]].ret_t;
+                has_comp_ret = true;
+            }
             s1 += 1;
             while s1 < idxs.len {
                 let ev = h.events[idxs[s1]];
-                if !has_indet && ev.call_t > max_ret { break; }
-                if ev.indeterminate { has_indet = true; }
-                else if ev.ret_t > max_ret { max_ret = ev.ret_t; }
+                if has_comp_ret && ev.call_t > max_ret { break; }
+                if !ev.indeterminate {
+                    if !has_comp_ret || ev.ret_t > max_ret { max_ret = ev.ret_t; has_comp_ret = true; }
+                }
                 s1 += 1;
             }
-            if s1 - s0 > MAX_OPS {
-                return CheckReport { linearizable: false, budget_hit: true, states_seen: total_seen };
+            // Register any newly started indeterminate ops in `[s0..s1)` (up to 64 per key).
+            let prev_pending = pending_indet.len;
+            for j in s0..s1 {
+                if h.events[idxs[j]].indeterminate {
+                    if pending_indet.len >= 64 {
+                        return CheckReport { linearizable: false, budget_hit: true, states_seen: total_seen };
+                    }
+                    pending_indet.push(idxs[j]);
+                }
             }
-            seg.events.clear();
-            for j in s0..s1 { seg.events.push(h.events[idxs[j]]); }
-            let rep = collect_segment_finals(seg, cur_frontier[..], nxt_frontier, max_states_per_seg,
-                                             Step, ResEq, StateHash, StateEq);
-            total_seen += rep.states_seen;
-            if !rep.linearizable {
-                return CheckReport { linearizable: false, budget_hit: rep.budget_hit || any_trunc, states_seen: total_seen };
+
+            if pending_indet.len == 0 {
+                // Fast path: zero indeterminate ops on this key so far.
+                if s1 - s0 > MAX_OPS {
+                    return CheckReport { linearizable: false, budget_hit: true, states_seen: total_seen };
+                }
+                seg.events.clear();
+                for j in s0..s1 { seg.events.push(h.events[idxs[j]]); }
+                let rep = collect_segment_finals(seg, cur_frontier[..], nxt_frontier, max_states_per_seg,
+                                                 Step, ResEq, StateHash, StateEq);
+                total_seen += rep.states_seen;
+                if !rep.linearizable {
+                    return CheckReport { linearizable: false, budget_hit: rep.budget_hit || any_trunc, states_seen: total_seen };
+                }
+                if rep.budget_hit { any_trunc = true; }
+                cur_frontier.clear();
+                cur_used.clear();
+                for fs in nxt_frontier {
+                    cur_frontier.push(fs);
+                    cur_used.push(0);
+                }
+            } else {
+                // Carry unused indeterminate ops across quiescent cuts without ever allowing double-execution!
+                nxt_frontier.clear();
+                nxt_used.clear();
+                nxt_hashes.clear();
+                var seg_budget_hit = false;
+                for fi in 0..cur_frontier.len {
+                    let u_prev = cur_used[fi];
+                    seg.events.clear();
+                    seg_indet_bit.clear();
+                    // Add completed ops in `[s0..s1)`.
+                    for j in s0..s1 {
+                        if !h.events[idxs[j]].indeterminate { seg.events.push(h.events[idxs[j]]); }
+                    }
+                    // Add still-unused indeterminate ops from earlier segments + new ones in `[s0..s1)`.
+                    for b in 0..pending_indet.len {
+                        let already_used = b < prev_pending && ((u_prev >> (b as! u64)) & 1) != 0;
+                        if !already_used {
+                            seg_indet_bit.push(b);
+                            seg.events.push(h.events[pending_indet[b]]);
+                        }
+                    }
+                    if seg.events.len > MAX_OPS {
+                        seg_budget_hit = true;
+                        continue;
+                    }
+                    let indet_base = seg.events.len - seg_indet_bit.len;
+                    let in1: S[1] = [cur_frontier[fi]];
+                    let rep = wing_gong_core(seg, in1[..], true, true, true, dummy_ord, seg_out_s, seg_out_m,
+                                             max_states_per_seg, Step, ResEq, StateHash, StateEq);
+                    total_seen += rep.states_seen;
+                    if rep.budget_hit { seg_budget_hit = true; }
+                    for oi in 0..seg_out_s.len {
+                        let fs = seg_out_s[oi];
+                        let fm = seg_out_m[oi];
+                        var u_next = u_prev;
+                        for bi in 0..seg_indet_bit.len {
+                            if mask_has(fm, indet_base + bi) {
+                                u_next |= (1 as u64) << (seg_indet_bit[bi] as! u64);
+                            }
+                        }
+                        let fh = StateHash(fs);
+                        var dup = false;
+                        for ni in 0..nxt_frontier.len {
+                            if nxt_used[ni] == u_next && nxt_hashes[ni] == fh && StateEq(nxt_frontier[ni], fs) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if !dup {
+                            if nxt_frontier.len < 64 {
+                                nxt_frontier.push(fs);
+                                nxt_used.push(u_next);
+                                nxt_hashes.push(fh);
+                            } else {
+                                any_trunc = true;
+                            }
+                        }
+                    }
+                }
+                if nxt_frontier.len == 0 {
+                    return CheckReport { linearizable: false, budget_hit: seg_budget_hit || any_trunc, states_seen: total_seen };
+                }
+                if seg_budget_hit { any_trunc = true; }
+                cur_frontier.clear();
+                cur_used.clear();
+                for ni in 0..nxt_frontier.len {
+                    cur_frontier.push(nxt_frontier[ni]);
+                    cur_used.push(nxt_used[ni]);
+                }
             }
-            if rep.budget_hit { any_trunc = true; }
-            cur_frontier.clear();
-            for fs in nxt_frontier { cur_frontier.push(fs); }
             s0 = s1;
         }
     }
     return CheckReport { linearizable: true, budget_hit: false, states_seen: total_seen };
 }
 
-// Delta-shrink (`ddmin` binary-chunking + 1-minimal pass) a failing history down to a minimal counterexample.
-// Scans in reverse chronological order so dependent readers are removed before their writers.
+// Delta-shrink (`ddmin`) a failing history down to a 1-minimal counterexample via `sim::shrink_ops_ddmin`.
 fn shrink_counterexample<S, Op, Res,
                          Step: fn(S, Op) -> StepRes<S, Res>,
                          ResEq: fn(Res, Res) -> bool,
@@ -494,65 +723,14 @@ fn shrink_counterexample<S, Op, Res,
     out_min: History<Op, Res>&,
     max_states: i64 = 50000
 ) -> bool {
-    out_min.events.clear();
-    for ev in src.events { out_min.events.push(ev); }
     var ord: i64[>..] = [];
-    let r0 = check_bounded(out_min, init, ord, max_states, Step, ResEq, StateHash);
-    if r0.linearizable || r0.budget_hit { return false; }
-
     var trial = History<Op, Res> { .. };
-    // Phase 1: Zeller `ddmin` granularity-2..N chunk deletion (`O(log N)` coarse shrink!).
-    var gran: i64 = 2;
-    while out_min.events.len > 2 && gran <= out_min.events.len {
-        let cur_n = out_min.events.len;
-        let chunk = (cur_n + gran - 1) / gran;
-        var reduced = false;
-        var ci: i64 = gran - 1;
-        while ci >= 0 {
-            let c0 = ci * chunk;
-            let c1 = min(cur_n, c0 + chunk);
-            if c0 < c1 && (c1 - c0) < cur_n {
-                trial.events.clear();
-                for j in 0..cur_n {
-                    if j < c0 || j >= c1 { trial.events.push(out_min.events[j]); }
-                }
-                let rt = check_bounded(trial, init, ord, max_states, Step, ResEq, StateHash);
-                if !rt.linearizable && !rt.budget_hit {
-                    out_min.events.clear();
-                    for ev in trial.events { out_min.events.push(ev); }
-                    gran = max(2, gran - 1);
-                    reduced = true;
-                    break;
-                }
-            }
-            ci -= 1;
-        }
-        if !reduced {
-            if gran >= cur_n { break; }
-            gran = min(cur_n, gran * 2);
-        }
-    }
-    // Phase 2: 1-minimal single-element polish.
-    var progress = true;
-    while progress && out_min.events.len > 1 {
-        progress = false;
-        let cur_n = out_min.events.len;
-        for rskip in 0..cur_n {
-            let skip = cur_n - 1 - rskip;
-            trial.events.clear();
-            for j in 0..cur_n {
-                if j != skip { trial.events.push(out_min.events[j]); }
-            }
-            let rt = check_bounded(trial, init, ord, max_states, Step, ResEq, StateHash);
-            if !rt.linearizable && !rt.budget_hit {
-                out_min.events.clear();
-                for ev in trial.events { out_min.events.push(ev); }
-                progress = true;
-                break;
-            }
-        }
-    }
-    return true;
+    return sim::shrink_ops_ddmin(src.events[..], out_min.events, false) { cand =>
+        trial.events.clear();
+        for ev in cand { trial.events.push(ev); }
+        let rt = check_bounded(trial, init, ord, max_states, Step, ResEq, StateHash);
+        rt.linearizable || rt.budget_hit
+    };
 }
 
 struct TimeBounds {

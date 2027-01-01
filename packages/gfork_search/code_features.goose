@@ -1,5 +1,5 @@
 // Stage 48C/49A (`CP-160` + `CP-182`): Shared 1-cone leaf module for cross-language structural code features
-// (`Goose / JS / TS / C / Rust / Python / TLA+`) and Myers shortest-edit-script unified line diff.
+// (`Goose / JS / TS / C / Rust / Python / TLA+ / C# / Go / Java / CSS`) and Myers shortest-edit-script unified line diff.
 // Zero dependencies outside `std`, `math`, `csr`, & `vsimd` (`CP-218` `checks::import_cone` clean!);
 // consumed by BOTH `gfork_evolve` (ShinkaEvolve novelty rejection & PatternRag) AND `gfork_mem`
 // (polyglot codebase search/dedup) with zero circular imports!
@@ -14,13 +14,18 @@ const LANG_RUST:  i64 = 3;
 const LANG_TS:    i64 = 4;
 const LANG_PY:    i64 = 5;
 const LANG_TLA:   i64 = 6;
+const LANG_CS:    i64 = 7;
+const LANG_GO:    i64 = 8;
+const LANG_JAVA:  i64 = 9;
+const LANG_CSS:   i64 = 10;
+const LANG_COUNT: i64 = 11;
 
 const CF_WS:    u8 = 1;
 const CF_ID_ST: u8 = 2;
 const CF_ID_CT: u8 = 4;
 const CF_NUM:   u8 = 8;
 
-// Stage 49A (`CP-182`): Compile-time `#run`-baked 256B ASCII class LUT + 7-lang keyword first-byte & length bitmasks!
+// Stage 49A (`CP-182`) + `53C-EXTERNAL-TUNE`: Compile-time `#run`-baked 256B ASCII class LUT + 11-lang keyword bitmasks!
 #import comptime;
 #insert #run {
     var out: u8[>..] = [];
@@ -36,9 +41,9 @@ const CF_NUM:   u8 = 8;
     }
     out.append("];\n");
 
-    // 256-bit first-byte filter per language (`u64[4]` per lang, 7 langs = `u64[28]`) + length bitmask (`u32[7]`)
+    // 256-bit first-byte filter per language (`u64[4]` per lang, 11 langs = `u64[44]`) + length bitmask (`u32[11]`)
     // so non-keywords reject in O(1) (2 register ops!) before falling through to exact verification.
-    var kw_lists: (const u8[:])[7] = [
+    var kw_lists: (const u8[:])[11] = [
         "fn pure let var const return if else for while loop match struct enum root sealed linear simd defer in as true false break continue soa par assert requires ensures",
         "const let var return if else for while try catch finally throw new typeof instanceof in of null undefined true false this class async await break continue switch case default void delete",
         "const static inline return if else for while struct typedef sizeof void int uint64_t int64_t uint32_t uint8_t char break continue switch case default NULL",
@@ -46,11 +51,15 @@ const CF_NUM:   u8 = 8;
         "interface type readonly enum implements unknown never const let var return if else for while try catch finally throw new typeof instanceof in of null undefined true false this class async await break continue switch case default void delete",
         "def class import from return if elif else for while with as try except finally raise async await yield lambda in not and or None True False pass",
         "MODULE EXTENDS VARIABLES CONSTANTS IF THEN ELSE CASE LET IN CHOOSE UNCHANGED EXCEPT RECURSIVE INSTANCE LOCAL ENABLED DOMAIN SUBSET UNION TRUE FALSE",
+        "namespace class struct record interface enum public private protected internal static readonly sealed abstract virtual override async await return if else for foreach while switch case default try catch finally throw using var void int long bool string null true false new ref out in",
+        "package import func type struct interface map chan go defer return if else for range switch case default select var const nil true false break continue fallthrough",
+        "package import public private protected class interface enum record extends implements static final abstract synchronized return if else for while switch case default try catch finally throw new void int long boolean null true false this super",
+        "from to and not only screen print all inherit initial unset revert none auto important",
     ];
-    var fbits: u64[28] = [0; 28];
-    var lbits: u32[7]  = [0; 7];
-    var hbits: u64[7]  = [0; 7];
-    for lang in 0..7 {
+    var fbits: u64[44] = [0; 44];
+    var lbits: u32[11] = [0; 11];
+    var hbits: u64[11] = [0; 11];
+    for lang in 0..11 {
         let s = kw_lists[lang];
         var p: i64 = 0;
         while p < s.len {
@@ -68,12 +77,12 @@ const CF_NUM:   u8 = 8;
             }
         }
     }
-    out.append("const KW_FIRST_MASK: u64[28] = [");
-    for i in 0..28 { if i > 0 { out.append(","); } format(out, fbits[i]); }
-    out.append("];\nconst KW_LEN_MASK: u32[7] = [");
-    for i in 0..7 { if i > 0 { out.append(","); } format(out, lbits[i] as i64); }
-    out.append("];\nconst KW_HASH_BLOOM: u64[7] = [");
-    for i in 0..7 { if i > 0 { out.append(","); } format(out, hbits[i]); }
+    out.append("const KW_FIRST_MASK: u64[44] = [");
+    for i in 0..44 { if i > 0 { out.append(","); } format(out, fbits[i]); }
+    out.append("];\nconst KW_LEN_MASK: u32[11] = [");
+    for i in 0..11 { if i > 0 { out.append(","); } format(out, lbits[i] as i64); }
+    out.append("];\nconst KW_HASH_BLOOM: u64[11] = [");
+    for i in 0..11 { if i > 0 { out.append(","); } format(out, hbits[i]); }
     out.append("];\n");
     emit(out[..]);
 };
@@ -89,6 +98,10 @@ pure fn detect_lang_from_ext(path: const u8[:]) -> i64 {
     if ends_with(path, ".rs") { return LANG_RUST; }
     if ends_with(path, ".py") { return LANG_PY; }
     if ends_with(path, ".tla") { return LANG_TLA; }
+    if ends_with(path, ".cs") { return LANG_CS; }
+    if ends_with(path, ".go") { return LANG_GO; }
+    if ends_with(path, ".java") { return LANG_JAVA; }
+    if ends_with(path, ".css") { return LANG_CSS; }
     return LANG_GOOSE;
 }
 
@@ -147,6 +160,45 @@ pure fn is_keyword_exact(tok: const u8[:], lang: i64) -> bool {
                tok == "ENABLED" || tok == "DOMAIN" || tok == "SUBSET" || tok == "UNION" ||
                tok == "TRUE" || tok == "FALSE";
     }
+    if lang == LANG_CS {
+        return tok == "namespace" || tok == "class" || tok == "struct" || tok == "record" ||
+               tok == "interface" || tok == "enum" || tok == "public" || tok == "private" ||
+               tok == "protected" || tok == "internal" || tok == "static" || tok == "readonly" ||
+               tok == "sealed" || tok == "abstract" || tok == "virtual" || tok == "override" ||
+               tok == "async" || tok == "await" || tok == "return" || tok == "if" ||
+               tok == "else" || tok == "for" || tok == "foreach" || tok == "while" ||
+               tok == "switch" || tok == "case" || tok == "default" || tok == "try" ||
+               tok == "catch" || tok == "finally" || tok == "throw" || tok == "using" ||
+               tok == "var" || tok == "void" || tok == "int" || tok == "long" ||
+               tok == "bool" || tok == "string" || tok == "null" || tok == "true" ||
+               tok == "false" || tok == "new" || tok == "ref" || tok == "out" || tok == "in";
+    }
+    if lang == LANG_GO {
+        return tok == "package" || tok == "import" || tok == "func" || tok == "type" ||
+               tok == "struct" || tok == "interface" || tok == "map" || tok == "chan" ||
+               tok == "go" || tok == "defer" || tok == "return" || tok == "if" ||
+               tok == "else" || tok == "for" || tok == "range" || tok == "switch" ||
+               tok == "case" || tok == "default" || tok == "select" || tok == "var" ||
+               tok == "const" || tok == "nil" || tok == "true" || tok == "false" ||
+               tok == "break" || tok == "continue" || tok == "fallthrough";
+    }
+    if lang == LANG_JAVA {
+        return tok == "package" || tok == "import" || tok == "public" || tok == "private" ||
+               tok == "protected" || tok == "class" || tok == "interface" || tok == "enum" ||
+               tok == "record" || tok == "extends" || tok == "implements" || tok == "static" ||
+               tok == "final" || tok == "abstract" || tok == "synchronized" || tok == "return" ||
+               tok == "if" || tok == "else" || tok == "for" || tok == "while" ||
+               tok == "switch" || tok == "case" || tok == "default" || tok == "try" ||
+               tok == "catch" || tok == "finally" || tok == "throw" || tok == "new" ||
+               tok == "void" || tok == "int" || tok == "long" || tok == "boolean" ||
+               tok == "null" || tok == "true" || tok == "false" || tok == "this" || tok == "super";
+    }
+    if lang == LANG_CSS {
+        return tok == "from" || tok == "to" || tok == "and" || tok == "not" ||
+               tok == "only" || tok == "screen" || tok == "print" || tok == "all" ||
+               tok == "inherit" || tok == "initial" || tok == "unset" || tok == "revert" ||
+               tok == "none" || tok == "auto" || tok == "important";
+    }
     // LANG_GOOSE default
     return tok == "fn" || tok == "pure" || tok == "let" || tok == "var" ||
            tok == "const" || tok == "return" || tok == "if" || tok == "else" ||
@@ -158,11 +210,11 @@ pure fn is_keyword_exact(tok: const u8[:], lang: i64) -> bool {
            tok == "requires" || tok == "ensures";
 }
 
-// O(1) `#run`-LUT prefiltered 7-language keyword check (`CP-182`): rejects >95% of identifiers
-// in 2 constant-array checks before touching exact string comparisons.
+// O(1) `#run`-LUT prefiltered 11-language keyword check (`CP-182` + `53C-EXTERNAL-TUNE`):
+// rejects >95% of identifiers in 2 constant-array checks before touching exact string comparisons.
 pure fn is_keyword_hashed(tok: const u8[:], lang: i64, tok_hash: u64) -> bool {
     if tok.len == 0 || tok.len >= 32 { return false; }
-    let li = if lang >= 0 && lang < 7 { lang } else { LANG_GOOSE };
+    let li = if lang >= 0 && lang < LANG_COUNT { lang } else { LANG_GOOSE };
     if (KW_LEN_MASK[li] & ((1 as u32) << (tok.len as! u32))) == 0 { return false; }
     let b0 = tok[0] as i64;
     if (KW_FIRST_MASK[li * 4 + (b0 >> 6)] & ((1 as u64) << ((b0 & 63) as! u64))) == 0 { return false; }
@@ -172,7 +224,7 @@ pure fn is_keyword_hashed(tok: const u8[:], lang: i64, tok_hash: u64) -> bool {
 
 pure fn is_keyword(tok: const u8[:], lang: i64) -> bool {
     if tok.len == 0 || tok.len >= 32 { return false; }
-    let li = if lang >= 0 && lang < 7 { lang } else { LANG_GOOSE };
+    let li = if lang >= 0 && lang < LANG_COUNT { lang } else { LANG_GOOSE };
     if (KW_LEN_MASK[li] & ((1 as u32) << (tok.len as! u32))) == 0 { return false; }
     let b0 = tok[0] as i64;
     if (KW_FIRST_MASK[li * 4 + (b0 >> 6)] & ((1 as u64) << ((b0 & 63) as! u64))) == 0 { return false; }
@@ -180,18 +232,7 @@ pure fn is_keyword(tok: const u8[:], lang: i64) -> bool {
 }
 
 pure fn fnv1a_bytes(s: const u8[:], seed: u64 = 14695981039346656037) -> u64 {
-    var h = seed;
-    for b in s {
-        h = (h ^ b) * 1099511628211;
-    }
-    return h;
-}
-
-pure fn mix64(x: u64) -> u64 {
-    var z = x + 0x9E3779B97F4A7C15;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
-    return z ^ (z >> 31);
+    return fnv1a_64(s, seed);
 }
 
 // Alpha-renaming-invariant D=256 structural token trigram vector (<5 us, L2-normalized).
@@ -530,7 +571,7 @@ pure fn sym_kind_tag(k: u8) -> const u8[:] {
     return "sym";
 }
 
-// Fast 1-pass polyglot symbol outliner (Goose, JS/TS, C/C++, Rust, Python, TLA+, C#).
+// Fast 1-pass polyglot symbol outliner (Goose, JS/TS, C/C++, Rust, Python, TLA+, C#, Go, Java, CSS).
 // Appends symbol names into `name_buf` and metadata into `syms`. Zero regex, zero C deps.
 fn outline_symbols(src: const u8[:], lang: i64, name_buf: u8[>..]&, syms: OutlineSym[>..]&,
                    max_syms: i64 = 256) {
@@ -575,6 +616,33 @@ fn outline_symbols(src: const u8[:], lang: i64, name_buf: u8[>..]&, syms: Outlin
         var prev_s: i64 = -1;
         var prev_e: i64 = -1;
 
+        if lang == LANG_CSS {
+            if line[p] == '@' && starts_with(line[p..], "@keyframes") {
+                var q = p + 10;
+                while q < line.len && (line[q] == ' ' || line[q] == '\t') { q += 1; }
+                let ns = q;
+                while q < line.len && ((CF_ASCII[line[q] as i64] & CF_ID_CT) != 0 || line[q] == '-') { q += 1; }
+                if q > ns { kind = SYM_TYPE; sym_s = ns; sym_e = q; }
+            } else if (line[p] == '.' || line[p] == '#') && find_byte(line[p..], '{') >= 0 {
+                var q = p + 1;
+                let ns = p;
+                while q < line.len && ((CF_ASCII[line[q] as i64] & CF_ID_CT) != 0 || line[q] == '-') { q += 1; }
+                if q > p + 1 { kind = SYM_TYPE; sym_s = ns; sym_e = q; }
+            }
+            if kind != 0 && sym_s >= 0 && sym_e > sym_s {
+                let noff = name_buf.len as! i32;
+                name_buf.append(line[sym_s..sym_e]);
+                syms.push(OutlineSym {
+                    kind:     kind,
+                    line:     lno as! i32,
+                    name_off: noff,
+                    name_len: (sym_e - sym_s) as! i32,
+                    sig_hash: ast_structural_hash(line, lang),
+                });
+            }
+            continue;
+        }
+
         while p < line.len && tok_idx < 8 {
             while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1; }
             if p >= line.len { break; }
@@ -604,13 +672,21 @@ fn outline_symbols(src: const u8[:], lang: i64, name_buf: u8[>..]&, syms: Outlin
             let w = line[ts..p];
             tok_idx += 1;
 
-            if w == "fn" || w == "def" || w == "function" || w == "thread_fn" {
+            if w == "fn" || w == "def" || w == "function" || w == "thread_fn" || w == "func" {
                 kind = SYM_FN;
-            } else if w == "struct" || w == "enum" || w == "class" || w == "interface" || w == "trait" || w == "type" {
+            } else if w == "struct" || w == "enum" || w == "class" || w == "interface" ||
+                      w == "trait" || w == "type" || w == "record" {
                 kind = SYM_TYPE;
-            } else if w == "const" && tok_idx <= 2 {
-                kind = SYM_CONST;
-            } else if w == "namespace" || w == "mod" || w == "module" {
+            } else if (w == "const" || ((lang == LANG_JS || lang == LANG_TS) && (w == "let" || w == "var"))) && tok_idx <= 2 {
+                // JS/TS arrow functions (`const foo = (...) =>`) classify as `SYM_FN` instead of `SYM_CONST`!
+                let ar = find_bytes(line[p..], "=>");
+                let eq = find_byte(line[p..], '=');
+                if (lang == LANG_JS || lang == LANG_TS) && ar >= 0 && eq >= 0 && eq < ar {
+                    kind = SYM_FN;
+                } else if w == "const" {
+                    kind = SYM_CONST;
+                }
+            } else if w == "namespace" || w == "mod" || w == "module" || w == "package" {
                 kind = SYM_MOD;
             } else if kind != 0 {
                 sym_s = ts;
@@ -629,6 +705,17 @@ fn outline_symbols(src: const u8[:], lang: i64, name_buf: u8[>..]&, syms: Outlin
             }
             if kind != 0 {
                 while p < line.len && (line[p] == ' ' || line[p] == '\t' || line[p] == '*') { p += 1; }
+                // Go receiver method: `func (r *Recv) Name(...)` -> skip `(...)` receiver to capture `Name`.
+                if w == "func" && p < line.len && line[p] == '(' {
+                    var depth: i64 = 1;
+                    p += 1;
+                    while p < line.len && depth > 0 {
+                        if line[p] == '(' { depth += 1; }
+                        else if line[p] == ')' { depth -= 1; }
+                        p += 1;
+                    }
+                    while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1; }
+                }
                 let ns = p;
                 while p < line.len && ((CF_ASCII[line[p] as i64] & CF_ID_CT) != 0 || line[p] == ':') { p += 1; }
                 if p > ns && !is_keyword(line[ns..p], lang) {

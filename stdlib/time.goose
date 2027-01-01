@@ -37,7 +37,7 @@ struct DateTime {
 }
 
 // Number of days in a Gregorian month, or 0 for an invalid month.
-pure fn days_in_month(y: i64, m: i64) -> i64 {
+pure fn days_in_month(y: i64, m: i64) -> days: i64 ensures 0 <= days && days <= 31 {
     if m < 1 || m > 12 { return 0; }
     if m == 2 {
         return if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 };
@@ -61,7 +61,9 @@ pure fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     return div_euclid(ym, 400) * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
 }
 
-pure fn civil_from_days(z: i64) -> i64, i64, i64 {
+// Cold Euclidean fallback for astronomical `|z| > 10^12` (~±2.7B years) beyond `fast-date-64` range.
+#cold
+pure fn time_detail::civil_from_days_extreme(z: i64) -> i64, i64, i64 {
     let zm = z + 719468;
     let doe = zm % 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -72,29 +74,84 @@ pure fn civil_from_days(z: i64) -> i64, i64, i64 {
            doy - (153 * mp + 2) / 5 + 1;
 }
 
+// 53C-CROSS-PILLAR-TRANSPLANTS (T8): Ben Joffe `fast-date-64` 0-division civil date
+// (`1.58x` Win11 / `3.38x` Zen2; bit-exact across 5,113,395 consecutive days `-4000..9999`).
+pure fn civil_from_days(z: i64) -> i64, i64, i64 {
+    if z < -1000000000000 || z > 1000000000000 {
+        return time_detail::civil_from_days_extreme(z);
+    }
+    const ERAS:    u64 = 4726498270;
+    const D_SHIFT: u64 = 146097 * ERAS - 719469;
+    const Y_SHIFT: u64 = 400 * ERAS - 1;
+    const C1:      u64 = 505054698555331;
+    const C2:      u64 = 50504432782230121;
+    let rev = D_SHIFT - (z as! u64);
+    let cen, _ = mul_wide(C1, rev);
+    let jul = rev - (cen >> 2) + cen;
+    let num_hi, num_lo = mul_wide(C2, jul);
+    var y = (Y_SHIFT - num_hi) as! i64;
+    let doy_fwd = ((~num_lo >> 32) * 1461) >> 34;
+    let n = 2141 * doy_fwd + 197913;
+    var m = (n >> 16) as! i64;
+    let d = ((((n & 0xFFFF) * 2006057) >> 32) as! i64) + 1;
+    if m > 12 { m -= 12; y += 1; }
+    return y, m, d;
+}
+
+// Shared 200-byte two-digit LUT (`00`..`99`) used by `time` formatters and `log::write_ts_cached`.
+const DIGITS2: u8[200] = [
+    '0','0','0','1','0','2','0','3','0','4','0','5','0','6','0','7','0','8','0','9',
+    '1','0','1','1','1','2','1','3','1','4','1','5','1','6','1','7','1','8','1','9',
+    '2','0','2','1','2','2','2','3','2','4','2','5','2','6','2','7','2','8','2','9',
+    '3','0','3','1','3','2','3','3','3','4','3','5','3','6','3','7','3','8','3','9',
+    '4','0','4','1','4','2','4','3','4','4','4','5','4','6','4','7','4','8','4','9',
+    '5','0','5','1','5','2','5','3','5','4','5','5','5','6','5','7','5','8','5','9',
+    '6','0','6','1','6','2','6','3','6','4','6','5','6','6','6','7','6','8','6','9',
+    '7','0','7','1','7','2','7','3','7','4','7','5','7','6','7','7','7','8','7','9',
+    '8','0','8','1','8','2','8','3','8','4','8','5','8','6','8','7','8','8','8','9',
+    '9','0','9','1','9','2','9','3','9','4','9','5','9','6','9','7','9','8','9','9',
+];
+
+inline fn write_2d(buf: u8[:], off: i64, v: i64) {
+    if off >= 0 && off <= buf.len - 2 {
+        let clamped = if v < 0 { 0 } else if v > 99 { v % 100 } else { v };
+        let i = clamped * 2;
+        buf[off] = DIGITS2[i];
+        buf[off + 1] = DIGITS2[i + 1];
+    }
+}
+
+// Writes `YYYY-MM-DDTHH:MM:SS` (19 bytes) into `buf[0..19]` using `DIGITS2`.
+inline fn write_ymdhms(buf: u8[:], y: i64, mo: i64, d: i64, h: i64, mi: i64, sc: i64) {
+    if buf.len < 19 { return; }
+    let yy = if y < 0 { 0 } else { y };
+    write_2d(buf, 0, yy / 100);
+    write_2d(buf, 2, yy % 100);
+    buf[4] = '-';
+    write_2d(buf, 5, mo);
+    buf[7] = '-';
+    write_2d(buf, 8, d);
+    buf[10] = 'T';
+    write_2d(buf, 11, h);
+    buf[13] = ':';
+    write_2d(buf, 14, mi);
+    buf[16] = ':';
+    write_2d(buf, 17, sc);
+}
+
 // The formatter and parser use the same four-digit UTC year range.
 pure fn time_detail::formattable(t: i64) -> bool {
     return t >= -62167219200 && t <= 253402300799;
 }
-
-// Values handed to digit are all in 0..9.
-pure fn time_detail::digit(n: i64) -> u8 { return '0' + (n % 10) as u8; }
 
 // Append YYYY-MM-DDTHH:MM:SSZ for whole Unix seconds in years 0000-9999.
 fn format_time(out: u8[>..]&, t: i64) {
     if !time_detail::formattable(t) { abort("time: timestamp out of range"); }
     let y, m, d = civil_from_days(div_euclid(t, 86400));
     let second = t % 86400;
-    let h = second / 3600;
-    let minute = second / 60 % 60;
-    let sec = second % 60;
-    // This is always twenty bytes; grow the builder once.
-    let text: u8[20] = [
-        time_detail::digit(y / 1000), time_detail::digit(y / 100), time_detail::digit(y / 10), time_detail::digit(y), '-',
-        time_detail::digit(m / 10), time_detail::digit(m), '-', time_detail::digit(d / 10), time_detail::digit(d), 'T',
-        time_detail::digit(h / 10), time_detail::digit(h), ':', time_detail::digit(minute / 10), time_detail::digit(minute), ':',
-        time_detail::digit(sec / 10), time_detail::digit(sec), 'Z',
-    ];
+    var text: u8[20] = [0; 20];
+    write_ymdhms(text[..], y, m, d, second / 3600, (second / 60) % 60, second % 60);
+    text[19] = 'Z';
     out.append(text);
 }
 
@@ -212,29 +269,17 @@ fn now() -> DateTime { from_unix_ns(time_ns()) }
 fn format_iso8601(out: u8[>..]&, ns: i64, with_ms: bool = false) {
     let dt = from_unix_ns(ns);
     let ms = dt.nsec / NS_PER_MS;
+    var text: u8[24] = [0; 24];
+    write_ymdhms(text[..], dt.year, dt.month, dt.day, dt.hour, dt.min, dt.sec);
     if with_ms {
-        let text: u8[24] = [
-            time_detail::digit(dt.year / 1000), time_detail::digit(dt.year / 100),
-            time_detail::digit(dt.year / 10), time_detail::digit(dt.year), '-',
-            time_detail::digit(dt.month / 10), time_detail::digit(dt.month), '-',
-            time_detail::digit(dt.day / 10), time_detail::digit(dt.day), 'T',
-            time_detail::digit(dt.hour / 10), time_detail::digit(dt.hour), ':',
-            time_detail::digit(dt.min / 10), time_detail::digit(dt.min), ':',
-            time_detail::digit(dt.sec / 10), time_detail::digit(dt.sec), '.',
-            time_detail::digit(ms / 100), time_detail::digit(ms / 10), time_detail::digit(ms), 'Z',
-        ];
-        out.append(text);
+        text[19] = '.';
+        text[20] = ('0' + (ms / 100) % 10) as! u8;
+        write_2d(text[..], 21, ms % 100);
+        text[23] = 'Z';
+        out.append(text[..24]);
     } else {
-        let text: u8[20] = [
-            time_detail::digit(dt.year / 1000), time_detail::digit(dt.year / 100),
-            time_detail::digit(dt.year / 10), time_detail::digit(dt.year), '-',
-            time_detail::digit(dt.month / 10), time_detail::digit(dt.month), '-',
-            time_detail::digit(dt.day / 10), time_detail::digit(dt.day), 'T',
-            time_detail::digit(dt.hour / 10), time_detail::digit(dt.hour), ':',
-            time_detail::digit(dt.min / 10), time_detail::digit(dt.min), ':',
-            time_detail::digit(dt.sec / 10), time_detail::digit(dt.sec), 'Z',
-        ];
-        out.append(text);
+        text[19] = 'Z';
+        out.append(text[..20]);
     }
 }
 
@@ -255,17 +300,22 @@ fn format_http_date(out: u8[>..]&, ns: i64) {
     let months = "JanFebMarAprMayJunJulAugSepOctNovDec";
     let wi = dt.wday * 3;
     let mi = (dt.month - 1) * 3;
-    let text: u8[29] = [
-        wdays[wi], wdays[wi + 1], wdays[wi + 2], ',', ' ',
-        time_detail::digit(dt.day / 10), time_detail::digit(dt.day), ' ',
-        months[mi], months[mi + 1], months[mi + 2], ' ',
-        time_detail::digit(dt.year / 1000), time_detail::digit(dt.year / 100),
-        time_detail::digit(dt.year / 10), time_detail::digit(dt.year), ' ',
-        time_detail::digit(dt.hour / 10), time_detail::digit(dt.hour), ':',
-        time_detail::digit(dt.min / 10), time_detail::digit(dt.min), ':',
-        time_detail::digit(dt.sec / 10), time_detail::digit(dt.sec), ' ',
-        'G', 'M', 'T',
-    ];
+    var text: u8[29] = [0; 29];
+    text[0] = wdays[wi]; text[1] = wdays[wi + 1]; text[2] = wdays[wi + 2];
+    text[3] = ','; text[4] = ' ';
+    write_2d(text[..], 5, dt.day);
+    text[7] = ' ';
+    text[8] = months[mi]; text[9] = months[mi + 1]; text[10] = months[mi + 2];
+    text[11] = ' ';
+    write_2d(text[..], 12, dt.year / 100);
+    write_2d(text[..], 14, dt.year % 100);
+    text[16] = ' ';
+    write_2d(text[..], 17, dt.hour);
+    text[19] = ':';
+    write_2d(text[..], 20, dt.min);
+    text[22] = ':';
+    write_2d(text[..], 23, dt.sec);
+    text[25] = ' '; text[26] = 'G'; text[27] = 'M'; text[28] = 'T';
     out.append(text);
 }
 

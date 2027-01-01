@@ -9,7 +9,7 @@
 //   - Alloy/Sterling "Next Witness" cycler (`/api/witness?pred=...&skip=...`)
 namespace gfork_tla;
 
-import std, os, proc, http_io, sse, json, core, session;
+import std, os, proc, http_io, sse, json, csr, core, session;
 
 fn studio_url_decode(s: const u8[:], out: u8[>..]&) {
     out.clear();
@@ -116,8 +116,232 @@ fn studio_send_http(fd: i64, status: const u8[:], ctype: const u8[:], body: cons
     if body.len > 0 { let _ = http_io::send_all(fd, body); }
 }
 
+fn studio_parse_request(req_buf: const u8[:]) -> const u8[:], const u8[:] {
+    let sp1 = find_byte(req_buf, ' ');
+    var t_lo: i64 = 0;
+    var t_hi: i64 = 0;
+    if sp1 >= 0 {
+        let sp2 = find_byte(req_buf[sp1 + 1..], ' ');
+        if sp2 > 0 { t_lo = sp1 + 1; t_hi = sp1 + 1 + sp2; }
+    }
+    let target: const u8[:] = if t_hi > t_lo { req_buf[t_lo..t_hi] } else { "/" };
+    let qpos = find_byte(target, '?');
+    let route: const u8[:] = if qpos < 0 { target } else { target[..qpos] };
+    let query: const u8[:] = if qpos < 0 { target[0..0] } else { target[qpos + 1..] };
+    return route, query;
+}
+
+fn studio_send_sse(fd: i64, state_json: const u8[:]) {
+    var sse_hdr: u8[>..] = [];
+    sse_hdr.append("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    let ev_data: const u8[:] = if state_json.len > 0 { state_json } else { "{}" };
+    sse::write_event(sse_hdr, "state", "1", ev_data);
+    let _ = http_io::send_all(fd, sse_hdr[..]);
+}
+
+// Stage 53C (`53C-SCENARIO-SINGULARITY`): Swimlanes + AnimView SVG trace playback mode (`--trace <scenario.jsonl>`).
+// Loads & strictly validates any `gfork.trace.v1` / `trace_ir` JSONL file in memory (no TLC subprocess needed)
+// and serves the exact same `/`, `/events`, `/api/init`, `/api/step`, `/api/back`, `/api/graph`, `/api/witness`, `/api/hist` API!
+fn run_studio_trace(trace_path: const u8[:], port: i64 = 7474, hist_expr: const u8[:] = "",
+                    dump_html_only: bool = false, max_reqs: i64 = 0) -> i64 {
+    var raw: u8[>..] = [];
+    if !read_file(trace_path, raw) {
+        eprint("goose tla studio --trace: cannot read ", trace_path);
+        return 2;
+    }
+    var ev_raw = csr::CsrBytes {};
+    var ev_kind = csr::CsrBytes {};
+    var ev_actor = csr::CsrBytes {};
+    var ev_label = csr::CsrBytes {};
+    var sb: u8[>..] = [];
+    each_split(raw[..], '\n') { ln_r =>
+        let ln = trim(ln_r);
+        if ln.len > 1 && ln[0] == '{' {
+            var kd: u8[>..] = []; var ac: u8[>..] = []; var lb: u8[>..] = [];
+            var jr = json::reader(ln);
+            json::each_member(jr) { k =>
+                if k == "kind" { sb.clear(); kd.append(json::read_string(jr, sb)); }
+                else if k == "actor" { sb.clear(); ac.append(json::read_string(jr, sb)); }
+                else if k == "label" { sb.clear(); lb.append(json::read_string(jr, sb)); }
+                else { json::skip(jr); }
+            };
+            if json::finish(jr) {
+                let _ = csr::csr_push(ev_raw, ln);
+                let _ = csr::csr_push(ev_kind, if kd.len > 0 { kd[..] } else { "event" });
+                let _ = csr::csr_push(ev_actor, if ac.len > 0 { ac[..] } else { "system" });
+                let _ = csr::csr_push(ev_label, lb[..]);
+            }
+        }
+    };
+    let n_ev = csr::csr_len(ev_raw);
+    if n_ev == 0 {
+        eprint("goose tla studio --trace: no valid JSONL trace events in ", trace_path);
+        return 2;
+    }
+    let eff_hist: const u8[:] = if hist_expr.len > 0 { hist_expr } else { "kind" };
+    var html_buf: u8[>..] = [];
+    build_studio_html(trace_path, eff_hist, html_buf);
+    if dump_html_only {
+        write_stdout(html_buf[..]);
+        return 0;
+    }
+    var cursor: i64 = 0;
+    var state_json: u8[>..] = [];
+    fn format_trace_state(cur: i64, total: i64, ev_r: const csr::CsrBytes&, ev_k: const csr::CsrBytes&,
+                          ev_a: const csr::CsrBytes&, out: u8[>..]&) {
+        out.clear();
+        format(out, "{\"ok\":true,\"cursor\":", cur, ",\"total\":", total, ",\"state\":",
+               csr::csr_get(ev_r, cur), ",\"next\":[");
+        if cur + 1 < total {
+            out.append("{\"idx\":");
+            format(out, cur + 1, ",\"action\":");
+            json::format_string(out, str(csr::csr_get(ev_a, cur + 1), ":", csr::csr_get(ev_k, cur + 1))[..]);
+            out.push('}');
+        }
+        out.append("],\"disabled\":[]}");
+    }
+    format_trace_state(cursor, n_ev, ev_raw, ev_kind, ev_actor, state_json);
+
+    let lp = http_io::loop_new(64);
+    if lp == 0 { eprint("goose tla studio: http_io::loop_new failed"); return 2; }
+    let lfd = http_io::listen(lp, "127.0.0.1", port, false);
+    if lfd < 0 { http_io::loop_free(lp); eprint("goose tla studio: failed to bind port ", port); return 2; }
+    let actual_port = http_io::local_port(lfd);
+    print("Gfork TLA+ Studio (trace mode, ", n_ev, " events) listening at http://127.0.0.1:", actual_port, "/");
+
+    var fds: i64[>..] = [];
+    var kinds: i64[>..] = [];
+    var req_buf: u8[>..] = [];
+    var resp: u8[>..] = [];
+    var qval: u8[>..] = [];
+    var handled: i64 = 0;
+
+    on_signal();
+    while signal_fired() == 0 {
+        if max_reqs > 0 && handled >= max_reqs { break; }
+        let nev = http_io::poll(lp, fds, kinds, 250);
+        if nev <= 0 { continue; }
+        for ei in 0..nev {
+            if fds[ei] != lfd { continue; }
+            let cfd = http_io::accept(lp, lfd);
+            if cfd < 0 { continue; }
+            req_buf.clear();
+            let nr = http_io::recv(cfd, req_buf, 16384);
+            if nr <= 0 { http_io::close(lp, cfd); continue; }
+            handled += 1;
+            let route, query = studio_parse_request(req_buf[..]);
+
+            if route == "/" || route == "/index.html" {
+                studio_send_http(cfd, "200 OK", "text/html; charset=utf-8", html_buf[..]);
+            } else if route == "/events" {
+                studio_send_sse(cfd, state_json[..]);
+            } else if route == "/api/init" {
+                cursor = 0;
+                format_trace_state(cursor, n_ev, ev_raw, ev_kind, ev_actor, state_json);
+                studio_send_http(cfd, "200 OK", "application/json", state_json[..]);
+            } else if route == "/api/back" {
+                if cursor > 0 { cursor -= 1; }
+                format_trace_state(cursor, n_ev, ev_raw, ev_kind, ev_actor, state_json);
+                studio_send_http(cfd, "200 OK", "application/json", state_json[..]);
+            } else if route == "/api/step" {
+                // Match TLC `step` semantics: peek current cursor when `?idx=` is omitted so event #0 is shown on load.
+                if studio_qparam(query, "idx", qval) {
+                    let v, okv = parse_int(qval[..]);
+                    if okv && v >= 0 && v < n_ev { cursor = v; }
+                }
+                format_trace_state(cursor, n_ev, ev_raw, ev_kind, ev_actor, state_json);
+                studio_send_http(cfd, "200 OK", "application/json", state_json[..]);
+            } else if route == "/api/graph" {
+                resp.clear();
+                format(resp, "{\"ok\":true,\"states_total\":", n_ev, ",\"edges_total\":", if n_ev > 0 { n_ev - 1 } else { 0 },
+                       ",\"max_branch\":1,\"center\":", cursor, ",\"action_counts\":[");
+                var seen_k = csr::CsrBytes {};
+                var seen_c: i64[>..] = [];
+                for k in 0..n_ev {
+                    let ak = str(csr::csr_get(ev_actor, k), ":", csr::csr_get(ev_kind, k));
+                    var idx_f: i64 = -1;
+                    for si in 0..csr::csr_len(seen_k) {
+                        if csr::csr_get(seen_k, si) == ak[..] { idx_f = si; break; }
+                    }
+                    if idx_f >= 0 { seen_c[idx_f] += 1; }
+                    else { let _ = csr::csr_push(seen_k, ak[..]); seen_c.push(1); }
+                }
+                for si in 0..csr::csr_len(seen_k) {
+                    if si > 0 { resp.push(','); }
+                    resp.append("{\"action\":"); json::format_string(resp, csr::csr_get(seen_k, si));
+                    format(resp, ",\"edges\":", seen_c[si], "}");
+                }
+                resp.append("],\"nodes\":[");
+                let lim = if n_ev < 12 { n_ev } else { 12 };
+                for ni in 0..lim {
+                    if ni > 0 { resp.push(','); }
+                    format(resp, "{\"id\":", ni, "}");
+                }
+                resp.append("]}");
+                studio_send_http(cfd, "200 OK", "application/json", resp[..]);
+            } else if route == "/api/witness" {
+                var pred_s: u8[>..] = [];
+                if !studio_qparam(query, "pred", pred_s) || pred_s.len == 0 { pred_s.append("TRUE"); }
+                var sk: i64 = 0;
+                if studio_qparam(query, "skip", qval) { let v, okv = parse_int(qval[..]); if okv && v >= 0 { sk = v; } }
+                var hit: i64 = -1;
+                var seen_m: i64 = 0;
+                for k in 0..n_ev {
+                    let row = csr::csr_get(ev_raw, k);
+                    if pred_s[..] == "TRUE" || find(row, pred_s[..]) >= 0 {
+                        if seen_m == sk { hit = k; break; }
+                        seen_m += 1;
+                    }
+                }
+                resp.clear();
+                if hit >= 0 {
+                    format(resp, "{\"ok\":true,\"found\":true,\"cursor\":", hit, ",\"event\":", csr::csr_get(ev_raw, hit), "}");
+                } else {
+                    resp.append("{\"ok\":true,\"found\":false}");
+                }
+                studio_send_http(cfd, "200 OK", "application/json", resp[..]);
+            } else if route == "/api/hist" {
+                var ex_s: u8[>..] = [];
+                if !studio_qparam(query, "expr", ex_s) || ex_s.len == 0 { ex_s.append(eff_hist); }
+                var seen_b = csr::CsrBytes {};
+                var seen_n: i64[>..] = [];
+                for k in 0..n_ev {
+                    let kv = if ex_s[..] == "actor" { csr::csr_get(ev_actor, k) }
+                             else if ex_s[..] == "label" { csr::csr_get(ev_label, k) }
+                             else { csr::csr_get(ev_kind, k) };
+                    var bi: i64 = -1;
+                    for si in 0..csr::csr_len(seen_b) {
+                        if csr::csr_get(seen_b, si) == kv { bi = si; break; }
+                    }
+                    if bi >= 0 { seen_n[bi] += 1; }
+                    else { let _ = csr::csr_push(seen_b, kv); seen_n.push(1); }
+                }
+                resp.clear();
+                resp.append("{\"ok\":true,\"bins\":[");
+                for si in 0..csr::csr_len(seen_b) {
+                    if si > 0 { resp.push(','); }
+                    resp.append("{\"value\":"); json::format_string(resp, csr::csr_get(seen_b, si));
+                    format(resp, ",\"count\":", seen_n[si], "}");
+                }
+                resp.append("]}");
+                studio_send_http(cfd, "200 OK", "application/json", resp[..]);
+            } else {
+                studio_send_http(cfd, "404 Not Found", "text/plain", "not found");
+            }
+            http_io::close(lp, cfd);
+        }
+    }
+    http_io::close(lp, lfd);
+    http_io::loop_free(lp);
+    return 0;
+}
+
 fn run_studio(spec: const u8[:], cfg: const u8[:], port: i64 = 7474, hist_expr: const u8[:] = "",
-              dump_html_only: bool = false, max_reqs: i64 = 0, tlc_bin: const u8[:] = "") -> i64 {
+              dump_html_only: bool = false, max_reqs: i64 = 0, tlc_bin: const u8[:] = "",
+              trace_path: const u8[:] = "") -> i64 {
+    if trace_path.len > 0 {
+        return run_studio_trace(trace_path, port, hist_expr, dump_html_only, max_reqs);
+    }
     var html_buf: u8[>..] = [];
     build_studio_html(spec, hist_expr, html_buf);
     if dump_html_only {
@@ -162,27 +386,12 @@ fn run_studio(spec: const u8[:], cfg: const u8[:], port: i64 = 7474, hist_expr: 
             let nr = http_io::recv(cfd, req_buf, 16384);
             if nr <= 0 { http_io::close(lp, cfd); continue; }
             handled += 1;
-            // Parse `GET /path?query HTTP/1.1`
-            let sp1 = find_byte(req_buf[..], ' ');
-            var t_lo: i64 = 0;
-            var t_hi: i64 = 0;
-            if sp1 >= 0 {
-                let sp2 = find_byte(req_buf[sp1 + 1..], ' ');
-                if sp2 > 0 { t_lo = sp1 + 1; t_hi = sp1 + 1 + sp2; }
-            }
-            let target: const u8[:] = if t_hi > t_lo { req_buf[t_lo..t_hi] } else { "/" };
-            let qpos = find_byte(target, '?');
-            let route: const u8[:] = if qpos < 0 { target } else { target[..qpos] };
-            let query: const u8[:] = if qpos < 0 { "" } else { target[qpos + 1..] };
+            let route, query = studio_parse_request(req_buf[..]);
 
             if route == "/" || route == "/index.html" {
                 studio_send_http(cfd, "200 OK", "text/html; charset=utf-8", html_buf[..]);
             } else if route == "/events" {
-                var sse_hdr: u8[>..] = [];
-                sse_hdr.append("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-                let ev_data: const u8[:] = if state_json.len > 0 { state_json[..] } else { "{}" };
-                sse::write_event(sse_hdr, "state", "1", ev_data);
-                let _ = http_io::send_all(cfd, sse_hdr[..]);
+                studio_send_sse(cfd, state_json[..]);
             } else if route == "/api/init" {
                 let _ = sess_call(ch, "{\"cmd\":\"init\"}", state_json);
                 let _ = sess_call(ch, "{\"cmd\":\"step\"}", state_json);

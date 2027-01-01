@@ -14,15 +14,18 @@ struct CpuTicks {
 }
 
 struct Stats {
-    count:        i64 = 0,
-    min_val:      f64 = 0.0,
-    p50_val:      f64 = 0.0,
-    p95_val:      f64 = 0.0,
-    p99_val:      f64 = 0.0,
-    max_val:      f64 = 0.0,
-    mean:         f64 = 0.0,
-    stddev:       f64 = 0.0,
-    trimmed_mean: f64 = 0.0,
+    count:        i64  = 0,
+    min_val:      f64  = 0.0,
+    p50_val:      f64  = 0.0,
+    p95_val:      f64  = 0.0,
+    p99_val:      f64  = 0.0,
+    max_val:      f64  = 0.0,
+    mean:         f64  = 0.0,
+    stddev:       f64  = 0.0,
+    trimmed_mean: f64  = 0.0,
+    iqr:          f64  = 0.0,
+    sarle_b:      f64  = 0.0,
+    bimodal:      bool = false,
 }
 
 struct Delta {
@@ -107,24 +110,32 @@ fn summarize(samples: const f64[:]) -> Stats {
         if x > hi { hi = x; }
     }
     let n = tmp.len;
+    let i25 = ((n * 25 + 99) / 100) - 1;
     let i50 = ((n * 50 + 99) / 100) - 1;
+    let i75 = ((n * 75 + 99) / 100) - 1;
     let i95 = ((n * 95 + 99) / 100) - 1;
     let i99 = ((n * 99 + 99) / 100) - 1;
+    var p25: f64 = lo;
     var p50: f64 = lo;
+    var p75: f64 = lo;
     var p95: f64 = lo;
     var p99: f64 = lo;
     if sum != sum {
         // NaN (or +Inf/-Inf) present: O(N) IEEE-754 totalOrder radix sort avoids NaN pivot hazards.
         radix_sort_f64(tmp[..]);
         lo = tmp[0];
+        p25 = tmp[i25];
         p50 = tmp[i50];
+        p75 = tmp[i75];
         p95 = tmp[i95];
         p99 = tmp[i99];
         hi = tmp[n - 1];
     } else if n <= 64 {
-        sort(tmp[..]);
+        sort_simd::sort_f64(tmp[..]);
         lo = tmp[0];
+        p25 = tmp[i25];
         p50 = tmp[i50];
+        p75 = tmp[i75];
         p95 = tmp[i95];
         p99 = tmp[i99];
         hi = tmp[n - 1];
@@ -132,15 +143,39 @@ fn summarize(samples: const f64[:]) -> Stats {
         // O(N) Introselect on shrinking prefixes (no full O(N log N) sort).
         p99 = sort_simd::select_kth(tmp[..], i99);
         p95 = if i95 == i99 { p99 } else { sort_simd::select_kth(tmp[..i99], i95) };
-        p50 = if i50 == i95 { p95 } else { sort_simd::select_kth(tmp[..i95], i50) };
+        p75 = if i75 == i95 { p95 } else { sort_simd::select_kth(tmp[..i95], i75) };
+        p50 = if i50 == i75 { p75 } else { sort_simd::select_kth(tmp[..i75], i50) };
+        p25 = if i25 == i50 { p50 } else { sort_simd::select_kth(tmp[..i50], i25) };
     }
+    let iqr_v = if is_finite(p75) && is_finite(p25) && p75 >= p25 { p75 - p25 } else { 0.0 };
     let mean = sum / n;
     var var_sum: f64 = 0.0;
+    var m3_sum:  f64 = 0.0;
+    var m4_sum:  f64 = 0.0;
     for x in samples {
         let d = x - mean;
-        var_sum += d * d;
+        let d2 = d * d;
+        var_sum += d2;
+        m3_sum += d2 * d;
+        m4_sum += d2 * d2;
     }
     let sd = if n > 1 { sqrt(var_sum / (n - 1)) } else { 0.0 };
+    // Non-parametric bimodality guard (`53C-BENCH-REAVAL-RIVALS`): population Sarle's b = (g1^2 + 1) / k_raw in [0, 1];
+    // b > 0.68 catches equal-mean bimodal timing mixtures (e.g. [100, 900] -> b = 1.0 vs ~0.556 uniform).
+    var sarle_b: f64 = 0.0;
+    var bimodal = false;
+    if n >= 4 && is_finite(var_sum) && var_sum > 1e-18 {
+        let v_pop = var_sum / n;
+        let m3 = m3_sum / n;
+        let m4 = m4_sum / n;
+        let s3 = v_pop * sqrt(v_pop);
+        let g1 = if s3 > 1e-30 { m3 / s3 } else { 0.0 };
+        let k_raw = if v_pop > 1e-30 { m4 / (v_pop * v_pop) } else { 0.0 };
+        if is_finite(g1) && is_finite(k_raw) && k_raw > 1e-18 {
+            sarle_b = (g1 * g1 + 1.0) / k_raw;
+            bimodal = n >= 8 && is_finite(sarle_b) && sarle_b > 0.68;
+        }
+    }
     var tmean = mean;
     if n >= 5 && !(sum != sum) {
         let trim = n / 10;
@@ -167,6 +202,9 @@ fn summarize(samples: const f64[:]) -> Stats {
         mean:         mean,
         stddev:       sd,
         trimmed_mean: tmean,
+        iqr:          iqr_v,
+        sarle_b:      sarle_b,
+        bimodal:      bimodal,
     };
 }
 
@@ -551,11 +589,12 @@ struct DudectResult {
     t_p90:            f64  = 0.0,
     max_abs_t:        f64  = 0.0,
     p_value:          f64  = 1.0,
-    leaked_warn:      bool = false, // |t| > 4.5
-    leaked_ci:        bool = false, // |t| > 10.0 (hard CI fail)
+    ks_stat:          f64  = 0.0,
+    leaked_warn:      bool = false, // |t| > 4.5 or ks > 0.25
+    leaked_ci:        bool = false, // |t| > 10.0 or ks > 0.40 (hard CI fail)
 }
 
-pure fn dudect_welch_t(s0: const f64[:], s1: const f64[:], cap: f64) -> f64 {
+pure fn dudect_welch_t(s0: const f64[:], s1: const f64[:], cap: f64, min_n: i64 = 10) -> f64 {
     var n0: i64 = 0; var m0: f64 = 0.0; var m2_0: f64 = 0.0;
     for x in s0 {
         if cap > 0.0 && x > cap { continue; }
@@ -572,7 +611,8 @@ pure fn dudect_welch_t(s0: const f64[:], s1: const f64[:], cap: f64) -> f64 {
         m1 += d / n1;
         m2_1 += d * (x - m1);
     }
-    if n0 < 10 || n1 < 10 { return 0.0; }
+    let req_n = if min_n < 2 { 2 } else { min_n };
+    if n0 < req_n || n1 < req_n { return 0.0; }
     let v0 = m2_0 / (n0 - 1);
     let v1 = m2_1 / (n1 - 1);
     let denom = sqrt(v0 / n0 + v1 / n1);
@@ -634,6 +674,12 @@ fn dudect_t_stat<F0: fn(), F1: fn()>(n_trials: i64 = 4000, warmup: i64 = 400) ->
     let a90 = if t_p90 < 0.0 { -t_p90 } else { t_p90 };
     let max_t = if a95 > a90 { a95 } else { a90 };
     let pv = erfc(max_t * 0.70710678118654752440);
+    // Non-parametric KS statistic over zero-alloc `HdrHist` catches equal-mean bimodal leaks where Welch |t| == 0!
+    var h0 = HdrHist {};
+    var h1 = HdrHist {};
+    for x in s0 { hdr_record(h0, if x > 0.0 { x as! i64 } else { 0 }); }
+    for x in s1 { hdr_record(h1, if x > 0.0 { x as! i64 } else { 0 }); }
+    let ks = hdr_ks(h0, h1);
     return DudectResult {
         trials_per_class: n_trials,
         t_raw:            t_raw,
@@ -641,8 +687,9 @@ fn dudect_t_stat<F0: fn(), F1: fn()>(n_trials: i64 = 4000, warmup: i64 = 400) ->
         t_p90:            t_p90,
         max_abs_t:        max_t,
         p_value:          pv,
-        leaked_warn:      max_t > 4.5,
-        leaked_ci:        max_t > 10.0,
+        ks_stat:          ks,
+        leaked_warn:      max_t > 4.5 || ks > 0.25,
+        leaked_ci:        max_t > 10.0 || ks > 0.40,
     };
 }
 
@@ -692,6 +739,12 @@ fn dudect_t_stat_cls<F: fn(i64)>(n_trials: i64 = 4000, warmup: i64 = 400) -> Dud
     let a90 = if t_p90 < 0.0 { -t_p90 } else { t_p90 };
     let max_t = if a95 > a90 { a95 } else { a90 };
     let pv = erfc(max_t * 0.70710678118654752440);
+    // Non-parametric KS statistic over zero-alloc `HdrHist` catches equal-mean bimodal leaks where Welch |t| == 0!
+    var h0 = HdrHist {};
+    var h1 = HdrHist {};
+    for x in s0 { hdr_record(h0, if x > 0.0 { x as! i64 } else { 0 }); }
+    for x in s1 { hdr_record(h1, if x > 0.0 { x as! i64 } else { 0 }); }
+    let ks = hdr_ks(h0, h1);
     return DudectResult {
         trials_per_class: n_trials,
         t_raw:            t_raw,
@@ -699,8 +752,40 @@ fn dudect_t_stat_cls<F: fn(i64)>(n_trials: i64 = 4000, warmup: i64 = 400) -> Dud
         t_p90:            t_p90,
         max_abs_t:        max_t,
         p_value:          pv,
-        leaked_warn:      max_t > 4.5,
-        leaked_ci:        max_t > 10.0,
+        ks_stat:          ks,
+        leaked_warn:      max_t > 4.5 || ks > 0.25,
+        leaked_ci:        max_t > 10.0 || ks > 0.40,
+    };
+}
+
+// `53C-BENCH-REAVAL-RIVALS`: Full two-sample statistical comparator wiring `dudect_welch_t`,
+// median `Delta`, p-value, & Sarle bimodality warnings in one call.
+struct SampleCompare {
+    base_stats:   Stats = Stats {},
+    cand_stats:   Stats = Stats {},
+    delta:        Delta = Delta {},
+    welch_t:      f64   = 0.0,
+    p_value:      f64   = 1.0,
+    significant:  bool  = false,
+    bimodal_warn: bool  = false,
+}
+
+fn compare_samples(base: const f64[:], cand: const f64[:], higher_is_better: bool = false,
+                   reg_pct: f64 = 3.0, t_thresh: f64 = 2.0) -> SampleCompare {
+    let bs = summarize(base);
+    let cs = summarize(cand);
+    let dl = compare(bs.p50_val, cs.p50_val, higher_is_better, reg_pct);
+    let wt = dudect_welch_t(base, cand, 0.0, 2);
+    let at = if wt < 0.0 { -wt } else { wt };
+    let pv = if is_finite(at) { erfc(at * 0.70710678118654752440) } else { 0.0 };
+    return SampleCompare {
+        base_stats:   bs,
+        cand_stats:   cs,
+        delta:        dl,
+        welch_t:      wt,
+        p_value:      pv,
+        significant:  is_finite(at) && at > t_thresh,
+        bimodal_warn: bs.bimodal || cs.bimodal,
     };
 }
 
@@ -731,6 +816,71 @@ struct Bench {
     gpu_ms:             f64  = 0.0,
     host_overhead_us:   f64  = 0.0,
     pennycook_phi:      f64  = 0.0,
+    drift_pct:          f64  = 0.0,
+    stable:             bool = true,
+}
+
+// 53C-CROSS-PILLAR-TRANSPLANTS (T9): Zero-alloc chronological warmup/drift stability audit
+// (Stefan Marr — MUST run on chronological samples BEFORE sorting; `#assert !effects.has(Alloc)`!).
+struct StabilityAudit {
+    early_mean:   f64  = 0.0,
+    late_mean:    f64  = 0.0,
+    drift_pct:    f64  = 0.0,
+    slope_per_ep: f64  = 0.0,
+    count:        i64  = 0,
+    stable:       bool = true,
+}
+
+pure fn audit_stability(chrono_samples: const f64[:], max_drift_pct: f64 = 10.0) -> StabilityAudit {
+    let n = chrono_samples.len;
+    if !is_finite(max_drift_pct) || max_drift_pct < 0.0 {
+        return StabilityAudit { count: n, stable: false };
+    }
+    for i in 0..n {
+        if !is_finite(chrono_samples[i]) {
+            return StabilityAudit { count: n, stable: false };
+        }
+    }
+    if n < 4 { return StabilityAudit { count: n, stable: true }; }
+    let half = n >> 1;
+    var s_early: f64 = 0.0;
+    var s_late: f64 = 0.0;
+    var sum_y: f64 = 0.0;
+    var sum_xy: f64 = 0.0;
+    for i in 0..n {
+        let y = chrono_samples[i];
+        if i < half { s_early += y; } else { s_late += y; }
+        sum_y += y;
+        sum_xy += i * y;
+    }
+    let nf = n as f64;
+    let em = s_early / half;
+    let lm = s_late / (n - half);
+    let abs_em = if em < 0.0 { 0.0 - em } else { em };
+    let diff = lm - em;
+    let abs_diff = if diff < 0.0 { 0.0 - diff } else { diff };
+    var drift: f64 = 0.0;
+    var stable = true;
+    if abs_em > 1e-12 {
+        drift = (diff / em) * 100.0;
+        let abs_d = if drift < 0.0 { 0.0 - drift } else { drift };
+        stable = is_finite(drift) && abs_d <= max_drift_pct;
+    } else if abs_diff > 1e-12 {
+        drift = if diff > 0.0 { 100.0 } else { -100.0 };
+        stable = false;
+    }
+    // Exact closed-form OLS slope for `x = 0..n-1` (zero catastrophic cancellation!).
+    let sum_x = nf * (nf - 1.0) * 0.5;
+    let denom = nf * (nf * nf - 1.0) / 12.0;
+    let slope = if denom > 1e-12 { (sum_xy - (sum_x * sum_y) / nf) / denom } else { 0.0 };
+    return StabilityAudit {
+        early_mean: em,
+        late_mean: lm,
+        drift_pct: drift,
+        slope_per_ep: slope,
+        count: n,
+        stable: stable,
+    };
 }
 
 // Runs `F()` with adaptive batching targeting >= 100 us per timed epoch (eliminating timer
@@ -789,6 +939,10 @@ fn bench_run<F>(b: Bench&, min_epochs: i64 = 16, max_ms: i64 = 250) {
         if ep >= min_epochs && clock_ns() >= deadline { break; }
     }
     if ep > 0 {
+        // Compute chronological stability BEFORE in-place sort (0 heap allocations)!
+        let stab = audit_stability(ns_samples[..ep]);
+        b.drift_pct = stab.drift_pct;
+        b.stable = stab.stable;
         // In-place insertion sort (ep <= 128): 0 heap allocations so `@bench_zero_alloc` passes Axiom A3!
         for i in 1..ep {
             let v = ns_samples[i];
@@ -1200,24 +1354,37 @@ pure fn proxy_gate_eval(sim_vals: const f64[:], live_vals: const f64[:],
 const METAL_FLAG_LOADED: u8 = 1;
 const METAL_FLAG_L1D:    u8 = 2;
 const METAL_FLAG_PEXT:   u8 = 4;
+const METAL_FLAG_C2C:    u8 = 8;
+
+const THP_DEFRAG_UNKNOWN:       u8 = 0;
+const THP_DEFRAG_NEVER:         u8 = 1;
+const THP_DEFRAG_DEFER:         u8 = 2;
+const THP_DEFRAG_DEFER_MADVISE: u8 = 3;
+const THP_DEFRAG_MADVISE:       u8 = 4;
+const THP_DEFRAG_ALWAYS:        u8 = 5;
 
 struct MetalCaps {
-    vcpus:       u32 = 2,
-    l1i_kb:      u32 = 32,
-    l1d_kb:      u32 = 32,
-    l2_kb:       u32 = 512,
-    l3_kb:       u32 = 16384,
-    pext_cyc:    f32 = 3.0,    // >10.0 on AMD Zen 1/2 microcoded PEXT cliff!
-    par_fork_us: f32 = 6.0,    // empirical `par for` wakeup cost in microseconds
-    dram_gbps:   f32 = 20.0,   // all-core DRAM streaming bandwidth (GB/s)
-    is_intel:    u8  = 0,
-    has_avx2:    u8  = 1,
-    has_thp:     u8  = 0,
-    flags:       u8  = 0,      // METAL_FLAG_* presence mask (0 = defaults, file absent)
-    _pad1:       u32 = 0,
-    _pad2:       u64 = 0,
-    _pad3:       u64 = 0,
-    _pad4:       u64 = 0,
+    vcpus:         u32 = 2,
+    l1i_kb:        u32 = 32,
+    l1d_kb:        u32 = 32,
+    l2_kb:         u32 = 512,
+    l3_kb:         u32 = 16384,
+    pext_cyc:      f32 = 3.0,    // >10.0 on AMD Zen 1/2 microcoded PEXT cliff!
+    par_fork_us:   f32 = 6.0,    // empirical `par for` wakeup cost in microseconds
+    dram_gbps:     f32 = 20.0,   // all-core DRAM streaming bandwidth (GB/s)
+    is_intel:      u8  = 0,
+    has_avx2:      u8  = 1,
+    has_thp:       u8  = 0,
+    flags:         u8  = 0,      // METAL_FLAG_* presence mask (0 = defaults, file absent)
+    // Packed into the 28 previously unused `_pad` bytes (`53C-BENCH-REAVAL-RIVALS`, 0 B struct growth!):
+    c2c_ns:        f32 = 0.0,    // core-to-core CAS ping-pong latency (ns; ~80-98 Intel, ~246-298 Zen2 cross-CCX)
+    clock_cost_ns: f32 = 0.0,    // vDSO `clock_ns()` call cost (ns; >100 ns = slow clocksource alarm)
+    anon_huge_kib: u32 = 0,      // `/proc/meminfo` `AnonHugePages` (KiB)
+    thp_defrag:    u8  = 0,      // THP_DEFRAG_* enum code
+    env_flags:     u8  = 0,      // ENV_HYGIENE_* alarm bitmask
+    _pad1:         u16 = 0,
+    _pad2:         u32 = 0,
+    _pad3:         u64 = 0,
 }
 
 #assert sizeof<MetalCaps> == 64, "MetalCaps must fit exactly 1 64-byte cache line";
@@ -1268,6 +1435,18 @@ fn metal_caps(profile_path: const u8[:] = ".gfork/local/metal_profile.json") -> 
     if find_bytes(buf[..], "\"thp_mode\":\"always\"") >= 0 || find_bytes(buf[..], "\"thp_mode\":\"madvise\"") >= 0 {
         mc.has_thp = 1;
     }
+    let c2c, ok_c2c = parse_metal_f64(buf[..], "\"c2c_ns\":");
+    if ok_c2c && is_finite(c2c) && c2c > 0.0 && c2c <= 100000.0 {
+        mc.c2c_ns = c2c as! f32;
+        mc.flags |= METAL_FLAG_C2C;
+    }
+    let ah, ok_ah = parse_metal_f64(buf[..], "\"anon_huge_kib\":");
+    if ok_ah && is_finite(ah) && ah >= 0.0 && ah <= 4294967295.0 { mc.anon_huge_kib = ah as! u32; }
+    if find_bytes(buf[..], "\"thp_defrag\":\"never\"") >= 0 { mc.thp_defrag = THP_DEFRAG_NEVER; }
+    else if find_bytes(buf[..], "\"thp_defrag\":\"defer+madvise\"") >= 0 { mc.thp_defrag = THP_DEFRAG_DEFER_MADVISE; }
+    else if find_bytes(buf[..], "\"thp_defrag\":\"defer\"") >= 0 { mc.thp_defrag = THP_DEFRAG_DEFER; }
+    else if find_bytes(buf[..], "\"thp_defrag\":\"madvise\"") >= 0 { mc.thp_defrag = THP_DEFRAG_MADVISE; }
+    else if find_bytes(buf[..], "\"thp_defrag\":\"always\"") >= 0 { mc.thp_defrag = THP_DEFRAG_ALWAYS; }
     return mc;
 }
 
@@ -1432,8 +1611,8 @@ fn audit_scaling_pmu<F: fn(i64) -> u64>(n1: i64, n2: i64, max_exp: f64,
         i1_s.push(s1.instructions); i2_s.push(s2.instructions);
         t1_s.push(max(1, s1.elapsed_ns)); t2_s.push(max(1, s2.elapsed_ns));
     }
-    sort(i1_s[..]); sort(i2_s[..]);
-    sort(t1_s[..]); sort(t2_s[..]);
+    sort_simd::sort_i64(i1_s[..]); sort_simd::sort_i64(i2_s[..]);
+    sort_simd::sort_i64(t1_s[..]); sort_simd::sort_i64(t2_s[..]);
     let mid = k / 2;
     let m1 = if pmu_ok { max(1.0, i1_s[mid] as f64) } else { max(1.0, t1_s[mid] as f64) };
     let m2 = if pmu_ok { max(1.0, i2_s[mid] as f64) } else { max(1.0, t2_s[mid] as f64) };
@@ -1445,6 +1624,55 @@ fn audit_scaling_pmu<F: fn(i64) -> u64>(n1: i64, n2: i64, max_exp: f64,
         used_hw_pmu: pmu_ok, alloc_ops_n2: avg_alloc, sink: sink,
         passed: is_finite(ex) && ex <= max_exp && alloc_ok,
     };
+}
+
+// `53C-BENCH-REAVAL-RIVALS`: Deterministic `qiti`-style counter budget gate (`instructions`, `alloc_ops`, `branch_misses`).
+const BUDGET_FAIL_INSNS:      u8 = 1;
+const BUDGET_FAIL_ALLOCS:     u8 = 2;
+const BUDGET_FAIL_BR_MISSES:  u8 = 4;
+const BUDGET_FAIL_NO_HW_PMU:  u8 = 8;
+
+struct BudgetLimits {
+    max_instructions:  i64  = -1,
+    max_alloc_ops:     i64  = -1,
+    max_branch_misses: i64  = -1,
+    require_hw_pmu:    bool = false,
+}
+
+struct BudgetResult {
+    instructions:  i64  = 0,
+    alloc_ops:     i64  = 0,
+    branch_misses: i64  = 0,
+    hw_pmu_ok:     bool = false,
+    passed:        bool = true,
+    failed_mask:   u8   = 0,
+}
+
+pure fn check_budget(s: const PmuSample&, alloc_ops: i64, lim: BudgetLimits) -> BudgetResult {
+    var fmask: u8 = 0;
+    if lim.require_hw_pmu && !s.hw_pmu_ok { fmask |= BUDGET_FAIL_NO_HW_PMU; }
+    if s.hw_pmu_ok && lim.max_instructions >= 0 && s.instructions > lim.max_instructions { fmask |= BUDGET_FAIL_INSNS; }
+    if lim.max_alloc_ops >= 0 && alloc_ops > lim.max_alloc_ops { fmask |= BUDGET_FAIL_ALLOCS; }
+    if s.hw_pmu_ok && lim.max_branch_misses >= 0 && s.branch_misses > lim.max_branch_misses { fmask |= BUDGET_FAIL_BR_MISSES; }
+    return BudgetResult {
+        instructions:  if s.hw_pmu_ok { s.instructions } else { 0 },
+        alloc_ops:     alloc_ops,
+        branch_misses: if s.hw_pmu_ok { s.branch_misses } else { 0 },
+        hw_pmu_ok:     s.hw_pmu_ok,
+        passed:        fmask == 0,
+        failed_mask:   fmask,
+    };
+}
+
+fn assert_budget<F>(lim: BudgetLimits) -> BudgetResult {
+    let g = pmu_group_open();
+    defer { pmu_group_close(g); }
+    alloc_prof_reset();
+    pmu_group_begin(g);
+    F();
+    let s = pmu_group_end(g);
+    let aops = alloc_prof_ops();
+    return check_budget(s, aops, lim);
 }
 
 // ============================================================================
@@ -1544,6 +1772,33 @@ pure fn hdr_p99(h: const HdrHist&) -> i64 = hdr_percentile(h, 99.0);
 pure fn hdr_p999(h: const HdrHist&) -> i64 = hdr_percentile(h, 99.9);
 pure fn hdr_p9999(h: const HdrHist&) -> i64 = hdr_percentile(h, 99.99);
 
+// Zero-alloc two-sample Kolmogorov-Smirnov statistic `sup |F_a(x) - F_b(x)|` in `[0.0, 1.0]`.
+// Catches equal-mean bimodal timing mixtures where Welch |t| == 0.000!
+pure fn hdr_ks(a: const HdrHist&, b: const HdrHist&) -> f64 {
+    if a.total == 0 || b.total == 0 { return 0.0; }
+    let inv_a = 1.0 / (a.total as f64);
+    let inv_b = 1.0 / (b.total as f64);
+    var ca: u64 = 0;
+    var cb: u64 = 0;
+    var max_d: f64 = 0.0;
+    for i in 0..HDR_NUM_BUCKETS {
+        ca += a.counts[i];
+        cb += b.counts[i];
+        let diff = ca * inv_a - cb * inv_b;
+        let ad = if diff < 0.0 { -diff } else { diff };
+        if ad > max_d { max_d = ad; }
+    }
+    return max_d;
+}
+
+// Closed-form K-way fan-out tail predictor: `P(max_{1..K} X_i <= x) = F(x)^K` -> invert `p^(1/K)`.
+pure fn hdr_fanout_percentile(h: const HdrHist&, fanout_k: i64, p: f64) -> i64 {
+    if h.total == 0 || fanout_k <= 0 || !is_finite(p) || p <= 0.0 { return 0; }
+    if fanout_k == 1 { return hdr_percentile(h, p); }
+    let p_single = pow(clamp(p, 0.0, 100.0) / 100.0, 1.0 / fanout_k) * 100.0;
+    return hdr_percentile(h, p_single);
+}
+
 // Open-loop arrival-schedule pacer (`expected_ns = start_ns + seq * interval_ns`),
 // decoupling intended arrival times from server stalls so tail latency is measured honestly!
 struct OpenLoopPacer {
@@ -1569,11 +1824,16 @@ fn pacer_next_expected_ns(p: OpenLoopPacer&) -> i64 {
     return exp;
 }
 
-// Reads `/proc/self/status` context-switch counters on Linux (graceful zeros on non-Linux).
+// Reads `/proc/self/status` context switches AND `/proc/self/schedstat` (`cpu_time_ns`,
+// `runq_wait_ns`, `timeslices` — 1,932x SNR on Zen 2!) on Linux (graceful zeros on non-Linux).
 struct ProcSchedStats {
-    vol_csw:   i64  = 0,
-    invol_csw: i64  = 0,
-    ok:        bool = false,
+    vol_csw:      i64  = 0,
+    invol_csw:    i64  = 0,
+    cpu_time_ns:  i64  = 0,
+    runq_wait_ns: i64  = 0,
+    timeslices:   i64  = 0,
+    schedstat_ok: bool = false,
+    ok:           bool = false,
 }
 
 fn parse_proc_status_i64(buf: const u8[:], key: const u8[:]) -> i64, bool {
@@ -1587,26 +1847,382 @@ fn parse_proc_status_i64(buf: const u8[:], key: const u8[:]) -> i64, bool {
     return parse_int(buf[s..i]);
 }
 
-fn proc_sched_stats() -> ProcSchedStats {
-    if TARGET_OS != "linux" { return ProcSchedStats {}; }
-    var buf: u8[>..] = [];
-    if !read_file("/proc/self/status", buf) { return ProcSchedStats {}; }
-    let v, okv = parse_proc_status_i64(buf[..], "voluntary_ctxt_switches:");
-    let iv, okiv = parse_proc_status_i64(buf[..], "nonvoluntary_ctxt_switches:");
-    return ProcSchedStats { vol_csw: v, invol_csw: iv, ok: okv || okiv };
+pure fn parse_schedstat_3i64(buf: const u8[:]) -> i64, i64, i64, bool {
+    var vals: i64[3] = [0, 0, 0];
+    var vi: i64 = 0;
+    var i: i64 = 0;
+    while i < buf.len && vi < 3 {
+        while i < buf.len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r') { i += 1; }
+        let s = i;
+        while i < buf.len && buf[i] >= '0' && buf[i] <= '9' { i += 1; }
+        if i <= s { break; }
+        let v, ok = parse_int(buf[s..i]);
+        if !ok { return 0, 0, 0, false; }
+        vals[vi] = v;
+        vi += 1;
+    }
+    return vals[0], vals[1], vals[2], vi == 3;
 }
 
-// Storage & io_uring amplification report (`write_amp`, `bytes/fsync`, `sqes/syscall`).
+fn proc_sched_stats() -> ProcSchedStats {
+    if TARGET_OS != "linux" { return ProcSchedStats {}; }
+    var out = ProcSchedStats {};
+    var buf: u8[>..] = [];
+    if read_file("/proc/self/status", buf) {
+        let v, okv = parse_proc_status_i64(buf[..], "voluntary_ctxt_switches:");
+        let iv, okiv = parse_proc_status_i64(buf[..], "nonvoluntary_ctxt_switches:");
+        out.vol_csw = v;
+        out.invol_csw = iv;
+        out.ok = okv || okiv;
+    }
+    buf.clear();
+    if read_file("/proc/self/schedstat", buf) {
+        let ct, rw, ts, oks = parse_schedstat_3i64(buf[..]);
+        if oks {
+            out.cpu_time_ns = ct;
+            out.runq_wait_ns = rw;
+            out.timeslices = ts;
+            out.schedstat_ok = true;
+            out.ok = true;
+        }
+    }
+    return out;
+}
+
+pure fn proc_sched_delta(a: const ProcSchedStats&, b: const ProcSchedStats&) -> ProcSchedStats {
+    return ProcSchedStats {
+        vol_csw:      if b.vol_csw >= a.vol_csw { b.vol_csw - a.vol_csw } else { 0 },
+        invol_csw:    if b.invol_csw >= a.invol_csw { b.invol_csw - a.invol_csw } else { 0 },
+        cpu_time_ns:  if b.cpu_time_ns >= a.cpu_time_ns { b.cpu_time_ns - a.cpu_time_ns } else { 0 },
+        runq_wait_ns: if b.runq_wait_ns >= a.runq_wait_ns { b.runq_wait_ns - a.runq_wait_ns } else { 0 },
+        timeslices:   if b.timeslices >= a.timeslices { b.timeslices - a.timeslices } else { 0 },
+        schedstat_ok: a.schedstat_ok && b.schedstat_ok,
+        ok:           a.ok && b.ok,
+    };
+}
+
+pure fn runq_sat_pct(d: const ProcSchedStats&, wall_ns: i64) -> f64 {
+    if !d.schedstat_ok || wall_ns <= 0 { return 0.0; }
+    return ((d.runq_wait_ns as f64) / wall_ns) * 100.0;
+}
+
+// Coarse 0%-hot-tax on-CPU ratio using `proc_cpu_ticks` (10 ms ticks; NEVER `CLOCK_THREAD_CPUTIME_ID`!).
+pure fn on_cpu_ratio(c0: const CpuTicks&, c1: const CpuTicks&, wall_ns: i64) -> f64 {
+    if !c0.ok || !c1.ok || wall_ns <= 0 { return 0.0; }
+    let du = if c1.utime >= c0.utime { c1.utime - c0.utime } else { 0 };
+    let ds = if c1.stime >= c0.stime { c1.stime - c0.stime } else { 0 };
+    let cpu_ns = ((du + ds) as f64) * 10000000.0; // 1 tick = 10 ms = 1e7 ns
+    return clamp(cpu_ns / wall_ns, 0.0, 1024.0);
+}
+
+// `53C-BENCH-REAVAL-RIVALS`: Unprivileged Host & Container Environment Audit (`prof::env_audit`).
+// Checks Linux PSI (`/proc/pressure/{cpu,io,memory}`), cgroup CFS throttling (`/sys/fs/cgroup/cpu.stat`),
+// clocksource (`xen`/`hpet` alarm), scaling governor (`powersave` alarm), & vDSO `clock_ns()` cost (`>100 ns` alarm).
+const ENV_HYGIENE_PSI_CONTENDED:   u8 = 1;
+const ENV_HYGIENE_CGROUP_THROTTLE: u8 = 2;
+const ENV_HYGIENE_SLOW_CLOCKSRC:   u8 = 4;
+const ENV_HYGIENE_SLOW_CLOCK_NS:   u8 = 8;
+const ENV_HYGIENE_POWERSAVE_GOV:   u8 = 16;
+
+struct EnvAudit {
+    psi_cpu_avg10:     f64  = 0.0,
+    psi_io_avg10:      f64  = 0.0,
+    psi_mem_avg10:     f64  = 0.0,
+    cgroup_throttled:  i64  = 0,
+    cgroup_throt_usec: i64  = 0,
+    clock_cost_ns:     f64  = 0.0,
+    slow_clocksource:  bool = false,
+    powersave_gov:     bool = false,
+    hygiene_flags:     u8   = 0,
+    clean:             bool = true,
+}
+
+fn parse_psi_avg10(path: const u8[:]) -> f64 {
+    var buf: u8[>..] = [];
+    if !read_file(path, buf) { return 0.0; }
+    let p = find_bytes(buf[..], "avg10=");
+    if p < 0 { return 0.0; }
+    let s = p + 6;
+    var e = s;
+    while e < buf.len && ((buf[e] >= '0' && buf[e] <= '9') || buf[e] == '.') { e += 1; }
+    if e <= s { return 0.0; }
+    let v, ok = parse_flt(buf[s..e]);
+    return if ok && is_finite(v) && v >= 0.0 { v } else { 0.0 };
+}
+
+fn parse_kv_i64_line(buf: const u8[:], key: const u8[:]) -> i64 {
+    let p = find_bytes(buf, key);
+    if p < 0 { return 0; }
+    var i = p + key.len;
+    while i < buf.len && (buf[i] == ' ' || buf[i] == '\t') { i += 1; }
+    let s = i;
+    while i < buf.len && buf[i] >= '0' && buf[i] <= '9' { i += 1; }
+    if i <= s { return 0; }
+    let v, ok = parse_int(buf[s..i]);
+    return if ok && v >= 0 { v } else { 0 };
+}
+
+fn env_audit() -> EnvAudit {
+    var ea = EnvAudit {};
+    // 1. Cross-OS vDSO `clock_ns()` cost probe (1024 calls, <0.2 ms; >100 ns = slow non-vDSO/syscall clock!).
+    let t0 = clock_ns();
+    var sink: i64 = 0;
+    for _ in 0..1024 { sink ^= clock_ns(); }
+    let dt = clock_ns() - t0;
+    black_box(sink);
+    ea.clock_cost_ns = if dt > 0 { dt / 1024.0 } else { 0.0 };
+    if ea.clock_cost_ns > 100.0 { ea.hygiene_flags |= ENV_HYGIENE_SLOW_CLOCK_NS; }
+
+    if TARGET_OS == "linux" {
+        ea.psi_cpu_avg10 = parse_psi_avg10("/proc/pressure/cpu");
+        ea.psi_io_avg10  = parse_psi_avg10("/proc/pressure/io");
+        ea.psi_mem_avg10 = parse_psi_avg10("/proc/pressure/memory");
+        if ea.psi_cpu_avg10 > 2.0 || ea.psi_io_avg10 > 5.0 || ea.psi_mem_avg10 > 2.0 {
+            ea.hygiene_flags |= ENV_HYGIENE_PSI_CONTENDED;
+        }
+        var cstat: u8[>..] = [];
+        if read_file("/sys/fs/cgroup/cpu.stat", cstat) {
+            ea.cgroup_throttled = parse_kv_i64_line(cstat[..], "nr_throttled");
+            ea.cgroup_throt_usec = parse_kv_i64_line(cstat[..], "throttled_usec");
+            if ea.cgroup_throttled > 0 { ea.hygiene_flags |= ENV_HYGIENE_CGROUP_THROTTLE; }
+        }
+        var cs: u8[>..] = [];
+        if read_file("/sys/devices/system/clocksource/clocksource0/current_clocksource", cs) {
+            let ct = trim(cs[..]);
+            if ct.len > 0 && ct != "tsc" && ct != "hyperv_tsc_page" && ct != "kvm-clock" && ct != "arch_sys_counter" {
+                ea.slow_clocksource = true;
+                ea.hygiene_flags |= ENV_HYGIENE_SLOW_CLOCKSRC;
+            }
+        }
+        var gov: u8[>..] = [];
+        if read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", gov) {
+            if trim(gov[..]) == "powersave" {
+                ea.powersave_gov = true;
+                ea.hygiene_flags |= ENV_HYGIENE_POWERSAVE_GOV;
+            }
+        }
+    }
+    ea.clean = ea.hygiene_flags == 0;
+    return ea;
+}
+
+// Storage & io_uring amplification report (`write_amp`, `read_amp`, `space_amp`, `bytes/fsync`, `sqes/syscall`).
 struct IoAmpReport {
     write_amp:        f64 = 0.0,
+    read_amp:         f64 = 0.0,
+    space_amp:        f64 = 0.0,
     bytes_per_fsync:  f64 = 0.0,
     sqes_per_syscall: f64 = 0.0,
 }
 
 pure fn io_amp_report(logical_bytes: i64, write_bytes: i64, fsyncs: i64,
-                      sqes: i64 = 0, syscalls: i64 = 0) -> IoAmpReport {
+                      sqes: i64 = 0, syscalls: i64 = 0,
+                      read_bytes: i64 = 0, disk_bytes: i64 = 0) -> IoAmpReport {
     let wa = if logical_bytes > 0 { (write_bytes as f64) / logical_bytes } else { 0.0 };
+    let ra = if logical_bytes > 0 && read_bytes > 0 { (read_bytes as f64) / logical_bytes } else { 0.0 };
+    let sa = if logical_bytes > 0 && disk_bytes > 0 { (disk_bytes as f64) / logical_bytes } else { 0.0 };
     let bpf = if fsyncs > 0 { (write_bytes as f64) / fsyncs } else { 0.0 };
     let sps = if syscalls > 0 { (sqes as f64) / syscalls } else { 0.0 };
-    return IoAmpReport { write_amp: wa, bytes_per_fsync: bpf, sqes_per_syscall: sps };
+    return IoAmpReport {
+        write_amp: wa, read_amp: ra, space_amp: sa,
+        bytes_per_fsync: bpf, sqes_per_syscall: sps,
+    };
+}
+
+// ============================================================================
+// 53C-CROSS-PILLAR-TRANSPLANTS (T5): Paired Anti-Noise `--confirm-rounds 3/5/9`
+// + `IdleGate` + `effective_cores` / `parallel_batches` Verification.
+// ============================================================================
+struct IdleGateCfg {
+    max_load_per_cpu: f64 = 0.75,
+    max_runq_sat_pct: f64 = 5.0,
+    max_jitter_ratio: f64 = 2.0,
+    max_wait_ms:      i64 = 2000,
+    poll_ms:          i64 = 50,
+}
+
+struct IdleGateResult {
+    quiet:        bool = true,
+    load_1m:      f64  = 0.0,
+    runq_sat_pct: f64  = 0.0,
+    jitter_ratio: f64  = 1.0,
+    waits:        i64  = 0,
+}
+
+fn read_linux_load1m() -> f64, bool {
+    if TARGET_OS != "linux" { return 0.0, false; }
+    var buf: u8[>..] = [];
+    if !read_file("/proc/loadavg", buf) { return 0.0, false; }
+    var i: i64 = 0;
+    while i < buf.len && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\n' { i += 1; }
+    if i <= 0 { return 0.0, false; }
+    return parse_flt(buf[..i]);
+}
+
+fn idle_gate_check(cfg: IdleGateCfg = IdleGateCfg {}) -> IdleGateResult {
+    let wait_ms = if cfg.max_wait_ms <= 0 { 0 } else if cfg.max_wait_ms > 600000 { 600000 } else { cfg.max_wait_ms };
+    let deadline = clock_ns() + wait_ms * 1000000;
+    let mc = metal_caps();
+    let eff_cpus: f64 = if mc.vcpus > 0 { mc.vcpus } else { 1.0 };
+    var waits: i64 = 0;
+    var res = IdleGateResult {};
+    loop {
+        let s0 = proc_sched_stats();
+        // Cross-OS 8-slice spin jitter probe (`black_box`-anchored so `-O3` never folds it,
+        // and 4096 iters so each slice clears 100 ns Win32 QPC tick quantization).
+        var min_dt: i64 = 9223372036854775807;
+        var max_dt: i64 = 0;
+        let t_all0 = clock_ns();
+        for _ in 0..8 {
+            let t0 = clock_ns();
+            var acc: u64 = black_box(0x9e3779b97f4a7c15);
+            for _ in 0..4096 { acc = (acc ^ (acc >> 13)) * 0xbf58476d1ce4e5b9; }
+            let _ = black_box(acc);
+            let dt = clock_ns() - t0;
+            if dt > 0 && dt < min_dt { min_dt = dt; }
+            if dt > max_dt { max_dt = dt; }
+        }
+        let wall = clock_ns() - t_all0;
+        let s1 = proc_sched_stats();
+        let sd = proc_sched_delta(s0, s1);
+        let rq = runq_sat_pct(sd, wall);
+        let l1, has_l1 = read_linux_load1m();
+        let jr = if max_dt > 0 && min_dt > 0 && min_dt < 9223372036854775807 { (max_dt as f64) / min_dt } else { 1.0 };
+        let load_ok = !has_l1 || (l1 / eff_cpus) <= cfg.max_load_per_cpu;
+        let rq_ok = !sd.schedstat_ok || rq <= cfg.max_runq_sat_pct;
+        let j_ok = jr <= cfg.max_jitter_ratio;
+        res = IdleGateResult {
+            quiet: load_ok && rq_ok && j_ok,
+            load_1m: l1,
+            runq_sat_pct: rq,
+            jitter_ratio: jr,
+            waits: waits,
+        };
+        if res.quiet || clock_ns() >= deadline { break; }
+        sleep_ms(if cfg.poll_ms > 0 { cfg.poll_ms } else { 25 });
+        waits += 1;
+    }
+    return res;
+}
+
+fn parse_confirm_rounds(av: const (const u8[:])[:], default_rounds: i64 = 3) -> i64 {
+    var out = default_rounds;
+    var val: u8[>..] = [];
+    var i: i64 = 0;
+    while i < av.len {
+        if match_cli_opt(av, i, "--confirm-rounds", val) {
+            let n, ok = parse_int(val[..]);
+            if ok && n >= 1 {
+                if n <= 3 { out = 3; }
+                else if n <= 5 { out = 5; }
+                else { out = 9; }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+struct PairedConfirmCfg {
+    confirm_rounds:       i64  = 3,
+    max_regress_pct:      f64  = 3.0,
+    use_idle_gate:        bool = false,
+    min_effective_cores:  f64  = 0.0,
+    min_parallel_batches: i64  = 0,
+}
+
+struct PairedConfirmResult {
+    rounds:           i64  = 0,
+    base_med_ns:      f64  = 0.0,
+    cand_med_ns:      f64  = 0.0,
+    median_ratio:     f64  = 1.0,
+    cand_wins:        i64  = 0,
+    base_wins:        i64  = 0,
+    confirmed:        bool = false,
+    regressed:        bool = false,
+    effective_cores:  f64  = 0.0,
+    parallel_batches: i64  = 0,
+    idle_ok:          bool = true,
+}
+
+// Trailing block `F(is_cand: bool)` runs baseline when `false` and candidate when `true`.
+fn paired_confirm<F>(cfg: PairedConfirmCfg = PairedConfirmCfg {},
+                     parallel_batches: i64 = 0) -> PairedConfirmResult {
+    var res = PairedConfirmResult { parallel_batches: parallel_batches };
+    if cfg.use_idle_gate {
+        let ig = idle_gate_check();
+        res.idle_ok = ig.quiet;
+    }
+    var n_rounds = cfg.confirm_rounds;
+    if n_rounds < 1 { n_rounds = 3; }
+    if n_rounds > 15 { n_rounds = 15; }
+    res.rounds = n_rounds;
+    // Warmup both arms once before interleaved AB/BA measurement.
+    F(false);
+    F(true);
+    var base_ns: f64[15] = [0.0; 15];
+    var cand_ns: f64[15] = [0.0; 15];
+    var ratios: f64[15] = [1.0; 15];
+    let my_pid = pid();
+    // Sample process CPU ticks (`10 ms` OS jiffies) across the candidate arm to avoid slow-baseline dilution.
+    var cand_ticks: i64 = 0;
+    var cand_wall_ns: i64 = 0;
+    var ticks_ok = true;
+    for r in 0..n_rounds {
+        var tb: i64 = 0;
+        var tc: i64 = 0;
+        if (r & 1) == 0 {
+            let t0 = clock_ns(); F(false); tb = clock_ns() - t0;
+            let c0 = proc_cpu_ticks(my_pid);
+            let t1 = clock_ns(); F(true); tc = clock_ns() - t1;
+            let c1 = proc_cpu_ticks(my_pid);
+            if c0.ok && c1.ok && (c1.utime + c1.stime) >= (c0.utime + c0.stime) {
+                cand_ticks += (c1.utime + c1.stime) - (c0.utime + c0.stime);
+                cand_wall_ns += tc;
+            } else { ticks_ok = false; }
+        } else {
+            let c0 = proc_cpu_ticks(my_pid);
+            let t1 = clock_ns(); F(true); tc = clock_ns() - t1;
+            let c1 = proc_cpu_ticks(my_pid);
+            if c0.ok && c1.ok && (c1.utime + c1.stime) >= (c0.utime + c0.stime) {
+                cand_ticks += (c1.utime + c1.stime) - (c0.utime + c0.stime);
+                cand_wall_ns += tc;
+            } else { ticks_ok = false; }
+            let t0 = clock_ns(); F(false); tb = clock_ns() - t0;
+        }
+        let bf = if tb > 0 { tb as f64 } else { 1.0 };
+        let cf = if tc > 0 { tc as f64 } else { 1.0 };
+        base_ns[r] = bf;
+        cand_ns[r] = cf;
+        ratios[r] = cf / bf;
+        if cf < bf { res.cand_wins += 1; } else if bf < cf { res.base_wins += 1; }
+    }
+    if ticks_ok && cand_wall_ns > 0 && cand_ticks >= 0 {
+        res.effective_cores = (cand_ticks * 0.01) / (cand_wall_ns / 1e9);
+    }
+    // Insertion sort all 3 fixed arrays (0 heap allocs) to extract medians.
+    for i in 1..n_rounds {
+        let vb = base_ns[i]; var jb = i;
+        while jb > 0 && base_ns[jb - 1] > vb { base_ns[jb] = base_ns[jb - 1]; jb -= 1; }
+        base_ns[jb] = vb;
+        let vc = cand_ns[i]; var jc = i;
+        while jc > 0 && cand_ns[jc - 1] > vc { cand_ns[jc] = cand_ns[jc - 1]; jc -= 1; }
+        cand_ns[jc] = vc;
+        let vr = ratios[i]; var jr = i;
+        while jr > 0 && ratios[jr - 1] > vr { ratios[jr] = ratios[jr - 1]; jr -= 1; }
+        ratios[jr] = vr;
+    }
+    let mid = n_rounds >> 1;
+    res.base_med_ns = base_ns[mid];
+    res.cand_med_ns = cand_ns[mid];
+    res.median_ratio = ratios[mid];
+    let maj = (n_rounds >> 1) + 1;
+    let valid_thresh = is_finite(cfg.max_regress_pct) && cfg.max_regress_pct >= 0.0;
+    let thresh = if valid_thresh { 1.0 + (cfg.max_regress_pct / 100.0) } else { 1.0 };
+    res.regressed = !valid_thresh || (res.median_ratio > thresh && res.base_wins >= maj);
+    let cores_ok = cfg.min_effective_cores <= 0.0 || res.effective_cores >= cfg.min_effective_cores;
+    let par_ok = cfg.min_parallel_batches <= 0 || parallel_batches >= cfg.min_parallel_batches;
+    res.confirmed = valid_thresh && !res.regressed && res.idle_ok && cores_ok && par_ok;
+    return res;
 }

@@ -78,6 +78,8 @@ GOOSE_IMPL Val TypeCheck::CheckCall(Call *c, TypeExpr *expected) {
     Saved<bool> forward(callforwarding, c == multidestnode);
     DestScope ds(*this, Dest {});
     SlotScope ss(*this, false);
+    // A clause is a built-in check even where the program overloads assert.
+    if (c->req) return CheckBuiltin(c, *LookupBuiltin("assert"), c->args, nullptr);
     // A coroutine's call, restated by an earlier check of it (CheckCoroCall).
     if (c->lowered) {
         auto lit = Is<StructLit>(Is<VarDecl>(c->lowered->stmts[0])->inits[0]);
@@ -134,7 +136,7 @@ GOOSE_IMPL Val TypeCheck::CheckNamedCall(Call *c, Ident *id, TypeExpr *expected)
                              bd ? &nomatch : nullptr, expected);
         if (!nomatch) return v;
         RewindFlow(entry);
-        // take and replace are for linear values (docs/design/ownership.md):
+        // take and replace are for linear values (§5.5):
         // any other call of a user function of the name is that function's
         // to judge.
         if ((bd->kind == B_TAKE || bd->kind == B_REPLACE) &&
@@ -237,7 +239,7 @@ GOOSE_IMPL FnValBind TypeCheck::LocalFnValue(const vector<SFunction *> &fns, FnS
     FnValBind fb;
     fb.named = fns[0];
     fb.env = env;
-    if (fns.size() > 1) fb.set = &*localfnsets.insert(fns).first;
+    if (fns.size() > 1) fb.set = &*fnsets.insert(fns).first;
     return fb;
 }
 
@@ -674,9 +676,13 @@ GOOSE_IMPL void TypeCheck::RecheckArgs(Call *c, vector<SFunction *> &cands, Matc
             Warn(argnodes[i], cat("redundant &: ", ExprStr(Is<Unary>(argnodes[i])->child),
                                   " is passed by reference without it (§4.1)"));
         if (!waits) {
+            auto fi = (int)frames.size() - 1;
+            auto calls = frames[fi].cyclecalls;
             if (i < mi.nwritten) CheckArg(argnodes[i], mi.paramtypes[i]);
             else InParamDefault(c, mi, denv, i,
                                 [&]() { CheckArg(argnodes[i], mi.paramtypes[i]); });
+            CheckCycleInit(mi.paramtypes[i], cat("parameter ", p.name, " of ", mi.sf->name), fi,
+                           calls);
         }
         // A by-value non-fixed-size parameter takes a copy of its
         // argument (§4.1), a temporary of the statement whatever the
@@ -895,6 +901,11 @@ GOOSE_IMPL bool TypeCheck::SameMatch(MatchInfo &a, MatchInfo &b) {
 GOOSE_IMPL void TypeCheck::JudgeCallCasts(vector<SFunction *> &cands, MatchInfo &best,
                                       vector<Node *> &argnodes, vector<Val> &argvals,
                                       const function<bool(vector<Val> &)> &resolves) {
+    if (castalts.empty()) return;
+    auto any = false;
+    for (size_t i = 0; i < best.nwritten && i < argnodes.size(); i++)
+        if (castalts.count(argnodes[i])) { any = true; break; }
+    if (!any) return;
     auto without = [&](const vector<size_t> &deleted) {
         auto trial = argvals;
         for (auto i : deleted) {
@@ -1170,7 +1181,7 @@ GOOSE_IMPL TypeExpr *TypeCheck::UnifyArgRaw(TypeExpr *pt, Val &av,
     };
     if (av.isnull) {
         auto ct = own();
-        if (!ct || HasGenerics(ct) || !IsOptional(ct)) return nullptr;
+        if (!ct || HasGenerics(ct) || (!IsOptional(ct) && !IsIndexOpt(ct))) return nullptr;
         tier = std::max(tier, 2);
         return ct;
     }
@@ -1882,8 +1893,7 @@ GOOSE_IMPL bool TypeCheck::HasView(Val &av, TypeExpr *pt, int reach, SFunction *
         if (!held.Exact()) return false;
         av.held.TakeAlts(held);
         av.held.writable = true;
-        av.held.byteview = r->contentbyteview ||
-                           (r->heldholder && r->heldholder->contentbyteview);
+        av.held.byteview = HoldsByteView(r, pt->ref->sub);
         av.hasheld = true;
     }
     return true;
@@ -1921,7 +1931,9 @@ GOOSE_IMPL bool TypeCheck::KeepsClasses(FnSpec *spec, vector<RootArg> &args,
         if (a.unknown) continue;
         auto isrs = IsRefOrSlice(spec->argtypes[i]);
         if ((isrs && k.writable && !a.writable) || (k.reusable && a.reusable != k.reusable) ||
-            (a.byteview && !k.byteview))
+            (a.byteview && !k.byteview) ||
+            !std::includes(k.bytefields.begin(), k.bytefields.end(), a.bytefields.begin(),
+                           a.bytefields.end()))
             return false;
         if (a.growshrink && (!k.growshrink || (k.slotread && !a.slotread) ||
                              (!k.gsvia && (a.gsvia || !TypeArgsEq(k.gselems, a.gselems)))))
@@ -2034,6 +2046,9 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
     // The entries given a class so far, each with the root it was given for.
     vector<pair<RootArg *, VarDef *>> members;
     auto classify = [&](RootArg &ra, VarDef *r) {
+        // Only bounded, by the globals: a byte view may be of any of them,
+        // whatever its type says, so in the body it is no static data.
+        if (!r && ra.byteview && !ra.exact && !ra.unknown) r = AnyGlobal();
         if (!r) {
             ra.cls = 0;
             return;
@@ -2123,10 +2138,21 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
         // byte view where a slice variable it names holds one.
         ra.byteview = argvals[i].byteview ||
                       (pt->kind == TY_REF && pt->ref->sub->kind == TY_SLICE &&
-                       ar.Any([](const RootAlt &a) {
-                           return a.root && a.root->type && IsRefOrSlice(a.root->type) &&
-                                  a.root->ref.byteview;
+                       ar.Any([&](const RootAlt &a) {
+                           return ByteViewIn(a.root) || (IsBoundVar(a.root) && a.root->ref.byteview);
                        }));
+        // A view may have been stored since the reference was bound, also
+        // where the reference is in a holder passed by value.
+        if (hasbyteviews && !ra.unknown && (holder || HoldsPlainRef(pointee))) {
+            ra.byteview = ra.byteview || LeadsToByteView(ar, holder ? pt : pointee);
+            auto si = ra.byteview && pt->kind == TY_REF && pointee->kind == TY_STRUCT
+                          ? GetStructInst(pointee) : nullptr;
+            for (size_t f = 0; si && si->st->isroot && f < si->ftypes.size(); f++) {
+                auto ft = si->ftypes[f];
+                if (ft && ReachesU8(ft) && LeadsToByteView(ProjectRoots(ar, pointee, (int)f), ft))
+                    ra.bytefields.push_back((int)f);
+            }
+        }
         if (ra.exact) ra.pool = PoolOf(r);
         ra.colidx = (pt->kind == TY_SLICE && ra.exact && !ra.byteview) ? argvals[i].colidx : -1;
         classify(ra, r);
@@ -2234,10 +2260,15 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
         for (; s; s = s->lexparent) if (s == p) return true;
         return false;
     };
+    // Whether argument i brings a reference to a growable array, itself or in
+    // a holder, whose class stands for that array too.
     auto fat = [&](size_t i) {
-        auto pt = mi.paramtypes[i];
-        return argroots[i] && pt->kind == TY_REF && pt->ref->lenstorage < 0 &&
-               (ClassOf(pt->ref->sub) == SC_RESIZABLE || ClassOf(pt->ref->sub) == SC_ROOT);
+        if (!argroots[i]) return false;
+        vector<TypeExpr *> pointees;
+        RefPointees(mi.paramtypes[i], pointees);
+        return any_of(pointees.begin(), pointees.end(), [&](TypeExpr *t) {
+            return ClassOf(t) == SC_RESIZABLE || ClassOf(t) == SC_ROOT;
+        });
     };
     FnSpec *owner = nullptr;
     auto external = false;
@@ -2262,6 +2293,22 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
                                 (!owner || (!external && r->ownerspec && within(r->ownerspec, owner)));
         }
     }
+    // What the arguments are for FnSpec::openargs, made for the first
+    // specialization that has those and again once a join may have added to
+    // what one holds (EnvUnchanged).
+    vector<OpenArg> openargs;
+    auto sameopenargs = [&](const FnSpec *spec) {
+        if (spec->openargs.empty()) return true;
+        if (openargs.empty()) openargs = OpenArgsOf(argvals);
+        return openargs == spec->openargs;
+    };
+    set<VarDef *> joined;
+    auto envunchanged = [&](const FnSpec *spec) {
+        auto n = joined.size();
+        auto same = EnvUnchanged(spec, joined);
+        if (joined.size() != n) openargs.clear();
+        return same;
+    };
     for (auto spec : SpecsOf(sf)) {
         // A reuse would merge an exemplar's call into what the real calls
         // agreed on (CheckExemplars).
@@ -2274,7 +2321,7 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
         // with what it reads then. A failed one read what it read before
         // its check was cut short, which decides nothing.
         if (!spec->inprogress && !spec->stale && !spec->failed &&
-            (spec->storesout || !EnvUnchanged(spec)))
+            (spec->storesout || !sameopenargs(spec) || !envunchanged(spec)))
             continue;
         // One the last round of its cycle did not reach has no record that
         // settled (CheckSpecBody): a call after the cycle is checked anew.
@@ -2322,10 +2369,10 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
         // its old return types and roots, even when its own arguments are
         // identical (a parameterless helper returning a literal, for example).
         auto needsok = true;
-        for (auto target : spec->needs) {
+        for (auto &need : spec->neednames) {
             for (auto i = (int)frames.size() - 1; i >= 0; i--) {
-                if (frames[i].sf != target->sf || frames[i].isfunval) continue;
-                needsok &= frames[i].spec == target;
+                if (frames[i].isfunval || !need.Names(frames[i].sf)) continue;
+                needsok &= frames[i].spec == need.target;
                 break;
             }
         }
@@ -2407,7 +2454,7 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
     for (auto s : SpecsOf(sf)) nested += s->inprogress;
     if (nested >= MAXNESTEDSPECS) {
         string inst;
-        DumpInstance(inst, sf, mi.paramtypes, mi.litparams, mi.bindings, mi.fnvals);
+        DumpInstance(ast, inst, sf, mi.paramtypes, mi.litparams, mi.bindings, mi.fnvals);
         Error(callnode, cat("instantiating ", inst, " would put more than ", MAXNESTEDSPECS,
                             " specializations of ", sf->qname, " in progress on this call path: "
                             "a recursive call must reach a finite set of instantiations (§7.8)"));
@@ -2435,12 +2482,12 @@ GOOSE_IMPL FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argval
 // Only the callee's lexical environment is shared; ordinary caller locals
 // are separate from a non-nested function. Globals are always shared.
 GOOSE_IMPL vector<VarDef *> TypeCheck::NarrowedOptionals(const MatchInfo &mi) {
-    if (narrowedglobals.empty() && !mi.env && mi.fnvals.empty()) return {};
+    if (narrowedglobals.empty() && !mi.env && !mi.sf->isnested && mi.fnvals.empty()) return {};
     vector<VarDef *> out;
     set<VarDef *> seenvars;
     set<FnSpec *> seenenvs;
     auto optional = [](VarDef *v) {
-        return v->narrowed && v->type && v->type->kind == TY_REF && v->type->ref->optional;
+        return v->narrowed && v->type && (IsOptional(v->type) || IsIndexOpt(v->type));
     };
     auto add = [&](VarDef *v) {
         if (optional(v) && seenvars.insert(v).second) out.push_back(v);
@@ -2474,6 +2521,7 @@ GOOSE_IMPL EnvRead TypeCheck::EnvReadOf(VarDef *vd) {
 // first and took it over as that (NoteCalleeEnvReads); what the body then
 // does to it follows from that.
 GOOSE_IMPL void TypeCheck::NoteEnvRead(VarDef *vd) {
+    JoinOpenStores(vd);
     auto spec = CurRealFrame().spec;
     if (!spec || vd->isglobal || vd->ownerspec == spec) return;
     for (auto &r : spec->envreads) if (r.var == vd) return;
@@ -2508,9 +2556,14 @@ GOOSE_IMPL bool TypeCheck::EnvIs(const VarDef *vd, const EnvRead &r) {
 }
 
 // Whether each variable the body read outside its activation is as it was
-// then, so its check stands for a call now.
-GOOSE_IMPL bool TypeCheck::EnvUnchanged(const FnSpec *spec) {
-    for (auto &r : spec->envreads) if (!EnvIs(r.var, r)) return false;
+// then, so its check stands for a call now. What the calls open around this
+// one have stored there by now counts, as it does where the body reads it:
+// `joined` are the variables whose records have those already.
+GOOSE_IMPL bool TypeCheck::EnvUnchanged(const FnSpec *spec, set<VarDef *> &joined) {
+    for (auto &r : spec->envreads) {
+        if (joined.insert(r.var).second) JoinOpenStores(r.var);
+        if (!EnvIs(r.var, r)) return false;
+    }
     return true;
 }
 
@@ -2543,7 +2596,7 @@ GOOSE_IMPL void TypeCheck::ReplayEnvExits(FnSpec *spec) {
         v->refrootknown = x.refrootknown;
         v->ref = x.ref;
         v->contents = x.contents;
-        v->contentbyteview = x.contentbyteview;
+        if (x.contentbyteview) NoteByteViewIn(v);
         v->slotref = v->slotref || x.slotref;
         NoteFact(v);
     }
@@ -3275,25 +3328,26 @@ GOOSE_IMPL string TypeCheck::CycleStoreError(VarDef *root, const string &more) {
 // spec's `return from` target t on one call path that reaches spec, of n
 // entries, outermost first: step(i) is a (function, specialization) pair,
 // with no function for a function value's body, which `from` cannot name.
-// The innermost call of t's function on it must be t (§7.9), and every
-// specialization after it lies between them, needing t as well.
+// The innermost call on it of a function the return names must be t (§7.9),
+// and every specialization after it lies between them, needing t as well.
 template<typename F>
-void TypeCheck::NeedOnPath(FnSpec *spec, FnSpec *t, Node *at, int n, F step) {
+void TypeCheck::NeedOnPath(FnSpec *spec, FnSpec::Need need, Node *at, int n, F step) {
+    auto t = need.target;
     auto found = n - 1;
-    while (found >= 0 && step(found).first != t->sf) found--;
+    while (found >= 0 && !need.Names(step(found).first)) found--;
     if (found < 0)
         Error(at, cat("call to ", spec->sf->name, " requires an enclosing call of ", t->sf->name,
                       " (it does `return ... from ", t->sf->name, "`)"));
     if (step(found).second != t)
         Error(at, "recursive call changes the enclosing specialization of a long-distance return");
-    for (auto i = found + 1; i < n; i++) AddNeed(step(i).second, t);
+    for (auto i = found + 1; i < n; i++) AddNeed(step(i).second, need);
 }
 
 // `return from` targets recorded by a callee must be live on every
 // compile-time call path (§7.9); cached reuse re-validates here.
 GOOSE_IMPL void TypeCheck::ValidateNeeds(FnSpec *spec, Node *callnode) {
-    for (auto t : spec->needs)
-        NeedOnPath(spec, t, callnode, (int)frames.size(), [&](int i) {
+    for (size_t k = 0; k < spec->neednames.size(); k++)
+        NeedOnPath(spec, spec->neednames[k], callnode, (int)frames.size(), [&](int i) {
             return pair<SFunction *, FnSpec *>(frames[i].isfunval ? nullptr : frames[i].sf,
                                                frames[i].spec);
         });
@@ -3303,10 +3357,13 @@ GOOSE_IMPL void TypeCheck::ValidateNeeds(FnSpec *spec, Node *callnode) {
 // it by before the target was known. The target needs nothing of itself: a
 // function value's body the target's own body calls stands on a path as the
 // target's specialization, which the return lands in.
-GOOSE_IMPL void TypeCheck::AddNeed(FnSpec *s, FnSpec *t) {
-    if (!s || s == t || !s->needs.insert(t).second) return;
+GOOSE_IMPL void TypeCheck::AddNeed(FnSpec *s, FnSpec::Need need) {
+    if (!s || s == need.target) return;
+    if (find(s->neednames.begin(), s->neednames.end(), need) != s->neednames.end()) return;
+    s->needs.insert(need.target);
+    s->neednames.push_back(need);
     for (auto &e : s->neededges)
-        NeedOnPath(s, t, e.first, (int)e.second.size(), [&](int i) { return e.second[i]; });
+        NeedOnPath(s, need, e.first, (int)e.second.size(), [&](int i) { return e.second[i]; });
 }
 
 // A fixed-size value C takes by value (§7.10): a scalar, bool, or a flat
@@ -3389,9 +3446,11 @@ GOOSE_IMPL bool IsCKeyword(string_view n) {
 GOOSE_IMPL void TypeCheck::CheckExternSpec(FnSpec *spec) {
     auto sf = spec->sf;
     auto simd_pure = ast.StdlibFile(sf->line.fileidx) && sf->dylib.empty() &&
-                     (sf->cname.rfind("gs_v32_", 0) == 0 || sf->cname.rfind("gs_v16_", 0) == 0) &&
-                     sf->cname != "gs_v32_store_nt";
-    if (!sf->ispure && !simd_pure) spec->effects |= E_EXTERN;
+                     (((sf->cname.rfind("gs_v32_", 0) == 0 || sf->cname.rfind("gs_v16_", 0) == 0) &&
+                       sf->cname != "gs_v32_store_nt") ||
+                      sf->cname == "gs_add_carry" || sf->cname == "gs_sub_borrow" ||
+                      sf->cname == "gs_mul_wide");
+    if (!sf->ispure && !simd_pure) spec->effects |= sf->texteffects |= E_EXTERN;
     if (ast.packages[ast.filepkg[sf->line.fileidx]].main_thread_only)
         spec->effects |= E_MAIN_THREAD;
     if (!sf->generics.empty())
@@ -3626,7 +3685,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBody(FnSpec *spec, vector<Val> *argvals, Lin
     if (spec->sf->iscoro)
         Error(callline, cat(spec->sf->name, " is a coro fn, which is called by name from "
                             "another coro fn's body, or started with the literal ",
-                            spec->sf->name, " { ... } (coroutines.md 4.2)"));
+                            spec->sf->name, " { ... } (§7.16)"));
     struct RoundScope {
         TypeCheck &tc;
         RoundScope(TypeCheck &t) : tc(t) { tc.cyclerounds.push_back({ tc.CurDepth(), false }); }
@@ -3770,6 +3829,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
     if (sf->isextern) { CheckExternSpec(spec); return; }
     spec->record.eventstart = storeevents.size();
     spec->envreads.clear();
+    spec->openargs.clear();
     // A cycle's rounds keep the parameters' identity, as they keep the
     // class roots: the records name them.
     auto oldparams = std::move(spec->params);
@@ -3906,7 +3966,9 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
                 // that storage. Whether it is the array some *other* class names is a
                 // different question, and only ra.exact answers it.
                 vd->ref.Set(classroots[ra.cls], true, nullptr, ra.slotread);
-                classroots[ra.cls]->contentbyteview |= ra.byteview;
+                if (ra.byteview) NoteByteViewIn(classroots[ra.cls], false);
+                for (auto field : ra.bytefields)
+                    NoteByteViewIn(RootComponent(classroots[ra.cls], pt->ref->sub, field), false);
             }
             vd->refrootknown = true;
             vd->ref.writable = ra.writable;
@@ -3945,7 +4007,12 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
                 exactrefs[ra.cls] = false;
                 cr = classroots[ra.cls];
             }
-            vd->contentbyteview = ra.byteview;
+            if (ra.byteview) {
+                NoteByteViewIn(vd, false);
+                // A field reached through a stored root reference takes its
+                // mark from the class the holder leads to (ByteViewIn).
+                NoteByteViewIn(cr, false);
+            }
             // A returned holder maps back at the call site through it, and a
             // read-back out of the parameter, or out of anything its contents
             // were copied into, is bounded by it (RootCandidates).
@@ -3963,6 +4030,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
         auto component = RootComponent(parent, t, ra.ownerfield);
         auto old = classroots[ra.cls];
         classroots[ra.cls] = component;
+        if (old->contentbyteview) NoteByteViewIn(component, false);
         for (auto p : spec->params)
             for (auto &a : p->ref.alts) if (a.root == old) a.root = component;
     }
@@ -4007,7 +4075,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
             ReachedThroughRefs(pt->ref->sub, rv->classreach);
             rv->poolclass = false;
             if (!va.pool) rv->classpool = nullptr;
-            rv->contentbyteview |= va.byteview;
+            if (va.byteview) NoteByteViewIn(rv, false);
             if (pt->ref->sub->kind == TY_SLICE || !va.heldexact)
                 exactrefs[va.cls] = false;
             vr = rv;
@@ -4019,6 +4087,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
         auto h = saved;
         if (h) *h = VarDef {};
         else h = saved = ast.NewVarDef();
+        h->viewof = slot;
         h->name = sf->params[i].name;
         h->type = pt->ref->sub;
         h->line = sf->line;
@@ -4029,7 +4098,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
         if (holder) {
             if (va.unknown) h->contents.SetUnknown();
             else h->contents.Set(vr, va.heldexact);
-            h->contentbyteview = va.byteview;
+            if (va.byteview) NoteByteViewIn(h, false);
             continue;
         }
         if (va.unknown) h->ref.SetUnknown();
@@ -4096,6 +4165,7 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
         }
         spec->retsknown = true;
     }
+    if (sf->promise && spec->promises.empty()) CheckPromise(spec);
     // A cycle's later rounds check the same clone again, as a loop's passes
     // do a body: what a round rewrote in it (an inserted &, a function value
     // an argument yielded) is what the next round reads, and the function
@@ -4242,6 +4312,28 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
     spec->rounds++;
 }
 
+// The `ensures` clause of spec's function (§7.18), checked among its
+// parameters, with its results under the names the signature gives them.
+GOOSE_IMPL void TypeCheck::CheckPromise(FnSpec *spec) {
+    auto sf = spec->sf;
+    PushScope(SK_BLOCK);
+    spec->results.clear();
+    for (size_t i = 0; i < spec->rets.size(); i++) {
+        auto name = sf->ResultNameOf(i);
+        spec->results.push_back(name.empty() ? nullptr
+                                             : NewVar(name, spec->rets[i], sf->retnames[i].line, false));
+        if (auto v = spec->results.back()) v->isresult = v->assigned = v->maybeassigned = true;
+    }
+    EachConjunct(sf->promise, [&](Node *written) {
+        auto req = ast.NewRequirement({ sf, written });
+        auto cond = written->Clone(ast);
+        CheckCond(cond);
+        CheckRequirement(req, cond, spec);
+        spec->promises.push_back({ req, cond });
+    });
+    PopScope();
+}
+
 // A local a function returns is built at the result's destination, so that
 // returning it costs nothing (§7.3), unless another return stands in the way
 // (NamedResultOf): then it is built on a stack of its own and copied, which
@@ -4347,8 +4439,11 @@ GOOSE_IMPL void TypeCheck::RecordReturn(FnSpec *tspec, vector<Val> &vals, Node *
 // anything else is itself. A view the storage of the parameter's class held
 // is one the storage an argument names exactly holds, which for a class of
 // the caller's is a view that class's storage held (RootAlt::classread).
+// `stored`: the callee's stores are the caller's by now (ApplyCalleeStores),
+// so where that storage is a holder of the activation's, its record says
+// which views it held at any time in the call (HeldViewsAt).
 GOOSE_IMPL Val TypeCheck::RetAltVal(FnSpec *spec, const RootAlt &alt, vector<Val> &argvals,
-                                TypeExpr *t, Node *at) {
+                                TypeExpr *t, Node *at, bool stored) {
     Val m;
     m.type = t;
     m.Set(alt.root, alt.exact, alt.from, alt.slotread);
@@ -4378,11 +4473,25 @@ GOOSE_IMPL Val TypeCheck::RetAltVal(FnSpec *spec, const RootAlt &alt, vector<Val
         if (alt.classread)
             for (size_t k = 0; k < x.alts.size(); k++)
                 x.alts[k].classread = ar.alts[k].exact && IsClassRoot(ar.alts[k].root);
+        if (stored && alt.classread) {
+            Roots views;
+            views.unknown = x.unknown;
+            for (size_t k = 0; k < x.alts.size(); k++)
+                if (!HeldViewsAt(ar.alts[k], t, views)) views.Add(x.alts[k]);
+            x.TakeAlts(views);
+        }
+        // A result the callee loaded out of storage is as writable as the
+        // slots it came out of, not as the path to the argument (§9.5), and
+        // the callee's record says how writable that is (RetRoot::writable).
+        // That it is a byte view may be on record only here.
+        auto loaded = !alt.exact;
+        x.byteview = loaded && (alt.classread ? ReachesU8(t) && HoldsByteView(ar, t)
+                                              : LeadsToByteView(ar, t));
         // The argument itself, or a view of it, where the result is no load
         // out of a slot.
         x.freshview = (view ? a.held.freshview : IsRefOrSlice(spec->argtypes[p]) && a.freshview) &&
                       !alt.slotread;
-        x.writable = view ? a.held.writable : a.writable;
+        x.writable = loaded || (view ? a.held.writable : a.writable);
         v = first ? x : MergeVals(v, true, x, true, at, true);
         first = false;
         if (!spec->inprogress) break;
@@ -4405,6 +4514,9 @@ GOOSE_IMPL Val TypeCheck::CallResult(Call *c, FnSpec *spec, vector<Val> &argvals
             RetRoot none;
             auto &ri = rec && i < rec->retroots.size() ? rec->retroots[i] : none;
             auto backedge = spec->inprogress;
+            // The stores of a cycle's members are on record only once its
+            // rounds settle.
+            auto recursive = backedge || spec->incycle || spec->sf->isrec;
             if (holder && !backedge && ri.heldparam >= 0 &&
                        ri.heldparam < (int)argvals.size()) {
                 // The holder argument handed back: what it held, each where it
@@ -4415,7 +4527,7 @@ GOOSE_IMPL Val TypeCheck::CallResult(Call *c, FnSpec *spec, vector<Val> &argvals
                 // Each root a return gives, merged as branches are (§9.2).
                 auto first = true;
                 for (auto &alt : ri.alts.alts) {
-                    auto m = RetAltVal(spec, alt, argvals, v.type, c);
+                    auto m = RetAltVal(spec, alt, argvals, v.type, c, !recursive);
                     v = first ? m : MergeVals(v, true, m, true, c, true);
                     first = false;
                 }
@@ -4557,14 +4669,15 @@ GOOSE_IMPL void TypeCheck::CheckReturn(Return *r) {
     // compile-time path; a plain return inside a function value exits the
     // lexically enclosing named function (§7.6, §7.9).
     auto tf = -1;
+    vector<SFunction *> targets;
     if (!r->from.empty()) {
         // `f` resolves in this function's definition context: a nested
         // function in scope, else the overload set the name reaches from
-        // here (docs/design/namespaces.md). The target is the innermost
+        // here (spec §11.1). The target is the innermost
         // enclosing call of any of those declarations, so an unrelated
         // function sharing the leaf name cannot catch the return.
         FnSpec *env = nullptr;
-        auto targets = LookupLocalFns(r->from, env);
+        targets = LookupLocalFns(r->from, env);
         if (targets.empty()) targets = ast.LookupFunctions(r->from, r->ns);
         if (targets.empty()) Error(r, cat("return from ", r->from, ": unknown function"));
         for (auto i = (int)frames.size() - 1; i >= 1 && tf < 0; i--) {
@@ -4595,10 +4708,16 @@ GOOSE_IMPL void TypeCheck::CheckReturn(Return *r) {
         CheckCoroReturn(r, tf);
         return;
     }
+    if (frames[tf].sf->promise && tf + 1 < (int)frames.size())
+        Error(r, cat("this return leaves ", frames[tf].sf->name, " from inside ",
+                     frames.back().isfunval ? "a block it passes" : "a function it calls",
+                     ", where what its ensures clause says is not proven (§7.18)"));
     auto tspec = frames[tf].spec;
     r->target = frames[tf].sf;
     r->targetspec = tspec;
-    for (auto i = tf + 1; i < (int)frames.size(); i++) AddNeed(frames[i].spec, tspec);
+    if (targets.empty()) targets.push_back(r->target);
+    FnSpec::Need need { tspec, &*fnsets.insert(targets).first };
+    for (auto i = tf + 1; i < (int)frames.size(); i++) AddNeed(frames[i].spec, need);
     // Values.
     vector<Val> vals;
     auto expectone = [&](size_t i) -> TypeExpr * {
@@ -4874,7 +4993,10 @@ GOOSE_IMPL Val TypeCheck::CheckFunValCall(Call *c, const FnValBind &fb, TypeExpr
             auto byref = argvals[i].storagebranches && ptypes[i]->kind == TY_REF;
             if (!byref) RefCopyWarnings(argvals[i]);
             auto viewed = ViewedWhole(c->args[i], argvals[i], ptypes[i]);
+            auto fi = (int)frames.size() - 1;
+            auto calls = frames[fi].cyclecalls;
             auto v = CheckArg(c->args[i], ptypes[i]);
+            CheckCycleInit(ptypes[i], cat("parameter ", params[i].name, " of a block"), fi, calls);
             // A control construct whose branches this bound by reference, or
             // viewed whole, is that reference or slice, rooted where its
             // branches are, and a [] a view of its temporary.
@@ -4894,6 +5016,7 @@ GOOSE_IMPL Val TypeCheck::CheckFunValCall(Call *c, const FnValBind &fb, TypeExpr
     Frame f;
     f.sf = writer;
     f.spec = CurRealFrame().spec;
+    if (f.spec) f.spec->blocks.insert(fv);
     f.lexspec = env;
     f.lexframe = fb.env ? LexFrame(fb.env) : 0;
     f.scopebase = (int)scopes.size();

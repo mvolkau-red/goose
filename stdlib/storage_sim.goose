@@ -64,11 +64,17 @@ root struct DirectIoRing {
     stash_dlens:  i64[>..] = [],
     stash_data:   u8[>..]  = [],
     // CP-203: 4 non-atomic per-ring I/O telemetry counters (owned by single ring thread).
-    stat_writes:      i64 = 0,
-    stat_write_bytes: i64 = 0,
-    stat_fsyncs:      i64 = 0,
-    stat_fsync_ns:    i64 = 0,
+    stat_writes:      i64  = 0,
+    stat_write_bytes: i64  = 0,
+    stat_fsyncs:      i64  = 0,
+    stat_fsync_ns:    i64  = 0,
+    // M2 fsyncgate fail-closed latch: once a write/fsync returns EIO, subsequent writes/fsyncs
+    // fail closed with EIO until explicit recovery (`direct_reset_poison` / reopen) because Linux
+    // clears page-cache writeback error flags after the first failed fsync.
+    io_poisoned:      bool = false,
 }
+
+fn direct_reset_poison(d: DirectIoRing&) { d.io_poisoned = false; }
 
 fn direct_reset_stats(d: DirectIoRing&) {
     d.stat_writes = 0;
@@ -103,6 +109,7 @@ pure fn round_up_sector(n: i64) -> i64 {
 }
 
 fn direct_close(d: DirectIoRing&) {
+    d.io_poisoned = false;
     if d.ring_h >= 0 && d.fd >= 0 {
         let _ = io_ring::register_file_fd(d.ring_h, -1);
     }
@@ -267,6 +274,7 @@ fn direct_read_block(d: DirectIoRing&, offset: i64, len: i64, out: u8[>..]&) -> 
 
 fn direct_write_block(d: DirectIoRing&, offset: i64, data: const u8[:]) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     if !direct_aligned(d, offset, data.len) { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
     var dummy: u8[>..] = [];
     var total: i64 = 0;
@@ -276,10 +284,12 @@ fn direct_write_block(d: DirectIoRing&, offset: i64, data: const u8[:]) -> IoRes
         let tag = d.next_tag;
         d.next_tag += 1;
         if !io_ring::submit_file_write(d.ring_h, d.fd, offset + total, data[total..total + chunk], tag) {
+            d.io_poisoned = true;
             return IoResult { status: IoStatus.Eio, bytes: -1 };
         }
         let r = direct_wait_tag(d, io_ring::EV_FILE_WRITE, tag, dummy, false);
         if !io_ok(r) || r.bytes <= 0 {
+            d.io_poisoned = true;
             return IoResult { status: IoStatus.Eio, bytes: if r.bytes < 0 { r.bytes } else { -1 } };
         }
         total += r.bytes;
@@ -291,10 +301,12 @@ fn direct_write_block(d: DirectIoRing&, offset: i64, data: const u8[:]) -> IoRes
 
 fn direct_fsync(d: DirectIoRing&, datasync: bool = true) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     let tag = d.next_tag;
     d.next_tag += 1;
     let t0 = clock_ns();
     if !io_ring::submit_file_fsync(d.ring_h, d.fd, datasync, tag) {
+        d.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     var dummy: u8[>..] = [];
@@ -303,6 +315,8 @@ fn direct_fsync(d: DirectIoRing&, datasync: bool = true) -> IoResult {
         d.stat_fsyncs += 1;
         let dt = clock_ns() - t0;
         if dt > 0 { d.stat_fsync_ns += dt; }
+    } else if r.status == IoStatus.Eio {
+        d.io_poisoned = true;
     }
     return r;
 }
@@ -310,6 +324,7 @@ fn direct_fsync(d: DirectIoRing&, datasync: bool = true) -> IoResult {
 // Linked single-syscall `WRITE_FIXED -> FDATASYNC` for `<= d.max_io_bytes` aligned blocks (Linux `IOSQE_IO_LINK`).
 fn direct_write_sync(d: DirectIoRing&, offset: i64, data: const u8[:], datasync: bool = true) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     if !direct_aligned(d, offset, data.len) { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
     if data.len > d.max_io_bytes {
         // Stage 39A: Pipeline 1-4 MiB multi-page WAL writes across zero-alloc stack waves + 1 `fsync`!
@@ -351,12 +366,14 @@ fn direct_write_sync(d: DirectIoRing&, offset: i64, data: const u8[:], datasync:
     d.next_tag += 2;
     let t_fs0 = clock_ns();
     if !io_ring::submit_file_write_sync(d.ring_h, d.fd, offset, data, datasync, wtag, ftag) {
+        d.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     var dummy: u8[>..] = [];
     let wr = direct_wait_tag(d, io_ring::EV_FILE_WRITE, wtag, dummy, false);
     let fr = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, ftag, dummy, false);
     if !io_ok(wr) || wr.bytes != data.len || !io_ok(fr) {
+        d.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     d.stat_writes += 1;
@@ -372,6 +389,7 @@ fn direct_write_sync(d: DirectIoRing&, offset: i64, data: const u8[:], datasync:
 // `fdatasync` execute concurrently (`1.47x` speedup vs serial)!
 fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:], datasync: bool = true) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     if !direct_aligned(d, offset, data.len) { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
     if data.len > d.max_io_bytes {
         let step = if d.align > 0 && d.max_io_bytes >= d.align {
@@ -407,13 +425,14 @@ fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:]
         d.next_tag += 1;
         let t_fs0 = clock_ns();
         if !io_ring::submit_file_fsync(d.ring_h, d.fd, datasync, ftag) {
+            d.io_poisoned = true;
             return IoResult { status: IoStatus.Eio, bytes: -1 };
         }
         let _ = io_ring::submit_now(d.ring_h);
         F();
         var dummy: u8[>..] = [];
         let fr = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, ftag, dummy, false);
-        if !io_ok(fr) { return fr; }
+        if !io_ok(fr) { d.io_poisoned = true; return fr; }
         d.stat_fsyncs += 1;
         let dt_fs = clock_ns() - t_fs0;
         if dt_fs > 0 { d.stat_fsync_ns += dt_fs; }
@@ -424,6 +443,7 @@ fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:]
     d.next_tag += 2;
     let t_fs0 = clock_ns();
     if !io_ring::submit_file_write_sync(d.ring_h, d.fd, offset, data, datasync, wtag, ftag) {
+        d.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     let _ = io_ring::submit_now(d.ring_h);
@@ -432,6 +452,7 @@ fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:]
     let wr = direct_wait_tag(d, io_ring::EV_FILE_WRITE, wtag, dummy, false);
     let fr = direct_wait_tag(d, io_ring::EV_FILE_FSYNC, ftag, dummy, false);
     if !io_ok(wr) || wr.bytes != data.len || !io_ok(fr) {
+        d.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     d.stat_writes += 1;
@@ -448,6 +469,7 @@ fn direct_write_sync_overlap<F>(d: DirectIoRing&, offset: i64, data: const u8[:]
 fn direct_write_batch(d: DirectIoRing&, offsets: const i64[:], data: const u8[:],
                       data_offs: const i64[:], lens: const i64[:]) -> IoResult {
     if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if d.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     let n = offsets.len;
     if data_offs.len != n || lens.len != n { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     if n == 0 { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
@@ -493,6 +515,7 @@ fn direct_write_batch(d: DirectIoRing&, offsets: const i64[:], data: const u8[:]
             }
         }
         if submitted < batch || done < submitted || any_err {
+            d.io_poisoned = true;
             return IoResult { status: IoStatus.Eio, bytes: -1 };
         }
         d.stat_writes += submitted;
@@ -546,7 +569,6 @@ fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:]
     out.resize(total_need, 0);
     let sub_n = sub_lens.len;
     let cap = if d.batch_cap > 0 { d.batch_cap } else { 1 };
-    var scratch: u8[>..] = [];
     var total_got: i64 = 0;
     var base: i64 = 0;
     while base < sub_n {
@@ -575,16 +597,17 @@ fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:]
                     let bid = d.ev_aux[k];
                     let res = d.ev_lens[k];
                     if res > 0 && bid >= 0 {
-                        scratch.clear();
+                        // `53C-IO-READ-PIPELINE`: 1-copy direct from registered `fslab` via `rx_view` (no intermediate `scratch`!).
                         let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
-                        let got = io_ring::consume_into(lease, scratch);
-                        if got != sub_lens[idx] {
+                        let view = io_ring::rx_view(lease);
+                        if view.len != sub_lens[idx] {
                             any_err = true;
                         } else {
                             let dst_off = sub_d_offs[idx];
-                            out[dst_off..dst_off + got].copy_from(scratch[..got]);
-                            total_got += got;
+                            out[dst_off..dst_off + view.len].copy_from(view);
+                            total_got += view.len;
                         }
+                        io_ring::release(lease);
                     } else {
                         if bid >= 0 {
                             let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
@@ -605,6 +628,247 @@ fn direct_read_batch(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:]
         base += batch;
     }
     return IoResult { status: IoStatus.Ok, bytes: total_got };
+}
+
+fn direct_pipe_submit(d: DirectIoRing&, t0: i64, sub_f_offs: const i64[:], sub_lens: const i64[:],
+                      assigned_sub_end: i64, cap: i64, next_sub: i64&, inflight_sqes: i64&) -> bool {
+    var pushed: i64 = 0;
+    while next_sub < assigned_sub_end && inflight_sqes < cap {
+        let tg = t0 + next_sub;
+        if !io_ring::submit_file_read(d.ring_h, d.fd, sub_f_offs[next_sub], sub_lens[next_sub], tg) {
+            if pushed > 0 { let _ = io_ring::submit_now(d.ring_h); }
+            return false;
+        }
+        next_sub += 1;
+        inflight_sqes += 1;
+        pushed += 1;
+    }
+    if pushed > 0 { let _ = io_ring::submit_now(d.ring_h); }
+    return true;
+}
+
+// Reaps any matching `[t0, t0 + next_sub)` CQEs that a re-entrant callback `F` stashed into `d.stash_*`.
+fn direct_pipe_reap_stash(d: DirectIoRing&, t0: i64, next_sub: i64, eff_qd: i64, stride: i64,
+                          sub_item: const i64[:], sub_d_offs: const i64[:], sub_lens: const i64[:],
+                          ring_buf: u8[>..]&, slot_rem: i64[8]&, slot_err: bool[8]&,
+                          inflight_sqes: i64&, copy_data: bool) {
+    if d.stash_kinds.len == 0 { return; }
+    var keep: i64 = 0;
+    for i in 0..d.stash_kinds.len {
+        let tg = d.stash_slots[i];
+        if d.stash_kinds[i] == io_ring::EV_FILE_READ && tg >= t0 && tg < t0 + next_sub {
+            if copy_data {
+                let sidx = tg - t0;
+                let sl = sub_item[sidx] % eff_qd;
+                let res = d.stash_lens[i];
+                let dlen = d.stash_dlens[i];
+                let doff = d.stash_doffs[i];
+                if res > 0 && dlen == sub_lens[sidx] && doff + dlen <= d.stash_data.len {
+                    let dst = sl * stride + sub_d_offs[sidx];
+                    ring_buf[dst..dst + dlen].copy_from(d.stash_data[doff..doff + dlen]);
+                } else {
+                    slot_err[sl] = true;
+                }
+                slot_rem[sl] -= 1;
+            }
+            inflight_sqes -= 1;
+        } else {
+            if keep != i {
+                d.stash_kinds[keep] = d.stash_kinds[i];
+                d.stash_slots[keep] = d.stash_slots[i];
+                d.stash_lens[keep]  = d.stash_lens[i];
+                d.stash_doffs[keep] = d.stash_doffs[i];
+                d.stash_dlens[keep] = d.stash_dlens[i];
+            }
+            keep += 1;
+        }
+    }
+    if keep < d.stash_kinds.len {
+        d.stash_kinds.resize(keep, 0);
+        d.stash_slots.resize(keep, 0);
+        d.stash_lens.resize(keep, 0);
+        d.stash_doffs.resize(keep, 0);
+        d.stash_dlens.resize(keep, 0);
+        if keep == 0 { d.stash_data.clear(); }
+    }
+}
+
+// `53C-IO-READ-PIPELINE`: QD=4 Cold NVMe Async Read Pipeline over `DirectIoRing`'s registered DMA `fslab`.
+// Pre-reserves monotonic tags (callback-reentrant safe + checks `d.stash_*`), submits up to `qd` items ahead
+// (clamped to `1..min(n, min(d.batch_cap, 8))` and `inflight_sqes <= d.batch_cap`), kicks `io_ring::submit_now`
+// BEFORE invoking `F(idx, data) -> bool` for true NVMe-DMA/CPU overlap, delivers items strictly in order `0..n-1`
+// (deferring per-slot errors to item delivery for exact `SimBlockDev` early-stop parity), supports multi-chunk
+// spans `> d.max_io_bytes`, and always drains all in-flight SQEs/fslab leases on early stop or error!
+fn direct_read_pipeline<F>(d: DirectIoRing&, offsets: const i64[:], lens: const i64[:],
+                           qd: i64 = 4) -> IoResult {
+    if d.ring_h < 0 || d.fd < 0 { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    let n = offsets.len;
+    if lens.len != n { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
+    if n == 0 { return IoResult { status: IoStatus.Ok, bytes: 0 }; }
+    let step = if d.direct {
+        if d.align <= 0 { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
+        (d.max_io_bytes / d.align) * d.align
+    } else {
+        d.max_io_bytes
+    };
+    if step <= 0 { return IoResult { status: IoStatus.Unaligned, bytes: 0 }; }
+
+    var item_sub_end: i64[>..] = [];
+    var item_sub_cnt: i64[>..] = [];
+    var sub_f_offs:   i64[>..] = [];
+    var sub_d_offs:   i64[>..] = [];
+    var sub_lens:     i64[>..] = [];
+    var sub_item:     i64[>..] = [];
+    var max_item_len: i64 = 0;
+    for i in 0..n {
+        if !direct_aligned(d, offsets[i], lens[i]) {
+            return IoResult { status: IoStatus.Unaligned, bytes: 0 };
+        }
+        let len_i = lens[i];
+        if len_i > 9223372036854775807 - offsets[i] {
+            return IoResult { status: IoStatus.OutOfBounds, bytes: 0 };
+        }
+        if len_i > max_item_len { max_item_len = len_i; }
+        let s0 = sub_lens.len;
+        var done_i: i64 = 0;
+        while done_i < len_i {
+            let rem = len_i - done_i;
+            let chunk = if rem > step { step } else { rem };
+            sub_f_offs.push(offsets[i] + done_i);
+            sub_d_offs.push(done_i);
+            sub_lens.push(chunk);
+            sub_item.push(i);
+            done_i += chunk;
+        }
+        item_sub_cnt.push(sub_lens.len - s0);
+        item_sub_end.push(sub_lens.len);
+    }
+    if sub_lens.len > 9223372036854775807 - d.next_tag {
+        return IoResult { status: IoStatus.OutOfBounds, bytes: 0 };
+    }
+
+    let cap = if d.batch_cap > 0 { d.batch_cap } else { 1 };
+    let eff_qd = clamp(qd, 1, min(n, min(cap, 8)));
+    let stride = if max_item_len > 0 { max_item_len } else { 1 };
+    if stride > 9223372036854775807 / eff_qd {
+        return IoResult { status: IoStatus.OutOfBounds, bytes: 0 };
+    }
+    var ring_buf: u8[>..] = [];
+    ring_buf.resize(eff_qd * stride, 0);
+    var slot_rem: i64[8]  = [0; 8];
+    var slot_err: bool[8] = [false; 8];
+
+    // Pre-reserve exact tag range `[t0, t0 + sub_lens.len)` so re-entrant I/O in `F` never collides!
+    let t0 = d.next_tag;
+    d.next_tag += sub_lens.len;
+    var next_item: i64 = 0;
+    var deliver_item: i64 = 0;
+    var assigned_sub_end: i64 = 0;
+    var next_sub: i64 = 0;
+    var inflight_sqes: i64 = 0;
+    var total_bytes: i64 = 0;
+    var any_err = false;
+    var stopped = false;
+
+    while deliver_item < n && !any_err && !stopped {
+        while next_item < n && (next_item - deliver_item) < eff_qd {
+            let sl = next_item % eff_qd;
+            slot_rem[sl] = item_sub_cnt[next_item];
+            slot_err[sl] = false;
+            assigned_sub_end = item_sub_end[next_item];
+            next_item += 1;
+        }
+        if !direct_pipe_submit(d, t0, sub_f_offs[..], sub_lens[..], assigned_sub_end, cap, next_sub, inflight_sqes) {
+            any_err = true;
+            break;
+        }
+
+        let head_sl = deliver_item % eff_qd;
+        while slot_rem[head_sl] > 0 && !any_err && !slot_err[head_sl] {
+            direct_pipe_reap_stash(d, t0, next_sub, eff_qd, stride, sub_item[..], sub_d_offs[..],
+                                   sub_lens[..], ring_buf, slot_rem, slot_err, inflight_sqes, true);
+            if slot_rem[head_sl] <= 0 || slot_err[head_sl] { break; }
+            if next_sub < assigned_sub_end && inflight_sqes < cap {
+                if !direct_pipe_submit(d, t0, sub_f_offs[..], sub_lens[..], assigned_sub_end, cap, next_sub, inflight_sqes) {
+                    any_err = true;
+                    break;
+                }
+            }
+            if inflight_sqes <= 0 { any_err = true; break; }
+            let evs = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
+            if evs <= 0 { any_err = true; break; }
+            for k in 0..evs {
+                if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_slots[k] >= t0 && d.ev_slots[k] < t0 + next_sub {
+                    let sidx = d.ev_slots[k] - t0;
+                    let sl = sub_item[sidx] % eff_qd;
+                    let bid = d.ev_aux[k];
+                    let res = d.ev_lens[k];
+                    if res > 0 && bid >= 0 {
+                        let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
+                        let view = io_ring::rx_view(lease);
+                        if view.len != sub_lens[sidx] {
+                            slot_err[sl] = true;
+                        } else {
+                            let dst = sl * stride + sub_d_offs[sidx];
+                            ring_buf[dst..dst + view.len].copy_from(view);
+                        }
+                        io_ring::release(lease);
+                    } else {
+                        if bid >= 0 {
+                            let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
+                            io_ring::release(lease);
+                        }
+                        slot_err[sl] = true;
+                    }
+                    slot_rem[sl] -= 1;
+                    inflight_sqes -= 1;
+                } else {
+                    direct_stash_cqe(d, d.ev_kinds[k], d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
+                }
+            }
+        }
+        if any_err || slot_err[head_sl] { any_err = true; break; }
+
+        // Top up any pending sub-chunks & kick `submit_now` (if pushed > 0) BEFORE invoking `F`!
+        if !direct_pipe_submit(d, t0, sub_f_offs[..], sub_lens[..], assigned_sub_end, cap, next_sub, inflight_sqes) {
+            any_err = true;
+            break;
+        }
+
+        let base_off = head_sl * stride;
+        let len_h = lens[deliver_item];
+        let keep_going = F(deliver_item, ring_buf[base_off..base_off + len_h]);
+        total_bytes += len_h;
+        deliver_item += 1;
+        if !keep_going { stopped = true; break; }
+    }
+
+    // Mandatory fail-safe drain: reap every already-submitted CQE (including stashed ones!) & release fslab leases!
+    direct_pipe_reap_stash(d, t0, next_sub, eff_qd, stride, sub_item[..], sub_d_offs[..],
+                           sub_lens[..], ring_buf, slot_rem, slot_err, inflight_sqes, false);
+    var drain_iters: i64 = 0;
+    while inflight_sqes > 0 && drain_iters < 1024 {
+        drain_iters += 1;
+        let evs = io_ring::wait(d.ring_h, d.ev_kinds, d.ev_slots, d.ev_gens, d.ev_aux, d.ev_lens, 5000);
+        if evs <= 0 { any_err = true; break; }
+        for k in 0..evs {
+            if d.ev_kinds[k] == io_ring::EV_FILE_READ && d.ev_slots[k] >= t0 && d.ev_slots[k] < t0 + next_sub {
+                let bid = d.ev_aux[k];
+                let res = d.ev_lens[k];
+                if bid >= 0 {
+                    let lease = io_ring::acquire_rx(d.ring_h, d.ev_slots[k], bid, res);
+                    io_ring::release(lease);
+                }
+                inflight_sqes -= 1;
+            } else {
+                direct_stash_cqe(d, d.ev_kinds[k], d.ev_slots[k], d.ev_aux[k], d.ev_lens[k]);
+            }
+        }
+    }
+    if any_err || inflight_sqes > 0 {
+        return IoResult { status: IoStatus.Eio, bytes: -1 };
+    }
+    return IoResult { status: IoStatus.Ok, bytes: total_bytes };
 }
 
 // Phase 48B: Per-Tenant Weighted DRR NVMe read wave over `DirectIoRing`.
@@ -650,19 +914,42 @@ fn direct_read_wave_drr(d: DirectIoRing&, tenant_ids: const u64[:],
     }
     out_starts.resize(n, 0);
     lat_ns_out.resize(n, 0);
-    var tmp: u8[>..] = [];
+    // Pipelined `direct_read_batch` slices in DRR priority order (fixes QD=64 -> QD=1 collapse!).
+    let wave_sz = clamp(d.batch_cap, 1, 64);
+    var b_offs: i64[>..] = [];
+    var b_lens: i64[>..] = [];
+    var b_buf:  u8[>..]  = [];
     var total_bytes: i64 = 0;
-    for step in 0..out_order.len {
-        let idx = out_order[step];
-        out_starts[idx] = out_buf.len;
-        let r = direct_read_block(d, offsets[idx], lens[idx], tmp);
+    var step: i64 = 0;
+    while step < out_order.len {
+        let take = min(wave_sz, out_order.len - step);
+        b_offs.clear();
+        b_lens.clear();
+        for k in 0..take {
+            let idx = out_order[step + k];
+            b_offs.push(offsets[idx]);
+            b_lens.push(lens[idx]);
+        }
+        let r = direct_read_batch(d, b_offs[..], b_lens[..], b_buf);
         if !io_ok(r) {
             out_buf.clear();
+            out_starts.clear();
+            out_order.clear();
+            lat_ns_out.clear();
             return r;
         }
-        out_buf.append(tmp[..]);
+        let wave_dt = time::mono_diff(time::clock_mono(clk), t0).ns;
+        let base_out = out_buf.len;
+        out_buf.append(b_buf[..]);
+        var rel: i64 = 0;
+        for k in 0..take {
+            let idx = out_order[step + k];
+            out_starts[idx] = base_out + rel;
+            rel += lens[idx];
+            lat_ns_out[idx] = wave_dt;
+        }
         total_bytes += r.bytes;
-        lat_ns_out[idx] = time::mono_diff(time::clock_mono(clk), t0).ns;
+        step += take;
     }
     return IoResult { status: IoStatus.Ok, bytes: total_bytes };
 }
@@ -715,6 +1002,7 @@ root struct SimBlockDev {
     n_sectors:        i64               = 0,
     align:            i64               = SECTOR_SIZE,
     open:             bool              = false,
+    io_poisoned:      bool              = false,
     dir_dirty:        bool              = false,
     file_vanished:    bool              = false,
     cfg:              FaultConfig       = FaultConfig { .. },
@@ -769,6 +1057,7 @@ fn sim_dev_init(dev: SimBlockDev&, capacity_bytes: i64, cfg: FaultConfig = Fault
     dev.n_sectors = nsec;
     dev.align = round_up_sector(align);
     dev.open = true;
+    dev.io_poisoned = false;
     dev.dir_dirty = created_new;
     dev.file_vanished = false;
     dev.cfg = cfg;
@@ -815,7 +1104,7 @@ fn sim_dev_init(dev: SimBlockDev&, capacity_bytes: i64, cfg: FaultConfig = Fault
 }
 
 fn sim_dev_close(dev: SimBlockDev&) { dev.open = false; }
-fn sim_dev_reopen(dev: SimBlockDev&) { dev.open = true; }
+fn sim_dev_reopen(dev: SimBlockDev&) { dev.open = true; dev.io_poisoned = false; }
 
 fn sim_dev_check_bounds(dev: const SimBlockDev&, offset: i64, len: i64) -> IoStatus {
     if !dev.open { return IoStatus.Closed; }
@@ -906,6 +1195,7 @@ fn sim_dev_write_block(dev: SimBlockDev&, s: sim::Sim&, offset: i64, data: const
         .Ok => {},
         _   => { return IoResult { status: st, bytes: 0 }; },
     };
+    if dev.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     dev.stat_writes += 1;
     sim_dev_advance_clock(dev, s, false, data.len);
 
@@ -1028,13 +1318,18 @@ fn sim_dev_vanish(dev: SimBlockDev&) {
     dev.pending_data.clear();
 }
 
+fn sim_dev_reset_poison(dev: SimBlockDev&) { dev.io_poisoned = false; }
+
 fn sim_dev_fsync(dev: SimBlockDev&, s: sim::Sim&, datasync: bool = true) -> IoResult {
     if !dev.open { return IoResult { status: IoStatus.Closed, bytes: 0 }; }
+    if dev.io_poisoned { return IoResult { status: IoStatus.Eio, bytes: -1 }; }
     dev.stat_fsyncs += 1;
     sim_dev_advance_clock(dev, s, true);
     if dev.cfg.fsync_eio_ppm > 0 && sim_roll(s, dev.cfg.fsync_eio_ppm) {
-        // fsyncgate (POSIX/Linux): failed fsync returns EIO and does NOT guarantee pending writes are durable!
+        // fsyncgate (POSIX/Linux): failed fsync returns EIO, latches io_poisoned fail-closed,
+        // and does NOT guarantee pending writes are durable!
         dev.stat_fsync_eios += 1;
+        dev.io_poisoned = true;
         return IoResult { status: IoStatus.Eio, bytes: -1 };
     }
     if dev.recording {
@@ -1114,6 +1409,7 @@ fn sim_dev_commit_torn_write(dev: SimBlockDev&, pw: PendingWrite, sector_mask: u
 //   - Unfsynced volatile writes may drop, survive out-of-order, or tear on 512 B boundaries (any write size!).
 fn sim_dev_crash(dev: SimBlockDev&, s: sim::Sim&) {
     dev.stat_crashes += 1;
+    dev.io_poisoned = false;
     if dev.dir_dirty && dev.cfg.drop_unfsynced_dir_create {
         sim_dev_vanish(dev);
         return;
@@ -1894,10 +2190,12 @@ fn ::obj_del(st: storage_sim::SimS3&, key: const u8[:]) -> bool {
     return true;
 }
 
-fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&) -> bool {
+fn sim_s3_list_impl(st: SimS3&, prefix: const u8[:], keys_out: u8[][>..]&,
+                    mtimes_out: i64[>..]&, want_mtimes: bool) -> bool {
     keys_out.clear();
-    if !storage_sim::sim_s3_advance_clock(st, false, 0) { return false; }
-    let stale = st.inject_stale_list || storage_sim::sim_s3_roll(st, st.faults.stale_list_ppm);
+    if want_mtimes { mtimes_out.clear(); }
+    if !sim_s3_advance_clock(st, false, 0) { return false; }
+    let stale = st.inject_stale_list || sim_s3_roll(st, st.faults.stale_list_ppm);
     st.inject_stale_list = false;
     var newest_idx: i64 = -1;
     var newest_ver: u64 = 0;
@@ -1907,10 +2205,7 @@ fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&
             if !e.alive { continue; }
             let k = st.arena[e.k_off..e.k_off + e.k_len];
             if k.len < prefix.len || k[..prefix.len] != prefix { continue; }
-            if e.etag_ver > newest_ver {
-                newest_ver = e.etag_ver;
-                newest_idx = i;
-            }
+            if e.etag_ver > newest_ver { newest_ver = e.etag_ver; newest_idx = i; }
         }
     }
     for i in 0..st.entries.len {
@@ -1920,17 +2215,55 @@ fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&
         if e.alive {
             if stale && i == newest_idx { continue; } // Stale LIST omits most recently written matching key!
             keys_out.push(str(k));
+            if want_mtimes { mtimes_out.push(e.last_modified_sec); }
         } else if stale {
             keys_out.push(str(k)); // Stale LIST resurrects recently deleted matching key!
+            if want_mtimes { mtimes_out.push(-1); }
         }
     }
     return true;
+}
+
+fn ::obj_list(st: storage_sim::SimS3&, prefix: const u8[:], keys_out: u8[][>..]&) -> bool {
+    var unused_m: i64[>..] = [];
+    return storage_sim::sim_s3_list_impl(st, prefix, keys_out, unused_m, false);
 }
 
 fn ::obj_mtime(st: storage_sim::SimS3&, key: const u8[:]) -> i64 {
     let idx = storage_sim::sim_s3_find(st, key);
     if idx < 0 { return -1; }
     return st.entries[idx].last_modified_sec;
+}
+
+// Single-pass list returning both keys & `last_modified_sec` (kills 10,000x per-key `obj_mtime` GC storm!).
+fn ::obj_list_mtimes(st: storage_sim::SimS3&, prefix: const u8[:],
+                     keys_out: u8[][>..]&, mtimes_out: i64[>..]&) -> bool {
+    return storage_sim::sim_s3_list_impl(st, prefix, keys_out, mtimes_out, true);
+}
+
+// Batched S3 `DeleteObjects` (<= 1000 keys/request, still honoring WORM Object Lock!).
+fn ::obj_del_batch(st: storage_sim::SimS3&, keys: const u8[][:]) -> i64 {
+    if keys.len == 0 { return 0; }
+    var deleted: i64 = 0;
+    var in_batch: i64 = 0;
+    for kv in keys {
+        if in_batch == 0 {
+            st.dels += 1;
+            if !storage_sim::sim_s3_advance_clock(st, true, 0) { return deleted; }
+        }
+        let idx = storage_sim::sim_s3_find(st, kv[..]);
+        if idx < 0 {
+            deleted += 1;
+        } else if storage_sim::sim_s3_is_worm_locked(st, idx) {
+            st.worm_rejected += 1;
+        } else {
+            st.entries[idx].alive = false;
+            deleted += 1;
+        }
+        in_batch += 1;
+        if in_batch >= 1000 { in_batch = 0; }
+    }
+    return deleted;
 }
 
 // ============================================================================

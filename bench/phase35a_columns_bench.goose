@@ -12,6 +12,7 @@ import gfork_columns;
 import parquet;
 import arrow_ipc;
 import search;
+import regex;
 
 @monoid(0)
 pure fn b_add_u64(a: u64, b: u64) -> u64 { return a + b; }
@@ -24,10 +25,10 @@ fn sum_u64_monoid_4x(xs: const u64[:]) -> u64 {
 }
 
 #noinline
-fn sum_u64_scalar_dep(xs: const u64[:]) -> u64 {
-    // Dependent non-commutative chain baseline (1x ILP latency-bound).
+fn sum_u64_scalar_plain(xs: const u64[:]) -> u64 {
+    // Identical `acc + x` addition without `@monoid` annotation (apples-to-apples!).
     var acc: u64 = 0;
-    for x in xs { acc = (acc * 3) ^ x; }
+    for x in xs { acc += x; }
     return acc;
 }
 
@@ -116,15 +117,17 @@ fn main() {
     print("sort_net_u32_N32   std::sort: ", r_n32_std.min_ns, " ns  |  sort_net_u32: ",
           r_n32_simd.min_ns, " ns  |  speedup: ", (r_n32_std.min_ns as f64) / r_n32_simd.min_ns, "x");
 
-    // 3. Auto 4x CPU ILP `@monoid` over 1M u64 (8 MiB)
+    // 3. Auto 4x CPU ILP `@monoid` vs identical plain `acc += x` over 1M u64 (8 MiB)
     let MN: i64 = 1048576;
     var mxs: u64[>..] = [];
     mxs.resize(MN, 0);
     for i in 0..MN { mxs[i] = (i as! u64) * 13 + 7; }
+    let exp_sum = sum_u64_scalar_plain(mxs[..]);
+    assert(exp_sum == sum_u64_monoid_4x(mxs[..]));
     var m_sink: u64 = 0;
-    let r_m_sc = prof::repeat_test(MN * 8, 16, 400, 200) { m_sink ^= sum_u64_scalar_dep(mxs[..]); };
+    let r_m_sc = prof::repeat_test(MN * 8, 16, 400, 200) { m_sink ^= sum_u64_scalar_plain(mxs[..]); };
     let r_m_4x = prof::repeat_test(MN * 8, 16, 400, 200) { m_sink ^= sum_u64_monoid_4x(mxs[..]); };
-    print("monoid_4x_ilp_1M   dep1x: ", r_m_sc.gb_per_sec, " GB/s  |  @monoid 4x: ",
+    print("monoid_4x_ilp_1M   plain_add: ", r_m_sc.gb_per_sec, " GB/s  |  @monoid 4x: ",
           r_m_4x.gb_per_sec, " GB/s  |  speedup: ", r_m_4x.gb_per_sec / r_m_sc.gb_per_sec, "x");
 
     // 4. GforkColumns 10,000,000-row (4,883 morsels) Filter + 8-Group GroupBy
@@ -173,6 +176,43 @@ fn main() {
     print("GforkColumns_10M_FilterGroupBy(128BSoA): ", r_soa_gb.min_ns / 1000000.0, " ms  (",
           r_soa_gb.gb_per_sec, " GB/s, ", TOTAL_ROWS / (r_soa_gb.min_ns / 1e9) / 1e6, " M rows/s)");
 
+    // 4b. `RawVarlen` Contiguous RG-Slab 2B Rare-Pair AVX2 Prefilter (`filter_str_contains` & `filter_str_regex`)
+    var stbl = gfork_columns::Table {};
+    gfork_columns::table_add_col(stbl, "msg", gfork_columns::ColType.Str, false);
+    var raw_rows: (const u8[:])[>..] = [];
+    var row_arena: u8[>..] = [];
+    var r_offs: i64[>..] = [];
+    var r_lens: i64[>..] = [];
+    for i in 0..RG {
+        let o0 = row_arena.len;
+        if (i % 100) == 17 {
+            format(row_arena, "2026-12-31T12:00:00Z ERROR shard=", i, " QUORUM_FENCE_BREACH code=E", i % 97);
+        } else {
+            format(row_arena, "2026-12-31T12:00:00Z INFO  shard=", i, " heartbeat_ok seq=", i * 13);
+        }
+        r_offs.push(o0);
+        r_lens.push(row_arena.len - o0);
+    }
+    for i in 0..RG { raw_rows.push(row_arena[r_offs[i]..r_offs[i] + r_lens[i]]); }
+    gfork_columns::push_rg_header(stbl, RG);
+    gfork_columns::append_str_chunk(stbl, raw_rows[..]);
+    let s_cm = stbl.chunks[0];
+    assert(s_cm.codec == gfork_columns::Codec.RawVarlen);
+    let re_fence = regex::compile("QUORUM_FENCE_BREACH code=E[0-9]+");
+    let m_c = gfork_columns::filter_str_contains(stbl, s_cm, "QUORUM_FENCE_BREACH");
+    let m_r = gfork_columns::filter_str_regex(stbl, s_cm, re_fence);
+    assert(gfork_columns::sel_count(m_c) == 21 && gfork_columns::sel_count(m_r) == 21);
+    let r_str_c = prof::repeat_test(row_arena.len, 32, 300, 1000) {
+        let mc = gfork_columns::filter_str_contains(stbl, s_cm, "QUORUM_FENCE_BREACH");
+        c_sink ^= gfork_columns::sel_count(mc);
+    };
+    let r_str_r = prof::repeat_test(row_arena.len, 32, 300, 1000) {
+        let mr = gfork_columns::filter_str_regex(stbl, s_cm, re_fence);
+        c_sink ^= gfork_columns::sel_count(mr);
+    };
+    print("RawVarlen_SlabPrefilter_2048 contains: ", r_str_c.gb_per_sec, " GB/s (", (r_str_c.min_ns as f64) / 1000.0,
+          " us)  |  regex(PrefixLit): ", r_str_r.gb_per_sec, " GB/s (", (r_str_r.min_ns as f64) / 1000.0, " us)");
+
     // 5. Parquet v2 (ZSTD) & Arrow IPC File throughput over 200k rows (3.2 MB raw)
     var io_t = gfork_columns::Table {};
     gfork_columns::table_add_col(io_t, "grp",    gfork_columns::ColType.U32, false);
@@ -192,8 +232,8 @@ fn main() {
         gfork_columns::append_f64_chunk(io_t, b_val[..]);
         io_rows += RG;
     }
-    var pq_bytes = parquet::write_table(io_t, true);
-    var ar_bytes = arrow_ipc::write_file(io_t, false);
+    let pq_bytes = parquet::write_table(io_t, true);
+    let ar_bytes = arrow_ipc::write_file(io_t, false);
     var tmp_t = gfork_columns::Table {};
     let r_pq_r = prof::repeat_test(io_rows * 16, 8, 500, 40) { assert(parquet::read_table(pq_bytes[..], tmp_t)); };
     let r_ar_r = prof::repeat_test(io_rows * 16, 8, 500, 40) { assert(arrow_ipc::read_file(ar_bytes[..], tmp_t)); };

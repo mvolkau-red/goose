@@ -739,3 +739,277 @@ fn mf_mobo_select_knee(st: const MfMoboState&, y0: const f64[:], y1: const f64[:
     }
     return best_i;
 }
+
+// ============================================================================
+// Track 54B (`54B-META-TUNER`): Magnitude-Only `MagSaviTest`, 5-Tactic
+// `VilleFrustrationStop`+`TabuSet` Switching Ladder, and `MetaMoboTuner`
+// (MF-MOBO + SepCmaEs + DroHedge outer-loop hyperparameter optimizer).
+// ============================================================================
+
+const META_TACTIC_LINEAR_LOO:   i32 = 1;
+const META_TACTIC_RFF_GP_MDL:   i32 = 2;
+const META_TACTIC_MLP_CROWN:    i32 = 3;
+const META_TACTIC_SEPCMA_TRM:   i32 = 4;
+const META_TACTIC_SYMBOLIC_LGG: i32 = 5;
+
+pure fn meta_tactic_name(tid: i32) -> const u8[:] {
+    if tid == META_TACTIC_LINEAR_LOO { return "T1:Linear-LOO"; }
+    if tid == META_TACTIC_RFF_GP_MDL { return "T2:Rff-GP-MDL"; }
+    if tid == META_TACTIC_MLP_CROWN { return "T3:MLP-CROWN"; }
+    if tid == META_TACTIC_SEPCMA_TRM { return "T4:SepCma-TRM"; }
+    if tid == META_TACTIC_SYMBOLIC_LGG { return "T5:Sym-LGG"; }
+    return "T1:Linear-LOO";
+}
+
+// Strictly proper, bounded magnitude-only betting e-process (`MagSaviW`):
+// immune to imbalanced binary `W_sign` gaming; supermartingale under E[loss_base - loss_cand] <= 0.
+struct MagSaviTest {
+    alpha:      f64  = 0.05,
+    log_wealth: f64  = 0.0,
+    bet_lam:    f64  = 0.0,
+    diff_ema:   f64  = 0.0,
+    n_obs:      i64  = 0,
+    rejected:   bool = false,
+}
+
+pure fn mag_savi_init(alpha: f64 = 0.05) -> MagSaviTest {
+    let a = if is_finite(alpha) { clamp(alpha, 1e-6, 0.5) } else { 0.05 };
+    return MagSaviTest { alpha: a };
+}
+
+// Observe one prequential paired loss `(loss_cand, loss_base)` (lower is better).
+// Uses strictly predictable `bet_lam` from `t-1` before updating `diff_ema`/`bet_lam` for `t+1`.
+fn mag_savi_update(st: MagSaviTest&, loss_cand: f64, loss_base: f64, max_diff: f64 = 2.0) -> f64 {
+    if !is_finite(loss_cand) || !is_finite(loss_base) { return mag_savi_wealth(st); }
+    let sc = if is_finite(max_diff) && max_diff > 1e-9 { max_diff } else { 2.0 };
+    let d = clamp((loss_base - loss_cand) / sc, -1.0, 1.0);
+    let mult = 1.0 + st.bet_lam * d;
+    if mult > 1e-12 { st.log_wealth = clamp(st.log_wealth + log(mult), -50.0, 50.0); }
+    else { st.log_wealth = -50.0; }
+    st.n_obs += 1;
+    let w = max(0.08, 1.0 / (st.n_obs + 4));
+    st.diff_ema = (1.0 - w) * st.diff_ema + w * d;
+    st.bet_lam = clamp(st.diff_ema * 2.5, 0.0, 0.5);
+    if st.log_wealth >= -log(st.alpha) { st.rejected = true; }
+    return mag_savi_wealth(st);
+}
+
+pure fn mag_savi_wealth(st: const MagSaviTest&) -> f64 {
+    return exp(clamp(st.log_wealth, -50.0, 50.0));
+}
+
+struct MetaTacticSlot {
+    evals:        i64  = 0,
+    stalls:       i64  = 0,
+    e_val:        f64  = 1.0,
+    best_loss:    f64  = 1e30,
+    last_loss:    f64  = 1e30,
+    mdl_gain:     f64  = 0.0,
+    mag_savi:     f64  = 1.0,
+    model_bytes:  i64  = 0,
+    lat_us:       f64  = 0.0,
+    dropped:      bool = false,
+}
+
+// 5-Tactic `VilleFrustrationStop` + `TabuSet` Regime-Scoped Switching Ladder (POD; caller passes `TabuSet&`).
+struct MetaVilleSwitch {
+    alpha:        f64               = 0.05,
+    threshold:    f64               = 20.0,
+    min_stalls:   i64               = 12,
+    active:       i32               = 1,
+    switches:     i64               = 0,
+    revivals:     i64               = 0,
+    regime_hash:  u64               = 0,
+    slots:        MetaTacticSlot[5] = [MetaTacticSlot {}; 5],
+}
+
+pure fn meta_tactic_regime_key(tid: i32, regime_hash: u64) -> u64 {
+    let k = gpu_vopr::mix64(regime_hash ^ ((tid as u64) * 0x9E3779B97F4A7C15));
+    return if k == 0 { 1 } else { k };
+}
+
+fn meta_switch_init(sw: MetaVilleSwitch&, tabu: TabuSet&, alpha: f64 = 0.05,
+                    min_stalls: i64 = 12, regime_hash: u64 = 1) {
+    let a = if is_finite(alpha) { clamp(alpha, 1e-4, 0.25) } else { 0.05 };
+    sw.alpha = a;
+    sw.threshold = 1.0 / a;
+    sw.min_stalls = clamp(min_stalls, 2, 128);
+    sw.active = META_TACTIC_LINEAR_LOO;
+    sw.switches = 0;
+    sw.revivals = 0;
+    sw.regime_hash = regime_hash;
+    for i in 0..1024 { tabu.hashes[i] = 0; }
+    for i in 0..256 { tabu.rr[i] = 0; }
+    tabu.len = 0;
+    for i in 0..5 { sw.slots[i] = MetaTacticSlot {}; }
+}
+
+// Revives regime-scoped dropped tactics whenever `(hw_caps, N_bucket, class_balance, primitives_hash)` shifts.
+fn meta_switch_sync_regime(sw: MetaVilleSwitch&, new_regime_hash: u64) -> bool {
+    if new_regime_hash == sw.regime_hash { return false; }
+    sw.regime_hash = new_regime_hash;
+    var revived = false;
+    for i in 0..5 {
+        if sw.slots[i].dropped {
+            sw.slots[i] = MetaTacticSlot {};
+            revived = true;
+        }
+    }
+    if revived { sw.revivals += 1; }
+    return revived;
+}
+
+pure fn meta_switch_pruned_mask(sw: const MetaVilleSwitch&) -> u32 {
+    var m: u32 = 0;
+    for i in 0..5 {
+        if sw.slots[i].dropped { m = m | ((1 as u32) << (i as u32)); }
+    }
+    return m;
+}
+
+// Picks the highest net-MDL surviving tactic (avoiding double byte penalty & negative-MDL sign inversion;
+// ties break cleanly toward smaller `model_bytes`!).
+pure fn meta_switch_best_tactic(sw: const MetaVilleSwitch&) -> i32 {
+    var best_i: i64 = -1;
+    var best_mdl: f64 = -1e30;
+    for i in 0..5 {
+        let sl = sw.slots[i];
+        if sl.evals == 0 || sl.dropped { continue; }
+        if best_i < 0 || sl.mdl_gain > best_mdl + 1e-9 ||
+           (abs(sl.mdl_gain - best_mdl) <= 1e-9 && sl.model_bytes < sw.slots[best_i].model_bytes) {
+            best_i = i;
+            best_mdl = sl.mdl_gain;
+        }
+    }
+    if best_i >= 0 { return (best_i + 1) as! i32; }
+    // Fallback if all tactics were pruned: pick the tactic with highest raw `mdl_gain` (preferring smallest bytes).
+    for i in 0..5 {
+        let sl = sw.slots[i];
+        if sl.evals == 0 { continue; }
+        if best_i < 0 || sl.mdl_gain > sw.slots[best_i].mdl_gain + 1e-9 ||
+           (abs(sl.mdl_gain - sw.slots[best_i].mdl_gain) <= 1e-9 && sl.model_bytes < sw.slots[best_i].model_bytes) {
+            best_i = i;
+        }
+    }
+    return if best_i >= 0 { (best_i + 1) as! i32 } else { META_TACTIC_LINEAR_LOO };
+}
+
+// Observe one evaluation of `tactic_id` (1..5): updates Ville frustration e-process + Architecture Ratchet.
+// On frustration or negative net MDL after `min_stalls`, marks tactic `DROPPED` in `TabuSet` and switches!
+fn meta_switch_observe(sw: MetaVilleSwitch&, tabu: TabuSet&, tactic_id: i32, ood_loss: f64,
+                       mdl_gain_bits: f64, mag_savi_w: f64, model_bytes: i64, lat_us: f64) -> i32, bool {
+    let idx = clamp(tactic_id - 1, 0, 4);
+    let tid: i32 = idx + 1;
+    var sl = sw.slots[idx];
+    sl.evals += 1;
+    sl.last_loss = if is_finite(ood_loss) { ood_loss } else { 1e30 };
+    sl.mdl_gain = if is_finite(mdl_gain_bits) { mdl_gain_bits } else { -1e9 };
+    sl.mag_savi = if is_finite(mag_savi_w) { mag_savi_w } else { 0.0 };
+    sl.model_bytes = max(0, model_bytes);
+    sl.lat_us = if is_finite(lat_us) && lat_us >= 0.0 { lat_us } else { 0.0 };
+    if (is_finite(ood_loss) && ood_loss + 1e-6 < sl.best_loss) || sl.mdl_gain > 0.0 {
+        if is_finite(ood_loss) && ood_loss < sl.best_loss { sl.best_loss = ood_loss; }
+        sl.stalls = 0;
+        sl.e_val = max(1.0, sl.e_val * 0.5);
+    } else {
+        sl.stalls += 1;
+        if sl.stalls >= sw.min_stalls {
+            sl.e_val = min(1e12, sl.e_val * 1.18);
+        }
+    }
+    let frustrated = sl.e_val >= sw.threshold;
+    let ratchet_fail = sl.evals >= sw.min_stalls && sl.mdl_gain <= 0.0;
+    let tkey = meta_tactic_regime_key(tid, sw.regime_hash);
+    if frustrated || ratchet_fail {
+        sl.dropped = true;
+        tabu_put_hash(tabu, tkey);
+    }
+    sw.slots[idx] = sl;
+    if tid == sw.active && sl.dropped {
+        var next_t: i32 = -1;
+        for step in 1..5 {
+            let cand_idx = (idx + step) % 5;
+            let cand_tid = (cand_idx + 1) as! i32;
+            let ckey = meta_tactic_regime_key(cand_tid, sw.regime_hash);
+            if !sw.slots[cand_idx].dropped && !tabu_has_hash(tabu, ckey) {
+                next_t = cand_tid;
+                break;
+            }
+        }
+        if next_t < 0 { next_t = meta_switch_best_tactic(sw); }
+        if next_t != sw.active {
+            sw.active = next_t;
+            sw.switches += 1;
+            return sw.active, true;
+        }
+    }
+    return sw.active, false;
+}
+
+// Outer-Loop Hyperparameter Meta-Tuner combining `MfMoboState` + `SepCmaEs` + `DroHedge` (caller owns `SepCmaEs`).
+struct MetaMoboTuner {
+    mobo:     MfMoboState = MfMoboState {},
+    dro:      DroHedge    = DroHedge {},
+    k_slices: i64         = 4,
+    evals:    i64         = 0,
+    best_y:   f64         = 1e30,
+    best_x:   f64[32]     = [0.5; 32],
+}
+
+fn meta_mobo_init(mt: MetaMoboTuner&, es: SepCmaEs&, dim: i64, k_slices: i64 = 4, pop: i64 = 8,
+                  w_primary: f64 = 0.78, seed: u64 = 54) {
+    let d_eff = clamp(dim, 1, 32);
+    mt.mobo = mf_mobo_init(w_primary, 0.6, 4);
+    cma_init(es, d_eff, pop, 0.25, seed);
+    mt.k_slices = clamp(k_slices, 1, 16);
+    mt.dro = dro_hedge_init(mt.k_slices, 0.55, 0.35);
+    mt.evals = 0;
+    mt.best_y = 1e30;
+    for d in 0..32 { mt.best_x[d] = 0.5; }
+}
+
+fn meta_mobo_ask(es: SepCmaEs&, xs_out: f64[:], zs_out: f64[:]) {
+    cma_ask(es, xs_out, zs_out);
+}
+
+// Evaluates a batch of `es.pop` hyperparameter candidates across `k_slices` chronological OOD slices:
+// `slice_losses` has length `pop * k_slices` (row-major), `cost_norm` has length `pop` in `[0, 1]`.
+fn meta_mobo_tell(mt: MetaMoboTuner&, es: SepCmaEs&, xs: const f64[:], zs: const f64[:],
+                  slice_losses: const f64[:], cost_norm: const f64[:]) -> bool {
+    let lam = es.pop;
+    let dim = min(es.dim, 32);
+    let ks = mt.k_slices;
+    if lam <= 0 || dim <= 0 || xs.len < lam * dim || zs.len < lam * dim ||
+       slice_losses.len < lam * ks || cost_norm.len < lam {
+        return false;
+    }
+    var ys: f64[>..] = [];
+    ys.resize(lam, 1e30);
+    var improved = false;
+    var best_k: i64 = -1;
+    var best_sc: f64 = 1e30;
+    for i in 0..lam {
+        let base = i * ks;
+        var dro_l: f64 = 0.0;
+        for s in 0..ks {
+            let lv = slice_losses[base + s];
+            dro_l += mt.dro.weights[s] * (if is_finite(lv) { lv } else { 10.0 });
+        }
+        let cn = if is_finite(cost_norm[i]) { clamp(cost_norm[i], 0.0, 1.0) } else { 1.0 };
+        let sc = mf_mobo_score(mt.mobo, dro_l, cn);
+        ys[i] = sc;
+        let _, _ = mf_mobo_step(mt.mobo, mt.evals, dro_l, cn);
+        mt.evals += 1;
+        if sc < best_sc { best_sc = sc; best_k = i; }
+        if sc < mt.best_y {
+            mt.best_y = sc;
+            for d in 0..dim { mt.best_x[d] = xs[i * dim + d]; }
+            improved = true;
+        }
+    }
+    if best_k >= 0 {
+        let _ = dro_hedge_step(mt.dro, slice_losses[(best_k * ks)..((best_k + 1) * ks)]);
+    }
+    cma_tell_antithetic_flat(es, xs, zs, ys[..], 0.30);
+    return improved;
+}

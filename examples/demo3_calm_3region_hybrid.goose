@@ -1,9 +1,94 @@
-// Demo #3 (`CP-148`): "Cut-the-Cable 3-Region CALM Hybrid (L2 VSR Inventory + L3 δ-CRDT Cart/Views)"
+// Demo #3 (`CP-148` + `53C-FUSED-EXAMPLES`): "Cut-the-Cable 3-Region CALM Hybrid (L2 VSR + EscrowCounter + Real-TCP RIBLT + L3 δ-CRDT)"
 // Demonstrates:
-//   - Strict L2 linearizable VSR for finite stock reservations (0 oversells under cable cut!)
+//   - Strict L2 linearizable VSR + offline `gfork_crdt::EscrowCounter` local quota (0 oversells under cable cut!)
 //   - Zero-coordination L3 `gfork_crdt` (GCounter page views + AWSet shopping cart) synced via `0x474B` `OP_CRDT_SYNC`
-//   - Partition US/EU/APAC, keep L3 local writes running at 0 RTT, heal cable -> 100% bit-exact convergence!
-import std, sim, time, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, gfork_wire, merkle_log, trace_ir;
+//   - Real 2-process loopback TCP + `gfork_pack::riblt` 1-RTT partition heal reconciling diverged region keys!
+import std, os, proc, tcp, binary, sim, time, storage_sim, gfork_core, gfork_kv, gfork_vsr, gfork_crdt, gfork_wire, merkle_log, trace_ir, gfork_pack.riblt;
+
+pure fn demo3_diff_count_ok(n_a: i64, n_b: i64) -> bool
+requires n_a >= 0 && n_b >= 0
+ensures result == (n_a == 4 && n_b == 4) {
+    return n_a == 4 && n_b == 4;
+}
+
+fn tcp_send_frame(conn: i64, payload: const u8[:]) -> bool {
+    var hdr: u8[4] = [0; 4];
+    binary::put_u32le(hdr[..], 0, payload.len as! u32);
+    return tcp::send(conn, hdr[..]) && (payload.len == 0 || tcp::send(conn, payload));
+}
+
+fn tcp_recv_frame(conn: i64, out: u8[>..]&) -> bool {
+    out.clear();
+    var rx: u8[>..] = [];
+    var chunk: u8[>..] = [];
+    var want: i64 = -1;
+    loop {
+        if want < 0 && rx.len >= 4 {
+            want = binary::u32le(rx[..], 0);
+            if want < 0 || want > 1048576 { return false; }
+        }
+        if want >= 0 && rx.len >= 4 + want {
+            if want > 0 { out.append(rx[4..4 + want]); }
+            return true;
+        }
+        chunk.clear();
+        let nr = tcp::recv(conn, chunk);
+        if nr <= 0 { return false; }
+        rx.append(chunk[..]);
+    }
+}
+
+fn run_riblt_tcp_peer() {
+    // Region-APAC holds keys [104..116) (4 APAC-only keys: 112..115, missing 4 US-only keys: 100..103).
+    let ls, ok_l = tcp::listen("127.0.0.1", 0);
+    assert(ok_l);
+    defer { let _ = tcp::close(ls); }
+    let port, ok_p = tcp::local_port(ls);
+    assert(ok_p && port > 0);
+    print("READY ", port);
+    flush_stdout();
+    let conn, ok_a = tcp::accept(ls, 5000);
+    assert(ok_a);
+    defer { let _ = tcp::close(conn); }
+
+    var wire_in: u8[>..] = [];
+    assert(tcp_recv_frame(conn, wire_in));
+    var remote_syms: riblt::CodedSymbol[>..] = [];
+    assert(riblt::decode_wire(wire_in[..], remote_syms));
+
+    var local_keys: u64[>..] = [];
+    for k in 104..116 { local_keys.push(k as! u64); }
+    var local_syms: riblt::CodedSymbol[>..] = [];
+    riblt::encode_prefix(local_keys[..], remote_syms.len, local_syms);
+    var only_apac: u64[>..] = [];
+    var only_us: u64[>..] = [];
+    assert(riblt::decode_diff(local_syms[..], remote_syms[..], only_apac, only_us));
+    assert(demo3_diff_count_ok(only_apac.len, only_us.len));
+
+    // Reply in 1 RTT with `[n_apac:u32, apac_keys..., n_us:u32, us_keys...]`.
+    var reply: u8[>..] = [];
+    binary::write_u32le(reply, only_apac.len as! u32);
+    for k in only_apac { binary::write_u64le(reply, k); }
+    binary::write_u32le(reply, only_us.len as! u32);
+    for k in only_us { binary::write_u64le(reply, k); }
+    assert(tcp_send_frame(conn, reply[..]));
+}
+
+fn wait_ready_port(c: proc::Child&) -> i64 {
+    var line: u8[>..] = [];
+    for _ in 0..160 {
+        line.clear();
+        let rc = proc::read_line_timeout(c, line, 250);
+        if rc == 0 { return -1; }
+        if rc == 1 && starts_with(line[..], "READY ") {
+            var s = line[6..];
+            while s.len > 0 && (s[s.len - 1] == '\r' || s[s.len - 1] == '\n') { s = s[0..s.len - 1]; }
+            let p, ok = parse_int(s);
+            if ok && p > 0 { return p; }
+        }
+    }
+    return -1;
+}
 
 fn sync_crdt_to_kv<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                       key: const u8[:], frame: const u8[:], out_frame: u8[>..]&) -> bool {
@@ -50,6 +135,11 @@ fn check_awset_has2(raw: const u8[:], a: i64, b: i64) {
 }
 
 fn main() {
+    let av = args();
+    if av.len >= 2 && av[1] == "--peer" {
+        run_riblt_tcp_peer();
+        return;
+    }
     var s = sim::Sim {}; sim::init_seed(s, 453, 10000);
     var tr = trace_ir::TraceLog { enabled: false };
     var vnet = gfork_vsr::VsrNet {}; gfork_vsr::net_init(vnet, 3);
@@ -130,5 +220,60 @@ fn main() {
     assert(sync_crdt_to_kv(kv2, core2, dev2, s, "cart:u7", ca_f[..], out));
     check_awset_has2(out[..], 101, 202);
 
-    print("PASS: demo3_calm_3region_hybrid (L2 VSR 0 oversells + L3 3-region GCounter=250 & AWSet converged 100%)");
+    // 4. Offline bounded quota (`gfork_crdt::EscrowCounter`): zero-RTT local consumes under partition, 0 oversells!
+    let ec_us0, ok_ec = gfork_crdt::escrow_init(3, 100, 0);
+    assert(ok_ec);
+    var ec_us = ec_us0;
+    assert(gfork_crdt::escrow_transfer(ec_us, 0, 1, 30)); // EU gets 30
+    assert(gfork_crdt::escrow_transfer(ec_us, 0, 2, 20)); // APAC gets 20 (US keeps 50)
+    var ec_ap = copy(ec_us);
+    // Under partition: APAC consumes 15 (within 20), fails closed on +10 (> remaining 5); US consumes 25!
+    assert(gfork_crdt::escrow_consume(ec_ap, 2, 15));
+    assert(!gfork_crdt::escrow_consume(ec_ap, 2, 10)); // 0 oversells!
+    assert(gfork_crdt::escrow_consume(ec_us, 0, 25));
+    assert(gfork_crdt::escrow_merge(ec_us, ec_ap) && gfork_crdt::escrow_merge(ec_ap, ec_us));
+    assert(gfork_crdt::escrow_invariant_ok(ec_us) && gfork_crdt::escrow_total_stock(ec_us) == 60);
+    assert(gfork_crdt::escrow_total_stock(ec_ap) == 60 && gfork_crdt::escrow_local_rights(ec_us, 2) == 5);
+
+    // 5. Real 2-process loopback TCP + `gfork_pack::riblt` 1-RTT partition heal!
+    let self_bin: const u8[:] = av[0][..];
+    var sp_argv: (const u8[:])[>..] = [];
+    var gbin: u8[>..] = [];
+    let is_host = ends_with(self_bin, ".goose") || find_bytes(self_bin, "goose.exe") >= 0 || ends_with(self_bin, "/goose") || ends_with(self_bin, "\\goose") || self_bin == "goose";
+    if is_host {
+        resolve_goose_bin(gbin);
+        sp_argv.push(gbin[..]);
+        sp_argv.push("examples/demo3_calm_3region_hybrid.goose");
+        sp_argv.push("--");
+    } else {
+        sp_argv.push(self_bin);
+    }
+    sp_argv.push("--peer");
+    let peer, ok_sp = proc::spawn(sp_argv[..]);
+    defer { let _ = proc::kill(peer); }
+    assert(ok_sp);
+    let port = wait_ready_port(peer);
+    assert(port > 0);
+    let conn, ok_c = tcp::connect("127.0.0.1", port, 3000);
+    assert(ok_c);
+    defer { let _ = tcp::close(conn); }
+    var us_keys: u64[>..] = [];
+    for k in 100..112 { us_keys.push(k as! u64); }
+    var us_syms: riblt::CodedSymbol[>..] = [];
+    riblt::encode_prefix(us_keys[..], 32, us_syms);
+    var us_wire: u8[>..] = [];
+    riblt::encode_wire(us_syms[..], us_wire);
+    assert(tcp_send_frame(conn, us_wire[..]));
+    var rep_buf: u8[>..] = [];
+    assert(tcp_recv_frame(conn, rep_buf) && rep_buf.len >= 8 + 8 * 8);
+    let n_ap = binary::u32le(rep_buf[..], 0) as i64;
+    assert(n_ap == 4);
+    let n_us = binary::u32le(rep_buf[..], 4 + n_ap * 8) as i64;
+    assert(n_us == 4);
+    var sum_ap: u64 = 0; var sum_us: u64 = 0;
+    for i in 0..n_ap { sum_ap += binary::u64le(rep_buf[..], 4 + i * 8); }
+    for i in 0..n_us { sum_us += binary::u64le(rep_buf[..], 8 + n_ap * 8 + i * 8); }
+    assert(sum_ap == 112 + 113 + 114 + 115 && sum_us == 100 + 101 + 102 + 103);
+
+    print("PASS: demo3_calm_3region_hybrid (L2 VSR 0 oversells + EscrowCounter=60 + real-TCP RIBLT 1-RTT 4+4 diff + L3 GCounter=250 & AWSet)");
 }

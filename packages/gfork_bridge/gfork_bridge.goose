@@ -73,7 +73,7 @@ thread_fn shared_kv_actor(n_shards: i64, is_file: bool, path: u8[]) {
             n_shards:       shards,
             durability:     gfork_kv::Durability.QuorumSync,
             ordered:        true,
-            wal_zone_bytes: 131072,
+            wal_zone_bytes: 16777216,
             ..
         };
         let create_fresh = !file_exists(path[..]);
@@ -297,7 +297,7 @@ export fn gfork_kv_open_file(path: const u8[:], n_shards: i64) -> i64 {
         n_shards:       shards,
         durability:     gfork_kv::Durability.QuorumSync,
         ordered:        true,
-        wal_zone_bytes: 131072,
+        wal_zone_bytes: 16777216,
         ..
     };
     let create_fresh = !file_exists(path);
@@ -386,7 +386,7 @@ export fn gfork_kv_exists(handle: i64, key: const u8[:]) -> bool {
 
 // Zero-copy 1-call point read: returns a slice into the Hot arena (or thread-local `G_OUT` for Cold).
 // Check `gfork_kv_last_found()` to distinguish missing key from empty value.
-// Only `gfork_kv_get` (and open/close reset) modifies `gfork_kv_last_found()`.
+// Only `gfork_kv_get` and `gfork_kv_get_into` (plus open/close reset) modify `gfork_kv_last_found()`.
 export fn gfork_kv_get(handle: i64, key: const u8[:]) -> const u8[:] {
     G_OUT.clear();
     if handle >= SHARED_HANDLE_MIN {
@@ -413,6 +413,47 @@ export fn gfork_kv_get(handle: i64, key: const u8[:]) -> const u8[:] {
 }
 
 export fn gfork_kv_last_found() -> bool { return G_LAST_FOUND; }
+
+// `53B-FOURNEAU-GFORK-CABI`: Zero-copy `direct_into` C-ABI point read!
+// Writes value directly into caller-owned `out` buffer (eliminates intermediate copy for Zig/Roc/C hosts).
+// Returns: `>= 0` bytes written (`gfork_kv_last_found() == true`), `-1` not found (`false`),
+// or `-2` on overflow (`gfork_kv_last_found() == true`) or invalid handle/error (`false`).
+export fn gfork_kv_get_into(handle: i64, key: const u8[:], out: u8[:]) -> i64 {
+    if key.len < 0 || out.len < 0 { G_LAST_FOUND = false; return -2; }
+    if handle >= SHARED_HANDLE_MIN {
+        let r = shared_rpc(handle, KV_OP_GET, key, "");
+        if !r.ok { G_LAST_FOUND = false; return -2; }
+        if !r.found { G_LAST_FOUND = false; return -1; }
+        G_LAST_FOUND = true;
+        if r.val.len > out.len { return -2; }
+        if r.val.len > 0 { copy_from(out[..r.val.len], r.val[..]); }
+        return r.val.len;
+    }
+    if !valid_handle(handle) { G_LAST_FOUND = false; return -2; }
+    let view, vhit = gfork_kv::kv_get_view(G_KV, key);
+    if vhit {
+        G_LAST_FOUND = true;
+        if view.len > out.len { return -2; }
+        if view.len > 0 { copy_from(out[..view.len], view); }
+        return view.len;
+    }
+    G_OUT.clear();
+    var found = false;
+    var ok = false;
+    if G_IS_DIRECT {
+        let f, o = gfork_kv::kv_get(G_KV, G_CORE, G_DIRECT_DEV, G_SIM, key, G_OUT);
+        found = f; ok = o;
+    } else {
+        let f, o = gfork_kv::kv_get(G_KV, G_CORE, G_DEV, G_SIM, key, G_OUT);
+        found = f; ok = o;
+    }
+    if !ok { G_LAST_FOUND = false; return -2; }
+    if !found { G_LAST_FOUND = false; return -1; }
+    G_LAST_FOUND = true;
+    if G_OUT.len > out.len { return -2; }
+    if G_OUT.len > 0 { copy_from(out[..G_OUT.len], G_OUT[..]); }
+    return G_OUT.len;
+}
 
 export fn gfork_kv_count(handle: i64) -> i64 {
     if handle >= SHARED_HANDLE_MIN {

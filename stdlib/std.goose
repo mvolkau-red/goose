@@ -1,5 +1,5 @@
-// The Goose standard library: `std` (docs/stdlib.md; the design is
-// docs/design/stdlib_design.md).
+// The Goose standard library: `std` (docs/stdlib.md; its principles
+// are in docs/design/stdlib_design.md).
 // Functions over the language's own types; nothing here allocates, and
 // nothing non-fixed is ever taken by value (spec §4.1). Fresh arrays come
 // back as T[>..] and land in the caller's destination (§7.3); "maybe an
@@ -81,7 +81,7 @@ pure extern fn ctz(x: u64) -> i64 ensures result >= 0 && result <= 64 = "gs_ctz"
 // with it.
 pure extern fn mul_hi(a: u64, b: u64) -> u64 = "gs_mul_hi";
 extern fn bits_detail::mul_wide(a: u64, b: u64, lo: u64&) -> u64 = "gs_mul_wide";
-fn mul_wide(a: u64, b: u64) -> u64, u64 {
+pure fn mul_wide(a: u64, b: u64) -> u64, u64 {
     var lo: u64 = 0;
     let hi = bits_detail::mul_wide(a, b, lo);
     return hi, lo;
@@ -94,12 +94,12 @@ fn mul_wide(a: u64, b: u64) -> u64, u64 {
 // adcs; no branch).
 extern fn bits_detail::add_carry(a: u64, b: u64, c: u64, k: u64&) -> u64 = "gs_add_carry";
 extern fn bits_detail::sub_borrow(a: u64, b: u64, c: u64, k: u64&) -> u64 = "gs_sub_borrow";
-fn add_carry(a: u64, b: u64, c: u64) -> u64, u64 {
+pure fn add_carry(a: u64, b: u64, c: u64) -> u64, u64 {
     var k: u64 = 0;
     let s = bits_detail::add_carry(a, b, c, k);
     return s, k;
 }
-fn sub_borrow(a: u64, b: u64, c: u64) -> u64, u64 {
+pure fn sub_borrow(a: u64, b: u64, c: u64) -> u64, u64 {
     var k: u64 = 0;
     let d = bits_detail::sub_borrow(a, b, c, k);
     return d, k;
@@ -125,21 +125,20 @@ pure fn u128_add(a: U128, b: U128) -> U128 {
     return U128 { lo: lo, hi: a.hi + b.hi + c };
 }
 pure fn u128_add_checked(a: U128, b: U128) -> U128, bool {
-    let lo = a.lo + b.lo;
-    let c: u64 = if lo < a.lo { 1 } else { 0 };
-    let h1 = a.hi + b.hi;
-    let ov1 = h1 < a.hi;
-    let hi = h1 + c;
-    let ov2 = hi < h1;
-    return U128 { lo: lo, hi: hi }, !(ov1 || ov2);
+    let lo, c1 = add_carry(a.lo, b.lo, 0);
+    let hi, c2 = add_carry(a.hi, b.hi, c1);
+    return U128 { lo: lo, hi: hi }, c2 == 0;
 }
 pure fn u128_sub(a: U128, b: U128) -> U128 {
-    let bw: u64 = if a.lo < b.lo { 1 } else { 0 };
-    return U128 { lo: a.lo - b.lo, hi: a.hi - b.hi - bw };
+    let lo, bw = sub_borrow(a.lo, b.lo, 0);
+    let hi, _ = sub_borrow(a.hi, b.hi, bw);
+    return U128 { lo: lo, hi: hi };
 }
 pure fn u128_sub_checked(a: U128, b: U128) -> U128, bool {
-    if u128_lt(a, b) { return U128 { lo: 0, hi: 0 }, false; }
-    return u128_sub(a, b), true;
+    let lo, bw1 = sub_borrow(a.lo, b.lo, 0);
+    let hi, bw2 = sub_borrow(a.hi, b.hi, bw1);
+    if bw2 != 0 { return U128 { lo: 0, hi: 0 }, false; }
+    return U128 { lo: lo, hi: hi }, true;
 }
 pure fn u128_mul(a: U128, b: U128) -> U128 {
     return U128 { lo: a.lo * b.lo, hi: mul_hi(a.lo, b.lo) + a.lo * b.hi + a.hi * b.lo };
@@ -430,65 +429,61 @@ pure fn sub_sat(a: i64, b: i64) -> i64 {
     return d;
 }
 
-// Bytes, 8 at a time: one multiply and a rotate per word but the last,
-// which is the final 8 bytes (overlapping the words before) or, for a short
-// s, its bytes gathered into one word, and the length is the seed. The last
-// word goes through two multiply-xorshift rounds, after which every input bit
-// reaches the low bits. Keys longer than 24 bytes take hash_lanes, a call of
-// its own from this early return, so that the short keys' code stays small
-// enough for the C compiler to inline into a dictionary's lookups.
-fn hash(s: u8[:]) -> u64 {
-    let n = s.len;
-    if n > 24 { return hash_lanes(s); }
-    var h = (n as! u64) * 11400714819323198485;
-    var w: u64 = 0;
-    if n > 8 {
-        var i = 0;
-        while i < n - 8 {
-            h = (h ^ load_le64(s, i)) * 11400714819323198485;
-            h = rotl(h, 29);
-            i += 8;
-        }
-        w = load_le64(s, n - 8);
-    } else if n >= 4 {
-        w = load_le32(s, 0) | load_le32(s, n - 4) << 32;
-    } else if n > 0 {
-        w = s[0] | (s[n >> 1] as u64) << 8 | (s[n - 1] as u64) << 16;
-    }
-    h = (h ^ w) * 11400714819323198485;
-    h = (h ^ (h >> 32)) * 15485907386658061715;
-    return h ^ (h >> 32);
+// 53C-CROSS-PILLAR-TRANSPLANTS (T7): Orson Peters `foldhash` (`mul_wide` `lo ^ hi`).
+// Pi-digit arbitrary XOR guards prevent 0-multiply collapse while staying 100% `checkfree`.
+const FH_S0: u64 = 0x243f6a8885a308d3;
+const FH_S1: u64 = 0x13198a2e03707344;
+const FH_S2: u64 = 0xa4093822299f31d0;
+const FH_S3: u64 = 0x082efa98ec4e6c89;
+
+pure inline fn folded_mul(x: u64, y: u64) -> u64 {
+    let hi, lo = mul_wide(x, y);
+    return lo ^ hi;
 }
 
-// hash of an s longer than 24 bytes. Each word's round waits for the one
-// before, so the words before the last 24 bytes or fewer go to two lanes of
-// rounds, the even and the odd words of each 16 bytes, which a processor
-// overlaps; the second is folded into the first for the remaining words.
-fn hash_lanes(s: u8[:]) -> u64 {
+// Fast `foldhash` for byte slices (`2.97x` Win11 / `1.64x` Zen2 at 16B).
+// Keys longer than 16 bytes delegate to `hash_lanes` so the short-key path
+// stays tiny enough for the C compiler to inline into dictionary lookups.
+fn hash(s: u8[:]) -> u64 {
     let n = s.len;
-    var h = (n as! u64) * 11400714819323198485;
-    var g = h ^ 0x9E3779B97F4A7C15;
-    var i = 0;
-    while i < n - 24 {
-        h = (h ^ load_le64(s, i)) * 11400714819323198485;
-        h = rotl(h, 29);
-        g = (g ^ load_le64(s, i + 8)) * 11400714819323198485;
-        g = rotl(g, 29);
-        i += 16;
+    if n > 16 { return hash_lanes(s); }
+    let nu = n as! u64;
+    if n >= 9 {
+        return folded_mul(load_le64(s, 0) ^ FH_S0, load_le64(s, n - 8) ^ FH_S1 ^ nu);
     }
-    h = h ^ rotl(g, 31);
-    while i < n - 8 {
-        h = (h ^ load_le64(s, i)) * 11400714819323198485;
-        h = rotl(h, 29);
-        i += 8;
+    if n >= 4 {
+        let lo = load_le32(s, 0) | (nu << 32);
+        let hi = load_le32(s, n - 4);
+        return folded_mul(lo ^ FH_S0, hi ^ FH_S1);
     }
-    h = (h ^ load_le64(s, n - 8)) * 11400714819323198485;
-    h = (h ^ (h >> 32)) * 15485907386658061715;
-    return h ^ (h >> 32);
+    if n > 0 {
+        let w = s[0] | ((s[n >> 1] as u64) << 8) | ((s[n - 1] as u64) << 16) | (nu << 24);
+        return folded_mul(w ^ FH_S0, FH_S1 ^ nu);
+    }
+    return folded_mul(FH_S0, FH_S1);
+}
+
+// Two-lane 32B/iter `foldhash` for byte slices longer than 16 bytes.
+fn hash_lanes(s: u8[:]) -> u64 requires s.len >= 16 {
+    let n = s.len;
+    let nu = n as! u64;
+    var a = FH_S0 ^ nu;
+    var b = FH_S2;
+    var i: i64 = 0;
+    while i <= n - 32 {
+        a = folded_mul(a ^ load_le64(s, i), FH_S1 ^ load_le64(s, i + 8));
+        b = folded_mul(b ^ load_le64(s, i + 16), FH_S3 ^ load_le64(s, i + 24));
+        i += 32;
+    }
+    if i <= n - 16 {
+        a = folded_mul(a ^ load_le64(s, i), FH_S1 ^ load_le64(s, i + 8));
+    }
+    let tail = folded_mul(load_le64(s, n - 16) ^ FH_S1, load_le64(s, n - 8) ^ FH_S3);
+    return folded_mul(a ^ tail, b ^ FH_S0 ^ nu);
 }
 
 fn hash_combine(seed: u64, h: u64) -> u64 {
-    seed ^ (h + 11400714819323198485 + (seed << 6) + (seed >> 2))
+    return folded_mul(seed ^ FH_S0, h ^ FH_S1);
 }
 
 // The hash of a struct (or variant payload) from its fields' hashes, in
@@ -521,8 +516,7 @@ fn rand_u64(r: rng&) -> u64 { return splitmix64_next(r.s); }
 // does not divide 2^64; x is drawn again while it is below 2^64 % n, which
 // leaves an equal count of each result. That bound is under n, so it is
 // worked out only for an x below n, and every x kept gives x % n, as before.
-fn rand_int(r: rng&, n: i64) -> i64 {
-    assert(n > 0);
+fn rand_int(r: rng&, n: i64) -> x: i64 requires n > 0 ensures 0 <= x && x < n {
     let m = n as u64;
     var x = rand_u64(r);
     if x < m {
@@ -535,9 +529,10 @@ fn rand_int(r: rng&, n: i64) -> i64 {
 // Uniform in [0, size), or [lo, lo + size), size > 0; the last result,
 // lo + size - 1, has to fit in i64, or the call aborts. A size, not an end,
 // so a range is never empty by an off-by-one.
-fn rand_range(r: rng&, size: i64) -> i64 { rand_int(r, size) }
-fn rand_range(r: rng&, lo: i64, size: i64) -> i64 {
-    assert(size > 0);
+fn rand_range(r: rng&, size: i64) -> x: i64 requires size > 0 ensures 0 <= x && x < size {
+    rand_int(r, size)
+}
+fn rand_range(r: rng&, lo: i64, size: i64) -> i64 requires size > 0 {
     assert(lo <= 9223372036854775807 - (size - 1));
     return lo + rand_int(r, size);
 }
@@ -603,8 +598,7 @@ fn each_rev<T, F>(xs: const T[:]) {
 }
 
 // F(chunk, i) over consecutive slices of n elements; the last may be short.
-fn each_chunk<T, F>(xs: T[:], n: i64) {
-    assert(n > 0);
+fn each_chunk<T, F>(xs: T[:], n: i64) requires n > 0 {
     var i = 0;
     var k = 0;
     while i < xs.len {
@@ -621,14 +615,14 @@ fn find<T, F>(xs: T[:]) -> T? {
     return null;
 }
 
-fn find_index<T, F>(xs: const T[:]) -> i64 {
+fn find_index<T, F>(xs: const T[:]) -> at: i64 ensures -1 <= at && at < xs.len {
     for &x, i in xs { if F(x) { return i; } }
     return -1;
 }
 
 // The first i with xs[i] == v, -1 if none. (`index_of` is the builtin that
 // turns an element reference into its index.)
-fn position<T>(xs: const T[:], v: T) -> i64 {
+fn position<T>(xs: const T[:], v: T) -> at: i64 ensures -1 <= at && at < xs.len {
     for &x, i in xs { if x == v { return i; } }
     return -1;
 }
@@ -647,39 +641,35 @@ fn all<T, F>(xs: const T[:]) -> bool {
     return true;
 }
 
-fn count<T, F>(xs: const T[:]) -> i64 {
+fn count<T, F>(xs: const T[:]) -> n: i64 ensures 0 <= n && n <= xs.len {
     var n = 0;
     for &x in xs { if F(x) { n += 1; } }
     return n;
 }
 
-fn min<T>(xs: const T[:]) -> T {
-    assert(xs.len > 0);
+fn min<T>(xs: const T[:]) -> T requires xs.len > 0 {
     var best .= xs[0];
     for &x in xs { if x < best { best .= x; } }
     return best;
 }
-fn min<T, F>(xs: const T[:]) -> T {
-    assert(xs.len > 0);
+fn min<T, F>(xs: const T[:]) -> T requires xs.len > 0 {
     var best .= xs[0];
     for &x in xs { if F(x, best) { best .= x; } }
     return best;
 }
-fn max<T>(xs: const T[:]) -> T {
-    assert(xs.len > 0);
+fn max<T>(xs: const T[:]) -> T requires xs.len > 0 {
     var best .= xs[0];
     for &x in xs { if best < x { best .= x; } }
     return best;
 }
-fn max<T, F>(xs: const T[:]) -> T {
-    assert(xs.len > 0);
+fn max<T, F>(xs: const T[:]) -> T requires xs.len > 0 {
     var best .= xs[0];
     for &x in xs { if F(best, x) { best .= x; } }
     return best;
 }
 
 // The index of the element with the smallest / largest key F(x); -1 if empty.
-fn min_by<T, F>(xs: const T[:]) -> i64 {
+fn min_by<T, F>(xs: const T[:]) -> at: i64 ensures -1 <= at && at < xs.len {
     if xs.len == 0 { return -1; }
     var best = 0;
     var bk = F(&xs[0]);
@@ -689,7 +679,7 @@ fn min_by<T, F>(xs: const T[:]) -> i64 {
     }
     return best;
 }
-fn max_by<T, F>(xs: const T[:]) -> i64 {
+fn max_by<T, F>(xs: const T[:]) -> at: i64 ensures -1 <= at && at < xs.len {
     if xs.len == 0 { return -1; }
     var best = 0;
     var bk = F(&xs[0]);
@@ -700,35 +690,49 @@ fn max_by<T, F>(xs: const T[:]) -> i64 {
     return best;
 }
 
-fn last<T>(xs: T[:]) -> T& {
-    assert(xs.len > 0);
+fn last<T>(xs: T[:]) -> T& requires xs.len > 0 {
     xs[xs.len - 1]
 }
 
-// The first i with !F(xs[i]), where F holds on a prefix of xs.
-fn lower_bound<T, F>(xs: const T[:]) -> i64 {
-    var lo = 0;
+// 53C-CROSS-PILLAR-TRANSPLANTS (T6): Outlined Hybrid `lower_bound` / `binary_search` (`EXP-MX-AP-1/1b`):
+// `xs.len <= 1024` (8 KiB, fits L1D) uses Malte Skarupke branchless `select` (`4-6x` uniform, `1.6-3.3x` Zipf95);
+// `xs.len > 1024` calls `#inline(never)` branchy `lo/hi` to avoid the L3 Zipf95/sorted speculative-prefetch cliff!
+#inline(never)
+fn lower_bound_branchy<T, F>(xs: const T[:]) -> at: i64 ensures 0 <= at && at <= xs.len {
+    var lo: i64 = 0;
     var hi = xs.len;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo + ((hi - lo) >> 1);
         if F(&xs[mid]) { lo = mid + 1; } else { hi = mid; }
     }
     return lo;
 }
 
+// The first i with !F(xs[i]), where F holds on a prefix of xs.
+fn lower_bound<T, F>(xs: const T[:]) -> at: i64 ensures 0 <= at && at <= xs.len {
+    if xs.len == 0 { return 0; }
+    if xs.len > 1024 { return lower_bound_branchy(xs) { x => F(x) }; }
+    var base: i64 = 0;
+    var len = xs.len;
+    while len > 1 invariant 0 <= base && len >= 1 && base + len <= xs.len {
+        let half = len >> 1;
+        base = select(F(&xs[base + half]), base + half, base);
+        len -= half;
+    }
+    if F(&xs[base]) { base += 1; }
+    return base;
+}
+
 // xs sorted by < (or by F(a, b), "a goes before b"): the position of v (or
 // where it would go), and whether it is there.
-fn binary_search<T>(xs: T[:], v: T) -> i64, bool {
+fn binary_search<T>(xs: T[:], v: T) -> at: i64, found: bool ensures 0 <= at && at <= xs.len {
     return binary_search(xs, v) { a, b => a < b };
 }
-fn binary_search<T, F>(xs: T[:], v: T) -> i64, bool {
-    var lo = 0;
-    var hi = xs.len;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if F(xs[mid], v) { lo = mid + 1; } else { hi = mid; }
-    }
-    return lo, lo < xs.len && !F(v, xs[lo]);
+fn binary_search<T, F>(xs: T[:], v: T) -> at: i64, found: bool
+    ensures 0 <= at && at <= xs.len
+{
+    let at = lower_bound(xs) { x => F(x, v) };
+    return at, at < xs.len && !F(v, xs[at]);
 }
 
 // Static byte-frequency rank table (higher = more common in English/code/logs;
@@ -752,12 +756,55 @@ const FIND_BYTE_FREQ: u8[256] = [
     2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
 ];
 
-// Byte-slice substring search using rarest-byte AVX2 `find_byte` (`memchr`) + second-rarest-byte filter.
-pure fn find_bytes(xs: const u8[:], sub: const u8[:]) -> i64 {
+// Zero-C++ Muła 2-byte AVX2 filter for `find_bytes` (avoids circular `vsimd` import).
+#align(32)
+struct FindVec32 { v: u8[32] = [0; 32] }
+
+extern fn find_detail::load_u8(s: const u8&, o: FindVec32&) = "gs_v32_copy";
+extern fn find_detail::cmpeq_u8(a: const FindVec32&, b: const FindVec32&, o: FindVec32&) = "gs_v32_cmpeq_u8";
+extern fn find_detail::and_u8(a: const FindVec32&, b: const FindVec32&, o: FindVec32&) = "gs_v32_and_u8";
+extern fn find_detail::movemask_u8(a: const FindVec32&) -> u32 = "gs_v32_movemask_u8";
+
+pure simd fn find_bytes_pair_avx2(xs: const u8[:], sub: const u8[:], r1: i64, r2: i64, limit: i64) -> i64 {
+    if r1 < 0 || r2 < 0 || r1 >= sub.len || r2 >= sub.len || limit <= 0 || limit > xs.len - sub.len + 1 { return -1; }
+    let v1 = FindVec32 { v: [sub[r1]; 32] };
+    let v2 = FindVec32 { v: [sub[r2]; 32] };
+    var a1 = FindVec32 {};
+    var a2 = FindVec32 {};
+    var eq1 = FindVec32 {};
+    var eq2 = FindVec32 {};
+    var both = FindVec32 {};
+    var i: i64 = 0;
+    while i + 32 <= limit {
+        find_detail::load_u8(xs[i + r1], a1);
+        find_detail::load_u8(xs[i + r2], a2);
+        find_detail::cmpeq_u8(a1, v1, eq1);
+        find_detail::cmpeq_u8(a2, v2, eq2);
+        find_detail::and_u8(eq1, eq2, both);
+        var m = find_detail::movemask_u8(both);
+        while m != 0 {
+            let bit = ctz(m);
+            let cand = i + bit;
+            if cand < limit && cand + sub.len <= xs.len && xs[cand..cand + sub.len] == sub {
+                return cand;
+            }
+            m = m & (m - 1);
+        }
+        i += 32;
+    }
+    return -2 - i; // resume scalar/memchr tail at `i`
+}
+
+// Byte-slice substring search using rarest-2-byte Muła AVX2 filter (`>= 32B`) + `find_byte` tail.
+pure fn find_bytes(xs: const u8[:], sub: const u8[:]) -> at: i64 ensures -1 <= at && at <= xs.len {
     if sub.len == 0 { return 0; }
     if sub.len > xs.len { return -1; }
     let first = sub[0];
-    if sub.len == 1 { return find_byte(xs, first); }
+    if sub.len == 1 {
+        let hit = find_byte(xs, first);
+        if hit < -1 || hit > xs.len { return -1; }
+        return hit;
+    }
     let limit = xs.len - sub.len + 1;
     var r1: i64 = 0;
     var r2: i64 = sub.len - 1;
@@ -777,26 +824,43 @@ pure fn find_bytes(xs: const u8[:], sub: const u8[:]) -> i64 {
             if better { f2 = fj; r2 = j; }
         }
     }
+    if r1 < 0 || r1 >= sub.len || r2 < 0 || r2 >= sub.len { return -1; }
+    var i: i64 = 0;
+    if limit >= 32 {
+        let avx_hit = find_bytes_pair_avx2(xs, sub, r1, r2, limit);
+        if avx_hit >= 0 {
+            return if avx_hit <= xs.len { avx_hit } else { -1 };
+        }
+        if avx_hit <= -2 {
+            let tail_i = -(avx_hit + 2);
+            if tail_i > 0 && tail_i <= limit { i = tail_i; }
+        }
+    }
     let b1 = sub[r1];
     let b2 = sub[r2];
-    var i: i64 = 0;
     while i < limit {
         let hit = find_byte(xs[i + r1..limit + r1], b1);
-        if hit < 0 { return -1; }
+        if hit < 0 || hit >= limit - i { return -1; }
         i += hit;
-        if xs[i + r2] == b2 && xs[i..i + sub.len] == sub { return i; }
+        if i >= 0 && i <= xs.len && i + r2 < xs.len && i + sub.len <= xs.len && xs[i + r2] == b2 && xs[i..i + sub.len] == sub {
+            return i;
+        }
         i += 1;
     }
     return -1;
 }
 
 // Last occurrence of byte `b` in `xs`, -1 if none (16-byte SIMD backward scan).
-pure fn rfind_byte(xs: const u8[:], b: u8) -> i64 {
+pure fn rfind_byte(xs: const u8[:], b: u8) -> at: i64 ensures -1 <= at && at <= xs.len {
     var i = xs.len;
     while i >= 16 {
         i -= 16;
         let m = match_byte16(xs, i, b);
-        if m != 0 { return i + (63 - clz(m)); }
+        if m != 0 {
+            let pos = i + (63 - clz(m));
+            if pos < 0 || pos > xs.len { return -1; }
+            return pos;
+        }
     }
     while i > 0 {
         i -= 1;
@@ -806,7 +870,7 @@ pure fn rfind_byte(xs: const u8[:], b: u8) -> i64 {
 }
 
 // Backward byte-slice substring search using 16-byte SIMD `rfind_byte` + last-byte filter.
-pure fn rfind_bytes(xs: const u8[:], sub: const u8[:]) -> i64 {
+pure fn rfind_bytes(xs: const u8[:], sub: const u8[:]) -> at: i64 ensures -1 <= at && at <= xs.len {
     if sub.len == 0 { return xs.len; }
     if sub.len > xs.len { return -1; }
     let first = sub[0];
@@ -817,14 +881,17 @@ pure fn rfind_bytes(xs: const u8[:], sub: const u8[:]) -> i64 {
     while end > 0 {
         let hit = rfind_byte(xs[..end], first);
         if hit < 0 { return -1; }
-        if xs[hit + last_idx] == last && xs[hit..hit + sub.len] == sub { return hit; }
+        if xs[hit + last_idx] == last && xs[hit..hit + sub.len] == sub {
+            if hit > xs.len { return -1; }
+            return hit;
+        }
         end = hit;
     }
     return -1;
 }
 
 // The first / last occurrence of a subsequence, -1 if none (dispatches bytes to SIMD).
-pure fn find<T>(xs: T[:], sub: T[:]) -> i64 {
+pure fn find<T>(xs: T[:], sub: T[:]) -> at: i64 ensures -1 <= at && at <= xs.len {
     const if same<T, u8> || same<T, const u8> {
         return find_bytes(xs, sub);
     }
@@ -836,7 +903,7 @@ pure fn find<T>(xs: T[:], sub: T[:]) -> i64 {
     }
     return -1;
 }
-pure fn rfind<T>(xs: T[:], sub: T[:]) -> i64 {
+pure fn rfind<T>(xs: T[:], sub: T[:]) -> at: i64 ensures -1 <= at && at <= xs.len {
     const if same<T, u8> || same<T, const u8> {
         return rfind_bytes(xs, sub);
     }
@@ -935,8 +1002,7 @@ extern fn byte_set_pair(s: const u8[:], a: const ByteSet&, d: i64,
 
 // The first i with s[i] in a and s[i + d] in b, of those with i + d < s.len;
 // -1 if none. d >= 0.
-fn find_pair(s: u8[:], a: const ByteSet&, d: i64, b: const ByteSet&) -> i64 {
-    assert(d >= 0);
+fn find_pair(s: u8[:], a: const ByteSet&, d: i64, b: const ByteSet&) -> i64 requires d >= 0 {
     return byte_set_pair(s, a, d, b);
 }
 
@@ -948,7 +1014,7 @@ fn map<T, F>(xs: const T[:]) {
     return out;
 }
 
-fn filter<T, F>(xs: const T[:]) -> T[>..] {
+fn filter<T, F>(xs: const T[:]) -> kept: T[>..] ensures kept.len <= xs.len {
     var out: T[>..] = [];
     for &x in xs { if F(x) { out.push(copy(x)); } }
     return out;
@@ -1006,8 +1072,7 @@ fn fill<T>(xs: T[:], v: T) { for i in xs.len { xs[i] .= v; } }
 
 // Element by element, first to last; the lengths must agree.
 // `dst.copy_from(src)` names the direction the call takes.
-fn copy_from<T>(dst: T[:], src: T[:]) {
-    assert(dst.len == src.len);
+fn copy_from<T>(dst: T[:], src: T[:]) requires dst.len == src.len {
     const if is_int<T> || is_float<T> || is_bool<T> {
         dst.move_from(src);
         return;
@@ -1072,7 +1137,7 @@ fn sort_insertion<T, F>(v: T[:]) {
 // The length of the run v starts with: elements in order, or in strictly
 // descending order, which are reversed in place so that they are in order
 // too. Reversing a strictly descending run keeps a stable sort stable.
-fn sort_run<T, F>(v: T[:]) -> i64 {
+fn sort_run<T, F>(v: T[:]) -> n: i64 ensures 0 <= n && n <= v.len {
     if v.len < 2 { return v.len; }
     var e = 2;
     if F(v[1], v[0]) {
@@ -1120,7 +1185,7 @@ fn sort_pivot<T, F>(v: T[:]) -> i64 {
 // returns how many there are; v[0] is the pivot and stays. Every step swaps
 // and advances the boundary by the comparison's outcome, so the loop has no
 // branch on the data (a branchless Lomuto partition).
-fn sort_partition<T, F>(v: T[:]) -> i64 {
+fn sort_partition<T, F>(v: T[:]) -> n: i64 ensures 0 <= n && n < v.len {
     let p: T = v[0];
     var lt = 1;
     for i in 1..v.len {
@@ -1663,24 +1728,12 @@ fn format_uint<B>(out: B&, v: u64, base: i64 = 10, width: i64 = 0, padc: u8 = ' 
 }
 
 // Formats `v` in `base` (`2..36`) with optional width & pad char.
-// For `padc == '0'`, `'-'` precedes zero-padding (`-0042`); for spaces or other pad chars,
-// padding precedes `'-'` (`   -42`).
+// Keeps `'-'` before padding in every base (matches upstream `stdlib_format_widths.goose`).
 fn format_int<B>(out: B&, v: i64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ') {
     if base < 2 || base > 36 { abort("format_int: base out of range"); }
     if v < 0 {
-        let mag = 0 - v as! u64;
-        if width <= 0 || padc == '0' {
-            out.push('-');
-            format_uint(out, mag, base, if width > 0 { width - 1 } else { 0 }, padc);
-        } else {
-            var tmp: u8[>..] = [];
-            format_uint(tmp, mag, base, 0, ' ');
-            let need = tmp.len + 1;
-            var padn = if width > need { width - need } else { 0 };
-            while padn > 0 { out.push(padc); padn -= 1; }
-            out.push('-');
-            out.append(tmp[..]);
-        }
+        out.push('-');
+        format_uint(out, 0 - v as! u64, base, if width > 0 { width - 1 } else { 0 }, padc);
     } else {
         format_uint(out, v as u64, base, width, padc);
     }
@@ -1699,7 +1752,7 @@ fn str_uint(v: u64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ') -> u8[>..] {
 }
 
 // ULEB128 (§3.6), the encoding an image's framing prefix uses
-// (docs/design/serialization.md): what to_bytes writes in front of an
+// (spec §12): what to_bytes writes in front of an
 // array's bytes, so that a reader of a stream or a file can size its read
 // before it has the whole image. A negative v goes out as its 64 bits, ten
 // bytes (`as!`, since that conversion changes the value on purpose).
@@ -1896,7 +1949,7 @@ fn format_flt_mul(limbs: u64[>..]&, f: u64) {
 
 // The value of digit c in base, with letters of either case from 10; -1 if
 // c is not a digit below base.
-fn parse_digit(c: u8, base: i64) -> i64 {
+fn parse_digit(c: u8, base: i64) -> digit: i64 ensures -1 <= digit && digit < 36 {
     let x = c as i64;
     var d = -1;
     if x >= '0' && x <= '9' { d = x - '0'; }
@@ -2173,7 +2226,7 @@ fn parse_f32(s: const u8[:]) -> f32, bool {
 }
 
 // Bytewise lexicographic: -1, 0, 1 (8-byte SWAR `load_le64` + `ctz` fast path).
-pure fn compare(a: const u8[:], b: const u8[:]) -> i64 {
+pure fn compare(a: const u8[:], b: const u8[:]) -> order: i64 ensures -1 <= order && order <= 1 {
     let n = min(a.len, b.len);
     var i: i64 = 0;
     while i + 8 <= n {
@@ -2301,27 +2354,27 @@ const ascii::HEX_DEC_LUT: i8[256] = [
 ];
 
 // The value of a hexadecimal digit, either case: 0 to 15, -1 for any other byte.
-pure inline fn ascii::hex_value(c: u8) -> i64 {
+pure inline fn ascii::hex_value(c: u8) -> digit: i64 ensures -1 <= digit && digit < 16 {
     return ascii::HEX_DEC_LUT[c];
 }
 
 // ASCII whitespace trimmed: a sub-slice of s, no copy.
-fn trim_start(s: u8[:]) -> u8[:] {
+fn trim_start(s: u8[:]) -> rest: u8[:] ensures rest.len <= s.len {
     var i = 0;
     while i < s.len && is_space(s[i]) { i += 1; }
     return s[i..];
 }
-fn trim_end(s: u8[:]) -> u8[:] {
+fn trim_end(s: u8[:]) -> rest: u8[:] ensures rest.len <= s.len {
     var e = s.len;
     while e > 0 && is_space(s[e - 1]) { e -= 1; }
     return s[..e];
 }
-fn trim(s: u8[:]) -> u8[:] { trim_end(trim_start(s)) }
+fn trim(s: u8[:]) -> rest: u8[:] ensures rest.len <= s.len { trim_end(trim_start(s)) }
 
 // The parts between separators, as slices into s; empty parts are kept. The
 // parts are read-only views, so the same function serves a literal and a
 // buffer alike (§9.5).
-fn split(s: u8[:], sep: u8) -> const u8[:][>..] {
+fn split(s: u8[:], sep: u8) -> parts: const u8[:][>..] ensures parts.len > 0 {
     var out: const u8[:][>..] = [];
     var start = 0;
     loop {
@@ -2335,7 +2388,7 @@ fn split(s: u8[:], sep: u8) -> const u8[:][>..] {
 }
 // A separator of several bytes, matched from the left, so occurrences never
 // overlap; an empty one leaves s whole.
-fn split(s: u8[:], sep: u8[:]) -> const u8[:][>..] {
+fn split(s: u8[:], sep: u8[:]) -> parts: const u8[:][>..] ensures parts.len > 0 {
     var out: const u8[:][>..] = [];
     if sep.len == 0 {
         out.push(s);

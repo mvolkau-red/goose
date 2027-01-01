@@ -337,6 +337,43 @@ fn dedup_obj_scratch(d: JDoc&, mark: i64) {
     d.scratch.resize(w, 0);
 }
 
+// Deduplicates `d.scratch[mark..]` (0-alloc linear fast path <=16 pairs, O(K) hash table >16 pairs),
+// builds the `JV_OBJ`, and restores `d.scratch` to `mark`.
+fn finish_obj_scratch(d: JDoc&, mark: i64) -> i32 {
+    let n_pairs = (d.scratch.len - mark) >> 1;
+    if n_pairs > 16 {
+        dedup_obj_scratch(d, mark);
+    } else if n_pairs > 1 {
+        var w = mark;
+        var qi = mark;
+        while qi < d.scratch.len {
+            let kid = d.scratch[qi];
+            let vid = d.scratch[qi + 1];
+            let ks = jdoc_str_slice(d, kid);
+            var rep = false;
+            var pi = mark;
+            while pi < w {
+                if jdoc_str_slice(d, d.scratch[pi]) == ks {
+                    d.scratch[pi + 1] = vid;
+                    rep = true;
+                    break;
+                }
+                pi += 2;
+            }
+            if !rep {
+                d.scratch[w] = kid;
+                d.scratch[w + 1] = vid;
+                w += 2;
+            }
+            qi += 2;
+        }
+        d.scratch.resize(w, 0);
+    }
+    let id = jdoc_obj(d, d.scratch[mark..]);
+    d.scratch.resize(mark, 0);
+    return id;
+}
+
 // Parses one JSON value from `s[p0..end]` into `JDoc`. Returns `val_id, next_pos` (`val_id < 0` on error).
 recursive fn parse_jval(s: const u8[:], p0: i64, end: i64, d: JDoc&, tmp_s: u8[>..]&) -> i32, i64 {
     let p = skip_ws(s, p0, end);
@@ -385,7 +422,6 @@ recursive fn parse_jval(s: const u8[:], p0: i64, end: i64, d: JDoc&, tmp_s: u8[>
         var cur = skip_ws(s, p + 1, end);
         let mark = d.scratch.len;
         if cur < end && s[cur] == '}' { return jdoc_obj(d, d.scratch[mark..]), cur + 1; }
-        var defer_dedup = false;
         loop {
             cur = skip_ws(s, cur, end);
             if cur >= end || s[cur] != '"' { d.scratch.resize(mark, 0); return -1, cur; }
@@ -403,32 +439,12 @@ recursive fn parse_jval(s: const u8[:], p0: i64, end: i64, d: JDoc&, tmp_s: u8[>
             if cur >= end || s[cur] != ':' { d.scratch.resize(mark, 0); return -1, cur; }
             let vid, np = parse_jval(s, cur + 1, end, d, tmp_s);
             if vid < 0 { d.scratch.resize(mark, 0); return -1, np; }
-            // jq semantics: duplicate key overwrites previous key in place (<=16 linear, >16 O(1) hash dedup at `}`).
-            if !defer_dedup && (d.scratch.len - mark) < 32 {
-                let kslice = jdoc_str_slice(d, kid);
-                var replaced = false;
-                var qi = mark;
-                while qi < d.scratch.len {
-                    if jdoc_str_slice(d, d.scratch[qi]) == kslice {
-                        d.scratch[qi + 1] = vid;
-                        replaced = true;
-                        break;
-                    }
-                    qi += 2;
-                }
-                if !replaced { d.scratch.push(kid); d.scratch.push(vid); }
-            } else {
-                defer_dedup = true;
-                d.scratch.push(kid);
-                d.scratch.push(vid);
-            }
+            d.scratch.push(kid);
+            d.scratch.push(vid);
             cur = skip_ws(s, np, end);
             if cur >= end { d.scratch.resize(mark, 0); return -1, cur; }
             if s[cur] == '}' {
-                if defer_dedup { dedup_obj_scratch(d, mark); }
-                let id = jdoc_obj(d, d.scratch[mark..]);
-                d.scratch.resize(mark, 0);
-                return id, cur + 1;
+                return finish_obj_scratch(d, mark), cur + 1;
             }
             if s[cur] != ',' { d.scratch.resize(mark, 0); return -1, cur; }
             cur += 1;
@@ -612,20 +628,91 @@ fn qp_match_kw(src: const u8[:], qp: QParser&, kw: const u8[:]) -> bool {
     return true;
 }
 
+fn qp_intern_str_seg(raw_seg: const u8[:], seg_esc: bool, pr: Prog&) -> i32, i32, bool {
+    if !seg_esc {
+        let so, sl = prog_str(pr, raw_seg);
+        return so, sl, true;
+    }
+    var tmp: u8[>..] = [];
+    if !unescape_jstr_into(raw_seg, tmp) { return 0, 0, false; }
+    let so, sl = prog_str(pr, tmp[..]);
+    return so, sl, true;
+}
+
 fn qp_read_str(src: const u8[:], qp: QParser&, pr: Prog&) -> i32, i32, bool {
     // Assumes src[qp.pos] == '"'.
     let cl, esc = scan_jstr(src, qp.pos + 1, src.len);
     if cl < 0 { qp.err = true; return 0, 0, false; }
     let inner = src[qp.pos + 1..cl];
     qp.pos = cl + 1;
-    if !esc {
-        let o, l = prog_str(pr, inner);
-        return o, l, true;
+    let so, sl, ok = qp_intern_str_seg(inner, esc, pr);
+    if !ok { qp.err = true; return 0, 0, false; }
+    return so, sl, true;
+}
+
+fn qp_append_str_seg(raw_seg: const u8[:], seg_esc: bool, acc: i32, pr: Prog&) -> i32, bool {
+    let so, sl, ok = qp_intern_str_seg(raw_seg, seg_esc, pr);
+    if !ok { return -1, false; }
+    let lit = prog_add(pr, Expr { kind: EX_LIT_STR, str_off: so, str_len: sl, .. });
+    return if acc < 0 { lit } else { prog_add(pr, Expr { kind: EX_BINOP, aux: OP_ADD, left: acc, right: lit, .. }) }, true;
+}
+
+// `54A-0B-DEVLOOP-FAST`: String expression parser supporting `jq` `"\(...)"` interpolation with 0 new AST nodes.
+// Fast-paths plain strings (no `\(`) to a single `EX_LIT_STR` so all `FastPlan` zero-DOM fast paths stay 100% intact!
+recursive fn qp_parse_str_expr(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 {
+    // Assumes src[qp.pos] == '"'.
+    qp.pos += 1;
+    var seg_start = qp.pos;
+    var seg_esc = false;
+    var has_interp = false;
+    var acc: i32 = -1;
+    loop {
+        if qp.pos >= src.len { qp.err = true; return -1; }
+        let ch = src[qp.pos];
+        if ch < 0x20 { qp.err = true; return -1; }
+        if ch == '\\' {
+            if qp.pos + 1 >= src.len { qp.err = true; return -1; }
+            if src[qp.pos + 1] == '(' {
+                if qp.pos > seg_start {
+                    let next_acc, ok = qp_append_str_seg(src[seg_start..qp.pos], seg_esc, acc, pr);
+                    if !ok { qp.err = true; return -1; }
+                    acc = next_acc;
+                }
+                has_interp = true;
+                qp.pos += 2;
+                let inner = qp_parse_pipe(src, qp, pr);
+                if qp.err || inner < 0 { return -1; }
+                qp_ws(src, qp);
+                if qp.pos >= src.len || src[qp.pos] != ')' { qp.err = true; return -1; }
+                qp.pos += 1;
+                let tostr = prog_add(pr, Expr { kind: EX_CALL, aux: BI_TOSTRING, left: -1, .. });
+                let part = prog_add(pr, Expr { kind: EX_PIPE, left: inner, right: tostr, .. });
+                acc = if acc < 0 { part } else { prog_add(pr, Expr { kind: EX_BINOP, aux: OP_ADD, left: acc, right: part, .. }) };
+                seg_start = qp.pos;
+                seg_esc = false;
+                continue;
+            }
+            seg_esc = true;
+            qp.pos += 2;
+            continue;
+        }
+        if ch == '"' {
+            let raw_seg = src[seg_start..qp.pos];
+            qp.pos += 1;
+            if !has_interp {
+                let so, sl, ok = qp_intern_str_seg(raw_seg, seg_esc, pr);
+                if !ok { qp.err = true; return -1; }
+                return prog_add(pr, Expr { kind: EX_LIT_STR, str_off: so, str_len: sl, .. });
+            }
+            if raw_seg.len > 0 {
+                let next_acc, ok = qp_append_str_seg(raw_seg, seg_esc, acc, pr);
+                if !ok { qp.err = true; return -1; }
+                acc = next_acc;
+            }
+            return acc;
+        }
+        qp.pos += 1;
     }
-    var tmp: u8[>..] = [];
-    if !unescape_jstr_into(inner, tmp) { qp.err = true; return 0, 0, false; }
-    let o, l = prog_str(pr, tmp[..]);
-    return o, l, true;
 }
 
 recursive fn qp_parse_pipe(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 {
@@ -921,9 +1008,8 @@ recursive fn qp_parse_primary(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 
             var kexpr: i32 = -1;
             var vexpr: i32 = -1;
             if qp.pos < src.len && src[qp.pos] == '"' {
-                let o, l, ok = qp_read_str(src, qp, pr);
-                if !ok { pr.scratch.resize(mark, 0); return -1; }
-                kexpr = prog_add(pr, Expr { kind: EX_LIT_STR, str_off: o, str_len: l, .. });
+                kexpr = qp_parse_str_expr(src, qp, pr);
+                if qp.err || kexpr < 0 { pr.scratch.resize(mark, 0); return -1; }
                 qp_ws(src, qp);
                 if qp.pos >= src.len || src[qp.pos] != ':' { qp.err = true; pr.scratch.resize(mark, 0); return -1; }
                 qp.pos += 1;
@@ -972,9 +1058,7 @@ recursive fn qp_parse_primary(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 
         return prog_add(pr, Expr { kind: EX_OBJ_CON, str_off: poff, str_len: (plen / 2) as! i32, .. });
     }
     if c == '"' {
-        let o, l, ok = qp_read_str(src, qp, pr);
-        if !ok { return -1; }
-        return prog_add(pr, Expr { kind: EX_LIT_STR, str_off: o, str_len: l, .. });
+        return qp_parse_str_expr(src, qp, pr);
     }
     if c == '$' {
         qp.pos += 1;
@@ -1158,16 +1242,24 @@ pure fn obj_next_sorted_key(d: const JDoc&, obj: JVal, prev_idx: i64) -> i64 {
     return best;
 }
 
-recursive fn jval_cmp(d: const JDoc&, a: i32, b: i32) -> i64 {
+// Shared exact numeric comparator across `jval_cmp`, `fast_test_raw_pred`, and `tape_eval_fast_pred`.
+pure inline fn cmp_jnum_pair(a_int: bool, a_i: i64, a_f: f64,
+                             b_int: bool, b_i: i64, b_f: f64) -> i64 {
+    if a_int && b_int {
+        return if a_i < b_i { -1 } else if a_i > b_i { 1 } else { 0 };
+    }
+    if b_int { return json::tape_cmp_f64_i64(a_f, b_i); }
+    if a_int { return -json::tape_cmp_f64_i64(b_f, a_i); }
+    return if a_f < b_f { -1 } else if a_f > b_f { 1 } else { 0 };
+}
+
+recursive fn jval_cmp(d: const JDoc&, a: i32, b: i32, work: i32[>..]&) -> i64 {
     let va = d.vals[a];
     let vb = d.vals[b];
     if va.kind != vb.kind { return (va.kind as i64) - vb.kind; }
     if va.kind == JV_NULL || va.kind == JV_FALSE || va.kind == JV_TRUE { return 0; }
     if va.kind == JV_NUM {
-        if va.is_int && vb.is_int {
-            return if va.inum < vb.inum { -1 } else if va.inum > vb.inum { 1 } else { 0 };
-        }
-        return if va.num < vb.num { -1 } else if va.num > vb.num { 1 } else { 0 };
+        return cmp_jnum_pair(va.is_int, va.inum, va.num, vb.is_int, vb.inum, vb.num);
     }
     if va.kind == JV_STR {
         return cmp_bytes(jdoc_str_slice(d, a), jdoc_str_slice(d, b));
@@ -1175,12 +1267,48 @@ recursive fn jval_cmp(d: const JDoc&, a: i32, b: i32) -> i64 {
     if va.kind == JV_ARR {
         let n = min(va.len, vb.len);
         for i in 0..n {
-            let c = jval_cmp(d, d.items[va.off + i], d.items[vb.off + i]);
+            let c = jval_cmp(d, d.items[va.off + i], d.items[vb.off + i], work);
             if c != 0 { return c; }
         }
         return (va.len as i64) - vb.len;
     }
-    // jq object comparison: compare sorted key arrays lexicographically first, then values in sorted-key order (0 allocs).
+    // jq object comparison: compare sorted key arrays lexicographically first, then values in sorted-key order.
+    if va.len == 0 || vb.len == 0 { return (va.len as i64) - vb.len; }
+    if va.len > 16 || vb.len > 16 {
+        let ma = work.len;
+        for i in 0..va.len { work.push(i); }
+        let mb = work.len;
+        for i in 0..vb.len { work.push(i); }
+        sort(work[ma..mb]) { x, y =>
+            let xi: i64 = x;
+            let yi: i64 = y;
+            cmp_bytes(jdoc_str_slice(d, d.items[va.off + xi * 2]),
+                      jdoc_str_slice(d, d.items[va.off + yi * 2])) < 0
+        };
+        sort(work[mb..]) { x, y =>
+            let xi: i64 = x;
+            let yi: i64 = y;
+            cmp_bytes(jdoc_str_slice(d, d.items[vb.off + xi * 2]),
+                      jdoc_str_slice(d, d.items[vb.off + yi * 2])) < 0
+        };
+        let n = min(va.len, vb.len);
+        for i in 0..n {
+            let ai: i64 = work[ma + i];
+            let bi: i64 = work[mb + i];
+            let ck = cmp_bytes(jdoc_str_slice(d, d.items[va.off + ai * 2]),
+                               jdoc_str_slice(d, d.items[vb.off + bi * 2]));
+            if ck != 0 { work.resize(ma, 0); return ck; }
+        }
+        if va.len != vb.len { work.resize(ma, 0); return (va.len as i64) - vb.len; }
+        for i in 0..va.len {
+            let ai: i64 = work[ma + i];
+            let bi: i64 = work[mb + i];
+            let cv = jval_cmp(d, d.items[va.off + ai * 2 + 1], d.items[vb.off + bi * 2 + 1], work);
+            if cv != 0 { work.resize(ma, 0); return cv; }
+        }
+        work.resize(ma, 0);
+        return 0;
+    }
     let n = min(va.len, vb.len);
     var pa: i64 = -1;
     var pb: i64 = -1;
@@ -1197,7 +1325,7 @@ recursive fn jval_cmp(d: const JDoc&, a: i32, b: i32) -> i64 {
     for _ in 0..va.len {
         pa = obj_next_sorted_key(d, va, pa);
         pb = obj_next_sorted_key(d, vb, pb);
-        let cv = jval_cmp(d, d.items[va.off + pa * 2 + 1], d.items[vb.off + pb * 2 + 1]);
+        let cv = jval_cmp(d, d.items[va.off + pa * 2 + 1], d.items[vb.off + pb * 2 + 1], work);
         if cv != 0 { return cv; }
     }
     return 0;
@@ -1256,30 +1384,24 @@ fn jdoc_add(d: JDoc&, a: i32, b: i32) -> i32 {
         return jdoc_str(d, buf[..]);
     }
     if va.kind == JV_ARR && vb.kind == JV_ARR {
-        var es: i32[>..] = [];
-        for i in 0..va.len { es.push(d.items[va.off + i]); }
-        for i in 0..vb.len { es.push(d.items[vb.off + i]); }
-        return jdoc_arr(d, es[..]);
+        let mark = d.scratch.len;
+        for i in 0..va.len { d.scratch.push(d.items[va.off + i]); }
+        for i in 0..vb.len { d.scratch.push(d.items[vb.off + i]); }
+        let id = jdoc_arr(d, d.scratch[mark..]);
+        d.scratch.resize(mark, 0);
+        return id;
     }
     if va.kind == JV_OBJ && vb.kind == JV_OBJ {
-        var kv: i32[>..] = [];
+        let mark = d.scratch.len;
         for i in 0..va.len {
-            kv.push(d.items[va.off + i * 2]);
-            kv.push(d.items[va.off + i * 2 + 1]);
+            d.scratch.push(d.items[va.off + i * 2]);
+            d.scratch.push(d.items[va.off + i * 2 + 1]);
         }
         for i in 0..vb.len {
-            let bk = d.items[vb.off + i * 2];
-            let bv = d.items[vb.off + i * 2 + 1];
-            let ks = jdoc_str_slice(d, bk);
-            var found = false;
-            var qi: i64 = 0;
-            while qi < kv.len {
-                if jdoc_str_slice(d, kv[qi]) == ks { kv[qi + 1] = bv; found = true; break; }
-                qi += 2;
-            }
-            if !found { kv.push(bk); kv.push(bv); }
+            d.scratch.push(d.items[vb.off + i * 2]);
+            d.scratch.push(d.items[vb.off + i * 2 + 1]);
         }
-        return jdoc_obj(d, kv[..]);
+        return finish_obj_scratch(d, mark);
     }
     return jdoc_null(d);
 }
@@ -1398,19 +1520,12 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
             eval_expr(pr, ve, cur, d, env, vdoc, stk);
             let vid = if stk.len > v_mark { stk[v_mark] } else { jdoc_null(d) };
             stk.resize(v_mark, 0);
-            let ks = jdoc_str_slice(d, kid);
-            var replaced = false;
-            var qi = kv_mark;
-            while qi < stk.len {
-                if jdoc_str_slice(d, stk[qi]) == ks { stk[qi + 1] = vid; replaced = true; break; }
-                qi += 2;
-            }
-            if !replaced {
-                stk.push(kid);
-                stk.push(vid);
-            }
+            stk.push(kid);
+            stk.push(vid);
         }
-        let oid = jdoc_obj(d, stk[kv_mark..]);
+        let s_mark = d.scratch.len;
+        for qi in kv_mark..stk.len { d.scratch.push(stk[qi]); }
+        let oid = finish_obj_scratch(d, s_mark);
         stk.resize(kv_mark, 0);
         stk.push(oid);
         return;
@@ -1466,17 +1581,21 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
         let r_mark = stk.len;
         eval_expr(pr, e.right, cur, d, env, vdoc, stk);
         let r_end = stk.len;
+        var cwork: i32[>..] = [];
         for li in l_mark..r_mark {
             let a = stk[li];
             for ri in r_mark..r_end {
                 let b = stk[ri];
-                if e.aux == OP_EQ { stk.push(jdoc_bool(d, jval_cmp(d, a, b) == 0)); }
-                else if e.aux == OP_NE { stk.push(jdoc_bool(d, jval_cmp(d, a, b) != 0)); }
-                else if e.aux == OP_LT { stk.push(jdoc_bool(d, jval_cmp(d, a, b) < 0)); }
-                else if e.aux == OP_LE { stk.push(jdoc_bool(d, jval_cmp(d, a, b) <= 0)); }
-                else if e.aux == OP_GT { stk.push(jdoc_bool(d, jval_cmp(d, a, b) > 0)); }
-                else if e.aux == OP_GE { stk.push(jdoc_bool(d, jval_cmp(d, a, b) >= 0)); }
-                else if e.aux == OP_AND { stk.push(jdoc_bool(d, jval_truthy(d, a) && jval_truthy(d, b))); }
+                if e.aux >= OP_EQ && e.aux <= OP_GE {
+                    let c = jval_cmp(d, a, b, cwork);
+                    let ok = if e.aux == OP_EQ { c == 0 }
+                             else if e.aux == OP_NE { c != 0 }
+                             else if e.aux == OP_LT { c < 0 }
+                             else if e.aux == OP_LE { c <= 0 }
+                             else if e.aux == OP_GT { c > 0 }
+                             else { c >= 0 };
+                    stk.push(jdoc_bool(d, ok));
+                } else if e.aux == OP_AND { stk.push(jdoc_bool(d, jval_truthy(d, a) && jval_truthy(d, b))); }
                 else if e.aux == OP_OR { stk.push(jdoc_bool(d, jval_truthy(d, a) || jval_truthy(d, b))); }
                 else if e.aux == OP_ADD { stk.push(jdoc_add(d, a, b)); }
                 else if d.vals[a].kind == JV_NUM && d.vals[b].kind == JV_NUM {
@@ -1672,7 +1791,7 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
             },
             BI_FROM_ENTRIES => {
                 let v = d.vals[cur];
-                var kv: i32[>..] = [];
+                let mark = d.scratch.len;
                 if v.kind == JV_ARR {
                     for i in 0..v.len {
                         let elem = d.items[v.off + i];
@@ -1683,27 +1802,63 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
                         var vid = jdoc_obj_get(d, elem, "value");
                         if d.vals[vid].kind == JV_NULL { vid = jdoc_obj_get(d, elem, "Value"); }
                         if d.vals[kid].kind == JV_STR {
-                            let ks = jdoc_str_slice(d, kid);
-                            var rep = false;
-                            var qi: i64 = 0;
-                            while qi < kv.len {
-                                if jdoc_str_slice(d, kv[qi]) == ks { kv[qi + 1] = vid; rep = true; break; }
-                                qi += 2;
-                            }
-                            if !rep { kv.push(kid); kv.push(vid); }
+                            d.scratch.push(kid);
+                            d.scratch.push(vid);
                         }
                     }
                 }
-                stk.push(jdoc_obj(d, kv[..]));
+                stk.push(finish_obj_scratch(d, mark));
                 return;
             },
             BI_ADD => {
                 let v = d.vals[cur];
                 if v.kind == JV_ARR {
                     if v.len == 0 { stk.push(jdoc_null(d)); return; }
-                    var acc = d.items[v.off];
-                    for i in 1..v.len { acc = jdoc_add(d, acc, d.items[v.off + i]); }
-                    stk.push(acc);
+                    var k0: u8 = 0;
+                    var all_same = true;
+                    for i in 0..v.len {
+                        let ek = d.vals[d.items[v.off + i]].kind;
+                        if ek == JV_NULL { continue; }
+                        if k0 == 0 { k0 = ek; }
+                        else if ek != k0 { all_same = false; break; }
+                    }
+                    if k0 == 0 {
+                        stk.push(jdoc_null(d));
+                    } else if all_same && k0 == JV_STR {
+                        var sbuf: u8[>..] = [];
+                        for i in 0..v.len {
+                            let id = d.items[v.off + i];
+                            if d.vals[id].kind == JV_STR { sbuf.append(jdoc_str_slice(d, id)); }
+                        }
+                        stk.push(jdoc_str(d, sbuf[..]));
+                    } else if all_same && k0 == JV_ARR {
+                        let mark = d.scratch.len;
+                        for i in 0..v.len {
+                            let ev = d.vals[d.items[v.off + i]];
+                            if ev.kind == JV_ARR {
+                                for j in 0..ev.len { d.scratch.push(d.items[ev.off + j]); }
+                            }
+                        }
+                        let aid = jdoc_arr(d, d.scratch[mark..]);
+                        d.scratch.resize(mark, 0);
+                        stk.push(aid);
+                    } else if all_same && k0 == JV_OBJ {
+                        let mark = d.scratch.len;
+                        for i in 0..v.len {
+                            let ev = d.vals[d.items[v.off + i]];
+                            if ev.kind == JV_OBJ {
+                                for j in 0..ev.len {
+                                    d.scratch.push(d.items[ev.off + j * 2]);
+                                    d.scratch.push(d.items[ev.off + j * 2 + 1]);
+                                }
+                            }
+                        }
+                        stk.push(finish_obj_scratch(d, mark));
+                    } else {
+                        var acc = d.items[v.off];
+                        for i in 1..v.len { acc = jdoc_add(d, acc, d.items[v.off + i]); }
+                        stk.push(acc);
+                    }
                 } else {
                     stk.push(jdoc_null(d));
                 }
@@ -1712,11 +1867,12 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
             BI_SORT | BI_UNIQUE | BI_REVERSE | BI_MIN | BI_MAX => {
                 let v = d.vals[cur];
                 if v.kind != JV_ARR { stk.push(jdoc_null(d)); return; }
+                var cwork: i32[>..] = [];
                 if e.aux == BI_MIN || e.aux == BI_MAX {
                     if v.len == 0 { stk.push(jdoc_null(d)); return; }
                     var best = d.items[v.off];
                     for i in 1..v.len {
-                        let c = jval_cmp(d, d.items[v.off + i], best);
+                        let c = jval_cmp(d, d.items[v.off + i], best, cwork);
                         if (e.aux == BI_MIN && c < 0) || (e.aux == BI_MAX && c > 0) { best = d.items[v.off + i]; }
                     }
                     stk.push(best);
@@ -1731,11 +1887,11 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
                     stk.push(jdoc_arr(d, es[..]));
                     return;
                 }
-                if es.len > 1 { sort(es[..]) { a, b => jval_cmp(d, a, b) < 0 }; }
+                if es.len > 1 { sort(es[..]) { a, b => jval_cmp(d, a, b, cwork) < 0 }; }
                 if e.aux == BI_UNIQUE {
                     var u: i32[>..] = [];
                     for i in 0..es.len {
-                        if i == 0 || jval_cmp(d, es[i], es[i - 1]) != 0 { u.push(es[i]); }
+                        if i == 0 || jval_cmp(d, es[i], es[i - 1], cwork) != 0 { u.push(es[i]); }
                     }
                     stk.push(jdoc_arr(d, u[..]));
                     return;
@@ -1770,9 +1926,12 @@ recursive fn eval_expr(pr: const Prog&, eid: i32, cur: i32, d: JDoc&, env: const
 // directly on raw JSON byte slices without constructing any DOM (`15-30x` faster than `jq`,
 // `5-15x` faster than `jaq` on 20+ MB NDJSON!).
 
-const FP_NONE: u8 = 0;
-const FP_PATH: u8 = 1;    // .a.b.c (with optional select predicate; scalar values only)
-const FP_OBJ:  u8 = 2;    // {k1: .p1, k2: .p2} (with optional select predicate; scalar field values only)
+const FP_NONE:         u8 = 0;
+const FP_PATH:         u8 = 1; // .a.b.c (with optional select predicate; scalar values only)
+const FP_OBJ:          u8 = 2; // {k1: .p1, k2: .p2} (with optional select predicate; scalar field values only)
+const FP_TAPE_GENERAL: u8 = 3; // select(pred) [| general_rhs]: zero-alloc JsonTape predicate early-reject before DOM!
+
+const GJQ_MAX_WORKERS: i64 = 32;
 
 struct FastSeg {
     is_idx: bool = false,
@@ -1785,7 +1944,8 @@ root struct FastPlan {
     mode:          u8   = FP_NONE,
     has_pred:      bool = false,
     all_top_level: bool = false, // true when pred & all out fields are depth-1 object keys (single-pass scan!)
-    pred_op:       i32  = 0,  // 0 = truthy, OP_EQ..OP_GE
+    rhs_root:      i32  = -1,    // for FP_TAPE_GENERAL: RHS expr id (`-1` = emit whole matching value)
+    pred_op:       i32  = 0,     // 0 = truthy, OP_EQ..OP_GE
     pred_lit_k:    u8   = 0,  // JV_NULL/JV_FALSE/JV_TRUE/JV_NUM/JV_STR
     pred_num:      f64  = 0.0,
     pred_is_int:   bool = false,
@@ -1844,8 +2004,14 @@ fn try_compile_pred(pr: const Prog&, eid: i32, fp: FastPlan&) -> bool {
         else if re.kind == EX_LIT_NUM {
             fp.pred_lit_k = JV_NUM;
             fp.pred_num = re.num;
-            fp.pred_is_int = re.is_int;
-            fp.pred_inum = re.inum;
+            if re.is_int {
+                fp.pred_is_int = true;
+                fp.pred_inum = re.inum;
+            } else {
+                let iv, ok_i = safe_f64_to_i64(re.num);
+                fp.pred_is_int = ok_i && iv == re.num;
+                fp.pred_inum = if fp.pred_is_int { iv } else { 0 };
+            }
         } else {
             fp.pred_lit_k = JV_STR;
             let s = prog_str_slice(pr, re);
@@ -1866,73 +2032,106 @@ fn try_compile_pred(pr: const Prog&, eid: i32, fp: FastPlan&) -> bool {
 
 fn try_compile_fast_plan(pr: const Prog&, opts: JqOpts, fp: FastPlan&) {
     fp.mode = FP_NONE;
-    if opts.sort_keys || opts.slurp || opts.null_input || opts.raw_input { return; }
+    fp.has_pred = false;
+    fp.rhs_root = -1;
+    if opts.slurp || opts.null_input || opts.raw_input { return; }
     if pr.root < 0 { return; }
 
     var body = pr.root;
     let r = pr.exprs[body];
-    // Optional leading `select(...) | body` stage.
-    if r.kind == EX_PIPE {
-        let le = pr.exprs[r.left];
-        if le.kind == EX_CALL && le.aux == BI_SELECT && le.left >= 0 {
-            if !try_compile_pred(pr, le.left, fp) { fp.mode = FP_NONE; return; }
-            body = r.right;
+    // Bare `select(pred)` -> tape-level zero-alloc predicate early-reject before DOM!
+    if r.kind == EX_CALL && r.aux == BI_SELECT && r.left >= 0 {
+        if try_compile_pred(pr, r.left, fp) {
+            fp.mode = FP_TAPE_GENERAL;
+            fp.rhs_root = -1;
         }
-    }
-
-    let be = pr.exprs[body];
-    // Case 1: Object projection `{k1: .p1, k2: .p2}` (with `-c` compact).
-    if be.kind == EX_OBJ_CON && opts.compact && be.str_len > 0 {
-        for i in 0..be.str_len {
-            let ke = pr.exprs[pr.obj_pairs[be.str_off + i * 2]];
-            let ve_id = pr.obj_pairs[be.str_off + i * 2 + 1];
-            if ke.kind != EX_LIT_STR { fp.mode = FP_NONE; return; }
-            let ks = prog_str_slice(pr, ke);
-            // Duplicate output keys fall back to general evaluator (last-key-wins dedup).
-            for pi in 0..fp.ok_offs.len {
-                if fp.keys_buf[fp.ok_offs[pi]..fp.ok_offs[pi] + fp.ok_lens[pi]] == ks {
-                    fp.mode = FP_NONE;
-                    return;
-                }
-            }
-            let oko = fp.keys_buf.len as! i32;
-            fp.keys_buf.append(ks);
-            let eko = fp.esc_keys_buf.len as! i32;
-            fp.esc_keys_buf.push(if i == 0 { '{' } else { ',' });
-            json::format_string(fp.esc_keys_buf, ks);
-            fp.esc_keys_buf.push(':');
-            let ekl = (fp.esc_keys_buf.len as! i32) - eko;
-            let so = fp.out_segs.len as! i32;
-            if !collect_path_segs(pr, ve_id, fp.keys_buf, fp.out_segs) || fp.out_segs.len == so {
-                fp.mode = FP_NONE;
-                return;
-            }
-            fp.ok_offs.push(oko);
-            fp.ok_lens.push(ks.len as! i32);
-            fp.ek_offs.push(eko);
-            fp.ek_lens.push(ekl);
-            fp.seg_offs.push(so);
-            fp.seg_lens.push((fp.out_segs.len as! i32) - so);
-        }
-        fp.mode = FP_OBJ;
-        var top_ok = fp.ok_offs.len <= 8 && (!fp.has_pred || (fp.pred_segs.len == 1 && !fp.pred_segs[0].is_idx));
-        if top_ok {
-            for i in 0..fp.ok_offs.len {
-                if fp.seg_lens[i] != 1 || fp.out_segs[fp.seg_offs[i]].is_idx { top_ok = false; break; }
-            }
-        }
-        fp.all_top_level = top_ok;
         return;
     }
-
-    // Case 2: Pure field/index path `.a.b` (emits scalar/raw or compact slice directly!).
-    if collect_path_segs(pr, body, fp.keys_buf, fp.out_segs) && fp.out_segs.len > 0 {
-        if opts.compact || opts.raw_output {
-            fp.mode = FP_PATH;
-            fp.all_top_level = fp.out_segs.len == 1 && !fp.out_segs[0].is_idx
-                               && (!fp.has_pred || (fp.pred_segs.len == 1 && !fp.pred_segs[0].is_idx));
-            return;
+    // Walk down left-associative `EX_PIPE` spine to extract a leading `select(pred)` stage
+    // (handles both 2-stage `select(p) | body` AND 3+ stage `select(p1) | select(p2) | rhs`!).
+    if r.kind == EX_PIPE {
+        var pipe_depth: i64 = 0;
+        var cur_l = body;
+        while pr.exprs[cur_l].kind == EX_PIPE {
+            cur_l = pr.exprs[cur_l].left;
+            pipe_depth += 1;
         }
+        let le = pr.exprs[cur_l];
+        if le.kind == EX_CALL && le.aux == BI_SELECT && le.left >= 0 {
+            if !try_compile_pred(pr, le.left, fp) { fp.mode = FP_NONE; return; }
+            if pipe_depth == 1 {
+                body = r.right;
+            } else {
+                // 3+ stage pipe: reject non-matching lines on JsonTape, run full pipe on hits!
+                fp.mode = FP_TAPE_GENERAL;
+                fp.rhs_root = pr.root;
+                return;
+            }
+        }
+    }
+
+    if !opts.sort_keys {
+        let be = pr.exprs[body];
+        // Case 1: Object projection `{k1: .p1, k2: .p2}` (with `-c` compact).
+        if be.kind == EX_OBJ_CON && opts.compact && be.str_len > 0 {
+            var ok_obj = true;
+            for i in 0..be.str_len {
+                let ke = pr.exprs[pr.obj_pairs[be.str_off + i * 2]];
+                let ve_id = pr.obj_pairs[be.str_off + i * 2 + 1];
+                if ke.kind != EX_LIT_STR { ok_obj = false; break; }
+                let ks = prog_str_slice(pr, ke);
+                for pi in 0..fp.ok_offs.len {
+                    if fp.keys_buf[fp.ok_offs[pi]..fp.ok_offs[pi] + fp.ok_lens[pi]] == ks {
+                        ok_obj = false; break;
+                    }
+                }
+                if !ok_obj { break; }
+                let oko = fp.keys_buf.len as! i32;
+                fp.keys_buf.append(ks);
+                let eko = fp.esc_keys_buf.len as! i32;
+                fp.esc_keys_buf.push(if i == 0 { '{' } else { ',' });
+                json::format_string(fp.esc_keys_buf, ks);
+                fp.esc_keys_buf.push(':');
+                let ekl = (fp.esc_keys_buf.len as! i32) - eko;
+                let so = fp.out_segs.len as! i32;
+                if !collect_path_segs(pr, ve_id, fp.keys_buf, fp.out_segs) || fp.out_segs.len == so {
+                    ok_obj = false; break;
+                }
+                fp.ok_offs.push(oko);
+                fp.ok_lens.push(ks.len as! i32);
+                fp.ek_offs.push(eko);
+                fp.ek_lens.push(ekl);
+                fp.seg_offs.push(so);
+                fp.seg_lens.push((fp.out_segs.len as! i32) - so);
+            }
+            if ok_obj {
+                fp.mode = FP_OBJ;
+                var top_ok = fp.ok_offs.len <= 8 && (!fp.has_pred || (fp.pred_segs.len == 1 && !fp.pred_segs[0].is_idx));
+                if top_ok {
+                    for i in 0..fp.ok_offs.len {
+                        if fp.seg_lens[i] != 1 || fp.out_segs[fp.seg_offs[i]].is_idx { top_ok = false; break; }
+                    }
+                }
+                fp.all_top_level = top_ok;
+                return;
+            }
+        }
+
+        // Case 2: Pure field/index path `.a.b` (emits scalar/raw or compact slice directly!).
+        if collect_path_segs(pr, body, fp.keys_buf, fp.out_segs) && fp.out_segs.len > 0 {
+            if opts.compact || opts.raw_output {
+                fp.mode = FP_PATH;
+                fp.all_top_level = fp.out_segs.len == 1 && !fp.out_segs[0].is_idx
+                                   && (!fp.has_pred || (fp.pred_segs.len == 1 && !fp.pred_segs[0].is_idx));
+                return;
+            }
+        }
+    }
+    // Case 3: Any `select(pred) | <general_rhs>` uses zero-alloc `json::JsonTape` predicate early-reject!
+    if fp.has_pred {
+        fp.mode = FP_TAPE_GENERAL;
+        fp.rhs_root = body;
+        return;
     }
     fp.mode = FP_NONE;
 }
@@ -2063,20 +2262,28 @@ fn fast_test_raw_pred(raw: const u8[:], fp: const FastPlan&, unesc: u8[>..]&) ->
             cmp = cmp_bytes(unesc[..], want);
         }
     } else if rk == JV_NUM {
-        if fp.pred_is_int && find_byte(raw, '.') < 0 && find_byte(raw, 'e') < 0 && find_byte(raw, 'E') < 0 {
+        var lhs_is_int = false;
+        var lhs_i: i64 = 0;
+        var lhs_f: f64 = 0.0;
+        if find_byte(raw, '.') < 0 && find_byte(raw, 'e') < 0 && find_byte(raw, 'E') < 0 {
             let iv, ok_i = parse_int(raw);
             if ok_i {
-                cmp = if iv < fp.pred_inum { -1 } else if iv > fp.pred_inum { 1 } else { 0 };
+                lhs_is_int = true;
+                lhs_i = iv;
+                lhs_f = iv;
             } else {
                 let fv, ok_f = parse_flt(raw);
                 if !ok_f { return false, false; }
-                cmp = if fv < fp.pred_num { -1 } else if fv > fp.pred_num { 1 } else { 0 };
+                lhs_f = fv;
             }
         } else {
             let fv, ok_f = parse_flt(raw);
             if !ok_f { return false, false; }
-            cmp = if fv < fp.pred_num { -1 } else if fv > fp.pred_num { 1 } else { 0 };
+            lhs_f = fv;
+            let iv, ok_i = safe_f64_to_i64(fv);
+            if ok_i && iv == fv { lhs_is_int = true; lhs_i = iv; }
         }
+        cmp = cmp_jnum_pair(lhs_is_int, lhs_i, lhs_f, fp.pred_is_int, fp.pred_inum, fp.pred_num);
     }
     let res = if fp.pred_op == OP_EQ { cmp == 0 }
               else if fp.pred_op == OP_NE { cmp != 0 }
@@ -2295,16 +2502,151 @@ fn run_fast_ndjson(data: const u8[:], fp: const FastPlan&, opts: JqOpts, out: u8
     return true, any_out, last_tr;
 }
 
-// Ordered parallel NDJSON worker messages (for >= 512 KiB chunks).
+// Evaluates `FastPlan` predicate directly on a flat `json::JsonTape` (O(1) subtree skip, 0 DOM allocs!).
+// Returns `(matched, ok)` — `ok = false` cleanly triggers fallback on non-scalar ordering edge cases.
+fn tape_eval_fast_pred(tape: const json::JsonTape&, line: const u8[:], fp: const FastPlan&) -> bool, bool {
+    var cur: i64 = 0;
+    var missing = false;
+    for seg in fp.pred_segs {
+        let tg = json::tape_tag(tape, cur);
+        if seg.is_idx {
+            if tg == json::TAPE_ARR_START {
+                cur = json::tape_arr_get(tape, cur, seg.idx);
+                if cur < 0 { missing = true; break; }
+            } else if tg == json::TAPE_NULL {
+                missing = true; break;
+            } else {
+                return false, false;
+            }
+        } else {
+            if tg == json::TAPE_OBJ_START {
+                let k = fp.keys_buf[seg.k_off..seg.k_off + seg.k_len];
+                cur = json::tape_obj_get(tape, line, cur, k);
+                if cur < 0 { missing = true; break; }
+            } else if tg == json::TAPE_NULL {
+                missing = true; break;
+            } else {
+                return false, false;
+            }
+        }
+    }
+    let tg: u8 = if missing { json::TAPE_NULL } else { json::tape_tag(tape, cur) };
+    if fp.pred_op == 0 {
+        return tg != json::TAPE_NULL && tg != json::TAPE_FALSE, true;
+    }
+    var rk: u8 = JV_NULL;
+    if tg == json::TAPE_FALSE { rk = JV_FALSE; }
+    else if tg == json::TAPE_TRUE { rk = JV_TRUE; }
+    else if tg == json::TAPE_INT || tg == json::TAPE_U64 || tg == json::TAPE_F64 { rk = JV_NUM; }
+    else if tg == json::TAPE_STR || tg == json::TAPE_STR_LONG { rk = JV_STR; }
+    else if tg == json::TAPE_ARR_START { rk = JV_ARR; }
+    else if tg == json::TAPE_OBJ_START { rk = JV_OBJ; }
+
+    var cmp: i64 = 0;
+    if rk != fp.pred_lit_k {
+        cmp = (rk as i64) - fp.pred_lit_k;
+    } else if rk == JV_NUM {
+        var lhs_is_int = false;
+        var lhs_i: i64 = 0;
+        var lhs_f: f64 = 0.0;
+        if tg == json::TAPE_INT {
+            let iv0, _ = json::tape_i64(tape, cur);
+            lhs_i = iv0;
+            lhs_is_int = true;
+            lhs_f = lhs_i;
+        } else {
+            let fv, fok = json::tape_f64(tape, cur);
+            if !fok { return false, false; }
+            lhs_f = fv;
+            // Match `jdoc_num` exact integer promotion in `[-2^53, 2^53]` for 100% `jval_cmp` parity!
+            let iv, ok_i = safe_f64_to_i64(fv);
+            if ok_i && iv == fv { lhs_is_int = true; lhs_i = iv; }
+        }
+        cmp = cmp_jnum_pair(lhs_is_int, lhs_i, lhs_f, fp.pred_is_int, fp.pred_inum, fp.pred_num);
+    } else if rk == JV_STR {
+        let sv, sok = json::tape_str(tape, line, cur);
+        if !sok { return false, false; }
+        let lit_s = fp.keys_buf[fp.pred_s_off..fp.pred_s_off + fp.pred_s_len];
+        cmp = cmp_bytes(sv, lit_s);
+    }
+    if fp.pred_op == OP_EQ { return cmp == 0, true; }
+    if fp.pred_op == OP_NE { return cmp != 0, true; }
+    if fp.pred_op == OP_LT { return cmp < 0, true; }
+    if fp.pred_op == OP_LE { return cmp <= 0, true; }
+    if fp.pred_op == OP_GT { return cmp > 0, true; }
+    if fp.pred_op == OP_GE { return cmp >= 0, true; }
+    return false, false;
+}
+
+// Reusable-tape NDJSON evaluator for general queries & `FP_TAPE_GENERAL` (zero-alloc predicate
+// early-reject BEFORE `JDoc` DOM materialization; runs identically on 1T and N-worker mmap slices!).
+fn run_general_ndjson_tape(data: const u8[:], fp: const FastPlan&, pr: const Prog&, opts: JqOpts,
+                           env: const VarEnv&, vdoc: const JDoc&, out: u8[>..]&) -> bool, bool, bool {
+    var tape = json::JsonTape {};
+    var d = JDoc { .. };
+    var tmp_s: u8[>..]  = [];
+    var res:   i32[>..] = [];
+    var work:  i32[>..] = [];
+    var p: i64 = 0;
+    var any_out = false;
+    var last_tr = false;
+    let use_pred = fp.mode == FP_TAPE_GENERAL && fp.has_pred;
+    let eval_root = if use_pred && fp.rhs_root >= 0 { fp.rhs_root } else { pr.root };
+
+    while p < data.len {
+        let nl = find_byte(data[p..], '\n');
+        let le_raw = if nl >= 0 { p + nl } else { data.len };
+        let ls = skip_ws(data, p, le_raw);
+        p = if nl >= 0 { le_raw + 1 } else { data.len };
+        if ls >= le_raw { continue; }
+        var le = le_raw;
+        while le > ls && is_json_ws(data[le - 1]) { le -= 1; }
+        let c0 = data[ls];
+        let clast = data[le - 1];
+        if !((c0 == '{' && clast == '}') || (c0 == '[' && clast == ']')) {
+            return false, false, false;
+        }
+        let line = data[ls..le];
+        if use_pred {
+            if !json::tape_parse(line, tape, false) { return false, false, false; }
+            let hit, ok_p = tape_eval_fast_pred(tape, line, fp);
+            if !ok_p { return false, false, false; }
+            if !hit { continue; }
+        }
+        jdoc_clear(d);
+        let vid, np = parse_jval(data, ls, le, d, tmp_s);
+        if vid < 0 || skip_ws(data, np, le) != le { return false, false, false; }
+        if use_pred && fp.rhs_root < 0 {
+            emit_output_val(out, d, vid, opts, work);
+            any_out = true;
+            last_tr = jval_truthy(d, vid);
+        } else {
+            res.clear();
+            eval_expr(pr, eval_root, vid, d, env, vdoc, res);
+            for r in res {
+                emit_output_val(out, d, r, opts, work);
+                any_out = true;
+                last_tr = jval_truthy(d, r);
+            }
+        }
+    }
+    return true, any_out, last_tr;
+}
+
+// Ordered parallel NDJSON worker messages (for >= 512 KiB chunks; zero-copy `SharedPage` slices!).
 struct NdjsonInitMsg {
     opts:       JqOpts,
     filter_src: u8[>..],
 }
 
 struct NdjsonWorkMsg {
-    done:  bool = false,
-    idx:   i64  = 0,
-    chunk: u8[>..],
+    done:     bool = false,
+    idx:      i64  = 0,
+    page_h:   u64  = 0,
+    page_tot: i64  = 0,
+    page_off: i64  = 0,
+    page_len: i64  = 0,
+    chunk:    u8[>..],
 }
 
 struct NdjsonOutMsg {
@@ -2315,51 +2657,192 @@ struct NdjsonOutMsg {
     out:     u8[>..],
 }
 
+fn run_ndjson_slice(sl: const u8[:], fp: const FastPlan&, pr: const Prog&, opts: JqOpts,
+                    env: const VarEnv&, vdoc: const JDoc&, out: u8[>..]&) -> bool, bool, bool {
+    if fp.mode == FP_PATH || fp.mode == FP_OBJ {
+        return run_fast_ndjson(sl, fp, opts, out);
+    }
+    return run_general_ndjson_tape(sl, fp, pr, opts, env, vdoc, out);
+}
+
 #if TARGET_OS != "wasi" {
+    fn run_worker_job(job: const NdjsonWorkMsg&, fp: const FastPlan&, pr: const Prog&,
+                      has_prog: bool, opts: JqOpts, empty_env: const VarEnv&,
+                      empty_vdoc: const JDoc&) -> NdjsonOutMsg {
+        var msg = NdjsonOutMsg { idx: job.idx, .. };
+        if job.page_h != 0 {
+            let sp = shared_from_raw<u8>(job.page_h, job.page_tot);
+            defer shared_release<u8>(sp);
+            let mv = shared_view<u8>(sp);
+            let sl = mv[job.page_off..job.page_off + job.page_len];
+            if fp.mode == FP_PATH || fp.mode == FP_OBJ || has_prog {
+                msg.ok, msg.any_out, msg.last_tr = run_ndjson_slice(sl, fp, pr, opts, empty_env, empty_vdoc, msg.out);
+            }
+        } else if fp.mode == FP_PATH || fp.mode == FP_OBJ || has_prog {
+            msg.ok, msg.any_out, msg.last_tr = run_ndjson_slice(job.chunk[..], fp, pr, opts, empty_env, empty_vdoc, msg.out);
+        }
+        return msg;
+    }
+
     thread_fn ndjson_worker(reply_to: i64) {
         let init = mget<NdjsonInitMsg>();
         var pr = Prog { .. };
         var qp = QParser { .. };
         pr.root = qp_parse_pipe(init.filter_src[..], qp, pr);
+        let has_prog = !qp.err && pr.root >= 0;
         var fp = FastPlan { .. };
-        if !qp.err && pr.root >= 0 { try_compile_fast_plan(pr, init.opts, fp); }
-        var wout: u8[>..] = [];
+        if has_prog { try_compile_fast_plan(pr, init.opts, fp); }
+        let empty_env = VarEnv { .. };
+        let empty_vdoc = JDoc { .. };
         loop {
             let job = mget<NdjsonWorkMsg>();
             if job.done { break; }
-            wout.clear();
-            var ok_f = false;
-            var a_f = false;
-            var l_f = false;
-            if fp.mode != FP_NONE {
-                ok_f, a_f, l_f = run_fast_ndjson(job.chunk[..], fp, init.opts, wout);
-            }
-            let _ = mput(reply_to, NdjsonOutMsg {
-                idx: job.idx, ok: ok_f, any_out: a_f, last_tr: l_f, out: copy(wout),
-            });
+            let _ = mput(reply_to, run_worker_job(job, fp, pr, has_prog, init.opts, empty_env, empty_vdoc));
         }
+    }
+}
+
+// Splits `data[start..cut]` into up to `par_nw` newline-aligned slices `[sl_s[k]..sl_e[k])`.
+fn split_ndjson_slices(data: const u8[:], start: i64, cut: i64, par_nw: i64,
+                       sl_s: i64[:], sl_e: i64[:]) -> i64 {
+    let span = cut - start;
+    var ns: i64 = 0;
+    var cur_p = start;
+    for pi in 0..par_nw {
+        if cur_p >= cut || ns >= sl_s.len { break; }
+        var end_p = cut;
+        if pi + 1 < par_nw {
+            let target = start + ((pi + 1) * span) / par_nw;
+            if target > cur_p && target < cut {
+                let nl_off = find_byte(data[target..cut], '\n');
+                end_p = if nl_off >= 0 { target + nl_off + 1 } else { cut };
+            } else {
+                let nl_off = find_byte(data[cur_p..cut], '\n');
+                end_p = if nl_off >= 0 { cur_p + nl_off + 1 } else { cut };
+            }
+        }
+        sl_s[ns] = cur_p;
+        sl_e[ns] = end_p;
+        ns += 1;
+        cur_p = end_p;
+    }
+    return ns;
+}
+
+// Zero-copy `mmap_open_shared` + `shared_clone` parallel NDJSON runner for regular files `512 KiB .. 128 MiB`
+// (`53C-JSON-TAPE`: lifts 4-thread cap -> `GJQ_MAX_WORKERS`, zero input copies, supports BOTH `FastPlan` AND
+// general `JsonTape` NDJSON with zero-alloc predicate early-reject!).
+fn try_run_file_ndjson_mmap(f: const u8[:], fp: const FastPlan&, opts: JqOpts,
+                            pr: const Prog&, env: const VarEnv&, vdoc: const JDoc&,
+                            filter_src: const u8[>..]&, out: u8[>..]&,
+                            any_out: bool&, last_tr: bool&) -> bool {
+    #if TARGET_OS == "wasi" { return false; }
+    #if TARGET_OS != "wasi" {
+        let is_fast = fp.mode == FP_PATH || fp.mode == FP_OBJ;
+        if !is_fast && (opts.slurp || opts.raw_input || opts.null_input || env.v_ids.len > 0) { return false; }
+        let par_nw = min(hardware_threads(), GJQ_MAX_WORKERS);
+        if par_nw <= 1 { return false; }
+        let st, ok_st = stat(f);
+        if !ok_st || st.size < 524288 || st.size > 134217728 { return false; }
+        let sp, ok_mm = mmap_open_shared(f);
+        defer shared_release<u8>(sp);
+        if !ok_mm { return false; }
+        let mv = shared_view<u8>(sp);
+        if mv.len < 524288 || mv.len > 134217728 { return false; }
+        let bom: i64 = if mv.len >= 3 && mv[0] == 0xEF && mv[1] == 0xBB && mv[2] == 0xBF { 3 } else { 0 };
+        let cut = mv.len;
+        // Early-flush first ~8 KiB chunk before worker fan-out so truncated pipes (`| head -n`) stop in <1 ms!
+        var start_par = bom;
+        if out.len > 0 {
+            if try_write_stdout(out[..]) == -2 || try_flush_stdout() < 0 { exit(141); }
+            out.clear();
+        }
+        let probe_end = min(bom + 8192, cut);
+        let probe_nl = find_byte(mv[probe_end..cut], '\n');
+        let first_cut = if probe_nl >= 0 { probe_end + probe_nl + 1 } else { cut };
+        var probe_ob: u8[>..] = [];
+        let ok_p, ap, lp = run_ndjson_slice(mv[bom..first_cut], fp, pr, opts, env, vdoc, probe_ob);
+        if !ok_p { return false; }
+        if probe_ob.len > 0 {
+            if try_write_stdout(probe_ob[..]) == -2 || try_flush_stdout() < 0 { exit(141); }
+        }
+        if ap { any_out = true; last_tr = lp; }
+        start_par = first_cut;
+        if start_par >= cut { return true; }
+
+        var sl_s: i64[32] = [0; 32];
+        var sl_e: i64[32] = [0; 32];
+        let ns = split_ndjson_slices(mv, start_par, cut, par_nw, sl_s[..], sl_e[..]);
+        if ns <= 1 {
+            var tail_ob: u8[>..] = [];
+            let ok_t, at, lt = run_ndjson_slice(mv[start_par..cut], fp, pr, opts, env, vdoc, tail_ob);
+            if !ok_t {
+                if !process_general(mv[start_par..cut], pr, opts, env, vdoc, out, any_out, last_tr) { exit(5); }
+                return true;
+            }
+            if tail_ob.len > 0 && (try_write_stdout(tail_ob[..]) == -2 || try_flush_stdout() < 0) { exit(141); }
+            if at { any_out = true; last_tr = lt; }
+            return true;
+        }
+        let reply_to = worker_id();
+        var wids: i64[>..] = [];
+        var sent_w: i64 = 0;
+        var all_ok = true;
+        for k in 1..ns {
+            let tid = thread_spawn(ndjson_worker, reply_to);
+            wids.push(tid);
+            let _ = mput(tid, NdjsonInitMsg { opts: opts, filter_src: copy(filter_src) });
+            let ph = shared_into_raw(shared_clone(sp));
+            if mput(tid, NdjsonWorkMsg {
+                done: false, idx: k, page_h: ph, page_tot: mv.len,
+                page_off: sl_s[k], page_len: sl_e[k] - sl_s[k], chunk: [],
+            }) {
+                sent_w += 1;
+            } else {
+                shared_release<u8>(shared_from_raw<u8>(ph, mv.len));
+                all_ok = false;
+            }
+        }
+        var main_ob: u8[>..] = [];
+        let ok0, a0, l0 = run_ndjson_slice(mv[sl_s[0]..sl_e[0]], fp, pr, opts, env, vdoc, main_ob);
+        if !ok0 { all_ok = false; }
+        var w_pool: u8[>..]  = [];
+        var w_off:  i64[32]  = [0; 32];
+        var w_len:  i64[32]  = [0; 32];
+        var w_any:  bool[32] = [false; 32];
+        var w_last: bool[32] = [false; 32];
+        for _ in 0..sent_w {
+            let msg = mget<NdjsonOutMsg>();
+            let k = msg.idx;
+            w_any[k] = msg.any_out;
+            w_last[k] = msg.last_tr;
+            w_off[k] = w_pool.len;
+            w_len[k] = msg.out.len;
+            w_pool.append(msg.out[..]);
+            if !msg.ok { all_ok = false; }
+        }
+        for tid in wids { let _ = mput(tid, NdjsonWorkMsg { done: true, idx: 0, chunk: [] }); }
+        for tid in wids { thread_wait(tid); }
+        if !all_ok {
+            // First 8 KiB probe was already flushed to stdout: finish remaining `[start_par..cut]` via general engine!
+            if !process_general(mv[start_par..cut], pr, opts, env, vdoc, out, any_out, last_tr) { exit(5); }
+            return true;
+        }
+        if main_ob.len > 0 && try_write_stdout(main_ob[..]) == -2 { exit(141); }
+        if a0 { any_out = true; last_tr = l0; }
+        for k in 1..ns {
+            if w_len[k] > 0 && try_write_stdout(w_pool[w_off[k]..w_off[k] + w_len[k]]) == -2 { exit(141); }
+            if w_any[k] { any_out = true; last_tr = w_last[k]; }
+        }
+        if try_flush_stdout() < 0 { exit(141); }
+        return true;
     }
 }
 
 // ---- Main Entry Point --------------------------------------------------------------------
 
 fn print_help() {
-    write_stdout("gjq — pure-Goose zero-DOM AVX2 JSON/NDJSON processor (Phase 32C)\n");
-    write_stdout("Usage: gjq [OPTIONS] FILTER [FILE...]\n");
-    write_stdout("Options:\n");
-    write_stdout("  -r, --raw-output          Output raw strings without JSON quotes\n");
-    write_stdout("  -c, --compact-output      Compact JSON (no pretty-printing)\n");
-    write_stdout("  -S, --sort-keys           Sort object keys lexicographically\n");
-    write_stdout("  -s, --slurp               Read entire input stream into one array\n");
-    write_stdout("  -n, --null-input          Run filter once with `null` input\n");
-    write_stdout("  -R, --raw-input           Read each input line as a string\n");
-    write_stdout("  -e, --exit-status         Exit 1 if last output is false/null (4 if none)\n");
-    write_stdout("  -j, --join-output         Do not print newline after each output\n");
-    write_stdout("  -f, --from-file FILE      Read filter from file\n");
-    write_stdout("      --arg NAME VALUE      Bind $NAME to string VALUE\n");
-    write_stdout("      --argjson NAME JSON   Bind $NAME to parsed JSON value\n");
-    write_stdout("      --schema              1-pass streaming schema + key cardinality + exemplar summary\n");
-    write_stdout("      --unchecked-skip      opt-in AVX2+CLMUL container skip for trusted/pre-validated NDJSON\n");
+    write_stdout("gjq — pure-Goose zero-DOM AVX2 JSON/NDJSON processor (Phase 32C)\nUsage: gjq [OPTIONS] FILTER [FILE...]\nOptions:\n  -r, --raw-output          Output raw strings without JSON quotes\n  -c, --compact-output      Compact JSON (no pretty-printing)\n  -S, --sort-keys           Sort object keys lexicographically\n  -s, --slurp               Read entire input stream into one array\n  -n, --null-input          Run filter once with `null` input\n  -R, --raw-input           Read each input line as a string\n  -e, --exit-status         Exit 1 if last output is false/null (4 if none)\n  -j, --join-output         Do not print newline after each output\n  -f, --from-file FILE      Read filter from file\n      --arg NAME VALUE      Bind $NAME to string VALUE\n      --argjson NAME JSON   Bind $NAME to parsed JSON value\n      --schema              1-pass streaming schema + key cardinality + exemplar summary\n      --unchecked-skip      opt-in AVX2+CLMUL container skip for trusted/pre-validated NDJSON\n");
 }
 
 fn process_general(data: const u8[:], pr: const Prog&, opts: JqOpts, env: const VarEnv&,
@@ -2439,7 +2922,7 @@ fn process_general(data: const u8[:], pr: const Prog&, opts: JqOpts, env: const 
 // Shared 4 MiB chunked streaming NDJSON runner (used for BOTH regular files and stdin `-`,
 // keeping `linear File` strictly scoped to the file caller!).
 fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
-                              pr: const JqProg&, env: const JqEnv&, vdoc: JqValDoc&,
+                              pr: const Prog&, env: const VarEnv&, vdoc: const JDoc&,
                               filter_src: const u8[>..]&,
                               buf: u8[>..]&, carry: u8[>..]&, out: u8[>..]&,
                               any_out: bool&, last_tr: bool&) -> bool {
@@ -2454,19 +2937,24 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
     var wids:    i64[>..] = [];
     var w_pool:  u8[>..]  = [];
     var main_ob: u8[>..]  = [];
-    let par_nw:  i64      = if TARGET_OS != "wasi" { min(hardware_threads(), 4) } else { 1 };
+    let par_nw:  i64      = if TARGET_OS != "wasi" { min(hardware_threads(), GJQ_MAX_WORKERS) } else { 1 };
     let read_sz: i64      = if par_nw > 1 { 4194304 } else { 524288 };
+    let is_fast           = fp.mode == FP_PATH || fp.mode == FP_OBJ;
     loop {
-        let nr = ReadFn(buf, read_sz);
+        // 1-step `64 KiB -> 4 MiB` read ramp (`EXP-BLSD-1`: instant `| head -1` latency!).
+        let req_sz: i64 = if first_chunk { 65536 } else { read_sz };
+        let prev_len = buf.len;
+        let nr = ReadFn(buf, req_sz);
         let is_eof = nr <= 0;
         if is_eof && buf.len == 0 { break; }
         let bom: i64 = if first_chunk && buf.len >= 3
                           && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF { 3 } else { 0 };
         var cut = buf.len;
         if !is_eof {
-            let lnl = rfind_byte(buf[bom..], '\n');
+            let scan_from = max(bom, prev_len);
+            let lnl = rfind_byte(buf[scan_from..], '\n');
             if lnl < 0 { continue; }
-            cut = bom + lnl + 1;
+            cut = scan_from + lnl + 1;
         }
         first_chunk = false;
         let start_out = out.len;
@@ -2475,30 +2963,10 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
         var l_f = false;
 
         #if TARGET_OS != "wasi" {
-            if par_nw > 1 && cut - bom >= 524288 {
-                var sl_s: i64[8] = [0; 8];
-                var sl_e: i64[8] = [0; 8];
-                var ns:   i64    = 0;
-                let span = cut - bom;
-                var cur_p = bom;
-                for pi in 0..par_nw {
-                    if cur_p >= cut { break; }
-                    var end_p = cut;
-                    if pi + 1 < par_nw {
-                        let target = bom + ((pi + 1) * span) / par_nw;
-                        if target > cur_p && target < cut {
-                            let nl_off = find_byte(buf[target..cut], '\n');
-                            end_p = if nl_off >= 0 { target + nl_off + 1 } else { cut };
-                        } else {
-                            let nl_off = find_byte(buf[cur_p..cut], '\n');
-                            end_p = if nl_off >= 0 { cur_p + nl_off + 1 } else { cut };
-                        }
-                    }
-                    sl_s[ns] = cur_p;
-                    sl_e[ns] = end_p;
-                    ns += 1;
-                    cur_p = end_p;
-                }
+            if par_nw > 1 && cut - bom >= 524288 && (is_fast || env.v_ids.len == 0) {
+                var sl_s: i64[32] = [0; 32];
+                var sl_e: i64[32] = [0; 32];
+                let ns = split_ndjson_slices(buf[..], bom, cut, par_nw, sl_s[..], sl_e[..]);
                 if ns > 1 {
                     let reply_to = worker_id();
                     while wids.len < ns - 1 {
@@ -2507,17 +2975,17 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
                         let _ = mput(tid, NdjsonInitMsg { opts: opts, filter_src: copy(filter_src) });
                     }
                     for k in 1..ns {
-                        var wmsg = NdjsonWorkMsg { done: false, idx: k, .. };
-                        wmsg.chunk.append(buf[sl_s[k]..sl_e[k]]);
-                        let _ = mput(wids[k - 1], copy(wmsg));
+                        let _ = mput(wids[k - 1], NdjsonWorkMsg {
+                            done: false, idx: k, chunk: str(buf[sl_s[k]..sl_e[k]]), ..
+                        });
                     }
                     main_ob.clear();
-                    let ok0, a0, l0 = run_fast_ndjson(buf[sl_s[0]..sl_e[0]], fp, opts, main_ob);
+                    let ok0, a0, l0 = run_ndjson_slice(buf[sl_s[0]..sl_e[0]], fp, pr, opts, env, vdoc, main_ob);
                     w_pool.clear();
-                    var w_off:  i64[8]  = [0; 8];
-                    var w_len:  i64[8]  = [0; 8];
-                    var w_any:  bool[8] = [false; 8];
-                    var w_last: bool[8] = [false; 8];
+                    var w_off:  i64[32]  = [0; 32];
+                    var w_len:  i64[32]  = [0; 32];
+                    var w_any:  bool[32] = [false; 32];
+                    var w_last: bool[32] = [false; 32];
                     var all_ok = ok0;
                     for _ in 1..ns {
                         let msg = mget<NdjsonOutMsg>();
@@ -2539,14 +3007,14 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
                         }
                     }
                 } else {
-                    ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
+                    ok_f, a_f, l_f = run_ndjson_slice(buf[bom..cut], fp, pr, opts, env, vdoc, out);
                 }
             } else {
-                ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
+                ok_f, a_f, l_f = run_ndjson_slice(buf[bom..cut], fp, pr, opts, env, vdoc, out);
             }
         }
         #if TARGET_OS == "wasi" {
-            ok_f, a_f, l_f = run_fast_ndjson(buf[bom..cut], fp, opts, out);
+            ok_f, a_f, l_f = run_ndjson_slice(buf[bom..cut], fp, pr, opts, env, vdoc, out);
         }
         if !ok_f {
             #if TARGET_OS != "wasi" {
@@ -2576,8 +3044,16 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
             break;
         }
         if a_f { any_out = true; last_tr = l_f; }
-        if !is_eof && out.len >= 65536 {
-            write_stdout(out[..]);
+        let flush_lim: i64 = if !flushed_any { 4096 } else { 65536 };
+        if !is_eof && out.len >= flush_lim {
+            if try_write_stdout(out[..]) == -2 || try_flush_stdout() < 0 {
+                #if TARGET_OS != "wasi" {
+                    for tid in wids { let _ = mput(tid, NdjsonWorkMsg { done: true, idx: 0, chunk: [] }); }
+                    for tid in wids { thread_wait(tid); }
+                    wids.clear();
+                }
+                exit(141);
+            }
             out.clear();
             flushed_any = true;
         }
@@ -2964,8 +3440,8 @@ fn main() {
     }
 
     for f in files {
-        // Streaming 4 MiB chunked fast path for NDJSON files AND stdin (`f == "-"`)
-        // (with ordered parallel workers on >= 512 KiB batches!).
+        // Streaming 4 MiB chunked / zero-copy `mmap_open_shared` parallel NDJSON runner
+        // (covers BOTH `FastPlan` AND general `JsonTape` NDJSON with zero-alloc predicate early-reject!).
         if fp.mode != FP_NONE {
             var stream_ok = false;
             if f == "-" {
@@ -2976,19 +3452,27 @@ fn main() {
                     if got { dst.len - before_len } else { 0 }
                 };
             } else {
-                var fh, ok_o = open_file(f, FILE_READ);
-                if !ok_o {
+                if try_run_file_ndjson_mmap(f, fp, opts, pr, env, vdoc, filter_src, out, any_out, last_tr) {
+                    stream_ok = true;
+                } else {
+                    var fh, ok_o = open_file(f, FILE_READ);
+                    if !ok_o {
+                        let _ = close_file(fh);
+                        write_stderr(str("gjq: cannot open ", f, "\n")[..]);
+                        exit(2);
+                    }
+                    stream_ok = stream_ndjson_with(false, fp, opts, pr, env, vdoc, filter_src,
+                                                   buf, carry, out, any_out, last_tr) { dst, max_n =>
+                        file_read(fh, dst, max_n)
+                    };
                     let _ = close_file(fh);
-                    write_stderr(str("gjq: cannot open ", f, "\n")[..]);
-                    exit(2);
                 }
-                stream_ok = stream_ndjson_with(false, fp, opts, pr, env, vdoc, filter_src,
-                                               buf, carry, out, any_out, last_tr) { dst, max_n =>
-                    file_read(fh, dst, max_n)
-                };
-                let _ = close_file(fh);
             }
             if stream_ok { continue; }
+        } else if f != "-" && !opts.slurp && !opts.raw_input && !opts.null_input && env.v_ids.len == 0 {
+            if try_run_file_ndjson_mmap(f, fp, opts, pr, env, vdoc, filter_src, out, any_out, last_tr) {
+                continue;
+            }
         }
 
         buf.clear();
@@ -3000,15 +3484,6 @@ fn main() {
         }
         let bom: i64 = if !opts.raw_input && buf.len >= 3
                           && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF { 3 } else { 0 };
-        if fp.mode != FP_NONE {
-            let start_out = out.len;
-            let ok_f, a_f, l_f = run_fast_ndjson(buf[bom..], fp, opts, out);
-            if ok_f {
-                if a_f { any_out = true; last_tr = l_f; }
-                continue;
-            }
-            out.resize(start_out, 0);
-        }
         if !process_general(buf[bom..], pr, opts, env, vdoc, out, any_out, last_tr) { exit(5); }
     }
 

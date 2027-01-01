@@ -70,11 +70,20 @@ pure fn stem(path: const u8[:]) -> const u8[:] {
     return b;
 }
 
+pure fn is_abs_path(p: const u8[:]) -> bool {
+    return (p.len >= 1 && is_sep(p[0])) ||
+           (p.len >= 3 && p[1] == ':' && is_sep(p[2]));
+}
+
+pure fn rel_depth(rel: const u8[:]) -> i64 {
+    var d: i64 = 1;
+    for b in rel { if is_sep(b) { d += 1; } }
+    return d;
+}
+
 // Appends an absolute path (using `os::cwd` when `path` is relative).
 fn abs(out: u8[>..]&, path: const u8[:]) -> bool {
-    let is_abs = (path.len >= 1 && is_sep(path[0])) ||
-                 (path.len >= 3 && path[1] == ':' && is_sep(path[2]));
-    if is_abs {
+    if is_abs_path(path) {
         out.append(path);
         return true;
     }
@@ -1015,4 +1024,319 @@ fn walk_fast(root: const u8[:], opts: WalkOpts, out: PathArena&) -> bool {
     if !walk_subtree_dfs(root, "", 0, root_gi, opts, local_out) { return false; }
     append_packed_entries(local_out[..], out);
     return true;
+}
+
+// `53C-CLI-HONEST-PERF` (`EXP-BLSD-2`): Zero-C/zero-libgit2 lazy `git status --porcelain=v2 -z`
+// dirty-path collector. Emits NUL-terminated paths relative to `root` (stripping subdir prefix via
+// `git rev-parse --show-prefix`, expanding untracked dirs via `--untracked-files=all`, and optionally
+// emitting `<origPath>` on type-2 renames when `include_orig` is true). Fails closed (`false`) if not a git repo.
+fn git_dirty_paths(root: const u8[:], out_nul: u8[>..]&, include_orig: bool = false) -> bool {
+    out_nul.clear();
+    if root.len == 0 { return false; }
+    var pfx_av: u8[>..] = [];
+    pfx_av.append("git\0-C\0");
+    pfx_av.append(root);
+    pfx_av.append("\0rev-parse\0--show-prefix\0");
+    var pfx_raw: u8[>..] = [];
+    var pfx_err: u8[>..] = [];
+    if exec_raw(pfx_av[..], "", "", 15000, pfx_raw, pfx_err) != 0 { return false; }
+    var pfx_end = pfx_raw.len;
+    while pfx_end > 0 && (pfx_raw[pfx_end - 1] == '\n' || pfx_raw[pfx_end - 1] == '\r') { pfx_end -= 1; }
+    let pfx = pfx_raw[..pfx_end];
+
+    var argv: u8[>..] = [];
+    argv.append("git\0-C\0");
+    argv.append(root);
+    argv.append("\0status\0--porcelain=v2\0-z\0--untracked-files=all\0--\0.\0");
+    var raw: u8[>..] = [];
+    var err: u8[>..] = [];
+    let rc = exec_raw(argv[..], "", "", 15000, raw, err);
+    if rc != 0 { return false; }
+    var pos: i64 = 0;
+    while pos < raw.len {
+        let z = find_byte(raw[pos..], 0);
+        let end = if z < 0 { raw.len } else { pos + z };
+        let rec = raw[pos..end];
+        pos = if z < 0 { raw.len } else { end + 1 };
+        if rec.len < 3 || rec[1] != ' ' { continue; }
+        let kind = rec[0];
+        var path_slice = rec[0..0];
+        var orig_slice = rec[0..0];
+        if kind == '?' || kind == '!' {
+            path_slice = rec[2..];
+        } else if kind == '1' {
+            var sp: i64 = 0;
+            var pi: i64 = 0;
+            while pi < rec.len && sp < 8 {
+                if rec[pi] == ' ' { sp += 1; }
+                pi += 1;
+            }
+            if sp == 8 && pi < rec.len { path_slice = rec[pi..]; }
+        } else if kind == '2' {
+            var sp: i64 = 0;
+            var pi: i64 = 0;
+            while pi < rec.len && sp < 9 {
+                if rec[pi] == ' ' { sp += 1; }
+                pi += 1;
+            }
+            if sp == 9 && pi < rec.len { path_slice = rec[pi..]; }
+            if pos < raw.len {
+                let z2 = find_byte(raw[pos..], 0);
+                let end2 = if z2 < 0 { raw.len } else { pos + z2 };
+                orig_slice = raw[pos..end2];
+                pos = if z2 < 0 { raw.len } else { end2 + 1 };
+            }
+        } else if kind == 'u' {
+            var sp: i64 = 0;
+            var pi: i64 = 0;
+            while pi < rec.len && sp < 10 {
+                if rec[pi] == ' ' { sp += 1; }
+                pi += 1;
+            }
+            if sp == 10 && pi < rec.len { path_slice = rec[pi..]; }
+        }
+        if path_slice.len > 0 {
+            if pfx.len == 0 {
+                out_nul.append(path_slice);
+                out_nul.push(0);
+            } else if path_slice.len > pfx.len && path_slice[..pfx.len] == pfx {
+                out_nul.append(path_slice[pfx.len..]);
+                out_nul.push(0);
+            }
+        }
+        if include_orig && orig_slice.len > 0 {
+            if pfx.len == 0 {
+                out_nul.append(orig_slice);
+                out_nul.push(0);
+            } else if orig_slice.len > pfx.len && orig_slice[..pfx.len] == pfx {
+                out_nul.append(orig_slice[pfx.len..]);
+                out_nul.push(0);
+            }
+        }
+    }
+    return true;
+}
+
+pure fn read_u32_be(b: const u8[:], off: i64) -> i64 {
+    return ((b[off] as i64) << 24) | ((b[off + 1] as i64) << 16) |
+           ((b[off + 2] as i64) << 8) | b[off + 3];
+}
+
+// Normalizes an absolute or cwd-relative path with `/` separators and collapses `.` / `..`.
+fn norm_abs_path(out: u8[>..]&, path: const u8[:]) -> bool {
+    out.clear();
+    var raw: u8[>..] = [];
+    if !abs(raw, path) { return false; }
+    for i in 0..raw.len { if raw[i] == '\\' { raw[i] = '/'; } }
+    var root_len: i64 = 0;
+    if raw.len >= 3 && raw[1] == ':' && raw[2] == '/' { root_len = 3; }
+    else if raw.len >= 1 && raw[0] == '/' { root_len = 1; }
+    var seg_s: i64[>..] = [];
+    var seg_e: i64[>..] = [];
+    var i = root_len;
+    while i < raw.len {
+        while i < raw.len && raw[i] == '/' { i += 1; }
+        if i >= raw.len { break; }
+        let s = i;
+        while i < raw.len && raw[i] != '/' { i += 1; }
+        let seg = raw[s..i];
+        if seg == "." { continue; }
+        if seg == ".." {
+            if seg_s.len > 0 { let _ = seg_s.pop(); let _ = seg_e.pop(); }
+            continue;
+        }
+        seg_s.push(s);
+        seg_e.push(i);
+    }
+    out.append(raw[..root_len]);
+    for k in 0..seg_s.len {
+        if k > 0 { out.push('/'); }
+        out.append(raw[seg_s[k]..seg_e[k]]);
+    }
+    return out.len > 0;
+}
+
+// Resolves `.git/index` (supporting `.git` directories and `.git` worktree/submodule `gitdir:` files)
+// by walking up from `root`. Writes the resolved index file path into `index_out` and the slash-terminated
+// subdir prefix relative to the repo root (or `""` at repo root) into `prefix_out`.
+fn resolve_git_index(root: const u8[:], index_out: u8[>..]&, prefix_out: u8[>..]&) -> bool {
+    index_out.clear();
+    prefix_out.clear();
+    if root.len == 0 || !is_dir(root) { return false; }
+    var abs_root: u8[>..] = [];
+    if !norm_abs_path(abs_root, root) { return false; }
+    var cur: u8[>..] = [];
+    cur.append(abs_root[..]);
+    var cand: u8[>..] = [];
+    var gbuf: u8[>..] = [];
+    var gd_tmp: u8[>..] = [];
+    var gd_abs: u8[>..] = [];
+    loop {
+        cand.clear();
+        join(cand, cur[..], ".git");
+        var found_git = false;
+        if is_dir(cand[..]) {
+            found_git = true;
+            join(index_out, cand[..], "index");
+        } else if file_exists(cand[..]) {
+            found_git = true;
+            gbuf.clear();
+            if !read_file(cand[..], gbuf) { return false; }
+            if gbuf.len < 7 || gbuf[..7] != "gitdir:" { return false; }
+            var gs: i64 = 7;
+            while gs < gbuf.len && (gbuf[gs] == ' ' || gbuf[gs] == '\t') { gs += 1; }
+            var ge = gs;
+            while ge < gbuf.len && gbuf[ge] != '\n' && gbuf[ge] != '\r' { ge += 1; }
+            while ge > gs && (gbuf[ge - 1] == ' ' || gbuf[ge - 1] == '\t') { ge -= 1; }
+            if ge <= gs { return false; }
+            let gd = gbuf[gs..ge];
+            gd_tmp.clear();
+            if is_abs_path(gd) { gd_tmp.append(gd); }
+            else { join(gd_tmp, cur[..], gd); }
+            if !norm_abs_path(gd_abs, gd_tmp[..]) { return false; }
+            join(index_out, gd_abs[..], "index");
+        }
+        if found_git {
+            if !file_exists(index_out[..]) { index_out.clear(); return false; }
+            if cur.len < abs_root.len {
+                let off = if cur[cur.len - 1] == '/' { cur.len } else { cur.len + 1 };
+                if off < abs_root.len {
+                    prefix_out.append(abs_root[off..]);
+                    prefix_out.push('/');
+                }
+            }
+            return true;
+        }
+        // Stop at filesystem root (`/` or `X:/`).
+        if cur.len <= 1 || (cur.len == 3 && cur[1] == ':' && cur[2] == '/') { return false; }
+        let last_sl = rfind_byte(cur[..], '/');
+        if last_sl < 0 { return false; }
+        if last_sl == 0 { cur.resize(1, 0); }
+        else if last_sl == 2 && cur[1] == ':' { cur.resize(3, 0); }
+        else { cur.resize(last_sl, 0); }
+    }
+}
+
+fn append_dirc_entry(rel_slice: const u8[:], ftype: i64, pfx_clean: const u8[:],
+                     with_kind: bool, prev_path: u8[>..]&, out_nul: u8[>..]&) {
+    if prev_path.len == rel_slice.len && prev_path[..] == rel_slice { return; }
+    prev_path.clear();
+    prev_path.append(rel_slice);
+    if pfx_clean.len == 0 {
+        if with_kind {
+            let kind: u8 = if ftype == 0xA { 'l' } else if ftype == 0xE { 'd' } else { 'f' };
+            out_nul.push(kind);
+        }
+        out_nul.append(rel_slice);
+        out_nul.push(0);
+    } else if rel_slice.len > pfx_clean.len + 1 &&
+              rel_slice[..pfx_clean.len] == pfx_clean &&
+              rel_slice[pfx_clean.len] == '/' {
+        if with_kind {
+            let kind: u8 = if ftype == 0xA { 'l' } else if ftype == 0xE { 'd' } else { 'f' };
+            out_nul.push(kind);
+        }
+        out_nul.append(rel_slice[pfx_clean.len + 1..]);
+        out_nul.push(0);
+    }
+}
+
+// `53C-GIT-DIRC-FASTWALK`: Pure-Goose fail-closed `.git/index` (`DIRC` v2/v3/v4) binary parser.
+// Supports v3 extended flags, v4 offset-varint prefix decompression, consecutive merge-stage dedup,
+// optional uppercase extensions (`TREE`, `REUC`, `UNTR`, `EOIE`, `IEOT`, ...) + 20B checksum validation,
+// and optional subdir `prefix` stripping. Rejects mandatory extensions (`link` split-index, `sdir`
+// sparse-index), invalid modes, and malformed/truncated inputs. Emits `<rel>\0` (or `<kind><rel>\0`
+// with `with_kind = true`, where `kind` is `'f'` regular, `'l'` symlink, `'d'` gitlink).
+fn parse_git_index(data: const u8[:], out_nul: u8[>..]&,
+                   prefix: const u8[:] = "", with_kind: bool = false) -> bool {
+    out_nul.clear();
+    if data.len < 12 || data[..4] != "DIRC" { return false; }
+    let ver = read_u32_be(data, 4);
+    if ver < 2 || ver > 4 { return false; }
+    let n_entries = read_u32_be(data, 8);
+    if n_entries > (data.len - 12) / 62 { return false; }
+
+    var pfx_len = prefix.len;
+    while pfx_len > 0 && prefix[pfx_len - 1] == '/' { pfx_len -= 1; }
+    let pfx_clean = prefix[..pfx_len];
+
+    var pos: i64 = 12;
+    var prev_path: u8[>..] = [];
+    var cur_path:  u8[>..] = [];
+    for _ in 0..n_entries {
+        let entry_start = pos;
+        if pos + 62 > data.len { out_nul.clear(); return false; }
+        let mode = read_u32_be(data, pos + 24);
+        let ftype = (mode >> 12) & 0xF;
+        if ftype != 0x8 && ftype != 0xA && ftype != 0xE { out_nul.clear(); return false; }
+        let flags = ((data[pos + 60] as i64) << 8) | data[pos + 61];
+        pos += 62;
+        if (flags & 0x4000) != 0 {
+            if ver < 3 || pos + 2 > data.len { out_nul.clear(); return false; }
+            pos += 2;
+        }
+        if ver == 4 {
+            if pos >= data.len { out_nul.clear(); return false; }
+            var c = data[pos] as i64;
+            pos += 1;
+            var strip_len = c & 0x7F;
+            var vb: i64 = 1;
+            while (c & 0x80) != 0 {
+                if pos >= data.len || vb >= 9 || strip_len >= (1 << 54) { out_nul.clear(); return false; }
+                c = data[pos];
+                pos += 1;
+                vb += 1;
+                strip_len = ((strip_len + 1) << 7) | (c & 0x7F);
+            }
+            if strip_len > prev_path.len { out_nul.clear(); return false; }
+            let z = find_byte(data[pos..], 0);
+            if z < 0 { out_nul.clear(); return false; }
+            cur_path.clear();
+            cur_path.append(prev_path[..prev_path.len - strip_len]);
+            cur_path.append(data[pos..pos + z]);
+            pos += z + 1;
+            if cur_path.len == 0 { out_nul.clear(); return false; }
+            append_dirc_entry(cur_path[..], ftype, pfx_clean, with_kind, prev_path, out_nul);
+        } else {
+            let z = find_byte(data[pos..], 0);
+            if z <= 0 { out_nul.clear(); return false; }
+            let hint = flags & 0x0FFF;
+            if (hint < 0x0FFF && z != hint) || (hint == 0x0FFF && z < 0x0FFF) { out_nul.clear(); return false; }
+            let raw_len = (pos - entry_start) + z;
+            let next_pos = entry_start + ((raw_len + 8) & ~7);
+            if next_pos > data.len { out_nul.clear(); return false; }
+            for pi in pos + z..next_pos {
+                if data[pi] != 0 { out_nul.clear(); return false; }
+            }
+            append_dirc_entry(data[pos..pos + z], ftype, pfx_clean, with_kind, prev_path, out_nul);
+            pos = next_pos;
+        }
+    }
+    if pos < data.len {
+        if data.len - pos < 20 { out_nul.clear(); return false; }
+        let csum_pos = data.len - 20;
+        while pos < csum_pos {
+            if pos + 8 > csum_pos { out_nul.clear(); return false; }
+            let sig0 = data[pos];
+            if sig0 < 'A' || sig0 > 'Z' { out_nul.clear(); return false; }
+            let ext_len = read_u32_be(data, pos + 4);
+            pos += 8;
+            if ext_len > csum_pos - pos { out_nul.clear(); return false; }
+            pos += ext_len;
+        }
+    }
+    return true;
+}
+
+// Reads tracked repository paths directly from `.git/index` (DIRC v2/v3/v4, incl. worktrees)
+// relative to `root` without spawning `git` or walking the filesystem. Fails closed (`false`)
+// if `root` is not inside a git repository or the index file is corrupt/unsupported.
+fn read_git_index(root: const u8[:], out_nul: u8[>..]&, with_kind: bool = false) -> bool {
+    out_nul.clear();
+    var idx_path: u8[>..] = [];
+    var prefix:   u8[>..] = [];
+    if !resolve_git_index(root, idx_path, prefix) { return false; }
+    var data: u8[>..] = [];
+    if !read_file(idx_path[..], data) { return false; }
+    return parse_git_index(data[..], out_nul, prefix[..], with_kind);
 }

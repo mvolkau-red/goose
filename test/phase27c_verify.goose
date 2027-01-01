@@ -44,7 +44,7 @@ fn main() {
     if a.len > 1 { exe.append(a[1]) }
     else if !env("GOOSE_BIN", exe) || exe.len == 0 { exe.clear(); exe.append("build/goose") }
     let exe_s: const u8[:] = exe[..]
-    let td, ok_td = temp_dir()
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td)
     var tmp: u8[>..] = []
     fs::join(tmp, td[..], str("goose_p27c_", pid())[..])

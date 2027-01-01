@@ -8,8 +8,9 @@ import std, os, binary, blake3, crypto, sim, storage_sim, gfork_core, gfork_colu
 import gfork_pack.riblt;
 import mem_store;
 
-const GFMEM_MAGIC:   u32 = 0x4D4D4647; // "GFMM"
-const GFMEM_VERSION: u16 = 1;
+const GFMEM_MAGIC:         u32 = 0x4D4D4647; // "GFMM"
+const GFMEM_VERSION:       u16 = 1;
+const GFMEM_FLAG_TEMPORAL: u16 = 1; // preserves `valid_from_lsn`, `valid_to_lsn`, & `supersedes_id` per node
 
 // Contradictory sibling claim surfaced by `MVReg` / `AWMap` (NEVER silently overwritten!).
 struct ClaimConflict {
@@ -184,15 +185,19 @@ fn hub_commit_multi_agent<D>(st: MemStore&, core: gfork_core::GforkCore&, dev: D
 // ---- Portable Scrubbed & Authenticated `.gfmem` Merkle-DAG Bundle Export / Import ----
 // Format:
 //   [4B "GFMM"][2B ver=1][2B flags][8B cur_lsn][32B mmr_root][4B n_nodes]
-//   per-node: [1B trust][1B flags][4B tenant][8B ast_hash][8B hlc][4B l0_len][l0][4B l1_len][l1]
+//   per-node: [1B trust][1B flags][4B tenant][8B ast_hash][8B hlc]
+//             [optional GFMEM_FLAG_TEMPORAL: 8B valid_from_lsn + 8B valid_to_lsn + 4B supersedes]
+//             [4B l0_len][l0][4B l1_len][l1]
 //   [32B keyed-BLAKE3 auth tag over entire preceding payload]
 fn gfmem_export(st: const MemStore&, auth_key32: const u8[32]&, out: u8[>..]&) -> bool {
     out.clear();
     binary::write_u32le(out, GFMEM_MAGIC);
     binary::write_u16le(out, GFMEM_VERSION);
-    binary::write_u16le(out, 0);
+    binary::write_u16le(out, GFMEM_FLAG_TEMPORAL);
     binary::write_u64le(out, st.cur_lsn);
     var live_cnt: u32 = 0;
+    var orig_to_exp: u32[>..] = [];
+    orig_to_exp.resize(st.spans.len, MEM_NO_SUPERSEDE);
     var bundle_mmr = gfork_columns::RgCompactMmr {};
     gfork_columns::rg_mmr_init(bundle_mmr);
     var sc0: u8[>..] = [];
@@ -200,6 +205,7 @@ fn gfmem_export(st: const MemStore&, auth_key32: const u8[32]&, out: u8[>..]&) -
     var rec_buf: u8[>..] = [];
     for i in 0..st.spans.len {
         if st.chunk_live[i] == 0 || (st.spans[i].flags & MEM_FLAG_STALE_AST) != 0 { continue; }
+        orig_to_exp[i] = live_cnt;
         live_cnt += 1;
         let sp = st.spans[i];
         let pv = st.provs[i];
@@ -214,6 +220,15 @@ fn gfmem_export(st: const MemStore&, auth_key32: const u8[32]&, out: u8[>..]&) -
         binary::write_u32le(rec_buf, pv.tenant_id);
         binary::write_u64le(rec_buf, pv.ast_hash);
         binary::write_u64le(rec_buf, pv.hlc);
+        binary::write_u64le(rec_buf, pv.valid_from_lsn);
+        binary::write_u64le(rec_buf, pv.valid_to_lsn);
+        let raw_sup = if i < st.supersedes.len { st.supersedes[i] } else { MEM_NO_SUPERSEDE };
+        let mapped_sup = if raw_sup != MEM_NO_SUPERSEDE && raw_sup < i {
+            orig_to_exp[raw_sup]
+        } else {
+            MEM_NO_SUPERSEDE
+        };
+        binary::write_u32le(rec_buf, mapped_sup);
         binary::write_u32le(rec_buf, sc0.len as! u32);
         rec_buf.append(sc0[..]);
         binary::write_u32le(rec_buf, sc1.len as! u32);
@@ -228,8 +243,8 @@ fn gfmem_export(st: const MemStore&, auth_key32: const u8[32]&, out: u8[>..]&) -
     return true;
 }
 
-// Fail-closed `.gfmem` import: verifies magic, version, constant-time keyed-BLAKE3 signature,
-// HLC drift bounds, and OWASP ASI06 TrustTier barriers before admitting any node!
+// Fail-closed `.gfmem` import: verifies magic, version, header flags (v1 or v1+TEMPORAL),
+// constant-time keyed-BLAKE3 signature, HLC drift bounds, chronology invariants, & TrustTier barriers!
 fn gfmem_import(bundle: const u8[:], auth_key32: const u8[32]&, st: MemStore&, now_ms: u64) -> i64, bool {
     // Min size: 4+2+2+8+32+4 = 52 header + 32 tag = 84 bytes.
     if bundle.len < 84 { return 0, false; }
@@ -239,22 +254,46 @@ fn gfmem_import(bundle: const u8[:], auth_key32: const u8[32]&, st: MemStore&, n
 
     if binary::u32le(bundle, 0) != GFMEM_MAGIC { return 0, false; }
     if binary::u16le(bundle, 4) != GFMEM_VERSION { return 0, false; }
-    if binary::u16le(bundle, 6) != 0 { return 0, false; } // reserved header flags must be 0
+    let hdr_flags = binary::u16le(bundle, 6);
+    if (hdr_flags & (~GFMEM_FLAG_TEMPORAL)) != 0 { return 0, false; }
+    let has_temporal = (hdr_flags & GFMEM_FLAG_TEMPORAL) != 0;
+    let hdr_lsn = binary::u64le(bundle, 8);
+    if hdr_lsn >= 0xFFFFFFFFFFFFFF00 { return 0, false; }
     let n_nodes = binary::u32le(bundle, 48) as i64;
+    if n_nodes < 0 || st.spans.len + n_nodes >= MEM_NO_SUPERSEDE { return 0, false; }
     let tla_flags: u8 = MEM_FLAG_TLA_IND | MEM_FLAG_TLA_BUG | MEM_FLAG_TLA_TYPE;
     let priv_flags: u8 = MEM_FLAG_ESSENTIAL | MEM_FLAG_PINNED | tla_flags;
+    let rec_hdr_sz: i64 = if has_temporal { 46 } else { 26 };
 
-    // Pass 1 (Atomic Validation): verify ALL record bounds, exact EOF, `mmr_root`, HLC drift & TrustTier BEFORE mutating `st`!
+    // Pass 1 (Atomic Validation): verify ALL record bounds, exact EOF, `mmr_root`, chronology, tenant/trust DAG, HLC drift & TrustTier BEFORE mutating `st`!
     var vmmr = gfork_columns::RgCompactMmr {};
     gfork_columns::rg_mmr_init(vmmr);
+    var rec_tenants: u32[>..] = [];
+    var rec_trusts: i64[>..] = [];
     var vpos: i64 = 52;
-    for _ in 0..n_nodes {
-        if vpos + 30 > body_len { return 0, false; }
+    for ri in 0..n_nodes {
+        if vpos + rec_hdr_sz + 4 > body_len { return 0, false; }
         let trust_b = bundle[vpos];
         let flags_b = bundle[vpos + 1] & (~(MEM_FLAG_FSST_COMP | MEM_FLAG_STALE_AST));
+        let tenant  = binary::u32le(bundle, vpos + 2);
         let hlc     = binary::u64le(bundle, vpos + 14);
-        let l0_len  = binary::u32le(bundle, vpos + 22) as i64;
-        vpos += 26;
+        let tier_r  = trust_rank(trust_from_u8(trust_b));
+        rec_tenants.push(tenant);
+        rec_trusts.push(tier_r);
+        if has_temporal {
+            let vf = binary::u64le(bundle, vpos + 22);
+            let vt = binary::u64le(bundle, vpos + 30);
+            let sup = binary::u32le(bundle, vpos + 38);
+            if vf >= 0xFFFFFFFFFFFFFF00 || vt >= 0xFFFFFFFFFFFFFF00 { return 0, false; }
+            if vt != 0 && vt < vf { return 0, false; }
+            if sup != MEM_NO_SUPERSEDE {
+                if sup >= ri { return 0, false; }
+                if rec_tenants[sup] != tenant { return 0, false; }
+                if tier_r < rec_trusts[sup] { return 0, false; }
+            }
+        }
+        let l0_len = binary::u32le(bundle, vpos + rec_hdr_sz - 4) as i64;
+        vpos += rec_hdr_sz;
         if l0_len < 0 || l0_len > body_len - vpos - 4 { return 0, false; }
         vpos += l0_len;
         let l1_len = binary::u32le(bundle, vpos) as i64;
@@ -273,7 +312,9 @@ fn gfmem_import(bundle: const u8[:], auth_key32: const u8[32]&, st: MemStore&, n
     let got_root = gfork_columns::rg_mmr_root(vmmr);
     if !crypto::ct_eq(got_root[..], bundle[16..48]) { return 0, false; }
 
-    // Pass 2 (Commit): all records validated -> admit cleanly into `st`.
+    // Pass 2 (Commit): all records validated -> admit cleanly into `st` and restore chronology.
+    let base_nid = st.spans.len as! u32;
+    var max_lsn = if hdr_lsn > st.cur_lsn { hdr_lsn } else { st.cur_lsn };
     var pos: i64 = 52;
     var imported: i64 = 0;
     for _ in 0..n_nodes {
@@ -282,8 +323,16 @@ fn gfmem_import(bundle: const u8[:], auth_key32: const u8[32]&, st: MemStore&, n
         let tenant  = binary::u32le(bundle, pos + 2);
         let ast_h   = binary::u64le(bundle, pos + 6);
         let hlc     = binary::u64le(bundle, pos + 14);
-        let l0_len  = binary::u32le(bundle, pos + 22) as i64;
-        pos += 26;
+        var vf: u64 = 0;
+        var vt: u64 = 0;
+        var sup: u32 = MEM_NO_SUPERSEDE;
+        if has_temporal {
+            vf  = binary::u64le(bundle, pos + 22);
+            vt  = binary::u64le(bundle, pos + 30);
+            sup = binary::u32le(bundle, pos + 38);
+        }
+        let l0_len = binary::u32le(bundle, pos + rec_hdr_sz - 4) as i64;
+        pos += rec_hdr_sz;
         let l0 = bundle[pos..pos + l0_len];
         pos += l0_len;
         let l1_len = binary::u32le(bundle, pos) as i64;
@@ -292,10 +341,19 @@ fn gfmem_import(bundle: const u8[:], auth_key32: const u8[32]&, st: MemStore&, n
         pos += l1_len;
 
         let tier = trust_from_u8(trust_b);
-        let _, ok = mem_put_node(st, tenant, tier, flags_b, l0, l1, l1, ast_h, hlc, now_ms, false);
+        let nid, ok = mem_put_node(st, tenant, tier, flags_b, l0, l1, l1, ast_h, hlc, now_ms, false);
         if !ok { return imported, false; }
+        if has_temporal {
+            st.provs[nid].valid_from_lsn = vf;
+            st.provs[nid].valid_to_lsn = vt;
+            st.spans[nid].valid_to_lsn = (if vt > 0xFFFFFFFF { 0xFFFFFFFF } else { vt }) as! u32;
+            st.supersedes[nid] = if sup == MEM_NO_SUPERSEDE { MEM_NO_SUPERSEDE } else { base_nid + sup };
+            if vf > max_lsn { max_lsn = vf; }
+            if vt > max_lsn { max_lsn = vt; }
+        }
         imported += 1;
     }
+    if max_lsn > st.cur_lsn { st.cur_lsn = max_lsn; }
     return imported, true;
 }
 

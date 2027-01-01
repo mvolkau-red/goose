@@ -11,11 +11,14 @@
 //   - Z3-verified Conduit `#policy`: `GET /api/articles` = `AlwaysAllow` (0 ns), mutations = owner non-interference!
 namespace conduit_gfork;
 
-import std, os, json, html, sqlite, time, binary, crc32, gfork_records;
+import std, os, fs, json, html, sqlite, time, binary, crc32, sim, storage_sim, gfork_core, gfork_records;
 
-const TBL_ARTICLES:  u8 = 1;
-const TBL_FAVORITES: u8 = 2;
-const TBL_COMMENTS:  u8 = 3;
+const TBL_ARTICLES:         u8  = 1;
+const TBL_FAVORITES:        u8  = 2;
+const TBL_COMMENTS:         u8  = 3;
+// `53B-FOURNEAU-GFORK-CABI`: Bounded Cold comment cache (prevents 91-288 MiB RSS leak on comment bursts!).
+const MAX_WARM_COMMENTS:    i64 = 4096;
+const MAX_COLD_ARENA_BYTES: i64 = 4194304;
 
 // ============================================================================
 // 1. Z3-Verified Conduit `#policy` (0 ns on public reads; owner-only mutations)
@@ -98,8 +101,265 @@ var G_USER_BY_ID:  gfork_records::I64Idx         = gfork_records::I64Idx { .. };
 var G_USER_BY_TOK: gfork_records::StrIdx         = gfork_records::StrIdx { .. };
 var G_ART_BY_SLUG: gfork_records::StrIdx         = gfork_records::StrIdx { .. };
 var G_ART_ORD:     gfork_records::DescOrderIdx   = gfork_records::DescOrderIdx { .. };
-var G_FAVS:        gfork_records::JunctionStore  = gfork_records::JunctionStore { .. }; // dense `(urow + 1, arow)`
-var G_WAL:         FlatWal                       = FlatWal { .. };
+var G_FAVS:           gfork_records::JunctionStore  = gfork_records::JunctionStore { .. }; // dense `(urow + 1, arow)`
+var G_WAL:            FlatWal                       = FlatWal { .. };
+var G_COLD_COMPACT_AT: i64                          = MAX_COLD_ARENA_BYTES;
+
+struct ConduitWalStart {
+    wal_path:       u8[] = [],
+    wal_zone_bytes: i64  = 16777216,
+}
+
+struct ConduitWalReq {
+    stop: bool = false,
+    tbl:  u8   = 0,
+    id:   i64  = 0,
+    pay:  u8[] = [],
+}
+
+struct ConduitWalAck {
+    ok:  bool = false,
+    lsn: u64  = 0,
+}
+
+struct ConduitWalOpenAck {
+    ok:       bool  = false,
+    rec_tbls: u8[]  = [],
+    rec_offs: i64[] = [],
+    rec_lens: i64[] = [],
+    rec_blob: u8[]  = [],
+}
+
+struct ConduitWalState {
+    tid:      i64   = -1,
+    wal_path: u8[]  = [],
+    rec_tbls: u8[]  = [],
+    rec_offs: i64[] = [],
+    rec_lens: i64[] = [],
+    rec_blob: u8[]  = [],
+}
+
+// Seed the sole process-wide `ConduitWalState` token ONCE at process startup (e.g. `conduit_bridge::main()`).
+fn init_wal_queue() {
+    let _ = qput(ConduitWalState { tid: -1, wal_path: [], rec_tbls: [], rec_offs: [], rec_lens: [], rec_blob: [] });
+}
+
+#if TARGET_OS != "wasi" {
+thread_fn conduit_wal_actor(start: ConduitWalStart) {
+    var s = sim::Sim {};
+    sim::init_seed(s, 5353, 100000);
+    s.buggify_on = false;
+    s.check_cov = false;
+    var dev = storage_sim::DirectIoRing {};
+    var core = gfork_core::GforkCore {};
+    let dir_s = fs::dir(start.wal_path[..]);
+    if dir_s.len > 0 { let _ = fs::make_dirs(dir_s); }
+    let existed = file_exists(start.wal_path[..]);
+    let zone_b = if start.wal_zone_bytes >= 65536 { start.wal_zone_bytes } else { 16777216 };
+    let cfg = gfork_core::CoreConfig { wal_zone_bytes: zone_b, .. };
+    var ok_open = gfork_core::open_direct(core, dev, s, dir_s, start.wal_path[..], cfg, !existed);
+    var r_tbls: u8[>..] = [];
+    var r_offs: i64[>..] = [];
+    var r_lens: i64[>..] = [];
+    var r_blob: u8[>..] = [];
+    if ok_open && existed && core.bounds.tail > 0 {
+        // Recover ALL committed records (BLAKE3-verified Cold segments + WAL archive) via `snap_as_of`!
+        var snap = gfork_core::TempSnap {};
+        if !gfork_core::snap_as_of(core, dev, s, core.bounds.tail, snap) {
+            ok_open = false;
+        } else {
+            // Collect live Conduit records and sort by LSN ascending so articles precede favorites/comments.
+            var order: i64[>..] = [];
+            for i in 0..snap.recs.len {
+                let e = snap.recs[i];
+                if !e.deleted && (e.table_id == TBL_ARTICLES || e.table_id == TBL_FAVORITES || e.table_id == TBL_COMMENTS) {
+                    order.push(i);
+                }
+            }
+            for i in 1..order.len {
+                let cur = order[i];
+                let clsn = snap.recs[cur].lsn;
+                var j = i;
+                while j > 0 && snap.recs[order[j - 1]].lsn > clsn {
+                    order[j] = order[j - 1];
+                    j -= 1;
+                }
+                order[j] = cur;
+            }
+            for idx in order {
+                let e = snap.recs[idx];
+                r_tbls.push(e.table_id);
+                r_offs.push(r_blob.len);
+                r_lens.push(e.v_len);
+                if e.v_len > 0 { r_blob.append(snap.arena[e.v_off..e.v_off + e.v_len]); }
+            }
+        }
+    }
+    let _ = qput(ConduitWalOpenAck {
+        ok: ok_open, rec_tbls: r_tbls[..], rec_offs: r_offs[..], rec_lens: r_lens[..], rec_blob: r_blob[..],
+    });
+    if !ok_open {
+        storage_sim::direct_close(dev);
+        return;
+    }
+    defer storage_sim::direct_close(dev);
+    var b_tbl:   u8[>..]   = [];
+    var b_id:    i64[>..]  = [];
+    var b_poff:  i64[>..]  = [];
+    var b_plen:  i64[>..]  = [];
+    var b_blob:  u8[>..]   = [];
+    var enq_ok:  bool[>..] = [];
+    while true {
+        let first = mget<ConduitWalReq>();
+        if first.stop {
+            let _ = qput(ConduitWalAck { ok: true, lsn: core.bounds.tail });
+            return;
+        }
+        b_tbl.clear(); b_id.clear(); b_poff.clear(); b_plen.clear(); b_blob.clear(); enq_ok.clear();
+        b_tbl.push(first.tbl); b_id.push(first.id);
+        b_poff.push(0); b_plen.push(first.pay.len); b_blob.append(first.pay[..]);
+        var stop_after = false;
+        for _ in 0..63 {
+            let nxt, got = mpoll<ConduitWalReq>();
+            if !got { break; }
+            if nxt.stop { stop_after = true; break; }
+            b_tbl.push(nxt.tbl); b_id.push(nxt.id);
+            b_poff.push(b_blob.len); b_plen.push(nxt.pay.len); b_blob.append(nxt.pay[..]);
+        }
+        let bn = b_tbl.len;
+        // Compute WAL bytes needed & rotate BEFORE enqueueing if nearing `effective_wal_cap`!
+        var cur_used: i64 = gfork_core::WAL_PAGE_HDR;
+        var wal_need: i64 = 0;
+        for bi in 0..bn {
+            let fbytes = gfork_core::WAL_REC_HDR + 8 + b_plen[bi];
+            if cur_used > gfork_core::WAL_PAGE_HDR && cur_used + fbytes > gfork_core::PAGE_SIZE {
+                wal_need += gfork_core::align_page_up(cur_used);
+                cur_used = gfork_core::WAL_PAGE_HDR;
+            }
+            cur_used += fbytes;
+        }
+        if cur_used > gfork_core::WAL_PAGE_HDR { wal_need += gfork_core::align_page_up(cur_used); }
+        let wal_cap = gfork_core::effective_wal_cap(core);
+        var rot_ok = true;
+        if (core.wal_tail_off as i64) + wal_need > wal_cap {
+            gfork_core::freeze_warm(core);
+            rot_ok = gfork_core::flush_cold(core, dev, s) && gfork_core::rotate_wal(core, dev, s);
+        }
+        if !rot_ok {
+            for _ in 0..bn { let _ = qput(ConduitWalAck { ok: false, lsn: 0 }); }
+            if stop_after { let _ = qput(ConduitWalAck { ok: true, lsn: core.bounds.tail }); return; }
+            continue;
+        }
+        var any_enq = false;
+        for bi in 0..bn {
+            var k8: u8[8] = [0; 8];
+            binary::put_u64le(k8[..], 0, b_id[bi] as! u64);
+            let po = b_poff[bi];
+            let pl = b_plen[bi];
+            let ok_e = gfork_core::enqueue_put(core, 0, b_tbl[bi], k8[..], b_blob[po..po + pl], 0);
+            enq_ok.push(ok_e);
+            if ok_e { any_enq = true; }
+        }
+        var commit_ok = false;
+        var first_lsn: u64 = 0;
+        if any_enq {
+            let cr = gfork_core::commit_batch(core, dev, s);
+            commit_ok = cr.ok;
+            first_lsn = cr.first_lsn;
+        }
+        var seq_i: u64 = 0;
+        for bi in 0..bn {
+            var ack = ConduitWalAck { ok: false, lsn: 0 };
+            if enq_ok[bi] {
+                if commit_ok { ack = ConduitWalAck { ok: true, lsn: first_lsn + seq_i }; }
+                seq_i += 1;
+            }
+            let _ = qput(ack);
+        }
+        if stop_after {
+            let _ = qput(ConduitWalAck { ok: true, lsn: core.bounds.tail });
+            return;
+        }
+    }
+}
+
+fn replay_recovered_records(rec_tbls: const u8[:], rec_offs: const i64[:], rec_lens: const i64[:], rec_blob: const u8[:]) {
+    for i in 0..rec_tbls.len {
+        let o = rec_offs[i];
+        let l = rec_lens[i];
+        if o >= 0 && l >= 0 && o + l <= rec_blob.len {
+            let _ = apply_table_payload(rec_tbls[i], rec_blob[o..o + l]);
+        }
+    }
+}
+
+fn open_wal(wal_path: const u8[:], wal_zone_bytes: i64 = 16777216) -> bool {
+    if wal_path.len == 0 { return false; }
+    var pcopy: u8[>..] = [];
+    pcopy.append(wal_path);
+    let st = qget<ConduitWalState>();
+    if st.tid >= 0 {
+        let same = st.wal_path[..] == wal_path;
+        if same { replay_recovered_records(st.rec_tbls[..], st.rec_offs[..], st.rec_lens[..], st.rec_blob[..]); }
+        let _ = qput(st);
+        return same;
+    }
+    let tid = thread_spawn_contained(conduit_wal_actor, ConduitWalStart { wal_path: pcopy[..], wal_zone_bytes: wal_zone_bytes });
+    let ack = qget<ConduitWalOpenAck>();
+    if !ack.ok {
+        var emsg: u8[>..] = [];
+        let _ = thread_wait(tid, emsg);
+        let _ = qput(st);
+        return false;
+    }
+    replay_recovered_records(ack.rec_tbls[..], ack.rec_offs[..], ack.rec_lens[..], ack.rec_blob[..]);
+    let _ = qput(ConduitWalState {
+        tid: tid, wal_path: pcopy[..],
+        rec_tbls: ack.rec_tbls[..], rec_offs: ack.rec_offs[..], rec_lens: ack.rec_lens[..], rec_blob: ack.rec_blob[..],
+    });
+    return true;
+}
+
+fn close_wal() {
+    let st = qget<ConduitWalState>();
+    if st.tid >= 0 {
+        let tid = st.tid;
+        if mput(tid, ConduitWalReq { stop: true, .. }) {
+            let _ = qget<ConduitWalAck>();
+        }
+        var emsg: u8[>..] = [];
+        let _ = thread_wait(tid, emsg);
+    }
+    let _ = qput(ConduitWalState { tid: -1, wal_path: [], rec_tbls: [], rec_offs: [], rec_lens: [], rec_blob: [] });
+}
+
+// Commits `(tbl, id, pay)` durably when `wal_enabled` and a WAL actor is open (no-op returning `true` otherwise).
+fn commit_wal_durable(tbl: u8, id: i64, pay: const u8[:], wal_enabled: bool = false) -> bool {
+    if !wal_enabled { return true; }
+    let st = qget<ConduitWalState>();
+    let tid = st.tid;
+    if tid < 0 {
+        let _ = qput(st);
+        return true;
+    }
+    var ok = false;
+    if mput(tid, ConduitWalReq { stop: false, tbl: tbl, id: id, pay: pay }) {
+        let ack = qget<ConduitWalAck>();
+        ok = ack.ok;
+    }
+    let _ = qput(st);
+    return ok;
+}
+} else {
+fn open_wal(wal_path: const u8[:], wal_zone_bytes: i64 = 16777216) -> bool {
+    let _ = wal_path.len; let _ = wal_zone_bytes; return false;
+}
+fn close_wal() {}
+fn commit_wal_durable(tbl: u8, id: i64, pay: const u8[:], wal_enabled: bool = false) -> bool {
+    let _ = tbl; let _ = id; let _ = pay.len; let _ = wal_enabled;
+    return true;
+}
+}
 // Per-worker 1-second ISO-8601 prefix cache (`YYYY-MM-DDTHH:MM:SS.mmmZ`, 0 calendar div / 0 alloc on writes!).
 var G_ISO_SEC:     i64                           = 0;
 var G_ISO_BUF:     u8[20]                        = [0; 20];
@@ -142,6 +402,7 @@ fn reset() {
     G_ART_ORD = gfork_records::DescOrderIdx { .. };
     G_FAVS = gfork_records::JunctionStore { .. };
     G_WAL = FlatWal { .. };
+    G_COLD_COMPACT_AT = MAX_COLD_ARENA_BYTES;
 }
 
 fn wal_append_frame(tbl: u8, pk: i64, payload: const u8[:]) {
@@ -177,6 +438,11 @@ fn import_sqlite(db_path: const u8[:]) -> bool {
     let db = sqlite::open_readonly(db_path);
     if db == 0 { return false; }
     defer sqlite::close(db);
+    return import_sqlite_db(db);
+}
+
+fn import_sqlite_db(db: i64) -> bool {
+    if db == 0 { return false; }
 
     reset();
     var tmp: u8[>..] = [];
@@ -474,36 +740,96 @@ fn render_get(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
     return 200;
 }
 
-// Zero-alloc favorite mutation + direct response stream when `urow` and `arow` are already validated.
-fn exec_favorite_rows(urow: i32, arow: i32, out: u8[>..]&) {
+// Bounded Cold eviction for comment bursts with hysteresis down to `<= MAX_COLD_ARENA_BYTES / 2`!
+// Prevents BOTH the 91-288 MiB leak AND `O(N^2)` compaction thrashing on large (`>= 2 KiB`) comments!
+fn maybe_evict_cold_comments() {
+    var need_compact = G_COLD_ARENA.buf.len > G_COLD_COMPACT_AT;
+    if G_COMMENTS.len > MAX_WARM_COMMENTS {
+        let keep = MAX_WARM_COMMENTS / 2;
+        let drop_n = G_COMMENTS.len - keep;
+        for i in 0..keep { G_COMMENTS[i] = G_COMMENTS[i + drop_n]; }
+        G_COMMENTS.resize(keep);
+        need_compact = need_compact || G_COLD_ARENA.buf.len > (MAX_COLD_ARENA_BYTES / 2);
+    }
+    if need_compact {
+        // Also evict oldest comments until live comment Cold bytes fit comfortably below half cap!
+        let target_cmt_bytes = MAX_COLD_ARENA_BYTES / 2;
+        var live_cmt_bytes: i64 = 0;
+        for i in 0..G_COMMENTS.len {
+            if G_COMMENTS[i].body_h.len > 0 { live_cmt_bytes += G_COMMENTS[i].body_h.len; }
+        }
+        if live_cmt_bytes > target_cmt_bytes && G_COMMENTS.len > 1 {
+            var drop_i: i64 = 0;
+            while drop_i + 1 < G_COMMENTS.len && live_cmt_bytes > target_cmt_bytes {
+                if G_COMMENTS[drop_i].body_h.len > 0 { live_cmt_bytes -= G_COMMENTS[drop_i].body_h.len; }
+                drop_i += 1;
+            }
+            let keep = G_COMMENTS.len - drop_i;
+            for i in 0..keep { G_COMMENTS[i] = G_COMMENTS[i + drop_i]; }
+            G_COMMENTS.resize(keep);
+        }
+        var handles: gfork_records::StrHandle[>..] = [];
+        let n_art = G_ARTICLES.len;
+        for i in 0..n_art { handles.push(G_ARTICLES[i].body_h); }
+        for i in 0..G_COMMENTS.len { handles.push(G_COMMENTS[i].body_h); }
+        let _ = gfork_records::arena_compact_handles(G_COLD_ARENA, handles[..]);
+        for i in 0..n_art { G_ARTICLES[i].body_h = handles[i]; }
+        for i in 0..G_COMMENTS.len { G_COMMENTS[i].body_h = handles[n_art + i]; }
+        G_COLD_COMPACT_AT = max(MAX_COLD_ARENA_BYTES, G_COLD_ARENA.buf.len * 2);
+    }
+}
+
+// Commit-before-mutate favorite helper (commits durably to `conduit_wal_actor` when `WAL` BEFORE mutating `G_FAVS`!).
+fn exec_favorite_rows_impl<const WAL: bool>(urow: i32, arow: i32, out: u8[>..]&) -> bool {
     let uid = G_USERS[urow].id;
     let aid = G_ARTICLES[arow].id;
-    if gfork_records::junc_put(G_FAVS, (urow as i64) + 1, arow) {
+    if !gfork_records::junc_has(G_FAVS, (urow as i64) + 1, arow) {
         var rec: u8[16] = [0; 16];
         binary::put_u64le(rec[..], 0, uid as! u64);
         binary::put_u64le(rec[..], 8, aid as! u64);
-        wal_append_frame(TBL_FAVORITES, (uid << 32) ^ aid, rec[..]);
+        let fid = (uid << 32) ^ aid;
+        #if WAL { if !commit_wal_durable(TBL_FAVORITES, fid, rec[..], true) { return false; } }
+        let _ = gfork_records::junc_put(G_FAVS, (urow as i64) + 1, arow);
+        wal_append_frame(TBL_FAVORITES, fid, rec[..]);
     }
     out.append("{\"article\":");
     write_article_view(arow, true, urow, out);
     out.push('}');
+    return true;
 }
 
-// `POST /api/articles/:slug/favorite` — idempotent bitmap insert + CRC32C WAL frame!
-fn exec_favorite(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
+fn exec_favorite_rows(urow: i32, arow: i32, out: u8[>..]&, wal_enabled: bool = false) -> bool {
+    if wal_enabled { return exec_favorite_rows_impl<true>(urow, arow, out); }
+    return exec_favorite_rows_impl<false>(urow, arow, out);
+}
+
+fn exec_favorite_rows_mem(urow: i32, arow: i32, out: u8[>..]&) -> bool {
+    return exec_favorite_rows_impl<false>(urow, arow, out);
+}
+
+// `POST /api/articles/:slug/favorite` — idempotent bitmap insert + commit-before-mutate durable WAL!
+fn exec_favorite_impl<const WAL: bool>(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
     let urow = lookup_user_row(tok);
     if unlikely(urow < 0) { return write_err(out, 401, "a token is needed"); }
     let arow = lookup_article_row(slug);
     if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
-    exec_favorite_rows(urow, arow, out);
+    if !exec_favorite_rows_impl<WAL>(urow, arow, out) { return write_err(out, 500, "wal commit failed"); }
     return 200;
 }
 
-// Zero-alloc comment mutation + direct response stream when `urow`, `arow`, and `cbody` are already validated.
-fn exec_comment_validated(urow: i32, arow: i32, cbody: const u8[:],
-                          override_ts: const u8[:], out: u8[>..]&) {
+fn exec_favorite(slug: const u8[:], tok: const u8[:], out: u8[>..]&, wal_enabled: bool = false) -> i64 {
+    if wal_enabled { return exec_favorite_impl<true>(slug, tok, out); }
+    return exec_favorite_impl<false>(slug, tok, out);
+}
+
+fn exec_favorite_mem(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
+    return exec_favorite_impl<false>(slug, tok, out);
+}
+
+// Commit-before-mutate comment helper (commits durably BEFORE mutating `G_COMMENTS` / `G_COLD_ARENA`!).
+fn exec_comment_validated_impl<const WAL: bool>(urow: i32, arow: i32, cbody: const u8[:],
+                                                override_ts: const u8[:], out: u8[>..]&) -> bool {
     let cid = G_NEXT_CMT_ID;
-    G_NEXT_CMT_ID += 1;
     let aid = G_ARTICLES[arow].id;
     var iso_stack: u8[24] = [0; 24];
     let ts_slice: const u8[:] = if override_ts.len > 0 {
@@ -512,11 +838,6 @@ fn exec_comment_validated(urow: i32, arow: i32, cbody: const u8[:],
         cached_iso_now(iso_stack);
         iso_stack[..]
     };
-    let bh = gfork_records::arena_put(G_COLD_ARENA, cbody);
-    let ch = gfork_records::arena_put(G_HOT_ARENA, ts_slice);
-    G_COMMENTS.push(CommentHotRow {
-        id: cid, article_id: aid, author_row: urow, body_h: bh, created_h: ch, updated_h: ch,
-    });
     var rec: u8[>..] = [];
     var hdr: u8[28] = [0; 28];
     binary::put_u64le(hdr[..], 0, cid as! u64);
@@ -526,6 +847,15 @@ fn exec_comment_validated(urow: i32, arow: i32, cbody: const u8[:],
     rec.append(hdr[..]);
     rec.append(ts_slice);
     rec.append(cbody);
+    #if WAL { if !commit_wal_durable(TBL_COMMENTS, cid, rec[..], true) { return false; } }
+
+    G_NEXT_CMT_ID = cid + 1;
+    let bh = gfork_records::arena_put(G_COLD_ARENA, cbody);
+    let ch = gfork_records::arena_put(G_HOT_ARENA, ts_slice);
+    G_COMMENTS.push(CommentHotRow {
+        id: cid, article_id: aid, author_row: urow, body_h: bh, created_h: ch, updated_h: ch,
+    });
+    maybe_evict_cold_comments();
     wal_append_frame(TBL_COMMENTS, cid, rec[..]);
 
     format(out, "{\"comment\":{\"id\":", cid, ",\"createdAt\":");
@@ -537,42 +867,52 @@ fn exec_comment_validated(urow: i32, arow: i32, cbody: const u8[:],
     out.append(",\"author\":");
     write_profile_view(urow, out);
     out.append("}}");
+    return true;
 }
 
-fn exec_comment(slug: const u8[:], tok: const u8[:], cbody: const u8[:],
-                override_ts: const u8[:], out: u8[>..]&) -> i64 {
+fn exec_comment_validated(urow: i32, arow: i32, cbody: const u8[:],
+                          override_ts: const u8[:], out: u8[>..]&,
+                          wal_enabled: bool = false) -> bool {
+    if wal_enabled { return exec_comment_validated_impl<true>(urow, arow, cbody, override_ts, out); }
+    return exec_comment_validated_impl<false>(urow, arow, cbody, override_ts, out);
+}
+
+fn exec_comment_validated_mem(urow: i32, arow: i32, cbody: const u8[:],
+                              override_ts: const u8[:], out: u8[>..]&) -> bool {
+    return exec_comment_validated_impl<false>(urow, arow, cbody, override_ts, out);
+}
+
+fn exec_comment_impl<const WAL: bool>(slug: const u8[:], tok: const u8[:], cbody: const u8[:],
+                                      override_ts: const u8[:], out: u8[>..]&) -> i64 {
     let urow = lookup_user_row(tok);
     if unlikely(urow < 0) { return write_err(out, 401, "a token is needed"); }
     if unlikely(cbody.len == 0) { return write_err(out, 422, "a comment needs a body"); }
     let arow = lookup_article_row(slug);
     if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
-    exec_comment_validated(urow, arow, cbody, override_ts, out);
+    if !exec_comment_validated_impl<WAL>(urow, arow, cbody, override_ts, out) { return write_err(out, 500, "wal commit failed"); }
     return 200;
+}
+
+fn exec_comment(slug: const u8[:], tok: const u8[:], cbody: const u8[:],
+                override_ts: const u8[:], out: u8[>..]&, wal_enabled: bool = false) -> i64 {
+    if wal_enabled { return exec_comment_impl<true>(slug, tok, cbody, override_ts, out); }
+    return exec_comment_impl<false>(slug, tok, cbody, override_ts, out);
+}
+
+fn exec_comment_mem(slug: const u8[:], tok: const u8[:], cbody: const u8[:],
+                    override_ts: const u8[:], out: u8[>..]&) -> i64 {
+    return exec_comment_impl<false>(slug, tok, cbody, override_ts, out);
 }
 
 inline fn lookup_user_by_id(uid: i64) -> i32 {
     return gfork_records::i64_idx_get(G_USER_BY_ID, uid);
 }
 
-// `POST /api/articles` fast path after pre-validating `arow_u >= 0` & unique `slug` (enables zero-alloc `r.json(201)`!).
-fn exec_create_article_validated(arow_u: i32, author_id: i64, slug: const u8[:], title: const u8[:],
-                                 desc: const u8[:], body: const u8[:], out: u8[>..]&) {
+// `POST /api/articles` commit-before-mutate fast path!
+fn exec_create_article_validated_impl<const WAL: bool>(arow_u: i32, author_id: i64, slug: const u8[:], title: const u8[:],
+                                                       desc: const u8[:], body: const u8[:], out: u8[>..]&) -> bool {
     let id = G_NEXT_ART_ID;
-    G_NEXT_ART_ID += 1;
-    let slug_h = gfork_records::arena_put(G_HOT_ARENA, slug);
-    let title_h = gfork_records::arena_put(G_HOT_ARENA, title);
-    let desc_h = gfork_records::arena_put(G_HOT_ARENA, desc);
-    let body_h = gfork_records::arena_put(G_COLD_ARENA, body);
     let cr_ts: const u8[:] = "2026-01-01T00:00:00.000Z";
-    let cr_h = gfork_records::arena_put(G_HOT_ARENA, cr_ts);
-    let row = G_ARTICLES.len as! i32;
-    G_ARTICLES.push(ArticleHotRow {
-        id: id, author_row: arow_u, slug_h: slug_h, title_h: title_h, desc_h: desc_h,
-        body_h: body_h, created_h: cr_h, updated_h: cr_h, tag_off: 0, tag_len: 0,
-    });
-    gfork_records::str_idx_put(G_ART_BY_SLUG, G_HOT_ARENA, slug_h, row);
-    gfork_records::order_insert(G_ART_ORD, G_HOT_ARENA, cr_h, id, row);
-    // Encode full article fields in `TBL_ARTICLES` WAL frame so worker replicas stay 100% identical!
     var arec: u8[>..] = [];
     var ahdr: u8[36] = [0; 36];
     binary::put_u64le(ahdr[..], 0, id as! u64);
@@ -588,20 +928,62 @@ fn exec_create_article_validated(arow_u: i32, author_id: i64, slug: const u8[:],
     arec.append(desc);
     arec.append(body);
     arec.append(cr_ts);
+    #if WAL { if !commit_wal_durable(TBL_ARTICLES, id, arec[..], true) { return false; } }
+
+    G_NEXT_ART_ID = id + 1;
+    let slug_h = gfork_records::arena_put(G_HOT_ARENA, slug);
+    let title_h = gfork_records::arena_put(G_HOT_ARENA, title);
+    let desc_h = gfork_records::arena_put(G_HOT_ARENA, desc);
+    let body_h = gfork_records::arena_put(G_COLD_ARENA, body);
+    let cr_h = gfork_records::arena_put(G_HOT_ARENA, cr_ts);
+    let row = G_ARTICLES.len as! i32;
+    G_ARTICLES.push(ArticleHotRow {
+        id: id, author_row: arow_u, slug_h: slug_h, title_h: title_h, desc_h: desc_h,
+        body_h: body_h, created_h: cr_h, updated_h: cr_h, tag_off: 0, tag_len: 0,
+    });
+    gfork_records::str_idx_put(G_ART_BY_SLUG, G_HOT_ARENA, slug_h, row);
+    gfork_records::order_insert(G_ART_ORD, G_HOT_ARENA, cr_h, id, row);
     wal_append_frame(TBL_ARTICLES, id, arec[..]);
     format(out, "{\"ok\":true,\"id\":", id, "}");
+    return true;
 }
 
-// `POST /api/articles` — enforces `UNIQUE(slug)` + inserts into Hot/Cold slabs + `DescOrderIdx` + CRC32C WAL!
-fn exec_create_article(slug: const u8[:], title: const u8[:], desc: const u8[:],
-                       body: const u8[:], author_id: i64, out: u8[>..]&) -> i64 {
+fn exec_create_article_validated(arow_u: i32, author_id: i64, slug: const u8[:], title: const u8[:],
+                                 desc: const u8[:], body: const u8[:], out: u8[>..]&,
+                                 wal_enabled: bool = false) -> bool {
+    if wal_enabled { return exec_create_article_validated_impl<true>(arow_u, author_id, slug, title, desc, body, out); }
+    return exec_create_article_validated_impl<false>(arow_u, author_id, slug, title, desc, body, out);
+}
+
+fn exec_create_article_validated_mem(arow_u: i32, author_id: i64, slug: const u8[:], title: const u8[:],
+                                     desc: const u8[:], body: const u8[:], out: u8[>..]&) -> bool {
+    return exec_create_article_validated_impl<false>(arow_u, author_id, slug, title, desc, body, out);
+}
+
+// `POST /api/articles` — enforces `UNIQUE(slug)` + commit-before-mutate durable WAL + Hot/Cold slabs!
+fn exec_create_article_impl<const WAL: bool>(slug: const u8[:], title: const u8[:], desc: const u8[:],
+                                             body: const u8[:], author_id: i64, out: u8[>..]&) -> i64 {
     let arow_u = lookup_user_by_id(author_id);
     if arow_u < 0 || lookup_article_row(slug) >= 0 {
         out.append("{\"ok\":false,\"id\":0}");
         return 500;
     }
-    exec_create_article_validated(arow_u, author_id, slug, title, desc, body, out);
+    if !exec_create_article_validated_impl<WAL>(arow_u, author_id, slug, title, desc, body, out) {
+        out.append("{\"ok\":false,\"id\":0}");
+        return 500;
+    }
     return 201;
+}
+
+fn exec_create_article(slug: const u8[:], title: const u8[:], desc: const u8[:],
+                       body: const u8[:], author_id: i64, out: u8[>..]&, wal_enabled: bool = false) -> i64 {
+    if wal_enabled { return exec_create_article_impl<true>(slug, title, desc, body, author_id, out); }
+    return exec_create_article_impl<false>(slug, title, desc, body, author_id, out);
+}
+
+fn exec_create_article_mem(slug: const u8[:], title: const u8[:], desc: const u8[:],
+                           body: const u8[:], author_id: i64, out: u8[>..]&) -> i64 {
+    return exec_create_article_impl<false>(slug, title, desc, body, author_id, out);
 }
 
 // `GET /articles` SSR HTML top 20 `ORDER BY id DESC` (HTML-escaped)!
@@ -723,7 +1105,7 @@ fn wal_apply_shared_page(page: linear SharedPage<u8>) -> i64, bool {
         return 0, false;
     }
 
-    // Phase 2: apply verified frames to this worker's in-memory Hot/Cold slabs.
+    // Phase 2: apply verified frames via shared `apply_table_payload` (includes bounded Cold eviction!).
     var applied: i64 = 0;
     off = apply_start;
     while off < raw.len {
@@ -731,64 +1113,7 @@ fn wal_apply_shared_page(page: linear SharedPage<u8>) -> i64, bool {
         let tbl  = raw[off + 8];
         let plen = binary::u32le(raw[..], off + 17) as i64;
         let pay  = raw[off + 21..off + 21 + plen];
-        if tbl == TBL_FAVORITES {
-            let uid = binary::u64le(pay, 0) as i64;
-            let aid = binary::u64le(pay, 8) as i64;
-            let urow = gfork_records::i64_idx_get(G_USER_BY_ID, uid);
-            var arow: i32 = -1;
-            for ai in 0..G_ARTICLES.len {
-                if G_ARTICLES[ai].id == aid { arow = ai as! i32; break; }
-            }
-            if urow >= 0 && arow >= 0 {
-                let _ = gfork_records::junc_put(G_FAVS, (urow as i64) + 1, arow);
-            }
-        } else if tbl == TBL_COMMENTS {
-            let cid  = binary::u64le(pay, 0) as i64;
-            let aid  = binary::u64le(pay, 8) as i64;
-            let uid  = binary::u64le(pay, 16) as i64;
-            let tlen = binary::u32le(pay, 24) as i64;
-            let urow = gfork_records::i64_idx_get(G_USER_BY_ID, uid);
-            if urow >= 0 {
-                let ts_s = pay[28..28 + tlen];
-                let cb_s = pay[28 + tlen..];
-                let bh = gfork_records::arena_put(G_COLD_ARENA, cb_s);
-                let ch = gfork_records::arena_put(G_HOT_ARENA, ts_s);
-                G_COMMENTS.push(CommentHotRow {
-                    id: cid, article_id: aid, author_row: urow, body_h: bh, created_h: ch, updated_h: ch,
-                });
-                if cid >= G_NEXT_CMT_ID { G_NEXT_CMT_ID = cid + 1; }
-            }
-        } else if tbl == TBL_ARTICLES {
-            let id   = binary::u64le(pay, 0) as i64;
-            let auid = binary::u64le(pay, 8) as i64;
-            let sl   = binary::u32le(pay, 16) as i64;
-            let tl   = binary::u32le(pay, 20) as i64;
-            let dl   = binary::u32le(pay, 24) as i64;
-            let bl   = binary::u32le(pay, 28) as i64;
-            let cl   = binary::u32le(pay, 32) as i64;
-            let arow_u = gfork_records::i64_idx_get(G_USER_BY_ID, auid);
-            var p: i64 = 36;
-            let slug  = pay[p..p + sl]; p += sl;
-            let title = pay[p..p + tl]; p += tl;
-            let desc  = pay[p..p + dl]; p += dl;
-            let body  = pay[p..p + bl]; p += bl;
-            let cr_ts = pay[p..p + cl];
-            if arow_u >= 0 && lookup_article_row(slug) < 0 {
-                let slug_h  = gfork_records::arena_put(G_HOT_ARENA, slug);
-                let title_h = gfork_records::arena_put(G_HOT_ARENA, title);
-                let desc_h  = gfork_records::arena_put(G_HOT_ARENA, desc);
-                let body_h  = gfork_records::arena_put(G_COLD_ARENA, body);
-                let cr_h    = gfork_records::arena_put(G_HOT_ARENA, cr_ts);
-                let row = G_ARTICLES.len as! i32;
-                G_ARTICLES.push(ArticleHotRow {
-                    id: id, author_row: arow_u, slug_h: slug_h, title_h: title_h, desc_h: desc_h,
-                    body_h: body_h, created_h: cr_h, updated_h: cr_h, tag_off: 0, tag_len: 0,
-                });
-                gfork_records::str_idx_put(G_ART_BY_SLUG, G_HOT_ARENA, slug_h, row);
-                gfork_records::order_insert(G_ART_ORD, G_HOT_ARENA, cr_h, id, row);
-                if id >= G_NEXT_ART_ID { G_NEXT_ART_ID = id + 1; }
-            }
-        }
+        if !apply_table_payload(tbl, pay) { return applied, false; }
         G_WAL.lsn = lsn;
         applied += 1;
         off += 21 + plen + 4;
@@ -823,6 +1148,77 @@ fn wal_broadcast_shared(from_epoch: u64&, from_off: i64&, from_crc: u32&, worker
         from_crc = G_WAL.last_crc;
     }
     return sent;
+}
+
+fn apply_table_payload(tbl: u8, pay: const u8[:]) -> bool {
+    if tbl == TBL_FAVORITES {
+        if pay.len != 16 { return false; }
+        let uid = binary::u64le(pay, 0) as i64;
+        let aid = binary::u64le(pay, 8) as i64;
+        let urow = gfork_records::i64_idx_get(G_USER_BY_ID, uid);
+        var arow: i32 = -1;
+        for ai in 0..G_ARTICLES.len {
+            if G_ARTICLES[ai].id == aid { arow = ai as! i32; break; }
+        }
+        if urow >= 0 && arow >= 0 {
+            let _ = gfork_records::junc_put(G_FAVS, (urow as i64) + 1, arow);
+        }
+        return true;
+    } else if tbl == TBL_COMMENTS {
+        if pay.len < 28 { return false; }
+        let cid  = binary::u64le(pay, 0) as i64;
+        let aid  = binary::u64le(pay, 8) as i64;
+        let uid  = binary::u64le(pay, 16) as i64;
+        let tlen = binary::u32le(pay, 24) as i64;
+        if tlen < 0 || tlen > pay.len - 28 { return false; }
+        let urow = gfork_records::i64_idx_get(G_USER_BY_ID, uid);
+        if urow >= 0 && cid >= G_NEXT_CMT_ID {
+            let ts_s = pay[28..28 + tlen];
+            let cb_s = pay[28 + tlen..];
+            let bh = gfork_records::arena_put(G_COLD_ARENA, cb_s);
+            let ch = gfork_records::arena_put(G_HOT_ARENA, ts_s);
+            G_COMMENTS.push(CommentHotRow {
+                id: cid, article_id: aid, author_row: urow, body_h: bh, created_h: ch, updated_h: ch,
+            });
+            maybe_evict_cold_comments();
+            G_NEXT_CMT_ID = cid + 1;
+        }
+        return true;
+    } else if tbl == TBL_ARTICLES {
+        if pay.len < 36 { return false; }
+        let id   = binary::u64le(pay, 0) as i64;
+        let auid = binary::u64le(pay, 8) as i64;
+        let sl   = binary::u32le(pay, 16) as i64;
+        let tl   = binary::u32le(pay, 20) as i64;
+        let dl   = binary::u32le(pay, 24) as i64;
+        let bl   = binary::u32le(pay, 28) as i64;
+        let cl   = binary::u32le(pay, 32) as i64;
+        if sl < 0 || tl < 0 || dl < 0 || bl < 0 || cl < 0 || sl + tl + dl + bl + cl != pay.len - 36 { return false; }
+        let arow_u = gfork_records::i64_idx_get(G_USER_BY_ID, auid);
+        var p: i64 = 36;
+        let slug  = pay[p..p + sl]; p += sl;
+        let title = pay[p..p + tl]; p += tl;
+        let desc  = pay[p..p + dl]; p += dl;
+        let body  = pay[p..p + bl]; p += bl;
+        let cr_ts = pay[p..p + cl];
+        if arow_u >= 0 && lookup_article_row(slug) < 0 {
+            let slug_h  = gfork_records::arena_put(G_HOT_ARENA, slug);
+            let title_h = gfork_records::arena_put(G_HOT_ARENA, title);
+            let desc_h  = gfork_records::arena_put(G_HOT_ARENA, desc);
+            let body_h  = gfork_records::arena_put(G_COLD_ARENA, body);
+            let cr_h    = gfork_records::arena_put(G_HOT_ARENA, cr_ts);
+            let row = G_ARTICLES.len as! i32;
+            G_ARTICLES.push(ArticleHotRow {
+                id: id, author_row: arow_u, slug_h: slug_h, title_h: title_h, desc_h: desc_h,
+                body_h: body_h, created_h: cr_h, updated_h: cr_h, tag_off: 0, tag_len: 0,
+            });
+            gfork_records::str_idx_put(G_ART_BY_SLUG, G_HOT_ARENA, slug_h, row);
+            gfork_records::order_insert(G_ART_ORD, G_HOT_ARENA, cr_h, id, row);
+            if id >= G_NEXT_ART_ID { G_NEXT_ART_ID = id + 1; }
+        }
+        return true;
+    }
+    return false;
 }
 
 fn wal_drain_shared(max_pages: i64 = 64) -> i64, bool {

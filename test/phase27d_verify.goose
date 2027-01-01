@@ -67,7 +67,7 @@ fn main() {
     }
 
     let exe_s: const u8[:] = exe[..]
-    let td, ok_td = temp_dir()
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td)
     let wdir = fs::join(td[..], str("goose_27d_verify_", pid())[..])
     let pdir = fs::join(wdir[..], "prog")

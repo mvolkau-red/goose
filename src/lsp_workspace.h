@@ -1,5 +1,5 @@
-// Goose compiler — the language server's workspace (docs/design/
-// language_server.md §4): the documents the editor has open, served to the
+// Goose compiler — the language server's workspace
+// (docs/implementation.md §12): the documents the editor has open, served to the
 // compiler before the disk; the roots, which are the programs analyzed
 // (the entry files the editor configured, and the open files none of
 // those reaches); when each is analyzed again; and the diagnostics
@@ -15,7 +15,8 @@ void InstallEditorComptime(Ast &ast, const vector<string> &stdlibdirs, const str
 void RunEditorChecks(Ast &ast, const Purity &purity, const vector<string> &stdlibdirs, const string &exe);
 vector<tuple<int, size_t, size_t, string>> RunLspUnslopEdits(Ast &ast, const Purity &purity);
 void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlibdirs,
-                  const string &exedir, const SourceProvider &sources);
+                  const string &exedir, const SourceProvider &sources,
+                  const SourceProvider &overlay);
 int RunOnCompilerStack(const function<int()> &fn);
 
 struct Document {
@@ -238,6 +239,7 @@ struct Workspace {
 
     void Open(const string &uri, const string &text) {
         auto path = PathOfUri(uri);
+        if (path.empty()) return;
         auto canon = CanonicalPath(path);
         auto key = PathKey(path);
         open[key] = Document { canon, text };
@@ -278,7 +280,7 @@ struct Workspace {
     // whole file.
     void ChangeEdits(const string &uri, const Json &changes) {
         if (changes.kind != Json::ARRAY || changes.arr.empty()) return;
-        auto key = PathKey(PathOfUri(uri));
+        auto key = PathKeyOfUri(uri);
         auto it = open.find(key);
         if (it == open.end()) return;
         auto changed = false;
@@ -300,6 +302,7 @@ struct Workspace {
 
     void Close(const string &uri) {
         auto path = PathOfUri(uri);
+        if (path.empty()) return;
         auto key = PathKey(path);
         open.erase(key);
         if (auto r = FindRoot(key); r && !r->configured) RemoveRoot(r);
@@ -386,10 +389,9 @@ struct Workspace {
     void Analyze(Root &r, bool cancellable = true) {
         auto an = make_unique<Analysis>();
         an->ast = make_unique<Ast>();
-        auto &ast = *an->ast;
-        ast.cancel = cancellable ? &rpc.cancel : nullptr;
-        ast.exemplars = true;
-        ast.sink = [&](const Diagnostic &d) { an->diags.push_back(d); };
+        an->ast->cancel = cancellable ? &rpc.cancel : nullptr;
+        an->ast->exemplars = true;
+        an->ast->sink = [&](const Diagnostic &d) { an->diags.push_back(d); };
         set<string> searched;
         SourceProvider sources = [&](const string &path) -> const string * {
             auto key = PathKey(path);
@@ -409,11 +411,11 @@ struct Workspace {
                 // The parser and the checker go on past the errors they
                 // recover from, which the sink collects; the passes after
                 // the check want a program without any.
-                InstallEditorComptime(ast, stdlibdirs, exe, &r.last_good_inserts);
-                ParseProgram(ast, r.path, stdlibdirs, DirOf(exe), sources);
-                ResolveTypeNames(ast);
+                InstallEditorComptime(*an->ast, stdlibdirs, exe, &r.last_good_inserts);
+                ParseProgram(*an->ast, r.path, stdlibdirs, DirOf(exe), sources, {});
+                ResolveTypeNames(*an->ast);
                 an->parsed = true;
-                complete = ast.errors.empty();
+                complete = an->ast->errors.empty();
                 // The source's indexes stand on the tree as written, which
                 // the check rewrites where it checks in place (a global's
                 // initializer); the clones' on the tree as the checker left
@@ -421,7 +423,14 @@ struct Workspace {
                 // and dropping constants, and the nodes the features read
                 // with them.
                 an->IndexSource();
-                TypeCheckProgram(ast, false, true);
+                auto &ast = TypeCheckProgram(an->ast, false, true, [&] {
+                    Analysis fresh;
+                    fresh.ast = std::move(an->ast);
+                    fresh.diags = std::move(an->diags);
+                    fresh.parsed = true;
+                    *an = std::move(fresh);
+                    an->IndexSource();
+                });
                 an->Build();
                 if (!ast.errors.empty()) return 0;
                 RunParCheck(ast);
@@ -438,14 +447,27 @@ struct Workspace {
                 an->unslop_edits = RunLspUnslopEdits(ast, purity);
                 RunEditorChecks(ast, purity, stdlibdirs, exe);
                 if (!ast.errors.empty()) return 0;
-                // Only run Optimizer + BCE in the editor when a `checkfree` function exists,
-                // because BCE only emits diagnostics for `checkfree` verdicts (~3x faster edits).
-                auto has_checkfree = any_of(ast.fnspecs.begin(), ast.fnspecs.end(),
-                                            [](const FnSpec *sp) { return sp->body && sp->sf && sp->sf->checkfree; });
-                if (has_checkfree) {
+                auto written = RunBceRefuteAll(ast);
+                // Only run Optimizer + BCE in the editor when a `checkfree`/`abortfree`
+                // or user `requires` clause exists (~3x faster edits).
+                auto has_claims = any_of(ast.fnspecs.begin(), ast.fnspecs.end(),
+                                         [&](const FnSpec *sp) {
+                                             return sp && sp->body && sp->sf &&
+                                                    (sp->sf->checkfree ||
+                                                     (sp->sf->clause && !ast.StdlibFile(sp->sf->line.fileidx)));
+                                         });
+                if (has_claims) {
                     ast.SnapshotPreOptFnHashes();
                     RunOptimizer(ast, DEFAULTOPTLEVEL);
-                    RunBcePass(ast, false);
+                    BceSessionPtr bsess;
+                    auto bce = RunBcePass(ast, false, false, true, -1, nullptr, false, nullptr,
+                                          false, &written, &bsess);
+                    if (bce.claims_no_abort) {
+                        auto aborts = CollectCodeGenAborts(ast);
+                        BceRefuseAborts(bsess.get(), aborts, true);
+                    } else if (!bce.checkfreefails.empty()) {
+                        ThrowUnresolvedCheckfree(ast, bce);
+                    }
                 }
                 return 0;
             });
@@ -464,7 +486,7 @@ struct Workspace {
         r.analysiscurrent = complete;
         r.searched = std::move(searched);
         r.files.clear();
-        for (auto &[path, text] : ast.sources) r.files.insert(PathKey(path));
+        for (auto &[path, text] : an->ast->sources) r.files.insert(PathKey(path));
         if (r.last_good_inserts.size() > 256) {
             for (auto it = r.last_good_inserts.begin(); it != r.last_good_inserts.end(); ) {
                 auto hash = it->first.rfind('#');

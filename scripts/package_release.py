@@ -252,6 +252,24 @@ def patch_z3_loader_path(exe_path, z3_name, require_z3):
                     fail(f"install_name_tool failed on {exe_path}:\n{rc.stderr}")
                 if rc.returncode == 0:
                     changed = True
+        # Strip absolute host LC_RPATH entries (e.g. Homebrew Z3) so check_exe_hygiene passes cleanly.
+        otl = subprocess.run(["otool", "-l", str(exe_path)], capture_output=True, text=True)
+        if otl.returncode == 0:
+            in_rpath = False
+            for line in otl.stdout.splitlines():
+                s = line.strip()
+                if s.startswith("cmd LC_RPATH"):
+                    in_rpath = True
+                elif s.startswith("cmd "):
+                    in_rpath = False
+                elif in_rpath and s.startswith("path "):
+                    ent = s.split()[1]
+                    if not (ent.startswith("@loader_path") or ent.startswith("@executable_path") or ent.startswith("@rpath")):
+                        dr = subprocess.run(["install_name_tool", "-delete_rpath", ent, str(exe_path)],
+                                            capture_output=True, text=True)
+                        if dr.returncode == 0:
+                            changed = True
+                    in_rpath = False
         if changed:
             # Modifying Mach-O load commands invalidates the ad-hoc signature (Apple Silicon AMFI SIGKILL).
             cs = subprocess.run(["codesign", "--force", "--sign", "-", str(exe_path)],
@@ -345,17 +363,155 @@ def verify_sha256sums(out):
     return checked
 
 
+def bloaty_lite_report(path):
+    """~35L Bloaty-lite ELF64/PE32+ section & top-10 symbol size report (53C)."""
+    import struct
+    p = Path(path)
+    data = p.read_bytes()
+    sections, syms = [], []
+    if data.startswith(b"\x7fELF") and len(data) >= 64 and data[4] == 2 and data[5] == 1:
+        e_shoff, _, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<QIHHHHHH", data, 40)
+        if e_shoff and e_shentsize >= 64 and e_shoff + e_shentsize * e_shnum <= len(data):
+            shdrs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+            shstr_off = shdrs[e_shstrndx][4] if (0 < e_shstrndx < e_shnum) else 0
+            def cstr(base, idx):
+                if not base or base + idx >= len(data):
+                    return ""
+                end = data.find(b"\x00", base + idx)
+                return data[base + idx:end].decode("utf-8", "replace") if end > base + idx else ""
+            for sh in shdrs:
+                if sh[5] > 0:
+                    sections.append((cstr(shstr_off, sh[0]) or "<unnamed>", sh[5]))
+                if sh[1] == 2 and sh[9] >= 24 and 0 < sh[6] < e_shnum and sh[4] + sh[5] <= len(data):
+                    str_off = shdrs[sh[6]][4]
+                    for off in range(sh[4], sh[4] + sh[5], sh[9]):
+                        if off + 24 > len(data):
+                            break
+                        st_name, st_info, _, _, _, st_size = struct.unpack_from("<IBBHQQ", data, off)
+                        if st_size > 0 and (st_info & 0xf) in (1, 2):
+                            syms.append((cstr(str_off, st_name), st_size))
+    elif data.startswith(b"MZ") and len(data) >= 64:
+        pe_off = struct.unpack_from("<I", data, 60)[0]
+        if pe_off + 24 <= len(data) and data[pe_off:pe_off + 4] == b"PE\x00\x00":
+            _, nsec, _, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+            sec_off = pe_off + 24 + opt_sz
+            for i in range(nsec):
+                o = sec_off + i * 40
+                if o + 40 > len(data):
+                    break
+                name = data[o:o + 8].split(b"\x00", 1)[0].decode("ascii", "replace")
+                vsize, _, rsize = struct.unpack_from("<III", data, o + 8)
+                sections.append((name, max(vsize, rsize)))
+    if not syms:
+        nm = shutil.which("llvm-nm") or shutil.which("nm")
+        if nm:
+            res = subprocess.run([nm, "--size-sort", "--reverse-sort", "--defined-only", str(p)],
+                                 capture_output=True, text=True)
+            if res.returncode == 0:
+                max_plausible = max(len(data) * 8, 64 << 20)
+                for line in res.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        try:
+                            sz = int(parts[0], 16)
+                            if 0 < sz <= max_plausible:
+                                syms.append((parts[-1], sz))
+                                if len(syms) >= 10:
+                                    break
+                        except ValueError:
+                            pass
+    sections.sort(key=lambda kv: kv[1], reverse=True)
+    syms.sort(key=lambda kv: kv[1], reverse=True)
+    lines = [f"bloaty-lite: {p.name} total={len(data)} B ({len(data)/1048576.0:.2f} MiB)"]
+    if sections:
+        top_s = ", ".join(f"{n}={sz/1024.0:.1f}KiB" for n, sz in sections[:8])
+        lines.append(f"  sections: {top_s}")
+    if syms:
+        top_sym = ", ".join(f"{n}={sz}B" for n, sz in syms[:10])
+        lines.append(f"  top-10 syms: {top_sym}")
+    return "\n".join(lines)
+
+
+def check_exe_hygiene(path, max_bytes=None):
+    """Anti-bench-tricking & supply-chain binary hygiene check (53C):
+    1) Rejects Linux ELF binaries importing memfd_create/fexecve or embedding secondary ELF payloads.
+    2) Rejects absolute host RPATH/RUNPATH leaks on ELF/Mach-O (allows $ORIGIN / @loader_path / @rpath).
+    3) Enforces optional --max-bytes binary size budget."""
+    p = Path(path)
+    data = p.read_bytes()
+    if max_bytes is not None and len(data) > max_bytes:
+        return False, f"binary size {len(data)} B exceeds budget {max_bytes} B ({path})"
+    if data.startswith(b"\x7fELF"):
+        for sym in (b"\x00memfd_create\x00", b"\x00memfd_create@", b"\x00fexecve\x00", b"\x00fexecve@"):
+            if sym in data:
+                label = sym.strip(b"\x00@").decode()
+                return False, f"forbidden self-unpacker symbol `{label}` found in {path}"
+        if len(data) > 4096:
+            pos = data.find(b"\x7fELF", 4096)
+            while pos >= 0:
+                if pos + 20 <= len(data) and data[pos + 4] in (1, 2) and data[pos + 5] in (1, 2) and data[pos + 6] == 1:
+                    return False, f"embedded secondary ELF header found at offset {pos} in {path}"
+                pos = data.find(b"\x7fELF", pos + 4)
+        readelf = shutil.which("readelf") or shutil.which("llvm-readelf")
+        if readelf:
+            res = subprocess.run([readelf, "-d", str(p)], capture_output=True, text=True)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    if "(RPATH)" in line or "(RUNPATH)" in line:
+                        m = re.search(r"\[([^\]]*)\]", line)
+                        if m:
+                            for ent in m.group(1).split(":"):
+                                ent = ent.strip()
+                                if ent and not (ent == "$ORIGIN" or ent.startswith("$ORIGIN/")):
+                                    return False, f"host RPATH/RUNPATH leak `{ent}` in {path}"
+        return True, "ok (ELF)"
+    if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe"):
+        otool = shutil.which("otool")
+        if otool:
+            res = subprocess.run([otool, "-l", str(p)], capture_output=True, text=True)
+            if res.returncode == 0:
+                in_rpath = False
+                for line in res.stdout.splitlines():
+                    s = line.strip()
+                    if s.startswith("cmd LC_RPATH"):
+                        in_rpath = True
+                    elif s.startswith("cmd "):
+                        in_rpath = False
+                    elif in_rpath and s.startswith("path "):
+                        ent = s.split()[1]
+                        if not (ent.startswith("@loader_path") or ent.startswith("@executable_path") or ent.startswith("@rpath")):
+                            return False, f"host LC_RPATH leak `{ent}` in {path}"
+                        in_rpath = False
+        return True, "ok (Mach-O)"
+    return True, "ok (PE/other)"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build", default="build", help="the CMake build directory")
     ap.add_argument("--config", default="Release", help="the configuration that was built")
-    ap.add_argument("--out", required=True, help="the release directory to write (replaced)")
+    ap.add_argument("--out", default=None, help="the release directory to write (replaced)")
+    ap.add_argument("--check-exe", default=None, help="run executable hygiene + Bloaty-lite check on a single binary and exit")
+    ap.add_argument("--max-bytes", type=int, default=None, help="optional max binary size budget in bytes for --check-exe")
+    ap.add_argument("--report", action="store_true", help="print Bloaty-lite section + top-10 symbol size report")
     ap.add_argument("--z3-lib", default=None, help="explicit path to libz3 shared library to bundle")
     ap.add_argument("--require-z3", action="store_true", help="fail if libz3 shared library cannot be located")
     ap.add_argument("--verify-sums", action="store_true", help="verify generated SHA256SUMS after packaging")
     ap.add_argument("--profile", choices=("full", "tla"), default="full",
                     help="release profile: full (default) or tla (headless standalone TLA+ bundle, 0 SDL3/JVM/Node)")
     args = ap.parse_args()
+
+    if args.check_exe:
+        ok, msg = check_exe_hygiene(args.check_exe, max_bytes=args.max_bytes)
+        if args.report or not ok:
+            print(bloaty_lite_report(args.check_exe))
+        if not ok:
+            fail(f"exe hygiene check failed: {msg}")
+        print(f"exe hygiene PASS: {args.check_exe} ({msg})")
+        return
+
+    if not args.out:
+        fail("--out is required unless --check-exe is specified")
 
     build = Path(args.build).resolve()
     out = Path(args.out).resolve()
@@ -387,31 +543,37 @@ def main():
     packages = builtin_packages(build) if (build / "generated" / "builtin_packages.h").exists() else []
     packaged_names = set()
     tla_only = (args.profile == "tla")
+    tla_headless_pkgs = {"http_io", "cuda_rt", "vk_rt"}
+    for name, srcdir in packages:
+        if tla_only and name not in tla_headless_pkgs:
+            continue
+        pkgout = out / "pkg" / name
+        package_sources(name, srcdir, pkgout)
+        rspdir = build / "pkg" / name / args.config
+        if rspdir.is_dir():
+            package_libraries(name, rspdir, build, pkgout)
+        collect_licenses(srcdir / "third_party", out / "licenses" / name)
+        packaged_names.add(name)
+        print(f"package {name}: from {srcdir}")
     if not tla_only:
-        for name, srcdir in packages:
-            pkgout = out / "pkg" / name
-            package_sources(name, srcdir, pkgout)
-            rspdir = build / "pkg" / name / args.config
-            if rspdir.is_dir():
-                package_libraries(name, rspdir, build, pkgout)
-            collect_licenses(srcdir / "third_party", out / "licenses" / name)
-            packaged_names.add(name)
-            print(f"package {name}: from {srcdir}")
         copy_local_blessed_packages(out, packaged_names)
 
     copy_tracked("stdlib", out)
     copy_tracked("tools/tla", out)
     copy_tracked("packages/gfork_tla", out)
     if tla_only:
-        # `packages/gfork_tla` imports `gfork_opt` & Cone-Foundation `gfork_pack` (`pac`/`riblt`/`tar_util`); bundle both.
-        copy_tracked("packages/gfork_opt", out)
-        copy_tracked("packages/gfork_pack", out)
+        # `packages/gfork_tla` imports `gfork_opt`, `gfork_pack`, `gfork_prism`, `gfork_search`, `gfork_sm` & headless C pkgs.
+        for pkg in ("gfork_opt", "gfork_pack", "gfork_prism", "gfork_search", "gfork_sm", "http_io", "cuda_rt", "vk_rt"):
+            if (REPO_ROOT / "packages" / pkg).is_dir():
+                copy_tracked(f"packages/{pkg}", out)
     else:
-        # `CP-210b`: bundle core Goose agentic/SDLC tools + the 2 portable skills into full releases!
+        # `CP-210b` + `53C` Wave 2: bundle core Goose agentic/SDLC/ops tools + the 2 portable skills into full releases!
         for rel in (
             "tools/init.goose", "tools/sdlc_verify.goose", "tools/store.goose", "tools/bindgen.goose",
             "tools/conformance_scan.goose", "tools/verify_claims.goose", "tools/verify_hw_leaves.goose",
-            "tools/sympathy.goose", "tools/evidence_bundle.goose", "tools/cli/gmem.goose",
+            "tools/sympathy.goose", "tools/tune.goose", "tools/evidence_bundle.goose", "tools/cli/gmem.goose",
+            "tools/doc_serve.goose", "tools/replay.goose", "tools/metal_probe.goose",
+            "tools/dr_gameday.goose", "tools/upgrade_check.goose",
             ".agents/skills/gfork-cli/SKILL.md", ".agents/skills/tla-review/SKILL.md",
             ".agents/hooks.json", ".agents/hooks/gmem_wake_hook.ps1", ".agents/hooks/gmem_wake_hook.sh",
         ):
@@ -419,20 +581,27 @@ def main():
                 copy_file(REPO_ROOT / rel, out / rel)
     # Place any prebuilt TLA+ (& in full profile, standalone agent CLI) tool binaries beside `out/goose`.
     tool_pairs = [
-        ("tlc", "tlc"), ("tla2goose", "tla2goose"), ("tla-auto", "tla-auto"),
-        ("tla_auto", "tla-auto"), ("gfork_tla", "gfork_tla"),
+        ("tlc", "tlc"), ("tla2goose", "tla2goose"), ("tla-auto", "tla-auto"), ("gfork_tla", "gfork_tla"),
     ]
     if not tla_only:
         tool_pairs.extend([
             ("ggrep", "ggrep"), ("gfd", "gfd"), ("gdu", "gdu"),
             ("gjq", "gjq"), ("gawk", "gawk"), ("gmem", "gmem"),
         ])
+    ok_h, msg_h = check_exe_hygiene(out / exe_name)
+    if args.report or not ok_h:
+        print(bloaty_lite_report(out / exe_name))
+    if not ok_h:
+        fail(f"exe hygiene check failed: {msg_h}")
     for src_tool, dst_tool in tool_pairs:
         dst_path = out / (dst_tool + EXE_SUFFIX)
         if dst_path.exists():
             continue
         for cand in (build / args.config / (src_tool + EXE_SUFFIX), build / (src_tool + EXE_SUFFIX)):
             if cand.is_file():
+                ok_t, msg_t = check_exe_hygiene(cand)
+                if not ok_t:
+                    fail(f"exe hygiene check failed: {msg_t}")
                 copy_file(cand, dst_path)
                 break
     if not tla_only:

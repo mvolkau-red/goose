@@ -104,20 +104,16 @@ fn has_bad_header_byte(s: const u8[:], allow_space: bool = false) -> bool {
 }
 
 struct WebRouteEmit {
-    method: u8[],
-    path:   u8[],
-    body:   u8[],
-    colon:  i64,
+    method:   u8[],
+    path:     u8[],
+    body:     u8[],
+    colon:    i64,
+    n_params: i64,
+    rid:      i64,
 }
 
 fn append_str_lit(out: u8[>..]&, s: const u8[:]) {
-    for i in 0..s.len {
-        let b = s[i];
-        if b == '\\' { out.append("\\\\"); }
-        else if b == '"' { out.append("\\\""); }
-        else if b == '$' && i + 1 < s.len && s[i + 1] == '{' { out.append("$$"); }
-        else { out.push(b); }
-    }
+    ct_escape_quoted(s, out);
 }
 
 fn append_pat_lit(out: u8[>..]&, s: const u8[:]) {
@@ -153,31 +149,251 @@ fn ct_count_slashes(s: const u8[:]) -> i64 {
     return c;
 }
 
-fn ct_find_fn(pool: const u8[:], fns: const DeclFn[:], nm: const u8[:]) -> bool {
-    for f in fns {
-        if decl_str(pool, f.name) == nm { return true; }
+// Counts `/` segments of a route path (skipping leading `/`) and returns `(seg_count, param_count, has_mid_colon, ok)`.
+pure fn ct_route_seg_info(path: const u8[:]) -> i64, i64, bool, bool {
+    if path.len == 0 || path[0] != '/' { return 0, 0, false, false; }
+    var pos: i64 = 1;
+    var n_seg: i64 = 0;
+    var n_par: i64 = 0;
+    var has_mid_colon = false;
+    loop {
+        let sl = find_byte(path[pos..], '/');
+        let seg = if sl < 0 { path[pos..] } else { path[pos..pos + sl] };
+        n_seg += 1;
+        let c = find_byte(seg, ':');
+        if c == 0 {
+            if seg.len < 2 || find_byte(seg[1..], ':') >= 0 { return 0, 0, false, false; }
+            n_par += 1;
+        } else if c > 0 {
+            // Mid-segment `:param` (e.g. `/v1/item:id`): require non-empty param name and single `:`.
+            if c + 1 >= seg.len || find_byte(seg[c + 1..], ':') >= 0 { return 0, 0, false, false; }
+            n_par += 1;
+            has_mid_colon = true;
+        }
+        if sl < 0 { break; }
+        pos = pos + sl + 1;
     }
-    return false;
+    return n_seg, n_par, has_mid_colon, true;
 }
 
-fn emit_router() {
+// Returns the `k`-th `/` segment of `path` (0-indexed after leading `/`).
+pure fn ct_route_seg_at(path: const u8[:], idx: i64) -> const u8[:] {
+    if path.len == 0 || path[0] != '/' { return path[0..0]; }
+    var pos: i64 = 1;
+    var cur: i64 = 0;
+    loop {
+        let sl = find_byte(path[pos..], '/');
+        let seg = if sl < 0 { path[pos..] } else { path[pos..pos + sl] };
+        if cur == idx { return seg; }
+        if sl < 0 { return path[0..0]; }
+        pos = pos + sl + 1;
+        cur += 1;
+    }
+}
+
+// First-order segment unification (`53C-WEB-PE-HYGIENE-V2`): returns `true` iff two route patterns
+// admit a common URL, writing the concrete witness URL into `witness` (e.g. `/a/b` for `/a/:x` vs `/:y/b`).
+fn ct_unify_routes(p1: const u8[:], p2: const u8[:], witness: u8[>..]&) -> bool {
+    witness.clear();
+    let n1, _, _, ok1 = ct_route_seg_info(p1);
+    let n2, _, _, ok2 = ct_route_seg_info(p2);
+    if !ok1 || !ok2 || n1 != n2 { return false; }
+    for k in 0..n1 {
+        let s1 = ct_route_seg_at(p1, k);
+        let s2 = ct_route_seg_at(p2, k);
+        let c1 = find_byte(s1, ':');
+        let c2 = find_byte(s2, ':');
+        witness.push('/');
+        if c1 < 0 && c2 < 0 {
+            if s1 != s2 { witness.clear(); return false; }
+            witness.append(s1);
+        } else if c1 == 0 && c2 < 0 {
+            if s2.len == 0 { witness.clear(); return false; }
+            witness.append(s2);
+        } else if c1 < 0 && c2 == 0 {
+            if s1.len == 0 { witness.clear(); return false; }
+            witness.append(s1);
+        } else if c1 == 0 && c2 == 0 {
+            witness.append("x");
+        } else if c1 > 0 && c2 < 0 {
+            // Mid-segment `px1:id` vs literal `s2`: matches iff `s2` starts with `px1` and has >=1 extra byte.
+            let px1 = s1[..c1];
+            if s2.len <= px1.len || s2[..px1.len] != px1 { witness.clear(); return false; }
+            witness.append(s2);
+        } else if c1 < 0 && c2 > 0 {
+            let px2 = s2[..c2];
+            if s1.len <= px2.len || s1[..px2.len] != px2 { witness.clear(); return false; }
+            witness.append(s1);
+        } else {
+            // Both have `:param` (at least one mid-segment): shorter static prefix must match longer.
+            let px1 = if c1 > 0 { s1[..c1] } else { s1[0..0] };
+            let px2 = if c2 > 0 { s2[..c2] } else { s2[0..0] };
+            let mlen = min(px1.len, px2.len);
+            if px1[..mlen] != px2[..mlen] { witness.clear(); return false; }
+            witness.append(if px1.len >= px2.len { px1 } else { px2 });
+            witness.append("x");
+        }
+    }
+    return true;
+}
+
+fn append_route_exec(out: u8[>..]&, body: const u8[:], rid: i64, enable_metrics: bool) {
+    if enable_metrics {
+        format(out, "ctx.last_status = 0; let __mt0 = time_ns(); defer __web_m_record(", rid, ", ctx.last_status, time_ns() - __mt0); ", body);
+    } else {
+        out.append(body);
+    }
+}
+
+fn ct_emit_mp_leaf(out: u8[>..]&, p: const u8[:], b: const u8[:], rid: i64, sc: i64, enable_metrics: bool) {
+    out.append("__web_mp_reset(); ");
+    var first_p = true;
+    for sd in 0..sc {
+        let seg = ct_route_seg_at(p, sd);
+        if seg.len > 0 && seg[0] == ':' {
+            if first_p {
+                format(out, "ctx.set_param0(path[__mo[", sd, "]..__me[", sd, "]]); ");
+                first_p = false;
+            }
+            format(out, "__web_mp_push(path[__mo[", sd, "]..__me[", sd, "]]); ");
+        }
+    }
+    append_route_exec(out, b, rid, enable_metrics);
+    out.append(" return;");
+}
+
+// Recursive Maranget column-first segment-trie emitter for multi-param routes (`n_params >= 2`).
+// Uses a caller-owned `idx_stk` scratch buffer (0 non-fixed-size locals across recursion -> §7.8 clean!).
+recursive fn ct_emit_mp_trie(out: u8[>..]&, mp_meths: const csr::CsrBytes&, mp_paths: const csr::CsrBytes&,
+                             mp_bodies: const csr::CsrBytes&, mp_rids: const i64[:],
+                             idx_stk: i64[>..]&, lo: i64, hi: i64, depth: i64, sc: i64, enable_metrics: bool) {
+    if lo >= hi { return; }
+    if depth == sc {
+        out.append("        match meth {\n");
+        var has_star = false;
+        var star_idx: i64 = -1;
+        for ii in lo..hi {
+            let k = idx_stk[ii];
+            let m = csr::csr_get(mp_meths, k);
+            if m == "*" { has_star = true; star_idx = k; continue; }
+            out.append("            \"");
+            append_pat_lit(out, m);
+            out.append("\" => { ");
+            ct_emit_mp_leaf(out, csr::csr_get(mp_paths, k), csr::csr_get(mp_bodies, k), mp_rids[k], sc, enable_metrics);
+            out.append(" },\n");
+        }
+        if has_star && star_idx >= 0 {
+            out.append("            _ => { ");
+            ct_emit_mp_leaf(out, csr::csr_get(mp_paths, star_idx), csr::csr_get(mp_bodies, star_idx), mp_rids[star_idx], sc, enable_metrics);
+            out.append(" },\n");
+        } else {
+            out.append("            _ => {},\n");
+        }
+        out.append("        };\n");
+        return;
+    }
+    // Check whether any literal or `:param` segment exists at `depth` (literal arms always run before `:param`!).
+    var has_lit = false;
+    var has_par = false;
+    for ii in lo..hi {
+        let seg = ct_route_seg_at(csr::csr_get(mp_paths, idx_stk[ii]), depth);
+        if seg.len > 0 && seg[0] == ':' { has_par = true; } else { has_lit = true; }
+    }
+    if has_lit {
+        format(out, "        match path[__mo[", depth, "]..__me[", depth, "]] {\n");
+        for ii in lo..hi {
+            let lv = ct_route_seg_at(csr::csr_get(mp_paths, idx_stk[ii]), depth);
+            if lv.len > 0 && lv[0] == ':' { continue; }
+            var dup = false;
+            for jj in lo..ii {
+                let pv = ct_route_seg_at(csr::csr_get(mp_paths, idx_stk[jj]), depth);
+                if !(pv.len > 0 && pv[0] == ':') && pv == lv { dup = true; break; }
+            }
+            if dup { continue; }
+            let sub_lo = idx_stk.len;
+            for jj in ii..hi {
+                let k = idx_stk[jj];
+                let pv = ct_route_seg_at(csr::csr_get(mp_paths, k), depth);
+                if !(pv.len > 0 && pv[0] == ':') && pv == lv { idx_stk.push(k); }
+            }
+            let sub_hi = idx_stk.len;
+            out.append("            \"");
+            append_pat_lit(out, lv);
+            out.append("\" => {\n");
+            ct_emit_mp_trie(out, mp_meths, mp_paths, mp_bodies, mp_rids, idx_stk, sub_lo, sub_hi, depth + 1, sc, enable_metrics);
+            idx_stk.resize(sub_lo, 0);
+            out.append("            },\n");
+        }
+        out.append("            _ => {},\n        };\n");
+    }
+    if has_par {
+        let sub_lo = idx_stk.len;
+        for ii in lo..hi {
+            let k = idx_stk[ii];
+            let seg = ct_route_seg_at(csr::csr_get(mp_paths, k), depth);
+            if seg.len > 0 && seg[0] == ':' { idx_stk.push(k); }
+        }
+        let sub_hi = idx_stk.len;
+        format(out, "        if __me[", depth, "] > __mo[", depth, "] {\n");
+        ct_emit_mp_trie(out, mp_meths, mp_paths, mp_bodies, mp_rids, idx_stk, sub_lo, sub_hi, depth + 1, sc, enable_metrics);
+        idx_stk.resize(sub_lo, 0);
+        out.append("        }\n");
+    }
+}
+
+pure fn ct_is_web_ctx_ty(ty: const u8[:]) -> bool {
+    let t = ct_trim(ty);
+    return t == "web_rt::Ctx&" || t == "const web_rt::Ctx&" || t == "Ctx&" || t == "const Ctx&";
+}
+
+fn emit_router(enable_metrics: bool = false) {
     let pool = decl_pool();
     let rnotes = notes<web::Route>(pool);
     let init_notes = decl_notes_by(pool, "init_db");
     let fns = decl_fns();
     let params = decl_params();
-    var pcounts: i64[>..] = [];
-    pcounts.resize(fns.len, 0);
-    for pr in params { if pr.fn_ >= 0 && pr.fn_ < pcounts.len { pcounts[pr.fn_] += 1; } }
+    let all_notes = decl_notes();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], [], [], fns[..], params[..], [], all_notes[..]);
 
-    let has_extract_root = ct_find_fn(pool[..], fns[..], "oidc_extract_viewer");
-    let has_extract_ns   = ct_find_fn(pool[..], fns[..], "oidc::oidc_extract_viewer");
+    // O(1) short-name bucket lookup for 1-arg `oidc_extract_viewer(ctx: web_rt::Ctx&)`:
+    // precedence: root > `oidc::oidc_extract_viewer` > unique `ns::oidc_extract_viewer`.
+    var has_extract_root = false;
+    var has_extract_oidc = false;
+    var extract_ns_name: const u8[:] = pool[..0];
+    var extract_ns_count: i64 = 0;
+    if di.fn_short_head.len > 0 {
+        var cur = di.fn_short_head[(ptrhash_fnv1a("oidc_extract_viewer") & di.fn_mask) as i64];
+        while cur >= 0 {
+            if (fns[cur].flags & (DECL_EXTERN | DECL_GENERIC | DECL_THREAD)) == 0 {
+                let fnm = decl_str(pool, fns[cur].name);
+                if ct_short_name(fnm) == "oidc_extract_viewer" {
+                    let p_lo, p_hi = di_fn_params(di, cur);
+                    if p_hi - p_lo == 1 && ct_is_web_ctx_ty(decl_str(pool, params[di.prm_idx[p_lo]].ty)) {
+                        if fnm == "oidc_extract_viewer" { has_extract_root = true; }
+                        else if fnm == "oidc::oidc_extract_viewer" { has_extract_oidc = true; }
+                        else { extract_ns_name = fnm; extract_ns_count += 1; }
+                    }
+                }
+            }
+            cur = di.fn_short_next[cur];
+        }
+    }
+    if !has_extract_root && !has_extract_oidc && extract_ns_count > 1 {
+        abort("web platform: multiple namespaced `oidc_extract_viewer(ctx: web_rt::Ctx&)` definitions found; define a single root `oidc_extract_viewer`");
+    }
     let extract_fn: const u8[:] = if has_extract_root { "oidc_extract_viewer" }
-                                  else if has_extract_ns { "oidc::oidc_extract_viewer" } else { "" };
-    let has_ryw_wait     = ct_find_fn(pool[..], fns[..], "web_ryw_wait_lsn");
-    let has_cur_lsn      = ct_find_fn(pool[..], fns[..], "web_current_lsn");
+                                  else if has_extract_oidc { "oidc::oidc_extract_viewer" }
+                                  else if extract_ns_count == 1 { extract_ns_name }
+                                  else { "" };
+    let has_ryw_wait     = di_find_fn_exact(di, pool[..], fns[..], "web_ryw_wait_lsn") >= 0;
+    let has_cur_lsn      = di_find_fn_exact(di, pool[..], fns[..], "web_current_lsn") >= 0;
 
-    emit("import http, ilp, web_rt, web_routes;\n");
+    if enable_metrics {
+        emit("import http, ilp, web_rt, web_routes, metrics;\n");
+    } else {
+        emit("import http, ilp, web_rt, web_routes;\n");
+    }
 
     // Pre-bake comptime raw HTTP/1.1 keep-alive & close byte constants for static routes (owner == "").
     var sidx: i64 = 0;
@@ -222,8 +438,10 @@ fn emit_router() {
                 if pow == rt.record || ct_short_name(pow) == rec_short {
                     pol_matches += 1;
                     let rarg, has_r = ct_note_arg(decl_str(pool, pn.args), "read");
+                    let is_compound = find_byte(rarg, '!') >= 0 || find_bytes(rarg, "&&") >= 0 ||
+                                      find_bytes(rarg, "||") >= 0 || find_byte(rarg, '(') >= 0;
                     if has_r && (rarg == "allow" || rarg == "public" || rarg == "true" ||
-                                 rarg == "deny" || rarg == "none" || rarg == "false") {
+                                 rarg == "deny" || rarg == "none" || rarg == "false" || is_compound) {
                         pol_ok = true;
                     }
                 }
@@ -233,7 +451,8 @@ fn emit_router() {
                           "` rejected (requires unique #policy(read = \"allow\"|\"public\"|\"true\"|\"deny\") -> ",
                           rec_short, "_SHARED_VIEW_SAFE)"));
             }
-            // Z3-verified compile-time proof that `<ShortRec>_SHARED_VIEW_SAFE` exists and is `true`.
+            // Unconditional compile-time `#assert` (enforced even under `--no-z3`!) + Z3 proof.
+            emit(str("#assert ", rec_short, "_SHARED_VIEW_SAFE, \"web platform: shared_view = true on record `", rt.record, "` rejected (viewer-dependent #policy)\";\n"));
             emit(str("pure fn __web_sv_ref_", sv_idx, "() -> bool ensures result == true { return ", rec_short, "_SHARED_VIEW_SAFE; }\n"));
             sv_idx += 1;
         }
@@ -245,7 +464,6 @@ fn emit_router() {
         init_db_fn.append(decl_str(pool, n.owner));
     }
 
-    let all_notes = decl_notes();
     var rspecs: WebRouteEmit[>..] = [];
     var rcount: i64               = 0;
     var cur_sr: i64               = 0;
@@ -276,31 +494,22 @@ fn emit_router() {
             cur_sr += 1;
         } else {
             var nparams: i64 = -1;
-            var fn_idx:  i64 = -1;
+            let fn_idx = di_find_fn_exact(di, pool[..], fns[..], rn.owner);
             var hfile: const u8[:] = pool[..0];
             var hline: i64 = 0;
-            for fi in 0..fns.len {
-                if decl_str(pool, fns[fi].name) == rn.owner {
-                    fn_idx = fi;
-                    nparams = pcounts[fi];
-                    hfile = decl_str(pool, fns[fi].file);
-                    hline = fns[fi].line;
-                    break;
-                }
+            if fn_idx >= 0 {
+                let p_lo, p_hi = di_fn_params(di, fn_idx);
+                nparams = p_hi - p_lo;
+                hfile = decl_str(pool, fns[fn_idx].file);
+                hline = fns[fn_idx].line;
             }
             if nparams != 1 && nparams != 2 && nparams != 3 {
                 abort(str("web platform: route handler ", rn.owner,
                           " must take 1 (linear WebRes), 2 (linear WebRes, oidc::VerifiedViewer), or 3 (ctx, port, w) parameters, found ", nparams));
             }
             if nparams == 2 {
-                var p1_ty: const u8[:] = pool[..0];
-                var seen_p: i64 = 0;
-                for pr in params {
-                    if pr.fn_ == fn_idx {
-                        if seen_p == 1 { p1_ty = decl_str(pool, pr.ty); break; }
-                        seen_p += 1;
-                    }
-                }
+                let p_lo, _ = di_fn_params(di, fn_idx);
+                let p1_ty = decl_str(pool, params[di.prm_idx[p_lo + 1]].ty);
                 if !ct_is_verified_viewer_ty(p1_ty) {
                     abort(str("web platform: 2-param route handler ", rn.owner,
                               " parameter 2 must be `oidc::VerifiedViewer` (or `const oidc::VerifiedViewer&`), found `", p1_ty, "`"));
@@ -316,13 +525,8 @@ fn emit_router() {
                 // Fixed zero-coupling authenticated pipeline:
                 // DbrRope -> Auto-CSRF Fetch-Metadata on mutating routes (opt-out `#csrf_exempt`) ->
                 // oidc_extract_viewer (#cold 401 including fail-closed `viewer_sub(__v).len == 0` guard) -> RYW -> handler.
-                var csrf_exempt = false;
-                for an in all_notes {
-                    if decl_str(pool, an.owner) == rn.owner &&
-                       (decl_str(pool, an.name) == "csrf_exempt" || decl_str(pool, an.name) == "web::csrf_exempt") {
-                        csrf_exempt = true; break;
-                    }
-                }
+                let csrf_exempt = di_has_note(di, pool[..], all_notes[..], rn.owner, "csrf_exempt") ||
+                                  di_has_note(di, pool[..], all_notes[..], rn.owner, "web::csrf_exempt");
                 let is_mut_method = rt.method[..] == "POST" || rt.method[..] == "PUT" ||
                                     rt.method[..] == "PATCH" || rt.method[..] == "DELETE";
                 if is_mut_method && !csrf_exempt {
@@ -330,12 +534,13 @@ fn emit_router() {
                 }
                 bcode.append("if ctx.dbr_on && !ctx.shed_tracked { ctx.dbr_seq += 1; if !ilp::dbr_admit(ctx.dbr_rope, path, ctx.dbr_priority_hi, ctx.dbr_seq) { http::abort_response(port); web_rt::send_503_retry_after(ctx, ctx.wbuf, 1, \"overloaded\"); return; } } ");
                 format(bcode, "let __v, __vok = ", extract_fn, "(ctx); if !__vok || oidc::viewer_sub(__v).len == 0 { web_rt::send_401_cold(ctx, port); return; } ");
-                if has_ryw_wait {
-                    bcode.append("let __rlsn = web_rt::req_gfork_lsn(ctx); if __rlsn > 0 { web_ryw_wait_lsn(__rlsn); } ");
-                }
-                if has_cur_lsn {
-                    bcode.append("if ctx.gfork_lsn == 0 { ctx.gfork_lsn = web_current_lsn(); } ");
-                }
+            }
+            // `53C-TEST-STORY-WEB-AUTH`: Honor `X-Gfork-LSN` RYW wait & stamp across ALL route arities (1, 2, & 3)!
+            if has_ryw_wait {
+                bcode.append("let __rlsn = web_rt::req_gfork_lsn(ctx); if __rlsn > 0 { web_ryw_wait_lsn(__rlsn); } ");
+            }
+            if has_cur_lsn {
+                bcode.append("if ctx.gfork_lsn == 0 { ctx.gfork_lsn = web_current_lsn(); } ");
             }
             if hfile.len > 0 && hline > 0 {
                 bcode.push('\n');
@@ -355,30 +560,42 @@ fn emit_router() {
             }
         }
         let cpos = find_byte(rt.path, ':');
-        rspecs.push(WebRouteEmit { method: rt.method, path: rt.path, body: bcode[..], colon: cpos });
+        let n_seg, n_par, has_mid_colon, seg_ok = ct_route_seg_info(rt.path);
+        if cpos >= 0 && !seg_ok {
+            abort(str("web platform: malformed parameterized route ", rt.method, " ", rt.path));
+        }
+        if n_par >= 2 && has_mid_colon {
+            abort(str("web platform: multi-param route does not support mid-segment :param: ", rt.path));
+        }
+        if n_par >= 2 && n_seg > 16 {
+            abort(str("web platform: multi-param route exceeds 16 segments: ", rt.path));
+        }
+        if n_par > 8 {
+            abort(str("web platform: multi-param route exceeds 8 parameters: ", rt.path));
+        }
+        rspecs.push(WebRouteEmit { method: rt.method, path: rt.path, body: bcode[..], colon: cpos, n_params: n_par, rid: rcount });
         rcount += 1;
     }
 
-    // Group distinct exact paths (and check duplicate exact & `:param` `(method, pfx, sfx)` routes upfront).
+    // Group distinct exact paths and run first-order segment unification ambiguity check across ALL parameterized routes
+    // (eliminates silent Tier-1 <= 24 vs Tier-2 > 24 precedence flips with a concrete witness URL!).
     var ex_paths = csr::CsrBytes {};
     var ex_seen: bool[>..] = [];
     ex_seen.resize(rspecs.len, false);
     var n_param: i64 = 0;
+    var n_multi: i64 = 0;
+    var witness: u8[>..] = [];
     for r, i in rspecs {
         if r.colon >= 0 {
-            n_param += 1;
-            let p1 = r.path[..];
-            var e1 = r.colon + 1;
-            while e1 < p1.len && p1[e1] != '/' { e1 += 1; }
-            let pfx1 = p1[0..r.colon];
-            let sfx1 = p1[e1..p1.len];
+            if r.n_params >= 2 { n_multi += 1; } else { n_param += 1; }
             for r2, j in rspecs {
-                if j <= i || r2.colon < 0 || r2.method[..] != r.method[..] { continue; }
-                let p2 = r2.path[..];
-                var e2 = r2.colon + 1;
-                while e2 < p2.len && p2[e2] != '/' { e2 += 1; }
-                if p2[0..r2.colon] == pfx1 && p2[e2..p2.len] == sfx1 {
-                    abort(str("web platform: duplicate parameterized route ", r.method[..], " ", p1));
+                if j <= i || r2.colon < 0 { continue; }
+                let m_ov = r.method[..] == r2.method[..] || r.method[..] == "*" || r2.method[..] == "*";
+                if !m_ov { continue; }
+                if ct_unify_routes(r.path[..], r2.path[..], witness) {
+                    abort(str("web platform: duplicate/ambiguous parameterized routes ",
+                              r.method[..], " ", r.path[..], " and ",
+                              r2.method[..], " ", r2.path[..], " both match ", witness[..]));
                 }
             }
             continue;
@@ -442,7 +659,7 @@ fn emit_router() {
         var phashes: u64[>..] = [];
         var depths_ok = true;
         for r, i in rspecs {
-            if r.colon < 0 || pr_seen[i] { continue; }
+            if r.colon < 0 || r.n_params >= 2 || pr_seen[i] { continue; }
             let pfx = r.path[0..r.colon];
             let slc = ct_count_slashes(pfx);
             if slc <= 0 || slc >= 8 || pfx.len == 0 || pfx[pfx.len - 1] != '/' {
@@ -458,7 +675,7 @@ fn emit_router() {
             pr_slc.push(slc);
             phashes.push(ptr_fnv1a2(r.method[..], pfx));
             for r2, j in rspecs {
-                if j < i || pr_seen[j] || r2.colon < 0 { continue; }
+                if j < i || pr_seen[j] || r2.colon < 0 || r2.n_params >= 2 { continue; }
                 if r2.method[..] == r.method[..] && r2.path[0..r2.colon] == pfx { pr_seen[j] = true; }
             }
         }
@@ -475,11 +692,125 @@ fn emit_router() {
 
     if consts.len > 0 { emit(consts[..]); }
 
-    emit("#hot\nfn __web_dispatch(ctx: web_rt::Ctx&) {\n");
+    // Emit per-worker multi-param capture slots ONLY when multi-param routes exist (`0` bytes when `n_multi == 0`!).
+    if n_multi > 0 {
+        var mp_g: u8[>..] = [];
+        mp_g.append("var __web_mp_buf: u8[512] = [0; 512];\n");
+        mp_g.append("var __web_mp_off: i32[8] = [0; 8];\n");
+        mp_g.append("var __web_mp_len: i32[8] = [0; 8];\n");
+        mp_g.append("var __web_mp_cnt: i64 = 0;\n");
+        mp_g.append("fn __web_mp_reset() { __web_mp_cnt = 0; }\n");
+        mp_g.append("fn __web_mp_push(s: const u8[:]) {\n");
+        mp_g.append("    if __web_mp_cnt >= 8 { return; }\n");
+        mp_g.append("    let base = if __web_mp_cnt == 0 { 0 } else { (__web_mp_off[__web_mp_cnt - 1] + __web_mp_len[__web_mp_cnt - 1]) as i64 };\n");
+        mp_g.append("    let n = min(s.len, 512 - base);\n");
+        mp_g.append("    if n > 0 { __web_mp_buf[base..base + n].copy_from(s[..n]); }\n");
+        mp_g.append("    __web_mp_off[__web_mp_cnt] = base as! i32;\n");
+        mp_g.append("    __web_mp_len[__web_mp_cnt] = n as! i32;\n");
+        mp_g.append("    __web_mp_cnt += 1;\n}\n");
+        mp_g.append("fn web_route_param_count() -> i64 { return __web_mp_cnt; }\n");
+        mp_g.append("fn web_route_param(idx: i64) -> const u8[:] {\n");
+        mp_g.append("    if idx < 0 || idx >= __web_mp_cnt { return __web_mp_buf[0..0]; }\n");
+        mp_g.append("    let o = __web_mp_off[idx] as i64; let l = __web_mp_len[idx] as i64;\n");
+        mp_g.append("    return __web_mp_buf[o..o + l];\n}\n");
+        emit(mp_g[..]);
+    }
+
+    // Zero-tax comptime web auto-instrumentation (`enable_metrics == true`): fixed `.rodata` [N_ROUTES]
+    // route templates + per-worker non-atomic `u64` RED counters & latency buckets (0 `lock xadd`,
+    // `ConnSlot <= 64 B` untouched, cardinality bombs unrepresentable by construction!).
+    if enable_metrics {
+        let mslots = if rcount > 0 { rcount } else { 1 };
+        var mc: u8[>..] = [];
+        format(mc, "const __WEB_M_COUNT: i64 = ", rcount, ";\n");
+        format(mc, "const __WEB_M_METH: (const u8[:])[", mslots, "] = [");
+        if rcount == 0 {
+            mc.append("\"\"");
+        } else {
+            var first_m = true;
+            for r in rspecs {
+                if !first_m { mc.append(", "); }
+                first_m = false;
+                mc.push('"'); append_str_lit(mc, r.method[..]); mc.push('"');
+            }
+        }
+        mc.append("];\n");
+        format(mc, "const __WEB_M_ROUTE: (const u8[:])[", mslots, "] = [");
+        if rcount == 0 {
+            mc.append("\"\"");
+        } else {
+            var first_r = true;
+            for r in rspecs {
+                if !first_r { mc.append(", "); }
+                first_r = false;
+                mc.push('"'); append_str_lit(mc, r.path[..]); mc.push('"');
+            }
+        }
+        mc.append("];\n");
+        mc.append("const __WEB_M_BOUNDS_US: i64[7] = [500, 1000, 5000, 10000, 50000, 250000, 1000000];\n");
+        mc.append("const __WEB_M_BOUNDS_STR: (const u8[:])[7] = [\"0.5\", \"1\", \"5\", \"10\", \"50\", \"250\", \"1000\"];\n");
+        format(mc, "var __web_m_2xx: u64[", mslots, "] = [0; ", mslots, "];\n");
+        format(mc, "var __web_m_3xx: u64[", mslots, "] = [0; ", mslots, "];\n");
+        format(mc, "var __web_m_4xx: u64[", mslots, "] = [0; ", mslots, "];\n");
+        format(mc, "var __web_m_5xx: u64[", mslots, "] = [0; ", mslots, "];\n");
+        format(mc, "var __web_m_lat_b: u64[", mslots * 8, "] = [0; ", mslots * 8, "];\n");
+        format(mc, "var __web_m_lat_us: u64[", mslots, "] = [0; ", mslots, "];\n");
+        mc.append("fn __web_m_record(rid: i64, status: i64, dur_ns: i64) {\n");
+        mc.append("    if rid < 0 || rid >= __WEB_M_COUNT { return; }\n");
+        mc.append("    if status >= 200 && status < 300 { __web_m_2xx[rid] += 1; }\n");
+        mc.append("    else if status >= 300 && status < 400 { __web_m_3xx[rid] += 1; }\n");
+        mc.append("    else if status >= 400 && status < 500 { __web_m_4xx[rid] += 1; }\n");
+        mc.append("    else if status >= 500 { __web_m_5xx[rid] += 1; }\n");
+        mc.append("    let us = if dur_ns > 0 { dur_ns / 1000 } else { 0 };\n");
+        mc.append("    __web_m_lat_us[rid] += us as! u64;\n");
+        mc.append("    var bi: i64 = 7;\n");
+        mc.append("    for i in 0..7 { if us <= __WEB_M_BOUNDS_US[i] { bi = i; break; } }\n");
+        mc.append("    __web_m_lat_b[rid * 8 + bi] += 1;\n}\n");
+        mc.append("fn web_format_route_metrics_prom(out: u8[>..]&) {\n");
+        mc.append("    if __WEB_M_COUNT <= 0 { return; }\n");
+        mc.append("    metrics::append_prom_header(out, \"gfork_http_route_requests_total\", \"Total HTTP requests by route template and status class\", \"counter\");\n");
+        mc.append("    var lbl: u8[>..] = [];\n");
+        mc.append("    for rid in 0..__WEB_M_COUNT {\n");
+        mc.append("        let cs: u64[4] = [__web_m_2xx[rid], __web_m_3xx[rid], __web_m_4xx[rid], __web_m_5xx[rid]];\n");
+        mc.append("        let cl: (const u8[:])[4] = [\"2xx\", \"3xx\", \"4xx\", \"5xx\"];\n");
+        mc.append("        for ci in 0..4 {\n");
+        mc.append("            if cs[ci] == 0 { continue; }\n");
+        mc.append("            lbl.clear(); var f = true;\n");
+        mc.append("            metrics::append_prom_label(lbl, f, \"method\", __WEB_M_METH[rid]);\n");
+        mc.append("            metrics::append_prom_label(lbl, f, \"route\", __WEB_M_ROUTE[rid]);\n");
+        mc.append("            metrics::append_prom_label(lbl, f, \"status_class\", cl[ci]);\n");
+        mc.append("            metrics::format_prometheus_counter_value(out, \"gfork_http_route_requests_total\", cs[ci], lbl[..]);\n");
+        mc.append("        }\n    }\n");
+        mc.append("    metrics::append_prom_header(out, \"gfork_http_request_duration_ms\", \"HTTP request duration in milliseconds by route template\", \"histogram\");\n");
+        mc.append("    for rid in 0..__WEB_M_COUNT {\n");
+        mc.append("        var tot: u64 = 0;\n");
+        mc.append("        for bi in 0..8 { tot += __web_m_lat_b[rid * 8 + bi]; }\n");
+        mc.append("        if tot == 0 { continue; }\n");
+        mc.append("        var base_lbl: u8[>..] = []; var bf = true;\n");
+        mc.append("        metrics::append_prom_label(base_lbl, bf, \"method\", __WEB_M_METH[rid]);\n");
+        mc.append("        metrics::append_prom_label(base_lbl, bf, \"route\", __WEB_M_ROUTE[rid]);\n");
+        mc.append("        var cum: u64 = 0;\n");
+        mc.append("        for bi in 0..7 {\n");
+        mc.append("            cum += __web_m_lat_b[rid * 8 + bi];\n");
+        mc.append("            format(out, \"gfork_http_request_duration_ms_bucket{\", base_lbl[..], \",le=\\\"\", __WEB_M_BOUNDS_STR[bi], \"\\\"} \", cum, \"\\n\");\n");
+        mc.append("        }\n");
+        mc.append("        cum += __web_m_lat_b[rid * 8 + 7];\n");
+        mc.append("        format(out, \"gfork_http_request_duration_ms_bucket{\", base_lbl[..], \",le=\\\"+Inf\\\"} \", cum, \"\\n\");\n");
+        mc.append("        format(out, \"gfork_http_request_duration_ms_sum{\", base_lbl[..], \"} \", (__web_m_lat_us[rid] as f64) / 1000.0, \"\\n\");\n");
+        mc.append("        format(out, \"gfork_http_request_duration_ms_count{\", base_lbl[..], \"} \", cum, \"\\n\");\n");
+        mc.append("    }\n}\n");
+        emit(mc[..]);
+    }
+
+    emit("fn __web_dispatch(ctx: web_rt::Ctx&) {\n");
     emit("    let port = http::open_response(ctx.conn_fd);\n");
     emit("    let path = web_rt::ctx_path(ctx);\n");
     emit("    let meth = web_rt::ctx_method(ctx);\n");
-    let fb = "web_rt::dispatch_builtin_fallback(ctx, port, path);";
+    let fb = if enable_metrics {
+        "if path == \"/metrics\" { ctx.scratch.clear(); web_rt::format_worker_metrics_prom(ctx, ctx.scratch); web_format_route_metrics_prom(ctx.scratch); web_rt::send_bytes(ctx, port, ctx.wbuf, 200, \"text/plain; version=0.0.4; charset=utf-8\", ctx.scratch[..]); return; } web_rt::dispatch_builtin_fallback(ctx, port, path);"
+    } else {
+        "web_rt::dispatch_builtin_fallback(ctx, port, path);"
+    };
     var dcode: u8[>..] = [];
 
     if ex_count > 0 {
@@ -493,16 +824,22 @@ fn emit_router() {
                 let p = csr::csr_get(ex_paths, idx);
                 format(dcode, "            ", idx, " => {\n                match meth {\n");
                 var star_body: u8[>..] = [];
+                var star_rid: i64 = -1;
                 var has_star = false;
                 for r2 in rspecs {
                     if r2.colon >= 0 || r2.path[..] != p { continue; }
-                    if r2.method[..] == "*" { has_star = true; star_body.append(r2.body[..]); continue; }
+                    if r2.method[..] == "*" { has_star = true; star_body.append(r2.body[..]); star_rid = r2.rid; continue; }
                     dcode.append("                    \"");
                     append_pat_lit(dcode, r2.method[..]);
-                    format(dcode, "\" => { ", r2.body[..], " return; },\n");
+                    dcode.append("\" => { ");
+                    append_route_exec(dcode, r2.body[..], r2.rid, enable_metrics);
+                    dcode.append(" return; },\n");
                 }
-                if has_star { format(dcode, "                    _ => { ", star_body[..], " return; },\n"); }
-                else { dcode.append("                    _ => {},\n"); }
+                if has_star {
+                    dcode.append("                    _ => { ");
+                    append_route_exec(dcode, star_body[..], star_rid, enable_metrics);
+                    dcode.append(" return; },\n");
+                } else { dcode.append("                    _ => {},\n"); }
                 dcode.append("                };\n            },\n");
             }
             dcode.append("            _ => {},\n        };\n    }\n");
@@ -515,25 +852,75 @@ fn emit_router() {
                 append_pat_lit(dcode, p);
                 dcode.append("\" => {\n            match meth {\n");
                 var star_body: u8[>..] = [];
+                var star_rid: i64 = -1;
                 var has_star = false;
                 for r2 in rspecs {
                     if r2.colon >= 0 || r2.path[..] != p { continue; }
-                    if r2.method[..] == "*" { has_star = true; star_body.append(r2.body[..]); continue; }
+                    if r2.method[..] == "*" { has_star = true; star_body.append(r2.body[..]); star_rid = r2.rid; continue; }
                     dcode.append("                \"");
                     append_pat_lit(dcode, r2.method[..]);
-                    format(dcode, "\" => { ", r2.body[..], " return; },\n");
+                    dcode.append("\" => { ");
+                    append_route_exec(dcode, r2.body[..], r2.rid, enable_metrics);
+                    dcode.append(" return; },\n");
                 }
-                if has_star { format(dcode, "                _ => { ", star_body[..], " return; },\n"); }
-                else { dcode.append("                _ => {},\n"); }
+                if has_star {
+                    dcode.append("                _ => { ");
+                    append_route_exec(dcode, star_body[..], star_rid, enable_metrics);
+                    dcode.append(" return; },\n");
+                } else { dcode.append("                _ => {},\n"); }
                 dcode.append("            };\n        },\n");
             }
             dcode.append("        _ => {},\n    };\n");
         }
     }
 
+    // Build Maranget segment-trie block when multi-param routes exist (`n_multi > 0`).
+    var mp_code: u8[>..] = [];
+    if n_multi > 0 {
+        var mp_meths = csr::CsrBytes {};
+        var mp_paths = csr::CsrBytes {};
+        var mp_bodies = csr::CsrBytes {};
+        var mp_rids: i64[>..] = [];
+        var mp_scs: i64[>..] = [];
+        var uniq_scs: i64[>..] = [];
+        for r in rspecs {
+            if r.n_params < 2 { continue; }
+            let sc, _, _, _ = ct_route_seg_info(r.path[..]);
+            let _ = csr::csr_push(mp_meths, r.method[..]);
+            let _ = csr::csr_push(mp_paths, r.path[..]);
+            let _ = csr::csr_push(mp_bodies, r.body[..]);
+            mp_rids.push(r.rid);
+            mp_scs.push(sc);
+            var sdup = false;
+            for u in uniq_scs { if u == sc { sdup = true; break; } }
+            if !sdup { uniq_scs.push(sc); }
+        }
+        mp_code.append("    var __mo: i64[16] = [0; 16]; var __me: i64[16] = [0; 16]; var __mn: i64 = 0;\n");
+        mp_code.append("    if path.len > 0 && path[0] == '/' {\n");
+        mp_code.append("        var __mp: i64 = 1;\n");
+        mp_code.append("        while __mn < 16 {\n");
+        mp_code.append("            let __msl = find_byte(path[__mp..], '/');\n");
+        mp_code.append("            __mo[__mn] = __mp;\n");
+        mp_code.append("            if __msl < 0 { __me[__mn] = path.len; __mn += 1; break; }\n");
+        mp_code.append("            __me[__mn] = __mp + __msl; __mn += 1; __mp = __mp + __msl + 1;\n");
+        mp_code.append("            if __mn == 16 { __mn = 17; break; }\n");
+        mp_code.append("        }\n    }\n");
+        mp_code.append("    match __mn {\n");
+        var idx_stk: i64[>..] = [];
+        for sc in uniq_scs {
+            idx_stk.clear();
+            for k in 0..mp_scs.len { if mp_scs[k] == sc { idx_stk.push(k); } }
+            let hi0 = idx_stk.len;
+            format(mp_code, "        ", sc, " => {\n");
+            ct_emit_mp_trie(mp_code, mp_meths, mp_paths, mp_bodies, mp_rids[..], idx_stk, 0, hi0, 0, sc, enable_metrics);
+            mp_code.append("        },\n");
+        }
+        mp_code.append("        _ => {},\n    };\n");
+    }
+
     if n_param > 0 {
         if use_pr_ptrhash {
-            // Tier 2 (N > 8): O(1) `.rodata` PtrHash over `(method, static_prefix)` indexed by prefix slash depth.
+            // Tier 2 (N > 24): O(1) `.rodata` PtrHash over `(method, static_prefix)` indexed by prefix slash depth.
             dcode.append("    var __sl: i64[8] = [-1; 8];\n    var __sn: i64 = 0;\n");
             dcode.append("    for __si in 0..path.len { if path[__si] == '/' { if __sn < 8 { __sl[__sn] = __si + 1; __sn += 1; } else { break; } } }\n");
             let max_try: i64 = if pr_has_star { 2 } else { 1 };
@@ -566,7 +953,7 @@ fn emit_router() {
                         }
                         dcode.append(" {\n");
                         for r2 in rspecs {
-                            if r2.colon < 0 || r2.method[..] != rmeth || r2.path[0..r2.colon] != pfx { continue; }
+                            if r2.colon < 0 || r2.n_params >= 2 || r2.method[..] != rmeth || r2.path[0..r2.colon] != pfx { continue; }
                             let p2 = r2.path[..];
                             var send = r2.colon + 1;
                             while send < p2.len && p2[send] != '/' { send += 1; }
@@ -575,7 +962,9 @@ fn emit_router() {
                             assert(find_byte(sfx2, ':') < 0);
                             dcode.append("                      if __sfx == \"");
                             append_str_lit(dcode, sfx2);
-                            format(dcode, "\" { ctx.set_param0(__p0); ", r2.body[..], " return; }\n");
+                            dcode.append("\" { ctx.set_param0(__p0); ");
+                            append_route_exec(dcode, r2.body[..], r2.rid, enable_metrics);
+                            dcode.append(" return; }\n");
                         }
                         dcode.append("                  } },\n");
                     }
@@ -583,12 +972,13 @@ fn emit_router() {
                 }
                 dcode.append("        }\n    }\n");
             }
+            if n_multi > 0 { dcode.append(mp_code[..]); }
             format(dcode, "    ", fb, "\n");
         } else {
             dcode.append("    match path {\n");
             for r in rspecs {
                 let cpos = r.colon;
-                if cpos < 0 { continue; }
+                if cpos < 0 || r.n_params >= 2 { continue; }
                 let p = r.path[..];
                 var send = cpos + 1;
                 while send < p.len && p[send] != '/' { send += 1; }
@@ -606,11 +996,21 @@ fn emit_router() {
                     append_str_lit(dcode, r.method[..]);
                     dcode.push('"');
                 }
-                format(dcode, " => { ctx.set_param0(__p0); ", r.body[..], " },\n");
+                dcode.append(" => { ctx.set_param0(__p0); ");
+                append_route_exec(dcode, r.body[..], r.rid, enable_metrics);
+                if n_multi > 0 { dcode.append(" return; },\n"); }
+                else { dcode.append(" },\n"); }
             }
-            format(dcode, "        _ => { ", fb, " },\n    };\n");
+            if n_multi > 0 {
+                dcode.append("        _ => {},\n    };\n");
+                dcode.append(mp_code[..]);
+                format(dcode, "    ", fb, "\n");
+            } else {
+                format(dcode, "        _ => { ", fb, " },\n    };\n");
+            }
         }
     } else {
+        if n_multi > 0 { dcode.append(mp_code[..]); }
         format(dcode, "    ", fb, "\n");
     }
     emit(dcode[..]);
@@ -710,13 +1110,13 @@ fn emit_prelude() {
     emit("import http, ilp, web_rt;\ntype WebRes = web_rt::Ctx&;\n");
 }
 
-pure fn p(port: i64 = 8080, workers: i64 = 1) -> app::Plugin {
+pure fn p(port: i64 = 8080, workers: i64 = 1, metrics: bool = false) -> app::Plugin {
     let _ = port;
     let _ = workers;
     return app::Plugin {
         name:          "web",
         import_mod:    "web_routes",
         produce_call:  "web::emit_prelude()",
-        assemble_call: "web::emit_router()",
+        assemble_call: if metrics { "web::emit_router(true)" } else { "web::emit_router()" },
     };
 }

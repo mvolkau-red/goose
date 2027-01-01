@@ -22,7 +22,7 @@ const ARTICLE_COLS = "SELECT a.id, a.slug, a.title, a.description, a.body, a.cre
 
 fn ensure_gfork(r: web_rt::Ctx&) -> bool {
     if conduit_gfork::is_loaded() { return true; }
-    return conduit_gfork::import_sqlite(r.db_path[..]);
+    return conduit_gfork::import_sqlite_db(r.db_read());
 }
 
 fn shadow_mismatch_msg(route: const u8[:], st_sql: i64, st_gf: i64, a: const u8[:], b: const u8[:]) -> u8[>..] {
@@ -369,7 +369,7 @@ fn handle_comment(r: linear web_rt::Ctx&) {
             r.bytes(404, "application/json", "{\"errors\":{\"body\":[\"article not found\"]}}");
             return;
         }
-        r.json(200) { out => conduit_gfork::exec_comment_validated(urow, arow, cbody[..], "", out); };
+        r.json(200) { out => conduit_gfork::exec_comment_validated_mem(urow, arow, cbody[..], "", out); };
         return;
     }
     // Load shadow store BEFORE any SQLite write so post-commit import can never double-count!
@@ -388,7 +388,7 @@ fn handle_comment(r: linear web_rt::Ctx&) {
     if !authed {
         if eng == web_rt::DB_SHADOW {
             var gf_out: u8[>..] = [];
-            let gf_st = conduit_gfork::exec_comment(slug, tok, "", "", gf_out);
+            let gf_st = conduit_gfork::exec_comment_mem(slug, tok, "", "", gf_out);
             if gf_st != 401 || gf_out[..] != "{\"errors\":{\"body\":[\"a token is needed\"]}}" {
                 let err = shadow_mismatch_msg("POST /comments (401)", 401, gf_st, "{\"errors\":{\"body\":[\"a token is needed\"]}}", gf_out[..]);
                 r.bytes(500, "application/json", err[..]);
@@ -402,7 +402,7 @@ fn handle_comment(r: linear web_rt::Ctx&) {
     if !parse_comment_body(r.body(), cbody) {
         if eng == web_rt::DB_SHADOW {
             var gf_out: u8[>..] = [];
-            let gf_st = conduit_gfork::exec_comment(slug, tok, "", "", gf_out);
+            let gf_st = conduit_gfork::exec_comment_mem(slug, tok, "", "", gf_out);
             if gf_st != 422 || gf_out[..] != "{\"errors\":{\"body\":[\"a comment needs a body\"]}}" {
                 let err = shadow_mismatch_msg("POST /comments (422)", 422, gf_st, "{\"errors\":{\"body\":[\"a comment needs a body\"]}}", gf_out[..]);
                 r.bytes(500, "application/json", err[..]);
@@ -427,7 +427,7 @@ fn handle_comment(r: linear web_rt::Ctx&) {
         if rc == 0 {
             if eng == web_rt::DB_SHADOW {
                 var gf_out: u8[>..] = [];
-                let gf_st = conduit_gfork::exec_comment(slug, tok, cbody[..], "", gf_out);
+                let gf_st = conduit_gfork::exec_comment_mem(slug, tok, cbody[..], "", gf_out);
                 if gf_st != 404 || gf_out[..] != "{\"errors\":{\"body\":[\"article not found\"]}}" {
                     let err = shadow_mismatch_msg("POST /comments (404)", 404, gf_st, "{\"errors\":{\"body\":[\"article not found\"]}}", gf_out[..]);
                     r.bytes(500, "application/json", err[..]);
@@ -459,7 +459,7 @@ fn handle_comment(r: linear web_rt::Ctx&) {
         json::format_string(sql_out, cbody[..]);
         format(sql_out, ",\"author\":", author_prof[..], "}}");
         var gf_out: u8[>..] = [];
-        let gf_st = conduit_gfork::exec_comment(slug, tok, cbody[..], created[..], gf_out);
+        let gf_st = conduit_gfork::exec_comment_mem(slug, tok, cbody[..], created[..], gf_out);
         if gf_st != 200 || sql_out[..] != gf_out[..] {
             let err = shadow_mismatch_msg("POST /comments (200)", 200, gf_st, sql_out[..], gf_out[..]);
             r.bytes(500, "application/json", err[..]);
@@ -502,7 +502,7 @@ fn handle_favorite(r: linear web_rt::Ctx&) {
             r.bytes(404, "application/json", "{\"errors\":{\"body\":[\"article not found\"]}}");
             return;
         }
-        r.json(200) { out => conduit_gfork::exec_favorite_rows(urow, arow, out); };
+        r.json(200) { out => conduit_gfork::exec_favorite_rows_mem(urow, arow, out); };
         return;
     }
     if eng == web_rt::DB_SHADOW && !ensure_gfork(r) {
@@ -518,7 +518,7 @@ fn handle_favorite(r: linear web_rt::Ctx&) {
     if !authed {
         if eng == web_rt::DB_SHADOW {
             var gf_out: u8[>..] = [];
-            let gf_st = conduit_gfork::exec_favorite(slug, tok, gf_out);
+            let gf_st = conduit_gfork::exec_favorite_mem(slug, tok, gf_out);
             if gf_st != 401 || gf_out[..] != "{\"errors\":{\"body\":[\"a token is needed\"]}}" {
                 let err = shadow_mismatch_msg("POST /favorite (401)", 401, gf_st, "{\"errors\":{\"body\":[\"a token is needed\"]}}", gf_out[..]);
                 r.bytes(500, "application/json", err[..]);
@@ -552,7 +552,7 @@ fn handle_favorite(r: linear web_rt::Ctx&) {
         if rc == 0 {
             if eng == web_rt::DB_SHADOW {
                 var gf_out: u8[>..] = [];
-                let gf_st = conduit_gfork::exec_favorite(slug, tok, gf_out);
+                let gf_st = conduit_gfork::exec_favorite_mem(slug, tok, gf_out);
                 if gf_st != 404 || gf_out[..] != "{\"errors\":{\"body\":[\"article not found\"]}}" {
                     let err = shadow_mismatch_msg("POST /favorite (404)", 404, gf_st, "{\"errors\":{\"body\":[\"article not found\"]}}", gf_out[..]);
                     r.bytes(500, "application/json", err[..]);
@@ -578,7 +578,7 @@ fn handle_favorite(r: linear web_rt::Ctx&) {
     }
     if eng == web_rt::DB_SHADOW {
         var gf_out: u8[>..] = [];
-        let gf_st = conduit_gfork::exec_favorite(slug, tok, gf_out);
+        let gf_st = conduit_gfork::exec_favorite_mem(slug, tok, gf_out);
         if gf_st != 200 || out[..] != gf_out[..] {
             let err = shadow_mismatch_msg("POST /favorite (200)", 200, gf_st, out[..], gf_out[..]);
             r.bytes(500, "application/json", err[..]);
@@ -602,7 +602,7 @@ fn handle_create_gfork(r: linear web_rt::Ctx&) {
         return;
     }
     r.json(201) { out =>
-        conduit_gfork::exec_create_article_validated(arow_u, 1, slug[..], "Benchmark Article", "bench", "WAL group-commit write", out);
+        conduit_gfork::exec_create_article_validated_mem(arow_u, 1, slug[..], "Benchmark Article", "bench", "WAL group-commit write", out);
     };
 }
 
@@ -651,7 +651,7 @@ fn handle_create_shadow(r: linear web_rt::Ctx&) {
         sql_out.append("{\"ok\":false,\"id\":0}");
     }
     var gf_out: u8[>..] = [];
-    let gf_st = conduit_gfork::exec_create_article(slug[..], "Benchmark Article", "bench", "WAL group-commit write", 1, gf_out);
+    let gf_st = conduit_gfork::exec_create_article_mem(slug[..], "Benchmark Article", "bench", "WAL group-commit write", 1, gf_out);
     if sql_st != gf_st || sql_out[..] != gf_out[..] {
         let err = shadow_mismatch_msg("POST /api/articles", sql_st, gf_st, sql_out[..], gf_out[..]);
         r.bytes(500, "application/json", err[..]);

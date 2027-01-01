@@ -47,6 +47,10 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #ifdef __has_include
+#if __has_include(<linux/filter.h>)
+#include <linux/filter.h>
+#define IOR_HAS_CBPF 1
+#endif
 #if __has_include(<linux/tls.h>)
 #include <linux/tls.h>
 #define IOR_HAS_KTLS 1
@@ -70,6 +74,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__TINYC__)
+#include <immintrin.h>
+#if defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#define IOR_HAS_X86_INTRIN 1
+#define IOR_TARGET_SSE42       __attribute__((target("sse4.2")))
+#define IOR_TARGET_CRC_PCLMUL  __attribute__((target("sse4.2,pclmul")))
+#define IOR_TARGET_AVX2        __attribute__((target("avx2")))
+#define IOR_TARGET_AVX2_CRC    __attribute__((target("avx2,sse4.2,pclmul")))
+#elif defined(_MSC_VER)
+#include <intrin.h>
+#define IOR_HAS_X86_INTRIN 1
+#define IOR_TARGET_SSE42
+#define IOR_TARGET_CRC_PCLMUL
+#define IOR_TARGET_AVX2
+#define IOR_TARGET_AVX2_CRC
+#endif
+#endif
+
 #pragma pack(push, 1)
 typedef struct { const uint8_t *data; int64_t len; } ior_bytes;
 typedef struct { uint8_t *data; int64_t len; } ior_bytes_mut;
@@ -85,6 +108,7 @@ typedef struct { uint8_t *data; int64_t len; } ior_bytes_mut;
 #define IOR_EV_TIMEOUT    7
 #define IOR_EV_FILE_WRITE 8
 #define IOR_EV_FILE_FSYNC 9
+#define IOR_EV_TLS_CTRL   10
 
 static void *ior_aligned_alloc(size_t align, size_t size) {
     if (size == 0) size = align;
@@ -106,6 +130,410 @@ static void ior_aligned_free(void *p) {
 #endif
 }
 
+/* Stage 53B (`53B-NT3`): 2 MiB THP fslab allocator, >=256 KiB 64B-aligned NT staging
+   (with mandatory sfence BEFORE ior_u_commit / WriteFile), and adaptive fused 3-way
+   `copy_nt_crc32c` (<256 KiB temporal-3w / >=256 KiB NT-3w, strictly <=3 WC streams!). */
+#define IOR_NT_THRESHOLD   262144u
+#define IOR_CAP_NT         (1u << 0)
+#define IOR_CAP_AVX2       (1u << 1)
+#define IOR_CAP_SSE42      (1u << 2)
+#define IOR_CAP_PCLMUL     (1u << 3)
+#define IOR_CAP_READY      (1u << 31)
+
+static volatile uint32_t ior_nt_caps_cache = 0;
+
+static int ior_nohw_has(const char *env, const char *tok) {
+    if (!env || !*env) return 0;
+    size_t tl = strlen(tok);
+    const char *p = env;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t' || *p == ';' || *p == '|') p++;
+        const char *s = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != ';' && *p != '|') p++;
+        size_t len = (size_t)(p - s);
+        if ((len == 3 && memcmp(s, "all", 3) == 0) || (len == tl && memcmp(s, tok, tl) == 0))
+            return 1;
+    }
+    return 0;
+}
+
+static uint32_t ior_nt_caps(void) {
+    uint32_t v;
+#if defined(__GNUC__) || defined(__clang__)
+    v = __atomic_load_n(&ior_nt_caps_cache, __ATOMIC_ACQUIRE);
+#else
+    v = ior_nt_caps_cache;
+#endif
+    if (v & IOR_CAP_READY) return v;
+    uint32_t c = 0;
+    const char *nohw = getenv("GOOSE_NO_HW");
+#if defined(IOR_HAS_X86_INTRIN)
+#if defined(__GNUC__) || defined(__clang__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        if (edx & (1u << 26)) c |= IOR_CAP_NT;
+        if (ecx & (1u << 20)) c |= IOR_CAP_SSE42;
+        if (ecx & (1u << 1))  c |= IOR_CAP_PCLMUL;
+        if ((ecx & (1u << 27)) && (ecx & (1u << 28))) {
+            uint32_t xlo = 0, xhi = 0;
+            __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+            if ((xlo & 0x6u) == 0x6u) {
+                unsigned int a7 = 0, b7 = 0, c7 = 0, d7 = 0;
+                if (__get_cpuid_count(7, 0, &a7, &b7, &c7, &d7) && (b7 & (1u << 5)))
+                    c |= IOR_CAP_AVX2;
+            }
+        }
+    }
+#elif defined(_MSC_VER)
+    int r0[4] = {0}, r1[4] = {0}, r7[4] = {0};
+    __cpuid(r0, 0);
+    if (r0[0] >= 1) {
+        __cpuid(r1, 1);
+        if (r1[3] & (1 << 26)) c |= IOR_CAP_NT;
+        if (r1[2] & (1 << 20)) c |= IOR_CAP_SSE42;
+        if (r1[2] & (1 << 1))  c |= IOR_CAP_PCLMUL;
+        if (r0[0] >= 7 && (r1[2] & (1 << 27)) && (r1[2] & (1 << 28)) && ((_xgetbv(0) & 0x6ULL) == 0x6ULL)) {
+            __cpuidex(r7, 7, 0);
+            if (r7[1] & (1 << 5)) c |= IOR_CAP_AVX2;
+        }
+    }
+#endif
+#elif defined(__aarch64__) && !defined(__TINYC__) && !defined(_MSC_VER)
+    c |= IOR_CAP_NT;
+#endif
+    if (ior_nohw_has(nohw, "nt"))     c &= ~(IOR_CAP_NT);
+    if (ior_nohw_has(nohw, "avx2") || ior_nohw_has(nohw, "ssse3")) c &= ~(IOR_CAP_AVX2);
+    if (ior_nohw_has(nohw, "sse42"))  c &= ~(IOR_CAP_SSE42);
+    if (ior_nohw_has(nohw, "pclmul")) c &= ~(IOR_CAP_PCLMUL);
+    if (ior_nohw_has(nohw, "crc32") || ior_nohw_has(nohw, "crc")) c &= ~(IOR_CAP_SSE42 | IOR_CAP_PCLMUL);
+    c |= IOR_CAP_READY;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&ior_nt_caps_cache, c, __ATOMIC_RELEASE);
+#else
+    ior_nt_caps_cache = c;
+#endif
+    return c;
+}
+
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+static int ior_no_thp(void) {
+    static int cached = -1;
+#if defined(__GNUC__) || defined(__clang__)
+    int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+#else
+    int v = cached;
+#endif
+    if (v < 0) {
+        const char *e = getenv("GOOSE_NO_THP");
+        v = (e && e[0] && !(e[0] == '0' && e[1] == 0)) ? 1 : 0;
+#if defined(__GNUC__) || defined(__clang__)
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+#else
+        cached = v;
+#endif
+    }
+    return v;
+}
+#endif
+
+/* Allocates 2 MiB-aligned THP-backed fslab when >= 2 MiB (`1024 -> 2` pinned pages in `IORING_REGISTER_BUFFERS`),
+   with `MADV_DONTFORK` (closes Linux fork()+O_DIRECT DMA CoW corruption) and `GOOSE_NO_THP` gate. */
+static uint8_t *ior_alloc_fslab(size_t fslab_bytes) {
+    size_t align = (fslab_bytes >= (2u << 20)) ? (2u << 20) : 4096u;
+    uint8_t *p = (uint8_t *)ior_aligned_alloc(align, fslab_bytes);
+#ifdef __linux__
+    if (p && fslab_bytes > 0) {
+#ifdef MADV_DONTFORK
+        (void)madvise(p, fslab_bytes, MADV_DONTFORK);
+#endif
+#ifdef MADV_HUGEPAGE
+        if (fslab_bytes >= (2u << 20) && !ior_no_thp()) (void)madvise(p, fslab_bytes, MADV_HUGEPAGE);
+#endif
+    }
+#endif
+    return p;
+}
+
+#if defined(IOR_HAS_X86_INTRIN)
+static IOR_TARGET_AVX2 void ior_stage_nt_avx2(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t mis = (size_t)((-(uintptr_t)dst) & 63u);
+    if (mis > n) mis = n;
+    if (mis) { memcpy(dst, src, mis); dst += mis; src += mis; n -= mis; }
+    while (n >= 128) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + 32));
+        __m256i v2 = _mm256_loadu_si256((const __m256i *)(src + 64));
+        __m256i v3 = _mm256_loadu_si256((const __m256i *)(src + 96));
+        _mm256_stream_si256((__m256i *)(dst + 0), v0);
+        _mm256_stream_si256((__m256i *)(dst + 32), v1);
+        _mm256_stream_si256((__m256i *)(dst + 64), v2);
+        _mm256_stream_si256((__m256i *)(dst + 96), v3);
+        dst += 128; src += 128; n -= 128;
+    }
+    while (n >= 64) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + 32));
+        _mm256_stream_si256((__m256i *)(dst + 0), v0);
+        _mm256_stream_si256((__m256i *)(dst + 32), v1);
+        dst += 64; src += 64; n -= 64;
+    }
+    if (n > 0) memcpy(dst, src, n);
+    _mm_sfence();
+}
+
+static void ior_stage_nt_sse2(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t mis = (size_t)((-(uintptr_t)dst) & 63u);
+    if (mis > n) mis = n;
+    if (mis) { memcpy(dst, src, mis); dst += mis; src += mis; n -= mis; }
+    while (n >= 64) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(src + 0));
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(src + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(src + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i *)(src + 48));
+        _mm_stream_si128((__m128i *)(dst + 0), v0);
+        _mm_stream_si128((__m128i *)(dst + 16), v1);
+        _mm_stream_si128((__m128i *)(dst + 32), v2);
+        _mm_stream_si128((__m128i *)(dst + 48), v3);
+        dst += 64; src += 64; n -= 64;
+    }
+    if (n > 0) memcpy(dst, src, n);
+    _mm_sfence();
+}
+#elif defined(__aarch64__) && !defined(__TINYC__) && !defined(_MSC_VER)
+static void ior_stage_nt_arm64(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t mis = (size_t)((-(uintptr_t)dst) & 63u);
+    if (mis > n) mis = n;
+    if (mis) { memcpy(dst, src, mis); dst += mis; src += mis; n -= mis; }
+    while (n >= 64) {
+        uint64_t w0, w1, w2, w3, w4, w5, w6, w7;
+        memcpy(&w0, src + 0, 8);  memcpy(&w1, src + 8, 8);
+        memcpy(&w2, src + 16, 8); memcpy(&w3, src + 24, 8);
+        memcpy(&w4, src + 32, 8); memcpy(&w5, src + 40, 8);
+        memcpy(&w6, src + 48, 8); memcpy(&w7, src + 56, 8);
+        __asm__ __volatile__(
+            "stnp %0, %1, [%8]\n\t"
+            "stnp %2, %3, [%8, #16]\n\t"
+            "stnp %4, %5, [%8, #32]\n\t"
+            "stnp %6, %7, [%8, #48]\n\t"
+            :: "r"(w0), "r"(w1), "r"(w2), "r"(w3), "r"(w4), "r"(w5), "r"(w6), "r"(w7), "r"(dst)
+            : "memory");
+        dst += 64; src += 64; n -= 64;
+    }
+    if (n > 0) memcpy(dst, src, n);
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+}
+#endif
+
+/* Write-only DMA staging helper: `< 256 KiB` WAL stays temporal for DDIO; `>= 256 KiB` Cold/OOB-blob
+   uses 64B-aligned NT stores + mandatory sfence BEFORE `ior_u_commit` / `WriteFile` / `pwrite`! */
+static void ior_stage_write_buf(uint8_t *dst, const uint8_t *src, size_t n) {
+    if (n == 0) return;
+    uintptr_t du = (uintptr_t)dst, su = (uintptr_t)src;
+    if (n < IOR_NT_THRESHOLD || (du >= su && du - su < n) || (su > du && su - du < n)) {
+        memmove(dst, src, n);
+        return;
+    }
+    uint32_t caps = ior_nt_caps();
+    if (!(caps & IOR_CAP_NT)) {
+        memcpy(dst, src, n);
+        return;
+    }
+#if defined(IOR_HAS_X86_INTRIN)
+    if (caps & IOR_CAP_AVX2) { ior_stage_nt_avx2(dst, src, n); return; }
+    ior_stage_nt_sse2(dst, src, n);
+#elif defined(__aarch64__) && !defined(__TINYC__) && !defined(_MSC_VER)
+    ior_stage_nt_arm64(dst, src, n);
+#else
+    memcpy(dst, src, n);
+#endif
+}
+
+/* Portable race-free Castagnoli CRC32C (0x82F63B78) nibble table for non-SSE4.2 / TinyCC / GOOSE_NO_HW=crc32. */
+static uint32_t ior_crc32c_sw(uint32_t crc, const uint8_t *src, size_t n) {
+    static const uint32_t tbl[16] = {
+        0x00000000u, 0x105EC76Fu, 0x20BD8EDEu, 0x30E349B1u,
+        0x417B1DBCu, 0x5125DAD3u, 0x61C69362u, 0x7198540Du,
+        0x82F63B78u, 0x92A8FC17u, 0xA24BB5A6u, 0xB21572C9u,
+        0xC38D26C4u, 0xD3D3E1ABu, 0xE330A81Au, 0xF36E6F75u,
+    };
+    for (size_t i = 0; i < n; i++) {
+        crc ^= src[i];
+        crc = tbl[crc & 0xFu] ^ (crc >> 4);
+        crc = tbl[crc & 0xFu] ^ (crc >> 4);
+    }
+    return crc;
+}
+
+#if defined(IOR_HAS_X86_INTRIN)
+static IOR_TARGET_SSE42 uint64_t ior_copy_crc32c_1way(uint64_t c, uint8_t *dst, const uint8_t *src, size_t n) {
+    while (n >= 8) {
+        uint64_t w;
+        memcpy(&w, src, 8);
+        c = _mm_crc32_u64(c, w);
+        memcpy(dst, &w, 8);
+        src += 8; dst += 8; n -= 8;
+    }
+    while (n > 0) {
+        uint8_t b = *src++;
+        c = _mm_crc32_u8((uint32_t)c, b);
+        *dst++ = b;
+        n--;
+    }
+    return c;
+}
+
+static IOR_TARGET_CRC_PCLMUL uint64_t ior_crc32c_combine3(
+    uint64_t c0, uint64_t c1, uint64_t c2, uint64_t k_long, uint64_t k_short) {
+    uint64_t m0 = (uint64_t)_mm_cvtsi128_si64(
+        _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c0), _mm_cvtsi64_si128((long long)k_long), 0x00));
+    uint64_t m1 = (uint64_t)_mm_cvtsi128_si64(
+        _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c1), _mm_cvtsi64_si128((long long)k_short), 0x00));
+    return _mm_crc32_u64(0, m0) ^ _mm_crc32_u64(0, m1) ^ c2;
+}
+
+static IOR_TARGET_CRC_PCLMUL uint64_t ior_copy_crc32c_temp_3way_blk(
+    uint64_t c0, uint8_t *dst, const uint8_t *src, size_t blk, uint64_t k_long, uint64_t k_short) {
+    uint64_t c1 = 0, c2 = 0;
+    const uint8_t *p1 = src + blk, *p2 = src + 2 * blk;
+    uint8_t *d1 = dst + blk, *d2 = dst + 2 * blk;
+    for (size_t i = 0; i < blk; i += 8) {
+        uint64_t w0, w1, w2;
+        memcpy(&w0, src + i, 8); memcpy(&w1, p1 + i, 8); memcpy(&w2, p2 + i, 8);
+        c0 = _mm_crc32_u64(c0, w0);
+        c1 = _mm_crc32_u64(c1, w1);
+        c2 = _mm_crc32_u64(c2, w2);
+        memcpy(dst + i, &w0, 8); memcpy(d1 + i, &w1, 8); memcpy(d2 + i, &w2, 8);
+    }
+    return ior_crc32c_combine3(c0, c1, c2, k_long, k_short);
+}
+
+static IOR_TARGET_CRC_PCLMUL uint32_t ior_copy_crc32c_temp_3way(uint32_t crc, uint8_t *dst, const uint8_t *src, size_t n) {
+    uint64_t c = crc;
+    while (n >= 3072) {
+        c = ior_copy_crc32c_temp_3way_blk(c, dst, src, 1024, 0x1a0f717c4ULL, 0x170076faULL);
+        dst += 3072; src += 3072; n -= 3072;
+    }
+    while (n >= 768) {
+        c = ior_copy_crc32c_temp_3way_blk(c, dst, src, 256, 0xdd7e3b0cULL, 0xb9e02b86ULL);
+        dst += 768; src += 768; n -= 768;
+    }
+    return (uint32_t)ior_copy_crc32c_1way(c, dst, src, n);
+}
+
+/* Fused 1-pass 3-way crc32q + 64B-aligned SSE2 movntdq (strictly 3 WC streams <= Zen 2 limit!). */
+static IOR_TARGET_CRC_PCLMUL uint64_t ior_copy_nt_crc32c_sse2_blk(
+    uint64_t c0, uint8_t *dst, const uint8_t *src, size_t blk, uint64_t k_long, uint64_t k_short) {
+    uint64_t c1 = 0, c2 = 0;
+    const uint8_t *p1 = src + blk, *p2 = src + 2 * blk;
+    uint8_t *d1 = dst + blk, *d2 = dst + 2 * blk;
+    for (size_t i = 0; i < blk; i += 16) {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(src + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(p1 + i));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(p2 + i));
+        for (size_t k = 0; k < 16; k += 8) {
+            uint64_t w0, w1, w2;
+            memcpy(&w0, src + i + k, 8); memcpy(&w1, p1 + i + k, 8); memcpy(&w2, p2 + i + k, 8);
+            c0 = _mm_crc32_u64(c0, w0); c1 = _mm_crc32_u64(c1, w1); c2 = _mm_crc32_u64(c2, w2);
+        }
+        _mm_stream_si128((__m128i *)(dst + i), v0);
+        _mm_stream_si128((__m128i *)(d1 + i), v1);
+        _mm_stream_si128((__m128i *)(d2 + i), v2);
+    }
+    return ior_crc32c_combine3(c0, c1, c2, k_long, k_short);
+}
+
+static IOR_TARGET_CRC_PCLMUL uint32_t ior_copy_nt_crc32c_sse2(uint32_t crc, uint8_t *dst, const uint8_t *src, size_t n) {
+    uint64_t c = crc;
+    size_t mis = (size_t)((-(uintptr_t)dst) & 63u);
+    if (mis && mis <= n) {
+        c = ior_copy_crc32c_1way(c, dst, src, mis);
+        dst += mis; src += mis; n -= mis;
+    }
+    while (n >= 3072) {
+        c = ior_copy_nt_crc32c_sse2_blk(c, dst, src, 1024, 0x1a0f717c4ULL, 0x170076faULL);
+        dst += 3072; src += 3072; n -= 3072;
+    }
+    while (n >= 768) {
+        c = ior_copy_nt_crc32c_sse2_blk(c, dst, src, 256, 0xdd7e3b0cULL, 0xb9e02b86ULL);
+        dst += 768; src += 768; n -= 768;
+    }
+    c = ior_copy_crc32c_1way(c, dst, src, n);
+    _mm_sfence();
+    return (uint32_t)c;
+}
+
+/* Fused 1-pass 3-way crc32q + 64B-aligned AVX2 vmovntdq (strictly 3 WC streams <= Zen 2 limit!). */
+static IOR_TARGET_AVX2_CRC uint64_t ior_copy_nt_crc32c_avx2_blk(
+    uint64_t c0, uint8_t *dst, const uint8_t *src, size_t blk, uint64_t k_long, uint64_t k_short) {
+    uint64_t c1 = 0, c2 = 0;
+    const uint8_t *p1 = src + blk, *p2 = src + 2 * blk;
+    uint8_t *d1 = dst + blk, *d2 = dst + 2 * blk;
+    for (size_t i = 0; i < blk; i += 32) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(p1 + i));
+        __m256i v2 = _mm256_loadu_si256((const __m256i *)(p2 + i));
+        for (size_t k = 0; k < 32; k += 8) {
+            uint64_t w0, w1, w2;
+            memcpy(&w0, src + i + k, 8); memcpy(&w1, p1 + i + k, 8); memcpy(&w2, p2 + i + k, 8);
+            c0 = _mm_crc32_u64(c0, w0); c1 = _mm_crc32_u64(c1, w1); c2 = _mm_crc32_u64(c2, w2);
+        }
+        _mm256_stream_si256((__m256i *)(dst + i), v0);
+        _mm256_stream_si256((__m256i *)(d1 + i), v1);
+        _mm256_stream_si256((__m256i *)(d2 + i), v2);
+    }
+    return ior_crc32c_combine3(c0, c1, c2, k_long, k_short);
+}
+
+static IOR_TARGET_AVX2_CRC uint32_t ior_copy_nt_crc32c_avx2(uint32_t crc, uint8_t *dst, const uint8_t *src, size_t n) {
+    uint64_t c = crc;
+    size_t mis = (size_t)((-(uintptr_t)dst) & 63u);
+    if (mis && mis <= n) {
+        c = ior_copy_crc32c_1way(c, dst, src, mis);
+        dst += mis; src += mis; n -= mis;
+    }
+    while (n >= 3072) {
+        c = ior_copy_nt_crc32c_avx2_blk(c, dst, src, 1024, 0x1a0f717c4ULL, 0x170076faULL);
+        dst += 3072; src += 3072; n -= 3072;
+    }
+    while (n >= 768) {
+        c = ior_copy_nt_crc32c_avx2_blk(c, dst, src, 256, 0xdd7e3b0cULL, 0xb9e02b86ULL);
+        dst += 768; src += 768; n -= 768;
+    }
+    c = ior_copy_crc32c_1way(c, dst, src, n);
+    _mm_sfence();
+    return (uint32_t)c;
+}
+#endif
+
+/* Adaptive fused 1-pass copy + Castagnoli CRC32C (`< 256 KiB` temp-3w / `>= 256 KiB` NT-3w, `<= 3` WC streams). */
+uint32_t goose_ior_copy_nt_crc32c(uint32_t init_crc, ior_bytes_mut dst, ior_bytes src) {
+    if (!dst.data || !src.data || dst.len <= 0 || src.len <= 0) return init_crc;
+    size_t n = (size_t)(dst.len < src.len ? dst.len : src.len);
+    uintptr_t du = (uintptr_t)dst.data, su = (uintptr_t)src.data;
+    int overlap = (du >= su && du - su < n) || (su > du && su - du < n);
+    uint32_t c = ~init_crc;
+#if defined(IOR_HAS_X86_INTRIN)
+    uint32_t caps = ior_nt_caps();
+    if (!overlap && (caps & (IOR_CAP_SSE42 | IOR_CAP_PCLMUL)) == (IOR_CAP_SSE42 | IOR_CAP_PCLMUL)) {
+        if (n >= IOR_NT_THRESHOLD && (caps & IOR_CAP_NT)) {
+            if (caps & IOR_CAP_AVX2) return ~ior_copy_nt_crc32c_avx2(c, dst.data, src.data, n);
+            return ~ior_copy_nt_crc32c_sse2(c, dst.data, src.data, n);
+        }
+        if (n >= 768) {
+            return ~ior_copy_crc32c_temp_3way(c, dst.data, src.data, n);
+        }
+        return ~(uint32_t)ior_copy_crc32c_1way((uint64_t)c, dst.data, src.data, n);
+    }
+    if (!overlap && (caps & IOR_CAP_SSE42)) {
+        return ~(uint32_t)ior_copy_crc32c_1way((uint64_t)c, dst.data, src.data, n);
+    }
+#endif
+    c = ior_crc32c_sw(c, src.data, n);
+    if (overlap) memmove(dst.data, src.data, n);
+    else ior_stage_write_buf(dst.data, src.data, n);
+    return ~c;
+}
+
 /* Backend IDs reported by `goose_ior_backend`. */
 #define IOR_BE_URING   1
 #define IOR_BE_IOCP    2
@@ -121,14 +549,15 @@ static void ior_aligned_free(void *p) {
 #define IOR_SLOT_ACTIVE  1
 #define IOR_SLOT_CLOSING 2
 
-#define IOR_MAX_RINGS      64
+#define IOR_MAX_RINGS      256
+#define IOR_MAX_LISTENERS  8
 #define IOR_MAX_TIMERS     64
 #define IOR_MAX_FILEOPS    256
 #define IOR_MAX_SLOTS      65536
-/* 2-tier lazy TX pool: 512 x 2 KiB (1 MiB) small + lazy 128 x 16 KiB (2 MiB) large
-   -> eliminates 100% of /catalog 12-16 KiB mallocs while saving 1-3 MiB/worker! */
+/* 2-tier lazy TX pool: 512 x 4352 B small (fits 4 KiB Echo + HTTP/1.1 hdrs with 0 spill!)
+   + lazy 128 x 16 KiB large -> eliminates /catalog & 4 KiB Echo mallocs while saving RSS! */
 #define IOR_TX_S_SLOTS     512
-#define IOR_TX_S_BLK       2048
+#define IOR_TX_S_BLK       4352
 #define IOR_TX_L_SLOTS     128
 #define IOR_TX_L_BLK       16384
 #define IOR_FSLAB_BID_BASE  1000000
@@ -342,6 +771,7 @@ static int ior_tx_pool_load(ior_tx_pool *p, int64_t *hits, int64_t *fallbacks,
 #define IOR_WIN_ADDR_SZ      (sizeof(struct sockaddr_in) + 16)
 
 typedef struct ior_ring_s ior_ring;
+typedef struct ior_win_listener_s ior_win_listener;
 
 typedef struct {
     OVERLAPPED ov;
@@ -352,10 +782,11 @@ typedef struct {
 } ior_win_ov;
 
 typedef struct {
-    OVERLAPPED ov;
-    SOCKET     accept_sock;
-    uint8_t    in_flight;
-    uint8_t    addr_buf[IOR_WIN_ADDR_SZ * 2];
+    OVERLAPPED        ov;
+    ior_win_listener *lst;
+    SOCKET            accept_sock;
+    uint8_t           in_flight;
+    uint8_t           addr_buf[IOR_WIN_ADDR_SZ * 2];
 } ior_win_accept_ctx;
 
 typedef struct {
@@ -414,7 +845,7 @@ typedef struct {
     uint8_t    do_fsync;
 } ior_win_file_io;
 
-typedef struct {
+struct ior_win_listener_s {
     SOCKET         listen_sock;
     uint32_t       host_ip;
     uint16_t       port;
@@ -425,7 +856,8 @@ typedef struct {
     volatile LONG  rr;
     ior_win_accept_ctx accepts[IOR_WIN_ACCEPT_POOL];
     int            active;
-} ior_win_listener;
+    int            stopped;
+};
 
 struct ior_ring_s {
     HANDLE            iocp;
@@ -453,6 +885,9 @@ struct ior_ring_s {
     int32_t           file_io_in_flight;
     ior_win_listener *listener;
     int               owns_listener;
+    ior_win_listener *extra_listeners[IOR_MAX_LISTENERS - 1];
+    int               n_extra_listeners;
+    uint8_t           owns_extra_mask;
     ior_timer         timers[IOR_MAX_TIMERS];
     ior_ev_item      *q;
     int32_t           q_count;
@@ -467,10 +902,11 @@ struct ior_ring_s {
     int64_t           st_tx_sp_fallbacks;
 };
 
+#define IOR_MAX_WIN_LISTENERS 64
 static SRWLOCK ior_mu = SRWLOCK_INIT;
 static int ior_wsa_ready = 0;
 static ior_ring *ior_rings[IOR_MAX_RINGS];
-static ior_win_listener ior_win_listeners[16];
+static ior_win_listener ior_win_listeners[IOR_MAX_WIN_LISTENERS];
 
 static void ior_win_q_push(ior_ring *r, int64_t k, int64_t s, int64_t g, int64_t a, int64_t l) {
     ior_evq_push(&r->q, &r->q_count, &r->q_cap, k, s, g, a, l);
@@ -534,7 +970,7 @@ static void ior_win_slot_free(ior_ring *r, int32_t s) {
 }
 
 static int ior_win_post_accept(ior_win_listener *lst, ior_win_accept_ctx *ac) {
-    if (ac->in_flight || lst->listen_sock == INVALID_SOCKET) return 0;
+    if (ac->in_flight || lst->stopped || lst->listen_sock == INVALID_SOCKET) return 0;
     SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (s == INVALID_SOCKET) return 0;
     memset(&ac->ov, 0, sizeof(ac->ov));
@@ -733,21 +1169,42 @@ int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_si
     return (int64_t)(ridx + 1);
 }
 
-static int ior_win_has_pending_io(ior_ring *r, ior_win_listener *owned_lst) {
+static int ior_win_has_pending_io(ior_ring *r, ior_win_listener **owned_lsts, int n_owned) {
     if (r->file_io_in_flight > 0) return 1;
     for (int32_t i = 0; i < r->max_slots; i++) {
         if (r->slots[i].rx_in_flight || r->slots[i].tx_in_flight) return 1;
     }
-    if (owned_lst) {
+    for (int k = 0; k < n_owned; k++) {
+        ior_win_listener *lst = owned_lsts[k];
+        if (!lst) continue;
         for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
-            if (owned_lst->accepts[i].in_flight) return 1;
+            if (lst->accepts[i].in_flight) return 1;
         }
     }
     return 0;
 }
 
+static void ior_win_detach_owned_listener(ior_win_listener *lst, ior_win_listener **owned_lsts, int *n_owned) {
+    owned_lsts[(*n_owned)++] = lst;
+    for (LONG i = 0; i < lst->n_workers; i++) {
+        ior_ring *wr = lst->workers[i];
+        if (!wr) continue;
+        if (wr->listener == lst) wr->listener = NULL;
+        for (int j = 0; j < wr->n_extra_listeners; j++) {
+            if (wr->extra_listeners[j] == lst) wr->extra_listeners[j] = NULL;
+        }
+    }
+    lst->n_workers = 0;
+    if (lst->listen_sock != INVALID_SOCKET) {
+        CancelIoEx((HANDLE)lst->listen_sock, NULL);
+        closesocket(lst->listen_sock);
+        lst->listen_sock = INVALID_SOCKET;
+    }
+}
+
 void goose_ior_ring_free(int64_t h) {
-    ior_win_listener *owned_lst = NULL;
+    ior_win_listener *owned_lsts[IOR_MAX_LISTENERS];
+    int n_owned = 0;
     AcquireSRWLockExclusive(&ior_mu);
     ior_ring *r = ior_get(h);
     if (!r) { ReleaseSRWLockExclusive(&ior_mu); return; }
@@ -760,16 +1217,7 @@ void goose_ior_ring_free(int64_t h) {
     if (r->listener) {
         ior_win_listener *lst = r->listener;
         if (r->owns_listener) {
-            owned_lst = lst;
-            for (LONG i = 0; i < lst->n_workers; i++) {
-                if (lst->workers[i]) lst->workers[i]->listener = NULL;
-            }
-            lst->n_workers = 0;
-            if (lst->listen_sock != INVALID_SOCKET) {
-                CancelIoEx((HANDLE)lst->listen_sock, NULL);
-                closesocket(lst->listen_sock);
-                lst->listen_sock = INVALID_SOCKET;
-            }
+            ior_win_detach_owned_listener(lst, owned_lsts, &n_owned);
         } else {
             for (LONG i = 0; i < lst->n_workers; i++) {
                 if (lst->workers[i] == r) {
@@ -780,6 +1228,23 @@ void goose_ior_ring_free(int64_t h) {
             r->listener = NULL;
         }
     }
+    for (int k = 0; k < r->n_extra_listeners; k++) {
+        ior_win_listener *lst = r->extra_listeners[k];
+        if (!lst) continue;
+        if (r->owns_extra_mask & (uint8_t)(1u << k)) {
+            ior_win_detach_owned_listener(lst, owned_lsts, &n_owned);
+        } else {
+            for (LONG i = 0; i < lst->n_workers; i++) {
+                if (lst->workers[i] == r) {
+                    lst->workers[i] = lst->workers[--lst->n_workers];
+                    break;
+                }
+            }
+        }
+        r->extra_listeners[k] = NULL;
+    }
+    r->n_extra_listeners = 0;
+    r->owns_extra_mask = 0;
     ReleaseSRWLockExclusive(&ior_mu);
 
     /* Cancel and close all active sockets, then drain all in-flight OVERLAPPEDs before freeing memory. */
@@ -791,7 +1256,7 @@ void goose_ior_ring_free(int64_t h) {
         }
     }
     for (int attempt = 0; attempt < 256; attempt++) {
-        int pending = ior_win_has_pending_io(r, owned_lst);
+        int pending = ior_win_has_pending_io(r, owned_lsts, n_owned);
         OVERLAPPED_ENTRY entries[64];
         ULONG removed = 0;
         BOOL ok = GetQueuedCompletionStatusEx(r->iocp, entries, 64, &removed, pending ? 20 : 0, FALSE);
@@ -812,7 +1277,7 @@ void goose_ior_ring_free(int64_t h) {
                 if (r->file_io_in_flight > 0) r->file_io_in_flight--;
                 if (fio->own_buf && fio->buf) ior_aligned_free(fio->buf);
                 free(fio);
-            } else if (key == IOR_WIN_KEY_ACCEPT && ov && owned_lst) {
+            } else if (key == IOR_WIN_KEY_ACCEPT && ov && n_owned > 0) {
                 ior_win_accept_ctx *ac = (ior_win_accept_ctx *)ov;
                 ac->in_flight = 0;
                 if (ac->accept_sock != INVALID_SOCKET) {
@@ -828,15 +1293,18 @@ void goose_ior_ring_free(int64_t h) {
             }
         }
     }
-    if (owned_lst) {
+    if (n_owned > 0) {
         AcquireSRWLockExclusive(&ior_mu);
-        for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
-            if (owned_lst->accepts[i].accept_sock != INVALID_SOCKET) {
-                closesocket(owned_lst->accepts[i].accept_sock);
-                owned_lst->accepts[i].accept_sock = INVALID_SOCKET;
+        for (int k = 0; k < n_owned; k++) {
+            ior_win_listener *ol = owned_lsts[k];
+            for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
+                if (ol->accepts[i].accept_sock != INVALID_SOCKET) {
+                    closesocket(ol->accepts[i].accept_sock);
+                    ol->accepts[i].accept_sock = INVALID_SOCKET;
+                }
             }
+            ol->active = 0;
         }
-        owned_lst->active = 0;
         ReleaseSRWLockExclusive(&ior_mu);
     }
     for (int32_t i = 0; i < r->max_slots; i++) {
@@ -857,9 +1325,8 @@ void goose_ior_ring_free(int64_t h) {
     free(r);
 }
 
-int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
-    ior_ring *r = ior_get(h);
-    if (!r || r->listener || port < 0 || port > 65535 || host.len < 0 || host.len >= 64 || (host.len > 0 && !host.data)) return -1;
+static int64_t ior_win_listen_impl(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport, int is_extra) {
+    if (port < 0 || port > 65535 || host.len < 0 || host.len >= 64 || (host.len > 0 && !host.data)) return -1;
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -873,18 +1340,27 @@ int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reusep
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     }
     AcquireSRWLockExclusive(&ior_mu);
+    ior_ring *r = ior_get(h);
+    if (!r) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
+    if (is_extra < 0) is_extra = (r->listener != NULL) ? 1 : 0;
+    if (!is_extra && r->listener) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
+    if (is_extra && r->n_extra_listeners >= IOR_MAX_LISTENERS - 1) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
     if (reuseport && port > 0) {
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < IOR_MAX_WIN_LISTENERS; i++) {
             ior_win_listener *lst = &ior_win_listeners[i];
-            if (lst->active && lst->listen_sock != INVALID_SOCKET &&
+            if (lst->active && !lst->stopped && lst->listen_sock != INVALID_SOCKET &&
                 lst->port == (uint16_t)port && lst->host_ip == addr.sin_addr.s_addr) {
                 if (lst->n_workers >= IOR_MAX_RINGS) {
                     ReleaseSRWLockExclusive(&ior_mu);
                     return -1;
                 }
                 lst->workers[lst->n_workers++] = r;
-                r->listener = lst;
-                r->owns_listener = 0;
+                if (is_extra) {
+                    r->extra_listeners[r->n_extra_listeners++] = lst;
+                } else {
+                    r->listener = lst;
+                    r->owns_listener = 0;
+                }
                 SOCKET ls = lst->listen_sock;
                 ReleaseSRWLockExclusive(&ior_mu);
                 return (int64_t)ls;
@@ -892,7 +1368,7 @@ int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reusep
         }
     }
     int lslot = -1;
-    for (int i = 0; i < 16; i++) if (!ior_win_listeners[i].active) { lslot = i; break; }
+    for (int i = 0; i < IOR_MAX_WIN_LISTENERS; i++) if (!ior_win_listeners[i].active) { lslot = i; break; }
     if (lslot < 0) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
     SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (s == INVALID_SOCKET) { ReleaseSRWLockExclusive(&ior_mu); return -1; }
@@ -934,18 +1410,69 @@ int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reusep
     lst->n_workers = 1;
     lst->active = 1;
     for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
+        lst->accepts[i].lst = lst;
         lst->accepts[i].accept_sock = INVALID_SOCKET;
         ior_win_post_accept(lst, &lst->accepts[i]);
     }
-    r->listener = lst;
-    r->owns_listener = 1;
+    if (is_extra) {
+        int idx = r->n_extra_listeners++;
+        r->extra_listeners[idx] = lst;
+        r->owns_extra_mask |= (uint8_t)(1u << idx);
+    } else {
+        r->listener = lst;
+        r->owns_listener = 1;
+    }
     ReleaseSRWLockExclusive(&ior_mu);
     return (int64_t)s;
+}
+
+int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
+    return ior_win_listen_impl(h, host, port, reuseport, 0);
 }
 
 uint8_t goose_ior_adopt_listen(int64_t h, int64_t listen_fd) {
     (void)h; (void)listen_fd;
     return 0;
+}
+
+int64_t goose_ior_add_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
+    return ior_win_listen_impl(h, host, port, reuseport, -1);
+}
+
+uint8_t goose_ior_attach_reuseport_cbpf(int64_t fd, int64_t n_workers) {
+    (void)fd; (void)n_workers;
+    return 0;
+}
+
+uint8_t goose_ior_stop_accept(int64_t h) {
+    AcquireSRWLockExclusive(&ior_mu);
+    ior_ring *r = ior_get(h);
+    if (!r || (!r->listener && r->n_extra_listeners == 0)) {
+        ReleaseSRWLockExclusive(&ior_mu);
+        return 0;
+    }
+    if (r->listener) {
+        ior_win_listener *lst = r->listener;
+        /* Keep lst->active = 1 until goose_ior_ring_free drains all in-flight AcceptEx OVERLAPPEDs! */
+        lst->stopped = 1;
+        if (r->owns_listener && lst->listen_sock != INVALID_SOCKET) {
+            CancelIoEx((HANDLE)lst->listen_sock, NULL);
+            closesocket(lst->listen_sock);
+            lst->listen_sock = INVALID_SOCKET;
+        }
+    }
+    for (int k = 0; k < r->n_extra_listeners; k++) {
+        ior_win_listener *lst = r->extra_listeners[k];
+        if (!lst) continue;
+        lst->stopped = 1;
+        if ((r->owns_extra_mask & (uint8_t)(1u << k)) && lst->listen_sock != INVALID_SOCKET) {
+            CancelIoEx((HANDLE)lst->listen_sock, NULL);
+            closesocket(lst->listen_sock);
+            lst->listen_sock = INVALID_SOCKET;
+        }
+    }
+    ReleaseSRWLockExclusive(&ior_mu);
+    return 1;
 }
 
 int64_t goose_ior_local_port(int64_t h) {
@@ -1015,7 +1542,7 @@ uint8_t goose_ior_register_file_slab(int64_t h, int64_t n_bufs, int64_t buf_byte
     int64_t blk = (buf_bytes + 4095) & ~(int64_t)4095;
     if (blk > 1048576 || n_bufs * blk > IOR_TX_MAX_BYTES) return 0;
     if (r->fslab) return 1;
-    r->fslab = (uint8_t *)ior_aligned_alloc(4096, (size_t)n_bufs * (size_t)blk);
+    r->fslab = ior_alloc_fslab((size_t)n_bufs * (size_t)blk);
     r->fslab_free = (int32_t *)malloc((size_t)n_bufs * sizeof(int32_t));
     if (!r->fslab || !r->fslab_free) {
         ior_aligned_free(r->fslab); r->fslab = NULL;
@@ -1473,7 +2000,7 @@ static uint8_t ior_win_submit_file_write_impl(int64_t h, int64_t fd, int64_t off
         if (wbuf && ior_win_bind_file(r, fh)) {
             ior_win_file_io *fio = (ior_win_file_io *)calloc(1, sizeof(ior_win_file_io));
             if (fio) {
-                memcpy(wbuf, data.data, (size_t)data.len);
+                ior_stage_write_buf(wbuf, data.data, (size_t)data.len);
                 fio->fh = fh;
                 fio->buf = wbuf;
                 fio->tag = tag;
@@ -1505,7 +2032,7 @@ static uint8_t ior_win_submit_file_write_impl(int64_t h, int64_t fd, int64_t off
         }
         HANDLE ev = wbuf ? CreateEventW(NULL, TRUE, FALSE, NULL) : NULL;
         if (wbuf && ev) {
-            memcpy(wbuf, data.data, (size_t)data.len);
+            ior_stage_write_buf(wbuf, data.data, (size_t)data.len);
             int64_t total = 0;
             res = 0;
             while (total < data.len) {
@@ -1653,11 +2180,21 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
     if (!r) return -1;
     int64_t nev = 0;
     ior_win_drain_q(r, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev);
-    if (r->owns_listener && r->listener && r->listener->active) {
+    AcquireSRWLockShared(&ior_mu);
+    if (r->owns_listener && r->listener && r->listener->active && !r->listener->stopped) {
         for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
             if (!r->listener->accepts[i].in_flight) ior_win_post_accept(r->listener, &r->listener->accepts[i]);
         }
     }
+    for (int k = 0; k < r->n_extra_listeners; k++) {
+        ior_win_listener *el = r->extra_listeners[k];
+        if ((r->owns_extra_mask & (uint8_t)(1u << k)) && el && el->active && !el->stopped) {
+            for (int i = 0; i < IOR_WIN_ACCEPT_POOL; i++) {
+                if (!el->accepts[i].in_flight) ior_win_post_accept(el, &el->accepts[i]);
+            }
+        }
+    }
+    ReleaseSRWLockShared(&ior_mu);
 
     uint64_t now = ior_now_ms();
     DWORD wait_ms = timeout_ms < 0 ? INFINITE : (DWORD)(timeout_ms > 60000 ? 60000 : timeout_ms);
@@ -1789,22 +2326,26 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
             ior_win_adopt_client(r, cfd, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev);
             continue;
         }
-        if (key == IOR_WIN_KEY_ACCEPT && ov && r->listener) {
-            ior_win_listener *lst = r->listener;
+        if (key == IOR_WIN_KEY_ACCEPT && ov) {
             ior_win_accept_ctx *ac = (ior_win_accept_ctx *)ov;
+            ior_win_listener *lst = ac->lst ? ac->lst : r->listener;
+            if (!lst) { continue; }
             ac->in_flight = 0;
             SOCKET cfd = ac->accept_sock;
             ac->accept_sock = INVALID_SOCKET;
-            BOOL aok = (entries[i].Internal == 0 && cfd != INVALID_SOCKET);
-            if (lst->active) ior_win_post_accept(lst, ac);
+            AcquireSRWLockShared(&ior_mu);
+            SOCKET lsock = lst->listen_sock;
+            int can_accept = (lst->active && !lst->stopped && lsock != INVALID_SOCKET);
+            BOOL aok = (can_accept && entries[i].Internal == 0 && cfd != INVALID_SOCKET);
+            if (can_accept) ior_win_post_accept(lst, ac);
             if (!aok) {
+                ReleaseSRWLockShared(&ior_mu);
                 if (cfd != INVALID_SOCKET) closesocket(cfd);
                 continue;
             }
             setsockopt(cfd, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
-                       (const char *)&lst->listen_sock, sizeof(lst->listen_sock));
+                       (const char *)&lsock, sizeof(lsock));
             int adopt_local = 0;
-            AcquireSRWLockShared(&ior_mu);
             LONG nw = lst->n_workers;
             ior_ring *target = r;
             if (nw > 1) {
@@ -2060,10 +2601,23 @@ int64_t goose_ior_connect(int64_t h, ior_bytes host, int64_t port, int64_t timeo
     return (int64_t)((((uint64_t)sl->gen) << 32) | (uint64_t)(uint32_t)sidx);
 }
 
-uint8_t goose_ior_enable_ktls(int64_t h, int64_t slot, int64_t gen, uint8_t is_tx,
-                              ior_bytes key, ior_bytes iv, ior_bytes salt, ior_bytes rec_seq) {
+uint8_t goose_ior_set_keep_fd(int64_t h, uint8_t on) { (void)h; (void)on; return 0; }
+uint8_t goose_ior_promote_recv(int64_t h, int64_t slot, int64_t gen) { (void)h; (void)slot; (void)gen; return 1; }
+
+int64_t goose_ior_enable_ktls_ex(int64_t h, int64_t slot, int64_t gen, uint8_t is_tx,
+                                 ior_bytes key, ior_bytes iv, ior_bytes salt, ior_bytes rec_seq) {
     (void)h; (void)slot; (void)gen; (void)is_tx;
     (void)key; (void)iv; (void)salt; (void)rec_seq;
+    return -1;
+}
+
+uint8_t goose_ior_enable_ktls(int64_t h, int64_t slot, int64_t gen, uint8_t is_tx,
+                              ior_bytes key, ior_bytes iv, ior_bytes salt, ior_bytes rec_seq) {
+    return goose_ior_enable_ktls_ex(h, slot, gen, is_tx, key, iv, salt, rec_seq) == 0 ? 1 : 0;
+}
+
+uint8_t goose_ior_send_tls_ctrl(int64_t h, int64_t slot, int64_t gen, int64_t rec_type, ior_bytes data) {
+    (void)h; (void)slot; (void)gen; (void)rec_type; (void)data;
     return 0;
 }
 
@@ -2127,14 +2681,19 @@ typedef struct {
     uint16_t pbuf_dirty;
     uint8_t  no_sqarray;
     uint8_t  multishot_recv;
+    uint8_t  poll_first;
 } ior_uring_hw;
 #endif
 
 typedef struct {
-    int      fd;          /* non-direct fd (epoll/poll fallback only) */
+    int      fd;          /* non-direct fd (epoll/poll fallback, connect, or keep_fd TLS slot) */
     uint8_t  state;
     uint8_t  rx_in_flight;
     uint8_t  rx_multishot;
+    uint8_t  rx_promoted; /* 0 = oneshot RECV (2-SQE Churn / TLS hs), 1 = RECV_MULTISHOT keep-alive */
+    uint8_t  from_keep_fd;
+    uint8_t  ktls_rx;
+    uint8_t  ktls_tx;
     uint8_t  tx_in_flight;
     uint8_t  tx_linked;   /* 1 when active SEND was linked via IOSQE_IO_LINK */
     uint8_t  tx_after;
@@ -2167,7 +2726,9 @@ typedef struct {
 
 typedef struct {
     int64_t  tag;
+    int64_t  off;
     int32_t  buf_id;
+    int      fd;
     void    *wbuf;
     uint8_t  kind;
     uint8_t  active;
@@ -2185,6 +2746,8 @@ typedef struct {
 typedef struct {
     int             backend;
     int             listen_fd;
+    int             extra_listen_fds[IOR_MAX_LISTENERS - 1];
+    int             n_extra_listeners;
     int             wake_fd;
     int             wake_wfd;     /* POSIX self-pipe write end (non-Linux) */
     uint64_t        wake_buf;
@@ -2217,8 +2780,8 @@ typedef struct {
     int32_t         poll_cap;
 #ifdef IOR_HAS_URING_PROACTOR
     ior_uring_hw    u;
-    int             accept_armed;
-    int             accept_rearm;
+    uint8_t         accept_armed_mask;
+    uint8_t         accept_rearm_mask;
     int             any_recv_rearm;
     int             any_close_rearm;
     int32_t         recv_rearm_q[1024];
@@ -2231,6 +2794,7 @@ typedef struct {
     int             alloc_range_set;
     int             fixed_disk_fd;
     int32_t         fixed_disk_slot;
+    uint8_t         keep_fd;
 #endif
 #ifdef __linux__
     int             epfd;
@@ -2346,20 +2910,27 @@ static inline void ior_u_commit(ior_uring_hw *u, uint32_t new_tail) {
     atomic_store_explicit((_Atomic uint32_t *)u->sq_tail, new_tail, memory_order_release);
 }
 
-static int ior_u_arm_accept(ior_ring *r) {
-    if (r->listen_fd < 0) return 0;
+static int ior_u_arm_accept_idx(ior_ring *r, int li) {
+    int lfd = (li == 0) ? r->listen_fd
+              : (li > 0 && li < IOR_MAX_LISTENERS ? r->extra_listen_fds[li - 1] : -1);
+    if (lfd < 0) return 0;
     uint32_t t = 0;
     if (!ior_u_reserve_sqes(&r->u, 1, &t)) return 0;
     struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
     sqe->opcode = IORING_OP_ACCEPT;
-    sqe->fd = r->listen_fd;
+    sqe->fd = lfd;
     sqe->ioprio = IORING_ACCEPT_MULTISHOT;
-    sqe->file_index = IORING_FILE_INDEX_ALLOC;
-    sqe->user_data = ior_pack_ud(IOR_UD_ACCEPT, 0, 0);
+    sqe->file_index = r->keep_fd ? 0u : IORING_FILE_INDEX_ALLOC;
+    sqe->user_data = ior_pack_ud(IOR_UD_ACCEPT, (uint32_t)li, 0);
     ior_u_commit(&r->u, t + 1);
-    r->accept_armed = 1;
-    r->accept_rearm = 0;
+    uint8_t bit = (uint8_t)(1u << li);
+    r->accept_armed_mask |= bit;
+    r->accept_rearm_mask &= (uint8_t)(~bit);
     return 1;
+}
+
+static int ior_u_arm_accept(ior_ring *r) {
+    return ior_u_arm_accept_idx(r, 0);
 }
 
 static int ior_u_arm_wake(ior_ring *r) {
@@ -2375,28 +2946,38 @@ static int ior_u_arm_wake(ior_ring *r) {
     return 1;
 }
 
+static inline void ior_u_fill_recv_sqe(ior_ring *r, struct io_uring_sqe *sqe, int32_t slot, uint32_t gen) {
+    ior_posix_slot *sl = &r->slots[slot];
+    sqe->opcode = IORING_OP_RECV;
+    sqe->flags = IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT;
+    sqe->fd = slot;
+    sqe->buf_group = 0;
+    uint16_t prio = 0;
+#ifdef IORING_RECVSEND_POLL_FIRST
+    if (r->u.poll_first) prio |= IORING_RECVSEND_POLL_FIRST;
+#endif
+#ifdef IORING_RECV_MULTISHOT
+    if (r->u.multishot_recv && sl->rx_promoted) {
+        sqe->ioprio = (uint16_t)(prio | IORING_RECV_MULTISHOT);
+        sqe->len = 0;
+        sl->rx_multishot = 1;
+    } else
+#endif
+    {
+        sqe->ioprio = prio;
+        sqe->len = (uint32_t)r->rx_buf_size;
+        sl->rx_multishot = 0;
+    }
+    sqe->user_data = ior_pack_ud(IOR_UD_RECV, (uint32_t)slot, gen);
+}
+
 static int ior_u_arm_recv(ior_ring *r, int32_t slot, uint32_t gen) {
     ior_posix_slot *sl = &r->slots[slot];
     if (sl->rx_in_flight) return 1;
     uint32_t t = 0;
     if (!ior_u_reserve_sqes(&r->u, 1, &t)) return 0;
     struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
-    sqe->opcode = IORING_OP_RECV;
-    sqe->flags = IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT;
-    sqe->fd = slot;
-    sqe->buf_group = 0;
-#ifdef IORING_RECV_MULTISHOT
-    if (r->u.multishot_recv) {
-        sqe->ioprio = IORING_RECV_MULTISHOT;
-        sqe->len = 0;
-        sl->rx_multishot = 1;
-    } else
-#endif
-    {
-        sqe->len = (uint32_t)r->rx_buf_size;
-        sl->rx_multishot = 0;
-    }
-    sqe->user_data = ior_pack_ud(IOR_UD_RECV, (uint32_t)slot, gen);
+    ior_u_fill_recv_sqe(r, sqe, slot, gen);
     ior_u_commit(&r->u, t + 1);
     sl->rx_in_flight = 1;
     sl->recv_rearm = 0;
@@ -2489,8 +3070,9 @@ static int ior_u_arm_close(ior_ring *r, int32_t slot, uint32_t gen, uint8_t emit
 static int ior_u_submit_tx_now(ior_ring *r, int32_t slot) {
     ior_posix_slot *sl = &r->slots[slot];
     uint8_t after = sl->tx_after;
-    /* RECV_MULTISHOT-safe 3-SQE linked SEND -> ASYNC_CANCEL(HARDLINK|CQE_SKIP) -> CLOSE (verified by io_ring.tla!). */
-    if (sl->tx_off == 0 && sl->tx_len <= 16384 && sl->tx_sp_qn == 0 && sl->tx_q_len == 0 &&
+    /* RECV_MULTISHOT-safe 3-SQE linked SEND -> ASYNC_CANCEL(HARDLINK|CQE_SKIP) -> CLOSE (verified by io_ring.tla!).
+       kTLS sockets (`sl->ktls_tx`) take the standalone `MSG_NOSIGNAL` path (no `MSG_WAITALL` on `tls_sw_sendmsg`). */
+    if (!sl->ktls_tx && sl->tx_off == 0 && sl->tx_len <= 16384 && sl->tx_sp_qn == 0 && sl->tx_q_len == 0 &&
         after == IOR_AFTER_CLOSE && sl->rx_in_flight) {
         uint32_t t = 0;
         if (!ior_u_reserve_sqes(&r->u, 3, &t)) return 0;
@@ -2527,7 +3109,7 @@ static int ior_u_submit_tx_now(ior_ring *r, int32_t slot) {
         ior_u_commit(&r->u, t + 3);
         return 1;
     }
-    int can_link = (sl->tx_off == 0 && sl->tx_len <= 16384 && sl->tx_sp_qn == 0 && sl->tx_q_len == 0 &&
+    int can_link = (!sl->ktls_tx && sl->tx_off == 0 && sl->tx_len <= 16384 && sl->tx_sp_qn == 0 && sl->tx_q_len == 0 &&
                     !sl->rx_in_flight && (after == IOR_AFTER_RECV || after == IOR_AFTER_CLOSE));
     if (can_link) {
         uint32_t t = 0;
@@ -2543,22 +3125,7 @@ static int ior_u_submit_tx_now(ior_ring *r, int32_t slot) {
 
         struct io_uring_sqe *s2 = ior_u_at(&r->u, t + 1);
         if (after == IOR_AFTER_RECV) {
-            s2->opcode = IORING_OP_RECV;
-            s2->flags = IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT;
-            s2->fd = slot;
-            s2->buf_group = 0;
-#ifdef IORING_RECV_MULTISHOT
-            if (r->u.multishot_recv) {
-                s2->ioprio = IORING_RECV_MULTISHOT;
-                s2->len = 0;
-                sl->rx_multishot = 1;
-            } else
-#endif
-            {
-                s2->len = (uint32_t)r->rx_buf_size;
-                sl->rx_multishot = 0;
-            }
-            s2->user_data = ior_pack_ud(IOR_UD_RECV, (uint32_t)slot, sl->gen);
+            ior_u_fill_recv_sqe(r, s2, slot, sl->gen);
             sl->rx_in_flight = 1;
         } else {
             sl->state = IOR_SLOT_CLOSING;
@@ -2675,39 +3242,27 @@ static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
         close(fd);
         return 0;
     }
-    /* Auto-raise soft RLIMIT_NOFILE up to min(rlim_max, max_slots + 1024) so stock Linux
-       ulimit -Sn=1024 does not trigger -EMFILE in IORING_REGISTER_FILES and silently
-       downgrade io_uring to epoll! Clamp local `max_slots` (deferring `r->max_slots` update
-       until `ior_u_init` succeeds so epoll fallback keeps original slot capacity!). */
+    /* `ior_raise_nofile` already raised soft RLIMIT_NOFILE before `ior_u_init`; clamp local
+       `max_slots` if the hard limit still caps `IORING_REGISTER_FILES` (deferring `r->max_slots`
+       update until `ior_u_init` succeeds so epoll fallback keeps original slot capacity!). */
     int32_t clamped_slots = 0;
     {
         struct rlimit rl;
-        if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-            rlim_t want = (rlim_t)max_slots + 1024u;
-            if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want &&
-                (rl.rlim_max == RLIM_INFINITY || rl.rlim_cur < rl.rlim_max)) {
-                rlim_t target = (rl.rlim_max == RLIM_INFINITY || want <= rl.rlim_max) ? want : rl.rlim_max;
-                struct rlimit nrl;
-                nrl.rlim_cur = target;
-                nrl.rlim_max = rl.rlim_max;
-                if (setrlimit(RLIMIT_NOFILE, &nrl) == 0) rl.rlim_cur = target;
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (rlim_t)max_slots >= rl.rlim_cur) {
+            if (rl.rlim_cur <= 16u) {
+                munmap(sqes, sqes_sz);
+                if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz);
+                munmap(sq_ptr, sring_sz);
+                close(fd);
+                return 0;
             }
-            if (rl.rlim_cur != RLIM_INFINITY && (rlim_t)max_slots >= rl.rlim_cur) {
-                if (rl.rlim_cur <= 16u) {
-                    munmap(sqes, sqes_sz);
-                    if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz);
-                    munmap(sq_ptr, sring_sz);
-                    close(fd);
-                    return 0;
-                }
-                int32_t clamped = (rl.rlim_cur > 64u) ? (int32_t)(rl.rlim_cur - 64u) : (int32_t)(rl.rlim_cur - 1u);
-                if (clamped < 16) clamped = (int32_t)(rl.rlim_cur - 1u);
-                if (clamped < max_slots) {
-                    fprintf(stderr, "io_ring: RLIMIT_NOFILE soft=%llu caps IORING_REGISTER_FILES %d->%d (raise ulimit -n)\n",
-                            (unsigned long long)rl.rlim_cur, max_slots, clamped);
-                    max_slots = clamped;
-                    clamped_slots = clamped;
-                }
+            int32_t clamped = (rl.rlim_cur > 64u) ? (int32_t)(rl.rlim_cur - 64u) : (int32_t)(rl.rlim_cur - 1u);
+            if (clamped < 16) clamped = (int32_t)(rl.rlim_cur - 1u);
+            if (clamped < max_slots) {
+                fprintf(stderr, "io_ring: RLIMIT_NOFILE soft=%llu caps IORING_REGISTER_FILES %d->%d (raise ulimit -n)\n",
+                        (unsigned long long)rl.rlim_cur, max_slots, clamped);
+                max_slots = clamped;
+                clamped_slots = clamped;
             }
         }
     }
@@ -2804,6 +3359,11 @@ static int ior_u_init(ior_ring *r, int32_t max_slots, int32_t rx_bufs) {
 #else
     u->multishot_recv = 0;
 #endif
+#ifdef IORING_RECVSEND_POLL_FIRST
+    u->poll_first = 1;
+#else
+    u->poll_first = 0;
+#endif
     u->cq_head = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.head);
     u->cq_tail = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.tail);
     u->cq_mask = (uint32_t *)((uint8_t *)cq_ptr + p.cq_off.ring_mask);
@@ -2848,6 +3408,22 @@ static int32_t ior_round_pow2(int64_t n) {
     return p;
 }
 
+#ifdef __linux__
+static void ior_raise_nofile(int32_t max_slots) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    rlim_t want = (rlim_t)max_slots + 2048u;
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want &&
+        (rl.rlim_max == RLIM_INFINITY || rl.rlim_cur < rl.rlim_max)) {
+        rlim_t target = (rl.rlim_max == RLIM_INFINITY || want <= rl.rlim_max) ? want : rl.rlim_max;
+        struct rlimit nrl;
+        nrl.rlim_cur = target;
+        nrl.rlim_max = rl.rlim_max;
+        (void)setrlimit(RLIMIT_NOFILE, &nrl);
+    }
+}
+#endif
+
 int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_size) {
     pthread_mutex_lock(&ior_mu);
     signal(SIGPIPE, SIG_IGN);
@@ -2856,6 +3432,9 @@ int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_si
     if (ridx < 0) { pthread_mutex_unlock(&ior_mu); return -1; }
     if (max_slots < 16) max_slots = 16;
     if (max_slots > IOR_MAX_SLOTS) max_slots = IOR_MAX_SLOTS;
+#ifdef __linux__
+    ior_raise_nofile((int32_t)max_slots);
+#endif
     int32_t p2_bufs = ior_round_pow2(rx_bufs < 64 ? 64 : rx_bufs);
     if (rx_buf_size < 2048) rx_buf_size = 2048;
     if (rx_buf_size > 262144) rx_buf_size = 262144;
@@ -2864,6 +3443,8 @@ int64_t goose_ior_ring_new(int64_t max_slots, int64_t rx_bufs, int64_t rx_buf_si
     ior_ring *r = (ior_ring *)calloc(1, sizeof(ior_ring));
     if (!r) { pthread_mutex_unlock(&ior_mu); return -1; }
     r->listen_fd = -1;
+    for (int li = 0; li < IOR_MAX_LISTENERS - 1; li++) r->extra_listen_fds[li] = -1;
+    r->n_extra_listeners = 0;
     r->tx_q_max = IOR_DEFAULT_TX_CAP;
     r->wake_fd = -1;
     r->wake_wfd = -1;
@@ -2961,6 +3542,9 @@ void goose_ior_ring_free(int64_t h) {
     if (r->epfd >= 0) close(r->epfd);
 #endif
     if (r->listen_fd >= 0) close(r->listen_fd);
+    for (int li = 0; li < r->n_extra_listeners; li++) {
+        if (r->extra_listen_fds[li] >= 0) close(r->extra_listen_fds[li]);
+    }
     if (r->wake_fd >= 0) close(r->wake_fd);
     if (r->wake_wfd >= 0) close(r->wake_wfd);
     for (int32_t i = 0; i < r->max_slots; i++) {
@@ -2989,17 +3573,22 @@ void goose_ior_ring_free(int64_t h) {
 static void ior_tune_tcp_sock(int s) {
     int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#if defined(__linux__) && defined(TCP_NOTSENT_LOWAT)
-    int lowat = 32768;
+#if (defined(__linux__) || defined(__APPLE__)) && defined(TCP_NOTSENT_LOWAT)
+    int lowat = 65536;
     setsockopt(s, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
 #endif
 }
 
-static int ior_register_listen(ior_ring *r, int s) {
-    r->listen_fd = s;
+static int ior_register_listen_idx(ior_ring *r, int s, int li) {
+    if (li == 0) r->listen_fd = s;
+    else if (li > 0 && li < IOR_MAX_LISTENERS) r->extra_listen_fds[li - 1] = s;
+    else return 0;
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
-        if (!ior_u_arm_accept(r)) { r->listen_fd = -1; return 0; }
+        if (!ior_u_arm_accept_idx(r, li)) {
+            if (li == 0) r->listen_fd = -1; else r->extra_listen_fds[li - 1] = -1;
+            return 0;
+        }
         return 1;
     }
 #endif
@@ -3008,17 +3597,23 @@ static int ior_register_listen(ior_ring *r, int s) {
         struct epoll_event ev;
         memset(&ev, 0, sizeof(ev));
         ev.events = EPOLLIN;
-        ev.data.u64 = ior_pack_ud(IOR_UD_ACCEPT, 0, 0);
-        if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, s, &ev) != 0) { r->listen_fd = -1; return 0; }
+        ev.data.u64 = ior_pack_ud(IOR_UD_ACCEPT, (uint32_t)li, 0);
+        if (epoll_ctl(r->epfd, EPOLL_CTL_ADD, s, &ev) != 0) {
+            if (li == 0) r->listen_fd = -1; else r->extra_listen_fds[li - 1] = -1;
+            return 0;
+        }
         return 1;
     }
 #endif
     return 1;
 }
 
-int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
-    ior_ring *r = ior_get(h);
-    if (!r || r->listen_fd >= 0 || port < 0 || port > 65535 || host.len < 0 || host.len >= 64 || (host.len > 0 && !host.data)) return -1;
+static int ior_register_listen(ior_ring *r, int s) {
+    return ior_register_listen_idx(r, s, 0);
+}
+
+static int ior_bind_tcp_listener(ior_bytes host, int64_t port, uint8_t reuseport) {
+    if (port < 0 || port > 65535 || host.len < 0 || host.len >= 64 || (host.len > 0 && !host.data)) return -1;
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -1;
     int one = 1;
@@ -3045,6 +3640,14 @@ int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reusep
         close(s);
         return -1;
     }
+    return s;
+}
+
+int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
+    ior_ring *r = ior_get(h);
+    if (!r || r->listen_fd >= 0) return -1;
+    int s = ior_bind_tcp_listener(host, port, reuseport);
+    if (s < 0) return -1;
     if ((r->backend != IOR_BE_URING && !ior_set_nb(s)) || !ior_register_listen(r, s)) {
         close(s);
         r->listen_fd = -1;
@@ -3053,12 +3656,91 @@ int64_t goose_ior_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reusep
     return (int64_t)s;
 }
 
+/* Multi-Listener Single Worker Ring (up to 8 listeners on 1 io_ring per worker). */
+int64_t goose_ior_add_listen(int64_t h, ior_bytes host, int64_t port, uint8_t reuseport) {
+    ior_ring *r = ior_get(h);
+    if (!r) return -1;
+    if (r->listen_fd < 0) return goose_ior_listen(h, host, port, reuseport);
+    if (r->n_extra_listeners >= IOR_MAX_LISTENERS - 1) return -1;
+    int s = ior_bind_tcp_listener(host, port, reuseport);
+    if (s < 0) return -1;
+    int li = 1 + r->n_extra_listeners;
+    if ((r->backend != IOR_BE_URING && !ior_set_nb(s)) || !ior_register_listen_idx(r, s, li)) {
+        close(s);
+        return -1;
+    }
+    r->n_extra_listeners++;
+    return (int64_t)s;
+}
+
+/* Opt-in 3-insn SO_ATTACH_REUSEPORT_CBPF (SKF_AD_CPU % n_workers) for bare-metal multi-core locality. */
+uint8_t goose_ior_attach_reuseport_cbpf(int64_t fd, int64_t n_workers) {
+#if defined(__linux__) && defined(SO_ATTACH_REUSEPORT_CBPF) && defined(IOR_HAS_CBPF) && defined(SKF_AD_OFF) && defined(SKF_AD_CPU)
+    if (fd < 0 || n_workers <= 1 || n_workers > 65535) return 0;
+    struct sock_filter code[3] = {
+        { (uint16_t)(BPF_LD | BPF_W | BPF_ABS), 0, 0, (uint32_t)(SKF_AD_OFF + SKF_AD_CPU) },
+        { (uint16_t)(BPF_ALU | BPF_MOD | BPF_K), 0, 0, (uint32_t)n_workers },
+        { (uint16_t)(BPF_RET | BPF_A), 0, 0, 0 },
+    };
+    struct sock_fprog prog;
+    prog.len = 3;
+    prog.filter = code;
+    return setsockopt((int)fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &prog, sizeof(prog)) == 0 ? 1 : 0;
+#else
+    (void)fd; (void)n_workers;
+    return 0;
+#endif
+}
+
 uint8_t goose_ior_adopt_listen(int64_t h, int64_t listen_fd) {
     ior_ring *r = ior_get(h);
     if (!r || r->listen_fd >= 0 || listen_fd < 0) return 0;
     if (r->backend != IOR_BE_URING && !ior_set_nb((int)listen_fd)) return 0;
     ior_tune_tcp_sock((int)listen_fd);
     return ior_register_listen(r, (int)listen_fd) ? 1 : 0;
+}
+
+uint8_t goose_ior_stop_accept(int64_t h) {
+    ior_ring *r = ior_get(h);
+    if (!r || (r->listen_fd < 0 && r->n_extra_listeners == 0)) return 0;
+    int fds[IOR_MAX_LISTENERS];
+    fds[0] = r->listen_fd;
+    r->listen_fd = -1;
+    for (int k = 0; k < IOR_MAX_LISTENERS - 1; k++) {
+        fds[1 + k] = r->extra_listen_fds[k];
+        r->extra_listen_fds[k] = -1;
+    }
+    r->n_extra_listeners = 0;
+#ifdef IOR_HAS_URING_PROACTOR
+    r->accept_rearm_mask = 0;
+    r->accept_armed_mask = 0;
+#endif
+    for (int li = 0; li < IOR_MAX_LISTENERS; li++) {
+        int fd = fds[li];
+        if (fd < 0) continue;
+#ifdef IOR_HAS_URING_PROACTOR
+        if (r->backend == IOR_BE_URING) {
+            uint32_t t = 0;
+            if (ior_u_reserve_sqes(&r->u, 1, &t)) {
+                struct io_uring_sqe *sqe = ior_u_at(&r->u, t);
+                sqe->opcode = IORING_OP_ASYNC_CANCEL;
+                sqe->addr = ior_pack_ud(IOR_UD_ACCEPT, (uint32_t)li, 0);
+                sqe->user_data = ior_pack_ud(IOR_UD_NONE, 0, 0);
+                ior_u_commit(&r->u, t + 1);
+            }
+        }
+#endif
+#ifdef __linux__
+        if (r->backend == IOR_BE_EPOLL && r->epfd >= 0) {
+            epoll_ctl(r->epfd, EPOLL_CTL_DEL, fd, NULL);
+        }
+#endif
+        close(fd);
+    }
+#ifdef IOR_HAS_URING_PROACTOR
+    if (r->backend == IOR_BE_URING) ior_u_flush(&r->u);
+#endif
+    return 1;
 }
 
 int64_t goose_ior_local_port(int64_t h) {
@@ -3137,7 +3819,7 @@ uint8_t goose_ior_register_file_slab(int64_t h, int64_t n_bufs, int64_t buf_byte
     int64_t blk = (buf_bytes + 4095) & ~(int64_t)4095;
     if (blk > 1048576 || n_bufs * blk > IOR_TX_MAX_BYTES) return 0;
     if (r->fslab) return 1;
-    r->fslab = (uint8_t *)ior_aligned_alloc(4096, (size_t)n_bufs * (size_t)blk);
+    r->fslab = ior_alloc_fslab((size_t)n_bufs * (size_t)blk);
     r->fslab_free = (int32_t *)malloc((size_t)n_bufs * sizeof(int32_t));
     if (!r->fslab || !r->fslab_free) {
         ior_aligned_free(r->fslab); r->fslab = NULL;
@@ -3227,6 +3909,12 @@ static void ior_fb_close_slot(ior_ring *r, int32_t sidx) {
     ior_sp_q_clear(sl->tx_sp_q, &sl->tx_sp_qh, &sl->tx_sp_qn, &sl->tx_sp_q_bytes);
     if (sl->tx_q) { free(sl->tx_q); sl->tx_q = NULL; sl->tx_q_cap = 0; }
     sl->state = IOR_SLOT_FREE;
+    sl->rx_in_flight = 0;
+    sl->rx_multishot = 0;
+    sl->rx_promoted = 0;
+    sl->from_keep_fd = 0;
+    sl->ktls_rx = 0;
+    sl->ktls_tx = 0;
     sl->tx_in_flight = 0;
     sl->tx_after = IOR_AFTER_NONE;
     sl->tx_q_len = 0;
@@ -3252,6 +3940,27 @@ static void ior_fb_mod_epoll(ior_ring *r, int32_t sidx, int want_wr) {
 #endif
 }
 
+uint8_t goose_ior_set_keep_fd(int64_t h, uint8_t on) {
+    ior_ring *r = ior_get(h);
+    if (!r || r->listen_fd >= 0) return 0;
+#ifdef IOR_HAS_URING_PROACTOR
+    r->keep_fd = on ? 1u : 0u;
+    return 1;
+#else
+    (void)on;
+    return 1;
+#endif
+}
+
+uint8_t goose_ior_promote_recv(int64_t h, int64_t slot, int64_t gen) {
+    ior_ring *r = ior_get(h);
+    if (!r || slot < 0 || slot >= r->max_slots) return 0;
+    ior_posix_slot *sl = &r->slots[slot];
+    if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen) return 0;
+    sl->rx_promoted = 1;
+    return 1;
+}
+
 uint8_t goose_ior_submit_recv(int64_t h, int64_t slot, int64_t gen) {
     ior_ring *r = ior_get(h);
     if (!r || slot < 0 || slot >= r->max_slots) return 0;
@@ -3259,6 +3968,7 @@ uint8_t goose_ior_submit_recv(int64_t h, int64_t slot, int64_t gen) {
     if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen) return 0;
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
+        if (!r->keep_fd || sl->ktls_rx) sl->rx_promoted = 1;
         return ior_u_arm_recv(r, (int32_t)slot, sl->gen) ? 1 : 0;
     }
 #endif
@@ -3365,6 +4075,13 @@ uint8_t goose_ior_submit_send(int64_t h, int64_t slot, int64_t gen, ior_bytes da
 }
 
 uint8_t goose_ior_submit_send_recv(int64_t h, int64_t slot, int64_t gen, ior_bytes data) {
+    ior_ring *r = ior_get(h);
+    if (r && slot >= 0 && slot < r->max_slots &&
+        r->slots[slot].state == IOR_SLOT_ACTIVE && r->slots[slot].gen == (uint32_t)gen) {
+#ifdef IOR_HAS_URING_PROACTOR
+        if (!r->keep_fd || r->slots[slot].ktls_rx) r->slots[slot].rx_promoted = 1;
+#endif
+    }
     return ior_submit_send_common(h, slot, gen, data, IOR_AFTER_RECV);
 }
 
@@ -3465,6 +4182,81 @@ static char *ior_posix_cstr(ior_bytes b) {
     return s;
 }
 
+#if defined(POSIX_FADV_DONTNEED)
+#define IOR_FADV_SLOTS 32
+#define IOR_FADV_WINDOW (4LL * 1024LL * 1024LL)
+typedef struct {
+    int fd;
+    int64_t r_off;
+    int64_t r_bytes;
+    int64_t w_bytes;
+} ior_fadv_entry;
+static ior_fadv_entry g_ior_fadv[IOR_FADV_SLOTS];
+
+static void ior_fadv_track(int fd) {
+    if (fd <= 0) return;
+    pthread_mutex_lock(&ior_mu);
+    int free_i = -1;
+    for (int i = 0; i < IOR_FADV_SLOTS; i++) {
+        if (g_ior_fadv[i].fd == fd) { g_ior_fadv[i].r_off = 0; g_ior_fadv[i].r_bytes = 0; g_ior_fadv[i].w_bytes = 0; pthread_mutex_unlock(&ior_mu); return; }
+        if (free_i < 0 && g_ior_fadv[i].fd <= 0) free_i = i;
+    }
+    if (free_i >= 0) { g_ior_fadv[free_i].fd = fd; g_ior_fadv[free_i].r_off = 0; g_ior_fadv[free_i].r_bytes = 0; g_ior_fadv[free_i].w_bytes = 0; }
+    pthread_mutex_unlock(&ior_mu);
+}
+
+static void ior_fadv_untrack(int fd) {
+    if (fd <= 0) return;
+    pthread_mutex_lock(&ior_mu);
+    for (int i = 0; i < IOR_FADV_SLOTS; i++)
+        if (g_ior_fadv[i].fd == fd) { g_ior_fadv[i].fd = 0; g_ior_fadv[i].r_off = 0; g_ior_fadv[i].r_bytes = 0; g_ior_fadv[i].w_bytes = 0; }
+    pthread_mutex_unlock(&ior_mu);
+}
+
+static void ior_fadv_note_read(int fd, int64_t off, int64_t n) {
+    if (fd <= 0 || n <= 0) return;
+    int64_t ev_off = 0, ev_len = 0;
+    pthread_mutex_lock(&ior_mu);
+    for (int i = 0; i < IOR_FADV_SLOTS; i++) {
+        if (g_ior_fadv[i].fd != fd) continue;
+        if (g_ior_fadv[i].r_bytes == 0) g_ior_fadv[i].r_off = off;
+        else if (g_ior_fadv[i].r_off >= 0 && off != g_ior_fadv[i].r_off + g_ior_fadv[i].r_bytes) g_ior_fadv[i].r_off = -1;
+        g_ior_fadv[i].r_bytes += n;
+        if (g_ior_fadv[i].r_bytes >= IOR_FADV_WINDOW) {
+            ev_off = g_ior_fadv[i].r_off;
+            ev_len = g_ior_fadv[i].r_bytes;
+            g_ior_fadv[i].r_off = 0;
+            g_ior_fadv[i].r_bytes = 0;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&ior_mu);
+    if (ev_len > 0) (void)posix_fadvise(fd, ev_off < 0 ? (off_t)0 : (off_t)ev_off, ev_off < 0 ? (off_t)0 : (off_t)ev_len, POSIX_FADV_DONTNEED);
+}
+
+static void ior_fadv_note_write(int fd, int64_t n) {
+    if (fd <= 0 || n <= 0) return;
+    pthread_mutex_lock(&ior_mu);
+    for (int i = 0; i < IOR_FADV_SLOTS; i++)
+        if (g_ior_fadv[i].fd == fd) { g_ior_fadv[i].w_bytes += n; break; }
+    pthread_mutex_unlock(&ior_mu);
+}
+
+static void ior_fadv_after_fsync(int fd) {
+    if (fd <= 0) return;
+    int do_drop = 0;
+    pthread_mutex_lock(&ior_mu);
+    for (int i = 0; i < IOR_FADV_SLOTS; i++) {
+        if (g_ior_fadv[i].fd == fd) {
+            if (g_ior_fadv[i].w_bytes >= IOR_FADV_WINDOW) { g_ior_fadv[i].w_bytes = 0; do_drop = 1; }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ior_mu);
+    if (do_drop) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+}
+#endif
+
 int64_t goose_ior_file_open_ex(ior_bytes path, uint8_t direct, uint8_t create) {
     char *p = ior_posix_cstr(path);
     if (!p) return -1;
@@ -3483,9 +4275,16 @@ int64_t goose_ior_file_open_ex(ior_bytes path, uint8_t direct, uint8_t create) {
         actual_direct = 0u;
         fd = open(p, base, 0644);
     }
+#elif defined(__APPLE__) && defined(F_NOCACHE)
+    if (fd >= 0 && direct) {
+        if (fcntl(fd, F_NOCACHE, 1) == 0) actual_direct = 1u;
+    }
 #endif
     free(p);
     if (fd < 0) return -1;
+#if defined(POSIX_FADV_DONTNEED)
+    if (direct && !actual_direct) ior_fadv_track(fd);
+#endif
     return (int64_t)(((uint64_t)(uint32_t)fd) | (actual_direct ? (1ULL << 48) : 0ULL));
 }
 
@@ -3553,6 +4352,9 @@ uint8_t goose_ior_register_file_fd(int64_t h, int64_t fd) {
 
 void goose_ior_file_close(int64_t fd) {
     if (fd >= 0 && fd <= INT_MAX) {
+#if defined(POSIX_FADV_DONTNEED)
+        ior_fadv_untrack((int)fd);
+#endif
 #ifdef IOR_HAS_URING_PROACTOR
         pthread_mutex_lock(&ior_mu);
         for (int ri = 0; ri < IOR_MAX_RINGS; ri++) {
@@ -3595,6 +4397,7 @@ uint8_t goose_ior_dir_fsync(ior_bytes dir_path) {
 
 #ifdef IOR_HAS_URING_PROACTOR
 static struct io_uring_sqe *ior_u_alloc_fop(ior_ring *r, uint8_t kind, int64_t tag,
+                                            int fd, int64_t off,
                                             int32_t bid, void *wbuf, uint32_t *out_t) {
     int fslot = -1;
     for (int i = 0; i < IOR_MAX_FILEOPS; i++) if (!r->file_ops[i].active) { fslot = i; break; }
@@ -3603,6 +4406,8 @@ static struct io_uring_sqe *ior_u_alloc_fop(ior_ring *r, uint8_t kind, int64_t t
     r->file_ops[fslot].active = 1;
     r->file_ops[fslot].kind = kind;
     r->file_ops[fslot].tag = tag;
+    r->file_ops[fslot].fd = fd;
+    r->file_ops[fslot].off = off;
     r->file_ops[fslot].buf_id = bid;
     r->file_ops[fslot].wbuf = wbuf;
     struct io_uring_sqe *sqe = ior_u_at(&r->u, *out_t);
@@ -3630,7 +4435,7 @@ uint8_t goose_ior_submit_file_read(int64_t h, int64_t fd, int64_t offset, int64_
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
         uint32_t t = 0;
-        struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_READ, tag, bid, NULL, &t);
+        struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_READ, tag, (int)fd, offset, bid, NULL, &t);
         if (!sqe) { ior_rx_free_local(r, bid); return 0; }
         if (fid >= 0 && r->fslab_registered) {
             sqe->opcode = IORING_OP_READ_FIXED;
@@ -3669,6 +4474,9 @@ uint8_t goose_ior_submit_file_read(int64_t h, int64_t fd, int64_t offset, int64_
         ior_rx_free_local(r, bid);
         ior_q_push(r, IOR_EV_FILE_READ, tag, 0, -1, res);
     } else {
+#if defined(POSIX_FADV_DONTNEED)
+        ior_fadv_note_read((int)fd, offset, res);
+#endif
         ior_q_push(r, IOR_EV_FILE_READ, tag, 0, bid, res);
     }
     return 1;
@@ -3694,12 +4502,12 @@ static uint8_t ior_posix_submit_file_write_impl(int64_t h, int64_t fd, int64_t o
         if (!wbuf) return 0;
         owned_wbuf = wbuf;
     }
-    memcpy(wbuf, data.data, (size_t)data.len);
+    ior_stage_write_buf(wbuf, data.data, (size_t)data.len);
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
         uint32_t t = 0;
         if (!do_fsync) {
-            struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_WRITE, write_tag, bid, owned_wbuf, &t);
+            struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_WRITE, write_tag, (int)fd, offset, bid, owned_wbuf, &t);
             if (!sqe) {
                 if (bid >= 0) ior_rx_free_local(r, bid);
                 else ior_aligned_free(owned_wbuf);
@@ -3738,11 +4546,15 @@ static uint8_t ior_posix_submit_file_write_impl(int64_t h, int64_t fd, int64_t o
         r->file_ops[f0].active = 1;
         r->file_ops[f0].kind = IOR_FOP_WRITE;
         r->file_ops[f0].tag = write_tag;
+        r->file_ops[f0].fd = (int)fd;
+        r->file_ops[f0].off = offset;
         r->file_ops[f0].buf_id = bid;
         r->file_ops[f0].wbuf = owned_wbuf;
         r->file_ops[f1].active = 1;
         r->file_ops[f1].kind = IOR_FOP_FSYNC;
         r->file_ops[f1].tag = fsync_tag;
+        r->file_ops[f1].fd = (int)fd;
+        r->file_ops[f1].off = 0;
         r->file_ops[f1].buf_id = -1;
         r->file_ops[f1].wbuf = NULL;
 
@@ -3793,6 +4605,9 @@ static uint8_t ior_posix_submit_file_write_impl(int64_t h, int64_t fd, int64_t o
         total += (int64_t)nw;
     }
     int64_t wres = err_res < 0 ? err_res : total;
+#if defined(POSIX_FADV_DONTNEED)
+    if (wres > 0) ior_fadv_note_write((int)fd, wres);
+#endif
     if (bid >= 0) ior_rx_free_local(r, bid);
     else ior_aligned_free(owned_wbuf);
     ior_q_push(r, IOR_EV_FILE_WRITE, write_tag, 0, -1, wres);
@@ -3807,6 +4622,9 @@ static uint8_t ior_posix_submit_file_write_impl(int64_t h, int64_t fd, int64_t o
             do { rc = fsync((int)fd); } while (rc < 0 && errno == EINTR);
 #endif
             fres = rc < 0 ? -(int64_t)errno : 0;
+#if defined(POSIX_FADV_DONTNEED)
+            if (rc == 0) ior_fadv_after_fsync((int)fd);
+#endif
         }
         ior_q_push(r, IOR_EV_FILE_FSYNC, fsync_tag, 0, -1, fres);
     }
@@ -3828,7 +4646,7 @@ uint8_t goose_ior_submit_file_fsync(int64_t h, int64_t fd, uint8_t datasync, int
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
         uint32_t t = 0;
-        struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_FSYNC, tag, -1, NULL, &t);
+        struct io_uring_sqe *sqe = ior_u_alloc_fop(r, IOR_FOP_FSYNC, tag, (int)fd, 0, -1, NULL, &t);
         if (!sqe) return 0;
         sqe->opcode = IORING_OP_FSYNC;
         if (r->fixed_disk_slot >= 0 && (int)fd == r->fixed_disk_fd) {
@@ -3848,6 +4666,9 @@ uint8_t goose_ior_submit_file_fsync(int64_t h, int64_t fd, uint8_t datasync, int
 #else
     (void)datasync;
     do { rc = fsync((int)fd); } while (rc < 0 && errno == EINTR);
+#endif
+#if defined(POSIX_FADV_DONTNEED)
+    if (rc == 0) ior_fadv_after_fsync((int)fd);
 #endif
     ior_q_push(r, IOR_EV_FILE_FSYNC, tag, 0, -1, rc < 0 ? -(int64_t)errno : 0);
     return 1;
@@ -3904,6 +4725,61 @@ int64_t goose_ior_backend(int64_t h) {
     return r ? r->backend : 0;
 }
 
+/* Handles `-EIO` on a kTLS-RX socket by inspecting `TLS_GET_RECORD_TYPE` via `recvmsg`.
+   Returns: 1 = benign record consumed (re-arm recv), 2 = `IOR_EV_TLS_CTRL` emitted (caller handles rekey/GOAWAY), 0 = close. */
+static int ior_handle_ktls_eio(ior_ring *r, int32_t slot, ior_posix_slot *sl,
+                               gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev_gens,
+                               gs_rref ev_aux, gs_rref ev_lens, int64_t *nev) {
+    (void)r;
+#if defined(__linux__) && defined(IOR_HAS_KTLS) && defined(SOL_TLS) && defined(TLS_GET_RECORD_TYPE)
+    if (!sl->ktls_rx || sl->fd < 0) return 0;
+    uint8_t buf[256];
+    char cbuf[CMSG_SPACE(sizeof(uint8_t))];
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = sizeof(buf);
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    ssize_t n = recvmsg(sl->fd, &msg, MSG_DONTWAIT);
+    if (n <= 0) return 0;
+    uint8_t rec_type = 0;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+        if (cm->cmsg_level == SOL_TLS && cm->cmsg_type == TLS_GET_RECORD_TYPE &&
+            cm->cmsg_len >= CMSG_LEN(sizeof(uint8_t))) {
+            rec_type = *(const uint8_t *)CMSG_DATA(cm);
+            break;
+        }
+    }
+    if (rec_type == 21u) {
+        /* TLS Alert (e.g. close_notify 01 00): clean EOF close. */
+        return 0;
+    }
+    if (rec_type == 22u && n >= 1) {
+        /* TLS Handshake post-handshake control message: 0x04 NewSessionTicket (benign), 0x18 KeyUpdate. */
+        if (buf[0] == 0x04u) return 1;
+        /* Strict RFC 8446 §4.6.3 KeyUpdate framing: type=0x18, length=0x000001, update_requested in {0, 1}. */
+        if (buf[0] == 0x18u && n == 5 && buf[1] == 0u && buf[2] == 0u && buf[3] == 1u &&
+            (buf[4] == 0u || buf[4] == 1u)) {
+            int64_t req_upd = (int64_t)buf[4];
+            ior_push_i64(ev_kinds, IOR_EV_TLS_CTRL);
+            ior_push_i64(ev_slots, slot);
+            ior_push_i64(ev_gens, sl->gen);
+            ior_push_i64(ev_aux, 22);
+            ior_push_i64(ev_lens, (0x18 << 8) | req_upd);
+            (*nev)++;
+            return 2;
+        }
+    }
+#else
+    (void)slot; (void)sl; (void)ev_kinds; (void)ev_slots; (void)ev_gens; (void)ev_aux; (void)ev_lens; (void)nev;
+#endif
+    return 0;
+}
+
 static void ior_fire_expired_timers(ior_ring *r, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev_gens,
                                     gs_rref ev_aux, gs_rref ev_lens, int64_t *nev, int *tmo) {
     uint64_t now = ior_now_ms();
@@ -3947,7 +4823,10 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
     if (r->backend == IOR_BE_URING) {
         ior_uring_hw *u = &r->u;
         ior_u_pbuf_flush(u);
-        if (r->accept_rearm && !r->accept_armed) ior_u_arm_accept(r);
+        uint8_t need_rearm = (uint8_t)(r->accept_rearm_mask & (uint8_t)(~r->accept_armed_mask));
+        for (int li = 0; need_rearm && li < IOR_MAX_LISTENERS; li++) {
+            if (need_rearm & (uint8_t)(1u << li)) (void)ior_u_arm_accept_idx(r, li);
+        }
         int32_t tmp_rearm[1024];
         if (r->any_close_rearm) {
             int ovf = r->close_rearm_ovf;
@@ -4040,25 +4919,61 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
             int32_t slot = (int32_t)((cqe.user_data >> 4) & 0xFFFFFFu);
             uint64_t gen = cqe.user_data >> 28;
             if (op == IOR_UD_ACCEPT) {
+                int li = (slot >= 0 && slot < IOR_MAX_LISTENERS) ? slot : 0;
+                uint8_t lbit = (uint8_t)(1u << li);
                 if (!(cqe.flags & IORING_CQE_F_MORE)) {
-                    r->accept_armed = 0;
+                    r->accept_armed_mask &= (uint8_t)(~lbit);
                     if (cqe.res == -EBADF || cqe.res == -EINVAL || cqe.res == -ECANCELED) {
-                        r->accept_rearm = 0; /* fatal listener error; do not spin */
+                        r->accept_rearm_mask &= (uint8_t)(~lbit); /* fatal listener error; do not spin */
                     } else if (cqe.res == -ENFILE || cqe.res == -EMFILE || cqe.res == -ENOSPC || cqe.res == -EAGAIN) {
-                        r->accept_rearm = 1; /* defer until next close/wait instead of spinning */
+                        r->accept_rearm_mask |= lbit; /* defer until next close/wait instead of spinning */
                     } else {
-                        ior_u_arm_accept(r);
+                        ior_u_arm_accept_idx(r, li);
                     }
                 }
-                if (cqe.res >= 0 && cqe.res < r->max_slots) {
-                    int32_t didx = cqe.res;
+                if (r->keep_fd && cqe.res >= 0) {
+                    int cfd = cqe.res;
+                    int32_t didx = -1;
+                    while (r->slot_free_top > 0) {
+                        int32_t cand = r->slot_free[--r->slot_free_top];
+                        if (cand >= 0 && cand < r->max_slots && cand != r->fixed_disk_slot &&
+                            r->slots[cand].state == IOR_SLOT_FREE) {
+                            didx = cand;
+                            break;
+                        }
+                    }
+                    if (didx < 0) {
+                        int32_t lim = r->alloc_range_set ? r->connect_slot_base : r->max_slots;
+                        for (int32_t si = 0; si < lim; si++) {
+                            if (si != r->fixed_disk_slot && r->slots[si].state == IOR_SLOT_FREE) {
+                                didx = si;
+                                break;
+                            }
+                        }
+                    }
+                    if (didx < 0) { close(cfd); continue; }
+                    (void)ior_set_nb(cfd);
+                    struct io_uring_files_update up;
+                    memset(&up, 0, sizeof(up));
+                    up.offset = (uint32_t)didx;
+                    up.fds = (uint64_t)(uintptr_t)&cfd;
+                    if (syscall(__NR_io_uring_register, r->u.ring_fd, IORING_REGISTER_FILES_UPDATE, &up, 1) < 0) {
+                        close(cfd);
+                        if (r->slot_free_top < r->max_slots) r->slot_free[r->slot_free_top++] = didx;
+                        continue;
+                    }
                     ior_posix_slot *sl = &r->slots[didx];
                     if (sl->state == IOR_SLOT_FREE) r->active_slots++;
-                    sl->fd = -1;
+                    sl->fd = cfd;
                     sl->state = IOR_SLOT_ACTIVE;
                     r->next_gen = (r->next_gen >= 0x7FFFFFFEu) ? 1u : (r->next_gen + 1u);
                     sl->gen = r->next_gen;
                     sl->rx_in_flight = 0;
+                    sl->rx_multishot = 0;
+                    sl->rx_promoted = 0;
+                    sl->from_keep_fd = 1;
+                    sl->ktls_rx = 0;
+                    sl->ktls_tx = 0;
                     sl->tx_in_flight = 0;
                     sl->tx_linked = 0;
                     sl->tx_after = IOR_AFTER_NONE;
@@ -4075,7 +4990,39 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                     ior_push_i64(ev_slots, didx);
                     ior_push_i64(ev_gens, sl->gen);
                     ior_push_i64(ev_aux, didx);
-                    ior_push_i64(ev_lens, 0);
+                    ior_push_i64(ev_lens, (int64_t)li);
+                    nev++;
+                } else if (!r->keep_fd && cqe.res >= 0 && cqe.res < r->max_slots) {
+                    int32_t didx = cqe.res;
+                    ior_posix_slot *sl = &r->slots[didx];
+                    if (sl->state == IOR_SLOT_FREE) r->active_slots++;
+                    sl->fd = -1;
+                    sl->state = IOR_SLOT_ACTIVE;
+                    r->next_gen = (r->next_gen >= 0x7FFFFFFEu) ? 1u : (r->next_gen + 1u);
+                    sl->gen = r->next_gen;
+                    sl->rx_in_flight = 0;
+                    sl->rx_multishot = 0;
+                    sl->rx_promoted = 0;
+                    sl->from_keep_fd = 0;
+                    sl->ktls_rx = 0;
+                    sl->ktls_tx = 0;
+                    sl->tx_in_flight = 0;
+                    sl->tx_linked = 0;
+                    sl->tx_after = IOR_AFTER_NONE;
+                    sl->tx_q_len = 0;
+                    sl->tx_q_has_after = 0;
+                    sl->close_pending = 0;
+                    sl->emit_close = 0;
+                    sl->recv_rearm = 0;
+                    if (!ior_u_arm_recv(r, didx, sl->gen)) {
+                        ior_u_arm_close(r, didx, sl->gen, 0);
+                        continue;
+                    }
+                    ior_push_i64(ev_kinds, IOR_EV_ACCEPT);
+                    ior_push_i64(ev_slots, didx);
+                    ior_push_i64(ev_gens, sl->gen);
+                    ior_push_i64(ev_aux, didx);
+                    ior_push_i64(ev_lens, (int64_t)li);
                     nev++;
                 }
             } else if (op == IOR_UD_RECV) {
@@ -4101,15 +5048,23 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                     nev++;
                 } else {
                     if (has_buf) ior_u_pbuf_push(r, (uint16_t)bid);
-                    if (cqe.res == -EINVAL && sl->rx_multishot) {
-                        r->u.multishot_recv = 0;
-                        sl->rx_multishot = 0;
+                    if (cqe.res == -EINVAL && (sl->rx_multishot || r->u.poll_first)) {
+                        if (r->u.poll_first) r->u.poll_first = 0;
+                        else { r->u.multishot_recv = 0; sl->rx_multishot = 0; }
                         sl->recv_rearm = 1;
                         ior_push_recv_rearm(r, slot);
                     } else if (cqe.res == -ENOBUFS) {
                         r->st_enobufs++;
                         sl->recv_rearm = 1;
                         ior_push_recv_rearm(r, slot);
+                    } else if (cqe.res == -EIO && sl->ktls_rx) {
+                        int krc = ior_handle_ktls_eio(r, slot, sl, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev);
+                        if (krc == 1) {
+                            sl->recv_rearm = 1;
+                            ior_push_recv_rearm(r, slot);
+                        } else if (krc == 0) {
+                            ior_u_arm_close(r, slot, sl->gen, 1);
+                        }
                     } else if (cqe.res != -ECANCELED) {
                         ior_u_arm_close(r, slot, sl->gen, 1);
                     }
@@ -4208,11 +5163,20 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                     ior_posix_tx_release(r, &r->slots[slot]);
                     ior_sp_q_clear(r->slots[slot].tx_sp_q, &r->slots[slot].tx_sp_qh, &r->slots[slot].tx_sp_qn, &r->slots[slot].tx_sp_q_bytes);
                     if (r->slots[slot].tx_q) { free(r->slots[slot].tx_q); r->slots[slot].tx_q = NULL; r->slots[slot].tx_q_cap = 0; r->slots[slot].tx_q_len = 0; }
+                    uint8_t was_kfd = r->slots[slot].from_keep_fd;
                     r->slots[slot].state = IOR_SLOT_FREE;
                     r->slots[slot].rx_in_flight = 0;
+                    r->slots[slot].rx_multishot = 0;
+                    r->slots[slot].rx_promoted = 0;
+                    r->slots[slot].from_keep_fd = 0;
+                    r->slots[slot].ktls_rx = 0;
+                    r->slots[slot].ktls_tx = 0;
                     r->slots[slot].tx_in_flight = 0;
                     r->slots[slot].close_pending = 0;
                     r->slots[slot].emit_close = 0;
+                    if (was_kfd && r->slot_free_top < r->max_slots) {
+                        r->slot_free[r->slot_free_top++] = slot;
+                    }
                     if (emit_ev) {
                         ior_push_i64(ev_kinds, IOR_EV_CLOSE);
                         ior_push_i64(ev_slots, slot);
@@ -4239,12 +5203,21 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
             } else if (op == IOR_UD_FILE) {
                 if (slot >= 0 && slot < IOR_MAX_FILEOPS && r->file_ops[slot].active) {
                     int64_t ftag = r->file_ops[slot].tag;
+                    int64_t foff = r->file_ops[slot].off;
+                    int ffd = r->file_ops[slot].fd;
                     int32_t bid = r->file_ops[slot].buf_id;
                     uint8_t fkind = r->file_ops[slot].kind;
                     void *wbuf = r->file_ops[slot].wbuf;
                     r->file_ops[slot].active = 0;
                     r->file_ops[slot].wbuf = NULL;
                     if (wbuf) ior_aligned_free(wbuf);
+#if defined(POSIX_FADV_DONTNEED)
+                    if (fkind == IOR_FOP_READ && cqe.res > 0) ior_fadv_note_read(ffd, foff, (int64_t)cqe.res);
+                    else if (fkind == IOR_FOP_WRITE && cqe.res > 0) ior_fadv_note_write(ffd, (int64_t)cqe.res);
+                    else if (fkind == IOR_FOP_FSYNC && cqe.res == 0) ior_fadv_after_fsync(ffd);
+#else
+                    (void)foff; (void)ffd;
+#endif
                     if (fkind == IOR_FOP_WRITE && bid >= IOR_FSLAB_BID_BASE) {
                         ior_rx_free_local(r, bid);
                         bid = -1;
@@ -4312,8 +5285,12 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                 ior_push_i64(ev_lens, 0);
                 nev++;
             } else if (op == IOR_UD_ACCEPT) {
+                int li = (slot >= 0 && slot < IOR_MAX_LISTENERS) ? slot : 0;
+                int lfd = (li == 0) ? r->listen_fd
+                          : (li <= r->n_extra_listeners ? r->extra_listen_fds[li - 1] : -1);
+                if (lfd < 0) continue;
                 for (;;) {
-                    int cfd = accept4(r->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
                     if (cfd < 0) break;
                     if (r->slot_free_top <= 0) { close(cfd); break; }
                     int32_t sidx = r->slot_free[--r->slot_free_top];
@@ -4322,6 +5299,8 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                     sl->fd = cfd;
                     sl->state = IOR_SLOT_ACTIVE;
                     sl->gen = ++r->next_gen;
+                    sl->rx_in_flight = 0; sl->rx_multishot = 0; sl->rx_promoted = 0;
+                    sl->from_keep_fd = 0; sl->ktls_rx = 0; sl->ktls_tx = 0;
                     sl->tx_in_flight = 0;
                     sl->tx_after = IOR_AFTER_NONE;
                     sl->want_write = 0;
@@ -4337,7 +5316,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                     ior_push_i64(ev_slots, sidx);
                     ior_push_i64(ev_gens, sl->gen);
                     ior_push_i64(ev_aux, cfd);
-                    ior_push_i64(ev_lens, 0);
+                    ior_push_i64(ev_lens, (int64_t)li);
                     nev++;
                 }
             } else if (op == IOR_UD_RECV && slot >= 0 && slot < r->max_slots) {
@@ -4400,7 +5379,19 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                         nev++;
                     } else {
                         ior_rx_free_local(r, bid);
-                        if (nr == 0 || !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                        if (nr < 0 && errno == EIO && sl->ktls_rx) {
+                            int krc = ior_handle_ktls_eio(r, slot, sl, ev_kinds, ev_slots, ev_gens, ev_aux, ev_lens, &nev);
+                            if (krc == 0) {
+                                uint32_t g = sl->gen;
+                                ior_fb_close_slot(r, slot);
+                                ior_push_i64(ev_kinds, IOR_EV_CLOSE);
+                                ior_push_i64(ev_slots, slot);
+                                ior_push_i64(ev_gens, g);
+                                ior_push_i64(ev_aux, 0);
+                                ior_push_i64(ev_lens, 0);
+                                nev++;
+                            }
+                        } else if (nr == 0 || !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
                             uint32_t g = sl->gen;
                             ior_fb_close_slot(r, slot);
                             ior_push_i64(ev_kinds, IOR_EV_CLOSE);
@@ -4420,7 +5411,7 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
 #endif
 
     /* Generic POSIX `poll()` fallback (macOS / BSD) with cached pollfd/map arrays. */
-    int32_t cap_p = r->max_slots + 2;
+    int32_t cap_p = r->max_slots + 1 + IOR_MAX_LISTENERS;
     if (r->poll_cap < cap_p) {
         struct pollfd *npf = (struct pollfd *)realloc(r->poll_fds, (size_t)cap_p * sizeof(struct pollfd));
         int32_t *npm = (int32_t *)realloc(r->poll_map, (size_t)cap_p * sizeof(int32_t));
@@ -4437,7 +5428,13 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
     int32_t *pmap = r->poll_map;
     int np = 0;
     if (r->wake_fd >= 0) { pfds[np].fd = r->wake_fd; pfds[np].events = POLLIN; pfds[np].revents = 0; pmap[np++] = -2; }
-    if (r->listen_fd >= 0) { pfds[np].fd = r->listen_fd; pfds[np].events = POLLIN; pfds[np].revents = 0; pmap[np++] = -1; }
+    if (r->listen_fd >= 0) { pfds[np].fd = r->listen_fd; pfds[np].events = POLLIN; pfds[np].revents = 0; pmap[np++] = -10; }
+    for (int li = 0; li < r->n_extra_listeners; li++) {
+        if (r->extra_listen_fds[li] >= 0) {
+            pfds[np].fd = r->extra_listen_fds[li]; pfds[np].events = POLLIN; pfds[np].revents = 0;
+            pmap[np++] = -11 - li;
+        }
+    }
     for (int32_t s = 0; s < r->max_slots; s++) {
         if (r->slots[s].state == IOR_SLOT_ACTIVE && r->slots[s].fd >= 0) {
             pfds[np].fd = r->slots[s].fd;
@@ -4462,9 +5459,13 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
             ior_push_i64(ev_kinds, IOR_EV_WAKE);
             ior_push_i64(ev_slots, -1); ior_push_i64(ev_gens, 0); ior_push_i64(ev_aux, 0); ior_push_i64(ev_lens, 0);
             nev++;
-        } else if (tag == -1) {
+        } else if (tag <= -10) {
+            int li = -10 - tag;
+            int lfd = (li == 0) ? r->listen_fd
+                      : (li > 0 && li <= r->n_extra_listeners ? r->extra_listen_fds[li - 1] : -1);
+            if (lfd < 0) continue;
             for (;;) {
-                int cfd = accept(r->listen_fd, NULL, NULL);
+                int cfd = accept(lfd, NULL, NULL);
                 if (cfd < 0) break;
                 if (!ior_set_nb(cfd) || r->slot_free_top <= 0) { close(cfd); break; }
                 ior_tune_tcp_sock(cfd);
@@ -4472,10 +5473,12 @@ int64_t goose_ior_wait(int64_t h, gs_rref ev_kinds, gs_rref ev_slots, gs_rref ev
                 ior_posix_slot *sl = &r->slots[sidx];
                 r->active_slots++;
                 sl->fd = cfd; sl->state = IOR_SLOT_ACTIVE; sl->gen = ++r->next_gen;
+                sl->rx_in_flight = 0; sl->rx_multishot = 0; sl->rx_promoted = 0;
+                sl->from_keep_fd = 0; sl->ktls_rx = 0; sl->ktls_tx = 0;
                 sl->tx_in_flight = 0; sl->tx_after = IOR_AFTER_NONE; sl->want_write = 0;
                 ior_push_i64(ev_kinds, IOR_EV_ACCEPT);
                 ior_push_i64(ev_slots, sidx); ior_push_i64(ev_gens, sl->gen);
-                ior_push_i64(ev_aux, cfd); ior_push_i64(ev_lens, 0);
+                ior_push_i64(ev_aux, cfd); ior_push_i64(ev_lens, (int64_t)li);
                 nev++;
             }
         } else {
@@ -4591,8 +5594,7 @@ int64_t goose_ior_connect(int64_t h, ior_bytes host, int64_t port, int64_t timeo
     freeaddrinfo(res);
     if (cfd < 0) return -1;
 
-    int one = 1;
-    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    ior_tune_tcp_sock(cfd);
 #ifdef IOR_HAS_URING_PROACTOR
     if (r->backend == IOR_BE_URING) {
         if (r->listen_fd >= 0 && !r->alloc_range_set) { close(cfd); return -1; }
@@ -4616,6 +5618,11 @@ int64_t goose_ior_connect(int64_t h, ior_bytes host, int64_t port, int64_t timeo
         r->next_gen = (r->next_gen >= 0x7FFFFFFEu) ? 1u : (r->next_gen + 1u);
         sl->gen = r->next_gen;
         sl->rx_in_flight = 0;
+        sl->rx_multishot = 0;
+        sl->rx_promoted = 0;
+        sl->from_keep_fd = 0;
+        sl->ktls_rx = 0;
+        sl->ktls_tx = 0;
         sl->tx_in_flight = 0;
         sl->tx_linked = 0;
         sl->tx_after = IOR_AFTER_NONE;
@@ -4636,6 +5643,11 @@ int64_t goose_ior_connect(int64_t h, ior_bytes host, int64_t port, int64_t timeo
     r->next_gen = (r->next_gen >= 0x7FFFFFFEu) ? 1u : (r->next_gen + 1u);
     sl->gen = r->next_gen;
     sl->rx_in_flight = 0;
+    sl->rx_multishot = 0;
+    sl->rx_promoted = 0;
+    sl->from_keep_fd = 0;
+    sl->ktls_rx = 0;
+    sl->ktls_tx = 0;
     sl->tx_in_flight = 0;
     sl->tx_linked = 0;
     sl->tx_after = IOR_AFTER_NONE;
@@ -4659,22 +5671,25 @@ int64_t goose_ior_connect(int64_t h, ior_bytes host, int64_t port, int64_t timeo
     return (int64_t)((((uint64_t)sl->gen) << 32) | (uint64_t)(uint32_t)sidx);
 }
 
-uint8_t goose_ior_enable_ktls(int64_t h, int64_t slot, int64_t gen, uint8_t is_tx,
-                              ior_bytes key, ior_bytes iv, ior_bytes salt, ior_bytes rec_seq) {
+/* Returns 0 on success, -2 on -EBUSY (Linux < 6.14 in-place rekey), -1 on error/unsupported. */
+int64_t goose_ior_enable_ktls_ex(int64_t h, int64_t slot, int64_t gen, uint8_t is_tx,
+                                 ior_bytes key, ior_bytes iv, ior_bytes salt, ior_bytes rec_seq) {
     ior_ring *r = ior_get(h);
-    if (!r || slot < 0 || slot >= r->max_slots || gen <= 0 || gen > (int64_t)UINT32_MAX) return 0;
+    if (!r || slot < 0 || slot >= r->max_slots || gen <= 0 || gen > (int64_t)UINT32_MAX) return -1;
     ior_posix_slot *sl = &r->slots[slot];
-    if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen || sl->fd < 0) return 0;
+    if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen || sl->fd < 0) return -1;
 #if defined(__linux__) && defined(IOR_HAS_KTLS) && defined(TCP_ULP) && defined(SOL_TLS) && \
     defined(TLS_TX) && defined(TLS_RX) && defined(TLS_1_3_VERSION) && defined(TLS_CIPHER_AES_GCM_128)
-    if (!key.data || !iv.data || !salt.data || !rec_seq.data) return 0;
-    if (iv.len != 8 || salt.len != 4 || rec_seq.len != 8) return 0;
+    if (!key.data || !iv.data || !salt.data || !rec_seq.data) return -1;
+    if (iv.len != 8 || salt.len != 4 || rec_seq.len != 8) return -1;
     int valid_klen = (key.len == 16);
 #ifdef TLS_CIPHER_AES_GCM_256
     if (key.len == 32) valid_klen = 1;
 #endif
-    if (!valid_klen) return 0;
-    if (setsockopt(sl->fd, SOL_TCP, TCP_ULP, "tls", sizeof("tls")) != 0 && errno != EEXIST) return 0;
+    if (!valid_klen) return -1;
+    if (setsockopt(sl->fd, SOL_TCP, TCP_ULP, "tls", sizeof("tls")) != 0 && errno != EEXIST) return -1;
+    int rc = -1;
+    int saved_err = 0;
     if (key.len == 16) {
         struct tls12_crypto_info_aes_gcm_128 ci;
         memset(&ci, 0, sizeof(ci));
@@ -4684,13 +5699,13 @@ uint8_t goose_ior_enable_ktls(int64_t h, int64_t slot, int64_t gen, uint8_t is_t
         memcpy(ci.iv, iv.data, 8);
         memcpy(ci.salt, salt.data, 4);
         memcpy(ci.rec_seq, rec_seq.data, 8);
-        uint8_t ok = setsockopt(sl->fd, SOL_TLS, is_tx ? TLS_TX : TLS_RX, &ci, sizeof(ci)) == 0 ? 1 : 0;
+        rc = setsockopt(sl->fd, SOL_TLS, is_tx ? TLS_TX : TLS_RX, &ci, sizeof(ci));
+        saved_err = errno;
         volatile uint8_t *vp = (volatile uint8_t *)&ci;
         for (size_t i = 0; i < sizeof(ci); i++) vp[i] = 0;
-        return ok;
     }
 #ifdef TLS_CIPHER_AES_GCM_256
-    if (key.len == 32) {
+    else if (key.len == 32) {
         struct tls12_crypto_info_aes_gcm_256 ci;
         memset(&ci, 0, sizeof(ci));
         ci.info.version = TLS_1_3_VERSION;
@@ -4699,16 +5714,59 @@ uint8_t goose_ior_enable_ktls(int64_t h, int64_t slot, int64_t gen, uint8_t is_t
         memcpy(ci.iv, iv.data, 8);
         memcpy(ci.salt, salt.data, 4);
         memcpy(ci.rec_seq, rec_seq.data, 8);
-        uint8_t ok = setsockopt(sl->fd, SOL_TLS, is_tx ? TLS_TX : TLS_RX, &ci, sizeof(ci)) == 0 ? 1 : 0;
+        rc = setsockopt(sl->fd, SOL_TLS, is_tx ? TLS_TX : TLS_RX, &ci, sizeof(ci));
+        saved_err = errno;
         volatile uint8_t *vp = (volatile uint8_t *)&ci;
         for (size_t i = 0; i < sizeof(ci); i++) vp[i] = 0;
-        return ok;
     }
 #endif
+    if (rc == 0) {
+        if (is_tx) sl->ktls_tx = 1;
+        else { sl->ktls_rx = 1; sl->rx_promoted = 1; }
+        return 0;
+    }
+    if (saved_err == EBUSY) return -2;
+    return -1;
 #else
     (void)is_tx; (void)key; (void)iv; (void)salt; (void)rec_seq;
+    return -1;
 #endif
+}
+
+uint8_t goose_ior_enable_ktls(int64_t h, int64_t slot, int64_t gen, uint8_t is_tx,
+                              ior_bytes key, ior_bytes iv, ior_bytes salt, ior_bytes rec_seq) {
+    return goose_ior_enable_ktls_ex(h, slot, gen, is_tx, key, iv, salt, rec_seq) == 0 ? 1 : 0;
+}
+
+uint8_t goose_ior_send_tls_ctrl(int64_t h, int64_t slot, int64_t gen, int64_t rec_type, ior_bytes data) {
+    ior_ring *r = ior_get(h);
+    if (!r || slot < 0 || slot >= r->max_slots || gen <= 0 || gen > (int64_t)UINT32_MAX) return 0;
+    if (rec_type < 20 || rec_type > 23 || data.len <= 0 || data.len > 256 || !data.data) return 0;
+    ior_posix_slot *sl = &r->slots[slot];
+    if (sl->state != IOR_SLOT_ACTIVE || sl->gen != (uint32_t)gen || sl->fd < 0 || !sl->ktls_tx) return 0;
+#if defined(__linux__) && defined(IOR_HAS_KTLS) && defined(SOL_TLS) && defined(TLS_SET_RECORD_TYPE)
+    uint8_t rt = (uint8_t)rec_type;
+    char cbuf[CMSG_SPACE(sizeof(uint8_t))];
+    memset(cbuf, 0, sizeof(cbuf));
+    struct iovec iov;
+    iov.iov_base = (void *)data.data;
+    iov.iov_len = (size_t)data.len;
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_TLS;
+    cm->cmsg_type = TLS_SET_RECORD_TYPE;
+    cm->cmsg_len = CMSG_LEN(sizeof(uint8_t));
+    *(uint8_t *)CMSG_DATA(cm) = rt;
+    ssize_t wn = sendmsg(sl->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+    return wn == (ssize_t)data.len ? 1 : 0;
+#else
     return 0;
+#endif
 }
 
 #endif

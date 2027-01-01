@@ -139,17 +139,45 @@ pure fn make_url_enc_lut() -> NibbleLut {
     return build_nibble_lut_mask(m);
 }
 
+// Non-tchar bytes per RFC 9110 §5.6.2 (includes ':', SP, CTLs, delimiters, >= 0x80; 6 unique high-nibble rows).
+pure fn make_http_tchar_lut() -> NibbleLut {
+    var m: u64[4] = [0; 4];
+    for b in 0..256 {
+        let c = b as! u8;
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                 c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+                 c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' ||
+                 c == '`' || c == '|' || c == '~';
+        if !ok { m[b >> 6] |= (1 as u64) << ((b & 63) as! u64); }
+    }
+    return build_nibble_lut_mask(m);
+}
+
+// Disallowed bytes in HTTP `Host` header value (RFC 9110 / CVE-2018-0787 host injection defense; 6 unique rows).
+pure fn make_http_host_lut() -> NibbleLut {
+    var m: u64[4] = [0; 4];
+    for b in 0..256 {
+        let c = b as! u8;
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                 c == '-' || c == '.' || c == '_' || c == '~' || c == ':' || c == '[' || c == ']';
+        if !ok { m[b >> 6] |= (1 as u64) << ((b & 63) as! u64); }
+    }
+    return build_nibble_lut_mask(m);
+}
+
 const LUT_HTML:          NibbleLut = search::make_html_lut();
 const LUT_CSV:           NibbleLut = search::make_csv_lut();
 const LUT_HTTP_DELIM:    NibbleLut = search::make_http_delim_lut();
 const LUT_JSON_ESC:      NibbleLut = search::make_json_escape_lut();
 const LUT_HTTP_CTL:      NibbleLut = search::make_http_ctl_delim_lut();
 const LUT_HTTP_HDR_NAME: NibbleLut = search::make_http_hdr_name_lut();
+const LUT_HTTP_TCHAR:    NibbleLut = search::make_http_tchar_lut();
+const LUT_HTTP_HOST:     NibbleLut = search::make_http_host_lut();
 const LUT_CRLF:          NibbleLut = search::build_nibble_lut("\r\n");
 const LUT_URL_DEC:       NibbleLut = search::make_url_dec_lut();
 const LUT_URL_ENC:       NibbleLut = search::make_url_enc_lut();
 
-// Exhaustive 0..256 equivalence check for all 9 standard nibble LUTs.
+// Exhaustive 0..256 equivalence check for all 11 standard nibble LUTs.
 // Verified at compile time via explicit `#run` in test suites (`assert(search::verify_all_luts())`).
 pure fn verify_all_luts() -> bool {
     for b in 0..256 {
@@ -166,6 +194,14 @@ pure fn verify_all_luts() -> bool {
         if lut_has(LUT_HTTP_CTL, c) != want_hctl { return false; }
         let want_hname = c <= 0x20 || c == ':' || c == 0x7F;
         if lut_has(LUT_HTTP_HDR_NAME, c) != want_hname { return false; }
+        let is_tchar = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                       c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+                       c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' ||
+                       c == '`' || c == '|' || c == '~';
+        if lut_has(LUT_HTTP_TCHAR, c) != !is_tchar { return false; }
+        let is_host = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                      c == '-' || c == '.' || c == '_' || c == '~' || c == ':' || c == '[' || c == ']';
+        if lut_has(LUT_HTTP_HOST, c) != !is_host { return false; }
         let want_crlf = c == '\r' || c == '\n';
         if lut_has(LUT_CRLF, c) != want_crlf { return false; }
         let want_udec = c == '%' || c == '+';

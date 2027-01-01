@@ -1,10 +1,10 @@
 /* Fourneau thread-per-core async HTTP I/O engine:
    - Linux: raw `io_uring` (`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` + multishot
      `IORING_OP_POLL_ADD`, automatic `epoll` fallback), `accept4(SOCK_NONBLOCK | SOCK_CLOEXEC)`,
-     `SO_REUSEPORT`, `eventfd` wakeup, O(1) slot-direct event dispatch, non-blocking TX `EV_WRITE`,
-     and TLS 1.3 handshake -> Linux kTLS (`SOL_TLS`) offload via runtime `dlopen("libssl.so.3")`.
+     `SO_REUSEPORT`, `eventfd` wakeup, O(1) slot-direct event dispatch, non-blocking TX `EV_WRITE`.
    - Windows: non-blocking Winsock2 + `WSAPoll` + parallel `slots[]` + `TCP_NODELAY` + `EV_WRITE`.
-   - macOS/BSD: `SO_REUSEPORT` + non-blocking `poll` + parallel `slots[]` + `TCP_NODELAY`. */
+   - macOS/BSD: `SO_REUSEPORT` + non-blocking `poll` + parallel `slots[]` + `TCP_NODELAY`.
+   (All TLS 1.3 / mTLS / kTLS lives in `packages/tls_crypto` + `packages/http_io/src/io_ring.c`.) */
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
@@ -31,17 +31,12 @@ typedef SOCKET hio_fd;
 #include <sys/socket.h>
 #include <unistd.h>
 #ifdef __linux__
-#include <dlfcn.h>
 #include <stdatomic.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #ifdef __has_include
-#if __has_include(<linux/tls.h>)
-#include <linux/tls.h>
-#define HIO_HAS_KTLS 1
-#endif
 #if __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
 #if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(IORING_POLL_ADD_MULTI)
@@ -927,262 +922,12 @@ int64_t goose_hio_poll_slots(int64_t h, gs_rref out_fds, gs_rref out_slots, gs_r
     return hio_poll_impl(lp, out_fds, &out_slots, out_kinds, timeout_ms);
 }
 
-/* Enables Linux kernel TLS 1.3 AES-128-GCM TX/RX offload (`SOL_TLS`) after a TLS handshake. */
-uint8_t goose_hio_enable_ktls(int64_t fd, uint8_t is_tx, hio_bytes key, hio_bytes iv, hio_bytes salt, hio_bytes rec_seq) {
-#if defined(__linux__) && defined(HIO_HAS_KTLS) && defined(TLS_CIPHER_AES_GCM_128) && defined(SOL_TLS) && defined(TCP_ULP) && defined(TLS_1_3_VERSION)
-    if (key.len != 16 || iv.len != 8 || salt.len != 4 || rec_seq.len != 8) return 0;
-    if (setsockopt((int)fd, SOL_TCP, TCP_ULP, "tls", sizeof("tls")) != 0 && errno != EEXIST) return 0;
-    struct tls12_crypto_info_aes_gcm_128 ci;
-    memset(&ci, 0, sizeof(ci));
-    ci.info.version = TLS_1_3_VERSION;
-    ci.info.cipher_type = TLS_CIPHER_AES_GCM_128;
-    memcpy(ci.key, key.data, 16);
-    memcpy(ci.iv, iv.data, 8);
-    memcpy(ci.salt, salt.data, 4);
-    memcpy(ci.rec_seq, rec_seq.data, 8);
-    return setsockopt((int)fd, SOL_TLS, is_tx ? TLS_TX : TLS_RX, &ci, sizeof(ci)) == 0 ? 1 : 0;
-#else
-    (void)fd; (void)is_tx; (void)key; (void)iv; (void)salt; (void)rec_seq;
-    return 0;
-#endif
-}
-
-/* Optional runtime OpenSSL 3 TLS 1.3 + ALPN (h2 / http/1.1) + kTLS (`SSL_OP_ENABLE_KTLS`) bridge on Linux.
-   Uses `dlopen("libssl.so.3")` so non-TLS builds & Windows require zero extra link libraries. */
-#ifdef __linux__
-typedef void *(*fn_ssl_meth)(void);
-typedef void *(*fn_ssl_ctx_new)(void *);
-typedef void  (*fn_ssl_ctx_free)(void *);
-typedef uint64_t (*fn_ssl_ctx_set_opts)(void *, uint64_t);
-typedef long  (*fn_ssl_ctx_ctrl)(void *, int, long, void *);
-typedef int   (*fn_ssl_ctx_use_chain)(void *, const char *);
-typedef int   (*fn_ssl_ctx_use_key)(void *, const char *, int);
-typedef void  (*fn_ssl_ctx_set_alpn_cb)(void *, int (*)(void *, const unsigned char **, unsigned char *,
-                                                        const unsigned char *, unsigned int, void *), void *);
-typedef void *(*fn_ssl_new)(void *);
-typedef void  (*fn_ssl_free)(void *);
-typedef int   (*fn_ssl_set_fd)(void *, int);
-typedef int   (*fn_ssl_accept)(void *);
-typedef int   (*fn_ssl_read)(void *, void *, int);
-typedef int   (*fn_ssl_write)(void *, const void *, int);
-typedef int   (*fn_ssl_get_err)(void *, int);
-typedef void  (*fn_ssl_get0_alpn)(void *, const unsigned char **, unsigned int *);
-
-static struct {
-    int tried, ready;
-    fn_ssl_meth TLS_server_method;
-    fn_ssl_ctx_new SSL_CTX_new;
-    fn_ssl_ctx_free SSL_CTX_free;
-    fn_ssl_ctx_set_opts SSL_CTX_set_options;
-    fn_ssl_ctx_ctrl SSL_CTX_ctrl;
-    fn_ssl_ctx_use_chain SSL_CTX_use_certificate_chain_file;
-    fn_ssl_ctx_use_key SSL_CTX_use_PrivateKey_file;
-    fn_ssl_ctx_set_alpn_cb SSL_CTX_set_alpn_select_cb;
-    fn_ssl_new SSL_new;
-    fn_ssl_free SSL_free;
-    fn_ssl_set_fd SSL_set_fd;
-    fn_ssl_accept SSL_accept;
-    fn_ssl_read SSL_read;
-    fn_ssl_write SSL_write;
-    fn_ssl_get_err SSL_get_error;
-    fn_ssl_get0_alpn SSL_get0_alpn_selected;
-} hio_ssl;
-
-static int hio_ssl_load(void) {
-    hio_lock();
-    if (hio_ssl.tried) { int r = hio_ssl.ready; hio_unlock(); return r; }
-    hio_ssl.tried = 1;
-    void *h = dlopen("libssl.so.3", RTLD_LAZY | RTLD_LOCAL);
-    if (!h) h = dlopen("libssl.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!h) { hio_unlock(); return 0; }
-#define LOAD_SYM(n) hio_ssl.n = dlsym(h, #n); if (!hio_ssl.n) { dlclose(h); hio_unlock(); return 0; }
-    LOAD_SYM(TLS_server_method);
-    LOAD_SYM(SSL_CTX_new);
-    LOAD_SYM(SSL_CTX_free);
-    LOAD_SYM(SSL_CTX_set_options);
-    LOAD_SYM(SSL_CTX_ctrl);
-    LOAD_SYM(SSL_CTX_use_certificate_chain_file);
-    LOAD_SYM(SSL_CTX_use_PrivateKey_file);
-    LOAD_SYM(SSL_CTX_set_alpn_select_cb);
-    LOAD_SYM(SSL_new);
-    LOAD_SYM(SSL_free);
-    LOAD_SYM(SSL_set_fd);
-    LOAD_SYM(SSL_accept);
-    LOAD_SYM(SSL_read);
-    LOAD_SYM(SSL_write);
-    LOAD_SYM(SSL_get_error);
-    LOAD_SYM(SSL_get0_alpn_selected);
-#undef LOAD_SYM
-    hio_ssl.ready = 1;
-    hio_unlock();
-    return 1;
-}
-
-static int hio_alpn_select(void *ssl, const unsigned char **out, unsigned char *outlen,
-                           const unsigned char *in, unsigned int inlen, void *arg) {
-    (void)ssl; (void)arg;
-    /* Prefer "h2", fall back to "http/1.1". */
-    const unsigned char *h1 = NULL;
-    for (unsigned int i = 0; i < inlen; ) {
-        unsigned char len = in[i++];
-        if (i + len > inlen) break;
-        if (len == 2 && in[i] == 'h' && in[i + 1] == '2') { *out = in + i; *outlen = 2; return 0; }
-        if (len == 8 && memcmp(in + i, "http/1.1", 8) == 0) h1 = in + i;
-        i += len;
-    }
-    if (h1) { *out = h1; *outlen = 8; return 0; }
-    return 3; /* SSL_TLSEXT_ERR_NOACK */
-}
-#endif
-
-int64_t goose_hio_tls_ctx_new(hio_bytes cert_path, hio_bytes key_path) {
-#ifdef __linux__
-    if (!hio_ssl_load() || cert_path.len <= 0 || cert_path.len >= 512 || key_path.len <= 0 || key_path.len >= 512) return 0;
-    char cbuf[512], kbuf[512];
-    memcpy(cbuf, cert_path.data, (size_t)cert_path.len); cbuf[cert_path.len] = 0;
-    memcpy(kbuf, key_path.data, (size_t)key_path.len); kbuf[key_path.len] = 0;
-    void *ctx = hio_ssl.SSL_CTX_new(hio_ssl.TLS_server_method());
-    if (!ctx) return 0;
-    /* SSL_OP_ENABLE_KTLS = 0x00000008ULL; SSL_CTRL_MODE = 33, PARTIAL_WRITE(1) | ACCEPT_MOVING_WRITE_BUFFER(2) = 3L */
-    hio_ssl.SSL_CTX_set_options(ctx, 0x00000008ULL);
-    hio_ssl.SSL_CTX_ctrl(ctx, 33, 3L, NULL);
-    signal(SIGPIPE, SIG_IGN);
-    if (hio_ssl.SSL_CTX_use_certificate_chain_file(ctx, cbuf) != 1 ||
-        hio_ssl.SSL_CTX_use_PrivateKey_file(ctx, kbuf, 1) != 1) {
-        hio_ssl.SSL_CTX_free(ctx);
-        return 0;
-    }
-    hio_ssl.SSL_CTX_set_alpn_select_cb(ctx, hio_alpn_select, NULL);
-    return (int64_t)(uintptr_t)ctx;
-#else
-    (void)cert_path; (void)key_path;
-    return 0;
-#endif
-}
-
-void goose_hio_tls_ctx_free(int64_t ctx) {
-#ifdef __linux__
-    if (ctx && hio_ssl.ready) hio_ssl.SSL_CTX_free((void *)(uintptr_t)ctx);
-#else
-    (void)ctx;
-#endif
-}
-
-int64_t goose_hio_tls_new(int64_t ctx, int64_t fd) {
-#ifdef __linux__
-    if (!ctx || !hio_ssl.ready) return 0;
-    void *ssl = hio_ssl.SSL_new((void *)(uintptr_t)ctx);
-    if (!ssl) return 0;
-    if (hio_ssl.SSL_set_fd(ssl, (int)fd) != 1) {
-        hio_ssl.SSL_free(ssl);
-        return 0;
-    }
-    return (int64_t)(uintptr_t)ssl;
-#else
-    (void)ctx; (void)fd;
-    return 0;
-#endif
-}
-
-/* Returns 1 = handshake done, 0 = want read, 2 = want write (arm EV_WRITE), -1 = fatal error. */
-int64_t goose_hio_tls_accept_step(int64_t ssl) {
-#ifdef __linux__
-    if (!ssl || !hio_ssl.ready) return -1;
-    int rc = hio_ssl.SSL_accept((void *)(uintptr_t)ssl);
-    if (rc == 1) return 1;
-    int err = hio_ssl.SSL_get_error((void *)(uintptr_t)ssl, rc);
-    if (err == 2) return 0; /* SSL_ERROR_WANT_READ */
-    if (err == 3) return 2; /* SSL_ERROR_WANT_WRITE */
-    return -1;
-#else
-    (void)ssl;
-    return -1;
-#endif
-}
-
-/* Returns 1 if ALPN negotiated "h2", 0 otherwise. */
-int64_t goose_hio_tls_alpn_is_h2(int64_t ssl) {
-#ifdef __linux__
-    if (!ssl || !hio_ssl.ready) return 0;
-    const unsigned char *p = NULL;
-    unsigned int len = 0;
-    hio_ssl.SSL_get0_alpn_selected((void *)(uintptr_t)ssl, &p, &len);
-    return (p && len == 2 && p[0] == 'h' && p[1] == '2') ? 1 : 0;
-#else
-    (void)ssl;
-    return 0;
-#endif
-}
-
-int64_t goose_hio_tls_recv(int64_t ssl, gs_rref out, int64_t max_bytes) {
-#ifdef __linux__
-    if (!ssl || !hio_ssl.ready || max_bytes <= 0) return -2;
-    if (max_bytes > 65536) max_bytes = 65536;
-    /* Drain available TLS records while keeping >= 16 KiB (max TLS 1.3 record, RFC 8446 §5.1)
-       free before starting another SSL_read, so plaintext is never split into SSL_pending(). */
-    int64_t total = 0;
-    while (total == 0 || max_bytes - total >= 16384) {
-        uint8_t *dst = (uint8_t *)out.stk->top;
-        int n = hio_ssl.SSL_read((void *)(uintptr_t)ssl, dst, (int)(max_bytes - total));
-        if (n > 0) {
-            out.stk->top += n;
-            out.hdr->len += n;
-            total += n;
-            continue;
-        }
-        if (total > 0) return total;
-        int err = hio_ssl.SSL_get_error((void *)(uintptr_t)ssl, n);
-        if (err == 2 || err == 3) return -1;
-        return (err == 6 || n == 0) ? 0 : -2; /* SSL_ERROR_ZERO_RETURN */
-    }
-    return total;
-#else
-    (void)ssl; (void)out; (void)max_bytes;
-    return -2;
-#endif
-}
-
-int64_t goose_hio_tls_send(int64_t ssl, hio_bytes data) {
-#ifdef __linux__
-    if (!ssl || !hio_ssl.ready) return -2;
-    if (data.len <= 0) return 0;
-    int chunk = data.len > 65536 ? 65536 : (int)data.len;
-    int n = hio_ssl.SSL_write((void *)(uintptr_t)ssl, data.data, chunk);
-    if (n > 0) return n;
-    int err = hio_ssl.SSL_get_error((void *)(uintptr_t)ssl, n);
-    if (err == 2 || err == 3) return -1;
-    return -2;
-#else
-    (void)ssl; (void)data;
-    return -2;
-#endif
-}
-
-void goose_hio_tls_free(int64_t ssl) {
-#ifdef __linux__
-    if (ssl && hio_ssl.ready) hio_ssl.SSL_free((void *)(uintptr_t)ssl);
-#else
-    (void)ssl;
-#endif
-}
-
 int64_t goose_hio_backend(int64_t h) {
-    /* 5 = Linux io_uring+kTLS, 4 = Linux io_uring, 1 = Linux epoll+kTLS,
-       2 = Linux epoll, 3 = Windows WSAPoll, 0 = POSIX poll */
+    /* 4 = Linux io_uring, 2 = Linux epoll, 3 = Windows WSAPoll, 0 = POSIX poll */
     hio_loop *lp = hio_get_loop(h);
 #ifdef __linux__
-    if (lp && lp->use_uring) {
-#ifdef HIO_HAS_KTLS
-        return 5;
-#else
-        return 4;
-#endif
-    }
-#ifdef HIO_HAS_KTLS
-    return 1;
-#else
+    if (lp && lp->use_uring) return 4;
     return 2;
-#endif
 #elif defined(_WIN32)
     (void)lp;
     return 3;

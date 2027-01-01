@@ -12,21 +12,23 @@ struct Params {
     db:         bool = false,
     allow_quit: bool = false,
     sandbox:    bool = false,
+    metrics:    bool = false,
 }
 
 fn prelude(p: Params) {
     emit("import std, os, fs, html, http, http_io, io_ring, sse, crypto, json, gzip, sim, web_routes, web_rt");
     if p.db { emit(", sqlite"); }
+    if p.metrics { emit(", metrics"); }
     emit(";\ntype WebRes = web_rt::Ctx&;\n");
 }
 
 // `emit_router()` now lives in `stdlib/web_routes.goose` (shared by `#platform web` and composable `web::p()`).
 fn entry(p: Params) {
-    emit_router();
-    emit("struct __WebWorkerInit { port: i64, writer_tid: i64, db_engine: i64, allow_quit: bool, use_db: bool, enable_gz: bool, tls_ctx: i64, host: u8[], db_path: u8[] }\n");
+    emit_router(p.metrics);
+    emit("struct __WebWorkerInit { port: i64, writer_tid: i64, db_engine: i64, max_conns: i64, n_workers: i64, allow_quit: bool, use_db: bool, enable_gz: bool, pin_workers: bool, reuseport_cpu_cbpf: bool, host: u8[], db_path: u8[], tls_cert: u8[], tls_key: u8[], tls_ca: u8[], peer_tids: i64[] }\n");
     emit("thread_fn __web_worker(wid: i64) {\n");
     emit("    let cfg = mget<__WebWorkerInit>();\n");
-    emit("    web_rt::serve_worker_loop(wid, worker_id(), cfg.host, cfg.port, cfg.writer_tid, cfg.db_path, cfg.use_db, cfg.allow_quit, cfg.enable_gz, cfg.tls_ctx, cfg.db_engine) { ctx => __web_dispatch(ctx); };\n");
+    emit("    web_rt::serve_worker_loop(wid, worker_id(), cfg.host, cfg.port, cfg.writer_tid, cfg.db_path, cfg.use_db, cfg.allow_quit, cfg.enable_gz, 0, cfg.db_engine, cfg.max_conns, cfg.tls_cert, cfg.tls_key, cfg.tls_ca, cfg.peer_tids, cfg.pin_workers, cfg.reuseport_cpu_cbpf, cfg.n_workers) { ctx => __web_dispatch(ctx); };\n");
     emit("}\n");
     emit("fn main() {\n");
     emit("    on_signal();\n");
@@ -42,7 +44,8 @@ fn entry(p: Params) {
         emit("        db_path.append(cfg.db_path[..]);\n");
         emit("        if file_exists(db_path[..]) { preseeded = true; }\n");
         emit("    } else {\n");
-        emit("        let td, ok = temp_dir();\n");
+        emit("        var td: u8[>..] = [];\n");
+        emit("        let ok = temp_dir(td);\n");
         emit("        assert(ok);\n");
         emit("        db_path.append(fs::join(td[..], str(\"goose_web_\", pid(), \".sqlite\")[..])[..]);\n");
         emit("        own_db = true;\n");
@@ -63,25 +66,22 @@ fn entry(p: Params) {
         emit("    }\n");
         emit("    if cfg.db_engine == web_rt::DB_GFORK { writer = web_rt::start_gfork_writer(db_path[..]); } else { writer = sqlite::start_writer(db_path[..]); }\n");
     }
-    emit("    var tls_ctx: i64 = 0;\n");
-    emit("    if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 {\n");
+    emit("    if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 || cfg.tls_ca.len > 0 {\n");
     emit("        assert(cfg.tls_cert.len > 0 && cfg.tls_key.len > 0);\n");
-    emit("        tls_ctx = http_io::tls_ctx_new(cfg.tls_cert[..], cfg.tls_key[..]);\n");
-    emit("        assert(tls_ctx != 0);\n");
     emit("    }\n");
     emit("    if cfg.workers <= 1 {\n");
-    emit("        web_rt::serve_worker_loop(0, -1, cfg.host[..], cfg.port, writer, db_path[..], cfg.use_db, cfg.allow_quit, cfg.enable_gz, tls_ctx, cfg.db_engine) { ctx => __web_dispatch(ctx); };\n");
+    emit("        web_rt::serve_worker_loop(0, -1, cfg.host[..], cfg.port, writer, db_path[..], cfg.use_db, cfg.allow_quit, cfg.enable_gz, 0, cfg.db_engine, cfg.max_conns, cfg.tls_cert[..], cfg.tls_key[..], cfg.tls_ca[..], [], cfg.pin_workers, cfg.reuseport_cpu_cbpf, 1) { ctx => __web_dispatch(ctx); };\n");
     emit("    } else {\n");
     emit("        // shortcut: `--allow-quit` is single-worker only (multi-worker uses SIGTERM/process stop).\n");
     emit("        var tids: i64[>..] = [];\n");
     emit("        for w in 0..cfg.workers {\n");
-    emit("            let tid = thread_spawn(__web_worker, w);\n");
-    emit("            let _ = mput(tid, __WebWorkerInit { port: cfg.port, writer_tid: writer, db_engine: cfg.db_engine, allow_quit: cfg.allow_quit, use_db: cfg.use_db, enable_gz: cfg.enable_gz, tls_ctx: tls_ctx, host: copy(cfg.host), db_path: copy(db_path) });\n");
-    emit("            tids.push(tid);\n");
+    emit("            tids.push(thread_spawn(__web_worker, w));\n");
+    emit("        }\n");
+    emit("        for tid in tids {\n");
+    emit("            let _ = mput(tid, __WebWorkerInit { port: cfg.port, writer_tid: writer, db_engine: cfg.db_engine, max_conns: cfg.max_conns, n_workers: cfg.workers, allow_quit: cfg.allow_quit, use_db: cfg.use_db, enable_gz: cfg.enable_gz, pin_workers: cfg.pin_workers, reuseport_cpu_cbpf: cfg.reuseport_cpu_cbpf, host: copy(cfg.host), db_path: copy(db_path), tls_cert: copy(cfg.tls_cert), tls_key: copy(cfg.tls_key), tls_ca: copy(cfg.tls_ca), peer_tids: copy(tids) });\n");
     emit("        }\n");
     emit("        for tid in tids { thread_wait(tid); }\n");
     emit("    }\n");
-    emit("    if tls_ctx != 0 { http_io::tls_ctx_free(tls_ctx); }\n");
     if p.db {
         emit("    if writer >= 0 { if cfg.db_engine == web_rt::DB_GFORK { web_rt::stop_gfork_writer(writer); } else { sqlite::stop_writer(writer); } }\n");
         emit("    if own_db { web_rt::cleanup_db_files(db_path[..]); }\n");
@@ -90,28 +90,64 @@ fn entry(p: Params) {
 }
 
 fn entry_test(p: Params) {
-    let _ = p;
-    emit_router();
+    emit_router(p.metrics);
     let pool = decl_pool();
     let fns = decl_fns();
     let params = decl_params();
+    let note_vals = decl_note_vals();
     var has_param: bool[>..] = [];
     has_param.resize(fns.len, false);
     for pr in params { if pr.fn_ >= 0 && pr.fn_ < has_param.len { has_param[pr.fn_] = true; } }
-    emit("fn main() {\n");
-    emit("    var __ran: i64 = 0;\n");
+    var has_spec_scens = false;
+    for nv in note_vals {
+        let tn = decl_str(pool, nv.type_name);
+        if tn == "spec::ScenarioNote" || tn == "ScenarioNote" { has_spec_scens = true; break; }
+    }
+    var has_spec_runner = false;
+    var has_spec_run = false;
+    for i in 0..fns.len {
+        let nm = decl_str(pool, fns[i].name);
+        if nm == "test_spec_scenarios" { has_spec_runner = true; }
+        else if nm == "spec_run_scenarios" { has_spec_run = true; }
+        if has_spec_runner && has_spec_run { break; }
+    }
+    var out: u8[>..] = [];
+    if has_spec_scens && !has_spec_runner {
+        out.append("#import spec;\n");
+        out.append("#insert(whole_program, assemble) #run spec::wire_models();\n");
+        out.append("#check #run spec::check_annotations();\n");
+    }
+    out.append("fn main() {\n    let __argv = args();\n    var __flt: const u8[:] = \"\";\n");
+    out.append("    if __argv.len > 1 { __flt = __argv[1]; }\n");
+    if p.db {
+        out.append("    let __test_db = sqlite::open(\":memory:\");\n");
+        out.append("    assert(__test_db != 0);\n");
+        out.append("    defer sqlite::close(__test_db);\n");
+        out.append("    __web_init_db(__test_db);\n");
+    }
+    out.append("    var __ran: i64 = 0;\n");
     for i in 0..fns.len {
         if (fns[i].flags & (DECL_EXTERN | DECL_GENERIC | DECL_THREAD)) != 0 || has_param[i] { continue; }
         let nm = decl_str(pool, fns[i].name);
-        if nm.len >= 5 && nm[..5] == "test_" {
-            emit("    "); emit(nm); emit("();\n    __ran += 1;\n");
+        let base = ct_short_name(nm);
+        if base.len >= 5 && base[..5] == "test_" {
+            emit_line_dir(out, decl_str(pool, fns[i].file), fns[i].line);
+            format(out, "    if __flt.len == 0 || find(\"", nm, "\", __flt) >= 0 { ", nm, "(); __ran += 1; }\n");
+            emit_line_reset(out);
         }
     }
-    emit("    print(\"web entry_test: \", __ran, \" passed\");\n}\n");
+    if has_spec_scens && !has_spec_runner {
+        out.append("    if __flt.len == 0 || find(\"test_spec_scenarios\", __flt) >= 0 { ::test_spec_scenarios(); __ran += 1; }\n");
+        out.append("    else { assert(::spec_run_scenarios(__flt)); }\n");
+    } else if has_spec_scens && has_spec_runner && has_spec_run {
+        out.append("    if __flt.len > 0 && find(\"test_spec_scenarios\", __flt) < 0 { assert(::spec_run_scenarios(__flt)); }\n");
+    }
+    out.append("    print(\"web entry_test: \", __ran, \" passed\");\n}\n");
+    emit(out[..]);
 }
 
 fn entry_sim(p: Params) {
-    emit_router();
+    emit_router(p.metrics);
     let pool = decl_pool();
     let rnotes = notes<web::Route>(pool);
     let rcount = rnotes.len;
@@ -267,7 +303,7 @@ fn entry_sim(p: Params) {
 }
 
 fn check(p: Params) {
-    if !p.db { checks::forbid_blocking_in_handlers("handle_", "web::Route"); }
+    checks::forbid_blocking_in_handlers("handle_", "web::Route", p.db);
     if p.sandbox { checks::sandbox_policy(); }
     checks::must_use();
     checks::assert_layout("web_rt::ConnSlot", 64);

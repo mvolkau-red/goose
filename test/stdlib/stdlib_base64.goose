@@ -43,6 +43,7 @@ fn plain_decode(out: u8[>..]&, s: u8[:]) -> bool {
             bytes.push((acc >> bits) as! u8);
         }
     }
+    if bits > 0 && (acc & ((1 as u32 << bits) - 1)) != 0 { return false; }
     out.append(bytes);
     return true;
 }

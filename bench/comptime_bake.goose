@@ -12,7 +12,7 @@ while ai < args.len {
 }
 
 let programs: (const u8[:])[4] = ["baked_u32", "literal_u32", "baked_rec", "literal_rec"];
-let tbase = temp_dir() ? 1;
+var tbase: u8[>..] = []; if !temp_dir(tbase) { return 1; }
 let tmp = fs::join(tbase[..], "gs_bake_${pid()}");
 let _ = make_dir(tmp[..]);
 defer { let _ = fs::remove_tree(tmp[..]); }

@@ -106,7 +106,7 @@ fn bench_gpu_single(label: const u8[:], b: gpu::Backend, dev_idx: i32,
     let bw_gbs = if best_kern_ms > 0.0 { ((n * 4) / 1e9) / (best_kern_ms / 1e3) } else { 0.0 }
 
     // 3. Hybrid CPU+GPU Work-Stealing (`stdlib/gpu_hybrid.goose`)
-    var hcfg = gpu_hybrid::HybridConfig {
+    let hcfg = gpu_hybrid::HybridConfig {
         cpu_wave_morsels: 16,
         init_gpu_batch: 64,
         max_gpu_batch: 512,
@@ -334,7 +334,7 @@ fn main() {
     assert(arrow_ipc::read_file(arrow_bytes[..], arrow_rt) && arrow_rt.total_rows == 1)
     print("  [arrow_ipc] Zero-ETL summary export verified (", arrow_bytes.len, " B, bit-exact)\n")
 
-    // 6. External Rivals: DuckDB & PyArrow on the EXACT same `sales_16m.parquet` file!
+    // 6. External Rivals: DuckDB (BOTH Cold/Disk Parquet E2E AND Warm In-Memory RAM!) & PyArrow on the EXACT same file!
     let py_rivals = str(
         "import time, duckdb, pyarrow.parquet as pq, pyarrow.compute as pc\n",
         "path = r'", pq_path[..], "'\n",
@@ -345,6 +345,13 @@ fn main() {
         "    t0 = time.perf_counter()\n",
         "    ds, dc = con.execute(f\"SELECT SUM(val), COUNT(*) FROM read_parquet('{path}') WHERE val > 50000\").fetchone()\n",
         "    best_d = min(best_d, (time.perf_counter() - t0) * 1000.0)\n",
+        "con.execute(f\"CREATE TABLE sales_mem AS SELECT val FROM read_parquet('{path}')\")\n",
+        "con.execute(\"SELECT SUM(val), COUNT(*) FROM sales_mem WHERE val > 50000\").fetchone()\n",
+        "best_dm = 1e9\n",
+        "for _ in range(5):\n",
+        "    t0 = time.perf_counter()\n",
+        "    dms, dmc = con.execute(\"SELECT SUM(val), COUNT(*) FROM sales_mem WHERE val > 50000\").fetchone()\n",
+        "    best_dm = min(best_dm, (time.perf_counter() - t0) * 1000.0)\n",
         "best_p = 1e9\n",
         "for _ in range(3):\n",
         "    t0 = time.perf_counter()\n",
@@ -353,14 +360,16 @@ fn main() {
         "    ps = pc.sum(col).as_py()\n",
         "    pcnt = len(col)\n",
         "    best_p = min(best_p, (time.perf_counter() - t0) * 1000.0)\n",
-        "print(f'DUCKDB {best_d:.2f} {ds} {dc}')\n",
-        "print(f'PYARROW {best_p:.2f} {ps} {pcnt}')\n"
+        "print(f'DUCKDB_DISK_E2E {best_d:.2f} {ds} {dc}')\n",
+        "print(f'DUCKDB_WARM_RAM {best_dm:.2f} {dms} {dmc}')\n",
+        "print(f'PYARROW_DISK_E2E {best_p:.2f} {ps} {pcnt}')\n"
     )
+    print("Gfork Disk E2E (Parquet load + CPU AVX2 filter/sum): ", pq_load_ms + best_cpu_ms, " ms\n")
     var ro: u8[>..] = []; var re: u8[>..] = []
     let riv_av: (const u8[:])[] = [py_bin[..], "-c", py_rivals[..]]
     let riv_rc = proc::run_args(riv_av, ro, re)
     if riv_rc == 0 {
-        print("External Rivals (end-to-end Parquet -> filter -> sum):\n", ro[..])
+        print("External Rivals (Disk E2E & Warm RAM):\n", ro[..])
         // Verify bit-exact parity of sum and hits in stdout!
         let exp_str = str(exp_sum, " ", exp_hits)
         let exact_rivals = find_bytes(ro[..], exp_str[..]) >= 0
@@ -390,20 +399,21 @@ fn main() {
     let phi_arch = gpu_hybrid::pennycook_phi(arch_effs[..])
     print("Pennycook Performance Portability Phi (Architectural Efficiency across ", arch_effs.len,
           " platforms): ", phi_arch, "\n")
+    // Honest Application Efficiency: compare EVERY active backend against the fastest measured time on the same data
+    // (NEVER hardcoding 1.0 for single-implementation backends!).
+    var times_ms: f64[>..] = []
+    times_ms.push(best_cpu_ms)
+    if cuda_kern_ms > 0.0 { times_ms.push(cuda_kern_ms) }
+    if vk_dgpu_kern_ms > 0.0 { times_ms.push(vk_dgpu_kern_ms) }
+    if vk_uma_kern_ms > 0.0 { times_ms.push(vk_uma_kern_ms) }
+    var best_all = times_ms[0]
+    for tm in times_ms { if tm < best_all { best_all = tm } }
     var app_effs: f64[>..] = []
-    app_effs.push(1.0) // CPU AVX2 baseline
-    if cuda_kern_ms > 0.0 && vk_dgpu_kern_ms > 0.0 {
-        let best_d = if cuda_kern_ms < vk_dgpu_kern_ms { cuda_kern_ms } else { vk_dgpu_kern_ms }
-        app_effs.push(best_d / cuda_kern_ms)
-        app_effs.push(best_d / vk_dgpu_kern_ms)
-    } else if cuda_kern_ms > 0.0 || vk_dgpu_kern_ms > 0.0 {
-        app_effs.push(1.0)
-    }
-    if vk_uma_kern_ms > 0.0 { app_effs.push(1.0) }
+    for tm in times_ms { app_effs.push(if tm > 0.0 { best_all / tm } else { 0.0 }) }
     if app_effs.len > 1 {
         let phi_app = gpu_hybrid::pennycook_phi(app_effs[..])
-        print("Pennycook Performance Portability Phi (Application Efficiency across ", app_effs.len,
-              " active platforms): ", phi_app, "\n")
+        print("Pennycook Performance Portability Phi (Honest Global App Efficiency across ", app_effs.len,
+              " active platforms, ref=", best_all, " ms): ", phi_app, "\n")
     }
     print("SHOWCASE_OK\n")
 }

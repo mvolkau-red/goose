@@ -8,37 +8,12 @@
 
 #include "libtcc.h"
 #include "jit_runtime.h"
-#include "build_paths.h"   // GOOSE_TCC_LIB_PATH, GOOSE_STDLIB_PATH
 #include <filesystem>
 
 namespace goose {
 
-// Where TinyCC's own headers and its libtcc1 support archive were staged: an
-// explicit override for a moved build tree, next to the compiler binary for an
-// installed one, and otherwise the directory CMake wrote them to.
-inline string JitLibPath(const string &exedir) {
-    if (auto env = getenv("GOOSE_TCCLIB")) return env;
-    #ifdef GOOSE_TCC_LIB_PATH
-        auto staged = string(GOOSE_TCC_LIB_PATH);
-    #else
-        auto staged = string();
-    #endif
-    auto beside = cat(exedir, "tcclib");
-    // Installed next to the binary wins, so a copied build tree keeps working
-    // even though the configure-time path still exists on this machine.
-    if (auto f = fopen(cat(beside, "/include/tccdefs.h").c_str(), "rb")) {
-        fclose(f);
-        return beside;
-    }
-    #ifdef GOOSE_INSTALL_TCC_LIB_PATH
-        auto installed = (filesystem::path(exedir) / GOOSE_INSTALL_TCC_LIB_PATH).generic_string();
-        if (auto f = fopen(cat(installed, "/include/tccdefs.h").c_str(), "rb")) {
-            fclose(f);
-            return installed;
-        }
-    #endif
-    return staged;
-}
+// Defined in `src/main.cpp` (keeps `build_paths.h` out of 16/17 modular TUs for cross-worktree ccache!).
+string JitLibPath(const string &exedir);
 
 // TinyCC reports through a callback rather than a return value, so its
 // diagnostics are collected and raised as one CompileError.
@@ -339,6 +314,11 @@ inline bool CompileJitExecutable(const string &csrc, const vector<string> &extra
         bool ok = tcc_set_output_type(s, TCC_OUTPUT_EXE) == 0 &&
                   tcc_add_file(s, cat(crtdir, "/crt1.o").c_str()) == 0 &&
                   tcc_add_file(s, cat(crtdir, "/crti.o").c_str()) == 0;
+        // GCC/Clang-compiled runtime.o may reference __dso_handle (normally from crtbegin.o).
+        // Compile without DWARF CU emission so -g1dwarf debug_aranges stays clean.
+        if (ok && debug) tcc_set_options(s, "-g0");
+        if (ok) ok = tcc_compile_string(s, "__attribute__((weak)) void *__dso_handle = (void *)0;\n") == 0;
+        if (ok && debug) tcc_set_options(s, "-g1dwarf");
         if (ok && !csrc.empty()) ok = tcc_compile_string(s, csrc.c_str()) == 0;
         if (ok) {
             for (auto &obj : extra_objs) {

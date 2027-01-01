@@ -119,7 +119,7 @@ thread_fn live_server_worker(port: i64) {
 }
 
 thread_fn live_tls_loop_worker(port: i64) {
-    web_rt::serve_worker_tls(0, -1, "127.0.0.1", port, -1, "", false, true, false, 0, 0, 1) { c =>
+    web_rt::serve_worker_loop(0, -1, "127.0.0.1", port, -1, "", false, true, false, 0, 0) { c =>
         live_test_handler(c);
     };
 }

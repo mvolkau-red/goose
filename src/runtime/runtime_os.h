@@ -1,12 +1,12 @@
-/* Goose runtime: the OS primitives behind stdlib/os.goose (spec §7.10),
+/* Goose runtime: the OS primitives behind stdlib/os.goose (spec В§7.10),
    and std's slice_pool's span tree, as runtime_ext.h declares them, which
    this follows. */
 
+#include <errno.h>
 #include <limits.h>
 #include <time.h>
 #include <sys/stat.h>
 #ifndef _WIN32
-#include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -105,7 +105,7 @@ static int gs_os_replace(const wchar_t *from, const wchar_t *to) {
     for (DWORD wait = 0;; wait = wait ? wait * 2 : 1) {
         if (MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 1;
         DWORD e = GetLastError(), a = GetFileAttributesW(to);
-        if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) || wait > 512 ||
+        if ((e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION) || wait > 512 ||
             (a != INVALID_FILE_ATTRIBUTES && (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))))
             return 0;
         Sleep(wait);
@@ -121,10 +121,9 @@ static int gs_os_fsync(int fd) {
     return fsync(fd) == 0;
 }
 
-/* A rename is on the disk once the directory holding the new name is (what
-   MOVEFILE_WRITE_THROUGH waits for on Windows). Best effort: the rename has
-   happened either way. */
-static void gs_os_sync_dir(const char *path) {
+/* A rename or append is durable once the directory holding the name is synced
+   (what MOVEFILE_WRITE_THROUGH / FlushFileBuffers waits for on Windows). */
+static int gs_os_sync_dir(const char *path) {
     char dir[GS_OS_PATH_MAX];
     const char *slash = strrchr(path, '/');
     size_t n = slash ? (size_t)(slash - path) : 0;
@@ -132,10 +131,36 @@ static void gs_os_sync_dir(const char *path) {
     if (n) memcpy(dir, path, n);
     else dir[n++] = '.';
     dir[n] = 0;
-    int fd = open(dir, O_RDONLY);
-    if (fd < 0) return;
-    gs_os_fsync(fd);
+    int dflags = O_RDONLY;
+#ifdef O_CLOEXEC
+    dflags |= O_CLOEXEC;
+#endif
+    int fd = open(dir, dflags);
+    if (fd < 0) return 0;
+    int ok = gs_os_fsync(fd);
     close(fd);
+    return ok;
+}
+#endif
+
+#ifdef MADV_HUGEPAGE
+static int gs_os_no_thp(void) {
+    static int cached = -1;
+#if defined(__GNUC__) || defined(__clang__)
+    int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+#else
+    int v = cached;
+#endif
+    if (v < 0) {
+        const char *e = getenv("GOOSE_NO_THP");
+        v = (e && e[0] && !(e[0] == '0' && e[1] == 0)) ? 1 : 0;
+#if defined(__GNUC__) || defined(__clang__)
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+#else
+        cached = v;
+#endif
+    }
+    return v;
 }
 #endif
 
@@ -289,6 +314,58 @@ static uint8_t gs_os_put_file(sl_u8 path, sl_u8 data, int append) {
 GS_API uint8_t gs_os_write_file(sl_u8 path, sl_u8 data) { return gs_os_put_file(path, data, 0); }
 
 GS_API uint8_t gs_os_append_file(sl_u8 path, sl_u8 data) { return gs_os_put_file(path, data, 1); }
+
+/* Durable append (M1 Dan Luu durability fix): atomic O_APPEND / FILE_APPEND_DATA
+   + fsync/FlushFileBuffers + parent directory sync so concurrent or crash-interrupted
+   appends never tear or vanish before inbox unlink. */
+GS_API uint8_t gs_os_append_file_sync(sl_u8 path, sl_u8 data) {
+    gs_os_char p[GS_OS_PATH_MAX];
+    if (gs_os_native(path, p) < 0) return 0;
+    int64_t len = data.len < 0 ? 0 : data.len;
+    if (len > 0 && !data.data) return 0;
+#ifdef _WIN32
+    HANDLE h = CreateFileW(p, FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int ok = 1;
+    int64_t off = 0;
+    while (off < len) {
+        DWORD chunk = (len - off) > 0x40000000LL ? 0x40000000u : (DWORD)(len - off);
+        DWORD wr = 0;
+        if (!WriteFile(h, data.data + off, chunk, &wr, NULL) || wr == 0) { ok = 0; break; }
+        off += (int64_t)wr;
+    }
+    if (ok && !FlushFileBuffers(h)) ok = 0;
+    if (!CloseHandle(h)) ok = 0;
+    return ok ? 1 : 0;
+#elif defined(__wasi__) || defined(__wasm__)
+    return gs_os_put_file(path, data, 1);
+#else
+    int flags = O_WRONLY | O_CREAT | O_APPEND;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open(p, flags, 0644);
+    if (fd < 0) return 0;
+    int ok = 1;
+    int64_t off = 0;
+    while (off < len) {
+        size_t chunk = (len - off) > (1LL << 30) ? ((size_t)1u << 30) : (size_t)(len - off);
+        ssize_t wr = write(fd, data.data + off, chunk);
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            ok = 0; break;
+        }
+        if (wr == 0) { ok = 0; break; }
+        off += (int64_t)wr;
+    }
+    if (ok && !gs_os_fsync(fd)) ok = 0;
+    if (close(fd) != 0) ok = 0;
+    if (ok && !gs_os_sync_dir(p)) ok = 0;
+    return ok ? 1 : 0;
+#endif
+}
 
 GS_API uint8_t gs_os_file_exists(sl_u8 path) {
     gs_os_char p[GS_OS_PATH_MAX];
@@ -858,6 +935,10 @@ static uint8_t gs_os_read_dir_du_fd_impl(int fd, gs_rref dirs_out, int64_t *byte
                                          int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out) {
     char buf[32768];
     int64_t tot_b = 0, tot_d = 0, tot_f = 0;
+    struct stat dst;
+    if (fstat(fd, &dst) == 0 && S_ISDIR(dst.st_mode) && dst.st_blocks > 0) {
+        tot_d += (int64_t)dst.st_blocks * 512;
+    }
     int ok = 1;
     for (;;) {
         long nr = syscall(SYS_getdents64, fd, buf, (size_t)sizeof buf);
@@ -899,6 +980,329 @@ static uint8_t gs_os_read_dir_du_fd_impl(int fd, gs_rref dirs_out, int64_t *byte
     return (uint8_t)ok;
 }
 #endif
+
+/* `53B-SEC-DPOP-DSSE` (CAP-02): TOCTOU-free jailed file I/O for `cap::Fs`.
+   Linux: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` with
+   component-wise `openat(..., O_NOFOLLOW | O_CLOEXEC)` fallback on pre-5.6 kernels & POSIX.
+   Windows: handle-chained `NtCreateFile(RootDirectory = cur_dir, FILE_OPEN_REPARSE_POINT)`
+   + `GetFileType == FILE_TYPE_DISK` + `GetFileInformationByHandle` (zero TOCTOU, zero DOS device
+   translation, zero UNC escape). */
+static int gs_os_cap_rel_safe(sl_u8 rel) {
+    if (rel.len <= 0 || rel.len >= GS_OS_PATH_MAX) return 0;
+    if (rel.data[0] == '/' || rel.data[0] == '\\') return 0;
+    if (rel.data[rel.len - 1] == '/' || rel.data[rel.len - 1] == '\\') return 0;
+    for (int64_t i = 0; i < rel.len; i++) {
+        uint8_t c = rel.data[i];
+        if (c == 0 || c == ':') return 0;
+        if (c == '.' && i + 1 < rel.len && rel.data[i + 1] == '.') {
+            int p_ok = (i == 0 || rel.data[i - 1] == '/' || rel.data[i - 1] == '\\');
+            int n_ok = (i + 2 == rel.len || rel.data[i + 2] == '/' || rel.data[i + 2] == '\\');
+            if (p_ok && n_ok) return 0;
+        }
+    }
+    return 1;
+}
+
+#ifndef _WIN32
+#if defined(__linux__) && defined(SYS_openat2) && !defined(__TINYC__)
+struct gs_os_open_how { uint64_t flags, mode, resolve; };
+#define GS_RESOLVE_NO_MAGICLINKS 0x02ULL
+#define GS_RESOLVE_NO_SYMLINKS   0x04ULL
+#define GS_RESOLVE_BENEATH       0x08ULL
+#endif
+
+static int gs_os_open_jailed_posix(sl_u8 root, sl_u8 rel, int for_write) {
+    if (!gs_os_cap_rel_safe(rel)) return -1;
+    for (int64_t i = 0; i < rel.len; i++) {
+        if (rel.data[i] == '\\') return -1;
+    }
+    char croot[GS_OS_PATH_MAX + 2], crel[GS_OS_PATH_MAX + 2];
+    if (gs_os_native(root, croot) <= 0 || gs_os_native(rel, crel) <= 0) return -1;
+    int dirfd = open(croot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0) return -1;
+    int fd = -1;
+    int oflags = for_write ? (O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY)
+                           : (O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+#if defined(__linux__) && defined(SYS_openat2) && !defined(__TINYC__)
+    {
+        struct gs_os_open_how how;
+        how.flags = (uint64_t)oflags;
+        how.mode = for_write ? 0666ULL : 0ULL;
+        how.resolve = GS_RESOLVE_BENEATH | GS_RESOLVE_NO_SYMLINKS | GS_RESOLVE_NO_MAGICLINKS;
+        fd = (int)syscall(SYS_openat2, dirfd, crel, &how, (size_t)sizeof(how));
+        if (fd >= 0 || errno != ENOSYS) {
+            close(dirfd);
+            if (fd < 0) return -1;
+            struct stat st;
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+            return fd;
+        }
+    }
+#endif
+    /* Fallback: component-by-component `openat(..., O_NOFOLLOW | O_CLOEXEC)`. */
+    int cur = dirfd;
+    const char *p = crel;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        size_t slen = (size_t)(e - p);
+        const char *look = e;
+        while (*look == '/') look++;
+        int has_more = (*look != '\0');
+        if (slen == 1 && p[0] == '.') { p = look; continue; }
+        if (slen == 0 || slen >= GS_OS_PATH_MAX || (slen == 2 && p[0] == '.' && p[1] == '.')) {
+            close(cur); return -1;
+        }
+        char seg[GS_OS_PATH_MAX + 2];
+        gs_memcpy(seg, p, slen);
+        seg[slen] = 0;
+        if (has_more) {
+            int nxt = openat(cur, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            close(cur);
+            if (nxt < 0) return -1;
+            cur = nxt;
+            p = look;
+        } else {
+            fd = for_write ? openat(cur, seg, oflags, 0666) : openat(cur, seg, oflags);
+            close(cur);
+            if (fd < 0) return -1;
+            struct stat st;
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+            return fd;
+        }
+    }
+    close(cur);
+    return -1;
+}
+#else
+typedef struct {
+    USHORT Length;
+    USHORT MaximumLength;
+    wchar_t *Buffer;
+} gs_nt_ustr;
+
+typedef struct {
+    ULONG Length;
+    HANDLE RootDirectory;
+    gs_nt_ustr *ObjectName;
+    ULONG Attributes;
+    void *SecurityDescriptor;
+    void *SecurityQualityOfService;
+} gs_nt_obj_attr;
+
+typedef LONG (WINAPI *gs_nt_create_file_fn)(
+    HANDLE *FileHandle, ULONG DesiredAccess, gs_nt_obj_attr *ObjectAttributes,
+    gs_nt_iosb *IoStatusBlock, LARGE_INTEGER *AllocationSize, ULONG FileAttributes,
+    ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions,
+    void *EaBuffer, ULONG EaLength);
+
+static gs_nt_create_file_fn gs_os_get_nt_create_file(void) {
+    static volatile LONG state = 0;
+    static gs_nt_create_file_fn fn = NULL;
+    if (InterlockedCompareExchange(&state, 0, 0) == 2) return fn;
+    if (InterlockedCompareExchange(&state, 1, 0) == 0) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        if (nt) fn = (gs_nt_create_file_fn)(void *)GetProcAddress(nt, "NtCreateFile");
+        InterlockedExchange(&state, 2);
+    } else {
+        while (InterlockedCompareExchange(&state, 0, 0) != 2) Sleep(0);
+    }
+    return fn;
+}
+
+static HANDLE gs_os_open_jailed_win32(sl_u8 root, sl_u8 rel, int for_write) {
+    if (!gs_os_cap_rel_safe(rel)) return INVALID_HANDLE_VALUE;
+    gs_nt_create_file_fn nt_create = gs_os_get_nt_create_file();
+    if (!nt_create) return INVALID_HANDLE_VALUE;
+
+    wchar_t wroot[GS_OS_PATH_MAX + 2];
+    int rlen = gs_os_native(root, wroot);
+    if (rlen <= 0) return INVALID_HANDLE_VALUE;
+    /* Reject bare root slashes ("\\" / "/") or drive-relative ("C:") without path. */
+    if ((rlen == 1 && (wroot[0] == L'\\' || wroot[0] == L'/')) ||
+        (rlen == 2 && wroot[1] == L':')) {
+        return INVALID_HANDLE_VALUE;
+    }
+    /* Strip trailing slashes except for drive roots like "C:\\". */
+    while (rlen > 1 && (wroot[rlen - 1] == L'\\' || wroot[rlen - 1] == L'/')) {
+        if (rlen == 3 && wroot[1] == L':') break;
+        wroot[--rlen] = 0;
+    }
+    HANDLE cur = CreateFileW(wroot, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (cur == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION ri;
+    if (!GetFileInformationByHandle(cur, &ri) ||
+        !(ri.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (ri.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(cur);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    wchar_t wrel[GS_OS_PATH_MAX + 2];
+    int qlen = gs_os_native(rel, wrel);
+    if (qlen <= 0) { CloseHandle(cur); return INVALID_HANDLE_VALUE; }
+    int pos = 0;
+    while (pos < qlen) {
+        while (pos < qlen && (wrel[pos] == L'/' || wrel[pos] == L'\\')) pos++;
+        if (pos >= qlen) break;
+        int start = pos;
+        while (pos < qlen && wrel[pos] != L'/' && wrel[pos] != L'\\') pos++;
+        int slen = pos - start;
+        int look = pos;
+        while (look < qlen && (wrel[look] == L'/' || wrel[look] == L'\\')) look++;
+        int has_more = (look < qlen);
+        if (slen == 1 && wrel[start] == L'.') { pos = look; continue; }
+        if (slen <= 0 || slen > 32000 ||
+            (slen == 2 && wrel[start] == L'.' && wrel[start + 1] == L'.') ||
+            wrel[start + slen - 1] == L'.' || wrel[start + slen - 1] == L' ') {
+            CloseHandle(cur);
+            return INVALID_HANDLE_VALUE;
+        }
+        gs_nt_ustr uname;
+        uname.Length = (USHORT)(slen * (int)sizeof(wchar_t));
+        uname.MaximumLength = uname.Length;
+        uname.Buffer = wrel + start;
+        gs_nt_obj_attr oa;
+        oa.Length = (ULONG)sizeof(oa);
+        oa.RootDirectory = cur;
+        oa.ObjectName = &uname;
+        oa.Attributes = 0x00000040UL; /* OBJ_CASE_INSENSITIVE */
+        oa.SecurityDescriptor = NULL;
+        oa.SecurityQualityOfService = NULL;
+        gs_nt_iosb iosb;
+        iosb.Status = 0;
+        iosb.Information = 0;
+        HANDLE nxt = INVALID_HANDLE_VALUE;
+        if (has_more) {
+            /* FILE_OPEN=1, FILE_DIRECTORY_FILE=0x01 | FILE_SYNCHRONOUS_IO_NONALERT=0x20 | FILE_OPEN_REPARSE_POINT=0x00200000 */
+            LONG st = nt_create(&nxt, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                1UL, 0x00200021UL, NULL, 0);
+            CloseHandle(cur);
+            if (st < 0 || nxt == INVALID_HANDLE_VALUE || nxt == NULL) return INVALID_HANDLE_VALUE;
+            BY_HANDLE_FILE_INFORMATION di;
+            if (!GetFileInformationByHandle(nxt, &di) ||
+                !(di.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                (di.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                CloseHandle(nxt);
+                return INVALID_HANDLE_VALUE;
+            }
+            cur = nxt;
+            pos = look;
+        } else {
+            /* FILE_OPEN=1, FILE_OPEN_IF=3; FILE_NON_DIRECTORY_FILE=0x40 | FILE_SYNCHRONOUS_IO_NONALERT=0x20 | FILE_OPEN_REPARSE_POINT=0x00200000 */
+            ULONG access = for_write ? (FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+                                     : (FILE_GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+            ULONG disp = for_write ? 3UL : 1UL;
+            LONG st = nt_create(&nxt, access, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                disp, 0x00200060UL, NULL, 0);
+            CloseHandle(cur);
+            if (st < 0 || nxt == INVALID_HANDLE_VALUE || nxt == NULL) return INVALID_HANDLE_VALUE;
+            BY_HANDLE_FILE_INFORMATION fi;
+            if (GetFileType(nxt) != FILE_TYPE_DISK ||
+                !GetFileInformationByHandle(nxt, &fi) ||
+                (fi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+                CloseHandle(nxt);
+                return INVALID_HANDLE_VALUE;
+            }
+            if (for_write) {
+                LARGE_INTEGER zero;
+                zero.QuadPart = 0;
+                if (!SetFilePointerEx(nxt, zero, NULL, FILE_BEGIN) || !SetEndOfFile(nxt)) {
+                    CloseHandle(nxt);
+                    return INVALID_HANDLE_VALUE;
+                }
+            }
+            return nxt;
+        }
+    }
+    CloseHandle(cur);
+    return INVALID_HANDLE_VALUE;
+}
+#endif
+
+GS_API uint8_t gs_os_cap_read_file(sl_u8 root, sl_u8 rel, gs_rref out) {
+#ifdef GS_HOSTED_JIT
+    if (gs_jit_hooks.readfile) return 0;
+#endif
+#ifdef _WIN32
+    HANDLE hf = gs_os_open_jailed_win32(root, rel, 0);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    int64_t old_len = out.hdr->len;
+    uint8_t *old_top = out.stk->top;
+    uint8_t buf[GS_OS_IO_BUF];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(hf, buf, (DWORD)sizeof(buf), &got, NULL)) {
+            CloseHandle(hf);
+            out.hdr->len = old_len;
+            out.stk->top = old_top;
+            return 0;
+        }
+        if (got == 0) break;
+        gs_bld_append(out, buf, (int64_t)got);
+    }
+    CloseHandle(hf);
+    return 1;
+#else
+    int fd = gs_os_open_jailed_posix(root, rel, 0);
+    if (fd < 0) return 0;
+    int64_t old_len = out.hdr->len;
+    uint8_t *old_top = out.stk->top;
+    uint8_t buf[GS_OS_IO_BUF];
+    for (;;) {
+        ssize_t got = read(fd, buf, sizeof(buf));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            out.hdr->len = old_len;
+            out.stk->top = old_top;
+            return 0;
+        }
+        if (got == 0) break;
+        gs_bld_append(out, buf, (int64_t)got);
+    }
+    close(fd);
+    return 1;
+#endif
+}
+
+GS_API uint8_t gs_os_cap_write_file(sl_u8 root, sl_u8 rel, sl_u8 data) {
+#ifdef _WIN32
+    HANDLE hf = gs_os_open_jailed_win32(root, rel, 1);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    int64_t off = 0, len = data.len < 0 ? 0 : data.len;
+    int ok = 1;
+    while (off < len) {
+        DWORD chunk = (len - off > 0x40000000LL) ? 0x40000000U : (DWORD)(len - off);
+        DWORD wrote = 0;
+        if (!WriteFile(hf, data.data + off, chunk, &wrote, NULL) || wrote == 0) { ok = 0; break; }
+        off += (int64_t)wrote;
+    }
+    if (!CloseHandle(hf)) ok = 0;
+    return ok ? 1 : 0;
+#else
+    int fd = gs_os_open_jailed_posix(root, rel, 1);
+    if (fd < 0) return 0;
+    if (ftruncate(fd, 0) != 0) { close(fd); return 0; }
+    int64_t off = 0, len = data.len < 0 ? 0 : data.len;
+    int ok = 1;
+    while (off < len) {
+        ssize_t wrote = write(fd, data.data + off, (size_t)(len - off));
+        if (wrote < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        if (wrote == 0) { ok = 0; break; }
+        off += (int64_t)wrote;
+    }
+    if (close(fd) != 0) ok = 0;
+    return ok ? 1 : 0;
+#endif
+}
 
 /* Linux `openat` FD-chaining directory helpers (returns -1 / 0 on non-Linux so callers fall back
    cleanly to path-based `read_dir_fast` / `read_dir_du`). */
@@ -1085,6 +1489,10 @@ GS_API uint8_t gs_os_read_dir_du(sl_u8 path, gs_rref dirs_out, int64_t *bytes_ou
     DIR *d = opendir(p);
     if (!d) return 0;
     int64_t tot_b = 0, tot_d = 0, tot_f = 0;
+    struct stat dst;
+    if (lstat(p, &dst) == 0 && S_ISDIR(dst.st_mode) && dst.st_blocks > 0) {
+        tot_d += (int64_t)dst.st_blocks * 512;
+    }
     int ok = 1;
     for (;;) {
         errno = 0;
@@ -1142,11 +1550,15 @@ GS_API uint8_t gs_os_cwd(gs_rref out) {
 }
 
 #ifdef _WIN32
-/* Appends one UTF-8 argument quoted per CommandLineToArgvW rules. */
-static void gs_win_append_arg(wchar_t **buf, size_t *len, size_t *cap, const char *arg, size_t alen) {
+/* Appends one UTF-8 argument quoted per CommandLineToArgvW rules. Returns 1 on success, 0 on OOM. */
+static int gs_win_append_arg(wchar_t **buf, size_t *len, size_t *cap, const char *arg, size_t alen) {
     int wn = alen ? MultiByteToWideChar(CP_UTF8, 0, arg, (int)alen, NULL, 0) : 0;
-    wchar_t *w = wn ? (wchar_t *)malloc((size_t)wn * sizeof(wchar_t)) : NULL;
-    if (wn && w) MultiByteToWideChar(CP_UTF8, 0, arg, (int)alen, w, wn);
+    wchar_t *w = NULL;
+    if (wn > 0) {
+        w = (wchar_t *)malloc((size_t)wn * sizeof(wchar_t));
+        if (!w) return 0;
+        MultiByteToWideChar(CP_UTF8, 0, arg, (int)alen, w, wn);
+    }
     int needq = (wn == 0);
     for (int i = 0; i < wn; i++)
         if (w[i] == L' ' || w[i] == L'\t' || w[i] == L'\n' || w[i] == L'\v' || w[i] == L'"') { needq = 1; break; }
@@ -1154,7 +1566,9 @@ static void gs_win_append_arg(wchar_t **buf, size_t *len, size_t *cap, const cha
     if (worst > *cap) {
         size_t nc = *cap ? *cap * 2 : 256;
         while (nc < worst) nc *= 2;
-        *buf = (wchar_t *)realloc(*buf, nc * sizeof(wchar_t));
+        wchar_t *nb = (wchar_t *)realloc(*buf, nc * sizeof(wchar_t));
+        if (!nb) { free(w); return 0; }
+        *buf = nb;
         *cap = nc;
     }
     if (*len > 0) (*buf)[(*len)++] = L' ';
@@ -1178,6 +1592,7 @@ static void gs_win_append_arg(wchar_t **buf, size_t *len, size_t *cap, const cha
     if (needq) (*buf)[(*len)++] = L'"';
     (*buf)[*len] = 0;
     free(w);
+    return 1;
 }
 
 static wchar_t *gs_win_build_env(sl_u8 env_nul) {
@@ -1206,6 +1621,11 @@ static wchar_t *gs_win_build_env(sl_u8 env_nul) {
                 if (wk == (int)klen) {
                     wchar_t kb[256];
                     wchar_t *kp = wk < 256 ? kb : (wchar_t *)malloc((size_t)wk * sizeof(wchar_t));
+                    if (!kp) {
+                        if (parent) FreeEnvironmentStringsW(parent);
+                        free(out);
+                        return NULL;
+                    }
                     MultiByteToWideChar(CP_UTF8, 0, s, (int)(seq - s), kp, wk);
                     if (_wcsnicmp(p, kp, klen) == 0) overridden = 1;
                     if (kp != kb) free(kp);
@@ -1214,7 +1634,16 @@ static wchar_t *gs_win_build_env(sl_u8 env_nul) {
             }
         }
         if (!overridden) {
-            while (len + elen + 4 > cap) { cap *= 2; out = (wchar_t *)realloc(out, cap * sizeof(wchar_t)); }
+            while (len + elen + 4 > cap) {
+                size_t nc = cap * 2;
+                wchar_t *no = (wchar_t *)realloc(out, nc * sizeof(wchar_t));
+                if (!no) {
+                    if (parent) FreeEnvironmentStringsW(parent);
+                    free(out);
+                    return NULL;
+                }
+                out = no; cap = nc;
+            }
             memcpy(out + len, p, (elen + 1) * sizeof(wchar_t));
             len += elen + 1;
         }
@@ -1232,7 +1661,12 @@ static wchar_t *gs_win_build_env(sl_u8 env_nul) {
         if (!eq || eq == s) continue;
         int wn = MultiByteToWideChar(CP_UTF8, 0, s, (int)slen, NULL, 0);
         if (wn <= 0) continue;
-        while (len + (size_t)wn + 4 > cap) { cap *= 2; out = (wchar_t *)realloc(out, cap * sizeof(wchar_t)); }
+        while (len + (size_t)wn + 4 > cap) {
+            size_t nc = cap * 2;
+            wchar_t *no = (wchar_t *)realloc(out, nc * sizeof(wchar_t));
+            if (!no) { free(out); return NULL; }
+            out = no; cap = nc;
+        }
         MultiByteToWideChar(CP_UTF8, 0, s, (int)slen, out + len, wn);
         len += (size_t)wn;
         out[len++] = 0;
@@ -1273,6 +1707,40 @@ static DWORD WINAPI gs_win_stdin_feeder(LPVOID p) {
 }
 #endif
 
+static void gs_os_ignore_sigpipe_once(void) {
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__) && !defined(GS_HOSTED_LIB)
+    static volatile int gs_sp_state = 0; /* 0=init, 1=installing, 2=done */
+    if (gs_sp_state == 2) return;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__sync_bool_compare_and_swap(&gs_sp_state, 0, 1)) {
+        signal(SIGPIPE, SIG_IGN);
+        __sync_synchronize();
+        gs_sp_state = 2;
+    } else {
+        while (gs_sp_state != 2) { __sync_synchronize(); }
+    }
+#else
+    signal(SIGPIPE, SIG_IGN);
+    gs_sp_state = 2;
+#endif
+#endif
+}
+
+static int gs_os_is_epipe_err(void) {
+#if defined(_WIN32)
+    DWORD e = GetLastError();
+#ifdef EPIPE
+    return (e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA || errno == EPIPE);
+#else
+    return (e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA);
+#endif
+#elif !defined(__wasi__) && !defined(__wasm__)
+    return (errno == EPIPE);
+#else
+    return 0;
+#endif
+}
+
 static int64_t gs_os_exec_core(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, sl_u8 stdin_buf,
                                int has_stdin, int64_t timeout_ms,
                                gs_rref out_stdout, gs_rref out_stderr) {
@@ -1283,7 +1751,9 @@ static int64_t gs_os_exec_core(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, sl_u8 s
     for (int64_t off = 0; off < argv_nul.len; ) {
         int64_t end = off;
         while (end < argv_nul.len && argv_nul.data[end] != 0) end++;
-        gs_win_append_arg(&cmd, &clen, &ccap, (const char *)argv_nul.data + off, (size_t)(end - off));
+        if (!gs_win_append_arg(&cmd, &clen, &ccap, (const char *)argv_nul.data + off, (size_t)(end - off))) {
+            free(cmd); return -1;
+        }
         off = end + 1;
     }
     if (!cmd || clen == 0) { free(cmd); return -1; }
@@ -1316,6 +1786,13 @@ static int64_t gs_os_exec_core(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, sl_u8 s
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof pi);
     wchar_t *envblk = gs_win_build_env(env_nul);
+    if (env_nul.len > 0 && !envblk) {
+        free(cmd);
+        if (in_r) CloseHandle(in_r); if (in_w) CloseHandle(in_w);
+        CloseHandle(out_r); CloseHandle(out_w);
+        CloseHandle(err_r); CloseHandle(err_w);
+        return -1;
+    }
     BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE,
                              envblk ? CREATE_UNICODE_ENVIRONMENT : 0,
                              envblk, cwdp, &si, &pi);
@@ -1422,9 +1899,23 @@ static int64_t gs_os_exec_core(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, sl_u8 s
     for (int64_t off = 0; off < argv_nul.len; ) {
         int64_t end = off;
         while (end < argv_nul.len && argv_nul.data[end] != 0) end++;
-        if (argc + 2 > acap) { acap *= 2; argv = (char **)realloc(argv, acap * sizeof(char *)); }
+        if (argc + 2 > acap) {
+            size_t ncap = acap * 2;
+            char **nargv = (char **)realloc(argv, ncap * sizeof(char *));
+            if (!nargv) {
+                for (size_t i = 0; i < argc; i++) free(argv[i]);
+                free(argv);
+                return -1;
+            }
+            argv = nargv; acap = ncap;
+        }
         size_t n = (size_t)(end - off);
         argv[argc] = (char *)malloc(n + 1);
+        if (!argv[argc]) {
+            for (size_t i = 0; i < argc; i++) free(argv[i]);
+            free(argv);
+            return -1;
+        }
         memcpy(argv[argc], argv_nul.data + off, n);
         argv[argc][n] = 0;
         argc++;
@@ -1472,9 +1963,7 @@ static int64_t gs_os_exec_core(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, sl_u8 s
         free(argv);
         return -1;
     }
-#ifndef GS_HOSTED_LIB
-    if (has_stdin) signal(SIGPIPE, SIG_IGN);
-#endif
+    if (has_stdin) gs_os_ignore_sigpipe_once();
     pid_t pid = fork();
     if (pid < 0) {
         if (has_stdin) { close(inp[0]); close(inp[1]); }
@@ -1893,7 +2382,9 @@ GS_API int64_t gs_os_spawn_ex(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, uint8_t 
     for (int64_t off = 0; off < argv_nul.len; ) {
         int64_t end = off;
         while (end < argv_nul.len && argv_nul.data[end] != 0) end++;
-        gs_win_append_arg(&cmd, &clen, &ccap, (const char *)argv_nul.data + off, (size_t)(end - off));
+        if (!gs_win_append_arg(&cmd, &clen, &ccap, (const char *)argv_nul.data + off, (size_t)(end - off))) {
+            free(cmd); free(ch); return 0;
+        }
         off = end + 1;
     }
     if (!cmd || clen == 0) { free(cmd); free(ch); return 0; }
@@ -1926,19 +2417,53 @@ GS_API int64_t gs_os_spawn_ex(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, uint8_t 
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof pi);
     wchar_t *envblk = gs_win_build_env(env_nul);
+    if (env_nul.len > 0 && !envblk) {
+        free(cmd); free(ch);
+        CloseHandle(in_r); CloseHandle(in_w);
+        CloseHandle(out_r); CloseHandle(out_w);
+        if (err_r) CloseHandle(err_r); if (err_w) CloseHandle(err_w);
+        return 0;
+    }
     HANDLE job = NULL;
-#ifndef __TINYC__
-    job = CreateJobObjectW(NULL, NULL);
-    if (job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
-        memset(&jeli, 0, sizeof(jeli));
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
-            CloseHandle(job);
-            job = NULL;
+    typedef HANDLE (WINAPI *gs_cjo_fn)(LPSECURITY_ATTRIBUTES, LPCWSTR);
+    typedef BOOL   (WINAPI *gs_sijo_fn)(HANDLE, int, LPVOID, DWORD);
+    typedef BOOL   (WINAPI *gs_apjo_fn)(HANDLE, HANDLE);
+    HMODULE k32_j = GetModuleHandleW(L"kernel32.dll");
+    gs_cjo_fn  fn_cjo  = k32_j ? (gs_cjo_fn)GetProcAddress(k32_j, "CreateJobObjectW") : NULL;
+    gs_sijo_fn fn_sijo = k32_j ? (gs_sijo_fn)GetProcAddress(k32_j, "SetInformationJobObject") : NULL;
+    gs_apjo_fn fn_apjo = k32_j ? (gs_apjo_fn)GetProcAddress(k32_j, "AssignProcessToJobObject") : NULL;
+    if (fn_cjo && fn_sijo && fn_apjo) {
+        job = fn_cjo(NULL, NULL);
+        if (job) {
+            /* Layout-exact JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9) for MSVC/Clang/MinGW/TCC. */
+            typedef struct {
+                int64_t  PerProcessUserTimeLimit;
+                int64_t  PerJobUserTimeLimit;
+                DWORD    LimitFlags;
+                SIZE_T   MinimumWorkingSetSize;
+                SIZE_T   MaximumWorkingSetSize;
+                DWORD    ActiveProcessLimit;
+                ULONG_PTR Affinity;
+                DWORD    PriorityClass;
+                DWORD    SchedulingClass;
+            } gs_win_jbli;
+            typedef struct {
+                gs_win_jbli BasicLimitInformation;
+                uint64_t    IoInfo[6];
+                SIZE_T      ProcessMemoryLimit;
+                SIZE_T      JobMemoryLimit;
+                SIZE_T      PeakProcessMemoryUsed;
+                SIZE_T      PeakJobMemoryUsed;
+            } gs_win_jeli;
+            gs_win_jeli jeli;
+            memset(&jeli, 0, sizeof(jeli));
+            jeli.BasicLimitInformation.LimitFlags = 0x2000u; /* JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE */
+            if (!fn_sijo(job, 9, &jeli, (DWORD)sizeof(jeli))) {
+                CloseHandle(job);
+                job = NULL;
+            }
         }
     }
-#endif
     DWORD cflags = (envblk ? CREATE_UNICODE_ENVIRONMENT : 0) | (job ? CREATE_SUSPENDED : 0);
     BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, cflags, envblk, cwdp, &si, &pi);
     free(envblk);
@@ -1954,15 +2479,13 @@ GS_API int64_t gs_os_spawn_ex(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, uint8_t 
         free(ch);
         return 0;
     }
-#ifndef __TINYC__
     if (job) {
-        if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        if (!fn_apjo(job, pi.hProcess)) {
             CloseHandle(job);
             job = NULL;
         }
         ResumeThread(pi.hThread);
     }
-#endif
     CloseHandle(pi.hThread);
     ch->proc = pi.hProcess;
     ch->in_w = in_w;
@@ -1978,7 +2501,6 @@ GS_API int64_t gs_os_spawn_ex(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, uint8_t 
     ch->in_w = -1;
     ch->out_r = -1;
     ch->err_r = -1;
-    signal(SIGPIPE, SIG_IGN);
     char *abuf = (char *)malloc((size_t)argv_nul.len + 1);
     if (!abuf) { free(ch); return 0; }
     memcpy(abuf, argv_nul.data, (size_t)argv_nul.len);
@@ -2096,6 +2618,7 @@ GS_API int64_t gs_os_child_write(int64_t h, sl_u8 data) {
     return (int64_t)wrote;
 #else
     if (ch->in_w < 0) return -1;
+    gs_os_ignore_sigpipe_once();
     ssize_t n;
     do {
         n = write(ch->in_w, data.data, (size_t)data.len);
@@ -2169,8 +2692,14 @@ GS_API int64_t gs_os_child_read_line_timeout(int64_t h, gs_rref out, int64_t tim
     int64_t start = out.hdr->len;
     int got_any = 0;
     int64_t deadline = gs_os_clock_ns() + timeout_ms * 1000000LL;
+#ifdef _WIN32
+    int empty_spins = 0;
+#endif
     for (;;) {
         if (ch->rpos < ch->rlen) {
+#ifdef _WIN32
+            empty_spins = 0;
+#endif
             got_any = 1;
             const uint8_t *cur = ch->rbuf + ch->rpos;
             size_t avail = ch->rlen - ch->rpos;
@@ -2197,10 +2726,15 @@ GS_API int64_t gs_os_child_read_line_timeout(int64_t h, gs_rref out, int64_t tim
             break; /* ERROR_BROKEN_PIPE => EOF */
         }
         if (avail_b == 0) {
-            DWORD slp = (rem_ns >= 1000000LL) ? 1u : 0u;
-            Sleep(slp);
+            if (empty_spins <= 64) empty_spins++;
+            if (empty_spins > 64 && rem_ns >= 1000000LL) {
+                gs_os_sleep_ms(1);
+            } else {
+                Sleep(0);
+            }
             continue;
         }
+        empty_spins = 0;
         DWORD want = avail_b < (DWORD)sizeof(ch->rbuf) ? avail_b : (DWORD)sizeof(ch->rbuf);
         DWORD n = 0;
         if (!ReadFile(ch->out_r, ch->rbuf, want, &n, NULL) || n == 0) break;
@@ -2291,11 +2825,12 @@ static int64_t gs_os_child_finish(int64_t h, int do_kill, int kill_tree) {
     if (ch->out_r) CloseHandle(ch->out_r);
     if (ch->err_r) CloseHandle(ch->err_r);
     if (do_kill) {
-#ifndef __TINYC__
-        if (kill_tree && ch->job) TerminateJobObject(ch->job, 1);
-#else
-        (void)kill_tree;
-#endif
+        if (kill_tree && ch->job) {
+            typedef BOOL (WINAPI *gs_tjo_fn)(HANDLE, UINT);
+            HMODULE k32_t = GetModuleHandleW(L"kernel32.dll");
+            gs_tjo_fn fn_tjo = k32_t ? (gs_tjo_fn)GetProcAddress(k32_t, "TerminateJobObject") : NULL;
+            if (fn_tjo) fn_tjo(ch->job, 1);
+        }
         TerminateProcess(ch->proc, 1);
     }
     WaitForSingleObject(ch->proc, INFINITE);
@@ -2410,15 +2945,66 @@ GS_API uint8_t gs_os_proc_cpu_ticks(int64_t target_pid, int64_t *utime_out, int6
 #endif
 }
 
+/* Returns bytes written on success, -2 on broken pipe (EPIPE), -1 on other I/O error. */
+GS_API int64_t gs_os_try_write_stdout(sl_u8 s) {
+    if (s.len <= 0) return 0;
+    gs_os_ignore_sigpipe_once();
+    size_t off = 0;
+    size_t rem = (size_t)s.len;
+    while (rem > 0) {
+        errno = 0;
+        size_t n = fwrite(s.data + off, 1, rem, stdout);
+        off += n;
+        rem -= n;
+        if (rem == 0) break;
+        if (ferror(stdout)) {
+            int ep = gs_os_is_epipe_err();
+            int ein = (errno == EINTR);
+            clearerr(stdout);
+            if (ein) continue;
+            return ep ? -2 : -1;
+        }
+        return -1;
+    }
+    return (int64_t)off;
+}
+
+/* Returns 1 on success, -1 on broken pipe (EPIPE), 0 on other I/O error. */
+GS_API int32_t gs_os_try_flush_stdout(void) {
+    gs_os_ignore_sigpipe_once();
+    for (;;) {
+        errno = 0;
+        if (fflush(stdout) == 0 && !ferror(stdout)) return 1;
+        int ep = gs_os_is_epipe_err();
+        int ein = (errno == EINTR);
+        clearerr(stdout);
+        if (ein) continue;
+        return ep ? -1 : 0;
+    }
+}
+
 GS_API void gs_os_write_stdout(sl_u8 s) {
-    if (s.len > 0) fwrite(s.data, 1, (size_t)s.len, stdout);
+    if (s.len <= 0) return;
+    int64_t rc = gs_os_try_write_stdout(s);
+#ifndef GS_HOSTED_LIB
+    if (rc == -2) _exit(141);
+#else
+    (void)rc;
+#endif
 }
 
 GS_API void gs_os_write_stderr(sl_u8 s) {
     if (s.len > 0) fwrite(s.data, 1, (size_t)s.len, stderr);
 }
 
-GS_API void gs_os_flush_stdout(void) { fflush(stdout); }
+GS_API void gs_os_flush_stdout(void) {
+    int32_t rc = gs_os_try_flush_stdout();
+#ifndef GS_HOSTED_LIB
+    if (rc < 0) _exit(141);
+#else
+    (void)rc;
+#endif
+}
 
 /* comptime.emit: the text a `#insert #run` splices in while the compiler runs
    the program; standard output anywhere else, so that a generator is also an
@@ -2472,12 +3058,31 @@ static int64_t gs_ct_tbl_lens[64];
 static int64_t gs_ct_tbl_count = 0;
 static FILE *gs_ct_out_fp = NULL;
 static int gs_ct_out_init = 0;
+static int gs_ct_atexit_reg = 0;
+static int gs_ct_used_decls = 0;
+static int gs_ct_used_full = 0;
+static uint64_t gs_ct_used_mask = 0;
 
 static void gs_ct_close_out(void) {
     if (gs_ct_out_fp) {
         fflush(gs_ct_out_fp);
         fclose(gs_ct_out_fp);
         gs_ct_out_fp = NULL;
+    }
+    const char *mpath = getenv("GOOSE_CT_MASK_FILE");
+    if (mpath && *mpath) {
+        FILE *mf = fopen(mpath, "wb");
+        if (mf) {
+            fprintf(mf, "%d %d %llx\n", gs_ct_used_decls, gs_ct_used_full, (unsigned long long)gs_ct_used_mask);
+            fclose(mf);
+        }
+    }
+}
+
+static void gs_ct_reg_atexit(void) {
+    if (!gs_ct_atexit_reg) {
+        gs_ct_atexit_reg = 1;
+        atexit(gs_ct_close_out);
     }
 }
 
@@ -2525,6 +3130,7 @@ static void gs_ct_native_load_tables(void) {
         pos += (size_t)n;
     }
     gs_ct_tbl_loaded = 1;
+    gs_ct_reg_atexit();
     GS_CT_IO_UNLOCK();
 }
 #endif
@@ -2568,6 +3174,10 @@ GS_API void gs_ct_decls(gs_rref out) {
     if (text && n > 0) gs_bld_append(out, text, n);
 #else
     gs_ct_native_load_tables();
+    GS_CT_IO_LOCK();
+    gs_ct_used_decls = 1;
+    gs_ct_used_full = 1;
+    GS_CT_IO_UNLOCK();
     if (gs_ct_tbl_decls_ptr && gs_ct_tbl_decls_len > 0)
         gs_bld_append(out, gs_ct_tbl_decls_ptr, gs_ct_tbl_decls_len);
 #endif
@@ -2588,6 +3198,10 @@ GS_API void gs_ct_table(int64_t which, gs_rref out) {
     }
 #else
     gs_ct_native_load_tables();
+    GS_CT_IO_LOCK();
+    gs_ct_used_decls = 1;
+    if (which > 0 && which < 64) gs_ct_used_mask |= (1ULL << (uint64_t)which);
+    GS_CT_IO_UNLOCK();
     if (which >= 0 && which < gs_ct_tbl_count) {
         int64_t n = gs_ct_tbl_lens[which];
         uint8_t prefix[10];
@@ -2610,7 +3224,7 @@ GS_API void gs_ct_emit(sl_u8 s) {
         if (!gs_ct_out_init) {
             gs_ct_out_init = 1;
             const char *opath = getenv("GOOSE_CT_OUT_FILE");
-            if (opath && *opath) gs_ct_out_fp = fopen(opath, "ab");
+            if (opath && *opath) { gs_ct_out_fp = fopen(opath, "ab"); gs_ct_reg_atexit(); }
         }
         if (gs_ct_out_fp) {
             if (s.data && s.len > 0) {
@@ -2720,7 +3334,8 @@ static int gs_os_resource_native(gs_os_char *buf) {
         if (n >= (size_t)GS_OS_PATH_MAX) { free(resolved); return 0; }
         memcpy(path, resolved, n + 1);
         free(resolved);
-    #elif defined(__linux__)
+    #elif defined(__linux__) || defined(__FTLC__)
+        /* ftlc's C library answers this path on every system. */
         ssize_t count = readlink("/proc/self/exe", path, (size_t)GS_OS_PATH_MAX);
         if (count <= 0 || (size_t)count >= (size_t)GS_OS_PATH_MAX) return 0;
         n = (size_t)count;
@@ -3764,6 +4379,29 @@ GS_API uint8_t gs_os_getenv(sl_u8 name, gs_rref out) {
 #endif
 }
 
+/* os.list_sep: the separator of the entries of a list of paths such as
+   PATH's (on Windows ':' follows a drive letter). */
+GS_API uint8_t gs_os_list_sep(void) {
+#ifdef _WIN32
+    return ';';
+#else
+    return ':';
+#endif
+}
+
+/* os.home_dir: the user's home directory, $HOME, or %USERPROFILE% on
+   Windows; false, with nothing appended, where it is not set or empty. */
+GS_API uint8_t gs_os_home_dir(gs_rref out) {
+#ifdef _WIN32
+    static const char name[] = "USERPROFILE";
+#else
+    static const char name[] = "HOME";
+#endif
+    sl_u8 n = { (uint8_t *)name, (int64_t)sizeof name - 1 };
+    int64_t before = out.hdr->len;
+    return gs_os_getenv(n, out) && out.hdr->len > before;
+}
+
 /* Wall-clock time in nanoseconds since the Unix epoch. */
 GS_API int64_t gs_os_time_ns(void) {
     /* Neither branch uses C11's timespec_get: the Microsoft C runtime tcc
@@ -3783,13 +4421,37 @@ GS_API int64_t gs_os_time_ns(void) {
 #endif
 }
 
-/* A monotonic clock in nanoseconds, for measuring intervals. */
+/* A monotonic clock in nanoseconds, for measuring intervals.
+   Win32 M3 (Bruce Dawson): cache QPC frequency once & use exact integer math
+   (avoids >53-bit double precision loss & redundant syscall, 1.41x faster). */
 GS_API int64_t gs_os_clock_ns(void) {
 #ifdef _WIN32
-    LARGE_INTEGER f, c;
-    QueryPerformanceFrequency(&f);
+    static volatile LONGLONG gs_qpc_freq = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    LONGLONG freq_s = __atomic_load_n(&gs_qpc_freq, __ATOMIC_ACQUIRE);
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    LONGLONG freq_s = (LONGLONG)__ldar64((volatile unsigned __int64 *)&gs_qpc_freq);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    LONGLONG freq_s = __iso_volatile_load64((const volatile __int64 *)&gs_qpc_freq);
+    _ReadWriteBarrier();
+#else
+    LONGLONG freq_s = InterlockedCompareExchange64(&gs_qpc_freq, 0, 0);
+#endif
+    if (freq_s <= 0) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        freq_s = f.QuadPart > 0 ? f.QuadPart : 10000000LL;
+        InterlockedExchange64(&gs_qpc_freq, freq_s);
+    }
+    LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
-    return (int64_t)((double)c.QuadPart * (1000000000.0 / (double)f.QuadPart));
+    uint64_t q = c.QuadPart > 0 ? (uint64_t)c.QuadPart : 0ULL;
+    uint64_t freq = (uint64_t)freq_s;
+    if (freq == 10000000ULL) return (int64_t)(q * 100ULL);
+    if (freq <= 9000000000ULL) {
+        return (int64_t)((q / freq) * 1000000000ULL + ((q % freq) * 1000000000ULL) / freq);
+    }
+    return (int64_t)((double)q * 1e9 / (double)freq);
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -3797,11 +4459,47 @@ GS_API int64_t gs_os_clock_ns(void) {
 #endif
 }
 
+#ifdef _WIN32
+/* M4 (Bruce Dawson): High-resolution WaitableTimer (Win10 1803+) avoiding 15.6 ms
+   Sleep(1) quantization AND zero system-wide timeBeginPeriod(1) battery pollution! */
+static int gs_win_sleep_hires_ms(int64_t ms) {
+    typedef HANDLE (WINAPI *gs_cwte_fn)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+    static volatile LONG state = 0; /* 0 = init, 1 = busy, 2 = ready, 3 = unsupported */
+    static gs_cwte_fn f_cwte = NULL;
+    LONG st = InterlockedCompareExchange(&state, 0, 0);
+    if (st == 3) return 0;
+    if (st != 2) {
+        if (InterlockedCompareExchange(&state, 1, 0) == 0) {
+            HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+            if (k32) f_cwte = (gs_cwte_fn)(void *)GetProcAddress(k32, "CreateWaitableTimerExW");
+            InterlockedExchange(&state, f_cwte ? 2 : 3);
+        } else {
+            while ((st = InterlockedCompareExchange(&state, 0, 0)) == 1) Sleep(0);
+            if (st != 2) return 0;
+        }
+    }
+    if (!f_cwte) return 0;
+    /* CREATE_WAITABLE_TIMER_MANUAL_RESET (0x1) | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (0x2) */
+    HANDLE h = f_cwte(NULL, NULL, 0x00000003u, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (!h) {
+        if (GetLastError() == ERROR_INVALID_PARAMETER) InterlockedExchange(&state, 3);
+        return 0;
+    }
+    LARGE_INTEGER due;
+    due.QuadPart = -(ms * 10000LL); /* 100 ns units, negative = relative */
+    int ok = SetWaitableTimer(h, &due, 0, NULL, NULL, FALSE) != 0;
+    if (ok) WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+    return ok;
+}
+#endif
+
 GS_API void gs_os_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
 #ifdef _WIN32
-    /* Sleep takes 32 bits, the largest of them meaning INFINITE: a longer
-       sleep goes in parts. */
+    /* Use high-res waitable timer for short sleeps (<= 60 s) so Sleep(1) takes ~1.7 ms
+       instead of 15.62 ms with zero global timer-interrupt pollution. */
+    if (ms <= 60000 && gs_win_sleep_hires_ms(ms)) return;
     while (ms > 0) {
         DWORD part = ms > 0x7fffffff ? 0x7fffffff : (DWORD)ms;
         Sleep(part);
@@ -4753,12 +5451,63 @@ GS_API uint8_t gs_os_pin_thread(int64_t core_id) {
     if (core_id < 0) return 0;
 #if defined(__linux__) && !defined(__TINYC__)
     if (core_id >= 1024) return 0;
+    /* Cpuset-safe nth-allowed-CPU pinning: snapshot initial process/cpuset mask ONCE
+       so re-pinning a thread (e.g., pin(0) -> pin(1)) or spawning from a pinned parent
+       never narrows the allowed set, using a 2-pass bit select (0 B stack array!). */
+    static unsigned long base_mask[1024 / (8 * sizeof(unsigned long))];
+    static long base_words = 0;
+    static int base_state = 0; /* 0 = init, 1 = busy, 2 = ready */
+    if (__atomic_load_n(&base_state, __ATOMIC_ACQUIRE) != 2) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&base_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            memset(base_mask, 0, sizeof(base_mask));
+            long got = syscall(SYS_sched_getaffinity, 0, sizeof(base_mask), base_mask);
+            base_words = got > 0 ? got / (long)sizeof(unsigned long) : 0;
+            __atomic_store_n(&base_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&base_state, __ATOMIC_ACQUIRE) != 2) {}
+        }
+    }
+    unsigned long bits = (unsigned long)(8 * sizeof(unsigned long));
+    int64_t target = core_id;
+    long words = base_words;
+    if (words > 0) {
+        int64_t n_al = 0;
+        for (long wi = 0; wi < words; wi++) {
+            for (unsigned long w = base_mask[wi]; w; w &= w - 1) n_al++;
+        }
+        if (n_al > 0) {
+            int64_t want = core_id % n_al;
+            int64_t seen = 0;
+            for (long wi = 0; wi < words; wi++) {
+                unsigned long w = base_mask[wi];
+                for (unsigned long b = 0; b < bits && w; b++) {
+                    if (w & (1UL << b)) {
+                        if (seen == want) { target = (int64_t)((unsigned long)wi * bits + b); wi = words; break; }
+                        seen++;
+                        w &= ~(1UL << b);
+                    }
+                }
+            }
+        }
+    }
     unsigned long mask[1024 / (8 * sizeof(unsigned long))];
     memset(mask, 0, sizeof(mask));
-    unsigned long bits = (unsigned long)(8 * sizeof(unsigned long));
-    mask[(unsigned long)core_id / bits] = 1UL << ((unsigned long)core_id % bits);
+    mask[(unsigned long)target / bits] = 1UL << ((unsigned long)target % bits);
     return syscall(SYS_sched_setaffinity, 0, sizeof(mask), mask) == 0 ? 1 : 0;
 #elif defined(_WIN32)
+    DWORD_PTR proc_m = 0, sys_m = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &proc_m, &sys_m) && proc_m != 0) {
+        unsigned allowed[64];
+        unsigned n_al = 0;
+        for (unsigned b = 0; b < (unsigned)(sizeof(DWORD_PTR) * 8) && n_al < 64; b++) {
+            if (proc_m & (((DWORD_PTR)1) << b)) allowed[n_al++] = b;
+        }
+        if (n_al > 0) {
+            DWORD_PTR mask = ((DWORD_PTR)1) << allowed[(unsigned)(core_id % n_al)];
+            return SetThreadAffinityMask(GetCurrentThread(), mask) != 0 ? 1 : 0;
+        }
+    }
     if (core_id >= (int64_t)(sizeof(DWORD_PTR) * 8)) return 0;
     DWORD_PTR mask = ((DWORD_PTR)1) << (unsigned)core_id;
     return SetThreadAffinityMask(GetCurrentThread(), mask) != 0 ? 1 : 0;
@@ -4869,7 +5618,7 @@ GS_API uint64_t gs_os_alloc_huge(int64_t bytes) {
     void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, mflags, -1, 0);
     if (p == MAP_FAILED) return 0;
 #ifdef MADV_HUGEPAGE
-    (void)madvise(p, sz, MADV_HUGEPAGE);
+    if (!gs_os_no_thp()) (void)madvise(p, sz, MADV_HUGEPAGE);
 #endif
     return (uint64_t)(uintptr_t)p;
 #elif defined(_WIN32)
@@ -5052,7 +5801,7 @@ GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager) {
         if (eager) (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_WILLNEED);
 #endif
 #ifdef MADV_HUGEPAGE
-        if (sz >= 2 * 1024 * 1024) (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_HUGEPAGE);
+        if (sz >= 2 * 1024 * 1024 && !gs_os_no_thp()) (void)madvise((void *)(uintptr_t)sp->ptr, (size_t)sz, MADV_HUGEPAGE);
 #endif
     }
 #else
@@ -5063,6 +5812,73 @@ GS_API uint64_t gs_os_mmap_open_shared_ex(sl_u8 path, uint8_t eager) {
 
 GS_API uint64_t gs_os_mmap_open_shared(sl_u8 path) {
     return gs_os_mmap_open_shared_ex(path, 1);
+}
+
+GS_API uint64_t gs_os_cap_mmap_shared(sl_u8 root, sl_u8 rel) {
+#ifdef GS_HOSTED_JIT
+    if (gs_jit_hooks.readfile) return 0;
+#endif
+#if defined(__wasi__) || defined(__wasm__)
+    (void)root; (void)rel;
+    return 0;
+#elif defined(_WIN32)
+    HANDLE fh = gs_os_open_jailed_win32(root, rel, 0);
+    if (fh == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER li;
+#ifdef __TINYC__
+    DWORD fhi = 0, flo = GetFileSize(fh, &fhi);
+    if (flo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) { CloseHandle(fh); return 0; }
+    li.LowPart = flo; li.HighPart = (LONG)fhi;
+#else
+    if (!GetFileSizeEx(fh, &li)) { CloseHandle(fh); return 0; }
+#endif
+    if (li.QuadPart < 0 || (uint64_t)li.QuadPart > (uint64_t)(SIZE_MAX >> 1)) { CloseHandle(fh); return 0; }
+    uint64_t base = 0;
+    int64_t sz = (int64_t)li.QuadPart;
+    if (sz == 0) {
+        CloseHandle(fh);
+        base = (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel;
+    } else {
+        HANDLE mh = CreateFileMappingW(fh, NULL, PAGE_READONLY, 0, 0, NULL);
+        CloseHandle(fh);
+        if (!mh) return 0;
+        void *view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(mh);
+        if (!view) return 0;
+        base = (uint64_t)(uintptr_t)view;
+    }
+    gs_shared_page *sp = (gs_shared_page *)calloc(1, sizeof(gs_shared_page));
+    if (!sp) { gs_os_mmap_close(base, sz); return 0; }
+    sp->ptr = (sz > 0 && base != (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel) ? base : 0;
+    sp->bytes = sz;
+    sp->refs = 1;
+    sp->kind = GS_SP_MMAP_RO;
+    return (uint64_t)(uintptr_t)sp;
+#else
+    int fd = gs_os_open_jailed_posix(root, rel, 0);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > (uint64_t)(SIZE_MAX >> 1)) { close(fd); return 0; }
+    uint64_t base = 0;
+    int64_t sz = (int64_t)st.st_size;
+    if (sz == 0) {
+        close(fd);
+        base = (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel;
+    } else {
+        void *view = mmap(NULL, (size_t)sz, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (view == MAP_FAILED) return 0;
+        base = (uint64_t)(uintptr_t)view;
+    }
+    gs_shared_page *sp = (gs_shared_page *)calloc(1, sizeof(gs_shared_page));
+    if (!sp) { gs_os_mmap_close(base, sz); return 0; }
+    sp->ptr = (sz > 0 && base != (uint64_t)(uintptr_t)&gs_empty_mmap_sentinel) ? base : 0;
+    sp->bytes = sz;
+    sp->refs = 1;
+    sp->kind = GS_SP_MMAP_RO;
+    return (uint64_t)(uintptr_t)sp;
+#endif
 }
 
 GS_API void gs_os_shared_page_advise_willneed(uint64_t h) {
@@ -5333,4 +6149,40 @@ GS_API uint64_t gs_os_vring_base(uint64_t h) {
     if (!h) return 0;
     gs_vring *vr = (gs_vring *)(uintptr_t)h;
     return (uint64_t)(uintptr_t)vr->base;
+}
+
+/* Stage 53C (`53C-MATH-NOERRNO`): Opt-in `goose dev` overlapped readiness handoff.
+   If `GOOSE_DEV_READY_FD` is present in the environment, writes `'R'` once and closes the
+   inherited write fd/HANDLE (at most once per process; rejects negative/overflow/stdio fds). */
+GS_API uint8_t gs_os_dev_signal_ready(void) {
+    const char *v = getenv("GOOSE_DEV_READY_FD");
+    if (!v || v[0] < '0' || v[0] > '9') return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long fd_val = strtoull(v, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return 0;
+#ifdef _WIN32
+    HANDLE h = (HANDLE)(uintptr_t)fd_val;
+    if (!h || h == INVALID_HANDLE_VALUE) return 0;
+    static volatile long signaled = 0;
+    if (InterlockedExchange(&signaled, 1) != 0) return 0;
+    DWORD nw = 0;
+    BOOL ok = WriteFile(h, "R", 1, &nw, NULL);
+    CloseHandle(h);
+    return (ok && nw == 1) ? 1 : 0;
+#elif defined(__wasi__) || defined(__wasm__)
+    (void)fd_val;
+    return 0;
+#else
+    if (fd_val < 3 || fd_val > (unsigned long long)INT_MAX) return 0;
+    static int signaled = 0;
+    if (__atomic_exchange_n(&signaled, 1, __ATOMIC_ACQ_REL) != 0) return 0;
+    int fd = (int)fd_val;
+    ssize_t n;
+    do {
+        n = write(fd, "R", 1);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    return (n == 1) ? 1 : 0;
+#endif
 }

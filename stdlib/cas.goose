@@ -14,8 +14,145 @@ fn normalize_base(out: u8[>..]&) {
         if out[i] == '\\' { out[i] = '/'; }
     }
     while out.len > 1 && out[out.len - 1] == '/' {
+        if out.len == 3 && out[1] == ':' { break; }
         let _ = out.pop();
     }
+    // Lexically collapse `/./` and `/seg/../` segments so `commondir: ../..` matches `std::filesystem::lexically_normal`!
+    if find_bytes(out[..], "/..") >= 0 || find_bytes(out[..], "/.") >= 0 || out[..] == "." || out[..] == ".." {
+        var prefix: u8[>..] = [];
+        var pos: i64 = 0;
+        if out.len >= 2 && out[1] == ':' {
+            prefix.append(out[..2]);
+            pos = 2;
+            if pos < out.len && out[pos] == '/' { prefix.push('/'); pos += 1; }
+        } else if out.len > 0 && out[0] == '/' {
+            prefix.push('/');
+            pos = 1;
+        }
+        var seg_s: i64[>..] = [];
+        var seg_e: i64[>..] = [];
+        while pos < out.len {
+            while pos < out.len && out[pos] == '/' { pos += 1; }
+            if pos >= out.len { break; }
+            let st = pos;
+            while pos < out.len && out[pos] != '/' { pos += 1; }
+            let seg = out[st..pos];
+            if seg == "." { continue; }
+            if seg == ".." {
+                if seg_s.len > 0 {
+                    let ps = seg_s[seg_s.len - 1];
+                    let pe = seg_e[seg_e.len - 1];
+                    if out[ps..pe] != ".." {
+                        let _ = seg_s.pop();
+                        let _ = seg_e.pop();
+                        continue;
+                    }
+                } else if prefix.len > 0 {
+                    continue; // Discard `..` above absolute root (`/` or `C:/`)
+                }
+            }
+            seg_s.push(st);
+            seg_e.push(pos);
+        }
+        var rebuilt: u8[>..] = [];
+        rebuilt.append(prefix[..]);
+        if prefix.len == 0 && seg_s.len == 0 {
+            rebuilt.push('.');
+        } else {
+            for k in 0..seg_s.len {
+                if k > 0 { rebuilt.push('/'); }
+                rebuilt.append(out[seg_s[k]..seg_e[k]]);
+            }
+        }
+        out.clear();
+        out.append(rebuilt[..]);
+        while out.len > 1 && out[out.len - 1] == '/' {
+            if out.len == 3 && out[1] == ':' { break; }
+            let _ = out.pop();
+        }
+    }
+}
+
+pure fn is_abs_path(p: const u8[:]) -> bool {
+    if p.len == 0 { return false; }
+    if p[0] == '/' || p[0] == '\\' { return true; }
+    return p.len >= 3 && p[1] == ':' && (p[2] == '/' || p[2] == '\\');
+}
+
+fn trim_path_line(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b: i64 = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t') { a += 1; }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' ||
+                    s[b - 1] == '\n' || s[b - 1] == '/' || s[b - 1] == '\\') {
+        b -= 1;
+    }
+    return s[a..b];
+}
+
+fn resolve_rel_dir(base_dir_p: const u8[:], rel_or_abs: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    if rel_or_abs.len == 0 { return false; }
+    var joined: u8[>..] = [];
+    if is_abs_path(rel_or_abs) {
+        joined.append(rel_or_abs);
+    } else {
+        fs::join(joined, base_dir_p, rel_or_abs);
+    }
+    if !fs::abs(out, joined[..]) {
+        out.clear();
+        out.append(joined[..]);
+    }
+    normalize_base(out);
+    return out.len > 0;
+}
+
+// Mirrors `src/cas.h:35-72`: if `<cur>/.git` is a git worktree pointer file (`gitdir: ...`),
+// resolve `commondir` (or `../worktrees/<name>` fallback) so worktrees share the main repo's `.gfork/cas`.
+fn resolve_worktree_main_repo(cur_dir: const u8[:], out_main: u8[>..]&) -> bool {
+    out_main.clear();
+    var dotgit: u8[>..] = [];
+    fs::join(dotgit, cur_dir, ".git");
+    if !file_exists(dotgit[..]) || is_dir(dotgit[..]) { return false; }
+    var gd_text: u8[>..] = [];
+    if !read_file(dotgit[..], gd_text) || gd_text.len == 0 { return false; }
+    let pos = find_bytes(gd_text[..], "gitdir:");
+    if pos < 0 { return false; }
+    let after = gd_text[pos + 7..];
+    let nl = find_byte(after, '\n');
+    let gd = trim_path_line(if nl >= 0 { after[..nl] } else { after });
+    if gd.len == 0 { return false; }
+    var gp: u8[>..] = [];
+    if !resolve_rel_dir(cur_dir, gd, gp) { return false; }
+    var cd_path: u8[>..] = [];
+    fs::join(cd_path, gp[..], "commondir");
+    var cdir_raw: u8[>..] = [];
+    if file_exists(cd_path[..]) && !is_dir(cd_path[..]) && read_file(cd_path[..], cdir_raw) {
+        let cnl = find_byte(cdir_raw[..], '\n');
+        let cdir = trim_path_line(if cnl >= 0 { cdir_raw[..cnl] } else { cdir_raw[..] });
+        if cdir.len > 0 {
+            var common_git: u8[>..] = [];
+            if resolve_rel_dir(gp[..], cdir, common_git) {
+                let mr = fs::dir(common_git[..]);
+                if mr.len > 0 {
+                    out_main.append(mr);
+                    normalize_base(out_main);
+                    return true;
+                }
+            }
+        }
+    }
+    let gp_parent = fs::dir(gp[..]);
+    if gp_parent.len > 0 && fs::base(gp_parent) == "worktrees" {
+        let git_dir = fs::dir(gp_parent);
+        let mr = fs::dir(git_dir);
+        if mr.len > 0 {
+            out_main.append(mr);
+            normalize_base(out_main);
+            return true;
+        }
+    }
+    return false;
 }
 
 fn walk_up_gfork_store(start_path: const u8[:], out: u8[>..]&) -> bool {
@@ -36,8 +173,19 @@ fn walk_up_gfork_store(start_path: const u8[:], out: u8[>..]&) -> bool {
         normalize_base(cur);
     }
     var probe: u8[>..] = [];
+    var wt_main: u8[>..] = [];
     for _ in 0..64 {
         if cur.len == 0 { break; }
+        if resolve_worktree_main_repo(cur[..], wt_main) {
+            probe.clear();
+            fs::join(probe, wt_main[..], ".gfork/store.v1");
+            if file_exists(probe[..]) {
+                out.clear();
+                fs::join(out, wt_main[..], ".gfork/cas");
+                normalize_base(out);
+                return true;
+            }
+        }
         probe.clear();
         fs::join(probe, cur[..], ".gfork/store.v1");
         if file_exists(probe[..]) {
@@ -56,6 +204,30 @@ fn walk_up_gfork_store(start_path: const u8[:], out: u8[>..]&) -> bool {
         cur.append(next[..]);
     }
     return false;
+}
+
+// `53C-EXTERNAL-TUNE`: Zero-C++ cold-judge detection & isolated cold-spawn env builder.
+// `is_cold_judge()` returns true when `GFORK_FINAL_COLD=1` or `GOOSE_NO_Z3_CACHE=1`.
+fn is_final_cold_env() -> bool {
+    var v: u8[>..] = [];
+    return env("GFORK_FINAL_COLD", v) && v[..] == "1";
+}
+
+fn is_cold_judge() -> bool {
+    if is_final_cold_env() { return true; }
+    var v: u8[>..] = [];
+    return env("GOOSE_NO_Z3_CACHE", v) && v[..] == "1";
+}
+
+// Builds NUL-delimited `KEY=VAL\0` env override block (for `proc::run_args` / `proc::spawn_ex`)
+// forcing 100% cold misses across all 9 C++ & Goose CAS layers with 0 C++ changes.
+fn format_cold_judge_env(empty_tmp_dir: const u8[:], out_env_nul: u8[>..]&) {
+    out_env_nul.clear();
+    out_env_nul.append("GFORK_STORE="); out_env_nul.push(0);
+    out_env_nul.append("GOOSE_CAS_DIR="); out_env_nul.append(empty_tmp_dir); out_env_nul.push(0);
+    out_env_nul.append("GOOSE_HOME="); out_env_nul.append(empty_tmp_dir); out_env_nul.push(0);
+    out_env_nul.append("GOOSE_NO_Z3_CACHE=1"); out_env_nul.push(0);
+    out_env_nul.append("GFORK_FINAL_COLD=1"); out_env_nul.push(0);
 }
 
 // CP-166 Universal BLAKE3 Gfork Store discovery (matches `src/cas.h::DiscoverStoreCasDir` identically).
@@ -259,11 +431,13 @@ fn object_path(hex: const u8[:], ext: const u8[:], out_path: u8[>..]&, base_over
 }
 
 // 1-syscall CAS read (`CP-166`: drops redundant `file_exists()` stat on NTFS/ext4).
+// Under `GFORK_FINAL_COLD=1`, always misses so cold-judge runs never read stale warm receipts.
 fn get(hex: const u8[:], ext: const u8[:], out_data: u8[>..]&, base_override: const u8[:] = "") -> bool {
+    out_data.clear();
+    if is_final_cold_env() { return false; }
     var p: u8[>..] = [];
     object_path(hex, ext, p, base_override);
     if p.len == 0 { return false; }
-    out_data.clear();
     return read_file(p[..], out_data);
 }
 
@@ -453,17 +627,26 @@ pure fn is_valid_hex64(s: const u8[:]) -> bool {
     return true;
 }
 
-// Canonical `gfork.receipt.v1` BLAKE3 digest helper (`53A-FASTCHECK` — closes OWASP ASI06 receipt forgery!).
+const VERIFIER_EPOCH: i64 = 2;
+
+pure fn verifier_epoch() -> i64 { return VERIFIER_EPOCH; }
+
+// Canonical `gfork.receipt.v1` BLAKE3 digest helper (`53A-FASTCHECK` + `53C-REGIMES-EPOCH-IMMUNE`).
 // Uses length-prefixed framing (`len:value`) so delimiter collisions are impossible even if `tool` contains `|`.
+// Preserves exact v1 hash compatibility when `verifier_epoch == 0 && compiler_ver.len == 0`.
 fn receipt_canonical_digest(tool: const u8[:], verdict: const u8[:], key_hex: const u8[:],
                             refused_count: i64, source_manifest_blake3: const u8[:],
-                            payload_json: const u8[:], out_hex: u8[>..]&) {
+                            payload_json: const u8[:], out_hex: u8[>..]&,
+                            verifier_epoch: i64 = 0, compiler_ver: const u8[:] = "") {
     let pay: const u8[:] = if payload_json.len > 0 { payload_json } else { "{}" };
     var pre: u8[>..] = [];
     format(pre, "gfork.receipt.v1|", tool.len, ":", tool, "|", verdict.len, ":", verdict,
            "|", key_hex.len, ":", key_hex, "|", refused_count,
            "|", source_manifest_blake3.len, ":", source_manifest_blake3,
            "|", pay.len, ":", pay);
+    if verifier_epoch > 0 || compiler_ver.len > 0 {
+        format(pre, "|ve:", verifier_epoch, "|cv:", compiler_ver.len, ":", compiler_ver);
+    }
     let d = blake3::hash(pre[..]);
     out_hex.clear();
     blake3::to_hex(d, out_hex);
@@ -472,13 +655,15 @@ fn receipt_canonical_digest(tool: const u8[:], verdict: const u8[:], key_hex: co
 // Formats a canonical BLAKE3-signed `gfork.receipt.v1` JSON object into `out_json`.
 fn format_receipt(hex: const u8[:], tool: const u8[:], ok: bool, payload_json: const u8[:],
                   out_json: u8[>..]&, source_manifest_blake3: const u8[:] = "",
-                  refused_count: i64 = 0) -> bool {
-    if !is_valid_hex64(hex) || refused_count < 0 { return false; }
+                  refused_count: i64 = 0, verifier_epoch: i64 = 0,
+                  compiler_ver: const u8[:] = "") -> bool {
+    if !is_valid_hex64(hex) || refused_count < 0 || verifier_epoch < 0 { return false; }
     if source_manifest_blake3.len > 0 && !is_valid_hex64(source_manifest_blake3) { return false; }
     let verdict: const u8[:] = if ok && refused_count == 0 { "PASS" } else { "FAIL" };
     let pay: const u8[:] = if payload_json.len > 0 { payload_json } else { "{}" };
     var dig_hex: u8[>..] = [];
-    receipt_canonical_digest(tool, verdict, hex, refused_count, source_manifest_blake3, pay, dig_hex);
+    receipt_canonical_digest(tool, verdict, hex, refused_count, source_manifest_blake3, pay, dig_hex,
+                             verifier_epoch, compiler_ver);
     out_json.clear();
     out_json.append("{\"schema\":\"gfork.receipt.v1\",\"tool\":\"");
     json::format_escaped(out_json, tool);
@@ -490,7 +675,16 @@ fn format_receipt(hex: const u8[:], tool: const u8[:], ok: bool, payload_json: c
     out_json.append(hex);
     format(out_json, "\",\"refused_count\":", refused_count, ",\"source_manifest_blake3\":\"");
     out_json.append(source_manifest_blake3);
-    out_json.append("\",\"digest\":\"");
+    out_json.append("\"");
+    if verifier_epoch > 0 {
+        format(out_json, ",\"verifier_epoch\":", verifier_epoch);
+    }
+    if compiler_ver.len > 0 {
+        out_json.append(",\"compiler_version\":\"");
+        json::format_escaped(out_json, compiler_ver);
+        out_json.push('"');
+    }
+    out_json.append(",\"digest\":\"");
     out_json.append(dig_hex[..]);
     out_json.append("\",\"payload\":");
     out_json.append(pay);
@@ -499,22 +693,25 @@ fn format_receipt(hex: const u8[:], tool: const u8[:], ok: bool, payload_json: c
 }
 
 // Fail-closed verifier for `gfork.receipt.v1` using strict top-level JSON parsing (`json::each_member_decoded`):
-// requires exact count == 1 for all 9 canonical fields, 0 unknown keys, valid single JSON payload,
-// exact canonical BLAKE3 `digest`, optional `expected_key` match, and (when `require_pass`) `verdict == "PASS"`,
-// `ok == true`, `refused_count == 0`. Safe even when nested `payload` contains `"schema"`/`"verdict"`/`"digest"`!
-fn verify_receipt(receipt_json: const u8[:], require_pass: bool = true,
-                  expected_key: const u8[:] = "") -> bool {
+// requires exact count == 1 for all 9 canonical fields, optional `verifier_epoch`/`compiler_version` (`<= 1`),
+// 0 unknown keys, valid single JSON payload, exact canonical BLAKE3 `digest`, optional `expected_key` match,
+// and (when `require_pass`) `verdict == "PASS"`, `ok == true`, `refused_count == 0`.
+fn verify_receipt_ext(receipt_json: const u8[:], require_pass: bool, expected_key: const u8[:],
+                      out_epoch: i64&) -> bool {
+    out_epoch = 0;
     if receipt_json.len < 64 { return false; }
     var jr = json::reader(receipt_json);
     var c_sch: i64 = 0; var c_tool: i64 = 0; var c_ok: i64 = 0; var c_ver: i64 = 0;
     var c_key: i64 = 0; var c_ref: i64 = 0; var c_sm: i64 = 0; var c_dig: i64 = 0;
-    var c_pay: i64 = 0; var c_unk: i64 = 0;
+    var c_pay: i64 = 0; var c_ve: i64 = 0; var c_cv: i64 = 0; var c_unk: i64 = 0;
     var schema_s: u8[>..] = [];
     var tool_s: u8[>..] = [];
     var ok_val = false;
     var verdict_s: u8[>..] = [];
     var key_s: u8[>..] = [];
     var ref_cnt: i64 = -1;
+    var ve_val: i64 = 0;
+    var cv_s: u8[>..] = [];
     var sm_s: u8[>..] = [];
     var dig_s: u8[>..] = [];
     var pay_s: i64 = -1;
@@ -547,6 +744,14 @@ fn verify_receipt(receipt_json: const u8[:], require_pass: bool = true,
         } else if k == "refused_count" {
             c_ref += 1;
             ref_cnt = json::read_int(jr);
+        } else if k == "verifier_epoch" {
+            c_ve += 1;
+            ve_val = json::read_int(jr);
+        } else if k == "compiler_version" {
+            c_cv += 1;
+            vbuf.clear();
+            cv_s.clear();
+            cv_s.append(json::read_string(jr, vbuf));
         } else if k == "source_manifest_blake3" {
             c_sm += 1;
             vbuf.clear();
@@ -573,9 +778,11 @@ fn verify_receipt(receipt_json: const u8[:], require_pass: bool = true,
     };
     if !json::finish(jr) { return false; }
     if c_sch != 1 || c_tool != 1 || c_ok != 1 || c_ver != 1 || c_key != 1 ||
-       c_ref != 1 || c_sm != 1 || c_dig != 1 || c_pay != 1 || c_unk != 0 {
+       c_ref != 1 || c_sm != 1 || c_dig != 1 || c_pay != 1 || c_ve > 1 || c_cv > 1 || c_unk != 0 {
         return false;
     }
+    if c_ve == 1 && ve_val <= 0 { return false; }
+    if c_cv == 1 && cv_s.len == 0 { return false; }
     if schema_s[..] != "gfork.receipt.v1" { return false; }
     if verdict_s[..] != "PASS" && verdict_s[..] != "FAIL" { return false; }
     if require_pass && verdict_s[..] != "PASS" { return false; }
@@ -587,19 +794,36 @@ fn verify_receipt(receipt_json: const u8[:], require_pass: bool = true,
     if pay_s < 0 || pay_e <= pay_s || pay_e > receipt_json.len { return false; }
     let pay = receipt_json[pay_s..pay_e];
     var want_hex: u8[>..] = [];
-    receipt_canonical_digest(tool_s[..], verdict_s[..], key_s[..], ref_cnt, sm_s[..], pay, want_hex);
+    receipt_canonical_digest(tool_s[..], verdict_s[..], key_s[..], ref_cnt, sm_s[..], pay, want_hex,
+                             ve_val, cv_s[..]);
     if want_hex.len != 64 { return false; }
     var diff: u8 = 0;
     for i in 0..64 { diff |= want_hex[i] ^ dig_s[i]; }
-    return diff == 0;
+    if diff != 0 { return false; }
+    out_epoch = ve_val;
+    return true;
 }
 
-// Canonical `gfork.receipt.v1` CAS helpers (`CP-166` + `53A-FASTCHECK`: caches both PASS and FAIL receipts with BLAKE3 digest).
+fn verify_receipt(receipt_json: const u8[:], require_pass: bool = true,
+                  expected_key: const u8[:] = "") -> bool {
+    var ep: i64 = 0;
+    return verify_receipt_ext(receipt_json, require_pass, expected_key, ep);
+}
+
+fn receipt_verifier_epoch(receipt_json: const u8[:]) -> i64 {
+    var ep: i64 = 0;
+    if !verify_receipt_ext(receipt_json, false, "", ep) { return -1; }
+    return ep;
+}
+
+// Canonical `gfork.receipt.v1` CAS helpers (`CP-166` + `53A-FASTCHECK` + `53C-REGIMES-EPOCH-IMMUNE`).
 fn put_receipt(hex: const u8[:], tool: const u8[:], ok: bool, payload_json: const u8[:],
                base_override: const u8[:] = "", source_manifest_blake3: const u8[:] = "",
-               refused_count: i64 = 0) -> bool {
+               refused_count: i64 = 0, verifier_epoch: i64 = 0,
+               compiler_ver: const u8[:] = "") -> bool {
     var body: u8[>..] = [];
-    if !format_receipt(hex, tool, ok, payload_json, body, source_manifest_blake3, refused_count) {
+    if !format_receipt(hex, tool, ok, payload_json, body, source_manifest_blake3, refused_count,
+                       verifier_epoch, compiler_ver) {
         return false;
     }
     return put(hex, "receipt.json", body[..], base_override);

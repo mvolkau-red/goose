@@ -87,7 +87,8 @@ function idbScanCount(db, store, prefix) {
     const tx = db.transaction(store, "readonly");
     const os = tx.objectStore(store);
     let cnt = 0;
-    const req = os.openCursor();
+    // Use openKeyCursor() (key-only, zero value deserialization) for fair apples-to-apples prefix count!
+    const req = os.openKeyCursor();
     req.onsuccess = () => {
       const cur = req.result;
       if (cur) {

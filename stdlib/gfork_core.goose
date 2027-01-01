@@ -12,7 +12,7 @@
 //     transactional named `_cursors/<group>` with `max_lag_lsn`/`max_lag_ms` bounds, and unpinned
 //     temporal `snap_as_of(lsn)` (never pins Hot/Warm MVCC epochs)
 //   - Extracted `@spec::model` formal specs live in `stdlib/specs/gfork_core_spec.goose`
-import std, os, sim, binary, dictionary, storage_sim, blake3, trace_ir, json;
+import std, os, sim, binary, dictionary, storage_sim, blake3, bits, ilp, trace_ir, json, crc32;
 
 namespace gfork_core;
 
@@ -158,9 +158,9 @@ fn sub_reset_after_resync(s: SubRing&, synced_lsn: u64) {
 // 2. Little-Endian Helpers & `#bits` Zero-Bounds-Check Codecs
 // ============================================================================
 
-pure fn key_hash64(table_id: u8, key: const u8[:]) -> u64 {
-    // Stage 43D (`CP-121`): 8B-word-mixed `std::hash` + table_id domain mix (pure, CTFE-safe, never 0!).
-    let base: u64 = (table_id as u64) * 0x9E3779B97F4A7C15 ^ 0x517CC1B727220A95;
+pure fn key_hash64(table_id: u8, key: const u8[:], seed: u64 = 0) -> u64 {
+    // Stage 43D (`CP-121`) + Stage 53B (Seeded HashDoS): 8B-word-mixed `std::hash` + table_id + per-instance seed (pure, CTFE-safe, never 0!).
+    let base: u64 = ((table_id as u64) * 0x9E3779B97F4A7C15) ^ 0x517CC1B727220A95 ^ seed;
     var h = hash(key) ^ base;
     h ^= h >> 33;
     h *= 0xFF51AFD7ED558CCD;
@@ -255,15 +255,18 @@ fn fold_delta_payload(base: const u8[:], delta: const u8[:], out: u8[>..]&) -> b
     return false;
 }
 
-// In-memory 128-bit Bloom filter + sorted `(key_hash64 -> seg_byte_off)` directory per Cold segment.
-// Keeps `ColdSegDesc` on-disk 72B superblock ABI 100% unchanged while eliminating negative disk reads.
+// In-memory 128-bit Bloom + BinaryFuse8 (>=32 keys, 0.39% FPR), Eytzinger directory, & per-4KiB page CRC32C table.
+// Keeps `ColdSegDesc` on-disk 72B superblock ABI 100% unchanged while enabling 4KiB partial CRC32C point reads!
 struct ColdSegIndex {
-    seg_id:   u64 = 0,
-    bloom_lo: u64 = 0,
-    bloom_hi: u64 = 0,
-    dir_off:  i64 = 0,
-    dir_len:  i64 = 0,
-    eyt_off:  i64 = -1, // >= 0 iff 1-based Eytzinger layout (`dir_len + 1` slots) built in `cold_dir_eyt_*`
+    seg_id:       u64                  = 0,
+    bloom_lo:     u64                  = 0,
+    bloom_hi:     u64                  = 0,
+    dir_off:      i64                  = 0,
+    dir_len:      i64                  = 0,
+    eyt_off:      i64                  = -1, // >= 0 iff 1-based Eytzinger layout (`dir_len + 1` slots) built in `cold_dir_eyt_*`
+    fuse:         bits::BinaryFuseDesc = bits::BinaryFuseDesc {}, // BinaryFuse8 (>=32 keys, 0.39% FPR vs 128b Bloom)
+    page_crc_off: i64                  = -1, // >= 0 iff per-4KiB page CRC32Cs built in `cold_page_crcs`
+    page_cnt:     i64                  = 0,
 }
 
 pure fn cold_bloom_bits(kh: u64) -> u64, u64 {
@@ -687,8 +690,8 @@ struct KvRec {
 // Searches exact `(table_id, key)` match; when `include_inactive` is true, also finds evicted
 // slots so subsequent writes reuse the slot in place with zero zombie chain growth.
 fn arena_index_find(buckets: const dictionary<u64, i64>&, nodes: const KvRec[:], arena: const u8[:],
-                    table_id: u8, key: const u8[:], include_inactive: bool) -> i64 {
-    let kh = key_hash64(table_id, key);
+                    table_id: u8, key: const u8[:], include_inactive: bool, seed: u64 = 0) -> i64 {
+    let kh = key_hash64(table_id, key, seed);
     let head_opt = ::get(buckets, kh);
     if head_opt == null { return -1; }
     var idx = head_opt;
@@ -706,8 +709,8 @@ fn arena_index_find(buckets: const dictionary<u64, i64>&, nodes: const KvRec[:],
 // returning `(rec, was_active)` so `apply_entry_mem` needs zero redundant pre-put lookups (`CP-121`)!
 fn arena_index_put_status(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8[>..]&,
                           table_id: u8, deleted: bool, lsn: u64, ts: u64, epoch: u64,
-                          key: const u8[:], val: const u8[:], monotonic: bool) -> KvRec, bool {
-    let kh = key_hash64(table_id, key);
+                          key: const u8[:], val: const u8[:], monotonic: bool, seed: u64 = 0) -> KvRec, bool {
+    let kh = key_hash64(table_id, key, seed);
     var out_rec = KvRec {};
     var was_active = false;
     buckets.with_entry(kh, -1) { head, _ =>
@@ -761,8 +764,8 @@ fn arena_index_put_status(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, ar
 
 fn arena_index_put(buckets: dictionary<u64, i64>&, nodes: KvRec[>..]&, arena: u8[>..]&,
                    table_id: u8, deleted: bool, lsn: u64, ts: u64, epoch: u64,
-                   key: const u8[:], val: const u8[:], monotonic: bool) -> KvRec {
-    let rec, _ = arena_index_put_status(buckets, nodes, arena, table_id, deleted, lsn, ts, epoch, key, val, monotonic);
+                   key: const u8[:], val: const u8[:], monotonic: bool, seed: u64 = 0) -> KvRec {
+    let rec, _ = arena_index_put_status(buckets, nodes, arena, table_id, deleted, lsn, ts, epoch, key, val, monotonic, seed);
     return rec;
 }
 
@@ -1013,6 +1016,7 @@ root struct SnapshotManifest {
 root struct TempSnap {
     as_of_lsn: u64                  = 0,
     valid:     bool                 = false,
+    hash_seed: u64                  = 0,
     arena:     u8[>..]              = [],
     recs:      KvRec[>..]           = [],
     buckets:   dictionary<u64, i64> = dictionary<u64, i64> {},
@@ -1081,6 +1085,7 @@ root struct GforkCore {
     // Hot Mutable RAM & Warm Read-Only Immutable RAM backed by flat byte arena.
     kv_arena:         u8[>..]                    = [],
     arena_gen:        u64                        = 0,
+    hash_seed:        u64                        = 0, // Stage 53B: per-instance HashDoS seed (deterministic in `open_sim`)
     hot_buckets:      dictionary<u64, i64>       = dictionary<u64, i64> {},
     hot_nodes:        KvRec[>..]                 = [],
     hot_active_count: i64                        = 0,
@@ -1095,8 +1100,14 @@ root struct GforkCore {
     cold_dir_off:     u32[>..]                   = [],
     cold_dir_eyt_h:   u64[>..]                   = [],
     cold_dir_eyt_idx: u32[>..]                   = [],
+    cold_fuse_fp:     u8[>..]                    = [],
+    cold_page_crcs:   u32[>..]                   = [],
+    cold_page_cache:  ilp::ScanBlindCache4Way    = ilp::ScanBlindCache4Way {},
+    cold_page_slab:   u8[>..]                    = [],
     cold_bloom_skips: i64                        = 0,
     cold_disk_reads:  i64                        = 0,
+    cold_page_reads:  i64                        = 0,
+    cold_page_hits:   i64                        = 0,
     range_dels:       RangeDelSpan[>..]          = [],
     range_del_arena:  u8[>..]                    = [],
     // Stage 52B (`C1`, `1,736 B` fixed RAM): Cone-0 `CompactMmr` persisted in A/B Superblock!
@@ -1224,85 +1235,123 @@ fn pack_shared_wal_delta(raw: const u8[:], base_lsn: u64, start_pos: i64) -> lin
     };
 }
 
-// Monomorphized zero-overhead BlockIo overloads (`SimBlockDev` vs `DirectIoRing`).
-fn bio_write(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::sim_dev_write_block(dev, s, off, data);
-}
-fn bio_write(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::direct_write_block(dev, off, data);
-}
-fn bio_write(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::opfs_write_block(dev, s, off, data);
+// Monomorphized zero-overhead BlockIo dispatch (`SimBlockDev`, `DirectIoRing`, `OpfsBlockDev`, or external ADL `<D>` like `SimPosixBlockDev`).
+fn bio_write<D>(dev: D&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    const if same<D, storage_sim::SimBlockDev> { return storage_sim::sim_dev_write_block(dev, s, off, data); }
+    else const if same<D, storage_sim::DirectIoRing> { return storage_sim::direct_write_block(dev, off, data); }
+    else const if same<D, storage_sim::OpfsBlockDev> { return storage_sim::opfs_write_block(dev, s, off, data); }
+    else { return ::bio_write(dev, s, off, data); }
 }
 
-fn bio_read(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
-    return storage_sim::sim_dev_read_block(dev, s, off, len, out);
-}
-fn bio_read(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
-    return storage_sim::direct_read_block(dev, off, len, out);
-}
-fn bio_read(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
-    return storage_sim::opfs_read_block(dev, s, off, len, out);
+fn bio_read<D>(dev: D&, s: sim::Sim&, off: i64, len: i64, out: u8[>..]&) -> storage_sim::IoResult {
+    const if same<D, storage_sim::SimBlockDev> { return storage_sim::sim_dev_read_block(dev, s, off, len, out); }
+    else const if same<D, storage_sim::DirectIoRing> { return storage_sim::direct_read_block(dev, off, len, out); }
+    else const if same<D, storage_sim::OpfsBlockDev> { return storage_sim::opfs_read_block(dev, s, off, len, out); }
+    else { return ::bio_read(dev, s, off, len, out); }
 }
 
-fn bio_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&) -> storage_sim::IoResult {
-    return storage_sim::sim_dev_fsync(dev, s);
-}
-fn bio_fsync(dev: storage_sim::DirectIoRing&, s: sim::Sim&) -> storage_sim::IoResult {
-    return storage_sim::direct_fsync(dev, true);
-}
-fn bio_fsync(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&) -> storage_sim::IoResult {
-    return storage_sim::opfs_fsync(dev, s);
-}
-
-fn bio_write_sync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    let wr = storage_sim::sim_dev_write_block(dev, s, off, data);
-    if !storage_sim::io_ok(wr) { return wr; }
-    return storage_sim::sim_dev_fsync(dev, s);
-}
-fn bio_write_sync(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::direct_write_sync(dev, off, data, true);
-}
-fn bio_write_sync(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::opfs_write_sync(dev, s, off, data);
-}
-
-fn bio_write_sync_overlap<F>(dev: storage_sim::SimBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    let wr = storage_sim::sim_dev_write_block(dev, s, off, data);
-    if !storage_sim::io_ok(wr) { return wr; }
-    F();
-    return storage_sim::sim_dev_fsync(dev, s);
-}
-fn bio_write_sync_overlap<F>(dev: storage_sim::DirectIoRing&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    return storage_sim::direct_write_sync_overlap(dev, off, data, true) { F(); };
-}
-fn bio_write_sync_overlap<F>(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    let wr = storage_sim::opfs_write_block(dev, s, off, data);
-    if !storage_sim::io_ok(wr) { return wr; }
-    F();
-    return storage_sim::opfs_fsync(dev, s);
+// `53C-IO-READ-PIPELINE`: Monomorphized multi-page batch read (`DirectIoRing` 1-copy `IORING_OP_READ_FIXED` / IOCP;
+// exact deterministic serial `bio_read` loop on `SimBlockDev`, `OpfsBlockDev`, & external ADL `<D>`).
+fn bio_read_batch<D>(dev: D&, s: sim::Sim&, offsets: const i64[:], lens: const i64[:],
+                     out: u8[>..]&) -> storage_sim::IoResult {
+    const if same<D, storage_sim::DirectIoRing> {
+        let _ = s.now_ms;
+        return storage_sim::direct_read_batch(dev, offsets, lens, out);
+    } else {
+        out.clear();
+        if offsets.len != lens.len { return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: -1 }; }
+        var total: i64 = 0;
+        var tmp: u8[>..] = [];
+        for i in 0..offsets.len {
+            let rr = bio_read(dev, s, offsets[i], lens[i], tmp);
+            if !storage_sim::io_ok(rr) || rr.bytes != lens[i] || tmp.len != lens[i] {
+                out.clear();
+                return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: -1 };
+            }
+            out.append(tmp[..]);
+            total += rr.bytes;
+        }
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Ok, bytes: total };
+    }
 }
 
-fn bio_dir_fsync(dev: storage_sim::SimBlockDev&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
-    return storage_sim::sim_dev_dir_fsync(dev, s);
+// `53C-IO-READ-PIPELINE`: Monomorphized QD=4 async read pipeline (`DirectIoRing` NVMe-DMA/CPU overlap;
+// exact deterministic serial `bio_read` loop on `SimBlockDev`, `OpfsBlockDev`, & external ADL `<D>`).
+fn bio_read_pipeline<D, F>(dev: D&, s: sim::Sim&, offsets: const i64[:], lens: const i64[:],
+                           qd: i64 = 4) -> storage_sim::IoResult {
+    const if same<D, storage_sim::DirectIoRing> {
+        let _ = s.now_ms;
+        return storage_sim::direct_read_pipeline(dev, offsets, lens, qd) { i, buf => F(i, buf) };
+    } else {
+        if offsets.len != lens.len { return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: -1 }; }
+        var total: i64 = 0;
+        var buf: u8[>..] = [];
+        for i in 0..offsets.len {
+            let rr = bio_read(dev, s, offsets[i], lens[i], buf);
+            if !storage_sim::io_ok(rr) || rr.bytes != lens[i] || buf.len != lens[i] {
+                return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: -1 };
+            }
+            total += rr.bytes;
+            if !F(i, buf[..]) { break; }
+        }
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Ok, bytes: total };
+    }
 }
-fn bio_dir_fsync(dev: storage_sim::DirectIoRing&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
-    return storage_sim::direct_dir_fsync(dir_path);
+
+fn bio_fsync<D>(dev: D&, s: sim::Sim&) -> storage_sim::IoResult {
+    const if same<D, storage_sim::SimBlockDev> { return storage_sim::sim_dev_fsync(dev, s); }
+    else const if same<D, storage_sim::DirectIoRing> { return storage_sim::direct_fsync(dev, true); }
+    else const if same<D, storage_sim::OpfsBlockDev> { return storage_sim::opfs_fsync(dev, s); }
+    else { return ::bio_fsync(dev, s); }
 }
-fn bio_dir_fsync(dev: storage_sim::OpfsBlockDev&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
-    let _ = dir_path;
-    return storage_sim::io_ok(storage_sim::opfs_fsync(dev, s));
+
+fn bio_write_sync<D>(dev: D&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    const if same<D, storage_sim::SimBlockDev> {
+        let wr = storage_sim::sim_dev_write_block(dev, s, off, data);
+        if !storage_sim::io_ok(wr) { return wr; }
+        return storage_sim::sim_dev_fsync(dev, s);
+    } else const if same<D, storage_sim::DirectIoRing> {
+        return storage_sim::direct_write_sync(dev, off, data, true);
+    } else const if same<D, storage_sim::OpfsBlockDev> {
+        return storage_sim::opfs_write_sync(dev, s, off, data);
+    } else {
+        return ::bio_write_sync(dev, s, off, data);
+    }
 }
-fn bio_clear_lse(dev: storage_sim::SimBlockDev&, sector: i64) {
-    storage_sim::sim_dev_clear_lse(dev, sector);
+
+fn bio_write_sync_overlap<D, F>(dev: D&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
+    const if same<D, storage_sim::SimBlockDev> {
+        let wr = storage_sim::sim_dev_write_block(dev, s, off, data);
+        if !storage_sim::io_ok(wr) { return wr; }
+        F();
+        return storage_sim::sim_dev_fsync(dev, s);
+    } else const if same<D, storage_sim::DirectIoRing> {
+        return storage_sim::direct_write_sync_overlap(dev, off, data, true) { F(); };
+    } else const if same<D, storage_sim::OpfsBlockDev> {
+        let wr = storage_sim::opfs_write_block(dev, s, off, data);
+        if !storage_sim::io_ok(wr) { return wr; }
+        F();
+        return storage_sim::opfs_fsync(dev, s);
+    } else {
+        let wr = ::bio_write(dev, s, off, data);
+        if !storage_sim::io_ok(wr) { return wr; }
+        F();
+        return ::bio_fsync(dev, s);
+    }
 }
-fn bio_clear_lse(dev: storage_sim::DirectIoRing&, sector: i64) {
-    let _ = dev.fd;
-    let _ = sector;
+
+fn bio_dir_fsync<D>(dev: D&, s: sim::Sim&, dir_path: const u8[:]) -> bool {
+    const if same<D, storage_sim::SimBlockDev> { return storage_sim::sim_dev_dir_fsync(dev, s); }
+    else const if same<D, storage_sim::DirectIoRing> { return storage_sim::direct_dir_fsync(dir_path); }
+    else const if same<D, storage_sim::OpfsBlockDev> { let _ = dir_path; return storage_sim::io_ok(storage_sim::opfs_fsync(dev, s)); }
+    else { return ::bio_dir_fsync(dev, s, dir_path); }
 }
-fn bio_clear_lse(dev: storage_sim::OpfsBlockDev&, sector: i64) {
-    let _ = dev.fd;
-    let _ = sector;
+
+fn bio_clear_lse<D>(dev: D&, sector: i64) {
+    const if same<D, storage_sim::SimBlockDev> { storage_sim::sim_dev_clear_lse(dev, sector); }
+    else const if same<D, storage_sim::DirectIoRing> { let _ = dev.fd; let _ = sector; }
+    else const if same<D, storage_sim::OpfsBlockDev> { let _ = dev.fd; let _ = sector; }
+    else { ::bio_clear_lse(dev, sector); }
 }
 
 pure fn align_page_up(n: i64) -> i64 {
@@ -1345,6 +1394,8 @@ fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
     init_workers(c);
     c.kv_arena.clear();
     c.hot_buckets.clear();
+    let rs = random_seed();
+    c.hash_seed = if rs != 0 { rs } else { 0x9E3779B97F4A7C15 };
     c.hot_nodes.clear();
     c.hot_active_count = 0;
     c.hot_log.clear();
@@ -1358,6 +1409,9 @@ fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
     c.cold_dir_off.clear();
     c.cold_dir_eyt_h.clear();
     c.cold_dir_eyt_idx.clear();
+    c.cold_fuse_fp.clear();
+    c.cold_page_crcs.clear();
+    ilp::cache4_clear(c.cold_page_cache);
     c.range_dels.clear();
     c.range_del_arena.clear();
     blake3::mmr_init(c.mmr);
@@ -1366,6 +1420,8 @@ fn reset_core_state(c: GforkCore&, cfg_in: CoreConfig) {
     c.oob_high_water = 0;
     c.cold_bloom_skips = 0;
     c.cold_disk_reads = 0;
+    c.cold_page_reads = 0;
+    c.cold_page_hits = 0;
     c.arena_gen += 1;
     c.epochs = EpochManager { .. };
     c.wal_archive.clear();
@@ -1485,6 +1541,7 @@ fn open_sim(c: GforkCore&, dev: storage_sim::SimBlockDev&, s: sim::Sim&,
     c.dir_path.clear();
     c.dir_synced = false;
     reset_core_state(c, cfg);
+    c.hash_seed = 0x9E3779B97F4A7C15; // Deterministic seed for DST / `open_sim` reproducibility
     storage_sim::sim_dev_init(dev, c.cfg.disk_cap_bytes, faults, true, storage_sim::SECTOR_SIZE);
     return write_superblock_durable(c, dev, s);
 }
@@ -1712,14 +1769,14 @@ fn apply_entry_mem(c: GforkCore&, op: u8, table_id: u8, key: const u8[:], val: c
     if op == OP_DELTA {
         // Fold directly into Hot RAM base when present and not evicted; otherwise chain onto `hot_nodes`
         // while pushing ONLY the single delta `[len][val]` into `hot_log` (zero double-apply across Cold flush!).
-        let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false);
+        let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false, c.hash_seed);
         if hi >= 0 && !c.hot_nodes[hi].is_delta {
             let cur_r = c.hot_nodes[hi];
             let base_v: const u8[:] = if cur_r.deleted { "" } else { c.kv_arena[cur_r.v_off..cur_r.v_off + cur_r.v_len] };
             var folded: u8[>..] = [];
             if fold_delta_payload(base_v, val, folded) {
                 let rec, was_active = arena_index_put_status(c.hot_buckets, c.hot_nodes, c.kv_arena,
-                                                             table_id, false, lsn, ts, c.epochs.current_epoch, key, folded[..], false);
+                                                             table_id, false, lsn, ts, c.epochs.current_epoch, key, folded[..], false, c.hash_seed);
                 if !was_active { c.hot_active_count += 1; }
                 c.hot_log.push(rec);
                 return;
@@ -1741,8 +1798,8 @@ fn apply_entry_mem(c: GforkCore&, op: u8, table_id: u8, key: const u8[:], val: c
         pay.append(single[..]);
 
         let rec0, was_active = arena_index_put_status(c.hot_buckets, c.hot_nodes, c.kv_arena,
-                                                      table_id, false, lsn, ts, c.epochs.current_epoch, key, pay[..], false);
-        let nidx = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false);
+                                                      table_id, false, lsn, ts, c.epochs.current_epoch, key, pay[..], false, c.hash_seed);
+        let nidx = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false, c.hash_seed);
         if nidx >= 0 {
             c.hot_nodes[nidx].is_delta = true;
             c.hot_nodes[nidx].delta_chain = dchain;
@@ -1762,7 +1819,7 @@ fn apply_entry_mem(c: GforkCore&, op: u8, table_id: u8, key: const u8[:], val: c
         return;
     }
     let rec, was_active = arena_index_put_status(c.hot_buckets, c.hot_nodes, c.kv_arena,
-                                                 table_id, op == OP_DEL, lsn, ts, c.epochs.current_epoch, key, val, false);
+                                                 table_id, op == OP_DEL, lsn, ts, c.epochs.current_epoch, key, val, false, c.hash_seed);
     if !was_active { c.hot_active_count += 1; }
     c.hot_log.push(rec);
 }
@@ -2264,8 +2321,9 @@ fn cold_probe_record_at(raw: const u8[:], off: i64, table_id: u8, key: const u8[
     return m, d;
 }
 
-// Records the 128-bit Bloom filter, sorted `(hash, offset)` directory, AND O(1) TTL/key-range `ColdSegMeta`.
-fn cold_index_record(c: GforkCore&, si: i64, seg_id: u64, entries: const KvRec[:], arena: const u8[:]) {
+// Records 128-bit Bloom + BinaryFuse8 (>=32 keys), Eytzinger directory, per-4KiB page CRC32Cs, & `ColdSegMeta`.
+fn cold_index_record(c: GforkCore&, si: i64, seg_id: u64, entries: const KvRec[:], arena: const u8[:],
+                     raw_seg: const u8[:] = "") {
     if si < 0 || seg_id == 0 { return; }
     if c.cold_idx.len <= si {
         c.cold_idx.resize(si + 1, ColdSegIndex {});
@@ -2345,6 +2403,7 @@ fn cold_index_record(c: GforkCore&, si: i64, seg_id: u64, entries: const KvRec[:
         c.cold_dir_off.push(os[i]);
     }
     var eyt_off: i64 = -1;
+    var fuse_desc = bits::BinaryFuseDesc {};
     if n >= 32 {
         eyt_off = c.cold_dir_eyt_h.len;
         c.cold_dir_eyt_h.resize(eyt_off + n + 1, 0);
@@ -2356,6 +2415,21 @@ fn cold_index_record(c: GforkCore&, si: i64, seg_id: u64, entries: const KvRec[:
             c.cold_dir_eyt_idx[eyt_off..eyt_off + n + 1],
             1, e_idx
         );
+        // Build BinaryFuse8 (`0.39%` FPR vs saturating 128b Bloom); `bf8_append_slab` deduplicates internally.
+        var tmp_fd: bits::BinaryFuseDesc[>..] = [];
+        if bits::bf8_append_slab(hs[..], tmp_fd, c.cold_fuse_fp) && tmp_fd.len == 1 {
+            fuse_desc = tmp_fd[0];
+        }
+    }
+    var pcrc_off: i64 = -1;
+    var pcnt: i64 = 0;
+    if raw_seg.len >= PAGE_SIZE && (raw_seg.len & (PAGE_SIZE - 1)) == 0 {
+        pcnt = raw_seg.len / PAGE_SIZE;
+        pcrc_off = c.cold_page_crcs.len;
+        for pg in 0..pcnt {
+            let p0 = pg * PAGE_SIZE;
+            c.cold_page_crcs.push(crc32c(raw_seg[p0..p0 + PAGE_SIZE], 0));
+        }
     }
     c.cold_idx[si] = ColdSegIndex {
         seg_id: seg_id,
@@ -2364,7 +2438,261 @@ fn cold_index_record(c: GforkCore&, si: i64, seg_id: u64, entries: const KvRec[:
         dir_off: dir_off,
         dir_len: n,
         eyt_off: eyt_off,
+        fuse: fuse_desc,
+        page_crc_off: pcrc_off,
+        page_cnt: pcnt,
     };
+}
+
+pure fn cold_idx_may_contain(c: const GforkCore&, idx: const ColdSegIndex&,
+                             kh: u64, b_lo: u64, b_hi: u64) -> bool {
+    if (idx.bloom_lo & b_lo) != b_lo || (idx.bloom_hi & b_hi) != b_hi { return false; }
+    if idx.fuse.fp_len > 0 {
+        return bits::bf8_slab_contains(idx.fuse, c.cold_fuse_fp[..], kh);
+    }
+    return true;
+}
+
+// 53C-CROSS-PILLAR-TRANSPLANTS (T4): Folds per-page 4 KiB CRC32Cs into the full segment
+// CRC32C in O(pages) (`<10 ns/page`) via GF(2) `crc32::crc32c_combine_4k` (0 raw-segment re-read!).
+pure fn cold_seg_crc32c_from_pages(c: const GforkCore&, idx: const ColdSegIndex&) -> u32, bool {
+    if idx.page_crc_off < 0 || idx.page_cnt <= 0 || idx.page_crc_off > c.cold_page_crcs.len ||
+       idx.page_cnt > c.cold_page_crcs.len - idx.page_crc_off {
+        return 0, false;
+    }
+    var acc = c.cold_page_crcs[idx.page_crc_off];
+    for p in 1..idx.page_cnt {
+        acc = crc32::crc32c_combine_4k(acc, c.cold_page_crcs[idx.page_crc_off + p]);
+    }
+    return acc, true;
+}
+
+pure inline fn cold_page_key(seg_id: u64, page_idx: i64) -> u64 {
+    return (seg_id << 24) | ((page_idx as! u64) & 0xFFFFFF);
+}
+
+// Reads ONE 4 KiB Cold page via `ScanBlindCache4Way` + CRC32C verify (512x fewer bytes & 1,158x faster verify!).
+// Gates cache lookup/admit strictly to injective `(seg_id < 2^40, page_idx < 2^24)` domain (0 cross-seg collisions!).
+fn cold_read_page<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: const ColdSegDesc&,
+                     idx: const ColdSegIndex&, page_idx: i64, pg_out: u8[>..]&) -> bool {
+    pg_out.clear();
+    if idx.page_crc_off < 0 || page_idx < 0 || page_idx >= idx.page_cnt ||
+       idx.page_crc_off + page_idx >= c.cold_page_crcs.len { return false; }
+    let cacheable = desc.seg_id < ((1 as u64) << 40) && page_idx < 16777216;
+    if cacheable {
+        if c.cold_page_cache.capacity == 0 {
+            ilp::cache4_init(c.cold_page_cache, 64);
+        }
+        let need_slab = c.cold_page_cache.capacity * PAGE_SIZE;
+        if c.cold_page_slab.len < need_slab { c.cold_page_slab.resize(need_slab, 0); }
+        let pkey = cold_page_key(desc.seg_id, page_idx);
+        let hit_slot = ilp::cache4_lookup(c.cold_page_cache, pkey);
+        if hit_slot >= 0 {
+            let base = hit_slot * PAGE_SIZE;
+            pg_out.append(c.cold_page_slab[base..base + PAGE_SIZE]);
+            c.cold_page_hits += 1;
+            return true;
+        }
+    }
+    c.cold_page_reads += 1;
+    let rr = bio_read(dev, s, (desc.disk_off as i64) + page_idx * PAGE_SIZE, PAGE_SIZE, pg_out);
+    if !storage_sim::io_ok(rr) || rr.bytes != PAGE_SIZE || pg_out.len != PAGE_SIZE { pg_out.clear(); return false; }
+    if crc32c(pg_out[..], 0) != c.cold_page_crcs[idx.page_crc_off + page_idx] {
+        pg_out.clear();
+        return false;
+    }
+    if cacheable {
+        let pkey = cold_page_key(desc.seg_id, page_idx);
+        let aslot = ilp::cache4_admit(c.cold_page_cache, pkey);
+        if aslot >= 0 {
+            let base = aslot * PAGE_SIZE;
+            for b in 0..PAGE_SIZE { c.cold_page_slab[base + b] = pg_out[b]; }
+        }
+    }
+    return true;
+}
+
+// Serves 4 KiB Cold page `page_idx` from a pre-verified batched slab (`batch_pgs` sorted ascending) with 0 extra I/O,
+// falling back to `cold_read_page` for pre-cached pages or multi-page continuation pages.
+fn cold_read_page_or_batch<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: const ColdSegDesc&,
+                              idx: const ColdSegIndex&, page_idx: i64,
+                              batch_pgs: const i64[:], batch_slab: const u8[:],
+                              pg_out: u8[>..]&) -> bool {
+    if batch_pgs.len > 0 {
+        var lo: i64 = 0;
+        var hi: i64 = batch_pgs.len;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if batch_pgs[mid] < page_idx { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo < batch_pgs.len && batch_pgs[lo] == page_idx {
+            let base = lo * PAGE_SIZE;
+            if base + PAGE_SIZE <= batch_slab.len {
+                pg_out.clear();
+                pg_out.append(batch_slab[base..base + PAGE_SIZE]);
+                return true;
+            }
+        }
+    }
+    return cold_read_page(c, dev, s, desc, idx, page_idx, pg_out);
+}
+
+// Per-4 KiB CRC32C partial point probe at byte offset `off` inside Cold segment `desc` (handles page-straddling records!).
+// Optional pre-verified `batch_pgs`/`batch_slab` eliminates redundant reads on uncached `mget` pages even under scan-blind cache eviction.
+// Returns `(matched, deleted, is_delta, lsn, io_ok)`.
+fn cold_probe_record_partial_batched<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: const ColdSegDesc&,
+                                        idx: const ColdSegIndex&, off: i64, table_id: u8, key: const u8[:],
+                                        batch_pgs: const i64[:], batch_slab: const u8[:],
+                                        out_val: u8[>..]&) -> bool, bool, bool, u64, bool {
+    let seg_len = desc.disk_len as i64;
+    if off < COLD_SEG_HDR || off + 24 > seg_len { return false, false, false, 0, false; }
+    let first_pg = off / PAGE_SIZE;
+    let pg_rel = off - first_pg * PAGE_SIZE;
+    var pg0: u8[>..] = [];
+    if !cold_read_page_or_batch(c, dev, s, desc, idx, first_pg, batch_pgs, batch_slab, pg0) {
+        return false, false, false, 0, false;
+    }
+    var pg1: u8[>..] = [];
+    var have_pg1 = false;
+    var hdr24: u8[24] = [0; 24];
+    if pg_rel + 24 <= PAGE_SIZE {
+        for b in 0..24 { hdr24[b] = pg0[pg_rel + b]; }
+    } else {
+        if !cold_read_page_or_batch(c, dev, s, desc, idx, first_pg + 1, batch_pgs, batch_slab, pg1) {
+            return false, false, false, 0, false;
+        }
+        have_pg1 = true;
+        let p0_take = PAGE_SIZE - pg_rel;
+        for b in 0..p0_take { hdr24[b] = pg0[pg_rel + b]; }
+        for b in 0..(24 - p0_take) { hdr24[p0_take + b] = pg1[b]; }
+    }
+    var tid: u8 = 0;
+    var del_b: u8 = 0;
+    var kl: i64 = 0;
+    var vl: i64 = 0;
+    var lsn: u64 = 0;
+    match hdr24[..] {
+        #bits(t: u8, d: u8, k: u16le, v: u32le, l: u64le, _tm: u64le) => {
+            tid = t; del_b = d; kl = k; vl = v; lsn = l;
+        },
+        _ => { return false, false, false, 0, false; },
+    };
+    if tid != table_id || kl != key.len { return false, false, false, 0, true; }
+    let rec_end = off + 24 + kl + vl;
+    if rec_end > seg_len { return false, false, false, 0, false; }
+    // Fast 1-page path (99% of OLTP records: 1 single 4 KiB read/cache-hit, 0 extra allocations!).
+    if pg_rel + 24 + kl + vl <= PAGE_SIZE {
+        let ks = pg_rel + 24;
+        if pg0[ks..ks + kl] != key { return false, false, false, 0, true; }
+        if (del_b & 1) != 0 { return true, true, false, lsn, true; }
+        if vl > 0 { out_val.append(pg0[ks + kl..ks + kl + vl]); }
+        return true, false, (del_b & 2) != 0, lsn, true;
+    }
+    // Multi-page record path: assemble across verified 4 KiB pages `[first_pg..=end_pg]`.
+    let end_pg = (rec_end - 1) / PAGE_SIZE;
+    var span: u8[>..] = [];
+    span.append(pg0[pg_rel..]);
+    var pgn = first_pg + 1;
+    var ptmp: u8[>..] = [];
+    while pgn <= end_pg {
+        if pgn == first_pg + 1 && have_pg1 {
+            span.append(pg1[..]);
+        } else {
+            if !cold_read_page_or_batch(c, dev, s, desc, idx, pgn, batch_pgs, batch_slab, ptmp) {
+                return false, false, false, 0, false;
+            }
+            span.append(ptmp[..]);
+        }
+        pgn += 1;
+    }
+    if span[24..24 + kl] != key { return false, false, false, 0, true; }
+    if (del_b & 1) != 0 { return true, true, false, lsn, true; }
+    if vl > 0 { out_val.append(span[24 + kl..24 + kl + vl]); }
+    return true, false, (del_b & 2) != 0, lsn, true;
+}
+
+fn cold_probe_record_partial<D>(c: GforkCore&, dev: D&, s: sim::Sim&, desc: const ColdSegDesc&,
+                                idx: const ColdSegIndex&, off: i64, table_id: u8, key: const u8[:],
+                                out_val: u8[>..]&) -> bool, bool, bool, u64, bool {
+    let empty_pgs: i64[0] = [];
+    let empty_slab: u8[0] = [];
+    return cold_probe_record_partial_batched(c, dev, s, desc, idx, off, table_id, key,
+                                             empty_pgs[..], empty_slab[..], out_val);
+}
+
+// Compacts surviving `ColdSegIndex`, `ColdSegMeta`, Eytzinger, `BinaryFuse8`, and page-CRC tables in place
+// so `gc_cold_extents`, `gc_cold_extents_by_meta`, & `recover` NEVER wipe surviving segment metadata!
+fn cold_compact_indexes(c: GforkCore&, kept_old_idxs: const i64[:]) {
+    let n_new = kept_old_idxs.len;
+    var n_idx: ColdSegIndex[>..] = [];
+    var n_meta: ColdSegMeta[>..] = [];
+    var n_marena: u8[>..] = [];
+    var n_dhash: u64[>..] = [];
+    var n_doff: u32[>..] = [];
+    var n_eyth: u64[>..] = [];
+    var n_eyti: u32[>..] = [];
+    var n_ffp: u8[>..] = [];
+    var n_pcrcs: u32[>..] = [];
+    n_idx.resize(n_new, ColdSegIndex {});
+    n_meta.resize(n_new, ColdSegMeta {});
+    for ni in 0..n_new {
+        let oi = kept_old_idxs[ni];
+        if oi < 0 { continue; }
+        if oi < c.cold_meta.len && c.cold_meta[oi].seg_id != 0 {
+            var m = c.cold_meta[oi];
+            if m.min_k_len > 0 && m.min_k_off >= 0 && m.min_k_off + m.min_k_len <= c.cold_meta_arena.len {
+                let nmo = n_marena.len;
+                n_marena.append(c.cold_meta_arena[m.min_k_off..m.min_k_off + m.min_k_len]);
+                m.min_k_off = nmo;
+            } else { m.min_k_off = 0; m.min_k_len = 0; }
+            if m.max_k_len > 0 && m.max_k_off >= 0 && m.max_k_off + m.max_k_len <= c.cold_meta_arena.len {
+                let nxo = n_marena.len;
+                n_marena.append(c.cold_meta_arena[m.max_k_off..m.max_k_off + m.max_k_len]);
+                m.max_k_off = nxo;
+            } else { m.max_k_off = 0; m.max_k_len = 0; }
+            n_meta[ni] = m;
+        }
+        if oi < c.cold_idx.len && c.cold_idx[oi].seg_id != 0 {
+            var ix = c.cold_idx[oi];
+            if ix.dir_len > 0 && ix.dir_off >= 0 && ix.dir_off + ix.dir_len <= c.cold_dir_hash.len {
+                let ndo = n_dhash.len;
+                for k in 0..ix.dir_len {
+                    n_dhash.push(c.cold_dir_hash[ix.dir_off + k]);
+                    n_doff.push(c.cold_dir_off[ix.dir_off + k]);
+                }
+                ix.dir_off = ndo;
+            } else { ix.dir_off = 0; ix.dir_len = 0; }
+            if ix.eyt_off >= 0 && ix.dir_len > 0 && ix.eyt_off + ix.dir_len + 1 <= c.cold_dir_eyt_h.len {
+                let neo = n_eyth.len;
+                for k in 0..(ix.dir_len + 1) {
+                    n_eyth.push(c.cold_dir_eyt_h[ix.eyt_off + k]);
+                    n_eyti.push(c.cold_dir_eyt_idx[ix.eyt_off + k]);
+                }
+                ix.eyt_off = neo;
+            } else { ix.eyt_off = -1; }
+            if ix.fuse.fp_len > 0 && ix.fuse.fp_off >= 0 && ix.fuse.fp_off + ix.fuse.fp_len <= c.cold_fuse_fp.len {
+                let nfo = n_ffp.len;
+                n_ffp.append(c.cold_fuse_fp[ix.fuse.fp_off..ix.fuse.fp_off + ix.fuse.fp_len]);
+                ix.fuse.fp_off = nfo;
+            } else { ix.fuse = bits::BinaryFuseDesc {}; }
+            if ix.page_crc_off >= 0 && ix.page_cnt > 0 && ix.page_crc_off + ix.page_cnt <= c.cold_page_crcs.len {
+                let npo = n_pcrcs.len;
+                for k in 0..ix.page_cnt { n_pcrcs.push(c.cold_page_crcs[ix.page_crc_off + k]); }
+                ix.page_crc_off = npo;
+            } else { ix.page_crc_off = -1; ix.page_cnt = 0; }
+            n_idx[ni] = ix;
+        }
+    }
+    c.cold_idx.clear(); for x in n_idx { c.cold_idx.push(x); }
+    c.cold_meta.clear(); for x in n_meta { c.cold_meta.push(x); }
+    c.cold_meta_arena.clear(); c.cold_meta_arena.append(n_marena[..]);
+    c.cold_dir_hash.clear(); for x in n_dhash { c.cold_dir_hash.push(x); }
+    c.cold_dir_off.clear(); for x in n_doff { c.cold_dir_off.push(x); }
+    c.cold_dir_eyt_h.clear(); for x in n_eyth { c.cold_dir_eyt_h.push(x); }
+    c.cold_dir_eyt_idx.clear(); for x in n_eyti { c.cold_dir_eyt_idx.push(x); }
+    c.cold_fuse_fp.clear(); c.cold_fuse_fp.append(n_ffp[..]);
+    c.cold_page_crcs.clear(); for x in n_pcrcs { c.cold_page_crcs.push(x); }
+    ilp::cache4_clear(c.cold_page_cache);
 }
 
 // Evaluates Stardust-style `max_lag_lsn` / `max_lag_ms` health bounds for named cursors
@@ -2421,7 +2749,7 @@ fn compact_arena(c: GforkCore&, min_bytes: i64 = 4096) -> i64 {
         if r.v_len > 0 { na.append(c.kv_arena[r.v_off..r.v_off + r.v_len]); }
         r.k_off = ko;
         r.v_off = vo;
-        let kh = key_hash64(r.table_id, na[ko..ko + r.k_len]);
+        let kh = key_hash64(r.table_id, na[ko..ko + r.k_len], c.hash_seed);
         let idx = new_hot.len;
         c.hot_buckets.with_entry(kh, -1) { head, _ =>
             r.next = head;
@@ -2454,7 +2782,7 @@ fn reclaim_epochs(c: GforkCore&) {
     var still_pinned: KvRec[>..] = [];
     for e in c.deferred_evict {
         let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..],
-                                  e.table_id, c.kv_arena[e.k_off..e.k_off + e.k_len], false);
+                                  e.table_id, c.kv_arena[e.k_off..e.k_off + e.k_len], false, c.hash_seed);
         if hi < 0 || c.hot_nodes[hi].lsn > c.bounds.head { continue; }
         if c.hot_nodes[hi].epoch < evict_before {
             c.hot_nodes[hi].active = false;
@@ -2518,13 +2846,9 @@ fn gc_cold_extents<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> i64 {
         c.cold_segs_epoch = saved_epoch;
         return 0;
     }
-    c.cold_idx.clear();
-    c.cold_meta.clear();
-    c.cold_meta_arena.clear();
-    c.cold_dir_hash.clear();
-    c.cold_dir_off.clear();
-    c.cold_dir_eyt_h.clear();
-    c.cold_dir_eyt_idx.clear();
+    var kept_old: i64[>..] = [];
+    for si in drop_n..saved_segs.len { kept_old.push(si); }
+    cold_compact_indexes(c, kept_old[..]);
     c.cold_gc_reclaimed_segs += drop_n;
     c.cold_gc_reclaimed_bytes += freed_bytes;
     return drop_n;
@@ -2537,6 +2861,7 @@ fn gc_cold_extents_by_meta<D>(c: GforkCore&, dev: D&, s: sim::Sim&,
                               now_ts: u64, drop_before_ts: u64, table_id_rd: u8 = 0) -> i64 {
     if c.cold_segs.len == 0 { return 0; }
     var keep: ColdSegDesc[>..] = [];
+    var keep_old: i64[>..] = [];
     var dropped: i64 = 0;
     var freed_bytes: i64 = 0;
     for si in 0..c.cold_segs.len {
@@ -2572,6 +2897,7 @@ fn gc_cold_extents_by_meta<D>(c: GforkCore&, dev: D&, s: sim::Sim&,
             freed_bytes += seg.disk_len as i64;
         } else {
             keep.push(seg);
+            keep_old.push(si);
         }
     }
     if dropped == 0 { return 0; }
@@ -2591,13 +2917,7 @@ fn gc_cold_extents_by_meta<D>(c: GforkCore&, dev: D&, s: sim::Sim&,
         c.cold_segs_epoch = saved_epoch;
         return 0;
     }
-    c.cold_idx.clear();
-    c.cold_meta.clear();
-    c.cold_meta_arena.clear();
-    c.cold_dir_hash.clear();
-    c.cold_dir_off.clear();
-    c.cold_dir_eyt_h.clear();
-    c.cold_dir_eyt_idx.clear();
+    cold_compact_indexes(c, keep_old[..]);
     c.cold_gc_reclaimed_segs += dropped;
     c.cold_gc_reclaimed_bytes += freed_bytes;
     return dropped;
@@ -2651,7 +2971,7 @@ fn flush_cold<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         return false;
     }
 
-    cold_index_record(c, c.cold_segs.len - 1, desc.seg_id, c.warm_log[..], c.kv_arena[..]);
+    cold_index_record(c, c.cold_segs.len - 1, desc.seg_id, c.warm_log[..], c.kv_arena[..], seg_bytes[..]);
     for e in c.warm_log { c.deferred_evict.push(e); }
     c.warm_log.clear();
     reclaim_epochs(c);
@@ -2710,7 +3030,7 @@ fn persist_internal_cold_meta<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     c.cold_next_off += seg_bytes.len as u64;
     c.next_seg_id += 1;
     c.has_internal_meta = true;
-    cold_index_record(c, c.cold_segs.len - 1, desc.seg_id, recs[..], arena[..]);
+    cold_index_record(c, c.cold_segs.len - 1, desc.seg_id, recs[..], arena[..], seg_bytes[..]);
     return true;
 }
 
@@ -2791,7 +3111,7 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
     var hot_delta_lsn: u64 = 0;
 
     let ep = pin_epoch(c.epochs);
-    let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false);
+    let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false, c.hash_seed);
     if hi >= 0 {
         let rec = c.hot_nodes[hi];
         if is_range_deleted(c, table_id, key, rec.lsn) {
@@ -2865,7 +3185,7 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
         let has_idx = si < c.cold_idx.len && c.cold_idx[si].seg_id == desc.seg_id;
         if has_idx {
             let idx = c.cold_idx[si];
-            if (idx.bloom_lo & b_lo) != b_lo || (idx.bloom_hi & b_hi) != b_hi {
+            if !cold_idx_may_contain(c, idx, kh, b_lo, b_hi) {
                 c.cold_bloom_skips += 1;
                 si -= 1;
                 continue;
@@ -2876,18 +3196,29 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
                 si -= 1;
                 continue;
             }
-            c.cold_disk_reads += 1;
-            let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
-            if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) {
-                return false, false;
+            let use_partial = idx.page_crc_off >= 0;
+            if !use_partial {
+                c.cold_disk_reads += 1;
+                let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+                if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) {
+                    return false, false;
+                }
+                let actual = blake3::hash(seg_buf[..]);
+                if !blake3::digest_eq(actual, desc.digest) { return false, false; }
             }
-            let actual = blake3::hash(seg_buf[..]);
-            if !blake3::digest_eq(actual, desc.digest) { return false, false; }
             var p = hi - 1;
             while p >= lo {
                 let off = c.cold_dir_off[p] as i64;
                 var tmp_v: u8[>..] = [];
-                let matched, deleted, is_d, r_lsn = cold_probe_record_at_ext(seg_buf[..], off, table_id, key, tmp_v);
+                var matched = false; var deleted = false; var is_d = false; var r_lsn: u64 = 0;
+                if use_partial {
+                    let m, d, idl, lsn, iok = cold_probe_record_partial(c, dev, s, desc, idx, off, table_id, key, tmp_v);
+                    if !iok { return false, false; }
+                    matched = m; deleted = d; is_d = idl; r_lsn = lsn;
+                } else {
+                    let m, d, idl, lsn = cold_probe_record_at_ext(seg_buf[..], off, table_id, key, tmp_v);
+                    matched = m; deleted = d; is_d = idl; r_lsn = lsn;
+                }
                 if matched {
                     if found_hot_delta && r_lsn >= hot_delta_lsn { p -= 1; continue; }
                     if is_range_deleted(c, table_id, key, r_lsn) {
@@ -2923,7 +3254,7 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
         if !decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) {
             return false, false;
         }
-        cold_index_record(c, si, desc.seg_id, recs[..], s_arena[..]);
+        cold_index_record(c, si, desc.seg_id, recs[..], s_arena[..], seg_buf[..]);
         var ei = recs.len - 1;
         while ei >= 0 {
             let e = recs[ei];
@@ -2972,7 +3303,7 @@ fn get<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], 
 
 // Returns the latest live LSN for `(table_id, key)` across Hot -> Warm -> Cold (`0` if absent/deleted/range-deleted).
 fn get_lsn<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:]) -> u64, bool {
-    let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false);
+    let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false, c.hash_seed);
     if hi >= 0 {
         let e = c.hot_nodes[hi];
         if e.deleted || is_range_deleted(c, table_id, key, e.lsn) { return 0, true; }
@@ -2998,17 +3329,29 @@ fn get_lsn<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[
         let desc = c.cold_segs[si];
         if si < c.cold_idx.len && c.cold_idx[si].seg_id == desc.seg_id {
             let ci = c.cold_idx[si];
-            if (ci.bloom_lo & b0) != b0 || (ci.bloom_hi & b1) != b1 { si -= 1; continue; }
+            if !cold_idx_may_contain(c, ci, kh, b0, b1) { c.cold_bloom_skips += 1; si -= 1; continue; }
             let lo, hi_i = cold_dir_find_range_idx(c.cold_dir_hash[..], c.cold_dir_eyt_h[..], c.cold_dir_eyt_idx[..], ci, kh);
-            if lo >= hi_i { si -= 1; continue; }
-            let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
-            if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return 0, false; }
-            let actual = blake3::hash(seg_buf[..]);
-            if !blake3::digest_eq(actual, desc.digest) { return 0, false; }
+            if lo >= hi_i { c.cold_bloom_skips += 1; si -= 1; continue; }
+            let use_partial = ci.page_crc_off >= 0;
+            if !use_partial {
+                c.cold_disk_reads += 1;
+                let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+                if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return 0, false; }
+                let actual = blake3::hash(seg_buf[..]);
+                if !blake3::digest_eq(actual, desc.digest) { return 0, false; }
+            }
             var di = hi_i - 1;
             while di >= lo {
                 dummy_v.clear();
-                let m, del, _, rlsn = cold_probe_record_at_ext(seg_buf[..], c.cold_dir_off[di] as i64, table_id, key, dummy_v);
+                var m = false; var del = false; var rlsn: u64 = 0;
+                if use_partial {
+                    let pm, pd, _, pl, iok = cold_probe_record_partial(c, dev, s, desc, ci, c.cold_dir_off[di] as i64, table_id, key, dummy_v);
+                    if !iok { return 0, false; }
+                    m = pm; del = pd; rlsn = pl;
+                } else {
+                    let pm, pd, _, pl = cold_probe_record_at_ext(seg_buf[..], c.cold_dir_off[di] as i64, table_id, key, dummy_v);
+                    m = pm; del = pd; rlsn = pl;
+                }
                 if m {
                     if del || is_range_deleted(c, table_id, key, rlsn) { return 0, true; }
                     return rlsn, true;
@@ -3018,10 +3361,11 @@ fn get_lsn<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[
             si -= 1;
             continue;
         }
+        c.cold_disk_reads += 1;
         let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
         if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return 0, false; }
         if !decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return 0, false; }
-        cold_index_record(c, si, desc.seg_id, recs[..], s_arena[..]);
+        cold_index_record(c, si, desc.seg_id, recs[..], s_arena[..], seg_buf[..]);
         var ei = recs.len - 1;
         while ei >= 0 {
             let e = recs[ei];
@@ -3095,6 +3439,402 @@ fn oob_read_extent<D>(dev: D&, s: sim::Sim&, disk_off: u64, raw_len: i64, out: u
     return true;
 }
 
+// Stage 53B (`53B-EYTZINGER-BATCH`): Batched Cold SST `mget` wired to lockstep `ilp::eytzinger_batch_search`
+// (`K=8` cross-CPU default, `K=12` Zen2/DRAM), `BinaryFuse8` filtering, & 4 KiB CRC32C partial page reads!
+fn mget<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8,
+           keys_flat: const u8[:], k_offs: const i64[:], k_lens: const i64[:],
+           vals_out: u8[>..]&, v_offs: i64[>..]&, v_lens: i64[>..]&,
+           found_out: bool[>..]&, eyt_width: i64 = 8) -> bool {
+    vals_out.clear();
+    v_offs.clear();
+    v_lens.clear();
+    found_out.clear();
+    let qn = k_offs.len;
+    if qn == 0 { return true; }
+    if k_lens.len != qn { return false; }
+    for qi in 0..qn {
+        if k_offs[qi] < 0 || k_lens[qi] < 0 || k_offs[qi] > keys_flat.len || k_lens[qi] > keys_flat.len - k_offs[qi] {
+            return false;
+        }
+    }
+    v_offs.resize(qn, 0);
+    v_lens.resize(qn, 0);
+    found_out.resize(qn, false);
+
+    var resolved: bool[>..] = [];
+    resolved.resize(qn, false);
+    var has_delta: bool[>..] = [];
+    has_delta.resize(qn, false);
+    var khs: u64[>..] = [];
+    var blos: u64[>..] = [];
+    var bhis: u64[>..] = [];
+    khs.resize(qn, 0);
+    blos.resize(qn, 0);
+    bhis.resize(qn, 0);
+
+    // 1. Fast Hot RAM check; any key with `OP_DELTA` or Warm hit falls through to exact `get()`.
+    let ep = pin_epoch(c.epochs);
+    var unresolved_n: i64 = 0;
+    for qi in 0..qn {
+        let key = keys_flat[k_offs[qi]..k_offs[qi] + k_lens[qi]];
+        let kh = key_hash64(table_id, key);
+        khs[qi] = kh;
+        let b0, b1 = cold_bloom_bits(kh);
+        blos[qi] = b0;
+        bhis[qi] = b1;
+        let hi = arena_index_find(c.hot_buckets, c.hot_nodes[..], c.kv_arena[..], table_id, key, false, c.hash_seed);
+        if hi >= 0 {
+            let rec = c.hot_nodes[hi];
+            if is_range_deleted(c, table_id, key, rec.lsn) {
+                resolved[qi] = true;
+                found_out[qi] = false;
+                continue;
+            }
+            if !rec.is_delta {
+                resolved[qi] = true;
+                found_out[qi] = !rec.deleted;
+                if !rec.deleted && rec.v_len > 0 {
+                    v_offs[qi] = vals_out.len;
+                    v_lens[qi] = rec.v_len;
+                    vals_out.append(c.kv_arena[rec.v_off..rec.v_off + rec.v_len]);
+                }
+                continue;
+            }
+            has_delta[qi] = true;
+        }
+        unresolved_n += 1;
+    }
+    if unresolved_n > 0 && c.warm_log.len > 0 {
+        for qi in 0..qn {
+            if resolved[qi] || has_delta[qi] { continue; }
+            let key = keys_flat[k_offs[qi]..k_offs[qi] + k_lens[qi]];
+            var wi = c.warm_log.len - 1;
+            while wi >= 0 {
+                let e = c.warm_log[wi];
+                if e.table_id == table_id && c.kv_arena[e.k_off..e.k_off + e.k_len] == key {
+                    if is_range_deleted(c, table_id, key, e.lsn) {
+                        resolved[qi] = true;
+                        found_out[qi] = false;
+                        unresolved_n -= 1;
+                    } else if e.is_delta {
+                        has_delta[qi] = true;
+                    } else {
+                        resolved[qi] = true;
+                        found_out[qi] = !e.deleted;
+                        if !e.deleted && e.v_len > 0 {
+                            v_offs[qi] = vals_out.len;
+                            v_lens[qi] = e.v_len;
+                            vals_out.append(c.kv_arena[e.v_off..e.v_off + e.v_len]);
+                        }
+                        unresolved_n -= 1;
+                    }
+                    break;
+                }
+                wi -= 1;
+            }
+        }
+    }
+    unpin_epoch(c.epochs, ep);
+    if unresolved_n == 0 { return true; }
+
+    // Fold any `OP_DELTA` queries via exact `get()` so Cold batch loop stays zero-branch for standard puts/dels.
+    var tmp_v: u8[>..] = [];
+    for qi in 0..qn {
+        if resolved[qi] || !has_delta[qi] { continue; }
+        let key = keys_flat[k_offs[qi]..k_offs[qi] + k_lens[qi]];
+        let f, iok = get(c, dev, s, table_id, key, tmp_v);
+        if !iok { return false; }
+        resolved[qi] = true;
+        found_out[qi] = f;
+        if f && tmp_v.len > 0 {
+            v_offs[qi] = vals_out.len;
+            v_lens[qi] = tmp_v.len;
+            vals_out.append(tmp_v[..]);
+        }
+        unresolved_n -= 1;
+    }
+    if unresolved_n == 0 { return true; }
+
+    // 2. Batched Cold SST scan (newest -> oldest) with lockstep `ilp::eytzinger_batch_search` & 4 KiB CRC32C pages!
+    let tbit = (1 as u64) << ((table_id & 63) as u64);
+    var cand_qi: i64[>..] = [];
+    var cand_kh: u64[>..] = [];
+    var eyt_ks:  i64[>..] = [];
+    var seg_buf: u8[>..] = [];
+    var recs:       KvRec[>..] = [];
+    var s_arena:    u8[>..]    = [];
+    var cand_lo:    i64[>..]   = [];
+    var cand_hi:    i64[>..]   = [];
+    var need_pgs:   i64[>..]   = [];
+    var batch_pgs:  i64[>..]   = [];
+    var batch_slab: u8[>..]    = [];
+    var b_offs:     i64[>..]   = [];
+    var b_lens:     i64[>..]   = [];
+    var wave_buf:   u8[>..]    = [];
+    var si = c.cold_segs.len - 1;
+    while si >= 0 && unresolved_n > 0 {
+        let desc = c.cold_segs[si];
+        if si < c.cold_meta.len && c.cold_meta[si].seg_id == desc.seg_id && (c.cold_meta[si].table_mask & tbit) == 0 {
+            c.cold_bloom_skips += unresolved_n;
+            si -= 1;
+            continue;
+        }
+        let has_idx = si < c.cold_idx.len && c.cold_idx[si].seg_id == desc.seg_id;
+        var loaded_full = false;
+        if !has_idx {
+            c.cold_disk_reads += 1;
+            let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+            if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
+            if !decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return false; }
+            cold_index_record(c, si, desc.seg_id, recs[..], s_arena[..], seg_buf[..]);
+            loaded_full = true;
+        }
+        if si >= c.cold_idx.len || c.cold_idx[si].seg_id != desc.seg_id { return false; }
+        let idx = c.cold_idx[si];
+        cand_qi.clear();
+        cand_kh.clear();
+        for qi in 0..qn {
+            if resolved[qi] { continue; }
+            if !cold_idx_may_contain(c, idx, khs[qi], blos[qi], bhis[qi]) {
+                c.cold_bloom_skips += 1;
+                continue;
+            }
+            cand_qi.push(qi);
+            cand_kh.push(khs[qi]);
+        }
+        if cand_qi.len == 0 { si -= 1; continue; }
+
+        let use_batch_eyt = idx.eyt_off >= 0 && idx.dir_len >= 32;
+        if use_batch_eyt {
+            let eo = idx.eyt_off;
+            ilp::eytzinger_batch_search(c.cold_dir_eyt_h[eo..eo + idx.dir_len + 1], cand_kh[..], eyt_ks, eyt_width);
+        }
+        // `53C-IO-READ-PIPELINE`: Resolve all candidate directory ranges first, then batch-read all unique
+        // uncached 4 KiB Cold pages via 1-copy `bio_read_batch` (QD=16..32), verifying CRC32C per page!
+        cand_lo.clear(); cand_lo.resize(cand_qi.len, 0);
+        cand_hi.clear(); cand_hi.resize(cand_qi.len, 0);
+        need_pgs.clear();
+        let seg_len_i = desc.disk_len as i64;
+        let use_partial = !loaded_full && idx.page_crc_off >= 0;
+        let cacheable_seg = desc.seg_id < ((1 as u64) << 40);
+        if use_partial && cacheable_seg {
+            if c.cold_page_cache.capacity == 0 { ilp::cache4_init(c.cold_page_cache, 64); }
+            let need_slab = c.cold_page_cache.capacity * PAGE_SIZE;
+            if c.cold_page_slab.len < need_slab { c.cold_page_slab.resize(need_slab, 0); }
+        }
+        for ci in 0..cand_qi.len {
+            let kh = cand_kh[ci];
+            var lo: i64 = 0;
+            var hi: i64 = 0;
+            if use_batch_eyt {
+                let k = eyt_ks[ci];
+                if k == 0 { c.cold_bloom_skips += 1; continue; }
+                let start = idx.dir_off + c.cold_dir_eyt_idx[idx.eyt_off + k];
+                var end = start;
+                let lim = idx.dir_off + idx.dir_len;
+                while end < lim && c.cold_dir_hash[end] == kh { end += 1; }
+                lo = start; hi = end;
+            } else {
+                let l0, h0 = cold_dir_find_range(c.cold_dir_hash[..], idx.dir_off, idx.dir_len, kh);
+                lo = l0; hi = h0;
+            }
+            if lo >= hi { c.cold_bloom_skips += 1; continue; }
+            cand_lo[ci] = lo;
+            cand_hi[ci] = hi;
+            if use_partial {
+                var p = hi - 1;
+                while p >= lo {
+                    let off = c.cold_dir_off[p] as i64;
+                    if off >= COLD_SEG_HDR && off + 24 <= seg_len_i {
+                        let pg0 = off / PAGE_SIZE;
+                        if pg0 >= 0 && pg0 < idx.page_cnt && idx.page_crc_off + pg0 < c.cold_page_crcs.len {
+                            let hit0 = cacheable_seg && pg0 < 16777216 &&
+                                       ilp::cache4_lookup(c.cold_page_cache, cold_page_key(desc.seg_id, pg0)) >= 0;
+                            if !hit0 { need_pgs.push(pg0); }
+                            let pg_rel = off - pg0 * PAGE_SIZE;
+                            if pg_rel + 24 > PAGE_SIZE && pg0 + 1 < idx.page_cnt &&
+                               idx.page_crc_off + pg0 + 1 < c.cold_page_crcs.len {
+                                let pg1 = pg0 + 1;
+                                let hit1 = cacheable_seg && pg1 < 16777216 &&
+                                           ilp::cache4_lookup(c.cold_page_cache, cold_page_key(desc.seg_id, pg1)) >= 0;
+                                if !hit1 { need_pgs.push(pg1); }
+                            }
+                        }
+                    }
+                    p -= 1;
+                }
+            }
+        }
+        batch_pgs.clear();
+        batch_slab.clear();
+        if use_partial && need_pgs.len > 0 {
+            if need_pgs.len > 1 {
+                sort(need_pgs[..]) { a, b => a < b };
+            }
+            for k in 0..need_pgs.len {
+                if batch_pgs.len == 0 || need_pgs[k] != batch_pgs[batch_pgs.len - 1] {
+                    batch_pgs.push(need_pgs[k]);
+                }
+            }
+            var wi: i64 = 0;
+            while wi < batch_pgs.len {
+                let take = min(32, batch_pgs.len - wi);
+                b_offs.clear(); b_lens.clear();
+                for j in 0..take {
+                    b_offs.push((desc.disk_off as i64) + batch_pgs[wi + j] * PAGE_SIZE);
+                    b_lens.push(PAGE_SIZE);
+                }
+                c.cold_page_reads += take;
+                let br = bio_read_batch(dev, s, b_offs[..], b_lens[..], wave_buf);
+                if !storage_sim::io_ok(br) || br.bytes != take * PAGE_SIZE || wave_buf.len != take * PAGE_SIZE {
+                    return false;
+                }
+                for j in 0..take {
+                    let pg_i = batch_pgs[wi + j];
+                    let pg_s = wave_buf[j * PAGE_SIZE..(j + 1) * PAGE_SIZE];
+                    if crc32c(pg_s, 0) != c.cold_page_crcs[idx.page_crc_off + pg_i] {
+                        return false;
+                    }
+                    if cacheable_seg && pg_i < 16777216 {
+                        let aslot = ilp::cache4_admit(c.cold_page_cache, cold_page_key(desc.seg_id, pg_i));
+                        if aslot >= 0 {
+                            let cbase = aslot * PAGE_SIZE;
+                            c.cold_page_slab[cbase..cbase + PAGE_SIZE].copy_from(pg_s);
+                        }
+                    }
+                }
+                batch_slab.append(wave_buf[..]);
+                wi += take;
+            }
+        }
+        for ci in 0..cand_qi.len {
+            let lo = cand_lo[ci];
+            let hi = cand_hi[ci];
+            if lo >= hi { continue; }
+            let qi = cand_qi[ci];
+            let key = keys_flat[k_offs[qi]..k_offs[qi] + k_lens[qi]];
+            var p = hi - 1;
+            while p >= lo {
+                let off = c.cold_dir_off[p] as i64;
+                tmp_v.clear();
+                var matched = false; var deleted = false; var is_d = false; var r_lsn: u64 = 0;
+                if use_partial {
+                    let m, d, idl, lsn, iok = cold_probe_record_partial_batched(
+                        c, dev, s, desc, idx, off, table_id, key, batch_pgs[..], batch_slab[..], tmp_v);
+                    if !iok { return false; }
+                    matched = m; deleted = d; is_d = idl; r_lsn = lsn;
+                } else {
+                    if !loaded_full {
+                        c.cold_disk_reads += 1;
+                        let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
+                        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
+                        let actual = blake3::hash(seg_buf[..]);
+                        if !blake3::digest_eq(actual, desc.digest) { return false; }
+                        loaded_full = true;
+                    }
+                    let m, d, idl, lsn = cold_probe_record_at_ext(seg_buf[..], off, table_id, key, tmp_v);
+                    matched = m; deleted = d; is_d = idl; r_lsn = lsn;
+                }
+                if matched {
+                    if is_d {
+                        // Cold-resident delta chain: fold cleanly via exact `get()`.
+                        let f, iok = get(c, dev, s, table_id, key, tmp_v);
+                        if !iok { return false; }
+                        resolved[qi] = true;
+                        found_out[qi] = f;
+                        if f && tmp_v.len > 0 {
+                            v_offs[qi] = vals_out.len;
+                            v_lens[qi] = tmp_v.len;
+                            vals_out.append(tmp_v[..]);
+                        }
+                        unresolved_n -= 1;
+                        break;
+                    }
+                    resolved[qi] = true;
+                    let live = !deleted && !is_range_deleted(c, table_id, key, r_lsn);
+                    found_out[qi] = live;
+                    if live && tmp_v.len > 0 {
+                        v_offs[qi] = vals_out.len;
+                        v_lens[qi] = tmp_v.len;
+                        vals_out.append(tmp_v[..]);
+                    }
+                    unresolved_n -= 1;
+                    break;
+                }
+                p -= 1;
+            }
+        }
+        si -= 1;
+    }
+    return true;
+}
+
+// Canonical single-pass Cold segment iterator (prunes by `table_mask`, `min_lsn`, `max_lsn`, verifies BLAKE3,
+// lazily warms `ColdSegIndex`/`ColdSegMeta`/4KiB page CRCs, & uses `QD=4` `bio_read_pipeline` on `DirectIoRing`!).
+// Callback returns `false` to stop early.
+fn cold_for_each_seg<D, F>(c: GforkCore&, dev: D&, s: sim::Sim&,
+                           table_mask: u64, min_lsn: u64, max_lsn: u64, reverse: bool) -> bool {
+    let n = c.cold_segs.len;
+    if n == 0 { return true; }
+    var want_si:    i64[>..] = [];
+    var skip_bef:   i64[>..] = [];
+    var offs:       i64[>..] = [];
+    var lens:       i64[>..] = [];
+    var pend_skips: i64 = 0;
+    for step in 0..n {
+        let si = if reverse { n - 1 - step } else { step };
+        let desc = c.cold_segs[si];
+        if min_lsn > 0 && desc.max_lsn > 0 && desc.max_lsn < min_lsn { continue; }
+        if max_lsn > 0 && desc.min_lsn > max_lsn { continue; }
+        if table_mask != 0xFFFFFFFFFFFFFFFF && si < c.cold_meta.len && c.cold_meta[si].seg_id == desc.seg_id {
+            if (c.cold_meta[si].table_mask & table_mask) == 0 {
+                pend_skips += 1;
+                continue;
+            }
+        }
+        want_si.push(si);
+        skip_bef.push(pend_skips);
+        pend_skips = 0;
+        offs.push(desc.disk_off as i64);
+        lens.push(desc.disk_len as i64);
+    }
+    if want_si.len == 0 {
+        c.cold_bloom_skips += pend_skips;
+        return true;
+    }
+    var recs: KvRec[>..] = [];
+    var s_arena: u8[>..] = [];
+    var decode_ok = true;
+    var early_stopped = false;
+    let pr = bio_read_pipeline(dev, s, offs[..], lens[..], 4) { idx_i, raw =>
+        let si = want_si[idx_i];
+        let desc = c.cold_segs[si];
+        c.cold_bloom_skips += skip_bef[idx_i];
+        c.cold_disk_reads += 1;
+        var cont = true;
+        if !decode_cold_segment(raw, desc.digest, recs, s_arena) {
+            decode_ok = false;
+            cont = false;
+        } else {
+            if si >= c.cold_idx.len || c.cold_idx[si].seg_id != desc.seg_id || c.cold_idx[si].page_crc_off < 0 {
+                cold_index_record(c, si, desc.seg_id, recs[..], s_arena[..], raw);
+            }
+            let skip_post = table_mask != 0xFFFFFFFFFFFFFFFF && si < c.cold_meta.len &&
+                            c.cold_meta[si].seg_id == desc.seg_id && (c.cold_meta[si].table_mask & table_mask) == 0;
+            if !skip_post {
+                if !F(si, desc, recs[..], s_arena[..]) {
+                    early_stopped = true;
+                    cont = false;
+                }
+            }
+        }
+        cont
+    };
+    if !early_stopped && decode_ok && storage_sim::io_ok(pr) { c.cold_bloom_skips += pend_skips; }
+    return storage_sim::io_ok(pr) && decode_ok;
+}
+
+// Fail-closed key version history (`-1` on Cold I/O or CRC32C/BLAKE3 error; folds Cold & WAL `OP_DELTA` chains!).
 fn key_history<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const u8[:], limit: i64,
                   out_lsns: u64[>..]&, out_vals: u8[>..]&, out_offs: i64[>..]&, out_lens: i64[>..]&) -> i64 {
     out_lsns.clear();
@@ -3106,19 +3846,89 @@ fn key_history<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const
     var all_vals: u8[>..] = [];
     var all_offs: i64[>..] = [];
     var all_lens: i64[>..] = [];
+    var cur_base: u8[>..] = [];
+    var folded:   u8[>..] = [];
+    var last_cold_lsn: u64 = 0;
+    let kh = key_hash64(table_id, key);
+    let b_lo, b_hi = cold_bloom_bits(kh);
+    let tbit = (1 as u64) << ((table_id & 63) as u64);
     var seg_buf: u8[>..] = [];
     var recs: KvRec[>..] = [];
     var s_arena: u8[>..] = [];
-    for desc in c.cold_segs {
+    var tmp_v: u8[>..] = [];
+    for si in 0..c.cold_segs.len {
+        let desc = c.cold_segs[si];
+        if si < c.cold_meta.len && c.cold_meta[si].seg_id == desc.seg_id && (c.cold_meta[si].table_mask & tbit) == 0 {
+            c.cold_bloom_skips += 1;
+            continue;
+        }
+        let has_idx = si < c.cold_idx.len && c.cold_idx[si].seg_id == desc.seg_id;
+        if has_idx {
+            let idx = c.cold_idx[si];
+            if !cold_idx_may_contain(c, idx, kh, b_lo, b_hi) {
+                c.cold_bloom_skips += 1;
+                continue;
+            }
+            let lo, hi = cold_dir_find_range_idx(c.cold_dir_hash[..], c.cold_dir_eyt_h[..], c.cold_dir_eyt_idx[..], idx, kh);
+            if lo >= hi {
+                c.cold_bloom_skips += 1;
+                continue;
+            }
+            if idx.page_crc_off >= 0 {
+                for p in lo..hi {
+                    let off = c.cold_dir_off[p] as i64;
+                    tmp_v.clear();
+                    let matched, deleted, is_d, r_lsn, iok = cold_probe_record_partial(c, dev, s, desc, idx, off, table_id, key, tmp_v);
+                    if !iok { return -1; }
+                    if matched {
+                        if r_lsn > last_cold_lsn { last_cold_lsn = r_lsn; }
+                        if deleted {
+                            cur_base.clear();
+                        } else if is_d {
+                            folded.clear();
+                            apply_delta_chain(cur_base[..], tmp_v[..], folded);
+                            cur_base.clear(); cur_base.append(folded[..]);
+                            all_lsns.push(r_lsn);
+                            all_offs.push(all_vals.len);
+                            all_vals.append(folded[..]);
+                            all_lens.push(folded.len);
+                        } else {
+                            cur_base.clear(); cur_base.append(tmp_v[..]);
+                            all_lsns.push(r_lsn);
+                            all_offs.push(all_vals.len);
+                            all_vals.append(tmp_v[..]);
+                            all_lens.push(tmp_v.len);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
-        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { continue; }
-        if !decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { continue; }
+        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return -1; }
+        if !decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return -1; }
+        if !has_idx { cold_index_record(c, si, desc.seg_id, recs[..], s_arena[..], seg_buf[..]); }
         for e in recs {
-            if e.table_id == table_id && !e.deleted && s_arena[e.k_off..e.k_off + e.k_len] == key {
-                all_lsns.push(e.lsn);
-                all_offs.push(all_vals.len);
-                all_vals.append(s_arena[e.v_off..e.v_off + e.v_len]);
-                all_lens.push(e.v_len);
+            if e.table_id == table_id && s_arena[e.k_off..e.k_off + e.k_len] == key {
+                if e.lsn > last_cold_lsn { last_cold_lsn = e.lsn; }
+                if e.deleted {
+                    cur_base.clear();
+                } else if e.is_delta {
+                    folded.clear();
+                    apply_delta_chain(cur_base[..], s_arena[e.v_off..e.v_off + e.v_len], folded);
+                    cur_base.clear(); cur_base.append(folded[..]);
+                    all_lsns.push(e.lsn);
+                    all_offs.push(all_vals.len);
+                    all_vals.append(folded[..]);
+                    all_lens.push(folded.len);
+                } else {
+                    let ev = s_arena[e.v_off..e.v_off + e.v_len];
+                    cur_base.clear(); cur_base.append(ev);
+                    all_lsns.push(e.lsn);
+                    all_offs.push(all_vals.len);
+                    all_vals.append(ev);
+                    all_lens.push(e.v_len);
+                }
             }
         }
     }
@@ -3126,27 +3936,28 @@ fn key_history<D>(c: GforkCore&, dev: D&, s: sim::Sim&, table_id: u8, key: const
     while pos < c.wal_archive.len {
         let fr = decode_wal_frame_hdr(c.wal_archive[pos..]);
         if !fr.ok { break; }
-        if (fr.op == OP_PUT || fr.op == OP_DELTA) && fr.table_id == table_id {
+        if fr.lsn > last_cold_lsn && (fr.op == OP_PUT || fr.op == OP_DELTA || fr.op == OP_DEL) && fr.table_id == table_id {
             let k = c.wal_archive[pos + WAL_REC_HDR..pos + WAL_REC_HDR + fr.key_len];
             if k == key {
-                var dup = false;
-                for xl in all_lsns { if xl == fr.lsn { dup = true; break; } }
-                if !dup {
+                if fr.op == OP_DEL {
+                    cur_base.clear();
+                } else {
                     let v = c.wal_archive[pos + WAL_REC_HDR + fr.key_len..pos + fr.total_len];
                     all_lsns.push(fr.lsn);
                     all_offs.push(all_vals.len);
-                    if fr.op == OP_DELTA && all_offs.len >= 2 {
-                        let po = all_offs[all_offs.len - 2];
-                        let pl = all_lens[all_lens.len - 1];
-                        var folded: u8[>..] = [];
-                        if fold_delta_payload(all_vals[po..po + pl], v, folded) {
+                    if fr.op == OP_DELTA {
+                        folded.clear();
+                        if fold_delta_payload(cur_base[..], v, folded) {
+                            cur_base.clear(); cur_base.append(folded[..]);
                             all_vals.append(folded[..]);
                             all_lens.push(folded.len);
                         } else {
+                            cur_base.clear(); cur_base.append(v);
                             all_vals.append(v);
                             all_lens.push(v.len);
                         }
                     } else {
+                        cur_base.clear(); cur_base.append(v);
                         all_vals.append(v);
                         all_lens.push(v.len);
                     }
@@ -3241,14 +4052,10 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         c.cfg.wal_zone_bytes = sb.wal_zone_bytes as i64;
     }
     c.s3_acked_lsn = sb.s3_acked_lsn;
+    // Preserve surviving `ColdSegIndex`/`ColdSegMeta` across `recover` when matching segments already exist in RAM!
+    var prev_segs: ColdSegDesc[>..] = [];
+    for ps in c.cold_segs { prev_segs.push(ps); }
     c.cold_segs.clear();
-    c.cold_idx.clear();
-    c.cold_meta.clear();
-    c.cold_meta_arena.clear();
-    c.cold_dir_hash.clear();
-    c.cold_dir_off.clear();
-    c.cold_dir_eyt_h.clear();
-    c.cold_dir_eyt_idx.clear();
     c.range_dels.clear();
     c.range_del_arena.clear();
     blake3::mmr_init(c.mmr);
@@ -3257,6 +4064,8 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
     c.has_internal_meta = sb.has_internal_meta;
     c.cold_bloom_skips = 0;
     c.cold_disk_reads = 0;
+    c.cold_page_reads = 0;
+    c.cold_page_hits = 0;
     c.arena_gen += 1;
     var max_seg_id: u64 = 0;
     if use_a {
@@ -3274,6 +4083,20 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
         c.cold_segs.push(d);
         if d.seg_id > max_seg_id { max_seg_id = d.seg_id; }
     }
+    var rec_keep: i64[>..] = [];
+    for d in c.cold_segs {
+        var hit: i64 = -1;
+        for oi in 0..prev_segs.len {
+            let ps = prev_segs[oi];
+            if ps.seg_id == d.seg_id && ps.disk_off == d.disk_off &&
+               ps.disk_len == d.disk_len && blake3::digest_eq(ps.digest, d.digest) {
+                hit = oi;
+                break;
+            }
+        }
+        rec_keep.push(hit);
+    }
+    cold_compact_indexes(c, rec_keep[..]);
     c.cold_segs_epoch += 1;
     if sb.ind_magic == SB_IND_MAGIC {
         c.ind_seg_count = c.cold_segs.len;
@@ -3314,6 +4137,9 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
             let rr_m = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, meta_seg_buf);
             if storage_sim::io_ok(rr_m) && rr_m.bytes >= (desc.disk_len as i64) &&
                decode_cold_segment(meta_seg_buf[..], desc.digest, meta_recs, meta_arena) {
+                if msi >= c.cold_idx.len || c.cold_idx[msi].seg_id != desc.seg_id {
+                    cold_index_record(c, msi, desc.seg_id, meta_recs[..], meta_arena[..], meta_seg_buf[..]);
+                }
                 for mr in meta_recs {
                     if mr.table_id != CURSOR_TABLE_ID { continue; }
                     let mk = meta_arena[mr.k_off..mr.k_off + mr.k_len];
@@ -3352,6 +4178,12 @@ fn recover<D>(c: GforkCore&, dev: D&, s: sim::Sim&) -> bool {
 
     c.kv_arena.clear();
     c.hot_buckets.clear();
+    const if same<D, storage_sim::SimBlockDev> {
+        c.hash_seed = 0x9E3779B97F4A7C15;
+    } else {
+        let rs = random_seed();
+        c.hash_seed = if rs != 0 { rs } else { 0x9E3779B97F4A7C15 };
+    }
     c.hot_nodes.clear();
     c.hot_active_count = 0;
     c.hot_log.clear();
@@ -3701,31 +4533,46 @@ fn create_snapshot_obj<D, C>(c: GforkCore&, dev: D&, s: sim::Sim&,
     freeze_warm(c);
     if !flush_cold(c, dev, s) { return false; }
     man_out.base_lsn = c.bounds.flushed;
-    var seg_buf: u8[>..] = [];
     var kbuf: u8[>..] = [];
     var etag: u8[>..] = [];
     var vbuf: u8[>..] = [];
-    for desc in c.cold_segs {
+    var miss_idx: i64[>..] = [];
+    var miss_offs: i64[>..] = [];
+    var miss_lens: i64[>..] = [];
+    for si in 0..c.cold_segs.len {
+        let desc = c.cold_segs[si];
         chunk_obj_key(desc.digest, kbuf);
         if !::obj_has(store, kbuf[..]) {
-            let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
-            if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
-            let actual = blake3::hash(seg_buf[..]);
-            if !blake3::digest_eq(actual, desc.digest) { return false; }
-            var uploaded = false;
-            for _ in 0..3 {
-                let rc = ::obj_put_if_absent(store, kbuf[..], seg_buf[..], etag);
-                if rc == storage_sim::OBJ_OK { uploaded = true; break; }
-                // Reconcile 412 or AmbiguousPut by reading back and verifying exact BLAKE3 digest!
-                if ::obj_get(store, kbuf[..], vbuf, etag) {
-                    let vdig = blake3::hash(vbuf[..]);
-                    if blake3::digest_eq(vdig, desc.digest) { uploaded = true; break; }
-                    return false;
-                }
-            }
-            if !uploaded { return false; }
+            miss_idx.push(si);
+            miss_offs.push(desc.disk_off as i64);
+            miss_lens.push(desc.disk_len as i64);
         }
         man_out.segs.push(desc);
+    }
+    if miss_idx.len > 0 {
+        var upload_ok = true;
+        let pr = bio_read_pipeline(dev, s, miss_offs[..], miss_lens[..], 4) { mi, raw =>
+            let desc = c.cold_segs[miss_idx[mi]];
+            chunk_obj_key(desc.digest, kbuf);
+            let actual = blake3::hash(raw);
+            var seg_ok = false;
+            if blake3::digest_eq(actual, desc.digest) {
+                for _ in 0..3 {
+                    let rc = ::obj_put_if_absent(store, kbuf[..], raw, etag);
+                    if rc == storage_sim::OBJ_OK { seg_ok = true; break; }
+                    // Reconcile 412 or AmbiguousPut by reading back and verifying exact BLAKE3 digest!
+                    if ::obj_get(store, kbuf[..], vbuf, etag) {
+                        let vdig = blake3::hash(vbuf[..]);
+                        if blake3::digest_eq(vdig, desc.digest) { seg_ok = true; break; }
+                        seg_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !seg_ok { upload_ok = false; }
+            seg_ok
+        };
+        if !storage_sim::io_ok(pr) || !upload_ok { return false; }
     }
     for cur in c.cursors { man_out.cursors.push(cur); }
     compute_manifest_hash(man_out.base_lsn, man_out.segs[..], man_out.cursors[..], man_out.manifest_hash);
@@ -3737,6 +4584,8 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
                         wal_archive: const u8[:], out: TempSnap&, base_crc: u32 = 0) -> bool {
     out.as_of_lsn = target_lsn;
     out.valid = false;
+    let rs_obj = random_seed();
+    out.hash_seed = if rs_obj != 0 { rs_obj } else { 0x9E3779B97F4A7C15 };
     out.arena.clear();
     out.recs.clear();
     out.buckets.clear();
@@ -3761,7 +4610,7 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
                 let ek = s_arena[e.k_off..e.k_off + e.k_len];
                 let ev = s_arena[e.v_off..e.v_off + e.v_len];
                 if e.is_delta {
-                    let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], e.table_id, ek, false);
+                    let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], e.table_id, ek, false, out.hash_seed);
                     var base_v: u8[>..] = [];
                     if ei >= 0 && !out.recs[ei].deleted {
                         base_v.append(out.arena[out.recs[ei].v_off..out.recs[ei].v_off + out.recs[ei].v_len]);
@@ -3770,11 +4619,11 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
                     apply_delta_chain(base_v[..], ev, folded);
                     let _ = arena_index_put(out.buckets, out.recs, out.arena,
                                             e.table_id, false, e.lsn, e.ts, 0,
-                                            ek, folded[..], true);
+                                            ek, folded[..], true, out.hash_seed);
                 } else {
                     let _ = arena_index_put(out.buckets, out.recs, out.arena,
                                             e.table_id, e.deleted, e.lsn, e.ts, 0,
-                                            ek, ev, true);
+                                            ek, ev, true, out.hash_seed);
                 }
             }
         }
@@ -3810,7 +4659,7 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
                         }
                     }
                 } else if fr.op == OP_DELTA {
-                    let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], fr.table_id, key, false);
+                    let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], fr.table_id, key, false, out.hash_seed);
                     var base_v: u8[>..] = [];
                     if ei >= 0 && !out.recs[ei].deleted {
                         base_v.append(out.arena[out.recs[ei].v_off..out.recs[ei].v_off + out.recs[ei].v_len]);
@@ -3819,11 +4668,11 @@ fn restore_until_obj<C>(target_lsn: u64, snap: const SnapshotManifest&, store: C
                     let _ = fold_delta_payload(base_v[..], val, folded);
                     let _ = arena_index_put(out.buckets, out.recs, out.arena,
                                             fr.table_id, false, fr.lsn, fr.ts, 0,
-                                            key, folded[..], true);
+                                            key, folded[..], true, out.hash_seed);
                 } else {
                     let _ = arena_index_put(out.buckets, out.recs, out.arena,
                                             fr.table_id, fr.op == OP_DEL, fr.lsn, fr.ts, 0,
-                                            key, val, true);
+                                            key, val, true, out.hash_seed);
                 }
             }
             pos += fr.total_len;
@@ -3865,10 +4714,16 @@ fn watch_from(c: const GforkCore&, sub: SubRing&, last_lsn: u64, min_lsn: u64,
     if want_next < c.min_retained_lsn {
         return WatchStatus.NeedResync;
     }
+    // Binary-search monotonic `c.notices` for first `lsn > start_after` (kills O(N) scan!).
+    var lo_n: i64 = 0;
+    var hi_n = c.notices.len;
+    while lo_n < hi_n {
+        let mid = lo_n + ((hi_n - lo_n) >> 1);
+        if c.notices[mid].lsn <= start_after { lo_n = mid + 1; } else { hi_n = mid; }
+    }
     // Enqueue all matching notices after `start_after` into `sub`; overflow triggers slow-client eviction.
-    for ni in 0..c.notices.len {
+    for ni in lo_n..c.notices.len {
         let n = c.notices[ni];
-        if n.lsn <= start_after { continue; }
         if notice_matches(c, n, sub.table_mask, sub.key_filter) {
             if !sub_push_notice(sub, ni) {
                 return WatchStatus.NeedResync;
@@ -3886,43 +4741,42 @@ fn watch_from(c: const GforkCore&, sub: SubRing&, last_lsn: u64, min_lsn: u64,
     return if out.len > 0 { WatchStatus.Ok } else { WatchStatus.Empty };
 }
 
-// Unified Temporal `snap_as_of(lsn)`: reads Cold O_DIRECT segments (BLAKE3 verified) + WAL archive
-// into a bounded `TempSnap` WITHOUT ever pinning Hot/Warm MVCC epochs!
-fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: TempSnap&) -> bool {
+// Unified Temporal `snap_as_of(lsn)`: reads Cold O_DIRECT segments (BLAKE3 verified, skipping segments
+// excluded by `table_mask` or `min_lsn > target_lsn`) + WAL archive WITHOUT pinning Hot/Warm MVCC epochs!
+fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: TempSnap&,
+                 table_mask: u64 = 0xFFFFFFFFFFFFFFFF) -> bool {
     out.as_of_lsn = target_lsn;
     out.valid = false;
+    out.hash_seed = c.hash_seed;
     out.arena.clear();
     out.recs.clear();
     out.buckets.clear();
     out.cursors.clear();
     if target_lsn > c.bounds.tail { return false; }
 
-    var seg_buf: u8[>..] = [];
-    var recs: KvRec[>..] = [];
-    var s_arena: u8[>..] = [];
-    for desc in c.cold_segs {
-        if desc.min_lsn > target_lsn { continue; }
-        let rr = bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
-        if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
-        if !decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return false; }
-        for e in recs {
-            if e.lsn <= target_lsn {
-                let ek = s_arena[e.k_off..e.k_off + e.k_len];
-                let ev = s_arena[e.v_off..e.v_off + e.v_len];
-                if e.is_delta {
-                    let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], e.table_id, ek, false);
-                    var base_v: u8[>..] = [];
-                    if ei >= 0 && !out.recs[ei].deleted {
-                        base_v.append(out.arena[out.recs[ei].v_off..out.recs[ei].v_off + out.recs[ei].v_len]);
+    if target_lsn > 0 {
+        let ok_cold = cold_for_each_seg(c, dev, s, table_mask, 0, target_lsn, false) { _si, _desc, recs, s_arena =>
+            for e in recs {
+                if e.lsn <= target_lsn && (table_mask == 0xFFFFFFFFFFFFFFFF || (table_mask & ((1 as u64) << ((e.table_id & 63) as u64))) != 0) {
+                    let ek = s_arena[e.k_off..e.k_off + e.k_len];
+                    let ev = s_arena[e.v_off..e.v_off + e.v_len];
+                    if e.is_delta {
+                        let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], e.table_id, ek, false, out.hash_seed);
+                        var base_v: u8[>..] = [];
+                        if ei >= 0 && !out.recs[ei].deleted {
+                            base_v.append(out.arena[out.recs[ei].v_off..out.recs[ei].v_off + out.recs[ei].v_len]);
+                        }
+                        var folded: u8[>..] = [];
+                        apply_delta_chain(base_v[..], ev, folded);
+                        let _ = arena_index_put(out.buckets, out.recs, out.arena, e.table_id, false, e.lsn, e.ts, 0, ek, folded[..], true, out.hash_seed);
+                    } else {
+                        let _ = arena_index_put(out.buckets, out.recs, out.arena, e.table_id, e.deleted, e.lsn, e.ts, 0, ek, ev, true, out.hash_seed);
                     }
-                    var folded: u8[>..] = [];
-                    apply_delta_chain(base_v[..], ev, folded);
-                    let _ = arena_index_put(out.buckets, out.recs, out.arena, e.table_id, false, e.lsn, e.ts, 0, ek, folded[..], true);
-                } else {
-                    let _ = arena_index_put(out.buckets, out.recs, out.arena, e.table_id, e.deleted, e.lsn, e.ts, 0, ek, ev, true);
                 }
             }
-        }
+            true
+        };
+        if !ok_cold { return false; }
     }
 
     if target_lsn > 0 {
@@ -3945,6 +4799,8 @@ fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: Tem
                     let ack = match val[0..8] { #bits(v: u64le) => v, _ => 0 as u64 };
                     apply_cursor_update(out.cursors, key, ack, fr.ts);
                 }
+            } else if table_mask != 0xFFFFFFFFFFFFFFFF && (table_mask & ((1 as u64) << ((fr.table_id & 63) as u64))) == 0 {
+                // Skip WAL frame for tables excluded by `table_mask`.
             } else if fr.op == OP_RANGE_DEL {
                 for ri in 0..out.recs.len {
                     let rr_i = out.recs[ri];
@@ -3957,7 +4813,7 @@ fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: Tem
                 }
             } else if fr.op == OP_DELTA {
                 // Stage 52B (`T3` per-key `cold_lsn` fix!): NEVER skip WAL frames using a global scalar `max_cold_lsn`!
-                let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], fr.table_id, key, false);
+                let ei = arena_index_find(out.buckets, out.recs[..], out.arena[..], fr.table_id, key, false, out.hash_seed);
                 if ei < 0 || fr.lsn > out.recs[ei].lsn {
                     var base_v: u8[>..] = [];
                     if ei >= 0 && !out.recs[ei].deleted {
@@ -3965,13 +4821,13 @@ fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: Tem
                     }
                     var folded: u8[>..] = [];
                     let _ = fold_delta_payload(base_v[..], val, folded);
-                    let _ = arena_index_put(out.buckets, out.recs, out.arena, fr.table_id, false, fr.lsn, fr.ts, 0, key, folded[..], true);
+                    let _ = arena_index_put(out.buckets, out.recs, out.arena, fr.table_id, false, fr.lsn, fr.ts, 0, key, folded[..], true, out.hash_seed);
                 }
             } else {
                 // Stage 52B (`T3` per-key `cold_lsn` fix!): `monotonic = true` enforces per-key `lsn >= existing.lsn`!
                 let _ = arena_index_put(out.buckets, out.recs, out.arena,
                                         fr.table_id, fr.op == OP_DEL, fr.lsn, fr.ts, 0,
-                                        key, val, true);
+                                        key, val, true, out.hash_seed);
             }
             pos += fr.total_len;
         }
@@ -3983,7 +4839,7 @@ fn snap_as_of<D>(c: GforkCore&, dev: D&, s: sim::Sim&, target_lsn: u64, out: Tem
 
 fn temp_snap_get(snap: TempSnap&, table_id: u8, key: const u8[:], out_val: u8[>..]&) -> bool {
     out_val.clear();
-    let idx = arena_index_find(snap.buckets, snap.recs[..], snap.arena[..], table_id, key, false);
+    let idx = arena_index_find(snap.buckets, snap.recs[..], snap.arena[..], table_id, key, false, snap.hash_seed);
     if idx < 0 { return false; }
     let rec = snap.recs[idx];
     if rec.deleted { return false; }

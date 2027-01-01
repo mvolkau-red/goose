@@ -14,7 +14,7 @@
 //   goose run tools/verify_claims.goose -- <manifest.json> [--json]
 //   goose --verdict=claims --format=json foo.goose | goose run tools/verify_claims.goose -- --stdin [--json]
 
-import std, os, json, proc, cas, blake3, egraph;
+import std, os, fs, json, proc, cas, blake3, binary, egraph, dictionary, string_dictionary, cli;
 
 // Exact signed 128-bit integer `(hi: i64, lo: u64)` representing `hi * 2^64 + lo`.
 struct I128 {
@@ -109,7 +109,90 @@ fn read_str_into(r: json::Reader&, out: u8[>..]&, scratch: u8[>..]&) {
     out.append(json::read_string(r, scratch));
 }
 
-// Returns true iff this subproof used `"cond_proved"`.
+pure fn is_all_zero_hex64(s: const u8[:]) -> bool {
+    if s.len != 64 { return false; }
+    for b in s { if b != '0' { return false; } }
+    return true;
+}
+
+pure fn hash_hex64(s: const u8[:]) -> u64 {
+    return fnv1a_64(s);
+}
+
+// Shared fail-closed external CAS receipt loader: verifies integrity via `cas::verify_receipt`
+// AND decodes `"tool"` via RFC 8259 JSON decoding (immune to `\u0076erify_claims` escape spoofing!).
+fn load_verified_ext_receipt(key_hex: const u8[:], cas_dir: const u8[:],
+                             out_rec: u8[>..]&, forbid_tool: const u8[:] = "verify_claims") -> bool {
+    out_rec.clear();
+    if !is_hex64(key_hex) || is_all_zero_hex64(key_hex) || cas_dir.len == 0 { return false; }
+    if !cas::get_receipt(key_hex, out_rec, cas_dir) { return false; }
+    if !cas::verify_receipt(out_rec[..], true, key_hex) { return false; }
+    if forbid_tool.len > 0 {
+        var r = json::reader(out_rec[..]);
+        var scratch: u8[>..] = [];
+        var tool_bad = false;
+        var seen_tool = false;
+        json::each_member_decoded(r) { k =>
+            if k == "tool" {
+                if seen_tool { tool_bad = true; }
+                seen_tool = true;
+                scratch.clear();
+                if json::read_string(r, scratch) == forbid_tool { tool_bad = true; }
+            } else {
+                json::skip(r);
+            }
+        };
+        if !json::finish(r) || !seen_tool || tool_bad { return false; }
+    }
+    return true;
+}
+
+fn cas_receipt_is_ok(key_hex: const u8[:], cas_dir: const u8[:],
+                     forbid_tool: const u8[:] = "verify_claims") -> bool {
+    var rec: u8[>..] = [];
+    return load_verified_ext_receipt(key_hex, cas_dir, rec, forbid_tool);
+}
+
+root struct Hash64Index {
+    idx_map: dictionary<u64, i64> = dictionary<u64, i64> {},
+    v_offs:  i64[>..]             = [],
+    v_next:  i64[>..]             = [],
+}
+
+fn hash_index_build(lines: const u8[:], out: Hash64Index&) {
+    var vp: i64 = 0;
+    while vp < lines.len {
+        let vnl = find_byte(lines[vp..], '\n');
+        let raw_end = if vnl >= 0 { vp + vnl } else { lines.len };
+        var a = vp;
+        var b = raw_end;
+        while a < b && (lines[a] == ' ' || lines[a] == '\t' || lines[a] == '\r') { a += 1; }
+        while b > a && (lines[b - 1] == ' ' || lines[b - 1] == '\t' || lines[b - 1] == '\r') { b -= 1; }
+        vp = if vnl >= 0 { raw_end + 1 } else { lines.len };
+        if b - a != 64 { continue; }
+        let kh = hash_hex64(lines[a..b]);
+        let node = out.v_offs.len;
+        out.v_offs.push(a);
+        let prev = out.idx_map.get(kh);
+        out.v_next.push(if prev { prev } else { -1 });
+        let _ = out.idx_map.insert(kh, node);
+    }
+}
+
+fn hash_index_contains(idx: const Hash64Index&, lines: const u8[:], h: const u8[:]) -> bool {
+    if h.len != 64 { return false; }
+    let head = idx.idx_map.get(hash_hex64(h));
+    if !head { return false; }
+    var cur: i64 = head;
+    while cur >= 0 {
+        let vo = idx.v_offs[cur];
+        if lines[vo..vo + 64] == h { return true; }
+        cur = idx.v_next[cur];
+    }
+    return false;
+}
+
+// Returns true iff this subproof verified cleanly with >=1 concrete provenance-tagged edge.
 fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
                        scratch: u8[>..]&, ctx: const u8[:], strict_no_extern_bce: bool = false) -> bool {
     var kind: u8[>..] = [];
@@ -175,7 +258,7 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
 
     if kind[..] == "cond_proved" {
         fail_msg(st, errors, str(ctx, ": 0-edge cond_proved fallback is forbidden (`CP-025`)"));
-        return true;
+        return false;
     }
     if kind[..] == "shortest_path" {
         st.bce_paths += 1;
@@ -184,9 +267,8 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
             return false;
         }
         if edges.len == 0 {
-            if src != dst || 0 > bound {
-                fail_msg(st, errors, str(ctx, ": empty shortest_path requires src==dst && 0<=bound"));
-            }
+            // `53B-SEC-SUPPLY-HARDEN` (EXP-G4): unconditionally reject 0-edge BCE subproofs across ALL kinds!
+            fail_msg(st, errors, str(ctx, ": 0-edge shortest_path is forbidden (EXP-G4)"));
             return false;
         }
         if edges[0].u != src {
@@ -207,8 +289,9 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
         }
         if !i128_le(sum, bound) {
             fail_msg(st, errors, str(ctx, ": shortest_path weight sum exceeds bound"));
+            return false;
         }
-        return false;
+        return true;
     }
     if kind[..] == "neg_cycle" {
         st.bce_cycles += 1;
@@ -230,8 +313,9 @@ fn verify_bce_subproof(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&,
         }
         if !i128_lt_zero(sum) {
             fail_msg(st, errors, str(ctx, ": neg_cycle weight sum is not strictly negative"));
+            return false;
         }
-        return false;
+        return true;
     }
     fail_msg(st, errors, str(ctx, ": unrecognized or unproven BCE subproof kind `", kind[..], "`"));
     return false;
@@ -300,7 +384,8 @@ fn verify_z3_claim(r: json::Reader&, st: VerifyStats&, errors: u8[>..]&, scratch
 }
 
 fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
-                      strict_no_extern_bce: bool, z3_hashes_out: u8[>..]&) -> bool {
+                      strict_no_extern_bce: bool, z3_hashes_out: u8[>..]&,
+                      cas_dir: const u8[:] = "") -> bool {
     // Prefer exact `{"verdict":` anchor when compiler notes precede the JSON object.
     var obj_off = find(payload, "{\"verdict\":");
     if obj_off < 0 { obj_off = find_byte(payload, '{'); }
@@ -326,6 +411,8 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
     var bounds_slice_elided: i64 = 0;
     var has_z3 = false;
     var has_bce = false;
+    var need_z3_bind: u8[>..] = [];
+    var need_cas_bind: u8[>..] = [];
     json::each_member_decoded(r) { key =>
         if key == "verdict" {
             read_str_into(r, verdict, scratch);
@@ -484,8 +571,14 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
                                 } else {
                                     let cm = custom_mask as! u64;
                                     if (cm & (~egraph::PROOF_SOUND_MASK)) != 0 {
-                                        if !is_hex64(z3_smt_h[..]) { c_bad = true; }
-                                        else { mask = cm; }
+                                        // `53B-SEC-SUPPLY-HARDEN` (EXP-G4): reject dummy all-zero hash AND bind to verified Z3/CAS proof!
+                                        if !is_hex64(z3_smt_h[..]) || is_all_zero_hex64(z3_smt_h[..]) {
+                                            c_bad = true;
+                                        } else {
+                                            need_z3_bind.append(z3_smt_h[..]);
+                                            need_z3_bind.push('\n');
+                                            mask = cm;
+                                        }
                                     } else {
                                         mask = cm;
                                     }
@@ -595,8 +688,11 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
                         let delim_safe = find_byte(s_target[..], '|') < 0 && find_byte(g_hw_k[..], '|') < 0;
                         let savi_ok = (adv_savi == adv_savi) && ((adv_savi - adv_savi) == 0.0) && adv_savi >= 20.0;
                         if s_schema[..] != "gfork.superopt.v1" || s_target.len == 0 || !delim_safe ||
-                           !is_hex64(s_in_h[..]) || !is_hex64(s_out_h[..]) || !is_hex64(s_pay_h[..]) || !eq_ok {
+                           !is_hex64(s_in_h[..]) || !is_hex64(s_out_h[..]) ||
+                           !is_hex64(s_pay_h[..]) || is_all_zero_hex64(s_pay_h[..]) || !eq_ok {
                             fail_msg(st, errors, str("superopt[", si, "]: invalid gfork.superopt.v1 proof core fields"));
+                        } else if g_hw_k.len > 0 && (!is_hex64(g_hw_k[..]) || is_all_zero_hex64(g_hw_k[..])) {
+                            fail_msg(st, errors, str("superopt[", si, "]: invalid hw_leaf_parity_key"));
                         } else if s_eq[..] == "diff_fuzz_exact" &&
                                   (is_native_tgt || s_pol[..] != "external_compact" || s_seeds < 1000 || !s_suite || !s_api) {
                             fail_msg(st, errors, str("superopt[", si, "]: oracle-downgrade firewall rejected diff_fuzz_exact"));
@@ -614,6 +710,15 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
                             blake3::to_hex(got_dig, got_hx);
                             if !is_hex64(s_core_h[..]) || got_hx[..] != s_core_h[..] {
                                 fail_msg(st, errors, str("superopt[", si, "]: missing or mismatched core_blake3"));
+                            } else {
+                                if s_eq[..] == "z3_qf_bv" || s_eq[..] == "unbounded_proved" || s_eq[..] == "bounded_refined" {
+                                    need_z3_bind.append(s_pay_h[..]); need_z3_bind.push('\n');
+                                } else if s_eq[..] == "egraph_proof_forest" {
+                                    need_cas_bind.append(s_pay_h[..]); need_cas_bind.push('\n');
+                                }
+                                if g_hw_k.len > 0 {
+                                    need_cas_bind.append(g_hw_k[..]); need_cas_bind.push('\n');
+                                }
                             }
                         }
                         si += 1;
@@ -674,11 +779,13 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
                         if g_fpc[..] != "off" {
                             fail_msg(st, errors, str("gpu[", gi, "]: fp_contract must be `off` (got `", g_fpc[..], "`)"));
                         }
-                        if !is_hex64(g_hw_rcpt[..]) {
-                            fail_msg(st, errors, str("gpu[", gi, "]: hw_leaves_receipt_blake3 must be 64-hex BLAKE3"));
+                        if !is_hex64(g_hw_rcpt[..]) || is_all_zero_hex64(g_hw_rcpt[..]) {
+                            fail_msg(st, errors, str("gpu[", gi, "]: hw_leaves_receipt_blake3 must be non-zero 64-hex BLAKE3"));
+                        } else {
+                            need_cas_bind.append(g_hw_rcpt[..]); need_cas_bind.push('\n');
                         }
-                        if !is_hex64(g_abi_hash[..]) {
-                            fail_msg(st, errors, str("gpu[", gi, "]: abi_layout_hash must be 64-hex BLAKE3"));
+                        if !is_hex64(g_abi_hash[..]) || is_all_zero_hex64(g_abi_hash[..]) {
+                            fail_msg(st, errors, str("gpu[", gi, "]: abi_layout_hash must be non-zero 64-hex BLAKE3"));
                         }
                         gi += 1;
                     };
@@ -713,37 +820,56 @@ fn verify_manifest_ex(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
                                      " checks but claims.bce is empty"));
         }
     }
+    // `53B-SEC-SUPPLY-HARDEN` (EXP-G4): cryptographically bind custom egraph/superopt/gpu hashes
+    // to verified `claims.z3` entries (via single O(Z) hash index) or verified CAS receipts (fail-closed even when `cas_dir == ""`!).
+    if need_z3_bind.len > 0 {
+        var z3_idx = Hash64Index {};
+        hash_index_build(z3_hashes_out[..], z3_idx);
+        var bp: i64 = 0;
+        while bp < need_z3_bind.len {
+            let nl = find_byte(need_z3_bind[bp..], '\n');
+            let h = trim(if nl >= 0 { need_z3_bind[bp..bp + nl] } else { need_z3_bind[bp..] });
+            bp = if nl >= 0 { bp + nl + 1 } else { need_z3_bind.len };
+            if h.len == 0 { continue; }
+            if !hash_index_contains(z3_idx, z3_hashes_out[..], h) && !cas_receipt_is_ok(h, cas_dir) {
+                fail_msg(st, errors, str("unbound egraph/superopt z3_smt_hash (not in claims.z3 or verified CAS): ", h));
+            }
+        }
+    }
+    if need_cas_bind.len > 0 {
+        var cp: i64 = 0;
+        while cp < need_cas_bind.len {
+            let nl = find_byte(need_cas_bind[cp..], '\n');
+            let h = trim(if nl >= 0 { need_cas_bind[cp..cp + nl] } else { need_cas_bind[cp..] });
+            cp = if nl >= 0 { cp + nl + 1 } else { need_cas_bind.len };
+            if h.len == 0 { continue; }
+            if !cas_receipt_is_ok(h, cas_dir) {
+                fail_msg(st, errors, str("unbound gpu/superopt receipt hash (missing verified CAS receipt): ", h));
+            }
+        }
+    }
     return st.failures == 0;
 }
 
 fn verify_manifest(payload: const u8[:], st: VerifyStats&, errors: u8[>..]&,
-                   strict_no_extern_bce: bool = false) -> bool {
+                   strict_no_extern_bce: bool = false, cas_dir: const u8[:] = "") -> bool {
     var unused_hashes: u8[>..] = [];
-    return verify_manifest_ex(payload, st, errors, strict_no_extern_bce, unused_hashes);
+    return verify_manifest_ex(payload, st, errors, strict_no_extern_bce, unused_hashes, cas_dir);
 }
 
+// O(Z) hash-joined Z3 claim hash binding (`53B-SEC-SUPPLY-HARDEN`: eliminates O(Z^2) scan!).
 fn z3_hashes_bound_to_verified(want_hashes: const u8[:], verified_hashes: const u8[:],
                                missing_out: u8[>..]&) -> bool {
     missing_out.clear();
+    var idx = Hash64Index {};
+    hash_index_build(verified_hashes, idx);
     var p: i64 = 0;
     while p < want_hashes.len {
         let nl = find_byte(want_hashes[p..], '\n');
         let h = trim(if nl >= 0 { want_hashes[p..p + nl] } else { want_hashes[p..] });
         p = if nl >= 0 { p + nl + 1 } else { want_hashes.len };
         if h.len == 0 { continue; }
-        if !is_hex64(h) {
-            missing_out.append(h);
-            return false;
-        }
-        var matched = false;
-        var vp: i64 = 0;
-        while vp < verified_hashes.len {
-            let vnl = find_byte(verified_hashes[vp..], '\n');
-            let vh = trim(if vnl >= 0 { verified_hashes[vp..vp + vnl] } else { verified_hashes[vp..] });
-            vp = if vnl >= 0 { vp + vnl + 1 } else { verified_hashes.len };
-            if vh == h { matched = true; break; }
-        }
-        if !matched {
+        if !is_hex64(h) || !hash_index_contains(idx, verified_hashes, h) {
             missing_out.append(h);
             return false;
         }
@@ -1091,22 +1217,58 @@ fn verify_lrat_proof(cnf_text: const u8[:], lrat_text: const u8[:], err_out: u8[
     return true;
 }
 
-// Stage 48A (`CP-141`) + Stage 53B (`53B-COMP-VERIF-P0` S7): Independent SMT-LIB2 re-check across
-// every `*.smt2` dumped by `--dump-smt=<dir>`, with optional 1:1 cryptographic `--manifest` binding!
+pure fn total_claims_count(st: const VerifyStats&) -> i64 {
+    return st.bce_claims + st.z3_claims + st.egraph_claims + st.prism_claims + st.superopt_claims + st.gpu_claims;
+}
+
+// Require every non-empty solver output line to be strictly `unsat` (rejects `unsat\nsat`, `unknown`, empty).
+pure fn is_strict_unsat_output(out_s: const u8[:]) -> bool {
+    var unsat_lines: i64 = 0;
+    var sp: i64 = 0;
+    while sp < out_s.len {
+        let nl = find_byte(out_s[sp..], '\n');
+        let ln = trim(if nl >= 0 { out_s[sp..sp + nl] } else { out_s[sp..] });
+        sp = if nl >= 0 { sp + nl + 1 } else { out_s.len };
+        if ln.len == 0 { continue; }
+        if ln != "unsat" { return false; }
+        unsat_lines += 1;
+    }
+    return unsat_lines > 0;
+}
+
+pure fn has_sat_output(out_s: const u8[:]) -> bool {
+    var sp: i64 = 0;
+    while sp < out_s.len {
+        let nl = find_byte(out_s[sp..], '\n');
+        let ln = trim(if nl >= 0 { out_s[sp..sp + nl] } else { out_s[sp..] });
+        sp = if nl >= 0 { sp + nl + 1 } else { out_s.len };
+        if ln == "sat" { return true; }
+    }
+    return false;
+}
+
+// Stage 48A (`CP-141`) + Stage 53B/53C (`53B-COMP-VERIF-P0` S7 + `53C-VERIF-CI-DOGFOOD`):
+// Independent SMT-LIB2 re-check across every `*.smt2` dumped by `--dump-smt=<dir>`, with optional
+// 1:1 cryptographic `--manifest` binding, `--require-claims`, & `--recheck-unknowns` portfolio retry!
 fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_path: const u8[:],
-                   strict_no_extern_bce: bool, as_json: bool) -> i64 {
+                   strict_no_extern_bce: bool, require_claims: bool, portfolio_unknowns: bool,
+                   as_json: bool) -> i64 {
+    let cands: (const u8[:])[3] = ["bitwuzla", "cvc5", "z3"];
+    var avail_mask: u32 = 0;
     var solver: u8[>..] = [];
     if solver_override.len > 0 {
         solver.append(solver_override);
     } else {
-        // Probe independent solvers in preference order: bitwuzla -> cvc5 -> z3.
-        let cands: (const u8[:])[3] = ["bitwuzla", "cvc5", "z3"];
         var out_p: u8[>..] = [];
         var err_p: u8[>..] = [];
-        for cand in cands {
+        for ci in 0..3 {
             out_p.clear(); err_p.clear();
-            let rc = proc::run_args([cand, "--version"], out_p, err_p, "", "", 5000);
-            if rc == 0 { solver.append(cand); break; }
+            let rc = proc::run_args([cands[ci], "--version"], out_p, err_p, "", "", 5000);
+            if rc == 0 {
+                avail_mask |= (1 as u32) << (ci as u32);
+                if solver.len == 0 { solver.append(cands[ci]); }
+                if !portfolio_unknowns { break; }
+            }
         }
     }
     if solver.len == 0 {
@@ -1137,25 +1299,33 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_
         if kind != 'f' || nm.len < 6 || nm[nm.len - 5..] != ".smt2" { continue; }
         fpath.clear();
         format(fpath, smt_dir, "/", nm);
-        out_s.clear(); err_s.clear();
-        let s_cmd: const u8[:] = solver[..];
-        let s_arg: const u8[:] = fpath[..];
-        let rc = proc::run_args([s_cmd, s_arg], out_s, err_s, "", "", 15000);
         checked += 1;
-        // Require every non-empty solver output line to be strictly `unsat` (rejects `unsat\nsat` / `unsat_err`).
-        var is_unsat = rc == 0;
-        var unsat_lines: i64 = 0;
-        var sp: i64 = 0;
-        while is_unsat && sp < out_s.len {
-            let nl = find_byte(out_s[sp..], '\n');
-            let ln = trim(if nl >= 0 { out_s[sp..sp + nl] } else { out_s[sp..] });
-            sp = if nl >= 0 { sp + nl + 1 } else { out_s.len };
-            if ln.len == 0 { continue; }
-            if ln != "unsat" { is_unsat = false; break; }
-            unsat_lines += 1;
+        let s_arg: const u8[:] = fpath[..];
+        var is_unsat = false;
+        var saw_sat = false;
+        var last_rc: i64 = 0;
+        if portfolio_unknowns && solver_override.len == 0 {
+            for ci in 0..3 {
+                if (avail_mask & ((1 as u32) << (ci as u32))) == 0 { continue; }
+                out_s.clear(); err_s.clear();
+                last_rc = proc::run_args([cands[ci], s_arg], out_s, err_s, "", "", 15000);
+                if has_sat_output(out_s[..]) {
+                    saw_sat = true;
+                    is_unsat = false;
+                    break;
+                }
+                if last_rc == 0 && is_strict_unsat_output(out_s[..]) {
+                    is_unsat = true;
+                    break;
+                }
+            }
+        } else {
+            out_s.clear(); err_s.clear();
+            let s_cmd: const u8[:] = solver[..];
+            last_rc = proc::run_args([s_cmd, s_arg], out_s, err_s, "", "", 15000);
+            is_unsat = last_rc == 0 && is_strict_unsat_output(out_s[..]);
         }
-        if unsat_lines == 0 { is_unsat = false; }
-        if is_unsat {
+        if is_unsat && !saw_sat {
             if manifest_path.len > 0 {
                 fbytes.clear(); fhex.clear();
                 if read_file(fpath[..], fbytes) {
@@ -1168,7 +1338,7 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_
         } else {
             failed += 1;
             if first_err.len == 0 {
-                format(first_err, nm, ": rc=", rc, " out=", trim(out_s[..]));
+                format(first_err, nm, ": rc=", last_rc, " out=", trim(out_s[..]));
             }
         }
     }
@@ -1183,30 +1353,39 @@ fn run_recheck_smt(smt_dir: const u8[:], solver_override: const u8[:], manifest_
         var mst = VerifyStats {};
         var merrs: u8[>..] = [];
         var want_hashes: u8[>..] = [];
-        if !verify_manifest_ex(mbuf[..], mst, merrs, strict_no_extern_bce, want_hashes) {
+        var r_cas_dir: u8[>..] = [];
+        cas::discover_base_dir(manifest_path, r_cas_dir);
+        if !verify_manifest_ex(mbuf[..], mst, merrs, strict_no_extern_bce, want_hashes, r_cas_dir[..]) {
             manifest_ok = false;
             if first_err.len == 0 { format(first_err, "manifest invalid: ", merrs[..]); }
         } else {
             bound_z3 = mst.z3_claims;
-            var missing_h: u8[>..] = [];
-            if !z3_hashes_bound_to_verified(want_hashes[..], verified_hashes[..], missing_h) {
+            if require_claims && total_claims_count(mst) == 0 {
                 manifest_ok = false;
-                if first_err.len == 0 {
-                    format(first_err, "forged or unverified claims.z3 smt_hash not found in unsat .smt2 set: ", missing_h[..]);
+                if first_err.len == 0 { first_err.append("require-claims: manifest contains 0 verified claims"); }
+            } else {
+                var missing_h: u8[>..] = [];
+                if !z3_hashes_bound_to_verified(want_hashes[..], verified_hashes[..], missing_h) {
+                    manifest_ok = false;
+                    if first_err.len == 0 {
+                        format(first_err, "forged or unverified claims.z3 smt_hash not found in unsat .smt2 set: ", missing_h[..]);
+                    }
                 }
             }
         }
     }
-    let ok = (checked > 0 || (manifest_path.len > 0 && bound_z3 == 0)) && failed == 0 && manifest_ok;
+    let non_empty_ok = if require_claims { checked > 0 } else { checked > 0 || (manifest_path.len > 0 && bound_z3 == 0) };
+    let ok = non_empty_ok && failed == 0 && manifest_ok;
     if as_json {
         var j: u8[>..] = [];
         format(j, "{\"ok\":", if ok { "true" } else { "false" }, ",\"solver\":");
-        json::format_string(j, solver[..]);
+        json::format_string(j, if portfolio_unknowns && solver_override.len == 0 { "portfolio" } else { solver[..] });
         format(j, ",\"checked\":", checked, ",\"failed\":", failed, ",\"bound_z3\":", bound_z3, "}");
         print(j[..]);
     } else if ok {
-        print("verify_claims --recheck-smt: PASS (solver=", solver[..], ", checked=", checked,
-              ", bound_z3=", bound_z3, ", failed=0)");
+        print("verify_claims ", if portfolio_unknowns { "--recheck-unknowns" } else { "--recheck-smt" },
+              ": PASS (solver=", if portfolio_unknowns && solver_override.len == 0 { "portfolio" } else { solver[..] },
+              ", checked=", checked, ", bound_z3=", bound_z3, ", failed=0)");
     } else if checked == 0 && manifest_ok {
         eprint("verify_claims --recheck-smt: FAIL (0 .smt2 files found in ", smt_dir, ")");
     } else {
@@ -1303,13 +1482,21 @@ fn run_self_test(as_json: bool) -> i64 {
     let h64_a = "1111111111111111111111111111111111111111111111111111111111111111";
     let h64_b = "2222222222222222222222222222222222222222222222222222222222222222";
     let h64_p = "3333333333333333333333333333333333333333333333333333333333333333";
+    var td_st: u8[>..] = []; let ok_td_st = temp_dir(td_st);
+    var st_cas: u8[>..] = [];
+    if ok_td_st {
+        format(st_cas, td_st[..], "/gfork_vc_st_", pid());
+        let _ = make_dir(st_cas[..]);
+        let _ = cas::put_receipt(h64_p, "egraph_proof_forest", true, "{\"ok\":true}", st_cas[..]);
+        let _ = cas::put_receipt(h64_b, "hw_leaves", true, "{\"ok\":true}", st_cas[..]);
+    }
     var core_ok: u8[>..] = [];
     format(core_ok, "gfork.superopt.v1|kernel.goose|", h64_a, "|", h64_b, "|egraph_proof_forest|", h64_p, "|1|1|0|");
     var core_hx: u8[>..] = [];
     let core_dig = blake3::hash(core_ok[..]);
     blake3::to_hex(core_dig, core_hx);
 
-    // Valid baseline with structured ProofForest + congruence witness + `claims.superopt` MUST PASS!
+    // Valid baseline with structured ProofForest + congruence witness + CAS-bound `claims.superopt` MUST PASS!
     let valid_s = str(
         "{\"verdict\":\"PASS\",\"spec_lock_blake3\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",",
         "\"bounds\":{\"bce_elided\":0,\"index_elided\":0,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
@@ -1322,7 +1509,7 @@ fn run_self_test(as_json: bool) -> i64 {
         "\"gates\":{\"fp_contract_off\":true,\"vec_missed_zero\":true,\"ptx_local_spill_bytes\":0},",
         "\"advisory\":{\"savi_wealth\":25.0}}]}}");
     st = VerifyStats {}; errs.clear();
-    if !verify_manifest(valid_s[..], st, errs) || st.superopt_claims != 1 {
+    if !verify_manifest(valid_s[..], st, errs, false, st_cas[..]) || st.superopt_claims != 1 {
         eprint("verify_claims --self-test: FAIL (valid CP-183 superopt baseline rejected: ", errs[..], ")");
         return 1;
     }
@@ -1421,14 +1608,14 @@ fn run_self_test(as_json: bool) -> i64 {
         return 1;
     }
 
-    // M-G4b (CP-185): GPU claim with `fp_contract: "fast"` MUST FAIL CLOSED (while valid `gpu` passes).
+    // M-G4b (CP-185): GPU claim with `fp_contract: "fast"` MUST FAIL CLOSED (while valid CAS-bound `gpu` passes).
     let mg4_ok = str(
         "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
         "\"gpu\":[{\"kernel\":\"bfs_step\",\"abi_layout_hash\":\"", h64_a, "\",",
         "\"fp_contract\":\"off\",\"hw_leaves_receipt_blake3\":\"", h64_b, "\",",
         "\"ptx_local_spill_bytes\":0,\"divergence_clean\":true,\"smem_banks_clean\":true}]}}");
     st = VerifyStats {}; errs.clear();
-    if !verify_manifest(mg4_ok[..], st, errs) {
+    if !verify_manifest(mg4_ok[..], st, errs, false, st_cas[..]) {
         eprint("verify_claims --self-test: FAIL (valid claims.gpu rejected: ", errs[..], ")");
         return 1;
     }
@@ -1494,12 +1681,1137 @@ fn run_self_test(as_json: bool) -> i64 {
         return 1;
     }
 
-    if as_json {
-        print("{\"ok\":true,\"killed\":", killed, ",\"total\":15}");
+    // ---- Stage 53B (`53B-SEC-SUPPLY-HARDEN` EXP-G4) Forgery Mutants `M-G5..M-G7` (`15/15 -> 18/18`) ----
+    // M-G5: 0-edge BCE forgery (BOTH `{0,0,0}` index AND `{0,0,1}` slice!) MUST FAIL CLOSED!
+    let mg5 =
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":1,\"index_elided\":1,\"slice_elided\":0},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"index\",\"fn\":\"f\",\"line\":1,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":0,\"edges\":[]},{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":0,\"edges\":[]}]}]}}";
+    let mg5_slice =
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":1,\"index_elided\":0,\"slice_elided\":1},\"claims\":{\"z3\":[],\"bce\":[{\"kind\":\"slice\",\"fn\":\"f\",\"line\":1,\"subproofs\":[{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":1,\"edges\":[]},{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":1,\"edges\":[]},{\"kind\":\"shortest_path\",\"src\":0,\"dst\":0,\"bound\":1,\"edges\":[]}]}]}}";
+    st = VerifyStats {}; errs.clear();
+    let ok_mg5 = verify_manifest(mg5, st, errs);
+    st = VerifyStats {}; errs.clear();
+    let ok_mg5s = verify_manifest(mg5_slice, st, errs);
+    if !ok_mg5 && !ok_mg5s { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-G5 0-edge BCE forgery survived!)");
+        return 1;
+    }
+
+    // M-G6: Forged `claims.egraph` custom `sound_mask` with unbound/zero `z3_smt_hash` & empty `claims.z3` MUST FAIL CLOSED!
+    let h64_zero = "0000000000000000000000000000000000000000000000000000000000000000";
+    let mg6 = str(
+        "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[],",
+        "\"egraph\":[{\"src\":0,\"dst\":1,\"n_cls\":2,\"sound_mask\":9223372036854775807,",
+        "\"z3_smt_hash\":\"", h64_zero, "\",\"steps\":[{\"lhs\":0,\"rhs\":1,\"rule\":62}]}]}}");
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mg6[..], st, errs) { killed += 1; } else {
+        eprint("verify_claims --self-test: FAIL (M-G6 EXP-G4 forged egraph z3_smt_hash survived!)");
+        return 1;
+    }
+
+    // M-G7: Forged `claims.gpu` `hw_leaves_receipt_blake3` unbound to CAS receipt MUST FAIL CLOSED even with empty `cas_dir`!
+    st = VerifyStats {}; errs.clear();
+    if !verify_manifest(mg4_ok[..], st, errs, false, "") {
+        killed += 1;
     } else {
-        print("verify_claims --self-test: PASS (", killed, "/15 planted faults rejected)");
+        eprint("verify_claims --self-test: FAIL (M-G7 forged gpu receipt without CAS entry survived!)");
+        return 1;
+    }
+
+    // M-G8 (`53C-VERIF-CI-DOGFOOD`): 0-claim manifest detected by `total_claims_count == 0` for `--require-claims`!
+    let mg8_empty = "{\"verdict\":\"PASS\",\"bounds\":{\"bce_elided\":0},\"claims\":{\"z3\":[],\"bce\":[]}}";
+    st = VerifyStats {}; errs.clear();
+    if verify_manifest(mg8_empty, st, errs) && total_claims_count(st) == 0 {
+        killed += 1;
+    } else {
+        eprint("verify_claims --self-test: FAIL (M-G8 0-claim detector broke!)");
+        return 1;
+    }
+
+    // M-G9 (`53C-VERIF-CI-DOGFOOD`): Strict SMT unsat/sat parser rejects mixed `unsat\nsat` & `unknown`!
+    if is_strict_unsat_output("unsat\n") && !is_strict_unsat_output("unsat\nsat\n") &&
+       has_sat_output("unsat\nsat\n") && !is_strict_unsat_output("unknown\n") && !is_strict_unsat_output("") {
+        killed += 1;
+    } else {
+        eprint("verify_claims --self-test: FAIL (M-G9 strict SMT output parser broke!)");
+        return 1;
+    }
+
+    // M-ABI1 & M-ABI2 (`53C-ABI-REPRO-DETERMINISM`): End-to-end Cross-ABI parser + classifier + matcher
+    // catches arity mismatch, i32 vs i64 width mismatch, value-vs-pointer mismatch, and LLP64/LP64 `long`!
+    {
+        let g_src = "let q = '\"';\nextern fn demo_fn(a: i64, b: i64) -> i64 = \"demo_fn\";\n";
+        let c_good_src = "int64_t demo_fn(int64_t a, int64_t b) { return a + b; }\n";
+        let c_arity_src = "int64_t demo_fn(int64_t a, int64_t b, int64_t c) { return a + b + c; }\n";
+        let c_width_src = "int64_t demo_fn(int32_t a, int64_t b) { return a + b; }\n";
+        let c_long_src = "int64_t demo_fn(long a, int64_t b) { return a + b; }\n";
+        let c_ptr_src = "int64_t demo_fn(int64_t *a, int64_t b) { return *a + b; }\n";
+        var gs: AbiSig[>..] = [];
+        var c_good: AbiSig[>..] = [];
+        var c_arity: AbiSig[>..] = [];
+        var c_width: AbiSig[>..] = [];
+        var c_long: AbiSig[>..] = [];
+        var c_ptr: AbiSig[>..] = [];
+        parse_goose_externs("stdlib/demo.goose", g_src, gs);
+        parse_c_defs("src/demo.c", c_good_src, c_good);
+        parse_c_defs("src/demo.c", c_arity_src, c_arity);
+        parse_c_defs("src/demo.c", c_width_src, c_width);
+        parse_c_defs("src/demo.c", c_long_src, c_long);
+        parse_c_defs("src/demo.c", c_ptr_src, c_ptr);
+        var m_err: u8[>..] = [];
+        let ok_good = gs.len == 1 && c_good.len == 1 && abi_sigs_match(gs[0], c_good[0], m_err);
+        m_err.clear();
+        let ok_arity = gs.len == 1 && c_arity.len == 1 && abi_sigs_match(gs[0], c_arity[0], m_err);
+        if ok_good && !ok_arity { killed += 1; } else {
+            eprint("verify_claims --self-test: FAIL (M-ABI1 arity mismatch survived!)");
+            return 1;
+        }
+        m_err.clear();
+        let ok_width = gs.len == 1 && c_width.len == 1 && abi_sigs_match(gs[0], c_width[0], m_err);
+        // Also check reverse `i32` (Goose) vs `int64_t` (C) so asymmetric widening bugs are caught!
+        var gs_i32: AbiSig[>..] = [];
+        parse_goose_externs("stdlib/demo.goose", "extern fn demo_fn(a: i32, b: i64) -> i64 = \"demo_fn\";\n", gs_i32);
+        m_err.clear();
+        let ok_rev_width = gs_i32.len == 1 && c_good.len == 1 && abi_sigs_match(gs_i32[0], c_good[0], m_err);
+        m_err.clear();
+        let ok_long = gs.len == 1 && c_long.len == 1 && abi_sigs_match(gs[0], c_long[0], m_err);
+        m_err.clear();
+        let ok_ptr = gs.len == 1 && c_ptr.len == 1 && abi_sigs_match(gs[0], c_ptr[0], m_err);
+        if !ok_width && !ok_rev_width && !ok_long && !ok_ptr { killed += 1; } else {
+            eprint("verify_claims --self-test: FAIL (M-ABI2 width/long/ptr mismatch survived!)");
+            return 1;
+        }
+    }
+
+    if as_json {
+        print("{\"ok\":true,\"killed\":", killed, ",\"total\":22}");
+    } else {
+        print("verify_claims --self-test: PASS (", killed, "/22 planted faults rejected)");
     }
     return 0;
+}
+
+// ============================================================================
+// Stage 53C (`53C-ABI-REPRO-DETERMINISM`): 563+ Binding Cross-ABI Checker +
+// 5-Target Zero-Sysroot `clang -fsyntax-only` Layout & Prototype Probe (`--abi`).
+// ============================================================================
+const ABI_VOID:       i64 = 0;
+const ABI_BOOL:       i64 = 1;
+const ABI_I8:         i64 = 2;
+const ABI_I16:        i64 = 3;
+const ABI_I32:        i64 = 4;
+const ABI_I64:        i64 = 5;
+const ABI_F32:        i64 = 6;
+const ABI_F64:        i64 = 7;
+const ABI_SLICE:      i64 = 8;
+const ABI_RREF:       i64 = 9;
+const ABI_STRUCT:     i64 = 10;
+const ABI_LONG:       i64 = 11;
+const ABI_SIZE:       i64 = 12;
+const ABI_PTR_VOID:   i64 = 20;
+const ABI_PTR_I8:     i64 = 21;
+const ABI_PTR_I16:    i64 = 22;
+const ABI_PTR_I32:    i64 = 23;
+const ABI_PTR_I64:    i64 = 24;
+const ABI_PTR_F32:    i64 = 25;
+const ABI_PTR_F64:    i64 = 26;
+const ABI_PTR_STRUCT: i64 = 27;
+
+struct AbiSig {
+    file: u8[..256] = [],
+    c_sym: u8[..128] = [],
+    pkg: u8[..64] = [],
+    ret: i64 = 0,
+    params: i64[..32] = [],
+    has_tail_loc: bool = false,
+}
+
+fn abi_put256(dst: u8[..256]&, src: const u8[:]) {
+    dst.clear();
+    let n = if src.len <= 255 { src.len } else { 255 };
+    dst.append(src[..n]);
+}
+fn abi_put128(dst: u8[..128]&, src: const u8[:]) {
+    dst.clear();
+    let n = if src.len <= 127 { src.len } else { 127 };
+    dst.append(src[..n]);
+}
+fn abi_put64(dst: u8[..64]&, src: const u8[:]) {
+    dst.clear();
+    let n = if src.len <= 63 { src.len } else { 63 };
+    dst.append(src[..n]);
+}
+fn abi_push_param(sig: AbiSig&, k: i64) {
+    if sig.params.len < 32 { sig.params.push(k); }
+}
+
+pure fn abi_kind_name(k: i64) -> const u8[:] {
+    return match k {
+        0 => "void", 1 => "bool", 2 => "i8/u8", 3 => "i16/u16", 4 => "i32/u32",
+        5 => "i64/u64", 6 => "f32", 7 => "f64", 8 => "slice", 9 => "rref",
+        10 => "struct", 11 => "c_long", 12 => "size_t",
+        20 => "void*", 21 => "i8*", 22 => "i16*", 23 => "i32*",
+        24 => "i64*", 25 => "f32*", 26 => "f64*", _ => "struct*",
+    };
+}
+
+pure fn abi_ptr_of(base: i64) -> i64 {
+    return match base {
+        0 => ABI_PTR_VOID, 1 => ABI_PTR_I8, 2 => ABI_PTR_I8, 3 => ABI_PTR_I16,
+        4 => ABI_PTR_I32, 5 => ABI_PTR_I64, 6 => ABI_PTR_F32, 7 => ABI_PTR_F64,
+        _ => ABI_PTR_STRUCT,
+    };
+}
+
+pure fn abi_kind_compat(gk: i64, ck: i64) -> bool {
+    if gk == ck { return true; }
+    if gk == ABI_BOOL && ck == ABI_I8 { return true; }
+    if gk >= ABI_PTR_VOID && ck >= ABI_PTR_VOID {
+        return gk == ABI_PTR_VOID || ck == ABI_PTR_VOID || gk == ck;
+    }
+    return false;
+}
+
+fn abi_sigs_match(g: const AbiSig&, c: const AbiSig&, err_out: u8[>..]&) -> bool {
+    let gn = g.params.len;
+    let cn = c.params.len;
+    let eff_cn = if c.has_tail_loc && cn == gn + 1 { gn } else { cn };
+    if gn != eff_cn {
+        format(err_out, g.c_sym[..], " (", g.file[..], "): arity mismatch Goose=", gn, " vs C=", cn);
+        return false;
+    }
+    if !abi_kind_compat(g.ret, c.ret) {
+        format(err_out, g.c_sym[..], " (", g.file[..], "): return ABI mismatch Goose=", abi_kind_name(g.ret), " vs C=", abi_kind_name(c.ret));
+        return false;
+    }
+    for i in 0..gn {
+        if !abi_kind_compat(g.params[i], c.params[i]) {
+            format(err_out, g.c_sym[..], " (", g.file[..], "): param[", i, "] ABI mismatch Goose=",
+                   abi_kind_name(g.params[i]), " vs C=", abi_kind_name(c.params[i]));
+            return false;
+        }
+    }
+    return true;
+}
+
+fn abi_is_ident_ch(ch: u8) -> bool {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+fn abi_strip_comments(src: const u8[:], strip_preproc: bool, out: u8[>..]&) {
+    out.clear();
+    var i: i64 = 0;
+    var at_bol = true;
+    while i < src.len {
+        let ch = src[i];
+        if strip_preproc && at_bol && (ch == ' ' || ch == '\t') {
+            out.push(ch); i += 1; continue;
+        }
+        if strip_preproc && at_bol && ch == '#' {
+            var dk = i + 1;
+            while dk < src.len && (src[dk] == ' ' || src[dk] == '\t') { dk += 1; }
+            if starts_with(src[dk..], "if") { out.push(1); }
+            else if starts_with(src[dk..], "else") || starts_with(src[dk..], "elif") { out.push(2); }
+            else if starts_with(src[dk..], "endif") { out.push(3); }
+            while i < src.len {
+                if src[i] == '\\' && i + 1 < src.len && src[i + 1] == '\n' { i += 2; out.push('\n'); continue; }
+                if src[i] == '\\' && i + 2 < src.len && src[i + 1] == '\r' && src[i + 2] == '\n' { i += 3; out.push('\n'); continue; }
+                if src[i] == '\n' { out.push('\n'); i += 1; break; }
+                i += 1;
+            }
+            at_bol = true;
+            continue;
+        }
+        if ch == '/' && i + 1 < src.len && src[i + 1] == '/' {
+            while i < src.len && src[i] != '\n' { i += 1; }
+            continue;
+        }
+        if ch == '/' && i + 1 < src.len && src[i + 1] == '*' {
+            i += 2;
+            while i + 1 < src.len && !(src[i] == '*' && src[i + 1] == '/') {
+                if src[i] == '\n' { out.push('\n'); }
+                i += 1;
+            }
+            if i + 1 < src.len { i += 2; }
+            out.push(' ');
+            continue;
+        }
+        if !strip_preproc && ch == '"' && i + 2 < src.len && src[i + 1] == '"' && src[i + 2] == '"' {
+            // Neutralize Goose triple-quoted raw string literals so `"extern fn ..."` inside strings is ignored.
+            out.push(' ');
+            i += 3;
+            while i + 2 < src.len && !(src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"') {
+                if src[i] == '\n' { out.push('\n'); }
+                i += 1;
+            }
+            if i + 2 < src.len { i += 3; }
+            at_bol = false;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let q = ch;
+            out.push(ch); i += 1;
+            while i < src.len {
+                let sc = src[i];
+                i += 1;
+                if sc == '\\' && i < src.len {
+                    if !strip_preproc { out.push(sc); out.push(src[i]); }
+                    i += 1;
+                    continue;
+                }
+                if sc == q { out.push(q); break; }
+                // In C mode (`strip_preproc`), blank out string/char contents so `"{"` never drifts `brace_depth`!
+                if strip_preproc {
+                    if sc == '\n' { out.push('\n'); } else { out.push(' '); }
+                } else {
+                    out.push(sc);
+                }
+            }
+            at_bol = false;
+            continue;
+        }
+        out.push(ch);
+        at_bol = ch == '\n';
+        i += 1;
+    }
+}
+
+fn abi_classify_goose_base(raw_t: const u8[:]) -> i64 {
+    var s = trim(raw_t);
+    if s.len == 0 || s == "void" { return ABI_VOID; }
+    loop {
+        if starts_with(s, "const ") { s = trim(s[6..]); continue; }
+        if starts_with(s, "linear ") { s = trim(s[7..]); continue; }
+        if starts_with(s, "distinct ") { s = trim(s[9..]); continue; }
+        break;
+    }
+    if find(s, "[:]") >= 0 { return ABI_SLICE; }
+    if s == "bool" { return ABI_BOOL; }
+    if s == "i8" || s == "u8" { return ABI_I8; }
+    if s == "i16" || s == "u16" { return ABI_I16; }
+    if s == "i32" || s == "u32" { return ABI_I32; }
+    if s == "i64" || s == "u64" || s == "usize" || s == "isize" { return ABI_I64; }
+    if s == "f32" { return ABI_F32; }
+    if s == "f64" { return ABI_F64; }
+    return ABI_STRUCT;
+}
+
+fn abi_classify_goose_type(raw_t: const u8[:]) -> i64 {
+    var s = trim(raw_t);
+    if s.len == 0 || s == "void" { return ABI_VOID; }
+    // Strip default value `= ...`
+    let eqp = find_byte(s, '=');
+    if eqp >= 0 { s = trim(s[..eqp]); }
+    // Strip leading qualifiers (`const `, `linear `, `distinct `)
+    loop {
+        if starts_with(s, "const ") { s = trim(s[6..]); continue; }
+        if starts_with(s, "linear ") { s = trim(s[7..]); continue; }
+        if starts_with(s, "distinct ") { s = trim(s[9..]); continue; }
+        break;
+    }
+    // Resizable array ref (`T[>..]&` / `T[>..<]&`) passes `gs_rref` BY VALUE (2 pointers).
+    if find(s, "[>..") >= 0 { return ABI_RREF; }
+    // Check pointer/ref (`&` or `*`) BEFORE slice (`[:]`), so `u8[:]&` is `ABI_PTR_STRUCT`, not `ABI_SLICE`!
+    if s.len > 0 && (s[s.len - 1] == '&' || s[s.len - 1] == '*') {
+        let base = trim(s[..s.len - 1]);
+        return abi_ptr_of(abi_classify_goose_base(base));
+    }
+    return abi_classify_goose_base(s);
+}
+
+fn abi_is_c_type_word(w: const u8[:]) -> bool {
+    return w == "void" || w == "char" || w == "short" || w == "int" || w == "long" ||
+           w == "signed" || w == "unsigned" || w == "float" || w == "double" ||
+           w == "bool" || w == "_Bool" || w == "int8_t" || w == "uint8_t" ||
+           w == "int16_t" || w == "uint16_t" || w == "int32_t" || w == "uint32_t" ||
+           w == "int64_t" || w == "uint64_t" || w == "size_t" || w == "ssize_t" ||
+           w == "intptr_t" || w == "uintptr_t" || w == "ptrdiff_t" ||
+           w == "sl_u8" || w == "gs_rref" || w == "gs_loc" || w == "gs_slice" ||
+           starts_with(w, "sl_") || ends_with(w, "_t") || ends_with(w, "_bytes") ||
+           ends_with(w, "_slice");
+}
+
+fn abi_is_c_qual(w: const u8[:]) -> bool {
+    return w == "const" || w == "volatile" || w == "restrict" || w == "GS_RESTRICT" ||
+           w == "static" || w == "inline" || w == "__inline" || w == "__inline__" ||
+           w == "extern" || w == "struct" || w == "enum" || w == "union" ||
+           w == "GS_API" || w == "GS_INLINE" || w == "GS_NOINLINE" || w == "GS_COLD" ||
+           w == "GS_EXPORT" || w == "GS_LIBM" || w == "__cdecl" || w == "__stdcall" ||
+           starts_with(w, "GS_TGT_");
+}
+
+fn abi_classify_c_base(s: const u8[:], slice_types: const string_dictionary<i64>&) -> i64 {
+    var lw_s: i64 = 0;
+    var lw_e: i64 = 0;
+    var has_long: i64 = 0;
+    var has_short = false;
+    var has_char = false;
+    var has_int = false;
+    var has_unsigned = false;
+    var i: i64 = 0;
+    while i < s.len {
+        while i < s.len && !abi_is_ident_ch(s[i]) { i += 1; }
+        let st = i;
+        while i < s.len && abi_is_ident_ch(s[i]) { i += 1; }
+        if i <= st { break; }
+        let w = s[st..i];
+        if abi_is_c_qual(w) { continue; }
+        if w == "bool" || w == "_Bool" { return ABI_BOOL; }
+        if w == "int8_t" || w == "uint8_t" { return ABI_I8; }
+        if w == "int16_t" || w == "uint16_t" { return ABI_I16; }
+        if w == "int32_t" || w == "uint32_t" { return ABI_I32; }
+        if w == "int64_t" || w == "uint64_t" { return ABI_I64; }
+        if w == "size_t" || w == "ssize_t" || w == "intptr_t" || w == "uintptr_t" || w == "ptrdiff_t" { return ABI_SIZE; }
+        if w == "float" { return ABI_F32; }
+        if w == "double" { return ABI_F64; }
+        if w == "void" { return ABI_VOID; }
+        if w == "gs_rref" { return ABI_RREF; }
+        if w == "long" { has_long += 1; continue; }
+        if w == "short" { has_short = true; continue; }
+        if w == "char" { has_char = true; continue; }
+        if w == "int" { has_int = true; continue; }
+        if w == "unsigned" || w == "signed" { has_unsigned = true; continue; }
+        lw_s = st;
+        lw_e = i;
+    }
+    if has_char { return ABI_I8; }
+    if has_short { return ABI_I16; }
+    if has_long >= 2 { return ABI_I64; }
+    if has_long == 1 { return ABI_LONG; }
+    if has_int || has_unsigned { return ABI_I32; }
+    if lw_e <= lw_s { return ABI_VOID; }
+    let last_w = s[lw_s..lw_e];
+    if slice_types.contains(last_w) || starts_with(last_w, "sl_") || last_w == "gs_slice" { return ABI_SLICE; }
+    return ABI_STRUCT;
+}
+
+fn abi_classify_c_type(raw_t: const u8[:], slice_types: const string_dictionary<i64>&, is_gs_loc: bool&) -> i64 {
+    is_gs_loc = false;
+    let s = trim(raw_t);
+    if s.len == 0 || s == "void" { return ABI_VOID; }
+    if find(s, "gs_loc") >= 0 && find_byte(s, '*') >= 0 {
+        is_gs_loc = true;
+        return ABI_PTR_STRUCT;
+    }
+    // Check pointer/array (`*` or `[`) BEFORE `gs_rref` so `gs_rref *` is `ABI_PTR_STRUCT`, never `ABI_RREF`!
+    let star_p = find_byte(s, '*');
+    let brk_p = find_byte(s, '[');
+    if star_p >= 0 || brk_p >= 0 {
+        let cut = if star_p >= 0 && (brk_p < 0 || star_p < brk_p) { star_p } else { brk_p };
+        return abi_ptr_of(abi_classify_c_base(s[..cut], slice_types));
+    }
+    return abi_classify_c_base(s, slice_types);
+}
+
+fn abi_extract_pkg(rel_path: const u8[:]) -> const u8[:] {
+    if starts_with(rel_path, "stdlib/") { return "stdlib"; }
+    if starts_with(rel_path, "packages/") {
+        let rest = rel_path[9..];
+        let sl = find_byte(rest, '/');
+        if sl > 0 { return rest[..sl]; }
+    }
+    return "root";
+}
+
+fn parse_goose_externs(rel_path: const u8[:], src: const u8[:], out: AbiSig[>..]&) {
+    var clean: u8[>..] = [];
+    abi_strip_comments(src, false, clean);
+    let s = clean[..];
+    var i: i64 = 0;
+    var in_str = false;
+    while i < s.len {
+        if !in_str && s[i] == '\'' {
+            i += 1;
+            while i < s.len && s[i] != '\'' { if s[i] == '\\' && i + 1 < s.len { i += 2; } else { i += 1; } }
+            if i < s.len { i += 1; }
+            continue;
+        }
+        if s[i] == '"' {
+            in_str = !in_str;
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if s[i] == '\\' && i + 1 < s.len { i += 2; } else { i += 1; }
+            continue;
+        }
+        if !(i + 6 <= s.len && s[i..i + 6] == "extern") { i += 1; continue; }
+        let pos = i;
+        let prev_ok = pos == 0 || !abi_is_ident_ch(s[pos - 1]);
+        var j = pos + 6;
+        if !prev_ok || j >= s.len || (s[j] != ' ' && s[j] != '\t' && s[j] != '\n' && s[j] != '\r') {
+            i = pos + 6; continue;
+        }
+        while j < s.len && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') { j += 1; }
+        if j + 3 > s.len || s[j..j + 2] != "fn" || abi_is_ident_ch(s[j + 2]) {
+            i = j; continue;
+        }
+        j += 2;
+        while j < s.len && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') { j += 1; }
+        let nm_s = j;
+        while j < s.len && (abi_is_ident_ch(s[j]) || s[j] == ':') { j += 1; }
+        if j <= nm_s { i = j; continue; }
+        var gn_s = nm_s;
+        for q in nm_s..j { if s[q] == ':' { gn_s = q + 1; } }
+        let g_name = s[gn_s..j];
+        // Skip optional generic `<...>`
+        while j < s.len && (s[j] == ' ' || s[j] == '\t') { j += 1; }
+        if j < s.len && s[j] == '<' {
+            var gd: i64 = 1; j += 1;
+            while j < s.len && gd > 0 {
+                if s[j] == '<' { gd += 1; } else if s[j] == '>' { gd -= 1; }
+                j += 1;
+            }
+            while j < s.len && (s[j] == ' ' || s[j] == '\t') { j += 1; }
+        }
+        if j >= s.len || s[j] != '(' { i = j; continue; }
+        let par_s = j + 1;
+        var pd: i64 = 1; j += 1;
+        while j < s.len && pd > 0 {
+            if s[j] == '(' { pd += 1; } else if s[j] == ')' { pd -= 1; }
+            j += 1;
+        }
+        if pd != 0 { break; }
+        let par_e = j - 1;
+        // Scan until `;` or `{` (handling quotes) to extract return type & optional `= "c_sym"`
+        let tail_s = j;
+        while j < s.len && s[j] != ';' && s[j] != '{' {
+            if s[j] == '"' {
+                j += 1;
+                while j < s.len && s[j] != '"' { if s[j] == '\\' && j + 1 < s.len { j += 2; } else { j += 1; } }
+            }
+            if j < s.len { j += 1; }
+        }
+        let tail = s[tail_s..j];
+        var sig = AbiSig {};
+        abi_put256(sig.file, rel_path);
+        abi_put64(sig.pkg, abi_extract_pkg(rel_path));
+        // Extract C symbol from `= "sym"` or fallback to Goose name
+        var eq_q: i64 = -1;
+        var k: i64 = 0;
+        while k < tail.len {
+            if tail[k] == '=' && (k == 0 || (tail[k - 1] != '!' && tail[k - 1] != '<' && tail[k - 1] != '>' && tail[k - 1] != '=')) {
+                if k + 1 < tail.len && tail[k + 1] != '=' && tail[k + 1] != '>' {
+                    var q = k + 1;
+                    while q < tail.len && (tail[q] == ' ' || tail[q] == '\t' || tail[q] == '\n' || tail[q] == '\r') { q += 1; }
+                    if q < tail.len && tail[q] == '"' { eq_q = q; break; }
+                }
+            }
+            k += 1;
+        }
+        if eq_q >= 0 {
+            var qe = eq_q + 1;
+            while qe < tail.len && tail[qe] != '"' { qe += 1; }
+            abi_put128(sig.c_sym, tail[eq_q + 1..qe]);
+        } else {
+            abi_put128(sig.c_sym, g_name);
+        }
+        // Extract return type after `->` up to `=`, `requires`, `ensures`, or end
+        let ar = find(tail, "->");
+        if ar >= 0 {
+            var re = if eq_q >= 0 { eq_q } else { tail.len };
+            let rqp = find(tail[ar + 2..re], "requires");
+            if rqp >= 0 { re = ar + 2 + rqp; }
+            let enp = find(tail[ar + 2..re], "ensures");
+            if enp >= 0 { re = ar + 2 + enp; }
+            sig.ret = abi_classify_goose_type(tail[ar + 2..re]);
+        }
+        // Split params by top-level `,`
+        let pstr = s[par_s..par_e];
+        var ps: i64 = 0;
+        var brk: i64 = 0; var par2: i64 = 0; var ang: i64 = 0;
+        for pi in 0..pstr.len + 1 {
+            let is_end = pi == pstr.len;
+            let ch: u8 = if is_end { ',' } else { pstr[pi] };
+            if !is_end {
+                if ch == '[' { brk += 1; } else if ch == ']' && brk > 0 { brk -= 1; }
+                else if ch == '(' { par2 += 1; } else if ch == ')' && par2 > 0 { par2 -= 1; }
+                else if ch == '<' { ang += 1; } else if ch == '>' && ang > 0 { ang -= 1; }
+            }
+            if (is_end || (ch == ',' && brk == 0 && par2 == 0 && ang == 0)) {
+                let seg = trim(pstr[ps..pi]);
+                if seg.len > 0 {
+                    let col = find_byte(seg, ':');
+                    if col >= 0 { abi_push_param(sig, abi_classify_goose_type(seg[col + 1..])); }
+                }
+                ps = pi + 1;
+            }
+        }
+        if sig.c_sym.len > 0 { out.push(sig); }
+        i = j + 1;
+    }
+}
+
+fn abi_is_c_kw(w: const u8[:]) -> bool {
+    return w == "if" || w == "else" || w == "while" || w == "for" || w == "switch" || w == "return" ||
+           w == "sizeof" || w == "_Static_assert" || w == "typeof" || w == "__attribute__" ||
+           w == "defined" || w == "typedef" || w == "struct" || w == "union" || w == "enum";
+}
+
+fn parse_c_defs(rel_path: const u8[:], src: const u8[:], out: AbiSig[>..]&) {
+    var clean: u8[>..] = [];
+    abi_strip_comments(src, true, clean);
+    let s = clean[..];
+    // Dynamically discover C slice typedefs whose layout matches Goose's exact `{ T *data; int64_t len; }`!
+    var slice_types = string_dictionary<i64> {};
+    {
+        var ti: i64 = 0;
+        while ti < s.len {
+            let tp = find(s[ti..], "typedef");
+            if tp < 0 { break; }
+            let pos = ti + tp;
+            var j = pos + 7;
+            while j < s.len && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') { j += 1; }
+            if j + 6 <= s.len && s[j..j + 6] == "struct" && (j + 6 == s.len || !abi_is_ident_ch(s[j + 6])) {
+                j += 6;
+                while j < s.len && s[j] != '{' && s[j] != ';' { j += 1; }
+                if j < s.len && s[j] == '{' {
+                    let bs = j + 1;
+                    var bd: i64 = 1; j += 1;
+                    while j < s.len && bd > 0 {
+                        if s[j] == '{' { bd += 1; } else if s[j] == '}' { bd -= 1; }
+                        j += 1;
+                    }
+                    if bd == 0 {
+                        let body = s[bs..j - 1];
+                        var ns = j;
+                        while ns < s.len && (s[ns] == ' ' || s[ns] == '\t' || s[ns] == '\n' || s[ns] == '\r') { ns += 1; }
+                        var ne = ns;
+                        while ne < s.len && abi_is_ident_ch(s[ne]) { ne += 1; }
+                        // Exact Goose slice layout: pointer field (`*` + `data`/`ptr`) + 64-bit `int64_t len` (2 fields total).
+                        var semis: i64 = 0;
+                        for bc in body { if bc == ';' { semis += 1; } }
+                        if ne > ns && semis == 2 && find_byte(body, '*') >= 0 &&
+                           find(body, "int64_t") >= 0 && find(body, "len") >= 0 {
+                            let _ = slice_types.insert(s[ns..ne], 1);
+                        }
+                    }
+                }
+            }
+            ti = if j > pos + 7 { j } else { pos + 7 };
+        }
+    }
+    var brace_depth: i64 = 0;
+    var ext_c_depth: i64 = 0;
+    var if_bd: i64[>..] = [];
+    var i: i64 = 0;
+    while i < s.len {
+        let ch = s[i];
+        if ch == 1 { if_bd.push(brace_depth); i += 1; continue; }
+        if ch == 2 { if if_bd.len > 0 { brace_depth = if_bd[if_bd.len - 1]; } i += 1; continue; }
+        if ch == 3 { if if_bd.len > 0 { let _ = if_bd.pop(); } i += 1; continue; }
+        if ch == '{' {
+            // Do not increment `brace_depth` for `extern "C" {` linkage blocks (C++ guards in `.h`/`.c`).
+            var is_ext_c = false;
+            if brace_depth == 0 {
+                var lb = i;
+                while lb > 0 && (s[lb - 1] == ' ' || s[lb - 1] == '\t' || s[lb - 1] == '\n' || s[lb - 1] == '\r') { lb -= 1; }
+                if lb > 1 && s[lb - 1] == '"' {
+                    var lq = lb - 2;
+                    while lq > 0 && s[lq] != '"' { lq -= 1; }
+                    if lq > 0 && s[lq] == '"' {
+                        var le = lq;
+                        while le > 0 && (s[le - 1] == ' ' || s[le - 1] == '\t' || s[le - 1] == '\n' || s[le - 1] == '\r') { le -= 1; }
+                        if le >= 6 && s[le - 6..le] == "extern" { is_ext_c = true; }
+                    }
+                }
+            }
+            if is_ext_c { ext_c_depth += 1; } else { brace_depth += 1; }
+            i += 1;
+            continue;
+        }
+        if ch == '}' {
+            if brace_depth > 0 { brace_depth -= 1; }
+            else if ext_c_depth > 0 { ext_c_depth -= 1; }
+            i += 1;
+            continue;
+        }
+        if ch == '(' && brace_depth == 0 {
+            // Walk back to extract function name immediately preceding `(`
+            var ne = i;
+            while ne > 0 && (s[ne - 1] == ' ' || s[ne - 1] == '\t' || s[ne - 1] == '\n' || s[ne - 1] == '\r') { ne -= 1; }
+            var ns = ne;
+            while ns > 0 && abi_is_ident_ch(s[ns - 1]) { ns -= 1; }
+            if ns < ne {
+                let fn_name = s[ns..ne];
+                if !abi_is_c_kw(fn_name) {
+                    // Find matching `)`
+                    var j = i + 1;
+                    var pd: i64 = 1;
+                    while j < s.len && pd > 0 {
+                        if s[j] == '(' { pd += 1; } else if s[j] == ')' { pd -= 1; }
+                        j += 1;
+                    }
+                    if pd == 0 {
+                        let par_e = j - 1;
+                        var k = j;
+                        while k < s.len && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r') { k += 1; }
+                        // Must be followed by `{`, `;`, or `GS_LIBM*(` macro body (runtime_ext.h)
+                        let is_libm_mac = starts_with(s[k..], "GS_LIBM");
+                        if k < s.len && (s[k] == '{' || s[k] == ';' || is_libm_mac) {
+                            // Walk back from `ns` to statement boundary (`;`, `}`, `{`, `)`) for return type
+                            var rs = ns;
+                            while rs > 0 && s[rs - 1] != ';' && s[rs - 1] != '}' && s[rs - 1] != '{' && s[rs - 1] != ')' { rs -= 1; }
+                            let ret_raw = trim(s[rs..ns]);
+                            // Reject `typedef ... (*fn)(...)` and macro-like tokens with no return type
+                            if ret_raw.len > 0 && find(ret_raw, "typedef") < 0 && find_byte(ret_raw, '=') < 0 {
+                                var sig = AbiSig {};
+                                abi_put256(sig.file, rel_path);
+                                abi_put128(sig.c_sym, fn_name);
+                                var dummy_loc = false;
+                                sig.ret = abi_classify_c_type(ret_raw, slice_types, dummy_loc);
+                                let pstr = trim(s[i + 1..par_e]);
+                                if pstr.len > 0 && pstr != "void" {
+                                    var ps: i64 = 0;
+                                    var par2: i64 = 0;
+                                    for pi in 0..pstr.len + 1 {
+                                        let is_end = pi == pstr.len;
+                                        let pc: u8 = if is_end { ',' } else { pstr[pi] };
+                                        if !is_end {
+                                            if pc == '(' { par2 += 1; } else if pc == ')' && par2 > 0 { par2 -= 1; }
+                                        }
+                                        if is_end || (pc == ',' && par2 == 0) {
+                                            let seg = trim(pstr[ps..pi]);
+                                            if seg.len > 0 && seg != "..." {
+                                                // Strip trailing parameter identifier ONLY if it is not a C type keyword
+                                                // and the preceding tokens contain an actual type (not just `const`/`struct`/`unsigned`).
+                                                var t_end = seg.len;
+                                                while t_end > 0 && abi_is_ident_ch(seg[t_end - 1]) { t_end -= 1; }
+                                                let last_tok = seg[t_end..];
+                                                let head = trim(seg[..t_end]);
+                                                let head_only_qual = head == "const" || head == "volatile" ||
+                                                    head == "restrict" || head == "struct" || head == "enum" ||
+                                                    head == "union" || head == "signed" || head == "unsigned" ||
+                                                    head == "const struct" || head == "const unsigned" || head == "const signed";
+                                                let keep_full = head.len == 0 || last_tok.len == 0 ||
+                                                    abi_is_c_type_word(last_tok) || slice_types.contains(last_tok) ||
+                                                    head_only_qual;
+                                                let type_part = if keep_full { seg } else { head };
+                                                var is_loc = false;
+                                                let pk = abi_classify_c_type(type_part, slice_types, is_loc);
+                                                abi_push_param(sig, pk);
+                                                if is_end && is_loc { sig.has_tail_loc = true; }
+                                            }
+                                            ps = pi + 1;
+                                        }
+                                    }
+                                }
+                                out.push(sig);
+                                // SIMD dispatch macros (`#define gs_v32_foo(...) GS_SIMD_CAT(gs_v32_foo_, ...)`):
+                                // alias `_sw`/`_hw` C definitions onto their base symbol while preserving exact C ABI types!
+                                if (starts_with(fn_name, "gs_v16_") || starts_with(fn_name, "gs_v32_")) &&
+                                   (ends_with(fn_name, "_sw") || ends_with(fn_name, "_hw")) && fn_name.len > 3 {
+                                    var alias = sig;
+                                    abi_put128(alias.c_sym, fn_name[..fn_name.len - 3]);
+                                    out.push(alias);
+                                }
+                            }
+                        }
+                        if is_libm_mac {
+                            while j < s.len && s[j] != '\n' { j += 1; }
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn abi_seed_c99_math(out: AbiSig[>..]&) {
+    fn add_m(out: AbiSig[>..]&, nm: const u8[:], ret: i64, p0: i64, p1: i64 = -1, p2: i64 = -1) {
+        var s = AbiSig {};
+        s.file.append("<math.h>");
+        s.c_sym.append(nm);
+        s.ret = ret;
+        if p0 >= 0 { s.params.push(p0); }
+        if p1 >= 0 { s.params.push(p1); }
+        if p2 >= 0 { s.params.push(p2); }
+        out.push(s);
+    }
+    for nm in ["fabs", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
+               "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "sqrt", "cbrt",
+               "floor", "ceil", "trunc", "round", "rint", "erf", "erfc", "tgamma", "lgamma",
+               "asinh", "acosh", "atanh"] {
+        add_m(out, nm, ABI_F64, ABI_F64);
+    }
+    for nm in ["atan2", "pow", "hypot", "fmod", "remainder", "copysign", "fmax", "fmin", "nextafter"] {
+        add_m(out, nm, ABI_F64, ABI_F64, ABI_F64);
+    }
+    add_m(out, "fma", ABI_F64, ABI_F64, ABI_F64, ABI_F64);
+    add_m(out, "ldexp", ABI_F64, ABI_F64, ABI_I32);
+    for nm in ["fabsf", "sinf", "cosf", "tanf", "asinf", "acosf", "atanf", "sinhf", "coshf", "tanhf",
+               "expf", "exp2f", "expm1f", "logf", "log2f", "log10f", "log1pf", "sqrtf", "cbrtf",
+               "floorf", "ceilf", "truncf", "roundf", "rintf", "erff", "erfcf", "tgammaf", "lgammaf",
+               "asinhf", "acoshf", "atanhf"] {
+        add_m(out, nm, ABI_F32, ABI_F32);
+    }
+    for nm in ["atan2f", "powf", "hypotf", "fmodf", "remainderf", "copysignf", "fmaxf", "fminf", "nextafterf"] {
+        add_m(out, nm, ABI_F32, ABI_F32, ABI_F32);
+    }
+    add_m(out, "fmaf", ABI_F32, ABI_F32, ABI_F32, ABI_F32);
+    add_m(out, "ldexpf", ABI_F32, ABI_F32, ABI_I32);
+    // Standard POSIX `<unistd.h>` externs used by `stdlib/storage_sim.goose`
+    add_m(out, "fdatasync", ABI_I32, ABI_I32);
+    add_m(out, "ftruncate", ABI_I32, ABI_I32, ABI_I64);
+}
+
+struct AbiPath { s: u8[..256] = [] }
+
+fn abi_walk_ext(start_dir: const u8[:], ext: const u8[:], skip_test: bool, files: AbiPath[>..]&) {
+    var stack: AbiPath[>..] = [];
+    var d0 = AbiPath {};
+    abi_put256(d0.s, start_dir);
+    stack.push(d0);
+    var lst: u8[>..] = [];
+    while stack.len > 0 {
+        let cur = stack.pop();
+        lst.clear();
+        if !list_dir(cur.s[..], lst) { continue; }
+        each_split(lst[..], '\n') { nm_raw =>
+            let nm = trim(nm_raw);
+            let skip_nm = nm.len == 0 || nm == "." || nm == ".." || nm[0] == '.' ||
+                          nm == "sqlite3.c" ||
+                          (skip_test && (nm == "test" || nm == "tests" || nm == "examples" || nm == "build"));
+            if !skip_nm {
+                let fp = fs::join(cur.s[..], nm);
+                var ap = AbiPath {};
+                abi_put256(ap.s, fp[..]);
+                if is_dir(fp[..]) {
+                    stack.push(ap);
+                } else if ends_with(nm, ext) {
+                    files.push(ap);
+                }
+            }
+        };
+    }
+}
+
+fn abi_c_type_str(k: i64) -> const u8[:] {
+    return match k {
+        0 => "void", 1 => "_Bool", 2 => "g_u8", 3 => "g_u16", 4 => "g_u32", 5 => "g_i64",
+        6 => "float", 7 => "double", 8 => "g_slice", 9 => "g_rref", 10 => "g_slice",
+        20 => "void*", 21 => "g_u8*", 22 => "g_u16*", 23 => "g_u32*",
+        24 => "g_i64*", 25 => "float*", 26 => "double*", _ => "void*",
+    };
+}
+
+fn run_clang_5target_probe(g_sigs: const AbiSig[:], emit_dir: const u8[:], err_out: u8[>..]&) -> i64 {
+    var clang_bin: u8[>..] = [];
+    if env("CLANG_BIN", clang_bin) && clang_bin.len > 0 {
+        // Use caller-specified CLANG_BIN
+    } else {
+        clang_bin.clear();
+        let rc_p = proc::run(["clang", "--version"], ".", "", 10000);
+        if rc_p.code == 0 {
+            clang_bin.append("clang");
+        } else {
+            #if TARGET_OS == "windows" {
+                if file_exists("E:/Dev/tools/mingw64/bin/clang.exe") {
+                    clang_bin.append("E:/Dev/tools/mingw64/bin/clang.exe");
+                } else {
+                    clang_bin.append("clang");
+                }
+            } else {
+                clang_bin.append("clang");
+            }
+        }
+    }
+    var tdir: u8[>..] = [];
+    let use_emit = emit_dir.len > 0;
+    if use_emit {
+        let _ = fs::make_dirs(emit_dir);
+        tdir.append(emit_dir);
+    } else if !fs::make_temp_dir("gfork_abi_probe", tdir) {
+        err_out.append("failed to create temp dir for 5-target clang probe");
+        return 0;
+    }
+
+    // Group de-duplicated prototypes into real per-package `<pkg>_abi.h` headers and `#include` them from the 5-target probe!
+    var pkg_names: AbiPath[>..] = [];
+    var seen_pkg = string_dictionary<i64> {};
+    for gs in g_sigs {
+        let pk = gs.pkg[..];
+        if pk.len == 0 || seen_pkg.contains(pk) { continue; }
+        let _ = seen_pkg.insert(pk, 1);
+        var pp = AbiPath {};
+        abi_put256(pp.s, pk);
+        pkg_names.push(pp);
+    }
+    var probe: u8[>..] = [];
+    probe.append("/* Auto-generated zero-sysroot 5-target Goose Cross-ABI layout & prototype probe */\n");
+    probe.append("typedef __INT8_TYPE__   g_i8;\n");
+    probe.append("typedef __UINT8_TYPE__  g_u8;\n");
+    probe.append("typedef __INT16_TYPE__  g_i16;\n");
+    probe.append("typedef __UINT16_TYPE__ g_u16;\n");
+    probe.append("typedef __INT32_TYPE__  g_i32;\n");
+    probe.append("typedef __UINT32_TYPE__ g_u32;\n");
+    probe.append("typedef __INT64_TYPE__  g_i64;\n");
+    probe.append("typedef __UINT64_TYPE__ g_u64;\n");
+    probe.append("typedef __UINTPTR_TYPE__ g_uptr;\n");
+    // Exact Goose runtime ABI layouts (matching `src/runtime/goose.h` & `src/runtime/runtime.h`):
+    // - `gs_rhdr` (`{ uint8_t *base; int64_t len; }`, packed): 16B on 64-bit, 12B on wasm32
+    // - `sl_*`    (`{ void *data; int64_t len; }`, packed):    16B on 64-bit, 12B on wasm32
+    // - `gs_rref` (`{ g_rhdr *hdr; void *stk; }`, packed):     16B on 64-bit, 8B on wasm32 (passed BY VALUE)
+    // - `gs_loc`  (`{ const char *file; int32_t line; }`, UNPACKED): 16B on 64-bit, 8B on wasm32
+    probe.append("#pragma pack(push, 1)\n");
+    probe.append("typedef struct { g_u8 *base; g_i64 len; } g_rhdr;\n");
+    probe.append("typedef struct { void *data; g_i64 len; } g_slice;\n");
+    probe.append("typedef struct { g_rhdr *hdr; void *stk; } g_rref;\n");
+    probe.append("#pragma pack(pop)\n");
+    probe.append("typedef struct { const char *file; g_i32 line; } g_loc;\n");
+    probe.append("_Static_assert(sizeof(g_i8)==1 && sizeof(g_i16)==2 && sizeof(g_i32)==4 && sizeof(g_i64)==8, \"scalar widths\");\n");
+    probe.append("_Static_assert(sizeof(void*)==8 ? (sizeof(g_rhdr)==16 && sizeof(g_slice)==16 && sizeof(g_rref)==16 && sizeof(g_loc)==16) : (sizeof(g_rhdr)==12 && sizeof(g_slice)==12 && sizeof(g_rref)==8 && sizeof(g_loc)==8), \"runtime ABI layout\");\n");
+
+    var seen_sym = string_dictionary<i64> {};
+    for pi in 0..pkg_names.len {
+        let pk = pkg_names[pi].s[..];
+        var hdr: u8[>..] = [];
+        format(hdr, "/* Auto-generated Goose ABI header for package `", pk, "` */\n");
+        var cnt: i64 = 0;
+        for gs in g_sigs {
+            if gs.pkg[..] != pk { continue; }
+            let sym = gs.c_sym[..];
+            if seen_sym.contains(sym) { continue; }
+            let _ = seen_sym.insert(sym, 1);
+            format(hdr, "extern ", abi_c_type_str(gs.ret), " ", sym, "(");
+            if gs.params.len == 0 {
+                hdr.append("void");
+            } else {
+                for qi in 0..gs.params.len {
+                    if qi > 0 { hdr.append(", "); }
+                    format(hdr, abi_c_type_str(gs.params[qi]), " p", qi);
+                }
+            }
+            hdr.append(");\n");
+            cnt += 1;
+        }
+        if cnt > 0 {
+            let hname = str(pk, "_abi.h");
+            let hpath = fs::join(tdir[..], hname[..]);
+            if !write_file(hpath[..], hdr[..]) {
+                err_out.append("failed to write per-package ABI header");
+                if !use_emit { let _ = fs::remove_tree(tdir[..]); }
+                return 0;
+            }
+            format(probe, "#include \"", hname[..], "\"\n");
+        }
+    }
+    let probe_c = fs::join(tdir[..], "gfork_5target_abi_probe.c");
+    if !write_file(probe_c[..], probe[..]) {
+        err_out.append("failed to write 5-target probe C file");
+        if !use_emit { let _ = fs::remove_tree(tdir[..]); }
+        return 0;
+    }
+    let targets: (const u8[:])[5] = [
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "wasm32-unknown-wasip1",
+        "wasm64-unknown-wasip1",
+    ];
+    var passed: i64 = 0;
+    for tgt in targets {
+        let tflag = str("--target=", tgt);
+        let cb: const u8[:] = clang_bin[..];
+        let tf: const u8[:] = tflag[..];
+        let pc: const u8[:] = probe_c[..];
+        let r = proc::run([cb, "-fsyntax-only", "-std=c11", "-Wall", "-Werror", tf, pc], ".", "", 30000);
+        if r.code == 0 {
+            passed += 1;
+        } else {
+            format(err_out, "clang -fsyntax-only failed on ", tgt, ": ", r.err[..], "\n");
+        }
+    }
+    if !use_emit { let _ = fs::remove_tree(tdir[..]); }
+    return passed;
+}
+
+fn run_abi_check(root: const u8[:], emit_dir: const u8[:], as_json: bool) -> i64 {
+    let eff_root: const u8[:] = if root.len > 0 { root } else { "." };
+    var norm_root: u8[>..] = [];
+    for ch in eff_root { norm_root.push(if ch == '\\' { '/' } else { ch }); }
+    while norm_root.len > 1 && norm_root[norm_root.len - 1] == '/' { let _ = norm_root.pop(); }
+    var g_files: AbiPath[>..] = [];
+    var c_files: AbiPath[>..] = [];
+    let std_dir = fs::join(eff_root, "stdlib");
+    let pkg_dir = fs::join(eff_root, "packages");
+    let rt_dir = fs::join(eff_root, "src/runtime");
+    if is_dir(std_dir[..]) { abi_walk_ext(std_dir[..], ".goose", true, g_files); }
+    if is_dir(pkg_dir[..]) {
+        abi_walk_ext(pkg_dir[..], ".goose", true, g_files);
+        abi_walk_ext(pkg_dir[..], ".c", true, c_files);
+        abi_walk_ext(pkg_dir[..], ".h", true, c_files);
+    }
+    if is_dir(rt_dir[..]) { abi_walk_ext(rt_dir[..], ".h", false, c_files); }
+
+    var g_sigs: AbiSig[>..] = [];
+    var src_buf: u8[>..] = [];
+    for gf in g_files {
+        src_buf.clear();
+        if !read_file(gf.s[..], src_buf) { continue; }
+        var rel: u8[>..] = [];
+        for ch in gf.s[..] { rel.push(if ch == '\\' { '/' } else { ch }); }
+        var rsl = rel[..];
+        if norm_root.len > 0 && starts_with(rsl, norm_root[..]) && rsl.len > norm_root.len && rsl[norm_root.len] == '/' {
+            rsl = rsl[norm_root.len + 1..];
+        } else if starts_with(rsl, "./") {
+            rsl = rsl[2..];
+        }
+        parse_goose_externs(rsl, src_buf[..], g_sigs);
+    }
+
+    var c_sigs: AbiSig[>..] = [];
+    abi_seed_c99_math(c_sigs);
+    for cf in c_files {
+        src_buf.clear();
+        if !read_file(cf.s[..], src_buf) { continue; }
+        parse_c_defs(cf.s[..], src_buf[..], c_sigs);
+    }
+
+    // Index C definitions by symbol name for O(1) lookup (`sym -> first_idx`, linked via `next_idx`).
+    var sym_head = string_dictionary<i64> {};
+    var c_next: i64[>..] = [];
+    c_next.resize(c_sigs.len, -1);
+    for ci in 0..c_sigs.len {
+        let sym = c_sigs[ci].c_sym[..];
+        var prev_idx: i64 = -1;
+        {
+            let prev = sym_head.get(sym);
+            if prev != null { prev_idx = prev; }
+        }
+        if prev_idx >= 0 { c_next[ci] = prev_idx; }
+        let _ = sym_head.insert(sym, ci);
+    }
+
+    var matched: i64 = 0;
+    var missing: i64 = 0;
+    var mismatched: i64 = 0;
+    var diag: u8[>..] = [];
+    for gs in g_sigs {
+        let sym = gs.c_sym[..];
+        var head: i64 = -1;
+        {
+            let h = sym_head.get(sym);
+            if h != null { head = h; }
+        }
+        if head < 0 {
+            missing += 1;
+            if diag.len < 4096 { format(diag, "MISSING C symbol: ", sym, " (", gs.file[..], ")\n"); }
+            continue;
+        }
+        // Validate EVERY C declaration/platform branch of `sym` (catches `#ifdef _WIN32` vs POSIX drift!).
+        var all_ok = true;
+        var first_err: u8[>..] = [];
+        var ci = head;
+        while ci >= 0 {
+            var e1: u8[>..] = [];
+            if !abi_sigs_match(gs, c_sigs[ci], e1) {
+                all_ok = false;
+                if first_err.len == 0 { first_err.append(e1[..]); }
+            }
+            ci = c_next[ci];
+        }
+        if all_ok {
+            matched += 1;
+        } else {
+            mismatched += 1;
+            if diag.len < 4096 { format(diag, "MISMATCH: ", first_err[..], "\n"); }
+        }
+    }
+
+    var probe_err: u8[>..] = [];
+    let targets_ok = run_clang_5target_probe(g_sigs[..], emit_dir, probe_err);
+    let min_ok = if root.len > 0 { g_sigs.len > 0 } else { g_sigs.len >= 500 };
+    let ok = min_ok && missing == 0 && mismatched == 0 && targets_ok == 5;
+
+    var pay: u8[>..] = [];
+    format(pay, "{\"schema\":\"gfork.abi_check.v1\",\"ok\":", if ok { "true" } else { "false" },
+           ",\"bindings\":", g_sigs.len, ",\"matched\":", matched,
+           ",\"missing\":", missing, ",\"mismatched\":", mismatched,
+           ",\"clang_targets_ok\":", targets_ok, ",\"clang_targets_total\":5}");
+    var akey: u8[>..] = [];
+    cas::key_hex("abi_check1", pay[..], akey);
+    let _ = cas::put_receipt(akey[..], "verify_claims_abi", ok, pay[..], "", "", 0, cas::VERIFIER_EPOCH);
+
+    if as_json {
+        print(pay[..]);
+    } else {
+        print("verify_claims --abi: ", if ok { "PASS" } else { "FAIL" },
+              " (bindings=", g_sigs.len, " matched=", matched, " missing=", missing,
+              " mismatched=", mismatched, " clang_5target=", targets_ok, "/5)");
+        if diag.len > 0 { write_stderr(diag[..]); }
+        if probe_err.len > 0 { write_stderr(probe_err[..]); }
+    }
+    return if ok { 0 } else { 1 };
+}
+
+// `53C-VERIF-HONESTY-P0`: Bind external CAS receipt state referenced by `claims.{egraph,superopt,gpu}`
+// into the `verify_claims` cache key so deleting/revoking/tampering an external receipt busts the cache!
+fn append_ext_cas_sig(key_hex: const u8[:], cas_dir: const u8[:], out_sig: u8[>..]&) {
+    if !is_hex64(key_hex) || is_all_zero_hex64(key_hex) { return; }
+    var rbuf: u8[>..] = [];
+    if load_verified_ext_receipt(key_hex, cas_dir, rbuf) {
+        let d = blake3::hash(rbuf[..]);
+        format(out_sig, "OK:", key_hex, ":");
+        binary::append_hex(out_sig, d[..]);
+        out_sig.push('\n');
+    } else {
+        format(out_sig, "MISSING:", key_hex, "\n");
+    }
+}
+
+fn collect_external_cas_sig(payload: const u8[:], cas_dir: const u8[:], out_sig: u8[>..]&) {
+    out_sig.clear();
+    var obj_off = find(payload, "{\"verdict\":");
+    if obj_off < 0 { obj_off = find_byte(payload, '{'); }
+    if obj_off < 0 { return; }
+    var r = json::reader(payload[obj_off..]);
+    var scratch: u8[>..] = [];
+    var tmp: u8[>..] = [];
+    json::each_member_decoded(r) { top_k =>
+        if top_k == "claims" {
+            json::each_member_decoded(r) { ck =>
+                if ck == "egraph" {
+                    json::each_element(r) {
+                        json::each_member_decoded(r) { ek =>
+                            if ek == "z3_smt_hash" {
+                                read_str_into(r, tmp, scratch);
+                                append_ext_cas_sig(tmp[..], cas_dir, out_sig);
+                            } else { json::skip(r); }
+                        };
+                    };
+                } else if ck == "superopt" {
+                    json::each_element(r) {
+                        json::each_member_decoded(r) { sk =>
+                            if sk == "proof_payload_hash" || sk == "z3_smt_hash" {
+                                read_str_into(r, tmp, scratch);
+                                append_ext_cas_sig(tmp[..], cas_dir, out_sig);
+                            } else if sk == "gates" || sk == "gate" || sk == "hw_gate" {
+                                json::each_member_decoded(r) { gk =>
+                                    if gk == "hw_leaf_parity_key" {
+                                        read_str_into(r, tmp, scratch);
+                                        append_ext_cas_sig(tmp[..], cas_dir, out_sig);
+                                    } else { json::skip(r); }
+                                };
+                            } else { json::skip(r); }
+                        };
+                    };
+                } else if ck == "gpu" {
+                    json::each_element(r) {
+                        json::each_member_decoded(r) { gk =>
+                            if gk == "hw_leaves_receipt_blake3" || gk == "proof_payload_hash" {
+                                read_str_into(r, tmp, scratch);
+                                append_ext_cas_sig(tmp[..], cas_dir, out_sig);
+                            } else { json::skip(r); }
+                        };
+                    };
+                } else { json::skip(r); }
+            };
+        } else { json::skip(r); }
+    };
+    let _ = json::finish(r);
 }
 
 fn main() {
@@ -1507,6 +2819,7 @@ fn main() {
     var path: u8[>..] = [];
     var spec_diff_ref: u8[>..] = [];
     var recheck_smt_dir: u8[>..] = [];
+    var portfolio_unknowns = false;
     var manifest_path: u8[>..] = [];
     var solver_bin: u8[>..] = [];
     var lrat_cnf: u8[>..] = [];
@@ -1515,19 +2828,45 @@ fn main() {
     var as_json = false;
     var fail_on_change = false;
     var strict_no_extern_bce = false;
+    var require_claims = false;
+    var no_cache = false;
     var do_self_test = false;
+    var do_abi = false;
+    var abi_root: u8[>..] = [];
+    var emit_abi_dir: u8[>..] = [];
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--stdin" || a == "-" { use_stdin = true; }
-        else if a == "--json" || a == "--format=json" { as_json = true; }
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: verify_claims <manifest.json|--stdin> [--strict-no-extern-bce] [--require-claims] [--no-cache] [--format=text|json|agent|--json]");
+            print("       verify_claims --recheck-smt|--recheck-unknowns <smt_dir> [--manifest <manifest.json>] [--require-claims] [--strict-no-extern-bce] [--solver <bin>] [--json]");
+            print("       verify_claims --verify-lrat <formula.cnf> <proof.lrat> [--json]");
+            print("       verify_claims --abi [--abi-root <dir>] [--emit-abi-headers <dir>] [--json]");
+            print("       verify_claims --self-test [--json]");
+            print("       verify_claims --spec-diff <base-ref> [target.goose] [--json] [--fail-on-change]");
+            return;
+        } else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; }
+        else if cf == cli::CommonFlag.FormatText { as_json = false; }
+        else if cf == cli::CommonFlag.SelfTest { do_self_test = true; }
+        else if a == "--abi" { do_abi = true; }
+        else if a == "--abi-root" && i + 1 < av.len { abi_root.clear(); abi_root.append(av[i + 1]); i += 1; }
+        else if a.len >= 11 && a[0..11] == "--abi-root=" { abi_root.clear(); abi_root.append(a[11..]); }
+        else if a == "--emit-abi-headers" && i + 1 < av.len { emit_abi_dir.clear(); emit_abi_dir.append(av[i + 1]); i += 1; }
+        else if a.len >= 19 && a[0..19] == "--emit-abi-headers=" { emit_abi_dir.clear(); emit_abi_dir.append(a[19..]); }
+        else if a == "--stdin" || a == "-" { use_stdin = true; }
         else if a == "--fail-on-change" { fail_on_change = true; }
         else if a == "--strict-no-extern-bce" { strict_no_extern_bce = true; }
-        else if a == "--self-test" || a == "--selftest" { do_self_test = true; }
+        else if a == "--require-claims" { require_claims = true; }
+        else if a == "--no-cache" { no_cache = true; }
         else if a == "--recheck-smt" && i + 1 < av.len {
-            recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); i += 1;
+            recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); portfolio_unknowns = false; i += 1;
         } else if a.len >= 14 && a[0..14] == "--recheck-smt=" {
-            recheck_smt_dir.clear(); recheck_smt_dir.append(a[14..]);
+            recheck_smt_dir.clear(); recheck_smt_dir.append(a[14..]); portfolio_unknowns = false;
+        } else if a == "--recheck-unknowns" && i + 1 < av.len {
+            recheck_smt_dir.clear(); recheck_smt_dir.append(av[i + 1]); portfolio_unknowns = true; i += 1;
+        } else if a.len >= 19 && a[0..19] == "--recheck-unknowns=" {
+            recheck_smt_dir.clear(); recheck_smt_dir.append(a[19..]); portfolio_unknowns = true;
         } else if a == "--manifest" && i + 1 < av.len {
             manifest_path.clear(); manifest_path.append(av[i + 1]); i += 1;
         } else if a.len >= 11 && a[0..11] == "--manifest=" {
@@ -1553,13 +2892,6 @@ fn main() {
             }
             spec_diff_ref.clear();
             spec_diff_ref.append(a[12..]);
-        } else if a == "--help" || a == "-h" {
-            print("Usage: verify_claims <manifest.json|--stdin> [--strict-no-extern-bce] [--json]");
-            print("       verify_claims --recheck-smt <smt_dir> [--manifest <manifest.json>] [--strict-no-extern-bce] [--solver <bin>] [--json]");
-            print("       verify_claims --verify-lrat <formula.cnf> <proof.lrat> [--json]");
-            print("       verify_claims --self-test [--json]");
-            print("       verify_claims --spec-diff <base-ref> [target.goose] [--json] [--fail-on-change]");
-            return;
         } else if a.len > 0 && a[0] == '-' {
             eprint("verify_claims: unknown option: ", a);
             exit(2);
@@ -1574,8 +2906,14 @@ fn main() {
         if rc != 0 { exit(rc); }
         return;
     }
+    if do_abi {
+        let rc = run_abi_check(abi_root[..], emit_abi_dir[..], as_json);
+        if rc != 0 { exit(rc); }
+        return;
+    }
     if recheck_smt_dir.len > 0 {
-        let rc = run_recheck_smt(recheck_smt_dir[..], solver_bin[..], manifest_path[..], strict_no_extern_bce, as_json);
+        let rc = run_recheck_smt(recheck_smt_dir[..], solver_bin[..], manifest_path[..],
+                                 strict_no_extern_bce, require_claims, portfolio_unknowns, as_json);
         if rc != 0 { exit(rc); }
         return;
     }
@@ -1614,14 +2952,21 @@ fn main() {
     }
     var cas_dir: u8[>..] = [];
     cas::discover_base_dir(path[..], cas_dir);
+    var ext_sig: u8[>..] = [];
+    collect_external_cas_sig(buf[..], cas_dir[..], ext_sig);
     var ckey: u8[>..] = [];
-    cas::key_hex(if strict_no_extern_bce { "claims_ok4_noext" } else { "claims_ok4" }, buf[..], ckey);
+    let dom: const u8[:] = if strict_no_extern_bce { "claims_ok7_noext" } else { "claims_ok7" };
+    if ext_sig.len > 0 {
+        cas::key_hex2(dom, buf[..], ext_sig[..], ckey);
+    } else {
+        cas::key_hex(dom, buf[..], ckey);
+    }
     var rec: u8[>..] = [];
     var st = VerifyStats {};
     var errors: u8[>..] = [];
     var ok = false;
     var cache_hit = false;
-    if cas::get_receipt(ckey[..], rec, cas_dir[..]) {
+    if !no_cache && !cas::is_cold_judge() && cas::get_receipt(ckey[..], rec, cas_dir[..]) && cas::verify_receipt(rec[..], true, ckey[..]) {
         // Parse cached receipt & numeric summary structurally from `gfork.receipt.v1`.
         var r = json::reader(rec[..]);
         var scratch: u8[>..] = [];
@@ -1648,6 +2993,7 @@ fn main() {
                     else if pk == "egraph_claims" { st.egraph_claims = json::read_int(r); }
                     else if pk == "superopt_claims" { st.superopt_claims = json::read_int(r); }
                     else if pk == "gpu_claims" { st.gpu_claims = json::read_int(r); }
+                    else if pk == "prism_claims" { st.prism_claims = json::read_int(r); }
                     else { json::skip(r); }
                 };
             } else {
@@ -1660,7 +3006,7 @@ fn main() {
         }
     }
     if !cache_hit {
-        ok = verify_manifest(buf[..], st, errors, strict_no_extern_bce);
+        ok = verify_manifest(buf[..], st, errors, strict_no_extern_bce, cas_dir[..]);
         var payload: u8[>..] = [];
         format(payload, "{\"bce_claims\":", st.bce_claims,
                ",\"bce_subproofs\":", st.bce_subproofs,
@@ -1670,8 +3016,14 @@ fn main() {
                ",\"egraph_claims\":", st.egraph_claims,
                ",\"superopt_claims\":", st.superopt_claims,
                ",\"gpu_claims\":", st.gpu_claims,
+               ",\"prism_claims\":", st.prism_claims,
                ",\"failures\":", st.failures, "}");
         let _ = cas::put_receipt(ckey[..], "verify_claims", ok, payload[..], cas_dir[..]);
+    }
+    if ok && require_claims && total_claims_count(st) == 0 {
+        ok = false;
+        st.failures += 1;
+        errors.append("require-claims: manifest contains 0 verified claims\n");
     }
     if as_json {
         print("{\"ok\":", if ok { "true" } else { "false" },
@@ -1683,6 +3035,7 @@ fn main() {
               ",\"egraph_claims\":", st.egraph_claims,
               ",\"superopt_claims\":", st.superopt_claims,
               ",\"gpu_claims\":", st.gpu_claims,
+              ",\"prism_claims\":", st.prism_claims,
               ",\"failures\":", st.failures,
               ",\"cache_hit\":", if cache_hit { "true" } else { "false" }, "}");
     } else if ok {

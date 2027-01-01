@@ -9,7 +9,8 @@
 // hash via `hash_fields(k)` unless a custom `fn hash(k: key) -> u64` overload
 // is declared in the key type's namespace or the global namespace. A reference
 // value is an optional one, plain or `in pool`: new slots hold `default<V>()`,
-// which a non-optional reference has none of.
+// which a non-optional reference has none of. An enum value's is its first
+// variant, so one like `None` goes before `Some { v: T }`.
 //
 // The slots are a 2-column `soa struct` (spec §3.4): `sealed tag: u8` (64-byte
 // cache-line aligned by the runtime) and `kv: { key, val }`. Probing tests 16
@@ -52,7 +53,7 @@ pure fn len<K, V>(d: const dictionary<K, V>&) -> i64 { d.count }
 pure fn is_empty<K, V>(d: const dictionary<K, V>&) -> bool { d.count == 0 }
 
 // The slot holding `key`, or -1 if absent.
-pure fn dict_probe<K, V>(d: const dictionary<K, V>&, key: K) -> i64 {
+fn dict_probe<K, V>(d: const dictionary<K, V>&, key: K) -> i64 {
     if d.count == 0 { return -1; }
     let h = key.hash();
     let h2 = dict_h2(h);
@@ -176,13 +177,13 @@ fn dict_room<K, V>(d: dictionary<K, V>&) {
 }
 
 // A reference to the value for key, or null.
-pure fn get<K, V>(d: const dictionary<K, V>&, key: K) -> V? {
+fn get<K, V>(d: dictionary<K, V>&, key: K) -> V? {
     let i = dict_probe(d, key);
     if i < 0 { return null; }
     return d.slots[i].kv.val;
 }
 
-pure fn contains<K, V>(d: const dictionary<K, V>&, key: K) -> bool { dict_probe(d, key) >= 0 }
+fn contains<K, V>(d: const dictionary<K, V>&, key: K) -> bool { dict_probe(d, key) >= 0 }
 
 // Sets key to val; true if the key was new.
 fn insert<K, V>(d: dictionary<K, V>&, key: K, val: V) -> bool {

@@ -1,7 +1,7 @@
 // The Goose standard library: `os` (docs/stdlib.md): a thin layer over the
 // C in src/runtime/runtime_os.h (spec §7.10) -- enough to write tools and
-// benchmarks. Text goes into builders the caller passes (§2.2 of the
-// design); two-outcome calls return a trailing bool.
+// benchmarks. Text goes into builders the caller passes, and two-outcome
+// calls return a trailing bool.
 
 import std;
 
@@ -25,6 +25,8 @@ extern fn write_file(path: const u8[:], data: const u8[:]) -> bool = "gs_os_writ
 // All or nothing: a new file beside `path`, flushed to disk and renamed over it.
 extern fn write_file_atomic(path: const u8[:], data: const u8[:]) -> bool = "gs_os_write_file_atomic";
 extern fn append_file(path: const u8[:], data: const u8[:]) -> bool = "gs_os_append_file";
+// Durable atomic append (O_APPEND/FILE_APPEND_DATA + fsync/FlushFileBuffers + dir sync).
+extern fn append_file_sync(path: const u8[:], data: const u8[:]) -> bool = "gs_os_append_file_sync";
 extern fn file_exists(path: const u8[:]) -> bool = "gs_os_file_exists";    // a file, not a directory
 extern fn delete_file(path: const u8[:]) -> bool = "gs_os_remove_file";
 // Replaces `to`, if there is one, in a single step.
@@ -51,14 +53,17 @@ extern fn dir_openat(parent_fd: i64, name: const u8[:]) -> i64 = "gs_os_dir_open
 extern fn dir_close(fd: i64) = "gs_os_dir_close";
 extern fn read_dir_fast_fd(fd: i64, out: u8[>..]&) -> bool = "gs_os_read_dir_fast_fd";
 extern fn read_file_at(parent_fd: i64, name: const u8[:], out: u8[>..]&) -> bool = "gs_os_read_file_at";
+// TOCTOU-free jailed file I/O (`openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` / `O_NOFOLLOW` / `NtCreateFile`).
+extern fn cap_read_file_raw(root: const u8[:], rel: const u8[:], out: u8[>..]&) -> bool = "gs_os_cap_read_file";
+extern fn cap_write_file_raw(root: const u8[:], rel: const u8[:], data: const u8[:]) -> bool = "gs_os_cap_write_file";
+extern fn cap_mmap_shared_raw(root: const u8[:], rel: const u8[:]) -> u64 = "gs_os_cap_mmap_shared";
+trusted fn cap_mmap_shared(root: const u8[:], rel: const u8[:]) -> linear SharedPage<u8>, bool {
+    let h = cap_mmap_shared_raw(root, rel);
+    if h == 0 { return SharedPage<u8> { handle: 0, ptr: 0, count: 0 }, false; }
+    return SharedPage<u8> { handle: h, ptr: shared_page_ptr_raw(h), count: shared_page_len_raw(h) }, true;
+}
 extern fn read_dir_du_fd(fd: i64, dirs_out: u8[>..]&, bytes_out: i64&, disk_out: i64&,
                          files_out: i64&, hardlinks_out: u8[>..]&) -> bool = "gs_os_read_dir_du_fd";
-extern fn temp_dir(out: u8[>..]&) -> bool = "gs_os_temp_dir";
-fn temp_dir() -> u8[>..], bool {
-    var out: u8[>..] = [];
-    let ok = temp_dir(out);
-    return out, ok;
-}
 extern fn cwd(out: u8[>..]&) -> bool = "gs_os_cwd";
 fn cwd() -> u8[>..], bool {
     var out: u8[>..] = [];
@@ -605,6 +610,8 @@ extern fn read_stdin(out: u8[>..]&, max: i64) -> bool = "gs_os_read_stdin_max"; 
 extern fn write_stdout(s: const u8[:]) = "gs_os_write_stdout";
 extern fn write_stderr(s: const u8[:]) = "gs_os_write_stderr";
 extern fn flush_stdout() = "gs_os_flush_stdout";
+extern fn try_write_stdout(s: const u8[:]) -> i64 = "gs_os_try_write_stdout";
+extern fn try_flush_stdout() -> i32 = "gs_os_try_flush_stdout";
 
 // Arguments and environment.
 extern fn arg_count() -> i64 = "gs_os_arg_count";
@@ -634,6 +641,24 @@ fn resource_dir() -> u8[>..] {
     if !resource_dir(out) { abort("cannot locate the application resource directory"); }
     return out;
 }
+
+// The separator of the entries of a list of paths such as PATH's: ';' on
+// Windows, where ':' follows a drive letter, else ':'.
+extern fn list_sep() -> u8 = "gs_os_list_sep";
+
+// The directory for temporary files, with no trailing separator unless it
+// is a root: $TMPDIR, else /tmp; on Windows GetTempPathW's (TMP, TEMP, ...).
+// The builder form appends nothing on failure; the string form aborts.
+extern fn temp_dir(out: u8[>..]&) -> bool = "gs_os_temp_dir";
+fn temp_dir() -> u8[>..] {
+    var out: u8[>..] = [];
+    if !temp_dir(out) { abort("cannot locate the temporary directory"); }
+    return out;
+}
+
+// The user's home directory: $HOME, %USERPROFILE% on Windows; false, with
+// nothing appended, where it is not set.
+extern fn home_dir(out: u8[>..]&) -> bool = "gs_os_home_dir";
 
 // The bytes behind args(): grow-only, so the slices handed out stay valid
 // however many times it is called.

@@ -11,3 +11,13 @@
 #include "codegen_coro.h"
 #include "codegen_spmd.h"
 #include "codegen_debugmap.h"
+
+namespace goose {
+
+vector<AbortSite> CollectCodeGenAborts(Ast &ast) {
+    CodeGen cg(ast, {}, false, false, false, 0, false, false, false, false, false,
+               false, "", nullptr, false, false, true, true);
+    return std::move(cg.abortsites);
+}
+
+}  // namespace goose

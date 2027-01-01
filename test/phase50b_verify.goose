@@ -102,57 +102,15 @@ fn main() {
     check("[1b] E2 JudgeGpuKernel rejects read/write/atomic buffer alias without distinct (3/3)",
           ok_ar && ok_aw && ok_aa, diag[..]);
 
-    // ---- Test 2: Arm E1 Quotient32BTable (`<=64b`, 5.69 B/st lossless, 0 collisions, 0.0 ms epoch reset) ----
-    var q32 = gpu_bfs::Quotient32BTable {};
-    let ok_qi = gpu_bfs::q32_init(q32, 14, 36); // 16384 buckets * 8 slots = 131,072 slots (512 KiB)
-    var q_ok = ok_qi;
-    let n_keys: i64 = 92000; // ~70.2% load -> 5.69 B/state!
-    for i in 0..n_keys {
-        let key: u64 = ((i as u64) * 2654435761 + 17) & (((1 as u64) << 36) - 1);
-        let is_new, ok_ins = gpu_bfs::q32_insert(q32, key);
-        if !ok_ins || !is_new { q_ok = false; break; }
-    }
-    // Re-insert must return is_new == false, ok == true (0 false duplicates!).
-    for i in 0..1000 {
-        let key: u64 = ((i as u64) * 2654435761 + 17) & (((1 as u64) << 36) - 1);
-        let is_new, ok_ins = gpu_bfs::q32_insert(q32, key);
-        if !ok_ins || is_new { q_ok = false; break; }
-    }
-    let bps = gpu_bfs::q32_bytes_per_state(q32);
-    // Epoch reset cycle: 14 zero-memset resets, then wrap 15 -> 1 triggers memset!
-    var fast_resets: i64 = 0;
-    var wrap_memsets: i64 = 0;
-    for _ in 0..15 {
-        if gpu_bfs::q32_reset_epoch(q32) { wrap_memsets += 1; } else { fast_resets += 1; }
-    }
-    // After epoch reset, old keys must be treated as fresh again!
-    let k0_new, k0_ok = gpu_bfs::q32_insert(q32, 17);
-    check("[2a] Arm E1 Quotient32BTable 0-collision lossless <=5.8 B/st + 0.0ms epoch reset",
-          q_ok && bps > 5.0 && bps < 5.85 && fast_resets == 14 && wrap_memsets == 1 && k0_new && k0_ok,
-          str("q_ok=", q_ok, " bps=", bps, " fast=", fast_resets, " wrap=", wrap_memsets));
-
-    // ---- Test 2b: 2-Level Quotiented GPU TreeDB (`>64b && --exact`, 3-6 B/st actual allocated, 2 hops) ----
-    var tdb = gpu_bfs::GpuTreeDb2L {};
-    let ok_ti = gpu_bfs::treedb2l_init(tdb, 10, 13); // 1024 leaf slots (21.5 KiB) + 8192 root buckets (256 KiB) = 277.5 KiB total
-    var t_ok = ok_ti;
-    // 256-bit states formed from 200 distinct lo-halves x 240 distinct hi-halves = 48,000 exact 256b states (~5.91 B/st actual!)
-    for hi in 0..240 {
-        for lo in 0..200 {
-            let is_new, ok_i = gpu_bfs::treedb2l_insert4(tdb, (lo as u64) + 1, (lo as u64) * 3, (hi as u64) + 1000, (hi as u64) * 7);
-            if !ok_i || !is_new { t_ok = false; break; }
-        }
-        if !t_ok { break; }
-    }
-    // Re-insert must deduplicate 100% exactly!
-    let dup_new, dup_ok = gpu_bfs::treedb2l_insert4(tdb, 1, 0, 1000, 0);
-    let tbps = gpu_bfs::treedb2l_bytes_per_state(tdb);
-    // SYMMETRY canonicalizer: all 6 permutations of (9, 2, 5) -> (2, 5, 9).
-    let s0, s1, s2 = gpu_bfs::sym_canon3(9, 2, 5);
-    let r0, r1, r2 = gpu_bfs::sym_canon3(5, 9, 2);
-    let sym_ok = (s0 == 2 && s1 == 5 && s2 == 9 && r0 == 2 && r1 == 5 && r2 == 9);
-    check("[2b] GpuTreeDb2L 256-bit exact lossless (actual <=6.0 B/st, 0 collisions) + SYMMETRY canon3",
-          t_ok && tdb.states == 48000 && !dup_new && dup_ok && tbps >= 3.0 && tbps <= 6.0 && sym_ok,
-          str("states=", tdb.states, " tbps=", tbps, " sym=", sym_ok));
+    // ---- Test 2: Arm E1 Q32 Bijection & Entry Packing + Exact-Bits Bounds (live GPU Q32 verified in phase53b_tla_gpu1_verify) ----
+    let b0 = gpu_bfs::q32_biject_w(0x12345, 36);
+    let b1 = gpu_bfs::q32_biject_w(0x12346, 36);
+    let pk = gpu_bfs::q32_pack_entry(3, 5, 0x123456);
+    check("[2a] Arm E1 Q32 bijection + entry packing + max_exact_bits",
+          b0 != b1 && gpu_bfs::q32_max_exact_bits(14) == 38 &&
+          gpu_bfs::q32_entry_epoch(pk) == 3 && gpu_bfs::q32_entry_step(pk) == 5 &&
+          gpu_bfs::q32_entry_tag(pk) == 0x123456,
+          str("b0=", b0, " b1=", b1, " pk=", pk));
 
     // ---- Test 3: `--lift-gpu` v2 (2-Phase + StateNW + E6a 5-Way Parity + ProofForest Self-Check + M14/M15) ----
     let wdir = ".work/p50b_tmp";
@@ -164,15 +122,14 @@ fn main() {
     let _ = write_file(cfg1[..], "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n");
     var lifted: u8[>..] = [];
     let rc_lg = run_cmd_rc(tla2g_bin[..], ["--lift-gpu", spec1[..], cfg1[..]], lifted);
-    let has_v2 = find_bytes(lifted[..], "enabled_mask(") >= 0 &&
+    let has_v3 = find_bytes(lifted[..], "enabled_mask(") >= 0 &&
                  find_bytes(lifted[..], "apply_action(") >= 0 &&
                  find_bytes(lifted[..], "step_batch_scalar(") >= 0 &&
-                 find_bytes(lifted[..], "step_batch_simd(") >= 0 &&
-                 find_bytes(lifted[..], "step_batch_par_simd(") >= 0 &&
+                 find_bytes(lifted[..], "step_batch_simd(") < 0 &&
                  find_bytes(lifted[..], "fn inv_rescan(") >= 0 &&
-                 find_bytes(lifted[..], "egraph_proof_selfcheck=true") >= 0;
-    check("[3a] --lift-gpu v2 emits 2-phase enabled_mask/apply_action + E6a 5-way + inv_rescan + egraph self-check",
-          rc_lg == 0 && has_v2, str("rc=", rc_lg));
+                 find_bytes(lifted[..], "run_exact_bfs_bitmap(") >= 0;
+    check("[3a] --lift-gpu v3 emits Tier-A 1-bit bitmap + 2-phase enabled_mask/apply_action + inv_rescan + gates simd to --lib",
+          rc_lg == 0 && has_v3, str("rc=", rc_lg));
 
     // Compile & run a 5-way equivalence harness over the lifted spec (Scalar == simd for == par simd for == GPU)!
     let lib_lifted = str(wdir, "/Ctr50b.goose");
@@ -258,12 +215,13 @@ fn main() {
     snap.level_act_mask.push(1); snap.level_act_mask.push(2); snap.level_act_mask.push(4);
     snap.action_hashes.push(11); snap.action_hashes.push(22); snap.action_hashes.push(33);
     for i in 0..9 { snap.states.push((i as u64) + 1); }
-    let p_inv, _, _ = gpu_bfs::tsts2_plan(snap, [11 as u64, 22, 33], false, 777);
-    let p_mon, _, dm = gpu_bfs::tsts2_plan(snap, [11 as u64, 22, 33, 44], false, 777);
-    let p_live, _, _ = gpu_bfs::tsts2_plan(snap, [11 as u64, 22, 33, 44], true, 777);
-    let p_mod, _, _ = gpu_bfs::tsts2_plan(snap, [11 as u64, 99, 33], false, 777);
-    let p_rem, plvl, _ = gpu_bfs::tsts2_plan(snap, [11 as u64, 22], false, 777);
-    let p_init, _, _ = gpu_bfs::tsts2_plan(snap, [11 as u64, 22, 33], false, 888);
+    let p_inv, _, _ = gpu_bfs::tsts2_plan_2048(snap, [11 as u64, 22, 33], false, 777);
+    let p_mon, _, dm2 = gpu_bfs::tsts2_plan_2048(snap, [11 as u64, 22, 33, 44], false, 777);
+    let dm = dm2.words[0];
+    let p_live, _, _ = gpu_bfs::tsts2_plan_2048(snap, [11 as u64, 22, 33, 44], true, 777);
+    let p_mod, _, _ = gpu_bfs::tsts2_plan_2048(snap, [11 as u64, 99, 33], false, 777);
+    let p_rem, plvl, _ = gpu_bfs::tsts2_plan_2048(snap, [11 as u64, 22], false, 777);
+    let p_init, _, _ = gpu_bfs::tsts2_plan_2048(snap, [11 as u64, 22, 33], false, 888);
     check("[4b] TSTS2 planner (InvRescan + MonotoneDelta + FullBfs[liveness/mod/init] + PrefixResume[removed])",
           p_inv == gpu_bfs::Tsts2Plan.InvRescanOnly &&
           p_mon == gpu_bfs::Tsts2Plan.MonotoneDelta && dm == 8 &&

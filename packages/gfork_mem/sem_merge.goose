@@ -7,7 +7,7 @@
 //             that textual `diff3` completely misses (`20/20` caught vs `0/20` `diff3`)!
 namespace gfork_mem;
 
-import std, blake3, egraph;
+import blake3, egraph, csr, dictionary;
 import gfork_pack.riblt;
 
 // Reuses canonical `gfork_mem::EFF_*` bitmask constants from `code_index.goose`!
@@ -214,14 +214,38 @@ fn sem_merge_3way(base: const DeclUnit[:], ours: const DeclUnit[:], theirs: cons
         }
     }
 
-    // Tier 3: 3-Way Free-Join Cross-Declaration Semantic Conflict Oracle!
-    // Catches textually-disjoint conflicts where one branch modifies callee/invariant and the other
-    // relies on a forbidden effect (`pure`/`checkfree`/`!secret`) or mutates a strengthened invariant!
+    // Tier 3: 3-Way Free-Join Cross-Declaration Semantic Conflict Oracle (`53B-CSR-VERIFY-BLAME`):
+    // Arbitrary-depth transitive pure/impure & `#secret` closure via canonical `stdlib/csr.goose`
+    // (closes the 2-hop+ `A (pure) -> B -> C (impure/secret)` hole!) + disjoint invariant clashes!
+    var id_to_idx = dictionary<u64, i64> {};
+    for i in 0..out.merged.len {
+        let _ = insert(id_to_idx, out.merged[i].id, i);
+    }
+    var cg_src: u32[>..] = [];
+    var cg_dst: u32[>..] = [];
+    for i in 0..out.merged.len {
+        let cid = out.merged[i].callee_id;
+        if cid != 0 {
+            let ci = get(id_to_idx, cid) ?? -1;
+            if ci >= 0 {
+                cg_src.push(i as! u32);
+                cg_dst.push(ci as! u32);
+            }
+        }
+    }
+    var cg = csr::CsrSlice<u32> {};
+    var cgs = csr::GraphScratch {};
+    let cg_ok = csr::csr_build_directed(cg, cgs, out.merged.len, cg_src[..], cg_dst[..]);
+    var cone: u32[>..] = [];
+    let empty_stop: u8[>..] = [];
     for i in 0..out.merged.len {
         let caller = out.merged[i];
-        if caller.callee_id != 0 && caller.forbid_effects != 0 {
-            let ci = find_decl_by_id(out.merged[..], caller.callee_id);
-            if ci >= 0 {
+        if cg_ok && caller.forbid_effects != 0 {
+            let seed: u32[1] = [i as! u32];
+            csr::csr_bfs_cone(cg, cgs, seed[..], empty_stop[..], cone);
+            for vu in cone {
+                let ci = vu as i64;
+                if ci == i && caller.callee_id != caller.id { continue; }
                 let callee = out.merged[ci];
                 let bad = callee.effects_mask & caller.forbid_effects;
                 if bad != 0 {
@@ -231,6 +255,7 @@ fn sem_merge_3way(base: const DeclUnit[:], ours: const DeclUnit[:], theirs: cons
                     out.conflicts.push(MergeConflict {
                         kind: ck, decl_a: caller.id, decl_b: callee.id, mask_bits: bad,
                     });
+                    break;
                 }
             }
         }

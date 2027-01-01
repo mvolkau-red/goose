@@ -60,6 +60,8 @@ GOOSE_IMPL void CodeGen::GenStmt(Node *n) {
     auto outer = srcline;
     if (n->line.line > 0) srcline = n->line;
     GenStmt2(n);
+    // C compiler bug workaround [msvc-dead-loop-guard], as in CloseLoop.
+    if (!termjump) MsvcBugLoopEnd(n);
     if (termjump) {   // Nothing runs after a jump.
         cscopes.back().saves.clear();
         cscopes.back().defers.clear();
@@ -84,6 +86,7 @@ GOOSE_IMPL CodeGen::OpenedLoop CodeGen::OpenLoop(Block *bodyb, Node *cond,
                                              const vector<const VarDef *> &binders,
                                              const Dst &d) {
     OpenedLoop lp;
+    lp.body = bodyb;
     // A divisor's magic number is a C local, which a yield does not keep.
     if (!HasYield(bodyb) && !HasYield(cond)) lp.divisors = HoistDivisors(bodyb, cond, binders);
     PushSc(SC_LOOP);
@@ -105,6 +108,9 @@ GOOSE_IMPL void CodeGen::CloseLoop(const OpenedLoop &lp) {
     cscopes[lp.si].defers.clear();
     PopSc();
     if (usedbrk) L(brklbl, ":;");
+    // C compiler bug workaround [msvc-dead-loop-guard]. It has to stand behind
+    // the label: a loop left by a jump to it goes straight on to the next one.
+    MsvcBugLoopEnd(lp.body);
     MarkLoopEnd(lp.loopid);
     for (auto &k : lp.divisors) divmagic.erase(k);
     termjump = false;
@@ -313,13 +319,13 @@ GOOSE_IMPL bool CodeGen::InStraightLoop() {
 // writes that).
 GOOSE_IMPL bool CodeGen::AsDivision(Node *n, Division &dv) {
     if (auto b = Is<Binary>(n); b && (b->op == T_DIV || b->op == T_MOD)) {
-        dv = { b->op, b->left->exprtype, b->right, b->nonneg };
+        dv = { b->op, b->left->exprtype, b->right, b->nonneg, b->safediv };
         return true;
     }
     if (auto a = Is<Assign>(n); a && (a->op == T_DIVEQ || a->op == T_MODEQ)) {
         auto t = a->lval->exprtype;
         if (a->pointee && t && t->kind == TY_REF) t = t->ref->sub;
-        dv = { a->op == T_DIVEQ ? T_DIV : T_MOD, t, a->rhs, false };
+        dv = { a->op == T_DIVEQ ? T_DIV : T_MOD, t, a->rhs, false, a->safediv };
         return true;
     }
     return false;
@@ -376,7 +382,8 @@ GOOSE_IMPL string CodeGen::FixedDivX(const Division &dv, const string &l,
     // 128-bit products, and there the plain division is dead code, which
     // keeps its GS_DIVQ (C compiler bug workaround [clang-uniform-division])
     // out of a loop that clang would otherwise leave scalar for it.
-    auto fail = cat("(gs_divfail(", LocArgs(line), "), 0)");
+    auto loc = dv.safediv ? DebugLocArgs(line) : LocArgs(line, AB_DIVISION);
+    auto fail = cat("(gs_divfail(", loc, "), 0)");
     auto slow = mg.zeronone   ? fail
                 : mg.u128none ? cat("(GS_HAVE_U128 ? ", fail, " : ", plain(), ")")
                               : plain();
@@ -652,7 +659,7 @@ GOOSE_IMPL bool CodeGen::Dupable(Node *n) {
 // them one at a time. The caller has checked that the iteration count is
 // fixed at entry.
 GOOSE_IMPL int CodeGen::BlockSize(ForLoop *f) {
-    if (f->par) return 0;   // One plain for, which the pragma precedes (SimdHead).
+    if (f->par || f->backwards) return 0;   // Marked and reversed loops need one plain for.
     if (!f->stripk && !f->sumred && !f->monoid_fn) return 0;
     if (!DupLocal(f->vdef) || !DupLocal(f->idxdef) || !Dupable(f->body)) return 0;
     if (f->stripk) return f->stripk;
@@ -1396,7 +1403,7 @@ GOOSE_IMPL void CodeGen::EmitNrvoFinish(const NrvoDest &nd) {
 
 GOOSE_IMPL void CodeGen::Epilogue(const string &retv) {
     EmitExitRestores(0);
-    MarkExitFlush();   // The caller and every later callee read stack tops from memory.
+    MarkStore();   // The caller and every later callee read stack tops from memory.
     for (auto &s : fdstsaves) L(s);
     L(retv.empty() ? "return;" : cat("return ", retv, ";"));
     termjump = true;
@@ -1409,7 +1416,7 @@ GOOSE_IMPL void CodeGen::PropagateReturn(const string &rfval) {
     propagating = true;
     EmitExitRestores(0);
     propagating = false;
-    MarkExitFlush();
+    MarkStore();
     for (auto &s : fdstsaves) L(s);
     if (!rfval.empty()) L("gs_rf = ", rfval, ";");
     if (curinfo->cret >= 0) {

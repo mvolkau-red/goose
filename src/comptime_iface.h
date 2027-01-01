@@ -36,6 +36,8 @@ struct ComptimeEnv {
     bool trace = false;          // --comptime-trace: print start/progress/done lines to stderr.
     bool native_opt = false;     // --comptime-opt: run #check #run as cached native --release binary.
     map<string, string> *stale_fallback = nullptr; // LSP last-good `#insert #run` cache (prevents vanishing symbols mid-edit).
+    vector<string> cdefines;     // -D defines forwarded to #comptime(native) child builds & cache keys.
+    SourceProvider overlay = {}; // --overlay REL=PATH virtual file overrides (read-only, thread-safe).
 };
 
 void PrintComptimeTraceSummary(const ComptimeStats &st);
@@ -132,7 +134,10 @@ struct UnslopSpanEdit {
 
 bool TryUnslopCasPreTc(const Ast &ast, const UnslopConfig &cfg, UnslopReport &rep, bool library = false);
 UnslopReport RunUnslopPreOpt(Ast &ast, const Purity &purity, const UnslopConfig &cfg, bool library = false);
+void FinalizeUnslopFindings(const UnslopConfig &cfg, vector<UnslopFinding> &all, UnslopReport &rep);
 int EmitUnslopReport(const UnslopReport &rep, const UnslopConfig &cfg, FILE *out);
+void BeginUnslopDiffBatch();
+void EndUnslopDiffBatch();
 vector<TodoDbgHit> ScanTodoAborts(const Ast &ast);
 vector<UnslopSpanEdit> CollectUnslopSpanEdits(const Ast &ast, const UnslopReport &rep);
 

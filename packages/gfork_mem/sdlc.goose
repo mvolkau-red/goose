@@ -157,41 +157,43 @@ fn yyyymm_from_ms(ts_ms: u64, out: u8[>..]&) {
 }
 
 root struct SdlcEvent {
-    v:           i64            = 1,
-    kind:        u8[>..]        = [],
-    id:          u8[>..]        = [],
-    rev:         i64            = 1,
-    status:      u8[>..]        = [],
-    stage:       u8[>..]        = [],
-    cone:        u8[>..]        = [],
-    actor:       u8[>..]        = [],
-    tier:        u8[>..]        = [], // "user" | "draft" | "verifier"
-    hlc:         u64            = 0,
-    prev:        u8[>..]        = [],
-    title:       u8[>..]        = [],
-    summary:     u8[>..]        = [],
-    deps:        u8[>..]        = [],
-    edge:        u8[>..]        = [],
-    spec_hash:   u8[>..]        = [],
-    mutants:     i64            = 0,
-    teach:       u8[>..]        = [],
-    weights:     CharterWeights = CharterWeights {},
-    has_weights: bool           = false,
-    max_wip:     i64            = 2,
-    max_vq:      i64            = 2,
-    auto_cont:   bool           = true,
-    phase_sync:  bool           = true,
-    ev_hash:     u8[>..]        = [],
+    v:              i64            = 1,
+    kind:           u8[>..]        = [],
+    id:             u8[>..]        = [],
+    rev:            i64            = 1,
+    status:         u8[>..]        = [],
+    stage:          u8[>..]        = [],
+    cone:           u8[>..]        = [],
+    actor:          u8[>..]        = [],
+    tier:           u8[>..]        = [], // "user" | "draft" | "verifier"
+    hlc:            u64            = 0,
+    prev:           u8[>..]        = [],
+    title:          u8[>..]        = [],
+    summary:        u8[>..]        = [],
+    deps:           u8[>..]        = [],
+    edge:           u8[>..]        = [],
+    spec_hash:      u8[>..]        = [],
+    mutants:        i64            = 0,
+    verifier_epoch: i64            = 0,
+    compiler_ver:   u8[>..]        = [],
+    teach:          u8[>..]        = [],
+    weights:        CharterWeights = CharterWeights {},
+    has_weights:    bool           = false,
+    max_wip:        i64            = 2,
+    max_vq:         i64            = 2,
+    auto_cont:      bool           = true,
+    phase_sync:     bool           = true,
+    ev_hash:        u8[>..]        = [],
 }
 
 fn sdlc_reset_event(ev: SdlcEvent&) {
-    ev.v = 1; ev.rev = 1; ev.hlc = 0; ev.mutants = 0;
+    ev.v = 1; ev.rev = 1; ev.hlc = 0; ev.mutants = 0; ev.verifier_epoch = 0;
     ev.weights = CharterWeights {}; ev.has_weights = false;
     ev.max_wip = 2; ev.max_vq = 2; ev.auto_cont = true; ev.phase_sync = true;
     ev.kind.clear(); ev.id.clear(); ev.status.clear(); ev.stage.clear();
     ev.cone.clear(); ev.actor.clear(); ev.tier.clear(); ev.prev.clear();
     ev.title.clear(); ev.summary.clear(); ev.deps.clear(); ev.edge.clear();
-    ev.spec_hash.clear(); ev.teach.clear(); ev.ev_hash.clear();
+    ev.spec_hash.clear(); ev.compiler_ver.clear(); ev.teach.clear(); ev.ev_hash.clear();
 }
 
 pure fn clamp_weight_milli(x: f32) -> i64 {
@@ -241,6 +243,12 @@ fn sdlc_compute_ev_hash(ev: const SdlcEvent&, out_hex: u8[>..]&) {
         feed_i64_le(h, if ev.auto_cont { 1 } else { 0 });
         feed_i64_le(h, if ev.phase_sync { 1 } else { 0 });
     }
+    // Backward-compatible `53C-REGIMES-EPOCH-IMMUNE` extension: only folded into BLAKE3 when present!
+    if ev.verifier_epoch > 0 || ev.compiler_ver.len > 0 {
+        blake3::update(h, "ve1");
+        feed_i64_le(h, ev.verifier_epoch);
+        cas::feed_len_prefixed(h, ev.compiler_ver[..]);
+    }
     cas::finish_hex(h, out_hex);
 }
 
@@ -265,6 +273,8 @@ fn sdlc_serialize_event(ev: const SdlcEvent&, out: u8[>..]&) {
     if ev.edge.len > 0 { out.append(",\"edge\":"); json::format_string(out, ev.edge[..]); }
     if ev.spec_hash.len > 0 { out.append(",\"spec_hash\":"); json::format_string(out, ev.spec_hash[..]); }
     if ev.mutants != 0 { out.append(",\"mutants\":"); format(out, ev.mutants); }
+    if ev.verifier_epoch > 0 { out.append(",\"verifier_epoch\":"); format(out, ev.verifier_epoch); }
+    if ev.compiler_ver.len > 0 { out.append(",\"compiler_ver\":"); json::format_string(out, ev.compiler_ver[..]); }
     if ev.teach.len > 0 { out.append(",\"teach\":"); json::format_string(out, ev.teach[..]); }
     if ev.has_weights || ev.kind[..] == "CHARTER" {
         format(out, ",\"weights\":[", ev.weights.w_simplicity, ",", ev.weights.w_perf_enabler, ",",
@@ -283,9 +293,9 @@ fn sdlc_parse_event(line: const u8[:], ev: SdlcEvent&) -> bool {
     if tr.len < 2 || tr[0] != '{' { return false; }
     sdlc_reset_event(ev);
     var r = json::reader(tr);
-    var sc: u8[>..] = [];
-    var wi: i64 = 0;
-    var wpi: i64 = 0;
+    var sc:  u8[>..] = [];
+    var wi:  i64     = 0;
+    var wpi: i64     = 0;
     var has_wip = false;
     var bad_arr = false;
     json::each_member(r) { k =>
@@ -306,6 +316,8 @@ fn sdlc_parse_event(line: const u8[:], ev: SdlcEvent&) -> bool {
         else if k == "edge" { sc.clear(); ev.edge.clear(); ev.edge.append(json::read_string(r, sc)); }
         else if k == "spec_hash" { sc.clear(); ev.spec_hash.clear(); ev.spec_hash.append(json::read_string(r, sc)); }
         else if k == "mutants" { ev.mutants = json::read_int(r); }
+        else if k == "verifier_epoch" { ev.verifier_epoch = json::read_int(r); }
+        else if k == "compiler_ver" { sc.clear(); ev.compiler_ver.clear(); ev.compiler_ver.append(json::read_string(r, sc)); }
         else if k == "teach" { sc.clear(); ev.teach.clear(); ev.teach.append(json::read_string(r, sc)); }
         else if k == "ev_hash" { sc.clear(); ev.ev_hash.clear(); ev.ev_hash.append(json::read_string(r, sc)); }
         else if k == "auto_continue" { ev.auto_cont = json::read_bool(r); }
@@ -342,6 +354,7 @@ fn sdlc_parse_event(line: const u8[:], ev: SdlcEvent&) -> bool {
     if ev.id.len == 0 || !is_valid_sdlc_kind(ev.kind[..]) { return false; }
     if ev.status.len > 0 && !is_valid_sdlc_status(ev.status[..]) { return false; }
     if !is_valid_sdlc_edge(ev.edge[..]) { return false; }
+    if ev.verifier_epoch < 0 { return false; }
     // Mandatory cryptographic ev_hash verification (no omission or truncation allowed!).
     if ev.ev_hash.len != 64 { return false; }
     var expect: u8[>..] = [];
@@ -355,6 +368,7 @@ pure fn sdlc_event_admitted(ev: const SdlcEvent&) -> bool {
     if ev.status.len > 0 && !is_valid_sdlc_status(ev.status[..]) { return false; }
     if !is_valid_sdlc_edge(ev.edge[..]) { return false; }
     if !is_valid_sdlc_tier(ev.tier[..]) { return false; }
+    if ev.verifier_epoch < 0 { return false; }
     if ev.kind[..] == "CHARTER" {
         if ev.tier[..] != "user" { return false; }
         if !charter_weights_valid(ev.weights) { return false; }
@@ -381,6 +395,11 @@ struct SdlcEntity {
     verify_actor:  StrSpan = StrSpan {},
     verify_hash:   StrSpan = StrSpan {},
     verify_ok:     bool    = false,
+    verify_hlc:    u64     = 0,
+    verify_epoch:  i64     = 0,
+    verify_cver:   StrSpan = StrSpan {},
+    verify_stale:  bool    = false,
+    stale_cause:   StrSpan = StrSpan {},
     mutants:       i64     = 0,
     rework:        i64     = 0,
     rev:           i64     = 0,
@@ -412,22 +431,22 @@ struct SdlcCharterRev {
 }
 
 root struct SdlcState {
-    pool:              u8[>..]                     = [],
-    events_total:      i64                         = 0,
-    mmr:               gfork_columns::RgCompactMmr = gfork_columns::RgCompactMmr {},
-    mmr_root:          u8[32]                      = [0; 32],
-    entities:          SdlcEntity[>..]             = [],
-    edges:             SdlcEdgeRec[>..]            = [],
-    charter_revs:      SdlcCharterRev[>..]         = [],
-    active_charter:    SdlcCharterRev              = SdlcCharterRev {},
+    pool:           u8[>..]                     = [],
+    events_total:   i64                         = 0,
+    mmr:            gfork_columns::RgCompactMmr = gfork_columns::RgCompactMmr {},
+    mmr_root:       u8[32]                      = [0; 32],
+    entities:       SdlcEntity[>..]             = [],
+    edges:          SdlcEdgeRec[>..]            = [],
+    charter_revs:   SdlcCharterRev[>..]         = [],
+    active_charter: SdlcCharterRev              = SdlcCharterRev {},
     // 3 O(delta) DBSP incremental counters:
-    unverified_done:   i64                         = 0,
-    killed_revival:    i64                         = 0,
-    open_c0_friction:  i64                         = 0,
+    unverified_done:  i64 = 0,
+    killed_revival:   i64 = 0,
+    open_c0_friction: i64 = 0,
     // Live TOC Drum-Buffer-Rope & MVReg counts:
-    wip_claimed:       i64                         = 0,
-    wip_verify_queue:  i64                         = 0,
-    conflict_count:    i64                         = 0,
+    wip_claimed:      i64 = 0,
+    wip_verify_queue: i64 = 0,
+    conflict_count:   i64 = 0,
 }
 
 pure inline fn sdlc_str(st: const SdlcState&, sp: StrSpan) -> const u8[:] {
@@ -500,8 +519,8 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
     let idx = sdlc_find_entity(st, ev.id[..]);
     if idx < 0 {
         let init_st: const u8[:] = if ev.kind[..] == "KILL" {
-                                       if ev.status[..] == "DROPPED" { "DROPPED" } else { "KILLED" }
-                                   } else if ev.status.len > 0 { ev.status[..] }
+            if ev.status[..] == "DROPPED" { "DROPPED" } else { "KILLED" }
+        } else if ev.status.len > 0 { ev.status[..] }
                                    else { "DRAFT" };
         let sh_s: const u8[:] = if ev.spec_hash.len > 0 { ev.spec_hash[..] }
                                 else if ev.kind[..] == "KILL" { "" }
@@ -561,8 +580,8 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
     //   - Otherwise keep EVERY unseen existing head `h != ev.prev && h != eh`, then add `eh`!
     //   - Non-resolve lifecycle events (`IMPL`/`VERIFY`) never silently clear an existing conflict!
     let cur_heads = sdlc_str(st, st.entities[idx].head_hashes);
-    var new_heads: u8[>..] = [];
-    var new_n_heads: i64 = 0;
+    var new_heads:   u8[>..] = [];
+    var new_n_heads: i64     = 0;
     if ev.prev[..] == "*" {
         new_heads.append(eh[..]);
         new_n_heads = 1;
@@ -646,9 +665,16 @@ fn sdlc_apply_event(st: SdlcState&, ev: const SdlcEvent&) {
             st.entities[idx].mutants = ev.mutants;
             if ev.status[..] == "VERIFIED" {
                 st.entities[idx].verify_ok = true;
+                st.entities[idx].verify_hlc = ev.hlc;
+                if ev.verifier_epoch > 0 { st.entities[idx].verify_epoch = ev.verifier_epoch; }
+                if ev.compiler_ver.len > 0 { st.entities[idx].verify_cver = span_put(st.pool, ev.compiler_ver[..]); }
+                st.entities[idx].verify_stale = false;
+                st.entities[idx].stale_cause = StrSpan {};
                 st.entities[idx].status = span_put(st.pool, "VERIFIED");
             } else if ev.status[..] == "REJECTED" {
                 st.entities[idx].verify_ok = false;
+                st.entities[idx].verify_stale = false;
+                st.entities[idx].stale_cause = StrSpan {};
                 st.entities[idx].rework += 1;
                 st.entities[idx].status = span_put(st.pool, "REJECTED");
             }
@@ -698,12 +724,12 @@ var g_sdlc_seq: i64 = 0;
 fn sdlc_emit_inbox(root_dir: const u8[:], ev_in: const SdlcEvent&, out_hash: u8[>..]&) -> bool {
     out_hash.clear();
     var ev = SdlcEvent {
-        v: ev_in.v, rev: ev_in.rev,
-        hlc: if ev_in.hlc > 0 { ev_in.hlc } else { sdlc_now_ms() },
-        mutants: ev_in.mutants, weights: ev_in.weights,
+        v:           ev_in.v, rev: ev_in.rev,
+        hlc:         if ev_in.hlc > 0 { ev_in.hlc } else { sdlc_now_ms() },
+        mutants:     ev_in.mutants, verifier_epoch: ev_in.verifier_epoch, weights: ev_in.weights,
         has_weights: ev_in.has_weights || ev_in.kind[..] == "CHARTER",
-        max_wip: ev_in.max_wip, max_vq: ev_in.max_vq,
-        auto_cont: ev_in.auto_cont, phase_sync: ev_in.phase_sync,
+        max_wip:     ev_in.max_wip, max_vq: ev_in.max_vq,
+        auto_cont:   ev_in.auto_cont, phase_sync: ev_in.phase_sync,
     };
     ev.kind.append(ev_in.kind[..]);
     ev.id.append(ev_in.id[..]);
@@ -718,6 +744,7 @@ fn sdlc_emit_inbox(root_dir: const u8[:], ev_in: const SdlcEvent&, out_hash: u8[
     ev.deps.append(ev_in.deps[..]);
     ev.edge.append(ev_in.edge[..]);
     ev.spec_hash.append(ev_in.spec_hash[..]);
+    ev.compiler_ver.append(ev_in.compiler_ver[..]);
     ev.teach.append(ev_in.teach[..]);
     if !sdlc_event_admitted(ev) { return false; }
     sdlc_compute_ev_hash(ev, ev.ev_hash);
@@ -777,8 +804,8 @@ fn sdlc_flush_inbox(root_dir: const u8[:]) -> i64, bool {
         }
     };
 
-    var delta: u8[>..] = [];
-    var flushed: i64 = 0;
+    var delta:   u8[>..] = [];
+    var flushed: i64     = 0;
     var bad_inbox = false;
     var to_del = csr::CsrBytes {};
     var fbuf: u8[>..] = [];
@@ -811,39 +838,134 @@ fn sdlc_flush_inbox(root_dir: const u8[:]) -> i64, bool {
         var gdir: u8[>..] = [];
         fs::join(gdir, root_dir, ".gfork");
         let _ = fs::make_dirs(gdir[..]);
-        // Race-free O_APPEND: concurrent flushers never clobber each other's events!
-        if !append_file(log_p[..], delta[..]) { return 0, false; }
+        // M1 Dan Luu durability fix: atomic O_APPEND/FILE_APPEND_DATA + fsync + dir-sync BEFORE inbox unlink!
+        if !append_file_sync(log_p[..], delta[..]) { return 0, false; }
     }
     for di in 0..csr::csr_len(to_del) { let _ = delete_file(csr::csr_get(to_del, di)); }
     return flushed, !bad_inbox;
 }
 
-fn sdlc_load_state(root_dir: const u8[:], st: SdlcState&) -> bool {
+fn sdlc_load_state(root_dir: const u8[:], st: SdlcState&, flush_inbox: bool = true) -> bool {
     sdlc_reset_state(st);
-    let _, ok_f = sdlc_flush_inbox(root_dir);
-    if !ok_f { return false; }
-    var log_p: u8[>..] = [];
-    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
-    if !file_exists(log_p[..]) { return true; }
-    var raw: u8[>..] = [];
-    if !read_file(log_p[..], raw) { return false; }
+    if flush_inbox {
+        let _, ok_f = sdlc_flush_inbox(root_dir);
+        if !ok_f { return false; }
+    }
     var seen = dictionary<u64, u8> {};
     var ok_all = true;
     var ev = SdlcEvent {};
-    each_split(raw[..], '\n') { ln =>
-        let tr = trim(ln);
-        if tr.len > 0 {
-            if !sdlc_parse_event(tr, ev) || !sdlc_event_admitted(ev) {
-                ok_all = false;
-            } else {
-                let hk = claim_ledger_fnv1a64(ev.ev_hash[..]);
-                if insert(seen, hk, 1) {
-                    sdlc_apply_event(st, ev);
+    var log_p: u8[>..] = [];
+    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
+    if file_exists(log_p[..]) {
+        var raw: u8[>..] = [];
+        if !read_file(log_p[..], raw) { return false; }
+        each_split(raw[..], '\n') { ln =>
+            let tr = trim(ln);
+            if tr.len > 0 {
+                if !sdlc_parse_event(tr, ev) || !sdlc_event_admitted(ev) {
+                    ok_all = false;
+                } else {
+                    let hk = claim_ledger_fnv1a64(ev.ev_hash[..]);
+                    if insert(seen, hk, 1) {
+                        sdlc_apply_event(st, ev);
+                    }
+                }
+            }
+        };
+    }
+    if !flush_inbox {
+        // Strict 0-write read-only path: replay sorted `.gfork/mem/inbox/*.ev.jsonl` in-memory without touching disk!
+        var inbox_dir: u8[>..] = [];
+        fs::join(inbox_dir, root_dir, ".gfork/mem/inbox");
+        var listing: u8[>..] = [];
+        if is_dir(inbox_dir[..]) && list_dir(inbox_dir[..], listing) {
+            var files = csr::CsrBytes {};
+            each_split(listing[..], '\n') { nm_raw =>
+                let nm = trim(nm_raw);
+                if ends_with(nm, ".ev.jsonl") && find(nm, ".tmp.") < 0 {
+                    let _ = csr::csr_push(files, nm);
+                }
+            };
+            let nfiles = csr::csr_len(files);
+            if nfiles > 0 {
+                var ord: i64[>..] = [];
+                for i in 0..nfiles { ord.push(i); }
+                sort(ord[..]) { a, b => bytes_lt(csr::csr_get(files, a), csr::csr_get(files, b)) };
+                var fbuf: u8[>..] = [];
+                var fp:   u8[>..] = [];
+                for oi in 0..ord.len {
+                    fp.clear();
+                    fs::join(fp, inbox_dir[..], csr::csr_get(files, ord[oi]));
+                    fbuf.clear();
+                    if !read_file(fp[..], fbuf) { ok_all = false; continue; }
+                    each_split(fbuf[..], '\n') { ln =>
+                        let tr = trim(ln);
+                        if tr.len > 0 {
+                            if !sdlc_parse_event(tr, ev) || !sdlc_event_admitted(ev) {
+                                ok_all = false;
+                            } else {
+                                let hk = claim_ledger_fnv1a64(ev.ev_hash[..]);
+                                if insert(seen, hk, 1) {
+                                    sdlc_apply_event(st, ev);
+                                }
+                            }
+                        }
+                    };
                 }
             }
         }
-    };
+    }
+    sdlc_propagate_jtms_stale(st);
     return ok_all;
+}
+
+// `53C-GRAPH-JTMS-V3`: Hoisted BLAKE3-deduped `.gfork/mem/inbox/` FRICTION emitter shared across
+// `sdlc_verify.goose` and `gfork_mem` (replaces duplicate `emit_verif_friction_dedup`).
+fn sdlc_emit_friction_dedup(root_dir: const u8[:], axis: const u8[:], kind: const u8[:],
+                            target: const u8[:], detail: const u8[:], out_id: u8[>..]&) -> bool {
+    out_id.clear();
+    var mat: u8[>..] = [];
+    format(mat, axis, "|", kind, "|", target, "|", detail);
+    let dig = blake3::hash(mat[..]);
+    out_id.append("friction:verif:");
+    binary::append_hex(out_id, dig[..6]);
+    var needle: u8[>..] = [];
+    format(needle, "\"id\":\"", out_id[..], "\"");
+    var log_p: u8[>..] = [];
+    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
+    var raw: u8[>..] = [];
+    if file_exists(log_p[..]) && read_file(log_p[..], raw) && find_bytes(raw[..], needle[..]) >= 0 {
+        return false;
+    }
+    var inbox_d: u8[>..] = [];
+    fs::join(inbox_d, root_dir, ".gfork/mem/inbox");
+    var fl: u8[>..] = [];
+    var dup = false;
+    if list_dir(inbox_d[..], fl) {
+        each_split(fl[..], '\n') { nm_raw =>
+            if !dup {
+                let nm = trim(nm_raw);
+                if ends_with(nm, ".ev.jsonl") {
+                    var fp: u8[>..] = []; fs::join(fp, inbox_d[..], nm);
+                    var fb: u8[>..] = [];
+                    if read_file(fp[..], fb) && find_bytes(fb[..], needle[..]) >= 0 { dup = true; }
+                }
+            }
+        };
+    }
+    if dup { return false; }
+    var ev = SdlcEvent {};
+    ev.kind.append("FRICTION");
+    ev.id.append(out_id[..]);
+    ev.status.append("PROPOSED");
+    ev.actor.append("sdlc_verify");
+    ev.tier.append("verifier");
+    ev.hlc = sdlc_now_ms();
+    format(ev.title, "[", axis, "] ", kind, " on ", target);
+    let cut = utf8_floor_cut(detail, 240);
+    format(ev.summary, kind, " (", axis, ", ", target, "): ", detail[..cut]);
+    var eh: u8[>..] = [];
+    return sdlc_emit_inbox(root_dir, ev, eh);
 }
 
 // ---- Passive Raw Episode Capture (`.gfork/episodes/ep_YYYYMM.jsonl`, O_APPEND, 0 ML, 0.0% tax) ----
@@ -885,6 +1007,237 @@ fn sdlc_append_episode(root_dir: const u8[:], op: const u8[:], req_id: const u8[
     line.append(",\"mmr\":"); json::format_string(line, mmr_hx[..16]);
     line.append("}\n");
     return append_file(ep_p[..], line[..]);
+}
+
+// `54A-0-META-SIGNAL`: Deduped `verify_round`/`mutate_round` signal episode emitter (`<=1` per `(op, req_id, diff_h16, tier, verdict)`).
+// NEVER writes to `.gfork/episodes.roots.jsonl` (preserves canonical 1-PRE/1-POST ticket seals!).
+fn sdlc_append_signal_episode(root_dir: const u8[:], op: const u8[:], req_id: const u8[:],
+                              verdict:  const u8[:], blame_mask: u32, tier: i64,
+                              diff_h16: const u8[:], zstd_bpl: f64, del_ratio: f64,
+                              slab_fns: i64, slab_kc: i64, cone: const u8[:]) -> bool {
+    var ldir: u8[>..] = [];
+    fs::join(ldir, root_dir, ".gfork/local");
+    let _ = fs::make_dirs(ldir[..]);
+    var dlog: u8[>..] = [];
+    fs::join(dlog, ldir[..], "verify_ep_dedup.log");
+    var dkey: u8[>..] = [];
+    format(dkey, op, "|", req_id, "|", diff_h16, "|", tier, "|", verdict, "\n");
+    let dkey_line = dkey[..dkey.len - 1];
+    var prev: u8[>..] = [];
+    if read_file(dlog[..], prev) && prev.len > 0 {
+        var dup = false;
+        each_split(prev[..], '\n') { ln =>
+            if !dup && trim(ln) == dkey_line { dup = true; }
+        };
+        if dup { return false; }
+    }
+    let safe_bpl: f64 = if is_finite(zstd_bpl) { zstd_bpl } else { -1.0 };
+    let safe_dr:  f64 = if is_finite(del_ratio) { clamp(del_ratio, 0.0, 1.0) } else { 0.0 };
+    var ep_dir: u8[>..] = [];
+    fs::join(ep_dir, root_dir, ".gfork/episodes");
+    if !fs::make_dirs(ep_dir[..]) { return false; }
+    let ts = sdlc_now_ms();
+    var ym: u8[>..] = [];
+    yyyymm_from_ms(ts, ym);
+    var ep_p: u8[>..] = [];
+    format(ep_p, ep_dir[..], "/ep_", ym[..], ".jsonl");
+    var line: u8[>..] = [];
+    format(line, "{\"v\":1,\"ts_ms\":", ts, ",\"op\":");
+    json::format_string(line, op);
+    line.append(",\"req_id\":"); json::format_string(line, req_id);
+    line.append(",\"verdict\":"); json::format_string(line, verdict);
+    format(line, ",\"steer_tier\":0,\"blame_mask\":", blame_mask, ",\"tier\":", tier, ",\"diff_h16\":");
+    json::format_string(line, diff_h16);
+    line.append(",\"zstd_bpl\":"); json::format_number(line, safe_bpl);
+    line.append(",\"del_ratio\":"); json::format_number(line, safe_dr);
+    format(line, ",\"slab_fns\":", slab_fns, ",\"slab_kc\":", slab_kc, ",\"cone\":");
+    json::format_string(line, cone);
+    line.append("}\n");
+    if !append_file(ep_p[..], line[..]) { return false; }
+    // Cap dedup log at 64 KiB so it never grows unbounded.
+    if prev.len > 65536 {
+        let cut_off = prev.len - 32768;
+        let nl = find_byte(prev[cut_off..], '\n');
+        var trimmed: u8[>..] = [];
+        if nl >= 0 { trimmed.append(prev[cut_off + nl + 1..]); }
+        if trimmed.len > 0 && trimmed[trimmed.len - 1] != '\n' { trimmed.push('\n'); }
+        trimmed.append(dkey[..]);
+        let _ = write_file_atomic(dlog[..], trimmed[..]);
+    } else if prev.len > 0 && prev[prev.len - 1] != '\n' {
+        var padded: u8[>..] = [];
+        padded.push('\n');
+        padded.append(dkey[..]);
+        let _ = append_file(dlog[..], padded[..]);
+    } else {
+        let _ = append_file(dlog[..], dkey[..]);
+    }
+    return true;
+}
+
+// `54A-0-META-SIGNAL`: Inbox-safe `<2 KiB` `.gfork/local/locks.cache` for `<2 ms` `PreToolUse` locked-cone checks!
+root struct SdlcLocksSnapshot {
+    pool:   u8[>..]      = [],
+    id:     StrSpan[>..] = [],
+    status: StrSpan[>..] = [],
+    actor:  StrSpan[>..] = [],
+    cone:   StrSpan[>..] = [],
+}
+
+fn sdlc_locks_str(ls: const SdlcLocksSnapshot&, sp: StrSpan) -> const u8[:] {
+    if sp.len <= 0 || sp.off < 0 || sp.off + sp.len > ls.pool.len { return ""; }
+    return ls.pool[sp.off..sp.off + sp.len];
+}
+
+fn sdlc_locks_clear(ls: SdlcLocksSnapshot&) {
+    ls.pool.clear();
+    ls.id.clear();
+    ls.status.clear();
+    ls.actor.clear();
+    ls.cone.clear();
+}
+
+fn sdlc_locks_intern(ls: SdlcLocksSnapshot&, s: const u8[:]) -> StrSpan {
+    let off = ls.pool.len as! i32;
+    ls.pool.append(s);
+    return StrSpan { off: off, len: s.len as! i32 };
+}
+
+fn sdlc_inbox_is_empty(root_dir: const u8[:]) -> bool {
+    var idir: u8[>..] = [];
+    fs::join(idir, root_dir, ".gfork/mem/inbox");
+    if !is_dir(idir[..]) { return true; }
+    var listing: u8[>..] = [];
+    if !list_dir(idir[..], listing) { return false; } // fail-closed!
+    var empty = true;
+    each_split(listing[..], '\n') { nm_raw =>
+        if empty {
+            let nm = trim(nm_raw);
+            if ends_with(nm, ".ev.jsonl") { empty = false; }
+        }
+    };
+    return empty;
+}
+
+fn sdlc_tail_blake3_hex16(log_p: const u8[:], sz: i64, out_hex: u8[>..]&) -> bool {
+    out_hex.clear();
+    if sz <= 0 {
+        out_hex.append("0000000000000000");
+        return true;
+    }
+    let off = max(0, sz - 4096);
+    let len = sz - off;
+    var tail_buf: u8[>..] = [];
+    if read_file(log_p, off, len, tail_buf) != len { return false; }
+    let dig = blake3::hash(tail_buf[..]);
+    var hx: u8[>..] = [];
+    blake3::to_hex(dig, hx);
+    if hx.len < 16 { return false; }
+    out_hex.append(hx[..16]);
+    return true;
+}
+
+pure fn has_cache_delim(s: const u8[:]) -> bool {
+    return find_byte(s, '\t') >= 0 || find_byte(s, '\n') >= 0 || find_byte(s, '\r') >= 0;
+}
+
+fn sdlc_load_locked_cones_cached(root_dir: const u8[:], out: SdlcLocksSnapshot&, out_hit: bool&) -> bool {
+    sdlc_locks_clear(out);
+    out_hit = false;
+    var log_p: u8[>..] = [];
+    fs::join(log_p, root_dir, ".gfork/sdlc.jsonl");
+    let inbox_empty0 = sdlc_inbox_is_empty(root_dir);
+    var sz: i64 = 0; var mt: i64 = 0; var kd: u8 = 0;
+    let has_log0 = stat_raw(log_p[..], sz, mt, kd) && kd == 1;
+    if !has_log0 && inbox_empty0 { return true; }
+
+    var cache_p: u8[>..] = [];
+    fs::join(cache_p, root_dir, ".gfork/local/locks.cache");
+    var tail_hx: u8[>..] = [];
+    if has_log0 && inbox_empty0 && sdlc_tail_blake3_hex16(log_p[..], sz, tail_hx) {
+        var cbuf: u8[>..] = [];
+        if read_file(cache_p[..], cbuf) && cbuf.len > 0 && cbuf.len < 2048 {
+            var expect_hdr: u8[>..] = [];
+            format(expect_hdr, "v1\t", sz, "\t", mt, "\t", tail_hx[..]);
+            let nl0 = find_byte(cbuf[..], '\n');
+            if nl0 > 0 && cbuf[..nl0] == expect_hdr[..] {
+                var parse_ok = true;
+                var pos = nl0 + 1;
+                while pos < cbuf.len {
+                    let rel_nl = find_byte(cbuf[pos..], '\n');
+                    if rel_nl < 0 { parse_ok = false; break; }
+                    let eol = pos + rel_nl;
+                    let ln = cbuf[pos..eol];
+                    pos = eol + 1;
+                    if ln.len == 0 { parse_ok = false; break; }
+                    let t1 = find_byte(ln, '\t');
+                    if t1 <= 0 || t1 + 1 >= ln.len { parse_ok = false; break; }
+                    let t2r = find_byte(ln[t1 + 1..], '\t');
+                    if t2r <= 0 { parse_ok = false; break; }
+                    let t2 = t1 + 1 + t2r;
+                    let st_s = ln[t1 + 1..t2];
+                    if st_s != "CLAIMED" && st_s != "IMPL_SUBMITTED" { parse_ok = false; break; }
+                    let t3r = find_byte(ln[t2 + 1..], '\t');
+                    if t3r < 0 { parse_ok = false; break; }
+                    let t3 = t2 + 1 + t3r;
+                    out.id.push(sdlc_locks_intern(out, ln[..t1]));
+                    out.status.push(sdlc_locks_intern(out, st_s));
+                    out.actor.push(sdlc_locks_intern(out, ln[t2 + 1..t3]));
+                    out.cone.push(sdlc_locks_intern(out, ln[t3 + 1..]));
+                }
+                if parse_ok {
+                    out_hit = true;
+                    return true;
+                }
+                sdlc_locks_clear(out);
+            }
+        }
+    }
+
+    // Cache miss or non-empty inbox: seqlock double-check around `sdlc_load_state` (flushes inbox!) so a concurrent
+    // writer cannot stamp a newer `V2` header onto older `V1` locks!
+    let _, ok_f = sdlc_flush_inbox(root_dir);
+    var sz1:      i64     = 0; var mt1: i64 = 0; var kd1: u8 = 0;
+    var tail_hx1: u8[>..] = [];
+    let ok_pre = ok_f && stat_raw(log_p[..], sz1, mt1, kd1) && kd1 == 1 &&
+                 sdlc_tail_blake3_hex16(log_p[..], sz1, tail_hx1);
+    var st = SdlcState {};
+    if !sdlc_load_state(root_dir, st) { return false; }
+    var sz2:      i64     = 0; var mt2: i64 = 0; var kd2: u8 = 0;
+    var tail_hx2: u8[>..] = [];
+    var can_write = ok_pre && stat_raw(log_p[..], sz2, mt2, kd2) && kd2 == 1 &&
+                    sz1 == sz2 && mt1 == mt2 &&
+                    sdlc_inbox_is_empty(root_dir) && sdlc_tail_blake3_hex16(log_p[..], sz2, tail_hx2) &&
+                    tail_hx1[..] == tail_hx2[..];
+    var wbuf: u8[>..] = [];
+    if can_write { format(wbuf, "v1\t", sz2, "\t", mt2, "\t", tail_hx2[..], "\n"); }
+    for e in st.entities {
+        if sdlc_str(st, e.kind) != "REQ" { continue; }
+        let es = sdlc_str(st, e.status);
+        if es != "CLAIMED" && es != "IMPL_SUBMITTED" { continue; }
+        let eid = sdlc_str(st, e.id);
+        let eact = sdlc_str(st, e.impl_actor);
+        let ec = sdlc_str(st, e.cone);
+        out.id.push(sdlc_locks_intern(out, eid));
+        out.status.push(sdlc_locks_intern(out, es));
+        out.actor.push(sdlc_locks_intern(out, eact));
+        out.cone.push(sdlc_locks_intern(out, ec));
+        if can_write {
+            if eid.len == 0 || has_cache_delim(eid) || has_cache_delim(eact) || has_cache_delim(ec) {
+                can_write = false;
+            } else {
+                format(wbuf, eid, "\t", es, "\t", eact, "\t", ec, "\n");
+            }
+        }
+    }
+    if can_write && wbuf.len > 0 && wbuf.len < 2048 {
+        var ldir: u8[>..] = [];
+        fs::join(ldir, root_dir, ".gfork/local");
+        let _ = fs::make_dirs(ldir[..]);
+        let _ = write_file_atomic(cache_p[..], wbuf[..]);
+    } else if file_exists(cache_p[..]) {
+        let _ = delete_file(cache_p[..]);
+    }
+    return true;
 }
 
 // ---- AGENTS.md User-Prose Hash Sync & Role-Sliced CHARTER Injection (<= 195 tokens) ----
@@ -934,7 +1287,7 @@ fn sdlc_format_charter_slice(st: const SdlcState&, role: const u8[:], agents_hx:
         tmp.append("  ethos: DX 95/5; synergy/fusion; no bench-tricking; remote_exp=auto-for-metal; 0 kw/0 new stdlib; apply/drop (revivable); run till queue empty.\n");
     }
     if role == "researcher" {
-        tmp.append("  role[researcher]: 3-Spectre Trio + Judge-Call hunting synergy/fusion/emergent-features/supersession/revivals (remote_exp=auto-for-metal); NEVER touch locked cones; emit numbered apply/drop Decision Card; overlap-guarded apply.\n");
+        tmp.append("  role[researcher]: 3-Spectre+Judge (synergy/fusion/supersede/revive, remote_exp=auto-for-metal); NEVER touch locked cones; 4-Tag(Seam:sym@file, Reuse/Del<=8f/600ch, Fail-closed, Hazard); apply/drop Card.\n");
     } else if role == "verifier" {
         tmp.append("  role[verifier]: independent (verifier!=impl), fresh spec_hash/charter_hash, 0 mutants, 0 unwired islands, Layer-0 frozen, emit GEPA blame bits on reject.\n");
     } else {
@@ -986,29 +1339,360 @@ fn sdlc_priority_score(st: const SdlcState&, e: const SdlcEntity&, w: CharterWei
     return sc;
 }
 
+// ---- `53C-GRAPH-JTMS-V3`: Canonical CSR JTMS-Lite (Transitive Deps, Cycle Rejection, STALE Receipt Propagation & `sdlc_explain`) ----
+
+fn sdlc_build_dep_csr(st: const SdlcState&, g: csr::CsrSlice<u32>&, gs: csr::GraphScratch&) -> bool {
+    let n = st.entities.len;
+    if n <= 0 {
+        csr::slice_clear(g);
+        return false;
+    }
+    var src: u32[>..] = [];
+    var dst: u32[>..] = [];
+    for i in 0..n {
+        let deps = sdlc_str(st, st.entities[i].deps);
+        if deps.len == 0 { continue; }
+        each_split(deps, ',') { d_raw =>
+            let d = trim(d_raw);
+            if d.len > 0 {
+                let di = sdlc_find_entity(st, d);
+                if di >= 0 {
+                    src.push(i as! u32);
+                    dst.push(di as! u32);
+                }
+            }
+        };
+    }
+    return csr::csr_build_directed(g, gs, n, src[..], dst[..]);
+}
+
+// Automatically marks downstream unmerged `VERIFIED` receipts `STALE` whenever an upstream dependency
+// was `KILLED`/`DROPPED` or modified (`hlc > verify_hlc`), or when the active `CHARTER` bumped past `verify_hlc`.
+fn sdlc_propagate_jtms_stale(st: SdlcState&) {
+    let n = st.entities.len;
+    if n <= 0 { return; }
+    for i in 0..n {
+        st.entities[i].verify_stale = false;
+        st.entities[i].stale_cause = StrSpan {};
+    }
+    var g = csr::CsrSlice<u32> {};
+    var rev = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    if !sdlc_build_dep_csr(st, g, gs) { return; }
+    csr::csr_transpose(g, rev, gs);
+    let empty_stop: u8[>..] = [];
+    var cone:  u32[>..] = [];
+    var seeds: u32[1]   = [0];
+    for u in 0..n {
+        let ust = sdlc_str(st, st.entities[u].status);
+        let u_killed = ust == "KILLED" || ust == "DROPPED";
+        let u_hlc = st.entities[u].hlc;
+        if !u_killed && u_hlc == 0 { continue; }
+        seeds[0] = u as! u32;
+        csr::csr_bfs_cone(rev, gs, seeds[..], empty_stop[..], cone);
+        for wi_u in cone {
+            let w = wi_u as i64;
+            if w == u || w < 0 || w >= n { continue; }
+            let wst = sdlc_str(st, st.entities[w].status);
+            if wst != "VERIFIED" || !st.entities[w].verify_ok { continue; }
+            let stale_by_hlc = st.entities[w].verify_hlc > 0 && u_hlc > st.entities[w].verify_hlc;
+            if u_killed || stale_by_hlc {
+                if !st.entities[w].verify_stale {
+                    st.entities[w].verify_stale = true;
+                    st.entities[w].stale_cause = st.entities[u].id;
+                }
+            }
+        }
+    }
+    let ch_hlc = st.active_charter.hlc;
+    if ch_hlc > 0 {
+        var ch_span = StrSpan {};
+        var ch_interned = false;
+        for w in 0..n {
+            let wst = sdlc_str(st, st.entities[w].status);
+            if wst == "VERIFIED" && st.entities[w].verify_ok && !st.entities[w].verify_stale &&
+               st.entities[w].verify_hlc > 0 && ch_hlc > st.entities[w].verify_hlc {
+                if !ch_interned {
+                    ch_span = span_put(st.pool, "CHARTER");
+                    ch_interned = true;
+                }
+                st.entities[w].verify_stale = true;
+                st.entities[w].stale_cause = ch_span;
+            }
+        }
+    }
+}
+
+// Helper: checks if vertex `u` lies in a directed cycle in `g` (SCC size > 1 or self-loop).
+fn sdlc_csr_node_in_cycle(g: const csr::CsrSlice<u32>&, comp_id: const u32[:], comp_sizes: const u32[:], u: i64) -> bool {
+    if u < 0 || u >= comp_id.len { return false; }
+    let cid = comp_id[u] as i64;
+    if cid >= 0 && cid < comp_sizes.len && comp_sizes[cid] > 1 { return true; }
+    let lo = g.offs[u];
+    let hi = g.offs[u + 1];
+    for ei in lo..hi {
+        if g.data[ei] == (u as! u32) { return true; }
+    }
+    return false;
+}
+
+// Finds the exact shortest directed cycle `start -> v1 -> ... -> start` in `g` (P0-1: handles both self-loops and multi-node cycles!).
+fn sdlc_find_node_cycle(g: const csr::CsrSlice<u32>&, gs: csr::GraphScratch&, start: i64, cyc_out: u32[>..]&) -> bool {
+    cyc_out.clear();
+    let n = csr::slice_len(g);
+    if start < 0 || start >= n { return false; }
+    csr::scratch_next_gen(gs, n);
+    let gen = gs.gen;
+    let nu = n as! u32;
+    let su = start as! u32;
+    gs.queue.clear();
+    let s_lo = g.offs[start];
+    let s_hi = g.offs[start + 1];
+    for ei in s_lo..s_hi {
+        let v = g.data[ei];
+        if v == su {
+            cyc_out.push(su);
+            cyc_out.push(su);
+            return true;
+        }
+        if v < nu && gs.vis[v] != gen {
+            gs.vis[v] = gen;
+            gs.parent[v] = -1; // direct out-neighbor of `start`
+            gs.queue.push(v);
+        }
+    }
+    var qh: i64 = 0;
+    while qh < gs.queue.len {
+        let u = gs.queue[qh];
+        qh += 1;
+        let lo = g.offs[u];
+        let hi = g.offs[u + 1];
+        for ei in lo..hi {
+            let w = g.data[ei];
+            if w == su {
+                var rev: u32[>..] = [];
+                var cur: i64      = u;
+                while cur >= 0 {
+                    rev.push(cur as! u32);
+                    cur = gs.parent[cur];
+                }
+                cyc_out.push(su);
+                var ri = rev.len - 1;
+                while ri >= 0 {
+                    cyc_out.push(rev[ri]);
+                    ri -= 1;
+                }
+                cyc_out.push(su);
+                return true;
+            }
+            if w < nu && gs.vis[w] != gen {
+                gs.vis[w] = gen;
+                gs.parent[w] = u as! i32;
+                gs.queue.push(w);
+            }
+        }
+    }
+    return false;
+}
+
+// Helper: checks if entity `e_idx`'s `deps` CSV references any unknown/unregistered entity ID (`P1-3` fail-closed).
+fn sdlc_first_missing_dep(st: const SdlcState&, deps_csv: const u8[:], missing_out: u8[>..]&) -> bool {
+    missing_out.clear();
+    if deps_csv.len == 0 { return false; }
+    var found_miss = false;
+    each_split(deps_csv, ',') { d_raw =>
+        if !found_miss {
+            let d = trim(d_raw);
+            if d.len > 0 && sdlc_find_entity(st, d) < 0 {
+                missing_out.append(d);
+                found_miss = true;
+            }
+        }
+    };
+    return found_miss;
+}
+
+fn sdlc_entity_deps_satisfied_csr(st: const SdlcState&, g: const csr::CsrSlice<u32>&,
+                                  gs: csr::GraphScratch&, comp_id: const u32[:],
+                                  comp_sizes: const u32[:], ent_idx: i64) -> bool {
+    if ent_idx < 0 || ent_idx >= st.entities.len { return false; }
+    let deps_csv = sdlc_str(st, st.entities[ent_idx].deps);
+    if deps_csv.len == 0 { return true; }
+    var miss: u8[>..] = [];
+    if sdlc_first_missing_dep(st, deps_csv, miss) { return false; }
+    if sdlc_csr_node_in_cycle(g, comp_id, comp_sizes, ent_idx) { return false; }
+    // Closed-milestone firewall: every direct dep `v` must be `MERGED` and cycle-free (`O(deg)`).
+    // Already-`MERGED` stages shield downstream phases from historical `DROPPED` deps of closed stages.
+    let lo = g.offs[ent_idx];
+    let hi = g.offs[ent_idx + 1];
+    for ei in lo..hi {
+        let vi = g.data[ei] as i64;
+        if vi == ent_idx || vi < 0 || vi >= st.entities.len { return false; }
+        if sdlc_str(st, st.entities[vi].status) != "MERGED" { return false; }
+        if sdlc_csr_node_in_cycle(g, comp_id, comp_sizes, vi) { return false; }
+    }
+    return true;
+}
+
+// Transitive CSR JTMS dependency check: rejects unmet transitive deps, unknown deps, KILLED/DROPPED blockers, and cycles!
 fn sdlc_deps_satisfied(st: const SdlcState&, deps_csv: const u8[:]) -> bool {
     if deps_csv.len == 0 { return true; }
-    var ok = true;
+    var seeds: u32[>..] = [];
+    var has_missing = false;
     each_split(deps_csv, ',') { d_raw =>
         let d = trim(d_raw);
         if d.len > 0 {
             let di = sdlc_find_entity(st, d);
-            if di >= 0 && sdlc_str(st, st.entities[di].status) != "MERGED" { ok = false; }
+            if di >= 0 { seeds.push(di as! u32); } else { has_missing = true; }
         }
     };
-    return ok;
+    if has_missing { return false; }
+    if seeds.len == 0 { return true; }
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    if !sdlc_build_dep_csr(st, g, gs) { return true; }
+    var cone: u32[>..] = [];
+    let empty_stop: u8[>..] = [];
+    csr::csr_bfs_cone(g, gs, seeds[..], empty_stop[..], cone);
+    var comp_id:    u32[>..] = [];
+    var comp_sizes: u32[>..] = [];
+    let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes);
+    var miss: u8[>..] = [];
+    for vi_u in cone {
+        let vi = vi_u as i64;
+        if sdlc_str(st, st.entities[vi].status) != "MERGED" { return false; }
+        if sdlc_csr_node_in_cycle(g, comp_id[..], comp_sizes[..], vi) { return false; }
+        if sdlc_first_missing_dep(st, sdlc_str(st, st.entities[vi].deps), miss) { return false; }
+    }
+    return true;
+}
+
+fn sdlc_entity_deps_satisfied(st: const SdlcState&, ent_idx: i64) -> bool {
+    if ent_idx < 0 || ent_idx >= st.entities.len { return false; }
+    let deps_csv = sdlc_str(st, st.entities[ent_idx].deps);
+    if deps_csv.len == 0 { return true; }
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    if !sdlc_build_dep_csr(st, g, gs) { return false; }
+    var comp_id:    u32[>..] = [];
+    var comp_sizes: u32[>..] = [];
+    let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes);
+    return sdlc_entity_deps_satisfied_csr(st, g, gs, comp_id[..], comp_sizes[..], ent_idx);
+}
+
+// Emits a minimal 1-line JTMS justification/blocker chain (`CYCLE` | `KILLED_BLOCKER` | `MISSING_DEP` | `BLOCKED` | `STALE_VERIFY` | `OK`).
+fn sdlc_explain(st: const SdlcState&, id: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    let idx = sdlc_find_entity(st, id);
+    if idx < 0 { return false; }
+    let n = st.entities.len;
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    if sdlc_build_dep_csr(st, g, gs) {
+        var comp_id:    u32[>..] = [];
+        var comp_sizes: u32[>..] = [];
+        let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes);
+        var cyc: u32[>..] = [];
+        // 1. Direct cycle containing `idx` (P0-1: exact elementary cycle `X -> Y -> X`!).
+        if sdlc_csr_node_in_cycle(g, comp_id[..], comp_sizes[..], idx) {
+            out.append("CYCLE: ");
+            if sdlc_find_node_cycle(g, gs, idx, cyc) && cyc.len > 0 {
+                for ci in 0..cyc.len {
+                    if ci > 0 { out.append(" -> "); }
+                    out.append(sdlc_str(st, st.entities[cyc[ci] as i64].id));
+                }
+            } else {
+                format(out, id, " -> ", id);
+            }
+            return true;
+        }
+        // 2. Indirect reachable cycle `idx -> ... -> c0 -> ... -> c0` (P0-2: 1:1 parity with `sdlc_entity_deps_satisfied`!).
+        var is_cyc:   u8[>..] = []; is_cyc.resize(n, 0);
+        var is_kill:  u8[>..] = []; is_kill.resize(n, 0);
+        var is_unmet: u8[>..] = []; is_unmet.resize(n, 0);
+        var is_miss:  u8[>..] = []; is_miss.resize(n, 0);
+        var mtmp:     u8[>..] = [];
+        for i in 0..n {
+            if sdlc_first_missing_dep(st, sdlc_str(st, st.entities[i].deps), mtmp) { is_miss[i] = 1; }
+            if i == idx { continue; }
+            if sdlc_csr_node_in_cycle(g, comp_id[..], comp_sizes[..], i) { is_cyc[i] = 1; }
+            let es = sdlc_str(st, st.entities[i].status);
+            if es == "KILLED" || es == "DROPPED" { is_kill[i] = 1; }
+            if es != "MERGED" { is_unmet[i] = 1; }
+        }
+        var path: u32[>..] = [];
+        if csr::csr_bfs_shortest(g, gs, idx as! u32, is_kill[..], path, false) && path.len > 0 {
+            out.append("KILLED_BLOCKER: ");
+            for pi in 0..path.len {
+                if pi > 0 { out.append(" -> "); }
+                out.append(sdlc_str(st, st.entities[path[pi] as i64].id));
+            }
+            let last = path[path.len - 1] as i64;
+            format(out, " [", sdlc_str(st, st.entities[last].status), "]");
+            return true;
+        }
+        if csr::csr_bfs_shortest(g, gs, idx as! u32, is_cyc[..], path, false) && path.len > 0 {
+            out.append("CYCLE: ");
+            for pi in 0..path.len {
+                if pi > 0 { out.append(" -> "); }
+                out.append(sdlc_str(st, st.entities[path[pi] as i64].id));
+            }
+            let entry = path[path.len - 1] as i64;
+            if sdlc_find_node_cycle(g, gs, entry, cyc) && cyc.len > 1 {
+                for ci in 1..cyc.len {
+                    out.append(" -> ");
+                    out.append(sdlc_str(st, st.entities[cyc[ci] as i64].id));
+                }
+            }
+            return true;
+        }
+        if csr::csr_bfs_shortest(g, gs, idx as! u32, is_miss[..], path, true) && path.len > 0 {
+            out.append("MISSING_DEP: ");
+            for pi in 0..path.len {
+                if pi > 0 { out.append(" -> "); }
+                out.append(sdlc_str(st, st.entities[path[pi] as i64].id));
+            }
+            let last = path[path.len - 1] as i64;
+            let _ = sdlc_first_missing_dep(st, sdlc_str(st, st.entities[last].deps), mtmp);
+            format(out, " -> ", mtmp[..], " [UNKNOWN]");
+            return true;
+        }
+        if csr::csr_bfs_shortest(g, gs, idx as! u32, is_unmet[..], path, false) && path.len > 0 {
+            out.append("BLOCKED: ");
+            for pi in 0..path.len {
+                if pi > 0 { out.append(" -> "); }
+                out.append(sdlc_str(st, st.entities[path[pi] as i64].id));
+            }
+            let last = path[path.len - 1] as i64;
+            format(out, " [", sdlc_str(st, st.entities[last].status), "]");
+            return true;
+        }
+    }
+    if st.entities[idx].verify_stale {
+        format(out, "STALE_VERIFY: ", id, " (upstream ", sdlc_str(st, st.entities[idx].stale_cause), " updated)");
+        return true;
+    }
+    format(out, "OK: ", id, " [", sdlc_str(st, st.entities[idx].status), "] (deps satisfied)");
+    return true;
 }
 
 fn sdlc_pick_next_contracted(st: const SdlcState&) -> i64 {
-    var best_i: i64 = -1;
+    var best_i:  i64 = -1;
     var best_sc: f64 = -1.0e9;
+    // P1-2: Build dep CSR + Tarjan SCC ONCE before candidate loop (eliminates O(C * N * E) rebuilds!).
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    let has_g = sdlc_build_dep_csr(st, g, gs);
+    var comp_id:    u32[>..] = [];
+    var comp_sizes: u32[>..] = [];
+    if has_g { let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes); }
     for i in 0..st.entities.len {
         let e = st.entities[i];
         if sdlc_str(st, e.kind) != "REQ" { continue; }
         let es = sdlc_str(st, e.status);
         if es != "CONTRACTED" && es != "REJECTED" { continue; }
         if e.n_heads > 1 { continue; }
-        if !sdlc_deps_satisfied(st, sdlc_str(st, e.deps)) { continue; }
+        if has_g && !sdlc_entity_deps_satisfied_csr(st, g, gs, comp_id[..], comp_sizes[..], i) { continue; }
         let sc = sdlc_priority_score(st, e, st.active_charter.weights);
         if sc > best_sc {
             best_sc = sc;
@@ -1126,12 +1810,861 @@ fn sdlc_plan_render(root_dir: const u8[:], st: const SdlcState&, out_file: const
     return write_file_atomic(dst[..], rendered[..]);
 }
 
+// ---- `54A-AUTO-SYNERGY-RADAR`: Layer-A Automatic 98/2 Synergy, Revival & `DEADLOCK_DEP` Radar ----
+// Zero ML, zero C++, zero new stdlib, zero `.gfork/sdlc.jsonl` schema breaks!
+
+const SDLC_PRIM_NAMES: (const u8[:])[24] = [
+    "zstd", "pac", "csr", "tarjan", "linearize", "trace_ir",
+    "endive", "imdp", "choicetape", "policybdd", "gftbl", "egraph",
+    "gpu_bfs", "io_ring", "avx2", "blake3", "z3", "tla",
+    "vopr", "memstore", "unslop", "overlay", "bce", "tcc",
+];
+
+const SDLC_BLOOM_STOPWORDS: (const u8[:])[14] = [
+    "goose", "stdlib", "packages", "tools", "gfork", "phase", "verify",
+    "design", "research", "using", "check", "tests", "stage", "ticket",
+];
+
+pure fn sdlc_ascii_lo(c: u8) -> u8 {
+    return if c >= 'A' && c <= 'Z' { c + 32 } else { c };
+}
+
+pure fn sdlc_is_word_ch(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+pure fn sdlc_is_stopword(tok_lo: const u8[:]) -> bool {
+    for sw in SDLC_BLOOM_STOPWORDS {
+        if tok_lo == sw { return true; }
+    }
+    return false;
+}
+
+// Case-insensitive word-boundary ASCII match (avoids `"pac"` matching `"space"` or `"bce"` matching `"abce"`).
+pure fn sdlc_contains_word_ci(hay: const u8[:], needle_lo: const u8[:]) -> bool {
+    if needle_lo.len == 0 || hay.len < needle_lo.len { return false; }
+    let lim = hay.len - needle_lo.len;
+    for i in 0..(lim + 1) {
+        if i > 0 && sdlc_is_word_ch(hay[i - 1]) { continue; }
+        let end_i = i + needle_lo.len;
+        if end_i < hay.len && sdlc_is_word_ch(hay[end_i]) { continue; }
+        var ok = true;
+        for j in 0..needle_lo.len {
+            if sdlc_ascii_lo(hay[i + j]) != needle_lo[j] { ok = false; break; }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+pure fn sdlc_prim_mask(cone: const u8[:], title: const u8[:], summary: const u8[:]) -> u64 {
+    var m: u64 = 0;
+    for bi in 0..24 {
+        let p = SDLC_PRIM_NAMES[bi];
+        if sdlc_contains_word_ci(cone, p) || sdlc_contains_word_ci(title, p) || sdlc_contains_word_ci(summary, p) {
+            m |= (1 as u64) << (bi as! u64);
+        }
+    }
+    return m;
+}
+
+fn sdlc_bloom_add_tokens(bf: SymbolSpillBloom&, text: const u8[:]) {
+    var i:   i64     = 0;
+    var tok: u8[>..] = [];
+    while i < text.len {
+        while i < text.len && !sdlc_is_word_ch(text[i]) { i += 1; }
+        let s = i;
+        while i < text.len && sdlc_is_word_ch(text[i]) { i += 1; }
+        let n = i - s;
+        if n >= 5 && n <= 48 {
+            tok.clear();
+            for k in s..i { tok.push(sdlc_ascii_lo(text[k])); }
+            if !sdlc_is_stopword(tok[..]) { spill_bloom_insert(bf, tok[..]); }
+        }
+    }
+}
+
+// Deduplicated bloom token overlap (filters repo stopwords & counts each matching token at most once!).
+fn sdlc_bloom_overlap(bf: const SymbolSpillBloom&, text: const u8[:]) -> i64 {
+    if bf.inserted == 0 || bf.saturated { return 0; }
+    var hits:   i64     = 0;
+    var seen_h: u64[8]  = [0; 8];
+    var i:      i64     = 0;
+    var tok:    u8[>..] = [];
+    while i < text.len && hits < 8 {
+        while i < text.len && !sdlc_is_word_ch(text[i]) { i += 1; }
+        let s = i;
+        while i < text.len && sdlc_is_word_ch(text[i]) { i += 1; }
+        let n = i - s;
+        if n >= 5 && n <= 48 {
+            tok.clear();
+            for k in s..i { tok.push(sdlc_ascii_lo(text[k])); }
+            if !sdlc_is_stopword(tok[..]) && spill_bloom_may_contain(bf, tok[..]) {
+                let h = fnv1a_64(tok[..]);
+                var dup = false;
+                for si in 0..hits { if seen_h[si] == h { dup = true; break; } }
+                if !dup {
+                    seen_h[hits] = h;
+                    hits += 1;
+                }
+            }
+        }
+    }
+    return hits;
+}
+
+// Target kind for exact 1-hop import scoping: 1=stdlib, 2=package, 3=local_dir.
+fn sdlc_cone_target_spec(tok_norm: const u8[:], pkg_out: u8[>..]&, mod_out: u8[>..]&, dir_out: u8[>..]&) -> i64 {
+    pkg_out.clear(); mod_out.clear(); dir_out.clear();
+    if tok_norm.len == 0 { return 0; }
+    var body = tok_norm;
+    let is_goose = ends_with(body, ".goose");
+    if is_goose { body = body[..body.len - 6]; }
+    if starts_with(body, "stdlib/") {
+        let rest = body[7..];
+        let sl = find_byte(rest, '/');
+        if sl >= 0 {
+            pkg_out.append(rest[..sl]);
+            if is_goose { mod_out.append(rest[sl + 1..]); }
+        } else if is_goose {
+            mod_out.append(rest);
+        } else {
+            pkg_out.append(rest);
+        }
+        return 1;
+    }
+    if starts_with(body, "packages/") {
+        let rest = body[9..];
+        let sl = find_byte(rest, '/');
+        if sl >= 0 {
+            pkg_out.append(rest[..sl]);
+            format(dir_out, "packages/", rest[..sl], "/");
+            let tail = rest[sl + 1..];
+            if find_byte(tail, '/') < 0 && is_goose { mod_out.append(tail); }
+        } else if !is_goose {
+            pkg_out.append(rest);
+            format(dir_out, "packages/", rest, "/");
+        }
+        return if pkg_out.len > 0 { 2 } else { 0 };
+    }
+    if is_goose {
+        let b = fs::base(body);
+        if b.len > 0 {
+            mod_out.append(b);
+            let d = fs::dir(tok_norm);
+            if d.len > 0 && d != "." { format(dir_out, d, "/"); }
+            return 3;
+        }
+    }
+    return 0;
+}
+
+// Extracts top-40-line `import ...;` items ONCE per `.goose` file (8 KiB range read), properly stripping `/* ... */` and `//`.
+fn sdlc_extract_file_imports(file_path: const u8[:], out_imps: csr::CsrBytes&) {
+    csr::csr_clear(out_imps);
+    var raw: u8[>..] = [];
+    if read_file(file_path, 0, 8192, raw) < 0 { return; }
+    var pos:        i64 = 0;
+    var lines_read: i64 = 0;
+    var in_block_c = false;
+    var clean: u8[>..] = [];
+    while pos < raw.len && lines_read < 40 {
+        let nl = find_byte(raw[pos..], '\n');
+        let end_p = if nl >= 0 { pos + nl } else { raw.len };
+        let line = raw[pos..end_p];
+        pos = if nl >= 0 { end_p + 1 } else { raw.len };
+        lines_read += 1;
+        clean.clear();
+        var i: i64 = 0;
+        while i < line.len {
+            if in_block_c {
+                if i + 1 < line.len && line[i] == '*' && line[i + 1] == '/' {
+                    in_block_c = false;
+                    i += 2;
+                    clean.push(' ');
+                } else {
+                    i += 1;
+                }
+            } else if i + 1 < line.len && line[i] == '/' && line[i + 1] == '/' {
+                break;
+            } else if i + 1 < line.len && line[i] == '/' && line[i + 1] == '*' {
+                in_block_c = true;
+                i += 2;
+            } else {
+                clean.push(line[i]);
+                i += 1;
+            }
+        }
+        let ln = trim(clean[..]);
+        if !starts_with(ln, "import ") && !starts_with(ln, "import\t") { continue; }
+        var rest = trim(ln[7..]);
+        let semi = find_byte(rest, ';');
+        if semi >= 0 { rest = rest[..semi]; }
+        each_split(rest, ',') { item_raw =>
+            var it = trim(item_raw);
+            let sp = find_byte(it, ' ');
+            if sp >= 0 { it = trim(it[..sp]); }
+            let tb = find_byte(it, '\t');
+            if tb >= 0 { it = trim(it[..tb]); }
+            while starts_with(it, ".") { it = it[1..]; }
+            if it.len > 0 { let _ = csr::csr_push(out_imps, it); }
+        };
+    }
+}
+
+fn sdlc_imports_match_target(src_norm: const u8[:], imps: const csr::CsrBytes&,
+                             kind: i64, pkg: const u8[:], mod_name: const u8[:], dir_pref: const u8[:]) -> bool {
+    if kind == 0 || csr::csr_len(imps) == 0 { return false; }
+    var fq: u8[>..] = [];
+    if pkg.len > 0 && mod_name.len > 0 { format(fq, pkg, ".", mod_name); }
+    let same_pkg = dir_pref.len > 0 && starts_with(src_norm, dir_pref);
+    let same_dir = if dir_pref.len > 0 {
+        starts_with(src_norm, dir_pref) && find_byte(src_norm[dir_pref.len..], '/') < 0
+    } else {
+        find_byte(src_norm, '/') < 0
+    };
+    for ii in 0..csr::csr_len(imps) {
+        let it = csr::csr_get(imps, ii);
+        if kind == 1 {
+            // stdlib: exact `mod` or `pkg.mod` (NEVER cross-package bare match!)
+            if fq.len > 0 { if it == fq[..] { return true; } }
+            else if mod_name.len > 0 { if it == mod_name { return true; } }
+            else if pkg.len > 0 { if it == pkg || (starts_with(it, pkg) && it.len > pkg.len && it[pkg.len] == '.') { return true; } }
+        } else if kind == 2 {
+            // package: `pkg.mod`, `pkg`, or bare `mod` ONLY from inside `packages/<pkg>/`!
+            if fq.len > 0 {
+                if it == fq[..] || it == pkg || (same_pkg && it == mod_name) { return true; }
+            } else if pkg.len > 0 {
+                if it == pkg || (starts_with(it, pkg) && it.len > pkg.len && it[pkg.len] == '.') { return true; }
+            }
+        } else if kind == 3 {
+            // non-stdlib local file: bare `mod` ONLY from same directory!
+            if same_dir && it == mod_name { return true; }
+        }
+    }
+    return false;
+}
+
+// `54A-SPEC-HYGIENE-PULSE`: 0%-FP cone path existence check (accepts existing files/dirs OR new files whose
+// immediate parent dir exists, e.g. brand-new `test/phase54a_*_verify.goose`; enforces only when `root_dir` has a source tree).
+fn sdlc_repo_has_source_tree(root_dir: const u8[:]) -> bool {
+    var p: u8[>..] = [];
+    let roots: (const u8[:])[6] = [".git", "src", "stdlib", "packages", "tools", "test"];
+    for r in roots {
+        p.clear(); fs::join(p, root_dir, r);
+        if is_dir(p[..]) || file_exists(p[..]) { return true; }
+    }
+    return false;
+}
+
+fn sdlc_check_cone_paths_exist(root_dir: const u8[:], cone: const u8[:], err_out: u8[>..]&) -> bool {
+    if cone.len == 0 { return true; }
+    let enforce_fs = sdlc_repo_has_source_tree(root_dir);
+    var ok_all = true;
+    var tok:   u8[>..] = [];
+    var full:  u8[>..] = [];
+    var pfull: u8[>..] = [];
+    each_split(cone, ',') { raw =>
+        if ok_all {
+            let t = trim(raw);
+            if t.len > 0 {
+                if fs::is_abs_path(t) || (t.len >= 2 && t[1] == ':') {
+                    format(err_out, "invalid cone path '", t, "' (absolute/drive path disallowed); ");
+                    ok_all = false;
+                } else {
+                    sdlc_norm_cone_tok(t, tok);
+                    if tok.len == 0 {
+                        // Ignore empty trailing slash
+                    } else if tok[..] == ".." || starts_with(tok[..], "../") ||
+                              ends_with(tok[..], "/..") || find(tok[..], "/../") >= 0 {
+                        format(err_out, "invalid cone path '", tok[..], "' (path traversal disallowed); ");
+                        ok_all = false;
+                    } else if enforce_fs {
+                        full.clear(); fs::join(full, root_dir, tok[..]);
+                        if !file_exists(full[..]) && !is_dir(full[..]) {
+                            let pdir = fs::dir(tok[..]);
+                            var parent_ok = false;
+                            if pdir.len == 0 || pdir == "." {
+                                parent_ok = is_dir(root_dir);
+                            } else {
+                                pfull.clear(); fs::join(pfull, root_dir, pdir);
+                                parent_ok = is_dir(pfull[..]);
+                            }
+                            if !parent_ok {
+                                format(err_out, "invalid cone path '", tok[..], "' (neither path nor parent '", pdir, "' exists); ");
+                                ok_all = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    return ok_all;
+}
+
+pure fn sdlc_count_word_plus(s: const u8[:]) -> i64 {
+    var cnt: i64 = 0;
+    var i:   i64 = 0;
+    while i + 4 <= s.len {
+        if s[i] == 'P' && s[i + 1] == 'L' && s[i + 2] == 'U' && s[i + 3] == 'S' {
+            let l_ok = i == 0 || !sdlc_is_word_ch(s[i - 1]);
+            let r_ok = i + 4 == s.len || !sdlc_is_word_ch(s[i + 4]);
+            if l_ok && r_ok { cnt += 1; i += 4; continue; }
+        }
+        i += 1;
+    }
+    return cnt;
+}
+
+pure fn sdlc_has_sym_at_file(s: const u8[:]) -> bool {
+    for i in 1..(s.len - 1) {
+        if s[i] == '@' && sdlc_is_word_ch(s[i - 1]) && sdlc_is_word_ch(s[i + 1]) { return true; }
+    }
+    return false;
+}
+
+// Strictly 0%-blocking 4-Tag Spec Hygiene & mega-cone/summary split advisory (`54A-SPEC-HYGIENE-PULSE`).
+fn sdlc_append_spec_hygiene(id: const u8[:], cone: const u8[:], summary: const u8[:], out_buf: u8[>..]&) {
+    var n_files: i64     = 0;
+    var tok:     u8[>..] = [];
+    each_split(cone, ',') { raw =>
+        sdlc_norm_cone_tok(raw, tok);
+        if tok.len > 0 { n_files += 1; }
+    };
+    let plus_cnt = sdlc_count_word_plus(summary);
+    if n_files > 8 || summary.len > 600 || plus_cnt >= 3 {
+        format(out_buf, "CONE_SPLIT_HINT(", id, ":");
+        if n_files > 8 { format(out_buf, " files=", n_files, ">8"); }
+        if summary.len > 600 { format(out_buf, " len=", summary.len, ">600"); }
+        if plus_cnt >= 3 { format(out_buf, " PLUS=", plus_cnt, ">=3"); }
+        out_buf.append("); ");
+    }
+    let has_seam = find(summary, "Seam:") >= 0 || find(summary, "seam:") >= 0 ||
+                   (summary.len >= 3 && sdlc_has_sym_at_file(summary));
+    let has_fc = find(summary, "Fail-closed:") >= 0 || find(summary, "fail-closed") >= 0 ||
+                 find(summary, "Fail-Closed") >= 0;
+    let has_haz = find(summary, "Hazard:") >= 0 || find(summary, "hazard") >= 0 || find(summary, "mutant") >= 0;
+    if !has_seam || !has_fc || !has_haz {
+        format(out_buf, "SPEC_HYGIENE(", id, ": missing ");
+        var first = true;
+        if !has_seam { out_buf.append("Seam"); first = false; }
+        if !has_fc { if !first { out_buf.push('/'); } out_buf.append("Fail-closed"); first = false; }
+        if !has_haz { if !first { out_buf.push('/'); } out_buf.append("Hazard"); }
+        out_buf.append("); ");
+    }
+}
+
+// Reuses `sdlc_cone_target_spec` + `sdlc_extract_file_imports` + `sdlc_imports_match_target` to list
+// `test/*.goose` files importing any module in `cone` (0 syscalls for C++/docs cones!).
+fn sdlc_append_blast_tests(root_dir: const u8[:], cone: const u8[:], out_buf: u8[>..]&) -> i64 {
+    if cone.len == 0 { return 0; }
+    var t_kinds: i64[>..] = [];
+    var t_pkgs = csr::CsrBytes {};
+    var t_mods = csr::CsrBytes {};
+    var t_dirs = csr::CsrBytes {};
+    var tn:     u8[>..] = [];
+    var tpkg:   u8[>..] = [];
+    var tmod:   u8[>..] = [];
+    var tdir_t: u8[>..] = [];
+    each_split(cone, ',') { raw =>
+        sdlc_norm_cone_tok(raw, tn);
+        if tn.len > 0 {
+            let tk = sdlc_cone_target_spec(tn[..], tpkg, tmod, tdir_t);
+            if tk > 0 {
+                t_kinds.push(tk);
+                let _ = csr::csr_push(t_pkgs, tpkg[..]);
+                let _ = csr::csr_push(t_mods, tmod[..]);
+                let _ = csr::csr_push(t_dirs, tdir_t[..]);
+            }
+        }
+    };
+    if t_kinds.len == 0 { return 0; }
+    var tdir: u8[>..] = [];
+    fs::join(tdir, root_dir, "test");
+    if !is_dir(tdir[..]) { return 0; }
+    var listing: u8[>..] = [];
+    if !list_dir(tdir[..], listing) { return 0; }
+    var tests = csr::CsrBytes {};
+    each_split(listing[..], '\n') { nm_raw =>
+        let nm = trim(nm_raw);
+        if ends_with(nm, ".goose") { let _ = csr::csr_push(tests, nm); }
+    };
+    let nt = csr::csr_len(tests);
+    if nt == 0 { return 0; }
+    var hits:  i64     = 0;
+    var rel:   u8[>..] = [];
+    var spath: u8[>..] = [];
+    var imps = csr::CsrBytes {};
+    // `list_dir` returns bytewise-sorted entries; iterate in reverse to surface newest `phase54*`/`phase53*` suites first!
+    var k = nt - 1;
+    while k >= 0 {
+        let nm = csr::csr_get(tests, k);
+        k -= 1;
+        rel.clear();
+        format(rel, "test/", nm);
+        if sdlc_cones_overlap(rel[..], cone) { continue; }
+        spath.clear();
+        fs::join(spath, root_dir, rel[..]);
+        sdlc_extract_file_imports(spath[..], imps);
+        if csr::csr_len(imps) == 0 { continue; }
+        var matched = false;
+        for ti in 0..t_kinds.len {
+            if sdlc_imports_match_target(rel[..], imps, t_kinds[ti], csr::csr_get(t_pkgs, ti),
+                                         csr::csr_get(t_mods, ti), csr::csr_get(t_dirs, ti)) {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            if hits == 0 { out_buf.append("BLAST_TESTS: "); }
+            else if hits < 6 { out_buf.append(", "); }
+            if hits < 6 { out_buf.append(rel[..]); }
+            hits += 1;
+        }
+    }
+    if hits > 6 { format(out_buf, " (+", hits - 6, " more)"); }
+    return hits;
+}
+
+// 100%-exact 1-hop import edge detector across disjoint cones (parses each source `.goose` file ONCE!).
+fn sdlc_cone_imports_target(root_dir: const u8[:], src_cone: const u8[:], target_cone: const u8[:]) -> bool {
+    if src_cone.len == 0 || target_cone.len == 0 { return false; }
+    var hit = false;
+    var sn:    u8[>..] = [];
+    var spath: u8[>..] = [];
+    var tn:    u8[>..] = [];
+    var tpkg:  u8[>..] = [];
+    var tmod:  u8[>..] = [];
+    var tdir:  u8[>..] = [];
+    var imps = csr::CsrBytes {};
+    each_split(src_cone, ',') { s_raw =>
+        if !hit {
+            sdlc_norm_cone_tok(s_raw, sn);
+            if sn.len > 0 && ends_with(sn[..], ".goose") {
+                spath.clear();
+                fs::join(spath, root_dir, sn[..]);
+                if file_exists(spath[..]) {
+                    sdlc_extract_file_imports(spath[..], imps);
+                    if csr::csr_len(imps) > 0 {
+                        each_split(target_cone, ',') { t_raw =>
+                            if !hit {
+                                sdlc_norm_cone_tok(t_raw, tn);
+                                if tn.len > 0 && tn[..] != sn[..] {
+                                    let tk = sdlc_cone_target_spec(tn[..], tpkg, tmod, tdir);
+                                    if sdlc_imports_match_target(sn[..], imps, tk, tpkg[..], tmod[..], tdir[..]) {
+                                        hit = true;
+                                    }
+                                }
+                            }
+                        };
+                    }
+                }
+            }
+        }
+    };
+    return hit;
+}
+
+// Returns true iff normalized token `sub` is equal to or strictly inside directory token `sup`.
+fn sdlc_cone_tok_within(sub_raw: const u8[:], sup_raw: const u8[:]) -> bool {
+    var a: u8[>..] = [];
+    var b: u8[>..] = [];
+    sdlc_norm_cone_tok(sub_raw, a);
+    sdlc_norm_cone_tok(sup_raw, b);
+    if a.len == 0 || b.len == 0 { return false; }
+    if a[..] == b[..] { return true; }
+    return b.len < a.len && starts_with(a[..], b[..]) && a[b.len] == '/';
+}
+
+// Irreflexive strict cone subset: every non-empty normalized token of `sub_cone` lies within `sup_cone`,
+// AND `sup_cone` has at least one non-empty normalized token not covered by `sub_cone`.
+fn sdlc_cone_strict_subset(sub_cone: const u8[:], sup_cone: const u8[:]) -> bool {
+    if sub_cone.len == 0 || sup_cone.len == 0 { return false; }
+    var sub_cnt: i64 = 0;
+    var all_covered = true;
+    var na: u8[>..] = [];
+    var nb: u8[>..] = [];
+    each_split(sub_cone, ',') { a_raw =>
+        sdlc_norm_cone_tok(a_raw, na);
+        if na.len > 0 {
+            sub_cnt += 1;
+            var cov = false;
+            each_split(sup_cone, ',') { b_raw =>
+                sdlc_norm_cone_tok(b_raw, nb);
+                if nb.len > 0 && sdlc_cone_tok_within(na[..], nb[..]) { cov = true; }
+            };
+            if !cov { all_covered = false; }
+        }
+    };
+    if sub_cnt == 0 || !all_covered { return false; }
+    var extra_sup = false;
+    each_split(sup_cone, ',') { b_raw =>
+        if !extra_sup {
+            sdlc_norm_cone_tok(b_raw, nb);
+            if nb.len > 0 {
+                var rev_cov = false;
+                each_split(sub_cone, ',') { a_raw =>
+                    sdlc_norm_cone_tok(a_raw, na);
+                    if na.len > 0 && sdlc_cone_tok_within(nb[..], na[..]) { rev_cov = true; }
+                };
+                if !rev_cov { extra_sup = true; }
+            }
+        }
+    };
+    return extra_sup;
+}
+
+pure fn sdlc_is_active_req_status(st_s: const u8[:]) -> bool {
+    return st_s == "CONTRACTED" || st_s == "REJECTED" || st_s == "CLAIMED" ||
+           st_s == "IMPL_SUBMITTED" || st_s == "VERIFIED";
+}
+
+fn sdlc_top3_insert(idxs: i64[3]&, scores: i64[3]&, idx: i64, sc: i64) {
+    for slot in 0..3 {
+        if sc > scores[slot] {
+            var k = 2;
+            while k > slot {
+                scores[k] = scores[k - 1];
+                idxs[k] = idxs[k - 1];
+                k -= 1;
+            }
+            scores[slot] = sc;
+            idxs[slot] = idx;
+            return;
+        }
+    }
+}
+
+fn sdlc_append_id_list(st: const SdlcState&, idxs: const i64[3]&, sep: const u8[:], out_buf: u8[>..]&) {
+    for slot in 0..3 {
+        if idxs[slot] < 0 { break; }
+        if slot > 0 { out_buf.append(sep); }
+        out_buf.append(sdlc_str(st, st.entities[idxs[slot]].id));
+    }
+}
+
+// Single multi-source `O(V+E)` BFS on transposed dep CSR (stops at `MERGED` firewall nodes!).
+// When `only_seed >= 0`, checks only active tickets transitively depending on `only_seed` (for `sdlc_drop`).
+fn sdlc_find_deadlocked_deps_ex(st: const SdlcState&, only_seed: i64,
+                                out_ids: csr::CsrBytes&, out_causes: csr::CsrBytes&) -> i64 {
+    csr::csr_clear(out_ids);
+    csr::csr_clear(out_causes);
+    let n = st.entities.len;
+    if n <= 0 { return 0; }
+    var g = csr::CsrSlice<u32> {};
+    var rev = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    if !sdlc_build_dep_csr(st, g, gs) { return 0; }
+    csr::csr_transpose(g, rev, gs);
+    var stop_merged: u8[>..] = [];
+    stop_merged.resize(n, 0);
+    var seeds: u32[>..] = [];
+    if only_seed >= 0 && only_seed < n {
+        seeds.push(only_seed as! u32);
+    }
+    for i in 0..n {
+        let ist = sdlc_str(st, st.entities[i].status);
+        if ist == "MERGED" { stop_merged[i] = 1; }
+        else if only_seed < 0 && (ist == "DROPPED" || ist == "KILLED") { seeds.push(i as! u32); }
+    }
+    if seeds.len == 0 { return 0; }
+    var cone: u32[>..] = [];
+    csr::csr_bfs_cone(rev, gs, seeds[..], stop_merged[..], cone);
+    var total: i64 = 0;
+    for wi_u in cone {
+        let w = wi_u as i64;
+        if w < 0 || w >= n || gs.parent[w] < 0 { continue; } // skip root seeds themselves
+        if sdlc_str(st, st.entities[w].kind) != "REQ" { continue; }
+        if !sdlc_is_active_req_status(sdlc_str(st, st.entities[w].status)) { continue; }
+        var root = w;
+        var steps: i64 = 0;
+        while gs.parent[root] >= 0 && steps < n {
+            root = gs.parent[root];
+            steps += 1;
+        }
+        let _ = csr::csr_push(out_ids, sdlc_str(st, st.entities[w].id));
+        let _ = csr::csr_push(out_causes, sdlc_str(st, st.entities[root].id));
+        total += 1;
+    }
+    return total;
+}
+
+fn sdlc_find_deadlocked_deps(st: const SdlcState&, out_ids: csr::CsrBytes&, out_causes: csr::CsrBytes&) -> i64 {
+    return sdlc_find_deadlocked_deps_ex(st, -1, out_ids, out_causes);
+}
+
+fn sdlc_drop_deadlock_warn(st: const SdlcState&, target_idx: i64, warn_out: u8[>..]&) -> i64 {
+    warn_out.clear();
+    var ids = csr::CsrBytes {};
+    var causes = csr::CsrBytes {};
+    let cnt = sdlc_find_deadlocked_deps_ex(st, target_idx, ids, causes);
+    if cnt <= 0 { return 0; }
+    format(warn_out, "DEADLOCK_DEP_WARNING: dropping ", sdlc_str(st, st.entities[target_idx].id),
+           " deadlocks active ticket(s): ");
+    let show = min(cnt, 5);
+    for i in 0..show {
+        if i > 0 { warn_out.append(", "); }
+        warn_out.append(csr::csr_get(ids, i));
+    }
+    if cnt > 5 { format(warn_out, " (+", cnt - 5, " more)"); }
+    return cnt;
+}
+
+// Shared downstream leverage / revival scorer (hoists cheap cone/prim checks before file I/O!).
+fn sdlc_score_synergy_edge(root_dir: const u8[:], base_cone: const u8[:], base_pm: u64,
+                           cand_cone: const u8[:], cand_pm: u64,
+                           bf: const SymbolSpillBloom&, cand_title: const u8[:], is_revive: bool) -> i64 {
+    var sc: i64 = popcount(base_pm & cand_pm) * 15;
+    if sdlc_cones_overlap(base_cone, cand_cone) {
+        sc += 50;
+    } else if sdlc_cone_imports_target(root_dir, cand_cone, base_cone) {
+        sc += if is_revive { 40 } else { 45 };
+    } else if !is_revive && sdlc_cone_imports_target(root_dir, base_cone, cand_cone) {
+        sc += 30;
+    }
+    if is_revive {
+        sc += (sdlc_bloom_overlap(bf, cand_cone) + sdlc_bloom_overlap(bf, cand_title)) * 5;
+    }
+    return sc;
+}
+
+// Emits compact non-blocking `SYNERGY_CONE`, `SYNERGY_PRIM`, `SUPERSEDE_HINT`, & `REVIVE_HINT` for `target_idx`.
+fn sdlc_append_synergy_hints(root_dir: const u8[:], st: const SdlcState&, target_idx: i64, out_buf: u8[>..]&) {
+    if target_idx < 0 || target_idx >= st.entities.len { return; }
+    let te = st.entities[target_idx];
+    let tid = sdlc_str(st, te.id);
+    let tcone = sdlc_str(st, te.cone);
+    let ttitle = sdlc_str(st, te.title);
+    let tsum = sdlc_str(st, te.summary);
+    let tpm = sdlc_prim_mask(tcone, ttitle, tsum);
+    var tbf = SymbolSpillBloom {};
+    sdlc_bloom_add_tokens(tbf, tcone);
+    sdlc_bloom_add_tokens(tbf, ttitle);
+    sdlc_bloom_add_tokens(tbf, tsum);
+
+    var syn_cnt:  i64    = 0;
+    var rev_idxs: i64[3] = [-1, -1, -1];
+    var rev_sc:   i64[3] = [0, 0, 0];
+    for oi in 0..st.entities.len {
+        if oi == target_idx { continue; }
+        let oe = st.entities[oi];
+        let ost = sdlc_str(st, oe.status);
+        let is_act = sdlc_str(st, oe.kind) == "REQ" && sdlc_is_active_req_status(ost);
+        let is_drop = ost == "DROPPED";
+        if !is_act && !is_drop { continue; }
+        let oid = sdlc_str(st, oe.id);
+        let ocone = sdlc_str(st, oe.cone);
+        let otitle = sdlc_str(st, oe.title);
+        let osum = sdlc_str(st, oe.summary);
+        let opm: u64 = if tpm != 0 { sdlc_prim_mask(ocone, otitle, osum) } else { 0 };
+        let pm_bits = popcount(tpm & opm);
+        if is_act && syn_cnt < 4 {
+            let sub_o = sdlc_cone_strict_subset(ocone, tcone);
+            let sub_t = !sub_o && sdlc_cone_strict_subset(tcone, ocone);
+            if sub_o || sub_t {
+                format(out_buf, "SUPERSEDE_HINT(", if sub_o { oid } else { tid }, " subset-of ",
+                       if sub_o { tid } else { oid }, "); ");
+                syn_cnt += 1;
+            } else if sdlc_cones_overlap(tcone, ocone) ||
+                      sdlc_cone_imports_target(root_dir, tcone, ocone) ||
+                      sdlc_cone_imports_target(root_dir, ocone, tcone) {
+                format(out_buf, "SYNERGY_CONE(", tid, "<->", oid, "); ");
+                syn_cnt += 1;
+            } else if pm_bits >= 2 || (pm_bits >= 1 && (sdlc_bloom_overlap(tbf, otitle) + sdlc_bloom_overlap(tbf, osum)) >= 2) {
+                format(out_buf, "SYNERGY_PRIM(", tid, "<->", oid, " prim=", pm_bits, "); ");
+                syn_cnt += 1;
+            }
+        } else if is_drop {
+            let sc = sdlc_score_synergy_edge(root_dir, tcone, tpm, ocone, opm, tbf, otitle, true);
+            if sc >= 15 { sdlc_top3_insert(rev_idxs, rev_sc, oi, sc); }
+        }
+    }
+    if rev_idxs[0] >= 0 {
+        out_buf.append("REVIVE_HINT(");
+        sdlc_append_id_list(st, rev_idxs, ",", out_buf);
+        out_buf.append("); ");
+    }
+}
+
+// Post-merge radar: emits `UNBLOCKED:`, `LEVERAGE:` (top-3 active downstream consumers), & `REVIVE_CANDIDATES:` (top-3 DROPPED).
+fn sdlc_format_merge_radar(root_dir: const u8[:], st: const SdlcState&, merged_idx: i64, out_buf: u8[>..]&) {
+    out_buf.clear();
+    let n = st.entities.len;
+    if merged_idx < 0 || merged_idx >= n { return; }
+    let me = st.entities[merged_idx];
+    let mid = sdlc_str(st, me.id);
+    let mcone = sdlc_str(st, me.cone);
+    let mtitle = sdlc_str(st, me.title);
+    let msum = sdlc_str(st, me.summary);
+    let mpm = sdlc_prim_mask(mcone, mtitle, msum);
+    var mbf = SymbolSpillBloom {};
+    sdlc_bloom_add_tokens(mbf, mcone);
+    sdlc_bloom_add_tokens(mbf, mtitle);
+    sdlc_bloom_add_tokens(mbf, msum);
+
+    // 1. UNBLOCKED: active CONTRACTED tickets that depended on `mid` and now have 100% satisfied deps!
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    let has_g = sdlc_build_dep_csr(st, g, gs);
+    var comp_id:    u32[>..] = [];
+    var comp_sizes: u32[>..] = [];
+    if has_g { let _ = csr::csr_tarjan_scc(g, gs, comp_id, comp_sizes); }
+    var unb_cnt:  i64    = 0;
+    var lev_idxs: i64[3] = [-1, -1, -1];
+    var lev_sc:   i64[3] = [0, 0, 0];
+    var rev_idxs: i64[3] = [-1, -1, -1];
+    var rev_sc:   i64[3] = [0, 0, 0];
+    for i in 0..n {
+        if i == merged_idx { continue; }
+        let e = st.entities[i];
+        let ek = sdlc_str(st, e.kind);
+        let es = sdlc_str(st, e.status);
+        let is_act = ek == "REQ" && sdlc_is_active_req_status(es);
+        let is_drop = es == "DROPPED";
+        if !is_act && !is_drop { continue; }
+        if es == "CONTRACTED" && is_act && sdlc_csv_contains(sdlc_str(st, e.deps), mid) {
+            let sat = if has_g { sdlc_entity_deps_satisfied_csr(st, g, gs, comp_id[..], comp_sizes[..], i) } else { true };
+            if sat {
+                if unb_cnt == 0 { out_buf.append("  UNBLOCKED: "); }
+                else if unb_cnt < 5 { out_buf.append(", "); }
+                if unb_cnt < 5 { out_buf.append(sdlc_str(st, e.id)); }
+                unb_cnt += 1;
+            }
+        }
+        let econe = sdlc_str(st, e.cone);
+        let etitle = sdlc_str(st, e.title);
+        let epm: u64 = if mpm != 0 { sdlc_prim_mask(econe, etitle, sdlc_str(st, e.summary)) } else { 0 };
+        let sc = sdlc_score_synergy_edge(root_dir, mcone, mpm, econe, epm, mbf, etitle, is_drop);
+        if is_act && sc >= 20 { sdlc_top3_insert(lev_idxs, lev_sc, i, sc); }
+        else if is_drop && sc >= 15 { sdlc_top3_insert(rev_idxs, rev_sc, i, sc); }
+    }
+    if unb_cnt > 5 { format(out_buf, " (+", unb_cnt - 5, ")"); }
+    if unb_cnt > 0 { out_buf.push('\n'); }
+    if lev_idxs[0] >= 0 {
+        out_buf.append("  LEVERAGE: ");
+        sdlc_append_id_list(st, lev_idxs, ", ", out_buf);
+        out_buf.push('\n');
+    }
+    if rev_idxs[0] >= 0 {
+        out_buf.append("  REVIVE_CANDIDATES: ");
+        sdlc_append_id_list(st, rev_idxs, ", ", out_buf);
+        out_buf.push('\n');
+    }
+}
+
+// Compact wake radar: strictly `<= 3` lines & `<= 45` tok (keeps `gmem wake` inside `<= 512` tok budget!).
+fn sdlc_format_wake_radar(root_dir: const u8[:], st: const SdlcState&, role: const u8[:],
+                          next_idx: i64, out_buf: u8[>..]&) -> i64 {
+    out_buf.clear();
+    var lines: i64 = 0;
+    // Line 1 (if any): DEADLOCK_DEP count
+    var dl_ids = csr::CsrBytes {};
+    var dl_causes = csr::CsrBytes {};
+    let n_dl = sdlc_find_deadlocked_deps(st, dl_ids, dl_causes);
+    if n_dl > 0 && lines < 3 {
+        format(out_buf, "  DEADLOCK_DEP: ", n_dl, " blocked (", csr::csr_get(dl_ids, 0), "<-", csr::csr_get(dl_causes, 0), ")\n");
+        lines += 1;
+    }
+    // Line 2: Implementor `LEVERAGE:` for `next_idx` (top-3 active downstream consumers)
+    if next_idx >= 0 && next_idx < st.entities.len && lines < 3 {
+        let ne = st.entities[next_idx];
+        let ncone = sdlc_str(st, ne.cone);
+        let npm = sdlc_prim_mask(ncone, sdlc_str(st, ne.title), sdlc_str(st, ne.summary));
+        let empty_bf = SymbolSpillBloom {};
+        var l_ids: i64[3] = [-1, -1, -1];
+        var l_sc:  i64[3] = [0, 0, 0];
+        for i in 0..st.entities.len {
+            if i == next_idx { continue; }
+            let e = st.entities[i];
+            if sdlc_str(st, e.kind) != "REQ" || !sdlc_is_active_req_status(sdlc_str(st, e.status)) { continue; }
+            let econe = sdlc_str(st, e.cone);
+            let epm: u64 = if npm != 0 { sdlc_prim_mask(econe, sdlc_str(st, e.title), sdlc_str(st, e.summary)) } else { 0 };
+            let sc = sdlc_score_synergy_edge(root_dir, ncone, npm, econe, epm, empty_bf, "", false);
+            if sc >= 20 { sdlc_top3_insert(l_ids, l_sc, i, sc); }
+        }
+        if l_ids[0] >= 0 {
+            out_buf.append("  LEVERAGE: ");
+            sdlc_append_id_list(st, l_ids, ", ", out_buf);
+            out_buf.push('\n');
+            lines += 1;
+        }
+    }
+    // Line 3 (researcher): top active cross-pillar synergy pair, falling back to top DROPPED revive candidate
+    if role == "researcher" && lines < 3 {
+        var best_a:    i64      = -1; var best_b: i64 = -1; var best_sc: i64 = 0;
+        var act_idxs:  i64[>..] = [];
+        var act_pms:   u64[>..] = [];
+        var merged_pm: u64      = 0;
+        for i in 0..st.entities.len {
+            let e = st.entities[i];
+            let es = sdlc_str(st, e.status);
+            if sdlc_str(st, e.kind) == "REQ" && sdlc_is_active_req_status(es) {
+                act_idxs.push(i);
+                act_pms.push(sdlc_prim_mask(sdlc_str(st, e.cone), sdlc_str(st, e.title), sdlc_str(st, e.summary)));
+            } else if es == "MERGED" {
+                merged_pm |= sdlc_prim_mask(sdlc_str(st, e.cone), sdlc_str(st, e.title), "");
+            }
+        }
+        let lim = min(act_idxs.len, 64);
+        for a in 0..lim {
+            for b in (a + 1)..lim {
+                let pb = popcount(act_pms[a] & act_pms[b]);
+                if pb >= 2 && pb > best_sc {
+                    best_sc = pb; best_a = act_idxs[a]; best_b = act_idxs[b];
+                }
+            }
+        }
+        if best_a >= 0 && best_b >= 0 {
+            format(out_buf, "  SYNERGY: ", sdlc_str(st, st.entities[best_a].id), "<->",
+                   sdlc_str(st, st.entities[best_b].id), " (prim=", best_sc, ")\n");
+            lines += 1;
+        } else if merged_pm != 0 {
+            var r_ids: i64[3] = [-1, -1, -1];
+            var r_sc:  i64[3] = [0, 0, 0];
+            for i in 0..st.entities.len {
+                let e = st.entities[i];
+                if sdlc_str(st, e.status) != "DROPPED" { continue; }
+                let pb = popcount(merged_pm & sdlc_prim_mask(sdlc_str(st, e.cone), sdlc_str(st, e.title), sdlc_str(st, e.summary)));
+                if pb >= 2 { sdlc_top3_insert(r_ids, r_sc, i, pb); }
+            }
+            if r_ids[0] >= 0 {
+                out_buf.append("  REVIVE: ");
+                sdlc_append_id_list(st, r_ids, ", ", out_buf);
+                out_buf.push('\n');
+                lines += 1;
+            }
+        }
+    }
+    // Hard cap <= 180 bytes (~45 tokens) so wake budget is NEVER breached.
+    if out_buf.len > 180 {
+        let cut = utf8_floor_cut(out_buf[..], 176);
+        out_buf.resize(cut, 0);
+        out_buf.append("...\n");
+    }
+    return (out_buf.len + 3) / 4;
+}
+
 fn sdlc_plan_check(root_dir: const u8[:], st: const SdlcState&, plan_file: const u8[:],
                    err_out: u8[>..]&) -> bool {
     err_out.clear();
     if st.unverified_done > 0 { format(err_out, "unverified_done=", st.unverified_done); return false; }
     if st.killed_revival > 0 { format(err_out, "killed_revival=", st.killed_revival); return false; }
     if st.conflict_count > 0 { format(err_out, "unresolved MVReg conflicts=", st.conflict_count); return false; }
+    var dl_ids = csr::CsrBytes {};
+    var dl_causes = csr::CsrBytes {};
+    let n_dl = sdlc_find_deadlocked_deps(st, dl_ids, dl_causes);
+    if n_dl > 0 {
+        format(err_out, "DEADLOCK_DEP count=", n_dl, " (");
+        let show_n = min(n_dl, 4);
+        for di in 0..show_n {
+            if di > 0 { err_out.append(", "); }
+            format(err_out, csr::csr_get(dl_ids, di), "<-", csr::csr_get(dl_causes, di));
+        }
+        if n_dl > show_n { format(err_out, ", +", n_dl - show_n, " more"); }
+        err_out.push(')');
+        return false;
+    }
     var files_to_check = csr::CsrBytes {};
     if plan_file.len > 0 {
         let _ = csr::csr_push(files_to_check, plan_file);
@@ -1143,7 +2676,7 @@ fn sdlc_plan_check(root_dir: const u8[:], st: const SdlcState&, plan_file: const
         var vp: u8[>..] = []; fs::join(vp, root_dir, ".gfork/local/sdlc_plan_view.md");
         if file_exists(vp[..]) { let _ = csr::csr_push(files_to_check, vp[..]); }
     }
-    var raw: u8[>..] = [];
+    var raw:  u8[>..] = [];
     var uerr: u8[>..] = [];
     for fi in 0..csr::csr_len(files_to_check) {
         let f = csr::csr_get(files_to_check, fi);
@@ -1267,7 +2800,7 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
         return false;
     }
     let tier_s: const u8[:] = if is_human { "user" } else { "draft" };
-    let act_s: const u8[:] = if actor.len > 0 { actor } else if is_human { "human" } else { "agent" };
+    let act_s:  const u8[:] = if actor.len > 0 { actor } else if is_human { "human" } else { "agent" };
     var eh: u8[>..] = [];
     var ev = SdlcEvent {};
     var lev = SdlcEvent {};
@@ -1308,6 +2841,9 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
                 if st.entities[idx].n_heads <= 1 && cur_s != "KILLED" && cur_s != "DROPPED" && cur_s != "MERGED" &&
                    cur_s != "CONTRACTED" && cur_s != "CLAIMED" && cur_s != "IMPL_SUBMITTED" && cur_s != "VERIFIED" {
                     let cand_cone = sdlc_str(st, st.entities[idx].cone);
+                    if !sdlc_check_cone_paths_exist(root_dir, cand_cone, res.msg) {
+                        preflight_err = true;
+                    }
                     let cand_sum = sdlc_str(st, st.entities[idx].summary);
                     let cand_sk = if cand_sum.len >= 24 { sketch256_from_bytes(cand_sum) } else { Sketch256 {} };
                     var this_ov = false;
@@ -1344,7 +2880,7 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
             }
         }
     };
-    if res.overlap_blocked > 0 { return false; }
+    if preflight_err || res.overlap_blocked > 0 { return false; }
 
     // Step 0 (`53A-FOLD-OVERLAP`): Bury validated superseded active REQ tickets.
     each_split(supersede_csv, ',') { sid_raw =>
@@ -1434,6 +2970,7 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
     };
 
     // Step 3-6: Dedup against HEAD/in-flight/tombstones, block conflicts, promote to CONTRACTED.
+    var accepted_ids = csr::CsrBytes {};
     each_split(accept_csv, ',') { id_raw =>
         let id = trim(id_raw);
         if id.len > 0 {
@@ -1483,21 +3020,33 @@ fn sdlc_fold(root_dir: const u8[:], accept_csv: const u8[:], skip_csv: const u8[
                     ev.ev_hash.clear(); ev.ev_hash.append(eh[..]);
                     sdlc_apply_event(st, ev);
                     res.accepted += 1;
+                    let _ = csr::csr_push(accepted_ids, id);
                 }
             }
         }
     };
 
-    // Step 7: Flush, reload, deterministic UTF-8 LF plan render, Pass-2 plan check, passive episode!
+    // Step 7: Flush, reload, deterministic UTF-8 LF plan render, Pass-2 plan check, synergy hints, passive episode!
     if !sdlc_load_state(root_dir, st) {
         res.msg.append("reload failed after fold");
         return false;
+    }
+    for ai in 0..csr::csr_len(accepted_ids) {
+        let aid = csr::csr_get(accepted_ids, ai);
+        let aidx = sdlc_find_entity(st, aid);
+        if aidx >= 0 {
+            let ae = st.entities[aidx];
+            let acone = sdlc_str(st, ae.cone);
+            sdlc_append_synergy_hints(root_dir, st, aidx, res.msg);
+            sdlc_append_spec_hygiene(aid, acone, sdlc_str(st, ae.summary), res.msg);
+            if sdlc_append_blast_tests(root_dir, acone, res.msg) > 0 { res.msg.append("; "); }
+        }
     }
     let rok = sdlc_plan_render(root_dir, st, out_plan);
     var perr: u8[>..] = [];
     res.plan_ok = rok && sdlc_plan_check(root_dir, st, out_plan, perr);
     if !res.plan_ok && perr.len > 0 { res.msg.append(perr[..]); }
-    let steer: i64 = if is_human || teach.len > 0 { 3 } else { 0 };
+    let steer:     i64         = if is_human || teach.len > 0 { 3 } else { 0 };
     let ep_target: const u8[:] = if accept_csv.len > 0 { accept_csv }
                                  else if supersede_csv.len > 0 { supersede_csv }
                                  else if skip_csv.len > 0 { skip_csv }
@@ -1539,6 +3088,8 @@ fn sdlc_drop(root_dir: const u8[:], id: const u8[:], reason: const u8[:], actor:
             return false;
         }
     }
+    var drop_warn: u8[>..] = [];
+    if idx >= 0 { let _ = sdlc_drop_deadlock_warn(st, idx, drop_warn); }
     var ev = SdlcEvent { rev: if idx >= 0 { st.entities[idx].rev + 1 } else { 1 } };
     ev.kind.append("KILL");
     ev.id.append(id);
@@ -1553,6 +3104,7 @@ fn sdlc_drop(root_dir: const u8[:], id: const u8[:], reason: const u8[:], actor:
     if !sdlc_load_state(root_dir, st) { err_out.append("reload failed"); return false; }
     let _ = sdlc_append_episode(root_dir, "drop", id, "drop", "DROPPED",
                                 if is_human { 3 } else { 0 }, ev.teach[..], st.active_charter.rev, st.mmr_root);
+    if drop_warn.len > 0 { err_out.append(drop_warn[..]); }
     return true;
 }
 
@@ -1611,12 +3163,12 @@ fn sdlc_revive(root_dir: const u8[:], id: const u8[:], reason: const u8[:], acto
 
 // Shared entity status rollup helper (`sdlc_format_status` + `sdlc_format_stats`).
 struct SdlcEntityCounts {
-    done:       i64 = 0,
-    in_prog:    i64 = 0,
-    planned:    i64 = 0,
-    killed:     i64 = 0,
-    lessons:    i64 = 0,
-    mut_surv:   i64 = 0,
+    done:     i64 = 0,
+    in_prog:  i64 = 0,
+    planned:  i64 = 0,
+    killed:   i64 = 0,
+    lessons:  i64 = 0,
+    mut_surv: i64 = 0,
 }
 
 fn sdlc_count_entities(st: const SdlcState&) -> SdlcEntityCounts {
@@ -1635,36 +3187,150 @@ fn sdlc_count_entities(st: const SdlcState&) -> SdlcEntityCounts {
     return c;
 }
 
+// `53C-REGIMES-EPOCH-IMMUNE`: Ranks `VERIFIED`/`MERGED` REQs whose `verify_epoch < since_epoch`
+// by `dep_blast_radius * (1 + rework) * (1 + friction_hits)` for retroactive `gmem sdlc reeval` sweeps!
+fn sdlc_reeval_candidates(st: const SdlcState&, since_epoch: i64,
+                          out_idxs: i64[>..]&, out_scores: i64[>..]&) {
+    out_idxs.clear();
+    out_scores.clear();
+    let n = st.entities.len;
+    if n == 0 || since_epoch <= 0 { return; }
+
+    var dep_g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    let has_g = sdlc_build_dep_csr(st, dep_g, gs);
+    // Reverse graph via canonical `csr::csr_transpose`: `u -> v` means `v` depends on `u` (blast radius of `u`).
+    var rev_g = csr::CsrSlice<u32> {};
+    var rgs = csr::GraphScratch {};
+    if has_g { csr::csr_transpose(dep_g, rev_g, rgs); }
+    let has_rev = has_g;
+    var cone: u32[>..] = [];
+    let empty_stop: u8[0] = [];
+
+    // Pre-collect open `FRICTION` indices once (`O(N)` instead of `O(N^2)`).
+    var open_frics: i64[>..] = [];
+    for j in 0..n {
+        let fe = st.entities[j];
+        if sdlc_str(st, fe.kind) != "FRICTION" { continue; }
+        let fs = sdlc_str(st, fe.status);
+        if fs == "MERGED" || fs == "KILLED" || fs == "DROPPED" { continue; }
+        open_frics.push(j);
+    }
+
+    for i in 0..n {
+        let e = st.entities[i];
+        if sdlc_str(st, e.kind) != "REQ" { continue; }
+        let es = sdlc_str(st, e.status);
+        if es != "VERIFIED" && es != "MERGED" { continue; }
+        if e.verify_epoch >= since_epoch { continue; }
+        var blast: i64 = 1;
+        if has_rev {
+            let seed: u32[1] = [i as! u32];
+            csr::csr_bfs_cone(rev_g, rgs, seed[..], empty_stop[..], cone);
+            blast = if cone.len > 0 { cone.len } else { 1 };
+        }
+        let eid = sdlc_str(st, e.id);
+        let econe = sdlc_str(st, e.cone);
+        var fhits: i64 = 0;
+        for fi in open_frics {
+            let fe = st.entities[fi];
+            let fsum = sdlc_str(st, fe.summary);
+            let ftit = sdlc_str(st, fe.title);
+            if (eid.len > 0 && (find_bytes(fsum, eid) >= 0 || find_bytes(ftit, eid) >= 0)) ||
+               (econe.len > 0 && (find_bytes(fsum, econe) >= 0 || find_bytes(ftit, econe) >= 0)) {
+                fhits += 1;
+            }
+        }
+        let stale_w: i64 = if e.verify_stale { 3 } else { 1 };
+        let score = blast * (1 + e.rework) * (1 + fhits) * stale_w;
+        out_idxs.push(i);
+        out_scores.push(score);
+    }
+    // Insertion sort descending by score (stable by entity order).
+    for i in 1..out_idxs.len {
+        let ki = out_idxs[i];
+        let ks = out_scores[i];
+        var j = i - 1;
+        while j >= 0 && out_scores[j] < ks {
+            out_idxs[j + 1] = out_idxs[j];
+            out_scores[j + 1] = out_scores[j];
+            j -= 1;
+        }
+        out_idxs[j + 1] = ki;
+        out_scores[j + 1] = ks;
+    }
+}
+
+// Collects open Z3 `unknown` friction hotspots (`top <= 5`) for `gmem sdlc status`.
+fn sdlc_collect_z3_unknown_top5(st: const SdlcState&, out_idxs: i64[>..]&) {
+    out_idxs.clear();
+    for i in 0..st.entities.len {
+        let e = st.entities[i];
+        if sdlc_str(st, e.kind) != "FRICTION" { continue; }
+        let es = sdlc_str(st, e.status);
+        if es == "MERGED" || es == "KILLED" || es == "DROPPED" { continue; }
+        let tit = sdlc_str(st, e.title);
+        let sum = sdlc_str(st, e.summary);
+        if find_bytes(tit, "Z3_UNKNOWN") >= 0 || find_bytes(sum, "Z3_UNKNOWN") >= 0 ||
+           find_bytes(tit, "[z3]") >= 0 {
+            out_idxs.push(i);
+            if out_idxs.len >= 5 { break; }
+        }
+    }
+}
+
 // ---- Compact 15-Line Status Board (`gmem sdlc status`) ----
 
 fn sdlc_format_status(st: const SdlcState&, as_json: bool, out: u8[>..]&) {
     out.clear();
     let cnt = sdlc_count_entities(st);
     let next_i = sdlc_pick_next_contracted(st);
+    let cur_ep = cas::VERIFIER_EPOCH;
+    var stale_ep: i64 = 0;
+    for e in st.entities {
+        if sdlc_str(st, e.kind) != "REQ" { continue; }
+        let es = sdlc_str(st, e.status);
+        if (es == "VERIFIED" || es == "MERGED") && e.verify_epoch < cur_ep { stale_ep += 1; }
+    }
+    var z3_top: i64[>..] = [];
+    sdlc_collect_z3_unknown_top5(st, z3_top);
     var mmr_hx: u8[>..] = [];
     blake3::to_hex(st.mmr_root, mmr_hx);
     if as_json {
         format(out, "{\"ok\":true,\"verb\":\"sdlc\",\"sub\":\"status\",\"events\":", st.events_total,
                ",\"mmr\":\"", mmr_hx[..16], "\",\"charter_rev\":", st.active_charter.rev,
+               ",\"verifier_epoch\":", cur_ep, ",\"stale_epoch\":", stale_ep,
                ",\"done\":", cnt.done, ",\"in_progress\":", cnt.in_prog, ",\"planned\":", cnt.planned,
                ",\"friction\":", st.open_c0_friction, ",\"killed\":", cnt.killed,
                ",\"lessons\":", cnt.lessons, ",\"conflicts\":", st.conflict_count,
                ",\"unverified_done\":", st.unverified_done, ",\"killed_revival\":", st.killed_revival,
                ",\"wip_claimed\":", st.wip_claimed, ",\"max_wip\":", st.active_charter.max_wip,
                ",\"wip_verify\":", st.wip_verify_queue, ",\"max_verify\":", st.active_charter.max_vq,
-               ",\"next\":");
+               ",\"z3_unknown_top5\":[");
+        for zi in 0..z3_top.len {
+            if zi > 0 { out.push(','); }
+            json::format_string(out, sdlc_str(st, st.entities[z3_top[zi]].title));
+        }
+        out.append("],\"next\":");
         if next_i >= 0 { json::format_string(out, sdlc_str(st, st.entities[next_i].id)); }
         else { out.append("null"); }
         out.append("}\n");
         return;
     }
     format(out, "gmem sdlc status (rev=", st.active_charter.rev, " mmr=", mmr_hx[..12],
-           " events=", st.events_total, ")\n");
+           " events=", st.events_total, " vepoch=", cur_ep, " stale=", stale_ep, ")\n");
     format(out, "  DONE=", cnt.done, "  IN_PROG=", cnt.in_prog, "  PLANNED=", cnt.planned,
            "  FRICTION=", st.open_c0_friction, "  KILLED=", cnt.killed, "  LESSONS=", cnt.lessons, "\n");
     format(out, "  TOC WIP: claimed=", st.wip_claimed, "/", st.active_charter.max_wip,
            " verify=", st.wip_verify_queue, "/", st.active_charter.max_vq,
            "  conflicts=", st.conflict_count, "  unverified_done=", st.unverified_done, "\n");
+    if z3_top.len > 0 {
+        out.append("  Z3_UNKNOWN top-5:\n");
+        for zi in 0..z3_top.len {
+            let ze = st.entities[z3_top[zi]];
+            format(out, "    - ", sdlc_str(st, ze.id), ": ", sdlc_str(st, ze.title), "\n");
+        }
+    }
     if next_i >= 0 {
         let ne = st.entities[next_i];
         format(out, "  NEXT: [", sdlc_str(st, ne.id), "] (", sdlc_str(st, ne.stage),
@@ -1681,19 +3347,16 @@ fn sdlc_format_status(st: const SdlcState&, as_json: bool, out: u8[>..]&) {
     }
 }
 
-// `53A-STATS`: Live SDLC & Meta-Learning Telemetry Dashboard (`gmem sdlc stats`).
-fn sdlc_format_stats(root_dir: const u8[:], st: const SdlcState&, as_json: bool, out: u8[>..]&) {
-    out.clear();
-    let cnt = sdlc_count_entities(st);
-    // Count live episodes & steer_tier=3 human teach events across `.gfork/episodes/*.jsonl`.
-    var ep_total: i64 = 0;
-    var teach_t3: i64 = 0;
+// Shared episode counter reused by `sdlc_format_stats` and `gmem sdlc close-digest`.
+fn sdlc_count_episodes(root_dir: const u8[:], ep_total: i64&, teach_t3: i64&) {
+    ep_total = 0;
+    teach_t3 = 0;
     var ep_dir: u8[>..] = [];
     fs::join(ep_dir, root_dir, ".gfork/episodes");
     if is_dir(ep_dir[..]) {
         var listing: u8[>..] = [];
         if list_dir(ep_dir[..], listing) {
-            var fp: u8[>..] = [];
+            var fp:   u8[>..] = [];
             var fbuf: u8[>..] = [];
             each_split(listing[..], '\n') { nm_raw =>
                 let nm = trim(nm_raw);
@@ -1715,6 +3378,15 @@ fn sdlc_format_stats(root_dir: const u8[:], st: const SdlcState&, as_json: bool,
             };
         }
     }
+}
+
+// `53A-STATS`: Live SDLC & Meta-Learning Telemetry Dashboard (`gmem sdlc stats`).
+fn sdlc_format_stats(root_dir: const u8[:], st: const SdlcState&, as_json: bool, out: u8[>..]&) {
+    out.clear();
+    let cnt = sdlc_count_entities(st);
+    var ep_total: i64 = 0;
+    var teach_t3: i64 = 0;
+    sdlc_count_episodes(root_dir, ep_total, teach_t3);
     var ahx: u8[>..] = [];
     let _ = sdlc_agents_prose_hash(root_dir, ahx);
     var ctxt: u8[>..] = [];

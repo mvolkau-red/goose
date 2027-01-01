@@ -3,7 +3,7 @@
 // Zero runtime overhead on compiled binaries (`.text` untouched, non-executable note section).
 namespace cert_admit;
 
-import std, os, binary, blake3, base64, json, tls_crypto;
+import std, os, binary, blake3, base64, json, tls_crypto, crypto;
 
 const CERT_MAGIC: const u8[:] = "GFORKCERTv1\0";
 const CERT_SLOT_BYTES: i64 = 8192;
@@ -11,16 +11,19 @@ const CERT_HDR_BYTES: i64 = 16; // 12B magic + 4B LE payload_len
 const CERT_ZERO_HEX64: const u8[:] = "0000000000000000000000000000000000000000000000000000000000000000";
 
 struct BinSections {
-    valid:     bool = false,
-    is_elf:    bool = false,
-    text_off:  i64  = 0,
-    text_sz:   i64  = 0,
-    cert_off:  i64  = 0,
-    cert_sz:   i64  = 0,
-    magic_off: i64  = 0, // absolute file offset of "GFORKCERTv1\0" inside cert section
-    pay_off:   i64  = 0, // absolute file offset of JSON payload (`magic_off + 16`)
-    pay_len:   i64  = 0,
-    pay_cap:   i64  = 0,
+    valid:       bool = false,
+    is_elf:      bool = false,
+    is_macho:    bool = false,
+    text_off:    i64  = 0,
+    text_sz:     i64  = 0,
+    cert_off:    i64  = 0,
+    cert_sz:     i64  = 0,
+    codesig_off: i64  = 0,
+    codesig_sz:  i64  = 0,
+    magic_off:   i64  = 0, // absolute file offset of "GFORKCERTv1\0" inside cert section
+    pay_off:     i64  = 0, // absolute file offset of JSON payload (`magic_off + 16`)
+    pay_len:     i64  = 0,
+    pay_cap:     i64  = 0,
 }
 
 root struct CertInfo {
@@ -73,12 +76,8 @@ root struct CertAdmitPolicy {
 }
 
 fn cert_hex_encode(src: const u8[:], out: u8[>..]&) {
-    let hex = "0123456789abcdef";
     out.clear();
-    for b in src {
-        out.push(hex[((b >> 4) & 15) as i64]);
-        out.push(hex[(b & 15) as i64]);
-    }
+    binary::append_hex(out, src);
 }
 
 pure fn cert_is_hex64(s: const u8[:]) -> bool {
@@ -161,18 +160,19 @@ fn extract_binary_sections(bin: const u8[:]) -> BinSections, bool {
             }
         }
     } else if binary::u32le(bin, 0) == 0xFEEDFACF {
+        sec.is_macho = true;
         let ncmds = binary::u32le(bin, 16) as i64;
         var pos: i64 = 32;
         for _ in 0..ncmds {
-            if !cert_in_bounds(pos, 8, bin.len) { break; }
+            if !cert_in_bounds(pos, 8, bin.len) { return sec, false; }
             let cmd = binary::u32le(bin, pos);
             let csz = binary::u32le(bin, pos + 4) as i64;
-            if csz < 8 || !cert_in_bounds(pos, csz, bin.len) { break; }
+            if csz < 8 || !cert_in_bounds(pos, csz, bin.len) { return sec, false; }
             if cmd == 0x19 && csz >= 72 {
                 let nsect = binary::u32le(bin, pos + 64) as i64;
                 var spos = pos + 72;
                 for _ in 0..nsect {
-                    if !cert_in_bounds(spos, 80, pos + csz) { break; }
+                    if !cert_in_bounds(spos, 80, pos + csz) { return sec, false; }
                     let sn = cstr_slice(bin, spos, 16);
                     let gn = cstr_slice(bin, spos + 16, 16);
                     let ssz = binary::u64le(bin, spos + 40) as! i64;
@@ -188,6 +188,14 @@ fn extract_binary_sections(bin: const u8[:]) -> BinSections, bool {
                     }
                     spos += 80;
                 }
+            } else if cmd == 0x1D {
+                if csz < 16 { return sec, false; }
+                let doff = binary::u32le(bin, pos + 8) as i64;
+                let dsz = binary::u32le(bin, pos + 12) as i64;
+                if doff <= 0 || dsz < 12 || !cert_in_bounds(doff, dsz, bin.len) { return sec, false; }
+                if sec.codesig_sz != 0 { return sec, false; }
+                sec.codesig_off = doff;
+                sec.codesig_sz = dsz;
             }
             pos += csz;
         }
@@ -198,11 +206,18 @@ fn extract_binary_sections(bin: const u8[:]) -> BinSections, bool {
     if !got_text || !got_cert || sec.text_sz <= 0 || sec.cert_sz < CERT_HDR_BYTES + 2 {
         return sec, false;
     }
-    // Fail-closed if `.text` and cert section overlap in file offsets!
+    // Fail-closed if `.text`, cert section, or Mach-O LC_CODE_SIGNATURE overlap in file offsets!
     let text_end = sec.text_off + sec.text_sz;
     let cert_end = sec.cert_off + sec.cert_sz;
     if !(cert_end <= sec.text_off || text_end <= sec.cert_off) {
         return sec, false;
+    }
+    if sec.codesig_sz > 0 {
+        let cs_end = sec.codesig_off + sec.codesig_sz;
+        if !(cert_end <= sec.codesig_off || cs_end <= sec.cert_off) ||
+           !(text_end <= sec.codesig_off || cs_end <= sec.text_off) {
+            return sec, false;
+        }
     }
     let cert_slice = bin[sec.cert_off..cert_end];
     let mrel = find_bytes(cert_slice, CERT_MAGIC);
@@ -499,6 +514,120 @@ fn format_cert_json(ci: const CertInfo&, out_json: u8[>..]&) {
     out_json.push('}');
 }
 
+// `53C-SEC-VERIFY`: Fail-closed Mach-O `LC_CODE_SIGNATURE` `CS_ADHOC` SHA-256 page-hash repair.
+// Rehashes ONLY the affected `1 << pageSize` pages covering `[patch_off, patch_off + patch_len)`
+// across all primary & alternate CodeDirectories; rejects non-`CS_ADHOC`, non-empty CMS blobs,
+// non-SHA256 hash types, or out-of-bounds headers (never silently corrupts a signed binary).
+fn repair_macho_codesig(bin: u8[:], sec: const BinSections&, patch_off: i64, patch_len: i64,
+                        err_out: u8[>..]&) -> bool {
+    if !sec.is_macho || sec.codesig_sz == 0 { return true; }
+    let cs0 = sec.codesig_off;
+    let csz = sec.codesig_sz;
+    if !cert_in_bounds(cs0, csz, bin.len) || csz < 12 {
+        err_out.append("Mach-O LC_CODE_SIGNATURE out of bounds");
+        return false;
+    }
+    let sb_magic = binary::u32be(bin, cs0);
+    let sb_len = binary::u32be(bin, cs0 + 4) as i64;
+    let count = binary::u32be(bin, cs0 + 8) as i64;
+    if sb_magic != 0xFADE0CC0 || sb_len < 12 || sb_len > csz || count < 1 || count > 64 ||
+       !cert_in_bounds(12, count * 8, sb_len) {
+        err_out.append("malformed Mach-O CS_SuperBlob header");
+        return false;
+    }
+
+    // Pass 1: fail-closed validation of every blob before mutating any digest bytes.
+    var cd_count: i64 = 0;
+    for i in 0..count {
+        let idx_off = cs0 + 12 + i * 8;
+        let slot_type = binary::u32be(bin, idx_off);
+        let rel_off = binary::u32be(bin, idx_off + 4) as i64;
+        if rel_off < 12 + count * 8 || !cert_in_bounds(rel_off, 8, sb_len) {
+            err_out.append("Mach-O CodeSignature blob offset out of bounds");
+            return false;
+        }
+        let b0 = cs0 + rel_off;
+        let b_magic = binary::u32be(bin, b0);
+        let b_len = binary::u32be(bin, b0 + 4) as i64;
+        if b_len < 8 || !cert_in_bounds(rel_off, b_len, sb_len) {
+            err_out.append("Mach-O CodeSignature blob length out of bounds");
+            return false;
+        }
+        if slot_type == 0x00010000 { // CSSLOT_CMS_SIGNATURE
+            if b_len > 8 {
+                err_out.append("cannot repair Mach-O binary with non-empty CMS signature");
+                return false;
+            }
+            continue;
+        }
+        if b_magic == 0xFADE0C02 { // CSMAGIC_CODEDIRECTORY
+            if b_len < 44 {
+                err_out.append("truncated Mach-O CodeDirectory");
+                return false;
+            }
+            let flags = binary::u32be(bin, b0 + 12);
+            if (flags & 0x0002) == 0 { // CS_ADHOC
+                err_out.append("cannot repair non-adhoc Mach-O CodeDirectory (missing CS_ADHOC)");
+                return false;
+            }
+            let hash_off = binary::u32be(bin, b0 + 16) as i64;
+            let n_code_slots = binary::u32be(bin, b0 + 28) as i64;
+            let code_limit = binary::u32be(bin, b0 + 32) as i64;
+            let hash_size = bin[b0 + 36] as i64;
+            let hash_type = bin[b0 + 37] as i64;
+            let page_shift = bin[b0 + 39] as i64;
+            if hash_type != 2 || hash_size != 32 || page_shift < 10 || page_shift > 20 {
+                err_out.append("unsupported Mach-O CodeDirectory hashType/hashSize/pageSize");
+                return false;
+            }
+            if code_limit <= 0 || code_limit > cs0 || n_code_slots <= 0 {
+                err_out.append("invalid Mach-O CodeDirectory codeLimit or nCodeSlots");
+                return false;
+            }
+            let page_sz: i64 = (1 as i64) << page_shift;
+            let req_slots = (code_limit + page_sz - 1) / page_sz;
+            if req_slots > n_code_slots || hash_off < 44 || !cert_in_bounds(hash_off, n_code_slots * 32, b_len) {
+                err_out.append("Mach-O CodeDirectory hash table out of bounds");
+                return false;
+            }
+            cd_count += 1;
+        }
+    }
+    if cd_count == 0 {
+        err_out.append("Mach-O LC_CODE_SIGNATURE contains no CodeDirectory");
+        return false;
+    }
+
+    // Pass 2: rehash ONLY the pages intersecting `[patch_off, patch_off + patch_len)` clamped to `codeLimit`.
+    if patch_len <= 0 { return true; }
+    if !cert_in_bounds(patch_off, patch_len, bin.len) {
+        err_out.append("Mach-O patch range out of bounds");
+        return false;
+    }
+    for i in 0..count {
+        let idx_off = cs0 + 12 + i * 8;
+        let rel_off = binary::u32be(bin, idx_off + 4) as i64;
+        let b0 = cs0 + rel_off;
+        if binary::u32be(bin, b0) != 0xFADE0C02 { continue; }
+        let hash_off = binary::u32be(bin, b0 + 16) as i64;
+        let code_limit = binary::u32be(bin, b0 + 32) as i64;
+        let page_shift = bin[b0 + 39] as i64;
+        let page_sz: i64 = (1 as i64) << page_shift;
+        if patch_off >= code_limit { continue; }
+        let p_end = min(patch_off + patch_len, code_limit);
+        let first_pg = patch_off / page_sz;
+        let last_pg = (p_end - 1) / page_sz;
+        for pg in first_pg..last_pg + 1 {
+            let pg_off = pg * page_sz;
+            let pg_end = min(pg_off + page_sz, code_limit);
+            let dig = crypto::sha256(bin[pg_off..pg_end]);
+            let dst = b0 + hash_off + pg * 32;
+            for k in 0..32 { bin[dst + k] = dig[k]; }
+        }
+    }
+    return true;
+}
+
 fn seal_binary_cert(bin_path: const u8[:], priv_pem: const u8[:], pub_pem: const u8[:],
                     claims_receipt_hex: const u8[:], cas_merkle_root_hex: const u8[:],
                     asm_verify_hex: const u8[:], model_mmr_hex: const u8[:],
@@ -577,17 +706,20 @@ fn seal_binary_cert(bin_path: const u8[:], priv_pem: const u8[:], pub_pem: const
         err_out.append("sealed cert exceeds section capacity");
         return false;
     }
-    // Patch payload length + JSON bytes inside cert section (zero bytes outside cert section modified!).
+    // Patch payload length + JSON bytes inside cert section (zero bytes outside cert section modified,
+    // except Mach-O LC_CODE_SIGNATURE CS_ADHOC SHA-256 page hashes for the patched pages!).
     store_le32(bin[..], sec.magic_off + 12, out_json.len as! u32);
     for i in 0..out_json.len { bin[sec.pay_off + i] = out_json[i]; }
     for i in out_json.len..sec.pay_cap { bin[sec.pay_off + i] = 0; }
-    let tmp_p = str(bin_path, ".", pid(), ".seal.tmp");
-    if !write_file(tmp_p, bin[..]) {
-        err_out.append("failed to write staged sealed binary");
+    if sec.is_macho && !repair_macho_codesig(bin[..], sec, sec.magic_off + 12, 4 + sec.pay_cap, err_out) {
         return false;
     }
-    if !rename_file(tmp_p, bin_path) {
-        let _ = delete_file(tmp_p);
+    // Preserves POSIX executable mode (`fchmod`) + fsync + atomic rename (fresh Darwin vnode!).
+    if !write_file_atomic(bin_path, bin[..]) {
+        if sec.is_macho {
+            err_out.append("atomic write failed for Mach-O sealed binary (in-place write forbidden)");
+            return false;
+        }
         if !write_file(bin_path, bin[..]) {
             err_out.append("failed to write sealed binary");
             return false;

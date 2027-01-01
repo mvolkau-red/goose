@@ -1,7 +1,7 @@
 // Struct-derived CLI argument parser via `const for <N, A, FTy> in fields<T>`.
 // Supports `--name value`, `--name=value`, and `--flag` / `--no-flag` for bool fields.
 // Stage 42B: Single-pass SWAR `'-' -> '_'` normalization + O(1) `match` byte-trie dispatch!
-import std, swar;
+import std, swar, os;
 
 namespace cli;
 
@@ -212,12 +212,160 @@ fn usage<T>(prog: const u8[:]) -> u8[>..] {
     return out;
 }
 
-// Stage 53A (`CP-209`): Shared common CLI flag parser (`-h`/`--help`, `--json`/`--format=json`, `--format=text`).
-enum CommonFlag { None, Help, FormatJson, FormatText }
+// Stage 53A/53C (`CP-209` + `53C-CLI-HONEST-PERF`): Shared common CLI flag parser
+// (`-h`/`--help`, `--json`/`--format=json`, `--format=text`, `--format=agent`, `--self-test`/`--selftest`).
+enum CommonFlag { None, Help, FormatJson, FormatText, FormatAgent, SelfTest }
 
 pure fn parse_common_flag(arg: const u8[:]) -> CommonFlag {
     if arg == "-h" || arg == "--help" { return CommonFlag.Help; }
     if arg == "--json" || arg == "--format=json" { return CommonFlag.FormatJson; }
     if arg == "--format=text" { return CommonFlag.FormatText; }
+    if arg == "--format=agent" { return CommonFlag.FormatAgent; }
+    if arg == "--self-test" || arg == "--selftest" { return CommonFlag.SelfTest; }
     return CommonFlag.None;
+}
+
+// Canonical 12-codepoint UTF-8 Trojan-Source / Unicode Bidi_Control scanner
+// (U+061C, U+200E..200F, U+202A..202E, U+2066..2069). Returns `(byte_offset, codepoint)` or `(-1, 0)`.
+pure fn scan_bidi_control(buf: const u8[:]) -> i64, u32 {
+    var i: i64 = 0;
+    while i < buf.len {
+        let b0 = buf[i];
+        if b0 == 0xD8 && i + 1 < buf.len && buf[i + 1] == 0x9C {
+            return i, 0x061C;
+        }
+        if b0 == 0xE2 && i + 2 < buf.len {
+            let b1 = buf[i + 1];
+            let b2 = buf[i + 2];
+            if b1 == 0x80 {
+                if b2 == 0x8E || b2 == 0x8F { return i, 0x2000 + (b2 as u32 - 0x80); }
+                if b2 >= 0xAA && b2 <= 0xAE { return i, 0x2020 + (b2 as u32 - 0xA0); }
+            } else if b1 == 0x81 && b2 >= 0xA6 && b2 <= 0xA9 {
+                return i, 0x2060 + (b2 as u32 - 0xA0);
+            }
+        }
+        i += 1;
+    }
+    return -1, 0;
+}
+
+// Escapes terminal control sequences (C0 except \t/\n, DEL, UTF-8 C1, and Unicode Bidi_Control) for TTY safety.
+fn append_tty_escaped(out: u8[>..]&, s: const u8[:]) {
+    let hex = "0123456789abcdef";
+    var i: i64 = 0;
+    while i < s.len {
+        let c = s[i];
+        if (c < 0x20 && c != '\t' && c != '\n') || c == 0x7F {
+            out.append("\\x");
+            out.push(hex[(c >> 4) as i64]);
+            out.push(hex[(c & 15) as i64]);
+            i += 1;
+            continue;
+        }
+        if c == 0xC2 && i + 1 < s.len && s[i + 1] >= 0x80 && s[i + 1] <= 0x9F {
+            let cp = s[i + 1];
+            out.append("\\u00");
+            out.push(hex[(cp >> 4) as i64]);
+            out.push(hex[(cp & 15) as i64]);
+            i += 2;
+            continue;
+        }
+        if c == 0xD8 && i + 1 < s.len && s[i + 1] == 0x9C {
+            out.append("\\u061c");
+            i += 2;
+            continue;
+        }
+        if c == 0xE2 && i + 2 < s.len {
+            let b1 = s[i + 1];
+            let b2 = s[i + 2];
+            var bidi_cp: u32 = 0;
+            if b1 == 0x80 && (b2 == 0x8E || b2 == 0x8F) { bidi_cp = 0x2000 + (b2 as u32 - 0x80); }
+            else if b1 == 0x80 && b2 >= 0xAA && b2 <= 0xAE { bidi_cp = 0x2020 + (b2 as u32 - 0xA0); }
+            else if b1 == 0x81 && b2 >= 0xA6 && b2 <= 0xA9 { bidi_cp = 0x2060 + (b2 as u32 - 0xA0); }
+            if bidi_cp != 0 {
+                out.append("\\u");
+                out.push(hex[((bidi_cp >> 12) & 15) as i64]);
+                out.push(hex[((bidi_cp >> 8) & 15) as i64]);
+                out.push(hex[((bidi_cp >> 4) & 15) as i64]);
+                out.push(hex[(bidi_cp & 15) as i64]);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+}
+
+// Streaming CLI output buffer with 4 KiB first-flush -> 64 KiB steady-state ramp,
+// EPIPE / broken-pipe early stop (exit 141), record/byte caps, and optional TTY control escaping.
+struct OutStream {
+    first_flush:   i64     = 4096,
+    steady_flush:  i64     = 65536,
+    flushed_once:  bool    = false,
+    broken_pipe:   bool    = false,
+    truncated:     bool    = false,
+    is_tty_out:    bool    = false,
+    max_records:   i64     = -1,
+    max_bytes:     i64     = -1,
+    records:       i64     = 0,
+    bytes_written: i64     = 0,
+    buf:           u8[>..] = [],
+}
+
+fn out_init(s: OutStream&, max_rec: i64 = -1, max_b: i64 = -1) {
+    s.flushed_once = false;
+    s.broken_pipe = false;
+    s.truncated = false;
+    s.is_tty_out = is_tty(1);
+    s.max_records = max_rec;
+    s.max_bytes = max_b;
+    s.records = 0;
+    s.bytes_written = 0;
+    s.buf.clear();
+}
+
+fn out_flush(s: OutStream&) -> bool {
+    if s.broken_pipe { s.buf.clear(); return false; }
+    if s.buf.len == 0 { return true; }
+    let w = try_write_stdout(s.buf[..]);
+    let fl = try_flush_stdout();
+    if w == -2 || fl < 0 {
+        s.broken_pipe = true;
+        s.buf.clear();
+        return false;
+    }
+    s.buf.clear();
+    s.flushed_once = true;
+    return w >= 0 && fl > 0;
+}
+
+fn out_write_record(s: OutStream&, rec: const u8[:], escape_tty: bool = false) -> bool {
+    if s.broken_pipe || s.truncated { return false; }
+    if s.max_records >= 0 && s.records >= s.max_records {
+        s.truncated = true;
+        return false;
+    }
+    let before = s.buf.len;
+    if escape_tty && s.is_tty_out {
+        append_tty_escaped(s.buf, rec);
+    } else {
+        s.buf.append(rec);
+    }
+    let added = s.buf.len - before;
+    if s.max_bytes >= 0 && s.bytes_written + added > s.max_bytes {
+        s.buf.resize(before, 0);
+        s.truncated = true;
+        return false;
+    }
+    s.records += 1;
+    s.bytes_written += added;
+    let thresh = if !s.flushed_once { s.first_flush } else { s.steady_flush };
+    if s.buf.len >= thresh { return out_flush(s); }
+    return true;
+}
+
+fn out_finish(s: OutStream&) {
+    let _ = out_flush(s);
+    if s.broken_pipe { exit(141); }
 }

@@ -1,9 +1,9 @@
 // Phase 22 verification:
 //   22A: Comma imports, compiler speedups, LSP effect modifier & checkfree-gated BCE
 //   22B: eprint, returning os/fs/proc APIs, each_line, os::{stat,pid,is_tty,on_signal,File,Mmap}, proc::spawn Child
-//   22C: ring_buffer, time, crc32, lz4, gzip, crypto (Sha256/HKDF/UUID/ChaCha20-Poly1305), url, http, ws, log, str_pool, set
+//   22C: time, crc32, lz4, gzip, crypto (Sha256/HKDF/UUID/ChaCha20-Poly1305), url, http, ws, log, csr, dictionary<K,empty>
 import std, os, fs, proc, test;
-import ring_buffer, time, crc32, lz4, gzip, crypto, url, http, ws, log, str_pool, set;
+import time, crc32, lz4, gzip, crypto, url, http, ws, log, csr, dictionary;
 
 // Regression: standalone function whose ONLY stack-using op is `eprint` (verifies `codegen_frames.h` needssp).
 fn standalone_eprint_only() { eprint(""); }
@@ -25,7 +25,7 @@ fn main() {
     };
     test::check(r, "22B_each_line_crlf_and_lf", lines_ok && lines_cnt == 3);
 
-    let td, td_ok = temp_dir();
+    var td: u8[>..] = []; let td_ok = temp_dir(td);
     let cd, cd_ok = cwd();
     test::check(r, "22B_returning_temp_dir_and_cwd", td_ok && td.len > 0 && cd_ok && cd.len > 0);
     test::check(r, "22B_pid_and_signal", pid() > 0 && signal_fired() == 0);
@@ -92,18 +92,6 @@ fn main() {
     test::check(r, "22B_proc_spawn_linear_child", sp_ok && rl_ok && find(first_line, "goose") >= 0 && wcode == 0);
 
     let _ = fs::remove_tree(work_dir);
-
-    // ---- 22C-1: ring_buffer (power-of-2 + wrap-around readable_slices) ----
-    var rb = ring_buffer::Ring<u8> {};
-    ring_buffer::init(rb, 8, 0);
-    let w1 = ring_buffer::write_bytes(rb, "abcdef");
-    ring_buffer::consume(rb, 4); // head=4, tail=6
-    let w2 = ring_buffer::write_bytes(rb, "123456"); // wraps around 8-byte ring!
-    let s1, s2 = ring_buffer::readable_slices(rb);
-    var rb_out: u8[>..] = [];
-    let rcnt = ring_buffer::read_bytes(rb, rb_out, 16);
-    test::check(r, "22C_ring_buffer_wrap_and_slices",
-                w1 == 6 && w2 == 6 && s1 == "ef12" && s2 == "3456" && rcnt == 8 && rb_out == "ef123456" && ring_buffer::is_empty(rb));
 
     // ---- 22C-2: time (Hinnant civil calendar, ISO-8601, HTTP-date) ----
     let dt_epoch = time::from_unix_ns(0);
@@ -228,18 +216,17 @@ fn main() {
     log::set_level(log::LEVEL_ERROR + 1); // silence during test while verifying compilation
     log::info("phase22", src_file(), src_line());
 
-    var sp = str_pool::StrPool {};
-    let id0 = str_pool::intern(sp, "alpha");
-    let id1 = str_pool::intern(sp, "beta");
-    let id0b = str_pool::intern(sp, "alpha");
-    test::check(r, "22C_str_pool_intern", id0 == 0 && id1 == 1 && id0b == 0 && str_pool::get(sp, 1) == "beta" && str_pool::find(sp, "missing") == -1);
+    var sp = csr::CsrBytes {};
+    csr::csr_push(sp, "alpha");
+    csr::csr_push(sp, "beta");
+    test::check(r, "22C_csr_bytes_pool", csr::csr_len(sp) == 2 && csr::csr_get(sp, 0) == "alpha" && csr::csr_get(sp, 1) == "beta");
 
-    var st_set = set<i64> {};
-    let _ = st_set.insert(10);
-    let _ = st_set.insert(20);
-    let dup = st_set.insert(10);
+    var st_set = dictionary<i64, empty> {};
+    let _ = st_set.insert(10, empty {});
+    let _ = st_set.insert(20, empty {});
+    let dup = st_set.insert(10, empty {});
     let rem = st_set.remove(10);
-    test::check(r, "22C_set_swisstable", !dup && rem && !st_set.contains(10) && st_set.contains(20) && st_set.len() == 1);
+    test::check(r, "22C_set_dict_empty", !dup && rem && !st_set.contains(10) && st_set.contains(20) && st_set.len() == 1);
 
     // ---- Round 1 P0 Regression Tests ----
     standalone_eprint_only();
@@ -304,11 +291,11 @@ fn main() {
                 urok && u_rel.scheme == "" && u_rel.path == "/redirect/http://evil.com" &&
                 !ubare && uatok && u_at.userinfo == "a@b" && u_at.host == "evil.com" && !uplus);
 
-    // Set resize + tombstone churn
-    var churn = set<i64> {};
-    for i in 0..200 { let _ = churn.insert(i); }
+    // Set (`dictionary<i64, empty>`) resize + tombstone churn
+    var churn = dictionary<i64, empty> {};
+    for i in 0..200 { let _ = churn.insert(i, empty {}); }
     for i in 0..150 { let _ = churn.remove(i); }
-    for i in 0..50 { let _ = churn.insert(i); }
+    for i in 0..50 { let _ = churn.insert(i, empty {}); }
     test::check(r, "22R1_set_resize_tombstone_churn",
                 churn.len() == 100 && churn.contains(0) && !churn.contains(100) && churn.contains(199));
 

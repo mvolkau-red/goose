@@ -482,13 +482,13 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
     var prev_etag: u8[>..] = [];
     var has_prev = false;
     var next_ver: u64 = 1;
+    var prev_man = DrManifest {};
     if ::obj_get(store, mkey[..], prev_raw, prev_etag) {
-        var pm = DrManifest {};
-        if !decode_manifest(prev_raw[..], pm) { return false; }
-        if pm.branch[..] != branch { return false; }
-        if !tls_crypto::verify_bytes(signer, pm.manifest_hash[..], pm.sig) { return false; }
-        if pm.version == 0xFFFFFFFFFFFFFFFF { return false; }
-        next_ver = pm.version + 1;
+        if !decode_manifest(prev_raw[..], prev_man) { return false; }
+        if prev_man.branch[..] != branch { return false; }
+        if !tls_crypto::verify_bytes(signer, prev_man.manifest_hash[..], prev_man.sig) { return false; }
+        if prev_man.version == 0xFFFFFFFFFFFFFFFF { return false; }
+        next_ver = prev_man.version + 1;
         has_prev = true;
     }
 
@@ -530,8 +530,61 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
     var payload_buf: u8[>..] = [];
     var recs: gfork_core::KvRec[>..] = [];
     var s_arena: u8[>..] = [];
+    let prev_aead_match = has_prev &&
+                          prev_man.tenant_id == aead.tenant_id &&
+                          prev_man.epoch == aead.epoch &&
+                          prev_man.aead_kid == aead.aead_kid;
+    var reused_any_prev = false;
     for idx in 0..core.cold_segs.len {
         let desc = core.cold_segs[idx];
+        // Use immutable `desc.seg_id` in AAD instead of positional `idx` so merging/compacting never breaks decryption!
+        var base_dig = desc.digest;
+        if aead.enabled {
+            var aad: u8[32] = [0; 32];
+            build_chunk_aad(aead.tenant_id, aead.epoch, desc.max_lsn, desc.seg_id, aad);
+            base_dig = derive_aead_obj_digest(aead, aad, desc.digest);
+        }
+        // Stage 53B (`53B-STORAGE-HARDEN`): Incremental Zstd/AEAD reuse from `prev_man` (0 NVMe read, 0 Zstd, 0 BinaryFuse8, 0 PUT!),
+        // verifying exact `base_dig`/`z_dig` derived from active `aead.key32` so key rotation NEVER reuses old ciphertext!
+        var prev_hit: i64 = -1;
+        if prev_aead_match {
+            for pi in 0..prev_man.chunks.len {
+                let pc = prev_man.chunks[pi];
+                if pc.seg_id == desc.seg_id && pc.max_lsn == desc.max_lsn &&
+                   pc.encrypted == aead.enabled && pc.disk_len == desc.disk_len &&
+                   blake3::digest_eq(pc.digest, desc.digest) {
+                    let exp_obj = if pc.compressed {
+                        blake3::derive_key("gfork.s3dr.zstd.v1", base_dig[..])
+                    } else { base_dig };
+                    if blake3::digest_eq(pc.obj_digest, exp_obj) {
+                        gfork_core::chunk_obj_key(pc.obj_digest, kbuf);
+                        if ::obj_has(store, kbuf[..]) { prev_hit = pi; break; }
+                    }
+                }
+            }
+        }
+        if prev_hit >= 0 {
+            reused_any_prev = true;
+            let pc = prev_man.chunks[prev_hit];
+            man_out.chunks.push(pc);
+            if prev_hit < prev_man.chunk_fuses.len {
+                let pf = prev_man.chunk_fuses[prev_hit];
+                let re_off = man_out.chunk_fuse_fp.len;
+                if pf.fp_len > 0 && pf.fp_off >= 0 && pf.fp_off + pf.fp_len <= prev_man.chunk_fuse_fp.len {
+                    man_out.chunk_fuse_fp.append(prev_man.chunk_fuse_fp[pf.fp_off..pf.fp_off + pf.fp_len]);
+                    man_out.chunk_fuses.push(bits::BinaryFuseDesc {
+                        seed: pf.seed, seg_len: pf.seg_len, seg_len_mask: pf.seg_len_mask,
+                        seg_cnt_len: pf.seg_cnt_len, fp_off: re_off, fp_len: pf.fp_len,
+                    });
+                } else {
+                    man_out.chunk_fuses.push(bits::BinaryFuseDesc {});
+                }
+            } else {
+                man_out.chunk_fuses.push(bits::BinaryFuseDesc {});
+            }
+            continue;
+        }
+
         let rr = gfork_core::bio_read(dev, s, desc.disk_off as i64, desc.disk_len as i64, seg_buf);
         if !storage_sim::io_ok(rr) || rr.bytes < (desc.disk_len as i64) { return false; }
         if !gfork_core::decode_cold_segment(seg_buf[..], desc.digest, recs, s_arena) { return false; }
@@ -550,39 +603,40 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
             man_out.chunk_fuses.push(bits::BinaryFuseDesc {});
         }
 
-        // Use immutable `desc.seg_id` in AAD instead of positional `idx` so merging/compacting never breaks decryption!
-        var base_dig = desc.digest;
-        if aead.enabled {
-            var aad: u8[32] = [0; 32];
-            build_chunk_aad(aead.tenant_id, aead.epoch, desc.max_lsn, desc.seg_id, aad);
-            base_dig = derive_aead_obj_digest(aead, aad, desc.digest);
-        }
-        // Check legacy uncompressed object key FIRST: reuses pre-43D bucket chunks with 0 compression CPU and 0 key collision!
+        // Check BOTH uncompressed AND Zstd object keys BEFORE compressing (kills Zstd re-compression miss!).
         var obj_dig = base_dig;
         var was_comp = false;
         gfork_core::chunk_obj_key(obj_dig, kbuf);
-        if !::obj_has(store, kbuf[..]) {
+        var already_in_s3 = ::obj_has(store, kbuf[..]);
+        if !already_in_s3 && seg_buf.len >= 512 {
+            let z_dig = blake3::derive_key("gfork.s3dr.zstd.v1", base_dig[..]);
+            gfork_core::chunk_obj_key(z_dig, kbuf);
+            if ::obj_has(store, kbuf[..]) {
+                obj_dig = z_dig;
+                was_comp = true;
+                already_in_s3 = true;
+            }
+        }
+        if !already_in_s3 {
             var comp_buf: u8[>..] = [];
             if seg_buf.len >= 512 {
                 zstd::compress(seg_buf[..], comp_buf);
                 if comp_buf.len * 100 < seg_buf.len * 88 {
                     was_comp = true;
                     obj_dig = blake3::derive_key("gfork.s3dr.zstd.v1", base_dig[..]);
-                    gfork_core::chunk_obj_key(obj_dig, kbuf);
                 }
             }
-            if !was_comp || !::obj_has(store, kbuf[..]) {
-                payload_buf.clear();
-                let plain_in = if was_comp { comp_buf[..] } else { seg_buf[..] };
-                if aead.enabled {
-                    if !seal_chunk_aead(aead, desc.max_lsn, desc.seg_id, desc.digest, plain_in, payload_buf, was_comp) {
-                        return false;
-                    }
-                } else {
-                    payload_buf.append(plain_in);
+            gfork_core::chunk_obj_key(obj_dig, kbuf);
+            payload_buf.clear();
+            let plain_in = if was_comp { comp_buf[..] } else { seg_buf[..] };
+            if aead.enabled {
+                if !seal_chunk_aead(aead, desc.max_lsn, desc.seg_id, desc.digest, plain_in, payload_buf, was_comp) {
+                    return false;
                 }
-                if !upload_chunk_idempotent(store, kbuf[..], payload_buf[..]) { return false; }
+            } else {
+                payload_buf.append(plain_in);
             }
+            if !upload_chunk_idempotent(store, kbuf[..], payload_buf[..]) { return false; }
         }
         man_out.chunks.push(ChunkMeta {
             seg_id:     desc.seg_id,
@@ -596,6 +650,9 @@ fn backup_to_s3<D, C, S>(core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&, st
             bloom_lo:   c_blo,
             bloom_hi:   c_bhi,
         });
+    }
+    if reused_any_prev {
+        for i in 0..BLOOM_WORDS { man_out.bloom[i] |= prev_man.bloom[i]; }
     }
 
     // Stage 43D: Populate `CompactMmr` (1.7 KiB frontier) root & leaf count over ALL manifest chunks!
@@ -1141,18 +1198,21 @@ fn gc_unreferenced_chunks<C, S>(store: C&, signer: const S&, active_branches: co
     if now_wall.sec < max_created || (now_wall.sec - max_created) < grace_sec { return 0; }
 
     var all_chunks: u8[][>..] = [];
-    if !::obj_list(store, "chunks/", all_chunks) { return 0; }
-    var deleted: i64 = 0;
-    for ck in all_chunks {
-        if !contains(live_set, ck[..]) {
-            // Per-chunk `obj_mtime` grace protects in-flight uploads whose manifest hasn't been CAS-published yet!
-            let mtime = ::obj_mtime(store, ck[..]);
-            if mtime < 0 { continue; } // Fail closed on unknown mtime!
-            if mtime > 0 && (now_wall.sec < mtime || (now_wall.sec - mtime) < grace_sec) { continue; }
-            if ::obj_del(store, ck[..]) { deleted += 1; }
+    var all_mtimes: i64[>..] = [];
+    if !::obj_list_mtimes(store, "chunks/", all_chunks, all_mtimes) { return 0; }
+    var to_del: u8[][>..] = [];
+    var idx: i64 = 0;
+    for ck_v in all_chunks {
+        let ck = ck_v[..];
+        if !contains(live_set, ck) {
+            let mtime = if idx < all_mtimes.len { all_mtimes[idx] } else { -1 };
+            if mtime >= 0 && (mtime == 0 || (now_wall.sec >= mtime && (now_wall.sec - mtime) >= grace_sec)) {
+                to_del.push(str(ck));
+            }
         }
+        idx += 1;
     }
-    return deleted;
+    return ::obj_del_batch(store, to_del[..]);
 }
 
 // ============================================================================

@@ -6,7 +6,7 @@
 //     `gfork_core::commit_batch` -> 1 `fdatasync`, 0 2PC, atomic crash-recovery!
 //   - Unfused 2-WAL: commits KV+Idem to WAL #1 (`fdatasync` #1) and Stream event to WAL #2 (`fdatasync` #2)
 //     -> 2x `fdatasync`, >= 1.8x slower!
-import std, sim, fs, os, binary, storage_sim, gfork_core, prof, elle, linearize;
+import std, sim, fs, os, binary, storage_sim, gfork_core, prof, elle, linearize, sqlite;
 
 struct F1Op {
     kind: i64 = 0, // 0 = write(key, val), 1 = read(key)
@@ -50,16 +50,21 @@ fn run_f1_direct(n_orders: i64, tmp_dir: const u8[:]) -> f64, i64, i64, bool {
     }
     storage_sim::direct_reset_stats(dev_f);
     var hist_f = prof::HdrHist {};
+    var eh = elle::ElleHistory {};
+    var lh = linearize::History<F1Op, i64> {};
     let t_f0 = clock_ns();
+    var pacer = prof::pacer_init(5000.0, t_f0); // Stage 53B: Open-loop pacer + CO-corrected HdrHist!
     var k1: u8[>..] = []; var v1: u8[>..] = [];
     var k2: u8[>..] = []; var v2: u8[>..] = [];
     var k3: u8[>..] = []; var v3: u8[>..] = [];
+    var val_probe: u8[>..] = [];
     for i in 0..n_orders {
+        let exp_ns = prof::pacer_next_expected_ns(pacer);
         let op_t0 = clock_ns();
         k1.clear(); format(k1, "inv:", i % 64);
         v1.clear(); format(v1, "stock:", 10000 - i);
         k2.clear(); format(k2, "idem:", i);
-        v2.clear(); format(v2, "ok:", i);
+        v2.clear(); format(v2, "ok:", i + 100);
         k3.clear(); format(k3, "ev:", i);
         v3.clear(); format(v3, "checkout_order_", i);
         let ok1 = gfork_core::enqueue_put(core_f, 0, 1, k1[..], v1[..], (i + 1) as u64);
@@ -68,10 +73,33 @@ fn run_f1_direct(n_orders: i64, tmp_dir: const u8[:]) -> f64, i64, i64, bool {
         if !ok3 { storage_sim::direct_close(dev_f); return 0.0, 0, 0, false; }
         let cr = gfork_core::commit_batch(core_f, dev_f, s);
         if !cr.ok || cr.count != 3 { storage_sim::direct_close(dev_f); return 0.0, 0, 0, false; }
-        prof::hdr_record(hist_f, clock_ns() - op_t0);
+        let done_ns = clock_ns();
+        let lat_ns = max(1, done_ns - min(op_t0, exp_ns));
+        prof::hdr_record_co(hist_f, lat_ns, pacer.interval_ns);
+        // Record REAL wall-clock timestamps (zero extra I/O inside timed latency window!).
+        if i < 32 {
+            let rel_s = max(1, op_t0 - t_f0);
+            let rel_e = max(rel_s + 1, done_ns - t_f0);
+            let tx = elle::tx_begin(eh, i & 3, rel_s, rel_e, elle::TxStatus.Committed);
+            elle::tx_write_reg(eh, tx, i, i + 100);
+            linearize::record(lh, i & 3, rel_s, rel_e, F1Op { kind: 0, key: i, val: i + 100 }, i + 100);
+        }
     }
     let dt_f = max(1, clock_ns() - t_f0);
     let fsyncs_f = dev_f.stat_fsyncs;
+    // Post-timing pre-crash RYW readback pass verifying immediate visibility before abrupt close!
+    for i in 0..min(n_orders, 32) {
+        let rd_s = max(2, clock_ns() - t_f0);
+        k2.clear(); format(k2, "idem:", i);
+        let fnd_p, iok_p = gfork_core::get(core_f, dev_f, s, 2, k2[..], val_probe);
+        let rd_e = max(rd_s + 1, clock_ns() - t_f0);
+        var obs_p: i64 = -1;
+        if iok_p && fnd_p && val_probe.len > 3 {
+            let pv, pok = parse_int(val_probe[3..]);
+            if pok { obs_p = pv; }
+        }
+        linearize::record(lh, (i & 3) + 4, rd_s, rd_e, F1Op { kind: 1, key: i, val: 0 }, obs_p);
+    }
     storage_sim::direct_close(dev_f);
 
     // 2. Unfused 2-WAL: separate KV+Idem WAL + Stream WAL (2 fsyncs per order!).
@@ -111,32 +139,58 @@ fn run_f1_direct(n_orders: i64, tmp_dir: const u8[:]) -> f64, i64, i64, bool {
     storage_sim::direct_close(dev_k);
     storage_sim::direct_close(dev_s);
 
-    // 3. Reopen fused DB and verify 100% atomic recovery + Elle durability + Linearizability!
+    // 2b. External Rival: Vendored SQLite 3.49.1 WAL (`synchronous=FULL`) committing 3 rows/order in 1 tx!
+    var p_sq: u8[>..] = [];
+    format(p_sq, tmp_dir, "/f1_sqlite.db");
+    let _ = delete_file(p_sq[..]);
+    let sq_db = sqlite::open(p_sq[..]);
+    var dt_sq: i64 = 1;
+    if sq_db != 0 {
+        let _ = sqlite::exec(sq_db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE kv(t INT, k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;");
+        let st_sq = sqlite::prepare(sq_db, "INSERT OR REPLACE INTO kv(t, k, v) VALUES(?, ?, ?);");
+        let t_sq0 = clock_ns();
+        for i in 0..n_orders {
+            let _ = sqlite::exec(sq_db, "BEGIN IMMEDIATE;");
+            k1.clear(); format(k1, "inv:", i % 64);
+            v1.clear(); format(v1, "stock:", 10000 - i);
+            sqlite::stmt_reset(st_sq); let _ = sqlite::bind_i64(st_sq, 1, 1); let _ = sqlite::bind_text(st_sq, 2, k1[..]); let _ = sqlite::bind_text(st_sq, 3, v1[..]); let _ = sqlite::step(st_sq);
+            k2.clear(); format(k2, "idem:", i);
+            v2.clear(); format(v2, "ok:", i + 100);
+            sqlite::stmt_reset(st_sq); let _ = sqlite::bind_i64(st_sq, 1, 2); let _ = sqlite::bind_text(st_sq, 2, k2[..]); let _ = sqlite::bind_text(st_sq, 3, v2[..]); let _ = sqlite::step(st_sq);
+            k3.clear(); format(k3, "ev:", i);
+            v3.clear(); format(v3, "checkout_order_", i);
+            sqlite::stmt_reset(st_sq); let _ = sqlite::bind_i64(st_sq, 1, 3); let _ = sqlite::bind_text(st_sq, 2, k3[..]); let _ = sqlite::bind_text(st_sq, 3, v3[..]); let _ = sqlite::step(st_sq);
+            let _ = sqlite::exec(sq_db, "COMMIT;");
+        }
+        dt_sq = max(1, clock_ns() - t_sq0);
+        sqlite::close(sq_db);
+        let _ = delete_file(p_sq[..]);
+        let _ = delete_file(str(p_sq[..], "-wal")[..]);
+        let _ = delete_file(str(p_sq[..], "-shm")[..]);
+    }
+
+    // 3. Reopen fused DB and verify 100% atomic recovery + real parsed readback Elle durability + Linearizability!
     var dev_r = storage_sim::DirectIoRing {};
     var core_r = gfork_core::GforkCore {};
     let rec_ok = gfork_core::open_direct(core_r, dev_r, s, tmp_dir, p_fused[..], cfg, false);
-    var eh = elle::ElleHistory {};
-    var lh = linearize::History<F1Op, i64> {};
-    var t_clk: i64 = 1;
+    let crash_t = max(2, clock_ns() - t_f0);
+    elle::record_crash(eh, crash_t);
     var all_match = rec_ok && core_r.bounds.tail == (n_orders * 3) as u64;
     var val_out: u8[>..] = [];
     for i in 0..min(n_orders, 32) {
-        let tx = elle::tx_begin(eh, 0, t_clk, t_clk + 1, elle::TxStatus.Committed);
-        elle::tx_write_reg(eh, tx, i, i + 100);
-        linearize::record(lh, 0, t_clk, t_clk + 1, F1Op { kind: 0, key: i, val: i + 100 }, i + 100);
-        t_clk += 2;
-    }
-    elle::record_crash(eh, t_clk);
-    t_clk += 1;
-    for i in 0..min(n_orders, 32) {
+        let rd0 = max(crash_t + 1, clock_ns() - t_f0);
         k2.clear(); format(k2, "idem:", i);
-        v2.clear(); format(v2, "ok:", i);
+        v2.clear(); format(v2, "ok:", i + 100);
         let fnd, iok = gfork_core::get(core_r, dev_r, s, 2, k2[..], val_out);
+        let rd1 = max(rd0 + 1, clock_ns() - t_f0);
         if !iok || !fnd || val_out[..] != v2[..] { all_match = false; }
-        let obs = if fnd { i + 100 } else { -1 };
+        var obs: i64 = -1;
+        if iok && fnd && val_out.len > 3 {
+            let pv, pok = parse_int(val_out[3..]);
+            if pok { obs = pv; }
+        }
         elle::record_durable_value(eh, i, obs);
-        linearize::record(lh, 0, t_clk, t_clk + 1, F1Op { kind: 1, key: i, val: 0 }, obs);
-        t_clk += 2;
+        linearize::record(lh, i & 3, rd0, rd1, F1Op { kind: 1, key: i, val: 0 }, obs);
     }
     storage_sim::direct_close(dev_r);
     let _ = delete_file(p_fused[..]);
@@ -147,9 +201,11 @@ fn run_f1_direct(n_orders: i64, tmp_dir: const u8[:]) -> f64, i64, i64, bool {
     elle::check(eh, erep);
     let lrep = linearize::check_partitioned(lh, 0, 50000, f1_step, f1_res_eq, f1_state_hash, f1_state_eq, f1_key_of);
     let ratio = (dt_u as f64) / dt_f;
+    let vs_sq = (dt_sq as f64) / dt_f;
     let ok_all = all_match && (erep.anomalies & elle::ANOM_DURABILITY) == 0 && lrep.linearizable;
     print("F1_FUSED orders=", n_orders, " fused_ms=", (dt_f as f64) / 1e6,
-          " unfused_ms=", (dt_u as f64) / 1e6, " speedup=", ratio,
+          " unfused_ms=", (dt_u as f64) / 1e6, " sqlite_full_ms=", (dt_sq as f64) / 1e6,
+          " vs_unfused=", ratio, "x vs_sqlite=", vs_sq, "x",
           " fsyncs_f=", fsyncs_f, " fsyncs_u=", fsyncs_u,
           " p99_us=", (prof::hdr_p99(hist_f) as f64) / 1e3,
           " elle_dur=", (erep.anomalies & elle::ANOM_DURABILITY),

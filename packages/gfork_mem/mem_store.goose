@@ -70,10 +70,15 @@ trusted fn consume_user_promote_cap(cap: linear UserPromoteCap) -> u64, u32 {
 }
 
 // Zoom granularity levels (`L0 -> L1 -> L2 -> Raw`).
-const ZOOM_L0_TITLE:   u8 = 0;
-const ZOOM_L1_SUMMARY: u8 = 1;
-const ZOOM_L2_DETAIL:  u8 = 2;
-const ZOOM_L3_RAW:     u8 = 3;
+const ZOOM_L0_TITLE:    u8  = 0;
+const ZOOM_L1_SUMMARY:  u8  = 1;
+const ZOOM_L2_DETAIL:   u8  = 2;
+const ZOOM_L3_RAW:      u8  = 3;
+const MEM_NO_SUPERSEDE: u32 = 0xFFFFFFFF;
+
+pure inline fn clamp_lsn32(lsn: u64) -> u32 {
+    return (if lsn > 0xFFFFFFFF { 0xFFFFFFFF } else { lsn }) as! u32;
+}
 
 // 16-byte L1-cache-hot descriptor (`4+4+2+1+1+4 = 16 B`).
 struct MemSpanRef {
@@ -290,6 +295,7 @@ root struct MemStore {
     provs:           ProvenancePtr[>..],
     sketches:        Sketch256[>..],
     salience:        f32[>..],
+    supersedes:      u32[>..], // `MEM_NO_SUPERSEDE` (0xFFFFFFFF) or node_id superseded by this node
     // Zoom text slabs (`L0` title, `L1` summary, `L2` detail [optionally FSST-compressed], `L3` CAS hex64)
     l0_text:         u8[>..],
     l0_lc:           u8[>..],
@@ -328,7 +334,7 @@ fn mem_store_init(st: MemStore&, root_dir: const u8[:]) {
     st.last_hlc = 0;
     gfork_columns::rg_mmr_init(st.mmr);
     st.fsst_trained = false;
-    st.spans.clear(); st.provs.clear(); st.sketches.clear(); st.salience.clear();
+    st.spans.clear(); st.provs.clear(); st.sketches.clear(); st.salience.clear(); st.supersedes.clear();
     st.l0_text.clear(); st.l0_lc.clear(); st.l0_offs.clear(); st.l0_lens.clear();
     st.l1_text.clear(); st.l1_lc.clear(); st.l1_offs.clear(); st.l1_lens.clear();
     st.l2_text.clear(); st.l2_offs.clear(); st.l2_lens.clear();
@@ -474,9 +480,69 @@ fn mem_put_node(st: MemStore&, tenant_id: u32, tier: TrustTier, flags_in: u8,
                         else if tier == TrustTier.UserAuthored { 0.80 }
                         else { 0.40 };
     st.salience.push(base_sal);
+    st.supersedes.push(MEM_NO_SUPERSEDE);
     st.chunk_tenants.push(tenant_id);
     st.chunk_lens.push(r_clean.len as! u32);
     st.chunk_live.push(1);
+    return nid, true;
+}
+
+// Non-destructive superseding write (`53C-AGENT-GUARD-HYGIENE`):
+// - If `supersedes_id >= 0`: validates same-tenant, live, open, non-stale node AND OWASP ASI06
+//   non-inversion (`trust_rank(tier) >= target.trust`) — fails closed otherwise!
+// - If `supersedes_id == -1`: zero-LLM auto-matches non-empty normalized L0 title within same tenant
+//   for open, non-stale nodes of `<=` trust tier.
+// - If `supersedes_id < -1`: fails closed!
+fn mem_put_superseding(st: MemStore&, tenant_id: u32, tier: TrustTier, flags_in: u8,
+                       title: const u8[:], summary: const u8[:], raw: const u8[:],
+                       ast_hash: u64, hlc_in: u64, now_ms: u64, write_cas: bool = true,
+                       supersedes_id: i64 = -1) -> u32, bool {
+    let tr = trust_rank(tier);
+    if supersedes_id < -1 {
+        st.rejected_trust += 1;
+        return 0, false;
+    }
+    if supersedes_id >= 0 {
+        if supersedes_id >= st.spans.len || st.chunk_live[supersedes_id] == 0 ||
+           st.chunk_tenants[supersedes_id] != tenant_id ||
+           st.spans[supersedes_id].valid_to_lsn != 0 ||
+           (st.spans[supersedes_id].flags & MEM_FLAG_STALE_AST) != 0 ||
+           tr < st.spans[supersedes_id].trust {
+            st.rejected_trust += 1;
+            return 0, false;
+        }
+    }
+    let nid, ok = mem_put_node(st, tenant_id, tier, flags_in, title, summary, raw, ast_hash, hlc_in, now_ms, write_cas);
+    if !ok { return 0, false; }
+    let new_lsn = st.provs[nid].valid_from_lsn;
+    let new_lsn32 = clamp_lsn32(new_lsn);
+    if supersedes_id >= 0 {
+        st.spans[supersedes_id].valid_to_lsn = new_lsn32;
+        st.provs[supersedes_id].valid_to_lsn = new_lsn;
+        st.supersedes[nid] = supersedes_id as! u32;
+        return nid, true;
+    }
+    let new_o0 = st.l0_offs[nid];
+    let new_l0_lc = st.l0_lc[new_o0..new_o0 + st.l0_lens[nid]];
+    var last_sup: u32 = MEM_NO_SUPERSEDE;
+    if new_l0_lc.len > 0 {
+        for i in 0..(nid as i64) {
+            if st.chunk_live[i] == 0 || st.chunk_tenants[i] != tenant_id ||
+               st.spans[i].valid_to_lsn != 0 ||
+               (st.spans[i].flags & MEM_FLAG_STALE_AST) != 0 ||
+               tr < st.spans[i].trust {
+                continue;
+            }
+            let o0 = st.l0_offs[i];
+            let old_l0_lc = st.l0_lc[o0..o0 + st.l0_lens[i]];
+            if old_l0_lc == new_l0_lc {
+                st.spans[i].valid_to_lsn = new_lsn32;
+                st.provs[i].valid_to_lsn = new_lsn;
+                last_sup = i as! u32;
+            }
+        }
+    }
+    st.supersedes[nid] = last_sup;
     return nid, true;
 }
 
@@ -596,7 +662,7 @@ fn mem_invalidate_if_ast_changed(st: MemStore&, nid: u32, new_ast_hash: u64) -> 
     if old_h == 0 || old_h == new_ast_hash { return false; }
     st.cur_lsn += 1;
     st.spans[idx].flags |= MEM_FLAG_STALE_AST;
-    st.spans[idx].valid_to_lsn = st.cur_lsn as! u32;
+    st.spans[idx].valid_to_lsn = clamp_lsn32(st.cur_lsn);
     st.provs[idx].valid_to_lsn = st.cur_lsn;
     return true;
 }
@@ -924,7 +990,8 @@ fn scratch_promote(sc: MemScratchpad&, st: MemStore&, key: const u8[:],
 // `<100 us` SIMD lexical recall over pre-lowercased L0/L1 slabs of active non-stale tenant-authorized nodes.
 // `min_trust = TrustTier.SessionDraft` in `wake` mode blocks `UntrustedTool` poisoning 100%!
 fn mem_lexical_recall(st: const MemStore&, caller_tenant: u32, query: const u8[:],
-                      min_trust: TrustTier, top_k: i64, out: MemRecallHit[>..]&) -> i64 {
+                      min_trust: TrustTier, top_k: i64, out: MemRecallHit[>..]&,
+                      min_coverage: f64 = 0.5) -> i64 {
     out.clear();
     if query.len == 0 || top_k <= 0 { return 0; }
     let min_t = trust_rank(min_trust);
@@ -947,6 +1014,8 @@ fn mem_lexical_recall(st: const MemStore&, caller_tenant: u32, query: const u8[:
     }
     if n_tok == 0 { return 0; }
 
+    let cov = if !(min_coverage == min_coverage) { 0.5 } else { clamp(min_coverage, 0.0, 1.0) };
+    let min_hits = n_tok * cov;
     for i in 0..st.spans.len {
         if st.chunk_live[i] == 0 || st.chunk_tenants[i] != caller_tenant { continue; }
         let sp = st.spans[i];
@@ -968,7 +1037,8 @@ fn mem_lexical_recall(st: const MemStore&, caller_tenant: u32, query: const u8[:
                 if in1 { sc += 1.5; }
             }
         }
-        if matched > 0 {
+        // Coverage-ratio abstention (`53C-AGENT-GUARD-HYGIENE`): reject weak coincidental single-token matches!
+        if matched > 0 && matched >= min_hits {
             // Monotonic trust & salience boost (VerifierProved > UserAuthored > SessionDraft)
             sc *= 1.0 + sp.trust * 0.25 + st.salience[i] * 0.3;
             out.push(MemRecallHit { node_id: sp.node_id, score: sc, trust: sp.trust, tok_est: sp.tok_est });
@@ -1082,9 +1152,5 @@ fn claim_ledger_digest_b3(lg: const ClaimLedger&, out_hex: u8[>..]&) {
     }
     let dig = blake3::hash(buf[..]);
     out_hex.clear();
-    let hex_ch = "0123456789abcdef";
-    for b in dig {
-        out_hex.push(hex_ch[((b >> 4) & 15) as! i64]);
-        out_hex.push(hex_ch[(b & 15) as! i64]);
-    }
+    binary::append_hex(out_hex, dig[..]);
 }

@@ -4,7 +4,7 @@
 //       * Fat-morph full HTML grid broadcast (`150:1–250:1+` compression ratio over persistent 64 KiB windows!)
 //       * `sealed struct sse::SubRing` slow-client eviction isolating stalled tabs with zero backpressure leak!
 //       * Compile-time `#record` + `#policy(read = "public", shared_view = true)` gate (`GridBoard_SHARED_VIEW_SAFE`)!
-import std, os, app, comptime, http, sse, zstd, brotli, gzip, sim, gfork_core, gfork_records, gfork_views, gfork_query;
+import std, os, app, comptime, http, sse, zstd, brotli, gzip, sim, gfork_core, gfork_records, gfork_views, gfork_query, spec;
 
 const GRID_W: i64 = 32;
 const GRID_H: i64 = 32;
@@ -28,7 +28,25 @@ pure fn get_board_tick(boards: const GridBoardTable&, id: i64) -> i64 {
     return boards.hot[br].tick_count;
 }
 
-#insert(whole_program) #run app::wire([gfork_records::p(), gfork_views::p(), gfork_query::p()], BUILD_MODE);
+#insert(whole_program) #run app::wire([gfork_records::p(), gfork_views::p(), gfork_query::p(), spec::p()], BUILD_MODE);
+
+@spec::scenario("live_grid_slow_client_isolation", "sim", 4)
+fn scen_live_grid_slow_client(ctx: spec::ScenarioCtx&) {
+    var stream = sse::SharedStream {};
+    let _, e0 = sse::shared_subscribe(stream, "zstd, gzip", 16);
+    let _, e1 = sse::shared_subscribe(stream, "zstd, gzip", 65536);
+    spec::scenario_given(ctx, "hub", "slow_and_fast_tabs");
+    let n_ticks: i64 = 3 + ((ctx.seed % 3) as! i64);
+    spec::scenario_when(ctx, "broadcaster", "hub", "push_fat_morph");
+    for t in 1..n_ticks + 1 {
+        var payload: u8[>..] = [];
+        format(payload, "event: grid\ndata: tick=", t, " seed=", ctx.seed, " payload=0123456789abcdef\n\n");
+        let _ = sse::shared_broadcast(stream, sse::prove_shared_view(GridBoard_SHARED_VIEW_SAFE), payload[..], t as! u64);
+        sse::shared_ack(stream, 1, 65536);
+    }
+    let _ = spec::scenario_always(ctx, "slow_tab_evicted_fast_healthy", e0 == http::ENC_ZSTD && e1 == http::ENC_ZSTD && stream.evicted == 1 && sse::shared_active_count(stream) == 1);
+    spec::scenario_sometimes(ctx, "longer_burst", n_ticks >= 5);
+}
 
 fn grid_init_gliders(cells: u8[>..]&) {
     cells.clear();
@@ -159,11 +177,24 @@ fn main() {
     var bview_ref = ActiveBoardsViewState {};
     ActiveBoardsView_rebuild(bview_ref, boards);
     assert(ActiveBoardsView_get(bview) == ActiveBoardsView_get(bview_ref));
+
+    // Stage 53B (Pack 4 Reactive): KeyedDeltaRing late-join catchup + ZSetSubHub additive coalescing!
+    var dring = sse::KeyedDeltaRing {};
+    sse::delta_ring_init(dring, 16);
+    var tw: u8[>..] = []; var cu: u8[>..] = []; var cu_lsn: u64 = 0;
+    sse::delta_ring_push(dring, n_ticks as! u64, raw_all[0..min(raw_all.len, 256)], tw);
+    assert(sse::delta_ring_catchup(dring, 0, cu, cu_lsn, true) && cu_lsn == (n_ticks as! u64) && cu.len > 0);
+    var zhub = sse::ZSetSubHub {};
+    let _f = sse::zset_hub_subscribe(zhub, 64, 0);
+    let _s = sse::zset_hub_subscribe(zhub, 1, 0);
+    assert(sse::zset_hub_publish(zhub, 1, 1, n_ticks, n_ticks as! u64, 0) == 2);
+    assert(sse::zset_hub_publish(zhub, 1, 1, 1, (n_ticks + 1) as! u64, 0) == 1 && zhub.evictions == 0);
     if n_ticks >= 4 {
         assert(stream.evicted == 1);
         assert(sse::shared_active_count(stream) == total_tabs - 1);
     }
 
+    #if !BUILD_RELEASE { assert(::spec_run_scenarios()); }
     let zst_ratio = if stream.zst_bytes > 0 { (stream.raw_bytes as f64) / stream.zst_bytes } else { 0.0 };
     let br_ratio = if stream.br_bytes > 0 { (stream.raw_bytes as f64) / stream.br_bytes } else { 0.0 };
     let gz_bytes = if n_legacy > 0 { sizeof<gzip::GzipStream> + stream.gz.win.len } else { 0 };

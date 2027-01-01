@@ -116,7 +116,10 @@ GOOSE_IMPL vector<string> CodeGen::EmitExternCall(Call *c, FnSpec *sp) {
         argstr += Snapshot(pt, x);
         if (HoldsFatRef(pt)) grows = true;
     }
-    if (sp->sf->takesloc) Append(argstr, an.empty() ? "" : ", ", CallerLoc(c->line));
+    if (sp->sf->takesloc) {
+        Append(argstr, an.empty() ? "" : ", ", CallerLoc(c->line));
+        MayAbort(c->line);
+    }
     auto colsmark = sp->sf->readsalltops ? EmitColsNotes() : string();
     if (grows) MarkFlush();
     vector<string> rets;
@@ -141,6 +144,7 @@ GOOSE_IMPL string CodeGen::ExternProto(FnSpec *sp) {
     auto dynamic = !sp->sf->dylib.empty();
     auto ret = sp->rets.empty() ? string("void") : CT(sp->rets[0]);
     string s = dynamic ? ((multitu || splitbuild) ? "GS_PROGRAM_SHARED " : "static ") : "";
+    if (!dynamic && sp->sf->ispure && !sp->rets.empty()) s += "GS_PURE ";
     s += ret;
     if (dynamic) Append(s, " (*", DlSlot(sp), ")(");
     else Append(s, " ", sp->sf->cname, "(");
@@ -656,7 +660,11 @@ GOOSE_IMPL void CodeGen::EmitSpecInvoke(Call *c, FnSpec *sp, const string &calle
     auto reach = SyncReach(sp, args, an);
     auto colsmark = ki.readsalltops ? EmitColsNotes() : string();
     MarkFlush(reach);
-    if (sp->sf->coro) L("GS_CORO_SCRIBBLE();");
+    if (sp->sf->coro) {
+        MayAbort(ln, AB_RESUME);
+        L("GS_CORO_SCRIBBLE();");
+    }
+    if (sp->sf->iscororesult) MayAbort(ln, AB_RESULT);
     (void)c;
     if (ki.cret >= 0) {
         if (declret) {
@@ -1194,7 +1202,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *al
         ind--;
         L("} break;");
     }
-    L("default: GS_UNREACHABLE(", LocArgs(c->line), ");");
+    L("default: GS_UNREACHABLE(", DebugLocArgs(c->line), ");");
     L("}");
     if (reprefix.t) EmitReprefix(sp0, reprefix, retex[0], "");
     return retex;

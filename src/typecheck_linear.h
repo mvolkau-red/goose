@@ -1,5 +1,5 @@
 // Goose compiler — the typechecker's rules for linear values (definitions of
-// TypeCheck members, typecheck.h): docs/design/ownership.md. A `linear` value
+// TypeCheck members, typecheck.h): §5.5. A `linear` value
 // carries an obligation: it is not copied, and exactly one consumer takes it
 // before it dies. Nothing here reaches codegen but the two builtins that
 // write storage (take, replace) and a move out of a struct variable, which
@@ -235,8 +235,17 @@ GOOSE_IMPL void TypeCheck::UseLinear(VarDef *vd, const Node *at) {
                       ": every path must leave a linear value held, or consumed"));
 }
 
+GOOSE_IMPL bool TypeCheck::HasRawViewed(TypeExpr *t) {
+    if (!t) return false;
+    auto lt = LoadType(t);
+    if (!lt) return false;
+    if (lt->kind == TY_STRUCT && lt->struc && lt->struc->st && lt->struc->st->rawviewed) return true;
+    if (lt->kind == TY_ARRAY) return HasRawViewed(lt->arr->sub);
+    return AnyField(lt, [&](TypeExpr *ft) { return HasRawViewed(ft); });
+}
+
 GOOSE_IMPL void TypeCheck::CheckLinearConsumeBorrows(VarDef *vd, const char *op, Node *at) {
-    if (!vd || frames.empty() || !frames.back().spec) return;
+    if (!vd || !HasRawViewed(vd->type) || frames.empty() || !frames.back().spec) return;
     struct OwnScope {
         TypeCheck &tc;
         bool saved;
@@ -248,7 +257,7 @@ GOOSE_IMPL void TypeCheck::CheckLinearConsumeBorrows(VarDef *vd, const char *op,
 }
 
 GOOSE_IMPL void TypeCheck::CheckLinearPlaceBorrows(const LVal &lv, TypeExpr *t, const char *op, Node *at) {
-    if (frames.empty() || !frames.back().spec) return;
+    if (!HasRawViewed(t) || frames.empty() || !frames.back().spec) return;
     UsedAfterCache liveness;
     auto lt = t ? LoadType(t) : nullptr;
     for (auto &tgt : ShrinkTargets(lv.AsRoots(), lt, false, true)) {
@@ -351,9 +360,9 @@ GOOSE_IMPL void TypeCheck::ConsumeLinear(Node *n, bool pointee) {
 }
 
 // A local array whose elements hold linear values, or a root struct with a
-// field that is one, must hold none where its scope ends (4.6 of the design
-// note): there is no text per element there to consume what they hold. The
-// one check `linear` adds at run time, written as the defer the program
+// field that is one, must hold none where its scope ends (§5.5): there is
+// no text per element there to consume what they hold. The one check
+// `linear` adds at run time, written as the defer the program
 // would write: `defer if xs.len != 0 { abort(...) }`, after the declaration.
 GOOSE_IMPL void TypeCheck::GuardLinearArrays(VarDecl *decl, VarDef *d) {
     auto t = d->type;
@@ -694,9 +703,9 @@ GOOSE_IMPL void TypeCheck::CallMayPropagate(Node *at, FnSpec *spec, string_view 
                           nullptr);
 }
 
-// take(place): the linear value a place holds, leaving the place empty (§4.6
-// of the design note): an optional reference's null, a slice's empty run,
-// each linear field of a struct.
+// take(place): the linear value a place holds, leaving the place empty
+// (§5.5): an optional reference's null, a slice's empty run, each linear
+// field of a struct.
 GOOSE_IMPL Val TypeCheck::CheckTake(Call *c, vector<Node *> &args) {
     linearused = true;
     auto lv = CheckLValue(args[0]);

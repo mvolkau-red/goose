@@ -38,8 +38,7 @@ GOOSE_IMPL Val NullLit::Check(TypeCheck &tc, TypeExpr *expected) {
     v.isnull = true;
     v.writable = true;   // Nothing to write: fits a writable slot or parameter.
     // Its own type only matters when nothing adapts it; FitsAt checks isnull.
-    v.type = expected && expected->kind == TY_REF && expected->ref->optional
-                 ? expected : tc.nulltype;
+    v.type = expected && (IsOptional(expected) || IsIndexOpt(expected)) ? expected : tc.nulltype;
     return v;
 }
 
@@ -115,9 +114,17 @@ GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
         tc.RequireAssigned(vd, this);
         if (vd->linear) tc.UseLinear(vd, this);
         Val v;
-        auto t = vd->narrowed ? vd->narrowed : vd->type;
+        // A writable reference to an optional index may make it null at any
+        // time, a region that had narrowed it before included (§3.11).
+        auto narrowed = vd->refwrite && IsIndexOpt(vd->type) ? nullptr : vd->narrowed;
+        auto t = narrowed ? narrowed : vd->type;
         v.type = tc.LoadType(t);
-        if (IsRefOrSlice(t)) {
+        if (IsIndexT(t) && IsIndexOpt(vd->type) && !IsIndexOpt(t)) {
+            // Known not to be null: the index it holds, as a value. A
+            // reference to the variable is one to storage that null fits.
+            vd->narrowuse = this;
+            v.writable = true;
+        } else if (IsRefOrSlice(t)) {
             v.SetProv(tc.RefProvOf(vd));
             v.lvalue = t->kind == TY_SLICE;   // A slice variable is storage; a reference is the pointee's path.
             if (v.lvalue) {
@@ -133,7 +140,7 @@ GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
             v.unsizedparam = vd->unsizedorigin ? vd->unsizedorigin : vd;
         } else {
             v.Set(vd, true);
-            v.byteview = vd->contentbyteview;
+            v.byteview = tc.HoldsByteView(vd, v.type);
             v.writable = !vd->copybind && !vd->parindex && !(vd->type && vd->type->cq);
             v.reusable = vd->reusable;
             v.nonneg = vd->nonneg;
@@ -328,7 +335,7 @@ GOOSE_IMPL Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
     }
     if (elems.empty() && !fillval && expected && expected->kind == TY_SLICE && expected->lq) {
         // [] at a linear slice is the empty run, which holds nothing and
-        // views nothing (docs/design/ownership.md 4.6): what a take()
+        // views nothing (§5.5): what a take()
         // leaves behind. It points nowhere, so a variable it initializes
         // takes its first binding from the run it is given later, at
         // whatever depth that one's pool is.
@@ -576,8 +583,13 @@ GOOSE_IMPL Val Unary::Check(TypeCheck &tc, TypeExpr *) {
     flexint = false;
     tc.ForgetCastAlt(this);
     if (op == T_BITAND) return tc.CheckRefOf(this);
-    auto v = tc.Operand(child);
+    auto v = tc.Operand(child, nullptr, op == T_NOT);
     if (op == T_NOT) {
+        if (tc.TestOptIndex(child, v)) {
+            Val r;
+            r.type = tc.ast.booltype;
+            return r;
+        }
         // Optionals are testable like conditions (§3.8 truthiness).
         auto t = tc.LoadType(v.type);
         if (t->kind != TY_BOOL && !IsOptional(t))
@@ -610,10 +622,12 @@ GOOSE_IMPL Val Binary::Check(TypeCheck &tc, TypeExpr *) {
     auto marked = (op == T_EQ || op == T_NEQ) &&
                   (TypeCheck::MayAffectFlow(left) || TypeCheck::MayAffectFlow(right));
     if (marked) entry = tc.MarkFlow();
+    auto equality = op == T_EQ || op == T_NEQ;
     Val lv, rv;
-    if (op == T_EQ || op == T_NEQ) {
+    if (equality) {
         // Propagate enum or u8-string type across `==`/`!=` so `err == Missing`,
-        // `Missing == err`, `s == "SKU-${i}"`, and `"SKU-${i}" == s` work seamlessly.
+        // `Missing == err`, `s == "SKU-${i}"`, and `"SKU-${i}" == s` work seamlessly,
+        // while still allowing `optindex = true` for `u32 in? a == null`!
         auto is_bare_cand = [&](Node *n) -> bool {
             if (Is<StrInterp>(n)) return true;
             auto id = Is<Ident>(n);
@@ -629,11 +643,11 @@ GOOSE_IMPL Val Binary::Check(TypeCheck &tc, TypeExpr *) {
             return nullptr;
         };
         if (is_bare_cand(left) && !is_bare_cand(right)) {
-            rv = tc.Operand(right);
-            lv = tc.Operand(left, prop_type(rv.type));
+            rv = tc.Operand(right, nullptr, true);
+            lv = tc.Operand(left, prop_type(rv.type), true);
         } else {
-            lv = tc.Operand(left);
-            rv = tc.Operand(right, prop_type(lv.type));
+            lv = tc.Operand(left, nullptr, true);
+            rv = tc.Operand(right, prop_type(lv.type), true);
         }
     } else {
         lv = tc.Operand(left);
@@ -660,6 +674,8 @@ GOOSE_IMPL Val Dot::Check(TypeCheck &tc, TypeExpr *) {
             if (auto en = tc.ast.LookupEnum(id->name, id->ns))
                 return tc.CheckVariantConst(this, en);
     }
+    auto start = tc.FilledRoot(this);
+    TypeCheck::Saved<Ident *> filled(tc.cur.filledroot, start ? start : tc.cur.filledroot);
     auto ov = tc.CheckV(obj, nullptr);
     if (tc.IsUntypedEmptyArray(ov.type)) tc.NoUntypedEmptyArray(ov, obj, cat(".", name));
     obj->exprtype = ov.type;
@@ -772,6 +788,12 @@ GOOSE_IMPL Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
     if (!IsIntT(st) && st->kind != TY_FLT && st->kind != TY_BOOL)
         tc.Error(this, cat("as requires a numeric or bool source, got ", tc.TypeStr(st)));
     auto tt = tc.Subst(type);
+    // An optional index converts to an index of its array alone, which a
+    // null fails as an index past the end does: the null is above every
+    // length (§3.11).
+    if (IsIndexOpt(st) &&
+        !(IsIndexT(tt) && tt->ix->arr == st->ix->arr && !tt->ix->upto && !tt->ix->opt))
+        tc.OptIndexError(child, st);
     if (IsOpaque(tt)) {
         totype = ov.type = tt;
         return ov;
@@ -831,8 +853,10 @@ GOOSE_IMPL Val ConstFor::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "const for is only valid in statement, constructor initializer or match arm lists");
 }
 
-GOOSE_IMPL Val ConstIf::Check(TypeCheck &tc, TypeExpr *) {
-    tc.Error(this, "const if is only valid in statement, constructor initializer or match arm lists");
+GOOSE_IMPL Val ConstIf::Check(TypeCheck &tc, TypeExpr *expected) {
+    auto onjoin = tc.joinpath == this;
+    auto v = tc.CheckConstIf(this, expected, true);
+    return tc.VoidIfBottom(onjoin ? v : tc.TempCopy(v));
 }
 
 GOOSE_IMPL Val ConstAssert::Check(TypeCheck &tc, TypeExpr *) {

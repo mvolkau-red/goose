@@ -137,15 +137,38 @@ pure fn sym_matches(declared: const u8[:], target: const u8[:]) -> bool {
     return declared == target || ct_short_name(declared) == target;
 }
 
-fn has_symbol(pool: const u8[:],
+fn di_has_fn_any(di: const DeclIndex&, pool: const u8[:], fns: const DeclFn[:], target: const u8[:]) -> bool {
+    if di_find_fn_exact(di, pool, fns, target) >= 0 { return true; }
+    if di.fn_short_head.len == 0 { return false; }
+    var cur = di.fn_short_head[(ptrhash_fnv1a(target) & di.fn_mask) as i64];
+    while cur >= 0 {
+        if ct_short_name(decl_str(pool, fns[cur].name)) == target { return true; }
+        cur = di.fn_short_next[cur];
+    }
+    return false;
+}
+
+fn di_has_struct_any(di: const DeclIndex&, pool: const u8[:], sts: const DeclStruct[:], target: const u8[:]) -> bool {
+    if di_find_struct_exact(di, pool, sts, target) >= 0 { return true; }
+    if di.st_short_head.len == 0 { return false; }
+    var cur = di.st_short_head[(ptrhash_fnv1a(target) & di.st_mask) as i64];
+    while cur >= 0 {
+        if ct_short_name(decl_str(pool, sts[cur].name)) == target { return true; }
+        cur = di.st_short_next[cur];
+    }
+    return false;
+}
+
+fn has_symbol(di: const DeclIndex&,
+              pool: const u8[:],
               fns: const DeclFn[:],
               structs: const DeclStruct[:],
               enums: const DeclEnum[:],
               aliases: const DeclAlias[:],
               globals: const DeclGlobal[:],
               target: const u8[:]) -> bool {
-    for f in fns { if sym_matches(decl_str(pool, f.name), target) { return true; } }
-    for st in structs { if sym_matches(decl_str(pool, st.name), target) { return true; } }
+    if di_has_fn_any(di, pool, fns, target) { return true; }
+    if di_has_struct_any(di, pool, structs, target) { return true; }
     for en in enums { if sym_matches(decl_str(pool, en.name), target) { return true; } }
     for al in aliases { if sym_matches(decl_str(pool, al.name), target) { return true; } }
     for gl in globals { if sym_matches(decl_str(pool, gl.name), target) { return true; } }
@@ -167,14 +190,15 @@ fn has_scenario(pool: const u8[:],
     return false;
 }
 
-fn has_diagram_target(pool: const u8[:],
+fn has_diagram_target(di: const DeclIndex&,
+                      pool: const u8[:],
                       fns: const DeclFn[:],
                       structs: const DeclStruct[:],
                       enums: const DeclEnum[:],
                       nvals: const DeclNoteVal[:],
                       nflds: const DeclNoteField[:],
                       target: const u8[:]) -> bool {
-    for st in structs { if sym_matches(decl_str(pool, st.name), target) { return true; } }
+    if di_has_struct_any(di, pool, structs, target) { return true; }
     for en in enums { if sym_matches(decl_str(pool, en.name), target) { return true; } }
     for nv in nvals {
         let tn = decl_str(pool, nv.type_name);
@@ -184,13 +208,13 @@ fn has_diagram_target(pool: const u8[:],
             if nm == target || sym_matches(decl_str(pool, nv.owner), target) { return true; }
         }
     }
-    for f in fns { if sym_matches(decl_str(pool, f.name), target) { return true; } }
-    return false;
+    return di_has_fn_any(di, pool, fns, target);
 }
 
 // Shared directive verifier used by BOTH `doc::verify()` (`use_fail = false` -> `check_error`)
 // and `doc::expand()` (`use_fail = true` -> `fail`).
-fn verify_doc_body(pool: const u8[:],
+fn verify_doc_body(di: const DeclIndex&,
+                   pool: const u8[:],
                    fns: const DeclFn[:],
                    structs: const DeclStruct[:],
                    enums: const DeclEnum[:],
@@ -219,10 +243,10 @@ fn verify_doc_body(pool: const u8[:],
             var label: const u8[:] = "@ref(";
             if kind == DIR_REF || kind == DIR_BADGE {
                 label = if kind == DIR_REF { "@ref(" } else { "@badge(" };
-                resolved = has_symbol(pool, fns, structs, enums, aliases, globals, sym);
+                resolved = has_symbol(di, pool, fns, structs, enums, aliases, globals, sym);
             } else if kind == DIR_DIAGRAM {
                 label = "@diagram(";
-                resolved = has_diagram_target(pool, fns, structs, enums, nvals, nflds, sym);
+                resolved = has_diagram_target(di, pool, fns, structs, enums, nvals, nflds, sym);
             } else if kind == DIR_SCENARIO_TABLE {
                 label = "@scenario_table(";
                 resolved = has_scenario(pool, nvals, nflds, sym);
@@ -249,11 +273,13 @@ fn expand(file: const u8[:], line: i64, segs: (const u8[:])[:], holes: (const u8
     let globals = decl_globals();
     let nvals = decl_note_vals();
     let nflds = decl_note_fields();
+    var di = DeclIndex {};
+    decl_index_build(di, pool, structs, [], fns);
 
     // Validate each segment and each interpolation hole INDEPENDENTLY so malformed holes
     // cannot splice across segment boundaries (e.g., `${@ref(ma}in)` is rejected!).
     for seg in segs {
-        let _ = verify_doc_body(pool, fns, structs, enums, aliases, globals, nvals, nflds,
+        let _ = verify_doc_body(di, pool, fns, structs, enums, aliases, globals, nvals, nflds,
                                 "`#doc` block", seg, file, line, true);
     }
     for raw_h in holes {
@@ -262,7 +288,7 @@ fn expand(file: const u8[:], line: i64, segs: (const u8[:])[:], holes: (const u8
             fail(str("doc::expand: invalid `#doc` interpolation `", h,
                      "` (expected single closed @ref/@badge/@diagram/@scenario_table directive)"), file, line);
         }
-        let _ = verify_doc_body(pool, fns, structs, enums, aliases, globals, nvals, nflds,
+        let _ = verify_doc_body(di, pool, fns, structs, enums, aliases, globals, nvals, nflds,
                                 "`#doc` block", h, file, line, true);
     }
     // Emit 0 bytes into generated C / release binary!
@@ -280,12 +306,14 @@ fn verify() {
     let notes = decl_notes();
     let nvals = decl_note_vals();
     let nflds = decl_note_fields();
+    var di = DeclIndex {};
+    decl_index_build(di, pool, structs, [], fns);
 
     for n in notes {
         if decl_str(pool, n.name) != "doc" { continue; }
         let owner = decl_str(pool, n.owner);
         let body = decl_str(pool, n.args);
-        let cnt = verify_doc_body(pool, fns, structs, enums, aliases, globals, nvals, nflds,
+        let cnt = verify_doc_body(di, pool, fns, structs, enums, aliases, globals, nvals, nflds,
                                   str("documentation on `", owner, "`")[..], body,
                                   decl_str(pool, n.file), n.line, false);
         if owner.len > 0 && cnt > 0 {
@@ -301,24 +329,19 @@ fn verify() {
         let title = note_field_str(pool, nflds, nv, "title", "");
         var file_buf: u8[>..] = [];
         var line: i64 = 1;
-        for f in fns {
-            if decl_str(pool, f.name) == owner {
-                file_buf.append(decl_str(pool, f.file));
-                line = f.line;
-                break;
-            }
-        }
-        if file_buf.len == 0 {
-            for st in structs {
-                if decl_str(pool, st.name) == owner {
-                    file_buf.append(decl_str(pool, st.file));
-                    line = st.line;
-                    break;
-                }
+        let fi = di_find_fn_exact(di, pool, fns, owner);
+        if fi >= 0 {
+            file_buf.append(decl_str(pool, fns[fi].file));
+            line = fns[fi].line;
+        } else {
+            let si = di_find_struct_exact(di, pool, structs, owner);
+            if si >= 0 {
+                file_buf.append(decl_str(pool, structs[si].file));
+                line = structs[si].line;
             }
         }
         if file_buf.len == 0 { file_buf.append("<doc>"); }
-        let cnt = verify_doc_body(pool, fns, structs, enums, aliases, globals, nvals, nflds,
+        let cnt = verify_doc_body(di, pool, fns, structs, enums, aliases, globals, nvals, nflds,
                                   str("documentation on `", owner, "`")[..], body,
                                   file_buf[..], line, false);
         if owner.len > 0 {
@@ -358,11 +381,14 @@ fn render_scenario_markdown(name: const u8[:], tier: const u8[:], log: const tra
     out.append("`)\n\n");
     out.append("| Step | Phase | Actor | Peer | Action / Detail |\n");
     out.append("| ---: | :--- | :--- | :--- | :--- |\n");
-    for i in 0..log.events.len {
-        let ev = log.events[i];
+    let n = trace_ir::event_count(log);
+    for i in 0..n {
+        let ev = trace_ir::event_at(log, i);
         let kn = trace_ir::kind_name(ev.kind);
         let phase = if kn == "checkpoint" { "Given" }
                     else if kn == "fault" || kn == "crash" { "Fault" }
+                    else if kn == "commit" || kn == "return" { "Then" }
+                    else if kn == "note" { "Note" }
                     else { "When" };
         let actor = trace_ir::span_str(log.pool, ev.actor_off, ev.actor_len);
         let peer = trace_ir::span_str(log.pool, ev.peer_off, ev.peer_len);
@@ -391,7 +417,9 @@ fn render_trace_mermaid(title: const u8[:], log: const trace_ir::TraceLog&, out:
         append_sanitized(out, title, false);
         out.push('\n');
     }
-    for ev in log.events {
+    let n = trace_ir::event_count(log);
+    for i in 0..n {
+        let ev = trace_ir::event_at(log, i);
         let actor = trace_ir::span_str(log.pool, ev.actor_off, ev.actor_len);
         let peer = trace_ir::span_str(log.pool, ev.peer_off, ev.peer_len);
         let lbl = trace_ir::span_str(log.pool, ev.label_off, ev.label_len);
@@ -399,23 +427,23 @@ fn render_trace_mermaid(title: const u8[:], log: const trace_ir::TraceLog&, out:
         let a = if actor.len > 0 { actor } else { "system" };
         if kn == "fault" || kn == "crash" {
             out.append("    Note over ");
-            append_sanitized(out, a, false);
+            trace_ir::append_mermaid_id(out, a);
             out.append(": FAULT ");
-            append_sanitized(out, lbl, false);
+            trace_ir::append_mermaid_text(out, lbl);
             out.push('\n');
         } else if peer.len > 0 {
             out.append("    ");
-            append_sanitized(out, a, false);
+            trace_ir::append_mermaid_id(out, a);
             out.append("->>");
-            append_sanitized(out, peer, false);
+            trace_ir::append_mermaid_id(out, peer);
             out.append(": ");
-            append_sanitized(out, lbl, false);
+            trace_ir::append_mermaid_text(out, lbl);
             out.push('\n');
         } else {
             out.append("    Note over ");
-            append_sanitized(out, a, false);
+            trace_ir::append_mermaid_id(out, a);
             out.append(": ");
-            append_sanitized(out, lbl, false);
+            trace_ir::append_mermaid_text(out, lbl);
             out.push('\n');
         }
     }
@@ -429,8 +457,10 @@ fn render_trace_mermaid(title: const u8[:], log: const trace_ir::TraceLog&, out:
 
 fn trace_log_fingerprint(log: const trace_ir::TraceLog&, out_hex: u8[>..]&) {
     var buf: u8[>..] = [];
-    format(buf, log.events.len, "\n");
-    for ev in log.events {
+    let n = trace_ir::event_count(log);
+    format(buf, n, "\n");
+    for i in 0..n {
+        let ev = trace_ir::event_at(log, i);
         let kn = trace_ir::kind_name(ev.kind);
         let actor = trace_ir::span_str(log.pool, ev.actor_off, ev.actor_len);
         let peer = trace_ir::span_str(log.pool, ev.peer_off, ev.peer_len);

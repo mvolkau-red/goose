@@ -19,6 +19,7 @@ const EV_FILE_READ:  i64 = 6;
 const EV_TIMEOUT:    i64 = 7;
 const EV_FILE_WRITE: i64 = 8;
 const EV_FILE_FSYNC: i64 = 9;
+const EV_TLS_CTRL:   i64 = 10;
 
 // Completion-shaped operation descriptor (usable directly or yielded from a `coro fn`).
 enum Op {
@@ -88,6 +89,10 @@ fn ring_free(h: i64) { http_io::ior_ring_free(h); }
 
 fn listen(h: i64, host: const u8[:], port: i64, reuseport: bool = true) -> i64 =
     http_io::ior_listen(h, host, port, reuseport);
+fn add_listen(h: i64, host: const u8[:], port: i64, reuseport: bool = true) -> i64 =
+    http_io::ior_add_listen(h, host, port, reuseport);
+fn attach_reuseport_cbpf(fd: i64, n_workers: i64) -> bool =
+    http_io::ior_attach_reuseport_cbpf(fd, n_workers);
 
 // Stage 45B (`CP-030`): Outbound non-blocking connect adopting socket directly into the ring.
 // Returns `(slot, gen, ok)`.
@@ -99,12 +104,21 @@ fn connect(h: i64, host: const u8[:], port: i64, timeout_ms: i64 = 5000) -> i64,
     return slot, gen, true;
 }
 
-// Stage 45B (`CP-030`): Enable Linux kTLS AES-GCM-128/256 offload on an active ring slot (returns false on non-Linux).
+// Stage 45B (`CP-030`) & `53B-TLS1`: Enable Linux kTLS AES-GCM-128/256 offload on an active ring slot.
+fn set_keep_fd(h: i64, on: bool) -> bool = http_io::ior_set_keep_fd(h, on);
+fn promote_recv(h: i64, slot: i64, gen: i64) -> bool = http_io::ior_promote_recv(h, slot, gen);
 fn enable_ktls(h: i64, slot: i64, gen: i64, is_tx: bool,
                key: const u8[:], iv: const u8[:], salt: const u8[:], rec_seq: const u8[:]) -> bool =
     http_io::ior_enable_ktls(h, slot, gen, is_tx, key, iv, salt, rec_seq);
+// Returns `0` on success, `-2` on Linux `<6.14` `-EBUSY` rekey, `-1` on error/unsupported.
+fn enable_ktls_ex(h: i64, slot: i64, gen: i64, is_tx: bool,
+                  key: const u8[:], iv: const u8[:], salt: const u8[:], rec_seq: const u8[:]) -> i64 =
+    http_io::ior_enable_ktls_ex(h, slot, gen, is_tx, key, iv, salt, rec_seq);
+fn send_tls_ctrl(h: i64, slot: i64, gen: i64, rec_type: i64, data: const u8[:]) -> bool =
+    http_io::ior_send_tls_ctrl(h, slot, gen, rec_type, data);
 
 fn adopt_listen(h: i64, listen_fd: i64) -> bool = http_io::ior_adopt_listen(h, listen_fd);
+fn stop_accept(h: i64) -> bool = http_io::ior_stop_accept(h);
 fn local_port(h: i64) -> i64 = http_io::ior_local_port(h);
 fn wake_fd(h: i64) -> i64 = http_io::ior_wake_fd(h);
 fn wake(h: i64) { http_io::ior_wake(h); }
@@ -240,6 +254,13 @@ fn submit_file_fsync(h: i64, fd: i64, datasync: bool, tag: i64) -> bool =
     http_io::ior_submit_file_fsync(h, fd, datasync, tag);
 fn submit_timeout(h: i64, timeout_ms: i64, tag: i64) -> bool =
     http_io::ior_submit_timeout(h, timeout_ms, tag);
+
+// Stage 53B (`53B-NT3`): Adaptive fused 1-pass 3-way `crc32q` + copy (`< 256 KiB` temporal / `>= 256 KiB` 64B-aligned NT + sfence).
+fn copy_nt_crc32c(dst: u8[:], src: const u8[:], init_crc: u32 = 0) -> u32
+    requires dst.len >= src.len
+{
+    return http_io::ior_copy_nt_crc32c(init_crc, dst, src);
+}
 
 fn submit(h: i64, op: Op) -> bool {
     return match op {

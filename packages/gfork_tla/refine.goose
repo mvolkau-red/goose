@@ -7,71 +7,10 @@ import std, os, fs, proc, blake3, json, csr;
 import core, ee_pac, session, dap, gen_tests;
 
 // ============================================================================
-// 1. `\EE` Safety Refinement (`M1-M3`): Canonical `PAC`-Backed Engine (`ee_pac.goose`)
+// 1. Symmetry+Liveness Stabilizer (`M13`) — Arbitrary-Size Bijection Check
 // ============================================================================
-// Delegates directly to `ee_pac::check_ee_safety_refinement` (arbitrary `a_n`, `T5a` 35x antichain,
-// empty `c_inits => refined = true`, fail-closed `reason_code = 3` on liveness; 0 code duplication!).
-fn check_ee_safety_refinement(
-    c_n: i64, c_inits: const i64[:], c_off: const i64[:], c_dst: const i64[:], c_proj: const i64[:],
-    a_n: i64, a_inits: const i64[:], a_off: const i64[:], a_dst: const i64[:], a_vis: const i64[:],
-    has_liveness: bool
-) -> ee_pac::EeRefineResult {
-    return ee_pac::check_ee_safety_refinement(c_n, c_inits, c_off, c_dst, c_proj, a_n, a_inits, a_off, a_dst, a_vis, has_liveness);
-}
-
-// ============================================================================
-// 2. Lamport §16.2.4 2-Clause `F -+-> G` Finite-Trace Prefix Helper (`M4-M6`)
-// ============================================================================
-// Full temporal 2-clause `F -+-> G` lives in `tools/tla/live.goose` (`live_check_while_plus_one`).
-// This finite-trace helper honors exact `n = 0` satisfiability (`f_sat_init`: `FALSE -+-> FALSE` => OK!).
-struct WhilePlusResult {
-    ok:       bool = true,
-    bad_step: i64  = -1,
-    clause:   i64  = 0, // 0=OK, 1=CLAUSE1_PREFIX_FAIL(M4), 2=CLAUSE2_PLUS1_FAIL(M5)
-}
-
-pure fn check_while_plus(f_holds: const bool[:], g_holds: const bool[:], f_sat_init: bool = true) -> WhilePlusResult {
-    if f_holds.len != g_holds.len {
-        return WhilePlusResult { ok: false, bad_step: -1, clause: 1 };
-    }
-    if !f_sat_init { return WhilePlusResult { ok: true, bad_step: -1, clause: 0 }; }
-    let n = f_holds.len;
-    var f_all_prev = true;
-    for t in 0..n {
-        let f_now = f_holds[t];
-        let g_now = g_holds[t];
-        let f_all_now = f_all_prev && f_now;
-        if f_all_now && !g_now {
-            return WhilePlusResult { ok: false, bad_step: t, clause: 1 };
-        }
-        if f_all_prev && !f_now && !g_now {
-            return WhilePlusResult { ok: false, bad_step: t, clause: 2 };
-        }
-        f_all_prev = f_all_now;
-    }
-    return WhilePlusResult { ok: true, bad_step: -1, clause: 0 };
-}
-
-// ============================================================================
-// 3. Monotonic Transposition vs Gated Ordinal (`M12`) & Symmetry+Liveness Stabilizer (`M13`)
-// ============================================================================
-enum SymmetryMode {
-    None,
-    FullPerm,
-    MonotonicTransposition, // tlaplus#854: order-only comparisons `x < y` without arithmetic OR literal comparisons (`x < 5`)
-    OrdinalRankCompress,    // FizzBee-style rank compression: UNSOUND under arithmetic OR literal comparisons (`M12`)!
-}
-
-pure fn symmetry_mode_sound(mode: SymmetryMode, uses_order_cmp: bool, uses_arith_plus: bool, uses_const_cmp: bool = false) -> bool {
-    return match mode {
-        SymmetryMode.None => true,
-        SymmetryMode.FullPerm => !uses_order_cmp && !uses_arith_plus && !uses_const_cmp,
-        SymmetryMode.MonotonicTransposition => !uses_arith_plus && !uses_const_cmp,
-        SymmetryMode.OrdinalRankCompress => !uses_arith_plus && !uses_const_cmp,
-    };
-}
-
-// Arbitrary-size (`k >= 1`, no 64-element cap!) bijection check belonging to stabilizer subgroup `G_prop` (`M13`).
+// (`\EE` refinement lives directly in `ee_pac::check_ee_safety_refinement`; full 2-clause `F -+-> G`
+// lives in `tools/tla/live.goose`; canonical M12 soundness gate lives in `tools/tla/tlc_runner.goose`.)
 fn perm_in_liveness_stabilizer_bool(perm: const i64[:], pinned: const bool[:]) -> bool {
     let k = perm.len;
     if k <= 0 || pinned.len > k { return false; }
@@ -82,22 +21,6 @@ fn perm_in_liveness_stabilizer_bool(perm: const i64[:], pinned: const bool[:]) -
         if p < 0 || p >= k || seen[p] { return false; }
         seen[p] = true;
         if i < pinned.len && pinned[i] && p != i { return false; }
-    }
-    return true;
-}
-
-pure fn perm_in_liveness_stabilizer(perm: const i64[:], pinned_mask: u64) -> bool {
-    let k = perm.len;
-    if k <= 0 || k > 64 { return false; }
-    if k < 64 && (pinned_mask >> (k as! u64)) != 0 { return false; }
-    var seen: u64 = 0;
-    for i in 0..k {
-        let p = perm[i];
-        if p < 0 || p >= k { return false; }
-        let bit = (1 as u64) << (p as! u64);
-        if (seen & bit) != 0 { return false; } // non-bijection rejected!
-        seen |= bit;
-        if ((pinned_mask >> (i as! u64)) & 1) != 0 && p != i { return false; }
     }
     return true;
 }
@@ -148,58 +71,36 @@ fn run_semantic_unslop(
         if u < has_abs_image.len && !has_abs_image[u] { rep.u13_phantom_states += 1; }
     }
 
-    // U14: Livelock slop — iterative Tarjan SCC finding non-trivial cycles containing 0 goal states
-    var idx: i64[>..] = []; idx.resize(n_states, -1);
-    var low: i64[>..] = []; low.resize(n_states, 0);
-    var on_s: bool[>..] = []; on_s.resize(n_states, false);
-    var stk: i64[>..] = [];
-    var c_u: i64[>..] = [];
-    var c_e: i64[>..] = [];
-    var cur_idx: i64 = 0;
-
-    for seed in 0..n_states {
-        if idx[seed] >= 0 { continue; }
-        idx[seed] = cur_idx; low[seed] = cur_idx; cur_idx += 1;
-        stk.push(seed); on_s[seed] = true;
-        c_u.push(seed); c_e.push(g_off[seed]);
-        while c_u.len > 0 {
-            let top = c_u.len - 1;
-            let u = c_u[top];
-            let ei = c_e[top];
-            if ei < g_off[u + 1] {
-                c_e[top] = ei + 1;
-                let w = g_dst[ei];
-                if w < 0 || w >= n_states { continue; }
-                if idx[w] < 0 {
-                    idx[w] = cur_idx; low[w] = cur_idx; cur_idx += 1;
-                    stk.push(w); on_s[w] = true;
-                    c_u.push(w); c_e.push(g_off[w]);
-                } else if on_s[w] {
-                    if idx[w] < low[u] { low[u] = idx[w]; }
-                }
-            } else {
-                c_u.pop(); c_e.pop();
-                if c_u.len > 0 {
-                    let p = c_u[c_u.len - 1];
-                    if low[u] < low[p] { low[p] = low[u]; }
-                }
-                if low[u] == idx[u] {
-                    var sz: i64 = 0;
-                    var has_g = false;
-                    var has_self = false;
-                    loop {
-                        let w = stk.pop();
-                        on_s[w] = false;
-                        sz += 1;
-                        if w < is_goal.len && is_goal[w] { has_g = true; }
-                        for e2 in g_off[w]..g_off[w + 1] {
-                            if g_dst[e2] == w { has_self = true; }
-                        }
-                        if w == u { break; }
-                    }
-                    let nontrivial = sz > 1 || has_self;
-                    if nontrivial && !has_g { rep.u14_livelock_sccs += 1; }
-                }
+    // U14: Livelock slop — canonical `csr::csr_tarjan_scc` finding non-trivial cycles containing 0 goal states.
+    var src_e: u32[>..] = [];
+    var dst_e: u32[>..] = [];
+    var has_self: u8[>..] = [];
+    has_self.resize(n_states, 0);
+    for u in 0..n_states {
+        for ei in g_off[u]..g_off[u + 1] {
+            let w = g_dst[ei];
+            if w < 0 || w >= n_states { continue; }
+            if w == u { has_self[u] = 1; }
+            src_e.push(u as! u32);
+            dst_e.push(w as! u32);
+        }
+    }
+    var cg = csr::CsrSlice<u32> {};
+    var sc = csr::GraphScratch {};
+    if csr::csr_build_directed(cg, sc, n_states, src_e[..], dst_e[..]) {
+        var comp_id: u32[>..] = [];
+        var comp_sizes: u32[>..] = [];
+        let n_scc = csr::csr_tarjan_scc(cg, sc, comp_id, comp_sizes);
+        var scc_goal: u8[>..] = []; scc_goal.resize(n_scc, 0);
+        var scc_self: u8[>..] = []; scc_self.resize(n_scc, 0);
+        for u in 0..n_states {
+            let cid = comp_id[u] as i64;
+            if u < is_goal.len && is_goal[u] { scc_goal[cid] = 1; }
+            if has_self[u] != 0 { scc_self[cid] = 1; }
+        }
+        for c in 0..n_scc {
+            if (comp_sizes[c] > 1 || scc_self[c] != 0) && scc_goal[c] == 0 {
+                rep.u14_livelock_sccs += 1;
             }
         }
     }
@@ -266,8 +167,8 @@ fn run_tla_17_self_test(out_msg: u8[>..]&) -> bool {
         let dummy_off: i64[2] = [0, 0];
         let dummy_dst: i64[0] = [];
         let dummy_p: i64[1] = [0];
-        let r_vac = check_ee_safety_refinement(1, empty_ci[..], dummy_off[..], dummy_dst[..], dummy_p[..],
-                                               1, dummy_p[..], dummy_off[..], dummy_dst[..], dummy_p[..], false);
+        let r_vac = ee_pac::check_ee_safety_refinement(1, empty_ci[..], dummy_off[..], dummy_dst[..], dummy_p[..],
+                                                       1, dummy_p[..], dummy_off[..], dummy_dst[..], dummy_p[..], false);
         if rc_ok == 0 && rc_m1 == 12 && find_bytes(out[..], "tla/ee/init_no_witness") >= 0 && r_vac.refined {
             passed += 1;
         } else { out_msg.append("FAIL M1\n"); }
@@ -379,7 +280,7 @@ fn run_tla_17_self_test(out_msg: u8[>..]&) -> bool {
         if rc_m10 == 0 && find_bytes(out[..], "4 distinct states") >= 0 { passed += 1; } else { out_msg.append("FAIL M10\n"); }
     }
 
-    // --- M11: Real `tlc --check-machine-closed` (escapable orphan PASS + `WF /\ <>[]~Next` FAIL) ---
+    // --- M11: Real `tlc --check-machine-closed` (escapable orphan PASS + `WF /\ <>[]~Next` FAIL + `Spec /\ <>[](x=1)` FAIL) ---
     {
         let tp_ok, cp_ok = st_write_spec(dir[..], "M11Ok",
             "---- MODULE M11Ok ----\nVARIABLE x\nInit == x = 0\nEscape == x = 0 /\\ x' = 1\nOrphan == x = 0 /\\ x' = 2\nNext == Escape\nSpec == Init /\\ [][Next]_x /\\ WF_x(Orphan)\n====\n",
@@ -387,14 +288,19 @@ fn run_tla_17_self_test(out_msg: u8[>..]&) -> bool {
         let tp_bad, cp_bad = st_write_spec(dir[..], "M11Bad",
             "---- MODULE M11Bad ----\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ x' = 0)\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next) /\\ <>[][~Next]_x\n====\n",
             "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n");
+        let tp_ltl, cp_ltl = st_write_spec(dir[..], "M11Ltl",
+            "---- MODULE M11Ltl ----\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ (x' = 1 \\/ x' = 2)) \\/ (x = 1 /\\ x' = 1) \\/ (x = 2 /\\ x' = 2)\nSpec == Init /\\ [][Next]_x /\\ <>[](x = 1)\n====\n",
+            "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n");
         out.clear(); err.clear();
         let rc_ok = proc::run4(tlc, "--check-machine-closed", tp_ok[..], cp_ok[..], out, err);
         out.clear(); err.clear();
         let rc_bad = proc::run4(tlc, "--check-machine-closed", tp_bad[..], cp_bad[..], out, err);
-        if rc_ok == 0 && rc_bad == 12 { passed += 1; } else { out_msg.append("FAIL M11\n"); }
+        out.clear(); err.clear();
+        let rc_ltl = proc::run4(tlc, "--check-machine-closed", tp_ltl[..], cp_ltl[..], out, err);
+        if rc_ok == 0 && rc_bad == 12 && rc_ltl == 12 { passed += 1; } else { out_msg.append("FAIL M11\n"); }
     }
 
-    // --- M12: Real `tlc --symmetry-mode=monotonic` rejects `x < 5` literal cmp & collapses valid order-only spec ---
+    // --- M12: Real `tlc --symmetry-mode=monotonic` rejects `x < 5` & sequences & collapses valid order-only spec ---
     {
         let tp_ok, cp_ok = st_write_spec(dir[..], "M12Ok",
             "---- MODULE M12Ok ----\nEXTENDS Naturals\nVARIABLE x, y\nInit == x \\in 1..4 /\\ y \\in 1..4\nNext == (x < y /\\ x' = y /\\ y' = x) \\/ (x >= y /\\ x' = x /\\ y' = y)\nInv == x <= y \\/ y <= x\n====\n",
@@ -402,12 +308,18 @@ fn run_tla_17_self_test(out_msg: u8[>..]&) -> bool {
         let tp_bad, cp_bad = st_write_spec(dir[..], "M12Bad",
             "---- MODULE M12Bad ----\nEXTENDS Naturals\nVARIABLE x, y\nInit == x \\in 1..6 /\\ y \\in 1..6\nNext == x < 5 /\\ x' = y /\\ y' = x\nInv == TRUE\n====\n",
             cfg_in);
+        let tp_seq, cp_seq = st_write_spec(dir[..], "M12Seq",
+            "---- MODULE M12Seq ----\nEXTENDS Sequences\nVARIABLE s\nInit == s = <<1, 2>>\nNext == s' = Append(s, Head(s))\nInv == TRUE\n====\n",
+            cfg_in);
         out.clear(); err.clear();
         let rc_ok = proc::run4(tlc, "--symmetry-mode=monotonic", tp_ok[..], cp_ok[..], out, err);
         let ok7 = find_bytes(out[..], "7 distinct states") >= 0;
         let av_b: (const u8[:])[] = [tlc, "--symmetry-mode=monotonic", "--format=json", tp_bad[..], cp_bad[..]];
         let rb = proc::run(av_b[..]);
-        if rc_ok == 0 && ok7 && rb.code == 2 && find_bytes(rb.out[..], "tla/symmetry/unsound_mode") >= 0 {
+        let av_sq: (const u8[:])[] = [tlc, "--symmetry-mode=monotonic", "--format=json", tp_seq[..], cp_seq[..]];
+        let rsq = proc::run(av_sq[..]);
+        if rc_ok == 0 && ok7 && rb.code == 2 && find_bytes(rb.out[..], "tla/symmetry/unsound_mode") >= 0
+           && rsq.code == 2 && find_bytes(rsq.out[..], "tla/symmetry/unsound_mode") >= 0 {
             passed += 1;
         } else { out_msg.append("FAIL M12\n"); }
     }

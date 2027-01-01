@@ -8,7 +8,7 @@
 //   3. Ordered Range Scan (`select`/cmov binary search) vs SQLite 3.49.1 B-Tree range query
 //   4. Pipelined `#bits` Binary Wire vs RESP3 (P16 batches)
 //   5. Evicted Cold `O_DIRECT` BLAKE3-256 Verified Point Reads (64 flushed keys, 4 KiB direct I/O)
-import std, os, fs, sim, prof, storage_sim, gfork_core, gfork_kv, gfork_wire, sqlite;
+import std, os, fs, sim, prof, storage_sim, gfork_core, gfork_kv, gfork_wire, sqlite, blake3;
 
 fn req(cond: bool, msg: const u8[:]) {
     if !cond { abort(msg); }
@@ -39,7 +39,7 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
     var keys_buf: u8[>..] = [];
     var k_offs: i64[>..] = [];
     var k_lens: i64[>..] = [];
-    var val64: u8[64] = [0x41; 64];
+    let val64: u8[64] = [0x41; 64];
     for i in 0..n_keys {
         let ko = keys_buf.len;
         format(keys_buf, "user:", if i < 10 { "000" } else if i < 100 { "00" } else if i < 1000 { "0" } else { "" }, i);
@@ -88,7 +88,7 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
             let k = keys_buf[k_offs[idx]..k_offs[idx] + k_lens[idx]];
             sqlite::stmt_reset(st_get);
             let _ = sqlite::bind_text(st_get, 1, k);
-            if sqlite::step(st_get) == 100 {
+            if sqlite::step(st_get) == 1 {
                 sq_out.clear();
                 sqlite::col_text(st_get, 0, sq_out);
                 acc += sq_out.len;
@@ -134,7 +134,7 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
             sqlite::stmt_reset(st_rng);
             let _ = sqlite::bind_text(st_rng, 1, "user:0500");
             let _ = sqlite::bind_text(st_rng, 2, "user:0564");
-            while sqlite::step(st_rng) == 100 { acc += 1; }
+            while sqlite::step(st_rng) == 1 { acc += 1; }
         }
         sink += acc;
     };
@@ -170,7 +170,7 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
         sink += acc;
     };
 
-    // ---- Benchmark E: Cold O_DIRECT BLAKE3-Verified Reads (evicted from Hot RAM) ----
+    // ---- Benchmark E: Cold O_DIRECT BLAKE3-Verified Reads (evicted from Hot RAM) + Durable Writes (p50/p99 + BLAKE3 parity) ----
     let cold_img = str(work_dir, "/bench_kv_cold.img");
     if file_exists(cold_img[..]) { let _ = delete_file(cold_img[..]); }
     var cdev = storage_sim::DirectIoRing {};
@@ -184,13 +184,49 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
         wal_zone_bytes: 262144,
     };
     req(gfork_kv::kv_open_direct(ckv, ccore, cdev, s, ccfg, work_dir, cold_img[..], true), "cold kv_open_direct failed");
+    var kv_w_us: f64[>..] = [];
+    var sq_w_us: f64[>..] = [];
+    let _ = sqlite::exec(db, "PRAGMA synchronous=FULL;");
+    let st_upd = sqlite::prepare(db, "INSERT OR REPLACE INTO kv(k, v) VALUES(?, ?);");
     for i in 0..64 {
         let k = keys_buf[k_offs[i]..k_offs[i] + k_lens[i]];
+        let tw0 = clock_ns();
         let _, cok = gfork_kv::kv_put(ckv, ccore, cdev, s, k, val64[..]);
+        kv_w_us.push((clock_ns() - tw0) / 1e3);
         req(cok, "cold kv_put failed");
+        let ts0 = clock_ns();
+        let _ = sqlite::exec(db, "BEGIN IMMEDIATE;");
+        sqlite::stmt_reset(st_upd);
+        let _ = sqlite::bind_text(st_upd, 1, k);
+        let _ = sqlite::bind_text(st_upd, 2, val64[..]);
+        let _ = sqlite::step(st_upd);
+        let _ = sqlite::exec(db, "COMMIT;");
+        sq_w_us.push((clock_ns() - ts0) / 1e3);
     }
+    let kv_ws = prof::summarize(kv_w_us[..]);
+    let sq_ws = prof::summarize(sq_w_us[..]);
     req(gfork_kv::kv_flush_cold(ckv, ccore, cdev, s, true), "cold kv_flush_cold failed");
+    // BLAKE3 byte-for-byte parity check across ALL 64 durable keys between GforkKV cold O_DIRECT and SQLite WAL!
+    var h_kv = blake3::Hasher {};
+    var h_sq = blake3::Hasher {};
     var cold_out: u8[>..] = [];
+    for i in 0..64 {
+        let k = keys_buf[k_offs[i]..k_offs[i] + k_lens[i]];
+        let f, ok = gfork_kv::kv_get(ckv, ccore, cdev, s, k, cold_out);
+        req(ok && f, "cold parity read failed");
+        blake3::update(h_kv, cold_out[..]);
+        sqlite::stmt_reset(st_get);
+        let _ = sqlite::bind_text(st_get, 1, k);
+        req(sqlite::step(st_get) == 1, "sqlite parity read failed");
+        sq_out.clear();
+        sqlite::col_text(st_get, 0, sq_out);
+        blake3::update(h_sq, sq_out[..]);
+    }
+    var d_kv: u8[32] = [0; 32];
+    var d_sq: u8[32] = [0; 32];
+    blake3::finalize(h_kv, d_kv);
+    blake3::finalize(h_sq, d_sq);
+    req(d_kv[..] == d_sq[..], "BLAKE3 value parity mismatch between GforkKV and SQLite WAL!");
     let n_cold_reads: i64 = 256;
     let rep_kv_cold = prof::repeat_test(n_cold_reads * 64, 6, 150, 20) {
         var acc: i64 = 0;
@@ -226,7 +262,9 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
     print("Speedups: hot_get=", kv_hot_ops / max(sq_hot_ops, 1.0), "x  range64=",
           kv_rng_ops / max(sq_rng_ops, 1.0), "x  wire_p16_vs_resp3=",
           wire_p16_ops / max(resp_p16_ops, 1.0), "x  cold_odirect_ops=", kv_cold_ops,
-          "  (sink=", sink, ")\n");
+          "  durable_write_p50_us(kv/sq)=", kv_ws.p50_val, "/", sq_ws.p50_val,
+          "  durable_write_p99_us(kv/sq)=", kv_ws.p99_val, "/", sq_ws.p99_val,
+          "  blake3_parity=EXACT  (sink=", sink, ")\n");
 
     metrics.push(prof::Metric { name: "gfork_kv_hot_get_ops", unit: "ops/s", value: kv_hot_ops, higher_is_better: true });
     metrics.push(prof::Metric { name: "sqlite3_wal_get_ops", unit: "ops/s", value: sq_hot_ops, higher_is_better: true });

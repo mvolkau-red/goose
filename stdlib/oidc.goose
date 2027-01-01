@@ -260,6 +260,162 @@ fn tenant_id_from_org(org: const u8[:]) -> u64 {
     return if h == 0 { 1 } else { h };
 }
 
+// `53B-SEC-CLUSTER` (AUTH-08): Unforgeable mTLS SPIFFE SVID -> `VerifiedViewer` (`acr = 3`)
+// so ONE `#policy` engine governs both OIDC humans and mTLS machine workloads!
+trusted fn viewer_from_mtls_spiffe(spiffe_uri: const u8[:], expected_trust_domain: const u8[:],
+                                   roles_mask: u64, exp: time::WallSec) -> VerifiedViewer, bool {
+    if spiffe_uri.len < 12 || spiffe_uri.len > 128 || expected_trust_domain.len == 0 || expected_trust_domain.len > 64 {
+        return VerifiedViewer {}, false;
+    }
+    if !starts_with(spiffe_uri, "spiffe://") { return VerifiedViewer {}, false; }
+    let rest = spiffe_uri[9..];
+    let sl = find_byte(rest, '/');
+    if sl <= 0 || sl + 1 >= rest.len { return VerifiedViewer {}, false; }
+    let td = rest[0..sl];
+    if td != expected_trust_domain { return VerifiedViewer {}, false; }
+    let wpath = rest[sl + 1..];
+    // Strict SPIFFE workload path hygiene: `[a-zA-Z0-9._-/]` only (blocks `%`, `?`, `#`, `\`, ctrl, `//`, `.`, `..`).
+    var seg_start: i64 = 0;
+    for i in 0..wpath.len {
+        let c = wpath[i];
+        let ok_ch = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '.' || c == '_' || c == '-' || c == '/';
+        if !ok_ch { return VerifiedViewer {}, false; }
+        if c == '/' {
+            let seg = wpath[seg_start..i];
+            if seg.len == 0 || seg == "." || seg == ".." { return VerifiedViewer {}, false; }
+            seg_start = i + 1;
+        }
+    }
+    let last_seg = wpath[seg_start..];
+    if last_seg.len == 0 || last_seg == "." || last_seg == ".." { return VerifiedViewer {}, false; }
+    var v = VerifiedViewer {
+        sub_len:    spiffe_uri.len as! i32,
+        org_len:    td.len as! i32,
+        tenant_id:  tenant_id_from_org(td),
+        roles_mask: roles_mask,
+        acr_level:  3,
+        exp:        exp,
+        ..
+    };
+    copy_from(v.sub[0..spiffe_uri.len], spiffe_uri);
+    copy_from(v.org_id[0..td.len], td);
+    return v, true;
+}
+
+// `53C-WEB-PE-HYGIENE-V2`: Z3-proved RFC 8693 / OWASP ASI02+ASI03 Confused-Deputy defense.
+// Monotonic attenuation invariant proved statically by Z3 on every construction:
+//   - `(eff_roles & ~root_roles) == 0` (agent/delegate can NEVER amplify root viewer roles)
+//   - `eff_acr <= root_acr` and `eff_exp_sec <= root_exp_sec`
+//   - `1 <= hop_depth <= 4` (bounded delegation chain)
+//   - `tenant_id == root_tenant_id` (cross-tenant hopping unrepresentable)
+const DELEGATED_MAX_HOPS: u8 = 4;
+
+sealed struct DelegatedViewer
+    invariant (self.eff_roles & ~self.root_roles) == 0 &&
+              self.eff_acr <= self.root_acr &&
+              self.eff_exp_sec <= self.root_exp_sec &&
+              self.hop_depth >= 1 && self.hop_depth <= 4 &&
+              self.tenant_id == self.root_tenant_id &&
+              self.root_sub_len >= 0 && self.root_sub_len <= 128 &&
+              self.act_sub_len >= 0 && self.act_sub_len <= 128
+{
+    root_sub:       u8[128] = [0; 128],
+    root_sub_len:   i32     = 0,
+    act_sub:        u8[128] = [0; 128],
+    act_sub_len:    i32     = 0,
+    root_tenant_id: u64     = 0,
+    tenant_id:      u64     = 0,
+    root_roles:     u64     = 0,
+    eff_roles:      u64     = 0,
+    root_acr:       u8      = 0,
+    eff_acr:        u8      = 0,
+    root_exp_sec:   i64     = 0,
+    eff_exp_sec:    i64     = 0,
+    hop_depth:      u8      = 1,
+}
+
+pure fn empty_delegated_viewer() -> DelegatedViewer = DelegatedViewer {}
+pure fn delegated_sub(dv: const DelegatedViewer&) -> const u8[:] { dv.root_sub[..dv.root_sub_len] }
+pure fn delegated_actor(dv: const DelegatedViewer&) -> const u8[:] { dv.act_sub[..dv.act_sub_len] }
+pure fn delegated_tenant_id(dv: const DelegatedViewer&) -> u64 { dv.tenant_id }
+pure fn delegated_root_roles(dv: const DelegatedViewer&) -> u64 { dv.root_roles }
+pure fn delegated_root_acr(dv: const DelegatedViewer&) -> u8 { dv.root_acr }
+pure fn delegated_roles_mask(dv: const DelegatedViewer&) -> u64 { dv.eff_roles }
+pure fn delegated_acr(dv: const DelegatedViewer&) -> u8 { dv.eff_acr }
+pure fn delegated_exp(dv: const DelegatedViewer&) -> time::WallSec { time::wall_from_sec(dv.eff_exp_sec) }
+pure fn delegated_hop_depth(dv: const DelegatedViewer&) -> u8 { dv.hop_depth }
+
+trusted fn delegate_viewer(root: const VerifiedViewer&, act_sub: const u8[:],
+                           cap_roles: u64, max_acr: u8,
+                           now: time::WallSec, ttl_sec: i64) -> DelegatedViewer, bool {
+    let rsub = viewer_sub(root);
+    if rsub.len <= 0 || rsub.len > 128 || act_sub.len <= 0 || act_sub.len > 128 ||
+       ttl_sec <= 0 || cap_roles == 0 || time::wall_expired(root.exp, now) {
+        return DelegatedViewer {}, false;
+    }
+    let req_exp, ok_add = safe_wall_add(now.sec, ttl_sec);
+    if !ok_add { return DelegatedViewer {}, false; }
+    let eff_exp = if req_exp < root.exp.sec { req_exp } else { root.exp.sec };
+    if eff_exp <= now.sec { return DelegatedViewer {}, false; }
+    let eff_roles = root.roles_mask & cap_roles;
+    if eff_roles == 0 { return DelegatedViewer {}, false; }
+    let eff_acr = if max_acr < root.acr_level { max_acr } else { root.acr_level };
+    var dv = DelegatedViewer {
+        root_sub_len:   rsub.len as! i32,
+        act_sub_len:    act_sub.len as! i32,
+        root_tenant_id: root.tenant_id,
+        tenant_id:      root.tenant_id,
+        root_roles:     root.roles_mask,
+        eff_roles:      eff_roles,
+        root_acr:       root.acr_level,
+        eff_acr:        eff_acr,
+        root_exp_sec:   root.exp.sec,
+        eff_exp_sec:    eff_exp,
+        hop_depth:      1,
+        ..
+    };
+    copy_from(dv.root_sub[0..rsub.len], rsub);
+    copy_from(dv.act_sub[0..act_sub.len], act_sub);
+    return dv, true;
+}
+
+trusted fn delegate_further(parent: const DelegatedViewer&, next_act_sub: const u8[:],
+                            cap_roles: u64, max_acr: u8,
+                            now: time::WallSec, ttl_sec: i64) -> DelegatedViewer, bool {
+    if parent.root_sub_len <= 0 || parent.root_sub_len > 128 ||
+       parent.hop_depth < 1 || parent.hop_depth >= DELEGATED_MAX_HOPS ||
+       next_act_sub.len <= 0 || next_act_sub.len > 128 ||
+       ttl_sec <= 0 || cap_roles == 0 || now.sec >= parent.eff_exp_sec {
+        return DelegatedViewer {}, false;
+    }
+    let req_exp, ok_add = safe_wall_add(now.sec, ttl_sec);
+    if !ok_add { return DelegatedViewer {}, false; }
+    let eff_exp = if req_exp < parent.eff_exp_sec { req_exp } else { parent.eff_exp_sec };
+    if eff_exp <= now.sec { return DelegatedViewer {}, false; }
+    let eff_roles = parent.eff_roles & cap_roles;
+    if eff_roles == 0 { return DelegatedViewer {}, false; }
+    let eff_acr = if max_acr < parent.eff_acr { max_acr } else { parent.eff_acr };
+    var dv = DelegatedViewer {
+        root_sub_len:   parent.root_sub_len,
+        act_sub_len:    next_act_sub.len as! i32,
+        root_tenant_id: parent.root_tenant_id,
+        tenant_id:      parent.root_tenant_id,
+        root_roles:     parent.root_roles,
+        eff_roles:      eff_roles,
+        root_acr:       parent.root_acr,
+        eff_acr:        eff_acr,
+        root_exp_sec:   parent.root_exp_sec,
+        eff_exp_sec:    eff_exp,
+        hop_depth:      parent.hop_depth + 1,
+        ..
+    };
+    let rl = parent.root_sub_len as i64;
+    copy_from(dv.root_sub[0..rl], parent.root_sub[0..rl]);
+    copy_from(dv.act_sub[0..next_act_sub.len], next_act_sub);
+    return dv, true;
+}
+
 // One-shot OAuth 2.1 authorization transaction (field-granular `#secret code_verifier` + `linear` at API boundary).
 // Statically prevents PKCE verifier reuse, Mix-Up cross-wiring, or secret logging!
 sealed struct PendingAuthTx {
@@ -385,30 +541,8 @@ root struct DiscoveryWire {
     pushed_authorization_request_endpoint: u8[>..] = [],
 }
 
-// Strict loopback-HTTP validator: requires exact `http://127.0.0.1:<1..65535>` or
-// `http://localhost:<1..65535>` followed ONLY by end-of-string, `/`, or `?` (blocks `@` / `\` SSRF!).
-pure fn is_loopback_http(u: const u8[:]) -> bool {
-    var p: i64 = 0;
-    if starts_with(u, "http://127.0.0.1:") { p = 17; }
-    else if starts_with(u, "http://localhost:") { p = 17; }
-    else { return false; }
-    if p >= u.len || u[p] == '0' { return false; }
-    var port: i64 = 0;
-    var digits: i64 = 0;
-    while p < u.len && u[p] >= '0' && u[p] <= '9' {
-        port = port * 10 + (u[p] - '0');
-        digits += 1;
-        if digits > 5 || port > 65535 { return false; }
-        p += 1;
-    }
-    if digits == 0 || port <= 0 || port > 65535 { return false; }
-    if p < u.len && u[p] != '/' && u[p] != '?' { return false; }
-    for i in p..u.len {
-        let c = u[i];
-        if c <= 0x20 || c >= 0x7f || c == '#' || c == '\\' { return false; }
-    }
-    return true;
-}
+// Delegates to canonical `url::is_loopback_http` (`53C-WEB-PE-HYGIENE-V2`).
+pure fn is_loopback_http(u: const u8[:]) -> bool = url::is_loopback_http(u);
 
 fn endpoint_url_ok(u: const u8[:], allow_http_loopback: bool) -> bool {
     if u.len == 0 || u.len > 2048 || find_byte(u, '#') >= 0 { return false; }
@@ -455,20 +589,14 @@ root struct JwkWire {
 }
 
 pure fn rsa_params_safe(nb: const u8[:], eb: const u8[:]) -> bool {
-    // Strip leading zero bytes; RFC 7518 §3.3 requires >= 2048-bit odd RSA modulus (MSB set at 256 B) & odd e >= 3!
-    var ns: i64 = 0;
-    while ns < nb.len && nb[ns] == 0 { ns += 1; }
-    let n_eff = nb.len - ns;
-    if n_eff < 256 || n_eff > 512 { return false; }
-    if n_eff == 256 && (nb[ns] & 0x80) == 0 { return false; }
+    // RFC 7518 §§6.3.1.1-6.3.1.2: minimal Base64urlUInt encoding (NO leading 0x00 bytes -> canonical RFC 7638 jkt!),
+    // >= 2048-bit odd RSA modulus (MSB set at 256 B) and odd exponent e >= 3!
+    if nb.len < 256 || nb.len > 512 || nb[0] == 0 { return false; }
+    if nb.len == 256 && (nb[0] & 0x80) == 0 { return false; }
     if (nb[nb.len - 1] & 1) == 0 { return false; }
-    var es: i64 = 0;
-    while es < eb.len && eb[es] == 0 { es += 1; }
-    let e_eff = eb.len - es;
-    if e_eff <= 0 || e_eff > 8 { return false; }
-    // Exponent must be odd and >= 3.
+    if eb.len <= 0 || eb.len > 8 || eb[0] == 0 { return false; }
     if (eb[eb.len - 1] & 1) == 0 { return false; }
-    if e_eff == 1 && eb[es] < 3 { return false; }
+    if eb.len == 1 && eb[0] < 3 { return false; }
     return true;
 }
 
@@ -604,6 +732,8 @@ root struct OidcClaims {
     jti:                   u8[>..]       = [],
     acr:                   u8[>..]       = [],
     org_id:                u8[>..]       = [],
+    cnf_jkt:               u8[>..]       = [],
+    cnf_x5t_s256:          u8[>..]       = [],
     exp:                   time::WallSec = time::WallSec { sec: 0 },
     nbf:                   time::WallSec = time::WallSec { sec: 0 },
     iat:                   time::WallSec = time::WallSec { sec: 0 },
@@ -651,6 +781,8 @@ fn claims_clear(out: OidcClaims&) {
     out.jti.clear();
     out.acr.clear();
     out.org_id.clear();
+    out.cnf_jkt.clear();
+    out.cnf_x5t_s256.clear();
     out.exp = time::WallSec { sec: 0 };
     out.nbf = time::WallSec { sec: 0 };
     out.iat = time::WallSec { sec: 0 };
@@ -678,8 +810,9 @@ fn mark_seen_bit(seen: u32&, bit: u32, r: json::Reader&) -> bool {
 // Rejects malformed JSON, escaped-key smuggling (`\u0061lg`), AND duplicate security keys!
 fn parse_claims_json(raw: const u8[:], expected_aud: const u8[:], adapter: IdpAdapter,
                      client_id: const u8[:], out: OidcClaims&) -> bool {
-    var r = json::reader(raw);
     claims_clear(out);
+    if !json::validate_unique_keys(raw) { return false; }
+    var r = json::reader(raw);
     var scratch: u8[>..] = [];
     var seen: u32 = 0;
     json::each_member_decoded(r) { key =>
@@ -851,6 +984,24 @@ fn parse_claims_json(raw: const u8[:], expected_aud: const u8[:], adapter: IdpAd
                     }
                 }
             },
+            "cnf" => {
+                if mark_seen_bit(seen, 1 << 18, r) {
+                    if json::peek(r) == '{' {
+                        var cseen: u32 = 0;
+                        json::each_member_decoded(r) { ck =>
+                            if ck == "jkt" {
+                                if mark_seen_bit(cseen, 1 << 0, r) { json_set_str(r, scratch, out.cnf_jkt); }
+                            } else if ck == "x5t#S256" {
+                                if mark_seen_bit(cseen, 1 << 1, r) { json_set_str(r, scratch, out.cnf_x5t_s256); }
+                            } else {
+                                json::skip(r);
+                            }
+                        };
+                    } else {
+                        json::fail(r, "cnf must be JSON object");
+                    }
+                }
+            },
             _ => { json::skip(r); },
         };
     };
@@ -901,6 +1052,7 @@ fn verify_jwt(jwt: const u8[:], snap: const JwksSnapshot&, expected_issuer: cons
 
     var hdr_raw: u8[>..] = [];
     if !base64::decode_url(hdr_raw, hdr_b64) || hdr_raw.len == 0 || hdr_raw.len > 2048 { return false; }
+    if !json::validate_unique_keys(hdr_raw[..]) { return false; }
 
     // Parse header strictly (decoding escaped keys, rejecting ANY duplicate header key & `crit`).
     var hp = json::reader(hdr_raw[..]);
@@ -987,11 +1139,14 @@ fn verify_jwt(jwt: const u8[:], snap: const JwksSnapshot&, expected_issuer: cons
     if ok && out_claims.has_iat && out_claims.iat.sec > now_wall.sec &&
        (out_claims.iat.sec - now_wall.sec) > skew { ok = false; }
 
-    // RFC 8966 §2.8 + RFC 7515 §4.1.9 + RFC 9068 Logout / Access / ID Token `typ` separation!
+    // RFC 8966 §2.8 + RFC 7515 §4.1.9 + RFC 9068 + RFC 9449 Logout / Access / ID / DPoP `typ` separation!
     let is_logout_typ = eq_ignore_ascii_case(typ_s[..], "logout+jwt") ||
                         eq_ignore_ascii_case(typ_s[..], "application/logout+jwt");
     let is_at_typ = eq_ignore_ascii_case(typ_s[..], "at+jwt") ||
                     eq_ignore_ascii_case(typ_s[..], "application/at+jwt");
+    let is_dpop_typ = eq_ignore_ascii_case(typ_s[..], "dpop+jwt") ||
+                      eq_ignore_ascii_case(typ_s[..], "application/dpop+jwt");
+    if ok && is_dpop_typ { ok = false; }
     if ok && is_logout_token {
         if !out_claims.is_backchannel_logout || out_claims.has_nonce ||
            out_claims.jti.len == 0 || (out_claims.sid.len == 0 && out_claims.sub.len == 0) {
@@ -1020,11 +1175,296 @@ fn verify_jwt(jwt: const u8[:], snap: const JwksSnapshot&, expected_issuer: cons
 }
 
 // ============================================================================
+// 4B. FAPI 2.0 Sender-Constrained Tokens: RFC 9449 DPoP & RFC 8705 mTLS `cnf`
+// ============================================================================
+
+// Internal helper assuming `k` already passed `jwk_entry_from_wire` (avoids double decode/SPKI build).
+fn jwk_thumbprint_validated(k: const JwkWire&, out_b64url: u8[>..]&) -> bool {
+    out_b64url.clear();
+    var canon: u8[>..] = [];
+    if k.kty[..] == "EC" {
+        format(canon, "{\"crv\":\"", k.crv[..], "\",\"kty\":\"EC\",\"x\":\"", k.x[..], "\",\"y\":\"", k.y[..], "\"}");
+    } else if k.kty[..] == "OKP" {
+        format(canon, "{\"crv\":\"", k.crv[..], "\",\"kty\":\"OKP\",\"x\":\"", k.x[..], "\"}");
+    } else if k.kty[..] == "RSA" {
+        format(canon, "{\"e\":\"", k.e[..], "\",\"kty\":\"RSA\",\"n\":\"", k.n[..], "\"}");
+    } else {
+        return false;
+    }
+    let d = crypto::sha256(canon[..]);
+    base64::encode_url(out_b64url, d[..]);
+    return out_b64url.len == 43;
+}
+
+// RFC 7638 canonical JWK SHA-256 thumbprint (`jkt`, 43-char base64url).
+// Rejects symmetric (`oct`), weak/non-minimal RSA (<2048-bit or leading 0x00), unsupported curves, or bad base64url!
+fn jwk_thumbprint_s256(k: const JwkWire&, out_b64url: u8[>..]&) -> bool {
+    out_b64url.clear();
+    var kw = JwkWire {};
+    kw.kty.append(k.kty[..]);
+    kw.kid.append("dpop");
+    kw.use.append(k.use[..]);
+    kw.alg.append(k.alg[..]);
+    kw.crv.append(k.crv[..]);
+    kw.n.append(k.n[..]);
+    kw.e.append(k.e[..]);
+    kw.x.append(k.x[..]);
+    kw.y.append(k.y[..]);
+    var ent = JwksKeyEntry {};
+    if !jwk_entry_from_wire(kw, ent) { return false; }
+    return jwk_thumbprint_validated(k, out_b64url);
+}
+
+// RFC 8705 §3.1: Computes base64url(SHA-256(peer DER cert)) (`x5t#S256`) from `tls_crypto::conn_peer_cert_sha256`.
+fn cert_thumbprint_x5t_s256(peer_cert_sha256: const u8[:], out_b64url: u8[>..]&) -> bool {
+    out_b64url.clear();
+    if peer_cert_sha256.len != 32 { return false; }
+    base64::encode_url(out_b64url, peer_cert_sha256);
+    return out_b64url.len == 43;
+}
+
+// RFC 8705 §3: Verifies mTLS certificate-bound access token (`claims.cnf["x5t#S256"] == base64url(peer_sha256)`).
+fn verify_mtls_cnf(claims: const OidcClaims&, peer_cert_sha256: const u8[:]) -> bool {
+    if claims.cnf_x5t_s256.len != 43 || peer_cert_sha256.len != 32 { return false; }
+    var expected: u8[>..] = [];
+    if !cert_thumbprint_x5t_s256(peer_cert_sha256, expected) { return false; }
+    return crypto::ct_eq(claims.cnf_x5t_s256[..], expected[..]);
+}
+
+// 2-generation dynamic `RollingSet` preventing RFC 9449 DPoP `jti` proof replay
+// (`53B-SEC-SUPPLY-HARDEN`: default 16,384 slots eliminates 256-slot self-DoS at >0.85 req/s; still fails closed on saturation!).
+struct DpopReplayCache {
+    window_ms:      i64             = 300000,
+    capacity:       i64             = 16384,
+    init_window_ms: i64             = 0,
+    seen:           ilp::RollingSet = ilp::RollingSet {},
+}
+
+fn dpop_replay_new(window_ms: i64 = 300000, capacity: i64 = 16384) -> DpopReplayCache {
+    let w = if window_ms < 1000 { 1000 } else { window_ms };
+    let cap = if capacity < 256 { 256 } else { capacity };
+    return DpopReplayCache { window_ms: w, capacity: cap, init_window_ms: 0, seen: ilp::RollingSet {} };
+}
+
+fn parse_dpop_public_jwk(raw_obj: const u8[:], out_kw: JwkWire&) -> bool {
+    var r = json::reader(raw_obj);
+    var scratch: u8[>..] = [];
+    var seen: u32 = 0;
+    var has_priv = false;
+    json::each_member_decoded(r) { key =>
+        match key {
+            "kty" => { if mark_seen_bit(seen, 1 << 0, r) { json_set_str(r, scratch, out_kw.kty); } },
+            "crv" => { if mark_seen_bit(seen, 1 << 1, r) { json_set_str(r, scratch, out_kw.crv); } },
+            "alg" => { if mark_seen_bit(seen, 1 << 2, r) { json_set_str(r, scratch, out_kw.alg); } },
+            "use" => { if mark_seen_bit(seen, 1 << 3, r) { json_set_str(r, scratch, out_kw.use); } },
+            "n"   => { if mark_seen_bit(seen, 1 << 4, r) { json_set_str(r, scratch, out_kw.n); } },
+            "e"   => { if mark_seen_bit(seen, 1 << 5, r) { json_set_str(r, scratch, out_kw.e); } },
+            "x"   => { if mark_seen_bit(seen, 1 << 6, r) { json_set_str(r, scratch, out_kw.x); } },
+            "y"   => { if mark_seen_bit(seen, 1 << 7, r) { json_set_str(r, scratch, out_kw.y); } },
+            // RFC 9449 §4.2: embedded `jwk` MUST NOT contain private key material!
+            "d" | "p" | "q" | "dp" | "dq" | "qi" | "oth" | "k" => {
+                has_priv = true;
+                json::skip(r);
+            },
+            _ => { json::skip(r); },
+        };
+    };
+    return json::finish(r) && !has_priv && out_kw.kty.len > 0;
+}
+
+// RFC 9449 §4.3: Verifies a DPoP proof JWT (`typ: dpop+jwt`, asymmetric `alg` in `allowed_algs`,
+// embedded public `jwk`, JWS sig, `htm`, canonicalized `htu` via `url::normalize_http` rejecting
+// query/fragment in the proof claim, overflow-free `iat` freshness, optional `ath`, optional `nonce`,
+// pre-replay `expected_jkt` check, and fail-closed `jti` replay protection!).
+fn verify_dpop_proof(proof_jwt: const u8[:], expected_htm: const u8[:], expected_htu: const u8[:],
+                     access_token: const u8[:], allowed_algs: u8,
+                     now_wall: time::WallSec, now_mono: time::MonoNs, max_age_sec: i64,
+                     replay: DpopReplayCache&, out_jkt: u8[>..]&,
+                     expected_nonce: const u8[:] = "",
+                     expected_jkt: const u8[:] = "",
+                     clock_skew_sec: i64 = DEFAULT_SKEW_SEC) -> bool {
+    out_jkt.clear();
+    if proof_jwt.len < 16 || proof_jwt.len > MAX_JWT_BYTES ||
+       expected_htm.len == 0 || expected_htu.len == 0 || now_wall.sec < 0 {
+        return false;
+    }
+    var norm_exp_htu: u8[>..] = [];
+    if !url::normalize_http(expected_htu, norm_exp_htu, false) { return false; }
+
+    let d1 = find_byte(proof_jwt, '.');
+    if d1 <= 0 || d1 + 2 >= proof_jwt.len { return false; }
+    let rest = proof_jwt[d1 + 1..];
+    let d2_rel = find_byte(rest, '.');
+    if d2_rel <= 0 || d2_rel + 1 >= rest.len { return false; }
+    let d2 = d1 + 1 + d2_rel;
+    if find_byte(proof_jwt[d2 + 1..], '.') >= 0 { return false; }
+
+    var hdr_raw: u8[>..] = [];
+    if !base64::decode_url(hdr_raw, proof_jwt[..d1]) || hdr_raw.len == 0 || hdr_raw.len > 4096 { return false; }
+    if !json::validate_unique_keys(hdr_raw[..]) { return false; }
+
+    var hp = json::reader(hdr_raw[..]);
+    var alg_s: u8[>..] = [];
+    var typ_s: u8[>..] = [];
+    var jwk_obj: u8[>..] = [];
+    var has_crit = false;
+    var hscratch: u8[>..] = [];
+    var hseen: u32 = 0;
+    json::each_member_decoded(hp) { hkey =>
+        if hkey == "alg" {
+            if mark_seen_bit(hseen, 1 << 0, hp) { json_set_str(hp, hscratch, alg_s); }
+        } else if hkey == "typ" {
+            if mark_seen_bit(hseen, 1 << 1, hp) { json_set_str(hp, hscratch, typ_s); }
+        } else if hkey == "jwk" {
+            if mark_seen_bit(hseen, 1 << 2, hp) {
+                if json::peek(hp) != '{' {
+                    json::fail(hp, "jwk must be object");
+                } else {
+                    let s0 = hp.pos;
+                    json::skip(hp);
+                    if hp.error.len == 0 { jwk_obj.append(hdr_raw[s0..hp.pos]); }
+                }
+            }
+        } else if hkey == "crit" {
+            has_crit = true;
+            json::skip(hp);
+        } else {
+            json::skip(hp);
+        }
+    };
+    if !json::finish(hp) || has_crit || jwk_obj.len == 0 { return false; }
+    if !eq_ignore_ascii_case(typ_s[..], "dpop+jwt") && !eq_ignore_ascii_case(typ_s[..], "application/dpop+jwt") {
+        return false;
+    }
+    let alg_kind, alg_ok = parse_jws_alg(alg_s[..]);
+    if !alg_ok || (alg_bit(alg_kind) & allowed_algs) == 0 { return false; }
+
+    var kw = JwkWire {};
+    if !parse_dpop_public_jwk(jwk_obj[..], kw) { return false; }
+    kw.kid.clear(); kw.kid.append("dpop");
+    var kent = JwksKeyEntry {};
+    if !jwk_entry_from_wire(kw, kent) || !key_matches_alg(kent, alg_kind) { return false; }
+    var jkt: u8[>..] = [];
+    if !jwk_thumbprint_validated(kw, jkt) { return false; }
+    // Verify expected `cnf.jkt` BEFORE signature/replay cache mutation (blocks unauthenticated replay-cache DoS!).
+    if expected_jkt.len > 0 && (jkt.len != expected_jkt.len || !crypto::ct_eq(expected_jkt, jkt[..])) {
+        return false;
+    }
+
+    var sig_raw: u8[>..] = [];
+    if !base64::decode_url(sig_raw, proof_jwt[d2 + 1..]) || sig_raw.len == 0 { return false; }
+    if !tls_crypto::jws_verify(alg_to_tls(alg_kind), kent.spki_der[..kent.spki_len],
+                               proof_jwt[..d2], sig_raw[..]) {
+        return false;
+    }
+
+    var pay_raw: u8[>..] = [];
+    if !base64::decode_url(pay_raw, proof_jwt[d1 + 1..d2]) || pay_raw.len == 0 || pay_raw.len > MAX_JWT_BYTES {
+        return false;
+    }
+    if !json::validate_unique_keys(pay_raw[..]) { return false; }
+    var pr = json::reader(pay_raw[..]);
+    var jti: u8[>..] = [];
+    var htm: u8[>..] = [];
+    var htu: u8[>..] = [];
+    var ath: u8[>..] = [];
+    var nonce: u8[>..] = [];
+    var iat: i64 = 0;
+    var has_iat = false;
+    var pseen: u32 = 0;
+    var pscratch: u8[>..] = [];
+    json::each_member_decoded(pr) { pk =>
+        match pk {
+            "jti"   => { if mark_seen_bit(pseen, 1 << 0, pr) { json_set_str(pr, pscratch, jti); } },
+            "htm"   => { if mark_seen_bit(pseen, 1 << 1, pr) { json_set_str(pr, pscratch, htm); } },
+            "htu"   => { if mark_seen_bit(pseen, 1 << 2, pr) { json_set_str(pr, pscratch, htu); } },
+            "ath"   => { if mark_seen_bit(pseen, 1 << 3, pr) { json_set_str(pr, pscratch, ath); } },
+            "nonce" => { if mark_seen_bit(pseen, 1 << 4, pr) { json_set_str(pr, pscratch, nonce); } },
+            "iat"   => { if mark_seen_bit(pseen, 1 << 5, pr) { iat = json::read_int(pr); has_iat = true; } },
+            _       => { json::skip(pr); },
+        };
+    };
+    if !json::finish(pr) || !has_iat || iat <= 0 || jti.len == 0 || jti.len > 256 || htm[..] != expected_htm {
+        return false;
+    }
+    // RFC 9449 §4.2: the proof's `htu` claim MUST NOT contain query or fragment parts!
+    if find_byte(htu[..], '?') >= 0 || find_byte(htu[..], '#') >= 0 { return false; }
+    var norm_htu: u8[>..] = [];
+    if !url::normalize_http(htu[..], norm_htu, false) || norm_htu[..] != norm_exp_htu[..] {
+        return false;
+    }
+    let skew = if clock_skew_sec < 0 { 0 } else if clock_skew_sec > MAX_SKEW_SEC { MAX_SKEW_SEC } else { clock_skew_sec };
+    let max_a = if max_age_sec <= 0 { 60 } else if max_age_sec > 600 { 600 } else { max_age_sec };
+    if iat > now_wall.sec && (iat - now_wall.sec) > skew { return false; }
+    if iat < now_wall.sec && (now_wall.sec - iat) > max_a { return false; }
+    if access_token.len > 0 {
+        let at_h = crypto::sha256(access_token);
+        var exp_ath: u8[>..] = [];
+        base64::encode_url(exp_ath, at_h[..]);
+        if ath.len != exp_ath.len || !crypto::ct_eq(ath[..], exp_ath[..]) { return false; }
+    }
+    if expected_nonce.len > 0 {
+        if nonce.len != expected_nonce.len || !crypto::ct_eq(nonce[..], expected_nonce) { return false; }
+    }
+
+    // Enforce replay retention window >= (max_a + skew) * 1000 ms and FAIL CLOSED on replay or saturation!
+    let min_win_ms = (max_a + skew) * 1000;
+    if replay.seen.st.cap <= 0 {
+        let eff_w = if replay.window_ms < min_win_ms { min_win_ms } else { replay.window_ms };
+        let eff_cap = if replay.capacity < 256 { 256 } else { replay.capacity };
+        replay.init_window_ms = eff_w;
+        // `rolling_set_init` doubles `capacity` to next power-of-2; `(eff_cap + 1) / 2` gives exact pow2 and rounds odd up!
+        ilp::rolling_set_init(replay.seen, (eff_cap + 1) / 2, eff_w * time::NS_PER_MS, now_mono);
+    } else if replay.init_window_ms < min_win_ms {
+        return false;
+    }
+    var rkey: u8[>..] = [];
+    format(rkey, "dpop-jti\0", jkt[..], "\0", jti[..]);
+    let rh = blake3::hash(rkey[..]);
+    let rtag0 = binary::u64le(rh[..], 0);
+    let rtag = if rtag0 == 0 { 1 as u64 } else { rtag0 };
+    if ilp::rolling_contains(replay.seen, rtag, now_mono) { return false; }
+    if !ilp::rolling_insert(replay.seen, rtag, now_mono) { return false; }
+
+    out_jkt.append(jkt[..]);
+    return true;
+}
+
+// End-to-end FAPI 2.0 DPoP-bound access token verification: verifies the JWT access token
+// against `JwksSnapshot`, verifies the DPoP proof (checking `cnf.jkt` BEFORE mutating replay cache!),
+// and fails closed on any mismatch, replay, or cache saturation.
+fn verify_dpop_bound_access_token(access_token: const u8[:], dpop_proof: const u8[:],
+                                  snap: const JwksSnapshot&, expected_issuer: const u8[:],
+                                  expected_aud: const u8[:], expected_htm: const u8[:],
+                                  expected_htu: const u8[:], adapter: IdpAdapter,
+                                  allowed_algs: u8, now_wall: time::WallSec, now_mono: time::MonoNs,
+                                  clock_skew_sec: i64, dpop_max_age_sec: i64,
+                                  replay: DpopReplayCache&, out_claims: OidcClaims&,
+                                  expected_nonce: const u8[:] = "") -> bool {
+    if !verify_jwt(access_token, snap, expected_issuer, expected_aud, "", adapter,
+                   allowed_algs, now_wall, clock_skew_sec, out_claims, false) {
+        return false;
+    }
+    if out_claims.cnf_jkt.len != 43 {
+        claims_clear(out_claims);
+        return false;
+    }
+    var jkt: u8[>..] = [];
+    if !verify_dpop_proof(dpop_proof, expected_htm, expected_htu, access_token,
+                          allowed_algs, now_wall, now_mono, dpop_max_age_sec, replay, jkt,
+                          expected_nonce, out_claims.cnf_jkt[..], clock_skew_sec) {
+        claims_clear(out_claims);
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
 // 5. Mandatory PKCE `S256`, RFC 9207 `iss`, PAR (RFC 9126) & `private_key_jwt`
 // ============================================================================
 
 fn pkce_s256_challenge(verifier: const u8[:], out: u8[>..]&) {
-    let h = crypto::sha256(verifier);
+    let h = secret::declassify(crypto::sha256(verifier));
     base64::encode_url(out, h[..]);
 }
 
@@ -1622,28 +2062,49 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
     if !ok_ttl { return RefreshStatus.Invalid; }
 
     let k_fam = str("fam:", family_id);
+    // `53B-SEC-SUPPLY-HARDEN`: strict-serializable OCC `KvTx` closes read-check-commit TOCTOU on RT rotation!
+    var tx = gfork_kv::KvTx {};
+    gfork_kv::kv_tx_begin(kv, tx);
     var fraw: u8[>..] = [];
-    let ffound, fgok = gfork_kv::kv_get(kv, core, dev, s, k_fam[..], fraw);
-    if !fgok || !ffound { return RefreshStatus.Invalid; }
+    let ffound, fgok = gfork_kv::kv_tx_get(kv, core, dev, s, tx, k_fam[..], fraw);
+    if !fgok || !ffound { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
     var fgen: u64 = 0;
     var frev = false;
     var active_sid: u8[>..] = [];
-    if !decode_family_rec(fraw[..], fgen, frev, active_sid) { return RefreshStatus.Invalid; }
-    if frev { return RefreshStatus.FamilyCompromised; }
+    if !decode_family_rec(fraw[..], fgen, frev, active_sid) { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
+    if frev { gfork_kv::kv_tx_abort(tx); return RefreshStatus.FamilyCompromised; }
 
     let k_old_sid = str("sid:", active_sid[..]);
     var sraw: u8[>..] = [];
-    let sfound, sgok = gfork_kv::kv_get(kv, core, dev, s, k_old_sid[..], sraw);
-    if !sgok || !sfound { return RefreshStatus.Invalid; }
+    let sfound, sgok = gfork_kv::kv_tx_get(kv, core, dev, s, tx, k_old_sid[..], sraw);
+    if !sgok || !sfound { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
     var dec = DecodedSession {};
-    if !decode_session_rec(sraw[..], active_sid[..], dec) { return RefreshStatus.Invalid; }
+    if !decode_session_rec(sraw[..], active_sid[..], dec) { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
 
-    if is_revoked(kv, core, dev, s, dec.idp_sid[..dec.idp_sid_len], viewer_sub(dec.viewer), dec.iat_sec) {
-        return RefreshStatus.FamilyCompromised;
+    // Read revocation tombstones INSIDE the OCC transaction read-set (`53B-SEC-SUPPLY-HARDEN`:
+    // closes concurrent backchannel-logout revocation-vs-rotation TOCTOU!).
+    if dec.idp_sid_len > 0 {
+        let k_ri = str("rev_idpsid:", dec.idp_sid[..dec.idp_sid_len]);
+        var ri_v: u8[>..] = [];
+        let ri_f, ri_ok = gfork_kv::kv_tx_get(kv, core, dev, s, tx, k_ri[..], ri_v);
+        if !ri_ok { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
+        if ri_f { gfork_kv::kv_tx_abort(tx); return RefreshStatus.FamilyCompromised; }
+    }
+    let vsub = viewer_sub(dec.viewer);
+    if vsub.len > 0 {
+        let k_rs = str("rev_sub:", vsub);
+        var rs_v: u8[>..] = [];
+        let rs_f, rs_ok = gfork_kv::kv_tx_get(kv, core, dev, s, tx, k_rs[..], rs_v);
+        if !rs_ok { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
+        if rs_f && (rs_v.len < 8 || dec.iat_sec <= (binary::u64le(rs_v[..], 0) as! i64)) {
+            gfork_kv::kv_tx_abort(tx);
+            return RefreshStatus.FamilyCompromised;
+        }
     }
 
     let pres_h = blake3::hash(presented_rt);
     if !crypto::ct_eq(pres_h[..], dec.rt_hash[..]) {
+        gfork_kv::kv_tx_abort(tx);
         // Check BOTH `prev_rt_hash` AND multi-generation `rt_used:<fam>:<hex(pres_h)>`!
         var k_used: u8[>..] = [];
         k_used.append("rt_used:");
@@ -1669,13 +2130,13 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
         }
         return RefreshStatus.Invalid;
     }
-    if time::wall_expired(dec.viewer.exp, now_wall) { return RefreshStatus.Expired; }
+    if time::wall_expired(dec.viewer.exp, now_wall) { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Expired; }
 
     let new_h = blake3::hash(new_rt);
-    if crypto::ct_eq(pres_h[..], new_h[..]) { return RefreshStatus.Invalid; } // Forbid same-RT reuse!
+    if crypto::ct_eq(pres_h[..], new_h[..]) { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; } // Forbid same-RT reuse!
 
     var new_sid43: u8[43] = [0; 43];
-    if !rand_b64url_32(new_sid43) { return RefreshStatus.Invalid; }
+    if !rand_b64url_32(new_sid43) { gfork_kv::kv_tx_abort(tx); return RefreshStatus.Invalid; }
 
     let new_gen = fgen + 1;
     var nsrec: u8[>..] = [];
@@ -1684,6 +2145,7 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
                            dec.viewer.tenant_id, dec.viewer.roles_mask, new_gen,
                            dec.viewer.acr_level, false, next_exp, dec.iat_sec,
                            new_h, dec.rt_hash, nsrec) {
+        gfork_kv::kv_tx_abort(tx);
         return RefreshStatus.Invalid;
     }
     var nfrec: u8[>..] = [];
@@ -1695,16 +2157,41 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
     k_old_rt.push(':');
     hex_encode_32(dec.rt_hash, k_old_rt);
 
-    // `53A-SEC-P0` (AUTH-03): CAS check on `fam:<id>` immediately before committing to close RT rotation TOCTOU!
-    var fraw_chk: u8[>..] = [];
-    let cf_found, cf_ok = gfork_kv::kv_get(kv, core, dev, s, k_fam[..], fraw_chk);
-    if !cf_ok || !cf_found || fraw_chk[..] != fraw[..] {
-        // Concurrent rotation raced us -> atomically revoke entire family!
+    let k_new_sid = str("sid:", new_sid43[..]);
+    let _ = gfork_kv::kv_tx_put(tx, k_new_sid[..], nsrec[..]);
+    let _ = gfork_kv::kv_tx_put(tx, k_fam[..], nfrec[..]);
+    let _ = gfork_kv::kv_tx_put(tx, k_old_rt[..], "1");
+    let _ = gfork_kv::kv_tx_del(tx, k_old_sid[..]);
+    let _, ok_c = gfork_kv::kv_tx_commit(kv, core, dev, s, tx);
+    if !ok_c {
+        // Distinguish real OCC conflict (concurrent rotation or revocation) from transient storage I/O error!
+        var cur_fraw: u8[>..] = [];
+        let cf_found, cf_ok = gfork_kv::kv_get(kv, core, dev, s, k_fam[..], cur_fraw);
+        if !cf_ok { return RefreshStatus.Invalid; }
+        var cur_sraw: u8[>..] = [];
+        let cs_found, cs_ok = gfork_kv::kv_get(kv, core, dev, s, k_old_sid[..], cur_sraw);
+        if !cs_ok { return RefreshStatus.Invalid; }
+        let rev_now = is_revoked(kv, core, dev, s, dec.idp_sid[..dec.idp_sid_len], viewer_sub(dec.viewer), dec.iat_sec);
+        if !rev_now && cf_found && cur_fraw[..] == fraw[..] && cs_found && cur_sraw[..] == sraw[..] {
+            // Neither family, session, nor revocation changed -> transient WAL/IO commit failure; do NOT revoke!
+            return RefreshStatus.Invalid;
+        }
+        if rev_now { return RefreshStatus.FamilyCompromised; }
+        var cur_gen = new_gen;
+        var cur_rev = false;
+        var cur_sid: u8[>..] = [];
+        if cf_found && decode_family_rec(cur_fraw[..], cur_gen, cur_rev, cur_sid) {
+            if cur_gen < new_gen { cur_gen = new_gen; }
+        }
         var rev_race: u8[>..] = [];
-        encode_family_rec(new_gen, true, "", rev_race);
+        encode_family_rec(cur_gen, true, "", rev_race);
         var rb2 = gfork_kv::KvBatch {};
         gfork_kv::batch_put(rb2, k_fam[..], rev_race[..]);
         gfork_kv::batch_del(rb2, k_old_sid[..]);
+        if cur_sid.len > 0 {
+            let k_cur_sid = str("sid:", cur_sid[..]);
+            gfork_kv::batch_del(rb2, k_cur_sid[..]);
+        }
         if dec.idp_sid_len > 0 {
             let kr2 = str("rev_idpsid:", dec.idp_sid[..dec.idp_sid_len]);
             gfork_kv::batch_put(rb2, kr2[..], "1");
@@ -1712,15 +2199,6 @@ fn bff_rotate_refresh<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, d
         let _, _ = gfork_kv::kv_batch_commit(kv, core, dev, s, rb2);
         return RefreshStatus.FamilyCompromised;
     }
-
-    var b = gfork_kv::KvBatch {};
-    let k_new_sid = str("sid:", new_sid43[..]);
-    gfork_kv::batch_put(b, k_new_sid[..], nsrec[..]);
-    gfork_kv::batch_put(b, k_fam[..], nfrec[..]);
-    gfork_kv::batch_put(b, k_old_rt[..], "1");
-    gfork_kv::batch_del(b, k_old_sid[..]);
-    let _, ok_c = gfork_kv::kv_batch_commit(kv, core, dev, s, b);
-    if !ok_c { return RefreshStatus.Invalid; }
     out_new_sid.clear();
     out_new_sid.append(new_sid43[..]);
     return RefreshStatus.Ok;
@@ -2113,7 +2591,8 @@ fn exchange_code_http(token_endpoint: const u8[:], client_id: const u8[:],
     ];
     var resp = http_client::Response {};
     defer secure_zero(resp.body[..]);
-    http_client::request("POST", token_endpoint, hdrs[..], form[..], opts, dns, resp);
+    // Explicit audited RFC 7636 PKCE `code_verifier` wire transmission to validated OIDC token endpoint.
+    http_client::request("POST", token_endpoint, hdrs[..], secret::declassify(form[..]), opts, dns, resp);
     if !resp.ok || resp.status != 200 || resp.body.len == 0 || resp.body.len > 65536 {
         return false;
     }
@@ -2347,6 +2826,243 @@ fn verify_host_tx_cookie(cookie_hdr: const u8[:], expected_tx: const u8[:]) -> b
     return crypto::ct_eq(got[..], expected_tx);
 }
 
+// ---- `53C-TEST-STORY-WEB-AUTH`: Stateless Bearer Viewer Extraction + Real-Crypto `TestIdp` ----
+// Zero auth-bypass backdoors: every token is signed with an ephemeral real Ed25519/ES256/RS256/PS256
+// keypair and verified through unmodified `verify_jwt` / `verify_dpop_bound_access_token`!
+
+// Strips `"Bearer "` (ASCII case-insensitive) and verifies the JWT against `snap` via unmodified `verify_jwt`,
+// returning a real sealed `VerifiedViewer` (or `empty_viewer(), false` on any failure).
+fn verify_bearer_viewer(auth_hdr: const u8[:], snap: const JwksSnapshot&,
+                        expected_issuer: const u8[:], expected_aud: const u8[:],
+                        now_wall: time::WallSec,
+                        allowed_algs: u8 = ALG_DEFAULT_MASK,
+                        clock_skew_sec: i64 = DEFAULT_SKEW_SEC,
+                        adapter: IdpAdapter = IdpAdapter.StandardOidc) -> VerifiedViewer, bool {
+    let trimmed = trim(auth_hdr);
+    var tok: const u8[:] = trimmed;
+    if trimmed.len > 7 && eq_ignore_ascii_case(trimmed[..7], "bearer ") {
+        tok = trim(trimmed[7..]);
+    }
+    if tok.len < 16 || tok.len > MAX_JWT_BYTES { return VerifiedViewer {}, false; }
+    var claims = OidcClaims {};
+    if !verify_jwt(tok, snap, expected_issuer, expected_aud, "",
+                   adapter, allowed_algs, now_wall, clock_skew_sec, claims, false) {
+        return VerifiedViewer {}, false;
+    }
+    // RFC 9449 §7.1 / RFC 8705 §3: refuse sender-constrained (`cnf.jkt`/`cnf.x5t#S256`) tokens over plain Bearer!
+    if claims.cnf_jkt.len > 0 || claims.cnf_x5t_s256.len > 0 {
+        return VerifiedViewer {}, false;
+    }
+    if claims.sub.len == 0 || claims.sub.len > 128 || claims.org_id.len > 64 || claims.sid.len > 64 {
+        return VerifiedViewer {}, false;
+    }
+    var v = VerifiedViewer {
+        sub_len:    claims.sub.len as! i32,
+        org_len:    claims.org_id.len as! i32,
+        tenant_id:  tenant_id_from_org(claims.org_id[..]),
+        sid_len:    claims.sid.len as! i32,
+        roles_mask: claims.roles_mask,
+        acr_level:  acr_level_from_str(claims.acr[..]),
+        exp:        claims.exp,
+        ..
+    };
+    copy_from(v.sub[0..claims.sub.len], claims.sub[..]);
+    if claims.org_id.len > 0 { copy_from(v.org_id[0..claims.org_id.len], claims.org_id[..]); }
+    if claims.sid.len > 0 { copy_from(v.session_id[0..claims.sid.len], claims.sid[..]); }
+    return v, true;
+}
+
+// Extracts raw 32-byte Ed25519 public key strictly from an RFC 8410 PEM `PUBLIC KEY` SPKI block.
+fn ed25519_pub_raw32_from_pem(pub_pem: const u8[:], out32: u8[32]&) -> bool {
+    let b_hdr = "-----BEGIN PUBLIC KEY-----";
+    let e_hdr = "-----END PUBLIC KEY-----";
+    let p0 = find_bytes(pub_pem, b_hdr);
+    if p0 < 0 { return false; }
+    let body_start = p0 + b_hdr.len;
+    let p1_rel = find_bytes(pub_pem[body_start..], e_hdr);
+    if p1_rel <= 0 { return false; }
+    let body = pub_pem[body_start..body_start + p1_rel];
+    var b64: u8[>..] = [];
+    for c in body {
+        if c == '\r' || c == '\n' || c == ' ' || c == '\t' { continue; }
+        b64.push(c);
+    }
+    var der: u8[>..] = [];
+    if !base64::decode(der, b64[..]) || der.len != 44 { return false; }
+    // Exact RFC 8410 §4 Ed25519 SubjectPublicKeyInfo 12-byte DER header.
+    let spki_hdr: u8[12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    if der[..12] != spki_hdr[..] { return false; }
+    copy_from(out32[..], der[12..44]);
+    return true;
+}
+
+// Signs an arbitrary compact JWS (`base64url(hdr).base64url(pay).base64url(sig)`) with real crypto.
+fn make_jws_compact(alg: tls_crypto::JwsAlg, priv_pem: const u8[:],
+                    hdr_json: const u8[:], pay_json: const u8[:], out_jwt: u8[>..]&) -> bool {
+    out_jwt.clear();
+    base64::encode_url(out_jwt, hdr_json);
+    out_jwt.push('.');
+    base64::encode_url(out_jwt, pay_json);
+    var sig: u8[>..] = [];
+    if !tls_crypto::jws_sign(alg, priv_pem, out_jwt[..], sig) {
+        out_jwt.clear();
+        return false;
+    }
+    out_jwt.push('.');
+    base64::encode_url(out_jwt, sig[..]);
+    return true;
+}
+
+root struct TestIdp {
+    issuer:         u8[>..]      = [],
+    kid:            u8[>..]      = [],
+    kind:           JwksKeyKind  = JwksKeyKind.Ed25519,
+    priv_pem:       u8[>..]      = [],
+    pub_pem:        u8[>..]      = [],
+    pub_raw32:      u8[32]       = [0; 32],
+    has_pub_raw32:  bool         = false,
+    jwks:           JwksSnapshot = JwksSnapshot {},
+    jwks_json:      u8[>..]      = [],
+    dpop_priv_pem:  u8[>..]      = [],
+    dpop_pub_pem:   u8[>..]      = [],
+    dpop_pub_raw32: u8[32]       = [0; 32],
+    dpop_jkt:       u8[>..]      = [],
+    next_jti:       i64          = 1,
+}
+
+fn test_idp_zeroize(idp: TestIdp&) {
+    secure_zero(idp.priv_pem[..]);
+    secure_zero(idp.dpop_priv_pem[..]);
+    idp.priv_pem.clear();
+    idp.dpop_priv_pem.clear();
+}
+
+// Creates an ephemeral real-crypto `TestIdp` (Ed25519 default, or ES256/RS256/PS256) with valid
+// `JwksSnapshot`, `jwks_json` (for Ed25519), and ephemeral Ed25519 DPoP client key + RFC 7638 `jkt`.
+fn test_idp_new(idp: TestIdp&, issuer: const u8[:] = "https://idp.test",
+                kid: const u8[:] = "test-k1", kind: JwksKeyKind = JwksKeyKind.Ed25519,
+                fetched_at_ns: i64 = 1000) -> bool {
+    test_idp_zeroize(idp);
+    idp.issuer.clear(); idp.issuer.append(issuer);
+    idp.kid.clear(); idp.kid.append(kid);
+    idp.kind = kind;
+    idp.pub_pem.clear();
+    idp.jwks = JwksSnapshot { fetched_at: time::MonoNs { ns: fetched_at_ns }, .. };
+    idp.jwks_json.clear();
+    idp.dpop_pub_pem.clear();
+    idp.dpop_jkt.clear();
+    idp.has_pub_raw32 = false;
+    idp.next_jti = 1;
+
+    if tls_crypto::keygen_pem(tls_crypto::alg_id(alg_to_tls(kind)), idp.priv_pem, idp.pub_pem) != 1 {
+        test_idp_zeroize(idp);
+        return false;
+    }
+    if !jwks_add_key(idp.jwks, kid, kind, idp.pub_pem[..]) { test_idp_zeroize(idp); return false; }
+    if kind == JwksKeyKind.Ed25519 {
+        if !ed25519_pub_raw32_from_pem(idp.pub_pem[..], idp.pub_raw32) { test_idp_zeroize(idp); return false; }
+        idp.has_pub_raw32 = true;
+        var x_b64: u8[>..] = [];
+        base64::encode_url(x_b64, idp.pub_raw32[..]);
+        format(idp.jwks_json, "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"kid\":");
+        json::format_string(idp.jwks_json, kid);
+        format(idp.jwks_json, ",\"x\":\"", x_b64[..], "\"}]}");
+    }
+    // Ephemeral Ed25519 DPoP client keypair + canonical RFC 7638 JWK thumbprint (`dpop_jkt`).
+    if tls_crypto::keygen_pem(tls_crypto::ALG_ED25519, idp.dpop_priv_pem, idp.dpop_pub_pem) != 1 {
+        test_idp_zeroize(idp);
+        return false;
+    }
+    if !ed25519_pub_raw32_from_pem(idp.dpop_pub_pem[..], idp.dpop_pub_raw32) { test_idp_zeroize(idp); return false; }
+    var dx: u8[>..] = [];
+    base64::encode_url(dx, idp.dpop_pub_raw32[..]);
+    var kw = JwkWire {};
+    kw.kty.append("OKP"); kw.crv.append("Ed25519"); kw.x.append(dx[..]);
+    if !jwk_thumbprint_s256(kw, idp.dpop_jkt) { test_idp_zeroize(idp); return false; }
+    return true;
+}
+
+fn test_idp_mint_jws(idp: const TestIdp&, hdr_json: const u8[:], pay_json: const u8[:],
+                     out_jwt: u8[>..]&) -> bool {
+    return make_jws_compact(alg_to_tls(idp.kind), idp.priv_pem[..], hdr_json, pay_json, out_jwt);
+}
+
+fn test_idp_mint_jwt(idp: TestIdp&, sub: const u8[:], aud: const u8[:],
+                     now_wall_sec: i64, out_jwt: u8[>..]&,
+                     ttl_sec: i64 = 3600, nonce: const u8[:] = "", sid: const u8[:] = "",
+                     org_id: const u8[:] = "", extra_claims_json: const u8[:] = "",
+                     typ: const u8[:] = "JWT") -> bool {
+    var hdr: u8[>..] = [];
+    format(hdr, "{\"alg\":\"", alg_name(idp.kind), "\",\"typ\":");
+    json::format_string(hdr, typ);
+    hdr.append(",\"kid\":");
+    json::format_string(hdr, idp.kid[..]);
+    hdr.push('}');
+
+    var pay: u8[>..] = [];
+    pay.append("{\"iss\":"); json::format_string(pay, idp.issuer[..]);
+    pay.append(",\"sub\":"); json::format_string(pay, sub);
+    pay.append(",\"aud\":"); json::format_string(pay, aud);
+    format(pay, ",\"iat\":", now_wall_sec, ",\"exp\":", now_wall_sec + ttl_sec);
+    format(pay, ",\"jti\":\"test-jti-", idp.next_jti, "\"");
+    idp.next_jti += 1;
+    if nonce.len > 0 { pay.append(",\"nonce\":"); json::format_string(pay, nonce); }
+    if sid.len > 0 { pay.append(",\"sid\":"); json::format_string(pay, sid); }
+    if org_id.len > 0 { pay.append(",\"org_id\":"); json::format_string(pay, org_id); }
+    if extra_claims_json.len > 0 { pay.push(','); pay.append(extra_claims_json); }
+    pay.push('}');
+    return test_idp_mint_jws(idp, hdr[..], pay[..], out_jwt);
+}
+
+// Mints a real RFC 9449 DPoP-bound `at+jwt` access token + matching `dpop+jwt` proof signed by `idp.dpop_priv_pem`!
+fn test_idp_mint_dpop_pair(idp: TestIdp&, sub: const u8[:], aud: const u8[:],
+                           htm: const u8[:], htu: const u8[:], now_wall_sec: i64,
+                           out_access_jwt: u8[>..]&, out_dpop_jwt: u8[>..]&,
+                           ttl_sec: i64 = 3600, nonce: const u8[:] = "") -> bool {
+    var cnf: u8[>..] = [];
+    format(cnf, "\"cnf\":{\"jkt\":\"", idp.dpop_jkt[..], "\"}");
+    if !test_idp_mint_jwt(idp, sub, aud, now_wall_sec, out_access_jwt, ttl_sec, "", "", "", cnf[..], "at+jwt") {
+        return false;
+    }
+    var dx: u8[>..] = [];
+    base64::encode_url(dx, idp.dpop_pub_raw32[..]);
+    var dhdr: u8[>..] = [];
+    format(dhdr, "{\"typ\":\"dpop+jwt\",\"alg\":\"EdDSA\",\"jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"", dx[..], "\"}}");
+    var ath_b64: u8[>..] = [];
+    let ath_d = crypto::sha256(out_access_jwt[..]);
+    base64::encode_url(ath_b64, ath_d[..]);
+    var dpay: u8[>..] = [];
+    format(dpay, "{\"jti\":\"dpop-jti-", idp.next_jti, "\",\"htm\":");
+    idp.next_jti += 1;
+    json::format_string(dpay, htm);
+    dpay.append(",\"htu\":");
+    json::format_string(dpay, htu);
+    format(dpay, ",\"iat\":", now_wall_sec, ",\"ath\":\"", ath_b64[..], "\"");
+    if nonce.len > 0 { dpay.append(",\"nonce\":"); json::format_string(dpay, nonce); }
+    dpay.push('}');
+    return make_jws_compact(tls_crypto::JwsAlg.Ed25519, idp.dpop_priv_pem[..], dhdr[..], dpay[..], out_dpop_jwt);
+}
+
+// Mints a real OIDC Back-Channel Logout token (`typ: logout+jwt`, `events[BCL_EVENT_URI]`, no `nonce`)!
+fn test_idp_mint_bcl_logout(idp: TestIdp&, aud: const u8[:], sub: const u8[:], sid: const u8[:],
+                            now_wall_sec: i64, out_jwt: u8[>..]&, ttl_sec: i64 = 600) -> bool {
+    var hdr: u8[>..] = [];
+    format(hdr, "{\"alg\":\"", alg_name(idp.kind), "\",\"typ\":\"logout+jwt\",\"kid\":");
+    json::format_string(hdr, idp.kid[..]);
+    hdr.push('}');
+    var pay: u8[>..] = [];
+    pay.append("{\"iss\":"); json::format_string(pay, idp.issuer[..]);
+    pay.append(",\"aud\":"); json::format_string(pay, aud);
+    if sub.len > 0 { pay.append(",\"sub\":"); json::format_string(pay, sub); }
+    if sid.len > 0 { pay.append(",\"sid\":"); json::format_string(pay, sid); }
+    format(pay, ",\"iat\":", now_wall_sec, ",\"exp\":", now_wall_sec + ttl_sec,
+           ",\"jti\":\"bcl-jti-", idp.next_jti, "\",\"events\":{\"");
+    pay.append(BCL_EVENT_URI);
+    pay.append("\":{}}}");
+    idp.next_jti += 1;
+    return test_idp_mint_jws(idp, hdr[..], pay[..], out_jwt);
+}
+
 fn emit_plugin_wiring() {
     var out: u8[>..] = [];
     out.append("fn oidc_default_jwks_cache() -> oidc::JwksCache {\n");
@@ -2358,7 +3074,8 @@ fn emit_plugin_wiring() {
     out.append("fn oidc_bff_logout<KV, C, D, S>(cfg: const oidc::BffConfig&, method: const u8[:], sfs: const u8[:], orig: const u8[:], cookie: const u8[:], kv: KV&, core: C&, dev: D&, s: S&, reply: oidc::BffHttpReply&) -> bool {\n");
     out.append("    return oidc::bff_handle_logout(cfg, method, sfs, orig, cookie, kv, core, dev, s, reply);\n");
     out.append("}\n");
-    out.append("fn oidc_extract_viewer<KV, C, D, S>(kv: KV&, core: C&, dev: D&, s: S&, cookie: const u8[:], now_wall_sec: i64, rev_count: i64 = -1) -> oidc::VerifiedViewer, bool {\n");
+    // Renamed from 7-arg `oidc_extract_viewer` -> `oidc_bff_extract_viewer` so it never collides with `web_routes` 1-arg `oidc_extract_viewer(ctx: web_rt::Ctx&)`!
+    out.append("fn oidc_bff_extract_viewer<KV, C, D, S>(kv: KV&, core: C&, dev: D&, s: S&, cookie: const u8[:], now_wall_sec: i64, rev_count: i64 = -1) -> oidc::VerifiedViewer, bool {\n");
     out.append("    return oidc::bff_extract_viewer_sec(kv, core, dev, s, cookie, now_wall_sec, rev_count);\n");
     out.append("}\n");
     emit(out[..]);

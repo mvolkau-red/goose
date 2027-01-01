@@ -1,4 +1,4 @@
-# The blessed packages (docs/design/packages.md, section 4.5): what a naked `import
+# The blessed packages (docs/packages.md, section 2): what a naked `import
 # name;` of these names resolves to when neither a file of the importing
 # package nor a package the root declared has that name. Read by the
 # compiler (embedded at its build) and by cmake/package.cmake, which builds
@@ -39,7 +39,6 @@ gfork_evolve   gfork_evolve   ./packages/gfork_evolve       local
 gfork_decide   gfork_decide   ./packages/gfork_decide       local
 gfork_crdt     gfork_crdt     ./packages/gfork_crdt         local
 gfork_sm       gfork_sm       ./packages/gfork_sm           local
-gfork_sm_web   gfork_sm_web   ./packages/gfork_sm_web       local
 gfork_bridge   gfork_bridge   ./packages/gfork_bridge       local
 lakehouse_relays gfork_bridge ./packages/gfork_bridge       local
 pgwire         gfork_bridge   ./packages/gfork_bridge       local

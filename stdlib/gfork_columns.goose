@@ -17,6 +17,8 @@ import blake3;
 import ilp;
 import time;
 import json;
+import csr;
+import crc32;
 
 namespace gfork_columns;
 
@@ -623,6 +625,194 @@ fn decode_rle_hybrid(src: const u8[:], bw: i64, count: i64, out: u32[:]) -> bool
     return true;
 }
 
+// ---- Stage 53B: Zero-Materialization `RleRunIter` (O(1) per RLE run, 0 intermediate `u32[:]` buffer!) ----
+#cold
+pure fn z3_prove_rle_run_bounds(pos: i64, need: i64, src_len: i64, take: i64, rem: i64) -> bool
+    requires pos >= 0 && need >= 0 && src_len >= 0 && pos <= src_len && need <= src_len - pos &&
+             take >= 0 && rem >= 0 && take <= rem
+    ensures result
+{
+    return (pos + need) <= src_len && (rem - take) >= 0;
+}
+
+struct RleRunIter {
+    bw:        i64 = 0,
+    val_bytes: i64 = 0,
+    pos:       i64 = 0,
+    rem:       i64 = 0,
+    bp_left:   i64 = 0,
+    bp_end:    i64 = 0,
+    err:       bool = false,
+}
+
+pure fn rle_iter_init(bw: i64, count: i64) -> RleRunIter {
+    if bw < 0 || bw > 32 || count < 0 {
+        return RleRunIter { err: true, .. };
+    }
+    return RleRunIter {
+        bw: bw,
+        val_bytes: (bw + 7) >> 3,
+        pos: 0,
+        rem: count,
+        bp_left: 0,
+        bp_end: 0,
+        err: false,
+    };
+}
+
+// Advances one step: either ONE O(1) constant RLE run (`is_rle == true`, `out_cnt == run`)
+// OR up to 8 bitpacked values in `bp8[0..out_cnt]` (`is_rle == false`).
+// Returns `false` on EOF (`it.rem == 0 && !it.err`) OR malformed stream (`it.err == true`).
+fn rle_iter_next(src: const u8[:], it: RleRunIter&, is_rle: bool&, rle_val: u32&,
+                 out_cnt: i64&, bp8: u32[8]&) -> bool {
+    out_cnt = 0;
+    if it.err || it.rem <= 0 { return false; }
+    if it.bp_left > 0 {
+        let take = if it.bp_left < 8 { it.bp_left } else { 8 };
+        let eff = if take < it.rem { take } else { it.rem };
+        if !bitunpack_u32(src, it.pos, 8, it.bw, bp8[..]) {
+            it.err = true;
+            return false;
+        }
+        it.bp_left -= take;
+        it.rem -= eff;
+        if it.bp_left == 0 || it.rem == 0 { it.pos = it.bp_end; }
+        is_rle = false;
+        out_cnt = eff;
+        return true;
+    }
+    let h, ok = read_uleb128(src, it.pos);
+    if !ok { it.err = true; return false; }
+    if (h & 1) == 0 {
+        let run = (h >> 1) as! i64;
+        if run <= 0 || it.val_bytes > src.len - it.pos { it.err = true; return false; }
+        var v: u32 = 0;
+        for b in 0..it.val_bytes {
+            v |= (src[it.pos + b] as u32) << ((b * 8) as! u32);
+        }
+        it.pos += it.val_bytes;
+        let take = if run < it.rem { run } else { it.rem };
+        it.rem -= take;
+        is_rle = true;
+        rle_val = v;
+        out_cnt = take;
+        return true;
+    }
+    let groups = (h >> 1) as! i64;
+    if groups <= 0 || groups > 1048576 { it.err = true; return false; }
+    let need_bytes = groups * it.bw;
+    if need_bytes > src.len - it.pos { it.err = true; return false; }
+    it.bp_end = it.pos + need_bytes;
+    it.bp_left = groups * 8;
+    let take = if it.bp_left < 8 { it.bp_left } else { 8 };
+    let eff = if take < it.rem { take } else { it.rem };
+    if !bitunpack_u32(src, it.pos, 8, it.bw, bp8[..]) {
+        it.err = true;
+        return false;
+    }
+    it.bp_left -= take;
+    it.rem -= eff;
+    if it.bp_left == 0 || it.rem == 0 { it.pos = it.bp_end; }
+    is_rle = false;
+    out_cnt = eff;
+    return true;
+}
+
+// Sets contiguous bit range `[start..start + cnt)` in `words` in O(cnt / 64) word ops!
+inline fn bitset_set_range(words: u64[:], start: i64, cnt: i64) {
+    if cnt <= 0 { return; }
+    var pos = start;
+    let end = start + cnt;
+    let w0 = pos >> 6;
+    let b0 = pos & 63;
+    let w1 = (end - 1) >> 6;
+    let b1 = (end - 1) & 63;
+    if w0 == w1 {
+        let len_b = end - pos;
+        let m: u64 = if len_b >= 64 { 0xFFFFFFFFFFFFFFFF } else { (((1 as u64) << (len_b as! u64)) - 1) << (b0 as! u64) };
+        words[w0] |= m;
+        return;
+    }
+    words[w0] |= (0xFFFFFFFFFFFFFFFF) << (b0 as! u64);
+    for w in (w0 + 1)..w1 { words[w] = 0xFFFFFFFFFFFFFFFF; }
+    let tail_m: u64 = if b1 == 63 { 0xFFFFFFFFFFFFFFFF } else { ((1 as u64) << ((b1 + 1) as! u64)) - 1 };
+    words[w1] |= tail_m;
+}
+
+// Zero-materialization `RleRunIter` dictionary-run filter pushdown + dynamic observed dict-ID bitmap!
+// Evaluates O(1) per RLE run (word-filling `out_sel` on hit, skipping on miss) without allocating `u32[count]`.
+fn rle_dict_filter_pushdown(src: const u8[:], bw: i64, count: i64, dict_count: i64,
+                            hit_mask: const u64[:], out_sel: u64[>..]&, obs_mask: u64[>..]&) -> i64, bool {
+    out_sel.clear();
+    obs_mask.clear();
+    if count < 0 || dict_count < 0 { return 0, false; }
+    let nw = (count + 63) >> 6;
+    out_sel.resize(nw, 0);
+    let dn = (dict_count + 63) >> 6;
+    obs_mask.resize(dn, 0);
+    if count == 0 { return 0, true; }
+    var it = rle_iter_init(bw, count);
+    var is_rle = false;
+    var rle_val: u32 = 0;
+    var cnt: i64 = 0;
+    var bp8: u32[8] = [0; 8];
+    var row: i64 = 0;
+    var matched: i64 = 0;
+    while rle_iter_next(src, it, is_rle, rle_val, cnt, bp8) {
+        if is_rle {
+            let cid: i64 = rle_val;
+            if cid >= dict_count { return 0, false; }
+            obs_mask[cid >> 6] |= (1 as u64) << ((cid & 63) as! u64);
+            let hw = cid >> 6;
+            if hw < hit_mask.len && ((hit_mask[hw] >> ((cid & 63) as! u64)) & 1) != 0 {
+                bitset_set_range(out_sel[..], row, cnt);
+                matched += cnt;
+            }
+            row += cnt;
+        } else {
+            for k in 0..cnt {
+                let cid: i64 = bp8[k];
+                if cid >= dict_count { return 0, false; }
+                obs_mask[cid >> 6] |= (1 as u64) << ((cid & 63) as! u64);
+                let hw = cid >> 6;
+                if hw < hit_mask.len && ((hit_mask[hw] >> ((cid & 63) as! u64)) & 1) != 0 {
+                    out_sel[row >> 6] |= (1 as u64) << ((row & 63) as! u64);
+                    matched += 1;
+                }
+                row += 1;
+            }
+        }
+    }
+    if it.err || row != count { return 0, false; }
+    return matched, true;
+}
+
+// Shared unsigned lexicographic byte-range pruning predicate (`op`: 0=EQ, 1=LT, 2=LE, 3=GT, 4=GE, 5=PREFIX).
+pure fn byte_range_may_match(min_b: const u8[:], max_b: const u8[:], op: i32, needle: const u8[:]) -> bool {
+    if op == 0 { // EQ: min <= needle <= max
+        return compare(needle, min_b) >= 0 && compare(needle, max_b) <= 0;
+    }
+    if op == 1 { // LT: min < needle
+        return compare(min_b, needle) < 0;
+    }
+    if op == 2 { // LE: min <= needle
+        return compare(min_b, needle) <= 0;
+    }
+    if op == 3 { // GT: max > needle
+        return compare(max_b, needle) > 0;
+    }
+    if op == 4 { // GE: max >= needle
+        return compare(max_b, needle) >= 0;
+    }
+    if op == 5 { // PREFIX: max >= needle && min[..min(min.len, needle.len)] <= needle
+        if needle.len == 0 { return true; }
+        if compare(max_b, needle) < 0 { return false; }
+        let plen = if min_b.len < needle.len { min_b.len } else { needle.len };
+        return compare(min_b[..plen], needle[..plen]) <= 0;
+    }
+    return true;
+}
+
 // ---- Flat-Slab Columnar Storage (`root struct Table`, 0 per-chunk heap allocs) ----
 struct ColSpec {
     col_type: ColType = ColType.I64,
@@ -823,9 +1013,25 @@ inline fn str_get(tbl: const Table&, cm: const ChunkMeta&, row: i64) -> const u8
         let e = cm.str_base + tbl.dict_offs[cm.dict_off + code + 1];
         return tbl.dict_data[s..e];
     }
+    if cm.codec == Codec.FastLanesDict {
+        let code: i64 = tbl.ts_slab[cm.off + row];
+        let s = cm.str_base + tbl.dict_offs[cm.dict_off + code];
+        let e = cm.str_base + tbl.dict_offs[cm.dict_off + code + 1];
+        return tbl.dict_data[s..e];
+    }
     let s = cm.str_base + tbl.str_offs[cm.off + row];
     let e = cm.str_base + tbl.str_offs[cm.off + row + 1];
     return tbl.str_data[s..e];
+}
+
+// Canonical codec-aware string row reader handling ALL string codecs (`Dict`, `FastLanesDict`, `Fsst`, `RawVarlen`, `Plain`).
+inline fn str_get_scratch(tbl: const Table&, cm: const ChunkMeta&, row: i64, scratch: u8[>..]&) -> const u8[:] {
+    if cm.codec == Codec.Fsst {
+        if fsst_get_row(tbl, cm, row, scratch) { return scratch[..]; }
+        scratch.clear();
+        return scratch[..];
+    }
+    return str_get(tbl, cm, row);
 }
 
 inline fn dict_entry(tbl: const Table&, cm: const ChunkMeta&, code: i64) -> const u8[:] {
@@ -1106,10 +1312,34 @@ fn append_str_chunk(tbl: Table&, strs: const u8[:][:], valid_mask: const u64[:] 
     tbl.chunks.push(cm);
 }
 
-// Direct Dict append (zero re-hashing when loading Parquet RLE_DICTIONARY pages!).
-fn append_dict_str_chunk(tbl: Table&, codes: const u32[:], d_offs: const u32[:], d_data: const u8[:],
-                         valid_mask: const u64[:], has_null: bool) {
+// Registers a shared RG-level dictionary + `BinaryFuse8` ONCE in `tbl` so all 2,048-row morsels
+// in a multi-morsel Parquet RG share `(dict_off, dict_count, str_base, fuse_idx)` with 0 re-hashing!
+fn register_shared_dict(tbl: Table&, d_offs: const u32[:], d_data: const u8[:]) -> i64, i64, i64, i32 {
     assert(d_offs.len >= 1);
+    let dict_off = tbl.dict_offs.len;
+    let dict_count = d_offs.len - 1;
+    let str_base = tbl.dict_data.len;
+    tbl.dict_offs.append(d_offs);
+    tbl.dict_data.append(d_data);
+    var fuse_idx: i32 = -1;
+    if dict_count > 0 {
+        var dkhs: u64[>..] = [];
+        for di in 0..dict_count {
+            let s = str_base + tbl.dict_offs[dict_off + di];
+            let e = str_base + tbl.dict_offs[dict_off + di + 1];
+            dkhs.push(dict_hash_bytes(tbl.dict_data[s..e]));
+        }
+        let fidx = tbl.dict_fuse_descs.len as! i32;
+        if bits::bf8_append_slab(dkhs[..], tbl.dict_fuse_descs, tbl.dict_fuse_fp) {
+            fuse_idx = fidx;
+        }
+    }
+    return dict_off, dict_count, str_base, fuse_idx;
+}
+
+fn append_dict_str_chunk_shared(tbl: Table&, codes: const u32[:],
+                                dict_off: i64, dict_count: i64, str_base: i64, fuse_idx: i32,
+                                valid_mask: const u64[:], has_null: bool) {
     var cm = init_chunk_meta(tbl, ColType.Str, codes.len, valid_mask, has_null);
     cm.codec = Codec.Dict;
     cm.off = tbl.u32s.len;
@@ -1122,22 +1352,41 @@ fn append_dict_str_chunk(tbl: Table&, codes: const u32[:], d_offs: const u32[:],
             else { cm.zone.null_count += 1; }
         }
     }
-    cm.dict_off = tbl.dict_offs.len;
-    cm.dict_count = d_offs.len - 1;
-    cm.str_base = tbl.dict_data.len;
-    tbl.dict_offs.append(d_offs);
-    tbl.dict_data.append(d_data);
-    if cm.dict_count > 0 {
-        var dkhs: u64[>..] = [];
-        for di in 0..cm.dict_count {
-            dkhs.push(dict_hash_bytes(dict_entry(tbl, cm, di)));
-        }
-        let fidx = tbl.dict_fuse_descs.len as! i32;
-        if bits::bf8_append_slab(dkhs[..], tbl.dict_fuse_descs, tbl.dict_fuse_fp) {
-            cm.fuse_idx = fidx;
+    cm.dict_off = dict_off;
+    cm.dict_count = dict_count;
+    cm.str_base = str_base;
+    cm.fuse_idx = fuse_idx;
+    tbl.chunks.push(cm);
+}
+
+fn append_dict_fastlanes_u8_chunk_shared(tbl: Table&, codes_u8: const u8[:],
+                                         dict_off: i64, dict_count: i64, str_base: i64, fuse_idx: i32,
+                                         valid_mask: const u64[:], has_null: bool) {
+    assert(dict_count >= 0 && dict_count <= 256);
+    var cm = init_chunk_meta(tbl, ColType.Str, codes_u8.len, valid_mask, has_null);
+    cm.codec = Codec.FastLanesDict;
+    cm.off = tbl.ts_slab.len;
+    tbl.ts_slab.append(codes_u8);
+    if !has_null {
+        for b in codes_u8 { zone_update(cm.zone, b); }
+    } else {
+        for i in 0..codes_u8.len {
+            if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, codes_u8[i]); }
+            else { cm.zone.null_count += 1; }
         }
     }
+    cm.dict_off = dict_off;
+    cm.dict_count = dict_count;
+    cm.str_base = str_base;
+    cm.fuse_idx = fuse_idx;
     tbl.chunks.push(cm);
+}
+
+// Direct Dict append (zero re-hashing when loading Parquet RLE_DICTIONARY pages!).
+fn append_dict_str_chunk(tbl: Table&, codes: const u32[:], d_offs: const u32[:], d_data: const u8[:],
+                         valid_mask: const u64[:], has_null: bool) {
+    let doff, dcnt, sbase, fidx = register_shared_dict(tbl, d_offs, d_data);
+    append_dict_str_chunk_shared(tbl, codes, doff, dcnt, sbase, fidx, valid_mask, has_null);
 }
 
 // ---- 95/5 Auto-Chunking Column Appenders (handles ANY length, including > 2,048 rows!) ----
@@ -1437,6 +1686,25 @@ simd fn filter_str_eq(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[
             if codes[i] == (found as! u32) { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
             i += 1;
         }
+    } else if cm.codec == Codec.FastLanesDict {
+        var found: i64 = -1;
+        for d in 0..cm.dict_count {
+            let sv = dict_entry(tbl, cm, d);
+            if sv.len == needle.len && compare(sv, needle) == 0 { found = d; break; }
+        }
+        if found < 0 { return m; }
+        let codes = tbl.ts_slab[cm.off..cm.off + cm.len];
+        let vt = vsimd::splat_u8x32(found as! u8);
+        var i: i64 = 0;
+        while i + 32 <= cm.len {
+            let b32 = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(vsimd::load_u8x32(codes, i), vt)) as u64;
+            m.words[i >> 6] |= b32 << ((i & 63) as! u64);
+            i += 32;
+        }
+        while i < cm.len {
+            if codes[i] == (found as! u8) { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+            i += 1;
+        }
     } else if cm.codec == Codec.Fsst {
         return filter_str_fsst_eq(tbl, cm, needle);
     } else {
@@ -1493,6 +1761,226 @@ simd fn scan_dict_bitmask(codes: const u32[:], dict_count: i64, mask: const u64[
     }
 }
 
+// FastLanes `u8` dictionary-code bitmask scanner (32 lanes/iter AVX2 `vsimd::cmpeq_u8x32` on single hit!).
+simd fn scan_dict_u8_bitmask(codes: const u8[:], dict_count: i64, mask: const u64[:],
+                             hit_count: i64, single_code: u8, m: SelMask&) {
+    let n = codes.len;
+    let max_c = min(dict_count, mask.len * 64);
+    if n <= 0 || n > RG_ROWS || max_c <= 0 { return; }
+    if hit_count == 1 {
+        let target = vsimd::splat_u8x32(single_code);
+        var i: i64 = 0;
+        while i + 32 <= n {
+            let bm = vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(vsimd::load_u8x32(codes, i), target)) as u64;
+            if bm != 0 { m.words[i >> 6] |= bm << ((i & 63) as! u64); }
+            i += 32;
+        }
+        while i < n {
+            if codes[i] == single_code { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
+            i += 1;
+        }
+        return;
+    }
+    for i in 0..n {
+        let c: i64 = codes[i];
+        if c < max_c && ((mask[c >> 6] >> ((c & 63) as! u64)) & 1) != 0 {
+            m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+        }
+    }
+}
+
+// Frequency score for hoisting the 2 rarest anchor bytes of `needle` (lower = rarer).
+pure fn byte_rarity_rank(b: u8) -> i64 {
+    if b == 32 || b == 101 || b == 116 || b == 97 || b == 111 || b == 105 || b == 110 || b == 115 || b == 114 { return 9; } // space, e,t,a,o,i,n,s,r
+    if b == 47 || b == 46 || b == 45 || b == 95 || b == 104 || b == 108 || b == 99 || b == 100 { return 7; } // /.-_hlcd
+    if b >= 48 && b <= 57 { return 5; } // digits
+    if b >= 97 && b <= 122 { return 4; } // other lowercase
+    if b >= 65 && b <= 90 { return 3; } // uppercase
+    return 1; // rare punctuation / high bytes
+}
+
+pure fn pick_rare_pair(needle: const u8[:]) -> i64, i64 {
+    if needle.len <= 1 { return 0, 0; }
+    var p0: i64 = 0;
+    var r0: i64 = byte_rarity_rank(needle[0]);
+    for i in 1..needle.len {
+        let ri = byte_rarity_rank(needle[i]);
+        if ri < r0 { r0 = ri; p0 = i; }
+    }
+    var p1: i64 = if p0 == 0 { needle.len - 1 } else { 0 };
+    var r1: i64 = byte_rarity_rank(needle[p1]);
+    var best_dist: i64 = if p1 > p0 { p1 - p0 } else { p0 - p1 };
+    for i in 0..needle.len {
+        if i == p0 { continue; }
+        let ri = byte_rarity_rank(needle[i]);
+        let d = if i > p0 { i - p0 } else { p0 - i };
+        if ri < r1 || (ri == r1 && needle[i] != needle[p0] && needle[p1] == needle[p0]) ||
+           (ri == r1 && (needle[i] != needle[p0]) == (needle[p1] != needle[p0]) && d > best_dist) {
+            r1 = ri; p1 = i; best_dist = d;
+        }
+    }
+    return p0, p1;
+}
+
+// Hoisted 2-byte rare-pair AVX2 substring search (`EXP-ZD3`: 1.39x Win11 / 8.61x vs memmem Zen 2).
+simd fn str_contains_avx2_2b(sv: const u8[:], needle: const u8[:],
+                             p0: i64, p1: i64, v0: vsimd::u8x32, v1: vsimd::u8x32, b0: u8, b1: u8) -> bool {
+    let nlen = needle.len;
+    if nlen == 0 { return true; }
+    if sv.len < nlen { return false; }
+    let lim = sv.len - nlen + 1;
+    var pos: i64 = 0;
+    while pos + 32 <= lim {
+        let eq0 = vsimd::cmpeq_u8x32(vsimd::load_u8x32(sv, pos + p0), v0);
+        let eq1 = vsimd::cmpeq_u8x32(vsimd::load_u8x32(sv, pos + p1), v1);
+        var bm = vsimd::movemask_u8x32(vsimd::and_u8x32(eq0, eq1));
+        while bm != 0 {
+            let bit = ctz(bm);
+            bm &= bm - 1;
+            let cand = pos + bit;
+            if nlen <= 2 || compare(sv[cand..cand + nlen], needle) == 0 { return true; }
+        }
+        pos += 32;
+    }
+    while pos < lim {
+        if sv[pos + p0] == b0 && sv[pos + p1] == b1 {
+            if nlen <= 2 || compare(sv[pos..pos + nlen], needle) == 0 { return true; }
+        }
+        pos += 1;
+    }
+    return false;
+}
+
+// Locate the row owning byte offset `cand` inside a monotonic `RawVarlen`/`Plain` string slab.
+pure fn slab_row_for_pos(str_offs: const u32[:], cm_off: i64, cm_len: i64,
+                         off0: i64, cur_row: i64, cand: i64) -> i64 {
+    var r = cur_row;
+    if r < cm_len && str_offs[cm_off + r + 1] - off0 > cand { return r; }
+    r += 1;
+    if r < cm_len && str_offs[cm_off + r + 1] - off0 > cand { return r; }
+    var lo = r;
+    var hi = cm_len - 1;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if str_offs[cm_off + mid + 1] - off0 <= cand { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+// Clean-room contiguous RG-slab 2-byte rare-pair AVX2 prefilter for `RawVarlen`/`Plain` strings.
+// Strictly rejects cross-row matches (`cand + needle.len <= row_end`).
+simd fn scan_raw_slab_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[:],
+                               p0: i64, p1: i64, v0: vsimd::u8x32, v1: vsimd::u8x32,
+                               b0: u8, b1: u8, m: SelMask&) -> bool {
+    let nlen = needle.len;
+    if nlen <= 0 || p0 < 0 || p1 < 0 || p0 >= nlen || p1 >= nlen { return false; }
+    if cm.len <= 0 || cm.len > RG_ROWS || cm.off < 0 || cm.off + cm.len >= tbl.str_offs.len { return false; }
+    let off0 = tbl.str_offs[cm.off] as i64;
+    let off_end = tbl.str_offs[cm.off + cm.len] as i64;
+    if off_end < off0 || cm.str_base < 0 || cm.str_base + off_end > tbl.str_data.len { return false; }
+    let slab = tbl.str_data[cm.str_base + off0..cm.str_base + off_end];
+    if slab.len < nlen { return true; }
+    let lim = slab.len - nlen + 1;
+    var pos: i64 = 0;
+    var row: i64 = 0;
+    while pos + 32 <= lim {
+        let eq0 = vsimd::cmpeq_u8x32(vsimd::load_u8x32(slab, pos + p0), v0);
+        let eq1 = vsimd::cmpeq_u8x32(vsimd::load_u8x32(slab, pos + p1), v1);
+        var bm = vsimd::movemask_u8x32(vsimd::and_u8x32(eq0, eq1));
+        while bm != 0 {
+            let bit = ctz(bm);
+            bm &= bm - 1;
+            let cand = pos + bit;
+            row = slab_row_for_pos(tbl.str_offs[..], cm.off, cm.len, off0, row, cand);
+            let wbit = (1 as u64) << ((row & 63) as! u64);
+            if (m.words[row >> 6] & wbit) != 0 { continue; }
+            let row_end = tbl.str_offs[cm.off + row + 1] - off0;
+            if cand + nlen <= row_end && (nlen <= 2 || compare(slab[cand..cand + nlen], needle) == 0)
+               && chunk_is_valid(tbl, cm, row) {
+                m.words[row >> 6] |= wbit;
+            }
+        }
+        pos += 32;
+    }
+    while pos < lim {
+        if slab[pos + p0] == b0 && slab[pos + p1] == b1 {
+            row = slab_row_for_pos(tbl.str_offs[..], cm.off, cm.len, off0, row, pos);
+            let wbit = (1 as u64) << ((row & 63) as! u64);
+            if (m.words[row >> 6] & wbit) == 0 {
+                let row_end = tbl.str_offs[cm.off + row + 1] - off0;
+                if pos + nlen <= row_end && (nlen <= 2 || compare(slab[pos..pos + nlen], needle) == 0)
+                   && chunk_is_valid(tbl, cm, row) {
+                    m.words[row >> 6] |= wbit;
+                }
+            }
+        }
+        pos += 1;
+    }
+    return true;
+}
+
+// Clean-room contiguous RG-slab `PrefixLit` AVX2 prefilter for `filter_str_regex` on `RawVarlen`/`Plain`.
+simd fn scan_raw_slab_regex_prefix(tbl: const Table&, cm: const ChunkMeta&,
+                                   re: const regex::Regex&, m: SelMask&) -> bool {
+    if re.nullable || re.skip != regex::Skip.PrefixLit || re.prefix_lit.len < 2 { return false; }
+    if cm.len <= 0 || cm.len > RG_ROWS || cm.off < 0 || cm.off + cm.len >= tbl.str_offs.len { return false; }
+    let off0 = tbl.str_offs[cm.off] as i64;
+    let off_end = tbl.str_offs[cm.off + cm.len] as i64;
+    if off_end < off0 || cm.str_base < 0 || cm.str_base + off_end > tbl.str_data.len { return false; }
+    let slab = tbl.str_data[cm.str_base + off0..cm.str_base + off_end];
+    let lit = re.prefix_lit[..];
+    let llen = lit.len;
+    if slab.len < llen { return true; }
+    let p0, p1 = pick_rare_pair(lit);
+    let b0 = lit[p0];
+    let b1 = lit[p1];
+    let v0 = vsimd::splat_u8x32(b0);
+    let v1 = vsimd::splat_u8x32(b1);
+    let lim = slab.len - llen + 1;
+    var pos: i64 = 0;
+    var row: i64 = 0;
+    var last_checked: i64 = -1;
+    while pos + 32 <= lim {
+        let eq0 = vsimd::cmpeq_u8x32(vsimd::load_u8x32(slab, pos + p0), v0);
+        let eq1 = vsimd::cmpeq_u8x32(vsimd::load_u8x32(slab, pos + p1), v1);
+        var bm = vsimd::movemask_u8x32(vsimd::and_u8x32(eq0, eq1));
+        while bm != 0 {
+            let bit = ctz(bm);
+            bm &= bm - 1;
+            let cand = pos + bit;
+            row = slab_row_for_pos(tbl.str_offs[..], cm.off, cm.len, off0, row, cand);
+            if row == last_checked { continue; }
+            let row_start = tbl.str_offs[cm.off + row] - off0;
+            let row_end = tbl.str_offs[cm.off + row + 1] - off0;
+            if cand + llen <= row_end && (llen <= 2 || compare(slab[cand..cand + llen], lit) == 0) {
+                last_checked = row;
+                if chunk_is_valid(tbl, cm, row) && regex::matches(re, slab[row_start..row_end]) {
+                    m.words[row >> 6] |= (1 as u64) << ((row & 63) as! u64);
+                }
+            }
+        }
+        pos += 32;
+    }
+    while pos < lim {
+        if slab[pos + p0] == b0 && slab[pos + p1] == b1 {
+            row = slab_row_for_pos(tbl.str_offs[..], cm.off, cm.len, off0, row, pos);
+            if row != last_checked {
+                let row_start = tbl.str_offs[cm.off + row] - off0;
+                let row_end = tbl.str_offs[cm.off + row + 1] - off0;
+                if pos + llen <= row_end && (llen <= 2 || compare(slab[pos..pos + llen], lit) == 0) {
+                    last_checked = row;
+                    if chunk_is_valid(tbl, cm, row) && regex::matches(re, slab[row_start..row_end]) {
+                        m.words[row >> 6] |= (1 as u64) << ((row & 63) as! u64);
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    return true;
+}
+
 fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8[:]) -> SelMask {
     var m = SelMask { len: cm.len, words: [0; 32] };
     if cm.zone.non_null_count == 0 { return m; }
@@ -1501,12 +1989,17 @@ fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8
         sel_mask_valid(m, tbl, cm);
         return m;
     }
+    let p0, p1 = pick_rare_pair(needle);
+    let b0 = needle[p0];
+    let b1 = needle[p1];
+    let v0 = vsimd::splat_u8x32(b0);
+    let v1 = vsimd::splat_u8x32(b1);
     if cm.codec == Codec.Dict && cm.dict_count <= DICT_MAX_CAP {
         var bmask: u64[64] = [0; 64];
         var hit_cnt: i64 = 0;
         var single_code: u32 = 0;
         for d in 0..cm.dict_count {
-            if find_bytes(dict_entry(tbl, cm, d), needle) >= 0 {
+            if str_contains_avx2_2b(dict_entry(tbl, cm, d), needle, p0, p1, v0, v1, b0, b1) {
                 bmask[d >> 6] |= (1 as u64) << ((d & 63) as! u64);
                 hit_cnt += 1;
                 single_code = d as! u32;
@@ -1514,12 +2007,26 @@ fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8
         }
         if hit_cnt == 0 { return m; }
         scan_dict_bitmask(tbl.u32s[cm.off..cm.off + cm.len], cm.dict_count, bmask[..], hit_cnt, single_code, m);
+    } else if cm.codec == Codec.FastLanesDict {
+        var bmask: u64[4] = [0; 4];
+        var hit_cnt: i64 = 0;
+        var single_code: u8 = 0;
+        let nd = min(cm.dict_count, 256);
+        for d in 0..nd {
+            if str_contains_avx2_2b(dict_entry(tbl, cm, d), needle, p0, p1, v0, v1, b0, b1) {
+                bmask[d >> 6] |= (1 as u64) << ((d & 63) as! u64);
+                hit_cnt += 1;
+                single_code = d as! u8;
+            }
+        }
+        if hit_cnt == 0 { return m; }
+        scan_dict_u8_bitmask(tbl.ts_slab[cm.off..cm.off + cm.len], nd, bmask[..], hit_cnt, single_code, m);
     } else if cm.codec == Codec.Dict {
         var hit: u8[>..] = [];
         hit.resize(cm.dict_count, 0);
         var any_hit = false;
         for d in 0..cm.dict_count {
-            if find_bytes(dict_entry(tbl, cm, d), needle) >= 0 { hit[d] = 1; any_hit = true; }
+            if str_contains_avx2_2b(dict_entry(tbl, cm, d), needle, p0, p1, v0, v1, b0, b1) { hit[d] = 1; any_hit = true; }
         }
         if !any_hit { return m; }
         for i in 0..cm.len {
@@ -1527,25 +2034,23 @@ fn filter_str_contains(tbl: const Table&, cm: const ChunkMeta&, needle: const u8
             if code < cm.dict_count && hit[code] != 0 { m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64); }
         }
     } else if cm.codec == Codec.Fsst {
-        let lut = search::build_nibble_lut([needle[0]]);
         var scratch: u8[>..] = [];
         for i in 0..cm.len {
             if chunk_is_valid(tbl, cm, i) && fsst_get_row(tbl, cm, i, scratch) {
-                let sv = scratch[..];
-                let first = search::scan_fast(lut, sv);
-                if first >= 0 && find_bytes(sv[first..], needle) >= 0 {
+                if str_contains_avx2_2b(scratch[..], needle, p0, p1, v0, v1, b0, b1) {
                     m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
                 }
             }
         }
     } else {
-        let lut = search::build_nibble_lut([needle[0]]);
-        for i in 0..cm.len {
-            if chunk_is_valid(tbl, cm, i) {
-                let sv = str_get(tbl, cm, i);
-                let first = search::scan_fast(lut, sv);
-                if first >= 0 && find_bytes(sv[first..], needle) >= 0 {
-                    m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+        if !((cm.codec == Codec.RawVarlen || cm.codec == Codec.Plain)
+             && scan_raw_slab_contains(tbl, cm, needle, p0, p1, v0, v1, b0, b1, m)) {
+            for i in 0..cm.len {
+                if chunk_is_valid(tbl, cm, i) {
+                    let sv = str_get(tbl, cm, i);
+                    if str_contains_avx2_2b(sv, needle, p0, p1, v0, v1, b0, b1) {
+                        m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+                    }
                 }
             }
         }
@@ -1570,6 +2075,20 @@ fn filter_str_regex(tbl: const Table&, cm: const ChunkMeta&, re: const regex::Re
         }
         if hit_cnt == 0 { return m; }
         scan_dict_bitmask(tbl.u32s[cm.off..cm.off + cm.len], cm.dict_count, bmask[..], hit_cnt, single_code, m);
+    } else if cm.codec == Codec.FastLanesDict {
+        var bmask: u64[4] = [0; 4];
+        var hit_cnt: i64 = 0;
+        var single_code: u8 = 0;
+        let nd = min(cm.dict_count, 256);
+        for d in 0..nd {
+            if regex::matches(re, dict_entry(tbl, cm, d)) {
+                bmask[d >> 6] |= (1 as u64) << ((d & 63) as! u64);
+                hit_cnt += 1;
+                single_code = d as! u8;
+            }
+        }
+        if hit_cnt == 0 { return m; }
+        scan_dict_u8_bitmask(tbl.ts_slab[cm.off..cm.off + cm.len], nd, bmask[..], hit_cnt, single_code, m);
     } else if cm.codec == Codec.Dict {
         var hit: u8[>..] = [];
         hit.resize(cm.dict_count, 0);
@@ -1590,9 +2109,12 @@ fn filter_str_regex(tbl: const Table&, cm: const ChunkMeta&, re: const regex::Re
             }
         }
     } else {
-        for i in 0..cm.len {
-            if chunk_is_valid(tbl, cm, i) && regex::matches(re, str_get(tbl, cm, i)) {
-                m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+        if !((cm.codec == Codec.RawVarlen || cm.codec == Codec.Plain)
+             && scan_raw_slab_regex_prefix(tbl, cm, re, m)) {
+            for i in 0..cm.len {
+                if chunk_is_valid(tbl, cm, i) && regex::matches(re, str_get(tbl, cm, i)) {
+                    m.words[i >> 6] |= (1 as u64) << ((i & 63) as! u64);
+                }
             }
         }
     }
@@ -2241,6 +2763,72 @@ simd fn direct_groupby_single(f32s: const f32[:], u32s: const u32[:], f64s: cons
     }
 }
 
+// Stage 53B (`PartLog64`): Flat-slab single-pass 64-partition lock-free scatter + parallel reduce for `num_groups > 256`
+// (0 nested resizable structs, `.chunk(wi, nw)` & `.chunk(p, 64)` compiler-proved race-free, 0 table rescans!).
+struct DensePairU32 { grp: u32 = 0, val: f64 = 0.0 }
+struct PartHist64 { offs: i64[65] = [0; 65], ok: u8 = 1 }
+struct DenseSlotAcc { sum: f64 = 0.0, cnt: i64 = 0 }
+
+fn worker_hist_dense_part64(f32s: const f32[:], u32s: const u32[:],
+                            vwords: const u64[:], chunks: const ChunkMeta[:],
+                            lo_rg: i64, hi_rg: i64, ncols: i64, pred_col: i64, thresh: f32,
+                            t_zone: u64, group_col: i64, num_groups: i64, val_col: i64,
+                            chunk_sz: i64) -> PartHist64 {
+    var h = PartHist64 {};
+    var cnts: i64[64] = [0; 64];
+    for rg_i in lo_rg..hi_rg {
+        let base = rg_i * ncols;
+        let pc = chunks[base + pred_col];
+        if !zone_may_match_gt(pc.zone, t_zone) { continue; }
+        let gc = chunks[base + group_col];
+        let vc = chunks[base + val_col];
+        let n = pc.len;
+        for r in 0..n {
+            if !valid_at(vwords, pc.valid_off, r) || !valid_at(vwords, gc.valid_off, r) ||
+               !valid_at(vwords, vc.valid_off, r) { continue; }
+            if f32s[pc.off + r] > thresh {
+                let g: i64 = u32s[gc.off + r];
+                if g < num_groups { cnts[g / chunk_sz] += 1; }
+            }
+        }
+    }
+    var acc: i64 = 0;
+    for p in 0..64 { h.offs[p] = acc; acc += cnts[p]; }
+    h.offs[64] = acc;
+    return h;
+}
+
+fn worker_scatter_dense_part64(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
+                               vwords: const u64[:], chunks: const ChunkMeta[:],
+                               lo_rg: i64, hi_rg: i64, ncols: i64, pred_col: i64, thresh: f32,
+                               t_zone: u64, group_col: i64, num_groups: i64, val_col: i64,
+                               chunk_sz: i64, h: const PartHist64&, dst: DensePairU32[:]) {
+    var cur: i64[64] = [0; 64];
+    for p in 0..64 { cur[p] = h.offs[p]; }
+    for rg_i in lo_rg..hi_rg {
+        let base = rg_i * ncols;
+        let pc = chunks[base + pred_col];
+        if !zone_may_match_gt(pc.zone, t_zone) { continue; }
+        let gc = chunks[base + group_col];
+        let vc = chunks[base + val_col];
+        let n = pc.len;
+        for r in 0..n {
+            if !valid_at(vwords, pc.valid_off, r) || !valid_at(vwords, gc.valid_off, r) ||
+               !valid_at(vwords, vc.valid_off, r) { continue; }
+            if f32s[pc.off + r] > thresh {
+                let gu = u32s[gc.off + r];
+                let g: i64 = gu;
+                if g < num_groups {
+                    let p = g / chunk_sz;
+                    let idx = cur[p];
+                    cur[p] = idx + 1;
+                    dst[idx] = DensePairU32 { grp: gu, val: f64s[vc.off + r] };
+                }
+            }
+        }
+    }
+}
+
 fn par_filter_groupby_inner(f32s: const f32[:], u32s: const u32[:], f64s: const f64[:],
                             vwords: const u64[:], chunks: const ChunkMeta[:],
                             nrg: i64, ncols: i64, pred_col: i64, thresh: f32,
@@ -2272,42 +2860,76 @@ fn par_filter_groupby_inner(f32s: const f32[:], u32s: const u32[:], f64s: const 
         }
         return;
     }
-    #if TARGET_OS != "wasi" {
-        var partials: GroupTile256[>..] = [];
-        partials.resize(nw, GroupTile256 {});
-        var g_base: i64 = 0;
-        while g_base < num_groups {
+    if num_groups <= 256 {
+        #if TARGET_OS != "wasi" {
+            var partials: GroupTile256[>..] = [];
+            partials.resize(nw, GroupTile256 {});
             par for wi in 0..nw {
                 let lo = (wi * nrg) / nw;
                 let hi = ((wi + 1) * nrg) / nw;
                 partials[wi] = worker_groupby_tile256(
                     f32s, u32s, f64s, vwords, chunks,
                     lo, hi, ncols, pred_col, thresh, t_zone,
-                    group_col, val_col, g_base);
+                    group_col, val_col, 0);
             }
             for wi in 0..nw {
-                tile256_merge(partials[wi], g_base, num_groups, out_sums, out_counts);
+                tile256_merge(partials[wi], 0, num_groups, out_sums, out_counts);
             }
-            g_base += 256;
+            return;
         }
-        return;
     }
-    var partials64: GroupTile64[>..] = [];
-    partials64.resize(nw, GroupTile64 {});
-    var g_base64: i64 = 0;
-    while g_base64 < num_groups {
-        par for wi in 0..nw {
-            let lo = (wi * nrg) / nw;
-            let hi = ((wi + 1) * nrg) / nw;
-            partials64[wi] = worker_groupby_tile64(
-                f32s, u32s, f64s, vwords, chunks,
-                lo, hi, ncols, pred_col, thresh, t_zone,
-                group_col, val_col, g_base64);
+    // Single-pass flat-slab `PartLog64` for unbounded `num_groups > 256` (0 table rescans!).
+    let chunk_sz = (num_groups + 63) / 64;
+    var whists: PartHist64[>..] = [];
+    whists.resize(nw, PartHist64 {});
+    par for wi in 0..nw {
+        let lo = (wi * nrg) / nw;
+        let hi = ((wi + 1) * nrg) / nw;
+        whists[wi] = worker_hist_dense_part64(f32s, u32s, vwords, chunks,
+                                              lo, hi, ncols, pred_col, thresh, t_zone,
+                                              group_col, num_groups, val_col, chunk_sz);
+    }
+    var stride: i64 = 0;
+    for wi in 0..nw { if whists[wi].offs[64] > stride { stride = whists[wi].offs[64]; } }
+    if stride == 0 { return; }
+    var all_pairs: DensePairU32[>..] = [];
+    all_pairs.resize(nw * stride, DensePairU32 {});
+    par for wi in 0..nw {
+        let lo = (wi * nrg) / nw;
+        let hi = ((wi + 1) * nrg) / nw;
+        let my_dst = all_pairs.chunk(wi, nw);
+        worker_scatter_dense_part64(f32s, u32s, f64s, vwords, chunks,
+                                    lo, hi, ncols, pred_col, thresh, t_zone,
+                                    group_col, num_groups, val_col, chunk_sz, whists[wi], my_dst);
+    }
+    var all_slots: DenseSlotAcc[>..] = [];
+    all_slots.resize(64 * chunk_sz, DenseSlotAcc {});
+    par for p in 0..64 {
+        let g0 = p * chunk_sz;
+        let g1 = min(num_groups, g0 + chunk_sz);
+        let my_out = all_slots.chunk(p, 64);
+        if g1 > g0 {
+            for wi in 0..nw {
+                let wbase = wi * stride;
+                let s = whists[wi].offs[p];
+                let e = whists[wi].offs[p + 1];
+                for idx in s..e {
+                    let pair = all_pairs[wbase + idx];
+                    let loc = pair.grp - g0;
+                    my_out[loc].sum += pair.val;
+                    my_out[loc].cnt += 1;
+                }
+            }
         }
-        for wi in 0..nw {
-            tile64_merge(partials64[wi], g_base64, num_groups, out_sums, out_counts);
+    }
+    for p in 0..64 {
+        let g0 = p * chunk_sz;
+        let g1 = min(num_groups, g0 + chunk_sz);
+        let pbase = p * chunk_sz;
+        for loc in 0..(g1 - g0) {
+            out_sums[g0 + loc] += all_slots[pbase + loc].sum;
+            out_counts[g0 + loc] += all_slots[pbase + loc].cnt;
         }
-        g_base64 += 64;
     }
 }
 
@@ -3157,23 +3779,30 @@ fn gc_distinct_add(ht_g: i32[>..]&, ht_v: u64[>..]&, gidx: i32, vbits: u64, used
     return false;
 }
 
-// General `i64`-keyed Hash GroupBy computing exact `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, & `COUNT(DISTINCT)`!
+// General `i64`-keyed Hash GroupBy computing exact `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, & opt-in `COUNT(DISTINCT)`!
+// Handles ALL `I64` (`Plain`/`Dod64`) and `F64` (`Plain`/`Alp`/`Alprd`) codecs transparently!
 fn hash_groupby_i64_f64(tbl: const Table&, group_col: i64, val_col: i64,
-                        out_groups: HashGroupRes[>..]&) -> bool {
+                        out_groups: HashGroupRes[>..]&, want_distinct: bool = true) -> bool {
     out_groups.clear();
     if group_col < 0 || group_col >= tbl.schema.len || val_col < 0 || val_col >= tbl.schema.len { return false; }
     if tbl.schema[group_col].col_type != ColType.I64 || tbl.schema[val_col].col_type != ColType.F64 { return false; }
     var ht_k: i64[>..] = []; ht_k.resize(64, 0);
     var ht_v: i32[>..] = []; ht_v.resize(64, -1);
     var d_g: i32[>..] = []; var d_v: u64[>..] = []; var d_used: i64 = 0;
+    var g_buf: i64[>..] = [];
+    var v_buf: f64[>..] = [];
 
     for rg in 0..tbl.rg_rows.len {
         let gc = chunk_at(tbl, rg, group_col);
         let vc = chunk_at(tbl, rg, val_col);
+        let g_plain = gc.codec == Codec.Plain;
+        let v_plain = vc.codec == Codec.Plain;
+        if !g_plain { if !chunk_materialize_i64(tbl, gc, g_buf) { return false; } }
+        if !v_plain { if !chunk_materialize_f64(tbl, vc, v_buf) { return false; } }
         for r in 0..gc.len {
             if !chunk_is_valid(tbl, gc, r) || !chunk_is_valid(tbl, vc, r) { continue; }
-            let gk = tbl.i64s[gc.off + r];
-            let fv = tbl.f64s[vc.off + r];
+            let gk = if g_plain { tbl.i64s[gc.off + r] } else { g_buf[r] };
+            let fv = if v_plain { tbl.f64s[vc.off + r] } else { v_buf[r] };
             if fv != fv { continue; } // SQL ignores NaN in aggregates
             if (out_groups.len + 1) * 2 >= ht_v.len {
                 let ncap = ht_v.len * 2;
@@ -3212,9 +3841,11 @@ fn hash_groupby_i64_f64(tbl: const Table&, group_col: i64, val_col: i64,
                 }
                 p = (p + 1) & (cap - 1);
             }
-            let norm_b = if fv == 0.0 { 0 as u64 } else { binary::bits_of_f64(fv) };
-            if gc_distinct_add(d_g, d_v, gi, norm_b, d_used) {
-                out_groups[gi].distinct_cnt += 1;
+            if want_distinct {
+                let norm_b = if fv == 0.0 { 0 as u64 } else { binary::bits_of_f64(fv) };
+                if gc_distinct_add(d_g, d_v, gi, norm_b, d_used) {
+                    out_groups[gi].distinct_cnt += 1;
+                }
             }
         }
     }
@@ -3226,9 +3857,419 @@ fn hash_groupby_i64_f64(tbl: const Table&, group_col: i64, val_col: i64,
     return true;
 }
 
-// General `Str`-keyed Hash GroupBy computing exact `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, & `COUNT(DISTINCT)`!
+// Stage 53B (`PartLog64`): Flat-slab lock-free 64-partition L2-resident parallel GroupBy & exact `COUNT(DISTINCT)`!
+// Deterministic across `1..N` vCPUs, unbounded group cardinality (`>131k`), `-0.0 == +0.0`, NaN-safe, all codecs.
+struct PartKvI64 { key: i64 = 0, val: f64 = 0.0 }
+
+fn sort_hash_groups_by_i64(gs: HashGroupRes[:]) {
+    let n = gs.len;
+    if n <= 1 { return; }
+    // Deterministic in-place heapsort (O(N log N) worst-case, 0 recursion stack!).
+    var start = (n >> 1) - 1;
+    while start >= 0 {
+        var root = start;
+        loop {
+            let child = (root << 1) + 1;
+            if child >= n { break; }
+            var swap_i = root;
+            if gs[swap_i].key_i64 < gs[child].key_i64 { swap_i = child; }
+            if child + 1 < n && gs[swap_i].key_i64 < gs[child + 1].key_i64 { swap_i = child + 1; }
+            if swap_i == root { break; }
+            let tmp = gs[root]; gs[root] = gs[swap_i]; gs[swap_i] = tmp;
+            root = swap_i;
+        }
+        start -= 1;
+    }
+    var end = n - 1;
+    while end > 0 {
+        let tmp = gs[end]; gs[end] = gs[0]; gs[0] = tmp;
+        var root: i64 = 0;
+        loop {
+            let child = (root << 1) + 1;
+            if child >= end { break; }
+            var swap_i = root;
+            if gs[swap_i].key_i64 < gs[child].key_i64 { swap_i = child; }
+            if child + 1 < end && gs[swap_i].key_i64 < gs[child + 1].key_i64 { swap_i = child + 1; }
+            if swap_i == root { break; }
+            let t2 = gs[root]; gs[root] = gs[swap_i]; gs[swap_i] = t2;
+            root = swap_i;
+        }
+        end -= 1;
+    }
+}
+
+// Zero-alloc fixed-buffer histogram & scatter helpers for §11.3 `par for`!
+fn worker_hist_i64_plain_part64(i64s: const i64[:], f64s: const f64[:], vwords: const u64[:],
+                                chunks: const ChunkMeta[:], ncols: i64, group_col: i64, val_col: i64,
+                                lo_rg: i64, hi_rg: i64) -> PartHist64 {
+    var h = PartHist64 {};
+    var cnts: i64[64] = [0; 64];
+    for rg in lo_rg..hi_rg {
+        let base = rg * ncols;
+        let gc = chunks[base + group_col];
+        let vc = chunks[base + val_col];
+        for r in 0..gc.len {
+            if !valid_at(vwords, gc.valid_off, r) || !valid_at(vwords, vc.valid_off, r) { continue; }
+            let fv = f64s[vc.off + r];
+            if fv != fv { continue; }
+            let gk = i64s[gc.off + r];
+            let p = ((gc_mix64(gk as! u64) >> 58) & 63) as! i64;
+            cnts[p] += 1;
+        }
+    }
+    var acc: i64 = 0;
+    for p in 0..64 { h.offs[p] = acc; acc += cnts[p]; }
+    h.offs[64] = acc;
+    return h;
+}
+
+fn worker_scatter_i64_plain_part64(i64s: const i64[:], f64s: const f64[:], vwords: const u64[:],
+                                   chunks: const ChunkMeta[:], ncols: i64, group_col: i64, val_col: i64,
+                                   lo_rg: i64, hi_rg: i64, h: const PartHist64&, dst: PartKvI64[:]) {
+    var cur: i64[64] = [0; 64];
+    for p in 0..64 { cur[p] = h.offs[p]; }
+    for rg in lo_rg..hi_rg {
+        let base = rg * ncols;
+        let gc = chunks[base + group_col];
+        let vc = chunks[base + val_col];
+        for r in 0..gc.len {
+            if !valid_at(vwords, gc.valid_off, r) || !valid_at(vwords, vc.valid_off, r) { continue; }
+            let fv = f64s[vc.off + r];
+            if fv != fv { continue; }
+            let gk = i64s[gc.off + r];
+            let p = ((gc_mix64(gk as! u64) >> 58) & 63) as! i64;
+            let idx = cur[p];
+            cur[p] = idx + 1;
+            dst[idx] = PartKvI64 { key: gk, val: fv };
+        }
+    }
+}
+
+fn worker_hist_flat_part64(keys: const i64[:], vals: const f64[:], lo: i64, hi: i64) -> PartHist64 {
+    var h = PartHist64 {};
+    var cnts: i64[64] = [0; 64];
+    for i in lo..hi {
+        let fv = vals[i];
+        if fv != fv { continue; }
+        let p = ((gc_mix64(keys[i] as! u64) >> 58) & 63) as! i64;
+        cnts[p] += 1;
+    }
+    var acc: i64 = 0;
+    for p in 0..64 { h.offs[p] = acc; acc += cnts[p]; }
+    h.offs[64] = acc;
+    return h;
+}
+
+fn worker_scatter_flat_part64(keys: const i64[:], vals: const f64[:], lo: i64, hi: i64,
+                              h: const PartHist64&, dst: PartKvI64[:]) {
+    var cur: i64[64] = [0; 64];
+    for p in 0..64 { cur[p] = h.offs[p]; }
+    for i in lo..hi {
+        let fv = vals[i];
+        if fv != fv { continue; }
+        let gk = keys[i];
+        let p = ((gc_mix64(gk as! u64) >> 58) & 63) as! i64;
+        let idx = cur[p];
+        cur[p] = idx + 1;
+        dst[idx] = PartKvI64 { key: gk, val: fv };
+    }
+}
+
+// Zero-alloc fixed-capacity L2-resident partition reducer (`ht_cap` pre-sized >= `2 * max_p_rows`, 0 rehashes!).
+fn reduce_i64_part64_fixed(all_pairs: const PartKvI64[:], stride: i64, whists: const PartHist64[:],
+                           p: i64, want_distinct: bool,
+                           ht_k: i64[:], ht_v: i32[:], d_g: i32[:], d_v: u64[:],
+                           out_slice: HashGroupRes[:]) -> i64 {
+    let cap = ht_v.len;
+    let mask = (cap - 1) as! u64;
+    let dcap = d_g.len;
+    let dmask = if dcap > 0 { (dcap - 1) as! u64 } else { 0 };
+    var ng: i64 = 0;
+    for wi in 0..whists.len {
+        let wbase = wi * stride;
+        let s = whists[wi].offs[p];
+        let e = whists[wi].offs[p + 1];
+        for idx in s..e {
+            let kv = all_pairs[wbase + idx];
+            let gk = kv.key;
+            let fv = kv.val;
+            var pos = (gc_mix64(gk as! u64) & mask) as! i64;
+            var gi: i32 = -1;
+            while true {
+                if ht_v[pos] < 0 {
+                    gi = ng as! i32;
+                    ht_k[pos] = gk; ht_v[pos] = gi;
+                    out_slice[ng] = HashGroupRes {
+                        key_i64: gk, count: 1, distinct_cnt: 0, sum: fv, min_v: fv, max_v: fv, avg_v: fv,
+                    };
+                    ng += 1;
+                    break;
+                }
+                if ht_k[pos] == gk {
+                    gi = ht_v[pos];
+                    out_slice[gi].count += 1;
+                    out_slice[gi].sum += fv;
+                    if fv < out_slice[gi].min_v { out_slice[gi].min_v = fv; }
+                    if fv > out_slice[gi].max_v { out_slice[gi].max_v = fv; }
+                    break;
+                }
+                pos = (pos + 1) & (cap - 1);
+            }
+            if want_distinct && dcap > 0 {
+                let norm_b = if fv == 0.0 { 0 as u64 } else { binary::bits_of_f64(fv) };
+                var dp = (gc_mix64(((gi as u64) << 32) ^ norm_b) & dmask) as! i64;
+                while true {
+                    if d_g[dp] < 0 {
+                        d_g[dp] = gi; d_v[dp] = norm_b;
+                        out_slice[gi].distinct_cnt += 1;
+                        break;
+                    }
+                    if d_g[dp] == gi && d_v[dp] == norm_b { break; }
+                    dp = (dp + 1) & (dcap - 1);
+                }
+            }
+        }
+    }
+    for i in 0..ng {
+        if out_slice[i].count > 0 { out_slice[i].avg_v = out_slice[i].sum / out_slice[i].count; }
+    }
+    return ng;
+}
+
+// Dynamic per-partition fallback reducer (starts at 64 slots, grows strictly with distinct keys `ng`,
+// preventing 64x worst-case skew OOM when `p_stride > 8192`!).
+fn reduce_i64_part64_dyn(all_pairs: const PartKvI64[:], stride: i64, whists: const PartHist64[:],
+                         p: i64, want_distinct: bool, out_groups: HashGroupRes[>..]&) {
+    let base_out = out_groups.len;
+    var ht_k: i64[>..] = []; ht_k.resize(64, 0);
+    var ht_v: i32[>..] = []; ht_v.resize(64, -1);
+    var d_g: i32[>..] = []; var d_v: u64[>..] = []; var d_used: i64 = 0;
+    var ng: i64 = 0;
+    for wi in 0..whists.len {
+        let wbase = wi * stride;
+        let s = whists[wi].offs[p];
+        let e = whists[wi].offs[p + 1];
+        for idx in s..e {
+            let kv = all_pairs[wbase + idx];
+            let gk = kv.key;
+            let fv = kv.val;
+            if (ng + 1) * 2 >= ht_v.len {
+                let ncap = ht_v.len * 2;
+                var nk: i64[>..] = []; nk.resize(ncap, 0);
+                var nv: i32[>..] = []; nv.resize(ncap, -1);
+                let nm = (ncap - 1) as! u64;
+                for i in 0..ht_v.len {
+                    if ht_v[i] >= 0 {
+                        var pos = (gc_mix64(ht_k[i] as! u64) & nm) as! i64;
+                        while nv[pos] >= 0 { pos = (pos + 1) & (ncap - 1); }
+                        nk[pos] = ht_k[i]; nv[pos] = ht_v[i];
+                    }
+                }
+                ht_k.clear(); ht_k.append(nk[..]);
+                ht_v.clear(); ht_v.append(nv[..]);
+            }
+            let cap = ht_v.len;
+            var pos = (gc_mix64(gk as! u64) & ((cap - 1) as! u64)) as! i64;
+            var gi: i32 = -1;
+            while true {
+                if ht_v[pos] < 0 {
+                    gi = ng as! i32;
+                    ht_k[pos] = gk; ht_v[pos] = gi;
+                    out_groups.push(HashGroupRes {
+                        key_i64: gk, count: 1, distinct_cnt: 0, sum: fv, min_v: fv, max_v: fv, avg_v: fv,
+                    });
+                    ng += 1;
+                    break;
+                }
+                if ht_k[pos] == gk {
+                    gi = ht_v[pos];
+                    let oi = base_out + gi;
+                    out_groups[oi].count += 1;
+                    out_groups[oi].sum += fv;
+                    if fv < out_groups[oi].min_v { out_groups[oi].min_v = fv; }
+                    if fv > out_groups[oi].max_v { out_groups[oi].max_v = fv; }
+                    break;
+                }
+                pos = (pos + 1) & (cap - 1);
+            }
+            if want_distinct {
+                let norm_b = if fv == 0.0 { 0 as u64 } else { binary::bits_of_f64(fv) };
+                if gc_distinct_add(d_g, d_v, gi, norm_b, d_used) {
+                    out_groups[base_out + gi].distinct_cnt += 1;
+                }
+            }
+        }
+    }
+    for i in base_out..out_groups.len {
+        if out_groups[i].count > 0 { out_groups[i].avg_v = out_groups[i].sum / out_groups[i].count; }
+    }
+}
+
+fn par_hash_groupby_i64_f64(tbl: const Table&, group_col: i64, val_col: i64,
+                            out_groups: HashGroupRes[>..]&, want_distinct: bool = true,
+                            num_workers: i64 = 0) -> bool {
+    out_groups.clear();
+    if group_col < 0 || group_col >= tbl.schema.len || val_col < 0 || val_col >= tbl.schema.len { return false; }
+    if tbl.schema[group_col].col_type != ColType.I64 || tbl.schema[val_col].col_type != ColType.F64 { return false; }
+    let nrg = tbl.rg_rows.len;
+    if nrg == 0 { return true; }
+    let ncols = tbl.schema.len;
+    var all_plain = true;
+    for rg in 0..nrg {
+        if chunk_at(tbl, rg, group_col).codec != Codec.Plain ||
+           chunk_at(tbl, rg, val_col).codec != Codec.Plain {
+            all_plain = false;
+            break;
+        }
+    }
+    let req_w = if num_workers > 0 { num_workers } else { max(hardware_threads(), 1) };
+    let nw = min(req_w, nrg);
+    var whists: PartHist64[>..] = [];
+    whists.resize(nw, PartHist64 {});
+    var flat_k: i64[>..] = [];
+    var flat_v: f64[>..] = [];
+    if all_plain {
+        if nw == 1 {
+            whists[0] = worker_hist_i64_plain_part64(tbl.i64s[..], tbl.f64s[..], tbl.valid_words[..],
+                                                     tbl.chunks[..], ncols, group_col, val_col, 0, nrg);
+        } else {
+            par for wi in 0..nw {
+                let lo = (wi * nrg) / nw;
+                let hi = ((wi + 1) * nrg) / nw;
+                whists[wi] = worker_hist_i64_plain_part64(tbl.i64s[..], tbl.f64s[..], tbl.valid_words[..],
+                                                          tbl.chunks[..], ncols, group_col, val_col, lo, hi);
+            }
+        }
+    } else {
+        var g_buf: i64[>..] = [];
+        var v_buf: f64[>..] = [];
+        for rg in 0..nrg {
+            let gc = chunk_at(tbl, rg, group_col);
+            let vc = chunk_at(tbl, rg, val_col);
+            if !chunk_materialize_i64(tbl, gc, g_buf) { return false; }
+            if !chunk_materialize_f64(tbl, vc, v_buf) { return false; }
+            for r in 0..gc.len {
+                if !chunk_is_valid(tbl, gc, r) || !chunk_is_valid(tbl, vc, r) { continue; }
+                let fv = v_buf[r];
+                if fv != fv { continue; }
+                flat_k.push(g_buf[r]);
+                flat_v.push(fv);
+            }
+        }
+        let fn_len = flat_k.len;
+        if fn_len == 0 { return true; }
+        if nw == 1 {
+            whists[0] = worker_hist_flat_part64(flat_k[..], flat_v[..], 0, fn_len);
+        } else {
+            par for wi in 0..nw {
+                let lo = (wi * fn_len) / nw;
+                let hi = ((wi + 1) * fn_len) / nw;
+                whists[wi] = worker_hist_flat_part64(flat_k[..], flat_v[..], lo, hi);
+            }
+        }
+    }
+    var stride: i64 = 0;
+    var p_rows: i64[64] = [0; 64];
+    for wi in 0..nw {
+        if whists[wi].offs[64] > stride { stride = whists[wi].offs[64]; }
+        for p in 0..64 { p_rows[p] += whists[wi].offs[p + 1] - whists[wi].offs[p]; }
+    }
+    if stride == 0 { return true; }
+    var p_stride: i64 = 0;
+    for p in 0..64 { if p_rows[p] > p_stride { p_stride = p_rows[p]; } }
+    if p_stride == 0 { return true; }
+
+    var all_pairs: PartKvI64[>..] = [];
+    all_pairs.resize(nw * stride, PartKvI64 {});
+    if all_plain {
+        if nw == 1 {
+            worker_scatter_i64_plain_part64(tbl.i64s[..], tbl.f64s[..], tbl.valid_words[..],
+                                            tbl.chunks[..], ncols, group_col, val_col, 0, nrg, whists[0], all_pairs[..]);
+        } else {
+            par for wi in 0..nw {
+                let lo = (wi * nrg) / nw;
+                let hi = ((wi + 1) * nrg) / nw;
+                let my_dst = all_pairs.chunk(wi, nw);
+                worker_scatter_i64_plain_part64(tbl.i64s[..], tbl.f64s[..], tbl.valid_words[..],
+                                                tbl.chunks[..], ncols, group_col, val_col, lo, hi, whists[wi], my_dst);
+            }
+        }
+    } else {
+        let fn_len = flat_k.len;
+        if nw == 1 {
+            worker_scatter_flat_part64(flat_k[..], flat_v[..], 0, fn_len, whists[0], all_pairs[..]);
+        } else {
+            par for wi in 0..nw {
+                let lo = (wi * fn_len) / nw;
+                let hi = ((wi + 1) * fn_len) / nw;
+                let my_dst = all_pairs.chunk(wi, nw);
+                worker_scatter_flat_part64(flat_k[..], flat_v[..], lo, hi, whists[wi], my_dst);
+            }
+        }
+    }
+
+    // Bounded L2-resident `par for p in 0..64` when `p_stride <= 8192` (<= 12 MiB cap);
+    // on skewed or huge partitions (`p_stride > 8192`), grow strictly with distinct keys `ng` (0 skew OOM!).
+    if p_stride <= 8192 {
+        var ht_cap: i64 = 64;
+        while ht_cap < p_stride * 2 + 2 { ht_cap <<= 1; }
+        var all_hk: i64[>..] = []; all_hk.resize(64 * ht_cap, 0);
+        var all_hv: i32[>..] = []; all_hv.resize(64 * ht_cap, -1);
+        var all_dg: i32[>..] = [];
+        var all_dv: u64[>..] = [];
+        if want_distinct {
+            all_dg.resize(64 * ht_cap, -1);
+            all_dv.resize(64 * ht_cap, 0);
+        } else {
+            all_dg.resize(64, -1);
+            all_dv.resize(64, 0);
+        }
+        var all_res: HashGroupRes[>..] = [];
+        all_res.resize(64 * p_stride, HashGroupRes {});
+        var p_lens: i64[64] = [0; 64];
+        if nw == 1 {
+            for p in 0..64 {
+                let dlen = if want_distinct { ht_cap } else { 1 };
+                p_lens[p] = reduce_i64_part64_fixed(
+                    all_pairs[..], stride, whists[..], p, want_distinct,
+                    all_hk[p * ht_cap..(p + 1) * ht_cap],
+                    all_hv[p * ht_cap..(p + 1) * ht_cap],
+                    all_dg[p * dlen..(p + 1) * dlen],
+                    all_dv[p * dlen..(p + 1) * dlen],
+                    all_res[p * p_stride..(p + 1) * p_stride]);
+            }
+        } else {
+            par for p in 0..64 {
+                let my_hk = all_hk.chunk(p, 64);
+                let my_hv = all_hv.chunk(p, 64);
+                let my_dg = all_dg.chunk(p, 64);
+                let my_dv = all_dv.chunk(p, 64);
+                let my_out = all_res.chunk(p, 64);
+                p_lens[p] = reduce_i64_part64_fixed(
+                    all_pairs[..], stride, whists[..], p, want_distinct,
+                    my_hk, my_hv, my_dg, my_dv, my_out);
+            }
+        }
+        for p in 0..64 {
+            let base = p * p_stride;
+            for i in 0..p_lens[p] { out_groups.push(all_res[base + i]); }
+        }
+    } else {
+        for p in 0..64 {
+            if p_rows[p] > 0 {
+                reduce_i64_part64_dyn(all_pairs[..], stride, whists[..], p, want_distinct, out_groups);
+            }
+        }
+    }
+    sort_hash_groups_by_i64(out_groups[..]);
+    return true;
+}
+
+// General `Str`-keyed Hash GroupBy computing exact `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, & opt-in `COUNT(DISTINCT)`!
+// Handles ALL `Str` (`Plain`/`RawVarlen`/`Dict`/`FastLanesDict`/`Fsst`) & `F64` (`Plain`/`Alp`/`Alprd`) codecs!
 fn hash_groupby_str_f64(tbl: const Table&, group_col: i64, val_col: i64,
-                        out_keys_buf: u8[>..]&, out_groups: HashGroupRes[>..]&) -> bool {
+                        out_keys_buf: u8[>..]&, out_groups: HashGroupRes[>..]&,
+                        want_distinct: bool = true) -> bool {
     out_keys_buf.clear();
     out_groups.clear();
     if group_col < 0 || group_col >= tbl.schema.len || val_col < 0 || val_col >= tbl.schema.len { return false; }
@@ -3236,14 +4277,18 @@ fn hash_groupby_str_f64(tbl: const Table&, group_col: i64, val_col: i64,
     var ht_h: u64[>..] = []; ht_h.resize(64, 0);
     var ht_v: i32[>..] = []; ht_v.resize(64, -1);
     var d_g: i32[>..] = []; var d_v: u64[>..] = []; var d_used: i64 = 0;
+    var v_buf: f64[>..] = [];
+    var s_scratch: u8[>..] = [];
 
     for rg in 0..tbl.rg_rows.len {
         let gc = chunk_at(tbl, rg, group_col);
         let vc = chunk_at(tbl, rg, val_col);
+        let v_plain = vc.codec == Codec.Plain;
+        if !v_plain { if !chunk_materialize_f64(tbl, vc, v_buf) { return false; } }
         for r in 0..gc.len {
             if !chunk_is_valid(tbl, gc, r) || !chunk_is_valid(tbl, vc, r) { continue; }
-            let sk = str_get(tbl, gc, r);
-            let fv = tbl.f64s[vc.off + r];
+            let sk = str_get_scratch(tbl, gc, r, s_scratch);
+            let fv = if v_plain { tbl.f64s[vc.off + r] } else { v_buf[r] };
             if fv != fv { continue; }
             let h = dict_hash_bytes(sk);
             if (out_groups.len + 1) * 2 >= ht_v.len {
@@ -3289,9 +4334,11 @@ fn hash_groupby_str_f64(tbl: const Table&, group_col: i64, val_col: i64,
                 }
                 p = (p + 1) & (cap - 1);
             }
-            let norm_b = if fv == 0.0 { 0 as u64 } else { binary::bits_of_f64(fv) };
-            if gc_distinct_add(d_g, d_v, gi, norm_b, d_used) {
-                out_groups[gi].distinct_cnt += 1;
+            if want_distinct {
+                let norm_b = if fv == 0.0 { 0 as u64 } else { binary::bits_of_f64(fv) };
+                if gc_distinct_add(d_g, d_v, gi, norm_b, d_used) {
+                    out_groups[gi].distinct_cnt += 1;
+                }
             }
         }
     }
@@ -3976,10 +5023,13 @@ simd fn alp_decode_f64(src: const u8[:], out: f64[>..]&, max_n: i64 = 67108864) 
     if packed_bytes > src.len - 17 || exc_bytes > src.len - 17 - packed_bytes { return false; }
     out.resize(n, 0.0);
     if n == 0 { return true; }
-    var deltas: u32[>..] = []; deltas.resize(n, 0);
+    var stack_deltas: u32[2048] = [0; 2048];
+    var heap_deltas: u32[>..] = [];
+    if n > 2048 { heap_deltas.resize(n, 0); }
+    let deltas = if n <= 2048 { stack_deltas[..n] } else { heap_deltas[..n] };
     var pos: i64 = 17;
     if bw > 0 {
-        if !bitunpack_u32(src, pos, n, bw, deltas[..]) { return false; }
+        if !bitunpack_u32(src, pos, n, bw, deltas) { return false; }
     }
     let vf = vsimd::splat_f64x4(ALP_POW10[f]);
     let vie = vsimd::splat_f64x4(ALP_INV10[e]);
@@ -4004,7 +5054,6 @@ simd fn alp_decode_f64(src: const u8[:], out: f64[>..]&, max_n: i64 = 67108864) 
         out[i] = alp_dec_scalar(d, e, f);
         i += 1;
     }
-    let exc_bytes = exc_cnt * 10;
     if exc_bytes > src.len - pos { return false; }
     let bits_off = pos + exc_cnt * 2;
     for k in 0..exc_cnt {
@@ -4165,14 +5214,22 @@ fn pgm_build_u64_dedup(keys: const u64[:], eps0: i64 = 16) -> PgmIndex128 {
     return idx;
 }
 
+// 53C-CROSS-PILLAR-TRANSPLANTS (T6): Deduplicated PGM segment + residual window lookups
+// backed by `std::lower_bound` (<= 1024 Skarupke branchless `select`, > 1024 `#inline(never)` branchy).
 pure fn pgm_find_seg(idx: const PgmIndex128&, k: u64) -> i64 {
-    var lo: i64 = 0;
-    var hi = idx.segs.len;
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if idx.segs[mid].key0 <= k { lo = mid + 1; } else { hi = mid; }
-    }
-    return if lo > 0 { lo - 1 } else { 0 };
+    let at = lower_bound(idx.segs[..]) { s => s.key0 <= k };
+    return if at > 0 { at - 1 } else { 0 };
+}
+
+pure fn pgm_residual<T, F>(idx: const PgmIndex128&, raw: const T[:], si: i64, k: u64) -> i64 {
+    let n = raw.len;
+    let pred = pgm_predict_seg(idx.segs[si], k, n);
+    var lo = pgm_window_lo(pred, idx.eps, n);
+    var hi = pgm_window_hi(pred, idx.eps, n);
+    let next_start = if si + 1 < idx.segs.len { idx.segs[si + 1].intercept } else { n };
+    if hi < next_start && F(&raw[hi]) { hi = next_start; }
+    if lo > 0 && !F(&raw[lo - 1]) { lo = idx.segs[si].intercept; }
+    return lo + lower_bound(raw[lo..hi]) { v => F(v) };
 }
 
 fn pgm_build_i64(w: SortedI64Slice, eps: i64 = 16) -> PgmIndex128 {
@@ -4187,28 +5244,10 @@ pure fn pgm_lower_bound_i64(idx: const PgmIndex128&, w: SortedI64Slice, target: 
     let raw = sorted_i64_view(w);
     let n = raw.len;
     if n == 0 { return 0; }
-    if idx.segs.len == 0 || idx.n != n {
-        var lo0: i64 = 0; var hi0 = n;
-        while lo0 < hi0 {
-            let mid = lo0 + ((hi0 - lo0) >> 1);
-            if raw[mid] < target { lo0 = mid + 1; } else { hi0 = mid; }
-        }
-        return lo0;
-    }
+    if idx.segs.len == 0 || idx.n != n { return lower_bound(raw) { v => v < target }; }
     let k = i64_to_sortable_u64(target);
     if k <= idx.segs[0].key0 { return 0; }
-    let si = pgm_find_seg(idx, k);
-    let pred = pgm_predict_seg(idx.segs[si], k, n);
-    var lo = pgm_window_lo(pred, idx.eps, n);
-    var hi = pgm_window_hi(pred, idx.eps, n);
-    let next_start = if si + 1 < idx.segs.len { idx.segs[si + 1].intercept } else { n };
-    if hi < next_start && raw[hi] < target { hi = next_start; }
-    if lo > 0 && raw[lo - 1] >= target { lo = idx.segs[si].intercept; }
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if raw[mid] < target { lo = mid + 1; } else { hi = mid; }
-    }
-    return lo;
+    return pgm_residual(idx, raw, pgm_find_seg(idx, k), k) { v => v < target };
 }
 
 fn pgm_build_f64(w: NoNullNoNanF64Slice, eps: i64 = 16) -> PgmIndex128, bool {
@@ -4229,27 +5268,9 @@ pure fn pgm_lower_bound_f64(idx: const PgmIndex128&, w: NoNullNoNanF64Slice, tar
     let n = raw.len;
     if n == 0 || target != target { return n; }
     let k = f64_to_zone_u64(target);
-    if idx.segs.len == 0 || idx.n != n {
-        var lo0: i64 = 0; var hi0 = n;
-        while lo0 < hi0 {
-            let mid = lo0 + ((hi0 - lo0) >> 1);
-            if f64_to_zone_u64(raw[mid]) < k { lo0 = mid + 1; } else { hi0 = mid; }
-        }
-        return lo0;
-    }
+    if idx.segs.len == 0 || idx.n != n { return lower_bound(raw) { v => f64_to_zone_u64(v) < k }; }
     if k <= idx.segs[0].key0 { return 0; }
-    let si = pgm_find_seg(idx, k);
-    let pred = pgm_predict_seg(idx.segs[si], k, n);
-    var lo = pgm_window_lo(pred, idx.eps, n);
-    var hi = pgm_window_hi(pred, idx.eps, n);
-    let next_start = if si + 1 < idx.segs.len { idx.segs[si + 1].intercept } else { n };
-    if hi < next_start && f64_to_zone_u64(raw[hi]) < k { hi = next_start; }
-    if lo > 0 && f64_to_zone_u64(raw[lo - 1]) >= k { lo = idx.segs[si].intercept; }
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if f64_to_zone_u64(raw[mid]) < k { lo = mid + 1; } else { hi = mid; }
-    }
-    return lo;
+    return pgm_residual(idx, raw, pgm_find_seg(idx, k), k) { v => f64_to_zone_u64(v) < k };
 }
 
 // 2-Level Recursive `RecPgm128` (`CP-194b`): strictly gated on `lvl0.segs.len > 2048` so small
@@ -4294,34 +5315,48 @@ pure fn rec_pgm_find_seg(r: const RecPgm128&, k: u64) -> i64 {
     var hi = pgm_window_hi(pred, r.lvl1.eps, n0);
     while lo > 0 && r.lvl0.segs[lo].key0 > k { lo = if lo > r.lvl1.eps { lo - r.lvl1.eps } else { 0 }; }
     while hi < n0 && r.lvl0.segs[hi].key0 <= k { hi = if hi + r.lvl1.eps < n0 { hi + r.lvl1.eps } else { n0 }; }
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if r.lvl0.segs[mid].key0 <= k { lo = mid + 1; } else { hi = mid; }
-    }
-    return if lo > 0 { lo - 1 } else { 0 };
+    let at = lo + lower_bound(r.lvl0.segs[lo..hi]) { s => s.key0 <= k };
+    return if at > 0 { at - 1 } else { 0 };
 }
 
 pure fn rec_pgm_lower_bound_i64(r: const RecPgm128&, w: SortedI64Slice, target: i64) -> i64 {
     let raw = sorted_i64_view(w);
     let n = raw.len;
     if n == 0 { return 0; }
-    if r.lvl0.segs.len == 0 || r.lvl0.n != n {
-        return pgm_lower_bound_i64(r.lvl0, w, target);
-    }
+    if r.lvl0.segs.len == 0 || r.lvl0.n != n { return lower_bound(raw) { v => v < target }; }
     let k = i64_to_sortable_u64(target);
     if k <= r.lvl0.segs[0].key0 { return 0; }
-    let si = rec_pgm_find_seg(r, k);
-    let pred = pgm_predict_seg(r.lvl0.segs[si], k, n);
-    var lo = pgm_window_lo(pred, r.lvl0.eps, n);
-    var hi = pgm_window_hi(pred, r.lvl0.eps, n);
-    let next_start = if si + 1 < r.lvl0.segs.len { r.lvl0.segs[si + 1].intercept } else { n };
-    if hi < next_start && raw[hi] < target { hi = next_start; }
-    if lo > 0 && raw[lo - 1] >= target { lo = r.lvl0.segs[si].intercept; }
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if raw[mid] < target { lo = mid + 1; } else { hi = mid; }
+    return pgm_residual(r.lvl0, raw, rec_pgm_find_seg(r, k), k) { v => v < target };
+}
+
+// 53C-CROSS-PILLAR-TRANSPLANTS (T3 + T4): Budget-balanced row-group morsel splitting (`csr`)
+// + zero-alloc `par for` chunk CRC32C folded via GF(2) `crc32::crc32c_combine`.
+fn par_morsel_spans_by_rows(row_counts: const i64[:], target_rows: i64, spans_out: csr::WorkSpan[>..]&) {
+    csr::csr_split_by_budget(row_counts, target_rows, spans_out);
+}
+
+fn par_crc32c_bytes(data: const u8[:], chunk_bytes: i64 = 4096) -> u32 {
+    if data.len == 0 { return 0; }
+    let min_c = if chunk_bytes > 0 { chunk_bytes } else { 4096 };
+    if data.len <= min_c || data.len < 65536 { return crc32::crc32c_checksum(data); }
+    // Partition into <=64 coarse chunks stored on stack (0 heap allocs!) for multi-core `par for`.
+    let ceil64 = (data.len + 63) / 64;
+    let csz = if ceil64 > min_c { ceil64 } else { min_c };
+    let n_chunks = (data.len + csz - 1) / csz;
+    var crcs: u32[64] = [0; 64];
+    par for ci in 0..n_chunks {
+        let s = ci * csz;
+        let e = if s + csz <= data.len { s + csz } else { data.len };
+        crcs[ci] = crc32::crc32c_checksum(data[s..e]);
     }
-    return lo;
+    var acc = crcs[0];
+    for ci in 1..n_chunks {
+        let s = ci * csz;
+        let len2 = if s + csz <= data.len { csz } else { data.len - s };
+        acc = if len2 == 4096 { crc32::crc32c_combine_4k(acc, crcs[ci]) }
+              else { crc32::crc32c_combine(acc, crcs[ci], len2) };
+    }
+    return acc;
 }
 
 // Compact 64-register HyperLogLog++ distinct-count estimator (`CP-194b` Orphaned Diamond -> `select_codec_with`).
@@ -4417,6 +5452,203 @@ pure fn codec_tag(c: Codec) -> u64 {
 }
 
 // Seals a row-group's cryptographic BLAKE3-256 digest and updates `tbl.rg_digests` + `tbl.rg_mmr`.
+// ---- Stage 53B (Part E): Unified 12-Codec Appenders, Canonical Materializers & `chunk_hash_into` ----
+
+fn append_u32_chunk_for(tbl: Table&, vals: const u32[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    assert(vals.len >= 0 && vals.len <= RG_ROWS);
+    var cm = init_chunk_meta(tbl, ColType.U32, vals.len, valid_mask, has_null);
+    cm.codec = Codec.ForBitpack;
+    var enc: u8[>..] = [];
+    encode_for_u32(vals, enc);
+    cm.off = tbl.alp_data.len;
+    cm.dict_count = enc.len;
+    tbl.alp_data.append(enc[..]);
+    for i in 0..vals.len {
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, vals[i]); } else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn append_u32_chunk_rle(tbl: Table&, vals: const u32[:], bw: i64, valid_mask: const u64[:] = [], has_null: bool = false) {
+    assert(vals.len >= 0 && vals.len <= RG_ROWS && bw >= 0 && bw <= 32);
+    var cm = init_chunk_meta(tbl, ColType.U32, vals.len, valid_mask, has_null);
+    cm.codec = Codec.Rle;
+    var enc: u8[>..] = [];
+    encode_rle_hybrid(vals, bw, enc);
+    cm.off = tbl.alp_data.len;
+    cm.dict_count = enc.len;
+    cm.str_base = bw;
+    tbl.alp_data.append(enc[..]);
+    for i in 0..vals.len {
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, vals[i]); } else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn append_i64_chunk_dod64(tbl: Table&, vals: const i64[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    assert(vals.len >= 0 && vals.len <= RG_ROWS);
+    var cm = init_chunk_meta(tbl, ColType.I64, vals.len, valid_mask, has_null);
+    cm.codec = Codec.Dod64;
+    var enc: u8[>..] = [];
+    dod64_encode(vals, enc);
+    cm.off = tbl.alp_data.len;
+    cm.dict_count = enc.len;
+    tbl.alp_data.append(enc[..]);
+    for i in 0..vals.len {
+        if chunk_is_valid(tbl, cm, i) { zone_update(cm.zone, i64_to_sortable_u64(vals[i])); } else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn append_f64_chunk_alprd(tbl: Table&, vals: const f64[:], valid_mask: const u64[:] = [], has_null: bool = false) {
+    assert(vals.len >= 0 && vals.len <= RG_ROWS);
+    var cm = init_chunk_meta(tbl, ColType.F64, vals.len, valid_mask, has_null);
+    cm.codec = Codec.Alprd;
+    var enc: u8[>..] = [];
+    alprd_encode_f64(vals, enc);
+    cm.off = tbl.alp_data.len;
+    cm.dict_count = enc.len;
+    tbl.alp_data.append(enc[..]);
+    for i in 0..vals.len {
+        if chunk_is_valid(tbl, cm, i) {
+            let v = vals[i];
+            if v != v { cm.zone.has_nan = true; cm.zone.non_null_count += 1; }
+            else { zone_update(cm.zone, f64_to_zone_u64(v)); }
+        } else { cm.zone.null_count += 1; }
+    }
+    tbl.chunks.push(cm);
+}
+
+fn chunk_materialize_bools(tbl: const Table&, cm: const ChunkMeta&, out: u8[>..]&) -> bool {
+    out.clear();
+    if cm.col_type != ColType.Bool || cm.len < 0 { return false; }
+    if cm.codec == Codec.Plain {
+        if cm.off < 0 || cm.off + cm.len > tbl.bools.len { return false; }
+        out.append(tbl.bools[cm.off..cm.off + cm.len]);
+        return true;
+    }
+    if cm.codec == Codec.FastLanesBool {
+        let nw = (cm.len + 63) >> 6;
+        if cm.off < 0 || cm.off + nw > tbl.packed_bits.len { return false; }
+        out.resize(cm.len, 0);
+        for i in 0..cm.len {
+            out[i] = if ((tbl.packed_bits[cm.off + (i >> 6)] >> ((i & 63) as! u64)) & 1) != 0 { 1 } else { 0 };
+        }
+        return true;
+    }
+    return false;
+}
+
+fn chunk_materialize_u32(tbl: const Table&, cm: const ChunkMeta&, out: u32[>..]&) -> bool {
+    out.clear();
+    if cm.col_type != ColType.U32 || cm.len < 0 { return false; }
+    if cm.codec == Codec.Plain {
+        if cm.off < 0 || cm.off + cm.len > tbl.u32s.len { return false; }
+        out.append(tbl.u32s[cm.off..cm.off + cm.len]);
+        return true;
+    }
+    if cm.codec == Codec.ForBitpack {
+        if cm.off < 0 || cm.dict_count < 0 || cm.off + cm.dict_count > tbl.alp_data.len { return false; }
+        return decode_for_u32(tbl.alp_data[cm.off..cm.off + cm.dict_count], out) && out.len == cm.len;
+    }
+    if cm.codec == Codec.Rle {
+        if cm.off < 0 || cm.dict_count < 0 || cm.off + cm.dict_count > tbl.alp_data.len { return false; }
+        out.resize(cm.len, 0);
+        return decode_rle_hybrid(tbl.alp_data[cm.off..cm.off + cm.dict_count], cm.str_base, cm.len, out[..]);
+    }
+    return false;
+}
+
+fn chunk_materialize_i64(tbl: const Table&, cm: const ChunkMeta&, out: i64[>..]&) -> bool {
+    out.clear();
+    if cm.col_type != ColType.I64 || cm.len < 0 { return false; }
+    if cm.codec == Codec.Plain {
+        if cm.off < 0 || cm.off + cm.len > tbl.i64s.len { return false; }
+        out.append(tbl.i64s[cm.off..cm.off + cm.len]);
+        return true;
+    }
+    if cm.codec == Codec.Dod64 {
+        if cm.off < 0 || cm.dict_count < 0 || cm.off + cm.dict_count > tbl.alp_data.len { return false; }
+        return dod64_decode(tbl.alp_data[cm.off..cm.off + cm.dict_count], out) && out.len == cm.len;
+    }
+    return false;
+}
+
+fn chunk_materialize_f64(tbl: const Table&, cm: const ChunkMeta&, out: f64[>..]&) -> bool {
+    out.clear();
+    if cm.col_type != ColType.F64 || cm.len < 0 { return false; }
+    if cm.codec == Codec.Plain {
+        if cm.off < 0 || cm.off + cm.len > tbl.f64s.len { return false; }
+        out.append(tbl.f64s[cm.off..cm.off + cm.len]);
+        return true;
+    }
+    if cm.codec == Codec.Alp {
+        return alp_decode_chunk(tbl, cm, out) && out.len == cm.len;
+    }
+    if cm.codec == Codec.Alprd {
+        if cm.off < 0 || cm.dict_count < 0 || cm.off + cm.dict_count > tbl.alp_data.len { return false; }
+        return alprd_decode_f64(tbl.alp_data[cm.off..cm.off + cm.dict_count], out) && out.len == cm.len;
+    }
+    return false;
+}
+
+// Canonical 12-codec BLAKE3 chunk hasher (single source of truth for `seal_rg_digest`).
+fn chunk_hash_into(tbl: const Table&, cm: const ChunkMeta&, h: blake3::Hasher&) {
+    if cm.codec == Codec.Alp || cm.codec == Codec.Alprd || cm.codec == Codec.Dod64 ||
+       cm.codec == Codec.ForBitpack || cm.codec == Codec.Rle {
+        if cm.codec == Codec.Rle {
+            var bw_b: u8[8] = [0; 8];
+            binary::put_u64le(bw_b[..], 0, cm.str_base as! u64);
+            blake3::update(h, bw_b[..]);
+        }
+        blake3::update(h, tbl.alp_data[cm.off..cm.off + cm.dict_count]);
+    } else if cm.codec == Codec.FastLanesBool {
+        let nw = (cm.len + 63) >> 6;
+        blake3::update(h, bytes_of(tbl.packed_bits[cm.off..cm.off + nw]));
+    } else if cm.codec == Codec.FastLanesDict {
+        blake3::update(h, tbl.ts_slab[cm.off..cm.off + cm.len]);
+        blake3::update(h, bytes_of(tbl.dict_offs[cm.dict_off..cm.dict_off + cm.dict_count + 1]));
+        let ds = cm.str_base + tbl.dict_offs[cm.dict_off];
+        let de = cm.str_base + tbl.dict_offs[cm.dict_off + cm.dict_count];
+        blake3::update(h, tbl.dict_data[ds..de]);
+    } else if cm.codec == Codec.Fsst || cm.codec == Codec.RawVarlen {
+        if cm.codec == Codec.Fsst && cm.dict_off >= 0 && cm.dict_off < tbl.fsst_tables.len {
+            let ft = tbl.fsst_tables[cm.dict_off];
+            var ns_b: u8[8] = [0; 8];
+            binary::put_u64le(ns_b[..], 0, ft.n_syms as! u64);
+            blake3::update(h, ns_b[..]);
+            blake3::update(h, bytes_of(ft.sym_len[..]));
+            blake3::update(h, bytes_of(ft.sym_val[..]));
+        }
+        let s = cm.str_base + tbl.str_offs[cm.off];
+        let e = cm.str_base + tbl.str_offs[cm.off + cm.len];
+        blake3::update(h, bytes_of(tbl.str_offs[cm.off..cm.off + cm.len + 1]));
+        blake3::update(h, tbl.str_data[s..e]);
+    } else if cm.codec == Codec.Dict {
+        blake3::update(h, bytes_of(tbl.u32s[cm.off..cm.off + cm.len]));
+        blake3::update(h, bytes_of(tbl.dict_offs[cm.dict_off..cm.dict_off + cm.dict_count + 1]));
+        let ds = cm.str_base + tbl.dict_offs[cm.dict_off];
+        let de = cm.str_base + tbl.dict_offs[cm.dict_off + cm.dict_count];
+        blake3::update(h, tbl.dict_data[ds..de]);
+    } else if cm.col_type == ColType.I32 {
+        blake3::update(h, bytes_of(tbl.i32s[cm.off..cm.off + cm.len]));
+    } else if cm.col_type == ColType.U32 {
+        blake3::update(h, bytes_of(tbl.u32s[cm.off..cm.off + cm.len]));
+    } else if cm.col_type == ColType.I64 {
+        blake3::update(h, bytes_of(tbl.i64s[cm.off..cm.off + cm.len]));
+    } else if cm.col_type == ColType.U64 {
+        blake3::update(h, bytes_of(tbl.u64s[cm.off..cm.off + cm.len]));
+    } else if cm.col_type == ColType.F32 {
+        blake3::update(h, bytes_of(tbl.f32s[cm.off..cm.off + cm.len]));
+    } else if cm.col_type == ColType.F64 {
+        blake3::update(h, bytes_of(tbl.f64s[cm.off..cm.off + cm.len]));
+    } else if cm.col_type == ColType.Bool {
+        blake3::update(h, tbl.bools[cm.off..cm.off + cm.len]);
+    } else if cm.col_type == ColType.Dec128 {
+        blake3::update(h, bytes_of(tbl.decs[cm.off..cm.off + cm.len]));
+    }
+}
+
 fn seal_rg_digest(tbl: Table&, rg_i: i64) -> u8[32] {
     if rg_i < 0 || rg_i >= tbl.rg_rows.len { return [0; 32]; }
     var h = blake3::Hasher {};
@@ -4441,44 +5673,7 @@ fn seal_rg_digest(tbl: Table&, rg_i: i64) -> u8[32] {
             let nw = (cm.len + 63) >> 6;
             blake3::update(h, bytes_of(tbl.valid_words[cm.valid_off..cm.valid_off + nw]));
         }
-        if cm.codec == Codec.Alp {
-            blake3::update(h, tbl.alp_data[cm.off..cm.off + cm.dict_count]);
-        } else if cm.codec == Codec.Fsst || cm.codec == Codec.RawVarlen {
-            if cm.codec == Codec.Fsst && cm.dict_off >= 0 && cm.dict_off < tbl.fsst_tables.len {
-                let ft = tbl.fsst_tables[cm.dict_off];
-                var ns_b: u8[8] = [0; 8];
-                binary::put_u64le(ns_b[..], 0, ft.n_syms as! u64);
-                blake3::update(h, ns_b[..]);
-                blake3::update(h, bytes_of(ft.sym_len[..]));
-                blake3::update(h, bytes_of(ft.sym_val[..]));
-            }
-            let s = cm.str_base + tbl.str_offs[cm.off];
-            let e = cm.str_base + tbl.str_offs[cm.off + cm.len];
-            blake3::update(h, bytes_of(tbl.str_offs[cm.off..cm.off + cm.len + 1]));
-            blake3::update(h, tbl.str_data[s..e]);
-        } else if cm.codec == Codec.Dict {
-            blake3::update(h, bytes_of(tbl.u32s[cm.off..cm.off + cm.len]));
-            blake3::update(h, bytes_of(tbl.dict_offs[cm.dict_off..cm.dict_off + cm.dict_count + 1]));
-            let ds = cm.str_base + tbl.dict_offs[cm.dict_off];
-            let de = cm.str_base + tbl.dict_offs[cm.dict_off + cm.dict_count];
-            blake3::update(h, tbl.dict_data[ds..de]);
-        } else if cm.col_type == ColType.I32 {
-            blake3::update(h, bytes_of(tbl.i32s[cm.off..cm.off + cm.len]));
-        } else if cm.col_type == ColType.U32 {
-            blake3::update(h, bytes_of(tbl.u32s[cm.off..cm.off + cm.len]));
-        } else if cm.col_type == ColType.I64 {
-            blake3::update(h, bytes_of(tbl.i64s[cm.off..cm.off + cm.len]));
-        } else if cm.col_type == ColType.U64 {
-            blake3::update(h, bytes_of(tbl.u64s[cm.off..cm.off + cm.len]));
-        } else if cm.col_type == ColType.F32 {
-            blake3::update(h, bytes_of(tbl.f32s[cm.off..cm.off + cm.len]));
-        } else if cm.col_type == ColType.F64 {
-            blake3::update(h, bytes_of(tbl.f64s[cm.off..cm.off + cm.len]));
-        } else if cm.col_type == ColType.Bool {
-            blake3::update(h, tbl.bools[cm.off..cm.off + cm.len]);
-        } else if cm.col_type == ColType.Dec128 {
-            blake3::update(h, bytes_of(tbl.decs[cm.off..cm.off + cm.len]));
-        }
+        chunk_hash_into(tbl, cm, h);
     }
     var dig: u8[32] = [0; 32];
     blake3::finalize(h, dig);
@@ -4808,6 +6003,7 @@ fn filter_bool_packed_eq(tbl: const Table&, cm: const ChunkMeta&, target: bool) 
 
 // Packs `<= 256`-entry Dict codes as `u8` (`4x` tighter than `u32`!) wired live to `col_fl_unpack_filter_sum_u8_par`!
 fn append_dict_fastlanes_u8_chunk(tbl: Table&, codes_u8: const u8[:], d_offs: const u32[:], d_data: const u8[:]) {
+    assert(d_offs.len >= 1 && d_offs.len - 1 <= 256);
     var cm = init_chunk_meta(tbl, ColType.Str, codes_u8.len, [], false);
     cm.codec = Codec.FastLanesDict;
     cm.off = tbl.ts_slab.len;
@@ -4835,12 +6031,17 @@ fn filter_dict_fastlanes_gt_sum(tbl: const Table&, cm: const ChunkMeta&, thresh:
             }
             return 0, 0;
         }
-        let sum, cnt = col_fl_unpack_filter_sum_u8_par(tbl.ts_slab[cm.off..cm.off + cm.len], cm.len, thresh);
-        if cnt > 0 {
-            let base = tbl.ts_slab[cm.off..cm.off + cm.len];
-            for i in 0..cm.len {
-                let v = base[i] as u32;
-                if v > thresh { out_vals.push(v); }
+        if thresh >= 255 { return 0, 0; }
+        let t8 = thresh as! u8;
+        let base = tbl.ts_slab[cm.off..cm.off + cm.len];
+        var sum: u64 = 0;
+        var cnt: i64 = 0;
+        for i in 0..cm.len {
+            let b = base[i];
+            if b > t8 {
+                out_vals.push(b);
+                sum += b;
+                cnt += 1;
             }
         }
         return sum, cnt;
@@ -5069,7 +6270,7 @@ fn ts_tag_postings(ti: const TsTagIndex&, tag_kv: const u8[:], out: u32[>..]&) {
         cur = e.next;
     }
     if out.len > 1 {
-        sort(out[..]) { a, b => a < b };
+        sort_simd::sort_u32(out[..]);
         var w: i64 = 1;
         for i in 1..out.len {
             if out[i] != out[w - 1] { out[w] = out[i]; w += 1; }

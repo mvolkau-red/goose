@@ -73,6 +73,7 @@ GOOSE_IMPL bool TypeCheck::IsValuelessTail(const Node *n) {
                 return result;
             };
             if (cf->source == ES_CONSTANTS) return !cf->constants.empty() && entry();
+            if (cf->source == ES_RANGE) return entry();
             if (cf->source == ES_TYPES) {
                 for (auto t : cf->types) if (entry(shape({ t }))) return true;
                 return false;
@@ -100,7 +101,13 @@ GOOSE_IMPL bool TypeCheck::IsValuelessTail(const Node *n) {
         // Conditions are not evaluated here: every branch's arms count, as
         // a runtime if's branches do.
         if (auto ci = Is<ConstIf>(x)) {
-            for (auto &br : ci->branches) if (arms(br.arms)) return true;
+            if (ci->armfragments) {
+                for (auto &br : ci->branches) if (arms(br.arms)) return true;
+                return false;
+            }
+            bool has_else = !ci->branches.empty() && !ci->branches.back().cond;
+            if (!has_else) return true;
+            for (auto &br : ci->branches) if (walk(br.body)) return true;
             return false;
         }
         if (auto l = Is<LoopExpr>(x)) return !BreaksWithValue(l->body);
@@ -113,7 +120,7 @@ GOOSE_IMPL bool TypeCheck::IsValuelessTail(const Node *n) {
 
 // The constant a `const for` source entry or a `const if` operand (`what`)
 // is, as a literal node: a typed or adaptable integer, a float, a bool or a
-// string (const_for.md §3.3, §11.2).
+// string (spec §6.5).
 GOOSE_IMPL Node *TypeCheck::LookupTargetConst(string_view name, Line l) {
     if (name == "TARGET_OS") return ast.New<StrLit>(l, ast.target.os);
     if (name == "TARGET_ARCH") return ast.New<StrLit>(l, ast.target.arch);
@@ -171,6 +178,70 @@ GOOSE_IMPL TypeExpr *TypeCheck::EvalConstArg(TypeExpr *arg, TypeExpr *expected_t
     return ast.NewConstValType(c, vt, l);
 }
 
+GOOSE_IMPL void TypeCheck::ResolveEffectsQuery(ConstQuery *q) {
+    // Resolve target: 1) current specialization's generic fnval binding `F` (only if unqualified);
+    //                 2) named function lookup + explicit generic args (`CP-028`).
+    FnSpec *cur_sp = frames.empty() ? nullptr : frames.back().spec;
+    if (cur_sp && !q->explicit_ns) {
+        for (auto &[gn, bind] : cur_sp->fnvals) {
+            if (gn == q->name) {
+                if (bind.named) q->resolved_sf = bind.named;
+                else if (bind.fv && bind.fv->body) q->resolved_fv_body = bind.fv->body->Origin();
+                break;
+            }
+        }
+    }
+    if (!q->resolved_sf && !q->resolved_fv_body) {
+        auto fns = ast.LookupFunctions(q->name, q->fn_ns);
+        if (fns.size() == 1) {
+            q->resolved_sf = fns[0];
+        } else if (fns.size() > 1) {
+            Error(q, cat("effects<", q->name, ">(): ambiguous overloaded function `", q->name, "`"));
+        } else {
+            Error(q, cat("effects<", q->name, ">(): unknown function `", q->name, "`"));
+        }
+    }
+    // Substitute generic type/fnval args in `q->types` (`CP-028`) so Purity can bind exact `FnSpec*`.
+    for (auto &ta : q->types) {
+        if (!ta) continue;
+        if (cur_sp && ta->kind == TY_UNRESOLVED && ta->named && ta->named->args.empty()) {
+            bool bound_fv = false;
+            for (auto &[gn, bind] : cur_sp->fnvals) {
+                if (gn == ta->named->name && bind.named) {
+                    auto nt = ast.NewType(TY_UNRESOLVED, ta->line);
+                    nt->named = ast.NewDetail<TypeName>();
+                    nt->named->name = bind.named->qname;
+                    ta = nt;
+                    bound_fv = true;
+                    break;
+                }
+            }
+            if (bound_fv) continue;
+            for (auto &[gn, bt] : cur_sp->bindings) {
+                if (gn == ta->named->name && bt) { ta = bt; bound_fv = true; break; }
+            }
+            if (bound_fv) continue;
+        }
+        if (ta->kind == TY_UNRESOLVED && ta->named) {
+            auto fns = ast.LookupFunctions(ta->named->name, q->fn_ns);
+            if (fns.size() == 1) {
+                auto nt = ast.NewType(TY_UNRESOLVED, ta->line);
+                nt->named = ast.NewDetail<TypeName>();
+                nt->named->name = fns[0]->qname;
+                ta = nt;
+                continue;
+            }
+            if (fns.empty()) {
+                auto sub = Subst(ta);
+                if (!HasGenerics(sub)) {
+                    ValidateType(sub, q->line, VT_POINTEE);
+                    ta = ast.PlainOf(sub);
+                }
+            }
+        }
+    }
+}
+
 GOOSE_IMPL bool TypeCheck::TryDeferEffectAssert(ConstAssert *ca) {
     if (!ca || !ca->cond) return false;
     bool has_eff = false;
@@ -197,67 +268,7 @@ GOOSE_IMPL bool TypeCheck::TryDeferEffectAssert(ConstAssert *ca) {
                 needs_abort = true;  // Full bitmask / subset_of includes EF_ABORT, so evaluate post-BCE+Z3.
             }
             if (q->query == Q_EFFECTS_SUBSET && q->resolved) resolve(q->resolved);
-            // Resolve target: 1) current specialization's generic fnval binding `F` (only if unqualified);
-            //                 2) named function lookup + explicit generic args (`CP-028`).
-            FnSpec *cur_sp = frames.empty() ? nullptr : frames.back().spec;
-            if (cur_sp && !q->explicit_ns) {
-                for (auto &[gn, bind] : cur_sp->fnvals) {
-                    if (gn == q->name) {
-                        if (bind.named) q->resolved_sf = bind.named;
-                        else if (bind.fv && bind.fv->body) q->resolved_fv_body = bind.fv->body->Origin();
-                        break;
-                    }
-                }
-            }
-            if (!q->resolved_sf && !q->resolved_fv_body) {
-                auto fns = ast.LookupFunctions(q->name, q->fn_ns);
-                if (fns.size() == 1) {
-                    q->resolved_sf = fns[0];
-                } else if (fns.size() > 1) {
-                    Error(q, cat("effects<", q->name, ">(): ambiguous overloaded function `", q->name, "`"));
-                } else {
-                    Error(q, cat("effects<", q->name, ">(): unknown function `", q->name, "`"));
-                }
-            }
-            // Substitute generic type/fnval args in `q->types` (`CP-028`) so Purity can bind exact `FnSpec*`.
-            for (auto &ta : q->types) {
-                if (!ta) continue;
-                if (cur_sp && ta->kind == TY_UNRESOLVED && ta->named && ta->named->args.empty()) {
-                    bool bound_fv = false;
-                    for (auto &[gn, bind] : cur_sp->fnvals) {
-                        if (gn == ta->named->name && bind.named) {
-                            auto nt = ast.NewType(TY_UNRESOLVED, ta->line);
-                            nt->named = ast.NewDetail<TypeName>();
-                            nt->named->name = bind.named->qname;
-                            ta = nt;
-                            bound_fv = true;
-                            break;
-                        }
-                    }
-                    if (bound_fv) continue;
-                    for (auto &[gn, bt] : cur_sp->bindings) {
-                        if (gn == ta->named->name && bt) { ta = bt; bound_fv = true; break; }
-                    }
-                    if (bound_fv) continue;
-                }
-                if (ta->kind == TY_UNRESOLVED && ta->named) {
-                    auto fns = ast.LookupFunctions(ta->named->name, q->fn_ns);
-                    if (fns.size() == 1) {
-                        auto nt = ast.NewType(TY_UNRESOLVED, ta->line);
-                        nt->named = ast.NewDetail<TypeName>();
-                        nt->named->name = fns[0]->qname;
-                        ta = nt;
-                        continue;
-                    }
-                    if (fns.empty()) {
-                        auto sub = Subst(ta);
-                        if (!HasGenerics(sub)) {
-                            ValidateType(sub, q->line, VT_POINTEE);
-                            ta = ast.PlainOf(sub);
-                        }
-                    }
-                }
-            }
+            ResolveEffectsQuery(q);
         }
         n->Children(resolve);
     };
@@ -381,7 +392,7 @@ static bool CompareResult(TType op, int cmp) {
 }
 
 // A comparison in a `const if` condition: two constant operands of one kind
-// (const_for.md §11.2). Integers unify as constant arithmetic unifies them
+// (spec §6.5). Integers unify as constant arithmetic unifies them
 // (ConstIntValue's binary case); an integer beside a float converts (§6.3);
 // booleans and strings take `==` and `!=` only.
 GOOSE_IMPL bool TypeCheck::ConstComparison(Binary *b) {
@@ -462,7 +473,8 @@ GOOSE_IMPL Node *TypeCheck::EvalConstQueryNode(ConstQuery *q) {
             auto t = ast.PlainOf(resolve_type(q->types[0], what));
             if (t->kind == TY_STRUCT) return &t->struc->st->notes;
             if (t->kind == TY_ENUM) return &t->enu->en->notes;
-            Error(q, cat(what, " requires a fields<T> accessor, struct, or enum type, got ", TypeStr(t)));
+            if (t->kind == TY_VARIANT && t->var->variant) return &t->var->variant->notes;
+            Error(q, cat(what, " requires a fields<T> accessor, struct, enum, or variant type, got ", TypeStr(t)));
         }
         Error(q, cat(what, " requires a fields<T> accessor or nominal type"));
     };
@@ -596,10 +608,120 @@ GOOSE_IMPL Node *TypeCheck::EvalConstQueryNode(ConstQuery *q) {
             auto t = ast.PlainOf(resolve_type(q->types[0], "is_array"));
             return ast.New<BoolLit>(q->line, t->kind == TY_ARRAY);
         }
-        case Q_EFFECTS_HAS:
+        case Q_FIELD_COUNT: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "field_count"));
+            const vector<Field> *fields = t->kind == TY_STRUCT ? &GetStructInst(t)->st->fields
+                                        : (t->kind == TY_VARIANT && t->var->variant) ? &t->var->variant->fields
+                                        : nullptr;
+            if (!fields) Error(q, cat("field_count requires a struct or variant type, got ", TypeStr(t)));
+            int64_t cnt = 0;
+            for (auto &f : *fields) if (!f.ispad && !f.hidden) cnt++;
+            return ast.New<IntLit>(q->line, cnt);
+        }
+        case Q_VARIANT_COUNT: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "variant_count"));
+            if (t->kind != TY_ENUM) Error(q, cat("variant_count requires an enum type, got ", TypeStr(t)));
+            return ast.New<IntLit>(q->line, (int64_t)t->enu->en->variants.size());
+        }
+        case Q_HAS_FIELD: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "has_field"));
+            const vector<Field> *fields = t->kind == TY_STRUCT ? &GetStructInst(t)->st->fields
+                                        : (t->kind == TY_VARIANT && t->var->variant) ? &t->var->variant->fields
+                                        : nullptr;
+            if (!fields) return ast.New<BoolLit>(q->line, false);
+            for (auto &f : *fields) if (!f.ispad && !f.hidden && f.name == q->arg) return ast.New<BoolLit>(q->line, true);
+            return ast.New<BoolLit>(q->line, false);
+        }
+        case Q_IS_ROOT: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_root"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_STRUCT && t->struc->st->isroot);
+        }
+        case Q_IS_SOA: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_soa"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_STRUCT && t->struc->st->issoa);
+        }
+        case Q_IS_SEALED: {
+            auto t = ast.PlainOf(resolve_type(q->types[0], "is_sealed"));
+            return ast.New<BoolLit>(q->line, t->kind == TY_STRUCT && t->struc->st->issealed);
+        }
+        case Q_EFFECTS_HAS: {
+            uint32_t bit = ParseEffectBit(q->arg);
+            if (!bit)
+                Error(q, cat("unknown effect name `", q->arg,
+                             "` (expected Pure, Alloc, Blocking, OsTime, Fs, Net, Thread, Extern, Trusted, Abort, AsNarrow, Impure, Suspend)"));
+            if (bit == EF_ABORT)
+                Error(q, "effects<F>().has(Abort) depends on post-Z3 trap proofs and is only valid in #requires, #assert, or const assert");
+            auto rq = (ConstQuery *)q->Clone(ast);
+            ResolveEffectsQuery(rq);
+            unordered_set<FnSpec *> active_specs;
+            for (auto &fr : frames) {
+                if (fr.spec) active_specs.insert(fr.spec);
+                if (rq->resolved_sf && fr.sf == rq->resolved_sf)
+                    Error(q, cat("effects<", rq->resolved_sf->qname, ">(): cannot query a function currently being typechecked (cycle)"));
+            }
+            if (rq->resolved_sf && !rq->resolved_sf->isextern) {
+                Saved<decltype(extrabindings)> eb(extrabindings, nullptr);
+                FlagScope bo(bindonly, false);
+                Saved<const char *> saved_cc(constcondition, "const if condition");
+                if (!rq->resolved_sf->IsGeneric()) {
+                    bool has_spec = false;
+                    for (auto sp : rq->resolved_sf->specs) if (!sp->layoutcheck) { has_spec = true; break; }
+                    if (!has_spec) CheckUnreached(rq->resolved_sf);
+                } else if (!rq->types.empty() && rq->types.size() == rq->resolved_sf->generics.size()) {
+                    // On-demand standalone check for `effects<generic_fn<ConcreteTypes>>()` if not yet specialized.
+                    bool has_match = false;
+                    for (auto sp : rq->resolved_sf->specs) {
+                        if (!sp || sp->isfunval || sp->layoutcheck) continue;
+                        bool ok = true;
+                        for (size_t i = 0; i < rq->types.size() && ok; i++) {
+                            auto gname = rq->resolved_sf->generics[i].name;
+                            auto qa = rq->types[i];
+                            bool m = false;
+                            for (auto &[tg, bt] : sp->bindings) {
+                                if (tg == gname && bt && qa) {
+                                    string bd, qd; bt->Dump(bd); qa->Dump(qd);
+                                    if (bd == qd) { m = true; break; }
+                                }
+                            }
+                            if (!m) ok = false;
+                        }
+                        if (ok) { has_match = true; break; }
+                    }
+                    if (!has_match && !rq->resolved_sf->isthread && !rq->resolved_sf->iscoro && !rq->resolved_sf->brokensig) {
+                        vector<pair<string_view, TypeExpr *>> gbind;
+                        bool all_concrete = true;
+                        for (size_t i = 0; i < rq->types.size(); i++) {
+                            auto ta = rq->types[i];
+                            if (!ta || HasGenerics(ta) || ta->kind == TY_UNRESOLVED) { all_concrete = false; break; }
+                            gbind.push_back({ rq->resolved_sf->generics[i].name, ta });
+                        }
+                        if (all_concrete) {
+                            for (auto &p : rq->resolved_sf->params) if (!p.type) { all_concrete = false; break; }
+                        }
+                        if (all_concrete) {
+                            auto spec = ast.NewFnSpec();
+                            spec->sf = rq->resolved_sf;
+                            spec->bindings = gbind;
+                            WithBindings(gbind, [&]() {
+                                for (auto &p : rq->resolved_sf->params) spec->argtypes.push_back(Subst(p.type));
+                            });
+                            FlagScope ur(in_unreached, true);
+                            CheckStandalone(spec, q->line);
+                        }
+                    }
+                }
+            }
+            bool is_pure = false;
+            uint32_t mask = 0;
+            string err_out;
+            if (!ComputeConstEffects(ast, rq, active_specs, is_pure, mask, err_out))
+                Error(q, err_out);
+            bool hit = (bit == EF_PURE_SENTINEL) ? is_pure : ((mask & bit) != 0);
+            return ast.New<BoolLit>(q->line, hit);
+        }
         case Q_EFFECTS_MASK:
         case Q_EFFECTS_SUBSET:
-            Error(q, "effects<F>() is only valid inside #requires, #assert, or const assert");
+            Error(q, "effects<F>() bitmask/subset_of includes Abort and is only valid in #requires, #assert, or const assert (use effects<F>().has(<Effect>) in #if)");
     }
     Error(q, "internal: unknown const query");
 }
@@ -610,8 +732,8 @@ GOOSE_IMPL bool TypeCheck::ConstQueryValue(ConstQuery *q) {
     Error(q, cat("const condition requires a bool, got ", AConstantKind(res)));
 }
 
-// A `const if` condition's value in this specialization (const_for.md
-// §11.2): boolean constants and queries, `!`, `&&`, `||`, and comparisons of
+// A `const if` condition's value in this specialization (spec
+// §6.5): boolean constants and queries, `!`, `&&`, `||`, and comparisons of
 // constant operands. Anything else is an error, never a runtime branch.
 GOOSE_IMPL bool TypeCheck::ConstCondition(Node *n) {
     if (auto b = Is<BoolLit>(n)) return b->val;
@@ -619,12 +741,8 @@ GOOSE_IMPL bool TypeCheck::ConstCondition(Node *n) {
     if (auto u = Is<Unary>(n); u && u->op == T_NOT) return !ConstCondition(u->child);
     if (auto b = Is<Binary>(n)) {
         switch (b->op) {
-            case T_ANDAND: case T_OROR: {
-                // Both operands are conditions, whichever decides the result.
-                auto l = ConstCondition(b->left);
-                auto r = ConstCondition(b->right);
-                return b->op == T_ANDAND ? l && r : l || r;
-            }
+            case T_ANDAND: return ConstCondition(b->left) && ConstCondition(b->right);
+            case T_OROR:   return ConstCondition(b->left) || ConstCondition(b->right);
             case T_EQ: case T_NEQ: case T_LT: case T_GT: case T_LTEQ: case T_GTEQ:
                 return ConstComparison(b);
             default: break;
@@ -661,7 +779,29 @@ GOOSE_IMPL Block *TypeCheck::ExpandSelection(ConstIf *ci) {
     return out;
 }
 
-// A `const assert` in this specialization (const_for.md §11.7): nothing,
+GOOSE_IMPL Val TypeCheck::CheckConstIf(ConstIf *ci, TypeExpr *expected, bool wantvalue) {
+    auto br = SelectBranch(ci);
+    if (!br) {
+        if (wantvalue)
+            Error(ci, "const if used as a value has no matching branch (add an else branch)");
+        auto empty = ast.New<Block>(ci->line);
+        empty->origin = ci->Origin();
+        empty->expansiontrace = ci->expansiontrace;
+        ci->lowered = empty;
+        ci->exprtype = ast.voidtype;
+        return VoidVal();
+    }
+    ci->lowered = br->body;
+    auto onpath = argpath == ci;
+    auto onjoin = joinpath == ci;
+    PathScope ps(*this, onpath ? ci->lowered : nullptr);
+    JoinPathScope js(*this, onjoin ? ci->lowered : nullptr);
+    auto v = CheckBlockVal(ci->lowered, expected, wantvalue);
+    ci->exprtype = v.type ? v.type : ast.voidtype;
+    return v;
+}
+
+// A `const assert` in this specialization (spec §6.5): nothing,
 // where its condition holds, and the error its message words where it does
 // not, which the instantiation trace takes to the call that made it so.
 GOOSE_IMPL Block *TypeCheck::ExpandAssertion(ConstAssert *ca) {
@@ -687,6 +827,41 @@ GOOSE_IMPL void TypeCheck::ExpandConstFor(ConstFor *cf, const function<void(Expa
             auto value = ExpansionConstant(n, visiting);
             entries.push_back({ { cf->bindings[0], value } });
             descriptions.push_back(cat("constant entry ", i + 1, " (", ExprStr(n), ")"));
+        }
+    } else if (cf->source == ES_RANGE) {
+        auto eval_bound = [&](Node *bn) -> pair<int64_t, bool> {
+            ConstNames(bn, "const for range");
+            set<VarDecl *> visiting;
+            auto v = ExpansionConstant(bn, visiting, "const for range");
+            auto il = Is<IntLit>(v);
+            if (!il) Error(bn, cat("const for range bound must be an integer constant, got ", AConstantKind(v)));
+            return { il->val, il->uns };
+        };
+        auto [lo, lo_u] = eval_bound(cf->constants[0]);
+        auto [hi, hi_u] = eval_bound(cf->constants[1]);
+        if (lo_u || hi_u) Error(cf, "const for range bounds must fit in signed i64");
+        int64_t count = 0;
+        if (cf->range_inclusive) {
+            if (hi >= lo) {
+                if (lo < 0 && hi > INT64_MAX + lo)
+                    Error(cf, "const for range exceeds maximum unroll limit (4096)");
+                int64_t diff = hi - lo;
+                if (diff >= 4096) Error(cf, "const for range exceeds maximum unroll limit (4096)");
+                count = diff + 1;
+            }
+        } else {
+            if (hi > lo) {
+                if (lo < 0 && hi > INT64_MAX + lo)
+                    Error(cf, "const for range exceeds maximum unroll limit (4096)");
+                int64_t diff = hi - lo;
+                if (diff > 4096) Error(cf, "const for range exceeds maximum unroll limit (4096)");
+                count = diff;
+            }
+        }
+        for (int64_t k = 0; k < count; k++) {
+            int64_t val = lo + k;
+            entries.push_back({ { cf->bindings[0], ast.New<IntLit>(cf->line, val) } });
+            descriptions.push_back(cat("range value ", val));
         }
     } else {
         vector<TypeExpr *> types;

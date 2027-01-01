@@ -97,7 +97,36 @@ inline fn compress_cv_scalar(cv: const u32[8]&, m: const u32[16]&, counter: u64,
     for i in 0..8 {
         out_cv[i] = v[i] ^ v[i + 8];
     }
+    secure_zero_u32_raw(v[0], 16);
 }
+
+inline fn compress_xof_block_scalar(cv: const u32[8]&, m: const u32[16]&, counter: u64,
+                                    block_len: u32, flags: u32, out64: u8[64]&) {
+    var v: u32[16] = [
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        IV0, IV1, IV2, IV3,
+        (counter & 0xFFFFFFFF) as! u32,
+        ((counter >> 32) & 0xFFFFFFFF) as! u32,
+        block_len,
+        flags,
+    ];
+    round_scalar(v, m, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    round_scalar(v, m, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+    round_scalar(v, m, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+    round_scalar(v, m, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+    round_scalar(v, m, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+    round_scalar(v, m, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+    round_scalar(v, m, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+    for i in 0..8 {
+        wr32_le(out64[..], i * 4, v[i] ^ v[i + 8]);
+        wr32_le(out64[..], (i + 8) * 4, v[i + 8] ^ cv[i]);
+    }
+    secure_zero_u32_raw(v[0], 16);
+}
+
+pure extern fn ct_barrier_u64(x: u64) -> u64 = "gs_ct_barrier_u64";
+extern fn secure_zero_u32_raw(p: u32&, n: i64) = "gs_secure_zero_u32";
 
 // 4-row 128-bit SIMD single-block compressor (r0..r3 in 4 XMM/V128/NEON registers, zero spills).
 // Only invoked when `CAP_AVX2 | CAP_WASM128 | CAP_NEON` is active (all guaranteed little-endian).
@@ -184,6 +213,7 @@ inline fn compress_cv_row4_in(r0_in: vsimd::u32x4, r1_in: vsimd::u32x4,
 
 inline fn words_from_block(blk: const u8[:], m: u32[16]&) {
     var pbuf: u8[64] = [0; 64];
+    defer secure_zero(pbuf[..]);
     let n = if blk.len > 64 { 64 } else { blk.len };
     var i: i64 = 0;
     while i + 8 <= n {
@@ -1094,6 +1124,131 @@ fn finalize(h: const Hasher&, out: u8[32]&) {
     }
 }
 
+// Stage 53C (`53C-HYDRO-SECRET-HARDEN`): Arbitrary-length BLAKE3 XOF output (spec §2.1, seekable 64B root blocks).
+fn finalize_xof(h: const Hasher&, out: u8[:]) {
+    if out.len <= 0 { return; }
+    var root_cv: u32[8] = h.key;
+    var root_m: u32[16] = [0; 16];
+    var root_blen: u32 = 0;
+    var root_flags: u32 = h.flags | ROOT;
+    defer {
+        secure_zero_u32_raw(root_cv[0], 8);
+        secure_zero_u32_raw(root_m[0], 16);
+    }
+    if h.stack_len == 0 {
+        var pos: i64 = 0;
+        var blk_idx: i64 = 0;
+        while pos + BLOCK_LEN < h.buf_len {
+            for w in 0..16 { root_m[w] = rd32_le(h.buf[..], pos + w * 4); }
+            var f = h.flags;
+            if blk_idx == 0 { f |= CHUNK_START; }
+            compress_cv_scalar(root_cv, root_m, h.chunk_counter, BLOCK_LEN as! u32, f, root_cv);
+            pos += BLOCK_LEN;
+            blk_idx += 1;
+        }
+        let rem = h.buf_len - pos;
+        words_from_block(h.buf[pos..h.buf_len], root_m);
+        root_blen = rem as! u32;
+        root_flags = h.flags | CHUNK_END | ROOT;
+        if blk_idx == 0 { root_flags |= CHUNK_START; }
+    } else {
+        var cur: u32[8] = [0; 8];
+        hash_chunk_scalar(h.key, h.buf[..h.buf_len], h.chunk_counter, h.flags, false, cur);
+        var sp = h.stack_len;
+        var left: u32[8] = [0; 8];
+        while sp > 1 {
+            sp -= 1;
+            for i in 0..8 { left[i] = h.cv_stack[sp * 8 + i]; }
+            parent_cv(left, cur, h.key, h.flags, false, cur);
+        }
+        for i in 0..8 {
+            root_m[i] = h.cv_stack[i];
+            root_m[8 + i] = cur[i];
+        }
+        root_blen = BLOCK_LEN as! u32;
+        root_flags = h.flags | PARENT | ROOT;
+        secure_zero_u32_raw(cur[0], 8);
+        secure_zero_u32_raw(left[0], 8);
+    }
+    var blk64: u8[64] = [0; 64];
+    defer secure_zero(blk64[..]);
+    var written: i64 = 0;
+    var out_ctr: u64 = 0;
+    while written < out.len {
+        compress_xof_block_scalar(root_cv, root_m, out_ctr, root_blen, root_flags, blk64);
+        let take = min(64, out.len - written);
+        out[written..written + take].copy_from(blk64[..take]);
+        written += take;
+        out_ctr += 1;
+    }
+}
+
+fn hasher_zeroize(h: Hasher&) {
+    secure_zero_u32_raw(h.key[0], 8);
+    secure_zero_u32_raw(h.cv_stack[0], 432);
+    secure_zero(h.buf[..]);
+    h.buf_len = 0;
+    h.stack_len = 0;
+}
+
+inline fn xof_single_block(key: const u32[8]&, flags: u32, data: const u8[:], out: u8[:]) {
+    var m: u32[16] = [0; 16];
+    var blk64: u8[64] = [0; 64];
+    defer {
+        secure_zero_u32_raw(m[0], 16);
+        secure_zero(blk64[..]);
+    }
+    words_from_block(data, m);
+    let f = flags | CHUNK_START | CHUNK_END | ROOT;
+    var written: i64 = 0;
+    var out_ctr: u64 = 0;
+    while written < out.len {
+        compress_xof_block_scalar(key, m, out_ctr, data.len as! u32, f, blk64);
+        let take = min(64, out.len - written);
+        out[written..written + take].copy_from(blk64[..take]);
+        written += take;
+        out_ctr += 1;
+    }
+}
+
+fn xof(data: const u8[:], out: u8[:]) {
+    if out.len <= 0 { return; }
+    if data.len <= BLOCK_LEN {
+        let iv: u32[8] = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7];
+        xof_single_block(iv, 0, data, out);
+        return;
+    }
+    var h = Hasher {};
+    init(h);
+    update(h, data);
+    finalize_xof(h, out);
+}
+
+fn keyed_xof(key_bytes: const u8[32]&, data: const u8[:], out: u8[:]) {
+    if out.len <= 0 { return; }
+    if data.len <= BLOCK_LEN {
+        var key: u32[8] = [0; 8];
+        defer secure_zero_u32_raw(key[0], 8);
+        for w in 0..8 { key[w] = rd32_le(key_bytes[..], w * 4); }
+        xof_single_block(key, KEYED_HASH, data, out);
+        return;
+    }
+    var h = Hasher {};
+    defer hasher_zeroize(h);
+    init_keyed(h, key_bytes);
+    update(h, data);
+    finalize_xof(h, out);
+}
+
+fn derive_key_xof(context: const u8[:], key_material: const u8[:], out: u8[:]) {
+    if out.len <= 0 { return; }
+    var h = Hasher {};
+    defer hasher_zeroize(h);
+    init_derive_key(h, context);
+    update(h, key_material);
+    finalize_xof(h, out);
+}
+
 fn hash_into(data: const u8[:], out: u8[32]&) {
     let iv: u32[8] = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7];
     hash_tree_oneshot(iv, 0, data, out);
@@ -1234,6 +1389,7 @@ pure fn hash_pure(data: const u8[:]) -> u8[32] {
 
 fn keyed_hash(key_bytes: const u8[32]&, data: const u8[:]) -> u8[32] {
     var key: u32[8] = [0; 8];
+    defer secure_zero_u32_raw(key[0], 8);
     for w in 0..8 { key[w] = rd32_le(key_bytes[..], w * 4); }
     var out: u8[32] = [0; 32];
     hash_tree_oneshot(key, KEYED_HASH, data, out);
@@ -1243,8 +1399,12 @@ fn keyed_hash(key_bytes: const u8[32]&, data: const u8[:]) -> u8[32] {
 fn derive_key(context: const u8[:], key_material: const u8[:]) -> u8[32] {
     let iv: u32[8] = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7];
     var ctx_key: u8[32] = [0; 32];
-    hash_tree_oneshot(iv, DERIVE_KEY_CONTEXT, context, ctx_key);
     var key: u32[8] = [0; 8];
+    defer {
+        secure_zero(ctx_key[..]);
+        secure_zero_u32_raw(key[0], 8);
+    }
+    hash_tree_oneshot(iv, DERIVE_KEY_CONTEXT, context, ctx_key);
     for w in 0..8 { key[w] = rd32_le(ctx_key[..], w * 4); }
     var out: u8[32] = [0; 32];
     hash_tree_oneshot(key, DERIVE_KEY_MATERIAL, key_material, out);
@@ -1272,10 +1432,12 @@ fn hash_pair(left: const u8[32]&, right: const u8[32]&) -> u8[32] {
 }
 
 @constant_time
-pure fn digest_eq(a: const u8[32]&, b: const u8[32]&) -> bool {
+pure abortfree fn digest_eq(a: const u8[32]&, b: const u8[32]&) -> bool {
     var diff: u64 = 0;
     for i in 0..32 { diff |= a[i] ^ b[i]; }
-    return ct_mask(diff == 0) != 0;
+    let v = ct_barrier_u64(diff);
+    let nz = (v | (0 - v)) >> 63;
+    return (~(0 - ct_barrier_u64(nz))) != 0;
 }
 
 fn to_hex(digest: const u8[32]&, out: u8[>..]&) {

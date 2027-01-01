@@ -242,6 +242,13 @@ static inline uint64_t gs_select_cmov_u64(uint32_t cond, uint64_t a, uint64_t b)
 #else
 #define GS_SELECT_SCALAR(T, c, a, b) (GS_UNPREDICTABLE(c) ? (a) : (b))
 #endif
+/* Of an `extern pure fn` (§7.10): two calls with nothing written between
+   them give one result. */
+#if defined(__GNUC__) || defined(__clang__)
+#define GS_PURE __attribute__((pure))
+#else
+#define GS_PURE
+#endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */
 #if defined(__GNUC__) || defined(__clang__)
@@ -255,11 +262,23 @@ static inline uint64_t gs_select_cmov_u64(uint32_t cond, uint64_t a, uint64_t b)
 #if (GS_NEED_THREADS || GS_PAR) && !defined(__wasi__) && !defined(__wasm__)
 #ifdef _MSC_VER
 #define GS_TLS __declspec(thread)
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__CPPGM__) && \
+      !defined(GS_HOSTED_LIB) && !defined(__APPLE__) && !defined(_WIN32) && \
+      (!defined(__PIC__) || defined(__PIE__))
+#define GS_TLS __thread __attribute__((tls_model("local-exec")))
 #else
 #define GS_TLS __thread
 #endif
 #else
 #define GS_TLS
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__CPPGM__)
+#define GS_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define GS_RESTRICT __restrict
+#else
+#define GS_RESTRICT
 #endif
 
 /* The linkage of everything the runtime defines outside this file. */
@@ -308,6 +327,7 @@ enum {
     GS_E_COROANSWER,   /* a resume passed an answer the coroutine's yield does not accept */
     GS_E_CHUNK,        /* chunk(k, n) with k outside 0..n, or n not positive */
     GS_E_CHUNKBOUNDS,  /* chunk_at's bounds are not non-decreasing inside the array */
+    GS_E_REQUIRES,     /* a call that does not meet the function's requires clause */
 };
 
 /* A place in the program's source: where a standard library function
@@ -394,11 +414,11 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
 /* The compiler's word on a loop (CodeGen::IterationsIndependent): no iteration
    reads what another stores, so the C compiler need not check for it. Put on
    the line before the `for`. */
-#if defined(__clang__)
+#if defined(__clang__) && !defined(__CPPGM__)
 #define GS_IVDEP _Pragma("clang loop vectorize(assume_safety)")
 #elif defined(_MSC_VER)
 #define GS_IVDEP __pragma(loop(ivdep))
-#elif defined(__GNUC__) && !defined(__TINYC__)
+#elif defined(__GNUC__) && !defined(__TINYC__) && !defined(__CPPGM__)
 #define GS_IVDEP _Pragma("GCC ivdep")
 #else
 #define GS_IVDEP
@@ -459,7 +479,7 @@ static GS_NOINLINE void gs_coro_scribble(void) {
    outside the GS_VEC test) and never as a parameter or result, so code
    built for one instruction set never hands a vector to code built for
    another, which the x86-64 ABI forbids for wide vectors. */
-#if !defined(GS_VEC) && (defined(__clang__) || defined(__GNUC__)) && !defined(__TINYC__)
+#if !defined(GS_VEC) && (defined(__clang__) || defined(__GNUC__)) && !defined(__TINYC__) && !defined(__CPPGM__)
 #define GS_VEC 1
 #endif
 #if GS_VEC
@@ -483,7 +503,7 @@ typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias
 #define GS_VEC 0
 #endif
 
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__) && !defined(__CPPGM__)
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
 #define GS_SIMD_BASE 2
 #elif defined(__AVX2__)
@@ -498,7 +518,7 @@ typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias
 #define GS_SIMD_BASE 0
 #endif
 
-#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__)
+#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && !defined(__TINYC__) && !defined(__CPPGM__)
 #ifndef GS_SIMD
 #define GS_SIMD 2
 #endif
@@ -535,14 +555,43 @@ typedef uint64_t gs_vu64_4 __attribute__((vector_size(32), aligned(1), may_alias
    independent, so the C compiler may vectorize it without proving that
    itself: each compiler's "ignore vector dependencies" pragma, directly
    before the for. Under a compiler without one the loop is as any other. */
-#if defined(__clang__) && !defined(__TINYC__)
+#if defined(__clang__) && !defined(__TINYC__) && !defined(__CPPGM__)
 #define GS_SIMD_LOOP _Pragma("clang loop vectorize(assume_safety)")
-#elif defined(__GNUC__) && !defined(__TINYC__)
+#elif defined(__GNUC__) && !defined(__TINYC__) && !defined(__CPPGM__)
 #define GS_SIMD_LOOP _Pragma("GCC ivdep")
 #elif defined(_MSC_VER)
 #define GS_SIMD_LOOP __pragma(loop(ivdep))
 #else
 #define GS_SIMD_LOOP
+#endif
+/* The same of a loop nobody marked, whose iterations the compiler found
+   independent: a statement of it, and no request to vectorize. Clang's
+   pragma is both, and overrides a cost model that is often right about a
+   loop nobody asked lanes of, so there the loop is as any other; it tests
+   for overlap at run time instead. */
+#if defined(__clang__) || defined(__TINYC__) || defined(__CPPGM__)
+#define GS_INDEP_LOOP
+#elif defined(__GNUC__)
+#define GS_INDEP_LOOP _Pragma("GCC ivdep")
+#elif defined(_MSC_VER)
+#define GS_INDEP_LOOP __pragma(loop(ivdep))
+#else
+#define GS_INDEP_LOOP
+#endif
+/* C compiler bug workaround [msvc-dead-loop-guard] (test/cc_bugs/README.md).
+   DO NOT REMOVE, and do not take it for a leftover: it does nothing for the
+   program, but without it cl up to 19.51 stops with an internal error (C1001)
+   on correct C.
+   GS_MSVC_BUG_LOOP_END stands between two loops in a row that run the same
+   number of times. For such two cl makes one test of whether they run at all,
+   and stops where nothing uses what the first one computed. The barrier
+   compiles to nothing, but keeps the loops from being in a row. */
+#if defined(_MSC_VER) && _MSC_VER < 1952 && !defined(__clang__)
+void _WriteBarrier(void);
+#pragma intrinsic(_WriteBarrier)
+#define GS_MSVC_BUG_LOOP_END _WriteBarrier();
+#else
+#define GS_MSVC_BUG_LOOP_END
 #endif
 
 /* Track 39B-F*: Unified single-source-of-truth CPU/ISA capability bitmask.
@@ -684,7 +733,7 @@ GS_API uint64_t gs_hw_caps_rt(void);
 static inline uint64_t gs_hw_caps(void) {
     static uint64_t cached = 0;
     uint64_t v = cached;
-    if (!v) {
+    if (GS_UNLIKELY(!v)) {
         v = gs_hw_caps_rt() | (1ull << 63);
         cached = v;
     }
@@ -695,19 +744,19 @@ static inline uint64_t gs_hw_caps(void) {
     static uint64_t cached = 0;
 #if (defined(__GNUC__) || defined(__clang__))
     uint64_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    if (!v) {
+    if (GS_UNLIKELY(!v)) {
         v = gs_hw_caps_detect() | (1ull << 63);
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
     uint64_t v = (uint64_t)__iso_volatile_load64((const volatile __int64 *)&cached);
-    if (!v) {
+    if (GS_UNLIKELY(!v)) {
         v = gs_hw_caps_detect() | (1ull << 63);
         _InterlockedExchange64((volatile long long *)&cached, (long long)v);
     }
 #else
     uint64_t v = cached;
-    if (!v) {
+    if (GS_UNLIKELY(!v)) {
         v = gs_hw_caps_detect() | (1ull << 63);
         cached = v;
     }
@@ -742,7 +791,7 @@ static inline int gs_simd_detect(void) {
 static inline int gs_simd_level(void) {
     static int level = -1;
     int l = __atomic_load_n(&level, __ATOMIC_RELAXED);
-    if (l < 0) {
+    if (GS_UNLIKELY(l < 0)) {
         l = gs_simd_detect();
         if (l > GS_SIMD) l = GS_SIMD;
         __atomic_store_n(&level, l, __ATOMIC_RELAXED);
@@ -851,9 +900,9 @@ static uint64_t gs_bytemask(int64_t k) {
    overlapping, where the library's memcpy would take a call and a dispatch
    on the length; as the C library's memcpy, it takes runs that do not
    overlap. */
-static void gs_memcpy(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
+static void gs_memcpy(void *GS_RESTRICT dst, const void *GS_RESTRICT src, size_t n) {
+    uint8_t *GS_RESTRICT d = (uint8_t *GS_RESTRICT)dst;
+    const uint8_t *GS_RESTRICT s = (const uint8_t *GS_RESTRICT)src;
     if (n <= 16) {
         if (n >= 8) {
             uint64_t a = gs_ld64(s), b = gs_ld64(s + n - 8);
@@ -1144,6 +1193,25 @@ static uint64_t gs_shr_u64(uint64_t a, int64_t n) { return a >> (n & 63); }
 
 #endif  /* GS_DEBUG */
 
+/* C compiler bug workaround [msvc-shifted-one-guard] (test/cc_bugs/README.md).
+   DO NOT SIMPLIFY to a gs_shl_* or a plain `<<`: cl 19.51 then silently
+   computes wrong results.
+   GS_MSVC_BUG_SHL(T, SFX, a, n) is gs_shl_SFX(a, n), of type T, for a shift by
+   anything but a literal. In a loop whose condition compares `1 << i`, cl
+   19.51 keeps the shifted value in a register that it doubles each time
+   around, and the test of whether the loop runs at all reads that register
+   before it is set to 1, so the loop may end at once. It takes `1 << i` for
+   that also where the 1 comes out of an inlined call. The intrinsic is the
+   same shl instruction, but is not one of the shifts cl does that to. */
+#if defined(_MSC_VER) && _MSC_VER == 1951 && defined(_M_X64) && !defined(__clang__)
+unsigned __int64 __ll_lshift(unsigned __int64, int);
+#pragma intrinsic(__ll_lshift)
+#define GS_MSVC_BUG_SHL(T, SFX, a, n) \
+    ((T)__ll_lshift((uint64_t)(a), (int)((n) & (int64_t)(sizeof(T) * 8 - 1))))
+#else
+#define GS_MSVC_BUG_SHL(T, SFX, a, n) gs_shl_##SFX(a, n)
+#endif
+
 /* Unsigned division by a divisor a loop does not change, in libdivide's
    form: computed once before the loop (gs_divu_gen), x / d is then the high
    half of a product, adjusted where GS_DIVU_ADD is in `more` and shifted
@@ -1264,7 +1332,7 @@ static uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) {
    the C cast truncates by itself (one hardware conversion, where trunc() is
    a libm call on baseline x86-64), so only NaN and the values beyond the
    range take the wrap, out of line. */
-static GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
+static GS_NOINLINE GS_COLD int64_t gs_f2iwrap_slow(double d) {
     if (!(d > -INFINITY && d < INFINITY)) return 0;
 #if defined(__TINYC__) && defined(_WIN32)
     double td = d >= 0.0 ? floor(d) : ceil(d);
@@ -1276,7 +1344,7 @@ static GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
     return (int64_t)(uint64_t)d;
 }
 static int64_t gs_f2iwrap(double d) {
-    if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) return (int64_t)d;
+    if (GS_LIKELY(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) return (int64_t)d;
     return gs_f2iwrap_slow(d);
 }
 
@@ -1359,7 +1427,7 @@ static uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
    falls far behind clang's where values are wider than the lane unit or
    elements are structs (bench/spmd/GCC.md). -DGS_SPMD_INTRIN=0 or 1 picks
    the other under gcc and clang. */
-#if !defined(GS_SPMD_INTRIN) && !defined(__TINYC__) && \
+#if !defined(GS_SPMD_INTRIN) && !defined(__TINYC__) && !defined(__CPPGM__) && \
     ((defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)) || \
      (defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)))
 #define GS_SPMD_INTRIN 1
@@ -1370,10 +1438,19 @@ static uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
 #ifndef GS_SPMD
 #define GS_SPMD 1
 #endif
-#if GS_DEBUG || defined(__TINYC__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN) || \
+#if GS_DEBUG || defined(__TINYC__) || defined(__CPPGM__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN) || \
     ((defined(__wasm__) || defined(__wasi__)) && !defined(__wasm_simd128__))
 #undef GS_SPMD
 #define GS_SPMD 0
+#endif
+
+/* Clang, whose own vectorizer is as good as the lanes at a sum, a minimum or
+   a count of whole numbers over code without a loop: it keeps those
+   (Spmd::When). */
+#if defined(__clang__)
+#define GS_SPMD_CLANG 1
+#else
+#define GS_SPMD_CLANG 0
 #endif
 
 /* On the scalar loop that runs the iterations a lowered loop's vectors left
@@ -1387,7 +1464,7 @@ static uint64_t gs_f2uchk(double d, int f32, const char *file, int line) {
 
 #if GS_SPMD && !GS_SPMD_INTRIN
 /* gcc on x86, which takes a few operations from <immintrin.h>. */
-#if !defined(__clang__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
+#if !defined(__clang__) && !defined(__CPPGM__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
 #define GS_VGCCX86 1
 #include <immintrin.h>
 #else
@@ -2097,14 +2174,18 @@ static GS_NOINLINE GS_NORETURN void gs_vidxfail(int64_t b, int64_t w, int64_t n,
    regions themselves, and what tells a fault in one from a crash, are the
    runtime's (runtime_impl.h). */
 
-typedef struct {
+typedef struct gs_stack {
     uint8_t *top;
 #if GS_GROW_CHECK
     uint8_t *lim;
 #endif
 } gs_stack;
 
+#if (defined(GS_HOSTED_LIB) || GS_GROW_CHECK) && !defined(GS_SEPARATE_RUNTIME)
+extern GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#else
 GS_API GS_COLD void gs_grow_or_overflow(gs_stack *stk, const uint8_t *top, uint64_t need);
+#endif
 #if GS_GROW_CHECK
 #define GS_RESERVE(stk, top, n) \
     do { \
@@ -2189,7 +2270,7 @@ GS_HOSTED_API void gs_hosted_unmark_thread(void);
 /* ---------------------------------------------------------------------------
    Dynamic externs (§7.10): the shared libraries the program's extern blocks
    name, and the functions it calls through them, bound by name as the
-   program starts (docs/design/dynamic_externs.md). */
+   program starts. */
 
 /* A library: the name its block gives and, where the sidecar spells it for
    a platform, that spelling; NULL where the platform derives its own
@@ -2536,16 +2617,16 @@ static int64_t gs_uleb_size(const uint8_t *p) {
    program stored, so scalar fields and relative offsets keep the loop above
    inline, where the compilers peel the first byte themselves. */
 
-static GS_NOINLINE int64_t gs_uleb_read_slow(const uint8_t *p) {
+static GS_NOINLINE GS_COLD int64_t gs_uleb_read_slow(const uint8_t *p) {
     return gs_uleb_read(p);
 }
 
-static GS_NOINLINE int64_t gs_uleb_size_slow(const uint8_t *p) {
+static GS_NOINLINE GS_COLD int64_t gs_uleb_size_slow(const uint8_t *p) {
     return gs_uleb_size(p);
 }
 
-#define GS_ULEB_READ(p) ((*(p) & 0x80) ? gs_uleb_read_slow(p) : (int64_t)*(p))
-#define GS_ULEB_SIZE(p) ((*(p) & 0x80) ? gs_uleb_size_slow(p) : (int64_t)1)
+#define GS_ULEB_READ(p) (GS_UNLIKELY(*(p) & 0x80) ? gs_uleb_read_slow(p) : (int64_t)*(p))
+#define GS_ULEB_SIZE(p) (GS_UNLIKELY(*(p) & 0x80) ? gs_uleb_size_slow(p) : (int64_t)1)
 
 static int64_t gs_uleb_write(uint8_t *p, uint64_t v) {
     uint8_t *q = p;
@@ -2567,7 +2648,7 @@ static int64_t gs_zig_write(uint8_t *p, int64_t v) {
 }
 
 /* ---------------------------------------------------------------------------
-   Verified loading (docs/design/serialization.md): what the generated
+   Verified loading (docs/implementation.md 6.9): what the generated
    gs_verify_<T> walkers are built from. The bytes are untrusted until the
    walk finishes, so every read here is bounded by the image end and reports
    a malformed encoding instead of running past it. */
@@ -2613,7 +2694,7 @@ static int64_t gs_zig_check(const uint8_t *p, const uint8_t *end, int64_t *out) 
 #define GS_BM_GET(bm, i) (((bm)[(uint64_t)(i) >> 3] >> ((i) & 7)) & 1)
 #define GS_BM_MAX ((int64_t)(GS_STACK_RESERVE))
 
-/* An image is little-endian by definition (serialization.md 7), which every
+/* An image is little-endian by definition (implementation.md 6.9), which every
    target this compiles for is. The test is a constant to any optimizer; it is
    here so that a big-endian host fails loudly instead of writing bytes that
    only it can read back. */
@@ -2683,8 +2764,10 @@ static GS_INLINE void gs_prefetch_write_x86(const void *p) {
 
 /* CPU spin-wait hint behind cpu_pause(): avoids memory-order pipeline nukes. */
 static GS_INLINE void gs_cpu_pause(void) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && (defined(__x86_64__) || defined(__i386__))
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__CPPGM__) && (defined(__x86_64__) || defined(__i386__))
     __builtin_ia32_pause();
+#elif defined(__CPPGM__) && (defined(__x86_64__) || defined(__i386__))
+    __asm__ __volatile__("pause" ::: "memory");
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     _mm_pause();
 #elif defined(_MSC_VER) && defined(_M_ARM64)
@@ -2756,6 +2839,12 @@ static GS_INLINE void gs_ct_zero_u64(uint64_t *p) {
     _ReadWriteBarrier();
 #endif
 }
+static GS_INLINE void gs_secure_zero_elems(void *p, int64_t n, int64_t elem_sz) {
+    if (p && n > 0 && n <= INT64_MAX / elem_sz) gs_secure_zero(p, n * elem_sz);
+}
+static GS_INLINE void gs_secure_zero_i16(int16_t *p, int64_t n) { gs_secure_zero_elems((void *)p, n, (int64_t)sizeof(int16_t)); }
+static GS_INLINE void gs_secure_zero_u32(uint32_t *p, int64_t n) { gs_secure_zero_elems((void *)p, n, (int64_t)sizeof(uint32_t)); }
+static GS_INLINE void gs_secure_zero_u64(uint64_t *p, int64_t n) { gs_secure_zero_elems((void *)p, n, (int64_t)sizeof(uint64_t)); }
 
 /* Stage 37C-Perf: Optimization barriers, LLVM-MCA loop markers, and opt-in
    `-DGS_ALLOC_PROF=1` bump-allocator profiler (0 instructions in release!). */

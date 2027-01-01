@@ -1,5 +1,5 @@
 // Goose compiler — a `simd for` body lowered to lanes and masks (§11.3,
-// docs/design/child_threads.md 4.11). The C compiler vectorizes a marked
+// implementation.md §6.16). The C compiler vectorizes a marked
 // loop under its independence pragma only where the body is straight-line
 // code. Here the compiler makes the lanes itself: the loop runs GS_VW(U)
 // consecutive iterations at once over the lane layer of runtime.h, every
@@ -197,6 +197,55 @@ struct Spmd {
     VarDef *ownvd = nullptr;
     vector<char> ownused, ownwritten;
 
+    // A reduction of the loop (§11.3): a variable of the lanes for as long as
+    // the vector loop runs, each lane accumulating its own iterations from
+    // the operation's identity, and folded into the enclosing function's
+    // variable behind it (Emit).
+    ReduceOp *Reduction(const VarDef *d) {
+        for (auto &[r, op] : loop->reductions)
+            if (r == d) return &op;
+        return nullptr;
+    }
+    // Nodes and variables whose value comes of a reduction's variable, or
+    // which are behind a test of one, as in an inlined `min`, whose `b < a`
+    // bounds `b` by what `a` can be: in the lanes the variable is not the
+    // scalar loop's, whose interval is recorded.
+    set<const void *> accumulated;
+    void FindAccumulated() {
+        if (loop->reductions.empty()) return;
+        for (auto more = true; more;) {
+            more = false;
+            auto add = [&](const void *k) { more = accumulated.insert(k).second || more; };
+            // Behind such a test, to the end of the inlined body it is in, a
+            // `return` under it being one more way past it.
+            auto behind = false;
+            function<bool(Node *)> walk = [&](Node *n) {
+                if (!n) return false;
+                auto acc = false;
+                if (auto id = Is<Ident>(n))
+                    acc = id->vdef && (Reduction(id->vdef) || accumulated.count(id->vdef));
+                auto outer = behind;
+                auto tests = n->nkind == NK_IfExpr || n->nkind == NK_MatchExpr || n->nkind == NK_While;
+                RunChildren(n, [&](Node *ch) {
+                    auto of = walk(ch);
+                    acc = of || acc;
+                    if (tests && of) behind = true;
+                });
+                if (n->nkind == NK_InlineBlock || n == loop->body) behind = outer;
+                if (!acc && !behind) return false;
+                add(n);
+                if (auto vd = Is<VarDecl>(n)) {
+                    for (auto d : vd->defs) add(d);
+                } else if (auto a = Is<Assign>(n)) {
+                    if (auto d = RootVar(a->lval)) add(d);
+                }
+                // What a statement writes leaves it by its variables alone.
+                return acc && n->exprtype && !cg.IsVoidT(n->exprtype);
+            };
+            walk(loop->body);
+        }
+    }
+
     struct CCtl {
         const Node *node;
         int bodymask;
@@ -272,7 +321,7 @@ struct Spmd {
     // The interval of a node's value, or of a variable's after the write
     // `key`, where this emission can rely on one.
     const Ast::LaneRange *RangeAt(const void *key) {
-        if (!facts || !cg.spmdranges) return nullptr;
+        if (!facts || !cg.spmdranges || accumulated.count(key)) return nullptr;
         auto it = facts->held.find(key);
         auto held = it != facts->held.end() ? &it->second : nullptr;
         if (!assume || (held && In32(*held))) return held;
@@ -512,6 +561,7 @@ struct Spmd {
         if (!n) return true;
         switch (n->nkind) {
             case NK_IntLit: case NK_FltLit: case NK_BoolLit: return true;
+            case NK_NullLit: return IsIndexOpt(n->exprtype);
             case NK_Ident: return PlainPath(n);
             case NK_Unary: {
                 auto u = static_cast<Unary *>(n);
@@ -567,7 +617,15 @@ struct Spmd {
         auto lit = Is<IntLit>(divisor);
         return lit && lit->val != 0 && (lit->uns || lit->val != -1);
     }
-    static bool SafeDivisor(Binary *b) { return b->nonneg || SafeLit(b->right); }
+    // An integer division: one that checks its operands, one that BCE shows
+    // cannot abort, and one that needs no test of them at all.
+    enum DivKind { DIV_CHECKED, DIV_SAFE, DIV_PLAIN };
+    static DivKind DivisorKind(Binary *b) {
+        return b->nonneg || SafeLit(b->right) ? DIV_PLAIN : b->safediv ? DIV_SAFE : DIV_CHECKED;
+    }
+    static DivKind DivisorKind(Assign *a) {
+        return SafeLit(a->rhs) ? DIV_PLAIN : a->safediv ? DIV_SAFE : DIV_CHECKED;
+    }
     bool SpecDecl(Node *s) {
         auto vd = Is<VarDecl>(s);
         if (!vd || vd->byref || vd->defs.size() != 1 || vd->inits.size() > 1) return false;
@@ -642,7 +700,6 @@ struct Spmd {
                 for (auto d : { fl->vdef, fl->idxdef })
                     if (d) Declare(d);
             Node *target = nullptr;
-            auto pointer = false;
             if (auto a = Is<Assign>(m)) {
                 target = a->lval;
                 if (a->op == T_DOTASSIGN && aliasof.count(RootVar(a->lval)))
@@ -652,7 +709,6 @@ struct Spmd {
             } else if (auto u = Is<Unary>(m); u && u->op == T_BITAND && m->exprtype &&
                                               m->exprtype->kind == TY_REF && !aliasinits.count(m)) {
                 target = u->child;
-                pointer = true;
             }
             if (target) {
                 auto r = RootOf(target);
@@ -1636,6 +1692,7 @@ struct Spmd {
         for (auto d : { loop->vdef, loop->idxdef })
             if (d) env.insert(d);
         if (ownvd) env.insert(ownvd);
+        for (auto &[d, op] : loop->reductions) env.insert(d);
         return env;
     }
 
@@ -1678,6 +1735,13 @@ struct Spmd {
             } else if (seqelem && (!elemref || IsLane(seqelem))) {
                 CountT(seqelem);
             }
+            for (auto &[d, op] : loop->reductions) {
+                auto &b = vars[d];
+                b.shape = SV;
+                b.declmask = 0;
+                b.body = true;
+                Count(d->type);
+            }
             cctl.push_back({ loop, 0, nullptr, true });
             CBlock(loop->body);
             if (!why.empty()) return false;
@@ -1685,6 +1749,8 @@ struct Spmd {
                 // A lane unit of the narrowest varying number, but no value
                 // of more than four registers.
                 unit = maxbits ? std::max(minbits, maxbits / 4) : 32;
+                // A vector is a part of a block's row of GS_RED_LANES lanes.
+                if (loop->HasFloatReduction()) unit = std::max(unit, 32);
                 return true;
             }
         }
@@ -1987,7 +2053,7 @@ struct Spmd {
     void CheckRange(const Ast::LaneRange &r, const Val &v, const string &m, Line line) {
         if (v.sh == SL || v.s.empty()) return;
         needs |= r.needs;
-        auto loc = cg.LocArgs(line);
+        auto loc = cg.DebugLocArgs(line);
         auto lo = CodeGen::IntStr(r.lo), hi = CodeGen::IntStr(r.hi);
         auto on = specmask.empty() ? m : And(m, specmask.back());
         if (v.sh == SU) {
@@ -2283,7 +2349,7 @@ struct Spmd {
                 }
                 return { SV, op == T_NEQ ? NewM(MOp1("not", acc)) : acc, cg.ast.booltype };
             }
-            return ArithVal(op, IsAgg(lt) ? lt : rt, l, lt, r, rt, b->right, SafeDivisor(b), m, b->line);
+            return ArithVal(op, IsAgg(lt) ? lt : rt, l, lt, r, rt, b->right, DivisorKind(b), m, b->line);
         }
         auto isbool = IsBoolT(lt);
         auto l = Gen(b->left, m);
@@ -2310,7 +2376,7 @@ struct Spmd {
         }
         if (op != T_MOD && !OpName(op))
             cg.Fail(b->line, "internal: the lane lowering met an operator it did not classify");
-        return { SV, Arith(op, lt, lx, r, b->right, SafeDivisor(b), m, b->line), lt };
+        return { SV, Arith(op, lt, lx, r, b->right, DivisorKind(b), m, b->line), lt };
     }
 
     // A comparison or an operation of 64-bit integers, in 32-bit lanes where
@@ -2351,14 +2417,14 @@ struct Spmd {
         if (FitsNode(b, bits)) {
             if (Narrow32(op, b->right, false)) {
                 needs |= bits;
-                return { SV, Arith(op, i32t, ToVec(l, i32t), r, b->right, SafeDivisor(b), m, b->line), i32t };
+                return { SV, Arith(op, i32t, ToVec(l, i32t), r, b->right, DivisorKind(b), m, b->line), i32t };
             }
             if (both && Narrow32(op, b->right, true)) {
                 needs |= bits | r.nbits;
-                return { SV, Arith(op, i32t, N32(l), r, b->right, SafeDivisor(b), m, b->line), i32t };
+                return { SV, Arith(op, i32t, N32(l), r, b->right, DivisorKind(b), m, b->line), i32t };
             }
         }
-        return { SV, Arith(op, lt, ToVec(l, lt), r, b->right, SafeDivisor(b), m, b->line), lt };
+        return { SV, Arith(op, lt, ToVec(l, lt), r, b->right, DivisorKind(b), m, b->line), lt };
     }
     // Whether `op`, whose result fits an i32, computes it from i32 operands:
     // from their low halves, or from operands that fit as well (`both`).
@@ -2581,7 +2647,7 @@ struct Spmd {
         L("int64_t ", pl.at, " = (int64_t)(", iv.s, ");");
         if (!ix->nobc || cg.spmdcheck)
             L("if (", m.empty() ? string() : cat(Any(m), " && "), "(uint64_t)", pl.at, " >= (uint64_t)", len,
-              ") gs_idxfail(", pl.at, ", ", len, ", ", cg.LocArgs(ix->line), ");");
+              ") gs_idxfail(", pl.at, ", ", len, ", ", cg.LocArgs(ix->line, AB_INDEX), ");");
         // Where no lane is on, the index may be anything: element 0 then,
         // which a blend under an empty mask leaves as it is.
         if (!m.empty()) L("if ((uint64_t)", pl.at, " >= (uint64_t)", len, ") ", pl.at, " = 0;");
@@ -2608,8 +2674,8 @@ struct Spmd {
             pl.b = cg.T();
             L("int64_t ", pl.b, " = (int64_t)(", iv.s, ");");
             if (!ix->nobc || cg.spmdcheck) {
-                if (m.empty()) L("gs_vidxlin(", U, ", ", pl.b, ", ", pl.n, ", ", cg.LocArgs(ix->line), ");");
-                else L("gs_vidxlin_m(", U, ", ", pl.b, ", ", pl.n, ", ", m, ", ", cg.LocArgs(ix->line), ");");
+                if (m.empty()) L("gs_vidxlin(", U, ", ", pl.b, ", ", pl.n, ", ", cg.LocArgs(ix->line, AB_INDEX), ");");
+                else L("gs_vidxlin_m(", U, ", ", pl.b, ", ", pl.n, ", ", m, ", ", cg.LocArgs(ix->line, AB_INDEX), ");");
             }
             return pl;
         }
@@ -2629,7 +2695,7 @@ struct Spmd {
         pl.ix = NewV(pl.it, ToVec(iv, pl.it));
         // The check BCE kept; under GOOSE_SPMD_RANGECHECK, every one.
         if (!ix->nobc || cg.spmdcheck)
-            L("gs_vidx(", TN(pl.it), ", ", U, ", ", pl.ix, ", ", pl.n, ", ", All(m), ", ", cg.LocArgs(ix->line), ");");
+            L("gs_vidx(", TN(pl.it), ", ", U, ", ", pl.ix, ", ", pl.n, ", ", All(m), ", ", cg.LocArgs(ix->line, AB_INDEX), ");");
         // The gather instructions' declarations, once per program.
         if (!cg.spmdgather) {
             cg.spmdgather = true;
@@ -2720,14 +2786,15 @@ struct Spmd {
     // every lane is tested once, where a lane is on, and divides as one
     // vector operation; one that differs divides lane by lane, as the scalar
     // operation does and checks.
-    string IntDiv(bool div, TypeExpr *lt, const string &ax, const Val &r, Node *divisor, bool safe,
+    string IntDiv(bool div, TypeExpr *lt, const string &ax, const Val &r, Node *divisor, DivKind kind,
                   const string &m, Line line) {
         auto tn = TN(lt);
         // The Euclidean remainder by a power of two is the low bits.
         if (auto lit = Is<IntLit>(divisor); lit && !div && !lit->uns && lit->val > 0 &&
                                             (lit->val & (lit->val - 1)) == 0)
             return NewV(lt, Op2("and", lt, ax, cat("gs_vsplat(", tn, ", ", U, ", ", CodeGen::IntStr(lit->val - 1), ")")));
-        auto loc = cg.LocArgs(line);
+        auto loc = kind != DIV_CHECKED || SafeLit(divisor) ? cg.DebugLocArgs(line)
+                                                           : cg.LocArgs(line, AB_DIVISION);
         if (r.sh != SU)
             return NewV(lt, cat(div ? "gs_vdivl(" : "gs_vmodl(", tn, ", ", U, ", ", ax, ", ", ToVec(r, lt),
                                 ", ", All(m), ", ", loc, ")"));
@@ -2736,7 +2803,7 @@ struct Spmd {
         L(ct, " ", d, " = (", ct, ")(", r.s, ");");
         auto a = NewV(lt, ax);
         auto kx = cat(div ? "gs_vdivk(" : "gs_vmodk(", tn, ", ", U, ", ", a, ", ", d, ")");
-        if (safe && (m.empty() || SafeLit(divisor))) return NewV(lt, kx);
+        if (kind == DIV_PLAIN && (m.empty() || SafeLit(divisor))) return NewV(lt, kx);
         L("if (", m.empty() ? string() : cat(Any(m), " && "), d, " == 0) gs_divfail(", loc, ");");
         auto res = NewV(lt, cat("gs_vzero(", tn, ", ", U, ")"));
         if (IsUnsigned(lt->intstorage)) {
@@ -2762,10 +2829,10 @@ struct Spmd {
         return res;
     }
     // a op b at t, for every operator of arithmetic.
-    string Arith(TType op, TypeExpr *t, const string &a, const Val &r, Node *rnode, bool safe,
+    string Arith(TType op, TypeExpr *t, const string &a, const Val &r, Node *rnode, DivKind kind,
                  const string &m, Line line) {
         auto div = op == T_DIV || op == T_DIVEQ, mod = op == T_MOD || op == T_MODEQ;
-        if ((div || mod) && IsInt(t)) return IntDiv(div, t, a, r, rnode, safe, m, line);
+        if ((div || mod) && IsInt(t)) return IntDiv(div, t, a, r, rnode, kind, m, line);
         if (mod) return NewV(t, Op2("fmod", t, a, ToVec(r, t)));
         return NewV(t, Op2(OpName(op), t, a, ToVec(r, t)));
     }
@@ -2773,10 +2840,10 @@ struct Spmd {
     // operand that is a number taken for every member (§6.1). lt and rt are
     // the operands' types.
     Val ArithVal(TType op, TypeExpr *t, const Val &l, TypeExpr *lt, const Val &r, TypeExpr *rt,
-                 Node *rnode, bool safe, const string &m, Line line) {
+                 Node *rnode, DivKind kind, const string &m, Line line) {
         if (IsLane(t)) {
             auto a = ToVec(l, t);
-            return { SV, Arith(op, t, a, r, rnode, safe, m, line), t };
+            return { SV, Arith(op, t, a, r, rnode, kind, m, line), t };
         }
         auto &ls = Leaves(t);
         vector<string> la, ra, res;
@@ -2798,10 +2865,10 @@ struct Spmd {
                 }
             }
             if (ra.empty()) {
-                res.push_back(Arith(op, lf, a, r, rnode, safe, m, line));
+                res.push_back(Arith(op, lf, a, r, rnode, kind, m, line));
             } else {
                 Val rv { SV, ra[i], lf };
-                res.push_back(Arith(op, lf, a, rv, nullptr, false, m, line));
+                res.push_back(Arith(op, lf, a, rv, nullptr, DIV_CHECKED, m, line));
             }
         }
         return FromLV(t, res);
@@ -3206,13 +3273,13 @@ struct Spmd {
                     needs |= old.nbits | r.nbits;
                 }
             }
-            auto v = ArithVal(a->op, t, old, t, r, cg.OperandT(a->rhs->exprtype), a->rhs, SafeLit(a->rhs), m,
+            auto v = ArithVal(a->op, t, old, t, r, cg.OperandT(a->rhs->exprtype), a->rhs, DivisorKind(a), m,
                               a->line);
             CheckWrite(a, v, m, a->line);
             Store(pl, m, v);
             return;
         }
-        auto v = ArithVal(a->op, pl.t, old, pl.t, r, cg.OperandT(a->rhs->exprtype), a->rhs, SafeLit(a->rhs), m,
+        auto v = ArithVal(a->op, pl.t, old, pl.t, r, cg.OperandT(a->rhs->exprtype), a->rhs, DivisorKind(a), m,
                           a->line);
         Store(pl, m, v);
     }
@@ -3594,8 +3661,10 @@ struct Spmd {
     void Assert(Call *c, const string &m) {
         auto an = c->ArgNodes();
         auto ok = ToMask(Gen(an[0], m));
+        if (c->nobc && !cg.spmdcheck) return;
         auto bad = AndNot(m, ok);
-        L("if (", Any(bad), ") gs_abort(GS_E_ASSERT, ", cg.LocArgs(c->line), ");");
+        if (c->req) L("if (", Any(bad), ") gs_abort(GS_E_REQUIRES, ", cg.DebugLocArgs(c->line), ");");
+        else L("if (", Any(bad), ") gs_abort(GS_E_ASSERT, ", cg.LocArgs(c->line, AB_ASSERT), ");");
     }
 
     // A statement the lowering does not cover, a lane at a time: each lane
@@ -3710,30 +3779,27 @@ struct Spmd {
         for (size_t i = 0; i < lf.size(); i++) Set(lf[i].t, vname[d][i], l, cat(name, lf[i].path));
     }
 
-    // The vector loop: whole vectors of iterations from the counter on, every
-    // lane on, leaving the counter where the scalar loop takes over. A
-    // range's counter is its binder; a sequence's counts its elements.
-    void Emit(TypeExpr *ct, const string &counter, const string &hiv, bool fromzero) {
-        ctr = counter;
-        U = cat(unit);
-        i32t = cg.ast.inttypes[IS_I32];
-        narrowon = facts && cg.spmdranges && unit < 64;
-        needs = 0;
-        vname.clear();
-        vdeclm.clear();
-        unimemo.clear();
+    // a and b, two vectors of a reduction's accumulators, as one.
+    string FoldV(ReduceOp op, const TypeExpr *t, const string &a, const string &b) {
+        switch (op) {
+            case RO_MUL: return Op2("mul", t, a, b);
+            case RO_AND: return Op2("and", t, a, b);
+            case RO_OR:  return Op2("or", t, a, b);
+            case RO_XOR: return Op2("xor", t, a, b);
+            case RO_MIN: return Sel(t, Op2("lt", t, b, a), b, a);
+            case RO_MAX: return Sel(t, Op2("lt", t, a, b), b, a);
+            default:     return Op2("add", t, a, b);
+        }
+    }
+
+    // One vector of iterations from `at` on, every lane on. What the body
+    // declares has a C name per copy of it.
+    void Iterations(const string &at) {
+        CodeGen::NameScope scope(cg);
+        ctr = at;
         vforms.clear();
         vnarrow.clear();
         fromfloat.clear();
-        specmask.clear();
-        ctl.clear();
-        auto w = cat("GS_VW(", U, ")");
-        string more;
-        if (IntBits(ct->intstorage) < 64) more = cat("(int64_t)", hiv, " - (int64_t)", ctr, " >= ", w);
-        else if (fromzero && !IsUnsigned(ct->intstorage)) more = cat(hiv, " - ", ctr, " >= ", w);
-        else more = cat(ctr, " < ", hiv, " && (uint64_t)", hiv, " - (uint64_t)", ctr, " >= (uint64_t)", w);
-        L("for (; ", more, "; ", ctr, " += ", w, ") {");
-        cg.ind++;
         // The vector's own elements, where they lie.
         Pl own;
         own.k = Pl::MEM;
@@ -3776,8 +3842,247 @@ struct Spmd {
                 Store(pl, "", { SV, vname[ownvd][i], ls[i].t });
             }
         }
+    }
+
+    // The most parts of a float reduction's row that get a copy of the body
+    // each. Only a row of f64s in 128 bits has more, and gets none.
+    static constexpr int MAXPARTS = 4;
+
+    // The vector loop: whole vectors of iterations from the counter on,
+    // leaving the counter where the scalar loop takes over. A range's
+    // counter is its binder; a sequence's counts its elements.
+    //
+    // A reduction's variable is an accumulator per lane. An integer's starts
+    // at the operation's identity and is folded into the variable behind the
+    // loop. A float's (§11.3) is a part of the block's row of GS_RED_LANES
+    // lanes, gs_lane<k> of the function the loop is outlined in
+    // (CodeGen::EmitParBody), the vectors taking the parts in turn; of a
+    // short range, whose iterations have a lane each, it starts at the
+    // identity in every vector and the lanes are handed over behind it. An
+    // integer's beside a float's is kept in gs_ints<k> from block to block.
+    void Emit(TypeExpr *ct, const string &counter, const string &lov, const string &hiv, bool fromzero) {
+        ctr = counter;
+        // A reduction's variable is the lanes' for now, whatever the scalar
+        // loop reaches it through.
+        auto fvptr = cg.fvptr;
+        auto &reds = loop->reductions;
+        for (auto &[d, op] : reds) cg.fvptr.erase(d);
+        U = cat(unit);
+        i32t = cg.ast.inttypes[IS_I32];
+        narrowon = facts && cg.spmdranges && unit < 64;
+        needs = 0;
+        vname.clear();
+        vdeclm.clear();
+        unimemo.clear();
+        specmask.clear();
+        ctl.clear();
+        auto w = cat("GS_VW(", U, ")");
+        auto more = [&](const string &n) {
+            if (IntBits(ct->intstorage) < 64) return cat("(int64_t)", hiv, " - (int64_t)", counter, " >= ", n);
+            if (fromzero && !IsUnsigned(ct->intstorage)) return cat(hiv, " - ", counter, " >= ", n);
+            return cat(counter, " < ", hiv, " && (uint64_t)", hiv, " - (uint64_t)", counter, " >= (uint64_t)", n);
+        };
+        if (reds.empty()) {
+            L("for (; ", more(w), "; ", counter, " += ", w, ") {");
+            cg.ind++;
+            Iterations(counter);
+            cg.ind--;
+            L("}");
+            return;
+        }
+        auto blocked = loop->HasFloatReduction();
+        auto flt = [&](size_t i) { return reds[i].first->type->kind == TY_FLT; };
+        auto rows = cat("(GS_RED_LANES / ", w, ")");
+        auto identity = [&](size_t i) {
+            auto [d, op] = reds[i];
+            return ToVec({ SU, cg.ReduceIdentity(op, d->type), d->type }, d->type);
+        };
+        auto lanes = [&](const char *op, size_t i, const string &part, const string &v = {}) {
+            return cat(op, "(", TN(reds[i].first->type), ", ", U, ", ", flt(i) ? "gs_lane" : "gs_ints", i,
+                       part.empty() ? "" : cat(" + ", part, " * ", w), v.empty() ? "" : ", ", v, ")");
+        };
+        L("if (", more(w), ") {");
+        cg.ind++;
+        vector<string> acc, parts;
+        for (size_t i = 0; i < reds.size(); i++) {
+            auto t = reds[i].first->type;
+            acc.push_back(cg.Unique2(cat(cg.Sanitize(reds[i].first->name), "_v")));
+            parts.push_back(flt(i) ? cg.Unique2(cat(acc[i], "s")) : string());
+            if (!flt(i)) {
+                L(VT(t), " ", acc[i], " = ", blocked ? lanes("gs_vload", i, "") : identity(i), ";");
+                continue;
+            }
+            auto j = cg.T();
+            L(VT(t), " ", parts[i], "[", rows, "];");
+            L("for (int ", j, " = 0; ", j, " < ", rows, "; ", j, "++) ", parts[i], "[", j, "] = ", identity(i), ";");
+        }
+        // A short body several times over, each copy with accumulators of its
+        // own: one accumulation waits for the last, and more run at once than
+        // one variable's. A float's copies are the parts of a row.
+        if (auto copies = Copies(); copies > 1) {
+            if (blocked) copies = MAXPARTS;
+            auto step = blocked ? string("GS_RED_LANES") : cat(copies, " * ", w);
+            auto when = [&](int c) { return cat("#if GS_RED_LANES / ", w, " > ", c); };
+            vector<vector<string>> names;
+            for (auto c = 0; c < copies; c++) {
+                names.push_back(acc);
+                if (c && blocked) L(when(c));
+                for (size_t i = 0; i < reds.size(); i++) {
+                    if (!flt(i) && !c) continue;
+                    names[(size_t)c][i] = cg.Unique2(cat(acc[i], c));
+                    L(VT(reds[i].first->type), " ", names[(size_t)c][i], " = ", identity(i), ";");
+                }
+                if (c && blocked) L("#endif");
+            }
+            L(blocked ? cat("if (!gs_short && ", rows, " <= ", copies, ") ") : string(),
+              "for (; ", more(step), "; ", counter, " += ", step, ") {");
+            cg.ind++;
+            for (auto c = 0; c < copies; c++) {
+                if (c && blocked) L(when(c));
+                for (size_t i = 0; i < reds.size(); i++) vname[reds[i].first] = { names[(size_t)c][i] };
+                auto at = counter;
+                if (c) {
+                    at = cg.T();
+                    auto cct = cg.CT(ct, false);
+                    L(cct, " ", at, " = (", cct, ")(", counter, " + ", c, " * ", w, ");");
+                }
+                Iterations(at);
+                if (c && blocked) L("#endif");
+            }
+            cg.ind--;
+            L("}");
+            for (auto c = 0; c < copies; c++) {
+                if (c && blocked) L(when(c));
+                for (size_t i = 0; i < reds.size(); i++) {
+                    auto &n = names[(size_t)c][i];
+                    if (flt(i)) L(parts[i], "[", c, "] = ", n, ";");
+                    else if (c) L(acc[i], " = ", FoldV(reds[i].second, reds[i].first->type, acc[i], n), ";");
+                }
+                if (c && blocked) L("#endif");
+            }
+        }
+        L("for (; ", more(w), "; ", counter, " += ", w, ") {");
+        cg.ind++;
+        auto part = cg.T();
+        if (blocked)
+            L("int ", part, " = (int)(((uint64_t)", counter, " - (uint64_t)", lov, ") / ", w, " % ", rows, ");");
+        for (size_t i = 0; i < reds.size(); i++) {
+            vname[reds[i].first] = { acc[i] };
+            if (!flt(i)) continue;
+            L(VT(reds[i].first->type), " ", acc[i], " = ", parts[i], "[", part, "];");
+            L("if (gs_short) ", acc[i], " = ", identity(i), ";");
+        }
+        Iterations(counter);
+        if (blocked) {
+            L("if (gs_short) {");
+            cg.ind++;
+            for (size_t i = 0; i < reds.size(); i++)
+                if (flt(i)) L(lanes("gs_vstore", i, "", acc[i]), ";");
+            cg.spmdtake(w);
+            cg.ind--;
+            L("} else {");
+            for (size_t i = 0; i < reds.size(); i++)
+                if (flt(i)) L("    ", parts[i], "[", part, "] = ", acc[i], ";");
+            L("}");
+        }
         cg.ind--;
         L("}");
+        for (size_t i = 0; i < reds.size(); i++) {
+            auto [d, op] = reds[i];
+            auto l = cg.T();
+            if (flt(i)) {
+                L("for (int ", l, " = 0; ", l, " < ", rows, "; ", l, "++) ",
+                  lanes("gs_vstore", i, l, cat(parts[i], "[", l, "]")), ";");
+            } else if (blocked) {
+                L(lanes("gs_vstore", i, "", acc[i]), ";");
+            } else {
+                auto loc = cg.VarLoc(d).s;
+                auto dct = cg.CT(d->type);
+                L("for (int ", l, " = 0; ", l, " < ", w, "; ", l, "++) ", loc, " = (", dct, ")(",
+                  cg.ReduceFold(op, d->type, loc, Get(d->type, acc[i], l), loop->line), ");");
+            }
+        }
+        cg.ind--;
+        L("}");
+        cg.fvptr = fvptr;
+    }
+
+    // ------------------------------------------------------------------
+    // A loop with a reduction, once classified: whether its lanes pay.
+
+    // Code without a loop or a jump in it, or a call the lanes make one by
+    // one: what a C compiler can vectorize too.
+    bool Straight(Node *n) {
+        if (!n) return true;
+        if (IsLoop(n) || perlane.count(n) || n->nkind == NK_Break || n->nkind == NK_Continue ||
+            n->nkind == NK_Return)
+            return false;
+        if (auto c = Is<Call>(n); c && LaneFnOf(c) == LF_CALL) return false;
+        auto ok = true;
+        RunChildren(n, [&](Node *ch) { ok = ok && Straight(ch); });
+        return ok;
+    }
+    // How many times over Emit writes a short body, each with accumulators
+    // of its own: until those fill four registers, at the widest type in it.
+    static constexpr int SHORTCOST = 16;
+    int Copies() {
+        if (!Straight(loop->body) || Cost(loop->body) > SHORTCOST) return 1;
+        return std::max(1, 4 * unit / std::max(maxbits, unit));
+    }
+    // A table lookup with next to nothing done to what it reads: a gather is
+    // slower than a load per lane, and the lanes have no work to win it back.
+    bool MostlyLookups() {
+        auto lookups = 0, ops = 0;
+        auto plain = true;
+        function<void(Node *)> walk = [&](Node *n) {
+            if (!n) return;
+            if (auto ix = Is<Index>(n)) {
+                if (!UniTree(ix->idx) && !(ShapeOf(ix->idx) == SL && Stride(ix->idx) == 1)) lookups++;
+            } else if (n->nkind == NK_IfExpr) {
+                plain = false;
+            } else if (n->nkind == NK_Binary || n->nkind == NK_Unary || n->nkind == NK_Assign ||
+                       n->nkind == NK_IncDec || n->nkind == NK_Call) {
+                ops++;
+            }
+            RunChildren(n, walk);
+        };
+        walk(loop->body);
+        return lookups && plain && ops <= 2 * lookups;
+    }
+    // Whether no statement of the body runs in lanes but one by one.
+    bool AllPerLane() {
+        auto b = loop->body;
+        if (b->tail && !perlane.count(b->tail)) return false;
+        return (b->tail || !b->stmts.empty()) &&
+               std::all_of(b->stmts.begin(), b->stmts.end(), [&](Node *n) { return perlane.count(n) != 0; });
+    }
+    // The preprocessor's condition for the lanes, by what was measured
+    // (bench/spmd/REDUCTIONS.md); "" where they never pay, `note` saying why.
+    // Without them the loop is the C compiler's to vectorize.
+    string When(string &note) {
+        if (loop->reductions.empty() || cg.spmdsums) return "GS_SPMD";
+        if (AllPerLane()) {
+            note = "a reduction whose every statement would run lane by lane";
+            return "";
+        }
+        // A float's fixed order (§11.3) is one no C compiler vectorizes well.
+        // Two lanes, which are an f64's in 128 bits, are too few, and so are
+        // four with a lookup in each.
+        if (loop->HasFloatReduction()) {
+            if (unit < 64 && !MostlyLookups()) return "GS_SPMD";
+            note = "lanes from AVX2 up";
+            return "GS_SPMD && GS_VBITS >= 256";
+        }
+        if (!Straight(loop->body)) {
+            note = "lanes from AVX2 up";
+            return "GS_SPMD && GS_VBITS >= 256";
+        }
+        if (MostlyLookups()) {
+            note = "a reduction of table lookups with little else to do, faster one by one";
+            return "";
+        }
+        note = "lanes from AVX2 up, but not under clang, whose own vectors are as fast here";
+        return "GS_SPMD && GS_VBITS >= 256 && !GS_SPMD_CLANG";
     }
 };
 
@@ -3795,22 +4100,21 @@ inline void CodeGen::SpmdNote(const ForLoop *f, const string &msg) {
 // A `simd for` over a range, a count or a sequence (`seq`, its elements),
 // lowered where the body allows it: under GS_SPMD the counter and the vector
 // loop over whole vectors of iterations, and then the scalar loop, which
-// `scalar` emits from the head it is given. With the lane layer that loop
+// `scalar` emits from the head it is given and the preprocessor condition the
+// lanes run under (Spmd::When). With the lane layer that loop
 // runs the iterations left over, from where the counter stands; without it
 // (MSVC, TinyCC, a debug build) it is the loop as it has always been
 // written, counter and pragma included, which is the form MSVC's vectorizer
-// takes. False, and nothing emitted, where the loop is not lowered.
-inline bool CodeGen::SpmdLoop(ForLoop *f, TypeExpr *ct, const string &ctr, const string &lov,
+// takes. The result is that condition, or "" and nothing emitted where the
+// loop is not lowered. It is the loop's own: a marked loop in the body has
+// another.
+inline string CodeGen::SpmdLoop(ForLoop *f, TypeExpr *ct, const string &ctr, const string &lov,
                               const string &hiv, bool fromzero,
-                              const function<void(const string &)> &scalar, const ArrView *seq) {
-    if (!spmdon) return false;
+                              const function<void(const string &, const string &)> &scalar, const ArrView *seq) {
+    if (!spmdon) return {};
     if (linedirs) {
         SpmdNote(f, "not lowered: built for a debugger");
-        return false;
-    }
-    if (!f->reductions.empty()) {
-        SpmdNote(f, cat("not lowered: a reduction (line ", f->line.line, ")"));
-        return false;
+        return {};
     }
     Spmd s(*this, f);
     if (seq) {
@@ -3819,16 +4123,17 @@ inline bool CodeGen::SpmdLoop(ForLoop *f, TypeExpr *ct, const string &ctr, const
         if (!IsFix(seq->elem) || (!f->byref && !s.Low(seq->elem))) {
             SpmdNote(f, cat("not lowered: elements that are neither numbers, bools nor structs of "
                             "them (line ", f->line.line, ")"));
-            return false;
+            return {};
         }
         s.seqelem = seq->elem;
         if (f->byref) s.elemref = f->vdef;
         s.Promote();
     }
     if (auto lf = ast.lanefacts.find(f); lf != ast.lanefacts.end()) s.facts = &lf->second;
+    s.FindAccumulated();
     if (!s.Classify()) {
         SpmdNote(f, cat("not lowered: ", s.why, " (line ", s.whyline.line, ")"));
-        return false;
+        return {};
     }
     vector<const Node *> lanestmts = s.perlaneorder;
     // What the loop may assume of values it tests on entry, where any 64-bit
@@ -3842,13 +4147,20 @@ inline bool CodeGen::SpmdLoop(ForLoop *f, TypeExpr *ct, const string &ctr, const
             s.Classify();
         }
     }
+    string note;
+    auto when = s.When(note);
+    if (when.empty()) {
+        SpmdNote(f, cat("not lowered: ", note, " (line ", f->line.line, ")"));
+        return {};
+    }
     SpmdNote(f, cat("lowered, unit ", s.unit));
+    if (!note.empty()) SpmdNote(f, cat("a reduction: ", note));
     for (auto n : lanestmts)
         SpmdNote(f, cat("lane by lane (line ", n->line.line, "): ", s.perlane[n].why, " (line ",
                         s.perlane[n].line.line, ")"));
     L("{");
     ind++;
-    L("#if GS_SPMD");
+    L("#if ", when);
     auto hi = hiv;
     if (seq) {
         // The elements stay where they are and as many as they are: a marked
@@ -3885,7 +4197,7 @@ inline bool CodeGen::SpmdLoop(ForLoop *f, TypeExpr *ct, const string &ctr, const
                 // The body's C names are this emission's own.
                 NameScope first(*this);
                 ind++;
-                s.Emit(ct, ctr, hi, fromzero);
+                s.Emit(ct, ctr, lov, hi, fromzero);
                 ind--;
             }
             if (auto tested = s.needs) {
@@ -3896,12 +4208,16 @@ inline bool CodeGen::SpmdLoop(ForLoop *f, TypeExpr *ct, const string &ctr, const
                                 "loop with those values in 64-bit lanes"));
                 s.assume = false;
                 s.quiet = true;
+                [[maybe_unused]] auto unit = s.unit;
                 s.Classify();
+                // Only one of the two can find a whole vector left, so only
+                // one hands over a float reduction's lanes.
+                assert(!f->HasFloatReduction() || s.unit == unit);
                 NameScope second(*this);
-                s.Emit(ct, ctr, hi, fromzero);
+                s.Emit(ct, ctr, lov, hi, fromzero);
             }
         } else {
-            s.Emit(ct, ctr, hi, fromzero);
+            s.Emit(ct, ctr, lov, hi, fromzero);
         }
         spmdbody = outer;
     }
@@ -3910,12 +4226,12 @@ inline bool CodeGen::SpmdLoop(ForLoop *f, TypeExpr *ct, const string &ctr, const
     // compiler to vectorize.
     auto pad = string((size_t)ind * 4, ' ');
     auto ict = seq ? string("int64_t") : CT(ct);
-    scalar(cat("#if GS_SPMD\n", pad, "GS_SPMD_REST\n", pad, "for (; ", ctr, " < ", hi, "; ", ctr,
+    scalar(cat("#if ", when, "\n", pad, "GS_SPMD_REST\n", pad, "for (; ", ctr, " < ", hi, "; ", ctr,
                "++) {\n", pad, "#else\n", pad, "GS_SIMD_LOOP\n", pad, "for (", ict, " ", ctr, " = ", lov,
-               "; ", ctr, " < ", seq ? cat("(", hiv, ")") : hiv, "; ", ctr, "++) {\n", pad, "#endif"));
+               "; ", ctr, " < ", seq ? cat("(", hiv, ")") : hiv, "; ", ctr, "++) {\n", pad, "#endif"), when);
     ind--;
     L("}");
-    return true;
+    return when;
 }
 
 }  // namespace goose

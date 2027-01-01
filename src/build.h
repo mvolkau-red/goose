@@ -1,4 +1,4 @@
-// Goose compiler — `goose build` (docs/design/packages.md §6): the C the
+// Goose compiler — `goose build` (docs/implementation.md §1): the C the
 // compiler wrote, the runtime object and the native modules' response files,
 // compiled and linked into an executable by the toolchain of toolchain.h.
 // Intermediates live under GOOSE_HOME; the executable lands beside the root
@@ -45,7 +45,7 @@ struct BuildOptions {
     bool wasm_tail_call = false; // CP-193a: opt-in --tail-call (-mtail-call on wasm32)
 
     bool HasCustomProfile() const {
-        return release || checked || !cpu.empty() || !lto.empty() || !pgo_gen.empty() || !pgo_use.empty() || !fp_contract.empty() || jcc_align || simdmin != 0 || wasm_tail_call;
+        return release || checked || !cpu.empty() || (!lto.empty() && lto != "off") || !pgo_gen.empty() || !pgo_use.empty() || !fp_contract.empty() || jcc_align || simdmin != 0 || wasm_tail_call;
     }
 };
 
@@ -115,12 +115,58 @@ struct Builder {
 
     bool IsGcc() const { return tc.style != "msvc" && (tc.name == "gcc" || tc.name == "cc"); }
     bool IsClangCl() const { return tc.style == "msvc" && tc.name == "clang-cl"; }
+    bool IsCppgm() const { return tc.name == "cppgm"; }
+
+    // True when a Windows gcc-style driver (e.g. clang targeting x86_64-pc-windows-msvc) links via lld-link / MSVC ABI.
+    bool IsWindowsMsvcAbi() const {
+        if (TargetOs() != "windows") return false;
+        if (tc.style == "msvc") return true;
+        if (tc.name == "zig" || opts.target.is_cross) return opts.target.abi == "msvc";
+        if (opts.dryrun) return false;
+        static mutex dm_mu;
+        static unordered_map<string, bool> dm_cache;
+        {
+            lock_guard<mutex> lk(dm_mu);
+            if (auto it = dm_cache.find(tc.id); it != dm_cache.end()) return it->second;
+        }
+        bool is_msvc = false;
+        auto dm_key = cas::KeyHex("dumpmachine1", tc.id);
+        string saved;
+        if (cas::Z3CacheEnabled() && cas::Get(dm_key, saved, "txt") && !saved.empty()) {
+            is_msvc = (saved[0] == '1');
+        } else {
+            auto probe = CcPrefix();
+            probe.push_back("-dumpmachine");
+            auto r = RunProcess(probe);
+            is_msvc = (r.output.find("msvc") != string::npos);
+            if (cas::Z3CacheEnabled()) cas::Put(dm_key, is_msvc ? "1" : "0", "txt");
+        }
+        lock_guard<mutex> lk(dm_mu);
+        dm_cache[tc.id] = is_msvc;
+        return is_msvc;
+    }
+
+    // Single Source of Truth for LTO mode (`""`, `"thin"`, or `"full"`):
+    // Auto-enables ThinLTO on `--release` (non-checked) with Clang / clang-cl when lld or Apple ld64
+    // is available; opt out cleanly with `--lto=off`.
+    string EffectiveLto() const {
+        if (opts.lto == "off" || opts.debug || opts.fast || opts.staticlib ||
+            !opts.pgo_gen.empty() || IsWasm() || tc.name == "tcc" ||
+            tc.name == "cppgm" || tc.name == "ftlc")
+            return "";
+        if (!opts.lto.empty()) return opts.lto;
+        if (opts.release && !opts.checked && (tc.name == "clang" || IsClangCl())) {
+            if (TargetOs() == "macos" || tc.has_lld) return "thin";
+        }
+        return "";
+    }
 
     string ProfileTag(bool include_pic = true) const {
         string tag = opts.debug ? "debug" : (opts.fast ? "fast" : (opts.checked ? "checked" : (opts.release ? "O3" : "release")));
         if (!opts.debug && !opts.fast) {
             if (!opts.cpu.empty()) Append(tag, "-cpu_", opts.cpu);
-            if (!opts.lto.empty()) Append(tag, "-lto_", opts.lto);
+            auto eff_lto = EffectiveLto();
+            if (!eff_lto.empty()) Append(tag, "-lto_", eff_lto);
             if (!opts.pgo_gen.empty()) Append(tag, "-pgog_", Hex8(opts.pgo_gen));
             if (!opts.pgo_use.empty())
                 Append(tag, "-pgou_", opts.pgo_use_hash.empty() ? Hex8(opts.pgo_use) : opts.pgo_use_hash);
@@ -135,7 +181,7 @@ struct Builder {
     }
 
     string NativeProfileSuffix() const {
-        if (!opts.HasCustomProfile() && !opts.shared && !opts.staticlib) return "";
+        if (!opts.HasCustomProfile() && !opts.shared && !opts.staticlib && EffectiveLto().empty()) return "";
         return cat("-", ProfileTag(true));
     }
 
@@ -144,18 +190,38 @@ struct Builder {
     // itself (main.cpp), never here.
     vector<string> CFlags(bool with_remarks = false) const {
         vector<string> f;
+        auto eff_lto = EffectiveLto();
+        if (IsCppgm()) {
+            // Hybrid opt-in cppgm shard compiler: minimal clean flags only (never -D__TINYC__, never PCH/LTO/GNU flags).
+            if (opts.debug) f = { "-O0", "-g" };
+            else if (opts.fast) f = { "-O0" };
+            else if (opts.release || opts.checked) f = { "-O3" };
+            else f = { "-O2" };
+            return f;
+        }
         if (tc.style == "msvc") {
-            f = { "/nologo" };
+            f = { "/nologo", "/Brepro" };
             if (opts.debug) f.push_back("/Od"), f.push_back("/Zi");
             else if (opts.fast) f.push_back("/Od");
             else if (opts.release || opts.checked) { f.push_back("/O2"); f.push_back("/Ob3"); }
             else f.push_back("/O2");
             if (!opts.debug && !opts.fast) {
+                if (opts.release) {
+                    f.push_back("/Gy");
+                    f.push_back("/Gw");
+                }
                 if (IsClangCl()) {
+                    f.push_back("/clang:-fno-math-errno");
+                    if (opts.release && TargetOs() != "wasi") {
+                        f.push_back("/clang:-falign-functions=32");
+                        f.push_back(TargetArch() == "aarch64" ? "/clang:-falign-loops=8" : "/clang:-falign-loops=32");
+                    }
                     if (!opts.cpu.empty())
                         f.push_back(cat(TargetArch() == "aarch64" ? "/clang:-mcpu=" : "/clang:-march=", opts.cpu));
-                    if (!opts.lto.empty())
-                        f.push_back(opts.lto == "thin" ? "-flto=thin" : "-flto");
+                    else if (TargetArch() == "x86_64" && opts.simdmin == 0)
+                        f.push_back("/clang:-march=x86-64-v2");
+                    if (!eff_lto.empty())
+                        f.push_back(eff_lto == "thin" ? "-flto=thin" : "-flto");
                     if (!opts.pgo_gen.empty())
                         f.push_back(cat("-fprofile-instr-generate=", opts.pgo_gen, "/goose_%p.profraw"));
                     else if (!opts.pgo_use.empty())
@@ -163,7 +229,7 @@ struct Builder {
                 } else {
                     if (!opts.cpu.empty() || !opts.pgo_gen.empty() || !opts.pgo_use.empty())
                         throw CompileError { "--cpu, --pgo-gen, and --pgo-use are not supported with MSVC cl.exe; use --cc clang-cl or --cc clang" };
-                    if (!opts.lto.empty()) f.push_back("/GL");
+                    if (!eff_lto.empty()) f.push_back("/GL");
                 }
             }
         } else if (opts.debug) {
@@ -172,10 +238,24 @@ struct Builder {
             f = { "-O0" };
         } else {
             f = { (opts.release || opts.checked) ? "-O3" : "-O2" };
-            if (opts.release && TargetOs() != "wasi" && tc.name != "tcc") {
-                if (IsGcc()) f.push_back("-falign-loops=32");
+            if (tc.name != "tcc" && tc.name != "ftlc") {
+                f.push_back("-fno-math-errno");
+                if (IsGcc()) f.push_back("-fno-trapping-math");
+            }
+            if (opts.release && TargetOs() != "wasi" && tc.name != "tcc" && tc.name != "ftlc") {
+                f.push_back(TargetArch() == "aarch64" ? "-falign-loops=8" : "-falign-loops=32");
                 f.push_back("-falign-functions=32");
                 if (TargetOs() == "linux") {
+                    f.push_back("-ffunction-sections");
+                    f.push_back("-fdata-sections");
+                    if (!opts.shared && !opts.staticlib) {
+                        f.push_back("-fno-plt");
+                        f.push_back("-fno-semantic-interposition");
+                        f.push_back("-fvisibility=hidden");
+                    }
+                } else if (TargetOs() == "macos") {
+                    if (!opts.shared && !opts.staticlib) f.push_back("-fvisibility=hidden");
+                } else if (TargetOs() == "windows" && !IsWindowsMsvcAbi()) {
                     f.push_back("-ffunction-sections");
                     f.push_back("-fdata-sections");
                 }
@@ -183,15 +263,15 @@ struct Builder {
             if (!IsWasm()) {
                 if (!opts.cpu.empty()) {
                     f.push_back(cat(TargetArch() == "aarch64" ? "-mcpu=" : "-march=", opts.cpu));
-                } else if (TargetArch() == "x86_64" && tc.name != "zig") {
+                } else if (TargetArch() == "x86_64" && tc.name != "tcc" && tc.name != "ftlc" && opts.simdmin == 0) {
                     bool hasarch = false;
                     for (auto &c : tc.cflags)
                         if (c.rfind("-march=", 0) == 0 || c.rfind("-mcpu=", 0) == 0) hasarch = true;
                     if (!hasarch) f.push_back("-march=x86-64-v2");
                 }
             }
-            if (!opts.lto.empty()) {
-                if (opts.lto == "thin") f.push_back(IsGcc() ? "-flto=auto" : "-flto=thin");
+            if (!eff_lto.empty()) {
+                if (eff_lto == "thin") f.push_back(IsGcc() ? "-flto=auto" : "-flto=thin");
                 else f.push_back(IsGcc() ? "-flto=auto" : "-flto");
             }
             if (!opts.pgo_gen.empty() || !opts.pgo_use.empty()) {
@@ -328,7 +408,7 @@ struct Builder {
         #if defined(_M_X64) || defined(__x86_64__)
             if (opts.simdmin < 1) return f;
             if (tc.name == "msvc") return { opts.simdmin >= 2 ? "/arch:AVX512" : "/arch:AVX2" };
-            vector<const char *> features = { "avx2", "fma", "bmi", "bmi2", "lzcnt", "popcnt" };
+            vector<const char *> features = { "avx2", "fma", "bmi", "bmi2", "lzcnt", "popcnt", "sse4.2", "pclmul" };
             if (opts.simdmin >= 2)
                 features.insert(features.end(),
                                 { "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl" });
@@ -392,6 +472,45 @@ struct Builder {
     // not make's rule: cl's, where clang-cl writes make's through /clang:.
     bool DepFileIsJson() const { return tc.style == "msvc" && tc.name != "clang-cl"; }
 
+    // 53C-ABI-REPRO-DETERMINISM: Remap host paths to canonical virtual roots so 2-dir builds
+    // produce bit-for-bit identical object files & executables across directories.
+    void AppendPrefixMap(vector<string> &argv, const string &from_dir, const string &to_prefix) const {
+        if (from_dir.empty() || tc.name == "tcc" || tc.name == "ftlc" || tc.name == "cppgm") return;
+        if (tc.style == "msvc" && !IsClangCl()) return;
+        string d = from_dir;
+        for (char &ch : d) if (ch == '\\') ch = '/';
+        while (d.size() > 1 && d.back() == '/') d.pop_back();
+        if (d.empty()) return;
+        if (IsClangCl()) argv.push_back(cat("/clang:-ffile-prefix-map=", d, "=", to_prefix));
+        else argv.push_back(cat("-ffile-prefix-map=", d, "=", to_prefix));
+    }
+
+    void AppendReproCompileFlags(vector<string> &argv, const string &src_file) const {
+        if (tc.name == "tcc" || tc.name == "ftlc" || tc.name == "cppgm") return;
+        if (tc.style == "msvc" && !IsClangCl()) return;
+        auto norm_dir = [](string d) -> string {
+            for (char &ch : d) if (ch == '\\') ch = '/';
+            while (d.size() > 1 && d.back() == '/') d.pop_back();
+            return d;
+        };
+        vector<pair<string, string>> maps;
+        if (!src_file.empty()) {
+            auto sdir = norm_dir(DirOf(src_file));
+            if (!sdir.empty()) maps.push_back({ std::move(sdir), "/goose-build" });
+        }
+        auto ghome = norm_dir(GooseHome());
+        if (!ghome.empty()) maps.push_back({ std::move(ghome), "/goose-home" });
+        std::error_code ec;
+        auto cwd = norm_dir(filesystem::current_path(ec).lexically_normal().generic_string());
+        if (!ec && !cwd.empty()) maps.push_back({ std::move(cwd), "/goose-src" });
+        // GCC evaluates -ffile-prefix-map LIFO (last flag wins); emit shortest/most-general
+        // prefixes first and longest/most-specific (e.g. build dir) last so both GCC & Clang match!
+        sort(maps.begin(), maps.end(), [](const auto &a, const auto &b) {
+            return a.first.size() < b.first.size();
+        });
+        for (const auto &m : maps) AppendPrefixMap(argv, m.first, m.second);
+    }
+
     // Compiles the C file `src` to the object `obj`, with `extra` flags
     // (a package's includes and defines) after the usual ones. With a
     // `depfile`, the compiler writes there the files it read besides `src`
@@ -404,6 +523,7 @@ struct Builder {
         bool emit_rmk = opts.opt_remarks && what.find("runtime") == string::npos;
         vector<string> argv = CcPrefix();
         for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
+        AppendReproCompileFlags(argv, src);
         for (auto &f : extra) argv.push_back(f);
         if (!depfile.empty()) {
             if (DepFileIsJson()) {
@@ -465,7 +585,7 @@ struct Builder {
         vector<string> all_objs = objects;
         if (!src.empty()) {
             auto main_obj = cat(builddir, "/", PathStem(outlib), tc.style == "msvc" ? ".obj" : ".o");
-            if (!CompileObject(src, main_obj, "compiling static library", logfile)) return false;
+            if (!CompileObject(src, main_obj, "compiling static library", logfile, SimdFlags())) return false;
             all_objs.push_back(main_obj);
         }
         auto has_file = [](const string &p) {
@@ -539,12 +659,13 @@ struct Builder {
             if (libtool.empty()) libtool = "lib";
             argv.push_back(libtool);
             argv.push_back("/nologo");
+            argv.push_back("/Brepro");
             argv.push_back(cat("/OUT:", outlib));
             for (auto &o : all_objs) argv.push_back(o);
         } else if (tc.name == "zig") {
             argv.push_back(tc.cc);
             argv.push_back("ar");
-            argv.push_back("rcs");
+            argv.push_back("rcsD");
             argv.push_back(outlib);
             for (auto &o : all_objs) argv.push_back(o);
         } else {
@@ -554,7 +675,7 @@ struct Builder {
             const char *ar_ext = "";
 #endif
             string ar;
-            if (!opts.lto.empty()) {
+            if (!EffectiveLto().empty()) {
                 if (IsGcc()) ar = FindOnPath("gcc-ar");
                 else {
                     auto cand = cat(DirOf(tc.cc), "llvm-ar", ar_ext);
@@ -574,7 +695,12 @@ struct Builder {
             }
             if (ar.empty()) ar = "ar";
             argv.push_back(ar);
-            argv.push_back("rcs");
+#ifdef __APPLE__
+            bool host_bsd_ar = ar.find("llvm-ar") == string::npos;
+            argv.push_back(host_bsd_ar ? "rcs" : "rcsD");
+#else
+            argv.push_back("rcsD");
+#endif
             argv.push_back(outlib);
             for (auto &o : all_objs) argv.push_back(o);
         }
@@ -591,7 +717,10 @@ struct Builder {
         bool emit_rmk = !src.empty() && opts.opt_remarks;
         vector<string> argv = CcPrefix();
         for (auto &f : CFlags(emit_rmk)) argv.push_back(f);
-        if (!src.empty()) for (auto &f : SimdFlags()) argv.push_back(f);
+        if (!src.empty()) {
+            AppendReproCompileFlags(argv, src);
+            for (auto &f : SimdFlags()) argv.push_back(f);
+        }
         auto norm_slashes = [](string s) {
             for (char &ch : s) if (ch == '\\') ch = '/';
             return s;
@@ -616,6 +745,12 @@ struct Builder {
                 for (auto &o : objects) argv.push_back(o);
             }
         };
+        auto eff_lto = EffectiveLto();
+        auto lto_cache = cat(GooseHome(), "/cas/thinlto");
+        if (eff_lto == "thin" && !opts.dryrun) {
+            std::error_code lec;
+            filesystem::create_directories(filesystem::path(lto_cache), lec);
+        }
         if (tc.style == "msvc") {
             if (opts.shared) argv.push_back("/LD");
             // clang-cl ignores cl's /F.
@@ -626,26 +761,77 @@ struct Builder {
             if (!src.empty()) argv.push_back(src);
             append_objects();
             for (auto &r : rsps) argv.push_back(cat("@", r));
-            if (IsClangCl() && !tc.ldflag.empty()) argv.push_back(tc.ldflag);
-            if (!opts.debug && !opts.fast && !opts.lto.empty()) {
-                if (IsClangCl()) {
-                    if (tc.ldflag.empty()) argv.push_back("-fuse-ld=lld");
-                } else {
-                    argv.push_back("/link");
-                    argv.push_back("/LTCG");
+            if (IsClangCl()) {
+                if (!eff_lto.empty()) argv.push_back("-fuse-ld=lld");
+                else if (!tc.ldflag.empty()) argv.push_back(tc.ldflag);
+                argv.push_back("/clang:-Wl,/Brepro");
+                if (opts.release && !opts.debug && !opts.fast) {
+                    argv.push_back("/clang:-Wl,/OPT:REF");
+                    argv.push_back("/clang:-Wl,/OPT:ICF");
                 }
+                if (eff_lto == "thin") {
+                    argv.push_back(cat("/clang:-Wl,/lldltocache:", lto_cache));
+                    argv.push_back("/clang:-Wl,/lldltocachepolicy:cache_size_bytes=536870912");
+                }
+            } else {
+                argv.push_back("/link");
+                argv.push_back("/Brepro");
+                if (opts.release && !opts.debug && !opts.fast) {
+                    argv.push_back("/OPT:REF");
+                    argv.push_back("/OPT:ICF");
+                }
+                if (!eff_lto.empty()) argv.push_back("/LTCG");
             }
         } else {
-            // GCC GIMPLE LTO and wild do not support cross-linker LTO bitcode; fall back to default linker.
-            if (!tc.ldflag.empty() && !(!opts.lto.empty() && (IsGcc() || tc.ldflag == "-fuse-ld=wild")))
-                argv.push_back(tc.ldflag);
+            // Select effective linker flag: ThinLTO requires ld.lld/lld-link on Linux/Windows (even if mold/wild won ldflag).
+            string use_ld = tc.ldflag;
+            if (!eff_lto.empty()) {
+                if (IsGcc() || use_ld == "-fuse-ld=wild") use_ld.clear();
+                if (eff_lto == "thin" && (tc.name == "clang") && tc.has_lld && TargetOs() != "macos")
+                    use_ld = "-fuse-ld=lld";
+            }
+            if (!use_ld.empty()) argv.push_back(use_ld);
             if (TargetOs() == "linux" && opts.fast) {
                 argv.push_back("-Wl,--no-eh-frame-hdr");
                 if (!opts.shared) argv.push_back("-no-pie");
             }
-            if (TargetOs() == "linux" && opts.release && !opts.debug && tc.name != "tcc") {
-                argv.push_back("-Wl,--gc-sections");
-                if (!opts.cert_json.empty()) argv.push_back("-Wl,-u,gfork_cert_section_data");
+            bool is_win_msvc = IsWindowsMsvcAbi();
+            if (tc.name != "tcc" && tc.name != "ftlc") {
+                if (TargetOs() == "linux") argv.push_back("-Wl,--build-id=none");
+                else if (TargetOs() == "macos") argv.push_back("-Wl,-no_uuid");
+                else if (TargetOs() == "windows")
+                    argv.push_back(is_win_msvc ? "-Wl,/Brepro" : "-Wl,--no-insert-timestamp");
+            }
+            if (opts.release && !opts.debug && tc.name != "tcc" && tc.name != "ftlc") {
+                if (TargetOs() == "linux") {
+                    argv.push_back("-Wl,--gc-sections");
+                    if (use_ld == "-fuse-ld=lld" || use_ld == "-fuse-ld=mold")
+                        argv.push_back("-Wl,--icf=safe");
+                    if (!opts.cert_json.empty()) argv.push_back("-Wl,-u,gfork_cert_section_data");
+                } else if (TargetOs() == "macos") {
+                    argv.push_back("-Wl,-dead_strip");
+                    if (!opts.cert_json.empty()) argv.push_back("-Wl,-u,_gfork_cert_section_data");
+                } else if (TargetOs() == "windows") {
+                    if (is_win_msvc) {
+                        argv.push_back("-Wl,/OPT:REF");
+                        argv.push_back("-Wl,/OPT:ICF");
+                    } else {
+                        argv.push_back("-Wl,--gc-sections");
+                        if (use_ld == "-fuse-ld=lld") argv.push_back("-Wl,--icf=safe");
+                        if (!opts.cert_json.empty()) argv.push_back("-Wl,-u,gfork_cert_section_data");
+                    }
+                }
+            }
+            if (eff_lto == "thin") {
+                if (TargetOs() == "macos") {
+                    argv.push_back(cat("-Wl,-cache_path_lto,", lto_cache));
+                } else if (TargetOs() == "windows" && is_win_msvc && use_ld == "-fuse-ld=lld") {
+                    argv.push_back(cat("-Wl,/lldltocache:", lto_cache));
+                    argv.push_back("-Wl,/lldltocachepolicy:cache_size_bytes=536870912");
+                } else if (use_ld == "-fuse-ld=lld") {
+                    argv.push_back(cat("-Wl,--thinlto-cache-dir=", lto_cache));
+                    argv.push_back("-Wl,--thinlto-cache-policy=cache_size_bytes=536870912");
+                }
             }
             if (IsWasm()) {
                 // Raise C shadow stack to 1 MiB (and place below .data/.bss on toolchains supporting --stack-first).
@@ -670,40 +856,7 @@ struct Builder {
                 }
             } else {
                 if (TargetOs() == "windows") {
-                    if (tc.name == "zig" || opts.target.is_cross) {
-                        argv.push_back(opts.target.abi == "msvc"
-                                           ? "-Wl,/STACK:67108864"
-                                           : "-Wl,--stack,67108864");
-                    } else if (opts.dryrun) {
-                        argv.push_back("-Wl,--stack,67108864");
-                    } else {
-                        static mutex dm_mu;
-                        static unordered_map<string, bool> dm_cache;
-                        bool is_msvc = false, hit = false;
-                        {
-                            lock_guard<mutex> lk(dm_mu);
-                            if (auto it = dm_cache.find(tc.id); it != dm_cache.end()) {
-                                is_msvc = it->second;
-                                hit = true;
-                            }
-                        }
-                        if (!hit) {
-                            auto dm_key = cas::KeyHex("dumpmachine1", tc.id);
-                            string saved;
-                            if (cas::Z3CacheEnabled() && cas::Get(dm_key, saved, "txt") && !saved.empty()) {
-                                is_msvc = (saved[0] == '1');
-                            } else {
-                                auto probe = CcPrefix();
-                                probe.push_back("-dumpmachine");
-                                auto r = RunProcess(probe);
-                                is_msvc = (r.output.find("msvc") != string::npos);
-                                if (cas::Z3CacheEnabled()) cas::Put(dm_key, is_msvc ? "1" : "0", "txt");
-                            }
-                            lock_guard<mutex> lk(dm_mu);
-                            dm_cache[tc.id] = is_msvc;
-                        }
-                        argv.push_back(is_msvc ? "-Wl,/STACK:67108864" : "-Wl,--stack,67108864");
-                    }
+                    argv.push_back(is_win_msvc ? "-Wl,/STACK:67108864" : "-Wl,--stack,67108864");
                 } else if (TargetOs() == "macos") {
                     argv.push_back("-Wl,-stack_size,0x4000000");
                 }
@@ -833,47 +986,106 @@ inline string TccRuntimeObject(const string &tcc_libpath, bool debug, string *er
 // Reuses any already-built native-host ELF runtime object for this Goose version
 // on Linux so `goose build --fast` avoids spawning `cc --version` when cached.
 inline string FindCachedLinuxRuntimeObject(bool debug) {
-    auto root = cat(GooseHome(), "/build/runtime/", RuntimeVersion());
-    std::error_code ec;
-    if (!filesystem::is_directory(filesystem::path(root), ec)) return "";
-    string suffix = debug ? "-debug" : "-release";
 #if defined(__x86_64__)
     constexpr uint16_t kHostMachine = 62;   // EM_X86_64
 #elif defined(__aarch64__)
     constexpr uint16_t kHostMachine = 183;  // EM_AARCH64
+#elif defined(__riscv) && __riscv_xlen == 64
+    constexpr uint16_t kHostMachine = 243;  // EM_RISCV
 #else
-    constexpr uint16_t kHostMachine = 0;
+    return "";
 #endif
+    auto root = cat(GooseHome(), "/build/runtime/", RuntimeVersion());
+    std::error_code ec;
+    if (!filesystem::is_directory(filesystem::path(root), ec)) return "";
     auto is_native_elf = [&](const string &p) -> bool {
         FILE *f = fopen(p.c_str(), "rb");
         if (!f) return false;
         unsigned char hdr[20] = {};
         bool ok = fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
                   hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
-                  hdr[4] == 2 && hdr[5] == 1;   // ELFCLASS64, ELFDATA2LSB
+                  hdr[4] == 2 && hdr[5] == 1 &&         // ELFCLASS64, ELFDATA2LSB
+                  hdr[16] == 1 && hdr[17] == 0;         // ET_REL
         fclose(f);
         if (!ok) return false;
         uint16_t mach = (uint16_t)(hdr[18] | ((uint16_t)hdr[19] << 8));
-        return kHostMachine == 0 || mach == kHostMachine;
+        return mach == kHostMachine;
     };
+    auto has_suffix = [](const string &s, string_view suf) {
+        return s.size() > suf.size() &&
+               s.compare(s.size() - suf.size(), suf.size(), suf.data(), suf.size()) == 0;
+    };
+    string fallback;
     for (auto &ent : filesystem::directory_iterator(filesystem::path(root), ec)) {
         if (!ent.is_directory(ec)) continue;
         auto name = ent.path().filename().string();
-        if (name.size() > suffix.size() &&
-            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 &&
-            name.rfind("tcc-", 0) != 0) {
-            auto cand = cat(ent.path().string(), "/goose_runtime.o");
-            if (is_native_elf(cand)) return cand;
-        }
+        if (name.rfind("tcc-", 0) == 0) continue;
+        #ifdef __GLIBC__
+            if (name.find("-musl") != string::npos || name.find("-android") != string::npos) continue;
+        #else
+            if (name.find("-gnu") != string::npos || name.find("-android") != string::npos) continue;
+        #endif
+        bool preferred = debug ? has_suffix(name, "-debug") : has_suffix(name, "-O3");
+        bool secondary = !debug && fallback.empty() && has_suffix(name, "-release");
+        if (!preferred && !secondary) continue;
+        auto cand = cat(ent.path().string(), "/goose_runtime.o");
+        if (!is_native_elf(cand)) continue;
+        if (preferred) return cand;
+        fallback = std::move(cand);
     }
-    return "";
+    return fallback;
 }
 
 struct BuildTimings {
+    double rt_ms = 0;
     double hash_ms = 0;
     double compile_ms = 0;
     double link_ms = 0;
 };
+
+// Worker count bounded by optional `GOOSE_JOBS` env var (always in [1, task_count]).
+inline unsigned EffectiveJobs(size_t task_count) {
+    unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    if (auto env = getenv("GOOSE_JOBS"); env && *env) {
+        char *end = nullptr;
+        long v = strtol(env, &end, 10);
+        if (end && *end == '\0' && v >= 1) {
+            if ((unsigned long)v < (unsigned long)hw) hw = (unsigned)v;
+        }
+    }
+    return (unsigned)std::min<size_t>(hw, std::max<size_t>(1, task_count));
+}
+
+// Luce-style 6-section hash snapshot of `gs_shard_common.h` for rebuild-cause diagnostics.
+inline vector<pair<string, string>> HashCommonSections(string_view common_h) {
+    size_t p_types = common_h.find("/* ---- types ---- */");
+    size_t p_data  = common_h.find("/* ---- data decls ---- */");
+    size_t p_ext   = common_h.find("/* ---- extern prototypes ---- */");
+    size_t p_proto = common_h.find("/* ---- prototypes ---- */");
+    size_t n = common_h.size();
+    auto clamp_end = [&](size_t s, size_t e) { return e == string_view::npos ? n : (e < s ? s : e); };
+    size_t s_types = p_types == string_view::npos ? n : p_types;
+    size_t s_data  = p_data  == string_view::npos ? n : p_data;
+    size_t s_ext   = p_ext   == string_view::npos ? n : p_ext;
+    size_t s_proto = p_proto == string_view::npos ? n : p_proto;
+    size_t s_rtext = s_ext;
+    if (s_data < s_ext) {
+        size_t rt_pos = common_h.find("/* Goose runtime", s_data);
+        if (rt_pos != string_view::npos && rt_pos < s_ext) s_rtext = rt_pos;
+    }
+    auto slice = [&](size_t a, size_t b) {
+        a = std::min(a, n); b = std::min(b, n);
+        return a < b ? common_h.substr(a, b - a) : string_view();
+    };
+    return {
+        { "preamble",    Blake3::HashHex(slice(0, clamp_end(0, s_types))) },
+        { "types",       Blake3::HashHex(slice(s_types, clamp_end(s_types, s_data))) },
+        { "data",        Blake3::HashHex(slice(s_data, clamp_end(s_data, s_rtext))) },
+        { "runtime_ext", Blake3::HashHex(slice(s_rtext, clamp_end(s_rtext, s_ext))) },
+        { "externs",     Blake3::HashHex(slice(s_ext, clamp_end(s_ext, s_proto))) },
+        { "protos",      Blake3::HashHex(slice(s_proto, n)) },
+    };
+}
 
 // Single source of truth for whether `--fast` sharded builds compile shard `.o`
 // files via in-process TinyCC (`TCC_OUTPUT_OBJ`) and link directly via `TCC_OUTPUT_EXE`
@@ -908,6 +1120,21 @@ struct ResidentLinkInfo {
     Toolchain tc;
     BuildOptions opts;
 };
+
+inline bool ResolveCppgmHostToolchain(const BuildOptions &opts, Toolchain &host_tc,
+                                      BuildOptions &host_opts, FILE *msgs,
+                                      const char *ctx = "host C compiler/linker (clang/gcc/cc)") {
+    string hwhy;
+    if (!FindToolchain("", host_tc, hwhy, false, &opts.target, /*skip_env=*/true)) {
+        fprintf(msgs, "error: --cc cppgm requires a %s: %s\n", ctx, hwhy.c_str());
+        return false;
+    }
+    host_opts = opts;
+    host_opts.fast = false;
+    host_opts.release = !opts.debug;
+    host_opts.lto = "off";
+    return true;
+}
 
 inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &sp,
                                   const string &builddir, Toolchain &tc,
@@ -948,8 +1175,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
         };
         if (jobs.size() >= 8) {
             atomic<size_t> hi { 0 };
-            unsigned nh = std::min<unsigned>(std::max(1u, std::thread::hardware_concurrency()),
-                                             (unsigned)jobs.size());
+            unsigned nh = EffectiveJobs(jobs.size());
             vector<std::thread> hpool;
             hpool.reserve(nh);
             for (unsigned t = 0; t < nh; t++)
@@ -971,6 +1197,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
 
     // Fast in-process libtcc shard compile + cache + link path (Linux ELF & Windows PE32+).
     if (use_tcc_obj) {
+        auto t_rt0 = chrono::steady_clock::now();
         string rtobj, rt_err;
         #ifdef _WIN32
             rtobj = TccRuntimeObject(tcc_libpath, opts.debug, &rt_err);
@@ -978,15 +1205,22 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
             rtobj = FindCachedLinuxRuntimeObject(opts.debug);
             if (rtobj.empty()) {
                 if (!ensure_tc()) return 1;
-                // CP-151: Compile the cached Linux `--fast` runtime at `-O3` (`fast=false, release=!debug`)
-                // so TinyCC `--fast` links full-speed AVX2 `GS_API` kernels with zero warm-rebuild cost.
-                BuildOptions rt_opts = opts;
-                rt_opts.fast = false;
+                // CP-151: Compile the cached Linux `--fast` runtime at `-O3` (`lto=off`, `release=!debug`)
+                // so TinyCC `--fast` links full-speed native ELF AVX2 `GS_API` kernels with zero warm-rebuild cost.
+                BuildOptions rt_opts;
+                rt_opts.debug = opts.debug;
+                rt_opts.verbose = opts.verbose;
+                rt_opts.dryrun = opts.dryrun;
+                rt_opts.target = opts.target;
                 rt_opts.release = !opts.debug;
+                rt_opts.lto = "off";
                 Builder b { tc, rt_opts, msgs };
                 rtobj = RuntimeObject(b);
             }
         #endif
+        if (timings)
+            timings->rt_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_rt0).count();
+        t_hash0 = chrono::steady_clock::now();
         if (rtobj.empty() && opts.verbose && !rt_err.empty())
             ProgressPrint(cat("libtcc runtime fallback: ", rt_err));
         if (!rtobj.empty()) {
@@ -995,6 +1229,9 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
             vector<ShardJob> jobs;
             vector<size_t> missing;
             prepare_shards(cfgtag, "o", cachebase, common_hash, jobs, missing);
+            std::sort(missing.begin(), missing.end(), [&](size_t a, size_t b_idx) {
+                return jobs[a].body.size() > jobs[b_idx].body.size();
+            });
             if (timings)
                 timings->hash_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_hash0).count();
 
@@ -1259,27 +1496,81 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     }
 
     if (!ensure_tc()) return 1;
+    // Hybrid Sharded `--cc cppgm`: host C compiler builds the cached `-O3` AVX2 runtime object
+    // and links the final executable; `cppgm` compiles Goose shards in parallel into BLAKE3 CAS!
+    Toolchain host_tc = tc;
+    BuildOptions host_opts = opts;
+    if (tc.name == "cppgm") {
+        if (!ResolveCppgmHostToolchain(opts, host_tc, host_opts, msgs)) return 1;
+    }
     Builder b { tc, opts, msgs };
-    auto rtobj = RuntimeObject(b);
+    Builder host_b { host_tc, host_opts, msgs };
+    auto t_rt0 = chrono::steady_clock::now();
+    auto rtobj = RuntimeObject(tc.name == "cppgm" ? host_b : b);
+    if (timings)
+        timings->rt_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_rt0).count();
     if (rtobj.empty()) return 1;
+    t_hash0 = chrono::steady_clock::now();
 
     auto objext = tc.style == "msvc" ? "obj" : "o";
-    string cfgtag = cat(tc.id, "-", b.ProfileTag());
+    string cfgtag = cat(tc.id, "-", b.ProfileTag(), "-s", opts.simdmin);
     string cachebase, common_hash;
     vector<ShardJob> jobs;
     vector<size_t> missing;
     prepare_shards(cfgtag, objext, cachebase, common_hash, jobs, missing);
+    // LPT (`largest_first`) shard scheduling cuts straggler tail latency across CPU cores.
+    std::sort(missing.begin(), missing.end(), [&](size_t a, size_t b_idx) {
+        return jobs[a].body.size() > jobs[b_idx].body.size();
+    });
 
-    // Write gs_shard_common.h only when its content changes (avoids gratuitous mtime churn
-    // and never collides with a user header named common.h).
+    // Write gs_shard_common.h (guarded with `#ifndef GS_SHARD_COMMON_H` so PCH/GCH and
+    // `#include "gs_shard_common.h"` interoperate cleanly across immutable CAS headers)
+    // only when its content changes, plus optional Luce-style 6-section rebuild diagnostics.
     auto common_path = cat(builddir, "/gs_shard_common.h");
     auto common_hash_path = cat(builddir, "/gs_shard_common.hash");
+    auto common_sec_path = cat(builddir, "/gs_shard_common.sections");
+    auto common_guarded = cat("#ifndef GS_SHARD_COMMON_H\n#define GS_SHARD_COMMON_H\n",
+                              sp.common_h, "\n#endif\n");
+    bool explain_rebuild = opts.verbose || (getenv("GOOSE_EXPLAIN_REBUILD") && *getenv("GOOSE_EXPLAIN_REBUILD") == '1');
+    bool common_changed = false;
     {
         string prev;
-        if (!LoadFile(common_hash_path, prev) || prev != common_hash) {
-            if (!WriteFileAtomic(common_path, sp.common_h))
+        if (!LoadFile(common_hash_path, prev) || prev != common_hash || !PathExists(common_path)) {
+            common_changed = !prev.empty();
+            if (!WriteFileAtomic(common_path, common_guarded))
                 throw CompileError { cat("cannot write ", common_path) };
             WriteFileAtomic(common_hash_path, common_hash);
+        }
+    }
+    if (explain_rebuild) {
+        auto cur_secs = HashCommonSections(sp.common_h);
+        string cur_txt;
+        for (auto &[sn, sh] : cur_secs) Append(cur_txt, sn, "=", sh, "\n");
+        string prev_txt;
+        bool had_prev = LoadFile(common_sec_path, prev_txt);
+        WriteFileAtomic(common_sec_path, cur_txt);
+        if (!missing.empty()) {
+            if (common_changed && had_prev) {
+                string changed_names;
+                for (auto &[sn, sh] : cur_secs) {
+                    auto pat = cat(sn, "=", sh, "\n");
+                    if (prev_txt.find(pat) == string::npos) {
+                        if (!changed_names.empty()) changed_names += ", ";
+                        changed_names += sn;
+                    }
+                }
+                if (!changed_names.empty())
+                    fprintf(msgs, "rebuild-cause: common_h changed [%s]\n", changed_names.c_str());
+            } else if (!common_changed) {
+                string stems;
+                size_t cap = std::min<size_t>(missing.size(), 6);
+                for (size_t i = 0; i < cap; i++) {
+                    if (i > 0) stems += ", ";
+                    stems += jobs[missing[i]].stem;
+                }
+                if (missing.size() > cap) Append(stems, " (+", missing.size() - cap, " more)");
+                fprintf(msgs, "rebuild-cause: shard body changed: %s\n", stems.c_str());
+            }
         }
     }
     if (timings)
@@ -1293,12 +1584,100 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     if (!missing.empty()) {
         std::error_code ec;
         filesystem::create_directories(filesystem::path(cachebase), ec);
-        // Parallel compilation across CPU cores via the system C compiler.
+
+        // CAS-cached `gs_shard_common.h.pch` for Clang / GCC when >= 4 non-main shards need compiling.
+        // Note: `j.is_main` defines `GS_MAIN_TU 1` before including `gs_shard_common.h`, so PCH is
+        // passed ONLY to `!j.is_main` shards!
+        size_t non_main_missing = 0;
+        for (size_t idx : missing) if (!jobs[idx].is_main) non_main_missing++;
+        vector<string> pch_extra;
+        bool use_pch = non_main_missing >= 4 && !opts.dryrun && !opts.opt_remarks &&
+                       tc.style == "cc" && (tc.name == "clang" || tc.name == "gcc") &&
+                       cas::Z3CacheEnabled();
+        if (use_pch) {
+            // Materialize an immutable write-once CAS header so Clang/GCC PCH metadata
+            // (which embeds the source header path + mtime) stays valid across edit+revert
+            // cycles and cross-worktree builds.
+            auto pch_hdr = cas::ObjectPath(cas::KeyHex("pchh1", common_guarded), "h");
+            if (!PathExists(pch_hdr)) {
+                filesystem::create_directories(filesystem::path(pch_hdr).parent_path(), ec);
+                auto tmp_hdr = cat(pch_hdr, ".", nonce, ".tmp.h");
+                if (WriteFileChecked(tmp_hdr, common_guarded)) {
+                    if (!cas::PublishFile(tmp_hdr, pch_hdr))
+                        filesystem::remove(filesystem::path(tmp_hdr), ec);
+                } else {
+                    filesystem::remove(filesystem::path(tmp_hdr), ec);
+                }
+            }
+            if (tc.name == "clang" && PathExists(pch_hdr)) {
+                auto pch_path = cas::ObjectPath(cas::KeyHex3("pch2", cfgtag, pch_hdr, common_guarded), "pch");
+                if (!PathExists(pch_path)) {
+                    filesystem::create_directories(filesystem::path(pch_path).parent_path(), ec);
+                    auto tmp_pch = cat(pch_path, ".", nonce, ".tmp.pch");
+                    vector<string> pa = b.CcPrefix();
+                    for (auto &fl : b.CFlags(false)) pa.push_back(fl);
+                    for (auto &fl : b.SimdFlags()) pa.push_back(fl);
+                    pa.push_back("-x");
+                    pa.push_back("c-header");
+                    pa.push_back(pch_hdr);
+                    pa.push_back("-o");
+                    pa.push_back(tmp_pch);
+                    if (b.Run(pa, "building shard PCH", cat(builddir, "/pch.log"), false)) {
+                        if (!cas::PublishFile(tmp_pch, pch_path))
+                            filesystem::remove(filesystem::path(tmp_pch), ec);
+                    } else {
+                        filesystem::remove(filesystem::path(tmp_pch), ec);
+                    }
+                }
+                if (PathExists(pch_path)) {
+                    pch_extra.push_back("-include-pch");
+                    pch_extra.push_back(pch_path);
+                }
+            } else if (tc.name == "gcc" && PathExists(pch_hdr)) {
+                auto gch_dir = cat(builddir, "/pch");
+                auto gch_hdr = cat(gch_dir, "/gs_shard_common.h");
+                auto gch_path = cat(gch_hdr, ".gch");
+                auto gch_cas = cas::ObjectPath(cas::KeyHex2("gch2", cfgtag, common_guarded), "gch");
+                if (!PathExists(gch_cas)) {
+                    filesystem::create_directories(filesystem::path(gch_cas).parent_path(), ec);
+                    auto tmp_gch = cat(gch_cas, ".", nonce, ".tmp.gch");
+                    vector<string> pa = b.CcPrefix();
+                    for (auto &fl : b.CFlags(false)) pa.push_back(fl);
+                    for (auto &fl : b.SimdFlags()) pa.push_back(fl);
+                    pa.push_back("-x");
+                    pa.push_back("c-header");
+                    pa.push_back(pch_hdr);
+                    pa.push_back("-o");
+                    pa.push_back(tmp_gch);
+                    if (b.Run(pa, "building shard GCH", cat(builddir, "/pch.log"), false)) {
+                        if (!cas::PublishFile(tmp_gch, gch_cas))
+                            filesystem::remove(filesystem::path(tmp_gch), ec);
+                    } else {
+                        filesystem::remove(filesystem::path(tmp_gch), ec);
+                    }
+                }
+                if (PathExists(gch_cas)) {
+                    filesystem::create_directories(filesystem::path(gch_dir), ec);
+                    filesystem::remove(filesystem::path(gch_path), ec);
+                    filesystem::create_hard_link(filesystem::path(gch_cas), filesystem::path(gch_path), ec);
+                    if (ec) {
+                        ec.clear();
+                        filesystem::copy_file(filesystem::path(gch_cas), filesystem::path(gch_path),
+                                              filesystem::copy_options::overwrite_existing, ec);
+                    }
+                    if (!ec && PathExists(gch_path)) {
+                        pch_extra.push_back("-include");
+                        pch_extra.push_back(gch_hdr);
+                    }
+                }
+            }
+        }
+
+        // Parallel compilation across CPU cores via the system C compiler (bounded by GOOSE_JOBS).
         ProgressStep step(cat("compiling ", missing.size(), " shards"));
         atomic<size_t> next { 0 };
         atomic<bool> failed { false };
-        unsigned nthreads = std::max(1u, std::thread::hardware_concurrency());
-        nthreads = (unsigned)std::min<size_t>(nthreads, missing.size());
+        unsigned nthreads = EffectiveJobs(missing.size());
         vector<std::thread> pool;
         pool.reserve(nthreads);
         for (unsigned t = 0; t < nthreads; t++) {
@@ -1315,7 +1694,10 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
                         if (!WriteFileAtomic(cpath, csrc)) { failed = true; break; }
                         auto tmp = cat(j.objpath, ".", nonce, ".", t, ".tmp.", objext);
                         auto log = cat(builddir, "/", j.stem, ".log");
-                        if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, b.SimdFlags(),
+                        auto extra = b.SimdFlags();
+                        if (!j.is_main && !pch_extra.empty())
+                            extra.insert(extra.end(), pch_extra.begin(), pch_extra.end());
+                        if (!b.CompileObject(cpath, tmp, cat("compiling ", j.stem), log, extra,
                                              "", false)) {
                             filesystem::remove(filesystem::path(tmp), tec);
                             failed = true;
@@ -1337,7 +1719,7 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
     if (timings) timings->compile_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_comp0).count();
 
     vector<string> objects;
-    objects.reserve(jobs.size() + 2);
+    objects.reserve(jobs.size() + 3);
     for (auto &j : jobs) objects.push_back(j.objpath);
     objects.push_back(rtobj);
 
@@ -1347,7 +1729,8 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
         if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
     }
     auto t_link0 = chrono::steady_clock::now();
-    if (!b.Link("", objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+    const Builder &link_b = (tc.name == "cppgm") ? host_b : b;
+    if (!link_b.Link("", objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
     if (res_info && !opts.dryrun && !opts.shared) {
         res_info->valid = true;
         res_info->use_tcc_obj = false;
@@ -1360,8 +1743,8 @@ inline int BuildShardedExecutable(const string &rootfile, const ShardedProgram &
             res_info->shard_objs.push_back(jobs[si + 1].objpath);
         res_info->nativersps = nativersps;
         res_info->tcc_support_lib.clear();
-        res_info->tc = tc;
-        res_info->opts = opts;
+        res_info->tc = (tc.name == "cppgm") ? host_tc : tc;
+        res_info->opts = (tc.name == "cppgm") ? host_opts : opts;
     }
     if (timings) timings->link_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - t_link0).count();
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
@@ -1448,6 +1831,128 @@ inline bool EmitCertNoteSource(const string &cpath, const string &cert_json, boo
     return fclose(f) == 0 && ok;
 }
 
+// Stage 53C (`53C-MATH-NOERRNO`): Fail-closed Mach-O `LC_CODE_SIGNATURE` `CS_ADHOC` SHA-256
+// page-hash repair. Rehashes ONLY the 1–2 affected `1 << pageSize` pages covering
+// `[patch_off, patch_off + patch_len)` across primary & alternate CodeDirectories.
+// Rejects non-`CS_ADHOC`, non-empty CMS (`0x10000`), non-SHA256, or OOB headers.
+inline bool RepairMachoCodeSig(string &bin, uint64_t cs0, uint64_t csz,
+                               uint64_t patch_off, uint64_t patch_len, string &err) {
+    auto in_b = [](uint64_t off, uint64_t sz, uint64_t lim) -> bool {
+        return off <= lim && sz <= lim - off;
+    };
+    if (!in_b(cs0, csz, bin.size()) || csz < 12) {
+        err = "Mach-O LC_CODE_SIGNATURE out of bounds";
+        return false;
+    }
+    auto rd32be = [&](uint64_t o) -> uint32_t {
+        return ((uint32_t)(uint8_t)bin[(size_t)o] << 24) |
+               ((uint32_t)(uint8_t)bin[(size_t)o + 1] << 16) |
+               ((uint32_t)(uint8_t)bin[(size_t)o + 2] << 8) |
+               (uint32_t)(uint8_t)bin[(size_t)o + 3];
+    };
+    uint32_t sb_magic = rd32be(cs0);
+    uint64_t sb_len = rd32be(cs0 + 4);
+    uint64_t count = rd32be(cs0 + 8);
+    if (sb_magic != 0xFADE0CC0u || sb_len < 12 || sb_len > csz ||
+        count < 1 || count > 64 || !in_b(12, count * 8, sb_len)) {
+        err = "malformed Mach-O CS_SuperBlob header";
+        return false;
+    }
+    // Pass 1: fail-closed validation of every blob before mutating any digest bytes.
+    uint64_t cd_count = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t idx_off = cs0 + 12 + i * 8;
+        uint32_t slot_type = rd32be(idx_off);
+        uint64_t rel_off = rd32be(idx_off + 4);
+        if (rel_off < 12 + count * 8 || !in_b(rel_off, 8, sb_len)) {
+            err = "Mach-O CodeSignature blob offset out of bounds";
+            return false;
+        }
+        uint64_t b0 = cs0 + rel_off;
+        uint32_t b_magic = rd32be(b0);
+        uint64_t b_len = rd32be(b0 + 4);
+        if (b_len < 8 || !in_b(rel_off, b_len, sb_len)) {
+            err = "Mach-O CodeSignature blob length out of bounds";
+            return false;
+        }
+        if (slot_type == 0x00010000u) { // CSSLOT_CMS_SIGNATURE
+            if (b_len > 8) {
+                err = "cannot repair Mach-O binary with non-empty CMS signature";
+                return false;
+            }
+            continue;
+        }
+        if (b_magic == 0xFADE0C02u) { // CSMAGIC_CODEDIRECTORY
+            if (b_len < 44) {
+                err = "truncated Mach-O CodeDirectory";
+                return false;
+            }
+            uint32_t cd_ver = rd32be(b0 + 8);
+            uint32_t flags = rd32be(b0 + 12);
+            if ((flags & 0x0002u) == 0) { // CS_ADHOC
+                err = "cannot repair non-adhoc Mach-O CodeDirectory (missing CS_ADHOC)";
+                return false;
+            }
+            uint64_t hash_off = rd32be(b0 + 16);
+            if (cd_ver >= 0x00020100u && (b_len < 48 || hash_off < 48 || rd32be(b0 + 44) != 0)) {
+                err = "unsupported Mach-O CodeDirectory scatterOffset";
+                return false;
+            }
+            uint64_t n_code_slots = rd32be(b0 + 28);
+            uint64_t code_limit = rd32be(b0 + 32);
+            uint8_t hash_size = (uint8_t)bin[(size_t)b0 + 36];
+            uint8_t hash_type = (uint8_t)bin[(size_t)b0 + 37];
+            uint8_t page_shift = (uint8_t)bin[(size_t)b0 + 39];
+            if (hash_type != 2 || hash_size != 32 || page_shift < 10 || page_shift > 20) {
+                err = "unsupported Mach-O CodeDirectory hashType/hashSize/pageSize";
+                return false;
+            }
+            if (code_limit == 0 || code_limit > cs0 || n_code_slots == 0) {
+                err = "invalid Mach-O CodeDirectory codeLimit or nCodeSlots";
+                return false;
+            }
+            uint64_t page_sz = 1ull << page_shift;
+            uint64_t req_slots = (code_limit + page_sz - 1) / page_sz;
+            if (req_slots > n_code_slots || hash_off < 44 || !in_b(hash_off, n_code_slots * 32, b_len)) {
+                err = "Mach-O CodeDirectory hash table out of bounds";
+                return false;
+            }
+            cd_count++;
+        }
+    }
+    if (cd_count == 0) {
+        err = "Mach-O LC_CODE_SIGNATURE contains no CodeDirectory";
+        return false;
+    }
+    if (patch_len == 0) return true;
+    if (!in_b(patch_off, patch_len, bin.size())) {
+        err = "Mach-O patch range out of bounds";
+        return false;
+    }
+    // Pass 2: rehash ONLY the pages intersecting `[patch_off, patch_off + patch_len)` clamped to `codeLimit`.
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t rel_off = rd32be(cs0 + 12 + i * 8 + 4);
+        uint64_t b0 = cs0 + rel_off;
+        if (rd32be(b0) != 0xFADE0C02u) continue;
+        uint64_t hash_off = rd32be(b0 + 16);
+        uint64_t code_limit = rd32be(b0 + 32);
+        uint8_t page_shift = (uint8_t)bin[(size_t)b0 + 39];
+        uint64_t page_sz = 1ull << page_shift;
+        if (patch_off >= code_limit) continue;
+        uint64_t p_end = std::min(patch_off + patch_len, code_limit);
+        uint64_t first_pg = patch_off / page_sz;
+        uint64_t last_pg = (p_end - 1) / page_sz;
+        for (uint64_t pg = first_pg; pg <= last_pg; pg++) {
+            uint64_t pg_off = pg * page_sz;
+            uint64_t pg_end = std::min(pg_off + page_sz, code_limit);
+            uint8_t dig[32];
+            Sha256Bytes((const uint8_t *)bin.data() + pg_off, (size_t)(pg_end - pg_off), dig);
+            memcpy(bin.data() + b0 + hash_off + pg * 32, dig, 32);
+        }
+    }
+    return true;
+}
+
 inline bool PatchBinaryTextBlake3(const string &exe_path, FILE *msgs) {
     string bin;
     if (!LoadFile(exe_path, bin) || bin.size() < 64) {
@@ -1468,7 +1973,8 @@ inline bool PatchBinaryTextBlake3(const string &exe_path, FILE *msgs) {
         return off <= bin.size() && sz <= bin.size() - off;
     };
     uint64_t text_off = 0, text_sz = 0, cert_off = 0, cert_sz = 0;
-    bool found_text = false, found_cert = false;
+    uint64_t codesig_off = 0, codesig_sz = 0;
+    bool found_text = false, found_cert = false, is_macho = false;
     if (bin[0] == 0x7F && bin[1] == 'E' && bin[2] == 'L' && bin[3] == 'F' && bin[4] == 2 && bin[5] == 1) {
         // ELF64 little-endian
         uint64_t shoff = rd64(40);
@@ -1524,16 +2030,19 @@ inline bool PatchBinaryTextBlake3(const string &exe_path, FILE *msgs) {
             }
         }
     } else if (rd32(0) == 0xFEEDFACFu) {
-        // Mach-O 64 LE
+        // Mach-O 64 LE (fail-closed on truncated load commands or malformed LC_CODE_SIGNATURE)
+        is_macho = true;
         uint32_t ncmds = rd32(16);
         uint64_t pos = 32;
-        for (uint32_t ci = 0; ci < ncmds && in_bounds(pos, 8); ci++) {
+        for (uint32_t ci = 0; ci < ncmds; ci++) {
+            if (!in_bounds(pos, 8)) return false;
             uint32_t cmd = rd32((size_t)pos), csz = rd32((size_t)pos + 4);
-            if (csz < 8 || !in_bounds(pos, csz)) break;
+            if (csz < 8 || !in_bounds(pos, csz)) return false;
             if (cmd == 0x19u && csz >= 72) {
                 uint32_t nsect = rd32((size_t)pos + 64);
                 uint64_t spos = pos + 72;
-                for (uint32_t si = 0; si < nsect && spos + 80 <= pos + csz; si++, spos += 80) {
+                for (uint32_t si = 0; si < nsect; si++, spos += 80) {
+                    if (spos + 80 > pos + csz) return false;
                     string sn(bin.data() + spos, strnlen(bin.data() + spos, 16));
                     string gn(bin.data() + spos + 16, strnlen(bin.data() + spos + 16, 16));
                     uint64_t ssz = rd64((size_t)spos + 40);
@@ -1547,6 +2056,13 @@ inline bool PatchBinaryTextBlake3(const string &exe_path, FILE *msgs) {
                         cert_off = soff; cert_sz = ssz; found_cert = true;
                     }
                 }
+            } else if (cmd == 0x1Du) { // LC_CODE_SIGNATURE
+                if (csz < 16 || codesig_sz != 0) return false;
+                uint64_t doff = rd32((size_t)pos + 8);
+                uint64_t dsz = rd32((size_t)pos + 12);
+                if (doff == 0 || dsz < 12 || !in_bounds(doff, dsz)) return false;
+                codesig_off = doff;
+                codesig_sz = dsz;
             }
             pos += csz;
         }
@@ -1555,6 +2071,21 @@ inline bool PatchBinaryTextBlake3(const string &exe_path, FILE *msgs) {
         fprintf(msgs, "error: .note.gfork.cert: missing .text (%d) or cert section (%d) in %s\n",
                 (int)found_text, (int)found_cert, exe_path.c_str());
         return false;
+    }
+    // Fail-closed on overlapping `.text`, cert section, or Mach-O `LC_CODE_SIGNATURE` ranges.
+    uint64_t text_end = text_off + text_sz;
+    uint64_t cert_end = cert_off + cert_sz;
+    if (!(cert_end <= text_off || text_end <= cert_off)) {
+        fprintf(msgs, "error: .note.gfork.cert: .text and cert sections overlap in %s\n", exe_path.c_str());
+        return false;
+    }
+    if (codesig_sz > 0) {
+        uint64_t cs_end = codesig_off + codesig_sz;
+        if (!(cert_end <= codesig_off || cs_end <= cert_off) ||
+            !(text_end <= codesig_off || cs_end <= text_off)) {
+            fprintf(msgs, "error: .note.gfork.cert: Mach-O LC_CODE_SIGNATURE overlaps .text/cert in %s\n", exe_path.c_str());
+            return false;
+        }
     }
     string text_hex = Blake3::HashHex(string_view(bin.data() + text_off, (size_t)text_sz));
     const string needle = "\"text_blake3\":\"0000000000000000000000000000000000000000000000000000000000000000\"";
@@ -1566,22 +2097,230 @@ inline bool PatchBinaryTextBlake3(const string &exe_path, FILE *msgs) {
         return false;
     }
     uint64_t patch_off = cert_off + tpos + 15;
-    FILE *f = fopen(exe_path.c_str(), "r+b");
-    bool sought = false;
-    if (f) {
-#ifdef _WIN32
-        sought = (_fseeki64(f, (int64_t)patch_off, SEEK_SET) == 0);
-#else
-        sought = (fseeko(f, (off_t)patch_off, SEEK_SET) == 0);
-#endif
+    memcpy(bin.data() + patch_off, text_hex.data(), 64);
+
+    if (is_macho && codesig_sz > 0) {
+        string cs_err;
+        if (!RepairMachoCodeSig(bin, codesig_off, codesig_sz, patch_off, 64, cs_err)) {
+            fprintf(msgs, "error: .note.gfork.cert: %s (%s)\n", cs_err.c_str(), exe_path.c_str());
+            return false;
+        }
     }
-    bool wrote = sought && fwrite(text_hex.data(), 1, 64, f) == 64;
-    bool closed = f ? (fclose(f) == 0) : false;
-    if (!wrote || !closed) {
-        fprintf(msgs, "error: .note.gfork.cert: failed to write patched binary %s\n", exe_path.c_str());
+
+    // Publish via sibling `.tmp` + preserved executable mode + atomic `RenamePath` (fresh Darwin vnode!).
+    std::error_code pec;
+    auto orig_perms = filesystem::status(filesystem::path(exe_path), pec).permissions();
+    auto tmp = cat(exe_path, ".", RandomHex16(), ".tmp");
+    if (!WriteFileChecked(tmp, bin)) {
+        fprintf(msgs, "error: .note.gfork.cert: failed to write staged binary %s\n", tmp.c_str());
+        return false;
+    }
+    if (!pec) {
+        std::error_code sec;
+        filesystem::permissions(filesystem::path(tmp), orig_perms, sec);
+    }
+    auto rec = RenamePath(tmp, exe_path);
+    if (rec) {
+        std::error_code rmec;
+        filesystem::remove(filesystem::path(tmp), rmec);
+        fprintf(msgs, "error: .note.gfork.cert: failed to publish patched binary %s: %s\n",
+                exe_path.c_str(), rec.message().c_str());
         return false;
     }
     return true;
+}
+
+// Synthetic Mach-O 64 LE self-test for `PatchBinaryTextBlake3` + `RepairMachoCodeSig`
+// (runs on Win11 + Linux without macOS hardware: single-page, cross-4KiB-page, CMS reject,
+// non-CS_ADHOC reject, and malformed hashType reject).
+inline int RunMachoCodeSigSelfTest(FILE *msgs) {
+    auto push32le = [](string &b, uint32_t v) {
+        for (int k = 0; k < 4; k++) b.push_back((char)((v >> (k * 8)) & 0xFF));
+    };
+    auto push64le = [&](string &b, uint64_t v) {
+        push32le(b, (uint32_t)(v & 0xFFFFFFFFu));
+        push32le(b, (uint32_t)(v >> 32));
+    };
+    auto push32be = [](string &b, uint32_t v) {
+        for (int k = 3; k >= 0; k--) b.push_back((char)((v >> (k * 8)) & 0xFF));
+    };
+    auto push16 = [](string &b, string_view s) {
+        size_t n = std::min<size_t>(s.size(), 16);
+        b.append(s.data(), n);
+        b.append(16 - n, '\0');
+    };
+    auto make_macho = [&](uint64_t cert_off, uint32_t cd_flags, uint8_t hash_type, int cms_bytes,
+                          uint64_t &cs_off_out, uint64_t &hash_off_out, uint64_t &npages_out,
+                          uint32_t scatter_off = 0) -> string {
+        string out;
+        const string text_b("\xD6\x5F\x03\xC0\xD6\x5F\x03\xC0\x1F\x20\x03\xD5\x1F\x20\x03\xD5", 16);
+        const string cert_json = "{\"schema\":\"gfork.cert.v1\",\"text_blake3\":\"0000000000000000000000000000000000000000000000000000000000000000\"}";
+        uint64_t text_off = 512;
+        uint64_t cert_sz = 16 + 512;
+        uint64_t code_limit = cert_off + cert_sz;
+        uint64_t page_sz = 4096;
+        uint64_t n_pages = (code_limit + page_sz - 1) / page_sz;
+        uint64_t cd_hash_off = 48;
+        uint64_t cd_len = cd_hash_off + n_pages * 32;
+        bool has_cms = cms_bytes >= 0;
+        uint32_t blob_cnt = has_cms ? 2 : 1;
+        uint64_t cd_rel = 12 + blob_cnt * 8;
+        uint64_t cms_rel = cd_rel + cd_len;
+        uint64_t cms_len = has_cms ? (uint64_t)(8 + cms_bytes) : 0;
+        uint64_t sb_len = cd_rel + cd_len + cms_len;
+        uint64_t cs_off = code_limit;
+
+        uint32_t seg_sz = 72 + 80;
+        push32le(out, 0xFEEDFACFu); push32le(out, 0x0100000Cu); push32le(out, 0); push32le(out, 2);
+        push32le(out, 3); push32le(out, seg_sz * 2 + 16); push32le(out, 0); push32le(out, 0);
+        // __TEXT/__text
+        push32le(out, 0x19u); push32le(out, seg_sz); push16(out, "__TEXT");
+        push64le(out, 0x100000000ull); push64le(out, 0x4000); push64le(out, 0); push64le(out, text_off + text_b.size());
+        push32le(out, 5); push32le(out, 5); push32le(out, 1); push32le(out, 0);
+        push16(out, "__text"); push16(out, "__TEXT"); push64le(out, 0x100000000ull + text_off);
+        push64le(out, text_b.size()); push32le(out, (uint32_t)text_off);
+        for (int k = 0; k < 7; k++) push32le(out, 0);
+        // __GFORK/__cert
+        push32le(out, 0x19u); push32le(out, seg_sz); push16(out, "__GFORK");
+        push64le(out, 0x100004000ull); push64le(out, 0x4000); push64le(out, cert_off); push64le(out, cert_sz);
+        push32le(out, 1); push32le(out, 1); push32le(out, 1); push32le(out, 0);
+        push16(out, "__cert"); push16(out, "__GFORK"); push64le(out, 0x100004000ull);
+        push64le(out, cert_sz); push32le(out, (uint32_t)cert_off);
+        for (int k = 0; k < 7; k++) push32le(out, 0);
+        // LC_CODE_SIGNATURE
+        push32le(out, 0x1Du); push32le(out, 16); push32le(out, (uint32_t)cs_off); push32le(out, (uint32_t)sb_len);
+
+        out.resize((size_t)text_off, '\0');
+        out.append(text_b);
+        out.resize((size_t)cert_off, '\0');
+        out.append("GFORKCERTv1\0", 12);
+        push32le(out, (uint32_t)cert_json.size());
+        out.append(cert_json);
+        out.resize((size_t)code_limit, '\0');
+
+        push32be(out, 0xFADE0CC0u); push32be(out, (uint32_t)sb_len); push32be(out, blob_cnt);
+        push32be(out, 0u); push32be(out, (uint32_t)cd_rel);
+        if (has_cms) { push32be(out, 0x00010000u); push32be(out, (uint32_t)cms_rel); }
+        uint64_t cd_abs = out.size();
+        push32be(out, 0xFADE0C02u); push32be(out, (uint32_t)cd_len); push32be(out, 0x00020400u);
+        push32be(out, cd_flags); push32be(out, (uint32_t)cd_hash_off); push32be(out, 0);
+        push32be(out, 0); push32be(out, (uint32_t)n_pages); push32be(out, (uint32_t)code_limit);
+        out.push_back((char)32); out.push_back((char)hash_type); out.push_back((char)0); out.push_back((char)12);
+        push32be(out, 0);
+        push32be(out, scatter_off);
+        for (uint64_t pg = 0; pg < n_pages; pg++) {
+            uint64_t po = pg * page_sz, pe = std::min(po + page_sz, code_limit);
+            uint8_t d[32];
+            Sha256Bytes((const uint8_t *)out.data() + po, (size_t)(pe - po), d);
+            out.append((const char *)d, 32);
+        }
+        if (has_cms) {
+            push32be(out, 0xFADE0B01u); push32be(out, (uint32_t)cms_len);
+            out.append((size_t)cms_bytes, (char)0xAA);
+        }
+        cs_off_out = cs_off; hash_off_out = cd_abs + cd_hash_off; npages_out = n_pages;
+        return out;
+    };
+    auto check_hashes = [](const string &bin, uint64_t code_limit, uint64_t hash_off, uint64_t n_pages) -> bool {
+        for (uint64_t pg = 0; pg < n_pages; pg++) {
+            uint64_t po = pg * 4096, pe = std::min(po + 4096, code_limit);
+            uint8_t d[32];
+            Sha256Bytes((const uint8_t *)bin.data() + po, (size_t)(pe - po), d);
+            if (hash_off + (pg + 1) * 32 > bin.size()) return false;
+            if (memcmp(bin.data() + hash_off + pg * 32, d, 32) != 0) return false;
+        }
+        return true;
+    };
+    auto tdir = cat(filesystem::temp_directory_path().generic_string(),
+                    "/gfork_macho_test_", RandomHex16());
+    std::error_code ec;
+    filesystem::create_directories(filesystem::path(tdir), ec);
+    struct Clean { string d; ~Clean() { std::error_code e; filesystem::remove_all(filesystem::path(d), e); } } clean { tdir };
+    FILE *devnull = fopen(
+#ifdef _WIN32
+        "NUL"
+#else
+        "/dev/null"
+#endif
+        , "wb");
+    FILE *quiet = devnull ? devnull : msgs;
+    int fails = 0;
+    uint64_t cs0 = 0, ho = 0, np = 0;
+    // 1. Single-page CS_ADHOC patch + hash check
+    {
+        auto b = make_macho(1024, 0x0002u, 2, -1, cs0, ho, np);
+        auto p = cat(tdir, "/single.bin");
+        WriteFileChecked(p, b);
+        string after;
+        if (!PatchBinaryTextBlake3(p, msgs) || !LoadFile(p, after) ||
+            !check_hashes(after, cs0, ho, np) || after.find("0000000000000000") != string::npos) {
+            fprintf(msgs, "FAIL: macho_codesig single-page\n"); fails++;
+        }
+    }
+    // 2. Cross-4KiB-page boundary patch (`patch_off` straddles 4096!)
+    {
+        // `cert_off + 16 + 42` = 4070 -> 64-byte digest spans [4070..4134) across page 0 & page 1!
+        auto b = make_macho(4012, 0x0002u, 2, -1, cs0, ho, np);
+        auto p = cat(tdir, "/xpage.bin");
+        WriteFileChecked(p, b);
+        string after;
+        if (!PatchBinaryTextBlake3(p, msgs) || !LoadFile(p, after) || np < 2 ||
+            !check_hashes(after, cs0, ho, np)) {
+            fprintf(msgs, "FAIL: macho_codesig cross-4kib-page\n"); fails++;
+        }
+    }
+    // 3. Reject non-empty CMS signature (`CSSLOT_CMS_SIGNATURE`)
+    {
+        auto b = make_macho(1024, 0x0002u, 2, 16, cs0, ho, np);
+        auto p = cat(tdir, "/cms.bin");
+        WriteFileChecked(p, b);
+        if (PatchBinaryTextBlake3(p, quiet)) { fprintf(msgs, "FAIL: macho_codesig cms reject\n"); fails++; }
+    }
+    // 4. Reject non-CS_ADHOC (`flags = 0`)
+    {
+        auto b = make_macho(1024, 0x0000u, 2, -1, cs0, ho, np);
+        auto p = cat(tdir, "/nonadhoc.bin");
+        WriteFileChecked(p, b);
+        if (PatchBinaryTextBlake3(p, quiet)) { fprintf(msgs, "FAIL: macho_codesig non-adhoc reject\n"); fails++; }
+    }
+    // 5. Reject unsupported hashType (`hashType = 1` SHA-1)
+    {
+        auto b = make_macho(1024, 0x0002u, 1, -1, cs0, ho, np);
+        auto p = cat(tdir, "/sha1.bin");
+        WriteFileChecked(p, b);
+        if (PatchBinaryTextBlake3(p, quiet)) { fprintf(msgs, "FAIL: macho_codesig sha1 reject\n"); fails++; }
+    }
+    // 6. Reject non-zero scatterOffset
+    {
+        auto b = make_macho(1024, 0x0002u, 2, -1, cs0, ho, np, 44u);
+        auto p = cat(tdir, "/scatter.bin");
+        WriteFileChecked(p, b);
+        if (PatchBinaryTextBlake3(p, quiet)) { fprintf(msgs, "FAIL: macho_codesig scatter reject\n"); fails++; }
+    }
+    // 7. 53C-ABI-REPRO-DETERMINISM (Jolt #3): 2-dir bit-for-bit LC_CODE_SIGNATURE determinism (0 leaked paths/timings)
+    {
+        auto da = cat(tdir, "/dir_alpha_111");
+        auto db = cat(tdir, "/dir_beta_999999");
+        filesystem::create_directories(filesystem::path(da), ec);
+        filesystem::create_directories(filesystem::path(db), ec);
+        auto ba = make_macho(4012, 0x0002u, 2, -1, cs0, ho, np);
+        uint64_t cs1 = 0, ho1 = 0, np1 = 0;
+        auto bb = make_macho(4012, 0x0002u, 2, -1, cs1, ho1, np1);
+        auto pa = cat(da, "/app.bin");
+        auto pb = cat(db, "/app.bin");
+        WriteFileChecked(pa, ba);
+        WriteFileChecked(pb, bb);
+        string aa, ab;
+        if (!PatchBinaryTextBlake3(pa, msgs) || !PatchBinaryTextBlake3(pb, msgs) ||
+            !LoadFile(pa, aa) || !LoadFile(pb, ab) || aa != ab ||
+            !check_hashes(aa, cs0, ho, np) ||
+            aa.find("dir_alpha_111") != string::npos || ab.find("dir_beta_999999") != string::npos) {
+            fprintf(msgs, "FAIL: macho_codesig 2-dir determinism\n"); fails++;
+        }
+    }
+    if (devnull) fclose(devnull);
+    if (fails == 0) fprintf(msgs, "macho_codesig self-test: PASS (7/7: single-page, cross-4KiB, cms-rej, non-adhoc-rej, sha1-rej, scatter-rej, 2dir-repro)\n");
+    return fails == 0 ? 0 : 1;
 }
 
 inline int BuildExecutable(const string &rootfile, const string &cfile,
@@ -1589,6 +2328,10 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
                            const Toolchain &tc, const BuildOptions &opts, FILE *msgs,
                            const vector<string> &nativersps, const string &output,
                            const PrehashedC *prehash = nullptr) {
+    if (tc.name == "cppgm") {
+        fprintf(msgs, "error: --cc cppgm requires sharded build mode\n");
+        return 1;
+    }
     Builder b { tc, opts, msgs };
     vector<string> objects;
     if (!opts.standalone) {
@@ -1607,7 +2350,7 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
                        opts.pgo_use.empty() && !(tc.style == "msvc" && opts.debug) &&
                        cas::Z3CacheEnabled();
     const char *oext = tc.style == "msvc" ? "obj" : "o";
-    auto mode_tag = cat(tc.id, "|", b.ProfileTag(), "|",
+    auto mode_tag = cat(tc.id, "|", b.ProfileTag(), "|", opts.simdmin, "|",
                         opts.standalone ? "S" : "R",
                         opts.shared ? "D" : opts.staticlib ? "A" : "E");
     if (cfiles.size() > 1) {
@@ -1656,7 +2399,7 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
                             auto tmp_obj = cas::TempPathFor(cached_obj, cat(".tmp.", i, ".", oext));
                             if (!b.CompileObject(cfiles[i], tmp_obj,
                                                  cat("compiling ", cfiles[i]), cat(unitobjects[i], ".log"),
-                                                 {}, "", false)) {
+                                                 b.SimdFlags(), "", false)) {
                                 filesystem::remove(filesystem::path(tmp_obj), ec);
                                 ok[i] = 0;
                                 return;
@@ -1683,8 +2426,9 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
         } else {
             ProgressStep step(cat("compiling ", cfiles.size(), " C units"));
             atomic<size_t> next { 0 };
-            auto workers = min(cfiles.size(), (size_t)max(1u, thread::hardware_concurrency()));
-            vector<jthread> jobs;
+            auto workers = (size_t)EffectiveJobs(cfiles.size());
+            vector<thread> jobs;
+            jobs.reserve(workers);
             for (size_t i = 0; i < workers; i++) jobs.emplace_back([&] {
                 for (;;) {
                     auto j = next.fetch_add(1);
@@ -1717,7 +2461,8 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
                 std::error_code ec;
                 filesystem::create_directories(filesystem::path(cached_obj).parent_path(), ec);
                 auto tmp_obj = cas::TempPathFor(cached_obj, cat(".tmp.", oext));
-                if (!b.CompileObject(cfile, tmp_obj, cat("compiling ", PathStem(exe)), cat(builddir, "/cc.log"))) {
+                if (!b.CompileObject(cfile, tmp_obj, cat("compiling ", PathStem(exe)), cat(builddir, "/cc.log"),
+                                     b.SimdFlags())) {
                     filesystem::remove(filesystem::path(tmp_obj), ec);
                     return 1;
                 }
@@ -1739,8 +2484,14 @@ inline int BuildExecutable(const string &rootfile, const string &cfile,
             fprintf(msgs, "error: .note.gfork.cert payload exceeds 8,176 B capacity or write failed\n");
             return 1;
         }
+        vector<string> cert_extra;
+        if (!b.EffectiveLto().empty()) {
+            if (b.IsClangCl()) cert_extra.push_back("/clang:-fno-lto");
+            else if (tc.style == "msvc") cert_extra.push_back("/GL-");
+            else cert_extra.push_back("-fno-lto");
+        }
         if (!b.CompileObject(cert_c, cert_o, "compiling .note.gfork.cert", cat(builddir, "/cert_note.log"),
-                             {}, "", false)) return 1;
+                             cert_extra, "", false)) return 1;
         objects.push_back(cert_o);
     }
     bool ok = opts.staticlib

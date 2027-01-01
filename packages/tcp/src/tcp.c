@@ -66,6 +66,7 @@ typedef int tcp_socklen;
 #include <sys/stat.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
@@ -186,6 +187,7 @@ typedef struct {
     size_t pins;
     uint32_t generation, next_free;
     uint8_t closing;
+    uint8_t is_unix;
 } tcp_slot;
 
 /* 64-way striped socket table (`CP-145`): 64-byte aligned per stripe to eliminate false sharing. */
@@ -238,7 +240,7 @@ static int tcp_grow(tcp_stripe *st) {
 }
 
 /* Takes ownership of f, including where a slot cannot be allocated. */
-static int64_t tcp_register(tcp_fd f) {
+static int64_t tcp_register_ex(tcp_fd f, uint8_t is_unix) {
     if (f == TCP_INVALID_FD) return -1;
     tcp_stripes_ensure_init();
     uint32_t sidx = tcp_next_stripe();
@@ -260,11 +262,14 @@ static int64_t tcp_register(tcp_fd f) {
     slot->fd = f;
     slot->pins = 0;
     slot->closing = 0;
+    slot->is_unix = is_unix;
     uint32_t gidx = (((lidx - 1u) << 6) | sidx) + 1u;
     int64_t handle = ((int64_t)++slot->generation << 32) | gidx;
     tcp_stripe_unlock(st);
     return handle;
 }
+
+static int64_t tcp_register(tcp_fd f) { return tcp_register_ex(f, 0); }
 
 /* The caller holds st->lock. */
 static tcp_slot *tcp_lookup(tcp_stripe *st, int64_t handle) {
@@ -278,7 +283,7 @@ static tcp_slot *tcp_lookup(tcp_stripe *st, int64_t handle) {
     return slot;
 }
 
-static tcp_fd tcp_acquire(int64_t handle) {
+static tcp_fd tcp_acquire_ex(int64_t handle, uint8_t *is_unix_out) {
     if (handle <= 0 || (uint32_t)handle == 0) return TCP_INVALID_FD;
     tcp_stripes_ensure_init();
     tcp_stripe *st = &tcp_stripes[tcp_handle_stripe(handle)];
@@ -288,10 +293,13 @@ static tcp_fd tcp_acquire(int64_t handle) {
     if (slot) {
         ++slot->pins;
         f = slot->fd;
+        if (is_unix_out) *is_unix_out = slot->is_unix;
     }
     tcp_stripe_unlock(st);
     return f;
 }
+
+static tcp_fd tcp_acquire(int64_t handle) { return tcp_acquire_ex(handle, NULL); }
 
 /* The caller holds st->lock and the slot has no pins. */
 static tcp_fd tcp_retire(tcp_stripe *st, tcp_slot *slot, uint32_t lidx) {
@@ -451,10 +459,13 @@ int64_t goose_tcp_connect(tcp_bytes host, int64_t port, int64_t timeout_ms) {
     for (struct addrinfo *a = list; a; a = a->ai_next) {
         tcp_fd f = tcp_socket(a);
         if (f == TCP_INVALID_FD) continue;
+        {
+            int one = 1;
+            setsockopt(f, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
 #ifdef SO_NOSIGPIPE
-        int one = 1;
-        setsockopt(f, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof one);
+            setsockopt(f, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof one);
 #endif
+        }
         int ok = connect(f, a->ai_addr, (tcp_socklen)a->ai_addrlen) == 0;
         if (!ok) {
             int error = tcp_err();
@@ -536,7 +547,8 @@ int64_t goose_tcp_listen(tcp_bytes host, int64_t port) {
 /* accept(s): one pending connection on a listening socket. */
 int64_t goose_tcp_accept(int64_t s, int64_t timeout_ms) {
     if (timeout_ms < -1) return -1;
-    tcp_fd f = tcp_acquire(s);
+    uint8_t is_unix = 0;
+    tcp_fd f = tcp_acquire_ex(s, &is_unix);
     if (f == TCP_INVALID_FD) return -1;
     uint64_t deadline = tcp_deadline(timeout_ms);
     tcp_fd c;
@@ -549,12 +561,15 @@ int64_t goose_tcp_accept(int64_t s, int64_t timeout_ms) {
         return -1;
     }
     if (c == TCP_INVALID_FD) return -1;
+    {
+        int one = 1;
+        if (!is_unix) setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
 #ifdef SO_NOSIGPIPE
-    /* The accepted socket does not inherit the listener's. */
-    int one = 1;
-    setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof one);
+        /* The accepted socket does not inherit the listener's. */
+        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one, sizeof one);
 #endif
-    return tcp_register(c);
+    }
+    return tcp_register_ex(c, is_unix);
 }
 
 /* send(s, data): all the bytes or false. On false some may already be
@@ -604,6 +619,16 @@ int64_t goose_tcp_recv(int64_t s, gs_rref out, int64_t timeout_ms) {
     if (!tcp_release(s)) return -1;
     if (n > 0) gs_bld_append(out, buf, n);
     return n;
+}
+
+/* 5% unblock: explicitly toggle TCP_NODELAY on AF_INET/AF_INET6 sockets (skips AF_UNIX cleanly). */
+uint8_t goose_tcp_set_nodelay(int64_t s, uint8_t enabled) {
+    uint8_t is_unix = 0;
+    tcp_fd f = tcp_acquire_ex(s, &is_unix);
+    if (f == TCP_INVALID_FD) return 0;
+    int v = enabled ? 1 : 0;
+    int ok = !is_unix && setsockopt(f, IPPROTO_TCP, TCP_NODELAY, (const char *)&v, sizeof v) == 0;
+    return (uint8_t)(tcp_release(s) && ok);
 }
 
 /* Invalidate the handle now. The last pinned operation closes the descriptor. */
@@ -765,7 +790,7 @@ int64_t goose_tcp_listen_unix(tcp_bytes path) {
         (void)tcp_unlink_if_socket(su.sun_path);
         return -1;
     }
-    int64_t h = tcp_register(f);
+    int64_t h = tcp_register_ex(f, 1);
     if (h < 0) (void)tcp_unlink_if_socket(su.sun_path);
     return h;
 }
@@ -802,5 +827,5 @@ int64_t goose_tcp_connect_unix(tcp_bytes path, int64_t timeout_ms) {
         tcp_close_fd(f);
         return -1;
     }
-    return tcp_register(f);
+    return tcp_register_ex(f, 1);
 }

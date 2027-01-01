@@ -4,7 +4,7 @@
 // command label/signature. FNV-1a hashes of input contents + command + deps
 // are cached in a manifest file so up-to-date targets are skipped cleanly.
 
-import std, os, proc;
+import std, os, proc, csr;
 
 namespace build;
 
@@ -121,29 +121,26 @@ fn cached_hash_of(d: Dag&, name: const u8[:]) -> u64, bool {
     return 0, false;
 }
 
-// Topological sort with cycle detection. Returns false if a cycle exists.
+// O(V+E) topological sort with cycle detection via canonical `stdlib/csr.goose`.
 fn topo_order(d: Dag&, order: i64[>..]&) -> bool {
     let n = d.name_off.len;
     order.clear();
-    var indeg: i64[>..] = [];
-    indeg.resize(n, 0);
+    if n == 0 { return true; }
+    var src: u32[>..] = [];
+    var dst: u32[>..] = [];
     for e in 0..d.dep_from.len {
-        indeg[d.dep_from[e]] += 1;
+        let u = d.dep_to[e];
+        let v = d.dep_from[e];
+        if u < 0 || u >= n || v < 0 || v >= n { return false; }
+        src.push(u as! u32);
+        dst.push(v as! u32);
     }
-    var used: bool[>..] = [];
-    used.resize(n, false);
-    for step in 0..n {
-        var pick: i64 = -1;
-        for i in 0..n {
-            if !used[i] && indeg[i] == 0 { pick = i; break; }
-        }
-        if pick < 0 { return false; }
-        used[pick] = true;
-        order.push(pick);
-        for e in 0..d.dep_from.len {
-            if d.dep_to[e] == pick { indeg[d.dep_from[e]] -= 1; }
-        }
-    }
+    var g = csr::CsrSlice<u32> {};
+    var gs = csr::GraphScratch {};
+    var uord: u32[>..] = [];
+    if !csr::csr_build_directed(g, gs, n, src[..], dst[..]) { return false; }
+    if !csr::csr_topo_sort(g, gs, uord) { return false; }
+    for v in uord { order.push(v); }
     return true;
 }
 

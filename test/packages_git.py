@@ -1,4 +1,4 @@
-"""Packages from git sources (docs/design/packages.md §4.6), offline: a bare
+"""Packages from git sources (docs/packages.md §2), offline: a bare
 repository this runner makes, declared by its file:// URL at a tag and at a
 commit, fetched into GOOSE_HOME (which run_tests.py points under build/),
 fetched again by `goose fetch --update` after the tag moved, rejected under
@@ -287,6 +287,25 @@ def check_git_packages(exe, base, *, jit):
         for h in hooks:
             h.unlink(missing_ok=True)
     expect(use_tag, "7")
+
+    # 53B-SEC-SUPPLY-HARDEN: Gfork's ValidateGitmodulesSafe enforces https://-only submodules,
+    # so a file:// moved submodule MUST be rejected on fetch --update (fail-closed!).
+    moved_sub = base / "moved-subrepo"
+    run_git("clone", "-q", str(sub), str(moved_sub))
+    tc.write_text(moved_sub / "helper.goose", "namespace gitpkg;\nfn helper() -> i64 { 7 }\n")
+    run_git("commit", "-q", "-am", "new submodule revision", cwd=moved_sub)
+    run_git("submodule", "set-url", "sub", moved_sub.as_uri())
+    run_git("-c", "protocol.file.allow=always", "submodule", "update", "-q", "--remote", "sub")
+    run_git("add", ".gitmodules", "sub")
+    run_git("commit", "-q", "-m", "move submodule")
+    run_git("tag", "-f", "v1", "HEAD")
+    run_git("fetch", "-q", "--tags", "--force", str(work), cwd=bare)
+    expect(use_tag, "7")
+    r_sub = subprocess.run([exe, "fetch", "--update", use_tag], cwd=base, env=env,
+                           capture_output=True, timeout=60)
+    if r_sub.returncode == 0:
+        raise RuntimeError("expected fetch --update to reject file:// submodule URL under 53B-SEC-SUPPLY-HARDEN")
+    goose("check", "--offline", use_tag)
 
     # A fetched package's deprecated calls are its authors' to change; a
     # pinned version builds without warnings the importing program cannot fix.

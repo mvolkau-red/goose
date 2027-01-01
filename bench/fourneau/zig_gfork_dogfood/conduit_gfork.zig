@@ -21,12 +21,20 @@ pub fn initProcess() void {
 }
 
 pub fn deinitProcess() void {
+    c.gfork_conduit_close_wal();
     c.goose_exit();
 }
 
 fn toSlice(s: []const u8) c.sl_u8 {
     return .{
         .data = if (s.len > 0) @constCast(s.ptr) else @constCast(@as([*]const u8, "")),
+        .len = @intCast(s.len),
+    };
+}
+
+fn toMutSlice(s: []u8) c.sl_u8 {
+    return .{
+        .data = if (s.len > 0) s.ptr else @constCast(@as([*]const u8, "")),
         .len = @intCast(s.len),
     };
 }
@@ -40,6 +48,15 @@ pub const Db = struct {
             return error.GforkLoadFailed;
         }
         return .{};
+    }
+
+    pub fn openWithWal(path: [:0]const u8, wal_path: [:0]const u8) !Db {
+        var db = try open(path);
+        errdefer db.deinit();
+        if (wal_path.len > 0 and c.gfork_conduit_open_wal(toSlice(wal_path)) == 0) {
+            return error.GforkWalFailed;
+        }
+        return db;
     }
 
     pub fn deinit(self: *Db) void {
@@ -65,13 +82,12 @@ fn queryInt(query: []const u8, name: []const u8, fallback: i64) i64 {
     return fallback;
 }
 
-fn copyReply(ptr: ?[*]const u8, len: c.gs_i64, out: []u8) Answer {
+fn directAnswer(n_raw: c.gs_i64, out: []u8) Answer {
     const raw = c.gfork_conduit_last_status();
     const status: u16 = if (raw >= 100 and raw <= 599) @intCast(raw) else 500;
-    if (ptr == null or len <= 0) return .{ .status = status, .body = "" };
-    const n: usize = @intCast(len);
+    if (n_raw < 0) return .{ .status = 500, .body = "{\"errors\":{\"body\":[\"too large\"]}}" };
+    const n: usize = @intCast(n_raw);
     if (n > out.len) return .{ .status = 500, .body = "{\"errors\":{\"body\":[\"too large\"]}}" };
-    @memcpy(out[0..n], ptr.?[0..n]);
     return .{ .status = status, .body = out[0..n] };
 }
 
@@ -92,14 +108,14 @@ pub fn answer(
     const rest = path[prefix.len..];
     const query = target[path_end..];
     const tok = extractToken(authorization);
-    var out_len: c.gs_i64 = 0;
+    const out_sl = toMutSlice(out);
 
     if (rest.len == 0) {
         if (method != .get) return .{ .status = 404, .body = "{\"errors\":{\"body\":[\"not found\"]}}" };
         const limit = std.math.clamp(queryInt(query, "limit", 20), 0, 100);
         const offset = std.math.clamp(queryInt(query, "offset", 0), 0, 1 << 30);
-        const p = c.gfork_conduit_list_articles(limit, offset, toSlice(tok), &out_len);
-        return copyReply(p, out_len, out);
+        const n = c.gfork_conduit_list_articles_into(limit, offset, toSlice(tok), out_sl);
+        return directAnswer(n, out);
     }
 
     if (rest[0] != '/') return .{ .status = 404, .body = "{\"errors\":{\"body\":[\"not found\"]}}" };
@@ -109,20 +125,20 @@ pub fn answer(
     if (parts.next() != null) return .{ .status = 404, .body = "{\"errors\":{\"body\":[\"not found\"]}}" };
 
     if (action == null and method == .get) {
-        const p = c.gfork_conduit_get_article(toSlice(slug), toSlice(tok), &out_len);
-        return copyReply(p, out_len, out);
+        const n = c.gfork_conduit_get_article_into(toSlice(slug), toSlice(tok), out_sl);
+        return directAnswer(n, out);
     }
 
     if (action != null and method == .post) {
         if (std.mem.eql(u8, action.?, "favorite")) {
-            const p = c.gfork_conduit_favorite(toSlice(slug), toSlice(tok), &out_len);
-            return copyReply(p, out_len, out);
+            const n = c.gfork_conduit_favorite_into(toSlice(slug), toSlice(tok), out_sl);
+            return directAnswer(n, out);
         }
         if (std.mem.eql(u8, action.?, "comments")) {
             // Match Conduit auth-before-body order: missing/invalid token returns 401 before 422.
             if (tok.len == 0) {
-                const p = c.gfork_conduit_add_comment(toSlice(slug), toSlice(""), toSlice(""), &out_len);
-                return copyReply(p, out_len, out);
+                const n = c.gfork_conduit_add_comment_into(toSlice(slug), toSlice(""), toSlice(""), out_sl);
+                return directAnswer(n, out);
             }
             var buf: [24 * 1024]u8 = undefined;
             var fixed: std.heap.FixedBufferAllocator = .init(&buf);
@@ -135,16 +151,16 @@ pub fn answer(
                 if (err == error.OutOfMemory) {
                     return .{ .status = 413, .body = "{\"errors\":{\"body\":[\"body too large\"]}}" };
                 }
-                const p = c.gfork_conduit_add_comment(toSlice(slug), toSlice(tok), toSlice(""), &out_len);
-                return copyReply(p, out_len, out);
+                const n = c.gfork_conduit_add_comment_into(toSlice(slug), toSlice(tok), toSlice(""), out_sl);
+                return directAnswer(n, out);
             };
-            const p = c.gfork_conduit_add_comment(
+            const n = c.gfork_conduit_add_comment_into(
                 toSlice(slug),
                 toSlice(tok),
                 toSlice(parsed.comment.body),
-                &out_len,
+                out_sl,
             );
-            return copyReply(p, out_len, out);
+            return directAnswer(n, out);
         }
     }
 

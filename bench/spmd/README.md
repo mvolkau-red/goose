@@ -4,14 +4,16 @@ Eleven kernels, each written in Goose with a `simd for`, measured against
 the same source with that loop a plain `for`, and (all but one) against the
 same algorithm in ISPC. The suite answers one
 question and keeps answering it: does the compiler's lane lowering of a
-`simd for` body ([child_threads.md 4.11](../../docs/design/child_threads.md))
+`simd for` body ([implementation.md §6.16](../../docs/implementation.md#616-par-for-and-simd-for))
 give the speed of the compiler built for that programming model, on bodies
 with the control flow and the data layouts real kernels have, and leave the
 bits the scalar loop leaves?
 
 [RESULTS.md](RESULTS.md) has the current numbers. [BASELINE.md](BASELINE.md)
 is the same suite from before the lowering existed, when a `simd for` was
-the scalar loop under a pragma; [GCC.md](GCC.md) is how gcc handled the
+the scalar loop under a pragma; [REDUCTIONS.md](REDUCTIONS.md) measures loops
+that sum, count or take a minimum (`run_reductions.py`), and decides which of
+them run in lanes; [GCC.md](GCC.md) is how gcc handled the
 lane layer's vector-extension implementation, which is why gcc on x86-64
 now takes the intrinsics one; `hand/` is the Mandelbrot row lowered by hand
 that the design started from.

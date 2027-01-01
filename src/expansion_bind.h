@@ -95,6 +95,8 @@ struct ExpansionBinder {
         for (auto t : sf->rets) Type(t);
         for (auto cr : sf->const_requires) Walk(cr);
         Walk(sf->body);
+        for (auto &r : sf->retnames) Hide(r.name);
+        Walk(sf->promise);
         fndepth--;
     }
     void Walk(Node *n) {

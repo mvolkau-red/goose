@@ -8,6 +8,7 @@ import os;
 import fs;
 import proc;
 import json;
+import spec;
 
 namespace tla;
 
@@ -162,7 +163,8 @@ fn check_inline(mod_name: const u8[:], tla_src: const u8[:], cfg_src: const u8[:
         check_error("<tla::check_inline>", 1, str("invalid TLA+ module name `", mod_name, "` (use [A-Za-z0-9_])"));
         return;
     }
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = [];
+    let ok_td = temp_dir(td);
     if !ok_td {
         check_error("<tla::check_inline>", 1, "cannot locate temp_dir()");
         return;
@@ -203,44 +205,56 @@ pure fn sk_is_ident_start(c: u8) -> bool {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
 }
 
-fn sk_extract_first_quoted(s: const u8[:]) -> const u8[:] {
-    var i: i64 = 0;
-    while i < s.len && s[i] != '"' { i += 1; }
-    if i >= s.len { return ""; }
-    i += 1;
-    let qs = i;
-    while i < s.len && s[i] != '"' { i += 1; }
-    if i >= s.len { return ""; }
-    return s[qs..i];
-}
-
 // Stage-2 reflection completeness gate called by `#check #run` emitted from `tla::emit_skeleton`.
-// Inspects ONLY `decl_fns()` and `decl_notes()` (NEVER regex-parsing Goose source bodies!).
+// Uses typed `notes<spec::RefinesNote>` + `decl_body_nodes()` / `decl_call_edges()` so vacuous
+// empty `{}` stub functions are rejected fail-closed (NEVER regex-parsing Goose source bodies!).
 fn check_skeleton_refines(mod_name: const u8[:], actions: const (const u8[:])[:]) {
     let pool = decl_pool();
     let fns = decl_fns();
-    let notes_all = decl_notes();
+    let refs = notes<spec::RefinesNote>(pool[..]);
+    let bnodes = decl_body_nodes();
+    let edges = decl_call_edges();
+    let faccs = decl_field_accesses();
+    var has_body: bool[>..] = [];
+    has_body.resize(fns.len, false);
+    for bn in bnodes {
+        if bn.fn_ >= 0 && bn.fn_ < has_body.len { has_body[bn.fn_] = true; }
+    }
+    for ed in edges {
+        if ed.caller >= 0 && ed.caller < has_body.len { has_body[ed.caller] = true; }
+    }
+    for fa in faccs {
+        if fa.fn_ >= 0 && fa.fn_ < has_body.len { has_body[fa.fn_] = true; }
+    }
     for act in actions {
         var want: u8[>..] = [];
         format(want, mod_name, "::", act);
         var covered = false;
-        for n in notes_all {
-            let nname = decl_str(pool[..], n.name);
-            if nname != "spec::refines" { continue; }
-            let target = sk_extract_first_quoted(decl_str(pool[..], n.args));
-            if target != want[..] { continue; }
-            let owner = decl_str(pool[..], n.owner);
-            for f in fns {
-                if decl_str(pool[..], f.name) == owner {
-                    covered = true;
-                    break;
+        var empty_owner: const u8[:] = pool[0..0];
+        for r in refs {
+            if r.val.target != want[..] { continue; }
+            for fi in 0..fns.len {
+                if decl_str(pool[..], fns[fi].name) == r.owner {
+                    if has_body[fi] {
+                        covered = true;
+                        break;
+                    } else if empty_owner.len == 0 {
+                        empty_owner = r.owner;
+                    }
                 }
             }
             if covered { break; }
         }
         if !covered {
-            check_error("<tla::emit_skeleton>", 1,
-                        str("tla::emit_skeleton completeness gate: TLA+ action `", want[..], "` has no Goose fn annotated with @spec::refines(\"", want[..], "\")"));
+            if empty_owner.len > 0 {
+                check_error("<tla::emit_skeleton>", 1,
+                            str("tla::emit_skeleton completeness gate: `@spec::refines(\"", want[..],
+                                "\")` on `", empty_owner, "` has a vacuous empty body (implement real transition logic)"));
+            } else {
+                check_error("<tla::emit_skeleton>", 1,
+                            str("tla::emit_skeleton completeness gate: TLA+ action `", want[..],
+                                "` has no Goose fn annotated with @spec::refines(\"", want[..], "\")"));
+            }
         }
     }
 }
@@ -253,7 +267,8 @@ fn emit_skeleton(tla_src: const u8[:], mod_name: const u8[:]) {
         fail(str("tla::emit_skeleton: invalid module name `", mod_name, "`"), "<tla::emit_skeleton>", 1);
         return;
     }
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = [];
+    let ok_td = temp_dir(td);
     if !ok_td {
         fail("tla::emit_skeleton: cannot locate temp_dir()", "<tla::emit_skeleton>", 1);
         return;

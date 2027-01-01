@@ -26,10 +26,8 @@ fn resolve_goose(out: u8[>..]&) {
 
 // Positive in-process G3 checkfree dogfood: Z3 discharges slice bounds from caller-discharged `requires`
 // WITHOUT needing `trusted` or `#mono`!
-checkfree fn csr_slice_verified(offs: const u32[:], data: const u8[:], i: i64) -> const u8[:]
-requires i >= 0 && i + 1 < offs.len && offs[i] <= offs[i + 1] && offs[i + 1] <= data.len {
-    let lo = offs[i] as i64;
-    let hi = offs[i + 1] as i64;
+checkfree fn csr_slice_verified(data: const u8[:], lo: i64, hi: i64) -> const u8[:]
+requires lo >= 0 && lo <= hi && hi <= data.len {
     return data[lo..hi];
 }
 
@@ -106,11 +104,11 @@ fn main() { print(one_val()); }
              find(err1[..], "\"verdict\":\"PASS\"") >= 0 &&
              find(err3[..], "\"verdict\":\"PASS\"") >= 0 &&
              find(err1[..], "\"claims\":{\"z3\":[") >= 0 &&
-             find(err3[..], "z3fn9: 3 hit, 1 miss") >= 0 &&
+             find(err3[..], "z3fn13: 3 hit, 1 miss") >= 0 &&
              frc1 == 0 && frc2 == 0 && frc3 == 0 &&
              fe1[..] == fe2[..] &&
              find(fe1[..], "\"verdict\":\"PASS\"") >= 0 &&
-             find(fe3[..], "z3fn9: 2 hit, 0 miss") >= 0;
+             find(fe3[..], "z3fn13: 2 hit, 0 miss") >= 0;
     test::check(r, "g1_g2_z3fn8_opaque_and_sealed_verdict_full_replay", ok);
 }
 
@@ -121,9 +119,13 @@ fn test_2_g3_post_z3_checkfree_and_caller_requires(r: test::Suite&, gbin: const 
     let data = "hello";
     var pos_ok = false;
     let idx: i64 = 1;
-    if idx >= 0 && idx + 1 < offs_s.len && offs_s[idx] <= offs_s[idx + 1] && offs_s[idx + 1] <= data.len {
-        let sl = csr_slice_verified(offs_s, data, idx);
-        pos_ok = sl == "lo";
+    if idx >= 0 && idx + 1 < offs_s.len {
+        let lo: i64 = offs_s[idx];
+        let hi: i64 = offs_s[idx + 1];
+        if lo >= 0 && lo <= hi && hi <= data.len {
+            let sl = csr_slice_verified(data, lo, hi);
+            pos_ok = sl == "lo";
+        }
     }
 
     // 2B. Negative: unproved caller to `checkfree requires` MUST fail compilation!

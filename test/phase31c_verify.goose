@@ -213,10 +213,10 @@ fn k_bfs_small_ok(cur_front: const u64[:], cur_len: u32,
             else if dir == 7 && c3 > 0 { n3 = c3 - 1; en = true; }
             if en {
                 let ns = ((n3 << 12) | (n2 << 8) | (n1 << 4) | n0) + 1;
-                let h = gpu_bfs::mix64(ns);
+                let h = mix64(ns);
                 var probe: u32 = 0;
                 while probe < 64 {
-                    let slot = ((h as u32) + probe) & table_mask;
+                    let slot = ((h as! u32) + probe) & table_mask;
                     if slot < seen.len {
                         let cv = gpu::atomic_load_u64(seen, slot);
                         if cv == ns { break; }
@@ -264,10 +264,10 @@ fn k_bfs_small_bug(cur_front: const u64[:], cur_len: u32,
             else if dir == 3 && c1 > 0 { n1 = c1 - 1; en = true; }
             if en {
                 let ns = ((n1 << 4) | n0) + 1;
-                let h = gpu_bfs::mix64(ns);
+                let h = mix64(ns);
                 var probe: u32 = 0;
                 while probe < 64 {
-                    let slot = ((h as u32) + probe) & table_mask;
+                    let slot = ((h as! u32) + probe) & table_mask;
                     if slot < seen.len {
                         let cv = gpu::atomic_load_u64(seen, slot);
                         if cv == ns { break; }
@@ -316,10 +316,10 @@ fn k_bfs_bench_16m(cur_front: const u64[:], cur_len: u32,
             else if dir == 7 && c3 > 0 { n3 = c3 - 1; en = true; }
             if en {
                 let ns = ((n3 << 24) | (n2 << 16) | (n1 << 8) | n0) + 1;
-                let h = gpu_bfs::mix64(ns);
+                let h = mix64(ns);
                 var probe: u32 = 0;
                 while probe < 64 {
-                    let slot = ((h as u32) + probe) & table_mask;
+                    let slot = ((h as! u32) + probe) & table_mask;
                     if slot < seen.len {
                         let cv = gpu::atomic_load_u64(seen, slot);
                         if cv == ns { break; }
@@ -417,7 +417,7 @@ fn main() {
     else if !env("GOOSE_BIN", exe) || exe.len == 0 { exe.clear(); exe.append("build/goose"); }
     let exe_s: const u8[:] = exe[..];
 
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td);
     var wdir: u8[>..] = [];
     fs::join(wdir, td[..], str("goose_p31c_", pid())[..]);
@@ -515,13 +515,13 @@ fn main() {
                            spec::VerifyOpts { select: "le10,ef_two", progress_every: 0, .. }, rep_ef);
 
         // `max_states: 3` still checks queued state `x == 2` (MUST catch invariant failure on queued state!)
-        // and `max_states: 2` (truncates before `x == 2`) passes `le10` without false `@sometimes` vacuity failure!
+        // and `max_states: 2` fails closed by default (`53C-SPEC-TRUNC-FAILCLOSED`), passing only with `allow_truncated: true`!
         var rep_cap_bad = spec::VerifyReport {};
         spec::verify_exact(b_init1[..], b_acts[..], b_inv_bad[..], b_no_wits[..], b_no_temps[..],
                            spec::VerifyOpts { max_states: 3, progress_every: 0, .. }, rep_cap_bad);
         var rep_cap_ok = spec::VerifyReport {};
         spec::verify_exact(b_init1[..], b_acts[..], b_inv_ok[..], b_wit_vac[..], b_no_temps[..],
-                           spec::VerifyOpts { select: "le10,never_99", max_states: 2, progress_every: 0, .. }, rep_cap_ok);
+                           spec::VerifyOpts { select: "le10,never_99", max_states: 2, progress_every: 0, allow_truncated: true, .. }, rep_cap_ok);
 
         test::check(r, "2b_negative_spec_inv_deadlock_vacuity_multi_init_ef_and_max_states",
                     !rep_inv.ok && rep_inv.failed_kind[..] == "invariant" && rep_inv.trace_states.len == 3 &&
@@ -531,7 +531,7 @@ fn main() {
                     !rep_vac.ok && rep_vac.failed_kind[..] == "sometimes" &&
                     !rep_ef.ok && rep_ef.failed_kind[..] == "ctl_possible" &&
                     !rep_cap_bad.ok && rep_cap_bad.failed_kind[..] == "invariant" &&
-                    rep_cap_ok.ok && rep_cap_ok.states == 2,
+                    rep_cap_ok.ok && rep_cap_ok.truncated && rep_cap_ok.states == 2,
                     str("inv=", rep_inv.failed_kind[..], "/", rep_inv.trace_states.len,
                         " dl=", rep_dl.failed_kind[..], " vac=", rep_vac.failed_kind[..],
                         " ef=", rep_ef.failed_kind[..], " cap_bad=", rep_cap_bad.failed_kind[..],

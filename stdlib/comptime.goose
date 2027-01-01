@@ -198,6 +198,8 @@ struct DeclNoteVal {
     sval:      DeclStr,
     field_off: i64,
     field_len: i64,
+    file:      DeclStr,
+    line:      i64,
 }
 
 struct DeclNoteField {
@@ -239,6 +241,8 @@ struct NoteEntry<T> {
     owner: const u8[:],
     name:  const u8[:],
     val:   T,
+    file:  const u8[:] = "",
+    line:  i64         = 0,
 }
 
 fn note_field_str(pool: const u8[:], fields: const DeclNoteField[:], n: DeclNoteVal, fname: const u8[:], fallback: const u8[:]) -> const u8[:] {
@@ -272,6 +276,18 @@ fn note_field_f64(pool: const u8[:], fields: const DeclNoteField[:], n: DeclNote
     return fallback;
 }
 
+fn note_field_enum(pool: const u8[:], fields: const DeclNoteField[:], n: DeclNoteVal, fname: const u8[:]) -> const u8[:] {
+    for i in n.field_off..n.field_off + n.field_len {
+        if (fields[i].kind == NT_OTHER || fields[i].kind == NT_STR) && decl_str(pool, fields[i].name) == fname {
+            let s = decl_str(pool, fields[i].sval);
+            var dot: i64 = -1;
+            for j in 0..s.len { if s[j] == '.' { dot = j; } }
+            return if dot >= 0 { s[dot + 1..] } else { s };
+        }
+    }
+    return "";
+}
+
 fn notes<T>(pool: const u8[:]) -> NoteEntry<T>[>..] {
     let vals = decl_note_vals();
     let flds = decl_note_fields();
@@ -290,6 +306,15 @@ fn notes<T>(pool: const u8[:]) -> NoteEntry<T>[>..] {
                     v.FA = note_field_i64(pool, flds, nv, FN, v.FA as! i64) as! FTy;
                 } else const if is_float<FTy> {
                     v.FA = note_field_f64(pool, flds, nv, FN, v.FA as f64) as FTy;
+                } else const if is_enum<FTy> {
+                    let ev = note_field_enum(pool, flds, nv, FN);
+                    if ev.len > 0 {
+                        const for <VN, VT> in variants<FTy> {
+                            const if field_count<VT> == 0 {
+                                if ev == VN { v.FA = VT; }
+                            }
+                        }
+                    }
                 } else {
                     #assert false, "comptime::notes<T>: unsupported struct field type";
                 }
@@ -306,7 +331,8 @@ fn notes<T>(pool: const u8[:]) -> NoteEntry<T>[>..] {
         } else {
             #assert false, "comptime::notes<T>: unsupported note type";
         }
-        out.push(NoteEntry<T> { owner: decl_str(pool, nv.owner), name: decl_str(pool, nv.name), val: v });
+        out.push(NoteEntry<T> { owner: decl_str(pool, nv.owner), name: decl_str(pool, nv.name), val: v,
+                                file: decl_str(pool, nv.file), line: nv.line });
     }
     return out;
 }
@@ -492,25 +518,245 @@ pure fn ct_is_valid_ident(s: const u8[:]) -> bool {
     return true;
 }
 
+// ============================================================================
+// Canonical Zero-Alloc Goose Source Lexer (`53C-WEB-PE-HYGIENE-V2`)
+// Handles nested `/* /* */ */` block comments, `//` line comments, `"..."`,
+// `'...'`, `"""..."""` literals, and balanced delimiters without regex drift.
+// ============================================================================
+
+// Advances past a Goose string/char literal starting at `pos` (`"`, `'`, or `"""`).
+pure fn ct_skip_goose_string(src: const u8[:], pos: i64) -> i64 {
+    if pos < 0 || pos >= src.len { return pos; }
+    let q = src[pos];
+    if q == '"' && pos + 2 < src.len && src[pos + 1] == '"' && src[pos + 2] == '"' {
+        // Goose `"""..."""` triple-quoted strings are raw (no backslash escapes; next `"""` closes).
+        var i = pos + 3;
+        while i + 2 < src.len {
+            if src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"' { return i + 3; }
+            i += 1;
+        }
+        return src.len;
+    }
+    if q == '"' || q == '\'' {
+        var i = pos + 1;
+        while i < src.len {
+            if src[i] == '\\' && i + 1 < src.len { i += 2; continue; }
+            if src[i] == q { return i + 1; }
+            i += 1;
+        }
+        return src.len;
+    }
+    return pos;
+}
+
+// Skips whitespace, `//` line comments, and arbitrarily nested `/* /* */ */` block comments.
+pure fn ct_skip_goose_ws_comments(src: const u8[:], pos: i64) -> i64 {
+    var i = pos;
+    while i < src.len {
+        while i < src.len && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1; }
+        if i + 1 < src.len && src[i] == '/' && src[i + 1] == '/' {
+            i += 2;
+            while i < src.len && src[i] != '\n' { i += 1; }
+            continue;
+        }
+        if i + 1 < src.len && src[i] == '/' && src[i + 1] == '*' {
+            i += 2;
+            var depth: i64 = 1;
+            while i + 1 < src.len && depth > 0 {
+                if src[i] == '/' && src[i + 1] == '*' { depth += 1; i += 2; }
+                else if src[i] == '*' && src[i + 1] == '/' { depth -= 1; i += 2; }
+                else { i += 1; }
+            }
+            if depth > 0 { return src.len; }
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+// Returns byte offset right after a leading `namespace ...;` declaration (skipping leading comments, including nested `/* */`), or 0.
+pure fn ct_after_leading_namespace(src: const u8[:]) -> i64 {
+    var i = ct_skip_goose_ws_comments(src, 0);
+    if i + 10 <= src.len && src[i..i + 9] == "namespace" &&
+       (src[i + 9] == ' ' || src[i + 9] == '\t' || src[i + 9] == '\r' || src[i + 9] == '\n') {
+        i += 9;
+        while i < src.len && src[i] != ';' {
+            let nxt = ct_skip_goose_ws_comments(src, i);
+            if nxt > i { i = nxt; continue; }
+            i += 1;
+        }
+        if i < src.len && src[i] == ';' {
+            i += 1;
+            if i < src.len && src[i] == '\r' { i += 1; }
+            if i < src.len && src[i] == '\n' { i += 1; }
+            return i;
+        }
+    }
+    return 0;
+}
+
+// Scans balanced `open_ch ... close_ch` starting at `open_pos`, skipping Goose comments & string/char literals.
+// Returns index of matching `close_ch`, or -1 if unterminated.
+pure fn ct_skip_goose_delim(src: const u8[:], open_pos: i64, open_ch: u8, close_ch: u8) -> i64 {
+    if open_pos < 0 || open_pos >= src.len || src[open_pos] != open_ch { return -1; }
+    var i = open_pos + 1;
+    var depth: i64 = 1;
+    while i < src.len && depth > 0 {
+        let ws = ct_skip_goose_ws_comments(src, i);
+        if ws > i { i = ws; continue; }
+        let c = src[i];
+        if c == '"' || c == '\'' {
+            i = ct_skip_goose_string(src, i);
+            continue;
+        }
+        if c == open_ch { depth += 1; }
+        else if c == close_ch {
+            depth -= 1;
+            if depth == 0 { return i; }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Replaces non-`[A-Za-z0-9_]` bytes with `_`. When `collapse_sep == true`, collapses `::` to a single `_`.
+fn ct_sanitize_ident(s: const u8[:], out: u8[>..]&, collapse_sep: bool = false) {
+    var i: i64 = 0;
+    while i < s.len {
+        let b = s[i];
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+        if ok {
+            out.push(b);
+            i += 1;
+        } else if collapse_sep && b == ':' && i + 1 < s.len && s[i + 1] == ':' {
+            out.push('_');
+            i += 2;
+        } else {
+            out.push('_');
+            i += 1;
+        }
+    }
+}
+
+// Finds the end of one comma-separated note argument starting at `start`, tracking string/char
+// escapes (exact backslash parity!) and `()` / `[]` / `{}` nesting depth.
+// Returns `(end_pos, balanced_ok)`.
+pure fn ct_note_scan_seg(args: const u8[:], start: i64) -> i64, bool {
+    var j = start;
+    var in_q: u8 = 0;
+    var depth: i64 = 0;
+    while j < args.len {
+        let c = args[j];
+        if in_q != 0 {
+            if c == '\\' && j + 1 < args.len { j += 2; continue; }
+            if c == in_q { in_q = 0; }
+            j += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' { in_q = c; j += 1; continue; }
+        if c == '(' || c == '[' || c == '{' { depth += 1; j += 1; continue; }
+        if c == ')' || c == ']' || c == '}' {
+            if depth <= 0 { return j, false; }
+            depth -= 1;
+            j += 1;
+            continue;
+        }
+        if c == ',' && depth == 0 { return j, true; }
+        j += 1;
+    }
+    return j, (in_q == 0 && depth == 0);
+}
+
+// Finds top-level `=` or single `:` (ignoring `::`) key/value separator inside one note segment.
+pure fn ct_note_find_sep(seg: const u8[:]) -> i64 {
+    var in_q: u8 = 0;
+    var depth: i64 = 0;
+    var i: i64 = 0;
+    while i < seg.len {
+        let c = seg[i];
+        if in_q != 0 {
+            if c == '\\' && i + 1 < seg.len { i += 2; continue; }
+            if c == in_q { in_q = 0; }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' { in_q = c; i += 1; continue; }
+        if c == '(' || c == '[' || c == '{' { depth += 1; i += 1; continue; }
+        if c == ')' || c == ']' || c == '}' { if depth > 0 { depth -= 1; } i += 1; continue; }
+        if depth == 0 {
+            if c == '=' { return i; }
+            if c == ':' {
+                if i + 1 < seg.len && seg[i + 1] == ':' { i += 2; continue; }
+                if i > 0 && seg[i - 1] == ':' { i += 1; continue; }
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
 pure fn ct_note_arg(args: const u8[:], key: const u8[:]) -> const u8[:], bool {
     var i: i64 = 0;
     while i < args.len {
-        var in_q = false;
-        var j = i;
-        while j < args.len {
-            let c = args[j];
-            if c == '"' && (j == 0 || args[j - 1] != '\\') { in_q = !in_q; }
-            else if c == ',' && !in_q { break; }
-            j += 1;
-        }
+        let j, ok_s = ct_note_scan_seg(args, i);
+        if !ok_s { return args[0..0], false; }
         let seg = ct_trim(args[i..j]);
-        let eq = find_byte(seg, '=');
-        if eq > 0 && ct_trim(seg[..eq]) == key {
-            return ct_unquote(seg[eq + 1..]), true;
+        let sep = ct_note_find_sep(seg);
+        if sep > 0 && ct_trim(seg[..sep]) == key {
+            return ct_unquote(seg[sep + 1..]), true;
         }
         i = j + 1;
     }
     return args[0..0], false;
+}
+
+// Canonical fail-closed note key validator: rejects bare tokens, unknown keys, duplicate keys,
+// empty values, unclosed quotes, unbalanced brackets, and trailing tokens after a quoted value.
+// Returns `""` on success or the first offending key/token slice on error.
+fn ct_note_check_keys(args: const u8[:], allowed: const (const u8[:])[:]) -> const u8[:] {
+    var seen: bool[>..] = [];
+    seen.resize(allowed.len, false);
+    var i: i64 = 0;
+    while i < args.len {
+        while i < args.len && (args[i] == ' ' || args[i] == '\t' || args[i] == '\n' || args[i] == '\r' || args[i] == ',') {
+            i += 1;
+        }
+        if i >= args.len { break; }
+        let j, ok_s = ct_note_scan_seg(args, i);
+        let seg = ct_trim(args[i..j]);
+        let sep = ct_note_find_sep(seg);
+        if sep == 0 { return "="; }
+        if sep < 0 { return if seg.len > 0 { seg } else { "=" }; }
+        let k = ct_trim(seg[..sep]);
+        if k.len == 0 { return "="; }
+        if !ok_s { return k; }
+        var matched: i64 = -1;
+        for ai in 0..allowed.len {
+            if allowed[ai] == k { matched = ai; break; }
+        }
+        if matched < 0 { return k; }
+        if seen[matched] { return k; }
+        seen[matched] = true;
+        let val = ct_trim(seg[sep + 1..]);
+        if val.len == 0 { return k; }
+        if val[0] == '"' || val[0] == '\'' {
+            // Ensure nothing trails after the closing quote of a quoted value.
+            let q = val[0];
+            var p: i64 = 1;
+            while p < val.len && val[p] != q {
+                if val[p] == '\\' && p + 1 < val.len { p += 2; continue; }
+                p += 1;
+            }
+            if p >= val.len { return k; }
+            if p + 1 < val.len { return val[p + 1..p + 2]; }
+        } else if ct_note_find_sep(val) >= 0 {
+            return "=";
+        }
+        i = j + 1;
+    }
+    return args[0..0];
 }
 
 pure fn ct_same_ns_match(owner: const u8[:], cand: const u8[:], target: const u8[:]) -> bool {
@@ -693,66 +939,55 @@ pure inline fn swar_pack_ci_u64(s: const u8[:]) -> u64 {
     return ct_ascii_lower8(swar_pack_u64(s));
 }
 
-// 8-byte word-mix case-insensitive ASCII hash for Tier-2 PtrHash tables.
+// Case-insensitive ASCII FNV-1a hash matching the exact runtime loop emitted by `emit_static_dispatch` Tier-2!
 pure inline fn ptrhash_fnv1a_ci(s: const u8[:]) -> u64 {
-    var h: u64 = 14695981039346656037 ^ (s.len as! u64);
-    var i: i64 = 0;
-    while i + 8 <= s.len {
-        let w = ct_ascii_lower8(load_le64(s, i));
-        h = (h ^ w) * 0x9e3779b97f4a7c15;
-        h ^= h >> 31;
-        i += 8;
-    }
-    while i < s.len {
-        var b = s[i];
-        if b >= 'A' && b <= 'Z' { b += 32; }
-        h = (h ^ b) * 1099511628211;
-        i += 1;
+    var h: u64 = 14695981039346656037;
+    for b in s {
+        var c = b;
+        if c >= 'A' && c <= 'Z' { c += 32; }
+        h ^= c;
+        h *= 1099511628211;
     }
     return ptrhash_avalanche(h);
 }
 
-fn emit_const_u8_array(out: u8[>..]&, cname: const u8[:], arr: const u8[:]) {
-    ptrhash_emit_u8_const(out, cname, arr);
-}
-
-fn emit_const_u16_array(out: u8[>..]&, cname: const u8[:], arr: const u16[:]) {
-    format(out, "const ", cname, ": u16[", arr.len, "] = [");
+// Generic `.rodata` const array emitter unifying `i8`/`u8`/`i16`/`u16`/`i32`/`u32`/`i64`/`u64`/`bool`/`f32`/`f64`.
+fn emit_const_val<T>(out: u8[>..]&, cname: const u8[:], arr: const T[:]) {
+    var tnm: const u8[:] = "";
+    const if same<T, i8> { tnm = "i8"; }
+    else const if same<T, u8> { tnm = "u8"; }
+    else const if same<T, i16> { tnm = "i16"; }
+    else const if same<T, u16> { tnm = "u16"; }
+    else const if same<T, i32> { tnm = "i32"; }
+    else const if same<T, u32> { tnm = "u32"; }
+    else const if same<T, i64> { tnm = "i64"; }
+    else const if same<T, u64> { tnm = "u64"; }
+    else const if same<T, bool> { tnm = "bool"; }
+    else const if same<T, f32> { tnm = "f32"; }
+    else const if same<T, f64> { tnm = "f64"; }
+    else { #assert false, "emit_const_val<T>: unsupported element type"; }
+    format(out, "const ", cname, ": ", tnm, "[", arr.len, "] = [");
     for i in 0..arr.len {
         if i > 0 { out.append(", "); }
-        format(out, arr[i] as i64);
+        const if same<T, bool> {
+            out.append(if arr[i] { "true" } else { "false" });
+        } else const if same<T, f32> || same<T, f64> || same<T, u64> || same<T, i64> {
+            format(out, arr[i]);
+        } else {
+            format(out, arr[i] as i64);
+        }
     }
     out.append("];\n");
 }
 
-fn emit_const_u32_array(out: u8[>..]&, cname: const u8[:], arr: const u32[:]) {
-    format(out, "const ", cname, ": u32[", arr.len, "] = [");
-    for i in 0..arr.len {
-        if i > 0 { out.append(", "); }
-        format(out, arr[i] as i64);
-    }
-    out.append("];\n");
-}
-
-fn emit_const_i32_array(out: u8[>..]&, cname: const u8[:], arr: const i32[:]) {
-    format(out, "const ", cname, ": i32[", arr.len, "] = [");
-    for i in 0..arr.len {
-        if i > 0 { out.append(", "); }
-        format(out, arr[i] as i64);
-    }
-    out.append("];\n");
-}
+fn emit_const_u8_array(out: u8[>..]&, cname: const u8[:], arr: const u8[:]) { emit_const_val<u8>(out, cname, arr); }
+fn emit_const_u16_array(out: u8[>..]&, cname: const u8[:], arr: const u16[:]) { emit_const_val<u16>(out, cname, arr); }
+fn emit_const_u32_array(out: u8[>..]&, cname: const u8[:], arr: const u32[:]) { emit_const_val<u32>(out, cname, arr); }
+fn emit_const_i32_array(out: u8[>..]&, cname: const u8[:], arr: const i32[:]) { emit_const_val<i32>(out, cname, arr); }
 
 fn emit_escaped_str_lit(out: u8[>..]&, s: const u8[:]) {
     out.push('"');
-    for b in s {
-        if b == '"' || b == '\\' { out.push('\\'); out.push(b); }
-        else if b == '\n' { out.append("\\n"); }
-        else if b == '\r' { out.append("\\r"); }
-        else if b == '\t' { out.append("\\t"); }
-        else if b == 0 { out.append("\\0"); }
-        else { out.push(b); }
-    }
+    ct_escape_quoted(s, out);
     out.push('"');
 }
 
@@ -798,10 +1033,19 @@ fn emit_static_dispatch(out: u8[>..]&, fn_name: const u8[:], keys: const (const 
             return true;
         }
     }
-    // Tier 1: N <= 24 direct `match` / length-bucketed CI
+    // Tier 1: N <= 24 direct `match` (safe when keys lack match-pattern `{`/`}`/`$` metachars) or length-bucketed `if`
     if n <= 24 {
         format(out, "pure fn ", fn_name, "(s: const u8[:]) -> i64 {\n");
+        var has_pat_meta = false;
         if !case_insensitive {
+            for k in keys {
+                if find_byte(k, '{') >= 0 || find_byte(k, '}') >= 0 || find_byte(k, '$') >= 0 {
+                    has_pat_meta = true;
+                    break;
+                }
+            }
+        }
+        if !case_insensitive && !has_pat_meta {
             out.append("    return match s {\n");
             for i in 0..n {
                 out.append("        ");
@@ -810,22 +1054,29 @@ fn emit_static_dispatch(out: u8[>..]&, fn_name: const u8[:], keys: const (const 
             }
             out.append("        _ => -1,\n    };\n}\n");
         } else {
-            out.append("    match s.len {\n");
+            var first_b = true;
             for L in 0..(max_len + 1) {
                 var any = false;
                 for i in 0..n { if keys[i].len == L { any = true; break; } }
                 if !any { continue; }
-                format(out, "        ", L, " => {\n");
+                format(out, if first_b { "    if s.len == " } else { "    else if s.len == " }, L, " {\n");
+                first_b = false;
                 for i in 0..n {
                     if keys[i].len == L {
-                        out.append("            if eq_ignore_ascii_case(s, ");
-                        emit_escaped_str_lit(out, keys[i]);
-                        format(out, ") { return ", i, "; }\n");
+                        if case_insensitive {
+                            out.append("        if eq_ignore_ascii_case(s, ");
+                            emit_escaped_str_lit(out, keys[i]);
+                            format(out, ") { return ", i, "; }\n");
+                        } else {
+                            out.append("        if s == ");
+                            emit_escaped_str_lit(out, keys[i]);
+                            format(out, " { return ", i, "; }\n");
+                        }
                     }
                 }
-                out.append("            return -1;\n        },\n");
+                out.append("    }\n");
             }
-            out.append("        _ => return -1,\n    };\n    return -1;\n}\n");
+            out.append("    return -1;\n}\n");
         }
         return true;
     }
@@ -866,7 +1117,7 @@ fn emit_static_dispatch(out: u8[>..]&, fn_name: const u8[:], keys: const (const 
     format(out, "    let p = ", p_nm, "[(h & ", nb - 1, ") as i64];\n");
     out.append("    var sx = h ^ (((p as u64) + 1) * 0x9e3779b97f4a7c15);\n");
     out.append("    sx ^= sx >> 30; sx *= 0xbf58476d1ce4e5b9; sx ^= sx >> 27;\n");
-    format(out, "    let idx = ", s_nm, "[(sx & ", m - 1, ") as i64] as i64;\n");
+    format(out, "    let idx: i64 = ", s_nm, "[(sx & ", m - 1, ") as i64];\n");
     out.append("    if idx < 0 { return -1; }\n");
     format(out, "    let lo = ", o_nm, "[idx] as i64;\n");
     format(out, "    let hi = ", o_nm, "[idx + 1] as i64;\n");
@@ -920,6 +1171,60 @@ fn gftbl_parse_slab(slab: const u8[:], payload_digest: const u8[32]&,
     return true;
 }
 
+// Stage 53C (`53C-PERF-ON-FLOOR`): Indexed O(1) `GFTBLv1\0` slab view eliminating per-tool
+// `for t in tabs { if t.id == ... }` table-dispatch loops and duplicate stride-validation boilerplate.
+struct GftblSlab {
+    pool_off: i64     = 0,
+    pool_len: i64     = 0,
+    tab_off:  i64[32] = [0; 32],
+    tab_len:  i64[32] = [0; 32],
+    present:  u32     = 0,
+}
+
+fn gftbl_load_slab(slab: const u8[:], payload_digest: const u8[32]&, out: GftblSlab&) -> bool {
+    out = GftblSlab {};
+    var po: i64 = 0;
+    var pl: i64 = 0;
+    var tabs: GftblTable[>..] = [];
+    if !gftbl_parse_slab(slab, payload_digest, po, pl, tabs) { return false; }
+    out.pool_off = po;
+    out.pool_len = pl;
+    for t in tabs {
+        let tid = t.id as i64;
+        if tid >= 32 { out = GftblSlab {}; return false; }
+        let bit = (1 as u32) << (tid as! u32);
+        if (out.present & bit) != 0 { out = GftblSlab {}; return false; }
+        out.tab_off[tid] = t.off;
+        out.tab_len[tid] = t.len;
+        out.present |= bit;
+    }
+    return true;
+}
+
+pure inline fn gftbl_pool(slab: const u8[:], gs: const GftblSlab&) -> const u8[:] {
+    if gs.pool_off < 0 || gs.pool_len < 0 || gs.pool_off > slab.len || gs.pool_len > slab.len - gs.pool_off {
+        return slab[0..0];
+    }
+    return slab[gs.pool_off..gs.pool_off + gs.pool_len];
+}
+
+pure inline fn gftbl_has_tab(gs: const GftblSlab&, dt: i64) -> bool {
+    if dt < 0 || dt >= 32 { return false; }
+    return ((gs.present >> (dt as! u32)) & 1) != 0;
+}
+
+// Returns `(slice, ok)` for table `dt` validated against `stride_w * 8` byte alignment and `slab` bounds.
+// Missing table returns `(empty, true)`; misaligned or out-of-bounds table returns `(empty, false)`.
+pure inline fn gftbl_tab(slab: const u8[:], gs: const GftblSlab&, dt: i64, stride_w: i64 = 1) -> const u8[:], bool {
+    if dt < 0 || dt >= 32 || stride_w <= 0 || stride_w > 1048576 { return slab[0..0], false; }
+    let ln = gs.tab_len[dt];
+    if ln == 0 { return slab[0..0], true; }
+    let off = gs.tab_off[dt];
+    if off < 0 || ln < 0 || off > slab.len || ln > slab.len - off { return slab[0..0], false; }
+    if (ln % (stride_w * 8)) != 0 { return slab[0..0], false; }
+    return slab[off..off + ln], true;
+}
+
 pure inline fn gftbl_i64(tab: const u8[:], word_idx: i64) -> i64 {
     return load_le64(tab, word_idx * 8) as! i64;
 }
@@ -929,4 +1234,338 @@ pure inline fn gftbl_str(pool: const u8[:], tab: const u8[:], word_idx: i64) -> 
     let ln = gftbl_i64(tab, word_idx + 1);
     if off < 0 || ln < 0 || off > pool.len || ln > pool.len - off { return pool[0..0]; }
     return pool[off..off + ln];
+}
+
+// Typed `GFTBLv1` row views (exact `src/comptime.h` 8-byte word strides, eliminating brittle magic word offsets!).
+const GFTBL_W_STRUCT:       i64 = 5;
+const GFTBL_W_FIELD:        i64 = 9;
+const GFTBL_W_FN:           i64 = 6;
+const GFTBL_W_PARAM:        i64 = 6;
+const GFTBL_W_RET:          i64 = 3;
+const GFTBL_W_NOTE:         i64 = 9;
+const GFTBL_W_LAYOUT:       i64 = 5;
+const GFTBL_W_FIELD_LAYOUT: i64 = 7;
+const GFTBL_W_FIELD_ACCESS: i64 = 7;
+const GFTBL_W_CALL_EDGE:    i64 = 6;
+const GFTBL_W_EFFECT:       i64 = 7;
+const GFTBL_W_BODY_NODE:    i64 = 5;
+
+const GFTBL_DT_FN:          i64 = 7;
+const GFTBL_DT_CALL_EDGE:   i64 = 12;
+const GFTBL_DT_EFFECT:      i64 = 13;
+const GFTBL_DT_BODY_NODE:   i64 = 15;
+
+pure inline fn gftbl_row_count(tab: const u8[:], stride_w: i64) -> i64 {
+    if stride_w <= 0 { return 0; }
+    return tab.len / (stride_w * 8);
+}
+
+pure inline fn gftbl_dstr(tab: const u8[:], w: i64) -> DeclStr {
+    return DeclStr { off: gftbl_i64(tab, w), len: gftbl_i64(tab, w + 1) };
+}
+
+pure fn gftbl_read_struct(tab: const u8[:], row: i64) -> DeclStruct, bool {
+    if row < 0 || row >= gftbl_row_count(tab, GFTBL_W_STRUCT) {
+        return DeclStruct { name: DeclStr { off: 0, len: 0 }, file: DeclStr { off: 0, len: 0 }, line: 0 }, false;
+    }
+    let w = row * GFTBL_W_STRUCT;
+    return DeclStruct { name: gftbl_dstr(tab, w), file: gftbl_dstr(tab, w + 2), line: gftbl_i64(tab, w + 4) }, true;
+}
+
+pure fn gftbl_read_field(tab: const u8[:], row: i64) -> DeclField, bool {
+    let z = DeclStr { off: 0, len: 0 };
+    if row < 0 || row >= gftbl_row_count(tab, GFTBL_W_FIELD) {
+        return DeclField { owner: z, name: z, ty: z, file: z, line: 0 }, false;
+    }
+    let w = row * GFTBL_W_FIELD;
+    return DeclField { owner: gftbl_dstr(tab, w), name: gftbl_dstr(tab, w + 2), ty: gftbl_dstr(tab, w + 4),
+                       file: gftbl_dstr(tab, w + 6), line: gftbl_i64(tab, w + 8) }, true;
+}
+
+pure fn gftbl_read_fn(tab: const u8[:], row: i64) -> DeclFn, bool {
+    let z = DeclStr { off: 0, len: 0 };
+    if row < 0 || row >= gftbl_row_count(tab, GFTBL_W_FN) {
+        return DeclFn { name: z, flags: 0, file: z, line: 0 }, false;
+    }
+    let w = row * GFTBL_W_FN;
+    return DeclFn { name: gftbl_dstr(tab, w), flags: gftbl_i64(tab, w + 2),
+                    file: gftbl_dstr(tab, w + 3), line: gftbl_i64(tab, w + 5) }, true;
+}
+
+pure fn gftbl_read_param(tab: const u8[:], row: i64) -> DeclParam, bool {
+    let z = DeclStr { off: 0, len: 0 };
+    if row < 0 || row >= gftbl_row_count(tab, GFTBL_W_PARAM) {
+        return DeclParam { fn_: -1, name: z, ty: z, isvar: 0 }, false;
+    }
+    let w = row * GFTBL_W_PARAM;
+    return DeclParam { fn_: gftbl_i64(tab, w), name: gftbl_dstr(tab, w + 1),
+                       ty: gftbl_dstr(tab, w + 3), isvar: gftbl_i64(tab, w + 5) }, true;
+}
+
+pure fn gftbl_read_ret(tab: const u8[:], row: i64) -> DeclRet, bool {
+    let z = DeclStr { off: 0, len: 0 };
+    if row < 0 || row >= gftbl_row_count(tab, GFTBL_W_RET) { return DeclRet { fn_: -1, ty: z }, false; }
+    let w = row * GFTBL_W_RET;
+    return DeclRet { fn_: gftbl_i64(tab, w), ty: gftbl_dstr(tab, w + 1) }, true;
+}
+
+pure fn gftbl_read_note(tab: const u8[:], row: i64) -> DeclNote, bool {
+    let z = DeclStr { off: 0, len: 0 };
+    if row < 0 || row >= gftbl_row_count(tab, GFTBL_W_NOTE) {
+        return DeclNote { owner: z, name: z, args: z, file: z, line: 0 }, false;
+    }
+    let w = row * GFTBL_W_NOTE;
+    return DeclNote { owner: gftbl_dstr(tab, w), name: gftbl_dstr(tab, w + 2), args: gftbl_dstr(tab, w + 4),
+                      file: gftbl_dstr(tab, w + 6), line: gftbl_i64(tab, w + 8) }, true;
+}
+
+pure fn gftbl_read_layout(tab: const u8[:], row: i64) -> DeclLayoutRow, bool {
+    let z = DeclStr { off: 0, len: 0 };
+    if row < 0 || row >= gftbl_row_count(tab, GFTBL_W_LAYOUT) {
+        return DeclLayoutRow { owner: z, size: 0, align: 0, is_soa: 0 }, false;
+    }
+    let w = row * GFTBL_W_LAYOUT;
+    return DeclLayoutRow { owner: gftbl_dstr(tab, w), size: gftbl_i64(tab, w + 2),
+                           align: gftbl_i64(tab, w + 3), is_soa: gftbl_i64(tab, w + 4) }, true;
+}
+
+pure fn gftbl_read_field_layout(tab: const u8[:], row: i64) -> FieldLayoutRow, bool {
+    let z = DeclStr { off: 0, len: 0 };
+    if row < 0 || row >= gftbl_row_count(tab, GFTBL_W_FIELD_LAYOUT) {
+        return FieldLayoutRow { owner: z, name: z, byte_offset: 0, size: 0, align: 0 }, false;
+    }
+    let w = row * GFTBL_W_FIELD_LAYOUT;
+    return FieldLayoutRow { owner: gftbl_dstr(tab, w), name: gftbl_dstr(tab, w + 2),
+                            byte_offset: gftbl_i64(tab, w + 4), size: gftbl_i64(tab, w + 5),
+                            align: gftbl_i64(tab, w + 6) }, true;
+}
+
+pure fn gftbl_read_field_access(tab: const u8[:], row: i64) -> FieldAccessRow, bool {
+    let z = DeclStr { off: 0, len: 0 };
+    if row < 0 || row >= gftbl_row_count(tab, GFTBL_W_FIELD_ACCESS) {
+        return FieldAccessRow { fn_: -1, owner: z, field: z, access: 0, line: 0 }, false;
+    }
+    let w = row * GFTBL_W_FIELD_ACCESS;
+    return FieldAccessRow { fn_: gftbl_i64(tab, w), owner: gftbl_dstr(tab, w + 1),
+                            field: gftbl_dstr(tab, w + 3), access: gftbl_i64(tab, w + 5),
+                            line: gftbl_i64(tab, w + 6) }, true;
+}
+
+// ============================================================================
+// Stage 53C (`53C-COMPTIME-DX-SINGULARITY`): Lean Flat CSR `DeclIndex`
+// Eliminates O(N^2) reflection scans across comptime plugins (0 nested `root struct`).
+// ============================================================================
+
+root struct DeclIndex {
+    st_mask:       u64     = 0,
+    st_head:       i64[>..] = [],
+    st_next:       i64[>..] = [],
+    st_short_head: i64[>..] = [],
+    st_short_next: i64[>..] = [],
+    fn_mask:       u64     = 0,
+    fn_head:       i64[>..] = [],
+    fn_next:       i64[>..] = [],
+    fn_short_head: i64[>..] = [],
+    fn_short_next: i64[>..] = [],
+    fld_off:       i64[>..] = [],
+    fld_idx:       i64[>..] = [],
+    prm_off:       i64[>..] = [],
+    prm_idx:       i64[>..] = [],
+    ret_off:       i64[>..] = [],
+    ret_idx:       i64[>..] = [],
+    note_mask:     u64     = 0,
+    note_head:     i64[>..] = [],
+    note_next:     i64[>..] = [],
+}
+
+pure fn ct_ht_pow2(n: i64) -> i64 {
+    var p: i64 = 16;
+    while p < n * 2 && p < 1048576 { p <<= 1; }
+    return p;
+}
+
+// Reusable O(N + B) flat CSR builder grouping row indices `0..row_keys.len` by dense integer bucket `0..n_buckets`.
+fn ct_build_csr_by_id(n_buckets: i64, row_keys: const i64[:], offs: i64[>..]&, idxs: i64[>..]&) {
+    offs.clear();
+    idxs.clear();
+    offs.resize(n_buckets + 1, 0);
+    for k in row_keys {
+        if k >= 0 && k < n_buckets { offs[k + 1] += 1; }
+    }
+    for i in 0..n_buckets { offs[i + 1] += offs[i]; }
+    let tot = offs[n_buckets];
+    idxs.resize(tot, 0);
+    var cur: i64[>..] = [];
+    cur.resize(n_buckets, 0);
+    for i in 0..n_buckets { cur[i] = offs[i]; }
+    for ri in 0..row_keys.len {
+        let k = row_keys[ri];
+        if k >= 0 && k < n_buckets {
+            idxs[cur[k]] = ri;
+            cur[k] += 1;
+        }
+    }
+}
+
+fn decl_index_build(di: DeclIndex&, pool: const u8[:],
+                    sts: const DeclStruct[:] = [], fds: const DeclField[:] = [],
+                    fns: const DeclFn[:] = [], params: const DeclParam[:] = [],
+                    rets: const DeclRet[:] = [], notes: const DeclNote[:] = []) {
+    di.st_head.clear(); di.st_next.clear(); di.st_short_head.clear(); di.st_short_next.clear();
+    di.fn_head.clear(); di.fn_next.clear(); di.fn_short_head.clear(); di.fn_short_next.clear();
+    di.fld_off.clear(); di.fld_idx.clear();
+    di.prm_off.clear(); di.prm_idx.clear();
+    di.ret_off.clear(); di.ret_idx.clear();
+    di.note_head.clear(); di.note_next.clear();
+    // 1. Structs hash chains (by exact qname & by short name).
+    let sc = ct_ht_pow2(sts.len);
+    di.st_mask = (sc - 1) as! u64;
+    di.st_head.resize(sc, -1);
+    di.st_next.resize(sts.len, -1);
+    di.st_short_head.resize(sc, -1);
+    di.st_short_next.resize(sts.len, -1);
+    var i = sts.len - 1;
+    while i >= 0 {
+        let nm = decl_str(pool, sts[i].name);
+        let b0 = (ptrhash_fnv1a(nm) & di.st_mask) as i64;
+        di.st_next[i] = di.st_head[b0];
+        di.st_head[b0] = i;
+        let sn = ct_short_name(nm);
+        let b1 = (ptrhash_fnv1a(sn) & di.st_mask) as i64;
+        di.st_short_next[i] = di.st_short_head[b1];
+        di.st_short_head[b1] = i;
+        i -= 1;
+    }
+    // 2. Fields CSR grouped by struct index `si`.
+    var fld_owners: i64[>..] = [];
+    fld_owners.resize(fds.len, -1);
+    for fi in 0..fds.len {
+        let own = decl_str(pool, fds[fi].owner);
+        let si = di_find_struct_exact(di, pool, sts, own);
+        fld_owners[fi] = si;
+    }
+    ct_build_csr_by_id(sts.len, fld_owners[..], di.fld_off, di.fld_idx);
+    // 3. Functions hash chains (by exact qname & by short name, preserving declaration order!).
+    let fc = ct_ht_pow2(fns.len);
+    di.fn_mask = (fc - 1) as! u64;
+    di.fn_head.resize(fc, -1);
+    di.fn_next.resize(fns.len, -1);
+    di.fn_short_head.resize(fc, -1);
+    di.fn_short_next.resize(fns.len, -1);
+    var fi = fns.len - 1;
+    while fi >= 0 {
+        let nm = decl_str(pool, fns[fi].name);
+        let b0 = (ptrhash_fnv1a(nm) & di.fn_mask) as i64;
+        di.fn_next[fi] = di.fn_head[b0];
+        di.fn_head[b0] = fi;
+        let sn = ct_short_name(nm);
+        let b1 = (ptrhash_fnv1a(sn) & di.fn_mask) as i64;
+        di.fn_short_next[fi] = di.fn_short_head[b1];
+        di.fn_short_head[b1] = fi;
+        fi -= 1;
+    }
+    // 4. Params & Rets CSR grouped by `fn_`.
+    var prm_k: i64[>..] = [];
+    prm_k.resize(params.len, -1);
+    for pi in 0..params.len { prm_k[pi] = params[pi].fn_; }
+    ct_build_csr_by_id(fns.len, prm_k[..], di.prm_off, di.prm_idx);
+    var ret_k: i64[>..] = [];
+    ret_k.resize(rets.len, -1);
+    for ri in 0..rets.len { ret_k[ri] = rets[ri].fn_; }
+    ct_build_csr_by_id(fns.len, ret_k[..], di.ret_off, di.ret_idx);
+    // 5. Notes hash chain by `owner` (`"Struct"` or `"Struct.field"` or `"fn"`).
+    let nc = ct_ht_pow2(notes.len);
+    di.note_mask = (nc - 1) as! u64;
+    di.note_head.resize(nc, -1);
+    di.note_next.resize(notes.len, -1);
+    var ni = notes.len - 1;
+    while ni >= 0 {
+        let own = decl_str(pool, notes[ni].owner);
+        let b = (ptrhash_fnv1a(own) & di.note_mask) as i64;
+        di.note_next[ni] = di.note_head[b];
+        di.note_head[b] = ni;
+        ni -= 1;
+    }
+}
+
+pure fn di_find_struct_exact(di: const DeclIndex&, pool: const u8[:], sts: const DeclStruct[:],
+                             qname: const u8[:]) -> i64 {
+    if di.st_head.len == 0 { return -1; }
+    var cur = di.st_head[(ptrhash_fnv1a(qname) & di.st_mask) as i64];
+    while cur >= 0 {
+        if decl_str(pool, sts[cur].name) == qname { return cur; }
+        cur = di.st_next[cur];
+    }
+    return -1;
+}
+
+pure fn di_find_struct(di: const DeclIndex&, pool: const u8[:], sts: const DeclStruct[:],
+                       owner: const u8[:], target: const u8[:]) -> i64 {
+    if find_bytes(target, "::") < 0 && di.st_short_head.len > 0 {
+        let ons = ct_ns_prefix(owner);
+        if ons.len > 0 {
+            var cur = di.st_short_head[(ptrhash_fnv1a(target) & di.st_mask) as i64];
+            while cur >= 0 {
+                let nm = decl_str(pool, sts[cur].name);
+                if ct_ns_prefix(nm) == ons && ct_short_name(nm) == target { return cur; }
+                cur = di.st_short_next[cur];
+            }
+        }
+    }
+    return di_find_struct_exact(di, pool, sts, target);
+}
+
+pure fn di_find_fn_exact(di: const DeclIndex&, pool: const u8[:], fns: const DeclFn[:],
+                         qname: const u8[:]) -> i64 {
+    if di.fn_head.len == 0 { return -1; }
+    var cur = di.fn_head[(ptrhash_fnv1a(qname) & di.fn_mask) as i64];
+    while cur >= 0 {
+        if decl_str(pool, fns[cur].name) == qname { return cur; }
+        cur = di.fn_next[cur];
+    }
+    return -1;
+}
+
+pure fn di_find_fn_in_ns(di: const DeclIndex&, pool: const u8[:], fns: const DeclFn[:],
+                         owner: const u8[:], target: const u8[:]) -> i64 {
+    if find_bytes(target, "::") < 0 && di.fn_short_head.len > 0 {
+        let ons = ct_ns_prefix(owner);
+        if ons.len > 0 {
+            var cur = di.fn_short_head[(ptrhash_fnv1a(target) & di.fn_mask) as i64];
+            while cur >= 0 {
+                let nm = decl_str(pool, fns[cur].name);
+                if ct_ns_prefix(nm) == ons && ct_short_name(nm) == target { return cur; }
+                cur = di.fn_short_next[cur];
+            }
+        }
+    }
+    return di_find_fn_exact(di, pool, fns, target);
+}
+
+pure fn di_has_note(di: const DeclIndex&, pool: const u8[:], notes: const DeclNote[:],
+                    owner: const u8[:], note_name: const u8[:]) -> bool {
+    if di.note_head.len == 0 { return false; }
+    var cur = di.note_head[(ptrhash_fnv1a(owner) & di.note_mask) as i64];
+    while cur >= 0 {
+        if decl_str(pool, notes[cur].owner) == owner && decl_str(pool, notes[cur].name) == note_name {
+            return true;
+        }
+        cur = di.note_next[cur];
+    }
+    return false;
+}
+
+pure inline fn di_struct_fields(di: const DeclIndex&, si: i64) -> i64, i64 {
+    if si < 0 || si + 1 >= di.fld_off.len { return 0, 0; }
+    return di.fld_off[si], di.fld_off[si + 1];
+}
+
+pure inline fn di_fn_params(di: const DeclIndex&, fi: i64) -> i64, i64 {
+    if fi < 0 || fi + 1 >= di.prm_off.len { return 0, 0; }
+    return di.prm_off[fi], di.prm_off[fi + 1];
+}
+
+pure inline fn di_fn_rets(di: const DeclIndex&, fi: i64) -> i64, i64 {
+    if fi < 0 || fi + 1 >= di.ret_off.len { return 0, 0; }
+    return di.ret_off[fi], di.ret_off[fi + 1];
 }

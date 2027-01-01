@@ -8,9 +8,9 @@
 //   3. Exact BFS (`sm::verify_mixed_version_bfs`) over 3-node & 5-node mixed clusters.
 //   4. Live heterogeneous 3-node & 5-node `gfork_vsr` + `gfork_wire` (`VSR2`) + `gfork_records` (`[2][ver:u16le]`)
 //      VOPR with active packet drops, `durable_prepare`/`vsr_recover` crash-recovery, and strict 100%-quorum fences.
-//   5. Optional Stage-42D Z3 `#migrate` proof check (`--verify-z3` -> `goose check --contracts-report`).
+//   5. Optional Stage-42D Z3 `#migrate` proof check (`--verify-z3` -> `goose check --verdict=claims --format=json`).
 
-import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm, gfork_pack.tar_util;
+import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm, gfork_pack.tar_util, cli;
 
 // ---- Strict Input Validation & Pure-Goose POSIX ustar / PAX / GNU-Longname Tar Reader ----
 
@@ -66,7 +66,10 @@ fn extract_tar_goose_files(tar_bytes: const u8[:], paths: csr::CsrBytes&, srcs: 
     csr::csr_clear(srcs);
     var ents: tar_util::TarEntry[>..] = [];
     var names = csr::CsrBytes {};
-    if !tar_util::tar_list_entries_ext(tar_bytes, ents, names) { return false; }
+    var dec: u8[>..] = [];
+    let cap = max(tar_util::TAR_DEFAULT_MAX_BYTES, tar_bytes.len);
+    if !tar_util::tar_list_entries_auto(tar_bytes, ents, names, dec, cap) { return false; }
+    let src = if dec.len > 0 { dec[..] } else { tar_bytes };
     for i in 0..ents.len {
         let e = ents[i];
         if e.typeflag != '0' { continue; }
@@ -74,7 +77,7 @@ fn extract_tar_goose_files(tar_bytes: const u8[:], paths: csr::CsrBytes&, srcs: 
         if !valid_tar_path(nm) { csr::csr_clear(paths); csr::csr_clear(srcs); return false; }
         if ends_with(nm, ".goose") {
             let _ = csr::csr_push(paths, nm);
-            let _ = csr::csr_push(srcs, tar_bytes[e.data_off..e.data_off + e.data_len]);
+            let _ = csr::csr_push(srcs, src[e.data_off..e.data_off + e.data_len]);
         }
     }
     return true;
@@ -85,7 +88,7 @@ fn load_git_archive_goose_files(repo: const u8[:], git_ref: const u8[:], rel_pat
     if !valid_git_ref(git_ref) { return false; }
     if repo.len > 0 && !valid_cli_path(repo) { return false; }
     if rel_path.len > 0 && !valid_rel_path(rel_path) { return false; }
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     if !ok_td { return false; }
     let tar_path = str(td[..], "/gfork_upg_", pid(), "_", clock_ns(), ".tar");
     defer { let _ = delete_file(tar_path[..]); }
@@ -101,9 +104,28 @@ fn load_git_archive_goose_files(repo: const u8[:], git_ref: const u8[:], rel_pat
     if rel_path.len > 0 { av.push("--"); av.push(rel_path); }
     let res = proc::run(av[..]);
     if res.code != 0 { return false; }
-    var raw: u8[>..] = [];
-    if !read_file(tar_path[..], raw) { return false; }
-    return extract_tar_goose_files(raw[..], paths, srcs);
+    csr::csr_clear(paths);
+    csr::csr_clear(srcs);
+    var ents: tar_util::TarEntry[>..] = [];
+    var names = csr::CsrBytes {};
+    if !tar_util::tar_scan_fd(tar_path[..], ents, names) { return false; }
+    var entry_buf: u8[>..] = [];
+    for i in 0..ents.len {
+        let e = ents[i];
+        if e.typeflag != '0' { continue; }
+        let nm = csr::csr_get(names, i);
+        if !valid_tar_path(nm) { csr::csr_clear(paths); csr::csr_clear(srcs); return false; }
+        if ends_with(nm, ".goose") {
+            let cap = max(tar_util::TAR_DEFAULT_MAX_BYTES, e.data_len);
+            if !tar_util::tar_read_entry_fd(tar_path[..], e, entry_buf, cap) {
+                csr::csr_clear(paths); csr::csr_clear(srcs);
+                return false;
+            }
+            let _ = csr::csr_push(paths, nm);
+            let _ = csr::csr_push(srcs, entry_buf[..]);
+        }
+    }
+    return true;
 }
 
 // ---- Comment/String-Aware, File-Qualified Static Schema & Wire Contract Analyzer ----
@@ -215,10 +237,13 @@ fn append_compact_sig(src: const u8[:], out: u8[>..]&) {
     }
 }
 
-const CI_WIRE: u8 = 1;
-const CI_REC:  u8 = 2;
-const CI_SM:   u8 = 3;
-const CI_MIG:  u8 = 4;
+const CI_WIRE:      u8 = 1;
+const CI_REC:       u8 = 2;
+const CI_SM:        u8 = 3;
+const CI_MIG:       u8 = 4;
+const CI_STRUCT:    u8 = 5;
+const CI_ENUM:      u8 = 6;
+const CI_CONST_INT: u8 = 7;
 
 struct ContractItem {
     kind:     u8  = 0,
@@ -238,19 +263,15 @@ root struct ContractSnapshot {
     has_fence_require_all: bool                  = false,
     saw_fence_disable:     bool                  = false,
     fence_ver_dynamic:     bool                  = false,
+    fence_ver_idents:      u8[>..]               = [],
     max_fence_ver:         u32                   = 0,
     bad_migrate_ver:       bool                  = false,
     dup_symbol:            bool                  = false,
 }
 
 pure fn snap_key_hash(kind: u8, qname: const u8[:]) -> u64 {
-    var h: u64 = 0xcbf29ce484222325 ^ (kind as u64);
-    h *= 0x100000001b3;
-    for b in qname {
-        h ^= b;
-        h *= 0x100000001b3;
-    }
-    return h ^ ((qname.len as! u64) << 48);
+    let h0 = (0xcbf29ce484222325 ^ (kind as u64)) * 0x100000001b3;
+    return fnv1a_64(qname, h0) ^ ((qname.len as! u64) << 48);
 }
 
 fn snap_find(s: const ContractSnapshot&, kind: u8, qname: const u8[:]) -> i64 {
@@ -360,9 +381,53 @@ fn parse_struct_fields_sig(src: const u8[:], open_brace: i64, sig_out: u8[>..]&)
     return p;
 }
 
+// Parses ordered variants + payload signatures inside `enum Name { ... }` (comment/string/bracket-aware).
+fn parse_enum_variants_sig(src: const u8[:], open_brace: i64, sig_out: u8[>..]&) -> i64 {
+    sig_out.clear();
+    var p = open_brace + 1;
+    var bd: i64 = 1;
+    var nvars: i64 = 0;
+    while p < src.len && bd > 0 {
+        p = skip_ws_comments(src, p);
+        if p >= src.len { break; }
+        if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
+        if src[p] == '}' { bd -= 1; p += 1; continue; }
+        if bd == 1 && is_ident_ch(src[p]) {
+            let vs = p;
+            var pd: i64 = 0;
+            var br: i64 = 0;
+            while p < src.len {
+                p = skip_ws_comments(src, p);
+                if p >= src.len { break; }
+                let ch = src[p];
+                if ch == '"' || ch == '\'' { p = skip_lit(src, p); continue; }
+                if ch == '(' { pd += 1; p += 1; continue; }
+                if ch == ')' && pd > 0 { pd -= 1; p += 1; continue; }
+                if ch == '[' { br += 1; p += 1; continue; }
+                if ch == ']' && br > 0 { br -= 1; p += 1; continue; }
+                if ch == '{' { bd += 1; p += 1; continue; }
+                if ch == '}' {
+                    if bd == 1 && pd == 0 && br == 0 { break; }
+                    if bd > 1 { bd -= 1; }
+                    p += 1; continue;
+                }
+                if bd == 1 && pd == 0 && br == 0 && ch == ',' { break; }
+                p += 1;
+            }
+            if nvars > 0 { sig_out.push(';'); }
+            append_compact_sig(src[vs..p], sig_out);
+            nvars += 1;
+            if p < src.len && src[p] == ',' { p += 1; }
+            continue;
+        }
+        p += 1;
+    }
+    return p;
+}
+
 // Extracts target schema version integer from `propose_version_fence(..., <ver>, ...)` or `apply_version_fence(..., <ver>)`.
 // Returns false on wrong arity, missing version arg, or invalid literal (`< 2` or `> 65535`).
-fn record_fence_call_ver(tok: const u8[:], args: const u8[:], snap: ContractSnapshot&) -> bool {
+fn record_fence_call_ver(file_key: const u8[:], tok: const u8[:], args: const u8[:], snap: ContractSnapshot&) -> bool {
     // `propose_version_fence(r, net, s, ver, ...)` -> arg idx 3
     // `propose_version_fence_durable(r, core, dev, net, s, ver, ...)` -> arg idx 5
     // `apply_version_fence(core, dev, s, ver)` -> arg idx 3
@@ -394,6 +459,14 @@ fn record_fence_call_ver(tok: const u8[:], args: const u8[:], snap: ContractSnap
                     return true;
                 }
                 snap.fence_ver_dynamic = true;
+                var all_id = true;
+                for ch in av { if !is_ident_ch(ch) && ch != ':' { all_id = false; break; } }
+                if all_id {
+                    snap.fence_ver_idents.append(file_key);
+                    snap.fence_ver_idents.push('\t');
+                    snap.fence_ver_idents.append(av);
+                    snap.fence_ver_idents.push('\n');
+                }
                 return true;
             }
             idx += 1;
@@ -410,11 +483,14 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
     var tmp_sig: u8[>..] = [];
     var qname:   u8[>..] = [];
     var prev_was_fn = false;
+    var bd: i64 = 0;
     while i < src.len {
         i = skip_ws_comments(src, i);
         if i >= src.len { break; }
         let b = src[i];
         if b == '"' || b == '\'' { i = skip_lit(src, i); prev_was_fn = false; continue; }
+        if b == '{' { bd += 1; prev_was_fn = false; i += 1; continue; }
+        if b == '}' { if bd > 0 { bd -= 1; } prev_was_fn = false; i += 1; continue; }
 
         if b == '#' {
             prev_was_fn = false;
@@ -496,7 +572,7 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
                         scan += 1;
                     }
                     if st_name.len > 0 && scan < src.len && src[scan] == '{' {
-                        let _ = parse_struct_fields_sig(src, scan, tmp_sig);
+                        let end_p = parse_struct_fields_sig(src, scan, tmp_sig);
                         let hdr_tail = trim_ascii(src[hdr_s..scan]);
                         let inv_pos = find(hdr_tail, "invariant");
                         if inv_pos >= 0 {
@@ -507,6 +583,8 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
                         qname.append(file_key); qname.append("::"); qname.append(st_name);
                         if nname == "record" { snap_push(snap, CI_REC, qname[..], tmp_sig[..]); }
                         else { snap_push(snap, CI_SM, qname[..], tmp_sig[..]); }
+                        i = end_p;
+                        continue;
                     }
                 }
             }
@@ -523,7 +601,7 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
                     let q = skip_ws_comments(src, i);
                     if q < src.len && src[q] == '(' {
                         let pe = skip_paren_group(src, q);
-                        if pe > q + 1 && record_fence_call_ver(tok, src[q + 1..pe - 1], snap) {
+                        if pe > q + 1 && record_fence_call_ver(file_key, tok, src[q + 1..pe - 1], snap) {
                             snap.has_version_fence = true;
                             if tok == "apply_version_fence" { snap.has_fence_require_all = true; }
                         }
@@ -542,32 +620,74 @@ fn scan_contract_src(file_key: const u8[:], src: const u8[:], snap: ContractSnap
                     }
                 }
             }
-            if tok == "const" {
+            if bd == 0 && (tok == "struct" || tok == "enum") {
+                let is_enum_decl = tok == "enum";
+                var scan = skip_ws_comments(src, i);
+                let nm_s = scan;
+                while scan < src.len && is_ident_ch(src[scan]) { scan += 1; }
+                let tname = src[nm_s..scan];
+                while scan < src.len && src[scan] != '{' && src[scan] != ';' {
+                    scan = skip_ws_comments(src, scan);
+                    if scan >= src.len || src[scan] == '{' || src[scan] == ';' { break; }
+                    if src[scan] == '"' || src[scan] == '\'' { scan = skip_lit(src, scan); continue; }
+                    scan += 1;
+                }
+                if tname.len > 0 && scan < src.len && src[scan] == '{' {
+                    qname.clear();
+                    qname.append(file_key); qname.append("::"); qname.append(tname);
+                    if is_enum_decl {
+                        let end_p = parse_enum_variants_sig(src, scan, tmp_sig);
+                        snap_push(snap, CI_ENUM, qname[..], tmp_sig[..]);
+                        i = end_p;
+                        prev_was_fn = false;
+                        continue;
+                    } else if snap_find(snap, CI_REC, qname[..]) < 0 && snap_find(snap, CI_SM, qname[..]) < 0 {
+                        let end_p = parse_struct_fields_sig(src, scan, tmp_sig);
+                        snap_push(snap, CI_STRUCT, qname[..], tmp_sig[..]);
+                        i = end_p;
+                        prev_was_fn = false;
+                        continue;
+                    }
+                }
+            } else if bd == 0 && tok == "const" {
                 var p = skip_ws_comments(src, i);
                 let ns = p;
                 while p < src.len && is_ident_ch(src[p]) { p += 1; }
                 let cname = src[ns..p];
-                if is_wire_const_name(cname) {
-                    while p < src.len && src[p] != '=' && src[p] != ';' {
+                // Stop before `{`, `}`, `)`, `,` so `fn(x: const u8[:])` / `const if` never scan into bodies!
+                while p < src.len && src[p] != '=' && src[p] != ';' &&
+                      src[p] != '{' && src[p] != '}' && src[p] != ')' && src[p] != ',' {
+                    p = skip_ws_comments(src, p);
+                    if p >= src.len || src[p] == '=' || src[p] == ';' ||
+                       src[p] == '{' || src[p] == '}' || src[p] == ')' || src[p] == ',' { break; }
+                    if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
+                    p += 1;
+                }
+                if cname.len > 0 && cname != "if" && cname != "for" && p < src.len && src[p] == '=' {
+                    p += 1;
+                    let vs = p;
+                    while p < src.len && src[p] != ';' && src[p] != '{' && src[p] != '}' {
                         p = skip_ws_comments(src, p);
-                        if p >= src.len || src[p] == '=' || src[p] == ';' { break; }
+                        if p >= src.len || src[p] == ';' || src[p] == '{' || src[p] == '}' { break; }
                         if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
                         p += 1;
                     }
-                    if p < src.len && src[p] == '=' {
-                        p += 1;
-                        let vs = p;
-                        while p < src.len && src[p] != ';' {
-                            p = skip_ws_comments(src, p);
-                            if p >= src.len || src[p] == ';' { break; }
-                            if src[p] == '"' || src[p] == '\'' { p = skip_lit(src, p); continue; }
-                            p += 1;
-                        }
+                    if p < src.len && src[p] == ';' {
                         tmp_sig.clear();
                         append_compact_sig(src[vs..p], tmp_sig);
-                        qname.clear();
-                        qname.append(file_key); qname.append("::"); qname.append(cname);
-                        snap_push(snap, CI_WIRE, qname[..], tmp_sig[..]);
+                        let iv, ok_iv = parse_int(tmp_sig[..]);
+                        if ok_iv && iv >= 2 && iv <= 65535 {
+                            qname.clear();
+                            qname.append(file_key); qname.append("::"); qname.append(cname);
+                            if snap_find(snap, CI_CONST_INT, qname[..]) < 0 {
+                                snap_push(snap, CI_CONST_INT, qname[..], tmp_sig[..], iv as! u32);
+                            }
+                        }
+                        if is_wire_const_name(cname) {
+                            qname.clear();
+                            qname.append(file_key); qname.append("::"); qname.append(cname);
+                            snap_push(snap, CI_WIRE, qname[..], tmp_sig[..]);
+                        }
                     }
                 }
             }
@@ -588,6 +708,17 @@ struct StaticDiffResult {
     records_checked:       i64  = 0,
     machines_checked:      i64  = 0,
     migrations_found:      i64  = 0,
+}
+
+pure fn file_matches_mod(cfile: const u8[:], mod_name: const u8[:]) -> bool {
+    if mod_name.len == 0 { return true; }
+    if cfile == mod_name { return true; }
+    let suf = str(mod_name, ".goose");
+    if cfile == suf[..] { return true; }
+    let slash_suf = str("/", suf[..]);
+    if ends_with(cfile, slash_suf[..]) { return true; }
+    let dir_seg = str("/", mod_name, "/");
+    return find(cfile, dir_seg[..]) >= 0;
 }
 
 fn diff_contracts(old_c: const ContractSnapshot&, new_c: const ContractSnapshot&, reason_out: u8[>..]&) -> StaticDiffResult {
@@ -668,12 +799,137 @@ fn diff_contracts(old_c: const ContractSnapshot&, new_c: const ContractSnapshot&
                 let nit = new_c.items[idx];
                 let nsig = new_c.arena[nit.val_off..nit.val_off + nit.val_len];
                 if nsig != ov {
-                    let additive = (ov.len == 0 && nsig.len > 0) ||
-                                   (nsig.len > ov.len && nsig[..ov.len] == ov && nsig[ov.len] == ';');
-                    if additive { r.has_irreversible_v2 = true; }
+                    // `53B-SEC-SUPPLY-HARDEN`: split `fields|inv:...` before additive prefix check so adding
+                    // fields to an invariant-bearing `#sm::machine` works AND invariant mutations fail closed!
+                    let oi = find(ov, "|inv:");
+                    let ni = find(nsig, "|inv:");
+                    let oflds = if oi >= 0 { ov[..oi] } else { ov };
+                    let oinv  = if oi >= 0 { ov[oi..] } else { ov[0..0] };
+                    let nflds = if ni >= 0 { nsig[..ni] } else { nsig };
+                    let ninv  = if ni >= 0 { nsig[ni..] } else { nsig[0..0] };
+                    let flds_add = (nflds == oflds) || (oflds.len == 0 && nflds.len > 0) ||
+                                   (nflds.len > oflds.len && nflds[..oflds.len] == oflds && nflds[oflds.len] == ';');
+                    if flds_add && oinv == ninv { r.has_irreversible_v2 = true; }
                     else {
                         r.has_breaking_wire = true;
                         if reason_out.len == 0 { format(reason_out, "mutated_sm_machine_state:", qn); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 1b (`53B-SEC-SUPPLY-HARDEN`): Transitive cycle-safe check of non-`#record` nested structs
+    // and enums referenced by `#record` or `#sm::machine` fields (catches field mutations & enum reorders!).
+    var ref_seen: u8[>..] = [];
+    ref_seen.resize(old_c.items.len, 0);
+    var ref_q: i64[>..] = [];
+    for ii in 0..old_c.items.len {
+        let k = old_c.items[ii].kind;
+        if k == CI_REC || k == CI_SM {
+            ref_seen[ii] = 1;
+            ref_q.push(ii);
+        }
+    }
+    var rqh: i64 = 0;
+    while rqh < ref_q.len {
+        let ui = ref_q[rqh];
+        rqh += 1;
+        let uit = old_c.items[ui];
+        let uqn = old_c.arena[uit.name_off..uit.name_off + uit.name_len];
+        let uval = old_c.arena[uit.val_off..uit.val_off + uit.val_len];
+        let sep_u = find(uqn, "::");
+        let ufile = if sep_u >= 0 { uqn[..sep_u] } else { uqn[0..0] };
+        let inv_cut = find(uval, "|inv:");
+        let fpart = if inv_cut >= 0 { uval[..inv_cut] } else { uval };
+        // Scan ONLY type expressions (between `:` and `;` in `field:Type;...`), supporting both
+        // same-file types and cross-file `mod::Type` or unique short-name references!
+        var fp: i64 = 0;
+        while fp < fpart.len {
+            let semi_rel = find_byte(fpart[fp..], ';');
+            let seg = if semi_rel >= 0 { fpart[fp..fp + semi_rel] } else { fpart[fp..] };
+            fp = if semi_rel >= 0 { fp + semi_rel + 1 } else { fpart.len };
+            let col = find_byte(seg, ':');
+            let texpr = if col >= 0 && col + 1 < seg.len { seg[col + 1..] } else { seg };
+            var tp: i64 = 0;
+            while tp < texpr.len {
+                if is_ident_ch(texpr[tp]) {
+                    let ts = tp;
+                    while tp < texpr.len && (is_ident_ch(texpr[tp]) || texpr[tp] == ':') { tp += 1; }
+                    let raw_t = texpr[ts..tp];
+                    let sep_q = find(raw_t, "::");
+                    let tmod = if sep_q >= 0 { raw_t[..sep_q] } else { raw_t[0..0] };
+                    let idt  = if sep_q >= 0 { raw_t[sep_q + 2..] } else { raw_t };
+                    if idt.len == 0 { continue; }
+                    // First try same-file match; if qualified (`mod::Type`) or not in same file, match cross-file!
+                    var matched_same = false;
+                    for ci in 0..old_c.items.len {
+                        let ck = old_c.items[ci].kind;
+                        if ck != CI_STRUCT && ck != CI_ENUM { continue; }
+                        let cqn = old_c.arena[old_c.items[ci].name_off..old_c.items[ci].name_off + old_c.items[ci].name_len];
+                        let sep_c = find(cqn, "::");
+                        let cfile = if sep_c >= 0 { cqn[..sep_c] } else { cqn[0..0] };
+                        let cname = if sep_c >= 0 { cqn[sep_c + 2..] } else { cqn };
+                        if cname != idt { continue; }
+                        if tmod.len == 0 && cfile == ufile {
+                            matched_same = true;
+                            if ref_seen[ci] == 0 { ref_seen[ci] = 1; ref_q.push(ci); }
+                        }
+                    }
+                    if !matched_same {
+                        for ci in 0..old_c.items.len {
+                            if ref_seen[ci] != 0 { continue; }
+                            let ck = old_c.items[ci].kind;
+                            if ck != CI_STRUCT && ck != CI_ENUM { continue; }
+                            let cqn = old_c.arena[old_c.items[ci].name_off..old_c.items[ci].name_off + old_c.items[ci].name_len];
+                            let sep_c = find(cqn, "::");
+                            let cfile = if sep_c >= 0 { cqn[..sep_c] } else { cqn[0..0] };
+                            let cname = if sep_c >= 0 { cqn[sep_c + 2..] } else { cqn };
+                            if cname != idt { continue; }
+                            if tmod.len == 0 || file_matches_mod(cfile, tmod) {
+                                ref_seen[ci] = 1;
+                                ref_q.push(ci);
+                            }
+                        }
+                    }
+                } else {
+                    tp += 1;
+                }
+            }
+        }
+    }
+    for ci in 0..old_c.items.len {
+        if ref_seen[ci] == 0 { continue; }
+        let it = old_c.items[ci];
+        if it.kind != CI_STRUCT && it.kind != CI_ENUM { continue; }
+        let qn = old_c.arena[it.name_off..it.name_off + it.name_len];
+        let ov = old_c.arena[it.val_off..it.val_off + it.val_len];
+        let idx = snap_find(new_c, it.kind, qn);
+        if it.kind == CI_STRUCT {
+            if idx < 0 {
+                r.has_breaking_wire = true;
+                if reason_out.len == 0 { format(reason_out, "removed_nested_struct:", qn); }
+            } else {
+                let nit = new_c.items[idx];
+                if new_c.arena[nit.val_off..nit.val_off + nit.val_len] != ov {
+                    r.has_breaking_wire = true;
+                    if reason_out.len == 0 { format(reason_out, "mutated_nested_struct:", qn); }
+                }
+            }
+        } else {
+            if idx < 0 {
+                r.has_breaking_wire = true;
+                if reason_out.len == 0 { format(reason_out, "removed_nested_enum:", qn); }
+            } else {
+                let nit = new_c.items[idx];
+                let nsig = new_c.arena[nit.val_off..nit.val_off + nit.val_len];
+                if nsig != ov {
+                    let appended = (ov.len == 0 && nsig.len > 0) ||
+                                   (nsig.len > ov.len && nsig[..ov.len] == ov && nsig[ov.len] == ';');
+                    if appended { r.has_irreversible_v2 = true; }
+                    else {
+                        r.has_breaking_wire = true;
+                        if reason_out.len == 0 { format(reason_out, "reordered_or_mutated_enum:", qn); }
                     }
                 }
             }
@@ -704,10 +960,50 @@ fn diff_contracts(old_c: const ContractSnapshot&, new_c: const ContractSnapshot&
         }
     }
 
-    // Verify `version_fence` target version covers any newly bumped `#migrate(..., ver = N)` (blocks V2->V3 stale fence!).
-    let fence_ver_ok = new_c.fence_ver_dynamic ||
-                       (max_new_mig_ver <= max_old_mig_ver) ||
-                       (new_c.max_fence_ver >= max_new_mig_ver);
+    // Verify `version_fence` target version covers any newly bumped `#migrate(..., ver = N)`
+    // (`53B-SEC-SUPPLY-HARDEN`: closes global `fence_ver_dynamic` bypass! Resolves ONLY top-level
+    // `CI_CONST_INT` in the exact calling file or unambiguous qualified module; fails closed on conflict!).
+    var eff_max_fence_ver: u32 = new_c.max_fence_ver;
+    if new_c.fence_ver_idents.len > 0 {
+        var fp: i64 = 0;
+        while fp < new_c.fence_ver_idents.len {
+            let nl = find_byte(new_c.fence_ver_idents[fp..], '\n');
+            let row = if nl >= 0 { new_c.fence_ver_idents[fp..fp + nl] } else { new_c.fence_ver_idents[fp..] };
+            fp = if nl >= 0 { fp + nl + 1 } else { new_c.fence_ver_idents.len };
+            let tab = find_byte(row, '\t');
+            if tab < 0 || tab + 1 >= row.len { continue; }
+            let call_file = row[..tab];
+            let fid = trim_ascii(row[tab + 1..]);
+            if fid.len == 0 { continue; }
+            let sep_f = find(fid, "::");
+            let mod_f = if sep_f >= 0 { fid[..sep_f] } else { fid[0..0] };
+            let short_f = if sep_f >= 0 { fid[sep_f + 2..] } else { fid };
+            var matched_cnt: i64 = 0;
+            var matched_ver: u32 = 0;
+            var conflict = false;
+            for cit in new_c.items {
+                if cit.kind != CI_CONST_INT { continue; }
+                let cqn = new_c.arena[cit.name_off..cit.name_off + cit.name_len];
+                let sep_c = find(cqn, "::");
+                let cfile = if sep_c >= 0 { cqn[..sep_c] } else { cqn[0..0] };
+                let short_c = if sep_c >= 0 { cqn[sep_c + 2..] } else { cqn };
+                if short_c != short_f { continue; }
+                let file_ok = if mod_f.len == 0 { cfile == call_file } else { file_matches_mod(cfile, mod_f) };
+                if !file_ok { continue; }
+                if matched_cnt > 0 && cit.ver != matched_ver { conflict = true; }
+                matched_cnt += 1;
+                matched_ver = cit.ver;
+            }
+            if matched_cnt == 1 && !conflict && matched_ver > eff_max_fence_ver {
+                eff_max_fence_ver = matched_ver;
+            }
+        }
+    }
+    let fence_ver_ok = (max_new_mig_ver <= max_old_mig_ver) ||
+                       (eff_max_fence_ver >= max_new_mig_ver);
+    if !fence_ver_ok && new_c.fence_ver_dynamic && reason_out.len == 0 {
+        reason_out.append("unverified_dynamic_fence_version");
+    }
     r.has_version_fence = new_c.has_version_fence && fence_ver_ok;
     return r;
 }
@@ -890,9 +1186,9 @@ fn run_mixed_version_vopr_3(seeds: i64) -> VoprUpgradeStats {
             gfork_vsr::replica_init_durable(r1, 1, 3, 1, false, false, 0, t0);
             gfork_vsr::replica_init_durable(r2, 2, 3, 1, false, false, 0, t0);
         } else {
-            gfork_vsr::replica_init(r0, 0, 3, 1, false, t0);
-            gfork_vsr::replica_init(r1, 1, 3, 1, false, t0);
-            gfork_vsr::replica_init(r2, 2, 3, 1, false, t0);
+            gfork_vsr::replica_init_mem(r0, 0, 3, 1, false, t0);
+            gfork_vsr::replica_init_mem(r1, 1, 3, 1, false, t0);
+            gfork_vsr::replica_init_mem(r2, 2, 3, 1, false, t0);
         }
         r0.fence_require_all = true; r1.fence_require_all = true; r2.fence_require_all = true;
 
@@ -1078,11 +1374,11 @@ fn run_mixed_version_vopr_5(seeds: i64) -> VoprUpgradeStats {
         let t0 = time::clock_mono(clk);
         var r0 = gfork_vsr::VsrReplica {}; var r1 = gfork_vsr::VsrReplica {}; var r2 = gfork_vsr::VsrReplica {};
         var r3 = gfork_vsr::VsrReplica {}; var r4 = gfork_vsr::VsrReplica {};
-        gfork_vsr::replica_init(r0, 0, 5, 1, false, t0); r0.fence_require_all = true;
-        gfork_vsr::replica_init(r1, 1, 5, 1, false, t0); r1.fence_require_all = true;
-        gfork_vsr::replica_init(r2, 2, 5, 1, false, t0); r2.fence_require_all = true;
-        gfork_vsr::replica_init(r3, 3, 5, 1, false, t0); r3.fence_require_all = true;
-        gfork_vsr::replica_init(r4, 4, 5, 1, false, t0); r4.fence_require_all = true;
+        gfork_vsr::replica_init_mem(r0, 0, 5, 1, false, t0); r0.fence_require_all = true;
+        gfork_vsr::replica_init_mem(r1, 1, 5, 1, false, t0); r1.fence_require_all = true;
+        gfork_vsr::replica_init_mem(r2, 2, 5, 1, false, t0); r2.fence_require_all = true;
+        gfork_vsr::replica_init_mem(r3, 3, 5, 1, false, t0); r3.fence_require_all = true;
+        gfork_vsr::replica_init_mem(r4, 4, 5, 1, false, t0); r4.fence_require_all = true;
 
         // Upgrade 2/5 -> failover V1 (r0) -> V2 (r1) -> write V1 record -> emergency rollback r1 -> V1!
         if !gfork_vsr::upgrade_replica_binary(r1, 2) || !gfork_vsr::upgrade_replica_binary(r2, 2) {
@@ -1170,7 +1466,7 @@ fn emit_upgrade_mermaid(bfs: const sm::MixedVerBfsResult&, replicas: i64, out: u
 }
 
 // Conservative check: returns false if `fpath` may depend on external local modules or `#import_file` assets
-// not captured by hashing `fpath` alone (fail-closed soundness for `upg_mig1` CAS!).
+// not captured by hashing `fpath` alone (fail-closed soundness for `upg_mig2` CAS!).
 fn is_self_contained_z3_file(fpath: const u8[:]) -> bool {
     var src: u8[>..] = [];
     if !read_file(fpath, src) { return false; }
@@ -1203,8 +1499,132 @@ fn is_self_contained_z3_file(fpath: const u8[:]) -> bool {
     return true;
 }
 
+// Strictly parses `goose check --verdict=claims --format=json` output (rejecting duplicate keys,
+// any non-zero failed/vacuous/unknown/overbudget/folded_false/admitted_by_assert counter, and any
+// non-note item except the exact benign generated `__z3_migrate_*` `(return)` wrapper invariant).
+fn parse_z3_claims_verdict(raw: const u8[:], exit_code: i64) -> bool {
+    var obj_off = find(raw, "{\"verdict\":");
+    if obj_off < 0 { obj_off = find_byte(raw, '{'); }
+    if obj_off < 0 { return false; }
+    var r = json::reader(raw[obj_off..]);
+    var scratch: u8[>..] = [];
+    var seen_top: u32 = 0;
+    var verdict_pass = false;
+    var proved: i64 = 0;
+    var total: i64 = 0;
+    var vacuous: i64 = 0;
+    var kept: i64 = 0;
+    var unknown: i64 = 0;
+    var overbudget: i64 = 0;
+    var folded_false: i64 = 0;
+    var laws_failed: i64 = 0;
+    var gpu_failed: i64 = 0;
+    var sa_admitted: i64 = 0;
+    var sa_folded: i64 = 0;
+    var sa_unbroken: i64 = 0;
+    var failures_cnt: i64 = 0;
+    var benign_gen_ret: i64 = 0;
+    var bad_items: i64 = 0;
+    var has_req_proved = false;
+    var has_ens_proved = false;
+    var bad_json = false;
+    json::each_member_decoded(r) { key =>
+        if key == "verdict" {
+            if (seen_top & (1 << 0)) != 0 { bad_json = true; } seen_top |= (1 << 0);
+            scratch.clear();
+            let v = json::read_string(r, scratch);
+            if r.error.len > 0 || (v != "PASS" && v != "FAIL") { bad_json = true; }
+            verdict_pass = (v == "PASS");
+        } else if key == "contracts" {
+            if (seen_top & (1 << 1)) != 0 { bad_json = true; } seen_top |= (1 << 1);
+            json::each_member_decoded(r) { ck =>
+                if ck == "proved" { proved = json::read_int(r); }
+                else if ck == "total" { total = json::read_int(r); }
+                else if ck == "vacuous" { vacuous = json::read_int(r); }
+                else if ck == "kept" { kept = json::read_int(r); }
+                else if ck == "unknown" { unknown = json::read_int(r); }
+                else if ck == "overbudget" { overbudget = json::read_int(r); }
+                else if ck == "folded_false" { folded_false = json::read_int(r); }
+                else { json::skip(r); }
+            };
+        } else if key == "laws" {
+            if (seen_top & (1 << 2)) != 0 { bad_json = true; } seen_top |= (1 << 2);
+            json::each_member_decoded(r) { lk =>
+                if lk == "failed" { laws_failed = json::read_int(r); }
+                else { json::skip(r); }
+            };
+        } else if key == "gpu_kernels" {
+            if (seen_top & (1 << 3)) != 0 { bad_json = true; } seen_top |= (1 << 3);
+            json::each_member_decoded(r) { gk =>
+                if gk == "failed" { gpu_failed = json::read_int(r); }
+                else { json::skip(r); }
+            };
+        } else if key == "spec_audit" {
+            if (seen_top & (1 << 4)) != 0 { bad_json = true; } seen_top |= (1 << 4);
+            json::each_member_decoded(r) { sk =>
+                if sk == "admitted_by_assert" { sa_admitted = json::read_int(r); }
+                else if sk == "folded_false" { sa_folded = json::read_int(r); }
+                else if sk == "unbroken" { sa_unbroken = json::read_int(r); }
+                else { json::skip(r); }
+            };
+        } else if key == "failures" {
+            if (seen_top & (1 << 5)) != 0 { bad_json = true; } seen_top |= (1 << 5);
+            json::each_element(r) {
+                failures_cnt += 1;
+                json::skip(r);
+            };
+        } else if key == "items" {
+            if (seen_top & (1 << 6)) != 0 { bad_json = true; } seen_top |= (1 << 6);
+            json::each_element(r) {
+                var rule_b: u8[>..] = [];
+                var lvl_b: u8[>..] = [];
+                var msg_b: u8[>..] = [];
+                var gen_f = false;
+                var seen_i: u32 = 0;
+                json::each_member_decoded(r) { ik =>
+                    if ik == "rule" {
+                        if (seen_i & 1) != 0 { bad_json = true; } seen_i |= 1;
+                        scratch.clear(); rule_b.append(json::read_string(r, scratch));
+                    } else if ik == "level" {
+                        if (seen_i & 2) != 0 { bad_json = true; } seen_i |= 2;
+                        scratch.clear(); lvl_b.append(json::read_string(r, scratch));
+                    } else if ik == "message" {
+                        if (seen_i & 4) != 0 { bad_json = true; } seen_i |= 4;
+                        scratch.clear(); msg_b.append(json::read_string(r, scratch));
+                    } else if ik == "generated" {
+                        if (seen_i & 8) != 0 { bad_json = true; } seen_i |= 8;
+                        gen_f = json::read_bool(r);
+                    } else { json::skip(r); }
+                };
+                if rule_b[..] == "goose/contract/proved" && starts_with(msg_b[..], "requires proved") {
+                    has_req_proved = true;
+                } else if rule_b[..] == "goose/contract/proved" && starts_with(msg_b[..], "ensures proved") {
+                    has_ens_proved = true;
+                } else if rule_b[..] == "goose/invariant/kept" && gen_f && find(msg_b[..], "(return)") >= 0 {
+                    benign_gen_ret += 1;
+                } else if lvl_b[..] != "note" {
+                    bad_items += 1;
+                }
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    if !json::finish(r) || bad_json || (seen_top & 3) != 3 || failures_cnt > 0 || bad_items > 0 {
+        return false;
+    }
+    if vacuous != 0 || unknown != 0 || overbudget != 0 || folded_false != 0 ||
+       laws_failed != 0 || gpu_failed != 0 || sa_admitted != 0 || sa_folded != 0 || sa_unbroken != 0 {
+        return false;
+    }
+    if proved <= 0 || kept != benign_gen_ret || proved + benign_gen_ret != total { return false; }
+    if !has_req_proved || !has_ens_proved { return false; }
+    return (verdict_pass && exit_code == 0) || (benign_gen_ret > 0 && exit_code == 1);
+}
+
 fn check_one_z3_file(gbin: const u8[:], fpath: const u8[:], memo: cas::StatMemo&, cas_dir: const u8[:]) -> bool {
-    // Stage 47B (`CP-166`): CAS `upg_mig1` receipt keyed by pure content BLAKE3(goose_bin) + BLAKE3(fpath).
+    // Stage 47B (`CP-166`) + `53C-VERIF-HONESTY-P0`: CAS `upg_mig2` receipt keyed by pure content
+    // BLAKE3(goose_bin) + BLAKE3(fpath), strictly verified via `cas::verify_receipt` before trusting cache!
     var bin_hex: u8[>..] = [];
     var file_hex: u8[>..] = [];
     var ckey: u8[>..] = [];
@@ -1212,55 +1632,19 @@ fn check_one_z3_file(gbin: const u8[:], fpath: const u8[:], memo: cas::StatMemo&
                    cas::hash_file_memo(memo, gbin, bin_hex, cas_dir) &&
                    cas::hash_file_memo(memo, fpath, file_hex, cas_dir);
     if have_key {
-        cas::key_hex2("upg_mig1", bin_hex[..], file_hex[..], ckey);
+        cas::key_hex2("upg_mig2", bin_hex[..], file_hex[..], ckey);
         var rec: u8[>..] = [];
-        if cas::get_receipt(ckey[..], rec, cas_dir) {
-            var r = json::reader(rec[..]);
-            var scratch: u8[>..] = [];
-            var got_schema = false;
-            var got_key = false;
-            var got_ok = false;
-            var cached_ok = false;
-            json::each_member(r) { k =>
-                if k == "schema" {
-                    scratch.clear();
-                    if json::read_string(r, scratch) == "gfork.receipt.v1" { got_schema = true; }
-                } else if k == "key" {
-                    scratch.clear();
-                    if json::read_string(r, scratch) == ckey[..] { got_key = true; }
-                } else if k == "ok" {
-                    cached_ok = json::read_bool(r);
-                    got_ok = true;
-                } else {
-                    json::skip(r);
-                }
-            };
-            if json::finish(r) && got_schema && got_key && got_ok { return cached_ok; }
+        if cas::get_receipt(ckey[..], rec, cas_dir) && cas::verify_receipt(rec[..], true, ckey[..]) {
+            return true;
         }
     }
-    let av: (const u8[:])[] = [gbin, "check", fpath, "--contracts-report"];
+    let av: (const u8[:])[] = [gbin, "check", "--verdict=claims", "--format=json", fpath];
     let r = proc::run(av[..]);
     if r.code < 0 { return false; } // Transient spawn failure: never cache!
-    var ok_res = false;
-    if r.code == 0 {
-        var comb: u8[>..] = [];
-        comb.append(r.out[..]);
-        comb.append(r.err[..]);
-        var has_bad = find(comb[..], "refuted") >= 0 || find(comb[..], "ensures kept") >= 0 ||
-                      find(comb[..], "requires kept") >= 0 || find(comb[..], "invariant kept") >= 0;
-        if !has_bad {
-            // Reject ANY unproved/rlimit/not-modeled `kept (` verdict except benign `__z3_migrate_*` `(return)` wrapper lines!
-            var ls: i64 = 0;
-            while ls < comb.len {
-                var le = ls;
-                while le < comb.len && comb[le] != '\n' { le += 1; }
-                let line = comb[ls..le];
-                if find(line, "kept (") >= 0 && find(line, "(return)") < 0 { has_bad = true; break; }
-                ls = le + 1;
-            }
-        }
-        ok_res = !has_bad && find(comb[..], "requires proved") >= 0 && find(comb[..], "ensures proved") >= 0;
-    }
+    var comb: u8[>..] = [];
+    comb.append(r.out[..]);
+    if comb.len == 0 { comb.append(r.err[..]); }
+    let ok_res = parse_z3_claims_verdict(comb[..], r.code);
     if have_key {
         let _ = cas::put_receipt(ckey[..], "upgrade_check.z3", ok_res, "{}", cas_dir);
     }
@@ -1291,7 +1675,7 @@ fn verify_z3_migrate_files(to_file: const u8[:], new_paths: const csr::CsrBytes&
         return check_one_z3_file(gbin[..], to_file, memo, cas_dir[..]);
     }
     // Git-archive mode: materialize only files that actually contain parsed `#migrate` decls (ignores comments!).
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     if !ok_td { return false; }
     let work = str(td[..], "/gfork_z3mig_", pid(), "_", clock_ns());
     if !fs::make_dirs(work[..]) { return false; }
@@ -1487,7 +1871,8 @@ Usage: goose run tools/upgrade_check.goose -- [options]
   --to-file <v2.goose>    Direct V_{n+1} source file (instead of git archive)
   --replicas <3|5>        Cluster size for VOPR & Mermaid (default: 3; BFS always checks 3 & 5)
   --seeds <N>             Deterministic VOPR seeds (default: 16, range 1..200)
-  --verify-z3             Run `goose check --contracts-report` on target `#migrate` file(s)
+  --verify-z3             Run `goose check --verdict=claims --format=json` on target `#migrate` file(s)
+  --static-only           Skip VOPR simulation (run static contract diff + exact 3/5-node BFS in <50 ms)
   --out-mermaid <file>    Emit Mermaid sequenceDiagram (upgrade timeline or BFS counterexample)
   --format=json|text      Output format (default: text)
   --selftest              Run built-in Stage 46B self-test
@@ -1499,6 +1884,7 @@ struct CliCfg {
     seeds:       i64  = 16,
     format_json: bool = false,
     verify_z3:   bool = false,
+    static_only: bool = false,
     selftest:    bool = false,
 }
 
@@ -1516,18 +1902,20 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
-        if a == "--help" || a == "-h" { print_usage(); return; }
-        if a == "--selftest" || a == "--self-test" { cfg.selftest = true; i += 1; continue; }
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help { print_usage(); return; }
+        if cf == cli::CommonFlag.SelfTest { cfg.selftest = true; i += 1; continue; }
         if a == "--verify-z3" { cfg.verify_z3 = true; i += 1; continue; }
-        if a == "--json" || a == "--format=json" { cfg.format_json = true; i += 1; continue; }
-        if a == "--format=text" { cfg.format_json = false; i += 1; continue; }
+        if a == "--static-only" { cfg.static_only = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { cfg.format_json = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatText { cfg.format_json = false; i += 1; continue; }
         if i + 1 >= av.len {
             eprint("goose upgrade-check: unknown or incomplete flag: ", a);
             exit(2);
         }
         let v = av[i + 1];
         if a == "--format" {
-            if v == "json" { cfg.format_json = true; }
+            if v == "json" || v == "agent" { cfg.format_json = true; }
             else if v == "text" { cfg.format_json = false; }
             else { eprint("goose upgrade-check: invalid --format: ", v); exit(2); }
             i += 2; continue;
@@ -1628,13 +2016,13 @@ fn main() {
     let bfs_main = if !bfs3.safe { bfs3 } else if !bfs5.safe { bfs5 } else if cfg.replicas == 5 { bfs5 } else { bfs3 };
     let bfs_safe = bfs3.safe && bfs5.safe;
 
-    // Live heterogeneous VSR + VSR2 + `[2][ver:u16le]` VOPR (3-node or 5-node!).
-    var vopr = VoprUpgradeStats {};
-    if bfs_safe {
+    // Live heterogeneous VSR + VSR2 + `[2][ver:u16le]` VOPR (skipped when `--static-only` <50 ms mode is set!).
+    var vopr = VoprUpgradeStats { ok: false };
+    if bfs_safe && !cfg.static_only {
         vopr = if cfg.replicas == 5 { run_mixed_version_vopr_5(cfg.seeds) } else { run_mixed_version_vopr_3(cfg.seeds) };
     }
 
-    // Optional Stage-42D Z3 `#migrate` proof verification via `goose check --contracts-report`!
+    // Optional Stage-42D Z3 `#migrate` proof verification via `goose check --verdict=claims --format=json`!
     var z3_ok = true;
     if cfg.verify_z3 {
         if !verify_z3_migrate_files(to_file[..], new_paths, new_srcs, new_c) {
@@ -1643,7 +2031,7 @@ fn main() {
         }
     }
 
-    let safe = !diff.has_breaking_wire && bfs_safe && vopr.ok && z3_ok;
+    let safe = !diff.has_breaking_wire && bfs_safe && (cfg.static_only || vopr.ok) && z3_ok;
     var viol: u8[>..] = [];
     if !safe {
         if reason.len > 0 { viol.append(reason[..]); }
@@ -1668,6 +2056,7 @@ fn main() {
         var jw = json::Writer { out: jout, indent: 0 };
         json::write_object(jw) {
             json::write_key(jw, "safe");                  json::write_bool(jw, safe);
+            json::write_key(jw, "static_only");           json::write_bool(jw, cfg.static_only);
             json::write_key(jw, "bfs_safe");              json::write_bool(jw, bfs_safe);
             json::write_key(jw, "vopr_safe");             json::write_bool(jw, vopr.ok);
             json::write_key(jw, "z3_ok");                 json::write_bool(jw, z3_ok);

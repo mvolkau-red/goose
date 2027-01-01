@@ -913,7 +913,8 @@ fn claim_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: s
     if p.wal_backed {
         let idx = find_msg_idx(p, out.offset);
         if idx < 0 { return false; }
-        let wkey = stream_wal_key16(p.name[..], out.offset, false);
+        let ph = if p.part_hash64 != 0 { p.part_hash64 } else { stream_part_hash64(p.name[..]) };
+        let wkey = stream_wal_key16_hashed(ph, out.offset, false);
         var raw: u8[>..] = [];
         let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
         let dec = if iok && found { decode_stream_wal_val(raw[..]) } else { DecodedStreamWalVal {} };
@@ -941,7 +942,8 @@ fn claim_wal<D>(p: StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: s
 fn persist_wal_status<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                          idx: i64) -> bool {
     let m = p.msgs[idx];
-    let skey = stream_wal_key16(p.name[..], m.offset, true);
+    let ph = if p.part_hash64 != 0 { p.part_hash64 } else { stream_part_hash64(p.name[..]) };
+    let skey = stream_wal_key16_hashed(ph, m.offset, true);
     var sval: u8[32] = [0; 32];
     encode_status_delta(m, sval);
     let need = gfork_core::align_page_up(gfork_core::WAL_PAGE_HDR + gfork_core::WAL_REC_HDR + 16 + STREAM_STATUS_BYTES);
@@ -1618,6 +1620,32 @@ fn group_pac_count_acked(g: const StreamGroupPac&) -> i64 {
     return pac::pac_wire_card(acked[..]);
 }
 
+// Binary-search first Cold segment with `last_offset >= from_offset` (O(log S) instead of linear scan!).
+pure fn cold_seg_lb(segs: const ColdStreamSeg[:], from_offset: u64) -> i64 {
+    var lo: i64 = 0;
+    var hi = segs.len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if segs[mid].last_offset < from_offset { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+// O(1) hot `p.msgs` start index for `offset >= from_offset` via `find_msg_idx` + gap-safe binary-search fallback!
+pure fn msgs_start_idx(p: const StreamPartition&, from_offset: u64) -> i64 {
+    if p.msgs.len == 0 { return 0; }
+    if from_offset <= p.msgs[0].offset { return 0; }
+    let ex = find_msg_idx(p, from_offset);
+    if ex >= 0 { return ex; }
+    var lo: i64 = 0;
+    var hi = p.msgs.len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if p.msgs[mid].offset < from_offset { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
 // Seamlessly tails messages `offset >= from_offset` across Cold S3 segments -> Hot RAM in order!
 fn watch_from<C>(p: const StreamPartition&, store: C&, from_offset: u64, max_items: i64,
                  offsets_out: u64[>..]&, payloads_out: u8[][>..]&) -> bool {
@@ -1629,9 +1657,9 @@ fn watch_from<C>(p: const StreamPartition&, store: C&, from_offset: u64, max_ite
     var skey: u8[>..] = [];
     var raw: u8[>..] = [];
     var et: u8[>..] = [];
-    for seg in p.cold_segs {
+    for si in cold_seg_lb(p.cold_segs[..], from_offset)..p.cold_segs.len {
+        let seg = p.cold_segs[si];
         if offsets_out.len >= lim { return true; }
-        if seg.last_offset < from_offset { continue; }
         stream_seg_key(p.name[..], seg.seg_id, skey);
         if !::obj_get(store, skey[..], raw, et) { return false; }
         if raw.len < 8 || raw[0..4] != "GST1" { return false; }
@@ -1653,8 +1681,9 @@ fn watch_from<C>(p: const StreamPartition&, store: C&, from_offset: u64, max_ite
             pos += plen;
         }
     }
-    for m in p.msgs {
+    for mi in msgs_start_idx(p, from_offset)..p.msgs.len {
         if offsets_out.len >= lim { break; }
+        let m = p.msgs[mi];
         if m.offset >= from_offset {
             offsets_out.push(m.offset);
             payloads_out.push(str(p.payload_arena[m.p_off..m.p_off + m.p_len]));
@@ -1678,14 +1707,14 @@ fn seal_cold_segment_wal<D, C>(p: StreamPartition&, core: gfork_core::GforkCore&
     var hdr: u8[4] = [0; 4];
     buf.append(hdr[..]);
     var rec_hdr: u8[12] = [0; 12];
-    var wkey: u8[>..] = [];
+    let ph = if p.part_hash64 != 0 { p.part_hash64 } else { stream_part_hash64(p.name[..]) };
     var raw: u8[>..] = [];
     var sealed_bytes: i64 = 0;
     for m in p.msgs {
         if m.offset <= up_to_offset {
             if m.status == MsgStatus.Ready || m.status == MsgStatus.Leased { return false; }
             if m.p_len > 0xFFFFFFFF || count >= 0xFFFFFFFF { return false; }
-            stream_wal_key_bin(p.name[..], m.offset, false, wkey);
+            let wkey = stream_wal_key16_hashed(ph, m.offset, false);
             let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
             if !iok || !found { return false; }
             let dec = decode_stream_wal_val(raw[..]);
@@ -1763,9 +1792,9 @@ fn watch_from_wal_tiered<D, C>(p: const StreamPartition&, core: gfork_core::Gfor
     var skey: u8[>..] = [];
     var raw: u8[>..] = [];
     var et: u8[>..] = [];
-    for seg in p.cold_segs {
+    for si in cold_seg_lb(p.cold_segs[..], from_offset)..p.cold_segs.len {
+        let seg = p.cold_segs[si];
         if offsets_out.len >= lim { return true; }
-        if seg.last_offset < from_offset { continue; }
         stream_seg_key(p.name[..], seg.seg_id, skey);
         if !::obj_get(store, skey[..], raw, et) { return false; }
         if raw.len < 8 || raw[0..4] != "GST1" { return false; }
@@ -1787,12 +1816,13 @@ fn watch_from_wal_tiered<D, C>(p: const StreamPartition&, core: gfork_core::Gfor
             pos += plen;
         }
     }
-    var wkey: u8[>..] = [];
-    for m in p.msgs {
+    let ph = if p.part_hash64 != 0 { p.part_hash64 } else { stream_part_hash64(p.name[..]) };
+    for mi in msgs_start_idx(p, from_offset)..p.msgs.len {
         if offsets_out.len >= lim { break; }
+        let m = p.msgs[mi];
         if m.offset < from_offset { continue; }
         if p.wal_backed {
-            stream_wal_key_bin(p.name[..], m.offset, false, wkey);
+            let wkey = stream_wal_key16_hashed(ph, m.offset, false);
             let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
             if !iok || !found { return false; }
             let dec = decode_stream_wal_val(raw[..]);
@@ -1815,13 +1845,14 @@ fn watch_from_wal<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, de
     payloads_out.clear();
     if max_items == 0 { return true; }
     let lim = if max_items < 0 { 1024 } else { max_items };
-    var wkey: u8[>..] = [];
+    let ph = if p.part_hash64 != 0 { p.part_hash64 } else { stream_part_hash64(p.name[..]) };
     var raw: u8[>..] = [];
-    for m in p.msgs {
+    for mi in msgs_start_idx(p, from_offset)..p.msgs.len {
         if offsets_out.len >= lim { break; }
+        let m = p.msgs[mi];
         if m.offset < from_offset { continue; }
         if p.wal_backed {
-            stream_wal_key(p.name[..], m.offset, wkey);
+            let wkey = stream_wal_key16_hashed(ph, m.offset, false);
             let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
             if !iok || !found { return false; }
             let dec = decode_stream_wal_val(raw[..]);
@@ -2253,11 +2284,11 @@ fn dlq_peek_wal<D>(p: const StreamPartition&, core: gfork_core::GforkCore&, dev:
     payloads_out.clear();
     if !p.wal_backed { return dlq_peek(p, max_items, offsets_out, payloads_out), true; }
     let lim = if max_items <= 0 { p.dlq_offsets.len } else { min(max_items, p.dlq_offsets.len) };
-    var wkey: u8[>..] = [];
+    let ph = if p.part_hash64 != 0 { p.part_hash64 } else { stream_part_hash64(p.name[..]) };
     var raw: u8[>..] = [];
     for i in 0..lim {
         let off = p.dlq_offsets[i];
-        stream_wal_key_bin(p.name[..], off, false, wkey);
+        let wkey = stream_wal_key16_hashed(ph, off, false);
         let found, iok = gfork_core::get(core, dev, s, gfork_core::STREAM_TABLE_ID, wkey[..], raw);
         if !iok || !found { return offsets_out.len, false; }
         let dec = decode_stream_wal_val(raw[..]);

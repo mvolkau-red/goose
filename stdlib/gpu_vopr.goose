@@ -36,6 +36,36 @@ pure fn mix64(x: u64) -> u64 {
     return z ^ (z >> 31);
 }
 
+// `53C-EXTERNAL-TUNE` (MatrixSearch #3c): Prime-stride non-winner CPU parity audit seed selection.
+const AUDIT_PRIME_STRIDE: u64 = 104729;
+
+pure fn audit_seed_index(seed: u64, wave: u64, n_seeds: u32) -> u32 {
+    if n_seeds == 0 { return 0; }
+    return ((seed + AUDIT_PRIME_STRIDE * wave) % n_seeds) as! u32;
+}
+
+pure fn audit_seed_for_wave(cfg: GpuVoprCfg, wave: u64) -> u64 {
+    return cfg.base_seed + audit_seed_index(cfg.base_seed, wave, cfg.num_seeds);
+}
+
+// `53C-EXTERNAL-TUNE` (Stage-A 0-GPU/0-lease preflight validator): validates `GpuVoprCfg` before GPU lease.
+fn preflight_cfg(cfg: GpuVoprCfg, max_threads: i64, err: u8[>..]&) -> bool {
+    err.clear();
+    let bsz: u32 = if cfg.block_x == 0 { 256 } else { cfg.block_x };
+    let max_bx: u32 = if max_threads > 0 && max_threads < 1024 { max_threads as u32 } else { 1024 };
+    if (bsz % 32) != 0 || bsz > max_bx {
+        format(err, "block_x (", bsz, ") must be a multiple of 32 in 32..", max_bx);
+        return false;
+    }
+    if cfg.num_seeds == 0 { return true; }
+    let gx = gpu::grid_1d(cfg.num_seeds, bsz);
+    if (gx as u64) * bsz > 0x100000000 {
+        err.append("num_seeds overflows 32-bit GPU gid_x grid range");
+        return false;
+    }
+    return true;
+}
+
 // Kernel signature contract for `k`:
 //   #gpu::kernel(256)
 //   fn vopr_step(base_seed: u64, num_seeds: u32, steps: u32,
@@ -59,19 +89,12 @@ fn run_seeds(ctx: const gpu::DeviceContext&, k: const gpu::Kernel&,
     rep.err.clear();
 
     if cfg.num_seeds == 0 { return; }
+    if !preflight_cfg(cfg, ctx.max_threads, rep.err) {
+        rep.ok = false;
+        return;
+    }
     let bsz: u32 = if cfg.block_x == 0 { 256 } else { cfg.block_x };
-    let max_bx: u32 = if ctx.max_threads > 0 && ctx.max_threads < 1024 { ctx.max_threads as u32 } else { 1024 };
-    if (bsz % 32) != 0 || bsz > max_bx {
-        rep.ok = false;
-        format(rep.err, "block_x (", bsz, ") must be a multiple of 32 in 32..", max_bx);
-        return;
-    }
     let gx = gpu::grid_1d(cfg.num_seeds, bsz);
-    if (gx as u64) * bsz > 0x100000000 {
-        rep.ok = false;
-        rep.err.append("num_seeds overflows 32-bit GPU gid_x grid range");
-        return;
-    }
     let fcap: i64 = if cfg.max_failures == 0 { 64 } else { cfg.max_failures };
     let d_meta, ok_m = gpu::alloc<u32>(ctx, 4);
     let d_fseeds, ok_s = gpu::alloc<u64>(ctx, fcap);

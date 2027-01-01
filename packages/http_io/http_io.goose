@@ -26,22 +26,16 @@ extern fn wake_fd(h: i64) -> i64 = "goose_hio_wake_fd";
 extern fn wake(h: i64) = "goose_hio_wake";
 extern fn poll_raw(h: i64, fds: i64[>..]&, kinds: i64[>..]&, timeout_ms: i64) -> i64 = "goose_hio_poll";
 extern fn poll_slots_raw(h: i64, fds: i64[>..]&, slots: i64[>..]&, kinds: i64[>..]&, timeout_ms: i64) -> i64 = "goose_hio_poll_slots";
-extern fn enable_ktls(fd: i64, is_tx: bool, key: const u8[:], iv: const u8[:], salt: const u8[:], rec_seq: const u8[:]) -> bool = "goose_hio_enable_ktls";
-extern fn tls_ctx_new(cert_path: const u8[:], key_path: const u8[:]) -> i64 = "goose_hio_tls_ctx_new";
-extern fn tls_ctx_free(ctx: i64) = "goose_hio_tls_ctx_free";
-extern fn tls_new(ctx: i64, fd: i64) -> i64 = "goose_hio_tls_new";
-extern fn tls_accept_step(ssl: i64) -> i64 = "goose_hio_tls_accept_step";
-extern fn tls_alpn_is_h2(ssl: i64) -> i64 = "goose_hio_tls_alpn_is_h2";
-extern fn tls_recv(ssl: i64, out: u8[>..]&, max_bytes: i64) -> i64 = "goose_hio_tls_recv";
-extern fn tls_send(ssl: i64, data: const u8[:]) -> i64 = "goose_hio_tls_send";
-extern fn tls_free(ssl: i64) = "goose_hio_tls_free";
 extern fn backend_raw(h: i64) -> i64 = "goose_hio_backend";
 
 // General completion-based proactor I/O (`stdlib/io_ring.goose`) raw bindings.
 extern fn ior_ring_new(max_slots: i64, rx_bufs: i64, rx_buf_size: i64) -> i64 = "goose_ior_ring_new";
 extern fn ior_ring_free(h: i64) = "goose_ior_ring_free";
 extern fn ior_listen(h: i64, host: const u8[:], port: i64, reuseport: bool) -> i64 = "goose_ior_listen";
+extern fn ior_add_listen(h: i64, host: const u8[:], port: i64, reuseport: bool) -> i64 = "goose_ior_add_listen";
+extern fn ior_attach_reuseport_cbpf(fd: i64, n_workers: i64) -> bool = "goose_ior_attach_reuseport_cbpf";
 extern fn ior_adopt_listen(h: i64, listen_fd: i64) -> bool = "goose_ior_adopt_listen";
+extern fn ior_stop_accept(h: i64) -> bool = "goose_ior_stop_accept";
 extern fn ior_local_port(h: i64) -> i64 = "goose_ior_local_port";
 extern fn ior_rx_ptr(h: i64, buf_id: i64, len: i64) -> u64 = "goose_ior_rx_ptr";
 extern fn ior_rx_into(h: i64, buf_id: i64, len: i64, out: u8[>..]&) -> i64 = "goose_ior_rx_into";
@@ -77,8 +71,14 @@ extern fn ior_stats(h: i64, out48: u8[:]) -> bool = "goose_ior_stats";
 extern fn ior_wait(h: i64, ev_kinds: i64[>..]&, ev_slots: i64[>..]&, ev_gens: i64[>..]&,
                    ev_aux: i64[>..]&, ev_lens: i64[>..]&, timeout_ms: i64) -> i64 = "goose_ior_wait";
 extern fn ior_connect(h: i64, host: const u8[:], port: i64, timeout_ms: i64) -> i64 = "goose_ior_connect";
+extern fn ior_set_keep_fd(h: i64, on: bool) -> bool = "goose_ior_set_keep_fd";
+extern fn ior_promote_recv(h: i64, slot: i64, gen: i64) -> bool = "goose_ior_promote_recv";
 extern fn ior_enable_ktls(h: i64, slot: i64, gen: i64, is_tx: bool,
                           key: const u8[:], iv: const u8[:], salt: const u8[:], rec_seq: const u8[:]) -> bool = "goose_ior_enable_ktls";
+extern fn ior_enable_ktls_ex(h: i64, slot: i64, gen: i64, is_tx: bool,
+                             key: const u8[:], iv: const u8[:], salt: const u8[:], rec_seq: const u8[:]) -> i64 = "goose_ior_enable_ktls_ex";
+extern fn ior_send_tls_ctrl(h: i64, slot: i64, gen: i64, rec_type: i64, data: const u8[:]) -> bool = "goose_ior_send_tls_ctrl";
+extern fn ior_copy_nt_crc32c(init_crc: u32, dst: u8[:], src: const u8[:]) -> u32 = "goose_ior_copy_nt_crc32c";
 
 fn loop_new(max_conns: i64 = 1024) -> i64 { return loop_new_raw(max_conns); }
 fn listen(h: i64, host: const u8[:], port: i64, reuseport: bool = true) -> i64 { return listen_raw(h, host, port, reuseport); }

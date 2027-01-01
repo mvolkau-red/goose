@@ -21,7 +21,6 @@ import vals;
 import front;
 import interp;
 import types;
-import egraph;
 import comptime;
 
 fn fail_unsupported(ln: i64, msg: const u8[:]) {
@@ -274,9 +273,9 @@ fn mk_shape(kind: i64, dom: i64, child: i64, size: i64) -> i64 {
     return shapes.len - 1;
 }
 var g_in_prop = false;        // generating a property: a primed expression is read after the successor is complete
-var g_cur: i64 = 0;            // 0: unprimed variables are read from cur; 3: from chk (invariants)
-fn curn() -> const u8[:] { return if g_cur == 3 { "chk" } else { "cur" }; }
-fn curv() -> const u8[:] { return if g_cur == 3 { "chk_ver" } else { "cur_ver" }; }
+var g_cur: i64 = 0;            // 0: cur; 3: chk (alias/ginit_pred); 4: nxt (zero-copy inv_nxt_direct!)
+fn curn() -> const u8[:] { return if g_cur == 3 { "chk" } else if g_cur == 4 { "nxt" } else { "cur" }; }
+fn curv() -> const u8[:] { return if g_cur == 3 { "chk_ver" } else if g_cur == 4 { "nxt_ver" } else { "cur_ver" }; }
 fn wslot(src: i64, slot: i64, dt: i64) {
     format(g, if src == 0 { curn() } else if src == 1 { "nxt" } else if src == 2 { "st" } else { "chk" }, "[", slot);
     if dt > 0 { format(g, " + t", dt); }
@@ -319,10 +318,10 @@ recursive fn shape_of_set(s: i64) -> i64 {
     let t = deref_def_subst(s);
     if nodes[t].k == N_FUNCSET && is_static(nodes[t].a, -1) {
         let d = fold(nodes[t].a, -1);
-        if vk(d) == V_SET && vlen(d) > 0 && vlen(d) <= 16 {
+        if vk(d) == V_SET && vlen(d) > 0 && vlen(d) <= 64 {
             let c = shape_of_set(nodes[t].b);
             let size = vlen(d) * shapes[c].size;
-            if size <= 32 { return mk_shape(SH_ARR, d, c, size); }
+            if size <= 256 { return mk_shape(SH_ARR, d, c, size); }
         }
     }
     return 0;
@@ -512,8 +511,9 @@ recursive fn goutline_apply(n: i64, env: i64) -> i64, i64 {
         ftmp.push(ak);
         ftmp.push(ax);
     }
-    let key = nodes[n].a * 16 + (if primed { 1 } else { 0 }) + (if g_cur == 3 { 2 } else { 0 })
-              + (if initmode { 4 } else { 0 }) + (if g_ehit >= 0 { 8 } else { 0 });
+    let cur_tag = if g_cur == 4 { 2 } else if g_cur == 3 { 1 } else { 0 };
+    let key = nodes[n].a * 32 + (if primed { 1 } else { 0 }) + cur_tag * 2
+              + (if initmode { 8 } else { 0 }) + (if g_ehit >= 0 { 16 } else { 0 });
     var f: i64 = -1;
     for i in 0..oa_key.len {
         if oa_key[i] == key {
@@ -585,7 +585,8 @@ recursive fn goutline_apply(n: i64, env: i64) -> i64, i64 {
 
 recursive fn goutline(n: i64) -> i64, i64 {
     let body = if nodes[n].k == N_SUBST { nodes[n].a } else { defs[nodes[n].a].body };
-    let key = n * 4 + (if primed { 1 } else { 0 }) + (if g_cur == 3 { 2 } else { 0 });
+    let cur_tag = if g_cur == 4 { 2 } else if g_cur == 3 { 1 } else { 0 };
+    let key = n * 8 + (if primed { 1 } else { 0 }) + cur_tag * 2;
     var f: i64 = -1;
     for i in 0..ol_key.len { if ol_key[i] == key { f = ol_fn[i]; } }
     if f < 0 {
@@ -662,7 +663,7 @@ recursive fn gxl(n: i64, env: i64) -> i64, i64 {
         let k = nodes[n].k;
         if k == N_VAR && shapes[vinfo[nodes[n].a].shape].kind != SH_ATOM {
             let v = nodes[n].a;
-            var src: i64 = if g_cur == 3 { 3 } else { 0 };
+            var src: i64 = if g_cur == 3 { 3 } else if g_cur == 4 { 1 } else { 0 };
             if initmode || primed {
                 if !vm_has(g_assigned, v) { wfail(n, "variable read before it is assigned"); return K_CONST, v_false; }
                 src = 1;
@@ -1078,6 +1079,9 @@ recursive fn gxcore(n: i64, env: i64) -> i64, i64 {
             return K_INT, r;
         }
         if k == N_DIV {
+            if nodes[n].c == 1 {
+                fail(nodes[n].line, "real division '/' is unsupported for discrete integer BFS; use '\\div' for integer floor division");
+            }
             let r = tmpn();
             let e = tmpn();
             format(g, "let n", r, ", e", e, " = rt_div(");
@@ -1702,7 +1706,7 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
         end_stmt();
         return K_ID, out_t;
     }
-    if nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT {
+    if nd.a == B_FOLDSET || nd.a == B_FOLDLEFT || nd.a == B_FOLDRIGHT || nd.a == B_FOLDFUNCTIONONSET || nd.a == B_FOLDFUNCTION {
         let pn = kid(n, 0);
         let pnd .= nodes[pn];
         let is_lam = pnd.k == N_LAMBDA;
@@ -1732,6 +1736,23 @@ recursive fn gbuiltin(n: i64, env: i64) -> i64, i64 {
             wfail(n, "FoldSet third argument must be a set");
             g.append("}\n");
             format(g, "for j", j, " in 0..vlen(t", col, ") {\nlet t", el, ": i64 = velem(t", col, ", j", j, ");\n");
+        } else if nd.a == B_FOLDFUNCTIONONSET {
+            let sk0, sx0 = gx(kid(n, 3), env);
+            let sset = begin_id();
+            wref(sk0, sx0);
+            end_stmt();
+            format(g, "if vk(t", col, ") != V_FUN { ");
+            wfail(n, "FoldFunctionOnSet third argument must be a function");
+            format(g, "}\nif vk(t", sset, ") != V_SET { ");
+            wfail(n, "FoldFunctionOnSet fourth argument must be a set");
+            format(g, "}\nfor j", j, " in 0..vlen(t", sset, ") {\nlet t", el, ": i64 = fun_at(t", col, ", velem(t", sset, ", j", j, "));\nif t", el, " < 0 { ");
+            wfail(n, "FoldFunctionOnSet element not in DOMAIN f");
+            g.append("}\n");
+        } else if nd.a == B_FOLDFUNCTION {
+            format(g, "if vk(t", col, ") != V_FUN { ");
+            wfail(n, "FoldFunction third argument must be a function");
+            g.append("}\n");
+            format(g, "for j", j, " in 0..vlen(t", col, ") / 2 {\nlet t", el, ": i64 = velem(t", col, ", 2 * j", j, " + 1);\n");
         } else if nd.a == B_FOLDLEFT {
             format(g, "if vk(t", col, ") != V_FUN { ");
             wfail(n, "FoldLeft third argument must be a sequence");
@@ -2244,9 +2265,212 @@ recursive fn gbinders(n: i64, env: i64) -> i64, i64 {
     return K_ID, t;
 }
 
+// Emit level-`lvl` pushed guards of `ExistsPlan` `p` using `npad` dummy `cenv` frames; returns number of opened `{` blocks (`-1` if statically false).
+recursive fn gemit_exists_guards(p: const ExistsPlan&, lvl: i64, env: i64, npad: i64) -> i64 {
+    var any_g = false;
+    for ci in 0..p.m { if p.conj_lvl[ci] == lvl { any_g = true; break; } }
+    if !any_g { return 0; }
+    let save = cenv.len;
+    var pe = env;
+    for _ in 0..npad { pe = cpush(-99, K_CONST, v_false, pe); }
+    var opened: i64 = 0;
+    var dead = false;
+    for ci in 0..p.m {
+        if p.conj_lvl[ci] != lvl { continue; }
+        let bk, bx = gx(p.conjs[ci], pe);
+        if bk == K_CONST {
+            if bx != v_true { dead = true; break; }
+            continue;
+        }
+        g.append("if ");
+        wbool(bk, bx);
+        g.append(" {\n");
+        opened += 1;
+    }
+    cenv.resize(save);
+    if dead {
+        for _ in 0..opened { g.append("}\n"); }
+        return -1;
+    }
+    return opened;
+}
+
+// Unified planned `\E` emitter for both value mode (`r >= 0`, sets `b<r> = true`) and action mode (`r < 0`, runs `ga` with M9 Kahn order).
+recursive fn gexists_plan_emit(n: i64, i: i64, env: i64, r: i64, p: const ExistsPlan&) {
+    let nb = p.nb;
+    if i == nb {
+        if r >= 0 {
+            var opened: i64 = 0;
+            for ci in 0..p.m {
+                if p.conj_lvl[ci] != nb { continue; }
+                let bk, bx = gx(p.conjs[ci], env);
+                if bk == K_CONST {
+                    if bx != v_true { for _ in 0..opened { g.append("}\n"); } return; }
+                    continue;
+                }
+                g.append("if ");
+                wbool(bk, bx);
+                g.append(" {\n");
+                opened += 1;
+            }
+            format(g, "b", r, " = true;\n");
+            for _ in 0..opened { g.append("}\n"); }
+            return;
+        }
+        var leaf: i64[32] = [0; 32];
+        var nl: i64 = 0;
+        for ci in 0..p.m {
+            if p.conj_lvl[ci] == nb { leaf[nl] = p.conjs[ci]; nl += 1; }
+        }
+        if nl == 0 { gcont(); return; }
+        let mark = gk.len;
+        var first_r: i64 = leaf[0];
+        if nl > 1 {
+            var ord: i64[>..] = [];
+            if kahn_order_nodes(leaf[0..nl], ord) {
+                var oi = nl - 1;
+                while oi >= 1 { gk.push(Cont { n: leaf[ord[oi]], env: env, inv: -1 }); oi -= 1; }
+                first_r = leaf[ord[0]];
+            } else {
+                var oi = nl - 1;
+                while oi >= 1 { gk.push(Cont { n: leaf[oi], env: env, inv: -1 }); oi -= 1; }
+            }
+        }
+        ga(first_r, env);
+        gk.resize(mark);
+        return;
+    }
+    let b = kid(n, i);
+    let npad = p.after_slots[i];
+    let inv = p.inv_rhs[i];
+    if inv >= 0 && nodes[b].c == 0 {
+        let dom_n = nodes[b].b;
+        if nodes[dom_n].k == N_DOTDOT {
+            let lok, lox = gint(nodes[dom_n].a, env, nodes[b].line);
+            let hik, hix = gint(nodes[dom_n].b, env, nodes[b].line);
+            if lok == K_CONST && hik == K_CONST && vint(lox) > vint(hix) { return; }
+            let lo_t = tmpn();
+            let hi_t = tmpn();
+            format(g, "let n", lo_t, ": i64 = "); wint(lok, lox); g.append(";\n");
+            format(g, "let n", hi_t, ": i64 = "); wint(hik, hix); g.append(";\n");
+            format(g, "if n", lo_t, " <= n", hi_t, " {\n");
+            let save_p = cenv.len;
+            var pe = env;
+            for _ in 0..npad + 1 { pe = cpush(-99, K_CONST, v_false, pe); }
+            let rk, rx = gx(inv, pe);
+            cenv.resize(save_p);
+            if rk == K_INT || (rk == K_CONST && vk(rx) == V_INT) {
+                format(g, "if "); wint(rk, rx); format(g, " >= n", lo_t, " && "); wint(rk, rx); format(g, " <= n", hi_t, " {\n");
+            } else {
+                let rv = begin_id(); wref(rk, rx); end_stmt();
+                format(g, "if vk(t", rv, ") == V_INT && vint(t", rv, ") >= n", lo_t, " && vint(t", rv, ") <= n", hi_t, " {\n");
+            }
+            let save = cenv.len;
+            let e = cpush(nodes[b].a, rk, rx, env);
+            let op = gemit_exists_guards(p, i, e, npad);
+            if op >= 0 {
+                gexists_plan_emit(n, i + 1, e, r, p);
+                for _ in 0..op { g.append("}\n"); }
+            }
+            cenv.resize(save);
+            g.append("}\n}\n");
+            return;
+        }
+        let sk, sx = gx(dom_n, env);
+        if (sk == K_CONST && vk(sx) != V_SET) || sk == K_INT || sk == K_BOOL { wfail(b, "binder over a non-set"); return; }
+        if sk == K_CONST && vlen(sx) == 0 { return; }
+        if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(b, "binder over a non-set"); g.append("}\n"); }
+        g.append("if vlen("); wref(sk, sx); g.append(") > 0 {\n");
+        let save_p = cenv.len;
+        var pe = env;
+        for _ in 0..npad + 1 { pe = cpush(-99, K_CONST, v_false, pe); }
+        let rk, rx = gx(inv, pe);
+        cenv.resize(save_p);
+        g.append("if set_has("); wref(sk, sx); g.append(", "); wref(rk, rx); g.append(") {\n");
+        let save = cenv.len;
+        let e = cpush(nodes[b].a, rk, rx, env);
+        let op = gemit_exists_guards(p, i, e, npad);
+        if op >= 0 {
+            gexists_plan_emit(n, i + 1, e, r, p);
+            for _ in 0..op { g.append("}\n"); }
+        }
+        cenv.resize(save);
+        g.append("}\n}\n");
+        return;
+    }
+    let dom_n = nodes[b].b;
+    if nodes[b].c == 0 && nodes[dom_n].k == N_DOTDOT {
+        let lok, lox = gint(nodes[dom_n].a, env, nodes[b].line);
+        let hik, hix = gint(nodes[dom_n].b, env, nodes[b].line);
+        if lok == K_CONST && hik == K_CONST && vint(lox) > vint(hix) { return; }
+        let lo_t = tmpn();
+        let hi_t = tmpn();
+        let iv_t = tmpn();
+        format(g, "let n", lo_t, ": i64 = "); wint(lok, lox); g.append(";\n");
+        format(g, "let n", hi_t, ": i64 = "); wint(hik, hix); g.append(";\n");
+        format(g, "if n", lo_t, " <= n", hi_t, " {\nvar n", iv_t, ": i64 = n", lo_t, ";\nloop {\n");
+        if r < 0 && g_ehit >= 0 { format(g, "if eh", g_ehit, " { break; }\n"); }
+        let save = cenv.len;
+        let e = cpush(nodes[b].a, K_INT, iv_t, env);
+        let op = gemit_exists_guards(p, i, e, npad);
+        if op >= 0 {
+            gexists_plan_emit(n, i + 1, e, r, p);
+            for _ in 0..op { g.append("}\n"); }
+        }
+        cenv.resize(save);
+        if r >= 0 { format(g, "if b", r, " || n", iv_t, " == n", hi_t, " { break; }\nn", iv_t, " += 1;\n}\n}\n"); }
+        else { format(g, "if vio_kind != 0 || n", iv_t, " == n", hi_t, " { break; }\nn", iv_t, " += 1;\n}\n}\n"); }
+        return;
+    }
+    let is_tup = nodes[b].c == 1;
+    let arity = if is_tup { nodes[b].n } else { 0 };
+    let sk, sx = gx(dom_n, env);
+    if (sk == K_CONST && vk(sx) != V_SET) || sk == K_INT || sk == K_BOOL { wfail(b, "binder over a non-set"); return; }
+    if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(b, "binder over a non-set"); g.append("}\n"); }
+    let j = tmpn();
+    let xv = tmpn();
+    g.append("for j"); format(g, j, " in 0..vlen("); wref(sk, sx); g.append(") {\n");
+    if r < 0 && g_ehit >= 0 { format(g, "if eh", g_ehit, " { break; }\n"); }
+    format(g, "let t", xv, ": i64 = velem("); wref(sk, sx); format(g, ", j", j, ");\n");
+    let save = cenv.len;
+    if is_tup {
+        format(g, "if vk(t", xv, ") != V_FUN || vlen(t", xv, ") != ", 2 * arity, " { ");
+        wfail(b, "tuple binder element has wrong arity");
+        g.append("}\n");
+        var e = cpush(-9, K_ID, xv, env);
+        for t in 0..arity {
+            let cv = tmpn();
+            format(g, "let t", cv, ": i64 = fun_at(t", xv, ", mk_int(", t + 1, "));\nif t", cv, " < 0 { ");
+            wfail(b, "tuple binder element is not a tuple");
+            g.append("}\n");
+            e = cpush(kid(b, t), K_ID, cv, e);
+        }
+        let op = gemit_exists_guards(p, i, e, npad);
+        if op >= 0 { gexists_plan_emit(n, i + 1, e, r, p); for _ in 0..op { g.append("}\n"); } }
+    } else {
+        let e = cpush(nodes[b].a, K_ID, xv, env);
+        let op = gemit_exists_guards(p, i, e, npad);
+        if op >= 0 { gexists_plan_emit(n, i + 1, e, r, p); for _ in 0..op { g.append("}\n"); } }
+    }
+    cenv.resize(save);
+    if r >= 0 { format(g, "if b", r, " { break; }\n"); }
+    g.append("}\n");
+}
+
 // The binder i of n (a binder list, or the one of SETFILTER and CHOOSE) over its set.
 recursive fn gloops(n: i64, i: i64, env: i64, r: i64) {
     let k = nodes[n].k;
+    if i == 0 && k == N_EXISTS && nodes[n].n >= 1 && nodes[n].n <= 32 && nodes[n].a >= 0 && nodes[nodes[n].a].k == N_AND {
+        var ep = ExistsPlan {};
+        if plan_exists(n, vm_zero(), false, ep) {
+            let op = gemit_exists_guards(ep, -1, env, ep.total_slots);
+            if op >= 0 {
+                gexists_plan_emit(n, 0, env, r, ep);
+                for _ in 0..op { g.append("}\n"); }
+            }
+            return;
+        }
+    }
     let single = k == N_SETFILTER || k == N_CHOOSE;
     if (single && i == 1) || (!single && i == nodes[n].n) { gbody(n, env, r); return; }
     let b = if single { nodes[n].a } else { kid(n, i) };
@@ -2693,9 +2917,10 @@ recursive fn gassign(v: i64, rhs: i64, env: i64) {
 }
 
 // ---------------------------------------------------------------- action mode
-// todo: @optimize an ∃ with several binders runs the inner loops before a guard that needs only the outer
-// binder; emit the loops lazily, at the first conjunct that names the binder.
+// Stage 53B-TLA-PROLOG: multi-binder `\E` guard pushdown + binder equality inversion (`gexists_planned`),
+// `N_AND` equality-to-membership inversion + early guard pushdown (`plan_and_conjs`), & scalar `N_DOTDOT` narrowing.
 var g_assigned = vm_zero();       // variables assigned in the successor, at this point of the code
+var g_int_vars = vm_zero();       // variables proved small-int (from `N_DOTDOT` bindings in current path)
 var g_all = vm_zero();
 var g_ehit: i64 = -1;          // inside ENABLED: the hit flag's number; else -1
 var gk: Cont[>..<] = [];
@@ -2705,8 +2930,65 @@ var unassigned_ok = true;
 recursive fn gcont() {
     if gk.len == gkbase { gleaf(); return; }
     let c = gk.pop();
-    ga(c.n, c.env);
+    if c.inv >= 0 { ga_in_inverted(c.n, c.inv, c.env); } else { ga(c.n, c.env); }
     gk.push(c);
+}
+
+recursive fn ga_in_inverted(n: i64, rhs: i64, env: i64) {
+    let nd .= nodes[n];
+    let v = assign_target(nd.a);
+    if v < 0 { ga(n, env); return; }
+    if vm_has(g_assigned, v) {
+        let mk, mx = gx(n, env);
+        let pk, px = gx(nd.a, env);
+        let rk, rx = gx(rhs, env);
+        g.append("if "); wbool(mk, mx); g.append(" && "); wref(pk, px); g.append(" == "); wref(rk, rx); g.append(" {\n");
+        gcont();
+        g.append("}\n");
+        return;
+    }
+    let vs = vinfo[v].slot;
+    let vsh = vinfo[v].shape;
+    let s_n = nd.b;
+    if nodes[s_n].k == N_DOTDOT {
+        let lok, lox = gint(nodes[s_n].a, env, nd.line);
+        let hik, hix = gint(nodes[s_n].b, env, nd.line);
+        if lok == K_CONST && hik == K_CONST && vint(lox) > vint(hix) { return; }
+        let lo_t = tmpn();
+        let hi_t = tmpn();
+        format(g, "let n", lo_t, ": i64 = "); wint(lok, lox); g.append(";\n");
+        format(g, "let n", hi_t, ": i64 = "); wint(hik, hix); g.append(";\n");
+        format(g, "if n", lo_t, " <= n", hi_t, " {\n");
+        let rk, rx = gx(rhs, env);
+        if rk == K_INT || (rk == K_CONST && vk(rx) == V_INT) {
+            format(g, "if "); wint(rk, rx); format(g, " >= n", lo_t, " && "); wint(rk, rx); format(g, " <= n", hi_t, " {\n");
+        } else {
+            let rv = begin_id(); wref(rk, rx); end_stmt();
+            format(g, "if vk(t", rv, ") == V_INT && vint(t", rv, ") >= n", lo_t, " && vint(t", rv, ") <= n", hi_t, " {\n");
+        }
+        let was_int = vm_has(g_int_vars, v);
+        let is_sm = dotdot_is_small_int(s_n, vm_zero(), g_int_vars, g_assigned, 0);
+        vm_set(g_assigned, v);
+        if is_sm { vm_set(g_int_vars, v); }
+        gstore(v, vsh, vs, 0, rk, rx, n);
+        gcont();
+        vm_clr(g_assigned, v);
+        if !was_int { vm_clr(g_int_vars, v); }
+        g.append("}\n}\n");
+        return;
+    }
+    let sk, sx = gx(s_n, env);
+    if (sk == K_CONST && vk(sx) != V_SET) || sk == K_INT || sk == K_BOOL { wfail(n, "x' in S over a non-set"); return; }
+    if sk == K_CONST && vlen(sx) == 0 { return; }
+    if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(n, "x' in S over a non-set"); g.append("}\n"); }
+    g.append("if vlen("); wref(sk, sx); g.append(") > 0 {\n");
+    let rk, rx = gx(rhs, env);
+    g.append("if set_has("); wref(sk, sx); g.append(", "); wref(rk, rx); g.append(") {\n");
+    vm_set(g_assigned, v);
+    gstore(v, vsh, vs, 0, rk, rx, n);
+    gcont();
+    vm_clr(g_assigned, v);
+    g.append("}\n}\n");
 }
 
 fn gleaf() {
@@ -2735,26 +3017,33 @@ recursive fn genabled_body(a: i64, env: i64) -> i64 {
     let sm = tmpn();
     format(g, "let sm", sm, " = tmp.len;\nfor v in 0..nv { tmp.push(nxt[v]); nxt[v] = -1; }\nvar eh", h, ": bool = false;\n");
     let in_init = initmode;
-    if in_init {
+    let swap_nxt = in_init || g_cur == 4;
+    let save_cur = g_cur;
+    if swap_nxt {
         format(g, "for v in 0..nv { tmp.push(cur[v]); cur[v] = tmp[sm", sm, " + v]; }\ncur_ver += 1;\n");
         initmode = false;
+        g_cur = 0;
     }
     let save_assigned = g_assigned;
+    let save_int_vars = g_int_vars;
     let save_ehit = g_ehit;
     let save_base = gkbase;
     let save_unroll = g_unroll;
     g_unroll = vunroll;
     g_assigned = vm_zero();
+    g_int_vars = vm_zero();
     g_ehit = h;
     gkbase = gk.len;
     ga(a, env);
     gkbase = save_base;
     g_unroll = save_unroll;
     g_ehit = save_ehit;
+    g_int_vars = save_int_vars;
     g_assigned = save_assigned;
-    if in_init {
+    if swap_nxt {
         format(g, "for v in 0..nv { cur[v] = tmp[sm", sm, " + nv + v]; }\ncur_ver += 1;\n");
-        initmode = true;
+        initmode = in_init;
+        g_cur = save_cur;
     }
     format(g, "for v in 0..nv { nxt[v] = tmp[sm", sm, " + v]; }\ntmp.resize(sm", sm, ");\n");
     let b = begin_bool();
@@ -2769,7 +3058,8 @@ recursive fn genabled(n: i64, env: i64) -> i64, i64 {
         let b = genabled_body(a, env);
         return K_BOOL, b;
     }
-    let key = n * 8 + (if g_cur == 3 { 2 } else { 0 }) + (if initmode { 4 } else { 0 });
+    let cur_tag = if g_cur == 4 { 2 } else if g_cur == 3 { 1 } else { 0 };
+    let key = n * 16 + cur_tag * 2 + (if initmode { 8 } else { 0 });
     var f: i64 = -1;
     for i in 0..oe_key.len { if oe_key[i] == key { f = oe_fn[i]; } }
     if f < 0 {
@@ -2798,25 +3088,33 @@ recursive fn ga(n: i64, env: i64) {
     let nd .= nodes[n];
     let k = nd.k;
     if k == N_AND {
-        // M9 parity with `tlc.goose`: Kahn topological sort for unordered primed-variable conjunctions!
         let mark = gk.len;
         var first_k: i64 = -1;
-        {
-            var flat: i64[>..] = [];
-            var ord: i64[>..] = [];
-            if kahn_order_and(n, flat, ord) {
-                var oi = ord.len - 1;
-                while oi >= 1 { gk.push(Cont { n: flat[ord[oi]], env: env }); oi -= 1; }
-                first_k = flat[ord[0]];
+        var first_inv: i64 = -1;
+        var ap = AndPlan {};
+        let pr = plan_and_conjs_fast(n, g_assigned, g_int_vars, ap);
+        if pr == 1 {
+            var oi = ap.m - 1;
+            while oi >= 1 { gk.push(Cont { n: ap.nodes[oi], env: env, inv: ap.inv[oi] }); oi -= 1; }
+            first_k = ap.nodes[0];
+            first_inv = ap.inv[0];
+        } else if pr < 0 {
+            var p_nodes: i64[>..] = [];
+            var p_inv: i64[>..] = [];
+            if plan_and_conjs(n, g_assigned, g_int_vars, p_nodes, p_inv) {
+                var oi = p_nodes.len - 1;
+                while oi >= 1 { gk.push(Cont { n: p_nodes[oi], env: env, inv: p_inv[oi] }); oi -= 1; }
+                first_k = p_nodes[0];
+                first_inv = p_inv[0];
             }
         }
         if first_k >= 0 {
-            ga(first_k, env);
+            if first_inv >= 0 { ga_in_inverted(first_k, first_inv, env); } else { ga(first_k, env); }
             gk.resize(mark);
             return;
         }
         var i = nd.n - 1;
-        while i >= 1 { gk.push(Cont { n: kid(n, i), env: env }); i -= 1; }
+        while i >= 1 { gk.push(Cont { n: kid(n, i), env: env, inv: -1 }); i -= 1; }
         ga(kid(n, 0), env);
         gk.resize(mark);
         return;
@@ -2915,12 +3213,78 @@ recursive fn ga(n: i64, env: i64) {
     if k == N_IN {
         let v = assign_target(nd.a);
         if v >= 0 && !vm_has(g_assigned, v) {
+            let vs = vinfo[v].slot;
+            let vsh = vinfo[v].shape;
+            if nodes[nd.b].k == N_DOTDOT {
+                let lok, lox = gint(nodes[nd.b].a, env, nd.line);
+                let hik, hix = gint(nodes[nd.b].b, env, nd.line);
+                if lok == K_CONST && hik == K_CONST && vint(lox) > vint(hix) { return; }
+                // Scan top of `gk` for ground safe-int scalar bounds on `v` (fixed-size stack arrays for §7.8!).
+                var b_ops: i64[16] = [0; 16];
+                var b_rhs: i64[16] = [0; 16];
+                var b_env: i64[16] = [0; 16];
+                var nb_b: i64 = 0;
+                var scan_asgn = g_assigned;
+                var scan_nint = g_int_vars;
+                let is_sm = dotdot_is_small_int(nd.b, vm_zero(), g_int_vars, g_assigned, 0);
+                vm_set(scan_asgn, v);
+                if is_sm { vm_set(scan_nint, v); }
+                var ki = gk.len - 1;
+                while ki >= gkbase && nb_b < 16 {
+                    let c = gk[ki];
+                    if c.inv < 0 {
+                        let op, rhs = extract_var_bound(c.n, v, g_assigned, vm_zero(), g_int_vars);
+                        if op > 0 { b_ops[nb_b] = op; b_rhs[nb_b] = rhs; b_env[nb_b] = c.env; nb_b += 1; }
+                    }
+                    if !conj_is_error_free(c.n, vm_zero(), scan_nint, scan_asgn, 0) { break; }
+                    scan_nint = conj_update_int_mask(c.n, vm_zero(), scan_nint, scan_asgn);
+                    scan_asgn = vm_or(scan_asgn, act_writes_mask(c.n));
+                    ki -= 1;
+                }
+                let can_unroll = nb_b == 0 && lok == K_CONST && hik == K_CONST && g_unroll > 0
+                    && ((vint(hix) as! u64) - (vint(lox) as! u64)) < (g_unroll as! u64);
+                if !can_unroll {
+                    let lo_t = tmpn();
+                    let hi_t = tmpn();
+                    let emp_t = tmpn();
+                    let iv_t = tmpn();
+                    format(g, "var n", lo_t, ": i64 = "); wint(lok, lox); g.append(";\n");
+                    format(g, "var n", hi_t, ": i64 = "); wint(hik, hix); g.append(";\n");
+                    format(g, "if n", lo_t, " <= n", hi_t, " {\nvar b", emp_t, ": bool = false;\n");
+                    for bi in 0..nb_b {
+                        let op = b_ops[bi];
+                        let rk, rx = gint(b_rhs[bi], b_env[bi], nd.line);
+                        let rt = tmpn();
+                        format(g, "let n", rt, ": i64 = "); wint(rk, rx); g.append(";\n");
+                        if op == 1 {
+                            format(g, "if n", rt, " == (-9223372036854775807 - 1) { b", emp_t, " = true; } else if n", rt, " - 1 < n", hi_t, " { n", hi_t, " = n", rt, " - 1; }\n");
+                        } else if op == 2 {
+                            format(g, "if n", rt, " < n", hi_t, " { n", hi_t, " = n", rt, "; }\n");
+                        } else if op == 3 {
+                            format(g, "if n", rt, " == 9223372036854775807 { b", emp_t, " = true; } else if n", rt, " + 1 > n", lo_t, " { n", lo_t, " = n", rt, " + 1; }\n");
+                        } else if op == 4 {
+                            format(g, "if n", rt, " > n", lo_t, " { n", lo_t, " = n", rt, "; }\n");
+                        } else {
+                            format(g, "if n", rt, " > n", lo_t, " { n", lo_t, " = n", rt, "; }\nif n", rt, " < n", hi_t, " { n", hi_t, " = n", rt, "; }\n");
+                        }
+                    }
+                    format(g, "if !b", emp_t, " && n", lo_t, " <= n", hi_t, " {\nvar n", iv_t, ": i64 = n", lo_t, ";\nloop {\n");
+                    if g_ehit >= 0 { format(g, "if eh", g_ehit, " { break; }\n"); }
+                    let was_int = vm_has(g_int_vars, v);
+                    vm_set(g_assigned, v);
+                    if is_sm { vm_set(g_int_vars, v); }
+                    gstore(v, vsh, vs, 0, K_INT, iv_t, n);
+                    gcont();
+                    vm_clr(g_assigned, v);
+                    if !was_int { vm_clr(g_int_vars, v); }
+                    format(g, "if vio_kind != 0 || n", iv_t, " == n", hi_t, " { break; }\nn", iv_t, " += 1;\n}\n}\n}\n");
+                    return;
+                }
+            }
             let sk, sx = gx(nd.b, env);
             if sk == K_ID { format(g, "if vk(t", sx, ") != V_SET { "); wfail(n, "x' in S over a non-set"); g.append("}\n"); }
             if sk == K_CONST && vk(sx) != V_SET { wfail(n, "x' in S over a non-set"); return; }
             vm_set(g_assigned, v);
-            let vs = vinfo[v].slot;
-            let vsh = vinfo[v].shape;
             if sk == K_CONST && vlen(sx) <= g_unroll {
                 for j in 0..vlen(sx) { gstore(v, vsh, vs, 0, K_CONST, velem(sx, j), n); gcont(); }
             } else {
@@ -3004,14 +3368,17 @@ recursive fn ginit_pred(n: i64) -> i64 {
     g_suspend();
     let save_cur = g_cur;
     let save_assigned = g_assigned;
+    let save_int_vars = g_int_vars;
     g_cur = 3;
     g_assigned = vm_zero();
+    g_int_vars = vm_zero();
     initmode = false;
     let bk, bx = gx(n, -1);
     g.append("return ");
     wbool(bk, bx);
     g.append(";\n");
     initmode = true;
+    g_int_vars = save_int_vars;
     g_assigned = save_assigned;
     g_cur = save_cur;
     line_comment(prog, n);
@@ -3023,6 +3390,17 @@ recursive fn ginit_pred(n: i64) -> i64 {
 }
 
 recursive fn gexists(n: i64, i: i64, env: i64) {
+    if i == 0 && nodes[n].n >= 1 && nodes[n].n <= 32 && nodes[n].a >= 0 && nodes[nodes[n].a].k == N_AND {
+        var ep = ExistsPlan {};
+        if plan_exists(n, g_assigned, true, ep) {
+            let op = gemit_exists_guards(ep, -1, env, ep.total_slots);
+            if op >= 0 {
+                gexists_plan_emit(n, 0, env, -1, ep);
+                for _ in 0..op { g.append("}\n"); }
+            }
+            return;
+        }
+    }
     if i == nodes[n].n { ga(nodes[n].a, env); return; }
     let b = kid(n, i);
     let is_tup = nodes[b].c == 1;
@@ -3226,6 +3604,15 @@ var smt_param_mode: bool = false;
 
 fn main() {
     let av = args();
+    if av.len >= 2 && (av[1] == "-h" || av[1] == "--help") {
+        print("usage: tla2goose [options] Spec.tla Spec.cfg [libdir ...]");
+        print("  --tier 1|2             Tier-1 (value-ID) or Tier-2 (flat array/bitmask) codegen");
+        print("  --prove | --prove-param | --chc  Z3 inductive / parameterized / CHC proof emitter");
+        print("  --contracts            Emit Goose Z3 contract stubs");
+        print("  --lift | --lift-gpu | --lift-sm  Emit native Goose / GPU / state-machine code");
+        print("  --exact | --no-deadlock | --int32 | --idbits N | --skip-inv MASK");
+        return;
+    }
     var a0: i64 = 1;
     var contracts_mode = false;
     var chc_mode = false;
@@ -3281,8 +3668,8 @@ fn main() {
             a0 += 1;
             continue;
         }
-        if av.len > a0 && av[a0] == "--superopt-gpu" {
-            l_gpu_superopt = true;
+        if av.len > a0 && av[a0] == "--no-deadlock" {
+            check_deadlock = false;
             a0 += 1;
             continue;
         }
@@ -3318,6 +3705,14 @@ fn main() {
             if av[a0] == "--unroll" { unroll = w; } else { vunroll = w; }
             a0 += 2;
             continue;
+        }
+        if av.len > a0 && (av[a0] == "-h" || av[a0] == "--help") {
+            print("usage: tla2goose [options] Spec.tla Spec.cfg [libdir ...]");
+            return;
+        }
+        if av.len > a0 && av[a0].len > 0 && av[a0][0] == '-' {
+            eprint("tla2goose: unknown option '", av[a0], "' (use --help)\n");
+            exit(2);
         }
         break;
     }
@@ -3722,7 +4117,7 @@ recursive fn smt_expr_is_real(n: i64, depth: i64) -> bool {
     return false;
 }
 
-fn sexpr_as_real(n: i64) {
+recursive fn sexpr_as_real(n: i64) {
     if smt_expr_is_real(n, 12) { sexpr(n); return; }
     if (nodes[n].k == N_NUM || nodes[n].k == N_CONSTV) && vk(nodes[n].a) == V_INT {
         let iv = vint(nodes[n].a);
@@ -4273,6 +4668,9 @@ recursive fn sexpr(n: i64) {
     if k == N_EQ || k == N_LT || k == N_LE || k == N_GT || k == N_GE
         || k == N_PLUS || k == N_MINUS || k == N_STAR || k == N_DIV || k == N_MOD {
         let is_real = smt_expr_is_real(nd.a, 12) || smt_expr_is_real(nd.b, 12);
+        if k == N_DIV && nd.c == 1 && !is_real {
+            fail(nd.line, "--prove/--chc: real division '/' requires Real-sorted variable (declare x \\in Real) — refusing silent integer floor div");
+        }
         if k == N_DIV || k == N_MOD {
             let bk = nodes[nd.b].k;
             let pos_const = (bk == N_NUM && vint(nodes[nd.b].a) > 0) ||
@@ -4655,8 +5053,12 @@ var l_gpu_elem_lo: i64[>..]  = [];  // per-element lo for LV_ARR_INT
 var l_gpu_phase:  i64        = 0;   // 0=off, 1=enabled_mask bit, 2=apply_action single-slot, 3=shared dedup emit
 var l_gpu_aid:    i64        = 0;   // active action id during phase 1/2
 var l_gpu_nw:     i64        = 1;   // number of u64 words (1 for <=63b, 2..8 for StateNW)
-var l_gpu_exact:  bool       = false; // --exact flag for >64b GpuTreeDb2L
-var l_gpu_superopt: bool     = false; // --superopt-gpu flag for egraph+Z3 QF_BV bitfield superopt
+var l_gpu_tier:   i64        = 1;   // 1=Tier-A 1-bit bitmap (<=28b), 2=Tier-B Q32 (29..48b), 20=Tier-B exact u64 (49..63b), 3=Tier-C StateNW
+var l_gpu_mixed:  bool       = false; // true when Tier-A uses mixed-radix product encoding
+var l_gpu_space:  i64        = 0;   // exact Tier-A state-space size (<= 2^28)
+var l_gpu_mr_stride: i64[>..] = []; // per-var starting mixed-radix stride
+var l_gpu_mr_card:   i64[>..] = []; // per-var element cardinality for mixed-radix
+var l_gpu_exact:  bool       = false; // --exact flag for >64b (fails closed to Tier-2 CPU)
 var l_strs:     i64[>..]     = [];  // deduplicated V_STR / V_MVAL value ids
 var l_envs:     LiftEnv[>..] = [];  // parent-linked lexical binder environments
 var l_bnames:   u8[>..]      = [];  // binder Goose expression names
@@ -5413,6 +5815,9 @@ recursive fn lift_emit_expr(out: u8[>..]&, n: i64, env: i64) {
         return;
     }
     if nd.k == N_DIV || nd.k == N_MOD {
+        if nd.k == N_DIV && nd.c == 1 {
+            fail(nd.line, "real division '/' is unsupported for discrete integer lifting; use '\\div' for integer floor division");
+        }
         out.append(if nd.k == N_DIV { "tla_div(" } else { "tla_mod(" });
         lift_emit_expr(out, nd.a, env);
         out.append(", ");
@@ -6248,58 +6653,9 @@ fn lift_gpu_restore_nxt(out: u8[>..]&, sv: i64) {
     }
 }
 
+// Emits 1-word (mixed-radix or bitfield) or multi-word pack expression.
 fn lift_gpu_emit_pack_expr(out: u8[>..]&, pfx: const u8[:]) {
-    let scalar_arr = pfx == "nxt_";
-    var first = true;
-    out.append("(");
-    for v in 0..nv {
-        let vnm = name_text(var_names[v]);
-        let sh = l_gpu_shift[v];
-        if l_vk[v] == LV_BOOL {
-            if !first { out.append(" | "); } first = false;
-            format(out, "((if ", pfx, vnm, " { 1 as u64 } else { 0 as u64 }) << ", sh, ")");
-        } else if l_vk[v] == LV_MASK {
-            let mask: u64 = ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1;
-            if !first { out.append(" | "); } first = false;
-            format(out, "(((", pfx, vnm, ") & ", mask, ") << ", sh, ")");
-        } else if l_vk[v] == LV_INT {
-            let mask: u64 = ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1;
-            if !first { out.append(" | "); } first = false;
-            if l_vrange_has[v] {
-                format(out, "((((", pfx, vnm, " - ");
-                emit_i64_lit(out, l_vrange_lo[v]);
-                format(out, ") as! u64) & ", mask, ") << ", sh, ")");
-            } else {
-                let dset = l_vrange_set[v];
-                var vn_s: u8[>..] = [];
-                format(vn_s, pfx, vnm);
-                out.append("((((");
-                lift_emit_dom_index_str(out, dset, vn_s[..]);
-                format(out, ") as! u64) & ", mask, ") << ", sh, ")");
-            }
-        } else if l_vk[v] == LV_ARR_BOOL {
-            let n = vlen(l_vdom[v]);
-            for i in 0..n {
-                if !first { out.append(" | "); } first = false;
-                if scalar_arr { format(out, "((if ", pfx, vnm, "_", i, " { 1 as u64 } else { 0 as u64 }) << ", sh + i, ")"); }
-                else { format(out, "((if ", pfx, vnm, "[", i, "] { 1 as u64 } else { 0 as u64 }) << ", sh + i, ")"); }
-            }
-        } else if l_vk[v] == LV_ARR_INT {
-            let n = vlen(l_vdom[v]);
-            let eb = l_gpu_elem_b[v];
-            let emask: u64 = if eb >= 64 { 0xffffffffffffffff } else { ((1 as u64) << (eb as! u64)) - 1 };
-            let elo = l_gpu_elem_lo[v];
-            for i in 0..n {
-                if !first { out.append(" | "); } first = false;
-                if scalar_arr { format(out, "((((", pfx, vnm, "_", i, " - "); }
-                else { format(out, "((((", pfx, vnm, "[", i, "] - "); }
-                emit_i64_lit(out, elo);
-                format(out, ") as! u64) & ", emask, ") << ", sh + i * eb, ")");
-            }
-        }
-    }
-    if first { out.append("0 as u64"); }
-    out.append(") + 1");
+    lift_gpu_emit_pack_word_expr(out, pfx, 0);
 }
 
 fn lift_gpu_emit_bounds_cond(out: u8[>..]&, pfx: const u8[:]) {
@@ -6373,6 +6729,83 @@ recursive fn lift_gpu_act_is_nondet(n: i64, depth: i64 = 64) -> bool {
     return false;
 }
 
+// Shared GPU seen-set dedup + frontier enqueue emitter (Tier-A 1-bit bitmap, Tier-B Q32, Tier-B exact u64).
+// Used by BOTH Phase-2 deterministic action loop and Phase-3 nondeterministic leaves so the two paths never drift!
+fn lift_gpu_emit_dedup_insert(out: u8[>..]&, indent: const u8[:], ns_var: const u8[:]) {
+    if l_gpu_tier == 1 {
+        format(out, indent, "let _bi: u32 = ", ns_var, " - 1;\n");
+        format(out, indent, "let _wi: u32 = _bi >> 5;\n");
+        format(out, indent, "let _bm: u32 = (1 as u32) << (_bi & 31);\n");
+        format(out, indent, "if _wi < seen_bm.len && (gpu::atomic_load_u32(seen_bm, _wi) & _bm) == 0 {\n");
+        format(out, indent, "    let _old = gpu::atomic_or_u32(seen_bm, _wi, _bm);\n");
+        format(out, indent, "    if (_old & _bm) == 0 && 0 < meta.len {\n");
+        format(out, indent, "        let _pos = gpu::atomic_add_u32(meta, 0, 1);\n");
+        format(out, indent, "        if _pos < nxt_front.len { nxt_front[_pos] = ", ns_var, "; }\n");
+        format(out, indent, "        else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n");
+        format(out, indent, "    }\n");
+        format(out, indent, "}\n");
+    } else if l_gpu_tier == 2 {
+        format(out, indent, "let _h = gpu_bfs::q32_biject_w(", ns_var, " - 1, w_bits);\n");
+        format(out, indent, "let _bmask: u64 = ((1 as u64) << bucket_bits) - 1;\n");
+        format(out, indent, "let _home: u32 = (_h & _bmask) as! u32;\n");
+        format(out, indent, "let _tag24: u32 = ((_h >> bucket_bits) & 0x00ffffff) as! u32;\n");
+        format(out, indent, "var _st: u32 = 0;\n");
+        format(out, indent, "var _ins = false;\n");
+        format(out, indent, "var _fnd = false;\n");
+        format(out, indent, "while _st < 16 {\n");
+        format(out, indent, "    let _b: u32 = (_home + _st) & (_bmask as! u32);\n");
+        format(out, indent, "    let _base: u32 = _b << 3;\n");
+        format(out, indent, "    let _want: u32 = gpu_bfs::q32_pack_entry(epoch, _st, _tag24);\n");
+        format(out, indent, "    var _j: u32 = 0;\n");
+        format(out, indent, "    while _j < 8 {\n");
+        format(out, indent, "        let _sl: u32 = _base + _j;\n");
+        format(out, indent, "        if _sl < seen.len {\n");
+        format(out, indent, "            let _ce = gpu::atomic_load_u32(seen, _sl);\n");
+        format(out, indent, "            if _ce == _want { _fnd = true; break; }\n");
+        format(out, indent, "            if ((_ce >> 28) & 0xF) != epoch {\n");
+        format(out, indent, "                let _pv = gpu::atomic_cas_u32(seen, _sl, _ce, _want);\n");
+        format(out, indent, "                if _pv == _want { _fnd = true; break; }\n");
+        format(out, indent, "                if _pv == _ce { _ins = true; break; }\n");
+        format(out, indent, "            }\n");
+        format(out, indent, "        }\n");
+        format(out, indent, "        _j += 1;\n");
+        format(out, indent, "    }\n");
+        format(out, indent, "    if _fnd || _ins { break; }\n");
+        format(out, indent, "    _st += 1;\n");
+        format(out, indent, "}\n");
+        format(out, indent, "if !_fnd && !_ins && 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n");
+        format(out, indent, "if _ins && 0 < meta.len {\n");
+        format(out, indent, "    let _pos = gpu::atomic_add_u32(meta, 0, 1);\n");
+        format(out, indent, "    if _pos < nxt_front.len { nxt_front[_pos] = ", ns_var, "; }\n");
+        format(out, indent, "    else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n");
+        format(out, indent, "}\n");
+    } else {
+        format(out, indent, "let _h = mix64(", ns_var, ");\n");
+        format(out, indent, "var _pr: u32 = 0;\n");
+        format(out, indent, "while _pr < 64 {\n");
+        format(out, indent, "    let _sl = ((_h as! u32) + _pr) & table_mask;\n");
+        format(out, indent, "    if _sl < seen.len {\n");
+        format(out, indent, "        let _cv = gpu::atomic_load_u64(seen, _sl);\n");
+        format(out, indent, "        if _cv == ", ns_var, " { break; }\n");
+        format(out, indent, "        if _cv == 0 {\n");
+        format(out, indent, "            let _pv = gpu::atomic_cas_u64(seen, _sl, 0, ", ns_var, ");\n");
+        format(out, indent, "            if _pv == ", ns_var, " { break; }\n");
+        format(out, indent, "            if _pv == 0 {\n");
+        format(out, indent, "                if 0 < meta.len {\n");
+        format(out, indent, "                    let _pos = gpu::atomic_add_u32(meta, 0, 1);\n");
+        format(out, indent, "                    if _pos < nxt_front.len { nxt_front[_pos] = ", ns_var, "; }\n");
+        format(out, indent, "                    else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n");
+        format(out, indent, "                }\n");
+        format(out, indent, "                break;\n");
+        format(out, indent, "            }\n");
+        format(out, indent, "        }\n");
+        format(out, indent, "    }\n");
+        format(out, indent, "    _pr += 1;\n");
+        format(out, indent, "}\n");
+        format(out, indent, "if _pr >= 64 && 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n");
+    }
+}
+
 // Stage 50B (`--lift-gpu` v2): 2-phase leaf emitter (deterministic actions use 2-phase `apply_action` + 1 shared dedup loop;
 // nondeterministic & multi-word leaves emit directly into `seen`/`nxt_front` so 0 sibling successors are ever lost!).
 fn lift_gpu_emit_leaf(out: u8[>..]&) {
@@ -6393,21 +6826,19 @@ fn lift_gpu_emit_leaf(out: u8[>..]&) {
     out.append("if !");
     lift_gpu_emit_bounds_cond(out, "nxt_");
     if l_gpu_nw == 1 {
-        if l_gpu_u32 {
+        if l_gpu_tier == 1 {
             out.append(" { if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); } if 0 < viol.len { let _ = gpu::atomic_cas_u32(viol, 0, 0, key); } return; }\n");
-            out.append("{ let _ns: u32 = (");
+            out.append("{\n    let _ns: u32 = (");
             lift_gpu_emit_pack_expr(out, "nxt_");
-            out.append(") as! u32; let _h = gpu_bfs::mix32(_ns); var _pr: u32 = 0;\n");
-            out.append("  while _pr < 64 { let _sl = (_h + _pr) & table_mask; if _sl < seen.len { let _pv = gpu::atomic_cas_u32(seen, _sl, 0, _ns); if _pv == _ns { break; } if _pv == 0 { if 0 < meta.len { let _pos = gpu::atomic_add_u32(meta, 0, 1); if _pos < nxt_front.len { nxt_front[_pos] = _ns; } else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); } } break; } } _pr += 1; }\n");
-            out.append("  if _pr >= 64 && 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); } }\n");
+            out.append(") as! u32;\n");
         } else {
             out.append(" { if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); } if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); } return; }\n");
-            out.append("{ let _ns: u64 = ");
+            out.append("{\n    let _ns: u64 = ");
             lift_gpu_emit_pack_expr(out, "nxt_");
-            out.append("; let _h = gpu_bfs::mix64(_ns); var _pr: u32 = 0;\n");
-            out.append("  while _pr < 64 { let _sl = ((_h as u32) + _pr) & table_mask; if _sl < seen.len { let _cv = gpu::atomic_load_u64(seen, _sl); if _cv == _ns { break; } if _cv == 0 { let _pv = gpu::atomic_cas_u64(seen, _sl, 0, _ns); if _pv == _ns { break; } if _pv == 0 { if 0 < meta.len { let _pos = gpu::atomic_add_u32(meta, 0, 1); if _pos < nxt_front.len { nxt_front[_pos] = _ns; } else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); } } break; } } } _pr += 1; }\n");
-            out.append("  if _pr >= 64 && 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); } }\n");
+            out.append(";\n");
         }
+        lift_gpu_emit_dedup_insert(out, "    ", "_ns");
+        out.append("}\n");
     } else {
         out.append(" { if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); } if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, w0 | 1); } return; }\n");
         out.append("{\n");
@@ -6417,9 +6848,9 @@ fn lift_gpu_emit_leaf(out: u8[>..]&) {
             out.append(";\n");
         }
         out.append("    var _fp: u64 = 0x9e3779b97f4a7c15;\n");
-        for wi in 0..l_gpu_nw { format(out, "    _fp = gpu_bfs::mix64(_fp ^ _cw", wi, ");\n"); }
+        for wi in 0..l_gpu_nw { format(out, "    _fp = mix64(_fp ^ _cw", wi, ");\n"); }
         out.append("    if _fp == 0 { _fp = 1; }\n    var _pr: u32 = 0;\n");
-        out.append("    while _pr < 64 { let _sl = ((_fp as u32) + _pr) & table_mask; if _sl < seen_fp.len { let _cv = gpu::atomic_load_u64(seen_fp, _sl); if _cv == _fp { break; } if _cv == 0 { let _pv = gpu::atomic_cas_u64(seen_fp, _sl, 0, _fp); if _pv == _fp { break; } if _pv == 0 { if 0 < meta.len { let _pos = gpu::atomic_add_u32(meta, 0, 1); if _pos < nxt_front.len {\n");
+        out.append("    while _pr < 64 { let _sl = ((_fp as! u32) + _pr) & table_mask; if _sl < seen_fp.len { let _cv = gpu::atomic_load_u64(seen_fp, _sl); if _cv == _fp { break; } if _cv == 0 { let _pv = gpu::atomic_cas_u64(seen_fp, _sl, 0, _fp); if _pv == _fp { break; } if _pv == 0 { if 0 < meta.len { let _pos = gpu::atomic_add_u32(meta, 0, 1); if _pos < nxt_front.len {\n");
         for wi in 0..l_gpu_nw { format(out, "        nxt_front[_pos].w", wi, " = _cw", wi, ";\n"); }
         out.append("    } else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); } } break; } } } _pr += 1; }\n");
         out.append("    if _pr >= 64 && 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n}\n");
@@ -6428,6 +6859,65 @@ fn lift_gpu_emit_leaf(out: u8[>..]&) {
 
 fn lift_gpu_emit_pack_word_expr(out: u8[>..]&, pfx: const u8[:], word_idx: i64) {
     let scalar_arr = pfx == "nxt_";
+    if l_gpu_mixed && word_idx == 0 && l_gpu_nw == 1 {
+        var first = true;
+        out.append("(");
+        for v in 0..nv {
+            let vnm = name_text(var_names[v]);
+            let s0 = l_gpu_mr_stride[v];
+            let c0 = l_gpu_mr_card[v];
+            if c0 <= 1 { continue; }
+            if l_vk[v] == LV_BOOL {
+                if !first { out.append(" + "); } first = false;
+                if s0 == 1 { format(out, "(if ", pfx, vnm, " { 1 as u64 } else { 0 as u64 })"); }
+                else { format(out, "(if ", pfx, vnm, " { ", s0, " as u64 } else { 0 as u64 })"); }
+            } else if l_vk[v] == LV_MASK {
+                let mask: u64 = ((1 as u64) << (l_gpu_bits[v] as! u64)) - 1;
+                if !first { out.append(" + "); } first = false;
+                if s0 == 1 { format(out, "((", pfx, vnm, ") & ", mask, ")"); }
+                else { format(out, "(((", pfx, vnm, ") & ", mask, ") * ", s0, ")"); }
+            } else if l_vk[v] == LV_INT {
+                if !first { out.append(" + "); } first = false;
+                out.append("((");
+                if l_vrange_has[v] {
+                    format(out, "(", pfx, vnm, " - ");
+                    emit_i64_lit(out, l_vrange_lo[v]);
+                    out.append(") as! u64");
+                } else {
+                    let dset = l_vrange_set[v];
+                    format(out, "(match ", pfx, vnm, " { ");
+                    for di in 0..vlen(dset) { lift_emit_val_const(out, velem(dset, di)); format(out, " => ", di, ", "); }
+                    out.append("_ => 0 }) as! u64");
+                }
+                if s0 == 1 { out.append("))"); } else { format(out, ") * ", s0, ")"); }
+            } else if l_vk[v] == LV_ARR_BOOL {
+                let n = vlen(l_vdom[v]);
+                var st = s0;
+                for i in 0..n {
+                    if !first { out.append(" + "); } first = false;
+                    if scalar_arr { format(out, "(if ", pfx, vnm, "_", i, " { ", st, " as u64 } else { 0 as u64 })"); }
+                    else { format(out, "(if ", pfx, vnm, "[", i, "] { ", st, " as u64 } else { 0 as u64 })"); }
+                    st *= 2;
+                }
+            } else if l_vk[v] == LV_ARR_INT {
+                let n = vlen(l_vdom[v]);
+                let elo = l_gpu_elem_lo[v];
+                var st = s0;
+                for i in 0..n {
+                    if !first { out.append(" + "); } first = false;
+                    if scalar_arr { format(out, "(((", pfx, vnm, "_", i, " - "); }
+                    else { format(out, "(((", pfx, vnm, "[", i, "] - "); }
+                    emit_i64_lit(out, elo);
+                    if st == 1 { out.append(") as! u64))"); }
+                    else { format(out, ") as! u64) * ", st, ")"); }
+                    st *= c0;
+                }
+            }
+        }
+        if first { out.append("0 as u64"); }
+        out.append(") + 1");
+        return;
+    }
     var first = true;
     out.append("(");
     for v in 0..nv {
@@ -7202,65 +7692,8 @@ pure fn gpu_bits_for_card(card: i64) -> i64 {
     return b;
 }
 
-// Stage 50B (`CP-176` + `CP-183` + `CP-192b` E6a): `--lift-gpu` v2 — Replaces legacy v1 inline-22 emitter!
-//   - Consumes `50A-2` `types.goose` bit-widths + Futamura 2nd action co-location into `NW` x `u64` words (up to 512b!).
-//   - 2-Phase Enabled-Mask Split (`enabled_mask` + `apply_action` + ONE shared dedup/emit block -> 10.68x smaller PTX!).
-//   - Emits `E6a` 5-Way Equivalence (`TLA+ == Scalar == simd for == par simd for == #gpu::kernel`) + `<2 ms` `inv_rescan`.
-//   - Runs Futamura 3rd bitfield/guard-hoisting superopt via `49C` `CP-183` `egraph::saturate_par_with_proved<true>` + Z3 QF_BV!
-var l_gpu_skip_shift: bool[>..] = [];
-var l_gpu_skip_mask:  bool[>..] = [];
-
-fn lift_gpu_run_bitfield_superopt(n_vars: i64, total_bits: i64) -> i64, bool {
-    // Stage 52A-3: Real e-graph + ProofForest bitfield superoptimizer!
-    // Proves `(w >> 0) == w` (`l_gpu_skip_shift[v]`) and `(w & ~0) == w` (`l_gpu_skip_mask[v]`)
-    // per variable and consumes the proved flags directly during GPU unpack codegen!
-    l_gpu_skip_shift.clear(); l_gpu_skip_shift.resize(n_vars, false);
-    l_gpu_skip_mask.clear();  l_gpu_skip_mask.resize(n_vars, false);
-    var eg = egraph::EGraph {};
-    var pf = egraph::ProofForest { enabled: true };
-    let z = egraph::add_const(eg, 0);
-    let all1 = egraph::add_const(eg, -1);
-    var total_steps: i64 = 0;
-    var all_ok = true;
-    for v in 0..n_vars {
-        let bv = if v < l_gpu_bits.len { l_gpu_bits[v] } else { 1 };
-        let sh = if v < l_gpu_shift.len { l_gpu_shift[v] } else { 0 };
-        let xv = egraph::add_var(eg, v);
-        var base = xv;
-        if bv >= 64 {
-            let xfull = egraph::add_bin(eg, egraph::OP_AND, xv, all1);
-            let _ = egraph::merge_proved<true>(eg, pf, xfull, xv, 4);
-            base = xfull;
-        } else {
-            let mv = egraph::add_const(eg, if bv < 63 { ((1 as i64) << bv) - 1 } else { 0x7fffffffffffffff });
-            let xm1 = egraph::add_bin(eg, egraph::OP_AND, xv, mv);
-            let xm2 = egraph::add_bin(eg, egraph::OP_AND, xm1, mv);
-            let _ = egraph::merge_proved<true>(eg, pf, xm2, xm1, 1);
-            base = xm1;
-        }
-        var top = base;
-        if sh == 0 {
-            let xsh0 = egraph::add_bin(eg, egraph::OP_SHR, top, z);
-            let _ = egraph::merge_proved<true>(eg, pf, xsh0, top, 2);
-            top = xsh0;
-        }
-        let xor0 = egraph::add_bin(eg, egraph::OP_OR, top, z);
-        let _ = egraph::merge_proved<true>(eg, pf, xor0, top, 3);
-        let target = if bv >= 64 { xv } else { base };
-        var steps: egraph::ProofStep[>..] = [];
-        let ok_exp = egraph::explain(pf, xor0, target, steps);
-        let v_ok = ok_exp && egraph::verify_proof(xor0, target, eg.parent.len, steps[..]);
-        if !v_ok { all_ok = false; }
-        else {
-            if sh == 0 { l_gpu_skip_shift[v] = true; }
-            if bv >= 64 { l_gpu_skip_mask[v] = true; }
-        }
-        total_steps += steps.len;
-    }
-    let _ = total_bits;
-    return total_steps, all_ok;
-}
-
+// Stage 53B (`53B-TLA-GPU1`): Direct zero-shift / full-mask bitfield unpack + Mixed-Radix unpack!
+// Replaces the synthetic 55-line `egraph` stub (`lift_gpu_run_bitfield_superopt`).
 fn lift_gpu_emit_bit_extract(out: u8[>..]&, wexpr: const u8[:], sh: i64, mask: u64, skip_shift: bool, skip_mask: bool) {
     if skip_shift && skip_mask { out.append(wexpr); return; }
     if skip_shift { format(out, "(", wexpr, " & ", mask, ")"); return; }
@@ -7268,13 +7701,77 @@ fn lift_gpu_emit_bit_extract(out: u8[>..]&, wexpr: const u8[:], sh: i64, mask: u
     format(out, "((", wexpr, " >> ", sh, ") & ", mask, ")");
 }
 
+fn lift_gpu_emit_mr_digit(out: u8[>..]&, stride: i64, card: i64) {
+    if card <= 1 { out.append("(0 as u32)"); return; }
+    if stride == 1 { format(out, "(_mr % ", card, ")"); return; }
+    format(out, "((_mr / ", stride, ") % ", card, ")");
+}
+
 fn lift_gpu_emit_unpack_vars(out: u8[>..]&, indent: const u8[:], is_nw: bool) {
+    if l_gpu_mixed && !is_nw {
+        format(out, indent, "let _mr: u32 = raw as! u32;\n");
+        for v in 0..nv {
+            let vnm = name_text(var_names[v]);
+            let s0 = l_gpu_mr_stride[v];
+            let c0 = l_gpu_mr_card[v];
+            if l_vk[v] == LV_BOOL {
+                format(out, indent, "let cur_", vnm, ": bool = ");
+                lift_gpu_emit_mr_digit(out, s0, 2);
+                out.append(" != 0;\n");
+                format(out, indent, "var nxt_", vnm, ": bool = cur_", vnm, ";\n");
+            } else if l_vk[v] == LV_MASK {
+                format(out, indent, "let cur_", vnm, ": u64 = (");
+                lift_gpu_emit_mr_digit(out, s0, c0);
+                out.append(") as u64;\n");
+                format(out, indent, "var nxt_", vnm, ": u64 = cur_", vnm, ";\n");
+            } else if l_vk[v] == LV_INT {
+                if l_vrange_has[v] {
+                    format(out, indent, "let cur_", vnm, ": i64 = (");
+                    lift_gpu_emit_mr_digit(out, s0, c0);
+                    out.append(" as i64) + ");
+                    emit_i64_lit(out, l_vrange_lo[v]);
+                    out.append(";\n");
+                } else {
+                    let dset = l_vrange_set[v];
+                    format(out, indent, "let cur_", vnm, ": i64 = match (");
+                    lift_gpu_emit_mr_digit(out, s0, c0);
+                    out.append(" as i64) { ");
+                    for di in 0..vlen(dset) { format(out, di, " => "); lift_emit_val_const(out, velem(dset, di)); out.append(", "); }
+                    out.append("_ => 0 };\n");
+                }
+                format(out, indent, "var nxt_", vnm, ": i64 = cur_", vnm, ";\n");
+            } else if l_vk[v] == LV_ARR_BOOL {
+                let n = vlen(l_vdom[v]);
+                var st = s0;
+                for i in 0..n {
+                    format(out, indent, "let cur_", vnm, "_", i, ": bool = ");
+                    lift_gpu_emit_mr_digit(out, st, 2);
+                    out.append(" != 0;\n");
+                    format(out, indent, "var nxt_", vnm, "_", i, ": bool = cur_", vnm, "_", i, ";\n");
+                    st *= 2;
+                }
+            } else if l_vk[v] == LV_ARR_INT {
+                let n = vlen(l_vdom[v]);
+                var st = s0;
+                for i in 0..n {
+                    format(out, indent, "let cur_", vnm, "_", i, ": i64 = (");
+                    lift_gpu_emit_mr_digit(out, st, c0);
+                    out.append(" as i64) + ");
+                    emit_i64_lit(out, l_gpu_elem_lo[v]);
+                    out.append(";\n");
+                    format(out, indent, "var nxt_", vnm, "_", i, ": i64 = cur_", vnm, "_", i, ";\n");
+                    st *= c0;
+                }
+            }
+        }
+        return;
+    }
     for v in 0..nv {
         let vnm = name_text(var_names[v]);
         let sh = l_gpu_shift[v];
         let wi = l_gpu_word[v];
-        let sk_sh = v < l_gpu_skip_shift.len && l_gpu_skip_shift[v];
-        let sk_mk = v < l_gpu_skip_mask.len && l_gpu_skip_mask[v];
+        let sk_sh = sh == 0;
+        let sk_mk = l_gpu_bits[v] >= 64;
         var wexpr: u8[>..] = [];
         if is_nw { format(wexpr, "w", wi); } else { wexpr.append("raw"); }
         if l_vk[v] == LV_BOOL {
@@ -7439,17 +7936,21 @@ fn tla2goose_emit_lift_sm(spec: const u8[:], cfg: const u8[:], libs: const u8[:]
         format(out, "    ", san[..], ": ", gty, ",\n");
     }
     out.append("}\n\n");
-    format(out, "fn ", mod_name[..], "_step(m: ", mod_name[..], "Machine&, cmd: ", mod_name[..], "Cmd) -> bool {\n");
-    out.append("    match cmd {\n");
+    format(out, "pure fn decide(m: const ", mod_name[..], "Machine&, cmd: ", mod_name[..], "Cmd) -> ", mod_name[..], "Phase {\n");
+    out.append("    let _ = m;\n    match cmd {\n");
     if acts.len == 0 {
-        format(out, "        ", mod_name[..], "Cmd.Step => { m.phase = ", mod_name[..], "Phase.After_Step; return true; },\n");
+        format(out, "        .Step => { return ", mod_name[..], "Phase.After_Step; },\n");
     } else {
         for nm in acts {
             lift_sm_san_ident(name_text(nm), "A_", san);
-            format(out, "        ", mod_name[..], "Cmd.", san[..], " => { m.phase = ", mod_name[..], "Phase.After_", san[..], "; return true; },\n");
+            format(out, "        .", san[..], " => { return ", mod_name[..], "Phase.After_", san[..], "; },\n");
         }
     }
-    out.append("    }\n}\n");
+    out.append("    }\n}\n\n");
+    format(out, "pure fn evolve(m: const ", mod_name[..], "Machine&, next_phase: ", mod_name[..], "Phase) -> ", mod_name[..], "Machine {\n");
+    out.append("    var nxt = m;\n    nxt.phase = next_phase;\n    return nxt;\n}\n\n");
+    format(out, "fn ", mod_name[..], "_step(m: ", mod_name[..], "Machine&, cmd: ", mod_name[..], "Cmd) -> bool {\n");
+    out.append("    m = evolve(m, decide(m, cmd));\n    return true;\n}\n");
     emit(out[..]);
 }
 
@@ -7501,9 +8002,10 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
             raw_bits[v] = prod;
         } else if l_vk[v] == LV_INT {
             if l_vrange_has[v] {
-                let card = l_vrange_hi[v] - l_vrange_lo[v] + 1;
-                if card <= 0 || card > (1 << 62) { fail_unsupported(0, str("--lift-gpu: invalid integer range for `", name_text(var_names[v]), "`")); }
-                raw_bits[v] = gpu_bits_for_card(card);
+                if l_vrange_hi[v] < l_vrange_lo[v] { fail_unsupported(0, str("--lift-gpu: invalid integer range for `", name_text(var_names[v]), "`")); }
+                let span_u: u64 = (l_vrange_hi[v] as! u64) - (l_vrange_lo[v] as! u64);
+                if span_u >= ((1 as u64) << 62) { fail_unsupported(0, str("--lift-gpu: invalid integer range for `", name_text(var_names[v]), "`")); }
+                raw_bits[v] = gpu_bits_for_card((span_u as! i64) + 1);
             } else if l_vrange_set[v] >= 0 && vlen(l_vrange_set[v]) > 0 {
                 raw_bits[v] = gpu_bits_for_card(vlen(l_vrange_set[v]));
             } else {
@@ -7571,7 +8073,73 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
     let total_words: i64 = cur_word + 1;
     let total_bits: i64 = if total_words == 1 { cur_off } else { cur_word * 64 + cur_off };
     l_gpu_nw = total_words;
-    let n_rewrites, so_proved = lift_gpu_run_bitfield_superopt(nv, total_bits);
+
+    // Step 2b (`53B-TLA-GPU1`): Compute exact mixed-radix product `mr_prod` to pull multi-var specs
+    // into Tier-A `<= 28b` 1-bit VRAM bitmap (`0.125 B/st`, `4.34x` faster & `61.3x` less VRAM than Q32!).
+    l_gpu_mr_stride.clear(); l_gpu_mr_stride.resize(nv, 1);
+    l_gpu_mr_card.clear();   l_gpu_mr_card.resize(nv, 1);
+    let MR_LIM: i64 = 1 << 28; // 268,435,456 exact states (<= 32 MiB 1-bit bitmap)
+    var mr_prod: i64 = 1;
+    var mr_ok = true;
+    var all_pow2 = true;
+    for oi in 0..order.len {
+        let v = order[oi];
+        var elem_c: i64 = 1;
+        var reps: i64 = 1;
+        if l_vk[v] == LV_BOOL { elem_c = 2; }
+        else if l_vk[v] == LV_MASK {
+            if raw_bits[v] > 28 { mr_ok = false; elem_c = 1; }
+            else { elem_c = (1 as i64) << raw_bits[v]; }
+        } else if l_vk[v] == LV_INT {
+            if l_vrange_has[v] {
+                let span_u: u64 = (l_vrange_hi[v] as! u64) - (l_vrange_lo[v] as! u64);
+                if span_u >= (MR_LIM as u64) { mr_ok = false; elem_c = 1; }
+                else { elem_c = (span_u as! i64) + 1; }
+            } else {
+                elem_c = vlen(l_vrange_set[v]);
+            }
+        } else if l_vk[v] == LV_ARR_BOOL {
+            elem_c = 2; reps = vlen(l_vdom[v]);
+        } else if l_vk[v] == LV_ARR_INT {
+            elem_c = vlen(l_vcodom[v]); reps = vlen(l_vdom[v]);
+        }
+        if elem_c <= 0 { mr_ok = false; break; }
+        if (elem_c & (elem_c - 1)) != 0 { all_pow2 = false; }
+        l_gpu_mr_stride[v] = mr_prod;
+        l_gpu_mr_card[v] = elem_c;
+        for _ in 0..reps {
+            if !mr_ok || elem_c > MR_LIM / mr_prod { mr_ok = false; break; }
+            mr_prod *= elem_c;
+        }
+    }
+    let pow2_space: i64 = if total_words == 1 && total_bits <= 28 { (1 as i64) << total_bits } else { MR_LIM + 1 };
+    if mr_ok && mr_prod <= MR_LIM {
+        l_gpu_tier = 1;
+        l_gpu_nw = 1;
+        l_gpu_mixed = (total_words > 1 || total_bits > 28) || (!all_pow2 && mr_prod * 2 <= pow2_space);
+        l_gpu_space = if l_gpu_mixed { mr_prod } else { pow2_space };
+    } else if total_words == 1 && total_bits <= 48 {
+        l_gpu_tier = 2;
+        l_gpu_mixed = false;
+        l_gpu_space = 0;
+    } else if total_words == 1 {
+        l_gpu_tier = 20;
+        l_gpu_mixed = false;
+        l_gpu_space = 0;
+    } else {
+        if l_gpu_exact {
+            fail_unsupported(0, "--lift-gpu --exact: >64-bit exact GPU TreeDB is deferred; use Tier-2 CPU --exact");
+        }
+        l_gpu_tier = 3;
+        l_gpu_mixed = false;
+        l_gpu_space = 0;
+    }
+    let eff_words: i64 = l_gpu_nw;
+    let eff_bits: i64 = if l_gpu_mixed { gpu_bits_for_card(l_gpu_space) } else { total_bits };
+    let tier_label: const u8[:] = if l_gpu_tier == 1 { if l_gpu_mixed { "Tier-A 1-bit bitmap (mixed-radix)" } else { "Tier-A 1-bit bitmap" } }
+                                  else if l_gpu_tier == 2 { "Tier-B Q32 lossless" }
+                                  else if l_gpu_tier == 20 { "Tier-B exact u64" }
+                                  else { "Tier-C StateNW" };
 
     var mod_nm: u8[>..] = [];
     lift_append_san_ident(mod_nm, lift_mod_stem(spec));
@@ -7579,7 +8147,7 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
     format(state_ty, mod_nm[..], "_GpuState");
 
     var out: u8[>..] = [];
-    format(out, "// Auto-lifted from ", spec, " via `tla2goose --lift-gpu` v2 (2-Phase Enabled-Mask + State", total_words, "W, ", total_bits, " bits, superopt_rewrites=", n_rewrites, ", egraph_proof_selfcheck=", so_proved, ")\n");
+    format(out, "// Auto-lifted from ", spec, " via `tla2goose --lift-gpu` v3 (", tier_label, ", State", eff_words, "W, ", eff_bits, " bits, space=", l_gpu_space, ")\n");
     if lift_lib_mode { format(out, "namespace ", mod_nm[..], ";\n"); }
     out.append("import std, os, gpu, gpu_bfs;\n\n");
     out.append("pure fn tla_div_ok(a: i64, b: i64) -> bool { return b != 0 && !(a == (-9223372036854775807 - 1) && b == -1); }\n");
@@ -7623,15 +8191,18 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
     }
 
     let na = if act_nodes.len > 0 { act_nodes.len } else { 1 };
-    format(out, "const GPU_PACKED_BITS: i64 = ", total_bits, ";\n");
-    format(out, "const GPU_STATE_WORDS: i64 = ", total_words, ";\n");
+    format(out, "const GPU_PACKED_BITS: i64 = ", eff_bits, ";\n");
+    format(out, "const GPU_STATE_WORDS: i64 = ", eff_words, ";\n");
+    format(out, "const GPU_BFS_TIER: i64 = ", l_gpu_tier, ";\n");
+    format(out, "const GPU_SPACE_SIZE: i64 = ", l_gpu_space, ";\n");
+    format(out, "const GPU_MIXED_RADIX: bool = ", l_gpu_mixed, ";\n");
     format(out, "const GPU_NUM_ACTIONS: i64 = ", na, ";\n");
     format(out, "const GPU_HAS_SYMMETRY: bool = ", symmetry_def >= 0, ";\n\n");
 
     // Coalesced `soa struct StateNW` for multi-word GPU states (128-512b) + host struct.
-    if total_words > 1 {
-        format(out, "soa struct State", total_words, "W {\n");
-        for wi in 0..total_words { format(out, "    w", wi, ": u64 = 0,\n"); }
+    if eff_words > 1 {
+        format(out, "soa struct State", eff_words, "W {\n");
+        for wi in 0..eff_words { format(out, "    w", wi, ": u64 = 0,\n"); }
         out.append("}\n\n");
     }
 
@@ -7650,13 +8221,13 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
     lift_gpu_emit_bounds_cond(out, "s.");
     out.append(";\n}\n\n");
 
-    if total_words == 1 {
+    if eff_words == 1 {
         format(out, "pure fn pack_state(s: const ", state_ty[..], "&) -> u64 {\n    return ");
         lift_gpu_emit_pack_word_expr(out, "s.", 0);
         out.append(";\n}\n\n");
     } else {
         format(out, "pure fn pack_state_w(s: const ", state_ty[..], "&, wi: i64) -> u64 {\n");
-        for wi in 0..total_words {
+        for wi in 0..eff_words {
             format(out, "    if wi == ", wi, " { return ");
             lift_gpu_emit_pack_word_expr(out, "s.", wi);
             out.append("; }\n");
@@ -7677,13 +8248,13 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
 
     // ---- Shared Pure 2-Phase Transition & Invariant Kernels (1 body for Scalar == simd for == par simd for == #gpu::kernel!) ----
     l_gpu_mode = true;
-    l_gpu_u32 = total_words == 1 && total_bits <= 31;
-    let is_nw = total_words > 1;
+    l_gpu_u32 = l_gpu_tier == 1;
+    let is_nw = eff_words > 1;
 
     // 1. `pure fn inv_ok(...) -> bool`
     out.append("pure fn inv_ok(");
     if is_nw {
-        for wi in 0..total_words { if wi > 0 { out.append(", "); } format(out, "w", wi, ": u64"); }
+        for wi in 0..eff_words { if wi > 0 { out.append(", "); } format(out, "w", wi, ": u64"); }
     } else {
         out.append("raw: u64");
     }
@@ -7724,7 +8295,7 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
     }
     out.append("pure fn enabled_mask(");
     if is_nw {
-        for wi in 0..total_words { if wi > 0 { out.append(", "); } format(out, "w", wi, ": u64"); }
+        for wi in 0..eff_words { if wi > 0 { out.append(", "); } format(out, "w", wi, ": u64"); }
     } else {
         out.append("raw: u64");
     }
@@ -7770,16 +8341,39 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
         l_gpu_phase = 0;
         out.append("    return 0;\n}\n\n");
 
-        // E6a 5-Way Equivalence CPU Batches (`Scalar`, `simd for`, `par simd for`) calling the exact same `inv_ok`/`enabled_mask`!
+        // E6a 5-Way Equivalence CPU Batches (`Scalar` always; `simd for`/`par simd for` gated to `--lib` so standalone
+        // `--fast` cold GPU launches never pull in `2.5 MB` `runtime_lanes.h`!).
         out.append("fn step_batch_scalar(keys: const u64[:], out_mask: distinct u64[:], out_inv: distinct u32[:]) {\n");
         out.append("    let n = keys.len;\n    for i in 0..n {\n        if i < out_mask.len && i < out_inv.len {\n");
         out.append("            let raw = keys[i] - 1;\n            out_inv[i] = if inv_ok(raw) { 1 } else { 0 };\n            out_mask[i] = enabled_mask(raw);\n        }\n    }\n}\n\n");
-        out.append("fn step_batch_simd(keys: const u64[:], out_mask: distinct u64[:], out_inv: distinct u32[:]) {\n");
-        out.append("    let n = if keys.len < out_mask.len { keys.len } else { out_mask.len };\n    let m = if n < out_inv.len { n } else { out_inv.len };\n");
-        out.append("    simd for i in 0..m {\n        let raw = keys[i] - 1;\n        out_inv[i] = if inv_ok(raw) { 1 } else { 0 };\n        out_mask[i] = enabled_mask(raw);\n    }\n}\n\n");
-        out.append("fn step_batch_par_simd(keys: const u64[:], out_mask: distinct u64[:], out_inv: distinct u32[:]) {\n");
-        out.append("    let n = if keys.len < out_mask.len { keys.len } else { out_mask.len };\n    let m = if n < out_inv.len { n } else { out_inv.len };\n");
-        out.append("    par simd for i in 0..m {\n        let raw = keys[i] - 1;\n        out_inv[i] = if inv_ok(raw) { 1 } else { 0 };\n        out_mask[i] = enabled_mask(raw);\n    }\n}\n\n");
+        if lift_lib_mode {
+            out.append("fn step_batch_simd(keys: const u64[:], out_mask: distinct u64[:], out_inv: distinct u32[:]) {\n");
+            out.append("    let n = if keys.len < out_mask.len { keys.len } else { out_mask.len };\n    let m = if n < out_inv.len { n } else { out_inv.len };\n");
+            out.append("    simd for i in 0..m {\n        let raw = keys[i] - 1;\n        out_inv[i] = if inv_ok(raw) { 1 } else { 0 };\n        out_mask[i] = enabled_mask(raw);\n    }\n}\n\n");
+            out.append("fn step_batch_par_simd(keys: const u64[:], out_mask: distinct u64[:], out_inv: distinct u32[:]) {\n");
+            out.append("    let n = if keys.len < out_mask.len { keys.len } else { out_mask.len };\n    let m = if n < out_inv.len { n } else { out_inv.len };\n");
+            out.append("    par simd for i in 0..m {\n        let raw = keys[i] - 1;\n        out_inv[i] = if inv_ok(raw) { 1 } else { 0 };\n        out_mask[i] = enabled_mask(raw);\n    }\n}\n\n");
+        }
+
+        // Instant human-readable state decoder for GPU `viol_key` counterexample witness!
+        out.append("fn print_viol_state(key: u64) {\n    if key == 0 { return; }\n    let raw: u64 = key - 1;\n");
+        lift_gpu_emit_unpack_vars(out, "    ", false);
+        out.append("    var s: u8[>..] = [];\n    s.append(\"Violating state: \");\n");
+        for v in 0..nv {
+            let vnm = name_text(var_names[v]);
+            if v > 0 { out.append("    s.append(\", \");\n"); }
+            if l_vk[v] == LV_ARR_BOOL || l_vk[v] == LV_ARR_INT {
+                format(out, "    s.append(\"", vnm, " = [\");\n");
+                for ei in 0..vlen(l_vdom[v]) {
+                    if ei > 0 { out.append("    s.append(\", \");\n"); }
+                    format(out, "    format(s, cur_", vnm, "_", ei, ");\n");
+                }
+                out.append("    s.append(\"]\");\n");
+            } else {
+                format(out, "    format(s, \"", vnm, " = \", cur_", vnm, ");\n");
+            }
+        }
+        out.append("    print(s[..]);\n}\n\n");
 
         // `<2 ms` TSTS2 GPU-resident invariant-only rescan kernel!
         out.append("#gpu::kernel(256)\n");
@@ -7787,11 +8381,14 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
         out.append("    let gid = gpu::gid_x();\n    if gid < n_states && gid < states.len {\n        let key = states[gid];\n");
         out.append("        if !inv_ok(key - 1) {\n            if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n            if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n        }\n    }\n}\n\n");
 
-        // 2-Phase `#gpu::kernel(256) fn bfs_step` (deterministic actions share ONE dedup loop; nondet actions emit every leaf directly!).
+        // Adaptive 3-Tier `#gpu::kernel(256) fn bfs_step`:
+        //   Tier-A (`l_gpu_tier == 1`): 1-bit direct-mapped VRAM bitmap (`0.125 B/st`, read-before-`atomicOr`, direct `atomic_add_u32`)
+        //   Tier-B (`l_gpu_tier == 2`): Arm E1 GPU `Quotient32BTable` (`5.46 B/st`, 0ms epoch, `atomic_load_u32` pre-check, direct `atomic_add_u32`)
+        //   Tier-B fallback (`l_gpu_tier == 20`): exact `u64` open-addressed table (`49..63b`, `atomic_load_u64` pre-check, direct `atomic_add_u32`)
         out.append("#gpu::kernel(256)\n");
-        if l_gpu_u32 {
+        if l_gpu_tier == 1 {
             out.append("fn bfs_step(cur_front: const u32[:], cur_len: u32,\n");
-            out.append("            nxt_front: distinct u32[:], seen: distinct u32[:], table_mask: u32,\n");
+            out.append("            nxt_front: distinct u32[:], seen_bm: distinct u32[:],\n");
             out.append("            meta: distinct u32[:], viol: distinct u32[:]) {\n");
             out.append("    let gid = gpu::gid_x();\n    if gid >= cur_len || gid >= cur_front.len { return; }\n");
             out.append("    let key = cur_front[gid];\n    let raw: u64 = (key as u64) - 1;\n");
@@ -7805,10 +8402,53 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
                 format(out, "    for aid in 0..", na, " {\n        if ((em >> (aid as u64)) & 1) == 0 { continue; }\n");
                 out.append("        let ns64 = apply_action(raw, aid as! u32);\n");
                 out.append("        if ns64 == 0xffffffffffffffff {\n            if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n            if 0 < viol.len { let _ = gpu::atomic_cas_u32(viol, 0, 0, key); }\n            return;\n        }\n");
-                out.append("        if ns64 == 0 { continue; }\n        let ns: u32 = ns64 as! u32;\n        let h = gpu_bfs::mix32(ns);\n        var pr: u32 = 0;\n");
-                out.append("        while pr < 64 {\n            let sl = (h + pr) & table_mask;\n            if sl < seen.len {\n                let pv = gpu::atomic_cas_u32(seen, sl, 0, ns);\n");
-                out.append("                if pv == ns { break; }\n                if pv == 0 {\n                    if 0 < meta.len {\n                        let pos = gpu::atomic_add_u32(meta, 0, 1);\n                        if pos < nxt_front.len { nxt_front[pos] = ns; }\n                        else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n                    }\n                    break;\n                }\n            }\n            pr += 1;\n        }\n");
-                out.append("        if pr >= 64 && 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n    }\n");
+                out.append("        if ns64 == 0 { continue; }\n        let ns: u32 = ns64 as! u32;\n");
+                lift_gpu_emit_dedup_insert(out, "        ", "ns");
+                out.append("    }\n");
+            }
+            if has_nondet_act {
+                lift_gpu_emit_unpack_vars(out, "    ", false);
+                l_gpu_phase = 3;
+                for ai in 0..na {
+                    if !act_nondet[ai] { continue; }
+                    let anode = if act_nodes.len > 0 { act_nodes[ai] } else { next_n };
+                    format(out, "    if ((em >> ", ai, ") & 1) != 0 {\n");
+                    for v in 0..nv {
+                        if l_vk[v] == LV_ARR_BOOL || l_vk[v] == LV_ARR_INT {
+                            for ei in 0..vlen(l_vdom[v]) { format(out, "        nxt_", name_text(var_names[v]), "_", ei, " = cur_", name_text(var_names[v]), "_", ei, ";\n"); }
+                        } else {
+                            format(out, "        nxt_", name_text(var_names[v]), " = cur_", name_text(var_names[v]), ";\n");
+                        }
+                    }
+                    l_seq.clear(); l_seq_env.clear();
+                    for v in 0..nv { l_assigned[v] = false; }
+                    l_seq.push(anode); l_seq_env.push(-1);
+                    lift_emit_act_seq(out, 0, 1, ai, false);
+                    out.append("    }\n");
+                }
+                l_gpu_phase = 0;
+            }
+            out.append("}\n\n");
+        } else if l_gpu_tier == 2 {
+            out.append("fn bfs_step(cur_front: const u64[:], cur_len: u32,\n");
+            out.append("            nxt_front: distinct u64[:], seen: distinct u32[:],\n");
+            out.append("            bucket_bits: u32, w_bits: u32, epoch: u32,\n");
+            out.append("            meta: distinct u32[:], viol: distinct u64[:]) {\n");
+            out.append("    let gid = gpu::gid_x();\n    if gid >= cur_len || gid >= cur_front.len { return; }\n");
+            out.append("    let key = cur_front[gid];\n    let raw = key - 1;\n");
+            out.append("    if !inv_ok(raw) {\n        if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n        if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n        return;\n    }\n");
+            out.append("    let em = enabled_mask(raw);\n");
+            out.append("    if (em & 0x8000000000000000) != 0 {\n        if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n        if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n        return;\n    }\n");
+            if check_deadlock {
+                out.append("    if em == 0 {\n        if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n        if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n        return;\n    }\n");
+            }
+            if has_det_act {
+                format(out, "    for aid in 0..", na, " {\n        if ((em >> (aid as u64)) & 1) == 0 { continue; }\n");
+                out.append("        let ns = apply_action(raw, aid as! u32);\n");
+                out.append("        if ns == 0xffffffffffffffff {\n            if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n            if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n            return;\n        }\n");
+                out.append("        if ns == 0 { continue; }\n");
+                lift_gpu_emit_dedup_insert(out, "        ", "ns");
+                out.append("    }\n");
             }
             if has_nondet_act {
                 lift_gpu_emit_unpack_vars(out, "    ", false);
@@ -7849,9 +8489,9 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
                 format(out, "    for aid in 0..", na, " {\n        if ((em >> (aid as u64)) & 1) == 0 { continue; }\n");
                 out.append("        let ns = apply_action(raw, aid as! u32);\n");
                 out.append("        if ns == 0xffffffffffffffff {\n            if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n            if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, key); }\n            return;\n        }\n");
-                out.append("        if ns == 0 { continue; }\n        let h = gpu_bfs::mix64(ns);\n        var pr: u32 = 0;\n");
-                out.append("        while pr < 64 {\n            let sl = ((h as u32) + pr) & table_mask;\n            if sl < seen.len {\n                let cv = gpu::atomic_load_u64(seen, sl);\n                if cv == ns { break; }\n                if cv == 0 {\n                    let pv = gpu::atomic_cas_u64(seen, sl, 0, ns);\n                    if pv == ns { break; }\n                    if pv == 0 {\n                        if 0 < meta.len {\n                            let pos = gpu::atomic_add_u32(meta, 0, 1);\n                            if pos < nxt_front.len { nxt_front[pos] = ns; }\n                            else if 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n                        }\n                        break;\n                    }\n                }\n            }\n            pr += 1;\n        }\n");
-                out.append("        if pr >= 64 && 2 < meta.len { let _ = gpu::atomic_or_u32(meta, 2, 1); }\n    }\n");
+                out.append("        if ns == 0 { continue; }\n");
+                lift_gpu_emit_dedup_insert(out, "        ", "ns");
+                out.append("    }\n");
             }
             if has_nondet_act {
                 lift_gpu_emit_unpack_vars(out, "    ", false);
@@ -7878,18 +8518,24 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
             out.append("}\n\n");
         }
     } else {
-        // Multi-word coalesced `soa struct StateNW` GPU kernel (`128-512b`, bucketed 64b FP / `--exact` TreeDB!).
+        // Multi-word coalesced `soa struct StateNW` GPU kernel (`128-512b`).
         out.append("#gpu::kernel(256)\n");
-        format(out, "fn bfs_step_nw(cur_front: const State", total_words, "W[:], cur_len: u32,\n");
-        format(out, "               nxt_front: distinct State", total_words, "W[:], seen_fp: distinct u64[:], table_mask: u32,\n");
+        format(out, "fn bfs_step_nw(cur_front: const State", eff_words, "W[:], cur_len: u32,\n");
+        format(out, "               nxt_front: distinct State", eff_words, "W[:], seen_fp: distinct u64[:], table_mask: u32,\n");
         out.append("               meta: distinct u32[:], viol: distinct u64[:]) {\n");
         out.append("    let gid = gpu::gid_x();\n    if gid >= cur_len || gid >= cur_front.len { return; }\n");
-        for wi in 0..total_words { format(out, "    let w", wi, " = cur_front[gid].w", wi, ";\n"); }
+        for wi in 0..eff_words { format(out, "    let w", wi, " = cur_front[gid].w", wi, ";\n"); }
+        // Anchor every SoA column against post-Opt DCE column pruning so PTX `.param` ABI matches `run_fp_bfs_nw` 100%!
+        out.append("    if cur_len == 0xffffffff {\n        if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, ");
+        for wi in 0..eff_words { if wi > 0 { out.append(" ^ "); } format(out, "w", wi); }
+        out.append("); }\n        if 0 < meta.len { let _ap = gpu::atomic_add_u32(meta, 0, 1); if _ap < nxt_front.len { ");
+        for wi in 0..eff_words { format(out, "nxt_front[_ap].w", wi, " = w", wi, "; "); }
+        out.append("} }\n        return;\n    }\n");
         out.append("    if !inv_ok(");
-        for wi in 0..total_words { if wi > 0 { out.append(", "); } format(out, "w", wi); }
+        for wi in 0..eff_words { if wi > 0 { out.append(", "); } format(out, "w", wi); }
         out.append(") {\n        if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n        if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, w0 | 1); }\n        return;\n    }\n");
         out.append("    let em = enabled_mask(");
-        for wi in 0..total_words { if wi > 0 { out.append(", "); } format(out, "w", wi); }
+        for wi in 0..eff_words { if wi > 0 { out.append(", "); } format(out, "w", wi); }
         out.append(");\n");
         out.append("    if (em & 0x8000000000000000) != 0 {\n        if 1 < meta.len { let _ = gpu::atomic_or_u32(meta, 1, 1); }\n        if 0 < viol.len { let _ = gpu::atomic_cas_u64(viol, 0, 0, w0 | 1); }\n        return;\n    }\n");
         if check_deadlock {
@@ -7918,7 +8564,7 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
     }
     l_gpu_mode = false;
 
-    if !lift_lib_mode && !is_nw {
+    if !lift_lib_mode {
         out.append("fn main() {\n");
         out.append("    var tbits: i64 = 20;\n    var fcap: i64 = 262144;\n    var spill: u8[>..] = [];\n");
         out.append("    let av = args();\n    var ai: i64 = 1;\n    while ai < av.len {\n");
@@ -7927,28 +8573,45 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
         out.append("        if av[ai] == \"--spill-dir\" && ai + 1 < av.len { spill.clear(); spill.append(av[ai + 1]); ai += 2; continue; }\n");
         out.append("        ai += 1;\n    }\n");
         format(out, "    var inits: ", state_ty[..], "[>..] = [];\n    init_states(inits);\n");
-        if l_gpu_u32 {
+        if l_gpu_tier == 1 {
             out.append("    var init_keys: u32[>..] = [];\n    for s in inits { if !in_gpu_bounds(s) { print(\"Error: Initial state violates finite GPU bounds.\"); exit(12); } init_keys.push(pack_state(s) as! u32); }\n");
             out.append("    let ctx, ok_ctx = gpu::open_best();\n    if !ok_ctx { eprint(\"error: no hardware GPU device available\"); exit(2); }\n");
             out.append("    let k, ok_k = gpu::load_bundle(ctx, gpu_bundle(bfs_step), \"bfs_step\");\n    if !ok_k { gpu::close(ctx); eprint(\"error: failed to load GPU bundle\"); exit(2); }\n");
             out.append("    var rep = gpu_bfs::GpuBfsReport {};\n");
-            out.append("    gpu_bfs::run_exact_bfs_u32(ctx, k, init_keys[..], gpu_bfs::GpuBfsCfg { table_bits: tbits, frontier_cap: fcap, spill_dir: spill[..], .. }, rep);\n");
-        } else {
+            out.append("    gpu_bfs::run_exact_bfs_bitmap(ctx, k, init_keys[..], GPU_SPACE_SIZE, gpu_bfs::GpuBfsCfg { table_bits: tbits, frontier_cap: fcap, spill_dir: spill[..], .. }, rep);\n");
+        } else if l_gpu_tier == 2 {
+            out.append("    var init_keys: u64[>..] = [];\n    for s in inits { if !in_gpu_bounds(s) { print(\"Error: Initial state violates finite GPU bounds.\"); exit(12); } init_keys.push(pack_state(s)); }\n");
+            out.append("    let ctx, ok_ctx = gpu::open_best();\n    if !ok_ctx { eprint(\"error: no hardware GPU device available\"); exit(2); }\n");
+            out.append("    let k, ok_k = gpu::load_ptx(ctx, gpu_ptx(bfs_step), \"bfs_step\");\n    if !ok_k { gpu::close(ctx); eprint(\"error: failed to load PTX (Tier-B Q32 GPU BFS requires CUDA)\"); exit(2); }\n");
+            out.append("    var rep = gpu_bfs::GpuBfsReport {};\n");
+            out.append("    gpu_bfs::run_exact_bfs_q32(ctx, k, init_keys[..], GPU_PACKED_BITS, gpu_bfs::GpuBfsCfg { table_bits: tbits, frontier_cap: fcap, spill_dir: spill[..], .. }, rep);\n");
+        } else if l_gpu_tier == 20 {
             out.append("    var init_keys: u64[>..] = [];\n    for s in inits { if !in_gpu_bounds(s) { print(\"Error: Initial state violates finite GPU bounds.\"); exit(12); } init_keys.push(pack_state(s)); }\n");
             out.append("    let ctx, ok_ctx = gpu::open_best();\n    if !ok_ctx { eprint(\"error: no hardware GPU device available\"); exit(2); }\n");
             out.append("    let k, ok_k = gpu::load_ptx(ctx, gpu_ptx(bfs_step), \"bfs_step\");\n    if !ok_k { gpu::close(ctx); eprint(\"error: failed to load PTX (64-bit GPU BFS requires CUDA)\"); exit(2); }\n");
             out.append("    var rep = gpu_bfs::GpuBfsReport {};\n");
             out.append("    gpu_bfs::run_exact_bfs(ctx, k, init_keys[..], gpu_bfs::GpuBfsCfg { table_bits: tbits, frontier_cap: fcap, spill_dir: spill[..], .. }, rep);\n");
+        } else {
+            out.append("    var init_words: u64[>..] = [];\n    for s in inits { if !in_gpu_bounds(s) { print(\"Error: Initial state violates finite GPU bounds.\"); exit(12); } for wi in 0..GPU_STATE_WORDS { init_words.push(pack_state_w(s, wi)); } }\n");
+            out.append("    let ctx, ok_ctx = gpu::open_best();\n    if !ok_ctx { eprint(\"error: no hardware GPU device available\"); exit(2); }\n");
+            out.append("    let k, ok_k = gpu::load_ptx(ctx, gpu_ptx(bfs_step_nw), \"bfs_step_nw\");\n    if !ok_k { gpu::close(ctx); eprint(\"error: failed to load PTX (Tier-C StateNW GPU BFS requires CUDA)\"); exit(2); }\n");
+            out.append("    var rep = gpu_bfs::GpuBfsReport {};\n");
+            out.append("    gpu_bfs::run_fp_bfs_nw(ctx, k, GPU_STATE_WORDS, init_words[..], gpu_bfs::GpuBfsCfg { table_bits: tbits, frontier_cap: fcap, spill_dir: spill[..], .. }, rep);\n");
         }
         out.append("    gpu::unload(k);\n    gpu::close(ctx);\n");
-        out.append("    if rep.violation {\n        print(\"Error: Violation found on GPU (key=\", rep.viol_key, \", states=\", rep.states, \").\");\n        exit(12);\n    }\n");
+        out.append("    if rep.violation {\n        print(\"Error: Violation found on GPU (key=\", rep.viol_key, \", states=\", rep.states, \", level=\", rep.levels, \").\");\n");
+        if !is_nw { out.append("        print_viol_state(rep.viol_key);\n"); }
+        out.append("        exit(12);\n    }\n");
         out.append("    if !rep.ok { eprint(\"error: \", rep.err[..]); exit(2); }\n");
-        out.append("    print(\"Model checking completed (GPU BFS v2, \", GPU_PACKED_BITS, \" bits). No error has been found.\");\n");
+        format(out, "    print(\"Model checking completed (GPU BFS v3 ", tier_label, ", \", GPU_PACKED_BITS, \" bits). No error has been found.\");\n");
         out.append("    print(rep.states, \" distinct states found across \", rep.levels, \" levels (\");\n");
-        out.append("    print(rep.states_per_s / 1000000.0, \" Mstates/s).\");\n}\n");
+        out.append("    print(rep.states_per_s / 1000000.0, \" Mstates/s, wall=\", rep.total_ms, \" ms).\");\n}\n");
     }
     l_gpu_u32 = false;
     l_gpu_nw = 1;
+    l_gpu_tier = 1;
+    l_gpu_mixed = false;
+    l_gpu_space = 0;
     emit(out);
 }
 
@@ -7995,8 +8658,10 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     begin_fn("gen_init", "", init_n);
     initmode = true;
     g_assigned = vm_zero();
+    g_int_vars = vm_zero();
     ga(init_n, -1);
     initmode = false;
+    g_int_vars = vm_zero();
     end_fn();
 
     // Next, partitioned by top-level action disjunct (enables --por, --coverage, --trace _action, DTMC in compiled checkers!)
@@ -8029,6 +8694,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         let a1 = leaf_off[i + 1];
         begin_fn(str("gen_next", i), "", leaf_n[a0]);
         g_assigned = vm_zero();
+        g_int_vars = vm_zero();
         gk.clear();
         gkbase = 0;
         // the conjuncts after the first wait on the continuation stack, as in ga's ∧ (Kahn-sorted for M9 parity!)
@@ -8037,21 +8703,58 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
             var oi = leaf_ord.len - 1;
             while oi >= 1 {
                 let idx = a0 + leaf_ord[oi];
-                gk.push(Cont { n: leaf_n[idx], env: leaf_env[idx] });
+                gk.push(Cont { n: leaf_n[idx], env: leaf_env[idx], inv: -1 });
                 oi -= 1;
             }
             let fidx = a0 + leaf_ord[0];
             ga(leaf_n[fidx], leaf_env[fidx]);
         } else {
             var j = a1 - 1;
-            while j > a0 { gk.push(Cont { n: leaf_n[j], env: leaf_env[j] }); j -= 1; }
+            while j > a0 { gk.push(Cont { n: leaf_n[j], env: leaf_env[j], inv: -1 }); j -= 1; }
             ga(leaf_n[a0], leaf_env[a0]);
         }
         gk.clear();
         end_fn();
     }
+    var jiti_val_keys: i64[>..] = [];
+    var jiti_val_off: i64[>..] = [];
+    var jiti_val_acts: i64[>..] = [];
+    var jiti_defaults: i64[>..] = [];
+    var jiti_disc_v: i64 = -1;
+    var jiti_key_kind: i64 = -1;
+    if na_top > 0 && na_top == act_nodes.len {
+        jiti_disc_v, jiti_key_kind = analyze_jiti_next(jiti_val_keys, jiti_val_off, jiti_val_acts, jiti_defaults);
+    }
+    let use_jiti = jiti_disc_v >= 0 && shapes[vinfo[jiti_disc_v].shape].kind == SH_ATOM;
     prog.append("\nfn hook_next() {\n");
-    for i in 0..nleaves { format(prog, "gen_next", i, "();\nif vio_kind != 0 { return; }\n"); }
+    if use_jiti {
+        let dslot = vinfo[jiti_disc_v].slot;
+        format(prog, "match cur[", dslot, "] {\n");
+        for ki in 0..jiti_val_keys.len {
+            let kv = jiti_val_keys[ki];
+            use_id(kv);
+            format(prog, "c", kv, " => {\n");
+            for idx in jiti_val_off[ki]..jiti_val_off[ki + 1] {
+                let ai = jiti_val_acts[idx];
+                for li in act_leaf_lo[ai]..act_leaf_hi[ai] {
+                    format(prog, "    gen_next", li, "();\n    if vio_kind != 0 { return; }\n");
+                }
+            }
+            prog.append("},\n");
+        }
+        if jiti_key_kind >= 0 {
+            format(prog, "_ => { if vk(cur[", dslot, "]) != ", jiti_key_kind, " && vk(cur[", dslot, "]) != V_MVAL { fail(0, \"comparing values of different kinds\"); } },\n}\n");
+        } else {
+            prog.append("_ => {},\n}\n");
+        }
+        for da in jiti_defaults {
+            for li in act_leaf_lo[da]..act_leaf_hi[da] {
+                format(prog, "gen_next", li, "();\nif vio_kind != 0 { return; }\n");
+            }
+        }
+    } else {
+        for i in 0..nleaves { format(prog, "gen_next", i, "();\nif vio_kind != 0 { return; }\n"); }
+    }
     prog.append("}\n");
     prog.append("\nfn hook_next_action(a: i64) {\nmatch a {\n");
     for ai in 0..na_top {
@@ -8077,7 +8780,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     for ci in 0..num_act_comps { format(prog, ci, " => ", if comp_ample[ci] { "true" } else { "false" }, ",\n"); }
     prog.append("_ => false,\n}\n}\n");
     format(prog, "fn hook_user_nvars() -> i64 { return ", user_nv, "; }\n");
-    format(prog, "fn hook_has_view_or_sym() -> bool { return ", if view_def >= 0 || symmetry_def >= 0 { "true" } else { "false" }, "; }\n");
+    format(prog, "fn hook_has_view_or_sym() -> bool { return ", if view_def >= 0 || symmetry_def >= 0 { "true" } else { "sym_ord_mode != 0 || sym_use_1wl" }, "; }\n");
     prog.append("\nfn hook_init() { gen_init(); }\n");
     format(prog, "\nfn hook_nvars() -> i64 { return ", nv, "; }\n");
     prog.append("\nfn hook_var_value(v: i64, st: i64[:]) -> i64 {\nmatch v {\n");
@@ -8097,7 +8800,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     fn emit_state_pred(name: const u8[:], body: i64, env: i64) {
         begin_fn(name, " -> bool", body);
         g_assigned = vm_zero();
-        g_cur = 3;
+        g_cur = 4;
         let bk, bx = gx(body, env);
         g.append("return ");
         wbool(bk, bx);
@@ -8140,21 +8843,20 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     }
     prog.append("\nfn hook_constraint() -> bool {\n");
     if constraints.len > 0 {
-        prog.append("for v in 0..nv { chk[v] = nxt[v]; }\nchk_ver += 1;\n");
         for i in 0..constraints.len { format(prog, "if !gen_con", i, "() { return false; }\n"); }
     }
     prog.append("return true;\n}\n");
     if view_def >= 0 {
         begin_fn("gen_view", " -> i64", defs[view_def].body);
         g_assigned = vm_zero();
-        g_cur = 3;
+        g_cur = 4;
         let vk0, vx0 = gx(defs[view_def].body, -1);
         g.append("return ");
         wref(vk0, vx0);
         g.append(";\n");
         end_fn();
         g_cur = 0;
-        prog.append("\nfn hook_view() -> u64 {\nfor v in 0..nv { chk[v] = nxt[v]; }\nchk_ver += 1;\nreturn struct_hash(gen_view()) | 1;\n}\n");
+        prog.append("\nfn hook_view() -> u64 {\nreturn struct_hash(gen_view()) | 1;\n}\n");
     } else {
         prog.append("\nfn hook_view() -> u64 { return 0; }\n");
     }
@@ -8199,7 +8901,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
             format(out, "let sh", rid, ": u64 = hash_mix(hash_mix((V_FUN as! u64) + 101) ^ fa", rid, ") | 1;\n");
             return rid;
         }
-        prog.append("\nfn hook_sym_fp(st: i64[:]) -> u64 {\nif sym_perms.len == 0 { return 0; }\nvar best: u64 = 0;\nfor pi in -1..sym_perms.len {\nvar h: u64 = 17;\n");
+        prog.append("\nfn hook_sym_fp(st: i64[:]) -> u64 {\nif sym_ord_mode != 0 || sym_use_1wl { return sym_fp(st); }\nif sym_perms.len == 0 { return 0; }\nvar best: u64 = 0;\nfor pi in -1..sym_perms.len {\nvar h: u64 = 17;\n");
         for v in 0..nv {
             let rid = emit_sym_shape(prog, vinfo[v].shape, vinfo[v].slot, sym_fn_cnt);
             format(prog, "h = hash_mix(h ^ sh", rid, ");\n");
@@ -8321,12 +9023,12 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
         if lfs[i].sub_u >= 0 {
             let uk, ux = gunchanged(lfs[i].sub_u, genv_of(lfs[i].env), lfs[i].an);
             g.append("if "); wbool(uk, ux); g.append(" { return ");
-            g.append(if lfs[i].kind == 2 { "true" } else { "false" });
+            g.append(if lfs[i].kind == 2 || lfs[i].kind == 4 { "true" } else { "false" });
             g.append("; }\n");
         } else {
             let user_ns = if user_nv > 0 && user_nv < nv { vinfo[user_nv].slot } else { ns };
             format(g, "var _chg = false;\nfor _v in 0..", user_ns, " { if nxt[_v] != cur[_v] { _chg = true; break; } }\nif !_chg { return ");
-            g.append(if lfs[i].kind == 2 { "true" } else { "false" });
+            g.append(if lfs[i].kind == 2 || lfs[i].kind == 4 { "true" } else { "false" });
             g.append("; }\n");
         }
         let fk, fx = gx(lfs[i].an, genv_of(lfs[i].env));
@@ -8339,7 +9041,7 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     prog.append("\nfn hook_ebits() -> u64 {\nvar b: u64 = 0;\n");
     for i in 0..lfs.len {
         let bit: u64 = (1 as u64) << (i as! u64);
-        format(prog, "if gen_fair", i, "() != ", if lfs[i].kind == 2 { "true" } else { "false" }, " { b |= ", bit, "; }\n");
+        format(prog, "if gen_fair", i, "() != ", if lfs[i].kind == 2 || lfs[i].kind == 4 { "true" } else { "false" }, " { b |= ", bit, "; }\n");
     }
     prog.append("return b;\n}\n");
 
@@ -8433,6 +9135,49 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     for v in 0..nv { mark_raw(vinfo[v].shape, vinfo[v].slot); }
     for s in 0..ns { if raw_slot_mark[s] { head.append("raw_slot.push(true);\n"); } else { head.append("raw_slot.push(false);\n"); } }
     for s in 0..ns { format(head, "slot_bits.push(", slot_w[s], ");\n"); }
+    // `53C-TLA-FIX-TURBO`: infer tight `slot_radices` from static `TypeOK`/`Init` domains so `cpu_bm_try_init()`
+    // activates the <=28b 1-bit exact bitmap in compiled checkers (self-heals via `cpu_bm_disable_and_backfill` if exceeded!).
+    var t2_rad: i64[>..] = [];
+    t2_rad.resize(ns, 0);
+    for s in 0..ns { if raw_slot_mark[s] && slot_w[s] > 0 && slot_w[s] <= 26 { t2_rad[s] = (1 as! i64) << (slot_w[s] as! u64); } }
+    recursive fn infer_t2_rad(n: i64) {
+        if n < 0 { return; }
+        let nd .= nodes[n];
+        if nd.k == N_AND { for i in 0..nd.n { infer_t2_rad(kid(n, i)); } return; }
+        if nd.k == N_DEF && !defs[nd.a].is_rec { infer_t2_rad(defs[nd.a].body); return; }
+        if nd.k == N_IN {
+            let v = var_of(nd.a);
+            if v >= 0 && v < nv && shapes[vinfo[v].shape].kind == SH_ATOM && is_static(nd.b, -1) && small_static_set(nd.b) {
+                let dset = fold(nd.b, -1);
+                if vk(dset) == V_SET && vlen(dset) > 0 {
+                    var mx: i64 = 0;
+                    var has_unranked = false;
+                    for j in 0..vlen(dset) {
+                        let ev = velem(dset, j);
+                        if ev < rank_of.len && used[ev] {
+                            let rk = rank_of[ev];
+                            if rk + 1 > mx { mx = rk + 1; }
+                        } else {
+                            has_unranked = true;
+                        }
+                    }
+                    if has_unranked {
+                        let est = rank + vlen(dset) + 8;
+                        if est > mx { mx = est; }
+                    }
+                    let sl = vinfo[v].slot;
+                    if mx > 0 && (t2_rad[sl] == 0 || mx < t2_rad[sl]) { t2_rad[sl] = mx; }
+                }
+            }
+        }
+    }
+    for inv_d in invariants { infer_t2_rad(defs[inv_d].body); }
+    infer_t2_rad(init_n);
+    var all_rad_ok = ns > 0;
+    for s in 0..ns { if t2_rad[s] <= 0 { all_rad_ok = false; break; } }
+    if all_rad_ok {
+        for s in 0..ns { format(head, "slot_radices.push(", t2_rad[s], ");\n"); }
+    }
     format(head, "live_checks = ", lps.len, ";\nlive_words = ", max(1, (2 * lps.len + 63) / 64),
            ";\nlive_fair = ", lfs.len, ";\nlive_naps = ", ap_preds.len, ";\nlive_ap_words = ", (ap_preds.len + 63) / 64,
            ";\nsometimes_count = ", sometimes_defs.len, ";\nsometimes_hit = 0;\n");
@@ -8491,9 +9236,32 @@ fn tla2goose_compile(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     head.append("spec_label_buf.clear(); spec_label_buf.append(\"");
     append_escaped_str(head, spec);
     head.append("\");\n");
-    head.append("inv_direct = true;\ntrust_assigned = true;\nfor v in 0..nv { chk.push(-1); }\n");
+    head.append("inv_nxt_direct = true;\ntrust_assigned = true;\nfor v in 0..nv { chk.push(-1); }\n");
     if tla_int32 { head.append("tla_int32 = true;\n"); }
-    head.append("var workers: i64 = 0;\nvar trace_arg: i64 = -1;\nvar ai: i64 = 1;\nwhile ai < av.len {\n    if (av[ai] == \"--workers\" || av[ai] == \"-workers\" || av[ai] == \"-w\") && ai + 1 < av.len {\n        if av[ai + 1] == \"auto\" { let ht = hardware_threads(); workers = if ht > 1 { ht } else { 1 }; } else { let w, ok = parse_int(av[ai + 1]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n        ai += 2; continue;\n    }\n    if av[ai] == \"--no-deadlock\" { check_deadlock = false; ai += 1; continue; }\n    if av[ai] == \"--int32\" { tla_int32 = true; ai += 1; continue; }\n    if av[ai] == \"--exact\" { exact_mode = true; ai += 1; continue; }\n    if av[ai] == \"--por\" { por_mode = true; ai += 1; continue; }\n    if av[ai] == \"--coverage\" { coverage_mode = true; ai += 1; continue; }\n    if av[ai] == \"--check-coverage\" { coverage_mode = true; check_coverage = true; ai += 1; continue; }\n    if av[ai] == \"--emit-test\" && ai + 1 < av.len { emit_test_path.clear(); emit_test_path.append(av[ai + 1]); ai += 2; continue; }\n    if av[ai] == \"--trace\" && ai + 1 < av.len { trace_arg = ai + 1; ai += 2; continue; }\n    if av[ai] == \"--trace-max-stutter\" && ai + 1 < av.len { let ms, ok = parse_int(av[ai + 1]); if !ok || ms < 1 { print(\"--trace-max-stutter takes a positive integer\"); exit(2); } trace_max_stutter = ms; ai += 2; continue; }\n    if av[ai] == \"--format\" && ai + 1 < av.len {\n        let f = av[ai + 1]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 2; continue;\n    }\n    if av[ai].len >= 9 && av[ai][..9] == \"--format=\" {\n        let f = av[ai][9..]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 1; continue;\n    }\n    ai += 1;\n}\n");
+    head.append("var workers: i64 = 0;\nvar trace_arg: i64 = -1;\nvar ai: i64 = 1;\nwhile ai < av.len {\n    if (av[ai] == \"--workers\" || av[ai] == \"-workers\" || av[ai] == \"-w\") && ai + 1 < av.len {\n        if av[ai + 1] == \"auto\" { let ht = hardware_threads(); workers = if ht > 1 { ht } else { 1 }; } else { let w, ok = parse_int(av[ai + 1]); if !ok || w < 0 { print(\"--workers takes a count\"); exit(2); } workers = w; }\n        ai += 2; continue;\n    }\n    if av[ai] == \"--no-deadlock\" { check_deadlock = false; ai += 1; continue; }\n    if av[ai] == \"--int32\" { tla_int32 = true; ai += 1; continue; }\n    if av[ai] == \"--exact\" { exact_mode = true; ai += 1; continue; }\n    if av[ai] == \"--por\" { por_mode = true; ai += 1; continue; }\n    if av[ai] == \"--coverage\" { coverage_mode = true; ai += 1; continue; }\n    if av[ai] == \"--check-coverage\" { coverage_mode = true; check_coverage = true; ai += 1; continue; }\n    if av[ai] == \"--symmetry-mode\" && ai + 1 < av.len { let m = av[ai + 1]; sym_ord_mode = if m == \"monotonic\" { 1 } else if m == \"ordinal\" { 2 } else if m == \"full\" { 0 } else { print(\"unknown --symmetry-mode\"); exit(2); 0 }; ai += 2; continue; }\n    if av[ai].len >= 16 && av[ai][..16] == \"--symmetry-mode=\" { let m = av[ai][16..]; sym_ord_mode = if m == \"monotonic\" { 1 } else if m == \"ordinal\" { 2 } else if m == \"full\" { 0 } else { print(\"unknown --symmetry-mode\"); exit(2); 0 }; ai += 1; continue; }\n    if av[ai] == \"--emit-test\" && ai + 1 < av.len { emit_test_path.clear(); emit_test_path.append(av[ai + 1]); ai += 2; continue; }\n    if av[ai] == \"--trace\" && ai + 1 < av.len { trace_arg = ai + 1; ai += 2; continue; }\n    if av[ai] == \"--trace-max-stutter\" && ai + 1 < av.len { let ms, ok = parse_int(av[ai + 1]); if !ok || ms < 1 { print(\"--trace-max-stutter takes a positive integer\"); exit(2); } trace_max_stutter = ms; ai += 2; continue; }\n    if av[ai] == \"--format\" && ai + 1 < av.len {\n        let f = av[ai + 1]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 2; continue;\n    }\n    if av[ai].len >= 9 && av[ai][..9] == \"--format=\" {\n        let f = av[ai][9..]; output_format = if f == \"json\" { 1 } else if f == \"sarif\" { 2 } else { 0 }; ai += 1; continue;\n    }\n    ai += 1;\n}\n");
+    // Compile-time M12/M13 static soundness gates baked into compiled checker so `--symmetry-mode=monotonic|ordinal`
+    // can NEVER bypass M12/M13 refusal at runtime!
+    let t2_has_live = lps.len > 0 || ic_props.len > 0 || il_props.len > 0 || iwp_props.len > 0
+        || ip_props.len > 0 || icond_props.len > 0 || lfs.len > 0 || iee_props.len > 0;
+    var t2_vint_sym = false;
+    if sym_ps >= 0 {
+        for pi in 0..vlen(sym_ps) {
+            let p = velem(sym_ps, pi);
+            let pm = vlen(p) / 2;
+            for j in 0..pm { if vk(velem(p, 2 * j)) == V_INT { t2_vint_sym = true; break; } }
+            if t2_vint_sym { break; }
+        }
+    }
+    for sm in 1..3 {
+        let bad = if t2_has_live { 6 } else if t2_vint_sym { 5 } else { sym_check_m12_reason(sm) };
+        if bad != 0 {
+            let msg = sym_m12_reason_msg(sm, bad);
+            let rule: const u8[:] = if bad == 6 { "tla/symmetry/unsound_liveness" } else { "tla/symmetry/unsound_mode" };
+            format(head, "if sym_ord_mode == ", sm, " { let msg = \"");
+            append_escaped_str(head, msg[..]);
+            format(head, "\"; if output_format == 0 { eprint(\"Error: \", msg, \"\\n\"); } emit_verdict_and_exit(false, \"", rule, "\", msg, 2); }\n");
+        }
+    }
     head.append("if trace_arg > 0 { validate_trace_v2(av[trace_arg]); return; }\n");
     head.append("let t0 = clock();\nsearch(workers);\nif output_format == 0 {\n    print(\"values interned: \", vh.len);\n    print(\"search \", ((t_end - t0) * 1000.0) as! i64, \" ms\");\n}\n}\n");
     emit(head);

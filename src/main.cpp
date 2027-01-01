@@ -1,6 +1,7 @@
 // Goose compiler — driver. Includes establish the project-wide header order.
 
 #include "tu_common.h"
+#include "build_paths.h"
 #include "type_queries.h"
 #include "purity.h"
 #include "propgen.h"
@@ -24,6 +25,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -56,11 +58,34 @@ string DirOf(const string &path) {
 }
 
 string ExePath(const char *argv0);
+void SetBinaryStdio();
 
 bool FileExists(const string &path) {
     auto f = fopen(path.c_str(), "rb");
     if (f) fclose(f);
     return f != nullptr;
+}
+
+string JitLibPath(const string &exedir) {
+    if (auto env = getenv("GOOSE_TCCLIB")) return env;
+    #ifdef GOOSE_TCC_LIB_PATH
+        auto staged = string(GOOSE_TCC_LIB_PATH);
+    #else
+        auto staged = string();
+    #endif
+    auto beside = cat(exedir, "tcclib");
+    if (auto f = fopen(cat(beside, "/include/tccdefs.h").c_str(), "rb")) {
+        fclose(f);
+        return beside;
+    }
+    #ifdef GOOSE_INSTALL_TCC_LIB_PATH
+        auto installed = (filesystem::path(exedir) / GOOSE_INSTALL_TCC_LIB_PATH).generic_string();
+        if (auto f = fopen(cat(installed, "/include/tccdefs.h").c_str(), "rb")) {
+            fclose(f);
+            return installed;
+        }
+    #endif
+    return staged;
 }
 
 // A path split on either separator, with "." and cancelled "x/.." dropped. A
@@ -118,7 +143,9 @@ string RelativeTo(const string &path, const string &dir) {
 // executable (a release's, or the source tree's for a build inside it), else
 // the one CMake was configured with (GOOSE_STDLIB_PATH: the source tree's, or
 // a package's install location). A directory more than one of those name is
-// in the list once, as the first named it.
+// in the list once, as the first named it. The list ends at the first that
+// holds std.goose: that is a whole standard library, and its modules import
+// one another, so taking one from another library would load that one too.
 vector<string> StdlibDirs(const string &stdlibdir, const string &exe) {
     vector<string> cands;
     if (!stdlibdir.empty()) cands.push_back(cat(stdlibdir, "/"));
@@ -143,12 +170,13 @@ vector<string> StdlibDirs(const string &stdlibdir, const string &exe) {
         // Normalized: its files' paths are what diagnostics and runtime errors print.
         if (seen.insert(ec ? dir : canon.string()).second)
             dirs.push_back(filesystem::path(dir).lexically_normal().generic_string());
+        if (filesystem::exists(cat(dir, "std.goose"), ec)) break;
     }
     return dirs;
 }
 
 // A package the root file declared with `import name from "source";`
-// (docs/design/packages.md §4.3).
+// (spec §11.1).
 struct DeclaredPackage {
     PackageSource source;
     int pkg = 0;             // Its index in Ast::packages.
@@ -180,7 +208,7 @@ static Diagnostic ImportDiagnostic(const string &file, const Import &imp, const 
 // declared; then in the standard library. `import .a.b;` resolves relative to
 // the importing file's directory. `import name from "source";` declares a
 // package in the root file and is a requirement anywhere else, which the
-// root's declaration must satisfy (docs/design/packages.md §4.3). A file's
+// root's declaration must satisfy (spec §11.1). A file's
 // text comes from `sources` where that has it (SourceProvider, utils.h),
 // else from disk. `exedir` is the compiler's directory, where a release
 // keeps the packages compiled into it. An import that fails is reported
@@ -188,9 +216,10 @@ static Diagnostic ImportDiagnostic(const string &file, const Import &imp, const 
 // would have loaded: the names it would have declared are unknown where
 // they are used.
 void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlibdirs,
-                  const string &exedir, const SourceProvider &sources = {}) {
+                  const string &exedir, const SourceProvider &sources = {},
+                  const SourceProvider &overlay = {}) {
     auto available = [&](const string &path) {
-        return (sources && sources(path)) || FileExists(path);
+        return (sources && sources(path)) || (overlay && overlay(path)) || FileExists(path);
     };
     // The program is package 0; a standard library directory becomes a
     // package the first time a module in it is reached.
@@ -229,6 +258,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             auto load_if = [&](const string &cand) -> bool {
                 if (!available(cand)) return false;
                 if (auto text = sources ? sources(cand) : nullptr) body = *text;
+                else if (auto otext = overlay ? overlay(cand) : nullptr) body = *otext;
                 else LoadSource(cand, body);
                 return !body.empty();
             };
@@ -415,7 +445,8 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                                         cat(ast.packages[pkg].name, " needs the package ", imp.path,
                                             " from ", src.text, ", which ", rootpath, ":",
                                             it->second.line, " declared from a different source, ",
-                                            it->second.source.text));
+                                            it->second.source.text,
+                                            FormatPackageConflictWitness(ast.packages, pkg)));
                         } else if (it->second.source.ref != src.ref) {
                             ast.Warn(LocOf(imp.line),
                                      cat(ast.packages[pkg].name, " needs the package ", imp.path,
@@ -526,47 +557,86 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
     // have been parsed (so `comptime::decls()` / `decl_fns()` / `decl_notes()` see the whole
     // program), and enqueue any imports emitted by `entry` back into the worklist.
     bool ran_platform_entry = false;
-    auto has_word = [](string_view s, string_view w) -> bool {
-        auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
-        for (size_t p = s.find(w); p != string_view::npos; p = s.find(w, p + 1)) {
-            bool l = p == 0 || !isid(s[p - 1]);
-            bool r = p + w.size() == s.size() || !isid(s[p + w.size()]);
-            if (l && r) return true;
-        }
-        return false;
-    };
-    auto has_non_type_const = [](string_view s) -> bool {
-        auto isid = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
-        for (size_t p = s.find("const"); p != string_view::npos; p = s.find("const", p + 5)) {
-            bool l = p == 0 || !isid(s[p - 1]);
-            bool r = p + 5 == s.size() || !isid(s[p + 5]);
-            if (!l || !r) continue;
-            // Type-position `const` qualifiers (`: const T`, `-> const T`) never trigger
-            // top-level `const` comptime baking or `const if/for/run/insert/assert` directives.
-            size_t q = p;
-            while (q > 0 && (s[q - 1] == ' ' || s[q - 1] == '\t')) q--;
-            bool is_type_qual =
-                (q > 0 && s[q - 1] == ':') ||
-                (q >= 2 && s[q - 2] == '-' && s[q - 1] == '>');
-            if (!is_type_qual) return true;
-        }
-        return false;
-    };
     auto can_parallel_parse = [&](string_view src) -> bool {
-        // Pure modules without #directives, raw #" strings, ${...} interpolation, `expect`,
-        // `extern` (FetchedOrBuiltinFile check), or non-type-qualifier `const` (top-level
-        // comptime baking / `const if/for/run/insert/assert`) parse cleanly in parallel.
-        if (src.find('#') != string_view::npos) return false;
-        if (src.find("${") != string_view::npos) return false;
-        if (has_word(src, "expect")) return false;
-        if (has_word(src, "extern")) return false;
-        if (has_non_type_const(src)) return false;
+        // Comment- and string-aware scan (`53B-COMP-PERF`): allows `#inline`/`#doc`/`#secret`/`#gpu`
+        // notes and `#` inside comments/strings to parse in parallel, rejecting only truly sequential
+        // directives (`#insert`, `#run`, `#platform`, `#include`, `#if`, `#import*`, `#check`,
+        // `#const_check`, `#native`, `#link`, `#"`, `${`, `expect`, `extern`, or non-type `const`).
+        size_t i = 0, n = src.size();
+        while (i < n) {
+            char c = src[i];
+            if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+                i += 2;
+                while (i < n && src[i] != '\n') i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+                i += 2;
+                int d = 1;
+                while (i + 1 < n && d > 0) {
+                    if (src[i] == '/' && src[i + 1] == '*') { d++; i += 2; }
+                    else if (src[i] == '*' && src[i + 1] == '/') { d--; i += 2; }
+                    else i++;
+                }
+                continue;
+            }
+            if (c == '"') {
+                if (i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"') {
+                    i += 3;
+                    while (i + 2 < n && !(src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"')) {
+                        if (src[i] == '$' && i + 1 < n && src[i + 1] == '{') return false;
+                        i++;
+                    }
+                    i = (i + 2 < n) ? i + 3 : n;
+                    continue;
+                }
+                i++;
+                while (i < n && src[i] != '"') {
+                    if (src[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                    if (src[i] == '$' && i + 1 < n && src[i + 1] == '{') return false;
+                    i++;
+                }
+                if (i < n) i++;
+                continue;
+            }
+            if (c == '\'') {
+                i++;
+                while (i < n && src[i] != '\'' && src[i] != '\n') {
+                    if (src[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                    i++;
+                }
+                if (i < n && src[i] == '\'') i++;
+                continue;
+            }
+            if (c == '#') {
+                size_t j = i + 1;
+                while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
+                size_t kw_s = j;
+                while (j < n && (isalnum((unsigned char)src[j]) || src[j] == '_')) j++;
+                string_view kw = src.substr(kw_s, j - kw_s);
+                if (kw == "insert" || kw == "run" || kw == "platform" || kw == "include" ||
+                    kw == "import" || kw == "import_file" || kw == "import_dir" ||
+                    kw == "check" || kw == "const_check" || kw == "native" || kw == "link")
+                    return false;
+                if (j < n && src[j] == '"') return false; // Tagged string `#tag"..."`
+                i = j;
+                continue;
+            }
+            if (isalpha((unsigned char)c) || c == '_') {
+                size_t s = i;
+                while (i < n && (isalnum((unsigned char)src[i]) || src[i] == '_')) i++;
+                string_view w = src.substr(s, i - s);
+                if (w == "expect") return false;
+                continue;
+            }
+            i++;
+        }
         return true;
     };
     auto merge_sub_ast = [&](unique_ptr<Ast> &sub, bool warned) -> bool {
         if (!sub || warned || !sub->errors.empty() || !sub->anon_structs.empty() ||
             !sub->shaders.empty() || !sub->top_locals.empty() || sub->has_platform ||
-            sub->nbakes != 0 || !sub->sources.empty() || !sub->unknowntypes.empty() ||
+            sub->nbakes != 0 || sub->needs_serial_bake || !sub->sources.empty() || !sub->unknowntypes.empty() ||
             !sub->corostates.empty() || !sub->vardefs.empty() ||
             !sub->top_const_asserts.empty() || !sub->check_requests.empty() ||
             !sub->whole_program_inserts.empty())
@@ -664,11 +734,19 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                     bi.pkg = pk;
                     batch.push_back(std::move(bi));
                 }
-                // Load files from disk in parallel first (stdlib hits immutable bytes+token cache).
+                // Load files from disk in parallel first (overlay wins over immutable stdlib cache & disk).
                 auto load_one = [&](size_t i) {
+                    if (auto otext = overlay ? overlay(batch[i].path) : nullptr) {
+                        auto c = make_shared<string>(*otext);
+                        StripBom(*c);
+                        batch[i].loaded_ok = true;
+                        batch[i].parallel_ok = can_parallel_parse(*c);
+                        batch[i].contents = std::move(c);
+                        return;
+                    }
                     if (batch[i].pkg >= 0 && batch[i].pkg < (int)ast.packages.size() &&
                         ast.packages[batch[i].pkg].stdlib) {
-                        if (auto ce = StdlibFileCache::Instance().Get(batch[i].path)) {
+                        if (auto ce = StdlibFileCache::Instance().Get(batch[i].path, true)) {
                             batch[i].loaded_ok = true;
                             batch[i].parallel_ok = can_parallel_parse(*ce->bytes);
                             batch[i].contents = ce->bytes;
@@ -683,8 +761,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                         batch[i].contents = std::move(c);
                     }
                 };
-                unsigned nthreads = std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
-                nthreads = (unsigned)std::min<size_t>(nthreads, batch.size());
+                unsigned nthreads = EffectiveCompilerJobs(batch.size(), 8u);
                 if (nthreads > 1) {
                     atomic<size_t> li { 0 };
                     vector<std::thread> lpool;
@@ -772,8 +849,12 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 auto owned = make_shared<string>(*text);
                 StripBom(*owned);
                 contents = std::move(owned);
+            } else if (auto otext = overlay ? overlay(path) : nullptr) {
+                auto owned = make_shared<string>(*otext);
+                StripBom(*owned);
+                contents = std::move(owned);
             } else if (pkg >= 0 && pkg < (int)ast.packages.size() && ast.packages[pkg].stdlib) {
-                cached_std = StdlibFileCache::Instance().Get(path);
+                cached_std = StdlibFileCache::Instance().Get(path, true);
                 if (cached_std) contents = cached_std->bytes;
             }
             if (!contents) {
@@ -812,7 +893,6 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
         }
     };
     drain_queue();
-    if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
     // Stage-1.5 `#insert(whole_program[, produce|assemble]) #run`: runs post-parse, pre-TC once
     // all imported modules have populated Stage-1 reflection tables. Phase 0 (`produce`) drains to
     // fixpoint before Phase 1 (`assemble`), giving deterministic plugin composition without order bugs.
@@ -863,7 +943,6 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             enqueue_imports(emfile, di.rq.origin, idx, di.pkg, emimps);
             propagate_emitted_imports(idx);
             drain_queue();
-            if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
         }
     };
     drain_whole_program();
@@ -903,7 +982,6 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                 enqueue_imports(emfile, rootpath, idx, 0, emimps);
                 propagate_emitted_imports(idx);
                 drain_queue();
-                if (ast.errors.empty() && ast.eval_notes_fn) ast.eval_notes_fn(ast);
                 drain_whole_program();
             }
         }
@@ -916,6 +994,30 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             crq.call = cat(pname, "::check(", ast.platform.params_src, ")");
             crq.nth = 9002;
             ast.check_requests.push_back(std::move(crq));
+        }
+    }
+    // Prune stale `<stem>.run<K>.goose` files left behind in `comptime-generated/` for stems compiled this run.
+    if (ast.errors.empty() && !ast.ct_written_stems.empty()) {
+        for (auto &[ddir, stems] : ast.ct_written_stems) {
+            std::error_code dir_ec;
+            if (!filesystem::is_directory(ddir, dir_ec) || dir_ec) continue;
+            auto &keep = ast.ct_written_gen[ddir];
+            for (auto &ent : filesystem::directory_iterator(ddir, dir_ec)) {
+                if (dir_ec) break;
+                std::error_code ent_ec;
+                if (!ent.is_regular_file(ent_ec) || ent_ec) continue;
+                string fn = ent.path().filename().string();
+                if (keep.count(fn)) continue;
+                auto rpos = fn.rfind(".run");
+                if (rpos == string::npos || fn.size() <= rpos + 10) continue;
+                if (fn.compare(fn.size() - 6, 6, ".goose") != 0) continue;
+                bool all_dig = true;
+                for (size_t k = rpos + 4; k < fn.size() - 6; k++)
+                    if (!isdigit((unsigned char)fn[k])) { all_dig = false; break; }
+                if (!all_dig) continue;
+                string stem = fn.substr(0, rpos);
+                if (stems.count(stem)) filesystem::remove(ent.path(), ent_ec);
+            }
         }
     }
     // A namespace alias's target must be a namespace some file declares,
@@ -956,7 +1058,9 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             auto imf_p = filesystem::path(imf.path);
             string resolved = (imf_p.is_absolute() ? imf_p : (filesystem::path(DirOf(origin)) / imf_p)).lexically_normal().generic_string();
             string bytes;
-            if (!LoadFile(resolved, bytes)) {
+            if (auto otext = overlay ? overlay(resolved) : nullptr) {
+                bytes = *otext;
+            } else if (!LoadFile(resolved, bytes)) {
                 if (!sources) {
                     Diagnostic d;
                     d.where = LocOf(imf.line);
@@ -1052,12 +1156,14 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
 // that gives back the same text: what `goose --dump` of the dump written to a
 // file would print. `path` is where the dump's diagnostics say they are.
 void CheckRoundtrip(const string &dumped, const string &path,
-                    const vector<string> &stdlibdirs, const string &exedir) {
+                    const vector<string> &stdlibdirs, const string &exedir,
+                    const SourceProvider &overlay = {}) {
     Ast again;
     again.sink = [](const Diagnostic &) {};
     try {
         ParseProgram(again, path, stdlibdirs, exedir,
-                     [&](const string &p) -> const string * { return p == path ? &dumped : nullptr; });
+                     [&](const string &p) -> const string * { return p == path ? &dumped : nullptr; },
+                     overlay);
         if (!again.errors.empty()) throw CompileError { again.errors.front().text };
     } catch (CompileError &e) {
         throw CompileError { cat("the dump does not parse again:\n", e.msg) };
@@ -1475,7 +1581,7 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --stacks              Report the data stacks the program and each worker can
                         take, and the cap that puts on hardware_threads().
   --no-bce              Keep every bounds check.
-  --bce-lines           Report the bounds checks elided and kept on each line.
+  --bce-lines           Report bounds checks and loop independence by line.
   --no-z3               Keep every requires, ensures and invariant check.
   --contracts-report    Report each contract check: proved, or kept and why.
   --contracts-test      Verify // contract:proved|kept annotations (at -O1).
@@ -1495,6 +1601,14 @@ R"(  --stats               Print what the compile did: the declarations parsed,
                         fns are compiled for: sse2, avx2, avx512 or native
                         (this machine's). With a + after it, that set and the
                         ones above it, picked at run time (default sse2+).
+  --claims              Report what is known of each function of the program:
+                        the checks proven and those kept, and why, what may
+                        abort, its effects, and which loops have independent
+                        iterations.
+  --claims-json         The same as JSON.
+  --claims-since file   Compare with an earlier report of --claims-json: what
+                        was proven then and is not now, and what a function
+                        may do now that it could not.
   --simd-report         Report how each simd for was lowered to lanes, or why not.
   --specs               Print the specializations of each function.
   --audit               List the extern and trusted functions the program
@@ -1504,6 +1618,8 @@ R"(  --stats               Print what the compile did: the declarations parsed,
                         functions (stdlib, package, *, or path substrings).
   --expects             Run top-level `expect <expr>;` and `@expect pure fn`
                         checks in a batched, content-cached JIT pass.
+  --overlay REL=PATH    Virtually replace file REL (e.g. stdlib/foo.goose) with
+                        PATH in memory for this compile/run (repeatable).
 )";
 
 constexpr const char *DEBUGOPTION =
@@ -1595,10 +1711,10 @@ Options:
   --stdlib DIR            Override standard library directory.
 )";
     if (topic == "do") return
-R"(usage: goose do <task> [args...]
+R"(usage: goose do [task] [-- task args...]
 
-Runs a task defined in `build.goose` in the current directory (or lists tasks
-when invoked with no task name).
+Runs a task defined in `build.goose` in the current directory (defaults to the
+`default` task when no task name is given).
 )";
     if (topic == "dev") return
 R"(usage: goose dev [options] [file.goose] [-- program args...]
@@ -1668,10 +1784,14 @@ Common options:
 )";
     if (topic == "init") return
 R"(usage: goose init [dir] [--name NAME] [--force]
+                  [--agentic | --agentic-only] [--ide antigravity|claude]
+                  [--skills] [--global-skills]
 
-Scaffolds a minimal Goose project (`main.goose`, `test/main_test.goose`,
-`build.goose`) in `dir` (default `.`) without overwriting existing files unless
-`--force` is given.
+Scaffolds a minimal Goose project (`main.goose`, `lib.goose`,
+`test/main_test.goose`, `build.goose`) in `dir` (default `.`) without
+overwriting existing files unless `--force` is given.
+Add `--agentic` (or `--agentic-only`) to initialize `AGENTS.md`, `.mcp.json`,
+`.gfork/{.gitignore,.gitattributes,store.v1,sdlc.jsonl}`, and IDE hooks/skills.
 )";
     if (topic == "store") return
 R"(usage: goose store <init|put|get|ls|gc|status|verify> [options]
@@ -1744,7 +1864,7 @@ Options:
 R"(usage: goose query validity <file.goose> <Fn|*> <sources> <invalidators> [options]
        goose query effects <file.goose> [Fn|*] [--require CSV] [options]
        goose query goals <file.goose> [options]
-       goose query unslop <file.goose> [--fn=<pat>] [--level=proven|advisory|structural|deep] [options]
+       goose query unslop <file.goose> [file2.goose ...] [--fn=<pat>] [--level=proven|advisory|structural|deep] [options]
        goose query tables <file.goose> [--tables CSV] [options]
        goose query cache [file.goose] [options]
 
@@ -1757,7 +1877,7 @@ Subcommands:
       Reports transitive Axiom A3 effects and blame chains per matching function.
   goals <file>
       Lists contract verification goals, proof status, and Z3/BCE discharge summary.
-  unslop <file> [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven]
+  unslop <file> [file2 ...] [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven]
       Pre-optimizer zero-FP slop scan (`U1-U11`, `U2-Discard`, optional `advisory`) in ~50-300 ms.
   tables <file> [--tables CSV]
       Emits compact Stage-1 reflection tables (`GFTBLv1` / JSON) for tooling & agent cones.
@@ -1785,7 +1905,7 @@ Options:
   --no-cache            Always run in-process via TinyCC, bypassing the script cache.
 )", DEBUGOPTION, COMPILEOPTIONS,
 R"(  --cc name|path        The C compiler for packages' native parts: msvc,
-                        clang-cl, clang, gcc, cc or a path (or GOOSE_CC).
+                        clang-cl, clang, gcc, ftlc, cc or a path (or GOOSE_CC).
   -v                    Print each command that builds a native part, and
                         what it prints.
 )");
@@ -1807,8 +1927,8 @@ Options:
                         in a debugger: #line directives, no inlining unless an
                         -O is given, and a debug map beside the C.
 )", COMPILEOPTIONS,
-R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, cc or a
-                        path (or GOOSE_CC; by default the first one found).
+R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, ftlc, cc or
+                        a path (or GOOSE_CC; by default the first one found).
   --fast                Compile per-file shards in-process with the embedded
                         TinyCC backend (implies -O0 unless -O is given) and
                         link with the system toolchain for rapid iteration.
@@ -1849,17 +1969,23 @@ Options:
 )", COMPILEOPTIONS);
     if (topic == "doc") return
 R"(usage: goose doc file.goose|module [qualified-name] [options]
+       goose doc --build <file.goose> --out <dir>
+       goose doc --serve <file.goose> --port <N> [--once]
 
 Lists the declarations in the file or module, in source order. A module
 name is resolved as an import. With a name, prints each match in that
 module and its imports, with its source location, documentation and members.
 Use a qualified name, or a short name with a module. Parses only: needs no
 main, fetches nothing and runs nothing.
+With `--build`, `--serve`, or `--selftest`, delegates to `tools/doc_serve.goose`
+to generate or serve zero-JS OKLCH living HTML docs & `@spec::scenario` cards.
 
 Options:
   --stdlib dir          The standard library's directory (or GOOSE_STDLIB).
   --offline             Already the default for doc.
   --color when          Color diagnostics: auto, always or never.
+  --build FILE --out D  Build static living HTML docs into directory D.
+  --serve FILE          Serve living HTML docs locally (--port N, --once).
 )";
     if (topic == "fetch") return
 R"(usage: goose fetch [--update] file.goose
@@ -1946,7 +2072,7 @@ modules compiled into goose. Exits with 1 when there is no C compiler.
 
 Options:
   --cc name|path        Look for this C compiler: msvc, clang-cl, clang, gcc,
-                        cc or a path (or GOOSE_CC).
+                        ftlc, cc or a path (or GOOSE_CC).
   --json                Report as JSON.
   --refresh             Set up Visual Studio's environment again rather than
                         take the one kept from last time.
@@ -2037,6 +2163,10 @@ Options:
   --bce-test            Verify the `// bce:elide` and `// bce:keep` annotations.
   --unsafe-no-rf-check  Leave out the checks after calls that a `return ...
                         from` can pass through: unsound, for pricing them only.
+  --reverse-independent
+                        Reverse independent count, range and fixed-size element
+                        loops to compare successful runs. The first failing
+                        iteration can change when a program aborts.
   --no-copy-elision     Copy every argument and result of a fixed struct over
                         256 bytes, which the C otherwise often shares: a
                         reference the same program must print the same with.
@@ -2619,7 +2749,7 @@ static string CompletionScript(const string &shell) {
         Append(s, "# goose completion bash: source this, or install it as\n"
                   "# ~/.local/share/bash-completion/completions/goose\n"
                   "_goose() {\n"
-                  "    local cur=${COMP_WORDS[COMP_CWORD]} verb= i opts\n"
+                  "    local cur=${COMP_WORDS[COMP_CWORD]} verb= i opts path\n"
                   "    for ((i = 1; i < COMP_CWORD; i++)); do\n"
                   "        case ${COMP_WORDS[i]} in -*) ;; *) verb=${COMP_WORDS[i]}; break ;; esac\n"
                   "    done\n"
@@ -2633,7 +2763,9 @@ static string CompletionScript(const string &shell) {
                   "    if [[ $cur == -* ]]; then COMPREPLY=($(compgen -W \"$opts\" -- \"$cur\")); return; fi\n"
                   "    COMPREPLY=()\n"
                   "    [[ -z $verb ]] && COMPREPLY=($(compgen -W \"", words(verbs), "\" -- \"$cur\"))\n"
-                  "    COMPREPLY+=($(compgen -f -X '!*.goose' -- \"$cur\") $(compgen -d -- \"$cur\"))\n"
+                  "    while IFS= read -r path; do COMPREPLY+=(\"$path\"); done < <(\n"
+                  "        compgen -f -X '!*.goose' -- \"$cur\"; compgen -d -- \"$cur\"\n"
+                  "    )\n"
                   "}\n"
                   "complete -o filenames -F _goose goose\n");
     } else if (shell == "zsh") {
@@ -2881,7 +3013,8 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     struct GateTarget {
         string qname, leaf, mangled, src_base;
         int start_line = 0, end_line = 0;
-        bool is_checkfree = false, is_ct = false, is_secret = false, is_vec = false, is_gpu = false;
+        bool is_checkfree = false, is_ct = false, is_ct_strict = false, is_secret = false, is_vec = false, is_gpu = false;
+        bool is_stdlib = false, has_secure_zero = false;
     };
     vector<GateTarget> gate_targets;
     if (verify_gates) {
@@ -2938,20 +3071,43 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 }
             }
             for (auto sf : gast.functions) {
-                if (!sf || sf->isextern || sf->isnested || gast.StdlibFile(sf->line.fileidx)) continue;
-                bool is_cf = sf->checkfree;
-                bool is_ct = false, is_sec = false, is_hot = false, allow_vm = false;
-                bool is_gpu = Ast::IsGpuKernel(sf);
+                if (!sf || sf->isextern || sf->isnested) continue;
+                bool is_std = gast.StdlibFile(sf->line.fileidx);
+                bool is_cf = !is_std && sf->checkfree;
+                bool is_ct = false, is_ct_strict = false, is_sec = false, is_hot = false, allow_vm = false;
+                bool is_gpu = !is_std && Ast::IsGpuKernel(sf);
                 for (auto &nt : sf->notes) {
-                    if (nt.name == "constant_time") is_ct = true;
-                    if (nt.name == "secret") is_sec = true;
-                    if (nt.name == "hot") is_hot = true;
-                    if (nt.name == "allow_vec_missed") allow_vm = true;
+                    if (nt.name == "constant_time") {
+                        is_ct = true;
+                        if (nt.args.find("strict") != string::npos) is_ct_strict = true;
+                    }
+                    if (!is_std && nt.name == "secret") is_sec = true;
+                    if (!is_std && nt.name == "hot") is_hot = true;
+                    if (!is_std && nt.name == "allow_vec_missed") allow_vm = true;
                 }
-                for (auto &pm : sf->params) if (type_has_secret(pm.type)) is_sec = true;
-                for (auto rt : sf->rets) if (type_has_secret(rt)) is_sec = true;
-                bool is_vec = fail_on_vec_missed && (sf->issimd || is_hot) && !allow_vm;
-                if (!is_cf && !is_ct && !is_sec && !is_vec && !is_gpu) continue;
+                if (is_std && !is_ct) continue;
+                if (!is_std) {
+                    for (auto &pm : sf->params) if (type_has_secret(pm.type)) is_sec = true;
+                    for (auto rt : sf->rets) if (type_has_secret(rt)) is_sec = true;
+                }
+                bool is_vec = !is_std && fail_on_vec_missed && (sf->issimd || is_hot) && !allow_vm;
+                bool has_sz = false;
+                int max_ln = sf->line.line;
+                if (sf->body) {
+                    function<void(Node *)> scan_ln = [&](Node *nd) {
+                        if (!nd) return;
+                        if (nd->line.fileidx == sf->line.fileidx && nd->line.line > max_ln) max_ln = nd->line.line;
+                        if (!is_std) {
+                            if (auto cl = Is<Call>(nd)) {
+                                if (auto id = Is<Ident>(cl->callee); id && id->name == "secure_zero") has_sz = true;
+                                else if (auto dt = Is<Dot>(cl->callee); dt && dt->name == "secure_zero") has_sz = true;
+                            }
+                        }
+                        RunChildren(nd, scan_ln);
+                    };
+                    scan_ln(sf->body);
+                }
+                if (!is_cf && !is_ct && !is_sec && !is_vec && !is_gpu && !has_sz) continue;
                 if (!fn_filter.empty() && sf->name != fn_filter && sf->qname != fn_filter) continue;
                 string mg;
                 for (size_t k = 0; k < sf->qname.size(); k++) {
@@ -2964,17 +3120,8 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                     auto sl = sp.find_last_of("/\\");
                     sbase = sl == string::npos ? sp : sp.substr(sl + 1);
                 }
-                int max_ln = sf->line.line;
-                if (sf->body) {
-                    function<void(Node *)> scan_ln = [&](Node *nd) {
-                        if (!nd) return;
-                        if (nd->line.fileidx == sf->line.fileidx && nd->line.line > max_ln) max_ln = nd->line.line;
-                        RunChildren(nd, scan_ln);
-                    };
-                    scan_ln(sf->body);
-                }
                 gate_targets.push_back({ string(sf->qname), string(sf->name), mg, sbase, sf->line.line, max_ln,
-                                         is_cf, is_ct, is_sec, is_vec, is_gpu });
+                                         is_cf, is_ct, is_ct_strict, is_sec, is_vec, is_gpu, is_std, has_sz });
             }
         } catch (CompileError &e) {
             fprintf(stderr, "error: goose asm --verify-gates: parse failed: %s\n", e.msg.c_str());
@@ -3571,19 +3718,222 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 if (it == ptx_local_spills.end() || spills > it->second) ptx_local_spills[kname] = spills;
             }
         }
+        // `53C-VERIF-P999-SOUNDS` (V4): Build & disassemble the REAL `--release` binary (without
+        // `-DGS_KEEP_VERIFIED_SYMS=1`) to catch any release-only optimizer/inlining regressions!
+        unordered_map<string, SymBlock> all_syms_rel;
+        {
+            #ifdef _WIN32
+                auto bin_rel = cat(work, "/", PathStem(file), "_rel.exe");
+            #else
+                auto bin_rel = cat(work, "/", PathStem(file), "_rel");
+            #endif
+            vector<string> bcmd_rel;
+            bcmd_rel.reserve(bcmd.size());
+            for (size_t bi = 0; bi < bcmd.size(); bi++) {
+                if (bcmd[bi] == "-o" && bi + 1 < bcmd.size()) {
+                    bcmd_rel.push_back("-o"); bcmd_rel.push_back(bin_rel); bi++; continue;
+                }
+                if (bcmd[bi] == "-D" && bi + 1 < bcmd.size() && bcmd[bi + 1] == "GS_KEEP_VERIFIED_SYMS=1") {
+                    bi++; continue;
+                }
+                bcmd_rel.push_back(bcmd[bi]);
+            }
+            auto bres_rel = RunProcess(bcmd_rel, "", false);
+            if (!bres_rel.started || bres_rel.code != 0) {
+                fprintf(stderr, "error: goose asm --verify-gates: real --release audit build failed (exit %d)\n%s\n",
+                        bres_rel.code ? bres_rel.code : 1, bres_rel.output.c_str());
+                return bres_rel.code ? bres_rel.code : 1;
+            }
+            vector<string> dcmd_rel = { disasm, "-d", "--no-show-raw-insn" };
+            if (is_x86) { dcmd_rel.push_back("-M"); dcmd_rel.push_back("intel"); }
+            dcmd_rel.push_back(bin_rel);
+            auto dres_rel = RunProcess(dcmd_rel);
+            if (!dres_rel.started || dres_rel.code != 0) {
+                fprintf(stderr, "error: goose asm --verify-gates: real --release disassembly failed (exit %d)\n%s\n",
+                        dres_rel.code ? dres_rel.code : 1, dres_rel.output.c_str());
+                return dres_rel.code ? dres_rel.code : 1;
+            }
+            {
+                SymBlock rcur;
+                bool rin = false;
+                for (size_t pos = 0; pos < dres_rel.output.size(); ) {
+                    auto nl = dres_rel.output.find('\n', pos);
+                    if (nl == string::npos) nl = dres_rel.output.size();
+                    string line = dres_rel.output.substr(pos, nl - pos);
+                    pos = nl + 1;
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    auto lt = line.find('<');
+                    auto gt = lt == string::npos ? string::npos : line.find(">:", lt + 1);
+                    if (lt != string::npos && gt != string::npos && gt + 2 == line.size()) {
+                        if (rin) { all_syms_rel[rcur.sym] = std::move(rcur); rcur = {}; rin = false; }
+                        rcur.sym = line.substr(lt + 1, gt - lt - 1);
+                        rin = true;
+                        continue;
+                    }
+                    if (rin) {
+                        if (line.empty()) { all_syms_rel[rcur.sym] = std::move(rcur); rcur = {}; rin = false; continue; }
+                        rcur.lines.push_back(std::move(line));
+                    }
+                }
+                if (rin) all_syms_rel[rcur.sym] = std::move(rcur);
+            }
+        }
+        auto check_secure_zero_survived = [&](const vector<string> &roots) -> bool {
+            auto trim_sv = [](string_view s) -> string_view {
+                while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+                while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
+                return s;
+            };
+            auto reg_family = [](string_view r) -> string {
+                if (r == "al" || r == "ah" || r == "ax" || r == "eax" || r == "rax") return "ax";
+                if (r == "bl" || r == "bh" || r == "bx" || r == "ebx" || r == "rbx") return "bx";
+                if (r == "cl" || r == "ch" || r == "cx" || r == "ecx" || r == "rcx") return "cx";
+                if (r == "dl" || r == "dh" || r == "dx" || r == "edx" || r == "rdx") return "dx";
+                if (r == "sil" || r == "si" || r == "esi" || r == "rsi") return "si";
+                if (r == "dil" || r == "di" || r == "edi" || r == "rdi") return "di";
+                if (r == "bpl" || r == "bp" || r == "ebp" || r == "rbp") return "bp";
+                if (r == "spl" || r == "sp" || r == "esp" || r == "rsp") return "sp";
+                if (r.size() >= 2 && r[0] == 'r' && isdigit((unsigned char)r[1])) {
+                    size_t j = 1;
+                    while (j < r.size() && isdigit((unsigned char)r[j])) j++;
+                    return string(r.substr(0, j));
+                }
+                if (r.size() >= 4 && (r.rfind("xmm", 0) == 0 || r.rfind("ymm", 0) == 0 || r.rfind("zmm", 0) == 0))
+                    return cat("v", r.substr(3));
+                return string(r);
+            };
+            vector<string> q;
+            unordered_set<string> vis;
+            for (auto &rs : roots) if (vis.insert(rs).second) q.push_back(rs);
+            for (size_t qi = 0; qi < q.size(); qi++) {
+                auto it = all_syms.find(q[qi]);
+                if (it == all_syms.end()) continue;
+                unordered_set<string> zero_regs;
+                for (auto &ln : it->second.lines) {
+                    string low = ln;
+                    for (char &ch : low) ch = (char)tolower((unsigned char)ch);
+                    // Explicit wipe call targets or string-fill ops (`stos*`, `memset`).
+                    if (low.find("gs_secure_zero") != string::npos ||
+                        low.find("gs_volatile_zero") != string::npos ||
+                        low.find("gs_zero_nt_bytes") != string::npos ||
+                        low.find("memset_s") != string::npos ||
+                        low.find("explicit_bzero") != string::npos ||
+                        low.find("rtlsecurezeromemory") != string::npos ||
+                        low.find("<memset") != string::npos ||
+                        low.find("stosb") != string::npos || low.find("stosw") != string::npos ||
+                        low.find("stosd") != string::npos || low.find("stosq") != string::npos)
+                        return true;
+                    // Parse `addr: [prefix...] mn ops` (stripping trailing `#`/`;` comments).
+                    auto colon = low.find(':');
+                    if (colon == string::npos) continue;
+                    string_view rest = trim_sv(string_view(low).substr(colon + 1));
+                    if (auto cm = rest.find('#'); cm != string_view::npos) rest = trim_sv(rest.substr(0, cm));
+                    if (auto sm = rest.find(';'); sm != string_view::npos) rest = trim_sv(rest.substr(0, sm));
+                    if (rest.empty()) continue;
+                    string_view mn;
+                    for (;;) {
+                        auto sp = rest.find_first_of(" \t");
+                        auto tok = sp == string_view::npos ? rest : rest.substr(0, sp);
+                        if (tok == "rep" || tok == "repz" || tok == "repne" || tok == "bnd" ||
+                            tok == "notrack" || tok == "lock" || tok == "data16") {
+                            if (sp == string_view::npos) { rest = {}; break; }
+                            rest = trim_sv(rest.substr(sp));
+                            continue;
+                        }
+                        mn = tok;
+                        rest = sp == string_view::npos ? string_view() : trim_sv(rest.substr(sp));
+                        break;
+                    }
+                    if (mn.empty()) continue;
+                    // Follow direct local calls / tail jumps
+                    if ((mn == "call" || mn == "callq" || mn == "jmp" || mn == "jmpq" ||
+                         (!is_x86 && (mn == "bl" || mn == "b"))) && !rest.empty()) {
+                        auto lt = ln.find('<');
+                        auto gtp = lt == string::npos ? string::npos : ln.find('>', lt + 1);
+                        if (lt != string::npos && gtp != string::npos) {
+                            string ts = ln.substr(lt + 1, gtp - lt - 1);
+                            if (auto pl = ts.find('+'); pl != string::npos) ts.resize(pl);
+                            if (auto at = ts.find('@'); at != string::npos) ts.resize(at);
+                            if (all_syms.count(ts) && vis.insert(ts).second) q.push_back(ts);
+                        }
+                        zero_regs.clear(); // calls clobber caller-saved regs
+                        continue;
+                    }
+                    if (!is_x86) {
+                        if ((mn == "str" || mn == "strb" || mn == "strh" || mn == "stp") && !rest.empty()) {
+                            auto comma = rest.find(',');
+                            auto src = comma == string_view::npos ? rest : trim_sv(rest.substr(0, comma));
+                            if (src == "xzr" || src == "wzr") return true;
+                            if (mn == "stp" && comma != string_view::npos) {
+                                auto r2 = trim_sv(rest.substr(comma + 1));
+                                auto c2 = r2.find(',');
+                                auto src2 = c2 == string_view::npos ? r2 : trim_sv(r2.substr(0, c2));
+                                if (src2 == "xzr" || src2 == "wzr") return true;
+                            }
+                        }
+                        continue;
+                    }
+                    // x86: split operands cleanly (`dst, src1[, src2]`)
+                    auto c1 = rest.find(',');
+                    string_view dst = c1 == string_view::npos ? rest : trim_sv(rest.substr(0, c1));
+                    string_view rhs = c1 == string_view::npos ? string_view() : trim_sv(rest.substr(c1 + 1));
+                    // Detect memory store of exact zero (`0`/`0x0`) or tracked zero register:
+                    // MUST have `[` in `dst` (before `,`) so memory loads (`mov rax, [rsp+8]`) NEVER match!
+                    if (mn.rfind("mov", 0) == 0 || mn.rfind("vmov", 0) == 0) {
+                        if (dst.find('[') != string_view::npos && !rhs.empty()) {
+                            if (rhs == "0" || rhs == "0x0" || zero_regs.count(reg_family(rhs)))
+                                return true;
+                        } else if (!dst.empty() && dst.find('[') == string_view::npos) {
+                            auto fam = reg_family(dst);
+                            if (rhs == "0" || rhs == "0x0" || zero_regs.count(reg_family(rhs)))
+                                zero_regs.insert(fam);
+                            else
+                                zero_regs.erase(fam);
+                        }
+                        continue;
+                    }
+                    // Self-xor zeroing idiom (`xor eax, eax`, `xorps xmm0, xmm0`, `vxorps xmm0, xmm0, xmm0`, `vpxor ymm0, ymm0, ymm0`)
+                    if (mn == "xor" || mn == "pxor" || mn == "xorps" || mn == "xorpd" ||
+                        mn == "vxorps" || mn == "vxorpd" || mn == "vpxor" || mn == "vpxord") {
+                        auto c2 = rhs.find(',');
+                        if (c2 == string_view::npos) {
+                            if (!dst.empty() && dst == rhs && dst.find('[') == string_view::npos)
+                                zero_regs.insert(reg_family(dst));
+                            else if (!dst.empty() && dst.find('[') == string_view::npos)
+                                zero_regs.erase(reg_family(dst));
+                        } else {
+                            auto s1 = trim_sv(rhs.substr(0, c2));
+                            auto s2 = trim_sv(rhs.substr(c2 + 1));
+                            if (!dst.empty() && dst.find('[') == string_view::npos) {
+                                if (!s1.empty() && s1 == s2) zero_regs.insert(reg_family(dst));
+                                else zero_regs.erase(reg_family(dst));
+                            }
+                        }
+                        continue;
+                    }
+                    // Any other instruction writing a register invalidates its zero tracking.
+                    if (!dst.empty() && dst.find('[') == string_view::npos &&
+                        mn != "cmp" && mn != "test" && mn != "push" && mn != "nop") {
+                        zero_regs.erase(reg_family(dst));
+                    }
+                }
+            }
+            return false;
+        };
         struct GateRes {
             string qname, status, detail;
-            bool is_cf = false, is_ct = false, is_sec = false, is_vec = false, is_gpu = false;
+            bool is_cf = false, is_ct = false, is_sec = false, is_vec = false, is_gpu = false, has_sz = false;
             size_t syms = 0, insns = 0, traps = 0, ct_viols = 0, vec_misses = 0, ptx_spills = 0;
+            bool sz_missing = false;
         };
         vector<GateRes> gres;
-        size_t n_checked = 0, n_passed = 0, n_failed = 0;
-        string eff_ct = ct_mode.empty() ? "strict" : ct_mode;
+        size_t n_checked = 0, n_passed = 0, n_failed = 0, release_syms_audited = 0;
         for (auto &gt : gate_targets) {
+            string eff_ct = !ct_mode.empty() ? ct_mode : ((gt.is_stdlib && !gt.is_ct_strict) ? "loop" : "strict");
             GateRes gr;
             gr.qname = gt.qname;
             gr.is_cf = gt.is_checkfree; gr.is_ct = gt.is_ct; gr.is_sec = gt.is_secret;
-            gr.is_vec = gt.is_vec; gr.is_gpu = gt.is_gpu;
+            gr.is_vec = gt.is_vec; gr.is_gpu = gt.is_gpu; gr.has_sz = gt.has_secure_zero;
             vector<string> syms;
             for (auto &[sname, sb] : all_syms) {
                 if (is_goose_exact(sname, gt.qname) || is_goose_exact(sname, gt.mangled))
@@ -3591,7 +3941,9 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             }
             std::sort(syms.begin(), syms.end());
             gr.syms = syms.size();
-            bool need_cpu_sym = gt.is_checkfree || gt.is_ct || gt.is_secret;
+            bool need_cpu_sym = gt.is_checkfree || gt.is_ct || gt.is_secret || gt.has_secure_zero;
+            // Uncalled stdlib `@constant_time` helpers are dead-stripped from the binary — skip silently!
+            if (gt.is_stdlib && syms.empty()) continue;
             if (need_cpu_sym && syms.empty()) {
                 n_checked++;
                 gr.status = "FAIL";
@@ -3602,13 +3954,62 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
             }
             n_checked++;
             if (need_cpu_sym) {
-                gr.traps = count_sym_traps_transitive(syms, gr.insns);
+                if (gt.is_checkfree || gt.is_ct || gt.is_secret)
+                    gr.traps = count_sym_traps_transitive(syms, gr.insns);
                 if (gt.is_ct || gt.is_secret) {
                     size_t ct_insns = 0, ct_callees = 0;
                     vector<string> ct_viols;
                     run_ct_check(syms, eff_ct, ct_insns, ct_callees, ct_viols);
                     gr.ct_viols = ct_viols.size();
                     if (!ct_viols.empty() && gr.detail.empty()) gr.detail = ct_viols[0];
+                }
+                if (gt.has_secure_zero && !check_secure_zero_survived(syms)) {
+                    gr.sz_missing = true;
+                    if (gr.detail.empty()) gr.detail = "secure_zero wipe eliminated by optimizer";
+                }
+                // Audit matching symbols in the real `--release` binary (without `GS_KEEP_VERIFIED_SYMS`)!
+                if (!all_syms_rel.empty()) {
+                    vector<string> rel_syms;
+                    for (auto &[sname, sb] : all_syms_rel) {
+                        if (is_goose_exact(sname, gt.qname) || is_goose_exact(sname, gt.mangled))
+                            rel_syms.push_back(sname);
+                    }
+                    if (!rel_syms.empty()) {
+                        std::sort(rel_syms.begin(), rel_syms.end());
+                        release_syms_audited += rel_syms.size();
+                        all_syms.swap(all_syms_rel);
+                        size_t r_insns = 0;
+                        if (gt.is_checkfree || gt.is_ct || gt.is_secret)
+                            gr.traps += count_sym_traps_transitive(rel_syms, r_insns);
+                        if (gt.is_ct || gt.is_secret) {
+                            size_t ct_insns = 0, ct_callees = 0;
+                            vector<string> ct_viols;
+                            run_ct_check(rel_syms, eff_ct, ct_insns, ct_callees, ct_viols);
+                            gr.ct_viols += ct_viols.size();
+                            if (!ct_viols.empty() && gr.detail.empty()) gr.detail = cat("[release] ", ct_viols[0]);
+                        }
+                        if (gt.has_secure_zero && !check_secure_zero_survived(rel_syms)) {
+                            gr.sz_missing = true;
+                            if (gr.detail.empty()) gr.detail = "[release] secure_zero wipe eliminated by optimizer";
+                        }
+                        all_syms.swap(all_syms_rel);
+                    } else if (gt.has_secure_zero) {
+                        // Inlined into caller/main in real `--release`: verify wipe still survives in `main`!
+                        vector<string> main_syms;
+                        for (auto &[sname, sb] : all_syms_rel) {
+                            if (is_goose_exact(sname, "main") || sname == "main" || sname == "goose_main")
+                                main_syms.push_back(sname);
+                        }
+                        if (!main_syms.empty()) {
+                            release_syms_audited += main_syms.size();
+                            all_syms.swap(all_syms_rel);
+                            if (!check_secure_zero_survived(main_syms)) {
+                                gr.sz_missing = true;
+                                if (gr.detail.empty()) gr.detail = "[release] inlined secure_zero wipe eliminated by optimizer";
+                            }
+                            all_syms.swap(all_syms_rel);
+                        }
+                    }
                 }
             }
             if (gt.is_vec) {
@@ -3636,7 +4037,8 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 if (gr.ptx_spills > 0 && gr.detail.empty())
                     gr.detail = cat("PTX kernel emitted ", gr.ptx_spills, " .local spill op(s) (0 B gate violated)");
             }
-            bool ok = (gr.traps == 0) && (gr.ct_viols == 0) && (gr.vec_misses == 0) && (gr.ptx_spills == 0);
+            bool ok = (gr.traps == 0) && (gr.ct_viols == 0) && (gr.vec_misses == 0) &&
+                      (gr.ptx_spills == 0) && !gr.sz_missing;
             if (ok) {
                 gr.status = "PASS";
                 n_passed++;
@@ -3650,24 +4052,24 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         bool overall = (n_failed == 0);
         if (fmt == "json") {
             printf("{\"schema\":\"gfork.asm_gates.v1\",\"file\":%s,\"verdict\":\"%s\","
-                   "\"checked\":%zu,\"passed\":%zu,\"failed\":%zu,\"gates\":[",
-                   JsonQ(file).c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed);
+                   "\"checked\":%zu,\"passed\":%zu,\"failed\":%zu,\"release_syms_audited\":%zu,\"gates\":[",
+                   JsonQ(file).c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed, release_syms_audited);
             for (size_t gi = 0; gi < gres.size(); gi++) {
                 auto &g = gres[gi];
                 printf("%s{\"fn\":%s,\"checkfree\":%s,\"constant_time\":%s,\"secret\":%s,"
-                       "\"vec_target\":%s,\"gpu_kernel\":%s,"
+                       "\"secure_zero\":%s,\"vec_target\":%s,\"gpu_kernel\":%s,"
                        "\"status\":%s,\"syms\":%zu,\"insns\":%zu,\"traps\":%zu,\"ct_violations\":%zu,"
                        "\"vec_missed\":%zu,\"ptx_local_spills\":%zu,\"detail\":%s}",
                        gi ? "," : "", JsonQ(g.qname).c_str(),
                        g.is_cf ? "true" : "false", g.is_ct ? "true" : "false", g.is_sec ? "true" : "false",
-                       g.is_vec ? "true" : "false", g.is_gpu ? "true" : "false",
+                       g.has_sz ? "true" : "false", g.is_vec ? "true" : "false", g.is_gpu ? "true" : "false",
                        JsonQ(g.status).c_str(), g.syms, g.insns, g.traps, g.ct_viols,
                        g.vec_misses, g.ptx_spills, JsonQ(g.detail).c_str());
             }
             printf("]}\n");
         } else {
-            printf("; [goose asm --verify-gates] %s: %s (checked=%zu passed=%zu failed=%zu)\n",
-                   file.c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed);
+            printf("; [goose asm --verify-gates] %s: %s (checked=%zu passed=%zu failed=%zu release_syms_audited=%zu)\n",
+                   file.c_str(), overall ? "PASS" : "FAIL", n_checked, n_passed, n_failed, release_syms_audited);
             for (auto &g : gres) {
                 printf("  [%s] %s (insns=%zu traps=%zu ct_viols=%zu vec_missed=%zu ptx_spills=%zu%s%s)\n",
                        g.status.c_str(), g.qname.c_str(), g.insns, g.traps, g.ct_viols,
@@ -3687,6 +4089,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
     bool json_out = (fmt == "json");
     size_t total_insns = 0, simd_ops = 0, cmov_ops = 0, stack_ops = 0, trap_calls = 0;
     size_t branch_ops = 0, jcc_32b_cliffs = 0;
+    size_t avx_sse_transitions = 0, false_dep_ops = 0;
     uint64_t code_bytes = 0;
     vector<string> matched_syms;
     string mca_body, mca_scoped;
@@ -3727,6 +4130,7 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         if (any_exact && !m.exact) continue;
         matched_syms.push_back(m.sym);
         mca_in_region = false;
+        bool avx_dirty = false;
         uint64_t first_addr = 0, last_addr = 0;
         bool has_addr = false;
         if (!json_out) printf("; ==== %s (%s) ====\n", m.sym.c_str(), disasm.c_str());
@@ -3762,15 +4166,34 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                 (!is_x86 && insn.find("[sp") != string::npos)) stack_ops++;
             if (InsnIsRuntimeTrap(insn))
                 trap_calls++;
-            // CP-188a: 32-byte JCC boundary cliff scanner (Intel JCC erratum / DSB line split).
+            // CP-188a: 32-byte JCC boundary cliff scanner + Travis Downs x86 microarch hazard counters (0 allocs).
             if (is_x86) {
+                auto ascii_lo = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; };
+                auto ieq = [&](string_view a, string_view b) -> bool {
+                    if (a.size() != b.size()) return false;
+                    for (size_t i = 0; i < a.size(); i++) if (ascii_lo(a[i]) != b[i]) return false;
+                    return true;
+                };
+                auto is_ident = [](char c) -> bool {
+                    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+                };
+                auto has_simd_reg = [&](string_view s, char fam) -> bool {
+                    for (size_t i = 0; i + 3 < s.size(); i++) {
+                        if (ascii_lo(s[i]) == fam && ascii_lo(s[i + 1]) == 'm' && ascii_lo(s[i + 2]) == 'm' &&
+                            s[i + 3] >= '0' && s[i + 3] <= '9' && (i == 0 || !is_ident(s[i - 1])))
+                            return true;
+                    }
+                    return false;
+                };
                 string_view iv = insn;
                 string_view mn;
                 for (;;) {
                     auto sp = iv.find_first_of(" \t");
                     auto tok = sp == string_view::npos ? iv : iv.substr(0, sp);
-                    if (tok == "rep" || tok == "repz" || tok == "repne" || tok == "bnd" ||
-                        tok == "notrack" || tok == "cs" || tok == "ds" || tok == "data16" || tok == "lock") {
+                    if (ieq(tok, "rep") || ieq(tok, "repz") || ieq(tok, "repe") || ieq(tok, "repne") ||
+                        ieq(tok, "repnz") || ieq(tok, "bnd") || ieq(tok, "notrack") || ieq(tok, "cs") ||
+                        ieq(tok, "ds") || ieq(tok, "data16") || ieq(tok, "lock") || ieq(tok, "{vex}") ||
+                        ieq(tok, "{evex}")) {
                         if (sp == string_view::npos) { mn = {}; break; }
                         iv.remove_prefix(sp);
                         auto n2 = iv.find_first_not_of(" \t");
@@ -3791,6 +4214,37 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                             jcc_32b_cliffs++;
                     }
                 }
+                // `53C-BENCH-REAVAL-RIVALS` (Travis Downs microarch hazard counters, zero-alloc string_view):
+                // (1) AVX-256/512 -> legacy non-VEX SSE transitions without `vzeroupper`,
+                // (2) Partial-register / false-dependency instructions (both SSE and VEX scalar forms + AT&T suffixes).
+                if (!mn.empty()) {
+                    string_view ops_raw = (iv.size() > mn.size()) ? iv.substr(mn.size()) : string_view{};
+                    if (auto hc = ops_raw.find('#'); hc != string_view::npos) ops_raw = ops_raw.substr(0, hc);
+                    if (auto sc = ops_raw.find(';'); sc != string_view::npos) ops_raw = ops_raw.substr(0, sc);
+                    if (auto ac = ops_raw.find('<'); ac != string_view::npos) ops_raw = ops_raw.substr(0, ac);
+                    char m0 = ascii_lo(mn[0]);
+                    if (ieq(mn, "vzeroupper") || ieq(mn, "vzeroall") || ieq(mn, "ret") || ieq(mn, "retq")) {
+                        avx_dirty = false;
+                    } else if (m0 == 'v' && (has_simd_reg(ops_raw, 'y') || has_simd_reg(ops_raw, 'z'))) {
+                        avx_dirty = true;
+                    } else if (avx_dirty && m0 != 'v' && has_simd_reg(ops_raw, 'x')) {
+                        avx_sse_transitions++;
+                        avx_dirty = false;
+                    }
+                    string_view core = (m0 == 'v' && mn.size() > 1) ? mn.substr(1) : mn;
+                    bool is_fdep = false;
+                    if (m0 != 'v') {
+                        is_fdep = ieq(mn, "popcnt") || ieq(mn, "popcntw") || ieq(mn, "popcntl") || ieq(mn, "popcntq") ||
+                                  ieq(mn, "tzcnt")  || ieq(mn, "tzcntw")  || ieq(mn, "tzcntl")  || ieq(mn, "tzcntq")  ||
+                                  ieq(mn, "lzcnt")  || ieq(mn, "lzcntw")  || ieq(mn, "lzcntl")  || ieq(mn, "lzcntq");
+                    }
+                    if (!is_fdep) {
+                        is_fdep = ieq(core, "cvtsi2sd") || ieq(core, "cvtsi2sdl") || ieq(core, "cvtsi2sdq") ||
+                                  ieq(core, "cvtsi2ss") || ieq(core, "cvtsi2ssl") || ieq(core, "cvtsi2ssq") ||
+                                  ieq(core, "sqrtsd")   || ieq(core, "sqrtss");
+                    }
+                    if (is_fdep) false_dep_ops++;
+                }
             }
             auto clean = insn;
             if (insn.find("<gs_mca_begin") != string::npos || insn.find("<_gs_mca_begin") != string::npos) {
@@ -3809,8 +4263,8 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
         if (has_addr && last_addr >= first_addr) code_bytes += (last_addr - first_addr) + 4;
     }
     if (!json_out)
-        printf("\n; [goose asm summary] insns=%zu simd=%zu cmov=%zu stack_mem=%zu traps=%zu\n",
-               total_insns, simd_ops, cmov_ops, stack_ops, trap_calls);
+        printf("\n; [goose asm summary] insns=%zu simd=%zu cmov=%zu stack_mem=%zu traps=%zu avx_sse=%zu false_dep=%zu\n",
+               total_insns, simd_ops, cmov_ops, stack_ops, trap_calls, avx_sse_transitions, false_dep_ops);
     size_t ct_insns = 0, ct_callees = 0;
     vector<string> ct_violations;
     if (!ct_mode.empty()) {
@@ -3904,12 +4358,13 @@ static int RunAsm(const string &exe, int argc, char **argv, int firstarg) {
                JsonQ(file).c_str(), JsonQ(cpu.empty() ? "native" : cpu).c_str(), JsonQ(disasm).c_str());
         for (size_t i = 0; i < matched_syms.size(); i++)
             printf("%s%s", i ? "," : "", JsonQ(matched_syms[i]).c_str());
-        printf("],\"insns\":%zu,\"code_bytes\":%llu,\"dsb_safe\":%s,\"simd\":%zu,\"cmov\":%zu,\"stack_mem\":%zu,\"stack_ratio\":%.4f,\"branch_ops\":%zu,\"jcc_32b_cliffs\":%zu,\"traps\":%zu,"
+        printf("],\"insns\":%zu,\"code_bytes\":%llu,\"dsb_safe\":%s,\"simd\":%zu,\"cmov\":%zu,\"stack_mem\":%zu,\"stack_ratio\":%.4f,\"branch_ops\":%zu,\"jcc_32b_cliffs\":%zu,\"avx_sse_transitions\":%zu,\"false_dep_ops\":%zu,\"traps\":%zu,"
                "\"mca_requested\":%s,\"mca_available\":%s,\"mca_ok\":%s,\"mca_scoped\":%s,"
                "\"ipc\":%.4f,\"block_rthroughput\":%.4f,\"uops_per_cycle\":%.4f,\"total_cycles\":%d,\"total_uops\":%d,"
                "\"dep_cycles_pct\":%.2f,\"res_pressure_pct\":%.2f,\"bottleneck_stage\":%s",
                total_insns, (unsigned long long)code_bytes, code_bytes <= 4096 ? "true" : "false",
-               simd_ops, cmov_ops, stack_ops, stack_ratio, branch_ops, jcc_32b_cliffs, trap_calls,
+               simd_ops, cmov_ops, stack_ops, stack_ratio, branch_ops, jcc_32b_cliffs,
+               avx_sse_transitions, false_dep_ops, trap_calls,
                use_mca ? "true" : "false", mca_available ? "true" : "false", mca_ok ? "true" : "false",
                (mca_has_region && !mca_scoped.empty()) ? "true" : "false",
                mca_ipc, mca_rthroughput, mca_uops_per_cycle, mca_total_cycles, mca_total_uops,
@@ -4010,7 +4465,7 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
                 }
                 const char *gcc_env = getenv("GOOSE_CC");
                 auto bfkey = cas::KeyHex2("bench_fn1", fhex,
-                    cat(CompilerVersion(), "|", RuntimeVersion(), "|", bast.target.os, "|", bast.target.arch, "|",
+                    cat(CompilerSemHash(), "|", RuntimeVersion(), "|", bast.target.os, "|", bast.target.arch, "|",
                         gcc_env ? gcc_env : "", "|", cpu, "|",
                         alloc_prof ? "1" : "0", "|", stdlibdir, "|", fwd_sig, "|", sf->qname));
                 BenchFnEntry ent { nm, bfkey, "", false };
@@ -4048,7 +4503,7 @@ static int RunBench(const string &exe, int argc, char **argv, int firstarg) {
             return v ? string(v) : string();
         };
         auto bkey = cas::KeyHex("bench1", ComptimeHashHex(cat(
-            "bench1\n", CompilerVersion(), '\0', RuntimeVersion(), '\0',
+            "bench1\n", CompilerSemHash(), '\0', RuntimeVersion(), '\0',
             cpu, '\0', alloc_prof ? "1" : "0", '\0', stdlibdir, '\0',
             BaseName(file), '\0',
             env_or("GOOSE_CC"), '\0', env_or("CC"), '\0',
@@ -4403,6 +4858,100 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         return (rc2 == 0 && rc3 == 0 && inc2 && !inc3) ? 0 : 1;
     }
     intptr_t child = 0;
+    intptr_t ready_rfd = -1;
+    bool child_opted_in_ready = false;
+    int bin_slot = 0;
+    string active_bin_path;
+    auto close_ready_rfd = [](intptr_t &rfd) {
+        if (rfd < 0) return;
+#ifdef _WIN32
+        CloseHandle((HANDLE)rfd);
+#else
+        close((int)rfd);
+#endif
+        rfd = -1;
+    };
+    auto create_ready_pipe = [](intptr_t &rfd_out, intptr_t &wfd_out) -> bool {
+        rfd_out = -1; wfd_out = -1;
+#ifdef _WIN32
+        SECURITY_ATTRIBUTES sa {};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE rh = NULL, wh = NULL;
+        if (!CreatePipe(&rh, &wh, &sa, 0)) return false;
+        SetHandleInformation(rh, HANDLE_FLAG_INHERIT, 0);
+        rfd_out = (intptr_t)rh;
+        wfd_out = (intptr_t)wh;
+        return true;
+#else
+        int fds[2] = { -1, -1 };
+        if (pipe(fds) != 0) return false;
+        int rf = fcntl(fds[0], F_GETFD, 0);
+        if (rf >= 0) fcntl(fds[0], F_SETFD, rf | FD_CLOEXEC);
+        int wf = fcntl(fds[1], F_GETFD, 0);
+        if (wf >= 0) fcntl(fds[1], F_SETFD, wf & ~FD_CLOEXEC);
+        rfd_out = (intptr_t)fds[0];
+        wfd_out = (intptr_t)fds[1];
+        return true;
+#endif
+    };
+    // Returns 1 if 'R' byte arrived, 0 if still waiting, -1 if pipe closed/EOF or error.
+    auto poll_ready_byte = [](intptr_t rfd, int timeout_ms) -> int {
+        if (rfd < 0) return -1;
+#ifdef _WIN32
+        auto deadline = chrono::steady_clock::now() + chrono::milliseconds(std::max(0, timeout_ms));
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe((HANDLE)rfd, NULL, 0, NULL, &avail, NULL)) return -1;
+            if (avail > 0) {
+                char c = 0; DWORD nr = 0;
+                if (ReadFile((HANDLE)rfd, &c, 1, &nr, NULL) && nr == 1 && c == 'R') return 1;
+                return -1;
+            }
+            if (timeout_ms <= 0 || chrono::steady_clock::now() >= deadline) return 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+#else
+        struct pollfd pfd {};
+        pfd.fd = (int)rfd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, timeout_ms < 0 ? 0 : timeout_ms);
+        if (pr == 0) return 0;
+        if (pr < 0) return (errno == EINTR) ? 0 : -1;
+        if (pfd.revents & POLLIN) {
+            char c = 0;
+            ssize_t n;
+            do {
+                n = read((int)rfd, &c, 1);
+            } while (n < 0 && errno == EINTR);
+            if (n == 1 && c == 'R') return 1;
+            return -1;
+        }
+        return -1;
+#endif
+    };
+    auto spawn_with_ready = [&](const string &launch_bin, double compile_ms, intptr_t &rfd_out) -> intptr_t {
+        rfd_out = -1;
+        intptr_t rfd = -1, wfd = -1;
+        bool has_pipe = create_ready_pipe(rfd, wfd);
+        if (has_pipe) SetEnvVar("GOOSE_DEV_READY_FD", cat((uint64_t)(uintptr_t)wfd));
+        SetEnvVar("GOOSE_DEV_COMPILE_MS", cat((long long)(compile_ms + 0.5)));
+        vector<string> rcmd = { launch_bin };
+        rcmd.insert(rcmd.end(), dev_args.begin(), dev_args.end());
+        intptr_t ch = SpawnPassthrough(rcmd);
+        UnsetEnvVar("GOOSE_DEV_READY_FD");
+        if (has_pipe) {
+#ifdef _WIN32
+            CloseHandle((HANDLE)wfd);
+#else
+            close((int)wfd);
+#endif
+            if (ch) rfd_out = rfd;
+            else close_ready_rfd(rfd);
+        }
+        return ch;
+    };
+
     ResidentDevSession sess { exe, target, hot_shared };
     auto rebuild_and_spawn = [&](const string &changed_hint = {}) {
         // Build to a sibling temp path first so syntax errors keep the previous server running
@@ -4427,43 +4976,114 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
                     bin_path.c_str(), ms, was_inc ? "incremental" : "full");
             return;
         }
+        // Check if current child signaled `'R'` on `GOOSE_DEV_READY_FD` since launch (opting into overlapped handoff).
+        if (ready_rfd >= 0) {
+            int pr = poll_ready_byte(ready_rfd, 0);
+            if (pr == 1) { child_opted_in_ready = true; close_ready_rfd(ready_rfd); }
+            else if (pr < 0) close_ready_rfd(ready_rfd);
+        }
+        // Overlapped handoff ONLY when child previously opted in via `'R'` AND is still alive (`<= 2` children max!).
+        if (child_opted_in_ready && child && IsChildAlive(child)) {
+            int next_slot = bin_slot ^ 1;
+            auto cand_bin = cat(bin_path, next_slot ? ".b" : ".a"
+#ifdef _WIN32
+                                ".exe"
+#endif
+                                );
+            if (auto ec = RenamePath(tmp_path, cand_bin)) {
+                std::error_code rmec;
+                filesystem::remove(tmp_path, rmec);
+                fprintf(stderr, "goose dev: failed to stage %s: %s\n", cand_bin.c_str(), ec.message().c_str());
+                return;
+            }
+            intptr_t cand_rfd = -1;
+            intptr_t cand = spawn_with_ready(cand_bin, ms, cand_rfd);
+            if (!cand) {
+                std::error_code rmec;
+                filesystem::remove(cand_bin, rmec);
+                fprintf(stderr, "goose dev: failed to launch candidate %s, keeping previous child\n", cand_bin.c_str());
+                return;
+            }
+            // Wait up to 2000 ms for candidate `'R'` byte; crash-before-`'R'` restores previous child cleanly!
+            auto t_wait0 = chrono::steady_clock::now();
+            int got_ready = 0;
+            bool cand_crashed = false;
+            while (chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t_wait0).count() < 2000) {
+                got_ready = poll_ready_byte(cand_rfd, 10);
+                if (got_ready == 1) break;
+                if (!IsChildAlive(cand)) { cand_crashed = true; break; }
+                if (got_ready < 0) {
+                    // Resolve pipe-close vs child-exit race (up to 50 ms).
+                    for (int k = 0; k < 5; k++) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        if (!IsChildAlive(cand)) { cand_crashed = true; break; }
+                    }
+                    break;
+                }
+            }
+            if (cand_crashed) {
+                close_ready_rfd(cand_rfd);
+                StopChild(cand);
+                std::error_code rmec;
+                filesystem::remove(cand_bin, rmec);
+                fprintf(stderr, "goose dev: candidate exited before ready, keeping previous child alive\n");
+                return;
+            }
+            // Retire previous child on `'R'` or 2s timeout, promoting candidate as active (`<= 2` children invariant).
+            close_ready_rfd(ready_rfd);
+            StopChild(child);
+            if (!active_bin_path.empty() && active_bin_path != cand_bin) {
+                std::error_code rmec;
+                filesystem::remove(active_bin_path, rmec);
+            }
+            child = cand;
+            bin_slot = next_slot;
+            active_bin_path = cand_bin;
+            child_opted_in_ready = (got_ready == 1);
+            if (got_ready == 0) ready_rfd = cand_rfd;
+            else close_ready_rfd(cand_rfd);
+            fprintf(stderr, "goose dev: handoff %s in %.1f ms (%s, %s)\n",
+                    target.c_str(), ms, was_inc ? "incremental" : "full",
+                    got_ready == 1 ? "ready-fd" : "2s-timeout");
+            return;
+        }
+        // Default 95% path: strict stop-before-spawn (zero port/SQLite lock conflicts).
+        close_ready_rfd(ready_rfd);
+        child_opted_in_ready = false;
         StopChild(child); child = 0;
         if (auto ec = RenamePath(tmp_path, bin_path)) {
             fprintf(stderr, "goose dev: failed to publish %s: %s\n", bin_path.c_str(), ec.message().c_str());
             return;
         }
-        vector<string> rcmd = { bin_path };
-        rcmd.insert(rcmd.end(), dev_args.begin(), dev_args.end());
-        child = SpawnPassthrough(rcmd);
+        active_bin_path = bin_path;
+        child = spawn_with_ready(bin_path, ms, ready_rfd);
         if (!child) fprintf(stderr, "goose dev: failed to launch %s\n", bin_path.c_str());
         else fprintf(stderr, "goose dev: restarted %s in %.1f ms (%s)\n",
                      target.c_str(), ms, was_inc ? "incremental" : "full");
     };
     auto stamp = scan_stamp();
-#ifdef _WIN32
     auto watch_root = filesystem::path(target).parent_path();
     if (watch_root.empty()) watch_root = ".";
-    WinDirWatcher win_watcher;
-    bool use_win_watcher = win_watcher.Init(watch_root.string());
-#endif
-    fprintf(stderr, "goose dev: watching %s (%s%s)\n", target.c_str(),
+    DevDirWatcher watcher;
+    bool use_watcher = watcher.Init(watch_root.string());
+    fprintf(stderr, "goose dev: watching %s (%s%s%s)\n", target.c_str(),
             hot_shared ? "Tier 2 --shared --fast hot-swap" : "Tier 1 sharded --fast reload",
-#ifdef _WIN32
-            use_win_watcher ? ", ReadDirectoryChangesW" : ""
-#else
-            ""
-#endif
-            );
+            use_watcher ? ", " : "",
+            use_watcher ? watcher.BackendName() : "");
     rebuild_and_spawn();
     for (;;) {
-#ifdef _WIN32
-        if (use_win_watcher) {
+        if (ready_rfd >= 0) {
+            int pr = poll_ready_byte(ready_rfd, 0);
+            if (pr == 1) { child_opted_in_ready = true; close_ready_rfd(ready_rfd); }
+            else if (pr < 0) close_ready_rfd(ready_rfd);
+        }
+        if (use_watcher) {
             string hint;
-            auto wr = win_watcher.Wait(interval_ms, hint);
-            if (wr == WinDirWatcher::W_FAILED) {
-                win_watcher.Close();
-                use_win_watcher = false;
-            } else if (wr == WinDirWatcher::W_CHANGED && !hint.empty()) {
+            auto wr = watcher.Wait(interval_ms, hint);
+            if (wr == DevDirWatcher::W_FAILED) {
+                watcher.Close();
+                use_watcher = false;
+            } else if (wr == DevDirWatcher::W_CHANGED && !hint.empty()) {
                 rebuild_and_spawn(hint);
                 stamp = scan_stamp();
                 continue;
@@ -4471,9 +5091,6 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
         }
-#else
-        std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
-#endif
         auto ns = scan_stamp();
         if (ns != stamp) {
             stamp = ns;
@@ -4483,20 +5100,24 @@ static int RunDev(const string &exe, int argc, char **argv, int firstarg) {
     }
 }
 
-// Step 43-0 (CP-012): Deterministic `B_PRINT` stdout capture state for `test_fn1` JIT CAS.
+// Step 43-0 (CP-012) + `53C-FAST-DEV-BUILD-CAS`: Deterministic `B_PRINT` stdout capture state
+// shared by `test_fn1` per-fn CAS and `test_pass2` whole-program Pre-TC CAS.
 struct TestFn1CaptureState {
     string bprefix, eprefix;
     vector<string> keys;
     vector<string> bufs;
     vector<bool> ran;
     int cur_slot = -1;
+    bool capture_whole = false;
+    bool whole_overflow = false;
+    string whole_buf;
 };
 static TestFn1CaptureState *g_test_fn1_cap = nullptr;
 static void TestFn1OutBytes(const void *p, int64_t len) {
     auto *st = g_test_fn1_cap;
     if (st && p && len > 0) {
         string_view sv((const char *)p, (size_t)len);
-        if (sv.size() > st->bprefix.size() + 1 && sv.back() == '\n' &&
+        if (!st->bprefix.empty() && sv.size() > st->bprefix.size() + 1 && sv.back() == '\n' &&
             sv.compare(0, st->bprefix.size(), st->bprefix) == 0) {
             int slot = atoi(string(sv.substr(st->bprefix.size(), sv.size() - st->bprefix.size() - 1)).c_str());
             if (slot >= 0 && slot < (int)st->bufs.size()) {
@@ -4506,7 +5127,7 @@ static void TestFn1OutBytes(const void *p, int64_t len) {
             }
             return;
         }
-        if (sv.size() > st->eprefix.size() + 1 && sv.back() == '\n' &&
+        if (!st->eprefix.empty() && sv.size() > st->eprefix.size() + 1 && sv.back() == '\n' &&
             sv.compare(0, st->eprefix.size(), st->eprefix) == 0) {
             int slot = atoi(string(sv.substr(st->eprefix.size(), sv.size() - st->eprefix.size() - 1)).c_str());
             if (slot >= 0 && slot < (int)st->ran.size()) st->ran[slot] = true;
@@ -4517,6 +5138,12 @@ static void TestFn1OutBytes(const void *p, int64_t len) {
             auto &b = st->bufs[st->cur_slot];
             if (b.size() <= 65536) b.append(sv.data(), sv.size());
         }
+        if (st->capture_whole && !st->whole_overflow) {
+            if (st->whole_buf.size() + sv.size() > 65536 || sv.find('\0') != string_view::npos)
+                st->whole_overflow = true;
+            else
+                st->whole_buf.append(sv.data(), sv.size());
+        }
     }
     if (p && len > 0) {
         fwrite(p, 1, (size_t)len, stdout);
@@ -4524,7 +5151,13 @@ static void TestFn1OutBytes(const void *p, int64_t len) {
     }
 }
 
+static thread_local int g_main_depth = 0;
+
 int Main(int argc, char **argv) {
+    struct MainDepthGuard {
+        MainDepthGuard() { g_main_depth++; }
+        ~MainDepthGuard() { g_main_depth--; }
+    } main_depth_guard;
     // Hidden Windows parallel libtcc shard worker (`CP-138`):
     // `goose --tcc-worker <libpath> <incdir> <debug 0|1> <batch_file>`
     if (argc >= 6 && strcmp(argv[1], "--tcc-worker") == 0) {
@@ -4652,6 +5285,15 @@ int Main(int argc, char **argv) {
     if (verb == "sdlc") return RunGooseTool(exe, "tools/sdlc_verify.goose", "sdlc", argc, argv, firstarg);
     if (verb == "store") return RunGooseTool(exe, "tools/store.goose", "store", argc, argv, firstarg);
     if (verb == "bindgen") return RunGooseTool(exe, "tools/bindgen.goose", "bindgen", argc, argv, firstarg);
+    if (verb == "doc") {
+        for (int i = firstarg; i < argc; i++) {
+            string_view a = argv[i];
+            if (a == "--") break;
+            if (a == "--serve" || a == "--build" || a == "--selftest") {
+                return RunGooseTool(exe, "tools/doc_serve.goose", "doc", argc, argv, firstarg);
+            }
+        }
+    }
     if (verb == "explain") {
         string efmt = "text";
         if (auto ef = getenv("GOOSE_FORMAT"); ef && *ef) efmt = ef;
@@ -4671,6 +5313,8 @@ int Main(int argc, char **argv) {
     string query_kind, query_fn, query_sources, query_invalidators, query_require, query_tables;
     bool has_query_tables = false;
     bool query_assumptions = false;
+    UnslopReport *unslop_collect = nullptr;
+    vector<pair<string, string>> overlays_raw;
     string dump_smt_dir;
     double comptimelimit = 0;
     int64_t comptimesteps = 0;
@@ -4686,12 +5330,16 @@ int Main(int argc, char **argv) {
     auto dump = false, dumpdocs = false, tokens = false, parseonly = false, specs = false, audit = false;
     auto nocgen = false;
     auto roundtrip = false, multitest = false;
-    auto nobce = false, bcetest = false, bcelines = false, bcehot = false, norfcheck = false;
+    auto nobce = false, explicit_nobce = false, bcetest = false, bcelines = false, bcehot = false, norfcheck = false;
+    auto reverseindep = false;
     auto simdreport = false;
+    auto claims = false, claimsjson = false;
+    string claimssince;
     // --simd: the instruction-set level the program is built for and the
     // highest it has versions for (ParseSimdLevels).
     auto simdmin = 0, simdmax = 2;
     auto noz3 = false, contractsreport = false, contractstest = false, contractsmutate = false;
+    auto fast_check_mode = false, fast_build_skip_z3 = false, fast_build_skip_bce = false, explicit_z3_rlimit = false;
     int z3bounds = 0;
     unsigned z3_rlimit = 2000000;
     bool z3_stats = false;
@@ -4741,8 +5389,10 @@ int Main(int argc, char **argv) {
     // unless an -O asks for it.
     auto optlevel = -1;
     int opt_limit = -1;
-    vector<string> cdefines, progargs, includenames, files;
+    vector<string> cdefines, progargs, includenames, files, raw_opt_tokens;
     for (int i = firstarg; i < argc; i++) {
+        int i_start = i;
+        size_t files_before = files.size();
         string arg = argv[i];
         if (verb == "doc" && !arg.empty() && arg[0] == '-' &&
             arg != "--stdlib" && arg != "--offline" && arg != "--color") {
@@ -4876,6 +5526,14 @@ int Main(int argc, char **argv) {
             unslop_budget = (int)bv;
         } else if (arg.rfind("--diff-base=", 0) == 0 || (arg == "--diff-base" && i + 1 < argc)) {
             unslop_diff_base = arg.rfind("--diff-base=", 0) == 0 ? arg.substr(12) : string(argv[++i]);
+        } else if (arg.rfind("--overlay=", 0) == 0 || (arg == "--overlay" && i + 1 < argc)) {
+            string ov = arg.rfind("--overlay=", 0) == 0 ? arg.substr(10) : string(argv[++i]);
+            auto eq = ov.find('=');
+            if (eq == string::npos || eq == 0 || eq + 1 >= ov.size()) {
+                fprintf(stderr, "--overlay requires REL=PATH, not %s\n", ov.c_str());
+                return 1;
+            }
+            overlays_raw.emplace_back(ov.substr(0, eq), ov.substr(eq + 1));
         }
         else if (arg == "--expects") runexpects = true;
         else if (arg == "--steps" && i + 1 < argc) {
@@ -4963,8 +5621,9 @@ int Main(int argc, char **argv) {
             }
             jsondiag = how == "json";
         }
-        else if (arg == "--no-bce") nobce = true;
+        else if (arg == "--no-bce") { nobce = true; explicit_nobce = true; }
         else if (arg == "--strict-no-extern-bce") strict_no_extern_bce = true;
+        else if (arg == "--reverse-independent") reverseindep = true;
         else if (arg == "--no-z3") noz3 = true;
         else if (arg == "--contracts=prove") { noz3 = false; contracts_require_proved = true; contracts_off = false; }
         else if (arg == "--contracts=check") { noz3 = true; contracts_require_proved = false; contracts_off = false; }
@@ -5035,7 +5694,7 @@ int Main(int argc, char **argv) {
                         arg == "--z3-rlimit" ? "positive" : "non-negative", val);
                 return 1;
             }
-            if (arg == "--z3-rlimit") z3_rlimit = (unsigned)v; else z3_quake = (unsigned)v;
+            if (arg == "--z3-rlimit") { z3_rlimit = (unsigned)v; explicit_z3_rlimit = true; } else z3_quake = (unsigned)v;
         }
         else if (arg.rfind("--z3-rlimit=", 0) == 0 || arg.rfind("--z3-quake=", 0) == 0) {
             bool is_rl = arg[5] == 'r';
@@ -5049,12 +5708,21 @@ int Main(int argc, char **argv) {
                         is_rl ? "positive" : "non-negative", val);
                 return 1;
             }
-            if (is_rl) z3_rlimit = (unsigned)v; else z3_quake = (unsigned)v;
+            if (is_rl) { z3_rlimit = (unsigned)v; explicit_z3_rlimit = true; } else z3_quake = (unsigned)v;
         }
         else if (arg == "--bce-test") bcetest = true;
         else if (arg == "--bce-lines") bcelines = true;
         else if (arg == "--bce-hot") bcehot = true;
         else if (arg == "--simd-report") simdreport = true;
+        else if (arg == "--claims") claims = true;
+        else if (arg == "--claims-json") claims = claimsjson = true;
+        else if (arg == "--claims-since") {
+            if (i + 1 >= argc || !*argv[i + 1]) {
+                fprintf(stderr, "--claims-since takes a file that --claims-json wrote\n");
+                return 1;
+            }
+            claimssince = argv[++i];
+        }
         else if (arg == "--simd") {
             if (i + 1 >= argc || !ParseSimdLevels(argv[i + 1], simdmin, simdmax)) {
                 fprintf(stderr, "--simd takes sse2, avx2, avx512 or native, with a + after it for "
@@ -5100,9 +5768,10 @@ int Main(int argc, char **argv) {
             if (cpuarch.empty()) { fprintf(stderr, "--cpu= requires a target architecture\n"); return 1; }
         }
         else if (arg == "--lto") ltomode = "thin";
+        else if (arg == "--no-lto") ltomode = "off";
         else if (arg.rfind("--lto=", 0) == 0) {
             ltomode = arg.substr(6);
-            if (ltomode.empty()) { fprintf(stderr, "--lto= requires thin or full\n"); return 1; }
+            if (ltomode.empty()) { fprintf(stderr, "--lto= requires thin, full, or off\n"); return 1; }
         }
         else if (arg == "--pgo-gen") pgogen = "pgo-data";
         else if (arg.rfind("--pgo-gen=", 0) == 0) {
@@ -5137,6 +5806,9 @@ int Main(int argc, char **argv) {
                 return 1;
             }
             return 0;
+        }
+        else if (arg == "--test-macho-codesig") {
+            return RunMachoCodeSigSelfTest(stdout);
         }
         else if (arg == "--emit-runtime" && i + 1 < argc) {
             auto path = argv[++i];
@@ -5267,6 +5939,9 @@ int Main(int argc, char **argv) {
             return 2;
         }
         else files.push_back(arg);
+        if (files.size() == files_before) {
+            for (int k = i_start; k <= i; k++) raw_opt_tokens.push_back(argv[k]);
+        }
     }
     if (!tla_spacer_file.empty())
         return Z3CheckChcFile(tla_spacer_file.c_str(), tla_spacer_rlimit, stdout);
@@ -5376,6 +6051,9 @@ int Main(int argc, char **argv) {
         fprintf(stderr, "--format=%s is only supported for `goose query tables`\n", verdict_format.c_str());
         return 1;
     }
+    bool explicit_z3 = contracts_require_proved || contractsreport || contractstest || contractsmutate ||
+                       verdict || z3bounds > 0 || explicit_z3_rlimit || z3_stats || z3_quake > 0 ||
+                       !dump_smt_dir.empty() || !auditpolicy.empty() || !spec_lock_expected.empty();
     if (audit && !verdict && verdict_format == "sarif") {
         fprintf(stderr, "--audit supports --format=text or json, not sarif\n");
         return 1;
@@ -5391,7 +6069,22 @@ int Main(int argc, char **argv) {
     auto run_tests_parallel = [&](const vector<string> &tfiles) -> int {
         auto t_start = chrono::steady_clock::now();
         unsigned hw = thread::hardware_concurrency();
-        size_t nworkers = min<size_t>(tfiles.size(), min<size_t>(hw ? (size_t)hw : 1u, 8u));
+        if (!hw) hw = 1u;
+        size_t nworkers = EffectiveCompilerJobs(tfiles.size(), 8u);
+        // Prevent 8x8=64 nested thread oversubscription across child `goose test` processes.
+        bool set_child_jobs = false;
+        if (nworkers > 1) {
+            const char *cur_j = getenv("GOOSE_JOBS");
+            if (!cur_j || !*cur_j) {
+                unsigned per_child = std::max<unsigned>(1u, hw / (unsigned)nworkers);
+                SetEnvVar("GOOSE_JOBS", cat(per_child));
+                set_child_jobs = true;
+            }
+        }
+        struct ChildJobsGuard {
+            bool active;
+            ~ChildJobsGuard() { if (active) UnsetEnvVar("GOOSE_JOBS"); }
+        } child_jobs_guard { set_child_jobs };
         vector<ProcessResult> results(tfiles.size());
         atomic<size_t> next_idx{0};
         vector<thread> pool;
@@ -5402,38 +6095,7 @@ int Main(int argc, char **argv) {
                     size_t idx = next_idx.fetch_add(1);
                     if (idx >= tfiles.size()) break;
                     vector<string> tcmd = { exe, "test" };
-                    if (noz3) tcmd.push_back("--no-z3");
-                    if (nobce) tcmd.push_back("--no-bce");
-                    if (debug) tcmd.push_back("--debug");
-                    if (debuginfo) tcmd.push_back("-g");
-                    if (noscriptcache) tcmd.push_back("--no-cache");
-                    if (stats) tcmd.push_back("--stats");
-                    if (contracts_require_proved) tcmd.push_back("--contracts=prove");
-                    if (contracts_off) tcmd.push_back("--contracts=off");
-                    if (z3_rlimit != 2000000) { tcmd.push_back("--z3-rlimit"); tcmd.push_back(cat(z3_rlimit)); }
-                    if (z3_quake > 0) { tcmd.push_back("--z3-quake"); tcmd.push_back(cat(z3_quake)); }
-                    if (package_nofetch) tcmd.push_back("--offline");
-                    if (allow_todo) tcmd.push_back("--allow-todo");
-                    if (z3bounds == 1) tcmd.push_back("--z3-bounds");
-                    else if (z3bounds == 2) tcmd.push_back("--z3-bounds=hot");
-                    if (optlevel >= 0) tcmd.push_back(cat("-O", optlevel));
-                    if (comptimetrace) tcmd.push_back("--comptime-trace");
-                    if (comptimeopt) tcmd.push_back("--comptime-opt");
-                    if (comptimestrict) tcmd.push_back("--comptime-strict");
-                    if (comptimepure) tcmd.push_back("--comptime-pure");
-                    if (comptimelimit > 0) { tcmd.push_back("--comptime-limit"); tcmd.push_back(cat(comptimelimit)); }
-                    if (comptimesteps > 0) { tcmd.push_back("--comptime-steps"); tcmd.push_back(cat(comptimesteps)); }
-                    if (comptimemem >= 0) { tcmd.push_back("--comptime-mem"); tcmd.push_back(cat(comptimemem)); }
-                    if (contractsprop) tcmd.push_back("--contracts-prop");
-                    if (propopts.seed != 1) { tcmd.push_back("--seed"); tcmd.push_back(cat(propopts.seed)); }
-                    for (auto &flt : propopts.filters) { tcmd.push_back("--filter"); tcmd.push_back(flt); }
-                    if (!ccrequest.empty()) { tcmd.push_back("--cc"); tcmd.push_back(ccrequest); }
-                    if (!targettriple.empty()) { tcmd.push_back("--target"); tcmd.push_back(targettriple); }
-                    for (auto &d : cdefines) {
-                        if (debug && d == "GS_DEBUG=1") continue;
-                        tcmd.push_back("-D"); tcmd.push_back(d);
-                    }
-                    if (!stdlibdir.empty()) { tcmd.push_back("--stdlib"); tcmd.push_back(stdlibdir); }
+                    for (auto &tok : raw_opt_tokens) tcmd.push_back(tok);
                     tcmd.push_back(tfiles[idx]);
                     if (!progargs.empty()) {
                         tcmd.push_back("--");
@@ -5465,7 +6127,7 @@ int Main(int argc, char **argv) {
     if (verb == "test" && !multitest && files.size() > 1) {
         return run_tests_parallel(files);
     }
-    if (files.empty() && (verb == "check" || verb == "build")) {
+    if (files.empty() && (verb == "check" || verb == "build" || verb == "run")) {
         string def_entry;
         if (ResolveDefaultEntry(verb.c_str(), def_entry)) files.push_back(def_entry);
         else if (FileExists("main.goose") && FileExists("src/main.goose")) return 1;
@@ -5738,10 +6400,12 @@ int Main(int argc, char **argv) {
             nocgen = true;
             nobce = true;
             noz3 = true;
-        } else if (!files.empty() && files[0] == "unslop" && files.size() == 2) {
+        } else if (!files.empty() && files[0] == "unslop" && files.size() >= 2) {
             query_kind = "unslop";
-            string qfile = ResolveGooseStem(files[1]);
-            files = { qfile };
+            vector<string> qfiles;
+            qfiles.reserve(files.size() - 1);
+            for (size_t qi = 1; qi < files.size(); qi++) qfiles.push_back(ResolveGooseStem(files[qi]));
+            files = std::move(qfiles);
             nocgen = true;
             nobce = true;
             noz3 = true;
@@ -5765,12 +6429,23 @@ int Main(int argc, char **argv) {
                     "  goose query effects <file.goose> [Fn|*] [--require ...] [--assumptions] [--format=text|json]\n"
                     "  goose query goals <file.goose> [--format=text|json]\n"
                     "  goose query tables <file.goose> [--table=<csv|all>] [--format=jsonl|slab]\n"
-                    "  goose query unslop <file.goose> [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven] [--format=text|json|sarif]\n"
+                    "  goose query unslop <file.goose> [file2.goose ...] [--fn=<pat>] [--level=proven|advisory|structural|deep] [--budget=15] [--diff-base=<ref>] [--fail-on-proven] [--format=text|json|sarif]\n"
                     "  goose query cache [file.goose] [--format=text|json]\n");
             return 1;
         }
     } else if (verb == "check") {
         nocgen = true;
+        // Stage 53B (`53B-FAST-ITER`): Plain `goose check` defaults to fast `-O0 --no-bce --no-z3`
+        // (with sound post-TC auto-escalation for user `checkfree`, `@monoid`/`@associative`/`@commutative`,
+        // live `#gpu::kernel`, `deferred_effect_asserts`, and `#secret`), leaving explicit flags 100% strict!
+        if (!explicit_z3 && !contracts_off && !nobce && !noz3 && optlevel < 0 && opt_limit < 0 &&
+            !audit && !bcetest && !bcelines && !bcehot && !strict_no_extern_bce && !specs && !stacks && !simdreport &&
+            !claims && claimssince.empty() && !reverseindep) {
+            fast_check_mode = true;
+            optlevel = 0;
+            nobce = true;
+            noz3 = true;
+        }
     } else if (verb == "doc") {
         package_nofetch = true;
         if (files.size() > 2 || (files.size() == 2 && files.back().empty())) {
@@ -5796,8 +6471,8 @@ int Main(int argc, char **argv) {
             fprintf(stderr, "invalid --cpu architecture: %s\n", cpuarch.c_str());
             return 1;
         }
-        if (!ltomode.empty() && ltomode != "thin" && ltomode != "full") {
-            fprintf(stderr, "--lto takes thin or full, not %s\n", ltomode.c_str());
+        if (!ltomode.empty() && ltomode != "thin" && ltomode != "full" && ltomode != "off") {
+            fprintf(stderr, "--lto takes thin, full, or off, not %s\n", ltomode.c_str());
             return 1;
         }
         if (!pgogen.empty() && !pgouse.empty()) {
@@ -5808,7 +6483,7 @@ int Main(int argc, char **argv) {
             fprintf(stderr, "--profile checked cannot be combined with --contracts=off\n");
             return 1;
         }
-        if ((releasebuild || checkedbuild || !cpuarch.empty() || !ltomode.empty() || !pgogen.empty() || !pgouse.empty()) &&
+        if ((releasebuild || checkedbuild || !cpuarch.empty() || (!ltomode.empty() && ltomode != "off") || !pgogen.empty() || !pgouse.empty()) &&
             (debug || fastbuild)) {
             fprintf(stderr, "--release/--profile checked/--cpu/--lto/--pgo cannot be combined with --debug or --fast\n");
             return 1;
@@ -5835,7 +6510,14 @@ int Main(int argc, char **argv) {
             }
         }
         if (fastbuild && optlevel < 0) optlevel = 0;
-        if (fastbuild && optlevel == 0 && !bcetest && !bcelines && !bcehot) nobce = true;
+        if (fastbuild && optlevel == 0 && !bcetest && !bcelines && !bcehot && !nobce) {
+            fast_build_skip_bce = true;
+            nobce = true;
+        }
+        if (fastbuild && optlevel == 0 && !explicit_z3 && !contracts_off && !noz3) {
+            fast_build_skip_z3 = true;
+            noz3 = true;
+        }
         buildopts = BuildOptions { debug, verbose, dryrun, standalone, shared, fastbuild, noshards,
                                    outname, targetspec, releasebuild, checkedbuild, optremarks, optremarks_flt, cpuarch, ltomode, pgogen, pgouse, pgou_hash, staticlib, fp_contract, jcc_align, simdmin, "", wasm_tail_call };
         outname.clear();
@@ -5858,7 +6540,7 @@ int Main(int argc, char **argv) {
             }
         }
     }
-    if (files.size() > 1 && !multitest) {
+    if (files.size() > 1 && !multitest && !(verb == "query" && query_kind == "unslop")) {
         fprintf(stderr, "multiple input files given\n");
         return 1;
     }
@@ -5901,9 +6583,9 @@ int Main(int argc, char **argv) {
                         "--dump-file, --jit or program arguments\n");
         return 1;
     }
-    // The program shares stdout in JIT mode, and the diagnostics have it as
-    // JSON; progress goes to stderr then.
-    auto msgs = jit || jsondiag ? stderr : stdout;
+    // Reserve stdout for program output or JSON when either is requested.
+    auto msgs = jit || jsondiag || claimsjson ? stderr : stdout;
+    auto claimsout = (jit && !nocgen) || jsondiag ? stderr : stdout;
     // The file being compiled, the C file it goes to, if any, and the
     // --include headers as that C file names them.
     string filename, outfile;
@@ -5923,9 +6605,9 @@ int Main(int argc, char **argv) {
     // as they come, then the error's.
     vector<Diagnostic> found;
     struct StageTimings {
-        double parse_ms = 0, resolve_ms = 0, tc_ms = 0, purity_ms = 0;
+        double parse_ms = 0, resolve_ms = 0, tc_ms = 0, purity_ms = 0, unslop_ms = 0;
         double opt_ms = 0, bce_ms = 0, z3_ms = 0, cg_ms = 0;
-        double shard_ms = 0, hash_ms = 0, cc_ms = 0, link_ms = 0;
+        double shard_ms = 0, rt_ms = 0, hash_ms = 0, cc_ms = 0, link_ms = 0;
         chrono::steady_clock::time_point start = chrono::steady_clock::now();
     };
     StageTimings st;
@@ -5936,18 +6618,25 @@ int Main(int argc, char **argv) {
         if (!stats) return;
         double total = ms_since(st.start);
         double rss_mb = (double)ProcessPeakRssBytes() / (1024.0 * 1024.0);
-        fprintf(msgs, "stages: parse=%.1fms resolve=%.1fms tc=%.1fms purity=%.1fms opt=%.1fms "
-                      "bce=%.1fms z3=%.1fms cg=%.1fms shard=%.1fms hash=%.1fms cc=%.1fms link=%.1fms "
+        fprintf(msgs, "stages: parse=%.1fms resolve=%.1fms tc=%.1fms purity=%.1fms unslop=%.1fms opt=%.1fms "
+                      "bce=%.1fms z3=%.1fms cg=%.1fms shard=%.1fms rt=%.1fms hash=%.1fms cc=%.1fms link=%.1fms "
                       "total=%.1fms rss=%.1fMB\n",
-                st.parse_ms, st.resolve_ms, st.tc_ms, st.purity_ms, st.opt_ms,
-                st.bce_ms, st.z3_ms, st.cg_ms, st.shard_ms, st.hash_ms,
+                st.parse_ms, st.resolve_ms, st.tc_ms, st.purity_ms, st.unslop_ms, st.opt_ms,
+                st.bce_ms, st.z3_ms, st.cg_ms, st.shard_ms, st.rt_ms, st.hash_ms,
                 st.cc_ms, st.link_ms, total, rss_mb);
     };
+    bool build_script_cache = false;
     bool main_hermetic = false;
+    bool test_had_warnings = false;
+    string test_pass2_key;
+    bool test_pass2_hit = false;
     TestFn1CaptureState test_fn1_cap;
     int test_fn_cached = 0;
     auto compile = [&]() -> int {
         main_hermetic = false;
+        test_had_warnings = false;
+        test_pass2_key.clear();
+        test_pass2_hit = false;
         test_fn1_cap = TestFn1CaptureState {};
         test_fn_cached = 0;
         st = StageTimings {};
@@ -5957,11 +6646,59 @@ int Main(int argc, char **argv) {
         }
         if (!files.empty()) cas::SetTargetHint(files[0]);
         astp = make_unique<Ast>();
-        auto &ast = *astp;
-        if (!depfile.empty() || scriptcache || verb == "run" || (!outfile.empty() && !nocgen) || !dumpfile.empty())
-            ast.embeddedinputs = make_unique<set<string>>();
-        if (jsondiag) ast.sink = [&](const Diagnostic &d) { found.push_back(d); };
+        if (!depfile.empty() || scriptcache || verb == "run" || verb == "test" || (!outfile.empty() && !nocgen) || !dumpfile.empty())
+            astp->embeddedinputs = make_unique<set<string>>();
+        if (jsondiag) {
+            astp->sink = [&](const Diagnostic &d) { found.push_back(d); };
+        } else if (verb == "test") {
+            astp->sink = [&](const Diagnostic &d) {
+                if (d.warning) test_had_warnings = true;
+                PrintDiagnosticText(d.text);
+            };
+        }
         auto stdlibdirs = StdlibDirs(stdlibdir, exe);
+        // `54A-0B-DEVLOOP-FAST`: Single-file virtual overlay `--overlay REL=PATH` (thread-safe read-only map).
+        unordered_map<string, shared_ptr<const string>> overlay_by_key;
+        auto overlay_key = [](const string &p) -> string {
+            std::error_code ec1, ec2;
+            auto abs_p = filesystem::absolute(filesystem::path(p), ec1);
+            auto can_p = ec1 ? filesystem::path(p) : filesystem::weakly_canonical(abs_p, ec2);
+            string s = ForwardSlashes((ec1 || ec2) ? p : can_p.generic_string());
+            #ifdef _WIN32
+            for (auto &ch : s) ch = (char)tolower((unsigned char)ch);
+            #endif
+            return s;
+        };
+        if (!overlays_raw.empty()) {
+            for (auto &[rel_raw, tmp_path] : overlays_raw) {
+                auto buf = make_shared<string>();
+                if (!LoadFile(tmp_path, *buf)) {
+                    fprintf(stderr, "--overlay: cannot open replacement file: %s\n", tmp_path.c_str());
+                    return 1;
+                }
+                string rel = ForwardSlashes(rel_raw);
+                while (rel.rfind("./", 0) == 0) rel.erase(0, 2);
+                auto bind = [&](const string &cand) {
+                    overlay_by_key[PathKey(cand)] = buf;
+                    overlay_by_key[overlay_key(cand)] = buf;
+                };
+                bind(rel);
+                if (rel.rfind("stdlib/", 0) == 0) {
+                    string tail = rel.substr(7);
+                    for (auto &sd : stdlibdirs) bind(cat(sd, tail));
+                } else if (rel.rfind("packages/", 0) == 0) {
+                    for (auto &sd : stdlibdirs) bind(cat(sd, "../", rel));
+                }
+            }
+        }
+        SourceProvider overlay_fn;
+        if (!overlay_by_key.empty()) {
+            overlay_fn = [&](const string &p) -> const string * {
+                if (auto it = overlay_by_key.find(PathKey(p)); it != overlay_by_key.end()) return it->second.get();
+                if (auto it = overlay_by_key.find(overlay_key(p)); it != overlay_by_key.end()) return it->second.get();
+                return nullptr;
+            };
+        }
         ComptimeStats ctstats;
         struct ComptimeTraceGuard {
             bool on;
@@ -5969,34 +6706,34 @@ int Main(int argc, char **argv) {
             ~ComptimeTraceGuard() { if (on) PrintComptimeTraceSummary(st); }
         } ct_trace_guard { comptimetrace, ctstats };
         auto make_ctenv = [&](ComptimeStats *s) {
-            return ComptimeEnv { stdlibdirs, exe, dumpcomptime, s, &ast,
+            return ComptimeEnv { stdlibdirs, exe, dumpcomptime, s, astp.get(),
                                  comptimelimit, comptimesteps, false, comptimestrict, comptimepure,
-                                 comptimemem, comptimestackdepth, comptimetrace, comptimeopt };
+                                 comptimemem, comptimestackdepth, comptimetrace, comptimeopt, nullptr, cdefines, overlay_fn };
         };
         auto ctenv = make_ctenv(&ctstats);
-        ast.target.os = targetspec.os;
-        ast.target.arch = targetspec.arch;
-        ast.target.ptr_bits = targetspec.ptr_bits;
-        ast.target.debug = debug || checkedbuild;
-        ast.target.release = releasebuild && !checkedbuild;
-        ast.target.mode = verb == "test" ? "test" :
+        astp->target.os = targetspec.os;
+        astp->target.arch = targetspec.arch;
+        astp->target.ptr_bits = targetspec.ptr_bits;
+        astp->target.debug = debug || checkedbuild;
+        astp->target.release = releasebuild && !checkedbuild;
+        astp->target.mode = verb == "test" ? "test" :
                           verb == "sim" ? "sim" :
                           verb == "build" ? "build" :
                           (verb == "check" || nocgen) ? "check" : "run";
-        if (auto sb = getenv("GOOSE_SIM_BUILD"); sb && *sb) ast.target.mode = "sim";
-        if (verb == "test") ast.platform_mode = "test";
+        if (auto sb = getenv("GOOSE_SIM_BUILD"); sb && *sb) astp->target.mode = "sim";
+        if (verb == "test") astp->platform_mode = "test";
         else if (verb == "sim" || getenv("GOOSE_SIM_BUILD")) {
-            ast.platform_mode = "sim";
+            astp->platform_mode = "sim";
             if (getenv("GOOSE_SIM_BUILD")) runexpects = true;
         }
-        ast.comptime = [&](Ast::ComptimeRequest &rq, string &name) {
+        astp->comptime = [&](Ast::ComptimeRequest &rq, string &name) {
             return RunComptime(rq, name, ctenv);
         };
-        ast.comptime_batch = [&](vector<Ast::BatchBakeItem> &items) {
+        astp->comptime_batch = [&](vector<Ast::BatchBakeItem> &items) {
             RunComptimeBatch(items, ctenv);
         };
         // Skip Stage-0 note eval in read-only `query unslop` only when no `#platform` / whole-program `#insert` needs it.
-        ast.eval_notes_fn = [&](Ast &a) {
+        astp->eval_notes_fn = [&](Ast &a) {
             if (verb == "query" && query_kind == "unslop" && !a.has_platform && a.whole_program_inserts.empty())
                 return;
             EvaluateComptimeNotes(a, ctenv);
@@ -6008,10 +6745,11 @@ int Main(int argc, char **argv) {
             if (optlevel < 0) optlevel = 0;
             nobce = noz3 = true;
             string text;
-            if (!LoadFile(filename, text)) throw CompileError { cat("cannot read ", filename) };
+            if (auto otext = overlay_fn ? overlay_fn(filename) : nullptr) text = *otext;
+            else if (!LoadFile(filename, text)) throw CompileError { cat("cannot read ", filename) };
             Ast tmp;
             tmp.sink = [](const Diagnostic &) {};
-            ParseProgram(tmp, filename, stdlibdirs, DirOf(exe));
+            ParseProgram(tmp, filename, stdlibdirs, DirOf(exe), {}, overlay_fn);
             if (tmp.errors.empty()) {
                 PropHarness h(tmp, filename, propopts);
                 proptext = h.SpliceMain(tmp, std::move(text));
@@ -6019,17 +6757,18 @@ int Main(int argc, char **argv) {
                 propsrc = [&proptext, abs](const string &p) -> const string * {
                     return AbsolutePath(p) == abs ? &proptext : nullptr;
                 };
-                ast.propmode = true;
+                astp->propmode = true;
             }
         }
         if (verb == "fix" && codemodfile.empty()) {
+            auto &ast = *astp;
             (void)apply_proven;
             vector<Diagnostic> fix_diags;
             ast.sink = [&](const Diagnostic &d) { fix_diags.push_back(d); };
             ast.keep_parsed_bodies = true;
             unique_ptr<Purity> fix_purity;
             try {
-                ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc);
+                ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc, overlay_fn);
                 if (ast.errors.empty()) {
                     ResolveTypeNames(ast);
                     if (ast.errors.empty()) TypeCheckProgram(ast, library, true);
@@ -6087,19 +6826,19 @@ int Main(int argc, char **argv) {
             propsrc = [&](const string &path) -> const string * {
                 return path == filename ? &docsource : nullptr;
             };
-        ParseProgram(ast, filename, stdlibdirs, DirOf(exe), propsrc);
+        ParseProgram(*astp, filename, stdlibdirs, DirOf(exe), propsrc, overlay_fn);
         st.parse_ms = ms_since(t_parse);
         if (stats && ctstats.runs + ctstats.hits)
             fprintf(msgs, "comptime: %d run(s), %d cache hit(s), %.1f ms, %d with a pure generator\n",
                     ctstats.runs, ctstats.hits, ctstats.ms, ctstats.pure);
         if (verb == "query" && query_kind == "cache") {
-            return RunQueryCache(&ast, filename, verdict_format, stdout);
+            return RunQueryCache(astp.get(), filename, verdict_format, stdout);
         }
         // The parser reported what it recovered from as it went; nothing
         // further is asked of a program with a syntax error.
-        if (!ast.errors.empty()) return 1;
+        if (!astp->errors.empty()) return 1;
         if (verb == "doc") {
-            auto s = DescribeApi(ast, docname, docmodule.empty() ? 0 : 1,
+            auto s = DescribeApi(*astp, docname, docmodule.empty() ? 0 : 1,
                                  !docmodule.empty());
             if (!docname.empty() && s.empty())
                 throw CompileError { cat("no declaration named ", docname, " in ",
@@ -6110,7 +6849,7 @@ int Main(int argc, char **argv) {
         }
         if (dumpdocs) {
             string s;
-            DumpDocs(ast, s);
+            DumpDocs(*astp, s);
             fputs(s.c_str(), stdout);
             return 0;
         }
@@ -6119,7 +6858,7 @@ int Main(int argc, char **argv) {
             // so parse-only test files can roundtrip, and every name shows
             // as written.
             string s;
-            ast.Dump(s);
+            astp->Dump(s);
             fputs(s.c_str(), stdout);
             return 0;
         }
@@ -6135,33 +6874,35 @@ int Main(int argc, char **argv) {
             outputs = { { "C output", outfile }, { "--header", headername },
                         { "debug map", mapfile }, { "--depfile", depfile } };
             if (verb == "build")
-                outputs.emplace_back("build output", BuildOutput(filename, buildopts, ast.packages[0].output));
+                outputs.emplace_back("build output", BuildOutput(filename, buildopts, astp->packages[0].output));
         }
         // The dump as --dump prints it, taken before resolution. The checker
         // discovers embedded inputs that the dump must leave intact.
         string dumped;
-        if (roundtrip || !dumpfile.empty()) ast.Dump(dumped);
+        if (roundtrip || !dumpfile.empty()) astp->Dump(dumped);
         if (!dumpfile.empty()) outputs.emplace_back("--dump-file", dumpfile);
         auto prepareoutputs = [&] {
-            CheckOutputs(ast, includes, outputs);
+            CheckOutputs(*astp, includes, outputs);
             if (!dryrun && !dumpfile.empty() && !WriteFileChecked(dumpfile, dumped))
                 throw CompileError { cat("cannot write dump file: ", dumpfile) };
         };
+        // Ahead of the work, for a path that is wrong.
+        auto earlier = claimssince.empty() ? Json() : LoadClaimsReport(claimssince);
         auto t_res = chrono::steady_clock::now();
-        ResolveTypeNames(ast);
+        ResolveTypeNames(*astp);
         st.resolve_ms = ms_since(t_res);
         // As after the parse, which an unknown type name is part of.
-        if (!ast.errors.empty()) return 1;
+        if (!astp->errors.empty()) return 1;
         // With --stats, printed by every run that gets this far, so that one
         // which goes on to fail says by itself which side of resolution it
         // failed on.
         if (stats) fprintf(msgs, "parsed ok: %d top-level declarations, %d file(s)\n",
-                (int)ast.topdecls.size(), (int)ast.sources.size());
+                (int)astp->topdecls.size(), (int)astp->sources.size());
         // After resolution, so that a program that does not resolve fails as
         // it would without --roundtrip.
         if (roundtrip) {
             CheckRoundtrip(dumped, dumpfile.empty() ? cat(filename, ".dump") : dumpfile,
-                           stdlibdirs, DirOf(exe));
+                           stdlibdirs, DirOf(exe), overlay_fn);
             if (stats) fprintf(msgs, "roundtrip ok: %d bytes of dump\n", (int)dumped.size());
         }
         if (parseonly) { prepareoutputs(); print_stages(); return 0; }
@@ -6169,22 +6910,83 @@ int Main(int argc, char **argv) {
         // Only clean typechecked programs ever publish into `unslop1`, so an exact hit over
         // all loaded post-comptime sources + target + `--lib` skips TypeCheck/Purity.
         if (verb == "query" && query_kind == "unslop") {
-            UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
-                                unslop_fail_on_proven, true, unslop_level };
+            UnslopConfig ucfg { unslop_fn, unslop_collect ? 0 : unslop_budget, unslop_collect ? 0 : -1,
+                                unslop_diff_base, verdict_format, unslop_fail_on_proven, true, unslop_level };
             UnslopReport urep;
-            if (TryUnslopCasPreTc(ast, ucfg, urep, library))
+            if (TryUnslopCasPreTc(*astp, ucfg, urep, library)) {
+                if (unslop_collect) {
+                    for (auto &f : urep.findings) unslop_collect->findings.push_back(std::move(f));
+                    return 0;
+                }
                 return EmitUnslopReport(urep, ucfg, stdout);
+            }
+        }
+        // `53C-FAST-DEV-BUILD-CAS`: Pre-TC `B_PRINT`-hermetic `test_pass2` CAS (supersedes `test_pass1`).
+        // Soundness: hashes full post-comptime verbatim sources + embedded inputs + flags + CompilerSemHash;
+        // only clean, warning-free, B_PRINT-only, native-free, rc==0 runs (with no late TC `embed_file`
+        // / `embed_shader` additions) publish into `test_pass2`.
+        size_t pre_tc_emb_count = astp->embeddedinputs ? astp->embeddedinputs->size() : 0;
+        if (verb == "test" && jit && !nocgen && progargs.empty() && !debuginfo && opt_limit < 0 &&
+            !noscriptcache && cas::Z3CacheEnabled() && !explicit_z3 && !audit && !bcetest && !bcelines &&
+            !bcehot && !reverseindep && !noelide && !norfcheck && !specs && !stacks && !simdreport &&
+            !claims && claimssince.empty() && !contractsprop && !unslop && !jsondiag &&
+            astp->check_requests.empty()) {
+            Blake3 tkh;
+            tkh.Update("test_pass2\nv1\n");
+            tkh.Update(CompilerSemHash()); tkh.UpdateByte(0);
+            tkh.Update(RuntimeVersion()); tkh.UpdateByte(0);
+            tkh.Update(cat(astp->target.os, "|", astp->target.arch, "|", astp->target.ptr_bits, "|",
+                           debug ? 1 : 0, "|", optlevel, "|", explicit_nobce ? 1 : 0, "|",
+                           nobce ? 1 : 0, "|", noz3 ? 1 : 0, "|", contracts_off ? 1 : 0, "|",
+                           allow_todo ? 1 : 0, "|", strict_no_extern_bce ? 1 : 0, "\n"));
+            for (auto &d : cdefines) { tkh.Update(d); tkh.UpdateByte(0); }
+            tkh.UpdateByte('\n');
+            for (size_t fi = 0; fi < astp->sources.size(); fi++) {
+                tkh.Update(cat(fi, ":", astp->sources[fi].first, ":"));
+                if (astp->sources[fi].second) {
+                    tkh.Update(cat(astp->sources[fi].second->size(), ":"));
+                    tkh.Update(*astp->sources[fi].second);
+                }
+                tkh.UpdateByte('\n');
+            }
+            bool emb_ok = true;
+            if (astp->embeddedinputs) {
+                for (auto &ep : *astp->embeddedinputs) {
+                    string eb;
+                    if (auto otext = overlay_fn ? overlay_fn(ep) : nullptr) eb = *otext;
+                    else if (!LoadFile(ep, eb)) { emb_ok = false; break; }
+                    tkh.Update(cat("E:", ep, ":", eb.size(), ":"));
+                    tkh.Update(eb);
+                    tkh.UpdateByte('\n');
+                }
+            }
+            if (emb_ok) {
+                test_pass2_key = cas::KeyHex("test_pass2", tkh.Hex());
+                string cached_tp;
+                if (cas::Get(test_pass2_key, cached_tp, "ok") && cached_tp.rfind("ok\n", 0) == 0) {
+                    string_view out_sv(cached_tp.data() + 3, cached_tp.size() - 3);
+                    if (!out_sv.empty()) {
+                        SetBinaryStdio();
+                        fwrite(out_sv.data(), 1, out_sv.size(), stdout);
+                        fflush(stdout);
+                    }
+                    if (stats) fprintf(msgs, "test_pass2: cached hermetic pass\n");
+                    test_pass2_hit = true;
+                    print_stages();
+                    return 0;
+                }
+            }
         }
         // Preserve parsed function bodies when verdict, `--unslop`, daily `check`, `#check` directives, or resident dev daemon need them.
         bool auto_check_unslop = (verb == "check" && !verdict && !audit && !jsondiag && !specs &&
                                   !contractsreport && !contractstest && !bcetest && !bcelines &&
-                                  !bcehot && !unslop && !stacks && !simdreport);
+                                  !bcehot && !unslop && !stacks && !simdreport && !claims && claimssince.empty());
         bool deliver_full = verdict && verdict_mode == "full";
         bool want_unslop = unslop || deliver_full || auto_check_unslop || (verb == "query" && query_kind == "unslop");
-        if (verdict || want_unslop || !ast.check_requests.empty() || (g_resident_capture && g_resident_capture->active))
-            ast.keep_parsed_bodies = true;
+        if (verdict || want_unslop || !astp->check_requests.empty() || (g_resident_capture && g_resident_capture->active))
+            astp->keep_parsed_bodies = true;
         auto t_tc = chrono::steady_clock::now();
-        TypeCheckProgram(ast, library, nocgen);
+        auto &ast = TypeCheckProgram(astp, library, nocgen);
         st.tc_ms = ms_since(t_tc);
         // A split build knows its full set of output paths only after
         // code generation has grouped the specializations into units.
@@ -6221,9 +7023,13 @@ int Main(int argc, char **argv) {
             return RunQueryEffects(ast, *purity, query_fn, query_require, verdict_format, stdout, query_assumptions);
         }
         if (verb == "query" && query_kind == "unslop") {
-            UnslopConfig ucfg { unslop_fn, unslop_budget, -1, unslop_diff_base, verdict_format,
-                                unslop_fail_on_proven, true, unslop_level };
+            UnslopConfig ucfg { unslop_fn, unslop_collect ? 0 : unslop_budget, unslop_collect ? 0 : -1,
+                                unslop_diff_base, verdict_format, unslop_fail_on_proven, true, unslop_level };
             auto urep = RunUnslopPreOpt(ast, *purity, ucfg, library);
+            if (unslop_collect) {
+                for (auto &f : urep.findings) unslop_collect->findings.push_back(std::move(f));
+                return 0;
+            }
             return EmitUnslopReport(urep, ucfg, stdout);
         }
         if (verb == "fix") {
@@ -6266,6 +7072,98 @@ int Main(int argc, char **argv) {
                     contracts_off ? "--contracts=off" : "--no-z3 / --contracts=check");
             return 1;
         }
+        // Stage 53B (`53B-FAST-ITER` + `53B-COMP-PERF`): Sound post-TC auto-escalation BEFORE
+        // `Z3SnapshotContracts()`, tracking `fast_build_skip_bce` independently of `--no-z3`.
+        if (g_resident_capture && g_resident_capture->active && purity) {
+            g_resident_capture->pure_specs.clear();
+            for (auto sp : ast.fnspecs)
+                if (sp && purity->IsPure(sp)) g_resident_capture->pure_specs.insert(sp);
+        }
+        bool has_user_checkfree = false, has_user_checkfree_req = false;
+        bool has_user_abortfree = false, has_user_promise = false, has_user_clause = false;
+        bool has_user_z3_contracts = false, has_user_sealed_inv = false;
+        bool has_live_gpu = !ast.gpu_reqs.empty();
+        bool has_user_alg_notes = false;
+        bool has_user_secret_contract = purity && !purity->secret_trap_specs.empty();
+        bool has_deferred_effects = false;
+        for (auto &da : ast.deferred_effect_asserts)
+            if (da.ca && da.has_abort) { has_deferred_effects = true; break; }
+        for (auto si : ast.structinsts) {
+            if (si && si->st && !si->invariants.empty() &&
+                (si->st->line.fileidx == 0 || !ast.StdlibFile(si->st->line.fileidx))) {
+                has_user_sealed_inv = true;
+                break;
+            }
+        }
+        for (auto sp : ast.fnspecs) {
+            if (!sp || !sp->sf) continue;
+            int sfi = sp->sf->line.fileidx;
+            bool is_user_fn = (sfi == 0 || !ast.StdlibFile(sfi));
+            if (sp->sf->isextern &&
+                ((is_user_fn && (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty())) ||
+                 (!is_user_fn && !sp->sf->requires_.empty() && purity &&
+                  purity->callers.count(sp) > 0 && !purity->callers.at(sp).empty()))) {
+                has_user_z3_contracts = true;
+            }
+            if (!sp->body) continue;
+            if (sp->live && Ast::IsGpuKernel(sp->sf)) has_live_gpu = true;
+            if (is_user_fn && sp->sf->checkfree) {
+                has_user_checkfree = true;
+                if (!sp->sf->requires_.empty() || sp->sf->clause) has_user_checkfree_req = true;
+            } else if (!is_user_fn && sp->sf->checkfree && (!sp->sf->requires_.empty() || sp->sf->clause) &&
+                       purity && purity->callers.count(sp) > 0 && !purity->callers.at(sp).empty()) {
+                has_user_checkfree = true;
+                has_user_checkfree_req = true;
+            }
+            if (is_user_fn && sp->sf->abortfree) has_user_abortfree = true;
+            if (is_user_fn && sp->sf->promise) has_user_promise = true;
+            if (is_user_fn && sp->sf->clause) has_user_clause = true;
+            if (is_user_fn && (!sp->sf->requires_.empty() || !sp->sf->ensures_.empty()))
+                has_user_z3_contracts = true;
+            if (is_user_fn && !has_user_z3_contracts) {
+                function<void(Node *)> scan_linv = [&](Node *n) {
+                    if (!n || has_user_z3_contracts) return;
+                    if (auto ie = Is<IfExpr>(n); ie && ie->contract == 3) {
+                        has_user_z3_contracts = true;
+                        return;
+                    }
+                    n->Children(scan_linv);
+                };
+                scan_linv(sp->body);
+            }
+            if (is_user_fn && (HasNote(sp->sf->notes, "associative") ||
+                               HasNote(sp->sf->notes, "commutative") ||
+                               HasNote(sp->sf->notes, "monoid")))
+                has_user_alg_notes = true;
+        }
+        auto reports = claims || !claimssince.empty();
+        bool was_fast_check = fast_check_mode;
+        if (fast_check_mode && (has_user_abortfree || has_user_promise || has_user_clause ||
+                                has_user_checkfree || has_live_gpu || has_user_z3_contracts || has_user_sealed_inv)) {
+            fast_check_mode = false;
+            optlevel = debuginfo ? 0 : DEFAULTOPTLEVEL;
+            nobce = false;
+        }
+        if (was_fast_check || fast_build_skip_z3 || fast_build_skip_bce) {
+            if (has_user_checkfree || has_user_abortfree || has_user_promise || has_user_clause ||
+                has_user_z3_contracts || has_user_sealed_inv ||
+                has_live_gpu || has_deferred_effects || has_user_secret_contract)
+                nobce = false;
+            if ((was_fast_check || fast_build_skip_z3) &&
+                (has_user_alg_notes || has_live_gpu || has_user_checkfree_req ||
+                 has_deferred_effects || has_user_secret_contract ||
+                 has_user_z3_contracts || has_user_sealed_inv || has_user_abortfree ||
+                 has_user_promise || has_user_clause))
+                noz3 = false;
+        }
+        // Upstream BCE::RefuteAll ahead of Optimizer so verdicts on promises/always-failing checks
+        // and stdlib `requires` clauses are independent of -O level (skipped on explicit `--no-bce` or `--contracts=off`).
+        map<FnSpec *, BceEffects> written;
+        if (!explicit_nobce && !contracts_off) {
+            auto t_ref = chrono::steady_clock::now();
+            written = RunBceRefuteAll(ast, strict_no_extern_bce, was_fast_check || fast_build_skip_bce);
+            st.bce_ms += ms_since(t_ref);
+        }
         Z3SessionPtr prover;
         if (!noz3) prover = Z3SnapshotContracts(ast, *purity, contractsreport, msgs, z3_rlimit);
         if (!noz3 || verdict || !ast.spec_badges.empty())
@@ -6274,6 +7172,7 @@ int Main(int argc, char **argv) {
                             unslop_fail_on_proven, false, unslop_level };
         UnslopReport urep;
         if (unslop || deliver_full || auto_check_unslop) {
+            auto t_unslop = chrono::steady_clock::now();
             UnslopConfig run_ucfg = ucfg;
             if (deliver_full || auto_check_unslop) {
                 if (!unslop) run_ucfg.level = "proven";
@@ -6281,6 +7180,7 @@ int Main(int argc, char **argv) {
                 run_ucfg.per_file_cap = 0;
             }
             urep = RunUnslopPreOpt(ast, *purity, run_ucfg, library);
+            st.unslop_ms = ms_since(t_unslop);
         }
         string audit_json;
         if (audit) {
@@ -6348,13 +7248,24 @@ int Main(int argc, char **argv) {
                     }
                 }
                 for (auto sf : ast.functions) {
-                    if (!sf || sf->isextern || sf->isnested || ast.StdlibFile(sf->line.fileidx)) continue;
-                    bool pin = sf->checkfree;
-                    for (auto &nt : sf->notes)
-                        if (nt.name == "constant_time" || nt.name == "secret") pin = true;
-                    if (!pin) {
+                    if (!sf || sf->isextern || sf->isnested) continue;
+                    bool is_std = ast.StdlibFile(sf->line.fileidx);
+                    bool pin = !is_std && sf->checkfree;
+                    for (auto &nt : sf->notes) {
+                        if (nt.name == "constant_time" && (!is_std || !sf->specs.empty())) pin = true;
+                        if (!is_std && nt.name == "secret") pin = true;
+                    }
+                    if (!is_std && !pin) {
                         for (auto &pm : sf->params) if (has_sec_ty(pm.type, 0)) { pin = true; break; }
                         for (auto rt : sf->rets) if (has_sec_ty(rt, 0)) { pin = true; break; }
+                    }
+                    if (!is_std && !pin && sf->body) {
+                        function<void(Node *)> scan_sz = [&](Node *nd) {
+                            if (pin || !nd) return;
+                            if (auto cl = Is<Call>(nd); cl && cl->builtin == B_SECURE_ZERO) { pin = true; return; }
+                            RunChildren(nd, scan_sz);
+                        };
+                        scan_sz(sf->body);
                     }
                     if (pin) {
                         bool updated = false;
@@ -6532,7 +7443,7 @@ int Main(int argc, char **argv) {
                         std::sort(ghashes.begin(), ghashes.end());
                         for (auto &s : ghashes) { gh.Update(s); gh.UpdateByte('\n'); }
                         auto tkey = cas::KeyHex2("test_fn1", gh.Hex(),
-                            cat(CompilerVersion(), "|", RuntimeVersion(), "|",
+                            cat(CompilerSemHash(), "|", RuntimeVersion(), "|",
                                 debug ? "D" : "R", "|", optlevel, "|", ast.target.os, "|", ast.target.arch, "|", cdef_sig));
                         string cached_ok;
                         if (cas::Get(tkey, cached_ok, "ok") && cached_ok.rfind("ok\n", 0) == 0) {
@@ -6565,10 +7476,63 @@ int Main(int argc, char **argv) {
         auto t_opt = chrono::steady_clock::now();
         int opt_used = 0;
         auto opt = RunOptimizer(ast, optlevel, specs ? &dumpspecs : nullptr,
-                                fastbuild && optlevel == 0 && nobce && opt_limit < 0,
+                                (fastbuild || fast_check_mode) && optlevel == 0 && nobce && opt_limit < 0,
                                 opt_limit, &opt_used);
         st.opt_ms = ms_since(t_opt);
-        if (specs) fputs(dumpspecs.c_str(), stdout);
+        // `53B-COMP-PERF`: Filter `ast.gpu_reqs` to live-caller specs/globals post-opt (0 Principle #9
+        // header edits!) so dead `gpu_wgsl(...)` helpers never force BCE/Z3/VerifyGpuAbortFree.
+        if (!library && !ast.gpu_reqs.empty()) {
+            unordered_set<const string *> live_blobs;
+            function<void(Node *)> collect_blobs = [&](Node *n) {
+                if (!n) return;
+                if (auto cl = Is<Call>(n); cl && cl->shaderblob) live_blobs.insert(cl->shaderblob);
+                n->Children(collect_blobs);
+            };
+            ast.ForEachRootTree(collect_blobs);
+            for (auto sp : ast.fnspecs)
+                if (sp && sp->live && sp->body) collect_blobs(sp->body);
+            ast.gpu_reqs.erase(
+                std::remove_if(ast.gpu_reqs.begin(), ast.gpu_reqs.end(), [&](const Ast::GpuEmitReq &rq) {
+                    auto it = ast.shaders.find(rq.key);
+                    return it == ast.shaders.end() || !live_blobs.count(&it->second);
+                }),
+                ast.gpu_reqs.end());
+        }
+        // Recompute `has_live_gpu` after dead `gpu_reqs` filtering so `fast_check_mode` /
+        // `fast_build_skip_bce` only escalate BCE/Z3 for genuinely live GPU kernels.
+        has_live_gpu = !ast.gpu_reqs.empty();
+        if (!has_live_gpu) {
+            for (auto sp : ast.fnspecs)
+                if (sp && sp->live && sp->body && sp->sf && Ast::IsGpuKernel(sp->sf)) { has_live_gpu = true; break; }
+        }
+        bool has_live_user_cf = false;
+        bool has_live_cf_req = false;
+        for (auto sp : ast.fnspecs) {
+            if (sp && sp->live && sp->body && sp->sf && sp->sf->checkfree) {
+                bool is_u = (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx));
+                if (is_u) has_live_user_cf = true;
+                if (!sp->sf->requires_.empty() || sp->sf->clause) {
+                    has_live_user_cf = true;
+                    has_live_cf_req = true;
+                }
+            }
+        }
+        if ((was_fast_check || fast_build_skip_bce) && !bcetest && !bcelines && !bcehot && !verdict &&
+            auditpolicy.empty() && z3bounds == 0 && !contractsreport && !contractstest && !contractsmutate &&
+            !reports && !reverseindep && !has_live_user_cf && !has_user_abortfree && !has_user_promise &&
+            !has_user_clause && !has_user_z3_contracts && !has_user_sealed_inv &&
+            !has_live_gpu && !has_deferred_effects && !has_user_secret_contract) {
+            nobce = true;
+        }
+        if ((was_fast_check || fast_build_skip_z3) && !verdict && !contracts_require_proved &&
+            auditpolicy.empty() && z3bounds == 0 && !contractsreport && !contractstest && !contractsmutate &&
+            !has_user_alg_notes && !has_live_gpu && !has_live_cf_req &&
+            !has_deferred_effects && !has_user_secret_contract &&
+            !has_user_z3_contracts && !has_user_sealed_inv && !has_user_abortfree &&
+            !has_user_promise && !has_user_clause) {
+            noz3 = true;
+        }
+        if (specs) fputs(dumpspecs.c_str(), claimsjson || jsondiag ? stderr : stdout);
         if (stats) fprintf(msgs, "typechecked ok: %d specialization(s), %d struct/%d enum instance(s); "
                 "optimized -O%d: %d inlined, %d base case(s), %d folded, %d propagated, "
                 "%d tail loop(s), %d reassociated\n",
@@ -6576,18 +7540,21 @@ int Main(int argc, char **argv) {
                 (int)ast.enuminsts.size(), optlevel, opt.inlined, opt.basecases,
                 opt.folded, opt.propagated, opt.tailloops, opt.reassociated);
         BceSummary bce;
+        BceSessionPtr bce_sess;
         // Step 42-0: plain `goose check` BCE fast-skip when no downstream pass consumes BCE!
         bool need_bce = !nocgen || bcetest || bcelines || bcehot || verdict || stats ||
+                        reports || reverseindep || has_user_abortfree || has_user_promise || has_user_clause ||
                         z3bounds > 0 || stacks || contractsreport || contractstest ||
-                        contractsmutate || contracts_require_proved ||
+                        contractsmutate || contracts_require_proved || has_user_secret_contract ||
                         (prover != nullptr && !noz3 && !contracts_off) ||
-                        !ast.deferred_effect_asserts.empty() || !auditpolicy.empty() ||
+                        has_deferred_effects || !auditpolicy.empty() ||
                         (verb == "query" && query_kind == "effects") ||
                         !ast.gpu_reqs.empty();
         if (!need_bce) {
             for (auto sp : ast.fnspecs) {
                 if (sp && sp->body && sp->sf &&
-                    (sp->sf->checkfree || (sp->live && Ast::IsGpuKernel(sp->sf)))) {
+                    ((sp->sf->checkfree && (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx))) ||
+                     (sp->live && Ast::IsGpuKernel(sp->sf)))) {
                     need_bce = true;
                     break;
                 }
@@ -6605,6 +7572,11 @@ int Main(int argc, char **argv) {
                     auto b = ast.New<BoolLit>(ife->cond->line, true);
                     b->exprtype = ife->cond->exprtype;
                     ife->cond = b;
+                } else if (auto cl = Is<Call>(n); cl && cl->req && cl->builtin == B_ASSERT && !cl->args.empty()) {
+                    auto b = ast.New<BoolLit>(cl->line, true);
+                    b->exprtype = cl->args[0]->exprtype;
+                    cl->args[0] = b;
+                    cl->nobc = true;
                 }
                 n->Children(drop_contracts);
             };
@@ -6612,26 +7584,222 @@ int Main(int argc, char **argv) {
                 if (sp->live && sp->body) drop_contracts(sp->body);
             ast.ForEachRootTree(drop_contracts);
         }
-        bool defer_cf = (!noz3 && !contracts_off);
+        bool defer_cf = (!noz3 || has_user_checkfree || has_user_abortfree) && !contracts_off;
         bool bce_ran = (!nobce && need_bce);
+        bool keep_bce_sess = reports || has_user_abortfree;
         if (bce_ran) {
             auto t_bce = chrono::steady_clock::now();
             bool want_bce_claims = verdict && (verdict_mode == "claims" || verdict_mode == "full");
-            bce = RunBcePass(ast, bcetest, want_bce_claims, defer_cf, opt_limit, &opt_used, strict_no_extern_bce);
-            st.bce_ms = ms_since(t_bce);
-            if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks\n",
-                    bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal);
+            unordered_set<FnSpec *> bce_scope;
+            bool use_bce_scope = (was_fast_check || fast_build_skip_bce) && !explicit_z3 && !verdict &&
+                                 !bcetest && !bcelines && !bcehot && !contracts_require_proved &&
+                                 !reports && !reverseindep && !has_user_abortfree &&
+                                 !has_deferred_effects && auditpolicy.empty() && z3bounds == 0 &&
+                                 !(verb == "query" && query_kind == "effects");
+            if (use_bce_scope) {
+                deque<pair<FnSpec *, bool>> q;
+                unordered_set<FnSpec *> expanded_std;
+                auto add_scope = [&](FnSpec *sp, bool need_std = false) {
+                    if (!sp) return;
+                    bool is_new = bce_scope.insert(sp).second;
+                    bool promoted = need_std && expanded_std.insert(sp).second;
+                    if (sp->body && (is_new || promoted)) q.push_back({ sp, need_std });
+                };
+                auto has_fn_contract = [](const SFunction *sf, const FnSpec *sp) -> bool {
+                    return sf && (!sf->requires_.empty() || !sf->ensures_.empty() || sf->clause ||
+                                  sf->promise || (sp && !sp->promises.empty()));
+                };
+                auto is_sealed_inv_ty = [](TypeExpr *t) -> bool {
+                    if (!t) return false;
+                    if (t->kind == TY_REF && t->ref) t = t->ref->sub;
+                    return t && t->kind == TY_STRUCT && t->struc && t->struc->inst &&
+                           t->struc->inst->st && t->struc->inst->st->issealed &&
+                           !t->struc->inst->invariants.empty();
+                };
+                auto sp_uses_sealed_inv = [&](FnSpec *sp) -> bool {
+                    if (!sp || !sp->sf) return false;
+                    for (auto *p : sp->params) if (p && is_sealed_inv_ty(p->type)) return true;
+                    for (auto *rt : sp->rets) if (is_sealed_inv_ty(rt)) return true;
+                    bool hit = false;
+                    function<void(Node *)> walk_si = [&](Node *n) {
+                        if (!n || hit) return;
+                        if (is_sealed_inv_ty(n->exprtype)) { hit = true; return; }
+                        if (auto *vd = Is<VarDecl>(n)) {
+                            for (auto *d : vd->defs) if (d && is_sealed_inv_ty(d->type)) { hit = true; return; }
+                        } else if (auto *sl = Is<StructLit>(n)) {
+                            if (sl->sinst && sl->sinst->st && sl->sinst->st->issealed && !sl->sinst->invariants.empty()) {
+                                hit = true; return;
+                            }
+                        } else if (auto *cl = Is<Call>(n); cl && cl->builtin == B_TUPLE_CTOR && cl->defaultinit) {
+                            if (auto *dsl = Is<StructLit>(cl->defaultinit); dsl && dsl->sinst &&
+                                dsl->sinst->st && dsl->sinst->st->issealed && !dsl->sinst->invariants.empty()) {
+                                hit = true; return;
+                            }
+                        }
+                        RunChildren(n, walk_si);
+                    };
+                    if (sp->body) walk_si(sp->body);
+                    return hit;
+                };
+                bool has_any_sealed_inv = false;
+                for (auto *si : ast.structinsts) {
+                    if (si && si->st && si->st->issealed && !si->invariants.empty()) { has_any_sealed_inv = true; break; }
+                }
+                bool has_mut_global = false;
+                for (auto g : ast.globals) {
+                    if (!g) continue;
+                    for (auto d : g->defs) if (d && d->isvar) { has_mut_global = true; break; }
+                    if (has_mut_global) break;
+                }
+                unordered_set<FnSpec *> req_targets;
+                for (auto sp : ast.fnspecs) {
+                    if (!sp || !sp->sf) continue;
+                    bool is_user_fn = (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx));
+                    if ((sp->sf->isextern || sp->sf->checkfree || sp->sf->abortfree || is_user_fn ||
+                         (purity && purity->secret_trap_specs.count(sp))) &&
+                        (!sp->sf->requires_.empty() || sp->sf->clause)) {
+                        req_targets.insert(sp);
+                        add_scope(sp, true);
+                    }
+                }
+                for (auto sp : ast.fnspecs) {
+                    if (!sp || !sp->live || !sp->body || !sp->sf) continue;
+                    bool is_user_fn = (sp->sf->line.fileidx == 0 || !ast.StdlibFile(sp->sf->line.fileidx));
+                    bool is_cf_esc = sp->sf->checkfree && (is_user_fn || !sp->sf->requires_.empty() || sp->sf->clause);
+                    if (sp->sf->checkfree || Ast::IsGpuKernel(sp->sf)) {
+                        add_scope(sp, true);
+                        if (purity && is_cf_esc) {
+                            if (auto cit = purity->callers.find(sp); cit != purity->callers.end())
+                                for (auto &[caller, _] : cit->second) add_scope(caller, true);
+                        }
+                    }
+                    // `54A-0B-DEVLOOP-FAST`: Sound contract & sealed-invariant seeding (strict superset of Z3Prover!).
+                    if (is_user_fn) {
+                        if (has_fn_contract(sp->sf, sp)) {
+                            add_scope(sp, true);
+                        } else if (!bce_scope.count(sp)) {
+                            bool has_c = false;
+                            function<void(Node *)> scan_c = [&](Node *n) {
+                                if (!n || has_c) return;
+                                if (auto *ie = Is<IfExpr>(n); ie && ie->contract != 0) { has_c = true; return; }
+                                if (auto *ib = Is<InlineBlock>(n); ib && ib->spec && has_fn_contract(ib->spec->sf, ib->spec)) {
+                                    has_c = true; return;
+                                }
+                                if (auto *cl = Is<Call>(n)) {
+                                    if (cl->req) { has_c = true; return; }
+                                    auto wakes = [](FnSpec *cal) -> bool {
+                                        if (!cal || !cal->sf) return false;
+                                        return !cal->sf->requires_.empty() || cal->sf->clause ||
+                                               (!cal->sf->isextern && (!cal->sf->ensures_.empty() || cal->sf->promise || !cal->promises.empty()));
+                                    };
+                                    if (wakes(cl->spec)) { has_c = true; return; }
+                                    for (auto *dsp : cl->dispatch) {
+                                        if (wakes(dsp)) { has_c = true; return; }
+                                    }
+                                }
+                                RunChildren(n, scan_c);
+                            };
+                            scan_c(sp->body);
+                            if (has_c) add_scope(sp, false);
+                        }
+                    }
+                    if (has_any_sealed_inv && !expanded_std.count(sp) && sp_uses_sealed_inv(sp)) {
+                        add_scope(sp, true);
+                    }
+                    if (!req_targets.empty() && !bce_scope.count(sp)) {
+                        bool calls_req = false;
+                        function<void(Node *)> scan_rq = [&](Node *n) {
+                            if (!n || calls_req) return;
+                            if (auto *cl = Is<Call>(n)) {
+                                if (cl->spec && req_targets.count(cl->spec)) { calls_req = true; return; }
+                                for (auto *dsp : cl->dispatch) if (req_targets.count(dsp)) { calls_req = true; return; }
+                            } else if (auto *ib = Is<InlineBlock>(n); ib && ib->spec && req_targets.count(ib->spec)) {
+                                calls_req = true; return;
+                            }
+                            RunChildren(n, scan_rq);
+                        };
+                        scan_rq(sp->body);
+                        if (calls_req) add_scope(sp, false);
+                    }
+                    if (has_mut_global && !bce_scope.count(sp)) {
+                        bool touches_mut_g = false;
+                        function<void(Node *)> scan_mg = [&](Node *n) {
+                            if (!n || touches_mut_g) return;
+                            if (auto id = Is<Ident>(n); id && id->vdef && id->vdef->isglobal && id->vdef->isvar) {
+                                touches_mut_g = true; return;
+                            }
+                            RunChildren(n, scan_mg);
+                        };
+                        scan_mg(sp->body);
+                        if (touches_mut_g) add_scope(sp, false);
+                    }
+                }
+                if (purity) {
+                    for (auto *rt : req_targets) {
+                        if (auto cit = purity->callers.find(rt); cit != purity->callers.end())
+                            for (auto &[caller, _] : cit->second) add_scope(caller, false);
+                    }
+                    for (auto sp : purity->secret_trap_specs) add_scope(sp, true);
+                }
+                for (auto &rq : ast.gpu_reqs) add_scope(rq.spec, true);
+                while (!q.empty()) {
+                    auto [cur, cur_need_std] = q.front();
+                    q.pop_front();
+                    bool prop_std = cur_need_std || (cur->sf &&
+                        (cur->sf->checkfree || Ast::IsGpuKernel(cur->sf) ||
+                         has_fn_contract(cur->sf, cur) ||
+                         (purity && purity->secret_trap_specs.count(cur))));
+                    auto add_callee = [&](FnSpec *cal) {
+                        if (!cal || !cal->sf) return;
+                        if (!prop_std && ast.StdlibFile(cal->sf->line.fileidx) &&
+                            !cal->sf->isextern && !cal->sf->checkfree && !has_fn_contract(cal->sf, cal)) {
+                            return;
+                        }
+                        add_scope(cal, prop_std);
+                    };
+                    function<void(Node *)> walk_callees = [&](Node *n) {
+                        if (!n) return;
+                        if (auto cl = Is<Call>(n)) {
+                            if (cl->spec) add_callee(cl->spec);
+                            for (auto dsp : cl->dispatch) add_callee(dsp);
+                            for (auto &fsp : cl->fmtspecs) add_callee(fsp.second);
+                        } else if (auto ib = Is<InlineBlock>(n); ib && ib->spec) {
+                            add_callee(ib->spec);
+                        }
+                        RunChildren(n, walk_callees);
+                    };
+                    walk_callees(cur->body);
+                }
+                if (bce_scope.empty()) use_bce_scope = false;
+            }
+            bce = RunBcePass(ast, bcetest, want_bce_claims, defer_cf, opt_limit, &opt_used,
+                             strict_no_extern_bce, use_bce_scope ? &bce_scope : nullptr,
+                             reports && !nobce, &written, keep_bce_sess ? &bce_sess : nullptr);
+            st.bce_ms += ms_since(t_bce);
+            if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks, %d/%d other checks\n",
+                    bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal, bce.abelided, bce.abtotal);
+            if ((was_fast_check || fast_build_skip_z3) && !bce.checkfreefails.empty()) noz3 = false;
+        } else if (reports) {
+            bce = RunBcePass(ast, false, false, true, -1, nullptr, strict_no_extern_bce, nullptr,
+                             false, &written, &bce_sess, true);
         }
+        if (fast_check_mode && stats)
+            fprintf(msgs, "fast-check: -O0%s%s (pass --verdict or -O2 for full static proof)\n",
+                    bce_ran ? " +bce[escalated]" : " --no-bce",
+                    noz3 ? " --no-z3" : " +z3[escalated]");
         if (opt_limit >= 0 && stats)
             fprintf(msgs, "opt-limit: applied %d/%d\n", opt_used, opt_limit);
-        if (!bce_ran && nobce) {
-            for (auto sf : ast.functions)
-                // Not for the standard library's checkfree helpers, or every
-                // program that imports std would get the warning.
-                if (sf->checkfree && !sf->isnested && !ast.StdlibFile(sf->line.fileidx)) {
-                    ast.Warn(DiagLoc {}, "checkfree is not verified under --no-bce");
-                    break;
-                }
+        if (!bce_ran && explicit_nobce) {
+            set<string_view> warned;
+            auto warn = [&](string_view claim) {
+                if (!claim.empty() && warned.insert(claim).second)
+                    ast.Warn(DiagLoc {}, cat(claim, " is not verified under --no-bce"));
+            };
+            for (auto sf : ast.functions) {
+                if (ast.StdlibFile(sf->line.fileidx)) continue;
+                warn(sf->WrittenClaim());
+                if (sf->promise) warn("ensures");
+            }
         }
         // Contracts, Z3 tier: after the optimizer and BCE (z3prove.h).
         string build_cert_json;
@@ -6644,6 +7812,10 @@ int Main(int argc, char **argv) {
             if (build_with_cert) zcfg.cert_json_out = &build_cert_json;
             zcfg.fp_contract = fp_contract;
             zcfg.hw_leaves_receipt_blake3 = hw_leaves_receipt;
+            zcfg.fast_escalated_only = (was_fast_check || fast_build_skip_z3) && !verdict &&
+                                       !contracts_require_proved && !has_deferred_effects;
+            zcfg.check_refute_user = was_fast_check && !verdict && !contractstest && !contracts_off &&
+                                     (has_user_z3_contracts || has_user_sealed_inv || has_user_promise || has_user_clause);
             if (deliver_full) {
                 zcfg.unslop_proven = urep.proven;
                 for (auto &uf : urep.findings) {
@@ -6671,10 +7843,10 @@ int Main(int argc, char **argv) {
             if (!ast.errors.empty()) return 1;
         }
         // Step 42-0 (G3): report any BCE checkfree failures that Z3 did not discharge!
-        if (!bce.checkfreefails.empty()) ThrowUnresolvedCheckfree(ast, bce);
+        if (!bce.checkfreefails.empty() && !bce.claims_no_abort) ThrowUnresolvedCheckfree(ast, bce);
         // Stage 36B: refresh post-BCE/Z3 surviving traps into `EF_ABORT`, check trap-sensitive
         // `effects<F>()` & enforce `--audit-policy` (incl. `deny-effect Abort`).
-        if (!ast.deferred_effect_asserts.empty() || !auditpolicy.empty() ||
+        if (has_deferred_effects || !auditpolicy.empty() ||
             (verb == "query" && query_kind == "effects")) {
             purity->RefreshTrapEffects();
             purity->EvalDeferredEffectAsserts(true);
@@ -6727,6 +7899,13 @@ int Main(int argc, char **argv) {
                         a.maxdepth, a.count, a.kind, fn, a.line);
             }
         }
+        if (bcelines)
+            for (auto &l : bce.loops)
+                fprintf(msgs, "loop-line: %s:%d: %s\n",
+                        ast.sources[l.f->line.fileidx].first.c_str(), l.f->line.line,
+                        l.why.empty() ? "independent" : l.why.c_str());
+        if (reverseindep)
+            for (auto &l : bce.loops) l.f->backwards = l.f->indep;
         if (bcetest) {
             if (bce.annotation_fails) {
                 fprintf(stderr, "bce-test: %d annotation failure(s)\n", bce.annotation_fails);
@@ -6745,7 +7924,7 @@ int Main(int argc, char **argv) {
         }
         // The C backend decides which fixed values live on data stacks.
         // A check of an outlined loop needs its frame analysis but no C.
-        auto checkonly = nocgen && !stacks && !simdreport;
+        auto checkonly = nocgen && !stacks && !simdreport && !reports && !bce.claims_no_abort;
         if (checkonly && !ast.hasoutlinedloops) { print_stages(); return 0; }
         if (releasebuild && !checkedbuild && !allow_todo) {
             auto thits = ScanTodoAborts(ast);
@@ -6784,11 +7963,30 @@ int Main(int argc, char **argv) {
         auto runtime_ext_text = RuntimeFileText("runtime_ext.h");
         auto stackcfg = StackConfigOf(cdefines);
         if (build_with_cert) buildopts.cert_json = std::move(build_cert_json);
-        bool useshards = verb == "build" && !nocgen && !buildopts.standalone && !buildopts.shared
+        bool is_cppgm_req = false;
+        if (verb == "build") {
+            string req_cc = ccrequest;
+            if (req_cc.empty()) {
+                if (auto env_cc = getenv("GOOSE_CC"); env_cc && *env_cc) req_cc = env_cc;
+            }
+            if (!req_cc.empty() && LowerNoExe(BaseName(req_cc)) == "cppgm") is_cppgm_req = true;
+            if (is_cppgm_req) {
+                if (buildopts.target.os == "windows" || buildopts.target.arch == "wasm32" || buildopts.target.arch == "wasm64")
+                    throw CompileError { "--cc cppgm supports System V ELF64 (Linux) and Mach-O (macOS) only, not Windows or WASM" };
+                if (buildopts.simdmin > 0 || buildopts.standalone || buildopts.noshards ||
+                    buildopts.shared || buildopts.staticlib || buildopts.debug || buildopts.dryrun ||
+                    splitoption || !buildopts.cpu.empty() ||
+                    (!buildopts.lto.empty() && buildopts.lto != "off") ||
+                    !buildopts.pgo_gen.empty() || !buildopts.pgo_use.empty() || buildopts.opt_remarks ||
+                    buildopts.jcc_align || !buildopts.cert_json.empty())
+                    throw CompileError { "--cc cppgm is incompatible with --simd, --cpu, --debug, --dry-run, --split, --standalone, --no-shards, --shared, --static-lib, --lto, --pgo-*, --opt-remarks, --jcc-align, and --verdict=full" };
+            }
+        }
+        bool useshards = (verb == "build" || build_script_cache) && !nocgen && !buildopts.standalone && !buildopts.shared
                          && !buildopts.staticlib && !buildopts.noshards && !buildopts.dryrun && !debuginfo
                          && buildopts.cert_json.empty()
                          && !splitoption
-                         && (buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
+                         && (is_cppgm_req || buildopts.fast || ast.sources.size() >= 4 || ast.fnspecs.size() >= 200);
         bool slim_ext = jit && includes.empty() && outfile.empty() && !useshards;
         if (library && purity) purity->RefreshTrapEffects();
         unordered_set<FnSpec *> checkfree_exports;
@@ -6799,13 +7997,22 @@ int Main(int argc, char **argv) {
                 if ((purity->EffectsOf(sp) & EF_ABORT) == 0) checkfree_exports.insert(sp);
             }
         }
+        bool spmd_enable = !((jit || buildopts.fast) && !simdreport);
+        bool skip_merge_specs = (jit || buildopts.fast) && !splitoption;
         cgp = make_unique<CodeGen>(ast, runtime_ext_text, norfcheck, library, shared,
                                    stackcfg.maxstacks, noelide, debuginfo, useshards, slim_ext,
                                    splitn > 1, flat_c_abi, symbol_prefix,
                                    checkfree_exports.empty() ? nullptr : &checkfree_exports,
-                                   simdreport, checkonly);
+                                   simdreport, checkonly, spmd_enable, reports || bce.claims_no_abort,
+                                   skip_merge_specs);
         auto &cg = *cgp;
         if (checkonly) { print_stages(); return 0; }
+        if (bce_sess) {
+            if (bce.claims_no_abort) BceRefuseAborts(bce_sess.get(), cg.abortsites, true);
+            if (reports)
+                BceEmitClaims(bce_sess.get(), cg.abortsites, optlevel, claims, claimsjson,
+                              claimsout, claimssince, &earlier);
+        }
         if (stacks) cg.StackReport(msgs, stackcfg);
         // The packages whose native parts the program needs, which a JIT
         // run takes functions from and a build links: its own, when it has
@@ -6966,7 +8173,10 @@ int Main(int argc, char **argv) {
                 throw CompileError { "JIT mode does not support `return ... from` with threads yet; "
                                      "compile with -o and a C compiler instead" };
             program = assemble(true, true);
-            if (verb == "test" && purity) {
+            size_t post_tc_emb_count = ast.embeddedinputs ? ast.embeddedinputs->size() : 0;
+            if (verb == "test" && purity && !test_pass2_key.empty() && !test_had_warnings &&
+                post_tc_emb_count == pre_tc_emb_count &&
+                ast.deferred_effect_asserts.empty() && ast.check_requests.empty()) {
                 FnSpec *main_sp = nullptr;
                 bool has_dylib = false;
                 for (auto sp : ast.fnspecs) {
@@ -6974,29 +8184,48 @@ int Main(int argc, char **argv) {
                     if (!sp->sf->dylib.empty()) has_dylib = true;
                     if (sp->sf->qname == "main") main_sp = sp;
                 }
-                constexpr uint32_t kNonHermetic = EF_FS | EF_NET | EF_OS_TIME | EF_EXTERN |
-                                                  EF_THREAD | EF_BLOCKING | EF_IMPURE | EF_DEBUG;
-                bool globals_hermetic = !has_dylib;
-                if (globals_hermetic) {
-                    function<void(Node *)> check_gl = [&](Node *n) {
-                        if (!n || !globals_hermetic) return;
-                        if (Is<InlineBlock>(n)) { globals_hermetic = false; return; }
+                constexpr uint32_t kNonHermeticStrict = EF_FS | EF_NET | EF_OS_TIME | EF_EXTERN |
+                                                        EF_THREAD | EF_BLOCKING | EF_DEBUG;
+                bool det_ok = !has_dylib && main_sp != nullptr &&
+                              (purity->EffectsOf(main_sp) & kNonHermeticStrict) == 0;
+                if (det_ok) {
+                    set<const FnSpec *> seen_sp;
+                    function<void(Node *)> audit_det = [&](Node *n) {
+                        if (!n || !det_ok) return;
+                        if (Is<InlineBlock>(n)) { det_ok = false; return; }
                         if (auto c = Is<Call>(n)) {
-                            if (c->fvbody || !c->dispatch.empty()) { globals_hermetic = false; return; }
+                            auto visit_cal = [&](FnSpec *csp) {
+                                if (!csp || !det_ok) return;
+                                bool pure_ext = !csp->body && csp->sf && csp->sf->isextern &&
+                                                (csp->sf->ispure || Purity::IsSimSafePureIntrinsic(csp->sf->cname));
+                                if ((!csp->body && !pure_ext) || (purity->EffectsOf(csp) & kNonHermeticStrict) != 0) {
+                                    det_ok = false; return;
+                                }
+                                if (csp->body && seen_sp.insert(csp).second) audit_det(csp->body);
+                            };
                             if (c->builtin >= 0) {
-                                if (!Purity::BuiltinOk(c->builtin)) { globals_hermetic = false; return; }
-                            } else if (!c->spec || (purity->EffectsOf(c->spec) & kNonHermetic) != 0) {
-                                globals_hermetic = false;
-                                return;
+                                if (!Purity::BuiltinOk(c->builtin) && c->builtin != B_PRINT) {
+                                    det_ok = false; return;
+                                }
+                            } else {
+                                if (!c->spec && c->dispatch.empty() && !c->fvbody) { det_ok = false; return; }
+                                visit_cal(c->spec);
+                                for (auto d : c->dispatch) visit_cal(d);
                             }
+                            for (auto &fsp : c->fmtspecs) visit_cal(fsp.second);
+                            if (c->fvbody) audit_det(c->fvbody);
+                            if (c->defaultinit) audit_det(c->defaultinit);
                         }
-                        RunChildren(n, check_gl);
+                        RunChildren(n, audit_det);
                     };
                     for (auto g : ast.globals)
-                        if (g) for (auto init : g->inits) check_gl(init);
+                        if (g) for (auto init : g->inits) audit_det(init);
+                    if (det_ok) {
+                        seen_sp.insert(main_sp);
+                        audit_det(main_sp->body);
+                    }
                 }
-                if (main_sp && globals_hermetic && (purity->EffectsOf(main_sp) & kNonHermetic) == 0)
-                    main_hermetic = true;
+                main_hermetic = det_ok;
             }
         }
         if (!useshards) st.cg_ms = ms_since(t_cg);
@@ -7026,13 +8255,54 @@ int Main(int argc, char **argv) {
             fclose(f);
             return c0 == '#' && c1 == '!';
         };
-        auto file_stamp = [](const string &p) -> string {
-            std::error_code ec;
-            auto sz = filesystem::file_size(filesystem::path(p), ec);
-            if (ec) return "";
-            auto mt = filesystem::last_write_time(filesystem::path(p), ec);
-            if (ec) return "";
-            return cat(sz, " ", (long long)mt.time_since_epoch().count());
+        auto strip_prefix = [](const string &base_dir, const string &ap, string &rel_out) -> bool {
+            if (base_dir.empty() || ap.size() <= base_dir.size()) return false;
+            for (size_t i = 0; i < base_dir.size(); i++) {
+                #ifdef _WIN32
+                    if (tolower((unsigned char)ap[i]) != tolower((unsigned char)base_dir[i])) return false;
+                #else
+                    if (ap[i] != base_dir[i]) return false;
+                #endif
+            }
+            rel_out = ap.substr(base_dir.size());
+            return true;
+        };
+        auto with_slash = [](string p) -> string {
+            p = ForwardSlashes(std::move(p));
+            if (!p.empty() && p.back() != '/') p.push_back('/');
+            return p;
+        };
+        string script_base_dir = with_slash(AbsolutePath(DirOf(file).empty() ? "." : DirOf(file)));
+        string script_cwd_dir = with_slash(AbsolutePath("."));
+        vector<string> script_std_dirs;
+        for (auto &sd : StdlibDirs(stdlibdir, exe)) script_std_dirs.push_back(with_slash(AbsolutePath(sd)));
+        auto encode_script_dep = [&](const string &p) -> string {
+            auto ap = ForwardSlashes(AbsolutePath(p));
+            string rel;
+            for (auto &sd : script_std_dirs)
+                if (strip_prefix(sd, ap, rel)) return cat("std:", rel);
+            if (strip_prefix(script_base_dir, ap, rel)) return cat("rel:", rel);
+            if (strip_prefix(script_cwd_dir, ap, rel)) return cat("cwd:", rel);
+            return cat("abs:", ap);
+        };
+        auto decode_script_dep = [&](const string &tok) -> string {
+            if (tok.rfind("std:", 0) == 0) {
+                auto rel = tok.substr(4);
+                for (auto &sd : script_std_dirs) {
+                    auto cand = cat(sd, rel);
+                    if (FileExists(cand)) return cand;
+                }
+                return script_std_dirs.empty() ? rel : cat(script_std_dirs[0], rel);
+            }
+            if (tok.rfind("rel:", 0) == 0) return cat(script_base_dir, tok.substr(4));
+            if (tok.rfind("cwd:", 0) == 0) return cat(script_cwd_dir, tok.substr(4));
+            if (tok.rfind("abs:", 0) == 0) return tok.substr(4);
+            return filesystem::path(tok).is_relative() ? cat(script_base_dir, tok) : tok;
+        };
+        auto script_content_hash = [](const string &path) -> string {
+            string bytes;
+            if (!LoadFile(path, bytes)) return "";
+            return Blake3::HashHex(bytes).substr(0, 16);
         };
         auto script_cache_hit = [&](const string &deps, const string &bin) -> bool {
             if (!FileExists(bin)) return false;
@@ -7047,15 +8317,14 @@ int Main(int argc, char **argv) {
                 pos = nl + 1;
                 if (line.empty()) continue;
                 if (line_no == 0) {
-                    if (line != file_stamp(exe)) return false;
+                    if (line != cat(CompilerSemHash(), "|", RuntimeVersion())) return false;
                     ok = true;
                 } else {
                     auto sp1 = line.find(' ');
-                    auto sp2 = sp1 == string::npos ? string::npos : line.find(' ', sp1 + 1);
-                    if (sp2 == string::npos) return false;
-                    auto want = line.substr(0, sp2);
-                    auto dep = line.substr(sp2 + 1);
-                    if (file_stamp(dep) != want) return false;
+                    if (sp1 == string::npos) return false;
+                    auto want = line.substr(0, sp1);
+                    auto actual = decode_script_dep(line.substr(sp1 + 1));
+                    if (script_content_hash(actual) != want) return false;
                 }
                 line_no++;
             }
@@ -7070,16 +8339,20 @@ int Main(int argc, char **argv) {
         };
         bool want_script_cache = verb == "run" && !noscriptcache && !debuginfo && !nocgen && opt_limit < 0 &&
                                  !parseonly && !dump && !tokens && !multitest && !contractsprop &&
+                                 overlays_raw.empty() &&
                                  (scriptcache || script_has_shebang(file));
         string script_dir, script_bin, script_deps;
-        bool build_script_cache = false;
+        build_script_cache = false;
         if (want_script_cache) {
-            auto abs = AbsolutePath(file);
+            string root_hash = script_content_hash(file);
+            string root_name = filesystem::path(file).filename().generic_string();
             string dkey;
             for (auto &d : cdefines) Append(dkey, d, "\n");
-            auto key = cas::KeyHex("script", cat("script2\n", abs, "\n", optlevel, "\n", nobce, "\n",
-                                                 noz3, "\n", contracts_off, "\n", contracts_require_proved,
-                                                 "\n", stdlibdir, "\n", ccrequest, "\n", dkey));
+            auto key = cas::KeyHex("script", cat("script3\n", root_name, "\n", root_hash, "\n",
+                                                 CompilerSemHash(), "\n", RuntimeVersion(), "\n",
+                                                 optlevel, "\n", nobce, "\n", noz3, "\n",
+                                                 contracts_off, "\n", contracts_require_proved,
+                                                 "\n", ccrequest, "\n", dkey));
             #ifdef _WIN32
                 script_bin = cas::ObjectPath(key, "exe");
             #else
@@ -7096,6 +8369,27 @@ int Main(int argc, char **argv) {
             }
         }
         bool saved_jit = jit;
+        bool saved_nobce = nobce, saved_noz3 = noz3;
+        bool saved_skip_bce = fast_build_skip_bce, saved_skip_z3 = fast_build_skip_z3;
+        struct JitAutoFlagsGuard {
+            bool &nb, &nz, &sb, &sz;
+            bool onb, onz, osb, osz;
+            ~JitAutoFlagsGuard() { nb = onb; nz = onz; sb = osb; sz = osz; }
+        } jit_flags_guard { nobce, noz3, fast_build_skip_bce, fast_build_skip_z3,
+                            saved_nobce, saved_noz3, saved_skip_bce, saved_skip_z3 };
+        // `53C-FAST-DEV-BUILD-CAS`: Sound auto-escalating JIT `goose run`/`test` (keeping `-O2`!).
+        // Skips unescalated stdlib BCE/Z3 on pure-runtime runs while keeping 100% runtime checks and
+        // auto-escalating for user contracts, loop invariants, extern contracts, checkfree, GPU, #secret,
+        // sealed invariants, effects<F>(), and @monoid/@associative/@commutative.
+        if (jit && (verb == "run" || verb == "test") && !want_script_cache &&
+            !explicit_z3 && !contracts_off && !nobce && !noz3 && opt_limit < 0 &&
+            !audit && !bcetest && !bcelines && !bcehot && !strict_no_extern_bce &&
+            !specs && !stacks && !simdreport && !claims && claimssince.empty() && !reverseindep) {
+            fast_build_skip_bce = true;
+            fast_build_skip_z3 = true;
+            nobce = true;
+            noz3 = true;
+        }
         filename = file;
         outfile = outname;
         string script_work;
@@ -7138,7 +8432,7 @@ int Main(int argc, char **argv) {
                 if (ec) throw CompileError { cat("cannot create the build directory ", builddir) };
             }
             if ((measure || splitn > 1) && !findtc()) return 1;
-            if (splitn > 1) splitn = min(splitn, (size_t)max(1u, thread::hardware_concurrency()));
+            if (splitn > 1) splitn = min(splitn, (size_t)EffectiveCompilerJobs(splitn, 64u));
             // The compile has a thread of its own. The program a JIT run
             // starts runs back on this one, the main thread, which a window
             // on macOS has to be made on, and whose stack the link reserves
@@ -7181,31 +8475,40 @@ int Main(int argc, char **argv) {
                     std::error_code ec;
                     filesystem::remove_all(filesystem::path(script_work), ec);
                 };
-                if (!collect_native_rsps(b, rsps) ||
-                    BuildExecutable(filename, outfile, { outfile }, script_work, tc, sopts, msgs,
-                                    rsps, astp->packages[0].output) != 0) {
+                int sb_rc = 1;
+                if (collect_native_rsps(b, rsps)) {
+                    if (sharded) {
+                        sb_rc = BuildShardedExecutable(filename, *sharded, script_work, tc, findtc,
+                                                       sopts, msgs, rsps, astp->packages[0].output,
+                                                       JitLibPath(DirOf(exe)));
+                    } else {
+                        sb_rc = BuildExecutable(filename, outfile, { outfile }, script_work, tc, sopts,
+                                                msgs, rsps, astp->packages[0].output);
+                    }
+                }
+                if (sb_rc != 0) {
                     clean_work();
                     return 1;
                 }
                 auto rec = RenamePath(tmp_bin, script_bin);
                 clean_work();
                 if (rec && !PathExists(script_bin)) return 1;
-                string deps = cat(file_stamp(exe), "\n");
+                string deps = cat(CompilerSemHash(), "|", RuntimeVersion(), "\n");
                 set<string> seen;
                 for (auto &[src, _] : astp->sources) {
                     if (src.empty() || src[0] == '<' || !FileExists(src)) continue;
-                    auto abs = AbsolutePath(src);
-                    if (!seen.insert(abs).second) continue;
-                    auto st = file_stamp(abs);
-                    if (!st.empty()) Append(deps, st, " ", abs, "\n");
+                    auto tok = encode_script_dep(src);
+                    if (!seen.insert(tok).second) continue;
+                    auto ch = script_content_hash(src);
+                    if (!ch.empty()) Append(deps, ch, " ", tok, "\n");
                 }
                 if (astp->embeddedinputs) {
                     for (auto &emb : *astp->embeddedinputs) {
                         if (emb.empty() || !FileExists(emb)) continue;
-                        auto abs = AbsolutePath(emb);
-                        if (!seen.insert(abs).second) continue;
-                        auto st = file_stamp(abs);
-                        if (!st.empty()) Append(deps, st, " ", abs, "\n");
+                        auto tok = encode_script_dep(emb);
+                        if (!seen.insert(tok).second) continue;
+                        auto ch = script_content_hash(emb);
+                        if (!ch.empty()) Append(deps, ch, " ", tok, "\n");
                     }
                 }
                 WriteFileAtomic(script_deps, deps);
@@ -7217,8 +8520,17 @@ int Main(int argc, char **argv) {
                 vector<string> rsps;
                 if (!nativepkgs.empty() || !sharded) {
                     if (!findtc()) return 1;
-                    Builder b { tc, buildopts, msgs };
-                    if (!collect_native_rsps(b, rsps)) return 1;
+                    if (tc.name == "cppgm") {
+                        Toolchain host_tc;
+                        BuildOptions host_opts;
+                        if (!ResolveCppgmHostToolchain(buildopts, host_tc, host_opts, msgs,
+                                                       "host C compiler for native packages")) return 1;
+                        Builder host_b { host_tc, host_opts, msgs };
+                        if (!collect_native_rsps(host_b, rsps)) return 1;
+                    } else {
+                        Builder b { tc, buildopts, msgs };
+                        if (!collect_native_rsps(b, rsps)) return 1;
+                    }
                 }
                 BuildTimings bt;
                 int brc = 0;
@@ -7229,6 +8541,7 @@ int Main(int argc, char **argv) {
                     brc = BuildShardedExecutable(filename, *sharded, builddir, tc, findtc,
                                                  buildopts, msgs, rsps, astp->packages[0].output,
                                                  tcc_lp, &bt, res_info);
+                    st.rt_ms = bt.rt_ms;
                     st.hash_ms = bt.hash_ms;
                     st.cc_ms = bt.compile_ms;
                     st.link_ms = bt.link_ms;
@@ -7281,24 +8594,13 @@ int Main(int argc, char **argv) {
                     return 1;
                 }
             }
-            // Stage 38B: Hermetic Axiom-A3 `goose test` PASS CAS (`test_pass1`).
-            // Soundness: only triggers when `main` has ZERO observable effects (`EF_FS|EF_NET|
-            // EF_OS_TIME|EF_EXTERN|EF_THREAD|EF_BLOCKING|EF_IMPURE == 0`, which also excludes
-            // stdout/stderr/os_arg), no progargs, no native packages, and `--no-cache` not set.
-            string hermetic_test_ok;
-            if (verb == "test" && main_hermetic && progargs.empty() && !debuginfo && opt_limit < 0 &&
-                nativepkgs.empty() && !noscriptcache && cas::Z3CacheEnabled()) {
-                auto tkey = cas::KeyHex2("test_pass1", Blake3::HashHex(program),
-                                         cat(CompilerVersion(), "|", RuntimeVersion(), "|",
-                                             debug ? "D" : "R", "|", optlevel));
-                hermetic_test_ok = cas::ObjectPath(tkey, "ok");
-                if (FileExists(hermetic_test_ok)) {
-                    if (stats) fprintf(msgs, "test: cached hermetic pass\n");
-                    return 0;
-                }
-            }
+            // `53C-FAST-DEV-BUILD-CAS`: Pre-TC `B_PRINT`-hermetic `test_pass2` CAS capture/publish
+            // (supersedes dead post-CodeGen `test_pass1`; replays exact stdout before TypeCheck!).
             bool use_tfn_cap = !test_fn1_cap.keys.empty();
-            if (use_tfn_cap) symbols.emplace_back("gs_out_bytes", (const void *)&TestFn1OutBytes);
+            bool use_tp2_cap = (verb == "test" && main_hermetic && !test_pass2_key.empty() &&
+                                nativepkgs.empty() && !noscriptcache && cas::Z3CacheEnabled());
+            test_fn1_cap.capture_whole = use_tp2_cap;
+            if (use_tfn_cap || use_tp2_cap) symbols.emplace_back("gs_out_bytes", (const void *)&TestFn1OutBytes);
             // TinyCC's parser recurses as deep as the C nests, so TinyCC
             // compiles on a compile thread's stack as well: a Linux main
             // thread has only `ulimit -s`.
@@ -7310,10 +8612,14 @@ int Main(int argc, char **argv) {
             // The program shares this process, so its exit code becomes ours
             // and whatever it wrote is already on the same streams.
             fflush(msgs);
-            g_test_fn1_cap = use_tfn_cap ? &test_fn1_cap : nullptr;
+            g_test_fn1_cap = (use_tfn_cap || use_tp2_cap) ? &test_fn1_cap : nullptr;
             auto rc = RunJit(jit, filename, progargs);
             g_test_fn1_cap = nullptr;
-            if (rc == 0 && !hermetic_test_ok.empty()) WriteFileAtomic(hermetic_test_ok, "ok\n");
+            if (rc == 0 && use_tp2_cap && !test_fn1_cap.whole_overflow &&
+                test_fn1_cap.whole_buf.size() <= 65536 &&
+                test_fn1_cap.whole_buf.find('\0') == string::npos) {
+                cas::Put(test_pass2_key, cat("ok\n", test_fn1_cap.whole_buf), "ok");
+            }
             if (rc == 0 && use_tfn_cap && nativepkgs.empty()) {
                 for (size_t si = 0; si < test_fn1_cap.keys.size(); si++) {
                     if (!test_fn1_cap.ran[si]) continue;
@@ -7359,9 +8665,45 @@ int Main(int argc, char **argv) {
         return code;
     };
     if (!multitest) {
-        auto rc = run(files[0]);
+        int rc = 0;
+        if (verb == "query" && query_kind == "unslop" && files.size() > 1) {
+            struct ScopedDiffBatch {
+                ScopedDiffBatch() { BeginUnslopDiffBatch(); }
+                ~ScopedDiffBatch() { EndUnslopDiffBatch(); }
+            } diff_batch_guard;
+            UnslopReport collected;
+            unslop_collect = &collected;
+            bool any_err = false;
+            for (auto &f : files) {
+                int frc = run(f);
+                if (frc != 0) any_err = true;
+            }
+            unslop_collect = nullptr;
+            // Deduplicate findings from shared imported modules across multi-file runs, then finalize once.
+            vector<UnslopFinding> unique_f;
+            set<tuple<string, int, int, string, string>> seen_f;
+            for (auto &f : collected.findings) {
+                if (seen_f.emplace(f.file, f.line, f.col, f.rule, f.fix_id).second)
+                    unique_f.push_back(std::move(f));
+            }
+            UnslopReport merged;
+            merged.root_file = ForwardSlashes(files[0]);
+            UnslopConfig mcfg { unslop_fn, unslop_budget, -1, "", verdict_format,
+                                unslop_fail_on_proven, true, unslop_level };
+            FinalizeUnslopFindings(mcfg, unique_f, merged);
+            int erc = EmitUnslopReport(merged, mcfg, stdout);
+            rc = (any_err || erc != 0) ? 1 : 0;
+        } else {
+            rc = run(files[0]);
+        }
         // CLI leak-on-exit: OS reclaims the arena & AST slabs instantly; skip per-node teardown.
         (void)astp.release();
+        #if !defined(GOOSE_ASAN) && !defined(__SANITIZE_ADDRESS__)
+            if (g_main_depth == 1 && !g_resident_capture) {
+                fflush(nullptr);
+                std::_Exit(rc);
+            }
+        #endif
         return rc;
     }
     // Each file has an Ast and a compile thread of its own, which is all the

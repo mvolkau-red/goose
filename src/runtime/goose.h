@@ -26,7 +26,7 @@
 #endif
 #endif
 
-typedef struct {
+typedef struct gs_stack {
     uint8_t *top;
 #if GS_GROW_CHECK
     uint8_t *lim;

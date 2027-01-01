@@ -2,6 +2,12 @@
 // Turbopuffer `/v1/namespaces/:ns` & Yjs/Loro Opaque Room Relay over `gfork_stream` + S3!
 import std, sim, storage_sim, gfork_core, gfork_stream, gfork_search, gfork_bridge.lakehouse_relays;
 
+pure fn relay_offset_advanced(o1: u64, o2: u64) -> bool
+requires o1 > 0
+ensures result == (o2 > o1) {
+    return o2 > o1;
+}
+
 fn main() {
     var s = sim::Sim {}; sim::init_seed(s, 7, 1000);
     var dev = storage_sim::SimBlockDev {}; storage_sim::sim_dev_init(dev, 8192);
@@ -35,7 +41,7 @@ fn main() {
     var ypart = gfork_stream::StreamPartition {}; assert(gfork_stream::stream_open(ypart, "room-42"));
     let o1, ok1 = gfork_relays::yjs_room_append(ypart, core, dev, s, 1, 1, "yjs-delta-A");
     let o2, ok2 = gfork_relays::yjs_room_append(ypart, core, dev, s, 2, 1, "yjs-delta-B");
-    assert(ok1 && ok2 && o2 > o1);
+    assert(ok1 && ok2 && relay_offset_advanced(o1, o2));
     var s3 = storage_sim::SimS3 {};
     let moff, ok_c = gfork_relays::yjs_room_compact_s3(ypart, core, dev, s, s3, "rooms/room-42.snap");
     assert(ok_c && moff == o2 && ::obj_has(s3, "rooms/room-42.snap"));

@@ -1,7 +1,7 @@
 // Pure-Goose high-speed parallel file finder (`gfd`, Phase 32B — vs fd / bfs / bfd).
 // 0 C deps, 0 unsafe, fused parallel `d_type` walk + inline worker filtering into flat
 // `u8[>..]` output buffers (zero wasted open() per dir, zero intermediate `PathArena`).
-import std, os, fs, regex, json;
+import std, os, fs, regex, json, cli;
 import gfork_search.code_features;
 
 struct FdOpts {
@@ -14,8 +14,10 @@ struct FdOpts {
     no_ignore:   bool = false,
     print0:      bool = false,
     json_out:    bool = false,
-    map_mode:    bool = false, // CP-171c: compact polyglot symbol map
-    type_mask:   u8   = 0, // bit0='f', bit1='d', bit2='l' (0 => all)
+    map_mode:     bool = false, // CP-171c: compact polyglot symbol map
+    dirty_only:   bool = false, // EXP-BLSD-2: opt-in git-dirty paths only
+    tracked_only: bool = false, // 53C-GIT-DIRC-FASTWALK: opt-in .git/index (DIRC) tracked paths only
+    type_mask:    u8   = 0, // bit0='f', bit1='d', bit2='l' (0 => all)
     max_depth:   i64  = -1,
     max_results: i64  = -1,
     threads:     i64  = 0,
@@ -162,7 +164,7 @@ fn emit_entry(out: u8[>..]&, opts: FdOpts, kind: u8, path: const u8[:]) {
 
 fn compile_fd_regex(pat: const u8[:], opts: FdOpts, err: u8[>..]&) -> regex::Regex, bool {
     if !opts.has_pat || opts.fixed_mode || opts.glob_mode {
-        return regex::compile("", err), true;
+        return regex::nothing(), true;
     }
     if opts.ignore_case {
         var p: u8[>..] = [];
@@ -176,21 +178,24 @@ fn compile_fd_regex(pat: const u8[:], opts: FdOpts, err: u8[>..]&) -> regex::Reg
 }
 
 fn emit_map_entry(out: u8[>..]&, opts: FdOpts, path: const u8[:], dir_fd: i64, name: const u8[:],
-                  fbuf: u8[>..]&, nbuf: u8[>..]&, syms: code_features::OutlineSym[>..]&) {
+                  fbuf: u8[>..]&, nbuf: u8[>..]&, syms: code_features::OutlineSym[>..]&) -> bool {
+    // Skip prose Markdown docs in `--map` code symbol outlines (`dmax_superopt`).
+    if (path.len >= 3 && eq_ignore_ascii_case(path[path.len - 3..], ".md")) ||
+       (path.len >= 9 && eq_ignore_ascii_case(path[path.len - 9..], ".markdown")) { return false; }
     fbuf.clear();
     let ok = if TARGET_OS == "linux" && dir_fd >= 0 && name.len > 0 {
         read_file_at(dir_fd, name, fbuf)
     } else {
         read_file(path, fbuf)
     };
-    if !ok || fbuf.len == 0 || fbuf.len > 2097152 { return; }
+    if !ok || fbuf.len == 0 || fbuf.len > 2097152 { return false; }
     // Skip binary files (NUL byte in first 4 KiB).
-    if find_byte(fbuf[..min(fbuf.len, 4096)], 0) >= 0 { return; }
+    if find_byte(fbuf[..min(fbuf.len, 4096)], 0) >= 0 { return false; }
     let lang = code_features::detect_lang_from_ext(path);
     nbuf.clear();
     syms.clear();
     code_features::outline_symbols(fbuf[..], lang, nbuf, syms, 48);
-    if syms.len == 0 { return; }
+    if syms.len == 0 { return false; }
     if opts.json_out {
         out.append("{\"path\":");
         json::format_string(out, path);
@@ -207,7 +212,7 @@ fn emit_map_entry(out: u8[>..]&, opts: FdOpts, path: const u8[:], dir_fd: i64, n
             out.push('}');
         }
         out.append("]}\n");
-        return;
+        return true;
     }
     out.append(path);
     out.push(':');
@@ -223,11 +228,13 @@ fn emit_map_entry(out: u8[>..]&, opts: FdOpts, path: const u8[:], dir_fd: i64, n
     }
     if syms.len > lim { format(out, " (+", syms.len - lim, ")"); }
     out.push('\n');
+    return true;
 }
 
 fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
                base_gi: const fs::GitIgnore&, el: const ExtList&, ex: const ExtList&, opts: FdOpts,
-               pat: const u8[:], pat_norm: const u8[:], re: regex::Regex&, out: u8[>..]&) -> i64 {
+               pat: const u8[:], pat_norm: const u8[:], re: regex::Regex&, out: u8[>..]&,
+               max_rem: i64 = -1) -> i64 {
     let pre_filter = !opts.full_path;
     let wopts = fs::WalkOpts {
         respect_gitignore: !opts.no_ignore,
@@ -243,7 +250,9 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
     var syms: code_features::OutlineSym[>..] = [];
     var count: i64 = 0;
     let _ = fs::walk_subtree_with(root_full, root_rel, start_depth, base_gi, wopts) { kind, child_f, child_r, name, cur_fd, _d =>
-        if (kind & 0x80) != 0 {
+        if max_rem >= 0 && count >= max_rem {
+            false
+        } else if (kind & 0x80) != 0 {
             entry_matches((kind & 0x7F) as u8, "", name, opts, el, pat, pat_norm, re, mscratch)
         } else if ex.offs.len > 0 && excl_matches(ex, child_r, name) {
             if kind == 'd' { false } else { true }
@@ -252,8 +261,7 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
                           else { entry_matches(kind, child_f, name, opts, el, pat, pat_norm, re, mscratch) };
             if matched {
                 if opts.map_mode {
-                    if kind == 'f' {
-                        emit_map_entry(out, opts, child_f, cur_fd, name, fbuf, nbuf, syms);
+                    if kind == 'f' && emit_map_entry(out, opts, child_f, cur_fd, name, fbuf, nbuf, syms) {
                         count += 1;
                     }
                 } else {
@@ -261,7 +269,7 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
                     count += 1;
                 }
             }
-            true
+            if max_rem >= 0 && count >= max_rem { false } else { true }
         }
     };
     return count;
@@ -481,11 +489,11 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
     }
 
     if root_out.len > 0 { write_capped_fd(root_out[..], opts, emitted, truncated); }
-    if seeds.len == 0 { return total, true; }
+    if seeds.len == 0 || truncated { return total, true; }
     if nw > seeds.len { nw = seeds.len; }
 
     #if TARGET_OS != "wasi" {
-        if nw > 1 {
+        if nw > 1 && (opts.max_results < 0 || opts.max_results - emitted > 64) {
             var hdr: u8[>..] = [];
             fs::push_i32_le(hdr, pat.len as! i32);
             hdr.append(pat);
@@ -507,11 +515,12 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
             hdr.append(ex_blob[..]);
             fs::pack_gitignore(hdr, root_gi);
 
-            // CP-171a: Dynamic batched pull work-stealing dispatch (low IPC + zero strided tail imbalance!).
+            // CP-171a + `53C-CLI-HONEST-PERF`: Dynamic batched pull work-stealing dispatch (>=16 dirs/batch on large trees).
             let reply_to = worker_id();
             var wids: i64[>..] = [];
             var pay:  u8[>..]  = [];
-            let batch_sz = max(1, min(8, seeds.len / (nw * 2)));
+            let batch_sz = if seeds.len >= 32 { max(16, min(32, seeds.len / (nw * 2))) }
+                           else { max(1, min(8, seeds.len / (nw * 2))) };
             var next_seed: i64 = 0;
             var inflight: i64  = 0;
             for w in 0..nw {
@@ -564,36 +573,111 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
     }
 
     var out: u8[>..] = [];
+    var flushed_once = false;
     for i in 0..seeds.len {
+        if truncated { break; }
         let t = seeds[i];
+        let rem = if opts.max_results >= 0 { max(0, opts.max_results - emitted) } else { -1 };
         total += walk_fd_dir(seed_text[t.full_off..t.full_off + t.full_len],
                              seed_text[t.rel_off..t.rel_off + t.rel_len],
-                             t.depth, root_gi, el, ex, opts, pat, pat_norm, re, out);
+                             t.depth, root_gi, el, ex, opts, pat, pat_norm, re, out, rem);
+        let thresh: i64 = if !flushed_once { 4096 } else { 65536 };
+        if out.len >= thresh || (opts.max_results >= 0 && emitted + total >= opts.max_results) {
+            write_capped_fd(out[..], opts, emitted, truncated);
+            out.clear();
+            flushed_once = true;
+        }
     }
-    if out.len > 0 { write_capped_fd(out[..], opts, emitted, truncated); }
+    if out.len > 0 && !truncated { write_capped_fd(out[..], opts, emitted, truncated); }
     return total, true;
 }
 
+pure fn excl_path_matches(ex: const ExtList&, rel: const u8[:], name: const u8[:]) -> bool {
+    if ex.offs.len == 0 { return false; }
+    var seg_s: i64 = 0;
+    for i in 0..rel.len {
+        if rel[i] == '/' || rel[i] == '\\' {
+            if i > seg_s && excl_matches(ex, rel[..i], rel[seg_s..i]) { return true; }
+            seg_s = i + 1;
+        }
+    }
+    return excl_matches(ex, rel, name);
+}
+
+fn run_path_list_root(root: const u8[:], paths_nul: const u8[:], has_kind: bool,
+                      opts: FdOpts, el: const ExtList&, ex: const ExtList&,
+                      pat: const u8[:], pat_norm: const u8[:], re: regex::Regex&,
+                      emitted: i64&, truncated: bool&) -> i64 {
+    if opts.max_depth == 0 { return 0; }
+    var mscratch: u8[>..] = [];
+    var fbuf: u8[>..] = [];
+    var nbuf: u8[>..] = [];
+    var syms: code_features::OutlineSym[>..] = [];
+    var full: u8[>..] = [];
+    var rec: u8[>..] = [];
+    var outs = cli::OutStream {};
+    let rem_cap = if opts.max_results >= 0 { max(0, opts.max_results - emitted) } else { -1 };
+    cli::out_init(outs, rem_cap, -1);
+    var total: i64 = 0;
+    var pos: i64 = 0;
+    while pos < paths_nul.len && !truncated {
+        let z = find_byte(paths_nul[pos..], 0);
+        let end = if z < 0 { paths_nul.len } else { pos + z };
+        let raw_rec = paths_nul[pos..end];
+        pos = if z < 0 { paths_nul.len } else { end + 1 };
+        if has_kind && raw_rec.len < 2 { continue; }
+        if !has_kind && raw_rec.len == 0 { continue; }
+        let rel = if has_kind { raw_rec[1..] } else { raw_rec };
+        if opts.max_depth >= 0 && fs::rel_depth(rel) > opts.max_depth { continue; }
+        full.clear();
+        if root == "." { full.append(rel); } else { fs::join(full, root, rel); }
+        let kind: u8 = if has_kind {
+            raw_rec[0]
+        } else if is_dir(full[..]) {
+            'd'
+        } else if file_exists(full[..]) {
+            'f'
+        } else {
+            continue;
+        };
+        let name = fs::base(rel);
+        if ex.offs.len > 0 && excl_path_matches(ex, rel, name) { continue; }
+        if !entry_matches(kind, full[..], name, opts, el, pat, pat_norm, re, mscratch) { continue; }
+        rec.clear();
+        if opts.map_mode {
+            if kind != 'f' || !emit_map_entry(rec, opts, full[..], -1, name, fbuf, nbuf, syms) { continue; }
+        } else {
+            emit_entry(rec, opts, kind, full[..]);
+        }
+        total += 1;
+        if !cli::out_write_record(outs, rec[..]) {
+            if outs.truncated { truncated = true; }
+            break;
+        }
+    }
+    emitted += outs.records;
+    cli::out_finish(outs);
+    return total;
+}
+
+fn run_dirty_root(root: const u8[:], opts: FdOpts, el: const ExtList&, ex: const ExtList&,
+                  pat: const u8[:], pat_norm: const u8[:], re: regex::Regex&,
+                  emitted: i64&, truncated: bool&) -> i64, bool {
+    var dirty_nul: u8[>..] = [];
+    if !fs::git_dirty_paths(root, dirty_nul) { return 0, false; }
+    return run_path_list_root(root, dirty_nul[..], false, opts, el, ex, pat, pat_norm, re, emitted, truncated), true;
+}
+
+fn run_tracked_root(root: const u8[:], opts: FdOpts, el: const ExtList&, ex: const ExtList&,
+                    pat: const u8[:], pat_norm: const u8[:], re: regex::Regex&,
+                    emitted: i64&, truncated: bool&) -> i64, bool {
+    var idx_nul: u8[>..] = [];
+    if !fs::read_git_index(root, idx_nul, true) { return 0, false; }
+    return run_path_list_root(root, idx_nul[..], true, opts, el, ex, pat, pat_norm, re, emitted, truncated), true;
+}
+
 fn print_help() {
-    write_stdout("gfd — pure-Goose parallel file finder (d_type + .gitignore + low RSS)\n");
-    write_stdout("Usage: gfd [OPTIONS] [PATTERN] [PATH...]\n");
-    write_stdout("Options:\n");
-    write_stdout("  -e, --extension EXT       Filter by file extension (repeatable, incl. multi-dot)\n");
-    write_stdout("  -E, --exclude GLOB        Exclude matching files and directories (repeatable)\n");
-    write_stdout("      --max-results N       Stop emitting after N results\n");
-    write_stdout("  -t, --type f|d|l          Filter by type: file, directory, symlink\n");
-    write_stdout("  -g, --glob                Glob-based pattern matching\n");
-    write_stdout("  -F, --fixed-strings       Literal substring pattern\n");
-    write_stdout("  -i, --ignore-case         Case-insensitive search\n");
-    write_stdout("  -s, --case-sensitive      Case-sensitive search (default: smart-case)\n");
-    write_stdout("  -p, --full-path           Match pattern against full path\n");
-    write_stdout("  -d, --max-depth N         Maximum traversal depth\n");
-    write_stdout("  -H, --hidden              Include hidden files and directories\n");
-    write_stdout("  -I, --no-ignore           Do not respect .gitignore files\n");
-    write_stdout("  -0, --print0              Separate results by NUL byte\n");
-    write_stdout("  -j, --threads N           Number of worker threads\n");
-    write_stdout("      --json                Emit structured NDJSON output\n");
-    write_stdout("      --map                 Emit compact polyglot symbol map (fn/type/const/mod@line)\n");
+    write_stdout("gfd — pure-Goose parallel file finder (d_type + .gitignore + low RSS)\nUsage: gfd [OPTIONS] [PATTERN] [PATH...]\nOptions:\n  -e, --extension EXT       Filter by file extension (repeatable, incl. multi-dot)\n  -E, --exclude GLOB        Exclude matching files and directories (repeatable)\n      --max-results N       Stop emitting after N results\n  -t, --type f|d|l          Filter by type: file, directory, symlink\n  -g, --glob                Glob-based pattern matching\n  -F, --fixed-strings       Literal substring pattern\n  -i, --ignore-case         Case-insensitive search\n  -s, --case-sensitive      Case-sensitive search (default: smart-case)\n  -p, --full-path           Match pattern against full path\n  -d, --max-depth N         Maximum traversal depth\n  -H, --hidden              Include hidden files and directories\n  -I, --no-ignore           Do not respect .gitignore files\n  -0, --print0              Separate results by NUL byte\n  -j, --threads N           Number of worker threads\n      --json                Emit structured NDJSON output\n      --map                 Emit compact polyglot symbol map (fn/type/const/mod@line)\n      --dirty               Only list git-dirty files (git status --porcelain=v2 -z)\n      --tracked             Only list git-tracked files directly from .git/index (DIRC v2/v3/v4)\n");
 }
 
 fn add_type_flag(opts: FdOpts&, val: const u8[:]) -> bool {
@@ -630,6 +714,8 @@ fn main() {
             else if a == "--json" || a == "--format=json" { opts.json_out = true; }
             else if a == "--format=text" { opts.json_out = false; }
             else if a == "--map" { opts.map_mode = true; }
+            else if a == "--dirty" { opts.dirty_only = true; }
+            else if a == "--tracked" { opts.tracked_only = true; }
             else if a == "--extension" && i < av.len { ext_add(el, av[i]); i += 1; }
             else if a == "--exclude" && i < av.len { excl_add(ex, av[i]); i += 1; }
             else if a == "--max-results" && i < av.len {
@@ -697,12 +783,21 @@ fn main() {
             }
             continue;
         }
-        if !opts.has_pat && !(opts.map_mode && is_dir(a)) {
+        // Lossless dir-arg promotion (`EXP-BLSD-1`): promote path-like directory args (`gfd /dir`, `gfd src/foo`, `gfd .`)
+        // plus `--map`/`--dirty` targets without hijacking bare `fd` patterns like `gfd test`!
+        let is_path_like = (a.len > 0 && a[0] == '.') || find_byte(a, '/') >= 0 || find_byte(a, '\\') >= 0;
+        let is_dir_target = is_dir(a) && (opts.map_mode || opts.dirty_only || is_path_like || (opts.tracked_only && i == av.len));
+        if !opts.has_pat && !is_dir_target {
             pat.append(a);
             opts.has_pat = true;
         } else {
             paths.push(a);
         }
+    }
+
+    if opts.dirty_only && opts.tracked_only {
+        write_stderr("gfd: --dirty and --tracked cannot be combined\n");
+        exit(2);
     }
 
     if !explicit_case && opts.has_pat && !has_upper(pat[..]) {
@@ -725,10 +820,24 @@ fn main() {
     var total_found: i64 = 0;
     var truncated = false;
     for p in paths {
-        let cnt, ok = find_root(p, pat[..], pat_norm[..], opts, el, ex, re, emitted, truncated);
+        var cnt: i64 = 0;
+        var ok = false;
+        if opts.dirty_only {
+            cnt, ok = run_dirty_root(p, opts, el, ex, pat[..], pat_norm[..], re, emitted, truncated);
+        } else if opts.tracked_only {
+            cnt, ok = run_tracked_root(p, opts, el, ex, pat[..], pat_norm[..], re, emitted, truncated);
+        } else {
+            cnt, ok = find_root(p, pat[..], pat_norm[..], opts, el, ex, re, emitted, truncated);
+        }
         total_found += cnt;
         if !ok {
-            write_stderr(str("gfd: ", p, ": No such directory\n")[..]);
+            if opts.tracked_only && is_dir(p) {
+                write_stderr(str("gfd: ", p, ": not a git repository (or unsupported/missing .git/index)\n")[..]);
+            } else if opts.dirty_only && is_dir(p) {
+                write_stderr(str("gfd: ", p, ": not a git repository\n")[..]);
+            } else {
+                write_stderr(str("gfd: ", p, ": No such directory\n")[..]);
+            }
             had_err = true;
         }
     }

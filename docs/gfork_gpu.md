@@ -1,6 +1,6 @@
 # Gfork Verified GPU Compute (`#gpu::kernel`, `stdlib/gpu.goose`)
 
-> **Status**: Live through **Phase 51 ✅ 100% COMPLETE (`HEAD f5503d0e`)** (Phases 28, 31C, 33C, 35B, 36C, 37C, 39B `gpu_wgsl`, `44B`/`44D` `gpu::open_best()` + 32-bit `run_exact_bfs_u32` + `VK_KHR_shader_atomic_int64` + 4-bit GPU SMEM `4.72–5.59×` + N-GPU `WorkDeque`, `45A` `ActivePairArena`, `47A` GPU SFU + async readback, `48C-0` static divergence/32-bank/PTX `.local 0 B` spill gate, `50A-1` `soa State3W[:]` + `warp_all`/`warp_any`/`atomic_load_u32`/`dp4a_s32` + `checks::gpu_abi_layout` + `claims.gpu` + `gfork.cert.v1` GPU binding + `par_gpu_uniformity.tla`, & **`50B` GPU BFS v2 `Quotient32BTable` `5.69 B/st` / `GpuTreeDb2L` / `GpuBfsArena` / `TSTS2` / `SU/SL/SV` `bra.uni` + `Fits32` + `tools/gpu_fuzz.py`**) — **zero CUDA Toolkit AND zero Vulkan SDK required** (`LoadLibraryExA` / `dlopen(..., RTLD_LOCAL)` for `nvcuda.dll`/`vulkan-1.dll`/`libcuda.so.1`/`libvulkan.so.1`/`libMoltenVK.dylib`, plus `Backend.CpuEmu` for GPU-less CI).  
+> **Status**: Live through **Phase 53C ✅ COMPLETE** (Phases 28–53C incl. `gpu_wgsl`, `gpu::open_best()`, 32-bit `run_exact_bfs_u32`, `VK_KHR_shader_atomic_int64`, 4-bit GPU SMEM `4.72–5.59×`, N-GPU `WorkDeque`, `ActivePairArena`, GPU SFU + async readback, `gpu_abi_layout`, `dp4a_s32`, GPU BFS v2 `Quotient32BTable` `5.69 B/st` / `GpuTreeDb2L` / `GpuBfsArena` / `TSTS2`, portable `2×u32` CAS 64-bit GPU tables + on-GPU `ws_rehash` + 16-level `ws_step` + 3→1 readback [`53C-CROSS-PILLAR-TRANSPLANTS`], & **CUDA/Vulkan 32-slot VRAM sub-pool, Vulkan Dynamic UBO + ping-pong bind cache + in-pass `pass_memset_u32`, & CUDA `WaitableTimer` + `CUevent` pool [`53C`]**) — **zero CUDA Toolkit AND zero Vulkan SDK required** (`LoadLibraryExA` / `dlopen(..., RTLD_LOCAL)` for `nvcuda.dll`/`vulkan-1.dll`/`libcuda.so.1`/`libvulkan.so.1`/`libMoltenVK.dylib`, plus `Backend.CpuEmu` for GPU-less CI).  
 > **Companion Docs**: [Benchmarks §5 & §8.4–§8.5](benchmarks.md#85-stage-36c-measured-zero-etl-parquetarrow--multi-backend-gpu-cuda--zero-sdk-vulkan-dgpuuma--pennycook-phi-showcase) · [Verification & Formal Methods §7](gfork_verification_and_formal.md#7-verified-gpu-compute-gpukernel-phase-28) · [Mechanical Sympathy](gfork_mechanical_sympathy.md) · [DMA TLA+ Model](design/gpu_stream.tla) · [Hybrid Scheduler TLA+ Model](design/gpu_hybrid.tla) · [Portability & Hybrid Compute Research](design/research_gpu_portability_hybrid_and_scale.md)
 
 Every `#gpu::kernel` in Gfork is standard Goose code that passes **three static proofs before a single GPU instruction is emitted**:
@@ -12,6 +12,7 @@ Every `#gpu::kernel` in Gfork is standard Goose code that passes **three static 
 
 ## 1. End-to-End Quickstart
 
+<!-- check-only -->
 ```goose
 import std, gpu;
 

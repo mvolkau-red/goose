@@ -398,7 +398,8 @@ fn handle_tsts2_plan_jsonl(s: const u8[:], snap: gpu_bfs::Tsts2Snapshot&, stats:
         }
     }
     let cmp_init = if req_has_init { req_init_hash } else { snap.init_hash };
-    let plan, lvl, dmask = gpu_bfs::tsts2_plan(snap, req_acts[..], has_live, cmp_init);
+    let plan, lvl, dm2048 = gpu_bfs::tsts2_plan_2048(snap, req_acts[..], has_live, cmp_init);
+    let dmask = dm2048.words[0];
     var pname: const u8[:] = "full_bfs";
     if plan == gpu_bfs::Tsts2Plan.InvRescanOnly { pname = "inv_rescan"; stats.inv_rescans += 1; }
     else if plan == gpu_bfs::Tsts2Plan.MonotoneDelta { pname = "monotone_delta"; stats.delta_bfs += 1; }
@@ -409,9 +410,215 @@ fn handle_tsts2_plan_jsonl(s: const u8[:], snap: gpu_bfs::Tsts2Snapshot&, stats:
     return true;
 }
 
-// Resident stdio / AF_UNIX JSONL GPU Arena daemon loop (Stage 50B + Stage 52A-3 real TSTS2 snapshot):
+fn append_json_escaped(out: u8[>..]&, s: const u8[:]) {
+    json::format_escaped(out, s);
+}
+
+// Stage 53B (`53B-TLA-GPU1`): Resident GPU `run_bfs` JSONL handler (Tier-A bitmap / Tier-B Q32 0ms-epoch / exact u64,
+// L2 `tla_cubin1` cached, optional `d_all_seen` capture, & exact `viol_key` counterexample reporting).
+fn handle_run_bfs_jsonl(ctx: const gpu::DeviceContext&, arena: gpu_bfs::GpuEpochArena&,
+                        cas_root: const u8[:], s: const u8[:],
+                        stats: GpuCasStats&, out: u8[>..]&) -> bool {
+    out.clear();
+    var ptx_path: u8[>..] = [];
+    var ptx_text: u8[>..] = [];
+    var entry_buf: u8[>..] = [];
+    var tier_buf: u8[>..] = [];
+    var init_keys: u64[>..] = [];
+    var space_size: i64 = 0;
+    var w_bits: i64 = 0;
+    var tbits: i64 = 18;
+    var fcap: i64 = arena.fcap;
+    var record_seen = true;
+    var neg_err = false;
+    var r = json::reader(s);
+    var scratch: u8[>..] = [];
+    json::each_member(r) { k =>
+        if k == "ptx" {
+            scratch.clear(); ptx_path.clear(); ptx_path.append(json::read_string(r, scratch));
+        } else if k == "ptx_text" {
+            scratch.clear(); ptx_text.clear(); ptx_text.append(json::read_string(r, scratch));
+        } else if k == "entry" {
+            scratch.clear(); entry_buf.clear(); entry_buf.append(json::read_string(r, scratch));
+        } else if k == "tier" {
+            scratch.clear(); tier_buf.clear(); tier_buf.append(json::read_string(r, scratch));
+        } else if k == "init_keys" {
+            json::each_element(r) {
+                let v = json::read_int(r);
+                if v <= 0 { neg_err = true; } else { init_keys.push(v as! u64); }
+            };
+        } else if k == "space_size" {
+            let v = json::read_int(r);
+            if v <= 0 { neg_err = true; } else { space_size = v; }
+        } else if k == "w_bits" {
+            let v = json::read_int(r);
+            if v <= 0 { neg_err = true; } else { w_bits = v; }
+        } else if k == "table_bits" {
+            let v = json::read_int(r);
+            if v < 6 || v > 29 { neg_err = true; } else { tbits = v; }
+        } else if k == "frontier_cap" {
+            let v = json::read_int(r);
+            if v <= 0 { neg_err = true; } else { fcap = v; }
+        } else if k == "record_seen" {
+            record_seen = json::read_bool(r);
+        } else {
+            json::skip_value(r);
+        }
+    };
+    if !json::finish(r) || neg_err {
+        out.append("{\"ok\":false,\"cmd\":\"run_bfs\",\"error\":\"malformed json command\"}\n");
+        return false;
+    }
+    if ptx_path.len > 0 && ptx_text.len == 0 {
+        if !read_file(ptx_path[..], ptx_text) {
+            out.append("{\"ok\":false,\"cmd\":\"run_bfs\",\"error\":\"cannot read ptx file\"}\n");
+            return false;
+        }
+    }
+    if ptx_text.len == 0 || init_keys.len == 0 {
+        out.append("{\"ok\":false,\"cmd\":\"run_bfs\",\"error\":\"run_bfs requires ptx/ptx_text and non-empty init_keys\"}\n");
+        return false;
+    }
+    let entry: const u8[:] = if entry_buf.len > 0 { entry_buf[..] } else { "bfs_step" };
+    let tier: const u8[:] = if tier_buf.len > 0 { tier_buf[..] } else { "q32" };
+    let k, ok_k, _ = load_kernel_cas_l2(ctx, cas_root, ptx_text[..], entry, stats);
+    if !ok_k {
+        gpu::unload(k);
+        out.append("{\"ok\":false,\"cmd\":\"run_bfs\",\"error\":\"failed to load GPU kernel\"}\n");
+        return false;
+    }
+    var rep = gpu_bfs::GpuBfsReport {};
+    let cfg = gpu_bfs::GpuBfsCfg { table_bits: tbits, frontier_cap: fcap, .. };
+    var ep: u32 = arena.run_epoch;
+    var recorded_out: i64 = 0;
+    if tier == "bitmap" {
+        var k32: u32[>..] = [];
+        for ik in init_keys {
+            if ik > 0xffffffff {
+                gpu::unload(k);
+                out.append("{\"ok\":false,\"cmd\":\"run_bfs\",\"error\":\"bitmap init_key exceeds u32\"}\n");
+                return false;
+            }
+            k32.push(ik as! u32);
+        }
+        gpu_bfs::run_exact_bfs_bitmap(ctx, k, k32[..], space_size, cfg, rep);
+    } else if tier == "u64" {
+        gpu_bfs::run_exact_bfs(ctx, k, init_keys[..], cfg, rep);
+    } else if tier == "q32" {
+        let eff_wb = if w_bits > 0 { w_bits } else { arena.bucket_bits + 20 };
+        let run_ep, did_ms = gpu_bfs::run_exact_bfs_epoch_q32(ctx, arena, k, init_keys[..], eff_wb, record_seen, cfg, rep);
+        ep = run_ep;
+        recorded_out = arena.last_states;
+        if rep.ok || rep.violation {
+            if did_ms { stats.full_memsets += 1; } else { stats.epoch_resets += 1; }
+        }
+    } else {
+        gpu::unload(k);
+        out.append("{\"ok\":false,\"cmd\":\"run_bfs\",\"error\":\"unknown tier (expected bitmap|q32|u64)\"}\n");
+        return false;
+    }
+    gpu::unload(k);
+    format(out, "{\"ok\":", rep.ok, ",\"cmd\":\"run_bfs\",\"tier\":\"", tier,
+           "\",\"violation\":", rep.violation, ",\"viol_key\":", rep.viol_key,
+           ",\"states\":", rep.states, ",\"levels\":", rep.levels,
+           ",\"epoch\":", ep, ",\"recorded\":", recorded_out,
+           ",\"kernel_ms\":", rep.kernel_ms, ",\"total_ms\":", rep.total_ms);
+    if !rep.ok && !rep.violation && rep.err.len > 0 {
+        out.append(",\"error\":\"");
+        append_json_escaped(out, rep.err[..]);
+        out.push('"');
+    }
+    out.append("}\n");
+    return rep.ok || rep.violation;
+}
+
+// Stage 53B (`53B-TLA-GPU1`): Resident `<2 ms` GPU `inv_rescan` JSONL handler over `arena.d_all_seen`.
+fn handle_inv_rescan_jsonl(ctx: const gpu::DeviceContext&, arena: gpu_bfs::GpuEpochArena&,
+                           cas_root: const u8[:], s: const u8[:],
+                           stats: GpuCasStats&, out: u8[>..]&) -> bool {
+    out.clear();
+    var ptx_path: u8[>..] = [];
+    var ptx_text: u8[>..] = [];
+    var entry_buf: u8[>..] = [];
+    var states: u64[>..] = [];
+    var n_states: i64 = -1;
+    var neg_err = false;
+    var r = json::reader(s);
+    var scratch: u8[>..] = [];
+    json::each_member(r) { k =>
+        if k == "ptx" {
+            scratch.clear(); ptx_path.clear(); ptx_path.append(json::read_string(r, scratch));
+        } else if k == "ptx_text" {
+            scratch.clear(); ptx_text.clear(); ptx_text.append(json::read_string(r, scratch));
+        } else if k == "entry" {
+            scratch.clear(); entry_buf.clear(); entry_buf.append(json::read_string(r, scratch));
+        } else if k == "n_states" {
+            let v = json::read_int(r);
+            if v <= 0 { neg_err = true; } else { n_states = v; }
+        } else if k == "states" {
+            json::each_element(r) {
+                let v = json::read_int(r);
+                if v <= 0 { neg_err = true; } else { states.push(v as! u64); }
+            };
+        } else {
+            json::skip_value(r);
+        }
+    };
+    if !json::finish(r) || neg_err {
+        out.append("{\"ok\":false,\"cmd\":\"inv_rescan\",\"error\":\"malformed json command\"}\n");
+        return false;
+    }
+    if ptx_path.len > 0 && ptx_text.len == 0 {
+        if !read_file(ptx_path[..], ptx_text) {
+            out.append("{\"ok\":false,\"cmd\":\"inv_rescan\",\"error\":\"cannot read ptx file\"}\n");
+            return false;
+        }
+    }
+    if ptx_text.len == 0 {
+        out.append("{\"ok\":false,\"cmd\":\"inv_rescan\",\"error\":\"inv_rescan requires ptx or ptx_text\"}\n");
+        return false;
+    }
+    if states.len > 0 {
+        if states.len > arena.all_cap {
+            out.append("{\"ok\":false,\"cmd\":\"inv_rescan\",\"error\":\"states exceeds arena.all_cap\"}\n");
+            return false;
+        }
+        gpu::upload_raw_u64s(ctx, arena.d_all_seen, states[..]);
+        arena.last_states = states.len;
+        if n_states <= 0 { n_states = states.len; }
+    } else if n_states <= 0 {
+        n_states = arena.last_states;
+    }
+    if n_states <= 0 || n_states > arena.last_states || n_states > arena.all_cap {
+        out.append("{\"ok\":false,\"cmd\":\"inv_rescan\",\"error\":\"requested n_states exceeds resident states or arena.all_cap\"}\n");
+        return false;
+    }
+    let entry: const u8[:] = if entry_buf.len > 0 { entry_buf[..] } else { "inv_rescan" };
+    let k, ok_k, _ = load_kernel_cas_l2(ctx, cas_root, ptx_text[..], entry, stats);
+    if !ok_k {
+        gpu::unload(k);
+        out.append("{\"ok\":false,\"cmd\":\"inv_rescan\",\"error\":\"failed to load inv_rescan GPU kernel\"}\n");
+        return false;
+    }
+    var rep = gpu_bfs::GpuBfsReport {};
+    gpu_bfs::run_inv_rescan_gpu(ctx, arena, k, n_states, 256, rep);
+    gpu::unload(k);
+    if rep.ok || rep.violation { stats.inv_rescans += 1; }
+    format(out, "{\"ok\":", rep.ok, ",\"cmd\":\"inv_rescan\",\"violation\":", rep.violation,
+           ",\"viol_key\":", rep.viol_key, ",\"states\":", rep.states,
+           ",\"kernel_ms\":", rep.kernel_ms, ",\"total_ms\":", rep.total_ms);
+    if !rep.ok && !rep.violation && rep.err.len > 0 {
+        out.append(",\"error\":\"");
+        append_json_escaped(out, rep.err[..]);
+        out.push('"');
+    }
+    out.append("}\n");
+    return rep.ok || rep.violation;
+}
+
+// Resident stdio / AF_UNIX JSONL GPU Arena daemon loop (Stage 50B + 52A-3 + 53B-TLA-GPU1):
 // Keeps `gpu::DeviceContext` + `gpu_bfs::GpuEpochArena` hot across edits (0.0 ms epoch reset,
-// `<5 ms` warm turnaround, `TSTS2` plan routing, & live progress events for `studio`).
+// `<5 ms` warm turnaround, `TSTS2` plan routing, live `run_bfs`/`inv_rescan` + `viol_key` witness).
 fn run_gpu_arena_stdio(cas_root: const u8[:], bucket_bits: i64, fcap: i64) -> i64 {
     let ctx, ok_ctx = gpu::open_best();
     if !ok_ctx {
@@ -471,6 +678,7 @@ fn run_gpu_arena_stdio(cas_root: const u8[:], bucket_bits: i64, fcap: i64) -> i6
         if cmd == "stats" {
             format(out, "{\"ok\":true,\"cmd\":\"stats\",\"runs\":", arena.runs,
                    ",\"epoch\":", arena.run_epoch, ",\"memsets\":", arena.memsets,
+                   ",\"last_states\":", arena.last_states,
                    ",\"ptx_hits\":", stats.ptx_hits, ",\"ptx_misses\":", stats.ptx_misses,
                    ",\"cubin_hits\":", stats.cubin_hits, ",\"cubin_misses\":", stats.cubin_misses,
                    ",\"inv_rescans\":", stats.inv_rescans, ",\"delta_bfs\":", stats.delta_bfs,
@@ -493,7 +701,16 @@ fn run_gpu_arena_stdio(cas_root: const u8[:], bucket_bits: i64, fcap: i64) -> i6
             write_stdout(out[..]);
             continue;
         }
-        let _ = cas_root;
+        if cmd == "run_bfs" {
+            let _ = handle_run_bfs_jsonl(ctx, arena, cas_root, s, stats, out);
+            write_stdout(out[..]);
+            continue;
+        }
+        if cmd == "inv_rescan" {
+            let _ = handle_inv_rescan_jsonl(ctx, arena, cas_root, s, stats, out);
+            write_stdout(out[..]);
+            continue;
+        }
         write_stdout("{\"ok\":false,\"error\":\"unknown command\"}\n");
     }
 

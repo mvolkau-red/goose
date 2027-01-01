@@ -107,7 +107,7 @@ GOOSE_IMPL void TypeExpr::Dump(string &s, size_t limit) const {
     switch (kind) {
         case TY_INT:
             s += IntStorageName(intstorage);
-            if (ix) Append(s, ix->upto ? " upto " : " in ", ix->name);
+            if (ix) Append(s, ix->upto ? " upto " : ix->opt ? " in? " : " in ", ix->name);
             break;
         case TY_CONSTARG: Append(s, constarg); break;
         case TY_FLT:  s += FltStorageName(fltstorage); break;
@@ -267,10 +267,12 @@ GOOSE_IMPL void DumpOperand(string &s, const Node *n, int ind, bool postfix = fa
 }
 
 // The statements and tail of a block, one per line, through the closing
-// brace; Block and FunVal share the shape.
-GOOSE_IMPL void DumpBlockBody(string &s, const Block *b, int ind) {
+// brace; Block and FunVal share the shape. The first `skip` statements are
+// left out.
+GOOSE_IMPL void DumpBlockBody(string &s, const Block *b, int ind, size_t skip = 0) {
     for (auto st : b->stmts) {
         if (auto vd = Is<VarDecl>(st); vd && vd->synthetic_header) continue;
+        if (skip) { skip--; continue; }
         NL(s, ind + 1);
         st->Dump(s, ind + 1);
         // A final expression statement needs its semicolon even after a
@@ -549,6 +551,12 @@ GOOSE_IMPL void ConstFor::Dump(string &s, int ind) const {
             constants[i]->Dump(s, ind);
         }
         s += "]";
+    } else if (source == ES_RANGE) {
+        if (constants.size() >= 2) {
+            constants[0]->Dump(s, ind);
+            s += range_inclusive ? "..=" : "..";
+            constants[1]->Dump(s, ind);
+        }
     } else {
         s += source == ES_FIELDS ? "fields<" : source == ES_VARIANTS ? "variants<" : "types<";
         for (size_t i = 0; i < types.size(); i++) {
@@ -624,6 +632,12 @@ GOOSE_IMPL void ConstQuery::Dump(string &s, int) const {
             case Q_IS_ENUM: return "is_enum";
             case Q_IS_SLICE: return "is_slice";
             case Q_IS_ARRAY: return "is_array";
+            case Q_FIELD_COUNT: return "field_count";
+            case Q_VARIANT_COUNT: return "variant_count";
+            case Q_HAS_FIELD: return "has_field";
+            case Q_IS_ROOT: return "is_root";
+            case Q_IS_SOA: return "is_soa";
+            case Q_IS_SEALED: return "is_sealed";
             case Q_EFFECTS_HAS: return "effects_has";
             case Q_EFFECTS_MASK: return "effects";
             case Q_EFFECTS_SUBSET: return "effects_subset";
@@ -633,7 +647,7 @@ GOOSE_IMPL void ConstQuery::Dump(string &s, int) const {
     Append(s, qname(), "<");
     if (query == Q_HAS_DEFAULT) {
         s += name;
-    } else if (query == Q_HAS_NOTE || query == Q_NOTE_ARG || query == Q_HOLDS_NOTE) {
+    } else if (query == Q_HAS_NOTE || query == Q_NOTE_ARG || query == Q_HOLDS_NOTE || query == Q_HAS_FIELD) {
         if (!types.empty()) types[0]->Dump(s);
         else s += name;
         s += ", ";
@@ -1112,9 +1126,7 @@ GOOSE_IMPL void FnDecl::Dump(string &s, int ind) const {
     }
     if (sf->trusted) s += "trusted ";
     if (sf->ispure) s += "pure ";
-    // A nested function takes its enclosing function's checkfree.
-    if (sf->checkfree && !(sf->isnested && sf->outer && sf->outer->checkfree))
-        s += "checkfree ";
+    if (auto claim = sf->WrittenClaim(); !claim.empty()) s += cat(claim, " ");
     if (sf->issimd) s += "simd ";
     if (sf->isinline) s += "inline ";
     if (sf->isrec) s += "recursive ";
@@ -1170,6 +1182,7 @@ GOOSE_IMPL void FnDecl::Dump(string &s, int ind) const {
         s += " -> ";
         for (size_t i = 0; i < sf->rets.size(); i++) {
             if (i) s += ", ";
+            if (auto name = sf->ResultNameOf(i); !name.empty()) Append(s, name, ": ");
             sf->rets[i]->Dump(s);
         }
     }
@@ -1187,13 +1200,28 @@ GOOSE_IMPL void FnDecl::Dump(string &s, int ind) const {
         s += ", ";
         ca->msg->Dump(s, ind);
     }
+    if (sf->clause) {
+        s += " requires ";
+        DumpOperand(s, sf->clause, ind);
+    }
+    if (sf->promise) {
+        s += " ensures ";
+        DumpOperand(s, sf->promise, ind);
+    }
     if (sf->isextern) {
         if (sf->cname != sf->name) { s += " = "; EscapeString(s, sf->cname, '"'); }
         s += ";";
         return;
     }
-    s += " ";
-    sf->body->Dump(s, ind);
+    // The asserts that check the clause are not in the source.
+    size_t checks = 0;
+    for (auto st : sf->body->stmts) {
+        auto c = Is<Call>(st);
+        if (!c || !c->req) break;
+        checks++;
+    }
+    s += " {";
+    DumpBlockBody(s, sf->body, ind, checks);
 }
 
 GOOSE_IMPL void StructDecl::Dump(string &s, int ind) const {
@@ -1232,6 +1260,12 @@ GOOSE_IMPL void EnumDecl::Dump(string &s, int ind) const {
     DumpNotes(s, en->notes, ind);
     Append(s, "enum ", en->qname);
     DumpGenerics(s, en->generics);
+    for (auto ca : en->const_requires) {
+        s += " const requires ";
+        DumpOperand(s, ca->cond, ind);
+        s += ", ";
+        ca->msg->Dump(s, ind);
+    }
     s += " {";
     for (auto &v : en->variants) {
         if (!v.notes.empty()) { NL(s, ind + 1); DumpNotes(s, v.notes, ind + 1); }

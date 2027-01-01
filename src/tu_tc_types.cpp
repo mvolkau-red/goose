@@ -10,6 +10,29 @@ void TypeCheckProgram(Ast &ast, bool library, bool nomain, bool skip_unreached) 
     TypeCheck tc(ast, library, nomain, skip_unreached);
 }
 
+Ast &TypeCheckProgram(unique_ptr<Ast> &tree, bool library, bool nomain,
+                      const function<void()> &reindex) {
+    TypeCheck::GlobalViews views;
+    for (;;) {
+        auto count = views.size();
+        vector<Diagnostic> diags;
+        try {
+            TypeCheck::Saved<decltype(tree->sink)> sink(tree->sink,
+                [&](const Diagnostic &d) { diags.push_back(d); });
+            TypeCheck tc(*tree, library, nomain, views);
+        } catch (const CompileError &) {
+            for (auto &d : diags) tree->Emit(d);
+            throw;
+        }
+        if (views.size() == count || !tree->errors.empty()) {
+            for (auto &d : diags) tree->Emit(d);
+            return *tree;
+        }
+        tree = ReparseForViews(*tree);
+        if (reindex) reindex();
+    }
+}
+
 RecheckStatus RecheckSingleFnSpec(Ast &ast, FnSpec *sp, Block *new_body) {
     TypeCheck tc(TypeCheck::SingleSpecTag {}, ast);
     return tc.RecheckSingleSpec(sp, new_body);

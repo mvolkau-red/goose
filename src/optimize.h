@@ -191,8 +191,7 @@ struct Optimizer {
         if (!a || !b || a->kind != b->kind) return false;
         switch (a->kind) {
             case TY_INT:
-                return a->intstorage == b->intstorage && !a->ix == !b->ix &&
-                       (!a->ix || (a->ix->arr == b->ix->arr && a->ix->upto == b->ix->upto));
+                return a->intstorage == b->intstorage && SameIndexT(a->ix, b->ix);
             case TY_FLT:  return a->fltstorage == b->fltstorage;
             case TY_BOOL: case TY_VOID: return true;
             case TY_CONSTVAL: return ConstValEq(a, b);
@@ -360,6 +359,33 @@ struct Optimizer {
         auto found = false;
         RunChildren(n, [&](Node *ch) { found = found || NeedsCheckfreeScope(ch); });
         return found;
+    }
+
+    // The same for an abortfree function, where codegen follows the enclosing
+    // InlineBlocks (CodeGen::Bodies) for all it writes that can abort. Only a
+    // number, reference or slice worked out by what has no check at all does
+    // without the block.
+    static bool NeedsAbortfreeScope(Node *v, TypeExpr *as) {
+        auto plain = [](TypeExpr *t) {
+            return t && (ScalarType(t) || t->kind == TY_REF || t->kind == TY_SLICE);
+        };
+        return !plain(v->exprtype) || !plain(as) || !NeverAborts(v);
+    }
+    static bool NeverAborts(Node *n) {
+        if (!n || Is<Ident>(n) || Is<IntLit>(n) || Is<FltLit>(n) || Is<BoolLit>(n)) return true;
+        if (auto d = Is<Dot>(n)) return NeverAborts(d->obj);
+        if (auto u = Is<Unary>(n)) return NeverAborts(u->child);
+        if (auto ac = Is<AsCast>(n))
+            return ScalarType(ac->totype) && !ac->totype->ix && NeverAborts(ac->child);
+        if (auto b = Is<Binary>(n)) {
+            auto t = b->left->exprtype;
+            auto divides = (b->op == T_DIV || b->op == T_MOD) && !(t && t->kind == TY_FLT);
+            return !divides && NeverAborts(b->left) && NeverAborts(b->right);
+        }
+        if (auto fi = Is<IfExpr>(n))
+            return NeverAborts(fi->cond) && NeverAborts(fi->thenb) && NeverAborts(fi->elseb);
+        if (auto bl = Is<Block>(n)) return bl->stmts.empty() && NeverAborts(bl->tail);
+        return false;
     }
 
     // C nesting. Codegen opens a C block for every Block -- a function or
@@ -585,6 +611,9 @@ struct Optimizer {
         auto multiret = sp->rets.size() > 1;
         function<void(Node *, int)> rec = [&](Node *n, int d) {
             if (!n) return;
+            // A `requires` clause does not count toward its function's size:
+            // declaring one leaves the calls inlined that were.
+            if (auto c = Is<Call>(n); c && c->req) return;
             info.nodecount++;
             if (Is<Block>(n)) info.nest = max(info.nest, ++d);   // Its children sit inside it.
             if (auto c = Is<Call>(n)) {
@@ -644,6 +673,28 @@ struct Optimizer {
         // Once more, where the callees still used once now inline: the walk
         // takes the same decisions as before for everything else.
         if (any) OptBlock(sp->body);
+    }
+
+    // How many of a body's first statements check its `requires` clause
+    // (Requirement).
+    static size_t Requires(const Block *b) {
+        size_t n = 0;
+        for (; n < b->stmts.size(); n++)
+            if (auto c = Is<Call>(b->stmts[n]); !c || !c->req || c->req->call.line) break;
+        return n;
+    }
+
+    // The checks among stmts that stand at the head of a function's body
+    // become those of one call of it, passing args.
+    void RequireAt(span<Node *const> stmts, const Call *call, const vector<Node *> &args) {
+        size_t k = 0;
+        for (auto st : stmts) {
+            auto c = Is<Call>(st);
+            if (!c || !c->req || c->req->call.line) continue;
+            auto &r = *c->req;
+            c->req = ast.NewRequirement({ r.sf, r.cond, call->line, RequirementText(r, &args) });
+            c->nobc = call->MetRequirement(k++);
+        }
     }
 
     // Accumulator tail-recursion elimination, defined in optimize_tre.h.
@@ -812,8 +863,9 @@ struct Inliner {
     }
 
     // The free variables a copied call to a nested function passes: what the
-    // original call passed, as copied, and every captured variable of the
-    // body this copy replaced.
+    // original call passed, as copied, and every variable of the body this
+    // copy replaced, since the callee's effects (BCE::CallKills) also name
+    // what a captured reference points at, which need not be captured.
     void RemapFreeVars(const Call *from, Call *to) {
         auto add = [&](VarDef *v, VarDef *nv) {
             if (v == nv) return;
@@ -821,7 +873,7 @@ struct Inliner {
             to->fvremap.push_back({ v, nv });
         };
         for (auto &p : from->fvremap) add(p.first, Remap(p.second));
-        for (auto &kv : vmap) if (kv.first->captured) add(kv.first, kv.second);
+        for (auto &kv : vmap) add(kv.first, kv.second);
         for (auto &kv : outer) add(kv.first, kv.second);
     }
 
@@ -846,6 +898,9 @@ struct Inliner {
         cpdepth++;
         auto r = n->Cp1(*this);
         r->end = n->end;
+        // A field default's source is outside its user. Keep the innermost
+        // user through successive copies, unless the call takes its place.
+        if (r->line.inlinedspec < 0) r->line.inlinedspec = src->id;
         if (atsite && ast.StdlibFile(r->line.fileidx)) {
             r->line = site;
             r->end = Line {};
@@ -872,12 +927,14 @@ struct Inliner {
     // A copied variable's provenance still names the variables of the body
     // it was copied from; point it at their copies, so that an analysis
     // following a copied reference to its root (BCE's aliasing) lands on the
-    // variable the copied body declares. A root the copy does not own -- an
-    // outer local, a parameter's class root -- stays as it is.
+    // variable the copied body declares, or the one the call being inlined
+    // passes for an outer local. Any other root, such as a parameter's class
+    // root, stays as it is.
     void RemapProvenance() {
         auto remap = [&](VarDef *&r) {
-            auto it = r ? vmap.find(r) : vmap.end();
-            if (it != vmap.end()) r = it->second;
+            if (!r) return;
+            if (auto it = vmap.find(r); it != vmap.end()) r = it->second;
+            else if (auto o = outer.find(r); o != outer.end()) r = o->second;
         };
         for (auto &kv : vmap) {
             auto nv = kv.second;
@@ -1005,6 +1062,7 @@ GOOSE_IMPL Node *Optimizer::TryInline(Call *c) {
         }
     }
     auto body = inl.CpBlock(K->body);
+    RequireAt(body->stmts, c, argnodes);
     body->stmts.insert(body->stmts.begin(), decls.begin(), decls.end());
     auto ib = ast.New<InlineBlock>(c->line, K->sf, K, body);
     ib->exprtype = c->exprtype;
@@ -1080,7 +1138,8 @@ GOOSE_IMPL Node *Optimizer::TryInline(Call *c) {
     // lose it: codegen takes an operator's type from the operand's exprtype,
     // so `narrow_u8() + wide` would compute at u8 after inlining.
     auto unwrap = [&](Node *v) -> Node * {
-        if (K->sf->checkfree && NeedsCheckfreeScope(v)) return ib;
+        if (K->sf->abortfree ? NeedsAbortfreeScope(v, c->exprtype)
+                             : K->sf->checkfree && NeedsCheckfreeScope(v)) return ib;
         return RestoreType(v, c->exprtype);
     };
     if (body->stmts.empty() && body->tail && !ReturnsTo(body->tail, K->sf))
@@ -1107,8 +1166,16 @@ GOOSE_IMPL Node *FltLit::Cp1(Inliner &inl) const { return Clone1(inl.ast); }
 // Specialization eliminates every expansion before these passes.
 GOOSE_IMPL Node *ConstFor::Cp1(Inliner &) const { assert(false); return nullptr; }
 GOOSE_IMPL Node *ConstFor::Opt(Optimizer &) { assert(false); return nullptr; }
-GOOSE_IMPL Node *ConstIf::Cp1(Inliner &) const { assert(false); return nullptr; }
-GOOSE_IMPL Node *ConstIf::Opt(Optimizer &) { assert(false); return nullptr; }
+GOOSE_IMPL Node *ConstIf::Cp1(Inliner &inl) const {
+    if (lowered) return inl.Cp(lowered);
+    assert(false);
+    return nullptr;
+}
+GOOSE_IMPL Node *ConstIf::Opt(Optimizer &o) {
+    if (lowered) return o.Opt(lowered);
+    assert(false);
+    return nullptr;
+}
 GOOSE_IMPL Node *ConstAssert::Cp1(Inliner &) const { assert(false); return nullptr; }
 GOOSE_IMPL Node *ConstAssert::Opt(Optimizer &) { assert(false); return nullptr; }
 GOOSE_IMPL Node *ConstQuery::Cp1(Inliner &inl) const {
@@ -1237,6 +1304,9 @@ GOOSE_IMPL Node *Call::Cp1(Inliner &inl) const {
     c->from_contract = from_contract;
     c->srcfunc = srcfunc;
     c->ownedchunk = ownedchunk;
+    c->nobc = nobc;
+    c->req = req;
+    c->reqsmet = reqsmet;
     c->qtype = qtype;
     c->shaderblob = shaderblob;
     c->rettypes = rettypes;
@@ -1255,7 +1325,9 @@ GOOSE_IMPL Node *Call::Cp1(Inliner &inl) const {
 }
 
 GOOSE_IMPL Node *Index::Cp1(Inliner &inl) const {
-    return inl.ast.New<Index>(line, inl.Cp(obj), inl.Cp(idx));
+    auto c = inl.ast.New<Index>(line, inl.Cp(obj), inl.Cp(idx));
+    c->nobc = nobc;
+    return c;
 }
 
 GOOSE_IMPL Node *SliceExpr::Cp1(Inliner &inl) const {
@@ -1265,6 +1337,7 @@ GOOSE_IMPL Node *SliceExpr::Cp1(Inliner &inl) const {
     c->lo_from_end = lo_from_end;
     c->hi_from_end = hi_from_end;
     c->cmpview = cmpview;
+    c->nobc = nobc;
     return c;
 }
 
@@ -1272,6 +1345,7 @@ GOOSE_IMPL Node *AsCast::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<AsCast>(line, inl.Cp(child), type, unchecked);
     c->implicit = implicit;
     c->totype = totype;
+    c->nobc = nobc;
     return c;
 }
 
@@ -1643,7 +1717,10 @@ GOOSE_IMPL Node *Call::Opt(Optimizer &o) {
     if (defaultinit) defaultinit = o.Opt(defaultinit);
     if (builtin == B_ASSERT) {
         if (auto b = Is<BoolLit>(FirstArg()); b && b->val && o.TakeOpt()) {
+            // A constant clause still counts at each call of this specialization.
+            if (req && !req->call.line) return this;
             o.folded++;
+            if (req) o.ast.foldedreqs.push_back(req);
             return o.EmptyBlock(this);
         }
     }

@@ -172,3 +172,175 @@ fn write_frame(out: u8[>..]&, opcode: u8, payload: const u8[:], fin: bool = true
     out.append(payload);
     if masked && n > 0 { mask_payload(out[start..], mask); }
 }
+
+// ---- `53C-WEB-BATTERIES`: RFC 6455 Client Upgrade & Fragmentation Assembler ----
+
+pure fn ws_no_ctl_crlf(s: const u8[:]) -> bool {
+    for c in s {
+        if c <= 0x20 || c == 0x7F { return false; }
+    }
+    return true;
+}
+
+pure fn ws_valid_hdr_name(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    for c in s {
+        if c <= 0x20 || c == 0x7F || c == ':' { return false; }
+    }
+    return true;
+}
+
+pure fn ws_valid_hdr_val(s: const u8[:]) -> bool {
+    for c in s {
+        if (c < 0x20 && c != '\t') || c == 0x7F { return false; }
+    }
+    return true;
+}
+
+pure fn ws_valid_extra_headers(hdrs: const u8[:]) -> bool {
+    if hdrs.len == 0 { return true; }
+    if hdrs.len < 4 || hdrs[hdrs.len - 2] != '\r' || hdrs[hdrs.len - 1] != '\n' { return false; }
+    var pos: i64 = 0;
+    while pos < hdrs.len {
+        let eol = find(hdrs[pos..], "\r\n");
+        if eol <= 0 { return false; } // rejects empty line (`\r\n\r\n`) or missing CRLF
+        let line = hdrs[pos..pos + eol];
+        let col = find_byte(line, ':');
+        if col <= 0 || !ws_valid_hdr_name(line[..col]) || !ws_valid_hdr_val(line[col + 1..]) { return false; }
+        pos += eol + 2;
+    }
+    return true;
+}
+
+// Builds an RFC 6455 §4.1 client WebSocket HTTP/1.1 upgrade request (omits permessage-deflate so RSV1 == 0).
+fn build_client_upgrade(host_port: const u8[:], path: const u8[:], key_b64: const u8[:],
+                        out: u8[>..]&, extra_headers: const u8[:] = "") -> bool {
+    if host_port.len == 0 || path.len == 0 || path[0] != '/' || key_b64.len != 24 { return false; }
+    if !ws_no_ctl_crlf(host_port) || !ws_no_ctl_crlf(path) || !ws_no_ctl_crlf(key_b64) { return false; }
+    if !ws_valid_extra_headers(extra_headers) { return false; }
+    out.append("GET "); out.append(path); out.append(" HTTP/1.1\r\nHost: ");
+    out.append(host_port);
+    out.append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+    out.append(key_b64);
+    out.append("\r\nSec-WebSocket-Version: 13\r\n");
+    if extra_headers.len > 0 { out.append(extra_headers); }
+    out.append("\r\n");
+    return true;
+}
+
+pure fn ws_header_has_token_ci(val: const u8[:], want: const u8[:]) -> bool {
+    var pos: i64 = 0;
+    while pos < val.len {
+        let comma = find_byte(val[pos..], ',');
+        let end = if comma < 0 { val.len } else { pos + comma };
+        var a = pos;
+        var b = end;
+        while a < b && (val[a] == ' ' || val[a] == '\t') { a += 1; }
+        while b > a && (val[b - 1] == ' ' || val[b - 1] == '\t') { b -= 1; }
+        if b - a == want.len && eq_ignore_ascii_case(val[a..b], want) { return true; }
+        pos = end + 1;
+    }
+    return false;
+}
+
+// Verifies an RFC 6455 §4.2.2 server 101 Switching Protocols upgrade response.
+// Returns `> 0` (header bytes consumed), `0` if incomplete (`\r\n\r\n` not yet seen), or `-1` on invalid response.
+fn verify_upgrade_resp(buf: const u8[:], client_key: const u8[:]) -> i64 {
+    let hdr_end = find(buf, "\r\n\r\n");
+    if hdr_end < 0 { return if buf.len > 16384 { -1 } else { 0 }; }
+    if hdr_end > 16384 { return -1; }
+    let hdrs = buf[..hdr_end];
+    let first_eol = find(hdrs, "\r\n");
+    let sline = if first_eol < 0 { hdrs } else { hdrs[..first_eol] };
+    if sline.len < 12 || sline[..12] != "HTTP/1.1 101" || !ws_valid_hdr_val(sline) { return -1; }
+    if sline.len > 12 && sline[12] != ' ' { return -1; }
+    var want_accept: u8[>..] = [];
+    accept_key(client_key, want_accept);
+    var has_upg = false;
+    var has_conn = false;
+    var has_acc = false;
+    var pos = if first_eol < 0 { hdrs.len } else { first_eol + 2 };
+    while pos < hdrs.len {
+        let nl = find(hdrs[pos..], "\r\n");
+        let line = if nl < 0 { hdrs[pos..] } else { hdrs[pos..pos + nl] };
+        pos = if nl < 0 { hdrs.len } else { pos + nl + 2 };
+        let col = find_byte(line, ':');
+        if col <= 0 { return -1; }
+        let nm = line[..col];
+        if !ws_valid_hdr_name(nm) { return -1; }
+        var vs = col + 1;
+        var ve = line.len;
+        while vs < ve && (line[vs] == ' ' || line[vs] == '\t') { vs += 1; }
+        while ve > vs && (line[ve - 1] == ' ' || line[ve - 1] == '\t') { ve -= 1; }
+        let val = line[vs..ve];
+        if !ws_valid_hdr_val(val) { return -1; }
+        if eq_ignore_ascii_case(nm, "upgrade") {
+            if ws_header_has_token_ci(val, "websocket") { has_upg = true; }
+        } else if eq_ignore_ascii_case(nm, "connection") {
+            if ws_header_has_token_ci(val, "upgrade") { has_conn = true; }
+        } else if eq_ignore_ascii_case(nm, "sec-websocket-accept") {
+            if has_acc || val != want_accept[..] { return -1; }
+            has_acc = true;
+        } else if eq_ignore_ascii_case(nm, "sec-websocket-extensions") {
+            if val.len > 0 { return -1; } // RFC 6455 §4.1 item 9: client sent no extensions!
+        }
+    }
+    if !has_upg || !has_conn || !has_acc { return -1; }
+    return hdr_end + 4;
+}
+
+const MSG_MORE: i64 = 0;
+const MSG_DATA: i64 = 1;
+const MSG_CTRL: i64 = 2;
+const MSG_ERR:  i64 = -1;
+
+// Stateful RFC 6455 §5.4 message fragmentation assembler with interleaved control-frame support.
+root struct MsgAssembler {
+    buf:     u8[>..] = [],
+    opcode:  u8      = 0,
+    in_frag: bool    = false,
+    max_msg: i64     = 16777216,
+}
+
+fn assembler_reset(a: MsgAssembler&) {
+    a.buf.clear();
+    a.opcode = 0;
+    a.in_frag = false;
+}
+
+fn assembler_feed(a: MsgAssembler&, fr: const Frame&, payload: const u8[:],
+                  out_opcode: u8&, out_msg: u8[>..]&) -> i64 {
+    out_msg.clear();
+    if (fr.opcode & 8) != 0 {
+        if fr.opcode != OP_CLOSE && fr.opcode != OP_PING && fr.opcode != OP_PONG { return MSG_ERR; }
+        if !fr.fin || payload.len > 125 { return MSG_ERR; }
+        out_opcode = fr.opcode;
+        out_msg.append(payload);
+        return MSG_CTRL;
+    }
+    if fr.opcode == OP_CONT {
+        if !a.in_frag { return MSG_ERR; }
+        if a.max_msg <= 0 || payload.len > a.max_msg - a.buf.len { assembler_reset(a); return MSG_ERR; }
+        a.buf.append(payload);
+        if fr.fin {
+            out_opcode = a.opcode;
+            out_msg.append(a.buf[..]);
+            assembler_reset(a);
+            return MSG_DATA;
+        }
+        return MSG_MORE;
+    }
+    if fr.opcode != OP_TEXT && fr.opcode != OP_BINARY { return MSG_ERR; }
+    if a.in_frag { assembler_reset(a); return MSG_ERR; }
+    if a.max_msg <= 0 || payload.len > a.max_msg { return MSG_ERR; }
+    if fr.fin {
+        out_opcode = fr.opcode;
+        out_msg.append(payload);
+        return MSG_DATA;
+    }
+    a.buf.clear();
+    a.buf.append(payload);
+    a.opcode = fr.opcode;
+    a.in_frag = true;
+    return MSG_MORE;
+}

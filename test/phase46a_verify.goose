@@ -552,7 +552,7 @@ fn wire_recv_n_resps(fd: i64, expected: i64, rx: u8[>..]&) -> bool {
 }
 
 fn t4_live_gfork_node_and_http_s3_50k_lsn_e2e(gbin: const u8[:]) -> bool {
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td);
     let work = str(td[..], "/gfork_p46a_", pid());
     let _ = fs::remove_tree(work[..]);

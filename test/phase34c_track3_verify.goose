@@ -95,11 +95,11 @@ fn test_1_scan_fast_and_5_byte_scanners(s: test::Suite&) {
     csv::format_field(co, "a;b", ';');
     test::eq_str(s, "csv_custom_sep", co[..], "\"a;b\"");
 
-    // HTTP header name space rejection past 24 B (`LUT_HTTP_HDR_NAME`) + `url_decode`
+    // HTTP header name space rejection past 24 B (`LUT_HTTP_TCHAR`) + `url_decode`
     var req = http::Req { .. };
-    let bad_hdr = "GET / HTTP/1.1\r\nX-Very-Long-Header-Name-With Space: ok\r\n\r\n";
-    test::eq_i64(s, "http_long_hdr_space_rejected", http::parse_request(bad_hdr, req), -1);
-    let good_hdr = "GET / HTTP/1.1\r\nX-Very-Long-Header-Name-No-Space: ok\r\n\r\n";
+    let bad_hdr = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Very-Long-Header-Name-With Space: ok\r\n\r\n";
+    test::eq_i64(s, "http_long_hdr_space_rejected", http::parse_request(bad_hdr, req), http::PARSE_ERR_BAD_REQ);
+    let good_hdr = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Very-Long-Header-Name-No-Space: ok\r\n\r\n";
     test::check(s, "http_long_hdr_ok", http::parse_request(good_hdr, req) > 0);
     var uo: u8[>..] = [];
     http::url_decode("0123456789abcdef+hello%20world%21", uo);
@@ -199,13 +199,13 @@ fn test_3_shared_stream_sse_and_policy_gate(s: test::Suite&) {
     // Negative Z3 compile-time gate: `prove_shared_view(false)` MUST fail `--contracts=prove`!
     let gbin = find_goose_bin();
     let gbin_s: const u8[:] = gbin[..];
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     test::check(s, "td3_ok", ok_td);
     let base = fs::join(td[..], str("gfork_t3_pol_", pid())[..]);
     let _ = fs::make_dirs(base[..]);
     defer { let _ = fs::remove_tree(base[..]); };
     let neg_f = fs::join(base[..], "neg_shared_sse.goose");
-    let _ = write_file(neg_f[..], "import std, sse;\nfn main() { let _ = sse::prove_shared_view(false); }\n");
+    let _ = write_file(neg_f[..], "import sse;\nfn main() { let _ = sse::prove_shared_view(false); }\n");
     let av_n: (const u8[:])[4] = [gbin_s, "check", "--contracts=prove", neg_f[..]];
     let rn = proc::run(av_n[..], "", "");
     test::check(s, "z3_refutes_unsafe_shared_view",
@@ -216,7 +216,7 @@ fn test_3_shared_stream_sse_and_policy_gate(s: test::Suite&) {
 fn test_4_live_probes_3tier_compression_and_kv_dogfood(s: test::Suite&) {
     let gbin = find_goose_bin();
     let gbin_s: const u8[:] = gbin[..];
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     test::check(s, "td4_ok", ok_td);
     let base = fs::join(td[..], str("gfork_t3_srv_", pid())[..]);
     let _ = fs::make_dirs(base[..]);
@@ -319,8 +319,8 @@ fn test_5_showcases_and_gfork_dash_scrubber(s: test::Suite&) {
     let gbin = find_goose_bin();
     let gbin_s: const u8[:] = gbin[..];
 
-    // 1. `tools/gfork_dash.goose --selftest` (incl. `snap_as_of` scrubber!)
-    let av_d: (const u8[:])[5] = [gbin_s, "run", "tools/gfork_dash.goose", "--", "--selftest"];
+    // 1. `examples/gfork_dash.goose --selftest` (incl. `snap_as_of` scrubber!)
+    let av_d: (const u8[:])[5] = [gbin_s, "run", "examples/gfork_dash.goose", "--", "--selftest"];
     let rd = proc::run(av_d[..], "", "");
     test::eq_i64(s, "gfork_dash_exit0", rd.code, 0);
     test::check(s, "gfork_dash_pass", test::contains(rd.out[..], "gfork_dash selftest: PASS"), str(rd.out[..], rd.err[..]));

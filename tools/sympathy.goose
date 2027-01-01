@@ -11,7 +11,7 @@
 //   R3: 4-Stage MCA Bottleneck Classifier (`frontend` / `dep_chain` / `port_pressure` / `balanced`, `jcc_32b_cliffs`, `stack_ratio`)
 //   R4: STLB / Page-Density Guidance (`os::alloc_huge` / `u32` slab coalescing when `stlb_cliff_cyc > 20`)
 
-import std, os, proc, json, blake3, binary, comptime, cli, cas;
+import std, os, proc, json, blake3, binary, comptime, cli, cas, dictionary, prof;
 import gfork_pack from "../packages/gfork_pack";
 
 const DT_STRUCT:       u8 = 1;
@@ -38,20 +38,23 @@ struct SymStructInfo {
 }
 
 struct SymAsmFn {
-    name_off:         i64  = 0,
-    name_len:         i64  = 0,
-    code_bytes:       i64  = 0,
-    dsb_safe:         bool = true,
-    ipc:              f64  = 0.0,
-    rthroughput:      f64  = 0.0,
-    dep_cycles_pct:   f64  = 0.0,
-    res_pressure_pct: f64  = 0.0,
-    stack_ratio:      f64  = 0.0,
-    branch_ops:       i64  = 0,
-    jcc_32b_cliffs:   i64  = 0,
-    stage_off:        i64  = 0,
-    stage_len:        i64  = 0,
-    mca_ok:           bool = false,
+    name_off:            i64  = 0,
+    name_len:            i64  = 0,
+    code_bytes:          i64  = 0,
+    dsb_safe:            bool = true,
+    ipc:                 f64  = 0.0,
+    rthroughput:         f64  = 0.0,
+    dep_cycles_pct:      f64  = 0.0,
+    res_pressure_pct:    f64  = 0.0,
+    stack_ratio:         f64  = 0.0,
+    cmov_ops:            i64  = 0,
+    branch_ops:          i64  = 0,
+    jcc_32b_cliffs:      i64  = 0,
+    avx_sse_transitions: i64  = 0,
+    false_dep_ops:       i64  = 0,
+    stage_off:           i64  = 0,
+    stage_len:           i64  = 0,
+    mca_ok:              bool = false,
 }
 
 fn run_cmd(av: const (const u8[:])[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
@@ -113,7 +116,90 @@ pure fn bottleneck_advice(cls: const u8[:]) -> const u8[:] {
     return "Vectorize hot inner loops with vsimd / AVX2 FMA";
 }
 
-// CP-188a: Zero-temp-file Stage-1 reflection via `CP-184b` `goose query tables --format=slab` (`GFTBLv1\0`).
+// 53C-CAUSAL-CEX-V2: Collision-free O(1) slice-to-index hash table over `GFTBLv1\0` string rows.
+fn build_slab_str_index(pool: const u8[:], tab: const u8[:], stride_w: i64, col_w: i64,
+                        heads: dictionary<u64, i64>&, nexts: i64[>..]&) {
+    heads.clear();
+    let n = tab.len / (stride_w * 8);
+    nexts.clear();
+    nexts.resize(n, -1);
+    for i in 0..n {
+        let s = gftbl_str(pool, tab, i * stride_w + col_w);
+        if s.len == 0 { continue; }
+        let h = fnv1a_64(s);
+        nexts[i] = heads.get(h) ?? -1;
+        let _ = heads.insert(h, i);
+    }
+}
+
+fn slab_idx_lookup(pool: const u8[:], tab: const u8[:], stride_w: i64, col_w: i64,
+                   heads: const dictionary<u64, i64>&, nexts: const i64[:], needle: const u8[:]) -> i64 {
+    if needle.len == 0 { return -1; }
+    var cur = heads.get(fnv1a_64(needle)) ?? -1;
+    while cur >= 0 {
+        if gftbl_str(pool, tab, cur * stride_w + col_w) == needle { return cur; }
+        cur = nexts[cur];
+    }
+    return -1;
+}
+
+// 53C-CAUSAL-CEX-V2: Declarative CHR-style root-cause collapse over `W1..W10` waste mask (`bit0=W1..bit9=W10`):
+//   - W5 (kept-trap/BCE)         subsumes W4 (scalar SIMD fallback) & W1 (frontend/DSB bloat)
+//   - W7 (split64/STLF/hot>64B)  subsumes W10 (low-IPC stall) & W6 (dTLB/LLC)
+//   - W1 (DSB/JCC-32B)           subsumes W10 (low-IPC stall)
+//   - W4 (SIMD fallback)         subsumes W3 (scalar dep-chain ILP)
+// Returns `(root_cause_mask, collapsed_symptom_mask)` partitioning `raw_mask`.
+pure fn collapse_root_causes(raw_mask: u32) -> u32, u32 {
+    var subsumed: u32 = 0;
+    if (raw_mask & 16) != 0 { subsumed |= 8 | 1; }    // W5 -> W4, W1
+    if (raw_mask & 64) != 0 { subsumed |= 512 | 32; } // W7 -> W10, W6
+    if (raw_mask & 1)  != 0 { subsumed |= 512; }      // W1 -> W10
+    if (raw_mask & 8)  != 0 { subsumed |= 4; }        // W4 -> W3
+    let collapsed = raw_mask & subsumed;
+    let roots = raw_mask & ~collapsed;
+    return roots, collapsed;
+}
+
+pure fn waste_code_name(bit: i64) -> const u8[:] {
+    if bit == 0 { return "W1:frontend_dsb"; }
+    if bit == 1 { return "W2:bad_speculation"; }
+    if bit == 2 { return "W3:dep_chain_ilp"; }
+    if bit == 3 { return "W4:simd_fallback"; }
+    if bit == 4 { return "W5:kept_trap_bce"; }
+    if bit == 5 { return "W6:dtlb_llc"; }
+    if bit == 6 { return "W7:layout_split64_stlf"; }
+    if bit == 7 { return "W8:alloc_stack_spill"; }
+    if bit == 8 { return "W9:syscall_nofile"; }
+    if bit == 9 { return "W10:low_ipc_stall"; }
+    return "W?";
+}
+
+fn append_waste_mask_json(out: u8[>..]&, mask: u32) {
+    out.push('[');
+    var first = true;
+    for b in 0..10 {
+        if ((mask >> (b as! u32)) & 1) != 0 {
+            if !first { out.push(','); }
+            json::format_string(out, waste_code_name(b));
+            first = false;
+        }
+    }
+    out.push(']');
+}
+
+fn append_waste_mask_csv(out: u8[>..]&, mask: u32) {
+    if mask == 0 { out.append("none"); return; }
+    var first = true;
+    for b in 0..10 {
+        if ((mask >> (b as! u32)) & 1) != 0 {
+            if !first { out.push(','); }
+            out.append(waste_code_name(b));
+            first = false;
+        }
+    }
+}
+
+// CP-188a + 53C-CAUSAL-CEX-V2: Zero-temp-file O(N) Stage-1 reflection via `GFTBLv1\0` slab + `dictionary` bucketing!
 fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
                        names: u8[>..]&, structs_out: SymStructInfo[>..]&,
                        hot_fns_out: (const u8[:])[>..]&, hot_fn_names: u8[>..]&) -> bool {
@@ -124,44 +210,58 @@ fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
                       "--format=slab"], slab, err);
     if rc != 0 || slab.len < 48 { return false; }
     let dig = blake3::hash(slab[40..]);
-    var pool_off: i64 = 0;
-    var pool_len: i64 = 0;
-    var tabs: GftblTable[>..] = [];
-    if !gftbl_parse_slab(slab[..], dig, pool_off, pool_len, tabs) { return false; }
-    let pool = slab[pool_off..pool_off + pool_len];
+    var gs = GftblSlab {};
+    if !gftbl_load_slab(slab[..], dig, gs) { return false; }
+    let pool = gftbl_pool(slab[..], gs);
+    let t_lays,  ok_l  = gftbl_tab(slab[..], gs, DT_LAYOUT, GFTBL_W_LAYOUT);
+    let t_flays, ok_fl = gftbl_tab(slab[..], gs, DT_FIELD_LAYOUT, GFTBL_W_FIELD_LAYOUT);
+    let t_notes, ok_n  = gftbl_tab(slab[..], gs, DT_NOTE, GFTBL_W_NOTE);
+    let t_flds,  ok_fd = gftbl_tab(slab[..], gs, DT_FIELD, GFTBL_W_FIELD);
+    let t_facc,  ok_fa = gftbl_tab(slab[..], gs, DT_FIELD_ACCESS, GFTBL_W_FIELD_ACCESS);
+    let t_fns,   ok_fn = gftbl_tab(slab[..], gs, DT_FN, GFTBL_W_FN);
+    if !ok_l || !ok_fl || !ok_n || !ok_fd || !ok_fa || !ok_fn { return false; }
 
-    var t_lays: const u8[:] = slab[0..0];
-    var t_flays: const u8[:] = slab[0..0];
-    var t_notes: const u8[:] = slab[0..0];
-    var t_flds: const u8[:] = slab[0..0];
-    var t_facc: const u8[:] = slab[0..0];
-    var t_fns: const u8[:] = slab[0..0];
-    for t in tabs {
-        let tab = slab[t.off..t.off + t.len];
-        if t.id == DT_LAYOUT { if (t.len % (5 * 8)) != 0 { return false; } t_lays = tab; }
-        else if t.id == DT_FIELD_LAYOUT { if (t.len % (7 * 8)) != 0 { return false; } t_flays = tab; }
-        else if t.id == DT_NOTE { if (t.len % (9 * 8)) != 0 { return false; } t_notes = tab; }
-        else if t.id == DT_FIELD { if (t.len % (9 * 8)) != 0 { return false; } t_flds = tab; }
-        else if t.id == DT_FIELD_ACCESS { if (t.len % (7 * 8)) != 0 { return false; } t_facc = tab; }
-        else if t.id == DT_FN { if (t.len % (6 * 8)) != 0 { return false; } t_fns = tab; }
-    }
+    // Build O(1) collision-free index over `DT_FN` and `DT_LAYOUT` once!
+    var fn_heads = dictionary<u64, i64> {};
+    var fn_nexts: i64[>..] = [];
+    build_slab_str_index(pool, t_fns, 6, 0, fn_heads, fn_nexts);
 
-    // Collect hot functions from `DT_NOTE` (`#hot` on fn).
+    let n_lays = t_lays.len / (5 * 8);
+    var lay_heads = dictionary<u64, i64> {};
+    var lay_nexts: i64[>..] = [];
+    build_slab_str_index(pool, t_lays, 5, 0, lay_heads, lay_nexts);
+
+    var st_is_hot:  u8[>..]  = []; st_is_hot.resize(n_lays, 0);
+    var st_ncold:   i64[>..] = []; st_ncold.resize(n_lays, 0);
+    var st_nmono:   i64[>..] = []; st_nmono.resize(n_lays, 0);
+    var st_nflds:   i64[>..] = []; st_nflds.resize(n_lays, 0);
+    var st_dflds:   i64[>..] = []; st_dflds.resize(n_lays, 0);
+    var st_sumfsz:  i64[>..] = []; st_sumfsz.resize(n_lays, 0);
+    var st_split64: i64[>..] = []; st_split64.resize(n_lays, 0);
+    var st_hchits:  i64[>..] = []; st_hchits.resize(n_lays, 0);
+
+    // Single linear pass over `DT_NOTE`: collect `#hot` fns AND per-struct `#hot`/`#cold`/`#monotonic`.
     var h_offs: i64[>..] = [];
     var h_lens: i64[>..] = [];
     let n_notes = t_notes.len / (9 * 8);
-    let n_fns = t_fns.len / (6 * 8);
     for ni in 0..n_notes {
         let w = ni * 9;
         let own = gftbl_str(pool, t_notes, w);
         let nm = gftbl_str(pool, t_notes, w + 2);
         if nm == "hot" {
-            for fi in 0..n_fns {
-                if gftbl_str(pool, t_fns, fi * 6) == own {
-                    h_offs.push(hot_fn_names.len);
-                    h_lens.push(own.len);
-                    hot_fn_names.append(own);
-                    break;
+            if slab_idx_lookup(pool, t_fns, 6, 0, fn_heads, fn_nexts[..], own) >= 0 {
+                h_offs.push(hot_fn_names.len);
+                h_lens.push(own.len);
+                hot_fn_names.append(own);
+            }
+            let li = slab_idx_lookup(pool, t_lays, 5, 0, lay_heads, lay_nexts[..], own);
+            if li >= 0 { st_is_hot[li] = 1; }
+        } else if nm == "cold" || nm == "monotonic" {
+            let dot = find_byte(own, '.');
+            if dot > 0 {
+                let li = slab_idx_lookup(pool, t_lays, 5, 0, lay_heads, lay_nexts[..], own[..dot]);
+                if li >= 0 {
+                    if nm == "cold" { st_ncold[li] += 1; } else { st_nmono[li] += 1; }
                 }
             }
         }
@@ -170,66 +270,49 @@ fn run_slab_reflection(gbin: const u8[:], target: const u8[:],
         hot_fns_out.push(hot_fn_names[h_offs[i]..h_offs[i] + h_lens[i]]);
     }
 
-    // Build per-struct metrics + R1 (64 B `#pragma pack(1)` cache-line split-load) from `DT_LAYOUT` + `DT_FIELD_LAYOUT`.
-    let n_lays = t_lays.len / (5 * 8);
+    // Single linear pass over `DT_FIELD_LAYOUT` (R1 64 B split-load check).
     let n_flays = t_flays.len / (7 * 8);
+    for fli in 0..n_flays {
+        let fw = fli * 7;
+        let li = slab_idx_lookup(pool, t_lays, 5, 0, lay_heads, lay_nexts[..], gftbl_str(pool, t_flays, fw));
+        if li < 0 { continue; }
+        let foff = gftbl_i64(t_flays, fw + 4);
+        let fsz = gftbl_i64(t_flays, fw + 5);
+        st_nflds[li] += 1;
+        st_sumfsz[li] += fsz;
+        if fsz > 1 && fsz <= 8 && ((foff % 64) + fsz) > 64 { st_split64[li] += 1; }
+    }
+
+    // Single linear pass over `DT_FIELD` & `DT_FIELD_ACCESS`.
     let n_flds = t_flds.len / (9 * 8);
+    for fi in 0..n_flds {
+        let li = slab_idx_lookup(pool, t_lays, 5, 0, lay_heads, lay_nexts[..], gftbl_str(pool, t_flds, fi * 9));
+        if li >= 0 { st_dflds[li] += 1; }
+    }
     let n_facc = t_facc.len / (7 * 8);
+    for ai in 0..n_facc {
+        let li = slab_idx_lookup(pool, t_lays, 5, 0, lay_heads, lay_nexts[..], gftbl_str(pool, t_facc, ai * 7 + 1));
+        if li >= 0 { st_hchits[li] += 1; }
+    }
+
     for li in 0..n_lays {
         let lw = li * 5;
         let sname = gftbl_str(pool, t_lays, lw);
         if sname.len == 0 { continue; }
         let ssz = gftbl_i64(t_lays, lw + 2);
         let sal = gftbl_i64(t_lays, lw + 3);
-        var is_hot = false;
-        var n_cold: i64 = 0;
-        var n_mono: i64 = 0;
-        for ni in 0..n_notes {
-            let nw = ni * 9;
-            let own = gftbl_str(pool, t_notes, nw);
-            let nt = gftbl_str(pool, t_notes, nw + 2);
-            if own == sname && nt == "hot" { is_hot = true; }
-            if starts_with(own, sname) && own.len > sname.len && own[sname.len] == '.' {
-                if nt == "cold" { n_cold += 1; }
-                if nt == "monotonic" { n_mono += 1; }
-            }
-        }
-        var n_fields: i64 = 0;
-        var sum_fsz: i64 = 0;
-        var split64: i64 = 0;
-        for fli in 0..n_flays {
-            let fw = fli * 7;
-            if gftbl_str(pool, t_flays, fw) != sname { continue; }
-            let foff = gftbl_i64(t_flays, fw + 4);
-            let fsz = gftbl_i64(t_flays, fw + 5);
-            n_fields += 1;
-            sum_fsz += fsz;
-            // R1: 64 B split-load check (`(off % 64) + size > 64` for scalar/register loads <= 8 B!).
-            if fsz > 1 && fsz <= 8 && ((foff % 64) + fsz) > 64 {
-                split64 += 1;
-            }
-        }
-        if n_fields == 0 {
-            for fi in 0..n_flds {
-                if gftbl_str(pool, t_flds, fi * 9) == sname { n_fields += 1; }
-            }
-        }
-        var hc_hits: i64 = 0;
-        if n_cold > 0 {
-            for ai in 0..n_facc {
-                let aw = ai * 7;
-                if gftbl_str(pool, t_facc, aw + 1) == sname { hc_hits += 1; }
-            }
-        }
+        let nf = if st_nflds[li] > 0 { st_nflds[li] } else { st_dflds[li] };
+        let sum_fsz = st_sumfsz[li];
         let pad_b = if ssz > sum_fsz && sum_fsz > 0 { ssz - sum_fsz } else { 0 };
         let noff = names.len;
         names.append(sname);
         structs_out.push(SymStructInfo {
-            name_off: noff, name_len: sname.len, is_hot: is_hot,
+            name_off: noff, name_len: sname.len, is_hot: st_is_hot[li] != 0,
             alloc_bytes: ssz, align_bytes: sal, pad_bytes: pad_b,
-            z3_entropy_bits: sum_fsz * 8, n_fields: n_fields,
-            n_cold: n_cold, n_mono: n_mono, hot_cold_hits: hc_hits,
-            split64_hits: split64,
+            z3_entropy_bits: sum_fsz * 8, n_fields: nf,
+            n_cold: st_ncold[li], n_mono: st_nmono[li],
+            hot_cold_hits: if st_ncold[li] > 0 { st_hchits[li] } else { 0 },
+            split64_hits: st_split64[li],
         });
     }
     return true;
@@ -269,8 +352,11 @@ fn inspect_asm_mca(gbin: const u8[:], target: const u8[:], fn_name: const u8[:],
     let dep_pct, _ = parse_json_f64(out[..], "\"dep_cycles_pct\":");
     let res_pct, _ = parse_json_f64(out[..], "\"res_pressure_pct\":");
     let sratio, _ = parse_json_f64(out[..], "\"stack_ratio\":");
+    let cmovs, _ = parse_json_i64(out[..], "\"cmov\":");
     let bops, _ = parse_json_i64(out[..], "\"branch_ops\":");
     let cliffs, _ = parse_json_i64(out[..], "\"jcc_32b_cliffs\":");
+    let avx_sse, _ = parse_json_i64(out[..], "\"avx_sse_transitions\":");
+    let fdep, _ = parse_json_i64(out[..], "\"false_dep_ops\":");
     let mca_ok = find_bytes(out[..], "\"mca_ok\":true") >= 0;
     var stage: u8[>..] = [];
     if !parse_json_str(out[..], "\"bottleneck_stage\":", stage) { stage.append("balanced"); }
@@ -284,7 +370,8 @@ fn inspect_asm_mca(gbin: const u8[:], target: const u8[:], fn_name: const u8[:],
         dsb_safe: ok_cb && cb > 0 && cb <= dsb_max,
         ipc: ipc, rthroughput: rtp,
         dep_cycles_pct: dep_pct, res_pressure_pct: res_pct, stack_ratio: sratio,
-        branch_ops: bops, jcc_32b_cliffs: cliffs,
+        cmov_ops: cmovs, branch_ops: bops, jcc_32b_cliffs: cliffs,
+        avx_sse_transitions: avx_sse, false_dep_ops: fdep,
         stage_off: soff, stage_len: stage.len, mca_ok: mca_ok,
     });
 }
@@ -398,7 +485,8 @@ fn count_live_law4_tombstones(path: const u8[:] = ".gfork/sdlc.jsonl") -> i64 {
     return seen_off.len;
 }
 
-// `53A-FUTHARK-TUNE`: Strictly advisory `<20`-tok scans (`METAL-XLANE`, `METAL-STLF-BANK`, `METAL-MORSEL-CARRIER`).
+// `53A-FUTHARK-TUNE` / `53C-BENCH-REAVAL-RIVALS`: Strictly advisory `<20`-tok scans
+// (`METAL-XLANE`, `METAL-STLF-BANK`, `METAL-MORSEL-CARRIER`, `METAL-4K-ALIAS`).
 // Never triggers hard `metal_oracle_fail` (avoids false positives on valid `permd_u32x8` sorts!).
 fn collect_metal_advisories(src: const u8[:], out: (const u8[:])[>..]&) {
     out.clear();
@@ -414,6 +502,13 @@ fn collect_metal_advisories(src: const u8[:], out: (const u8[:])[>..]&) {
     if (find_bytes(src, "maddubs_u8_i8") >= 0 || find_bytes(src, "madd_i16") >= 0) &&
        find_bytes(src, "i16") >= 0 && find_bytes(src, "2048") < 0 && find_bytes(src, "inner < 64") < 0 {
         out.push("METAL-MORSEL-CARRIER");
+    }
+    // 4 KiB store-to-load aliasing hazard (power-of-2 4K stride without stagger pad).
+    let has_4k_stride = find_bytes(src, "+ 4096]") >= 0 || find_bytes(src, "* 4096]") >= 0 ||
+                        find_bytes(src, "stride = 4096") >= 0 || find_bytes(src, "i64[512]") >= 0 ||
+                        find_bytes(src, "u64[512]") >= 0;
+    if has_4k_stride && !has_stagger && find_bytes(src, "4160") < 0 && find_bytes(src, "520") < 0 {
+        out.push("METAL-4K-ALIAS");
     }
 }
 
@@ -438,13 +533,13 @@ fn main() {
         let a = av[i];
         let cf = cli::parse_common_flag(a);
         if cf == cli::CommonFlag.Help {
-            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|oneline|--json] [--profile=<jsonl>] [--profile-cmd=<bin args>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--fail-metal-oracle] [--max-fallbacks=<N>] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
+            print("usage: goose run tools/sympathy.goose -- <file.goose> [--format=text|json|agent|oneline|--json] [--profile=<jsonl>] [--profile-cmd=<bin args>] [--asm] [--asm-fn=<name>] [--verify-gates] [--fail-on-vec-missed] [--fail-metal-oracle] [--max-fallbacks=<N>] [--dsb-max-bytes=4096] [--max-hot-bytes=64]");
             return;
         }
         if cf == cli::CommonFlag.FormatJson { as_json = true; as_oneline = false; i += 1; continue; }
-        if a == "--format=oneline" { as_oneline = true; as_json = false; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatAgent || a == "--format=oneline" { as_oneline = true; as_json = false; i += 1; continue; }
         if cf == cli::CommonFlag.FormatText { as_json = false; as_oneline = false; i += 1; continue; }
-        if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
+        if cf == cli::CommonFlag.SelfTest { self_test = true; i += 1; continue; }
         if a == "--asm" { use_asm = true; i += 1; continue; }
         if a == "--verify-gates" { verify_gates = true; i += 1; continue; }
         if a == "--fail-on-vec-missed" { verify_gates = true; fail_vec = true; i += 1; continue; }
@@ -487,12 +582,19 @@ fn main() {
         var sadv: (const u8[:])[>..] = [];
         collect_metal_advisories("let x = permd_u32x8(a, b); var h: i64[256] = [0; 256];", sadv);
         assert(sadv.len == 2);
+        // Verify CHR root-cause collapse (`W5` -> `W4,W1` -> `W3,W10`; `W7` -> `W6,W10`).
+        let rc1, cs1 = collapse_root_causes(16 | 8 | 1 | 4 | 512);
+        assert(rc1 == 16 && cs1 == (8 | 1 | 4 | 512));
+        let rc2, cs2 = collapse_root_causes(64 | 32 | 512);
+        assert(rc2 == 64 && cs2 == (32 | 512));
+        let rc3, cs3 = collapse_root_causes(2 | 128);
+        assert(rc3 == (2 | 128) && cs3 == 0);
         let st_pay = "{\"schema\":\"gfork.utilization.v1\",\"self_test\":true,\"ok\":true}";
         var skey: u8[>..] = [];
         cas::key_hex("sympathy_st1", st_pay, skey);
         let _ = cas::put_receipt(skey[..], "sympathy", true, st_pay);
         if as_json { print(st_pay); }
-        else { print("sympathy --self-test: PASS (simd_report parser + METAL-XLANE/STLF advisories ok)"); }
+        else { print("sympathy --self-test: PASS (simd_report parser + METAL-XLANE/STLF + CHR collapse ok)"); }
         return;
     }
     if target.len == 0 {
@@ -610,6 +712,7 @@ fn main() {
     var prof_l1i_mpki: f64 = 0.0;
     var prof_dtlb_mpki: f64 = 0.0;
     var prof_ctx_sw: f64 = 0.0;
+    var prof_brmiss_ok = false;
     var prof_page_faults: f64 = 0.0;
     if profile_cmd.len > 0 {
         var cmd_parts: (const u8[:])[>..] = [];
@@ -670,7 +773,7 @@ fn main() {
                         }
                     };
                     if cyc_v > 0.0 && ins_v > 0.0 { prof_ipc = ins_v / cyc_v; }
-                    if br_v > 0.0 && brm_v >= 0.0 { prof_brmiss_pct = (brm_v * 100.0) / br_v; }
+                    if br_v > 0.0 && brm_v >= 0.0 { prof_brmiss_pct = (brm_v * 100.0) / br_v; prof_brmiss_ok = true; }
                     if ins_v > 0.0 && l1i_v > 0.0 { prof_l1i_mpki = (l1i_v * 1000.0) / ins_v; }
                     if ins_v > 0.0 && dtlb_v > 0.0 { prof_dtlb_mpki = (dtlb_v * 1000.0) / ins_v; }
                 }
@@ -695,6 +798,7 @@ fn main() {
     if max_stack_ratio > 0.15 { waste_mask |= 128; }                                            // W8 Alloc/Page-Fault/Spill
     if ok_nf && nofile_v > 0 && nofile_v <= 1024 { waste_mask |= 256; }                         // W9 Syscall/Nofile/SQLite
     if prof_ran && prof_ipc > 0.0 && prof_ipc < 0.7 { waste_mask |= 512; }                      // W10 Idle vCPU / Low-IPC stall
+    let root_cause_mask, collapsed_symptom_mask = collapse_root_causes(waste_mask);
 
     var fallbacks: OptFallback[>..] = [];
     var simd_report_lowered: i64 = 0;
@@ -709,6 +813,45 @@ fn main() {
     }
     var advisories: (const u8[:])[>..] = [];
     collect_metal_advisories(src[..], advisories);
+    var n_avx_sse: i64 = 0;
+    var n_false_dep: i64 = 0;
+    var n_w2_cmov: i64 = 0;
+    var max_cmov_ops: i64 = 0;
+    for ar in asm_results {
+        if ar.cmov_ops > max_cmov_ops { max_cmov_ops = ar.cmov_ops; }
+        n_avx_sse += ar.avx_sse_transitions;
+        n_false_dep += ar.false_dep_ops;
+    }
+    if prof_brmiss_ok && prof_brmiss_pct <= 0.5 && max_cmov_ops >= gfork_pack::DEFAULT_CMOV_WARN_MIN_OPS {
+        n_w2_cmov += 1;
+        advisories.push("W2-CMOV");
+    } else if has_prof && max_cmov_ops >= gfork_pack::DEFAULT_CMOV_WARN_MIN_OPS {
+        var prof_rec_w2 = false;
+        let est_b0 = if asm_results.len > 0 { asm_results[0].code_bytes } else { 0 };
+        each_split(prof_recs[..], '\n') { rln =>
+            let t = gfork_pack::trim_ws(rln);
+            if t.len > 0 && t[0] == '{' {
+                let br_ki, ok_br = parse_json_f64(t, "\"br_miss_per_ki\":");
+                let pmu_ok = find_bytes(t, "\"hw_pmu_ok\":true") >= 0;
+                let bdec = gfork_pack::evaluate_branch_policy(
+                    pmu_ok && ok_br, br_ki, est_b0,
+                    gfork_pack::BranchEntropyPolicy { max_dsb_bytes: dsb_max, .. },
+                    max_cmov_ops);
+                if bdec.warn_predictable_cmov { n_w2_cmov += 1; prof_rec_w2 = true; }
+            }
+        };
+        if prof_rec_w2 { advisories.push("W2-CMOV"); }
+    }
+    var prof_runq_sat_pct: f64 = 0.0;
+    if has_prof {
+        let rq, ok_rq = parse_json_f64(prof_recs[..], "\"runq_sat_pct\":");
+        if ok_rq && rq >= 0.0 { prof_runq_sat_pct = rq; }
+    }
+    if prof_ran && prof_runq_sat_pct == 0.0 && TARGET_OS == "linux" {
+        let ig = prof::idle_gate_check(prof::IdleGateCfg { max_wait_ms: 0, .. });
+        prof_runq_sat_pct = ig.runq_sat_pct;
+    }
+    if prof_runq_sat_pct > 5.0 { advisories.push("RUNQ-SAT"); }
     let live_tombstones = count_live_law4_tombstones();
     let metal_oracle_fail = (!simd_report_ok || n_split64_warns > 0 || stlf_hits > 0 || n_dsb_warns > 0 || fallbacks.len > 0);
     let fallbacks_exceeded = max_fallbacks >= 0 && fallbacks.len > max_fallbacks;
@@ -718,7 +861,12 @@ fn main() {
         // `<20`-token terse metal-oracle line for `SILICON-CROWN` / agentic loops (`53A-FUTHARK-TUNE` / `CP-210b`).
         format(out, "METAL-ORACLE ", if metal_oracle_fail { "FAIL" } else { "PASS" },
                " split64=", n_split64_warns, " stlf=", stlf_hits, " dsb=", n_dsb_warns,
-               " fallbacks=", fallbacks.len, " tombstones=", live_tombstones);
+               " fallbacks=", fallbacks.len, " tombstones=", live_tombstones, " roots=");
+        append_waste_mask_csv(out, root_cause_mask);
+        if collapsed_symptom_mask != 0 {
+            out.append(" collapsed=");
+            append_waste_mask_csv(out, collapsed_symptom_mask);
+        }
         for fb in fallbacks {
             out.push(' ');
             out.append(names[fb.tag_off..fb.tag_off + fb.tag_len]);
@@ -785,7 +933,8 @@ fn main() {
                             let est_b = if asm_results.len > 0 { asm_results[0].code_bytes } else { 0 };
                             let bdec = gfork_pack::evaluate_branch_policy(
                                 pmu_ok && ok_br, br_ki, est_b,
-                                gfork_pack::BranchEntropyPolicy { max_dsb_bytes: dsb_max, .. });
+                                gfork_pack::BranchEntropyPolicy { max_dsb_bytes: dsb_max, .. },
+                                max_cmov_ops);
                             if r_cnt > 0 { out.push(','); }
                             out.append("{\"class\":");
                             json::format_string(out, cls);
@@ -804,6 +953,10 @@ fn main() {
                ",\"split64_warnings\":", n_split64_warns,
                ",\"stlf_warnings\":", stlf_hits,
                ",\"jcc_32b_cliffs\":", n_jcc_cliffs,
+               ",\"avx_sse_transitions\":", n_avx_sse,
+               ",\"false_dep_ops\":", n_false_dep,
+               ",\"w2_cmov_warnings\":", n_w2_cmov,
+               ",\"profile_runq_sat_pct\":", prof_runq_sat_pct,
                ",\"stlb_cliff_cyc\":", stlb_cliff_cyc,
                ",\"dsb_warning_count\":", n_dsb_warns,
                ",\"simd_lowered\":", simd_lowered,
@@ -829,7 +982,13 @@ fn main() {
         }
         format(out, "],\"utilization_schema\":\"gfork.utilization.v1\"",
                ",\"waste_mask\":", waste_mask,
-               ",\"profile_cmd_ran\":", if prof_ran { "true" } else { "false" },
+               ",\"root_cause_mask\":", root_cause_mask,
+               ",\"collapsed_symptom_mask\":", collapsed_symptom_mask,
+               ",\"root_causes\":");
+        append_waste_mask_json(out, root_cause_mask);
+        out.append(",\"collapsed_symptoms\":");
+        append_waste_mask_json(out, collapsed_symptom_mask);
+        format(out, ",\"profile_cmd_ran\":", if prof_ran { "true" } else { "false" },
                ",\"profile_wall_ms\":", prof_wall_ms,
                ",\"profile_ipc\":", prof_ipc,
                ",\"profile_l1i_mpki\":", prof_l1i_mpki,
@@ -867,7 +1026,11 @@ fn main() {
         format(out, "summary: hot_warnings=", n_hot_warns, " split64=", n_split64_warns,
                " stlf=", stlf_hits, " dsb_warnings=", n_dsb_warns,
                " simd_lowered=", simd_lowered, " simd_not_lowered=", simd_not_lowered,
-               " asm_gates_ok=", gates_ok, "\n");
+               " asm_gates_ok=", gates_ok, " root_causes=");
+        append_waste_mask_csv(out, root_cause_mask);
+        out.append(" collapsed_symptoms=");
+        append_waste_mask_csv(out, collapsed_symptom_mask);
+        out.push('\n');
     }
     write_stdout(out[..]);
     let sym_ok = !((verify_gates && !gates_ok) || (fail_metal_oracle && metal_oracle_fail) || fallbacks_exceeded);

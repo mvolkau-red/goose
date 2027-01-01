@@ -38,7 +38,6 @@ struct DuPullMsg {
 
 struct DuBatchMsg {
     done:    bool = false,
-    depth:   i32  = 0,
     payload: u8[>..],
 }
 
@@ -228,11 +227,17 @@ fn scan_subtree_du(root: const u8[:], start_depth: i64, max_depth: i64,
             let batch = mget<DuBatchMsg>();
             if batch.done { break; }
             let p = batch.payload[..];
-            if p.len > 0 {
-                let rb, rd, rf = scan_subtree_du(p, batch.depth, init.max_depth, etext, entries, hl);
+            var off: i64 = 0;
+            while off + 8 <= p.len {
+                let dep = fs::read_i32_le(p, off);
+                let plen = fs::read_i32_le(p, off + 4) as i64;
+                off += 8;
+                if plen <= 0 || off + plen > p.len { break; }
+                let rb, rd, rf = scan_subtree_du(p[off..off + plen], dep, init.max_depth, etext, entries, hl);
                 sb += rb;
                 sd += rd;
                 sf += rf;
+                off += plen;
             }
         }
 
@@ -462,33 +467,59 @@ fn measure_target(target: const u8[:], opts: DuOpts, seen: fs::InodeSet&,
     #if TARGET_OS != "wasi" {
         if nw > 1 {
             ran_par = true;
-            // Dynamic pull-based work-stealing across `nw` workers so skewed subtrees never starve idle cores.
+            // Main-as-worker-0 + batched pull work-stealing (up to 16 dirs/pull -> 16x less IPC!).
             let reply_to = worker_id();
+            let n_workers = nw - 1;
             var wids: i64[>..] = [];
-            for _ in 0..nw {
+            for _ in 0..n_workers {
                 let tid = thread_spawn(du_worker, reply_to);
                 wids.push(tid);
                 let _ = mput(tid, DuInitMsg { max_depth: eff_depth });
             }
+            let batch_sz = max(1, min(16, seed_offs.len / (nw * 2)));
             var next_seed: i64     = 0;
             var done_sent: i64     = 0;
             var pay:       u8[>..] = [];
-            while done_sent < nw {
-                let req = mget<DuPullMsg>();
+            var main_hl:   u8[>..] = [];
+            while done_sent < n_workers {
+                // Drain any waiting worker pulls first so workers never stall on main!
+                loop {
+                    let req, got = mpoll<DuPullMsg>();
+                    if !got { break; }
+                    if next_seed < seed_offs.len {
+                        pay.clear();
+                        var bc: i64 = 0;
+                        while next_seed < seed_offs.len && bc < batch_sz {
+                            let si = next_seed;
+                            next_seed += 1;
+                            bc += 1;
+                            let slen = seed_lens[si];
+                            fs::push_i32_le(pay, seed_depths[si]);
+                            fs::push_i32_le(pay, slen);
+                            pay.append(seed_text[seed_offs[si]..seed_offs[si] + slen]);
+                        }
+                        let _ = mput(req.wid, DuBatchMsg { done: false, payload: copy(pay) });
+                    } else {
+                        let _ = mput(req.wid, DuBatchMsg { done: true, payload: [] });
+                        done_sent += 1;
+                    }
+                }
                 if next_seed < seed_offs.len {
                     let si = next_seed;
                     next_seed += 1;
-                    pay.clear();
-                    pay.append(seed_text[seed_offs[si]..seed_offs[si] + seed_lens[si]]);
-                    let _ = mput(req.wid, DuBatchMsg {
-                        done: false, depth: seed_depths[si], payload: copy(pay),
-                    });
-                } else {
-                    let _ = mput(req.wid, DuBatchMsg { done: true, depth: 0, payload: [] });
+                    let dp = seed_text[seed_offs[si]..seed_offs[si] + seed_lens[si]];
+                    let sb, sd, sf = scan_subtree_du(dp, seed_depths[si], eff_depth, etext, entries, main_hl);
+                    rb += sb; rd += sd; rf += sf;
+                } else if done_sent < n_workers {
+                    let req = mget<DuPullMsg>();
+                    let _ = mput(req.wid, DuBatchMsg { done: true, payload: [] });
                     done_sent += 1;
                 }
             }
-            for _ in 0..nw {
+            if main_hl.len > 0 {
+                apply_tagged_hardlinks(main_hl[..], 0, entries, seen, rb, rd, rf);
+            }
+            for _ in 0..n_workers {
                 let res = mget<DuOutMsg>();
                 rb += res.sum_bytes;
                 rd += res.sum_disk;
@@ -549,21 +580,7 @@ fn measure_target(target: const u8[:], opts: DuOpts, seen: fs::InodeSet&,
 }
 
 fn print_help() {
-    write_stdout("gdu — pure-Goose parallel disk-usage analyzer (getdents64/FindFirstFileExW + inode dedup)\n");
-    write_stdout("Usage: gdu [OPTIONS] [PATH...]\n");
-    write_stdout("Options:\n");
-    write_stdout("  -s, --summarize           Display only a total for each argument\n");
-    write_stdout("  -a, --apparent-size       Sum apparent file sizes rather than disk usage\n");
-    write_stdout("  -b, --bytes               Equivalent to --apparent-size with 1-byte blocks\n");
-    write_stdout("  -k                        1024-byte blocks (default)\n");
-    write_stdout("  -m                        1 MiB blocks\n");
-    write_stdout("  -h, --human-readable      Print human-readable sizes (K, M, G, T)\n");
-    write_stdout("  -d, --max-depth N         Print directories up to depth N\n");
-    write_stdout("  -c, --total               Produce a grand total\n");
-    write_stdout("      --sort                Sort output descending by size\n");
-    write_stdout("      --top N               Show only top N largest entries (implies --sort)\n");
-    write_stdout("  -j, --threads N           Number of worker threads\n");
-    write_stdout("      --json                Emit structured NDJSON output\n");
+    write_stdout("gdu — pure-Goose parallel disk-usage analyzer (getdents64/FindFirstFileExW + inode dedup)\nUsage: gdu [OPTIONS] [PATH...]\nOptions:\n  -s, --summarize           Display only a total for each argument\n  -a, --apparent-size       Sum apparent file sizes rather than disk usage\n  -b, --bytes               Equivalent to --apparent-size with 1-byte blocks\n  -k                        1024-byte blocks (default)\n  -m                        1 MiB blocks\n  -h, --human-readable      Print human-readable sizes (K, M, G, T)\n  -d, --max-depth N         Print directories up to depth N\n  -c, --total               Produce a grand total\n      --sort                Sort output descending by size\n      --top N               Show only top N largest entries (implies --sort)\n  -j, --threads N           Number of worker threads\n      --json                Emit structured NDJSON output\n");
 }
 
 fn main() {

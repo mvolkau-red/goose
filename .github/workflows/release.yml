@@ -72,7 +72,7 @@ jobs:
           libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev
           libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libdbus-1-dev
           libibus-1.0-dev libudev-dev libthai-dev libpipewire-0.3-dev libwayland-dev
-          libdecor-0-dev liburing-dev mesa-vulkan-drivers libvulkan1 libz3-dev patchelf
+          libdecor-0-dev liburing-dev mesa-vulkan-drivers libvulkan1 libz3-dev patchelf clang lld llvm
 
       - name: Install Z3 on macOS
         if: runner.os == 'macOS'
@@ -101,6 +101,7 @@ jobs:
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then version="$GITHUB_REF_NAME"; else version="snapshot-${GITHUB_SHA::7}"; fi
           echo "RELEASE_NAME=goose-$version-${{ matrix.platform }}" >> "$GITHUB_ENV"
+          echo "TLA_RELEASE_NAME=goose-tla-$version-${{ matrix.platform }}" >> "$GITHUB_ENV"
           echo "GOOSE_VERSION=$version" >> "$GITHUB_ENV"
 
       # The version the compiler reports: the tag, as the shallow checkout
@@ -109,29 +110,78 @@ jobs:
         shell: bash
         run: |
           Z3_ARGS=()
-          if [ "$RUNNER_OS" = "Linux" ]; then Z3_ARGS=(-DGOOSE_Z3_DIR=/usr); elif [ -n "${GOOSE_Z3_DIR:-}" ]; then Z3_ARGS=("-DGOOSE_Z3_DIR=$GOOSE_Z3_DIR"); fi
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DGOOSE_BUILTIN_LIBS=all "-DGOOSE_VERSION=${{ env.GOOSE_VERSION }}" "${Z3_ARGS[@]}"
+          CC_ARGS=()
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            Z3_ARGS=(-DGOOSE_Z3_DIR=/usr)
+            CC_ARGS=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld)
+          elif [ -n "${GOOSE_Z3_DIR:-}" ]; then
+            Z3_ARGS=("-DGOOSE_Z3_DIR=$GOOSE_Z3_DIR")
+          fi
+          if [ "$RUNNER_OS" = "Linux" ] || [ "$RUNNER_OS" = "macOS" ]; then
+            mkdir -p build_pgo_raw
+            # Pass 1 skips GOOSE_BUILTIN_LIBS=all (training only compiles pure-Goose TLA+ & CLI tools).
+            cmake -B build_pgo -DCMAKE_BUILD_TYPE=Release "-DGOOSE_VERSION=${{ env.GOOSE_VERSION }}" -DGOOSE_PGO=GEN "-DGOOSE_PGO_DIR=$PWD/build_pgo_raw" -DGOOSE_LTO=thin "${CC_ARGS[@]}" "${Z3_ARGS[@]}"
+          else
+            cmake -B build -DCMAKE_BUILD_TYPE=Release -DGOOSE_BUILTIN_LIBS=all "-DGOOSE_VERSION=${{ env.GOOSE_VERSION }}" "${Z3_ARGS[@]}"
+          fi
 
-      - name: Build
-        run: cmake --build build --config Release --parallel
+      - name: Build (2-pass PGO + ThinLTO on Linux/macOS)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ] || [ "$RUNNER_OS" = "macOS" ]; then
+            cmake --build build_pgo --config Release --parallel
+            # Pass-1 free PGO training on real TLA+ & CLI tool compilations.
+            mkdir -p build_pgo_train
+            LLVM_PROFILE_FILE="$PWD/build_pgo_raw/goose_%p_%m.profraw" build_pgo/goose build --release tools/tla/tlc.goose -o build_pgo_train/tlc
+            LLVM_PROFILE_FILE="$PWD/build_pgo_raw/goose_%p_%m.profraw" build_pgo/goose build --release tools/tla/tla2goose.goose -o build_pgo_train/tla2goose
+            LLVM_PROFILE_FILE="$PWD/build_pgo_raw/goose_%p_%m.profraw" build_pgo/goose build --release packages/gfork_tla/cli.goose -o build_pgo_train/gfork_tla
+            LLVM_PROFILE_FILE="$PWD/build_pgo_raw/goose_%p_%m.profraw" build_pgo/goose build --release tools/cli/gmem.goose -o build_pgo_train/gmem
+            LLVM_PROFILE_FILE="$PWD/build_pgo_raw/goose_%p_%m.profraw" build_pgo/goose build --release tools/cli/ggrep.goose -o build_pgo_train/ggrep
+            LLVM_PROFILE_FILE="$PWD/build_pgo_raw/goose_%p_%m.profraw" build_pgo/goose build --release tools/cli/gjq.goose -o build_pgo_train/gjq
+            Z3_ARGS=()
+            CC_ARGS=()
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              Z3_ARGS=(-DGOOSE_Z3_DIR=/usr)
+              CC_ARGS=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld)
+            elif [ -n "${GOOSE_Z3_DIR:-}" ]; then
+              Z3_ARGS=("-DGOOSE_Z3_DIR=$GOOSE_Z3_DIR")
+            fi
+            if ! ls build_pgo_raw/*.profraw >/dev/null 2>&1; then
+              echo "PGO pass 1 produced no .profraw files"; exit 1
+            fi
+            PROFDATA_TOOL="$(command -v llvm-profdata || xcrun --find llvm-profdata || true)"
+            if [ -z "$PROFDATA_TOOL" ]; then
+              echo "llvm-profdata not found for Clang PGO merge"; exit 1
+            fi
+            "$PROFDATA_TOOL" merge -o "$PWD/build_pgo_raw/goose.profdata" build_pgo_raw/*.profraw
+            PGO_USE_PATH="$PWD/build_pgo_raw/goose.profdata"
+            cmake -B build -DCMAKE_BUILD_TYPE=Release -DGOOSE_BUILTIN_LIBS=all "-DGOOSE_VERSION=${{ env.GOOSE_VERSION }}" -DGOOSE_PGO=USE "-DGOOSE_PGO_DIR=$PGO_USE_PATH" -DGOOSE_LTO=thin "${CC_ARGS[@]}" "${Z3_ARGS[@]}"
+            cmake --build build --config Release --parallel
+            rm -rf build_pgo build_pgo_train build_pgo_raw
+          else
+            cmake --build build --config Release --parallel
+          fi
 
       - name: Build TLA+ and Agent CLI tools
         shell: bash
         run: |
           EXT="${{ runner.os == 'Windows' && '.exe' || '' }}"
           GBIN="build/${{ runner.os == 'Windows' && 'Release/goose.exe' || 'goose' }}"
-          "$GBIN" build -O2 tools/tla/tlc.goose -o "build/tlc$EXT"
-          "$GBIN" build -O2 tools/tla/tla2goose.goose -o "build/tla2goose$EXT"
-          "$GBIN" build -O2 tools/tla/auto.goose -o "build/tla-auto$EXT"
-          "$GBIN" build -O2 packages/gfork_tla/cli.goose -o "build/gfork_tla$EXT"
+          "$GBIN" build --release tools/tla/tlc.goose -o "build/tlc$EXT"
+          "$GBIN" build --release tools/tla/tla2goose.goose -o "build/tla2goose$EXT"
+          "$GBIN" build --release tools/tla/auto.goose -o "build/tla-auto$EXT"
+          "$GBIN" build --release packages/gfork_tla/cli.goose -o "build/gfork_tla$EXT"
           for tool in ggrep gfd gdu gjq gawk gmem; do
             if [ -f "tools/cli/$tool.goose" ]; then
               "$GBIN" build --release "tools/cli/$tool.goose" -o "build/$tool$EXT"
             fi
           done
 
-      - name: Package
-        run: python scripts/package_release.py --build build --config Release --out dist/${{ env.RELEASE_NAME }} --require-z3 --verify-sums
+      - name: Package (full + standalone --profile tla)
+        shell: bash
+        run: |
+          python scripts/package_release.py --build build --config Release --out "dist/$RELEASE_NAME" --require-z3 --verify-sums --report
+          python scripts/package_release.py --build build --config Release --profile tla --out "dist/$TLA_RELEASE_NAME" --require-z3 --verify-sums --report
 
       # The compiler knows where its build put the standard library, TinyCC's
       # runtime and the packages; with that gone it has to find them beside
@@ -164,6 +214,14 @@ jobs:
           printf -- '---- MODULE Mini ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x'\'' = (x + 1) %% 3\nInv == x < 3\n====\n' > "$TMP_VER/Mini.tla"
           printf 'INIT Init\nNEXT Next\nINVARIANT Inv\n' > "$TMP_VER/Mini.cfg"
           "$REL_EXE" tla check "$TMP_VER/Mini.tla" "$TMP_VER/Mini.cfg"
+          # Smoke-test the standalone --profile tla release tarball independently.
+          TLA_EXE="dist/$TLA_RELEASE_NAME/goose${{ runner.os == 'Windows' && '.exe' || '' }}"
+          python scripts/package_release.py --check-exe "$REL_EXE" --report
+          python scripts/package_release.py --check-exe "$TLA_EXE" --report
+          (cd "dist/$TLA_RELEASE_NAME" && (command -v sha256sum >/dev/null && sha256sum -c SHA256SUMS || shasum -a 256 -c SHA256SUMS) >/dev/null)
+          "dist/$TLA_RELEASE_NAME/tlc${{ runner.os == 'Windows' && '.exe' || '' }}" --selftest
+          "dist/$TLA_RELEASE_NAME/gfork_tla${{ runner.os == 'Windows' && '.exe' || '' }}" --self-test
+          "$TLA_EXE" tla check "$TMP_VER/Mini.tla" "$TMP_VER/Mini.cfg"
           rm -rf "$TMP_VER"
 
       # Opt-in PyPI wheel packaging: builds on manual runs and on tags when
@@ -214,14 +272,22 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
             7z a -tzip "$RELEASE_NAME.zip" "$RELEASE_NAME"
+            7z a -tzip "$TLA_RELEASE_NAME.zip" "$TLA_RELEASE_NAME"
           else
             tar -czf "$RELEASE_NAME.tar.gz" "$RELEASE_NAME"
+            tar -czf "$TLA_RELEASE_NAME.tar.gz" "$TLA_RELEASE_NAME"
           fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.RELEASE_NAME }}
           path: dist/${{ env.RELEASE_NAME }}.*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.TLA_RELEASE_NAME }}
+          path: dist/${{ env.TLA_RELEASE_NAME }}.*
           if-no-files-found: error
 
   publish-wheel:

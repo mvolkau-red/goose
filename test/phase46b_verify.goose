@@ -249,7 +249,7 @@ fn git_commit_file(repo: const u8[:], rel: const u8[:], content: const u8[:], ms
 }
 
 fn t3_git_archive_cli_z3_and_fail_closed_gates(gbin: const u8[:]) -> bool {
-    let td, ok_td = temp_dir();
+    var td: u8[>..] = []; let ok_td = temp_dir(td);
     assert(ok_td);
     let work = str(td[..], "/gfork_p46b_", pid());
     let _ = fs::remove_tree(work[..]);

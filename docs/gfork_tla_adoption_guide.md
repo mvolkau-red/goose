@@ -1,9 +1,9 @@
 # Gfork TLA+ Adoption Guide: Getting, Vendoring, CI Automation & Going Beyond TLC
 
 > **Audience**: Engineering teams with an existing real-world TLA+ / PlusCal corpus who want 10×–500× faster model checking, CI-grade verification, unbounded Z3 proofs, and service-log trace validation **while keeping 100% backward compatibility with Java TLC (`tla2tools.jar`)**.  
-> **Readiness Status Today**: **`gfork-tla-v1.0.0` + Phase 51 ✅ COMPLETE (Classical TLC / PlusCal `9.0/10`, Py-Mutant Replacement `9.5/10`, Quint/Apalache-Bridge `8.5/10` — Phases 47–51 Complete)** — Ready today for local dev, IDE/DAP/Studio workflows, & CI acceleration (`93/94` `tlaplus/Examples` parity, `11–814×` vs Java TLC), **24 `goose tla` verbs + 17-gate `--self-test`** (`init`, `review`, `audit`, `shrink`, `infer-types` Snowcat `@type:`, `repl`, `dap` O(1) `stepBack`, `<500`L `dm-style` `studio`, `lsp --stdio`, `gen-tests` 7-lang MBT, `imdp`, `gpu-arena`, `prove --param` `Endive`/`Basilisk` unbounded-$N$, `lift --sm`, `trace --trace-coverage`), **GPU BFS v2** (`Quotient32BTable` `5.69 B/st` beating `warpspec`, `GpuTreeDb2L`, `GpuBfsArena`, `TSTS2`), **`tla_playground.wasm`**, **`--mode=qd-hunt`** (`Max-PUCT`/`EFT`, exit `13`), **`--mutant-batch`** (`4–8×` E2E), **`FuzzTLA`** zero-JVM corpus + `pp_tla` round-trip, **`QF_LRA` Reals**, **`M7–M11` + `G_prop` Sym+Liveness (`M13`) + `U12–U15`**, and **`18/18` dogfooded `docs/design/*.tla` specs (`45/45` CI checks)** ([§6 Known Production Gaps & Tracked Residuals](#6-known-production-gaps--v10-todos-prioritized-roadmap)).  
-> **Verified Against**: `mvolkau-red/goose` branch `fork` `HEAD f5503d0e` (C++20 compiler + pure-Goose `tools/tla/` & `packages/gfork_tla/`).  
-> **Standing Maintenance Rule**: Whenever a stage ships a TLA+ feature, closes a Tier-1/Tier-2/`--lift`/`--prove` gap, or uncovers a new caveat, update the [§5 Live TLA+ Capability Matrix](#5-live-tla-capability-matrix-by-tier--head-f5503d0e) and [§6 Known Production Gaps](#6-known-production-gaps--v10-todos-prioritized-roadmap) in the same commit, and log any empirical corrections in [correction_plan.md](design/correction_plan.md).  
+> **Readiness Status Today**: **`gfork-tla-v1.0.0` + Phases 52–53C (`52A` Soundness Fortress + `53B-TLA-GPU1` + `53C-TLA-FIX-TURBO` + `53C-CROSS-PILLAR-TRANSPLANTS` + `53C-SEC-HTTP-JSON-BOMB-DY`) ✅ LIVE (Classical TLC / PlusCal `9.5/10`, Py-Mutant Replacement `9.5/10`, Quint/Apalache-Bridge `9.0/10`)** — Ready today for local dev, IDE/DAP/Studio workflows, & CI acceleration (`93/94` `tlaplus/Examples` parity, `11–814×` vs Java TLC), **24 `goose tla` verbs + 17-gate `--self-test`**, `2→1` `gfork_tla`, **`oracle_denot.goose` + 5-Layer Soundness Fortress**, **McKay/nauty 1-WL auto-symmetry & `stlaplus`/`warpspec` parity (`53C-TLA-FIX-TURBO`)**, **3-tier adaptive GPU BFS v2 + portable `2×u32` CAS 64-bit GPU BFS/rehash/16-level batched `ws_step` (`53B-TLA-GPU1` + `53C-CROSS-PILLAR-TRANSPLANTS`)**, **`1–2 B/state` varint `StopPathLineage`**, **`PAC`-backed `\EE` & full 2-clause Lamport `F -+-> G`**, and **`23` dogfooded `docs/design/*.tla` specs** (incl. reusable `dolev_yao_net` + `vsr_mtls_handshake` + `dpop_envelope_seal` + rammux `http2_conn`) ([§6 Known Production Gaps & Tracked Residuals](#6-known-production-gaps--v10-todos-prioritized-roadmap)).  
+> **Verified Against**: `mvolkau-red/goose` branch `fork` Stage `53C` ✅ Complete (`45/45`, `106 DONE`, synced with upstream `939062aa`; C++20 compiler + pure-Goose `tools/tla/` & `packages/gfork_tla/`).  
+> **Standing Maintenance Rule**: Whenever a stage ships a TLA+ feature, closes a Tier-1/Tier-2/`--lift`/`--prove` gap, or uncovers a new caveat, update the [§5 Live TLA+ Capability Matrix](#5-live-tla-capability-matrix-by-tier--stage-53c-live) and [§6 Known Production Gaps](#6-known-production-gaps--v10-todos-prioritized-roadmap) in the same commit, and log any empirical corrections in [correction_plan.md](design/correction_plan.md).  
 > **Companion Reference**: [Verification & Formal Methods](gfork_verification_and_formal.md) · [Live 98/2 Capability Matrix](gfork_capability_matrix.md) · [CLI Flags](gfork_cli_flags.md)
 
 ---
@@ -269,14 +269,19 @@ Everything third-party TLA+ teams currently hack together with Python regex scri
 | **`goose tla eval` / `step` / `blame` / `reach`** | Temp `.tla` with fake `Init`, `DUMP`, manual guard bisection, negated-inv hack | `goose tla eval Raft --state '{"term":2}' --expr 'Safety'` *(or `--stdin-jsonl` 10k states in ~5 ms)* · `step` · `blame --inv Safety` · `reach --to 'committed # {}'` |
 | **`goose tla check` / `prove` / `mutate` / `sweep` / `trace` / `diff-tlc` / `graph` / `lift`** | Fragmented `tlc`/`tla2goose`/`auto` binaries & Python sweep scripts | `goose tla check Raft` *(defaults to 4-tier adaptive Z3→Interp→Tier-2→GPU `--gpu`, `--no-adaptive` opt-out, `--workers auto`, `--int32`, `--lib`)* · `mutate` · `sweep --matrix N=2,3,4` · `trace` *(incl. `elle`/`linearize`)* · `diff-tlc` · `graph --format=mermaid` · `lift` |
 
+<!-- check-only -->
 ```goose
 // Programmatic Goose API (same engine used by external CI, internal test/tla_ci.goose & --spec-audit):
 import gfork_tla;
-var rep: gfork_tla::AuditReport = .{};
-let ok = gfork_tla::audit("specs/Raft.tla", "specs/Raft.cfg", .{
-    deep: true, faults: ["Fault=split,drop"], unfair: true, traces: ["logs/run1.jsonl"], ..
-}, rep);
-assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0 vacuity, 0 surviving mutants
+fn audit_raft_example() {
+    var rep = gfork_tla::AuditReport {};
+    var opts = gfork_tla::AuditOpts { deep: true, unfair: true };
+    opts.faults.push("Fault=split,drop");
+    opts.traces.push("logs/run1.jsonl");
+    let ok = gfork_tla::audit("specs/Raft.tla", "specs/Raft.cfg", opts, rep);
+    assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0 vacuity, 0 surviving mutants
+}
+fn main() {}
 ```
 
 > [!NOTE]
@@ -287,7 +292,7 @@ assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0
 
 ---
 
-## 5. Live TLA+ Capability Matrix (By Tier — `HEAD f5503d0e`)
+## 5. Live TLA+ Capability Matrix (By Tier — Stage `53C` Live)
 
 **Legend**: ✅ **Shipped & Verified** · ⚠️ **Partial / Bounded Subset** · ❌ **Not Supported / Fail-Closed** · 🚫 **Permanently Out-of-Scope (Killed)**
 
@@ -302,10 +307,10 @@ assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0
 | **Standard Modules + 16 Core `CommunityModules` + HO Folds (`FoldSet`/`FoldLeft`/`FoldRight`)** | ✅ | ✅ *(13 FO ops + 3 HO folds compiled)* | ❌ Fail-closed | ❌ Fail-closed | Shipped `36B` + `42A` (`d5ec7774`) |
 | **Tuple Binders & `\subset`/`\supset`/`\supseteq` & Multi-Key `EXCEPT`** | ✅ | ✅ *(tuple binders + `\subset`/`\supset`/`\supseteq` compiled; dynamic `[S -> T]` falls back cleanly to Tier-1)* | ⚠️ Flat bounds only | ✅ *(`\subset`, multi-key `EXCEPT`, finite tuple unrolling)* | Shipped `42A` (`d5ec7774`) |
 | **Lifted Data Types (`--lift` / `--prove`)** | ✅ Full TLA+ domain | ✅ Full (auto Tier-1 fallback on exit-4) | ✅ Bool, `i64`, fixed arrays, `u64` bitsets `<=64`, **fixed records (`LV_REC`), fixed tuples, tail-zeroed bounded `Seq`** (no nested funcs / sets > 64) | ⚠️ Flat records/arrays/sets/tuples (`Int`/`Bool`) | Shipped `42A` (`d5ec7774`) |
-| **GPU Exact BFS v2 (`--lift-gpu`, `gpu-arena` & `tla-auto --gpu=auto`, `99.98 Mst/s`)** | — | — | ✅ CUDA `<=63b` + `Quotient32BTable` (`5.69 B/st` beating `warpspec`) + `StateNW` (`128–512b`) + `GpuTreeDb2L` (`3–6 B/st` lossless `>64b`) + portable `<=31b` Vulkan SPIR-V + `VK_KHR_shader_atomic_int64` + `GpuBfsArena` (`goose tla gpu-arena`) + `TSTS2` `<2 ms` inv-rescan | — | Shipped `42A` + `44B/D` + `50A-1/50B` (`f8bd4b9f`) |
+| **GPU Exact BFS v2 (`--lift-gpu`, `gpu-arena` & `tla-auto --gpu=auto`, `99.98–489 Mst/s`)** | — | — | ✅ Adaptive 3-tier GPU BFS (Tier-A mixed-radix 1-bit bitmap `489 Mst/s`, Tier-B `Quotient32BTable` `5.69 B/st` beating `warpspec`, Tier-C `State2W`/`GpuTreeDb2L`) + **portable `2×u32` CAS 64-bit GPU table/rehash/16-lvl batched `ws_step` (0 `u64` atomics, CUDA+Vulkan!)** + `GpuBfsArena` + `TSTS2` `<2 ms` inv-rescan | — | Shipped `42A..50B` + `53B-TLA-GPU1` + `53C-CROSS-PILLAR-TRANSPLANTS` |
 | **Sharded Multi-Worker Traces & `--workers auto`** | ✅ `u32` packed parent + cold RPC shortest trace (`hardware_threads()`) | ✅ Same (`hardware_threads()`) | ✅ Exact BFS / GPU BFS | — | Shipped `42A` (`d5ec7774`) |
 | **Snowcat Types, `QF_LRA` Reals & Unbounded-`N` `Endive`/`Basilisk`** | ✅ `types.goose` (`infer-types`), `Apalache.tla` aliases | ✅ `types.goose` domain lattice | ✅ Unlocks `--lift-gpu` packing | ✅ `QF_LRA` (`50A-2`), `endive.goose` `prove --param` + `tla_ind1` CAS (`51A`, `23–216 ms`) | Shipped `50A-2` + `51A` (`9c6a9489`) |
-| **Fairness, Liveness & Beyond-TLC Temporal (`WF_v`/`SF_v`, `M7–M13`)** | ⚠️ Single-threaded (`workers = 0` when liveness/POR/coverage active); `<><<A>>_v`/`M7–M11` shipped; `\EE`/`-+->` in `gfork_tla::refine` (native syntax tracked in `CP-177r`/`CP-206`) | ⚠️ Same | ❌ Safety only (`spec_temp = false`) | ❌ Safety only | `50A-2`/`50C-4c` + `CP-177r`/`CP-206` |
+| **Fairness, Liveness & Beyond-TLC Temporal (`WF_v`/`SF_v`, `M7–M13`, `\EE`, `-+->`)** | ✅ Single-threaded (`workers = 0` when liveness/POR/coverage active); full 2-clause Lamport `F -+-> G`, `PAC`-backed `\EE`, McKay/nauty 1-WL auto-symmetry, `M7–M13`, & `3VL` verdicts shipped | ✅ Same | ❌ Safety only (`spec_temp = false`) | ❌ Safety only | Shipped `50A-2..52A` + `53C-TLA-FIX-TURBO` (`2d23d40b`) |
 | **Out-of-Core Seen-Set Disk Spill** | ❌ CPU RAM-only | ❌ CPU RAM-only | ✅ GPU `--lift-gpu` supports `--spill-dir` | — | Open P2 (§6.3) |
 | **Prebuilt Release Tarballs (`goose` + `libz3` + `tools/tla/` + `--profile tla` + `SHA256SUMS`)** | ⚠️ Local `package_release.py --profile tla` ready (`49C`); `release.yml` `--profile tla` upload tracked in `CP-180r` | ⚠️ Same | ⚠️ Same | ⚠️ Same | `CP-180r` (§6.1) |
 
@@ -328,8 +333,8 @@ assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0
 
 ### 6.1 P0 — Hard Blockers for Enterprise TLA+ Corpora & Effortless Vendoring
 - [x] **Dual-Use `packages/gfork_tla/` + `goose tla` CLI Verb & Relocatable Runtime Discovery (Stage 36B ✅)**: Promoted into `packages/gfork_tla/` (`src/blessed.txt`, `stdlib/tla.goose` decoupled via `GOOSE_TLC_BIN`), resolved runtime `.goose` files relative to `DirOf(argv[0])` (`--tla-runtime-dir` / `GOOSE_TLA_DIR`), wired `goose tla <verb>` & `goose sim --verify-tla` in `src/main.cpp` with `PrebuiltToolIsFresh` freshness check.
-- [ ] **Publish Tagged Gfork Release Tarballs (`scripts/package_release.py`, `CP-180r`)**: `scripts/package_release.py` now supports `--profile tla` headless archives and bundles `goose`, `gfork_tla`, `tlc`, `tla2goose`, `tla-auto`, 6 CLIs, `gfork_pack`, `libz3`, `tools/tla/`, and `SHA256SUMS` (`49C` ✅); remaining step is wiring `--profile tla` into `.github/workflows/release.yml` and uploading tagged release archives.
-- [ ] **Post-`gfork-tla-v1.0` Tracked Polish (`correction_plan.md` §3 & `CP-206`)**: `CP-181r` (`4→1` multi-call `gfork_tla` binary consolidation + `tla_text`/`tar_util` dedup), `CP-177r`/`CP-206` (native `.tla` parser/liveness wiring for `\EE` & `F -+-> G`, `tla2goose --lift-sm`, and textbook Lamport §16.2.4 `oracle_denot.goose`), and `CP-204r` (`wasm_check_trace` in `tla_playground.wasm`).
+- [ ] **Publish Tagged Gfork Release Tarballs (`scripts/package_release.py`, `CP-180r`)**: `scripts/package_release.py` supports `--profile tla` headless archives bundling `goose`, `gfork_tla`, `tlc`, `tla2goose`, `tla-auto`, `gfork_pack`, `libz3`, `tools/tla/`, and `SHA256SUMS`, and `.github/workflows/release.yml` now builds, smoke-tests, archives, and uploads `--profile tla` alongside the full PGO+ThinLTO release (`53C` ✅); remaining step is publishing a tagged release.
+- [x] **Post-`gfork-tla-v1.0` Soundness Fortress & Parity Closure (`52A` + `53A` + `53C-TLA-FIX-TURBO` ✅)**: Shipped `2→1` `gfork_tla` consolidation + `tla_text`/`gfork_pack::tar_util` dedup (`CP-181r`), native `.tla` `\EE` (`PAC`-backed) & full 2-clause Lamport `F -+-> G`, `tla2goose --lift-sm`, `oracle_denot.goose` (`CP-177r`/`CP-206`), `wasm_check_trace` (`CP-204r`), and McKay/nauty 1-WL auto-symmetry + `stlaplus`/`warpspec` parity (`53C-TLA-FIX-TURBO` `2d23d40b`).
 - [x] **Bare `\* @sometimes` Silent-Ignore Fix (Stage 36B ✅)**: Binds bare `\* @sometimes` to the following `Op ==` (including `LOCAL Op ==`) and fails closed if orphaned.
 - [x] **Real-World TLA+ Syntax & Lexer Aliases (Stage 36B ✅)**: `[x, y \in S |-> e]`, `[<<x, y>> \in S |-> e]`, `{<<x, y>> \in S : P}`, `CHOOSE <<x, y>> \in S : P`, `EXCEPT ![a, b] = v`, `\land`/`\lor`/`\lnot`/`\neg`/`\leq`/`\le`/`\geq`/`\ge`/`\neq`/`\equiv`/`\subset`/`\supset`/`\supseteq`.
 - [x] **`TLA_LIBRARY`, Space-Safe Multi-Dir Search & `LOCAL` Scoping (Stage 36B ✅)**: Reads `TLA_LIBRARY`, uses `\n`-delimited space-safe library paths, and enforces `LOCAL` module visibility across `EXTENDS`/`INSTANCE`/`.cfg`.

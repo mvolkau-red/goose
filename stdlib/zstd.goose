@@ -1443,9 +1443,15 @@ fn zstd_dict_load(raw: const u8[:], dict: ZstdDict&) -> bool {
 
 // ---- Streaming Pull-Iterator Zstd Decoder (`ZstdDec` — 128 KiB L2-hot blocks, 0 materialization) ----
 
+const DEFAULT_MAX_WIN:   i64 = 8388608; // 8 MiB default window cap (explicit 5% unblock via `max_win`)
+const DEFAULT_MAX_RATIO: i64 = 512;     // 512:1 bomb guard after `RATIO_MIN_OUT` (kills 1032:1..66,000:1 bombs; `0` = disabled)
+const RATIO_MIN_OUT:     i64 = 65536;   // 64 KiB grace floor so tiny legitimate payloads never trip ratio
+
 struct ZstdDec {
     p:           i64        = 0,
     max_out:     i64        = 268435456,
+    max_win:     i64        = DEFAULT_MAX_WIN,
+    max_ratio:   i64        = DEFAULT_MAX_RATIO,
     total_out:   i64        = 0,
     in_frame:    bool       = false,
     has_cksum:   bool       = false,
@@ -1463,9 +1469,19 @@ struct ZstdDec {
     win:         u8[>..],
 }
 
-fn zstd_dec_init(d: ZstdDec&, max_out: i64 = 268435456) {
+pure inline fn zstd_ratio_exceeded(total_out: i64, src_len: i64, max_ratio: i64) -> bool {
+    if max_ratio <= 0 || total_out <= RATIO_MIN_OUT { return false; }
+    let in_sz = if src_len > 0 { src_len } else { 1 };
+    if in_sz > 9223372036854775807 / max_ratio { return false; }
+    return total_out > max_ratio * in_sz;
+}
+
+fn zstd_dec_init(d: ZstdDec&, max_out: i64 = 268435456,
+                 max_win: i64 = DEFAULT_MAX_WIN, max_ratio: i64 = DEFAULT_MAX_RATIO) {
     d.p = 0;
     d.max_out = if max_out < 0 { 0 } else { max_out };
+    d.max_win = if max_win < 0 { 0 } else { max_win };
+    d.max_ratio = if max_ratio < 0 { 0 } else { max_ratio };
     d.total_out = 0;
     d.in_frame = false;
     d.has_cksum = false;
@@ -1477,7 +1493,7 @@ fn zstd_dec_init(d: ZstdDec&, max_out: i64 = 268435456) {
     d.hist_base = 0;
     d.op = 0;
     d.done = false;
-    d.err = max_out < 0;
+    d.err = max_out < 0 || max_win < 0 || max_ratio < 0;
     d.fs.rep[0] = 1;
     d.fs.rep[1] = 4;
     d.fs.rep[2] = 8;
@@ -1605,7 +1621,12 @@ fn zstd_dec_start_frame(d: ZstdDec&, src: const u8[:], has_dict: bool, dict_id_e
             if fcs > 4026531840 { d.err = true; return -1, false, 0; }
             win_size = if fcs > 0 { fcs } else { MAX_BLOCK_SIZE };
         }
+        if d.max_win > 0 && win_size > d.max_win { d.err = true; return -1, false, 0; }
         if fcs >= 0 && fcs > d.max_out - d.total_out { d.err = true; return -1, false, 0; }
+        if fcs >= 0 && zstd_ratio_exceeded(d.total_out + fcs, src.len, d.max_ratio) {
+            d.err = true;
+            return -1, false, 0;
+        }
 
         d.fcs = fcs;
         d.win_size = win_size;
@@ -1674,6 +1695,10 @@ fn zstd_dec_decode_one_block(d: ZstdDec&, src: const u8[:]) -> i64, i64, i64 {
     let produced = d.op - blk_start;
     d.frame_out += produced;
     d.total_out += produced;
+    if zstd_ratio_exceeded(d.total_out, src.len, d.max_ratio) {
+        d.err = true;
+        return 0, 0, -1;
+    }
     if d.has_cksum && produced > 0 {
         xxh64_update(d.xxh, d.win[blk_start..d.op]);
     }
@@ -1743,11 +1768,13 @@ fn zstd_dec_next(d: ZstdDec&, src: const u8[:]) -> i64, i64, i64 {
 }
 
 // Decompresses one or more RFC 8878 Zstandard frames in `src` using `dict`, appending to `out`.
-fn decompress_with_dict(src: const u8[:], dict: const ZstdDict&, out: u8[>..]&, max_out: i64 = 268435456) -> bool {
+fn decompress_with_dict(src: const u8[:], dict: const ZstdDict&, out: u8[>..]&,
+                        max_out: i64 = 268435456, max_win: i64 = DEFAULT_MAX_WIN,
+                        max_ratio: i64 = DEFAULT_MAX_RATIO) -> bool {
     let orig_len = out.len;
     if max_out < orig_len || src.len < 4 { return false; }
     var d = ZstdDec { .. };
-    zstd_dec_init(d, max_out - orig_len);
+    zstd_dec_init(d, max_out - orig_len, max_win, max_ratio);
     loop {
         let s, e, st = zstd_dec_next_dict(d, src, dict);
         if st < 0 { out.resize(orig_len, 0); return false; }
@@ -1757,11 +1784,12 @@ fn decompress_with_dict(src: const u8[:], dict: const ZstdDict&, out: u8[>..]&, 
 }
 
 // Decompresses one or more RFC 8878 Zstandard frames in `src`, appending to `out`.
-fn decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = 268435456) -> bool {
+fn decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = 268435456,
+              max_win: i64 = DEFAULT_MAX_WIN, max_ratio: i64 = DEFAULT_MAX_RATIO) -> bool {
     let orig_len = out.len;
     if max_out < orig_len || src.len < 4 { return false; }
     var d = ZstdDec { .. };
-    zstd_dec_init(d, max_out - orig_len);
+    zstd_dec_init(d, max_out - orig_len, max_win, max_ratio);
     loop {
         let s, e, st = zstd_dec_next(d, src);
         if st < 0 { out.resize(orig_len, 0); return false; }
@@ -1771,9 +1799,10 @@ fn decompress(src: const u8[:], out: u8[>..]&, max_out: i64 = 268435456) -> bool
 }
 
 // Returning overload (NRVO): decompresses `src` into a fresh `u8[>..]`.
-fn decompress(src: const u8[:], max_out: i64 = 268435456) -> u8[>..], bool {
+fn decompress(src: const u8[:], max_out: i64 = 268435456,
+              max_win: i64 = DEFAULT_MAX_WIN, max_ratio: i64 = DEFAULT_MAX_RATIO) -> u8[>..], bool {
     var out: u8[>..] = [];
-    let ok = decompress(src, out, max_out);
+    let ok = decompress(src, out, max_out, max_win, max_ratio);
     return out, ok;
 }
 
@@ -2154,9 +2183,9 @@ fn emit_literals_section(lits: const u8[:], payload: u8[>..]&, hbuf: u8[>..]&) {
 
 // Encodes one Zstd block (`win[base..end]`, `end - base <= MAX_BLOCK_SIZE`) using persistent
 // `htab`, reusable scratch buffers, & RFC 8878 repeat-offset state `rep[0..3]`.
-fn encode_block(win: const u8[:], base: i64, end: i64, htab: i32[:], max_dist: i64,
-                rep: i64[3]&, lits: u8[>..]&, seqs: ZSeq[>..]&, payload: u8[>..]&, hbuf: u8[>..]&,
-                is_last: bool, out: u8[>..]&, hshift: u32 = 20) {
+fn encode_block_gen(win: const u8[:], base: i64, end: i64, htab: i32[:], max_dist: i64,
+                    rep: i64[3]&, lits: u8[>..]&, seqs: ZSeq[>..]&, payload: u8[>..]&, hbuf: u8[>..]&,
+                    is_last: bool, out: u8[>..]&, hshift: u32, tag: u16[:], gen: u16) {
     assert(end >= base && end - base <= MAX_BLOCK_SIZE);
     let n = end - base;
     if n == 0 {
@@ -2190,10 +2219,12 @@ fn encode_block(win: const u8[:], base: i64, end: i64, htab: i32[:], max_dist: i
     var ip = base;
     var anchor = base;
     let lim_end = end - 4;
+    let use_gen = gen != 0 && tag.len >= htab.len;
     while ip <= lim_end {
         let v = load_le32(win, ip) as! u32;
         let h = compress_core::hash4(v, hshift);
-        let ref_i = htab[h] as i64;
+        let ref_i = if !use_gen || tag[h] == gen { htab[h] as i64 } else { -1 };
+        if use_gen { tag[h] = gen; }
         htab[h] = ip as! i32;
         let dist = ip - ref_i;
         if ref_i >= 0 && dist > 0 && dist <= max_dist && (load_le32(win, ref_i) as! u32) == v {
@@ -2233,6 +2264,7 @@ fn encode_block(win: const u8[:], base: i64, end: i64, htab: i32[:], max_dist: i
             seqs.push(ZSeq { ll: ll as! u32, ml: mlen as! u32, off: of_val as! u32 });
             if ip + 2 <= lim_end {
                 let h1 = compress_core::hash4(load_le32(win, ip + 1) as! u32, hshift);
+                if use_gen { tag[h1] = gen; }
                 htab[h1] = (ip + 1) as! i32;
             }
             ip += mlen;
@@ -2355,14 +2387,18 @@ fn encode_block(win: const u8[:], base: i64, end: i64, htab: i32[:], max_dist: i
     out.append(payload[..]);
 }
 
-// Fixed-size POD reusable workspace (eliminates 16 KiB per-call `htab` stack zero-init; embeddable anywhere!).
+// Fixed-size POD reusable workspace (O(1) `u16 gen` tag eliminates per-call 16 KiB `htab` zero-init!).
 struct ZstdWorkspace {
-    htab: i32[4096],
+    htab: i32[4096] = [0; 4096],
+    tag:  u16[4096] = [0; 4096],
+    gen:  u16       = 0,
 }
 
-// `53A-OSSPERF`: Reusable full scratch encoder (`htab` + 4 dynamic scratch arrays -> 12.6-55.7x small/medium reuse!).
+// `53A-OSSPERF`: Reusable full scratch encoder (`htab` + O(1) `gen` tag + 4 dynamic scratch arrays!).
 root struct ZstdEncoder {
-    htab:    i32[4096],
+    htab:    i32[4096] = [0; 4096],
+    tag:     u16[4096] = [0; 4096],
+    gen:     u16       = 0,
     lits:    u8[>..]   = [],
     seqs:    ZSeq[>..] = [],
     payload: u8[>..]   = [],
@@ -2420,8 +2456,9 @@ fn zstd_stream_push_flush(s: ZstdStream&, chunk: const u8[:], out: u8[>..]&) {
         let base = s.win_len;
         s.win[base..base + take].copy_from(chunk[off..off + take]);
         s.win_len = base + take;
-        encode_block(s.win[..], base, base + take, s.htab[..], 65536,
-                     s.rep, lits, seqs, payload, hbuf, false, out);
+        var no_tag: u16[0] = [];
+        encode_block_gen(s.win[..], base, base + take, s.htab[..], 65536,
+                         s.rep, lits, seqs, payload, hbuf, false, out, 20, no_tag[..], 0);
         off += take;
     }
 }
@@ -2433,10 +2470,10 @@ fn zstd_stream_finish(s: ZstdStream&, out: u8[>..]&) {
     s.started = false;
 }
 
-// One-shot RFC 8878 Zstandard compressor using explicit reusable `htab` + 4 scratch arrays.
+// One-shot RFC 8878 Zstandard compressor using explicit reusable `htab` + optional O(1) `tag`/`gen` + 4 scratch arrays.
 // Applies `53A-OSSPERF` lossless tiny raw bypass (`<4` or `<16 && !all_same`) & adaptive `htab` (`<=2 KiB -> 1024`).
-fn compress_with_bufs(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, payload: u8[>..]&, hbuf: u8[>..]&,
-                      src: const u8[:], out: u8[>..]&) {
+fn compress_with_bufs_gen(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, payload: u8[>..]&, hbuf: u8[>..]&,
+                          src: const u8[:], out: u8[>..]&, tag: u16[:], gen: u16) {
     var hdr: u8[6] = [0; 6];
     store_le32(hdr[..], 0, MAGIC_FRAME);
     hdr[4] = 0x00;
@@ -2453,45 +2490,75 @@ fn compress_with_bufs(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, payload: u
     }
     let hlen: i64 = if src.len <= 2048 { 1024 } else { 4096 };
     let hshift: u32 = if hlen == 1024 { 22 } else { 20 };
-    for i in 0..hlen { htab[i] = -1; }
+    let use_gen = gen != 0 && tag.len >= hlen;
+    if !use_gen {
+        for i in 0..hlen { htab[i] = -1; }
+    }
     var rep: i64[3] = [1, 4, 8];
     var pos: i64 = 0;
+    var no_tag: u16[0] = [];
     while pos < src.len {
         let take = min(src.len - pos, 65536);
         let is_last = pos + take >= src.len;
-        encode_block(src, pos, pos + take, htab[..hlen], MAX_BLOCK_SIZE,
-                     rep, lits, seqs, payload, hbuf, is_last, out, hshift);
+        if use_gen {
+            encode_block_gen(src, pos, pos + take, htab[..hlen], MAX_BLOCK_SIZE,
+                             rep, lits, seqs, payload, hbuf, is_last, out, hshift, tag[..hlen], gen);
+        } else {
+            encode_block_gen(src, pos, pos + take, htab[..hlen], MAX_BLOCK_SIZE,
+                             rep, lits, seqs, payload, hbuf, is_last, out, hshift, no_tag[..], 0);
+        }
         pos += take;
     }
 }
 
+fn compress_with_bufs(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, payload: u8[>..]&, hbuf: u8[>..]&,
+                      src: const u8[:], out: u8[>..]&) {
+    var no_tag: u16[0] = [];
+    compress_with_bufs_gen(htab, lits, seqs, payload, hbuf, src, out, no_tag[..], 0);
+}
+
+inline fn bump_gen_4096(tag: u16[:], gen: u16&) -> u16 {
+    gen += 1;
+    if gen == 0 {
+        for i in 0..4096 { tag[i] = 0; }
+        gen = 1;
+    }
+    return gen;
+}
+
+inline fn zstd_emit_tiny_raw(src: const u8[:], out: u8[>..]&) -> bool {
+    if !(src.len < 4 || (src.len < 16 && !compress_core::is_all_same_byte(src))) { return false; }
+    var hdr: u8[6] = [0; 6];
+    store_le32(hdr[..], 0, MAGIC_FRAME);
+    hdr[4] = 0x00;
+    hdr[5] = 0x38;
+    out.append(hdr[..]);
+    emit_block_header(out, true, 0, src.len);
+    if src.len > 0 { out.append(src); }
+    return true;
+}
+
 // One-shot RFC 8878 Zstandard compressor using reusable `ZstdWorkspace`.
 fn compress_with(ws: ZstdWorkspace&, src: const u8[:], out: u8[>..]&) {
-    if src.len < 4 || (src.len < 16 && !compress_core::is_all_same_byte(src)) {
-        var hdr: u8[6] = [0; 6];
-        store_le32(hdr[..], 0, MAGIC_FRAME);
-        hdr[4] = 0x00;
-        hdr[5] = 0x38;
-        out.append(hdr[..]);
-        emit_block_header(out, true, 0, src.len);
-        if src.len > 0 { out.append(src); }
-        return;
-    }
+    if zstd_emit_tiny_raw(src, out) { return; }
+    let g = bump_gen_4096(ws.tag[..], ws.gen);
     var lits: u8[>..] = [];
     var seqs: ZSeq[>..] = [];
     var payload: u8[>..] = [];
     var hbuf: u8[>..] = [];
-    compress_with_bufs(ws.htab[..], lits, seqs, payload, hbuf, src, out);
+    compress_with_bufs_gen(ws.htab[..], lits, seqs, payload, hbuf, src, out, ws.tag[..], g);
 }
 
 // Zero-alloc reusable `ZstdEncoder` entrypoints (`12.6-55.7x` faster on repeated small/medium frames!).
 fn compress_with_enc(enc: ZstdEncoder&, src: const u8[:], out: u8[>..]&) {
-    compress_with_bufs(enc.htab[..], enc.lits, enc.seqs, enc.payload, enc.hbuf, src, out);
+    if zstd_emit_tiny_raw(src, out) { return; }
+    let g = bump_gen_4096(enc.tag[..], enc.gen);
+    compress_with_bufs_gen(enc.htab[..], enc.lits, enc.seqs, enc.payload, enc.hbuf, src, out, enc.tag[..], g);
 }
 
-fn compress_with_dict_bufs(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, payload: u8[>..]&,
-                           hbuf: u8[>..]&, win: u8[>..]&, src: const u8[:], dict: const ZstdDict&,
-                           out: u8[>..]&) {
+fn compress_with_dict_bufs_gen(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, payload: u8[>..]&,
+                               hbuf: u8[>..]&, win: u8[>..]&, src: const u8[:], dict: const ZstdDict&,
+                               out: u8[>..]&, tag: u16[:], gen: u16) {
     let has_id = dict.id != 0;
     var hdr: u8[10] = [0; 10];
     store_le32(hdr[..], 0, MAGIC_FRAME);
@@ -2514,6 +2581,7 @@ fn compress_with_dict_bufs(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, paylo
         rep[1] = dict.rep[1];
         rep[2] = dict.rep[2];
     }
+    var no_tag: u16[0] = [];
     if dict_take == 0 {
         if src.len < 4 || (src.len < 16 && !compress_core::is_all_same_byte(src)) {
             emit_block_header(out, true, 0, src.len);
@@ -2522,13 +2590,21 @@ fn compress_with_dict_bufs(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, paylo
         }
         let hlen: i64 = if src.len <= 2048 { 1024 } else { 4096 };
         let hshift: u32 = if hlen == 1024 { 22 } else { 20 };
-        for i in 0..hlen { htab[i] = -1; }
+        let use_gen = gen != 0 && tag.len >= hlen;
+        if !use_gen {
+            for i in 0..hlen { htab[i] = -1; }
+        }
         var pos: i64 = 0;
         while pos < src.len {
             let take = min(src.len - pos, 65536);
             let is_last = pos + take >= src.len;
-            encode_block(src, pos, pos + take, htab[..hlen], 65536, rep,
-                         lits, seqs, payload, hbuf, is_last, out, hshift);
+            if use_gen {
+                encode_block_gen(src, pos, pos + take, htab[..hlen], 65536, rep,
+                                 lits, seqs, payload, hbuf, is_last, out, hshift, tag[..hlen], gen);
+            } else {
+                encode_block_gen(src, pos, pos + take, htab[..hlen], 65536, rep,
+                                 lits, seqs, payload, hbuf, is_last, out, hshift, no_tag[..], 0);
+            }
             pos += take;
         }
         return;
@@ -2553,34 +2629,47 @@ fn compress_with_dict_bufs(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, paylo
     while pos < src.len {
         let take = min(src.len - pos, 65536);
         let is_last = pos + take >= src.len;
-        encode_block(win[..], dict_take + pos, dict_take + pos + take, htab[..], 65536,
-                     rep, lits, seqs, payload, hbuf, is_last, out, 20);
+        encode_block_gen(win[..], dict_take + pos, dict_take + pos + take, htab[..], 65536,
+                         rep, lits, seqs, payload, hbuf, is_last, out, 20, no_tag[..], 0);
         pos += take;
     }
 }
 
+fn compress_with_dict_bufs(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, payload: u8[>..]&,
+                           hbuf: u8[>..]&, win: u8[>..]&, src: const u8[:], dict: const ZstdDict&,
+                           out: u8[>..]&) {
+    var no_tag: u16[0] = [];
+    compress_with_dict_bufs_gen(htab, lits, seqs, payload, hbuf, win, src, dict, out, no_tag[..], 0);
+}
+
 fn compress_with_dict_enc(enc: ZstdEncoder&, src: const u8[:], dict: const ZstdDict&, out: u8[>..]&) {
-    compress_with_dict_bufs(enc.htab[..], enc.lits, enc.seqs, enc.payload, enc.hbuf, enc.win, src, dict, out);
+    if dict.content.len == 0 && dict.id == 0 && zstd_emit_tiny_raw(src, out) { return; }
+    let g: u16 = if dict.content.len == 0 { bump_gen_4096(enc.tag[..], enc.gen) } else { 0 };
+    compress_with_dict_bufs_gen(enc.htab[..], enc.lits, enc.seqs, enc.payload, enc.hbuf, enc.win, src, dict, out, enc.tag[..], g);
 }
 
 // One-shot RFC 8878 Zstandard compressor with dictionary support using reusable `ZstdWorkspace`.
 fn compress_with_dict_ws(ws: ZstdWorkspace&, src: const u8[:], dict: const ZstdDict&, out: u8[>..]&) {
+    if dict.content.len == 0 && dict.id == 0 && zstd_emit_tiny_raw(src, out) { return; }
+    let g: u16 = if dict.content.len == 0 { bump_gen_4096(ws.tag[..], ws.gen) } else { 0 };
     var lits: u8[>..] = [];
     var seqs: ZSeq[>..] = [];
     var payload: u8[>..] = [];
     var hbuf: u8[>..] = [];
     var win: u8[>..] = [];
-    compress_with_dict_bufs(ws.htab[..], lits, seqs, payload, hbuf, win, src, dict, out);
+    compress_with_dict_bufs_gen(ws.htab[..], lits, seqs, payload, hbuf, win, src, dict, out, ws.tag[..], g);
 }
 
 // One-shot RFC 8878 Zstandard compressor with dictionary support (`dict` may be raw or formatted).
 fn compress_with_dict(src: const u8[:], dict: const ZstdDict&, out: u8[>..]&) {
+    if dict.content.len == 0 && dict.id == 0 && zstd_emit_tiny_raw(src, out) { return; }
     var ws = ZstdWorkspace { .. };
     compress_with_dict_ws(ws, src, dict, out);
 }
 
 // One-shot RFC 8878 Zstandard compressor (delegates to reusable `ZstdWorkspace`).
 fn compress(src: const u8[:], out: u8[>..]&) {
+    if zstd_emit_tiny_raw(src, out) { return; }
     var ws = ZstdWorkspace { .. };
     compress_with(ws, src, out);
 }

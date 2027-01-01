@@ -78,6 +78,7 @@ set(goose_headers
     src/typecheck_types.h
     src/typecheck_exprs.h
     src/typecheck_flow.h
+    src/typecheck_fill.h
     src/typecheck_linear.h
     src/typecheck_coro.h
     src/typecheck_calls.h
@@ -89,6 +90,10 @@ set(goose_headers
     src/optimize_loops.h
     src/optimize_reassoc.h
     src/bce.h
+    src/loopdep.h
+    src/claims.h
+    src/claims_since.h
+    src/codegen_deadloops.h
     src/par.h
     src/audit.h
     src/comptime_iface.h
@@ -163,10 +168,12 @@ endif()
 # The compiler's version (src/version.cpp): GOOSE_VERSION where given, as a
 # release gives its tag, else `git describe` of this tree at each build.
 set(GOOSE_VERSION "" CACHE STRING "The compiler's version; empty for git describe")
+option(GOOSE_VERSION_FAST "Use fast git rev-parse --short HEAD instead of git describe (avoids WSL2 9P stalls)" OFF)
 set(goose_version_h "${CMAKE_CURRENT_BINARY_DIR}/version/goose_version.h")
 add_custom_target(goose_version
     COMMAND "${CMAKE_COMMAND}" "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUT=${goose_version_h}"
-            "-DVERSION=${GOOSE_VERSION}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.cmake"
+            "-DVERSION=${GOOSE_VERSION}" "-DFAST=${GOOSE_VERSION_FAST}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.cmake"
     BYPRODUCTS "${goose_version_h}")
 add_dependencies(goose goose_version)
 target_include_directories(goose PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/version")
@@ -330,6 +337,69 @@ else()
     # initialised with a prefix of its fields, which is deliberate throughout:
     # the rest are value-initialised.
     target_compile_options(goose PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT CMAKE_DISABLE_PRECOMPILE_HEADERS AND NOT MINGW)
+        target_compile_options(goose PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
+    endif()
+endif()
+
+# Opt-in release PGO + LTO (OFF by default for fast local dev; inherited by goose_core/goose_support/PCH).
+set(GOOSE_PGO "OFF" CACHE STRING "Compiler PGO mode: OFF, GEN, or USE")
+set(GOOSE_PGO_DIR "${CMAKE_CURRENT_BINARY_DIR}/pgo" CACHE PATH "PGO profile directory or merged .profdata file")
+set(GOOSE_LTO "OFF" CACHE STRING "Compiler LTO mode: OFF, ON, thin, or full")
+string(TOUPPER "${GOOSE_PGO}" _goose_pgo)
+string(TOLOWER "${GOOSE_LTO}" _goose_lto)
+if(NOT _goose_pgo MATCHES "^(OFF|GEN|USE)$")
+    message(FATAL_ERROR "GOOSE_PGO must be OFF, GEN, or USE (got '${GOOSE_PGO}')")
+endif()
+if(NOT _goose_lto MATCHES "^(off|on|thin|full)$")
+    message(FATAL_ERROR "GOOSE_LTO must be OFF, ON, thin, or full (got '${GOOSE_LTO}')")
+endif()
+if(NOT _goose_pgo STREQUAL "OFF")
+    if(MINGW AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "GOOSE_PGO is unsupported on MinGW-Clang (missing libclang_rt.profile)")
+    endif()
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        if(_goose_pgo STREQUAL "GEN")
+            target_compile_options(goose PRIVATE /GL)
+            target_link_options(goose PRIVATE /LTCG "/GENPROFILE:PGD=${GOOSE_PGO_DIR}/goose.pgd")
+        else()
+            target_compile_options(goose PRIVATE /GL)
+            target_link_options(goose PRIVATE /LTCG "/USEPROFILE:PGD=${GOOSE_PGO_DIR}/goose.pgd")
+        endif()
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        if(_goose_pgo STREQUAL "GEN")
+            target_compile_options(goose PRIVATE "-fprofile-generate=${GOOSE_PGO_DIR}")
+            target_link_options(goose PRIVATE "-fprofile-generate=${GOOSE_PGO_DIR}")
+        else()
+            target_compile_options(goose PRIVATE "-fprofile-use=${GOOSE_PGO_DIR}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+            target_link_options(goose PRIVATE "-fprofile-use=${GOOSE_PGO_DIR}")
+        endif()
+    else()
+        if(_goose_pgo STREQUAL "GEN")
+            target_compile_options(goose PRIVATE "-fprofile-generate=${GOOSE_PGO_DIR}" -fprofile-update=atomic "-fprofile-prefix-path=${CMAKE_BINARY_DIR}")
+            target_link_options(goose PRIVATE "-fprofile-generate=${GOOSE_PGO_DIR}")
+        else()
+            target_compile_options(goose PRIVATE "-fprofile-use=${GOOSE_PGO_DIR}" -fprofile-correction -Wno-missing-profile "-fprofile-prefix-path=${CMAKE_BINARY_DIR}")
+            target_link_options(goose PRIVATE "-fprofile-use=${GOOSE_PGO_DIR}")
+        endif()
+    endif()
+endif()
+if(NOT _goose_lto STREQUAL "off")
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(goose PRIVATE /GL)
+        target_link_options(goose PRIVATE /LTCG)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        if(_goose_lto STREQUAL "full")
+            target_compile_options(goose PRIVATE -flto=full)
+            target_link_options(goose PRIVATE -flto=full)
+        else()
+            target_compile_options(goose PRIVATE -flto=thin)
+            target_link_options(goose PRIVATE -flto=thin)
+        endif()
+    else()
+        target_compile_options(goose PRIVATE -flto=auto)
+        target_link_options(goose PRIVATE -flto=auto)
+    endif()
 endif()
 
 if(NOT GOOSE_UNITY_BUILD)

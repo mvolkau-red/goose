@@ -237,9 +237,10 @@ recursive fn ty_walk_constraints(n: i64, depth: i64) {
     if k == N_APPLY {
         let d = defs[nd.a];
         if !d.is_rec { ty_walk_constraints(d.body, depth - 1); }
-        // Josh Vera #82 fix: mark state vars passed as primed arguments to parameterized operators as widened!
+        // Recurse into N_APPLY arguments so `Do(x' = x + 1)` widens `x`!
         for i in 0..nd.n {
             let kn = kid(n, i);
+            ty_walk_constraints(kn, depth - 1);
             var vi: i64 = -1;
             if nodes[kn].k == N_VAR { vi = nodes[kn].a; }
             else if nodes[kn].k == N_PRIME && nodes[nodes[kn].a].k == N_VAR { vi = nodes[nodes[kn].a].a; }
@@ -270,6 +271,15 @@ recursive fn ty_walk_constraints(n: i64, depth: i64) {
     }
     if k == N_AND || k == N_OR {
         for i in 0..nd.n { ty_walk_constraints(kid(n, i), depth - 1); }
+        return;
+    }
+    if k == N_IMPLIES || k == N_EQUIV {
+        ty_walk_constraints(nd.a, depth - 1);
+        ty_walk_constraints(nd.b, depth - 1);
+        return;
+    }
+    if k == N_NOT {
+        ty_walk_constraints(nd.a, depth - 1);
         return;
     }
     if k == N_EXISTS || k == N_FORALL {
@@ -321,6 +331,18 @@ recursive fn ty_walk_constraints(n: i64, depth: i64) {
             } else {
                 // `v \in S` — capture symbolic domain `S` for Pass 2 `TypeOK` emission!
                 if ty_vars[vi].dom_node < 0 { ty_vars[vi].dom_node = rhs; }
+                if nodes[rhs].k == N_DOTDOT {
+                    let lo_v, lo_ok = ty_const_int(nodes[rhs].a, 8);
+                    let hi_v, hi_ok = ty_const_int(nodes[rhs].b, 8);
+                    if lo_ok && hi_ok && hi_v >= lo_v {
+                        ty_record_int_lit(vi, lo_v);
+                        ty_record_int_lit(vi, hi_v);
+                    } else {
+                        ty_vars[vi].int_widened = true;
+                    }
+                } else {
+                    ty_vars[vi].int_widened = true;
+                }
                 let sk, se, sv = ty_infer_expr(rhs, 12);
                 if !ty_vars[vi].from_annot {
                     if sk == TY_SET && se != TY_UNK {
@@ -462,6 +484,309 @@ pure fn ty_bit_width(v: const InferredVarType&) -> i64 {
     return 64;
 }
 
+recursive fn ty_const_int(n: i64, depth: i64) -> i64, bool {
+    if n < 0 || depth <= 0 { return 0, false; }
+    let nd = nodes[n];
+    if (nd.k == N_NUM || nd.k == N_CONSTV) && vk(nd.a) == V_INT { return vint(nd.a), true; }
+    if nd.k == N_PLUS || nd.k == N_MINUS {
+        let la, ok_a = ty_const_int(nd.a, depth - 1);
+        let rb, ok_b = ty_const_int(nd.b, depth - 1);
+        if ok_a && ok_b {
+            if nd.k == N_PLUS && !((rb > 0 && la > 9223372036854775807 - rb) || (rb < 0 && la < (-9223372036854775807 - 1) - rb)) {
+                return la + rb, true;
+            }
+            if nd.k == N_MINUS && !((rb < 0 && la > 9223372036854775807 + rb) || (rb > 0 && la < (-9223372036854775807 - 1) + rb)) {
+                return la - rb, true;
+            }
+        }
+        return 0, false;
+    }
+    if nd.k == N_DEF && !defs[nd.a].is_rec { return ty_const_int(defs[nd.a].body, depth - 1); }
+    return 0, false;
+}
+
+struct TyIntGuard {
+    vi:    i64  = -1,
+    is_hi: bool = false, // false = lower bound (v >= bound), true = upper bound (v <= bound)
+    bound: i64  = 0,
+}
+
+// Pass 2b (`53B-TLA-GPU1`): Sound guarded `[lo, hi]` interval narrowing for `TY_INT` variables
+// whose arithmetic assignments (`v' = v + c`, `v' = v - c`, `v' = e % M`, constants, `v' \in a..b`)
+// are ALL bounded by enclosing action guards (fail-closed to `int_widened = true` on any unguarded update).
+fn ty_narrow_guarded_intervals() {
+    let n = ty_vars.len;
+    if n == 0 { return; }
+    var g_lo: i64[>..] = []; g_lo.resize(n, 0);
+    var g_hi: i64[>..] = []; g_hi.resize(n, 0);
+    var g_has_lo: bool[>..] = []; g_has_lo.resize(n, false);
+    var g_has_hi: bool[>..] = []; g_has_hi.resize(n, false);
+    var g_unsafe: bool[>..] = []; g_unsafe.resize(n, false);
+    var g_saw_init: bool[>..] = []; g_saw_init.resize(n, false);
+    var guards: TyIntGuard[>..] = [];
+
+    fn rec_bound(vi: i64, lo: i64, hi: i64) {
+        if !g_has_lo[vi] || lo < g_lo[vi] { g_lo[vi] = lo; g_has_lo[vi] = true; }
+        if !g_has_hi[vi] || hi > g_hi[vi] { g_hi[vi] = hi; g_has_hi[vi] = true; }
+    }
+
+    fn collect_guard(gn: i64) {
+        if gn < 0 { return; }
+        let nd = nodes[gn];
+        if nd.k == N_LT || nd.k == N_LE || nd.k == N_GT || nd.k == N_GE || nd.k == N_EQ {
+            let la = nd.a; let rb = nd.b;
+            let lc, lok = ty_const_int(la, 8);
+            let rc, rok = ty_const_int(rb, 8);
+            if nodes[la].k == N_VAR && rok && nodes[la].a >= 0 && nodes[la].a < n {
+                let vi = nodes[la].a;
+                if nd.k == N_LT && rc > (-9223372036854775807 - 1) { guards.push(TyIntGuard { vi: vi, is_hi: true, bound: rc - 1 }); }
+                else if nd.k == N_LE { guards.push(TyIntGuard { vi: vi, is_hi: true, bound: rc }); }
+                else if nd.k == N_GT && rc < 9223372036854775807 { guards.push(TyIntGuard { vi: vi, is_hi: false, bound: rc + 1 }); }
+                else if nd.k == N_GE { guards.push(TyIntGuard { vi: vi, is_hi: false, bound: rc }); }
+                else if nd.k == N_EQ {
+                    guards.push(TyIntGuard { vi: vi, is_hi: false, bound: rc });
+                    guards.push(TyIntGuard { vi: vi, is_hi: true, bound: rc });
+                }
+            } else if nodes[rb].k == N_VAR && lok && nodes[rb].a >= 0 && nodes[rb].a < n {
+                let vi = nodes[rb].a;
+                if nd.k == N_GT && lc > (-9223372036854775807 - 1) { guards.push(TyIntGuard { vi: vi, is_hi: true, bound: lc - 1 }); }
+                else if nd.k == N_GE { guards.push(TyIntGuard { vi: vi, is_hi: true, bound: lc }); }
+                else if nd.k == N_LT && lc < 9223372036854775807 { guards.push(TyIntGuard { vi: vi, is_hi: false, bound: lc + 1 }); }
+                else if nd.k == N_LE { guards.push(TyIntGuard { vi: vi, is_hi: false, bound: lc }); }
+                else if nd.k == N_EQ {
+                    guards.push(TyIntGuard { vi: vi, is_hi: false, bound: lc });
+                    guards.push(TyIntGuard { vi: vi, is_hi: true, bound: lc });
+                }
+            }
+        } else if nd.k == N_IN && nodes[nd.a].k == N_VAR && nodes[nd.a].a >= 0 && nodes[nd.a].a < n && nodes[nd.b].k == N_DOTDOT {
+            let vi = nodes[nd.a].a;
+            let lo_v, lo_ok = ty_const_int(nodes[nd.b].a, 8);
+            let hi_v, hi_ok = ty_const_int(nodes[nd.b].b, 8);
+            if lo_ok && hi_ok && hi_v >= lo_v {
+                guards.push(TyIntGuard { vi: vi, is_hi: false, bound: lo_v });
+                guards.push(TyIntGuard { vi: vi, is_hi: true, bound: hi_v });
+            }
+        }
+    }
+
+    fn active_guard_hi(vi: i64) -> i64, bool {
+        var found = false;
+        var best: i64 = 0;
+        for g in guards {
+            if g.vi == vi && g.is_hi && (!found || g.bound < best) { best = g.bound; found = true; }
+        }
+        return best, found;
+    }
+
+    fn active_guard_lo(vi: i64) -> i64, bool {
+        var found = false;
+        var best: i64 = 0;
+        for g in guards {
+            if g.vi == vi && !g.is_hi && (!found || g.bound > best) { best = g.bound; found = true; }
+        }
+        return best, found;
+    }
+
+    fn mark_all_unsafe() {
+        for v in 0..n { g_unsafe[v] = true; }
+    }
+
+    recursive fn mark_vars_unsafe(ni: i64, only_primed: bool, depth: i64) {
+        if ni < 0 { return; }
+        if depth <= 0 { mark_all_unsafe(); return; }
+        let nd = nodes[ni];
+        if nd.k == N_PRIME {
+            if nodes[nd.a].k == N_VAR && nodes[nd.a].a >= 0 && nodes[nd.a].a < n {
+                g_unsafe[nodes[nd.a].a] = true;
+            } else {
+                mark_vars_unsafe(nd.a, false, depth - 1);
+            }
+            return;
+        }
+        if !only_primed && nd.k == N_VAR && nd.a >= 0 && nd.a < n {
+            g_unsafe[nd.a] = true;
+            return;
+        }
+        if nd.k == N_DEF {
+            if defs[nd.a].is_rec { mark_all_unsafe(); return; }
+            mark_vars_unsafe(defs[nd.a].body, only_primed, depth - 1);
+            return;
+        }
+        if nd.k == N_APPLY {
+            if defs[nd.a].is_rec { mark_all_unsafe(); return; }
+            for i in 0..nd.n { mark_vars_unsafe(kid(ni, i), false, depth - 1); }
+            mark_vars_unsafe(defs[nd.a].body, only_primed, depth - 1);
+            return;
+        }
+        if !node_raw_kids(ni) {
+            for i in 0..nd.n { mark_vars_unsafe(kid(ni, i), only_primed, depth - 1); }
+        }
+        if a_ref(ni) { mark_vars_unsafe(nd.a, only_primed, depth - 1); }
+        if b_ref(nd.k) { mark_vars_unsafe(nd.b, only_primed, depth - 1); }
+        if nd.k == N_IF && nd.c >= 0 { mark_vars_unsafe(nd.c, only_primed, depth - 1); }
+    }
+
+    recursive fn walk_init(ni: i64, depth: i64) {
+        if ni < 0 { return; }
+        if depth <= 0 { mark_all_unsafe(); return; }
+        let nd = nodes[ni];
+        if nd.k == N_DEF {
+            if defs[nd.a].is_rec { mark_all_unsafe(); return; }
+            walk_init(defs[nd.a].body, depth - 1);
+            return;
+        }
+        if nd.k == N_AND || nd.k == N_OR {
+            for i in 0..nd.n { walk_init(kid(ni, i), depth - 1); }
+            return;
+        }
+        if nd.k == N_EQ && nodes[nd.a].k == N_VAR && nodes[nd.a].a >= 0 && nodes[nd.a].a < n {
+            let vi = nodes[nd.a].a;
+            g_saw_init[vi] = true;
+            let cv, ok = ty_const_int(nd.b, 8);
+            if ok { rec_bound(vi, cv, cv); } else { g_unsafe[vi] = true; }
+            return;
+        }
+        if nd.k == N_IN && nodes[nd.a].k == N_VAR && nodes[nd.a].a >= 0 && nodes[nd.a].a < n {
+            let vi = nodes[nd.a].a;
+            g_saw_init[vi] = true;
+            if nodes[nd.b].k == N_DOTDOT {
+                let lo_v, lo_ok = ty_const_int(nodes[nd.b].a, 8);
+                let hi_v, hi_ok = ty_const_int(nodes[nd.b].b, 8);
+                if lo_ok && hi_ok && hi_v >= lo_v { rec_bound(vi, lo_v, hi_v); }
+                else { g_unsafe[vi] = true; }
+            } else {
+                g_unsafe[vi] = true;
+            }
+            return;
+        }
+        // Fail-closed on any unhandled Init construct (N_IF, N_EXISTS, N_APPLY, reversed EQ, etc.).
+        mark_vars_unsafe(ni, false, depth - 1);
+    }
+
+    recursive fn walk_next(ni: i64, depth: i64) {
+        if ni < 0 { return; }
+        if depth <= 0 { mark_all_unsafe(); return; }
+        let nd = nodes[ni];
+        if nd.k == N_DEF {
+            if defs[nd.a].is_rec { mark_all_unsafe(); return; }
+            walk_next(defs[nd.a].body, depth - 1);
+            return;
+        }
+        if nd.k == N_APPLY {
+            let d = defs[nd.a];
+            if d.is_rec { mark_all_unsafe(); return; }
+            if nd.n == 0 { walk_next(d.body, depth - 1); return; }
+            mark_vars_unsafe(ni, true, depth - 1);
+            return;
+        }
+        if nd.k == N_AND {
+            let saved = guards.len;
+            for i in 0..nd.n { collect_guard(kid(ni, i)); }
+            for i in 0..nd.n { walk_next(kid(ni, i), depth - 1); }
+            guards.resize(saved, TyIntGuard {});
+            return;
+        }
+        if nd.k == N_OR {
+            for i in 0..nd.n { walk_next(kid(ni, i), depth - 1); }
+            return;
+        }
+        if nd.k == N_IF {
+            let saved = guards.len;
+            collect_guard(nd.a);
+            walk_next(nd.b, depth - 1);
+            guards.resize(saved, TyIntGuard {});
+            walk_next(nd.c, depth - 1);
+            return;
+        }
+        if nd.k == N_EXISTS || nd.k == N_FORALL {
+            walk_next(nd.a, depth - 1);
+            return;
+        }
+        if nd.k == N_UNCHANGED { return; }
+        if nd.k == N_EQ && nodes[nd.a].k == N_PRIME && nodes[nodes[nd.a].a].k == N_VAR {
+            let vi = nodes[nodes[nd.a].a].a;
+            if vi < 0 || vi >= n { return; }
+            let rhs = nd.b;
+            let cv, cok = ty_const_int(rhs, 8);
+            if cok { rec_bound(vi, cv, cv); return; }
+            if nodes[rhs].k == N_VAR && nodes[rhs].a == vi { return; }
+            if nodes[rhs].k == N_MOD {
+                let m, mok = ty_const_int(nodes[rhs].b, 8);
+                if mok && m > 0 { rec_bound(vi, 0, m - 1); return; }
+            }
+            if nodes[rhs].k == N_PLUS || nodes[rhs].k == N_MINUS {
+                let r = nodes[rhs];
+                var delta: i64 = 0;
+                var has_delta = false;
+                if r.k == N_PLUS {
+                    let c2, ok2 = ty_const_int(r.b, 8);
+                    let c1, ok1 = ty_const_int(r.a, 8);
+                    if nodes[r.a].k == N_VAR && nodes[r.a].a == vi && ok2 { delta = c2; has_delta = true; }
+                    else if nodes[r.b].k == N_VAR && nodes[r.b].a == vi && ok1 { delta = c1; has_delta = true; }
+                } else {
+                    let c2, ok2 = ty_const_int(r.b, 8);
+                    if nodes[r.a].k == N_VAR && nodes[r.a].a == vi && ok2 && c2 > (-9223372036854775807 - 1) {
+                        delta = -c2; has_delta = true;
+                    }
+                }
+                if has_delta {
+                    if delta == 0 { return; }
+                    if delta > 0 {
+                        let ghi, hok = active_guard_hi(vi);
+                        if hok && ghi <= 9223372036854775807 - delta {
+                            if !g_has_hi[vi] || ghi + delta > g_hi[vi] { g_hi[vi] = ghi + delta; g_has_hi[vi] = true; }
+                            return;
+                        }
+                    } else {
+                        let glo, lok = active_guard_lo(vi);
+                        if lok && glo >= (-9223372036854775807 - 1) - delta {
+                            if !g_has_lo[vi] || glo + delta < g_lo[vi] { g_lo[vi] = glo + delta; g_has_lo[vi] = true; }
+                            return;
+                        }
+                    }
+                }
+            }
+            g_unsafe[vi] = true;
+            return;
+        }
+        if nd.k == N_IN && nodes[nd.a].k == N_PRIME && nodes[nodes[nd.a].a].k == N_VAR {
+            let vi = nodes[nodes[nd.a].a].a;
+            if vi < 0 || vi >= n { return; }
+            if nodes[nd.b].k == N_DOTDOT {
+                let lo_v, lo_ok = ty_const_int(nodes[nd.b].a, 8);
+                let hi_v, hi_ok = ty_const_int(nodes[nd.b].b, 8);
+                if lo_ok && hi_ok && hi_v >= lo_v { rec_bound(vi, lo_v, hi_v); return; }
+            }
+            g_unsafe[vi] = true;
+            return;
+        }
+        // Fail-closed on any unhandled Next node (N_IMPLIES, N_NOT, N_EQUIV, N_CASE, N_LET, RHS N_PRIME, etc.).
+        mark_vars_unsafe(ni, true, depth - 1);
+    }
+
+    walk_init(init_n, 24);
+    walk_next(next_n, 24);
+    for v in 0..n {
+        if ty_vars[v].kind != TY_INT || ty_vars[v].from_annot { continue; }
+        // Fail-closed: any unsafe Next/Init update (including N_APPLY args) forces `int_widened = true`!
+        if g_unsafe[v] {
+            ty_vars[v].int_widened = true;
+            continue;
+        }
+        if !ty_vars[v].int_widened { continue; }
+        if g_saw_init[v] && g_has_lo[v] && g_has_hi[v] && g_lo[v] <= g_hi[v] {
+            let span_u: u64 = (g_hi[v] as! u64) - (g_lo[v] as! u64);
+            if span_u <= 1048576 {
+                ty_vars[v].has_int_lo = true;
+                ty_vars[v].has_int_hi = true;
+                ty_vars[v].int_lo = g_lo[v];
+                ty_vars[v].int_hi = g_hi[v];
+                ty_vars[v].int_widened = false;
+            }
+        }
+    }
+}
+
 // Run unified 3-stage type inference across loaded TLA+ module (`Init`, `Next`, `invariants`).
 fn infer_module_types() {
     ty_vars.clear();
@@ -486,6 +811,7 @@ fn infer_module_types() {
         ty_walk_constraints(next_n, 24);
         for d in invariants { ty_walk_constraints(defs[d].body, 16); }
     }
+    ty_narrow_guarded_intervals();
     for v in 0..ty_vars.len {
         if ty_vars[v].kind == TY_UNK { ty_vars[v].kind = TY_INT; }
         ty_vars[v].bit_width = ty_bit_width(ty_vars[v]);

@@ -111,122 +111,14 @@ pure fn is_sensitive_field_name(name: const u8[:]) -> bool {
            find(s, "auth") >= 0 || find(s, "pii") >= 0;
 }
 
-// Atomically applies JSON object overrides onto any plain struct `cfg` using canonical
-// `json::decode<T>` (preserving unset defaults, rejecting non-object roots, unknown keys, and duplicate keys).
-// Iterative RFC 8259 duplicate-key scanner across arbitrarily nested objects & arrays (`53A-SEC-P0` SEC-04)!
-// Decodes escaped JSON keys (`\uXXXX` == literal) via `json::read_string` with zero recursion.
-fn json_has_dup_keys(r: json::Reader&) -> bool {
-    var keys_buf: u8[>..] = [];
-    var offs: i64[>..] = [];
-    var lens: i64[>..] = [];
-    var kbuf: u8[>..] = [];
-    var st_obj: bool[64] = [false; 64];
-    var st_first: bool[64] = [true; 64];
-    var st_km: i64[64] = [0; 64];
-    var st_om: i64[64] = [0; 64];
-    var depth: i64 = 0;
-    var dup = false;
-    var expect_val = true;
-    loop {
-        if r.error.len > 0 { return true; }
-        let c = json::peek(r);
-        if expect_val {
-            if c == '{' {
-                if depth >= 64 { json::fail(r, "json nesting too deep"); return true; }
-                r.pos += 1;
-                if json::peek(r) == '}' {
-                    r.pos += 1;
-                    expect_val = false;
-                    if depth == 0 { break; }
-                    continue;
-                }
-                st_obj[depth] = true;
-                st_first[depth] = true;
-                st_km[depth] = keys_buf.len;
-                st_om[depth] = offs.len;
-                depth += 1;
-                expect_val = false;
-                continue;
-            } else if c == '[' {
-                if depth >= 64 { json::fail(r, "json nesting too deep"); return true; }
-                r.pos += 1;
-                if json::peek(r) == ']' {
-                    r.pos += 1;
-                    expect_val = false;
-                    if depth == 0 { break; }
-                    continue;
-                }
-                st_obj[depth] = false;
-                st_first[depth] = true;
-                st_km[depth] = keys_buf.len;
-                st_om[depth] = offs.len;
-                depth += 1;
-                expect_val = false;
-                continue;
-            } else {
-                json::skip(r);
-                expect_val = false;
-                if depth == 0 { break; }
-                continue;
-            }
-        }
-        if depth == 0 { break; }
-        let top = depth - 1;
-        if st_obj[top] {
-            if !st_first[top] {
-                if c == '}' {
-                    r.pos += 1;
-                    keys_buf.resize(st_km[top], 0);
-                    offs.resize(st_om[top], 0);
-                    lens.resize(st_om[top], 0);
-                    depth -= 1;
-                    if depth == 0 { break; }
-                    continue;
-                }
-                if c != ',' { json::fail(r, "expected ',' or '}'"); return true; }
-                r.pos += 1;
-            }
-            st_first[top] = false;
-            kbuf.clear();
-            let k = json::read_string(r, kbuf);
-            if r.error.len > 0 { return true; }
-            let o0 = st_om[top];
-            for i in o0..offs.len {
-                if lens[i] == k.len && keys_buf[offs[i]..offs[i] + lens[i]] == k { dup = true; }
-            }
-            offs.push(keys_buf.len);
-            lens.push(k.len);
-            keys_buf.append(k);
-            if json::peek(r) != ':' { json::fail(r, "expected ':'"); return true; }
-            r.pos += 1;
-            expect_val = true;
-        } else {
-            if !st_first[top] {
-                if c == ']' {
-                    r.pos += 1;
-                    depth -= 1;
-                    if depth == 0 { break; }
-                    continue;
-                }
-                if c != ',' { json::fail(r, "expected ',' or ']'"); return true; }
-                r.pos += 1;
-            }
-            st_first[top] = false;
-            expect_val = true;
-        }
-    }
-    return dup;
-}
-
+// Atomically applies JSON object overrides onto any plain struct `cfg` using canonical O(1)
+// `json::decode<T>(..., strict = true, skip_unknown = false, allow_missing = true)` (`53B-SEC-SUPPLY-HARDEN`:
+// preserves unset defaults & pre-initialized required fields, rejects non-object roots, unknown keys, & duplicate keys).
 fn apply_json<T>(cfg: T&, json_text: const u8[:]) -> bool, u8[>..] #requires is_struct<T> {
     let trimmed = trim(json_text);
     if trimmed.len == 0 { return true, []; }
-    var r_dup = json::reader(trimmed);
-    let has_dup = json_has_dup_keys(r_dup);
-    if !json::finish(r_dup) { return false, str("config: invalid JSON"); }
-    if has_dup { return false, str("config: duplicate JSON key rejected"); }
     var tmp = copy(cfg);
-    let ok, err = json::decode<T>(trimmed, tmp, false, false);
+    let ok, err = json::decode<T>(trimmed, tmp, true, false, true);
     if !ok { return false, err; }
     cfg = copy(tmp);
     return true, [];
@@ -260,10 +152,12 @@ fn apply_env<T>(cfg: T&, prefix: const u8[:]) -> bool, u8[>..] #requires is_stru
         }
         if got {
             if !assign_field(tmp.F, val) {
-                let shown: const u8[:] = if is_sensitive_field_name(N) { "<redacted>" } else { val[..] };
-                return false, str("config: invalid env ", key, "=", shown);
+                return false, redacted_err("config: invalid env ", key[..], val[..], N,
+                                           holds_note<F, "secret"> || holds_note<F, "pii">);
             }
-            if is_sensitive_field_name(N) && val.len > 0 { secure_zero(val[..]); val.clear(); }
+            if holds_note<F, "secret"> || holds_note<F, "pii"> || is_sensitive_field_name(N) {
+                zero_and_clear(val);
+            }
         }
     }
     cfg = copy(tmp);
@@ -280,8 +174,114 @@ fn apply_env_kv<T>(cfg: T&, prefix: const u8[:], kvs: (const u8[:])[:]) -> bool,
             if kv.len > key.len && kv[..key.len] == key[..] && kv[key.len] == '=' {
                 let raw = kv[key.len + 1..];
                 if !assign_field(tmp.F, raw) {
-                    let shown: const u8[:] = if is_sensitive_field_name(N) { "<redacted>" } else { raw };
-                    return false, str("config: invalid env ", key, "=", shown);
+                    return false, redacted_err("config: invalid env ", key[..], raw, N,
+                                               holds_note<F, "secret"> || holds_note<F, "pii">);
+                }
+            }
+        }
+    }
+    cfg = copy(tmp);
+    return true, [];
+}
+
+fn redacted_err(prefix: const u8[:], key: const u8[:], raw: const u8[:],
+                field_name: const u8[:], tagged_sensitive: bool) -> u8[>..] {
+    let shown: const u8[:] = if tagged_sensitive || is_sensitive_field_name(field_name) { "[REDACTED]" } else { raw };
+    return str(prefix, key, "=", shown);
+}
+
+fn zero_and_clear(buf: u8[>..]&) {
+    if buf.len > 0 { secure_zero(buf[..]); }
+    buf.clear();
+}
+
+// Parses one `.env` value (single-quoted raw, double-quoted escaped, or unquoted with whitespace-preceded `#` comment).
+fn parse_dotenv_value(raw0: const u8[:], out: u8[>..]&) -> bool {
+    zero_and_clear(out);
+    var s = raw0;
+    while s.len > 0 && (s[0] == ' ' || s[0] == '\t') { s = s[1..]; }
+    if s.len == 0 || s[0] == '#' { return true; }
+    if s[0] == '\'' {
+        var i: i64 = 1;
+        while i < s.len && s[i] != '\'' { out.push(s[i]); i += 1; }
+        if i >= s.len { zero_and_clear(out); return false; } // unclosed single quote
+        var tail = s[i + 1..];
+        while tail.len > 0 && (tail[0] == ' ' || tail[0] == '\t') { tail = tail[1..]; }
+        if tail.len > 0 && tail[0] != '#' { zero_and_clear(out); return false; }
+        return true;
+    }
+    if s[0] == '"' {
+        var i: i64 = 1;
+        while i < s.len && s[i] != '"' {
+            if s[i] == '\\' {
+                if i + 1 >= s.len { zero_and_clear(out); return false; }
+                let e = s[i + 1];
+                if e == 'n' { out.push('\n'); }
+                else if e == 'r' { out.push('\r'); }
+                else if e == 't' { out.push('\t'); }
+                else if e == '"' || e == '\\' { out.push(e); }
+                else { out.push('\\'); out.push(e); }
+                i += 2;
+            } else {
+                out.push(s[i]);
+                i += 1;
+            }
+        }
+        if i >= s.len { zero_and_clear(out); return false; } // unclosed double quote
+        var tail = s[i + 1..];
+        while tail.len > 0 && (tail[0] == ' ' || tail[0] == '\t') { tail = tail[1..]; }
+        if tail.len > 0 && tail[0] != '#' { zero_and_clear(out); return false; }
+        return true;
+    }
+    // Unquoted: strip `#` comment ONLY when preceded by whitespace (`http://x#frag` preserved!).
+    var end = s.len;
+    for i in 1..s.len {
+        if s[i] == '#' && (s[i - 1] == ' ' || s[i - 1] == '\t') { end = i; break; }
+    }
+    while end > 0 && (s[end - 1] == ' ' || s[end - 1] == '\t') { end -= 1; }
+    out.append(s[..end]);
+    return true;
+}
+
+// Atomically applies `.env` text overlays (`defaults < .env < JSON < ENV < CLI`) without calling `setenv`.
+// Handles UTF-8 BOM, `\r\n`, optional `export `, single/double quotes (fail closed on unclosed),
+// whitespace-preceded `#` comments, and `#secret`/`#pii` redaction + `secure_zero`.
+fn apply_dotenv<T>(cfg: T&, prefix: const u8[:], dotenv_text: const u8[:]) -> bool, u8[>..] #requires is_struct<T> {
+    var tmp = copy(cfg);
+    var src = dotenv_text;
+    if src.len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { src = src[3..]; }
+    var key_buf: u8[>..] = [];
+    var val_buf: u8[>..] = [];
+    defer { if val_buf.len > 0 { secure_zero(val_buf[..]); } }
+    var pos: i64 = 0;
+    var lineno: i64 = 0;
+    while pos < src.len {
+        lineno += 1;
+        let nl = find_byte(src[pos..], '\n');
+        var line = if nl < 0 { src[pos..] } else { src[pos..pos + nl] };
+        pos = if nl < 0 { src.len } else { pos + nl + 1 };
+        if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1]; }
+        while line.len > 0 && (line[0] == ' ' || line[0] == '\t') { line = line[1..]; }
+        if line.len == 0 || line[0] == '#' { continue; }
+        if line.len >= 7 && line[..6] == "export" && (line[6] == ' ' || line[6] == '\t') {
+            line = line[7..];
+            while line.len > 0 && (line[0] == ' ' || line[0] == '\t') { line = line[1..]; }
+        }
+        let eq = find_byte(line, '=');
+        if eq <= 0 { return false, str("config: malformed dotenv line ", lineno); }
+        var k = line[..eq];
+        while k.len > 0 && (k[k.len - 1] == ' ' || k[k.len - 1] == '\t') { k = k[..k.len - 1]; }
+        if k.len == 0 { return false, str("config: empty dotenv key on line ", lineno); }
+        if val_buf.len > 0 { secure_zero(val_buf[..]); }
+        if !parse_dotenv_value(line[eq + 1..], val_buf) {
+            return false, str("config: malformed dotenv value for ", k, " on line ", lineno);
+        }
+        #for <N, F> in fields<T> {
+            make_env_key(prefix, N, key_buf);
+            if k == key_buf[..] {
+                if !assign_field(tmp.F, val_buf[..]) {
+                    return false, redacted_err("config: invalid dotenv ", k, val_buf[..], N,
+                                               holds_note<F, "secret"> || holds_note<F, "pii">);
                 }
             }
         }
@@ -312,13 +312,13 @@ fn apply_args<T>(cfg: T&, args: (const u8[:])[:]) -> bool, u8[>..] #requires is_
                 if flag_matches_field(fname, N) {
                     matched = true;
                     if !assign_field(tmp.F, fval) {
-                        let shown: const u8[:] = if is_sensitive_field_name(N) { "<redacted>" } else { fval };
-                        return false, str("config: invalid flag --", fname, "=", shown);
+                        return false, redacted_err("config: invalid flag --", fname, fval, N,
+                                                   holds_note<F, "secret"> || holds_note<F, "pii">);
                     }
                 }
             }
             if !matched {
-                return false, str("config: unknown flag --", fname, "=<redacted>");
+                return false, str("config: unknown flag --", fname, "=[REDACTED]");
             }
         } else {
             // Check exact field match first (supports bool fields literally named `no_*`).
@@ -403,29 +403,6 @@ fn format_summary<T>(cfg: const T&, out: u8[>..]&) #requires is_struct<T> {
     }
 }
 
-pure fn short_ident(qname: const u8[:]) -> const u8[:] {
-    var start: i64 = 0;
-    var i: i64 = 0;
-    while i + 1 < qname.len {
-        if qname[i] == ':' && qname[i + 1] == ':' { start = i + 2; i += 2; continue; }
-        i += 1;
-    }
-    return qname[start..];
-}
-
-fn append_flat_ident(out: u8[>..]&, qname: const u8[:]) {
-    var i: i64 = 0;
-    while i < qname.len {
-        if i + 1 < qname.len && qname[i] == ':' && qname[i + 1] == ':' {
-            out.push('_');
-            i += 2;
-        } else {
-            out.push(qname[i]);
-            i += 1;
-        }
-    }
-}
-
 // Stage-1.5 `#insert(whole_program, produce) #run config::emit_configs();` generator:
 // scans all parsed structs tagged with `#config` across all imported files, deduplicates
 // owners, qualifies colliding short names (`ns::Cfg` -> `load_ns_Cfg`), emits `//#line`
@@ -435,17 +412,16 @@ fn emit_configs() {
     let pool = decl_pool();
     let notes = decl_notes_by(pool, "config");
     let structs = decl_structs();
+    var di = DeclIndex {};
+    decl_index_build(di, pool[..], structs[..]);
 
-    // Collect unique `#config` struct owners + source locations across all imported files.
+    // Collect unique `#config` struct owners + source locations across all imported files in O(N).
     var owners: (const u8[:])[>..] = [];
     var files:  (const u8[:])[>..] = [];
     var lines:  i64[>..]           = [];
     for n in notes {
         let owner = decl_str(pool, n.owner);
-        var found_idx: i64 = -1;
-        for si in 0..structs.len {
-            if decl_str(pool, structs[si].name) == owner { found_idx = si; break; }
-        }
+        let found_idx = di_find_struct_exact(di, pool[..], structs[..], owner);
         if found_idx < 0 { continue; }
         var dup = false;
         for prev in owners {
@@ -461,14 +437,14 @@ fn emit_configs() {
     var out: u8[>..] = [];
     for i in 0..owners.len {
         let owner = owners[i];
-        let sname = short_ident(owner);
+        let sname = ct_short_name(owner);
         var collides = false;
         for j in 0..owners.len {
-            if i != j && short_ident(owners[j]) == sname { collides = true; break; }
+            if i != j && ct_short_name(owners[j]) == sname { collides = true; break; }
         }
         var fn_suffix: u8[>..] = [];
         if collides {
-            append_flat_ident(fn_suffix, owner);
+            ct_sanitize_ident(owner, fn_suffix, true);
         } else {
             fn_suffix.append(sname);
         }

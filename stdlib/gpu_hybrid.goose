@@ -83,6 +83,79 @@ fn k_hybrid_filter_sum_u32(vals: const u32[:], thresh: u32,
     }
 }
 
+// 53C-CROSS-PILLAR-TRANSPLANTS (T1): Packed 3->1 Readback Filter+Sum kernel (`out_lhc[0..3] = lo/hi/cnt` via device atomics):
+// Consolidates 3 separate PCIe/Vulkan readbacks (`d_lo`, `d_hi`, `d_cnt`) into 1 single 12-byte readback!
+// (`k_hybrid_filter_sum_u32` above is kept intact for external callers such as `parquet_gpu_showcase.goose`.)
+#gpu::kernel(256)
+fn k_hybrid_filter_sum_packed_u32(vals: const u32[:], thresh: u32, out_lhc: distinct u32[:], nblks: u32) {
+    let i = gpu::gid_x()
+    let tid = gpu::tid_x()
+    var s_lo: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_hi: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_cnt: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+
+    var acc_lo: u32 = 0
+    var acc_hi: u32 = 0
+    var acc_cnt: u32 = 0
+    let n = vals.len as! u32
+    if nblks > 0 && nblks <= 0x00ffffff {
+        let gstride = nblks * 256
+        var idx = i
+        while idx < n && idx < vals.len {
+            let x = vals[idx]
+            let hit = x > thresh
+            let add_v = select(hit, x, 0 as u32)
+            let next_lo = acc_lo + add_v
+            let carry = select(next_lo < acc_lo, 1 as u32, 0 as u32)
+            acc_lo = next_lo
+            acc_hi = acc_hi + carry
+            acc_cnt = acc_cnt + select(hit, 1 as u32, 0 as u32)
+            if n - idx <= gstride { break }
+            idx += gstride
+        }
+    }
+    s_lo.data[tid] = acc_lo
+    s_hi.data[tid] = acc_hi
+    s_cnt.data[tid] = acc_cnt
+    gpu::workgroup_barrier()
+
+    var stride: u32 = 128
+    while stride > 0 {
+        var next_lo: u32 = 0
+        var next_hi: u32 = 0
+        var next_cnt: u32 = 0
+        let partner = tid + stride
+        if tid < stride && partner < 256 {
+            let a_lo = s_lo.data[tid]
+            let b_lo = s_lo.data[partner]
+            let sum_lo = a_lo + b_lo
+            let carry = select(sum_lo < a_lo, 1 as u32, 0 as u32)
+            next_lo = sum_lo
+            next_hi = s_hi.data[tid] + s_hi.data[partner] + carry
+            next_cnt = s_cnt.data[tid] + s_cnt.data[partner]
+        }
+        gpu::workgroup_barrier()
+        if tid < stride && partner < 256 {
+            s_lo.data[tid] = next_lo
+            s_hi.data[tid] = next_hi
+            s_cnt.data[tid] = next_cnt
+        }
+        gpu::workgroup_barrier()
+        stride >>= 1
+    }
+    if tid == 0 && out_lhc.len >= 3 {
+        let blo = s_lo.data[0]
+        let bhi = s_hi.data[0]
+        let bcn = s_cnt.data[0]
+        if blo != 0 || bhi != 0 || bcn != 0 {
+            let old_lo = gpu::atomic_add_u32(out_lhc, 0, blo)
+            let carry: u32 = select(old_lo + blo < old_lo, 1 as u32, 0 as u32)
+            let _ = gpu::atomic_add_u32(out_lhc, 1, bhi + carry)
+            let _ = gpu::atomic_add_u32(out_lhc, 2, bcn)
+        }
+    }
+}
+
 // Portable 32-bit-ABI SMEM-reduced Filter+GroupBy(8) kernel (`vals[i] > thresh`, group = `keys[i] & 7`):
 // Reduces each of the 8 groups across the 256-thread workgroup in `SharedTile<u32, 256>` (3 KiB SMEM)
 // and emits ONLY 1 global `atomic_add_u32` per non-zero group per block (256x fewer global atomics!),
@@ -517,15 +590,11 @@ fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kern
     if max_batch > max_morsels_u32 { max_batch = max_morsels_u32 }
     if max_batch < 1 { max_batch = 1 }
     let max_elems = max_batch * morsel_rows
-    let raw_max_blks = gpu::grid_1d(max_elems as u32, 256)
-    let max_blks: i64 = if raw_max_blks > 256 { 256 } else { raw_max_blks }
 
     let d_in, ok_in = gpu::alloc_shared<u32>(ctx, max_elems)
-    let d_lo, ok_lo = gpu::alloc_shared<u32>(ctx, max_blks)
-    let d_hi, ok_hi = gpu::alloc_shared<u32>(ctx, max_blks)
-    let d_cnt, ok_cnt = gpu::alloc_shared<u32>(ctx, max_blks)
-    if !(ok_in && ok_lo && ok_hi && ok_cnt) {
-        gpu::free<u32>(d_in); gpu::free<u32>(d_lo); gpu::free<u32>(d_hi); gpu::free<u32>(d_cnt)
+    let d_lhc, ok_lhc = gpu::alloc_shared<u32>(ctx, 4)
+    if !(ok_in && ok_lhc) {
+        gpu::free<u32>(d_in); gpu::free<u32>(d_lhc)
         res.stats.bypassed = true
         let c0 = clock_ns()
         let s, h = cpu_eval_morsels_u32(vals, thresh, 0, m_total, morsel_rows)
@@ -537,12 +606,7 @@ fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kern
         return res
     }
 
-    var h_lo: u32[>..] = []
-    var h_hi: u32[>..] = []
-    var h_cnt: u32[>..] = []
-    h_lo.resize(max_blks, 0)
-    h_hi.resize(max_blks, 0)
-    h_cnt.resize(max_blks, 0)
+    var h_lhc: u32[4] = [0, 0, 0, 0]
 
     var dq = deque_init(m_total)
     var total_sum: u64 = 0
@@ -575,13 +639,13 @@ fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kern
 
             let gt0 = clock_ns()
             gpu::upload_slice<u32>(ctx, d_in, vals[row_lo..row_hi])
+            gpu::memset_u32<u32>(ctx, d_lhc, 0)
             var pass = gpu::begin_compute(ctx)
-            let kargs: u64[9] = [
+            let kargs: u64[6] = [
                 gpu::buf_ptr<u32>(d_in), gpu::arg_u32(cnt_el as u32),
                 gpu::arg_u32(thresh),
-                gpu::buf_ptr<u32>(d_lo), gpu::arg_u32(nblks),
-                gpu::buf_ptr<u32>(d_hi), gpu::arg_u32(nblks),
-                gpu::buf_ptr<u32>(d_cnt), gpu::arg_u32(nblks),
+                gpu::buf_ptr<u32>(d_lhc), gpu::arg_u32(4),
+                gpu::arg_u32(nblks),
             ]
             gpu::dispatch(pass, kern, nblks, 1, 1, 256, 1, 1, 0, kargs[..])
             let pc = gpu::submit_compute(pass)
@@ -626,9 +690,7 @@ fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kern
             }
 
             let gt_rb0 = clock_ns()
-            gpu::readback_u32s(ctx, d_lo, h_lo[0..nblks as i64])
-            gpu::readback_u32s(ctx, d_hi, h_hi[0..nblks as i64])
-            gpu::readback_u32s(ctx, d_cnt, h_cnt[0..nblks as i64])
+            gpu::readback_u32s(ctx, d_lhc, h_lhc[..])
             let g_readback_ms = (clock_ns() - gt_rb0) / 1e6
             let gdt_wall = (clock_ns() - gt0) / 1e6
             // Fix EWMA double-count: `g_readback_ms` excludes `await_compute` blocking time!
@@ -636,13 +698,8 @@ fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kern
             res.stats.gpu_ms += if kms > 0.0 { kms } else { gdt }
             res.stats.host_overhead_us += (g_upload_ms + g_readback_ms) * 1000.0
 
-            var gsum: u64 = 0
-            var ghits: u64 = 0
-            for b in 0..(nblks as i64) {
-                let part = ((h_hi[b] as u64) << 32) | h_lo[b]
-                gsum = gfork_columns::agg_add_u64(gsum, part)
-                ghits = gfork_columns::agg_add_u64(ghits, h_cnt[b])
-            }
+            let gsum: u64 = ((h_lhc[1] as u64) << 32) | h_lhc[0]
+            let ghits: u64 = h_lhc[2]
             total_sum = gfork_columns::agg_add_u64(total_sum, gsum)
             total_hits = gfork_columns::agg_add_u64(total_hits, ghits)
 
@@ -679,9 +736,7 @@ fn filter_sum_u32_stateful(ctx: const gpu::DeviceContext&, kern: const gpu::Kern
     }
 
     gpu::free<u32>(d_in)
-    gpu::free<u32>(d_lo)
-    gpu::free<u32>(d_hi)
-    gpu::free<u32>(d_cnt)
+    gpu::free<u32>(d_lhc)
     st.cpu_mpms = cpu_mpms
     st.gpu_mpms = gpu_mpms
     st.ewma_batch = ewma_batch
@@ -701,10 +756,10 @@ fn filter_sum_u32_with_kernel(ctx: const gpu::DeviceContext&, kern: const gpu::K
     return filter_sum_u32_stateful(ctx, kern, vals, thresh, cfg, st)
 }
 
-// Load reusable compiled pipeline once for repeated `filter_sum_u32_with_kernel` calls.
+// Load reusable compiled pipeline once for repeated `filter_sum_u32_with_kernel` calls (packed 3->1 readback).
 fn load_filter_sum_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
-    let bdl = gpu_bundle(k_hybrid_filter_sum_u32)
-    return gpu::load_bundle(ctx, bdl, "k_hybrid_filter_sum_u32")
+    let bdl = gpu_bundle(k_hybrid_filter_sum_packed_u32)
+    return gpu::load_bundle(ctx, bdl, "k_hybrid_filter_sum_packed_u32")
 }
 
 // Pure-Goose Hybrid CPU+GPU Filter+Sum over flat `vals: const u32[:]` in 2,048-row morsels.
@@ -775,9 +830,9 @@ fn dual_gpu_filter_sum_u32(ctx_a: const gpu::DeviceContext&, ctx_b: const gpu::D
     let n_a = (n / 100) * pct + ((n % 100) * pct) / 100
     let n_b = n - n_a
     assert(n_a <= 0xffffffff && n_b <= 0xffffffff)
-    let bdl = gpu_bundle(k_hybrid_filter_sum_u32)
-    let ka, oka = gpu::load_bundle(ctx_a, bdl, "k_hybrid_filter_sum_u32")
-    let kb, okb = gpu::load_bundle(ctx_b, bdl, "k_hybrid_filter_sum_u32")
+    let bdl = gpu_bundle(k_hybrid_filter_sum_packed_u32)
+    let ka, oka = gpu::load_bundle(ctx_a, bdl, "k_hybrid_filter_sum_packed_u32")
+    let kb, okb = gpu::load_bundle(ctx_b, bdl, "k_hybrid_filter_sum_packed_u32")
     if !oka || !okb {
         gpu::unload(ka); gpu::unload(kb)
         let nm = (n + gfork_columns::RG_ROWS - 1) / gfork_columns::RG_ROWS
@@ -790,32 +845,26 @@ fn dual_gpu_filter_sum_u32(ctx_a: const gpu::DeviceContext&, ctx_b: const gpu::D
     let blks_a: u32 = if raw_ba > 256 { 256 } else { raw_ba }
     let blks_b: u32 = if raw_bb > 256 { 256 } else { raw_bb }
     let in_a, o1 = gpu::alloc_shared<u32>(ctx_a, if n_a > 0 { n_a } else { 1 })
-    let lo_a, o2 = gpu::alloc_shared<u32>(ctx_a, if blks_a > 0 { blks_a as i64 } else { 1 })
-    let hi_a, o3 = gpu::alloc_shared<u32>(ctx_a, if blks_a > 0 { blks_a as i64 } else { 1 })
-    let cn_a, o4 = gpu::alloc_shared<u32>(ctx_a, if blks_a > 0 { blks_a as i64 } else { 1 })
-    let in_b, o5 = gpu::alloc_shared<u32>(ctx_b, if n_b > 0 { n_b } else { 1 })
-    let lo_b, o6 = gpu::alloc_shared<u32>(ctx_b, if blks_b > 0 { blks_b as i64 } else { 1 })
-    let hi_b, o7 = gpu::alloc_shared<u32>(ctx_b, if blks_b > 0 { blks_b as i64 } else { 1 })
-    let cn_b, o8 = gpu::alloc_shared<u32>(ctx_b, if blks_b > 0 { blks_b as i64 } else { 1 })
-    if !(o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8) {
-        gpu::free<u32>(in_a); gpu::free<u32>(lo_a); gpu::free<u32>(hi_a); gpu::free<u32>(cn_a)
-        gpu::free<u32>(in_b); gpu::free<u32>(lo_b); gpu::free<u32>(hi_b); gpu::free<u32>(cn_b)
+    let lhc_a, o2 = gpu::alloc_shared<u32>(ctx_a, 4)
+    let in_b, o3 = gpu::alloc_shared<u32>(ctx_b, if n_b > 0 { n_b } else { 1 })
+    let lhc_b, o4 = gpu::alloc_shared<u32>(ctx_b, 4)
+    if !(o1 && o2 && o3 && o4) {
+        gpu::free<u32>(in_a); gpu::free<u32>(lhc_a)
+        gpu::free<u32>(in_b); gpu::free<u32>(lhc_b)
         gpu::unload(ka); gpu::unload(kb)
         let nm = (n + gfork_columns::RG_ROWS - 1) / gfork_columns::RG_ROWS
         let cs, ch = cpu_eval_morsels_u32(vals, thresh, 0, nm, gfork_columns::RG_ROWS)
         return cs, ch, (clock_ns() - t0) / 1e6
     }
 
-    if n_a > 0 { gpu::upload_slice<u32>(ctx_a, in_a, vals[0..n_a]) }
-    if n_b > 0 { gpu::upload_slice<u32>(ctx_b, in_b, vals[n_a..n]) }
+    if n_a > 0 { gpu::upload_slice<u32>(ctx_a, in_a, vals[0..n_a]); gpu::memset_u32<u32>(ctx_a, lhc_a, 0) }
+    if n_b > 0 { gpu::upload_slice<u32>(ctx_b, in_b, vals[n_a..n]); gpu::memset_u32<u32>(ctx_b, lhc_b, 0) }
 
     var pa = gpu::begin_compute(ctx_a)
     if n_a > 0 {
-        let aa: u64[9] = [
+        let aa: u64[6] = [
             gpu::buf_ptr<u32>(in_a), gpu::arg_u32(n_a as u32), gpu::arg_u32(thresh),
-            gpu::buf_ptr<u32>(lo_a), gpu::arg_u32(blks_a),
-            gpu::buf_ptr<u32>(hi_a), gpu::arg_u32(blks_a),
-            gpu::buf_ptr<u32>(cn_a), gpu::arg_u32(blks_a),
+            gpu::buf_ptr<u32>(lhc_a), gpu::arg_u32(4), gpu::arg_u32(blks_a),
         ]
         gpu::dispatch(pa, ka, blks_a, 1, 1, 256, 1, 1, 0, aa[..])
     }
@@ -823,11 +872,9 @@ fn dual_gpu_filter_sum_u32(ctx_a: const gpu::DeviceContext&, ctx_b: const gpu::D
 
     var pb = gpu::begin_compute(ctx_b)
     if n_b > 0 {
-        let ab: u64[9] = [
+        let ab: u64[6] = [
             gpu::buf_ptr<u32>(in_b), gpu::arg_u32(n_b as u32), gpu::arg_u32(thresh),
-            gpu::buf_ptr<u32>(lo_b), gpu::arg_u32(blks_b),
-            gpu::buf_ptr<u32>(hi_b), gpu::arg_u32(blks_b),
-            gpu::buf_ptr<u32>(cn_b), gpu::arg_u32(blks_b),
+            gpu::buf_ptr<u32>(lhc_b), gpu::arg_u32(4), gpu::arg_u32(blks_b),
         ]
         gpu::dispatch(pb, kb, blks_b, 1, 1, 256, 1, 1, 0, ab[..])
     }
@@ -845,16 +892,10 @@ fn dual_gpu_filter_sum_u32(ctx_a: const gpu::DeviceContext&, ctx_b: const gpu::D
             sum = gfork_columns::agg_add_u64(sum, cs)
             hits = gfork_columns::agg_add_u64(hits, ch)
         } else {
-            var rlo: u32[>..] = []; rlo.resize(blks_a as i64, 0)
-            var rhi: u32[>..] = []; rhi.resize(blks_a as i64, 0)
-            var rcn: u32[>..] = []; rcn.resize(blks_a as i64, 0)
-            gpu::readback_u32s(ctx_a, lo_a, rlo[..])
-            gpu::readback_u32s(ctx_a, hi_a, rhi[..])
-            gpu::readback_u32s(ctx_a, cn_a, rcn[..])
-            for i in 0..(blks_a as i64) {
-                sum = gfork_columns::agg_add_u64(sum, ((rhi[i] as u64) << 32) | rlo[i])
-                hits = gfork_columns::agg_add_u64(hits, rcn[i])
-            }
+            var rlhc: u32[4] = [0, 0, 0, 0]
+            gpu::readback_u32s(ctx_a, lhc_a, rlhc[..])
+            sum = gfork_columns::agg_add_u64(sum, ((rlhc[1] as u64) << 32) | rlhc[0])
+            hits = gfork_columns::agg_add_u64(hits, rlhc[2])
         }
     }
     if blks_b > 0 {
@@ -864,21 +905,15 @@ fn dual_gpu_filter_sum_u32(ctx_a: const gpu::DeviceContext&, ctx_b: const gpu::D
             sum = gfork_columns::agg_add_u64(sum, cs)
             hits = gfork_columns::agg_add_u64(hits, ch)
         } else {
-            var rlo: u32[>..] = []; rlo.resize(blks_b as i64, 0)
-            var rhi: u32[>..] = []; rhi.resize(blks_b as i64, 0)
-            var rcn: u32[>..] = []; rcn.resize(blks_b as i64, 0)
-            gpu::readback_u32s(ctx_b, lo_b, rlo[..])
-            gpu::readback_u32s(ctx_b, hi_b, rhi[..])
-            gpu::readback_u32s(ctx_b, cn_b, rcn[..])
-            for i in 0..(blks_b as i64) {
-                sum = gfork_columns::agg_add_u64(sum, ((rhi[i] as u64) << 32) | rlo[i])
-                hits = gfork_columns::agg_add_u64(hits, rcn[i])
-            }
+            var rlhc: u32[4] = [0, 0, 0, 0]
+            gpu::readback_u32s(ctx_b, lhc_b, rlhc[..])
+            sum = gfork_columns::agg_add_u64(sum, ((rlhc[1] as u64) << 32) | rlhc[0])
+            hits = gfork_columns::agg_add_u64(hits, rlhc[2])
         }
     }
 
-    gpu::free<u32>(in_a); gpu::free<u32>(lo_a); gpu::free<u32>(hi_a); gpu::free<u32>(cn_a)
-    gpu::free<u32>(in_b); gpu::free<u32>(lo_b); gpu::free<u32>(hi_b); gpu::free<u32>(cn_b)
+    gpu::free<u32>(in_a); gpu::free<u32>(lhc_a)
+    gpu::free<u32>(in_b); gpu::free<u32>(lhc_b)
     gpu::unload(ka); gpu::unload(kb)
     return sum, hits, (clock_ns() - t0) / 1e6
 }
@@ -1970,10 +2005,9 @@ pure fn hybrid_gpu_speedup(st: const HybridState&) -> f64 {
 // and reduces sum/count in `SharedTile<u32, 256>`.
 #gpu::kernel(256)
 fn k_bitpacked_filter_sum_u32(packed: const u32[:], n_vals: u32, bw: u32, thresh: u32,
-                              out_lo: distinct u32[:], out_hi: distinct u32[:], out_cnt: distinct u32[:]) {
+                              out_lhc: distinct u32[:], nblks: u32) {
     let i = gpu::gid_x()
     let tid = gpu::tid_x()
-    let bid = gpu::bid_x()
     var s_lo: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
     var s_hi: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
     var s_cn: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
@@ -1981,7 +2015,6 @@ fn k_bitpacked_filter_sum_u32(packed: const u32[:], n_vals: u32, bw: u32, thresh
     var sl: u32 = 0
     var sh: u32 = 0
     var cn: u32 = 0
-    let nblks = out_lo.len as! u32
     if bw > 0 && bw <= 32 && nblks > 0 && nblks <= 0x00ffffff {
         let mask: u32 = if bw >= 32 { 0xFFFFFFFF } else { (1 << bw) - 1 }
         let vpw: u32 = 32 / bw
@@ -2035,11 +2068,15 @@ fn k_bitpacked_filter_sum_u32(packed: const u32[:], n_vals: u32, bw: u32, thresh
         gpu::workgroup_barrier()
         step >>= 1
     }
-    if tid == 0 {
-        if bid < out_lo.len && bid < out_hi.len && bid < out_cnt.len {
-            out_lo[bid] = s_lo.data[0]
-            out_hi[bid] = s_hi.data[0]
-            out_cnt[bid] = s_cn.data[0]
+    if tid == 0 && out_lhc.len >= 3 {
+        let blo = s_lo.data[0]
+        let bhi = s_hi.data[0]
+        let bcn = s_cn.data[0]
+        if blo != 0 || bhi != 0 || bcn != 0 {
+            let old_lo = gpu::atomic_add_u32(out_lhc, 0, blo)
+            let carry: u32 = select(old_lo + blo < old_lo, 1 as u32, 0 as u32)
+            let _ = gpu::atomic_add_u32(out_lhc, 1, bhi + carry)
+            let _ = gpu::atomic_add_u32(out_lhc, 2, bcn)
         }
     }
 }
@@ -2081,11 +2118,9 @@ fn stream_bitpacked_filter_sum_u32(ctx: const gpu::DeviceContext&, packed: const
     let raw_b = gpu::grid_1d(n_vals as! u32, 256)
     let blks: u32 = if raw_b > 256 { 256 } else if raw_b == 0 { 1 } else { raw_b }
     let d_in, o1 = gpu::alloc_shared<u32>(ctx, packed.len)
-    let d_lo, o2 = gpu::alloc_shared<u32>(ctx, blks)
-    let d_hi, o3 = gpu::alloc_shared<u32>(ctx, blks)
-    let d_cn, o4 = gpu::alloc_shared<u32>(ctx, blks)
-    if !(o1 && o2 && o3 && o4) {
-        gpu::free<u32>(d_in); gpu::free<u32>(d_lo); gpu::free<u32>(d_hi); gpu::free<u32>(d_cn)
+    let d_lhc, o2 = gpu::alloc_shared<u32>(ctx, 4)
+    if !(o1 && o2) {
+        gpu::free<u32>(d_in); gpu::free<u32>(d_lhc)
         gpu::unload(k)
         let cs, ch = cpu_bitpacked_filter_sum_u32(packed, n_vals, bw, thresh)
         return cs, ch, (clock_ns() - t0) / 1e6
@@ -2093,13 +2128,12 @@ fn stream_bitpacked_filter_sum_u32(ctx: const gpu::DeviceContext&, packed: const
     // Async compressed-in-flight upload (uses Vulkan transfer queue / CUDA async staging).
     let up = gpu::upload_async<u32>(ctx, d_in, packed)
     let d_in2, _ = gpu::await_upload<u32>(up)
+    gpu::memset_u32<u32>(ctx, d_lhc, 0)
     var pass = gpu::begin_compute(ctx)
-    let args: u64[11] = [
+    let args: u64[8] = [
         gpu::buf_ptr<u32>(d_in2), gpu::arg_u32(packed.len as! u32),
         gpu::arg_u32(n_vals as! u32), gpu::arg_u32(bw), gpu::arg_u32(thresh),
-        gpu::buf_ptr<u32>(d_lo), gpu::arg_u32(blks),
-        gpu::buf_ptr<u32>(d_hi), gpu::arg_u32(blks),
-        gpu::buf_ptr<u32>(d_cn), gpu::arg_u32(blks),
+        gpu::buf_ptr<u32>(d_lhc), gpu::arg_u32(4), gpu::arg_u32(blks),
     ]
     gpu::dispatch(pass, k, blks, 1, 1, 256, 1, 1, 0, args[..])
     let pc = gpu::submit_compute(pass)
@@ -2109,18 +2143,12 @@ fn stream_bitpacked_filter_sum_u32(ctx: const gpu::DeviceContext&, packed: const
     if st != gpu::DeviceStatus.Ok {
         sum, hits = cpu_bitpacked_filter_sum_u32(packed, n_vals, bw, thresh)
     } else {
-        var rlo: u32[>..] = []; rlo.resize(blks, 0)
-        var rhi: u32[>..] = []; rhi.resize(blks, 0)
-        var rcn: u32[>..] = []; rcn.resize(blks, 0)
-        gpu::readback_u32s(ctx, d_lo, rlo[..])
-        gpu::readback_u32s(ctx, d_hi, rhi[..])
-        gpu::readback_u32s(ctx, d_cn, rcn[..])
-        for i in 0..blks {
-            sum = gfork_columns::agg_add_u64(sum, ((rhi[i] as u64) << 32) | rlo[i])
-            hits = gfork_columns::agg_add_u64(hits, rcn[i])
-        }
+        var rlhc: u32[4] = [0, 0, 0, 0]
+        gpu::readback_u32s(ctx, d_lhc, rlhc[..])
+        sum = ((rlhc[1] as u64) << 32) | rlhc[0]
+        hits = rlhc[2]
     }
-    gpu::free<u32>(d_in2); gpu::free<u32>(d_lo); gpu::free<u32>(d_hi); gpu::free<u32>(d_cn)
+    gpu::free<u32>(d_in2); gpu::free<u32>(d_lhc)
     gpu::unload(k)
     return sum, hits, (clock_ns() - t0) / 1e6
 }
@@ -2333,5 +2361,436 @@ fn gpu_active_pair_reduce_multi_wave(ctx: const gpu::DeviceContext&,
     gpu::free<u32>(d_lt2); gpu::free<u32>(d_lv2); gpu::free<u32>(d_rt2)
     gpu::free<u32>(d_rv2); gpu::free<u32>(d_ot); gpu::free<u32>(d_ov)
     gpu::unload(k)
+    return true
+}
+
+// ============================================================================
+// 53C-CROSS-PILLAR-TRANSPLANTS (T1): Portable `2×u32` CAS 64-Bit GPU GroupBy
+// & HashJoin (`0` 64-bit atomics -> runs identically on CUDA, Vulkan, WGSL, CpuEmu!)
+// ============================================================================
+pure inline fn feistel_mix32(v_in: u32) -> u32 {
+    var v = v_in
+    v ^= v >> 16; v *= 0x7feb352d
+    v ^= v >> 15; v *= 0x846ca68b
+    v ^= v >> 16
+    return v
+}
+
+#gpu::kernel(256)
+fn k_hybrid_groupby_u64_2x32(k_lo: const u32[:], k_hi: const u32[:], vals: const u32[:],
+                             tab_w0: distinct u32[:], tab_w1: distinct u32[:],
+                             agg_lo: distinct u32[:], agg_hi: distinct u32[:], agg_cnt: distinct u32[:],
+                             table_bits: u32, ovf: distinct u32[:]) {
+    let gid = gpu::gid_x()
+    if gid >= k_lo.len || gid >= k_hi.len || gid >= vals.len { return }
+    if table_bits < 6 || table_bits > 24 { return }
+    let cap: u32 = 1 << table_bits
+    if tab_w0.len < cap || tab_w1.len < cap || agg_lo.len < cap || agg_hi.len < cap || agg_cnt.len < cap { return }
+    let kl = k_lo[gid]
+    let kh = k_hi[gid]
+    let h_hi = kh ^ feistel_mix32(kl)
+    let h_lo = kl ^ feistel_mix32(h_hi)
+    let mask = cap - 1
+    let w1 = (h_lo >> table_bits) | (h_hi << (32 - table_bits))
+    let rem_hi = (h_hi >> table_bits) & 0x03FFFFFF
+    var slot = h_lo & mask
+    var found = false
+    for p_i in 0..62 {
+        let p = p_i as! u32
+        let w0 = ((p + 1) << 26) | rem_hi
+        if slot < tab_w0.len && slot < tab_w1.len {
+            var cur0 = gpu::atomic_load_u32(tab_w0, slot)
+            if cur0 == 0 {
+                let prev = gpu::atomic_cas_u32(tab_w0, slot, 0, 0xFFFFFFFF)
+                if prev == 0 {
+                    let _ = gpu::atomic_cas_u32(tab_w1, slot, 0, w1)
+                    let _ = gpu::atomic_cas_u32(tab_w0, slot, 0xFFFFFFFF, w0)
+                    found = true
+                } else {
+                    cur0 = prev
+                }
+            }
+            if found { break }
+            for _ in 0..1024 {
+                if cur0 != 0xFFFFFFFF { break }
+                cur0 = gpu::atomic_load_u32(tab_w0, slot)
+            }
+            if cur0 == 0xFFFFFFFF { break }
+            if cur0 == w0 {
+                let cur1 = gpu::atomic_or_u32(tab_w1, slot, 0)
+                if cur1 == w1 {
+                    found = true
+                    break
+                }
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    if found && slot < agg_lo.len && slot < agg_hi.len && slot < agg_cnt.len {
+        let v = vals[gid]
+        let old_lo = gpu::atomic_add_u32(agg_lo, slot, v)
+        if old_lo + v < old_lo {
+            let _ = gpu::atomic_add_u32(agg_hi, slot, 1)
+        }
+        let _ = gpu::atomic_add_u32(agg_cnt, slot, 1)
+    } else if ovf.len > 0 {
+        let _ = gpu::atomic_cas_u32(ovf, 0, 0, 1)
+    }
+}
+
+#gpu::kernel(256)
+fn k_hybrid_join_probe_u64_2x32(p_lo: const u32[:], p_hi: const u32[:],
+                                tab_w0: const u32[:], tab_w1: const u32[:],
+                                agg_lo: const u32[:], agg_hi: const u32[:], agg_cnt: const u32[:],
+                                table_bits: u32, out_sum_lo: distinct u32[:],
+                                out_sum_hi: distinct u32[:], out_cnt: distinct u32[:]) {
+    let gid = gpu::gid_x()
+    if gid >= p_lo.len || gid >= p_hi.len || gid >= out_sum_lo.len || gid >= out_sum_hi.len || gid >= out_cnt.len { return }
+    if table_bits < 6 || table_bits > 24 { return }
+    let cap: u32 = 1 << table_bits
+    if tab_w0.len < cap || tab_w1.len < cap || agg_lo.len < cap || agg_hi.len < cap || agg_cnt.len < cap { return }
+    let kl = p_lo[gid]
+    let kh = p_hi[gid]
+    let h_hi = kh ^ feistel_mix32(kl)
+    let h_lo = kl ^ feistel_mix32(h_hi)
+    let mask = cap - 1
+    let w1 = (h_lo >> table_bits) | (h_hi << (32 - table_bits))
+    let rem_hi = (h_hi >> table_bits) & 0x03FFFFFF
+    var slot = h_lo & mask
+    var p: u32 = 0
+    var slo: u32 = 0
+    var shi: u32 = 0
+    var cnt: u32 = 0
+    while p < 62 {
+        let w0 = ((p + 1) << 26) | rem_hi
+        if slot < tab_w0.len && slot < tab_w1.len {
+            let cur0 = tab_w0[slot]
+            if cur0 == 0 { break }
+            if cur0 == w0 && tab_w1[slot] == w1 {
+                slo = agg_lo[slot]
+                shi = agg_hi[slot]
+                cnt = agg_cnt[slot]
+                break
+            }
+        }
+        p += 1
+        slot = (slot + 1) & mask
+    }
+    out_sum_lo[gid] = slo
+    out_sum_hi[gid] = shi
+    out_cnt[gid] = cnt
+}
+
+root struct GroupByU64Result {
+    keys:    u64[>..] = [],
+    sums:    u64[>..] = [],
+    counts:  u64[>..] = [],
+    gpu_ran: bool     = false,
+    ok:      bool     = true,
+}
+
+fn cpu_groupby_build_2x32(keys: const u64[:], vals: const u32[:], table_bits: u32,
+                          r_w0: u32[>..]&, r_w1: u32[>..]&,
+                          r_alo: u32[>..]&, r_ahi: u32[>..]&, r_acn: u32[>..]&) -> bool {
+    let cap: i64 = (1 as i64) << table_bits
+    let mask: u32 = (cap as! u32) - 1
+    r_w0.clear(); r_w0.resize(cap, 0)
+    r_w1.clear(); r_w1.resize(cap, 0)
+    r_alo.clear(); r_alo.resize(cap, 0)
+    r_ahi.clear(); r_ahi.resize(cap, 0)
+    r_acn.clear(); r_acn.resize(cap, 0)
+    for i in 0..keys.len {
+        let kl = (keys[i] & 0xFFFFFFFF) as! u32
+        let kh = (keys[i] >> 32) as! u32
+        let h_hi = kh ^ feistel_mix32(kl)
+        let h_lo = kl ^ feistel_mix32(h_hi)
+        let w1 = (h_lo >> table_bits) | (h_hi << (32 - table_bits))
+        let rem_hi = (h_hi >> table_bits) & 0x03FFFFFF
+        var slot = h_lo & mask
+        var ok = false
+        for p_i in 0..62 {
+            let p = p_i as! u32
+            let w0 = ((p + 1) << 26) | rem_hi
+            let si = slot as i64
+            if r_w0[si] == 0 {
+                r_w0[si] = w0; r_w1[si] = w1; ok = true; break
+            }
+            if r_w0[si] == w0 && r_w1[si] == w1 { ok = true; break }
+            slot = (slot + 1) & mask
+        }
+        if !ok { return false }
+        let si = slot as i64
+        let v = vals[i]
+        let old_lo = r_alo[si]
+        r_alo[si] = old_lo + v
+        if r_alo[si] < old_lo { r_ahi[si] += 1 }
+        r_acn[si] += 1
+    }
+    return true
+}
+
+fn groupby_sum_u64_gpu(ctx: const gpu::DeviceContext&, keys: const u64[:], vals: const u32[:],
+                       res: GroupByU64Result&, table_bits: u32 = 12) {
+    res.keys.clear(); res.sums.clear(); res.counts.clear()
+    res.gpu_ran = false
+    res.ok = true
+    let n = keys.len
+    if n < 0 || n != vals.len || table_bits < 6 || table_bits > 24 || n > 0xFFFFFFFF {
+        res.ok = false
+        return
+    }
+    if n == 0 { return }
+    let cap: i64 = (1 as i64) << table_bits
+    let cap_u: u32 = cap as! u32
+    var r_w0: u32[>..] = []
+    var r_w1: u32[>..] = []
+    var r_alo: u32[>..] = []
+    var r_ahi: u32[>..] = []
+    var r_acn: u32[>..] = []
+    if gpu::backend(ctx) == gpu::Backend.CpuEmu {
+        if !cpu_groupby_build_2x32(keys, vals, table_bits, r_w0, r_w1, r_alo, r_ahi, r_acn) {
+            res.ok = false
+            return
+        }
+    } else {
+        let bdl = gpu_bundle(k_hybrid_groupby_u64_2x32)
+        let k, ok_k = gpu::load_bundle(ctx, bdl, "k_hybrid_groupby_u64_2x32")
+        if !ok_k {
+            gpu::unload(k)
+            res.ok = false
+            return
+        }
+        var h_klo: u32[>..] = []; h_klo.resize(n, 0)
+        var h_khi: u32[>..] = []; h_khi.resize(n, 0)
+        for i in 0..n {
+            h_klo[i] = (keys[i] & 0xFFFFFFFF) as! u32
+            h_khi[i] = (keys[i] >> 32) as! u32
+        }
+        let d_klo, o1 = gpu::alloc_shared<u32>(ctx, n)
+        let d_khi, o2 = gpu::alloc_shared<u32>(ctx, n)
+        let d_val, o3 = gpu::alloc_shared<u32>(ctx, n)
+        let d_w0, o4 = gpu::alloc_shared<u32>(ctx, cap)
+        let d_w1, o5 = gpu::alloc_shared<u32>(ctx, cap)
+        let d_alo, o6 = gpu::alloc_shared<u32>(ctx, cap)
+        let d_ahi, o7 = gpu::alloc_shared<u32>(ctx, cap)
+        let d_acn, o8 = gpu::alloc_shared<u32>(ctx, cap)
+        let d_ovf, o9 = gpu::alloc_shared<u32>(ctx, 4)
+        if !(o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8 && o9) {
+            gpu::free<u32>(d_klo); gpu::free<u32>(d_khi); gpu::free<u32>(d_val)
+            gpu::free<u32>(d_w0); gpu::free<u32>(d_w1); gpu::free<u32>(d_alo)
+            gpu::free<u32>(d_ahi); gpu::free<u32>(d_acn); gpu::free<u32>(d_ovf)
+            gpu::unload(k)
+            res.ok = false
+            return
+        }
+        gpu::upload_slice<u32>(ctx, d_klo, h_klo[..])
+        gpu::upload_slice<u32>(ctx, d_khi, h_khi[..])
+        gpu::upload_slice<u32>(ctx, d_val, vals)
+        gpu::memset_u32<u32>(ctx, d_w0, 0)
+        gpu::memset_u32<u32>(ctx, d_w1, 0)
+        gpu::memset_u32<u32>(ctx, d_alo, 0)
+        gpu::memset_u32<u32>(ctx, d_ahi, 0)
+        gpu::memset_u32<u32>(ctx, d_acn, 0)
+        gpu::memset_u32<u32>(ctx, d_ovf, 0)
+
+        let nu = n as! u32
+        var pass = gpu::begin_compute(ctx)
+        let args: u64[19] = [
+            gpu::buf_ptr<u32>(d_klo), gpu::arg_u32(nu),
+            gpu::buf_ptr<u32>(d_khi), gpu::arg_u32(nu),
+            gpu::buf_ptr<u32>(d_val), gpu::arg_u32(nu),
+            gpu::buf_ptr<u32>(d_w0), gpu::arg_u32(cap_u),
+            gpu::buf_ptr<u32>(d_w1), gpu::arg_u32(cap_u),
+            gpu::buf_ptr<u32>(d_alo), gpu::arg_u32(cap_u),
+            gpu::buf_ptr<u32>(d_ahi), gpu::arg_u32(cap_u),
+            gpu::buf_ptr<u32>(d_acn), gpu::arg_u32(cap_u),
+            gpu::arg_u32(table_bits),
+            gpu::buf_ptr<u32>(d_ovf), gpu::arg_u32(4),
+        ]
+        gpu::dispatch(pass, k, gpu::grid_1d(nu, 256), 1, 1, 256, 1, 1, 0, args[..])
+        let _ = gpu::end_compute(pass)
+
+        r_w0.resize(cap, 0); r_w1.resize(cap, 0)
+        r_alo.resize(cap, 0); r_ahi.resize(cap, 0); r_acn.resize(cap, 0)
+        var r_ovf: u32[4] = [0, 0, 0, 0]
+        gpu::readback_u32s(ctx, d_w0, r_w0[..])
+        gpu::readback_u32s(ctx, d_w1, r_w1[..])
+        gpu::readback_u32s(ctx, d_alo, r_alo[..])
+        gpu::readback_u32s(ctx, d_ahi, r_ahi[..])
+        gpu::readback_u32s(ctx, d_acn, r_acn[..])
+        gpu::readback_u32s(ctx, d_ovf, r_ovf[..])
+        gpu::free<u32>(d_klo); gpu::free<u32>(d_khi); gpu::free<u32>(d_val)
+        gpu::free<u32>(d_w0); gpu::free<u32>(d_w1); gpu::free<u32>(d_alo)
+        gpu::free<u32>(d_ahi); gpu::free<u32>(d_acn); gpu::free<u32>(d_ovf)
+        gpu::unload(k)
+
+        res.gpu_ran = true
+        if r_ovf[0] != 0 { res.ok = false; return }
+    }
+    let mask = cap_u - 1
+    for s in 0..cap {
+        let w0 = r_w0[s]
+        if w0 == 0 || w0 == 0xFFFFFFFF { continue }
+        let p = (w0 >> 26) - 1
+        let home = ((s as! u32) - p) & mask
+        let h_lo = home | (r_w1[s] << table_bits)
+        let h_hi = (r_w1[s] >> (32 - table_bits)) | ((w0 & 0x03FFFFFF) << table_bits)
+        let kl = h_lo ^ feistel_mix32(h_hi)
+        let kh = h_hi ^ feistel_mix32(kl)
+        res.keys.push(((kh as u64) << 32) | kl)
+        res.sums.push(((r_ahi[s] as u64) << 32) | r_alo[s])
+        res.counts.push(r_acn[s])
+    }
+}
+
+// Portable `2×u32` CAS 64-bit HashJoin: builds key->(sum, count) table on `(build_keys, build_vals)`
+// and probes `probe_keys` in 1 GPU pass (`out_sums[i]`, `out_counts[i]`; exact CPU fallback on `CpuEmu`).
+fn hash_join_u64_gpu(ctx: const gpu::DeviceContext&,
+                     build_keys: const u64[:], build_vals: const u32[:],
+                     probe_keys: const u64[:], out_sums: u64[>..]&, out_counts: u64[>..]&,
+                     table_bits: u32 = 12) -> bool {
+    out_sums.clear(); out_counts.clear()
+    let nb = build_keys.len
+    let np = probe_keys.len
+    if nb < 0 || np < 0 || nb != build_vals.len || table_bits < 6 || table_bits > 24 ||
+       nb > 0xFFFFFFFF || np > 0xFFFFFFFF {
+        return false
+    }
+    if np == 0 { return true }
+    if nb == 0 {
+        out_sums.resize(np, 0)
+        out_counts.resize(np, 0)
+        return true
+    }
+    if gpu::backend(ctx) == gpu::Backend.CpuEmu {
+        var r_w0: u32[>..] = []; var r_w1: u32[>..] = []
+        var r_alo: u32[>..] = []; var r_ahi: u32[>..] = []; var r_acn: u32[>..] = []
+        if !cpu_groupby_build_2x32(build_keys, build_vals, table_bits, r_w0, r_w1, r_alo, r_ahi, r_acn) {
+            return false
+        }
+        let mask: u32 = ((1 as u32) << table_bits) - 1
+        out_sums.resize(np, 0); out_counts.resize(np, 0)
+        for i in 0..np {
+            let kl = (probe_keys[i] & 0xFFFFFFFF) as! u32
+            let kh = (probe_keys[i] >> 32) as! u32
+            let h_hi = kh ^ feistel_mix32(kl)
+            let h_lo = kl ^ feistel_mix32(h_hi)
+            let w1 = (h_lo >> table_bits) | (h_hi << (32 - table_bits))
+            let rem_hi = (h_hi >> table_bits) & 0x03FFFFFF
+            var slot = h_lo & mask
+            for p_i in 0..62 {
+                let p = p_i as! u32
+                let w0 = ((p + 1) << 26) | rem_hi
+                let si = slot as i64
+                let cur0 = r_w0[si]
+                if cur0 == 0 { break }
+                if cur0 == w0 && r_w1[si] == w1 {
+                    out_sums[i] = ((r_ahi[si] as u64) << 32) | r_alo[si]
+                    out_counts[i] = r_acn[si]
+                    break
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+        return true
+    }
+    let bdl_b = gpu_bundle(k_hybrid_groupby_u64_2x32)
+    let bdl_p = gpu_bundle(k_hybrid_join_probe_u64_2x32)
+    let kb, ok_b = gpu::load_bundle(ctx, bdl_b, "k_hybrid_groupby_u64_2x32")
+    let kp, ok_p = gpu::load_bundle(ctx, bdl_p, "k_hybrid_join_probe_u64_2x32")
+    if !ok_b || !ok_p { gpu::unload(kb); gpu::unload(kp); return false }
+
+    let cap: i64 = (1 as i64) << table_bits
+    let cap_u: u32 = cap as! u32
+    var b_lo: u32[>..] = []; b_lo.resize(nb, 0)
+    var b_hi: u32[>..] = []; b_hi.resize(nb, 0)
+    for i in 0..nb { b_lo[i] = (build_keys[i] & 0xFFFFFFFF) as! u32; b_hi[i] = (build_keys[i] >> 32) as! u32 }
+    var p_lo: u32[>..] = []; p_lo.resize(np, 0)
+    var p_hi: u32[>..] = []; p_hi.resize(np, 0)
+    for i in 0..np { p_lo[i] = (probe_keys[i] & 0xFFFFFFFF) as! u32; p_hi[i] = (probe_keys[i] >> 32) as! u32 }
+
+    let d_blo, o1 = gpu::alloc_shared<u32>(ctx, nb)
+    let d_bhi, o2 = gpu::alloc_shared<u32>(ctx, nb)
+    let d_bvl, o3 = gpu::alloc_shared<u32>(ctx, nb)
+    let d_plo, o4 = gpu::alloc_shared<u32>(ctx, np)
+    let d_phi, o5 = gpu::alloc_shared<u32>(ctx, np)
+    let d_w0,  o6 = gpu::alloc_shared<u32>(ctx, cap)
+    let d_w1,  o7 = gpu::alloc_shared<u32>(ctx, cap)
+    let d_alo, o8 = gpu::alloc_shared<u32>(ctx, cap)
+    let d_ahi, o9 = gpu::alloc_shared<u32>(ctx, cap)
+    let d_acn, o10 = gpu::alloc_shared<u32>(ctx, cap)
+    let d_ovf, o11 = gpu::alloc_shared<u32>(ctx, 4)
+    let d_olo, o12 = gpu::alloc_shared<u32>(ctx, np)
+    let d_ohi, o13 = gpu::alloc_shared<u32>(ctx, np)
+    let d_ocn, o14 = gpu::alloc_shared<u32>(ctx, np)
+    if !(o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8 && o9 && o10 && o11 && o12 && o13 && o14) {
+        gpu::free<u32>(d_blo); gpu::free<u32>(d_bhi); gpu::free<u32>(d_bvl)
+        gpu::free<u32>(d_plo); gpu::free<u32>(d_phi); gpu::free<u32>(d_w0); gpu::free<u32>(d_w1)
+        gpu::free<u32>(d_alo); gpu::free<u32>(d_ahi); gpu::free<u32>(d_acn); gpu::free<u32>(d_ovf)
+        gpu::free<u32>(d_olo); gpu::free<u32>(d_ohi); gpu::free<u32>(d_ocn)
+        gpu::unload(kb); gpu::unload(kp)
+        return false
+    }
+    gpu::upload_slice<u32>(ctx, d_blo, b_lo[..])
+    gpu::upload_slice<u32>(ctx, d_bhi, b_hi[..])
+    gpu::upload_slice<u32>(ctx, d_bvl, build_vals)
+    gpu::upload_slice<u32>(ctx, d_plo, p_lo[..])
+    gpu::upload_slice<u32>(ctx, d_phi, p_hi[..])
+    gpu::memset_u32<u32>(ctx, d_w0, 0); gpu::memset_u32<u32>(ctx, d_w1, 0)
+    gpu::memset_u32<u32>(ctx, d_alo, 0); gpu::memset_u32<u32>(ctx, d_ahi, 0)
+    gpu::memset_u32<u32>(ctx, d_acn, 0); gpu::memset_u32<u32>(ctx, d_ovf, 0)
+
+    let nbu = nb as! u32
+    let npu = np as! u32
+    var pass = gpu::begin_compute(ctx)
+    let bargs: u64[19] = [
+        gpu::buf_ptr<u32>(d_blo), gpu::arg_u32(nbu),
+        gpu::buf_ptr<u32>(d_bhi), gpu::arg_u32(nbu),
+        gpu::buf_ptr<u32>(d_bvl), gpu::arg_u32(nbu),
+        gpu::buf_ptr<u32>(d_w0), gpu::arg_u32(cap_u),
+        gpu::buf_ptr<u32>(d_w1), gpu::arg_u32(cap_u),
+        gpu::buf_ptr<u32>(d_alo), gpu::arg_u32(cap_u),
+        gpu::buf_ptr<u32>(d_ahi), gpu::arg_u32(cap_u),
+        gpu::buf_ptr<u32>(d_acn), gpu::arg_u32(cap_u),
+        gpu::arg_u32(table_bits),
+        gpu::buf_ptr<u32>(d_ovf), gpu::arg_u32(4),
+    ]
+    gpu::dispatch(pass, kb, gpu::grid_1d(nbu, 256), 1, 1, 256, 1, 1, 0, bargs[..])
+    let pargs: u64[21] = [
+        gpu::buf_ptr<u32>(d_plo), gpu::arg_u32(npu),
+        gpu::buf_ptr<u32>(d_phi), gpu::arg_u32(npu),
+        gpu::buf_ptr<u32>(d_w0), gpu::arg_u32(cap_u),
+        gpu::buf_ptr<u32>(d_w1), gpu::arg_u32(cap_u),
+        gpu::buf_ptr<u32>(d_alo), gpu::arg_u32(cap_u),
+        gpu::buf_ptr<u32>(d_ahi), gpu::arg_u32(cap_u),
+        gpu::buf_ptr<u32>(d_acn), gpu::arg_u32(cap_u),
+        gpu::arg_u32(table_bits),
+        gpu::buf_ptr<u32>(d_olo), gpu::arg_u32(npu),
+        gpu::buf_ptr<u32>(d_ohi), gpu::arg_u32(npu),
+        gpu::buf_ptr<u32>(d_ocn), gpu::arg_u32(npu),
+    ]
+    gpu::dispatch(pass, kp, gpu::grid_1d(npu, 256), 1, 1, 256, 1, 1, 0, pargs[..])
+    let _ = gpu::end_compute(pass)
+
+    var r_ovf: u32[4] = [0, 0, 0, 0]
+    var r_olo: u32[>..] = []; r_olo.resize(np, 0)
+    var r_ohi: u32[>..] = []; r_ohi.resize(np, 0)
+    var r_ocn: u32[>..] = []; r_ocn.resize(np, 0)
+    gpu::readback_u32s(ctx, d_ovf, r_ovf[..])
+    gpu::readback_u32s(ctx, d_olo, r_olo[..])
+    gpu::readback_u32s(ctx, d_ohi, r_ohi[..])
+    gpu::readback_u32s(ctx, d_ocn, r_ocn[..])
+    gpu::free<u32>(d_blo); gpu::free<u32>(d_bhi); gpu::free<u32>(d_bvl)
+    gpu::free<u32>(d_plo); gpu::free<u32>(d_phi); gpu::free<u32>(d_w0); gpu::free<u32>(d_w1)
+    gpu::free<u32>(d_alo); gpu::free<u32>(d_ahi); gpu::free<u32>(d_acn); gpu::free<u32>(d_ovf)
+    gpu::free<u32>(d_olo); gpu::free<u32>(d_ohi); gpu::free<u32>(d_ocn)
+    gpu::unload(kb); gpu::unload(kp)
+
+    if r_ovf[0] != 0 { return false }
+    out_sums.resize(np, 0); out_counts.resize(np, 0)
+    for i in 0..np {
+        out_sums[i] = ((r_ohi[i] as u64) << 32) | r_olo[i]
+        out_counts[i] = r_ocn[i]
+    }
     return true
 }

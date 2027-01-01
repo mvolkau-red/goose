@@ -17,6 +17,8 @@ import json;
 import sim;
 import time;
 import cas;
+import cli;
+import gfork_opt;
 
 const FUZZER_PATH: const u8[:] = "test/compiler_laws_fuzz.goose";
 const WATCHDOG_PATH: const u8[:] = "tools/regression_watchdog.goose";
@@ -215,8 +217,8 @@ fn run_selftest(goose_s: const u8[:]) -> i64 {
     assert(!check_candidate_fails_6oracle(goose_s, work, "clean_probe", clean_src, reason));
     assert(!check_candidate_fails_6oracle(goose_s, work, "syntax_err_probe", "}\n", reason));
 
-    let z3_fail_src = "import os;\npure fn bad(x: i64) -> i64 requires x > 10 { return x; }\nfn main() { print(bad(arg_count() + 11)); }\n";
-    // `arg_count()` is unbounded in Z3 so `x > 10` is kept (Oracle 6 fails), while runtime passes!
+    let z3_fail_src = "import os;\nfn bad() -> i64 ensures result != 0 { return time_ns(); }\nfn main() { let _ = bad(); print(11); }\n";
+    // Runtime passes deterministically (`time_ns() != 0` -> `11`), while Z3 Oracle 6 marks `ensures` kept (`z3_rc=1`)!
     assert(check_candidate_fails_6oracle(goose_s, work, "z3_fail_probe", z3_fail_src, reason));
     assert(find_bytes(reason[..], "z3_rc=1") >= 0);
 
@@ -227,7 +229,28 @@ fn run_selftest(goose_s: const u8[:]) -> i64 {
                                  "--goose", goose_s, "--replay", "20269135", "--family", "1"], ro, re);
     assert(rc_rep == 0 && find_bytes(ro[..], "6oracle_fam1_seed_20269135") >= 0);
 
-    print("regression_watchdog --selftest: PASS (ddmin 12->1, BLAKE3+disk dedup, 6-oracle clean/syntax/Z3, Family 1 --replay)");
+    // 5. `53C-RELATIONAL-TVAL`: Verify honest `--audit-hygiene` `"ok":false` without `--fail-on-orphan` + Exp3Hedge arm shift!
+    var h_root: u8[>..] = [];
+    fs::join(h_root, work, "hyg_orphan");
+    var h_test: u8[>..] = [];
+    fs::join(h_test, h_root[..], "test");
+    assert(fs::make_dirs(h_test[..]));
+    var h_ph: u8[>..] = [];
+    fs::join(h_ph, h_test[..], "phase99z_orphan_verify.goose");
+    assert(write_file(h_ph[..], "fn main() {}\n"));
+    var ho: u8[>..] = []; var he: u8[>..] = [];
+    let rc_hyg = proc::run_args([goose_s, "run", WATCHDOG_PATH, "--",
+                                 "--audit-hygiene", "--repo-root", h_root[..], "--format=json"], ho, he);
+    assert(rc_hyg == 0 && find_bytes(ho[..], "\"ok\":false") >= 0 && find_bytes(ho[..], "\"orphan_phase_tests\":1") >= 0);
+
+    var camp = gfork_opt::FalsifyCampaign {};
+    gfork_opt::falsify_campaign_init(camp, 8, 2, 2, 8, 7);
+    let p_before = camp.arm_probs[3];
+    let dg: f64[2] = [0.5, 0.5];
+    let _ = gfork_opt::falsify_campaign_rank_arm(camp, 3, 1.0, dg[..], dg[..], -1.0, 42);
+    assert(camp.arm_probs[3] > p_before);
+
+    print("regression_watchdog --selftest: PASS (ddmin 12->1, BLAKE3+disk dedup, 6-oracle clean/syntax/Z3, Family 1 --replay, honest-hygiene, Exp3Hedge)");
     return 0;
 }
 
@@ -267,7 +290,7 @@ fn parse_asm_summary(out: const u8[:]) -> AsmSummary {
 }
 
 fn run_asm_gate(goose_s: const u8[:], file_s: const u8[:], fn_s: const u8[:],
-                max_traps: i64, max_stack: i64, min_simd: i64) -> i64 {
+                max_traps: i64, max_stack: i64, min_simd: i64, quiet: bool = false) -> i64 {
     var out: u8[>..] = [];
     var err: u8[>..] = [];
     let rc = proc::run_args([goose_s, "asm", "--cpu=native", file_s, fn_s], out, err);
@@ -289,8 +312,10 @@ fn run_asm_gate(goose_s: const u8[:], file_s: const u8[:], fn_s: const u8[:],
                ") traps=", s.traps, " (max=", max_traps, ")");
         return 1;
     }
-    print("watchdog asm-gate PASS ", fn_s, ": insns=", s.insns, " simd=", s.simd_ops,
-          " cmov=", s.cmov, " stack_mem=", s.stack_mem, " traps=", s.traps);
+    if !quiet {
+        print("watchdog asm-gate PASS ", fn_s, ": insns=", s.insns, " simd=", s.simd_ops,
+              " cmov=", s.cmov, " stack_mem=", s.stack_mem, " traps=", s.traps);
+    }
     return 0;
 }
 
@@ -424,7 +449,20 @@ fn main() {
 
     var i: i64 = 1;
     while i < av.len {
-        if av[i] == "--goose" && i + 1 < av.len {
+        let cf = cli::parse_common_flag(av[i]);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: regression_watchdog [--goose <exe>] [--budget-ms <ms>] [--max-cases <N>] [--seed <u64>] [--family <0..4>] [--replay <seed>] [--out-dir <dir>] [--asm-gate <file> <fn>] [--check-ledger <path>] [--audit-hygiene] [--batch] [--self-test] [--format=text|json|agent]\n");
+            return;
+        } else if cf == cli::CommonFlag.SelfTest {
+            selftest = true;
+            i += 1;
+        } else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent {
+            as_json = true;
+            i += 1;
+        } else if cf == cli::CommonFlag.FormatText {
+            as_json = false;
+            i += 1;
+        } else if av[i] == "--goose" && i + 1 < av.len {
             goose.clear();
             goose.append(av[i + 1]);
             i += 2;
@@ -445,7 +483,7 @@ fn main() {
             i += 2;
         } else if av[i] == "--family" && i + 1 < av.len {
             let v, ok = parse_int(av[i + 1]);
-            if !ok || v < 0 || v >= 5 { eprint("error: invalid --family ", av[i + 1]); exit(2); }
+            if !ok || v < 0 || v >= 8 { eprint("error: invalid --family ", av[i + 1]); exit(2); }
             only_family = v;
             i += 2;
         } else if av[i] == "--replay" && i + 1 < av.len {
@@ -458,15 +496,6 @@ fn main() {
             out_dir.clear();
             out_dir.append(av[i + 1]);
             i += 2;
-        } else if av[i] == "--selftest" || av[i] == "--self-test" {
-            selftest = true;
-            i += 1;
-        } else if av[i] == "--format=json" || av[i] == "--json" {
-            as_json = true;
-            i += 1;
-        } else if av[i] == "--format=text" {
-            as_json = false;
-            i += 1;
         } else if av[i] == "--asm-gate" && i + 2 < av.len {
             asm_file.clear(); asm_file.append(av[i + 1]);
             asm_fn.clear();   asm_fn.append(av[i + 2]);
@@ -514,20 +543,23 @@ fn main() {
         // CP-186d: Persistent JSONL stdio worker (`{"file":"...","fn":"..."}` -> 1-line JSON verdict).
         var line: u8[>..] = [];
         var resp: u8[>..] = [];
+        var fp: u8[>..] = [];
+        var fnm: u8[>..] = [];
+        var sc: u8[>..] = [];
         while read_line(line) {
             if line.len == 0 { continue; }
-            var fp: u8[>..] = [];
-            var fnm: u8[>..] = [];
+            fp.clear(); fnm.clear(); sc.clear();
             var jr = json::reader(line[..]);
             json::each_member(jr) { k =>
-                if k == "file" { let _ = json::read_string(jr, fp); }
-                else if k == "fn" { let _ = json::read_string(jr, fnm); }
+                if k == "file" { sc.clear(); fp.clear(); fp.append(json::read_string(jr, sc)); }
+                else if k == "fn" { sc.clear(); fnm.clear(); fnm.append(json::read_string(jr, sc)); }
                 else { json::skip(jr); }
             };
             let ok_j = json::finish(jr);
+            line.clear();
             let safe_args = ok_j && fp.len > 0 && fnm.len > 0 && fp[0] != '-' && fnm[0] != '-';
             let rc = if safe_args {
-                run_asm_gate(g_s, fp[..], fnm[..], max_traps, max_stack, min_simd)
+                run_asm_gate(g_s, fp[..], fnm[..], max_traps, max_stack, min_simd, true)
             } else { 2 };
             resp.clear();
             format(resp, "{\"schema\":\"gfork.watchdog.batch.v1\",\"ok\":", if rc == 0 { "true" } else { "false" },
@@ -602,6 +634,19 @@ fn run_watchdog_loop(g_s: const u8[:], td: const u8[:], out_dir: const u8[:],
     var unique_bugs: i64 = 0;
     var seen_sigs: u8[>..] = [];
 
+    // `53C-RELATIONAL-TVAL`: Wire `gfork_opt::FalsifyCampaign` (`Exp3Hedge` bandit + `IssueMutBank` priors)
+    // across all 8 fuzz families when `--family` is not pinned!
+    var camp = gfork_opt::FalsifyCampaign {};
+    if only_family < 0 {
+        gfork_opt::falsify_campaign_init(camp, 16, 2, 2, 8, base_seed);
+        var bank = gfork_opt::IssueMutBank {};
+        var sdlc_raw: u8[>..] = [];
+        if read_file(".gfork/sdlc.jsonl", sdlc_raw) && sdlc_raw.len > 0 {
+            let _ = gfork_opt::issue_mut_mine_jsonl(sdlc_raw[..], bank);
+            gfork_opt::falsify_campaign_seed_priors(camp, bank.motif_weights[..], 0.5);
+        }
+    }
+
     for ci in 0..max_cases {
         let elapsed = time::mono_elapsed_ms(time::clock_mono(clk), t0);
         if ci > 0 && elapsed >= budget_ms {
@@ -609,7 +654,7 @@ fn run_watchdog_loop(g_s: const u8[:], td: const u8[:], out_dir: const u8[:],
             break;
         }
         let seed: u64 = base_seed + (ci as! u64) * 7919;
-        let fam = if only_family >= 0 { only_family } else { ci % 5 };
+        let fam = if only_family >= 0 { only_family } else { gfork_opt::falsify_campaign_select_arm(camp) };
         let ss = str(seed);
         let fs_s = str(fam);
         let seed_s: const u8[:] = ss;
@@ -621,6 +666,11 @@ fn run_watchdog_loop(g_s: const u8[:], td: const u8[:], out_dir: const u8[:],
                                  g_s, "1", "--seed", seed_s, "--family", fam_s,
                                  "--keep-fail", wk_s], fo, fe);
         ran += 1;
+        if only_family < 0 {
+            let desc_arm: f64[2] = [fam / 8.0, if rc != 0 { 0.0 } else { 1.0 }];
+            let _ = gfork_opt::falsify_campaign_rank_arm(camp, fam, if rc != 0 { 1.0 } else { 0.0 },
+                                                         desc_arm[..], desc_arm[..], if rc != 0 { -1.0 } else { 1.0 }, seed);
+        }
         if rc != 0 {
             var fail_path: u8[>..] = [];
             fs::join(fail_path, work, str("fail_f", fam, "_seed_", seed, ".goose"));
@@ -782,20 +832,20 @@ fn run_audit_hygiene(root: const u8[:], fail_on_orphan: bool, as_json: bool = fa
         }
     }
 
-    let ok_hyg = !fail_on_orphan || (unwired_tla == 0 && orphan_tests == 0);
+    let clean_hyg = unwired_tla == 0 && orphan_tests == 0;
     var pay: u8[>..] = [];
-    format(pay, "{\"schema\":\"gfork.watchdog.hygiene.v1\",\"ok\":", if ok_hyg { "true" } else { "false" },
+    format(pay, "{\"schema\":\"gfork.watchdog.hygiene.v1\",\"ok\":", if clean_hyg { "true" } else { "false" },
            ",\"total_tla\":", total_tla, ",\"unwired_tla\":", unwired_tla,
            ",\"total_phase_tests\":", total_phase_tests, ",\"orphan_phase_tests\":", orphan_tests, "}");
     var rkey: u8[>..] = [];
     cas::key_hex("watchdog_hygiene1", pay[..], rkey);
-    let _ = cas::put_receipt(rkey[..], "regression_watchdog", ok_hyg, pay[..]);
+    let _ = cas::put_receipt(rkey[..], "regression_watchdog", clean_hyg, pay[..], "", "", 0, cas::VERIFIER_EPOCH);
     if as_json {
         print(pay[..]);
     } else {
         print("watchdog --audit-hygiene: total_tla=", total_tla, " unwired_tla=", unwired_tla,
               " total_phase_tests=", total_phase_tests, " orphan_phase_tests=", orphan_tests);
     }
-    if !ok_hyg { return 1; }
+    if fail_on_orphan && !clean_hyg { return 1; }
     return 0;
 }

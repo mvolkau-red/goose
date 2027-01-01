@@ -68,14 +68,16 @@ fn strip_comments(src: const u8[:], out: u8[>..]&) {
     }
 }
 
-// Lexer-aware token check over comment-stripped source (`requires`, `ensures`, `invariant`, `@boundary`, etc.):
-// skips string/char literals (`"..."`, `"""..."""`, `'...'`) so dummy strings CANNOT spoof contracts/shields,
-// and skips whitespace between `@`/`#` and attribute/directive names!
-pure fn src_has_tok(code: const u8[:], want: const u8[:]) -> bool {
-    if want.len == 0 { return true; }
+// Lexer-aware exact token counter over comment-stripped source (`requires`, `ensures`, `invariant`,
+// `@boundary`, `@law`, `@spec::scenario`, etc.): skips string/char literals so dummy strings CANNOT spoof
+// contracts/shields, skips whitespace after `@`/`#`, and scans qualified `::` segments when `want` has `:`.
+pure fn src_count_tok(code: const u8[:], want: const u8[:]) -> i64 {
+    if want.len == 0 { return 0; }
     var i: i64 = 0;
+    var cnt: i64 = 0;
     let n = code.len;
     let want_prefix_sigil = (want[0] == '@' || want[0] == '#');
+    let want_has_colon = find_byte(want, ':') >= 0;
     while i < n {
         let ch = code[i];
         if ch == '"' || ch == '\'' {
@@ -87,20 +89,25 @@ pure fn src_has_tok(code: const u8[:], want: const u8[:]) -> bool {
             var j = i + 1;
             while j < n && (code[j] == ' ' || code[j] == '\t' || code[j] == '\r' || code[j] == '\n') { j += 1; }
             let ds = j;
-            while j < n && synth_is_id_cont(code[j]) { j += 1; }
-            if synth_bytes_eq(code[ds..j], want[1..want.len]) { return true; }
+            while j < n && (synth_is_id_cont(code[j]) || (want_has_colon && code[j] == ':')) { j += 1; }
+            if synth_bytes_eq(code[ds..j], want[1..want.len]) { cnt += 1; }
             i = if j > i { j } else { i + 1 };
             continue;
         }
         if !want_prefix_sigil && synth_is_id_start(ch) {
             let s = i;
-            while i < n && synth_is_id_cont(code[i]) { i += 1; }
-            if synth_bytes_eq(code[s..i], want) { return true; }
+            while i < n && (synth_is_id_cont(code[i]) || (want_has_colon && code[i] == ':')) { i += 1; }
+            if synth_bytes_eq(code[s..i], want) { cnt += 1; }
             continue;
         }
         i += 1;
     }
-    return false;
+    return cnt;
+}
+
+pure fn src_has_tok(code: const u8[:], want: const u8[:]) -> bool {
+    if want.len == 0 { return true; }
+    return src_count_tok(code, want) > 0;
 }
 
 // Derives the full §8.2 shield bitmask present in comment-stripped source `code`.
@@ -231,13 +238,15 @@ fn check_anti_golfing_with(base_src: const u8[:], cand_src: const u8[:],
         out.reason.append("Law-2 anti-golfing: excessive bloat without >=1.15x PMU win");
         return false;
     }
-    // Enforce preservation of ALL contracts and §8.2 shields on comment-stripped tokens!
-    let guards: (const u8[:])[10] = [
+    // Enforce exact-count preservation of ALL contracts and §8.2 shields on comment-stripped tokens (`EXP-VF2c`)!
+    let guards: (const u8[:])[12] = [
         "requires", "ensures", "invariant", "@constant_time",
         "@boundary", "@c_abi", "#c_abi", "#align", "#secret", "#policy",
+        "@law", "@spec::scenario",
     ];
     for g in guards {
-        if src_has_tok(base_code[..], g) && !src_has_tok(cand_code[..], g) {
+        let bc = src_count_tok(base_code[..], g);
+        if bc > 0 && src_count_tok(cand_code[..], g) < bc {
             out.ok = false;
             out.reason.append(str("Law-2 invariant violation: dropped `", g, "`")[..]);
             return false;

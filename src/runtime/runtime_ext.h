@@ -336,10 +336,23 @@ static GS_INLINE int64_t gs_ctz(uint64_t x) {
     return n;
 #endif
 }
+/* A program TinyCC compiles against the separate runtime (goose run) calls
+   the runtime's copies of std's mul_hi, mul_wide, add_carry and sub_borrow
+   (gs_rt_mul_hi and kin, below): TinyCC has neither the 128-bit product nor
+   add with carry, so its own code for them takes four multiplications or a
+   pair of comparisons, where the runtime, compiled with Goose itself, takes
+   one instruction. */
+#if defined(__TINYC__) && defined(GS_SEPARATE_RUNTIME) && !defined(GS_RUNTIME_OBJECT)
+#define gs_mul_hi gs_rt_mul_hi
+#define gs_mul_wide gs_rt_mul_wide
+#define gs_add_carry gs_rt_add_carry
+#define gs_sub_borrow gs_rt_sub_borrow
+#else
 /* std's mul_hi: the high 64 bits of a * b, one instruction (umulh on
    arm64, mul on x86-64) through the divisions' gs_mulhi_u64 where the C
    compiler has 128-bit products, mulq inline asm on x86-64 TinyCC, and
-   four 32-bit products elsewhere. */
+   four 32-bit products elsewhere (under goose run TinyCC calls the
+   runtime's copy instead, below). */
 static GS_INLINE uint64_t gs_mul_hi(uint64_t a, uint64_t b) {
 #if GS_HAVE_U128
     return gs_mulhi_u64(a, b);
@@ -376,6 +389,7 @@ static GS_INLINE uint64_t gs_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) {
     return gs_mul_hi(a, b);
 #endif
 }
+#endif
 
 /* std's load_le64 and load_le32: the bytes at s.data + i as one little-endian
    word, one unaligned load (memcpy, which C compilers fold). The caller has
@@ -515,7 +529,7 @@ GS_API int64_t gs_avx2_teddy_find(sl_u8 lo0, sl_u8 hi0, sl_u8 lo1, sl_u8 hi1, in
 GS_API void gs_avx2_fastscan32_lut4_acc(sl_u8 lut32, sl_u8 packed, int64_t cbytes, uint32_t *totals32);
 GS_API void gs_avx2_blake3_hash8(sl_u8 blk8k, uint64_t base_counter, const uint32_t *key8, uint32_t flags, uint32_t *out_cvs64);
 
-#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
+#if !defined(__TINYC__) && !defined(__CPPGM__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 #include <immintrin.h>
 static GS_INLINE uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
     __m128i g = _mm_loadu_si128((const __m128i *)(s.data + i));
@@ -539,7 +553,7 @@ static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) {
 static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
     return gs_neon_pack16(vcltzq_s8(vld1q_s8((const int8_t *)(s.data + i))));
 }
-#elif defined(__TINYC__) && defined(GS_SEPARATE_RUNTIME)
+#elif (defined(__TINYC__) || defined(__CPPGM__)) && defined(GS_SEPARATE_RUNTIME)
 static uint32_t gs_match_byte16(sl_u8 s, int64_t i, uint8_t b) { return gs_jit_match_byte16(s, i, b); }
 static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) { return gs_jit_match_high_bit16(s, i); }
 #else
@@ -594,6 +608,7 @@ static uint32_t gs_match_high_bit16(sl_u8 s, int64_t i) {
    computed again, clang left a setb or cset and an add at every limb: P-256
    ECDH ran 10.8k op/s against 13.7k on an i7-8700 (clang 17), and 10.5k
    against 16.2k on an Apple M1. */
+#if !(defined(__TINYC__) && defined(GS_SEPARATE_RUNTIME) && !defined(GS_RUNTIME_OBJECT))
 #if defined(__has_builtin) && !defined(__TINYC__)
 #if __has_builtin(__builtin_addcll) && __has_builtin(__builtin_subcll)
 #define GS_ADDC_BUILTIN 1
@@ -639,6 +654,23 @@ static GS_INLINE uint64_t gs_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint
     return d - c;
 #endif
 }
+#endif
+
+#ifdef GS_SEPARATE_RUNTIME
+GS_API uint64_t gs_rt_mul_hi(uint64_t a, uint64_t b);
+GS_API uint64_t gs_rt_mul_wide(uint64_t a, uint64_t b, uint64_t *lo);
+GS_API uint64_t gs_rt_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k);
+GS_API uint64_t gs_rt_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k);
+#ifdef GS_RUNTIME_OBJECT
+/* Their definitions, in the runtime object alone: extern by the
+   declarations above (no GS_API here, which the JIT's symbol table would
+   list a second time). */
+uint64_t gs_rt_mul_hi(uint64_t a, uint64_t b) { return gs_mul_hi(a, b); }
+uint64_t gs_rt_mul_wide(uint64_t a, uint64_t b, uint64_t *lo) { return gs_mul_wide(a, b, lo); }
+uint64_t gs_rt_add_carry(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) { return gs_add_carry(a, b, c, k); }
+uint64_t gs_rt_sub_borrow(uint64_t a, uint64_t b, uint64_t c, uint64_t *k) { return gs_sub_borrow(a, b, c, k); }
+#endif
+#endif
 
 /* std's rotl, rotr and byte_swap, so each is one instruction rather than an
    idiom the C compiler may or may not recognize: MSVC's intrinsics, GCC's
@@ -732,6 +764,7 @@ GS_API int64_t gs_os_read_file_range(sl_u8 path, int64_t offset, int64_t max, gs
 GS_API uint8_t gs_os_write_file(sl_u8 path, sl_u8 data);
 GS_API uint8_t gs_os_write_file_atomic(sl_u8 path, sl_u8 data);
 GS_API uint8_t gs_os_append_file(sl_u8 path, sl_u8 data);
+GS_API uint8_t gs_os_append_file_sync(sl_u8 path, sl_u8 data);
 GS_API uint8_t gs_os_file_exists(sl_u8 path);
 GS_API uint8_t gs_os_remove_file(sl_u8 path);
 GS_API uint8_t gs_os_rename_file(sl_u8 from, sl_u8 to);
@@ -748,9 +781,11 @@ GS_API int64_t gs_os_dir_openat(int64_t parent_fd, sl_u8 name);
 GS_API void    gs_os_dir_close(int64_t fd);
 GS_API uint8_t gs_os_read_dir_fast_fd(int64_t fd, gs_rref out);
 GS_API uint8_t gs_os_read_file_at(int64_t parent_fd, sl_u8 name, gs_rref out);
+GS_API uint8_t gs_os_cap_read_file(sl_u8 root, sl_u8 rel, gs_rref out);
+GS_API uint8_t gs_os_cap_write_file(sl_u8 root, sl_u8 rel, sl_u8 data);
+GS_API uint64_t gs_os_cap_mmap_shared(sl_u8 root, sl_u8 rel);
 GS_API uint8_t gs_os_read_dir_du_fd(int64_t fd, gs_rref dirs_out, int64_t *bytes_out,
                                     int64_t *disk_out, int64_t *files_out, gs_rref hardlinks_out);
-GS_API uint8_t gs_os_temp_dir(gs_rref out);
 GS_API uint8_t gs_os_cwd(gs_rref out);
 GS_API int64_t gs_os_exec(sl_u8 argv_nul, sl_u8 cwd, sl_u8 env_nul, int64_t timeout_ms,
                           gs_rref out_stdout, gs_rref out_stderr);
@@ -779,8 +814,11 @@ GS_API int64_t gs_os_child_read_stderr(int64_t h, gs_rref out);
 GS_API int64_t gs_os_child_wait(int64_t h);
 GS_API int64_t gs_os_child_kill(int64_t h);
 GS_API int64_t gs_os_child_kill_tree(int64_t h);
+GS_API uint8_t gs_os_dev_signal_ready(void);
 GS_API int64_t gs_os_proc_peak_rss_kib(int64_t target_pid);
 GS_API uint8_t gs_os_proc_cpu_ticks(int64_t target_pid, int64_t *utime_out, int64_t *stime_out);
+GS_API int64_t gs_os_try_write_stdout(sl_u8 s);
+GS_API int32_t gs_os_try_flush_stdout(void);
 GS_API void gs_os_write_stdout(sl_u8 s);
 GS_API void gs_os_write_stderr(sl_u8 s);
 GS_API void gs_os_flush_stdout(void);
@@ -798,6 +836,9 @@ GS_API int64_t gs_os_arg_count(void);
 GS_API void gs_os_arg(int64_t i, gs_rref out);
 GS_API uint8_t gs_os_getenv(sl_u8 name, gs_rref out);
 GS_API uint8_t gs_os_resource_dir(gs_rref out);
+GS_API uint8_t gs_os_list_sep(void);
+GS_API uint8_t gs_os_temp_dir(gs_rref out);
+GS_API uint8_t gs_os_home_dir(gs_rref out);
 GS_API int64_t gs_os_time_ns(void);
 GS_API int64_t gs_os_clock_ns(void);
 GS_API void gs_os_sleep_ms(int64_t ms);
@@ -870,6 +911,7 @@ GS_API uint8_t gs_os_vring_mirrored(uint64_t h);
 GS_API uint8_t gs_os_vring_write(uint64_t h, int64_t off, sl_u8 src);
 GS_API uint8_t gs_os_vring_read(uint64_t h, int64_t off, sl_u8 dst);
 GS_API sl_u8 gs_os_vring_span(uint64_t h);
+GS_API uint64_t gs_os_vring_base(uint64_t h);
 
 /* Mechanical Sympathy Tier B (Stage 35A): Portable Typed SIMD Primitives,
    clmul64, pext/pdep, and non-temporal vector stores.
@@ -880,7 +922,7 @@ GS_API sl_u8 gs_os_vring_span(uint64_t h);
 #define GS_SIMD_CAT2(a, b) a##b
 #define GS_SIMD_CAT(a, b) GS_SIMD_CAT2(a, b)
 
-#if !defined(__TINYC__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
+#if !defined(__TINYC__) && !defined(__CPPGM__) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)
 #define GS_HAS_X86_TIERB 1
 #define GS_HAS_WASM_SIMD128 0
 #ifndef GS_HAS_ARM64_NEON
@@ -971,14 +1013,19 @@ static GS_INLINE void gs_v32_copy(const void *src, void *dst) { memcpy(dst, src,
 
 /* --- Scalar GF(2) carryless multiply (clmul64) & BMI2 pext/pdep --- */
 static GS_INLINE uint64_t gs_clmul64_sw(uint64_t a, uint64_t b) {
-    if (b == ~0ULL) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(__CPPGM__)
+    if (__builtin_constant_p(b) && b == ~0ULL) {
         a ^= a << 1; a ^= a << 2; a ^= a << 4;
         a ^= a << 8; a ^= a << 16; a ^= a << 32;
         return a;
     }
-    uint64_t r = 0;
+#endif
+    uint64_t r = 0, av = a, bv = gs_ct_barrier_u64(b);
     for (int i = 0; i < 64; i++) {
-        if ((b >> i) & 1ULL) r ^= (a << i);
+        uint64_t m = 0ULL - gs_ct_barrier_u64(bv & 1ULL);
+        r ^= av & m;
+        av <<= 1;
+        bv >>= 1;
     }
     return r;
 }
@@ -1452,6 +1499,18 @@ static GS_INLINE void gs_v32_sign_i8_sw(const void *a, const void *b, void *out)
     }
     memcpy(out, r, 32);
 }
+static GS_INLINE void gs_v32_mulhi_u16_sw(const void *a, const void *b, void *out) {
+    uint16_t pa[16], pb[16], r[16];
+    memcpy(pa, a, 32); memcpy(pb, b, 32);
+    for (int i = 0; i < 16; i++) r[i] = (uint16_t)(((uint32_t)pa[i] * (uint32_t)pb[i]) >> 16);
+    memcpy(out, r, 32);
+}
+static GS_INLINE void gs_v32_mullo_i16_sw(const void *a, const void *b, void *out) {
+    uint16_t pa[16], pb[16], r[16];
+    memcpy(pa, a, 32); memcpy(pb, b, 32);
+    for (int i = 0; i < 16; i++) r[i] = (uint16_t)((uint32_t)pa[i] * (uint32_t)pb[i]);
+    memcpy(out, r, 32);
+}
 
 #ifndef GS_RESTRICT
 #if defined(_MSC_VER)
@@ -1702,6 +1761,16 @@ static GS_TGT_AVX2 GS_INLINE void gs_v32_sign_i8_hw(const void *GS_RESTRICT a, c
     _mm256_storeu_si256((__m256i *)out,
                         _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)a),
                                          _mm256_loadu_si256((const __m256i *)b)));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_mulhi_u16_hw(const void *GS_RESTRICT a, const void *GS_RESTRICT b, void *GS_RESTRICT out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_mulhi_epu16(_mm256_loadu_si256((const __m256i *)a),
+                                           _mm256_loadu_si256((const __m256i *)b)));
+}
+static GS_TGT_AVX2 GS_INLINE void gs_v32_mullo_i16_hw(const void *GS_RESTRICT a, const void *GS_RESTRICT b, void *GS_RESTRICT out) {
+    _mm256_storeu_si256((__m256i *)out,
+                        _mm256_mullo_epi16(_mm256_loadu_si256((const __m256i *)a),
+                                           _mm256_loadu_si256((const __m256i *)b)));
 }
 static GS_TGT_AVX2 GS_INLINE void gs_v32_unpacklo_u32_hw(const void *GS_RESTRICT a, const void *GS_RESTRICT b, void *GS_RESTRICT out) {
     _mm256_storeu_si256((__m256i *)out,
@@ -2040,6 +2109,13 @@ static GS_INLINE v128_t gs_w_sign_i8_16(v128_t va, v128_t vb) {
     return wasm_v128_or(wasm_v128_and(va, gt), wasm_v128_and(wasm_i8x16_neg(va), lt));
 }
 GS_W2_BIN(gs_v32_sign_i8_hw, gs_w_sign_i8_16)
+static GS_INLINE v128_t gs_w_mulhi_u16_8(v128_t va, v128_t vb) {
+    v128_t lo = wasm_i32x4_mul(wasm_u32x4_extend_low_u16x8(va), wasm_u32x4_extend_low_u16x8(vb));
+    v128_t hi = wasm_i32x4_mul(wasm_u32x4_extend_high_u16x8(va), wasm_u32x4_extend_high_u16x8(vb));
+    return wasm_i16x8_shuffle(lo, hi, 1, 3, 5, 7, 9, 11, 13, 15);
+}
+GS_W2_BIN(gs_v32_mulhi_u16_hw, gs_w_mulhi_u16_8)
+GS_W2_BIN(gs_v32_mullo_i16_hw, wasm_i16x8_mul)
 #undef GS_W2_BIN
 #endif
 
@@ -2093,6 +2169,8 @@ GS_W2_BIN(gs_v32_sign_i8_hw, gs_w_sign_i8_16)
 #define gs_v32_madd_i16(a, b, o) GS_SIMD_CAT(gs_v32_madd_i16_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_maddubs_u8_i8(a, b, o) GS_SIMD_CAT(gs_v32_maddubs_u8_i8_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_sign_i8(a, b, o) GS_SIMD_CAT(gs_v32_sign_i8_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_mulhi_u16(a, b, o) GS_SIMD_CAT(gs_v32_mulhi_u16_, GS_SIMD_AVX2_MODE)((a), (b), (o))
+#define gs_v32_mullo_i16(a, b, o) GS_SIMD_CAT(gs_v32_mullo_i16_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_unpacklo_u32(a, b, o) GS_SIMD_CAT(gs_v32_unpacklo_u32_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_unpackhi_u32(a, b, o) GS_SIMD_CAT(gs_v32_unpackhi_u32_, GS_SIMD_AVX2_MODE)((a), (b), (o))
 #define gs_v32_unpacklo_u64(a, b, o) GS_SIMD_CAT(gs_v32_unpacklo_u64_, GS_SIMD_AVX2_MODE)((a), (b), (o))

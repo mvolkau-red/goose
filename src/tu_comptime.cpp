@@ -32,7 +32,8 @@ string DirOf(const string &path);
 bool FileExists(const string &path);
 string RuntimeVersion();
 void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlibdirs,
-                  const string &exedir, const SourceProvider &sources = {});
+                  const string &exedir, const SourceProvider &sources = {},
+                  const SourceProvider &overlay = {});
 string AssembleC(CodeGen &cg, const string &filename, const vector<string> &cdefines,
                  const vector<string> &inc_headers, bool separate, bool embedded = false);
 CodeGen::StackConfig StackConfigOf(const vector<string> &cdefines);

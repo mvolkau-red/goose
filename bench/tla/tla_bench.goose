@@ -9,28 +9,21 @@
 //   goose run bench/tla/tla_bench.goose -- [--goose <exe>] [--workers N] [--iters N]
 //                                          [--smoke] [--no-tier2] [--work-dir <dir>]
 //                                          [--save-baseline <file>] [--baseline <file>]
-import std, os, fs, proc, prof;
+import std, os, fs, proc, prof, json, gfork_mem;
 
 fn req(cond: bool, msg: const u8[:]) {
     if !cond { abort(msg); }
 }
 
-fn find_json_int(s: const u8[:], key: const u8[:]) -> i64, bool {
-    let pos = find_bytes(s, key);
-    if pos < 0 { return 0, false; }
-    var i = pos + key.len;
-    while i < s.len && (s[i] == ' ' || s[i] == ':' || s[i] == '"') { i += 1; }
-    var neg = false;
-    if i < s.len && s[i] == '-' { neg = true; i += 1; }
-    var v: i64 = 0;
-    var digits: i64 = 0;
-    while i < s.len && s[i] >= '0' && s[i] <= '9' {
-        v = v * 10 + (s[i] - '0');
-        digits += 1;
-        i += 1;
-    }
-    if digits == 0 { return 0, false; }
-    return if neg { -v } else { v }, true;
+fn json_report_counts(s: const u8[:]) -> bool, i64, i64 {
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, err = json::parse(s, doc, dec);
+    if err.len > 0 { return false, 0, 0; }
+    let vs, vok = json::as_string(json::member(root, "verdict"));
+    let g, gok = json::as_i64(json::member(root, "states_generated"));
+    let d, dok = json::as_i64(json::member(root, "states_distinct"));
+    return vok && vs == "PASS" && gok && dok && g >= 0 && d > 0, g, d;
 }
 
 fn detect_goose_exe(out: u8[>..]&) {
@@ -86,10 +79,8 @@ fn run_checker_iters(exe: const u8[:], extra_args: const (const u8[:])[:],
         if rc != 0 {
             abort(str("tla_bench: checker failed (rc=", rc, ") exe=", exe, " err=", e[..], " out=", o[..]));
         }
-        req(find_bytes(o[..], "\"verdict\":\"PASS\"") >= 0, str("tla_bench: expected PASS verdict, got: ", o[..]));
-        let g, gok = find_json_int(o[..], "\"states_generated\":");
-        let d, dok = find_json_int(o[..], "\"states_distinct\":");
-        req(gok && dok && d > 0, str("tla_bench: missing state counts in: ", o[..]));
+        let ok_j, g, d = json_report_counts(o[..]);
+        req(ok_j, str("tla_bench: expected PASS JSON with state counts, got: ", o[..]));
         gen = g;
         dist = d;
         if dt < best_s { best_s = dt; }
@@ -172,6 +163,7 @@ fn main() {
     var smoke = false;
     var heavy = false;
     var do_tier2 = true;
+    var rivals_arg: u8[>..] = [];
 
     var i: i64 = 1;
     while i < av.len {
@@ -189,6 +181,16 @@ fn main() {
             workers_str.clear();
             workers_str.append(av[i + 1]);
             i += 2; continue;
+        }
+        if av[i] == "--rivals" && i + 1 < av.len {
+            rivals_arg.clear();
+            rivals_arg.append(av[i + 1]);
+            i += 2; continue;
+        }
+        if av[i].len > 9 && av[i][..9] == "--rivals=" {
+            rivals_arg.clear();
+            rivals_arg.append(av[i][9..]);
+            i += 1; continue;
         }
         if av[i] == "--iters" && i + 1 < av.len {
             let n, ok = parse_int(av[i + 1]);
@@ -260,6 +262,56 @@ fn main() {
                                          "docs/design/io_ring.tla", "docs/design/io_ring.cfg",
                                          workers_str[..], iters, metrics);
             req(t2_io.states_dist == r_io.states_dist, "tier2 vs interp distinct state mismatch on io_ring");
+        }
+    }
+
+    // `53C-BENCH-REAVAL-RIVALS`: Semantic merge (`sem_merge`) paired micro-row + optional `--rivals=tlc,warpspec,stlaplus` probe.
+    {
+        let base_u: gfork_mem::DeclUnit[2] = [
+            gfork_mem::DeclUnit { id: 1, sig_hash: 11, body_hash: 100, expr_kind: 0, expr_imm: 1, .. },
+            gfork_mem::DeclUnit { id: 2, sig_hash: 22, body_hash: 200, expr_kind: 0, expr_imm: 2, .. },
+        ];
+        let ours_u: gfork_mem::DeclUnit[2] = [
+            gfork_mem::DeclUnit { id: 1, sig_hash: 11, body_hash: 110, expr_kind: 0, expr_imm: 10, .. },
+            gfork_mem::DeclUnit { id: 2, sig_hash: 22, body_hash: 200, expr_kind: 0, expr_imm: 2, .. },
+        ];
+        let theirs_u: gfork_mem::DeclUnit[2] = [
+            gfork_mem::DeclUnit { id: 1, sig_hash: 11, body_hash: 100, expr_kind: 0, expr_imm: 1, .. },
+            gfork_mem::DeclUnit { id: 2, sig_hash: 22, body_hash: 220, expr_kind: 0, expr_imm: 20, .. },
+        ];
+        var mres = gfork_mem::SemMergeResult {};
+        var sm_sink: i64 = 0;
+        let sm_rep = prof::repeat_test(128, 16, 150, 500) {
+            gfork_mem::sem_merge_3way(base_u[..], ours_u[..], theirs_u[..], mres);
+            if mres.ok { sm_sink += 1; }
+        };
+        print("  [sem_merge] 3-way AST merge min_us=", sm_rep.min_ns / 1e3, " (sink=", sm_sink, ")");
+        metrics.push(prof::Metric { name: "sem_merge_3way_us", unit: "us", value: sm_rep.min_ns / 1e3, higher_is_better: false });
+    }
+    if rivals_arg.len > 0 {
+        // Probe installed external TLA+ rivals (`tlc` / `warpspec` / `stlaplus`) without skipping silently!
+        var ro: u8[>..] = [];
+        var re: u8[>..] = [];
+        if find_bytes(rivals_arg[..], "tlc") >= 0 {
+            let t0 = clock();
+            let rc = proc::run_args(["java", "-XX:+UseParallelGC", "-cp", "tla2tools.jar", "tlc2.TLC",
+                                     "-workers", "1", "-config", "docs/design/http2_conn.cfg", "docs/design/http2_conn.tla"], ro, re);
+            let ms = (clock() - t0) * 1000.0;
+            if rc == 0 {
+                print("  [rival:tlc] wall_ms=", ms, " (gfork_interp_ms=", r_h2.min_ms, ")");
+            } else {
+                print("  [rival:tlc] unavailable/failed (rc=", rc, ")");
+            }
+        }
+        if find_bytes(rivals_arg[..], "warpspec") >= 0 {
+            ro.clear(); re.clear();
+            let rc = proc::run_args(["warpspec", "--version"], ro, re);
+            print("  [rival:warpspec] installed=", rc == 0, " out=", ro[..]);
+        }
+        if find_bytes(rivals_arg[..], "stlaplus") >= 0 {
+            ro.clear(); re.clear();
+            let rc = proc::run_args(["stlaplus", "--version"], ro, re);
+            print("  [rival:stlaplus] installed=", rc == 0, " out=", ro[..]);
         }
     }
 

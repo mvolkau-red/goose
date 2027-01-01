@@ -350,10 +350,17 @@ fn replica_init(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32
     r.repairs_completed.val = 0;
     r.view_changes.val = 0;
     r.tamper_evident = tamper_evident;
-    r.durable_prepare = false;
+    r.durable_prepare = true; // Stage 53B (95/5 safe default): persist view + ops via fdatasync BEFORE PrepareOk!
     r.is_witness = false;
     r.witness_mask = 0;
     r.fence_require_all = false;
+}
+
+// Explicit volatile in-RAM initializer for pure simulation/memory-only unit tests (5% unblock).
+fn replica_init_mem(r: VsrReplica&, id: i64, n_replicas: i64, max_supported_ver: u32 = 2,
+                    tamper_evident: bool = false, init_mono: time::MonoNs = time::MonoNs { ns: 0 }) {
+    replica_init(r, id, n_replicas, max_supported_ver, tamper_evident, init_mono);
+    r.durable_prepare = false;
 }
 
 // Durable / Stretch `2+2+1` initializer: persists view + prepared ops via `fdatasync` BEFORE `PrepareOk`!
@@ -1473,11 +1480,14 @@ fn finish_sync_from_peer<D>(dst: VsrReplica&, src: const VsrReplica&,
 
 // Stage 32D 2-arg `match r.role, msg.kind` handler — 1:1 isomorphic to `@spec` `gfork_vsr`!
 // Returns >= 0 (`peer_id`) when caller must call `finish_sync_from_peer(r, peers[peer_id], ...)`.
+// `53B-SEC-CLUSTER`: When `auth_peer_id >= 0`, binds `msg.from_id == auth_peer_id` fail-closed!
 fn handle_msg<D>(r: VsrReplica&, core: gfork_core::GforkCore&, dev: D&,
                  mlog: merkle_log::MerkleLog&, net: VsrNet&, s: sim::Sim&,
                  msg: const VsrMsg&, key: const u8[:], val: const u8[:],
-                 tr: trace_ir::TraceLog&, mono_now: time::MonoNs) -> i64 {
+                 tr: trace_ir::TraceLog&, mono_now: time::MonoNs,
+                 auth_peer_id: i64 = -1) -> i64 {
     if r.state.halted || msg.from_id < 0 || msg.from_id >= r.n_replicas { return -1; }
+    if auth_peer_id >= 0 && msg.from_id != auth_peer_id { return -1; }
     var need_sync_from: i64 = -1;
     match r.role, msg.kind {
         .Normal, .Prepare => {

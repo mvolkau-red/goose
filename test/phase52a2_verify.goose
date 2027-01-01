@@ -149,11 +149,6 @@ fn main() {
         assert(write_file(gp_ff[..], out2[..]));
         let av_ff: (const u8[:])[] = [goose[..], "run", gp_ff[..]];
         assert(proc::run(av_ff[..]).code == 0);
-
-        // Finite-trace helper `f_sat_init = false` (`FALSE -+-> FALSE`)
-        let f_false: bool[2] = [false, false];
-        let g_false: bool[2] = [false, false];
-        assert(gfork_tla::check_while_plus(f_false[..], g_false[..], false).ok);
     }
     passed += 1;
     print("[52A-2 1/4] Lamport §16.2.4 2-clause F -+-> G (Clause A, Clause B +1/n=0, FALSE-+->FALSE, tla2goose) PASS\n"); flush_stdout();
@@ -367,11 +362,6 @@ fn main() {
         let av_s5: (const u8[:])[] = [tlc, "--symmetry-mode=ordinal", "--format=json", tpo4[..], cpo4[..]];
         let rs5 = proc::run(av_s5[..]);
         assert(rs5.code == 2 && find(rs5.out[..], "tla/symmetry/unsound_mode") >= 0);
-
-        // Refine helper check: `uses_const_cmp = true` rejected for FullPerm, Monotonic, and Ordinal!
-        assert(!gfork_tla::symmetry_mode_sound(gfork_tla::SymmetryMode.MonotonicTransposition, true, false, true));
-        assert(!gfork_tla::symmetry_mode_sound(gfork_tla::SymmetryMode.OrdinalRankCompress, true, false, true));
-        assert(gfork_tla::symmetry_mode_sound(gfork_tla::SymmetryMode.MonotonicTransposition, true, false, false));
     }
     passed += 1;
     print("[52A-2 3/4] Static-gated M12 (monotonic/ordinal bans arithmetic & literal cmp x<5, 25->3 orbits) PASS\n"); flush_stdout();

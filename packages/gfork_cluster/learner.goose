@@ -72,15 +72,16 @@ struct VerifiedFrame {
 }
 
 struct WalLearner {
-    id:             i64  = 0,
-    is_voting:      bool = false, // Strictly non-voting: 0% VSR write-quorum tax!
-    applied_lsn:    u64  = 0,
-    wal_base_lsn:   u64  = 0,
-    wal_pos:        i64  = 0,
-    wal_crc:        u32  = 0,
-    frames_applied: i64  = 0,
-    resyncs:        i64  = 0,
-    crc_errors:     i64  = 0,
+    id:               i64  = 0,
+    is_voting:        bool = false, // Strictly non-voting: 0% VSR write-quorum tax!
+    applied_lsn:      u64  = 0,
+    wal_base_lsn:     u64  = 0,
+    wal_pos:          i64  = 0,
+    wal_crc:          u32  = 0,
+    frames_applied:   i64  = 0,
+    resyncs:          i64  = 0,
+    crc_errors:       i64  = 0,
+    last_sync_mono_ms: i64 = 0, // Stage 53B: bounded-staleness wall/mono watermark
 }
 
 fn learner_init(lr: WalLearner&, id: i64) {
@@ -93,6 +94,7 @@ fn learner_init(lr: WalLearner&, id: i64) {
     lr.frames_applied = 0;
     lr.resyncs = 0;
     lr.crc_errors = 0;
+    lr.last_sync_mono_ms = 0;
 }
 
 // Generic atomic two-phase CRC32C-validated WAL chunk consumer (reused by KV, Search, Columns, & #view).
@@ -180,6 +182,7 @@ fn learner_apply_wal_chunk_with<F>(lr: WalLearner&, raw: const u8[:],
         lr.wal_crc = fr.frame_crc;
         lr.wal_pos += fr.total_len;
     }
+    lr.last_sync_mono_ms = clock_ns() / 1000000;
     return LearnerPullStatus.Ok, applied;
 }
 
@@ -199,12 +202,15 @@ fn learner_apply_kv_op<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
 }
 
 // Atomically validates AND applies a contiguous chunk of raw CRC32C-chained WAL frames to `GforkKV`.
+// Stage 53B: Mirrors `lr.applied_lsn` into `kv.global_lsn` so learner KV LSN never drifts behind applied WAL!
 fn learner_apply_wal_chunk<D>(lr: WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
                               dev: D&, s: sim::Sim&,
                               raw: const u8[:], base_lsn: u64, start_pos: i64) -> LearnerPullStatus, i64 {
-    return learner_apply_wal_chunk_with(lr, raw, base_lsn, start_pos) { op, tid, _, k, v =>
+    let st, applied = learner_apply_wal_chunk_with(lr, raw, base_lsn, start_pos) { op, tid, _, k, v =>
         learner_apply_kv_op(kv, core, dev, s, op, tid, k, v)
     };
+    if lr.applied_lsn > kv.global_lsn { kv.global_lsn = lr.applied_lsn; }
+    return st, applied;
 }
 
 // Generic simulation WAL pull invoking `F(op, table_id, lsn, key, val) -> bool` on every new committed frame
@@ -518,20 +524,28 @@ fn learner_resync_from_core<DP, DL>(lr: WalLearner&, kv: gfork_kv::GforkKV&, cor
         if !ok { return false; }
     }
     lr.applied_lsn = target_lsn;
+    if target_lsn > kv.global_lsn { kv.global_lsn = target_lsn; }
+    lr.last_sync_mono_ms = clock_ns() / 1000000;
     lr.wal_base_lsn = primary_core.wal_archive_base_lsn;
     lr.wal_pos = new_pos;
     lr.wal_crc = new_crc;
     return true;
 }
 
-// Causal Read-Your-Writes read on a non-voting WAL learner:
-// returns `Stale` immediately if `lr.applied_lsn < min_lsn` (caller falls back to primary or pulls!).
+// Causal Read-Your-Writes + optional bounded-staleness (`max_staleness_ms`) read on a non-voting WAL learner:
+// returns `Stale` immediately if `lr.applied_lsn < min_lsn` OR staleness exceeds `max_staleness_ms`!
 fn learner_get_ryw<D>(lr: const WalLearner&, kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&,
                       dev: D&, s: sim::Sim&, key: const u8[:], min_lsn: u64,
-                      out: u8[>..]&) -> LearnerReadStatus, u64 {
+                      out: u8[>..]&, max_staleness_ms: i64 = 0, now_mono_ms: i64 = 0) -> LearnerReadStatus, u64 {
     out.clear();
     if lr.applied_lsn < min_lsn {
         return LearnerReadStatus.Stale, lr.applied_lsn;
+    }
+    if max_staleness_ms > 0 {
+        let now_m = if now_mono_ms > 0 { now_mono_ms } else { clock_ns() / 1000000 };
+        if lr.last_sync_mono_ms == 0 || (now_m - lr.last_sync_mono_ms) > max_staleness_ms {
+            return LearnerReadStatus.Stale, lr.applied_lsn;
+        }
     }
     let found, ok = gfork_kv::kv_get(kv, core, dev, s, key, out);
     if !ok { return LearnerReadStatus.IoErr, lr.applied_lsn; }

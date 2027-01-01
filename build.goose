@@ -99,8 +99,10 @@ if step_name == "cli-tools" {
         "tools/cli/gawk.goose",
         "tools/cli/gmem.goose",
     ];
-    let shared_deps: (const u8[:])[12] = [
+    let shared_deps: (const u8[:])[20] = [
+        "stdlib/std.goose",
         "stdlib/os.goose",
+        "stdlib/cli.goose",
         "stdlib/cas.goose",
         "stdlib/regex.goose",
         "stdlib/zstd.goose",
@@ -112,9 +114,15 @@ if step_name == "cli-tools" {
         "stdlib/search.goose",
         "stdlib/swar.goose",
         "stdlib/math.goose",
+        "stdlib/vsimd.goose",
+        "stdlib/blake3.goose",
+        "stdlib/csv.goose",
+        "stdlib/binary.goose",
+        "packages/gfork_pack/pac.goose",
+        "packages/gfork_search/code_features.goose",
     ];
 
-    let gmem_deps: (const u8[:])[8] = [
+    let gmem_deps: (const u8[:])[14] = [
         "packages/gfork_mem/gfork_mem.goose",
         "packages/gfork_mem/mem_store.goose",
         "packages/gfork_mem/sync.goose",
@@ -123,6 +131,12 @@ if step_name == "cli-tools" {
         "packages/gfork_mem/sketch.goose",
         "packages/gfork_mem/sem_merge.goose",
         "packages/gfork_mem/sdlc.goose",
+        "packages/gfork_mem/sdlc_sm.goose",
+        "packages/gfork_mem/sdlc_meta.goose",
+        "packages/gfork_opt/gfork_opt.goose",
+        "packages/gfork_opt/mobo.goose",
+        "packages/gfork_opt/savi.goose",
+        "docs/agents.md",
     ];
 
     var cli_dag = build::Dag {};
@@ -134,6 +148,7 @@ if step_name == "cli-tools" {
         let sig = str("cli-tool:", names[ti], ":", mode_tag, ":", out_p[..]);
         let tid = build::add_target(cli_dag, str("cli:", names[ti])[..], sig[..]);
         build::add_input(cli_dag, tid, srcs[ti]);
+        build::add_input(cli_dag, tid, goose_bin[..]);
         for dep in shared_deps { build::add_input(cli_dag, tid, dep); }
         if names[ti] == "gmem" {
             for gdep in gmem_deps { build::add_input(cli_dag, tid, gdep); }
@@ -192,12 +207,39 @@ if step_name == "cli-tools" {
                 eprint("FAILED ${names[ti]} pgo-gen (exit ${r_gen.code}):\n${r_gen.err}");
                 build_rc = 1;
             } else {
-                // Train instrumented binary on lightweight repo workload before compiling final PGO binary!
-                let r_tr = if names[ti] == "ggrep" { proc::run([pgo_bin_s, "-c", "fn ", "stdlib/std.goose"]) }
-                           else if names[ti] == "gfd" { proc::run([pgo_bin_s, "std", "stdlib"]) }
-                           else if names[ti] == "gdu" { proc::run([pgo_bin_s, "--max-depth=1", "stdlib"]) }
-                           else if names[ti] == "gmem" { proc::run([pgo_bin_s, "sdlc", "status", "--dir", "."]) }
-                           else { proc::run([pgo_bin_s, "--help"]) };
+                // Train instrumented binary on representative workload before compiling final PGO binary!
+                var tr_f: u8[>..] = [];
+                if names[ti] == "gjq" {
+                    format(tr_f, pgo_dir_s, "/train.ndjson");
+                    var nd: u8[>..] = [];
+                    for ri in 0..256 {
+                        format(nd, "{\"id\":", ri, ",\"dept\":\"eng\",\"score\":", (ri * 17) % 100, ",\"name\":\"item_", ri, "\"}\n");
+                    }
+                    let _ = write_file(tr_f[..], nd[..]);
+                } else if names[ti] == "gawk" {
+                    format(tr_f, pgo_dir_s, "/train.csv");
+                    var cv: u8[>..] = [];
+                    for ri in 0..512 {
+                        format(cv, if (ri & 1) == 0 { "eng" } else { "ops" }, ",u", ri, ",", ri, ",", (ri * 13) % 1000, "\n");
+                    }
+                    let _ = write_file(tr_f[..], cv[..]);
+                }
+                let r_tr = if names[ti] == "ggrep" {
+                    proc::run([pgo_bin_s, "-c", "fn ", "stdlib/std.goose"])
+                } else if names[ti] == "gfd" {
+                    proc::run([pgo_bin_s, "std", "stdlib"])
+                } else if names[ti] == "gdu" {
+                    proc::run([pgo_bin_s, "--max-depth=1", "stdlib"])
+                } else if names[ti] == "gmem" {
+                    proc::run([pgo_bin_s, "sdlc", "status", "--dir", "."])
+                } else if names[ti] == "gjq" {
+                    proc::run([pgo_bin_s, "-c", "select(.score > 50) | {id:.id,name:.name}", tr_f[..]])
+                } else if names[ti] == "gawk" {
+                    proc::run([pgo_bin_s, "-F,", "{ s[$1] += $4 } END { print s[\"eng\"] }", tr_f[..]])
+                } else {
+                    proc::run([pgo_bin_s, "--help"])
+                };
+                if tr_f.len > 0 { let _ = delete_file(tr_f[..]); }
                 let _ = delete_file(pgo_bin_s);
                 if r_tr.code != 0 {
                     eprint("FAILED ${names[ti]} pgo-train (exit ${r_tr.code}):\n${r_tr.err}");

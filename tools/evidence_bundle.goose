@@ -9,7 +9,7 @@
 //   goose run tools/evidence_bundle.goose -- --selftest
 //   goose run tools/evidence_bundle.goose -- --emit <target.goose> --out <bundle.json> --pub-out <pub.pem> [--doc-digest <doc.blake3>] [--asm-verify] [--goose <bin>] [--cas-store] [--require-pass]
 //   goose run tools/evidence_bundle.goose -- --verify <bundle.json> (--pub <pub.pem> | --allow-unpinned) [--allow-failed]
-import std, os, proc, json, base64, blake3, tls_crypto, merkle_log, cas, doc, gfork_cluster;
+import std, os, fs, proc, time, binary, json, base64, blake3, tls_crypto, merkle_log, cas, doc, gfork_cluster, cli;
 
 fn hex_to_bytes(h: const u8[:], dst: u8[:]) -> bool {
     if h.len != dst.len * 2 { return false; }
@@ -63,12 +63,8 @@ root struct EvidenceEnvelope {
 }
 
 fn hex_encode(src: const u8[:], out: u8[>..]&) {
-    let hex = "0123456789abcdef";
     out.clear();
-    for b in src {
-        out.push(hex[((b >> 4) & 15) as i64]);
-        out.push(hex[(b & 15) as i64]);
-    }
+    binary::append_hex(out, src);
 }
 
 pure fn is_lower_hex(s: const u8[:], want_len: i64) -> bool {
@@ -392,6 +388,246 @@ fn verify_bundle(bundle_json: const u8[:], expected_pub_pem: const u8[:],
     return true;
 }
 
+// ============================================================================
+// `53B-SEC-DPOP-DSSE` (AUD-03): DSSE v1 PAE + in-toto / SLSA v1.0 Provenance
+// ============================================================================
+
+const DSSE_INTOTO_PAYLOAD_TYPE: const u8[:] = "application/vnd.in-toto+json";
+const INTOTO_STATEMENT_V1:      const u8[:] = "https://in-toto.io/Statement/v1";
+const SLSA_PROVENANCE_V1:       const u8[:] = "https://slsa.dev/provenance/v1";
+
+// Official DSSE v1 Pre-Authentication Encoding:
+// `PAE(type, body) = "DSSEv1" SP len(type) SP type SP len(body) SP body`.
+fn dsse_pae(payload_type: const u8[:], payload: const u8[:], out: u8[>..]&) {
+    out.clear();
+    format(out, "DSSEv1 ", payload_type.len, " ", payload_type, " ", payload.len, " ");
+    out.append(payload);
+}
+
+// Exports verified `EvidenceClaims` as an Ed25519-signed DSSE v1 envelope wrapping an
+// in-toto Statement v1 / SLSA Provenance v1.0 document (binding artifact, compiler, spec-lock,
+// DICE* CDI, CAS key, verdict manifest, audit JSON, and Merkle checkpoint roots).
+fn export_dsse_slsa_v1(claims: const EvidenceClaims&, priv_pem: const u8[:],
+                       keyid: const u8[:], out_dsse_json: u8[>..]&) -> bool {
+    out_dsse_json.clear();
+    if claims.schema[..] != EVIDENCE_SCHEMA || claims.target.len == 0 || claims.policy_name.len == 0 ||
+       claims.created_wall_sec <= 0 || claims.merkle_tree_size <= 0 || priv_pem.len == 0 ||
+       !is_lower_hex(claims.artifact_blake3[..], 64) || !is_lower_hex(claims.dice_cdi_blake3[..], 64) ||
+       !is_lower_hex(claims.compiler_blake3[..], 64) || !is_lower_hex(claims.spec_lock_blake3[..], 64) ||
+       !is_lower_hex(claims.doc_digest_blake3[..], 64) || !is_lower_hex(claims.cas_key_hex[..], 64) ||
+       !is_lower_hex(claims.merkle_root_hex[..], 64) || !is_lower_hex(claims.merkle_chain_hex[..], 64) ||
+       !is_lower_hex(claims.verdict_manifest_blake3[..], 64) || !is_lower_hex(claims.audit_json_blake3[..], 64) {
+        return false;
+    }
+    var started_iso: u8[>..] = [];
+    time::format_iso8601(started_iso, claims.created_wall_sec * 1000000000, false);
+
+    var stmt: u8[>..] = [];
+    stmt.append("{\"_type\":\"https://in-toto.io/Statement/v1\",\"subject\":[{\"name\":");
+    json::format_string(stmt, claims.target[..]);
+    stmt.append(",\"digest\":{\"blake3\":");
+    json::format_string(stmt, claims.artifact_blake3[..]);
+    stmt.append("}}],\"predicateType\":\"https://slsa.dev/provenance/v1\",\"predicate\":{\"buildDefinition\":{\"buildType\":\"https://gfork.dev/provenance/evidence/v2\",\"externalParameters\":{\"target\":");
+    json::format_string(stmt, claims.target[..]);
+    stmt.append(",\"policyName\":");
+    json::format_string(stmt, claims.policy_name[..]);
+    stmt.append(",\"specLockBlake3\":");
+    json::format_string(stmt, claims.spec_lock_blake3[..]);
+    stmt.append(",\"docDigestBlake3\":");
+    json::format_string(stmt, claims.doc_digest_blake3[..]);
+    stmt.append(",\"diceCdiBlake3\":");
+    json::format_string(stmt, claims.dice_cdi_blake3[..]);
+    stmt.append(",\"casKeyHex\":");
+    json::format_string(stmt, claims.cas_key_hex[..]);
+    stmt.append("}},\"runDetails\":{\"builder\":{\"id\":\"https://gfork.dev/compiler\",\"version\":{\"blake3\":");
+    json::format_string(stmt, claims.compiler_blake3[..]);
+    stmt.append("}},\"metadata\":{\"invocationId\":");
+    json::format_string(stmt, claims.cas_key_hex[..]);
+    stmt.append(",\"startedOn\":");
+    json::format_string(stmt, started_iso[..]);
+    format(stmt, ",\"merkleTreeSize\":", claims.merkle_tree_size);
+    stmt.append(",\"merkleRootHex\":");
+    json::format_string(stmt, claims.merkle_root_hex[..]);
+    stmt.append(",\"merkleChainHex\":");
+    json::format_string(stmt, claims.merkle_chain_hex[..]);
+    stmt.append(",\"verdictManifestBlake3\":");
+    json::format_string(stmt, claims.verdict_manifest_blake3[..]);
+    stmt.append(",\"auditJsonBlake3\":");
+    json::format_string(stmt, claims.audit_json_blake3[..]);
+    stmt.append("}}}}");
+
+    var pae: u8[>..] = [];
+    dsse_pae(DSSE_INTOTO_PAYLOAD_TYPE, stmt[..], pae);
+    var raw_sig: u8[>..] = [];
+    if !tls_crypto::jws_sign(tls_crypto::JwsAlg.Ed25519, priv_pem, pae[..], raw_sig) { return false; }
+
+    var pay_b64: u8[>..] = [];
+    var sig_b64: u8[>..] = [];
+    base64::encode(pay_b64, stmt[..]);
+    base64::encode(sig_b64, raw_sig[..]);
+
+    out_dsse_json.append("{\"payloadType\":\"application/vnd.in-toto+json\",\"payload\":");
+    json::format_string(out_dsse_json, pay_b64[..]);
+    out_dsse_json.append(",\"signatures\":[{\"keyid\":");
+    json::format_string(out_dsse_json, keyid);
+    out_dsse_json.append(",\"sig\":");
+    json::format_string(out_dsse_json, sig_b64[..]);
+    out_dsse_json.append("}]}");
+    return true;
+}
+
+// Strictly verifies a DSSE v1 envelope + PAE Ed25519 signature against `expected_pub_pem`
+// and validates that the decoded payload is a well-formed in-toto Statement v1 / SLSA v1.0 document.
+fn verify_dsse_slsa_v1(dsse_json: const u8[:], expected_pub_pem: const u8[:],
+                       out_statement_json: u8[>..]&) -> bool {
+    out_statement_json.clear();
+    if dsse_json.len == 0 || expected_pub_pem.len == 0 || !valid_utf8(dsse_json) { return false; }
+    var r = json::reader(dsse_json);
+    var pt: u8[>..] = [];
+    var pay_b64: u8[>..] = [];
+    var sigs_b64: u8[>..] = [];
+    var sig_offs: i64[>..] = [];
+    var sig_lens: i64[>..] = [];
+    var seen_pt = false;
+    var seen_pay = false;
+    var seen_sigs = false;
+    var sc: u8[>..] = [];
+    json::each_member_decoded(r) { k =>
+        if k == "payloadType" {
+            if seen_pt { json::fail(r, "duplicate payloadType"); }
+            seen_pt = true;
+            sc.clear();
+            pt.append(json::read_string(r, sc));
+        } else if k == "payload" {
+            if seen_pay { json::fail(r, "duplicate payload"); }
+            seen_pay = true;
+            sc.clear();
+            pay_b64.append(json::read_string(r, sc));
+        } else if k == "signatures" {
+            if seen_sigs { json::fail(r, "duplicate signatures"); }
+            seen_sigs = true;
+            if json::peek(r) != '[' {
+                json::fail(r, "signatures must be array");
+            } else {
+                json::each_element(r) {
+                    if sig_offs.len >= 16 { json::fail(r, "too many DSSE signatures"); }
+                    var seen_sig = false;
+                    var seen_kid = false;
+                    var one_sig: u8[>..] = [];
+                    json::each_member_decoded(r) { sk =>
+                        if sk == "sig" {
+                            if seen_sig { json::fail(r, "duplicate sig"); }
+                            seen_sig = true;
+                            sc.clear();
+                            one_sig.append(json::read_string(r, sc));
+                        } else if sk == "keyid" {
+                            if seen_kid { json::fail(r, "duplicate keyid"); }
+                            seen_kid = true;
+                            sc.clear();
+                            let _ = json::read_string(r, sc);
+                        } else {
+                            json::fail(r, "unknown signature field");
+                        }
+                    };
+                    if !seen_sig || one_sig.len == 0 { json::fail(r, "missing sig"); }
+                    if r.error.len == 0 {
+                        sig_offs.push(sigs_b64.len);
+                        sig_lens.push(one_sig.len);
+                        sigs_b64.append(one_sig[..]);
+                    }
+                };
+            }
+        } else {
+            json::fail(r, "unknown DSSE field");
+        }
+    };
+    if !json::finish(r) || !seen_pt || !seen_pay || !seen_sigs || sig_offs.len == 0 { return false; }
+    if pt[..] != DSSE_INTOTO_PAYLOAD_TYPE { return false; }
+
+    var pay_raw: u8[>..] = [];
+    if !base64::decode(pay_raw, pay_b64[..]) || pay_raw.len == 0 || !valid_utf8(pay_raw[..]) { return false; }
+    var pae: u8[>..] = [];
+    dsse_pae(pt[..], pay_raw[..], pae);
+
+    // Multi-sig DSSE: every signature entry must be valid canonical base64; skip non-Ed25519 lengths; pass on first match.
+    var any_valid = false;
+    for si in 0..sig_offs.len {
+        let sb64 = sigs_b64[sig_offs[si]..sig_offs[si] + sig_lens[si]];
+        var raw_sig: u8[>..] = [];
+        if !base64::decode(raw_sig, sb64) { return false; }
+        if !any_valid && raw_sig.len == 64 &&
+           tls_crypto::jws_verify(tls_crypto::JwsAlg.Ed25519, expected_pub_pem, pae[..], raw_sig[..]) {
+            any_valid = true;
+        }
+    }
+    if !any_valid { return false; }
+
+    // Validate decoded in-toto Statement v1 / SLSA Provenance v1.0 structure (strict, no duplicate keys).
+    var sr = json::reader(pay_raw[..]);
+    var st_type: u8[>..] = [];
+    var pred_type: u8[>..] = [];
+    var subj_cnt: i64 = 0;
+    var has_pred = false;
+    var sseen: u32 = 0;
+    json::each_member_decoded(sr) { mk =>
+        if mk == "_type" {
+            if (sseen & 1) != 0 { json::fail(sr, "dup _type"); }
+            sseen |= 1; sc.clear(); st_type.append(json::read_string(sr, sc));
+        } else if mk == "predicateType" {
+            if (sseen & 2) != 0 { json::fail(sr, "dup predicateType"); }
+            sseen |= 2; sc.clear(); pred_type.append(json::read_string(sr, sc));
+        } else if mk == "subject" {
+            if (sseen & 4) != 0 { json::fail(sr, "dup subject"); }
+            sseen |= 4;
+            if json::peek(sr) != '[' {
+                json::fail(sr, "subject must be array");
+            } else {
+                json::each_element(sr) {
+                    if json::peek(sr) != '{' {
+                        json::fail(sr, "subject entry must be object");
+                    } else {
+                        var dig_cnt: i64 = 0;
+                        var seen_dig = false;
+                        json::each_member_decoded(sr) { fk =>
+                            if fk == "digest" {
+                                if seen_dig { json::fail(sr, "dup digest"); }
+                                seen_dig = true;
+                                if json::peek(sr) != '{' {
+                                    json::fail(sr, "digest must be object");
+                                } else {
+                                    json::each_member_decoded(sr) { dk =>
+                                        sc.clear();
+                                        let dv = json::read_string(sr, sc);
+                                        if dk.len == 0 || dv.len == 0 { json::fail(sr, "empty digest"); }
+                                        dig_cnt += 1;
+                                    };
+                                }
+                            } else {
+                                json::skip(sr);
+                            }
+                        };
+                        if !seen_dig || dig_cnt <= 0 { json::fail(sr, "subject missing digest"); }
+                        subj_cnt += 1;
+                    }
+                };
+            }
+        } else if mk == "predicate" {
+            if (sseen & 8) != 0 { json::fail(sr, "dup predicate"); }
+            sseen |= 8;
+            if json::peek(sr) != '{' { json::fail(sr, "predicate must be object"); }
+            else { has_pred = true; json::skip(sr); }
+        } else {
+            json::skip(sr);
+        }
+    };
+    if !json::finish(sr) || st_type[..] != INTOTO_STATEMENT_V1 ||
+       pred_type[..] != SLSA_PROVENANCE_V1 || subj_cnt <= 0 || !has_pred {
+        return false;
+    }
+    out_statement_json.append(pay_raw[..]);
+    return true;
+}
+
 // Parses top-level `"verdict"` and `"hardened_spec_lock_blake3"` from `VerdictManifest` JSON strictly (`CP-025`).
 fn parse_verdict_manifest(verdict_json: const u8[:], verdict_pass_out: bool&, spec_lock_out: u8[>..]&) -> bool {
     verdict_pass_out = false;
@@ -458,6 +694,191 @@ fn parse_asm_gates_pass(asm_json: const u8[:]) -> bool {
     return json::finish(r) && ok_vals && seen_schema && seen_verdict && seen_failed;
 }
 
+// Strictly parses `goose check --audit --format=json` output.
+// Requires `extern_count >= 0`, `trusted_count >= 0`, 64-hex `audit_hash`, and zero unreadable native sources.
+fn parse_audit_perimeter_json(audit_json: const u8[:]) -> bool {
+    var obj_off = find(audit_json, "{\"extern_count\":");
+    if obj_off < 0 { obj_off = find_byte(audit_json, '{'); }
+    if obj_off < 0 { return false; }
+    let trimmed = trim(audit_json[obj_off..]);
+    if trimmed.len == 0 || trimmed[0] != '{' { return false; }
+    var r = json::reader(trimmed);
+    var scratch: u8[>..] = [];
+    var seen_ext = false;
+    var seen_tr = false;
+    var seen_hash = false;
+    var seen_pkgs = false;
+    var ok_vals = true;
+    json::each_member_decoded(r) { key =>
+        if key == "extern_count" {
+            if seen_ext { ok_vals = false; }
+            let v = json::read_int(r);
+            if r.error.len > 0 || v < 0 { ok_vals = false; }
+            seen_ext = true;
+        } else if key == "trusted_count" {
+            if seen_tr { ok_vals = false; }
+            let v = json::read_int(r);
+            if r.error.len > 0 || v < 0 { ok_vals = false; }
+            seen_tr = true;
+        } else if key == "audit_hash" {
+            if seen_hash { ok_vals = false; }
+            scratch.clear();
+            let h = json::read_string(r, scratch);
+            if r.error.len > 0 || !is_lower_hex(h, 64) { ok_vals = false; }
+            seen_hash = true;
+        } else if key == "native_packages" {
+            if seen_pkgs { ok_vals = false; }
+            seen_pkgs = true;
+            json::each_element(r) {
+                json::each_member_decoded(r) { nk =>
+                    if nk == "c_hash" || nk == "error" {
+                        scratch.clear();
+                        let nv = json::read_string(r, scratch);
+                        if find(nv, "ERROR_UNREADABLE_SOURCE") >= 0 || (nk == "error" && nv.len > 0) {
+                            ok_vals = false;
+                        }
+                    } else {
+                        json::skip(r);
+                    }
+                };
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    return json::finish(r) && ok_vals && seen_ext && seen_tr && seen_hash;
+}
+
+// Runs real `checks::audit_coverage()` on `target` via an isolated temp copy (never aliased to `--audit`!).
+fn run_audit_coverage_check(gbin_s: const u8[:], target: const u8[:], src: const u8[:]) -> bool {
+    var cov_src: u8[>..] = [];
+    cov_src.append(src);
+    cov_src.append("\n#import checks;\n#check #run checks::audit_coverage();\n");
+    let tdir = fs::dir(target);
+    var cov_path: u8[>..] = [];
+    if tdir.len > 0 {
+        format(cov_path, tdir, "/.gs_cov_", pid(), "_", time_ns(), ".goose");
+    } else {
+        format(cov_path, ".gs_cov_", pid(), "_", time_ns(), ".goose");
+    }
+    if !write_file(cov_path[..], cov_src[..]) {
+        var td: u8[>..] = [];
+        if !temp_dir(td) || td.len == 0 { return false; }
+        cov_path.clear();
+        format(cov_path, td[..], "/gs_cov_", pid(), "_", time_ns(), ".goose");
+        if !write_file(cov_path[..], cov_src[..]) { return false; }
+    }
+    defer { let _ = delete_file(cov_path[..]); }
+    var c_out: u8[>..] = [];
+    var c_err: u8[>..] = [];
+    let crc = proc::run_args([gbin_s, "check", "--no-z3", cov_path[..]], c_out, c_err);
+    return crc == 0;
+}
+
+root struct DrReceiptEnvelope {
+    claims_json:   u8[>..],
+    claims_blake3: u8[>..],
+    sig_alg:       u8[>..],
+    sig_b64:       u8[>..],
+    pub_key_pem:   u8[>..],
+}
+
+// Fail-closed cryptographic + semantic validation of `--dr-receipt` (`gfork.dr_receipt.v2`).
+// Requires pinned `--dr-pub <pub.pem>` (unless explicit `--allow-unpinned`), valid Ed25519 signature,
+// matching BLAKE3 digest, `evidence_mode == "empirical"`, `obs_count >= 20`, `rpo_lost_lsns == 0`,
+// `proxy_gate_ok == true`, and all tiers PASS.
+fn validate_dr_receipt_json(dr_raw: const u8[:], dr_pub_path: const u8[:], allow_unpinned: bool = false) -> bool {
+    if dr_pub_path.len == 0 && !allow_unpinned { return false; }
+    var env = DrReceiptEnvelope { claims_json: [], claims_blake3: [], sig_alg: [], sig_b64: [], pub_key_pem: [] };
+    let ok_d, _ = json::decode<DrReceiptEnvelope>(dr_raw, env, true, false);
+    if !ok_d || env.sig_alg[..] != "Ed25519" || env.pub_key_pem.len == 0 || env.claims_json.len == 0 {
+        return false;
+    }
+    if dr_pub_path.len > 0 {
+        let epub, ok_ep = read_file(dr_pub_path);
+        if !ok_ep || epub.len == 0 || env.pub_key_pem[..] != epub[..] { return false; }
+    }
+    let cd = blake3::hash(env.claims_json[..]);
+    var recomputed: u8[>..] = [];
+    hex_encode(cd[..], recomputed);
+    if env.claims_blake3[..] != recomputed[..] { return false; }
+    var sig: u8[>..] = [];
+    if !base64::decode(sig, env.sig_b64[..]) || sig.len != 64 { return false; }
+    var msg: u8[>..] = [];
+    format(msg, "gfork.dr_receipt.v2\n", recomputed[..]);
+    if !tls_crypto::jws_verify(tls_crypto::JwsAlg.Ed25519, env.pub_key_pem[..], msg[..], sig[..]) {
+        return false;
+    }
+    let ctrim = trim(env.claims_json[..]);
+    if ctrim.len == 0 || ctrim[0] != '{' { return false; }
+    var r = json::reader(ctrim);
+    var scratch: u8[>..] = [];
+    var seen_schema = false;
+    var seen_mode = false;
+    var seen_obs = false;
+    var seen_wall = false;
+    var seen_rpo = false;
+    var seen_pg = false;
+    var seen_tiers = false;
+    var tier_count: i64 = 0;
+    var ok_claims = true;
+    json::each_member_decoded(r) { key =>
+        if key == "schema" {
+            if seen_schema { ok_claims = false; }
+            scratch.clear();
+            if json::read_string(r, scratch) != "gfork.dr_receipt.v2" || r.error.len > 0 { ok_claims = false; }
+            seen_schema = true;
+        } else if key == "evidence_mode" {
+            if seen_mode { ok_claims = false; }
+            scratch.clear();
+            if json::read_string(r, scratch) != "empirical" || r.error.len > 0 { ok_claims = false; }
+            seen_mode = true;
+        } else if key == "obs_count" {
+            if seen_obs { ok_claims = false; }
+            let v = json::read_int(r);
+            if r.error.len > 0 || v < 20 { ok_claims = false; }
+            seen_obs = true;
+        } else if key == "created_wall_sec" {
+            if seen_wall { ok_claims = false; }
+            let v = json::read_int(r);
+            if r.error.len > 0 || v <= 0 { ok_claims = false; }
+            seen_wall = true;
+        } else if key == "rpo_lost_lsns" {
+            if seen_rpo { ok_claims = false; }
+            let v = json::read_int(r);
+            if r.error.len > 0 || v != 0 { ok_claims = false; }
+            seen_rpo = true;
+        } else if key == "proxy_gate_ok" {
+            if seen_pg { ok_claims = false; }
+            let b = json::read_bool(r);
+            if r.error.len > 0 || !b { ok_claims = false; }
+            seen_pg = true;
+        } else if key == "tiers" {
+            if seen_tiers { ok_claims = false; }
+            seen_tiers = true;
+            json::each_element(r) {
+                var seen_v = false;
+                json::each_member_decoded(r) { tk =>
+                    if tk == "verdict" {
+                        if seen_v { ok_claims = false; }
+                        scratch.clear();
+                        if json::read_string(r, scratch) != "PASS" || r.error.len > 0 { ok_claims = false; }
+                        seen_v = true;
+                    } else {
+                        json::skip(r);
+                    }
+                };
+                if !seen_v { ok_claims = false; }
+                tier_count += 1;
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    return json::finish(r) && ok_claims && seen_schema && seen_mode && seen_obs &&
+           seen_wall && seen_rpo && seen_pg && seen_tiers && tier_count > 0;
+}
+
 fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: const u8[:],
                    doc_digest_path: const u8[:], policy_path: const u8[:],
                    bin_path: const u8[:], sign_key_path: const u8[:], sign_pub_path: const u8[:],
@@ -465,7 +886,9 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
                    dr_receipt_path: const u8[:] = "",
                    model_mmr_hex: const u8[:] = "",
                    asm_verify: bool = false,
-                   goose_override: const u8[:] = "") -> bool {
+                   goose_override: const u8[:] = "",
+                   dr_pub_path: const u8[:] = "",
+                   allow_unpinned: bool = false) -> bool {
     if out_path.len == 0 && !store_cas {
         write_stderr("evidence_bundle: --emit requires --out <bundle.json> and/or --cas-store\n");
         return false;
@@ -518,27 +941,37 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
         return false;
     }
     var verdict_ok = (rc == 0) && manifest_pass;
-    // `53A-VERIF-SOUNDNESS`: Run REAL `goose check --audit --format=json` instead of aliasing `verdict_ok`!
+    // `53A-VERIF-SOUNDNESS` + `53C-VERIF-HONESTY-P0`: Run BOTH real `goose check --audit --format=json`
+    // (strictly parsed) AND independent real `checks::audit_coverage()` (never alias them!).
     var aud_out: u8[>..] = [];
     var aud_err: u8[>..] = [];
     let aud_rc = proc::run_args([gbin_s, "check", "--audit", "--format=json", target], aud_out, aud_err);
-    let audit_raw: const u8[:] = if aud_out.len > 0 { aud_out[..] } else { "{}" };
-    let audit_ok = (aud_rc == 0) && aud_out.len > 0;
-    // `CP-025` + `53A-VERIF-SOUNDNESS`: Fail-closed independent `verify_claims` check!
+    let audit_raw: const u8[:] = if aud_out.len > 0 { aud_out[..] } else if aud_err.len > 0 { aud_err[..] } else { "{}" };
+    let audit_perimeter_ok = (aud_rc == 0) && parse_audit_perimeter_json(audit_raw);
+    let audit_coverage_ok = run_audit_coverage_check(gbin_s, target, src[..]);
+    // `CP-025` + `53A-VERIF-SOUNDNESS` + `53C-VERIF-HONESTY-P0`: Fail-closed independent `verify_claims`
+    // using `temp_dir()` (zero CWD clutter) + `--strict-no-extern-bce`!
     if verdict_ok {
-        let tmp_m = str(".gs_ev_manifest_", time_ns(), ".json");
+        var td_m: u8[>..] = [];
+        let ok_tdm = temp_dir(td_m);
+        let tmp_m = if ok_tdm && td_m.len > 0 {
+            str(td_m[..], "/gs_ev_manifest_", pid(), "_", time_ns(), ".json")
+        } else {
+            str(".gs_ev_manifest_", pid(), "_", time_ns(), ".json")
+        };
         if write_file(tmp_m[..], manifest_raw) {
+            defer { let _ = delete_file(tmp_m[..]); }
             var vc_out: u8[>..] = [];
             var vc_err: u8[>..] = [];
             var vc_rc: i64 = -1;
             if file_exists("tools/verify_claims.goose") {
-                vc_rc = proc::run_args([gbin_s, "run", "--cache", "tools/verify_claims.goose", "--", tmp_m[..], "--json"],
+                vc_rc = proc::run_args([gbin_s, "run", "--cache", "tools/verify_claims.goose", "--",
+                                        tmp_m[..], "--strict-no-extern-bce", "--json"],
                                        vc_out, vc_err);
             } else {
                 vc_rc = 127;
                 vc_err.append("tools/verify_claims.goose missing (fail-closed)");
             }
-            let _ = delete_file(tmp_m[..]);
             if vc_rc != 0 {
                 verdict_ok = false;
                 write_stderr(str("evidence_bundle: verify_claims failed (exit ", vc_rc, "): ",
@@ -550,9 +983,11 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
             if require_pass { return false; }
         }
     }
-    if require_pass && (!verdict_ok || !audit_ok || (policy_path.len > 0 && !policy_ok)) {
+    if require_pass && (!verdict_ok || !audit_perimeter_ok || !audit_coverage_ok || (policy_path.len > 0 && !policy_ok)) {
         write_stderr(str("evidence_bundle: --require-pass failed (verdict_ok=", verdict_ok,
-                         " audit_ok=", audit_ok, " policy_ok=", policy_ok, ")\n")[..]);
+                         " audit_perimeter_ok=", audit_perimeter_ok,
+                         " audit_coverage_ok=", audit_coverage_ok,
+                         " policy_ok=", policy_ok, ")\n")[..]);
         return false;
     }
 
@@ -597,6 +1032,10 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
         let dr_raw, ok_dr = read_file(dr_receipt_path);
         if !ok_dr || dr_raw.len == 0 {
             write_stderr(str("evidence_bundle: cannot read non-empty --dr-receipt `", dr_receipt_path, "`\n")[..]);
+            return false;
+        }
+        if !validate_dr_receipt_json(dr_raw[..], dr_pub_path, allow_unpinned) {
+            write_stderr(str("evidence_bundle: invalid, unpinned, tampered, failed, or synthetic --dr-receipt `", dr_receipt_path, "` (pass --dr-pub <pub.pem>)\n")[..]);
             return false;
         }
         dr_d = blake3::hash(dr_raw[..]);
@@ -647,7 +1086,7 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
     var bundle: u8[>..] = [];
     var cas_key: u8[>..] = [];
     if !build_bundle(target, time_ns() / 1000000000,
-                     audit_ok, audit_ok, policy_ok, verdict_ok,
+                     audit_coverage_ok, audit_perimeter_ok, policy_ok, verdict_ok,
                      audit_raw, manifest_raw, spec_lock_hex[..], doc_hex[..], eff_policy,
                      ckpt, ed.pub[..], priv_pem[..], pub_pem[..], bundle, cas_key,
                      compiler_hex[..], artifact_hex[..], dr_hex[..], eff_mmr, asm_hex[..]) {
@@ -660,11 +1099,14 @@ fn emit_for_target(target: const u8[:], out_path: const u8[:], pub_out_path: con
     if store_cas {
         if !cas::put(env_cas_key[..], "evidence.json", bundle[..]) { return false; }
     }
+    let audit_ok = audit_coverage_ok && audit_perimeter_ok;
     var rcpt_pay: u8[>..] = [];
     format(rcpt_pay, "{\"schema\":\"gfork.evidence.v2\",\"target\":");
     json::format_string(rcpt_pay, target);
     format(rcpt_pay, ",\"verdict_full\":", if verdict_ok { "true" } else { "false" },
            ",\"audit_ok\":", if audit_ok { "true" } else { "false" },
+           ",\"audit_coverage_ok\":", if audit_coverage_ok { "true" } else { "false" },
+           ",\"audit_perimeter_ok\":", if audit_perimeter_ok { "true" } else { "false" },
            ",\"cas_key\":\"", cas_key[..], "\",\"cas_obj\":\"", env_cas_key[..], "\"}");
     let _ = cas::put_receipt(cas_key[..], "evidence_bundle", verdict_ok && audit_ok, rcpt_pay[..], "", spec_lock_hex[..]);
     var got_cdi: u8[>..] = [];
@@ -900,6 +1342,48 @@ fn selftest() -> bool {
     var leg_bundle: u8[>..] = [];
     json::encode(leg_bundle, leg_ev);
     if !verify_bundle(leg_bundle[..], pub_pem[..], got_dr) { return false; }
+
+    // `53B-SEC-DPOP-DSSE` (AUD-03): DSSE v1 PAE + SLSA v1.0 provenance export, verify & tamper checks!
+    var pae_chk: u8[>..] = [];
+    dsse_pae("application/vnd.in-toto+json", "abc", pae_chk);
+    if pae_chk[..] != "DSSEv1 28 application/vnd.in-toto+json 3 abc" { return false; }
+    var dsse_out: u8[>..] = [];
+    if !export_dsse_slsa_v1(got_dr, priv_pem[..], "gfork-ci-key-1", dsse_out) { return false; }
+    var stmt_out: u8[>..] = [];
+    if !verify_dsse_slsa_v1(dsse_out[..], pub_pem[..], stmt_out) { return false; }
+    if find(stmt_out[..], "\"https://slsa.dev/provenance/v1\"") < 0 ||
+       find(stmt_out[..], got_dr.dice_cdi_blake3[..]) < 0 ||
+       find(stmt_out[..], "\"startedOn\":\"2024-") < 0 { return false; }
+    if verify_dsse_slsa_v1(dsse_out[..], other_pub[..], stmt_out) { return false; }
+    var bad_dsse: u8[>..] = [];
+    bad_dsse.append(dsse_out[..]);
+    let dp = find(bad_dsse[..], "\"payload\":\"");
+    if dp < 0 || dp + 13 >= bad_dsse.len { return false; }
+    bad_dsse[dp + 12] = if bad_dsse[dp + 12] == 'A' { 'B' } else { 'A' };
+    if verify_dsse_slsa_v1(bad_dsse[..], pub_pem[..], stmt_out) { return false; }
+    // Multi-sig DSSE (1 non-Ed25519 sig + 1 valid Ed25519 sig) MUST verify cleanly!
+    let sp0 = find(dsse_out[..], "\"signatures\":[");
+    if sp0 < 0 { return false; }
+    var msig: u8[>..] = [];
+    msig.append(dsse_out[..sp0 + 14]);
+    msig.append("{\"keyid\":\"other-alg\",\"sig\":\"AAAA\"},");
+    msig.append(dsse_out[sp0 + 14..]);
+    if !verify_dsse_slsa_v1(msig[..], pub_pem[..], stmt_out) { return false; }
+    // Duplicate DSSE keys & tampered payloadType & empty subject entry `[{}]` MUST fail!
+    var dup_dsse: u8[>..] = [];
+    dup_dsse.append("{\"payloadType\":\"application/vnd.in-toto+json\",");
+    dup_dsse.append(dsse_out[1..]);
+    if verify_dsse_slsa_v1(dup_dsse[..], pub_pem[..], stmt_out) { return false; }
+    let bad_subj_stmt = "{\"_type\":\"https://in-toto.io/Statement/v1\",\"subject\":[{}],\"predicateType\":\"https://slsa.dev/provenance/v1\",\"predicate\":{}}";
+    var bad_subj_pae: u8[>..] = [];
+    dsse_pae(DSSE_INTOTO_PAYLOAD_TYPE, bad_subj_stmt, bad_subj_pae);
+    var bad_subj_sig: u8[>..] = [];
+    if !tls_crypto::jws_sign(tls_crypto::JwsAlg.Ed25519, priv_pem[..], bad_subj_pae[..], bad_subj_sig) { return false; }
+    var bs_pay_b64: u8[>..] = []; var bs_sig_b64: u8[>..] = [];
+    base64::encode(bs_pay_b64, bad_subj_stmt); base64::encode(bs_sig_b64, bad_subj_sig[..]);
+    let bad_subj_env = str("{\"payloadType\":\"application/vnd.in-toto+json\",\"payload\":\"", bs_pay_b64[..],
+                           "\",\"signatures\":[{\"keyid\":\"k\",\"sig\":\"", bs_sig_b64[..], "\"}]}");
+    if verify_dsse_slsa_v1(bad_subj_env[..], pub_pem[..], stmt_out) { return false; }
     return true;
 }
 
@@ -916,6 +1400,7 @@ fn main() {
     var sign_key_path: const u8[:] = "";
     var sign_pub_path: const u8[:] = "";
     var dr_receipt_path: const u8[:] = "";
+    var dr_pub_path: const u8[:] = "";
     var model_mmr_hex: const u8[:] = "";
     var goose_override: const u8[:] = "";
     var seal_cert_bin: const u8[:] = "";
@@ -928,16 +1413,27 @@ fn main() {
     var allow_ct_csv: const u8[:] = "";
     var allow_pr_csv: const u8[:] = "";
     var expect_sl_hex: const u8[:] = "";
+    var export_dsse_path: const u8[:] = "";
+    var verify_dsse_path: const u8[:] = "";
     var allow_unpinned = false;
     var allow_failed = false;
     var store_cas = false;
     var require_pass = false;
     var asm_verify = false;
     var do_selftest = false;
+    var as_json = false;
     var i: i64 = 1;
     while i < av.len {
-        if av[i] == "--selftest" || av[i] == "--self-test" {
+        let cf = cli::parse_common_flag(av[i]);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: evidence_bundle [--self-test | --emit <file> --out <json> [--asm-verify] [--goose <bin>] | --verify <bundle.json> (--pub <pub.pem> | --allow-unpinned)] [--format=text|json|agent]\n");
+            return;
+        } else if cf == cli::CommonFlag.SelfTest {
             do_selftest = true;
+        } else if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent {
+            as_json = true;
+        } else if cf == cli::CommonFlag.FormatText {
+            as_json = false;
         } else if av[i] == "--asm-verify" {
             asm_verify = true;
         } else if av[i] == "--allow-unpinned" {
@@ -1025,6 +1521,13 @@ fn main() {
             }
             dr_receipt_path = av[i + 1];
             i += 1;
+        } else if av[i] == "--dr-pub" {
+            if i + 1 >= av.len || av[i + 1].len == 0 {
+                write_stderr("evidence_bundle: --dr-pub requires <pub.pem>\n");
+                exit(2);
+            }
+            dr_pub_path = av[i + 1];
+            i += 1;
         } else if av[i] == "--model-mmr" {
             if i + 1 >= av.len || av[i + 1].len == 0 {
                 write_stderr("evidence_bundle: --model-mmr requires <64-hex-root>\n");
@@ -1059,6 +1562,10 @@ fn main() {
             allow_pr_csv = av[i + 1]; i += 1;
         } else if av[i] == "--expect-spec-lock" && i + 1 < av.len {
             expect_sl_hex = av[i + 1]; i += 1;
+        } else if av[i] == "--export-dsse" && i + 1 < av.len {
+            export_dsse_path = av[i + 1]; i += 1;
+        } else if av[i] == "--verify-dsse" && i + 1 < av.len {
+            verify_dsse_path = av[i + 1]; i += 1;
         } else {
             write_stderr(str("evidence_bundle: unknown option `", av[i], "`\n")[..]);
             exit(2);
@@ -1112,9 +1619,26 @@ fn main() {
     if emit_target.len > 0 {
         if !emit_for_target(emit_target, out_path, pub_out_path, doc_digest_path,
                             policy_path, bin_path, sign_key_path, sign_pub_path,
-                            store_cas, require_pass, dr_receipt_path, model_mmr_hex, asm_verify, goose_override) {
+                            store_cas, require_pass, dr_receipt_path, model_mmr_hex, asm_verify,
+                            goose_override, dr_pub_path, allow_unpinned) {
             exit(1);
         }
+        return;
+    }
+    if verify_dsse_path.len > 0 {
+        if pub_path.len == 0 {
+            write_stderr("evidence_bundle: --verify-dsse requires --pub <pub.pem>\n");
+            exit(2);
+        }
+        let d_raw, ok_d = read_file(verify_dsse_path);
+        let p_raw, ok_p = read_file(pub_path);
+        if !ok_d || !ok_p { write_stderr("evidence_bundle: cannot read DSSE or pub key file\n"); exit(1); }
+        var stmt: u8[>..] = [];
+        if !verify_dsse_slsa_v1(d_raw[..], p_raw[..], stmt) {
+            write_stderr("evidence_bundle --verify-dsse: FAIL\n");
+            exit(1);
+        }
+        print("evidence_bundle --verify-dsse: PASS bytes=", stmt.len);
         return;
     }
     if verify_path.len > 0 {
@@ -1151,6 +1675,21 @@ fn main() {
             write_stderr("evidence_bundle: FAIL (bundle signature valid, but compliance verdict is FAIL; pass --allow-failed to inspect)\n");
             exit(1);
         }
+        if export_dsse_path.len > 0 {
+            if sign_key_path.len == 0 {
+                write_stderr("evidence_bundle: --export-dsse requires --sign-key <priv.pem>\n");
+                exit(2);
+            }
+            var priv_b: u8[>..] = [];
+            defer secure_zero(priv_b[..]);
+            if !read_file(sign_key_path, priv_b) { write_stderr("evidence_bundle: cannot read --sign-key PEM\n"); exit(1); }
+            var dsse_j: u8[>..] = [];
+            if !export_dsse_slsa_v1(c, priv_b[..], c.cas_key_hex[..], dsse_j) ||
+               !write_file_atomic(export_dsse_path, dsse_j[..]) {
+                write_stderr("evidence_bundle: --export-dsse failed\n");
+                exit(1);
+            }
+        }
         print("evidence_bundle: PASS target=", c.target[..], " tree_size=", c.merkle_tree_size,
               " verdict_full=", c.verdict_full_ok, " spec_lock=", c.spec_lock_blake3[..],
               " dice_cdi=", c.dice_cdi_blake3[..], " cas_key=", c.cas_key_hex[..]);
@@ -1166,5 +1705,9 @@ fn main() {
         write_stderr(str("evidence_bundle --self-test: FAIL (", cerr_st[..], ")\n")[..]);
         exit(1);
     }
-    print("evidence_bundle: --self-test PASS (bundle + 5/5 planted-fault .note.gfork.cert rejections)");
+    if as_json {
+        print("{\"schema\":\"gfork.evidence.v2\",\"self_test\":true,\"ok\":true}");
+    } else {
+        print("evidence_bundle: --self-test PASS (bundle + 5/5 planted-fault .note.gfork.cert rejections)");
+    }
 }

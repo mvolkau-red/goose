@@ -8,7 +8,7 @@
 // vacuous SW==SW), verifies bit-exact parity across all 7 accelerated leaves, and persists a
 // canonical `gfork.receipt.v1` receipt in `.gfork/cas`.
 
-import std, os, proc, vsimd, blake3, crypto, ct_sort, zstd, gzip, gfork_columns, cas, json, prof, tla.tla_text;
+import std, os, proc, vsimd, blake3, crypto, ct_sort, zstd, gzip, gfork_columns, cas, json, prof, cli, tla.tla_text;
 import gfork_opt;
 #import checks;
 
@@ -243,6 +243,57 @@ fn leaf_vsimd(acc: u8[>..]&) {
     for i in 0..16 { append_u64_le(acc, mp.v[i] as! u64); }
     let m8 = vsimd::movemask_f32x8(vsimd::cmplt_f32x8(vsimd::splat_f32x8(0.0), a));
     append_u64_le(acc, m8);
+
+    // `53C-VERIF-P999-SOUNDS` (V5): IEEE-754 edge lanes (NaN, +0.0, -0.0, +Inf, -Inf, subnormals)
+    // and deterministic lossy float-to-int `as!` parity across HW AVX2/NEON and SW scalar fallback!
+    let zero_f: f32 = 0.0;
+    let one_f: f32 = 1.0;
+    let qnan_f: f32 = zero_f / zero_f;
+    let pinf_f: f32 = one_f / zero_f;
+    let ninf_f: f32 = -one_f / zero_f;
+    let nzero_f: f32 = -zero_f;
+    let sub_p: f32 = 1.0e-40;
+    let sub_n: f32 = -1.0e-40;
+    let ea = vsimd::f32x8 { v: [qnan_f, zero_f, nzero_f, pinf_f, ninf_f, sub_p, sub_n, 1.0] };
+    let eb = vsimd::f32x8 { v: [1.0,    nzero_f, zero_f, 1.0,    -1.0,   sub_n, sub_p, qnan_f] };
+    let emn = vsimd::min_f32x8(ea, eb);
+    let emx = vsimd::max_f32x8(ea, eb);
+    // Ordered comparisons: NaN is never <, <=, or ==; -0.0 == +0.0 is true!
+    let m_lt = vsimd::movemask_f32x8(vsimd::cmplt_f32x8(ea, eb));
+    let m_le = vsimd::movemask_f32x8(vsimd::cmple_f32x8(ea, eb));
+    let m_eq = vsimd::movemask_f32x8(vsimd::cmpeq_f32x8(ea, eb));
+    assert(m_lt == ((1 << 4) | (1 << 6)));
+    assert(m_le == ((1 << 1) | (1 << 2) | (1 << 4) | (1 << 6)));
+    assert(m_eq == ((1 << 1) | (1 << 2)));
+    // x86 `vminps`/`vmaxps` & SW `(a < b ? a : b)` agree bit-exact on all 8 edge lanes (incl. -0.0/+0.0 sign bits)!
+    assert(emn.v[0] == 1.0 && emx.v[0] == 1.0);
+    assert(emn.v[3] == 1.0 && emx.v[3] == pinf_f && emn.v[4] == ninf_f && emx.v[4] == -1.0);
+    assert(emn.v[5] == sub_n && emx.v[5] == sub_p && emn.v[7] != emn.v[7] && emx.v[7] != emx.v[7]);
+    // Lane 1=(+0.0, -0.0) -> min/max return second operand (-0.0, sign bit 0x80); lane 2=(-0.0, +0.0) -> (+0.0, sign bit 0x00).
+    let emn_b = bytes_of(emn.v[..]);
+    let emx_b = bytes_of(emx.v[..]);
+    assert(emn_b[7] == 0x80 && emx_b[7] == 0x80 && emn_b[11] == 0x00 && emx_b[11] == 0x00);
+    let efma = vsimd::fma_f32x8(ea, eb, vsimd::splat_f32x8(0.5));
+    assert(efma.v[0] != efma.v[0] && efma.v[7] != efma.v[7] && efma.v[1] == 0.5 && efma.v[3] == pinf_f && efma.v[4] == pinf_f);
+    // Append canonicalized non-NaN edge lane bits (`0..6` for min/max, `1..6` for fma) into digest!
+    acc.append(emn_b[0..28]);
+    acc.append(emx_b[0..28]);
+    acc.append(bytes_of(efma.v[..])[4..28]);
+    append_u64_le(acc, m_lt);
+    append_u64_le(acc, m_le);
+    append_u64_le(acc, m_eq);
+    // Deterministic `as!` float-to-int edge wrap (`NaN`/`±Inf` -> 0, finite truncation toward 0)
+    let f2i_nan: i64 = (qnan_f as f64) as! i64;
+    let f2i_pinf: i64 = (pinf_f as f64) as! i64;
+    let f2i_ninf: i64 = (ninf_f as f64) as! i64;
+    let f2i_pos: i64 = 3.75 as! i64;
+    let f2i_neg: i64 = -3.75 as! i64;
+    assert(f2i_nan == 0 && f2i_pinf == 0 && f2i_ninf == 0 && f2i_pos == 3 && f2i_neg == -3);
+    append_u64_le(acc, f2i_nan as! u64);
+    append_u64_le(acc, f2i_pinf as! u64);
+    append_u64_le(acc, f2i_ninf as! u64);
+    append_u64_le(acc, f2i_pos as! u64);
+    append_u64_le(acc, f2i_neg as! u64);
 }
 
 fn leaf_columns(acc: u8[>..]&) {
@@ -440,10 +491,15 @@ fn main() {
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
+        let cf = cli::parse_common_flag(a);
+        if cf == cli::CommonFlag.Help {
+            print("Usage: verify_hw_leaves [--self-bin <exe>] [--cas-dir <dir>] [--no-cache] [--format=text|json|agent|--json] [--self-test]\n");
+            return;
+        }
         if a == "--child" { is_child = true; i += 1; continue; }
-        if a == "--self-test" || a == "--selftest" { self_test = true; i += 1; continue; }
-        if a == "--format=json" || a == "--json" { as_json = true; i += 1; continue; }
-        if a == "--format=text" { as_json = false; i += 1; continue; }
+        if cf == cli::CommonFlag.SelfTest { self_test = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { as_json = true; i += 1; continue; }
+        if cf == cli::CommonFlag.FormatText { as_json = false; i += 1; continue; }
         if a == "--no-cache" { no_cache = true; i += 1; continue; }
         if a == "--self-bin" {
             if i + 1 >= av.len { eprint("verify_hw_leaves: --self-bin requires a path"); exit(2); }
@@ -503,10 +559,10 @@ fn main() {
         return;
     }
 
-    // `53A-VERIF-FLOW-PERF`: Sound CAS short-circuit keyed on compiler binary + all tested leaf sources + OS/arch + live `vsimd::caps()`!
+    // `53A-VERIF-FLOW-PERF` + `53C-VERIF-CI-DOGFOOD`: Sound CAS short-circuit keyed on compiler binary + all leaf/support sources + OS/arch + live `vsimd::caps()`!
     let live_caps = vsimd::caps();
     var fast_key_in: u8[>..] = [];
-    format(fast_key_in, "hw_leaves.fast.v3|", TARGET_OS, "|", TARGET_ARCH, "|", live_caps);
+    format(fast_key_in, "hw_leaves.fast.v5|", TARGET_OS, "|", TARGET_ARCH, "|", live_caps);
     var gbin_k: u8[>..] = [];
     find_goose_bin(gbin_k);
     var src_raw: u8[>..] = [];
@@ -516,11 +572,14 @@ fn main() {
         digest_hex(src_raw[..], src_hex);
         format(fast_key_in, "|bin:", src_hex[..]);
         all_hashed = true;
-        let leaf_srcs: (const u8[:])[11] = [
+        let leaf_srcs: (const u8[:])[19] = [
             "tools/verify_hw_leaves.goose", "stdlib/vsimd.goose", "stdlib/blake3.goose",
             "stdlib/crypto.goose", "stdlib/ct_sort.goose", "stdlib/zstd.goose",
             "stdlib/gzip.goose", "stdlib/gfork_columns.goose", "stdlib/prof.goose",
             "stdlib/search.goose", "tools/tla/tla_text.goose",
+            "stdlib/std.goose", "stdlib/os.goose", "stdlib/cas.goose",
+            "stdlib/json.goose", "stdlib/proc.goose",
+            "stdlib/cli.goose", "stdlib/checks.goose", "packages/gfork_opt/gfork_opt.goose",
         ];
         for ls in leaf_srcs {
             src_raw.clear();
@@ -531,9 +590,9 @@ fn main() {
     }
     var fast_key: u8[>..] = [];
     digest_hex(fast_key_in[..], fast_key);
-    if !no_cache && self_bin.len == 0 && all_hashed {
+    if !no_cache && !cas::is_cold_judge() && self_bin.len == 0 && all_hashed {
         var cached_rcpt: u8[>..] = [];
-        if cas::get_receipt(fast_key[..], cached_rcpt, cas_dir[..]) && cas::verify_receipt(cached_rcpt[..], true) {
+        if cas::get_receipt(fast_key[..], cached_rcpt, cas_dir[..]) && cas::verify_receipt(cached_rcpt[..], true, fast_key[..]) {
             if as_json {
                 print("{\"schema\":\"gfork.hw_leaves.v1\",\"ok\":true,\"cache_hit\":true,\"hw_caps\":",
                       live_caps, ",\"receipt_key\":\"", fast_key[..], "\"}");
@@ -582,6 +641,34 @@ fn main() {
     let req_hw = (TARGET_ARCH == "x86_64" || TARGET_ARCH == "aarch64");
     var mm: u8[>..] = [];
     var ok, hw_caps, sw_caps, n_leaves = verify_ab_outputs(r_hw.out[..], r_sw.out[..], req_hw, mm);
+    // `53C-VERIF-CI-DOGFOOD`: Intermediate ISA parity sweep (`GOOSE_NO_HW=avx2` / `avx512`) gated on clean child `hw_caps`
+    // with non-vacuity cap assertions so mid-tier dispatch bugs cannot hide!
+    if ok && (hw_caps & vsimd::CAP_AVX2) != 0 {
+        let r_mid = proc::run([sb, "--child"], "", "GOOSE_NO_HW=avx2\0");
+        var mm_mid: u8[>..] = [];
+        var ok_mid = false;
+        if r_mid.code == 0 {
+            let m_ok, mid_caps, _, _ = verify_ab_outputs(r_mid.out[..], r_sw.out[..], false, mm_mid);
+            ok_mid = m_ok && (mid_caps & vsimd::CAP_AVX2) == 0;
+            if m_ok && (mid_caps & vsimd::CAP_AVX2) != 0 { mm_mid.append("avx2_not_disabled"); }
+        } else {
+            format(mm_mid, "rc=", r_mid.code);
+        }
+        if !ok_mid { ok = false; if mm.len > 0 { mm.append("; "); } format(mm, "mid_isa_avx2_mismatch:", mm_mid[..]); }
+    }
+    if ok && (hw_caps & vsimd::CAP_AVX512) != 0 {
+        let r_mid5 = proc::run([sb, "--child"], "", "GOOSE_NO_HW=avx512\0");
+        var mm_mid5: u8[>..] = [];
+        var ok_mid5 = false;
+        if r_mid5.code == 0 {
+            let m_ok5, mid5_caps, _, _ = verify_ab_outputs(r_mid5.out[..], r_sw.out[..], false, mm_mid5);
+            ok_mid5 = m_ok5 && (mid5_caps & vsimd::CAP_AVX512) == 0;
+            if m_ok5 && (mid5_caps & vsimd::CAP_AVX512) != 0 { mm_mid5.append("avx512_not_disabled"); }
+        } else {
+            format(mm_mid5, "rc=", r_mid5.code);
+        }
+        if !ok_mid5 { ok = false; if mm.len > 0 { mm.append("; "); } format(mm, "mid_isa_avx512_mismatch:", mm_mid5[..]); }
+    }
     // `53A-VERIF-SOUNDNESS`: Also run `dudect` CT + 4-Law PMU scaling in normal mode (not only --self-test)!
     var hw_pmu_ok = false;
     let ct_ok = leaf_ct_dudect_ok();

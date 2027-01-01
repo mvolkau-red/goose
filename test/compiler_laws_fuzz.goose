@@ -26,6 +26,8 @@ import os;
 import proc;
 import fs;
 import test;
+import blake3;
+import dictionary;
 
 fn rng_next(st: u64&) -> u64 {
     st += 0x9e3779b97f4a7c15;
@@ -309,14 +311,69 @@ fn gen_family_vsimd_expect(seed: u64, out: u8[>..]&) {
     out.append("}\n");
 }
 
+// Family 6 (`53C-RELATIONAL-TVAL` IssueMut): Mined historical bug motifs (uniform urem under continue,
+// narrow i8/u8 shift sign-ext boundary, -0.0 sign-bit preservation, Z3 contract guards).
+fn gen_family_issuemut(seed: u64, out: u8[>..]&) {
+    var st = seed ^ 0xA55A123456789ABC;
+    let k_u: i64 = (rng_next(st) % 13) as! i64 + 1;
+    let k_s: i64 = (rng_next(st) % 4) as! i64 + 1;
+    let lim: i64 = (rng_next(st) % 6) as! i64 + 6;
+    out.clear();
+    out.append("import std;\n");
+    out.append("pure fn narrow_shift_probe(v: u8) -> i64 requires v <= 200 ensures result >= 0 {\n");
+    format(out, "    let w: i64 = ((v as i64) << ", k_s, ") >> ", k_s, ";\n");
+    out.append("    return w;\n}\n");
+    out.append("fn urem_continue_probe(a: const i64[:], k: u64) -> i64 requires a.len == 8 {\n");
+    out.append("    var acc: i64 = 0;\n");
+    format(out, "    for i in 0..", lim, " {\n");
+    out.append("        if (i & 1) == 1 { continue; }\n");
+    out.append("        let idx = ((k + (i as! u64)) % 8) as! i64;\n");
+    out.append("        acc += a[idx];\n");
+    out.append("    }\n    return acc;\n}\n");
+    out.append("fn main() {\n");
+    out.append("    let a: i64[8] = [3, 7, 11, 13, 17, 19, 23, 29];\n");
+    format(out, "    let r1 = narrow_shift_probe(", (k_u * 13) % 199, ");\n");
+    format(out, "    let r2 = urem_continue_probe(a[..], ", k_u * 97, ");\n");
+    out.append("    let z_neg: f64 = -0.0;\n");
+    out.append("    let z_ok: i64 = if (1.0 / z_neg) < 0.0 && (z_neg + 0.0) == 0.0 { 1 } else { 0 };\n");
+    out.append("    print(r1, \":\", r2, \":\", z_ok);\n}\n");
+}
+
+// Family 7 (`53C-RELATIONAL-TVAL` EMI++): Worsen-Then-Optimize (`Pessimize -> Optimize -> Diff` + Proof-Quaking).
+fn gen_family_emi_pessimize(seed: u64, out: u8[>..]&) {
+    var st = seed ^ 0x55AA9876543210EF;
+    let xk: i64 = (rng_next(st) % 31) as! i64 + 1;
+    let a0: i64 = (rng_next(st) % 40) as! i64 + 3;
+    let b0: i64 = (rng_next(st) % 40) as! i64 + 5;
+    out.clear();
+    out.append("import std;\n");
+    out.append("pure fn base_k(x: i64, y: i64) -> i64 requires x >= 0 && x <= 1000 && y >= 0 && y <= 1000 ensures result >= 0 {\n");
+    out.append("    return x * 4 + y * 2;\n}\n");
+    out.append("pure fn pess_k(x: i64, y: i64) -> i64 requires x >= 0 && x <= 1000 && y >= 0 && y <= 1000 ensures result == x * 4 + y * 2 {\n");
+    format(out, "    let xp = (x ^ ", xk, ") ^ ", xk, ";\n");
+    out.append("    var d: i64 = 0;\n");
+    out.append("    if xp < 0 && xp > 0 { d = 777; }\n");
+    out.append("    let t1 = xp + xp;\n");
+    out.append("    let t2 = t1 + t1;\n");
+    out.append("    let r = if (y | 1) != 0 { t2 + (y + y) + d } else { 0 };\n");
+    out.append("    return r;\n}\n");
+    out.append("fn main() {\n");
+    format(out, "    let b = base_k(", a0, ", ", b0, ");\n");
+    format(out, "    let p = pess_k(", a0, ", ", b0, ");\n");
+    out.append("    assert(b == p);\n");
+    out.append("    print(b, \":\", p);\n}\n");
+}
+
 fn gen_program(family: i64, seed: u64, out: u8[>..]&) {
-    let f = family % 6;
+    let f = family % 8;
     if f == 0 { gen_family_multiret(seed, out); return; }
     if f == 1 { gen_family_cycle_stores(seed, out); return; }
     if f == 2 { gen_family_linear_defer(seed, out); return; }
     if f == 3 { gen_family_coro_grow(seed, out); return; }
     if f == 4 { gen_family_u64_par(seed, out); return; }
-    gen_family_vsimd_expect(seed, out);
+    if f == 5 { gen_family_vsimd_expect(seed, out); return; }
+    if f == 6 { gen_family_issuemut(seed, out); return; }
+    gen_family_emi_pessimize(seed, out);
 }
 
 fn bin_ext() -> const u8[:] {
@@ -357,6 +414,17 @@ fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:
     var out_jit: u8[>..] = [];
     var err_jit: u8[>..] = [];
     let c_jit = proc::run_args([goose_s, "run", "--no-cache", fpath], out_jit, err_jit);
+
+    // Oracle 1b (`53C-RELATIONAL-TVAL`): Zero-C++ Translation Validation (`--opt-limit 0 -O0` unoptimized baseline)
+    var bin_o0: u8[>..] = [];
+    fs::join(bin_o0, tmp_dir, str("oracle_o0", ext));
+    let bo0_s: const u8[:] = bin_o0;
+    var bo_o0: u8[>..] = [];
+    var be_o0: u8[>..] = [];
+    let b_o0 = proc::run_args([goose_s, "build", "--opt-limit", "0", "-O0", fpath, "-o", bo0_s], bo_o0, be_o0);
+    var out_o0: u8[>..] = [];
+    var err_o0: u8[>..] = [];
+    let c_o0 = if b_o0 == 0 { proc::run_args([bo0_s], out_o0, err_o0) } else { b_o0 };
 
     // Oracle 2: `--profile checked` (reuses fixed binary path to avoid disk accumulation)
     var bin_chk: u8[>..] = [];
@@ -483,20 +551,21 @@ fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:
         }
     }
 
-    let exec_ok = c_jit == 0 && b_chk == 0 && c_chk == 0 && b_nb == 0 && c_nb == 0 &&
+    let exec_ok = c_jit == 0 && b_o0 == 0 && c_o0 == 0 && b_chk == 0 && c_chk == 0 && b_nb == 0 && c_nb == 0 &&
                   b_rel == 0 && c_rel == 0 && b_lto == 0 && c_lto == 0 &&
-                  out_jit == out_chk && out_chk == out_nb && out_nb == out_rel && out_rel == out_lto &&
+                  out_jit == out_o0 && out_o0 == out_chk && out_chk == out_nb && out_nb == out_rel && out_rel == out_lto &&
                   wasm_ok && grow_ok;
     let prover_bug = z3_pass && ((b_chk == 0 && c_chk != 0) || (b_nb == 0 && c_nb != 0));
     if exec_ok && z3_pass && claims_ok && !prover_bug { return 0; }
 
-    let all_compile_failed = c_jit != 0 && b_chk != 0 && b_nb != 0 && b_rel != 0 && b_lto != 0 &&
+    let all_compile_failed = c_jit != 0 && b_o0 != 0 && b_chk != 0 && b_nb != 0 && b_rel != 0 && b_lto != 0 &&
                              !z3_pass && !z3_fail;
 
     format(diag_out,
            "prover_bug=", prover_bug,
            " z3_rc=", c_ver,
            " jit=", c_jit, ":", out_jit,
+           " o0=", b_o0, "/", c_o0, ":", out_o0,
            " chk=", b_chk, "/", c_chk, ":", out_chk,
            " nobce=", b_nb, "/", c_nb, ":", out_nb,
            " rel=", b_rel, "/", c_rel, ":", out_rel,
@@ -505,6 +574,8 @@ fn run_six_oracles(goose_s: const u8[:], fpath: const u8[:], tmp_dir: const u8[:
     if claims_diag.len > 0 { diag_out.append(claims_diag); }
     if wasm_diag.len > 0 { diag_out.append(wasm_diag); }
     if err_jit.len > 0 { diag_out.append(" err_jit="); diag_out.append(err_jit); }
+    if be_o0.len > 0 { diag_out.append(" be_o0="); diag_out.append(be_o0); }
+    if err_o0.len > 0 { diag_out.append(" err_o0="); diag_out.append(err_o0); }
     if be_chk.len > 0 { diag_out.append(" be_chk="); diag_out.append(be_chk); }
     if err_chk.len > 0 { diag_out.append(" err_chk="); diag_out.append(err_chk); }
     if be_nb.len > 0 { diag_out.append(" be_nb="); diag_out.append(be_nb); }
@@ -533,11 +604,13 @@ fn main() {
         #if TARGET_OS == "windows" { goose.append("build_win/goose.exe"); }
         else { goose.append("build/goose"); }
     }
-    var cases: i64 = 6;
+    var cases: i64 = 12;
     var base_seed: u64 = 20261216;
     var only_family: i64 = -1;
     var keep_fail: u8[>..] = [];
     var check_file: u8[>..] = [];
+    var sand_mode = false;
+    var san_goose: u8[>..] = [];
     while i < av.len {
         if av[i] == "--seed" && i + 1 < av.len {
             let v, ok = parse_u64_arg(av[i + 1]);
@@ -546,7 +619,7 @@ fn main() {
             i += 2;
         } else if av[i] == "--family" && i + 1 < av.len {
             let v, ok = parse_int(av[i + 1]);
-            if !ok || v < 0 || v >= 6 { eprint("error: invalid --family ", av[i + 1]); exit(2); }
+            if !ok || v < 0 || v >= 8 { eprint("error: invalid --family ", av[i + 1]); exit(2); }
             only_family = v;
             i += 2;
         } else if av[i] == "--keep-fail" && i + 1 < av.len {
@@ -556,6 +629,13 @@ fn main() {
         } else if av[i] == "--check-file" && i + 1 < av.len {
             check_file.clear();
             check_file.append(av[i + 1]);
+            i += 2;
+        } else if av[i] == "--sand" {
+            sand_mode = true;
+            i += 1;
+        } else if av[i] == "--san-goose" && i + 1 < av.len {
+            san_goose.clear();
+            san_goose.append(av[i + 1]);
             i += 2;
         } else if av[i].len > 0 && av[i][0] == '-' {
             eprint("error: unknown option ", av[i]);
@@ -576,16 +656,19 @@ fn main() {
     assert(fs::make_dirs(tmp_dir));
 
     let g_s: const u8[:] = goose;
-    let wasm_runner = probe_wasm_runner();
-    // Build `tools/verify_claims.goose` once per run for Oracle 6 (V3); fail closed on build error!
+    var wasm_runner: i64 = 0;
     var vc_bin: u8[>..] = [];
-    if file_exists("tools/verify_claims.goose") {
-        fs::join(vc_bin, tmp_dir, str("verify_claims", bin_ext()));
-        var vbo: u8[>..] = []; var vbe: u8[>..] = [];
-        if proc::run_args([g_s, "build", "--fast", "tools/verify_claims.goose", "-o", vc_bin[..]], vbo, vbe) != 0 {
-            eprint("error: failed to build tools/verify_claims.goose:\n", vbe[..]);
-            let _ = fs::remove_tree(tmp_dir);
-            exit(2);
+    if !sand_mode || check_file.len > 0 {
+        wasm_runner = probe_wasm_runner();
+        // Build `tools/verify_claims.goose` once per run for Oracle 6 (V3); fail closed on build error!
+        if file_exists("tools/verify_claims.goose") {
+            fs::join(vc_bin, tmp_dir, str("verify_claims", bin_ext()));
+            var vbo: u8[>..] = []; var vbe: u8[>..] = [];
+            if proc::run_args([g_s, "build", "--fast", "tools/verify_claims.goose", "-o", vc_bin[..]], vbo, vbe) != 0 {
+                eprint("error: failed to build tools/verify_claims.goose:\n", vbe[..]);
+                let _ = fs::remove_tree(tmp_dir);
+                exit(2);
+            }
         }
     }
     let vc_s: const u8[:] = vc_bin[..];
@@ -602,25 +685,88 @@ fn main() {
     var t = test::begin(20261216);
     var src: u8[>..] = [];
 
-    for ci in 0..cases {
-        let fam = if only_family >= 0 { only_family } else { ci % 6 };
-        let seed: u64 = base_seed + (ci as! u64) * 7919;
-        gen_program(fam, seed, src);
-        var fpath: u8[>..] = [];
-        fs::join(fpath, tmp_dir, str("fuzz_f", fam, ".goose"));
-        assert(write_file(fpath, src));
+    if sand_mode {
+        // `53C-RELATIONAL-TVAL` (SAND, ICSE '25): Decoupled fast-sieve -> sanitizer escalation!
+        // Runs every seed through fast `goose run --no-cache` + `--verdict`; escalates ONLY novel behavioral
+        // signatures (by family + rc + verdict class) or failures to `--san-goose` (or `--profile checked`).
+        let san_s: const u8[:] = if san_goose.len > 0 { san_goose[..] } else { g_s };
+        var seen_sigs = dictionary<u64, u8> {};
+        var sand_fast_only: i64 = 0;
+        var sand_escalated: i64 = 0;
+        var sand_unique_sigs: i64 = 0;
+        let ext = bin_ext();
+        for ci in 0..cases {
+            let fam = if only_family >= 0 { only_family } else { ci % 8 };
+            let seed: u64 = base_seed + (ci as! u64) * 7919;
+            gen_program(fam, seed, src);
+            var fpath: u8[>..] = [];
+            fs::join(fpath, tmp_dir, str("sand_f", fam, ".goose"));
+            assert(write_file(fpath, src));
 
-        let ok = run_six_oracles(g_s, fpath, tmp_dir, wasm_runner, vc_s, diag) == 0;
-        if !ok && keep_fail.len > 0 {
-            if fs::make_dirs(keep_fail) {
+            var out_f: u8[>..] = []; var err_f: u8[>..] = [];
+            let c_fast = proc::run_args([g_s, "run", "--no-cache", "--no-z3", fpath[..]], out_f, err_f);
+            var out_v: u8[>..] = []; var err_v: u8[>..] = [];
+            let c_ver = proc::run_args([g_s, "check", "--verdict", fpath[..]], out_v, err_v);
+            var sig_pre: u8[>..] = [];
+            format(sig_pre, fam, "|", c_fast, "|", c_ver, "|", if out_f.len > 0 { 1 } else { 0 });
+            let d = blake3::hash(sig_pre[..]);
+            let sig_k = load_le64(d[..], 0);
+            let is_novel = (seen_sigs.get(sig_k) ?? 0) == 0;
+            if is_novel {
+                let _ = insert(seen_sigs, sig_k, 1);
+                sand_unique_sigs += 1;
+            }
+
+            var ok = c_fast == 0 && c_ver == 0;
+            diag.clear();
+            if is_novel || !ok {
+                sand_escalated += 1;
+                var bin_s: u8[>..] = [];
+                fs::join(bin_s, tmp_dir, str("sand_chk", ext));
+                let bs_s: const u8[:] = bin_s[..];
+                var sbo: u8[>..] = []; var sbe: u8[>..] = [];
+                let b_s = proc::run_args([san_s, "build", "--profile", "checked", fpath[..], "-o", bs_s], sbo, sbe);
+                var so_s: u8[>..] = []; var se_s: u8[>..] = [];
+                let c_s = if b_s == 0 { proc::run_args([bs_s], so_s, se_s) } else { b_s };
+                ok = ok && b_s == 0 && c_s == 0 && so_s[..] == out_f[..];
+                if !ok {
+                    format(diag, "sand_fail fast=", c_fast, " ver=", c_ver, " san=", b_s, "/", c_s,
+                           " out_f=", out_f[..], " so_s=", so_s[..], " err_f=", err_f[..], " err_v=", err_v[..],
+                           " sbe=", sbe[..], " se_s=", se_s[..]);
+                }
+            } else {
+                sand_fast_only += 1;
+            }
+            if !ok && keep_fail.len > 0 && fs::make_dirs(keep_fail) {
                 var saved: u8[>..] = [];
                 fs::join(saved, keep_fail, str("fail_f", fam, "_seed_", seed, ".goose"));
-                if !write_file(saved, src) {
-                    eprint("warning: failed to write reproducer ", saved);
+                let _ = write_file(saved, src);
+            }
+            test::check(t, str("sand_fam", fam, "_seed_", seed), ok, diag);
+        }
+        print("SAND: total=", cases, " fast_only=", sand_fast_only, " escalated=", sand_escalated,
+              " unique_sigs=", sand_unique_sigs);
+    } else {
+        for ci in 0..cases {
+            let fam = if only_family >= 0 { only_family } else { ci % 8 };
+            let seed: u64 = base_seed + (ci as! u64) * 7919;
+            gen_program(fam, seed, src);
+            var fpath: u8[>..] = [];
+            fs::join(fpath, tmp_dir, str("fuzz_f", fam, ".goose"));
+            assert(write_file(fpath, src));
+
+            let ok = run_six_oracles(g_s, fpath, tmp_dir, wasm_runner, vc_s, diag) == 0;
+            if !ok && keep_fail.len > 0 {
+                if fs::make_dirs(keep_fail) {
+                    var saved: u8[>..] = [];
+                    fs::join(saved, keep_fail, str("fail_f", fam, "_seed_", seed, ".goose"));
+                    if !write_file(saved, src) {
+                        eprint("warning: failed to write reproducer ", saved);
+                    }
                 }
             }
+            test::check(t, str("6oracle_fam", fam, "_seed_", seed), ok, diag);
         }
-        test::check(t, str("6oracle_fam", fam, "_seed_", seed), ok, diag);
     }
 
     let _ = fs::remove_tree(tmp_dir);

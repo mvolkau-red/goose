@@ -33,7 +33,7 @@ inline void ScanBodyTraps(Node *root, OnTrap &&on_trap, OnNarrow &&on_narrow) {
         // Skip dead branches of constant-folded `if` (incl. Z3-proved `requires`/`ensures` checks).
         if (auto ie = Is<IfExpr>(n)) {
             if (ie->lowered) { walk(ie->lowered); return; }
-            if (ie->contract == 1 && ie->nobc) return;
+            if (ie->contract && ie->nobc) return;
             if (auto bl = Is<BoolLit>(ie->cond)) {
                 if (bl->val) walk(ie->thenb);
                 else if (ie->elseb) walk(ie->elseb);
@@ -143,6 +143,7 @@ struct Purity {
     bool traps_refreshed = false;
     bool has_any_secret = false;
     bool post_z3_secret_checked = false;
+    unordered_set<FnSpec *> secret_trap_specs; // specs with secret-dependent contracts/asserts needing Z3 discharge
     // A `#run` program may call the compiler's own table and output hooks (comptime.h).
     bool comptimeok = false;
 
@@ -224,11 +225,13 @@ struct Purity {
             m |= EF_NET;
         if (has("sleep") || has("exec") || has("spawn") || has("wait") || has("read_file") ||
             has("write_file") || has("append_file") || has("remove_file") || has("rename_file") ||
-            has("make_dir") || has("list_dir") || has("read_dir") || has("dir_open") ||
-            has("stat") || has("fsync") || has("direct_io") ||
+            has("file_exists") || has("is_dir") || has("make_dir") || has("remove_dir") ||
+            has("list_dir") || has("read_dir") || has("dir_open") || has("dir_openat") ||
+            has("stat") || has("fsync") || has("direct_io") || has("mmap_open") || has("cap_mmap") ||
             has("read_line") || has("read_stdin") || has("file_open") ||
             has("file_read") || has("file_write") || has("file_flush") || has("sqlite") ||
             has("tcp_accept") || has("tcp_recv") || has("tcp_connect") || has("tcp_send") ||
+            has("hio_accept") || has("hio_recv") || has("hio_send_all") ||
             has("udp_") || has("tls_") || has("http_") || has("dns_"))
             m |= EF_BLOCKING;
         if (has("thread") || has("pin_thread") || has("mail") || has("worker_id") || has("atomic"))
@@ -237,8 +240,13 @@ struct Purity {
             m |= EF_ALLOC;
         // Fail-closed: any unclassified non-pure extern is assumed potentially blocking / OS-effectful.
         if ((m & (EF_OS_TIME | EF_FS | EF_NET | EF_BLOCKING | EF_THREAD)) == 0) {
-            // Pure stdout/stderr/CLI-arg/alloc_prof externs are impure I/O or TLS counters, not net/fs/clock.
-            if (has("stdout") || has("stderr") || has("os_arg") || has("alloc_prof_")) m |= EF_IMPURE;
+            // Pure stdout/stderr/CLI-arg/alloc_prof & non-OS stdlib memory/SIMD intrinsics are impure, not blocking/OS I/O.
+            const bool is_std_mem_intrinsic = ast.StdlibFile(sf->line.fileidx) && sf->dylib.empty() &&
+                (sf->cname.rfind("gs_store_", 0) == 0 || sf->cname.rfind("gs_avx2_", 0) == 0 ||
+                 sf->cname.rfind("gs_secure_", 0) == 0 || sf->cname.rfind("gs_byte_", 0) == 0 ||
+                 sf->cname == "gs_trim_memory" || sf->cname == "gs_copy_nt");
+            if (has("stdout") || has("stderr") || has("os_arg") || has("alloc_prof_") || is_std_mem_intrinsic)
+                m |= EF_IMPURE;
             else m |= EF_BLOCKING | EF_FS | EF_NET | EF_OS_TIME;
         }
         return m;
@@ -353,6 +361,7 @@ struct Purity {
         if (!n) return;
         // A contract check is an assumption about the body, not part of what it does.
         if (auto i = Is<IfExpr>(n); i && i->contract) return;
+        if (auto c = Is<Call>(n); c && c->req) return;
         auto add_eff = [&](uint32_t bits, Line at) {
             AddDirectEffect(fn, bits, at);
             if (extra_mask) *extra_mask |= bits;
@@ -452,7 +461,9 @@ struct Purity {
             // verify the caller passes a local writable place so wrappers remain provably pure.
             if (c->spec->sf->isextern && ast.StdlibFile(c->spec->sf->line.fileidx) &&
                 c->spec->sf->dylib.empty() &&
-                (c->spec->sf->cname.rfind("gs_v32_", 0) == 0 || c->spec->sf->cname.rfind("gs_v16_", 0) == 0) &&
+                (c->spec->sf->cname.rfind("gs_v32_", 0) == 0 || c->spec->sf->cname.rfind("gs_v16_", 0) == 0 ||
+                 c->spec->sf->cname == "gs_add_carry" || c->spec->sf->cname == "gs_sub_borrow" ||
+                 c->spec->sf->cname == "gs_mul_wide") &&
                 IsSimSafePureIntrinsic(c->spec->sf->cname)) {
                 for (size_t ai = 0; ai < c->args.size() && ai < c->spec->params.size(); ai++) {
                     auto pt = c->spec->params[ai]->type;
@@ -530,6 +541,7 @@ struct Purity {
         done = true;
         vector<FnSpec *> work;
         for (auto sp : ast.fnspecs) {
+            if (skip_specs.count(sp)) continue;
             if (sp->isfunval) continue;
             if (sp->sf->trusted) AddDirectEffect(sp, EF_TRUSTED, sp->sf->line);
             if (sp->sf->isthread) AddDirectEffect(sp, EF_THREAD, sp->sf->line);
@@ -541,7 +553,8 @@ struct Purity {
                                               cn == "gs_ct_table" || cn == "gs_ct_fail" ||
                                               cn == "gs_ct_progress");
                 auto simd_pure = ast.StdlibFile(sp->sf->line.fileidx) && sp->sf->dylib.empty() &&
-                                 (cn.rfind("gs_v32_", 0) == 0 || cn.rfind("gs_v16_", 0) == 0) &&
+                                 (cn.rfind("gs_v32_", 0) == 0 || cn.rfind("gs_v16_", 0) == 0 ||
+                                  cn == "gs_add_carry" || cn == "gs_sub_borrow" || cn == "gs_mul_wide") &&
                                  IsSimSafePureIntrinsic(cn);
                 if (sp->sf->isextern) AddDirectEffect(sp, ClassifyExternEffects(ast, sp->sf), sp->sf->line);
                 if (!sp->sf->isextern || (!sp->sf->ispure && !ct_hook && !simd_pure)) {
@@ -600,11 +613,44 @@ struct Purity {
                 pures.insert(sp);
                 ndeclared += sp->body && sp->sf->ispure;
             }
-        Judge();
-        RunSecretTaint();
+        if (!quiet) {
+            Judge();
+            RunSecretTaint();
+        }
+    }
+
+    // True if any spec in `roots` transitively calls any spec in `targets` (using `callers` reverse graph).
+    bool ReachesAnySpec(const vector<FnSpec *> &roots, const unordered_set<FnSpec *> &targets) const {
+        if (roots.empty() || targets.empty()) return false;
+        unordered_set<FnSpec *> reach_target(targets.begin(), targets.end());
+        vector<FnSpec *> q(targets.begin(), targets.end());
+        while (!q.empty()) {
+            auto cur = q.back();
+            q.pop_back();
+            auto it = callers.find(cur);
+            if (it == callers.end()) continue;
+            for (auto &[caller, _] : it->second)
+                if (reach_target.insert(caller).second) q.push_back(caller);
+        }
+        for (auto r : roots) if (r && reach_target.count(r)) return true;
+        return false;
     }
     inline void RunSecretTaint();
     inline void CheckPostZ3SecretTraps();
+
+    // Single-spec purity check for incremental `ResidentDevSession` (`53B-COMP-PERF`):
+    // reuses `Scan` / `StoreWhy` / `CallWhy` verbatim against the captured `known_pure` set.
+    static bool CheckSingleSpecStillPure(Ast &ast, FnSpec *sp, const unordered_set<FnSpec *> &known_pure) {
+        if (!sp || !sp->body) return false;
+        Purity pu(ast);
+        Why w;
+        pu.Scan(sp, sp->body, w);
+        if (!w.what.empty()) return false;
+        for (auto &[callee, _] : pu.callers) {
+            if (callee && callee != sp && !known_pure.count(callee)) return false;
+        }
+        return true;
+    }
 
     // Recomputes `EF_ABORT` (and `EF_AS_NARROW`) from post-Optimizer + post-BCE + post-Z3
     // surviving traps and propagates transitively through `callers`.
@@ -685,98 +731,102 @@ struct Purity {
         if (has_any_secret && !post_z3_secret_checked) CheckPostZ3SecretTraps();
     }
 
-    // Evaluates deferred `#requires`/`#assert`/`const assert` conditions containing `effects<F>()`.
-    void EvalDeferredEffectAsserts(bool trap_phase) {
-        // Helper to match explicit generic args `effects<helper<T>>()` (`CP-028`) to concrete `FnSpec`s.
-        auto match_specs = [&](ConstQuery *q) -> vector<FnSpec *> {
-            vector<FnSpec *> out;
-            if (!q || !q->resolved_sf || q->types.empty()) return out;
-            auto sf = q->resolved_sf;
-            for (auto sp : sf->specs) {
-                if (!sp || sp->isfunval) continue;
-                bool ok = true;
-                for (size_t i = 0; i < q->types.size() && ok; i++) {
-                    if (i >= sf->generics.size()) { ok = false; break; }
-                    auto gname = sf->generics[i].name;
-                    auto qa = q->types[i];
-                    bool matched = false;
-                    if (qa && qa->kind == TY_UNRESOLVED && qa->named) {
-                        auto want = qa->named->name;
-                        for (auto &[fn_g, bind] : sp->fnvals) {
-                            if (fn_g == gname && bind.named &&
-                                (bind.named->qname == want || bind.named->name == want)) {
+    // Helper to match explicit generic args `effects<helper<T>>()` (`CP-028`) to concrete `FnSpec`s.
+    vector<FnSpec *> MatchEffectSpecs(ConstQuery *q) {
+        vector<FnSpec *> out;
+        if (!q || !q->resolved_sf || q->types.empty()) return out;
+        auto sf = q->resolved_sf;
+        for (auto sp : sf->specs) {
+            if (!sp || sp->isfunval) continue;
+            bool ok = true;
+            for (size_t i = 0; i < q->types.size() && ok; i++) {
+                if (i >= sf->generics.size()) { ok = false; break; }
+                auto gname = sf->generics[i].name;
+                auto qa = q->types[i];
+                bool matched = false;
+                if (qa && qa->kind == TY_UNRESOLVED && qa->named) {
+                    auto want = qa->named->name;
+                    for (auto &[fn_g, bind] : sp->fnvals) {
+                        if (fn_g == gname && bind.named &&
+                            (bind.named->qname == want || bind.named->name == want)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched && qa) {
+                    for (auto &[ty_g, bt] : sp->bindings) {
+                        if (ty_g == gname && bt) {
+                            string bd, qd;
+                            bt->Dump(bd);
+                            qa->Dump(qd);
+                            if (bd == qd || (qa->kind == TY_UNRESOLVED && qa->named && bd == qa->named->name)) {
                                 matched = true;
                                 break;
                             }
                         }
                     }
-                    if (!matched && qa) {
-                        for (auto &[ty_g, bt] : sp->bindings) {
-                            if (ty_g == gname && bt) {
-                                string bd, qd;
-                                bt->Dump(bd);
-                                qa->Dump(qd);
-                                if (bd == qd || (qa->kind == TY_UNRESOLVED && qa->named && bd == qa->named->name)) {
-                                    matched = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (!matched) ok = false;
                 }
-                if (ok) out.push_back(sp);
+                if (!matched) ok = false;
             }
-            if (out.size() == 1) q->resolved_spec = out[0];
-            return out;
-        };
+            if (ok) out.push_back(sp);
+        }
+        if (out.size() == 1) q->resolved_spec = out[0];
+        return out;
+    }
 
+    pair<bool, uint32_t> EvalEffectQueryMask(ConstQuery *q, bool &is_pure_out, FnSpec *&blame_sp, string &err_out) {
+        blame_sp = nullptr;
+        if (q->resolved_fv_body) {
+            auto it = fv_effmask.find(q->resolved_fv_body);
+            if (it == fv_effmask.end()) {
+                err_out = cat("effects<", q->name, ">(): closure body was never called/analyzed (fail-closed)");
+                return { false, 0u };
+            }
+            is_pure_out = fv_impure.find(q->resolved_fv_body) == fv_impure.end() || !fv_impure.at(q->resolved_fv_body);
+            return { true, it->second };
+        }
+        if (!q->resolved_spec && q->resolved_sf && !q->types.empty()) {
+            auto matched = MatchEffectSpecs(q);
+            if (matched.empty()) {
+                err_out = cat("effects<", q->resolved_sf->qname, "<...>>(): no checked specialization matches generic arguments (fail-closed)");
+                return { false, 0u };
+            }
+            if (!q->resolved_spec) {
+                uint32_t m = 0u;
+                bool all_pure = true;
+                for (auto sp : matched) {
+                    m |= EffectsOf(sp);
+                    if (!IsPure(sp)) { all_pure = false; if (!blame_sp) blame_sp = sp; }
+                }
+                if (!blame_sp) blame_sp = matched[0];
+                is_pure_out = all_pure;
+                return { true, m };
+            }
+        }
+        if (q->resolved_spec) {
+            blame_sp = q->resolved_spec;
+            is_pure_out = IsPure(q->resolved_spec);
+            return { true, EffectsOf(q->resolved_spec) };
+        }
+        if (q->resolved_sf) {
+            if (!q->resolved_sf->isextern && q->resolved_sf->specs.empty()) {
+                err_out = cat("effects<", q->resolved_sf->qname, ">(): function has no checked specializations (fail-closed)");
+                return { false, 0u };
+            }
+            is_pure_out = IsPureFn(q->resolved_sf);
+            for (auto sp : q->resolved_sf->specs)
+                if (sp && !sp->isfunval) { blame_sp = sp; break; }
+            return { true, EffectsOfFn(q->resolved_sf) };
+        }
+        err_out = cat("effects<", q->name, ">(): unresolved function target");
+        return { false, 0u };
+    }
+
+    // Evaluates deferred `#requires`/`#assert`/`const assert` conditions containing `effects<F>()`.
+    void EvalDeferredEffectAsserts(bool trap_phase) {
         auto eval_q_mask = [&](ConstQuery *q, bool &is_pure_out, FnSpec *&blame_sp, string &err_out) -> pair<bool, uint32_t> {
-            blame_sp = nullptr;
-            if (q->resolved_fv_body) {
-                auto it = fv_effmask.find(q->resolved_fv_body);
-                if (it == fv_effmask.end()) {
-                    err_out = cat("effects<", q->name, ">(): closure body was never called/analyzed (fail-closed)");
-                    return { false, 0u };
-                }
-                is_pure_out = fv_impure.find(q->resolved_fv_body) == fv_impure.end() || !fv_impure.at(q->resolved_fv_body);
-                return { true, it->second };
-            }
-            if (!q->resolved_spec && q->resolved_sf && !q->types.empty()) {
-                auto matched = match_specs(q);
-                if (matched.empty()) {
-                    err_out = cat("effects<", q->resolved_sf->qname, "<...>>(): no checked specialization matches generic arguments (fail-closed)");
-                    return { false, 0u };
-                }
-                if (!q->resolved_spec) {
-                    uint32_t m = 0u;
-                    bool all_pure = true;
-                    for (auto sp : matched) {
-                        m |= EffectsOf(sp);
-                        if (!IsPure(sp)) { all_pure = false; if (!blame_sp) blame_sp = sp; }
-                    }
-                    if (!blame_sp) blame_sp = matched[0];
-                    is_pure_out = all_pure;
-                    return { true, m };
-                }
-            }
-            if (q->resolved_spec) {
-                blame_sp = q->resolved_spec;
-                is_pure_out = IsPure(q->resolved_spec);
-                return { true, EffectsOf(q->resolved_spec) };
-            }
-            if (q->resolved_sf) {
-                if (!q->resolved_sf->isextern && q->resolved_sf->specs.empty()) {
-                    err_out = cat("effects<", q->resolved_sf->qname, ">(): function has no checked specializations (fail-closed)");
-                    return { false, 0u };
-                }
-                is_pure_out = IsPureFn(q->resolved_sf);
-                for (auto sp : q->resolved_sf->specs)
-                    if (sp && !sp->isfunval) { blame_sp = sp; break; }
-                return { true, EffectsOfFn(q->resolved_sf) };
-            }
-            err_out = cat("effects<", q->name, ">(): unresolved function target");
-            return { false, 0u };
+            return EvalEffectQueryMask(q, is_pure_out, blame_sp, err_out);
         };
 
         auto eval_int = [&](Node *n, string &err_out, auto &&self) -> pair<bool, int64_t> {
@@ -886,7 +936,11 @@ struct Purity {
         }
     }
 
+    bool quiet = false;
+    unordered_set<FnSpec *> skip_specs;
+
     void Error(Line at, const string &msg) {
+        if (quiet) return;
         Diagnostic d;
         d.where = LocOf(at);
         d.message = msg;
@@ -956,7 +1010,7 @@ inline void Purity::RunSecretTaint() {
 }
 
 inline void Purity::CheckPostZ3SecretTraps() {
-    if (!has_any_secret || post_z3_secret_checked) return;
+    if (!has_any_secret || post_z3_secret_checked || secret_trap_specs.empty()) return;
     post_z3_secret_checked = true;
     SecretTaintChecker { ast, *this }.Run(true);
 }

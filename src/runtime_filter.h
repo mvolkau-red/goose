@@ -250,10 +250,6 @@ struct RuntimeExtIndex {
         auto is_mul_add = [](const RawUnit &u) {
             return u.text.find("gs_mul_add") != string::npos || u.text.find("GS_MUL_ADD") != string::npos;
         };
-        auto is_addc = [](const RawUnit &u) {
-            return u.text.find("GS_ADDC_") != string::npos || u.text.find("gs_add_carry") != string::npos ||
-                   u.text.find("gs_sub_borrow") != string::npos;
-        };
         auto is_tierb = [](const RawUnit &u) {
             return u.text.find("GS_SIMD_") != string::npos || u.text.find("GS_HAS_X86_TIERB") != string::npos ||
                    u.text.find("gs_v16_") != string::npos || u.text.find("gs_v32_") != string::npos ||
@@ -271,7 +267,11 @@ struct RuntimeExtIndex {
                    u.text.find("gs_ffi_bytes") != string::npos;
         };
         auto is_mulhi = [](const RawUnit &u) {
-            return u.text.find("gs_mul_hi") != string::npos || u.text.find("gs_mul_wide") != string::npos;
+            return u.text.find("gs_mul_hi") != string::npos || u.text.find("gs_mul_wide") != string::npos ||
+                   u.text.find("gs_rt_mul_hi") != string::npos || u.text.find("gs_rt_mul_wide") != string::npos ||
+                   u.text.find("gs_rt_add_carry") != string::npos || u.text.find("gs_rt_sub_borrow") != string::npos ||
+                   u.text.find("GS_ADDC_") != string::npos || u.text.find("gs_add_carry") != string::npos ||
+                   u.text.find("gs_sub_borrow") != string::npos;
         };
         auto is_bswap = [](const RawUnit &u) { return u.text.find("gs_byte_swap") != string::npos; };
         auto is_sqrt = [](const RawUnit &u) {
@@ -279,14 +279,14 @@ struct RuntimeExtIndex {
         };
 
         auto cluster_of = [&](const RawUnit &u) -> int {
-            if (u.text.find("GS_RUNTIME_OBJECT") != string::npos) return -2;
+            if (u.text.rfind("#ifdef GS_RUNTIME_OBJECT", 0) == 0 ||
+                u.text.rfind("#if defined(GS_RUNTIME_OBJECT)", 0) == 0) return -2;
             if (is_ffi(u)) return 1;
             if (is_sqrt(u)) return 2;
             if (is_mul_add(u)) return 3;
             if (is_libm(u)) return 4;
             if (is_mulhi(u)) return 5;
             if (is_match16(u)) return 6;
-            if (is_addc(u)) return 7;
             if (is_bswap(u)) return 8;
             if (is_tierb(u)) return 9;
             return 0;
