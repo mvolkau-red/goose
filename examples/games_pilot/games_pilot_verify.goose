@@ -234,7 +234,7 @@ fn verify_live_blackbox_p3() {
         // Continuous 98/2 Visual-VOPR audit across every frame (Panoptic + UV Reproj/Skew + Temporal Jitter + Rim Bleed + Replay)!
         render_gpu::unpack_gbuf(host_gbuf[..], w, gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..]);
         var vrep = gfork_opt::VisualReport {};
-        p3_ml::audit_p3_visual_frame(p3_fb[..], gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..], p3_st,
+        p3_ml::audit_p3_visual_frame(host_fb[..], p3_fb[..], gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..], p3_st,
                                      vts, vth, w, h, 909, fi, 1, vrep);
         if fi < 8 { dig_run1 = gfork_opt::visual_replay_digest_frame(dig_run1, p3_fb[..], p3_st.slot_map[..], w, h, vrep); }
         if vrep.max_temp_jitter_px > max_jit_px { max_jit_px = vrep.max_temp_jitter_px; }
@@ -272,7 +272,7 @@ fn verify_live_blackbox_p3() {
         let _ = p3_ml::p3_translate_stream_frame(host_fb[..], w, h, fi, ad_bank, p3_st, p3_fb[..], p3_matte[..]);
         render_gpu::unpack_gbuf(host_gbuf[..], w, gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..]);
         var r2 = gfork_opt::VisualReport {};
-        p3_ml::audit_p3_visual_frame(p3_fb[..], gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..], p3_st,
+        p3_ml::audit_p3_visual_frame(host_fb[..], p3_fb[..], gt_inst[..], gt_u8[..], gt_v8[..], fg_m[..], p3_st,
                                      vts2, vth, w, h, 909, fi, 1, r2);
         dig_run2 = gfork_opt::visual_replay_digest_frame(dig_run2, p3_fb[..], p3_st.slot_map[..], w, h, r2);
     }

@@ -1,4 +1,4 @@
-// SECTOR-09: Live Visual-VOPR Bug Hunter, Temporal Counterexample Shrinker & 13-Mutant Verification Gate
+// SECTOR-09: Live Visual-VOPR Bug Hunter, Temporal Counterexample Shrinker & 16-Mutant Verification Gate
 // (`examples/games_pilot/visual_vopr_pilot.goose`)
 //
 // Dogfoods `packages/gfork_opt/visual_vopr.goose` + `stdlib/sim.goose` directly on live GPU-rendered frames:
@@ -9,7 +9,7 @@
 //      Temporal Jitter/Wobble/Undulation (`I9`), Local Occlusion Edge-Bleed (`I10`), Replay Determinism (`I11`),
 //      & Nyquist Spectral Aliasing (`I12`)
 //   3. Shrinks the worst failing episode to the EXACT earliest failing frame + culprit bbox + actionable fix guidance!
-//   4. Runs a 13-Mutant Visual Red-Team Gate proving `visual_vopr` KILLS every failure mode (`0` survivors)!
+//   4. Runs a 16-Mutant Visual Red-Team Gate proving `visual_vopr` KILLS every failure mode (`0` survivors)!
 import std, time, os, gpu, sim, gfork_opt;
 import gfork_ui from "../../packages/gfork_ui";
 import gfork_gfx from "../../packages/gfork_gfx";
@@ -94,11 +94,12 @@ fn main() {
         var uv_rms_sum: f64 = 0.0; var uv_rms_max: f64 = 0.0;
         var jit_max: f64 = 0.0; var wob_max: f64 = 0.0; var und_max: f64 = 0.0;
         var ebleed_max: f64 = 0.0; var alias_max: f64 = -30.0;
+        var side_ecov_min: f64 = 1.0; var spill_max: f64 = 0.0; var spill_sum: f64 = 0.0;
         var worst_rho = 1.0;
         var worst_fi: i64 = -1;
         var worst_rep = gfork_opt::VisualReport {};
         var span_cnt: i64 = 0; var twist_cnt: i64 = 0; var far_cnt: i64 = 0; var slice_cnt: i64 = 0;
-        var reproj_cnt: i64 = 0; var jit_cnt: i64 = 0; var ebleed_cnt: i64 = 0;
+        var reproj_cnt: i64 = 0; var jit_cnt: i64 = 0; var ebleed_cnt: i64 = 0; var spill_cnt: i64 = 0;
 
         for fi in 0..n_eval {
             var p3_fi = fi;
@@ -131,7 +132,7 @@ fn main() {
             render_gpu::unpack_gbuf(host_gb[..], vw, gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..]);
 
             var rep = gfork_opt::VisualReport {};
-            p3_ml::audit_p3_visual_frame(p3_fb[..], gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..], p3_st,
+            p3_ml::audit_p3_visual_frame(host_fb[..], p3_fb[..], gt_inst[..], gt_u8[..], gt_v8[..], fg_mask[..], p3_st,
                                          ts, th, vw, vh, (909 + arm) as! u64, fi * stride_f, if arm < 3 { 0 } else { -1 }, rep);
             pq_sum += rep.pq; sq_sum += rep.sq; rq_sum += rep.rq;
             uv_rms_sum += rep.max_uv_rms;
@@ -141,6 +142,9 @@ fn main() {
             if rep.max_span_undul > und_max { und_max = rep.max_span_undul; }
             if rep.fg_edge_bleed_pct > ebleed_max { ebleed_max = rep.fg_edge_bleed_pct; }
             if rep.alias_ratio_db > alias_max { alias_max = rep.alias_ratio_db; }
+            if rep.min_side_edge_cov < side_ecov_min { side_ecov_min = rep.min_side_edge_cov; }
+            if rep.max_perim_spill_pct > spill_max { spill_max = rep.max_perim_spill_pct; }
+            spill_sum += rep.max_perim_spill_pct;
             for k in 0..rep.n_findings {
                 let c = rep.findings[k].code;
                 if c == gfork_opt::VDEF_SPAN_MERGE { span_cnt += 1; }
@@ -150,6 +154,7 @@ fn main() {
                 else if c == gfork_opt::VDEF_REPROJ_ERR { reproj_cnt += 1; }
                 else if c == gfork_opt::VDEF_TEMP_JITTER { jit_cnt += 1; }
                 else if c == gfork_opt::VDEF_EDGE_BLEED { ebleed_cnt += 1; }
+                else if c == gfork_opt::VDEF_CARRIER_SPILL { spill_cnt += 1; }
             }
             if rep.rho < worst_rho {
                 worst_rho = rep.rho;
@@ -162,9 +167,11 @@ fn main() {
         print(arm_names[arm], " PQ=", pq_sum / n_eval, " (SQ=", sq_sum / n_eval, " RQ=", rq_sum / n_eval, ")",
               " uv_rms_avg=", arm_uv_avg[arm], " uv_rms_max=", uv_rms_max,
               " jit_max=", jit_max, "px wob_max=", wob_max, "deg und_max=", und_max,
-              " ebleed_max=", ebleed_max, "% alias_max=", alias_max, "dB",
+              " ebleed_max=", ebleed_max, "% side_ecov_min=", side_ecov_min,
+              " spill_avg=", spill_sum / n_eval, "% spill_max=", spill_max, "% alias_max=", alias_max, "dB",
               " | spans=", span_cnt, " twists=", twist_cnt, " reproj=", reproj_cnt,
-              " jitter=", jit_cnt, " ebleed=", ebleed_cnt, " far_miss=", far_cnt, " slice=", slice_cnt);
+              " jitter=", jit_cnt, " ebleed=", ebleed_cnt, " spill=", spill_cnt,
+              " far_miss=", far_cnt, " slice=", slice_cnt);
         assert(alias_max <= th.max_alias_db);
         if worst_rep.n_findings > 0 {
             let wf = worst_rep.findings[0];
@@ -179,9 +186,9 @@ fn main() {
     assert(arm_uv_avg[0] < 0.135 && arm_uv_avg[1] < 0.06 && arm_uv_avg[2] < 0.175 && arm_uv_avg[3] < 0.12);
 
     // ========================================================================
-    // PART 2: 13-MUTANT LIVE GPU VISUAL RED-TEAM GATE + DETERMINISTIC REPLAY PROOF!
+    // PART 2: 16-MUTANT LIVE GPU VISUAL RED-TEAM GATE + DETERMINISTIC REPLAY PROOF!
     // ========================================================================
-    print("=== 13-MUTANT LIVE VISUAL RED-TEAM GATE + DETERMINISTIC REPLAY ===");
+    print("=== 16-MUTANT LIVE VISUAL RED-TEAM GATE + DETERMINISTIC REPLAY ===");
     var killed: i64 = 0;
     // Run TWO identical 12-frame Scene-3 episodes and verify bit-exact deterministic replay digest!
     var dig_runs: u64[2] = [0, 0];
@@ -397,6 +404,72 @@ fn main() {
     if vm13_k { killed += 1; }
     print("VM13_SPECTRAL_ALIAS killed=", vm13_k, " alias_ratio_db=", r13.alias_ratio_db);
 
-    print("VISUAL_VOPR_MUTANTS_KILLED=", killed, "/13 elapsed_s=", clock() - t0);
-    assert(killed == 13);
+    // VM14 (`I3b`): Single-Side 2-px Left-Edge Erosion Mutant (strip ONLY left 2-px boundary of active instance -> VDEF_EDGE_SLICE!)
+    copy_from<u16>(mut_slot[0..(vw * vh)], p3_st.slot_map[0..(vw * vh)]);
+    for y in 2..(vh - 2) {
+        let row = y * vw;
+        for x in 2..(vw - 2) {
+            let i = row + x;
+            let k = gt_inst[i];
+            if k > 0 && fg_mask[i] == 0 && (gt_inst[i - 1] != k || gt_inst[i - 2] != k) {
+                mut_slot[i] = 0;
+            }
+        }
+    }
+    var r14 = gfork_opt::VisualReport {};
+    let _ = gfork_opt::audit_visual_frame(p3_fb[..], gt_inst[..], mut_slot[..], fg_mask[..], vw, vh, 14, 1, th, r14);
+    var vm14_k = false;
+    for k in 0..r14.n_findings {
+        if r14.findings[k].code == gfork_opt::VDEF_EDGE_SLICE && r14.findings[k].bound == th.min_side_edge_cov { vm14_k = true; }
+    }
+    if vm14_k { killed += 1; }
+    print("VM14_SIDE_EDGE_SLICE killed=", vm14_k, " min_side_edge_cov=", r14.min_side_edge_cov);
+
+    // VM15 (`I8b`): Pillar-Occluded Bezel UV Lag Mutant (occlude right 35% of active instance + projective inward +0.22u shift -> isolates `I8b` with `oob_sq == 0`!)
+    var mut_fg15: u8[>..] = []; mut_fg15.resize(vw * vh, 0);
+    copy_from<u8>(mut_fg15[0..(vw * vh)], fg_mask[0..(vw * vh)]);
+    for s in 0..16 { slot_v[s] = 0; }
+    for si in 0..p3_ml::MAX_SLOTS {
+        if p3_st.slots[si].active && p3_st.slots[si].hg.valid && si + 1 < 16 {
+            let s_tag = si + 1;
+            slot_v[s_tag] = 1;
+            let hb = s_tag * 8;
+            for hi in 0..8 { slot_h[hb + hi] = p3_st.slots[si].hg.h[hi]; }
+            // Exact projective U translation `pu' = pu + 0.22`: stays in [0.22, 0.87] on visible `gu in [0, 0.65]` (`oob_sq == 0`)!
+            let d_u: f64 = 0.22;
+            slot_h[hb + 0] += d_u * slot_h[hb + 6];
+            slot_h[hb + 1] += d_u * slot_h[hb + 7];
+            slot_h[hb + 2] += d_u;
+        }
+    }
+    for i in 0..(vw * vh) {
+        if gt_inst[i] > 0 && gt_u8[i] > 165 { mut_fg15[i] = 1; } // pillar occludes right 35% (`gu_span < 0.80`)
+    }
+    var r15 = gfork_opt::VisualReport {};
+    let _ = gfork_opt::audit_uv_field_reprojection(gt_inst[..], gt_u8[..], gt_v8[..], p3_st.slot_map[..], mut_fg15[..],
+                                                   slot_h[..], slot_v[..], vw, vh, 15, 1, th, r15);
+    var vm15_k = false; for k in 0..r15.n_findings { if r15.findings[k].code == gfork_opt::VDEF_REPROJ_ERR { vm15_k = true; } }
+    if vm15_k { killed += 1; }
+    print("VM15_OCC_BEZEL_UV_LAG killed=", vm15_k, " max_uv_rms=", r15.max_uv_rms);
+
+    // VM16 (`I13`): Live Carrier-Chroma Perimeter Halo Mutant (restore raw glowing carrier along 1-px ad rim -> VDEF_CARRIER_SPILL!)
+    copy_from<u32>(mut_fb[0..(vw * vh)], p3_fb[0..(vw * vh)]);
+    for y in 2..(vh - 2) {
+        let row = y * vw;
+        for x in 2..(vw - 2) {
+            let i = row + x;
+            let k = gt_inst[i];
+            if k > 0 && fg_mask[i] == 0 && (gt_inst[i - 1] != k || gt_inst[i + 1] != k || gt_inst[i - vw] != k || gt_inst[i + vw] != k) {
+                mut_fb[i] = host_fb[i];
+            }
+        }
+    }
+    var r16 = gfork_opt::VisualReport {};
+    let _ = gfork_opt::audit_carrier_spill(host_fb[..], mut_fb[..], gt_inst[..], fg_mask[..], vw, vh, 16, 1, th, r16);
+    var vm16_k = false; for k in 0..r16.n_findings { if r16.findings[k].code == gfork_opt::VDEF_CARRIER_SPILL { vm16_k = true; } }
+    if vm16_k { killed += 1; }
+    print("VM16_CARRIER_SPILL killed=", vm16_k, " max_perim_spill_pct=", r16.max_perim_spill_pct);
+
+    print("VISUAL_VOPR_MUTANTS_KILLED=", killed, "/16 elapsed_s=", clock() - t0);
+    assert(killed == 16);
 }

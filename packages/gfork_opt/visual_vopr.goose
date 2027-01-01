@@ -11,7 +11,7 @@
 //      Edge-Angle Rotational Wobble, & Diagonal Span Breathing/Undulation)
 //   5. Local Occlusion-Boundary Rim Bleed + Deterministic Replay Digest (`VDEF_EDGE_BLEED`, `VDEF_REPLAY_DRIFT`)
 //   6. Structured Root-Cause Blame & Actionable Fix-Guidance (`VisualFinding` + `visual_fix_guidance`)
-//   7. Compact <= 4 KiB Agentic JSON Packet (`gfork.visual_vopr.v1`) & 15-Mutant Pure-CPU Self-Test
+//   7. Compact <= 4 KiB Agentic JSON Packet (`gfork.visual_vopr.v1`) & 20-Mutant Pure-CPU Self-Test
 //
 // Usable across 3D games, `#gpu::kernel` shaders, real-time CV/AR overlays, and 2D/Web/WASM UIs!
 namespace gfork_opt;
@@ -110,23 +110,25 @@ const VDEF_PERCEPT:      i64 = 8;  // I7: APCA contrast glare/collapse, CVD clas
 const VDEF_REPROJ_ERR:   i64 = 9;  // I8: Corner/UV reprojection error, triangle collapse, or perspective skew
 const VDEF_TEMP_JITTER:  i64 = 10; // I9: Frame-to-frame corner shaking, edge wobble, or span undulation
 const VDEF_EDGE_BLEED:   i64 = 11; // I10: Local occlusion-boundary rim bleed (FG pixels within 2px of ad edge)
-const VDEF_REPLAY_DRIFT: i64 = 12; // I11: Non-deterministic replay digest mismatch across identical runs
-const VDEF_ALIAS_BAND:   i64 = 13; // I12: High-frequency Nyquist spectral aliasing inversion (`db[0] - db[1] > max_alias_db`)
+const VDEF_REPLAY_DRIFT:  i64 = 12; // I11: Non-deterministic replay digest mismatch across identical runs
+const VDEF_ALIAS_BAND:    i64 = 13; // I12: High-frequency Nyquist spectral aliasing inversion (`db[0] - db[1] > max_alias_db`)
+const VDEF_CARRIER_SPILL: i64 = 14; // I13: Residual unreplaced carrier-chroma halo/sliver on 2-px ad perimeter
 
 pure fn visual_defect_name(code: i64) -> const u8[:] {
-    if code == VDEF_INST_UNDER   { return "INST_UNDERCOV(I1)"; }
-    if code == VDEF_SPAN_MERGE   { return "SPAN_MERGE(I2)"; }
-    if code == VDEF_FRAG_SPLIT   { return "FRAG_SPLIT(I2b)"; }
-    if code == VDEF_EDGE_SLICE   { return "EDGE_SLICE(I3)"; }
-    if code == VDEF_QUAD_TWIST   { return "QUAD_TWIST(I4/I5)"; }
-    if code == VDEF_FAR_MISS     { return "FAR_MISS(I6)"; }
-    if code == VDEF_FG_BLEED     { return "FG_BLEED"; }
-    if code == VDEF_PERCEPT      { return "PERCEPT_POLISH(I7)"; }
-    if code == VDEF_REPROJ_ERR   { return "REPROJ_SKEW(I8)"; }
-    if code == VDEF_TEMP_JITTER  { return "TEMP_JITTER(I9)"; }
-    if code == VDEF_EDGE_BLEED   { return "EDGE_BLEED(I10)"; }
-    if code == VDEF_REPLAY_DRIFT { return "REPLAY_DRIFT(I11)"; }
-    if code == VDEF_ALIAS_BAND   { return "SPECTRAL_ALIAS(I12)"; }
+    if code == VDEF_INST_UNDER    { return "INST_UNDERCOV(I1)"; }
+    if code == VDEF_SPAN_MERGE    { return "SPAN_MERGE(I2)"; }
+    if code == VDEF_FRAG_SPLIT    { return "FRAG_SPLIT(I2b)"; }
+    if code == VDEF_EDGE_SLICE    { return "EDGE_SLICE(I3)"; }
+    if code == VDEF_QUAD_TWIST    { return "QUAD_TWIST(I4/I5)"; }
+    if code == VDEF_FAR_MISS      { return "FAR_MISS(I6)"; }
+    if code == VDEF_FG_BLEED      { return "FG_BLEED"; }
+    if code == VDEF_PERCEPT       { return "PERCEPT_POLISH(I7)"; }
+    if code == VDEF_REPROJ_ERR    { return "REPROJ_SKEW(I8)"; }
+    if code == VDEF_TEMP_JITTER   { return "TEMP_JITTER(I9)"; }
+    if code == VDEF_EDGE_BLEED    { return "EDGE_BLEED(I10)"; }
+    if code == VDEF_REPLAY_DRIFT  { return "REPLAY_DRIFT(I11)"; }
+    if code == VDEF_ALIAS_BAND    { return "SPECTRAL_ALIAS(I12)"; }
+    if code == VDEF_CARRIER_SPILL { return "CARRIER_SPILL(I13)"; }
     return "NONE";
 }
 
@@ -170,6 +172,9 @@ pure fn visual_fix_guidance(code: i64) -> const u8[:] {
     if code == VDEF_ALIAS_BAND {
         return "Apply ray-cone pixel-footprint band-limiting and Toksvig normal-variance-to-roughness filtering to suppress Nyquist shimmer.";
     }
+    if code == VDEF_CARRIER_SPILL {
+        return "Eliminate glowing carrier-chroma rim halos/slivers via +0.5 pixel centers, carrier-gated UV pad, pure-carrier guard, and opponent chroma despill.";
+    }
     return "All visual, topological, geometric, temporal, and perceptual invariants passed.";
 }
 
@@ -190,20 +195,22 @@ struct VisualThresholds {
     min_purity:         f64 = 0.90,  // I2: single slot must belong >=90% to 1 instance (blocks spanning!)
     max_span_share:     f64 = 0.08,  // I2: secondary instance share inside 1 slot <= 8%
     min_cohesion:       f64 = 0.80,  // I2b: >=80% of an instance's hits must come from 1 slot
-    min_edge_cov:       f64 = 0.58,  // I3: 2-px inner boundary completeness floor
-    max_fg_bleed:       f64 = 0.05,  // % of global FG pixels overwritten (0.05%)
-    max_fg_edge_bleed:  f64 = 2.50,  // I10: % of occlusion-boundary FG pixels (within 2px of ad) overwritten!
-    max_ad_lc:          f64 = 72.0,  // I7: maximum polite ad contrast (dm-style cinema ceiling; no neon glare!)
-    max_clutter:        f64 = 0.14,  // I7: background feature-congestion ceiling
-    max_uv_roundtrip:   f64 = 0.015, // I8: max |H*q_k - uv_k| homography corner round-trip residual
-    min_corner_sin:     f64 = 0.24,  // I8: sin(interior angle) >= 0.24 (~14..166 deg; catches triangle collapse!)
-    max_persp_ratio:    f64 = 28.0,  // I8: max/min corner Jacobian det(J) ratio (catches extreme warp skew!)
-    max_corner_err_px:  f64 = 8.0,   // I8: max corner reprojection error vs GT quad (px)
-    max_uv_rms:         f64 = 0.085, // I8: max per-instance RMS UV reprojection error vs GT UV field
-    max_temp_jitter_px: f64 = 3.5,   // I9: max non-rigid 2nd-order corner acceleration / reversal jitter (px)
-    max_ang_wobble_deg: f64 = 5.5,   // I9: max 2nd-order edge-angle rotational wobble (deg)
-    max_span_undul:     f64 = 0.06,  // I9: max 2nd-order diagonal-span breathing/undulation ratio
-    max_alias_db:       f64 = 2.5,   // I12: max Nyquist octave-0 minus octave-1 spectral inversion (dB)
+    min_edge_cov:        f64 = 0.58,  // I3: 2-px inner boundary completeness floor
+    min_side_edge_cov:   f64 = 0.55,  // I3b: worst individual side (L/R/T/B) 1-px inner boundary completeness floor
+    max_fg_bleed:        f64 = 0.05,  // % of global FG pixels overwritten (0.05%)
+    max_fg_edge_bleed:   f64 = 2.50,  // I10: % of occlusion-boundary FG pixels (within 2px of ad) overwritten!
+    max_ad_lc:           f64 = 72.0,  // I7: maximum polite ad contrast (dm-style cinema ceiling; no neon glare!)
+    max_clutter:         f64 = 0.14,  // I7: background feature-congestion ceiling
+    max_uv_roundtrip:    f64 = 0.015, // I8: max |H*q_k - uv_k| homography corner round-trip residual
+    min_corner_sin:      f64 = 0.24,  // I8: sin(interior angle) >= 0.24 (~14..166 deg; catches triangle collapse!)
+    max_persp_ratio:     f64 = 28.0,  // I8: max/min corner Jacobian det(J) ratio (catches extreme warp skew!)
+    max_corner_err_px:   f64 = 8.0,   // I8: max corner reprojection error vs GT quad (px)
+    max_uv_rms:          f64 = 0.085, // I8: max per-instance RMS UV reprojection error vs GT UV field
+    max_temp_jitter_px:  f64 = 3.5,   // I9: max non-rigid 2nd-order corner acceleration / reversal jitter (px)
+    max_ang_wobble_deg:  f64 = 5.5,   // I9: max 2nd-order edge-angle rotational wobble (deg)
+    max_span_undul:      f64 = 0.06,  // I9: max 2nd-order diagonal-span breathing/undulation ratio
+    max_alias_db:        f64 = 2.5,   // I12: max Nyquist octave-0 minus octave-1 spectral inversion (dB)
+    max_perim_spill_pct: f64 = 8.0,   // I13: max % of 2-px ad perimeter pixels retaining raw carrier chroma spill
 }
 
 // Phase-invariant 4-octave dyadic Haar power + slope-band + 2x2 structure-tensor anisotropy spectrum (`0` FFT, `0` allocs!)
@@ -232,9 +239,11 @@ struct VisualReport {
     min_slot_purity:     f64 = 1.0,
     max_span_share:      f64 = 0.0,
     min_edge_cov:        f64 = 1.0,
+    min_side_edge_cov:   f64 = 1.0,
     far_misses:          i64 = 0,
     fg_bleed_pct:        f64 = 0.0,
     fg_edge_bleed_pct:   f64 = 0.0,
+    max_perim_spill_pct: f64 = 0.0,
     // Projective Reprojection & Temporal Stability Diagnostics (`I8/I9`)
     max_corner_err_px:   f64 = 0.0,
     max_uv_rms:          f64 = 0.0,
@@ -590,10 +599,13 @@ fn audit_uv_field_reprojection(gt_inst: const u16[:], gt_u8: const u8[:], gt_v8:
     var s_pv:  f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
     var s_pv2: f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
     var s_gvpv: f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
-    var err_dir: f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
-    var err_mir: f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
-    var oob_sq:  f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
-    var cnt_k:   i64[VIS_MAX_INST] = [0; VIS_MAX_INST];
+    var err_u_dir:  f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
+    var err_u_mir:  f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
+    var err_v_dir:  f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
+    var bdr_u_sq:   f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
+    var bdr_u_cnt:  i64[VIS_MAX_INST] = [0; VIS_MAX_INST];
+    var oob_sq:     f64[VIS_MAX_INST] = [0.0; VIS_MAX_INST];
+    var cnt_k:      i64[VIS_MAX_INST] = [0; VIS_MAX_INST];
     var y: i64 = 2;
     while y < h - 2 {
         let row = y * w;
@@ -627,8 +639,15 @@ fn audit_uv_field_reprojection(gt_inst: const u16[:], gt_u8: const u8[:], gt_v8:
                     s_gu[k] += gu; s_gu2[k] += gu * gu; s_pu[k] += pu; s_pu2[k] += pu * pu; s_gupu[k] += gu * pu;
                     s_gv[k] += gv; s_gv2[k] += gv * gv; s_pv[k] += pv; s_pv2[k] += pv * pv; s_gvpv[k] += gv * pv;
                     let du = pu - gu; let dum = pu - (1.0 - gu); let dv = pv - gv;
-                    err_dir[k] += du * du + dv * dv;
-                    err_mir[k] += dum * dum + dv * dv;
+                    err_u_dir[k] += du * du;
+                    err_u_mir[k] += dum * dum;
+                    err_v_dir[k] += dv * dv;
+                    // Visible-bezel UV anchor (`I8b`): catches pillar-occluded left/right edge lag even when `u_span < 0.80`!
+                    if gu <= 0.06 || gu >= 0.94 {
+                        let bd = min(abs(du), abs(dum));
+                        bdr_u_sq[k] += bd * bd;
+                        bdr_u_cnt[k] += 1;
+                    }
                     let ou = if pu < -0.04 { -0.04 - pu } else if pu > 1.04 { pu - 1.04 } else { 0.0 };
                     let ov = if pv < -0.04 { -0.04 - pv } else if pv > 1.04 { pv - 1.04 } else { 0.0 };
                     oob_sq[k] += ou * ou + ov * ov;
@@ -658,11 +677,24 @@ fn audit_uv_field_reprojection(gt_inst: const u16[:], gt_u8: const u8[:], gt_v8:
         var rms = sqrt((rss_u + rss_v + oob_sq[k]) / (nf * 2.0));
         // Reject 90-degree rotation or vertical flip (`a_v <= 0.35` or `|a_u| <= 0.35`)
         if abs(a_u) < 0.35 || a_v < 0.35 { rms = max(rms, 0.50); }
-        // On fully visible uncropped surfaces, also enforce direct/mirror-X full-extent match!
-        if (gu_max[k] - gu_min[k]) >= 0.80 && (gv_max[k] - gv_min[k]) >= 0.78 {
-            let full_rms = min(sqrt(err_dir[k] / (nf * 2.0)), sqrt(err_mir[k] / (nf * 2.0)));
-            // Allow 0.04 bezel margin on full-extent check
+        // `I8b` Decoupled U/V Direct Match + Visible-Bezel Anchor (2D-RMS scale-consistent; catches pillar-occluded lag!):
+        let full_u = (gu_max[k] - gu_min[k]) >= 0.80;
+        let full_v = (gv_max[k] - gv_min[k]) >= 0.78;
+        if full_u && full_v {
+            let full_rms = min(sqrt((err_u_dir[k] + err_v_dir[k]) / (nf * 2.0)),
+                               sqrt((err_u_mir[k] + err_v_dir[k]) / (nf * 2.0)));
             rms = max(rms, max(0.0, full_rms - 0.04));
+        } else {
+            if full_v {
+                rms = max(rms, max(0.0, sqrt(err_v_dir[k] / (nf * 2.0)) - 0.04));
+            }
+            if full_u {
+                let u_full = min(sqrt(err_u_dir[k] / (nf * 2.0)), sqrt(err_u_mir[k] / (nf * 2.0)));
+                rms = max(rms, max(0.0, u_full - 0.04));
+            } else if bdr_u_cnt[k] >= 8 {
+                // Even when a pillar occludes the opposite side, any visible bezel edge (`gu <= 0.06` or `>= 0.94`) must anchor!
+                rms = max(rms, max(0.0, sqrt(bdr_u_sq[k] / bdr_u_cnt[k]) - 0.065));
+            }
         }
         if rms > rep.max_uv_rms { rep.max_uv_rms = rms; }
         if rms > th.max_uv_rms {
@@ -866,6 +898,8 @@ fn visual_replay_digest_frame(prev_hash: u64, rgba: const u32[:], pred_slot: con
     acc = vis_fnv_mix_f64(acc, rep.max_temp_jitter_px);
     acc = vis_fnv_mix_f64(acc, rep.max_ang_wobble_deg);
     acc = vis_fnv_mix_f64(acc, rep.max_span_undul);
+    acc = vis_fnv_mix_f64(acc, rep.min_side_edge_cov);
+    acc = vis_fnv_mix_f64(acc, rep.max_perim_spill_pct);
     return acc;
 }
 
@@ -1092,6 +1126,44 @@ fn audit_visual_frame(rgba: const u32[:], gt_inst: const u16[:], pred_slot: cons
                 });
             }
         }
+
+        // `I3b`: Bbox-Bounded Stride-1 Per-Side 4-Edge Completeness (`L/R/T/B` individually, `<0.1 ms`!)
+        // Catches single-edge 1-px halos or 30-px left/right slivers hidden by 4-side aggregate averaging!
+        if has_gt && has_pred && area_px >= 120 && ibx0[k] <= ibx1[k] {
+            let ku = k as! u16;
+            let sx0 = max(1, ibx0[k] - 2);
+            let sx1 = min(w - 2, ibx1[k] + 2);
+            let sy0 = max(1, iby0[k] - 2);
+            let sy1 = min(h - 2, iby1[k] + 2);
+            var side_tot: i64[4] = [0; 4];
+            var side_hit: i64[4] = [0; 4];
+            for yy in sy0..(sy1 + 1) {
+                let rr = yy * w;
+                for xx in sx0..(sx1 + 1) {
+                    let idx = rr + xx;
+                    if gt_inst[idx] != ku { continue; }
+                    if has_fg && fg_mask[idx] != 0 { continue; }
+                    let hit = pred_slot[idx] > 0;
+                    if gt_inst[idx - 1] != ku { side_tot[0] += 1; if hit { side_hit[0] += 1; } }
+                    if gt_inst[idx + 1] != ku { side_tot[1] += 1; if hit { side_hit[1] += 1; } }
+                    if gt_inst[idx - w] != ku { side_tot[2] += 1; if hit { side_hit[2] += 1; } }
+                    if gt_inst[idx + w] != ku { side_tot[3] += 1; if hit { side_hit[3] += 1; } }
+                }
+            }
+            for sd in 0..4 {
+                if side_tot[sd] < 12 { continue; }
+                let scov = (side_hit[sd] * 1.0) / side_tot[sd];
+                if scov < rep.min_side_edge_cov { rep.min_side_edge_cov = scov; }
+                if scov < th.min_side_edge_cov {
+                    rho = min(rho, scov - th.min_side_edge_cov);
+                    push_vis_finding(rep, VisualFinding {
+                        code: VDEF_EDGE_SLICE, inst_id: k, slot_id: best_s, seed: seed, frame: frame,
+                        measured: scov, bound: th.min_side_edge_cov,
+                        bbox: [ibx0[k], iby0[k], ibx1[k], iby1[k]], ..
+                    });
+                }
+            }
+        }
     }
 
     // 3. Per-Slot 1:1 Purity / Anti-Spanning Check (`I2`) + Worst-Slot Exterior-Ring Perceptual APCA (`I7`)!
@@ -1287,6 +1359,109 @@ fn audit_spectral_aliasing(rgba: const u32[:], w: i64, h: i64, seed: u64, frame:
 }
 
 // ============================================================================
+// 3C. Carrier-Hue-Agnostic Residual Perimeter Spill Detector (`I13`, `<0.15 ms`, 0 Heap Allocs!)
+//     Projects rendered `p3_fb` opponent chroma onto `raw_fb` carrier chroma along the 2-px perimeter of
+//     every visible `gt_inst` surface (`fg_mask == 0`). Catches glowing cyan/magenta 1-2px halos & raw slivers!
+// ============================================================================
+fn audit_carrier_spill(raw_fb: const u32[:], p3_fb: const u32[:],
+                       gt_inst: const u16[:], fg_mask: const u8[:],
+                       w: i64, h: i64, seed: u64, frame: i64,
+                       th: const VisualThresholds&, rep: VisualReport&) -> f64 {
+    if w < 8 || h < 8 || w > 65536 || h > 65536 ||
+       raw_fb.len / w < h || p3_fb.len / w < h || gt_inst.len / w < h {
+        rep.rho = min(rep.rho, -1.0);
+        return -1.0;
+    }
+    let has_fg = fg_mask.len / w >= h;
+    var ibx0: i64[VIS_MAX_INST] = [100000; VIS_MAX_INST];
+    var iby0: i64[VIS_MAX_INST] = [100000; VIS_MAX_INST];
+    var ibx1: i64[VIS_MAX_INST] = [-1; VIS_MAX_INST];
+    var iby1: i64[VIS_MAX_INST] = [-1; VIS_MAX_INST];
+    if rep.vis_inst_cnt > 0 {
+        for k in 1..VIS_MAX_INST {
+            ibx0[k] = rep.inst_bbox[k * 4 + 0];
+            iby0[k] = rep.inst_bbox[k * 4 + 1];
+            ibx1[k] = rep.inst_bbox[k * 4 + 2];
+            iby1[k] = rep.inst_bbox[k * 4 + 3];
+        }
+    } else {
+        var y: i64 = 2;
+        while y < h - 2 {
+            let row = y * w;
+            var x: i64 = 2;
+            while x < w - 2 {
+                let i = row + x;
+                if !(has_fg && fg_mask[i] != 0) {
+                    let k: i64 = gt_inst[i];
+                    if k > 0 && k < VIS_MAX_INST {
+                        if x < ibx0[k] { ibx0[k] = x; }
+                        if y < iby0[k] { iby0[k] = y; }
+                        if x > ibx1[k] { ibx1[k] = x; }
+                        if y > iby1[k] { iby1[k] = y; }
+                    }
+                }
+                x += 2;
+            }
+            y += 2;
+        }
+    }
+
+    var min_r = 1.0;
+    for k in 1..VIS_MAX_INST {
+        if ibx1[k] < 2 || iby1[k] < 2 || ibx0[k] > ibx1[k] || iby0[k] > iby1[k] { continue; }
+        let ku = k as! u16;
+        let sx0 = max(2, ibx0[k] - 2);
+        let sx1 = min(w - 3, ibx1[k] + 2);
+        let sy0 = max(2, iby0[k] - 2);
+        let sy1 = min(h - 3, iby1[k] + 2);
+        var perim_tot: i64 = 0;
+        var perim_spill: i64 = 0;
+        for y in sy0..(sy1 + 1) {
+            let row = y * w;
+            for x in sx0..(sx1 + 1) {
+                let i = row + x;
+                if gt_inst[i] != ku { continue; }
+                if has_fg && fg_mask[i] != 0 { continue; }
+                let is_p = gt_inst[i - 1] != ku || gt_inst[i + 1] != ku
+                        || gt_inst[i - w] != ku || gt_inst[i + w] != ku
+                        || gt_inst[i - 2] != ku || gt_inst[i + 2] != ku
+                        || gt_inst[i - 2 * w] != ku || gt_inst[i + 2 * w] != ku;
+                if !is_p { continue; }
+                let pr = raw_fb[i];
+                let rr = vis_bgra_r(pr); let rg = vis_bgra_g(pr); let rb = vis_bgra_b(pr);
+                let ry = 0.299 * rr + 0.587 * rg + 0.114 * rb;
+                let cr_r = rr - ry; let cr_g = rg - ry; let cr_b = rb - ry;
+                let n2 = cr_r * cr_r + cr_g * cr_g + cr_b * cr_b;
+                if n2 < 0.0064 { continue; } // Skip already-neutral/fogged non-carrier raw pixels
+                perim_tot += 1;
+                let pp = p3_fb[i];
+                let qr = vis_bgra_r(pp); let qg = vis_bgra_g(pp); let qb = vis_bgra_b(pp);
+                let qy = 0.299 * qr + 0.587 * qg + 0.114 * qb;
+                let dot_c = (qr - qy) * cr_r + (qg - qy) * cr_g + (qb - qy) * cr_b;
+                // Algebraically equivalent to `(dot_c / n2) > 0.38 && (dot_c / sqrt(n2)) > 0.055` with 0 sqrt & 0 div!
+                if dot_c > 0.38 * n2 && dot_c * dot_c > 0.003025 * n2 {
+                    perim_spill += 1;
+                }
+            }
+        }
+        if perim_tot >= 16 {
+            let sp_pct = (perim_spill * 100.0) / perim_tot;
+            if sp_pct > rep.max_perim_spill_pct { rep.max_perim_spill_pct = sp_pct; }
+            if sp_pct > th.max_perim_spill_pct {
+                min_r = min(min_r, (th.max_perim_spill_pct - sp_pct) * 0.02);
+                push_vis_finding(rep, VisualFinding {
+                    code: VDEF_CARRIER_SPILL, inst_id: k, slot_id: rep.inst_best_slot[k],
+                    seed: seed, frame: frame, measured: sp_pct, bound: th.max_perim_spill_pct,
+                    bbox: [ibx0[k], iby0[k], ibx1[k], iby1[k]], ..
+                });
+            }
+        }
+    }
+    rep.rho = min(rep.rho, min_r);
+    return min_r;
+}
+
+// ============================================================================
 // 4. Compact <= 4 KiB Agentic Verification Packet (`gfork.visual_vopr.v1`, mirrors `gfork.review.v1`)
 //    Zero-token-waste structured findings + culprit bbox + deterministic fix guidance!
 // ============================================================================
@@ -1317,6 +1492,8 @@ fn format_agent_packet(rep: const VisualReport&) -> u8[>..] {
     out.append(",\"span_undul\":"); vis_append_f2(out, rep.max_span_undul);
     out.append(",\"ad_ext_apca\":"); vis_append_f2(out, rep.ad_ext_apca);
     out.append(",\"alias_db\":"); vis_append_f2(out, rep.alias_ratio_db);
+    out.append(",\"side_ecov\":"); vis_append_f2(out, rep.min_side_edge_cov);
+    out.append(",\"perim_spill\":"); vis_append_f2(out, rep.max_perim_spill_pct);
     out.append(",\"replay_hash\":"); out.append(str(rep.replay_hash)[..]);
     out.append(",\"findings\":[");
     var omitted: i64 = 0;
@@ -1417,9 +1594,9 @@ fn audit_dom_nodes(boxes: const DomColorBox[:], seed: u64, frame: i64, rep: Visu
 }
 
 // ============================================================================
-// 5. Pure-CPU 17-Mutant Visual Oracle Self-Test (< 4 ms, 0 GPU, CP-218 & WASM-Ready!)
+// 5. Pure-CPU 20-Mutant Visual Oracle Self-Test (< 4 ms, 0 GPU, CP-218 & WASM-Ready!)
 //    Proves `visual_vopr` passes clean frames (incl. mirror-X, smooth pan, rigid strafe reversal) and KILLS
-//    ALL 17 defect families on a synthetic 64x64 scene (VM1..VM16 + VM17 `audit_dom_nodes`).
+//    ALL 20 defect families on a synthetic 64x64 scene (VM1..VM16 + VM17 `audit_dom_nodes` + VM18..VM20 `I3b/I8b/I13`).
 // ============================================================================
 fn visual_vopr_self_test() -> bool {
     let w: i64 = 64; let h: i64 = 64; let n = w * h;
@@ -1671,7 +1848,7 @@ fn visual_vopr_self_test() -> bool {
     let pkt = format_agent_packet(rep);
     if !(pkt.len > 32 && pkt.len <= 4096) { return false; }
 
-    // VM6 (`53C-GOOSE-WRIGHT`): Zero-pixel `audit_dom_nodes` clean pass + low-contrast/CVD fail!
+    // VM17 (`53C-GOOSE-WRIGHT`): Zero-pixel `audit_dom_nodes` clean pass + low-contrast/CVD fail!
     let good_dom: DomColorBox[1] = [DomColorBox {
         fg_r: 0.97, fg_g: 0.98, fg_b: 0.99, bg_r: 0.06, bg_g: 0.09, bg_b: 0.16,
         font_px: 16, node_id: 1, bbox: [10, 10, 120, 40],
@@ -1691,5 +1868,46 @@ fn visual_vopr_self_test() -> bool {
     }];
     if !(audit_dom_nodes(nan_dom[..], 9, 2, dom_rep) < 0.0 && dom_rep.n_findings == 1) { return false; }
     let dpkt = format_agent_packet(dom_rep);
-    return dpkt.len > 32 && dpkt.len <= 4096;
+    if !(dpkt.len > 32 && dpkt.len <= 4096) { return false; }
+
+    // VM18 (`I3b`): Single-Side 1-px Edge Erosion Mutant (strip ONLY left 1-px column of inst 1 -> kills aggregate blindness!)
+    for i in 0..n { m_pred[i] = pred[i]; }
+    for y in 12..28 { m_pred[y * w + 8] = 0; }
+    rep = VisualReport {};
+    let _ = audit_visual_frame(rgba[..], gt[..], m_pred[..], fg[..], w, h, 18, 18, th, rep);
+    var k18 = false;
+    for i in 0..rep.n_findings {
+        if rep.findings[i].code == VDEF_EDGE_SLICE && rep.findings[i].bound == th.min_side_edge_cov { k18 = true; }
+    }
+    if !(k18 && rep.min_side_edge_cov < 0.05) { return false; }
+
+    // VM19 (`I8b`): Pillar-Occluded Left-Bezel UV Shift Mutant (`u_span < 0.80` + inward +4-px shift on slot 1 ONLY -> `oob_sq == 0`, `rss_u == 0`, slot 2 clean -> 100% isolated `I8b`!)
+    var occ_fg: u8[>..] = []; occ_fg.resize(n, 0);
+    for y in 12..28 { for x in 19..24 { occ_fg[y * w + x] = 1; } } // pillar occludes right 31% of inst 1 (`gu_span = 0.69 < 0.80`!)
+    var sh_lag = sh;
+    sh_lag[8 + 2] = -4.0 / 16.0; // pu = gu + 0.25 in [0.25, 0.94] -> strictly in-bounds (`oob_sq == 0`), isolates `bdr_u_sq`!
+    rep = VisualReport {};
+    let _ = audit_uv_field_reprojection(gt[..], gtu[..], gtv[..], pred[..], occ_fg[..], sh_lag[..], sv[..], w, h, 19, 19, th, rep);
+    if !(rep.n_findings == 1 && rep.findings[0].code == VDEF_REPROJ_ERR && rep.findings[0].inst_id == 1) { return false; }
+
+    // VM20 (`I13`): Residual Carrier-Chroma Perimeter Halo Mutant (clean neutral ad passes; 1-px raw cyan halo -> `VDEF_CARRIER_SPILL`!)
+    var raw_c: u32[>..] = []; raw_c.resize(n, 0xFF181C20);
+    var p3_ok: u32[>..] = []; p3_ok.resize(n, 0xFF181C20);
+    var p3_hl: u32[>..] = []; p3_hl.resize(n, 0xFF181C20);
+    for y in 12..28 {
+        for x in 8..24 {
+            let i = y * w + x;
+            raw_c[i] = 0xFF28C8DC; // bright cyan carrier
+            p3_ok[i] = 0xFF34383C; // clean despilled slate ad
+            p3_hl[i] = if x == 8 || x == 23 || y == 12 || y == 27 { 0xFF28C8DC } else { 0xFF34383C };
+        }
+    }
+    rep = VisualReport {};
+    let _ = audit_carrier_spill(raw_c[..], p3_ok[..], gt[..], fg[..], w, h, 20, 19, th, rep);
+    if !(rep.max_perim_spill_pct < 1.0 && rep.n_findings == 0) { return false; }
+    rep = VisualReport {};
+    let _ = audit_carrier_spill(raw_c[..], p3_hl[..], gt[..], fg[..], w, h, 20, 20, th, rep);
+    var k20 = false;
+    for i in 0..rep.n_findings { if rep.findings[i].code == VDEF_CARRIER_SPILL { k20 = true; } }
+    return k20 && rep.max_perim_spill_pct > 25.0;
 }

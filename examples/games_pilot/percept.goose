@@ -90,21 +90,9 @@ pure fn oklab_to_rgb(lab: const OkLab&) -> f64, f64, f64 {
     return lin_to_srgb(lr), lin_to_srgb(lg), lin_to_srgb(lb);
 }
 
-// Machado (2009) severe deuteranopia simulation -> OKLab perceptual distance `Delta-E` (`dm-style` target >= 0.085!)
-pure fn machado_deuteranopia_de(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 {
-    let lr1 = srgb_to_lin(r1); let lg1 = srgb_to_lin(g1); let lb1 = srgb_to_lin(b1);
-    let lr2 = srgb_to_lin(r2); let lg2 = srgb_to_lin(g2); let lb2 = srgb_to_lin(b2);
-    let dr1 = lin_to_srgb(0.367322 * lr1 + 0.860646 * lg1 - 0.227968 * lb1);
-    let dg1 = lin_to_srgb(0.280085 * lr1 + 0.672501 * lg1 + 0.047413 * lb1);
-    let db1 = lin_to_srgb(-0.011820 * lr1 + 0.042940 * lg1 + 0.968881 * lb1);
-    let dr2 = lin_to_srgb(0.367322 * lr2 + 0.860646 * lg2 - 0.227968 * lb2);
-    let dg2 = lin_to_srgb(0.280085 * lr2 + 0.672501 * lg2 + 0.047413 * lb2);
-    let db2 = lin_to_srgb(-0.011820 * lr2 + 0.042940 * lg2 + 0.968881 * lb2);
-    let o1 = rgb_to_oklab(dr1, dg1, db1);
-    let o2 = rgb_to_oklab(dr2, dg2, db2);
-    let dl = o1.l - o2.l; let da = o1.a - o2.a; let db = o1.b - o2.b;
-    return sqrt(dl * dl + da * da + db * db);
-}
+// Machado (2009) severe deuteranopia simulation -> OKLab perceptual distance `Delta-E` (delegates to canonical `gfork_opt`!)
+pure fn machado_deuteranopia_de(r1: f64, g1: f64, b1: f64, r2: f64, g2: f64, b2: f64) -> f64 =
+    gfork_opt::vis_machado_deuteranopia_de(r1, g1, b1, r2, g2, b2);
 
 pure fn bgra_r(p: u32) -> f64 { return ((p >> 16) & 255) * (1.0 / 255.0); }
 pure fn bgra_g(p: u32) -> f64 { return ((p >> 8) & 255) * (1.0 / 255.0); }

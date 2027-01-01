@@ -610,15 +610,15 @@ fn load_blend_cfg(path: const u8[:], out: AdBlendConfig&) -> bool {
 }
 
 struct P3TuneConfig {
-    // Pass-9 Visual-VOPR MF-MOBO Stability-Knee Winner (+17.3% HV, Spearman rho=0.853, 1.36px avg jit, 1.40deg wob!):
-    grid_stride:       i64 = 3,      // {2, 3, 4} Stage-1 coarse discovery stride (1-px edge-normal handles sub-px lock!)
-    surf_thresh:       f64 = 0.04,   // Stage-1 P3SurfDet logit (catches distant fogged & mirror-reflected banners!)
-    double_check_band: f64 = 0.85,   // Stage-4A 2nd-MLP refinement uncertainty band
-    occ_bias:          f64 = 0.14,   // Stage-4A P3OccMlp foreground-protection bias (zero bleed + full mirror recall!)
-    carrier_min:       i64 = 5,      // Stage-4A fast carrier skip cutoff
-    stat_cut:          f64 = 12.00,  // Zero-overshoot coupled centroid/shape filter smoothness
-    stat_beta:         f64 = 0.87,   // MAP temporal slope prior (`lambda_s = 522`) for rock-solid edge angles!
-    bot_cut:           f64 = 20.50,  // Zero-overshoot moving bot-back lockstep responsiveness
+    // 54B-META-TUNER + MagSaviTest Certified Stitchless Pareto Knee (`PARETO_ND_14`: `J_stab=1.168`, `p3_ms=3.5ms`, `spans=0`!):
+    grid_stride:       i64 = 2,      // {2, 3, 4} Stage-1 coarse discovery stride (catches thin column slivers & distant mirrors!)
+    surf_thresh:       f64 = 0.166,  // Stage-1 P3SurfDet logit
+    double_check_band: f64 = 0.98,   // Stage-4A 2nd-MLP refinement uncertainty band
+    occ_bias:          f64 = 0.15,   // Stage-4A P3OccMlp foreground-protection bias (zero bleed + zero spanning!)
+    carrier_min:       i64 = 7,      // Stage-4A fast carrier skip cutoff
+    stat_cut:          f64 = 15.78,  // Zero-overshoot coupled centroid/shape filter smoothness
+    stat_beta:         f64 = 0.95,   // MAP temporal slope prior (`lambda_s = 570`) for rock-solid edge angles!
+    bot_cut:           f64 = 14.00,  // Zero-overshoot moving bot-back lockstep responsiveness
     crater_lock:       f64 = 0.72,   // Static partial-destruction / occlusion quad anchor ratio
 }
 
@@ -770,8 +770,8 @@ pure fn px_is_warm_panel(p0: u32, cls: i64) -> bool {
     let r_i: i64 = (p0 >> 16) & 255;
     let g_i: i64 = (p0 >> 8) & 255;
     let b_i: i64 = p0 & 255;
-    // Preserves warm-sconce-lit pale cyan billboards while rejecting molten orange fireballs/embers (`b < 88` or `r >> g`)!
-    return b_i >= 88 && (g_i + b_i) >= 185 && (g_i - r_i) >= -16 && (b_i - r_i) >= -24 && (r_i - b_i) < 34;
+    // Preserves bright warm-sconce-lit pale cyan panels while strictly rejecting gray/tan limestone walls & fireballs!
+    return b_i >= 105 && (g_i + b_i) >= 230 && (g_i - r_i) >= -4 && (b_i - r_i) >= -8;
 }
 
 // Unified Stage-1 / Stage-2 BFS / Edge-Snap / Stage-4A carrier parity predicate!
@@ -982,27 +982,59 @@ fn quad_geom_valid(tx: const f64[4]&, ty: const f64[4]&, min_sin: f64, max_prati
     return d_min > 0.0 && (d_max / d_min) <= max_pratio;
 }
 
-// Extends `pri`'s top/bottom perspective lines across `[nx0, nx1]` (top) and `[nx3, nx2]` (bottom),
-// accepting the fused quad ONLY if it satisfies strict CW convexity + non-degenerate homography geometry!
+// Extends a quad from anchor points `(ax_t, ay_t)` (top) and `(ax_b, ay_b)` (bottom) across `[nx0..nx1]` / `[nx3..nx2]`
+// using perspective slopes `(mt, mb)`, accepting ONLY strictly convex non-degenerate homographies (`max_pratio` bound).
+fn extend_quad_anchored_slope(ax_t: f64, ay_t: f64, ax_b: f64, ay_b: f64,
+                              nx0: f64, nx1: f64, nx2: f64, nx3: f64,
+                              mt: f64, mb: f64, h: i64,
+                              out_x: f64[4]&, out_y: f64[4]&, max_pratio: f64 = 26.0) -> bool {
+    let max_y = (h - 1) * 1.0;
+    let ny0 = clamp(ay_t + mt * (nx0 - ax_t), 0.0, max_y);
+    let ny1 = clamp(ay_t + mt * (nx1 - ax_t), 0.0, max_y);
+    let ny2 = clamp(ay_b + mb * (nx2 - ax_b), 0.0, max_y);
+    let ny3 = clamp(ay_b + mb * (nx3 - ax_b), 0.0, max_y);
+    if !(ny3 > ny0 + 6.0 && ny2 > ny1 + 6.0 && nx1 > nx0 + 6.0 && nx2 > nx3 + 6.0) { return false; }
+    let cx: f64[4] = [nx0, nx1, nx2, nx3];
+    let cy: f64[4] = [ny0, ny1, ny2, ny3];
+    if !quad_geom_valid(cx, cy, 0.24, max_pratio) { return false; }
+    out_x = cx; out_y = cy;
+    return true;
+}
+
+// Extends `pri`'s top/bottom perspective lines across `[nx0, nx1]` (top) and `[nx3, nx2]` (bottom).
 fn extend_quad_collinear(pri_x: const f64[4]&, pri_y: const f64[4]&,
                          nx0: f64, nx1: f64, nx2: f64, nx3: f64, h: i64,
                          out_x: f64[4]&, out_y: f64[4]&) -> bool {
     let tw = pri_x[1] - pri_x[0];
     let bw = pri_x[2] - pri_x[3];
-    if tw < 8.0 || bw < 8.0 { return false; }
-    let mt = (pri_y[1] - pri_y[0]) / tw;
-    let mb = (pri_y[2] - pri_y[3]) / bw;
-    let max_y = (h - 1) * 1.0;
-    let ny0 = clamp(pri_y[0] + mt * (nx0 - pri_x[0]), 0.0, max_y);
-    let ny1 = clamp(pri_y[0] + mt * (nx1 - pri_x[0]), 0.0, max_y);
-    let ny2 = clamp(pri_y[3] + mb * (nx2 - pri_x[3]), 0.0, max_y);
-    let ny3 = clamp(pri_y[3] + mb * (nx3 - pri_x[3]), 0.0, max_y);
-    if !(ny3 > ny0 + 6.0 && ny2 > ny1 + 6.0 && nx1 > nx0 + 6.0 && nx2 > nx3 + 6.0) { return false; }
-    let cx: f64[4] = [nx0, nx1, nx2, nx3];
-    let cy: f64[4] = [ny0, ny1, ny2, ny3];
-    if !quad_geom_valid(cx, cy, 0.24, 26.0) { return false; }
-    out_x = cx; out_y = cy;
-    return true;
+    if !(tw >= 8.0 && bw >= 8.0) { return false; }
+    return extend_quad_anchored_slope(pri_x[0], pri_y[0], pri_x[3], pri_y[3], nx0, nx1, nx2, nx3,
+                                      (pri_y[1] - pri_y[0]) / tw, (pri_y[2] - pri_y[3]) / bw, h, out_x, out_y, 26.0);
+}
+
+// Joint 2-fragment OLS collinear quad fit across all 4 endpoints of `(lx, ly)` + `(rx, ry)` (`65..95 px` column gaps).
+fn fit_joint_collinear_quad(lx: const f64[4]&, ly: const f64[4]&,
+                            rx: const f64[4]&, ry: const f64[4]&, h: i64,
+                            out_x: f64[4]&, out_y: f64[4]&) -> bool {
+    let tx: f64[4] = [lx[0], lx[1], rx[0], rx[1]];
+    let ty: f64[4] = [ly[0], ly[1], ry[0], ry[1]];
+    let bx: f64[4] = [lx[3], lx[2], rx[3], rx[2]];
+    let by: f64[4] = [ly[3], ly[2], ry[3], ry[2]];
+    var stx = 0.0; var sty = 0.0; var stxx = 0.0; var stxy = 0.0;
+    var sbx = 0.0; var sby = 0.0; var sbxx = 0.0; var sbxy = 0.0;
+    for k in 0..4 {
+        stx += tx[k]; sty += ty[k]; stxx += tx[k] * tx[k]; stxy += tx[k] * ty[k];
+        sbx += bx[k]; sby += by[k]; sbxx += bx[k] * bx[k]; sbxy += bx[k] * by[k];
+    }
+    let dt = 4.0 * stxx - stx * stx;
+    let db = 4.0 * sbxx - sbx * sbx;
+    if !(dt >= 64.0 && db >= 64.0) { return false; }
+    let mt = (4.0 * stxy - stx * sty) / dt;
+    let bt = (sty - mt * stx) * 0.25;
+    let mb = (4.0 * sbxy - sbx * sby) / db;
+    let bb = (sby - mb * sbx) * 0.25;
+    if !gfork_ml::f64_is_finite(mt) || !gfork_ml::f64_is_finite(mb) || abs(mt) > 1.35 || abs(mb) > 1.35 { return false; }
+    return extend_quad_anchored_slope(0.0, bt, 0.0, bb, lx[0], rx[1], rx[2], lx[3], mt, mb, h, out_x, out_y, 24.0);
 }
 
 // Intersects `y = a_h * x + b_h` (top/bottom line) with `x = a_v * y + b_v` (left/right line).
@@ -1261,22 +1293,32 @@ fn stage1_discover_grid(raw_fb: distinct const u32[:], prev_fb: distinct const u
 }
 
 // Single-pixel Stage 4A occlusion classifier using `f32x8` AVX2 Futamura MLPs (`P3OccMlp_infer_f32` / `P3SurfDet_infer_f32`)!
+// Uses exact `+0.5` pixel centers, carrier-gated outer UV pad (`u_pad, v_pad`) to sweep RGSS-shifted outer carrier rims,
+// and a pure-carrier guard (>2.3x above every FG material) preventing `P3OccMlp` ±6px bezel-gradient false rejections.
 pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_prev: bool,
                             w: i64, h: i64, cx: i64, py: i64,
                             h0: f32, h1: f32, h2: f32, h3: f32, h4: f32, h5: f32, h6: f32, h7: f32,
+                            u_pad: f32, v_pad: f32,
                             want_cls: i64, occ_bias_tot: f32, dc_band: f32, carrier_min: i64) -> u8 {
-    let cxf: f32 = cx; let pyf: f32 = py;
+    let cxf: f32 = cx + 0.5; let pyf: f32 = py + 0.5;
     let wn = h6 * cxf + h7 * pyf + 1.0;
     if p3_feat::abs_f32(wn) <= 1.0e-5 { return 0; }
     let iw: f32 = 1.0 / wn;
     let u = (h0 * cxf + h1 * pyf + h2) * iw;
     let v = (h3 * cxf + h4 * pyf + h5) * iw;
-    if u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0 { return 0; }
+    if !(u >= -u_pad && u <= 1.0 + u_pad && v >= -v_pad && v <= 1.0 + v_pad) { return 0; }
+    let in_pad = u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0;
     let pidx = py * w + cx;
     let p0 = raw_fb[pidx];
     let carrier, rel_car = px_carrier_pair(p0, want_cls);
+    if in_pad {
+        if !(carrier >= max(carrier_min, 8) || rel_car >= 22) { return 0; }
+    }
+    let pure_carrier = (want_cls == 1 && carrier >= 75 && rel_car >= 65)
+                    || (want_cls == 2 && carrier >= 65 && rel_car >= 55);
+    if pure_carrier { return want_cls as! u8; }
     let strong_carrier = carrier >= carrier_min || rel_car >= 16;
-    let warm_lit_panel = !strong_carrier && want_cls == 1 && px_is_warm_panel(p0, want_cls);
+    let warm_lit_panel = !strong_carrier && !in_pad && want_cls == 1 && px_is_warm_panel(p0, want_cls);
     // Koschmieder fog- & warm-sconce-invariant guard: preserves sconce-lit/shadowed banner corners while rejecting dark soot/rebar/fireballs!
     if !strong_carrier && !warm_lit_panel { return 3; }
     let td = if has_prev { p3_feat::abs_f32(p3_feat::px_luma_f32(p0) - p3_feat::px_luma_f32(prev_fb[pidx])) } else { 0.0 };
@@ -1302,25 +1344,37 @@ pure fn stage4a_classify_px(raw_fb: const u32[:], prev_fb: const u32[:], has_pre
 fn stage4a_par_occ(raw_fb: distinct const u32[:], prev_fb: distinct const u32[:], has_prev: bool,
                    w: i64, h: i64, x0: i64, y0: i64, rw: i64, rh: i64,
                    h0: f32, h1: f32, h2: f32, h3: f32, h4: f32, h5: f32, h6: f32, h7: f32,
+                   u_pad: f32, v_pad: f32,
                    want_cls: i64, occ_bias_tot: f32, dc_band: f32, carrier_min: i64, roi_matte: u8[:]) {
     let n = rw * rh;
     if n < 4096 {
         for ri in 0..n {
             let ly = ri / rw; let lx = ri - ly * rw;
             roi_matte[ri] = stage4a_classify_px(raw_fb, prev_fb, has_prev, w, h, x0 + lx, y0 + ly,
-                                                h0, h1, h2, h3, h4, h5, h6, h7, want_cls, occ_bias_tot, dc_band, carrier_min);
+                                                h0, h1, h2, h3, h4, h5, h6, h7, u_pad, v_pad,
+                                                want_cls, occ_bias_tot, dc_band, carrier_min);
         }
         return;
     }
     par for ri in 0..n {
         let ly = ri / rw; let lx = ri - ly * rw;
         roi_matte[ri] = stage4a_classify_px(raw_fb, prev_fb, has_prev, w, h, x0 + lx, y0 + ly,
-                                            h0, h1, h2, h3, h4, h5, h6, h7, want_cls, occ_bias_tot, dc_band, carrier_min);
+                                            h0, h1, h2, h3, h4, h5, h6, h7, u_pad, v_pad,
+                                            want_cls, occ_bias_tot, dc_band, carrier_min);
     }
 }
 
 pure inline fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 =
     if !(v > lo) { lo } else if !(v < hi) { hi } else { v };
+
+// Luma-preserving opponent chroma despill (kills residual glowing cyan/magenta carrier spill on 1-px seams!).
+pure fn despill_carrier_rgb(r: f32, g: f32, b: f32, cls: i64) -> f32, f32, f32 {
+    let y: f32 = 0.299 * r + 0.587 * g + 0.114 * b;
+    let exc: f32 = if cls == 1 { 0.5 * (g + b) - r } else { 0.5 * (r + b) - g };
+    if exc <= 0.015 { return r, g, b; }
+    let ds = clamp_f32((exc - 0.015) * 4.5, 0.0, 1.0);
+    return r + (y - r) * ds, g + (y - g) * ds, b + (y - b) * ds;
+}
 
 // Fast bilinear RGB sample from a single mip level inside `ad_bytes` (`0` heap allocs!)
 pure fn sample_mip_rgb(ad_bytes: const u8[:], off: i64, mw: i64, mh: i64, u: f32, v: f32) -> f32, f32, f32 {
@@ -1360,16 +1414,25 @@ pure fn stage4b_blend_px(raw_fb: const u32[:], raw_matte: const u8[:], ad_bytes:
     let px = x0 + lx; let py = y0 + ly;
     let pidx = py * w + px;
     let p0 = raw_fb[pidx];
-    let car_px, _ = px_carrier_pair(p0, want_cls);
-    let strong_panel = (mv == 1 && car_px >= 18) || (mv == 2 && car_px >= 12);
+    let car_px, rel_px = px_carrier_pair(p0, want_cls);
     let m_l: u8 = if lx > 0 { raw_matte[ri - 1] } else { 0 };
     let m_r: u8 = if lx + 1 < rw { raw_matte[ri + 1] } else { 0 };
     let m_u: u8 = if ly > 0 { raw_matte[ri - rw] } else { 0 };
     let m_d: u8 = if ly + 1 < rh { raw_matte[ri + rw] } else { 0 };
+    let any_ad_nb = (m_l == 1 || m_l == 2) || (m_r == 1 || m_r == 2) || (m_u == 1 || m_u == 2) || (m_d == 1 || m_d == 2);
+    let strong_panel = (mv == 1 && (car_px >= 10 || rel_px >= 20)) || (mv == 2 && (car_px >= 8 || rel_px >= 18));
     let n3 = mv == 3 || (!strong_panel && (m_l == 3 || m_r == 3 || m_u == 3 || m_d == 3));
-    if n3 { return p0, 3; }
+    let rr = p3_feat::px_r_f32(p0); let rg = p3_feat::px_g_f32(p0); let rb = p3_feat::px_b_f32(p0);
+    if n3 {
+        // 1-px AA seam despill: neutralize residual glowing cyan/magenta carrier spill on FG/bezel edge pixels without altering matte!
+        if any_ad_nb && car_px >= 8 {
+            let dr, dg, db = despill_carrier_rgb(rr, rg, rb, want_cls);
+            return pack_bgra((dr * 255.0) as! i64, (dg * 255.0) as! i64, (db * 255.0) as! i64), 4;
+        }
+        return p0, 3;
+    }
 
-    let pxf: f32 = px; let pyf: f32 = py;
+    let pxf: f32 = px + 0.5; let pyf: f32 = py + 0.5;
     let wn = h6 * pxf + h7 * pyf + 1.0;
     if p3_feat::abs_f32(wn) <= 1.0e-5 { return 0, 0; }
     let iw: f32 = 1.0 / wn;
@@ -1405,7 +1468,6 @@ pure fn stage4b_blend_px(raw_fb: const u32[:], raw_matte: const u8[:], ad_bytes:
     }
 
     // Physical per-pixel illumination transfer: preserves real 3D sconce gradients, shadows, & scorch falloff!
-    let rr = p3_feat::px_r_f32(p0); let rg = p3_feat::px_g_f32(p0); let rb = p3_feat::px_b_f32(p0);
     let lum_raw = 0.299 * rr + 0.587 * rg + 0.114 * rb;
     let rel_lit = clamp_f32(lum_raw / (if panel_lum > 0.06 { panel_lum } else { 0.06 }), 0.62, 1.32);
     let shadow_gain = clamp_f32((1.0 - grain_w * 0.55) * rel_lit + grain_w * 0.55 * (0.58 + lum_raw * 1.10), 0.58, 1.28);
@@ -1421,18 +1483,19 @@ pure fn stage4b_blend_px(raw_fb: const u32[:], raw_matte: const u8[:], ad_bytes:
     ag = clamp_f32(ag * gs_c * tint_g, 0.0, 1.0) * imv + env_g * mist_veil;
     ab = clamp_f32(ab * gs_c * tint_b, 0.0, 1.0) * imv + env_b * mist_veil;
 
-    // Anti-aliased soft edge feathering on pixels adjacent to steel frames, craters, or bots!
+    // Stitchless edge composite: blend residual `(1 - eff_op)` against DESPILLED neutral luma (ZERO raw cyan halo!)
     var cov4: f32 = 0.0;
     if m_l == mv { cov4 += 1.0; }
     if m_r == mv { cov4 += 1.0; }
     if m_u == mv { cov4 += 1.0; }
     if m_d == mv { cov4 += 1.0; }
-    let edge_a: f32 = if cov4 >= 3.5 { 1.0 } else { 0.48 + cov4 * 0.13 };
+    let edge_a: f32 = if cov4 >= 3.5 || car_px >= 14 { 1.0 } else { 0.84 + cov4 * 0.04 };
     let eff_op = op * edge_a;
     let iop: f32 = 1.0 - eff_op;
-    let fr = (rr * iop + ar * eff_op) * 255.0;
-    let fg = (rg * iop + ag * eff_op) * 255.0;
-    let fb_c = (rb * iop + ab * eff_op) * 255.0;
+    let dr, dg, db = despill_carrier_rgb(rr, rg, rb, want_cls);
+    let fr = (dr * iop + ar * eff_op) * 255.0;
+    let fg = (dg * iop + ag * eff_op) * 255.0;
+    let fb_c = (db * iop + ab * eff_op) * 255.0;
     return pack_bgra(fr as! i64, fg as! i64, fb_c as! i64), mv;
 }
 
@@ -1472,19 +1535,77 @@ pure fn quad_diag_span(qx: const f64[4]&, qy: const f64[4]&) -> f64 {
     return 0.5 * (d0 + d1);
 }
 
-// Direct 1-px Edge-Normal Sub-Pixel Bezel Fitter w/ MAP Temporal Slope Prior (`0` Heap Allocs!):
-// Casts `<= 40` 1-px normal probes across each predicted edge in `raw_fb`, locates the exact continuous
-// carrier-to-bezel zero-crossing, and solves 2-pass Huber-IRLS with temporal slope regularization
-// (`a_new = (cov + lambda_s * prev_a) / (var + lambda_s)`, `b_new = mv - a_new * mu`):
-//   -> 0-frame lag on edge intercept `b_new` (locks onto fast pans!), rock-solid edge angle `a_new`!
+pure fn px_rgb_l1(a: u32, b: u32) -> i64 {
+    let ar: i64 = (a >> 16) & 255; let ag: i64 = (a >> 8) & 255; let ab: i64 = a & 255;
+    let br: i64 = (b >> 16) & 255; let bg: i64 = (b >> 8) & 255; let bb: i64 = b & 255;
+    return abs(ar - br) + abs(ag - bg) + abs(ab - bb);
+}
+
+// T-Junction Bezel-vs-Column Occluder Classifier (Pure Raw Pixels, 0 Game Imports!):
+// A real billboard bezel is a dark thin frame stopping at the corners; a foreground stone column
+// continues smoothly with matching bright column tone ABOVE top corner AND BELOW bottom corner (+3 px outward).
+pure fn edge_is_column_occluded(raw_fb: const u32[:], w: i64, h: i64, cls: i64,
+                                ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    let ex = bx - ax; let ey = by - ay;
+    let elen = sqrt(ex * ex + ey * ey);
+    if !(elen >= 14.0) { return false; }
+    let nx = ey / elen; let ny = -ex / elen;
+    let tx0 = if ay <= by { ax } else { bx };
+    let ty0 = if ay <= by { ay } else { by };
+    let bx0 = if ay <= by { bx } else { ax };
+    let by0 = if ay <= by { by } else { ay };
+    let dx_d = (bx0 - tx0) / elen;
+    let dy_d = (by0 - ty0) / elen;
+    let mx = 0.5 * (tx0 + bx0); let my = 0.5 * (ty0 + by0);
+    var out_d: f64 = 3.0;
+    for di in -4..11 {
+        let px = (mx + nx * di + 0.5) as! i64;
+        let py = (my + ny * di + 0.5) as! i64;
+        if px < 0 || px >= w || py < 0 || py >= h { return false; }
+        if !px_pass_carrier(raw_fb[py * w + px], cls, 6, 17) {
+            out_d = di + 3.0;
+            break;
+        }
+    }
+    let pmx = (mx + nx * out_d + 0.5) as! i64;
+    let pmy = (my + ny * out_d + 0.5) as! i64;
+    let ptx = (tx0 - dx_d * 8.0 + nx * out_d + 0.5) as! i64;
+    let pty = (ty0 - dy_d * 8.0 + ny * out_d + 0.5) as! i64;
+    let pbx = (bx0 + dx_d * 8.0 + nx * out_d + 0.5) as! i64;
+    let pby = (by0 + dy_d * 8.0 + ny * out_d + 0.5) as! i64;
+    let pfx = (mx + nx * (out_d + 7.0) + 0.5) as! i64;
+    let pfy = (my + ny * (out_d + 7.0) + 0.5) as! i64;
+    // Fail closed if any T-junction probe exits the screen (prevents border clamping collapsing `p_mid == p_far`!)
+    if pmx < 0 || pmx >= w || pmy < 0 || pmy >= h || ptx < 0 || ptx >= w || pty < 0 || pty >= h ||
+       pbx < 0 || pbx >= w || pby < 0 || pby >= h || pfx < 0 || pfx >= w || pfy < 0 || pfy >= h {
+        return false;
+    }
+    let p_mid = raw_fb[pmy * w + pmx];
+    let p_top = raw_fb[pty * w + ptx];
+    let p_bot = raw_fb[pby * w + pbx];
+    let p_far = raw_fb[pfy * w + pfx];
+    if px_pass_carrier(p_mid, cls, 6, 17) || px_pass_carrier(p_top, cls, 6, 17) ||
+       px_pass_carrier(p_bot, cls, 6, 17) || px_pass_carrier(p_far, cls, 6, 17) {
+        return false;
+    }
+    let lm = p3_feat::px_luma(p_mid);
+    let lt = p3_feat::px_luma(p_top);
+    let lb = p3_feat::px_luma(p_bot);
+    return lm > 0.22 && lt > 0.20 && lb > 0.20 &&
+           px_rgb_l1(p_mid, p_top) <= 56 && px_rgb_l1(p_mid, p_bot) <= 56 &&
+           px_rgb_l1(p_mid, p_far) <= 78;
+}
+
+// Wide-Basin Direct 1-px Edge-Normal Sub-Pixel Bezel Fitter w/ MAP Temporal Slope Prior (`0` Heap Allocs!):
+// Casts `<= 40` 1-px normal probes across `[-16..+17 px]` (continuing outward to `+37 px` whenever still inside carrier)
+// to locate the outermost continuous carrier-to-bezel zero-crossing, then solves 2-pass Huber-IRLS with temporal slope prior.
 fn fit_edge_normal_map(raw_fb: const u32[:], w: i64, h: i64, cls: i64,
                        ax: f64, ay: f64, bx: f64, by: f64,
                        is_horiz: bool,
                        prev_a: f64, slope_cap: f64, lambda_s: f64) -> f64, f64, bool {
     let ex = bx - ax; let ey = by - ay;
     let elen = sqrt(ex * ex + ey * ey);
-    if elen < 10.0 { return 0.0, 0.0, false; }
-    // Unit outward normal `(nx, ny)` in screen coords (+y down, CW quad: right-hand normal of `(ex, ey)` is `(ey, -ex)`!)
+    if !(elen >= 10.0) { return 0.0, 0.0, false; }
     let nx = ey / elen;
     let ny = -ex / elen;
     let n_samp = clamp((elen / 3.0) as! i64, 8, 40);
@@ -1496,26 +1617,31 @@ fn fit_edge_normal_map(raw_fb: const u32[:], w: i64, h: i64, cls: i64,
         let t = 0.07 + 0.86 * (si as f64) / max(1, n_samp - 1);
         let sx = ax + ex * t;
         let sy = ay + ey * t;
-        // Walk from inside (`d = -7`) to outside (`d = +7`) in 1-px normal steps to find outermost carrier-to-bezel crossing!
         var found_d: f64 = 100.0;
         var prev_in = false;
         var prev_ci: i64 = 0;
-        for di in -7..8 {
+        // Single fused loop: scans [-16..+17] and continues outward to +37 whenever still inside carrier at di==18!
+        for di in -16..38 {
+            if di == 18 && !prev_in { break; }
             let px = (sx + nx * di + 0.5) as! i64;
             let py = (sy + ny * di + 0.5) as! i64;
-            if px < 0 || px >= w || py < 0 || py >= h { prev_in = false; continue; }
+            if px < 0 || px >= w || py < 0 || py >= h {
+                if di >= 18 { break; }
+                prev_in = false;
+                continue;
+            }
             let p = raw_fb[py * w + px];
-            let in_c = px_pass_carrier(p, cls, 6, 17);
-            let ci, _ = px_carrier_pair(p, cls);
+            let ci, ri_c = px_carrier_pair(p, cls);
+            let in_c = ci >= 8 || ri_c >= 20;
             if prev_in && !in_c {
-                // Exact sub-pixel zero-crossing between `di - 1` (in) and `di` (out)!
-                let frac = if prev_ci > ci { clamp((prev_ci - 6.0) / max(1.0, (prev_ci - ci) as f64), 0.0, 0.98) } else { 0.5 };
+                let frac = if prev_ci > ci { clamp((prev_ci - 8.0) / max(1.0, (prev_ci - ci) as f64), 0.0, 0.98) } else { 0.5 };
                 found_d = (di - 1) + frac;
+                if di >= 18 { break; }
             }
             prev_in = in_c;
             prev_ci = ci;
         }
-        if found_d < 50.0 && abs(found_d) <= 6.5 {
+        if found_d >= -15.5 && found_d <= 36.5 {
             let ex_p = sx + nx * found_d;
             let ey_p = sy + ny * found_d;
             if is_horiz { us[np] = ex_p; vs[np] = ey_p; }
@@ -1525,7 +1651,6 @@ fn fit_edge_normal_map(raw_fb: const u32[:], w: i64, h: i64, cls: i64,
     }
     if np < 4 { return 0.0, 0.0, false; }
 
-    // Initialize from `prev_a` + median intercept, then run 2-pass continuous MAP Huber-IRLS!
     var cur_a = clamp(prev_a, -slope_cap, slope_cap);
     var sum_b: f64 = 0.0;
     for i in 0..np { sum_b += vs[i] - cur_a * us[i]; }
@@ -1552,51 +1677,83 @@ fn fit_edge_normal_map(raw_fb: const u32[:], w: i64, h: i64, cls: i64,
     return cur_a, cur_b, true;
 }
 
-// Broadcast-grade direct 4-edge sub-pixel bezel tracker for already-locked static billboards!
+// Broadcast-grade occlusion-aware direct 4-edge sub-pixel bezel tracker!
+// Skips column-occluded vertical edges (via T-junction classifier) and extrapolates them by visible height scale
+// along the freshly locked `(L_T, L_B)` perspective lines so foreground pillars NEVER shear or clip the quad!
 fn refine_quad_edge_normal(raw_fb: const u32[:], w: i64, h: i64, cls: i64,
                            pred_qx: const f64[4]&, pred_qy: const f64[4]&,
                            lambda_s: f64,
                            out_qx: f64[4]&, out_qy: f64[4]&) -> bool {
     let dx_t = pred_qx[1] - pred_qx[0]; let dx_b = pred_qx[2] - pred_qx[3];
     let dy_l = pred_qy[3] - pred_qy[0]; let dy_r = pred_qy[2] - pred_qy[1];
-    if abs(dx_t) < 10.0 || abs(dx_b) < 10.0 || abs(dy_l) < 10.0 || abs(dy_r) < 10.0 { return false; }
+    if !(abs(dx_t) >= 8.0 && abs(dx_b) >= 8.0 && abs(dy_l) >= 8.0 && abs(dy_r) >= 8.0) { return false; }
     let pa_t = (pred_qy[1] - pred_qy[0]) / dx_t;
     let pa_b = (pred_qy[2] - pred_qy[3]) / dx_b;
     let pa_l = (pred_qx[3] - pred_qx[0]) / dy_l;
     let pa_r = (pred_qx[2] - pred_qx[1]) / dy_r;
 
-    // Outward normals for CW quad (0=TL -> 1=TR -> 2=BR -> 3=BL):
-    // Top (0->1): (ey, -ex) points UP (outward) -> out_sign = +1.0
-    // Right (1->2): (ey, -ex) points RIGHT (outward) -> out_sign = +1.0
-    // Bottom (2->3): (ey, -ex) points DOWN (outward) -> out_sign = +1.0
-    // Left (3->0): (ey, -ex) points LEFT (outward) -> out_sign = +1.0
-    let at, bt, okt = fit_edge_normal_map(raw_fb, w, h, cls, pred_qx[0], pred_qy[0], pred_qx[1], pred_qy[1], true,  pa_t, 1.35, lambda_s);
-    let ar, br, okr = fit_edge_normal_map(raw_fb, w, h, cls, pred_qx[1], pred_qy[1], pred_qx[2], pred_qy[2], false, pa_r, 0.42, lambda_s);
-    let ab, bb, okb = fit_edge_normal_map(raw_fb, w, h, cls, pred_qx[2], pred_qy[2], pred_qx[3], pred_qy[3], true,  pa_b, 1.35, lambda_s);
-    let al, bl, okl = fit_edge_normal_map(raw_fb, w, h, cls, pred_qx[3], pred_qy[3], pred_qx[0], pred_qy[0], false, pa_l, 0.42, lambda_s);
+    let occ_l = cls == 1 && edge_is_column_occluded(raw_fb, w, h, cls, pred_qx[3], pred_qy[3], pred_qx[0], pred_qy[0]);
+    let occ_r = cls == 1 && edge_is_column_occluded(raw_fb, w, h, cls, pred_qx[1], pred_qy[1], pred_qx[2], pred_qy[2]);
 
-    // Fallback any single occluded edge to its predicted line so 1 cratered edge NEVER destabilizes the other 3!
+    let at, bt, okt = fit_edge_normal_map(raw_fb, w, h, cls, pred_qx[0], pred_qy[0], pred_qx[1], pred_qy[1], true,  pa_t, 1.35, lambda_s);
+    let ab, bb, okb = fit_edge_normal_map(raw_fb, w, h, cls, pred_qx[2], pred_qy[2], pred_qx[3], pred_qy[3], true,  pa_b, 1.35, lambda_s);
+    var al = pa_l; var bl = pred_qx[0] - pa_l * pred_qy[0]; var okl = false;
+    var ar = pa_r; var br = pred_qx[1] - pa_r * pred_qy[1]; var okr = false;
+    if !occ_l {
+        let al1, bl1, ok1 = fit_edge_normal_map(raw_fb, w, h, cls, pred_qx[3], pred_qy[3], pred_qx[0], pred_qy[0], false, pa_l, 0.45, lambda_s);
+        if ok1 { al = al1; bl = bl1; okl = true; }
+    }
+    if !occ_r {
+        let ar1, br1, ok1 = fit_edge_normal_map(raw_fb, w, h, cls, pred_qx[1], pred_qy[1], pred_qx[2], pred_qy[2], false, pa_r, 0.45, lambda_s);
+        if ok1 { ar = ar1; br = br1; okr = true; }
+    }
+
     let f_at = if okt { at } else { pa_t };
     let f_bt = if okt { bt } else { pred_qy[0] - pa_t * pred_qx[0] };
     let f_ab = if okb { ab } else { pa_b };
     let f_bb = if okb { bb } else { pred_qy[3] - pa_b * pred_qx[3] };
-    let f_al = if okl { al } else { pa_l };
-    let f_bl = if okl { bl } else { pred_qx[0] - pa_l * pred_qy[0] };
-    let f_ar = if okr { ar } else { pa_r };
-    let f_br = if okr { br } else { pred_qx[1] - pa_r * pred_qy[1] };
+    let f_al = al; var f_bl = bl;
+    let f_ar = ar; var f_br = br;
+
+    // When ONE vertical edge is column-occluded and the other 3 edges locked cleanly, scale the occluded edge's
+    // horizontal offset proportionally to the locked visible vertical edge's height change (prevents behind-column skew!).
+    if okt && okb && ((occ_r && !occ_l && okl) || (occ_l && !occ_r && okr)) {
+        let vis_a = if occ_r { f_al } else { f_ar };
+        let vis_b = if occ_r { f_bl } else { f_br };
+        let vx0, vy0, vo0 = intersect_hv_lines(f_at, f_bt, vis_a, vis_b);
+        let vx1, vy1, vo1 = intersect_hv_lines(f_ab, f_bb, vis_a, vis_b);
+        if vo0 && vo1 && (vy1 - vy0) > 8.0 {
+            let hr = clamp((vy1 - vy0) / max(8.0, if occ_r { dy_l } else { dy_r }), 0.90, 1.15);
+            let p_span = 0.5 * ((pred_qx[1] + pred_qx[2]) - (pred_qx[0] + pred_qx[3]));
+            let n_vmid = 0.5 * (vx0 + vx1);
+            if occ_r { f_br = (n_vmid + p_span * hr) - f_ar * (0.5 * (pred_qy[1] + pred_qy[2])); }
+            else { f_bl = (n_vmid - p_span * hr) - f_al * (0.5 * (pred_qy[0] + pred_qy[3])); }
+        }
+    }
+
     let n_ok: i64 = (if okt { 1 } else { 0 }) + (if okb { 1 } else { 0 }) + (if okl { 1 } else { 0 }) + (if okr { 1 } else { 0 });
-    if n_ok < 3 { return false; }
+    let min_need: i64 = if occ_l || occ_r { 2 } else { 3 };
+    if n_ok < min_need { return false; }
 
     let x0, y0, o0 = intersect_hv_lines(f_at, f_bt, f_al, f_bl);
     let x1, y1, o1 = intersect_hv_lines(f_at, f_bt, f_ar, f_br);
     let x2, y2, o2 = intersect_hv_lines(f_ab, f_bb, f_ar, f_br);
     let x3, y3, o3 = intersect_hv_lines(f_ab, f_bb, f_al, f_bl);
     if !(o0 && o1 && o2 && o3) { return false; }
-    let tx: f64[4] = [clamp(x0, 0.0, (w - 1) * 1.0), clamp(x1, 0.0, (w - 1) * 1.0), clamp(x2, 0.0, (w - 1) * 1.0), clamp(x3, 0.0, (w - 1) * 1.0)];
-    let ty: f64[4] = [clamp(y0, 0.0, (h - 1) * 1.0), clamp(y1, 0.0, (h - 1) * 1.0), clamp(y2, 0.0, (h - 1) * 1.0), clamp(y3, 0.0, (h - 1) * 1.0)];
+    var tx: f64[4] = [clamp(x0, 0.0, (w - 1) * 1.0), clamp(x1, 0.0, (w - 1) * 1.0), clamp(x2, 0.0, (w - 1) * 1.0), clamp(x3, 0.0, (w - 1) * 1.0)];
+    var ty: f64[4] = [clamp(y0, 0.0, (h - 1) * 1.0), clamp(y1, 0.0, (h - 1) * 1.0), clamp(y2, 0.0, (h - 1) * 1.0), clamp(y3, 0.0, (h - 1) * 1.0)];
+    let max_accept = clamp(quad_diag_span(pred_qx, pred_qy) * 0.22, 16.0, 36.0);
+    let step_cap: f64 = 4.2;
     for k in 0..4 {
-        let d = sqrt((tx[k] - pred_qx[k]) * (tx[k] - pred_qx[k]) + (ty[k] - pred_qy[k]) * (ty[k] - pred_qy[k]));
-        if d > 8.5 { return false; }
+        let dx = tx[k] - pred_qx[k];
+        let dy = ty[k] - pred_qy[k];
+        let d = sqrt(dx * dx + dy * dy);
+        if d > max_accept { return false; }
+        if d > step_cap {
+            let s = step_cap / d;
+            tx[k] = clamp(pred_qx[k] + dx * s, 0.0, (w - 1) * 1.0);
+            ty[k] = clamp(pred_qy[k] + dy * s, 0.0, (h - 1) * 1.0);
+        }
     }
     if !quad_geom_valid(tx, ty, 0.24, 26.0) { return false; }
     out_qx = tx; out_qy = ty;
@@ -1659,8 +1816,8 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                 let py1 = cy * gs + half_gs;
 
                 // Strict 4-neighbor gradient-barrier flood (NEVER jumps across dark backpack rims or concrete walls!)
-                // Static billboards bridge thin scanlines/bezel gaps up to ~6 px regardless of `grid_stride`!
-                let step_max: i64 = if cls == 1 { if gs <= 2 { 3 } else { 2 } } else { 1 };
+                // Static billboards bridge thin scanlines/bezel gaps up to ~4 px without jumping across mirror mullions!
+                let step_max: i64 = if cls == 1 { 2 } else { 1 };
                 for s in 1..(step_max + 1) {
                     let aw_s = s == 1;
                     if cx + s < gw {
@@ -1703,24 +1860,25 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
             let span_x = max_gx - min_gx + 1;
             let span_y = max_gy - min_gy + 1;
             var did_split = false;
-            if cls == 2 && span_x >= 4 && span_x <= 64 && span_x * 10 > span_y * 14 {
+            if cls == 2 && span_x >= 4 && span_x * 10 > span_y * 14 {
+                let n_bins = min(64, span_x);
                 var col_h: i64[64] = [0; 64];
                 for i in 0..cnt {
-                    let c = clamp(st.comp_gx[i] - min_gx, 0, 63);
+                    let c = clamp(((st.comp_gx[i] - min_gx) * n_bins) / max(1, span_x), 0, n_bins - 1);
                     col_h[c] += 1;
                 }
-                let lo_c = max(1, span_x / 4);
-                let hi_c = min(span_x - 2, (span_x * 3) / 4);
+                let lo_c = max(1, n_bins / 4);
+                let hi_c = min(n_bins - 2, (n_bins * 3) / 4);
                 var best_c = lo_c;
                 var min_ch: i64 = 1000000;
                 for c in lo_c..(hi_c + 1) {
                     if col_h[c] < min_ch { min_ch = col_h[c]; best_c = c; }
                 }
                 var l_pk: i64 = 0; for c in 0..best_c { if col_h[c] > l_pk { l_pk = col_h[c]; } }
-                var r_pk: i64 = 0; for c in (best_c + 1)..span_x { if col_h[c] > r_pk { r_pk = col_h[c]; } }
+                var r_pk: i64 = 0; for c in (best_c + 1)..n_bins { if col_h[c] > r_pk { r_pk = col_h[c]; } }
                 let min_pk = min(l_pk, r_pk);
                 if min_pk > 0 && (min_ch * 10 <= min_pk * 7 || span_x * 10 >= span_y * 18) {
-                    let split_gx = min_gx + best_c;
+                    let split_gx = min_gx + (best_c * span_x) / max(1, n_bins);
                     st.split_lx.clear(); st.split_ly.clear();
                     st.split_rx.clear(); st.split_ry.clear();
                     for i in 0..cnt {
@@ -1761,14 +1919,15 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
             let gap = rx0 - lx1;
             let lw = max(8.0, lx1 - min(blobs[li].qx[0], blobs[li].qx[3]));
             let rw_f = max(8.0, max(blobs[ri].qx[1], blobs[ri].qx[2]) - rx0);
-            if gap < -8.0 || gap > 56.0 || gap > max(lw, rw_f) * 0.75 { continue; }
-            // Check vertical overlap + collinear top/bottom perspective line continuity!
+            // Scale-proportional column gap limit (bridges 65..95 px splitting columns without spanning tiny mirrors!)
+            let max_gap = min(max(lw, rw_f) * 2.2, w * 0.28);
+            if gap < -8.0 || gap > max_gap { continue; }
+            // Check vertical overlap + mutual collinearity + slope parity!
             let ly0 = min(blobs[li].qy[0], blobs[li].qy[1]);
             let ly1 = max(blobs[li].qy[2], blobs[li].qy[3]);
             let ry0 = min(blobs[ri].qy[0], blobs[ri].qy[1]);
             let ry1 = max(blobs[ri].qy[2], blobs[ri].qy[3]);
             if min(ly1, ry1) - max(ly0, ry0) < 8.0 { continue; }
-            // Extrapolate the wider fragment's top & bottom lines to the narrower fragment's center x!
             let pri = if lw >= rw_f { li } else { ri };
             let sec = if lw >= rw_f { ri } else { li };
             let tw = blobs[pri].qx[1] - blobs[pri].qx[0];
@@ -1776,16 +1935,37 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
             if tw < 12.0 || bw < 12.0 { continue; }
             let mt = (blobs[pri].qy[1] - blobs[pri].qy[0]) / tw;
             let mb = (blobs[pri].qy[2] - blobs[pri].qy[3]) / bw;
-            let sec_cx = 0.5 * (blobs[sec].qx[0] + blobs[sec].qx[1]);
-            let sec_ty = 0.5 * (blobs[sec].qy[0] + blobs[sec].qy[1]);
-            let sec_by = 0.5 * (blobs[sec].qy[2] + blobs[sec].qy[3]);
-            let pred_ty = blobs[pri].qy[0] + mt * (sec_cx - blobs[pri].qx[0]);
-            let pred_by = blobs[pri].qy[3] + mb * (sec_cx - blobs[pri].qx[3]);
-            if abs(sec_ty - pred_ty) <= 7.0 && abs(sec_by - pred_by) <= 7.0 {
-                // Fuse into `blobs[li]` using `extend_quad_collinear` (enforces strict CW + non-degenerate homography!)
+            let sec_tw = blobs[sec].qx[1] - blobs[sec].qx[0];
+            let sec_bw = blobs[sec].qx[2] - blobs[sec].qx[3];
+            let sec_wide = sec_tw >= 14.0 && sec_bw >= 14.0;
+            var col_ok = false;
+            if sec_wide {
+                let sec_mt = (blobs[sec].qy[1] - blobs[sec].qy[0]) / sec_tw;
+                let sec_mb = (blobs[sec].qy[2] - blobs[sec].qy[3]) / sec_bw;
+                if abs(sec_mt - mt) <= 0.14 && abs(sec_mb - mb) <= 0.14 {
+                    let p_ty0 = blobs[pri].qy[0] + mt * (blobs[sec].qx[0] - blobs[pri].qx[0]);
+                    let p_ty1 = blobs[pri].qy[0] + mt * (blobs[sec].qx[1] - blobs[pri].qx[0]);
+                    let p_by3 = blobs[pri].qy[3] + mb * (blobs[sec].qx[3] - blobs[pri].qx[3]);
+                    let p_by2 = blobs[pri].qy[3] + mb * (blobs[sec].qx[2] - blobs[pri].qx[3]);
+                    let tol_c: f64 = if gap > 48.0 { 6.5 } else { 7.5 };
+                    col_ok = abs(blobs[sec].qy[0] - p_ty0) <= tol_c && abs(blobs[sec].qy[1] - p_ty1) <= tol_c
+                          && abs(blobs[sec].qy[3] - p_by3) <= tol_c && abs(blobs[sec].qy[2] - p_by2) <= tol_c;
+                }
+            } else {
+                // Thin sliver peeking past a wide stone column: check collinear center height against `pri`'s long baseline!
+                let sec_cx = 0.5 * (blobs[sec].qx[0] + blobs[sec].qx[1]);
+                let sec_ty = 0.5 * (blobs[sec].qy[0] + blobs[sec].qy[1]);
+                let sec_by = 0.5 * (blobs[sec].qy[2] + blobs[sec].qy[3]);
+                let p_ty = blobs[pri].qy[0] + mt * (sec_cx - blobs[pri].qx[0]);
+                let p_by = blobs[pri].qy[3] + mb * (sec_cx - blobs[pri].qx[3]);
+                col_ok = abs(sec_ty - p_ty) <= 9.0 && abs(sec_by - p_by) <= 9.0;
+            }
+            if col_ok {
                 var fx: f64[4] = [0.0; 4]; var fy: f64[4] = [0.0; 4];
-                if extend_quad_collinear(blobs[pri].qx, blobs[pri].qy,
-                                         blobs[li].qx[0], blobs[ri].qx[1], blobs[ri].qx[2], blobs[li].qx[3], h, fx, fy) {
+                let ok_f = (sec_wide && fit_joint_collinear_quad(blobs[li].qx, blobs[li].qy, blobs[ri].qx, blobs[ri].qy, h, fx, fy))
+                        || extend_quad_collinear(blobs[pri].qx, blobs[pri].qy,
+                                                 blobs[li].qx[0], blobs[ri].qx[1], blobs[ri].qx[2], blobs[li].qx[3], h, fx, fy);
+                if ok_f {
                     let tot_a = blobs[li].area + blobs[ri].area;
                     blobs[li].cx = (blobs[li].cx * blobs[li].area + blobs[ri].cx * blobs[ri].area) / max(1, tot_a);
                     blobs[li].cy = (blobs[li].cy * blobs[li].area + blobs[ri].cy * blobs[ri].area) / max(1, tot_a);
@@ -1875,7 +2055,74 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                 let area_growing = st.slots[si].area > 0 && bl.area >= 12 && bl.area * 100 > st.slots[si].area * 112;
 
                 var pred_qx: f64[4] = [0.0; 4]; var pred_qy: f64[4] = [0.0; 4];
-                if area_dropped {
+                var used_en = false;
+                var one_sided_reveal = false;
+                let is_expanding = cur_sp > prv_sp * 1.012 || area_growing;
+                // One-Sided Column-Occlusion Reveal / Collapse Guard (`cls == 1`, unified left/right symmetry):
+                // Prevents symmetric centroid-centered `(tx, sc <= 1.06)` from pushing an anchored bezel +24 px off
+                // when a column-split fragment merges on the opposite side, OR collapsing width when a sliver briefly hides!
+                let lam_s = clamp(st.cfg.stat_beta * 600.0, 40.0, 600.0);
+                if bl.cls == 1 && !area_dropped {
+                    let prev_lx = 0.5 * (st.slots[si].last_qx[0] + st.slots[si].last_qx[3]);
+                    let prev_rx = 0.5 * (st.slots[si].last_qx[1] + st.slots[si].last_qx[2]);
+                    let cur_lx  = 0.5 * (bl.qx[0] + bl.qx[3]);
+                    let cur_rx  = 0.5 * (bl.qx[1] + bl.qx[2]);
+                    let d_l = cur_lx - prev_lx;
+                    let d_r = cur_rx - prev_rx;
+                    let prev_w = max(12.0, prev_rx - prev_lx);
+                    let cur_w  = max(12.0, cur_rx - cur_lx);
+                    let interior = prev_lx > 10.0 && prev_rx < (w - 11);
+                    let rev_r = abs(d_l) <= 12.0 && d_r > 12.0;
+                    let rev_l = abs(d_r) <= 12.0 && d_l < -12.0;
+                    let col_r = cur_w >= 28.0 && interior && abs(d_l) <= 12.0 && d_r < -12.0;
+                    let col_l = cur_w >= 28.0 && interior && abs(d_r) <= 12.0 && d_l > 12.0;
+                    let is_rev = rev_r || rev_l;
+                    if is_rev || col_r || col_l {
+                        let big_reveal = !interior || (st.slots[si].area > 0 && bl.area * 100 > st.slots[si].area * 125);
+                        if is_rev && big_reveal {
+                            one_sided_reveal = true;
+                            pred_qx = bl.qx; pred_qy = bl.qy;
+                        } else {
+                            let anchor_left = rev_r || col_r;
+                            let p_tw = max(8.0, st.slots[si].last_qx[1] - st.slots[si].last_qx[0]);
+                            let p_bw = max(8.0, st.slots[si].last_qx[2] - st.slots[si].last_qx[3]);
+                            let c_tw = max(8.0, bl.qx[1] - bl.qx[0]);
+                            let c_bw = max(8.0, bl.qx[2] - bl.qx[3]);
+                            let mt_blend = 0.72 * ((st.slots[si].last_qy[1] - st.slots[si].last_qy[0]) / p_tw)
+                                         + 0.28 * ((bl.qy[1] - bl.qy[0]) / c_tw);
+                            let mb_blend = 0.72 * ((st.slots[si].last_qy[2] - st.slots[si].last_qy[3]) / p_bw)
+                                         + 0.28 * ((bl.qy[2] - bl.qy[3]) / c_bw);
+                            let tgt_w = if is_rev {
+                                prev_w + min(d_r - d_l, 7.5)
+                            } else {
+                                let ph = max(8.0, if anchor_left { st.slots[si].last_qy[3] - st.slots[si].last_qy[0] } else { st.slots[si].last_qy[2] - st.slots[si].last_qy[1] });
+                                let ch = max(8.0, if anchor_left { bl.qy[3] - bl.qy[0] } else { bl.qy[2] - bl.qy[1] });
+                                prev_w * clamp(ch / ph, 0.94, 1.08)
+                            };
+                            let ax_t = if anchor_left { bl.qx[0] } else { bl.qx[1] };
+                            let ay_t = if anchor_left { bl.qy[0] } else { bl.qy[1] };
+                            let ax_b = if anchor_left { bl.qx[3] } else { bl.qx[2] };
+                            let ay_b = if anchor_left { bl.qy[3] } else { bl.qy[2] };
+                            let nx0 = if anchor_left { bl.qx[0] } else if is_rev { min(bl.qx[1] - 12.0, max(bl.qx[0], bl.qx[1] - tgt_w)) } else { clamp(bl.qx[1] - tgt_w, 0.0, bl.qx[0]) };
+                            let nx1 = if !anchor_left { bl.qx[1] } else if is_rev { max(bl.qx[0] + 12.0, min(bl.qx[1], bl.qx[0] + tgt_w)) } else { clamp(bl.qx[0] + tgt_w, bl.qx[1], (w - 1) * 1.0) };
+                            let nx2 = if !anchor_left { bl.qx[2] } else if is_rev { max(bl.qx[3] + 12.0, min(bl.qx[2], bl.qx[3] + tgt_w)) } else { clamp(bl.qx[3] + tgt_w, bl.qx[2], (w - 1) * 1.0) };
+                            let nx3 = if anchor_left { bl.qx[3] } else if is_rev { min(bl.qx[2] - 12.0, max(bl.qx[3], bl.qx[2] - tgt_w)) } else { clamp(bl.qx[2] - tgt_w, 0.0, bl.qx[3]) };
+                            var ex_x: f64[4] = [0.0; 4]; var ex_y: f64[4] = [0.0; 4];
+                            if extend_quad_anchored_slope(ax_t, ay_t, ax_b, ay_b, nx0, nx1, nx2, nx3, mt_blend, mb_blend, h, ex_x, ex_y) {
+                                bl.qx = ex_x; bl.qy = ex_y;
+                                one_sided_reveal = true;
+                                pred_qx = bl.qx; pred_qy = bl.qy;
+                            }
+                        }
+                    }
+                }
+                if one_sided_reveal {
+                    var rqx: f64[4] = [0.0; 4]; var rqy: f64[4] = [0.0; 4];
+                    if refine_quad_edge_normal(raw_fb, w, h, bl.cls, pred_qx, pred_qy, lam_s, rqx, rqy) {
+                        bl.qx = rqx; bl.qy = rqy;
+                    }
+                    used_en = true;
+                } else if area_dropped {
                     var cdx: f64[4] = [0.0; 4]; var cdy: f64[4] = [0.0; 4]; var cdist: f64[4] = [0.0; 4];
                     for k in 0..4 {
                         cdx[k] = bl.qx[k] - st.slots[si].last_qx[k];
@@ -1890,19 +2137,26 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                     }
                     let pan_x = 0.5 * (cdx[i0] + cdx[i1]);
                     let pan_y = 0.5 * (cdy[i0] + cdy[i1]);
+                    let p_d01 = sqrt((st.slots[si].last_qx[i1] - st.slots[si].last_qx[i0]) * (st.slots[si].last_qx[i1] - st.slots[si].last_qx[i0])
+                                   + (st.slots[si].last_qy[i1] - st.slots[si].last_qy[i0]) * (st.slots[si].last_qy[i1] - st.slots[si].last_qy[i0]));
+                    let c_d01 = sqrt((bl.qx[i1] - bl.qx[i0]) * (bl.qx[i1] - bl.qx[i0]) + (bl.qy[i1] - bl.qy[i0]) * (bl.qy[i1] - bl.qy[i0]));
+                    let sc_d = if p_d01 > 10.0 { clamp(c_d01 / p_d01, 0.94, 1.07) } else { 1.0 };
+                    let anch_x = 0.5 * (st.slots[si].last_qx[i0] + st.slots[si].last_qx[i1]);
+                    let anch_y = 0.5 * (st.slots[si].last_qy[i0] + st.slots[si].last_qy[i1]);
                     for k in 0..4 {
-                        pred_qx[k] = clamp(st.slots[si].last_qx[k] + pan_x, 0.0, (w - 1) * 1.0);
-                        pred_qy[k] = clamp(st.slots[si].last_qy[k] + pan_y, 0.0, (h - 1) * 1.0);
+                        pred_qx[k] = clamp(anch_x + pan_x + (st.slots[si].last_qx[k] - anch_x) * sc_d, 0.0, (w - 1) * 1.0);
+                        pred_qy[k] = clamp(anch_y + pan_y + (st.slots[si].last_qy[k] - anch_y) * sc_d, 0.0, (h - 1) * 1.0);
                     }
+                    let pan_mag_d = sqrt(pan_x * pan_x + pan_y * pan_y);
                     var rqx: f64[4] = [0.0; 4]; var rqy: f64[4] = [0.0; 4];
-                    let lam_s = clamp(st.cfg.stat_beta * 600.0, 40.0, 600.0);
-                    if sqrt(pan_x * pan_x + pan_y * pan_y) < 36.0 && prv_sp >= 28.0 &&
+                    if pan_mag_d < 36.0 && prv_sp >= 26.0 &&
                        refine_quad_edge_normal(raw_fb, w, h, bl.cls, pred_qx, pred_qy, lam_s, rqx, rqy) {
                         bl.qx = rqx; bl.qy = rqy;
-                    } else if sqrt(pan_x * pan_x + pan_y * pan_y) < 36.0 {
+                        used_en = true;
+                    } else if pan_mag_d < 36.0 {
                         for k in 0..4 {
                             let err = sqrt((bl.qx[k] - pred_qx[k]) * (bl.qx[k] - pred_qx[k]) + (bl.qy[k] - pred_qy[k]) * (bl.qy[k] - pred_qy[k]));
-                            if err > 2.5 { bl.qx[k] = pred_qx[k]; bl.qy[k] = pred_qy[k]; }
+                            if err > 5.0 { bl.qx[k] = pred_qx[k] + (bl.qx[k] - pred_qx[k]) * 0.25; bl.qy[k] = pred_qy[k] + (bl.qy[k] - pred_qy[k]) * 0.25; }
                         }
                     }
                 } else {
@@ -1941,7 +2195,6 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                         }
                         var sx_p = sc; var sy_p = sc;
                         if bl.cls == 2 {
-                            // Rotating bots foreshorten anisotropically in X (yaw turn) vs Y (distance)!
                             let pw_b = max(4.0, 0.5 * ((st.slots[si].last_qx[1] - st.slots[si].last_qx[0]) + (st.slots[si].last_qx[2] - st.slots[si].last_qx[3])));
                             let ph_b = max(4.0, 0.5 * ((st.slots[si].last_qy[3] - st.slots[si].last_qy[0]) + (st.slots[si].last_qy[2] - st.slots[si].last_qy[1])));
                             let cw_b = max(4.0, 0.5 * ((bl.qx[1] - bl.qx[0]) + (bl.qx[2] - bl.qx[3])));
@@ -1953,20 +2206,16 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                             pred_qx[k] = clamp(prev_cx + tx + (st.slots[si].last_qx[k] - prev_cx) * sx_p, 0.0, (w - 1) * 1.0);
                             pred_qy[k] = clamp(prev_cy + ty + (st.slots[si].last_qy[k] - prev_cy) * sy_p, 0.0, (h - 1) * 1.0);
                         }
-                        // Direct 1-px Edge-Normal Sub-Pixel Bezel Refinement on steady static billboards (`prv_sp >= 34 px`)!
-                        let en_min_sp: f64 = 34.0;
-                        var used_en = false;
-                        if bl.cls == 1 && !area_growing && prv_sp >= en_min_sp {
+                        if bl.cls == 1 && prv_sp >= 28.0 {
                             var rqx: f64[4] = [0.0; 4]; var rqy: f64[4] = [0.0; 4];
-                            let lam_s = clamp(st.cfg.stat_beta * 600.0, 40.0, 600.0);
                             if refine_quad_edge_normal(raw_fb, w, h, bl.cls, pred_qx, pred_qy, lam_s, rqx, rqy) {
                                 bl.qx = rqx; bl.qy = rqy;
                                 used_en = true;
                             }
                         }
                         if !used_en {
-                            let alpha_nr: f64 = if bl.cls == 1 { if area_growing { 0.68 } else { 0.20 } } else { 0.62 };
-                            let max_nr: f64   = if bl.cls == 1 { if area_growing { if prv_sp < en_min_sp { prv_sp * 0.12 } else { 14.0 } } else { 0.70 } } else { 3.20 };
+                            let alpha_nr: f64 = if bl.cls == 1 { if is_expanding { 0.45 } else { 0.24 } } else { 0.62 };
+                            let max_nr: f64   = if bl.cls == 1 { if is_expanding { clamp(prv_sp * 0.05, 2.2, 4.2) } else { 1.10 } } else { 3.20 };
                             for k in 0..4 {
                                 let dx_e = bl.qx[k] - pred_qx[k]; let dy_e = bl.qy[k] - pred_qy[k];
                                 let err = sqrt(dx_e * dx_e + dy_e * dy_e);
@@ -1979,16 +2228,19 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                     }
                 }
 
-                // Zero-Overshoot Coupled Centroid + Shape Exponential Filter (ZERO ringing, ZERO opposing-corner wobble!)
+                // Zero-Overshoot Coupled Centroid + Shape Exponential Filter (responsive on locked edge-normal & zoom, zero ringing!)
                 let m_cx = 0.25 * (bl.qx[0] + bl.qx[1] + bl.qx[2] + bl.qx[3]);
                 let m_cy = 0.25 * (bl.qy[0] + bl.qy[1] + bl.qy[2] + bl.qy[3]);
                 let t_cut = clamp((st.cfg.stat_cut - 10.0) / 8.0, 0.0, 1.0);
                 let a_cent: f64 = if bl.cls == 2 { 0.98 }
+                                  else if used_en { 0.96 }
                                   else { 0.94 + 0.04 * t_cut };
                 let a_shp:  f64 = if bl.cls == 2 { clamp(0.45 + (st.cfg.bot_cut - 14.0) * 0.03, 0.42, 0.82) }
-                                  else if area_growing { 0.65 }
-                                  else if area_dropped { 0.12 }
-                                  else { 0.16 + 0.20 * t_cut };
+                                  else if one_sided_reveal { 0.68 }
+                                  else if used_en { clamp(0.36 + 0.16 * t_cut, 0.36, 0.56) }
+                                  else if is_expanding { 0.42 }
+                                  else if area_dropped { 0.18 }
+                                  else { 0.20 + 0.18 * t_cut };
                 let f_cx = prev_cx + a_cent * (m_cx - prev_cx);
                 let f_cy = prev_cy + a_cent * (m_cy - prev_cy);
                 for k in 0..4 {
@@ -2074,26 +2326,30 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
     for si in 0..MAX_SLOTS {
         let sl = st.slots[si];
         if !sl.active || !sl.hg.valid || sl.sm.opacity_milli <= 0 { continue; }
-        let x0 = max(1, sl.hg.x0);
-        let x1 = min(w - 1, sl.hg.x1);
-        let y0 = max(1, sl.hg.y0);
-        let y1 = min(h - 1, sl.hg.y1);
+        let roi_pad: i64 = if sl.cls == 1 { 2 } else { 0 };
+        let x0 = max(1, sl.hg.x0 - roi_pad);
+        let x1 = min(w - 1, sl.hg.x1 + roi_pad);
+        let y0 = max(1, sl.hg.y0 - roi_pad);
+        let y1 = min(h - 1, sl.hg.y1 + roi_pad);
         if x1 <= x0 + 2 || y1 <= y0 + 2 { continue; }
 
-        // Measure pure-pixel border color temperature & ambient luminance (for physical relighting!)
+        // Measure pure-pixel border color temperature & ambient luminance (skipping carrier pixels!)
         var amb_r: f64 = 0.0; var amb_g: f64 = 0.0; var amb_b: f64 = 0.0; var amb_n: i64 = 0;
         let yt = max(0, y0 - 3); let yb = min(h - 1, y1 + 2);
         var bx = x0;
         while bx < x1 {
             let pt = raw_fb[yt * w + bx]; let pb = raw_fb[yb * w + bx];
-            amb_r += p3_feat::px_r(pt) + p3_feat::px_r(pb);
-            amb_g += p3_feat::px_g(pt) + p3_feat::px_g(pb);
-            amb_b += p3_feat::px_b(pt) + p3_feat::px_b(pb);
-            amb_n += 2;
+            if !px_pass_carrier(pt, sl.cls, 10, 22) {
+                amb_r += p3_feat::px_r(pt); amb_g += p3_feat::px_g(pt); amb_b += p3_feat::px_b(pt); amb_n += 1;
+            }
+            if !px_pass_carrier(pb, sl.cls, 10, 22) {
+                amb_r += p3_feat::px_r(pb); amb_g += p3_feat::px_g(pb); amb_b += p3_feat::px_b(pb); amb_n += 1;
+            }
             bx += 6;
         }
-        let inv_amb = if amb_n > 0 { 1.0 / amb_n } else { 1.0 };
-        let env_r = amb_r * inv_amb; let env_g = amb_g * inv_amb; let env_b = amb_b * inv_amb;
+        let env_r = if amb_n > 0 { amb_r / amb_n } else { 0.25 };
+        let env_g = if amb_n > 0 { amb_g / amb_n } else { 0.25 };
+        let env_b = if amb_n > 0 { amb_b / amb_n } else { 0.25 };
         // Per-Slot `dm-style` OKLab Seasonal Color-Temperature & APCA Polite Contrast Envelope (<1 us/slot!):
         let env_lab = percept::rgb_to_oklab(env_r, env_g, env_b);
         let bcfg = st.blend;
@@ -2169,9 +2425,12 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
 
         let h0f = h0 as! f32; let h1f = h1 as! f32; let h2f = h2 as! f32; let h3f = h3 as! f32;
         let h4f = h4 as! f32; let h5f = h5 as! f32; let h6f = h6 as! f32; let h7f = h7 as! f32;
+        let u_pad_f = (if want_cls == 1 { clamp(1.8 / max(16.0, rw as f64), 0.008, 0.08) } else { 0.0 }) as! f32;
+        let v_pad_f = (if want_cls == 1 { clamp(1.8 / max(12.0, rh as f64), 0.008, 0.08) } else { 0.0 }) as! f32;
         let rn = rw * rh;
         stage4a_par_occ(raw_fb, st.prev_fb[..], has_prev, w, h, x0, y0, rw, rh,
-                        h0f, h1f, h2f, h3f, h4f, h5f, h6f, h7f, want_cls, tmac_slot_bias as! f32,
+                        h0f, h1f, h2f, h3f, h4f, h5f, h6f, h7f, u_pad_f, v_pad_f,
+                        want_cls, tmac_slot_bias as! f32,
                         st.cfg.double_check_band as! f32, st.cfg.carrier_min, st.raw_matte[0..rn]);
 
         // Measure average raw carrier panel luminance (for exact physical lighting/shadow transfer!)
@@ -2211,7 +2470,8 @@ fn p3_translate_stream_frame(raw_fb: distinct const u32[:], w: i64, h: i64, fi: 
                 if mv == 0 { continue; }
                 let pidx = dst_row + lx;
                 let prev_m = matte_out[pidx];
-                if mv == 3 {
+                if mv == 3 || mv == 4 {
+                    if mv == 4 && (prev_m == 0 || prev_m == 3) { out_fb[pidx] = st.roi_out_px[src_row + lx]; }
                     if prev_m == 0 {
                         matte_out[pidx] = 3;
                         tel.occluded_fg_px += 1;
@@ -2375,9 +2635,9 @@ fn eval_gbuf_frame(gbuf: const u32[:], matte: const u8[:], npix: i64, acc: P3Eva
     }
 }
 
-// Unified Visual-VOPR slot auditor (0 game imports — takes already-unpacked GT buffers!).
+// Unified Visual-VOPR slot auditor (0 game imports — takes explicit `raw_fb` + already-unpacked GT buffers!).
 // `temp_mode`: `<0` = off (independent poses), `0` = all active slots, `1` = static billboards only.
-fn audit_p3_visual_frame(p3_fb: const u32[:], gt_inst: const u16[:], gt_u8: const u8[:],
+fn audit_p3_visual_frame(raw_fb: const u32[:], p3_fb: const u32[:], gt_inst: const u16[:], gt_u8: const u8[:],
                          gt_v8: const u8[:], fg_m: const u8[:], p3_st: const P3StreamEngine&,
                          vts: gfork_opt::VisualTemporalState&, th: const gfork_opt::VisualThresholds&,
                          w: i64, h: i64, seed: u64, fi: i64, temp_mode: i64,
@@ -2405,5 +2665,8 @@ fn audit_p3_visual_frame(p3_fb: const u32[:], gt_inst: const u16[:], gt_u8: cons
     }
     let _ = gfork_opt::audit_uv_field_reprojection(gt_inst, gt_u8, gt_v8, p3_st.slot_map[..], fg_m,
                                                    slot_h[..], slot_v[..], w, h, seed, fi, th, rep);
+    if raw_fb.len >= w * h {
+        let _ = gfork_opt::audit_carrier_spill(raw_fb, p3_fb, gt_inst, fg_m, w, h, seed, fi, th, rep);
+    }
     let _ = gfork_opt::audit_spectral_aliasing(p3_fb, w, h, seed, fi, th, rep);
 }
