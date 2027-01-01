@@ -98,6 +98,12 @@ pure fn civil_from_days(z: i64) -> i64, i64, i64 {
     return y, m, d;
 }
 
+// Day of the week for day z (0 = Sunday .. 6 = Saturday; day 0 is Thursday).
+// Taking % 7 before adding 4 avoids overflow across the full i64 range.
+pure fn weekday(z: i64) -> i64 {
+    return (z % 7 + 4) % 7;
+}
+
 // Shared 200-byte two-digit LUT (`00`..`99`) used by `time` formatters and `log::write_ts_cached`.
 const DIGITS2: u8[200] = [
     '0','0','0','1','0','2','0','3','0','4','0','5','0','6','0','7','0','8','0','9',
@@ -155,6 +161,29 @@ fn format_time(out: u8[>..]&, t: i64) {
     out.append(text);
 }
 
+// Append YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ for Unix nanoseconds.
+// Every i64 value falls in UTC years 1677-2262, so this never aborts.
+fn format_time_ns(out: u8[>..]&, ns: i64) {
+    let t = div_euclid(ns, NS_PER_SEC);
+    let frac = ns % NS_PER_SEC;
+    let y, m, d = civil_from_days(div_euclid(t, 86400));
+    let second = t % 86400;
+    var text: u8[30] = [0; 30];
+    write_ymdhms(text[..], y, m, d, second / 3600, (second / 60) % 60, second % 60);
+    text[19] = '.';
+    let hi = frac / 1000000;
+    let mid = (frac / 1000) % 1000;
+    let lo = frac % 1000;
+    text[20] = ('0' + hi / 100) as! u8;
+    write_2d(text[..], 21, hi % 100);
+    text[23] = ('0' + mid / 100) as! u8;
+    write_2d(text[..], 24, mid % 100);
+    text[26] = ('0' + lo / 100) as! u8;
+    write_2d(text[..], 27, lo % 100);
+    text[29] = 'Z';
+    out.append(text);
+}
+
 // The caller checks the field's width. Subtracting '0' in u8 also
 // rejects bytes below '0' because unsigned subtraction wraps.
 pure fn time_detail::read_two(s: const u8[:]) -> i64 {
@@ -171,8 +200,9 @@ pure fn time_detail::read_four(s: const u8[:]) -> i64 {
     return hi * 100 + lo;
 }
 
-// Shared RFC 3339 parser returning (utc_seconds, nanoseconds, ok).
-pure fn time_detail::parse_rfc3339(s: const u8[:], allow_leap: bool) -> i64, i64, bool {
+// Shared RFC 3339 parser returning whole UTC seconds in years 0000-9999,
+// subsecond nanoseconds (0..999999999, truncated past 9 digits), and ok.
+pure fn time_detail::parse_rfc3339(s: const u8[:], allow_leap: bool = true) -> i64, i64, bool {
     if s.len < 20 || s[4] != '-' || s[7] != '-' ||
        (s[10] != 'T' && s[10] != 't' && s[10] != ' ') || s[13] != ':' || s[16] != ':' {
         return 0, 0, false;
@@ -189,14 +219,14 @@ pure fn time_detail::parse_rfc3339(s: const u8[:], allow_leap: bool) -> i64, i64
         return 0, 0, false;
     }
     var pos:  i64 = 19;
-    var nsec: i64 = 0;
+    var frac: i64 = 0;
     if s[pos] == '.' {
         pos++;
         let start = pos;
         var scale: i64 = 100000000;
         while pos < s.len && ascii::is_digit(s[pos]) {
             if scale > 0 {
-                nsec += (s[pos] - '0') * scale;
+                frac += (s[pos] - '0') * scale;
                 scale /= 10;
             }
             pos++;
@@ -227,7 +257,19 @@ pure fn time_detail::parse_rfc3339(s: const u8[:], allow_leap: bool) -> i64, i64
             return 0, 0, false;
         }
     }
-    return t, nsec, true;
+    return t, frac, true;
+}
+
+// Converts (utc_seconds, frac_ns in 0..999999999) into signed i64 Unix nanoseconds,
+// rejecting instants outside 1677-09-21T00:12:43.145224192Z .. 2262-04-11T23:47:16.854775807Z.
+pure fn time_detail::secs_frac_to_ns(t: i64, frac: i64) -> i64, bool {
+    if t < -9223372037 || t > 9223372036 { return 0, false; }
+    if t == -9223372037 {
+        if frac < 145224192 { return 0, false; }
+        return -9223372036 * time::NS_PER_SEC + (frac - time::NS_PER_SEC), true;
+    }
+    if t == 9223372036 && frac > 854775807 { return 0, false; }
+    return t * time::NS_PER_SEC + frac, true;
 }
 
 // Parse RFC 3339 to whole Unix seconds, accepting offsets and dropping
@@ -238,13 +280,21 @@ pure fn parse_time(s: const u8[:]) -> i64, bool {
     return t, ok;
 }
 
+// Parse RFC 3339 to Unix nanoseconds, accepting offsets and fractional
+// seconds (truncated past 9 digits). Rejects instants outside i64 nanoseconds
+// (1677-09-21T00:12:43.145224192Z through 2262-04-11T23:47:16.854775807Z).
+pure fn parse_time_ns(s: const u8[:]) -> i64, bool {
+    let t, frac, ok = time_detail::parse_rfc3339(s, true);
+    if !ok { return 0, false; }
+    return time_detail::secs_frac_to_ns(t, frac);
+}
+
 pure fn from_unix_ns(ns: i64) -> DateTime {
     let rem_ns = ns % NS_PER_SEC;
     let secs = div_euclid(ns, NS_PER_SEC);
     let sod = secs % 86400;
     let days = div_euclid(secs, 86400);
     let year, m, d = civil_from_days(days);
-    let wday = (days + 4) % 7;
     return DateTime {
         year:  year,
         month: m,
@@ -253,7 +303,7 @@ pure fn from_unix_ns(ns: i64) -> DateTime {
         min:   (sod % 3600) / 60,
         sec:   sod % 60,
         nsec:  rem_ns,
-        wday:  wday,
+        wday:  weekday(days),
     };
 }
 
@@ -287,10 +337,7 @@ fn format_iso8601(out: u8[>..]&, ns: i64, with_ms: bool = false) {
 pure fn parse_iso8601(s: const u8[:]) -> i64, bool {
     let utc_secs, nsec, ok = time_detail::parse_rfc3339(s, false);
     if !ok { return 0, false; }
-    // Guard against i64 nanosecond overflow (valid range: ~1677-09-21 .. 2262-04-11).
-    if utc_secs < -9223372036 || utc_secs > 9223372036 { return 0, false; }
-    if utc_secs == 9223372036 && nsec > 854775807 { return 0, false; }
-    return utc_secs * NS_PER_SEC + nsec, true;
+    return time_detail::secs_frac_to_ns(utc_secs, nsec);
 }
 
 // Formats RFC 9110 IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT` (29 bytes).

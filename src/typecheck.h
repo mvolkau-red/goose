@@ -658,8 +658,16 @@ struct TypeCheck {
     void ExpandArms(vector<MatchArm> &arms);
     bool IsValuelessTail(const Node *n);
     vector<SFunction *> MentionSearchFunctions();
+    // Syntax only. Identifiers can name a variable or a local function,
+    // while the f in x.f() is only a candidate for local function lookup.
+    struct BodyMentions {
+        unordered_map<string_view, bool> names;  // true if used as an Ident
+        vector<SFunction *> nested;
+        void Collect(Node *n);
+    };
+    unordered_map<SFunction *, BodyMentions> bodymentions;
     bool MentionsName(Node *n, string_view name, set<SFunction *> &seen,
-                      optional<vector<SFunction *>> &functions);
+                      optional<vector<SFunction *>> &functions, bool cached = true);
     bool EscapingContinue(Node *n);
     bool UsedAfter(VarDef *v);
     using UsedAfterCache = unordered_map<VarDef *, bool>;
@@ -3128,6 +3136,8 @@ struct TypeCheck {
     void NeedOnPath(FnSpec *spec, FnSpec::Need need, Node *at, int n, F step);
     void ValidateNeeds(FnSpec *spec, Node *callnode);
     void AddNeed(FnSpec *s, FnSpec::Need need);
+    // The root being checked is a function nothing calls (CheckStandalone).
+    bool uncalled = false;
     // The record of a callee a call reads: the callee's own once it is
     // checked, the round before's while it is in progress (a back edge), and
     // none in a cycle's first round.
@@ -3157,6 +3167,9 @@ struct TypeCheck {
     void CheckReturn(Return *r);
     FnSpec *EnsureThreadSpec(SFunction *sf, Line l);
     FnSpec *EnsureGpuSpec(SFunction *sf, Line l, bool is_reduce);
+    // The thread entry points whose bodies are still to be checked, each with
+    // the line of the spawn that made it (EnsureThreadSpec, CheckSpawned).
+    vector<pair<FnSpec *, Line>> spawned;
 
     // ------------------------------------------------------------------
     // Struct and variant literals (§4.2). The per-node entry is
@@ -4154,6 +4167,19 @@ struct TypeCheck {
         CheckRoots();
     }
 
+    // The bodies of the thread entry points made since the last call. Each is
+    // a root of its own: a worker runs as a program of its own (§11.2), so no
+    // call around its spawn encloses it, whether as the target of a `return
+    // from` or as part of a recursive cycle. A body checked here may spawn
+    // further workers.
+    void CheckSpawned() {
+        for (size_t i = 0; i < spawned.size(); i++) {
+            auto entry = spawned[i];
+            CheckRoot([&] { CheckSpecBody(entry.first, nullptr, entry.second); });
+        }
+        spawned.clear();
+    }
+
     // The roots, each checked past the others' errors (CheckRoot): the
     // globals' initializers in order, main, the thread entry points, the
     // functions nothing reached, the exports, then the whole-program
@@ -4163,7 +4189,12 @@ struct TypeCheck {
     // root had completed.
     void CheckRoots() {
         for (auto g : ast.globals) {
-            if (CheckRoot([&] { CheckVarDecl(g, true); })) {
+            auto checked = CheckRoot([&] { CheckVarDecl(g, true); });
+            // A worker copies the globals when it is spawned (§11.2), so one
+            // this initializer spawns may read only those before g.
+            for (auto d : g->defs) d->assigned = d->maybeassigned = false;
+            CheckSpawned();
+            if (checked) {
                 for (auto d : g->defs) d->assigned = d->maybeassigned = true;
             } else {
                 for (auto d : g->defs) failedglobals.insert(d);
@@ -4203,10 +4234,10 @@ struct TypeCheck {
                 CheckSpecBody(mainspec, nullptr, mainsf->line);
             });
         }
-        // Thread entry points compile as separate programs (§11.2); check any
-        // that no spawn reached (skip unspawned stdlib/package workers so
-        // importing e.g. `s3` or `fs_par` never drags unused native parts or
-        // emits false-positive unsent-mailbox warnings).
+        // Thread entry points compile as separate programs (§11.2); check those
+        // main spawned and any user workers no spawn reached (skip unspawned
+        // stdlib/package workers so importing e.g. `s3` never drags unused
+        // native parts or emits false-positive unsent-mailbox warnings).
         for (size_t i = 0; i < ast.functions.size(); i++) {
             auto sf = ast.functions[i];
             if (!sf->isthread) continue;
@@ -4217,6 +4248,7 @@ struct TypeCheck {
                 continue;
             CheckRoot([&] { EnsureThreadSpec(sf, sf->line); });
         }
+        CheckSpawned();
         // NOTE: in this compilation model, code no call reaches would never be
         // typechecked at all. That is right for generic functions (they need a
         // caller's types), but silently skipping plain dead code makes for a
@@ -4244,6 +4276,9 @@ struct TypeCheck {
             exportcount++;
             CheckRoot([&] { CheckExport(sf); });
         }
+        // Check any stdlib/package workers newly queued by unreached or exported
+        // functions after the initial CheckSpawned() pass!
+        CheckSpawned();
         // Thread programs may not touch globals: that would be shared mutable
         // memory between programs (§11.2). Check every specialization,
         // including generic workers spawned from unreached or exported code.
@@ -4622,10 +4657,6 @@ struct TypeCheck {
         for (auto sp : sf->specs) checked = checked || !sp->layoutcheck;
         if (checked || sf->isthread || sf->isnested || sf->brokensig) return;
         if (sf->IsGeneric() || sf->iscoro) return;
-        set<string_view> names = { sf->name };
-        auto foreign = false;
-        if (sf->body) ScanForeignFrom(sf->body, names, foreign);
-        if (foreign) return;
         auto spec = ast.NewFnSpec();
         spec->sf = sf;
         {
@@ -4717,7 +4748,9 @@ struct TypeCheck {
     // that type, is given a reference into that pool instead, as a call
     // building a linked structure there would pass, so the body may store it
     // in the pool's relative links; the parameters given one share its
-    // class, as a call's would.
+    // class, as a call's would. The target of a `return from` may be missing:
+    // it is for a call of the function to be within one (`uncalled`). No
+    // such return leaves a coroutine's body, which SettleFrame checks here.
     void CheckStandalone(FnSpec *spec, Line at = {}) {
         auto sf = spec->sf;
         vector<Val> args(sf->params.size());
@@ -4794,6 +4827,7 @@ struct TypeCheck {
             spec->views.push_back(noview);
         }
         sf->specs.push_back(spec);
+        FlagScope u(uncalled, !spec->layoutcheck);
         CheckSpecBody(spec, &args, at.line ? at : sf->line);
     }
 
@@ -4870,21 +4904,6 @@ struct TypeCheck {
             walk(sp->body);
         };
         rec(entry);
-    }
-
-    // Does the body contain `return ... from f` for an f not declared within?
-    void ScanForeignFrom(Node *n, set<string_view> &names, bool &foreign) {
-        if (!n || foreign) return;
-        if (auto r = Is<Return>(n)) {
-            if (!r->from.empty() && !names.count(r->from)) foreign = true;
-        } else if (auto fd = Is<FnDecl>(n)) {
-            // Nested fns count as in-scope targets; their bodies are not
-            // Children, so recurse explicitly.
-            names.insert(fd->sf->name);
-            if (fd->sf->body) ScanForeignFrom(fd->sf->body, names, foreign);
-            return;
-        }
-        n->Children([&](Node *c) { ScanForeignFrom(c, names, foreign); });
     }
 };
 

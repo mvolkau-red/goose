@@ -1,6 +1,6 @@
 # Gfork Live Capability & 98/2 Bridge Matrix
 
-> **Live Status**: Fresh-eyes line-verified through **Phases 0 & 11–53C ✅ 100% COMPLETE (`45/45` Stage `53C`) + `54B-META-TUNER` + `54A` (`5` Live: `54A-0-META-SIGNAL`, `54A-0B-DEVLOOP-FAST`, `54A-AUTO-SYNERGY-RADAR`, `54A-FAST-DEVLOOP-TCC-FIX`, `54A-SPEC-HYGIENE-PULSE`) (`115 DONE`, `0` behind upstream `939062aa`)** — **12/12 Production Domain Core `✅`**, **7/7 Principled 2% Bridges `✅ LIVE`**, **11-Rival TLA+ & Formal-Methods Matrix (`11/11 ✅` incl. `--profile tla` tarball upload, GPU VRAM sub-pool/pass speedups, Intel Gen9.5 SIMT `2×32` CAS reconvergence, & quiet Win11+WSL2 re-bench in `53C` Closure)**, & **Single Active Forward Roadmap (Phases 52–54+)** in **[`future_plan_phases52_plus.md`](design/future_plan_phases52_plus.md)** (`2027-01-01`).  
+> **Live Status**: Fresh-eyes line-verified through **Phases 0 & 11–53C ✅ 100% COMPLETE (`45/45` Stage `53C`) + `54B-META-TUNER` + `54A` (`6` Live: `54A-0-META-SIGNAL`, `54A-0B-DEVLOOP-FAST`, `54A-AUTO-SYNERGY-RADAR`, `54A-FAST-DEVLOOP-TCC-FIX`, `54A-SPEC-HYGIENE-PULSE`, `54A-UPSTREAM-SYNC-56C7BAA2`) (`118 DONE`, `0` behind upstream `56c7baa2`)** — **12/12 Production Domain Core `✅`**, **7/7 Principled 2% Bridges `✅ LIVE`**, **11-Rival TLA+ & Formal-Methods Matrix (`11/11 ✅` incl. `--profile tla` tarball upload, GPU VRAM sub-pool/pass speedups, Intel Gen9.5 SIMT `2×32` CAS reconvergence, & quiet Win11+WSL2 re-bench in `53C` Closure)**, & **Single Active Forward Roadmap (Phases 52–54+)** in **[`future_plan_phases52_plus.md`](design/future_plan_phases52_plus.md)** (`2027-01-01`).  
 > **Standing Maintenance Rule**: Whenever a stage ships, wires, lifts a ceiling, or uncovers a new wall across Gfork's storage, query, columnar, search, ledger, streaming, workflow, push, cluster, CRDT, or bridge stack, update this matrix in the same commit AND flag/correct any disproved assumptions or empirical findings in the backing `docs/design/research_*.md` document.  
 > **Companion Guides**: [Index](index.md) · [Live TLA+ Capability Matrix & Adoption Guide](gfork_tla_adoption_guide.md) · [Benchmarks](benchmarks.md) · [Verification & Formal Methods](gfork_verification_and_formal.md) · [Agent Guide](agents.md) · [Last-Mile 98/2 Gap & Bridge Research](design/research_98_2_last_mile_gaps_and_bridges.md)
 
@@ -27,7 +27,7 @@
 
 ---
 
-## 1.5. TLA+ & Formal-Methods 11-Rival 98/2 Coverage & Gap Matrix (`53C` ✅ Complete — `11/11 ✅`, `115 DONE`)
+## 1.5. TLA+ & Formal-Methods 11-Rival 98/2 Coverage & Gap Matrix (`53C` ✅ Complete — `11/11 ✅`, `118 DONE`)
 
 *Cross-linked to [TLA+ Adoption Guide](gfork_tla_adoption_guide.md), [Hillel/`warpspec` GPU Note](design/research_hillel_challenge_warpspec_gpu_and_oracle_free_vopr.md), [TLA+ DX/`TypeOK`/CAS Note](design/research_tla_dx_typeok_cas_arena_and_beyond_threshold.md), [1000× Instrumentality/5-Rung/Simplification Note](design/research_tla_instrumentality_packaging_5rung_and_simplification.md), [Parser Amdahl & `FuzzTLA` Note](design/research_tla_parser_amdahl_futamura_and_fuzztla.md), [Cross-Domain Refinement, Fusion & Synergy Playbook](design/research_tla_cross_domain_refinement_and_synergies.md), & [Spock v0.20 Soundness Postmortem & TLA+ Hardening](design/research_spock_v020_soundness_postmortem_and_tla_hardening.md):*
 

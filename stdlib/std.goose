@@ -2484,25 +2484,49 @@ fn split_once(s: u8[:], sep: u8[:]) -> const u8[:], const u8[:], bool {
 // whitespace (is_space, as trim), so no word is empty.
 fn words(s: u8[:]) -> const u8[:][>..] {
     var out: const u8[:][>..] = [];
-    var i = 0;
-    while i < s.len {
-        while i < s.len && is_space(s[i]) { i += 1; }
-        let start = i;
-        while i < s.len && !is_space(s[i]) { i += 1; }
-        if i > start { out.push(s[start..i]); }
-    }
+    each_word(s) { w => out.push(w); };
     return out;
 }
 
 // F(word) for each word, without building the array.
+// Split 8B SWAR loop + tail proves `load_le64` and `s[start..end]` abortfree!
 fn each_word<F>(s: u8[:]) {
+    var start = 0;
     var i = 0;
-    while i < s.len {
-        while i < s.len && is_space(s[i]) { i += 1; }
-        let start = i;
-        while i < s.len && !is_space(s[i]) { i += 1; }
-        if i > start { F(s[start..i]); }
+    while i <= s.len - 8 {
+        var spaces = words_detail::space_bits(load_le64(s, i));
+        while spaces != 0 {
+            let end = i + ((ctz(spaces) >> 3) & 7);
+            if start >= 0 && end > start && end <= s.len { F(s[start..end]); }
+            start = end + 1;
+            spaces &= spaces - 1;
+        }
+        i += 8;
     }
+    var x: u64 = 0;
+    for c, j in s[i..] { x |= (c as u64) << 8 * j; }
+    x |= (' ' as u64) << 8 * (s.len - i);
+    var spaces = words_detail::space_bits(x);
+    while spaces != 0 {
+        let off = (ctz(spaces) >> 3) & 7;
+        if off <= s.len - i {
+            let end = i + off;
+            if start >= 0 && end > start { F(s[start..end]); }
+            if end == s.len { break; }
+            start = end + 1;
+        }
+        spaces &= spaces - 1;
+    }
+}
+
+// Bit 7 of each byte in x that is ASCII whitespace. Each addition stays
+// within its byte lane, so carries cannot affect neighboring bytes.
+pure inline fn words_detail::space_bits(x: u64) -> u64 {
+    let low = x & 0x7f7f7f7f7f7f7f7f;
+    let not_blank = (low ^ 0x2020202020202020) + 0x7f7f7f7f7f7f7f7f;
+    let from_tab = low + 0x7777777777777777; // low >= 9
+    let past_cr = low + 0x7272727272727272; // low >= 14
+    return (~not_blank | (from_tab & ~past_cr)) & ~x & 0x8080808080808080;
 }
 
 // The parts with sep between them, appended to out; T any u8 array or slice type.

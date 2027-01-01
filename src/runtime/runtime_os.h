@@ -4460,25 +4460,32 @@ GS_API int64_t gs_os_clock_ns(void) {
 }
 
 #ifdef _WIN32
-/* M4 (Bruce Dawson): High-resolution WaitableTimer (Win10 1803+) avoiding 15.6 ms
-   Sleep(1) quantization AND zero system-wide timeBeginPeriod(1) battery pollution! */
+/* High-resolution WaitableTimer (Win10 1803+) avoiding 15.6 ms Sleep(1) quantization
+   with zero system-wide timeBeginPeriod(1) battery pollution. Resolves both kernel32
+   entry points dynamically so TinyCC needs no extra imports, caches pre-1803 fallback
+   on ERROR_INVALID_PARAMETER, and requests least-privilege TIMER_MODIFY_STATE|SYNCHRONIZE. */
 static int gs_win_sleep_hires_ms(int64_t ms) {
     typedef HANDLE (WINAPI *gs_cwte_fn)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+    typedef BOOL (WINAPI *gs_swt_fn)(HANDLE, const LARGE_INTEGER *, LONG, PVOID, PVOID, BOOL);
     static volatile LONG state = 0; /* 0 = init, 1 = busy, 2 = ready, 3 = unsupported */
     static gs_cwte_fn f_cwte = NULL;
+    static gs_swt_fn f_swt = NULL;
     LONG st = InterlockedCompareExchange(&state, 0, 0);
     if (st == 3) return 0;
     if (st != 2) {
         if (InterlockedCompareExchange(&state, 1, 0) == 0) {
             HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-            if (k32) f_cwte = (gs_cwte_fn)(void *)GetProcAddress(k32, "CreateWaitableTimerExW");
-            InterlockedExchange(&state, f_cwte ? 2 : 3);
+            if (k32) {
+                f_cwte = (gs_cwte_fn)(void *)GetProcAddress(k32, "CreateWaitableTimerExW");
+                f_swt = (gs_swt_fn)(void *)GetProcAddress(k32, "SetWaitableTimer");
+            }
+            InterlockedExchange(&state, (f_cwte && f_swt) ? 2 : 3);
         } else {
             while ((st = InterlockedCompareExchange(&state, 0, 0)) == 1) Sleep(0);
             if (st != 2) return 0;
         }
     }
-    if (!f_cwte) return 0;
+    if (!f_cwte || !f_swt) return 0;
     /* CREATE_WAITABLE_TIMER_MANUAL_RESET (0x1) | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (0x2) */
     HANDLE h = f_cwte(NULL, NULL, 0x00000003u, TIMER_MODIFY_STATE | SYNCHRONIZE);
     if (!h) {
@@ -4487,7 +4494,7 @@ static int gs_win_sleep_hires_ms(int64_t ms) {
     }
     LARGE_INTEGER due;
     due.QuadPart = -(ms * 10000LL); /* 100 ns units, negative = relative */
-    int ok = SetWaitableTimer(h, &due, 0, NULL, NULL, FALSE) != 0;
+    int ok = f_swt(h, &due, 0, NULL, NULL, FALSE) != 0;
     if (ok) WaitForSingleObject(h, INFINITE);
     CloseHandle(h);
     return ok;
@@ -4497,9 +4504,10 @@ static int gs_win_sleep_hires_ms(int64_t ms) {
 GS_API void gs_os_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
 #ifdef _WIN32
-    /* Use high-res waitable timer for short sleeps (<= 60 s) so Sleep(1) takes ~1.7 ms
-       instead of 15.62 ms with zero global timer-interrupt pollution. */
-    if (ms <= 60000 && gs_win_sleep_hires_ms(ms)) return;
+    /* Use high-res waitable timer up to 1e9 ms (~11.5 d; prevents ms * 10000LL overflow). */
+    if (ms <= 1000000000LL && gs_win_sleep_hires_ms(ms)) return;
+    /* Sleep takes 32 bits, the largest of them meaning INFINITE: a longer
+       sleep goes in parts. */
     while (ms > 0) {
         DWORD part = ms > 0x7fffffff ? 0x7fffffff : (DWORD)ms;
         Sleep(part);

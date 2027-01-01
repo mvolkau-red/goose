@@ -3329,16 +3329,17 @@ GOOSE_IMPL string TypeCheck::CycleStoreError(VarDef *root, const string &more) {
 // entries, outermost first: step(i) is a (function, specialization) pair,
 // with no function for a function value's body, which `from` cannot name.
 // The innermost call on it of a function the return names must be t (§7.9),
-// and every specialization after it lies between them, needing t as well.
+// and every specialization after it lies between them, needing t as well. On
+// the path of a function nothing calls there may be none (`uncalled`).
 template<typename F>
 void TypeCheck::NeedOnPath(FnSpec *spec, FnSpec::Need need, Node *at, int n, F step) {
-    auto t = need.target;
     auto found = n - 1;
     while (found >= 0 && !need.Names(step(found).first)) found--;
-    if (found < 0)
-        Error(at, cat("call to ", spec->sf->name, " requires an enclosing call of ", t->sf->name,
-                      " (it does `return ... from ", t->sf->name, "`)"));
-    if (step(found).second != t)
+    auto name = need.named->front()->name;
+    if (found < 0 && !uncalled)
+        Error(at, cat("call to ", spec->sf->name, " requires an enclosing call of ", name,
+                      " (it does `return ... from ", name, "`)"));
+    if (found >= 0 && step(found).second != need.target)
         Error(at, "recursive call changes the enclosing specialization of a long-distance return");
     for (auto i = found + 1; i < n; i++) AddNeed(step(i).second, need);
 }
@@ -3595,10 +3596,10 @@ GOOSE_IMPL void TypeCheck::CheckExport(SFunction *sf) {
         if (!p.type) fail(cat("parameter ", p.name, " needs a type"));
         if (p.defaultval) fail(cat("parameter ", p.name, " cannot have a default"));
     }
-    set<string_view> names = { sf->name };
-    auto foreign = false;
-    if (sf->body) ScanForeignFrom(sf->body, names, foreign);
-    if (foreign) fail("cannot use return ... from across the C boundary");
+    for (auto sp : sf->specs)
+        if (!sp->failed && !sp->neednames.empty())
+            fail(cat("cannot use return ... from across the C boundary: it must be within a call "
+                     "of ", sp->neednames[0].named->front()->name));
     if (sf->specs.size() != 1)
         fail("could not resolve one concrete function signature");
     auto spec = sf->specs[0];
@@ -4684,9 +4685,20 @@ GOOSE_IMPL void TypeCheck::CheckReturn(Return *r) {
             if (frames[i].isfunval || !frames[i].sf) continue;
             for (auto t : targets) if (frames[i].sf == t) tf = i;
         }
-        if (tf < 0)
+        if (tf < 0 && !uncalled)
             Error(r, cat("return from ", r->from, ": no enclosing call of ", r->from,
                          " on this compile-time call path"));
+        if (tf < 0) {
+            // What the target returns is not known before there is a call of
+            // it, so neither is what the values here have to be. The null
+            // target matches no call, so a call path with one of it checks
+            // this body anew (GetOrCreateSpec).
+            FnSpec::Need need { nullptr, &*fnsets.insert(targets).first };
+            for (auto &f : frames) AddNeed(f.spec, need);
+            r->vals.clear();
+            reachable = false;
+            return;
+        }
     } else if (frames.back().isfunval) {
         // One written in a global initializer or a default has none.
         auto named = NamedSpec(frames.back().lexspec);
@@ -4813,9 +4825,9 @@ GOOSE_IMPL void TypeCheck::CheckReturn(Return *r) {
 }
 
 // ------------------------------------------------------------------
-// Thread entry points (§11.2): one specialization per thread_fn, whose
-// body is checked like any other, reached from a spawn or from the
-// driver rather than from a call.
+// Thread entry points (§11.2): one specialization per thread_fn, made by
+// a spawn or by the driver rather than by a call. A spawn needs only its
+// signature; the body is checked later, as a root (CheckSpawned).
 
 GOOSE_IMPL FnSpec *TypeCheck::EnsureThreadSpec(SFunction *sf, Line l) {
     if (sf->brokensig) throw Abandoned {};
@@ -4845,7 +4857,8 @@ GOOSE_IMPL FnSpec *TypeCheck::EnsureThreadSpec(SFunction *sf, Line l) {
     noview.cls = -1;
     spec->views.resize(spec->argtypes.size(), noview);
     SpecsOf(sf).push_back(spec);
-    CheckSpecBody(spec, nullptr, l);
+    // One a frame's layout check makes is not the program's (SpecsOf).
+    if (!layoutdepth) spawned.push_back({ spec, l });
     return spec;
 }
 

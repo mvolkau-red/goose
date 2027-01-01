@@ -6546,7 +6546,17 @@ int Main(int argc, char **argv) {
     }
     if (!shaderfile.empty()) {
         try {
-            DumpShader(shaderfile, shadersource);
+            auto blob = CompileShaderFile(shaderfile);
+            if (optlevel > 0) {
+                auto tool = FindSpirvOpt();
+                if (!tool.path.empty()) {
+                    ShaderOptStats st;
+                    if (!OptimizeShaderBlob(blob, tool, st) && !st.warn.empty())
+                        fprintf(stderr, "warning: spirv-opt failed on %s (%s); keeping unoptimized SPIR-V\n",
+                                shaderfile.c_str(), st.warn.c_str());
+                }
+            }
+            DumpShaderBlob(blob, shadersource);
         } catch (CompileError &e) {
             PrintDiagnosticText(e.msg);
             return 1;
@@ -7936,6 +7946,10 @@ int Main(int argc, char **argv) {
                 return 1;
             }
         }
+        // Release `goose build`: optimize embedded SPIR-V (both `GSHD` & `GBDL` Vulkan bundles) with
+        // `spirv-opt` when installed (skipped for --debug, --fast/-O0, --dry-run, JIT and checks).
+        if (verb == "build" && !debug && !fastbuild && optlevel > 0 && !nocgen && !dryrun)
+            OptimizeShaders(ast, verbose || stats, msgs);
         auto t_cg = chrono::steady_clock::now();
         // Sidecar headers share --include's position after generated types.
         // They belong to every loaded package, not just those with a native

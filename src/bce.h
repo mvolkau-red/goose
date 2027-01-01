@@ -407,8 +407,13 @@ struct BCE {
         // re-bindable place's length since its last rebind (LeLenHolds).
         small_vector<int, 4> lestated;
         bool dead = false;      // The code here never runs (Never).
+        // Names this state of the above, for the graph kept of it (BuildGraph):
+        // whatever changes them calls Changed. 0: of no graph.
+        int ver = 0;
     };
     Flow flow;
+    int flowseq = 0;
+    void Changed() { flow.ver = ++flowseq; }
     int nextgen = 0;
 
     static constexpr int64_t INF = INT64_MAX;
@@ -481,12 +486,13 @@ struct BCE {
         }
         for (auto &f : flow.facts)
             if (f.l == l && f.r == r) {
-                if (c < f.c) { f.c = c; f.prov = prov; }       // Keep the strongest.
-                else if (c == f.c && prov < f.prov) f.prov = prov;
+                if (c < f.c) { f.c = c; f.prov = prov; Changed(); }       // Keep the strongest.
+                else if (c == f.c && prov < f.prov) { f.prov = prov; Changed(); }
                 return;
             }
         if (flow.facts.size() >= MAXFACTS) flow.facts.erase(flow.facts.begin());
         flow.facts.push_back({ l, r, c, prov });
+        Changed();
     }
 
     // ------------------------------------------------------------------
@@ -1261,7 +1267,9 @@ struct BCE {
         vector<BceWitnessEdge> edges;
         vector<int64_t> dist;
         vector<int> prev_edge;
-        vector<Fact> facts_snap;
+        int flow_ver = 0;
+        const void *assuming = nullptr;
+        uint64_t assumemask = 0;
         size_t ixpid_sz = 0, tmplen_sz = 0, tmpival_sz = 0, lelen_sz = 0;
         int cyc_v = -1;
         bool valid = false;
@@ -1272,8 +1280,6 @@ struct BCE {
         if (l == r) { proof_cache.valid = false; return 0; }
         return DistsFrom(l, span(&r, 1))[0];
     }
-
-    struct Edge { int a, b; int64_t w; };
 
     // Whether n nodes have a cycle of negative length among the edges: paths
     // from everywhere still shorten in the last round only around one. The
@@ -1302,90 +1308,110 @@ struct BCE {
         return true;
     }
 
-    // Shortest paths from `l` to each base in `to`: one run serves every
-    // target, which is what relating a call's arguments pairwise needs. The
-    // graph is the facts and the bases they name, few enough to sit in place.
-    // With `rev`, the paths run the other way: from each base in `to` to `l`.
-    // `cycle` reports whether the facts contradict one another instead.
-    small_vector<int64_t, 4> DistsFrom(Base l, span<const Base> to, bool rev = false,
-                                       bool *cycle = nullptr) {
-        small_vector<Base, 16> nodes = { Zero(), l };
-        auto add = [&](const Base &b) {
-            for (auto &x : nodes) if (x == b) return;
-            nodes.push_back(b);
-        };
-        for (auto &b : to) add(b);
-        for (auto &f : flow.facts) { add(f.l); add(f.r); }
-        // Length bases of index and bound types' arrays.
-        if (!ixpid.empty())
-            for (size_t i = 0; i < nodes.size(); i++) {
-                auto [pid, slack] = IndexBoundOf(nodes[i]);
-                if (pid >= 0) add(LenBase(pid));
-            }
-        // Length bases contributed by granted v <= len(P) + c invariants.
-        if (!lelen.empty())
-            for (size_t i = 0; i < nodes.size(); i++) {
-                if (nodes[i].kind != BK_VAR) continue;
-                auto v = varof[nodes[i].id];
-                auto it = lelen.find(v);
-                if (it != lelen.end())
-                    for (auto [pid, c] : it->second)
-                        if (LeLenHolds(nodes[i], v, pid)) add(LenBase(pid));
-            }
-        auto idx = [&](const Base &b) {
-            for (size_t i = 0; i < nodes.size(); i++) if (nodes[i] == b) return (int)i;
-            return -1;
-        };
-        struct Edge { int a, b; int64_t w; uint8_t prov = 1; };
-        small_vector<Edge, 32> edges;
-        for (auto &f : flow.facts) edges.push_back({ idx(f.l), idx(f.r), f.c, f.prov });
-        for (size_t i = 0; i < nodes.size(); i++) {
-            auto &b = nodes[i];
+    // The flow's facts and the axioms of the bases they name, as a graph: an
+    // edge says `nodes[a] <= nodes[b] + w`. It is kept from one query to the
+    // next while the flow stays as it is (Flow::ver). What else the axioms
+    // are read from (ge0, lelen, ixpid) changes only between walks, each of
+    // which starts from a flow of its own.
+    struct Edge {
+        int a, b;
+        int64_t w;
+        uint8_t prov = 1;
+        bool operator==(const Edge &) const = default;
+    };
+    vector<Base> nodes;
+    vector<Edge> edges;
+    int graphver = 0;
+
+    int NodeAt(const Base &b) {
+        for (size_t i = 0; i < nodes.size(); i++) if (nodes[i] == b) return (int)i;
+        return -1;
+    }
+    int NodeOf(const Base &b) {
+        if (auto i = NodeAt(b); i >= 0) return i;
+        nodes.push_back(b);
+        return (int)nodes.size() - 1;
+    }
+
+    // The axioms of the nodes from `from` on, and of the length bases those
+    // name in turn.
+    void Axioms(size_t from) {
+        for (size_t n = from; n < nodes.size(); n++) {
+            auto b = nodes[n];
+            auto i = (int)n;
             if (b.kind == BK_LEN) {
-                edges.push_back({ 0, (int)i, 0, 2 });         // 0 <= len.
+                edges.push_back({ 0, i, 0, 2 });              // 0 <= len.
                 // len <= 2^48 (§10.4), or a limited array's capacity.
                 auto cap = places[b.id].cap;
-                edges.push_back({ (int)i, 0, cap >= 0 && cap < LENMAX ? cap : LENMAX, 3 });
+                edges.push_back({ i, 0, cap >= 0 && cap < LENMAX ? cap : LENMAX, 3 });
             } else if (b.kind == BK_TMP) {
                 auto it = tmpival.find(b.id);
                 if (it != tmpival.end()) {
-                    edges.push_back({ 0, (int)i, SatSub(0, it->second.first), 4 });
-                    edges.push_back({ (int)i, 0, it->second.second, 4 });
+                    edges.push_back({ 0, i, SatSub(0, it->second.first), 4 });
+                    edges.push_back({ i, 0, it->second.second, 4 });
                 }
             } else if (b.kind == BK_VAR) {
                 auto v = varof[b.id];
                 auto t = v->type;
                 if (t && t->kind == TY_INT && IntBits(t->intstorage) < 64) {
                     auto [lo, hi] = IntRange(t->intstorage);
-                    edges.push_back({ 0, (int)i, -lo, 5 });
-                    edges.push_back({ (int)i, 0, hi, 5 });
+                    edges.push_back({ 0, i, -lo, 5 });
+                    edges.push_back({ i, 0, hi, 5 });
                 }
-                if (Ge0(v)) edges.push_back({ 0, (int)i, 0, 6 });
+                if (Ge0(v)) edges.push_back({ 0, i, 0, 6 });
                 if (IsIndexT(t) && !t->ix->opt) {
-                    edges.push_back({ 0, (int)i, 0, 7 });   // Unsigned, u64 too.
+                    edges.push_back({ 0, i, 0, 7 });   // Unsigned, u64 too.
                     auto at = t->ix->arr ? t->ix->arr->type : nullptr;
                     if (at && IsArrayKind(at, A_FIXED) && at->arr->size >= 0) {
                         auto upper = at->arr->size + (t->ix->upto ? 0 : -1);
-                        if (upper >= 0) edges.push_back({ (int)i, 0, std::min(upper, LENMAX), 7 });
+                        if (upper >= 0) edges.push_back({ i, 0, std::min(upper, LENMAX), 7 });
                     }
                 }
+                // Granted v <= len(P) + c invariants.
                 auto it = lelen.find(v);
                 if (it != lelen.end())
-                    for (auto [pid, c] : it->second) {
-                        if (!LeLenHolds(b, v, pid)) continue;
-                        auto li = idx(LenBase(pid));
-                        if (li >= 0) edges.push_back({ (int)i, li, c, 8 });
-                    }
+                    for (auto [pid, c] : it->second)
+                        if (LeLenHolds(b, v, pid)) edges.push_back({ i, NodeOf(LenBase(pid)), c, 8 });
             }
+            // Index and bound types: v <= len(P) + slack.
+            if (ixpid.empty()) continue;
+            auto [pid, slack] = IndexBoundOf(b);
+            if (pid >= 0) edges.push_back({ i, NodeOf(LenBase(pid)), slack, 7 });
         }
-        // Index and bound types: v <= len(P) + slack.
-        if (!ixpid.empty())
-            for (size_t i = 0; i < nodes.size(); i++) {
-                auto [pid, slack] = IndexBoundOf(nodes[i]);
-                if (pid < 0) continue;
-                auto li = idx(LenBase(pid));
-                if (li >= 0) edges.push_back({ (int)i, li, slack, 7 });
-            }
+    }
+
+    void BuildGraph() {
+        nodes.assign(1, Zero());
+        edges.clear();
+        for (auto &f : flow.facts) {
+            auto a = NodeOf(f.l);
+            edges.push_back({ a, NodeOf(f.r), f.c, f.prov });
+        }
+        Axioms(0);
+    }
+
+    // Shortest paths from `l` to each base in `to`: one run serves every
+    // target, which is what relating a call's arguments pairwise needs.
+    // With `rev`, the paths run the other way: from each base in `to` to `l`.
+    // `cycle` reports whether the facts contradict one another instead.
+    small_vector<int64_t, 4> DistsFrom(Base l, span<const Base> to, bool rev = false,
+                                       bool *cycle = nullptr) {
+        if (!flow.ver || graphver != flow.ver) {
+            BuildGraph();
+            graphver = flow.ver;
+        } else {
+            #ifndef NDEBUG
+            auto n = nodes;
+            auto e = edges;
+            BuildGraph();
+            assert(n == nodes && e == edges);   // Else a change of the flow did not call Changed.
+            #endif
+        }
+        // Bases no fact names join for this query.
+        auto nnodes = nodes.size(), nedges = edges.size();
+        auto start = NodeOf(l);
+        for (auto &b : to) NodeOf(b);
+        Axioms(nnodes);
         // One array's length under its several names. A name that no node has is
         // left out, since nothing is known by it: with an inlined call each
         // having its own, the names of a body can be many.
@@ -1398,14 +1424,14 @@ struct BCE {
                 auto it = std::find_if(first.begin(), first.end(),
                                        [&](auto &f) { return f.a == a; });
                 if (it == first.end()) { first.push_back({ a, (int)i }); continue; }
-                edges.push_back({ (int)i, it->node, 0 });
-                edges.push_back({ it->node, (int)i, 0 });
+                edges.push_back({ (int)i, it->node, 0, 1 });
+                edges.push_back({ it->node, (int)i, 0, 1 });
             }
         }
         // What a simd loop may assume of the values it tests on entry.
         if (assuming)
             for (size_t k = 0; k < assuming->abases.size(); k++) {
-                auto i = assumemask >> k & 1 ? idx(assuming->abases[k]) : -1;
+                auto i = assumemask >> k & 1 ? NodeAt(assuming->abases[k]) : -1;
                 if (i < 0) continue;
                 auto &as = assuming->facts->assumes[k];
                 edges.push_back({ 0, i, SatSub(0, as.lo), 1 });
@@ -1413,11 +1439,13 @@ struct BCE {
             }
         if (cycle) {
             *cycle = NegativeCycle(nodes.size(), edges);
+            nodes.resize(nnodes);
+            edges.resize(nedges);
             return {};
         }
         small_vector<int64_t, 16> dist;
         dist.resize(nodes.size(), INF);
-        dist[idx(l)] = 0;
+        dist[start] = 0;
         const bool track_prev = claims && !rev;
         small_vector<int, 16> prev_e;
         if (track_prev) prev_e.resize(nodes.size(), -1);
@@ -1449,7 +1477,9 @@ struct BCE {
             for (auto &e : edges) proof_cache.edges.push_back({ e.a, e.b, e.w, e.prov });
             proof_cache.dist.assign(dist.begin(), dist.end());
             proof_cache.prev_edge.assign(prev_e.begin(), prev_e.end());
-            proof_cache.facts_snap = flow.facts;
+            proof_cache.flow_ver = flow.ver;
+            proof_cache.assuming = assuming;
+            proof_cache.assumemask = assumemask;
             proof_cache.ixpid_sz = ixpid.size();
             proof_cache.tmplen_sz = tmplen.size();
             proof_cache.tmpival_sz = tmpival.size();
@@ -1457,7 +1487,9 @@ struct BCE {
             proof_cache.cyc_v = cyc_v;
         }
         small_vector<int64_t, 4> r;
-        for (auto &b : to) r.push_back(dist[idx(b)]);
+        for (auto &b : to) r.push_back(dist[NodeAt(b)]);
+        nodes.resize(nnodes);
+        edges.resize(nedges);
         return r;
     }
 
@@ -2811,6 +2843,7 @@ struct BCE {
         if (!freshvars || !freshvars->count(v)) anybump = true;
         auto old = VarBase(v);
         flow.vgen.Set(VarId(v), ++nextgen);
+        Changed();
         if (vksum) vksum->insert(v);
         if (!bridge) return;
         auto it = mono.find(v);
@@ -2831,6 +2864,7 @@ struct BCE {
         if (!freshvars || !freshvars->count(places[pid].rootv)) anybump = true;
         auto old = LenBase(pid);
         flow.pgen.Set(pid, ++nextgen);
+        Changed();
         if (ksum) ksum->insert(pid);
         if (rebind && rbsum) rbsum->insert(pid);
         else if (shsum && dir <= 0) shsum->insert(pid);
@@ -2854,6 +2888,7 @@ struct BCE {
         }
         auto old = LenBase(pid);
         flow.pgen.Set(pid, ++nextgen);
+        Changed();
         auto nw = LenBase(pid);
         AddFactB(nw, old, delta);            // new <= old + delta.
         AddFactB(old, nw, SatSub(0, delta)); // old <= new - delta.
@@ -3015,6 +3050,7 @@ struct BCE {
                 if (places[pid].rootv == root) return true;
             return false;
         });
+        Changed();
     }
 
     // A reference stored into a field or element slot, in storage tu owns
@@ -4789,6 +4825,7 @@ struct BCE {
             if (e.r == vb) e.c -= c;
         }
         erase_if(flow.excluded, [](const Exclusion &e) { return e.c <= -CCAP || e.c >= CCAP; });
+        Changed();
         for (auto &l : flow.lins)
             if (l.x.b == vb) l.x.off = SatSub(l.x.off, c);
         erase_if(flow.lins, [](const Lin &l) { return !SmallOff(l.x.off); });
@@ -4935,10 +4972,12 @@ struct BCE {
         auto id = VarId(v);
         auto at = std::lower_bound(st.begin(), st.end(), id);
         if (at != st.end() && *at == id) st.erase(at);
+        Changed();
         auto vb = VarBase(v);
         for (auto [pid, c] : it->second)
             if (rebound.count(pid) && !Query(vb, LenBase(pid), c)) return;
         st.insert(std::lower_bound(st.begin(), st.end(), id), id);
+        Changed();
     }
 
     // The operator a compound assignment applies, for those whose result
@@ -6358,6 +6397,7 @@ struct BCE {
                 if (t.b == v.p) continue;
                 r.facts.push_back({ v.p, t.b, t.off });
                 r.facts.push_back({ t.b, v.p, SatSub(0, t.off) });
+                r.ver = ++flowseq;
             }
             return r;
         }
@@ -6365,6 +6405,7 @@ struct BCE {
         r.dead = a.dead;
         for (auto &e : a.excluded)
             if (b.Excludes(e.l, e.r, e.c)) r.excluded.push_back(e);
+        r.ver = ++flowseq;
         for (auto &f : a.facts)
             for (auto &g : b.facts)
                 if (f.l == g.l && f.r == g.r) {
@@ -6445,6 +6486,7 @@ struct BCE {
                 flow.facts.push_back({ ph.p, t.b, t.off });
                 flow.facts.push_back({ t.b, ph.p, SatSub(0, t.off) });
             }
+            Changed();
             // A variable this flow does not name may not exist on it: nothing
             // is said about it, nor by way of it.
             small_vector<Base, 32> here;

@@ -225,20 +225,14 @@ inline BceSubProof ExtractBceSubProof(BCE &bce, BCE::Base l, BCE::Base r, int64_
         return sp;
     }
 
-    // Fast path (`CP-025`): reuse `DistsFrom`'s already-computed `prev_edge[]` + provenance edges,
-    // strictly guarded against stale flow/axiom snapshots.
+    // Fast path (`CP-025` + `1ac31301` O(1) `flow.ver`): reuse `DistsFrom`'s already-computed
+    // `prev_edge[]` + provenance edges, strictly guarded against stale flow/axiom/simd-assume state.
     auto cache_fresh = [&]() -> bool {
         auto &pc = bce.proof_cache;
-        if (!pc.valid || !(pc.src == l)) return false;
-        if (pc.facts_snap.size() != bce.flow.facts.size() ||
-            pc.ixpid_sz != bce.ixpid.size() || pc.tmplen_sz != bce.tmplen.size() ||
-            pc.tmpival_sz != bce.tmpival.size() || pc.lelen_sz != bce.lelen.size())
-            return false;
-        for (size_t i = 0; i < pc.facts_snap.size(); i++) {
-            auto &a = pc.facts_snap[i], &b = bce.flow.facts[i];
-            if (!(a.l == b.l && a.r == b.r && a.c == b.c && a.prov == b.prov)) return false;
-        }
-        return true;
+        return pc.valid && pc.src == l && pc.flow_ver != 0 && pc.flow_ver == bce.flow.ver &&
+               pc.assuming == bce.assuming && pc.assumemask == bce.assumemask &&
+               pc.ixpid_sz == bce.ixpid.size() && pc.tmplen_sz == bce.tmplen.size() &&
+               pc.tmpival_sz == bce.tmpival.size() && pc.lelen_sz == bce.lelen.size();
     };
     if (cache_fresh()) {
         auto &pc = bce.proof_cache;

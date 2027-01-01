@@ -6,7 +6,7 @@ namespace goose {
 
 const RuntimeFile runtime_files[] = {
     { "runtime.h", string_view(
-R"GSRT(/* Goose runtime вЂ” the part every compiler-generated C file starts with.
+R"GSRT(/* Goose runtime — the part every compiler-generated C file starts with.
    Plain C99 (+ #pragma pack, alignment typedefs); compiles with MSVC,
    gcc, clang, and tcc. Kept deliberately small: per-operation behavior (push,
    indexing, field access) is emitted inline by the compiler; only genuinely
@@ -119,7 +119,7 @@ R"GSRT(/* Every float operation rounds on its own. A C compiler may otherwise
 #endif
 
 )GSRT"
-R"GSRT(/* The function a dynamic extern is called through (В§7.10). Its pointer has
+R"GSRT(/* The function a dynamic extern is called through (§7.10). Its pointer has
    the Goose declaration's C types, which match the library's in layout but
    not in name (struct Point_g for the library's Point), so clang's
    -fsanitize=function would report a call that the ABI makes sound. */
@@ -133,7 +133,7 @@ R"GSRT(/* The function a dynamic extern is called through (В§7.10). Its pointe
 R"GSRT(#ifndef GS_NEED_THREADS
 #define GS_NEED_THREADS 0
 #endif
-/* par for (В§11.3) forks its iterations onto a pool of native threads
+/* par for (§11.3) forks its iterations onto a pool of native threads
    (runtime_threads.h): the compiler defines GS_NEED_PAR for a program with
    one, and the runtime object has the pool as it has the workers. The
    in-process TinyCC backend cannot place thread-local storage, so there a
@@ -147,7 +147,7 @@ R"GSRT(#ifndef GS_NEED_THREADS
 #define GS_PAR 0
 #endif
 #ifndef GS_DEBUG
-#define GS_DEBUG 0          /* 1: overflow, `as` range, and tag checks (В§9.3). */
+#define GS_DEBUG 0          /* 1: overflow, `as` range, and tag checks (§9.3). */
 #endif
 
 )GSRT"
@@ -185,7 +185,7 @@ R"GSRT(/* Configuration; all overridable from the compile command line. */
 #endif
 /* The address space the program means to spend on data stack regions over
    every thread program at once, which is what caps hardware_threads()
-   (В§11.2): the regions it holds, less the main program's, divided by a
+   (§11.2): the regions it holds, less the main program's, divided by a
    worker's. Not enforced at reservation; what the platform refuses is
    retried smaller (gs_reserve_region). */
 #ifndef GS_STACK_BUDGET
@@ -201,7 +201,7 @@ R"GSRT(/* Configuration; all overridable from the compile command line. */
 #ifndef GS_ABORT_ON_FAIL
 #define GS_ABORT_ON_FAIL 0  /* 1: runtime errors abort() rather than _Exit(1). */
 #endif
-/* В§10.4 caps a stack reservation at 2^48 bytes, which is what lets the
+/* §10.4 caps a stack reservation at 2^48 bytes, which is what lets the
    compiler treat every size, count and index as fitting in 48 bits: the
    guard region enforces it, so no growth path needs its own check. */
 #if GS_STACK_RESERVE > (1ull << 48)
@@ -262,7 +262,7 @@ static inline uint64_t gs_select_cmov_u64(uint32_t cond, uint64_t a, uint64_t b)
 #else
 #define GS_SELECT_SCALAR(T, c, a, b) (GS_UNPREDICTABLE(c) ? (a) : (b))
 #endif
-/* Of an `extern pure fn` (В§7.10): two calls with nothing written between
+/* Of an `extern pure fn` (§7.10): two calls with nothing written between
    them give one result. */
 #if defined(__GNUC__) || defined(__clang__)
 #define GS_PURE __attribute__((pure))
@@ -320,7 +320,7 @@ R"GSRT(#define GS_CAT_(a, b) a##b
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Aborts (В§9.3). Not catchable; message + nonzero exit, or in a contained
+   Aborts (§9.3). Not catchable; message + nonzero exit, or in a contained
    worker message + the end of that worker. Compiler-emitted checks carry an
    error id plus a file (a static string in the generated code) and line;
    runtime-internal failures use gs_panic, which always exits. The int64_t
@@ -375,7 +375,7 @@ R"GSRT(typedef struct {
 R"GSRT(GS_API GS_NORETURN void gs_panic(const char *msg);
 GS_API GS_NORETURN void gs_abort(int err, const char *file, int line);
 GS_API GS_NORETURN void gs_abort_loc(const gs_trap *t);
-/* The program's own abort(msg) (В§9.3): the message is Goose bytes, not a C
+/* The program's own abort(msg) (§9.3): the message is Goose bytes, not a C
    string, so it goes out with an explicit length. */
 GS_API GS_NORETURN void gs_abort_msg(const uint8_t *msg, int64_t len, const char *file,
                                      int line);
@@ -391,7 +391,7 @@ GS_API void gs_cols_note(const void *h);
 GS_API void gs_cols_release(int mark);
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line);
 GS_API GS_NORETURN void gs_idxfail_at(int64_t i, int64_t n, const gs_loc *at);
-/* chunk(k, n) and chunk_at(bounds, k) (В§3.3): the k-th run's bounds, lo
+/* chunk(k, n) and chunk_at(bounds, k) (§3.3): the k-th run's bounds, lo
    and one past its end. chunk cuts len into n runs whose lengths differ by
    at most one, the longer ones first; chunk_at takes the k-th pair of a
    non-decreasing bounds array that stays inside the length. For a marked
@@ -473,7 +473,7 @@ static GS_NOINLINE void gs_coro_scribble(void) {
 #endif
 
 )GSRT"
-R"GSRT(/* Versions (В§7.12, В§11.3): the compiler writes the body of a simd fn, and of
+R"GSRT(/* Versions (§7.12, §11.3): the compiler writes the body of a simd fn, and of
    every function that holds a simd for, once per instruction-set level, the
    baseline under the function's name, and the baseline calls the highest
    version the CPU supports. The levels are 0, the target's own (SSE2 on
@@ -500,7 +500,7 @@ R"GSRT(   clang and gcc build a version through the target attribute, and find t
    function has versions where it has a lowered loop, in a program that
    therefore has runtime_lanes.h, which turns them on. Elsewhere (arm64,
    TinyCC) there is the one level. */
-/* Whole-vector elementwise arithmetic (spec В§6.1). Where the C compiler has
+/* Whole-vector elementwise arithmetic (spec §6.1). Where the C compiler has
    GCC's vector extensions, an elementwise operation on a struct or fixed
    array of 2 to 16 floats of one width, 16, 32 or 64 bytes with no padding,
    is one operation on a vector type of the same layout. Lane by lane it
@@ -590,7 +590,7 @@ R"GSRT(#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || 
 #else
 #define GS_SIMD_VERSION(lv, declared, lowered) (((declared) || !GS_DEBUG) && GS_SIMD_HAS(lv))
 #endif
-/* simd for (В§11.3): the compiler checked that the loop's iterations are
+/* simd for (§11.3): the compiler checked that the loop's iterations are
    independent, so the C compiler may vectorize it without proving that
    itself: each compiler's "ignore vector dependencies" pragma, directly
    before the for. Under a compiler without one the loop is as any other. */
@@ -867,7 +867,7 @@ static inline void gs_simd_require(void) {
 )GSRT"
 R"GSRT(/* math's mul_add (runtime_ext.h): x * y + z, rounded once where the code
    is built for FMA and twice where it is not, so its results are the
-   implementation's (В§7.12). GS_MUL_ADD_BASE says which for code built for
+   implementation's (§7.12). GS_MUL_ADD_BASE says which for code built for
    the target as a whole: fused on arm64 and on x86-64 built for AVX2 or
    past it (-march=x86-64-v3, clang-cl's /arch:AVX2), separate everywhere
    else, under TinyCC and under MSVC. MSVC compiles fma() to a call into the
@@ -1015,9 +1015,9 @@ R"GSRT(static int gs_memeq(const void *a, const void *b, size_t n) {
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Integer semantics (В§6.2): every operation runs at its operands' type. The
-   operations compute wide (so wrap is defined in C), truncate back, and вЂ” when
-   the generated C is compiled with -DGS_DEBUG=1 вЂ” abort when the wide result
+   Integer semantics (§6.2): every operation runs at its operands' type. The
+   operations compute wide (so wrap is defined in C), truncate back, and — when
+   the generated C is compiled with -DGS_DEBUG=1 — abort when the wide result
    does not fit the type. Shifts mask their count to the width; division is
    zero-checked always.
 
@@ -1026,7 +1026,7 @@ R"GSRT(   In a release build every operation is a macro whose body is the
    expression the debug function would have returned. An optimizing backend
    inlines either form to the same instruction, but a backend that does not
    inline (libtcc, or any -O0 build) would otherwise pay a call for every
-   arithmetic operation in the program вЂ” which measured as 13-37% of total
+   arithmetic operation in the program — which measured as 13-37% of total
    runtime across the benchmarks.
 
 )GSRT"
@@ -1152,7 +1152,7 @@ static T gs_shr_##SFX(T a, int64_t n) { \
     return (T)((int64_t)a >> (n & (BITS - 1))); }
 
 )GSRT"
-R"GSRT(/* Unsigned types wrap modulo 2^width by definition (В§6.2) in every build:
+R"GSRT(/* Unsigned types wrap modulo 2^width by definition (§6.2) in every build:
    plain C unsigned arithmetic, truncated back to the width. */
 #define GS_INTOPS_U(SFX, T, MAX, BITS) \
 static T gs_add_##SFX(T a, T b) { return (T)(a + b); } \
@@ -1410,7 +1410,7 @@ R"GSRT(static uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) {
 }
 
 )GSRT"
-R"GSRT(/* `as!` float-to-int: truncate toward zero, wrap modulo 2^64 (В§6.3). Defined
+R"GSRT(/* `as!` float-to-int: truncate toward zero, wrap modulo 2^64 (§6.3). Defined
    the same on every platform, unlike a raw C cast of an out-of-range value.
    A value lies in the i64 range exactly when its truncation does, and there
    the C cast truncates by itself (one hardware conversion, where trunc() is
@@ -1433,7 +1433,7 @@ static int64_t gs_f2iwrap(double d) {
 }
 
 )GSRT"
-R"GSRT(/* `as` conversion checks (В§6.3): abort in debug builds whenever the
+R"GSRT(/* `as` conversion checks (§6.3): abort in debug builds whenever the
    conversion would change the value, naming the value, the target type and
    the cast's file and line; identity/plain casts in release, which drop all
    three unevaluated. A conversion to a float is a plain C cast in every build
@@ -1488,7 +1488,7 @@ R"GSRT(#endif
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Lanes (В§11.3): a `simd for` whose body the compiler lowered itself
+   Lanes (§11.3): a `simd for` whose body the compiler lowered itself
    (codegen_spmd.h) runs GS_VW(U) consecutive iterations at once, a lane
    each, as C over the vocabulary below. T is an element type (i8 ... u64,
    f32, f64) and U the loop's lane unit in bits, the width whose lanes fill
@@ -1496,7 +1496,7 @@ R"GSRT(/* ----------------------------------------------------------------------
    in it is a vector of two registers. GS_V(T, U) is the vector type and
    GS_VM(U) a mask, a vector of signed integers of the unit's width that are
    all ones or zero per lane. Every operation computes in each lane what the
-   scalar operation computes (В§6.2, В§6.3), so the lowered loop leaves what
+   scalar operation computes (§6.2, §6.3), so the lowered loop leaves what
    the scalar loop leaves, which is the loop under every compiler without
    this vocabulary (GS_SPMD 0: TinyCC), in a debug build, and for the
    iterations a whole vector does not cover.
@@ -1763,7 +1763,7 @@ R"GSRT(/* Masks. */
 #endif
 
 )GSRT"
-R"GSRT(/* Arithmetic at T. A signed integer's wraps (В§6.2), so it is computed on
+R"GSRT(/* Arithmetic at T. A signed integer's wraps (§6.2), so it is computed on
    the unsigned lanes; a shift count is taken modulo the width. */
 #define GS_VBIN_kf(T, U, op, a, b) ((a) op (b))
 #define GS_VBIN_ku(T, U, op, a, b) ((a) op (b))
@@ -1783,7 +1783,7 @@ R"GSRT(/* Arithmetic at T. A signed integer's wraps (В§6.2), so it is computed
 #define gs_vshl(T, U, a, n) \
     ((GS_V(T, U))((GS_VUN(T, U))(a) << ((GS_VUN(T, U))(n) & (GS_VB_##T - 1))))
 #define gs_vshr(T, U, a, n) ((a) >> ((n) & (GS_VB_##T - 1)))
-/* Integer division (В§6.2). gs_vdivk and gs_vmodk take a divisor d that is
+/* Integer division (§6.2). gs_vdivk and gs_vmodk take a divisor d that is
    the same in every lane and neither 0 nor -1, which the compiler has seen
    to: one vector operation, the remainder Euclidean as the scalar one is.
    gs_vdivl and gs_vmodl divide lane by lane for the lanes of mask m, each as
@@ -2279,7 +2279,7 @@ R"GSRT(   The generic form gives a lane that is off index 0, an element wherever
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Data stacks (В§1.2, Appendix C.1/C.4): large reserved regions, committed on
+   Data stacks (§1.2, Appendix C.1/C.4): large reserved regions, committed on
    use, bump-pointer allocation, watermark restore on scope exit. Emitted code
    holds them per thread program via gs_stks (index = the hidden gs_sp
    argument plus a per-function constant); globals own dedicated stacks. The
@@ -2385,7 +2385,7 @@ GS_HOSTED_API void gs_hosted_unmark_thread(void);
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Dynamic externs (В§7.10): the shared libraries the program's extern blocks
+   Dynamic externs (§7.10): the shared libraries the program's extern blocks
    name, and the functions it calls through them, bound by name as the
    program starts. */
 
@@ -2411,7 +2411,7 @@ GS_API void gs_dl_bind(const gs_dllib *libs, int64_t nlibs, const gs_dlbind *bin
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Threads and typed queues (В§11.2), runtime_threads.h. */
+   Threads and typed queues (§11.2), runtime_threads.h. */
 
 )GSRT"
 R"GSRT(GS_API int64_t gs_hardware_threads(void);
@@ -2430,7 +2430,7 @@ GS_API uint8_t gs_thread_wait(int64_t id, uint8_t **msg, int64_t *len,
 GS_API void gs_free_msg(uint8_t *msg);
 
 )GSRT"
-R"GSRT(/* par for (В§11.3): runs body over the chunks of lo..hi, contiguous and of
+R"GSRT(/* par for (§11.3): runs body over the chunks of lo..hi, contiguous and of
    lengths differing by at most one, the calling thread taking chunk 0 and
    the pool's threads the rest, and returns once every chunk has. The pool
    is the process's, started at the first fork, sized to leave a logical CPU
@@ -2446,7 +2446,7 @@ GS_API void gs_par_for(gs_par_fn body, void *env, int64_t lo, int64_t hi);
 GS_API int64_t gs_par_chunks(int64_t lo, int64_t hi);
 #endif
 #define GS_PAR_MAXCHUNKS 256
-/* A float reduction's fixed shape (В§11.3): the range cut into at most
+/* A float reduction's fixed shape (§11.3): the range cut into at most
    GS_RED_BLOCKS blocks of equal share, a block's iterations accumulated in
    GS_RED_LANES lanes by their position in it, the lanes folded in order into
    the block's value and the blocks' values in order into the variable, so the
@@ -2709,7 +2709,7 @@ R"GSRT(#endif  /* GS_RUNTIME_OBJECT */
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Slice pools (В§5.4, `reusable[]`). A pool's freelist is a tree of its free
+   Slice pools (§5.4, `reusable[]`). A pool's freelist is a tree of its free
    (index, count) spans, kept on a data stack of its own in nodes of
    GS_SPAN_NODE bytes (runtime_impl.h). The emitted code grows the element
    region and fills elements; these only keep the spans, and each takes the
@@ -2736,7 +2736,7 @@ GS_API void gs_spans_free(uint8_t *base, int64_t *n, uint8_t **top, gs_stack *st
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   varint (В§3.6): ULEB128; struct/payload/offset values additionally zigzag. */
+   varint (§3.6): ULEB128; struct/payload/offset values additionally zigzag. */
 
 )GSRT"
 R"GSRT(static int64_t gs_uleb_read(const uint8_t *p) {
@@ -2867,7 +2867,7 @@ static int gs_is_le(void) {
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Text forms (В§3.7): the gs_fmt_* functions write a value's text at dst and
+   Text forms (§3.7): the gs_fmt_* functions write a value's text at dst and
    return the byte count (at most GS_FMT_MAX); print/str/format are built on
    them. A float takes the shortest form that still round-trips. */
 
@@ -2884,7 +2884,7 @@ GS_API int64_t gs_fmt_bool(uint8_t *dst, int64_t v);
 GS_API int64_t gs_fmt_quoted(uint8_t *dst, const uint8_t *s, int64_t n);
 
 )GSRT"
-R"GSRT(/* print(...) (В§3.7): the whole line, rendered first, in one write. */
+R"GSRT(/* print(...) (§3.7): the whole line, rendered first, in one write. */
 GS_API void gs_out_bytes(const uint8_t *p, int64_t len);
 GS_API void gs_err_bytes(const uint8_t *p, int64_t len);
 
@@ -3165,7 +3165,7 @@ static inline uint8_t gs_pm_parse_u64(const uint8_t *p, int64_t n, uint64_t hi, 
 )GSRT"
     ) },
     { "runtime_impl.h", string_view(
-R"GSRT(/* Goose runtime вЂ” what runtime.h declares and leaves to the runtime: aborts,
+R"GSRT(/* Goose runtime — what runtime.h declares and leaves to the runtime: aborts,
    the data stack regions and the faults that reach them, slice pool
    freelists, byte search, text forms and printing. Follows runtime.h, in a
    standalone program's unit or in the runtime object (runtime.h has the
@@ -3283,7 +3283,7 @@ R"GSRT(GS_API GS_NORETURN void gs_panic(const char *msg) {
 }
 
 )GSRT"
-R"GSRT(/* The end of a failed check or abort(msg) (В§9.3), whose message is `len`
+R"GSRT(/* The end of a failed check or abort(msg) (§9.3), whose message is `len`
    bytes at `msg` and the location after it. A contained worker's keeps the
    message, without the "goose runtime error: " every printed one starts
    with, and ends that worker; anything else's prints it and ends the
@@ -4609,7 +4609,7 @@ GS_API uint8_t gs_trim_memory(void) {
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Slice pools (В§5.4, `reusable[]`). The freelist holds the free (index,
+   Slice pools (§5.4, `reusable[]`). The freelist holds the free (index,
    count) spans, no two of them touching, in a B+ tree ordered by index:
    leaves hold spans, and every inner entry holds the first index and the
    largest count in the subtree under it, which is what lets first fit, the
@@ -6048,7 +6048,7 @@ static void gs_rt_release(void) {
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Text forms (В§3.7). */
+   Text forms (§3.7). */
 
 )GSRT"
 R"GSRT(/* Integers are written by a digit loop rather than printf, whose locale
@@ -7059,7 +7059,7 @@ R"GSRT(GS_API void gs_zero_nt_bytes(uint8_t *dst, int64_t n) {
 )GSRT"
     ) },
     { "runtime_threads.h", string_view(
-R"GSRT(/* Goose runtime вЂ” threads and typed queues (В§11.2), as runtime.h declares
+R"GSRT(/* Goose runtime — threads and typed queues (§11.2), as runtime.h declares
    them. Follows runtime_impl.h. A standalone program's unit compiles only
    hardware_threads() unless the program uses threads or queues (the compiler
    defines GS_NEED_THREADS 1 before the runtime paste); the runtime object
@@ -7438,7 +7438,7 @@ R"GSRT(/* ----------------------------------------------------------------------
    completed; neither repeated waits nor unjoined workers retain resources,
    but for a bit for the id of each contained worker that aborted, and its
    message until a wait takes it. Workers still
-   running at process exit are killed by teardown (В§11.2). */
+   running at process exit are killed by teardown (§11.2). */
 
 )GSRT"
 R"GSRT(typedef struct gs_thread {
@@ -8920,7 +8920,7 @@ R"GSRT(/* Goose runtime: extern-fn support, spliced in after the generated type
    stack). The runtime object has no generated types, and lays out the ones
    it uses here as codegen does (CodeGen::EmitCoreTypes, CT). An --include
    header follows this and may use what it defines. The generated program
-   calls the OS primitives behind stdlib/os.goose (spec В§7.10), slice_pool's
+   calls the OS primitives behind stdlib/os.goose (spec §7.10), slice_pool's
    span tree (both defined in runtime_os.h) and std's byte search directly
    from `extern "gs_..." fn` declarations; no prototype is emitted for a
    function declared here. */
@@ -15751,25 +15751,32 @@ GS_API int64_t gs_os_clock_ns(void) {
 
 )GSRT"
 R"GSRT(#ifdef _WIN32
-/* M4 (Bruce Dawson): High-resolution WaitableTimer (Win10 1803+) avoiding 15.6 ms
-   Sleep(1) quantization AND zero system-wide timeBeginPeriod(1) battery pollution! */
+/* High-resolution WaitableTimer (Win10 1803+) avoiding 15.6 ms Sleep(1) quantization
+   with zero system-wide timeBeginPeriod(1) battery pollution. Resolves both kernel32
+   entry points dynamically so TinyCC needs no extra imports, caches pre-1803 fallback
+   on ERROR_INVALID_PARAMETER, and requests least-privilege TIMER_MODIFY_STATE|SYNCHRONIZE. */
 static int gs_win_sleep_hires_ms(int64_t ms) {
     typedef HANDLE (WINAPI *gs_cwte_fn)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+    typedef BOOL (WINAPI *gs_swt_fn)(HANDLE, const LARGE_INTEGER *, LONG, PVOID, PVOID, BOOL);
     static volatile LONG state = 0; /* 0 = init, 1 = busy, 2 = ready, 3 = unsupported */
     static gs_cwte_fn f_cwte = NULL;
+    static gs_swt_fn f_swt = NULL;
     LONG st = InterlockedCompareExchange(&state, 0, 0);
     if (st == 3) return 0;
     if (st != 2) {
         if (InterlockedCompareExchange(&state, 1, 0) == 0) {
             HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-            if (k32) f_cwte = (gs_cwte_fn)(void *)GetProcAddress(k32, "CreateWaitableTimerExW");
-            InterlockedExchange(&state, f_cwte ? 2 : 3);
+            if (k32) {
+                f_cwte = (gs_cwte_fn)(void *)GetProcAddress(k32, "CreateWaitableTimerExW");
+                f_swt = (gs_swt_fn)(void *)GetProcAddress(k32, "SetWaitableTimer");
+            }
+            InterlockedExchange(&state, (f_cwte && f_swt) ? 2 : 3);
         } else {
             while ((st = InterlockedCompareExchange(&state, 0, 0)) == 1) Sleep(0);
             if (st != 2) return 0;
         }
     }
-    if (!f_cwte) return 0;
+    if (!f_cwte || !f_swt) return 0;
     /* CREATE_WAITABLE_TIMER_MANUAL_RESET (0x1) | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (0x2) */
     HANDLE h = f_cwte(NULL, NULL, 0x00000003u, TIMER_MODIFY_STATE | SYNCHRONIZE);
     if (!h) {
@@ -15778,7 +15785,7 @@ static int gs_win_sleep_hires_ms(int64_t ms) {
     }
     LARGE_INTEGER due;
     due.QuadPart = -(ms * 10000LL); /* 100 ns units, negative = relative */
-    int ok = SetWaitableTimer(h, &due, 0, NULL, NULL, FALSE) != 0;
+    int ok = f_swt(h, &due, 0, NULL, NULL, FALSE) != 0;
     if (ok) WaitForSingleObject(h, INFINITE);
     CloseHandle(h);
     return ok;
@@ -15789,9 +15796,10 @@ static int gs_win_sleep_hires_ms(int64_t ms) {
 R"GSRT(GS_API void gs_os_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
 #ifdef _WIN32
-    /* Use high-res waitable timer for short sleeps (<= 60 s) so Sleep(1) takes ~1.7 ms
-       instead of 15.62 ms with zero global timer-interrupt pollution. */
-    if (ms <= 60000 && gs_win_sleep_hires_ms(ms)) return;
+    /* Use high-res waitable timer up to 1e9 ms (~11.5 d; prevents ms * 10000LL overflow). */
+    if (ms <= 1000000000LL && gs_win_sleep_hires_ms(ms)) return;
+    /* Sleep takes 32 bits, the largest of them meaning INFINITE: a longer
+       sleep goes in parts. */
     while (ms > 0) {
         DWORD part = ms > 0x7fffffff ? 0x7fffffff : (DWORD)ms;
         Sleep(part);
@@ -17572,7 +17580,7 @@ GS_API uint8_t gs_os_dev_signal_ready(void) {
     { "goose.h", string_view(
 R"GSRT(/* goose.h -- for C compiled on its own, a package's or a program's sidecar
    C (docs/packages.md): the Goose values an extern fn hands it that C
-   cannot spell from the layouts alone (spec В§7.10, C.2). A `T[>..]&`
+   cannot spell from the layouts alone (spec §7.10, C.2). A `T[>..]&`
    parameter arrives as a gs_rref, the resizable's header and its data
    stack. C may write its elements and append whole ones at the stack's
    top, moving the top and the header's count together, as gs_bld_append
