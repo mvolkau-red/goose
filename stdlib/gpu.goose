@@ -1226,6 +1226,22 @@ trusted fn memset_u32<T>(ctx: const DeviceContext&, buf: const GpuBuf<T>&, val: 
     assert(cuda_rt::memset_u32(buf.dptr, val, buf.bytes / 4, ctx.stream) == 0)
 }
 
+// In-pass GPU buffer fill (`vkCmdFillBuffer` / `cuMemsetD32Async` on the active pass, eliminating extra WDDM submits).
+trusted fn pass_memset_u32<T>(pass: ComputePass&, buf: const GpuBuf<T>&, val: u32) {
+    assert(pass.ctx != 0 && pass.stream != 0 && buf.dptr != 0 && (buf.bytes % 4) == 0)
+    assert(pass.backend == buf.backend && pass.ctx == buf.ctx)
+    if buf.backend == Backend.CpuEmu {
+        emu_fill_u32(buf.emu_id, buf.bytes, val)
+        return
+    }
+    if buf.backend == Backend.Vulkan {
+        assert(vk_rt::pass_fill_u32(pass.stream, buf.dptr, val, buf.bytes / 4) == 0)
+        return
+    }
+    assert(cuda_rt::ctx_bind(pass.ctx) == 0)
+    assert(cuda_rt::memset_u32(buf.dptr, val, buf.bytes / 4, pass.stream) == 0)
+}
+
 trusted fn upload_slice<T>(ctx: const DeviceContext&, buf: const GpuBuf<T>&, src: const T[:]) {
     assert(ctx.ctx != 0 && ctx.stream != 0 && buf.dptr != 0 && src.len <= buf.len)
     assert(ctx.backend == buf.backend && ctx.ctx == buf.ctx)

@@ -438,6 +438,11 @@ fn import_sqlite(db_path: const u8[:]) -> bool {
     let db = sqlite::open_readonly(db_path);
     if db == 0 { return false; }
     defer sqlite::close(db);
+    return import_sqlite_db(db);
+}
+
+fn import_sqlite_db(db: i64) -> bool {
+    if db == 0 { return false; }
 
     reset();
     var tmp: u8[>..] = [];
@@ -774,8 +779,8 @@ fn maybe_evict_cold_comments() {
     }
 }
 
-// Commit-before-mutate favorite helper (commits durably to `conduit_wal_actor` when `wal_enabled` BEFORE mutating `G_FAVS`!).
-fn exec_favorite_rows(urow: i32, arow: i32, out: u8[>..]&, wal_enabled: bool = false) -> bool {
+// Commit-before-mutate favorite helper (commits durably to `conduit_wal_actor` when `WAL` BEFORE mutating `G_FAVS`!).
+fn exec_favorite_rows_impl<const WAL: bool>(urow: i32, arow: i32, out: u8[>..]&) -> bool {
     let uid = G_USERS[urow].id;
     let aid = G_ARTICLES[arow].id;
     if !gfork_records::junc_has(G_FAVS, (urow as i64) + 1, arow) {
@@ -783,7 +788,7 @@ fn exec_favorite_rows(urow: i32, arow: i32, out: u8[>..]&, wal_enabled: bool = f
         binary::put_u64le(rec[..], 0, uid as! u64);
         binary::put_u64le(rec[..], 8, aid as! u64);
         let fid = (uid << 32) ^ aid;
-        if !commit_wal_durable(TBL_FAVORITES, fid, rec[..], wal_enabled) { return false; }
+        #if WAL { if !commit_wal_durable(TBL_FAVORITES, fid, rec[..], true) { return false; } }
         let _ = gfork_records::junc_put(G_FAVS, (urow as i64) + 1, arow);
         wal_append_frame(TBL_FAVORITES, fid, rec[..]);
     }
@@ -793,20 +798,37 @@ fn exec_favorite_rows(urow: i32, arow: i32, out: u8[>..]&, wal_enabled: bool = f
     return true;
 }
 
+fn exec_favorite_rows(urow: i32, arow: i32, out: u8[>..]&, wal_enabled: bool = false) -> bool {
+    if wal_enabled { return exec_favorite_rows_impl<true>(urow, arow, out); }
+    return exec_favorite_rows_impl<false>(urow, arow, out);
+}
+
+fn exec_favorite_rows_mem(urow: i32, arow: i32, out: u8[>..]&) -> bool {
+    return exec_favorite_rows_impl<false>(urow, arow, out);
+}
+
 // `POST /api/articles/:slug/favorite` — idempotent bitmap insert + commit-before-mutate durable WAL!
-fn exec_favorite(slug: const u8[:], tok: const u8[:], out: u8[>..]&, wal_enabled: bool = false) -> i64 {
+fn exec_favorite_impl<const WAL: bool>(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
     let urow = lookup_user_row(tok);
     if unlikely(urow < 0) { return write_err(out, 401, "a token is needed"); }
     let arow = lookup_article_row(slug);
     if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
-    if !exec_favorite_rows(urow, arow, out, wal_enabled) { return write_err(out, 500, "wal commit failed"); }
+    if !exec_favorite_rows_impl<WAL>(urow, arow, out) { return write_err(out, 500, "wal commit failed"); }
     return 200;
 }
 
+fn exec_favorite(slug: const u8[:], tok: const u8[:], out: u8[>..]&, wal_enabled: bool = false) -> i64 {
+    if wal_enabled { return exec_favorite_impl<true>(slug, tok, out); }
+    return exec_favorite_impl<false>(slug, tok, out);
+}
+
+fn exec_favorite_mem(slug: const u8[:], tok: const u8[:], out: u8[>..]&) -> i64 {
+    return exec_favorite_impl<false>(slug, tok, out);
+}
+
 // Commit-before-mutate comment helper (commits durably BEFORE mutating `G_COMMENTS` / `G_COLD_ARENA`!).
-fn exec_comment_validated(urow: i32, arow: i32, cbody: const u8[:],
-                          override_ts: const u8[:], out: u8[>..]&,
-                          wal_enabled: bool = false) -> bool {
+fn exec_comment_validated_impl<const WAL: bool>(urow: i32, arow: i32, cbody: const u8[:],
+                                                override_ts: const u8[:], out: u8[>..]&) -> bool {
     let cid = G_NEXT_CMT_ID;
     let aid = G_ARTICLES[arow].id;
     var iso_stack: u8[24] = [0; 24];
@@ -825,7 +847,7 @@ fn exec_comment_validated(urow: i32, arow: i32, cbody: const u8[:],
     rec.append(hdr[..]);
     rec.append(ts_slice);
     rec.append(cbody);
-    if !commit_wal_durable(TBL_COMMENTS, cid, rec[..], wal_enabled) { return false; }
+    #if WAL { if !commit_wal_durable(TBL_COMMENTS, cid, rec[..], true) { return false; } }
 
     G_NEXT_CMT_ID = cid + 1;
     let bh = gfork_records::arena_put(G_COLD_ARENA, cbody);
@@ -848,15 +870,38 @@ fn exec_comment_validated(urow: i32, arow: i32, cbody: const u8[:],
     return true;
 }
 
-fn exec_comment(slug: const u8[:], tok: const u8[:], cbody: const u8[:],
-                override_ts: const u8[:], out: u8[>..]&, wal_enabled: bool = false) -> i64 {
+fn exec_comment_validated(urow: i32, arow: i32, cbody: const u8[:],
+                          override_ts: const u8[:], out: u8[>..]&,
+                          wal_enabled: bool = false) -> bool {
+    if wal_enabled { return exec_comment_validated_impl<true>(urow, arow, cbody, override_ts, out); }
+    return exec_comment_validated_impl<false>(urow, arow, cbody, override_ts, out);
+}
+
+fn exec_comment_validated_mem(urow: i32, arow: i32, cbody: const u8[:],
+                              override_ts: const u8[:], out: u8[>..]&) -> bool {
+    return exec_comment_validated_impl<false>(urow, arow, cbody, override_ts, out);
+}
+
+fn exec_comment_impl<const WAL: bool>(slug: const u8[:], tok: const u8[:], cbody: const u8[:],
+                                      override_ts: const u8[:], out: u8[>..]&) -> i64 {
     let urow = lookup_user_row(tok);
     if unlikely(urow < 0) { return write_err(out, 401, "a token is needed"); }
     if unlikely(cbody.len == 0) { return write_err(out, 422, "a comment needs a body"); }
     let arow = lookup_article_row(slug);
     if unlikely(arow < 0) { return write_err(out, 404, "article not found"); }
-    if !exec_comment_validated(urow, arow, cbody, override_ts, out, wal_enabled) { return write_err(out, 500, "wal commit failed"); }
+    if !exec_comment_validated_impl<WAL>(urow, arow, cbody, override_ts, out) { return write_err(out, 500, "wal commit failed"); }
     return 200;
+}
+
+fn exec_comment(slug: const u8[:], tok: const u8[:], cbody: const u8[:],
+                override_ts: const u8[:], out: u8[>..]&, wal_enabled: bool = false) -> i64 {
+    if wal_enabled { return exec_comment_impl<true>(slug, tok, cbody, override_ts, out); }
+    return exec_comment_impl<false>(slug, tok, cbody, override_ts, out);
+}
+
+fn exec_comment_mem(slug: const u8[:], tok: const u8[:], cbody: const u8[:],
+                    override_ts: const u8[:], out: u8[>..]&) -> i64 {
+    return exec_comment_impl<false>(slug, tok, cbody, override_ts, out);
 }
 
 inline fn lookup_user_by_id(uid: i64) -> i32 {
@@ -864,9 +909,8 @@ inline fn lookup_user_by_id(uid: i64) -> i32 {
 }
 
 // `POST /api/articles` commit-before-mutate fast path!
-fn exec_create_article_validated(arow_u: i32, author_id: i64, slug: const u8[:], title: const u8[:],
-                                 desc: const u8[:], body: const u8[:], out: u8[>..]&,
-                                 wal_enabled: bool = false) -> bool {
+fn exec_create_article_validated_impl<const WAL: bool>(arow_u: i32, author_id: i64, slug: const u8[:], title: const u8[:],
+                                                       desc: const u8[:], body: const u8[:], out: u8[>..]&) -> bool {
     let id = G_NEXT_ART_ID;
     let cr_ts: const u8[:] = "2026-01-01T00:00:00.000Z";
     var arec: u8[>..] = [];
@@ -884,7 +928,7 @@ fn exec_create_article_validated(arow_u: i32, author_id: i64, slug: const u8[:],
     arec.append(desc);
     arec.append(body);
     arec.append(cr_ts);
-    if !commit_wal_durable(TBL_ARTICLES, id, arec[..], wal_enabled) { return false; }
+    #if WAL { if !commit_wal_durable(TBL_ARTICLES, id, arec[..], true) { return false; } }
 
     G_NEXT_ART_ID = id + 1;
     let slug_h = gfork_records::arena_put(G_HOT_ARENA, slug);
@@ -904,19 +948,42 @@ fn exec_create_article_validated(arow_u: i32, author_id: i64, slug: const u8[:],
     return true;
 }
 
+fn exec_create_article_validated(arow_u: i32, author_id: i64, slug: const u8[:], title: const u8[:],
+                                 desc: const u8[:], body: const u8[:], out: u8[>..]&,
+                                 wal_enabled: bool = false) -> bool {
+    if wal_enabled { return exec_create_article_validated_impl<true>(arow_u, author_id, slug, title, desc, body, out); }
+    return exec_create_article_validated_impl<false>(arow_u, author_id, slug, title, desc, body, out);
+}
+
+fn exec_create_article_validated_mem(arow_u: i32, author_id: i64, slug: const u8[:], title: const u8[:],
+                                     desc: const u8[:], body: const u8[:], out: u8[>..]&) -> bool {
+    return exec_create_article_validated_impl<false>(arow_u, author_id, slug, title, desc, body, out);
+}
+
 // `POST /api/articles` — enforces `UNIQUE(slug)` + commit-before-mutate durable WAL + Hot/Cold slabs!
-fn exec_create_article(slug: const u8[:], title: const u8[:], desc: const u8[:],
-                       body: const u8[:], author_id: i64, out: u8[>..]&, wal_enabled: bool = false) -> i64 {
+fn exec_create_article_impl<const WAL: bool>(slug: const u8[:], title: const u8[:], desc: const u8[:],
+                                             body: const u8[:], author_id: i64, out: u8[>..]&) -> i64 {
     let arow_u = lookup_user_by_id(author_id);
     if arow_u < 0 || lookup_article_row(slug) >= 0 {
         out.append("{\"ok\":false,\"id\":0}");
         return 500;
     }
-    if !exec_create_article_validated(arow_u, author_id, slug, title, desc, body, out, wal_enabled) {
+    if !exec_create_article_validated_impl<WAL>(arow_u, author_id, slug, title, desc, body, out) {
         out.append("{\"ok\":false,\"id\":0}");
         return 500;
     }
     return 201;
+}
+
+fn exec_create_article(slug: const u8[:], title: const u8[:], desc: const u8[:],
+                       body: const u8[:], author_id: i64, out: u8[>..]&, wal_enabled: bool = false) -> i64 {
+    if wal_enabled { return exec_create_article_impl<true>(slug, title, desc, body, author_id, out); }
+    return exec_create_article_impl<false>(slug, title, desc, body, author_id, out);
+}
+
+fn exec_create_article_mem(slug: const u8[:], title: const u8[:], desc: const u8[:],
+                           body: const u8[:], author_id: i64, out: u8[>..]&) -> i64 {
+    return exec_create_article_impl<false>(slug, title, desc, body, author_id, out);
 }
 
 // `GET /articles` SSR HTML top 20 `ORDER BY id DESC` (HTML-escaped)!

@@ -2,7 +2,7 @@
 
 > **Audience**: Engineering teams with an existing real-world TLA+ / PlusCal corpus who want 10×–500× faster model checking, CI-grade verification, unbounded Z3 proofs, and service-log trace validation **while keeping 100% backward compatibility with Java TLC (`tla2tools.jar`)**.  
 > **Readiness Status Today**: **`gfork-tla-v1.0.0` + Phases 52–53C (`52A` Soundness Fortress + `53B-TLA-GPU1` + `53C-TLA-FIX-TURBO` + `53C-CROSS-PILLAR-TRANSPLANTS` + `53C-SEC-HTTP-JSON-BOMB-DY`) ✅ LIVE (Classical TLC / PlusCal `9.5/10`, Py-Mutant Replacement `9.5/10`, Quint/Apalache-Bridge `9.0/10`)** — Ready today for local dev, IDE/DAP/Studio workflows, & CI acceleration (`93/94` `tlaplus/Examples` parity, `11–814×` vs Java TLC), **24 `goose tla` verbs + 17-gate `--self-test`**, `2→1` `gfork_tla`, **`oracle_denot.goose` + 5-Layer Soundness Fortress**, **McKay/nauty 1-WL auto-symmetry & `stlaplus`/`warpspec` parity (`53C-TLA-FIX-TURBO`)**, **3-tier adaptive GPU BFS v2 + portable `2×u32` CAS 64-bit GPU BFS/rehash/16-level batched `ws_step` (`53B-TLA-GPU1` + `53C-CROSS-PILLAR-TRANSPLANTS`)**, **`1–2 B/state` varint `StopPathLineage`**, **`PAC`-backed `\EE` & full 2-clause Lamport `F -+-> G`**, and **`23` dogfooded `docs/design/*.tla` specs** (incl. reusable `dolev_yao_net` + `vsr_mtls_handshake` + `dpop_envelope_seal` + rammux `http2_conn`) ([§6 Known Production Gaps & Tracked Residuals](#6-known-production-gaps--v10-todos-prioritized-roadmap)).  
-> **Verified Against**: `mvolkau-red/goose` branch `fork` Stage `53C` (`105 DONE`, synced with upstream `939062aa`; C++20 compiler + pure-Goose `tools/tla/` & `packages/gfork_tla/`).  
+> **Verified Against**: `mvolkau-red/goose` branch `fork` Stage `53C` ✅ Complete (`45/45`, `106 DONE`, synced with upstream `939062aa`; C++20 compiler + pure-Goose `tools/tla/` & `packages/gfork_tla/`).  
 > **Standing Maintenance Rule**: Whenever a stage ships a TLA+ feature, closes a Tier-1/Tier-2/`--lift`/`--prove` gap, or uncovers a new caveat, update the [§5 Live TLA+ Capability Matrix](#5-live-tla-capability-matrix-by-tier--stage-53c-live) and [§6 Known Production Gaps](#6-known-production-gaps--v10-todos-prioritized-roadmap) in the same commit, and log any empirical corrections in [correction_plan.md](design/correction_plan.md).  
 > **Companion Reference**: [Verification & Formal Methods](gfork_verification_and_formal.md) · [Live 98/2 Capability Matrix](gfork_capability_matrix.md) · [CLI Flags](gfork_cli_flags.md)
 
@@ -269,14 +269,19 @@ Everything third-party TLA+ teams currently hack together with Python regex scri
 | **`goose tla eval` / `step` / `blame` / `reach`** | Temp `.tla` with fake `Init`, `DUMP`, manual guard bisection, negated-inv hack | `goose tla eval Raft --state '{"term":2}' --expr 'Safety'` *(or `--stdin-jsonl` 10k states in ~5 ms)* · `step` · `blame --inv Safety` · `reach --to 'committed # {}'` |
 | **`goose tla check` / `prove` / `mutate` / `sweep` / `trace` / `diff-tlc` / `graph` / `lift`** | Fragmented `tlc`/`tla2goose`/`auto` binaries & Python sweep scripts | `goose tla check Raft` *(defaults to 4-tier adaptive Z3→Interp→Tier-2→GPU `--gpu`, `--no-adaptive` opt-out, `--workers auto`, `--int32`, `--lib`)* · `mutate` · `sweep --matrix N=2,3,4` · `trace` *(incl. `elle`/`linearize`)* · `diff-tlc` · `graph --format=mermaid` · `lift` |
 
+<!-- check-only -->
 ```goose
 // Programmatic Goose API (same engine used by external CI, internal test/tla_ci.goose & --spec-audit):
 import gfork_tla;
-var rep: gfork_tla::AuditReport = .{};
-let ok = gfork_tla::audit("specs/Raft.tla", "specs/Raft.cfg", .{
-    deep: true, faults: ["Fault=split,drop"], unfair: true, traces: ["logs/run1.jsonl"], ..
-}, rep);
-assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0 vacuity, 0 surviving mutants
+fn audit_raft_example() {
+    var rep = gfork_tla::AuditReport {};
+    var opts = gfork_tla::AuditOpts { deep: true, unfair: true };
+    opts.faults.push("Fault=split,drop");
+    opts.traces.push("logs/run1.jsonl");
+    let ok = gfork_tla::audit("specs/Raft.tla", "specs/Raft.cfg", opts, rep);
+    assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0 vacuity, 0 surviving mutants
+}
+fn main() {}
 ```
 
 > [!NOTE]
@@ -328,7 +333,7 @@ assert(ok && rep.errors == 0 && rep.mutants_survived == 0); // 0 dead actions, 0
 
 ### 6.1 P0 — Hard Blockers for Enterprise TLA+ Corpora & Effortless Vendoring
 - [x] **Dual-Use `packages/gfork_tla/` + `goose tla` CLI Verb & Relocatable Runtime Discovery (Stage 36B ✅)**: Promoted into `packages/gfork_tla/` (`src/blessed.txt`, `stdlib/tla.goose` decoupled via `GOOSE_TLC_BIN`), resolved runtime `.goose` files relative to `DirOf(argv[0])` (`--tla-runtime-dir` / `GOOSE_TLA_DIR`), wired `goose tla <verb>` & `goose sim --verify-tla` in `src/main.cpp` with `PrebuiltToolIsFresh` freshness check.
-- [ ] **Publish Tagged Gfork Release Tarballs (`scripts/package_release.py`, `CP-180r`)**: `scripts/package_release.py` now supports `--profile tla` headless archives and bundles `goose`, `gfork_tla`, `tlc`, `tla2goose`, `tla-auto`, 6 CLIs, `gfork_pack`, `libz3`, `tools/tla/`, and `SHA256SUMS` (`49C` ✅); remaining step is wiring `--profile tla` into `.github/workflows/release.yml` and uploading tagged release archives.
+- [ ] **Publish Tagged Gfork Release Tarballs (`scripts/package_release.py`, `CP-180r`)**: `scripts/package_release.py` supports `--profile tla` headless archives bundling `goose`, `gfork_tla`, `tlc`, `tla2goose`, `tla-auto`, `gfork_pack`, `libz3`, `tools/tla/`, and `SHA256SUMS`, and `.github/workflows/release.yml` now builds, smoke-tests, archives, and uploads `--profile tla` alongside the full PGO+ThinLTO release (`53C` ✅); remaining step is publishing a tagged release.
 - [x] **Post-`gfork-tla-v1.0` Soundness Fortress & Parity Closure (`52A` + `53A` + `53C-TLA-FIX-TURBO` ✅)**: Shipped `2→1` `gfork_tla` consolidation + `tla_text`/`gfork_pack::tar_util` dedup (`CP-181r`), native `.tla` `\EE` (`PAC`-backed) & full 2-clause Lamport `F -+-> G`, `tla2goose --lift-sm`, `oracle_denot.goose` (`CP-177r`/`CP-206`), `wasm_check_trace` (`CP-204r`), and McKay/nauty 1-WL auto-symmetry + `stlaplus`/`warpspec` parity (`53C-TLA-FIX-TURBO` `2d23d40b`).
 - [x] **Bare `\* @sometimes` Silent-Ignore Fix (Stage 36B ✅)**: Binds bare `\* @sometimes` to the following `Op ==` (including `LOCAL Op ==`) and fails closed if orphaned.
 - [x] **Real-World TLA+ Syntax & Lexer Aliases (Stage 36B ✅)**: `[x, y \in S |-> e]`, `[<<x, y>> \in S |-> e]`, `{<<x, y>> \in S : P}`, `CHOOSE <<x, y>> \in S : P`, `EXCEPT ![a, b] = v`, `\land`/`\lor`/`\lnot`/`\neg`/`\leq`/`\le`/`\geq`/`\ge`/`\neq`/`\equiv`/`\subset`/`\supset`/`\supseteq`.

@@ -2406,10 +2406,11 @@ fn k_hybrid_groupby_u64_2x32(k_lo: const u32[:], k_hi: const u32[:], vals: const
                     let _ = gpu::atomic_cas_u32(tab_w1, slot, 0, w1)
                     let _ = gpu::atomic_cas_u32(tab_w0, slot, 0xFFFFFFFF, w0)
                     found = true
-                    break
+                } else {
+                    cur0 = prev
                 }
-                cur0 = prev
             }
+            if found { break }
             for _ in 0..1024 {
                 if cur0 != 0xFFFFFFFF { break }
                 cur0 = gpu::atomic_load_u32(tab_w0, slot)

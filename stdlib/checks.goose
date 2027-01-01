@@ -250,8 +250,8 @@ fn csr_reaches_any(nf: i64, head: const i64[:], adj: const i64[:], start: i64, i
 // Local WAL-read SQLite externs allowed inside web handlers when `allow_sqlite_reads == true`
 // (`sqlite::exec`, `open_raw`, `close`, `sleep_ms`, `read_file`, `tcp::*`, `mget`, etc. remain forbidden!).
 pure fn is_mediated_sqlite_read_extern(nm: const u8[:]) -> bool {
-    return nm == "sqlite::prepare" || nm == "sqlite::step" || nm == "sqlite::stmt_reset" ||
-           nm == "sqlite::clear_bindings" || nm == "sqlite::get_stmt" ||
+    return nm == "sqlite::prepare" || nm == "sqlite::reg_stmt" || nm == "sqlite::step" ||
+           nm == "sqlite::stmt_reset" || nm == "sqlite::clear_bindings" || nm == "sqlite::get_stmt" ||
            nm == "sqlite::last_insert_rowid" || nm == "sqlite::changes" || nm == "sqlite::errmsg" ||
            starts_with(nm, "sqlite::bind_") || starts_with(nm, "sqlite::col_");
 }

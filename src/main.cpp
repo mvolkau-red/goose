@@ -1691,10 +1691,10 @@ Options:
   --stdlib DIR            Override standard library directory.
 )";
     if (topic == "do") return
-R"(usage: goose do <task> [args...]
+R"(usage: goose do [task] [-- task args...]
 
-Runs a task defined in `build.goose` in the current directory (or lists tasks
-when invoked with no task name).
+Runs a task defined in `build.goose` in the current directory (defaults to the
+`default` task when no task name is given).
 )";
     if (topic == "dev") return
 R"(usage: goose dev [options] [file.goose] [-- program args...]
@@ -1770,8 +1770,8 @@ R"(usage: goose init [dir] [--name NAME] [--force]
 Scaffolds a minimal Goose project (`main.goose`, `lib.goose`,
 `test/main_test.goose`, `build.goose`) in `dir` (default `.`) without
 overwriting existing files unless `--force` is given.
-Add `--agentic` (or `--agentic-only`) to initialize `.gfork/store.v1`,
-`AGENTS.md`, `docs/OPERATOR_CARD.md`, and IDE hook/skill bundles.
+Add `--agentic` (or `--agentic-only`) to initialize `AGENTS.md`, `.mcp.json`,
+`.gfork/{.gitignore,.gitattributes,store.v1,sdlc.jsonl}`, and IDE hooks/skills.
 )";
     if (topic == "store") return
 R"(usage: goose store <init|put|get|ls|gc|status|verify> [options]
@@ -1949,17 +1949,23 @@ Options:
 )", COMPILEOPTIONS);
     if (topic == "doc") return
 R"(usage: goose doc file.goose|module [qualified-name] [options]
+       goose doc --build <file.goose> --out <dir>
+       goose doc --serve <file.goose> --port <N> [--once]
 
 Lists the declarations in the file or module, in source order. A module
 name is resolved as an import. With a name, prints each match in that
 module and its imports, with its source location, documentation and members.
 Use a qualified name, or a short name with a module. Parses only: needs no
 main, fetches nothing and runs nothing.
+With `--build`, `--serve`, or `--selftest`, delegates to `tools/doc_serve.goose`
+to generate or serve zero-JS OKLCH living HTML docs & `@spec::scenario` cards.
 
 Options:
   --stdlib dir          The standard library's directory (or GOOSE_STDLIB).
   --offline             Already the default for doc.
   --color when          Color diagnostics: auto, always or never.
+  --build FILE --out D  Build static living HTML docs into directory D.
+  --serve FILE          Serve living HTML docs locally (--port N, --once).
 )";
     if (topic == "fetch") return
 R"(usage: goose fetch [--update] file.goose
@@ -5259,6 +5265,15 @@ int Main(int argc, char **argv) {
     if (verb == "sdlc") return RunGooseTool(exe, "tools/sdlc_verify.goose", "sdlc", argc, argv, firstarg);
     if (verb == "store") return RunGooseTool(exe, "tools/store.goose", "store", argc, argv, firstarg);
     if (verb == "bindgen") return RunGooseTool(exe, "tools/bindgen.goose", "bindgen", argc, argv, firstarg);
+    if (verb == "doc") {
+        for (int i = firstarg; i < argc; i++) {
+            string_view a = argv[i];
+            if (a == "--") break;
+            if (a == "--serve" || a == "--build" || a == "--selftest") {
+                return RunGooseTool(exe, "tools/doc_serve.goose", "doc", argc, argv, firstarg);
+            }
+        }
+    }
     if (verb == "explain") {
         string efmt = "text";
         if (auto ef = getenv("GOOSE_FORMAT"); ef && *ef) efmt = ef;
@@ -6082,7 +6097,7 @@ int Main(int argc, char **argv) {
     if (verb == "test" && !multitest && files.size() > 1) {
         return run_tests_parallel(files);
     }
-    if (files.empty() && (verb == "check" || verb == "build")) {
+    if (files.empty() && (verb == "check" || verb == "build" || verb == "run")) {
         string def_entry;
         if (ResolveDefaultEntry(verb.c_str(), def_entry)) files.push_back(def_entry);
         else if (FileExists("main.goose") && FileExists("src/main.goose")) return 1;

@@ -25,7 +25,7 @@ fn entry(p: Params) {
     let pool = decl_pool();
     let fns = decl_fns();
     var out: u8[>..] = [];
-    var tf: const u8[:] = "";
+    var tf: const u8[:] = pool[..0];
     var tl: i64 = 0;
     for f in fns {
         if decl_str(pool, f.name) == "__top" { tf = decl_str(pool, f.file); tl = f.line; break; }

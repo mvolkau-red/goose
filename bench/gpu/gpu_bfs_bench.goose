@@ -67,10 +67,11 @@ fn k_bfs_grid4_32_2x32(fa_lo: const u32[:], fa_hi: const u32[:],
                         let _ = gpu::atomic_cas_u32(tab_w0, slot, 0xFFFFFFFF, w0);
                         is_new = true;
                         ok_ins = true;
-                        break;
+                    } else {
+                        cur0 = prev;
                     }
-                    cur0 = prev;
                 }
+                if ok_ins { break; }
                 for _ in 0..1024 {
                     if cur0 != 0xFFFFFFFF { break; }
                     cur0 = gpu::atomic_load_u32(tab_w0, slot);

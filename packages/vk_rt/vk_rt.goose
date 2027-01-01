@@ -52,6 +52,7 @@ extern fn pipe_create(ctx: u64, gshd: const u8[:]) -> u64 = "goose_vk_pipe_creat
 extern fn pipe_destroy(pipe: u64) = "goose_vk_pipe_destroy";
 
 extern fn pass_begin(ctx: u64) -> u64 = "goose_vk_pass_begin";
+extern fn pass_fill_u32(pass: u64, buf: u64, val: u32, count: i64) -> i32 = "goose_vk_pass_fill_u32";
 extern fn pass_dispatch(pass: u64, pipe: u64,
                         gx: u32, gy: u32, gz: u32,
                         ro_bufs: const u64[:],

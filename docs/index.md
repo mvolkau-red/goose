@@ -18,14 +18,14 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## Library and tools
 
-* [Standard library](stdlib.md): 97 modules under `stdlib/` (112 incl. `platform/` & `specs/`) — core data
+* [Standard library](stdlib.md): **89** top-level modules under `stdlib/` (**102** git-tracked incl. `platform/` & `specs/`, `-4` diet in `53A`/`53C-DAY1-DX-AND-REPO-DIET`) — core data
   structures (`std`, `dictionary`, `ordered_dictionary`, `string_dictionary`,
   `slot_pool`, `slice_pool`, `bits`, `csr`, `ilp`), math (`vec`, `mat`, `quat`, `math`), OS/tooling
-  (`os`, `fs`, `fs_par`, `proc`, `cli`, `build`, `comptime`, `ffi`, `test`, `prof`), formats/SIMD/codecs (`binary`,
+  (`os`, `fs`, `proc`, `cli`, `build`, `comptime`, `ffi`, `test`, `prof`), formats/SIMD/codecs (`binary`,
   `base64`, `csv`, `json`, `dust`, `derive`, `regex`, `swar`, `vsimd`, `sort_simd`, `blake3`, `zstd`, `gzip`, `brotli`, `lz4`), web/net/storage (`http`, `http_client`, `html`,
-  `sse`, `web_rt`, `web_routes`, `io_ring`, `crypto`, `oidc`, `s3`, `pgwire`, `sql`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_views`, `gfork_query`, `gfork_columns`, `parquet`, `parquet_par`, `arrow_ipc`), verification, living docs & GPU (`tla`, `spec`, `law`, `doc`, `cas`, `sim`,
+  `sse`, `web_rt`, `web_routes`, `io_ring`, `crypto`, `oidc`, `s3`, `gfork_core`, `gfork_kv`, `gfork_records`, `gfork_views`, `gfork_query`, `gfork_columns`, `parquet`, `arrow_ipc`), verification, living docs & GPU (`tla`, `spec`, `law`, `doc`, `cas`, `sim`,
   `linearize`, `elle`, `egraph`, `cap`, `checks`, `exception`, `gpu`, `gpu_col`, `gpu_hybrid`, `gpu_bfs`, `gpu_vopr`), plus `gfx`,
-  `audio`, `physics`, `ui`, `http_io`, `tcp`, `sqlite`, `tls_crypto`, `cuda_rt`, `vk_rt`, `gfork_tla`, `gfork_cluster`, `gfork_bridge`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, `gfork_ml`, `gfork_mem`, `gfork_crdt`, `gfork_sm`, `gfork_sm_web`, and `gfork_pack` packages (plus DR, sympathy, silicon probing/autotuning, prod replay, upgrade-proof, CAS store, bindgen, init, & agent-memory CLI tools `tools/{dr_gameday,sympathy,metal_probe,tune,replay,upgrade_check,store,bindgen,init,verify_hw_leaves,verify_claims,regression_watchdog,evidence_bundle,doc_serve}.goose`, `tools/cli/gmem.goose`, `scripts/dr_drill.sh`, and `test/dr_gameday_sim.goose`).
+  `audio`, `physics`, `ui`, `http_io`, `tcp`, `sqlite` (incl. `sql.goose`), `tls_crypto`, `cuda_rt`, `vk_rt`, `gfork_tla`, `gfork_cluster`, `gfork_bridge`, `gfork_ledger`, `gfork_search`, `gfork_opt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, `gfork_ml`, `gfork_mem`, `gfork_crdt`, `gfork_sm` (incl. `web.goose`), `pgwire`, and `gfork_pack` packages (plus `tools/{dr_gameday,sympathy,metal_probe,tune,replay,upgrade_check,store,bindgen,init,sdlc_verify,conformance_scan,verify_hw_leaves,verify_claims,regression_watchdog,evidence_bundle,doc_serve}.goose`, `tools/cli/{gmem,ggrep,gfd,gdu,gjq,gawk}.goose`, `scripts/dr_drill.sh`, and `test/dr_gameday_sim.goose`).
 * [Polyglot Interop, Hosted Dylibs & Browser OPFS](gfork_polyglot_interop.md): hosted `--shared --flat-c-abi --symbol-prefix` (`H1–H6`), universal pure-Goose `goose bindgen` (C#/.NET `[LibraryImport]`+`[SuppressGCTransition]`, JDK 22+ Panama FFM `critical(true)`, Python `ctypes`+Arrow PyCapsule, TS/WASM/Bun, Go `CGO_ENABLED=0`, Rust/C11/Zig), thin `0x474B` TCP/`AF_UNIX` clients, Polyglot Formal Oracle (`formal_oracle.goose`), & zero-IndexedDB browser `OpfsBlockDev` local-first sync.
 * [Agent CLI & Memory Suite (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk`)](gfork_cli_suite.md): 6 zero-C-dep pure-Goose standalone binaries with verified OWASP-ASI06 agent memory/MCP/UDS daemon (`gmem`), token-economy bounds (`-A/-B/-C`, `--max-columns`, `--max-total`, `--max-bytes`, `--matrix`, `--cas-spill`, `--scrub`, `--map`, `--schema`, `-E`, `--max-results`, `--top`, chunked streaming `gjq`), and the 47-line `gfork-cli` agent skill.
 * [Live 98/2 Capability & Bridge Matrix](gfork_capability_matrix.md): live-tracked, file:line-verified status across all 12 rival domains (SQLite/Turso, FoundationDB, SpacetimeDB, TigerBeetle, Valkey, DuckDB, ClickHouse, Kafka, NATS, RabbitMQ, Temporal/Restate, Turbopuffer), 11-rival TLA+/formal-methods matrix (§1.5), subsystem ceilings, and principled 2% bridges.
@@ -33,10 +33,6 @@ specification. The other documents cover the library, tools, and compiler.
 * [Applied Recipes & Blueprints](recipes/testing_http_auth_storage.md): [HTTP, Auth & Storage Testing Playbook](recipes/testing_http_auth_storage.md) (7-layer zero-container pyramid, `web_rt::test_call_ctx`, `oidc::TestIdp`, `kv_check_all_crash_boundaries`, `scenario_observe<S>` ↔ `goose tla trace`, BDD vs. `@spec::scenario`, & containerless matrix) · [Verified Program & Data-Structure Superoptimization Recipe](recipes/verified_program_superopt.md) (living `examples/dmax_superopt/`, 4-Law RSI & `tune --batch`) · [Mechanical Sympathy & Verified Performance Playbook](recipes/mechanical_sympathy_verification.md) (`metal_probe`, `sympathy`, `E1` math, `vpshufb` FSM, FastLanes, `VirtualRing`) · runnable cluster recipes in `examples/cluster_recipes/`.
 * [TLA+ Adoption Guide & Live TLA+ Capability Matrix](gfork_tla_adoption_guide.md): `gfork-tla-v1.0.0` — Tier-1 `tlc`, Tier-2 `tla2goose`, `--lift`/`--lift-gpu` v2 (`Quotient32BTable`/`GpuTreeDb2L`), `goose tla` 24 verbs (`init`/`review`/`audit`/`shrink`/`infer-types`/`repl`/`dap`/`studio`/`lsp`/`gen-tests`/`imdp`/`gpu-arena`), Z3 `--prove`/`QF_LRA`/`Endive` `--param`, `QD-Hunt`, `FuzzTLA`, & live by-tier support vs. gap tracking.
 * [Verified GPU Compute (`#gpu::kernel`)](gfork_gpu.md): zero-SDK CUDA PTX 6.0, GLSL/SPIR-V 1.3 (`VK_KHR_shader_atomic_int64`, async transfer) & WebGPU WGSL (`gpu_wgsl`), static Z3/BCE abortfree + race-free + `SU/SL/SV`/`Fits32` + `checks::gpu_abi_layout` + `dp4a_s32`, `gpu::open_best()`, linear DMA handles, compressed 4-bit GPU SMEM (`gpu_hybrid`), GPU Exact BFS v2 (`gpu_bfs`, `GpuBfsArena`, `Quotient32BTable`, `GpuTreeDb2L`, `TSTS2`), and GPU multi-seed VOPR (`gpu_vopr`).
-* [Standard library](stdlib.md): the twenty-two modules, from `std`,
-  `dictionary`, `slot_pool` and `slice_pool` to `math`, `os`, `json` and
-  `regex`, and `gfx`, `audio`, `physics` and `ui` for graphics, sound, rigid
-  bodies and widgets. All are written in readable Goose under `stdlib/`.
 * [The command line](command_line.md): every command and option of
   `goose`: running, building and checking programs, what the compiler
   prints, writing the C yourself, the formatter and the language server.
@@ -55,7 +51,7 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## Benchmarks
 
-* [Gfork Performance & Benchmark Ledger](benchmarks.md): single Current-State cross-subsystem dashboard through **Phase 51 (`f5503d0e`)** across HTTP Dragrace, `$12 Server`, Compiler/CAS, Storage, GPU, SIMD/Codecs, CLI Suite, TLA+, Verified Domain Engines (`GforkLedger`, `GforkSearch`, `GforkOpt`, `gfork_prism`, `gfork_evolve`, `gfork_decide`, `gfork_crdt`, `gfork_ml`, `gfork_pack`, `gfork_mem`), Polyglot FFI & Browser OPFS, Phase 50 Silicon/WASM/GPU BFS v2/CROWN/ML-KEM/RIBLT/Free Join, & Phase 51 `Endive`/Semantic Merge/`QD-Hunt`/Potato `F1` Fusion.
+* [Gfork Performance & Benchmark Ledger](benchmarks.md): single Current-State cross-subsystem dashboard through **Phase 53C** across HTTP Dragrace, `$12 Server`, HttpArena, Compiler/CAS, Storage, GPU, SIMD/Codecs, CLI Suite, TLA+, Verified Domain Engines, Datalog vs SQL, Interop, Verif/ML Ops, & Polyglot/Browser OPFS.
 * [Summary](../bench/summary.md): what the sixteen benchmarks show, gains
   and losses, and why.
 * [Results](../bench/results.md): every measurement, against idiomatic and

@@ -99,7 +99,7 @@ if step_name == "cli-tools" {
         "tools/cli/gawk.goose",
         "tools/cli/gmem.goose",
     ];
-    let shared_deps: (const u8[:])[22] = [
+    let shared_deps: (const u8[:])[20] = [
         "stdlib/std.goose",
         "stdlib/os.goose",
         "stdlib/cli.goose",
@@ -118,8 +118,6 @@ if step_name == "cli-tools" {
         "stdlib/blake3.goose",
         "stdlib/csv.goose",
         "stdlib/binary.goose",
-        "stdlib/sidecar.goose",
-        "stdlib/tcp.goose",
         "packages/gfork_pack/pac.goose",
         "packages/gfork_search/code_features.goose",
     ];

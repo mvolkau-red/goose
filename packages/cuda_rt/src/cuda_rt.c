@@ -182,6 +182,10 @@ static void cu_bump_epoch(void) { __atomic_add_fetch(&g_ctx_epoch, 1, __ATOMIC_R
 /* Bounded reusable pinned host staging pool (64 MiB hard cap, context-scoped LRU eviction). */
 #define STAGE_POOL_MAX_SLOTS 32
 #define STAGE_POOL_MAX_BYTES ((size_t)64 * 1024 * 1024)
+/* Bounded context-scoped 32-slot VRAM sub-pool (64 MiB hard cap, LRU eviction) + CUevent pool. */
+#define VRAM_POOL_MAX_SLOTS 32
+#define VRAM_POOL_MAX_BYTES ((size_t)64 * 1024 * 1024)
+#define EVENT_POOL_MAX_SLOTS 32
 #define DIRECT_STAGE_MAX 64
 #define LIVE_CTX_MAX 64
 
@@ -192,6 +196,20 @@ typedef struct {
     int in_use;
     uint64_t lru;
 } StageSlot;
+
+typedef struct {
+    CUdeviceptr ptr;
+    CUcontext ctx;
+    size_t cap;
+    int in_use;
+    uint64_t lru;
+} VramSlot;
+
+typedef struct {
+    CUevent ev;
+    CUcontext ctx;
+    int in_use;
+} EventSlot;
 
 typedef struct {
     void *ptr;
@@ -206,10 +224,18 @@ typedef struct {
 } LiveCtxEntry;
 
 static StageSlot g_stage_pool[STAGE_POOL_MAX_SLOTS];
+static VramSlot g_vram_pool[VRAM_POOL_MAX_SLOTS];
+static EventSlot g_ev_pool[EVENT_POOL_MAX_SLOTS];
 static DirectStageEntry g_direct_stage[DIRECT_STAGE_MAX];
 static LiveCtxEntry g_live_ctxs[LIVE_CTX_MAX];
 static size_t g_stage_pool_bytes = 0;
 static uint64_t g_stage_lru_clock = 0;
+static size_t g_vram_pool_bytes = 0;
+static uint64_t g_vram_lru_clock = 0;
+#ifdef _WIN32
+typedef HANDLE (WINAPI *pfn_CreateWaitableTimerExW)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+static pfn_CreateWaitableTimerExW g_create_waitable_timer_ex = NULL;
+#endif
 static int g_active_ctxs = 0;
 
 static void set_errf(const char *fmt, ...);
@@ -545,6 +571,10 @@ static int ensure_cuda_loaded(void) {
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
+    {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (k32) g_create_waitable_timer_ex = (pfn_CreateWaitableTimerExW)(void *)GetProcAddress(k32, "CreateWaitableTimerExW");
+    }
     HMODULE lib = LoadLibraryExA("nvcuda.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 #else
     void *lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
@@ -724,12 +754,51 @@ void goose_cuda_ctx_close(int32_t dev_idx, uint64_t ctx_h) {
     CUcontext prev_ctx = g_tls_ctx;
     cu_lock();
     int bound = (g_cu.cuCtxSetCurrent(c) == CU_SUCCESS_CODE);
+    int timed_out = ctx_is_timed_out_locked(c);
     int last_for_ctx = ctx_unregister_locked(c);
     int last_global = 0;
     if (g_active_ctxs > 0) g_active_ctxs--;
     if (g_active_ctxs == 0) last_global = 1;
     if (last_for_ctx || last_global) {
         stage_pool_drain_ctx_locked(c, last_global, bound);
+        /* Drain context-scoped 32-slot VRAM sub-pool & CUevent pool. */
+        int can_free = bound && !timed_out;
+        for (int i = 0; i < VRAM_POOL_MAX_SLOTS; i++) {
+            if (!g_vram_pool[i].ptr) continue;
+            if (g_vram_pool[i].ctx == c) {
+                if (can_free && !g_vram_pool[i].in_use) {
+                    g_cu.cuMemFree_v2(g_vram_pool[i].ptr);
+                }
+                g_vram_pool_bytes -= g_vram_pool[i].cap;
+                g_vram_pool[i].ptr = 0;
+                g_vram_pool[i].ctx = NULL;
+                g_vram_pool[i].cap = 0;
+                g_vram_pool[i].in_use = 0;
+                g_vram_pool[i].lru = 0;
+            } else if (last_global) {
+                g_vram_pool_bytes -= g_vram_pool[i].cap;
+                g_vram_pool[i].ptr = 0;
+                g_vram_pool[i].ctx = NULL;
+                g_vram_pool[i].cap = 0;
+                g_vram_pool[i].in_use = 0;
+                g_vram_pool[i].lru = 0;
+            }
+        }
+        for (int i = 0; i < EVENT_POOL_MAX_SLOTS; i++) {
+            if (!g_ev_pool[i].ev) continue;
+            if (g_ev_pool[i].ctx == c) {
+                if (can_free && !g_ev_pool[i].in_use) {
+                    g_cu.cuEventDestroy_v2(g_ev_pool[i].ev);
+                }
+                g_ev_pool[i].ev = NULL;
+                g_ev_pool[i].ctx = NULL;
+                g_ev_pool[i].in_use = 0;
+            } else if (last_global) {
+                g_ev_pool[i].ev = NULL;
+                g_ev_pool[i].ctx = NULL;
+                g_ev_pool[i].in_use = 0;
+            }
+        }
     }
     cu_bump_epoch();
     CUdevice dev = 0;
@@ -815,9 +884,38 @@ int32_t goose_cuda_peer_copy_async(uint64_t dst_dptr, uint64_t dst_ctx_h,
 
 uint64_t goose_cuda_event_create(void) {
     if (!ensure_cuda_loaded()) return 0;
+    CUcontext cur_ctx = g_tls_ctx;
+    if (cur_ctx) {
+        cu_lock();
+        if (ctx_is_live_locked(cur_ctx) && !ctx_is_timed_out_locked(cur_ctx)) {
+            for (int i = 0; i < EVENT_POOL_MAX_SLOTS; i++) {
+                if (g_ev_pool[i].ev && !g_ev_pool[i].in_use && g_ev_pool[i].ctx == cur_ctx) {
+                    g_ev_pool[i].in_use = 1;
+                    CUevent ev = g_ev_pool[i].ev;
+                    cu_unlock();
+                    return (uint64_t)(uintptr_t)ev;
+                }
+            }
+        }
+        cu_unlock();
+    }
     CUevent ev = NULL;
     CUresult rc = g_cu.cuEventCreate(&ev, 0);
     if (rc != CU_SUCCESS_CODE) { set_errf("cuEventCreate failed (rc=%d)", rc); return 0; }
+    if (cur_ctx) {
+        cu_lock();
+        if (ctx_is_live_locked(cur_ctx) && !ctx_is_timed_out_locked(cur_ctx)) {
+            for (int i = 0; i < EVENT_POOL_MAX_SLOTS; i++) {
+                if (!g_ev_pool[i].ev) {
+                    g_ev_pool[i].ev = ev;
+                    g_ev_pool[i].ctx = cur_ctx;
+                    g_ev_pool[i].in_use = 1;
+                    break;
+                }
+            }
+        }
+        cu_unlock();
+    }
     return (uint64_t)(uintptr_t)ev;
 }
 
@@ -879,46 +977,213 @@ int32_t goose_cuda_event_wait_ms(uint64_t ev_h, int64_t timeout_ms) {
     double t0 = cu_now_ms();
     double limit = (timeout_ms > 0) ? (double)timeout_ms : 1500.0;
     int spins = 0;
+    int32_t status = -1;
+#ifdef _WIN32
+    HANDLE htimer = NULL;
+#endif
     for (;;) {
         CUresult rc = g_cu.cuEventQuery(ev);
-        if (rc == CU_SUCCESS_CODE) return 0;
+        if (rc == CU_SUCCESS_CODE) { status = 0; break; }
         if (rc != 600) { /* not CUDA_ERROR_NOT_READY */
             set_errf("cuEventQuery failed (rc=%d)", rc);
-            if (cu_is_device_lost_rc(rc)) { ctx_mark_timed_out(g_tls_ctx); return 2; }
-            return -1;
+            if (cu_is_device_lost_rc(rc)) { ctx_mark_timed_out(g_tls_ctx); status = 2; break; }
+            status = -1;
+            break;
         }
         double elapsed = cu_now_ms() - t0;
         if (elapsed >= limit) {
             ctx_mark_timed_out(g_tls_ctx);
             set_errf("CUDA event wait timed out after %.1f ms", limit);
-            return 1;
+            status = 1;
+            break;
         }
         if (spins <= 64) spins++;
         if (spins > 64) {
 #ifdef _WIN32
-            if (elapsed < 4.0) SwitchToThread();
-            else Sleep(1);
+            if (elapsed < 4.0) {
+                SwitchToThread();
+            } else {
+                if (!htimer && g_create_waitable_timer_ex) {
+                    /* CREATE_WAITABLE_TIMER_MANUAL_RESET (0x1) | HIGH_RESOLUTION (0x2) */
+                    htimer = g_create_waitable_timer_ex(NULL, NULL, 0x00000003u, TIMER_ALL_ACCESS);
+                }
+                if (htimer) {
+                    LARGE_INTEGER due;
+                    due.QuadPart = -(500LL * 10LL);
+                    if (SetWaitableTimer(htimer, &due, 0, NULL, NULL, FALSE))
+                        WaitForSingleObject(htimer, INFINITE);
+                    else
+                        Sleep(1);
+                } else {
+                    Sleep(1);
+                }
+            }
 #else
             usleep(elapsed < 4.0 ? 20 : 500);
 #endif
         }
     }
+#ifdef _WIN32
+    if (htimer) CloseHandle(htimer);
+#endif
+    return status;
 }
 
 void goose_cuda_event_destroy(uint64_t ev_h) {
     if (!ensure_cuda_loaded() || !ev_h) return;
-    g_cu.cuEventDestroy_v2((CUevent)(uintptr_t)ev_h);
+    CUevent ev = (CUevent)(uintptr_t)ev_h;
+    int do_destroy = 1;
+    int found = 0;
+    cu_lock();
+    for (int i = 0; i < EVENT_POOL_MAX_SLOTS; i++) {
+        if (g_ev_pool[i].ev == ev) {
+            found = 1;
+            int ok_recycle = ctx_is_live_locked(g_ev_pool[i].ctx) &&
+                             !ctx_is_timed_out_locked(g_ev_pool[i].ctx) &&
+                             g_ev_pool[i].ctx == g_tls_ctx &&
+                             g_cu.cuEventQuery &&
+                             g_cu.cuEventQuery(ev) == CU_SUCCESS_CODE;
+            if (ok_recycle) {
+                g_ev_pool[i].in_use = 0;
+                do_destroy = 0;
+            } else {
+                if (ctx_is_timed_out_locked(g_ev_pool[i].ctx)) do_destroy = 0;
+                g_ev_pool[i].ev = NULL;
+                g_ev_pool[i].ctx = NULL;
+                g_ev_pool[i].in_use = 0;
+            }
+            break;
+        }
+    }
+    if (!found && ctx_is_timed_out_locked(g_tls_ctx)) do_destroy = 0;
+    cu_unlock();
+    if (do_destroy) g_cu.cuEventDestroy_v2(ev);
+}
+
+static int vram_evict_one_idle_locked(CUcontext cur_ctx, CUdeviceptr *evicted, CUcontext *evicted_ctx, int *nev) {
+    int vic = -1;
+    for (int i = 0; i < VRAM_POOL_MAX_SLOTS; i++) {
+        if (g_vram_pool[i].ptr && !g_vram_pool[i].in_use && g_vram_pool[i].ctx == cur_ctx) {
+            if (vic < 0 || g_vram_pool[i].lru < g_vram_pool[vic].lru) vic = i;
+        }
+    }
+    if (vic < 0) {
+        for (int i = 0; i < VRAM_POOL_MAX_SLOTS; i++) {
+            if (g_vram_pool[i].ptr && !g_vram_pool[i].in_use &&
+                ctx_is_live_locked(g_vram_pool[i].ctx) && !ctx_is_timed_out_locked(g_vram_pool[i].ctx)) {
+                if (vic < 0 || g_vram_pool[i].lru < g_vram_pool[vic].lru) vic = i;
+            }
+        }
+    }
+    if (vic < 0) return 0;
+    evicted[*nev] = g_vram_pool[vic].ptr;
+    evicted_ctx[*nev] = g_vram_pool[vic].ctx;
+    (*nev)++;
+    g_vram_pool_bytes -= g_vram_pool[vic].cap;
+    g_vram_pool[vic].ptr = 0;
+    g_vram_pool[vic].ctx = NULL;
+    g_vram_pool[vic].cap = 0;
+    g_vram_pool[vic].lru = 0;
+    return 1;
+}
+
+static void free_evicted_vram_locked(CUcontext restore_ctx, CUdeviceptr *ptrs, CUcontext *ctxs, int n) {
+    if (n <= 0) return;
+    CUcontext bound = restore_ctx;
+    for (int i = 0; i < n; i++) {
+        if (!ptrs[i] || !ctxs[i]) continue;
+        if (!ctx_is_live_locked(ctxs[i]) || ctx_is_timed_out_locked(ctxs[i])) continue;
+        if (ctxs[i] != bound) {
+            if (g_cu.cuCtxSetCurrent(ctxs[i]) != CU_SUCCESS_CODE) continue;
+            bound = ctxs[i];
+        }
+        g_cu.cuMemFree_v2(ptrs[i]);
+    }
+    if (restore_ctx && bound != restore_ctx) {
+        if (g_cu.cuCtxSetCurrent(restore_ctx) != CU_SUCCESS_CODE) {
+            g_tls_ctx = NULL;
+            g_tls_epoch = 0;
+        }
+    }
 }
 
 uint64_t goose_cuda_alloc(int64_t nbytes) {
-    if (!ensure_cuda_loaded() || nbytes <= 0) return 0;
-    CUdeviceptr p = 0;
-    CUresult rc = g_cu.cuMemAlloc_v2(&p, (size_t)nbytes);
-    if (rc != CU_SUCCESS_CODE) {
-        set_errf("cuMemAlloc_v2(%lld) failed (rc=%d)", (long long)nbytes, rc);
+    if (!ensure_cuda_loaded() || nbytes <= 0 || (uint64_t)nbytes > (uint64_t)(SIZE_MAX - 4096u)) return 0;
+    CUcontext cur_ctx = g_tls_ctx;
+    size_t req = (size_t)nbytes;
+    size_t want = (req + 4095u) & ~(size_t)4095u;
+    if (!cur_ctx || want > VRAM_POOL_MAX_BYTES) {
+        CUdeviceptr p = 0;
+        CUresult rc = g_cu.cuMemAlloc_v2(&p, req);
+        if (rc != CU_SUCCESS_CODE) {
+            set_errf("cuMemAlloc_v2(%lld) failed (rc=%d)", (long long)nbytes, rc);
+            return 0;
+        }
+        return (uint64_t)p;
+    }
+
+    CUdeviceptr evicted[VRAM_POOL_MAX_SLOTS];
+    CUcontext evicted_ctx[VRAM_POOL_MAX_SLOTS];
+    int nev = 0;
+
+    cu_lock();
+    if (ctx_is_live_locked(cur_ctx) && !ctx_is_timed_out_locked(cur_ctx)) {
+        int best = -1;
+        size_t in_use_bytes = 0;
+        int empty_slots = 0;
+        for (int i = 0; i < VRAM_POOL_MAX_SLOTS; i++) {
+            if (!g_vram_pool[i].ptr) { empty_slots++; continue; }
+            if (g_vram_pool[i].in_use) { in_use_bytes += g_vram_pool[i].cap; continue; }
+            if (g_vram_pool[i].ctx == cur_ctx &&
+                g_vram_pool[i].cap >= req && g_vram_pool[i].cap <= want * 2u) {
+                if (best < 0 || g_vram_pool[i].cap < g_vram_pool[best].cap) best = i;
+            }
+        }
+        if (best >= 0) {
+            g_vram_pool[best].in_use = 1;
+            g_vram_pool[best].lru = ++g_vram_lru_clock;
+            CUdeviceptr p = g_vram_pool[best].ptr;
+            cu_unlock();
+            return (uint64_t)p;
+        }
+        if (in_use_bytes + want <= VRAM_POOL_MAX_BYTES) {
+            while (g_vram_pool_bytes + want > VRAM_POOL_MAX_BYTES) {
+                if (!vram_evict_one_idle_locked(cur_ctx, evicted, evicted_ctx, &nev)) break;
+            }
+            if (empty_slots == 0 && nev == 0) {
+                (void)vram_evict_one_idle_locked(cur_ctx, evicted, evicted_ctx, &nev);
+            }
+        }
+        free_evicted_vram_locked(cur_ctx, evicted, evicted_ctx, nev);
+    }
+    int ctx_ok = (g_tls_ctx == cur_ctx);
+    cu_unlock();
+    if (!ctx_ok) return 0;
+
+    CUdeviceptr fresh = 0;
+    CUresult rc = g_cu.cuMemAlloc_v2(&fresh, want);
+    if (rc != CU_SUCCESS_CODE || !fresh) {
+        set_errf("cuMemAlloc_v2(%llu) failed (rc=%d)", (unsigned long long)want, rc);
         return 0;
     }
-    return (uint64_t)p;
+
+    cu_lock();
+    if (ctx_is_live_locked(cur_ctx) && !ctx_is_timed_out_locked(cur_ctx) &&
+        g_vram_pool_bytes + want <= VRAM_POOL_MAX_BYTES) {
+        for (int i = 0; i < VRAM_POOL_MAX_SLOTS; i++) {
+            if (!g_vram_pool[i].ptr) {
+                g_vram_pool[i].ptr = fresh;
+                g_vram_pool[i].ctx = cur_ctx;
+                g_vram_pool[i].cap = want;
+                g_vram_pool[i].in_use = 1;
+                g_vram_pool[i].lru = ++g_vram_lru_clock;
+                g_vram_pool_bytes += want;
+                break;
+            }
+        }
+    }
+    cu_unlock();
+    return (uint64_t)fresh;
 }
 
 uint64_t goose_cuda_alloc_managed(int64_t nbytes) {
@@ -1015,6 +1280,25 @@ void goose_cuda_free(uint64_t dptr) {
     /* Do not block indefinitely in cuMemFree_v2 on a context that already hit a GPU TDR timeout. */
     cu_lock();
     int to = ctx_is_timed_out_locked(g_tls_ctx);
+    for (int i = 0; i < VRAM_POOL_MAX_SLOTS; i++) {
+        if (g_vram_pool[i].ptr == (CUdeviceptr)dptr) {
+            if (ctx_is_live_locked(g_vram_pool[i].ctx) && !ctx_is_timed_out_locked(g_vram_pool[i].ctx)) {
+                g_vram_pool[i].in_use = 0;
+                g_vram_pool[i].lru = ++g_vram_lru_clock;
+                cu_unlock();
+                return;
+            }
+            /* Timed-out or closed context: drop from pool without calling cuMemFree_v2. */
+            g_vram_pool_bytes -= g_vram_pool[i].cap;
+            g_vram_pool[i].ptr = 0;
+            g_vram_pool[i].ctx = NULL;
+            g_vram_pool[i].cap = 0;
+            g_vram_pool[i].in_use = 0;
+            g_vram_pool[i].lru = 0;
+            cu_unlock();
+            return;
+        }
+    }
     cu_unlock();
     if (to) return;
     g_cu.cuMemFree_v2((CUdeviceptr)dptr);

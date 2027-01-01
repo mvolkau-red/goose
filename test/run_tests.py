@@ -1734,22 +1734,29 @@ def main():
     # loops, compiled and (through the JIT) run by their own checker, which
     # reports a FAIL line per block that does not compile or print what the
     # document shows, and a summary line last.
-    def doc_examples(doc, outname):
+    def doc_examples(relpath, outname):
         dargs = [sys.executable, str(tc.REPO_ROOT / "scripts" / "check_doc_examples.py"),
-                 str(tc.REPO_ROOT / "docs" / f"{doc}.md"), "--exe", str(exe),
+                 str(tc.REPO_ROOT / relpath), "--exe", str(exe),
                  "--jobs", str(args.jobs), "--out-dir", str(gendir / outname)]
         if jit:
             dargs.append("--run")
         result = subprocess.run(dargs, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         lines = tc.decode(result.stdout).splitlines()
         if result.returncode == 0 and lines:
-            r.ok(f"{doc} examples: " + lines[-1])
+            r.ok(f"{relpath} examples: " + lines[-1])
         else:
             r.say("\n".join(lines) if lines else "the checker printed nothing")
             r.local.out.failures += max(1, sum(line.startswith("FAIL ") for line in lines))
-    doc_examples_futures = [r.task(doc_examples, "reference", "doc_examples", alone=True),
-                            r.task(doc_examples, "parallel_loops", "doc_examples_parallel_loops",
-                                   alone=True)]
+    doc_specs = [
+        ("docs/reference.md", "doc_examples"),
+        ("docs/parallel_loops.md", "doc_examples_parallel_loops"),
+        ("README.md", "doc_examples_readme"),
+        ("docs/recipes/testing_http_auth_storage.md", "doc_examples_testing_recipe"),
+    ]
+    for gdoc in sorted((tc.REPO_ROOT / "docs").glob("gfork_*.md")):
+        doc_specs.append((f"docs/{gdoc.name}", f"doc_examples_{gdoc.stem}"))
+    doc_examples_futures = [r.task(doc_examples, rp, on, alone=True)
+                            for rp, on in doc_specs]
 
     # One level of category directories; nested syntax helpers and the modules
     # of the goose_in_goose bootstrap are exercised through their entry points.
