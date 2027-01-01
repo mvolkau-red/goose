@@ -6,6 +6,8 @@
 //   T3: Auto `BLAST_TESTS:` reusing `sdlc_cone_imports_target` across `add`, `fold`, & `claim` (plus live repo blast)
 //   T4: Closed `FRICTION->Researcher` wake loop (swaps 2 `[DROPPED]` slots for Top-2 recent `FRICTION`s,
 //       truncates `>80`-ch UTF-8 `FRICTION` summaries, echoes 4-Tag Contract in `role[researcher]:`, `wake <= 512` tok)
+//   T5: `54A-SDLC-STAGE-PRIORITY`: sub-stage priority (`54A > 54B > 54C > 54D`, deterministic tie-break,
+//       54A beats 54B on equal PAC perf tags, live `NEXT:` picks 54A)
 import std, os, fs, proc, json, gfork_mem;
 
 fn check(cond: bool, msg: const u8[:]) {
@@ -113,7 +115,7 @@ fn t1_cone_path_existence(tmp: const u8[:], gmem: const u8[:]) {
     check(gi >= 0 && gfork_mem::sdlc_str(st_after, st_after.entities[gi].status) == "PROPOSED",
           "atomic fold preflight must leave T_NEW_TEST PROPOSED");
 
-    print("  [1/4] cone path existence (0%-FP + new test/*.goose + traversal guard) OK\n");
+    print("  [1/5] cone path existence (0%-FP + new test/*.goose + traversal guard) OK\n");
 }
 
 fn t2_nonblocking_spec_hygiene(tmp: const u8[:], gmem: const u8[:]) {
@@ -157,7 +159,7 @@ fn t2_nonblocking_spec_hygiene(tmp: const u8[:], gmem: const u8[:]) {
           find_bytes(r_fold.out[..], "SPEC_HYGIENE(T_NOBLOCK:") >= 0,
           str("fold should print non-blocking hygiene cues: ", r_fold.out[..])[..]);
 
-    print("  [2/4] 0%-blocking SPEC_HYGIENE & CONE_SPLIT_HINT OK\n");
+    print("  [2/5] 0%-blocking SPEC_HYGIENE & CONE_SPLIT_HINT OK\n");
 }
 
 fn t3_auto_blast_tests(tmp: const u8[:], gmem: const u8[:]) {
@@ -201,7 +203,7 @@ fn t3_auto_blast_tests(tmp: const u8[:], gmem: const u8[:]) {
     check(gfork_mem::sdlc_append_blast_tests(".", "src/z3prove.h,docs/README.md", cpp_b) == 0 && cpp_b.len == 0,
           "pure C++/docs cone must return 0 blast tests");
 
-    print("  [3/4] auto BLAST_TESTS across add/fold/claim + live repo (", live_n, " hits) OK\n");
+    print("  [3/5] auto BLAST_TESTS across add/fold/claim + live repo (", live_n, " hits) OK\n");
 }
 
 fn count_substr(hay: const u8[:], needle: const u8[:]) -> i64 {
@@ -305,7 +307,84 @@ fn t4_friction_researcher_wake(tmp: const u8[:], gmem: const u8[:]) {
           (count_substr(wi.out[..], "[DROPPED] ") + count_substr(wi.out[..], "[KILL] ")) == 6,
           str("implementor wake should keep 6 [DROPPED]/[KILL] and 0 [FRICTION]: ", wi.out[..])[..]);
 
-    print("  [4/4] FRICTION->Researcher wake swap + 4-Tag echo + <=80ch/<=512tok (used=", used_tok, ", charter=", charter_tok, ") OK\n");
+    print("  [4/5] FRICTION->Researcher wake swap + 4-Tag echo + <=80ch/<=512tok (used=", used_tok, ", charter=", charter_tok, ") OK\n");
+}
+
+fn score_of_id(st: const gfork_mem::SdlcState&, id: const u8[:]) -> f64 {
+    let idx = gfork_mem::sdlc_find_entity(st, id);
+    check(idx >= 0, str("missing entity in prio test: ", id)[..]);
+    return gfork_mem::sdlc_priority_score(st, st.entities[idx], st.active_charter.weights);
+}
+
+fn t5_stage_priority_54a_over_54b(tmp: const u8[:], gmem: const u8[:]) {
+    let repo = fs::join(tmp, "t5_prio_repo");
+    init_ledger(repo[..], gmem);
+
+    // Seed equal-tag plain tickets across 53C, 54A..54D, generic 54, stage="54" eid="54A-*" fallback,
+    // plus PAC-tagged 54B & 54A (inserted with 54A AFTER 54B so insertion order cannot win!).
+    let ids: (const u8[:])[9] = [
+        "54-PLUS", "54D-Z", "54C-Y", "54B-PLAIN", "54B-PAC-WIN",
+        "54A-Z-TIE", "54A-B-TIE", "54A-M-TIE", "54A-A-PAC",
+    ];
+    let stgs: (const u8[:])[9] = [
+        "54", "54D", "54C", "54B", "54B",
+        "54A", "54A", "54A", "54A",
+    ];
+    let tits: (const u8[:])[9] = [
+        "Generic 54 item", "D item", "C item", "B item", "PAC Perf item",
+        "Plain A item", "Plain A item", "Plain A item", "PAC Perf item",
+    ];
+    for k in 0..9 {
+        let cn = str("f_", k, ".goose");
+        let r = run_gmem(gmem, ["sdlc", "add", "--kind=REQ", "--id", ids[k], "--stage", stgs[k],
+                                "--cone", cn[..], "--title", tits[k], "--dir", repo[..]]);
+        check(r.code == 0, str("add prio ticket failed: ", r.out[..], r.err[..])[..]);
+    }
+    check(run_gmem(gmem, ["sdlc", "add", "--kind=REQ", "--id=53C-REF", "--stage=53C",
+                          "--cone=f_53c.goose", "--title=Plain 53C", "--dir", repo[..]]).code == 0, "add 53C-REF");
+    check(run_gmem(gmem, ["sdlc", "add", "--kind=REQ", "--id=54A-FALLBACK", "--stage=54",
+                          "--cone=f_fb.goose", "--title=Plain fallback", "--dir", repo[..]]).code == 0, "add 54A-FALLBACK");
+    let rf = run_gmem(gmem, ["sdlc", "fold",
+                             "--accept=54-PLUS,54D-Z,54C-Y,54B-PLAIN,54B-PAC-WIN,54A-Z-TIE,54A-B-TIE,54A-M-TIE,54A-A-PAC,54A-FALLBACK",
+                             "--by=human", "--dir", repo[..]]);
+    check(rf.code == 0, str("fold prio tickets failed: ", rf.out[..], rf.err[..])[..]);
+
+    // 1. Strict ordering: 54A-A-PAC beats 54B-PAC-WIN on equal PAC tags (both API & CLI status)!
+    var st = gfork_mem::SdlcState {};
+    check(gfork_mem::sdlc_load_state(repo[..], st), "load prio state");
+    let p1 = gfork_mem::sdlc_pick_next_contracted(st);
+    check(p1 >= 0 && gfork_mem::sdlc_str(st, st.entities[p1].id) == "54A-A-PAC",
+          str("54A-A-PAC must beat 54B-PAC-WIN, got idx=", p1)[..]);
+    let rs1 = run_gmem(gmem, ["sdlc", "status", "--dir", repo[..]]);
+    check(rs1.code == 0 && find_bytes(rs1.out[..], "NEXT: [54A-A-PAC]") >= 0,
+          str("CLI status NEXT before claim must be 54A-A-PAC: ", rs1.out[..])[..]);
+
+    // 2. Exact monotonic score hierarchy on equal-tag/plain tickets + eid fallback (`53C > 54A == 54A-FALLBACK > 54B > 54C > 54D > 54`)!
+    let s_53c = score_of_id(st, "53C-REF");
+    let s_54a = score_of_id(st, "54A-Z-TIE");
+    let s_54a_fb = score_of_id(st, "54A-FALLBACK");
+    let s_54b = score_of_id(st, "54B-PLAIN");
+    let s_54b_pac = score_of_id(st, "54B-PAC-WIN");
+    let s_54a_pac = score_of_id(st, "54A-A-PAC");
+    let s_54c = score_of_id(st, "54C-Y");
+    let s_54d = score_of_id(st, "54D-Z");
+    let s_54 = score_of_id(st, "54-PLUS");
+    check(s_53c > s_54a && s_54a == s_54a_fb && s_54a > s_54b && s_54b > s_54c && s_54c > s_54d && s_54d > s_54,
+          str("plain stage hierarchy broken: ", s_53c, " ", s_54a, " ", s_54b, " ", s_54c, " ", s_54d, " ", s_54)[..]);
+    check(s_54a_pac > s_54b_pac && s_54a > s_54b_pac,
+          "54A must beat 54B on equal PAC tags and beat single-tagged 54B");
+
+    // 3. Deterministic tie-break: lex winner `54A-B-TIE` sits BETWEEN `54A-Z-TIE` and `54A-M-TIE`
+    //    (kills BOTH first-wins `>` AND last-wins `>=` mutants)!
+    check(run_gmem(gmem, ["sdlc", "claim", "54A-A-PAC", "--actor=impl", "--dir", repo[..]]).code == 0, "claim 54A-A-PAC");
+    check(gfork_mem::sdlc_load_state(repo[..], st), "reload after claim");
+    let p_tie = gfork_mem::sdlc_pick_next_contracted(st);
+    check(p_tie >= 0 && gfork_mem::sdlc_str(st, st.entities[p_tie].id) == "54A-B-TIE",
+          "equal-score 54A tie-break must pick middle-inserted lex winner 54A-B-TIE");
+    let rs2 = run_gmem(gmem, ["sdlc", "status", "--dir", repo[..]]);
+    check(rs2.code == 0 && find_bytes(rs2.out[..], "NEXT: [54A-B-TIE]") >= 0,
+          str("CLI status NEXT after claim must be 54A-B-TIE: ", rs2.out[..])[..]);
+    print("  [5/5] 54A-SDLC-STAGE-PRIORITY (53C > 54A > 54B > 54C > 54D > 54 + fallback + middle-lex tie-break) OK\n");
 }
 
 fn main() {
@@ -314,12 +393,13 @@ fn main() {
     let tmp, ok_t = fs::make_temp_dir("p54a_spec_hyg_");
     check(ok_t, "make_temp_dir");
 
-    print("=== 54A-SPEC-HYGIENE-PULSE Verification ===\n");
+    print("=== 54A-SPEC-HYGIENE-PULSE + 54A-SDLC-STAGE-PRIORITY Verification ===\n");
     t1_cone_path_existence(tmp[..], gmem[..]);
     t2_nonblocking_spec_hygiene(tmp[..], gmem[..]);
     t3_auto_blast_tests(tmp[..], gmem[..]);
     t4_friction_researcher_wake(tmp[..], gmem[..]);
+    t5_stage_priority_54a_over_54b(tmp[..], gmem[..]);
 
     let _ = fs::remove_tree(tmp[..]);
-    print("PASS: 54A-SPEC-HYGIENE-PULSE (4/4)\n");
+    print("PASS: 54A-SPEC-HYGIENE-PULSE + 54A-SDLC-STAGE-PRIORITY (5/5)\n");
 }

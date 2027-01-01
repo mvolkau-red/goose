@@ -1322,7 +1322,14 @@ fn sdlc_priority_score(st: const SdlcState&, e: const SdlcEntity&, w: CharterWei
     else if starts_with(estg, "53A") { sc += 55.0; }
     else if starts_with(estg, "53B") { sc += 45.0; }
     else if starts_with(estg, "53C") { sc += 35.0; }
-    else if starts_with(estg, "54") { sc += 5.0; }
+    else {
+        let s54 = if estg.len == 0 || estg == "54" { eid } else { estg };
+        if starts_with(s54, "54A") { sc += 25.0; }
+        else if starts_with(s54, "54B") { sc += 15.0; }
+        else if starts_with(s54, "54C") { sc += 8.0; }
+        else if starts_with(s54, "54D") { sc += 3.0; }
+        else if starts_with(estg, "54") { sc += 2.0; }
+    }
 
     if find(etit, "Soundness") >= 0 || find(etit, "Fortress") >= 0 || find(esum, "C0") >= 0 {
         sc += (w.w_safety as f64) * 20.0;
@@ -1694,7 +1701,9 @@ fn sdlc_pick_next_contracted(st: const SdlcState&) -> i64 {
         if e.n_heads > 1 { continue; }
         if has_g && !sdlc_entity_deps_satisfied_csr(st, g, gs, comp_id[..], comp_sizes[..], i) { continue; }
         let sc = sdlc_priority_score(st, e, st.active_charter.weights);
-        if sc > best_sc {
+        if sc > best_sc ||
+           (sc == best_sc && best_i >= 0 &&
+            bytes_lt(sdlc_str(st, e.id), sdlc_str(st, st.entities[best_i].id))) {
             best_sc = sc;
             best_i = i;
         }
