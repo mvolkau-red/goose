@@ -837,6 +837,15 @@ struct CodeGen {
         bool hasrf = false;
         bool readsalltops = false;   // Transitively reads every data-stack top.
         bool located = false;        // Takes its caller's location (CallerLoc).
+        bool may_abort = false;      // Transitively may abort in release mode.
+        bool has_while = false;      // Transitively contains a `while`/`loop`.
+        bool has_par = false;        // Transitively contains a `par for` fork.
+        bool has_precond = false;    // Has `requires` / `index(a)` precondition (forbids hoisting).
+        bool has_site_dep = false;   // May rely on interprocedural BCE::SeedEntryFacts.
+        bool touches_rf = false;     // Transitively reads/writes TLS `gs_rf` / `gs_lret_*`.
+        bool no_pure_attr = false;   // Disqualified from GS_PURE/GS_CONST (CT/volatile/simd).
+        bool reads_mem = false;      // Transitively reads global/extern memory (PURE, not CONST).
+        uint8_t pure_attr = 0;       // 0 = none, 1 = GS_PURE, 2 = GS_CONST (`54A-CG-SURGICAL-PERF`).
         int cret = -1;               // Ret index returned as the C value.
     };
     unordered_map<FnSpec *, SpecInfo> sinfo;
@@ -2214,6 +2223,10 @@ struct CodeGen {
         bool want_inline = (sp->cinline || h.inl) && can_force_inline;
         if (h.hot && !h.cold) a += "GS_HOT ";
         if (h.cold) a += "GS_COLD ";
+        if (auto it = (ro_sinfo ? *ro_sinfo : sinfo).find(sp); it != (ro_sinfo ? *ro_sinfo : sinfo).end()) {
+            if (it->second.pure_attr == 2) a += "GS_CONST ";
+            else if (it->second.pure_attr == 1) a += "GS_PURE ";
+        }
         if (want_noinline) a += "GS_NOINLINE ";
         else if (want_inline && !multitu && !splitbuild) a += "GS_INLINE ";
         return a;
@@ -2575,6 +2588,7 @@ struct CodeGen {
         auto si_it = sinfo.find(sp);
         if (si_it == sinfo.end()) return false;
         const auto &cur_si = si_it->second;
+        if (cur_si.pure_attr) return false;
 
         // Pre-validate body against frozen sinfo (ABI, stack depth, callee liveness, globals),
         // mirroring codegen_frames.h's CollectSpecs scan over RunChildren.

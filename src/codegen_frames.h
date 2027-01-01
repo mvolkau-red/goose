@@ -398,9 +398,10 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         if (namecount[sp->sf->qname] > 1) Append(base, "_", sp->id);
         si.cname = Unique(base);
         si.hasrf = !sp->needs.empty();
-        // An export's C signature is the host's, a par body is forked by the pool, and main has no caller.
-        si.located = ast.StdlibFile(sp->sf->line.fileidx) && !sp->sf->isexport &&
-                     !IsParBody(sp) && sp->sf != ast.MainFunction();
+        // Transitive `si.located` (`54A-CG-SURGICAL-PERF`): initialized from direct
+        // trap/loc sites in `scan_one` and converged to a fixed point below so pure/
+        // abortfree stdlib helpers drop `gs_at` and unblock 4x ILP `@monoid`.
+        si.located = false;
         for (size_t i = 0; i < sp->rets.size(); i++)
             if (si.cret < 0 && IsFix(sp->rets[i]) && !PtrAbi(sp->rets[i]) &&
                 !NeedsResultLocation(sp->rets[i]) &&
@@ -460,16 +461,140 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
     // Scan each finished body once (parallelized across cores when >= 64 live specs).
     // Also records types/files/strings/tags/caller-locs for PreWarmSpecs so we avoid
     // a second full-AST pass over every specialization.
+    auto loc_eligible = [&](FnSpec *sp) -> bool {
+        return ast.StdlibFile(sp->sf->line.fileidx) && !sp->sf->isexport &&
+               !IsParBody(sp) && sp->sf != ast.MainFunction();
+    };
+    auto has_rel_or_lim = [&](auto &&self, TypeExpr *t, bool want_rel, int depth) -> bool {
+        if (!t || depth > 16) return false;
+        if (t->kind == TY_REF) return want_rel ? IsRelRef(t) : self(self, t->ref->sub, false, depth + 1);
+        if (t->kind == TY_ARRAY) {
+            if (!want_rel && t->arr->akind == A_LIMITED) return true;
+            return self(self, t->arr->sub, want_rel, depth + 1);
+        }
+        if (t->kind == TY_STRUCT && t->struc && t->struc->inst) {
+            for (auto ft : t->struc->inst->ftypes)
+                if (self(self, ft, want_rel, depth + 1)) return true;
+        } else if (t->kind == TY_ENUM && t->enu && t->enu->inst) {
+            for (auto &vf : t->enu->inst->vftypes)
+                for (auto ft : vf)
+                    if (self(self, ft, want_rel, depth + 1)) return true;
+        }
+        return false;
+    };
+    auto is_ct_or_vol_builtin = [&](int b) -> bool {
+        switch (b) {
+            case B_CT_MASK: case B_CT_SELECT: case B_CT_CSWAP: case B_SECURE_ZERO:
+            case B_CPU_PAUSE: case B_PREFETCH_READ: case B_PREFETCH_WRITE:
+                return true;
+            default:
+                return false;
+        }
+    };
+    auto safe_non_loc_builtin = [&](Call *c) -> bool {
+        switch (c->builtin) {
+            case B_DEFAULT: case B_TUPLE_CTOR: case B_PREFETCH_READ: case B_PREFETCH_WRITE:
+            case B_LIKELY: case B_UNLIKELY: case B_SELECT: case B_CT_MASK: case B_CT_SELECT:
+            case B_CPU_PAUSE: case B_RAW_SLICE: case B_RAW_SLICE_MUT: case B_REQUIRE_STATIC:
+            case B_EMBED_SHADER: case B_EMBED_FILE: case B_GPU_PTX: case B_GPU_GLSL:
+            case B_GPU_SPIRV: case B_GPU_WGSL: case B_GPU_REDUCE_PTX: case B_GPU_BUNDLE:
+            case B_CT_BAKE: case B_BAKED: case B_FILE: case B_LINE: case B_FUNC:
+            case B_LEN: case B_CAP: case B_CLEAR: case B_TAKE:
+            case B_SECURE_ZERO: case B_CT_CSWAP:
+                return true;
+            case B_COPY: {
+                auto rt0 = !c->rettypes.empty() ? c->rettypes[0] : nullptr;
+                return !has_rel_or_lim(has_rel_or_lim, c->exprtype, false, 0) &&
+                       !has_rel_or_lim(has_rel_or_lim, c->exprtype, true, 0) &&
+                       !has_rel_or_lim(has_rel_or_lim, rt0, false, 0) &&
+                       !has_rel_or_lim(has_rel_or_lim, rt0, true, 0);
+            }
+            case B_REPLACE: {
+                auto an = c->ArgNodes();
+                auto rt = !an.empty() && an[0] ? an[0]->exprtype : nullptr;
+                return !has_rel_or_lim(has_rel_or_lim, rt, true, 0) &&
+                       !has_rel_or_lim(has_rel_or_lim, rt, false, 0);
+            }
+            case B_ASSERT:
+                return c->nobc;
+            case B_ABORT:
+                return c->nobc && !ast.propmode;
+            default:
+                return false;
+        }
+    };
+    auto has_int_leaf = [&](auto &&self, TypeExpr *t, int depth) -> bool {
+        if (!t || depth > 16) return false;
+        if (t->kind == TY_REF) t = t->ref->sub;
+        if (!t) return false;
+        if (t->kind == TY_INT) return true;
+        if (t->kind == TY_ARRAY) return self(self, t->arr->sub, depth + 1);
+        if (t->kind == TY_STRUCT && t->struc && t->struc->inst) {
+            for (auto ft : t->struc->inst->ftypes)
+                if (self(self, ft, depth + 1)) return true;
+        }
+        return false;
+    };
+    auto div_is_safe_lit = [&](TypeExpr *t, Node *rhs) -> bool {
+        if (!t) return false;
+        if (t->kind == TY_REF) t = t->ref->sub;
+        if (!t || t->kind != TY_INT) return false;
+        if (auto ri = Is<IntLit>(rhs))
+            return ri->val != 0 && (IsUnsigned(t->intstorage) || ri->val != -1);
+        return false;
+    };
+    auto div_can_abort = [&](TypeExpr *t, Node *rhs, bool nonneg, bool nochk) -> bool {
+        if (!t) return true;
+        if (t->kind == TY_REF) t = t->ref->sub;
+        if (!t) return true;
+        if (t->kind != TY_INT) return has_int_leaf(has_int_leaf, t, 0);
+        if (nonneg || nochk) return false;
+        return !div_is_safe_lit(t, rhs);
+    };
+    auto has_note_vec = [](const auto &notes, string_view name) -> bool {
+        for (auto &nt : notes) if (nt.name == name) return true;
+        return false;
+    };
+    auto type_has_secret = [&](auto &&self, TypeExpr *t, int depth) -> bool {
+        if (!t || depth > 16) return false;
+        if (t->kind == TY_REF) return self(self, t->ref->sub, depth + 1);
+        if (t->kind == TY_SLICE) return self(self, t->sub, depth + 1);
+        if (t->kind == TY_ARRAY) return self(self, t->arr->sub, depth + 1);
+        if (t->kind == TY_STRUCT && t->struc && t->struc->st) {
+            if (has_note_vec(t->struc->st->notes, "secret")) return true;
+            for (auto &f : t->struc->st->fields)
+                if (has_note_vec(f.notes, "secret")) return true;
+            if (t->struc->inst)
+                for (auto ft : t->struc->inst->ftypes)
+                    if (self(self, ft, depth + 1)) return true;
+        } else if (t->kind == TY_ENUM && t->enu && t->enu->en) {
+            if (has_note_vec(t->enu->en->notes, "secret")) return true;
+            if (t->enu->inst)
+                for (auto &vf : t->enu->inst->vftypes)
+                    for (auto ft : vf)
+                        if (self(self, ft, depth + 1)) return true;
+        }
+        return false;
+    };
     struct SpecScan {
         vector<VarDef *> freevars;
         set<const VarDef *> globals;
         bool needssp = false;
         bool readsalltops = false;
+        bool direct_located = false;
+        bool direct_may_abort = false;
+        bool has_while = false;
+        bool has_par = false;
+        bool has_precond = false;
+        bool has_site_dep = false;
+        bool no_pure_attr = false;
+        bool reads_mem = false;
         vector<pair<FnSpec *, const Call *>> calls;
         vector<Line> files;
         vector<TypeExpr *> types;
         vector<StrLit *> strs;
-        vector<Line> callerlocs;
+        vector<Line> idx_locs;
+        vector<pair<FnSpec *, Line>> call_locs;
         vector<EnumInst *> enums;
     };
     vector<SpecScan> scans(livespecs.size());
@@ -477,12 +602,26 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
     auto scan_one = [&](size_t idx) {
         auto sp = livespecs[idx];
         auto &sc = scans[idx];
-        auto &si = sinfo.at(sp);
         unordered_set<const VarDef *> seen;
         unordered_set<TypeExpr *> seentypes;
         set<TypeExpr *> namedtypes;
         set<Node *> partread;       // Named to read a part of it, or for its address.
         set<pair<FnSpec *, const Call *>> seencalls;
+        unordered_map<const VarDef *, const VarDef *> loop_arr_var;
+        int dead_contract = 0;
+        if (sp->sf->coro) { sc.direct_located = true; sc.direct_may_abort = true; }
+        if (!sp->sf->requires_.empty() || sp->sf->clause != nullptr) sc.has_precond = true;
+        for (auto pt : sp->argtypes) if (pt && pt->ix) sc.has_precond = true;
+        if (sp->sf->issimd || has_note_vec(sp->sf->notes, "constant_time") ||
+            has_note_vec(sp->sf->notes, "secret"))
+            sc.no_pure_attr = true;
+        for (auto &p : sp->sf->params)
+            if (has_note_vec(p.notes, "secret")) sc.no_pure_attr = true;
+        for (auto p : sp->params)
+            if (p && (has_note_vec(p->notes, "secret") || type_has_secret(type_has_secret, p->type, 0)))
+                sc.no_pure_attr = true;
+        for (auto pt : sp->argtypes)
+            if (type_has_secret(type_has_secret, pt, 0)) sc.no_pure_attr = true;
         int last_fidx = -1;
         auto note_file = [&](Line l) {
             if (l.fileidx < 0) return;
@@ -494,6 +633,46 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         auto note_type = [&](TypeExpr *t) {
             if (t && seentypes.insert(t).second) sc.types.push_back(t);
         };
+        auto index_uncond_safe = [&](Index *ix) -> bool {
+            if (!ix->nobc) return false;
+            if (auto oid = Is<Ident>(ix->obj); oid && oid->vdef) {
+                if (auto iid = Is<Ident>(ix->idx); iid && iid->vdef) {
+                    auto it = loop_arr_var.find(iid->vdef);
+                    if (it != loop_arr_var.end() && it->second == oid->vdef) return true;
+                }
+            }
+            auto ot = ix->obj ? ix->obj->exprtype : nullptr;
+            if (ot && ot->kind == TY_REF) ot = ot->ref->sub;
+            if (ot && ot->kind == TY_ARRAY && ot->arr->akind == A_FIXED) {
+                int64_t n = ArrSize(ot->arr);
+                if (n > 0) {
+                    uint64_t max_ok = (uint64_t)(n - 1);
+                    Node *k = ix->idx;
+                    while (auto ac = Is<AsCast>(k)) {
+                        if (!ac->totype || ac->totype->kind != TY_INT ||
+                            ac->totype->intstorage == IS_VARINT)
+                            return false;
+                        if (!IsUnsigned(ac->totype->intstorage)) {
+                            uint64_t hi = (uint64_t)IntRange(ac->totype->intstorage).second;
+                            if (hi < max_ok) max_ok = hi;
+                        }
+                        k = ac->child;
+                    }
+                    auto in_range_lit = [&](Node *x) -> bool {
+                        auto il = Is<IntLit>(x);
+                        if (!il) return false;
+                        return il->uns ? (uint64_t)il->val <= max_ok
+                                       : (il->val >= 0 && (uint64_t)il->val <= max_ok);
+                    };
+                    if (in_range_lit(k)) return true;
+                    if (auto b = Is<Binary>(k); b && b->op == T_BITAND &&
+                        b->exprtype && b->exprtype->kind == TY_INT) {
+                        if (in_range_lit(b->right) || in_range_lit(b->left)) return true;
+                    }
+                }
+            }
+            return false;
+        };
         note_file(sp->sf->line);
         for (auto p : sp->params) if (p) note_type(p->type);
         for (auto pt : sp->argtypes) sc.needssp |= NeedsStack(pt);
@@ -502,10 +681,23 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
             if (!n) return;
             note_file(n->line);
             if (n->exprtype) note_type(n->exprtype);
+            bool dead_ie = false;
+            if (auto ie = Is<IfExpr>(n); ie && ie->contract == 1) {
+                sc.has_precond = true;
+                if (ie->nobc && !ast.propmode) {
+                    dead_ie = true;
+                    dead_contract++;
+                } else if (!dead_contract) {
+                    sc.direct_located = true;
+                    sc.direct_may_abort = true;
+                }
+            }
             // A par for body is a specialization of its own (EmitParBody),
             // reached by an edge: what it captures, this body passes it.
             // Its range is this body's.
+            const VarDef *bound_loop_iv = nullptr;
             if (auto fl = Is<ForLoop>(n)) {
+                if (fl->par) sc.has_par = true;
                 if (fl->parspec) {
                     pair<FnSpec *, const Call *> e { fl->parspec, nullptr };
                     if (fl->parspec != sp && sinfo.count(fl->parspec) && seencalls.insert(e).second)
@@ -514,7 +706,31 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                     return;
                 }
                 sc.needssp |= copieslarge(fl);
+                if (!fl->backwards && fl->vdef && !fl->vdef->refwrite &&
+                    fl->vdef->type && fl->vdef->type->kind == TY_INT &&
+                    fl->vdef->type->intstorage == IS_I64) {
+                    if (auto r = Is<RangeExpr>(fl->iter)) {
+                        auto lo = Is<IntLit>(r->lo);
+                        Node *len_obj = nullptr;
+                        if (auto hd = Is<Dot>(r->hi); hd && hd->member == B_LEN) len_obj = hd->obj;
+                        else if (auto hc = Is<Call>(r->hi); hc && hc->builtin == B_LEN) {
+                            auto an = hc->ArgNodes();
+                            if (!an.empty()) len_obj = an[0];
+                        }
+                        if (lo && !lo->uns && lo->val == 0 && len_obj) {
+                            if (auto aid = Is<Ident>(len_obj); aid && aid->vdef &&
+                                !aid->vdef->isvar && !aid->vdef->refwrite &&
+                                !aid->vdef->slotref && !aid->vdef->addrtaken &&
+                                (aid->vdef->isparam || !aid->vdef->type ||
+                                 aid->vdef->type->kind != TY_REF)) {
+                                loop_arr_var[fl->vdef] = aid->vdef;
+                                bound_loop_iv = fl->vdef;
+                            }
+                        }
+                    }
+                }
             }
+            if ((Is<While>(n) || Is<LoopExpr>(n)) && !dead_contract) sc.has_while = true;
             if (has_globals) {
                 NodeNamedArrays(n, namedtypes, [&](VarDef *a, bool length) {
                     if (length) sc.globals.insert(a);
@@ -522,11 +738,15 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
             }
             if (auto id = Is<Ident>(n)) {
                 auto v = id->vdef;
+                if (v && (has_note_vec(v->notes, "secret") || type_has_secret(type_has_secret, v->type, 0)))
+                    sc.no_pure_attr = true;
                 if (v && v->ownerspec != sp && !v->isglobal && seen.insert(v).second)
                     sc.freevars.push_back(v);
-                if (v && v->isglobal && v->type &&
-                    (IsBytesT(v->type) || HoldsFatRef(v->type)))
-                    sc.globals.insert(v);
+                if (v && v->isglobal) {
+                    if (!dead_contract) sc.reads_mem = true;
+                    if (v->type && (IsBytesT(v->type) || HoldsFatRef(v->type)))
+                        sc.globals.insert(v);
+                }
             }
             // Naming a variable-size value, or a field of one, only addresses
             // it, through the pointer and stack it is held in, where a part
@@ -544,11 +764,94 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                 n->exprtype->kind != TY_GENERIC && NeedsStack(n->exprtype) &&
                 !((IsParBody(sp) || partread.count(n)) && (Is<Ident>(n) || Is<Dot>(n))))
                 sc.needssp = true;
+            if (!dead_contract) {
+                if (auto ix = Is<Index>(n)) {
+                    if (!ix->nobc) {
+                        sc.direct_located = true;
+                        sc.direct_may_abort = true;
+                        sc.idx_locs.push_back(ix->line);
+                    } else if (!index_uncond_safe(ix)) {
+                        sc.has_site_dep = true;
+                    }
+                } else if (auto se = Is<SliceExpr>(n)) {
+                    if (!se->nobc) {
+                        sc.direct_located = true;
+                        sc.direct_may_abort = true;
+                    } else {
+                        sc.has_site_dep = true;
+                    }
+                } else if (auto ac = Is<AsCast>(n)) {
+                    if (ac->totype && ac->totype->ix) {
+                        if (!ac->nobc) {
+                            sc.direct_located = true;
+                            sc.direct_may_abort = true;
+                            sc.idx_locs.push_back(ac->line);
+                        } else {
+                            sc.has_site_dep = true;
+                        }
+                    }
+                } else if (auto b = Is<Binary>(n)) {
+                    if (b->op == T_DIV || b->op == T_MOD) {
+                        if (div_can_abort(b->exprtype, b->right, b->nonneg, b->nochk)) {
+                            sc.direct_located = true;
+                            sc.direct_may_abort = true;
+                        } else if (has_int_leaf(has_int_leaf, b->exprtype, 0) &&
+                                   !div_is_safe_lit(b->exprtype, b->right)) {
+                            sc.has_site_dep = true;
+                        }
+                    }
+                } else if (auto a = Is<Assign>(n)) {
+                    if ((a->op == T_DIVEQ || a->op == T_MODEQ) && a->lval) {
+                        if (div_can_abort(a->lval->exprtype, a->rhs, false, a->nochk)) {
+                            sc.direct_located = true;
+                            sc.direct_may_abort = true;
+                        } else if (has_int_leaf(has_int_leaf, a->lval->exprtype, 0) &&
+                                   !div_is_safe_lit(a->lval->exprtype, a->rhs)) {
+                            sc.has_site_dep = true;
+                        }
+                    }
+                    if (a->lval && a->lval->exprtype &&
+                        (has_rel_or_lim(has_rel_or_lim, a->lval->exprtype, true, 0) ||
+                         has_rel_or_lim(has_rel_or_lim, a->lval->exprtype, false, 0))) {
+                        sc.direct_located = true;
+                        sc.direct_may_abort = true;
+                    }
+                } else if (auto vd = Is<VarDecl>(n)) {
+                    for (auto d : vd->defs) {
+                        if (d && d->type &&
+                            (has_rel_or_lim(has_rel_or_lim, d->type, true, 0) ||
+                             has_rel_or_lim(has_rel_or_lim, d->type, false, 0))) {
+                            sc.direct_located = true;
+                            sc.direct_may_abort = true;
+                        }
+                    }
+                } else if (Is<ArrayLit>(n) || Is<StructLit>(n)) {
+                    if (n->exprtype &&
+                        (has_rel_or_lim(has_rel_or_lim, n->exprtype, true, 0) ||
+                         has_rel_or_lim(has_rel_or_lim, n->exprtype, false, 0))) {
+                        sc.direct_located = true;
+                        sc.direct_may_abort = true;
+                    }
+                } else if (Is<Return>(n)) {
+                    for (auto rt : sp->rets) {
+                        if (has_rel_or_lim(has_rel_or_lim, rt, true, 0) ||
+                            has_rel_or_lim(has_rel_or_lim, rt, false, 0)) {
+                            sc.direct_located = true;
+                            sc.direct_may_abort = true;
+                        }
+                    }
+                }
+            }
             // A declared variable is held on a data stack (BindLocal) even
             // when no expression names it.
             if (auto vd = Is<VarDecl>(n)) {
+                if (has_note_vec(vd->notes, "secret")) sc.no_pure_attr = true;
                 for (auto d : vd->defs) {
-                    if (d) note_type(d->type);
+                    if (d) {
+                        note_type(d->type);
+                        if (has_note_vec(d->notes, "secret") || type_has_secret(type_has_secret, d->type, 0))
+                            sc.no_pure_attr = true;
+                    }
                     if (d && d->type && d->type->kind != TY_VOID && d->type->kind != TY_FN &&
                         d->type->kind != TY_GENERIC)
                         sc.needssp |= NeedsStack(d->type);
@@ -580,18 +883,71 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                 if (d->obj && d->obj->exprtype && d->obj->exprtype->kind == TY_ENUM &&
                     EIOf(d->obj->exprtype))
                     sc.enums.push_back(EIOf(d->obj->exprtype));
-            } else if (Is<Index>(n) && !si.located) {
-                sc.callerlocs.push_back(n->line);
             }
             if (auto from = AdtFrom(n)) sc.needssp |= NeedsStack(from);
             if (auto c = Is<Call>(n)) {
                 for (auto p : c->fvparams) if (p) note_type(p->type);
                 if (c->spec && c->spec->sf->isextern && c->spec->sf->readsalltops)
                     sc.readsalltops = true;
-                if (c->spec) {
-                    auto it = sinfo.find(c->spec);
-                    if (it != sinfo.end() && it->second.located && !si.located)
-                        sc.callerlocs.push_back(c->line);
+                if (c->req) sc.has_precond = true;
+                if (!dead_contract) {
+                    if (c->builtin < 0) {
+                        if (c->spec) {
+                            if (c->spec->sf->isextern) {
+                                if (c->spec->sf->takesloc) {
+                                    sc.direct_located = true;
+                                    sc.direct_may_abort = true;
+                                    sc.idx_locs.push_back(c->line);
+                                }
+                                if (!c->spec->sf->ispure) sc.direct_may_abort = true;
+                                const auto &cn = c->spec->sf->cname;
+                                if (cn.rfind("gs_ct_", 0) == 0 || cn.rfind("gs_black_box", 0) == 0 ||
+                                    cn.rfind("gs_secure_", 0) == 0)
+                                    sc.no_pure_attr = true;
+                                sc.reads_mem = true;
+                            } else if (Ast::IsGpuAtomic(c->spec->sf) && !c->nobc) {
+                                sc.direct_located = true;
+                                sc.direct_may_abort = true;
+                            }
+                            if (sinfo.count(c->spec)) {
+                                sc.call_locs.push_back({ c->spec, c->line });
+                                for (auto pt : c->spec->argtypes)
+                                    if (has_rel_or_lim(has_rel_or_lim, pt, true, 0) ||
+                                        has_rel_or_lim(has_rel_or_lim, pt, false, 0)) {
+                                        sc.direct_located = true;
+                                        sc.direct_may_abort = true;
+                                    }
+                            }
+                        } else if (c->dispatch.empty() && !c->fvbody) {
+                            sc.direct_located = true;
+                            sc.direct_may_abort = true;
+                        }
+                        for (auto d : c->dispatch)
+                            if (d && sinfo.count(d)) {
+                                sc.call_locs.push_back({ d, c->line });
+                                for (auto pt : d->argtypes)
+                                    if (has_rel_or_lim(has_rel_or_lim, pt, true, 0) ||
+                                        has_rel_or_lim(has_rel_or_lim, pt, false, 0)) {
+                                        sc.direct_located = true;
+                                        sc.direct_may_abort = true;
+                                    }
+                            }
+                    } else if (c->builtin == B_EXIT) {
+                        sc.direct_may_abort = true;
+                    } else {
+                        if (is_ct_or_vol_builtin(c->builtin)) sc.no_pure_attr = true;
+                        if (c->builtin == B_RAW_SLICE || c->builtin == B_RAW_SLICE_MUT)
+                            sc.reads_mem = true;
+                        if (c->builtin == B_ABORT && c->nobc) sc.has_site_dep = true;
+                        if (c->builtin == B_FREE && !c->nobc) sc.idx_locs.push_back(c->line);
+                        if (!safe_non_loc_builtin(c)) {
+                            sc.direct_located = true;
+                            sc.direct_may_abort = true;
+                        }
+                    }
+                    for (auto &fs : c->fmtspecs)
+                        if (fs.second && sinfo.count(fs.second))
+                            sc.call_locs.push_back({ fs.second, c->line });
                 }
                 auto add = [&](FnSpec *k) {
                     pair<FnSpec *, const Call *> e { k, c->fvremap.empty() ? nullptr : c };
@@ -626,6 +982,8 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                 }
             }
             RunChildren(n, [&](Node *ch) { self(self, ch); });
+            if (bound_loop_iv) loop_arr_var.erase(bound_loop_iv);
+            if (dead_ie) dead_contract--;
         };
         walk(walk, sp->body);
     };
@@ -660,9 +1018,18 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         si.globals = std::move(sc.globals);
         si.needssp = si.needssp || sc.needssp;
         si.readsalltops = sc.readsalltops;
+        si.located = loc_eligible(sp) && sc.direct_located;
+        si.may_abort = sc.direct_may_abort;
+        si.has_while = sc.has_while || sp->sf->isrec || sp->incycle;
+        si.has_par = sc.has_par;
+        si.has_precond = sc.has_precond;
+        si.has_site_dep = sc.has_site_dep;
+        si.touches_rf = si.hasrf || fromids.count(sp) > 0;
+        si.no_pure_attr = sc.no_pure_attr;
+        si.reads_mem = sc.reads_mem;
         callees[sp] = std::move(sc.calls);
         prewarm_items[i] = { std::move(sc.files), std::move(sc.types), std::move(sc.strs),
-                             std::move(sc.callerlocs), std::move(sc.enums) };
+                             {}, std::move(sc.enums) };
     }
     // These summaries follow the same call edges. Iterate together to
     // handle recursion without repeatedly traversing the AST or retaining a
@@ -671,6 +1038,7 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         changed = false;
         for (auto sp : livespecs) {
             auto &si = sinfo[sp];
+            bool elig = loc_eligible(sp);
             set<const VarDef *> seen(si.freevars.begin(), si.freevars.end());
             for (auto [callee, via] : callees[sp]) {
                 auto &ki = sinfo[callee];
@@ -693,8 +1061,79 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                     si.readsalltops = true;
                     changed = true;
                 }
+                if (elig && ki.located && !si.located) {
+                    si.located = true;
+                    changed = true;
+                }
+                if (ki.may_abort && !si.may_abort) {
+                    si.may_abort = true;
+                    changed = true;
+                }
+                if (ki.has_while && !si.has_while) {
+                    si.has_while = true;
+                    changed = true;
+                }
+                if (ki.has_par && !si.has_par) {
+                    si.has_par = true;
+                    changed = true;
+                }
+                if (ki.has_precond && !si.has_precond) {
+                    si.has_precond = true;
+                    changed = true;
+                }
+                if (ki.has_site_dep && !si.has_site_dep) {
+                    si.has_site_dep = true;
+                    changed = true;
+                }
+                if (ki.touches_rf && !si.touches_rf) {
+                    si.touches_rf = true;
+                    changed = true;
+                }
+                if (ki.no_pure_attr && !si.no_pure_attr) {
+                    si.no_pure_attr = true;
+                    changed = true;
+                }
+                if (ki.reads_mem && !si.reads_mem) {
+                    si.reads_mem = true;
+                    changed = true;
+                }
             }
         }
+    }
+    // Populate `prewarm_items[i].callerlocs` AFTER transitive `si.located` has
+    // fully converged so parallel `scan_one` and `PreWarmSpecs` never desync.
+    for (size_t i = 0; i < livespecs.size(); i++) {
+        auto sp = livespecs[i];
+        auto &si = sinfo[sp];
+        if (si.located) continue;
+        auto &dst = prewarm_items[i].callerlocs;
+        for (auto l : scans[i].idx_locs) dst.push_back(l);
+        for (auto &[callee, l] : scans[i].call_locs) {
+            auto it = sinfo.find(callee);
+            if (it != sinfo.end() && it->second.located) dst.push_back(l);
+        }
+    }
+    // Fail-closed `GS_PURE` / `GS_CONST` classification (`54A-CG-SURGICAL-PERF`).
+    auto is_const_param = [&](TypeExpr *pt) -> bool {
+        if (!pt || PtrAbi(pt) || !ParamFields(pt, false).empty()) return false;
+        return IsIntT(pt) || pt->kind == TY_FLT || pt->kind == TY_BOOL;
+    };
+    for (auto sp : livespecs) {
+        auto &si = sinfo[sp];
+        if (ast.cttick || !sp->sf || !sp->sf->ispure || !sp->sf->abortfree) continue;
+        if (sp->sf->isrec || sp->incycle || sp->sf->coro || sp->sf->isthread ||
+            sp->sf->isextern || IsParBody(sp)) continue;
+        if (si.touches_rf || si.needssp || si.located || si.may_abort ||
+            si.has_while || si.has_par || si.has_precond || si.has_site_dep ||
+            si.no_pure_attr || si.readsalltops) continue;
+        if (sp->rets.size() != 1 || si.cret != 0) continue;
+        bool all_scalar = si.freevars.empty() && si.globals.empty() && !si.reads_mem;
+        if (all_scalar) {
+            for (auto pt : sp->argtypes) {
+                if (!is_const_param(pt)) { all_scalar = false; break; }
+            }
+        }
+        si.pure_attr = all_scalar ? 2 : 1;
     }
 }
 

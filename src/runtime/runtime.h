@@ -242,12 +242,73 @@ static inline uint64_t gs_select_cmov_u64(uint32_t cond, uint64_t a, uint64_t b)
 #else
 #define GS_SELECT_SCALAR(T, c, a, b) (GS_UNPREDICTABLE(c) ? (a) : (b))
 #endif
-/* Of an `extern pure fn` (§7.10): two calls with nothing written between
-   them give one result. */
-#if defined(__GNUC__) || defined(__clang__)
+/* Bit-exact IEEE-754 branchless float select (`54A-CG-SURGICAL-PERF`):
+   preserves -0.0/+0.0 sign bit and qNaN/sNaN payload bits with zero branch
+   under both Clang and GCC (`cmovnel`/`cmovneq` on x86-64, `fcsel` on ARM64). */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && defined(__x86_64__)
+static inline float gs_select_f32(uint8_t cond, float a, float b) {
+    uint32_t ua, ub, ur;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    ur = ub;
+    __asm__("testb %1, %1\n\tcmovnel %2, %0" : "+r"(ur) : "r"(cond), "r"(ua) : "cc");
+    float out;
+    memcpy(&out, &ur, sizeof(out));
+    return out;
+}
+static inline double gs_select_f64(uint8_t cond, double a, double b) {
+    uint64_t ua, ub, ur;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    ur = ub;
+    __asm__("testb %1, %1\n\tcmovneq %2, %0" : "+r"(ur) : "r"(cond), "r"(ua) : "cc");
+    double out;
+    memcpy(&out, &ur, sizeof(out));
+    return out;
+}
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && defined(__aarch64__)
+static inline float gs_select_f32(uint8_t cond, float a, float b) {
+    float out;
+    __asm__("cmp %w1, #0\n\tfcsel %s0, %s2, %s3, ne" : "=w"(out) : "r"((uint32_t)cond), "w"(a), "w"(b) : "cc");
+    return out;
+}
+static inline double gs_select_f64(uint8_t cond, double a, double b) {
+    double out;
+    __asm__("cmp %w1, #0\n\tfcsel %d0, %d2, %d3, ne" : "=w"(out) : "r"((uint32_t)cond), "w"(a), "w"(b) : "cc");
+    return out;
+}
+#else
+static inline float gs_select_f32(uint8_t cond, float a, float b) {
+    uint32_t ua, ub, ur;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    ur = GS_SELECT_SCALAR(uint32_t, cond, ua, ub);
+    float out;
+    memcpy(&out, &ur, sizeof(out));
+    return out;
+}
+static inline double gs_select_f64(uint8_t cond, double a, double b) {
+    uint64_t ua, ub, ur;
+    memcpy(&ua, &a, sizeof(ua));
+    memcpy(&ub, &b, sizeof(ub));
+    ur = GS_SELECT_SCALAR(uint64_t, cond, ua, ub);
+    double out;
+    memcpy(&out, &ur, sizeof(out));
+    return out;
+}
+#endif
+#define GS_SELECT_F32(c, a, b) gs_select_f32((uint8_t)(!!(c)), (float)(a), (float)(b))
+#define GS_SELECT_F64(c, a, b) gs_select_f64((uint8_t)(!!(c)), (double)(a), (double)(b))
+/* Of a pure/abortfree/terminating function: two calls with nothing written
+   between them give one result (`GS_PURE`), or result depends strictly on
+   scalar arguments alone (`GS_CONST`). Disabled under GS_DEBUG where signed
+   arithmetic may trap. */
+#if !GS_DEBUG && (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
 #define GS_PURE __attribute__((pure))
+#define GS_CONST __attribute__((const))
 #else
 #define GS_PURE
+#define GS_CONST
 #endif
 /* Inlined at every call: the byte search's helpers (runtime_impl.h), and a
    function Goose wanted to inline but could not (FnSpec::cinline). */

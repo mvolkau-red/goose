@@ -126,8 +126,11 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             return {};
         }
         case B_ABORT: {
+            if (c->nobc && !ast.propmode) {
+                L("GS_UNREACHABLE(", DebugLocArgs(ln), ");");
+                return {};
+            }
             auto x = GenPure(an[0]);
-            // Proven unreachable (Call::nobc), it aborts nowhere.
             L("gs_abort_msg(", x, ".data, ", x, ".len, ",
               c->nobc ? DebugLocArgs(ln) : LocArgs(ln, AB_ABORT), ");");
             return {};
@@ -206,6 +209,8 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             FixedLocal(rt, tv);
             if (rt->kind == TY_INT || rt->kind == TY_BOOL)
                 L(tv, " = GS_SELECT_SCALAR(", CT(rt, false), ", ", cond, ", ", va, ", ", vb, ");");
+            else if (rt->kind == TY_FLT)
+                L(tv, " = ", IsF32(rt) ? "GS_SELECT_F32(" : "GS_SELECT_F64(", cond, ", ", va, ", ", vb, ");");
             else
                 L(tv, " = GS_UNPREDICTABLE(", cond, ") ? ", va, " : ", vb, ";");
             return { tv };

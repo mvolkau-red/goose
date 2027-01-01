@@ -863,7 +863,7 @@ GOOSE_IMPL void CodeGen::EmitReprefix(FnSpec *sp, const Dst &dd, const string &b
 
 GOOSE_IMPL void CodeGen::EmitRfCheck(FnSpec *callee) {
     if (norfcheck) return;
-    L("if (gs_rf) {");
+    L("if (GS_UNLIKELY(gs_rf)) {");
     ind++;
     auto caught = curspec && callee->needs.count(curspec);
     if (caught) {
