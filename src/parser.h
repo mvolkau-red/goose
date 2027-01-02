@@ -376,8 +376,10 @@ struct Parser {
         if (auto u = Is<Unary>(n)) {
             auto c = EvalParseConstNode(u->child, depth + 1);
             if (u->op == T_NOT && c.kind == ParseConstVal::BOOL) return { ParseConstVal::BOOL, !c.b, 0, false, {} };
-            if (u->op == T_MINUS && c.kind == ParseConstVal::INT && !c.uns && c.i != INT64_MIN)
-                return { ParseConstVal::INT, false, -c.i, false, {} };
+            if (u->op == T_MINUS && c.kind == ParseConstVal::INT) {
+                if (!c.uns && c.i != INT64_MIN) return { ParseConstVal::INT, false, -c.i, false, {} };
+                if (c.uns && (uint64_t)c.i == (uint64_t)INT64_MIN) return { ParseConstVal::INT, false, INT64_MIN, false, {} };
+            }
             if (u->op == T_BITNOT && c.kind == ParseConstVal::INT) {
                 int64_t inv = ~c.i;
                 return { ParseConstVal::INT, false, inv, c.uns && (uint64_t)inv > (uint64_t)INT64_MAX, {} };

@@ -795,6 +795,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
                     ast.filepkg.push_back(bi.pkg);
                     fileof[bi.path] = bi.fileidx;
                     importsof.emplace_back();
+                    ast.ReadLineMap(bi.fileidx);
                     if (bi.parallel_ok && bi.fileidx > 0) npar++;
                 }
                 if (npar >= 2 && nthreads > 1) {
@@ -881,6 +882,7 @@ void ParseProgram(Ast &ast, const string &rootpath, const vector<string> &stdlib
             ast.filepkg.push_back(pkg);
             fileof[path] = fileidx;
             importsof.emplace_back();
+            ast.ReadLineMap(fileidx);
             string filename = ast.sources.back().first;
             const string &source = *ast.sources.back().second;
             const auto *ct = cached_std ? cached_std->tokens.get() : nullptr;
@@ -2245,13 +2247,20 @@ it again changes nothing, and skips a file that does not parse.
 // the terminal would have shown.
 string DiagnosticsJson(const vector<Diagnostic> &diags, const Ast *ast) {
     string s = "[";
-    auto where = [&](const DiagLoc &w) {
+    auto where = [&](const DiagLoc &w, bool map_line = true) {
         if (!ast || w.fileidx < 0 || w.fileidx >= (int)ast->sources.size()) return;
+        auto [file, line] = map_line ? ast->PlaceOf(w.fileidx, w.line)
+                                     : pair<string_view, int>{ ast->sources[w.fileidx].first, w.line };
         s += ", \"file\": ";
-        JsonQuote(s, ast->sources[w.fileidx].first);
-        Append(s, ", \"line\": ", w.line);
+        JsonQuote(s, file);
+        Append(s, ", \"line\": ", line);
         if (w.col > 0) Append(s, ", \"col\": ", w.col);
-        if (w.endline > 0) Append(s, ", \"endLine\": ", w.endline, ", \"endCol\": ", w.endcol);
+        if (w.endline > 0) {
+            auto [efile, eline] = map_line ? ast->PlaceOf(w.fileidx, w.endline)
+                                           : pair<string_view, int>{ ast->sources[w.fileidx].first, w.endline };
+            if (efile == file && eline >= line)
+                Append(s, ", \"endLine\": ", eline, ", \"endCol\": ", w.endcol);
+        }
         if (ast->runsites.count(w.fileidx) > 0) s += ", \"generated\": true";
     };
     for (size_t i = 0; i < diags.size(); i++) {
@@ -2274,7 +2283,7 @@ string DiagnosticsJson(const vector<Diagnostic> &diags, const Ast *ast) {
                 JsonQuote(s, fx.description);
                 s += ", \"replacement\": ";
                 JsonQuote(s, fx.replacement);
-                where(fx.where);
+                where(fx.where, false);
                 s += "}";
             }
             s += "]";
@@ -9617,17 +9626,21 @@ int Main(int argc, char **argv) {
         try {
             code = attempt();
         } catch (CompileError &e) {
-            if (!jsondiag) PrintDiagnosticText(e.msg);
             // A driver's error has no place in the program: its text is all
             // there is to report.
             if (e.diags.empty()) {
+                if (!jsondiag) PrintDiagnosticText(e.msg);
                 Diagnostic d;
                 d.message = d.text = e.msg;
                 if (astp) astp->Classify(d);
                 found.push_back(std::move(d));
             } else {
                 for (auto d : e.diags) {
-                    if (astp) astp->Classify(d);
+                    if (astp) {
+                        astp->Classify(d);
+                        d.text = astp->RunSiteFix(d, std::move(d.text));
+                    }
+                    if (!jsondiag) PrintDiagnosticText(d.text);
                     found.push_back(std::move(d));
                 }
             }

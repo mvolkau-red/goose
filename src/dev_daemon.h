@@ -322,7 +322,10 @@ struct ResidentDevSession {
             // Fail closed if spec was merged or inlined into callers (`!sp->live` non-inline is dead).
             return sp->live || sf->isinline || ParseFnHintNotes(sf->notes).inl || sp->cinline;
         };
-        bool file_has_linedir = (tf.source.find("//#line ") != string::npos || new_src.find("//#line ") != string::npos);
+        // Fail closed to full rebuild whenever `//#line ` directives are present or edited so
+        // `cap.ast->linemaps`, `fileidx_refs`, and top-level/body offsets can never go stale.
+        if (tf.source.find("//#line ") != string::npos || new_src.find("//#line ") != string::npos)
+            return -1;
         vector<pair<size_t, SFunction *>> changed_fns;
         for (size_t i = 0; i < new_spans.size(); i++) {
             auto &os = tf.spans[i];
@@ -330,8 +333,7 @@ struct ResidentDevSession {
             string_view ob(tf.source.data() + os.open_off, os.close_off - os.open_off + 1);
             string_view nb(new_src.data() + ns.open_off, ns.close_off - ns.open_off + 1);
             bool tok_shifted = false;
-            bool loc_sensitive = file_has_linedir ||
-                                 ob.find("src_line") != string_view::npos ||
+            bool loc_sensitive = ob.find("src_line") != string_view::npos ||
                                  nb.find("src_line") != string_view::npos;
             bool changed = loc_sensitive
                 ? (ob != nb || count_lines_before(tf.source, os.open_off) != count_lines_before(new_src, ns.open_off))

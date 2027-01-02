@@ -3901,38 +3901,100 @@ struct Ast {
         return name;
     }
 
-    // Reads the `//#line N "file"` lines of a spliced file: the line after one is line N of
-    // `file`. Anything else after `//#line ` is not a directive and is left a comment.
+    // Reads `//#line N "file"` directives of any `.goose` or `#insert #run` spliced file:
+    // the line after one is line N of `file`. Anything else after `//#line ` is ignored as a comment.
+    // Tracks `"""..."""` raw strings and nested `/* ... */` block comments so directives inside
+    // literals or comments never remap outer code. Fast-path: 0 allocations when `//#line ` is absent.
     void ReadLineMap(int fileidx) {
+        if (fileidx < 0 || fileidx >= (int)sources.size() || !sources[fileidx].second) return;
+        if (!linemaps.empty()) linemaps.erase(fileidx);
         string_view text = *sources[fileidx].second;
+        if (text.find("//#line ") == string_view::npos) return;
+        bool in_tquote = false;
+        int block_cmt = 0;
         auto n = 0;
         for (size_t pos = 0; pos < text.size(); n++) {
             auto eol = text.find('\n', pos);
             if (eol == string_view::npos) eol = text.size();
             auto ln = text.substr(pos, eol - pos);
             pos = eol + 1;
-            auto at = ln.find_first_not_of(" \t");
-            if (at == string_view::npos || ln.substr(at, 8) != "//#line ") continue;
-            auto rest = ln.substr(at + 8);
-            auto digits = rest.find_first_not_of("0123456789");
-            if (digits == 0 || digits == string_view::npos || digits > 9) continue;
-            auto q = rest.find('"', digits);
-            auto close = q == string_view::npos ? q : rest.find('"', q + 1);
-            if (close == string_view::npos || rest.substr(digits, q - digits).find_first_not_of(" \t") != string_view::npos)
-                continue;
-            linemaps[fileidx].push_back({ n + 2, atoi(string(rest.substr(0, digits)).c_str()),
-                                          string(rest.substr(q + 1, close - q - 1)) });
+            if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+            if (!in_tquote && block_cmt == 0) {
+                auto at = ln.find_first_not_of(" \t");
+                if (at != string_view::npos && ln.size() - at >= 2 && ln[at] == '/' && ln[at + 1] == '/') {
+                    if (ln.size() - at >= 8 && ln.substr(at, 8) == "//#line ") {
+                        auto rest = ln.substr(at + 8);
+                        auto digits = rest.find_first_not_of("0123456789");
+                        if (digits > 0 && digits != string_view::npos && digits <= 9) {
+                            int mapped_ln = 0;
+                            for (size_t di = 0; di < digits; di++)
+                                mapped_ln = mapped_ln * 10 + (rest[di] - '0');
+                            auto q = rest.find('"', digits);
+                            if (mapped_ln >= 1 && q != string_view::npos && q > digits &&
+                                rest.substr(digits, q - digits).find_first_not_of(" \t") == string_view::npos) {
+                                auto close = rest.find('"', q + 1);
+                                if (close != string_view::npos && close > q + 1 &&
+                                    rest.substr(close + 1).find_first_not_of(" \t") == string_view::npos) {
+                                    auto fname = rest.substr(q + 1, close - q - 1);
+                                    bool bad_ctrl = false;
+                                    for (unsigned char ch : fname)
+                                        if (ch < 0x20 || ch == 0x7F) { bad_ctrl = true; break; }
+                                    if (!bad_ctrl)
+                                        linemaps[fileidx].push_back({ n + 2, mapped_ln, string(fname) });
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            for (size_t i = 0; i < ln.size(); i++) {
+                char c = ln[i];
+                if (in_tquote) {
+                    if (c == '"' && i + 2 < ln.size() && ln[i + 1] == '"' && ln[i + 2] == '"') {
+                        in_tquote = false;
+                        i += 2;
+                    }
+                } else if (block_cmt > 0) {
+                    if (c == '/' && i + 1 < ln.size() && ln[i + 1] == '*') { block_cmt++; i++; }
+                    else if (c == '*' && i + 1 < ln.size() && ln[i + 1] == '/') { block_cmt--; i++; }
+                } else if (c == '/' && i + 1 < ln.size() && ln[i + 1] == '/') {
+                    break;
+                } else if (c == '/' && i + 1 < ln.size() && ln[i + 1] == '*') {
+                    block_cmt = 1;
+                    i++;
+                } else if (c == '"' && i + 2 < ln.size() && ln[i + 1] == '"' && ln[i + 2] == '"') {
+                    in_tquote = true;
+                    i += 2;
+                } else if (c == '"' || c == '\'') {
+                    char qch = c;
+                    for (i++; i < ln.size(); i++) {
+                        if (ln[i] == '\\') { i++; continue; }
+                        if (ln[i] == qch) break;
+                    }
+                }
+            }
         }
     }
 
     // Where line `line` of file `fileidx` is, as a person reads it: the file and line
-    // a `//#line N "file"` in the text a `#run` emitted gives it (ParseProgram), else the
-    // file's own.
+    // a `//#line N "file"` directive gives it (for any regular or `#run`-spliced file),
+    // else the file's own.
     pair<string_view, int> PlaceOf(int fileidx, int line) const {
-        if (auto m = linemaps.find(fileidx); m != linemaps.end()) {
-            auto best = m->second.end();
-            for (auto e = m->second.begin(); e != m->second.end() && e->gen <= line; ++e) best = e;
-            if (best != m->second.end() && !best->file.empty()) return { best->file, best->line + line - best->gen };
+        if (fileidx < 0 || fileidx >= (int)sources.size()) return { "?", line };
+        if (auto m = linemaps.find(fileidx); m != linemaps.end() && !m->second.empty()) {
+            auto &v = m->second;
+            auto it = std::upper_bound(v.begin(), v.end(), line,
+                                       [](int ln, const LineMapEntry &e) { return ln < e.gen; });
+            if (it != v.begin()) {
+                --it;
+                if (!it->file.empty()) {
+                    int64_t mapped = (int64_t)it->line + (int64_t)line - (int64_t)it->gen;
+                    if (mapped < 1) mapped = 1;
+                    if (mapped > INT_MAX) mapped = INT_MAX;
+                    return { it->file, (int)mapped };
+                }
+            }
         }
         return { sources[fileidx].first, line };
     }
@@ -3942,14 +4004,26 @@ struct Ast {
         return it != snippet_origin.end() ? it->second : fileidx;
     }
 
-    // The text of a diagnostic in text a `#run` emitted: its place as `//#line` maps it, and
-    // the full chain of `#run` expansion sites. Done once.
+    // The text of a diagnostic in a file with `//#line` directives and/or emitted by `#run`:
+    // rewrites the leading `gen:line:` header to its `PlaceOf` target, and appends the `#run`
+    // expansion chain when applicable. Idempotent.
     string RunSiteFix(const Diagnostic &d, string text) const {
+        if (d.where.fileidx < 0 || d.where.fileidx >= (int)sources.size()) return text;
         auto site = runsites.find(d.where.fileidx);
-        if (site == runsites.end() || text.find("\n  in the text emitted by the #run at ") != string::npos)
-            return text;
+        bool has_runsite = site != runsites.end();
+        bool has_linemap = linemaps.count(d.where.fileidx) > 0;
+        if (!has_runsite && !has_linemap) return text;
         auto &gen = sources[d.where.fileidx].first;
         auto [file, line] = PlaceOf(d.where.fileidx, d.where.line);
+        bool mapped = (file != string_view(gen) || line != d.where.line);
+        if (has_runsite && text.find("\n  in the text emitted by the #run at ") != string::npos)
+            return text;
+        if (mapped) {
+            auto head = cat(gen, ":", d.where.line, ":");
+            if (text.compare(0, head.size(), head) == 0)
+                text.replace(0, head.size(), cat(file, ":", line, ":"));
+        }
+        if (!has_runsite) return text;
         string note;
         int cur = d.where.fileidx;
         for (size_t hops = 0; hops < sources.size(); hops++) {
@@ -3957,12 +4031,9 @@ struct Ast {
             if (it == runsites.end()) break;
             auto next = it->second.fileidx;
             if (next < 0 || next >= (int)sources.size()) break;
-            Append(note, "\n  in the text emitted by the #run at ", sources[next].first, ":", it->second.line);
-            if (hops == 0 && file != string_view(gen)) {
-                auto head = cat(gen, ":", d.where.line, ":");
-                if (text.compare(0, head.size(), head) == 0) text.replace(0, head.size(), cat(file, ":", line, ":"));
-                Append(note, " (line ", d.where.line, " of ", gen, ")");
-            }
+            auto [nfile, nline] = PlaceOf(next, it->second.line);
+            Append(note, "\n  in the text emitted by the #run at ", nfile, ":", nline);
+            if (hops == 0 && mapped) Append(note, " (line ", d.where.line, " of ", gen, ")");
             if (next == cur) break;
             cur = next;
         }

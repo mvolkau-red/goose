@@ -3470,13 +3470,36 @@ recursive fn gexists(n: i64, i: i64, env: i64) {
 // ---------------------------------------------------------------- functions
 var nfn: i64 = 0;
 var fn_head: u8[>..<] = [];
-// `//#line N "file"`: what follows is line N of the .tla, so an error in the generated text names it.
-fn line_comment(out: u8[>..<]&, n: i64) {
+// `//#line N "file"`: what follows is line N of the .tla, so errors & traps in generated Goose name it.
+var lc_tmp: u8[>..] = [];
+fn line_comment_fmt(n: i64) -> const u8[:] {
+    lc_tmp.clear();
+    if n < 0 || n >= nodes.len { return ""; }
     let line = nodes[n].line;
     let f = line >> 20;
-    if line <= 0 || f >= file_ends.len { return; }
+    let ln = line & 1048575;
+    if line <= 0 || ln == 0 || f >= file_ends.len { return ""; }
     let from = if f == 0 { 0 } else { file_ends[f - 1] };
-    format(out, "\n//#line ", line & 1048575, " \"", file_names[from..file_ends[f]], "\"");
+    let to = file_ends[f];
+    if from >= to { return ""; }
+    format(lc_tmp, "//#line ", ln, " \"");
+    for ch in file_names[from..to] {
+        lc_tmp.push(if ch == '"' || ch < 32 || ch == 127 { '_' } else { ch });
+    }
+    lc_tmp.push('"');
+    return lc_tmp[..];
+}
+fn line_comment(out: u8[>..<]&, n: i64) {
+    let s = line_comment_fmt(n);
+    if s.len == 0 { return; }
+    out.push('\n');
+    out.append(s);
+}
+fn line_comment_vec(out: u8[>..]&, n: i64) {
+    let s = line_comment_fmt(n);
+    if s.len == 0 { return; }
+    out.append(s);
+    out.push('\n');
 }
 fn begin_fn(name: const u8[:], ret: const u8[:], at: i64) {
     g.clear();
@@ -3896,11 +3919,13 @@ fn tla2goose_emit_contracts(spec: const u8[:], cfg: const u8[:], libs: const u8[
     }
 
     // Combined invariant predicate
+    if invariants.len > 0 { line_comment_vec(cbuf, defs[invariants[0]].body); }
     format(cbuf, "pure fn inv_holds(", sig, ") -> bool {\n    return ");
     emit_inv_expr();
     cbuf.append(";\n}\n\n");
 
     // Base case: Init => Inv
+    line_comment_vec(cbuf, init_n);
     format(cbuf, "pure fn init_preserves(", sig, ") -> bool\n    requires ");
     cexpr(init_n);
     cbuf.append("\n    ensures result\n{\n    return ");
@@ -3916,6 +3941,7 @@ fn tla2goose_emit_contracts(spec: const u8[:], cfg: const u8[:], libs: const u8[
         next_expr.resize(nv, -1);
         split_action(acts[ai], guards, next_expr);
         for gn in ghost_next_nodes { split_action(gn, guards, next_expr); }
+        line_comment_vec(cbuf, acts[ai]);
         format(cbuf, "pure fn step_", ai, "_preserves(", sig, ") -> bool\n    requires ");
         emit_inv_expr();
         for gi in 0..guards.len {
@@ -7584,6 +7610,7 @@ fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     out.append("}\n\n");
 
     // Init collector (`l_primed = true` so `Init` guards/RHS reference `nxt.<var>`, not undeclared `cur`).
+    line_comment_vec(out, init_n);
     format(out, "fn init_states(out: ", model_ty[..], "[>..]&) {\n    var nxt = ", model_ty[..], " {};\n");
     l_seq.clear(); l_seq_env.clear();
     for v in 0..nv { l_assigned[v] = false; }
@@ -7596,6 +7623,7 @@ fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     // Invariants (`@spec::invariant`).
     for i in 0..invariants.len {
         let inm = name_text(defs[invariants[i]].name);
+        line_comment_vec(out, defs[invariants[i]].body);
         format(out, "@spec::invariant(\"", inm, "\")\npure fn inv_", inm, "(cur: const ", model_ty[..], "&) -> bool {\n    return ");
         lift_emit_expr(out, defs[invariants[i]].body, -1);
         out.append(";\n}\n\n");
@@ -7604,6 +7632,7 @@ fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     // `@sometimes` witnesses (`@spec::sometimes`).
     for i in 0..sometimes_defs.len {
         let wnm = name_text(defs[sometimes_defs[i]].name);
+        line_comment_vec(out, defs[sometimes_defs[i]].body);
         format(out, "@spec::sometimes(\"", wnm, "\")\npure fn wit_", wnm, "(cur: const ", model_ty[..], "&) -> bool {\n    return ");
         lift_emit_expr(out, defs[sometimes_defs[i]].body, -1);
         out.append(";\n}\n\n");
@@ -7614,6 +7643,7 @@ fn tla2goose_emit_lift(spec: const u8[:], cfg: const u8[:], libs: const u8[:]) {
     for ai in 0..na {
         let anm = if act_nodes.len > 0 { name_text(act_name_ids[ai]) } else { "Next" };
         let anode = if act_nodes.len > 0 { act_nodes[ai] } else { next_n };
+        line_comment_vec(out, deref_def_only(anode));
         format(out, "@spec::action\nfn act_", ai, "_", anm, "(cur: const ", model_ty[..], "&, em: spec::Emitter<", model_ty[..], ">&) {\n");
         out.append("    var nxt = cur;\n");
         l_seq.clear(); l_seq_env.clear();
@@ -7926,6 +7956,7 @@ fn tla2goose_emit_lift_sm(spec: const u8[:], cfg: const u8[:], libs: const u8[:]
         }
     }
     out.append("}\n\n");
+    line_comment_vec(out, init_n);
     format(out, "#sm::machine struct ", mod_name[..], "Machine {\n");
     format(out, "    phase: ", mod_name[..], "Phase = ", mod_name[..], "Phase.Init,\n");
     let unv = if user_nv > 0 && user_nv <= nv { user_nv } else { nv };
@@ -7936,6 +7967,7 @@ fn tla2goose_emit_lift_sm(spec: const u8[:], cfg: const u8[:], libs: const u8[:]
         format(out, "    ", san[..], ": ", gty, ",\n");
     }
     out.append("}\n\n");
+    line_comment_vec(out, next_n);
     format(out, "pure fn decide(m: const ", mod_name[..], "Machine&, cmd: ", mod_name[..], "Cmd) -> ", mod_name[..], "Phase {\n");
     out.append("    let _ = m;\n    match cmd {\n");
     if acts.len == 0 {
@@ -8236,6 +8268,7 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
     }
 
     // Host `init_states`.
+    line_comment_vec(out, init_n);
     format(out, "fn init_states(out: ", state_ty[..], "[>..]&) {\n    var nxt = ", state_ty[..], " {};\n");
     l_gpu_mode = false;
     l_seq.clear(); l_seq_env.clear();
@@ -8252,6 +8285,7 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
     let is_nw = eff_words > 1;
 
     // 1. `pure fn inv_ok(...) -> bool`
+    if invariants.len > 0 { line_comment_vec(out, defs[invariants[0]].body); }
     out.append("pure fn inv_ok(");
     if is_nw {
         for wi in 0..eff_words { if wi > 0 { out.append(", "); } format(out, "w", wi, ": u64"); }
@@ -8293,6 +8327,7 @@ fn tla2goose_emit_lift_gpu(spec: const u8[:], cfg: const u8[:], libs: const u8[:
         act_nondet.push(ndt);
         if ndt { has_nondet_act = true; } else { has_det_act = true; }
     }
+    line_comment_vec(out, next_n);
     out.append("pure fn enabled_mask(");
     if is_nw {
         for wi in 0..eff_words { if wi > 0 { out.append(", "); } format(out, "w", wi, ": u64"); }
