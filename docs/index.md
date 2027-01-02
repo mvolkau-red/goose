@@ -18,7 +18,7 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## Library and tools
 
-* [Standard library](stdlib.md): **89** top-level modules under `stdlib/` (**102** git-tracked incl. `platform/` & `specs/`, `-4` diet in `53A`/`53C-DAY1-DX-AND-REPO-DIET`) — core data
+* [Standard library](stdlib.md): **90** top-level modules under `stdlib/` (**103** git-tracked incl. `platform/` & `specs/`, `-4` diet in `53A`/`53C-DAY1-DX-AND-REPO-DIET`, +upstream `deque` in `76077934`) — core data
   structures (`std`, `dictionary`, `ordered_dictionary`, `string_dictionary`,
   `slot_pool`, `slice_pool`, `bits`, `csr`, `ilp`), math (`vec`, `mat`, `quat`, `math`), OS/tooling
   (`os`, `fs`, `proc`, `cli`, `build`, `comptime`, `ffi`, `test`, `prof`), formats/SIMD/codecs (`binary`,
@@ -60,6 +60,7 @@ specification. The other documents cover the library, tools, and compiler.
 
 ## The compiler
 
+* [Targeting Gfork (Compilers, DSLs & Code Generators)](targeting_gfork.md): universal `//#line N "file"` source maps, `#if INT64_MIN` & checked/wrapping numeric lowering, memory/FFI invariants, `goose check --deep` proof hand-off, and dual-speed build loops.
 * [Implementation notes](implementation.md): how the compiler works, pass
   by pass: the typechecker's roots and provenance, the shrink rules, the
   optimizer, bounds-check elimination, code generation and the runtime.
