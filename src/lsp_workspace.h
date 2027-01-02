@@ -43,6 +43,8 @@ struct Root {
     // The diagnostics the latest attempt gave each file it reached, by
     // URI, an empty list for one it found none in.
     map<string, vector<PublishedDiagnostic>> published;
+    map<string, vector<PublishedDiagnostic>> tier2_published; // Async background Tier-2 Z3 diagnostics.
+    uint64_t tier2_gen = 0;
     map<string, string> last_good_inserts; // Last cached `#insert #run` text per site (prevents vanishing symbols mid-edit).
     bool dirty = true;
     bool analysiscurrent = false;
@@ -84,17 +86,226 @@ struct Workspace {
     bool reapstop = false;
     thread reaper;
 
+    // `54A-Z3-DBC-CHECK-DEEP`: Async cancellable Tier-2 background Z3 worker over immutable
+    // open-file snapshots. Only the main LSP thread touches `roots` or calls `rpc.Send`.
+    struct Tier2Job {
+        string root_key, root_path;
+        uint64_t gen = 0;
+        map<string, string> open_snap;
+        vector<string> stdlibdirs;
+        shared_ptr<atomic<bool>> cancel;
+    };
+    struct Tier2Result {
+        string root_key;
+        uint64_t gen = 0;
+        map<string, vector<PublishedDiagnostic>> diags;
+        bool has_badges = false;
+    };
+    mutable mutex tier2_m;
+    condition_variable tier2_cv;
+    deque<Tier2Job> tier2_q;
+    deque<Tier2Result> tier2_done;
+    string tier2_active_key;
+    shared_ptr<atomic<bool>> tier2_active_cancel;
+    bool tier2_stop = false;
+    thread tier2_worker;
+
     Workspace(Transport &r, const string &e, const string &stdlib) : rpc(r), exe(e) {
         stdlibdirs = StdlibDirs(stdlib, exe);
     }
 
     ~Workspace() {
         {
+            lock_guard<mutex> lock(tier2_m);
+            tier2_stop = true;
+            tier2_q.clear();
+            if (tier2_active_cancel) tier2_active_cancel->store(true, memory_order_relaxed);
+        }
+        tier2_cv.notify_all();
+        if (tier2_worker.joinable()) tier2_worker.join();
+        {
             lock_guard<mutex> lock(reapm);
             reapstop = true;
         }
         reapcv.notify_all();
         if (reaper.joinable()) reaper.join();
+    }
+
+    void CancelTier2(Root &r) {
+        r.tier2_gen++;
+        r.tier2_published.clear();
+        lock_guard<mutex> lock(tier2_m);
+        tier2_q.erase(remove_if(tier2_q.begin(), tier2_q.end(),
+                                [&](const Tier2Job &j) { return j.root_key == r.key; }),
+                      tier2_q.end());
+        if (tier2_active_key == r.key && tier2_active_cancel)
+            tier2_active_cancel->store(true, memory_order_relaxed);
+    }
+
+    void ScheduleTier2(Root &r, const Analysis &an) {
+        if (!an.ast || !an.ast->errors.empty()) return;
+        bool has_z3_work = false;
+        for (auto sf : an.ast->functions) {
+            if (!sf || an.ast->StdlibFile(sf->line.fileidx)) continue;
+            if (sf->clause || sf->promise || !sf->requires_.empty() || !sf->ensures_.empty() ||
+                sf->checkfree || sf->abortfree || Ast::IsGpuKernel(sf) ||
+                HasNote(sf->notes, "associative") || HasNote(sf->notes, "commutative") || HasNote(sf->notes, "monoid")) {
+                has_z3_work = true;
+                break;
+            }
+            if (sf->body) {
+                function<void(Node *)> scan_linv = [&](Node *x) {
+                    if (!x || has_z3_work) return;
+                    if (auto ie = Is<IfExpr>(x); ie && ie->contract == 3) { has_z3_work = true; return; }
+                    x->Children(scan_linv);
+                };
+                scan_linv(sf->body);
+                if (has_z3_work) break;
+            }
+        }
+        if (!has_z3_work) {
+            for (auto st : an.ast->structs)
+                if (st && st->issealed && !st->invariants.empty() && !an.ast->StdlibFile(st->line.fileidx)) {
+                    has_z3_work = true;
+                    break;
+                }
+        }
+        if (!has_z3_work) return;
+        Tier2Job job;
+        job.root_key = r.key;
+        job.root_path = r.path;
+        job.gen = ++r.tier2_gen;
+        for (auto &[k, doc] : open) job.open_snap[k] = doc.text;
+        job.stdlibdirs = stdlibdirs;
+        job.cancel = make_shared<atomic<bool>>(false);
+        lock_guard<mutex> lock(tier2_m);
+        tier2_q.erase(remove_if(tier2_q.begin(), tier2_q.end(),
+                                [&](const Tier2Job &j) { return j.root_key == r.key; }),
+                      tier2_q.end());
+        if (tier2_active_key == r.key && tier2_active_cancel)
+            tier2_active_cancel->store(true, memory_order_relaxed);
+        tier2_q.push_back(std::move(job));
+        if (!tier2_worker.joinable()) tier2_worker = thread([this] { Tier2WorkerLoop(); });
+        tier2_cv.notify_one();
+    }
+
+    void Tier2WorkerLoop() {
+        for (;;) {
+            Tier2Job job;
+            {
+                unique_lock<mutex> lock(tier2_m);
+                tier2_cv.wait(lock, [&] { return tier2_stop || !tier2_q.empty(); });
+                if (tier2_stop) return;
+                job = std::move(tier2_q.front());
+                tier2_q.pop_front();
+                tier2_active_key = job.root_key;
+                tier2_active_cancel = job.cancel;
+            }
+            Tier2Result res;
+            res.root_key = job.root_key;
+            res.gen = job.gen;
+            bool completed = false;
+            if (!job.cancel->load(memory_order_relaxed)) {
+                auto an = make_unique<Analysis>();
+                an->ast = make_unique<Ast>();
+                an->ast->cancel = job.cancel.get();
+                an->ast->sink = [&](const Diagnostic &d) { an->diags.push_back(d); };
+                unordered_map<string, string> disk_snap;
+                SourceProvider sources = [&](const string &path) -> const string * {
+                    auto key = PathKey(path);
+                    if (auto it = job.open_snap.find(key); it != job.open_snap.end()) return &it->second;
+                    for (auto &sd : job.stdlibdirs) {
+                        auto sk = PathKey(sd);
+                        if (!sk.empty() && key.rfind(sk, 0) == 0 &&
+                            (key.size() == sk.size() || key[sk.size()] == '/' || key[sk.size()] == '\\'))
+                            return nullptr;
+                    }
+                    if (auto dit = disk_snap.find(key); dit != disk_snap.end()) return &dit->second;
+                    string buf;
+                    if (!LoadSource(CanonicalPath(path), buf)) return nullptr;
+                    return &disk_snap.emplace(key, std::move(buf)).first->second;
+                };
+                try {
+                    RunOnCompilerStack([&]() -> int {
+                        InstallEditorComptime(*an->ast, job.stdlibdirs, exe, nullptr);
+                        ParseProgram(*an->ast, job.root_path, job.stdlibdirs, DirOf(exe), sources, {});
+                        ResolveTypeNames(*an->ast);
+                        auto &ast = TypeCheckProgram(an->ast, false, true);
+                        if (!ast.errors.empty()) return 0;
+                        RunParCheck(ast);
+                        if (!ast.errors.empty()) return 0;
+                        Purity purity(ast);
+                        purity.Run();
+                        if (!ast.errors.empty()) return 0;
+                        auto written = RunBceRefuteAll(ast);
+                        ast.SnapshotPreOptFnHashes();
+                        auto zsess = Z3SnapshotContracts(ast, purity, false, nullptr, 500000u);
+                        RunOptimizer(ast, 0);
+                        auto bce = RunBcePass(ast, false, false, true, -1, nullptr, false, nullptr,
+                                              false, &written, nullptr);
+                        Z3RunConfig zcfg;
+                        zcfg.z3_rlimit = 500000u;
+                        zcfg.fast_escalated_only = false;
+                        zcfg.check_refute_user = true;
+                        zcfg.msgs = nullptr;
+                        Z3VerifyContracts(ast, zsess, purity, &bce, zcfg);
+                        return 0;
+                    });
+                    completed = !job.cancel->load(memory_order_relaxed);
+                } catch (Cancelled &) {
+                    completed = false;
+                } catch (CompileError &) {
+                    completed = false;
+                } catch (const std::exception &) {
+                    completed = false;
+                }
+                if (completed && an->ast && !an->ast->sources.empty()) {
+                    an->IndexFiles();
+                    map<int, vector<const Diagnostic *>> perfile;
+                    for (auto &d : an->diags)
+                        if (d.where.fileidx >= 0 && d.where.fileidx < (int)an->ast->sources.size() && d.where.line > 0)
+                            perfile[d.where.fileidx].push_back(&d);
+                    for (auto &[fi, dlist] : perfile) {
+                        auto &out_d = res.diags[an->files[(size_t)fi].uri];
+                        for (auto d : dlist) out_d.push_back(RenderDiagnostic(*d, *an, fi));
+                    }
+                    res.has_badges = true;
+                }
+            }
+            {
+                lock_guard<mutex> lock(tier2_m);
+                tier2_active_key.clear();
+                tier2_active_cancel.reset();
+                if (completed && !tier2_stop) tier2_done.push_back(std::move(res));
+            }
+        }
+    }
+
+    bool DrainTier2() {
+        deque<Tier2Result> ready;
+        {
+            lock_guard<mutex> lock(tier2_m);
+            if (tier2_done.empty()) return false;
+            ready.swap(tier2_done);
+        }
+        bool any = false;
+        bool need_inlay_refresh = false;
+        for (auto &res : ready) {
+            auto r = FindRoot(res.root_key);
+            if (!r || r->dirty || r->tier2_gen != res.gen) continue;
+            set<string> touched;
+            for (auto &[uri, _] : r->tier2_published) touched.insert(uri);
+            for (auto &[uri, _] : res.diags) touched.insert(uri);
+            r->tier2_published = std::move(res.diags);
+            for (auto &uri : touched) PublishDiagnostics(uri);
+            if (res.has_badges) need_inlay_refresh = true;
+            any = true;
+        }
+        if (need_inlay_refresh) {
+            for (auto &method : refreshes)
+                if (method == "workspace/inlayHint/refresh") Request(method);
+        }
+        return any;
     }
 
     // Frees an analysis a root no longer reads, on a thread of its own: a
@@ -167,6 +378,7 @@ struct Workspace {
     void RemoveRoot(Root *root) {
         auto it = find_if(roots.begin(), roots.end(), [&](const unique_ptr<Root> &r) { return r.get() == root; });
         if (it == roots.end()) return;
+        CancelTier2(**it);
         auto gone = std::move(*it);
         roots.erase(it);
         Reap(std::move(gone->analysis));
@@ -200,6 +412,7 @@ struct Workspace {
     }
 
     void Dirty(Root &r, int delayms) {
+        CancelTier2(r);
         r.dirty = true;
         r.due = chrono::steady_clock::now() + chrono::milliseconds(delayms);
     }
@@ -309,10 +522,17 @@ struct Workspace {
         TouchFromDisk(path, key, true);   // Its text is the disk's again.
     }
 
-    // The next moment an analysis is due, if any root is dirty.
+    // The next moment an analysis is due, if any root is dirty (or a Tier-2 Z3 result is ready).
     optional<chrono::steady_clock::time_point> NextDue() const {
-        if (auto r = FirstDue()) return r->due;
-        return nullopt;
+        optional<chrono::steady_clock::time_point> due;
+        if (auto r = FirstDue()) due = r->due;
+        lock_guard<mutex> lock(tier2_m);
+        if (!tier2_done.empty()) return chrono::steady_clock::now();
+        if (tier2_active_cancel || !tier2_q.empty()) {
+            auto poll = chrono::steady_clock::now() + chrono::milliseconds(25);
+            if (!due || poll < *due) due = poll;
+        }
+        return due;
     }
 
     // The dirty root due first, if any. Prefer configured roots that have
@@ -332,10 +552,11 @@ struct Workspace {
     }
     Root *FirstDue() { return const_cast<Root *>(static_cast<const Workspace *>(this)->FirstDue()); }
 
-    // Analyzes the dirty root due first, if its time has come.
+    // Analyzes the dirty root due first, if its time has come, and drains completed Tier-2 Z3 jobs.
     bool AnalyzeDue() {
+        bool drained = DrainTier2();
         auto next = FirstDue();
-        if (!next || next->due > chrono::steady_clock::now()) return false;
+        if (!next || next->due > chrono::steady_clock::now()) return drained;
         Analyze(*next);
         return true;
     }
@@ -346,7 +567,9 @@ struct Workspace {
     // yet. A change arriving after the request cancels none of these: the
     // request asks about the text before it.
     void Settle() {
+        DrainTier2();
         while (auto next = FirstDue()) Analyze(*next, false);
+        DrainTier2();
     }
 
     // The text of a file as the editor has it, else cached from disk when
@@ -499,6 +722,7 @@ struct Workspace {
         Publish(r, *an);
         if (an->parsed || !r.analysis) {
             if (!an->built) an->Build();
+            ScheduleTier2(r, *an);
             Reap(std::move(r.analysis));
             r.analysis = std::move(an);
             // An editor asks for lenses, semantic tokens and inlay hints as
@@ -629,10 +853,14 @@ struct Workspace {
         j.Key("diagnostics");
         j.BeginArray();
         set<string_view> seen;
-        for (auto &r : roots)
+        for (auto &r : roots) {
             if (auto it = r->published.find(uri); it != r->published.end())
                 for (auto &d : it->second)
                     if (seen.insert(d.Key()).second) j.Raw(d.json);
+            if (auto it = r->tier2_published.find(uri); it != r->tier2_published.end())
+                for (auto &d : it->second)
+                    if (seen.insert(d.Key()).second) j.Raw(d.json);
+        }
         j.EndArray();
         j.EndObject();
         j.EndObject();

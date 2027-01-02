@@ -1641,6 +1641,9 @@ R"(  --stats               Print what the compile did: the declarations parsed,
   --verdict             Emit a machine-auditable verification verdict (contracts,
                         algebraic laws, BCE bounds, surviving_traps, escapes)
                         and exit 0 on PASS or 1 on FAIL.
+  --deep[=full]         Deep verification preset for `goose check`: claims + hot
+                        Z3 bounds + --contracts=prove + 4M rlimit (=full adds
+                        --verdict=full --z3-quake=3 --contracts-mutate).
   --unslop              Run read-only zero-FP proven_lossless slop scan (U1-U11)
                         and print findings (exit 0 advisory; --fail-on-proven exits 1).
   --fail-on-proven      Exit 1 when --unslop / query unslop finds >= 1 proven finding.
@@ -6095,13 +6098,14 @@ int Main(int argc, char **argv) {
     // highest it has versions for (ParseSimdLevels).
     auto simdmin = 0, simdmax = 2;
     auto noz3 = false, contractsreport = false, contractstest = false, contractsmutate = false;
-    auto fast_check_mode = false, fast_build_skip_z3 = false, fast_build_skip_bce = false, explicit_z3_rlimit = false;
+    auto fast_check_mode = false, fast_build_skip_z3 = false, fast_build_skip_bce = false, explicit_z3_rlimit = false, explicit_z3_quake = false;
     int z3bounds = 0;
     unsigned z3_rlimit = 2000000;
     bool z3_stats = false;
     int z3_stats_top = 0;
     unsigned z3_quake = 0;
     auto contracts_require_proved = false, contracts_off = false, verdict = false;
+    bool check_deep = false, check_deep_full = false;
     auto strict_no_extern_bce = false;
     auto extern_check_ensures = false;
     string verdict_format = "text";
@@ -6224,6 +6228,17 @@ int Main(int argc, char **argv) {
         else if (arg == "--filter" && i + 1 < argc) propopts.filters.push_back(argv[++i]);
         else if (arg == "--specs") specs = true;
         else if (arg == "--audit") audit = true;
+        else if (arg == "--deep" || arg.rfind("--deep=", 0) == 0) {
+            check_deep = true;
+            if (arg.rfind("--deep=", 0) == 0) {
+                string dm = arg.substr(7);
+                if (dm == "full") check_deep_full = true;
+                else {
+                    fprintf(stderr, "--deep takes no value or =full, not %s\n", dm.c_str());
+                    return 1;
+                }
+            }
+        }
         else if (arg == "--verdict" || arg.rfind("--verdict=", 0) == 0) {
             verdict = true; nocgen = true;
             if (arg.rfind("--verdict=", 0) == 0) {
@@ -6453,7 +6468,7 @@ int Main(int argc, char **argv) {
                         arg == "--z3-rlimit" ? "positive" : "non-negative", val);
                 return 1;
             }
-            if (arg == "--z3-rlimit") { z3_rlimit = (unsigned)v; explicit_z3_rlimit = true; } else z3_quake = (unsigned)v;
+            if (arg == "--z3-rlimit") { z3_rlimit = (unsigned)v; explicit_z3_rlimit = true; } else { z3_quake = (unsigned)v; explicit_z3_quake = true; }
         }
         else if (arg.rfind("--z3-rlimit=", 0) == 0 || arg.rfind("--z3-quake=", 0) == 0) {
             bool is_rl = arg[5] == 'r';
@@ -6467,7 +6482,7 @@ int Main(int argc, char **argv) {
                         is_rl ? "positive" : "non-negative", val);
                 return 1;
             }
-            if (is_rl) { z3_rlimit = (unsigned)v; explicit_z3_rlimit = true; } else z3_quake = (unsigned)v;
+            if (is_rl) { z3_rlimit = (unsigned)v; explicit_z3_rlimit = true; } else { z3_quake = (unsigned)v; explicit_z3_quake = true; }
         }
         else if (arg == "--bce-test") bcetest = true;
         else if (arg == "--bce-lines") bcelines = true;
@@ -6700,6 +6715,27 @@ int Main(int argc, char **argv) {
         else files.push_back(arg);
         if (files.size() == files_before) {
             for (int k = i_start; k <= i; k++) raw_opt_tokens.push_back(argv[k]);
+        }
+    }
+    if (check_deep) {
+        if (!verb.empty() && verb != "check") {
+            fprintf(stderr, "--deep is an option of goose check\n");
+            return 1;
+        }
+        if (noz3 || contracts_off) {
+            fprintf(stderr, "error: --deep cannot be combined with %s\n",
+                    contracts_off ? "--contracts=off" : "--no-z3 / --contracts=check");
+            return 1;
+        }
+        verdict = true;
+        nocgen = true;
+        if (verdict_mode.empty()) verdict_mode = check_deep_full ? "full" : "claims";
+        if (z3bounds == 0) z3bounds = 2;
+        contracts_require_proved = true;
+        if (!explicit_z3_rlimit) z3_rlimit = 4000000;
+        if (check_deep_full) {
+            if (!explicit_z3_quake) z3_quake = 3;
+            contractsmutate = true;
         }
     }
     if (extern_check_ensures && contracts_off) {

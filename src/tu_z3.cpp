@@ -496,19 +496,50 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
             bmc_loaded++;
         }
     };
+    // `54A-Z3-DBC-CHECK-DEEP`: Conjunctive VC Split bridge for `--tla-prove` (`Z3_L_UNDEF` fallback only;
+    // 0% overhead on fast path, sound by `(P => A /\ B) <=> (P => A) /\ (P => B)`).
+    auto check_goal_split = [&](Z3_solver slv, Z3_ast goal, Z3_model *model_out) -> Z3_lbool {
+        if (model_out) *model_out = nullptr;
+        Z3_solver_push(ctx, slv);
+        Z3_solver_assert(ctx, slv, Z3_mk_not(ctx, goal));
+        auto cr = Z3_solver_check(ctx, slv);
+        if (cr == Z3_L_TRUE && model_out) {
+            auto m = Z3_solver_get_model(ctx, slv);
+            if (m) { Z3_model_inc_ref(ctx, m); *model_out = m; }
+        }
+        Z3_solver_pop(ctx, slv, 1);
+        if (cr != Z3_L_UNDEF) return cr;
+        vector<Z3_ast> conjs;
+        ContractProver::FlattenAndAst(ctx, goal, conjs);
+        if (conjs.size() < 2) return Z3_L_UNDEF;
+        bool any_undef = false;
+        for (auto cj : conjs) {
+            Z3_solver_push(ctx, slv);
+            Z3_solver_assert(ctx, slv, Z3_mk_not(ctx, cj));
+            auto cjr = Z3_solver_check(ctx, slv);
+            if (cjr == Z3_L_TRUE) {
+                if (model_out) {
+                    auto m = Z3_solver_get_model(ctx, slv);
+                    if (m) { Z3_model_inc_ref(ctx, m); *model_out = m; }
+                }
+                Z3_solver_pop(ctx, slv, 1);
+                return Z3_L_TRUE;
+            }
+            Z3_solver_pop(ctx, slv, 1);
+            if (cjr != Z3_L_FALSE) any_undef = true;
+        }
+        return any_undef ? Z3_L_UNDEF : Z3_L_FALSE;
+    };
     auto check_base_at = [&](unsigned d) {
         for (size_t i = 0; i < ni; i++) {
             auto &r = results[i];
             if (r.status != InvStatus::UNKNOWN || r.base_failed) continue;
             if (r.base_ok_depth >= (int)d) continue;
-            Z3_solver_push(ctx, bmc_slv);
-            Z3_solver_assert(ctx, bmc_slv, Z3_mk_not(ctx, inst1(inv_asts[i], d)));
-            auto cr = Z3_solver_check(ctx, bmc_slv);
+            Z3_model m = nullptr;
+            auto cr = check_goal_split(bmc_slv, inst1(inv_asts[i], d), &m);
             if (cr == Z3_L_TRUE) {
-                auto m = Z3_solver_get_model(ctx, bmc_slv);
                 string det;
                 if (m) {
-                    Z3_model_inc_ref(ctx, m);
                     det = (d == 0) ? ("initial state violates " + r.name + ": " + fmt_state(m, 0))
                                    : ("real bug trace: " + fmt_trace(m, d));
                     Z3_model_dec_ref(ctx, m);
@@ -521,7 +552,6 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
             } else {
                 r.base_failed = true;
             }
-            Z3_solver_pop(ctx, bmc_slv, 1);
         }
     };
 
@@ -552,38 +582,36 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
                 }
                 Z3_solver_assert(ctx, step_slv, inst1(inv_asts[i], 0));
                 Z3_solver_assert(ctx, step_slv, inst2(next_ast, 0, 1));
-                Z3_solver_assert(ctx, step_slv, Z3_mk_not(ctx, inst1(inv_asts[i], 1)));
-                auto cr = Z3_solver_check(ctx, step_slv);
+                Z3_model m = nullptr;
+                auto cr = check_goal_split(step_slv, inst1(inv_asts[i], 1), &m);
                 if (cr == Z3_L_FALSE) {
                     results[i].status = InvStatus::PROVED;
                     results[i].method = "1-induction";
                     results[i].detail = "inductive invariant proved for all reachable states";
                     k1_proved = true;
                 } else {
-                    if (cr == Z3_L_TRUE) {
-                        auto m = Z3_solver_get_model(ctx, step_slv);
-                        if (m) {
-                            Z3_model_inc_ref(ctx, m);
-                            results[i].has_cti = true;
-                            results[i].cti_s0_vals.assign(nv, nullptr);
-                            string diff;
-                            ensure_state(1);
-                            auto &s0 = states[0];
-                            auto &s1 = states[1];
-                            for (size_t j = 0; j < nv; j++) {
-                                string v0 = eval_str(m, s0[j]);
-                                string v1 = eval_str(m, s1[j]);
-                                if (is_scalar_sort(vars[j].sort)) {
-                                    Z3_ast ev = nullptr;
-                                    if (Z3_model_eval(ctx, m, s0[j], true, &ev) && ev) results[i].cti_s0_vals[j] = ev;
-                                }
-                                if (j > 0) diff += ", ";
-                                if (v0 == v1) diff += vars[j].name + "=" + v0;
-                                else diff += vars[j].name + ": " + v0 + " -> " + v1;
+                    if (cr == Z3_L_TRUE && m) {
+                        results[i].has_cti = true;
+                        results[i].cti_s0_vals.assign(nv, nullptr);
+                        string diff;
+                        ensure_state(1);
+                        auto &s0 = states[0];
+                        auto &s1 = states[1];
+                        for (size_t j = 0; j < nv; j++) {
+                            string v0 = eval_str(m, s0[j]);
+                            string v1 = eval_str(m, s1[j]);
+                            if (is_scalar_sort(vars[j].sort)) {
+                                Z3_ast ev = nullptr;
+                                if (Z3_model_eval(ctx, m, s0[j], true, &ev) && ev) results[i].cti_s0_vals[j] = ev;
                             }
-                            results[i].cti_diff = std::move(diff);
-                            Z3_model_dec_ref(ctx, m);
+                            if (j > 0) diff += ", ";
+                            if (v0 == v1) diff += vars[j].name + "=" + v0;
+                            else diff += vars[j].name + ": " + v0 + " -> " + v1;
                         }
+                        results[i].cti_diff = std::move(diff);
+                        Z3_model_dec_ref(ctx, m);
+                    } else if (m) {
+                        Z3_model_dec_ref(ctx, m);
                     }
                     rem.push_back(i);
                 }
@@ -606,10 +634,7 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
             }
             vector<size_t> next_active;
             for (size_t a : active) {
-                Z3_solver_push(ctx, step_slv);
-                Z3_solver_assert(ctx, step_slv, Z3_mk_not(ctx, inst1(inv_asts[a], k)));
-                auto cr = Z3_solver_check(ctx, step_slv);
-                Z3_solver_pop(ctx, step_slv, 1);
+                auto cr = check_goal_split(step_slv, inst1(inv_asts[a], k), nullptr);
                 if (cr == Z3_L_FALSE) next_active.push_back(a);
             }
             if (next_active.size() == active.size()) {
@@ -685,18 +710,7 @@ int Z3ProveTlaFile(const char *path, unsigned max_k, unsigned bmc_depth, unsigne
         Z3_solver_assert(ctx, audit_slv, init0);
         if (Z3_solver_check(ctx, audit_slv) == Z3_L_FALSE) {
             vector<Z3_ast> conjs;
-            function<void(Z3_ast)> flatten_and = [&](Z3_ast a) {
-                if (Z3_get_ast_kind(ctx, a) == Z3_APP_AST) {
-                    auto app = Z3_to_app(ctx, a);
-                    if (Z3_get_decl_kind(ctx, Z3_get_app_decl(ctx, app)) == Z3_OP_AND) {
-                        unsigned na = Z3_get_app_num_args(ctx, app);
-                        for (unsigned ai = 0; ai < na; ai++) flatten_and(Z3_get_app_arg(ctx, app, ai));
-                        return;
-                    }
-                }
-                conjs.push_back(a);
-            };
-            flatten_and(init0);
+            ContractProver::FlattenAndAst(ctx, init0, conjs);
             if (conjs.empty()) conjs.push_back(init0);
             Z3ExtractUnsatCore(ctx, rlimit, conjs, init_unsat_core);
         }
