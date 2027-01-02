@@ -553,32 +553,34 @@ fn huff_read_table(src: const u8[:], out: HuffTable&) -> i64 {
 
 // Fast 1-stream Huffman decode directly into pre-sized `dst[dst_off..dst_off+expect_n]`.
 fn huff_decode_1x(ht: const HuffTable&, stream: const u8[:], dst: u8[:], dst_off: i64, expect_n: i64) -> bool {
+    let mb = ht.max_bits;
+    if !ht.ready || mb < 1 || mb > MAX_HUFF_BITS { return false; }
+    if dst_off < 0 || expect_n < 0 || dst_off > dst.len || expect_n > dst.len - dst_off { return false; }
     var rb, ok = rev_init(stream);
     if !ok { return false; }
-    let mb = ht.max_bits;
     let shift = (64 - mb) as! u64;
     var op = dst_off;
     let end = dst_off + expect_n;
 
-    // Fast path: 4 symbols per 64-bit `load_le64` reload (`4 * 11 = 44 <= 57`).
+    // Fast path: 4 symbols per 64-bit `load_le64` reload (`4 * 11 = 44 <= 57`), `& 2047` BCE-proved.
     while rb.byte_pos >= 16 && op + 4 <= end {
         rev_refill_fast(rb);
-        let e0 = ht.table[(rb.bits >> shift) as i64];
+        let e0 = ht.table[((rb.bits >> shift) & 2047) as i64];
         let nb0 = (e0 & 0xFF) as i64;
         dst[op] = (e0 >> 8) as! u8;
         rb.bits <<= nb0 as! u64;
 
-        let e1 = ht.table[(rb.bits >> shift) as i64];
+        let e1 = ht.table[((rb.bits >> shift) & 2047) as i64];
         let nb1 = (e1 & 0xFF) as i64;
         dst[op + 1] = (e1 >> 8) as! u8;
         rb.bits <<= nb1 as! u64;
 
-        let e2 = ht.table[(rb.bits >> shift) as i64];
+        let e2 = ht.table[((rb.bits >> shift) & 2047) as i64];
         let nb2 = (e2 & 0xFF) as i64;
         dst[op + 2] = (e2 >> 8) as! u8;
         rb.bits <<= nb2 as! u64;
 
-        let e3 = ht.table[(rb.bits >> shift) as i64];
+        let e3 = ht.table[((rb.bits >> shift) & 2047) as i64];
         let nb3 = (e3 & 0xFF) as i64;
         dst[op + 3] = (e3 >> 8) as! u8;
         rb.bits <<= nb3 as! u64;
@@ -591,7 +593,7 @@ fn huff_decode_1x(ht: const HuffTable&, stream: const u8[:], dst: u8[:], dst_off
 
     while rb.bits_left > 0 {
         if op >= end { return false; }
-        let idx = rev_peek(rb, mb) as i64;
+        let idx = (rev_peek(rb, mb) & 2047) as i64;
         let e = ht.table[idx];
         dst[op] = (e >> 8) as! u8;
         rev_consume(rb, e & 0xFF);
@@ -603,6 +605,8 @@ fn huff_decode_1x(ht: const HuffTable&, stream: const u8[:], dst: u8[:], dst_off
 // 4-stream interleaved Huffman literal decoder (4x ILP, 16 literals per reload!).
 fn huff_decode_4x(ht: const HuffTable&, s0: const u8[:], s1: const u8[:],
                   s2: const u8[:], s3: const u8[:], dst: u8[:], chunk: i64, last_chunk: i64) -> bool {
+    let mb = ht.max_bits;
+    if !ht.ready || mb < 1 || mb > MAX_HUFF_BITS { return false; }
     if chunk < 0 || last_chunk < 0 || chunk > dst.len / 3 || last_chunk > dst.len - chunk * 3 {
         return false;
     }
@@ -612,7 +616,6 @@ fn huff_decode_4x(ht: const HuffTable&, s0: const u8[:], s1: const u8[:],
     var r3, ok3 = rev_init(s3);
     if !ok0 || !ok1 || !ok2 || !ok3 { return false; }
 
-    let mb = ht.max_bits;
     let shift = (64 - mb) as! u64;
     var o0: i64 = 0;
     var o1: i64 = chunk;
@@ -640,10 +643,10 @@ fn huff_decode_4x(ht: const HuffTable&, s0: const u8[:], s1: const u8[:],
         var w2: u32 = 0;
         var w3: u32 = 0;
         for k in 0..4 {
-            let t0 = ht.table[(r0.bits >> shift) as i64];
-            let t1 = ht.table[(r1.bits >> shift) as i64];
-            let t2 = ht.table[(r2.bits >> shift) as i64];
-            let t3 = ht.table[(r3.bits >> shift) as i64];
+            let t0 = ht.table[((r0.bits >> shift) & 2047) as i64];
+            let t1 = ht.table[((r1.bits >> shift) & 2047) as i64];
+            let t2 = ht.table[((r2.bits >> shift) & 2047) as i64];
+            let t3 = ht.table[((r3.bits >> shift) & 2047) as i64];
             let sh = (k * 8) as! u32;
             w0 |= ((t0 >> 8) as u32) << sh;
             w1 |= ((t1 >> 8) as u32) << sh;
@@ -675,28 +678,28 @@ fn huff_decode_4x(ht: const HuffTable&, s0: const u8[:], s1: const u8[:],
     // Drain tails of each stream safely.
     while r0.bits_left > 0 {
         if o0 >= e0_lim { return false; }
-        let t = ht.table[rev_peek(r0, mb) as i64];
+        let t = ht.table[(rev_peek(r0, mb) & 2047) as i64];
         dst[o0] = (t >> 8) as! u8;
         rev_consume(r0, t & 0xFF);
         o0 += 1;
     }
     while r1.bits_left > 0 {
         if o1 >= e1_lim { return false; }
-        let t = ht.table[rev_peek(r1, mb) as i64];
+        let t = ht.table[(rev_peek(r1, mb) & 2047) as i64];
         dst[o1] = (t >> 8) as! u8;
         rev_consume(r1, t & 0xFF);
         o1 += 1;
     }
     while r2.bits_left > 0 {
         if o2 >= e2_lim { return false; }
-        let t = ht.table[rev_peek(r2, mb) as i64];
+        let t = ht.table[(rev_peek(r2, mb) & 2047) as i64];
         dst[o2] = (t >> 8) as! u8;
         rev_consume(r2, t & 0xFF);
         o2 += 1;
     }
     while r3.bits_left > 0 {
         if o3 >= e3_lim { return false; }
-        let t = ht.table[rev_peek(r3, mb) as i64];
+        let t = ht.table[(rev_peek(r3, mb) & 2047) as i64];
         dst[o3] = (t >> 8) as! u8;
         rev_consume(r3, t & 0xFF);
         o3 += 1;
@@ -1872,10 +1875,284 @@ fn huff_encode_stream(slice: const u8[:], h_code: const u16[256]&, h_nb: const u
     compress_core::bw_flush_all(hbw, out);
 }
 
+// Shared RFC 8878 §4.1.1 FSE table header encoder (used by both Huffman weights & dynamic sequences).
+fn fse_write_table_header(norm: const i16[:], max_sym: i64, acc_log: i64, out: u8[>..]&) -> bool {
+    if acc_log < 5 || acc_log > 9 || max_sym < 0 || max_sym >= norm.len { return false; }
+    let out_start = out.len;
+    let sz: i64 = 1 << (acc_log as! u64);
+    var hbw = compress_core::BitWriter {};
+    compress_core::bw_put(hbw, out, (acc_log - 5) as! u64, 4);
+    var rem: i64 = sz + 1;
+    var thresh: i64 = sz;
+    var bit_cnt: i64 = acc_log + 1;
+    var s: i64 = 0;
+    var prev_zero = false;
+    while rem > 1 && s <= max_sym {
+        if prev_zero {
+            var z: i64 = 0;
+            while s + z <= max_sym && norm[s + z] == 0 { z += 1; }
+            s += z;
+            while z >= 3 {
+                compress_core::bw_put(hbw, out, 3, 2);
+                z -= 3;
+            }
+            compress_core::bw_put(hbw, out, z as! u64, 2);
+            prev_zero = false;
+            if s > max_sym { break; }
+        }
+        let nval = norm[s] as i64;
+        if nval < -1 || (nval > 0 && nval >= rem) {
+            out.resize(out_start);
+            return false;
+        }
+        let val = nval + 1;
+        let max_v = 2 * thresh - 1 - rem;
+        if val < max_v {
+            compress_core::bw_put(hbw, out, val as! u64, bit_cnt - 1);
+        } else if val >= thresh {
+            compress_core::bw_put(hbw, out, (val + max_v) as! u64, bit_cnt);
+        } else {
+            compress_core::bw_put(hbw, out, val as! u64, bit_cnt);
+        }
+        rem -= if nval == -1 { 1 } else { nval };
+        prev_zero = nval == 0;
+        s += 1;
+        while rem < thresh {
+            bit_cnt -= 1;
+            thresh >>= 1;
+        }
+    }
+    if rem != 1 {
+        out.resize(out_start);
+        return false;
+    }
+    compress_core::bw_flush_all(hbw, out);
+    return true;
+}
+
+// Compact `1.4 KiB` POD dynamic/RLE/predefined FSE encoder for RFC 8878 §3.1.1.3.2 sequences & weights.
+// `mode`: 0 = Predefined, 1 = RLE (`rle_sym`), 2 = FSE_Compressed (`log in 5..=9`).
+struct DynFseEnc {
+    mode:       u8       = 0,
+    rle_sym:    u8       = 0,
+    log:        i64      = 0,
+    sz:         i64      = 0,
+    state_lut:  u16[512] = [0; 512],
+    sym_off:    u16[54]  = [0; 54],
+    sym_c:      u16[54]  = [0; 54],
+    sym_nb:     u8[54]   = [0; 54],
+    sym_thresh: u16[54]  = [0; 54],
+    hdr_len:    i64      = 0,
+    hdr:        u8[96]   = [0; 96],
+}
+
+// Builds exact O(sz) inverse FSE state table matching `fse_build` (shared by dynamic seqs, predefined fallback & Huffman weights!).
+fn dyn_fse_init_table(norm: const i16[:], max_s: i64, acc_log: i64, out: DynFseEnc&) -> bool {
+    if acc_log < 5 || acc_log > 9 || max_s < 0 || max_s >= 54 || max_s >= norm.len { return false; }
+    let sz: i64 = 1 << (acc_log as! u64);
+    let mask = sz - 1;
+    let step = (sz >> 1) + (sz >> 3) + 3;
+    var sym_pos: u16[54] = [0; 54];
+    var off_cur: i64 = 0;
+    for s in 0..(max_s + 1) {
+        let nv = norm[s] as i64;
+        if nv == 0 { continue; }
+        let c: i64 = if nv == -1 { 1 } else { nv };
+        if c <= 0 { return false; }
+        let hb_c = 63 - clz(c as u64);
+        let nb = acc_log - hb_c;
+        out.sym_off[s] = off_cur as! u16;
+        out.sym_c[s] = c as! u16;
+        out.sym_nb[s] = nb as! u8;
+        out.sym_thresh[s] = ((c << (nb as! u64)) - sz) as! u16;
+        sym_pos[s] = off_cur as! u16;
+        off_cur += c;
+    }
+    if off_cur != sz { return false; }
+
+    var table_sym: u8[512] = [0; 512];
+    var used: u8[512] = [0; 512];
+    var high = sz - 1;
+    for s in 0..(max_s + 1) {
+        if norm[s] == -1 {
+            if high < 0 { return false; }
+            table_sym[high] = s as! u8;
+            used[high] = 1;
+            high -= 1;
+        }
+    }
+    var pos: i64 = 0;
+    for s in 0..(max_s + 1) {
+        let c = norm[s] as i64;
+        if c <= 0 { continue; }
+        for _ in 0..c {
+            if used[pos] != 0 { return false; }
+            table_sym[pos] = s as! u8;
+            used[pos] = 1;
+            pos = (pos + step) & mask;
+            while pos > high { pos = (pos + step) & mask; }
+        }
+    }
+    if pos != 0 { return false; }
+    for st in 0..sz {
+        let s = table_sym[st] as i64;
+        let idx = sym_pos[s] as i64;
+        out.state_lut[idx] = st as! u16;
+        sym_pos[s] = (idx + 1) as! u16;
+    }
+    out.log = acc_log;
+    out.sz = sz;
+    return true;
+}
+
+// Selects cheapest valid mode (`RLE` / `Dynamic FSE` / `Predefined`) for a sequence symbol histogram.
+// Reuses caller's `hdr_scratch` buffer (0 per-block heap allocations!).
+fn dyn_fse_build(cnt: const i32[:], n_seq: i64, max_sym_cap: i64, max_log: i64,
+                 predef_norm: const i16[:], predef_log: i64,
+                 hdr_scratch: u8[>..]&, out: DynFseEnc&) {
+    out.mode = 0;
+    out.log = predef_log;
+    out.sz = 1 << (predef_log as! u64);
+    out.hdr_len = 0;
+    if n_seq <= 0 { return; }
+
+    var active: i64 = 0;
+    var first_s: i64 = 0;
+    var max_s: i64 = 0;
+    for s in 0..(max_sym_cap + 1) {
+        if cnt[s] > 0 {
+            if active == 0 { first_s = s; }
+            active += 1;
+            max_s = s;
+        }
+    }
+    if active == 0 { return; }
+    if active == 1 {
+        // RLE mode: 1 byte header, 0 bits/seq, 0 initial-state bits!
+        if n_seq >= 2 || first_s >= predef_norm.len {
+            out.mode = 1;
+            out.rle_sym = first_s as! u8;
+            out.log = 0;
+            out.sz = 1;
+            out.hdr[0] = first_s as! u8;
+            out.hdr_len = 1;
+        }
+        return;
+    }
+
+    // Need at least 16 sequences before a dynamic FSE header can beat predefined tables.
+    // Exception: if any symbol exceeds predefined range (`max_s >= predef_norm.len`), MUST use dynamic FSE.
+    let must_dyn = max_s >= predef_norm.len;
+    if !must_dyn && n_seq < 16 { return; }
+
+    var min_log: i64 = 5;
+    while (1 << (min_log as! u64)) < active { min_log += 1; }
+    if min_log > max_log { return; }
+    var acc_log = min_log;
+    if n_seq >= 2048 && max_log >= 8 { acc_log = max(acc_log, 8); }
+    else if n_seq >= 512 && max_log >= 7 { acc_log = max(acc_log, 7); }
+    else if n_seq >= 128 && max_log >= 6 { acc_log = max(acc_log, 6); }
+    if acc_log > max_log { acc_log = max_log; }
+
+    let sz: i64 = 1 << (acc_log as! u64);
+    var norm: i16[54] = [0; 54];
+    var used_slots: i64 = 0;
+    var dyn_cnt: i64 = 0;
+    var best_s: i64 = first_s;
+    for s in 0..(max_s + 1) {
+        let cs = cnt[s] as i64;
+        if cs <= 0 { continue; }
+        if cs > cnt[best_s] { best_s = s; }
+        if cs * sz * 2 < n_seq {
+            norm[s] = -1;
+            used_slots += 1;
+        } else {
+            norm[s] = 1;
+            used_slots += 1;
+            dyn_cnt += cs;
+        }
+    }
+    if norm[best_s] < 0 {
+        norm[best_s] = 1;
+        dyn_cnt += cnt[best_s];
+    }
+    let rem_slots = sz - used_slots;
+    if rem_slots > 0 && dyn_cnt > 0 {
+        var extra_sum: i64 = 0;
+        for s in 0..(max_s + 1) {
+            if norm[s] >= 1 {
+                let ex = (cnt[s] * rem_slots) / dyn_cnt;
+                norm[s] += ex as! i16;
+                extra_sum += ex;
+            }
+        }
+        norm[best_s] += (rem_slots - extra_sum) as! i16;
+    } else if rem_slots > 0 {
+        norm[best_s] += rem_slots as! i16;
+    }
+
+    hdr_scratch.clear();
+    if !fse_write_table_header(norm[..], max_s, acc_log, hdr_scratch) || hdr_scratch.len > 96 { return; }
+
+    if !must_dyn {
+        // Exact 0.5-bit precision cost compare (in half-bits) against Predefined FSE.
+        var pre_cost: i64 = predef_log * 2;
+        var dyn_cost: i64 = hdr_scratch.len * 16 + acc_log * 2;
+        for s in 0..(max_s + 1) {
+            let cs = cnt[s] as i64;
+            if cs <= 0 { continue; }
+            let pn: i64 = if predef_norm[s] <= 0 { 1 } else { predef_norm[s] };
+            let dn: i64 = if norm[s] <= 0 { 1 } else { norm[s] };
+            pre_cost += cs * (predef_log * 2 - (63 - clz((pn * pn) as u64)));
+            dyn_cost += cs * (acc_log * 2 - (63 - clz((dn * dn) as u64)));
+        }
+        if dyn_cost >= pre_cost { return; }
+    }
+
+    if !dyn_fse_init_table(norm[..], max_s, acc_log, out) { return; }
+    out.mode = 2;
+    out.hdr_len = hdr_scratch.len;
+    out.hdr[..hdr_scratch.len].copy_from(hdr_scratch[..]);
+}
+
+inline fn dyn_fse_step(enc: const DynFseEnc&, sym: i64, cur_st: i64&,
+                       bw: compress_core::BitWriter&, out: u8[>..]&) {
+    if enc.mode == 1 { return; }
+    let thresh = enc.sym_thresh[sym] as i64;
+    let nb = (enc.sym_nb[sym] as i64) - (if cur_st < thresh { 1 } else { 0 });
+    let shifted = cur_st + enc.sz;
+    if nb > 0 {
+        compress_core::bw_put(bw, out, (shifted as u64) & (((1 as u64) << (nb as! u64)) - 1), nb);
+    }
+    let next_st = shifted >> (nb as! u64);
+    let idx: i64 = enc.sym_off[sym] + (next_st - enc.sym_c[sym]);
+    cur_st = enc.state_lut[idx];
+}
+
+inline fn predef_fse_step(tbl: const u16[:], sym: i64, stride: i64, cur_st: i64&,
+                          bw: compress_core::BitWriter&, out: u8[>..]&) {
+    let tr = tbl[sym * stride + cur_st];
+    let nb = (tr & 0xFF) as i64;
+    if nb > 0 { compress_core::bw_put(bw, out, (cur_st as u64) & (((1 as u64) << (nb as! u64)) - 1), nb); }
+    cur_st = tr >> 8;
+}
+
+inline fn emit_seq_extra_bits(sq: ZSeq, llc: i64, mlc: i64, ofc: i64,
+                              bw: compress_core::BitWriter&, out: u8[>..]&) {
+    let llb = LL_BITS[llc] as i64;
+    if llb > 0 { compress_core::bw_put(bw, out, (sq.ll - LL_BASE[llc]) as! u64, llb); }
+    let mlb = ML_BITS[mlc] as i64;
+    if mlb > 0 { compress_core::bw_put(bw, out, (sq.ml - ML_BASE[mlc]) as! u64, mlb); }
+    if ofc > 0 {
+        let of_mask = ((1 as u64) << (ofc as! u64)) - 1;
+        compress_core::bw_put(bw, out, sq.off & of_mask, ofc);
+    }
+}
+
 // RFC 8878 §4.2.1.2 compact FSE weight-table encoder (`acc_log = 5`, `sz = 32`, symbols `0..=11`).
-// Fixes the `last_nz > 128` cliff so UTF-8/binary/float literals compress with Huffman!
+// Reuses `dyn_fse_init_table` + `dyn_fse_step` + `fse_write_table_header` (-6 KiB stack, 0 dup!).
 fn fse_write_huff_weights(weights: const u8[:], n_w: i64, out: u8[>..]&) -> bool {
-    if n_w < 2 || n_w > 255 { return false; }
+    if n_w < 2 || n_w > 255 || n_w > weights.len { return false; }
     var cnt: i32[13] = [0; 13];
     var max_w: i64 = 0;
     var active: i64 = 0;
@@ -1905,109 +2182,49 @@ fn fse_write_huff_weights(weights: const u8[:], n_w: i64, out: u8[>..]&) -> bool
     }
     norm[best_s] += (sz - norm_sum) as! i16;
 
-    // Build exact decode table to invert into `(prev_st, nb)` encoder lookup `[13 * 32]`.
-    var ft = FseTable { .. };
-    if !fse_build(norm[..], max_w, acc_log, ft) { return false; }
-    var enc_prev: u8[416] = [0; 416];
-    var enc_nb:   u8[416] = [0; 416];
-    var init_st:  u8[13]  = [0; 13];
-    for st in 0..sz {
-        let e = ft.table[st];
-        let s = e.sym as i64;
-        if e.nb > 0 { init_st[s] = st as! u8; }
-        let span: i64 = 1 << e.nb;
-        for b in 0..span {
-            let nxt = e.base + b;
-            let idx = s * 32 + nxt;
-            enc_prev[idx] = st as! u8;
-            enc_nb[idx] = e.nb;
-        }
+    var enc = DynFseEnc {};
+    if !dyn_fse_init_table(norm[..], max_w, acc_log, enc) { return false; }
+    enc.mode = 2;
+
+    // Encode RFC 8878 §4.1.1 FSE table header + 2-state stream directly into `out` (0 heap allocs!).
+    let hdr_pos = out.len;
+    out.push(0);
+    if !fse_write_table_header(norm[..], max_w, acc_log, out) {
+        out.resize(hdr_pos);
+        return false;
     }
 
-    // Encode RFC 8878 §4.1.1 FSE table header into `hdr`.
-    var hdr: u8[>..] = [];
-    var hbw = compress_core::BitWriter {};
-    compress_core::bw_put(hbw, hdr, (acc_log - 5) as! u64, 4);
-    var rem: i64 = sz + 1;
-    var thresh: i64 = sz;
-    var bit_cnt: i64 = acc_log + 1;
-    var s: i64 = 0;
-    var prev_zero = false;
-    while rem > 1 && s <= max_w {
-        if prev_zero {
-            var z: i64 = 0;
-            while s + z <= max_w && norm[s + z] == 0 { z += 1; }
-            s += z;
-            while z >= 3 {
-                compress_core::bw_put(hbw, hdr, 3, 2);
-                z -= 3;
-            }
-            compress_core::bw_put(hbw, hdr, z as! u64, 2);
-            prev_zero = false;
-            if s > max_w { break; }
-        }
-        let nval = norm[s] as i64;
-        let val = nval + 1;
-        let max_v = 2 * thresh - 1 - rem;
-        if val < max_v {
-            compress_core::bw_put(hbw, hdr, val as! u64, bit_cnt - 1);
-        } else if val >= thresh {
-            compress_core::bw_put(hbw, hdr, (val + max_v) as! u64, bit_cnt);
-        } else {
-            compress_core::bw_put(hbw, hdr, val as! u64, bit_cnt);
-        }
-        rem -= if nval == -1 { 1 } else { nval };
-        prev_zero = nval == 0;
-        s += 1;
-        while rem < thresh {
-            bit_cnt -= 1;
-            thresh >>= 1;
-        }
-    }
-    compress_core::bw_flush_all(hbw, hdr);
-
-    // Encode 2-state interleaved reverse FSE stream (`st1` handles even indices, `st2` handles odd indices).
     var st1: i64 = 0;
     var st2: i64 = 0;
     if (n_w & 1) == 0 {
-        st1 = init_st[weights[n_w - 2] as i64];
-        st2 = init_st[weights[n_w - 1] as i64];
+        st1 = enc.state_lut[enc.sym_off[weights[n_w - 2]]];
+        st2 = enc.state_lut[enc.sym_off[weights[n_w - 1]]];
     } else {
-        st2 = init_st[weights[n_w - 2] as i64];
-        st1 = init_st[weights[n_w - 1] as i64];
+        st2 = enc.state_lut[enc.sym_off[weights[n_w - 2]]];
+        st1 = enc.state_lut[enc.sym_off[weights[n_w - 1]]];
     }
-    var bbuf: u8[>..] = [];
     var bbw = compress_core::BitWriter {};
     var k = n_w - 3;
     while k >= 0 {
         let sym = weights[k] as i64;
         if (k & 1) == 0 {
-            let idx = sym * 32 + st1;
-            let pst = enc_prev[idx] as i64;
-            let nb = enc_nb[idx] as i64;
-            let bits = st1 - ft.table[pst].base;
-            compress_core::bw_put(bbw, bbuf, bits as! u64, nb);
-            st1 = pst;
+            dyn_fse_step(enc, sym, st1, bbw, out);
         } else {
-            let idx = sym * 32 + st2;
-            let pst = enc_prev[idx] as i64;
-            let nb = enc_nb[idx] as i64;
-            let bits = st2 - ft.table[pst].base;
-            compress_core::bw_put(bbw, bbuf, bits as! u64, nb);
-            st2 = pst;
+            dyn_fse_step(enc, sym, st2, bbw, out);
         }
         k -= 1;
     }
-    compress_core::bw_put(bbw, bbuf, st2 as! u64, acc_log);
-    compress_core::bw_put(bbw, bbuf, st1 as! u64, acc_log);
-    compress_core::bw_put(bbw, bbuf, 1, 1);
-    compress_core::bw_flush_all(bbw, bbuf);
+    compress_core::bw_put(bbw, out, st2 as! u64, acc_log);
+    compress_core::bw_put(bbw, out, st1 as! u64, acc_log);
+    compress_core::bw_put(bbw, out, 1, 1);
+    compress_core::bw_flush_all(bbw, out);
 
-    let comp_sz = hdr.len + bbuf.len;
-    if comp_sz <= 0 || comp_sz >= 128 { return false; }
-    out.push(comp_sz as! u8);
-    out.append(hdr[..]);
-    out.append(bbuf[..]);
+    let comp_sz = out.len - hdr_pos - 1;
+    if comp_sz <= 0 || comp_sz >= 128 {
+        out.resize(hdr_pos);
+        return false;
+    }
+    out[hdr_pos] = comp_sz as! u8;
     return true;
 }
 
@@ -2298,7 +2515,7 @@ fn encode_block_gen(win: const u8[:], base: i64, end: i64, htab: i32[:], max_dis
     // 1. Literals section (RLE / Huffman 1- or 4-stream / Raw fallback).
     emit_literals_section(lits[..], payload, hbuf);
 
-    // 2. Sequences section header: `Number_of_Sequences` + `modes = 0` (all predefined FSE).
+    // 2. Sequences section header: `Number_of_Sequences` + adaptive modes (RLE / Dynamic FSE / Predefined).
     if n_seq < 128 {
         payload.push(n_seq as! u8);
     } else if n_seq < 32512 {
@@ -2310,7 +2527,28 @@ fn encode_block_gen(win: const u8[:], base: i64, end: i64, htab: i32[:], max_dis
         payload.push((d & 255) as! u8);
         payload.push(((d >> 8) & 255) as! u8);
     }
-    payload.push(0); // LL=Predefined, OF=Predefined, ML=Predefined
+
+    var ll_enc = DynFseEnc {};
+    var of_enc = DynFseEnc {};
+    var ml_enc = DynFseEnc {};
+    if n_seq >= 2 || (n_seq == 1 && (63 - clz(seqs[0].off)) >= 29) {
+        var ll_cnt: i32[36] = [0; 36];
+        var of_cnt: i32[32] = [0; 32];
+        var ml_cnt: i32[53] = [0; 53];
+        for sq in seqs {
+            ll_cnt[ll_to_code(sq.ll)] += 1;
+            of_cnt[63 - clz(sq.off)] += 1;
+            ml_cnt[ml_to_code(sq.ml)] += 1;
+        }
+        dyn_fse_build(ll_cnt[..], n_seq, 35, 9, LL_DEFAULT[..], 6, hbuf, ll_enc);
+        dyn_fse_build(of_cnt[..], n_seq, 31, 8, OF_DEFAULT[..], 5, hbuf, of_enc);
+        dyn_fse_build(ml_cnt[..], n_seq, 52, 9, ML_DEFAULT[..], 6, hbuf, ml_enc);
+    }
+    let modes_byte: u8 = (ll_enc.mode << 6) | (of_enc.mode << 4) | (ml_enc.mode << 2);
+    payload.push(modes_byte);
+    if ll_enc.hdr_len > 0 { payload.append(ll_enc.hdr[..ll_enc.hdr_len]); }
+    if of_enc.hdr_len > 0 { payload.append(of_enc.hdr[..of_enc.hdr_len]); }
+    if ml_enc.hdr_len > 0 { payload.append(ml_enc.hdr[..ml_enc.hdr_len]); }
 
     // 3. Encode sequences backward using `compress_core::BitWriter` (exact RFC 8878 reverse order).
     var bw = compress_core::BitWriter {};
@@ -2318,60 +2556,53 @@ fn encode_block_gen(win: const u8[:], base: i64, end: i64, htab: i32[:], max_dis
     let l_llc = ll_to_code(last.ll);
     let l_mlc = ml_to_code(last.ml);
     let l_ofc = 63 - clz(last.off);
+    emit_seq_extra_bits(last, l_llc, l_mlc, l_ofc, bw, payload);
 
-    // Emit last sequence's extra bits in reverse of decoder read order (`OF, ML, LL` -> emit `LL, ML, OF`).
-    let l_llb = LL_BITS[l_llc] as i64;
-    if l_llb > 0 { compress_core::bw_put(bw, payload, (last.ll - LL_BASE[l_llc]) as! u64, l_llb); }
-    let l_mlb = ML_BITS[l_mlc] as i64;
-    if l_mlb > 0 { compress_core::bw_put(bw, payload, (last.ml - ML_BASE[l_mlc]) as! u64, l_mlb); }
-    if l_ofc > 0 {
-        let of_mask = ((1 as u64) << (l_ofc as! u64)) - 1;
-        compress_core::bw_put(bw, payload, last.off & of_mask, l_ofc);
-    }
+    if modes_byte == 0 {
+        var ll_st = PREDEF_FSE_ENC.ll_init[l_llc] as i64;
+        var ml_st = PREDEF_FSE_ENC.ml_init[l_mlc] as i64;
+        var of_st = PREDEF_FSE_ENC.of_init[l_ofc] as i64;
 
-    var ll_st = PREDEF_FSE_ENC.ll_init[l_llc] as i64;
-    var ml_st = PREDEF_FSE_ENC.ml_init[l_mlc] as i64;
-    var of_st = PREDEF_FSE_ENC.of_init[l_ofc] as i64;
-
-    var si = n_seq - 2;
-    while si >= 0 {
-        let sq = seqs[si];
-        let llc = ll_to_code(sq.ll);
-        let mlc = ml_to_code(sq.ml);
-        let ofc = 63 - clz(sq.off);
-
-        // Emit FSE transitions in reverse of decoder read order (`LL, ML, OF` -> emit `OF, ML, LL`).
-        let of_tr = PREDEF_FSE_ENC.of_enc[ofc * 32 + of_st];
-        let of_nb = (of_tr & 0xFF) as i64;
-        if of_nb > 0 { compress_core::bw_put(bw, payload, (of_st as u64) & (((1 as u64) << (of_nb as! u64)) - 1), of_nb); }
-        of_st = of_tr >> 8;
-
-        let ml_tr = PREDEF_FSE_ENC.ml_enc[mlc * 64 + ml_st];
-        let ml_nb = (ml_tr & 0xFF) as i64;
-        if ml_nb > 0 { compress_core::bw_put(bw, payload, (ml_st as u64) & (((1 as u64) << (ml_nb as! u64)) - 1), ml_nb); }
-        ml_st = ml_tr >> 8;
-
-        let ll_tr = PREDEF_FSE_ENC.ll_enc[llc * 64 + ll_st];
-        let ll_nb = (ll_tr & 0xFF) as i64;
-        if ll_nb > 0 { compress_core::bw_put(bw, payload, (ll_st as u64) & (((1 as u64) << (ll_nb as! u64)) - 1), ll_nb); }
-        ll_st = ll_tr >> 8;
-
-        // Emit sequence extra bits in reverse (`LL, ML, OF`).
-        let llb = LL_BITS[llc] as i64;
-        if llb > 0 { compress_core::bw_put(bw, payload, (sq.ll - LL_BASE[llc]) as! u64, llb); }
-        let mlb = ML_BITS[mlc] as i64;
-        if mlb > 0 { compress_core::bw_put(bw, payload, (sq.ml - ML_BASE[mlc]) as! u64, mlb); }
-        if ofc > 0 {
-            let of_mask = ((1 as u64) << (ofc as! u64)) - 1;
-            compress_core::bw_put(bw, payload, sq.off & of_mask, ofc);
+        var si = n_seq - 2;
+        while si >= 0 {
+            let sq = seqs[si];
+            let llc = ll_to_code(sq.ll);
+            let mlc = ml_to_code(sq.ml);
+            let ofc = 63 - clz(sq.off);
+            predef_fse_step(PREDEF_FSE_ENC.of_enc[..], ofc, 32, of_st, bw, payload);
+            predef_fse_step(PREDEF_FSE_ENC.ml_enc[..], mlc, 64, ml_st, bw, payload);
+            predef_fse_step(PREDEF_FSE_ENC.ll_enc[..], llc, 64, ll_st, bw, payload);
+            emit_seq_extra_bits(sq, llc, mlc, ofc, bw, payload);
+            si -= 1;
         }
-        si -= 1;
-    }
+        compress_core::bw_put(bw, payload, ml_st as! u64, 6);
+        compress_core::bw_put(bw, payload, of_st as! u64, 5);
+        compress_core::bw_put(bw, payload, ll_st as! u64, 6);
+    } else {
+        // Initialize any `mode == 0` stream onto `DynFseEnc` once so the hot loop stays branch-free across modes!
+        if ll_enc.mode == 0 { let _ = dyn_fse_init_table(LL_DEFAULT[..], 35, 6, ll_enc); }
+        if of_enc.mode == 0 { let _ = dyn_fse_init_table(OF_DEFAULT[..], 28, 5, of_enc); }
+        if ml_enc.mode == 0 { let _ = dyn_fse_init_table(ML_DEFAULT[..], 52, 6, ml_enc); }
+        var ll_st: i64 = if ll_enc.mode == 1 { 0 } else { ll_enc.state_lut[ll_enc.sym_off[l_llc]] };
+        var ml_st: i64 = if ml_enc.mode == 1 { 0 } else { ml_enc.state_lut[ml_enc.sym_off[l_mlc]] };
+        var of_st: i64 = if of_enc.mode == 1 { 0 } else { of_enc.state_lut[of_enc.sym_off[l_ofc]] };
 
-    // Emit initial FSE states in reverse of decoder read order (`LL(6), OF(5), ML(6)` -> emit `ML, OF, LL`).
-    compress_core::bw_put(bw, payload, ml_st as! u64, 6);
-    compress_core::bw_put(bw, payload, of_st as! u64, 5);
-    compress_core::bw_put(bw, payload, ll_st as! u64, 6);
+        var si = n_seq - 2;
+        while si >= 0 {
+            let sq = seqs[si];
+            let llc = ll_to_code(sq.ll);
+            let mlc = ml_to_code(sq.ml);
+            let ofc = 63 - clz(sq.off);
+            dyn_fse_step(of_enc, ofc, of_st, bw, payload);
+            dyn_fse_step(ml_enc, mlc, ml_st, bw, payload);
+            dyn_fse_step(ll_enc, llc, ll_st, bw, payload);
+            emit_seq_extra_bits(sq, llc, mlc, ofc, bw, payload);
+            si -= 1;
+        }
+        if ml_enc.log > 0 { compress_core::bw_put(bw, payload, ml_st as! u64, ml_enc.log); }
+        if of_enc.log > 0 { compress_core::bw_put(bw, payload, of_st as! u64, of_enc.log); }
+        if ll_enc.log > 0 { compress_core::bw_put(bw, payload, ll_st as! u64, ll_enc.log); }
+    }
     // Sentinel `1` bit + pad to byte boundary.
     compress_core::bw_put(bw, payload, 1, 1);
     compress_core::bw_flush_all(bw, payload);
@@ -2394,11 +2625,14 @@ struct ZstdWorkspace {
     gen:  u16       = 0,
 }
 
-// `53A-OSSPERF`: Reusable full scratch encoder (`htab` + O(1) `gen` tag + 4 dynamic scratch arrays!).
+// `53A-OSSPERF`: Reusable full scratch encoder (`htab` + O(1) `gen` tag + 4 dynamic scratch arrays + lazy O(1) 15-bit `htab15`/`tag15`!).
 root struct ZstdEncoder {
     htab:    i32[4096] = [0; 4096],
     tag:     u16[4096] = [0; 4096],
     gen:     u16       = 0,
+    htab15:  i32[>..]  = [],
+    tag15:   u16[>..]  = [],
+    gen15:   u16       = 0,
     lits:    u8[>..]   = [],
     seqs:    ZSeq[>..] = [],
     payload: u8[>..]   = [],
@@ -2488,8 +2722,20 @@ fn compress_with_bufs_gen(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, payloa
         out.append(src);
         return;
     }
-    let hlen: i64 = if src.len <= 2048 { 1024 } else { 4096 };
-    let hshift: u32 = if hlen == 1024 { 22 } else { 20 };
+    if htab.len < 1024 {
+        var rpos: i64 = 0;
+        while rpos < src.len {
+            let take = min(src.len - rpos, MAX_BLOCK_SIZE);
+            emit_block_header(out, rpos + take >= src.len, 0, take);
+            out.append(src[rpos..rpos + take]);
+            rpos += take;
+        }
+        return;
+    }
+    let hlen: i64 = if src.len <= 2048 || htab.len < 4096 { 1024 }
+                    else if src.len > 16384 && htab.len >= 32768 { 32768 }
+                    else { 4096 };
+    let hshift: u32 = if hlen == 1024 { 22 } else if hlen == 32768 { 17 } else { 20 };
     let use_gen = gen != 0 && tag.len >= hlen;
     if !use_gen {
         for i in 0..hlen { htab[i] = -1; }
@@ -2498,7 +2744,7 @@ fn compress_with_bufs_gen(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, payloa
     var pos: i64 = 0;
     var no_tag: u16[0] = [];
     while pos < src.len {
-        let take = min(src.len - pos, 65536);
+        let take = min(src.len - pos, MAX_BLOCK_SIZE);
         let is_last = pos + take >= src.len;
         if use_gen {
             encode_block_gen(src, pos, pos + take, htab[..hlen], MAX_BLOCK_SIZE,
@@ -2517,10 +2763,10 @@ fn compress_with_bufs(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, payload: u
     compress_with_bufs_gen(htab, lits, seqs, payload, hbuf, src, out, no_tag[..], 0);
 }
 
-inline fn bump_gen_4096(tag: u16[:], gen: u16&) -> u16 {
+inline fn bump_gen(tag: u16[:], gen: u16&) -> u16 {
     gen += 1;
     if gen == 0 {
-        for i in 0..4096 { tag[i] = 0; }
+        for i in 0..tag.len { tag[i] = 0; }
         gen = 1;
     }
     return gen;
@@ -2538,21 +2784,43 @@ inline fn zstd_emit_tiny_raw(src: const u8[:], out: u8[>..]&) -> bool {
     return true;
 }
 
-// One-shot RFC 8878 Zstandard compressor using reusable `ZstdWorkspace`.
-fn compress_with(ws: ZstdWorkspace&, src: const u8[:], out: u8[>..]&) {
-    if zstd_emit_tiny_raw(src, out) { return; }
-    let g = bump_gen_4096(ws.tag[..], ws.gen);
+fn compress_large_oneshot(src: const u8[:], out: u8[>..]&) {
     var lits: u8[>..] = [];
     var seqs: ZSeq[>..] = [];
     var payload: u8[>..] = [];
     var hbuf: u8[>..] = [];
+    var htab15: i32[>..] = [];
+    htab15.resize(32768, 0);
+    var no_tag: u16[0] = [];
+    compress_with_bufs_gen(htab15[..], lits, seqs, payload, hbuf, src, out, no_tag[..], 0);
+}
+
+// One-shot RFC 8878 Zstandard compressor using reusable `ZstdWorkspace`.
+fn compress_with(ws: ZstdWorkspace&, src: const u8[:], out: u8[>..]&) {
+    if zstd_emit_tiny_raw(src, out) { return; }
+    if src.len > 16384 {
+        compress_large_oneshot(src, out);
+        return;
+    }
+    var lits: u8[>..] = [];
+    var seqs: ZSeq[>..] = [];
+    var payload: u8[>..] = [];
+    var hbuf: u8[>..] = [];
+    let g = bump_gen(ws.tag[..], ws.gen);
     compress_with_bufs_gen(ws.htab[..], lits, seqs, payload, hbuf, src, out, ws.tag[..], g);
 }
 
-// Zero-alloc reusable `ZstdEncoder` entrypoints (`12.6-55.7x` faster on repeated small/medium frames!).
+// Zero-alloc reusable `ZstdEncoder` entrypoints (`12.6-55.7x` faster on repeated small/medium/large frames!).
 fn compress_with_enc(enc: ZstdEncoder&, src: const u8[:], out: u8[>..]&) {
     if zstd_emit_tiny_raw(src, out) { return; }
-    let g = bump_gen_4096(enc.tag[..], enc.gen);
+    if src.len > 16384 {
+        if enc.htab15.len < 32768 { enc.htab15.resize(32768, 0); }
+        if enc.tag15.len < 32768 { enc.tag15.resize(32768, 0); enc.gen15 = 0; }
+        let g15 = bump_gen(enc.tag15[..], enc.gen15);
+        compress_with_bufs_gen(enc.htab15[..], enc.lits, enc.seqs, enc.payload, enc.hbuf, src, out, enc.tag15[..], g15);
+        return;
+    }
+    let g = bump_gen(enc.tag[..], enc.gen);
     compress_with_bufs_gen(enc.htab[..], enc.lits, enc.seqs, enc.payload, enc.hbuf, src, out, enc.tag[..], g);
 }
 
@@ -2644,14 +2912,14 @@ fn compress_with_dict_bufs(htab: i32[:], lits: u8[>..]&, seqs: ZSeq[>..]&, paylo
 
 fn compress_with_dict_enc(enc: ZstdEncoder&, src: const u8[:], dict: const ZstdDict&, out: u8[>..]&) {
     if dict.content.len == 0 && dict.id == 0 && zstd_emit_tiny_raw(src, out) { return; }
-    let g: u16 = if dict.content.len == 0 { bump_gen_4096(enc.tag[..], enc.gen) } else { 0 };
+    let g: u16 = if dict.content.len == 0 { bump_gen(enc.tag[..], enc.gen) } else { 0 };
     compress_with_dict_bufs_gen(enc.htab[..], enc.lits, enc.seqs, enc.payload, enc.hbuf, enc.win, src, dict, out, enc.tag[..], g);
 }
 
 // One-shot RFC 8878 Zstandard compressor with dictionary support using reusable `ZstdWorkspace`.
 fn compress_with_dict_ws(ws: ZstdWorkspace&, src: const u8[:], dict: const ZstdDict&, out: u8[>..]&) {
     if dict.content.len == 0 && dict.id == 0 && zstd_emit_tiny_raw(src, out) { return; }
-    let g: u16 = if dict.content.len == 0 { bump_gen_4096(ws.tag[..], ws.gen) } else { 0 };
+    let g: u16 = if dict.content.len == 0 { bump_gen(ws.tag[..], ws.gen) } else { 0 };
     var lits: u8[>..] = [];
     var seqs: ZSeq[>..] = [];
     var payload: u8[>..] = [];
@@ -2667,9 +2935,13 @@ fn compress_with_dict(src: const u8[:], dict: const ZstdDict&, out: u8[>..]&) {
     compress_with_dict_ws(ws, src, dict, out);
 }
 
-// One-shot RFC 8878 Zstandard compressor (delegates to reusable `ZstdWorkspace`).
+// One-shot RFC 8878 Zstandard compressor (skips 24 KiB stack workspace on `>16 KiB` inputs).
 fn compress(src: const u8[:], out: u8[>..]&) {
     if zstd_emit_tiny_raw(src, out) { return; }
+    if src.len > 16384 {
+        compress_large_oneshot(src, out);
+        return;
+    }
     var ws = ZstdWorkspace { .. };
     compress_with(ws, src, out);
 }

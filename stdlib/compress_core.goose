@@ -580,3 +580,235 @@ pure inline fn match_len_fast(src: const u8[:], a: i64, b: i64, max_len: i64) ->
     }
     return m;
 }
+
+// ---------------------------------------------------------------------------
+// 5. Shared Pure-Goose AVX2 Byte-Stream Split / Unsplit (`54A-ZSTD-PARITY`)
+//    Reused by Parquet `ENC_BYTE_STREAM_SPLIT = 9` & TLA+ `TSTS2` snapshots!
+//    Layout: `dst[b * N + i] = src[i * S + b]` for `b in 0..S`, `i in 0..N`.
+// ---------------------------------------------------------------------------
+
+// Intra-128b 4x4 byte transpose (involution: serves both split_4 and unsplit_4).
+const BSS4_SHUF: vsimd::u8x32 = vsimd::u8x32 { v: [
+    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+] };
+
+// Intra-128b 2x8 byte transpose (split_8: 2 elements of 8B -> 8 pairs of 2B).
+const BSS8_SHUF: vsimd::u8x32 = vsimd::u8x32 { v: [
+    0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+    0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+] };
+
+// Intra-128b 8x2 byte transpose (unsplit_8: inverse of BSS8_SHUF).
+const BSU8_SHUF: vsimd::u8x32 = vsimd::u8x32 { v: [
+    0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+    0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+] };
+
+// De-interleaves 4 pairs of u16 `(p0,p1)` in each 128b lane into `[p0(8B), p1(8B)]`.
+const BSS8_PAIR_SHUF: vsimd::u8x32 = vsimd::u8x32 { v: [
+    0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+    0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+] };
+
+// Re-interleaves `[p0(8B), p1(8B)]` into 4 pairs of u16 `(p0,p1)` (inverse of BSS8_PAIR_SHUF).
+const BSU8_PAIR_SHUF: vsimd::u8x32 = vsimd::u8x32 { v: [
+    0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+    0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+] };
+
+pure inline fn bss_shuf_u32x8(v: vsimd::u32x8, shuf: vsimd::u8x32) -> vsimd::u32x8 {
+    return vsimd::u8x32_as_u32x8(vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(v), shuf));
+}
+
+pure inline fn bss_transpose_fwd_u32x8(a: vsimd::u32x8, b: vsimd::u32x8,
+                                       c: vsimd::u32x8, d: vsimd::u32x8) ->
+                                       vsimd::u32x8, vsimd::u32x8, vsimd::u32x8, vsimd::u32x8 {
+    let x0 = vsimd::perm2x128_lo_u32x8(a, c);
+    let x1 = vsimd::perm2x128_hi_u32x8(a, c);
+    let x2 = vsimd::perm2x128_lo_u32x8(b, d);
+    let x3 = vsimd::perm2x128_hi_u32x8(b, d);
+    let t0 = vsimd::unpacklo_u32x8(x0, x1);
+    let t1 = vsimd::unpackhi_u32x8(x0, x1);
+    let t2 = vsimd::unpacklo_u32x8(x2, x3);
+    let t3 = vsimd::unpackhi_u32x8(x2, x3);
+    return vsimd::unpacklo_u64_u32x8(t0, t2),
+           vsimd::unpackhi_u64_u32x8(t0, t2),
+           vsimd::unpacklo_u64_u32x8(t1, t3),
+           vsimd::unpackhi_u64_u32x8(t1, t3);
+}
+
+pure inline fn bss_transpose_inv_u32x8(p0: vsimd::u32x8, p1: vsimd::u32x8,
+                                       p2: vsimd::u32x8, p3: vsimd::u32x8) ->
+                                       vsimd::u32x8, vsimd::u32x8, vsimd::u32x8, vsimd::u32x8 {
+    let t0 = vsimd::unpacklo_u32x8(p0, p1);
+    let t1 = vsimd::unpackhi_u32x8(p0, p1);
+    let t2 = vsimd::unpacklo_u32x8(p2, p3);
+    let t3 = vsimd::unpackhi_u32x8(p2, p3);
+    let u0 = vsimd::unpacklo_u64_u32x8(t0, t2);
+    let u1 = vsimd::unpackhi_u64_u32x8(t0, t2);
+    let u2 = vsimd::unpacklo_u64_u32x8(t1, t3);
+    let u3 = vsimd::unpackhi_u64_u32x8(t1, t3);
+    return vsimd::perm2x128_lo_u32x8(u0, u1),
+           vsimd::perm2x128_lo_u32x8(u2, u3),
+           vsimd::perm2x128_hi_u32x8(u0, u1),
+           vsimd::perm2x128_hi_u32x8(u2, u3);
+}
+
+inline fn bss_store_pair16(dst: u8[:], off0: i64, off1: i64, v: vsimd::u32x8) {
+    let q = vsimd::u32x8_as_u64x4(v);
+    store_le64(dst, off0, q.v[0]);
+    store_le64(dst, off0 + 8, q.v[2]);
+    store_le64(dst, off1, q.v[1]);
+    store_le64(dst, off1 + 8, q.v[3]);
+}
+
+pure inline fn bss_load_pair16(src: const u8[:], off0: i64, off1: i64) -> vsimd::u32x8 {
+    let a = vsimd::load_u32x4_le(src, off0);
+    let b = vsimd::load_u32x4_le(src, off1);
+    return vsimd::u32x8 { v: [a.v[0], a.v[1], b.v[0], b.v[1], a.v[2], a.v[3], b.v[2], b.v[3]] };
+}
+
+fn byte_stream_split_4(src: const u8[:], dst: u8[:]) -> bool {
+    if (src.len & 3) != 0 || dst.len != src.len { return false; }
+    if src.len == 0 { return true; }
+    let n = src.len >> 2;
+    let o1 = n;
+    let o2 = n * 2;
+    let o3 = n * 3;
+    var i: i64 = 0;
+    while i + 32 <= n {
+        let s = i << 2;
+        let a = vsimd::u8x32_as_u32x8(vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s), BSS4_SHUF));
+        let b = vsimd::u8x32_as_u32x8(vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s + 32), BSS4_SHUF));
+        let c = vsimd::u8x32_as_u32x8(vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s + 64), BSS4_SHUF));
+        let d = vsimd::u8x32_as_u32x8(vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s + 96), BSS4_SHUF));
+        let p0, p1, p2, p3 = bss_transpose_fwd_u32x8(a, b, c, d);
+        vsimd::store_u32x8_le(dst, i, p0);
+        vsimd::store_u32x8_le(dst, o1 + i, p1);
+        vsimd::store_u32x8_le(dst, o2 + i, p2);
+        vsimd::store_u32x8_le(dst, o3 + i, p3);
+        i += 32;
+    }
+    while i < n {
+        let s = i << 2;
+        dst[i] = src[s];
+        dst[o1 + i] = src[s + 1];
+        dst[o2 + i] = src[s + 2];
+        dst[o3 + i] = src[s + 3];
+        i += 1;
+    }
+    return true;
+}
+
+fn byte_stream_unsplit_4(src: const u8[:], dst: u8[:]) -> bool {
+    if (src.len & 3) != 0 || dst.len != src.len { return false; }
+    if src.len == 0 { return true; }
+    let n = src.len >> 2;
+    let o1 = n;
+    let o2 = n * 2;
+    let o3 = n * 3;
+    var i: i64 = 0;
+    while i + 32 <= n {
+        let p0 = vsimd::load_u32x8_le(src, i);
+        let p1 = vsimd::load_u32x8_le(src, o1 + i);
+        let p2 = vsimd::load_u32x8_le(src, o2 + i);
+        let p3 = vsimd::load_u32x8_le(src, o3 + i);
+        let r0, r1, r2, r3 = bss_transpose_inv_u32x8(p0, p1, p2, p3);
+        let d = i << 2;
+        vsimd::store_u8x32(dst, d, vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(r0), BSS4_SHUF));
+        vsimd::store_u8x32(dst, d + 32, vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(r1), BSS4_SHUF));
+        vsimd::store_u8x32(dst, d + 64, vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(r2), BSS4_SHUF));
+        vsimd::store_u8x32(dst, d + 96, vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(r3), BSS4_SHUF));
+        i += 32;
+    }
+    while i < n {
+        let d = i << 2;
+        dst[d] = src[i];
+        dst[d + 1] = src[o1 + i];
+        dst[d + 2] = src[o2 + i];
+        dst[d + 3] = src[o3 + i];
+        i += 1;
+    }
+    return true;
+}
+
+fn byte_stream_split_8(src: const u8[:], dst: u8[:]) -> bool {
+    if (src.len & 7) != 0 || dst.len != src.len { return false; }
+    if src.len == 0 { return true; }
+    let n = src.len >> 3;
+    let o1 = n;
+    let o2 = n * 2;
+    let o3 = n * 3;
+    let o4 = n * 4;
+    let o5 = n * 5;
+    let o6 = n * 6;
+    let o7 = n * 7;
+    var i: i64 = 0;
+    while i + 16 <= n {
+        let s = i << 3;
+        let a = vsimd::u8x32_as_u32x8(vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s), BSS8_SHUF));
+        let b = vsimd::u8x32_as_u32x8(vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s + 32), BSS8_SHUF));
+        let c = vsimd::u8x32_as_u32x8(vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s + 64), BSS8_SHUF));
+        let d = vsimd::u8x32_as_u32x8(vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s + 96), BSS8_SHUF));
+        let q0, q1, q2, q3 = bss_transpose_fwd_u32x8(a, b, c, d);
+        bss_store_pair16(dst, i, o1 + i, bss_shuf_u32x8(q0, BSS8_PAIR_SHUF));
+        bss_store_pair16(dst, o2 + i, o3 + i, bss_shuf_u32x8(q1, BSS8_PAIR_SHUF));
+        bss_store_pair16(dst, o4 + i, o5 + i, bss_shuf_u32x8(q2, BSS8_PAIR_SHUF));
+        bss_store_pair16(dst, o6 + i, o7 + i, bss_shuf_u32x8(q3, BSS8_PAIR_SHUF));
+        i += 16;
+    }
+    while i < n {
+        let s = i << 3;
+        dst[i] = src[s];
+        dst[o1 + i] = src[s + 1];
+        dst[o2 + i] = src[s + 2];
+        dst[o3 + i] = src[s + 3];
+        dst[o4 + i] = src[s + 4];
+        dst[o5 + i] = src[s + 5];
+        dst[o6 + i] = src[s + 6];
+        dst[o7 + i] = src[s + 7];
+        i += 1;
+    }
+    return true;
+}
+
+fn byte_stream_unsplit_8(src: const u8[:], dst: u8[:]) -> bool {
+    if (src.len & 7) != 0 || dst.len != src.len { return false; }
+    if src.len == 0 { return true; }
+    let n = src.len >> 3;
+    let o1 = n;
+    let o2 = n * 2;
+    let o3 = n * 3;
+    let o4 = n * 4;
+    let o5 = n * 5;
+    let o6 = n * 6;
+    let o7 = n * 7;
+    var i: i64 = 0;
+    while i + 16 <= n {
+        let p01 = bss_shuf_u32x8(bss_load_pair16(src, i, o1 + i), BSU8_PAIR_SHUF);
+        let p23 = bss_shuf_u32x8(bss_load_pair16(src, o2 + i, o3 + i), BSU8_PAIR_SHUF);
+        let p45 = bss_shuf_u32x8(bss_load_pair16(src, o4 + i, o5 + i), BSU8_PAIR_SHUF);
+        let p67 = bss_shuf_u32x8(bss_load_pair16(src, o6 + i, o7 + i), BSU8_PAIR_SHUF);
+        let r0, r1, r2, r3 = bss_transpose_inv_u32x8(p01, p23, p45, p67);
+        let d = i << 3;
+        vsimd::store_u8x32(dst, d, vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(r0), BSU8_SHUF));
+        vsimd::store_u8x32(dst, d + 32, vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(r1), BSU8_SHUF));
+        vsimd::store_u8x32(dst, d + 64, vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(r2), BSU8_SHUF));
+        vsimd::store_u8x32(dst, d + 96, vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(r3), BSU8_SHUF));
+        i += 16;
+    }
+    while i < n {
+        let d = i << 3;
+        dst[d] = src[i];
+        dst[d + 1] = src[o1 + i];
+        dst[d + 2] = src[o2 + i];
+        dst[d + 3] = src[o3 + i];
+        dst[d + 4] = src[o4 + i];
+        dst[d + 5] = src[o5 + i];
+        dst[d + 6] = src[o6 + i];
+        dst[d + 7] = src[o7 + i];
+        i += 1;
+    }
+    return true;
+}

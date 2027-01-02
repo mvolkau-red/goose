@@ -50,10 +50,11 @@ const CONV_UINT_64:          i32 = 14;
 const CONV_INT_8:            i32 = 15;
 const CONV_INT_16:           i32 = 16;
 
-const ENC_PLAIN:            i32 = 0;
-const ENC_PLAIN_DICTIONARY: i32 = 2;
-const ENC_RLE:              i32 = 3;
-const ENC_RLE_DICTIONARY:   i32 = 8;
+const ENC_PLAIN:             i32 = 0;
+const ENC_PLAIN_DICTIONARY:  i32 = 2;
+const ENC_RLE:               i32 = 3;
+const ENC_RLE_DICTIONARY:    i32 = 8;
+const ENC_BYTE_STREAM_SPLIT: i32 = 9;
 const CODEC_UNCOMPRESSED:   i32 = 0;
 const CODEC_SNAPPY:         i32 = 1;
 const CODEC_GZIP:           i32 = 2;
@@ -476,9 +477,37 @@ fn encode_chunk_stats(cm: const gfork_columns::ChunkMeta&, m: WrittenColMeta&) {
     }
 }
 
+// Shared fail-closed Parquet `ENC_BYTE_STREAM_SPLIT` encoder/decoder helpers (0 per-page allocs!).
+fn maybe_bss_encode(raw_vals: const u8[:], pt: i32, use_zstd: bool, use_bss: bool,
+                    bss_vals: u8[>..]&, enc: i32&) -> bool {
+    if !use_zstd || !use_bss || raw_vals.len < 32 { return false; }
+    if pt == PT_FLOAT {
+        bss_vals.resize(raw_vals.len, 0);
+        if compress_core::byte_stream_split_4(raw_vals, bss_vals[..]) {
+            enc = ENC_BYTE_STREAM_SPLIT;
+            return true;
+        }
+    } else if pt == PT_DOUBLE {
+        bss_vals.resize(raw_vals.len, 0);
+        if compress_core::byte_stream_split_8(raw_vals, bss_vals[..]) {
+            enc = ENC_BYTE_STREAM_SPLIT;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn bss_unsplit_page(vraw: const u8[:], stride: i64, nn_count: i64, dst: u8[>..]&) -> bool {
+    if (stride != 4 && stride != 8) || nn_count < 0 { return false; }
+    if (vraw.len % stride) != 0 || (vraw.len / stride) != nn_count { return false; }
+    dst.resize(vraw.len, 0);
+    return if stride == 4 { compress_core::byte_stream_unsplit_4(vraw, dst[..]) }
+           else { compress_core::byte_stream_unsplit_8(vraw, dst[..]) };
+}
+
 fn write_dict_page(out: u8[>..]&, tbl: const gfork_columns::Table&,
                    cm: const gfork_columns::ChunkMeta&, use_zstd: bool,
-                   zws: zstd::ZstdWorkspace&, raw: u8[>..]&, payload: u8[>..]&) -> i64, i64 {
+                   zenc: zstd::ZstdEncoder&, raw: u8[>..]&, payload: u8[>..]&) -> i64, i64 {
     raw.clear();
     for d in 0..cm.dict_count {
         let sv = gfork_columns::dict_entry(tbl, cm, d);
@@ -486,7 +515,7 @@ fn write_dict_page(out: u8[>..]&, tbl: const gfork_columns::Table&,
         raw.append(sv);
     }
     payload.clear();
-    if use_zstd && raw.len > 0 { zstd::compress_with(zws, raw[..], payload); }
+    if use_zstd && raw.len > 0 { zstd::compress_with_enc(zenc, raw[..], payload); }
     else { payload.append(raw[..]); }
     let hdr_start = out.len;
     var lid: i64 = 0;
@@ -516,7 +545,7 @@ fn append_compact_col<T>(raw_vals: u8[>..]&, src: const T[:], valid_words: const
     }
 }
 
-fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>..] {
+fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true, use_bss: bool = true) -> u8[>..] {
     var out: u8[>..] = [];
     out.append("PAR1");
 
@@ -531,10 +560,11 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
         }
     }
     var all_metas: WrittenColMeta[>..] = [];
-    // Hoist all scratch buffers + ZstdWorkspace outside RG/col loops (10-30x faster bulk writes!).
+    // Hoist all scratch buffers + ZstdEncoder outside RG/col loops (10-30x faster bulk writes!).
     var def_bytes: u8[>..] = [];
     var defs: u32[>..] = [];
     var raw_vals: u8[>..] = [];
+    var bss_vals: u8[>..] = [];
     var comp_vals: u8[>..] = [];
     var nn_codes: u32[>..] = [];
     var dict_raw: u8[>..] = [];
@@ -551,7 +581,7 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
     var cmp_f32s: f32[>..] = [];
     var cmp_f64s: f64[>..] = [];
     var s_scratch: u8[>..] = [];
-    var zws = zstd::ZstdWorkspace { .. };
+    var zenc = zstd::ZstdEncoder {};
 
     for rg_i in 0..nrg {
         let nrows = tbl.rg_rows[rg_i];
@@ -575,7 +605,7 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
             if use_dict {
                 cm.has_dict = true;
                 cm.dict_page_off = out.len;
-                let du, dc = write_dict_page(out, tbl, c, use_zstd, zws, dict_raw, dict_payload);
+                let du, dc = write_dict_page(out, tbl, c, use_zstd, zenc, dict_raw, dict_payload);
                 cm.uncomp_size += du;
                 cm.comp_size += dc;
             }
@@ -701,9 +731,11 @@ fn write_table(tbl: const gfork_columns::Table&, use_zstd: bool = true) -> u8[>.
             }
 
             comp_vals.clear();
-            let is_comp = use_zstd && raw_vals.len > 0;
-            if is_comp { zstd::compress_with(zws, raw_vals[..], comp_vals); }
-            else { comp_vals.append(raw_vals[..]); }
+            let used_bss = !use_dict && maybe_bss_encode(raw_vals[..], pt, use_zstd, use_bss, bss_vals, cm.enc);
+            let page_src = if used_bss { bss_vals[..] } else { raw_vals[..] };
+            let is_comp = use_zstd && page_src.len > 0;
+            if is_comp { zstd::compress_with_enc(zenc, page_src, comp_vals); }
+            else { comp_vals.append(page_src); }
 
             let hdr_start = out.len;
             var lid: i64 = 0;
@@ -856,7 +888,7 @@ fn write_flat_parquet_footer(out: u8[>..]&, nrows: i64, col_names: const (const 
         var mlid: i64 = 0;
         tc_i32(out, mlid, 1, cm.pt);
         tc_list_hdr(out, mlid, 2, CT_I32, 2);
-        gfork_columns::put_uleb128(out, zz_encode(ENC_PLAIN));
+        gfork_columns::put_uleb128(out, zz_encode(cm.enc));
         gfork_columns::put_uleb128(out, zz_encode(ENC_RLE));
         tc_list_hdr(out, mlid, 3, CT_BINARY, 1);
         gfork_columns::put_uleb128(out, col_names[ci].len as! u64);
@@ -887,24 +919,26 @@ fn write_flat_parquet_footer(out: u8[>..]&, nrows: i64, col_names: const (const 
     out.append("PAR1");
 }
 
-fn emit_flat_v2_page(out: u8[>..]&, raw_vals: const u8[:], nrows: i64, use_zstd: bool,
-                     zws: zstd::ZstdWorkspace&, comp_vals: u8[>..]&, cm: WrittenColMeta&) {
+fn emit_flat_v2_page(out: u8[>..]&, raw_vals: const u8[:], nrows: i64, use_zstd: bool, use_bss: bool,
+                     zenc: zstd::ZstdEncoder&, bss_vals: u8[>..]&, comp_vals: u8[>..]&, cm: WrittenColMeta&) {
     cm.data_page_off = out.len;
     comp_vals.clear();
-    let is_comp = use_zstd && raw_vals.len > 0;
-    if is_comp { zstd::compress_with(zws, raw_vals, comp_vals); }
-    else { comp_vals.append(raw_vals); }
+    let used_bss = maybe_bss_encode(raw_vals, cm.pt, use_zstd, use_bss, bss_vals, cm.enc);
+    let page_src = if used_bss { bss_vals[..] } else { raw_vals };
+    let is_comp = use_zstd && page_src.len > 0;
+    if is_comp { zstd::compress_with_enc(zenc, page_src, comp_vals); }
+    else { comp_vals.append(page_src); }
     let hdr_start = out.len;
     var lid: i64 = 0;
     tc_i32(out, lid, 1, PAGE_DATA_V2);
-    tc_i32(out, lid, 2, raw_vals.len as! i32);
+    tc_i32(out, lid, 2, page_src.len as! i32);
     tc_i32(out, lid, 3, comp_vals.len as! i32);
     tc_field_hdr(out, lid, 8, CT_STRUCT);
     var v2lid: i64 = 0;
     tc_i32(out, v2lid, 1, nrows as! i32);
     tc_i32(out, v2lid, 2, 0);
     tc_i32(out, v2lid, 3, nrows as! i32);
-    tc_i32(out, v2lid, 4, ENC_PLAIN);
+    tc_i32(out, v2lid, 4, cm.enc);
     tc_i32(out, v2lid, 5, 0);
     tc_i32(out, v2lid, 6, 0);
     tc_bool(out, v2lid, 7, is_comp);
@@ -912,13 +946,13 @@ fn emit_flat_v2_page(out: u8[>..]&, raw_vals: const u8[:], nrows: i64, use_zstd:
     out.push(0);
     let hdr_len = out.len - hdr_start;
     out.append(comp_vals[..]);
-    cm.uncomp_size = hdr_len + raw_vals.len;
+    cm.uncomp_size = hdr_len + page_src.len;
     cm.comp_size = hdr_len + comp_vals.len;
 }
 
 // Stage 43E (`CP-216`): Zero-copy `const for` Parquet v2 writer directly from a `soa struct`
 // (or AoS struct) array with 0 intermediate `gfork_columns::Table`!
-fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true) -> u8[>..]
+fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true, use_bss: bool = true) -> u8[>..]
     #requires is_struct<R>, "parquet::write_soa requires a struct type" {
     var out: u8[>..] = [];
     out.append("PAR1");
@@ -928,8 +962,9 @@ fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true) -> u8[>..]
     var col_tlens: i32[>..] = [];
     var metas: WrittenColMeta[>..] = [];
     var raw_vals: u8[>..] = [];
+    var bss_vals: u8[>..] = [];
     var comp_vals: u8[>..] = [];
-    var zws = zstd::ZstdWorkspace { .. };
+    var zenc = zstd::ZstdEncoder {};
 
     const for <N, A, FTy> in fields<R> {
         raw_vals.clear();
@@ -1039,7 +1074,7 @@ fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true) -> u8[>..]
             #assert false, "parquet::write_soa<R>: unsupported field type";
         }
         cm.pt = pt;
-        emit_flat_v2_page(out, raw_vals[..], nrows, use_zstd, zws, comp_vals, cm);
+        emit_flat_v2_page(out, raw_vals[..], nrows, use_zstd, use_bss, zenc, bss_vals, comp_vals, cm);
         col_names.push(N);
         col_convs.push(conv);
         col_tlens.push(tlen);
@@ -1051,7 +1086,7 @@ fn write_soa<R>(rows: const R[>..]&, use_zstd: bool = true) -> u8[>..]
 
 // Stage 43E (`CP-216`): Zero-copy `const for` Parquet v2 writer directly from a column-bundle
 // struct `S` (each field is a contiguous numeric slice/array `i32[>..]`, `i64[:]`, `f64[>..]`, etc.).
-fn write_cols<S>(cols: const S&, use_zstd: bool = true) -> u8[>..]
+fn write_cols<S>(cols: const S&, use_zstd: bool = true, use_bss: bool = true) -> u8[>..]
     #requires is_struct<S>, "parquet::write_cols requires a struct of column slices/arrays" {
     var out: u8[>..] = [];
     out.append("PAR1");
@@ -1060,9 +1095,10 @@ fn write_cols<S>(cols: const S&, use_zstd: bool = true) -> u8[>..]
     var col_convs: i32[>..] = [];
     var col_tlens: i32[>..] = [];
     var metas: WrittenColMeta[>..] = [];
+    var bss_vals: u8[>..] = [];
     var comp_vals: u8[>..] = [];
     var bool_raw: u8[>..] = [];
-    var zws = zstd::ZstdWorkspace { .. };
+    var zenc = zstd::ZstdEncoder {};
 
     const for <N, A, FTy> in fields<S> {
         let clen = cols.A.len;
@@ -1088,7 +1124,7 @@ fn write_cols<S>(cols: const S&, use_zstd: bool = true) -> u8[>..]
             }
             if cnt > 0 { bool_raw.push(acc); }
             cm.pt = pt;
-            emit_flat_v2_page(out, bool_raw[..], clen, use_zstd, zws, comp_vals, cm);
+            emit_flat_v2_page(out, bool_raw[..], clen, use_zstd, use_bss, zenc, bss_vals, comp_vals, cm);
         } else {
             const if same<FTy, i32[>..]> || same<FTy, const i32[:]> || same<FTy, i32[:]> {
                 pt = PT_INT32;
@@ -1108,7 +1144,7 @@ fn write_cols<S>(cols: const S&, use_zstd: bool = true) -> u8[>..]
                 #assert false, "parquet::write_cols<S>: unsupported column type";
             }
             cm.pt = pt;
-            emit_flat_v2_page(out, bytes_of(cols.A[..]), clen, use_zstd, zws, comp_vals, cm);
+            emit_flat_v2_page(out, bytes_of(cols.A[..]), clen, use_zstd, use_bss, zenc, bss_vals, comp_vals, cm);
         }
         col_names.push(N);
         col_convs.push(conv);
@@ -1587,6 +1623,7 @@ fn decode_u32_col_chunk(chunk_bytes: const u8[:], cm: const ReadColChunkMeta&,
     var dict_vals: u32[>..] = [];
     var has_dict = false;
     var tmp_page: u8[>..] = [];
+    var bss_buf: u8[>..] = [];
     var defs: u32[>..] = [];
     var codes: u32[>..] = [];
     var ph = PageHdr {};
@@ -1659,20 +1696,26 @@ fn decode_u32_col_chunk(chunk_bytes: const u8[:], cm: const ReadColChunkMeta&,
             return false;
         }
 
-        if enc == ENC_PLAIN {
-            if nn_count > (tmp_page.len - val_off) / 4 { return false; }
-            var vp = val_off;
+        if enc == ENC_PLAIN || enc == ENC_BYTE_STREAM_SPLIT {
+            let vraw = tmp_page[val_off..];
+            if enc == ENC_BYTE_STREAM_SPLIT {
+                if !bss_unsplit_page(vraw, 4, nn_count, bss_buf) { return false; }
+            } else {
+                if nn_count > vraw.len / 4 { return false; }
+            }
+            let vsrc = if enc == ENC_BYTE_STREAM_SPLIT { bss_buf[..] } else { vraw };
+            var vp: i64 = 0;
             let base_out = out_vals.len;
             out_vals.resize(base_out + page_nvals, 0);
             if !has_defs {
                 for r in 0..page_nvals {
-                    out_vals[base_out + r] = binary::u32le(tmp_page[..], vp);
+                    out_vals[base_out + r] = binary::u32le(vsrc, vp);
                     vp += 4;
                 }
             } else {
                 for r in 0..page_nvals {
                     if defs[r] != 0 {
-                        out_vals[base_out + r] = binary::u32le(tmp_page[..], vp);
+                        out_vals[base_out + r] = binary::u32le(vsrc, vp);
                         vp += 4;
                     }
                 }
@@ -1867,6 +1910,7 @@ fn decode_col_chunk_morsels(chunk_bytes: const u8[:], cm: const ReadColChunkMeta
     var d_dec: U128[>..] = [];
 
     var vbuf: u8[>..] = [];
+    var bss_buf: u8[>..] = [];
     var defs: u32[>..] = [];
     var codes: u32[>..] = [];
     var nn_bools: u32[>..] = [];
@@ -2178,10 +2222,21 @@ fn decode_col_chunk_morsels(chunk_bytes: const u8[:], cm: const ReadColChunkMeta
             }
             if ct == gfork_columns::ColType.Bool {
                 if enc != ENC_PLAIN && enc != ENC_RLE { return false; }
+            } else if enc == ENC_BYTE_STREAM_SPLIT {
+                if ct != gfork_columns::ColType.I32 && ct != gfork_columns::ColType.U32 &&
+                   ct != gfork_columns::ColType.F32 && ct != gfork_columns::ColType.I64 &&
+                   ct != gfork_columns::ColType.U64 && ct != gfork_columns::ColType.F64 {
+                    return false;
+                }
             } else if enc != ENC_PLAIN {
                 return false;
             }
-            let vslice = vbuf[val_off..];
+            let vslice_raw = vbuf[val_off..];
+            if enc == ENC_BYTE_STREAM_SPLIT {
+                let stride: i64 = if ct == gfork_columns::ColType.I32 || ct == gfork_columns::ColType.U32 || ct == gfork_columns::ColType.F32 { 4 } else { 8 };
+                if !bss_unsplit_page(vslice_raw, stride, nn_count, bss_buf) { return false; }
+            }
+            let vslice = if enc == ENC_BYTE_STREAM_SPLIT { bss_buf[..] } else { vslice_raw };
             var vp: i64 = 0;
             match ct {
                 .Bool => {
@@ -2442,6 +2497,7 @@ fn scan_parquet_str_eq_sum_f64(bytes: const u8[:], filter_col_name: const u8[:],
     var total_cnt: i64 = 0;
     var pstat_pool: u8[>..] = [];
     var vbuf: u8[>..] = [];
+    var bss_buf: u8[>..] = [];
     var defs: u32[>..] = [];
     var sel_words: u64[>..] = [];
     var hit_mask: u64[>..] = [];
@@ -2726,9 +2782,14 @@ fn scan_parquet_str_eq_sum_f64(bytes: const u8[:], filter_col_name: const u8[:],
                         ni += 1;
                     }
                 }
-            } else if enc == ENC_PLAIN {
-                let vslice = vbuf[val_off..];
-                if nn_count * 8 > vslice.len { return 0.0, 0, false; }
+            } else if enc == ENC_PLAIN || enc == ENC_BYTE_STREAM_SPLIT {
+                let vraw = vbuf[val_off..];
+                if enc == ENC_BYTE_STREAM_SPLIT {
+                    if !bss_unsplit_page(vraw, 8, nn_count, bss_buf) { return 0.0, 0, false; }
+                } else {
+                    if nn_count * 8 > vraw.len { return 0.0, 0, false; }
+                }
+                let vslice = if enc == ENC_BYTE_STREAM_SPLIT { bss_buf[..] } else { vraw };
                 var ni: i64 = 0;
                 for r in 0..page_nvals {
                     let valid = !has_defs || defs[r] != 0;
