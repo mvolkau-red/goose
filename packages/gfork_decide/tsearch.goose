@@ -186,9 +186,14 @@ fn tsearch_retrieve_grounded(idx: const gfork_search::SearchIndex&,
     var h0: gfork_search::SearchHit[>..] = [];
     var h1: gfork_search::SearchHit[>..] = [];
     var h2: gfork_search::SearchHit[>..] = [];
-    let _ = gfork_search::search_dense(idx, caller_tenant, q_rollout0, masks[..], cnt, k_req, nprobe, rescore_m, h0);
-    let _ = gfork_search::search_dense(idx, caller_tenant, q_rollout1, masks[..], cnt, k_req, nprobe, rescore_m, h1);
-    let _ = gfork_search::search_dense(idx, caller_tenant, q_rollout2, masks[..], cnt, k_req, nprobe, rescore_m, h2);
+    // Stage 54B (`54B-SEARCH-DOT-PRUNE-TSEARCH-REUSE`): reuse 1 `SearchScratch` across all 3 correlated rollouts
+    // with epoch-guarded `(read_lsn, cow_splits, tenant_id)` warm-start unlocking `pi = 0` shell pruning!
+    var sc = gfork_search::SearchScratch { enable_warm_start: true, .. };
+    let no_gate = gfork_search::ProbeGate {};
+    var p0: i64 = 0; var p1: i64 = 0; var p2: i64 = 0;
+    let _ = gfork_search::search_dense_gated_scratch(idx, sc, caller_tenant, q_rollout0, masks[..], cnt, k_req, nprobe, rescore_m, no_gate, p0, h0);
+    let _ = gfork_search::search_dense_gated_scratch(idx, sc, caller_tenant, q_rollout1, masks[..], cnt, k_req, nprobe, rescore_m, no_gate, p1, h1);
+    let _ = gfork_search::search_dense_gated_scratch(idx, sc, caller_tenant, q_rollout2, masks[..], cnt, k_req, nprobe, rescore_m, no_gate, p2, h2);
 
     // Deterministic 3-rollout RRF (`k=60`) with O(N) open-addressed dedup (`CP-117`)!
     let n_raw = h0.len + h1.len + h2.len;

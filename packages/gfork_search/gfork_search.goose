@@ -238,15 +238,21 @@ pure fn shell_prune_l2(dc_sq: f32, r_min: f32, r_max: f32, kth_sq: f32) -> i32 {
     return 0;
 }
 
-pure fn sphere_prune_dot(q_dot_c: f32, q_norm: f32, r_max: f32, kth_dot: f32) -> bool {
+pure fn sphere_dot_ub_f64(q_dot_c: f32, q_norm: f32, r_max: f32) -> f64, bool {
     if !(q_norm >= 0.0 && r_max >= 0.0 &&
-         q_dot_c - q_dot_c == 0.0 && q_norm - q_norm == 0.0 &&
-         r_max - r_max == 0.0 && kth_dot - kth_dot == 0.0) { return false; }
+         q_dot_c - q_dot_c == 0.0 && q_norm - q_norm == 0.0 && r_max - r_max == 0.0) {
+        return 0.0, false;
+    }
     let qdc: f64 = q_dot_c;
     let abs_qdc: f64 = if qdc < 0.0 { -qdc } else { qdc };
     let r: f64 = r_max;
-    let ub: f64 = qdc + abs_qdc * 1e-4 + q_norm * (r * 1.0001 + 1e-5) + 1e-5;
-    return ub < kth_dot;
+    return qdc + abs_qdc * 1e-4 + q_norm * (r * 1.0001 + 1e-5) + 1e-5, true;
+}
+
+pure fn sphere_prune_dot(q_dot_c: f32, q_norm: f32, r_max: f32, kth_dot: f32) -> bool {
+    if !(kth_dot - kth_dot == 0.0) { return false; }
+    let ub, ok = sphere_dot_ub_f64(q_dot_c, q_norm, r_max);
+    return ok && ub < kth_dot;
 }
 
 // ============================================================================
@@ -1541,11 +1547,25 @@ root struct SearchScratch {
     fetch_buf:         f32[>..]        = [],
     last_sphere_pruned: i64            = 0,
     last_shell_pruned:  i64            = 0,
+    // Stage 54B (`54B-SEARCH-DOT-PRUNE-TSEARCH-REUSE`): epoch-guarded warm-start exact bound across correlated rollouts!
+    enable_warm_start:  bool           = false,
+    warm_valid:         bool           = false,
+    warm_read_lsn:      u64            = 0,
+    warm_cow_splits:    u64            = 0,
+    warm_tenant_id:     u32            = 0,
+    warm_slots:         u32[>..]       = [],
+    warm_vers:          u32[>..]       = [],
+    warm_eval_ids:      u32[>..]       = [],
+    warm_eval_dists:    f32[>..]       = [],
+    dot_ubs:            f64[>..]       = [],
+    dot_ub_ok:          u8[>..]        = [],
+    last_warm_seeded:   i64            = 0,
 }
 
 pure inline fn cluster_r_max(idx: const SearchIndex&, cid: i64) -> f32 {
     let sr = idx.segs[cid].r_max;
     let dr = idx.deltas[cid].r_max;
+    if !(sr >= 0.0 && sr - sr == 0.0 && dr >= 0.0 && dr - dr == 0.0) { return -1.0; }
     return if dr > sr { dr } else { sr };
 }
 
@@ -1999,7 +2019,13 @@ fn compact_cluster_cow(idx: SearchIndex&, cid: i64) -> bool {
         idx.seg_metas.push(m);
     }
     for v in sorted_vers { idx.seg_vers.push(v); }
-    let seg_rmax: f32 = if seg_rmax_sq > 0.0 { sqrt(seg_rmax_sq) } else { 0.0 };
+    let seg_rmax: f32 = if !all_fin {
+        -1.0
+    } else if seg_rmax_sq > 0.0 {
+        sqrt(seg_rmax_sq)
+    } else {
+        0.0
+    };
 
     idx.live_seg_vecs += n_live - old_seg.n_vecs;
     idx.live_delta_entries -= idx.deltas[cid].count;
@@ -2047,7 +2073,9 @@ fn push_delta_entry(idx: SearchIndex&, cid: i64, doc_id: u32, doc_ver: u32,
     }
     idx.deltas[cid].tail = ei;
     idx.deltas[cid].count += 1;
-    if meta.f_add > 0.0 {
+    if !(meta.f_add >= 0.0 && meta.f_add - meta.f_add == 0.0) {
+        idx.deltas[cid].r_max = -1.0;
+    } else if idx.deltas[cid].r_max >= 0.0 && meta.f_add > 0.0 {
         let r = sqrt(meta.f_add);
         if r > idx.deltas[cid].r_max { idx.deltas[cid].r_max = r; }
     }
@@ -2652,6 +2680,9 @@ fn search_dense_gated_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenan
                               out: SearchHit[>..]&) -> bool {
     out.clear();
     probes_used_out = 0;
+    sc.last_sphere_pruned = 0;
+    sc.last_shell_pruned = 0;
+    sc.last_warm_seeded = 0;
     if k <= 0 || (query.len != idx.user_dim && query.len != idx.dim) || mask_cnt <= 0 { return false; }
     if idx.raw_evicted && !idx.sq16_enabled { return false; }
     let dim = idx.dim;
@@ -2666,12 +2697,15 @@ fn search_dense_gated_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenan
     sc.cand_ids.clear();
     sc.cand_dists.clear();
     sc.cand_exact.clear();
-    sc.last_sphere_pruned = 0;
-    sc.last_shell_pruned = 0;
+    sc.warm_eval_ids.clear();
+    sc.warm_eval_dists.clear();
 
     // `< 2%` selectivity exact bypass OR single-cluster small index (`<= 2048` docs): 100% exact recall!
     if morsel_is_selective_lt2pct(idx.live_docs, mask_cnt) ||
        (idx.num_clusters == 1 && idx.live_docs <= MORSEL_DOCS) {
+        sc.warm_valid = false;
+        sc.warm_slots.clear();
+        sc.warm_vers.clear();
         let use_sq16 = idx.sq16_enabled && idx.raw_evicted;
         var q_sc: f32 = 0.0;
         var q_nsq: f32 = 0.0;
@@ -2737,6 +2771,43 @@ fn search_dense_gated_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenan
     sc.final_dists.clear();
     var have_exact_bound = false;
     var exact_kth_sq: f32 = 0.0;
+
+    // Stage 54B (`54B-SEARCH-DOT-PRUNE-TSEARCH-REUSE`): epoch-guarded exact-bound warm-start before `pi = 0`.
+    // Validates `(read_lsn, cow_splits, tenant_id)` AND per-slot `(live, tenant, version, mask)`, then
+    // recomputes exact L2^2 distance against the NEW query `qv` (never reusing `q_{r-1}`'s distance!).
+    if sc.enable_warm_start && can_exact_bound && sc.warm_valid {
+        if sc.warm_read_lsn == idx.read_lsn && sc.warm_cow_splits == idx.cow_splits &&
+           sc.warm_tenant_id == tenant_id && sc.warm_slots.len == sc.warm_vers.len {
+            for wi in 0..sc.warm_slots.len {
+                let sl = sc.warm_slots[wi] as i64;
+                let mor = sl / MORSEL_DOCS;
+                if sl >= 0 && sl < idx.slot_to_ext.len && live_bm_get(idx.doc_live[..], sl) &&
+                   idx.doc_tenant[sl] == tenant_id && idx.doc_version[sl] == sc.warm_vers[wi] &&
+                   mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
+                    let eid = search_ext_id(idx, sl);
+                    var dup = false;
+                    for ei in 0..sc.warm_eval_ids.len {
+                        if sc.warm_eval_ids[ei] == eid { dup = true; break; }
+                    }
+                    if !dup {
+                        let ed2 = l2_sq_f32(qv, idx.raw_vecs[sl * dim..(sl + 1) * dim]);
+                        if ed2 >= 0.0 && ed2 - ed2 == 0.0 {
+                            dist_topm_insert(sc.warm_eval_ids, sc.warm_eval_dists, k, eid, ed2);
+                        }
+                    }
+                }
+            }
+            if sc.warm_eval_ids.len >= k {
+                have_exact_bound = true;
+                exact_kth_sq = sc.warm_eval_dists[k - 1];
+                sc.last_warm_seeded = sc.warm_eval_ids.len;
+            }
+        } else {
+            sc.warm_valid = false;
+            sc.warm_slots.clear();
+            sc.warm_vers.clear();
+        }
+    }
 
     for pi in 0..sc.probe_cids.len {
         let ci = sc.probe_cids[pi];
@@ -2864,6 +2935,34 @@ fn search_dense_gated_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenan
             };
             dist_topm_insert(sc.final_ids, sc.final_dists, k, sc.cand_ids[i], exact_d2);
         }
+        // Merge any surviving warm-start exact seeds not already in `sc.final_ids` (guarantees 0% recall loss
+        // even if a warm-start seed's cluster was pruned or outside `nprobe`!).
+        for wi in 0..sc.warm_eval_ids.len {
+            let wid = sc.warm_eval_ids[wi];
+            var seen = false;
+            for fi in 0..sc.final_ids.len {
+                if sc.final_ids[fi] == wid { seen = true; break; }
+            }
+            if !seen {
+                dist_topm_insert(sc.final_ids, sc.final_dists, k, wid, sc.warm_eval_dists[wi]);
+            }
+        }
+    }
+    // Persist top-`k` exact slots & versions for next correlated rollout under current epoch snapshot.
+    if sc.enable_warm_start && can_exact_bound {
+        sc.warm_slots.clear();
+        sc.warm_vers.clear();
+        for i in 0..sc.final_ids.len {
+            let sl = search_doc_slot(idx, sc.final_ids[i]);
+            if sl >= 0 && sl < idx.doc_version.len {
+                sc.warm_slots.push(sl as! u32);
+                sc.warm_vers.push(idx.doc_version[sl]);
+            }
+        }
+        sc.warm_read_lsn = idx.read_lsn;
+        sc.warm_cow_splits = idx.cow_splits;
+        sc.warm_tenant_id = tenant_id;
+        sc.warm_valid = sc.warm_slots.len > 0;
     }
     for i in 0..sc.final_ids.len {
         out.push(SearchHit { doc_id: sc.final_ids[i], score: sc.final_dists[i] });
@@ -4180,19 +4279,86 @@ fn upsert_doc_metric(idx: SearchIndex&, doc_id: u32, tenant_id: u32, vec: const 
     return upsert_doc(idx, doc_id, tenant_id, vec);
 }
 
-fn search_dense_metric(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
-                       masks: const MorselMask[:], mask_cnt: i64,
-                       k: i64, nprobe: i64, rescore_m: i64,
-                       out: SearchHit[>..]&) -> bool {
+// Ordering comparator for MIPS clusters: non-finite/invalid `ub` FIRST (never skipped!), then `ub` DESC, then `cid` ASC.
+pure inline fn dot_cluster_better(oka: u8, uba: f64, ca: i64, okb: u8, ubb: f64, cb: i64) -> bool {
+    if oka != okb { return oka == 0; }
+    if oka == 0 { return ca < cb; }
+    return uba > ubb || (uba == ubb && ca < cb);
+}
+
+fn dot_sort_clusters_ub_desc(order: i64[:], ub_ok: const u8[:], ubs: const f64[:]) {
+    let n = order.len;
+    if n <= 1 { return; }
+    // Max-heap with WORST element at root -> extracting from end leaves DESC exact `ub` order in O(nc log nc)!
+    var start = (n >> 1) - 1;
+    while start >= 0 {
+        var root = start;
+        while root * 2 + 1 < n {
+            var ch = root * 2 + 1;
+            let rc = order[root];
+            var cc = order[ch];
+            if ch + 1 < n {
+                let c2 = order[ch + 1];
+                if dot_cluster_better(ub_ok[cc], ubs[cc], cc, ub_ok[c2], ubs[c2], c2) {
+                    ch += 1;
+                    cc = c2;
+                }
+            }
+            if dot_cluster_better(ub_ok[rc], ubs[rc], rc, ub_ok[cc], ubs[cc], cc) {
+                order[root] = cc;
+                order[ch] = rc;
+                root = ch;
+            } else { break; }
+        }
+        start -= 1;
+    }
+    var end = n - 1;
+    while end > 0 {
+        let tmp = order[end]; order[end] = order[0]; order[0] = tmp;
+        var root: i64 = 0;
+        while root * 2 + 1 < end {
+            var ch = root * 2 + 1;
+            let rc = order[root];
+            var cc = order[ch];
+            if ch + 1 < end {
+                let c2 = order[ch + 1];
+                if dot_cluster_better(ub_ok[cc], ubs[cc], cc, ub_ok[c2], ubs[c2], c2) {
+                    ch += 1;
+                    cc = c2;
+                }
+            }
+            if dot_cluster_better(ub_ok[rc], ubs[rc], rc, ub_ok[cc], ubs[cc], cc) {
+                order[root] = cc;
+                order[ch] = rc;
+                root = ch;
+            } else { break; }
+        }
+        end -= 1;
+    }
+}
+
+fn search_dense_metric_scratch(idx: const SearchIndex&, sc: SearchScratch&, tenant_id: u32,
+                               query: const f32[:], masks: const MorselMask[:], mask_cnt: i64,
+                               k: i64, nprobe: i64, rescore_m: i64,
+                               out: SearchHit[>..]&) -> bool {
     out.clear();
+    sc.last_sphere_pruned = 0;
+    sc.last_shell_pruned = 0;
+    sc.last_warm_seeded = 0;
     if k <= 0 || mask_cnt <= 0 { return false; }
     if idx.metric == SearchMetric.L2 {
-        return search_dense(idx, tenant_id, query, masks, mask_cnt, k, nprobe, rescore_m, out);
+        var pu: i64 = 0;
+        let no_gate = ProbeGate {};
+        return search_dense_gated_scratch(idx, sc, tenant_id, query, masks, mask_cnt,
+                                          k, nprobe, rescore_m, no_gate, pu, out);
     }
     if idx.metric == SearchMetric.Cosine {
         var qn: f32[>..] = [];
         normalize_vec_l2(query, qn);
-        let byp = search_dense(idx, tenant_id, qn[..], masks, mask_cnt, k, nprobe, rescore_m, out);
+        var pu: i64 = 0;
+        let no_gate = ProbeGate {};
+        let byp = search_dense_gated_scratch(idx, sc, tenant_id, qn[..], masks, mask_cnt,
+                                             k, nprobe, rescore_m, no_gate, pu, out);
         // Convert squared Euclidean distance on unit sphere (`2*(1 - cos)`) to exact cosine similarity!
         for i in 0..out.len { out[i].score = 1.0 - 0.5 * out[i].score; }
         return byp;
@@ -4200,12 +4366,98 @@ fn search_dense_metric(idx: const SearchIndex&, tenant_id: u32, query: const f32
     // `SearchMetric.Dot`: exact inner-product scoring across masked live tenant slots (requires raw vecs!).
     if idx.raw_evicted { return false; }
     let dim = idx.dim;
-    var qpad: f32[>..] = [];
-    qpad.resize(dim, 0.0);
+    if sc.q_pad.len != dim { sc.q_pad.resize(dim, 0.0); }
+    for j in 0..dim { sc.q_pad[j] = 0.0; }
     let cp = min(query.len, idx.user_dim);
-    for j in 0..cp { qpad[j] = query[j]; }
-    var best_ids: u32[>..] = [];
-    var best_neg_dots: f32[>..] = [];
+    for j in 0..cp { sc.q_pad[j] = query[j]; }
+    let qpad: const f32[:] = sc.q_pad[..];
+    sc.final_ids.clear();
+    sc.final_dists.clear();
+
+    // Stage 54B (`54B-SEARCH-DOT-PRUNE-TSEARCH-REUSE`): Z3-proved `sphere_prune_dot` MIPS cluster pruning!
+    // Accumulates `q_nsq` in `f64` (zero `f32` underflow on tiny `<=1e-23` queries!), sorts clusters DESC
+    // by exact `ub` (NEVER `q_dot_c`!), reuses `sc.{dot_ubs,dot_ub_ok,probe_cids}` (0 heap allocs/query),
+    // scans Layer 1 `segs[ci]` + Layer 2 `deltas[ci]` with full guards, and early-breaks once `ub < kth_dot`!
+    var q_nsq: f64 = 0.0;
+    for j in 0..dim {
+        let qj: f64 = qpad[j];
+        q_nsq += qj * qj;
+    }
+    let q_norm_ok = q_nsq >= 0.0 && q_nsq - q_nsq == 0.0;
+    let nc = idx.num_clusters;
+    let has_indexed_vecs = idx.live_seg_vecs > 0 || idx.live_delta_entries > 0;
+    if nc > 1 && q_norm_ok && has_indexed_vecs && !morsel_is_selective_lt2pct(idx.live_docs, mask_cnt) {
+        let q_norm = sqrt(q_nsq) as f32;
+        if sc.dot_ubs.len != nc { sc.dot_ubs.resize(nc, 0.0); }
+        if sc.dot_ub_ok.len != nc { sc.dot_ub_ok.resize(nc, 0); }
+        if sc.probe_cids.len != nc { sc.probe_cids.resize(nc, 0); }
+        for ci in 0..nc {
+            let qdc = dot_f32(qpad, idx.centroids[ci * dim..(ci + 1) * dim]);
+            let rm = cluster_r_max(idx, ci);
+            let ub, ok = sphere_dot_ub_f64(qdc, q_norm, rm);
+            sc.dot_ubs[ci] = ub;
+            sc.dot_ub_ok[ci] = if ok { 1 } else { 0 };
+            sc.probe_cids[ci] = ci;
+        }
+        dot_sort_clusters_ub_desc(sc.probe_cids[..], sc.dot_ub_ok[..], sc.dot_ubs[..]);
+        let q_tbit = tenant_bloom_bit(tenant_id);
+
+        for oi in 0..nc {
+            let ci = sc.probe_cids[oi];
+            if sc.dot_ub_ok[ci] != 0 && sc.final_ids.len >= k {
+                let kth_dot = -sc.final_dists[k - 1];
+                if sc.dot_ubs[ci] < kth_dot &&
+                   sphere_prune_dot(dot_f32(qpad, idx.centroids[ci * dim..(ci + 1) * dim]),
+                                    q_norm, cluster_r_max(idx, ci), kth_dot) {
+                    sc.last_sphere_pruned += nc - oi;
+                    break;
+                }
+            }
+            // Scan Layer 1 immutable CoW segment `segs[ci]` with 64-bit tenant Bloom block skip.
+            let seg = idx.segs[ci];
+            let seg_n = seg.n_vecs;
+            let n_blks = (seg_n + FASTSCAN_GROUP_SZ - 1) / FASTSCAN_GROUP_SZ;
+            for bi in 0..n_blks {
+                if seg.blk_off + bi < idx.seg_blk_tmask.len &&
+                   (idx.seg_blk_tmask[seg.blk_off + bi] & q_tbit) == 0 {
+                    continue;
+                }
+                let lane_base = bi * FASTSCAN_GROUP_SZ;
+                let lane_end = min(seg_n, lane_base + FASTSCAN_GROUP_SZ);
+                for off in lane_base..lane_end {
+                    let m_idx = seg.meta_off + off;
+                    let sl = idx.seg_metas[m_idx].doc_id as i64;
+                    let mor = sl / MORSEL_DOCS;
+                    if sl >= 0 && sl < idx.slot_to_ext.len && live_bm_get(idx.doc_live[..], sl) &&
+                       idx.doc_tenant[sl] == tenant_id && idx.doc_version[sl] == idx.seg_vers[m_idx] &&
+                       mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
+                        let dp = dot_f32(qpad, idx.raw_vecs[sl * dim..(sl + 1) * dim]);
+                        dist_topm_insert(sc.final_ids, sc.final_dists, k, search_ext_id(idx, sl), -dp);
+                    }
+                }
+            }
+            // Scan Layer 2 bounded hot delta chain `deltas[ci]`.
+            var di = idx.deltas[ci].head;
+            while di >= 0 {
+                let e = idx.delta_entries[di as i64];
+                let sl = e.doc_id as i64;
+                let mor = sl / MORSEL_DOCS;
+                if sl >= 0 && sl < idx.slot_to_ext.len && live_bm_get(idx.doc_live[..], sl) &&
+                   idx.doc_tenant[sl] == tenant_id && idx.doc_version[sl] == e.doc_ver &&
+                   mor < masks.len && morsel_get(masks[mor], sl % MORSEL_DOCS) {
+                    let dp = dot_f32(qpad, idx.raw_vecs[sl * dim..(sl + 1) * dim]);
+                    dist_topm_insert(sc.final_ids, sc.final_dists, k, search_ext_id(idx, sl), -dp);
+                }
+                di = e.next;
+            }
+        }
+        for i in 0..sc.final_ids.len {
+            out.push(SearchHit { doc_id: sc.final_ids[i], score: -sc.final_dists[i] });
+        }
+        return true;
+    }
+
+    // Fallback exact masked scan (`num_clusters <= 1`, non-finite `q_norm`, or `<2%` selective mask).
     for m in 0..masks.len {
         let base = m * MORSEL_DOCS;
         let mlen = masks[m].len;
@@ -4219,16 +4471,24 @@ fn search_dense_metric(idx: const SearchIndex&, tenant_id: u32, query: const f32
                 if off >= mlen { break; }
                 let sl = base + off;
                 if sl < idx.slot_to_ext.len && live_bm_get(idx.doc_live[..], sl) && idx.doc_tenant[sl] == tenant_id {
-                    let dp = dot_f32(qpad[..], idx.raw_vecs[sl * dim..(sl + 1) * dim]);
-                    dist_topm_insert(best_ids, best_neg_dots, k, search_ext_id(idx, sl), -dp);
+                    let dp = dot_f32(qpad, idx.raw_vecs[sl * dim..(sl + 1) * dim]);
+                    dist_topm_insert(sc.final_ids, sc.final_dists, k, search_ext_id(idx, sl), -dp);
                 }
             }
         }
     }
-    for i in 0..best_ids.len {
-        out.push(SearchHit { doc_id: best_ids[i], score: -best_neg_dots[i] });
+    for i in 0..sc.final_ids.len {
+        out.push(SearchHit { doc_id: sc.final_ids[i], score: -sc.final_dists[i] });
     }
     return true;
+}
+
+fn search_dense_metric(idx: const SearchIndex&, tenant_id: u32, query: const f32[:],
+                       masks: const MorselMask[:], mask_cnt: i64,
+                       k: i64, nprobe: i64, rescore_m: i64,
+                       out: SearchHit[>..]&) -> bool {
+    var sc = SearchScratch {};
+    return search_dense_metric_scratch(idx, sc, tenant_id, query, masks, mask_cnt, k, nprobe, rescore_m, out);
 }
 
 // CoW Cluster Merge (`merge_cluster_cow`): merges sparse cluster `src_cid` into `dst_cid` and
