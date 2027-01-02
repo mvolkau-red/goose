@@ -260,6 +260,20 @@ jobs:
           for chk in examples/live_auction.goose examples/live_grid.goose examples/gfork_dash.goose examples/goose_wright/goose_wright.goose examples/local_first_todo_sync/todo_engine.goose bench/fourneau/conduit_dx.goose; do
             build/goose check "$chk" --unslop --fail-on-proven
           done
+          # 54B-PILOT-*: generic headless CI gate auto-picking all landed 3D showcase pilots (`--unslop` + `--cpu-only`)
+          for pdir in examples/ravine_97_3 examples/creamy_farm examples/forky_goose examples/games_pilot; do
+            [ -d "$pdir" ] || continue
+            for gf in "$pdir"/*.goose; do
+              if [ -f "$gf" ]; then
+                build/goose check "$gf" --unslop --fail-on-proven
+              fi
+            done
+            for vf in "$pdir"/*_verify.goose; do
+              if [ -f "$vf" ]; then
+                build/goose run "$vf" -- --cpu-only
+              fi
+            done
+          done
 
       - name: Test cross-platform Gfork Z3, DR GameDay & Phases 42-52A smoke (macOS/Windows)
         if: runner.os != 'Linux'
