@@ -2438,55 +2438,100 @@ fn col_fl_unpack_filter_sum_u8_par(packed: const u8[:], n: i64, thresh: u32) -> 
     return sum, cnt;
 }
 
+const COL_CAP_VICTIM_L3: u64 = 1 << 15; // AuthenticAMD victim-L3 CPUID cap (`54A-HW-CRYPTO-AEAD`)
+const COL_NTA_COLD_F64_MIN: i64 = 524288; // 4 MiB of f64 (`>= 4 MiB` cold scan threshold; 0% tax on Intel/hot L3)
+pure extern fn col_prefetch_nta_amd_slice(buf: const u8[:], off: i64) = "gs_prefetch_nta_amd_slice";
+
 #align(128)
 struct FilterSumSlot {
     sum: f64 = 0.0,
     cnt: i64 = 0,
 }
 
+pure simd fn morsel_filter_sum_f64_dense<const NTA: i64>(ks: const f64[:], vs: const f64[:],
+                                                         same_col: bool, thresh: f64) -> f64, i64 {
+    let n = min(ks.len, vs.len);
+    var s0: f64 = 0.0; var s1: f64 = 0.0; var s2: f64 = 0.0; var s3: f64 = 0.0;
+    var c0: i64 = 0;   var c1: i64 = 0;   var c2: i64 = 0;   var c3: i64 = 0;
+    var r: i64 = 0;
+    #if NTA != 0 {
+        let k_raw = bytes_of(ks);
+        let v_raw = bytes_of(vs);
+        while r + 8 <= n {
+            if r + 32 < n {
+                col_prefetch_nta_amd_slice(k_raw, (r + 32) * 8);
+                if !same_col { col_prefetch_nta_amd_slice(v_raw, (r + 32) * 8); }
+            }
+            for step in 0..2 {
+                let p = r + step * 4;
+                let m0 = ks[p] > thresh;
+                let m1 = ks[p + 1] > thresh;
+                let m2 = ks[p + 2] > thresh;
+                let m3 = ks[p + 3] > thresh;
+                s0 += select(m0, vs[p], 0.0);
+                s1 += select(m1, vs[p + 1], 0.0);
+                s2 += select(m2, vs[p + 2], 0.0);
+                s3 += select(m3, vs[p + 3], 0.0);
+                c0 += select(m0, 1, 0);
+                c1 += select(m1, 1, 0);
+                c2 += select(m2, 1, 0);
+                c3 += select(m3, 1, 0);
+            }
+            r += 8;
+        }
+    }
+    while r + 4 <= n {
+        let m0 = ks[r] > thresh;
+        let m1 = ks[r + 1] > thresh;
+        let m2 = ks[r + 2] > thresh;
+        let m3 = ks[r + 3] > thresh;
+        s0 += select(m0, vs[r], 0.0);
+        s1 += select(m1, vs[r + 1], 0.0);
+        s2 += select(m2, vs[r + 2], 0.0);
+        s3 += select(m3, vs[r + 3], 0.0);
+        c0 += select(m0, 1, 0);
+        c1 += select(m1, 1, 0);
+        c2 += select(m2, 1, 0);
+        c3 += select(m3, 1, 0);
+        r += 4;
+    }
+    var s = (s0 + s1) + (s2 + s3);
+    var cnt = c0 + c1 + c2 + c3;
+    while r < n {
+        if ks[r] > thresh {
+            s += vs[r];
+            cnt += 1;
+        }
+        r += 1;
+    }
+    return s, cnt;
+}
+
 pure simd fn morsel_filter_sum_f64(f64s: const f64[:], vwords: const u64[:],
                                    kc: const ChunkMeta&, vc: const ChunkMeta&,
-                                   thresh: f64, t_zone: u64) -> f64, i64 {
+                                   thresh: f64, t_zone: u64, use_nta: bool = false) -> f64, i64 {
     if !zone_may_match_gt(kc.zone, t_zone) { return 0.0, 0; }
-    var s: f64 = 0.0;
-    var cnt: i64 = 0;
+    let n = kc.len;
     let k_off = kc.off;
     let v_off = vc.off;
+    if n <= 0 || vc.len < n || k_off < 0 || v_off < 0 || k_off + n > f64s.len || v_off + n > f64s.len {
+        return 0.0, 0;
+    }
+    let ks = f64s[k_off..k_off + n];
+    let vs = f64s[v_off..v_off + n];
     if !kc.has_null && !vc.has_null {
-        var s0: f64 = 0.0; var s1: f64 = 0.0; var s2: f64 = 0.0; var s3: f64 = 0.0;
-        var c0: i64 = 0;   var c1: i64 = 0;   var c2: i64 = 0;   var c3: i64 = 0;
-        var r: i64 = 0;
-        while r + 4 <= kc.len {
-            let m0 = f64s[k_off + r] > thresh;
-            let m1 = f64s[k_off + r + 1] > thresh;
-            let m2 = f64s[k_off + r + 2] > thresh;
-            let m3 = f64s[k_off + r + 3] > thresh;
-            s0 += select(m0, f64s[v_off + r], 0.0);
-            s1 += select(m1, f64s[v_off + r + 1], 0.0);
-            s2 += select(m2, f64s[v_off + r + 2], 0.0);
-            s3 += select(m3, f64s[v_off + r + 3], 0.0);
-            c0 += select(m0, 1, 0);
-            c1 += select(m1, 1, 0);
-            c2 += select(m2, 1, 0);
-            c3 += select(m3, 1, 0);
-            r += 4;
+        if use_nta {
+            return morsel_filter_sum_f64_dense<1>(ks, vs, k_off == v_off, thresh);
         }
-        s = (s0 + s1) + (s2 + s3);
-        cnt = c0 + c1 + c2 + c3;
-        while r < kc.len {
-            if f64s[k_off + r] > thresh {
-                s += f64s[v_off + r];
-                cnt += 1;
-            }
-            r += 1;
-        }
-    } else {
-        for r in 0..kc.len {
-            if valid_at(vwords, kc.valid_off, r) && valid_at(vwords, vc.valid_off, r) &&
-               f64s[k_off + r] > thresh {
-                s += f64s[v_off + r];
-                cnt += 1;
-            }
+        return morsel_filter_sum_f64_dense<0>(ks, vs, k_off == v_off, thresh);
+    }
+    var s: f64 = 0.0;
+    var cnt: i64 = 0;
+    let nn = min(ks.len, vs.len);
+    for r in 0..nn {
+        if valid_at(vwords, kc.valid_off, r) && valid_at(vwords, vc.valid_off, r) && ks[r] > thresh {
+            s += vs[r];
+            cnt += 1;
         }
     }
     return s, cnt;
@@ -2497,10 +2542,14 @@ fn par_filter_sum_f64_inner(f64s: const f64[:], vwords: const u64[:], chunks: co
     var slots: FilterSumSlot[>..] = [];
     slots.resize(nrg, FilterSumSlot {});
     let t_zone = f64_to_zone_u64(thresh);
+    var scanned_rows: i64 = 0;
+    for rg_i in 0..nrg { scanned_rows += chunks[rg_i * ncols + key_col].len; }
+    let scanned_f64 = scanned_rows * (if key_col == val_col { 1 } else { 2 });
+    let use_nta = (vsimd::caps() & COL_CAP_VICTIM_L3) != 0 && scanned_f64 >= COL_NTA_COLD_F64_MIN;
     par for rg_i in 0..nrg {
         let s, c = morsel_filter_sum_f64(f64s, vwords,
                                          chunks[rg_i * ncols + key_col],
-                                         chunks[rg_i * ncols + val_col], thresh, t_zone);
+                                         chunks[rg_i * ncols + val_col], thresh, t_zone, use_nta);
         slots[rg_i].sum = s;
         slots[rg_i].cnt = c;
     }

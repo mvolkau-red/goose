@@ -17,8 +17,10 @@ const RESP_HDR_BYTES:     i64 = 20;
 const EXT_HDR_BYTES:      i64 = 40;     // Stage 45B (`CP-145`): [trace_id:16][span_id:8][min_lsn:u64le][tenant_id:u64le]
 const WIRE_FLAG_LZ4:      u8  = 1;      // Stage 43D: optional LZ4 payload compression for >= 2 KiB values (`0` header bloat!)
 const WIRE_FLAG_EXT:      u8  = 2;      // Stage 45B: optional 40 B causal/tenant extension header (`0 B` when off!)
+const WIRE_FLAG_AEAD:     u8  = 4;      // Stage 54A: optional 1-pass AES-128-GCM payload AEAD (`[nonce:12][ct][tag:16]`, AAD=hdr+ext+key)
 const WIRE_FLAG_MORE:     u8  = 8;      // Stage 45B: multi-frame `>4 MiB` streaming continuation flag
-const WIRE_FLAG_MASK:     u8  = WIRE_FLAG_LZ4 | WIRE_FLAG_EXT | WIRE_FLAG_MORE;
+const WIRE_FLAG_MASK:     u8  = WIRE_FLAG_LZ4 | WIRE_FLAG_EXT | WIRE_FLAG_AEAD | WIRE_FLAG_MORE;
+const WIRE_AEAD_OVERHEAD: i64 = 28;     // 12 B nonce + 16 B GCM tag
 const WIRE_LZ4_MIN_BYTES: i64 = 2048;
 const MAX_WIRE_KEY:       i64 = 65536;
 const MAX_WIRE_VAL:       i64 = 4259916; // 4 MiB + 64 KiB key + 76 B VSR2 header so OP_VSR_MSG carries max VSR2 frames
@@ -198,7 +200,7 @@ fn decode_req_stream_chunks(buf: const u8[:], pos: i64&, op_out: u8&, req_id_out
         let rid = binary::u32le(buf, p + 4);
         let kl = binary::u32le(buf, p + 8) as i64;
         let vl = binary::u32le(buf, p + 12) as i64;
-        if magic != WIRE_MAGIC || (fl & ~WIRE_FLAG_MASK) != 0 || (fl & WIRE_FLAG_LZ4) != 0 { return false; }
+        if magic != WIRE_MAGIC || (fl & ~WIRE_FLAG_MASK) != 0 || (fl & (WIRE_FLAG_LZ4 | WIRE_FLAG_AEAD)) != 0 { return false; }
         if kl < 0 || vl < 0 || kl > MAX_WIRE_KEY || vl > MAX_WIRE_VAL { return false; }
         let ext_sz = if (fl & WIRE_FLAG_EXT) != 0 { EXT_HDR_BYTES } else { 0 };
         let need = REQ_HDR_BYTES + ext_sz + kl + vl;
@@ -269,14 +271,169 @@ fn encode_resp_lz4(status: u8, req_id: u32, lsn: u64, val: const u8[:], out: u8[
 }
 
 fn wire_decompress_lz4(raw: const u8[:], out: u8[>..]&) -> bool {
+    if out.len > 0 { secure_zero(out[..]); }
     out.clear();
     if raw.len < 4 { return false; }
     let orig_len = binary::u32le(raw, 0) as i64;
     if orig_len < 0 || orig_len > MAX_WIRE_VAL { return false; }
     if !lz4::decompress_block(raw[4..], out, orig_len) || out.len != orig_len {
+        if out.len > 0 { secure_zero(out[..]); }
         out.clear();
         return false;
     }
+    return true;
+}
+
+// Stage 54A (`54A-HW-CRYPTO-GOOSE`): 1-pass AES-128-GCM wire framing (`WIRE_FLAG_AEAD = 4`).
+// Payload layout: `[nonce:12][ciphertext][tag:16]`. Request AAD = `[16B REQ_HDR][opt 40B EXT][key]`;
+// Response AAD = `[20B RESP_HDR]`. Opt-in `WIRE_FLAG_LZ4 | WIRE_FLAG_AEAD` compresses before sealing
+// (avoid mixing attacker-controlled input with secrets in the same compressed payload).
+fn wire_aead_prep_lz4(extra_flags: u8, val: const u8[:], comp_tmp: u8[>..]&) -> bool {
+    if (extra_flags & WIRE_FLAG_LZ4) == 0 { return false; }
+    binary::write_u32le(comp_tmp, val.len as! u32);
+    lz4::compress_block(val, comp_tmp);
+    return comp_tmp.len < val.len && comp_tmp.len <= MAX_WIRE_VAL - WIRE_AEAD_OVERHEAD;
+}
+
+// Zero-alloc tail sealer: caller wrote `aad_len` bytes at `out[base..base+aad_len]` inside a pre-sized
+// `out[base..base+aad_len+WIRE_AEAD_OVERHEAD+pt.len]` span; writes `nonce12` + `ct || tag16` in place.
+fn wire_aead_seal_in_place(out: u8[>..]&, base: i64, aad_len: i64, pt: const u8[:],
+                           key16: const u8[:], nonce12: const u8[:]) -> bool {
+    let ct_off = base + aad_len + 12;
+    let tag_off = ct_off + pt.len;
+    copy_from(out[base + aad_len..ct_off], nonce12);
+    let ok = crypto::aes128_gcm_seal_into(key16, nonce12, out[base..base + aad_len],
+                                          out[ct_off..tag_off], pt, out[tag_off..tag_off + 16]);
+    if !ok {
+        secure_zero(out[base..]);
+        out.resize(base, 0);
+        return false;
+    }
+    return true;
+}
+
+fn encode_req_aead_inner(op: u8, extra_flags: u8, req_id: u32, has_ext: bool, ext: const WireExtHdr&,
+                         key: const u8[:], val: const u8[:], key16: const u8[:], nonce12: const u8[:],
+                         out: u8[>..]&) -> bool {
+    if key16.len != 16 || nonce12.len != 12 { return false; }
+    if key.len > MAX_WIRE_KEY || val.len > MAX_WIRE_VAL - WIRE_AEAD_OVERHEAD { return false; }
+    if (extra_flags & (WIRE_FLAG_EXT | WIRE_FLAG_MORE | ~WIRE_FLAG_MASK)) != 0 { return false; }
+    var comp_tmp: u8[>..] = [];
+    defer { if comp_tmp.len > 0 { secure_zero(comp_tmp[..]); } }
+    let use_comp = wire_aead_prep_lz4(extra_flags, val, comp_tmp);
+    let pt: const u8[:] = if use_comp { comp_tmp[..] } else { val };
+    var fl: u8 = WIRE_FLAG_AEAD | (if use_comp { WIRE_FLAG_LZ4 } else { 0 });
+    if has_ext { fl |= WIRE_FLAG_EXT; }
+    let base = out.len;
+    let ext_sz = if has_ext { EXT_HDR_BYTES } else { 0 };
+    let aad_len = REQ_HDR_BYTES + ext_sz + key.len;
+    let wire_vlen = WIRE_AEAD_OVERHEAD + pt.len;
+    out.resize(base + aad_len + wire_vlen, 0);
+    binary::put_u16le(out[..], base + 0, WIRE_MAGIC);
+    out[base + 2] = op;
+    out[base + 3] = fl;
+    binary::put_u32le(out[..], base + 4, req_id);
+    binary::put_u32le(out[..], base + 8, key.len as! u32);
+    binary::put_u32le(out[..], base + 12, wire_vlen as! u32);
+    if has_ext {
+        binary::put_u64le(out[..], base + 16, ext.trace_hi);
+        binary::put_u64le(out[..], base + 24, ext.trace_lo);
+        binary::put_u64le(out[..], base + 32, ext.span_id);
+        binary::put_u64le(out[..], base + 40, ext.min_lsn);
+        binary::put_u64le(out[..], base + 48, ext.tenant_id);
+    }
+    if key.len > 0 { copy_from(out[base + REQ_HDR_BYTES + ext_sz..base + aad_len], key); }
+    return wire_aead_seal_in_place(out, base, aad_len, pt, key16, nonce12);
+}
+
+fn encode_req_aead(op: u8, extra_flags: u8, req_id: u32, key: const u8[:], val: const u8[:],
+                   key16: const u8[:], nonce12: const u8[:], out: u8[>..]&) -> bool {
+    let empty_ext = WireExtHdr {};
+    return encode_req_aead_inner(op, extra_flags, req_id, false, empty_ext, key, val, key16, nonce12, out);
+}
+
+fn encode_req_ext_aead(op: u8, extra_flags: u8, req_id: u32, ext: const WireExtHdr&,
+                       key: const u8[:], val: const u8[:], key16: const u8[:], nonce12: const u8[:],
+                       out: u8[>..]&) -> bool {
+    return encode_req_aead_inner(op, extra_flags, req_id, true, ext, key, val, key16, nonce12, out);
+}
+
+fn encode_resp_aead(status: u8, extra_flags: u8, req_id: u32, lsn: u64, val: const u8[:],
+                    key16: const u8[:], nonce12: const u8[:], out: u8[>..]&) -> bool {
+    if key16.len != 16 || nonce12.len != 12 { return false; }
+    if val.len > MAX_WIRE_VAL - WIRE_AEAD_OVERHEAD { return false; }
+    if (extra_flags & (WIRE_FLAG_EXT | WIRE_FLAG_MORE | ~WIRE_FLAG_MASK)) != 0 { return false; }
+    var comp_tmp: u8[>..] = [];
+    defer { if comp_tmp.len > 0 { secure_zero(comp_tmp[..]); } }
+    let use_comp = wire_aead_prep_lz4(extra_flags, val, comp_tmp);
+    let pt: const u8[:] = if use_comp { comp_tmp[..] } else { val };
+    let fl: u8 = WIRE_FLAG_AEAD | (if use_comp { WIRE_FLAG_LZ4 } else { 0 });
+    let base = out.len;
+    let wire_vlen = WIRE_AEAD_OVERHEAD + pt.len;
+    out.resize(base + RESP_HDR_BYTES + wire_vlen, 0);
+    binary::put_u16le(out[..], base + 0, WIRE_MAGIC);
+    out[base + 2] = status;
+    out[base + 3] = fl;
+    binary::put_u32le(out[..], base + 4, req_id);
+    binary::put_u64le(out[..], base + 8, lsn);
+    binary::put_u32le(out[..], base + 16, wire_vlen as! u32);
+    return wire_aead_seal_in_place(out, base, RESP_HDR_BYTES, pt, key16, nonce12);
+}
+
+// Authenticates & decrypts a `WIRE_FLAG_AEAD` response frame; rejects plaintext downgrade & zeroizes on fail.
+fn decode_resp_val_aead(buf: const u8[:], pos: i64&, key16: const u8[:], status: u8&,
+                        req_id: u32&, lsn: u64&, val_out: u8[>..]&) -> bool {
+    if val_out.len > 0 { secure_zero(val_out[..]); }
+    val_out.clear();
+    if key16.len != 16 || pos < 0 || pos + RESP_HDR_BYTES > buf.len { return false; }
+    var ok_hdr = false;
+    var fl: u8 = 0;
+    var vlen: i64 = 0;
+    var st_t: u8 = 0;
+    var rid_t: u32 = 0;
+    var lsn_t: u64 = 0;
+    match buf[pos..pos + RESP_HDR_BYTES] {
+        #bits(magic: u16le, st: u8, rfl: u8, rid: u32le, rlsn: u64le, vl: u32le) => {
+            if magic == WIRE_MAGIC && (rfl & WIRE_FLAG_AEAD) != 0 &&
+               (rfl & ~(WIRE_FLAG_AEAD | WIRE_FLAG_LZ4)) == 0 {
+                st_t = st;
+                fl = rfl;
+                rid_t = rid;
+                lsn_t = rlsn;
+                vlen = vl;
+                ok_hdr = true;
+            }
+        },
+        _ => {},
+    };
+    if !ok_hdr { return false; }
+    if vlen < WIRE_AEAD_OVERHEAD || vlen > MAX_WIRE_VAL || vlen > buf.len - (pos + RESP_HDR_BYTES) {
+        return false;
+    }
+    let aad = buf[pos..pos + RESP_HDR_BYTES];
+    let voff = pos + RESP_HDR_BYTES;
+    let nonce = buf[voff..voff + 12];
+    let ct_tag = buf[voff + 12..voff + vlen];
+    if (fl & WIRE_FLAG_LZ4) != 0 {
+        var dec_tmp: u8[>..] = [];
+        defer { if dec_tmp.len > 0 { secure_zero(dec_tmp[..]); } }
+        if !crypto::aes128_gcm_open(key16, nonce, aad, ct_tag, dec_tmp) { return false; }
+        if !wire_decompress_lz4(dec_tmp[..], val_out) {
+            if val_out.len > 0 { secure_zero(val_out[..]); }
+            val_out.clear();
+            return false;
+        }
+    } else {
+        if !crypto::aes128_gcm_open(key16, nonce, aad, ct_tag, val_out) {
+            if val_out.len > 0 { secure_zero(val_out[..]); }
+            val_out.clear();
+            return false;
+        }
+    }
+    status = st_t;
+    req_id = rid_t;
+    lsn = lsn_t;
+    pos += RESP_HDR_BYTES + vlen;
     return true;
 }
 
@@ -544,6 +701,78 @@ root struct WireScratch {
     has_immu_key:     bool                     = false,
     immu_witness_id:  u64                      = 1,
     stream_max_deliv: u32                      = 3,
+    // Stage 54A (`54A-HW-CRYPTO-GOOSE`): Optional 1-pass AES-128-GCM wire framing state (`WIRE_FLAG_AEAD = 4`).
+    aead_key:         u8[16]                   = [0; 16],
+    has_aead_key:     bool                     = false,
+    require_aead:     bool                     = false,
+    aead_tx_nonce:    u64                      = 1,
+    aead_tmp:         u8[>..]                  = [],
+}
+
+// Configures a fresh per-session 16-byte AES-128-GCM wire key (resets monotonic `aead_tx_nonce` to 1).
+fn wire_scratch_set_aead_key(sc: WireScratch&, key16: const u8[:], require_aead: bool = false) -> bool {
+    if key16.len != 16 { return false; }
+    copy_from(sc.aead_key[..], key16);
+    sc.has_aead_key = true;
+    sc.require_aead = require_aead;
+    sc.aead_tx_nonce = 1;
+    return true;
+}
+
+fn wire_scratch_zeroize_buffers(sc: WireScratch&) {
+    if sc.aead_tmp.len > 0 { secure_zero(sc.aead_tmp[..]); sc.aead_tmp.clear(); }
+    if sc.lz4_tmp.len > 0 { secure_zero(sc.lz4_tmp[..]); sc.lz4_tmp.clear(); }
+    if sc.val_tmp.len > 0 { secure_zero(sc.val_tmp[..]); sc.val_tmp.clear(); }
+}
+
+fn wire_scratch_zeroize_keys(sc: WireScratch&) {
+    secure_zero(sc.aead_key[..]);
+    wire_scratch_zeroize_buffers(sc);
+    if sc.auth_token.len > 0 { secure_zero(sc.auth_token[..]); sc.auth_token.clear(); }
+    secure_zero(sc.immu_ed_sk[..]);
+    sc.has_aead_key = false;
+    sc.require_aead = false;
+    sc.aead_tx_nonce = 0;
+    sc.authed = false;
+    sc.has_immu_key = false;
+}
+
+// Universal fail-closed AEAD response sealer covering ALL 51+ wire opcodes and error paths:
+// seals the single plaintext frame appended at `tx[tx_mark..]` in place, zeroizes plaintext bytes
+// in `tx` & scratch buffers, and returns `false` (closing connection) on key/nonce exhaustion!
+fn wire_finalize_aead_resp(sc: WireScratch&, tx_mark: i64&, tx: u8[>..]&) -> bool {
+    if tx_mark < 0 { return true; }
+    let m = tx_mark;
+    tx_mark = -1;
+    defer { wire_scratch_zeroize_buffers(sc); }
+    if !sc.has_aead_key || sc.aead_tx_nonce == 0 || m + RESP_HDR_BYTES > tx.len {
+        if m < tx.len { secure_zero(tx[m..]); tx.resize(m, 0); }
+        return false;
+    }
+    let st = tx[m + 2];
+    let rfl = tx[m + 3];
+    let rid = binary::u32le(tx[..], m + 4);
+    let rlsn = binary::u64le(tx[..], m + 8);
+    let vlen = binary::u32le(tx[..], m + 16) as i64;
+    if rfl != 0 || m + RESP_HDR_BYTES + vlen != tx.len {
+        secure_zero(tx[m..]);
+        tx.resize(m, 0);
+        return false;
+    }
+    if sc.aead_tmp.len > 0 { secure_zero(sc.aead_tmp[..]); sc.aead_tmp.clear(); }
+    var out_st = st;
+    if vlen > MAX_WIRE_VAL - WIRE_AEAD_OVERHEAD {
+        out_st = ST_ERR;
+        sc.aead_tmp.append("FRAME_TOO_LARGE");
+    } else if vlen > 0 {
+        sc.aead_tmp.append(tx[m + RESP_HDR_BYTES..tx.len]);
+    }
+    secure_zero(tx[m..]);
+    tx.resize(m, 0);
+    var nonce: u8[12] = ['S', 'R', 'V', 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    binary::put_u64le(nonce[..], 4, sc.aead_tx_nonce);
+    sc.aead_tx_nonce += 1;
+    return encode_resp_aead(out_st, 0, rid, rlsn, sc.aead_tmp[..], sc.aead_key[..], nonce[..], tx);
 }
 
 fn wire_record_ext_trace(log: trace_ir::TraceLog&, op: u8, lsn: u64, eh: const WireExtHdr&, req_id: u32) {
@@ -651,8 +880,12 @@ fn wire_immu_checkpoint_msg(tree_size: u64, lsn: u64, mmr_root: const u8[32]&, s
 fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
                                   rx: const u8[:], tx: u8[>..]&, sc: WireScratch&) -> i64, bool {
     var pos: i64 = 0;
-    sc.val_tmp.clear();
-    sc.lz4_tmp.clear();
+    var pending_aead_tx_mark: i64 = -1;
+    var saw_aead = sc.has_aead_key;
+    wire_scratch_zeroize_buffers(sc);
+    defer {
+        if saw_aead || sc.has_aead_key { wire_scratch_zeroize_buffers(sc); }
+    }
     sc.set_ops.clear();
     sc.set_rids.clear();
     sc.get_koffs.clear();
@@ -660,6 +893,7 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
     sc.get_rids.clear();
     sc.mget_ents.clear();
     while pos + REQ_HDR_BYTES <= rx.len {
+        if !wire_finalize_aead_resp(sc, pending_aead_tx_mark, tx) { return pos, true; }
         var ok_magic = false;
         var op: u8 = 0;
         var fl: u8 = 0;
@@ -699,7 +933,36 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
         let vend = pos + need;
         let raw_key = rx[koff..voff];
         let is_lz4 = (fl & WIRE_FLAG_LZ4) != 0;
+        let is_aead = (fl & WIRE_FLAG_AEAD) != 0;
         let has_ext = (fl & WIRE_FLAG_EXT) != 0;
+        pos += need;
+        if (fl & WIRE_FLAG_MORE) != 0 {
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
+            encode_resp(ST_ERR, req_id, kv.global_lsn, "UNSUPPORTED_MORE", tx);
+            return pos, true;
+        }
+        // Fail-closed AEAD gate & authentication BEFORE EXT side-effects, auth, tenant, or min_lsn oracles!
+        if sc.require_aead && !is_aead && op != OP_PING && op != OP_QUIT && !(op == OP_AUTH && !sc.has_aead_key) {
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
+            encode_resp(ST_ERR, req_id, kv.global_lsn, "AEAD_REQUIRED", tx);
+            continue;
+        }
+        if is_aead {
+            saw_aead = true;
+            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
+            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
+            if sc.aead_tmp.len > 0 { secure_zero(sc.aead_tmp[..]); sc.aead_tmp.clear(); }
+            if !sc.has_aead_key || vlen < WIRE_AEAD_OVERHEAD ||
+               !crypto::aes128_gcm_open(sc.aead_key[..], rx[voff..voff + 12],
+                                        rx[hdr_pos..voff], rx[voff + 12..vend], sc.aead_tmp) {
+                if sc.aead_tmp.len > 0 { secure_zero(sc.aead_tmp[..]); sc.aead_tmp.clear(); }
+                encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_AEAD", tx);
+                return pos, true;
+            }
+            pending_aead_tx_mark = tx.len;
+        }
         var req_tenant: u64 = 0;
         var req_min_lsn: u64 = 0;
         sc.has_ext = false;
@@ -714,13 +977,6 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                     sc.traced_ops += 1;
                 }
             }
-        }
-        pos += need;
-        if (fl & WIRE_FLAG_MORE) != 0 {
-            flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
-            flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
-            encode_resp(ST_ERR, req_id, kv.global_lsn, "UNSUPPORTED_MORE", tx);
-            return pos, true;
         }
         // Fail-closed auth gate BEFORE `is_lz4`, `min_lsn`, `OP_SET`, `OP_GET`, or any other op!
         if sc.auth_token.len > 0 && !sc.authed && op != OP_AUTH && op != OP_PING {
@@ -796,10 +1052,16 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
         }
         let key = if scope_key { sc.tenant_key_tmp[..] } else { raw_key };
         if is_lz4 {
-            if !wire_decompress_lz4(rx[voff..vend], sc.lz4_tmp) {
+            let lz4_ok = if is_aead {
+                wire_decompress_lz4(sc.aead_tmp[..], sc.lz4_tmp)
+            } else {
+                wire_decompress_lz4(rx[voff..vend], sc.lz4_tmp)
+            };
+            if !lz4_ok {
                 flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
                 flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "BAD_LZ4", tx);
+                let _ = wire_finalize_aead_resp(sc, pending_aead_tx_mark, tx);
                 return pos, true;
             }
             if op == OP_SET {
@@ -822,8 +1084,9 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
                 continue;
             }
-            if scope_key {
-                let lsn_t, ok_t = gfork_kv::kv_put(kv, core, dev, s, key, rx[voff..vend]);
+            if scope_key || is_aead {
+                let put_val = if is_aead { sc.aead_tmp[..] } else { rx[voff..vend] };
+                let lsn_t, ok_t = gfork_kv::kv_put(kv, core, dev, s, key, put_val);
                 encode_resp(if ok_t { ST_OK } else { ST_ERR }, req_id, lsn_t, if ok_t { "OK" } else { "ERR" }, tx);
                 continue;
             }
@@ -840,14 +1103,14 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
         if sc.set_ops.len > 0 {
             flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
         }
-        let val = if is_lz4 { sc.lz4_tmp[..] } else { rx[voff..vend] };
+        let val = if is_lz4 { sc.lz4_tmp[..] } else if is_aead { sc.aead_tmp[..] } else { rx[voff..vend] };
         if op == OP_GET {
             if wire_is_reserved_key(raw_key) {
                 flush_wire_get_batch(kv, core, dev, s, rx, sc.get_koffs, sc.get_klens, sc.get_rids, sc.mget_ents, sc.val_tmp, tx);
                 encode_resp(ST_ERR, req_id, kv.global_lsn, "RESERVED_KEY", tx);
                 continue;
             }
-            if scope_key {
+            if scope_key || is_aead {
                 sc.val_tmp.clear();
                 let found, ok = gfork_kv::kv_get(kv, core, dev, s, key, sc.val_tmp);
                 if !ok { encode_resp(ST_ERR, req_id, kv.global_lsn, "IO", tx); }
@@ -2197,11 +2460,13 @@ fn dispatch_wire_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
             encode_resp(ST_OK, req_id, kv.global_lsn, info[..], tx);
         } else if op == OP_QUIT {
             encode_resp(ST_OK, req_id, kv.global_lsn, "BYE", tx);
+            let _ = wire_finalize_aead_resp(sc, pending_aead_tx_mark, tx);
             return pos, true;
         } else {
             encode_resp(ST_ERR, req_id, kv.global_lsn, "UNKNOWN_OP", tx);
         }
     }
+    if !wire_finalize_aead_resp(sc, pending_aead_tx_mark, tx) { return pos, true; }
     if sc.set_ops.len > 0 {
         flush_wire_set_view(kv, core, dev, s, rx, sc.set_ops, sc.set_rids, false, tx);
     }
@@ -3380,6 +3645,7 @@ fn dispatch_auto_pipeline_with<D>(kv: gfork_kv::GforkKV&, core: gfork_core::Gfor
     if rx.len >= 2 && rx[0] == 0x4B && rx[1] == 0x47 {
         return dispatch_wire_pipeline_with(kv, core, dev, s, rx, tx, wsc);
     }
+    if wsc.require_aead { return 0, true; }
     if rx[0] == '*' {
         var rv: i64 = 3;
         let safe_now_ms = max(0, time_ns() / time::NS_PER_MS);

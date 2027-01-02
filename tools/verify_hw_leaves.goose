@@ -8,9 +8,12 @@
 // vacuous SW==SW), verifies bit-exact parity across all 7 accelerated leaves, and persists a
 // canonical `gfork.receipt.v1` receipt in `.gfork/cas`.
 
-import std, os, proc, vsimd, blake3, crypto, ct_sort, zstd, gzip, gfork_columns, cas, json, prof, cli, tla.tla_text;
+import std, os, proc, binary, vsimd, blake3, crypto, ct_sort, zstd, gzip, gfork_columns, cas, json, prof, cli, tla.tla_text;
 import gfork_opt;
 #import checks;
+
+const CAP_AES: u64 = 1 << 13;
+const CAP_SHA: u64 = 1 << 14;
 
 // `CP-202` Law 1 + `53A-VERIF-SOUNDNESS` non-vacuous `#hot` & `@verify::shadow` kernels!
 #hot
@@ -163,17 +166,55 @@ fn leaf_crypto(acc: u8[>..]&) {
     let aad = "gfork.hw.leaf.v1";
     var ct: u8[>..] = [];
     var pt: u8[>..] = [];
+    var hex_a: u8[>..] = [];
+    var hex_b: u8[>..] = [];
+    var ctr_dst: u8[>..] = [];
     for si in 0..SIZES.len {
         fill_det_bytes(buf, SIZES[si], 0x3003 + (si as! u64) * 71);
         let h = blake3::hash(buf[..]);
         acc.append(h[..]);
+        // SHA-256 (SHA-NI vs FIPS 180-4 SW) + Skovoroda hex parity
+        let sh = crypto::sha256(buf[..]);
+        acc.append(sh[..]);
+        if buf.len > 1 {
+            let shm = crypto::sha256(buf[1..]);
+            acc.append(shm[..]);
+        }
+        hex_a.clear(); hex_b.clear();
+        crypto::to_hex(sh[..], hex_a);
+        binary::append_hex(hex_b, sh[..]);
+        assert(hex_a[..] == hex_b[..]);
+        acc.append(hex_a[..]);
+        // Keyed AES-NI hash64 (aligned + misaligned)
+        append_u64_le(acc, crypto::aes_hash64(buf[..], 0x0123456789abcdef, 0xfedcba9876543210));
+        if buf.len > 3 {
+            append_u64_le(acc, crypto::aes_hash64(buf[3..], 0x1111222233334444, 0x5555666677778888));
+        }
+        // ChaCha20-Poly1305 AEAD
         ct.clear(); pt.clear();
         assert(crypto::chacha20_poly1305_seal(key[..], nonce[..], aad, buf[..], ct));
         assert(crypto::chacha20_poly1305_open(key[..], nonce[..], aad, ct[..], pt));
         assert(pt.len == buf.len);
         for k in 0..pt.len { assert(pt[k] == buf[k]); }
         acc.append(ct[ct.len - 16..]);
+        // 1-pass NT AES-128-GCM AEAD (4-way Karatsuba PCLMULQDQ + AES-NI vs SW)
+        ct.clear(); pt.clear();
+        assert(crypto::aes128_gcm_seal(key[..16], nonce[..], aad, buf[..], ct));
+        assert(crypto::aes128_gcm_open(key[..16], nonce[..], aad, ct[..], pt));
+        assert(pt.len == buf.len);
+        for k in 0..pt.len { assert(pt[k] == buf[k]); }
+        acc.append(ct[ct.len - 16..]);
+        // Triple-fused AES-128-CTR + CRC32C
+        ctr_dst.resize(buf.len, 0);
+        let ctr_crc, ctr_ok = crypto::aes128_ctr_nt_crc32c(key[..16], nonce[..], 2, 0x12345678, ctr_dst[..], buf[..]);
+        assert(ctr_ok);
+        append_u64_le(acc, ctr_crc);
     }
+    // UTF-8 SIMD leaf (`gs_valid_utf8`) parity + linkage guarantee for C-leaf `.text` pin
+    let utf_ok = valid_utf8("Gfork UTF-8 \xc3\xa9 \xe2\x9c\x93 \xf0\x9f\xa6\x86 0123456789abcdef0123456789abcdef");
+    let utf_bad = valid_utf8("\xc0\xaf invalid overlong utf8 0123456789abcdef0123456789abcdef");
+    assert(utf_ok && !utf_bad);
+    append_u64_le(acc, if utf_ok { 1 } else { 0 });
 }
 
 fn leaf_zstd(acc: u8[>..]&) {
@@ -219,6 +260,11 @@ fn leaf_gzip(acc: u8[>..]&) {
     }
 }
 
+#noinline
+pure simd fn leaf_vsimd_fma_kernel(a: vsimd::f32x8, b: vsimd::f32x8, c: vsimd::f32x8) -> vsimd::f32x8 {
+    return vsimd::fma_f32x8(a, b, c);
+}
+
 fn leaf_vsimd(acc: u8[>..]&) {
     acc.clear();
     let a = vsimd::f32x8 { v: [1.0, -2.5, 3.25, 0.5, -0.75, 4.0, 2.0, -1.5] };
@@ -226,7 +272,7 @@ fn leaf_vsimd(acc: u8[>..]&) {
     let c = vsimd::f32x8 { v: [0.25, 0.5, 0.75, 1.0, -0.5, 0.125, -1.0, 0.0] };
     let mn = vsimd::min_f32x8(a, b);
     let mx = vsimd::max_f32x8(a, b);
-    let fm = vsimd::fma_f32x8(a, b, c);
+    let fm = leaf_vsimd_fma_kernel(a, b, c);
     acc.append(bytes_of(mn.v[..]));
     acc.append(bytes_of(mx.v[..]));
     for i in 0..8 {
@@ -426,6 +472,335 @@ fn verify_ab_outputs(hw_out: const u8[:], sw_out: const u8[:], require_hw: bool,
 
 fn find_goose_bin(out: u8[>..]&) { resolve_goose_bin(out); }
 
+// Stage 54A (`54A-HW-CRYPTO-GOOSE`): ISA Mnemonic Audit & `simdutf#1232` C-Leaf `.text` Pinning.
+// Parses `llvm-objdump -d --no-show-raw-insn -M intel` (identical format to `goose asm`) in one pass:
+//   1. Audits hardware ISA mnemonics (`crc32`, `vpshufb`, `vpadd`, `sha256`, `aesenc`, `vfmadd`)
+//   2. Normalizes instruction mnemonics (address/layout-invariant, skipping nop/int3/ud2/endbr64) for
+//      C-runtime leaves (`gs_valid_utf8`, `gs_sha256`, `gs_aes_gcm`), sorts matched symbols deterministically,
+//      and hashes each leaf family with BLAKE3 into `gfork.receipt.v1` to catch silent C-leaf drift!
+struct IsaDisasmAudit {
+    n_crc32:         i64 = 0,
+    n_vpshufb:       i64 = 0,
+    n_vpadd:         i64 = 0,
+    n_sha256:        i64 = 0,
+    n_aesenc:        i64 = 0,
+    n_vfmadd:        i64 = 0,
+    utf8_syms:       i64 = 0,
+    sha_syms:        i64 = 0,
+    aes_gcm_syms:    i64 = 0,
+    pin_valid_utf8:  u8[64] = [0; 64],
+    pin_sha256:      u8[64] = [0; 64],
+    pin_aes_gcm:     u8[64] = [0; 64],
+}
+
+struct SymMnemonicBlock {
+    family:   i32 = 0, // 1=gs_valid_utf8, 2=gs_sha256, 3=gs_aes_gcm
+    name_off: i64 = 0,
+    name_len: i64 = 0,
+    mn_off:   i64 = 0,
+    mn_len:   i64 = 0,
+    n_insn:   i64 = 0,
+}
+
+pure fn ascii_lower_byte(b: u8) -> u8 {
+    return if b >= 'A' && b <= 'Z' { b + 32 } else { b };
+}
+
+pure fn is_hex_digit_b(b: u8) -> bool {
+    return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+}
+
+pure fn pin_slice(p: const u8[64]&) -> const u8[:] {
+    return if p[0] == 0 { "" } else { p[..] };
+}
+
+fn append_isa_and_pins_json(dst: u8[>..]&, isa_ok: bool, rep: const IsaDisasmAudit&, tool: const u8[:]) {
+    format(dst, ",\"isa_ok\":", if isa_ok { "true" } else { "false" },
+           ",\"disasm_tool\":");
+    json::format_string(dst, tool);
+    format(dst, ",\"isa_audit\":{\"crc32\":", rep.n_crc32,
+           ",\"vpshufb\":", rep.n_vpshufb,
+           ",\"vpadd\":", rep.n_vpadd,
+           ",\"sha256\":", rep.n_sha256,
+           ",\"aesenc\":", rep.n_aesenc,
+           ",\"vfmadd\":", rep.n_vfmadd,
+           "},\"c_leaf_pins\":{\"gs_valid_utf8\":");
+    json::format_string(dst, pin_slice(rep.pin_valid_utf8));
+    dst.append(",\"gs_sha256\":");
+    json::format_string(dst, pin_slice(rep.pin_sha256));
+    dst.append(",\"gs_aes_gcm\":");
+    json::format_string(dst, pin_slice(rep.pin_aes_gcm));
+    dst.push('}');
+}
+
+fn parse_sym_header(ln: const u8[:], sym_out: u8[>..]&) -> bool {
+    sym_out.clear();
+    var end = ln.len;
+    while end > 0 && (ln[end - 1] == ' ' || ln[end - 1] == '\t') { end -= 1; }
+    if end < 4 || ln[end - 1] != ':' || ln[end - 2] != '>' { return false; }
+    var lt: i64 = -1;
+    for i in 0..end {
+        if ln[i] == '<' { lt = i; break; }
+    }
+    if lt <= 0 || lt + 1 >= end - 2 { return false; }
+    // Verify `<hex_addr> <sym>:` prefix (rejects arbitrary lines ending in `>:`).
+    var has_hex = false;
+    var has_ws = false;
+    for i in 0..lt {
+        let c = ln[i];
+        if c == ' ' || c == '\t' { has_ws = true; continue; }
+        if has_ws || !is_hex_digit_b(c) { return false; }
+        has_hex = true;
+    }
+    if !has_hex || !has_ws { return false; }
+    var s = lt + 1;
+    let e = end - 2;
+    if e - s > 1 && ln[s] == '_' && starts_with(ln[s + 1..e], "gs_") { s += 1; }
+    if s >= e { return false; }
+    // Reject PLT/offset pseudo-headers (`<sym@plt>:`, `<sym-0x30>:`, `<sym+0x10>:`).
+    for i in s..e {
+        let c = ln[i];
+        if c == '@' || c == '+' || c == '-' { return false; }
+    }
+    sym_out.append(ln[s..e]);
+    return true;
+}
+
+pure fn is_x86_prefix_tok(tok: const u8[:]) -> bool {
+    return tok == "data16" || tok == "addr32" || tok == "cs" || tok == "ds" ||
+           tok == "es" || tok == "fs" || tok == "gs" || tok == "ss" ||
+           tok == "bnd" || tok == "notrack" || tok == "rex" || tok == "rex.w" ||
+           tok == "rex64" || tok == "rep" || tok == "repe" || tok == "repz" ||
+           tok == "repne" || tok == "repnz" || tok == "lock" || tok == "xacquire" ||
+           tok == "xrelease";
+}
+
+fn parse_insn_mnemonic(ln: const u8[:], mn_out: u8[>..]&) -> bool {
+    mn_out.clear();
+    var colon: i64 = -1;
+    for i in 0..ln.len {
+        if ln[i] == ':' { colon = i; break; }
+    }
+    if colon <= 0 || colon + 1 >= ln.len { return false; }
+    // Require whitespace after `:` so Win32 drive headers (`e:\...exe:`) never parse as hex addrs!
+    if ln[colon + 1] != ' ' && ln[colon + 1] != '\t' { return false; }
+    var has_hex = false;
+    for i in 0..colon {
+        let c = ln[i];
+        if c == ' ' || c == '\t' { continue; }
+        if !is_hex_digit_b(c) { return false; }
+        has_hex = true;
+    }
+    if !has_hex { return false; }
+    var p = colon + 1;
+    // Skip GNU/LLVM x86 instruction prefixes (`cs nop`, `data16 cs nop`, `notrack jmp`, `rep ret`, `lock ...`).
+    for _ in 0..6 {
+        while p < ln.len && (ln[p] == ' ' || ln[p] == '\t') { p += 1; }
+        if p >= ln.len || ln[p] == ';' || ln[p] == '.' || ln[p] == '#' { return false; }
+        var e = p;
+        mn_out.clear();
+        while e < ln.len && ln[e] != ' ' && ln[e] != '\t' && ln[e] != ';' && ln[e] != '#' {
+            mn_out.push(ascii_lower_byte(ln[e]));
+            e += 1;
+        }
+        if mn_out.len == 0 { return false; }
+        if !is_x86_prefix_tok(mn_out[..]) { return true; }
+        p = e;
+    }
+    return mn_out.len > 0 && !is_x86_prefix_tok(mn_out[..]);
+}
+
+pure fn c_leaf_family(sym: const u8[:]) -> i32 {
+    if starts_with(sym, "gs_valid_utf8") { return 1; }
+    if starts_with(sym, "gs_sha256_blocks") { return 2; }
+    if starts_with(sym, "gs_aes128_gcm") { return 3; }
+    return 0;
+}
+
+pure fn is_pad_mnemonic(mn: const u8[:]) -> bool {
+    return mn == "nop" || mn == "int3" || mn == "ud2" || mn == "endbr64" || mn == "endbr32" || mn == "nopl" || mn == "nopw";
+}
+
+fn pin_family_blocks(blocks: const SymMnemonicBlock[:], name_pool: const u8[:], mn_pool: const u8[:],
+                     fam: i32, pin_out: u8[64]&) -> i64 {
+    for i in 0..64 { pin_out[i] = 0; }
+    var idx: i64[>..] = [];
+    for i in 0..blocks.len {
+        if blocks[i].family == fam && blocks[i].n_insn > 0 {
+            idx.push(i);
+        }
+    }
+    if idx.len == 0 { return 0; }
+    // Deterministic symbol-name order so link order never perturbs the C-leaf BLAKE3 pin.
+    for i in 1..idx.len {
+        let key_idx = idx[i];
+        let kb = blocks[key_idx];
+        let kname = name_pool[kb.name_off..kb.name_off + kb.name_len];
+        var j = i - 1;
+        while j >= 0 {
+            let jb = blocks[idx[j]];
+            let jname = name_pool[jb.name_off..jb.name_off + jb.name_len];
+            if compare(jname, kname) <= 0 { break; }
+            idx[j + 1] = idx[j];
+            j -= 1;
+        }
+        idx[j + 1] = key_idx;
+    }
+    var buf: u8[>..] = [];
+    for k in 0..idx.len {
+        let b = blocks[idx[k]];
+        buf.append(name_pool[b.name_off..b.name_off + b.name_len]);
+        buf.push(':');
+        buf.append(mn_pool[b.mn_off..b.mn_off + b.mn_len]);
+        buf.push('\n');
+    }
+    var hex: u8[>..] = [];
+    digest_hex(buf[..], hex);
+    if hex.len == 64 { copy_from(pin_out[..], hex[..]); }
+    return idx.len;
+}
+
+fn analyze_disasm_isa_and_pins(disasm: const u8[:], hw_caps: u64, is_x86: bool,
+                               rep: IsaDisasmAudit&, detail_out: u8[>..]&) -> bool {
+    rep = IsaDisasmAudit {};
+    detail_out.clear();
+    var blocks: SymMnemonicBlock[>..] = [];
+    var name_pool: u8[>..] = [];
+    var mn_pool: u8[>..] = [];
+    var cur_idx: i64 = -1;
+    var sym_tmp: u8[>..] = [];
+    var mn_tmp: u8[>..] = [];
+    each_split(disasm, '\n') { raw =>
+        let ln = if raw.len > 0 && raw[raw.len - 1] == '\r' { raw[..raw.len - 1] } else { raw };
+        if ln.len == 0 {
+            cur_idx = -1;
+        } else if parse_sym_header(ln, sym_tmp) {
+            let fam = c_leaf_family(sym_tmp[..]);
+            if fam > 0 {
+                let noff = name_pool.len;
+                name_pool.append(sym_tmp[..]);
+                let moff = mn_pool.len;
+                blocks.push(SymMnemonicBlock {
+                    family: fam,
+                    name_off: noff,
+                    name_len: sym_tmp.len,
+                    mn_off: moff,
+                    mn_len: 0,
+                    n_insn: 0,
+                });
+                cur_idx = blocks.len - 1;
+            } else {
+                cur_idx = -1;
+            }
+        } else if parse_insn_mnemonic(ln, mn_tmp) {
+            let mn = mn_tmp[..];
+            if starts_with(mn, "crc32") { rep.n_crc32 += 1; }
+            if mn == "vpshufb" { rep.n_vpshufb += 1; }
+            if starts_with(mn, "vpadd") { rep.n_vpadd += 1; }
+            if starts_with(mn, "sha256") { rep.n_sha256 += 1; }
+            if mn == "aesenc" || mn == "vaesenc" { rep.n_aesenc += 1; }
+            if starts_with(mn, "vfmadd") || starts_with(mn, "fmadd") { rep.n_vfmadd += 1; }
+            if cur_idx >= 0 && !is_pad_mnemonic(mn) {
+                if blocks[cur_idx].n_insn > 0 { mn_pool.push(','); blocks[cur_idx].mn_len += 1; }
+                mn_pool.append(mn);
+                blocks[cur_idx].mn_len += mn.len;
+                blocks[cur_idx].n_insn += 1;
+            }
+        }
+    };
+    rep.utf8_syms = pin_family_blocks(blocks[..], name_pool[..], mn_pool[..], 1, rep.pin_valid_utf8);
+    rep.sha_syms = pin_family_blocks(blocks[..], name_pool[..], mn_pool[..], 2, rep.pin_sha256);
+    rep.aes_gcm_syms = pin_family_blocks(blocks[..], name_pool[..], mn_pool[..], 3, rep.pin_aes_gcm);
+    var ok = true;
+    if rep.utf8_syms == 0 { ok = false; detail_out.append("missing_c_leaf:gs_valid_utf8; "); }
+    if rep.sha_syms == 0 { ok = false; detail_out.append("missing_c_leaf:gs_sha256; "); }
+    if rep.aes_gcm_syms == 0 { ok = false; detail_out.append("missing_c_leaf:gs_aes_gcm; "); }
+    if is_x86 {
+        if (hw_caps & vsimd::CAP_SSE42) != 0 && rep.n_crc32 == 0 { ok = false; detail_out.append("missing_isa:crc32; "); }
+        if (hw_caps & vsimd::CAP_AVX2) != 0 && rep.n_vpshufb == 0 { ok = false; detail_out.append("missing_isa:vpshufb; "); }
+        if (hw_caps & vsimd::CAP_AVX2) != 0 && rep.n_vpadd == 0 { ok = false; detail_out.append("missing_isa:vpadd; "); }
+        if rep.n_sha256 == 0 { ok = false; detail_out.append("missing_isa:sha256; "); }
+        if rep.n_aesenc == 0 { ok = false; detail_out.append("missing_isa:aesenc; "); }
+        if (hw_caps & vsimd::CAP_FMA) != 0 && rep.n_vfmadd == 0 { ok = false; detail_out.append("missing_isa:vfmadd; "); }
+    }
+    return ok;
+}
+
+fn verify_expected_pins(rep: const IsaDisasmAudit&, exp_utf8: const u8[:], exp_sha: const u8[:],
+                        exp_aes: const u8[:], detail_out: u8[>..]&) -> bool {
+    var ok = true;
+    if exp_utf8.len > 0 && pin_slice(rep.pin_valid_utf8) != exp_utf8 { ok = false; detail_out.append("c_leaf_drift:gs_valid_utf8; "); }
+    if exp_sha.len > 0 && pin_slice(rep.pin_sha256) != exp_sha { ok = false; detail_out.append("c_leaf_drift:gs_sha256; "); }
+    if exp_aes.len > 0 && pin_slice(rep.pin_aes_gcm) != exp_aes { ok = false; detail_out.append("c_leaf_drift:gs_aes_gcm; "); }
+    return ok;
+}
+
+pure fn is_pin_hex64(s: const u8[:]) -> bool {
+    if s.len == 0 { return true; }
+    if s.len != 64 { return false; }
+    for b in s {
+        if !is_hex_digit_b(b) { return false; }
+    }
+    return true;
+}
+
+fn parse_expect_pins_arg(spec: const u8[:], u_out: u8[>..]&, s_out: u8[>..]&, a_out: u8[>..]&) -> bool {
+    u_out.clear(); s_out.clear(); a_out.clear();
+    var c1: i64 = -1;
+    var c2: i64 = -1;
+    for i in 0..spec.len {
+        if spec[i] == ',' {
+            if c1 < 0 { c1 = i; } else if c2 < 0 { c2 = i; } else { return false; }
+        }
+    }
+    if c1 < 0 || c2 < 0 { return false; }
+    u_out.append(spec[0..c1]);
+    s_out.append(spec[c1 + 1..c2]);
+    a_out.append(spec[c2 + 1..]);
+    if u_out.len + s_out.len + a_out.len == 0 { return false; }
+    return is_pin_hex64(u_out[..]) && is_pin_hex64(s_out[..]) && is_pin_hex64(a_out[..]);
+}
+
+fn run_mid_isa_sweep(sb: const u8[:], sw_out: const u8[:], env_spec: const u8[:],
+                     cap_mask: u64, label: const u8[:], mm: u8[>..]&) -> bool {
+    let r_mid = proc::run([sb, "--child"], "", env_spec);
+    var mm_mid: u8[>..] = [];
+    var ok_mid = false;
+    if r_mid.code == 0 {
+        let m_ok, mid_caps, _, _ = verify_ab_outputs(r_mid.out[..], sw_out, false, mm_mid);
+        ok_mid = m_ok && (mid_caps & cap_mask) == 0;
+        if m_ok && (mid_caps & cap_mask) != 0 { mm_mid.append("cap_not_disabled"); }
+    } else {
+        format(mm_mid, "rc=", r_mid.code);
+    }
+    if !ok_mid {
+        if mm.len > 0 { mm.append("; "); }
+        format(mm, "mid_isa_", label, "_mismatch:", mm_mid[..]);
+    }
+    return ok_mid;
+}
+
+fn disassemble_bin(bin_path: const u8[:], is_x86: bool, disasm_out: u8[>..]&, tool_out: u8[>..]&) -> bool {
+    disasm_out.clear();
+    tool_out.clear();
+    let tools: (const u8[:])[2] = ["llvm-objdump", "objdump"];
+    for t in tools {
+        let probe = proc::run([t, "--version"]);
+        if probe.code != 0 { continue; }
+        let dr = if is_x86 {
+            proc::run([t, "-d", "--no-show-raw-insn", "-M", "intel", bin_path])
+        } else {
+            proc::run([t, "-d", "--no-show-raw-insn", bin_path])
+        };
+        if dr.code == 0 && dr.out.len > 0 {
+            tool_out.append(t);
+            disasm_out.append(dr.out[..]);
+            return true;
+        }
+    }
+    return false;
+}
+
 fn scaling_linear_work(n: i64) -> u64 {
     var acc: u64 = 0x9E3779B97F4A7C15;
     for i in 0..n { acc = (acc ^ (i as! u64)) * 0x100000001B3; }
@@ -488,12 +863,16 @@ fn main() {
     var no_cache = false;
     var self_bin: u8[>..] = [];
     var cas_dir: u8[>..] = [];
+    var exp_u: u8[>..] = [];
+    var exp_s: u8[>..] = [];
+    var exp_a: u8[>..] = [];
+    var has_exp_pins = false;
     var i: i64 = 1;
     while i < av.len {
         let a = av[i];
         let cf = cli::parse_common_flag(a);
         if cf == cli::CommonFlag.Help {
-            print("Usage: verify_hw_leaves [--self-bin <exe>] [--cas-dir <dir>] [--no-cache] [--format=text|json|agent|--json] [--self-test]\n");
+            print("Usage: verify_hw_leaves [--self-bin <exe>] [--cas-dir <dir>] [--expect-pins <u,s,a>] [--no-cache] [--format=text|json|agent|--json] [--self-test]\n");
             return;
         }
         if a == "--child" { is_child = true; i += 1; continue; }
@@ -511,6 +890,18 @@ fn main() {
             cas_dir.clear(); cas_dir.append(av[i + 1]); i += 2; continue;
         }
         if starts_with(a, "--cas-dir=") { cas_dir.clear(); cas_dir.append(a[10..]); i += 1; continue; }
+        if a == "--expect-pins" {
+            if i + 1 >= av.len || !parse_expect_pins_arg(av[i + 1], exp_u, exp_s, exp_a) {
+                eprint("verify_hw_leaves: --expect-pins requires <utf8_hex64>,<sha_hex64>,<aes_hex64>"); exit(2);
+            }
+            has_exp_pins = true; i += 2; continue;
+        }
+        if starts_with(a, "--expect-pins=") {
+            if !parse_expect_pins_arg(a[14..], exp_u, exp_s, exp_a) {
+                eprint("verify_hw_leaves: --expect-pins requires <utf8_hex64>,<sha_hex64>,<aes_hex64>"); exit(2);
+            }
+            has_exp_pins = true; i += 1; continue;
+        }
         if starts_with(a, "-") {
             eprint("verify_hw_leaves: unknown option: ", a);
             exit(2);
@@ -549,20 +940,69 @@ fn main() {
         assert(leaf_ct_dudect_ok());
         var hw_pmu_ok = false;
         assert(run_4law_self_audits(hw_pmu_ok));
+        // `54A-HW-CRYPTO-GOOSE`: Planted fault tests for ISA mnemonic audit & `simdutf#1232` C-leaf `.text` pins!
+        let syn_a = "e:\\Dev\\goose\\bin.exe:\tfile format coff-x86-64\n\n00001000 <gs_valid_utf8>:\n  1000:\tvpshufb\tymm0, ymm1, ymm2\n  1005:\tvpaddb\tymm0, ymm0, ymm3\n  100a:\tnop\n  100b:\tnotrack jmp\trax\n\n00002000 <gs_sha256_blocks_shani>:\n  2000:\tsha256rnds2\txmm0, xmm1, xmm0\n  2006:\tsha256msg1\txmm2, xmm3\n\n00003000 <gs_aes128_gcm_seal_nt_bytes>:\n  3000:\taesenc\txmm0, xmm1\n  3005:\tcrc32\teax, r8d\n  300a:\tvfmadd213ps\tymm0, ymm1, ymm2\n";
+        let syn_b = "00009000 <gs_aes128_gcm_seal_nt_bytes>:  \n  9000:\taesenc\txmm0, xmm1\n  9005:\tcrc32\teax, r8d\n  900a:\tvfmadd213ps\tymm0, ymm1, ymm2\n\n00008000 <gs_sha256_blocks_shani>:\n  8000:\tsha256rnds2\txmm0, xmm1, xmm0\n  8006:\tsha256msg1\txmm2, xmm3\n  800c:\tdata16 cs nop\tWORD PTR [rax+rax*1+0x0]\n\n00007000 <gs_valid_utf8>:\n  7000:\tvpshufb\tymm0, ymm1, ymm2\n  7005:\tvpaddb\tymm0, ymm0, ymm3\n  700a:\tcs nop\tWORD PTR [rax+rax*1+0x0]\n  700f:\tjmp\trax\n\n00007500 <gs_valid_utf8-0x30>:\n  7500:\tadd\teax, 1\n\n00007600 <gs_valid_utf8@plt>:\n  7600:\tjmp\tQWORD PTR [rip+0x0]\n";
+        let syn_drift = "00001000 <gs_valid_utf8>:\n  1000:\tvpshufb\tymm0, ymm1, ymm2\n  1005:\tvpaddq\tymm0, ymm0, ymm3\n  100b:\tjmp\trax\n\n00002000 <gs_sha256_blocks_shani>:\n  2000:\tsha256rnds2\txmm0, xmm1, xmm0\n  2006:\tsha256msg1\txmm2, xmm3\n\n00003000 <gs_aes128_gcm_seal_nt_bytes>:\n  3000:\taesenc\txmm0, xmm1\n  3005:\tcrc32\teax, r8d\n  300a:\tvfmadd213ps\tymm0, ymm1, ymm2\n";
+        let syn_no_sha = "00001000 <gs_valid_utf8>:\n  1000:\tvpshufb\tymm0, ymm1, ymm2\n  1005:\tvpaddb\tymm0, ymm0, ymm3\n\n00002000 <gs_sha256_blocks_sw>:\n  2000:\tadd\teax, ebx\n\n00003000 <gs_aes128_gcm_seal_nt_bytes>:\n  3000:\taesenc\txmm0, xmm1\n  3005:\tcrc32\teax, r8d\n  300a:\tvfmadd213ps\tymm0, ymm1, ymm2\n";
+        let syn_sse_only = "00001000 <gs_valid_utf8>:\n  1000:\tpshufb\txmm0, xmm1\n  1005:\tpaddb\txmm0, xmm2\n\n00002000 <gs_sha256_blocks_shani>:\n  2000:\tsha256rnds2\txmm0, xmm1, xmm0\n\n00003000 <gs_aes128_gcm_seal_nt_bytes>:\n  3000:\taesenc\txmm0, xmm1\n  3005:\tcrc32\teax, r8d\n  300a:\tvfmadd213ps\tymm0, ymm1, ymm2\n";
+        let syn_miss_leaf = "00001000 <gs_valid_utf8>:\n  1000:\tvpshufb\tymm0, ymm1, ymm2\n  1005:\tvpaddb\tymm0, ymm0, ymm3\n\n00003000 <gs_aes128_gcm_seal_nt_bytes>:\n  3000:\taesenc\txmm0, xmm1\n  3005:\tcrc32\teax, r8d\n  300a:\tvfmadd213ps\tymm0, ymm1, ymm2\n  3010:\tsha256rnds2\txmm0, xmm1, xmm0\n";
+        let full_caps: u64 = vsimd::CAP_SSE42 | vsimd::CAP_AVX2 | vsimd::CAP_FMA | CAP_AES | CAP_SHA;
+        var ra = IsaDisasmAudit {};
+        var rb = IsaDisasmAudit {};
+        var rd = IsaDisasmAudit {};
+        var dm: u8[>..] = [];
+        assert(analyze_disasm_isa_and_pins(syn_a, full_caps, true, ra, dm));
+        assert(analyze_disasm_isa_and_pins(syn_b, full_caps, true, rb, dm));
+        assert(pin_slice(ra.pin_valid_utf8) == pin_slice(rb.pin_valid_utf8) && pin_slice(ra.pin_valid_utf8).len == 64);
+        assert(pin_slice(ra.pin_sha256) == pin_slice(rb.pin_sha256) && pin_slice(ra.pin_sha256).len == 64);
+        assert(pin_slice(ra.pin_aes_gcm) == pin_slice(rb.pin_aes_gcm) && pin_slice(ra.pin_aes_gcm).len == 64);
+        assert(verify_expected_pins(rb, pin_slice(ra.pin_valid_utf8), pin_slice(ra.pin_sha256), pin_slice(ra.pin_aes_gcm), dm));
+        assert(analyze_disasm_isa_and_pins(syn_drift, full_caps, true, rd, dm));
+        assert(pin_slice(rd.pin_valid_utf8) != pin_slice(ra.pin_valid_utf8));
+        assert(!verify_expected_pins(rd, pin_slice(ra.pin_valid_utf8), pin_slice(ra.pin_sha256), pin_slice(ra.pin_aes_gcm), dm));
+        assert(!analyze_disasm_isa_and_pins(syn_no_sha, full_caps, true, rd, dm));
+        assert(!analyze_disasm_isa_and_pins(syn_sse_only, full_caps, true, rd, dm));
+        assert(rd.n_vpshufb == 0 && rd.n_vpadd == 0);
+        assert(!analyze_disasm_isa_and_pins(syn_miss_leaf, full_caps, true, rd, dm));
+        // Direct parser & `--expect-pins` negative controls (Win32 drive-letter header & all-empty/malformed pins)
+        var mn_chk: u8[>..] = [];
+        assert(!parse_insn_mnemonic("e:\\Dev\\goose\\bin.exe:\tfile format coff-x86-64", mn_chk));
+        assert(!parse_insn_mnemonic("e:\\sha256\\x.exe:\tfile format coff-x86-64", mn_chk));
+        var pu: u8[>..] = []; var ps: u8[>..] = []; var pa: u8[>..] = [];
+        assert(!parse_expect_pins_arg(",,", pu, ps, pa));
+        assert(!parse_expect_pins_arg("abc,def", pu, ps, pa));
+        var bad_nonhex: u8[>..] = [];
+        for _ in 0..64 { bad_nonhex.push('z'); }
+        bad_nonhex.append(",,");
+        assert(!parse_expect_pins_arg(bad_nonhex[..], pu, ps, pa));
+        var good_pins: u8[>..] = [];
+        format(good_pins, pin_slice(ra.pin_valid_utf8), ",,", pin_slice(ra.pin_aes_gcm));
+        assert(parse_expect_pins_arg(good_pins[..], pu, ps, pa) && pu[..] == pin_slice(ra.pin_valid_utf8) && ps.len == 0 && pa[..] == pin_slice(ra.pin_aes_gcm));
+        // Failed/empty audit MUST serialize as valid NUL-free JSON!
+        var empty_json: u8[>..] = [];
+        let empty_rep = IsaDisasmAudit {};
+        empty_json.append("{\"ok\":false");
+        append_isa_and_pins_json(empty_json, false, empty_rep, "");
+        empty_json.push('}');
+        var ej_nodes: json::Node[>..] = [];
+        var ej_dec: u8[>..] = [];
+        let _, ej_err = json::parse(empty_json[..], ej_nodes, ej_dec);
+        assert(ej_err.len == 0);
         if as_json {
             print("{\"schema\":\"gfork.hw_leaves.v1\",\"self_test\":true,\"ok\":true,\"hw_pmu_ok\":",
                   if hw_pmu_ok { "true" } else { "false" }, "}");
         } else {
-            print("verify_hw_leaves --self-test: PASS (6/6 planted faults rejected, 8 leaves + dudect CT + 4-Law PMU scaling gate, hw_pmu_ok=",
+            print("verify_hw_leaves --self-test: PASS (11/11 planted faults rejected, 8 leaves + ISA/C-leaf pins + dudect CT + 4-Law PMU scaling gate, hw_pmu_ok=",
                   hw_pmu_ok, ")");
         }
         return;
     }
 
-    // `53A-VERIF-FLOW-PERF` + `53C-VERIF-CI-DOGFOOD`: Sound CAS short-circuit keyed on compiler binary + all leaf/support sources + OS/arch + live `vsimd::caps()`!
+    // `53A-VERIF-FLOW-PERF` + `53C-VERIF-CI-DOGFOOD` + `54A-HW-CRYPTO-GOOSE`: Sound CAS short-circuit keyed on compiler binary + all leaf/support sources + OS/arch + live `vsimd::caps()`!
     let live_caps = vsimd::caps();
     var fast_key_in: u8[>..] = [];
-    format(fast_key_in, "hw_leaves.fast.v5|", TARGET_OS, "|", TARGET_ARCH, "|", live_caps);
+    format(fast_key_in, "hw_leaves.fast.v6|", TARGET_OS, "|", TARGET_ARCH, "|", live_caps);
     var gbin_k: u8[>..] = [];
     find_goose_bin(gbin_k);
     var src_raw: u8[>..] = [];
@@ -572,9 +1012,9 @@ fn main() {
         digest_hex(src_raw[..], src_hex);
         format(fast_key_in, "|bin:", src_hex[..]);
         all_hashed = true;
-        let leaf_srcs: (const u8[:])[19] = [
+        let leaf_srcs: (const u8[:])[20] = [
             "tools/verify_hw_leaves.goose", "stdlib/vsimd.goose", "stdlib/blake3.goose",
-            "stdlib/crypto.goose", "stdlib/ct_sort.goose", "stdlib/zstd.goose",
+            "stdlib/crypto.goose", "stdlib/binary.goose", "stdlib/ct_sort.goose", "stdlib/zstd.goose",
             "stdlib/gzip.goose", "stdlib/gfork_columns.goose", "stdlib/prof.goose",
             "stdlib/search.goose", "tools/tla/tla_text.goose",
             "stdlib/std.goose", "stdlib/os.goose", "stdlib/cas.goose",
@@ -590,7 +1030,7 @@ fn main() {
     }
     var fast_key: u8[>..] = [];
     digest_hex(fast_key_in[..], fast_key);
-    if !no_cache && !cas::is_cold_judge() && self_bin.len == 0 && all_hashed {
+    if !no_cache && !has_exp_pins && !cas::is_cold_judge() && self_bin.len == 0 && all_hashed {
         var cached_rcpt: u8[>..] = [];
         if cas::get_receipt(fast_key[..], cached_rcpt, cas_dir[..]) && cas::verify_receipt(cached_rcpt[..], true, fast_key[..]) {
             if as_json {
@@ -641,33 +1081,35 @@ fn main() {
     let req_hw = (TARGET_ARCH == "x86_64" || TARGET_ARCH == "aarch64");
     var mm: u8[>..] = [];
     var ok, hw_caps, sw_caps, n_leaves = verify_ab_outputs(r_hw.out[..], r_sw.out[..], req_hw, mm);
-    // `53C-VERIF-CI-DOGFOOD`: Intermediate ISA parity sweep (`GOOSE_NO_HW=avx2` / `avx512`) gated on clean child `hw_caps`
-    // with non-vacuity cap assertions so mid-tier dispatch bugs cannot hide!
+    // `53C-VERIF-CI-DOGFOOD` + `54A-HW-CRYPTO-GOOSE`: Intermediate ISA parity sweeps gated on clean child `hw_caps`.
     if ok && (hw_caps & vsimd::CAP_AVX2) != 0 {
-        let r_mid = proc::run([sb, "--child"], "", "GOOSE_NO_HW=avx2\0");
-        var mm_mid: u8[>..] = [];
-        var ok_mid = false;
-        if r_mid.code == 0 {
-            let m_ok, mid_caps, _, _ = verify_ab_outputs(r_mid.out[..], r_sw.out[..], false, mm_mid);
-            ok_mid = m_ok && (mid_caps & vsimd::CAP_AVX2) == 0;
-            if m_ok && (mid_caps & vsimd::CAP_AVX2) != 0 { mm_mid.append("avx2_not_disabled"); }
-        } else {
-            format(mm_mid, "rc=", r_mid.code);
-        }
-        if !ok_mid { ok = false; if mm.len > 0 { mm.append("; "); } format(mm, "mid_isa_avx2_mismatch:", mm_mid[..]); }
+        if !run_mid_isa_sweep(sb, r_sw.out[..], "GOOSE_NO_HW=avx2\0", vsimd::CAP_AVX2, "avx2", mm) { ok = false; }
     }
     if ok && (hw_caps & vsimd::CAP_AVX512) != 0 {
-        let r_mid5 = proc::run([sb, "--child"], "", "GOOSE_NO_HW=avx512\0");
-        var mm_mid5: u8[>..] = [];
-        var ok_mid5 = false;
-        if r_mid5.code == 0 {
-            let m_ok5, mid5_caps, _, _ = verify_ab_outputs(r_mid5.out[..], r_sw.out[..], false, mm_mid5);
-            ok_mid5 = m_ok5 && (mid5_caps & vsimd::CAP_AVX512) == 0;
-            if m_ok5 && (mid5_caps & vsimd::CAP_AVX512) != 0 { mm_mid5.append("avx512_not_disabled"); }
-        } else {
-            format(mm_mid5, "rc=", r_mid5.code);
+        if !run_mid_isa_sweep(sb, r_sw.out[..], "GOOSE_NO_HW=avx512\0", vsimd::CAP_AVX512, "avx512", mm) { ok = false; }
+    }
+    if ok && (hw_caps & (CAP_AES | CAP_SHA)) != 0 {
+        if !run_mid_isa_sweep(sb, r_sw.out[..], "GOOSE_NO_HW=aes,sha\0", CAP_AES | CAP_SHA, "crypto", mm) { ok = false; }
+    }
+    // `54A-HW-CRYPTO-GOOSE`: Disassemble `self_bin` once for ISA mnemonic audit + `simdutf#1232` C-leaf `.text` BLAKE3 pins!
+    let is_x86 = (TARGET_ARCH == "x86_64");
+    var disasm_txt: u8[>..] = [];
+    var disasm_tool: u8[>..] = [];
+    var isa_rep = IsaDisasmAudit {};
+    var isa_mm: u8[>..] = [];
+    var isa_ok = false;
+    if disassemble_bin(sb, is_x86, disasm_txt, disasm_tool) {
+        isa_ok = analyze_disasm_isa_and_pins(disasm_txt[..], hw_caps, is_x86, isa_rep, isa_mm);
+        if isa_ok && has_exp_pins {
+            isa_ok = verify_expected_pins(isa_rep, exp_u[..], exp_s[..], exp_a[..], isa_mm);
         }
-        if !ok_mid5 { ok = false; if mm.len > 0 { mm.append("; "); } format(mm, "mid_isa_avx512_mismatch:", mm_mid5[..]); }
+    } else {
+        isa_mm.append("disassembler_unavailable");
+    }
+    if !isa_ok {
+        ok = false;
+        if mm.len > 0 { mm.append("; "); }
+        format(mm, "isa_disasm_audit:", isa_mm[..]);
     }
     // `53A-VERIF-SOUNDNESS`: Also run `dudect` CT + 4-Law PMU scaling in normal mode (not only --self-test)!
     var hw_pmu_ok = false;
@@ -677,7 +1119,9 @@ fn main() {
     if !laws_ok { ok = false; if mm.len > 0 { mm.append("; "); } mm.append("4law_pmu_or_savi_failed"); }
 
     var key_in: u8[>..] = [];
-    format(key_in, "hw_leaves.v1|", TARGET_OS, "|", TARGET_ARCH, "|", hw_caps, "|");
+    format(key_in, "hw_leaves.v2|", TARGET_OS, "|", TARGET_ARCH, "|", hw_caps, "|",
+           pin_slice(isa_rep.pin_valid_utf8), "|", pin_slice(isa_rep.pin_sha256), "|",
+           pin_slice(isa_rep.pin_aes_gcm), "|");
     key_in.append(r_hw.out[..]);
     var rkey: u8[>..] = [];
     digest_hex(key_in[..], rkey);
@@ -686,16 +1130,18 @@ fn main() {
     format(payload, "{\"hw_caps\":", hw_caps, ",\"sw_caps\":", sw_caps,
            ",\"leaves\":", n_leaves, ",\"ct_ok\":", if ct_ok { "true" } else { "false" },
            ",\"laws_ok\":", if laws_ok { "true" } else { "false" },
-           ",\"hw_pmu_ok\":", if hw_pmu_ok { "true" } else { "false" }, ",\"target_os\":");
+           ",\"hw_pmu_ok\":", if hw_pmu_ok { "true" } else { "false" });
+    append_isa_and_pins_json(payload, isa_ok, isa_rep, disasm_tool[..]);
+    payload.append(",\"target_os\":");
     json::format_string(payload, TARGET_OS);
     payload.append(",\"target_arch\":");
     json::format_string(payload, TARGET_ARCH);
     payload.append(",\"detail\":");
     json::format_string(payload, mm[..]);
     payload.push('}');
-    let manifest_hex: const u8[:] = if all_hashed { fast_key[..] } else { "" };
+    let manifest_hex: const u8[:] = if all_hashed && built_tmp { fast_key[..] } else { "" };
     let saved = cas::put_receipt(rkey[..], "verify_hw_leaves", ok, payload[..], cas_dir[..], manifest_hex);
-    if ok && all_hashed {
+    if ok && all_hashed && built_tmp && !has_exp_pins {
         let _ = cas::put_receipt(fast_key[..], "verify_hw_leaves", true, payload[..], cas_dir[..], manifest_hex);
     }
 
@@ -703,8 +1149,9 @@ fn main() {
     if as_json {
         format(out, "{\"schema\":\"gfork.hw_leaves.v1\",\"ok\":", if ok { "true" } else { "false" },
                ",\"hw_caps\":", hw_caps, ",\"sw_caps\":", sw_caps,
-               ",\"leaves\":", n_leaves, ",\"hw_pmu_ok\":", if hw_pmu_ok { "true" } else { "false" },
-               ",\"receipt_key\":");
+               ",\"leaves\":", n_leaves, ",\"hw_pmu_ok\":", if hw_pmu_ok { "true" } else { "false" });
+        append_isa_and_pins_json(out, isa_ok, isa_rep, disasm_tool[..]);
+        out.append(",\"receipt_key\":");
         json::format_string(out, rkey[..]);
         format(out, ",\"receipt_cached\":", if saved { "true" } else { "false" },
                ",\"detail\":");
@@ -713,7 +1160,7 @@ fn main() {
     } else {
         format(out, "verify_hw_leaves: ", if ok { "PASS" } else { "FAIL" },
                " (leaves=", n_leaves, " hw_caps=", hw_caps, " sw_caps=", sw_caps,
-               " hw_pmu_ok=", hw_pmu_ok, " cas=", saved, " key=", rkey[..12],
+               " isa_ok=", isa_ok, " hw_pmu_ok=", hw_pmu_ok, " cas=", saved, " key=", rkey[..12],
                if mm.len > 0 { " detail=" } else { "" }, mm[..], ")\n");
     }
     write_stdout(out[..]);
