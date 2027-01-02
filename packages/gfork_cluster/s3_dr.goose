@@ -25,6 +25,7 @@ import secret;
 import tls_crypto;
 import string_dictionary;
 import gfork_pack.riblt;
+import cert_admit;
 
 namespace s3_dr;
 
@@ -953,6 +954,27 @@ fn open_lazy_restore<D, C, S>(h: LazyDrHandle&, core: gfork_core::GforkCore&, de
     gfork_core::set_s3_acked_lsn(core, man.max_lsn);
     h.ready = true;
     return true;
+}
+
+// 54A-SIMPLEX-RV-DRIFT: Fail-closed certified S3-DR restore admission gate.
+// Resets `LazyDrHandle` (fail-closed) and verifies the standby executable's `.note.gfork.cert`
+// via `cert_admit::s3_dr_admit_restore` (requiring pinned Ed25519 signature) BEFORE fetching S3
+// manifests or mutating `GforkCore`.
+fn open_lazy_restore<D, C, S>(h: LazyDrHandle&, core: gfork_core::GforkCore&, dev: D&, s: sim::Sim&,
+                              store: C&, signer: const S&, aead: const AeadCfg&,
+                              branch: const u8[:], expected_min_lsn: u64,
+                              standby_bin: const u8[:], admit_pol: const cert_admit::CertAdmitPolicy&,
+                              admit_err: u8[>..]&, pin: WitnessPin = WitnessPin {}) -> bool {
+    reset_lazy_handle(h);
+    admit_err.clear();
+    if !admit_pol.require_signature || admit_pol.trusted_pub_pem.len == 0 {
+        admit_err.append("s3_dr restore admission requires require_signature=true and pinned trusted_pub_pem");
+        return false;
+    }
+    if !cert_admit::s3_dr_admit_restore(standby_bin, admit_pol, admit_err) {
+        return false;
+    }
+    return open_lazy_restore(h, core, dev, s, store, signer, aead, branch, expected_min_lsn, pin);
 }
 
 fn lazy_touch_lru_lsn(h: LazyDrHandle&, lsn: u64) {

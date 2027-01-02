@@ -1016,3 +1016,88 @@ fn pct_next_task(p: PctScheduler&, runnable_mask: u32) -> i64 {
     p.step += 1;
     return best;
 }
+
+// ============================================================================
+// 54A-SIMPLEX-RV-DRIFT: Hostile-World Fault Profile (`0%` tax when off / `--release`)
+// ============================================================================
+// Composes directly with `sim::Sim` + existing `sim::verify_faults` (no duplicate fault-coverage helper!)
+// to enforce non-vacuous deterministic fault injection across crash, fdatasync size-drop, EIO, and clock jumps.
+struct HostileProfile {
+    enabled:           bool = true,
+    crash_ppm:         i64  = 100000, // 10% SIGKILL/crash injection per step
+    drop_size_ppm:     i64  = 500000, // 50% fdatasync dirty-size drop on crash
+    eio_write_ppm:     i64  = 50000,  // 5% transient write EIO
+    eio_fsync_ppm:     i64  = 50000,  // 5% transient fsync EIO
+    clock_jump_ppm:    i64  = 100000, // 10% deterministic clock jump
+    min_crashes:       i64  = 10,     // fail-closed minimum SIGKILL cycles required
+    max_clock_jump_ms: i64  = 5000,
+}
+
+pure fn hostile_profile_default() -> HostileProfile = HostileProfile {};
+
+pure fn hostile_profile_off() -> HostileProfile = HostileProfile {
+    enabled: false,
+    crash_ppm: 0,
+    drop_size_ppm: 0,
+    eio_write_ppm: 0,
+    eio_fsync_ppm: 0,
+    clock_jump_ppm: 0,
+    min_crashes: 0,
+    max_clock_jump_ms: 0,
+};
+
+// Registers every enabled hostile fault site into `Sim`'s `PROBE_FAULT` table so
+// `sim::verify_faults(s)` fails closed if any enabled fault class went unfired!
+fn hostile_register_sites(s: Sim&, prof: const HostileProfile&) {
+    if !prof.enabled || BUILD_RELEASE { return; }
+    if prof.crash_ppm > 0      { register_fault(s, "hostile:crash"); }
+    if prof.drop_size_ppm > 0  { register_fault(s, "hostile:drop_size"); }
+    if prof.eio_write_ppm > 0  { register_fault(s, "hostile:eio_write"); }
+    if prof.eio_fsync_ppm > 0  { register_fault(s, "hostile:eio_fsync"); }
+    if prof.clock_jump_ppm > 0 && prof.max_clock_jump_ms > 0 { register_fault(s, "hostile:clock_jump"); }
+}
+
+inline fn hostile_fault(s: Sim&, prof: const HostileProfile&, site: const u8[:], ppm: i64) -> bool {
+    if !prof.enabled || ppm <= 0 || BUILD_RELEASE { return false; }
+    return fault(s, site, ppm);
+}
+
+fn hostile_maybe_clock_jump(s: Sim&, prof: const HostileProfile&) -> i64 {
+    if !prof.enabled || prof.clock_jump_ppm <= 0 || prof.max_clock_jump_ms <= 0 || BUILD_RELEASE {
+        return 0;
+    }
+    if !fault(s, "hostile:clock_jump", prof.clock_jump_ppm) { return 0; }
+    let delta = 1 + rand_range(s.prng, 0, prof.max_clock_jump_ms);
+    s.now_ms += delta;
+    return delta;
+}
+
+pure fn hostile_site_fired(s: const Sim&, site: const u8[:]) -> bool {
+    for i in 0..s.probe_kind.len {
+        if s.probe_kind[i] == PROBE_FAULT && probe_name(s, i) == site {
+            return s.probe_val[i] > 0;
+        }
+    }
+    return false;
+}
+
+// Fail-closed hostile-world completion check: requires `crashes_done >= prof.min_crashes`,
+// every enabled hostile fault class in `prof` fired >=1 time (even if `hostile_register_sites` was skipped),
+// AND reuses `sim::verify_faults(s)` to verify 100% of registered fault sites fired.
+fn hostile_verify(s: const Sim&, prof: const HostileProfile&, crashes_done: i64) -> bool {
+    if !prof.enabled { return true; }
+    if BUILD_RELEASE {
+        print("hostile profile cannot be verified in --release build (BUGGIFY disabled)");
+        return false;
+    }
+    if crashes_done < prof.min_crashes {
+        print("hostile profile under-exercised crashes: ", crashes_done, " < ", prof.min_crashes);
+        return false;
+    }
+    if prof.crash_ppm > 0 && !hostile_site_fired(s, "hostile:crash") { return false; }
+    if prof.drop_size_ppm > 0 && !hostile_site_fired(s, "hostile:drop_size") { return false; }
+    if prof.eio_write_ppm > 0 && !hostile_site_fired(s, "hostile:eio_write") { return false; }
+    if prof.eio_fsync_ppm > 0 && !hostile_site_fired(s, "hostile:eio_fsync") { return false; }
+    if prof.clock_jump_ppm > 0 && prof.max_clock_jump_ms > 0 && !hostile_site_fired(s, "hostile:clock_jump") { return false; }
+    return verify_faults(s);
+}

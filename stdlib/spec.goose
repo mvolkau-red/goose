@@ -7,7 +7,7 @@
 // `sim` trace conformance, Stage 2/3 Z3 refinement injection, and LSP inline badges.
 namespace spec;
 
-import std, os, binary, comptime, sim, trace_ir, app, json, cas, fs;
+import std, os, binary, comptime, sim, trace_ir, app, json, cas, fs, metrics;
 
 // ---- Declarative `@spec::*` typed verification note descriptors ----
 struct ModelNote {
@@ -2077,4 +2077,148 @@ pure fn extract_fault_count(log: const trace_ir::TraceLog&) -> i64 {
         if kn == "fault" || kn == "crash" { cnt += 1; }
     }
     return cnt;
+}
+
+// ============================================================================
+// 54A-SIMPLEX-RV-DRIFT: Simplex Architecture Runtime Self-Heal + Online RV
+// ============================================================================
+// Plain value struct (NEVER embeds `root struct trace_ir::TraceLog` — callers pass
+// `flight: trace_ir::TraceLog&` by reference!) with atomic circuit breaker, lock-free
+// `metrics::Counter` telemetry, 0% hot-path tax when disarmed (`!armed`), and 0-alloc
+// flight-ring freeze on trip.
+
+struct SimplexMonitor<S> {
+    armed:          bool             = true,
+    freeze_on_trip: bool             = true,
+    breaker:        u64              = 0, // atomic: 0 = healthy, 1 = tripped (degraded -> safe fallback)
+    epoch_faults:   u64              = 0, // atomic: faults since init or last `simplex_reset` (enforces `trip_threshold`)
+    flight_lock:    u64              = 0, // atomic cold-path spinlock serializing concurrent fault ring writes
+    trip_threshold: u64              = 1, // fail-closed default: latch breaker on 1st invariant failure
+    fast_ok:        metrics::Counter = metrics::Counter { val: CachePadded<u64> { val: 0 } },
+    fallbacks:      metrics::Counter = metrics::Counter { val: CachePadded<u64> { val: 0 } },
+    faults:         metrics::Counter = metrics::Counter { val: CachePadded<u64> { val: 0 } },
+    trips:          metrics::Counter = metrics::Counter { val: CachePadded<u64> { val: 0 } },
+    safe_default:   S,
+}
+
+fn simplex_init<S>(safe_default: S, armed: bool = true, trip_threshold: u64 = 1,
+                   freeze_on_trip: bool = true) -> SimplexMonitor<S> {
+    return SimplexMonitor<S> {
+        armed: armed,
+        freeze_on_trip: freeze_on_trip,
+        breaker: 0,
+        epoch_faults: 0,
+        flight_lock: 0,
+        trip_threshold: if trip_threshold == 0 { 1 } else { trip_threshold },
+        fast_ok: metrics::counter_init(0),
+        fallbacks: metrics::counter_init(0),
+        faults: metrics::counter_init(0),
+        trips: metrics::counter_init(0),
+        safe_default: safe_default,
+    };
+}
+
+fn simplex_is_degraded<S>(mon: const SimplexMonitor<S>&) -> bool {
+    return atomic_detail::load_u64(mon.breaker) != 0;
+}
+
+// Total calls derived from `fast_ok + fallbacks` (1 atomic RMW on armed clean hot path, 0 scrape skew).
+fn simplex_calls<S>(mon: const SimplexMonitor<S>&) -> u64 {
+    return metrics::counter_get(mon.fast_ok) + metrics::counter_get(mon.fallbacks);
+}
+
+fn simplex_reset<S>(mon: SimplexMonitor<S>&, flight: trace_ir::TraceLog&) {
+    // Acquire `flight_lock` and unfreeze `flight` BEFORE opening `breaker` so concurrent
+    // post-reset faults cannot race on `flight.enabled` or drop their triggering event.
+    while atomic_detail::cas_u64(mon.flight_lock, 0, 1) != 0 {}
+    if mon.freeze_on_trip { flight.enabled = true; }
+    atomic_detail::store_u64(mon.epoch_faults, 0);
+    atomic_detail::store_u64(mon.breaker, 0);
+    atomic_detail::store_u64(mon.flight_lock, 0);
+}
+
+// Cold fault handler shared by `simplex_step` and `simplex_check_value`:
+// increments lifetime `faults` & `fallbacks`, latches the atomic breaker once `epoch_faults >= trip_threshold`,
+// and serializes cold flight-ring mutation via `flight_lock` (`0` hot-path tax).
+fn simplex_record_fault<S>(mon: SimplexMonitor<S>&, flight: trace_ir::TraceLog&,
+                           actor: const u8[:], label: const u8[:]) {
+    let f_tot = atomic_detail::fetch_add_u64(mon.faults.val.val, 1) + 1;
+    let f_ep = atomic_detail::fetch_add_u64(mon.epoch_faults, 1) + 1;
+    metrics::counter_inc(mon.fallbacks);
+    let thresh: u64 = if mon.trip_threshold == 0 { 1 } else { mon.trip_threshold };
+    let tripped_now = f_ep >= thresh && atomic_detail::cas_u64(mon.breaker, 0, 1) == 0;
+    if tripped_now { metrics::counter_inc(mon.trips); }
+    while atomic_detail::cas_u64(mon.flight_lock, 0, 1) != 0 {}
+    if flight.enabled {
+        trace_ir::record(flight, 0, f_tot, 0, 0, trace_ir::EventKind.Fault, actor, "simplex_fallback", label);
+        if tripped_now && mon.freeze_on_trip && atomic_detail::load_u64(mon.breaker) != 0 {
+            flight.enabled = false;
+        }
+    }
+    atomic_detail::store_u64(mon.flight_lock, 0);
+}
+
+// Executes `Fast(cur)` guarded by online RV predicate `Inv(cur, cand)`.
+// On violation (or once breaker is latched), returns verified `Safe(cur)` immediately (`0` corrupted outputs!).
+// Returns `(output_state, used_fast_path)`.
+inline fn simplex_step<S, Fast, Inv, Safe>(
+    mon: SimplexMonitor<S>&, flight: trace_ir::TraceLog&,
+    actor: const u8[:], label: const u8[:], cur: S
+) -> S, bool {
+    if !mon.armed { return Fast(cur), true; }
+    if atomic_detail::load_u64(mon.breaker) != 0 {
+        metrics::counter_inc(mon.fallbacks);
+        return Safe(cur), false;
+    }
+    let cand = Fast(cur);
+    if Inv(cur, cand) {
+        metrics::counter_inc(mon.fast_ok);
+        return cand, true;
+    }
+    simplex_record_fault(mon, flight, actor, label);
+    return Safe(cur), false;
+}
+
+// Value-level Simplex guard when caller already holds `(cand, fallback)` and checks `Inv(cand)`.
+inline fn simplex_check_value<S, Inv: fn(S) -> bool>(
+    mon: SimplexMonitor<S>&, flight: trace_ir::TraceLog&,
+    actor: const u8[:], label: const u8[:], cand: S, fallback: S
+) -> S, bool {
+    if !mon.armed { return cand, true; }
+    if atomic_detail::load_u64(mon.breaker) != 0 {
+        metrics::counter_inc(mon.fallbacks);
+        return fallback, false;
+    }
+    if Inv(cand) {
+        metrics::counter_inc(mon.fast_ok);
+        return cand, true;
+    }
+    simplex_record_fault(mon, flight, actor, label);
+    return fallback, false;
+}
+
+// Formats Prometheus 0.0.4 telemetry for `SimplexMonitor<S>` reusing `stdlib/metrics.goose`.
+fn simplex_format_prometheus<S>(mon: const SimplexMonitor<S>&, prefix: const u8[:],
+                                out: u8[>..]&, labels: const u8[:] = "") {
+    let pfx: const u8[:] = if prefix.len > 0 { prefix } else { "gfork_simplex" };
+    let fast_n = metrics::counter_get(mon.fast_ok);
+    let fb_n = metrics::counter_get(mon.fallbacks);
+    let calls_nm = str(pfx, "_calls_total");
+    metrics::append_prom_header(out, calls_nm[..], "Total calls observed by SimplexMonitor", "counter");
+    metrics::format_prometheus_counter_value(out, calls_nm[..], fast_n + fb_n, labels);
+    let fast_nm = str(pfx, "_fast_ok_total");
+    metrics::append_prom_header(out, fast_nm[..], "Calls accepted on the fast path by SimplexMonitor", "counter");
+    metrics::format_prometheus_counter_value(out, fast_nm[..], fast_n, labels);
+    let fb_nm = str(pfx, "_fallbacks_total");
+    metrics::append_prom_header(out, fb_nm[..], "Calls served by the verified safe fallback", "counter");
+    metrics::format_prometheus_counter_value(out, fb_nm[..], fb_n, labels);
+    metrics::format_prometheus_counter(out, str(pfx, "_faults_total")[..],
+        "Invariant mismatches detected by SimplexMonitor", mon.faults, labels);
+    metrics::format_prometheus_counter(out, str(pfx, "_trips_total")[..],
+        "SimplexMonitor circuit-breaker trip transitions", mon.trips, labels);
+    let deg_nm = str(pfx, "_degraded");
+    metrics::append_prom_header(out, deg_nm[..],
+        "Whether SimplexMonitor circuit breaker is currently latched (1=degraded, 0=healthy)", "gauge");
+    metrics::format_prometheus_gauge_value(out, deg_nm[..],
+        if simplex_is_degraded(mon) { 1 } else { 0 }, labels);
 }
