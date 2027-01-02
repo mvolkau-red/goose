@@ -41,11 +41,31 @@
 
 ```powershell
 gmem sdlc status                              # 15-line live plan board
+gmem sdlc status --next=3                     # top-3 mutually disjoint ready tickets (lane-aware MIS)
+gmem sdlc stats --velocity                    # parallel swarm throughput, wait & conflict telemetry
+gmem sdlc claim --auto --lane=goose --actor=w2 # atomic lock-safe disjoint claim + worktree identity
+gmem sdlc land <id> --actor=w2                # serialized rebase + MERGED + fenced doc sync + push
 gmem sdlc charter show                        # inspect active Project Charter
+gmem sdlc charter set --by human --max-wip=3 --max-verify-queue=3  # unlock K=3 parallel workers
 gmem sdlc charter amend --by human "<override>"  # append scoped priority override (rev+1)
 gmem sdlc charter history                     # list all versions
 gmem sdlc charter rollback --by human <rev>   # non-destructive revert
+gmem sdlc plan render --docs                  # refresh fenced README.md & future_plan blocks
 gmem sdlc plan check                          # verify 0 drift / 0 mojibake
 gmem sdlc leaderboard                         # (post-53A) blind-OOD Consultant scores & SaviTest wealth
 goose tla review                              # 98/2 deterministic TLA+ pre-push review
 ```
+
+---
+
+## 4. Running `K=3` Parallel Implementors (`2.4–2.9×` Throughput, Zero Collision)
+
+- **Hardware Envelope (Intel 6C/12T, 32 GB RAM, 1× GTX 1050 Ti)**:
+  - **Lane Rule**: at most **`1` active `cpp`** worker (C++ build + Ninja link) and **`1` active `gpu`** worker (GTX 1050 Ti VRAM); remaining slots run **`goose`** (pure-Goose) tickets. Override only explicitly with `--force-lane`.
+  - **Concurrency Guard**: set `GOOSE_JOBS=2` in parallel workers (`<= 2` concurrent `-O2`/`--release` compiles) and run each worker in its own linked worktree (`../goose_wt_w1`, `../goose_wt_w2`, `../goose_wt_w3`) — all worktrees automatically share the main repo's `.gfork/` via `sdlc_resolve_state_root` and keep private `<wt_gitdir>/gfork_worker.json` isolation for `PreToolUse`.
+- **Self-Service Merge Train & Non-Mangling Docs**:
+  - Workers **never** hand-edit shared `README.md`, `future_plan_phases52_plus.md`, or `PR #1` on feature branches.
+  - On verified completion (`0` mutants, Win11+WSL2 green), the worker calls `gmem sdlc land <id> --actor=<w>` which acquires `.gfork/local/land.lock.d`, rebases cleanly onto `origin/fork` (aborting cleanly on conflict), records `MERGED`, updates only the fenced `<!-- gfork:live-snapshot:start/end -->` and `<!-- gfork:plan-status:start/end -->` blocks, pushes `HEAD:fork`, and logs `swarm_land` velocity telemetry.
+- **Live New-Research Awareness**:
+  - Whenever a researcher folds new `REQ`/`KILL`/`LESSON`/`CHARTER` events or a peer lands a ticket, `.gfork/local/mmr.tip` advances and `gmem sdlc hook` (`PreInvocation`) injects a `<=55` tok `[gmem delta]` alert (`0` tok when unchanged).
+- **Soft Drain**: run `gmem sdlc charter set --by human --max-wip=1 --max-verify-queue=1` to let active workers finish and prevent new claims cleanly.

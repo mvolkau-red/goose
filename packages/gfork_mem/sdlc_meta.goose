@@ -391,8 +391,10 @@ fn read_f32_arr(jr: json::Reader&, dst: f32[:], check_bounds: bool, lo: f32, hi:
 
 fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool {
     cw = ConsultantWeights {};
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
     var p: u8[>..] = [];
-    fs::join(p, root_dir, ".gfork/local/consultants_state.json");
+    fs::join(p, sroot[..], ".gfork/local/consultants_state.json");
     var raw: u8[>..] = [];
     if !read_file(p[..], raw) || raw.len < 4 { return false; }
     var tmp = ConsultantWeights {};
@@ -536,9 +538,9 @@ fn sdlc_meta_load_weights(root_dir: const u8[:], cw: ConsultantWeights&) -> bool
     return true;
 }
 
-fn sdlc_meta_save_weights(root_dir: const u8[:], cw: const ConsultantWeights&) -> bool {
+fn sdlc_meta_save_weights_unlocked(sroot: const u8[:], cw: const ConsultantWeights&) -> bool {
     var ldir: u8[>..] = [];
-    fs::join(ldir, root_dir, ".gfork/local");
+    fs::join(ldir, sroot, ".gfork/local");
     let _ = fs::make_dirs(ldir[..]);
     var p: u8[>..] = [];
     fs::join(p, ldir[..], "consultants_state.json");
@@ -598,12 +600,28 @@ fn sdlc_meta_save_weights(root_dir: const u8[:], cw: const ConsultantWeights&) -
     return write_file_atomic(p[..], buf[..]);
 }
 
+fn sdlc_meta_save_weights(root_dir: const u8[:], cw: const ConsultantWeights&) -> bool {
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
+    var ltok: u8[>..] = [];
+    var lwait: i64 = 0;
+    if !sdlc_dir_lock_acquire(sroot[..], "meta", 5000, 60000, ltok, lwait) { return false; }
+    defer { let _ = sdlc_dir_lock_release(sroot[..], "meta", ltok[..]); };
+    return sdlc_meta_save_weights_unlocked(sroot[..], cw);
+}
+
 // Non-blocking merge counter bump (`>=25` merges triggers `tune_stale` advisory nudge).
 fn sdlc_meta_note_merge(root_dir: const u8[:]) -> bool {
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
+    var ltok: u8[>..] = [];
+    var lwait: i64 = 0;
+    if !sdlc_dir_lock_acquire(sroot[..], "meta", 5000, 60000, ltok, lwait) { return false; }
+    defer { let _ = sdlc_dir_lock_release(sroot[..], "meta", ltok[..]); };
     var cw = ConsultantWeights {};
-    let _ = sdlc_meta_load_weights(root_dir, cw);
+    let _ = sdlc_meta_load_weights(sroot[..], cw);
     cw.layer_m.merges_since_tune += 1;
-    return sdlc_meta_save_weights(root_dir, cw);
+    return sdlc_meta_save_weights_unlocked(sroot[..], cw);
 }
 
 // Shared subsystem domain classifier (zero train-serve skew between git loader and live feature extractor!).
@@ -782,11 +800,11 @@ fn format_episode_seal_line(out: u8[>..]&, phase_tag: const u8[:], ticket_id: co
     format(out, ",\"seal_hash\":\"", seal_hex, "\",\"mmr_root\":\"", mmr_hex, "\"}\n");
 }
 
-fn append_episode_root_seal(root_dir: const u8[:], phase_tag: const u8[:], ticket_id: const u8[:],
-                            pred_k: f64, pred_c: f64, pred_m: f64, outcome: i64, blame_mask: u32,
-                            pre_hash_hex: const u8[:], out_seal_hex: u8[>..]&) -> bool {
+fn append_episode_root_seal_unlocked(sroot: const u8[:], phase_tag: const u8[:], ticket_id: const u8[:],
+                                     pred_k: f64, pred_c: f64, pred_m: f64, outcome: i64, blame_mask: u32,
+                                     pre_hash_hex: const u8[:], out_seal_hex: u8[>..]&) -> bool {
     var gdir: u8[>..] = [];
-    fs::join(gdir, root_dir, ".gfork");
+    fs::join(gdir, sroot, ".gfork");
     let _ = fs::make_dirs(gdir[..]);
     var rpath: u8[>..] = [];
     fs::join(rpath, gdir[..], "episodes.roots.jsonl");
@@ -828,6 +846,19 @@ fn append_episode_root_seal(root_dir: const u8[:], phase_tag: const u8[:], ticke
     return write_file_atomic(rpath[..], existing[..]);
 }
 
+fn append_episode_root_seal(root_dir: const u8[:], phase_tag: const u8[:], ticket_id: const u8[:],
+                            pred_k: f64, pred_c: f64, pred_m: f64, outcome: i64, blame_mask: u32,
+                            pre_hash_hex: const u8[:], out_seal_hex: u8[>..]&) -> bool {
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
+    var ltok: u8[>..] = [];
+    var lwait: i64 = 0;
+    if !sdlc_dir_lock_acquire(sroot[..], "meta", 5000, 60000, ltok, lwait) { return false; }
+    defer { let _ = sdlc_dir_lock_release(sroot[..], "meta", ltok[..]); };
+    return append_episode_root_seal_unlocked(sroot[..], phase_tag, ticket_id, pred_k, pred_c, pred_m,
+                                             outcome, blame_mask, pre_hash_hex, out_seal_hex);
+}
+
 struct PreSealRec {
     hash:    u8[64] = [0; 64],
     pred_k:  f64    = 0.5,
@@ -859,8 +890,10 @@ struct LeaderboardSummary {
 
 fn sdlc_leaderboard_compute(root_dir: const u8[:], what_if: const u8[:], out: LeaderboardSummary&) {
     out = LeaderboardSummary {};
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return; }
     var rpath: u8[>..] = [];
-    fs::join(rpath, root_dir, ".gfork/episodes.roots.jsonl");
+    fs::join(rpath, sroot[..], ".gfork/episodes.roots.jsonl");
     var raw: u8[>..] = [];
     let _ = read_file(rpath[..], raw);
 
@@ -1133,8 +1166,10 @@ fn sdlc_meta_scan_ticket_seal(root_dir: const u8[:], ticket_id: const u8[:],
     out_has_post = false;
     out_post_oc = -1;
     out_post_hex.clear();
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
     var rpath: u8[>..] = [];
-    fs::join(rpath, root_dir, ".gfork/episodes.roots.jsonl");
+    fs::join(rpath, sroot[..], ".gfork/episodes.roots.jsonl");
     var raw: u8[>..] = [];
     if !read_file(rpath[..], raw) || raw.len < 4 { return false; }
     each_split(raw[..], '\n') { ln =>
@@ -1179,23 +1214,29 @@ fn sdlc_meta_find_latest_pre(root_dir: const u8[:], ticket_id: const u8[:], out_
     return sdlc_meta_scan_ticket_seal(root_dir, ticket_id, out_pre_hex, hp, poc, phex);
 }
 
-// Live `PRE` shadow seal hook (deduplicated: if an unsettled `PRE` already exists for `ticket_id`, reuses it!).
+// Live `PRE` shadow seal hook (lock-serialized scan->seal, deduplicated per unsettled ticket!).
 fn sdlc_meta_seal_pre(root_dir: const u8[:], ticket_id: const u8[:], cone: const u8[:],
                       rework: i64, friction_cnt: i64, out_pre_hex: u8[>..]&) -> bool {
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
+    var ltok: u8[>..] = [];
+    var lwait: i64 = 0;
+    if !sdlc_dir_lock_acquire(sroot[..], "meta", 5000, 60000, ltok, lwait) { return false; }
+    defer { let _ = sdlc_dir_lock_release(sroot[..], "meta", ltok[..]); };
     var has_post = false;
     var post_oc: i64 = -1;
     var post_hex: u8[>..] = [];
-    if sdlc_meta_scan_ticket_seal(root_dir, ticket_id, out_pre_hex, has_post, post_oc, post_hex) && !has_post {
+    if sdlc_meta_scan_ticket_seal(sroot[..], ticket_id, out_pre_hex, has_post, post_oc, post_hex) && !has_post {
         return true;
     }
     var cw = ConsultantWeights {};
-    let _ = sdlc_meta_load_weights(root_dir, cw);
+    let _ = sdlc_meta_load_weights(sroot[..], cw);
     var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
     var feats: f64[8] = [0.0; 8];
     var mi: f64 = 0.0; var gden: f64 = 0.0;
     sdlc_meta_extract_feats(ticket_id, cone, rework, friction_cnt, bpl, cnb, churn, feats, mi, gden);
     let pk, pc, pm = ensemble_predict3(cw, bpl, cnb, churn, feats, mi, gden, cw.layer_m.hp.feat_mask);
-    return append_episode_root_seal(root_dir, "PRE", ticket_id, pk, pc, pm, -1, 0, "", out_pre_hex);
+    return append_episode_root_seal_unlocked(sroot[..], "PRE", ticket_id, pk, pc, pm, -1, 0, "", out_pre_hex);
 }
 
 // Live `POST` shadow settlement + online NLMS weight update (deduplicated per `(ticket, pre_hash, outcome)`!).
@@ -1205,8 +1246,10 @@ fn sdlc_meta_seal_pre(root_dir: const u8[:], ticket_id: const u8[:], cone: const
 // Prevents performative unlearning (`w_sec < 0`) when implementors fix pre-merge hazards before `merge=PASS`.
 fn sdlc_meta_ticket_had_pre_fail(root_dir: const u8[:], ticket_id: const u8[:]) -> bool {
     if ticket_id.len == 0 { return false; }
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
     var ep_dir: u8[>..] = [];
-    fs::join(ep_dir, root_dir, ".gfork/episodes");
+    fs::join(ep_dir, sroot[..], ".gfork/episodes");
     if !is_dir(ep_dir[..]) { return false; }
     var listing: u8[>..] = [];
     if !list_dir(ep_dir[..], listing) { return false; }
@@ -1258,8 +1301,14 @@ fn sdlc_meta_settle_post(root_dir: const u8[:], ticket_id: const u8[:], cone: co
                          rework: i64, friction_cnt: i64, outcome: i64, blame_mask: u32,
                          is_teach: bool, out_seal_hex: u8[>..]&,
                          ips_w: f64 = 1.0, pre_interv_fail: bool = false) -> bool {
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
+    var ltok: u8[>..] = [];
+    var lwait: i64 = 0;
+    if !sdlc_dir_lock_acquire(sroot[..], "meta", 5000, 60000, ltok, lwait) { return false; }
+    defer { let _ = sdlc_dir_lock_release(sroot[..], "meta", ltok[..]); };
     var oc: i64 = if outcome != 0 || pre_interv_fail { 1 } else { 0 };
-    if oc == 0 && sdlc_meta_ticket_had_pre_fail(root_dir, ticket_id) {
+    if oc == 0 && sdlc_meta_ticket_had_pre_fail(sroot[..], ticket_id) {
         oc = 1;
     }
     let eff_ips = if is_finite(ips_w) { clamp(ips_w, 1.0, IPS_MAX_WEIGHT) } else { 1.0 };
@@ -1267,7 +1316,7 @@ fn sdlc_meta_settle_post(root_dir: const u8[:], ticket_id: const u8[:], cone: co
     var has_post = false;
     var post_oc: i64 = -1;
     var post_hex: u8[>..] = [];
-    let has_pre = sdlc_meta_scan_ticket_seal(root_dir, ticket_id, pre_hex, has_post, post_oc, post_hex);
+    let has_pre = sdlc_meta_scan_ticket_seal(sroot[..], ticket_id, pre_hex, has_post, post_oc, post_hex);
     if has_pre && has_post {
         // Idempotent anti-hindsight deduplication: this `(ticket, pre_hash)` is already settled!
         // A new rework cycle must seal a fresh `PRE` (via `claim`/`submit`) before settling again.
@@ -1275,39 +1324,45 @@ fn sdlc_meta_settle_post(root_dir: const u8[:], ticket_id: const u8[:], cone: co
         out_seal_hex.append(post_hex[..]);
         if is_teach {
             var cw_t = ConsultantWeights {};
-            let _ = sdlc_meta_load_weights(root_dir, cw_t);
+            let _ = sdlc_meta_load_weights(sroot[..], cw_t);
             cw_t.crown.teach_count += 1;
-            let _ = sdlc_meta_save_weights(root_dir, cw_t);
+            let _ = sdlc_meta_save_weights_unlocked(sroot[..], cw_t);
         }
         return true;
     }
     var cw = ConsultantWeights {};
-    let _ = sdlc_meta_load_weights(root_dir, cw);
+    let _ = sdlc_meta_load_weights(sroot[..], cw);
     var bpl: f64 = 0.0; var cnb: f64 = 0.0; var churn: f64 = 0.0;
     var feats: f64[8] = [0.0; 8];
     var mi: f64 = 0.0; var gden: f64 = 0.0;
     sdlc_meta_extract_feats(ticket_id, cone, rework, friction_cnt, bpl, cnb, churn, feats, mi, gden);
     let pk, pc, pm = ensemble_predict3(cw, bpl, cnb, churn, feats, mi, gden, cw.layer_m.hp.feat_mask);
     if !has_pre {
-        let _ = append_episode_root_seal(root_dir, "PRE", ticket_id, pk, pc, pm, -1, 0, "", pre_hex);
+        let _ = append_episode_root_seal_unlocked(sroot[..], "PRE", ticket_id, pk, pc, pm, -1, 0, "", pre_hex);
     }
-    let ok = append_episode_root_seal(root_dir, "POST", ticket_id, pk, pc, pm, oc, blame_mask, pre_hex[..], out_seal_hex);
+    let ok = append_episode_root_seal_unlocked(sroot[..], "POST", ticket_id, pk, pc, pm, oc, blame_mask, pre_hex[..], out_seal_hex);
     let hp = cw.layer_m.hp;
     if mixview_anchor_valid(cw) {
         let p_froz = silicon_crown_predict_anchor(cw.crown, feats, hp.feat_mask);
         mixview_hedge_update(cw.layer_m, pc, p_froz, oc);
     }
     ensemble_update3(cw, bpl, cnb, churn, feats, mi, gden, oc, hp, is_teach, eff_ips);
-    let _ = sdlc_meta_save_weights(root_dir, cw);
+    let _ = sdlc_meta_save_weights_unlocked(sroot[..], cw);
     return ok;
 }
 
 // Records a Tier-3 human steer/charter teach anchor without distorting ticket failure base rate.
 fn sdlc_meta_record_teach(root_dir: const u8[:]) -> bool {
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
+    var ltok: u8[>..] = [];
+    var lwait: i64 = 0;
+    if !sdlc_dir_lock_acquire(sroot[..], "meta", 5000, 60000, ltok, lwait) { return false; }
+    defer { let _ = sdlc_dir_lock_release(sroot[..], "meta", ltok[..]); };
     var cw = ConsultantWeights {};
-    let _ = sdlc_meta_load_weights(root_dir, cw);
+    let _ = sdlc_meta_load_weights(sroot[..], cw);
     cw.crown.teach_count += 1;
-    return sdlc_meta_save_weights(root_dir, cw);
+    return sdlc_meta_save_weights_unlocked(sroot[..], cw);
 }
 
 pure fn ep_name_gt(a: const u8[:], b: const u8[:]) -> bool {
@@ -1817,9 +1872,11 @@ fn sdlc_meta_load_live_episodes(root_dir: const u8[:], out_rows: EpisodeRow[>..]
     out_total_teaches = 0;
     var sdlc_st = SdlcState {};
     let has_sdlc = sdlc_load_state(root_dir, sdlc_st);
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return 0; }
 
     var ep_dir: u8[>..] = [];
-    fs::join(ep_dir, root_dir, ".gfork/episodes");
+    fs::join(ep_dir, sroot[..], ".gfork/episodes");
     var flist: u8[>..] = [];
     var files: (const u8[:])[>..] = [];
     var fname_buf: u8[>..] = [];
@@ -1901,9 +1958,9 @@ fn sdlc_meta_load_live_episodes(root_dir: const u8[:], out_rows: EpisodeRow[>..]
                 if json::finish(jr) && req_id.len > 0 {
                     let is_t = steer >= 3 || t_tag.len > 0;
                     if is_t { out_total_teaches += 1; }
-                    // Charter edits, clean `apply:PASS` (pre-execution!), and `revive` are steer/anchor signals only
-                    // — never fake `outcome=0` execution completions!
-                    let is_steer_only = op[..] == "charter" || op[..] == "revive" ||
+                    // Charter edits, clean `apply:PASS` (pre-execution!), `revive`, and `swarm_land` velocity
+                    // telemetry are NEVER ticket verification outcomes (prevents poisoning tune/replay with fake `0`!).
+                    let is_steer_only = op[..] == "charter" || op[..] == "revive" || op[..] == "swarm_land" ||
                                         ((op[..] == "apply" || op[..] == "fold") && verdict[..] == "PASS");
                     if is_steer_only {
                         if is_t { out_charter_teaches += 1; }
@@ -2889,14 +2946,23 @@ fn sdlc_meta_replay_episodes(root_dir: const u8[:], as_json: bool, out: u8[>..]&
                                                  cw.layer_m.ood_max_group_ece, cw.layer_m.ood_auroc);
     }
 
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return 1; }
     var gdir: u8[>..] = [];
-    fs::join(gdir, root_dir, ".gfork");
+    fs::join(gdir, sroot[..], ".gfork");
     let _ = fs::make_dirs(gdir[..]);
     var rpath: u8[>..] = [];
     fs::join(rpath, gdir[..], "episodes.roots.jsonl");
     if n_replayed > 0 {
-        let _ = write_file_atomic(rpath[..], roots_buf[..]);
-        let _ = sdlc_meta_save_weights(root_dir, cw);
+        var ltok: u8[>..] = [];
+        var lwait: i64 = 0;
+        if !sdlc_dir_lock_acquire(sroot[..], "meta", 5000, 60000, ltok, lwait) {
+            return 1;
+        }
+        defer { let _ = sdlc_dir_lock_release(sroot[..], "meta", ltok[..]); };
+        if !write_file_atomic(rpath[..], roots_buf[..]) || !sdlc_meta_save_weights_unlocked(sroot[..], cw) {
+            return 1;
+        }
     }
 
     var ls = LeaderboardSummary {};
