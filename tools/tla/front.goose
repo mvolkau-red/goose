@@ -3,6 +3,7 @@
 
 import std;
 import os;
+import csr;
 import string_dictionary;
 import vals;
 import interp;
@@ -2962,101 +2963,66 @@ recursive fn mark_live(n: i64) {
     }
 }
 
-// Stage 47B (`CP-165`): Post-resolution Tarjan SCC pass over `defs[]` (`N_DEF`/`N_APPLY`).
-// Marks `defs[d].is_rec = true` on EVERY direct, mutual, `INSTANCE`, or `LET` cycle,
+// Stage 47B (`CP-165`) + Stage 54B (`54B-DATALOG-EGGLOG-V3`):
+// Post-resolution stack-safe iterative Tarjan SCC pass over `defs[]` (`N_DEF`/`N_APPLY`) via `csr::csr_tarjan_scc`.
+// Marks `defs[d].is_rec = true` on EVERY direct (`v -> v` explicit scan), mutual, `INSTANCE`, or `LET` cycle,
 // and computes a converged multi-pass fixpoint for `read_mask`/`prime_mask` on recursive defs!
-var scc_adj_head: i64[>..] = [];
-var scc_adj_to:   i64[>..] = [];
-var scc_adj_next: i64[>..] = [];
-var scc_seen_nd:  i64[>..] = [];
-var scc_cur_def:  i64      = -1;
+var scc_seen_nd: i64[>..] = [];
+var scc_cur_def: i64      = -1;
 
-recursive fn scc_collect_edges(n: i64) {
+recursive fn scc_collect_edges(n: i64, g: csr::CsrSlice<u32>&) {
     if n < 0 || n >= nodes.len { return; }
     if scc_seen_nd[n] == scc_cur_def { return; }
     scc_seen_nd[n] = scc_cur_def;
     let nd = nodes[n];
     let k = nd.k;
     if (k == N_DEF || k == N_APPLY) && nd.a >= 0 && nd.a < defs.len {
-        let eidx = scc_adj_to.len;
-        scc_adj_to.push(nd.a);
-        scc_adj_next.push(scc_adj_head[scc_cur_def]);
-        scc_adj_head[scc_cur_def] = eidx;
+        csr::slice_push_elem(g, nd.a as! u32);
     }
     let raw_kids = node_raw_kids(n);
     if !raw_kids {
-        for i in 0..nd.n { scc_collect_edges(kid(n, i)); }
+        for i in 0..nd.n { scc_collect_edges(kid(n, i), g); }
     }
-    if a_ref(n) { scc_collect_edges(nd.a); }
-    if b_ref(k) { scc_collect_edges(nd.b); }
-    if k == N_IF { scc_collect_edges(nd.c); }
-    if k == N_SUBST { scc_collect_edges(nd.a); }
-}
-
-var tj_idx:     i64[>..] = [];
-var tj_low:     i64[>..] = [];
-var tj_onstk:   u8[>..]  = [];
-var tj_stk:     i64[>..] = [];
-var tj_next:    i64      = 0;
-
-var tj_comp: i64[>..] = [];
-recursive fn tarjan_visit_rec(v: i64) {
-    tj_idx[v] = tj_next;
-    tj_low[v] = tj_next;
-    tj_next += 1;
-    tj_stk.push(v);
-    tj_onstk[v] = 1;
-    var e = scc_adj_head[v];
-    while e >= 0 {
-        let w = scc_adj_to[e];
-        if w == v { defs[v].is_rec = true; }
-        if tj_idx[w] < 0 {
-            tarjan_visit_rec(w);
-            if tj_low[w] < tj_low[v] { tj_low[v] = tj_low[w]; }
-        } else if tj_onstk[w] != 0 {
-            if tj_idx[w] < tj_low[v] { tj_low[v] = tj_idx[w]; }
-        }
-        e = scc_adj_next[e];
-    }
-    if tj_low[v] == tj_idx[v] {
-        tj_comp.clear();
-        loop {
-            let w = tj_stk.pop();
-            tj_onstk[w] = 0;
-            tj_comp.push(w);
-            if w == v { break; }
-        }
-        if tj_comp.len > 1 {
-            for m in tj_comp { defs[m].is_rec = true; }
-        }
-    }
+    if a_ref(n) { scc_collect_edges(nd.a, g); }
+    if b_ref(k) { scc_collect_edges(nd.b, g); }
+    if k == N_IF { scc_collect_edges(nd.c, g); }
+    if k == N_SUBST { scc_collect_edges(nd.a, g); }
 }
 
 fn mark_recursive_defs() {
     let nd = defs.len;
     if nd == 0 { return; }
-    scc_adj_head.clear();
-    scc_adj_head.resize(nd, -1);
-    scc_adj_to.clear();
-    scc_adj_next.clear();
+    var g = csr::CsrSlice<u32> {};
+    csr::slice_clear(g);
     scc_seen_nd.clear();
     scc_seen_nd.resize(nodes.len, -1);
     for d in 0..nd {
-        if defs[d].has_ho || defs[d].body < 0 { continue; }
         scc_cur_def = d;
-        scc_collect_edges(defs[d].body);
+        if !defs[d].has_ho && defs[d].body >= 0 {
+            scc_collect_edges(defs[d].body, g);
+        }
+        let _ = csr::slice_end_row(g);
     }
-    tj_idx.clear(); tj_idx.resize(nd, -1);
-    tj_low.clear(); tj_low.resize(nd, 0);
-    tj_onstk.clear(); tj_onstk.resize(nd, 0);
-    tj_stk.clear();
-    tj_next = 0;
+    var scratch = csr::GraphScratch {};
+    var comp_id: u32[>..] = [];
+    var comp_sizes: u32[>..] = [];
+    let _ = csr::csr_tarjan_scc(g, scratch, comp_id, comp_sizes);
     for d in 0..nd {
-        if tj_idx[d] < 0 { tarjan_visit_rec(d); }
+        if comp_sizes[comp_id[d]] > 1 {
+            defs[d].is_rec = true;
+            continue;
+        }
+        // Fail-closed explicit `v -> v` self-loop scan (`csr_tarjan_scc` yields `comp_sizes == 1` on 1-node loops!).
+        let row = csr::slice_get(g, d);
+        let du = d as! u32;
+        for w in row {
+            if w == du {
+                defs[d].is_rec = true;
+                break;
+            }
+        }
     }
-    // Release temporary SCC scratch tables.
-    scc_adj_head.clear(); scc_adj_to.clear(); scc_adj_next.clear(); scc_seen_nd.clear();
-    tj_idx.clear(); tj_low.clear(); tj_onstk.clear(); tj_stk.clear(); tj_comp.clear();
+    scc_seen_nd.clear();
 }
 
 // SCC fixpoint for `read_mask`/`prime_mask` on recursive defs (sound POR & guard classification on mutual recursion!).
