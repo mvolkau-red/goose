@@ -48,6 +48,8 @@ pure fn vec_to_cost_model(v: const f64[:], base: const egraph::CostModel&) -> eg
     cm.index_probe_cost = fn_clamp_i64(v[egraph::OP_INDEX_PROBE], 1, 10000);
     cm.zone_skip_cost   = fn_clamp_i64(v[egraph::OP_ZONE_SKIP], 1, 10000);
     cm.agg_cost         = fn_clamp_i64(v[egraph::OP_AGG], 1, 10000);
+    cm.project_cost     = fn_clamp_i64(v[egraph::OP_PROJECT], 1, 10000);
+    cm.delta_cost       = fn_clamp_i64(v[egraph::OP_DELTA], 1, 10000);
     return cm;
 }
 
@@ -61,8 +63,13 @@ fn eval_enode_cost_dyn(g: egraph::EGraph&, en: egraph::ENode, k: i64,
     let ar = egraph::arity_with(en.op, custom_arities);
     if ar >= 1 {
         let ca = egraph::find(g, en.a) as i64;
-        if ca == k || c_cur[ca] >= 1.0e8 { return 1.0e18; }
-        e += c_cur[ca];
+        if en.op == egraph::OP_DELTA && has_scan[ca] != 0 {
+            // O(1) incremental DBSP WAL delta replaces full scan cost (exact extract parity).
+        } else if ca == k || c_cur[ca] >= 1.0e8 {
+            return 1.0e18;
+        } else {
+            e += c_cur[ca];
+        }
     }
     if ar >= 2 {
         let cb = egraph::find(g, en.b) as i64;
@@ -214,7 +221,11 @@ fn smoothe_eval_grad_dyn(g: egraph::EGraph&, root_cls: u32, op_costs: const f64[
                 let ar = egraph::arity_with(en.op, custom_arities);
                 if ar >= 1 {
                     let ca = egraph::find(g, en.a) as i64;
-                    if ca != k { r_nxt[ca] += rk * w; }
+                    if en.op == egraph::OP_DELTA && has_scan[ca] != 0 {
+                        // Child `a` scan cost replaced by incremental WAL delta -> zero adjoint into `ca`.
+                    } else if ca != k {
+                        r_nxt[ca] += rk * w;
+                    }
                 }
                 if ar >= 2 {
                     let cb = egraph::find(g, en.b) as i64;
