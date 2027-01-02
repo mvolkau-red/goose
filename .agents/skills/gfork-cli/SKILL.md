@@ -57,27 +57,28 @@ Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PAT
 
 ## 2. 3-Tier Bulk Discovery Funnel (5 CLIs — Never Dump Unbounded Output)
 
-1. **Orient first (`gfd` / `gdu`)**:
+1. **Orient first (`gfd` / `gdu` — default `.gitignore` strips UTF-8 BOM & walks ancestors; `gfd . <dir>` works cleanly!)**:
    ```bash
-   gfd -d 3 -E dist -E node_modules -E '*.min.js' --max-results 80
+   gfd -d 3 -E dist -E node_modules -E '*.min.js' --max-results=80
+   gfd . packages/
    gfd --map src/
    gdu --top 15 -h -d 2 .
    ```
-2. **Count / matrix / locate before reading (`ggrep --tracked -l` / `-c` / `--matrix` — `--tracked` reads `.git/index` in `~0.26s`, `422×` faster than walking build/worktree dirs!)**:
+2. **Count / matrix / locate before reading (`ggrep` respects BOM + ancestor `.gitignore` by default; supports `-r/-R`, `--flag=val`, and `--tracked` for `.git/index` DIRC speed)**:
    ```bash
    ggrep -l -F 'needle' src/
    ggrep --matrix -e foo -e bar -e baz src/
    ```
 3. **Pull bounded lossless context in 1 turn (`ggrep -n -C` + `--cas-spill` + `--scrub`)**:
    ```bash
-   ggrep -n -C 2 --max-columns 160 --max-total 40 --max-bytes 12000 --cas-spill --scrub 'pattern' .
+   ggrep -n -C 2 --max-columns=160 --max-total=40 --max-bytes=12000 --cas-spill --scrub 'pattern' .
    ```
    - Always pass `--max-columns 160` on polyglot repos; use `--cas-spill` for lossless `.gfork/cas` handles.
 
 ## 3. High-Volume Logs, Archives, NDJSON & CSV
 
-- **Compressed logs (`.zst`/`.gz`/`.lz4`, zero forks)**: `ggrep -z -F '"status":500' --max-total 50 logs/*.zst | gjq -c '{ts,svc,err}'`
-- **Streaming NDJSON / schema (`gjq`)**: `gjq --schema < events.ndjson` or `gjq -c 'select(.level=="error") | {ts,msg}' < events.ndjson`
+- **Compressed logs (`.zst`/`.gz`/`.lz4`, zero forks)**: `ggrep -z -F '"status":500' --max-total=50 logs/*.zst | gjq -c '{ts,svc,err}'`
+- **Streaming NDJSON / schema (`gjq` — supports PowerShell 5.1 non-interpolating `'...'` literals & `O(1)` `--schema`)**: `gjq --schema < events.ndjson` or `gjq -c "select(.level=='error') | {ts,msg}" < events.ndjson`
 - **CSV / tabular aggregation (`gawk` `@monoid`)**: `gawk -F, 'NR>1 { sum[$2] += $4 } END { for (k in sum) print k, sum[k] }' metrics.csv`
 
 ## 4. 98/2 Compiler-Proved Queries & Fast Sound Inner Loop (`goose`)

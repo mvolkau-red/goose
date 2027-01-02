@@ -4,13 +4,13 @@
 import std, os, json;
 
 struct JqOpts {
-    raw_output:  bool = false, // -r
-    compact:     bool = false, // -c
-    sort_keys:   bool = false, // -S
-    slurp:       bool = false, // -s
-    null_input:  bool = false, // -n
-    raw_input:   bool = false, // -R
-    exit_status: bool = false, // -e
+    raw_output:     bool = false, // -r
+    compact:        bool = false, // -c
+    sort_keys:      bool = false, // -S
+    slurp:          bool = false, // -s
+    null_input:     bool = false, // -n
+    raw_input:      bool = false, // -R
+    exit_status:    bool = false, // -e
     join_output:    bool = false, // -j
     schema_mode:    bool = false, // --schema (CP-171c: 1-pass streaming schema+cardinality+exemplar)
     unchecked_skip: bool = false, // --unchecked-skip (53A-SYN2: opt-in AVX2+CLMUL container skip for trusted NDJSON)
@@ -203,7 +203,7 @@ fn fast_skip_value(s: const u8[:], p0: i64, end: i64, has_ws: bool&, unchecked_s
     }
     // Explicit container stack: 0 = array, 1 = object.
     var st: u8[64] = [0; 64];
-    var sp: i64 = 0;
+    var sp: i64    = 0;
     var p = p0;
 
     loop {
@@ -298,8 +298,8 @@ fn unescape_jstr_into(raw_inner: const u8[:], out: u8[>..]&) -> bool {
     return ok;
 }
 
-pure fn fnv1a_jkey(s: const u8[:]) -> u64 {
-    return hash(s);
+pure fn jkey_hash(s: const u8[:], seed: u64) -> u64 {
+    return mix64(hash(s) ^ seed);
 }
 
 fn dedup_obj_scratch(d: JDoc&, mark: i64) {
@@ -309,13 +309,14 @@ fn dedup_obj_scratch(d: JDoc&, mark: i64) {
     var ht: i32[>..] = [];
     ht.resize(cap, -1);
     let mask = (cap - 1) as! u64;
+    let hseed = (json::json_runtime_hash_seed() as u64) * 0x9E3779B97F4A7C15;
     var w = mark;
     var qi = mark;
     while qi < d.scratch.len {
         let kid = d.scratch[qi];
         let vid = d.scratch[qi + 1];
         let kslice = jdoc_str_slice(d, kid);
-        var slot = (fnv1a_jkey(kslice) & mask) as i64;
+        var slot = (jkey_hash(kslice, hseed) & mask) as i64;
         var replaced = false;
         while ht[slot] >= 0 {
             let prev = mark + ht[slot];
@@ -861,9 +862,59 @@ fn qp_parse_signed_int(src: const u8[:], qp: QParser&) -> i64, bool {
     return if neg { -iv } else { iv }, true;
 }
 
+// Strictly non-interpolating single-quoted string literal `'...'` (PowerShell 5.1 friendly!).
+// Supports `\'`, `\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`; NEVER interprets `\(...)` interpolation.
+fn qp_read_single_str(src: const u8[:], qp: QParser&, pr: Prog&) -> i32, i32, bool {
+    if qp.pos >= src.len || src[qp.pos] != '\'' { qp.err = true; return 0, 0, false; }
+    qp.pos += 1;
+    var out: u8[>..] = [];
+    while qp.pos < src.len {
+        let b = src[qp.pos];
+        if b == '\'' {
+            qp.pos += 1;
+            let o, l = prog_str(pr, out[..]);
+            return o, l, true;
+        }
+        if b == '\\' {
+            if qp.pos + 1 >= src.len { qp.err = true; return 0, 0, false; }
+            let nx = src[qp.pos + 1];
+            qp.pos += 2;
+            if nx == '\'' || nx == '"' || nx == '\\' || nx == '/' { out.push(nx); }
+            else if nx == 'n' { out.push('\n'); }
+            else if nx == 'r' { out.push('\r'); }
+            else if nx == 't' { out.push('\t'); }
+            else if nx == 'b' { out.push(8); }
+            else if nx == 'f' { out.push(12); }
+            else {
+                // Keep literal `\` + char (e.g. `\(...)` stays strictly non-interpolated literal!).
+                out.push('\\');
+                out.push(nx);
+            }
+            continue;
+        }
+        out.push(b);
+        qp.pos += 1;
+    }
+    qp.err = true;
+    return 0, 0, false;
+}
+
+fn qp_read_any_str(src: const u8[:], qp: QParser&, pr: Prog&) -> i32, i32, bool {
+    if qp.pos < src.len && src[qp.pos] == '\'' { return qp_read_single_str(src, qp, pr); }
+    return qp_read_str(src, qp, pr);
+}
+
+fn qp_parse_any_str_expr(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 {
+    if qp.pos < src.len && src[qp.pos] == '\'' {
+        let o, l, ok = qp_read_single_str(src, qp, pr);
+        return if ok { prog_add(pr, Expr { kind: EX_LIT_STR, str_off: o, str_len: l, .. }) } else { -1 };
+    }
+    return qp_parse_str_expr(src, qp, pr);
+}
+
 fn qp_parse_dot_field(src: const u8[:], qp: QParser&, pr: Prog&) -> i32, bool {
-    if qp.pos < src.len && src[qp.pos] == '"' {
-        let o, l, ok = qp_read_str(src, qp, pr);
+    if qp.pos < src.len && (src[qp.pos] == '"' || src[qp.pos] == '\'') {
+        let o, l, ok = qp_read_any_str(src, qp, pr);
         if !ok { return -1, false; }
         var opt: i32 = 0;
         if qp.pos < src.len && src[qp.pos] == '?' { opt = 1; qp.pos += 1; }
@@ -892,8 +943,8 @@ fn qp_parse_bracket(src: const u8[:], qp: QParser&, pr: Prog&, base: i32) -> i32
         return if pr.exprs[base].kind == EX_IDENT { step }
                else { prog_add(pr, Expr { kind: EX_PIPE, left: base, right: step, .. }) };
     }
-    if qp.pos < src.len && src[qp.pos] == '"' {
-        let o, l, ok = qp_read_str(src, qp, pr);
+    if qp.pos < src.len && (src[qp.pos] == '"' || src[qp.pos] == '\'') {
+        let o, l, ok = qp_read_any_str(src, qp, pr);
         if !ok { return -1; }
         qp_ws(src, qp);
         if qp.pos >= src.len || src[qp.pos] != ']' { qp.err = true; return -1; }
@@ -1007,8 +1058,8 @@ recursive fn qp_parse_primary(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 
             qp_ws(src, qp);
             var kexpr: i32 = -1;
             var vexpr: i32 = -1;
-            if qp.pos < src.len && src[qp.pos] == '"' {
-                kexpr = qp_parse_str_expr(src, qp, pr);
+            if qp.pos < src.len && (src[qp.pos] == '"' || src[qp.pos] == '\'') {
+                kexpr = qp_parse_any_str_expr(src, qp, pr);
                 if qp.err || kexpr < 0 { pr.scratch.resize(mark, 0); return -1; }
                 qp_ws(src, qp);
                 if qp.pos >= src.len || src[qp.pos] != ':' { qp.err = true; pr.scratch.resize(mark, 0); return -1; }
@@ -1057,8 +1108,8 @@ recursive fn qp_parse_primary(src: const u8[:], qp: QParser&, pr: Prog&) -> i32 
         pr.scratch.resize(mark, 0);
         return prog_add(pr, Expr { kind: EX_OBJ_CON, str_off: poff, str_len: (plen / 2) as! i32, .. });
     }
-    if c == '"' {
-        return qp_parse_str_expr(src, qp, pr);
+    if c == '"' || c == '\'' {
+        return qp_parse_any_str_expr(src, qp, pr);
     }
     if c == '$' {
         qp.pos += 1;
@@ -2587,7 +2638,7 @@ fn run_general_ndjson_tape(data: const u8[:], fp: const FastPlan&, pr: const Pro
     var tmp_s: u8[>..]  = [];
     var res:   i32[>..] = [];
     var work:  i32[>..] = [];
-    var p: i64 = 0;
+    var p:     i64      = 0;
     var any_out = false;
     var last_tr = false;
     let use_pred = fp.mode == FP_TAPE_GENERAL && fp.has_pred;
@@ -2733,7 +2784,7 @@ fn split_ndjson_slices(data: const u8[:], start: i64, cut: i64, par_nw: i64,
 // (`53C-JSON-TAPE`: lifts 4-thread cap -> `GJQ_MAX_WORKERS`, zero input copies, supports BOTH `FastPlan` AND
 // general `JsonTape` NDJSON with zero-alloc predicate early-reject!).
 fn try_run_file_ndjson_mmap(f: const u8[:], fp: const FastPlan&, opts: JqOpts,
-                            pr: const Prog&, env: const VarEnv&, vdoc: const JDoc&,
+                            pr:         const Prog&, env: const VarEnv&, vdoc: const JDoc&,
                             filter_src: const u8[>..]&, out: u8[>..]&,
                             any_out: bool&, last_tr: bool&) -> bool {
     #if TARGET_OS == "wasi" { return false; }
@@ -2749,7 +2800,7 @@ fn try_run_file_ndjson_mmap(f: const u8[:], fp: const FastPlan&, opts: JqOpts,
         if !ok_mm { return false; }
         let mv = shared_view<u8>(sp);
         if mv.len < 524288 || mv.len > 134217728 { return false; }
-        let bom: i64 = if mv.len >= 3 && mv[0] == 0xEF && mv[1] == 0xBB && mv[2] == 0xBF { 3 } else { 0 };
+        let bom: i64 = mv.len - strip_utf8_bom(mv).len;
         let cut = mv.len;
         // Early-flush first ~8 KiB chunk before worker fan-out so truncated pipes (`| head -n`) stop in <1 ms!
         var start_par = bom;
@@ -2785,8 +2836,8 @@ fn try_run_file_ndjson_mmap(f: const u8[:], fp: const FastPlan&, opts: JqOpts,
             return true;
         }
         let reply_to = worker_id();
-        var wids: i64[>..] = [];
-        var sent_w: i64 = 0;
+        var wids:   i64[>..] = [];
+        var sent_w: i64      = 0;
         var all_ok = true;
         for k in 1..ns {
             let tid = thread_spawn(ndjson_worker, reply_to);
@@ -2794,7 +2845,7 @@ fn try_run_file_ndjson_mmap(f: const u8[:], fp: const FastPlan&, opts: JqOpts,
             let _ = mput(tid, NdjsonInitMsg { opts: opts, filter_src: copy(filter_src) });
             let ph = shared_into_raw(shared_clone(sp));
             if mput(tid, NdjsonWorkMsg {
-                done: false, idx: k, page_h: ph, page_tot: mv.len,
+                done:     false, idx: k, page_h: ph, page_tot: mv.len,
                 page_off: sl_s[k], page_len: sl_e[k] - sl_s[k], chunk: [],
             }) {
                 sent_w += 1;
@@ -2922,9 +2973,9 @@ fn process_general(data: const u8[:], pr: const Prog&, opts: JqOpts, env: const 
 // Shared 4 MiB chunked streaming NDJSON runner (used for BOTH regular files and stdin `-`,
 // keeping `linear File` strictly scoped to the file caller!).
 fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
-                              pr: const Prog&, env: const VarEnv&, vdoc: const JDoc&,
+                              pr:         const Prog&, env: const VarEnv&, vdoc: const JDoc&,
                               filter_src: const u8[>..]&,
-                              buf: u8[>..]&, carry: u8[>..]&, out: u8[>..]&,
+                              buf:        u8[>..]&, carry: u8[>..]&, out: u8[>..]&,
                               any_out: bool&, last_tr: bool&) -> bool {
     buf.clear();
     carry.clear();
@@ -2937,9 +2988,9 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
     var wids:    i64[>..] = [];
     var w_pool:  u8[>..]  = [];
     var main_ob: u8[>..]  = [];
-    let par_nw:  i64      = if TARGET_OS != "wasi" { min(hardware_threads(), GJQ_MAX_WORKERS) } else { 1 };
-    let read_sz: i64      = if par_nw > 1 { 4194304 } else { 524288 };
-    let is_fast           = fp.mode == FP_PATH || fp.mode == FP_OBJ;
+    let par_nw:  i64 = if TARGET_OS != "wasi" { min(hardware_threads(), GJQ_MAX_WORKERS) } else { 1 };
+    let read_sz: i64 = if par_nw > 1 { 4194304 } else { 524288 };
+    let is_fast = fp.mode == FP_PATH || fp.mode == FP_OBJ;
     loop {
         // 1-step `64 KiB -> 4 MiB` read ramp (`EXP-BLSD-1`: instant `| head -1` latency!).
         let req_sz: i64 = if first_chunk { 65536 } else { read_sz };
@@ -2947,8 +2998,7 @@ fn stream_ndjson_with<ReadFn>(is_stdin: bool, fp: const FastPlan&, opts: JqOpts,
         let nr = ReadFn(buf, req_sz);
         let is_eof = nr <= 0;
         if is_eof && buf.len == 0 { break; }
-        let bom: i64 = if first_chunk && buf.len >= 3
-                          && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF { 3 } else { 0 };
+        let bom: i64 = if first_chunk { buf.len - strip_utf8_bom(buf[..]).len } else { 0 };
         var cut = buf.len;
         if !is_eof {
             let scan_from = max(bom, prev_len);
@@ -3084,25 +3134,35 @@ struct SchemaField {
 }
 
 root struct SchemaAcc {
-    records:   i64 = 0,
+    records:   i64      = 0,
+    hash_seed: u64      = 0,
+    key_ht:    i32[512] = [-1; 512], // O(1) open-addressed lookup for <= 256 fields (2x load factor, 0 heap allocs!)
     keys:      u8[>..],
     exemplars: u8[>..],
     fields:    SchemaField[>..],
     // Per-field bounded unique-value hash set (up to 64 hashes/field -> flat `fields.len * 64`).
-    uhashes:   u64[>..],
-    ucnts:     i32[>..],
+    uhashes: u64[>..],
+    ucnts:   i32[>..],
 }
 
 fn schema_find_or_add(sa: SchemaAcc&, key: const u8[:]) -> i64 {
-    for i in 0..sa.fields.len {
-        let f = sa.fields[i];
-        if f.key_len == key.len && sa.keys[f.key_off..f.key_off + f.key_len] == key { return i; }
+    if sa.hash_seed == 0 {
+        sa.hash_seed = ((json::json_runtime_hash_seed() as u64) * 0x9E3779B97F4A7C15) | 1;
+    }
+    var slot = (jkey_hash(key, sa.hash_seed) & 511) as i64;
+    for _ in 0..512 {
+        let cur = sa.key_ht[slot];
+        if cur < 0 { break; }
+        let f = sa.fields[cur];
+        if f.key_len == key.len && sa.keys[f.key_off..f.key_off + f.key_len] == key { return cur; }
+        slot = (slot + 1) & 511;
     }
     if sa.fields.len >= 256 { return -1; }
     let idx = sa.fields.len;
     let ko = sa.keys.len as! i32;
     sa.keys.append(key);
     sa.fields.push(SchemaField { key_off: ko, key_len: key.len as! i32, .. });
+    sa.key_ht[slot] = idx as! i32;
     for _ in 0..64 { sa.uhashes.push(0); }
     sa.ucnts.push(0);
     return idx;
@@ -3208,10 +3268,10 @@ fn schema_emit_json(sa: const SchemaAcc&, out: u8[>..]&) {
         format(out, f.count);
         out.append(",\"types\":[");
         var tf = false;
-        if (f.type_msk & 1) != 0  { out.append("\"null\""); tf = true; }
-        if (f.type_msk & 2) != 0  { if tf { out.push(','); } out.append("\"bool\""); tf = true; }
-        if (f.type_msk & 4) != 0  { if tf { out.push(','); } out.append("\"num\""); tf = true; }
-        if (f.type_msk & 8) != 0  { if tf { out.push(','); } out.append("\"str\""); tf = true; }
+        if (f.type_msk & 1) != 0 { out.append("\"null\""); tf = true; }
+        if (f.type_msk & 2) != 0 { if tf { out.push(','); } out.append("\"bool\""); tf = true; }
+        if (f.type_msk & 4) != 0 { if tf { out.push(','); } out.append("\"num\""); tf = true; }
+        if (f.type_msk & 8) != 0 { if tf { out.push(','); } out.append("\"str\""); tf = true; }
         if (f.type_msk & 16) != 0 { if tf { out.push(','); } out.append("\"arr\""); tf = true; }
         if (f.type_msk & 32) != 0 { if tf { out.push(','); } out.append("\"obj\""); }
         out.append("],\"cardinality\":");
@@ -3229,10 +3289,10 @@ fn schema_emit_json(sa: const SchemaAcc&, out: u8[>..]&) {
 fn run_schema_files(files: const (const u8[:])[:]) -> bool {
     var sa = SchemaAcc { .. };
     var d = JDoc { .. };
-    var buf: u8[>..] = [];
+    var buf:   u8[>..] = [];
     var tmp_s: u8[>..] = [];
-    var vtmp: u8[>..] = [];
-    var pfx:  u8[>..] = [];
+    var vtmp:  u8[>..] = [];
+    var pfx:   u8[>..] = [];
     for f in files {
         buf.clear();
         if f == "-" {
@@ -3241,7 +3301,7 @@ fn run_schema_files(files: const (const u8[:])[:]) -> bool {
             write_stderr(str("gjq: cannot open ", f, "\n")[..]);
             return false;
         }
-        let bom: i64 = if buf.len >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF { 3 } else { 0 };
+        let bom: i64 = buf.len - strip_utf8_bom(buf[..]).len;
         var pos = skip_ws(buf[..], bom, buf.len);
         while pos < buf.len {
             jdoc_clear(d);
@@ -3425,11 +3485,8 @@ fn main() {
                 exit(2);
             }
             if !opts.raw_input {
-                if buf.len >= before + 3 && buf[before] == 0xEF && buf[before + 1] == 0xBB && buf[before + 2] == 0xBF {
-                    buf[before] = ' ';
-                    buf[before + 1] = ' ';
-                    buf[before + 2] = ' ';
-                }
+                let b_len = (buf.len - before) - strip_utf8_bom(buf[before..]).len;
+                for bi in 0..b_len { buf[before + bi] = ' '; }
                 buf.push('\n');
             }
         }
@@ -3482,9 +3539,8 @@ fn main() {
             write_stderr(str("gjq: cannot open ", f, "\n")[..]);
             exit(2);
         }
-        let bom: i64 = if !opts.raw_input && buf.len >= 3
-                          && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF { 3 } else { 0 };
-        if !process_general(buf[bom..], pr, opts, env, vdoc, out, any_out, last_tr) { exit(5); }
+        let body = if !opts.raw_input { strip_utf8_bom(buf[..]) } else { buf[..] };
+        if !process_general(body, pr, opts, env, vdoc, out, any_out, last_tr) { exit(5); }
     }
 
     if out.len > 0 { write_stdout(out[..]); }

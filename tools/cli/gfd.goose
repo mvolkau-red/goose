@@ -5,22 +5,22 @@ import std, os, fs, regex, json, cli;
 import gfork_search.code_features;
 
 struct FdOpts {
-    has_pat:     bool = false,
-    glob_mode:   bool = false,
-    fixed_mode:  bool = false,
-    ignore_case: bool = false,
-    full_path:   bool = false,
-    hidden:      bool = false,
-    no_ignore:   bool = false,
-    print0:      bool = false,
-    json_out:    bool = false,
+    has_pat:      bool = false,
+    glob_mode:    bool = false,
+    fixed_mode:   bool = false,
+    ignore_case:  bool = false,
+    full_path:    bool = false,
+    hidden:       bool = false,
+    no_ignore:    bool = false,
+    print0:       bool = false,
+    json_out:     bool = false,
     map_mode:     bool = false, // CP-171c: compact polyglot symbol map
     dirty_only:   bool = false, // EXP-BLSD-2: opt-in git-dirty paths only
     tracked_only: bool = false, // 53C-GIT-DIRC-FASTWALK: opt-in .git/index (DIRC) tracked paths only
     type_mask:    u8   = 0, // bit0='f', bit1='d', bit2='l' (0 => all)
-    max_depth:   i64  = -1,
-    max_results: i64  = -1,
-    threads:     i64  = 0,
+    max_depth:    i64  = -1,
+    max_results:  i64  = -1,
+    threads:      i64  = 0,
 }
 
 struct FdInitMsg {
@@ -233,7 +233,7 @@ fn emit_map_entry(out: u8[>..]&, opts: FdOpts, path: const u8[:], dir_fd: i64, n
 
 fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
                base_gi: const fs::GitIgnore&, el: const ExtList&, ex: const ExtList&, opts: FdOpts,
-               pat: const u8[:], pat_norm: const u8[:], re: regex::Regex&, out: u8[>..]&,
+               pat:     const u8[:], pat_norm: const u8[:], re: regex::Regex&, out: u8[>..]&,
                max_rem: i64 = -1) -> i64 {
     let pre_filter = !opts.full_path;
     let wopts = fs::WalkOpts {
@@ -244,11 +244,11 @@ fn walk_fd_dir(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
         max_depth:         opts.max_depth,
         ..
     };
-    var mscratch: u8[>..] = [];
-    var fbuf: u8[>..] = [];
-    var nbuf: u8[>..] = [];
-    var syms: code_features::OutlineSym[>..] = [];
-    var count: i64 = 0;
+    var mscratch: u8[>..]                        = [];
+    var fbuf:     u8[>..]                        = [];
+    var nbuf:     u8[>..]                        = [];
+    var syms:     code_features::OutlineSym[>..] = [];
+    var count:    i64                            = 0;
     let _ = fs::walk_subtree_with(root_full, root_rel, start_depth, base_gi, wopts) { kind, child_f, child_r, name, cur_fd, _d =>
         if max_rem >= 0 && count >= max_rem {
             false
@@ -369,14 +369,14 @@ fn expand_fd_dir(dir_full: const u8[:], dir_rel: const u8[:], dir_depth: i64,
         ..
     };
     let next_depth = dir_depth + 1;
-    var child_f:  u8[>..] = [];
-    var child_r:  u8[>..] = [];
-    var mscratch: u8[>..] = [];
-    var fbuf:     u8[>..] = [];
-    var nbuf:     u8[>..] = [];
+    var child_f:  u8[>..]                        = [];
+    var child_r:  u8[>..]                        = [];
+    var mscratch: u8[>..]                        = [];
+    var fbuf:     u8[>..]                        = [];
+    var nbuf:     u8[>..]                        = [];
     var syms:     code_features::OutlineSym[>..] = [];
-    var cnt:      i64     = 0;
-    var pos:      i64     = 0;
+    var cnt:      i64                            = 0;
+    var pos:      i64                            = 0;
     loop {
         let kind, ns, ne = fs::next_fast_entry(raw, pos, wopts);
         if kind == 0 { break; }
@@ -455,7 +455,10 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
     if !read_dir_fast(root, raw) { return 0, false; }
     var root_gi = fs::GitIgnore { .. };
     var scratch: u8[>..] = [];
-    if !opts.no_ignore { fs::ignore_load_from_raw(root_gi, "", root, raw[..], scratch); }
+    if !opts.no_ignore {
+        fs::ignore_load_ancestors(root_gi, root, scratch);
+        fs::ignore_load_from_raw(root_gi, "", root, raw[..], scratch);
+    }
 
     var seed_text: u8[>..]          = [];
     var seeds:     fs::DirTask[>..] = [];
@@ -522,7 +525,7 @@ fn find_root(root: const u8[:], pat: const u8[:], pat_norm: const u8[:], opts: F
             let batch_sz = if seeds.len >= 32 { max(16, min(32, seeds.len / (nw * 2))) }
                            else { max(1, min(8, seeds.len / (nw * 2))) };
             var next_seed: i64 = 0;
-            var inflight: i64  = 0;
+            var inflight:  i64 = 0;
             for w in 0..nw {
                 if next_seed >= seeds.len { break; }
                 let tid = thread_spawn(fd_worker, reply_to);
@@ -606,20 +609,20 @@ pure fn excl_path_matches(ex: const ExtList&, rel: const u8[:], name: const u8[:
 
 fn run_path_list_root(root: const u8[:], paths_nul: const u8[:], has_kind: bool,
                       opts: FdOpts, el: const ExtList&, ex: const ExtList&,
-                      pat: const u8[:], pat_norm: const u8[:], re: regex::Regex&,
+                      pat:  const u8[:], pat_norm: const u8[:], re: regex::Regex&,
                       emitted: i64&, truncated: bool&) -> i64 {
     if opts.max_depth == 0 { return 0; }
-    var mscratch: u8[>..] = [];
-    var fbuf: u8[>..] = [];
-    var nbuf: u8[>..] = [];
-    var syms: code_features::OutlineSym[>..] = [];
-    var full: u8[>..] = [];
-    var rec: u8[>..] = [];
+    var mscratch: u8[>..]                        = [];
+    var fbuf:     u8[>..]                        = [];
+    var nbuf:     u8[>..]                        = [];
+    var syms:     code_features::OutlineSym[>..] = [];
+    var full:     u8[>..]                        = [];
+    var rec:      u8[>..]                        = [];
     var outs = cli::OutStream {};
     let rem_cap = if opts.max_results >= 0 { max(0, opts.max_results - emitted) } else { -1 };
     cli::out_init(outs, rem_cap, -1);
     var total: i64 = 0;
-    var pos: i64 = 0;
+    var pos:   i64 = 0;
     while pos < paths_nul.len && !truncated {
         let z = find_byte(paths_nul[pos..], 0);
         let end = if z < 0 { paths_nul.len } else { pos + z };
@@ -687,8 +690,34 @@ fn add_type_flag(opts: FdOpts&, val: const u8[:]) -> bool {
     return false;
 }
 
+fn take_long_opt(av: const (const u8[:])[:], i: i64&, a: const u8[:], flag: const u8[:], out: u8[>..]&) -> bool {
+    if a == flag {
+        if i >= av.len {
+            write_stderr(str("gfd: ", flag, " requires a value\n")[..]);
+            exit(2);
+        }
+        out.clear();
+        out.append(av[i]);
+        i += 1;
+        return true;
+    }
+    if a.len >= flag.len + 1 && a[..flag.len] == flag && a[flag.len] == '=' {
+        if a.len == flag.len + 1 {
+            write_stderr(str("gfd: ", flag, " requires a value\n")[..]);
+            exit(2);
+        }
+        out.clear();
+        out.append(a[flag.len + 1..]);
+        return true;
+    }
+    return false;
+}
+
 fn main() {
-    let av = args();
+    let av_raw = args();
+    var av_buf: (const u8[:])[>..] = [];
+    for s in av_raw { av_buf.push(s); }
+    let av = av_buf[..];
     var opts = FdOpts { .. };
     var el = ExtList { .. };
     var ex = ExtList { .. };
@@ -716,29 +745,28 @@ fn main() {
             else if a == "--map" { opts.map_mode = true; }
             else if a == "--dirty" { opts.dirty_only = true; }
             else if a == "--tracked" { opts.tracked_only = true; }
-            else if a == "--extension" && i < av.len { ext_add(el, av[i]); i += 1; }
-            else if a == "--exclude" && i < av.len { excl_add(ex, av[i]); i += 1; }
-            else if a == "--max-results" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("gfd: invalid --max-results\n"); exit(2); }
-                opts.max_results = v;
-                i += 1;
-            } else if a == "--type" && i < av.len {
-                if !add_type_flag(opts, av[i]) { write_stderr("gfd: invalid --type\n"); exit(2); }
-                i += 1;
-            } else if a == "--max-depth" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("gfd: invalid --max-depth\n"); exit(2); }
-                opts.max_depth = v;
-                i += 1;
-            } else if a == "--threads" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("gfd: invalid --threads\n"); exit(2); }
-                opts.threads = v;
-                i += 1;
-            } else {
-                write_stderr(str("gfd: unknown option: ", a, "\n")[..]);
-                exit(2);
+            else {
+                var ov: u8[>..] = [];
+                if take_long_opt(av, i, a, "--extension", ov) { ext_add(el, ov[..]); }
+                else if take_long_opt(av, i, a, "--exclude", ov) { excl_add(ex, ov[..]); }
+                else if take_long_opt(av, i, a, "--max-results", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("gfd: invalid --max-results\n"); exit(2); }
+                    opts.max_results = v;
+                } else if take_long_opt(av, i, a, "--type", ov) {
+                    if !add_type_flag(opts, ov[..]) { write_stderr("gfd: invalid --type\n"); exit(2); }
+                } else if take_long_opt(av, i, a, "--max-depth", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("gfd: invalid --max-depth\n"); exit(2); }
+                    opts.max_depth = v;
+                } else if take_long_opt(av, i, a, "--threads", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("gfd: invalid --threads\n"); exit(2); }
+                    opts.threads = v;
+                } else {
+                    write_stderr(str("gfd: unknown option: ", a, "\n")[..]);
+                    exit(2);
+                }
             }
             continue;
         }
@@ -783,10 +811,13 @@ fn main() {
             }
             continue;
         }
-        // Lossless dir-arg promotion (`EXP-BLSD-1`): promote path-like directory args (`gfd /dir`, `gfd src/foo`, `gfd .`)
-        // plus `--map`/`--dirty` targets without hijacking bare `fd` patterns like `gfd test`!
+        // Lossless dir-arg promotion (`EXP-BLSD-1` + `54A-CLI-DOGFOOD-FAST-IGNORE-GJQ`):
+        // Keep `gfd . <dir>` treating `.` as the match-all pattern and `<dir>` as the search path!
+        // Promote path-like dir targets (`gfd /dir`, `gfd src/foo`, sole `gfd .`) & `--map`/`--dirty` targets.
+        let next_is_pos = i < av.len && (end_flags || (av[i].len > 0 && av[i][0] != '-'));
+        let is_dot_pat = a == "." && !opts.has_pat && paths.len == 0 && next_is_pos && !opts.map_mode && !opts.dirty_only;
         let is_path_like = (a.len > 0 && a[0] == '.') || find_byte(a, '/') >= 0 || find_byte(a, '\\') >= 0;
-        let is_dir_target = is_dir(a) && (opts.map_mode || opts.dirty_only || is_path_like || (opts.tracked_only && i == av.len));
+        let is_dir_target = !is_dot_pat && is_dir(a) && (opts.map_mode || opts.dirty_only || is_path_like || (opts.tracked_only && i == av.len));
         if !opts.has_pat && !is_dir_target {
             pat.append(a);
             opts.has_pat = true;
@@ -816,7 +847,7 @@ fn main() {
 
     if paths.len == 0 { paths.push("."); }
     var had_err = false;
-    var emitted: i64 = 0;
+    var emitted:     i64 = 0;
     var total_found: i64 = 0;
     var truncated = false;
     for p in paths {

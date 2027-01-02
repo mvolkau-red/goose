@@ -491,6 +491,7 @@ root struct GitIgnore {
 }
 
 // Parses `.gitignore` / `.ignore` content scoped to `base_dir` (normalized with `/`, no trailing `/`).
+// Strips leading UTF-8 BOM (`EF BB BF`) so rule #1 (e.g. `build/`) is never silently corrupted!
 fn ignore_add_content(gi: GitIgnore&, base_dir: const u8[:], content: const u8[:]) {
     var norm_dir_off: i32 = 0;
     var norm_dir_len: i32 = 0;
@@ -503,12 +504,13 @@ fn ignore_add_content(gi: GitIgnore&, base_dir: const u8[:], content: const u8[:
         norm_dir_len = (gi.text.len as! i32) - norm_dir_off;
     }
 
+    let body = strip_utf8_bom(content);
     var lp: i64 = 0;
-    while lp < content.len {
-        let nl = find_byte(content[lp..], '\n');
-        let le = if nl >= 0 { lp + nl } else { content.len };
-        var line = content[lp..le];
-        lp = if le < content.len { le + 1 } else { le };
+    while lp < body.len {
+        let nl = find_byte(body[lp..], '\n');
+        let le = if nl >= 0 { lp + nl } else { body.len };
+        var line = body[lp..le];
+        lp = if le < body.len { le + 1 } else { le };
         if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1]; }
         // Trim unescaped trailing spaces.
         while line.len > 0 && (line[line.len - 1] == ' ' || line[line.len - 1] == '\t') {
@@ -599,6 +601,100 @@ fn ignore_load_from_raw(gi: GitIgnore&, rel_dir: const u8[:], full_dir: const u8
         join(p, full_dir, ".ignore");
         scratch.clear();
         if read_file(p[..], scratch) { ignore_add_content(gi, rel_dir, scratch[..]); }
+    }
+}
+
+// Rebase an ancestor `.gitignore`/`.ignore` file (from `anc_dir`, where `sub_rel` is the `/`-separated
+// relative path from `anc_dir` down to the search root) into `gi` scoped to the search root (`base_dir=""`).
+fn ignore_add_ancestor_content(gi: GitIgnore&, sub_rel: const u8[:], content: const u8[:]) {
+    var tmp = GitIgnore { .. };
+    ignore_add_content(tmp, "", content);
+    for i in 0..tmp.rules.len {
+        let r = tmp.rules[i];
+        let pat = tmp.text[r.pat_off..r.pat_off + r.pat_len];
+        var emit_pat: const u8[:] = "";
+        var emit_slash = false;
+        if !r.has_slash {
+            emit_pat = pat;
+            emit_slash = false;
+        } else if pat.len >= 3 && pat[0] == '*' && pat[1] == '*' && pat[2] == '/' {
+            emit_pat = pat;
+            emit_slash = true;
+        } else if sub_rel.len > 0 && pat.len > sub_rel.len + 1
+                  && pat[..sub_rel.len] == sub_rel && pat[sub_rel.len] == '/' {
+            // Preserve anchoring (`has_slash: true`) even on 1-segment tails so `/packages/mod_a/gen/`
+            // stays anchored at `mod_a/gen/` and NEVER falsely matches `mod_a/nested/gen/`!
+            emit_pat = pat[sub_rel.len + 1..];
+            emit_slash = true;
+        }
+        if emit_pat.len > 0 {
+            let po = gi.text.len as! i32;
+            gi.text.append(emit_pat);
+            gi.rules.push(IgnoreRule {
+                pat_off: po, pat_len: emit_pat.len as! i32,
+                dir_off: 0, dir_len: 0,
+                neg:     r.neg, dir_only: r.dir_only, has_slash: emit_slash,
+            });
+        }
+    }
+}
+
+// Walks ancestor directories above `root_dir` (outermost -> innermost, stopping inclusively at
+// the first `.git` repo root or filesystem root, bounded to 64 levels) so subdirectory runs
+// (`ggrep pat src/`, `gfd . packages/`) honor parent `.gitignore` / `.ignore` rules cleanly.
+fn ignore_load_ancestors(gi: GitIgnore&, root_dir: const u8[:], scratch: u8[>..]&) {
+    var abs_root: u8[>..] = [];
+    if !norm_abs_path(abs_root, root_dir) { return; }
+    // If `abs_root` itself is already a git repo root, do not walk above it!
+    var gp: u8[>..] = [];
+    join(gp, abs_root[..], ".git");
+    if file_exists(gp[..]) || is_dir(gp[..]) { return; }
+    // Collect ancestor `(dir_path, sub_rel_to_root)` pairs bottom-up, then apply top-down!
+    var anc_buf: u8[>..]  = [];
+    var anc_off: i64[>..] = [];
+    var anc_len: i64[>..] = [];
+    var sub_buf: u8[>..]  = [];
+    var sub_off: i64[>..] = [];
+    var sub_len: i64[>..] = [];
+    var cur_end = abs_root.len;
+    var depth: i64 = 0;
+    while depth < 64 {
+        let sl = rfind_byte(abs_root[..cur_end], '/');
+        if sl < 0 { break; }
+        let par_end = if sl == 0 { 1 }
+                      else if sl == 2 && abs_root[1] == ':' { 3 }
+                      else { sl };
+        if par_end >= cur_end { break; }
+        let par = abs_root[..par_end];
+        let sub = if sl + 1 < abs_root.len { abs_root[sl + 1..] } else { "" };
+        anc_off.push(anc_buf.len);
+        anc_len.push(par.len);
+        anc_buf.append(par);
+        sub_off.push(sub_buf.len);
+        sub_len.push(sub.len);
+        sub_buf.append(sub);
+        gp.clear();
+        join(gp, par, ".git");
+        let hit_git = file_exists(gp[..]) || is_dir(gp[..]);
+        let at_fs_root = par_end <= 1 || (par_end == 3 && abs_root[1] == ':' && abs_root[2] == '/');
+        if hit_git || at_fs_root { break; }
+        cur_end = par_end;
+        depth += 1;
+    }
+    var fp: u8[>..] = [];
+    var idx = anc_off.len - 1;
+    while idx >= 0 {
+        let par = anc_buf[anc_off[idx]..anc_off[idx] + anc_len[idx]];
+        let sub = sub_buf[sub_off[idx]..sub_off[idx] + sub_len[idx]];
+        fp.clear();
+        join(fp, par, ".gitignore");
+        scratch.clear();
+        if read_file(fp[..], scratch) { ignore_add_ancestor_content(gi, sub, scratch[..]); }
+        fp.clear();
+        join(fp, par, ".ignore");
+        scratch.clear();
+        if read_file(fp[..], scratch) { ignore_add_ancestor_content(gi, sub, scratch[..]); }
+        idx -= 1;
     }
 }
 
@@ -914,13 +1010,13 @@ fn walk_subtree_with<OnEntry>(root_full: const u8[:], root_rel: const u8[:], sta
             }
         }
         // Keep `cur_fd` open across immediate children (up to 48 open FDs) for O(1) `openat` chaining!
-        var child_pfd: i32 = -1;
+        var child_pfd:       i32 = -1;
         var fd_sentinel_idx: i64 = -1;
         if cur_fd >= 0 && open_fds < 48 && (opts.max_depth < 0 || task.depth + 1 < opts.max_depth) {
             fd_sentinel_idx = stack.len;
             stack.push(DirTask {
                 full_off: 0, full_len: 0, rel_off: 0, rel_len: 0,
-                depth: 0, rule_end: -2, parent_fd: cur_fd as! i32,
+                depth:    0, rule_end: -2, parent_fd: cur_fd as! i32,
             });
             child_pfd = cur_fd as! i32;
         }
@@ -1182,8 +1278,8 @@ fn resolve_git_index(root: const u8[:], index_out: u8[>..]&, prefix_out: u8[>..]
     if !norm_abs_path(abs_root, root) { return false; }
     var cur: u8[>..] = [];
     cur.append(abs_root[..]);
-    var cand: u8[>..] = [];
-    var gbuf: u8[>..] = [];
+    var cand:   u8[>..] = [];
+    var gbuf:   u8[>..] = [];
     var gd_tmp: u8[>..] = [];
     var gd_abs: u8[>..] = [];
     loop {
@@ -1275,7 +1371,7 @@ fn parse_git_index(data: const u8[:], out_nul: u8[>..]&,
     while pfx_len > 0 && prefix[pfx_len - 1] == '/' { pfx_len -= 1; }
     let pfx_clean = prefix[..pfx_len];
 
-    var pos: i64 = 12;
+    var pos:       i64     = 12;
     var prev_path: u8[>..] = [];
     var cur_path:  u8[>..] = [];
     for _ in 0..n_entries {

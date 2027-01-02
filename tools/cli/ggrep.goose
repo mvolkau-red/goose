@@ -239,16 +239,16 @@ fn search_span_context(path: const u8[:], data: const u8[:], opts: GrepOpts,
                        base_lno: i64, max_more: i64) -> i64 {
     let bcap = opts.before;
     let tag_ctx = (opts.max_total >= 0 || opts.max_bytes >= 0 || opts.cas_spill) && !opts.json_out;
-    var ring_s:   i64[>..] = [];
-    var ring_e:   i64[>..] = [];
-    var ring_lno: i64[>..] = [];
-    var rpos: i64 = 0;
-    var rcnt: i64 = 0;
-    var hits: i64 = 0;
-    var after_rem: i64 = 0;
-    var last_emitted: i64 = -1;
-    var p: i64 = 0;
-    var lno: i64 = base_lno - 1;
+    var ring_s:       i64[>..] = [];
+    var ring_e:       i64[>..] = [];
+    var ring_lno:     i64[>..] = [];
+    var rpos:         i64      = 0;
+    var rcnt:         i64      = 0;
+    var hits:         i64      = 0;
+    var after_rem:    i64      = 0;
+    var last_emitted: i64      = -1;
+    var p:            i64      = 0;
+    var lno:          i64      = base_lno - 1;
 
     while p < data.len {
         lno += 1;
@@ -614,7 +614,7 @@ fn stream_finish(ss: StreamSearch&, path: const u8[:], opts: GrepOpts,
 
 // Streams `.zst` and `.gz` in L2-hot 128 KiB blocks (zero 20 MB DRAM materialization, instant `-l`/`-m` exit!).
 fn try_search_compressed(path: const u8[:], fbuf: const u8[:], opts: GrepOpts,
-                         re: regex::Regex&, needle: const u8[:],
+                         re:   regex::Regex&, needle: const u8[:],
                          zdec: zstd::ZstdDec&, gdec: gzip::GzipDec&,
                          dbuf: u8[>..]&, out: u8[>..]&) -> i64, bool {
     if opts.max_count == 0 { return 0, true; }
@@ -750,9 +750,9 @@ fn compile_grep_pattern(pat: const u8[:], opts: GrepOpts, err: u8[>..]&) -> rege
        ((opts.use_literal && literal_is_single_line(pat)) ||
         (opts.fixed && literal_is_single_line(pat)) ||
         (!opts.fixed && is_plain_regex_literal(pat))) {
-        needle.append(pat);
-        return regex::nothing(), needle, true;
-    }
+           needle.append(pat);
+           return regex::nothing(), needle, true;
+       }
     var full: u8[>..] = [];
     if opts.ignore_case { full.append("(?i)"); }
     if opts.word_regexp { full.append("\\b(?:"); }
@@ -769,7 +769,7 @@ fn compile_grep_pattern(pat: const u8[:], opts: GrepOpts, err: u8[>..]&) -> rege
 fn walk_and_search_dir<Z, G>(root_full: const u8[:], root_rel: const u8[:], start_depth: i64,
                        base_gi: const fs::GitIgnore&, gf: const GlobFilter&, opts: GrepOpts,
                        re:      regex::Regex&, needle: const u8[:],
-                       zdec: Z&, gdec: G&,
+                       zdec:    Z&, gdec: G&,
                        fbuf: u8[>..]&, dbuf: u8[>..]&, out: u8[>..]&) -> i64 {
     let wopts = fs::WalkOpts {
         respect_gitignore: !opts.no_ignore,
@@ -1232,9 +1232,9 @@ fn cap_emit_chunk(cap: GrepOutCap&, chunk: const u8[:], chunk_matches: i64, opts
         cap.truncated = true;
         return;
     }
-    var pos: i64 = 0;
-    var take_end: i64 = 0;
-    var clean: u8[>..] = [];
+    var pos:      i64     = 0;
+    var take_end: i64     = 0;
+    var clean:    u8[>..] = [];
     while pos < chunk.len {
         let nl = find_byte(chunk[pos..], '\n');
         let line_end = if nl >= 0 { pos + nl + 1 } else { chunk.len };
@@ -1339,7 +1339,7 @@ fn scan_matrix_buf(path: const u8[:], data: const u8[:], td: const search::Teddy
     var counts: i64[64] = [0; 64];
     let np = min(pats.len, 64);
     var total: i64 = 0;
-    var at: i64 = 0;
+    var at:    i64 = 0;
     while at < data.len {
         var pos: i64 = -1;
         var pid: i64 = -1;
@@ -1407,7 +1407,7 @@ fn each_tracked_file<Cb>(root: const u8[:], opts: GrepOpts, gf: const GlobFilter
     if !fs::read_git_index(root, idx_nul, true) { return false; }
     if opts.max_depth == 0 { return true; }
     var full: u8[>..] = [];
-    var pos: i64 = 0;
+    var pos:  i64     = 0;
     while pos < idx_nul.len {
         let z = find_byte(idx_nul[pos..], 0);
         let end = if z < 0 { idx_nul.len } else { pos + z };
@@ -1477,7 +1477,11 @@ fn run_matrix_mode(paths: const (const u8[:])[:], pats: const (const u8[:])[:],
                 }
                 continue;
             }
-            let base_gi = fs::GitIgnore { .. };
+            var base_gi = fs::GitIgnore { .. };
+            if !opts.no_ignore {
+                var anc_sc: u8[>..] = [];
+                fs::ignore_load_ancestors(base_gi, p, anc_sc);
+            }
             let _ = fs::walk_subtree_with(p, "", 0, base_gi, wopts) { kind, full, rel, name, cur_fd, _d =>
                 if kind == 'd' {
                     !glob_dir_pruned(gf, rel, name)
@@ -1531,7 +1535,7 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
             let ro = seed_text.len as! i32;
             seed_text.append(rel);
             seeds.push(SeedItem {
-                kind: 'f', full_off: fo, full_len: full.len as! i32,
+                kind:    'f', full_off: fo, full_len: full.len as! i32,
                 rel_off: ro, rel_len: rel.len as! i32, depth: d as! i32,
             });
             true
@@ -1544,7 +1548,10 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
         var raw: u8[>..] = [];
         if !read_dir_fast(root, raw) { return 0, true; }
         var scratch: u8[>..] = [];
-        if !opts.no_ignore { fs::ignore_load_from_raw(root_gi, "", root, raw[..], scratch); }
+        if !opts.no_ignore {
+            fs::ignore_load_ancestors(root_gi, root, scratch);
+            fs::ignore_load_from_raw(root_gi, "", root, raw[..], scratch);
+        }
 
         expand_dir_from_raw(root, "", 0, root_gi, gf, opts, raw[..], seed_text, seeds);
         if seeds.len == 0 { return 0, true; }
@@ -1602,9 +1609,9 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
 
             // Spawn `nw` pull work-stealing workers; main streams stdout & dispatches next unclaimed seed/batch!
             let reply_to = worker_id();
-            var wids: i64[>..] = [];
-            var pay:  u8[>..]  = [];
-            var inflight: i64 = 0;
+            var wids:     i64[>..] = [];
+            var pay:      u8[>..]  = [];
+            var inflight: i64      = 0;
             for w in 0..nw {
                 if next_seed >= seeds.len { break; }
                 let tid = thread_spawn(grep_worker, reply_to);
@@ -1633,11 +1640,11 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
         }
     }
 
-    var fbuf:  u8[>..] = [];
-    var dbuf:  u8[>..] = [];
-    var out:   u8[>..] = [];
-    var total: i64     = 0;
-    var out_hits: i64  = 0;
+    var fbuf:     u8[>..] = [];
+    var dbuf:     u8[>..] = [];
+    var out:      u8[>..] = [];
+    var total:    i64     = 0;
+    var out_hits: i64     = 0;
     let flush_thresh: i64 = 4096;
     if opts.search_zip {
         var zdec = zstd::ZstdDec { .. };
@@ -1689,7 +1696,31 @@ fn search_dir_parallel(root: const u8[:], pat: const u8[:], opts: GrepOpts,
 }
 
 fn print_help() {
-    write_stdout("ggrep — pure-Goose parallel search (AVX2 literal + DFA + O(N*M) PikeVM + in-proc .zst/.gz/.lz4)\nUsage: ggrep [OPTIONS] PATTERN [PATH...]\nOptions:\n  -F, --fixed-strings       Treat pattern as a literal string\n  -E, --extended-regexp     Interpret pattern as extended regex (default)\n  -i, --ignore-case         Case-insensitive search\n  -w, --word-regexp         Match whole words only\n  -n, --line-number         Show 1-based line numbers\n  -H, --with-filename       Always print file path\n  -h, --no-filename         Never print file path\n  -l, --files-with-matches  Print only paths of matching files\n  -c, --count               Print count of matching lines per file\n  -v, --invert-match        Select non-matching lines\n  -m, --max-count N         Stop after N matches per file\n  -A, --after-context N     Show N lines after each match\n  -B, --before-context N    Show N lines before each match\n  -C, --context N           Show N lines before and after each match\n      --max-columns N       Truncate emitted lines longer than N bytes\n      --max-total N         Stop globally after N matching lines\n      --max-bytes N         Stop globally after N output bytes\n  -z, --search-zip          Decompress .zst/.gz/.lz4 in-process\n  -a, --text                Search binary files\n  -g, --glob GLOB           Include/exclude (!GLOB) file glob\n  -d, --max-depth N         Maximum directory recursion depth\n  -j, --threads N           Number of worker threads\n  -e, --regexp PATTERN      Specify pattern explicitly (repeatable)\n      --files               Print each file that would be searched\n      --tracked             Only search git-tracked files directly from .git/index (DIRC v2/v3/v4)\n  -., --hidden              Search hidden files and directories\n  -u, --no-ignore           Do not respect .gitignore files\n      --json                Emit structured NDJSON agent output\n      --matrix              1-pass AVX2 FatTeddy multi-pattern hit matrix (1..64 -e patterns)\n      --cas-spill[=N]       Spill full output to .gfork/cas with head+tail view (default 16384 B: 4 KiB+12 KiB)\n      --scrub               Redact PII/secrets with keyed-BLAKE3 tags before stdout\n");
+    write_stdout("ggrep — pure-Goose parallel search (AVX2 literal + DFA + O(N*M) PikeVM + in-proc .zst/.gz/.lz4)\nUsage: ggrep [OPTIONS] PATTERN [PATH...]\nOptions:\n  -F, --fixed-strings       Treat pattern as a literal string\n  -E, --extended-regexp     Interpret pattern as extended regex (default)\n  -r, -R                    Recursive search (default for directories; grep-compat)\n  -i, --ignore-case         Case-insensitive search\n  -w, --word-regexp         Match whole words only\n  -n, --line-number         Show 1-based line numbers\n  -H, --with-filename       Always print file path\n  -h, --no-filename         Never print file path\n  -l, --files-with-matches  Print only paths of matching files\n  -c, --count               Print count of matching lines per file\n  -v, --invert-match        Select non-matching lines\n  -m, --max-count N         Stop after N matches per file (supports --flag=N)\n  -A, --after-context N     Show N lines after each match\n  -B, --before-context N    Show N lines before each match\n  -C, --context N           Show N lines before and after each match\n      --max-columns N       Truncate emitted lines longer than N bytes\n      --max-total N         Stop globally after N matching lines\n      --max-bytes N         Stop globally after N output bytes\n  -z, --search-zip          Decompress .zst/.gz/.lz4 in-process\n  -a, --text                Search binary files\n  -g, --glob GLOB           Include/exclude (!GLOB) file glob\n  -d, --max-depth N         Maximum directory recursion depth\n  -j, --threads N           Number of worker threads\n  -e, --regexp PATTERN      Specify pattern explicitly (repeatable)\n      --files               Print each file that would be searched\n      --tracked             Only search git-tracked files directly from .git/index (DIRC v2/v3/v4)\n  -., --hidden              Search hidden files and directories\n  -u, --no-ignore           Do not respect .gitignore files\n      --json                Emit structured NDJSON agent output\n      --matrix              1-pass AVX2 FatTeddy multi-pattern hit matrix (1..64 -e patterns)\n      --cas-spill[=N]       Spill full output to .gfork/cas with head+tail view (default 16384 B: 4 KiB+12 KiB)\n      --scrub               Redact PII/secrets with keyed-BLAKE3 tags before stdout\n");
+}
+
+// Matches `--flag VALUE` or `--flag=VALUE` (advancing `i` only when consuming the next argv token).
+fn take_long_opt(av: const (const u8[:])[:], i: i64&, a: const u8[:], flag: const u8[:], out: u8[>..]&) -> bool {
+    if a == flag {
+        if i >= av.len {
+            write_stderr(str("ggrep: ", flag, " requires a value\n")[..]);
+            exit(2);
+        }
+        out.clear();
+        out.append(av[i]);
+        i += 1;
+        return true;
+    }
+    if a.len >= flag.len + 1 && a[..flag.len] == flag && a[flag.len] == '=' {
+        if a.len == flag.len + 1 {
+            write_stderr(str("ggrep: ", flag, " requires a value\n")[..]);
+            exit(2);
+        }
+        out.clear();
+        out.append(a[flag.len + 1..]);
+        return true;
+    }
+    return false;
 }
 
 fn run_cli_paths<Z, G>(paths: const (const u8[:])[:], pat: const u8[:], opts: GrepOpts,
@@ -1736,7 +1767,10 @@ fn run_cli_paths<Z, G>(paths: const (const u8[:])[:], pat: const u8[:], opts: Gr
 }
 
 fn main() {
-    let av = args();
+    let av_raw = args();
+    var av_buf: (const u8[:])[>..] = [];
+    for s in av_raw { av_buf.push(s); }
+    let av = av_buf[..];
     var opts = GrepOpts { .. };
     var gf = GlobFilter { .. };
     var pats:  (const u8[:])[>..] = [];
@@ -1777,58 +1811,54 @@ fn main() {
                 if !ok { write_stderr("ggrep: invalid --cas-spill=N\n"); exit(2); }
                 opts.cas_spill = true;
                 opts.cas_spill_at = v;
-            }
-            else if a == "--glob" && i < av.len { glob_add(gf, av[i]); i += 1; }
-            else if a == "--regexp" && i < av.len { pats.push(av[i]); i += 1; }
-            else if a == "--max-depth" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("ggrep: invalid --max-depth\n"); exit(2); }
-                opts.max_depth = v;
-                i += 1;
-            } else if a == "--max-count" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("ggrep: invalid --max-count\n"); exit(2); }
-                opts.max_count = v;
-                i += 1;
-            } else if a == "--after-context" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("ggrep: invalid --after-context\n"); exit(2); }
-                opts.after = v;
-                i += 1;
-            } else if a == "--before-context" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("ggrep: invalid --before-context\n"); exit(2); }
-                opts.before = v;
-                i += 1;
-            } else if a == "--context" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("ggrep: invalid --context\n"); exit(2); }
-                opts.before = v;
-                opts.after = v;
-                i += 1;
-            } else if a == "--max-columns" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("ggrep: invalid --max-columns\n"); exit(2); }
-                opts.max_columns = v;
-                i += 1;
-            } else if a == "--max-total" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("ggrep: invalid --max-total\n"); exit(2); }
-                opts.max_total = v;
-                i += 1;
-            } else if a == "--max-bytes" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("ggrep: invalid --max-bytes\n"); exit(2); }
-                opts.max_bytes = v;
-                i += 1;
-            } else if a == "--threads" && i < av.len {
-                let v, ok = fs::parse_nonneg_i64(av[i]);
-                if !ok { write_stderr("ggrep: invalid --threads\n"); exit(2); }
-                opts.threads = v;
-                i += 1;
             } else {
-                write_stderr(str("ggrep: unknown option: ", a, "\n")[..]);
-                exit(2);
+                var ov: u8[>..] = [];
+                if take_long_opt(av, i, a, "--glob", ov) { glob_add(gf, ov[..]); }
+                else if a == "--regexp" {
+                    if i >= av.len { write_stderr("ggrep: --regexp requires a value\n"); exit(2); }
+                    pats.push(av[i]); i += 1;
+                } else if a.len >= 9 && a[..9] == "--regexp=" {
+                    pats.push(a[9..]);
+                } else if take_long_opt(av, i, a, "--max-depth", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("ggrep: invalid --max-depth\n"); exit(2); }
+                    opts.max_depth = v;
+                } else if take_long_opt(av, i, a, "--max-count", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("ggrep: invalid --max-count\n"); exit(2); }
+                    opts.max_count = v;
+                } else if take_long_opt(av, i, a, "--after-context", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("ggrep: invalid --after-context\n"); exit(2); }
+                    opts.after = v;
+                } else if take_long_opt(av, i, a, "--before-context", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("ggrep: invalid --before-context\n"); exit(2); }
+                    opts.before = v;
+                } else if take_long_opt(av, i, a, "--context", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("ggrep: invalid --context\n"); exit(2); }
+                    opts.before = v; opts.after = v;
+                } else if take_long_opt(av, i, a, "--max-columns", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("ggrep: invalid --max-columns\n"); exit(2); }
+                    opts.max_columns = v;
+                } else if take_long_opt(av, i, a, "--max-total", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("ggrep: invalid --max-total\n"); exit(2); }
+                    opts.max_total = v;
+                } else if take_long_opt(av, i, a, "--max-bytes", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("ggrep: invalid --max-bytes\n"); exit(2); }
+                    opts.max_bytes = v;
+                } else if take_long_opt(av, i, a, "--threads", ov) {
+                    let v, ok = fs::parse_nonneg_i64(ov[..]);
+                    if !ok { write_stderr("ggrep: invalid --threads\n"); exit(2); }
+                    opts.threads = v;
+                } else {
+                    write_stderr(str("ggrep: unknown option: ", a, "\n")[..]);
+                    exit(2);
+                }
             }
             continue;
         }
@@ -1839,6 +1869,7 @@ fn main() {
                 k += 1;
                 if c == 'F' { opts.fixed = true; }
                 else if c == 'E' { opts.fixed = false; }
+                else if c == 'r' || c == 'R' { /* recursive is already default for directories */ }
                 else if c == 'i' { opts.ignore_case = true; }
                 else if c == 'w' { opts.word_regexp = true; }
                 else if c == 'n' { opts.line_numbers = true; }
@@ -1907,7 +1938,7 @@ fn main() {
     }
 
     // `53C-CLI-HONEST-PERF` (`dmax_superopt #12`): Win32 wildcard path-glob expansion (`ggrep pat dir/*.goose`).
-    var glob_pool: u8[>..] = [];
+    var glob_pool: u8[>..]  = [];
     var glob_offs: i64[>..] = [];
     var glob_lens: i64[>..] = [];
     #if TARGET_OS == "windows" {
@@ -1921,10 +1952,10 @@ fn main() {
                                          else if sl == 2 && p[1] == ':' { p[..3] }
                                          else { p[..sl] };
                 let pat_p: const u8[:] = if sl >= 0 { p[sl + 1..] } else { p };
-                var raw_d: u8[>..] = [];
-                var matched_here: i64 = 0;
+                var raw_d:        u8[>..] = [];
+                var matched_here: i64     = 0;
                 if is_dir(dir_p) && read_dir_fast(dir_p, raw_d) {
-                    var dp: i64 = 0;
+                    var dp:     i64     = 0;
                     var joined: u8[>..] = [];
                     while dp < raw_d.len {
                         let k = raw_d[dp]; dp += 1;
