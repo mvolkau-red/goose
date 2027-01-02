@@ -24,7 +24,7 @@
 > **About this fork**: **Gfork** is the active fork of [aardappel/goose](https://github.com/aardappel/goose) developed on branch `fork` ([PR #1](https://github.com/mvolkau-red/goose/pull/1)), synced **`0` commits behind** upstream `master` (`76077934`).
 > Upstream Goose (by Wouter van Oortmerssen) eliminates heap allocation, GC, and lifetime annotations via compiler-assigned data stacks, inline variable-sized enums, and relative references — see the **[Original Upstream Goose README](docs/goose_readme.md)** for the core language tour.
 <!-- gfork:live-snapshot:start -->
-> **Live SDLC Telemetry** *(auto-synced by `gmem sdlc land` / `plan render --docs`)*: `HEAD 76d77c8a` · **`175 DONE`** · **`2 IN_PROG`** · **`71 PLANNED`** · **WIP `2/3`** · **MMR `a586ceff17a7`** · **Active**: `54A-VX-P0-SOUNDNESS-CT` (CLAIMED), `54B-OPT-CBF-CALM` (CLAIMED)
+> **Live SDLC Telemetry** *(auto-synced by `gmem sdlc land` / `plan render --docs`)*: `HEAD 99743052` · **`176 DONE`** · **`2 IN_PROG`** · **`70 PLANNED`** · **WIP `2/3`** · **MMR `b1bac647716b`** · **Active**: `54B-OPT-CBF-CALM` (CLAIMED), `54B-IORING-BENCH-DRIVER-P16-OPENLOOP` (CLAIMED)
 <!-- gfork:live-snapshot:end -->
 
 ---
