@@ -4747,6 +4747,115 @@ fn drain_gfork_wake_cold(ring: i64, ctx: Ctx&, gfork_rep: GforkReadReplica&, slo
     }
 }
 
+// 54A-LINEAR-PARSER: Cold incremental O(N) chunked HTTP/1.1 staging (0 B idle RSS, 0% non-chunked tax).
+// Contiguous same-slot tail coalescing prevents 1B/packet descriptor amplification DoS.
+root struct ChunkStaging {
+    sidx:     i64[>..]                = [],
+    st:       http::ChunkedState[>..] = [],
+    seg_sidx: i64[>..]                = [],
+    seg_off:  i64[>..]                = [],
+    seg_len:  i64[>..]                = [],
+    seg_live: i64                     = 0,
+    seg_data: u8[>..]                 = [],
+}
+
+pure fn chunk_staging_find(cs: const ChunkStaging&, sidx: i64) -> i64 {
+    for i in 0..cs.sidx.len {
+        if cs.sidx[i] == sidx { return i; }
+    }
+    return -1;
+}
+
+fn chunk_staging_compact(cs: ChunkStaging&) {
+    if cs.seg_live <= 0 {
+        cs.seg_live = 0;
+        if cs.seg_data.len > 0 { cs.seg_data = []; }
+        return;
+    }
+    if cs.seg_live >= cs.seg_data.len { return; }
+    var fresh_c: u8[>..] = [];
+    for i in 0..cs.seg_sidx.len {
+        let bo = cs.seg_off[i];
+        let bl = cs.seg_len[i];
+        cs.seg_off[i] = fresh_c.len;
+        if bl > 0 { fresh_c.append(cs.seg_data[bo..bo + bl]); }
+    }
+    cs.seg_data = copy(fresh_c);
+}
+
+fn chunk_staging_drop(cs: ChunkStaging&, sidx: i64) {
+    if cs.sidx.len == 0 && cs.seg_sidx.len == 0 { return; }
+    var wi: i64 = 0;
+    for i in 0..cs.sidx.len {
+        if cs.sidx[i] != sidx {
+            if wi != i {
+                cs.sidx[wi] = cs.sidx[i];
+                cs.st[wi] = cs.st[i];
+            }
+            wi += 1;
+        }
+    }
+    cs.sidx.resize(wi, 0);
+    cs.st.resize(wi, http::ChunkedState {});
+    var sw: i64 = 0;
+    for i in 0..cs.seg_sidx.len {
+        if cs.seg_sidx[i] != sidx {
+            if sw != i {
+                cs.seg_sidx[sw] = cs.seg_sidx[i];
+                cs.seg_off[sw] = cs.seg_off[i];
+                cs.seg_len[sw] = cs.seg_len[i];
+            }
+            sw += 1;
+        } else {
+            cs.seg_live -= cs.seg_len[i];
+        }
+    }
+    cs.seg_sidx.resize(sw, 0);
+    cs.seg_off.resize(sw, 0);
+    cs.seg_len.resize(sw, 0);
+    if cs.seg_sidx.len == 0 {
+        cs.seg_live = 0;
+        if cs.seg_data.len > 0 { cs.seg_data = []; }
+    } else if cs.seg_data.len > 65536 && cs.seg_data.len > cs.seg_live * 2 {
+        chunk_staging_compact(cs);
+    }
+}
+
+fn chunk_staging_append(cs: ChunkStaging&, sidx: i64, bytes: const u8[:], chunk_cap: i64) -> bool {
+    if bytes.len == 0 { return true; }
+    if cs.seg_live + bytes.len > chunk_cap { return false; }
+    if cs.seg_data.len + bytes.len > chunk_cap { chunk_staging_compact(cs); }
+    if cs.seg_data.len + bytes.len > chunk_cap { return false; }
+    // Coalesce contiguous tail appends for the same `sidx` (0 new descriptors on 1B/packet drips!).
+    let nseg = cs.seg_sidx.len;
+    if nseg > 0 && cs.seg_sidx[nseg - 1] == sidx &&
+       cs.seg_off[nseg - 1] + cs.seg_len[nseg - 1] == cs.seg_data.len {
+        cs.seg_data.append(bytes);
+        cs.seg_len[nseg - 1] += bytes.len;
+        cs.seg_live += bytes.len;
+        return true;
+    }
+    if nseg >= 65536 { return false; }
+    let so = cs.seg_data.len;
+    cs.seg_data.append(bytes);
+    cs.seg_sidx.push(sidx);
+    cs.seg_off.push(so);
+    cs.seg_len.push(bytes.len);
+    cs.seg_live += bytes.len;
+    return true;
+}
+
+fn chunk_staging_collect(cs: const ChunkStaging&, sidx: i64, out: u8[>..]&) {
+    out.clear();
+    for i in 0..cs.seg_sidx.len {
+        if cs.seg_sidx[i] == sidx {
+            let so = cs.seg_off[i];
+            let sl = cs.seg_len[i];
+            if sl > 0 { out.append(cs.seg_data[so..so + sl]); }
+        }
+    }
+}
+
 #hot
 fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: const u8[:], req_port: i64,
                                             writer_tid: i64, db_path: const u8[:], use_db: bool,
@@ -4847,6 +4956,11 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
     var big_rem_off:  i64[>..] = [];
     var big_rem_len:  i64[>..] = [];
     var big_rem_data: u8[>..]  = [];
+    // 54A-LINEAR-PARSER: Cold incremental O(N) chunked HTTP/1.1 staging (0 B idle RSS, 0% non-chunked tax).
+    var chunk_stg   = ChunkStaging {};
+    var chunk_delta: u8[>..] = [];
+    var chunk_stash: u8[>..] = [];
+    let chunk_cap = max(16777216, (max_body_bytes + http::MAX_HEADER_BYTES) * 4);
     if db_engine == DB_GFORK && writer_tid >= 0 {
         let _ = mput(writer_tid, GforkWriterSub { worker_tid: reply_tid, wake_ring: ring });
         let _ = mput(writer_tid, GforkWriteReq { op: GFORK_OP_CTRL, .. });
@@ -4936,6 +5050,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
 
     fn release_aux(sidx: i64) {
         if sidx < 0 || sidx >= slots.len { return; }
+        if unlikely(chunk_stg.sidx.len > 0) { chunk_staging_drop(chunk_stg, sidx); }
         let ssl = slots[sidx].tls_ssl;
         if ssl != 0 {
             tls_crypto::raw_conn_free(ssl as! u64);
@@ -5518,10 +5633,43 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.batch_ok = 0;
         ctx.batch_fail = 0;
         let in_buf = ctx_h1_buf(ctx);
+        var chunk_stashed_custom = false;
         while off < in_buf.len {
-            let consumed = http::parse_request(in_buf[off..], req);
+            let ci = if unlikely(chunk_stg.sidx.len > 0) { chunk_staging_find(chunk_stg, sidx) } else { -1 };
+            var cur_cst = if ci >= 0 { chunk_stg.st[ci] } else { http::ChunkedState {} };
+            let consumed, c_adv = http::parse_request_streaming(
+                in_buf[off..], req, cur_cst, chunk_delta, max_body_bytes,
+            );
             if consumed == 0 {
-                if req.content_len > max_body_bytes {
+                if cur_cst.active {
+                    if ci < 0 && chunk_stg.sidx.len >= MAX_REM_POOL {
+                        should_close = true;
+                        break;
+                    }
+                    if ci >= 0 {
+                        chunk_stg.st[ci] = cur_cst;
+                    } else {
+                        chunk_stg.sidx.push(sidx);
+                        chunk_stg.st.push(cur_cst);
+                    }
+                    if !chunk_staging_append(chunk_stg, sidx, chunk_delta[..], chunk_cap) {
+                        chunk_staging_drop(chunk_stg, sidx);
+                        should_close = true;
+                        break;
+                    }
+                    // Retain ONLY small header prefix + unconsumed tail (`O(1)` per packet, dropping decoded chunks!).
+                    chunk_stash.clear();
+                    chunk_stash.append(in_buf[off..off + cur_cst.hdr_len]);
+                    let tail_at = off + cur_cst.hdr_len + c_adv;
+                    if tail_at < in_buf.len { chunk_stash.append(in_buf[tail_at..]); }
+                    let st_rc_c = stash_rem(sidx, chunk_stash[..]);
+                    chunk_stashed_custom = true;
+                    if st_rc_c <= 0 {
+                        chunk_staging_drop(chunk_stg, sidx);
+                        if st_rc_c == -413 { let _ = append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY); }
+                        should_close = true;
+                    }
+                } else if req.content_len > max_body_bytes {
                     let st_e = append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY);
                     record_metrics_status(ctx.w_metrics, st_e);
                     should_close = true;
@@ -5529,12 +5677,14 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
                 break;
             }
             if consumed < 0 {
+                if ci >= 0 { chunk_staging_drop(chunk_stg, sidx); }
                 let st_e = append_h1_err_cold(ctx.wbuf, consumed);
                 record_metrics_status(ctx.w_metrics, st_e);
                 should_close = true;
                 break;
             }
             if req.content_len > max_body_bytes {
+                if ci >= 0 { chunk_staging_drop(chunk_stg, sidx); }
                 let st_e = append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY);
                 record_metrics_status(ctx.w_metrics, st_e);
                 should_close = true;
@@ -5568,8 +5718,15 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             ctx.b_off = off + req.body_off;   ctx.b_len = req.body_len;
             if unlikely(req.chunked) {
                 ctx.h1_chunked_body = true;
-                ctx.h1_body_buf.clear();
-                ctx.h1_body_buf.append(req.decoded_body[..]);
+                if ci >= 0 {
+                    chunk_staging_collect(chunk_stg, sidx, ctx.h1_body_buf);
+                    if chunk_delta.len > 0 { ctx.h1_body_buf.append(chunk_delta[..]); }
+                    // Strictly clear ChunkedState BEFORE next keep-alive/pipelined request on this connection!
+                    chunk_staging_drop(chunk_stg, sidx);
+                } else {
+                    ctx.h1_body_buf.clear();
+                    ctx.h1_body_buf.append(chunk_delta[..]);
+                }
             } else {
                 ctx.h1_chunked_body = false;
             }
@@ -5616,15 +5773,17 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         }
         if off > 0 {
             slots[sidx].last_rx_sec = now_sec;
-            slots[sidx].phase_start_sec = 0;
+            slots[sidx].phase_start_sec = if chunk_stashed_custom && !should_close { now_sec } else { 0 };
+        } else if chunk_stashed_custom && !should_close && slots[sidx].phase_start_sec == 0 {
+            slots[sidx].phase_start_sec = now_sec;
         }
-        if !should_close && off < in_buf.len {
+        if !should_close && !chunk_stashed_custom && off < in_buf.len {
             let st_rc = stash_rem(sidx, in_buf[off..]);
             if st_rc <= 0 {
                 if st_rc == -413 { let _ = append_h1_err_cold(ctx.wbuf, http::PARSE_ERR_TOO_LARGE_BODY); }
                 should_close = true;
             }
-        } else if !should_close && off >= in_buf.len {
+        } else if !should_close && !chunk_stashed_custom && off >= in_buf.len {
             slots[sidx].phase_start_sec = 0;
         }
         if should_close {

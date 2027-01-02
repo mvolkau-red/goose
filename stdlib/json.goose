@@ -5,6 +5,7 @@
 namespace json;
 
 import std;
+import os;
 import binary;
 import swar;
 import search;
@@ -1941,13 +1942,34 @@ const JSONB_PATCH_REMOVE:  u8 = 3;
 const JSONB_MAX_DEPTH:     i64 = 64;
 const JSONB_OBJ_ENT_BYTES: i64 = 14; // [hash:u32][koff:u32][klen:u16][voff:u32]
 
-pure inline fn jsonb_key_hash32(k: const u8[:]) -> u32 {
-    var h: u32 = 2166136261;
+// FNV-1a 32-bit key hash: deterministic default seed `2166136261` preserves on-disk JSONB binary
+// compatibility, while optional `seed` lets in-memory validators (`validate_unique_keys`) defeat
+// precomputed O(K^2) hash-collision floods via `json_runtime_hash_seed()` (`os::random_seed`).
+pure inline fn jsonb_key_hash32(k: const u8[:], seed: u32 = 2166136261) -> u32 {
+    var h: u32 = seed;
     for b in k {
         h ^= b;
         h *= 16777619;
     }
     return h;
+}
+
+sealed struct JsonSeedCell {
+    seed: u64 = 0,
+}
+
+var json_key_seed_cell = JsonSeedCell {};
+
+// Lazily initialized random 32-bit hash seed (1 OS CSPRNG call per thread/process, 0 syscalls after!).
+fn json_runtime_hash_seed() -> u32 {
+    let cur = atomic_detail::load_u64(json_key_seed_cell.seed);
+    if cur != 0 { return cur as! u32; }
+    let r = mix64(random_seed() ^ 0x9E3779B97F4A7C15);
+    let lo = r as! u32;
+    let s32: u32 = if lo == 0 { ((r >> 32) as! u32) | 1 } else { lo };
+    let stored: u64 = s32;
+    let prev = atomic_detail::cas_u64(json_key_seed_cell.seed, 0, stored);
+    return if prev != 0 { prev as! u32 } else { s32 };
 }
 
 struct JsonbObjKv {
@@ -1986,6 +2008,7 @@ fn validate_unique_keys(raw: const u8[:]) -> bool {
     var tab_used:     i64 = 0;
     var next_fid:     u32 = 1;
     var member = false;
+    let hseed = json_runtime_hash_seed();
 
     loop {
         if member {
@@ -2002,7 +2025,7 @@ fn validate_unique_keys(raw: const u8[:]) -> bool {
             }
             let klen = k_slab.len - koff;
             let kslice = k_slab[koff..koff + klen];
-            let kh = jsonb_key_hash32(kslice);
+            let kh = jsonb_key_hash32(kslice, hseed);
             let cur_fid = open_fid[open_fid.len - 1];
             if tab_used * 2 >= tab_idx.len {
                 var ncap = tab_idx.len;
