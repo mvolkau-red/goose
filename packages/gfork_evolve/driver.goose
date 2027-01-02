@@ -75,7 +75,7 @@ fn strip_comments(src: const u8[:], out: u8[>..]&) {
 // contracts/shields, skips whitespace after `@`/`#`, and scans qualified `::` segments when `want` has `:`.
 pure fn src_count_tok(code: const u8[:], want: const u8[:]) -> i64 {
     if want.len == 0 { return 0; }
-    var i: i64 = 0;
+    var i:   i64 = 0;
     var cnt: i64 = 0;
     let n = code.len;
     let want_prefix_sigil = (want[0] == '@' || want[0] == '#');
@@ -302,18 +302,18 @@ pure fn scan_fn_decl_tail(code: const u8[:], j: i64) -> i64, bool, bool {
 pure fn detect_fn_shields(code: const u8[:], fn_name: const u8[:]) -> u32 {
     if fn_name.len == 0 || code.len == 0 { return detect_source_shields(code); }
     let n = code.len;
-    var i: i64 = 0;
-    var depth: i64 = 0;
+    var i:          i64 = 0;
+    var depth:      i64 = 0;
     var decl_start: i64 = 0;
     var found = false;
-    var mask: u32 = SHIELD_NONE;
-    var fn_offs: i64[>..] = [];
-    var fn_ends: i64[>..] = [];
+    var mask:         u32      = SHIELD_NONE;
+    var fn_offs:      i64[>..] = [];
+    var fn_ends:      i64[>..] = [];
     var ty_name_offs: i64[>..] = [];
     var ty_name_ends: i64[>..] = [];
-    var ty_offs: i64[>..] = [];
-    var ty_ends: i64[>..] = [];
-    var ty_masks: u32[>..] = [];
+    var ty_offs:      i64[>..] = [];
+    var ty_ends:      i64[>..] = [];
+    var ty_masks:     u32[>..] = [];
     while i < n {
         let ch = code[i];
         if ch == '"' || ch == '\'' {
@@ -490,12 +490,12 @@ fn check_anti_golfing_with(base_src: const u8[:], cand_src: const u8[:],
 
     var b_lines: i64 = 1;
     for b in base_src { if b == '\n' { b_lines += 1; } }
-    var c_lines: i64 = 1;
-    var cur_len: i64 = 0;
-    var max_len: i64 = 0;
+    var c_lines:   i64 = 1;
+    var cur_len:   i64 = 0;
+    var max_len:   i64 = 0;
     var cur_semis: i64 = 0;
     var max_semis: i64 = 0;
-    var scan_i: i64 = 0;
+    var scan_i:    i64 = 0;
     while scan_i < cand_code.len {
         let ch = cand_code[scan_i];
         if ch == '"' || ch == '\'' {
@@ -532,9 +532,9 @@ fn check_anti_golfing_with(base_src: const u8[:], cand_src: const u8[:],
     if cur_semis > max_semis { max_semis = cur_semis; }
 
     // Identifier length distribution over real code tokens (skips comments AND string/char literals!).
-    var id_cnt: i64 = 0;
+    var id_cnt:   i64 = 0;
     var id_chars: i64 = 0;
-    var i: i64 = 0;
+    var i:        i64 = 0;
     while i < cand_code.len {
         let ch = cand_code[i];
         if ch == '"' || ch == '\'' {
@@ -634,13 +634,13 @@ const MAX_EVOLVE_ACTIONS:     i64 = 8;
 const MAX_EVOLVE_ACTIONS_EXT: i64 = 32;
 
 struct DynPolicy {
-    n_actions:   i64     = 8,
-    logits:      f64[32] = [0.0; 32],
-    welford_n:   i64     = 0,
-    welford_mu:  f64     = 0.0,
-    welford_m2:  f64     = 0.0,
-    lr:          f64     = 0.2,
-    rng_state:   u64     = 0x48C0E7015EED0002,
+    n_actions:  i64     = 8,
+    logits:     f64[32] = [0.0; 32],
+    welford_n:  i64     = 0,
+    welford_mu: f64     = 0.0,
+    welford_m2: f64     = 0.0,
+    lr:         f64     = 0.2,
+    rng_state:  u64     = 0x48C0E7015EED0002,
 }
 
 type DiscretePolicy = DynPolicy;
@@ -657,7 +657,7 @@ pure fn dyn_policy_init(n_actions: i64, lr: f64 = 0.2, seed: u64 = 1) -> DynPoli
     let n = if n_actions < 1 { 1 } else if n_actions > MAX_EVOLVE_ACTIONS_EXT { MAX_EVOLVE_ACTIONS_EXT } else { n_actions };
     return DynPolicy {
         n_actions: n,
-        lr: if is_finite_f64(lr) && lr > 0.0 { lr } else { 0.2 },
+        lr:        if is_finite_f64(lr) && lr > 0.0 { lr } else { 0.2 },
         rng_state: 0x48C0E7015EED0002 ^ seed,
     };
 }
@@ -666,7 +666,7 @@ fn dyn_policy_probs_legal(p: const DynPolicy&, legal_mask: u64, probs_out: f64[:
     let n = if p.n_actions < MAX_EVOLVE_ACTIONS_EXT { p.n_actions } else { MAX_EVOLVE_ACTIONS_EXT };
     if n <= 0 || probs_out.len < n { return 0; }
     var n_legal: i64 = 0;
-    var max_l: f64 = -1.0e30;
+    var max_l:   f64 = -1.0e30;
     for a in 0..n {
         probs_out[a] = 0.0;
         if ((legal_mask >> (a as! u64)) & 1) != 0 {
@@ -704,7 +704,7 @@ fn dyn_policy_sample_legal(p: DynPolicy&, legal_mask: u64) -> i64 {
     let nl = dyn_policy_probs_legal(p, legal_mask, probs[..]);
     if nl == 0 { return -1; }
     let u = ((policy_next_u64(p.rng_state) >> 11) as f64) * (1.0 / 9007199254740992.0);
-    var cdf: f64 = 0.0;
+    var cdf:        f64 = 0.0;
     var last_legal: i64 = -1;
     for a in 0..n {
         if ((legal_mask >> (a as! u64)) & 1) != 0 {
@@ -727,8 +727,8 @@ fn dyn_policy_update_loo_rb(p: DynPolicy&, legal_mask: u64,
     }
     var probs: f64[32] = [0.0; 32];
     if dyn_policy_probs_legal(p, legal_mask, probs[..]) == 0 { return false; }
-    var min_r: f64 = 1.0e100;
-    var max_r: f64 = -1.0e100;
+    var min_r:     f64 = 1.0e100;
+    var max_r:     f64 = -1.0e100;
     var legal_cnt: i64 = 0;
     for i in 0..k {
         let r = rewards[i];
@@ -785,13 +785,13 @@ fn dyn_policy_update_loo_rb(p: DynPolicy&, legal_mask: u64,
 pure fn policy_init(bn: prof::BottleneckClass, lr: f64 = 0.2) -> DiscretePolicy {
     var p = dyn_policy_init(MAX_EVOLVE_ACTIONS, lr, 0x0800000000000003);
     match bn {
-        .Compute  => { p.logits[0] = 1.0; p.logits[6] = 1.2; p.logits[1] = 0.6; },
-        .MemBw    => { p.logits[2] = 1.4; p.logits[5] = 1.1; p.logits[6] = 1.2; },
-        .LlcLat   => { p.logits[4] = 1.3; p.logits[2] = 1.0; p.logits[5] = 0.9; },
-        .Branch   => { p.logits[3] = 1.4; p.logits[0] = 0.8; p.logits[7] = 0.6; },
-        .Alloc    => { p.logits[5] = 1.6; p.logits[4] = 1.0; p.logits[7] = 0.7; },
+        .Compute => { p.logits[0] = 1.0; p.logits[6] = 1.2; p.logits[1] = 0.6; },
+        .MemBw => { p.logits[2] = 1.4; p.logits[5] = 1.1; p.logits[6] = 1.2; },
+        .LlcLat => { p.logits[4] = 1.3; p.logits[2] = 1.0; p.logits[5] = 0.9; },
+        .Branch => { p.logits[3] = 1.4; p.logits[0] = 0.8; p.logits[7] = 0.6; },
+        .Alloc => { p.logits[5] = 1.6; p.logits[4] = 1.0; p.logits[7] = 0.7; },
         .IoOffCpu => { p.logits[7] = 1.0; p.logits[1] = 0.7; },
-        .GpuOvh   => { p.logits[2] = 1.2; p.logits[6] = 1.0; },
+        .GpuOvh => { p.logits[2] = 1.2; p.logits[6] = 1.0; },
     };
     return p;
 }
@@ -818,21 +818,6 @@ struct StructuralSeed {
     action_id: i64 = 0,
     gain_est:  i64 = 1,
     reg_cost:  i64 = 1,
-}
-
-pure fn find_from(hay: const u8[:], needle: const u8[:], start: i64) -> i64 {
-    if needle.len == 0 { return start; }
-    if start < 0 || start + needle.len > hay.len { return -1; }
-    var i = start;
-    while i + needle.len <= hay.len {
-        var ok = true;
-        for j in 0..needle.len {
-            if hay[i + j] != needle[j] { ok = false; break; }
-        }
-        if ok { return i; }
-        i += 1;
-    }
-    return -1;
 }
 
 // Finds closing `"` respecting `\"` escapes inside a JSON string starting right after the opening `"`.
@@ -884,7 +869,7 @@ pure fn fn_name_matches(fn_nm: const u8[:], target_fn: const u8[:]) -> bool {
 fn parse_structural_seeds_json(raw_json: const u8[:], target_fn: const u8[:],
                                out_seeds: StructuralSeed[>..]&) -> i64 {
     out_seeds.clear();
-    let arr_idx = find_from(raw_json, "\"findings\":[", 0);
+    let arr_idx = find_bytes(raw_json, "\"findings\":[");
     var pos: i64 = if arr_idx >= 0 { arr_idx + 12 } else { 0 };
     let n = raw_json.len;
     while pos < n {
@@ -895,24 +880,24 @@ fn parse_structural_seeds_json(raw_json: const u8[:], target_fn: const u8[:],
         let slice = raw_json[pos..obj_end + 1];
         pos = obj_end + 1;
 
-        let ri = find_from(slice, "\"rule\":\"", 0);
+        let ri = find_bytes(slice, "\"rule\":\"");
         if ri < 0 { continue; }
         let re = find_json_str_end(slice, ri + 8);
         if re < 0 { continue; }
         let rule = slice[ri + 8..re];
 
-        var aid: i64 = -1;
-        var gain: i64 = 1;
+        var aid:   i64 = -1;
+        var gain:  i64 = 1;
         var rcost: i64 = 1;
-        if synth_bytes_eq(rule, "U7")               { aid = 1; gain = 5; rcost = 1; }
-        else if synth_bytes_eq(rule, "U8")          { aid = 2; gain = 6; rcost = 4; }
-        else if synth_bytes_eq(rule, "U9")          { aid = 3; gain = 4; rcost = 1; }
-        else if synth_bytes_eq(rule, "U10")         { aid = 4; gain = 3; rcost = 1; }
+        if synth_bytes_eq(rule, "U7") { aid = 1; gain = 5; rcost = 1; }
+        else if synth_bytes_eq(rule, "U8") { aid = 2; gain = 6; rcost = 4; }
+        else if synth_bytes_eq(rule, "U9") { aid = 3; gain = 4; rcost = 1; }
+        else if synth_bytes_eq(rule, "U10") { aid = 4; gain = 3; rcost = 1; }
         else if synth_bytes_eq(rule, "U10-TempArr") { aid = 5; gain = 5; rcost = 2; }
         if aid < 0 { continue; }
 
         var fn_nm: const u8[:] = slice[0..0];
-        let fi = find_from(slice, "\"fn\":\"", 0);
+        let fi = find_bytes(slice, "\"fn\":\"");
         if fi >= 0 {
             let fe = find_json_str_end(slice, fi + 6);
             if fe > fi + 6 { fn_nm = slice[fi + 6..fe]; }
@@ -920,7 +905,7 @@ fn parse_structural_seeds_json(raw_json: const u8[:], target_fn: const u8[:],
         if !fn_name_matches(fn_nm, target_fn) { continue; }
 
         var ln: i64 = 0;
-        let li = find_from(slice, "\"line\":", 0);
+        let li = find_bytes(slice, "\"line\":");
         if li >= 0 {
             var p = li + 7;
             while p < slice.len && slice[p] >= '0' && slice[p] <= '9' {
@@ -985,54 +970,38 @@ struct OptimizeConfig {
 }
 
 root struct OptimizeResult {
-    ok:                bool    = false,
-    accepted:          bool    = false,
-    spec_lock_hex:     u8[>..] = [],
-    seeds_found:       i64     = 0,
-    seeds_selected:    i64     = 0,
-    rag_hits:          i64     = 0,
-    savi_rejected:     bool    = false,
-    verdict_pass:      bool    = false,
-    anti_golf_pass:    bool    = false,
-    diff_out:          u8[>..] = [],
+    ok:             bool    = false,
+    accepted:       bool    = false,
+    spec_lock_hex:  u8[>..] = [],
+    seeds_found:    i64     = 0,
+    seeds_selected: i64     = 0,
+    rag_hits:       i64     = 0,
+    savi_rejected:  bool    = false,
+    verdict_pass:   bool    = false,
+    anti_golf_pass: bool    = false,
+    blame_mask:     u32     = 0,
+    diff_out:       u8[>..] = [],
 }
 
 fn resolve_goose_exe(cfg_bin: const u8[:], out: u8[>..]&) {
     out.clear();
     if cfg_bin.len > 0 && file_exists(cfg_bin) { out.append(cfg_bin); return; }
-    if env("GOOSE_BIN", out) && out.len > 0 && file_exists(out[..]) { return; }
-    out.clear();
-    let cands: (const u8[:])[4] = [
-        "build_win/goose.exe",
-        "./build_win/goose.exe",
-        "build/goose",
-        "./build/goose",
-    ];
-    for c in cands {
-        if file_exists(c) { out.append(c); return; }
-    }
-    out.append("goose");
-}
-
-pure fn is_lower_hex(c: u8) -> bool {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    resolve_goose_bin(out);
 }
 
 // Extracts and validates a 64-char lowercase hex `hardened_spec_lock_blake3` bounded by closing `"`.
 fn extract_spec_lock_hex(verdict_json: const u8[:], out_hex: u8[>..]&) -> bool {
     out_hex.clear();
-    var p = find_from(verdict_json, "\"hardened_spec_lock_blake3\":\"", 0);
+    var p = find_bytes(verdict_json, "\"hardened_spec_lock_blake3\":\"");
     var off: i64 = 29;
     if p < 0 {
-        p = find_from(verdict_json, "\"spec_lock_blake3\":\"", 0);
+        p = find_bytes(verdict_json, "\"spec_lock_blake3\":\"");
         off = 20;
     }
     if p < 0 || p + off + 64 >= verdict_json.len { return false; }
     if verdict_json[p + off + 64] != '"' { return false; }
     let hex_s = verdict_json[p + off..p + off + 64];
-    for b in hex_s {
-        if !is_lower_hex(b) { return false; }
-    }
+    if !is_valid_hex64(hex_s) { return false; }
     out_hex.append(hex_s);
     return true;
 }
@@ -1046,7 +1015,7 @@ fn verify_candidate_with_spec_lock(gbin: const u8[:], cand_file: const u8[:],
     out_json.clear();
     if spec_lock_hex.len != 64 { return false; }
     var stdout_buf: u8[>..] = [];
-    var err_buf: u8[>..] = [];
+    var err_buf:    u8[>..] = [];
     let sl_flag = str("--spec-lock=", spec_lock_hex);
     let av: (const u8[:])[6] = [gbin, "check", cand_file, "--verdict=full", "--format=json", sl_flag[..]];
     let rc = proc::run_args(av[..], stdout_buf, err_buf);
@@ -1080,7 +1049,7 @@ fn build_unified_diff(file_path: const u8[:], base_src: const u8[:], cand_src: c
 //   5) Enforces fail-closed `--verdict=full --spec-lock=<hash>` on unique temp file + BLAKE3 CAS receipt + diff!
 fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
             base_samples: const f64[:], cand_samples: const f64[:],
-            rag: const PatternRag&, s_idx: const gfork_search::SearchIndex&, s_lex: const gfork_search::LexicalIndex&,
+            rag:          const PatternRag&, s_idx: const gfork_search::SearchIndex&, s_lex: const gfork_search::LexicalIndex&,
             cfg: const OptimizeConfig&, res: OptimizeResult&) -> bool {
     res.ok = false;
     res.accepted = false;
@@ -1091,6 +1060,7 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
     res.savi_rejected = false;
     res.verdict_pass = false;
     res.anti_golf_pass = false;
+    res.blame_mask = 0;
     res.diff_out.clear();
     if !file_exists(file) { return false; }
     var base_src: u8[>..] = [];
@@ -1130,22 +1100,31 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
         res.rag_hits = hits.len;
     }
 
-    // 4. Always-valid `SAVI` PMU gate via canonical `savi_eval_speedup` (`CP-159` dedup!).
-    let savi_pass, speedup = savi_eval_speedup(base_samples, cand_samples, cfg.alpha);
-    if !savi_pass {
-        res.savi_rejected = true;
-    }
-
-    // 5. Law-2 Anti-Golfing Gate!
-    var ag = AntiGolfReport {};
-    res.anti_golf_pass = check_anti_golfing(base_src[..], cand_src, speedup, ag);
+    // 4-6. Unified CertifiedOracle (Pi) Airlock (`55A-ORACLE-V2-GENERIC-CAND`):
+    //      runs SAVI + Law-2 Anti-Golfing BEFORE invoking the compiler `--verdict=full --spec-lock=<hash>` gate,
+    //      then settles all 4 airlock stages conjunctively through ONE canonical `certify_candidate_airlock`!
+    let dummy_pack = UnslopPack {};
+    let pre_cfg = CertifiedOracleCfg {
+        policy:                   AntiGolfPolicy.StrictGoose,
+        alpha:                    cfg.alpha,
+        check_manifest:           false,
+        check_canary:             false,
+        check_pack:               false,
+        check_savi:               true,
+        require_strict_monotonic: false,
+        require_source_check:     true,
+    };
+    let pre_v = certify_candidate_airlock(dummy_pack, pre_cfg, "", "", true, false, false,
+                                          true, base_src[..], cand_src, base_samples, cand_samples, 1.0);
+    res.savi_rejected = !pre_v.gate_savi;
+    res.anti_golf_pass = pre_v.gate_anti_golf;
     if !res.anti_golf_pass {
         res.ok = true;
         res.accepted = false;
+        res.blame_mask = pre_v.blame_mask;
         return true;
     }
 
-    // 6. Fail-closed `--verdict=full --spec-lock=<hash>` compiler proof check on unique temp candidate file!
     var tdir: u8[>..] = [];
     if !temp_dir(tdir) { return false; }
     var dig_hex: u8[>..] = [];
@@ -1155,9 +1134,11 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
     defer { let _ = delete_file(cpath[..]); }
 
     var cv_json: u8[>..] = [];
-    res.verdict_pass = verify_candidate_with_spec_lock(gbin[..], cpath[..], res.spec_lock_hex[..], cv_json);
+    let spec_ok = verify_candidate_with_spec_lock(gbin[..], cpath[..], res.spec_lock_hex[..], cv_json);
+    res.verdict_pass = spec_ok;
+    res.blame_mask = pre_v.blame_mask | (if !spec_ok { GEPA_BLAME_SPEC } else { 0 });
     res.ok = true;
-    if res.verdict_pass && !res.savi_rejected {
+    if pre_v.accepted && spec_ok {
         res.accepted = true;
         build_unified_diff(file, base_src[..], cand_src, res.diff_out);
         if chosen.len > 0 || hits.len > 0 {
@@ -1187,15 +1168,20 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
 }
 
 // ============================================================================
-// CP-190a (`E5-3`): `GEPA-Compiler` Blame-Tag Mutation & 25% Pareto-Merge Crossover
+// Unified Canonical Blame Schema (`CP-190a` + `55A-ORACLE-V2-GENERIC-CAND`)
+// Single source of truth for `tools/tune.goose`, `driver.goose`, & `unslop_pack.goose`!
 // ============================================================================
 
-const GEPA_BLAME_SPILL: u32 = 1;
-const GEPA_BLAME_DSB:   u32 = 2;
-const GEPA_BLAME_JCC:   u32 = 4;
-const GEPA_BLAME_ALIAS: u32 = 8;
+const GEPA_BLAME_SPILL:    u32 = 1;   // bit0: register spill / high stack ratio
+const GEPA_BLAME_DSB:      u32 = 2;   // bit1: DSB / OpCache code-size cliff
+const GEPA_BLAME_JCC:      u32 = 4;   // bit2: JCC 32B boundary / branch mispredict
+const GEPA_BLAME_ALIAS:    u32 = 8;   // bit3: SIMD alias / vectorization miss
+const GEPA_BLAME_REFUTE:   u32 = 16;  // bit4: CertifiedOracle fast `refute` counterexample
+const GEPA_BLAME_SPEC:     u32 = 32;  // bit5: `--verdict=full` / `--spec-lock` / AntiGolf fail
+const GEPA_BLAME_CANARY:   u32 = 64;  // bit6: inverted-canary fail-closed abort
+const GEPA_BLAME_MANIFEST: u32 = 128; // bit7: `judge_manifest_blake3` mid-run tamper abort
 
-// Maps structured compiler blame tags (`SPILL`/`DSB`/`JCC`/`ALIAS`) to prioritized mutation family IDs
+// Maps structured compiler/oracle blame tags (`SPILL`/`DSB`/`JCC`/`ALIAS`) to prioritized mutation family IDs
 // (`0=reduce_unroll_register_pressure`, `1=shrink_cold_split_dsb`, `2=branchless_select`, `3=add_distinct_chunk`).
 pure fn gepa_blame_to_action(blame_mask: u32, step: i64) -> i64 {
     if (blame_mask & GEPA_BLAME_ALIAS) != 0 { return 3; }
@@ -1219,6 +1205,6 @@ fn gepa_pareto_merge_knobs(a: const f64[:], b: const f64[:], blame_mask: u32, st
         }
     }
     if d >= 1 && (blame_mask & GEPA_BLAME_SPILL) != 0 { out_k[0] = clamp(out_k[0] * 0.5, 0.0, 1.0); }
-    if d >= 2 && (blame_mask & GEPA_BLAME_DSB) != 0   { out_k[1] = clamp(out_k[1] * 0.5, 0.0, 1.0); }
-    if d >= 4 && (blame_mask & GEPA_BLAME_JCC) != 0   { out_k[3] = 1.0; }
+    if d >= 2 && (blame_mask & GEPA_BLAME_DSB) != 0 { out_k[1] = clamp(out_k[1] * 0.5, 0.0, 1.0); }
+    if d >= 4 && (blame_mask & GEPA_BLAME_JCC) != 0 { out_k[3] = 1.0; }
 }
