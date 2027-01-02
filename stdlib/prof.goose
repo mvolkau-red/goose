@@ -2106,17 +2106,17 @@ fn assert_budget<F>(lim: BudgetLimits) -> BudgetResult {
 // `proc_sched_stats`, & `io_amp_report` — 0 allocs, <= 8 KiB!)
 // ============================================================================
 
-const HDR_SUB_BITS:    i64 = 6;   // 64 sub-buckets per power-of-2 octave (<= 1.56% resolution!)
+const HDR_SUB_BITS:    i64 = 6;    // 64 sub-buckets per power-of-2 octave (<= 1.56% resolution!)
 const HDR_SUB_COUNT:   i64 = 64;
-const HDR_OCTAVES:     i64 = 31;  // Covers 0 ns .. 2^37 ns (~137 seconds!)
+const HDR_OCTAVES:     i64 = 31;   // Covers 0 ns .. 2^36 - 1 ns (~68.72 seconds; overflow clamped to max_ns)
 const HDR_NUM_BUCKETS: i64 = 1984; // 31 * 64 = 1984 -> 7,936 B counts + 32 B meta = 7,968 B <= 8 KiB!
 
 struct HdrHist {
-    counts: u32[1984] = [0; 1984],
-    total:  u64       = 0,
-    min_ns: i64       = 9223372036854775807,
-    max_ns: i64       = 0,
-    _pad:   i64       = 0,
+    counts:    u32[1984] = [0; 1984],
+    total:     u64       = 0,                   // Exact sum(counts[..]) ALWAYS (never diverges on u32 sat!)
+    min_ns:    i64       = 9223372036854775807,
+    max_ns:    i64       = 0,
+    sat_drops: u64       = 0,                   // Reuses former _pad (0 B growth): samples dropped on u32::MAX bucket sat
 }
 #assert sizeof<HdrHist> <= 8192;
 
@@ -2142,24 +2142,69 @@ pure fn hdr_bucket_val(idx: i64) -> i64 {
     return (((HDR_SUB_COUNT + sub) as u64) << (shift as! u64)) as! i64;
 }
 
+// Conservative Gil Tene bucket upper edge (inclusive) eliminating -1.56% systematic under-reporting bias.
+pure fn hdr_bucket_hi(idx: i64) -> i64 {
+    if idx <= 0 { return 0; }
+    if idx < HDR_SUB_COUNT { return idx; }
+    let ci = if idx >= HDR_NUM_BUCKETS { HDR_NUM_BUCKETS - 1 } else { idx };
+    let oct = ci / HDR_SUB_COUNT;
+    let sub = ci - oct * HDR_SUB_COUNT;
+    let shift = oct - 1;
+    let lo = ((HDR_SUB_COUNT + sub) as u64) << (shift as! u64);
+    let step = (1 as u64) << (shift as! u64);
+    return (lo + step - 1) as! i64;
+}
+
 fn hdr_reset(h: HdrHist&) {
     for i in 0..HDR_NUM_BUCKETS { h.counts[i] = 0; }
     h.total = 0;
     h.min_ns = 9223372036854775807;
     h.max_ns = 0;
+    h.sat_drops = 0;
 }
 
 fn hdr_record(h: HdrHist&, val_ns: i64) {
     let v = if val_ns < 0 { 0 } else { val_ns };
     let bi = hdr_bucket_idx(v);
-    if h.counts[bi] < 4294967295 { h.counts[bi] += 1; }
-    h.total += 1;
+    if h.counts[bi] < 4294967295 {
+        h.counts[bi] += 1;
+        h.total += 1;
+    } else {
+        h.sat_drops += 1;
+    }
     if v < h.min_ns { h.min_ns = v; }
     if v > h.max_ns { h.max_ns = v; }
 }
 
-// Gil Tene Coordinated-Omission (CO) corrected recorder: whenever a stall exceeds `expected_interval_ns`,
-// backfills the omitted synthetic samples `val - interval, val - 2*interval, ...` so pauses cannot hide!
+// Lossless saturating monoid merge across workers (`dst.total == sum(dst.counts)` preserved even on u32::MAX sat!).
+fn hdr_merge(dst: HdrHist&, src: const HdrHist&) {
+    if src.total == 0 && src.sat_drops == 0 { return; }
+    let src_drops = src.sat_drops; // Snapshot before loop so self-alias `hdr_merge(h, h)` never double-counts sat_drops!
+    let src_min = src.min_ns;
+    let src_max = src.max_ns;
+    for i in 0..HDR_NUM_BUCKETS {
+        let s = src.counts[i] as u64;
+        if s == 0 { continue; }
+        let cur = dst.counts[i] as u64;
+        let room = 4294967295 - cur;
+        if s <= room {
+            dst.counts[i] = (cur + s) as! u32;
+            dst.total += s;
+        } else {
+            dst.counts[i] = 4294967295;
+            dst.total += room;
+            dst.sat_drops += s - room;
+        }
+    }
+    dst.sat_drops += src_drops;
+    if src_min < dst.min_ns { dst.min_ns = src_min; }
+    if src_max > dst.max_ns { dst.max_ns = src_max; }
+}
+
+// Gil Tene Coordinated-Omission (CO) corrected recorder for CLOSED-LOOP service times ONLY:
+// whenever a stall exceeds `expected_interval_ns`, backfills omitted samples `val - interval, ...`.
+// WARNING: NEVER pass open-loop sojourn (`done_ns - exp_ns`) here (causes quadratic O(N^2) double-CO);
+// use `DualHdr` + `hdr_record_open_loop` for open-loop schedules!
 fn hdr_record_co(h: HdrHist&, val_ns: i64, expected_interval_ns: i64) {
     let v = if val_ns < 0 { 0 } else { val_ns };
     hdr_record(h, v);
@@ -2177,6 +2222,8 @@ fn hdr_record_co(h: HdrHist&, val_ns: i64, expected_interval_ns: i64) {
 pure fn hdr_percentile(h: const HdrHist&, p: f64) -> i64 {
     if h.total == 0 || !is_finite(p) { return 0; }
     let pc = clamp(p, 0.0, 100.0);
+    if pc <= 0.0 { return h.min_ns; }
+    if pc >= 100.0 { return h.max_ns; }
     let target_f = (pc / 100.0) * h.total;
     let target = max(1, ceil(target_f) as! u64);
     var acc: u64 = 0;
@@ -2185,8 +2232,8 @@ pure fn hdr_percentile(h: const HdrHist&, p: f64) -> i64 {
         if c == 0 { continue; }
         acc += c;
         if acc >= target {
-            let v = hdr_bucket_val(i);
-            return if v > h.max_ns { h.max_ns } else { v };
+            let hi = if i == HDR_NUM_BUCKETS - 1 { h.max_ns } else { hdr_bucket_hi(i) };
+            return clamp(hi, h.min_ns, h.max_ns);
         }
     }
     return h.max_ns;
@@ -2197,6 +2244,42 @@ pure fn hdr_p95(h: const HdrHist&) -> i64 = hdr_percentile(h, 95.0);
 pure fn hdr_p99(h: const HdrHist&) -> i64 = hdr_percentile(h, 99.0);
 pure fn hdr_p999(h: const HdrHist&) -> i64 = hdr_percentile(h, 99.9);
 pure fn hdr_p9999(h: const HdrHist&) -> i64 = hdr_percentile(h, 99.99);
+
+pure fn hdr_bucket_mid_clamped(h: const HdrHist&, idx: i64) -> f64 {
+    let raw_lo = hdr_bucket_val(idx);
+    let raw_hi = if idx == HDR_NUM_BUCKETS - 1 { h.max_ns } else { hdr_bucket_hi(idx) };
+    let lo = max(h.min_ns, raw_lo);
+    let hi = min(h.max_ns, raw_hi);
+    if lo >= hi { return hi; }
+    // `lo + 0.5 * (hi - lo)` avoids signed `i64` `(lo + hi)` overflow for latencies > i64::MAX / 2!
+    return lo + 0.5 * (hi - lo);
+}
+
+pure fn hdr_mean_ns(h: const HdrHist&) -> f64 {
+    if h.total == 0 { return 0.0; }
+    var sum: f64 = 0.0;
+    for i in 0..HDR_NUM_BUCKETS {
+        let c = h.counts[i];
+        if c == 0 { continue; }
+        sum += hdr_bucket_mid_clamped(h, i) * c;
+    }
+    return sum / h.total;
+}
+
+// Bessel-corrected sample standard deviation (`N - 1` denominator; 0.0 when `total < 2`).
+pure fn hdr_stddev_ns(h: const HdrHist&) -> f64 {
+    if h.total < 2 { return 0.0; }
+    let mu = hdr_mean_ns(h);
+    var m2: f64 = 0.0;
+    for i in 0..HDR_NUM_BUCKETS {
+        let c = h.counts[i];
+        if c == 0 { continue; }
+        let d = hdr_bucket_mid_clamped(h, i) - mu;
+        m2 += d * d * c;
+    }
+    let denom = (h.total - 1) as f64;
+    return if m2 > 0.0 && denom > 0.0 { sqrt(m2 / denom) } else { 0.0 };
+}
 
 // Zero-alloc two-sample Kolmogorov-Smirnov statistic `sup |F_a(x) - F_b(x)|` in `[0.0, 1.0]`.
 // Catches equal-mean bimodal timing mixtures where Welch |t| == 0.000!
@@ -2225,6 +2308,137 @@ pure fn hdr_fanout_percentile(h: const HdrHist&, fanout_k: i64, p: f64) -> i64 {
     return hdr_percentile(h, p_single);
 }
 
+// `54A-PROF-HDR-PACER-CO-FIX`: Dual raw service-time + open-loop CO sojourn histogram (`<= 16 KiB` L1d-safe).
+// Structurally eliminates quadratic double-CO inflation by recording each open-loop arrival ONCE in `raw` and ONCE in `co`!
+struct DualHdr {
+    raw:              HdrHist = HdrHist {},
+    co:               HdrHist = HdrHist {},
+    dropped_arrivals: u64     = 0,
+}
+#assert sizeof<DualHdr> <= 16384;
+
+fn dual_hdr_reset(d: DualHdr&) {
+    hdr_reset(d.raw);
+    hdr_reset(d.co);
+    d.dropped_arrivals = 0;
+}
+
+fn dual_hdr_merge(dst: DualHdr&, src: const DualHdr&) {
+    hdr_merge(dst.raw, src.raw);
+    hdr_merge(dst.co, src.co);
+    dst.dropped_arrivals += src.dropped_arrivals;
+}
+
+// Canonical open-loop recorder: `raw` captures service time (`done - start`), `co` captures full open-loop
+// sojourn (`done - min(start, scheduled)`). Never backfills synthetic samples onto sojourn times!
+fn hdr_record_open_loop(d: DualHdr&, scheduled_ns: i64, start_ns: i64, done_ns: i64) {
+    let raw_ns = max(1, done_ns - start_ns);
+    let sojourn_ns = max(1, done_ns - min(start_ns, scheduled_ns));
+    hdr_record(d.raw, raw_ns);
+    hdr_record(d.co, sojourn_ns);
+}
+
+// CI SLA Threshold Gate (`prof::hdr_check_sla`) — fail-closed on empty hist or invalid limits!
+const SLA_OK:        u8 = 0;
+const SLA_BAD_INPUT: u8 = 1;
+const SLA_EMPTY:     u8 = 2;
+const SLA_P50_FAIL:  u8 = 4;
+const SLA_P95_FAIL:  u8 = 8;
+const SLA_P99_FAIL:  u8 = 16;
+const SLA_P999_FAIL: u8 = 32;
+const SLA_MAX_FAIL:  u8 = 64;
+const SLA_MEAN_FAIL: u8 = 128;
+
+struct SlaLimits {
+    max_p50_ns:  i64 = 0, // 0 disables individual check; <0 fails closed with SLA_BAD_INPUT!
+    max_p95_ns:  i64 = 0,
+    max_p99_ns:  i64 = 0,
+    max_p999_ns: i64 = 0,
+    max_max_ns:  i64 = 0,
+    max_mean_ns: f64 = 0.0,
+}
+
+struct SlaReport {
+    passed:  bool = false,
+    flags:   u8   = SLA_BAD_INPUT,
+    p50_ns:  i64  = 0,
+    p95_ns:  i64  = 0,
+    p99_ns:  i64  = 0,
+    p999_ns: i64  = 0,
+    max_ns:  i64  = 0,
+    mean_ns: f64  = 0.0,
+}
+
+pure fn hdr_check_sla(h: const HdrHist&, lim: SlaLimits) -> SlaReport {
+    if lim.max_p50_ns < 0 || lim.max_p95_ns < 0 || lim.max_p99_ns < 0 ||
+       lim.max_p999_ns < 0 || lim.max_max_ns < 0 ||
+       !is_finite(lim.max_mean_ns) || lim.max_mean_ns < 0.0 {
+        return SlaReport { passed: false, flags: SLA_BAD_INPUT };
+    }
+    if h.total == 0 {
+        return SlaReport { passed: false, flags: SLA_EMPTY };
+    }
+    let p50 = hdr_p50(h);
+    let p95 = hdr_p95(h);
+    let p99 = hdr_p99(h);
+    let p999 = hdr_p999(h);
+    let mean = hdr_mean_ns(h);
+    var flags: u8 = SLA_OK;
+    if lim.max_p50_ns > 0 && p50 > lim.max_p50_ns { flags |= SLA_P50_FAIL; }
+    if lim.max_p95_ns > 0 && p95 > lim.max_p95_ns { flags |= SLA_P95_FAIL; }
+    if lim.max_p99_ns > 0 && p99 > lim.max_p99_ns { flags |= SLA_P99_FAIL; }
+    if lim.max_p999_ns > 0 && p999 > lim.max_p999_ns { flags |= SLA_P999_FAIL; }
+    if lim.max_max_ns > 0 && h.max_ns > lim.max_max_ns { flags |= SLA_MAX_FAIL; }
+    if lim.max_mean_ns > 0.0 && mean > lim.max_mean_ns { flags |= SLA_MEAN_FAIL; }
+    return SlaReport {
+        passed:  flags == SLA_OK,
+        flags:   flags,
+        p50_ns:  p50,
+        p95_ns:  p95,
+        p99_ns:  p99,
+        p999_ns: p999,
+        max_ns:  h.max_ns,
+        mean_ns: mean,
+    };
+}
+
+// Gil Tene HdrHistogram `.hgrm` logarithmic spectrum exporter (`unit_scale = 1000.0` -> us, `1.0` -> ns).
+// Returns false fail-closed on empty histogram or invalid `unit_scale`.
+fn hdr_format_hgrm(out: u8[>..]&, h: const HdrHist&, unit_scale: f64 = 1000.0) -> bool {
+    if h.total == 0 || !is_finite(unit_scale) || !(unit_scale > 0.0) || !is_finite(h.max_ns / unit_scale) {
+        return false;
+    }
+    let pcts: f64[18] = [
+        0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0,
+        95.0, 97.5, 99.0, 99.5, 99.9, 99.95, 99.99, 100.0,
+    ];
+    format(out, "       Value     Percentile TotalCount 1/(1-Percentile)\n\n");
+    for pi in 0..pcts.len {
+        let p = pcts[pi];
+        let v_scaled = hdr_percentile(h, p) / unit_scale;
+        let frac = p / 100.0;
+        let cnt = if p <= 0.0 {
+            1 as u64
+        } else if p >= 100.0 {
+            h.total
+        } else {
+            max(1, ceil(frac * h.total) as! u64)
+        };
+        format(out, v_scaled, " ", frac, " ", cnt, " ");
+        if p >= 100.0 {
+            format(out, "Infinity\n");
+        } else {
+            format(out, 1.0 / (1.0 - frac), "\n");
+        }
+    }
+    let mu = hdr_mean_ns(h) / unit_scale;
+    let sd = hdr_stddev_ns(h) / unit_scale;
+    let mx = h.max_ns / unit_scale;
+    format(out, "#[Mean    = ", mu, ", StdDeviation   = ", sd, "]\n");
+    format(out, "#[Max     = ", mx, ", Total count    = ", h.total, ", SatDrops = ", h.sat_drops, "]\n");
+    return true;
+}
+
 // Open-loop arrival-schedule pacer (`expected_ns = start_ns + seq * interval_ns`),
 // decoupling intended arrival times from server stalls so tail latency is measured honestly!
 struct OpenLoopPacer {
@@ -2248,6 +2462,132 @@ fn pacer_next_expected_ns(p: OpenLoopPacer&) -> i64 {
     let exp = p.start_ns + p.seq * p.interval_ns;
     p.seq += 1;
     return exp;
+}
+
+// `54A-PROF-HDR-PACER-CO-FIX`: Exact Closed-Form Piecewise-Linear Citardauq StagePacer (`Constant` & `Poisson`).
+// Solves `int_{t0}^{t1} r(t) dt = E` (`E = 1` constant, `E = -ln(U)` Poisson) across arbitrary ramp-up, plateau,
+// ramp-down, and `0 -> 0` pause segments with ZERO catastrophic cancellation, ZERO NaN, and unbounded CO default!
+enum ArrivalMode {
+    Constant,
+    Poisson,
+}
+
+struct StageSeg {
+    duration_s: f64 = 0.0,
+    start_rps:  f64 = 0.0,
+    end_rps:    f64 = 0.0,
+}
+
+const STAGE_PACER_MAX_SEGS: i64 = 16;
+
+struct StagePacer {
+    segs:             StageSeg[16] = [StageSeg {}; 16],
+    n_segs:           i64          = 0,
+    cur_seg:          i64          = 0,
+    mode:             ArrivalMode  = ArrivalMode.Constant,
+    start_ns:         i64          = 0,
+    seg_start_s:      f64          = 0.0,
+    t_in_seg:         f64          = 0.0,
+    rng_state:        u64          = 0x9E3779B97F4A7C15,
+    max_backlog_ns:   i64          = 0, // 0 = unbounded CO default (never silently caps stalls!)
+    dropped_arrivals: u64          = 0,
+    total_scheduled:  u64          = 0,
+    valid:            bool         = false,
+    done:             bool         = true,
+}
+
+fn stage_pacer_init(segs: const StageSeg[:], mode: ArrivalMode = ArrivalMode.Constant,
+                    start_ns: i64 = 0, seed: u64 = 0x54A9ACE1,
+                    max_backlog_ns: i64 = 0) -> StagePacer {
+    if segs.len <= 0 || segs.len > STAGE_PACER_MAX_SEGS || start_ns < 0 || max_backlog_ns < 0 {
+        return StagePacer { valid: false, done: true };
+    }
+    let t0 = if start_ns > 0 { start_ns } else { clock_ns() };
+    var p = StagePacer {
+        n_segs:         segs.len,
+        mode:           mode,
+        start_ns:       t0,
+        rng_state:      if seed != 0 { seed } else { 0x9E3779B97F4A7C15 },
+        max_backlog_ns: max_backlog_ns,
+        valid:          true,
+        done:           false,
+    };
+    var total_dur_s: f64 = 0.0;
+    for i in 0..segs.len {
+        let sg = segs[i];
+        // Bound `duration_s >= 1e-9` (1 ns) & `rps <= 1e9` (1 req/ns) so `r^2`/`slope` never overflow and `dt` never ULP-stagnates!
+        if !is_finite(sg.duration_s) || !(sg.duration_s >= 1e-9) ||
+           !is_finite(sg.start_rps) || sg.start_rps < 0.0 || sg.start_rps > 1e9 ||
+           !is_finite(sg.end_rps) || sg.end_rps < 0.0 || sg.end_rps > 1e9 {
+            return StagePacer { valid: false, done: true };
+        }
+        total_dur_s += sg.duration_s;
+        p.segs[i] = sg;
+    }
+    // Bound total schedule <= 8,000,000 s (~92.5 days, `<= 8e15 ns < 2^53` exact) and prevent `start_ns + total_ns` i64 overflow!
+    let rem_ns = 9223372036854775807 - t0;
+    if !is_finite(total_dur_s) || total_dur_s > 8000000.0 || rem_ns <= 0 || (ceil(total_dur_s * 1e9) as! i64) > rem_ns {
+        return StagePacer { valid: false, done: true };
+    }
+    return p;
+}
+
+// Advances the pacer by one arrival (`E = 1` or `E = -ln(U)`).
+// Returns `(scheduled_ns, true)` while within the schedule, or `(0, false)` when exhausted/invalid.
+fn stage_pacer_next_ns(p: StagePacer&, now_ns: i64 = 0) -> i64, bool {
+    if !p.valid || p.done { return 0, false; }
+    loop {
+        var rem: f64 = 1.0;
+        if p.mode == ArrivalMode.Poisson {
+            p.rng_state += 0x9E3779B97F4A7C15;
+            let bits = mix64(p.rng_state);
+            let u_raw = ((bits >> 11) as f64) * (1.0 / 9007199254740992.0);
+            let u = clamp(u_raw, 1e-12, 0.999999999999);
+            rem = clamp(-log(u), 1e-6, 16.0);
+        }
+        var found = false;
+        var sched_ns: i64 = 0;
+        while p.cur_seg < p.n_segs {
+            let sg = p.segs[p.cur_seg];
+            let dur = sg.duration_s;
+            let rem_t = dur - p.t_in_seg;
+            if !(rem_t > 0.0) {
+                p.seg_start_s += dur;
+                p.cur_seg += 1;
+                p.t_in_seg = 0.0;
+                continue;
+            }
+            let slope = (sg.end_rps - sg.start_rps) / dur;
+            let r = max(0.0, sg.start_rps + slope * p.t_in_seg);
+            let area = 0.5 * (r + sg.end_rps) * rem_t;
+            if !(area > 0.0) || area < rem {
+                if area > 0.0 { rem -= area; }
+                p.seg_start_s += dur;
+                p.cur_seg += 1;
+                p.t_in_seg = 0.0;
+                continue;
+            }
+            // Citardauq root: `dt = 2*rem / (r + sqrt(max(0, r^2 + 2*slope*rem)))` (0 NaN, 0 cancellation!).
+            let disc = max(0.0, r * r + 2.0 * slope * rem);
+            let denom = r + sqrt(disc);
+            let dt = if denom > 0.0 { clamp((2.0 * rem) / denom, 0.0, rem_t) } else { rem_t };
+            p.t_in_seg = min(dur, p.t_in_seg + dt);
+            let total_s = p.seg_start_s + p.t_in_seg;
+            sched_ns = p.start_ns + ((total_s * 1e9) as! i64);
+            found = true;
+            break;
+        }
+        if !found {
+            p.done = true;
+            return 0, false;
+        }
+        if p.max_backlog_ns > 0 && now_ns > 0 && now_ns - sched_ns > p.max_backlog_ns {
+            p.dropped_arrivals += 1;
+            continue;
+        }
+        p.total_scheduled += 1;
+        return sched_ns, true;
+    }
 }
 
 // Reads `/proc/self/status` context switches AND `/proc/self/schedstat` (`cpu_time_ns`,
