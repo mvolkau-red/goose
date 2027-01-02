@@ -56,6 +56,145 @@ pure fn metamorphic(xform_in: const u8[:], rel_out: const u8[:]) -> LawSpec {
 pure fn non_interference(pub_eq: const u8[:] = "", out_eq: const u8[:] = "") -> LawSpec {
     return LawSpec { kind: "non_interference", target: pub_eq, target2: out_eq };
 }
+// 54B-LAMPORT-REGISTERS-AND-PROOFS: Scoped 21st-Century `@law::proof_step("1.2", "1.1")`
+// Emits an isolated `@verify_only` Z3 obligation whose `requires` includes ONLY the step's own `requires`
+// plus the cited `by` steps' `ensures` (cutting Z3 path-condition bloat & caching per-step in `z3fn` CAS).
+pure fn proof_step(id: const u8[:], by: const u8[:] = "") -> LawSpec {
+    return LawSpec { kind: "proof_step", target: id, target2: by };
+}
+
+// Runtime + comptime cycle-safe proof-step DAG validator (3-color DFS):
+// Rejects empty/duplicate step IDs, unknown citations, unverified (`!has_ensures`) cited steps, and ANY cycle (`1.1 <-> 1.2`)!
+struct ProofStepNode {
+    id:          const u8[:] = "",
+    by_csv:      const u8[:] = "",
+    has_ensures: bool        = false,
+}
+
+struct ProofDagReport {
+    ok:       bool        = false,
+    bad_idx:  i64         = -1,
+    err_kind: const u8[:] = "",
+}
+
+pure fn ps_trim_slice(s: const u8[:]) -> const u8[:] {
+    var a: i64 = 0;
+    var b: i64 = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n') { a += 1; }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n') { b -= 1; }
+    return s[a..b];
+}
+
+pure fn ps_find_id(nodes: const ProofStepNode[:], id: const u8[:]) -> i64 {
+    for i in 0..nodes.len {
+        if ps_trim_slice(nodes[i].id) == id { return i; }
+    }
+    return -1;
+}
+
+// Capture-free 2-pass clause substitution: cited params -> `__ps_t_<k>`, optional `result` -> `call_cited`, `__ps_t_<k>` -> step params.
+fn ps_subst_clause(expr: const u8[:], cp_names: const (const u8[:])[:], p_names: const (const u8[:])[:],
+                   call_cited: const u8[:], out: u8[>..]&) {
+    out.clear();
+    out.append(expr);
+    var tmp: u8[>..] = [];
+    for ki in 0..cp_names.len {
+        tmp.clear();
+        let tag = str("__ps_t_", ki);
+        subst_idents(out[..], cp_names[ki], tag[..], "", "", tmp);
+        out.clear();
+        out.append(tmp[..]);
+    }
+    if call_cited.len > 0 {
+        tmp.clear();
+        subst_idents(out[..], "result", call_cited, "", "", tmp);
+        out.clear();
+        out.append(tmp[..]);
+    }
+    for ki in 0..cp_names.len {
+        tmp.clear();
+        let tag = str("__ps_t_", ki);
+        subst_idents(out[..], tag[..], p_names[ki], "", "", tmp);
+        out.clear();
+        out.append(tmp[..]);
+    }
+}
+
+fn validate_proof_dag(nodes: const ProofStepNode[:]) -> ProofDagReport {
+    let n = nodes.len;
+    if n == 0 { return ProofDagReport { ok: true, bad_idx: -1, err_kind: "ok" }; }
+    // 1. Validate non-empty unique step IDs and every step declares `ensures` (fail-closed on unverified lemmas).
+    for i in 0..n {
+        let id = ps_trim_slice(nodes[i].id);
+        if id.len == 0 { return ProofDagReport { ok: false, bad_idx: i, err_kind: "empty_id" }; }
+        if !nodes[i].has_ensures { return ProofDagReport { ok: false, bad_idx: i, err_kind: "unverified_step" }; }
+        for j in 0..i {
+            if ps_trim_slice(nodes[j].id) == id {
+                return ProofDagReport { ok: false, bad_idx: i, err_kind: "duplicate_id" };
+            }
+        }
+    }
+    // 2. Build flat adjacency edges from comma-separated `by_csv` citations (reject unknown/empty refs!).
+    var head: i64[>..] = [];
+    var adj:  i64[>..] = [];
+    head.resize(n + 1, 0);
+    for i in 0..n {
+        head[i] = adj.len;
+        let csv = ps_trim_slice(nodes[i].by_csv);
+        if csv.len > 0 {
+            var p: i64 = 0;
+            while p <= csv.len {
+                var e = p;
+                while e < csv.len && csv[e] != ',' { e += 1; }
+                let tok = ps_trim_slice(csv[p..e]);
+                if tok.len == 0 {
+                    return ProofDagReport { ok: false, bad_idx: i, err_kind: "empty_citation" };
+                }
+                let tgt = ps_find_id(nodes, tok);
+                if tgt < 0 {
+                    return ProofDagReport { ok: false, bad_idx: i, err_kind: "unknown_citation" };
+                }
+                adj.push(tgt);
+                p = e + 1;
+            }
+        }
+    }
+    head[n] = adj.len;
+
+    // 3. Iterative 3-color DFS (`0=white, 1=gray/visiting, 2=black/done`) rejecting ALL cycles (self, 2-node, N-node).
+    var color: u8[>..] = [];
+    color.resize(n, 0);
+    var stk_u:  i64[>..] = [];
+    var stk_ei: i64[>..] = [];
+    for s in 0..n {
+        if color[s] != 0 { continue; }
+        color[s] = 1;
+        stk_u.push(s);
+        stk_ei.push(head[s]);
+        while stk_u.len > 0 {
+            let top = stk_u.len - 1;
+            let u = stk_u[top];
+            let ei = stk_ei[top];
+            if ei < head[u + 1] {
+                stk_ei[top] = ei + 1;
+                let v = adj[ei];
+                if color[v] == 1 {
+                    return ProofDagReport { ok: false, bad_idx: u, err_kind: "cycle" };
+                }
+                if color[v] == 0 {
+                    color[v] = 1;
+                    stk_u.push(v);
+                    stk_ei.push(head[v]);
+                }
+            } else {
+                color[u] = 2;
+                stk_u.pop();
+                stk_ei.pop();
+            }
+        }
+    }
+    return ProofDagReport { ok: true, bad_idx: -1, err_kind: "ok" };
+}
 
 pure fn is_z3_scalar_ty(ty: const u8[:]) -> bool {
     return ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" ||
@@ -332,12 +471,180 @@ fn emit_proofs() {
     var code: u8[>..] = [];
     var z3_count: i64 = 0;
     var prop_count: i64 = 0;
+    var proof_step_count: i64 = 0;
     var seen_scens: u8[>..] = [];
+
+    // 54B-LAMPORT-REGISTERS-AND-PROOFS: Collect, DAG-validate (cycle-free + verified refs), & emit `@law::proof_step`.
+    var ps_nodes: ProofStepNode[>..] = [];
+    var ps_fidx:  i64[>..]           = [];
+    for nv in nvals {
+        let tn = decl_str(pool, nv.type_name);
+        if tn != "law::LawSpec" && tn != "LawSpec" { continue; }
+        let kind = note_field_str(pool, nflds, nv, "kind", "");
+        if kind != "proof_step" { continue; }
+        let sid = ps_trim_slice(note_field_str(pool, nflds, nv, "target", ""));
+        let sby = ps_trim_slice(note_field_str(pool, nflds, nv, "target2", ""));
+        let owner = decl_str(pool, nv.owner);
+        let fidx = di_find_fn_exact(di, pool[..], fns[..], owner);
+        if fidx < 0 {
+            fail(str("@law::proof_step(\"", sid, "\") attached to unknown function `", owner, "`"), "<law:proof_step>", 1);
+        }
+        var has_ens = false;
+        for c in clauses {
+            if c.fn_ == fidx && c.ensures == CLAUSE_ENSURES { has_ens = true; break; }
+        }
+        ps_nodes.push(ProofStepNode { id: sid, by_csv: sby, has_ensures: has_ens });
+        ps_fidx.push(fidx);
+    }
+    if ps_nodes.len > 0 {
+        let dag_rep = validate_proof_dag(ps_nodes[..]);
+        if !dag_rep.ok {
+            let bi = if dag_rep.bad_idx >= 0 && dag_rep.bad_idx < ps_fidx.len { dag_rep.bad_idx } else { 0 };
+            let bf = ps_fidx[bi];
+            fail(str("@law::proof_step(\"", ps_nodes[bi].id, "\") on `", decl_str(pool, fns[bf].name),
+                     "` failed DAG check: ", dag_rep.err_kind),
+                 decl_str(pool, fns[bf].file), fns[bf].line);
+        }
+        for si in 0..ps_nodes.len {
+            let fidx = ps_fidx[si];
+            let owner = decl_str(pool, fns[fidx].name);
+            let ffile = decl_str(pool, fns[fidx].file);
+            let fline = fns[fidx].line;
+            if (fns[fidx].flags & DECL_PURE) == 0 ||
+               (fns[fidx].flags & (DECL_EXTERN | DECL_GENERIC | DECL_THREAD)) != 0 {
+                fail(str("@law::proof_step(\"", ps_nodes[si].id, "\") on `", owner,
+                         "` requires a non-generic pure function"), ffile, fline);
+            }
+            var p_names: (const u8[:])[>..] = [];
+            var p_tys: (const u8[:])[>..] = [];
+            let p_lo, p_hi = di_fn_params(di, fidx);
+            for pi in p_lo..p_hi {
+                let p = params[di.prm_idx[pi]];
+                if (p.isvar & 1) != 0 {
+                    fail(str("@law::proof_step(\"", ps_nodes[si].id, "\") on `", owner,
+                             "` forbids mutable `&` parameters"), ffile, fline);
+                }
+                p_names.push(decl_str(pool, p.name));
+                p_tys.push(decl_str(pool, p.ty));
+            }
+            let r_lo, r_hi = di_fn_rets(di, fidx);
+            if r_hi - r_lo != 1 || !is_z3_scalar_ty(decl_str(pool, rets[di.ret_idx[r_lo]].ty)) {
+                fail(str("@law::proof_step(\"", ps_nodes[si].id, "\") on `", owner, "` requires 1 Z3-scalar return value"), ffile, fline);
+            }
+            for pt in p_tys {
+                if !is_z3_scalar_ty(pt) {
+                    fail(str("@law::proof_step(\"", ps_nodes[si].id, "\") on `", owner, "` requires Z3-scalar parameters"), ffile, fline);
+                }
+            }
+            // Build flat, capture-free scoped path guards:
+            //   1. Step's own `requires` (`if !(own_req) { return true; }`)
+            //   2. For each cited `by` step `k`: bind `__ps_c<k> = cited_k(...)` ONLY when cited `requires` holds
+            //      (prevents both calling `cited_k` outside its precondition AND Ex Falso Quodlibet!).
+            var guard_stmts: u8[>..] = [];
+            for c in clauses {
+                if c.fn_ == fidx && c.ensures == CLAUSE_REQUIRES {
+                    format(guard_stmts, "if !(", decl_str(pool, c.text), ") { return true; } ");
+                }
+            }
+            let csv = ps_nodes[si].by_csv;
+            var cited_idx: i64 = 0;
+            if csv.len > 0 {
+                var p: i64 = 0;
+                while p <= csv.len {
+                    var e = p;
+                    while e < csv.len && csv[e] != ',' { e += 1; }
+                    let tok = ps_trim_slice(csv[p..e]);
+                    let ci = ps_find_id(ps_nodes[..], tok);
+                    let cfidx = ps_fidx[ci];
+                    let cname = decl_str(pool, fns[cfidx].name);
+                    var cp_names: (const u8[:])[>..] = [];
+                    var cp_tys: (const u8[:])[>..] = [];
+                    let c_lo, c_hi = di_fn_params(di, cfidx);
+                    for cpi in c_lo..c_hi {
+                        let cp = params[di.prm_idx[cpi]];
+                        cp_names.push(decl_str(pool, cp.name));
+                        cp_tys.push(decl_str(pool, cp.ty));
+                    }
+                    if cp_tys.len != 0 && cp_tys.len != p_tys.len {
+                        fail(str("@law::proof_step(\"", ps_nodes[si].id, "\") cites `", tok, "` with incompatible arity"), ffile, fline);
+                    }
+                    for ki in 0..cp_tys.len {
+                        if cp_tys[ki] != p_tys[ki] {
+                            fail(str("@law::proof_step(\"", ps_nodes[si].id, "\") cites `", tok, "` with incompatible parameter type"), ffile, fline);
+                        }
+                    }
+                    var call_cited: u8[>..] = [];
+                    format(call_cited, cname, "(");
+                    for ki in 0..cp_tys.len {
+                        if ki > 0 { call_cited.append(", "); }
+                        call_cited.append(p_names[ki]);
+                    }
+                    call_cited.push(')');
+                    let cvar = str("__ps_c_", cited_idx);
+                    var creq_all: u8[>..] = [];
+                    var sub_r: u8[>..] = [];
+                    for c in clauses {
+                        if c.fn_ == cfidx && c.ensures == CLAUSE_REQUIRES {
+                            ps_subst_clause(decl_str(pool, c.text), cp_names[..], p_names[..], "", sub_r);
+                            if creq_all.len > 0 { creq_all.append(" && "); }
+                            format(creq_all, "(", sub_r[..], ")");
+                        }
+                    }
+                    var cens_all: u8[>..] = [];
+                    var sub_e: u8[>..] = [];
+                    for c in clauses {
+                        if c.fn_ == cfidx && c.ensures == CLAUSE_ENSURES {
+                            ps_subst_clause(decl_str(pool, c.text), cp_names[..], p_names[..], cvar[..], sub_e);
+                            if cens_all.len > 0 { cens_all.append(" && "); }
+                            format(cens_all, "(", sub_e[..], ")");
+                        }
+                    }
+                    if cens_all.len > 0 {
+                        if creq_all.len > 0 {
+                            format(guard_stmts, "if ", creq_all[..], " { let ", cvar[..], " = ", call_cited[..],
+                                   "; if !(", cens_all[..], ") { return true; } } ");
+                        } else {
+                            format(guard_stmts, "let ", cvar[..], " = ", call_cited[..],
+                                   "; if !(", cens_all[..], ") { return true; } ");
+                        }
+                    }
+                    cited_idx += 1;
+                    p = e + 1;
+                }
+            }
+            var ens_all: u8[>..] = [];
+            for c in clauses {
+                if c.fn_ == fidx && c.ensures == CLAUSE_ENSURES {
+                    var sub_e: u8[>..] = [];
+                    subst_idents(decl_str(pool, c.text), "result", "__ps_res", "", "", sub_e);
+                    if ens_all.len > 0 { ens_all.append(" && "); }
+                    format(ens_all, "(", sub_e[..], ")");
+                }
+            }
+            var safe_sid: u8[>..] = [];
+            ct_sanitize_ident(ps_nodes[si].id, safe_sid);
+            emit_line_dir(code, ffile, fline);
+            format(code, "@verify_only export fn law_proof_step_", proof_step_count, "_", safe_sid[..], "(");
+            for ki in 0..p_names.len {
+                if ki > 0 { code.append(", "); }
+                format(code, p_names[ki], ": ", p_tys[ki]);
+            }
+            format(code, ") -> bool ensures result { ", guard_stmts[..], "let __ps_res = ", owner, "(");
+            for ki in 0..p_names.len {
+                if ki > 0 { code.append(", "); }
+                code.append(p_names[ki]);
+            }
+            format(code, "); return ", ens_all[..], "; }\n");
+            emit_line_reset(code);
+            proof_step_count += 1;
+        }
+    }
 
     for nv in nvals {
         let tn = decl_str(pool, nv.type_name);
         if tn != "law::LawSpec" && tn != "LawSpec" { continue; }
         let kind = note_field_str(pool, nflds, nv, "kind", "");
+        if kind == "proof_step" { continue; }
         let arg = note_field_str(pool, nflds, nv, "target", "");
         let arg2 = note_field_str(pool, nflds, nv, "target2", "");
         let owner = decl_str(pool, nv.owner);
@@ -1078,6 +1385,7 @@ fn emit_proofs() {
 
     format(code, "const LAW_Z3_PROOFS: i64 = ", z3_count, ";\n");
     format(code, "const LAW_PROP_SCENARIOS: i64 = ", prop_count, ";\n");
+    format(code, "const LAW_PROOF_STEPS: i64 = ", proof_step_count, ";\n");
     emit(code[..]);
 }
 

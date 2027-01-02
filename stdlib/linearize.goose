@@ -840,3 +840,265 @@ fn format_svg_timeline<Op, Res, FmtOp: fn(Op, Res, bool, u8[>..]&)>(
     }
     out.append("</svg>\n");
 }
+
+// ============================================================================
+// 54B-LAMPORT-REGISTERS-AND-PROOFS: Lamport (1986) SWMR Register Hierarchy
+// Sweep-Line Verifier (`Safe < Regular < Atomic` + Sequential Consistency)
+// ============================================================================
+// Closed intervals `[call_t, ret_t]`:
+//   - Fails closed on `ret_t < call_t`, `>1` SWMR writer client, or overlapping writes (`w[k].call_t <= w[k-1].ret_t`).
+//   - Exact `O(N log N + N * active)` sweep-line: tracks global `max_seen_write_ord` updated strictly at `READ_END`
+//     (processed AFTER `READ_START` at equal timestamps so closed-interval overlaps `[a, t]` & `[t, b]` do not false-trip).
+//   - Classifies every history into `REG_CLS_{INVALID, BROKEN, SAFE, REGULAR, ATOMIC}` with first failing op index
+//     and human-readable triage (`new_old_inversion` vs `non_concurrent_val` vs `stale_read`).
+
+const REG_READ:  u8 = 0;
+const REG_WRITE: u8 = 1;
+
+const REG_CLS_INVALID: u8 = 0;
+const REG_CLS_BROKEN:  u8 = 1;
+const REG_CLS_SAFE:    u8 = 2;
+const REG_CLS_REGULAR: u8 = 3;
+const REG_CLS_ATOMIC:  u8 = 4;
+
+struct RegOp {
+    client: i64 = 0,
+    call_t: i64 = 0,
+    ret_t:  i64 = 0,
+    kind:   u8  = REG_READ,
+    val:    i64 = 0,
+}
+
+struct RegCheckReport {
+    valid_input:    bool        = false,
+    safe:           bool        = false,
+    regular:        bool        = false,
+    atomic:         bool        = false,
+    seq_consistent: bool        = false,
+    cls:            u8          = REG_CLS_INVALID,
+    first_fail_idx: i64         = -1,
+    max_seen_w_ord: i64         = 0,
+    ops_checked:    i64         = 0,
+    diag:           const u8[:] = "invalid",
+}
+
+struct RegSweepEv {
+    t:      i64 = 0,
+    ev_typ: u8  = 0, // 0 = READ_START, 1 = READ_END (START before END at equal `t` for closed `[call_t, ret_t]`!)
+    r_idx:  i64 = 0, // index into `r_orig` array
+}
+
+// Binary search: largest write ordinal `k in 0..m` with `w_call[k] <= t` (`k == 0` is virtual `init_val`).
+pure fn reg_last_write_started(w_call: const i64[:], t: i64) -> i64 {
+    let m = w_call.len - 1;
+    if m <= 0 { return 0; }
+    var lo: i64 = 1;
+    var hi: i64 = m + 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if w_call[mid] <= t { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo - 1;
+}
+
+// O(N log N + N * active) Lamport SWMR Register Hierarchy Sweep-Line Verifier (`Safe < Regular < Atomic` + SC).
+fn sweep_line_reg(ops: const RegOp[:], init_val: i64 = 0) -> RegCheckReport {
+    let n = ops.len;
+    if n == 0 {
+        return RegCheckReport {
+            valid_input: true, safe: true, regular: true, atomic: true, seq_consistent: true,
+            cls: REG_CLS_ATOMIC, first_fail_idx: -1, max_seen_w_ord: 0, ops_checked: 0, diag: "atomic",
+        };
+    }
+
+    // 1. Validate intervals `[call_t, ret_t]`, enforce SWMR (<=1 writer client), and partition writes vs reads.
+    var has_writer = false;
+    var writer_client: i64 = 0;
+    var w_orig: i64[>..] = [];
+    var r_orig: i64[>..] = [];
+    for i in 0..n {
+        let op = ops[i];
+        if op.ret_t < op.call_t {
+            return RegCheckReport { first_fail_idx: i, ops_checked: i + 1, diag: "invalid:ret_before_call", .. };
+        }
+        if op.kind == REG_WRITE {
+            if has_writer && op.client != writer_client {
+                return RegCheckReport { first_fail_idx: i, ops_checked: i + 1, diag: "invalid:multi_writer", .. };
+            }
+            has_writer = true;
+            writer_client = op.client;
+            w_orig.push(i);
+        } else if op.kind == REG_READ {
+            r_orig.push(i);
+        } else {
+            return RegCheckReport { first_fail_idx: i, ops_checked: i + 1, diag: "invalid:unknown_kind", .. };
+        }
+    }
+
+    // 2. Sort writes chronologically via `std::sort` & reject overlapping SWMR writes (closed `[call_t, ret_t]`!).
+    sort(w_orig[..]) { a, b =>
+        ops[a].call_t < ops[b].call_t || (ops[a].call_t == ops[b].call_t && ops[a].ret_t < ops[b].ret_t)
+    };
+    let m = w_orig.len;
+    for i in 1..m {
+        if ops[w_orig[i]].call_t <= ops[w_orig[i - 1]].ret_t {
+            return RegCheckReport {
+                first_fail_idx: w_orig[i], ops_checked: n, diag: "invalid:overlapping_writes", ..
+            };
+        }
+    }
+
+    // Prepend virtual initial write `0` (`init_val`) at ordinal 0 so `1..m` are actual writes.
+    var w_call: i64[>..] = [];
+    var w_ret:  i64[>..] = [];
+    var w_val:  i64[>..] = [];
+    w_call.push(-9223372036854775807 - 1);
+    w_ret.push(-9223372036854775807 - 1);
+    w_val.push(init_val);
+    for wi in w_orig {
+        w_call.push(ops[wi].call_t);
+        w_ret.push(ops[wi].ret_t);
+        w_val.push(ops[wi].val);
+    }
+
+    // 3. Build 2*R sweep-line events (`READ_START` before `READ_END` at equal `t`; tie-break starts by `ret_t`!).
+    let nr = r_orig.len;
+    var evs: RegSweepEv[>..] = [];
+    for ri in 0..nr {
+        let rop = ops[r_orig[ri]];
+        evs.push(RegSweepEv { t: rop.call_t, ev_typ: 0, r_idx: ri });
+        evs.push(RegSweepEv { t: rop.ret_t,  ev_typ: 1, r_idx: ri });
+    }
+    sort(evs[..]) { a, b =>
+        if a.t != b.t { a.t < b.t }
+        else if a.ev_typ != b.ev_typ { a.ev_typ < b.ev_typ }
+        else if a.ev_typ == 0 && ops[r_orig[a.r_idx]].ret_t != ops[r_orig[b.r_idx]].ret_t {
+            ops[r_orig[a.r_idx]].ret_t < ops[r_orig[b.r_idx]].ret_t
+        } else {
+            a.r_idx < b.r_idx
+        }
+    };
+
+    // 4. Single sweep-line pass evaluating Safe, Regular, and Atomic simultaneously!
+    var safe_ok = true;
+    var reg_ok = true;
+    var atom_ok = true;
+    var safe_fail: i64 = -1;
+    var reg_fail: i64 = -1;
+    var atom_fail: i64 = -1;
+    var max_seen: i64 = 0;
+    var r_assigned: i64[>..] = [];
+    r_assigned.resize(nr, -1);
+
+    // Monotonic sweep pointer `w_fin` tracks largest `k` with `w_ret[k] < cur_t` in O(1) amortized!
+    var w_fin: i64 = 0;
+    for ev in evs {
+        if ev.ev_typ == 0 {
+            // READ_START at `ev.t`
+            while w_fin < m && w_ret[w_fin + 1] < ev.t { w_fin += 1; }
+            let ri = ev.r_idx;
+            let oi = r_orig[ri];
+            let rop = ops[oi];
+            let lo = w_fin;
+            let hi = reg_last_write_started(w_call[..], rop.ret_t);
+
+            // Safe: when NO write overlaps `[call_t, ret_t]` (`lo == hi`), MUST read `w_val[lo]`!
+            if lo == hi && rop.val != w_val[lo] {
+                if safe_ok { safe_ok = false; safe_fail = oi; }
+            }
+
+            // Regular: MUST match `w_val[k]` for some `k in [lo..hi]`!
+            var reg_match: i64 = -1;
+            var k = lo;
+            while k <= hi {
+                if w_val[k] == rop.val { reg_match = k; break; }
+                k += 1;
+            }
+            if reg_match < 0 {
+                if reg_ok { reg_ok = false; reg_fail = oi; }
+                if atom_ok { atom_ok = false; atom_fail = oi; }
+                r_assigned[ri] = -1;
+            } else {
+                // Atomic: MUST match `w_val[k]` for some `k in [max(lo, max_seen) .. hi]` (no new-old inversion!).
+                let min_ord = if max_seen > lo { max_seen } else { lo };
+                var atom_match: i64 = -1;
+                var ak = min_ord;
+                while ak <= hi {
+                    if w_val[ak] == rop.val { atom_match = ak; break; }
+                    ak += 1;
+                }
+                if atom_match < 0 {
+                    if atom_ok { atom_ok = false; atom_fail = oi; }
+                    r_assigned[ri] = reg_match;
+                } else {
+                    r_assigned[ri] = atom_match;
+                }
+            }
+        } else {
+            // READ_END at `ev.t`: publish observed write ordinal for strictly subsequent reads (`call_t > ev.t`)!
+            let ord = r_assigned[ev.r_idx];
+            if ord > max_seen { max_seen = ord; }
+        }
+    }
+
+    // 5. Sequential Consistency (SWMR): exists per-client program-order monotonic assignment `sc_ord in 0..m`.
+    var sc_ok = atom_ok;
+    if !sc_ok {
+        // Check per-client monotonic write-ordinal progression in `call_t` order (respecting writer's own writes).
+        var cli_ord = dictionary<i64, i64> {};
+        sc_ok = true;
+        var w_prog: i64 = 0;
+        for ev in evs {
+            if ev.ev_typ != 0 { continue; }
+            let oi = r_orig[ev.r_idx];
+            let rop = ops[oi];
+            var min_k: i64 = cli_ord.get(rop.client) ?? 0;
+            if has_writer && rop.client == writer_client {
+                while w_prog < m && w_ret[w_prog + 1] < rop.call_t { w_prog += 1; }
+                if w_prog > min_k { min_k = w_prog; }
+            }
+            let max_k: i64 = if has_writer && rop.client == writer_client {
+                reg_last_write_started(w_call[..], rop.ret_t)
+            } else {
+                m
+            };
+            var found_sc: i64 = -1;
+            var k = min_k;
+            while k <= max_k {
+                if w_val[k] == rop.val { found_sc = k; break; }
+                k += 1;
+            }
+            if found_sc < 0 { sc_ok = false; break; }
+            let _ = cli_ord.insert(rop.client, found_sc);
+        }
+    }
+
+    // Enforce Lamport hierarchy invariants (`Atomic => Regular => Safe`).
+    if !safe_ok { reg_ok = false; atom_ok = false; }
+    if !reg_ok { atom_ok = false; }
+
+    var cls = REG_CLS_BROKEN;
+    var fidx = safe_fail;
+    var diag: const u8[:] = "violates_safe:stale_read";
+    if atom_ok {
+        cls = REG_CLS_ATOMIC;
+        fidx = -1;
+        diag = "atomic";
+    } else if reg_ok {
+        cls = REG_CLS_REGULAR;
+        fidx = atom_fail;
+        diag = "regular_not_atomic:new_old_inversion";
+    } else if safe_ok {
+        cls = REG_CLS_SAFE;
+        fidx = reg_fail;
+        diag = "safe_not_regular:non_concurrent_val";
+    }
+    return RegCheckReport {
+        valid_input: true, safe: safe_ok, regular: reg_ok, atomic: atom_ok, seq_consistent: sc_ok,
+        cls, first_fail_idx: fidx, max_seen_w_ord: max_seen, ops_checked: n, diag,
+    };
+}
+
+fn check_safe(ops: const RegOp[:], init_val: i64 = 0) -> bool { return sweep_line_reg(ops, init_val).safe; }
+fn check_regular(ops: const RegOp[:], init_val: i64 = 0) -> bool { return sweep_line_reg(ops, init_val).regular; }
+fn check_atomic(ops: const RegOp[:], init_val: i64 = 0) -> bool { return sweep_line_reg(ops, init_val).atomic; }
