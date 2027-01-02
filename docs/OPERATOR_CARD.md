@@ -7,9 +7,9 @@
 
 ## 1. Starting & Sustaining the Main Implementor (Zero Context Decay)
 
-- **Start any Implementor session** *(post-`52-0`)*:
-  > `Wake as implementor and work the queue.`
-  *(Runs continuously through every `CONTRACTED` item until the queue is empty or you stop/steer it — never stops arbitrarily before `54+`! Tip: use `/goal` for unattended marathon runs. For a 2nd/3rd parallel implementor — e.g. *"Implementor: finish PR #2"* — just open a new chat and ask; it auto-creates & auto-cleans its own `../goose_wt_<slug>` worktree!)*
+- **Start any Implementor session (`K=1`, `K=2`, or `K=3` — DX 95/5 Singularity)**:
+  > **`Wake as implementor and work the queue.`**
+  *(Same 6-word prompt for Worker 1, Worker 2, AND Worker 3! Each worker automatically checks `gmem sdlc status --next=3`, creates its own isolated `../goose_wt_<slug>` worktree when needed, sets `GOOSE_JOBS=2`, runs `gmem sdlc claim --auto` respecting `<=1` active `cpp`/`gpu` lane caps & disjoint cones, receives `[gmem delta]` new-research alerts, lands via serialized `gmem sdlc land`, cleans up its worktree, and loops continuously until drained! Optional 5% lane override: `Wake as implementor (goose lane) and work the queue.` or `Wake as implementor (gpu lane) and work the queue.` Tip: pair with `/goal` for unattended marathon runs.)*
 - **Mid-phase compaction**:
   > Use `/compact` whenever a chat gets long — `gmem wake` re-anchors the exact Charter, active ticket, and lessons in `~512` tokens so compaction never causes amnesia.
 - **At any phase boundary (or whenever a chat feels sluggish)**:

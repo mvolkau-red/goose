@@ -25,14 +25,16 @@ Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PAT
   - `gmem note <title> <summary> [--tier=user|draft|untrusted] [--essential] [--supersedes <id>] [--ast-file <f>]` — OWASP ASI06 scrubbed bi-temporal write.
   - `gmem link <src> <dst> [--kind=call|field|import|rel]` — PPR-firewalled edge.
   - `gmem nap` · `gmem sync <fork|merge|conflicts|export|import>` · `gmem verify [--file <f.goose>]`.
-- **Zero-Loss SDLC Ledger (`gmem sdlc`, atomic `.gfork/mem/inbox/` -> `.gfork/sdlc.jsonl`)**:
+- **Zero-Loss SDLC Ledger (`gmem sdlc`, worktree-shared `.gfork/` via `sdlc_resolve_state_root` + kernel dir mutex)**:
   ```bash
-  gmem sdlc status                                          # 15-line live board + TOC WIP + next ticket
+  gmem sdlc status [--next=3 [--lane=goose|cpp|gpu]]        # live board + top-K disjoint MIS picks
+  gmem sdlc stats [--velocity]                              # queue, shadow leaderboard & parallel swarm velocity
   gmem sdlc add --kind=REQ --id <id> --stage <s> --cone <c> --title "<t>" --summary "<desc>"
-  gmem sdlc claim <id> --actor <me>                         # enforces TOC WIP rope + disjoint cones
-  gmem sdlc submit <id> --actor <me>                        # enforces verify-queue TOC rope
+  gmem sdlc claim <id>|--auto [--lane=L] [--actor <me>]     # atomic lock + disjoint cone + dep-DAG + lane cap + gfork_worker.json
+  gmem sdlc submit <id> [--actor <me>]                      # enforces verify-queue TOC rope (reads gfork_worker.json)
   gmem sdlc verify <id> --pass|--reject --actor <verifier> --mutants 0
-  gmem sdlc merge <id>                                      # requires independent VERIFIED + 0 mutants
+  gmem sdlc land [<id>] [--onto=REF] [--no-push] [--sync-pr --pr-body=F]  # serialized rebase + fenced docs + push-before-ledger + MERGED
+  gmem sdlc merge <id>                                      # low-level ledger-only merge (prefer `land` for K>1)
   gmem sdlc friction <id> "<blocker>"                       # non-blocking feedback to Researcher
   gmem sdlc conflicts                                       # list MVReg sibling conflicts (never LWW!)
   gmem sdlc resolve <id> --summary "<merged>"
