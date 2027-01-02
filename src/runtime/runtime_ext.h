@@ -455,6 +455,10 @@ static GS_INLINE uint64_t gs_atomic_load_u64(const void *p) {
     return __atomic_load_n((const volatile uint64_t *)p, __ATOMIC_ACQUIRE);
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
     return (uint64_t)_InterlockedOr64((volatile __int64 *)p, 0);
+#elif defined(__TINYC__) && defined(__x86_64__)
+    uint64_t v = *(const volatile uint64_t *)p;
+    __asm__ __volatile__("" ::: "memory");
+    return v;
 #else
     uint64_t v;
     memcpy(&v, p, 8);
@@ -466,6 +470,8 @@ static GS_INLINE void gs_atomic_store_u64(void *p, uint64_t v) {
     __atomic_store_n((volatile uint64_t *)p, v, __ATOMIC_RELEASE);
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
     (void)_InterlockedExchange64((volatile __int64 *)p, (__int64)v);
+#elif defined(__TINYC__) && defined(__x86_64__)
+    __asm__ __volatile__("xchgq %0, (%1)" : "+r"(v) : "r"(p) : "memory");
 #else
     memcpy(p, &v, 8);
 #endif
@@ -507,6 +513,23 @@ static GS_INLINE uint64_t gs_atomic_fetch_add_u64(void *p, uint64_t delta) {
     return cur;
 #endif
 }
+
+/* 54A-SHADOW-RELEASE-FALLBACK: lock-free per-site atomic sample counter & latching circuit breaker
+   (1 cache line [8 x u64] per slot, 0 false sharing, thread-safe under `par for`).
+   Return codes from gs_shadow_probe: 0 = fast path only, 1 = sample vs ref, 2 = tripped -> fallback. */
+#ifndef GS_RUNTIME_OBJECT
+GS_PROGRAM_SHARED GS_ALIGN_PRE(64) uint64_t gs_shadow_slots[256 * 8] GS_ALIGN_POST(64);
+static GS_INLINE uint64_t gs_shadow_probe(uint64_t slot, uint64_t mask) {
+    uint64_t off = (slot & 255ULL) * 8ULL;
+    if (GS_UNLIKELY(gs_atomic_load_u64((const void *)&gs_shadow_slots[off + 1]) != 0)) return 2;
+    uint64_t c = gs_atomic_fetch_add_u64((void *)&gs_shadow_slots[off], 1);
+    return (c & mask) == 0 ? 1 : 0;
+}
+static GS_INLINE void gs_shadow_trip(uint64_t slot) {
+    uint64_t off = (slot & 255ULL) * 8ULL;
+    gs_atomic_store_u64((void *)&gs_shadow_slots[off + 1], 1);
+}
+#endif
 
 /* std's match_byte16 and match_high_bit16: 16-byte group compare and MSB
    extraction into a 16-bit mask (bit k = lane k). The caller has checked

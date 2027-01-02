@@ -382,8 +382,14 @@ fn atomic_snap_publish<T>(s: AtomicSnap<T>&, next: T) -> u64 {
     atomic_detail::store_u64(s.epoch.val, new_ep);
     return new_ep;
 }
-// Tier C `@verify::shadow("pure_ref")` typed verification note descriptor (Stage 34B).
-pure fn verify::shadow(ref_fn: const u8[:]) -> const u8[:] = ref_fn;
+// Tier C `@verify::shadow("pure_ref"[, "fallback"[, sample_every]])` typed verification note descriptor (Stage 34B / 54A).
+struct VerifyShadow {
+    ref_fn: const u8[:],
+    fallback_fn: const u8[:] = "",
+    sample_every: i64 = 64,
+}
+pure fn verify::shadow(ref_fn: const u8[:], fallback_fn: const u8[:] = "", sample_every: i64 = 64) -> VerifyShadow =
+    VerifyShadow { ref_fn: ref_fn, fallback_fn: fallback_fn, sample_every: sample_every };
 // Track 39B-F* Z3 verification hints (`@z3::opaque`, `@z3::fuel(N)`): decouple Z3 opacity/fuel from -O3 inlining.
 pure fn z3::opaque() -> bool = true;
 pure fn z3::fuel(n: i64) -> i64 = n;

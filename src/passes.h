@@ -216,7 +216,8 @@ Node *ParseStandaloneExpr(Ast &ast, const string &src);
 bool InjectContractClause(Ast &ast, SFunction *sf, bool is_ensures, const string &expr,
                           int origin_fileidx = -1);
 bool InjectShadowWrapper(Ast &ast, SFunction *sf, const string &ref_name,
-                         int origin_fileidx = -1);
+                         int origin_fileidx = -1, const string &fallback_name = "",
+                         uint64_t sample_every = 64);
 bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code, const string &after_code,
                       int origin_fileidx = -1);
 void ResolveTypeNames(Ast &ast, size_t start_type = 0);

@@ -202,8 +202,11 @@ struct Purity {
         // Compiler-owned pure runtime intrinsics in `stdlib/` (`gs_*`) carry no FFI assumption;
         // all user/package `pure extern fn` preserve `EF_EXTERN` (`CP-024a`) while staying `IsPure == true`.
         if (sf->ispure) {
-            if (ast.StdlibFile(sf->line.fileidx) && sf->dylib.empty() &&
-                sf->cname.rfind("gs_", 0) == 0)
+            if (sf->dylib.empty() &&
+                ((ast.StdlibFile(sf->line.fileidx) && sf->cname.rfind("gs_", 0) == 0) ||
+                 (sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.sources.size() &&
+                  ast.sources[sf->line.fileidx].first == "<shadow-rt>" &&
+                  (sf->cname == "gs_shadow_probe" || sf->cname == "gs_shadow_trip"))))
                 return EF_NONE;
             return EF_EXTERN;
         }

@@ -2276,7 +2276,8 @@ struct SFunction {
     // Declared with `checkfree`, or nested in such a function: a bounds
     // check left in any copy of the body is an error (bce.h).
     bool checkfree = false;
-    bool shadow_tested = false; // Stage 34C: marked by `@verify::shadow` (`shadow_tested`, never `proved`)
+    bool shadow_tested = false;  // Stage 34C: marked by `@verify::shadow` (`shadow_tested`, never `proved`)
+    bool shadow_wrapped = false; // 54A-SHADOW-RELEASE-FALLBACK: prevents duplicate wrap / slot collision
     string shadow_ref;
     // Declared with `pure`: purity.h rejects the program if the body writes outside its own
     // locals, reads a mutable global, does I/O or calls what is not pure. On an extern fn it is
@@ -3881,6 +3882,7 @@ struct Ast {
     bool keep_parsed_bodies = false; // Phase 29B: preserve parsed bodies when ResetTypeCheckState or resident dev needs them.
     // --contracts-prop (propgen.h): a failed contract check calls __contract_fail, not abort.
     bool propmode = false;
+    uint32_t shadow_cb_slots = 0; // 54A-SHADOW-RELEASE-FALLBACK: monotonic slot counter (< 256)
 
     // Every `import` as a file wrote it, with the file it resolved to: what
     // a go to definition on the import line opens.

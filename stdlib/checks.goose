@@ -1027,32 +1027,107 @@ pure fn is_mutable_shadow_param_ty(ty: const u8[:]) -> bool {
     return false;
 }
 
-// 9. Tier C `@verify::shadow("pure_ref")` differential shadow verification (Stage 34B):
-//    Validates that every `@verify::shadow("pure_ref")` target references a unique pure
-//    non-extern Goose reference function with identical immutable parameter & return types
-//    (rejecting overloaded, generic, void, self-referential, or mutable/linear-param targets),
-//    and emits `SHADOW_CHECK` so `--profile checked`, `goose test`, `--debug`, and JIT
-//    automatically assert bit-exact parity while `--release` elides to 0 ns overhead.
+// 9. Tier C `@verify::shadow("pure_ref"[, "fallback"[, sample_every]])` differential shadow verification:
+//    Validates that every `@verify::shadow` target references a unique pure non-extern Goose
+//    reference function (and optional pure fallback function + power-of-2 sample period) with
+//    identical immutable parameter & return types (rejecting overloaded, generic, void,
+//    self-referential, or mutable/linear-param targets). In `--profile checked`/`goose test`/`--debug`/JIT
+//    asserts NaN-safe parity on 100% of calls; in `--release` elides to 0 ns without a fallback, or
+//    emits a lock-free sampled atomic circuit-breaker returning `fallback` (no abort) on mismatch.
+fn split_shadow_note_args(raw: const u8[:], a0: u8[>..]&, a1: u8[>..]&, a2: u8[>..]&) -> i64 {
+    a0.clear(); a1.clear(); a2.clear();
+    var idx: i64 = 0;
+    var i: i64 = 0;
+    while i < raw.len {
+        while i < raw.len && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') { i += 1; }
+        if i >= raw.len { break; }
+        let start = i;
+        var in_str = false;
+        var depth: i64 = 0;
+        while i < raw.len {
+            let ch = raw[i];
+            if in_str {
+                if ch == '\\' && i + 1 < raw.len { i += 2; continue; }
+                if ch == '"' { in_str = false; }
+                i += 1;
+                continue;
+            }
+            if ch == '"' { in_str = true; i += 1; continue; }
+            if ch == '(' || ch == '[' || ch == '{' { depth += 1; i += 1; continue; }
+            if ch == ')' || ch == ']' || ch == '}' { if depth > 0 { depth -= 1; } i += 1; continue; }
+            if depth == 0 && ch == ',' { break; }
+            i += 1;
+        }
+        let tok = trim(raw[start..i]);
+        if idx == 0 { a0.append(tok); }
+        else if idx == 1 { a1.append(tok); }
+        else if idx == 2 { a2.append(tok); }
+        idx += 1;
+        if i < raw.len && raw[i] == ',' { i += 1; }
+    }
+    return idx;
+}
+
 fn verify_shadow_externs() {
-    let pool   = decl_pool();
-    let fns    = decl_fns();
-    let locs   = decl_fn_locs();
-    let params = decl_params();
-    let rets   = decl_rets();
-    let notes  = decl_notes();
-    let nvals  = decl_note_vals();
-    let effs   = decl_effects();
+    let pool    = decl_pool();
+    let fns     = decl_fns();
+    let locs    = decl_fn_locs();
+    let params  = decl_params();
+    let rets    = decl_rets();
+    let notes   = decl_notes();
+    let nvals   = decl_note_vals();
+    let nfields = decl_note_fields();
+    let effs    = decl_effects();
+    var seen_fn: bool[>..] = [];
+    seen_fn.resize(fns.len, false);
 
     for n in notes {
         if decl_str(pool, n.name) != "verify::shadow" { continue; }
         let owner = decl_str(pool, n.owner);
-        var ref_name = strip_note_quotes(decl_str(pool, n.args));
+        var a0: u8[>..] = [];
+        var a1: u8[>..] = [];
+        var a2: u8[>..] = [];
+        let nargs = split_shadow_note_args(decl_str(pool, n.args), a0, a1, a2);
+        var ref_buf: u8[>..] = [];
+        var fb_buf: u8[>..] = [];
+        ref_buf.append(strip_note_quotes(a0[..]));
+        if nargs >= 2 { fb_buf.append(strip_note_quotes(a1[..])); }
+        var sample_every: i64 = 64;
+        var bad_sample = false;
+        var eval_struct = false;
         for nv in nvals {
-            if nv.kind == NT_STR && decl_str(pool, nv.name) == "verify::shadow" && decl_str(pool, nv.owner) == owner {
-                ref_name = decl_str(pool, nv.sval);
+            if decl_str(pool, nv.name) != "verify::shadow" || decl_str(pool, nv.owner) != owner { continue; }
+            if nv.line != 0 && n.line != 0 && nv.line != n.line { continue; }
+            if nv.kind == NT_STRUCT {
+                ref_buf.clear();
+                ref_buf.append(note_field_str(pool, nfields[..], nv, "ref_fn", ""));
+                fb_buf.clear();
+                fb_buf.append(note_field_str(pool, nfields[..], nv, "fallback_fn", ""));
+                sample_every = note_field_i64(pool, nfields[..], nv, "sample_every", 64);
+                eval_struct = true;
+                break;
+            }
+            if nv.kind == NT_STR {
+                ref_buf.clear();
+                ref_buf.append(decl_str(pool, nv.sval));
                 break;
             }
         }
+        if !eval_struct && nargs >= 3 {
+            let sraw = trim(a2[..]);
+            if sraw.len == 0 {
+                bad_sample = true;
+            } else {
+                var sv: i64 = 0;
+                for ch in sraw {
+                    if ch < '0' || ch > '9' || sv > 65536 { bad_sample = true; break; }
+                    sv = sv * 10 + (ch - '0');
+                }
+                sample_every = sv;
+            }
+        }
+        let ref_name = ref_buf[..];
+        let fb_name = fb_buf[..];
         var fi: i64 = -1;
         var f_cnt: i64 = 0;
         for i in 0..fns.len {
@@ -1071,138 +1146,159 @@ fn verify_shadow_externs() {
             check_error(ffile, fline, str("@verify::shadow on `", owner, "`: overloaded targets are not supported"));
             continue;
         }
+        if seen_fn[fi] {
+            check_error(ffile, fline, str("@verify::shadow on `", owner, "`: duplicate annotation is not supported"));
+            continue;
+        }
+        seen_fn[fi] = true;
         if (fns[fi].flags & (DECL_GENERIC | DECL_THREAD)) != 0 {
             check_error(ffile, fline, str("@verify::shadow on `", owner, "`: generic/thread targets are not supported"));
+            continue;
+        }
+        if nargs > 3 {
+            check_error(ffile, fline, str("@verify::shadow on `", owner, "` accepts at most 3 arguments (ref, fallback, sample_every)"));
             continue;
         }
         if ref_name.len == 0 {
             check_error(ffile, fline, str("@verify::shadow on `", owner, "` requires a non-empty pure reference function name"));
             continue;
         }
-        // Try exact `ref_name`, then namespace-qualified `<owner_ns>::<ref_name>` when `owner` is qualified.
-        var ns_ref: u8[>..] = [];
+        if nargs >= 2 && fb_name.len == 0 {
+            check_error(ffile, fline, str("@verify::shadow on `", owner, "` requires a non-empty pure fallback function name when 2nd argument is provided"));
+            continue;
+        }
+        if bad_sample || sample_every < 1 || sample_every > 65536 || (sample_every & (sample_every - 1)) != 0 {
+            check_error(ffile, fline, str("@verify::shadow on `", owner, "`: sample_every must be a power of 2 in 1..=65536"));
+            continue;
+        }
         var last_sep: i64 = -1;
         var si: i64 = 0;
         while si + 1 < owner.len {
             if owner[si] == ':' && owner[si + 1] == ':' { last_sep = si; si += 2; continue; }
             si += 1;
         }
-        if last_sep >= 0 && find_byte(ref_name, ':') < 0 {
-            ns_ref.append(owner[..last_sep + 2]);
-            ns_ref.append(ref_name);
-        }
-        var ri: i64 = -1;
-        var r_cnt: i64 = 0;
-        // Prefer same-namespace `<owner_ns>::<ref_name>` first, then fall back to exact `ref_name`.
-        if ns_ref.len > 0 {
-            for i in 0..fns.len {
-                if decl_str(pool, fns[i].name) == ns_ref[..] {
-                    if ri < 0 { ri = i; }
-                    r_cnt += 1;
-                }
-            }
-        }
-        if r_cnt == 0 {
-            for i in 0..fns.len {
-                if decl_str(pool, fns[i].name) == ref_name {
-                    if ri < 0 { ri = i; }
-                    r_cnt += 1;
-                }
-            }
-        }
-        if r_cnt == 0 {
-            check_error(ffile, fline, str("@verify::shadow on `", owner, "`: reference function `", ref_name, "` not found"));
-            continue;
-        }
-        if r_cnt > 1 {
-            check_error(ffile, fline, str("@verify::shadow on `", owner, "`: reference `", ref_name, "` is overloaded/ambiguous"));
-            continue;
-        }
-        if fi == ri {
-            check_error(ffile, fline, str("@verify::shadow on `", owner, "` cannot reference itself"));
-            continue;
-        }
-        if (fns[ri].flags & DECL_GENERIC) != 0 {
-            check_error(ffile, fline, str("@verify::shadow on `", owner, "`: reference `", ref_name, "` must not be generic"));
-            continue;
-        }
-        if (fns[ri].flags & DECL_EXTERN) != 0 {
-            check_error(ffile, fline, str("@verify::shadow on `", owner, "`: reference `", ref_name, "` must not be extern"));
-            continue;
-        }
-        var ref_impure = (fns[ri].flags & DECL_PURE) == 0;
-        for ef in effs {
-            if ef.fn_ == ri && ef.kind != EFFECT_PURE && ef.kind != EFFECT_MASK {
-                ref_impure = true;
-                break;
-            }
-        }
-        if ref_impure {
-            check_error(ffile, fline, str("@verify::shadow on `", owner, "`: reference `", ref_name, "` must be a pure Goose fn"));
-            continue;
-        }
         var fp: i64[>..] = [];
-        var rp: i64[>..] = [];
-        for pi in 0..params.len {
-            if params[pi].fn_ == fi { fp.push(pi); }
-            if params[pi].fn_ == ri { rp.push(pi); }
-        }
-        if fp.len != rp.len {
-            check_error(ffile, fline, str("@verify::shadow on `", owner, "`: parameter count mismatch with `", ref_name, "`"));
-            continue;
-        }
-        var sig_ok = true;
-        for k in 0..fp.len {
-            let fty = trim(decl_str(pool, params[fp[k]].ty));
-            let rty = trim(decl_str(pool, params[rp[k]].ty));
-            if fty.len == 0 || rty.len == 0 {
-                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: untyped parameter ", k, " is not supported"));
-                sig_ok = false;
-                break;
-            }
-            if (params[fp[k]].isvar & 1) != 0 || (params[rp[k]].isvar & 1) != 0 ||
-               is_mutable_shadow_param_ty(fty) || is_mutable_shadow_param_ty(rty) {
-                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: mutable/linear parameter ", k, " (`", fty, "`) is not supported"));
-                sig_ok = false;
-                break;
-            }
-            if fty != rty {
-                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: parameter ", k, " type mismatch with `", ref_name, "`"));
-                sig_ok = false;
-                break;
-            }
-        }
-        if !sig_ok { continue; }
+        for pi in 0..params.len { if params[pi].fn_ == fi { fp.push(pi); } }
         var fr: i64[>..] = [];
-        var rr: i64[>..] = [];
-        for rix in 0..rets.len {
-            if rets[rix].fn_ == fi { fr.push(rix); }
-            if rets[rix].fn_ == ri { rr.push(rix); }
-        }
+        for rix in 0..rets.len { if rets[rix].fn_ == fi { fr.push(rix); } }
         if fr.len == 0 {
             check_error(ffile, fline, str("@verify::shadow on `", owner, "`: target must return at least one value"));
             continue;
         }
-        if fr.len != rr.len {
-            check_error(ffile, fline, str("@verify::shadow on `", owner, "`: return count mismatch with `", ref_name, "`"));
-            continue;
-        }
-        for k in 0..fr.len {
-            let frty = trim(decl_str(pool, rets[fr[k]].ty));
-            let rrty = trim(decl_str(pool, rets[rr[k]].ty));
-            if starts_with(frty, "linear ") || starts_with(rrty, "linear ") {
-                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: linear return ", k, " (`", frty, "`) is not supported"));
-                sig_ok = false;
-                break;
+
+        // Validate both `ref_name` (pass 0) and optional `fb_name` (pass 1) with identical strict rules.
+        var ri_ref: i64 = -1;
+        var ri_fb: i64 = -1;
+        var all_ok = true;
+        let npass: i64 = if fb_name.len > 0 { 2 } else { 1 };
+        for pass in 0..npass {
+            let cname = if pass == 0 { ref_name } else { fb_name };
+            let role = if pass == 0 { "reference" } else { "fallback" };
+            var ns_c: u8[>..] = [];
+            if last_sep >= 0 && find_byte(cname, ':') < 0 {
+                ns_c.append(owner[..last_sep + 2]);
+                ns_c.append(cname);
             }
-            if frty != rrty {
-                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: return ", k, " type mismatch with `", ref_name, "`"));
-                sig_ok = false;
-                break;
+            var ri: i64 = -1;
+            var r_cnt: i64 = 0;
+            if ns_c.len > 0 {
+                for i in 0..fns.len {
+                    if decl_str(pool, fns[i].name) == ns_c[..] {
+                        if ri < 0 { ri = i; }
+                        r_cnt += 1;
+                    }
+                }
             }
+            if r_cnt == 0 {
+                for i in 0..fns.len {
+                    if decl_str(pool, fns[i].name) == cname {
+                        if ri < 0 { ri = i; }
+                        r_cnt += 1;
+                    }
+                }
+            }
+            if r_cnt == 0 {
+                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: ", role, " function `", cname, "` not found"));
+                all_ok = false; break;
+            }
+            if r_cnt > 1 {
+                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: ", role, " `", cname, "` is overloaded/ambiguous"));
+                all_ok = false; break;
+            }
+            if fi == ri {
+                check_error(ffile, fline, str("@verify::shadow on `", owner, "` cannot reference itself"));
+                all_ok = false; break;
+            }
+            if (fns[ri].flags & DECL_GENERIC) != 0 {
+                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: ", role, " `", cname, "` must not be generic"));
+                all_ok = false; break;
+            }
+            if (fns[ri].flags & DECL_EXTERN) != 0 {
+                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: ", role, " `", cname, "` must not be extern"));
+                all_ok = false; break;
+            }
+            var ref_impure = (fns[ri].flags & DECL_PURE) == 0;
+            for ef in effs {
+                if ef.fn_ == ri && ef.kind != EFFECT_PURE && ef.kind != EFFECT_MASK {
+                    ref_impure = true;
+                    break;
+                }
+            }
+            if ref_impure {
+                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: ", role, " `", cname, "` must be a pure Goose fn"));
+                all_ok = false; break;
+            }
+            var rp: i64[>..] = [];
+            for pi in 0..params.len { if params[pi].fn_ == ri { rp.push(pi); } }
+            if fp.len != rp.len {
+                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: parameter count mismatch with `", cname, "`"));
+                all_ok = false; break;
+            }
+            for k in 0..fp.len {
+                let fty = trim(decl_str(pool, params[fp[k]].ty));
+                let rty = trim(decl_str(pool, params[rp[k]].ty));
+                if fty.len == 0 || rty.len == 0 {
+                    check_error(ffile, fline, str("@verify::shadow on `", owner, "`: untyped parameter ", k, " is not supported"));
+                    all_ok = false; break;
+                }
+                if (params[fp[k]].isvar & 1) != 0 || (params[rp[k]].isvar & 1) != 0 ||
+                   is_mutable_shadow_param_ty(fty) || is_mutable_shadow_param_ty(rty) {
+                    check_error(ffile, fline, str("@verify::shadow on `", owner, "`: mutable/linear parameter ", k, " (`", fty, "`) is not supported"));
+                    all_ok = false; break;
+                }
+                if fty != rty {
+                    check_error(ffile, fline, str("@verify::shadow on `", owner, "`: parameter ", k, " type mismatch with `", cname, "`"));
+                    all_ok = false; break;
+                }
+            }
+            if !all_ok { break; }
+            var rr: i64[>..] = [];
+            for rix in 0..rets.len { if rets[rix].fn_ == ri { rr.push(rix); } }
+            if fr.len != rr.len {
+                check_error(ffile, fline, str("@verify::shadow on `", owner, "`: return count mismatch with `", cname, "`"));
+                all_ok = false; break;
+            }
+            for k in 0..fr.len {
+                let frty = trim(decl_str(pool, rets[fr[k]].ty));
+                let rrty = trim(decl_str(pool, rets[rr[k]].ty));
+                if starts_with(frty, "linear ") || starts_with(rrty, "linear ") {
+                    check_error(ffile, fline, str("@verify::shadow on `", owner, "`: linear return ", k, " (`", frty, "`) is not supported"));
+                    all_ok = false; break;
+                }
+                if frty != rrty {
+                    check_error(ffile, fline, str("@verify::shadow on `", owner, "`: return ", k, " type mismatch with `", cname, "`"));
+                    all_ok = false; break;
+                }
+            }
+            if !all_ok { break; }
+            if pass == 0 { ri_ref = ri; } else { ri_fb = ri; }
         }
-        if !sig_ok { continue; }
-        ct_shadow_check(owner, decl_str(pool, fns[ri].name));
+        if !all_ok { continue; }
+        if ri_fb >= 0 {
+            ct_shadow_check_fallback(owner, decl_str(pool, fns[ri_ref].name), decl_str(pool, fns[ri_fb].name), sample_every);
+        } else {
+            ct_shadow_check(owner, decl_str(pool, fns[ri_ref].name));
+        }
     }
 }
 

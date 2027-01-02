@@ -4877,18 +4877,59 @@ bool RunCheckDirectives(Ast &ast, const Purity &purity, const ComptimeEnv &env,
                 auto t2 = line.find('\t', t1 + 1);
                 if (t2 == string::npos) continue;
                 auto fname = line.substr(t1 + 1, t2 - t1 - 1);
-                auto ref_name = UnescapeDirectiveField(string_view(line).substr(t2 + 1));
+                auto t3 = line.find('\t', t2 + 1);
+                auto ref_name = UnescapeDirectiveField(
+                    t3 == string::npos ? string_view(line).substr(t2 + 1)
+                                       : string_view(line).substr(t2 + 1, t3 - t2 - 1));
+                string fallback_name;
+                uint64_t sample_every = 64;
+                bool bad_sample = ref_name.empty();
+                if (t3 != string::npos) {
+                    auto t4 = line.find('\t', t3 + 1);
+                    fallback_name = UnescapeDirectiveField(
+                        t4 == string::npos ? string_view(line).substr(t3 + 1)
+                                           : string_view(line).substr(t3 + 1, t4 - t3 - 1));
+                    if (t4 != string::npos) {
+                        auto sstr = UnescapeDirectiveField(string_view(line).substr(t4 + 1));
+                        if (sstr.empty()) bad_sample = true;
+                        else {
+                            uint64_t v = 0;
+                            for (char ch : sstr) {
+                                if (ch < '0' || ch > '9' || v > 65536) { bad_sample = true; break; }
+                                v = v * 10 + (uint64_t)(ch - '0');
+                            }
+                            if (v < 1 || v > 65536 || (v & (v - 1)) != 0) bad_sample = true;
+                            sample_every = v;
+                        }
+                    }
+                    if (fallback_name.empty()) bad_sample = true;
+                }
                 auto target = find_target_fn(cmd, fname);
                 if (!target) continue;
-                // Always classify as `shadow_tested` (never `proved`), and mark check handled before `--release` skip.
-                target->shadow_tested = true;
-                target->shadow_ref = ref_name;
-                if (target->line.fileidx >= 0 && target->line.line >= 1)
-                    MergeVerdictBadge(ast.spec_badges[target->line.fileidx], target->line.line,
-                                      cat("shadow_tested vs ", ref_name));
-                if (mutated_checks) mutated_checks->insert(rqi);
-                if (ast.target.release) continue;
-                if (InjectShadowWrapper(ast, target, ref_name, rq.line.fileidx)) {
+                auto mark_shadow = [&]() {
+                    // Always classify as `shadow_tested` (never `proved`).
+                    target->shadow_tested = true;
+                    target->shadow_ref = ref_name;
+                    if (target->line.fileidx >= 0 && target->line.line >= 1)
+                        MergeVerdictBadge(ast.spec_badges[target->line.fileidx], target->line.line,
+                                          fallback_name.empty() ? cat("shadow_tested vs ", ref_name)
+                                                                : cat("shadow_tested vs ", ref_name, " (fallback ", fallback_name, ")"));
+                    if (mutated_checks) mutated_checks->insert(rqi);
+                };
+                if (!bad_sample && ast.target.release && fallback_name.empty()) {
+                    if (target->shadow_wrapped) {
+                        Diagnostic d;
+                        d.where = LocOf(rq.line);
+                        d.message = d.text = cat("error: #check #run: duplicate SHADOW_CHECK for ", fname);
+                        ast.Report(d);
+                        continue;
+                    }
+                    target->shadow_wrapped = true;
+                    mark_shadow();
+                    continue;
+                }
+                if (!bad_sample && InjectShadowWrapper(ast, target, ref_name, rq.line.fileidx, fallback_name, sample_every)) {
+                    mark_shadow();
                     need_recheck = true;
                 } else {
                     Diagnostic d;

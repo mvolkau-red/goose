@@ -932,7 +932,7 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                                 if (!c->spec->sf->ispure) sc.direct_may_abort = true;
                                 const auto &cn = c->spec->sf->cname;
                                 if (cn.rfind("gs_ct_", 0) == 0 || cn.rfind("gs_black_box", 0) == 0 ||
-                                    cn.rfind("gs_secure_", 0) == 0)
+                                    cn.rfind("gs_secure_", 0) == 0 || cn.rfind("gs_shadow_", 0) == 0)
                                     sc.no_pure_attr = true;
                                 sc.reads_mem = true;
                             } else if (Ast::IsGpuAtomic(c->spec->sf) && !c->nobc) {

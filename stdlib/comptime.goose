@@ -443,6 +443,15 @@ fn ct_badge_sym(sym_qname: const u8[:], text: const u8[:]) { emit_fn_cmd("BADGE_
 fn ct_add_requires(fn_qname: const u8[:], expr: const u8[:]) { emit_fn_cmd("REQUIRES", fn_qname, expr); }
 fn ct_add_ensures(fn_qname: const u8[:], expr: const u8[:]) { emit_fn_cmd("ENSURES", fn_qname, expr); }
 fn ct_shadow_check(fn_qname: const u8[:], ref_qname: const u8[:]) { emit_fn_cmd("SHADOW_CHECK", fn_qname, ref_qname); }
+fn ct_shadow_check_fallback(fn_qname: const u8[:], ref_qname: const u8[:], fallback_qname: const u8[:], sample_every: i64 = 64) {
+    var b: u8[>..] = [];
+    format(b, "SHADOW_CHECK\t", fn_qname, "\t");
+    ct_escape_field(ref_qname, b);
+    b.push('\t');
+    ct_escape_field(fallback_qname, b);
+    format(b, "\t", sample_every, "\n");
+    emit(b);
+}
 
 // Stage 3 bounded pre-Optimizer instrumentation emitters (max 1 re-check before Optimizer).
 fn ct_insert_before(fn_qname: const u8[:], stmt_code: const u8[:]) { emit_fn_cmd("INSERT_BEFORE", fn_qname, stmt_code); }
