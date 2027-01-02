@@ -239,10 +239,15 @@ pure fn synth_is_leaf_flat(src: const u8[:]) -> bool {
     return true;
 }
 
-// Strict overflow-safe `Spec/Impl < 0.3x` anti-bloat invariant!
+// Anti-bloat + concise-leaf invariant (`54A-UNCHOKE`):
+//   - Rejects empty or `spec_len >= impl_len` (blocks trivial wrappers & spec>body bloat).
+//   - Concise proved leaf kernels (`impl_len <= 512`) allow `Spec/Impl <= 0.8x` so 3-line branchless
+//     SIMD/SWAR inventions with thorough Z3 contracts are not penalized for being compact!
+//   - Larger bodies (`impl_len > 512`) keep strict `Spec/Impl < 0.3x`.
 pure fn synth_spec_ratio_ok(spec_len: i64, impl_len: i64) -> bool {
     if spec_len <= 0 || impl_len <= 0 || spec_len >= impl_len { return false; }
     if impl_len > 100000000 { return false; }
+    if impl_len <= 512 { return spec_len * 10 <= impl_len * 8; }
     return spec_len * 10 < impl_len * 3;
 }
 

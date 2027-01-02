@@ -477,6 +477,17 @@ fn rag_upsert(rag: PatternRag&, s_idx: gfork_search::SearchIndex&, s_lex: gfork_
     return doc_id, true;
 }
 
+// Ingests a surviving-mutant witness pair into `TENANT_MUTANT_SPEC = 4` (`54A-UNCHOKE`),
+// rejecting empty names/sources fail-closed so the mutant tenant stays clean and actionable.
+fn rag_record_mutant_witness(rag: PatternRag&, s_idx: gfork_search::SearchIndex&, s_lex: gfork_search::LexicalIndex&,
+                             shield_mask: u32, mutant_name: const u8[:],
+                             before_src: const u8[:], witness_expect_src: const u8[:],
+                             cert_hex: const u8[:] = "") -> u32, bool {
+    if mutant_name.len == 0 || before_src.len == 0 || witness_expect_src.len == 0 { return 0, false; }
+    return rag_upsert(rag, s_idx, s_lex, TENANT_MUTANT_SPEC, shield_mask,
+                      prof::BottleneckClass.Compute, mutant_name, before_src, witness_expect_src, cert_hex);
+}
+
 // Tier-B `<0.25 ms` hybrid query (`search_bmw_u16` + FWHT D=256 1-bit RaBitQ + `rrf_fuse` with
 // incremental O(`n_morsels`) `(tenant, shield)` `MorselMask` pre-filter & strict multi-tenant isolation!).
 fn rag_query_top3(rag: const PatternRag&, s_idx: const gfork_search::SearchIndex&, s_lex: const gfork_search::LexicalIndex&,
