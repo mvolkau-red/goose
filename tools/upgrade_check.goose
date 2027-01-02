@@ -10,7 +10,7 @@
 //      VOPR with active packet drops, `durable_prepare`/`vsr_recover` crash-recovery, and strict 100%-quorum fences.
 //   5. Optional Stage-42D Z3 `#migrate` proof check (`--verify-z3` -> `goose check --verdict=claims --format=json`).
 
-import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm, gfork_pack.tar_util, cli;
+import std, os, fs, proc, sim, time, binary, csr, dictionary, cas, json, trace_ir, storage_sim, gfork_core, gfork_records, merkle_log, gfork_vsr, gfork_wire, gfork_sm, gfork_pack.tar_util, cli, elle, linearize, gfork_cluster.dual_vopr;
 
 // ---- Strict Input Validation & Pure-Goose POSIX ustar / PAX / GNU-Longname Tar Reader ----
 
@@ -1444,6 +1444,311 @@ fn run_mixed_version_vopr_5(seeds: i64) -> VoprUpgradeStats {
     return st;
 }
 
+// ---- Stage 54B (`54B-PROGRESS-LOCKDEP-ROLLUP`): Live Mixed-Version Rolling Upgrade (`1->2->3`)
+//      over Real Loopback TCP (`dual_vopr::RealOsEnv`) + Mid-Upgrade `SIGKILL` + Downgrade Rollback,
+//      Verified by `linearize::sweep_line_reg` Pre-Filter & `elle::check` DSG Oracle! ----
+
+struct LiveRollupStats {
+    ok:                 bool = true,
+    seeds_passed:       i64  = 0,
+    tcp_frames_ok:      i64  = 0,
+    sigkills_executed:  i64  = 0,
+    rollbacks_verified: i64  = 0,
+    fences_verified:    i64  = 0,
+    linearize_atomic:   bool = false,
+    elle_ok:            bool = false,
+    elle_txs:           i64  = 0,
+    elle_anomalies:     u32  = 0,
+}
+
+// Pumps VSR network messages by transmitting every `VSR2` wire frame across real kernel loopback TCP
+// via `dual_vopr::RealOsEnv` (`env_send` / `env_recv`) and verifying mixed-version roundtrip framing!
+fn pump_live_tcp_net_3(os_env: dual_vopr::RealOsEnv&, tcp_seq: u64&,
+                       net: gfork_vsr::VsrNet&, s: sim::Sim&, clk: const time::SimClock&, tr: trace_ir::TraceLog&,
+                       r0: gfork_vsr::VsrReplica&, c0: gfork_core::GforkCore&, d0: storage_sim::SimBlockDev&, m0: merkle_log::MerkleLog&,
+                       r1: gfork_vsr::VsrReplica&, c1: gfork_core::GforkCore&, d1: storage_sim::SimBlockDev&, m1: merkle_log::MerkleLog&,
+                       r2: gfork_vsr::VsrReplica&, c2: gfork_core::GforkCore&, d2: storage_sim::SimBlockDev&, m2: merkle_log::MerkleLog&,
+                       tcp_ok_cnt: i64&) -> bool {
+    var msg = gfork_vsr::VsrMsg {};
+    var mk: u8[>..] = [];
+    var mv: u8[>..] = [];
+    var frame: u8[>..] = [];
+    var rx_pay: u8[>..] = [];
+    var req_seq: u32 = 1;
+    for _ in 0..400 {
+        if net.queue.len == 0 { break; }
+        let idx = sim::next_range(s, 0, net.queue.len);
+        msg = net.queue[idx];
+        let last = net.queue.len - 1;
+        if idx != last { net.queue[idx] = net.queue[last]; }
+        let _ = net.queue.pop();
+        mk.clear();
+        mv.clear();
+        if msg.k_len > 0 { mk.append(net.arena[msg.k_off..msg.k_off + msg.k_len]); }
+        if msg.v_len > 0 { mv.append(net.arena[msg.v_off..msg.v_off + msg.v_len]); }
+        if !gfork_wire::verify_mixed_vsr2_wire_roundtrip(msg, mk[..], mv[..], req_seq) { return false; }
+
+        // Transmit real VSR envelope bytes over loopback TCP (`RealOsEnv`) and verify byte-exact delivery!
+        frame.clear();
+        format(frame, msg.from_id, ":", msg.to_id, ":", msg.view, ":", msg.op_no, ":", msg.schema_ver, ":");
+        if mk.len > 0 { frame.append(mk[..]); }
+        frame.push('|');
+        if mv.len > 0 { frame.append(mv[..]); }
+        tcp_seq += 1;
+        if !dual_vopr::env_send(os_env, msg.from_id, msg.to_id, tcp_seq, frame[..]) { return false; }
+        var rx_from: i64 = -1;
+        var rx_to: i64 = -1;
+        var rx_seq: u64 = 0;
+        if !dual_vopr::env_recv(os_env, rx_from, rx_to, rx_seq, rx_pay) { return false; }
+        if rx_from != msg.from_id || rx_to != msg.to_id || rx_seq != tcp_seq || rx_pay[..] != frame[..] {
+            return false;
+        }
+        tcp_ok_cnt += 1;
+        req_seq += 1;
+
+        let now_m = time::clock_mono(clk);
+        if msg.to_id == 0 {
+            let need = gfork_vsr::handle_msg(r0, c0, d0, m0, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 1 { gfork_vsr::finish_sync_from_peer(r0, r1, c0, d0, m0, net, s, tr, now_m); }
+            else if need == 2 { gfork_vsr::finish_sync_from_peer(r0, r2, c0, d0, m0, net, s, tr, now_m); }
+        } else if msg.to_id == 1 {
+            let need = gfork_vsr::handle_msg(r1, c1, d1, m1, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 0 { gfork_vsr::finish_sync_from_peer(r1, r0, c1, d1, m1, net, s, tr, now_m); }
+            else if need == 2 { gfork_vsr::finish_sync_from_peer(r1, r2, c1, d1, m1, net, s, tr, now_m); }
+        } else if msg.to_id == 2 {
+            let need = gfork_vsr::handle_msg(r2, c2, d2, m2, net, s, msg, mk[..], mv[..], tr, now_m);
+            if need == 0 { gfork_vsr::finish_sync_from_peer(r2, r0, c2, d2, m2, net, s, tr, now_m); }
+            else if need == 1 { gfork_vsr::finish_sync_from_peer(r2, r1, c2, d2, m2, net, s, tr, now_m); }
+        }
+    }
+    return true;
+}
+
+fn read_acct_val_from_core(c: gfork_core::GforkCore&, d: storage_sim::SimBlockDev&, s: sim::Sim&,
+                           k: const u8[:], expect_ver: u16) -> i64, bool {
+    var raw: u8[>..] = [];
+    if !gfork_core::get(c, d, s, 0, k, raw) { return 0, false; }
+    if raw.len < 4 || raw[0] != gfork_records::WAL_REC_MIGRATED { return 0, false; }
+    if binary::u16le(raw[..], 1) != expect_ver { return 0, false; }
+    let v, ok = parse_int(raw[3..]);
+    return v, ok;
+}
+
+fn verify_live_rollup_history(reg_ops: const linearize::RegOp[:], eh: const elle::ElleHistory&,
+                              st: LiveRollupStats&) -> bool {
+    let lrep = linearize::sweep_line_reg(reg_ops, 0);
+    if !lrep.valid_input || !lrep.atomic { return false; }
+    var erep = elle::ElleReport {};
+    elle::check(eh, erep);
+    st.elle_txs += erep.n_txs;
+    st.elle_anomalies |= erep.anomalies;
+    return erep.ok && erep.anomalies == elle::ANOM_NONE;
+}
+
+fn run_live_rolling_upgrade_vopr(seeds: i64, kill_exe: const u8[:] = "", kill_arg1: const u8[:] = "") -> LiveRollupStats {
+    var st = LiveRollupStats { ok: false };
+    if seeds <= 0 { return st; }
+    let cfg = gfork_core::CoreConfig { wal_zone_bytes: 131072, disk_cap_bytes: 524288, .. };
+    var env_buf: u8[>..] = [];
+    var os_env = dual_vopr::RealOsEnv {};
+    if !dual_vopr::real_env_open(os_env, dual_vopr::ChaosConfig { seed: 5401, drop_ppm: 0, restart_ppm: 0, .. }) {
+        return st;
+    }
+    defer dual_vopr::real_env_close(os_env);
+    if kill_exe.len > 0 {
+        if !dual_vopr::real_env_set_child(os_env, kill_exe, kill_arg1) { return st; }
+    } else {
+        var gbin: u8[>..] = [];
+        resolve_goose_bin(gbin);
+        if gbin.len == 0 || !dual_vopr::real_env_set_child(os_env, gbin[..], "--version") { return st; }
+    }
+    var tcp_seq: u64 = 0;
+
+    for sd in 0..seeds {
+        var s = sim::Sim {};
+        sim::init_seed(s, (540000 + sd) as u64, 50000);
+        var clk = time::sim_clock_init(1000000, 1700000000);
+        var tr = trace_ir::TraceLog {};
+        var net = gfork_vsr::VsrNet {};
+        gfork_vsr::net_init(net, 3);
+
+        var d0 = storage_sim::SimBlockDev {}; var d1 = storage_sim::SimBlockDev {}; var d2 = storage_sim::SimBlockDev {};
+        var c0 = gfork_core::GforkCore {}; var c1 = gfork_core::GforkCore {}; var c2 = gfork_core::GforkCore {};
+        if !gfork_core::open_sim(c0, d0, s, cfg) || !gfork_core::open_sim(c1, d1, s, cfg) || !gfork_core::open_sim(c2, d2, s, cfg) {
+            st.ok = false; return st;
+        }
+        var m0 = merkle_log::MerkleLog {}; var m1 = merkle_log::MerkleLog {}; var m2 = merkle_log::MerkleLog {};
+        merkle_log::init_log(m0); merkle_log::init_log(m1); merkle_log::init_log(m2);
+
+        let t0 = time::clock_mono(clk);
+        var r0 = gfork_vsr::VsrReplica {}; var r1 = gfork_vsr::VsrReplica {}; var r2 = gfork_vsr::VsrReplica {};
+        gfork_vsr::replica_init_durable(r0, 0, 3, 1, false, false, 0, t0); r0.fence_require_all = true;
+        gfork_vsr::replica_init_durable(r1, 1, 3, 1, false, false, 0, t0); r1.fence_require_all = true;
+        gfork_vsr::replica_init_durable(r2, 2, 3, 1, false, false, 0, t0); r2.fence_require_all = true;
+
+        var eh = elle::ElleHistory {};
+        var reg_ops: linearize::RegOp[>..] = [];
+        var logical_t: i64 = 1;
+        let k_id: i64 = 1;
+        var ver_ord: i64[>..] = [];
+
+        // Stage 0 (3/3 V_1): commit durable V_1 write `val = 10` over RealOsEnv TCP!
+        let v1_val: i64 = (sd + 1) * 100 + 1;
+        encode_record_env(1, str(v1_val)[..], env_buf);
+        if gfork_vsr::propose_put_durable(r0, c0, d0, net, s, 0, "acct", env_buf[..], tr, t0) != 1 {
+            st.ok = false; return st;
+        }
+        if !pump_live_tcp_net_3(os_env, tcp_seq, net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.tcp_frames_ok) {
+            st.ok = false; return st;
+        }
+        let rd0, ok0 = read_acct_val_from_core(c1, d1, s, "acct", 1);
+        if !ok0 || rd0 != v1_val { st.ok = false; return st; }
+        let tx0 = elle::tx_begin(eh, 0, logical_t, logical_t + 1);
+        elle::tx_write_reg(eh, tx0, k_id, v1_val);
+        reg_ops.push(linearize::RegOp { client: 0, call_t: logical_t, ret_t: logical_t + 1, kind: linearize::REG_WRITE, val: v1_val });
+        ver_ord.push(v1_val);
+        logical_t += 2;
+        let tx0r = elle::tx_begin(eh, 1, logical_t, logical_t + 1);
+        elle::tx_read_reg(eh, tx0r, k_id, rd0);
+        reg_ops.push(linearize::RegOp { client: 1, call_t: logical_t, ret_t: logical_t + 1, kind: linearize::REG_READ, val: rd0 });
+        logical_t += 2;
+
+        // Stage 1 (1/3 V_2: r1 -> V_2) + mixed failover V_1 (r0) -> V_2 (r1) + write `v2_val`!
+        if !gfork_vsr::upgrade_replica_binary(r1, 2) { st.ok = false; return st; }
+        time::sim_clock_advance_ms(clk, 600);
+        let t1 = time::clock_mono(clk);
+        gfork_vsr::start_view_change_durable(r1, c1, d1, net, s, 1, tr, t1);
+        gfork_vsr::start_view_change_durable(r2, c2, d2, net, s, 1, tr, t1);
+        if !pump_live_tcp_net_3(os_env, tcp_seq, net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.tcp_frames_ok) {
+            st.ok = false; return st;
+        }
+        if !gfork_vsr::is_primary(r1) || r1.state.view != 1 { st.ok = false; return st; }
+        let v2_val: i64 = (sd + 1) * 100 + 2;
+        encode_record_env(1, str(v2_val)[..], env_buf);
+        if gfork_vsr::propose_put_durable(r1, c1, d1, net, s, 0, "acct", env_buf[..], tr, t1) != 2 {
+            st.ok = false; return st;
+        }
+        if !pump_live_tcp_net_3(os_env, tcp_seq, net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.tcp_frames_ok) {
+            st.ok = false; return st;
+        }
+        let tx1 = elle::tx_begin(eh, 0, logical_t, logical_t + 1);
+        elle::tx_write_reg(eh, tx1, k_id, v2_val);
+        reg_ops.push(linearize::RegOp { client: 0, call_t: logical_t, ret_t: logical_t + 1, kind: linearize::REG_WRITE, val: v2_val });
+        ver_ord.push(v2_val);
+        logical_t += 2;
+
+        // Stage 1b: Mid-Upgrade REAL OS `SIGKILL` + TCP reset/reconnect + durable crash recovery of `r1`!
+        let kills_before = os_env.real_kills;
+        if !dual_vopr::real_env_kill_and_reconnect(os_env, true) || os_env.real_kills <= kills_before {
+            st.ok = false; return st;
+        }
+        st.sigkills_executed = os_env.real_kills;
+        elle::record_crash(eh, logical_t);
+        logical_t += 1;
+        if !gfork_vsr::vsr_recover(r1, c1, d1, s, 1, 3, 2, false, false, 0, t1) { st.ok = false; return st; }
+        let rd1, ok1 = read_acct_val_from_core(c1, d1, s, "acct", 1);
+        if !ok1 || rd1 != v2_val { st.ok = false; return st; }
+        let tx1r = elle::tx_begin(eh, 2, logical_t, logical_t + 1);
+        elle::tx_read_reg(eh, tx1r, k_id, rd1);
+        reg_ops.push(linearize::RegOp { client: 2, call_t: logical_t, ret_t: logical_t + 1, kind: linearize::REG_READ, val: rd1 });
+        logical_t += 2;
+
+        // Stage 1c: Downgrade rollback (`r1`: V_2 -> V_1) + failover back to V_1 primary (`r2`, view 2) + write `v3_val`!
+        if !gfork_vsr::upgrade_replica_binary(r1, 1) { st.ok = false; return st; }
+        time::sim_clock_advance_ms(clk, 600);
+        let t2 = time::clock_mono(clk);
+        gfork_vsr::start_view_change_durable(r2, c2, d2, net, s, 2, tr, t2);
+        gfork_vsr::start_view_change_durable(r0, c0, d0, net, s, 2, tr, t2);
+        if !pump_live_tcp_net_3(os_env, tcp_seq, net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.tcp_frames_ok) {
+            st.ok = false; return st;
+        }
+        if !gfork_vsr::is_primary(r2) || r2.state.view != 2 { st.ok = false; return st; }
+        st.rollbacks_verified += 1;
+        let v3_val: i64 = (sd + 1) * 100 + 3;
+        encode_record_env(1, str(v3_val)[..], env_buf);
+        if gfork_vsr::propose_put_durable(r2, c2, d2, net, s, 0, "acct", env_buf[..], tr, t2) != 3 {
+            st.ok = false; return st;
+        }
+        if !pump_live_tcp_net_3(os_env, tcp_seq, net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.tcp_frames_ok) {
+            st.ok = false; return st;
+        }
+        let rd2, ok2 = read_acct_val_from_core(c0, d0, s, "acct", 1);
+        if !ok2 || rd2 != v3_val { st.ok = false; return st; }
+        let tx2 = elle::tx_begin(eh, 0, logical_t, logical_t + 1);
+        elle::tx_write_reg(eh, tx2, k_id, v3_val);
+        reg_ops.push(linearize::RegOp { client: 0, call_t: logical_t, ret_t: logical_t + 1, kind: linearize::REG_WRITE, val: v3_val });
+        ver_ord.push(v3_val);
+        logical_t += 2;
+        let tx2r = elle::tx_begin(eh, 1, logical_t, logical_t + 1);
+        elle::tx_read_reg(eh, tx2r, k_id, rd2);
+        reg_ops.push(linearize::RegOp { client: 1, call_t: logical_t, ret_t: logical_t + 1, kind: linearize::REG_READ, val: rd2 });
+        logical_t += 2;
+
+        // Stage 2 (2/3 V_2: r0, r2 -> V_2; r1 still V_1): strict version_fence(2) MUST wait for 3/3!
+        if !gfork_vsr::upgrade_replica_binary(r0, 2) || !gfork_vsr::upgrade_replica_binary(r2, 2) {
+            st.ok = false; return st;
+        }
+        if gfork_vsr::propose_version_fence_durable(r2, c2, d2, net, s, 2, tr, t2) != 4 {
+            st.ok = false; return st;
+        }
+        if !pump_live_tcp_net_3(os_env, tcp_seq, net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.tcp_frames_ok) {
+            st.ok = false; return st;
+        }
+        if r2.state.commit_no != 3 || r2.state.schema_ver != 1 || r1.state.halted {
+            st.ok = false; return st;
+        }
+
+        // Stage 3 (3/3 V_2: r1 -> V_2): complete rolling upgrade -> fence commits -> V_2 migrated record!
+        if !gfork_vsr::upgrade_replica_binary(r1, 2) { st.ok = false; return st; }
+        send_prepare_for_op(r2, 1, 4, net, s);
+        if !pump_live_tcp_net_3(os_env, tcp_seq, net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.tcp_frames_ok) {
+            st.ok = false; return st;
+        }
+        if r0.state.schema_ver != 2 || r1.state.schema_ver != 2 || r2.state.schema_ver != 2 {
+            st.ok = false; return st;
+        }
+        st.fences_verified += 1;
+
+        let v4_val: i64 = (sd + 1) * 100 + 4;
+        encode_record_env(2, str(v4_val)[..], env_buf);
+        if gfork_vsr::propose_put_durable(r2, c2, d2, net, s, 0, "acct", env_buf[..], tr, t2) != 5 {
+            st.ok = false; return st;
+        }
+        if !pump_live_tcp_net_3(os_env, tcp_seq, net, s, clk, tr, r0, c0, d0, m0, r1, c1, d1, m1, r2, c2, d2, m2, st.tcp_frames_ok) {
+            st.ok = false; return st;
+        }
+        let rd3, ok3 = read_acct_val_from_core(c1, d1, s, "acct", 2);
+        if !ok3 || rd3 != v4_val { st.ok = false; return st; }
+        // Post-fence downgrade rollback to V_1 MUST fail closed on all 3 replicas & durable recovery!
+        if gfork_vsr::upgrade_replica_binary(r0, 1) ||
+           gfork_vsr::upgrade_replica_binary(r1, 1) ||
+           gfork_vsr::upgrade_replica_binary(r2, 1) {
+            st.ok = false; return st;
+        }
+        var rec_bad = gfork_vsr::VsrReplica {};
+        if gfork_vsr::vsr_recover(rec_bad, c2, d2, s, 2, 3, 1, false, false, 0, t2) { st.ok = false; return st; }
+
+        let tx3 = elle::tx_begin(eh, 0, logical_t, logical_t + 1);
+        elle::tx_write_reg(eh, tx3, k_id, v4_val);
+        reg_ops.push(linearize::RegOp { client: 0, call_t: logical_t, ret_t: logical_t + 1, kind: linearize::REG_WRITE, val: v4_val });
+        ver_ord.push(v4_val);
+        logical_t += 2;
+        let tx3r = elle::tx_begin(eh, 2, logical_t, logical_t + 1);
+        elle::tx_read_reg(eh, tx3r, k_id, rd3);
+        reg_ops.push(linearize::RegOp { client: 2, call_t: logical_t, ret_t: logical_t + 1, kind: linearize::REG_READ, val: rd3 });
+
+        // Fast Lamport SWMR pre-filter (`linearize::sweep_line_reg`) + full Adya DSG oracle (`elle::check`)!
+        elle::record_version_order(eh, k_id, ver_ord[..]);
+        elle::record_durable_value(eh, k_id, rd3);
+        if !verify_live_rollup_history(reg_ops[..], eh, st) { return st; }
+        st.seeds_passed += 1;
+    }
+    st.ok = true;
+    st.linearize_atomic = true;
+    st.elle_ok = true;
+    return st;
+}
+
 // ---- Mermaid Diagram Emission & Z3 `#migrate` Proof Runner ----
 
 fn emit_upgrade_mermaid(bfs: const sm::MixedVerBfsResult&, replicas: i64, out: u8[>..]&) {
@@ -1854,8 +2159,42 @@ fn activate() {
     let v5 = run_mixed_version_vopr_5(4);
     assert(v5.ok && v5.seeds_passed == 4 && v5.fences_verified == 4 && v5.wire_frames_ok > 0);
 
+    // 7. Live RealOsEnv TCP mixed-version rolling-upgrade (`1->2->3`) + SIGKILL + rollback + Elle/linearize!
+    let lr = run_live_rolling_upgrade_vopr(2);
+    assert(lr.ok && lr.seeds_passed == 2 && lr.tcp_frames_ok > 0 && lr.sigkills_executed == 2 &&
+           lr.rollbacks_verified == 2 && lr.fences_verified == 2 && lr.linearize_atomic &&
+           lr.elle_ok && lr.elle_anomalies == elle::ANOM_NONE);
+    // 7b. Anti-vacuity negative checks for `verify_live_rollup_history` & fail-closed SIGKILL spawn:
+    //     (a) stale-read non-linearizable `RegOp` history MUST be rejected by `linearize::sweep_line_reg`;
+    //     (b) G1a aborted-read `ElleHistory` MUST be rejected by `elle::check`;
+    //     (c) nonexistent `kill_exe` MUST fail closed with `ok == false && !linearize_atomic && !elle_ok`!
+    let bad_reg: linearize::RegOp[3] = [
+        linearize::RegOp { client: 0, call_t: 1, ret_t: 2, kind: linearize::REG_WRITE, val: 10 },
+        linearize::RegOp { client: 0, call_t: 3, ret_t: 4, kind: linearize::REG_WRITE, val: 20 },
+        linearize::RegOp { client: 1, call_t: 5, ret_t: 6, kind: linearize::REG_READ,  val: 10 },
+    ];
+    let ok_eh = elle::ElleHistory {};
+    var neg_st1 = LiveRollupStats {};
+    assert(!verify_live_rollup_history(bad_reg[..], ok_eh, neg_st1));
+
+    let ok_reg: linearize::RegOp[2] = [
+        linearize::RegOp { client: 0, call_t: 1, ret_t: 2, kind: linearize::REG_WRITE, val: 10 },
+        linearize::RegOp { client: 1, call_t: 3, ret_t: 4, kind: linearize::REG_READ,  val: 10 },
+    ];
+    var bad_eh = elle::ElleHistory {};
+    let ab_tx = elle::tx_begin(bad_eh, 0, 1, 2, elle::TxStatus.Aborted);
+    elle::tx_write_reg(bad_eh, ab_tx, 1, 99);
+    let cm_tx = elle::tx_begin(bad_eh, 1, 3, 4, elle::TxStatus.Committed);
+    elle::tx_read_reg(bad_eh, cm_tx, 1, 99);
+    var neg_st2 = LiveRollupStats {};
+    assert(!verify_live_rollup_history(ok_reg[..], bad_eh, neg_st2) && neg_st2.elle_anomalies != elle::ANOM_NONE);
+
+    let lr_bad = run_live_rolling_upgrade_vopr(1, "/nonexistent_gfork_kill_bin_54b");
+    assert(!lr_bad.ok && !lr_bad.linearize_atomic && !lr_bad.elle_ok);
+
     print("UPGRADE_CHECK_SELFTEST: PASS (v3_seeds=", v3.seeds_passed,
-          " v5_seeds=", v5.seeds_passed, " drops=", v3.drops_exercised,
+          " v5_seeds=", v5.seeds_passed, " live_rollup_seeds=", lr.seeds_passed,
+          " tcp_frames=", lr.tcp_frames_ok, " drops=", v3.drops_exercised,
           " wire_frames=", v3.wire_frames_ok + v5.wire_frames_ok, ")\n");
     return true;
 }
@@ -1872,6 +2211,7 @@ Usage: goose run tools/upgrade_check.goose -- [options]
   --replicas <3|5>        Cluster size for VOPR & Mermaid (default: 3; BFS always checks 3 & 5)
   --seeds <N>             Deterministic VOPR seeds (default: 16, range 1..200)
   --verify-z3             Run `goose check --verdict=claims --format=json` on target `#migrate` file(s)
+  --live-rollup           Run live loopback-TCP (`RealOsEnv`) 1->2->3 rolling-upgrade + SIGKILL + Elle/linearize gate
   --static-only           Skip VOPR simulation (run static contract diff + exact 3/5-node BFS in <50 ms)
   --out-mermaid <file>    Emit Mermaid sequenceDiagram (upgrade timeline or BFS counterexample)
   --format=json|text      Output format (default: text)
@@ -1884,6 +2224,7 @@ struct CliCfg {
     seeds:       i64  = 16,
     format_json: bool = false,
     verify_z3:   bool = false,
+    live_rollup: bool = false,
     static_only: bool = false,
     selftest:    bool = false,
 }
@@ -1906,6 +2247,7 @@ fn main() {
         if cf == cli::CommonFlag.Help { print_usage(); return; }
         if cf == cli::CommonFlag.SelfTest { cfg.selftest = true; i += 1; continue; }
         if a == "--verify-z3" { cfg.verify_z3 = true; i += 1; continue; }
+        if a == "--live-rollup" { cfg.live_rollup = true; i += 1; continue; }
         if a == "--static-only" { cfg.static_only = true; i += 1; continue; }
         if cf == cli::CommonFlag.FormatJson || cf == cli::CommonFlag.FormatAgent { cfg.format_json = true; i += 1; continue; }
         if cf == cli::CommonFlag.FormatText { cfg.format_json = false; i += 1; continue; }
@@ -1943,6 +2285,35 @@ fn main() {
 
     if cfg.selftest {
         if !run_selftest() { exit(1); }
+        return;
+    }
+
+    if cfg.live_rollup && from_ref.len == 0 && from_file.len == 0 && to_file.len == 0 {
+        let lr = run_live_rolling_upgrade_vopr(min(cfg.seeds, 8));
+        if cfg.format_json {
+            var jout: u8[>..] = [];
+            var jw = json::Writer { out: jout, indent: 0 };
+            json::write_object(jw) {
+                json::write_key(jw, "safe");               json::write_bool(jw, lr.ok);
+                json::write_key(jw, "seeds_passed");       json::write_int(jw, lr.seeds_passed);
+                json::write_key(jw, "tcp_frames_ok");      json::write_int(jw, lr.tcp_frames_ok);
+                json::write_key(jw, "sigkills_executed");  json::write_int(jw, lr.sigkills_executed);
+                json::write_key(jw, "rollbacks_verified"); json::write_int(jw, lr.rollbacks_verified);
+                json::write_key(jw, "fences_verified");    json::write_int(jw, lr.fences_verified);
+                json::write_key(jw, "linearize_atomic");   json::write_bool(jw, lr.linearize_atomic);
+                json::write_key(jw, "elle_ok");            json::write_bool(jw, lr.elle_ok);
+                json::write_key(jw, "elle_txs");           json::write_int(jw, lr.elle_txs);
+                json::write_key(jw, "elle_anomalies");     json::write_int(jw, lr.elle_anomalies as i64);
+            };
+            jout.push('\n');
+            print(jout[..]);
+        } else {
+            print("goose upgrade-check --live-rollup: safe=", if lr.ok { 1 } else { 0 },
+                  " seeds=", lr.seeds_passed, " tcp_frames=", lr.tcp_frames_ok,
+                  " sigkills=", lr.sigkills_executed, " rollbacks=", lr.rollbacks_verified,
+                  " fences=", lr.fences_verified, " elle_txs=", lr.elle_txs, "\n");
+        }
+        if !lr.ok { exit(1); }
         return;
     }
 
@@ -2022,6 +2393,13 @@ fn main() {
         vopr = if cfg.replicas == 5 { run_mixed_version_vopr_5(cfg.seeds) } else { run_mixed_version_vopr_3(cfg.seeds) };
     }
 
+    // Optional Stage 54B live loopback-TCP rolling-upgrade + SIGKILL + Elle/linearize gate!
+    var live_rep = LiveRollupStats { ok: true };
+    if bfs_safe && cfg.live_rollup {
+        live_rep = run_live_rolling_upgrade_vopr(min(cfg.seeds, 8));
+        if !live_rep.ok && reason.len == 0 { reason.append("live_rolling_upgrade_failed"); }
+    }
+
     // Optional Stage-42D Z3 `#migrate` proof verification via `goose check --verdict=claims --format=json`!
     var z3_ok = true;
     if cfg.verify_z3 {
@@ -2031,12 +2409,14 @@ fn main() {
         }
     }
 
-    let safe = !diff.has_breaking_wire && bfs_safe && (cfg.static_only || vopr.ok) && z3_ok;
+    let live_ok = !cfg.live_rollup || (bfs_safe && live_rep.ok);
+    let safe = !diff.has_breaking_wire && bfs_safe && (cfg.static_only || vopr.ok) && live_ok && z3_ok;
     var viol: u8[>..] = [];
     if !safe {
         if reason.len > 0 { viol.append(reason[..]); }
         else if !bfs_safe { viol.append(sm::mv_violation_name(bfs_main.violation_code)); }
         else if !vopr.ok { viol.append("vopr_mixed_version_failed"); }
+        else if !live_ok { viol.append("live_rolling_upgrade_failed"); }
         else { viol.append("unknown_violation"); }
     } else {
         viol.append("none");
@@ -2059,6 +2439,7 @@ fn main() {
             json::write_key(jw, "static_only");           json::write_bool(jw, cfg.static_only);
             json::write_key(jw, "bfs_safe");              json::write_bool(jw, bfs_safe);
             json::write_key(jw, "vopr_safe");             json::write_bool(jw, vopr.ok);
+            json::write_key(jw, "live_rollup_safe");      json::write_bool(jw, live_ok);
             json::write_key(jw, "z3_ok");                 json::write_bool(jw, z3_ok);
             json::write_key(jw, "has_breaking_wire");     json::write_bool(jw, diff.has_breaking_wire);
             json::write_key(jw, "has_irreversible_v2");   json::write_bool(jw, diff.has_irreversible_v2);
@@ -2070,6 +2451,7 @@ fn main() {
             json::write_key(jw, "vopr_rollbacks");        json::write_int(jw, vopr.rollbacks_verified);
             json::write_key(jw, "vopr_fences");           json::write_int(jw, vopr.fences_verified);
             json::write_key(jw, "vopr_drops");            json::write_int(jw, vopr.drops_exercised);
+            json::write_key(jw, "live_sigkills");         json::write_int(jw, live_rep.sigkills_executed);
             json::write_key(jw, "wire_frames_ok");        json::write_int(jw, vopr.wire_frames_ok);
             json::write_key(jw, "violation");             json::write_string(jw, viol[..]);
         };
@@ -2079,6 +2461,7 @@ fn main() {
         print("goose upgrade-check: safe=", if safe { 1 } else { 0 },
               " bfs_states=", bfs3.states_visited + bfs5.states_visited,
               " vopr_seeds=", vopr.seeds_passed,
+              " live_sigkills=", live_rep.sigkills_executed,
               " drops=", vopr.drops_exercised,
               " wire_frames=", vopr.wire_frames_ok,
               " violation=", viol[..], "\n");

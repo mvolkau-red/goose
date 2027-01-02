@@ -1676,19 +1676,21 @@ fn static_asset_serve(cache: const StaticAssetCache&, ctx: Ctx&, port: linear ht
     var enc: u8 = http::ENC_NONE;
     var pay_off: i64 = a.raw_off;
     var pay_len: i64 = a.raw_len;
-    // Strict RFC 9110 §12.5.3: only serve the encoding the client actually accepted!
-    if ctx.accept_enc == http::ENC_ZSTD && a.zst_len > 0 {
-        enc = http::ENC_ZSTD;
-        pay_off = a.zst_off;
-        pay_len = a.zst_len;
-    } else if ctx.accept_enc == http::ENC_BR && a.br_len > 0 {
-        enc = http::ENC_BR;
-        pay_off = a.br_off;
-        pay_len = a.br_len;
-    } else if ctx.accept_enc == http::ENC_GZIP && a.gz_len > 0 {
-        enc = http::ENC_GZIP;
-        pay_off = a.gz_off;
-        pay_len = a.gz_len;
+    // Strict RFC 9110 §12.5.3 + Stage 54B BREACH gate: only serve compressed variant when `!ctx.no_compress`!
+    if !ctx.no_compress {
+        if ctx.accept_enc == http::ENC_ZSTD && a.zst_len > 0 {
+            enc = http::ENC_ZSTD;
+            pay_off = a.zst_off;
+            pay_len = a.zst_len;
+        } else if ctx.accept_enc == http::ENC_BR && a.br_len > 0 {
+            enc = http::ENC_BR;
+            pay_off = a.br_off;
+            pay_len = a.br_len;
+        } else if ctx.accept_enc == http::ENC_GZIP && a.gz_len > 0 {
+            enc = http::ENC_GZIP;
+            pay_off = a.gz_off;
+            pay_len = a.gz_len;
+        }
     }
     note_status(ctx, 200);
     http::abort_response(port);
@@ -1856,6 +1858,7 @@ root struct Ctx {
     keep_alive:   bool                          = true,
     accept_enc:   u8                            = 0,
     enable_gz:    bool                          = false,
+    no_compress:  bool                          = false, // Stage 54B BREACH gate (checked only inside `enable_gz`)
     allow_quit:   bool                          = false,
     quit_req:     bool                          = false,
     draining:     bool                          = false,
@@ -2090,7 +2093,7 @@ fn send_staged_h2_body(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                        status: i64, ctype: const u8[:]) {
     note_status(ctx, status);
     var enc: u8 = http::ENC_NONE;
-    if ctx.enable_gz && ctx.accept_enc != http::ENC_NONE && ctx.h2_body.len >= 512 &&
+    if ctx.enable_gz && !ctx.no_compress && ctx.accept_enc != http::ENC_NONE && ctx.h2_body.len >= 512 &&
        status != 204 && status != 304 && is_compressible_ctype(ctype) {
         ctx.gz_buf.clear();
         if ctx.accept_enc == http::ENC_ZSTD {
@@ -2206,7 +2209,7 @@ fn send_bytes(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
               status: i64, ctype: const u8[:], body: const u8[:]) {
     note_status(ctx, status);
     var enc: u8 = http::ENC_NONE;
-    if ctx.enable_gz && ctx.accept_enc != http::ENC_NONE && body.len >= 512 &&
+    if ctx.enable_gz && !ctx.no_compress && ctx.accept_enc != http::ENC_NONE && body.len >= 512 &&
        status != 204 && status != 304 && is_compressible_ctype(ctype) {
         ctx.gz_buf.clear();
         if ctx.accept_enc == http::ENC_ZSTD {
@@ -2546,7 +2549,7 @@ fn dispatch_builtin_fallback(ctx: Ctx&, port: linear http::ResponsePort, path: c
 fn send_streamed<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
                     status: i64, ctype: const u8[:]) {
     note_status(ctx, status);
-    if ctx.is_h2 || ctx.is_head || status == 204 || status == 304 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
+    if ctx.is_h2 || ctx.is_head || status == 204 || status == 304 || (ctx.enable_gz && !ctx.no_compress && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
         ctx.h2_body.clear();
         F(ctx.h2_body);
         send_staged_h2_body(ctx, port, w, status, ctype);
@@ -2608,14 +2611,15 @@ fn open_live_sse(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
     http::abort_response(port);
     ctx.upgrade_mode = CONN_SSE;
     ctx.keep_alive = true;
+    let eff_enc = if ctx.no_compress { http::ENC_NONE } else { enc };
     if ctx.is_h2 {
         ctx.h2_hblk.clear();
         http::hpack_encode_response(ctx.h2_hblk, 200, "text/event-stream", -1);
         http::hpack_encode_int(ctx.h2_hblk, 24, 4, 0); // cache-control
         http::hpack_encode_str(ctx.h2_hblk, "no-cache");
-        if enc != http::ENC_NONE {
+        if eff_enc != http::ENC_NONE {
             http::hpack_encode_int(ctx.h2_hblk, 26, 4, 0); // content-encoding
-            http::hpack_encode_str(ctx.h2_hblk, http::encoding_name(enc));
+            http::hpack_encode_str(ctx.h2_hblk, http::encoding_name(eff_enc));
         }
         if ctx.gfork_lsn > 0 {
             var lsn_s: u8[>..] = [];
@@ -2643,7 +2647,7 @@ fn open_live_sse(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]&,
         }
         return;
     }
-    http::write_sse_headers_ext(w, enc, ctx.gfork_lsn);
+    http::write_sse_headers_ext(w, eff_enc, ctx.gfork_lsn);
     if initial_data.len > 0 {
         let cp = http::begin_chunk(w);
         w.append(initial_data);
@@ -3111,6 +3115,7 @@ fn inject_h1_ctx<F>(ctx: Ctx&, raw_req: const u8[:], out_resp: u8[>..]&,
         ctx.h2_sid = 0;
         ctx.keep_alive = if ctx.draining { false } else { req.keep_alive };
         ctx.gfork_lsn = 0;
+        ctx.no_compress = false;
         ctx.accept_enc = if enable_gz { http::req_accept_encoding(ctx.rbuf[off..off + consumed], req) } else { http::ENC_NONE };
         if (req.kh_mask & ((1 as u32) << (http::KH_AUTHORIZATION as! u32))) != 0 {
             ctx.auth_off = off + (req.kh_off[http::KH_AUTHORIZATION] as i64);
@@ -3276,6 +3281,7 @@ fn inject_h2_ctx<F>(ctx: Ctx&, method: const u8[:], path: const u8[:], body: con
     ctx.auth_off = 0; ctx.auth_len = 0;
     ctx.quit_req = false;
     ctx.enable_gz = enable_gz;
+    ctx.no_compress = false;
     ctx.accept_enc = if enable_gz { ctx.h2_req.accept_enc } else { http::ENC_NONE };
     ctx.is_h2 = true;
     ctx.h2_flow_on = false;
@@ -3676,6 +3682,7 @@ fn peer_cert_sha256(c: const Ctx&) -> const u8[:], bool {
     return c.peer_sha256[..], true;
 }
 fn set_gfork_lsn(c: Ctx&, lsn: u64) { c.gfork_lsn = lsn; }
+fn disable_compress(c: Ctx&) { c.no_compress = true; }
 pure fn accept_encoding(c: const Ctx&) -> u8 = c.accept_enc;
 pure fn is_draining(c: const Ctx&) -> bool = c.draining;
 
@@ -3757,7 +3764,7 @@ fn send_streamed_query<F>(ctx: Ctx&, port: linear http::ResponsePort, w: u8[>..]
     note_status(ctx, status);
     let st = sqlite::prepare(ctx.rdb_handle, sql);
     defer if st != 0 { sqlite::stmt_reset(st); }
-    if ctx.is_h2 || ctx.is_head || status == 204 || status == 304 || (ctx.enable_gz && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
+    if ctx.is_h2 || ctx.is_head || status == 204 || status == 304 || (ctx.enable_gz && !ctx.no_compress && ctx.accept_enc != http::ENC_NONE) || ctx.gfork_lsn > 0 {
         ctx.h2_body.clear();
         {
             var q = Query { st: st, buf: ctx.scratch };
@@ -5270,6 +5277,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.h2_fast_sent = 0;
         ctx.h2_sid = sid;
         ctx.keep_alive = true;
+        ctx.no_compress = false;
         ctx.accept_enc = accept_enc;
         ctx.gfork_lsn = 0;
         ctx.auth_off = 0; ctx.auth_len = 0;
@@ -5329,6 +5337,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
         ctx.h2_fast_sent = 0;
         ctx.h2_sid = h2r.sid;
         ctx.keep_alive = true;
+        ctx.no_compress = false;
         ctx.accept_enc = h2r.accept_enc;
         ctx.gfork_lsn = 0;
         ctx.auth_off = 0; ctx.auth_len = 0;
@@ -5695,6 +5704,7 @@ fn serve_worker_proactor<const GZ: bool, F>(wid: i64, reply_tid: i64, host: cons
             ctx.h2_sid = 0;
             ctx.keep_alive = if ctx.draining { false } else { req.keep_alive };
             ctx.gfork_lsn = 0;
+            ctx.no_compress = false;
             ctx.accept_enc = if GZ { http::req_accept_encoding(in_buf[off..off + consumed], req) } else { http::ENC_NONE };
             if (req.kh_mask & ((1 as u32) << (http::KH_AUTHORIZATION as! u32))) != 0 {
                 ctx.auth_off = off + (req.kh_off[http::KH_AUTHORIZATION] as i64);

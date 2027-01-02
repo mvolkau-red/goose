@@ -81,10 +81,58 @@ fn find_prob_rule(pool: const csr::CsrBytes&, rules: const ProbRangeRule[:], act
     return 0.0, 1.0, false;
 }
 
+const FAULT_ACT_ID:         i32 = -999;
+const MAX_KPROGRESS_STATES: i64 = 2000000;
+
+pure fn imdp_valid_prob_pair(lo: f64, hi: f64) -> bool {
+    return gfork_prism::is_finite_f64(lo) && gfork_prism::is_finite_f64(hi) &&
+           lo >= 0.0 && hi <= 1.0 && lo <= hi;
+}
+
+pure fn imdp_act_in_list(act: const u8[:], names: const (const u8[:])[:]) -> bool {
+    for nm in names {
+        if nm == act { return true; }
+    }
+    return false;
+}
+
+// Appends one probabilistic IMDP choice after strict simplex feasibility validation (fail-closed on
+// NaN/Inf, out-of-range bounds, and `sum_lo > 1.0`). Adds residual self-loop when `sum_hi < 1.0`.
+fn imdp_push_prob_choice(m: gfork_prism::MdpGraph&, s: i64, act_id: i32,
+                         pdsts: u32[>..]&, plos: f64[>..]&, phis: f64[>..]&) -> bool {
+    if pdsts.len == 0 { return true; }
+    var sum_lo: f64 = 0.0;
+    var sum_hi: f64 = 0.0;
+    for k in 0..pdsts.len {
+        if !imdp_valid_prob_pair(plos[k], phis[k]) { return false; }
+        sum_lo = gfork_prism::add_dn(sum_lo, plos[k]);
+        sum_hi = gfork_prism::add_up(sum_hi, phis[k]);
+    }
+    if !gfork_prism::is_finite_f64(sum_lo) || !gfork_prism::is_finite_f64(sum_hi) || sum_lo > 1.0 {
+        return false;
+    }
+    if sum_hi < 1.0 {
+        let r_lo0 = gfork_prism::sub_dn(1.0, sum_hi);
+        let r_hi0 = gfork_prism::sub_up(1.0, sum_lo);
+        let r_lo = if r_lo0 > 0.0 { r_lo0 } else { 0.0 };
+        let r_hi = if r_hi0 > 1.0 { 1.0 } else if r_hi0 > r_lo { r_hi0 } else { r_lo };
+        pdsts.push(s as! u32);
+        plos.push(r_lo);
+        phis.push(r_hi);
+    }
+    gfork_prism::mdp_add_choice_imdp(m, act_id, pdsts[..], plos[..], phis[..]);
+    return true;
+}
+
 // Parse DOT graph output from `tlc --dump-graph dot` into a certified `gfork_prism::MdpGraph`
-// and target-state bitmap (matching `target_substr` in node labels).
-fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: const ProbRangeRule[:],
-                       target_substr: const u8[:], m: gfork_prism::MdpGraph&, targets: u8[>..]&) -> bool {
+// and target-state bitmap (matching `target_substr` in node labels), tagging `fault_act_names`
+// with `FAULT_ACT_ID` for decidable finite-horizon K-progress under fault budget F.
+fn build_imdp_from_dot_faults(dot: const u8[:], pool: const csr::CsrBytes&, rules: const ProbRangeRule[:],
+                              target_substr: const u8[:], fault_act_names: const (const u8[:])[:],
+                              m: gfork_prism::MdpGraph&, targets: u8[>..]&) -> bool {
+    for r in rules {
+        if !imdp_valid_prob_pair(r.p_lo, r.p_hi) { return false; }
+    }
     // 1. Collect node IDs (`s0`, `s1`, ...) and target matches from DOT node declarations `sN [label="..."];`
     var max_id: i64 = -1;
     var edge_src: i64[>..] = [];
@@ -92,6 +140,7 @@ fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: cons
     var edge_lo:  f64[>..] = [];
     var edge_hi:  f64[>..] = [];
     var edge_has_prob: u8[>..] = [];
+    var edge_is_fault: u8[>..] = [];
     var tgt_ids: i64[>..] = [];
 
     var pos: i64 = 0;
@@ -112,12 +161,13 @@ fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: cons
             let u, ok1 = parse_int(lhs);
             let v, ok2 = parse_int(rhs0[d_start..r_end]);
             if ok1 && ok2 && u >= 0 && v >= 0 {
-                if u > 2000000 || v > 2000000 { return false; }
+                if u > MAX_KPROGRESS_STATES || v > MAX_KPROGRESS_STATES { return false; }
                 if u > max_id { max_id = u; }
                 if v > max_id { max_id = v; }
                 var plo: f64 = 1.0;
                 var phi: f64 = 1.0;
                 var hp: u8 = 0;
+                var isf: u8 = 0;
                 let lp = find_bytes(ln, "label=\"");
                 if lp >= 0 {
                     let s0 = lp + 7;
@@ -126,6 +176,9 @@ fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: cons
                         let lbl = ln[s0..s0 + q1];
                         let rl, rh, ok_r = find_prob_rule(pool, rules, lbl);
                         if ok_r { plo = rl; phi = rh; hp = 1; }
+                        if fault_act_names.len > 0 && imdp_act_in_list(lbl, fault_act_names) {
+                            isf = 1;
+                        }
                     }
                 }
                 edge_src.push(u);
@@ -133,13 +186,14 @@ fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: cons
                 edge_lo.push(plo);
                 edge_hi.push(phi);
                 edge_has_prob.push(hp);
+                edge_is_fault.push(isf);
             }
         } else {
             var e_end: i64 = 1;
             while e_end < ln.len && ln[e_end] >= '0' && ln[e_end] <= '9' { e_end += 1; }
             let uid, oku = parse_int(ln[1..e_end]);
             if oku && uid >= 0 {
-                if uid > 2000000 { return false; }
+                if uid > MAX_KPROGRESS_STATES { return false; }
                 if uid > max_id { max_id = uid; }
                 if target_substr.len > 0 && find_bytes(ln, target_substr) >= 0 {
                     tgt_ids.push(uid);
@@ -148,7 +202,7 @@ fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: cons
         }
     }
     let n = max_id + 1;
-    if n <= 0 { return false; }
+    if n <= 0 || n > MAX_KPROGRESS_STATES { return false; }
     targets.clear();
     targets.resize(n, 0);
     for tid in tgt_ids { if tid >= 0 && tid < n { targets[tid] = 1; } }
@@ -174,38 +228,46 @@ fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: cons
     var pdsts: u32[>..] = [];
     var plos:  f64[>..] = [];
     var phis:  f64[>..] = [];
+    var fdsts: u32[>..] = [];
+    var flos:  f64[>..] = [];
+    var fhis:  f64[>..] = [];
     for s in 0..n {
         gfork_prism::mdp_begin_state(m);
         pdsts.clear(); plos.clear(); phis.clear();
+        fdsts.clear(); flos.clear(); fhis.clear();
         var added_any = false;
         for p in g_off[s]..g_off[s + 1] {
             let ei = g_ord[p];
             if edge_has_prob[ei] != 0 {
-                pdsts.push(edge_dst[ei] as! u32);
-                plos.push(edge_lo[ei]);
-                phis.push(edge_hi[ei]);
+                if edge_is_fault[ei] != 0 {
+                    fdsts.push(edge_dst[ei] as! u32);
+                    flos.push(edge_lo[ei]);
+                    fhis.push(edge_hi[ei]);
+                } else {
+                    pdsts.push(edge_dst[ei] as! u32);
+                    plos.push(edge_lo[ei]);
+                    phis.push(edge_hi[ei]);
+                }
             } else {
                 let d1: u32[1] = [edge_dst[ei] as! u32];
                 let p1: f64[1] = [1.0];
-                gfork_prism::mdp_add_choice_exact(m, ei as! i32, d1[..], p1[..]);
+                let aid: i32 = if edge_is_fault[ei] != 0 { FAULT_ACT_ID } else { ei as! i32 };
+                gfork_prism::mdp_add_choice_exact(m, aid, d1[..], p1[..]);
                 added_any = true;
             }
         }
         if pdsts.len > 0 {
-            var sum_lo: f64 = 0.0;
-            var sum_hi: f64 = 0.0;
-            for k in 0..pdsts.len {
-                sum_lo = gfork_prism::add_dn(sum_lo, plos[k]);
-                sum_hi = gfork_prism::add_up(sum_hi, phis[k]);
+            if !imdp_push_prob_choice(m, s, 0, pdsts, plos, phis) {
+                gfork_prism::mdp_reset(m, 0, 0);
+                return false;
             }
-            if sum_hi < 1.0 {
-                let r_lo0 = gfork_prism::sub_dn(1.0, sum_hi);
-                let r_hi0 = gfork_prism::sub_up(1.0, sum_lo);
-                pdsts.push(s as! u32);
-                plos.push(if r_lo0 > 0.0 { r_lo0 } else { 0.0 });
-                phis.push(if r_hi0 > 1.0 { 1.0 } else if r_hi0 > 0.0 { r_hi0 } else { 0.0 });
+            added_any = true;
+        }
+        if fdsts.len > 0 {
+            if !imdp_push_prob_choice(m, s, FAULT_ACT_ID, fdsts, flos, fhis) {
+                gfork_prism::mdp_reset(m, 0, 0);
+                return false;
             }
-            gfork_prism::mdp_add_choice_imdp(m, 0, pdsts[..], plos[..], phis[..]);
             added_any = true;
         }
         if !added_any {
@@ -216,6 +278,119 @@ fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: cons
     }
     gfork_prism::mdp_finalize(m);
     return gfork_prism::mdp_validate(m);
+}
+
+fn build_imdp_from_dot(dot: const u8[:], pool: const csr::CsrBytes&, rules: const ProbRangeRule[:],
+                       target_substr: const u8[:], m: gfork_prism::MdpGraph&, targets: u8[>..]&) -> bool {
+    let empty_faults: (const u8[:])[0] = [];
+    return build_imdp_from_dot_faults(dot, pool, rules, target_substr, empty_faults[..], m, targets);
+}
+
+pure fn imdp_is_fault_act(act: i32, fault_acts: const i32[:]) -> bool {
+    for fa in fault_acts {
+        if fa == act { return true; }
+    }
+    return false;
+}
+
+// Stage 54B (`54B-PROGRESS-LOCKDEP-ROLLUP`): Build the exact finite-fault-budget product IMDP
+// over `S * (F + 1)` states indexed as `idx = f * S + s` (so initial states `[0..m.n_init)` sit
+// cleanly in fault layer `f = 0` with zero remapping!). Fail-closed on invalid `m`, negative `F`,
+// or `S * (F + 1)` overflow beyond `MAX_KPROGRESS_STATES`.
+fn build_fault_budget_imdp(m: const gfork_prism::MdpGraph&, targets: const u8[:],
+                           fault_acts: const i32[:], fault_budget: i64,
+                           out_prod: gfork_prism::MdpGraph&, out_targets: u8[>..]&) -> bool {
+    if !gfork_prism::mdp_validate(m) { return false; }
+    let s_cnt = m.n_states;
+    if s_cnt <= 0 || targets.len != s_cnt || fault_budget < 0 || fault_budget >= MAX_KPROGRESS_STATES {
+        return false;
+    }
+    let layers = fault_budget + 1;
+    if s_cnt > MAX_KPROGRESS_STATES / layers { return false; }
+    let total_s = s_cnt * layers;
+
+    out_targets.clear();
+    out_targets.resize(total_s, 0);
+    for f in 0..layers {
+        let base = f * s_cnt;
+        for s in 0..s_cnt {
+            if targets[s] != 0 { out_targets[base + s] = 1; }
+        }
+    }
+
+    gfork_prism::mdp_reset(out_prod, total_s, m.n_init);
+    var cdsts: u32[>..] = [];
+    var clos:  f64[>..] = [];
+    var chis:  f64[>..] = [];
+    for f in 0..layers {
+        let base = f * s_cnt;
+        for s in 0..s_cnt {
+            gfork_prism::mdp_begin_state(out_prod);
+            let cur_idx = (base + s) as! u32;
+            if targets[s] != 0 {
+                let d0: u32[1] = [cur_idx];
+                let p0: f64[1] = [1.0];
+                gfork_prism::mdp_add_choice_exact(out_prod, 0, d0[..], p0[..]);
+                continue;
+            }
+            var added = false;
+            for c in m.s_off[s]..m.s_off[s + 1] {
+                let act = m.c_act[c];
+                let is_f = imdp_is_fault_act(act, fault_acts);
+                if is_f && f >= fault_budget { continue; }
+                let next_base = (if is_f { f + 1 } else { f }) * s_cnt;
+                let e0 = m.c_off[c];
+                let e1 = m.c_off[c + 1];
+                cdsts.clear(); clos.clear(); chis.clear();
+                var exact_c = true;
+                for e in e0..e1 {
+                    let lo = m.e_prob_lo[e];
+                    let hi = m.e_prob_hi[e];
+                    if !imdp_valid_prob_pair(lo, hi) { return false; }
+                    if lo != hi { exact_c = false; }
+                    cdsts.push((next_base + m.e_dst[e]) as! u32);
+                    clos.push(lo);
+                    chis.push(hi);
+                }
+                if exact_c {
+                    gfork_prism::mdp_add_choice_exact(out_prod, act, cdsts[..], clos[..]);
+                } else {
+                    gfork_prism::mdp_add_choice_imdp(out_prod, act, cdsts[..], clos[..], chis[..]);
+                }
+                added = true;
+            }
+            if !added {
+                let d0: u32[1] = [cur_idx];
+                let p0: f64[1] = [1.0];
+                gfork_prism::mdp_add_choice_exact(out_prod, -1, d0[..], p0[..]);
+            }
+        }
+    }
+    gfork_prism::mdp_finalize(out_prod);
+    return gfork_prism::mdp_validate(out_prod);
+}
+
+// Decidable Finite-Horizon K-Step Progress under Fault Budget F (no \AA Buchi explosion!):
+// Proves `P_{mode}(<> <= k_steps Target) >= min_prob` over `S * (F + 1)` with outward rounding.
+fn imdp_k_progress(m: const gfork_prism::MdpGraph&, targets: const u8[:],
+                   fault_acts: const i32[:], k_steps: i64, fault_budget: i64,
+                   min_prob: f64 = 1.0,
+                   mode: gfork_prism::PrismMode = gfork_prism::PrismMode.PminPess) -> gfork_prism::PrismResult {
+    let fail_res = gfork_prism::PrismResult {
+        verdict: gfork_prism::PrismVerdict.Inconclusive,
+        states: m.n_states,
+        choices: m.c_act.len,
+        ..
+    };
+    if k_steps < 0 || !gfork_prism::is_finite_f64(min_prob) || min_prob < 0.0 || min_prob > 1.0 {
+        return fail_res;
+    }
+    var prod = gfork_prism::MdpGraph {};
+    var p_targets: u8[>..] = [];
+    if !build_fault_budget_imdp(m, targets, fault_acts, fault_budget, prod, p_targets) {
+        return fail_res;
+    }
+    return gfork_prism::prism_bounded_reach(prod, p_targets[..], k_steps, mode, gfork_prism::PrismCmp.CmpGe, min_prob);
 }
 
 // Shared helper loading a TLA+ spec + `@prob_range`/`@prob_conformal` annotations into a certified `MdpGraph`.

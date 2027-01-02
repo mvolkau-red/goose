@@ -8,7 +8,7 @@
 //     and `Backend.CpuEmu`, folded deterministically with Z3-verified `@monoid(0)` `gfork_columns::agg_add_u64`.
 namespace gpu_hybrid;
 
-import std, os, math, gpu, gfork_columns, sort_simd, prof, ilp;
+import std, os, math, binary, gpu, gfork_columns, gfork_core, sort_simd, prof, ilp;
 
 // Portable 32-bit-ABI grid-stride Filter+Sum kernel (`val > thresh` -> exact 64-bit sum via split lo/hi u32
 // + carry + hit count): caps grid at <=256 blocks (3 KB total readback!) so every thread amortizes
@@ -1998,9 +1998,89 @@ pure fn hybrid_gpu_speedup(st: const HybridState&) -> f64 {
     return r
 }
 
-// ---- Stage 44D (`CP-147a`): Compressed-in-Flight BitPacked NVMe->GPU SMEM + N-GPU Dynamic WorkDeque ----
+// ---- Stage 44D (`CP-147a`) + Stage 54B (`54B-GPU-PACKED-UPLOAD-AND-RETIRE-GPUCOL`):
+//      Zero-Copy UMA `HostView<T>` Upload, Warp-Aligned Bitpacked & FastLanesDict `u8` PCIe Upload,
+//      Persistent Bundle Reuse, & N-GPU Dynamic WorkDeque ----
 
-// Unpacks `bw`-bit packed `u32` words (`vals_per_word = 32 / bw`, `1..16` bits/val) directly inside
+// Zero-copy Axiom A1 UMA `HostView<T>` upload on `UnifiedCoherent`/`UnifiedZeroCopy` (iGPU/APU/CpuEmu),
+// with automatic async DMA staging fallback on `Discrete` GPUs. Statically leak-free via `linear` types!
+// Returns `(buf, used_uma_zero_copy)`.
+fn upload_shared_uma_or_dma<T>(ctx: const gpu::DeviceContext&, buf: linear gpu::GpuBuf<T>,
+                               src: const T[:]) -> linear gpu::GpuBuf<T>, bool {
+    assert(src.len == gpu::buf_len<T>(buf))
+    if gpu::memory_tier(ctx) != gpu::MemoryTier.Discrete && gpu::buf_is_shared<T>(buf) {
+        var hv = gpu::acquire_host<T>(ctx, buf)
+        gpu::host_write<T>(hv, src)
+        let buf2, _ = gpu::release_to_gpu<T>(ctx, hv)
+        return buf2, true
+    }
+    let up = gpu::upload_async<T>(ctx, buf, src)
+    let buf2, _ = gpu::await_upload<T>(up)
+    return buf2, false
+}
+
+// Exact required packed `u32` word count for sequential `bw`-bit packing (`-1` on invalid `n_vals`/`bw`).
+pure fn bitpacked_required_words(n_vals: i64, bw: u32) -> i64 {
+    if n_vals < 0 || bw == 0 || bw > 32 { return -1 }
+    if n_vals == 0 { return 0 }
+    let vpw: i64 = 32 / bw
+    return (n_vals - 1) / vpw + 1
+}
+
+// Exact required packed `u32` word count for 32-lane warp-aligned `bw`-bit packing (`-1` on invalid/overflow).
+pure fn warp_bitpacked_required_words(n_vals: i64, bw: u32) -> i64 {
+    if n_vals < 0 || bw == 0 || bw > 32 { return -1 }
+    if n_vals == 0 { return 0 }
+    let vpw: i64 = 32 / bw
+    let tile_vals: i64 = 32 * vpw
+    let n_tiles = (n_vals - 1) / tile_vals + 1
+    if n_tiles > (0xFFFFFFFF / 32) { return -1 }
+    return n_tiles * 32
+}
+
+// Packs `vals` into 32-lane warp-coalesced `u32` tiles (`32 * (32 / bw)` values per 128-byte tile):
+// lane `tid & 31` reads `out_packed[tile * 32 + lane]` in ONE 128B coalesced warp transaction and
+// unpacks `32 / bw` values in registers with zero intra-warp word contention (`4x-32x` PCIe cut!).
+fn pack_warp_aligned_u32(vals: const u32[:], bw: u32, out_packed: u32[>..]&) -> bool {
+    out_packed.clear()
+    let n = vals.len
+    let req = warp_bitpacked_required_words(n, bw)
+    if req < 0 { return false }
+    if req == 0 { return true }
+    out_packed.resize(req, 0)
+    let vpw: i64 = 32 / bw
+    let tile_vals: i64 = 32 * vpw
+    let mask: u32 = if bw >= 32 { 0xFFFFFFFF } else { (1 << bw) - 1 }
+    for i in 0..n {
+        let tile = i / tile_vals
+        let rem = i - tile * tile_vals
+        let slot = rem / 32
+        let lane = rem & 31
+        let widx = tile * 32 + lane
+        let shift = (slot * bw) as! u32
+        out_packed[widx] |= (vals[i] & mask) << shift
+    }
+    return true
+}
+
+// Packs `FastLanesDict` `u8` dictionary codes 4-per-`u32` LE (`4x` PCIe/VRAM cut vs `u32` codes).
+fn pack_u8_codes_to_u32(codes_u8: const u8[:], out_u32: u32[>..]&) {
+    out_u32.clear()
+    let n = codes_u8.len
+    if n <= 0 { return }
+    let nw = (n - 1) / 4 + 1
+    out_u32.resize(nw, 0)
+    for w in 0..nw {
+        let base = w * 4
+        var v: u32 = codes_u8[base]
+        if base + 1 < n { v |= (codes_u8[base + 1] as u32) << 8 }
+        if base + 2 < n { v |= (codes_u8[base + 2] as u32) << 16 }
+        if base + 3 < n { v |= (codes_u8[base + 3] as u32) << 24 }
+        out_u32[w] = v
+    }
+}
+
+// Unpacks `bw`-bit packed `u32` words (`vals_per_word = 32 / bw`, `1..32` bits/val) directly inside
 // GPU registers/SMEM (`3-6x` smaller PCIe upload payload than uncompressed `u32`!), filters `v >= thresh`,
 // and reduces sum/count in `SharedTile<u32, 256>`.
 #gpu::kernel(256)
@@ -2081,15 +2161,201 @@ fn k_bitpacked_filter_sum_u32(packed: const u32[:], n_vals: u32, bw: u32, thresh
     }
 }
 
+// 32-lane warp-coalesced bitpacked Filter+Sum kernel (PTX 6.0 + SPIR-V 1.3):
+// Each warp loads 32 contiguous `u32` words in 1 coalesced 128B transaction, unpacks `vpw = 32 / bw`
+// values per lane with exact tail masking (`row < n_vals`), and emits 12B `out_lhc[0..3]`.
+#gpu::kernel(256)
+fn k_warp_bitpacked_filter_sum_u32(packed: const u32[:], n_vals: u32, bw: u32, thresh: u32,
+                                   out_lhc: distinct u32[:], nblks: u32) {
+    let tid = gpu::tid_x()
+    let bid = gpu::bid_x()
+    var s_lo: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_hi: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_cn: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+
+    var sl: u32 = 0
+    var sh: u32 = 0
+    var cn: u32 = 0
+    if bw > 0 && bw <= 32 && n_vals > 0 && nblks > 0 && nblks <= 0x00ffffff {
+        let mask: u32 = if bw >= 32 { 0xFFFFFFFF } else { (1 << bw) - 1 }
+        let vpw: u32 = 32 / bw
+        let tile_vals: u32 = 32 * vpw
+        if vpw > 0 && tile_vals > 0 {
+            let n_tiles: u32 = (n_vals - 1) / tile_vals + 1
+            let lane: u32 = tid & 31
+            let warp_in_blk: u32 = tid >> 5
+            let nwarps: u32 = nblks * 8
+            var tile: u32 = bid * 8 + warp_in_blk
+            while tile < n_tiles {
+                let widx = tile * 32 + lane
+                if widx < packed.len {
+                    let word = packed[widx]
+                    let tile_base = tile * tile_vals
+                    let rem_vals = n_vals - tile_base
+                    var slot: u32 = 0
+                    while slot < vpw {
+                        let off = slot * 32 + lane
+                        if off < rem_vals {
+                            let v = (word >> (slot * bw)) & mask
+                            let hit = v >= thresh
+                            let add_v = select(hit, v, 0 as u32)
+                            let ns = sl + add_v
+                            let carry = select(ns < sl, 1 as u32, 0 as u32)
+                            sl = ns
+                            sh = sh + carry
+                            cn = cn + select(hit, 1 as u32, 0 as u32)
+                        }
+                        slot += 1
+                    }
+                }
+                if n_tiles - tile <= nwarps { break }
+                tile += nwarps
+            }
+        }
+    }
+    s_lo.data[tid] = sl
+    s_hi.data[tid] = sh
+    s_cn.data[tid] = cn
+    gpu::workgroup_barrier()
+
+    var step: u32 = 128
+    while step > 0 {
+        var next_lo: u32 = 0
+        var next_hi: u32 = 0
+        var next_cn: u32 = 0
+        let partner = tid + step
+        if tid < step && partner < 256 {
+            let a_lo = s_lo.data[tid]
+            let b_lo = s_lo.data[partner]
+            let ns = a_lo + b_lo
+            let carry = select(ns < a_lo, 1 as u32, 0 as u32)
+            next_lo = ns
+            next_hi = s_hi.data[tid] + s_hi.data[partner] + carry
+            next_cn = s_cn.data[tid] + s_cn.data[partner]
+        }
+        gpu::workgroup_barrier()
+        if tid < step && partner < 256 {
+            s_lo.data[tid] = next_lo
+            s_hi.data[tid] = next_hi
+            s_cn.data[tid] = next_cn
+        }
+        gpu::workgroup_barrier()
+        step >>= 1
+    }
+    if tid == 0 && out_lhc.len >= 3 {
+        let blo = s_lo.data[0]
+        let bhi = s_hi.data[0]
+        let bcn = s_cn.data[0]
+        if blo != 0 || bhi != 0 || bcn != 0 {
+            let old_lo = gpu::atomic_add_u32(out_lhc, 0, blo)
+            let carry: u32 = select(old_lo + blo < old_lo, 1 as u32, 0 as u32)
+            let _ = gpu::atomic_add_u32(out_lhc, 1, bhi + carry)
+            let _ = gpu::atomic_add_u32(out_lhc, 2, bcn)
+        }
+    }
+}
+
+// FastLanesDict `u8` 4-codes-per-`u32` GPU Filter+Sum kernel (PTX 6.0 + SPIR-V 1.3, 4x PCIe cut!):
+// Caches 256-bit `dict_mask[0..8]` & 256-entry `dict_vals[0..256]` in SMEM, unpacks 4 `u8` codes per
+// coalesced `u32` load with exact tail masking (`base + b < n_vals`), and emits 12B `out_lhc[0..3]`.
+#gpu::kernel(256)
+fn k_fastlanes_dict_u8_filter_sum_u32(packed_u8: const u32[:], n_vals: u32,
+                                      dict_mask: const u32[:], dict_vals: const u32[:],
+                                      out_lhc: distinct u32[:], nblks: u32) {
+    let i = gpu::gid_x()
+    let tid = gpu::tid_x()
+    var s_mask: gpu::SharedTile<u32, 8>   = gpu::SharedTile<u32, 8> { data: [0; 8] }
+    var s_dval: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_lo:   gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_hi:   gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+    var s_cn:   gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] }
+
+    if tid < 8 && tid < dict_mask.len { s_mask.data[tid] = dict_mask[tid] }
+    if tid < 256 && tid < dict_vals.len { s_dval.data[tid] = dict_vals[tid] }
+    gpu::workgroup_barrier()
+
+    var sl: u32 = 0
+    var sh: u32 = 0
+    var cn: u32 = 0
+    if n_vals > 0 && nblks > 0 && nblks <= 0x00ffffff && dict_mask.len >= 8 && dict_vals.len >= 256 {
+        let n_words: u32 = (n_vals - 1) / 4 + 1
+        let gstride = nblks * 256
+        var widx = i
+        while widx < n_words && widx < packed_u8.len {
+            let word = packed_u8[widx]
+            let base = widx * 4
+            let rem = n_vals - base
+            var b: u32 = 0
+            while b < 4 {
+                if b < rem {
+                    let code = (word >> (b * 8)) & 255
+                    let mw = s_mask.data[code >> 5]
+                    let hit = ((mw >> (code & 31)) & 1) != 0
+                    let dv = s_dval.data[code]
+                    let add_v = select(hit, dv, 0 as u32)
+                    let ns = sl + add_v
+                    let carry = select(ns < sl, 1 as u32, 0 as u32)
+                    sl = ns
+                    sh = sh + carry
+                    cn = cn + select(hit, 1 as u32, 0 as u32)
+                }
+                b += 1
+            }
+            if n_words - widx <= gstride { break }
+            widx += gstride
+        }
+    }
+    s_lo.data[tid] = sl
+    s_hi.data[tid] = sh
+    s_cn.data[tid] = cn
+    gpu::workgroup_barrier()
+
+    var step: u32 = 128
+    while step > 0 {
+        var next_lo: u32 = 0
+        var next_hi: u32 = 0
+        var next_cn: u32 = 0
+        let partner = tid + step
+        if tid < step && partner < 256 {
+            let a_lo = s_lo.data[tid]
+            let b_lo = s_lo.data[partner]
+            let ns = a_lo + b_lo
+            let carry = select(ns < a_lo, 1 as u32, 0 as u32)
+            next_lo = ns
+            next_hi = s_hi.data[tid] + s_hi.data[partner] + carry
+            next_cn = s_cn.data[tid] + s_cn.data[partner]
+        }
+        gpu::workgroup_barrier()
+        if tid < step && partner < 256 {
+            s_lo.data[tid] = next_lo
+            s_hi.data[tid] = next_hi
+            s_cn.data[tid] = next_cn
+        }
+        gpu::workgroup_barrier()
+        step >>= 1
+    }
+    if tid == 0 && out_lhc.len >= 3 {
+        let blo = s_lo.data[0]
+        let bhi = s_hi.data[0]
+        let bcn = s_cn.data[0]
+        if blo != 0 || bhi != 0 || bcn != 0 {
+            let old_lo = gpu::atomic_add_u32(out_lhc, 0, blo)
+            let carry: u32 = select(old_lo + blo < old_lo, 1 as u32, 0 as u32)
+            let _ = gpu::atomic_add_u32(out_lhc, 1, bhi + carry)
+            let _ = gpu::atomic_add_u32(out_lhc, 2, bcn)
+        }
+    }
+}
+
 pure fn cpu_bitpacked_filter_sum_u32(packed: const u32[:], n_vals: i64, bw: u32, thresh: u32) -> u64, u64 {
-    if n_vals <= 0 || bw == 0 || bw > 32 { return 0, 0 }
+    let req = bitpacked_required_words(n_vals, bw)
+    if req <= 0 || packed.len < req { return 0, 0 }
     let vpw: i64 = 32 / bw
     let mask: u32 = if bw >= 32 { 0xFFFFFFFF } else { (1 << bw) - 1 }
     var sum: u64 = 0
     var hits: u64 = 0
     for i in 0..n_vals {
         let widx = i / vpw
-        if widx >= packed.len { break }
         let lane = (i - widx * vpw) as! u32
         let v = (packed[widx] >> (lane * bw)) & mask
         if v >= thresh {
@@ -2100,38 +2366,81 @@ pure fn cpu_bitpacked_filter_sum_u32(packed: const u32[:], n_vals: i64, bw: u32,
     return sum, hits
 }
 
-fn stream_bitpacked_filter_sum_u32(ctx: const gpu::DeviceContext&, packed: const u32[:],
-                                   n_vals: i64, bw: u32, thresh: u32) -> u64, u64, f64 {
-    let t0 = clock_ns()
-    if n_vals <= 0 || packed.len <= 0 || bw == 0 || bw > 32 { return 0, 0, 0.0 }
-    if gpu::backend(ctx) == gpu::Backend.CpuEmu || n_vals > 0xFFFFFFFF || packed.len > 0xFFFFFFFF {
-        let cs, ch = cpu_bitpacked_filter_sum_u32(packed, n_vals, bw, thresh)
-        return cs, ch, (clock_ns() - t0) / 1e6
+pure fn cpu_warp_bitpacked_filter_sum_u32(packed: const u32[:], n_vals: i64, bw: u32, thresh: u32) -> u64, u64, bool {
+    let req = warp_bitpacked_required_words(n_vals, bw)
+    if req < 0 || packed.len < req { return 0, 0, false }
+    if n_vals == 0 { return 0, 0, true }
+    let vpw: i64 = 32 / bw
+    let tile_vals: i64 = 32 * vpw
+    let mask: u32 = if bw >= 32 { 0xFFFFFFFF } else { (1 << bw) - 1 }
+    var sum: u64 = 0
+    var hits: u64 = 0
+    for i in 0..n_vals {
+        let tile = i / tile_vals
+        let rem = i - tile * tile_vals
+        let slot = rem / 32
+        let lane = rem & 31
+        let widx = tile * 32 + lane
+        let v = (packed[widx] >> ((slot * bw) as! u32)) & mask
+        if v >= thresh {
+            sum += v
+            hits += 1
+        }
     }
+    return sum, hits, true
+}
+
+pure fn cpu_fastlanes_dict_u8_filter_sum(packed_u8: const u32[:], n_vals: i64,
+                                         dict_mask: const u32[:], dict_vals: const u32[:]) -> u64, u64, bool {
+    if n_vals < 0 || dict_mask.len < 8 || dict_vals.len < 256 { return 0, 0, false }
+    if n_vals == 0 { return 0, 0, true }
+    let req = (n_vals - 1) / 4 + 1
+    if packed_u8.len < req { return 0, 0, false }
+    var sum: u64 = 0
+    var hits: u64 = 0
+    for i in 0..n_vals {
+        let w = packed_u8[i >> 2]
+        let code = ((w >> (((i & 3) * 8) as! u32)) & 255) as i64
+        if ((dict_mask[code >> 5] >> ((code & 31) as! u32)) & 1) != 0 {
+            sum += dict_vals[code]
+            hits += 1
+        }
+    }
+    return sum, hits, true
+}
+
+fn load_bitpacked_filter_sum_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
     let bdl = gpu_bundle(k_bitpacked_filter_sum_u32)
-    let k, kok = gpu::load_bundle(ctx, bdl, "k_bitpacked_filter_sum_u32")
-    if !kok {
-        gpu::unload(k)
-        let cs, ch = cpu_bitpacked_filter_sum_u32(packed, n_vals, bw, thresh)
-        return cs, ch, (clock_ns() - t0) / 1e6
-    }
-    let raw_b = gpu::grid_1d(n_vals as! u32, 256)
-    let blks: u32 = if raw_b > 256 { 256 } else if raw_b == 0 { 1 } else { raw_b }
-    let d_in, o1 = gpu::alloc_shared<u32>(ctx, packed.len)
+    return gpu::load_bundle(ctx, bdl, "k_bitpacked_filter_sum_u32")
+}
+
+fn load_warp_bitpacked_filter_sum_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
+    let bdl = gpu_bundle(k_warp_bitpacked_filter_sum_u32)
+    return gpu::load_bundle(ctx, bdl, "k_warp_bitpacked_filter_sum_u32")
+}
+
+fn load_fastlanes_dict_u8_kernel(ctx: const gpu::DeviceContext&) -> linear gpu::Kernel, bool {
+    let bdl = gpu_bundle(k_fastlanes_dict_u8_filter_sum_u32)
+    return gpu::load_bundle(ctx, bdl, "k_fastlanes_dict_u8_filter_sum_u32")
+}
+
+// Shared persistent-kernel GPU dispatch helper for 8-arg `(packed, n_vals, bw, thresh, out_lhc, blks)` kernels
+// (`k_bitpacked_filter_sum_u32` and `k_warp_bitpacked_filter_sum_u32`) with UMA HostView / DMA fallback.
+fn dispatch_bitpacked_lhc_u32(ctx: const gpu::DeviceContext&, k: const gpu::Kernel&,
+                              packed_req: const u32[:], n_vals: i64, bw: u32,
+                              thresh: u32, blks: u32) -> u64, u64, bool {
+    let req = packed_req.len
+    let d_in, o1 = gpu::alloc_shared<u32>(ctx, req)
     let d_lhc, o2 = gpu::alloc_shared<u32>(ctx, 4)
     if !(o1 && o2) {
         gpu::free<u32>(d_in); gpu::free<u32>(d_lhc)
-        gpu::unload(k)
-        let cs, ch = cpu_bitpacked_filter_sum_u32(packed, n_vals, bw, thresh)
-        return cs, ch, (clock_ns() - t0) / 1e6
+        return 0, 0, false
     }
-    // Async compressed-in-flight upload (uses Vulkan transfer queue / CUDA async staging).
-    let up = gpu::upload_async<u32>(ctx, d_in, packed)
-    let d_in2, _ = gpu::await_upload<u32>(up)
+    let d_in2, _ = upload_shared_uma_or_dma<u32>(ctx, d_in, packed_req)
     gpu::memset_u32<u32>(ctx, d_lhc, 0)
     var pass = gpu::begin_compute(ctx)
     let args: u64[8] = [
-        gpu::buf_ptr<u32>(d_in2), gpu::arg_u32(packed.len as! u32),
+        gpu::buf_ptr<u32>(d_in2), gpu::arg_u32(req as! u32),
         gpu::arg_u32(n_vals as! u32), gpu::arg_u32(bw), gpu::arg_u32(thresh),
         gpu::buf_ptr<u32>(d_lhc), gpu::arg_u32(4), gpu::arg_u32(blks),
     ]
@@ -2140,17 +2449,178 @@ fn stream_bitpacked_filter_sum_u32(ctx: const gpu::DeviceContext&, packed: const
     let st, _ = gpu::try_await_compute(pc, 1500)
     var sum: u64 = 0
     var hits: u64 = 0
-    if st != gpu::DeviceStatus.Ok {
-        sum, hits = cpu_bitpacked_filter_sum_u32(packed, n_vals, bw, thresh)
-    } else {
+    let ok = st == gpu::DeviceStatus.Ok
+    if ok {
         var rlhc: u32[4] = [0, 0, 0, 0]
         gpu::readback_u32s(ctx, d_lhc, rlhc[..])
         sum = ((rlhc[1] as u64) << 32) | rlhc[0]
         hits = rlhc[2]
     }
     gpu::free<u32>(d_in2); gpu::free<u32>(d_lhc)
+    return sum, hits, ok
+}
+
+// Persistent-kernel sequential bitpacked Filter+Sum with UMA `HostView<u32>` / DMA fallback + fail-closed checks.
+fn stream_bitpacked_filter_sum_u32_with_kernel(ctx: const gpu::DeviceContext&, k: const gpu::Kernel&,
+                                               packed: const u32[:], n_vals: i64, bw: u32,
+                                               thresh: u32) -> u64, u64, f64, bool {
+    let t0 = clock_ns()
+    let req = bitpacked_required_words(n_vals, bw)
+    if req < 0 || packed.len < req { return 0, 0, 0.0, false }
+    if n_vals == 0 { return 0, 0, 0.0, true }
+    if !gpu::kernel_valid(k) || gpu::backend(ctx) == gpu::Backend.CpuEmu || n_vals > 0xFFFFFFFF || req > 0xFFFFFFFF {
+        let cs, ch = cpu_bitpacked_filter_sum_u32(packed[..req], n_vals, bw, thresh)
+        return cs, ch, (clock_ns() - t0) / 1e6, true
+    }
+    let raw_b = gpu::grid_1d(n_vals as! u32, 256)
+    let blks: u32 = if raw_b > 256 { 256 } else if raw_b == 0 { 1 } else { raw_b }
+    let gs, gh, ok_g = dispatch_bitpacked_lhc_u32(ctx, k, packed[..req], n_vals, bw, thresh, blks)
+    if !ok_g {
+        let cs, ch = cpu_bitpacked_filter_sum_u32(packed[..req], n_vals, bw, thresh)
+        return cs, ch, (clock_ns() - t0) / 1e6, true
+    }
+    return gs, gh, (clock_ns() - t0) / 1e6, true
+}
+
+fn stream_bitpacked_filter_sum_u32(ctx: const gpu::DeviceContext&, packed: const u32[:],
+                                   n_vals: i64, bw: u32, thresh: u32) -> u64, u64, f64 {
+    let t0 = clock_ns()
+    let req = bitpacked_required_words(n_vals, bw)
+    if req <= 0 || packed.len < req { return 0, 0, 0.0 }
+    if gpu::backend(ctx) == gpu::Backend.CpuEmu || n_vals > 0xFFFFFFFF || req > 0xFFFFFFFF {
+        let cs, ch = cpu_bitpacked_filter_sum_u32(packed[..req], n_vals, bw, thresh)
+        return cs, ch, (clock_ns() - t0) / 1e6
+    }
+    let k, kok = load_bitpacked_filter_sum_kernel(ctx)
+    if !kok {
+        gpu::unload(k)
+        let cs, ch = cpu_bitpacked_filter_sum_u32(packed[..req], n_vals, bw, thresh)
+        return cs, ch, (clock_ns() - t0) / 1e6
+    }
+    let s, h, ms, _ = stream_bitpacked_filter_sum_u32_with_kernel(ctx, k, packed, n_vals, bw, thresh)
     gpu::unload(k)
-    return sum, hits, (clock_ns() - t0) / 1e6
+    return s, h, ms
+}
+
+// Persistent-kernel 32-lane warp-aligned bitpacked Filter+Sum with zero-copy UMA `HostView<u32>` / DMA fallback.
+fn stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx: const gpu::DeviceContext&, k: const gpu::Kernel&,
+                                                    packed: const u32[:], n_vals: i64, bw: u32,
+                                                    thresh: u32) -> u64, u64, f64, bool {
+    let t0 = clock_ns()
+    let req = warp_bitpacked_required_words(n_vals, bw)
+    if req < 0 || packed.len < req { return 0, 0, 0.0, false }
+    if n_vals == 0 { return 0, 0, 0.0, true }
+    if !gpu::kernel_valid(k) || gpu::backend(ctx) == gpu::Backend.CpuEmu || n_vals > 0xFFFFFC00 || req > 0xFFFFFFFF {
+        let cs, ch, ok_c = cpu_warp_bitpacked_filter_sum_u32(packed[..req], n_vals, bw, thresh)
+        return cs, ch, (clock_ns() - t0) / 1e6, ok_c
+    }
+    let n_tiles = req / 32
+    let raw_b = gpu::grid_1d(n_tiles as! u32, 8)
+    let blks: u32 = if raw_b > 256 { 256 } else if raw_b == 0 { 1 } else { raw_b }
+    let gs, gh, ok_g = dispatch_bitpacked_lhc_u32(ctx, k, packed[..req], n_vals, bw, thresh, blks)
+    if !ok_g {
+        let cs, ch, ok_c = cpu_warp_bitpacked_filter_sum_u32(packed[..req], n_vals, bw, thresh)
+        return cs, ch, (clock_ns() - t0) / 1e6, ok_c
+    }
+    return gs, gh, (clock_ns() - t0) / 1e6, true
+}
+
+fn stream_warp_bitpacked_filter_sum_u32(ctx: const gpu::DeviceContext&, packed: const u32[:],
+                                        n_vals: i64, bw: u32, thresh: u32) -> u64, u64, f64, bool {
+    let t0 = clock_ns()
+    let req = warp_bitpacked_required_words(n_vals, bw)
+    if req < 0 || packed.len < req { return 0, 0, 0.0, false }
+    if n_vals == 0 { return 0, 0, 0.0, true }
+    if gpu::backend(ctx) == gpu::Backend.CpuEmu || n_vals > 0xFFFFFC00 || req > 0xFFFFFFFF {
+        let cs, ch, ok_c = cpu_warp_bitpacked_filter_sum_u32(packed[..req], n_vals, bw, thresh)
+        return cs, ch, (clock_ns() - t0) / 1e6, ok_c
+    }
+    let k, kok = load_warp_bitpacked_filter_sum_kernel(ctx)
+    if !kok {
+        gpu::unload(k)
+        let cs, ch, ok_c = cpu_warp_bitpacked_filter_sum_u32(packed[..req], n_vals, bw, thresh)
+        return cs, ch, (clock_ns() - t0) / 1e6, ok_c
+    }
+    let s, h, ms, ok = stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k, packed, n_vals, bw, thresh)
+    gpu::unload(k)
+    return s, h, ms, ok
+}
+
+// Persistent-kernel FastLanesDict `u8` 4x-compressed Filter+Sum with UMA `HostView<u32>` / DMA fallback.
+fn stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx: const gpu::DeviceContext&, k: const gpu::Kernel&,
+                                                   packed_u8: const u32[:], n_vals: i64,
+                                                   dict_mask: const u32[:], dict_vals: const u32[:]) -> u64, u64, f64, bool {
+    let t0 = clock_ns()
+    if n_vals < 0 || dict_mask.len < 8 || dict_vals.len < 256 { return 0, 0, 0.0, false }
+    if n_vals == 0 { return 0, 0, 0.0, true }
+    let req = (n_vals - 1) / 4 + 1
+    if packed_u8.len < req { return 0, 0, 0.0, false }
+    if !gpu::kernel_valid(k) || gpu::backend(ctx) == gpu::Backend.CpuEmu || n_vals > 0xFFFFFFFC {
+        let cs, ch, ok_c = cpu_fastlanes_dict_u8_filter_sum(packed_u8[..req], n_vals, dict_mask, dict_vals)
+        return cs, ch, (clock_ns() - t0) / 1e6, ok_c
+    }
+    let raw_b = gpu::grid_1d(req as! u32, 256)
+    let blks: u32 = if raw_b > 256 { 256 } else if raw_b == 0 { 1 } else { raw_b }
+    let d_in, o1 = gpu::alloc_shared<u32>(ctx, req)
+    let d_mk, o2 = gpu::alloc_shared<u32>(ctx, 8)
+    let d_dv, o3 = gpu::alloc_shared<u32>(ctx, 256)
+    let d_lhc, o4 = gpu::alloc_shared<u32>(ctx, 4)
+    if !(o1 && o2 && o3 && o4) {
+        gpu::free<u32>(d_in); gpu::free<u32>(d_mk); gpu::free<u32>(d_dv); gpu::free<u32>(d_lhc)
+        let cs, ch, ok_c = cpu_fastlanes_dict_u8_filter_sum(packed_u8[..req], n_vals, dict_mask, dict_vals)
+        return cs, ch, (clock_ns() - t0) / 1e6, ok_c
+    }
+    let d_in2, _ = upload_shared_uma_or_dma<u32>(ctx, d_in, packed_u8[..req])
+    let d_mk2, _ = upload_shared_uma_or_dma<u32>(ctx, d_mk, dict_mask[..8])
+    let d_dv2, _ = upload_shared_uma_or_dma<u32>(ctx, d_dv, dict_vals[..256])
+    gpu::memset_u32<u32>(ctx, d_lhc, 0)
+    var pass = gpu::begin_compute(ctx)
+    let args: u64[10] = [
+        gpu::buf_ptr<u32>(d_in2), gpu::arg_u32(req as! u32),
+        gpu::arg_u32(n_vals as! u32),
+        gpu::buf_ptr<u32>(d_mk2), gpu::arg_u32(8),
+        gpu::buf_ptr<u32>(d_dv2), gpu::arg_u32(256),
+        gpu::buf_ptr<u32>(d_lhc), gpu::arg_u32(4), gpu::arg_u32(blks),
+    ]
+    gpu::dispatch(pass, k, blks, 1, 1, 256, 1, 1, 0, args[..])
+    let pc = gpu::submit_compute(pass)
+    let st, _ = gpu::try_await_compute(pc, 1500)
+    var sum: u64 = 0
+    var hits: u64 = 0
+    if st != gpu::DeviceStatus.Ok {
+        let cs, ch, _ = cpu_fastlanes_dict_u8_filter_sum(packed_u8[..req], n_vals, dict_mask, dict_vals)
+        sum = cs; hits = ch
+    } else {
+        var rlhc: u32[4] = [0, 0, 0, 0]
+        gpu::readback_u32s(ctx, d_lhc, rlhc[..])
+        sum = ((rlhc[1] as u64) << 32) | rlhc[0]
+        hits = rlhc[2]
+    }
+    gpu::free<u32>(d_in2); gpu::free<u32>(d_mk2); gpu::free<u32>(d_dv2); gpu::free<u32>(d_lhc)
+    return sum, hits, (clock_ns() - t0) / 1e6, true
+}
+
+fn stream_fastlanes_dict_u8_filter_sum(ctx: const gpu::DeviceContext&, codes_u8: const u8[:],
+                                       dict_mask: const u32[:], dict_vals: const u32[:]) -> u64, u64, f64, bool {
+    let t0 = clock_ns()
+    let n_vals = codes_u8.len
+    if n_vals < 0 || dict_mask.len < 8 || dict_vals.len < 256 { return 0, 0, 0.0, false }
+    if n_vals == 0 { return 0, 0, 0.0, true }
+    var packed: u32[>..] = []
+    pack_u8_codes_to_u32(codes_u8, packed)
+    if gpu::backend(ctx) == gpu::Backend.CpuEmu || n_vals > 0xFFFFFFFC {
+        let cs, ch, ok_c = cpu_fastlanes_dict_u8_filter_sum(packed[..], n_vals, dict_mask, dict_vals)
+        return cs, ch, (clock_ns() - t0) / 1e6, ok_c
+    }
+    let k, kok = load_fastlanes_dict_u8_kernel(ctx)
+    if !kok {
+        gpu::unload(k)
+        let cs, ch, ok_c = cpu_fastlanes_dict_u8_filter_sum(packed[..], n_vals, dict_mask, dict_vals)
+        return cs, ch, (clock_ns() - t0) / 1e6, ok_c
+    }
+    let s, h, ms, ok = stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx, k, packed[..], n_vals, dict_mask, dict_vals)
+    gpu::unload(k)
+    return s, h, ms, ok
 }
 
 // Dynamic N-GPU (iGPU + dGPU) + CPU stealing work-queue over morsels!
@@ -2793,4 +3263,602 @@ fn hash_join_u64_gpu(ctx: const gpu::DeviceContext&,
         out_counts[i] = r_ocn[i]
     }
     return true
+}
+
+// ============================================================================
+// Stage 54B (`54B-GPU-PACKED-UPLOAD-AND-RETIRE-GPUCOL`): Migrated from retired `stdlib/gpu_col.goose`
+// (-1 stdlib file: `GpuColCache`, SMEM-DFA, Warp/Tile Bitonic Sorts, 1-Barrier CUDA Kernels, & WAL CDC)
+// ============================================================================
+
+@monoid(0)
+pure fn col_add_u32(a: u32, b: u32) -> u32 = a + b;
+
+#gpu::kernel(256)
+fn k_filter_project_u32(n: u32, thresh: f32, metrics: const f32[:], vals: const u32[:], out_vals: u32[:]) {
+    let i = gpu::gid_x();
+    if i < n && i < metrics.len && i < vals.len && i < out_vals.len {
+        out_vals[i] = select(metrics[i] > thresh, vals[i], 0 as u32);
+    }
+}
+
+#gpu::kernel(256)
+fn k_fused_filter_sum_u32(n: u32, thresh: f32, metrics: const f32[:], vals: const u32[:],
+                          block_sums: distinct u64[:], block_cnts: distinct u32[:]) {
+    if block_sums.len == 0 { return; }
+    var s_sum: gpu::SharedTile<u64, 256> = gpu::SharedTile<u64, 256> { data: [0; 256] };
+    var s_cnt: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] };
+    let tid = gpu::tid_x();
+    let bid = gpu::bid_x();
+    let grid_stride: u64 = (block_sums.len as! u64) * 256;
+    let n64: u64 = n;
+    let mlen64: u64 = metrics.len as! u64;
+    let vlen64: u64 = vals.len as! u64;
+    var acc_s: u64 = 0;
+    var acc_c: u32 = 0;
+    var i: u64 = (bid as u64) * 256 + tid;
+    while i < n64 && i < mlen64 && i < vlen64 {
+        let hit = metrics[i] > thresh;
+        let vv: u64 = vals[i];
+        acc_s += select(hit, vv, 0 as u64);
+        acc_c += select(hit, 1 as u32, 0 as u32);
+        i += grid_stride;
+    }
+    var s_lo: u32 = (acc_s & 0xffffffff) as! u32;
+    var s_hi: u32 = (acc_s >> 32) as! u32;
+    var c_w: u32 = acc_c;
+    var sh_m: u32 = 16;
+    while sh_m > 0 {
+        let p_lo = gpu::warp_shfl_xor(s_lo, sh_m);
+        let p_hi = gpu::warp_shfl_xor(s_hi, sh_m);
+        let p_c  = gpu::warp_shfl_xor(c_w, sh_m);
+        let n_lo = s_lo + p_lo;
+        let cry  = select(n_lo < s_lo, 1 as u32, 0 as u32);
+        s_lo = n_lo;
+        s_hi = s_hi + p_hi + cry;
+        c_w  = c_w + p_c;
+        sh_m = sh_m >> 1;
+    }
+    if tid < 256 {
+        s_sum.data[tid] = ((s_hi as u64) << 32) | s_lo;
+        s_cnt.data[tid] = c_w;
+    }
+    gpu::workgroup_barrier();
+    if tid == 0 {
+        var tot_s: u64 = 0;
+        var tot_c: u32 = 0;
+        var w: u32 = 0;
+        while w < 256 {
+            tot_s += s_sum.data[w];
+            tot_c += s_cnt.data[w];
+            w += 32;
+        }
+        if bid < block_sums.len && bid < block_cnts.len {
+            block_sums[bid] = tot_s;
+            block_cnts[bid] = tot_c;
+        }
+    }
+}
+
+#gpu::kernel(256)
+fn k_fused_filter_groupby8_u32(
+    n: u32, thresh: f32,
+    grps: const u32[:], metrics: const f32[:], vals: const u32[:],
+    out_s0: distinct u64[:], out_s1: distinct u64[:], out_s2: distinct u64[:], out_s3: distinct u64[:],
+    out_s4: distinct u64[:], out_s5: distinct u64[:], out_s6: distinct u64[:], out_s7: distinct u64[:],
+    out_c0: distinct u32[:], out_c1: distinct u32[:], out_c2: distinct u32[:], out_c3: distinct u32[:],
+    out_c4: distinct u32[:], out_c5: distinct u32[:], out_c6: distinct u32[:], out_c7: distinct u32[:]
+) {
+    if out_s0.len == 0 { return; }
+    var s_a: gpu::SharedTile<u64, 256> = gpu::SharedTile<u64, 256> { data: [0; 256] };
+    var s_b: gpu::SharedTile<u32, 256> = gpu::SharedTile<u32, 256> { data: [0; 256] };
+    let tid = gpu::tid_x();
+    let bid = gpu::bid_x();
+    let grid_stride: u64 = (out_s0.len as! u64) * 256;
+    let n64: u64 = n;
+    let glen64: u64 = grps.len as! u64;
+    let mlen64: u64 = metrics.len as! u64;
+    let vlen64: u64 = vals.len as! u64;
+    var s0: u64 = 0; var s1: u64 = 0; var s2: u64 = 0; var s3: u64 = 0;
+    var s4: u64 = 0; var s5: u64 = 0; var s6: u64 = 0; var s7: u64 = 0;
+    var c0: u32 = 0; var c1: u32 = 0; var c2: u32 = 0; var c3: u32 = 0;
+    var c4: u32 = 0; var c5: u32 = 0; var c6: u32 = 0; var c7: u32 = 0;
+    var i: u64 = (bid as u64) * 256 + tid;
+    while i < n64 && i < glen64 && i < mlen64 && i < vlen64 {
+        let hit = metrics[i] > thresh;
+        let g = grps[i];
+        let v: u64 = select(hit, vals[i] as u64, 0 as u64);
+        let one = select(hit, 1 as u32, 0 as u32);
+        s0 += select(g == 0, v, 0 as u64); c0 += select(g == 0, one, 0 as u32);
+        s1 += select(g == 1, v, 0 as u64); c1 += select(g == 1, one, 0 as u32);
+        s2 += select(g == 2, v, 0 as u64); c2 += select(g == 2, one, 0 as u32);
+        s3 += select(g == 3, v, 0 as u64); c3 += select(g == 3, one, 0 as u32);
+        s4 += select(g == 4, v, 0 as u64); c4 += select(g == 4, one, 0 as u32);
+        s5 += select(g == 5, v, 0 as u64); c5 += select(g == 5, one, 0 as u32);
+        s6 += select(g == 6, v, 0 as u64); c6 += select(g == 6, one, 0 as u32);
+        s7 += select(g == 7, v, 0 as u64); c7 += select(g == 7, one, 0 as u32);
+        i += grid_stride;
+    }
+    var lane_s: u64 = 0;
+    var lane_c: u32 = 0;
+    let lane = tid & 31;
+    var g_idx: u32 = 0;
+    while g_idx < 8 {
+        var sv: u64 = s0; var cv: u32 = c0;
+        if g_idx == 1 { sv = s1; cv = c1; }
+        else if g_idx == 2 { sv = s2; cv = c2; }
+        else if g_idx == 3 { sv = s3; cv = c3; }
+        else if g_idx == 4 { sv = s4; cv = c4; }
+        else if g_idx == 5 { sv = s5; cv = c5; }
+        else if g_idx == 6 { sv = s6; cv = c6; }
+        else if g_idx == 7 { sv = s7; cv = c7; }
+        var glo: u32 = (sv & 0xffffffff) as! u32;
+        var ghi: u32 = (sv >> 32) as! u32;
+        var gc: u32 = cv;
+        var sh_m: u32 = 16;
+        while sh_m > 0 {
+            let plo = gpu::warp_shfl_xor(glo, sh_m);
+            let phi = gpu::warp_shfl_xor(ghi, sh_m);
+            let pc  = gpu::warp_shfl_xor(gc, sh_m);
+            let nlo = glo + plo;
+            let cry = select(nlo < glo, 1 as u32, 0 as u32);
+            glo = nlo;
+            ghi = ghi + phi + cry;
+            gc  = gc + pc;
+            sh_m = sh_m >> 1;
+        }
+        let wsum: u64 = ((ghi as u64) << 32) | glo;
+        if lane == g_idx {
+            lane_s = wsum;
+            lane_c = gc;
+        }
+        g_idx += 1;
+    }
+    if tid < 256 {
+        s_a.data[tid] = lane_s;
+        s_b.data[tid] = lane_c;
+    }
+    gpu::workgroup_barrier();
+    if tid == 0 {
+        var g_out: u32 = 0;
+        while g_out < 8 {
+            var rs: u64 = 0;
+            var rc: u32 = 0;
+            var w: u32 = 0;
+            while w < 256 {
+                let slot = w + g_out;
+                if slot < 256 {
+                    rs += s_a.data[slot];
+                    rc += s_b.data[slot];
+                }
+                w += 32;
+            }
+            if g_out == 0 && bid < out_s0.len && bid < out_c0.len { out_s0[bid] = rs; out_c0[bid] = rc; }
+            else if g_out == 1 && bid < out_s1.len && bid < out_c1.len { out_s1[bid] = rs; out_c1[bid] = rc; }
+            else if g_out == 2 && bid < out_s2.len && bid < out_c2.len { out_s2[bid] = rs; out_c2[bid] = rc; }
+            else if g_out == 3 && bid < out_s3.len && bid < out_c3.len { out_s3[bid] = rs; out_c3[bid] = rc; }
+            else if g_out == 4 && bid < out_s4.len && bid < out_c4.len { out_s4[bid] = rs; out_c4[bid] = rc; }
+            else if g_out == 5 && bid < out_s5.len && bid < out_c5.len { out_s5[bid] = rs; out_c5[bid] = rc; }
+            else if g_out == 6 && bid < out_s6.len && bid < out_c6.len { out_s6[bid] = rs; out_c6[bid] = rc; }
+            else if g_out == 7 && bid < out_s7.len && bid < out_c7.len { out_s7[bid] = rs; out_c7[bid] = rc; }
+            g_out += 1;
+        }
+    }
+}
+
+const DFA_CLASSES:    i64 = 8;
+const DFA_MAX_STATES: i64 = 32;
+
+struct SmemDfa {
+    cls_tbl:     u32[256] = [0; 256],
+    dfa_tbl:     u32[256] = [0; 256],
+    accept_mask: u64      = 0,
+    num_states:  i64      = 1,
+    num_classes: i64      = 1,
+}
+
+fn build_multi_literal_dfa(patterns: const u8[:][:]) -> SmemDfa, bool {
+    var dfa = SmemDfa {};
+    var next_cls: u32 = 1;
+    for p in patterns {
+        if p.len == 0 { return dfa, false; }
+        for b in p {
+            if dfa.cls_tbl[b] == 0 {
+                if next_cls >= (DFA_CLASSES as! u32) { return dfa, false; }
+                dfa.cls_tbl[b] = next_cls;
+                next_cls += 1;
+            }
+        }
+    }
+    dfa.num_classes = next_cls;
+
+    var goto_tbl: i32[256] = [-1; 256];
+    var fail:     i32[32]  = [0; 32];
+    var out_mask: u64      = 0;
+    var nstates:  i64      = 1;
+
+    for p in patterns {
+        var cur: i64 = 0;
+        for b in p {
+            let c = dfa.cls_tbl[b] as i64;
+            let idx = cur * DFA_CLASSES + c;
+            if goto_tbl[idx] < 0 {
+                if nstates >= DFA_MAX_STATES { return dfa, false; }
+                goto_tbl[idx] = nstates as! i32;
+                nstates += 1;
+            }
+            cur = goto_tbl[idx];
+        }
+        out_mask |= (1 as u64) << (cur as! u64);
+    }
+
+    var q: i64[32] = [0; 32];
+    var qh: i64 = 0;
+    var qt: i64 = 0;
+    for c in 0..DFA_CLASSES {
+        let nxt = goto_tbl[c];
+        if nxt >= 0 {
+            dfa.dfa_tbl[c] = nxt as! u32;
+            fail[nxt] = 0;
+            q[qt] = nxt;
+            qt += 1;
+        } else {
+            dfa.dfa_tbl[c] = 0;
+        }
+    }
+    while qh < qt {
+        let r = q[qh];
+        qh += 1;
+        for c in 0..DFA_CLASSES {
+            let nxt = goto_tbl[r * DFA_CLASSES + c];
+            if nxt >= 0 {
+                let f = dfa.dfa_tbl[fail[r] * DFA_CLASSES + c];
+                fail[nxt] = f as! i32;
+                if ((out_mask >> f) & 1) != 0 {
+                    out_mask |= (1 as u64) << (nxt as! u64);
+                }
+                dfa.dfa_tbl[r * DFA_CLASSES + c] = nxt as! u32;
+                q[qt] = nxt;
+                qt += 1;
+            } else {
+                dfa.dfa_tbl[r * DFA_CLASSES + c] = dfa.dfa_tbl[fail[r] * DFA_CLASSES + c];
+            }
+        }
+    }
+    for st in 0..nstates {
+        if ((out_mask >> (st as! u64)) & 1) != 0 {
+            for c in 0..DFA_CLASSES { dfa.dfa_tbl[st * DFA_CLASSES + c] = st as! u32; }
+        }
+    }
+    dfa.accept_mask = out_mask;
+    dfa.num_states = nstates;
+    return dfa, true;
+}
+
+pure fn smem_dfa_match_cpu(dfa: const SmemDfa&, s: const u8[:]) -> bool {
+    var st: u32 = 0;
+    for b in s {
+        let cls = dfa.cls_tbl[b];
+        st = dfa.dfa_tbl[st * 8 + cls];
+    }
+    return ((dfa.accept_mask >> st) & 1) != 0;
+}
+
+#gpu::kernel(256)
+fn k_smem_dfa_filter(n: u32, accept_mask: u64,
+                     cls_tbl: const u32[:], dfa_tbl: const u32[:],
+                     str_offs: const u32[:], str_data: const u8[:],
+                     hit_cnt: distinct u32[:], out_hits: distinct u32[:], warp_pop_out: distinct u32[:]) {
+    if hit_cnt.len == 0 { return; }
+    var s_cls = gpu::SharedTile<u32, 256> { data: [0; 256] };
+    var s_dfa = gpu::SharedTile<u32, 256> { data: [0; 256] };
+    let tid = gpu::tid_x();
+    let gid = gpu::gid_x();
+    if tid < cls_tbl.len { s_cls.data[tid] = cls_tbl[tid]; } else { s_cls.data[tid] = 0; }
+    if tid < dfa_tbl.len { s_dfa.data[tid] = dfa_tbl[tid]; } else { s_dfa.data[tid] = 0; }
+    gpu::workgroup_barrier();
+
+    var matched = false;
+    if str_offs.len > 1 && gid < n && gid < str_offs.len - 1 {
+        let s0 = str_offs[gid];
+        let s1 = str_offs[gid + 1];
+        var st: u32 = 0;
+        var p = s0;
+        while p < s1 && p < str_data.len {
+            let b: u32 = str_data[p];
+            if b < 256 {
+                let cls = s_cls.data[b];
+                let idx = st * 8 + cls;
+                if idx < 256 { st = s_dfa.data[idx]; }
+            }
+            p += 1;
+        }
+        matched = ((accept_mask >> st) & 1) != 0;
+    }
+
+    let ballot = gpu::warp_ballot(matched);
+    let wpop = gpu::popcount_u32(ballot);
+    if gid < warp_pop_out.len {
+        warp_pop_out[gid] = wpop;
+    }
+    let slot = gpu::warp_alloc_u32(hit_cnt, 0, matched);
+    if matched && slot < out_hits.len {
+        out_hits[slot] = gid;
+    }
+}
+
+#gpu::kernel(256)
+fn k_warp_sort32_u32(n: u32, src: const u32[:], dst: u32[:]) {
+    let gid = gpu::gid_x();
+    let lane = gpu::warp_lane();
+    var v: u32 = 0xffffffff;
+    if gid < n && gid < src.len { v = src[gid]; }
+    #insert #run sort_simd::emit_gpu_warp_bitonic_stages(32);
+    if gid < n && gid < dst.len { dst[gid] = v; }
+}
+
+#gpu::kernel(256)
+fn k_tile_sort256_u32(n: u32, src: const u32[:], dst: u32[:]) {
+    var tile = gpu::SharedTile<u32, 256> { data: [0; 256] };
+    let tid = gpu::tid_x();
+    let gid = gpu::gid_x();
+    var init_v: u32 = 0xffffffff;
+    if gid < n && gid < src.len { init_v = src[gid]; }
+    tile.data[tid] = init_v;
+    gpu::workgroup_barrier();
+    var k: u32 = 2;
+    while k <= 256 {
+        var j: u32 = k >> 1;
+        while j > 0 {
+            var cur: u32 = 0xffffffff;
+            var p: u32 = 0xffffffff;
+            if tid < 256 {
+                cur = tile.data[tid];
+                let pi = (tid ^ j) & 255;
+                p = tile.data[pi];
+            }
+            gpu::workgroup_barrier();
+            let lo = select(cur < p, cur, p);
+            let hi = select(cur < p, p, cur);
+            let keep_lo = ((tid & j) == 0) == ((tid & k) == 0);
+            if tid < 256 {
+                tile.data[tid] = select(keep_lo, lo, hi);
+            }
+            gpu::workgroup_barrier();
+            j = j >> 1;
+        }
+        k = k << 1;
+    }
+    let out_v = tile.data[tid];
+    if gid < n && gid < dst.len { dst[gid] = out_v; }
+}
+
+sealed struct GpuColCache {
+    r_grp:      gpu::RawBuf,
+    r_metric:   gpu::RawBuf,
+    r_val:      gpu::RawBuf,
+    r_bsums:    gpu::RawBuf,
+    r_bcnts:    gpu::RawBuf,
+    p_grp:      u64,
+    p_metric:   u64,
+    p_val:      u64,
+    row_count:  i64,
+    synced_lsn: u64,
+}
+
+trusted fn cache_upload(ctx: const gpu::DeviceContext&,
+                        grps: const u32[:], metrics: const f32[:], vals: const u32[:],
+                        lsn: u64 = 0) -> linear GpuColCache, gpu::Synced, bool {
+    let n = grps.len;
+    assert(n > 0 && n <= 0xffffffff && metrics.len == n && vals.len == n);
+    let bg, okg = gpu::alloc_shared<u32>(ctx, n);
+    let bm, okm = gpu::alloc_shared<f32>(ctx, n);
+    let bv, okv = gpu::alloc_shared<u32>(ctx, n);
+    let bs, oks = gpu::alloc<u64>(ctx, 256);
+    let bc, okc = gpu::alloc<u32>(ctx, 256);
+    if !okg || !okm || !okv || !oks || !okc {
+        gpu::free<u32>(bg);
+        gpu::free<f32>(bm);
+        gpu::free<u32>(bv);
+        gpu::free<u64>(bs);
+        gpu::free<u32>(bc);
+        let empty = gpu::raw_empty();
+        let cache = GpuColCache {
+            r_grp: empty, r_metric: empty, r_val: empty, r_bsums: empty, r_bcnts: empty,
+            p_grp: 0, p_metric: 0, p_val: 0, row_count: 0, synced_lsn: 0,
+        };
+        return cache, gpu::Synced {}, false;
+    }
+    let bg2, _ = upload_shared_uma_or_dma<u32>(ctx, bg, grps);
+    let bm2, _ = upload_shared_uma_or_dma<f32>(ctx, bm, metrics);
+    let bv2, _ = upload_shared_uma_or_dma<u32>(ctx, bv, vals);
+    let rg = gpu::into_raw<u32>(bg2);
+    let rm = gpu::into_raw<f32>(bm2);
+    let rv = gpu::into_raw<u32>(bv2);
+    let rs = gpu::into_raw<u64>(bs);
+    let rc = gpu::into_raw<u32>(bc);
+    return GpuColCache {
+        r_grp: rg, r_metric: rm, r_val: rv, r_bsums: rs, r_bcnts: rc,
+        p_grp: gpu::raw_ptr(rg), p_metric: gpu::raw_ptr(rm), p_val: gpu::raw_ptr(rv),
+        row_count: n, synced_lsn: lsn,
+    }, gpu::Synced {}, true;
+}
+
+trusted fn cache_free(c: linear GpuColCache) {
+    var r0 = c.r_grp;    gpu::free_raw(r0);
+    var r1 = c.r_metric; gpu::free_raw(r1);
+    var r2 = c.r_val;    gpu::free_raw(r2);
+    var r3 = c.r_bsums;  gpu::free_raw(r3);
+    var r4 = c.r_bcnts;  gpu::free_raw(r4);
+    let _ .= c;
+}
+
+fn run_filter_sum_u32(ctx: const gpu::DeviceContext&, k: const gpu::Kernel&,
+                      cache: const GpuColCache&, thresh: f32) -> u64, u64, f32 {
+    if cache.row_count <= 0 { return 0, 0, 0.0; }
+    assert(cache.row_count <= 0xffffffff && gpu::kernel_valid(k));
+    if gpu::backend(ctx) == gpu::Backend.CpuEmu {
+        let n = cache.row_count;
+        var hm: f32[>..] = [];
+        var hv: u32[>..] = [];
+        hm.resize(n, 0.0);
+        hv.resize(n, 0);
+        gpu::readback_raw_f32s(ctx, cache.r_metric, hm[..]);
+        gpu::readback_raw_u32s(ctx, cache.r_val, hv[..]);
+        var s: u64 = 0;
+        var c: u64 = 0;
+        for i in 0..n {
+            if hm[i] > thresh {
+                s += hv[i];
+                c += 1;
+            }
+        }
+        return s, c, 0.0;
+    }
+    let n32 = cache.row_count as! u32;
+    let nb: u32 = if cache.row_count < 65536 { gpu::grid_1d(n32, 256) } else { 256 };
+    gpu::memset_raw_u32(ctx, cache.r_bsums, 0);
+    gpu::memset_raw_u32(ctx, cache.r_bcnts, 0);
+    let args: u64[10] = [
+        gpu::arg_u32(n32),
+        gpu::arg_f32(thresh),
+        cache.p_metric,              cache.row_count as! u64,
+        cache.p_val,                 cache.row_count as! u64,
+        gpu::raw_ptr(cache.r_bsums), nb,
+        gpu::raw_ptr(cache.r_bcnts), nb,
+    ];
+    var pass = gpu::begin_compute(ctx);
+    gpu::dispatch(pass, k, nb, 1, 1, 256, 1, 1, 0, args[..]);
+    let _, kms = gpu::end_compute(pass);
+    var hs: u64[256] = [0; 256];
+    var hc: u32[256] = [0; 256];
+    gpu::readback_raw_u64s(ctx, cache.r_bsums, hs[..nb]);
+    gpu::readback_raw_u32s(ctx, cache.r_bcnts, hc[..nb]);
+    var tot_s: u64 = 0;
+    var tot_c: u64 = 0;
+    for i in 0..nb { tot_s += hs[i]; tot_c += hc[i]; }
+    return tot_s, tot_c, kms;
+}
+
+root struct WalCdcTailer {
+    sub:           gfork_core::SubRing = gfork_core::sub_new(64),
+    last_lsn:      u64                 = 0,
+    wal_base_lsn:  u64                 = 0,
+    wal_pos:       i64                 = 0,
+    wal_crc:       u32                 = 0,
+    ingested_rows: i64                 = 0,
+    resyncs:       i64                 = 0,
+    crc_errors:    i64                 = 0,
+    lsn_gaps:      i64                 = 0,
+    st_grp:        u32[>..]            = [],
+    st_met:        f32[>..]            = [],
+    st_val:        f64[>..]            = [],
+}
+
+fn cdc_init_table(tbl: gfork_columns::Table&) {
+    gfork_columns::table_reset(tbl);
+    gfork_columns::table_add_col(tbl, "grp",    gfork_columns::ColType.U32, false);
+    gfork_columns::table_add_col(tbl, "metric", gfork_columns::ColType.F32, false);
+    gfork_columns::table_add_col(tbl, "val",    gfork_columns::ColType.F64, false);
+}
+
+fn cdc_encode_row(grp: u32, metric: f32, val: f64, out: u8[>..]&) {
+    out.clear();
+    binary::write_u32le(out, grp);
+    binary::write_f32le(out, metric);
+    binary::write_f64le(out, val);
+}
+
+fn cdc_flush_staging(tailer: WalCdcTailer&, tbl: gfork_columns::Table&) {
+    let n = tailer.st_grp.len;
+    if n == 0 { return; }
+    assert(tbl.schema.len == 3 &&
+           tbl.schema[0].col_type == gfork_columns::ColType.U32 &&
+           tbl.schema[1].col_type == gfork_columns::ColType.F32 &&
+           tbl.schema[2].col_type == gfork_columns::ColType.F64);
+    gfork_columns::push_rg_header(tbl, n);
+    gfork_columns::append_u32_chunk(tbl, tailer.st_grp[..]);
+    gfork_columns::append_f32_chunk(tbl, tailer.st_met[..]);
+    gfork_columns::append_f64_chunk(tbl, tailer.st_val[..]);
+    tailer.st_grp.clear();
+    tailer.st_met.clear();
+    tailer.st_val.clear();
+}
+
+fn cdc_resync(core: const gfork_core::GforkCore&, tailer: WalCdcTailer&, synced_lsn: u64) {
+    gfork_core::sub_reset_after_resync(tailer.sub, synced_lsn);
+    tailer.last_lsn = synced_lsn;
+    tailer.wal_base_lsn = core.wal_archive_base_lsn;
+    tailer.wal_pos = 0;
+    tailer.wal_crc = core.wal_archive_base_crc;
+    tailer.st_grp.clear();
+    tailer.st_met.clear();
+    tailer.st_val.clear();
+    while tailer.wal_pos < core.wal_archive.len {
+        let fr = gfork_core::decode_wal_frame(core.wal_archive[tailer.wal_pos..], tailer.wal_crc);
+        if !fr.ok || fr.total_len <= 0 { break; }
+        if fr.lsn > synced_lsn { break; }
+        tailer.wal_crc = fr.frame_crc;
+        tailer.wal_pos += fr.total_len;
+    }
+}
+
+fn cdc_poll(core: const gfork_core::GforkCore&, tailer: WalCdcTailer&,
+            tbl: gfork_columns::Table&, flush_partial: bool = false) -> i64 {
+    if core.wal_archive_base_lsn != tailer.wal_base_lsn {
+        if tailer.last_lsn < core.wal_archive_base_lsn {
+            tailer.resyncs += 1;
+            if flush_partial && tailer.st_grp.len > 0 { cdc_flush_staging(tailer, tbl); }
+            return 0;
+        }
+        tailer.wal_pos = 0;
+        tailer.wal_crc = core.wal_archive_base_crc;
+        tailer.wal_base_lsn = core.wal_archive_base_lsn;
+    }
+    var notices: gfork_core::CommitNotice[>..] = [];
+    let st = gfork_core::watch_from(core, tailer.sub, tailer.last_lsn, 0, notices);
+    if st == gfork_core::WatchStatus.NeedResync {
+        tailer.resyncs += 1;
+        if flush_partial && tailer.st_grp.len > 0 { cdc_flush_staging(tailer, tbl); }
+        return 0;
+    }
+    var max_notice_lsn = tailer.last_lsn;
+    for notice in notices {
+        if notice.lsn > max_notice_lsn { max_notice_lsn = notice.lsn; }
+    }
+    var added: i64 = 0;
+    let wlen = core.wal_archive.len;
+    while tailer.wal_pos < wlen && max_notice_lsn > tailer.last_lsn {
+        let fr = gfork_core::decode_wal_frame(core.wal_archive[tailer.wal_pos..], tailer.wal_crc);
+        if !fr.ok || fr.total_len <= 0 {
+            tailer.crc_errors += 1;
+            break;
+        }
+        if fr.lsn > max_notice_lsn { break; }
+        if fr.lsn > tailer.last_lsn + 1 {
+            tailer.lsn_gaps += 1;
+            tailer.resyncs += 1;
+            break;
+        }
+        let v_off = tailer.wal_pos + gfork_core::WAL_REC_HDR + fr.key_len;
+        let v_end = tailer.wal_pos + fr.total_len;
+        let tbl_match = fr.table_id < 64 && ((tailer.sub.table_mask & ((1 as u64) << fr.table_id)) != 0);
+        if fr.lsn > tailer.last_lsn && tbl_match && fr.op == gfork_core::OP_PUT && (v_end - v_off) == 16 {
+            let v = core.wal_archive[v_off..v_end];
+            tailer.st_grp.push(binary::u32le(v, 0));
+            tailer.st_met.push(binary::f32_of_bits(binary::u32le(v, 4)));
+            tailer.st_val.push(binary::f64_of_bits(binary::u64le(v, 8)));
+            added += 1;
+            tailer.ingested_rows += 1;
+            if tailer.st_grp.len >= gfork_columns::RG_ROWS {
+                cdc_flush_staging(tailer, tbl);
+            }
+        }
+        tailer.wal_crc = fr.frame_crc;
+        tailer.wal_pos += fr.total_len;
+        if fr.lsn > tailer.last_lsn { tailer.last_lsn = fr.lsn; }
+    }
+    if flush_partial && tailer.st_grp.len > 0 {
+        cdc_flush_staging(tailer, tbl);
+    }
+    return added;
 }

@@ -4159,3 +4159,499 @@ fn tape_shrink<Oracle: fn(ChoiceTape&) -> bool>(orig: const u8[:], max_calls: i6
     res.final_len = best.len;
     return res;
 }
+
+// ============================================================================
+// Stage 54B (`54B-PROGRESS-LOCKDEP-ROLLUP`): BREACH Gate + `lockdep` Wait-Cycles
+// ============================================================================
+
+pure fn is_direct_compress_sink(nm: const u8[:]) -> bool {
+    let b = base_name(nm);
+    if b == "compress" || b == "compress_with" || b == "compress_with_bufs" ||
+       b == "compress_block" || b == "compress_block_ctx" || b == "compress_frame" ||
+       b == "deflate_compress" || b == "deflate_compress_with" ||
+       b == "gzip_compress" || b == "zstd_compress" || b == "brotli_compress" {
+        return true;
+    }
+    return starts_with(nm, "gzip::compress") || starts_with(nm, "gzip::deflate_compress") ||
+           starts_with(nm, "zstd::compress") || starts_with(nm, "brotli::compress") ||
+           starts_with(nm, "lz4::compress");
+}
+
+pure fn is_http_response_sink(nm: const u8[:], caller_has_ctx: bool) -> bool {
+    let b = base_name(nm);
+    if b == "send_bytes" || b == "send_staged_h2_body" || b == "send_streamed" ||
+       b == "send_streamed_query" || b == "open_live_sse" || b == "static_asset_serve" ||
+       b == "send_range_or_etag" || b == "send_sse" || b == "send_datastar" ||
+       b == "h2_reply" || b == "h2_reply_ctx" || b == "delay_reply" ||
+       b == "html_query" || b == "json_query" || b == "connect_json_ok" || b == "connect_json_err" ||
+       starts_with(nm, "http::send_response") || starts_with(nm, "http::write_response") {
+        return true;
+    }
+    if starts_with(nm, "web_rt::") || caller_has_ctx {
+        return b == "bytes" || b == "echo_body" || b == "text" || b == "text_int" ||
+               b == "html" || b == "json" || b == "datastar" || b == "sse";
+    }
+    return false;
+}
+
+pure fn is_secret_runtime_source(nm: const u8[:]) -> bool {
+    let b = base_name(nm);
+    return b == "auth_token" || b == "auth_header" || b == "pwhash_create" ||
+           b == "jwt_sign" || starts_with(nm, "secret::");
+}
+
+// Static BREACH compression non-interference gate (`#check #run checks::breach_guard()`).
+// Reuses `collect_secret_types` and `build_call_csr`: forbids non-stdlib functions that mix
+// `#secret` data (params, returns, or runtime secret sources) with HTTP responses without calling
+// `web_rt::disable_compress` (or `@breach_exempt`), and forbids direct compression without `@breach_exempt`.
+fn breach_guard(include_pkgs: bool = false) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let params = decl_params();
+    let rets = decl_rets();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
+    let nodes = decl_body_nodes();
+    let nf = fns.len;
+    if nf == 0 { return; }
+
+    var secret_names: DeclStr[>..] = [];
+    var is_secret_ty: bool[>..] = [];
+    collect_secret_types(pool, secret_names, is_secret_ty);
+
+    var touches_secret: bool[>..] = [];
+    var has_web_ctx:    bool[>..] = [];
+    var has_http_sink:  bool[>..] = [];
+    var has_comp_sink:  bool[>..] = [];
+    var calls_nocomp:   bool[>..] = [];
+    var exempt:         bool[>..] = [];
+    touches_secret.resize(nf, false);
+    has_web_ctx.resize(nf, false);
+    has_http_sink.resize(nf, false);
+    has_comp_sink.resize(nf, false);
+    calls_nocomp.resize(nf, false);
+    exempt.resize(nf, false);
+
+    for p in params {
+        if p.fn_ < 0 || p.fn_ >= nf { continue; }
+        let pty = decl_str(pool, p.ty);
+        if type_mentions_qname(pty, "web_rt::Ctx") || type_mentions_ident(pty, "WebRes") {
+            has_web_ctx[p.fn_] = true;
+        }
+        for ti in 0..secret_names.len {
+            if !is_secret_ty[ti] { continue; }
+            if type_mentions_qname(pty, decl_str(pool, secret_names[ti])) {
+                touches_secret[p.fn_] = true;
+                break;
+            }
+        }
+    }
+    for r in rets {
+        if r.fn_ < 0 || r.fn_ >= nf { continue; }
+        let rty = decl_str(pool, r.ty);
+        for ti in 0..secret_names.len {
+            if !is_secret_ty[ti] { continue; }
+            if type_mentions_qname(rty, decl_str(pool, secret_names[ti])) {
+                touches_secret[r.fn_] = true;
+                break;
+            }
+        }
+    }
+    for n in notes {
+        let nn = decl_str(pool, n.name);
+        let ow = decl_str(pool, n.owner);
+        if nn == "breach_exempt" {
+            for fi in 0..nf {
+                if decl_str(pool, fns[fi].name) == ow { exempt[fi] = true; }
+            }
+        } else if nn == "secret" {
+            for fi in 0..nf {
+                if decl_str(pool, fns[fi].name) == ow { touches_secret[fi] = true; }
+            }
+        }
+    }
+    for bn in nodes {
+        if bn.fn_ < 0 || bn.fn_ >= nf || bn.kind != BODY_CALL { continue; }
+        let tgt = decl_str(pool, bn.target);
+        if tgt == "web_rt::disable_compress" {
+            calls_nocomp[bn.fn_] = true;
+        }
+        if is_secret_runtime_source(tgt) {
+            touches_secret[bn.fn_] = true;
+        }
+        if is_direct_compress_sink(tgt) {
+            has_comp_sink[bn.fn_] = true;
+        }
+        if is_http_response_sink(tgt, has_web_ctx[bn.fn_]) {
+            has_http_sink[bn.fn_] = true;
+        }
+    }
+    for e in edges {
+        if e.caller < 0 || e.caller >= nf || e.callee < 0 || e.callee >= nf { continue; }
+        let cname = decl_str(pool, fns[e.callee].name);
+        if cname == "web_rt::disable_compress" { calls_nocomp[e.caller] = true; }
+        if is_secret_runtime_source(cname) { touches_secret[e.caller] = true; }
+        if is_direct_compress_sink(cname) { has_comp_sink[e.caller] = true; }
+        if is_http_response_sink(cname, has_web_ctx[e.caller]) { has_http_sink[e.caller] = true; }
+    }
+
+    var head: i64[>..] = [];
+    var adj: i64[>..] = [];
+    build_call_csr(nf, edges[..], head, adj);
+
+    var vis: bool[>..] = [];
+    var q: i64[>..] = [];
+    for fi in 0..nf {
+        if fi < locs.len && (locs[fi].flags & (FN_LOC_STDLIB | FN_LOC_EXTERN)) != 0 { continue; }
+        if !include_pkgs && fi < locs.len && (locs[fi].flags & FN_LOC_PKG) != 0 { continue; }
+        if exempt[fi] { continue; }
+        vis.clear();
+        vis.resize(nf, false);
+        q.clear();
+        vis[fi] = true;
+        q.push(fi);
+        var seen_sec = false;
+        var seen_http = false;
+        var seen_comp = false;
+        var seen_nocomp = false;
+        var qh: i64 = 0;
+        while qh < q.len {
+            let u = q[qh];
+            qh += 1;
+            let u_is_std = u != fi && u < locs.len && (locs[u].flags & FN_LOC_STDLIB) != 0;
+            if touches_secret[u] { seen_sec = true; }
+            if has_http_sink[u] { seen_http = true; }
+            if !u_is_std && has_comp_sink[u] { seen_comp = true; }
+            if calls_nocomp[u] { seen_nocomp = true; }
+            // Never expand into stdlib internals (`send_bytes` -> `gzip::compress`) as direct compression!
+            if u_is_std { continue; }
+            for ei in head[u]..head[u + 1] {
+                let v = adj[ei];
+                if !vis[v] { vis[v] = true; q.push(v); }
+            }
+        }
+        if seen_sec && seen_comp {
+            let ffile = if fi < locs.len { decl_str(pool, locs[fi].file) } else { decl_str(pool, fns[fi].file) };
+            let fline = if fi < locs.len { locs[fi].line } else { fns[fi].line };
+            check_error(ffile, fline,
+                        str("checks::breach_guard: fn `", decl_str(pool, fns[fi].name),
+                            "` compresses #secret data directly (BREACH side-channel risk)"));
+        } else if seen_sec && seen_http && !seen_nocomp {
+            let ffile = if fi < locs.len { decl_str(pool, locs[fi].file) } else { decl_str(pool, fns[fi].file) };
+            let fline = if fi < locs.len { locs[fi].line } else { fns[fi].line };
+            check_error(ffile, fline,
+                        str("checks::breach_guard: fn `", decl_str(pool, fns[fi].name),
+                            "` mixes #secret data with HTTP response without `web_rt::disable_compress` (BREACH risk)"));
+        }
+    }
+}
+
+// ---- Decidable `lockdep` Wait-Cycle Proof (reuses `csr::csr_tarjan_scc`, strictly ignores `try_lock`) ----
+
+const LOCK_KIND_MUTEX:       u8 = 0;
+const LOCK_KIND_EVENTFD:     u8 = 1;
+const LOCK_KIND_PUSH_CREDIT: u8 = 2;
+const LOCK_KIND_RECV_MUTED:  u8 = 3;
+const LOCK_KIND_IO_RING:     u8 = 4;
+
+struct WaitEdge {
+    holder:      u32  = 0,
+    waiter:      u32  = 0,
+    kind:        u8   = 0,
+    is_try_lock: bool = false,
+}
+
+struct LockdepReport {
+    ok:               bool = true,
+    has_cycle:        bool = false,
+    cycle_nodes:      i64  = 0,
+    n_sccs:           i64  = 0,
+    ignored_trylocks: i64  = 0,
+    first_cycle_node: i64  = -1,
+}
+
+// Fail-closed `lockdep` wait-graph verifier backed by `csr::csr_tarjan_scc`.
+// Strictly ignores non-blocking `is_try_lock` edges (while still validating resource ID bounds);
+// detects self-deadlocks (`A -> A`) & multi-resource cycles over mutex/eventfd/push_credit/recv_muted/io_ring.
+fn lockdep_check_wait_graph(n_resources: i64, edges: const WaitEdge[:]) -> LockdepReport {
+    var rep = LockdepReport { ok: false };
+    if n_resources <= 0 || n_resources > 1048576 { return rep; }
+    var es: u32[>..] = [];
+    var ed: u32[>..] = [];
+    var has_self_loop: bool[>..] = [];
+    has_self_loop.resize(n_resources, false);
+    var self_loop_node: i64 = -1;
+    for e in edges {
+        let u = e.holder as i64;
+        let v = e.waiter as i64;
+        if u < 0 || u >= n_resources || v < 0 || v >= n_resources { return rep; }
+        if e.is_try_lock {
+            rep.ignored_trylocks += 1;
+            continue;
+        }
+        if u == v {
+            has_self_loop[u] = true;
+            if self_loop_node < 0 || u < self_loop_node { self_loop_node = u; }
+        }
+        es.push(e.holder);
+        ed.push(e.waiter);
+    }
+    if es.len == 0 {
+        rep.ok = true;
+        rep.n_sccs = n_resources;
+        return rep;
+    }
+    var cg = csr::CsrSlice<u32> {};
+    var cgs = csr::GraphScratch {};
+    if !csr::csr_build_directed(cg, cgs, n_resources, es[..], ed[..]) { return rep; }
+    var comp: u32[>..] = [];
+    var csz: u32[>..] = [];
+    let nc = csr::csr_tarjan_scc(cg, cgs, comp, csz);
+    rep.n_sccs = nc;
+    var cyc_cnt: i64 = 0;
+    var first_cyc: i64 = self_loop_node;
+    for u in 0..n_resources {
+        let in_scc = u < comp.len && comp[u] < nc && csz[comp[u]] > 1;
+        if in_scc || has_self_loop[u] {
+            cyc_cnt += 1;
+            if first_cyc < 0 || u < first_cyc { first_cyc = u; }
+        }
+    }
+    if cyc_cnt > 0 {
+        rep.ok = false;
+        rep.has_cycle = true;
+        rep.cycle_nodes = cyc_cnt;
+        rep.first_cycle_node = first_cyc;
+        return rep;
+    }
+    rep.ok = true;
+    return rep;
+}
+
+pure fn lockdep_is_trylock_name(nm: const u8[:]) -> bool {
+    let b = base_name(nm);
+    return starts_with(b, "try_lock") || starts_with(b, "try_acquire") ||
+           starts_with(b, "try_wait") || starts_with(b, "try_await") ||
+           find(b, "_try_lock") >= 0 || find(b, "_try_acquire") >= 0 ||
+           find(b, "_try_wait") >= 0;
+}
+
+pure fn lockdep_unlock_key(nm: const u8[:]) -> const u8[:], bool {
+    let b = base_name(nm);
+    if starts_with(b, "unlock_") && b.len > 7 { return b[7..], true; }
+    if ends_with(b, "_unlock") && b.len > 7 { return b[..b.len - 7], true; }
+    if starts_with(b, "release_") && b.len > 8 { return b[8..], true; }
+    if ends_with(b, "_release") && b.len > 8 { return b[..b.len - 8], true; }
+    if b == "unlock" { return "lock", true; }
+    if b == "release" { return "acquire", true; }
+    return "", false;
+}
+
+pure fn lockdep_acquire_key(nm: const u8[:]) -> const u8[:], u8, bool {
+    if lockdep_is_trylock_name(nm) { return "", 0, false; }
+    let _, is_un = lockdep_unlock_key(nm);
+    if is_un { return "", 0, false; }
+    let b = base_name(nm);
+    if starts_with(b, "eventfd") || find(b, "_eventfd") >= 0 { return b, LOCK_KIND_EVENTFD, true; }
+    if b == "push_credit" || starts_with(b, "push_credit_") || b == "credit_acquire" {
+        return "push_credit", LOCK_KIND_PUSH_CREDIT, true;
+    }
+    if b == "recv_muted" || starts_with(b, "wait_recv_muted") || find(b, "recv_muted") >= 0 {
+        return "recv_muted", LOCK_KIND_RECV_MUTED, true;
+    }
+    if nm == "io_ring::wait" || starts_with(b, "io_ring_wait") {
+        return "io_ring", LOCK_KIND_IO_RING, true;
+    }
+    if starts_with(b, "lock_") && b.len > 5 { return b[5..], LOCK_KIND_MUTEX, true; }
+    if ends_with(b, "_lock") && b.len > 5 { return b[..b.len - 5], LOCK_KIND_MUTEX, true; }
+    if starts_with(b, "acquire_") && b.len > 8 { return b[8..], LOCK_KIND_MUTEX, true; }
+    if ends_with(b, "_acquire") && b.len > 8 { return b[..b.len - 8], LOCK_KIND_MUTEX, true; }
+    if b == "lock" || b == "acquire" || b == "worker_wait" || starts_with(b, "await_") {
+        return b, LOCK_KIND_MUTEX, true;
+    }
+    return "", 0, false;
+}
+
+fn lockdep_intern_res(pool: csr::CsrBytes&, key: const u8[:]) -> i64 {
+    let n = csr::csr_len(pool);
+    for i in 0..n {
+        if csr::csr_get(pool, i) == key { return i; }
+    }
+    return csr::csr_push(pool, key);
+}
+
+// Static comptime `lockdep` wait-cycle gate (`#check #run checks::lockdep()`).
+// Combines explicit `#lock_order("A -> B")` / `#waits_on("A -> B")` annotations with O(F + N) CSR-indexed
+// intra- and inter-procedural blocking lock/wait acquisition pairs (strictly ignoring `try_lock*`), then
+// runs `lockdep_check_wait_graph` (`csr::csr_tarjan_scc`) to prove wait-cycle freedom!
+fn lockdep(include_pkgs: bool = false) {
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
+    let nodes = decl_body_nodes();
+    let nf = fns.len;
+
+    var res_pool = csr::CsrBytes {};
+    var w_edges: WaitEdge[>..] = [];
+
+    // 1. Parse explicit `#lock_order("A -> B")` / `#waits_on("A -> B")` notes.
+    for n in notes {
+        let nn = decl_str(pool, n.name);
+        if nn != "lock_order" && nn != "waits_on" { continue; }
+        let raw = strip_note_quotes(decl_str(pool, n.args));
+        var pos: i64 = 0;
+        while pos < raw.len {
+            let cm = find_byte(raw[pos..], ',');
+            let seg = if cm >= 0 { raw[pos..pos + cm] } else { raw[pos..] };
+            pos = if cm >= 0 { pos + cm + 1 } else { raw.len };
+            let arr = find(seg, "->");
+            if arr <= 0 || arr + 2 >= seg.len { continue; }
+            let lhs = trim(ct_unquote(trim(seg[..arr])));
+            let rhs = trim(ct_unquote(trim(seg[arr + 2..])));
+            if lhs.len == 0 || rhs.len == 0 { continue; }
+            let u = lockdep_intern_res(res_pool, lhs);
+            let v = lockdep_intern_res(res_pool, rhs);
+            w_edges.push(WaitEdge { holder: u as! u32, waiter: v as! u32, kind: LOCK_KIND_MUTEX, is_try_lock: false });
+        }
+    }
+
+    // 2. O(F + N) CSR bucket of `BODY_CALL` nodes per function + call-graph CSR!
+    var head: i64[>..] = [];
+    var adj: i64[>..] = [];
+    build_call_csr(nf, edges[..], head, adj);
+
+    var bn_head: i64[>..] = [];
+    bn_head.resize(nf + 1, 0);
+    for bn in nodes {
+        if bn.fn_ >= 0 && bn.fn_ < nf && bn.kind == BODY_CALL { bn_head[bn.fn_ + 1] += 1; }
+    }
+    for fi in 0..nf { bn_head[fi + 1] += bn_head[fi]; }
+    var bn_fill: i64[>..] = [];
+    bn_fill.resize(nf, 0);
+    for fi in 0..nf { bn_fill[fi] = bn_head[fi]; }
+    var bn_ord: i64[>..] = [];
+    bn_ord.resize(bn_head[nf], 0);
+    for bi in 0..nodes.len {
+        let bn = nodes[bi];
+        if bn.fn_ >= 0 && bn.fn_ < nf && bn.kind == BODY_CALL {
+            bn_ord[bn_fill[bn.fn_]] = bi;
+            bn_fill[bn.fn_] += 1;
+        }
+    }
+
+    var fn_acq_fn:  i64[>..] = [];
+    var fn_acq_res: i64[>..] = [];
+    var call_held:  i64[>..] = [];
+    var call_tgt:   i64[>..] = [];
+    var held: i64[>..] = [];
+
+    for fi in 0..nf {
+        if fi < locs.len && (locs[fi].flags & (FN_LOC_STDLIB | FN_LOC_EXTERN)) != 0 { continue; }
+        if !include_pkgs && fi < locs.len && (locs[fi].flags & FN_LOC_PKG) != 0 { continue; }
+        held.clear();
+        for bp in bn_head[fi]..bn_head[fi + 1] {
+            let bn = nodes[bn_ord[bp]];
+            let tgt = decl_str(pool, bn.target);
+            if lockdep_is_trylock_name(tgt) { continue; }
+            let ukey, is_un = lockdep_unlock_key(tgt);
+            if is_un {
+                let uid = lockdep_intern_res(res_pool, ukey);
+                var wi: i64 = 0;
+                for hi in 0..held.len {
+                    if held[hi] != uid { held[wi] = held[hi]; wi += 1; }
+                }
+                held.resize(wi, 0);
+                continue;
+            }
+            let akey, akind, is_acq = lockdep_acquire_key(tgt);
+            if is_acq {
+                let rid = lockdep_intern_res(res_pool, akey);
+                fn_acq_fn.push(fi);
+                fn_acq_res.push(rid);
+                for h_id in held {
+                    w_edges.push(WaitEdge { holder: h_id as! u32, waiter: rid as! u32, kind: akind, is_try_lock: false });
+                }
+                var dup_h = false;
+                for h_id in held { if h_id == rid { dup_h = true; break; } }
+                if !dup_h { held.push(rid); }
+                continue;
+            }
+            if held.len > 0 {
+                // Record inter-procedural call made while holding `held` locks!
+                let tbase = base_name(tgt);
+                for ei in head[fi]..head[fi + 1] {
+                    let cal = adj[ei];
+                    let cname = decl_str(pool, fns[cal].name);
+                    if cname == tgt || base_name(cname) == tbase {
+                        for h_id in held {
+                            call_held.push(h_id);
+                            call_tgt.push(cal);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. O(F + A) CSR bucket of per-function direct acquires for fast inter-procedural propagation!
+    var acq_head: i64[>..] = [];
+    acq_head.resize(nf + 1, 0);
+    for ai in 0..fn_acq_fn.len { acq_head[fn_acq_fn[ai] + 1] += 1; }
+    for fi in 0..nf { acq_head[fi + 1] += acq_head[fi]; }
+    var acq_fill: i64[>..] = [];
+    acq_fill.resize(nf, 0);
+    for fi in 0..nf { acq_fill[fi] = acq_head[fi]; }
+    var acq_res: i64[>..] = [];
+    acq_res.resize(fn_acq_res.len, 0);
+    for ai in 0..fn_acq_fn.len {
+        let u = fn_acq_fn[ai];
+        acq_res[acq_fill[u]] = fn_acq_res[ai];
+        acq_fill[u] += 1;
+    }
+
+    var vis: bool[>..] = [];
+    var q: i64[>..] = [];
+    for ci in 0..call_held.len {
+        let h_id = call_held[ci];
+        let root_c = call_tgt[ci];
+        vis.clear();
+        vis.resize(nf, false);
+        q.clear();
+        vis[root_c] = true;
+        q.push(root_c);
+        var qh: i64 = 0;
+        while qh < q.len {
+            let u = q[qh];
+            qh += 1;
+            for ap in acq_head[u]..acq_head[u + 1] {
+                w_edges.push(WaitEdge { holder: h_id as! u32, waiter: acq_res[ap] as! u32, kind: LOCK_KIND_MUTEX, is_try_lock: false });
+            }
+            for ei in head[u]..head[u + 1] {
+                let v = adj[ei];
+                if !vis[v] { vis[v] = true; q.push(v); }
+            }
+        }
+    }
+
+    let n_res = csr::csr_len(res_pool);
+    if n_res == 0 || w_edges.len == 0 { return; }
+    let rep = lockdep_check_wait_graph(n_res, w_edges[..]);
+    if !rep.ok {
+        if rep.has_cycle {
+            let cname = if rep.first_cycle_node >= 0 && rep.first_cycle_node < n_res {
+                csr::csr_get(res_pool, rep.first_cycle_node)
+            } else {
+                "<unknown>"
+            };
+            check_error("<checks::lockdep>", 1,
+                        str("checks::lockdep: wait-cycle detected involving resource `", cname,
+                            "` (cycle_nodes=", rep.cycle_nodes, ")"));
+        } else {
+            check_error("<checks::lockdep>", 1,
+                        str("checks::lockdep: wait-graph verification failed closed (n_resources=", n_res, ")"));
+        }
+    }
+}

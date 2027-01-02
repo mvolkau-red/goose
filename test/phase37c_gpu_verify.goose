@@ -28,7 +28,6 @@ import test;
 import binary;
 import trace_ir;
 import gpu;
-import gpu_col;
 import gpu_hybrid;
 import gfork_columns;
 import vk_rt;
@@ -458,7 +457,7 @@ fn test_live_cuda(t: test::Suite&) {
                 got_sum == exp_sum && regs >= 0,
                 str("got=", got_sum, " exp=", exp_sum, " regs=", regs))
 
-    // 2. Upgraded 1-barrier `gpu_col::k_fused_filter_sum_u32` live CUDA parity!
+    // 2. Upgraded 1-barrier `gpu_hybrid::k_fused_filter_sum_u32` live CUDA parity!
     var grps: u32[>..] = []; grps.resize(n, 0)
     var mets: f32[>..] = []; mets.resize(n, 0.0)
     var exp_fsum: u64 = 0
@@ -469,23 +468,23 @@ fn test_live_cuda(t: test::Suite&) {
         mets[i] = m
         if m > 0.5 { exp_fsum += hv[i]; exp_fcnt += 1 }
     }
-    let cache, _, cok = gpu_col::cache_upload(ctx, grps[..], mets[..], hv[..], 1)
-    defer gpu_col::cache_free(cache)
+    let cache, _, cok = gpu_hybrid::cache_upload(ctx, grps[..], mets[..], hv[..], 1)
+    defer gpu_hybrid::cache_free(cache)
     assert(cok)
-    let kf, kfok = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_fused_filter_sum_u32), "k_fused_filter_sum_u32")
+    let kf, kfok = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_fused_filter_sum_u32), "k_fused_filter_sum_u32")
     defer gpu::unload(kf)
     assert(kfok)
-    let fsum, fcnt, fms = gpu_col::run_filter_sum_u32(ctx, kf, cache, 0.5)
-    test::check(t, "CUDA 1-barrier warp_shfl_xor gpu_col::k_fused_filter_sum_u32 bit-exact",
+    let fsum, fcnt, fms = gpu_hybrid::run_filter_sum_u32(ctx, kf, cache, 0.5)
+    test::check(t, "CUDA 1-barrier warp_shfl_xor gpu_hybrid::k_fused_filter_sum_u32 bit-exact",
                 fsum == exp_fsum && fcnt == exp_fcnt && fms >= 0.0,
                 str("sum=", fsum, "/", exp_fsum, " cnt=", fcnt, "/", exp_fcnt))
 
-    // 2b. Upgraded 1-barrier `gpu_col::k_fused_filter_groupby8_u32` PTX verification (live 40-arg parity in phase35b_track1_verify!)
-    let ptx_gb8 = gpu_ptx(gpu_col::k_fused_filter_groupby8_u32)
+    // 2b. Upgraded 1-barrier `gpu_hybrid::k_fused_filter_groupby8_u32` PTX verification (live 40-arg parity in phase35b_track1_verify!)
+    let ptx_gb8 = gpu_ptx(gpu_hybrid::k_fused_filter_groupby8_u32)
     let gb8_bars = count_substr(ptx_gb8, "bar.sync 0;")
     let kg8, kg8ok = gpu::load_ptx(ctx, ptx_gb8, "k_fused_filter_groupby8_u32")
     defer gpu::unload(kg8)
-    test::check(t, "CUDA 1-barrier warp_shfl_xor gpu_col::k_fused_filter_groupby8_u32 compiles & loads",
+    test::check(t, "CUDA 1-barrier warp_shfl_xor gpu_hybrid::k_fused_filter_groupby8_u32 compiles & loads",
                 kg8ok && gb8_bars == 1 && test::contains(ptx_gb8, "shfl.sync.bfly.b32"),
                 str("ok=", kg8ok, " bars=", gb8_bars))
 

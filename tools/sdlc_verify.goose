@@ -876,9 +876,11 @@ thread_fn mutate_worker(job: MutJob) {
            "\0GFORK_STORE=\0GOOSE_CAS_DIR=", mut_cas[..], "\0GOOSE_JOBS=", max(1, job.child_jobs),
            "\0GOOSE_NO_Z3_CACHE=1\0");
 
-    // `53C-REGIMES-EPOCH-IMMUNE` + `54A-0-META-SIGNAL`: Auto-escalating `goose run` + P0 fail-closed `rr.code < 0`!
+    // `53C-REGIMES-EPOCH-IMMUNE` + `54A-0-META-SIGNAL` + `54A-README-VISUAL-SHOWCASE`:
+    // Match Z3 flags identically between baseline & worker (no vacuous Z3 kills when `use_z3: false`)!
     var argv: (const u8[:])[>..] = [job.gbin[..], "run"];
     if job.use_z3 { argv.push("--no-cache"); }
+    else { argv.push("--no-z3"); }
     if overlay_arg.len > 0 { argv.push("--overlay"); argv.push(overlay_arg[..]); }
     argv.push(run_target[..]);
     let rr = proc::run(argv[..], "", env_nul[..], 60000);
@@ -977,9 +979,11 @@ fn run_mutate_batch(gbin: const u8[:], spec_json: const u8[:], jobs: i64,
     let ov_pr = proc::run([gbin, "run", "--help"], "", "", 5000);
     let has_overlay = find_bytes(ov_pr.out[..], "--overlay") >= 0 || find_bytes(ov_pr.err[..], "--overlay") >= 0;
 
-    // `54A-SDLC-ANTI-GAMING-GATE`: Verify every unique unmutated target exists & passes baseline ONCE
-    // before running mutants (prevents missing/broken targets from registering vacuous `KILLED`!).
+    // `54A-SDLC-ANTI-GAMING-GATE` + `54A-README-VISUAL-SHOWCASE`: Verify every unique unmutated
+    // `(target, use_z3)` pair exists & passes baseline ONCE before running mutants (prevents
+    // missing/broken targets or pre-broken Z3 baselines from registering vacuous `KILLED`!).
     var base_tgts = csr::CsrBytes {};
+    var base_z3: bool[>..] = [];
     var base_ok: bool[>..] = [];
     var base_rc: i64[>..] = [];
     var base_std: u8[>..] = []; fs::join(base_std, repo[..], "stdlib");
@@ -989,7 +993,7 @@ fn run_mutate_batch(gbin: const u8[:], spec_json: const u8[:], jobs: i64,
     }
     var base_env: u8[>..] = [];
     if base_std.len > 0 { format(base_env, "GOOSE_STDLIB=", base_std[..], "\0"); }
-    format(base_env, "GOOSE_HOME=", warm_home[..], "\0");
+    format(base_env, "GOOSE_HOME=", warm_home[..], "\0GOOSE_NO_Z3_CACHE=1\0");
     var mut_base_ok: bool[>..] = [];
     mut_base_ok.resize(n, true);
     var mut_base_rc: i64[>..] = [];
@@ -997,18 +1001,27 @@ fn run_mutate_batch(gbin: const u8[:], spec_json: const u8[:], jobs: i64,
     for k in 0..n {
         let tf = csr::csr_get(m_tgt, k);
         let eff_t: const u8[:] = if tf.len > 0 { tf } else { csr::csr_get(m_file, k) };
+        let need_z3 = m_z3[k];
+        var norm_lib: u8[>..] = [];
+        let missing_lib_tgt = tf.len == 0 && normalize_rel_path(eff_t, norm_lib) &&
+                              (starts_with(norm_lib[..], "stdlib/") || starts_with(norm_lib[..], "packages/"));
         var bi: i64 = -1;
         for j in 0..csr::csr_len(base_tgts) {
-            if csr::csr_get(base_tgts, j) == eff_t { bi = j; break; }
+            if csr::csr_get(base_tgts, j) == eff_t && base_z3[j] == need_z3 { bi = j; break; }
         }
         if bi < 0 {
             bi = csr::csr_len(base_tgts);
             let _ = csr::csr_push(base_tgts, eff_t);
-            if eff_t.len == 0 || !file_exists(eff_t) {
+            base_z3.push(need_z3);
+            if eff_t.len == 0 || missing_lib_tgt || !file_exists(eff_t) {
                 base_ok.push(false);
                 base_rc.push(-1);
             } else {
-                let rb = proc::run([gbin, "run", "--cache", "--no-z3", eff_t], "", base_env[..], 60000);
+                let rb = if need_z3 {
+                    proc::run([gbin, "run", "--no-cache", eff_t], "", base_env[..], 60000)
+                } else {
+                    proc::run([gbin, "run", "--cache", "--no-z3", eff_t], "", base_env[..], 60000)
+                };
                 base_ok.push(rb.code == 0);
                 base_rc.push(rb.code);
             }
@@ -2311,7 +2324,138 @@ pure fn parse_readme_int_before(raw: const u8[:], suffix: const u8[:]) -> i64, b
     return parse_int(raw[s..pos]);
 }
 
-// `54A-0-META-SIGNAL`: Read-only `README.md` count/SHA drift check (0 file writes!).
+pure fn is_id_tok_byte(b: u8) -> bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_';
+}
+
+pure fn span_contains_bounded_id(span: const u8[:], id: const u8[:]) -> bool {
+    if id.len == 0 || span.len < id.len { return false; }
+    var off: i64 = 0;
+    while off + id.len <= span.len {
+        let h = find_bytes(span[off..], id);
+        if h < 0 { return false; }
+        let s = off + h;
+        let e = s + id.len;
+        let left_ok = s == 0 || !is_id_tok_byte(span[s - 1]);
+        let right_ok = e == span.len || !is_id_tok_byte(span[e]);
+        if left_ok && right_ok { return true; }
+        off = s + 1;
+    }
+    return false;
+}
+
+pure fn readme_strip_img_target(raw_t: const u8[:]) -> const u8[:] {
+    let s0 = trim(raw_t);
+    let s1 = if s0.len >= 2 && s0[0] == '<' && s0[s0.len - 1] == '>' { trim(s0[1..s0.len - 1]) } else { s0 };
+    // Drop optional Markdown title `"..."`, `?query`, or `#fragment`.
+    for i in 0..s1.len {
+        if s1[i] == ' ' || s1[i] == '\t' || s1[i] == '?' || s1[i] == '#' {
+            return s1[..i];
+        }
+    }
+    return s1;
+}
+
+pure fn readme_is_external_url(p: const u8[:]) -> bool {
+    return p.len == 0 || starts_with(p, "http://") || starts_with(p, "https://") ||
+           starts_with(p, "data:") || starts_with(p, "#") || starts_with(p, "//");
+}
+
+pure fn readme_has_dotdot(p: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i < p.len {
+        let at_start = i == 0 || p[i - 1] == '/' || p[i - 1] == '\\';
+        if at_start && i + 2 <= p.len && p[i] == '.' && p[i + 1] == '.' {
+            if i + 2 == p.len || p[i + 2] == '/' || p[i + 2] == '\\' { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pure fn ascii_lower_byte(b: u8) -> u8 {
+    return if b >= 'A' && b <= 'Z' { b + 32 } else { b };
+}
+
+pure fn find_img_open_ci(line: const u8[:], start: i64) -> i64 {
+    var i = start;
+    while i + 4 <= line.len {
+        if line[i] == '<' && ascii_lower_byte(line[i + 1]) == 'i' &&
+           ascii_lower_byte(line[i + 2]) == 'm' && ascii_lower_byte(line[i + 3]) == 'g' {
+            if i + 4 == line.len || line[i + 4] == ' ' || line[i + 4] == '\t' ||
+               line[i + 4] == '/' || line[i + 4] == '>' {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pure fn extract_html_img_src(tag: const u8[:]) -> const u8[:], bool {
+    var i: i64 = 4;
+    while i + 5 <= tag.len {
+        let prev = tag[i - 1];
+        if (prev == ' ' || prev == '\t' || prev == '\r' || prev == '\n') &&
+           ascii_lower_byte(tag[i]) == 's' && ascii_lower_byte(tag[i + 1]) == 'r' &&
+           ascii_lower_byte(tag[i + 2]) == 'c' {
+            var j = i + 3;
+            while j < tag.len && (tag[j] == ' ' || tag[j] == '\t') { j += 1; }
+            if j < tag.len && tag[j] == '=' {
+                j += 1;
+                while j < tag.len && (tag[j] == ' ' || tag[j] == '\t') { j += 1; }
+                if j < tag.len && (tag[j] == '"' || tag[j] == '\'') {
+                    let q = tag[j];
+                    let vs = j + 1;
+                    let ve = find_byte(tag[vs..], q);
+                    if ve >= 0 { return tag[vs..vs + ve], true; }
+                }
+            }
+        }
+        i += 1;
+    }
+    return "", false;
+}
+
+fn check_readme_local_img(root: const u8[:], raw_t: const u8[:], drifts: i64&, report_out: u8[>..]&) {
+    let p = readme_strip_img_target(raw_t);
+    if readme_is_external_url(p) { return; }
+    if readme_has_dotdot(p) {
+        drifts += 1;
+        format(report_out, "README_DRIFT broken_img path=", p, " (traversal)\n");
+        return;
+    }
+    var full: u8[>..] = [];
+    fs::join(full, root, p);
+    if !file_exists(full[..]) {
+        drifts += 1;
+        format(report_out, "README_DRIFT broken_img path=", p, "\n");
+    }
+}
+
+pure fn find_planned_span_start(line: const u8[:], start: i64) -> i64 {
+    if find_bytes(line, "Status Legend") >= 0 { return -1; }
+    let markers: (const u8[:])[4] = ["Planned", "Contracted", "CONTRACTED", "Not Yet Implemented"];
+    var best: i64 = -1;
+    for m in markers {
+        var off = start;
+        while off < line.len {
+            let h = find_bytes(line[off..], m);
+            if h < 0 { break; }
+            let pos = off + h;
+            // Ignore `#Planned` anchor fragments, NOT whole lines that happen to contain unrelated `(#...)` links!
+            if pos == 0 || line[pos - 1] != '#' {
+                if best < 0 || pos < best { best = pos; }
+                break;
+            }
+            off = pos + 1;
+        }
+    }
+    return best;
+}
+
+// `54A-0-META-SIGNAL` + `54A-README-VISUAL-SHOWCASE`: Read-only `README.md` hygiene, asset-cap,
+// broken-image, status-contradiction, and count/SHA drift gate (0 file writes!).
 fn check_readme_drift(root: const u8[:], report_out: u8[>..]&) -> i64 {
     report_out.clear();
     var rpath: u8[>..] = [];
@@ -2322,8 +2466,14 @@ fn check_readme_drift(root: const u8[:], report_out: u8[>..]&) -> i64 {
         return 1;
     }
     var drifts: i64 = 0;
+    // 0. `54A-README-VISUAL-SHOWCASE`: Fail-closed README size diet (`<= 24 KiB`).
+    if raw.len > 24576 {
+        drifts += 1;
+        format(report_out, "README_DRIFT readme_bloat bytes=", raw.len, " limit=24576\n");
+    }
     // 1. Live SDLC `DONE` count vs ALL `README.md` `<N> DONE` markers (strict 0-write load, fail-closed on corrupt ledger!).
     var st = gfork_mem::SdlcState {};
+    var merged_reqs: i64[>..] = [];
     var sdlc_f: u8[>..] = [];
     fs::join(sdlc_f, root, ".gfork/sdlc.jsonl");
     if file_exists(sdlc_f[..]) {
@@ -2331,6 +2481,12 @@ fn check_readme_drift(root: const u8[:], report_out: u8[>..]&) -> i64 {
             drifts += 1;
             report_out.append("README_DRIFT corrupt_sdlc_ledger\n");
         } else {
+            for ei in 0..st.entities.len {
+                let e = st.entities[ei];
+                if gfork_mem::sdlc_str(st, e.kind) == "REQ" && gfork_mem::sdlc_str(st, e.status) == "MERGED" {
+                    if gfork_mem::sdlc_str(st, e.id).len >= 4 { merged_reqs.push(ei); }
+                }
+            }
             let cnt = gfork_mem::sdlc_count_entities(st);
             var scan_d: i64 = 0;
             var found_d: i64 = 0;
@@ -2410,6 +2566,84 @@ fn check_readme_drift(root: const u8[:], report_out: u8[>..]&) -> i64 {
             }
         }
     }
+    // 5. `54A-README-VISUAL-SHOWCASE`: Fail-closed asset cap (`docs/assets/*` <= 524288 B / 512 KiB).
+    var adir: u8[>..] = [];
+    fs::join(adir, root, "docs/assets");
+    if is_dir(adir[..]) {
+        var afiles: u8[>..] = [];
+        if !fs::walk_dir(adir[..], afiles) {
+            drifts += 1;
+            report_out.append("README_DRIFT asset_walk_failed dir=docs/assets\n");
+        } else {
+            each_line(afiles[..]) { fp =>
+                if fp.len > 0 {
+                    let fi, ok_st = stat(fp);
+                    if !ok_st {
+                        drifts += 1;
+                        format(report_out, "README_DRIFT asset_stat_failed file=", fs::base(fp), "\n");
+                    } else if fi.is_file && fi.size > 524288 {
+                        drifts += 1;
+                        format(report_out, "README_DRIFT asset_bloat file=", fs::base(fp), " bytes=", fi.size, " limit=524288\n");
+                    }
+                }
+            };
+        }
+    }
+    // 6. `54A-README-VISUAL-SHOWCASE`: Broken local image links & `MERGED`-in-`Planned` contradiction scan.
+    var in_fence = false;
+    var in_snap = false;
+    each_line(raw[..]) { line =>
+        let lt = trim(line);
+        if starts_with(lt, "```") { in_fence = !in_fence; }
+        else if find_bytes(line, "<!-- gfork:live-snapshot:start -->") >= 0 { in_snap = true; }
+        else if find_bytes(line, "<!-- gfork:live-snapshot:end -->") >= 0 { in_snap = false; }
+        else if !in_fence {
+            // 6a. HTML `<img ... src="...">` / `<IMG ... src='...'>` (word-boundary `src=`, ignores `data-src=`).
+            var p: i64 = 0;
+            while p < line.len {
+                let ih = find_img_open_ci(line, p);
+                if ih < 0 { break; }
+                let gt = find_byte(line[ih..], '>');
+                if gt < 0 { break; }
+                let src_v, ok_src = extract_html_img_src(line[ih..ih + gt]);
+                if ok_src { check_readme_local_img(root, src_v, drifts, report_out); }
+                p = ih + gt + 1;
+            }
+            // 6b. Markdown `![alt](path)`
+            p = 0;
+            while p < line.len {
+                let mh = find_bytes(line[p..], "![");
+                if mh < 0 { break; }
+                let rb = find_bytes(line[p + mh + 2..], "](");
+                if rb < 0 { break; }
+                let ps = p + mh + 2 + rb + 2;
+                let rp = find_byte(line[ps..], ')');
+                if rp < 0 { break; }
+                check_readme_local_img(root, line[ps..ps + rp], drifts, report_out);
+                p = ps + rp + 1;
+            }
+            // 7. `MERGED` ticket IDs MUST NOT appear inside `Planned`/`Contracted` spans (loops across multi-span lines!).
+            if merged_reqs.len > 0 && !in_snap {
+                var pos: i64 = 0;
+                while pos < line.len {
+                    let sp = find_planned_span_start(line, pos);
+                    if sp < 0 { break; }
+                    let live_cut = find_bytes(line[sp..], "✅ Live");
+                    let end_p = if live_cut >= 0 { sp + live_cut } else { line.len };
+                    let span = line[sp..end_p];
+                    for mi in 0..merged_reqs.len {
+                        let eid = gfork_mem::sdlc_str(st, st.entities[merged_reqs[mi]].id);
+                        if span_contains_bounded_id(span, eid) {
+                            drifts += 1;
+                            format(report_out, "README_DRIFT status_contradiction id=", eid, "\n");
+                        }
+                    }
+                    if live_cut < 0 { break; }
+                    pos = end_p + 1;
+                }
+            }
+        }
+    };
     return drifts;
 }
 

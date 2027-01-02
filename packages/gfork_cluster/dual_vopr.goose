@@ -6,7 +6,7 @@
 //     + real OS process lifecycle checks (`proc::spawn` / `kill` on native targets)!
 namespace dual_vopr;
 
-import std, sim, tcp, proc;
+import std, os, sim, tcp, proc;
 
 struct ChaosConfig {
     seed:        u64 = 1,
@@ -244,6 +244,11 @@ fn real_env_set_child(e: RealOsEnv&, exe: const u8[:], arg1: const u8[:] = "", a
 // Executes one real OS `proc::spawn` + `proc::kill_tree` (`SIGKILL` / Win32 JobObject terminate) crash cycle!
 fn real_env_spawn_and_kill(e: RealOsEnv&) -> bool {
     if e.restart_exe.len == 0 { return false; }
+    // On POSIX, `fork()` succeeds before child `execvp()` fails with ENOENT; fail closed on missing explicit paths.
+    if (find_byte(e.restart_exe[..], '/') >= 0 || find_byte(e.restart_exe[..], '\\') >= 0) &&
+       !file_exists(e.restart_exe[..]) {
+        return false;
+    }
     var ok = false;
     if e.restart_arg2.len > 0 {
         let av: (const u8[:])[3] = [e.restart_exe[..], e.restart_arg1[..], e.restart_arg2[..]];
@@ -263,6 +268,32 @@ fn real_env_spawn_and_kill(e: RealOsEnv&) -> bool {
     }
     if ok { e.real_kills += 1; }
     return ok;
+}
+
+// Stage 54B (`54B-PROGRESS-LOCKDEP-ROLLUP`): Mid-upgrade real OS `SIGKILL` + TCP socket reset/reconnect!
+// Fail-closed by default (`require_kill = true`): requires a configured child exe and executes a real
+// `proc::spawn` + `proc::kill_tree`, then drops unread TCP bytes by closing the active loopback socket
+// pair and re-accepts a clean connection on `e.listen_fd`/`e.port`.
+fn real_env_kill_and_reconnect(e: RealOsEnv&, require_kill: bool = true) -> bool {
+    if e.listen_fd < 0 || e.port <= 0 { return false; }
+    if require_kill || e.restart_exe.len > 0 {
+        if !real_env_spawn_and_kill(e) { return false; }
+    }
+    if e.client_fd >= 0 { let _ = tcp::close(e.client_fd); e.client_fd = -1; }
+    if e.server_fd >= 0 { let _ = tcp::close(e.server_fd); e.server_fd = -1; }
+    e.rx_buf.clear();
+    e.rx_off = 0;
+    let cfd, ok_c = tcp::connect("127.0.0.1", e.port, 2000);
+    if !ok_c { return false; }
+    let sfd, ok_a = tcp::accept(e.listen_fd, 2000);
+    if !ok_a {
+        let _ = tcp::close(cfd);
+        return false;
+    }
+    e.client_fd = cfd;
+    e.server_fd = sfd;
+    e.restarts_cnt += 1;
+    return true;
 }
 
 fn env_maybe_restart(e: RealOsEnv&) -> bool {

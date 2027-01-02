@@ -9,7 +9,7 @@
 //      fused 8-group Filter+GroupBy, SMEM-DFA multi-pattern filter + `warp_ballot`/`popcount_u32`
 //      sparse compaction, warp-32 `warp_shfl_xor` bitonic sort, & `SharedTile<u32, 256>` bitonic sort
 //   5. Zero-OLTP-Tax Async WAL -> `GforkColumns` CDC (`WalCdcTailer`)
-import std, test, gpu, gpu_col, sort_simd, gfork_columns, gfork_core, storage_sim, sim, binary;
+import std, test, gpu, gpu_hybrid, sort_simd, gfork_columns, gfork_core, storage_sim, sim, binary;
 
 // Non-multiple-of-32 kernel using warp_ballot (verifies hardcoded `% 32` check removed in par.h!).
 #gpu::kernel(16)
@@ -34,24 +34,24 @@ fn k_glsl_select_pop(src: const u32[:], out: u32[:]) {
 }
 
 fn test_ptx_and_glsl_codegen(s: test::Suite&) {
-    let ptx_sum = gpu_ptx(gpu_col::k_fused_filter_sum_u32);
+    let ptx_sum = gpu_ptx(gpu_hybrid::k_fused_filter_sum_u32);
     test::check(s, "ptx_fused_sum_has_selp",
                 find_bytes(ptx_sum, "selp.b64") >= 0 && find_bytes(ptx_sum, "selp.b32") >= 0 &&
                 find_bytes(ptx_sum, "bar.sync 0") >= 0);
 
-    let ptx_gb8 = gpu_ptx(gpu_col::k_fused_filter_groupby8_u32);
+    let ptx_gb8 = gpu_ptx(gpu_hybrid::k_fused_filter_groupby8_u32);
     test::check(s, "ptx_groupby8_40args_compiles",
                 find_bytes(ptx_gb8, "selp.b64") >= 0 && find_bytes(ptx_gb8, "selp.b32") >= 0);
 
-    let ptx_dfa = gpu_ptx(gpu_col::k_smem_dfa_filter);
+    let ptx_dfa = gpu_ptx(gpu_hybrid::k_smem_dfa_filter);
     test::check(s, "ptx_smem_dfa_has_ballot_popc",
                 find_bytes(ptx_dfa, "vote.sync.ballot.b32") >= 0 && find_bytes(ptx_dfa, "popc.b32") >= 0);
 
-    let ptx_wsort = gpu_ptx(gpu_col::k_warp_sort32_u32);
+    let ptx_wsort = gpu_ptx(gpu_hybrid::k_warp_sort32_u32);
     test::check(s, "ptx_warp_sort32_has_shfl_bfly_selp",
                 find_bytes(ptx_wsort, "shfl.sync.bfly.b32") >= 0 && find_bytes(ptx_wsort, "selp.b32") >= 0);
 
-    let ptx_tsort = gpu_ptx(gpu_col::k_tile_sort256_u32);
+    let ptx_tsort = gpu_ptx(gpu_hybrid::k_tile_sort256_u32);
     test::check(s, "ptx_tile_sort256_has_selp_bar",
                 find_bytes(ptx_tsort, "selp.b32") >= 0 && find_bytes(ptx_tsort, "bar.sync 0") >= 0);
 
@@ -74,7 +74,7 @@ fn test_cpu_emu_and_host_view(s: test::Suite&) {
                 ok && gpu::backend(ctx) == gpu::Backend.CpuEmu &&
                 gpu::memory_tier(ctx) == gpu::MemoryTier.UnifiedCoherent);
 
-    let ptx_sum = gpu_ptx(gpu_col::k_fused_filter_sum_u32);
+    let ptx_sum = gpu_ptx(gpu_hybrid::k_fused_filter_sum_u32);
     let k, kok = gpu::load_ptx(ctx, ptx_sum, "k_fused_filter_sum_u32");
     test::check(s, "cpu_emu_load_ptx_validates", kok);
 
@@ -125,28 +125,28 @@ fn test_cpu_emu_and_host_view(s: test::Suite&) {
         vals[i] = (100000000 + i * 3) as! u32; // tests u64 sum > 2^32 on CpuEmu too!
         if mets[i] > 50.0 { exp_s += vals[i]; exp_c += 1; }
     }
-    let cache, _, cok = gpu_col::cache_upload(ctx, grps[..], mets[..], vals[..], 42);
-    let gs, gc, _ = gpu_col::run_filter_sum_u32(ctx, k, cache, 50.0);
+    let cache, _, cok = gpu_hybrid::cache_upload(ctx, grps[..], mets[..], vals[..], 42);
+    let gs, gc, _ = gpu_hybrid::run_filter_sum_u32(ctx, k, cache, 50.0);
     test::check(s, "cpu_emu_gpu_col_filter_sum", cok && gs == exp_s && gc == exp_c && gs > 4294967295);
-    gpu_col::cache_free(cache);
+    gpu_hybrid::cache_free(cache);
     gpu::unload(k);
     gpu::close(ctx);
 
     // SmemDfa negative & edge cases (empty pattern, >7 distinct bytes, >32 states, overlapping, empty string)
     let p_empty: const u8[:][1] = [""];
-    let _, ok_emp = gpu_col::build_multi_literal_dfa(p_empty[..]);
+    let _, ok_emp = gpu_hybrid::build_multi_literal_dfa(p_empty[..]);
     let p_cls8: const u8[:][1] = ["abcdefgh"];
-    let _, ok_c8 = gpu_col::build_multi_literal_dfa(p_cls8[..]);
+    let _, ok_c8 = gpu_hybrid::build_multi_literal_dfa(p_cls8[..]);
     let p_ov: const u8[:][2] = ["aba", "ba"];
-    let dfa_ov, ok_ov = gpu_col::build_multi_literal_dfa(p_ov[..]);
+    let dfa_ov, ok_ov = gpu_hybrid::build_multi_literal_dfa(p_ov[..]);
     let p_long: const u8[:][1] = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]; // 32 'a's -> 33 states > 32
-    let _, ok_st33 = gpu_col::build_multi_literal_dfa(p_long[..]);
+    let _, ok_st33 = gpu_hybrid::build_multi_literal_dfa(p_long[..]);
     test::check(s, "smem_dfa_edge_cases",
                 !ok_emp && !ok_c8 && !ok_st33 && ok_ov &&
-                !gpu_col::smem_dfa_match_cpu(dfa_ov, "") &&
-                gpu_col::smem_dfa_match_cpu(dfa_ov, "ba") &&
-                gpu_col::smem_dfa_match_cpu(dfa_ov, "xxabaxx") &&
-                !gpu_col::smem_dfa_match_cpu(dfa_ov, "ab"));
+                !gpu_hybrid::smem_dfa_match_cpu(dfa_ov, "") &&
+                gpu_hybrid::smem_dfa_match_cpu(dfa_ov, "ba") &&
+                gpu_hybrid::smem_dfa_match_cpu(dfa_ov, "xxabaxx") &&
+                !gpu_hybrid::smem_dfa_match_cpu(dfa_ov, "ab"));
 }
 
 fn test_live_cuda_gpu_col(s: test::Suite&) {
@@ -206,17 +206,17 @@ fn test_live_cuda_gpu_col(s: test::Suite&) {
             exp_gc[g] += 1;
         }
     }
-    let cache, _, cok = gpu_col::cache_upload(ctx, grps[..], mets[..], vals[..], 99);
+    let cache, _, cok = gpu_hybrid::cache_upload(ctx, grps[..], mets[..], vals[..], 99);
     test::check(s, "cuda_gpu_col_cache_upload", cok);
 
-    let k_fsum, ok_ks = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_fused_filter_sum_u32), "k_fused_filter_sum_u32");
-    let gs, gc, _ = gpu_col::run_filter_sum_u32(ctx, k_fsum, cache, 50.0);
+    let k_fsum, ok_ks = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_fused_filter_sum_u32), "k_fused_filter_sum_u32");
+    let gs, gc, _ = gpu_hybrid::run_filter_sum_u32(ctx, k_fsum, cache, 50.0);
     test::check(s, "cuda_fused_filter_sum_exact", ok_ks && gs == exp_sum && gc == exp_cnt && gs > 4294967295);
     gpu::unload(k_fsum);
 
     // 2-pass filter_project + `@monoid(0)` gpu_reduce_ptx (small values so u32 monoid doesn't wrap)
-    let k_proj, ok_kp = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_filter_project_u32), "k_filter_project_u32");
-    let k_red, ok_kr = gpu::load_ptx(ctx, gpu_reduce_ptx(gpu_col::col_add_u32), "reduce_col_add_u32");
+    let k_proj, ok_kp = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_filter_project_u32), "k_filter_project_u32");
+    let k_red, ok_kr = gpu::load_ptx(ctx, gpu_reduce_ptx(gpu_hybrid::col_add_u32), "reduce_col_add_u32");
     let M: i64 = 16384;
     var m_vals: u32[>..] = [];
     m_vals.resize(M, 0);
@@ -246,7 +246,7 @@ fn test_live_cuda_gpu_col(s: test::Suite&) {
     gpu::unload(k_red);
 
     // 3. Fused 8-Group 64-bit Filter+GroupBy (40 PTX launch args > 32, nb=64 < 256 tests dynamic grid stride!)
-    let k_gb8, ok_gb8 = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_fused_filter_groupby8_u32), "k_fused_filter_groupby8_u32");
+    let k_gb8, ok_gb8 = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_fused_filter_groupby8_u32), "k_fused_filter_groupby8_u32");
     let nb: u32 = 64; // intentionally < 256 while N=70001 > 65536 -> verifies dynamic grid stride!
     let ds0, ok_ds0 = gpu::alloc<u64>(ctx, 64); let ds1, ok_ds1 = gpu::alloc<u64>(ctx, 64);
     let ds2, ok_ds2 = gpu::alloc<u64>(ctx, 64); let ds3, ok_ds3 = gpu::alloc<u64>(ctx, 64);
@@ -309,11 +309,11 @@ fn test_live_cuda_gpu_col(s: test::Suite&) {
     gpu::free<u32>(dc0); gpu::free<u32>(dc1); gpu::free<u32>(dc2); gpu::free<u32>(dc3);
     gpu::free<u32>(dc4); gpu::free<u32>(dc5); gpu::free<u32>(dc6); gpu::free<u32>(dc7);
     gpu::unload(k_gb8);
-    gpu_col::cache_free(cache);
+    gpu_hybrid::cache_free(cache);
 
     // 4. Zero-divergence SMEM-DFA multi-pattern string filter + warp_ballot/popcount_u32 compaction
     let pats: const u8[:][2] = ["err", "warn"];
-    let dfa, dok = gpu_col::build_multi_literal_dfa(pats[..]);
+    let dfa, dok = gpu_hybrid::build_multi_literal_dfa(pats[..]);
     test::check(s, "smem_dfa_build_ok", dok);
     let NS: i64 = 1024;
     var s_offs: u32[>..] = [0];
@@ -324,7 +324,7 @@ fn test_live_cuda_gpu_col(s: test::Suite&) {
         let sv = samples[i % 6];
         for b in sv { s_data.push(b); }
         s_offs.push(s_data.len as! u32);
-        if gpu_col::smem_dfa_match_cpu(dfa, sv) { cpu_hits.push(i as! u32); }
+        if gpu_hybrid::smem_dfa_match_cpu(dfa, sv) { cpu_hits.push(i as! u32); }
     }
     let d_cls, ok_d0 = gpu::alloc<u32>(ctx, 256);
     let d_dfa, ok_d1 = gpu::alloc<u32>(ctx, 256);
@@ -340,7 +340,7 @@ fn test_live_cuda_gpu_col(s: test::Suite&) {
     gpu::upload_slice<u8>(ctx, d_sd, s_data[..]);
     gpu::memset_u32<u32>(ctx, d_cnt, 0);
     gpu::memset_u32<u32>(ctx, d_wpop, 0);
-    let k_dfa, ok_kd = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_smem_dfa_filter), "k_smem_dfa_filter");
+    let k_dfa, ok_kd = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_smem_dfa_filter), "k_smem_dfa_filter");
     let dargs: u64[16] = [
         gpu::arg_u32(NS as! u32), dfa.accept_mask,
         gpu::buf_ptr<u32>(d_cls),  256,
@@ -388,8 +388,8 @@ fn test_live_cuda_gpu_col(s: test::Suite&) {
     let d_st,  ok_s2 = gpu::alloc<u32>(ctx, SN);
     assert(ok_s0 && ok_s1 && ok_s2);
     gpu::upload_slice<u32>(ctx, d_sin, s_in[..]);
-    let k_ws, ok_ws = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_warp_sort32_u32), "k_warp_sort32_u32");
-    let k_ts, ok_ts = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_tile_sort256_u32), "k_tile_sort256_u32");
+    let k_ws, ok_ws = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_warp_sort32_u32), "k_warp_sort32_u32");
+    let k_ts, ok_ts = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_tile_sort256_u32), "k_tile_sort256_u32");
     let wargs: u64[5] = [gpu::arg_u32(SN as! u32), gpu::buf_ptr<u32>(d_sin), SN as! u64, gpu::buf_ptr<u32>(d_sw), SN as! u64];
     let targs: u64[5] = [gpu::arg_u32(SN as! u32), gpu::buf_ptr<u32>(d_sin), SN as! u64, gpu::buf_ptr<u32>(d_st), SN as! u64];
     var spass = gpu::begin_compute(ctx);
@@ -435,9 +435,9 @@ fn test_async_wal_cdc(s: test::Suite&) {
     test::check(s, "cdc_core_open", ok_o);
 
     var tbl = gfork_columns::Table {};
-    gpu_col::cdc_init_table(tbl);
+    gpu_hybrid::cdc_init_table(tbl);
     // Filter strictly to table_id == 1 (1 << 1 == 2) so writes to table_id == 2 are ignored!
-    var tailer = gpu_col::WalCdcTailer { sub: gfork_core::sub_new(64, 2, 0) };
+    var tailer = gpu_hybrid::WalCdcTailer { sub: gfork_core::sub_new(64, 2, 0) };
 
     var key: u8[8] = ['r', 'o', 'w', '_', '0', '0', '0', '0'];
     var val: u8[>..] = [];
@@ -456,7 +456,7 @@ fn test_async_wal_cdc(s: test::Suite&) {
             let grp = (rid & 7) as! u32;
             let met: f32 = (rid % 100);
             let fv: f64 = (rid % 50) * 1.5;
-            gpu_col::cdc_encode_row(grp, met, fv, val);
+            gpu_hybrid::cdc_encode_row(grp, met, fv, val);
             let _ = gfork_core::enqueue_put(core, 0, 1, key[..], val[..], (rid + 1) as! u64);
             if fv > 30.0 { exp_sum += fv; exp_cnt += 1; }
         }
@@ -468,7 +468,7 @@ fn test_async_wal_cdc(s: test::Suite&) {
         }
         let cr = gfork_core::commit_batch(core, dev, sm);
         if !cr.ok { all_committed = false; }
-        let _ = gpu_col::cdc_poll(core, tailer, tbl, false);
+        let _ = gpu_hybrid::cdc_poll(core, tailer, tbl, false);
         if batch == 40 {
             gfork_core::freeze_warm(core);
             let fl_ok = gfork_core::flush_cold(core, dev, sm);
@@ -476,7 +476,7 @@ fn test_async_wal_cdc(s: test::Suite&) {
             if !fl_ok || !rot_ok { all_committed = false; }
         }
     }
-    let _ = gpu_col::cdc_poll(core, tailer, tbl, true);
+    let _ = gpu_hybrid::cdc_poll(core, tailer, tbl, true);
     let psum, pcnt = gfork_columns::par_filter_sum_f64(tbl, 2, 30.0, 2);
     test::check(s, "cdc_wal_to_gfork_columns_exact",
                 all_committed && tbl.rg_rows.len == 2 &&
@@ -485,20 +485,194 @@ fn test_async_wal_cdc(s: test::Suite&) {
                 pcnt == exp_cnt && abs(psum - exp_sum) < 1e-6);
 
     // NeedResync + cdc_resync recovery check (pre-staged unflushed rows must be dropped on cdc_resync!)
-    var laggard = gpu_col::WalCdcTailer { sub: gfork_core::sub_new(64, 2, 0) };
+    var laggard = gpu_hybrid::WalCdcTailer { sub: gfork_core::sub_new(64, 2, 0) };
     laggard.st_grp.push(7); laggard.st_met.push(1.0); laggard.st_val.push(99.0);
     var lag_tbl = gfork_columns::Table {};
-    gpu_col::cdc_init_table(lag_tbl);
-    let lag_a = gpu_col::cdc_poll(core, laggard, lag_tbl, false);
+    gpu_hybrid::cdc_init_table(lag_tbl);
+    let lag_a = gpu_hybrid::cdc_poll(core, laggard, lag_tbl, false);
     let saw_resync = lag_a == 0 && laggard.resyncs == 1;
-    gpu_col::cdc_resync(core, laggard, core.bounds.tail);
+    gpu_hybrid::cdc_resync(core, laggard, core.bounds.tail);
     let staged_cleared = laggard.st_grp.len == 0 && laggard.st_met.len == 0 && laggard.st_val.len == 0;
-    gpu_col::cdc_encode_row(3, 99.0, 42.0, val);
+    gpu_hybrid::cdc_encode_row(3, 99.0, 42.0, val);
     let _ = gfork_core::enqueue_put(core, 0, 1, "post_rs0", val[..], 99999);
     let cr2 = gfork_core::commit_batch(core, dev, sm);
-    let lag_b = gpu_col::cdc_poll(core, laggard, lag_tbl, true);
+    let lag_b = gpu_hybrid::cdc_poll(core, laggard, lag_tbl, true);
     test::check(s, "cdc_rotate_and_resync_recovery",
                 saw_resync && staged_cleared && cr2.ok && lag_b == 1 && lag_tbl.total_rows == 1);
+}
+
+fn run_packed_on_ctx(s: test::Suite&, ctx: const gpu::DeviceContext&,
+                     emu_ctx: const gpu::DeviceContext&, tag: const u8[:]) {
+    let dummy4: u32[4] = [1, 2, 3, 4];
+
+    // Verify `upload_shared_uma_or_dma` picks UMA HostView iff non-Discrete + shared (0 leak!)
+    let ubuf, ubok = gpu::alloc_shared<u32>(ctx, 32);
+    let exp_uma = gpu::memory_tier(ctx) != gpu::MemoryTier.Discrete && gpu::buf_is_shared<u32>(ubuf);
+    let src32: u32[32] = [7; 32];
+    let ubuf2, used_uma = gpu_hybrid::upload_shared_uma_or_dma<u32>(ctx, ubuf, src32[..]);
+    var rb32: u32[32] = [0; 32];
+    gpu::readback_u32s(ctx, ubuf2, rb32[..]);
+    gpu::free<u32>(ubuf2);
+    var uma_ok = ubok && used_uma == exp_uma;
+    for i in 0..32 { if rb32[i] != 7 { uma_ok = false; } }
+    test::check(s, str(tag, "_uma_hostview_or_dma_upload")[..], uma_ok);
+
+    // Warp-aligned bitpacked upload across power-of-2 & non-power-of-2 bitwidths `[1,3,4,5,7,8,13,16,31,32]`
+    // on non-multiple-of-32/1024 tail (`N = 10003`) + `thresh = 0` tail mask + oversized buffer + `u64` > 2^32!
+    let N: i64 = 10003;
+    let bws: u32[10] = [1, 3, 4, 5, 7, 8, 13, 16, 31, 32];
+    let k_wp, ok_kwp = gpu_hybrid::load_warp_bitpacked_filter_sum_kernel(ctx);
+    defer gpu::unload(k_wp);
+    var wp_all_ok = true;
+    var saw_u64_carry_wp = false;
+    var vals: u32[>..] = [];
+    var packed: u32[>..] = [];
+    for bw in bws {
+        let mask: u32 = if bw >= 32 { 0xFFFFFFFF } else { (1 << bw) - 1 };
+        vals.clear(); vals.resize(N, 0);
+        var exp_s0: u64 = 0; var exp_h0: u64 = 0;
+        var exp_st: u64 = 0; var exp_ht: u64 = 0;
+        let thr: u32 = if bw == 1 { 1 } else { mask / 2 };
+        for i in 0..N {
+            let v: u32 = if bw >= 31 {
+                ((10000000 + (i * 131)) as! u32) & mask
+            } else {
+                (((i * 2654435761) >> 16) as! u32) & mask
+            };
+            vals[i] = v;
+            exp_s0 += v; exp_h0 += 1;
+            if v >= thr { exp_st += v; exp_ht += 1; }
+        }
+        if bw == 32 && exp_s0 > 4294967295 { saw_u64_carry_wp = true; }
+        if !gpu_hybrid::pack_warp_aligned_u32(vals[..], bw, packed) { wp_all_ok = false; break; }
+        // Truncated `packed.len` fails closed on both CPU and GPU!
+        let _, _, ok_tr_c = gpu_hybrid::cpu_warp_bitpacked_filter_sum_u32(packed[..packed.len - 1], N, bw, thr);
+        let _, _, _, ok_tr_g = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k_wp, packed[..packed.len - 1], N, bw, thr);
+        if ok_tr_c || ok_tr_g { wp_all_ok = false; break; }
+
+        // Tail-mask check (`thresh = 0`): hits MUST equal exact `N`, NOT `n_tiles * 32 * vpw`!
+        let es0, eh0, _, ok_e0 = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32(emu_ctx, packed[..], N, bw, 0);
+        let gs0, gh0, _, ok_g0 = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k_wp, packed[..], N, bw, 0);
+        if !ok_e0 || !ok_g0 || es0 != exp_s0 || eh0 != exp_h0 || gs0 != exp_s0 || gh0 != exp_h0 {
+            wp_all_ok = false; break;
+        }
+        // Threshold filter parity + oversized `packed` (trailing non-zero words beyond `req` ignored cleanly)!
+        packed.push(0xDEADBEEF);
+        packed.push(0xFFFFFFFF);
+        let est, eht, _, ok_et = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32(emu_ctx, packed[..], N, bw, thr);
+        let gst, ght, _, ok_gt = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k_wp, packed[..], N, bw, thr);
+        if !ok_et || !ok_gt || est != exp_st || eht != exp_ht || gst != exp_st || ght != exp_ht {
+            wp_all_ok = false; break;
+        }
+    }
+    // Per-thread 64-bit carry test (`N_c = 65600 > 256*8*32` -> warps iterate >= 2 tiles with values >= 0x90000000)!
+    let nc: i64 = 65600;
+    var c_vals: u32[>..] = [];
+    c_vals.resize(nc, 0);
+    var exp_cs: u64 = 0;
+    for i in 0..nc {
+        let v: u32 = (0x90000000 + (i & 65535)) as! u32;
+        c_vals[i] = v;
+        exp_cs += v;
+    }
+    var c_pk: u32[>..] = [];
+    let ok_cpk = gpu_hybrid::pack_warp_aligned_u32(c_vals[..], 32, c_pk);
+    let gcs, gch, _, ok_gc = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k_wp, c_pk[..], nc, 32, 0);
+    if !ok_cpk || !ok_gc || gcs != exp_cs || gch != (nc as! u64) { wp_all_ok = false; }
+
+    // Zero-row (`n_vals == 0`), negative (`n_vals == -1`), `bw == 0`, and `bw == 33` edge checks!
+    let z0s, z0h, _, ok_z0 = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k_wp, dummy4[..0], 0, 8, 0);
+    let _, _, _, ok_neg = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k_wp, dummy4[..], -1, 8, 0);
+    let _, _, _, ok_bw0 = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k_wp, dummy4[..], 1, 0, 0);
+    let _, _, _, ok_bw33 = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k_wp, dummy4[..], 1, 33, 0);
+    test::check(s, str(tag, "_warp_bitpacked_all_bw_tail_and_carry")[..],
+                wp_all_ok && saw_u64_carry_wp && ok_z0 && z0s == 0 && z0h == 0 && !ok_neg && !ok_bw0 && !ok_bw33 &&
+                (gpu::backend(ctx) == gpu::Backend.CpuEmu || ok_kwp));
+
+    // Hardened sequential `stream_bitpacked_filter_sum_u32_with_kernel` rejects truncated `packed.len`!
+    let k_bp, ok_kbp = gpu_hybrid::load_bitpacked_filter_sum_kernel(ctx);
+    defer gpu::unload(k_bp);
+    let one_w: u32[1] = [0x04030201];
+    let _, _, _, ok_bp_tr = gpu_hybrid::stream_bitpacked_filter_sum_u32_with_kernel(ctx, k_bp, one_w[..], 5, 8, 0);
+    let bps, bph, _, ok_bp_ok = gpu_hybrid::stream_bitpacked_filter_sum_u32_with_kernel(ctx, k_bp, one_w[..], 4, 8, 2);
+    test::check(s, str(tag, "_seq_bitpacked_truncated_reject")[..],
+                !ok_bp_tr && ok_bp_ok && bps == 9 && bph == 3 &&
+                (gpu::backend(ctx) == gpu::Backend.CpuEmu || ok_kbp));
+
+    // FastLanesDict `u8` 4x-compressed upload (`N = 10003` tail, per-thread `u64` carry > 2^32, oversized & fail-closed)!
+    var codes8: u8[>..] = [];
+    codes8.resize(N, 0);
+    let mask_all: u32[8] = [0xFFFFFFFF; 8];
+    let mask_even: u32[8] = [0x55555555; 8];
+    var dvals: u32[256] = [0; 256];
+    for c in 0..256 { dvals[c] = (0x50000000 + c * 13 + 7) as! u32; }
+    var exp_all_s: u64 = 0; var exp_all_h: u64 = 0;
+    var exp_ev_s:  u64 = 0; var exp_ev_h:  u64 = 0;
+    for i in 0..N {
+        let code = ((i * 37 + 11) & 255) as! u8;
+        codes8[i] = code;
+        exp_all_s += dvals[code]; exp_all_h += 1;
+        if (code & 1) == 0 { exp_ev_s += dvals[code]; exp_ev_h += 1; }
+    }
+    var fl_pk: u32[>..] = [];
+    gpu_hybrid::pack_u8_codes_to_u32(codes8[..], fl_pk);
+    let k_fl, ok_kfl = gpu_hybrid::load_fastlanes_dict_u8_kernel(ctx);
+    defer gpu::unload(k_fl);
+    let fas, fah, _, ok_fa = gpu_hybrid::stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx, k_fl, fl_pk[..], N, mask_all[..], dvals[..]);
+    fl_pk.push(0xFFFFFFFF); // oversized packed buffer check
+    let fes, feh, _, ok_fe = gpu_hybrid::stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx, k_fl, fl_pk[..], N, mask_even[..], dvals[..]);
+    let ees, eeh, _, ok_ee = gpu_hybrid::stream_fastlanes_dict_u8_filter_sum(emu_ctx, codes8[..], mask_even[..], dvals[..]);
+    let fz_s, fz_h, _, ok_fz = gpu_hybrid::stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx, k_fl, fl_pk[..0], 0, mask_even[..], dvals[..]);
+    let _, _, _, ok_fl_neg = gpu_hybrid::stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx, k_fl, fl_pk[..], -1, mask_even[..], dvals[..]);
+    let _, _, _, ok_fl_tr = gpu_hybrid::stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx, k_fl, fl_pk[..fl_pk.len - 2], N, mask_even[..], dvals[..]);
+    let _, _, _, ok_fl_mk = gpu_hybrid::stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx, k_fl, fl_pk[..], N, mask_even[..7], dvals[..]);
+    let _, _, _, ok_fl_dv = gpu_hybrid::stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx, k_fl, fl_pk[..], N, mask_even[..], dvals[..255]);
+    test::check(s, str(tag, "_fastlanes_dict_u8_4x_tail_and_carry")[..],
+                ok_fa && ok_fe && ok_ee && ok_fz && fz_s == 0 && fz_h == 0 &&
+                !ok_fl_neg && !ok_fl_tr && !ok_fl_mk && !ok_fl_dv &&
+                fas == exp_all_s && fah == exp_all_h && fas > 4294967295 &&
+                fes == exp_ev_s && feh == exp_ev_h &&
+                ees == exp_ev_s && eeh == exp_ev_h &&
+                (gpu::backend(ctx) == gpu::Backend.CpuEmu || ok_kfl));
+}
+
+fn test_packed_upload_and_uma_hostview(s: test::Suite&) {
+    // 1. Fail-closed validation (bw=0 div0, bw=33, negative n_vals)
+    var bad_pk: u32[>..] = [];
+    let dummy4: u32[4] = [1, 2, 3, 4];
+    test::check(s, "warp_pack_rejects_bw0_and_bw33",
+                !gpu_hybrid::pack_warp_aligned_u32(dummy4[..], 0, bad_pk) &&
+                !gpu_hybrid::pack_warp_aligned_u32(dummy4[..], 33, bad_pk) &&
+                gpu_hybrid::bitpacked_required_words(10, 0) < 0 &&
+                gpu_hybrid::bitpacked_required_words(10, 33) < 0 &&
+                gpu_hybrid::bitpacked_required_words(-1, 8) < 0 &&
+                gpu_hybrid::warp_bitpacked_required_words(10, 0) < 0 &&
+                gpu_hybrid::warp_bitpacked_required_words(10, 33) < 0 &&
+                gpu_hybrid::warp_bitpacked_required_words(-1, 8) < 0);
+
+    // 2. Unconditional CpuEmu (UnifiedCoherent UMA HostView<T> path — passes on 0-GPU headless CI!)
+    let emu_ctx, emu_ok = gpu::open_backend(0, gpu::Backend.CpuEmu);
+    defer gpu::close(emu_ctx);
+    test::check(s, "packed_emu_ctx_open", emu_ok);
+    run_packed_on_ctx(s, emu_ctx, emu_ctx, "emu");
+
+    // 3. Live best HW device (e.g. CUDA dGPU DMA fallback) — gated on `hw_ok` for headless CI safety!
+    let hw_ctx, hw_ok = gpu::open_best();
+    defer gpu::close(hw_ctx);
+    if hw_ok && gpu::backend(hw_ctx) != gpu::Backend.CpuEmu {
+        run_packed_on_ctx(s, hw_ctx, emu_ctx, "hw_best");
+    }
+
+    // 4. Every live non-software Vulkan device (exercises live SPIR-V 1.3 + Intel UHD 630 UMA HostView<T>!)
+    let n_vk = gpu::device_count_for(gpu::Backend.Vulkan);
+    for di in 0..n_vk {
+        if gpu::is_software_device(gpu::Backend.Vulkan, di as! i32) { continue; }
+        let vctx, vok = gpu::open_backend(di as! i32, gpu::Backend.Vulkan);
+        if vok && gpu::backend(vctx) == gpu::Backend.Vulkan {
+            run_packed_on_ctx(s, vctx, emu_ctx, str("vk", di)[..]);
+        }
+        gpu::close(vctx);
+    }
 }
 
 fn main() {
@@ -507,5 +681,6 @@ fn main() {
     test_cpu_emu_and_host_view(s);
     test_live_cuda_gpu_col(s);
     test_async_wal_cdc(s);
+    test_packed_upload_and_uma_hostview(s);
     if test::finish(s, "phase35b_track1") != 0 { exit(1); }
 }

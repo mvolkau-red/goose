@@ -147,6 +147,21 @@ fn make_temp_dir(prefix: const u8[:]) -> u8[>..], bool {
     return out, ok;
 }
 
+// Creates a unique temporary directory with `prefix`, invokes `F(dir_path)`, and
+// guarantees recursive cleanup via `defer` even on early return or error.
+// Fails closed (`false`) if `prefix` is empty, `.`/`..`, contains path separators/`:`/NUL, or mkdir fails.
+fn with_temp_dir<F>(prefix: const u8[:]) -> bool {
+    if prefix.len == 0 || prefix == "." || prefix == ".." { return false; }
+    for b in prefix {
+        if is_sep(b) || b == ':' || b == 0 { return false; }
+    }
+    var dir_path: u8[>..] = [];
+    if !make_temp_dir(prefix, dir_path) { return false; }
+    defer { let _ = remove_tree(dir_path[..]); };
+    F(dir_path[..]);
+    return true;
+}
+
 fn copy_file(src: const u8[:], dst: const u8[:]) -> bool {
     var data: u8[>..] = [];
     if !read_file(src, data) { return false; }

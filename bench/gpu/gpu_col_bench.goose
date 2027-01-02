@@ -2,7 +2,7 @@
 //   1. 10,000,000-row Fused Filter + 64-bit Sum + Count (80 MB VRAM read -> target >= 60-85 GB/s!)
 //   2. 10,000,000-row Fused Filter + 8-Group 64-bit GroupBy (120 MB VRAM read, 40 launch args > 32)
 //   3. 4,194,304-elem Warp-32 (`warp_shfl_xor`) & SharedTile-256 Bitonic Comparator-Network Sorts
-import std, gpu, gpu_col;
+import gpu, gpu_hybrid;
 
 fn main() {
     let ctx, ok = gpu::open(0);
@@ -32,18 +32,18 @@ fn main() {
         if m > 50.0 { cpu_sum += v; cpu_cnt += 1; }
     }
 
-    let cache, _, cok = gpu_col::cache_upload(ctx, grps[..], mets[..], vals[..], 1);
+    let cache, _, cok = gpu_hybrid::cache_upload(ctx, grps[..], mets[..], vals[..], 1);
     assert(cok);
 
     // 1. Fused Filter + Sum + Count (8 B/row = 80 MB scanned)
-    let k_fsum, ok1 = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_fused_filter_sum_u32), "k_fused_filter_sum_u32");
+    let k_fsum, ok1 = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_fused_filter_sum_u32), "k_fused_filter_sum_u32");
     assert(ok1);
-    let _, _, _ = gpu_col::run_filter_sum_u32(ctx, k_fsum, cache, 50.0); // warmup
+    let _, _, _ = gpu_hybrid::run_filter_sum_u32(ctx, k_fsum, cache, 50.0); // warmup
     var best_fsum: f32 = 1e9;
     var gs: u64 = 0;
     var gc: u64 = 0;
     for _ in 0..10 {
-        let s, c, ms = gpu_col::run_filter_sum_u32(ctx, k_fsum, cache, 50.0);
+        let s, c, ms = gpu_hybrid::run_filter_sum_u32(ctx, k_fsum, cache, 50.0);
         gs = s; gc = c;
         if ms < best_fsum { best_fsum = ms; }
     }
@@ -54,7 +54,7 @@ fn main() {
     gpu::unload(k_fsum);
 
     // 2. Fused 8-Group Filter + 64-bit GroupBy (12 B/row = 120 MB scanned, 40 launch args)
-    let k_gb8, ok2 = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_fused_filter_groupby8_u32), "k_fused_filter_groupby8_u32");
+    let k_gb8, ok2 = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_fused_filter_groupby8_u32), "k_fused_filter_groupby8_u32");
     assert(ok2);
     let ds0, ok_ds0 = gpu::alloc<u64>(ctx, 256); let ds1, ok_ds1 = gpu::alloc<u64>(ctx, 256);
     let ds2, ok_ds2 = gpu::alloc<u64>(ctx, 256); let ds3, ok_ds3 = gpu::alloc<u64>(ctx, 256);
@@ -124,8 +124,8 @@ fn main() {
     // 3. Warp-32 (`warp_shfl_xor`) & SharedTile-256 Bitonic Sort over 4,194,304 u32 (16 MB in + 16 MB out = 32 MB)
     let SN: i64 = 4194304;
     let d_s_out, ok_sout = gpu::alloc<u32>(ctx, SN);
-    let k_ws, ok_ws = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_warp_sort32_u32), "k_warp_sort32_u32");
-    let k_ts, ok_ts = gpu::load_ptx(ctx, gpu_ptx(gpu_col::k_tile_sort256_u32), "k_tile_sort256_u32");
+    let k_ws, ok_ws = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_warp_sort32_u32), "k_warp_sort32_u32");
+    let k_ts, ok_ts = gpu::load_ptx(ctx, gpu_ptx(gpu_hybrid::k_tile_sort256_u32), "k_tile_sort256_u32");
     assert(ok_sout && ok_ws && ok_ts);
     let sargs: u64[5] = [gpu::arg_u32(SN as! u32), cache.p_val, SN as! u64, gpu::buf_ptr<u32>(d_s_out), SN as! u64];
     var best_ws: f32 = 1e9;
@@ -159,6 +159,52 @@ fn main() {
     gpu::unload(k_ws);
     gpu::unload(k_ts);
 
-    gpu_col::cache_free(cache);
+    // 4. Stage 54B: 4x-Compressed Warp-Aligned Bitpacked (`bw=8`) & FastLanesDict `u8` Upload (10 MB vs 40 MB PCIe!)
+    var wp_in: u32[>..] = [];
+    assert(gpu_hybrid::pack_warp_aligned_u32(vals[..], 8, wp_in));
+    let k_wp, ok_wp = gpu_hybrid::load_warp_bitpacked_filter_sum_kernel(ctx);
+    assert(ok_wp);
+    let _, _, _, _ = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k_wp, wp_in[..], N, 8, 128);
+    var best_wp: f64 = 1e9;
+    var wp_s: u64 = 0; var wp_h: u64 = 0;
+    for _ in 0..5 {
+        let s, h, ms, ok = gpu_hybrid::stream_warp_bitpacked_filter_sum_u32_with_kernel(ctx, k_wp, wp_in[..], N, 8, 128);
+        assert(ok);
+        wp_s = s; wp_h = h;
+        if ms < best_wp { best_wp = ms; }
+    }
+    let exp_wp_s, exp_wp_h, ok_cwp = gpu_hybrid::cpu_warp_bitpacked_filter_sum_u32(wp_in[..], N, 8, 128);
+    assert(ok_cwp && wp_s == exp_wp_s && wp_h == exp_wp_h);
+    print("GPU_WarpBitpack8_10M (4x cut): ", best_wp, " ms  (hits=", wp_h, " EXACT, ", wp_in.len * 4 / 1048576, " MiB PCIe)");
+    gpu::unload(k_wp);
+
+    var codes8: u8[>..] = [];
+    codes8.resize(N, 0);
+    for i in 0..N { codes8[i] = (vals[i] & 255) as! u8; }
+    var d_mask: u32[8] = [0; 8];
+    var d_vals: u32[256] = [0; 256];
+    for c in 0..256 {
+        d_vals[c] = c as! u32;
+        if c >= 128 { d_mask[c >> 5] |= (1 as u32) << ((c & 31) as! u32); }
+    }
+    var fl_pk: u32[>..] = [];
+    gpu_hybrid::pack_u8_codes_to_u32(codes8[..], fl_pk);
+    let k_fl, ok_fl = gpu_hybrid::load_fastlanes_dict_u8_kernel(ctx);
+    assert(ok_fl);
+    let _, _, _, _ = gpu_hybrid::stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx, k_fl, fl_pk[..], N, d_mask[..], d_vals[..]);
+    var best_fl: f64 = 1e9;
+    var fl_s: u64 = 0; var fl_h: u64 = 0;
+    for _ in 0..5 {
+        let s, h, ms, ok = gpu_hybrid::stream_fastlanes_dict_u8_filter_sum_with_kernel(ctx, k_fl, fl_pk[..], N, d_mask[..], d_vals[..]);
+        assert(ok);
+        fl_s = s; fl_h = h;
+        if ms < best_fl { best_fl = ms; }
+    }
+    let exp_fl_s, exp_fl_h, ok_cfl = gpu_hybrid::cpu_fastlanes_dict_u8_filter_sum(fl_pk[..], N, d_mask[..], d_vals[..]);
+    assert(ok_cfl && fl_s == exp_fl_s && fl_h == exp_fl_h);
+    print("GPU_FastLanesDict8_10M (4x)  : ", best_fl, " ms  (hits=", fl_h, " EXACT, ", fl_pk.len * 4 / 1048576, " MiB PCIe)");
+    gpu::unload(k_fl);
+
+    gpu_hybrid::cache_free(cache);
     gpu::close(ctx);
 }

@@ -452,7 +452,7 @@ fn t5_negative_compiler_guards(tmp: const u8[:]) {
     assert(proc::run([gb, "check", "stdlib/checks.goose"], "", "", 30000).code == 0);
     assert(proc::run([gb, "check", "stdlib/comptime.goose"], "", "", 30000).code == 0);
     assert(proc::run([gb, "check", "stdlib/json.goose"], "", "", 30000).code == 0);
-    assert(proc::run([gb, "check", "stdlib/gpu_col.goose"], "", "", 30000).code == 0);
+    assert(proc::run([gb, "check", "stdlib/gpu_hybrid.goose"], "", "", 30000).code == 0);
 
     pass("t5_negative_compiler_guards");
 }
