@@ -2,11 +2,11 @@
 // Cross-Engine Adaptive Cascade (`packages/gfork_opt/cascade.goose` — 0 C++):
 //   - General-purpose finite-sample `CrcCalibrator` guaranteeing E[L(tau_hat)] <= alpha
 //     via outward-rounded `gfork_prism::div_up(sum_L + B, n + 1) <= alpha`
-//   - `SearchCascade`: 1% deterministic shadow audit calibrating `gfork_search::ProbeGate`
+//   - `SearchCascade`: 1% stratified BLAKE3 PRF shadow audit calibrating `gfork_search::ProbeGate`
 //     (14 ns monotonic `nprobe` early-exit) and exporting empirical IMDP intervals to `gfork_prism`!
 namespace gfork_opt;
 
-import std, math, gfork_prism, gfork_search;
+import std, math, blake3, gfork_prism, gfork_search;
 
 struct CrcEntry {
     tau:      f64 = 0.0,
@@ -201,11 +201,15 @@ fn dtaci_cal_observe(c: DtAciCalibrator&, score: f64) -> bool, f64 {
     return breach, c.cur_q;
 }
 
-// ---- Cross-Engine `GforkSearch` Adaptive `nprobe` Cascade (1% Shadow Audit -> 14 ns Gate) ----
+// ---- Cross-Engine `GforkSearch` Adaptive `nprobe` Cascade (Stratified BLAKE3 PRF Shadow Audit -> 14 ns Gate) ----
 root struct SearchCascade {
     cal:            CrcCalibrator          = CrcCalibrator {},
     gate:           gfork_search::ProbeGate = gfork_search::ProbeGate {},
-    audit_every:    i64                    = 100, // 1% deterministic shadow audit default
+    audit_every:    i64                    = 100, // 1% stratified BLAKE3 PRF shadow audit default
+    audit_seed:     u64                    = 0x54A0CA5CADE00001,
+    block_idx:      i64                    = -1,
+    block_pick:     i64                    = 0,
+    gated_seq:      i64                    = 0,
     query_seq:      i64                    = 0,
     audits:         i64                    = 0,
     audit_breaches: i64                    = 0,
@@ -213,8 +217,19 @@ root struct SearchCascade {
     saved_probes:   i64                    = 0,
 }
 
+fn cascade_block_pick(seed: u64, blk_idx: i64, audit_every: i64) -> i64 {
+    if audit_every <= 1 { return 0; }
+    var buf: u8[24] = [0; 24];
+    buf[0] = 'g'; buf[1] = 'f'; buf[2] = 'c'; buf[3] = 'a';
+    buf[4] = 's'; buf[5] = 'c'; buf[6] = 'v'; buf[7] = '1';
+    store_le64(buf[..], 8, seed);
+    store_le64(buf[..], 16, blk_idx as! u64);
+    let dig = blake3::hash(buf[..]);
+    return (load_le64(dig[..], 0) % (audit_every as! u64)) as! i64;
+}
+
 fn search_cascade_init(sc: SearchCascade&, alpha: f64 = 0.05, min_probes: i64 = 1,
-                       audit_every: i64 = 100) -> bool {
+                       audit_every: i64 = 100, audit_seed: u64 = 0x54A0CA5CADE00001) -> bool {
     let grid: f64[10] = [0.05, 0.15, 0.30, 0.50, 0.80, 1.20, 2.00, 4.00, 8.00, 1e12];
     if !crc_init(sc.cal, alpha, 1.0, grid[..]) { return false; }
     sc.gate = gfork_search::ProbeGate {
@@ -223,6 +238,10 @@ fn search_cascade_init(sc: SearchCascade&, alpha: f64 = 0.05, min_probes: i64 = 
         tau: crc_threshold(sc.cal) as f32,
     };
     sc.audit_every = max(1, audit_every);
+    sc.audit_seed = audit_seed;
+    sc.block_idx = -1;
+    sc.block_pick = 0;
+    sc.gated_seq = 0;
     sc.query_seq = 0;
     sc.audits = 0;
     sc.audit_breaches = 0;
@@ -243,8 +262,9 @@ pure fn recall_loss_hits(gated: const gfork_search::SearchHit[:],
     return 1.0 - ((hits as f64) / full.len);
 }
 
-// Runs `GforkSearch` dense query through the 14 ns monotonic `ProbeGate`; on every `audit_every`-th
-// query (1% default), shadows full `nprobe`, updates `CrcCalibrator`, and refreshes `gate.tau`!
+// Runs `GforkSearch` dense query through the 14 ns monotonic `ProbeGate`; once per `audit_every`
+// gated queries (stratified BLAKE3 PRF, 1% default), shadows full `nprobe`, updates `CrcCalibrator`,
+// and refreshes `gate.tau`!
 fn search_cascade_query(sc: SearchCascade&, idx: const gfork_search::SearchIndex&,
                         tenant_id: u32, query: const f32[:],
                         masks: const gfork_search::MorselMask[:], mask_cnt: i64,
@@ -262,32 +282,44 @@ fn search_cascade_query(sc: SearchCascade&, idx: const gfork_search::SearchIndex
     let eff_max = clamp(max_nprobe, 1, max(1, idx.num_clusters));
     if !exact_bypass && used_p < eff_max { sc.saved_probes += eff_max - used_p; }
 
-    if !exact_bypass && ((sc.query_seq % sc.audit_every) == 0) {
-        var full_hits: gfork_search::SearchHit[>..] = [];
-        var full_p: i64 = 0;
-        let no_gate = gfork_search::ProbeGate {};
-        let _ = gfork_search::search_dense_gated(
-            idx, tenant_id, query, masks, mask_cnt, k, max_nprobe, rescore_m,
-            no_gate, full_p, full_hits);
-        sc.audits += 1;
-        let cur_loss = recall_loss_hits(out[..], full_hits[..]);
-        if cur_loss > sc.cal.alpha { sc.audit_breaches += 1; }
-
-        // Evaluate monotone recall-loss curve across grid thresholds on this shadow audit query.
-        var curve: f64[>..] = [];
-        var tmp_hits: gfork_search::SearchHit[>..] = [];
-        var tmp_p: i64 = 0;
-        for g in 0..sc.cal.entries.len {
-            let tg = gfork_search::ProbeGate {
-                enabled: true, min_probes: sc.gate.min_probes, tau: sc.cal.entries[g].tau as f32,
-            };
+    if !exact_bypass {
+        sc.gated_seq += 1;
+        let eff_every = max(1, sc.audit_every);
+        let eff_u = eff_every as! u64;
+        let seq0 = (sc.gated_seq - 1) as! u64;
+        let blk = (seq0 / eff_u) as! i64;
+        let off = (seq0 % eff_u) as! i64;
+        if blk != sc.block_idx || sc.block_pick < 0 || sc.block_pick >= eff_every {
+            sc.block_idx = blk;
+            sc.block_pick = cascade_block_pick(sc.audit_seed, blk, eff_every);
+        }
+        if off == sc.block_pick {
+            var full_hits: gfork_search::SearchHit[>..] = [];
+            var full_p: i64 = 0;
+            let no_gate = gfork_search::ProbeGate {};
             let _ = gfork_search::search_dense_gated(
                 idx, tenant_id, query, masks, mask_cnt, k, max_nprobe, rescore_m,
-                tg, tmp_p, tmp_hits);
-            curve.push(recall_loss_hits(tmp_hits[..], full_hits[..]));
+                no_gate, full_p, full_hits);
+            sc.audits += 1;
+            let cur_loss = recall_loss_hits(out[..], full_hits[..]);
+            if cur_loss > sc.cal.alpha { sc.audit_breaches += 1; }
+
+            // Evaluate monotone recall-loss curve across grid thresholds on this shadow audit query.
+            var curve: f64[>..] = [];
+            var tmp_hits: gfork_search::SearchHit[>..] = [];
+            var tmp_p: i64 = 0;
+            for g in 0..sc.cal.entries.len {
+                let tg = gfork_search::ProbeGate {
+                    enabled: true, min_probes: sc.gate.min_probes, tau: sc.cal.entries[g].tau as f32,
+                };
+                let _ = gfork_search::search_dense_gated(
+                    idx, tenant_id, query, masks, mask_cnt, k, max_nprobe, rescore_m,
+                    tg, tmp_p, tmp_hits);
+                curve.push(recall_loss_hits(tmp_hits[..], full_hits[..]));
+            }
+            let new_tau = crc_observe_curve(sc.cal, curve[..]);
+            sc.gate.tau = new_tau as f32;
         }
-        let new_tau = crc_observe_curve(sc.cal, curve[..]);
-        sc.gate.tau = new_tau as f32;
     }
     return exact_bypass;
 }

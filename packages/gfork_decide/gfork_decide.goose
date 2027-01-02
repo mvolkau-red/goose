@@ -26,12 +26,13 @@ enum DecisionSource {
 }
 
 struct Decision<T> {
-    value:      T,
-    source:     DecisionSource = DecisionSource.Fallback,
-    confidence: f64            = 0.0,
-    abstained:  bool           = false,
-    cache_hit:  bool           = false,
-    latency_ns: i64            = 0,
+    value:          T,
+    source:         DecisionSource = DecisionSource.Fallback,
+    confidence:     f64            = 0.0,
+    abstained:      bool           = false,
+    cache_hit:      bool           = false,
+    shadow_audited: bool           = false,
+    latency_ns:     i64            = 0,
 }
 
 struct DecideConfig {
@@ -50,9 +51,14 @@ root struct DecideHandle {
     sf:           SingleFlight                = SingleFlight {},
     cb:           http_client::CircuitBreaker = http_client::CircuitBreaker {},
     dns:          http_client::DnsCache       = http_client::DnsCache {},
-    crc:          gfork_opt::CrcCalibrator    = gfork_opt::CrcCalibrator {},
-    aci_tau:      f64                         = 0.50,
-    aci_gamma:    f64                         = 0.02,
+    crc:           gfork_opt::CrcCalibrator    = gfork_opt::CrcCalibrator {},
+    dtaci:         gfork_opt::DtAciCalibrator  = gfork_opt::DtAciCalibrator {},
+    aci_tau:       f64                         = 0.50,
+    aci_gamma:     f64                         = 0.02,
+    shadow_rate:   f64                         = 0.02, // 2% BLAKE3 PRF shadow audit breaks 1.01 abstention deadlock!
+    shadow_seed:   u64                         = 0x54A0DEC1DE000001,
+    decide_seq:    i64                         = 0,
+    shadow_audits: i64                         = 0,
     // Bounded worker-local power-of-two BLAKE3 hot cache (exact 256-bit digest + 32B POD ParsedFlat, CP-117!)
     c_cap:        i64                         = 0,
     c_mask:       i64                         = 0,
@@ -228,6 +234,11 @@ fn init_from_config(dec: DecideHandle&, cfg_in: const DecideConfig&) {
     dec.cache_misses = 0;
     dec.aci_tau = 0.50;
     dec.aci_gamma = 0.02;
+    dec.decide_seq = 0;
+    dec.shadow_audits = 0;
+    if !is_finite_f64(dec.shadow_rate) || dec.shadow_rate < 0.0 || dec.shadow_rate > 1.0 {
+        dec.shadow_rate = 0.02;
+    }
     dec.sf = SingleFlight {};
     dec.dns = http_client::DnsCache {};
     dec.cfg.allow_loopback_local = cfg_in.allow_loopback_local;
@@ -246,6 +257,7 @@ fn init_from_config(dec: DecideHandle&, cfg_in: const DecideConfig&) {
     dec.cb = http_client::cb_init(dec.cfg.cb_fail_threshold, dec.cfg.cb_cooldown_ms, 2, 1);
     let grid: f64[8] = [0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.92, 1.01];
     assert(gfork_opt::crc_init(dec.crc, dec.cfg.crc_alpha, 1.0, grid[..]));
+    dec.dtaci = gfork_opt::dtaci_cal_init(dec.cfg.crc_alpha, 0.50);
     dec.req_buf.resize(512, 0); dec.req_buf.clear();
     dec.key_buf.resize(256, 0); dec.key_buf.clear();
 }
@@ -278,21 +290,74 @@ fn close(dec: DecideHandle&) {
     dec.dns = http_client::DnsCache {};
 }
 
-// Fail-CLOSED abstention threshold: returns `1.01` whenever CRC is uninitialized or ACI is non-finite!
+// Fail-CLOSED abstention threshold: returns `1.01` whenever CRC is uninitialized or DtACI is non-finite.
+// Warmup (`dtaci.n < min_warm`, scaled by `1/crc_alpha`, `20` at default `0.05`): guarded by finite-sample `CRC`;
+// post-warmup: governed by 5-expert `DtAciCalibrator` so abrupt bursts tighten fast AND 2% shadow audits break deadlocks!
 pure fn effective_threshold(dec: const DecideHandle&) -> f64 {
     if dec.crc.entries.len == 0 { return 1.01; }
-    let ct = gfork_opt::crc_threshold(dec.crc);
     if !is_finite_f64(dec.aci_tau) { return 1.01; }
-    return if dec.aci_tau > ct { dec.aci_tau } else { ct };
+    let alpha = if is_finite_f64(dec.cfg.crc_alpha) && dec.cfg.crc_alpha > 0.0 && dec.cfg.crc_alpha < 1.0 {
+        dec.cfg.crc_alpha
+    } else { 0.05 };
+    let min_warm = clamp(((1.0 / max(1e-4, alpha)) + 0.999999) as i64, 20, 200);
+    if dec.dtaci.n < min_warm {
+        let ct = gfork_opt::crc_threshold(dec.crc);
+        return if dec.aci_tau > ct { dec.aci_tau } else { ct };
+    }
+    return clamp(dec.aci_tau, 0.0, 1.01);
 }
 
-// Feeds a verified ground-truth calibration outcome into Stage 40B `CRC` + online `ACI` drift guard!
-// Ignores non-finite inputs so `dec.aci_tau` can NEVER be poisoned by `NaN`/`Inf`!
+// `54A-META-PERFORMATIVE-MULTICAL-DTACI`: 2% zero-alloc BLAKE3 PRF shadow audit trigger on abstained queries.
+// Unpredictable to callers, 100% deterministic under `shadow_seed`, and breaks `1.01` abstention deadlocks!
+fn decide_should_shadow_audit(dec: DecideHandle&, prompt: const u8[:]) -> bool {
+    dec.decide_seq += 1;
+    let rate = if is_finite_f64(dec.shadow_rate) && dec.shadow_rate >= 0.0 && dec.shadow_rate <= 1.0 {
+        dec.shadow_rate
+    } else { 0.02 };
+    if rate <= 0.0 { return false; }
+    var buf: u8[152] = [0; 152];
+    buf[0] = 'g'; buf[1] = 'd'; buf[2] = 's'; buf[3] = 'h';
+    buf[4] = 'a'; buf[5] = 'd'; buf[6] = 'v'; buf[7] = '1';
+    binary::put_u64le(buf[..], 8, dec.shadow_seed);
+    binary::put_u64le(buf[..], 16, dec.decide_seq as! u64);
+    let take = min(prompt.len, 128);
+    for i in 0..take { buf[24 + i] = prompt[i]; }
+    let dig = blake3::hash(buf[..(24 + take)]);
+    let u53 = load_le64(dig[..], 0) >> 11;
+    let u = (u53 as f64) / 9007199254740992.0;
+    if u < rate {
+        dec.shadow_audits += 1;
+        return true;
+    }
+    return false;
+}
+
+// Feeds a verified ground-truth calibration outcome into Stage 40B `CRC` + 5-expert Gibbs-Candes `DtAciCalibrator`!
+// Ignores non-finite inputs so `dec.aci_tau` & `dec.dtaci` can NEVER be poisoned by `NaN`/`Inf`!
 fn calibrate_observe(dec: DecideHandle&, req_tau: f64, loss: f64) -> f64 {
     if !is_finite_f64(req_tau) || !is_finite_f64(loss) { return effective_threshold(dec); }
     let _ = gfork_opt::crc_observe_step(dec.crc, req_tau, loss);
     let err = clamp(loss, 0.0, 1.0);
-    dec.aci_tau = clamp(dec.aci_tau + dec.aci_gamma * (err - dec.cfg.crc_alpha), 0.0, 1.01);
+    // Map outcome to nonconformity score strictly exceeding the `1.01` clamp ceiling on errors (`1.02`) so
+    // `s > exp_q[k]` stays true during active 100% error storms (zero boundary-collision relaxation!), while
+    // `err == 0` -> `0.0` relaxes experts cleanly!
+    let nc_score = if err > 0.0 {
+        clamp(max(clamp(req_tau, 0.0, 1.01) + 0.01, 1.02 * err), 0.0, 1.02)
+    } else { 0.0 };
+    if dec.dtaci.n == 0 && dec.dtaci.cur_q == 0.0 {
+        dec.dtaci = gfork_opt::dtaci_cal_init(dec.cfg.crc_alpha, clamp(dec.aci_tau, 0.0, 1.01));
+    }
+    let _, _ = gfork_opt::dtaci_cal_observe(dec.dtaci, nc_score);
+    // Keep all 5 experts and ensemble quantile bounded in `[0.0, 1.01]` for instant post-burst recovery!
+    var bounded_q: f64 = 0.0;
+    for k in 0..gfork_opt::DTACI_K {
+        dec.dtaci.exp_q[k] = clamp(dec.dtaci.exp_q[k], 0.0, 1.01);
+        bounded_q += dec.dtaci.exp_w[k] * dec.dtaci.exp_q[k];
+    }
+    if is_finite_f64(bounded_q) {
+        dec.dtaci.cur_q = clamp(bounded_q, 0.0, 1.01);
+        dec.aci_tau = dec.dtaci.cur_q;
+    }
     return effective_threshold(dec);
 }
 
@@ -389,15 +454,16 @@ fn decide_noul(dec: DecideHandle&, prompt: const u8[:], fallback: bool) -> Decis
     let t0 = clock_ns();
     let parsed, hit, ok = decide_eval_core(dec, TAG_NOUL, prompt, 0, 0.0, 0.0);
     if !ok || parsed.confidence < effective_threshold(dec) {
+        let sa = ok && decide_should_shadow_audit(dec, prompt);
         return Decision<bool> {
             value: fallback, source: DecisionSource.Fallback, confidence: parsed.confidence,
-            abstained: true, cache_hit: hit, latency_ns: clock_ns() - t0,
+            abstained: true, cache_hit: hit, shadow_audited: sa, latency_ns: clock_ns() - t0,
         };
     }
     return Decision<bool> {
         value: parsed.bool_val,
         source: if hit { DecisionSource.Tier1Cache } else { DecisionSource.Tier1Slm },
-        confidence: parsed.confidence, abstained: false, cache_hit: hit, latency_ns: clock_ns() - t0,
+        confidence: parsed.confidence, abstained: false, cache_hit: hit, shadow_audited: false, latency_ns: clock_ns() - t0,
     };
 }
 
@@ -408,15 +474,16 @@ fn decide_choice(dec: DecideHandle&, prompt: const u8[:], n_choices: i64, fallba
     }
     let parsed, hit, ok = decide_eval_core(dec, TAG_CHOICE, prompt, n_choices, 0.0, 0.0);
     if !ok || parsed.confidence < effective_threshold(dec) {
+        let sa = ok && decide_should_shadow_audit(dec, prompt);
         return Decision<i64> {
             value: fallback, source: DecisionSource.Fallback, confidence: parsed.confidence,
-            abstained: true, cache_hit: hit, latency_ns: clock_ns() - t0,
+            abstained: true, cache_hit: hit, shadow_audited: sa, latency_ns: clock_ns() - t0,
         };
     }
     return Decision<i64> {
         value: parsed.int_val,
         source: if hit { DecisionSource.Tier1Cache } else { DecisionSource.Tier1Slm },
-        confidence: parsed.confidence, abstained: false, cache_hit: hit, latency_ns: clock_ns() - t0,
+        confidence: parsed.confidence, abstained: false, cache_hit: hit, shadow_audited: false, latency_ns: clock_ns() - t0,
     };
 }
 
@@ -427,15 +494,16 @@ fn decide_score(dec: DecideHandle&, prompt: const u8[:], lo: f64, hi: f64, fallb
     }
     let parsed, hit, ok = decide_eval_core(dec, TAG_SCORE, prompt, 0, lo, hi);
     if !ok || parsed.confidence < effective_threshold(dec) {
+        let sa = ok && decide_should_shadow_audit(dec, prompt);
         return Decision<f64> {
             value: fallback, source: DecisionSource.Fallback, confidence: parsed.confidence,
-            abstained: true, cache_hit: hit, latency_ns: clock_ns() - t0,
+            abstained: true, cache_hit: hit, shadow_audited: sa, latency_ns: clock_ns() - t0,
         };
     }
     return Decision<f64> {
         value: parsed.score_val,
         source: if hit { DecisionSource.Tier1Cache } else { DecisionSource.Tier1Slm },
-        confidence: parsed.confidence, abstained: false, cache_hit: hit, latency_ns: clock_ns() - t0,
+        confidence: parsed.confidence, abstained: false, cache_hit: hit, shadow_audited: false, latency_ns: clock_ns() - t0,
     };
 }
 

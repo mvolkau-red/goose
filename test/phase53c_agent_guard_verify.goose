@@ -238,15 +238,17 @@ fn main() {
     format(loo_dir, tmp[..], "/loo_repo");
     assert(fs::make_dirs(str(loo_dir[..], "/.gfork")[..]));
     var s_hex: u8[>..] = [];
-    // Episode 0: pred_k=0.98, outcome=1 -> strong positive gain (+0.9984)
-    // Episodes 1..9: pred_k=0.51, outcome=0 -> tiny negative gain each (-0.0404 * 9 = -0.3636)
-    // Total gain_k = +0.6348 > 0, leaving out Episode 0 gives loo_k = -0.3636 <= 0 -> `LOO_PRUNE`!
+    // Episode 0: pred_k=0.98, outcome=1 -> strong positive gain (+0.9984 vs p_base=0.50)
+    // Episodes 1..9: balanced 0/1 stream (`p_base` ~ 0.50) where pred_k is always slightly worse than `p_base`
+    // Total gain_k > 0, leaving out Episode 0 gives loo_k <= 0 -> `LOO_PRUNE`!
     assert(gfork_mem::append_episode_root_seal(loo_dir[..], "PRE", "E0", 0.98, 0.5, 0.5, -1, 0, "", h_pre));
     assert(gfork_mem::append_episode_root_seal(loo_dir[..], "POST", "E0", 0.98, 0.5, 0.5, 1, 0, h_pre[..], s_hex));
     for ei in 1..10 {
         let eid = str("E", ei);
-        assert(gfork_mem::append_episode_root_seal(loo_dir[..], "PRE", eid[..], 0.51, 0.5, 0.5, -1, 0, "", h_pre));
-        assert(gfork_mem::append_episode_root_seal(loo_dir[..], "POST", eid[..], 0.51, 0.5, 0.5, 0, 0, h_pre[..], s_hex));
+        let y_i: i64 = if (ei % 2) == 0 { 1 } else { 0 };
+        let pk_i: f64 = if y_i == 0 { 0.56 } else { 0.44 };
+        assert(gfork_mem::append_episode_root_seal(loo_dir[..], "PRE", eid[..], pk_i, 0.5, 0.5, -1, 0, "", h_pre));
+        assert(gfork_mem::append_episode_root_seal(loo_dir[..], "POST", eid[..], pk_i, 0.5, 0.5, y_i, 0, h_pre[..], s_hex));
     }
     var lb_loo = gfork_mem::LeaderboardSummary {};
     gfork_mem::sdlc_leaderboard_compute(loo_dir[..], "", lb_loo);
