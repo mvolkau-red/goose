@@ -7,7 +7,7 @@
 // `sim` trace conformance, Stage 2/3 Z3 refinement injection, and LSP inline badges.
 namespace spec;
 
-import std, os, binary, comptime, sim, trace_ir, app, json, cas, fs, metrics;
+import std, os, binary, comptime, sim, trace_ir, app, json, cas, fs, metrics, derive, checks;
 
 // ---- Declarative `@spec::*` typed verification note descriptors ----
 struct ModelNote {
@@ -2221,4 +2221,334 @@ fn simplex_format_prometheus<S>(mon: const SimplexMonitor<S>&, prefix: const u8[
         "Whether SimplexMonitor circuit breaker is currently latched (1=degraded, 0=healthy)", "gauge");
     metrics::format_prometheus_gauge_value(out, deg_nm[..],
         if simplex_is_degraded(mon) { 1 } else { 0 }, labels);
+}
+
+// ============================================================================
+// 54B-PBT-TLA-SIM: Turnkey Stateful PBT (`run_stateful_pbt`) & ChoiceTape PBT
+// ============================================================================
+// Fuses `derive::arb_any<Cmd>` + `sim::shrink_ops_ddmin` + `derive::shrink_any<Cmd>`
+// (and `checks::ChoiceTape` + `checks::tape_shrink` for state-dependent generators)
+// with fail-closed pre- and post-shrink deterministic replay verification & step caps.
+
+struct StatefulPbtOpts {
+    seed:          u64  = 1,
+    trials:        i64  = 200,
+    max_steps:     i64  = 32,
+    shrink_budget: i64  = 512,
+    shrink_values: bool = true,
+    use_ddmin:     bool = true,
+}
+
+root struct StatefulPbtReport<Cmd> {
+    ok:               bool     = true,
+    trials_run:       i64      = 0,
+    total_steps:      i64      = 0,
+    failing_trial:    i64      = -1,
+    failing_seed:     u64      = 0,
+    orig_len:         i64      = 0,
+    shrunk_len:       i64      = 0,
+    failing_step:     i64      = -1,
+    shrink_calls:     i64      = 0,
+    replay_verified:  bool     = false,
+    nondeterministic: bool     = false,
+    orig_cmds:        Cmd[>..] = [],
+    shrunk_cmds:      Cmd[>..] = [],
+}
+
+// Replays `cmds` from fresh `ResetFn(m, s)`. Returns `-1` if all steps pass, or the 0-based failing step index.
+fn pbt_replay_cmds<Model, Sut, Cmd, ResetFn: fn(Model&, Sut&), StepFn: fn(Model&, Sut&, const Cmd&) -> bool>(
+    m: Model&, s: Sut&, cmds: const Cmd[:]
+) -> i64 {
+    ResetFn(m, s);
+    for i in 0..cmds.len {
+        if !StepFn(m, s, cmds[i]) { return i; }
+    }
+    return -1;
+}
+
+// 1-call Model-vs-SUT stateful property-based tester over arbitrary Goose `Cmd` structs/enums/scalars.
+// Generates deterministic command sequences via `derive::arb_any<Cmd>`, verifies pre-shrink replay
+// determinism, shrinks sequence length (`sim::shrink_ops_ddmin`) and command payloads (`derive::shrink_any`),
+// enforces `opts.shrink_budget`, and fail-closed verifies post-shrink replay reproduction.
+fn run_stateful_pbt<Model, Sut, Cmd, ResetFn: fn(Model&, Sut&), StepFn: fn(Model&, Sut&, const Cmd&) -> bool>(
+    m: Model&, s: Sut&, opts: StatefulPbtOpts, rep: StatefulPbtReport<Cmd>&
+) -> bool {
+    rep.ok = true;
+    rep.trials_run = 0;
+    rep.total_steps = 0;
+    rep.failing_trial = -1;
+    rep.failing_seed = 0;
+    rep.orig_len = 0;
+    rep.shrunk_len = 0;
+    rep.failing_step = -1;
+    rep.shrink_calls = 0;
+    rep.replay_verified = false;
+    rep.nondeterministic = false;
+    rep.orig_cmds.clear();
+    rep.shrunk_cmds.clear();
+
+    if opts.trials <= 0 || opts.max_steps <= 0 {
+        rep.ok = false;
+        return false;
+    }
+
+    let base_seed: u64 = if opts.seed != 0 { opts.seed } else { 0x9E3779B97F4A7C15 };
+    var seq: Cmd[>..] = [];
+    for tr in 0..opts.trials {
+        rep.trials_run += 1;
+        let tseed = mix64(base_seed ^ (((tr as! u64) + 1) * 0x9E3779B97F4A7C15));
+        var rng: u64 = if tseed != 0 { tseed } else { 1 };
+        ResetFn(m, s);
+        seq.clear();
+        var failed_at: i64 = -1;
+        for step in 0..opts.max_steps {
+            var cmd = default<Cmd>();
+            derive::arb_any(rng, cmd);
+            seq.push(cmd);
+            rep.total_steps += 1;
+            if !StepFn(m, s, cmd) {
+                failed_at = step;
+                break;
+            }
+        }
+        if failed_at < 0 { continue; }
+
+        rep.ok = false;
+        rep.failing_trial = tr;
+        rep.failing_seed = tseed;
+        for i in 0..failed_at + 1 { rep.orig_cmds.push(seq[i]); }
+        rep.orig_len = rep.orig_cmds.len;
+
+        // Pre-shrink determinism check (fail-closed on flaky or state-leaking SUT!).
+        let pre_fail = pbt_replay_cmds(m, s, rep.orig_cmds[..], ResetFn, StepFn);
+        if pre_fail != failed_at {
+            for x in rep.orig_cmds { rep.shrunk_cmds.push(x); }
+            rep.shrunk_len = rep.shrunk_cmds.len;
+            rep.failing_step = failed_at;
+            rep.nondeterministic = true;
+            rep.replay_verified = false;
+            return false;
+        }
+
+        let budget = if opts.shrink_budget > 0 { opts.shrink_budget } else { 0 };
+        if opts.use_ddmin && budget > 0 && rep.orig_cmds.len > 1 {
+            if rep.orig_cmds.len > 64 && budget < rep.orig_cmds.len {
+                // Bounded binary chunk/prefix trim when `budget << orig_len` avoids O(N^2) post-budget ddmin spin.
+                for x in rep.orig_cmds { rep.shrunk_cmds.push(x); }
+                while rep.shrunk_cmds.len > 1 && rep.shrink_calls < budget {
+                    let half = rep.shrunk_cmds.len / 2;
+                    rep.shrink_calls += 1;
+                    if pbt_replay_cmds(m, s, rep.shrunk_cmds[..half], ResetFn, StepFn) >= 0 {
+                        rep.shrunk_cmds.pop_n(rep.shrunk_cmds.len - half);
+                    } else if rep.shrink_calls < budget {
+                        rep.shrink_calls += 1;
+                        if pbt_replay_cmds(m, s, rep.shrunk_cmds[half..], ResetFn, StepFn) >= 0 {
+                            let rem_n = rep.shrunk_cmds.len - half;
+                            for j in 0..rem_n { rep.shrunk_cmds[j] = rep.shrunk_cmds[half + j]; }
+                            rep.shrunk_cmds.pop_n(half);
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                let dd_ok = sim::shrink_ops_ddmin(rep.orig_cmds[..], rep.shrunk_cmds, true) { cand =>
+                    var pass = true;
+                    if cand.len == rep.orig_cmds.len {
+                        // Baseline already verified by `pre_fail == failed_at`; avoid burning a budget unit.
+                        pass = false;
+                    } else if rep.shrink_calls < budget {
+                        rep.shrink_calls += 1;
+                        pass = pbt_replay_cmds(m, s, cand, ResetFn, StepFn) < 0;
+                    }
+                    pass
+                };
+                if !dd_ok || rep.shrunk_cmds.len == 0 || rep.shrunk_cmds.len > rep.orig_cmds.len {
+                    rep.shrunk_cmds.clear();
+                    for x in rep.orig_cmds { rep.shrunk_cmds.push(x); }
+                }
+            }
+        } else {
+            for x in rep.orig_cmds { rep.shrunk_cmds.push(x); }
+        }
+
+        // Phase 2: Shrink each surviving `Cmd` payload via comptime `derive::shrink_any<Cmd>`.
+        if opts.shrink_values && rep.shrink_calls < budget {
+            for ci in 0..rep.shrunk_cmds.len {
+                if rep.shrink_calls >= budget { break; }
+                let rem = budget - rep.shrink_calls;
+                var cur_cmd = rep.shrunk_cmds[ci];
+                var first_base = true;
+                let _ = derive::shrink_any(cur_cmd, rem + 1) { cand_cmd =>
+                    var keep = false;
+                    if first_base {
+                        // Skip redundant baseline check on unchanged `cur_cmd` (already known failing).
+                        first_base = false;
+                        keep = true;
+                    } else if rep.shrink_calls < budget {
+                        rep.shrink_calls += 1;
+                        let saved = rep.shrunk_cmds[ci];
+                        rep.shrunk_cmds[ci] = cand_cmd;
+                        keep = pbt_replay_cmds(m, s, rep.shrunk_cmds[..], ResetFn, StepFn) >= 0;
+                        if !keep { rep.shrunk_cmds[ci] = saved; }
+                    }
+                    keep
+                };
+                rep.shrunk_cmds[ci] = cur_cmd;
+            }
+        }
+
+        // Post-shrink deterministic replay verification (fail-closed!).
+        var post_fail = pbt_replay_cmds(m, s, rep.shrunk_cmds[..], ResetFn, StepFn);
+        if post_fail >= 0 && post_fail + 1 < rep.shrunk_cmds.len {
+            rep.shrunk_cmds.pop_n(rep.shrunk_cmds.len - (post_fail + 1));
+            post_fail = pbt_replay_cmds(m, s, rep.shrunk_cmds[..], ResetFn, StepFn);
+        }
+        let post_fail2 = if post_fail >= 0 { pbt_replay_cmds(m, s, rep.shrunk_cmds[..], ResetFn, StepFn) } else { -1 };
+        if post_fail >= 0 && post_fail == rep.shrunk_cmds.len - 1 && post_fail == post_fail2 &&
+           rep.shrunk_cmds.len <= rep.orig_cmds.len {
+            rep.shrunk_len = rep.shrunk_cmds.len;
+            rep.failing_step = post_fail;
+            rep.replay_verified = true;
+        } else {
+            // Fail-closed fallback to verified original trace when post-shrink replay is non-deterministic.
+            rep.shrunk_cmds.clear();
+            for x in rep.orig_cmds { rep.shrunk_cmds.push(x); }
+            rep.shrunk_len = rep.shrunk_cmds.len;
+            rep.failing_step = pre_fail;
+            rep.nondeterministic = true;
+            rep.replay_verified = false;
+        }
+        return false;
+    }
+    return true;
+}
+
+// ChoiceTape-backed adaptive PBT driver (`checks::ChoiceTape` + `checks::tape_shrink`).
+// Fail-closed: rejects `TAPE_OVERRUN`/`TAPE_INVALID` as bugs, fails if 0 valid trials completed,
+// verifies deterministic pre- and post-shrink replay, and enforces `opts.shrink_budget`.
+struct TapePbtOpts {
+    seed:           u64 = 1,
+    trials:         i64 = 200,
+    max_steps:      i64 = 64,   // caller/harness step-cap convention (e.g. `sm::flow_harness_pbt`); ignored directly by `run_tape_pbt`
+    max_tape_bytes: i64 = 4096,
+    shrink_budget:  i64 = 512,
+}
+
+root struct TapePbtReport {
+    ok:               bool    = true,
+    trials_run:       i64     = 0,
+    valid_trials:     i64     = 0,
+    overruns:         i64     = 0,
+    invalid_draws:    i64     = 0,
+    failing_trial:    i64     = -1,
+    failing_seed:     u64     = 0,
+    orig_len:         i64     = 0,
+    shrunk_len:       i64     = 0,
+    shrink_calls:     i64     = 0,
+    replay_verified:  bool    = false,
+    nondeterministic: bool    = false,
+    orig_tape:        u8[>..] = [],
+    shrunk_tape:      u8[>..] = [],
+}
+
+fn run_tape_pbt<TrialFn: fn(checks::ChoiceTape&) -> bool>(
+    opts: TapePbtOpts, rep: TapePbtReport&
+) -> bool {
+    rep.ok = true;
+    rep.trials_run = 0;
+    rep.valid_trials = 0;
+    rep.overruns = 0;
+    rep.invalid_draws = 0;
+    rep.failing_trial = -1;
+    rep.failing_seed = 0;
+    rep.orig_len = 0;
+    rep.shrunk_len = 0;
+    rep.shrink_calls = 0;
+    rep.replay_verified = false;
+    rep.nondeterministic = false;
+    rep.orig_tape.clear();
+    rep.shrunk_tape.clear();
+
+    if opts.trials <= 0 || opts.max_tape_bytes <= 0 {
+        rep.ok = false;
+        return false;
+    }
+
+    let base_seed: u64 = if opts.seed != 0 { opts.seed } else { 0x9E3779B97F4A7C15 };
+    var tape = checks::ChoiceTape {};
+    for tr in 0..opts.trials {
+        rep.trials_run += 1;
+        let tseed = mix64(base_seed ^ (((tr as! u64) + 1) * 0x9E3779B97F4A7C15));
+        checks::tape_init_record(tape, tseed, opts.max_tape_bytes);
+        let ok = TrialFn(tape);
+        if tape.status == checks::TAPE_OVERRUN {
+            rep.overruns += 1;
+            continue;
+        }
+        if tape.status != checks::TAPE_VALID {
+            rep.invalid_draws += 1;
+            continue;
+        }
+        rep.valid_trials += 1;
+        if ok { continue; }
+
+        rep.ok = false;
+        rep.failing_trial = tr;
+        rep.failing_seed = tseed;
+        let used = if tape.pos < tape.bytes.len { tape.pos } else { tape.bytes.len };
+        if used > 0 { rep.orig_tape.append(tape.bytes[..used]); }
+        rep.orig_len = rep.orig_tape.len;
+
+        // Pre-shrink deterministic replay check (fail-closed: MUST consume identical `used` prefix!).
+        checks::tape_init_replay(tape, rep.orig_tape[..]);
+        let re_ok = TrialFn(tape);
+        if re_ok || !checks::tape_ok(tape) || tape.pos != used {
+            rep.shrunk_tape.append(rep.orig_tape[..]);
+            rep.shrunk_len = rep.shrunk_tape.len;
+            rep.nondeterministic = true;
+            rep.replay_verified = false;
+            return false;
+        }
+
+        let budget = if opts.shrink_budget > 0 { opts.shrink_budget } else { 0 };
+        if budget > 0 && rep.orig_tape.len > 0 {
+            let sr = checks::tape_shrink(rep.orig_tape[..], budget) { t =>
+                !TrialFn(t) && checks::tape_ok(t)
+            };
+            rep.shrink_calls = sr.oracle_calls;
+            // Double-replay post-shrink verification (fail-closed: exact consumed prefix & determinism!).
+            checks::tape_init_replay(tape, sr.shrunk[..]);
+            let p1 = !TrialFn(tape) && checks::tape_ok(tape);
+            let pos1 = tape.pos;
+            checks::tape_init_replay(tape, sr.shrunk[..]);
+            let p2 = !TrialFn(tape) && checks::tape_ok(tape);
+            let pos2 = tape.pos;
+            if sr.strict_descent_ok && p1 && p2 && pos1 == sr.shrunk.len && pos1 == pos2 &&
+               sr.shrunk.len <= rep.orig_tape.len {
+                rep.shrunk_tape.append(sr.shrunk[..]);
+                rep.shrunk_len = rep.shrunk_tape.len;
+                rep.replay_verified = true;
+            } else {
+                rep.shrunk_tape.append(rep.orig_tape[..]);
+                rep.shrunk_len = rep.shrunk_tape.len;
+                rep.nondeterministic = true;
+                rep.replay_verified = false;
+            }
+        } else {
+            rep.shrunk_tape.append(rep.orig_tape[..]);
+            rep.shrunk_len = rep.shrunk_tape.len;
+            rep.replay_verified = true;
+        }
+        return false;
+    }
+
+    // Fail-closed: if every trial hit TAPE_OVERRUN / TAPE_INVALID, NEVER report vacuous PASS!
+    if rep.valid_trials == 0 {
+        rep.ok = false;
+        return false;
+    }
+    return true;
 }
