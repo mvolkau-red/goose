@@ -6,6 +6,7 @@
 //      with `par for` + zone-map skip), Parquet v2 Zstd & Arrow IPC File write/read throughput.
 //   3. Stage 35A §6 SIMD/SWAR non-regression spot check (`crc32c`, `search::scan_fast` CSV, `zstd`).
 import std;
+import os;
 import prof;
 import sort_simd;
 import gfork_columns;
@@ -49,8 +50,8 @@ fn main() {
 
     // 1. Zero-pext AVX2 `compact_u32` vs scalar (65,536 u32 = 256 KiB, 50% selectivity)
     let CN: i64 = 65536;
-    var csrc: u32[>..] = [];
-    var cdst: u32[>..] = [];
+    var csrc:  u32[>..] = [];
+    var cdst:  u32[>..] = [];
     var cmask: u64[>..] = [];
     csrc.resize(CN, 0);
     cdst.resize(CN, 0);
@@ -75,7 +76,7 @@ fn main() {
     // 2. 2,048-row GforkColumns block sort: `sort_simd::sort_u32` vs `radix_sort_u32` vs `std::sort`
     var blk_orig: u32[2048] = [0; 2048];
     var blk_work: u32[2048] = [0; 2048];
-    var rng: u64 = 0x9E3779B97F4A7C15;
+    var rng:      u64       = 0x9E3779B97F4A7C15;
     for i in 0..2048 {
         rng = rng * 6364136223846793005 + 1442695040888963407;
         blk_orig[i] = (rng >> 32) as! u32;
@@ -132,18 +133,23 @@ fn main() {
 
     // 4. GforkColumns 10,000,000-row (4,883 morsels) Filter + 8-Group GroupBy
     //    (metric: f32 in [0..100), thresh=50.0 => 50% selectivity, val: f64, grp: u32 in 0..8)
-    let TOTAL_ROWS: i64 = 10000000;
+    var TOTAL_ROWS: i64 = 10000000;
+    let av = args();
+    if av.len >= 2 {
+        let v, ok = parse_int(av[1]);
+        if ok && v >= 4096 { TOTAL_ROWS = v; }
+    }
     let RG: i64 = gfork_columns::RG_ROWS;
     var tbl = gfork_columns::Table {};
-    gfork_columns::table_add_col(tbl, "grp",    gfork_columns::ColType.U32, false);
+    gfork_columns::table_add_col(tbl, "grp", gfork_columns::ColType.U32, false);
     gfork_columns::table_add_col(tbl, "metric", gfork_columns::ColType.F32, false);
-    gfork_columns::table_add_col(tbl, "val",    gfork_columns::ColType.F64, false);
+    gfork_columns::table_add_col(tbl, "val", gfork_columns::ColType.F64, false);
     var soa_t = gfork_columns::SoaMorselTable {};
 
     var b_grp: u32[2048] = [0; 2048];
     var b_met: f32[2048] = [0.0; 2048];
     var b_val: f64[2048] = [0.0; 2048];
-    var built: i64 = 0;
+    var built: i64       = 0;
     while built < TOTAL_ROWS {
         let n = if TOTAL_ROWS - built < RG { TOTAL_ROWS - built } else { RG };
         for i in 0..n {
@@ -162,7 +168,8 @@ fn main() {
 
     var g_sums: f64[>..] = [];
     var g_cnts: i64[>..] = [];
-    // 16 bytes/row scanned (u32 + f32 + f64) -> 160 MB/iter
+    // Periodic arm (`rid % 100 >= 50` hits contiguous 50-row runs -> ~51% of `vals`/`grps` cache lines skipped!).
+    // Physical bytes touched on periodic 50% selectivity: 4B metric + ~0.5 * 12B (grp+val) = 10 B/row vs 16 B/row logical!
     let r_col_gb = prof::repeat_test(TOTAL_ROWS * 16, 12, 800, 60) {
         gfork_columns::par_filter_groupby_u32_f64(tbl, 1, 50.0, 0, 8, 2, g_sums, g_cnts);
     };
@@ -170,19 +177,88 @@ fn main() {
         gfork_columns::par_soa_filter_groupby(soa_t, 50.0, 8, g_sums, g_cnts);
     };
     var tot_cnt: i64 = 0;
-    for c in g_cnts { tot_cnt += c; }
-    print("GforkColumns_10M_FilterGroupBy(Table)  : ", r_col_gb.min_ns / 1000000.0, " ms  (",
-          r_col_gb.gb_per_sec, " GB/s, ", TOTAL_ROWS / (r_col_gb.min_ns / 1e9) / 1e6, " M rows/s, hits=", tot_cnt, ")");
-    print("GforkColumns_10M_FilterGroupBy(128BSoA): ", r_soa_gb.min_ns / 1000000.0, " ms  (",
-          r_soa_gb.gb_per_sec, " GB/s, ", TOTAL_ROWS / (r_soa_gb.min_ns / 1e9) / 1e6, " M rows/s)");
+    for gi in 0..g_cnts.len { tot_cnt += g_cnts[gi]; }
+
+    // 4a-Shuffled (`54A-ANTI-OVERFIT-BENCH-GATE` V1+V3): Fisher-Yates shuffled rows inside each 2,048-row morsel
+    // so every cache line is touched honestly (phys == logical == 16 B/row = 160 MB DRAM) + exact per-group parity!
+    var soa_shuf = gfork_columns::SoaMorselTable {};
+    var shuf_prep_ns: f64 = 0.0;
+    var shuf_rng:     u64 = 0x54A35A1122334455;
+    built = 0;
+    while built < TOTAL_ROWS {
+        let n = if TOTAL_ROWS - built < RG { TOTAL_ROWS - built } else { RG };
+        for i in 0..n {
+            let rid = built + i;
+            b_grp[i] = (rid & 7) as! u32;
+            b_met[i] = (rid % 100);
+            b_val[i] = (rid % 1000) * 0.25;
+        }
+        var si = n - 1;
+        while si > 0 {
+            shuf_rng = shuf_rng * 6364136223846793005 + 1442695040888963407;
+            let j = ((shuf_rng >> 33) as i64) % (si + 1);
+            let tg = b_grp[si]; b_grp[si] = b_grp[j]; b_grp[j] = tg;
+            let tm = b_met[si]; b_met[si] = b_met[j]; b_met[j] = tm;
+            let tv = b_val[si]; b_val[si] = b_val[j]; b_val[j] = tv;
+            si -= 1;
+        }
+        let tp0 = clock_ns();
+        gfork_columns::append_soa_morsel(soa_shuf, b_grp[..n], b_met[..n], b_val[..n]);
+        shuf_prep_ns += clock_ns() - tp0;
+        built += n;
+    }
+    var s_sums: f64[>..] = [];
+    var s_cnts: i64[>..] = [];
+    let r_soa_shuf = prof::repeat_test(TOTAL_ROWS * 16, 12, 800, 60) {
+        gfork_columns::par_soa_filter_groupby(soa_shuf, 50.0, 8, s_sums, s_cnts);
+    };
+    var grp_parity = s_cnts.len == g_cnts.len && s_sums.len == g_sums.len && g_cnts.len == 8;
+    if grp_parity {
+        for gi in 0..g_cnts.len {
+            if s_cnts[gi] != g_cnts[gi] || abs(s_sums[gi] - g_sums[gi]) >= 1e-3 { grp_parity = false; }
+        }
+    }
+    assert(grp_parity);
+
+    let mc = prof::metal_caps();
+    let ws_bytes = TOTAL_ROWS * 16;
+    let per_phys_bytes = TOTAL_ROWS * 10; // ~4B metric + 50% of 12B (grp+val) cache-line skip on periodic runs
+    let rf_per = prof::audit_roofline(mc, ws_bytes, per_phys_bytes, ws_bytes, r_soa_gb.min_ns);
+    let rf_shuf = prof::audit_roofline(mc, ws_bytes, ws_bytes, ws_bytes, r_soa_shuf.min_ns);
+    let cliff_ratio = (r_soa_shuf.min_ns as f64) / max(1, r_soa_gb.min_ns);
+    print("GforkColumns_10M_FilterGroupBy(Table,Periodic)  : ", r_col_gb.min_ns / 1000000.0, " ms  (",
+          r_col_gb.gb_per_sec, " GB/s logical, ", TOTAL_ROWS / (r_col_gb.min_ns / 1e9) / 1e6, " M rows/s, hits=", tot_cnt, ")");
+    print("GforkColumns_10M_FilterGroupBy(128BSoA,Periodic): ", r_soa_gb.min_ns / 1000000.0, " ms  (",
+          rf_per.phys_gbps, " GB/s phys / ", rf_per.logical_gbps, " GB/s logical [", prof::cache_tier_name(rf_per.tier), "])");
+    print("GforkColumns_10M_FilterGroupBy(128BSoA,Shuffled): ", r_soa_shuf.min_ns / 1000000.0, " ms  (",
+          rf_shuf.phys_gbps, " GB/s phys [", prof::cache_tier_name(rf_shuf.tier), "], shuf/per=", cliff_ratio, "x, parity=EXACT)");
+    var bcard_out: u8[>..] = [];
+    let _ = prof::emit_bench_card_jsonl(bcard_out, prof::BenchCard {
+        bench_name:         "phase35a_columns_10m_filter_groupby_shuffled",
+        mechanism_tag:      "128B_soa_morsel_par_filter_groupby_dense_tile",
+        scope_tag:          "[DRAM 160MiB, Compiled Kernel, no in-process external rival; num_groups<=256 dense tile; sparse >256 tracked in 54B-COLUMNAR-SIMD-CODECS]",
+        when_rival_wins:    "DuckDB/Umbra win on arbitrary SQL planning, high-cardinality sparse num_groups>256 (until 54B), and cold compressed Parquet disk scans.",
+        mem_tier:           rf_shuf.tier,
+        phys_gbps:          rf_shuf.phys_gbps,
+        logical_gbps:       rf_shuf.logical_gbps,
+        roofline_pct:       rf_shuf.roofline_pct,
+        prep_ns:            shuf_prep_ns,
+        exec_ns:            r_soa_shuf.min_ns,
+        perturbation_cliff: cliff_ratio,
+        rival_speedup:      1.0,
+        physics_ok:         rf_shuf.passed,
+        perturbation_ok:    cliff_ratio <= 3.0,
+        parity_ok:          grp_parity,
+    });
+    print(bcard_out[..]);
 
     // 4b. `RawVarlen` Contiguous RG-Slab 2B Rare-Pair AVX2 Prefilter (`filter_str_contains` & `filter_str_regex`)
     var stbl = gfork_columns::Table {};
     gfork_columns::table_add_col(stbl, "msg", gfork_columns::ColType.Str, false);
-    var raw_rows: (const u8[:])[>..] = [];
-    var row_arena: u8[>..] = [];
-    var r_offs: i64[>..] = [];
-    var r_lens: i64[>..] = [];
+    var raw_rows:  (const u8[:])[>..] = [];
+    var row_arena: u8[>..]            = [];
+    var r_offs:    i64[>..]           = [];
+    var r_lens:    i64[>..]           = [];
     for i in 0..RG {
         let o0 = row_arena.len;
         if (i % 100) == 17 {
@@ -215,9 +291,9 @@ fn main() {
 
     // 5. Parquet v2 (ZSTD) & Arrow IPC File throughput over 200k rows (3.2 MB raw)
     var io_t = gfork_columns::Table {};
-    gfork_columns::table_add_col(io_t, "grp",    gfork_columns::ColType.U32, false);
+    gfork_columns::table_add_col(io_t, "grp", gfork_columns::ColType.U32, false);
     gfork_columns::table_add_col(io_t, "metric", gfork_columns::ColType.F32, false);
-    gfork_columns::table_add_col(io_t, "val",    gfork_columns::ColType.F64, false);
+    gfork_columns::table_add_col(io_t, "val", gfork_columns::ColType.F64, false);
     var io_rows: i64 = 0;
     while io_rows < 204800 {
         for i in 0..RG {

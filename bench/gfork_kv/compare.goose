@@ -8,15 +8,25 @@
 //   3. Ordered Range Scan (`select`/cmov binary search) vs SQLite 3.49.1 B-Tree range query
 //   4. Pipelined `#bits` Binary Wire vs RESP3 (P16 batches)
 //   5. Evicted Cold `O_DIRECT` BLAKE3-256 Verified Point Reads (64 flushed keys, 4 KiB direct I/O)
-import std, os, fs, sim, prof, storage_sim, gfork_core, gfork_kv, gfork_wire, sqlite, blake3;
+import std, os, fs, sim, prof, binary, storage_sim, gfork_core, gfork_kv, gfork_wire, sqlite, blake3;
 
 fn req(cond: bool, msg: const u8[:]) {
     if !cond { abort(msg); }
 }
 
-fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) {
+pure fn xor_payload_64b(v: const u8[:]) -> u64 {
+    var x: u64 = 0;
+    var b: i64 = 0;
+    while b + 8 <= v.len {
+        x ^= binary::u64le(v, b);
+        b += 8;
+    }
+    return x;
+}
+
+fn bench_embedded_vs_sqlite(work_dir: const u8[:], n_dram_in: i64, metrics: prof::Metric[>..]&) {
     let _ = fs::make_dirs(work_dir);
-    let n_keys: i64 = 2048;
+    let n_keys:  i64 = 2048;
     let n_reads: i64 = 16384;
 
     // ---- 1. Setup GforkKV (Hot + Ordered + Cold O_DIRECT) ----
@@ -36,10 +46,11 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
     };
     req(gfork_kv::kv_open_direct(kv, core, dev, s, kcfg, work_dir, kv_img[..], true), "kv_open_direct failed");
 
-    var keys_buf: u8[>..] = [];
-    var k_offs: i64[>..] = [];
-    var k_lens: i64[>..] = [];
-    let val64: u8[64] = [0x41; 64];
+    var keys_buf: u8[>..]  = [];
+    var k_offs:   i64[>..] = [];
+    var k_lens:   i64[>..] = [];
+    var val64:    u8[64]   = [0; 64];
+    for i in 0..64 { val64[i] = ((i * 31 + 7) & 255) as! u8; }
     for i in 0..n_keys {
         let ko = keys_buf.len;
         format(keys_buf, "user:", if i < 10 { "000" } else if i < 100 { "00" } else if i < 1000 { "0" } else { "" }, i);
@@ -68,7 +79,7 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
     let st_get = sqlite::prepare(db, "SELECT v FROM kv WHERE k = ?;");
     let st_rng = sqlite::prepare(db, "SELECT k FROM kv WHERE k >= ? AND k < ? LIMIT 64;");
 
-    // ---- Benchmark A: Hot Point Reads (GforkKV zero-copy vs SQLite WAL) ----
+    // ---- Benchmark A: Hot Point Reads `[L2 2k]` touching FULL 64B payload (GforkKV zero-copy vs SQLite WAL) ----
     var sink: i64 = 0;
     let rep_kv_hot = prof::repeat_test(n_reads * 64, 12, 200, 60) {
         var acc: i64 = 0;
@@ -76,7 +87,10 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
             let idx = (i * 131) & (n_keys - 1);
             let k = keys_buf[k_offs[idx]..k_offs[idx] + k_lens[idx]];
             let v, hit = gfork_kv::kv_get_view(kv, k);
-            if hit { acc += v.len; }
+            if hit && v.len > 0 {
+                // Touch ALL 64B (8x8B u64le) so value payload DRAM/L2 traffic is real on both engines.
+                acc += v.len + ((xor_payload_64b(v) & 255) as i64);
+            }
         }
         sink += acc;
     };
@@ -91,32 +105,106 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
             if sqlite::step(st_get) == 1 {
                 sq_out.clear();
                 sqlite::col_text(st_get, 0, sq_out);
-                acc += sq_out.len;
+                acc += sq_out.len + ((xor_payload_64b(sq_out[..]) & 255) as i64);
             }
         }
         sink += acc;
     };
 
-    // ---- Benchmark B: 8-in-flight MLP Batched `mget` index gather (16-key batches x 1024; 16B hash+idx/key) ----
-    var batch_kbuf: u8[>..] = [];
+    // ---- Benchmark B: 8-in-flight MLP Batched `mget` rotating 64 distinct 16-key batches across the full keyspace! ----
+    var batch_kbuf: u8[>..]  = [];
     var batch_offs: i64[>..] = [];
     var batch_lens: i64[>..] = [];
-    for j in 0..16 {
-        let idx = (j * 97) & (n_keys - 1);
-        let bo = batch_kbuf.len;
-        batch_kbuf.append(keys_buf[k_offs[idx]..k_offs[idx] + k_lens[idx]]);
-        batch_offs.push(bo);
-        batch_lens.push(k_lens[idx]);
+    let n_rot_batches: i64 = 64;
+    for b_idx in 0..n_rot_batches {
+        for j in 0..16 {
+            let idx = ((b_idx * 16 + j) * 97) & (n_keys - 1);
+            let bo = batch_kbuf.len;
+            batch_kbuf.append(keys_buf[k_offs[idx]..k_offs[idx] + k_lens[idx]]);
+            batch_offs.push(bo);
+            batch_lens.push(k_lens[idx]);
+        }
     }
     var mget_out: i64[>..] = [];
     let rep_kv_mget = prof::repeat_test(1024 * 16 * 16, 12, 200, 60) {
         var acc: i64 = 0;
-        for _ in 0..1024 {
-            gfork_kv::kv_mget_indices(kv, batch_kbuf[..], batch_offs[..], batch_lens[..], mget_out);
+        for bi in 0..1024 {
+            let rb = (bi & (n_rot_batches - 1)) * 16;
+            gfork_kv::kv_mget_indices(kv, batch_kbuf[..], batch_offs[rb..(rb + 16)], batch_lens[rb..(rb + 16)], mget_out);
             acc += mget_out.len;
         }
         sink += acc;
     };
+
+    // ---- Benchmark A2 (`54A-ANTI-OVERFIT-BENCH-GATE` V1): DRAM-Tier (`N=262,144` keys, >24 MiB) Random vs Seq 64B Reads ----
+    let n_dram: i64 = n_dram_in;
+    let dram_img = str(work_dir, "/bench_kv_dram.img");
+    if file_exists(dram_img[..]) { let _ = delete_file(dram_img[..]); }
+    var ddev = storage_sim::DirectIoRing {};
+    var dcore = gfork_core::GforkCore {};
+    var dkv = gfork_kv::GforkKV {};
+    let dcfg = gfork_kv::KvConfig {
+        n_shards:       4,
+        durability:     gfork_kv::Durability.Volatile,
+        ordered:        false,
+        tamper_evident: false,
+        wal_zone_bytes: 262144,
+    };
+    req(gfork_kv::kv_open_direct(dkv, dcore, ddev, s, dcfg, work_dir, dram_img[..], true), "dram kv_open_direct failed");
+    let t_dprep0 = clock_ns();
+    var dkeys_buf: u8[>..]  = [];
+    var dk_offs:   i64[>..] = [];
+    var dk_lens:   i64[>..] = [];
+    for i in 0..n_dram {
+        let ko = dkeys_buf.len;
+        format(dkeys_buf, "d:", i);
+        let kl = dkeys_buf.len - ko;
+        dk_offs.push(ko);
+        dk_lens.push(kl);
+        let _, _ = gfork_kv::kv_put(dkv, dcore, ddev, s, dkeys_buf[ko..ko + kl], val64[..]);
+    }
+    let dram_prep_ns = (clock_ns() - t_dprep0) as f64;
+    let exp_xor64 = xor_payload_64b(val64[..]);
+    var dram_hits: i64 = 0;
+    var dram_bad:  i64 = 0;
+    var pr_chk:    u64 = 0x9E3779B97F4A7C15;
+    for _ in 0..n_reads {
+        pr_chk = pr_chk * 6364136223846793005 + 1442695040888963407;
+        let idx = ((pr_chk >> 32) as i64) & (n_dram - 1);
+        let k = dkeys_buf[dk_offs[idx]..dk_offs[idx] + dk_lens[idx]];
+        let v, hit = gfork_kv::kv_get_view(dkv, k);
+        if hit && v.len == 64 && xor_payload_64b(v) == exp_xor64 { dram_hits += 1; } else { dram_bad += 1; }
+    }
+    let dram_parity_ok = dram_hits == n_reads && dram_bad == 0;
+    req(dram_parity_ok, "DRAM 262k kv_get_view parity mismatch!");
+    var seq_base: i64 = 0;
+    let rep_kv_dram_seq = prof::repeat_test(n_reads * 64, 8, 200, 30) {
+        var acc: i64 = 0;
+        let sb = seq_base;
+        seq_base = (seq_base + n_reads) & (n_dram - 1);
+        for i in 0..n_reads {
+            let idx = (sb + i) & (n_dram - 1);
+            let k = dkeys_buf[dk_offs[idx]..dk_offs[idx] + dk_lens[idx]];
+            let v, hit = gfork_kv::kv_get_view(dkv, k);
+            if hit && v.len > 0 { acc += v.len + ((xor_payload_64b(v) & 255) as i64); }
+        }
+        sink += acc;
+    };
+    var pr_dram: u64 = 0x9E3779B97F4A7C15;
+    let rep_kv_dram = prof::repeat_test(n_reads * 64, 8, 200, 30) {
+        var acc: i64 = 0;
+        var pr = pr_dram;
+        for _ in 0..n_reads {
+            pr = pr * 6364136223846793005 + 1442695040888963407;
+            let idx = ((pr >> 32) as i64) & (n_dram - 1);
+            let k = dkeys_buf[dk_offs[idx]..dk_offs[idx] + dk_lens[idx]];
+            let v, hit = gfork_kv::kv_get_view(dkv, k);
+            if hit && v.len > 0 { acc += v.len + ((xor_payload_64b(v) & 255) as i64); }
+        }
+        pr_dram = pr;
+        sink += acc;
+    };
+    storage_sim::direct_close(ddev);
 
     // ---- Benchmark C: Ordered Range Scan (`select`/cmov vs SQLite B-Tree) ----
     var rng_out: i64[>..] = [];
@@ -140,7 +228,7 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
     };
 
     // ---- Benchmark D: Pipelined Wire Dispatch (P16 `#bits` binary vs P16 RESP3) ----
-    var bin_p16: u8[>..] = [];
+    var bin_p16:  u8[>..] = [];
     var resp_p16: u8[>..] = [];
     for j in 0..16 {
         let idx = (j * 53) & (n_keys - 1);
@@ -248,9 +336,14 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
     let wire_p16_ops = if rep_wire_p16.min_ns > 0 { 16384.0 * 1e9 / rep_wire_p16.min_ns } else { 0.0 };
     let resp_p16_ops = if rep_resp_p16.min_ns > 0 { 16384.0 * 1e9 / rep_resp_p16.min_ns } else { 0.0 };
     let kv_cold_ops = if rep_kv_cold.min_ns > 0 { (n_cold_reads * 1e9) / rep_kv_cold.min_ns } else { 0.0 };
+    let kv_dram_ops = if rep_kv_dram.min_ns > 0 { (n_reads * 1e9) / rep_kv_dram.min_ns } else { 0.0 };
+    let mc = prof::metal_caps();
+    let rf_l2 = prof::audit_roofline(mc, n_keys * 96, n_reads * 64, n_reads * 64, rep_kv_hot.min_ns);
+    let rf_dram = prof::audit_roofline(mc, n_dram * 96, n_reads * 64, n_reads * 64, rep_kv_dram.min_ns);
 
     var rep_txt: u8[>..] = [];
-    prof::format_rep(rep_txt, "gfork_kv_hot_get ", rep_kv_hot);
+    prof::format_rep(rep_txt, "gfork_kv_l2_get  ", rep_kv_hot);
+    prof::format_rep(rep_txt, "gfork_kv_dram_get", rep_kv_dram);
     prof::format_rep(rep_txt, "sqlite3_wal_get  ", rep_sq_hot);
     prof::format_rep(rep_txt, "gfork_kv_mget_mlp", rep_kv_mget);
     prof::format_rep(rep_txt, "gfork_kv_range64 ", rep_kv_rng);
@@ -259,14 +352,38 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
     prof::format_rep(rep_txt, "wire_resp3_p16   ", rep_resp_p16);
     prof::format_rep(rep_txt, "gfork_kv_cold_io ", rep_kv_cold);
     print(rep_txt[..]);
-    print("Speedups: hot_get=", kv_hot_ops / max(sq_hot_ops, 1.0), "x  range64=",
-          kv_rng_ops / max(sq_rng_ops, 1.0), "x  wire_p16_vs_resp3=",
+    print("Tiers: l2_2k=[", prof::cache_tier_name(rf_l2.tier), "] ", (rep_kv_hot.min_ns as f64) / n_reads,
+          " ns/op | dram_262k=[", prof::cache_tier_name(rf_dram.tier), "] ", (rep_kv_dram.min_ns as f64) / n_reads,
+          " ns/op (dram/l2=", (rep_kv_dram.min_ns as f64) / max(1, rep_kv_hot.min_ns), "x)\n");
+    print("Speedups: hot_get_l2=", kv_hot_ops / max(sq_hot_ops, 1.0), "x  dram_262k_ops=", kv_dram_ops,
+          "  range64=", kv_rng_ops / max(sq_rng_ops, 1.0), "x  wire_p16_vs_resp3=",
           wire_p16_ops / max(resp_p16_ops, 1.0), "x  cold_odirect_ops=", kv_cold_ops,
           "  durable_write_p50_us(kv/sq)=", kv_ws.p50_val, "/", sq_ws.p50_val,
           "  durable_write_p99_us(kv/sq)=", kv_ws.p99_val, "/", sq_ws.p99_val,
           "  blake3_parity=EXACT  (sink=", sink, ")\n");
+    let dram_cliff = (rep_kv_dram.min_ns as f64) / max(1, rep_kv_dram_seq.min_ns);
+    var bcard_out: u8[>..] = [];
+    let _ = prof::emit_bench_card_jsonl(bcard_out, prof::BenchCard {
+        bench_name:         "gfork_kv_dram_get_view",
+        mechanism_tag:      "swisstable_zero_copy_kv_get_view_64b_payload",
+        scope_tag:          "[DRAM/L3 random vs seq 64B payload; conservative speedup vs L2 SQLite WAL]",
+        when_rival_wins:    "SQLite wins on ad-hoc SQL joins/secondary indexes and multi-process file-locked reads without a server; DRAM 262k random lookups are ~2-6x slower than L2-resident 2k keys.",
+        mem_tier:           rf_dram.tier,
+        phys_gbps:          rf_dram.phys_gbps,
+        logical_gbps:       rf_dram.logical_gbps,
+        roofline_pct:       rf_dram.roofline_pct,
+        prep_ns:            dram_prep_ns,
+        exec_ns:            rep_kv_dram.min_ns,
+        perturbation_cliff: dram_cliff,
+        rival_speedup:      kv_dram_ops / max(sq_hot_ops, 1.0),
+        physics_ok:         rf_dram.passed,
+        perturbation_ok:    dram_cliff <= 3.0,
+        parity_ok:          d_kv[..] == d_sq[..] && dram_parity_ok,
+    });
+    print(bcard_out[..]);
 
     metrics.push(prof::Metric { name: "gfork_kv_hot_get_ops", unit: "ops/s", value: kv_hot_ops, higher_is_better: true });
+    metrics.push(prof::Metric { name: "gfork_kv_dram_get_ops", unit: "ops/s", value: kv_dram_ops, higher_is_better: true });
     metrics.push(prof::Metric { name: "sqlite3_wal_get_ops", unit: "ops/s", value: sq_hot_ops, higher_is_better: true });
     metrics.push(prof::Metric { name: "gfork_kv_mget_mlp_ops", unit: "ops/s", value: kv_mget_ops, higher_is_better: true });
     metrics.push(prof::Metric { name: "gfork_kv_range64_ops", unit: "ops/s", value: kv_rng_ops, higher_is_better: true });
@@ -281,25 +398,29 @@ fn bench_embedded_vs_sqlite(work_dir: const u8[:], metrics: prof::Metric[>..]&) 
 
 fn main() {
     let av = args();
-    var av_c: (const u8[:])[>..] = [];
-    var work_dir: u8[>..] = [];
+    var av_c:     (const u8[:])[>..] = [];
+    var work_dir: u8[>..]            = [];
     work_dir.append(".work/bench_gfork_kv");
-    var i: i64 = 0;
+    var n_dram_keys: i64 = 262144;
+    var i:           i64 = 0;
     while i < av.len {
         av_c.push(av[i]);
         if av[i] == "--work-dir" && i + 1 < av.len {
             work_dir.clear();
             work_dir.append(av[i + 1]);
+        } else if av[i] == "--dram-keys" && i + 1 < av.len {
+            let v, ok = parse_int(av[i + 1]);
+            if ok && v >= 2048 && (v & (v - 1)) == 0 { n_dram_keys = v; }
         }
         i += 1;
     }
     var base_path: u8[>..] = [];
     var save_path: u8[>..] = [];
-    var max_reg: f64 = 5.0;
+    var max_reg:   f64     = 5.0;
     prof::parse_baseline_args(av_c[..], base_path, save_path, max_reg, 5.0);
 
     var metrics: prof::Metric[>..] = [];
-    bench_embedded_vs_sqlite(work_dir[..], metrics);
+    bench_embedded_vs_sqlite(work_dir[..], n_dram_keys, metrics);
 
     if save_path.len > 0 {
         req(prof::save_baseline(save_path[..], metrics[..]), "save_baseline failed");
