@@ -227,7 +227,7 @@ fn sdlc_dir_lock_acquire(root_dir: const u8[:], lock_name: const u8[:], timeout_
 
     let stale_ns: i64 = max(1000, stale_ms) * 1000000;
     let lim_ns:   i64 = max(0, timeout_ms) * 1000000;
-    var backoff:  i64 = 10;
+    var backoff: i64 = 10;
     var last_touch_ns = t0_ns;
     var evict_d: u8[>..] = [];
     format(evict_d, ldir[..], "/", lock_name, "_evict.lock.d");
@@ -354,6 +354,87 @@ fn sdlc_dir_lock_release(root_dir: const u8[:], lock_name: const u8[:], token: c
     let _ = delete_file(rel_o[..]);
     let _ = delete_dir(rel_d[..]);
     return true;
+}
+
+// Serialized stale-lock eviction using `<lock_name>_evict.lock.d` + re-stat under exclusivity
+// (prevents TOCTOU eviction of a peer's brand-new live lock!).
+fn sdlc_dir_lock_evict_if_stale(root_dir: const u8[:], lock_name: const u8[:], stale_ms: i64) -> bool {
+    if !sdlc_valid_lock_name(lock_name) || ends_with(lock_name, "_evict") || stale_ms <= 0 { return false; }
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
+    var ldir: u8[>..] = [];
+    fs::join(ldir, sroot[..], ".gfork/local");
+    var lock_d: u8[>..] = [];
+    format(lock_d, ldir[..], "/", lock_name, ".lock.d");
+    var lock_owner: u8[>..] = [];
+    fs::join(lock_owner, lock_d[..], "owner.json");
+    var evict_d: u8[>..] = [];
+    format(evict_d, ldir[..], "/", lock_name, "_evict.lock.d");
+    var evict_owner: u8[>..] = [];
+    fs::join(evict_owner, evict_d[..], "owner.json");
+    let stale_ns = stale_ms * 1000000;
+    let now0 = time_ns();
+    var s0: i64 = 0; var m0: i64 = 0; var k0: u8 = 0;
+    var hs0 = stat_raw(lock_owner[..], s0, m0, k0);
+    if !hs0 { hs0 = stat_raw(lock_d[..], s0, m0, k0); }
+    if !hs0 || !sdlc_is_stale_mtime_ns(m0, now0, stale_ns) { return false; }
+
+    let p_id = pid();
+    g_sdlc_lock_seq += 1;
+    let seq = g_sdlc_lock_seq;
+    let ev_ns = clock_ns();
+    var ev_st: u8[>..] = [];
+    format(ev_st, ldir[..], "/", lock_name, ".", p_id, ".", seq, ".", ev_ns, ".evst.d");
+    var ev_st_o: u8[>..] = [];
+    fs::join(ev_st_o, ev_st[..], "owner.json");
+    var obuf: u8[>..] = [];
+    format(obuf, "{\"evict\":true,\"pid\":", p_id, ",\"ts_ns\":", now0, "}\n");
+    if !make_dir(ev_st[..]) || !write_file(ev_st_o[..], obuf[..]) {
+        let _ = delete_file(ev_st_o[..]);
+        let _ = delete_dir(ev_st[..]);
+        return false;
+    }
+    var got_ev = rename_file(ev_st[..], evict_d[..]);
+    if !got_ev {
+        var esz: i64 = 0; var emt: i64 = 0; var ekd: u8 = 0;
+        if stat_raw(evict_owner[..], esz, emt, ekd) && sdlc_is_stale_mtime_ns(emt, time_ns(), stale_ns) {
+            var ev_old: u8[>..] = [];
+            format(ev_old, ldir[..], "/", lock_name, ".", p_id, ".", seq, ".", ev_ns, ".evold.d");
+            if rename_file(evict_d[..], ev_old[..]) {
+                var eo: u8[>..] = []; fs::join(eo, ev_old[..], "owner.json");
+                let _ = delete_file(eo[..]); let _ = delete_dir(ev_old[..]);
+                got_ev = rename_file(ev_st[..], evict_d[..]);
+            }
+        }
+    }
+    if !got_ev {
+        let _ = delete_file(ev_st_o[..]);
+        let _ = delete_dir(ev_st[..]);
+        return false;
+    }
+    var evicted = false;
+    let now2 = time_ns();
+    var s2: i64 = 0; var m2: i64 = 0; var k2: u8 = 0;
+    var hs2 = stat_raw(lock_owner[..], s2, m2, k2);
+    if !hs2 { hs2 = stat_raw(lock_d[..], s2, m2, k2); }
+    if hs2 && sdlc_is_stale_mtime_ns(m2, now2, stale_ns) {
+        var stale_d: u8[>..] = [];
+        format(stale_d, ldir[..], "/", lock_name, ".", p_id, ".", seq, ".", ev_ns, ".stale.d");
+        if rename_file(lock_d[..], stale_d[..]) {
+            var stale_o: u8[>..] = [];
+            fs::join(stale_o, stale_d[..], "owner.json");
+            let _ = delete_file(stale_o[..]);
+            let _ = delete_dir(stale_d[..]);
+            evicted = true;
+        }
+    }
+    var ev_rel: u8[>..] = [];
+    format(ev_rel, ldir[..], "/", lock_name, ".", p_id, ".", seq, ".", clock_ns(), ".evrel.d");
+    if rename_file(evict_d[..], ev_rel[..]) {
+        var ero: u8[>..] = []; fs::join(ero, ev_rel[..], "owner.json");
+        let _ = delete_file(ero[..]); let _ = delete_dir(ev_rel[..]);
+    }
+    return evicted;
 }
 
 // ---- Portable `.gfork/store.v1` `store_id` & Key Derivation (delegates to canonical `cas::ensure_gfork_store`) ----
@@ -1095,8 +1176,8 @@ fn sdlc_flush_inbox(root_dir: const u8[:]) -> i64, bool {
     };
     if !any_ev { return 0, true; }
 
-    var ltok: u8[>..] = [];
-    var lwait: i64 = 0;
+    var ltok:  u8[>..] = [];
+    var lwait: i64     = 0;
     let locked = sdlc_dir_lock_acquire(sroot[..], "inbox", 5000, 60000, ltok, lwait);
     if !locked { return 0, false; }
     defer { let _ = sdlc_dir_lock_release(sroot[..], "inbox", ltok[..]); };
@@ -1272,7 +1353,7 @@ fn sdlc_load_state(root_dir: const u8[:], st: SdlcState&, flush_inbox: bool = tr
         }
     } else if ok_all && has_log1 && st.events_total > 0 {
         // Seqlock check: only write `mmr.tip` if `(sz, mt)` stayed identical and inbox remained empty!
-        var sz2: i64 = 0; var mt2: i64 = 0; var kd2: u8 = 0;
+        var sz2:   i64     = 0; var mt2: i64 = 0; var kd2: u8 = 0;
         var tip_p: u8[>..] = [];
         fs::join(tip_p, sroot[..], ".gfork/local/mmr.tip");
         if !file_exists(tip_p[..]) && stat_raw(log_p[..], sz2, mt2, kd2) && kd2 == 1 &&
@@ -1380,7 +1461,7 @@ fn sdlc_append_episode(root_dir: const u8[:], op: const u8[:], req_id: const u8[
 
 // `54A-PARALLEL-SWARM-READY`: Append atomic parallel-worker velocity telemetry episode (`op="swarm_land"`).
 fn sdlc_append_velocity_episode(root_dir: const u8[:], req_id: const u8[:], worker_id: const u8[:],
-                                lane: const u8[:], verdict: const u8[:], active_k: i64,
+                                lane:   const u8[:], verdict: const u8[:], active_k: i64,
                                 wall_s: i64, wait_s: i64, rebase_cnt: i64,
                                 conflict_files: i64) -> bool {
     var sroot: u8[>..] = [];
@@ -1824,8 +1905,8 @@ fn sdlc_propagate_jtms_stale(st: SdlcState&) {
         if sdlc_str(st, st.entities[i].status) == "MERGED" { stop_merged[i] = 1; }
     }
     let empty_stop: u8[>..] = [];
-    var cone:  u32[>..] = [];
-    var seeds: u32[1]   = [0];
+    var cone:          u32[>..]  = [];
+    var seeds:         u32[1]    = [0];
     var stale_is_kill: bool[>..] = [];
     stale_is_kill.resize(n, false);
     for u in 0..n {
@@ -2164,8 +2245,8 @@ fn sdlc_pick_disjoint_top_k(st: const SdlcState&, k: i64, lane_filter: const u8[
     // Count active tickets per lane + active cone indices + active human-accepted REQ downstream fanout
     // (excludes PROPOSED/DRAFT spam to preserve `54A-SDLC-ANTI-GAMING-GATE` stage-band firewall!).
     var active_idxs: i64[>..] = [];
-    var act_cpp: i64 = 0;
-    var act_gpu: i64 = 0;
+    var act_cpp:     i64      = 0;
+    var act_gpu:     i64      = 0;
     var unblock_deg: i64[>..] = [];
     unblock_deg.resize(st.entities.len, 0);
     for i in 0..st.entities.len {
@@ -2323,7 +2404,7 @@ fn sdlc_plan_render_str(st: const SdlcState&, out: u8[>..]&) {
     out.append("| :--- | :---: | :---: | :--- | :--- | :--- |\n");
 
     var req_idx: i64[>..] = [];
-    var ent_sc: f64[>..] = [];
+    var ent_sc:  f64[>..] = [];
     ent_sc.resize(st.entities.len, 0.0);
     for i in 0..st.entities.len {
         if sdlc_str(st, st.entities[i].kind) == "REQ" {
@@ -2424,7 +2505,7 @@ fn sdlc_sync_live_docs(root_dir: const u8[:], st: const SdlcState&, head_sha: co
     let sha_s: const u8[:] = if head_sha.len > 0 { head_sha } else { "local" };
 
     var active_csv: u8[>..] = [];
-    var n_act: i64 = 0;
+    var n_act:      i64     = 0;
     for e in st.entities {
         if sdlc_str(st, e.kind) != "REQ" { continue; }
         let es = sdlc_str(st, e.status);
@@ -2535,8 +2616,8 @@ fn sdlc_format_mmr_delta(root_dir: const u8[:], prev_mmr: const u8[:], active_ti
     }
 
     // Collect notable events from pending inbox FIRST (newest unflushed researcher adds!) then ledger tail.
-    var items: u8[>..] = [];
-    var n_items: i64 = 0;
+    var items:   u8[>..] = [];
+    var n_items: i64     = 0;
     var overlap_hit = false;
     var ev = SdlcEvent {};
     fn consider_delta_line(ln: const u8[:], active_ticket: const u8[:], eff_cone: const u8[:],
@@ -4231,10 +4312,10 @@ fn sdlc_format_velocity(root_dir: const u8[:], as_json: bool, out: u8[>..]&) {
     out.clear();
     var sroot: u8[>..] = [];
     if !sdlc_resolve_state_root(root_dir, sroot) { return; }
-    var n_lands: i64 = 0; var n_pass: i64 = 0; var n_conf: i64 = 0;
-    var sum_wall: i64 = 0; var sum_wait: i64 = 0; var sum_k: i64 = 0;
-    var n_cpp: i64 = 0; var n_goose: i64 = 0; var n_gpu: i64 = 0;
-    var ep_dir: u8[>..] = [];
+    var n_lands:  i64     = 0; var n_pass: i64 = 0; var n_conf: i64 = 0;
+    var sum_wall: i64     = 0; var sum_wait: i64 = 0; var sum_k: i64 = 0;
+    var n_cpp:    i64     = 0; var n_goose: i64 = 0; var n_gpu: i64 = 0;
+    var ep_dir:   u8[>..] = [];
     fs::join(ep_dir, sroot[..], ".gfork/episodes");
     if is_dir(ep_dir[..]) {
         var listing: u8[>..] = [];
@@ -4251,7 +4332,7 @@ fn sdlc_format_velocity(root_dir: const u8[:], as_json: bool, out: u8[>..]&) {
                             if tr.len >= 2 && tr[0] == '{' && find_bytes(tr, "\"op\":\"swarm_land\"") >= 0 {
                                 var jr = json::reader(tr);
                                 var verd: u8[>..] = []; var ln_s: u8[>..] = [];
-                                var ws: i64 = 0; var wt: i64 = 0; var ak: i64 = 1;
+                                var ws:   i64     = 0; var wt: i64 = 0; var ak: i64 = 1;
                                 json::each_member(jr) { k =>
                                     if k == "verdict" && json::peek(jr) == '"' { tmp.clear(); verd.clear(); verd.append(json::read_string(jr, tmp)); }
                                     else if k == "lane" && json::peek(jr) == '"' { tmp.clear(); ln_s.clear(); ln_s.append(json::read_string(jr, tmp)); }
@@ -4295,4 +4376,302 @@ fn sdlc_format_velocity(root_dir: const u8[:], as_json: bool, out: u8[>..]&) {
                " ", conf_pct, "%) avg_k=", avg_k, " avg_wall=", avg_wall, "s avg_wait=", avg_wait,
                "s lanes=[cpp=", n_cpp, " goose=", n_goose, " gpu=", n_gpu, "]\n");
     }
+}
+
+// ============================================================================
+// Stage 54A (`54A-SDLC-DOCTOR-AND-WT-SLOTS`): Zero-LLM Swarm Self-Healing Core
+//   1. O(1) Bounded PR #1 Fences (`pr-live`, `pr-recent`, `pr-queue`) + 22KB warn + auto-shrink
+//   2. Clock-Skew Safe TTL, `.work/` Protected-Slot & `wt_w{1..3}` Slot Validators
+//   3. `<0.1 ms` `STALE_BIN` Detector (Warn-Only, NEVER self-overwrites running `.exe`!)
+//   4. Amortized Post-Lock CAS GC Stamp (`cas_gc.stamp`: every 4 lands or 60m, 1.5G->1G)
+// ============================================================================
+
+const PR_BODY_WARN_BYTES:      i64 = 22000;
+const PR_BODY_MAX_BYTES:       i64 = 25000;
+const CAS_GC_HIGH_WATER_BYTES: i64 = 1610612736; // 1.5 GiB
+const CAS_GC_DEFAULT_EVERY_N:  i64 = 4;
+const CAS_GC_DEFAULT_INTERVAL: i64 = 3600;       // 60 minutes
+
+// Clock-skew safe stale-mtime predicate: future timestamps (`mtime_ns >= now_ns`) are NEVER stale!
+pure fn sdlc_is_stale_mtime_ns(mtime_ns: i64, now_ns: i64, ttl_ns: i64) -> bool {
+    if mtime_ns <= 0 || now_ns <= 0 || ttl_ns <= 0 { return false; }
+    if mtime_ns >= now_ns { return false; }
+    return (now_ns - mtime_ns) >= ttl_ns;
+}
+
+// Protected `.work/` entries that `doctor --fix` / `wt prune` MUST NEVER sweep!
+pure fn sdlc_is_protected_work_entry(name: const u8[:]) -> bool {
+    if name.len == 0 || name == "." || name == ".." { return true; }
+    if starts_with(name, "wt_") || starts_with(name, "goose_home") { return true; }
+    return false;
+}
+
+// Normalizes and validates warm worktree slot names strictly to `w1`, `w2`, or `w3` (0 path traversal!).
+fn sdlc_normalize_wt_slot(raw: const u8[:], out_slot: u8[>..]&) -> bool {
+    out_slot.clear();
+    if raw == "w1" || raw == "1" { out_slot.append("w1"); return true; }
+    if raw == "w2" || raw == "2" { out_slot.append("w2"); return true; }
+    if raw == "w3" || raw == "3" { out_slot.append("w3"); return true; }
+    return false;
+}
+
+// Returns the most recently `MERGED` REQ ticket ID (by HLC DESC), or empty if none.
+fn sdlc_latest_merged_id(st: const SdlcState&, out_id: u8[>..]&) {
+    out_id.clear();
+    var best_i: i64 = -1;
+    var best_h: u64 = 0;
+    for i in 0..st.entities.len {
+        let e = st.entities[i];
+        if sdlc_str(st, e.kind) != "REQ" || sdlc_str(st, e.status) != "MERGED" { continue; }
+        if best_i < 0 || e.hlc > best_h || (e.hlc == best_h && i > best_i) {
+            best_i = i;
+            best_h = e.hlc;
+        }
+    }
+    if best_i >= 0 { out_id.append(sdlc_str(st, st.entities[best_i].id)); }
+}
+
+// Truncates `s` to at most `max_len` bytes without splitting a multi-byte UTF-8 sequence (reuses `utf8_floor_cut`).
+fn sdlc_append_trunc_utf8(out: u8[>..]&, s: const u8[:], max_len: i64) {
+    if max_len <= 0 || s.len == 0 { return; }
+    if s.len <= max_len { out.append(s); return; }
+    let n = utf8_floor_cut(s, max_len);
+    if n > 0 { out.append(s[..n]); }
+    out.append("...");
+}
+
+fn sdlc_render_pr_live(st: const SdlcState&, head_sha: const u8[:], latest_id: const u8[:], out: u8[>..]&) {
+    out.clear();
+    let cnt = sdlc_count_entities(st);
+    var mmr_hx: u8[>..] = [];
+    blake3::to_hex(st.mmr_root, mmr_hx);
+    let mmr12: const u8[:] = if mmr_hx.len >= 12 { mmr_hx[..12] } else { mmr_hx[..] };
+    let sha_s: const u8[:] = if head_sha.len > 0 { head_sha } else { "local" };
+    var lat_buf: u8[>..] = [];
+    if latest_id.len > 0 { lat_buf.append(latest_id); } else { sdlc_latest_merged_id(st, lat_buf); }
+    let lat_s: const u8[:] = if lat_buf.len > 0 { lat_buf[..] } else { "none" };
+    format(out, "> **Live Status (`fork` @ `", sha_s, "`)**: ",
+           "**`", cnt.done, " DONE`** · **`", cnt.in_prog, " IN_PROG`** · **`", cnt.planned, " PLANNED`** · ",
+           "WIP `", st.wip_claimed, "/", st.active_charter.max_wip, "` · ",
+           "Latest landing: **`", lat_s, "`** (`mmr=", mmr12, "`).");
+}
+
+fn sdlc_render_pr_recent(st: const SdlcState&, max_n: i64, out: u8[>..]&) {
+    out.clear();
+    if max_n <= 0 { return; }
+    var idxs: i64[>..] = [];
+    for i in 0..st.entities.len {
+        let e = st.entities[i];
+        if sdlc_str(st, e.kind) == "REQ" && sdlc_str(st, e.status) == "MERGED" {
+            idxs.push(i);
+        }
+    }
+    // Partial selection sort for top-`max_n` by `(hlc DESC, idx DESC)` — O(N * max_n), max_n <= 8.
+    let take = min(max_n, idxs.len);
+    for k in 0..take {
+        var best = k;
+        for j in (k + 1)..idxs.len {
+            let eb = st.entities[idxs[best]];
+            let ej = st.entities[idxs[j]];
+            if ej.hlc > eb.hlc || (ej.hlc == eb.hlc && idxs[j] > idxs[best]) { best = j; }
+        }
+        if best != k { let t = idxs[k]; idxs[k] = idxs[best]; idxs[best] = t; }
+    }
+    if take == 0 {
+        out.append("- *(no merged landings yet)*");
+        return;
+    }
+    for k in 0..take {
+        if k > 0 { out.push('\n'); }
+        let e = st.entities[idxs[k]];
+        format(out, "- **`", sdlc_str(st, e.id), "`** (`", sdlc_str(st, e.stage), "`): ");
+        sdlc_append_trunc_utf8(out, sdlc_str(st, e.title), 110);
+    }
+}
+
+fn sdlc_render_pr_queue(st: const SdlcState&, max_k: i64, out: u8[>..]&) {
+    out.clear();
+    if max_k <= 0 { return; }
+    var picks: i64[>..] = [];
+    sdlc_pick_disjoint_top_k(st, max_k, "", true, picks);
+    if picks.len == 0 {
+        out.append("- *(active contracted queue drained)*");
+        return;
+    }
+    for i in 0..picks.len {
+        if i > 0 { out.push('\n'); }
+        let e = st.entities[picks[i]];
+        let ln = sdlc_infer_lane(sdlc_str(st, e.cone));
+        format(out, "- **`", sdlc_str(st, e.id), "`** (`", sdlc_str(st, e.stage), "`, `", ln, "`): ");
+        sdlc_append_trunc_utf8(out, sdlc_str(st, e.title), 100);
+    }
+}
+
+// O(1) bounded PR #1 fenced-block updater:
+//   - Always updates mandatory `<!-- gfork:pr-live:start/end -->` (fail-closed if missing/malformed!).
+//   - Optionally updates `<!-- gfork:pr-recent:start/end -->` & `<!-- gfork:pr-queue:start/end -->` when present
+//     (fail-closed if only half of any fence pair exists!).
+//   - Auto-shrinks rolling `(recent, queue)` budgets `(8,8) -> (5,6) -> (3,4)` if body exceeds 25,000 B.
+//   - Sets `out_warn_22kb = true` whenever final body exceeds 22,000 B (`PR_BUDGET_WARN`).
+fn sdlc_apply_pr_fences(raw_body: const u8[:], st: const SdlcState&, head_sha: const u8[:],
+                        latest_id: const u8[:], out_body: u8[>..]&,
+                        out_warn_22kb: bool&, err_out: u8[>..]&) -> bool {
+    out_body.clear();
+    out_warn_22kb = false;
+    err_out.clear();
+    var lf_in: u8[>..] = [];
+    for bi in 0..raw_body.len {
+        if raw_body[bi] != '\r' { lf_in.push(raw_body[bi]); }
+    }
+    let live_s = "<!-- gfork:pr-live:start -->";
+    let live_e = "<!-- gfork:pr-live:end -->";
+    let rec_s = "<!-- gfork:pr-recent:start -->";
+    let rec_e = "<!-- gfork:pr-recent:end -->";
+    let q_s = "<!-- gfork:pr-queue:start -->";
+    let q_e = "<!-- gfork:pr-queue:end -->";
+
+    let has_rec_s = find_bytes(lf_in[..], rec_s) >= 0;
+    let has_rec_e = find_bytes(lf_in[..], rec_e) >= 0;
+    if has_rec_s != has_rec_e {
+        err_out.append("unpaired pr-recent fence sentinel");
+        return false;
+    }
+    let has_q_s = find_bytes(lf_in[..], q_s) >= 0;
+    let has_q_e = find_bytes(lf_in[..], q_e) >= 0;
+    if has_q_s != has_q_e {
+        err_out.append("unpaired pr-queue fence sentinel");
+        return false;
+    }
+
+    var live_blk: u8[>..] = [];
+    sdlc_render_pr_live(st, head_sha, latest_id, live_blk);
+    var base_doc: u8[>..] = [];
+    if !sdlc_replace_fenced_block(lf_in[..], live_s, live_e, live_blk[..], base_doc, err_out) {
+        return false;
+    }
+
+    let rec_caps: i64[3] = [8, 5, 3];
+    let q_caps:   i64[3] = [8, 6, 4];
+    var cand: u8[>..] = [];
+    var mid:  u8[>..] = [];
+    var rblk: u8[>..] = [];
+    var qblk: u8[>..] = [];
+    let n_tries: i64 = if has_rec_s || has_q_s { 3 } else { 1 };
+    for ti in 0..n_tries {
+        cand.clear();
+        cand.append(base_doc[..]);
+        if has_rec_s {
+            sdlc_render_pr_recent(st, rec_caps[ti], rblk);
+            mid.clear();
+            if !sdlc_replace_fenced_block(cand[..], rec_s, rec_e, rblk[..], mid, err_out) { return false; }
+            cand.clear();
+            cand.append(mid[..]);
+        }
+        if has_q_s {
+            sdlc_render_pr_queue(st, q_caps[ti], qblk);
+            mid.clear();
+            if !sdlc_replace_fenced_block(cand[..], q_s, q_e, qblk[..], mid, err_out) { return false; }
+            cand.clear();
+            cand.append(mid[..]);
+        }
+        if cand.len <= PR_BODY_MAX_BYTES || ti == n_tries - 1 {
+            var verr: u8[>..] = [];
+            if !sdlc_validate_pr_body(cand[..], verr) {
+                err_out.clear();
+                err_out.append(verr[..]);
+                return false;
+            }
+            out_body.append(cand[..]);
+            out_warn_22kb = out_body.len > PR_BODY_WARN_BYTES;
+            return true;
+        }
+    }
+    return false;
+}
+
+// `<0.1 ms` `STALE_BIN` detector: compares `bin_path` mtime against core `gmem` source files under `sroot`.
+// Strictly clock-skew safe (ignores future timestamps) and WARN-ONLY (never overwrites running `.exe`!).
+fn sdlc_check_stale_bin(root_dir: const u8[:], bin_path: const u8[:], out_msg: u8[>..]&) -> bool {
+    out_msg.clear();
+    if bin_path.len == 0 { return false; }
+    var bsz: i64 = 0; var bmt: i64 = 0; var bkd: u8 = 0;
+    if !stat_raw(bin_path, bsz, bmt, bkd) || bkd != 1 || bmt <= 0 { return false; }
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
+    let now_ns = time_ns();
+    let srcs: (const u8[:])[4] = [
+        "tools/cli/gmem.goose",
+        "packages/gfork_mem/sdlc.goose",
+        "packages/gfork_mem/sdlc_meta.goose",
+        "packages/gfork_mem/sdlc_sm.goose",
+    ];
+    var newest_mt: i64     = bmt;
+    var newest_i:  i64     = -1;
+    var fp:        u8[>..] = [];
+    for i in 0..4 {
+        fp.clear();
+        fs::join(fp, sroot[..], srcs[i]);
+        var ssz: i64 = 0; var smt: i64 = 0; var skd: u8 = 0;
+        if stat_raw(fp[..], ssz, smt, skd) && skd == 1 && smt > 0 {
+            // Clock-skew guard (overflow-free subtraction): ignore files stamped >60s in the future.
+            if now_ns > 0 && smt > now_ns && (smt - now_ns) > 60000000000 { continue; }
+            if smt > bmt && (smt - bmt) > 2000000000 && smt > newest_mt {
+                newest_mt = smt;
+                newest_i = i;
+            }
+        }
+    }
+    if newest_i < 0 { return false; }
+    let age_min = max(1, (newest_mt - bmt) / 60000000000);
+    format(out_msg, "[gmem STALE_BIN] ", bin_path, " is ~", age_min, "m older than ", srcs[newest_i],
+           " (rebuild -> build_win/gmem.new.exe & swap; never overwrite running .exe)");
+    return true;
+}
+
+// Reads `.gfork/local/cas_gc.stamp` (`lands=<n>\tts_ns=<ns>`) and decides whether amortized CAS GC is due.
+// Clock-skew safe: future `prev_ts >= now_ns` never triggers a spurious time-based GC!
+fn sdlc_cas_gc_should_run(root_dir: const u8[:], every_n: i64, interval_s: i64,
+                          out_next_lands: i64&, out_prev_ts: i64&) -> bool {
+    out_next_lands = 1;
+    out_prev_ts = 0;
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
+    var sp: u8[>..] = [];
+    fs::join(sp, sroot[..], ".gfork/local/cas_gc.stamp");
+    var raw:        u8[>..] = [];
+    var prev_lands: i64     = 0;
+    var prev_ts:    i64     = 0;
+    var has_stamp = false;
+    if read_file(sp[..], raw) && raw.len > 0 {
+        each_split(trim(raw[..]), '\t') { tok =>
+            if starts_with(tok, "lands=") {
+                let v, ok = parse_int(tok[6..]);
+                if ok && v >= 0 { prev_lands = v; has_stamp = true; }
+            } else if starts_with(tok, "ts_ns=") {
+                let v, ok = parse_int(tok[6..]);
+                if ok && v > 0 { prev_ts = v; }
+            }
+        };
+    }
+    let next_lands = prev_lands + 1;
+    out_next_lands = next_lands;
+    out_prev_ts = prev_ts;
+    let lim_n = max(1, every_n);
+    if !has_stamp || next_lands >= lim_n { return true; }
+    let now_ns = time_ns();
+    return sdlc_is_stale_mtime_ns(prev_ts, now_ns, max(1, interval_s) * 1000000000);
+}
+
+fn sdlc_cas_gc_mark(root_dir: const u8[:], lands: i64, ts_ns: i64) -> bool {
+    var sroot: u8[>..] = [];
+    if !sdlc_resolve_state_root(root_dir, sroot) { return false; }
+    var ldir: u8[>..] = [];
+    fs::join(ldir, sroot[..], ".gfork/local");
+    if !fs::make_dirs(ldir[..]) { return false; }
+    var sp: u8[>..] = [];
+    fs::join(sp, ldir[..], "cas_gc.stamp");
+    var buf: u8[>..] = [];
+    let eff_ts = if ts_ns > 0 { ts_ns } else { time_ns() };
+    format(buf, "lands=", max(0, lands), "\tts_ns=", eff_ts, "\n");
+    return write_file_atomic(sp[..], buf[..]);
 }
