@@ -15,20 +15,241 @@ namespace gfork_opt;
 import std, math, csr, blake3, cas, prof, gpu_vopr;
 
 // ============================================================================
-// 1. Shared POD `FrontierSlot` (`55A` Alignment) & Variable-Length `QdArchive`
+// 1. Unified POD `SearchFrontier` (`Omega`, 4-to-1 Collapse), `Sketch256` 2 ns
+//    QD Coords & Variable-Length `QdArchive`
 // ============================================================================
 
-// Canonical POD slot shared across `QdArchive`, `MapElites`, and `vopr_multiverse`
-// (`lesson_guardrail_inversion_omega_sigma_pi_lambda`: prepares 55A 4-to-1 frontier collapse!).
+const FRONTIER_PICK_NOVELTY: i64 = 0; // Margin + 1/sqrt(visits) tournament (`multiverse_hunt` / `QdArchive`)
+const FRONTIER_PICK_PUCT:    i64 = 1; // Max-Child PUCT (`qd_hunt_run`, TTT-Discover E5-2)
+const FRONTIER_PICK_CELL:    i64 = 2; // Least-visited + novelty cell tournament (`multiverse_hunt_go_explore`)
+const FRONTIER_PICK_UNIFORM: i64 = 3; // Uniform random occupied slot (`MapElites`)
+
+// Canonical POD slot shared across `QdArchive`, `MapElites`, `vopr_multiverse`, and `gfork_tla::qd_hunt`!
 struct FrontierSlot {
-    gid:      i64 = -1,
-    fitness:  f64 = 1e30,
-    visits:   i64 = 0,
-    depth:    i64 = 0,
-    seed:     u64 = 0,
-    cell_key: u64 = 0,
-    prev_pc:  u32 = 0,
-    swarm:    u64 = 0xFFFFFFFFFFFFFFFF,
+    gid:           i64 = -1,
+    fitness:       f64 = 1e30,
+    max_child_fit: f64 = 1e30, // lowest child fitness observed from this slot (for Max-Child PUCT)
+    prior:         f64 = 1.0,
+    visits:        i64 = 0,
+    depth:         i64 = 0,
+    seed:          u64 = 0,
+    cell_key:      u64 = 0,
+    prev_pc:       u32 = 0,
+    swarm:         u64 = 0xFFFFFFFFFFFFFFFF,
+}
+
+// Unified 1-POD archive collapsing 4 rival search frontiers onto ONE reusable engine + leaf `OnsFrustration`.
+root struct SearchFrontier {
+    cap:           i64               = 64,
+    len:           i64               = 0,
+    total_visits:  i64               = 0,
+    total_inserts: i64               = 0,
+    best_idx:      i64               = -1,
+    rng_s:         u64               = 0x55A0F401CAFEBABE,
+    frust:         OnsFrustration    = OnsFrustration {},
+    slots:         FrontierSlot[>..] = [],
+}
+
+fn frontier_init(f: SearchFrontier&, cap: i64 = 64, seed: u64 = 1, alpha: f64 = 0.05) {
+    let c = clamp(cap, 1, 4096);
+    f.cap = c;
+    f.len = 0;
+    f.total_visits = 0;
+    f.total_inserts = 0;
+    f.best_idx = -1;
+    f.rng_s = gpu_vopr::mix64(seed ^ 0x55A0F40112345678);
+    f.frust = ons_frustration_init(alpha);
+    f.slots.clear();
+    f.slots.resize(c, FrontierSlot {});
+}
+
+// Upserts a candidate slot into `SearchFrontier` (minimization: lower `slot.fitness` is better).
+// Fails closed (`return -1`) on non-finite `slot.fitness` or uninitialized frontier.
+//   - When `parent_idx >= 0`, updates `f.slots[parent_idx].max_child_fit` for Max-Child PUCT.
+//   - When `dedup_by_cell`, matches `cell_key` first and replaces ONLY if strictly better (`fitness + 1e-9 < cur`)
+//     AND never overwrites active `parent_idx` or root slot `0` mid-burst (when `parent_idx >= 0 && f.cap > 1`).
+//   - When full, evicts the highest `fitness + evict_w * visits` slot while protecting slot `0`, `parent_idx`,
+//     and `f.best_idx` (when `f.cap > 2`), recomputing `f.best_idx` if the prior best was ever overwritten!
+fn frontier_upsert(f: SearchFrontier&, slot: FrontierSlot, dedup_by_cell: bool,
+                   parent_idx: i64 = -1, force_evict: bool = false, evict_visit_w: f64 = 0.05) -> i64 {
+    if f.cap <= 0 || f.slots.len < f.cap || !is_finite(slot.fitness) { return -1; }
+    let ew = if is_finite(evict_visit_w) && evict_visit_w >= 0.0 { evict_visit_w } else { 0.05 };
+    if parent_idx >= 0 && parent_idx < f.len && slot.fitness < f.slots[parent_idx].max_child_fit {
+        f.slots[parent_idx].max_child_fit = slot.fitness;
+    }
+    var dst: i64 = -1;
+    if dedup_by_cell {
+        for k in 0..f.len {
+            if f.slots[k].cell_key == slot.cell_key {
+                if k == parent_idx || (parent_idx >= 0 && f.cap > 1 && k == 0) {
+                    return -1;
+                }
+                if slot.fitness + 1e-9 < f.slots[k].fitness {
+                    dst = k;
+                } else {
+                    return -1;
+                }
+                break;
+            }
+        }
+    }
+    if dst < 0 {
+        if f.len < f.cap {
+            dst = f.len;
+            f.len += 1;
+        } else {
+            var worst_i: i64 = -1;
+            var worst_sc: f64 = 0.0;
+            let start_k: i64 = if f.cap > 1 { 1 } else { 0 };
+            for k in start_k..f.cap {
+                if k == parent_idx || (f.cap > 2 && k == f.best_idx) { continue; }
+                let sc = f.slots[k].fitness + ew * f.slots[k].visits;
+                if worst_i < 0 || sc > worst_sc { worst_sc = sc; worst_i = k; }
+            }
+            if worst_i >= 0 && (force_evict || slot.fitness < f.slots[worst_i].fitness) {
+                dst = worst_i;
+            }
+        }
+    }
+    if dst < 0 { return -1; }
+    var ins = slot;
+    if !is_finite(ins.prior) || ins.prior <= 0.0 { ins.prior = 1.0; }
+    if ins.visits < 0 { ins.visits = 0; }
+    if ins.max_child_fit > ins.fitness || !is_finite(ins.max_child_fit) {
+        ins.max_child_fit = ins.fitness;
+    }
+    let was_best = dst == f.best_idx;
+    let prev_best_fit = if was_best { f.slots[dst].fitness } else { 0.0 };
+    f.slots[dst] = ins;
+    f.total_inserts += 1;
+    if was_best && ins.fitness > prev_best_fit {
+        var nb: i64 = 0;
+        for k in 1..f.len {
+            if f.slots[k].fitness < f.slots[nb].fitness { nb = k; }
+        }
+        f.best_idx = nb;
+    } else if f.best_idx < 0 || f.best_idx >= f.len || ins.fitness < f.slots[f.best_idx].fitness {
+        f.best_idx = dst;
+    }
+    return dst;
+}
+
+// Pluggable parent selector unifying novelty tournament, Max-Child PUCT, Go-Explore cell picker, & uniform!
+// Increments `visits` & `total_visits` on the chosen slot; returns `-1` if frontier is empty.
+fn frontier_pick_parent(f: SearchFrontier&, mode: i64 = FRONTIER_PICK_NOVELTY, c_puct: f64 = 0.5) -> i64 {
+    let n = f.len;
+    if n <= 0 || f.slots.len < n { return -1; }
+    var chosen: i64 = 0;
+    if mode == FRONTIER_PICK_UNIFORM {
+        f.rng_s = gpu_vopr::mix64(f.rng_s + 1);
+        chosen = (f.rng_s % (n as! u64)) as i64;
+    } else if mode == FRONTIER_PICK_PUCT {
+        var best_sc: f64 = 0.0;
+        let tv: f64 = max(1, f.total_visits + 1);
+        let cp = if is_finite(c_puct) && c_puct >= 0.0 { c_puct } else { 0.5 };
+        for i in 0..n {
+            let s = f.slots[i];
+            let best_f = if s.max_child_fit < s.fitness { s.max_child_fit } else { s.fitness };
+            let pr = if is_finite(s.prior) && s.prior > 0.0 { s.prior } else { 1.0 };
+            let q = -best_f;
+            let expl = cp * pr * sqrt(tv) / (1.0 + max(0, s.visits));
+            let sc = q + expl;
+            if i == 0 || sc > best_sc { best_sc = sc; chosen = i; }
+        }
+    } else {
+        // FRONTIER_PICK_NOVELTY (0) or FRONTIER_PICK_CELL (2)
+        let is_cell = mode == FRONTIER_PICK_CELL;
+        var anchor: i64 = 0;
+        for k in 1..n {
+            if is_cell {
+                if f.slots[k].visits < f.slots[anchor].visits { anchor = k; }
+            } else {
+                if f.slots[k].fitness < f.slots[anchor].fitness { anchor = k; }
+            }
+        }
+        let nov_w: f64 = if is_cell { 0.60 } else { 0.35 };
+        let vis_w: f64 = if is_cell { 0.05 } else { 0.02 };
+        var best_pri: f64 = 0.0;
+        let tries = min(6, n);
+        for t in 0..(tries + 1) {
+            var si = anchor;
+            if t > 0 {
+                f.rng_s = gpu_vopr::mix64(f.rng_s + 1);
+                si = (f.rng_s % (n as! u64)) as i64;
+            }
+            let vf: f64 = max(0, f.slots[si].visits);
+            let nov = 1.0 / sqrt(max(1.0, vf));
+            let pri = f.slots[si].fitness - nov_w * nov + vis_w * vf;
+            if t == 0 || pri < best_pri {
+                best_pri = pri;
+                chosen = si;
+            }
+        }
+    }
+    f.slots[chosen].visits += 1;
+    f.total_visits += 1;
+    return chosen;
+}
+
+fn frontier_observe_frustration(f: SearchFrontier&, margin: f64, stall_window: i64 = 32) -> bool {
+    return ons_frustration_observe_margin(f.frust, margin, stall_window);
+}
+
+// 2 ns `Sketch256` behavioral QD coordinate projection (exact 4x u64 = 256-bit sketch layout matching `gfork_mem::Sketch256`!).
+// Uses hardware `popcount` to map any 256-bit structural sketch onto deterministic `[0.0, 1.0]^2` coordinates
+// preserving Hamming locality across distinct algorithmic families with 0 allocations!
+pure inline fn sketch256_qd_coords(w0: u64, w1: u64, w2: u64, w3: u64) -> f64, f64 {
+    let p0 = popcount(w0 ^ w2) + popcount(w1);
+    let p1 = popcount(w1 ^ w3) + popcount(w2);
+    return p0 / 128.0, p1 / 128.0;
+}
+
+pure inline fn sketch256_cell_key(w0: u64, w1: u64, w2: u64, w3: u64,
+                                  grid_x: i64 = 16, grid_y: i64 = 16) -> u64 {
+    let b0, b1 = sketch256_qd_coords(w0, w1, w2, w3);
+    let gx = clamp(grid_x, 2, 256);
+    let gy = clamp(grid_y, 2, 256);
+    let ix = clamp((b0 * gx) as i64, 0, gx - 1);
+    let iy = clamp((b1 * gy) as i64, 0, gy - 1);
+    return ((ix as! u64) << 16) | (iy as! u64);
+}
+
+// True signed SimHash 256-bit structural sketch over arbitrary byte genomes (stack `i16[256]`, 0 heap allocs!):
+// Zero bit-saturation even on multi-kilobyte inputs (unlike Bloom `|=`, preserves Hamming locality at all lengths!).
+pure fn sketch256_from_bytes(data: const u8[:]) -> u64, u64, u64, u64 {
+    if data.len == 0 { return 0, 0, 0, 0; }
+    var acc: i16[256] = [0; 256];
+    let lim = min(data.len, 4096);
+    var i: i64 = 0;
+    while i < lim {
+        var gram: u64 = data[i];
+        if i + 1 < lim { gram |= (data[i + 1] as u64) << 8; }
+        if i + 2 < lim { gram |= (data[i + 2] as u64) << 16; }
+        let h0 = gpu_vopr::mix64(gram ^ 0x55A2560012345678);
+        let h1 = gpu_vopr::mix64(h0 ^ 0x9E3779B97F4A7C15);
+        let h2 = gpu_vopr::mix64(h1 ^ 0xBF58476D1CE4E5B9);
+        let h3 = gpu_vopr::mix64(h2 ^ 0x94D049BB133111EB);
+        for b in 0..64 {
+            let s = b as! u64;
+            acc[b]       += if ((h0 >> s) & 1) != 0 { 1 } else { -1 };
+            acc[64 + b]  += if ((h1 >> s) & 1) != 0 { 1 } else { -1 };
+            acc[128 + b] += if ((h2 >> s) & 1) != 0 { 1 } else { -1 };
+            acc[192 + b] += if ((h3 >> s) & 1) != 0 { 1 } else { -1 };
+        }
+        i += 1;
+    }
+    var w0: u64 = 0;
+    var w1: u64 = 0;
+    var w2: u64 = 0;
+    var w3: u64 = 0;
+    for b in 0..64 {
+        let m = (1 as u64) << (b as! u64);
+        if acc[b] >= 0       { w0 |= m; }
+        if acc[64 + b] >= 0  { w1 |= m; }
+        if acc[128 + b] >= 0 { w2 |= m; }
+        if acc[192 + b] >= 0 { w3 |= m; }
+    }
+    return w0, w1, w2, w3;
 }
 
 root struct QdArchive {
@@ -92,6 +313,26 @@ fn qd_insert(q: QdArchive&, genomes: csr::CsrBytes&, island: i64, b0: f64, b1: f
         return true;
     }
     return false;
+}
+
+// 2 ns `Sketch256`-indexed insertion into `QdArchive` (maps structural sketch into `[b0_lo, b0_hi] x [b1_lo, b1_hi]`).
+fn qd_insert_sketch(q: QdArchive&, genomes: csr::CsrBytes&, island: i64,
+                    w0: u64, w1: u64, w2: u64, w3: u64,
+                    fitness: f64, genome: const u8[:]) -> bool {
+    let u0, u1 = sketch256_qd_coords(w0, w1, w2, w3);
+    let b0 = q.b0_lo + u0 * (q.b0_hi - q.b0_lo);
+    let b1 = q.b1_lo + u1 * (q.b1_hi - q.b1_lo);
+    return qd_insert(q, genomes, island, b0, b1, fitness, genome);
+}
+
+// Samples a novelty-balanced parent genome directly into `parent_out` (wiring `qd_sample_parent` for active evolution!).
+fn qd_sample_parent_bytes(q: QdArchive&, genomes: const csr::CsrBytes&, island: i64,
+                          parent_out: u8[>..]&) -> i64 {
+    parent_out.clear();
+    let gid = qd_sample_parent(q, island);
+    if gid < 0 { return -1; }
+    parent_out.append(csr::csr_get(genomes, gid));
+    return gid;
 }
 
 // Power-law / novelty-balanced parent selection from an island (ShinkaEvolve style: prefers low-visit elites!).

@@ -7,7 +7,7 @@
 //   5. Strictly fail-closed **exit code `13`** (`QD_EXIT_EXHAUSTED`) when no bug found (NEVER claims proof!)
 namespace gfork_tla;
 
-import std, math, blake3, cas;
+import std, math, blake3, cas, gfork_opt;
 
 const QD_EXIT_BUG_FOUND:  i64 = 1;
 const QD_EXIT_EXHAUSTED:  i64 = 13; // Fail-closed: bounded hunt exhausted without finding a bug (NOT a proof!)
@@ -73,57 +73,9 @@ pure fn eft_select_arm(prior: const EftPrior192&, exp3_logw: const f64[:], n_arm
     return k - 1;
 }
 
-// Ville-valid e-process frustration stopping (`I3`):
-// Accumulates evidence against continued progress on stalled basins; stops early iff `e_val >= 1/alpha`!
-struct VilleFrustrationStop {
-    e_val:      f64  = 1.0,
-    threshold:  f64  = 20.0, // 1 / 0.05 (alpha = 0.05 Ville-valid!)
-    best_rho:   f64  = 1e30,
-    stalls:     i64  = 0,
-    stopped:    bool = false,
-}
-
-pure fn ville_stop_init(alpha: f64 = 0.05) -> VilleFrustrationStop {
-    let a = if is_finite(alpha) { clamp(alpha, 1e-4, 0.25) } else { 0.05 };
-    return VilleFrustrationStop { e_val: 1.0, threshold: 1.0 / a, best_rho: 1e30, stalls: 0, stopped: false };
-}
-
-// Updates Ville e-process on observed quantitative margin `rho` (lower is closer to bug).
-// Returns `true` iff frustration stopping threshold `1/alpha` has been crossed!
-fn ville_stop_observe(vs: VilleFrustrationStop&, rho: f64) -> bool {
-    if !is_finite(rho) { return false; }
-    if rho + 1e-9 < vs.best_rho {
-        vs.best_rho = rho;
-        vs.stalls = 0;
-        // Genuine progress resets frustration e-value down toward 1.0 (supermartingale under progress!).
-        vs.e_val = max(1.0, vs.e_val * 0.5);
-        return false;
-    }
-    vs.stalls += 1;
-    // Only grow frustration e-value after a minimum basin exploration window (`>= 32` non-improving bursts).
-    if vs.stalls >= 32 {
-        vs.e_val = min(1e12, vs.e_val * 1.12);
-        if vs.e_val >= vs.threshold {
-            vs.stopped = true;
-            return true;
-        }
-    }
-    return false;
-}
-
-// Max-Child PUCT node (`E5-2` `TTT-Discover`): tracks `max_child_reward` instead of mean!
-struct MaxPuctNode {
-    visits:           i64 = 0,
-    max_child_reward: f64 = -1e30, // higher = closer to bug (`-rho(s)`)
-    self_reward:      f64 = -1e30,
-    prior:            f64 = 1.0,
-}
-
-pure fn max_puct_score(nd: MaxPuctNode, total_visits: i64, c_puct: f64 = 1.4) -> f64 {
-    let q = if nd.max_child_reward > nd.self_reward { nd.max_child_reward } else { nd.self_reward };
-    let expl = c_puct * nd.prior * sqrt(max(1.0, total_visits as f64)) / (1.0 + nd.visits);
-    return q + expl;
-}
+// Stage 55A (`55A-FRONTIER-4TO1-FUSION`): `qd_hunt_run` collapses its 64-slot Max-Child PUCT archive
+// and frustration stopping directly onto unified `gfork_opt::SearchFrontier` (`FRONTIER_PICK_PUCT`)
+// + leaf `gfork_opt::OnsFrustration` (deleting the ad-hoc `e_val *= 1.12` heuristic & duplicate archive!).
 
 struct QdHuntReport {
     bug_found:        bool = false,
@@ -137,11 +89,21 @@ struct QdHuntReport {
     bug_trace:        u8[64] = [0; 64],
 }
 
+pure inline fn qd_margin_bucket(m: f64) -> u64 {
+    let am = abs(m);
+    if am < 1e9 {
+        return (((m * 1e9) as! i64) + 1000000000000000000) as! u64;
+    }
+    let sign_bit: u64 = if m < 0.0 { (1 as u64) << 62 } else { 0 };
+    let log_b = (log(am) * 1e12) as! u64;
+    return ((1 as u64) << 63) | sign_bit | (log_b & 0x3FFFFFFFFFFFFFFF);
+}
+
 // `QD-Hunt` engine over any value-struct protocol state `S`:
 //   1. First replays any cached `tla_bug1` historical action trace in `<1 ms`!
-//   2. Maintains a 64-slot `Max-Child PUCT` archive scored by quantitative margin `rho(s)` (`<0` == BUG!)
+//   2. Maintains a unified 64-slot `gfork_opt::SearchFrontier` (`FRONTIER_PICK_PUCT`) scored by `rho(s)` (`<0` == BUG!)
 //   3. Selects actions via blind-OOD-gated `192 B` `EftPrior192` + `Online-Exp3` residual
-//   4. Stops early on flat/safe basins via `VilleFrustrationStop`, ALWAYS returning exit code `13` when safe!
+//   4. Stops early on flat/safe basins via leaf `gfork_opt::OnsFrustration`, ALWAYS returning exit code `13` when safe!
 fn qd_hunt_run<S, StepFn: fn(S&, i64) -> bool, MarginFn: fn(const S&) -> f64, FeatFn: fn(const S&, f64[:])>(
     init_state: S, n_arms: i64, max_steps: i64 = 10000, seed: u64 = 1,
     spec_tag: const u8[:] = "", cas_dir: const u8[:] = "",
@@ -179,41 +141,34 @@ fn qd_hunt_run<S, StepFn: fn(S&, i64) -> bool, MarginFn: fn(const S&) -> f64, Fe
         }
     }
 
-    // 2. Initialize 64-slot Max-Child PUCT archive + Online-Exp3 residual + Ville frustration stop!
-    var states: S[64]           = [init_state; 64];
-    var nodes:  MaxPuctNode[64] = [MaxPuctNode {}; 64];
-    var traces: u8[64 * 64]     = [0; 4096];
-    var tlens:  i64[64]         = [0; 64];
-    var n_arch: i64             = 1;
+    // 2. Initialize unified 64-slot `gfork_opt::SearchFrontier` (Max-Child PUCT + leaf `OnsFrustration`)!
+    var states: S[64]       = [init_state; 64];
+    var traces: u8[64 * 64] = [0; 4096];
+    var tlens:  i64[64]     = [0; 64];
+    var front = gfork_opt::SearchFrontier {};
+    gfork_opt::frontier_init(front, QD_MAX_ARCHIVE, seed ^ 0x51B0D100CAFEBABE, 0.05);
 
     let m0 = MarginFn(init_state);
     rep.min_margin = m0;
-    nodes[0] = MaxPuctNode { visits: 0, max_child_reward: -m0, self_reward: -m0, prior: 1.0 };
     if !is_finite(m0) || m0 < 0.0 {
         rep.bug_found = true;
         rep.exit_code = QD_EXIT_BUG_FOUND;
         return rep;
     }
+    let _ = gfork_opt::frontier_upsert(front, gfork_opt::FrontierSlot {
+        gid: 0, fitness: m0, max_child_fit: m0, prior: 1.0, cell_key: qd_margin_bucket(m0), ..
+    }, true);
 
     var exp3_logw: f64[8] = [0.0; 8];
-    var vs = ville_stop_init(0.05);
     var rng = mix64(seed ^ 0x51B0D100CAFEBABE);
-    var total_visits: i64 = 1;
     var feats: f64[6] = [0.0; 6];
 
     while rep.steps < max_steps {
-        // Max-Child PUCT parent selection (`E5-2`):
-        var parent_i: i64 = 0;
-        var best_sc: f64 = -1e30;
-        for i in 0..n_arch {
-            let sc = max_puct_score(nodes[i], total_visits, 0.5);
-            if sc > best_sc { best_sc = sc; parent_i = i; }
-        }
-        nodes[parent_i].visits += 1;
-        total_visits += 1;
+        let parent_i = gfork_opt::frontier_pick_parent(front, gfork_opt::FRONTIER_PICK_PUCT, 0.5);
+        if parent_i < 0 { break; }
 
         var cur = states[parent_i];
-        let parent_m = -nodes[parent_i].self_reward;
+        let parent_m = front.slots[parent_i].fitness;
         var tr_len = tlens[parent_i];
         var cur_tr: u8[64] = [0; 64];
         for j in 0..min(64, tr_len) { cur_tr[j] = traces[parent_i * 64 + j]; }
@@ -242,58 +197,40 @@ fn qd_hunt_run<S, StepFn: fn(S&, i64) -> bool, MarginFn: fn(const S&) -> f64, Fe
             if !is_finite(m) || m < 0.0 {
                 rep.bug_found = true;
                 rep.exit_code = QD_EXIT_BUG_FOUND;
-                rep.archive_filled = n_arch;
+                rep.archive_filled = front.len;
                 rep.bug_trace_len = tr_len;
                 for j in 0..tr_len { rep.bug_trace[j] = cur_tr[j]; }
-                // Persist discovered bug trace into `tla_bug1` CAS for `<1 ms` future pre-replay!
                 if bug_key.len > 0 && tr_len > 0 {
                     let _ = cas::put(bug_key[..], "tla_bug1.trace", cur_tr[..tr_len], cas_dir);
                 }
                 return rep;
             }
 
-            // Promote strictly closer state than `parent_i` into 64-slot Max-Child PUCT archive!
-            let rew = -m;
-            if rew > nodes[parent_i].max_child_reward {
-                nodes[parent_i].max_child_reward = rew;
-            }
             if m + 1e-9 < parent_m {
-                // Deduplicate identical-margin slots if present (never overwrite active `parent_i`!), else insert/evict worst.
-                var dst: i64 = -1;
-                for j in 0..n_arch {
-                    if j != parent_i && abs(nodes[j].self_reward - rew) < 1e-9 { dst = j; break; }
-                }
-                if dst < 0 {
-                    if n_arch < QD_MAX_ARCHIVE {
-                        dst = n_arch;
-                        n_arch += 1;
-                    } else {
-                        var wi: i64 = -1;
-                        var wsc: f64 = 1e30;
-                        for j in 1..QD_MAX_ARCHIVE {
-                            if j == parent_i { continue; }
-                            if nodes[j].self_reward < wsc { wsc = nodes[j].self_reward; wi = j; }
-                        }
-                        if wi >= 0 && rew > wsc { dst = wi; }
-                    }
-                }
+                // 1e-9-resolution margin bucket deduplicates identical-margin slots without clobbering `parent_i`/root!
+                let ck = qd_margin_bucket(m);
+                let dst = gfork_opt::frontier_upsert(front, gfork_opt::FrontierSlot {
+                    fitness: m, max_child_fit: m, prior: 1.0, cell_key: ck, ..
+                }, true, parent_i, false, 0.0);
                 if dst >= 0 {
                     states[dst] = cur;
-                    nodes[dst] = MaxPuctNode { visits: 0, max_child_reward: rew, self_reward: rew, prior: 1.0 };
+                    front.slots[dst].gid = dst;
                     tlens[dst] = tr_len;
                     for j in 0..tr_len { traces[dst * 64 + j] = cur_tr[j]; }
                 }
-            } else if m > prev_m + 1e-9 {
-                // Step regressed away from target — stop burst immediately and re-fork from Max-Child PUCT!
-                break;
+            } else {
+                if m < front.slots[parent_i].max_child_fit {
+                    front.slots[parent_i].max_child_fit = m;
+                }
+                if m > prev_m + 1e-9 { break; }
             }
         }
-        if enable_ville_stop && ville_stop_observe(vs, best_burst_m) {
+        if enable_ville_stop && gfork_opt::frontier_observe_frustration(front, best_burst_m, 32) {
             rep.frustrated_stop = true;
             break;
         }
     }
-    rep.archive_filled = n_arch;
+    rep.archive_filled = front.len;
     rep.exit_code = QD_EXIT_EXHAUSTED; // Strictly fail-closed exit 13!
     return rep;
 }

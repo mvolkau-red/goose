@@ -223,12 +223,15 @@ fn ebh_select(e_vals: const f64[:], alpha: f64, selected: bool[:]) -> i64 {
 //    P(exists t: wealth >= 1/alpha) <= alpha — replaces invalid heuristic `e_val *= 1.18`!
 // -----------------------------------------------------------------------------
 struct OnsFrustration {
-    alpha:      f64  = 0.05,
-    log_wealth: f64  = 0.0,
-    bet_lam:    f64  = 0.0,
-    ons_a:      f64  = 1.0,
-    n_obs:      i64  = 0,
-    frustrated: bool = false,
+    alpha:       f64  = 0.05,
+    log_wealth:  f64  = 0.0,
+    bet_lam:     f64  = 0.0,
+    ons_a:       f64  = 1.0,
+    n_obs:       i64  = 0,
+    best_margin: f64  = 1e30,
+    has_best:    bool = false,
+    stalls:      i64  = 0,
+    frustrated:  bool = false,
 }
 
 pure fn ons_frustration_init(alpha: f64 = 0.05) -> OnsFrustration {
@@ -250,6 +253,47 @@ fn ons_frustration_update(st: OnsFrustration&, d: f64) -> f64 {
     st.bet_lam, st.ons_a = ons_kelly_step(st.bet_lam, st.ons_a, dc, ONS_MAX_LAM);
     if st.log_wealth >= ons_log_thresh(st.alpha) { st.frustrated = true; }
     return ons_frustration_wealth(st);
+}
+
+// Heavy-tail Cauchy-safe exchangeable-pair frustration update (`cur > prev` = degradation, `cur < prev` = progress).
+// Caller MUST pass **disjoint** exchangeable pairs `(cur, prev)` independent of F_{t-1} (NOT overlapping
+// `(x_t, x_{t-1})`), so E[d_t | F_{t-1}] == 0 under H0 and Ville's inequality holds: P(exists t: frustrated) <= alpha!
+fn ons_frustration_observe_pair(st: OnsFrustration&, cur: f64, prev: f64) -> bool {
+    if !is_finite(cur) || !is_finite(prev) || cur == prev { return st.frustrated; }
+    let sgn = if cur > prev { 1.0 } else { -1.0 };
+    let rat = ons_bounded_ratio(cur, prev);
+    let _ = ons_frustration_update(st, 0.5 * sgn + 0.5 * rat);
+    return st.frustrated;
+}
+
+// Search-basin progress observer unifying `qd_hunt` and `SearchFrontier`:
+//   - Once `st.frustrated` is tripped (absorbing Ville stop), returns `true` consistently.
+//   - First finite observation initializes `best_margin` cleanly (handles any finite scale, even >= 1e30!).
+//   - Strict progress (`margin + 1e-9 < st.best_margin`): resets `stalls = 0` & feeds `d = -1.0`
+//     (drives `log_wealth` & `bet_lam` down so monotone progress NEVER false-stops!).
+//   - Stalled basin (`stalls >= stall_window`): feeds `d = 0.5` into the ONS-Kelly supermartingale
+//     until `log_wealth >= -log(alpha)`. Fails closed on non-finite `margin`.
+fn ons_frustration_observe_margin(st: OnsFrustration&, margin: f64, stall_window: i64 = 32) -> bool {
+    if st.frustrated { return true; }
+    if !is_finite(margin) { return false; }
+    let win = clamp(stall_window, 1, 1024);
+    if !st.has_best {
+        st.best_margin = margin;
+        st.has_best = true;
+        st.stalls = 0;
+        return false;
+    }
+    if margin + 1e-9 < st.best_margin {
+        st.best_margin = margin;
+        st.stalls = 0;
+        let _ = ons_frustration_update(st, -1.0);
+        return false;
+    }
+    st.stalls += 1;
+    if st.stalls >= win {
+        let _ = ons_frustration_update(st, 0.5);
+    }
+    return st.frustrated;
 }
 
 // ============================================================================

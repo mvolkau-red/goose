@@ -7,7 +7,7 @@
 // Empirically verified in Exp 8 `J4a`: `4.46/6` deep bugs vs `0.00/6` Uniform/Stratified (`Welch t=12.49`)!
 namespace gfork_opt;
 
-import std, math, sim;
+import std, math, sim, checks;
 
 const MV_FRONTIER_CAP: i64 = 64;
 const MV_BITMAP_BYTES: i64 = 16384; // 16 KiB L1D-resident AFL edge-coverage bitmap!
@@ -37,50 +37,6 @@ pure inline fn afl_bucket(cnt: u8) -> u8 {
     return 8;
 }
 
-// Shared parent-selection tournament & eviction slot picker for 64-slot multiverse frontiers.
-fn mv_pick_parent(margins: const f64[:], visits: const i64[:], n_snaps: i64, rng: u64&) -> i64 {
-    var best_si: i64 = 0;
-    var best_pri: f64 = 1e30;
-    var tip_si: i64 = 0;
-    for k in 1..n_snaps {
-        if margins[k] < margins[tip_si] { tip_si = k; }
-    }
-    let tries = min(6, n_snaps);
-    for t in 0..(tries + 1) {
-        var si: i64 = tip_si;
-        if t > 0 {
-            rng = mix64(rng + 1);
-            si = (rng % (n_snaps as! u64)) as i64;
-        }
-        let vf: f64 = visits[si];
-        let nov = 1.0 / sqrt(max(1.0, vf));
-        let pri = margins[si] - 0.35 * nov + 0.02 * vf;
-        if pri < best_pri {
-            best_pri = pri;
-            best_si = si;
-        }
-    }
-    return best_si;
-}
-
-fn mv_pick_slot(margins: const f64[:], visits: const i64[:], n_snaps: i64&,
-                best_si: i64, m: f64, new_cov: bool) -> i64 {
-    if n_snaps < MV_FRONTIER_CAP {
-        let dst = n_snaps;
-        n_snaps += 1;
-        return dst;
-    }
-    var worst_i: i64 = -1;
-    var worst_sc: f64 = -1e30;
-    for k in 1..MV_FRONTIER_CAP {
-        if k == best_si { continue; }
-        let sc = margins[k] + 0.05 * visits[k];
-        if sc > worst_sc { worst_sc = sc; worst_i = k; }
-    }
-    if worst_i >= 0 && (m < margins[worst_i] || new_cov) { return worst_i; }
-    return -1;
-}
-
 pure inline fn mv_next_swarm(prev_swarm: u64, rng: u64) -> u64 {
     let sw_mode = rng & 3;
     if sw_mode == 0 { return 0xFFFFFFFFFFFFFFFF; }
@@ -89,7 +45,8 @@ pure inline fn mv_next_swarm(prev_swarm: u64, rng: u64) -> u64 {
     return prev_swarm;
 }
 
-// Runs coverage-guided Multiverse Snapshot DST over any copyable value-struct state `S`:
+// Runs coverage-guided Multiverse Snapshot DST over any copyable value-struct state `S`
+// backed by the unified 1-POD `SearchFrontier` (`55A-FRONTIER-4TO1-FUSION`):
 //   - `StepFn(s: S&, rng: u64&, swarm_mask: u64) -> u32`: advances `s` by 1 deterministic step, returning probe PC
 //   - `MarginFn(s: const S&) -> f64`: quantitative invariant slack `rho(s)` (`rho(s) < 0.0` == BUG FOUND!)
 // Returns `MultiverseReport` with `bug_found == true` and minimal `min_margin` observed.
@@ -100,37 +57,32 @@ fn multiverse_hunt<S, StepFn: fn(S&, u64&, u64) -> u32, MarginFn: fn(const S&) -
     if max_steps <= 0 { return rep; }
     let blen = clamp(burst_len, 4, 256);
 
-    // 16 KiB L1D-resident AFL edge-coverage bitmap + 64-slot value-struct snapshot frontier!
-    var bitmap:   u8[16384] = [0; 16384];
-    var snaps:    S[64]     = [init_state; 64];
-    var margins:  f64[64]   = [1e30; 64];
-    var depths:   i64[64]   = [0; 64];
-    var visits:   i64[64]   = [0; 64];
-    var prev_pcs: u32[64]   = [0; 64];
-    var swarms:   u64[64]   = [0xFFFFFFFFFFFFFFFF; 64];
-    var n_snaps:  i64       = 1;
+    var bitmap: u8[16384] = [0; 16384];
+    var snaps: S[64] = [init_state; 64];
+    var front = SearchFrontier {};
+    frontier_init(front, MV_FRONTIER_CAP, seed ^ 0x51B197C0FFEE1234, 0.05);
 
     let m0 = MarginFn(init_state);
-    margins[0] = m0;
     rep.min_margin = m0;
     if !is_finite(m0) || m0 < 0.0 {
         rep.bug_found = true;
         rep.bug_step = 0;
         return rep;
     }
+    let _ = frontier_upsert(front, FrontierSlot { gid: 0, fitness: m0, seed: seed, .. }, false);
 
     var rng = mix64(seed ^ 0x51B197C0FFEE1234);
     var steps: i64 = 0;
 
     while steps < max_steps {
-        let best_si = mv_pick_parent(margins[..], visits[..], n_snaps, rng);
-        visits[best_si] += 1;
-        let parent_m = margins[best_si];
+        let best_si = frontier_pick_parent(front, FRONTIER_PICK_NOVELTY);
+        if best_si < 0 { break; }
+        let parent_m = front.slots[best_si].fitness;
         var cur = snaps[best_si];
-        var prev_pc = prev_pcs[best_si];
-        var cur_depth = depths[best_si];
+        var prev_pc = front.slots[best_si].prev_pc;
+        var cur_depth = front.slots[best_si].depth;
         rng = mix64(rng + 1);
-        let swarm_mask = mv_next_swarm(swarms[best_si], rng);
+        let swarm_mask = mv_next_swarm(front.slots[best_si].swarm, rng);
 
         var burst_rng = mix64(rng ^ ((steps as! u64) * 0x9E3779B97F4A7C15));
         let run_k = min(blen, max_steps - steps);
@@ -139,7 +91,6 @@ fn multiverse_hunt<S, StepFn: fn(S&, u64&, u64) -> u32, MarginFn: fn(const S&) -
             steps += 1;
             cur_depth += 1;
 
-            // AFL 16 KiB probe-edge coverage check!
             let edge = (((prev_pc >> 1) ^ pc) & 16383) as i64;
             let old_c = bitmap[edge];
             let new_c: u8 = if old_c < 255 { old_c + 1 } else { 255 };
@@ -159,21 +110,17 @@ fn multiverse_hunt<S, StepFn: fn(S&, u64&, u64) -> u32, MarginFn: fn(const S&) -
                 return rep;
             }
 
-            // Snapshot into 64-slot multiverse frontier on novel AFL edge bucket OR strictly tighter margin!
             let tighter = m + 1e-9 < parent_m;
             if new_cov || tighter {
-                let dst = mv_pick_slot(margins[..], visits[..], n_snaps, best_si, m, new_cov);
+                let dst = frontier_upsert(front, FrontierSlot {
+                    fitness: m, depth: cur_depth, seed: burst_rng, prev_pc: prev_pc, swarm: swarm_mask, ..
+                }, false, best_si, new_cov, 0.05);
                 if dst >= 0 {
                     snaps[dst] = cur;
-                    margins[dst] = m;
-                    depths[dst] = cur_depth;
-                    visits[dst] = 0;
-                    prev_pcs[dst] = prev_pc;
-                    swarms[dst] = swarm_mask;
+                    front.slots[dst].gid = dst;
                     rep.frontier_inserts += 1;
                 }
             }
-            // Early burst abort on large margin regression (re-forks immediately from tightest snapshot!).
             if m > parent_m + 1.5 { break; }
         }
     }
@@ -248,19 +195,14 @@ fn multiverse_hunt_pct<S,
     var bitmap:    u8[16384]             = [0; 16384];
     var snaps:     S[64]                 = [init_state; 64];
     var pcts:      sim::PctScheduler[64] = [sim::PctScheduler {}; 64];
-    var margins:   f64[64]               = [1e30; 64];
-    var depths:    i64[64]               = [0; 64];
-    var visits:    i64[64]               = [0; 64];
-    var prev_pcs:  u32[64]               = [0; 64];
-    var swarms:    u64[64]               = [0xFFFFFFFFFFFFFFFF; 64];
     var snap_head: i32[64]               = [-1; 64];
-    var n_snaps:   i64                   = 1;
+    var front = SearchFrontier {};
+    frontier_init(front, MV_FRONTIER_CAP, seed ^ 0x53CD57C0FFEE1234, 0.05);
 
     var trace_nodes: PctTraceNode[>..] = [];
     let max_trace_nodes: i64 = 262144;
 
     let m0 = MarginFn(init_state);
-    margins[0] = m0;
     rep.min_margin = m0;
     if !is_finite(m0) || m0 < 0.0 {
         rep.bug_found = true;
@@ -271,6 +213,7 @@ fn multiverse_hunt_pct<S,
     if (RunnableFn(init_state) & valid_mask) == 0 {
         return rep;
     }
+    let _ = frontier_upsert(front, FrontierSlot { gid: 0, fitness: m0, seed: seed, .. }, false);
 
     var rng = mix64(seed ^ 0x53CD57C0FFEE1234);
     let _ = sim::pct_init(pcts[0], n_tasks, pct_depth, pct_horizon, rng);
@@ -281,18 +224,24 @@ fn multiverse_hunt_pct<S,
     while steps < max_steps {
         // Every 4th burst restarts from root with a fresh PCT(d) schedule (preserving PCT(d)'s
         // 1/(n*k^(d-1)) guarantee against trap basins); remaining 75% fork from tightest frontier snapshots!
-        let best_si = if (burst_idx & 3) == 0 { 0 } else { mv_pick_parent(margins[..], visits[..], n_snaps, rng) };
+        var best_si: i64 = 0;
+        if (burst_idx & 3) == 0 {
+            front.slots[0].visits += 1;
+            front.total_visits += 1;
+        } else {
+            best_si = frontier_pick_parent(front, FRONTIER_PICK_NOVELTY);
+            if best_si < 0 { break; }
+        }
         burst_idx += 1;
-        visits[best_si] += 1;
-        let parent_m = margins[best_si];
+        let parent_m = front.slots[best_si].fitness;
         var cur = snaps[best_si];
         var cur_pct = pcts[best_si];
-        var prev_pc = prev_pcs[best_si];
-        var cur_depth = depths[best_si];
+        var prev_pc = front.slots[best_si].prev_pc;
+        var cur_depth = front.slots[best_si].depth;
         var cur_head = snap_head[best_si];
 
         rng = mix64(rng + 1);
-        let swarm_mask = mv_next_swarm(swarms[best_si], rng);
+        let swarm_mask = mv_next_swarm(front.slots[best_si].swarm, rng);
         // Root forks always draw a fresh PCT(d) schedule. Deep snapshot forks only re-roll remaining
         // preemption budget `rem_depth = pct_depth - prev_pre` when budget remains (`rem_depth >= 2`),
         // keeping `prev_last` at maximum priority so re-rolling NEVER violates the `pct_depth - 1` bound!
@@ -367,15 +316,13 @@ fn multiverse_hunt_pct<S,
 
             let tighter = m + 1e-9 < parent_m;
             if (new_cov || tighter) && (RunnableFn(cur) & valid_mask) != 0 {
-                let dst = mv_pick_slot(margins[..], visits[..], n_snaps, best_si, m, new_cov);
+                let dst = frontier_upsert(front, FrontierSlot {
+                    fitness: m, depth: cur_depth, seed: burst_rng, prev_pc: prev_pc, swarm: swarm_mask, ..
+                }, false, best_si, new_cov, 0.05);
                 if dst >= 0 {
                     snaps[dst] = cur;
                     pcts[dst] = cur_pct;
-                    margins[dst] = m;
-                    depths[dst] = cur_depth;
-                    visits[dst] = 0;
-                    prev_pcs[dst] = prev_pc;
-                    swarms[dst] = swarm_mask;
+                    front.slots[dst].gid = dst;
                     snap_head[dst] = cur_head;
                     rep.frontier_inserts += 1;
                 }
@@ -418,58 +365,8 @@ struct GoExploreTraceStep {
     intensity: f64 = 0.0,
 }
 
-// Cell-keyed slot picker using shared POD `FrontierSlot` (`55A` alignment!):
-//   - If `cell_key` already occupies slot `k`: ONLY replace slot `k` if `m < slots[k].fitness`
-//     (guarantees 1 deceptive low-margin trap basin can NEVER monopolize all 64 slots!).
-//   - If `cell_key` is novel: take free slot `< MV_FRONTIER_CAP`, else evict highest-visit/worst-margin cell.
-fn mv_pick_cell_slot(slots: const FrontierSlot[:], n_snaps: i64&, best_si: i64,
-                     cell_key: u64, m: f64) -> i64 {
-    for k in 0..n_snaps {
-        if slots[k].cell_key == cell_key {
-            return if m + 1e-9 < slots[k].fitness { k } else { -1 };
-        }
-    }
-    if n_snaps < MV_FRONTIER_CAP {
-        let dst = n_snaps;
-        n_snaps += 1;
-        return dst;
-    }
-    var worst_i: i64 = -1;
-    var worst_sc: f64 = -1e30;
-    for k in 1..MV_FRONTIER_CAP {
-        if k == best_si { continue; }
-        let sc = slots[k].fitness + 0.15 * slots[k].visits;
-        if sc > worst_sc { worst_sc = sc; worst_i = k; }
-    }
-    return worst_i;
-}
-
-fn mv_pick_cell_parent(slots: const FrontierSlot[:], n_snaps: i64, rng: u64&) -> i64 {
-    var best_si: i64 = 0;
-    var best_pri: f64 = 1e30;
-    var least_v: i64 = 0;
-    for k in 1..n_snaps {
-        if slots[k].visits < slots[least_v].visits { least_v = k; }
-    }
-    let tries = min(6, n_snaps);
-    for t in 0..(tries + 1) {
-        var si: i64 = least_v;
-        if t > 0 {
-            rng = mix64(rng + 1);
-            si = (rng % (n_snaps as! u64)) as i64;
-        }
-        let vf: f64 = slots[si].visits;
-        let nov = 1.0 / sqrt(max(1.0, vf));
-        let pri = slots[si].fitness - 0.60 * nov + 0.05 * vf;
-        if pri < best_pri {
-            best_pri = pri;
-            best_si = si;
-        }
-    }
-    return best_si;
-}
-
-// Go-Explore Phase-1 exploration with Voronoi/hash behavioral cell archive + AI Director (`DirectorPacer`):
+// Go-Explore Phase-1 exploration backed by unified 1-POD `SearchFrontier` (`FRONTIER_PICK_CELL` +
+// `dedup_by_cell = true`) + AI Director (`DirectorPacer`):
 //   - `CellFn(s: const S&) -> u64`: maps state `s` to behavioral cell key (1 slot per cell!).
 //   - `StepFn(s: S&, rng: u64&, swarm_mask: u64, intensity: f64) -> u32`: advances `s`, returning probe PC.
 //   - `MarginFn(s: const S&) -> f64`: quantitative invariant slack `rho(s)` (`rho(s) < 0.0` == BUG FOUND!).
@@ -491,9 +388,9 @@ fn multiverse_hunt_go_explore<S,
     var bitmap: u8[16384] = [0; 16384];
     var seen_cells: u64[16] = [0; 16]; // 1024-bit zero-alloc cell novelty tracker
     var snaps: S[64] = [init_state; 64];
-    var slots: FrontierSlot[64] = [FrontierSlot {}; 64];
     var snap_head: i32[64] = [-1; 64];
-    var n_snaps: i64 = 1;
+    var front = SearchFrontier {};
+    frontier_init(front, MV_FRONTIER_CAP, seed ^ 0x54B60E01CAFEBABE, 0.05);
 
     var trace: GoExploreTraceStep[>..] = [];
     let max_trace: i64 = 262144;
@@ -501,7 +398,6 @@ fn multiverse_hunt_go_explore<S,
 
     let m0 = MarginFn(init_state);
     let c0 = CellFn(init_state);
-    slots[0] = FrontierSlot { gid: 0, fitness: m0, visits: 0, depth: 0, seed: seed, cell_key: c0, prev_pc: 0, swarm: 0xFFFFFFFFFFFFFFFF };
     let b0 = mix64(c0) & 1023;
     seen_cells[(b0 >> 6) as i64] |= (1 as u64) << (b0 & 63);
     rep.min_margin = m0;
@@ -511,22 +407,23 @@ fn multiverse_hunt_go_explore<S,
         rep.bug_step = 0;
         return rep;
     }
+    let _ = frontier_upsert(front, FrontierSlot { gid: 0, fitness: m0, seed: seed, cell_key: c0, .. }, true);
 
     var pacer = director_init(0.10, 0.95, 10, 6, 0.25);
     var rng = mix64(seed ^ 0x54B60E01CAFEBABE);
     var steps: i64 = 0;
 
     while steps < max_steps {
-        let best_si = mv_pick_cell_parent(slots[..], n_snaps, rng);
-        slots[best_si].visits += 1;
+        let best_si = frontier_pick_parent(front, FRONTIER_PICK_CELL);
+        if best_si < 0 { break; }
         var cur = snaps[best_si];
-        var prev_pc = slots[best_si].prev_pc;
-        var cur_depth = slots[best_si].depth;
+        var prev_pc = front.slots[best_si].prev_pc;
+        var cur_depth = front.slots[best_si].depth;
         var cur_head = snap_head[best_si];
-        var cur_m = slots[best_si].fitness;
+        var cur_m = front.slots[best_si].fitness;
 
         rng = mix64(rng + 1);
-        let swarm_mask = mv_next_swarm(slots[best_si].swarm, rng);
+        let swarm_mask = mv_next_swarm(front.slots[best_si].swarm, rng);
 
         var burst_rng = mix64(rng ^ ((steps as! u64) * 0x9E3779B97F4A7C15));
         let run_k = min(blen, max_steps - steps);
@@ -567,8 +464,6 @@ fn multiverse_hunt_go_explore<S,
                 rep.total_steps = steps;
                 rep.bug_seed = step_seed;
                 rep.director_cycles = pacer.transitions;
-                // Reconstruct root-to-bug replay trace for Phase-2 jittered replay & GGPO shrink!
-                // Fail closed (empty trace) if `trace_truncated` or depth mismatch so callers never replay a partial prefix.
                 if !trace_truncated {
                     var path: i32[>..] = [];
                     var tc = cur_head;
@@ -600,19 +495,12 @@ fn multiverse_hunt_go_explore<S,
                 seen_cells[cw] |= cm;
                 rep.unique_cells += 1;
             }
-            let dst = mv_pick_cell_slot(slots[..], n_snaps, best_si, ck, m);
+            let dst = frontier_upsert(front, FrontierSlot {
+                fitness: m, depth: cur_depth, seed: step_seed, cell_key: ck, prev_pc: prev_pc, swarm: swarm_mask, ..
+            }, true, best_si, true, 0.15);
             if dst >= 0 {
                 snaps[dst] = cur;
-                slots[dst] = FrontierSlot {
-                    gid:      dst,
-                    fitness:  m,
-                    visits:   0,
-                    depth:    cur_depth,
-                    seed:     step_seed,
-                    cell_key: ck,
-                    prev_pc:  prev_pc,
-                    swarm:    swarm_mask,
-                };
+                front.slots[dst].gid = dst;
                 snap_head[dst] = cur_head;
                 rep.frontier_inserts += 1;
             }
@@ -706,4 +594,202 @@ fn ggpo_shrink_causal_faults<S,
         if fault_on_inout[j] != 0 { rep.min_faults += 1; }
     }
     return rep;
+}
+
+// ============================================================================
+// Stage 55A (`55A-FRONTIER-4TO1-FUSION`): Antithesis `sometimes_dist`,
+// Markov `FaultRegime` & `ChoiceTape` `ddmin` Minimizer
+// ============================================================================
+
+const SOMETIMES_MAX_TARGETS: i64 = 32;
+
+// Antithesis-style multi-target `@sometimes` quantitative reachability tracker:
+// Guides `SearchFrontier` toward unreached targets (`dist <= 0.0` == REACHED), ignoring already-hit targets!
+struct SometimesTracker {
+    n_targets:  i64     = 0,
+    n_reached:  i64     = 0,
+    min_dist:   f64[32] = [1e30; 32],
+    reached:    u8[32]  = [0; 32],
+    reach_step: i64[32] = [-1; 32],
+}
+
+pure fn sometimes_init(n_targets: i64) -> SometimesTracker {
+    return SometimesTracker { n_targets: clamp(n_targets, 1, SOMETIMES_MAX_TARGETS), .. };
+}
+
+// Observes quantitative distance `dist` for target `tid` at `step` (`dist <= 0.0` marks target reached!).
+// Fails closed on out-of-range `tid` or non-finite `dist` (never marks NaN as reached!).
+fn sometimes_observe_dist(st: SometimesTracker&, tid: i64, dist: f64, step: i64) -> bool {
+    let nt = clamp(st.n_targets, 0, SOMETIMES_MAX_TARGETS);
+    if tid < 0 || tid >= nt || !is_finite(dist) { return false; }
+    var improved = false;
+    if dist < st.min_dist[tid] {
+        st.min_dist[tid] = dist;
+        improved = true;
+    }
+    if dist <= 0.0 && st.reached[tid] == 0 {
+        st.reached[tid] = 1;
+        st.reach_step[tid] = step;
+        st.n_reached += 1;
+        improved = true;
+    }
+    return improved;
+}
+
+pure fn sometimes_all_reached(st: const SometimesTracker&) -> bool {
+    let nt = clamp(st.n_targets, 0, SOMETIMES_MAX_TARGETS);
+    return nt > 0 && st.n_reached >= nt;
+}
+
+// Returns guiding frontier margin = smallest distance among UNREACHED targets (`0.0` iff all reached,
+// `1e30` if no finite distance observed yet on unreached targets).
+pure fn sometimes_frontier_margin(st: const SometimesTracker&) -> f64 {
+    if sometimes_all_reached(st) { return 0.0; }
+    let nt = clamp(st.n_targets, 0, SOMETIMES_MAX_TARGETS);
+    var best: f64 = 1e30;
+    for i in 0..nt {
+        if st.reached[i] == 0 && st.min_dist[i] < best {
+            best = st.min_dist[i];
+        }
+    }
+    return best;
+}
+
+// 4-state Markov `FaultRegime` scheduler producing correlated bursty partitions, storms & recovery windows!
+const REGIME_CALM:      i64 = 0;
+const REGIME_PARTITION: i64 = 1;
+const REGIME_STORM:     i64 = 2;
+const REGIME_RECOVERY:  i64 = 3;
+
+struct FaultRegime {
+    state:         i64     = REGIME_CALM,
+    rng_s:         u64     = 0x55A4E61012345678,
+    steps:         i64     = 0,
+    transitions:   i64     = 0,
+    state_ticks:   i64[4]  = [0; 4],
+    p_trans:       f64[16] = [
+        0.82, 0.10, 0.08, 0.00, // Calm -> Calm/Partition/Storm
+        0.05, 0.70, 0.10, 0.15, // Partition -> Calm/Partition/Storm/Recovery
+        0.05, 0.10, 0.65, 0.20, // Storm -> Calm/Partition/Storm/Recovery
+        0.35, 0.05, 0.05, 0.55, // Recovery -> Calm/Partition/Storm/Recovery
+    ],
+    fault_rate:    f64[4]  = [0.02, 0.45, 0.85, 0.15],
+}
+
+pure fn fault_regime_init(seed: u64 = 1, custom_trans: const f64[:] = []) -> FaultRegime, bool {
+    var fr = FaultRegime { rng_s: mix64(seed ^ 0x55A4E610CAFEBABE), .. };
+    if custom_trans.len > 0 {
+        if custom_trans.len != 16 { return fr, false; }
+        for r in 0..4 {
+            var row_sum: f64 = 0.0;
+            for c in 0..4 {
+                let v = custom_trans[r * 4 + c];
+                if !is_finite(v) || v < 0.0 { return fr, false; }
+                row_sum += v;
+            }
+            if !(row_sum > 0.0) || !is_finite(row_sum) { return fr, false; }
+            for c in 0..4 { fr.p_trans[r * 4 + c] = custom_trans[r * 4 + c] / row_sum; }
+        }
+    }
+    return fr, true;
+}
+
+// Advances Markov `FaultRegime` by 1 step and returns `(state, fault_rate_01)`.
+// Strictly skips 0-probability transitions (`p <= 0.0`) and falls back to `last_pos` on FP rounding tail!
+fn fault_regime_step(fr: FaultRegime&) -> i64, f64 {
+    let cur = clamp(fr.state, 0, 3);
+    fr.rng_s = mix64(fr.rng_s + 1);
+    let u = ((fr.rng_s >> 11) as f64) * (1.0 / 9007199254740992.0);
+    var acc: f64 = 0.0;
+    var nxt: i64 = -1;
+    var last_pos: i64 = cur;
+    let base = cur * 4;
+    for c in 0..4 {
+        let p = fr.p_trans[base + c];
+        if !(p > 0.0) { continue; }
+        last_pos = c;
+        acc += p;
+        if u < acc { nxt = c; break; }
+    }
+    if nxt < 0 { nxt = last_pos; }
+    if nxt != cur { fr.transitions += 1; }
+    fr.state = nxt;
+    fr.steps += 1;
+    fr.state_ticks[nxt] += 1;
+    return nxt, clamp(fr.fault_rate[nxt], 0.0, 1.0);
+}
+
+// `ChoiceTape` `ddmin` + shortlex minimizer (`checks::ChoiceTape` + `checks::tape_shrink`):
+//   1. Verifies `orig` reproduces `Oracle(tape) == true` with `checks::tape_ok(tape)` fail-closed!
+//   2. Runs Zeller `ddmin` chunk-deletion (`gran = 2, 4, ...`) to rapidly drop large irrelevant spans.
+//   3. Finishes with `checks::tape_shrink` for exact shortlex `(len, lex)` byte minimization!
+struct ChoiceTapeDdminRes {
+    reproduced: bool     = false,
+    orig_len:   i64      = 0,
+    min_len:    i64      = 0,
+    calls:      i64      = 0,
+    best:       u8[>..]  = [],
+}
+
+fn choice_tape_ddmin<Oracle: fn(checks::ChoiceTape&) -> bool>(
+    orig: const u8[:], max_calls: i64 = 512,
+) -> ChoiceTapeDdminRes {
+    var res = ChoiceTapeDdminRes { orig_len: orig.len, min_len: orig.len, .. };
+    if orig.len <= 0 || max_calls <= 0 { return res; }
+    var tape = checks::ChoiceTape {};
+    checks::tape_init_replay(tape, orig);
+    let ok0 = Oracle(tape) && checks::tape_ok(tape);
+    res.calls += 1;
+    if !ok0 { return res; }
+    res.reproduced = true;
+    let eff0 = clamp(tape.pos, 0, orig.len);
+    if eff0 > 0 { res.best.append(orig[0..eff0]); } else { res.best.append(orig); }
+
+    let dd_budget = max(1, (max_calls * 2) / 3);
+    var cand: u8[>..] = [];
+    var gran: i64 = 2;
+    while res.best.len >= 2 && res.calls < dd_budget {
+        let sz = res.best.len;
+        if gran > sz { gran = sz; }
+        let chunk = (sz + gran - 1) / gran;
+        var reduced = false;
+        // Try single-chunk complements (deleting chunk `ci`) for `ci in 0..gran`.
+        for ci in 0..gran {
+            if res.calls >= dd_budget { break; }
+            let lo = ci * chunk;
+            if lo >= sz { break; }
+            let hi = min(sz, lo + chunk);
+            cand.clear();
+            if lo > 0 { cand.append(res.best[0..lo]); }
+            if hi < sz { cand.append(res.best[hi..sz]); }
+            if cand.len == 0 || cand.len >= sz { continue; }
+            checks::tape_init_replay(tape, cand[..]);
+            let hit = Oracle(tape) && checks::tape_ok(tape);
+            res.calls += 1;
+            if hit {
+                let eff = clamp(tape.pos, 1, cand.len);
+                res.best.clear();
+                res.best.append(cand[0..eff]);
+                gran = max(2, gran - 1);
+                reduced = true;
+                break;
+            }
+        }
+        if !reduced {
+            if gran >= sz { break; }
+            gran = min(sz, gran * 2);
+        }
+    }
+
+    let rem_calls = max_calls - res.calls;
+    if rem_calls > 1 {
+        let sr = checks::tape_shrink(res.best[..], rem_calls) { t => Oracle(t) };
+        res.calls += sr.oracle_calls;
+        if sr.shrunk.len <= res.best.len && sr.steps_accepted > 0 {
+            res.best.clear();
+            res.best.append(sr.shrunk[..]);
+        }
+    }
+    res.min_len = res.best.len;
+    return res;
 }

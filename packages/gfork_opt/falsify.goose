@@ -3,7 +3,7 @@
 // distinct bug classes 10-100x faster than uniform random `sim::swarm`!
 namespace gfork_opt;
 
-import std, math, json, gfork_prism;
+import std, math, json, binary, gfork_prism;
 
 root struct MapElites {
     n_niches:    i64      = 32,
@@ -60,7 +60,9 @@ pure fn map_elites_niche(me: const MapElites&, desc: const f64[:]) -> i64 {
 }
 
 fn map_elites_insert(me: MapElites&, genome: const f64[:], desc: const f64[:], rho: f64, seed: u64) -> bool {
-    if !is_finite(rho) { return false; }
+    if !is_finite(rho) || genome.len < me.g_dim || desc.len < me.b_dim { return false; }
+    for d in 0..me.b_dim { if !is_finite(desc[d]) { return false; } }
+    for d in 0..me.g_dim { if !is_finite(genome[d]) { return false; } }
     me.evals += 1;
     let k = map_elites_niche(me, desc);
     if me.occupied[k] == 0 || rho < me.fitness[k] {
@@ -265,7 +267,9 @@ fn falsify_campaign_tla_score(dead_actions: i64, unreached_sometimes: i64,
 
 fn falsify_campaign_rank_arm(c: FalsifyCampaign&, arm: i64, reward01: f64,
                              desc: const f64[:], genome: const f64[:], rho: f64, seed: u64) -> bool {
-    if !is_finite(rho) { return false; }
+    if !is_finite(rho) || genome.len < c.g_dim || desc.len < c.b_dim { return false; }
+    for d in 0..c.b_dim { if !is_finite(desc[d]) { return false; } }
+    for d in 0..c.g_dim { if !is_finite(genome[d]) { return false; } }
     let a = clamp(arm, 0, c.n_arms - 1);
     c.arm_pulls[a] += 1;
     let improved = map_elites_insert(c, genome, desc, rho, seed);
@@ -790,4 +794,120 @@ fn falsify_stall_clp_seed<Eval: fn(i64, const f64[:], u64, f64[:]) -> f64>(
         }
     }
     return true, seeded;
+}
+
+// ============================================================================
+// Stage 55A (`55A-FRONTIER-4TO1-FUSION`): LibAFL `CMPCOV` / Redqueen I2S Mutator
+// ============================================================================
+// Records observed comparison operands `(lhs, rhs)` into a fixed 64-entry ring buffer and performs
+// exact Input-to-State (I2S) byte replacement (LE + BE + raw byte tokens) to break magic-number &
+// checksum/tag branches in 1 mutation step instead of 2^64 random probes!
+
+const CMPCOV_CAP: i64 = 64;
+
+struct CmpCovEntry {
+    lhs_u64: u64   = 0,
+    rhs_u64: u64   = 0,
+    width:   u8    = 0, // 2, 4, or 8 bytes for integer CMPs; 1..32 for byte-token CMPs
+    is_tok:  bool  = false,
+    lhs_tok: u8[32] = [0; 32],
+    rhs_tok: u8[32] = [0; 32],
+}
+
+struct CmpCovLog {
+    entries: CmpCovEntry[64] = [CmpCovEntry {}; 64],
+    len:     i64             = 0,
+    cursor:  i64             = 0,
+}
+
+fn cmpcov_clear(log: CmpCovLog&) {
+    log.len = 0;
+    log.cursor = 0;
+}
+
+// Records an integer comparison `lhs == rhs` / `lhs < rhs` of width `2`, `4`, or `8` bytes.
+// Masks operands to `width` bytes so identical low-byte pairs or invalid widths are ignored fail-closed.
+fn cmpcov_record_u64(log: CmpCovLog&, lhs: u64, rhs: u64, width: i64 = 8) {
+    if width != 2 && width != 4 && width != 8 { return; }
+    let mask: u64 = if width == 2 { 0xFFFF } else if width == 4 { 0xFFFFFFFF } else { 0xFFFFFFFFFFFFFFFF };
+    let lv = lhs & mask;
+    let rv = rhs & mask;
+    if lv == rv { return; }
+    let idx = log.cursor & (CMPCOV_CAP - 1);
+    log.entries[idx] = CmpCovEntry { lhs_u64: lv, rhs_u64: rv, width: width as! u8, is_tok: false, .. };
+    log.cursor += 1;
+    if log.len < CMPCOV_CAP { log.len += 1; }
+}
+
+// Records a byte-slice token comparison `lhs == rhs` (`1..=32` bytes, equal length, non-identical).
+fn cmpcov_record_bytes(log: CmpCovLog&, lhs: const u8[:], rhs: const u8[:]) {
+    if lhs.len == 0 || lhs.len != rhs.len || lhs.len > 32 || lhs == rhs { return; }
+    var ent = CmpCovEntry { width: lhs.len as! u8, is_tok: true, .. };
+    for i in 0..lhs.len {
+        ent.lhs_tok[i] = lhs[i];
+        ent.rhs_tok[i] = rhs[i];
+    }
+    let idx = log.cursor & (CMPCOV_CAP - 1);
+    log.entries[idx] = ent;
+    log.cursor += 1;
+    if log.len < CMPCOV_CAP { log.len += 1; }
+}
+
+fn cmpcov_encode_int(val: u64, width: i64, big_endian: bool, out: u8[:]) {
+    if width <= 0 || out.len < width { return; }
+    if !big_endian {
+        if width == 2 { binary::put_u16le(out, 0, val as! u16); }
+        else if width == 4 { binary::put_u32le(out, 0, val as! u32); }
+        else { binary::put_u64le(out, 0, val); }
+    } else {
+        for i in 0..width {
+            let sh = ((width - 1 - i) * 8) as! u64;
+            out[i] = ((val >> sh) & 0xFF) as! u8;
+        }
+    }
+}
+
+fn cmpcov_try_splice(input: const u8[:], needle: const u8[:], repl: const u8[:],
+                     out_buf: u8[>..]&) -> bool {
+    if needle.len == 0 || needle.len != repl.len || needle == repl || input.len < needle.len { return false; }
+    let pos = find_bytes(input, needle);
+    if pos < 0 { return false; }
+    out_buf.clear();
+    out_buf.append(input);
+    for i in 0..repl.len { out_buf[pos + i] = repl[i]; }
+    return true;
+}
+
+// Applies LibAFL Redqueen Input-to-State (I2S) splice over `input` using recorded `CmpCovLog` entries.
+// Scans from a randomized start index so repeated calls diversify across all matching CMP sites.
+// Returns `true` iff a matching operand was found and spliced into `out_buf` (fail-closed `false` otherwise).
+fn cmpcov_mutate_i2s(input: const u8[:], log: const CmpCovLog&,
+                     out_buf: u8[>..]&, rng: u64&) -> bool {
+    out_buf.clear();
+    let n = min(log.len, CMPCOV_CAP);
+    if input.len == 0 || n <= 0 { return false; }
+    rng = mix64(rng + 1);
+    let start = (rng % (n as! u64)) as i64;
+    var a_buf: u8[8] = [0; 8];
+    var b_buf: u8[8] = [0; 8];
+    for step in 0..n {
+        let e = log.entries[(start + step) % n];
+        let w = e.width as i64;
+        if w <= 0 || w > input.len { continue; }
+        if e.is_tok {
+            if w > 32 { continue; }
+            if cmpcov_try_splice(input, e.lhs_tok[..w], e.rhs_tok[..w], out_buf) { return true; }
+            if cmpcov_try_splice(input, e.rhs_tok[..w], e.lhs_tok[..w], out_buf) { return true; }
+        } else if w == 2 || w == 4 || w == 8 {
+            // Try Little-Endian first, then Big-Endian, in both directions (`lhs -> rhs`, `rhs -> lhs`).
+            for be in 0..2 {
+                let is_be = be == 1;
+                cmpcov_encode_int(e.lhs_u64, w, is_be, a_buf[..w]);
+                cmpcov_encode_int(e.rhs_u64, w, is_be, b_buf[..w]);
+                if cmpcov_try_splice(input, a_buf[..w], b_buf[..w], out_buf) { return true; }
+                if cmpcov_try_splice(input, b_buf[..w], a_buf[..w], out_buf) { return true; }
+            }
+        }
+    }
+    return false;
 }
