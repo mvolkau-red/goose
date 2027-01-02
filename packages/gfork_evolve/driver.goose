@@ -627,161 +627,10 @@ fn check_anti_golfing(base_src: const u8[:], cand_src: const u8[:],
 }
 
 // ============================================================================
-// 2. Discrete Proposal Hygiene (LOO-RB REINFORCE + Welford Gate + Legal-Action Compaction)
+// 2. Unified Discrete Proposal Hygiene (`DynPolicy` + `DiscretePolicy` Alias)
+//    LOO-RB REINFORCE + Welford Zero-Variance Gate + Legal-Action Compaction
 // ============================================================================
-const MAX_EVOLVE_ACTIONS: i64 = 8;
-
-struct DiscretePolicy {
-    logits:      f64[8]  = [0.0; 8],
-    welford_n:   i64     = 0,
-    welford_mu:  f64     = 0.0,
-    welford_m2:  f64     = 0.0,
-    lr:          f64     = 0.2,
-    rng_state:   u64     = 0x40C0E7015EED0001,
-}
-
-pure fn policy_init(bn: prof::BottleneckClass, lr: f64 = 0.2) -> DiscretePolicy {
-    var p = DiscretePolicy { lr: if is_finite_f64(lr) && lr > 0.0 { lr } else { 0.2 } };
-    match bn {
-        .Compute  => { p.logits[0] = 1.0; p.logits[6] = 1.2; p.logits[1] = 0.6; },
-        .MemBw    => { p.logits[2] = 1.4; p.logits[5] = 1.1; p.logits[6] = 1.2; },
-        .LlcLat   => { p.logits[4] = 1.3; p.logits[2] = 1.0; p.logits[5] = 0.9; },
-        .Branch   => { p.logits[3] = 1.4; p.logits[0] = 0.8; p.logits[7] = 0.6; },
-        .Alloc    => { p.logits[5] = 1.6; p.logits[4] = 1.0; p.logits[7] = 0.7; },
-        .IoOffCpu => { p.logits[7] = 1.0; p.logits[1] = 0.7; },
-        .GpuOvh   => { p.logits[2] = 1.2; p.logits[6] = 1.0; },
-    };
-    return p;
-}
-
-fn policy_next_u64(st: u64&) -> u64 {
-    st += 0x9E3779B97F4A7C15;
-    var z = st;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
-    return z ^ (z >> 31);
-}
-
-fn policy_probs_legal(p: const DiscretePolicy&, legal_mask: u32, probs_out: f64[:]) -> i64 {
-    assert(probs_out.len >= MAX_EVOLVE_ACTIONS);
-    var n_legal: i64 = 0;
-    var max_l: f64 = -1.0e30;
-    for a in 0..MAX_EVOLVE_ACTIONS {
-        probs_out[a] = 0.0;
-        if ((legal_mask >> (a as! u32)) & 1) != 0 {
-            n_legal += 1;
-            let lv = safe_finite(p.logits[a], 0.0);
-            if lv > max_l { max_l = lv; }
-        }
-    }
-    if n_legal == 0 { return 0; }
-    var z: f64 = 0.0;
-    for a in 0..MAX_EVOLVE_ACTIONS {
-        if ((legal_mask >> (a as! u32)) & 1) != 0 {
-            let arg = safe_finite(p.logits[a], 0.0) - max_l;
-            let w = if arg > -700.0 && arg <= 0.0 { exp(arg) } else { 0.0 };
-            probs_out[a] = w;
-            z += w;
-        }
-    }
-    if z > 0.0 {
-        let inv = 1.0 / z;
-        for a in 0..MAX_EVOLVE_ACTIONS { probs_out[a] *= inv; }
-    } else {
-        let u = 1.0 / n_legal;
-        for a in 0..MAX_EVOLVE_ACTIONS {
-            if ((legal_mask >> (a as! u32)) & 1) != 0 { probs_out[a] = u; }
-        }
-    }
-    return n_legal;
-}
-
-fn policy_sample_legal(p: DiscretePolicy&, legal_mask: u32) -> i64 {
-    var probs: f64[8] = [0.0; 8];
-    let nl = policy_probs_legal(p, legal_mask, probs[..]);
-    if nl == 0 { return -1; }
-    let u = ((policy_next_u64(p.rng_state) >> 11) as f64) * (1.0 / 9007199254740992.0);
-    var cdf: f64 = 0.0;
-    var last_legal: i64 = -1;
-    for a in 0..MAX_EVOLVE_ACTIONS {
-        if ((legal_mask >> (a as! u32)) & 1) != 0 {
-            last_legal = a;
-            cdf += probs[a];
-            if u <= cdf { return a; }
-        }
-    }
-    return last_legal;
-}
-
-// Leave-One-Out Rao-Blackwellized (LOO-RB) REINFORCE batch update with strict Welford zero-variance gate
-// and fail-closed non-finite rejection! Returns `true` iff a non-degenerate update was applied.
-fn policy_update_loo_rb(p: DiscretePolicy&, legal_mask: u32,
-                        actions: const i64[:], rewards: const f64[:]) -> bool {
-    let k = actions.len;
-    if k < 2 || rewards.len != k || !is_finite_f64(p.lr) || p.lr <= 0.0 { return false; }
-    var probs: f64[8] = [0.0; 8];
-    if policy_probs_legal(p, legal_mask, probs[..]) == 0 { return false; }
-
-    var min_r: f64 = 1.0e100;
-    var max_r: f64 = -1.0e100;
-    var legal_cnt: i64 = 0;
-    for i in 0..k {
-        let r = rewards[i];
-        if !is_finite_f64(r) { return false; }
-        let ai = actions[i];
-        if ai >= 0 && ai < MAX_EVOLVE_ACTIONS && ((legal_mask >> (ai as! u32)) & 1) != 0 {
-            if r < min_r { min_r = r; }
-            if r > max_r { max_r = r; }
-            legal_cnt += 1;
-        }
-    }
-    // Welford zero-variance gate: compute strictly over legal entries and require `legal_cnt >= 2`!
-    if legal_cnt < 2 || (max_r - min_r) <= 1.0e-12 { return false; }
-
-    var sum_r: f64 = 0.0;
-    for i in 0..k {
-        let ai = actions[i];
-        if ai < 0 || ai >= MAX_EVOLVE_ACTIONS || ((legal_mask >> (ai as! u32)) & 1) == 0 { continue; }
-        let r = rewards[i];
-        sum_r += r;
-        p.welford_n += 1;
-        let delta = r - p.welford_mu;
-        p.welford_mu += delta / p.welford_n;
-        let delta2 = r - p.welford_mu;
-        p.welford_m2 += delta * delta2;
-    }
-    let var_r = if p.welford_n > 1 { p.welford_m2 / (p.welford_n - 1) } else { 1.0 };
-    let std_r = sqrt(if is_finite_f64(var_r) && var_r > 1.0e-8 { var_r } else { 1.0e-8 });
-
-    var grad: f64[8] = [0.0; 8];
-    let inv_km1 = 1.0 / (legal_cnt - 1);
-    for i in 0..k {
-        let ai = actions[i];
-        if ai < 0 || ai >= MAX_EVOLVE_ACTIONS || ((legal_mask >> (ai as! u32)) & 1) == 0 { continue; }
-        let ri = rewards[i];
-        let b_loo = (sum_r - ri) * inv_km1;
-        let adv = (ri - b_loo) / std_r;
-        for a in 0..MAX_EVOLVE_ACTIONS {
-            if ((legal_mask >> (a as! u32)) & 1) != 0 {
-                let ind: f64 = if a == ai { 1.0 } else { 0.0 };
-                grad[a] += adv * (ind - probs[a]);
-            }
-        }
-    }
-    let step = (if p.lr > 10.0 { 10.0 } else { p.lr }) / legal_cnt;
-    for a in 0..MAX_EVOLVE_ACTIONS {
-        if ((legal_mask >> (a as! u32)) & 1) != 0 {
-            let nl = p.logits[a] + step * grad[a];
-            if is_finite_f64(nl) {
-                p.logits[a] = if nl < -8.0 { -8.0 } else if nl > 8.0 { 8.0 } else { nl };
-            }
-        }
-    }
-    return true;
-}
-
-// Stage 48C (`CP-159`): Generalized `DynPolicy` supporting up to 32 discrete rewrite/schedule actions
-// (lifts `MAX_EVOLVE_ACTIONS = 8` for multi-pass JS/SQL/kernel superopt while keeping `DiscretePolicy` intact!).
+const MAX_EVOLVE_ACTIONS:     i64 = 8;
 const MAX_EVOLVE_ACTIONS_EXT: i64 = 32;
 
 struct DynPolicy {
@@ -792,6 +641,16 @@ struct DynPolicy {
     welford_m2:  f64     = 0.0,
     lr:          f64     = 0.2,
     rng_state:   u64     = 0x48C0E7015EED0002,
+}
+
+type DiscretePolicy = DynPolicy;
+
+fn policy_next_u64(st: u64&) -> u64 {
+    st += 0x9E3779B97F4A7C15;
+    var z = st;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
 }
 
 pure fn dyn_policy_init(n_actions: i64, lr: f64 = 0.2, seed: u64 = 1) -> DynPolicy {
@@ -857,6 +716,8 @@ fn dyn_policy_sample_legal(p: DynPolicy&, legal_mask: u64) -> i64 {
     return last_legal;
 }
 
+// Leave-One-Out Rao-Blackwellized (LOO-RB) REINFORCE batch update with strict Welford zero-variance gate
+// and fail-closed non-finite rejection! Returns `true` iff a non-degenerate update was applied.
 fn dyn_policy_update_loo_rb(p: DynPolicy&, legal_mask: u64,
                             actions: const i64[:], rewards: const f64[:]) -> bool {
     let k = actions.len;
@@ -918,6 +779,34 @@ fn dyn_policy_update_loo_rb(p: DynPolicy&, legal_mask: u64,
         }
     }
     return true;
+}
+
+// 8-action bottleneck-seeded thin delegates onto canonical `DynPolicy` (zero duplicate math!).
+pure fn policy_init(bn: prof::BottleneckClass, lr: f64 = 0.2) -> DiscretePolicy {
+    var p = dyn_policy_init(MAX_EVOLVE_ACTIONS, lr, 0x0800000000000003);
+    match bn {
+        .Compute  => { p.logits[0] = 1.0; p.logits[6] = 1.2; p.logits[1] = 0.6; },
+        .MemBw    => { p.logits[2] = 1.4; p.logits[5] = 1.1; p.logits[6] = 1.2; },
+        .LlcLat   => { p.logits[4] = 1.3; p.logits[2] = 1.0; p.logits[5] = 0.9; },
+        .Branch   => { p.logits[3] = 1.4; p.logits[0] = 0.8; p.logits[7] = 0.6; },
+        .Alloc    => { p.logits[5] = 1.6; p.logits[4] = 1.0; p.logits[7] = 0.7; },
+        .IoOffCpu => { p.logits[7] = 1.0; p.logits[1] = 0.7; },
+        .GpuOvh   => { p.logits[2] = 1.2; p.logits[6] = 1.0; },
+    };
+    return p;
+}
+
+fn policy_probs_legal(p: const DiscretePolicy&, legal_mask: u32, probs_out: f64[:]) -> i64 {
+    return dyn_policy_probs_legal(p, legal_mask, probs_out);
+}
+
+fn policy_sample_legal(p: DiscretePolicy&, legal_mask: u32) -> i64 {
+    return dyn_policy_sample_legal(p, legal_mask);
+}
+
+fn policy_update_loo_rb(p: DiscretePolicy&, legal_mask: u32,
+                        actions: const i64[:], rewards: const f64[:]) -> bool {
+    return dyn_policy_update_loo_rb(p, legal_mask, actions, rewards);
 }
 
 // ============================================================================

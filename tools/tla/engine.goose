@@ -10,6 +10,7 @@ import dictionary;
 import json;
 import compress_core;
 import zstd;
+import checks;
 
 // ---------------------------------------------------------------- search
 // One code path, inline or on worker threads. Expanding a chunk of states
@@ -3669,9 +3670,14 @@ fn validate_trace_v2(trace_path: const u8[:]) {
 
 fn sim_trace_exit(hist: i64[:], nlen: i64, rule_id: const u8[:], what: const u8[:], extra: i64[:]) {
     let total = nlen + (if extra.len > 0 { 1 } else { 0 });
+    final_depth = total;
     var row: i64[>..] = [];
     row.resize(nv, 0);
     if output_format == 0 {
+        if batch_capture_exit {
+            if batch_exit_code < 0 { batch_exit_code = 12; }
+            return;
+        }
         print("Error: ", what);
         print("The behavior up to this point is (", total, " states):");
         for i in 0..nlen {
@@ -3695,8 +3701,321 @@ fn sim_trace_exit(hist: i64[:], nlen: i64, rule_id: const u8[:], what: const u8[
         if nlen > 0 { verdict_trace_json.push(','); }
         append_state_json_obj(verdict_trace_json, total, extra);
     }
-    final_depth = total;
     emit_verdict_and_exit(false, rule_id, what, 12);
+}
+
+// 54B-PBT-TLA-SIM: ChoiceTape-backed `--simulate` execution & in-process O(log D) shrinker.
+// 0% tax when `--simulate` is off (never touched by `search()`, `search_hunt()`, `run_trace()`, or `emit()`).
+const SIM_RES_OK:       i64 = 0;
+const SIM_RES_INV:      i64 = 1;
+const SIM_RES_PROP:     i64 = 2;
+const SIM_RES_DEADLOCK: i64 = 3;
+const SIM_RES_OVERRUN:  i64 = -1;
+const SIM_RES_INVALID:  i64 = -2;
+
+var sim_shrink_budget:     i64     = 256;
+var sim_last_orig_len:     i64     = 0;
+var sim_last_shrunk_len:   i64     = 0;
+var sim_last_shrink_calls: i64     = 0;
+var sim_last_replay_ok:    bool    = false;
+var sim_last_tape:         u8[>..] = [];
+var sim_last_hist:         i64[>..] = [];
+var sim_last_extra:        i64[>..] = [];
+
+pure fn sim_i64_eq(a: const i64[:], b: const i64[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+// Single shared execution engine for both ChoiceTape recording and deterministic replay.
+// Guarantees recording and replay consume identical spans/bytes and execute identical transitions.
+// `step_offs` records the tape byte offset right before each state's outgoing transition choice.
+fn sim_run_one_trace(tape: checks::ChoiceTape&, init_pool: const i64[:], ninit: i64,
+                     max_depth: i64, record_stats: bool,
+                     hist: i64[>..]&, extra: i64[>..]&, step_offs: i64[>..]&,
+                     out_rule: i64&, out_steps: i64&) -> i64 {
+    hist.clear();
+    extra.clear();
+    step_offs.clear();
+    out_rule = -1;
+    out_steps = 0;
+    if ninit <= 0 { return SIM_RES_INVALID; }
+
+    var pick0: i64 = 0;
+    if ninit > 1 {
+        let sp0 = checks::tape_begin_span(tape, 0);
+        pick0 = checks::tape_draw_u64(tape, (ninit - 1) as! u64) as! i64;
+        checks::tape_end_span(tape, sp0);
+        if !checks::tape_ok(tape) {
+            return if tape.status == checks::TAPE_OVERRUN { SIM_RES_OVERRUN } else { SIM_RES_INVALID };
+        }
+    }
+    for v in 0..nv {
+        let val = init_pool[pick0 * nv + v];
+        cur[v] = val;
+        nxt[v] = -1;
+        hist.push(val);
+    }
+    step_offs.push(tape.pos);
+    cur_ver += 1;
+    let bad0 = hook_inv();
+    if bad0 >= 0 {
+        out_rule = bad0;
+        return SIM_RES_INV;
+    }
+    if record_stats && sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
+
+    let lim = if max_depth > 0 { max_depth } else { 0 };
+    for step in 0..lim {
+        sim_succs.clear();
+        nsucc = 0;
+        raw_emitted = 0;
+        wgen = 0;
+        for v in 0..nv { nxt[v] = -1; }
+        hook_next();
+        if record_stats { generated += wgen; }
+        if raw_emitted == 0 && check_deadlock {
+            out_steps = step;
+            return SIM_RES_DEADLOCK;
+        }
+        if nsucc == 0 { break; }
+        var pick: i64 = 0;
+        if nsucc > 1 {
+            let sp = checks::tape_begin_span(tape, 1);
+            pick = checks::tape_draw_u64(tape, (nsucc - 1) as! u64) as! i64;
+            checks::tape_end_span(tape, sp);
+            if !checks::tape_ok(tape) {
+                return if tape.status == checks::TAPE_OVERRUN { SIM_RES_OVERRUN } else { SIM_RES_INVALID };
+            }
+        }
+        for v in 0..nv { nxt[v] = sim_succs[pick * nv + v]; }
+        nxt_ver += 1;
+        let badp = hook_prop();
+        if badp >= 0 {
+            for v in 0..nv { extra.push(nxt[v]); }
+            out_rule = badp;
+            out_steps = step + 1;
+            return SIM_RES_PROP;
+        }
+        for v in 0..nv {
+            cur[v] = nxt[v];
+            nxt[v] = -1;
+            hist.push(cur[v]);
+        }
+        step_offs.push(tape.pos);
+        cur_ver += 1;
+        out_steps = step + 1;
+        let badi = hook_inv();
+        if badi >= 0 {
+            out_rule = badi;
+            return SIM_RES_INV;
+        }
+        if record_stats && sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
+    }
+    return SIM_RES_OK;
+}
+
+pure fn sim_state_eq(hist: const i64[:], i: i64, j: i64, nvars: i64) -> bool {
+    let bi = i * nvars;
+    let bj = j * nvars;
+    for v in 0..nvars {
+        if hist[bi + v] != hist[bj + v] { return false; }
+    }
+    return true;
+}
+
+pure fn sim_state_hash(hist: const i64[:], idx: i64, nvars: i64) -> u64 {
+    let base = idx * nvars;
+    var h: u64 = 14695981039346656037;
+    for v in 0..nvars {
+        h = mix64(h ^ (hist[base + v] as! u64));
+    }
+    return h;
+}
+
+// Deterministic ChoiceTape in-process shrinker for failing `--simulate` traces.
+// Fail-closed: verifies exact pre-shrink replay identity, runs O(D*nv) single-pass state-loop
+// excision + bounded `checks::tape_shrink` capped to `cur_steps <= orig_steps`, enforces `budget`
+// call cap, and double-verifies post-shrink bit-for-bit trace identity + exact `tape.pos` before accepting.
+fn sim_shrink_failing_tape(orig_tape: const u8[:], init_pool: const i64[:], ninit: i64,
+                           orig_kind: i64, orig_rule: i64, orig_steps: i64,
+                           orig_hist: const i64[:], orig_extra: const i64[:],
+                           budget: i64,
+                           out_hist: i64[>..]&, out_extra: i64[>..]&, out_tape: u8[>..]&) -> bool {
+    out_hist.clear();
+    out_extra.clear();
+    out_tape.clear();
+    sim_last_orig_len = orig_steps + 1;
+    sim_last_shrunk_len = orig_steps + 1;
+    sim_last_shrink_calls = 0;
+    sim_last_replay_ok = false;
+
+    let replay_depth = if orig_kind == SIM_RES_DEADLOCK { orig_steps + 1 } else { orig_steps };
+    var rt = checks::ChoiceTape {};
+    var re_hist: i64[>..] = [];
+    var re_extra: i64[>..] = [];
+    var re_offs: i64[>..] = [];
+    var re_rule: i64 = -1;
+    var re_steps: i64 = 0;
+
+    // 1. Pre-shrink determinism check: `orig_tape` MUST replay the exact same failing trace.
+    checks::tape_init_replay(rt, orig_tape);
+    let re_kind = sim_run_one_trace(rt, init_pool, ninit, replay_depth, false,
+                                    re_hist, re_extra, re_offs, re_rule, re_steps);
+    let pre_ok = checks::tape_ok(rt) && rt.pos == orig_tape.len &&
+                 re_kind == orig_kind && re_rule == orig_rule &&
+                 re_steps == orig_steps && sim_i64_eq(re_hist[..], orig_hist) &&
+                 sim_i64_eq(re_extra[..], orig_extra);
+    if !pre_ok {
+        out_hist.append(orig_hist);
+        out_extra.append(orig_extra);
+        out_tape.append(orig_tape);
+        return false;
+    }
+
+    if budget <= 0 || orig_tape.len == 0 {
+        out_hist.append(orig_hist);
+        out_extra.append(orig_extra);
+        out_tape.append(orig_tape);
+        sim_last_replay_ok = true;
+        return true;
+    }
+
+    // 2a. O(D * nv) single-pass state-loop excision: hash each state row to its last occurrence,
+    //     greedily skip every outermost cycle `S[i] == S[j]`, and verify all excised cycles in 1 replay!
+    var seed_tape: u8[>..] = [];
+    seed_tape.append(orig_tape);
+    var loop_calls: i64 = 0;
+    var cur_steps = orig_steps;
+    var tmp_h: i64[>..] = [];
+    var tmp_e: i64[>..] = [];
+    var tmp_o: i64[>..] = [];
+    let nst = if nv > 0 { re_hist.len / nv } else { 0 };
+    if nst >= 2 && re_offs.len >= nst && budget >= 1 {
+        var cap: i64 = 16;
+        while cap < nst * 2 { cap *= 2; }
+        var ht_idx: i64[>..] = [];
+        ht_idx.resize(cap, -1);
+        let mask = (cap - 1) as! u64;
+        // Populate `ht_idx` in reverse so each unique state row stores its LAST occurrence index.
+        var ri = nst - 1;
+        while ri >= 0 {
+            let h = sim_state_hash(re_hist[..], ri, nv);
+            var sl = (h & mask) as! i64;
+            while ht_idx[sl] >= 0 {
+                if sim_state_eq(re_hist[..], ht_idx[sl], ri, nv) { break; }
+                sl = (sl + 1) & (cap - 1);
+            }
+            if ht_idx[sl] < 0 { ht_idx[sl] = ri; }
+            ri -= 1;
+        }
+        var cand_t: u8[>..] = [];
+        if re_offs[0] > 0 && re_offs[0] <= seed_tape.len {
+            cand_t.append(seed_tape[..re_offs[0]]);
+        }
+        var idx: i64 = 0;
+        var excised = false;
+        while idx < nst {
+            let h = sim_state_hash(re_hist[..], idx, nv);
+            var sl = (h & mask) as! i64;
+            var last_j = idx;
+            while ht_idx[sl] >= 0 {
+                if sim_state_eq(re_hist[..], ht_idx[sl], idx, nv) { last_j = ht_idx[sl]; break; }
+                sl = (sl + 1) & (cap - 1);
+            }
+            if last_j > idx && re_offs[last_j] > re_offs[idx] && re_offs[last_j] <= seed_tape.len {
+                excised = true;
+                idx = last_j;
+            }
+            if idx + 1 < nst {
+                let b0 = re_offs[idx];
+                let b1 = re_offs[idx + 1];
+                if b0 >= 0 && b1 > b0 && b1 <= seed_tape.len {
+                    cand_t.append(seed_tape[b0..b1]);
+                }
+            } else {
+                let b0 = re_offs[idx];
+                if b0 >= 0 && b0 < seed_tape.len {
+                    cand_t.append(seed_tape[b0..]);
+                }
+            }
+            idx += 1;
+        }
+        if excised && cand_t.len < seed_tape.len {
+            var rr: i64 = -1;
+            var rs: i64 = 0;
+            checks::tape_init_replay(rt, cand_t[..]);
+            loop_calls = 1;
+            let rk = sim_run_one_trace(rt, init_pool, ninit, replay_depth, false,
+                                       tmp_h, tmp_e, tmp_o, rr, rs);
+            if checks::tape_ok(rt) && rk == orig_kind && rr == orig_rule && rs <= cur_steps {
+                let eff = if rt.pos < cand_t.len { rt.pos } else { cand_t.len };
+                seed_tape.clear();
+                if eff > 0 { seed_tape.append(cand_t[..eff]); }
+                cur_steps = rs;
+            }
+        }
+    }
+
+    // 2b. Bounded ChoiceTape shortlex shrink capped tightly to `shrink_depth` (`cur_steps <= orig_steps`).
+    let shrink_depth = if orig_kind == SIM_RES_DEADLOCK { cur_steps + 1 } else { cur_steps };
+    let rem_budget = budget - loop_calls;
+    var best_tape: u8[>..] = [];
+    var strict_ok = true;
+    if rem_budget > 0 && seed_tape.len > 0 {
+        let sr = checks::tape_shrink(seed_tape[..], rem_budget) { t =>
+            var rr: i64 = -1;
+            var rs: i64 = 0;
+            let rk = sim_run_one_trace(t, init_pool, ninit, shrink_depth, false, tmp_h, tmp_e, tmp_o, rr, rs);
+            checks::tape_ok(t) && rk == orig_kind && rr == orig_rule && rs <= cur_steps
+        };
+        sim_last_shrink_calls = loop_calls + sr.oracle_calls;
+        strict_ok = sr.strict_descent_ok;
+        best_tape.append(sr.shrunk[..]);
+    } else {
+        sim_last_shrink_calls = loop_calls;
+        best_tape.append(seed_tape[..]);
+    }
+
+    // 3. Double-replay post-shrink verification: confirm deterministic bit-for-bit trace identity & exact `tape.pos`.
+    var h1: i64[>..] = [];
+    var e1: i64[>..] = [];
+    var o1: i64[>..] = [];
+    var r1: i64 = -1;
+    var s1: i64 = 0;
+    checks::tape_init_replay(rt, best_tape[..]);
+    let k1 = sim_run_one_trace(rt, init_pool, ninit, shrink_depth, false, h1, e1, o1, r1, s1);
+    let ok1 = checks::tape_ok(rt) && rt.pos == best_tape.len &&
+              k1 == orig_kind && r1 == orig_rule && s1 <= orig_steps;
+
+    var h2: i64[>..] = [];
+    var e2: i64[>..] = [];
+    var o2: i64[>..] = [];
+    var r2: i64 = -1;
+    var s2: i64 = 0;
+    checks::tape_init_replay(rt, best_tape[..]);
+    let k2 = sim_run_one_trace(rt, init_pool, ninit, shrink_depth, false, h2, e2, o2, r2, s2);
+    let ok2 = checks::tape_ok(rt) && rt.pos == best_tape.len &&
+              k2 == orig_kind && r2 == orig_rule && s2 == s1 &&
+              sim_i64_eq(h1[..], h2[..]) && sim_i64_eq(e1[..], e2[..]);
+
+    if strict_ok && ok1 && ok2 && best_tape.len <= orig_tape.len {
+        out_hist.append(h1[..]);
+        out_extra.append(e1[..]);
+        out_tape.append(best_tape[..]);
+        sim_last_shrunk_len = s1 + 1;
+        sim_last_replay_ok = true;
+        return true;
+    }
+
+    // Fail-closed fallback to verified original trace.
+    out_hist.append(orig_hist);
+    out_extra.append(orig_extra);
+    out_tape.append(orig_tape);
+    return false;
 }
 
 // Random simulation mode (`--simulate [--seed N] [--depth D] [--traces T]`).
@@ -3704,6 +4023,13 @@ fn simulate(seed: u64, max_depth: i64, max_traces: i64) {
     sim_rng.s = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed };
     sim_mode = true;
     sim_succs.clear();
+    sim_last_orig_len = 0;
+    sim_last_shrunk_len = 0;
+    sim_last_shrink_calls = 0;
+    sim_last_replay_ok = false;
+    sim_last_tape.clear();
+    sim_last_hist.clear();
+    sim_last_extra.clear();
     wgen = 0;
     nsucc = 0;
     raw_emitted = 0;
@@ -3713,7 +4039,15 @@ fn simulate(seed: u64, max_depth: i64, max_traces: i64) {
     initmode = false;
     let ninit = nsucc;
     if ninit <= 0 {
-        if output_format == 0 { print("Error: No initial states found."); exit(12); }
+        sim_mode = false;
+        if output_format == 0 {
+            if batch_capture_exit {
+                if batch_exit_code < 0 { batch_exit_code = 12; }
+                return;
+            }
+            print("Error: No initial states found.");
+            exit(12);
+        }
         emit_verdict_and_exit(false, "tla/invariant/violated", "No initial states found.", 12);
         return;
     }
@@ -3724,63 +4058,78 @@ fn simulate(seed: u64, max_depth: i64, max_traces: i64) {
     var total_steps: i64 = 0;
     var hist: i64[>..] = [];
     var extra: i64[>..] = [];
-    for tr in 0..max_traces {
-        hist.clear();
-        let pick0 = (sim_next_u64() % (ninit as! u64)) as! i64;
-        for v in 0..nv {
-            let val = init_pool[pick0 * nv + v];
-            cur[v] = val;
-            nxt[v] = -1;
-            hist.push(val);
+    var step_offs: i64[>..] = [];
+    var tape = checks::ChoiceTape {};
+    let eff_depth = if max_depth > 0 { max_depth } else { 0 };
+    // Overflow-safe tape cap: up to 16 MiB (2097150 steps * 8 B).
+    let max_tape_bytes: i64 = if eff_depth >= 2097150 {
+        16777216
+    } else {
+        let est = (eff_depth + 2) * 8;
+        if est < 256 { 256 } else { est }
+    };
+    let eff_traces = if max_traces > 0 { max_traces } else { 0 };
+    for _ in 0..eff_traces {
+        let tr_seed = sim_next_u64();
+        checks::tape_init_record(tape, tr_seed, max_tape_bytes);
+        var fail_rule: i64 = -1;
+        var steps: i64 = 0;
+        let res = sim_run_one_trace(tape, init_pool[..], ninit, eff_depth, true,
+                                    hist, extra, step_offs, fail_rule, steps);
+        total_steps += steps;
+        if res == SIM_RES_OVERRUN || res == SIM_RES_INVALID {
+            sim_mode = false;
+            let emsg = if res == SIM_RES_OVERRUN {
+                "ChoiceTape overrun during simulation (depth exceeds 16 MiB tape cap)."
+            } else {
+                "ChoiceTape invalid draw during simulation."
+            };
+            if output_format == 0 {
+                if batch_capture_exit {
+                    if batch_exit_code < 0 { batch_exit_code = 12; }
+                    return;
+                }
+                print("Error: ", emsg);
+                exit(12);
+            }
+            emit_verdict_and_exit(false, "tla/simulate/tape_error", emsg, 12);
+            return;
         }
-        cur_ver += 1;
-        let bad0 = hook_inv();
-        if bad0 >= 0 {
-            sim_trace_exit(hist, 1, "tla/invariant/violated", str("Invariant ", hook_rule_name(1, bad0), " is violated."), extra);
-        }
-        if sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
-        for step in 0..max_depth {
-            sim_succs.clear();
-            nsucc = 0;
-            raw_emitted = 0;
-            wgen = 0;
-            for v in 0..nv { nxt[v] = -1; }
-            hook_next();
-            generated += wgen;
-            if raw_emitted == 0 && check_deadlock {
-                sim_trace_exit(hist, step + 1, "tla/deadlock", "Deadlock reached.", extra);
+        if res == SIM_RES_INV || res == SIM_RES_PROP || res == SIM_RES_DEADLOCK {
+            let used = if tape.pos < tape.bytes.len { tape.pos } else { tape.bytes.len };
+            var orig_tape: u8[>..] = [];
+            if used > 0 { orig_tape.append(tape.bytes[..used]); }
+            var sh_hist: i64[>..] = [];
+            var sh_extra: i64[>..] = [];
+            var sh_tape: u8[>..] = [];
+            let _ = sim_shrink_failing_tape(orig_tape[..], init_pool[..], ninit,
+                                            res, fail_rule, steps, hist[..], extra[..],
+                                            sim_shrink_budget, sh_hist, sh_extra, sh_tape);
+            sim_last_tape.append(sh_tape[..]);
+            sim_last_hist.append(sh_hist[..]);
+            sim_last_extra.append(sh_extra[..]);
+            let sh_nlen = if nv > 0 { sh_hist.len / nv } else { 0 };
+            sim_mode = false;
+            if res == SIM_RES_DEADLOCK {
+                sim_trace_exit(sh_hist[..], sh_nlen, "tla/deadlock", "Deadlock reached.", sh_extra[..]);
+            } else if res == SIM_RES_PROP {
+                sim_trace_exit(sh_hist[..], sh_nlen, "tla/property/violated",
+                               str("Action property ", hook_rule_name(2, fail_rule), " is violated."), sh_extra[..]);
+            } else {
+                sim_trace_exit(sh_hist[..], sh_nlen, "tla/invariant/violated",
+                               str("Invariant ", hook_rule_name(1, fail_rule), " is violated."), sh_extra[..]);
             }
-            if nsucc == 0 { break; }
-            let pick = (sim_next_u64() % (nsucc as! u64)) as! i64;
-            for v in 0..nv { nxt[v] = sim_succs[pick * nv + v]; }
-            nxt_ver += 1;
-            let badp = hook_prop();
-            if badp >= 0 {
-                extra.clear();
-                for v in 0..nv { extra.push(nxt[v]); }
-                sim_trace_exit(hist, step + 1, "tla/property/violated", str("Action property ", hook_rule_name(2, badp), " is violated."), extra);
-            }
-            for v in 0..nv {
-                cur[v] = nxt[v];
-                nxt[v] = -1;
-                hist.push(cur[v]);
-            }
-            cur_ver += 1;
-            total_steps += 1;
-            let badi = hook_inv();
-            if badi >= 0 {
-                sim_trace_exit(hist, step + 2, "tla/invariant/violated", str("Invariant ", hook_rule_name(1, badi), " is violated."), extra);
-            }
-            if sometimes_count > 0 { sometimes_hit |= hook_sometimes(); }
+            return;
         }
     }
     sim_mode = false;
     check_post_search();
+    if batch_capture_exit && batch_exit_code >= 0 { return; }
     t_end = clock();
-    final_depth = max_depth;
+    final_depth = eff_depth;
     if output_format == 0 {
         print("Simulation completed. No error has been found.");
-        print(max_traces, " traces, ", total_steps, " steps, ", generated, " states generated.");
+        print(eff_traces, " traces, ", total_steps, " steps, ", generated, " states generated.");
     } else if !suppress_pass_verdict {
         emit_verdict_and_exit(true, "", "", 0);
     }

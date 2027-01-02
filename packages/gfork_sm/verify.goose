@@ -3,7 +3,7 @@
 // Strictly 1 cone (`std, comptime, core`): ZERO web/storage/ML/prism/opt imports!
 namespace sm;
 
-import std, comptime, core, spec, blake3, csr, sort_simd, trace_ir, sim;
+import std, comptime, core, spec, checks, blake3, csr, sort_simd, trace_ir, sim;
 
 // Zero-alloc 2-pass namespace-local-first alias lookup via `decl_aliases()` (never shadowed by root aliases!).
 fn ct_resolve_alias(pool: const u8[:], aliases: const DeclAlias[:], scope_owner: const u8[:],
@@ -985,4 +985,135 @@ fn sm_shrink_trace_causal<Run: fn(const i64[:]) -> bool>(
     let ok = sim::shrink_ops_ddmin(full[..], out_idxs) { cand => Run(cand) };
     if !ok { out_idxs.clear(); }
     return ok;
+}
+
+// ============================================================================
+// 54B-PBT-TLA-SIM: ChoiceTape-Backed `FlowHarness` Stateful PBT
+// ============================================================================
+// Pairs with `flow_harness_bfs` for state spaces too large for exhaustive BFS:
+// reuses `spec::run_tape_pbt` + `checks::ChoiceTape` to drive `StepFn(cur, ci, accept)`,
+// span-delete no-op/irrelevant steps in O(log N), minimize command IDs toward 0,
+// and deterministically verify pre- and post-shrink replay.
+
+root struct HarnessPbtReport {
+    ok:               bool      = true,
+    trials_run:       i64       = 0,
+    valid_trials:     i64       = 0,
+    overruns:         i64       = 0,
+    orig_steps:       i64       = 0,
+    shrunk_steps:     i64       = 0,
+    shrink_calls:     i64       = 0,
+    replay_verified:  bool      = false,
+    nondeterministic: bool      = false,
+    cex_cmds:         i32[>..]  = [],
+    cex_accepts:      bool[>..] = [],
+    shrunk_tape:      u8[>..]   = [],
+}
+
+fn flow_harness_pbt_exec<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
+    tape: checks::ChoiceTape&, init: S, n_cmds: i64, neuro_cmd_mask: u64, max_steps: i64,
+    rec_cex: bool, out_cmds: i32[>..]&, out_acc: bool[>..]&, out_steps: i64&
+) -> bool {
+    out_steps = 0;
+    if rec_cex {
+        out_cmds.clear();
+        out_acc.clear();
+    }
+    let s0 = StepFn(init, -1, true);
+    if s0.status == HARNESS_VIOLATION { return false; }
+    var cur = init;
+    for _ in 0..max_steps {
+        let sp = checks::tape_begin_span(tape, 1);
+        let ci = checks::tape_draw_u64(tape, (n_cmds - 1) as! u64) as! i64;
+        if !checks::tape_ok(tape) {
+            checks::tape_end_span(tape, sp);
+            return true;
+        }
+        let is_neuro = ci < 64 && ((neuro_cmd_mask >> (ci as! u64)) & 1) != 0;
+        let accept = if is_neuro { checks::tape_draw_bool(tape) } else { true };
+        checks::tape_end_span(tape, sp);
+        if !checks::tape_ok(tape) { return true; }
+        let st = StepFn(cur, ci, accept);
+        out_steps += 1;
+        if rec_cex {
+            out_cmds.push(ci as! i32);
+            out_acc.push(accept);
+        }
+        if st.status == HARNESS_VIOLATION { return false; }
+        if st.status == HARNESS_OK { cur = st.next; }
+    }
+    return true;
+}
+
+fn flow_harness_pbt<S, StepFn: fn(const S&, i64, bool) -> HarnessStep<S>>(
+    init: S, n_cmds: i64, rep: HarnessPbtReport&, neuro_cmd_mask: u64 = 0,
+    opts: spec::TapePbtOpts = spec::TapePbtOpts {}
+) -> bool {
+    rep.ok = true;
+    rep.trials_run = 0;
+    rep.valid_trials = 0;
+    rep.overruns = 0;
+    rep.orig_steps = 0;
+    rep.shrunk_steps = 0;
+    rep.shrink_calls = 0;
+    rep.replay_verified = false;
+    rep.nondeterministic = false;
+    rep.cex_cmds.clear();
+    rep.cex_accepts.clear();
+    rep.shrunk_tape.clear();
+    if n_cmds <= 0 || opts.trials <= 0 || opts.max_steps < 0 || opts.max_tape_bytes <= 0 {
+        rep.ok = false;
+        return false;
+    }
+    var dummy_c: i32[>..] = [];
+    var dummy_a: bool[>..] = [];
+    var trep = spec::TapePbtReport {};
+    // Cap replay/shrink step budget to `rec_orig_steps` so byte-shorter non-neuro traces can NEVER
+    // exceed `orig_steps` (`shrunk_steps <= orig_steps` by construction, 0 redundant `orig_tape` replay).
+    var step_cap = opts.max_steps;
+    var rec_orig_steps: i64 = 0;
+    let passed = spec::run_tape_pbt(opts, trep) { tape =>
+        let lim = if tape.recording { opts.max_steps } else { step_cap };
+        var steps: i64 = 0;
+        let ok = flow_harness_pbt_exec(tape, init, n_cmds, neuro_cmd_mask, lim,
+                                       false, dummy_c, dummy_a, steps, StepFn);
+        if tape.recording && !ok && checks::tape_ok(tape) {
+            rec_orig_steps = steps;
+            step_cap = steps;
+        }
+        ok
+    };
+    rep.ok = passed;
+    rep.trials_run = trep.trials_run;
+    rep.valid_trials = trep.valid_trials;
+    rep.overruns = trep.overruns;
+    rep.shrink_calls = trep.shrink_calls;
+    rep.nondeterministic = trep.nondeterministic;
+    if passed || trep.failing_trial < 0 { return passed; }
+
+    rep.orig_steps = rec_orig_steps;
+
+    // Single replay of `shrunk_tape` to materialize `cex_*` & assert step bound + exact consumed length.
+    var rt = checks::ChoiceTape {};
+    var shrunk_steps: i64 = 0;
+    checks::tape_init_replay(rt, trep.shrunk_tape[..]);
+    let shrunk_ok = flow_harness_pbt_exec(rt, init, n_cmds, neuro_cmd_mask, step_cap,
+                                          true, rep.cex_cmds, rep.cex_accepts, shrunk_steps, StepFn);
+    let shrunk_valid = checks::tape_ok(rt) && rt.pos == trep.shrunk_tape.len;
+    rep.shrunk_steps = shrunk_steps;
+    rep.shrunk_tape.append(trep.shrunk_tape[..]);
+    rep.replay_verified = trep.replay_verified && !shrunk_ok && shrunk_valid &&
+                          shrunk_steps <= rec_orig_steps;
+    if !rep.replay_verified {
+        // Fail-closed fallback: populate `cex_*` from original tape so we never return a longer/corrupt trace.
+        rep.nondeterministic = true;
+        rep.shrunk_tape.clear();
+        rep.shrunk_tape.append(trep.orig_tape[..]);
+        var orig_s: i64 = 0;
+        checks::tape_init_replay(rt, trep.orig_tape[..]);
+        let _ = flow_harness_pbt_exec(rt, init, n_cmds, neuro_cmd_mask, opts.max_steps,
+                                      true, rep.cex_cmds, rep.cex_accepts, orig_s, StepFn);
+        rep.shrunk_steps = orig_s;
+    }
+    return false;
 }

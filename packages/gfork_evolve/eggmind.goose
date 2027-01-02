@@ -3,7 +3,7 @@
 // Evaluated with `vsimd::fma_f32x8` (`0` heap allocs); strictly applied AFTER §8.2 shield bans.
 namespace gfork_evolve;
 
-import std, egraph, vsimd, gfork_ml;
+import egraph, vsimd, gfork_ml, blake3, binary;
 
 const EGGMIND_SCHED_ALGEBRAIC:  i64 = 0;
 const EGGMIND_SCHED_BITVEC:     i64 = 1;
@@ -913,53 +913,104 @@ fn eggmind_predict_schedule(g: const egraph::EGraph&, nan_shield: bool = false,
     return eggmind_predict_from_features(feats);
 }
 
-// `CP-195r`: Export & run distilled `16 -> 64 -> 4` `EggMind` schedule head in canonical BLAKE3-signed `.gfm` v2 format!
+// `54B-UNSLOP-CALM-CLP-V2`: Export & run full 2-hidden-layer `16 -> 64 (ReLU1) -> 64 (ReLU2) -> 4`
+// `EggMind` MLP in canonical BLAKE3-signed `.gfm` v3 (2-hidden-layer f32) format (preserves `ReLU2` bit-for-bit,
+// zero format aliasing with 1-hidden-layer f64 `ver=1/2` in `gfm_decode_mlp`, 0 heap allocs on inference!).
+const EGGMIND_GFM_V2_HDR: i64 = 28; // magic(4) + ver=3(4) + in(4) + h1(4) + h2(4) + out(4) + act(4)
+const EGGMIND_GFM_V2_VER: u32 = 3;
+
 fn eggmind_export_gfm_v2(out_blob: u8[>..]&) -> bool {
-    var w1: f64[>..] = [];
-    var b1: f64[>..] = [];
-    var w2: f64[>..] = [];
-    var b2: f64[>..] = [];
-    w1.resize(64 * 16, 0.0);
-    b1.resize(64, 0.0);
-    w2.resize(4 * 64, 0.0);
-    b2.resize(4, 0.0);
-    for i in 0..(64 * 16) { w1[i] = EGGMIND_W1[i]; }
-    for i in 0..64 { b1[i] = EGGMIND_B1[i]; }
-    // Fold W3 * (W2 * h1 + B2) + B3 linear head projection into 1-hidden-layer `.gfm` v2 artifact.
-    for c in 0..4 {
-        var bc: f64 = EGGMIND_B3[c];
-        for m in 0..64 { bc += (EGGMIND_W3[c * 64 + m] as f64) * EGGMIND_B2[m]; }
-        b2[c] = bc;
-        for h in 0..64 {
-            var acc: f64 = 0.0;
-            for m in 0..64 { acc += (EGGMIND_W3[c * 64 + m] as f64) * EGGMIND_W2[m * 64 + h]; }
-            w2[c * 64 + h] = acc;
-        }
-    }
-    return gfork_ml::gfm_encode_mlp(16, 64, 4, gfork_ml::ACT_RELU, w1[..], b1[..], w2[..], b2[..], out_blob);
+    out_blob.clear();
+    binary::write_u32le(out_blob, gfork_ml::GFM_MAGIC);
+    binary::write_u32le(out_blob, EGGMIND_GFM_V2_VER);
+    binary::write_u32le(out_blob, 16);
+    binary::write_u32le(out_blob, 64);
+    binary::write_u32le(out_blob, 64);
+    binary::write_u32le(out_blob, 4);
+    binary::write_u32le(out_blob, gfork_ml::ACT_RELU);
+    for v in EGGMIND_W1 { binary::write_f32le(out_blob, if v == 0.0 { 0.0 } else { v }); }
+    for v in EGGMIND_B1 { binary::write_f32le(out_blob, if v == 0.0 { 0.0 } else { v }); }
+    for v in EGGMIND_W2 { binary::write_f32le(out_blob, if v == 0.0 { 0.0 } else { v }); }
+    for v in EGGMIND_B2 { binary::write_f32le(out_blob, if v == 0.0 { 0.0 } else { v }); }
+    for v in EGGMIND_W3 { binary::write_f32le(out_blob, if v == 0.0 { 0.0 } else { v }); }
+    for v in EGGMIND_B3 { binary::write_f32le(out_blob, if v == 0.0 { 0.0 } else { v }); }
+    let dig = blake3::hash_pure(out_blob[..]);
+    for b in dig { out_blob.push(b); }
+    return true;
 }
 
 fn eggmind_predict_from_gfm_v2(blob: const u8[:], x: const f32[16]&) -> i64, bool {
-    var mlp = gfork_ml::GfmMlp {};
-    if !gfork_ml::gfm_decode_mlp(blob, mlp) || mlp.in_d != 16 || mlp.out_d != 4 {
+    if blob.len < EGGMIND_GFM_V2_HDR + 32 { return EGGMIND_SCHED_FULL, false; }
+    let magic = binary::u32le(blob, 0);
+    let ver   = binary::u32le(blob, 4);
+    let in_d:  i64 = binary::u32le(blob, 8);
+    let hid1:  i64 = binary::u32le(blob, 12);
+    let hid2:  i64 = binary::u32le(blob, 16);
+    let out_d: i64 = binary::u32le(blob, 20);
+    let act_u      = binary::u32le(blob, 24);
+    if magic != gfork_ml::GFM_MAGIC || ver != EGGMIND_GFM_V2_VER || in_d != 16 || out_d != 4 ||
+       hid1 <= 0 || hid1 > 256 || hid2 <= 0 || hid2 > 256 || act_u != gfork_ml::ACT_RELU {
         return EGGMIND_SCHED_FULL, false;
+    }
+    let n_f32 = hid1 * in_d + hid1 + hid2 * hid1 + hid2 + out_d * hid2 + out_d;
+    let body_len = EGGMIND_GFM_V2_HDR + n_f32 * 4;
+    if blob.len != body_len + 32 { return EGGMIND_SCHED_FULL, false; }
+    let dig = blake3::hash_pure(blob[0..body_len]);
+    for i in 0..32 {
+        if dig[i] != blob[body_len + i] { return EGGMIND_SCHED_FULL, false; }
     }
     for i in 0..16 {
         if !(x[i] * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, true; }
     }
-    var h1: f64[>..] = [];
-    h1.resize(mlp.hid_d, 0.0);
-    for o in 0..mlp.hid_d {
-        var acc = mlp.b1[o];
-        for k in 0..16 { acc += mlp.w1[o * 16 + k] * x[k]; }
+    let off_w1 = EGGMIND_GFM_V2_HDR;
+    let off_b1 = off_w1 + hid1 * in_d * 4;
+    let off_w2 = off_b1 + hid1 * 4;
+    let off_b2 = off_w2 + hid2 * hid1 * 4;
+    let off_w3 = off_b2 + hid2 * 4;
+    let off_b3 = off_w3 + out_d * hid2 * 4;
+
+    var h1: f32[256] = [0.0; 256];
+    for o in 0..hid1 {
+        let bv, okb = binary::read_f32le(blob, off_b1 + o * 4);
+        if !okb || !(bv * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, false; }
+        var acc: f32 = bv;
+        let row = off_w1 + o * in_d * 4;
+        for k in 0..16 {
+            let wv, okw = binary::read_f32le(blob, row + k * 4);
+            if !okw || !(wv * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, false; }
+            acc += wv * x[k];
+        }
+        if !(acc * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, true; }
         h1[o] = if acc > 0.0 { acc } else { 0.0 };
     }
+    var h2: f32[256] = [0.0; 256];
+    for o in 0..hid2 {
+        let bv, okb = binary::read_f32le(blob, off_b2 + o * 4);
+        if !okb || !(bv * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, false; }
+        var acc: f32 = bv;
+        let row = off_w2 + o * hid1 * 4;
+        for k in 0..hid1 {
+            let wv, okw = binary::read_f32le(blob, row + k * 4);
+            if !okw || !(wv * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, false; }
+            acc += wv * h1[k];
+        }
+        if !(acc * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, true; }
+        h2[o] = if acc > 0.0 { acc } else { 0.0 };
+    }
     var best_cls: i64 = EGGMIND_SCHED_FULL;
-    var best_val: f64 = -1.0e300;
+    var best_val: f32 = 0.0;
     for c in 0..4 {
-        var acc = mlp.b2[c];
-        for h in 0..mlp.hid_d { acc += mlp.w2[c * mlp.hid_d + h] * h1[h]; }
-        if acc > best_val { best_val = acc; best_cls = c; }
+        let bv, okb = binary::read_f32le(blob, off_b3 + c * 4);
+        if !okb || !(bv * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, false; }
+        var acc: f32 = bv;
+        let row = off_w3 + c * hid2 * 4;
+        for h in 0..hid2 {
+            let wv, okw = binary::read_f32le(blob, row + h * 4);
+            if !okw || !(wv * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, false; }
+            acc += wv * h2[h];
+        }
+        if !(acc * 0.0 == 0.0) { return EGGMIND_SCHED_FULL, true; }
+        if c == 0 || acc > best_val { best_val = acc; best_cls = c; }
     }
     return best_cls, true;
 }

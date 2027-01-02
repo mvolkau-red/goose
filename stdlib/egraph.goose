@@ -112,17 +112,78 @@ pure fn op_cost(op: u8) -> i64 {
 const FLAG_CONST: u8 = 1;
 const FLAG_BOOL:  u8 = 2;
 
+// Bitmask of opcodes handled by `apply_multihop_rules` (needing `cls_csr` lookup).
+const MULTIHOP_OP_MASK: u32 =
+    ((1 as u32) << OP_SHL) | ((1 as u32) << OP_NOT) | ((1 as u32) << OP_LNOT) |
+    ((1 as u32) << OP_FILTER) | ((1 as u32) << OP_PROJECT) | ((1 as u32) << OP_DELTA);
+
 root struct EGraph {
-    parent:        u32[>..]               = [],
-    flags:         u8[>..]                = [],
-    const_val:     i64[>..]               = [],
-    nodes:         ENode[>..]             = [],
-    node_cls:      u32[>..]               = [],
-    hashcons:      dictionary<ENode, u32> = dictionary<ENode, u32> {},
-    dirty:         bool                   = false,
-    dirty_classes: u32[>..]               = [],
-    dirty_mark:    u32[>..]               = [],
-    dirty_gen:     u32                    = 1,
+    parent:            u32[>..]               = [],
+    flags:             u8[>..]                = [],
+    const_val:         i64[>..]               = [],
+    nodes:             ENode[>..]             = [],
+    node_cls:          u32[>..]               = [],
+    hashcons:          dictionary<ENode, u32> = dictionary<ENode, u32> {},
+    dirty:             bool                   = false,
+    dirty_classes:     u32[>..]               = [],
+    dirty_mark:        u32[>..]               = [],
+    dirty_gen:         u32                    = 1,
+    // 54B-UNSLOP-CALM-CLP-V2: Opcode mask + intrusive class->parent-node use-list + dirty-class saturation worklist.
+    op_mask:           u32                    = 0,
+    sat_ready:         bool                   = false,
+    sat_dirty_classes: u32[>..]               = [],
+    sat_dirty_mark:    u32[>..]               = [],
+    sat_dirty_gen:     u32                    = 1,
+    use_valid:         bool                   = false,
+    use_n_nodes:       i64                    = 0,
+    use_head:          i32[>..]               = [],
+    use_node:          u32[>..]               = [],
+    use_next:          i32[>..]               = [],
+    node_vis:          u32[>..]               = [],
+    node_vis_gen:      u32                    = 1,
+    worklist_visited:  i64                    = 0,
+    worklist_total:    i64                    = 0,
+}
+
+fn use_link_class(g: EGraph&, cls: u32, nid: u32) {
+    let ci = cls as i64;
+    if ci < 0 || ci >= g.use_head.len { return; }
+    let edge = g.use_node.len as! i32;
+    g.use_node.push(nid);
+    g.use_next.push(g.use_head[ci]);
+    g.use_head[ci] = edge;
+}
+
+fn use_link_node(g: EGraph&, nid: i64) {
+    if nid < 0 || nid >= g.nodes.len { return; }
+    let n = g.nodes[nid];
+    let ar = arity(n.op);
+    if ar == 0 { return; }
+    let nu = nid as! u32;
+    use_link_class(g, g.node_cls[nid], nu);
+    if ar >= 1 { use_link_class(g, n.a, nu); }
+    if ar >= 2 && n.b != n.a { use_link_class(g, n.b, nu); }
+}
+
+fn use_rebuild_all(g: EGraph&) {
+    let nc = g.parent.len;
+    g.use_head.clear();
+    g.use_head.resize(nc, -1);
+    g.use_node.clear();
+    g.use_next.clear();
+    for i in 0..g.nodes.len {
+        use_link_node(g, i);
+    }
+    g.use_valid = true;
+    g.use_n_nodes = g.nodes.len;
+}
+
+fn sat_mark_dirty(g: EGraph&, c: u32) {
+    let ci = c as i64;
+    if ci >= 0 && ci < g.sat_dirty_mark.len && g.sat_dirty_mark[ci] != g.sat_dirty_gen {
+        g.sat_dirty_mark[ci] = g.sat_dirty_gen;
+        g.sat_dirty_classes.push(c);
+    }
 }
 
 fn find(g: EGraph&, id: u32) -> u32 {
@@ -161,8 +222,16 @@ fn add(g: EGraph&, raw: ENode) -> u32 {
     g.flags.push(fl);
     g.const_val.push(if n.op == OP_CONST { n.imm } else { 0 });
     g.dirty_mark.push(0);
+    g.sat_dirty_mark.push(0);
+    if g.use_valid { g.use_head.push(-1); }
+    let nid = g.nodes.len;
     g.nodes.push(n);
     g.node_cls.push(cls);
+    if n.op < 32 { g.op_mask |= (1 as u32) << n.op; }
+    if arity(n.op) > 0 { sat_mark_dirty(g, cls); }
+    if g.use_valid {
+        use_link_node(g, nid);
+    }
     let _ = g.hashcons.insert(n, cls);
     return cls;
 }
@@ -171,7 +240,11 @@ fn add_const(g: EGraph&, v: i64) -> u32 { add(g, ENode { op: OP_CONST, a: 0, b: 
 fn add_var(g: EGraph&, id: i64) -> u32 { add(g, ENode { op: OP_VAR, a: 0, b: 0, imm: id }) }
 fn add_bool_var(g: EGraph&, id: i64) -> u32 {
     let cls = add_var(g, id);
-    g.flags[find(g, cls) as i64] |= FLAG_BOOL;
+    let r = find(g, cls);
+    if (g.flags[r as i64] & FLAG_BOOL) == 0 {
+        g.flags[r as i64] |= FLAG_BOOL;
+        sat_mark_dirty(g, r);
+    }
     return cls;
 }
 fn add_un(g: EGraph&, op: u8, a: u32) -> u32 { add(g, ENode { op: op, a: a, b: 0, imm: 0 }) }
@@ -222,6 +295,8 @@ fn merge(g: EGraph&, a: u32, b: u32) -> bool {
         g.dirty_mark[di] = g.dirty_gen;
         g.dirty_classes.push(dst);
     }
+    sat_mark_dirty(g, src);
+    sat_mark_dirty(g, dst);
     return true;
 }
 
@@ -249,6 +324,12 @@ fn rebuild_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&) {
             g.dirty_gen = 1;
             wrapped = true;
         }
+        let use_worklist = !wrapped && ndirty > 0 && ncls > 0 && (ndirty * 2 < ncls) && g.dirty_mark.len == ncls;
+        let fast_use_wl = use_worklist && g.use_valid && !PROVE && (ndirty * 4 < ncls) && g.use_head.len == ncls;
+        var dc_snap: u32[>..] = [];
+        if fast_use_wl {
+            for dc in g.dirty_classes { dc_snap.push(dc); }
+        }
         g.dirty_classes.clear();
         var cls_rep: u32[>..] = [];
         if PROVE {
@@ -260,11 +341,86 @@ fn rebuild_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&) {
                 }
             }
         }
-        let use_worklist = !wrapped && ndirty > 0 && ncls > 0 && (ndirty * 2 < ncls) && g.dirty_mark.len == ncls;
-        if use_worklist {
+        let old_len = g.nodes.len;
+        if fast_use_wl {
+            // Fast O(|dirty_users|) worklist rebuild via intrusive class->parent-node use-list!
+            if g.node_vis.len < old_len { g.node_vis.resize(old_len, 0); }
+            g.node_vis_gen += 1;
+            if g.node_vis_gen == 0 {
+                for k in 0..g.node_vis.len { g.node_vis[k] = 0; }
+                g.node_vis_gen = 1;
+            }
+            let vg = g.node_vis_gen;
+            var touched_ids: i64[>..] = [];
+            for dc in dc_snap {
+                var e = g.use_head[dc as i64];
+                while e >= 0 {
+                    let ni = g.use_node[e] as i64;
+                    if ni >= 0 && ni < old_len && g.node_vis[ni] != vg {
+                        g.node_vis[ni] = vg;
+                        touched_ids.push(ni);
+                    }
+                    e = g.use_next[e];
+                }
+            }
+            var has_dead = false;
+            var dead_mark: u8[>..] = [];
+            for ni in touched_ids {
+                let raw = g.nodes[ni];
+                let raw_cls = g.node_cls[ni];
+                let n = canonicalize(g, raw);
+                let cls = find(g, raw_cls);
+                let same_node = n.op == raw.op && n.a == raw.a && n.b == raw.b && n.imm == raw.imm;
+                if !same_node {
+                    let _ = g.hashcons.remove(raw);
+                }
+                let prev = g.hashcons.get(n);
+                if prev != null {
+                    let pcls = find(g, prev);
+                    if pcls != cls {
+                        let _ = merge_proved<PROVE>(g, pf, pcls, cls, PROOF_RULE_CONGRUENCE, 0xFFFFFFFF, ni as! u32);
+                    }
+                    if !(same_node && pcls == cls) {
+                        if !has_dead {
+                            dead_mark.resize(old_len, 0);
+                            has_dead = true;
+                        }
+                        dead_mark[ni] = 1;
+                    } else {
+                        g.node_cls[ni] = cls;
+                        if cls != raw_cls { use_link_class(g, cls, ni as! u32); }
+                    }
+                } else {
+                    let _ = g.hashcons.insert(n, cls);
+                    g.nodes[ni] = n;
+                    g.node_cls[ni] = cls;
+                    let ar = arity(n.op);
+                    let nu = ni as! u32;
+                    if cls != raw_cls { use_link_class(g, cls, nu); }
+                    if ar >= 1 && n.a != raw.a { use_link_class(g, n.a, nu); }
+                    if ar >= 2 && n.b != raw.b && n.b != n.a { use_link_class(g, n.b, nu); }
+                }
+            }
+            if has_dead {
+                var w: i64 = 0;
+                for i in 0..old_len {
+                    if dead_mark[i] == 0 {
+                        g.nodes[w] = g.nodes[i];
+                        g.node_cls[w] = g.node_cls[i];
+                        w += 1;
+                    }
+                }
+                g.nodes.resize(w, ENode { op: 0, a: 0, b: 0, imm: 0 });
+                g.node_cls.resize(w, 0);
+                g.use_valid = false;
+            } else if g.use_node.len > g.nodes.len * 8 + 256 {
+                // Amortize intrusive edge-list compaction when chained merges accumulate duplicate links.
+                g.use_valid = false;
+            }
+        } else if use_worklist {
             let cur_gen = g.dirty_gen;
             var w: i64 = 0;
-            for i in 0..g.nodes.len {
+            for i in 0..old_len {
                 let raw = g.nodes[i];
                 let raw_cls = g.node_cls[i];
                 let ar = arity(raw.op);
@@ -306,14 +462,15 @@ fn rebuild_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&) {
                     w += 1;
                 }
             }
-            if w < g.nodes.len {
+            if w < old_len {
                 g.nodes.resize(w, ENode { op: 0, a: 0, b: 0, imm: 0 });
                 g.node_cls.resize(w, 0);
             }
+            g.use_valid = false;
         } else {
             g.hashcons.clear();
             var w: i64 = 0;
-            for i in 0..g.nodes.len {
+            for i in 0..old_len {
                 let n = canonicalize(g, g.nodes[i]);
                 let cls = find(g, g.node_cls[i]);
                 let prev = g.hashcons.get(n);
@@ -331,10 +488,11 @@ fn rebuild_proved<const PROVE: bool>(g: EGraph&, pf: ProofForest&) {
                     w += 1;
                 }
             }
-            if w < g.nodes.len {
+            if w < old_len {
                 g.nodes.resize(w, ENode { op: 0, a: 0, b: 0, imm: 0 });
                 g.node_cls.resize(w, 0);
             }
+            g.use_valid = false;
         }
     }
     flatten_parents(g);
@@ -443,25 +601,10 @@ fn class_targets_table_csr(g: EGraph&, cls_csr: const csr::CsrSlice<u32>&, cls: 
     return false;
 }
 
-fn class_targets_table(g: EGraph&, cls: u32, tid: i64, limit: i64) -> bool {
-    if tid <= 0 { return false; }
-    let r = find(g, cls);
-    for k in 0..limit {
-        if find(g, g.node_cls[k]) != r { continue; }
-        let nd = g.nodes[k];
-        if nd.op == OP_SCAN && nd.imm == tid { return true; }
-        if (nd.op == OP_FILTER || nd.op == OP_INDEX_PROBE || nd.op == OP_ZONE_SKIP) && nd.imm == tid {
-            return true;
-        }
-    }
-    return false;
-}
-
 // Applies one saturation iteration of Z3-sound algebraic, boolean, and columnar fusion rules
-// using O(N) CSR class-indexed lookups and deterministic `BackoffScheduler`.
-fn saturate_step_with(g: EGraph&, sc: BackoffScheduler&) -> i64 {
-    sched_begin_iter(sc);
-    var merges: i64 = 0;
+// using opcode-indexed dirty-class worklist + lazy O(N) CSR class lookup & deterministic `BackoffScheduler`.
+fn saturate_match_one(g: EGraph&, sc: BackoffScheduler&, cls_csr: const csr::CsrSlice<u32>&,
+                      i: i64, merges: i64&) {
     fn mrg(g: EGraph&, sc: BackoffScheduler&, rule_id: i64, a: u32, b: u32, merges: i64&) {
         if !sched_allowed(sc, rule_id) { return; }
         if merge(g, a, b) {
@@ -469,103 +612,215 @@ fn saturate_step_with(g: EGraph&, sc: BackoffScheduler&) -> i64 {
             sched_record_hit(sc, rule_id);
         }
     }
-    let n_init = g.nodes.len;
-    var cls_csr = csr::CsrSlice<u32> {};
-    build_class_csr(g, n_init, cls_csr);
-    for i in 0..n_init {
-        if g.nodes.len > 16384 { break; }
-        let n = canonicalize(g, g.nodes[i]);
-        let cls = find(g, g.node_cls[i]);
-        let op = n.op;
-        if arity(op) == 2 {
-            let ca, ha = class_const(g, n.a);
-            let cb, hb = class_const(g, n.b);
-            // 1. Constant folding (wrapping u64 arithmetic avoids signed-overflow traps)
-            if ha && hb && sched_allowed(sc, 0) {
-                let ua = ca as! u64;
-                let ub = cb as! u64;
-                if op == OP_ADD { mrg(g, sc, 0, cls, add_const(g, (ua + ub) as! i64), merges); }
-                else if op == OP_SUB { mrg(g, sc, 0, cls, add_const(g, (ua - ub) as! i64), merges); }
-                else if op == OP_MUL { mrg(g, sc, 0, cls, add_const(g, (ua * ub) as! i64), merges); }
-                else if op == OP_AND { mrg(g, sc, 0, cls, add_const(g, ca & cb), merges); }
-                else if op == OP_OR { mrg(g, sc, 0, cls, add_const(g, ca | cb), merges); }
-                else if op == OP_XOR { mrg(g, sc, 0, cls, add_const(g, ca ^ cb), merges); }
-                else if op == OP_SHL && cb >= 0 && cb < 64 { mrg(g, sc, 0, cls, add_const(g, (ua << ub) as! i64), merges); }
-                else if op == OP_SHR && cb >= 0 && cb < 64 { mrg(g, sc, 0, cls, add_const(g, (ua >> ub) as! i64), merges); }
-                else if op == OP_EQ { mrg(g, sc, 0, cls, add_const(g, if ca == cb { 1 } else { 0 }), merges); }
-                else if op == OP_LAND { mrg(g, sc, 0, cls, add_const(g, if ca != 0 && cb != 0 { 1 } else { 0 }), merges); }
-                else if op == OP_LOR { mrg(g, sc, 0, cls, add_const(g, if ca != 0 || cb != 0 { 1 } else { 0 }), merges); }
+    let raw = g.nodes[i];
+    let op = raw.op;
+    let ar = arity(op);
+    if ar == 0 { return; }
+    let n = canonicalize(g, raw);
+    let cls = find(g, g.node_cls[i]);
+    if ar == 2 {
+        let ca, ha = class_const(g, n.a);
+        let cb, hb = class_const(g, n.b);
+        if ha && hb && sched_allowed(sc, 0) {
+            let ua = ca as! u64;
+            let ub = cb as! u64;
+            if op == OP_ADD { mrg(g, sc, 0, cls, add_const(g, (ua + ub) as! i64), merges); }
+            else if op == OP_SUB { mrg(g, sc, 0, cls, add_const(g, (ua - ub) as! i64), merges); }
+            else if op == OP_MUL { mrg(g, sc, 0, cls, add_const(g, (ua * ub) as! i64), merges); }
+            else if op == OP_AND { mrg(g, sc, 0, cls, add_const(g, ca & cb), merges); }
+            else if op == OP_OR { mrg(g, sc, 0, cls, add_const(g, ca | cb), merges); }
+            else if op == OP_XOR { mrg(g, sc, 0, cls, add_const(g, ca ^ cb), merges); }
+            else if op == OP_SHL && cb >= 0 && cb < 64 { mrg(g, sc, 0, cls, add_const(g, (ua << ub) as! i64), merges); }
+            else if op == OP_SHR && cb >= 0 && cb < 64 { mrg(g, sc, 0, cls, add_const(g, (ua >> ub) as! i64), merges); }
+            else if op == OP_EQ { mrg(g, sc, 0, cls, add_const(g, if ca == cb { 1 } else { 0 }), merges); }
+            else if op == OP_LAND { mrg(g, sc, 0, cls, add_const(g, if ca != 0 && cb != 0 { 1 } else { 0 }), merges); }
+            else if op == OP_LOR { mrg(g, sc, 0, cls, add_const(g, if ca != 0 || cb != 0 { 1 } else { 0 }), merges); }
+        }
+        if op == OP_ADD {
+            if sched_allowed(sc, 1) {
+                if hb && cb == 0 { mrg(g, sc, 1, cls, n.a, merges); }
+                if ha && ca == 0 { mrg(g, sc, 1, cls, n.b, merges); }
+                if n.a == n.b && sched_allowed(sc, 1) { mrg(g, sc, 1, cls, add_bin(g, OP_SHL, n.a, add_const(g, 1)), merges); }
             }
-            // 2. Identities, annihilators & strength reduction (all Z3-proved!)
-            if op == OP_ADD {
-                if sched_allowed(sc, 1) {
-                    if hb && cb == 0 { mrg(g, sc, 1, cls, n.a, merges); }
-                    if ha && ca == 0 { mrg(g, sc, 1, cls, n.b, merges); }
-                    if n.a == n.b && sched_allowed(sc, 1) { mrg(g, sc, 1, cls, add_bin(g, OP_SHL, n.a, add_const(g, 1)), merges); }
-                }
-                if sched_allowed(sc, 2) { mrg(g, sc, 2, cls, add_bin(g, OP_ADD, n.b, n.a), merges); }
-            } else if op == OP_SUB {
-                if sched_allowed(sc, 1) {
-                    if hb && cb == 0 { mrg(g, sc, 1, cls, n.a, merges); }
-                    if n.a == n.b && sched_allowed(sc, 1) { mrg(g, sc, 1, cls, add_const(g, 0), merges); }
-                }
-            } else if op == OP_MUL {
-                if sched_allowed(sc, 3) {
-                    if (hb && cb == 0) || (ha && ca == 0) { mrg(g, sc, 3, cls, add_const(g, 0), merges); }
-                    if hb && cb == 1 { mrg(g, sc, 3, cls, n.a, merges); }
-                    if ha && ca == 1 { mrg(g, sc, 3, cls, n.b, merges); }
-                    if hb && cb > 1 && (cb & (cb - 1)) == 0 && sched_allowed(sc, 3) {
-                        mrg(g, sc, 3, cls, add_bin(g, OP_SHL, n.a, add_const(g, ctz(cb as! u64))), merges);
-                    }
-                }
-                if sched_allowed(sc, 4) { mrg(g, sc, 4, cls, add_bin(g, OP_MUL, n.b, n.a), merges); }
-            } else if op == OP_SHL || op == OP_SHR || op == OP_LAND || op == OP_LOR || op == OP_FILTER {
-                var dummy_pf = ProofForest {};
-                apply_multihop_rules<false>(g, sc, dummy_pf, cls_csr, n, cls, merges);
-            } else if op == OP_XOR {
-                if sched_allowed(sc, 6) {
-                    if hb && cb == 0 { mrg(g, sc, 6, cls, n.a, merges); }
-                    if ha && ca == 0 { mrg(g, sc, 6, cls, n.b, merges); }
-                    if n.a == n.b && sched_allowed(sc, 6) { mrg(g, sc, 6, cls, add_const(g, 0), merges); }
-                }
-                if sched_allowed(sc, 7) { mrg(g, sc, 7, cls, add_bin(g, OP_XOR, n.b, n.a), merges); }
-            } else if op == OP_AND {
-                if sched_allowed(sc, 6) {
-                    if (hb && cb == 0) || (ha && ca == 0) { mrg(g, sc, 6, cls, add_const(g, 0), merges); }
-                    if n.a == n.b { mrg(g, sc, 6, cls, n.a, merges); }
-                }
-                if sched_allowed(sc, 7) { mrg(g, sc, 7, cls, add_bin(g, OP_AND, n.b, n.a), merges); }
-            } else if op == OP_OR {
-                if sched_allowed(sc, 6) {
-                    if hb && cb == 0 { mrg(g, sc, 6, cls, n.a, merges); }
-                    if ha && ca == 0 { mrg(g, sc, 6, cls, n.b, merges); }
-                    if n.a == n.b { mrg(g, sc, 6, cls, n.a, merges); }
-                }
-                if sched_allowed(sc, 7) { mrg(g, sc, 7, cls, add_bin(g, OP_OR, n.b, n.a), merges); }
-            } else if op == OP_EQ {
-                if n.a == n.b && sched_allowed(sc, 8) { mrg(g, sc, 8, cls, add_const(g, 1), merges); }
-                if sched_allowed(sc, 8) { mrg(g, sc, 8, cls, add_bin(g, OP_EQ, n.b, n.a), merges); }
-            } else if op == OP_JOIN && (sched_allowed(sc, 13) || sched_allowed(sc, 15)) {
-                if sched_allowed(sc, 13) {
-                    mrg(g, sc, 13, cls, add_join(g, n.b, n.a, n.imm), merges);
-                }
-                // Stage 43D (Rule family 15): Redundant primary-key self-join elimination `Join(R, R, pk) => R`!
-                // Sound ONLY when `JOIN_PK_FLAG` proves the join key is unique (`|R \bowtie_{pk} R| == |R|`).
-                if find(g, n.a) == find(g, n.b) && (n.imm & JOIN_PK_FLAG) != 0 && sched_allowed(sc, 15) {
-                    mrg(g, sc, 15, cls, n.a, merges);
+            if sched_allowed(sc, 2) { mrg(g, sc, 2, cls, add_bin(g, OP_ADD, n.b, n.a), merges); }
+        } else if op == OP_SUB {
+            if sched_allowed(sc, 1) {
+                if hb && cb == 0 { mrg(g, sc, 1, cls, n.a, merges); }
+                if n.a == n.b && sched_allowed(sc, 1) { mrg(g, sc, 1, cls, add_const(g, 0), merges); }
+            }
+        } else if op == OP_MUL {
+            if sched_allowed(sc, 3) {
+                if (hb && cb == 0) || (ha && ca == 0) { mrg(g, sc, 3, cls, add_const(g, 0), merges); }
+                if hb && cb == 1 { mrg(g, sc, 3, cls, n.a, merges); }
+                if ha && ca == 1 { mrg(g, sc, 3, cls, n.b, merges); }
+                if hb && cb > 1 && (cb & (cb - 1)) == 0 && sched_allowed(sc, 3) {
+                    mrg(g, sc, 3, cls, add_bin(g, OP_SHL, n.a, add_const(g, ctz(cb as! u64))), merges);
                 }
             }
-        } else if arity(op) == 1 {
-            let ca, ha = class_const(g, n.a);
-            if ha && sched_allowed(sc, 0) {
-                if op == OP_NOT { mrg(g, sc, 0, cls, add_const(g, ~ca), merges); }
-                else if op == OP_LNOT { mrg(g, sc, 0, cls, add_const(g, if ca == 0 { 1 } else { 0 }), merges); }
-            }
+            if sched_allowed(sc, 4) { mrg(g, sc, 4, cls, add_bin(g, OP_MUL, n.b, n.a), merges); }
+        } else if op == OP_SHL || op == OP_SHR || op == OP_LAND || op == OP_LOR || op == OP_FILTER {
             var dummy_pf = ProofForest {};
             apply_multihop_rules<false>(g, sc, dummy_pf, cls_csr, n, cls, merges);
+        } else if op == OP_XOR {
+            if sched_allowed(sc, 6) {
+                if hb && cb == 0 { mrg(g, sc, 6, cls, n.a, merges); }
+                if ha && ca == 0 { mrg(g, sc, 6, cls, n.b, merges); }
+                if n.a == n.b && sched_allowed(sc, 6) { mrg(g, sc, 6, cls, add_const(g, 0), merges); }
+            }
+            if sched_allowed(sc, 7) { mrg(g, sc, 7, cls, add_bin(g, OP_XOR, n.b, n.a), merges); }
+        } else if op == OP_AND {
+            if sched_allowed(sc, 6) {
+                if (hb && cb == 0) || (ha && ca == 0) { mrg(g, sc, 6, cls, add_const(g, 0), merges); }
+                if n.a == n.b { mrg(g, sc, 6, cls, n.a, merges); }
+            }
+            if sched_allowed(sc, 7) { mrg(g, sc, 7, cls, add_bin(g, OP_AND, n.b, n.a), merges); }
+        } else if op == OP_OR {
+            if sched_allowed(sc, 6) {
+                if hb && cb == 0 { mrg(g, sc, 6, cls, n.a, merges); }
+                if ha && ca == 0 { mrg(g, sc, 6, cls, n.b, merges); }
+                if n.a == n.b { mrg(g, sc, 6, cls, n.a, merges); }
+            }
+            if sched_allowed(sc, 7) { mrg(g, sc, 7, cls, add_bin(g, OP_OR, n.b, n.a), merges); }
+        } else if op == OP_EQ {
+            if n.a == n.b && sched_allowed(sc, 8) { mrg(g, sc, 8, cls, add_const(g, 1), merges); }
+            if sched_allowed(sc, 8) { mrg(g, sc, 8, cls, add_bin(g, OP_EQ, n.b, n.a), merges); }
+        } else if op == OP_JOIN && (sched_allowed(sc, 13) || sched_allowed(sc, 15)) {
+            if sched_allowed(sc, 13) {
+                mrg(g, sc, 13, cls, add_join(g, n.b, n.a, n.imm), merges);
+            }
+            if find(g, n.a) == find(g, n.b) && (n.imm & JOIN_PK_FLAG) != 0 && sched_allowed(sc, 15) {
+                mrg(g, sc, 15, cls, n.a, merges);
+            }
+        }
+    } else if ar == 1 {
+        let ca, ha = class_const(g, n.a);
+        if ha && sched_allowed(sc, 0) {
+            if op == OP_NOT { mrg(g, sc, 0, cls, add_const(g, ~ca), merges); }
+            else if op == OP_LNOT { mrg(g, sc, 0, cls, add_const(g, if ca == 0 { 1 } else { 0 }), merges); }
+        }
+        var dummy_pf = ProofForest {};
+        apply_multihop_rules<false>(g, sc, dummy_pf, cls_csr, n, cls, merges);
+    }
+}
+
+fn saturate_step_with(g: EGraph&, sc: BackoffScheduler&) -> i64 {
+    sched_begin_iter(sc);
+    var merges: i64 = 0;
+    let n_init = g.nodes.len;
+    if n_init == 0 { return 0; }
+
+    var any_ban_active_or_lifted = false;
+    for r in 0..NUM_RULE_FAMILIES {
+        if sc.ban_until[r] >= sc.iter { any_ban_active_or_lifted = true; break; }
+    }
+
+    // Snapshot dirty classes accumulated since the prior saturation wave and rotate generation.
+    var dirty_snap: u32[>..] = [];
+    for dc in g.sat_dirty_classes { dirty_snap.push(dc); }
+    g.sat_dirty_classes.clear();
+    g.sat_dirty_gen += 1;
+    if g.sat_dirty_gen == 0 {
+        for k in 0..g.sat_dirty_mark.len { g.sat_dirty_mark[k] = 0; }
+        g.sat_dirty_gen = 1;
+    }
+
+    let has_filter = (g.op_mask & ((1 as u32) << OP_FILTER)) != 0;
+    let can_worklist = g.sat_ready && g.use_valid && !any_ban_active_or_lifted && !has_filter &&
+                       g.use_head.len == g.parent.len && dirty_snap.len * 4 < g.parent.len;
+    var cls_csr = csr::CsrSlice<u32> {};
+    var hit_cap = false;
+    g.worklist_total += n_init;
+    if can_worklist {
+        if g.node_vis.len < n_init { g.node_vis.resize(n_init, 0); }
+        g.node_vis_gen += 1;
+        if g.node_vis_gen == 0 {
+            for k in 0..g.node_vis.len { g.node_vis[k] = 0; }
+            g.node_vis_gen = 1;
+        }
+        let vg = g.node_vis_gen;
+        var work: i64[>..] = [];
+        for dc in dirty_snap {
+            let dci = dc as i64;
+            if dci < 0 || dci >= g.use_head.len { continue; }
+            var e = g.use_head[dci];
+            while e >= 0 {
+                let ni = g.use_node[e] as i64;
+                if ni >= 0 && ni < n_init && g.node_vis[ni] != vg {
+                    g.node_vis[ni] = vg;
+                    work.push(ni);
+                }
+                e = g.use_next[e];
+            }
+        }
+        var ni_new = g.use_n_nodes;
+        while ni_new < n_init {
+            if arity(g.nodes[ni_new].op) > 0 && g.node_vis[ni_new] != vg {
+                g.node_vis[ni_new] = vg;
+                work.push(ni_new);
+            }
+            ni_new += 1;
+        }
+        // 2-hop propagation for `OP_SHL(OP_SHL(x, k1), k2)` & `OP_LNOT(OP_LNOT(x))` whose
+        // outer rule depends on a grandchild gaining `FLAG_CONST` or `FLAG_BOOL`!
+        let base_len = work.len;
+        for wi in 0..base_len {
+            let wop = g.nodes[work[wi]].op;
+            if wop != OP_SHL && wop != OP_LNOT { continue; }
+            let raw_c = g.node_cls[work[wi]];
+            let can_c = find(g, raw_c);
+            let hop_cls: u32[2] = [can_c, raw_c];
+            for hi in 0..2 {
+                if hi == 1 && raw_c == can_c { continue; }
+                let hci = hop_cls[hi] as i64;
+                if hci < 0 || hci >= g.use_head.len { continue; }
+                var e = g.use_head[hci];
+                while e >= 0 {
+                    let pni = g.use_node[e] as i64;
+                    if pni >= 0 && pni < n_init && g.node_vis[pni] != vg && g.nodes[pni].op == wop {
+                        g.node_vis[pni] = vg;
+                        work.push(pni);
+                    }
+                    e = g.use_next[e];
+                }
+            }
+        }
+        // Build `cls_csr` lazily ONLY when `work` actually contains a multi-hop opcode!
+        var work_need_csr = false;
+        for idx in work {
+            let wop = g.nodes[idx].op;
+            if wop < 32 && (((1 as u32) << wop) & MULTIHOP_OP_MASK) != 0 {
+                work_need_csr = true;
+                break;
+            }
+        }
+        if work_need_csr { build_class_csr(g, n_init, cls_csr); }
+        g.worklist_visited += work.len;
+        for idx in work {
+            if g.nodes.len > 16384 { hit_cap = true; break; }
+            saturate_match_one(g, sc, cls_csr, idx, merges);
+        }
+    } else {
+        if (g.op_mask & MULTIHOP_OP_MASK) != 0 {
+            build_class_csr(g, n_init, cls_csr);
+        }
+        for i in 0..n_init {
+            if g.nodes.len > 16384 { hit_cap = true; break; }
+            if arity(g.nodes[i].op) == 0 { continue; }
+            g.worklist_visited += 1;
+            saturate_match_one(g, sc, cls_csr, i, merges);
         }
     }
     rebuild(g);
+    if !g.use_valid {
+        use_rebuild_all(g);
+    } else {
+        g.use_n_nodes = g.nodes.len;
+    }
+    var any_banned_after = false;
+    for r in 0..NUM_RULE_FAMILIES {
+        if sc.ban_until[r] > sc.iter { any_banned_after = true; break; }
+    }
+    g.sat_ready = !any_ban_active_or_lifted && !any_banned_after && !hit_cap;
     return merges;
 }
 
@@ -618,52 +873,47 @@ fn saturate(g: EGraph&, max_iters: i64 = 16) -> i64 {
     return iters;
 }
 
-// Extracts the lowest-cost equivalent root ENode and its total cost under `cm`.
-// Note: `OP_INDEX_PROBE` and `OP_ZONE_SKIP` replace full `OP_SCAN` work, so when their
-// relation child is an `OP_SCAN` e-class we charge the probe/zone-skip cost directly instead
-// of adding the full `scan_cost` on top!
-fn extract_best_with(g: EGraph&, root_cls: u32, cm: const CostModel&) -> ENode, i64 {
+// Shared cycle-safe fixed-point bottom-up DP extractor (`banned[i] != 0` skips destroyed nodes for LNS!).
+// Single source of truth for `extract_best_with`, `egraph_extract_incremental`, and `extract_lns_repair`.
+fn extract_dp_core(g: const EGraph&, cm: const CostModel&, has_scan: const u8[:],
+                   best_cost: i64[:], best_node: i64[:], banned: const u8[:] = []) {
     let inf: i64 = 1000000000;
     let nc = g.parent.len;
-    if nc == 0 || root_cls >= nc {
-        return ENode { op: OP_CONST, a: 0, b: 0, imm: 0 }, inf;
+    for c in 0..nc {
+        best_cost[c] = inf;
+        best_node[c] = -1;
     }
-    var best_cost: i64[>..] = [];
-    var best_node: i64[>..] = [];
-    var has_scan:  u8[>..]  = [];
-    best_cost.resize(nc, inf);
-    best_node.resize(nc, -1);
-    has_scan.resize(nc, 0);
-    for i in 0..g.nodes.len {
-        if g.nodes[i].op == OP_SCAN {
-            has_scan[find(g, g.node_cls[i]) as i64] = 1;
-        }
-    }
-
+    let max_iter = nc + 2;
+    let has_ban = banned.len > 0;
     var changed = true;
-    while changed {
+    var iter: i64 = 0;
+    while changed && iter < max_iter {
         changed = false;
+        iter += 1;
         for i in 0..g.nodes.len {
-            let cls = find(g, g.node_cls[i]) as i64;
+            if has_ban && i < banned.len && banned[i] != 0 { continue; }
             let n = g.nodes[i];
+            let cls = g.parent[g.node_cls[i] as i64] as i64;
             let ar = arity(n.op);
             let raw_c = op_cost_with(n.op, cm);
             var cost = if raw_c < 0 { 0 } else if raw_c > inf { inf } else { raw_c };
             if ar >= 1 {
-                let ra = find(g, n.a) as i64;
+                let ra = g.parent[n.a as i64] as i64;
                 if n.op == OP_DELTA && has_scan[ra] != 0 {
                     // O(1) incremental DBSP WAL delta replaces full table scan!
                 } else {
+                    if ra == cls { continue; }
                     let ca = best_cost[ra];
                     if ca >= inf { continue; }
                     cost = if cost > inf - ca { inf } else { cost + ca };
                 }
             }
             if ar >= 2 {
-                let rb = find(g, n.b) as i64;
+                let rb = g.parent[n.b as i64] as i64;
                 if (n.op == OP_INDEX_PROBE || n.op == OP_ZONE_SKIP) && has_scan[rb] != 0 {
                     // Direct index probe or zone-map pruned scan replaces full scan cost!
                 } else {
+                    if rb == cls { continue; }
                     let cb = best_cost[rb];
                     if cb >= inf { continue; }
                     cost = if cost > inf - cb { inf } else { cost + cb };
@@ -676,7 +926,63 @@ fn extract_best_with(g: EGraph&, root_cls: u32, cm: const CostModel&) -> ENode, 
             }
         }
     }
-    let r = find(g, root_cls) as i64;
+}
+
+// Generic cycle-safe fixed-point extractor with caller-supplied `NodeCostFn(g, node_idx, best_cost) -> i64`
+// (returns `>= 1000000000` when unextractable). Shared by custom IR extractors (`gfork_ml::ir_egraph`).
+fn extract_best_custom<NodeCostFn: fn(const EGraph&, i64, const i64[:]) -> i64>(
+    g: EGraph&, root_cls: u32
+) -> ENode, i64 {
+    let inf: i64 = 1000000000;
+    let nc = g.parent.len;
+    if nc == 0 || root_cls >= nc {
+        return ENode { op: OP_CONST, a: 0, b: 0, imm: 0 }, inf;
+    }
+    flatten_parents(g);
+    var best_cost: i64[>..] = [];
+    var best_node: i64[>..] = [];
+    best_cost.resize(nc, inf);
+    best_node.resize(nc, -1);
+    for _ in 0..(nc + 2) {
+        var ch = false;
+        for i in 0..g.nodes.len {
+            let cls = g.parent[g.node_cls[i] as i64] as i64;
+            let c = NodeCostFn(g, i, best_cost[..]);
+            if c < best_cost[cls] {
+                best_cost[cls] = c;
+                best_node[cls] = i;
+                ch = true;
+            }
+        }
+        if !ch { break; }
+    }
+    let rc = g.parent[root_cls as i64] as i64;
+    let bi = best_node[rc];
+    if bi < 0 { return ENode { op: OP_CONST, a: 0, b: 0, imm: 0 }, inf; }
+    return g.nodes[bi], best_cost[rc];
+}
+
+// Extracts the lowest-cost equivalent root ENode and its total cost under `cm`.
+fn extract_best_with(g: EGraph&, root_cls: u32, cm: const CostModel&) -> ENode, i64 {
+    let inf: i64 = 1000000000;
+    let nc = g.parent.len;
+    if nc == 0 || root_cls >= nc {
+        return ENode { op: OP_CONST, a: 0, b: 0, imm: 0 }, inf;
+    }
+    flatten_parents(g);
+    var best_cost: i64[>..] = [];
+    var best_node: i64[>..] = [];
+    var has_scan:  u8[>..]  = [];
+    best_cost.resize(nc, inf);
+    best_node.resize(nc, -1);
+    has_scan.resize(nc, 0);
+    for i in 0..g.nodes.len {
+        if g.nodes[i].op == OP_SCAN {
+            has_scan[g.parent[g.node_cls[i] as i64] as i64] = 1;
+        }
+    }
+    extract_dp_core(g, cm, has_scan[..], best_cost[..], best_node[..]);
+    let r = g.parent[root_cls as i64] as i64;
     let bi = best_node[r];
     if bi < 0 { return ENode { op: OP_CONST, a: 0, b: 0, imm: 0 }, inf; }
     return g.nodes[bi], best_cost[r];
@@ -1480,54 +1786,214 @@ fn egraph_extract_incremental(g: EGraph&, pf: const ProofForest&, cache: Extract
             }
         }
     }
-    for c in 0..nc {
-        cache.best_cost[c] = inf;
-        cache.best_node[c] = -1;
-    }
-    var changed = true;
-    var iter: i64 = 0;
-    while changed && iter < 64 {
-        changed = false;
-        iter += 1;
-        for i in 0..g.nodes.len {
-            let n = g.nodes[i];
-            let cls = g.parent[g.node_cls[i] as i64] as i64;
-            let ar = arity(n.op);
-            let raw_c = op_cost_with(n.op, cm);
-            var c = if raw_c < 0 { 0 } else if raw_c > inf { inf } else { raw_c };
-            if ar >= 1 {
-                let ca = g.parent[n.a as i64] as i64;
-                if n.op == OP_DELTA && cache.has_scan[ca] != 0 {
-                    // O(1) incremental DBSP WAL delta replaces full table scan!
-                } else {
-                    let cost_a = cache.best_cost[ca];
-                    if cost_a >= inf { continue; }
-                    c = if c > inf - cost_a { inf } else { c + cost_a };
-                }
-            }
-            if ar >= 2 {
-                let cb = g.parent[n.b as i64] as i64;
-                if (n.op == OP_INDEX_PROBE || n.op == OP_ZONE_SKIP) && cache.has_scan[cb] != 0 {
-                    // Direct index probe or zone-map pruned scan replaces full scan cost!
-                } else {
-                    let cost_b = cache.best_cost[cb];
-                    if cost_b >= inf { continue; }
-                    c = if c > inf - cost_b { inf } else { c + cost_b };
-                }
-            }
-            if c < cache.best_cost[cls] {
-                cache.best_cost[cls] = c;
-                cache.best_node[cls] = i;
-                changed = true;
-            }
-        }
-    }
+    extract_dp_core(g, cm, cache.has_scan[..], cache.best_cost[..], cache.best_node[..]);
     let rc = g.parent[root_cls as i64] as i64;
     let bi = cache.best_node[rc];
     if bi < 0 || bi >= g.nodes.len {
         return ENode { op: OP_CONST, a: 0, b: 0, imm: 0 }, inf;
     }
     return g.nodes[bi], cache.best_cost[rc];
+}
+
+// ============================================================================
+// 54B-UNSLOP-CALM-CLP-V2: E-Graph Destroy-and-Repair LNS Extractor
+// ============================================================================
+// Escapes tree-cost local minima on shared-subexpression DAGs: temporarily bans
+// high-cost active e-nodes (retaining accepted bans for multi-site DAG repair),
+// repairs via `extract_dp_core`, evaluates exact deduplicated DAG cost, and
+// commits strictly iff DAG cost drops AND `ProofForest` verifies all merged
+// classes touched by the extracted DAG!
+
+struct LnsRepairReport {
+    orig_dag_cost: i64   = 1000000000,
+    best_dag_cost: i64   = 1000000000,
+    rounds:        i64   = 0,
+    improved:      bool  = false,
+    proof_ok:      bool  = false,
+    best_node:     ENode = ENode { op: OP_CONST, a: 0, b: 0, imm: 0 },
+}
+
+// Non-vacuous `ProofForest` verifier for an extracted DAG: verifies `root_cls <-> rc` AND every
+// merged class `c != g.parent[c]` whose canonical representative `p = g.parent[c]` is used by `dag_nodes`
+// (including children replaced by `OP_DELTA`/`OP_INDEX_PROBE`/`OP_ZONE_SKIP`)!
+// Strictly requires symmetric `POL_EQ_EXACT` steps (rejects `PROOF_RULE_MINED_UNPROVED`, non-`ProofForest`
+// merges, and non-invertible `POL_REFINES` edges even when `root_cls == rc`).
+fn verify_eq_exact_pair(pf: const ProofForest&, a: u32, b: u32, nc: i64,
+                        proof_steps: ProofStep[>..]&) -> bool {
+    if a == b { return true; }
+    if !explain(pf, a, b, proof_steps) || !verify_proof(a, b, nc, proof_steps[..]) { return false; }
+    for s in proof_steps {
+        if s.pol != POL_EQ_EXACT { return false; }
+    }
+    return true;
+}
+
+fn verify_extracted_dag_proof(g: const EGraph&, pf: const ProofForest&, root_cls: u32,
+                              dag_nodes: const i64[:], proof_steps: ProofStep[>..]&) -> bool {
+    if !pf.enabled { return true; }
+    let nc = g.parent.len;
+    if root_cls >= nc { return false; }
+    let rc = g.parent[root_cls as i64];
+    if !verify_eq_exact_pair(pf, root_cls, rc, nc, proof_steps) { return false; }
+    var used_cls: u8[>..] = [];
+    used_cls.resize(nc, 0);
+    used_cls[rc as i64] = 1;
+    for ni in dag_nodes {
+        if ni >= 0 && ni < g.node_cls.len {
+            let c = g.parent[g.node_cls[ni] as i64] as i64;
+            if c >= 0 && c < nc { used_cls[c] = 1; }
+            let n = g.nodes[ni];
+            let ar = arity(n.op);
+            if ar >= 1 {
+                let ca = g.parent[n.a as i64] as i64;
+                if ca >= 0 && ca < nc { used_cls[ca] = 1; }
+            }
+            if ar >= 2 {
+                let cb = g.parent[n.b as i64] as i64;
+                if cb >= 0 && cb < nc { used_cls[cb] = 1; }
+            }
+        }
+    }
+    for c in 0..nc {
+        let p = g.parent[c];
+        let cu = c as! u32;
+        if cu == p || used_cls[p as i64] == 0 { continue; }
+        if !verify_eq_exact_pair(pf, p, cu, nc, proof_steps) { return false; }
+    }
+    return true;
+}
+
+// Computes exact deduplicated DAG cost of the extracted plan rooted at `root_c`
+// (each shared e-class charged once, cycle-safe via iterative DFS + `active_nodes` capture).
+fn eval_extracted_dag_cost(g: const EGraph&, cm: const CostModel&, has_scan: const u8[:],
+                           best_node: const i64[:], root_c: i64,
+                           out_nodes: i64[>..]&) -> i64 {
+    let inf: i64 = 1000000000;
+    out_nodes.clear();
+    let nc = g.parent.len;
+    if root_c < 0 || root_c >= nc || best_node[root_c] < 0 { return inf; }
+    // 0 = unvisited, 1 = on-stack (cycle!), 2 = done
+    var state: u8[>..] = [];
+    state.resize(nc, 0);
+    var stk_c: i64[>..] = [root_c];
+    var stk_ph: u8[>..] = [0];
+    var total: i64 = 0;
+    while stk_c.len > 0 {
+        let c = stk_c.pop();
+        let ph = stk_ph.pop();
+        if ph == 1 {
+            state[c] = 2;
+            continue;
+        }
+        if state[c] == 2 { continue; }
+        if state[c] == 1 { return inf; } // cyclic extraction -> fail-closed!
+        let bi = best_node[c];
+        if bi < 0 || bi >= g.nodes.len { return inf; }
+        state[c] = 1;
+        stk_c.push(c);
+        stk_ph.push(1);
+        out_nodes.push(bi);
+        let n = g.nodes[bi];
+        let raw_c = op_cost_with(n.op, cm);
+        let oc = if raw_c < 0 { 0 } else if raw_c > inf { inf } else { raw_c };
+        total = if total > inf - oc { inf } else { total + oc };
+        let ar = arity(n.op);
+        if ar >= 1 {
+            let ra = g.parent[n.a as i64] as i64;
+            if !(n.op == OP_DELTA && has_scan[ra] != 0) {
+                if state[ra] == 1 { return inf; }
+                if state[ra] == 0 { stk_c.push(ra); stk_ph.push(0); }
+            }
+        }
+        if ar >= 2 {
+            let rb = g.parent[n.b as i64] as i64;
+            if !((n.op == OP_INDEX_PROBE || n.op == OP_ZONE_SKIP) && has_scan[rb] != 0) {
+                if state[rb] == 1 { return inf; }
+                if state[rb] == 0 { stk_c.push(rb); stk_ph.push(0); }
+            }
+        }
+    }
+    return total;
+}
+
+fn extract_lns_repair(g: EGraph&, pf: const ProofForest&, root_cls: u32,
+                      cm: const CostModel&, max_rounds: i64 = 8) -> LnsRepairReport {
+    let inf: i64 = 1000000000;
+    var rep = LnsRepairReport {};
+    let nc = g.parent.len;
+    if nc == 0 || root_cls >= nc || max_rounds < 0 { return rep; }
+    flatten_parents(g);
+    let rc = g.parent[root_cls as i64] as i64;
+
+    var has_scan: u8[>..] = [];
+    has_scan.resize(nc, 0);
+    for i in 0..g.nodes.len {
+        if g.nodes[i].op == OP_SCAN {
+            has_scan[g.parent[g.node_cls[i] as i64] as i64] = 1;
+        }
+    }
+
+    var best_cost: i64[>..] = [];
+    var best_node: i64[>..] = [];
+    best_cost.resize(nc, inf);
+    best_node.resize(nc, -1);
+    extract_dp_core(g, cm, has_scan[..], best_cost[..], best_node[..]);
+
+    var cur_nodes: i64[>..] = [];
+    let orig_dag = eval_extracted_dag_cost(g, cm, has_scan[..], best_node[..], rc, cur_nodes);
+    if orig_dag >= inf || best_node[rc] < 0 { return rep; }
+
+    rep.orig_dag_cost = orig_dag;
+    rep.best_dag_cost = orig_dag;
+    rep.best_node = g.nodes[best_node[rc]];
+    var proof_steps: ProofStep[>..] = [];
+    rep.proof_ok = verify_extracted_dag_proof(g, pf, root_cls, cur_nodes[..], proof_steps);
+
+    var cand_cost: i64[>..] = [];
+    var cand_node: i64[>..] = [];
+    cand_cost.resize(nc, inf);
+    cand_node.resize(nc, -1);
+    var cand_dag_nodes: i64[>..] = [];
+    var tried: u8[>..] = [];
+    var active_ban: u8[>..] = [];
+    tried.resize(g.nodes.len, 0);
+    active_ban.resize(g.nodes.len, 0);
+
+    for _ in 0..max_rounds {
+        // Pick the highest-cost untried e-node in the active extracted DAG as the destroy victim.
+        var victim: i64 = -1;
+        var victim_c: i64 = -1;
+        for ni in cur_nodes {
+            if ni < 0 || ni >= tried.len || tried[ni] != 0 { continue; }
+            let oc = op_cost_with(g.nodes[ni].op, cm);
+            if oc > victim_c {
+                victim_c = oc;
+                victim = ni;
+            }
+        }
+        if victim < 0 { break; }
+        tried[victim] = 1;
+        active_ban[victim] = 1;
+        rep.rounds += 1;
+
+        extract_dp_core(g, cm, has_scan[..], cand_cost[..], cand_node[..], active_ban[..]);
+        var accepted = false;
+        if cand_node[rc] >= 0 {
+            let cand_dag = eval_extracted_dag_cost(g, cm, has_scan[..], cand_node[..], rc, cand_dag_nodes);
+            if cand_dag < rep.best_dag_cost &&
+               verify_extracted_dag_proof(g, pf, root_cls, cand_dag_nodes[..], proof_steps) {
+                rep.best_dag_cost = cand_dag;
+                rep.best_node = g.nodes[cand_node[rc]];
+                rep.improved = true;
+                rep.proof_ok = true;
+                cur_nodes.clear();
+                for ni in cand_dag_nodes { cur_nodes.push(ni); }
+                accepted = true;
+            }
+        }
+        if !accepted { active_ban[victim] = 0; }
+    }
+    return rep;
 }
 
 // `Endive`-style trace-backed algebraic rewrite discovery & `ProofForest` graduation:
@@ -1547,6 +2013,16 @@ fn promote_mined_rewrite_z3(mr: MinedRewrite&, z3_smt_hash: const u8[:]) -> bool
     if !is_hex64_str(z3_smt_hash) { return false; }
     for i in 0..64 { mr.z3_smt_hash[i] = z3_smt_hash[i]; }
     mr.verified = true;
+    return true;
+}
+
+// Fail-closed graduation helper: merges a `MinedRewrite` into live `g`/`pf` ONLY when
+// `mr.verified == true` AND backed by a valid 64-hex Z3 SMT proof hash!
+fn apply_verified_rewrite(g: EGraph&, pf: ProofForest&, mr: const MinedRewrite&) -> bool {
+    if !mr.verified || !is_hex64_str(mr.z3_smt_hash[..]) { return false; }
+    if mr.lhs_cls >= g.parent.len || mr.rhs_cls >= g.parent.len { return false; }
+    if !merge_proved<true>(g, pf, mr.lhs_cls, mr.rhs_cls, PROOF_RULE_MINED_UNPROVED) { return false; }
+    rebuild_proved<true>(g, pf);
     return true;
 }
 
@@ -1671,8 +2147,9 @@ pure recursive fn eval_enode_sample(g: const EGraph&, cls: u32, env: const i64[:
 }
 
 // Mines candidate equivalent e-classes using the 16-pt boundary+random `i64` fast refuter (`EXP-Z5`).
-// `53A-FASTCHECK` soundness fix: NEVER launders sample-mined rules into `PROOF_SOUND_MASK`!
-// Always records `PROOF_RULE_MINED_UNPROVED` & `verified = false` until a valid 64-hex `z3_smt_hash` proves it!
+// `54B-UNSLOP-CALM-CLP-V2` fail-closed fix: NEVER merges unproved rewrites into live `g`/`pf` when
+// `!z3_proved`! Always emits candidates to `out` (`verified=false`), and only merges + rebuilds live `g`/`pf`
+// when a valid 64-hex `z3_smt_hash` proves them (or later via `promote_mined_rewrite_z3` + `apply_verified_rewrite`).
 fn mine_and_graduate_rewrites(g: EGraph&, pf: ProofForest&, n_vars: i64, n_samples: i64,
                               rule_id: u16, out: MinedRewrite[>..]&,
                               z3_smt_hash: const u8[:] = "") -> i64 {
@@ -1702,6 +2179,7 @@ fn mine_and_graduate_rewrites(g: EGraph&, pf: ProofForest&, n_vars: i64, n_sampl
         }
     }
     var graduated: i64 = 0;
+    var merged_any: i64 = 0;
     for i in 0..reps.len {
         if valid[i] == 0 { continue; }
         for j in (i + 1)..reps.len {
@@ -1711,18 +2189,25 @@ fn mine_and_graduate_rewrites(g: EGraph&, pf: ProofForest&, n_vars: i64, n_sampl
                 if sigs[i * ns + s] != sigs[j * ns + s] { eq = false; break; }
             }
             if eq {
-                if merge_proved<true>(g, pf, reps[i], reps[j], eff_rule) {
-                    var mr = MinedRewrite {
-                        lhs_cls: reps[i], rhs_cls: reps[j], rule_id: eff_rule,
-                        cost_save: 1, verified: false, ..
-                    };
-                    if z3_proved { let _ = promote_mined_rewrite_z3(mr, z3_smt_hash); }
+                var mr = MinedRewrite {
+                    lhs_cls: reps[i], rhs_cls: reps[j], rule_id: eff_rule,
+                    cost_save: 1, verified: false, ..
+                };
+                if z3_proved {
+                    if merge_proved<true>(g, pf, reps[i], reps[j], eff_rule) {
+                        let _ = promote_mined_rewrite_z3(mr, z3_smt_hash);
+                        out.push(mr);
+                        graduated += 1;
+                        merged_any += 1;
+                    }
+                } else {
+                    // Fail-closed: record candidate WITHOUT mutating live `g` or `pf`!
                     out.push(mr);
                     graduated += 1;
                 }
             }
         }
     }
-    if graduated > 0 { rebuild_proved<true>(g, pf); }
+    if merged_any > 0 { rebuild_proved<true>(g, pf); }
     return graduated;
 }

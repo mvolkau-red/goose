@@ -157,49 +157,54 @@ fn ml_fuse_and_extract_proved<const PROVE: bool>(g: egraph::EGraph&, pf: egraph:
         egraph::rebuild_proved<PROVE>(g, pf);
     }
 
-    // Bottom-up fixed-point extraction using `ml_op_cost` (cycle-safe).
-    let nc = g.parent.len;
-    if nc <= 0 || root_cls >= nc {
+    // Unified bottom-up extraction via `egraph::extract_best_custom` (0 duplicate DP loop!).
+    // Fix (`54B-UNSLOP-CALM-CLP-V2`): for `FusedMatMulBias` / `FusedMatMulBiasRelu`, NEVER subtract
+    // hardcoded `-20` from `best_c[ca]` (which phantom-drops cost when `ca` holds cheaper `FusedQMatMul`!);
+    // compute exact minimum operand cost `best_c[mm.a] + best_c[mm.b]` across actual `ML_OP_MATMUL` nodes in `ca`!
+    let nn_final = g.nodes.len;
+    if g.parent.len <= 0 || root_cls >= g.parent.len {
         return egraph::ENode { op: 0, a: 0, b: 0, imm: 0 }, 0, fusions;
     }
+    egraph::flatten_parents(g);
+    egraph::build_class_csr(g, nn_final, cls_csr);
     let inf: i64 = 1000000000;
-    var best_c: i64[>..] = [];
-    var best_n: egraph::ENode[>..] = [];
-    best_c.resize(nc, inf);
-    best_n.resize(nc, egraph::ENode { op: 0, a: 0, b: 0, imm: 0 });
-    for _ in 0..(nc + 2) {
-        var ch = false;
-        for i in 0..g.nodes.len {
-            let en = g.nodes[i];
-            let cls = egraph::find(g, g.node_cls[i]) as i64;
-            let ar = egraph::arity(en.op);
-            var cost = ml_op_cost(en);
-            if ar >= 1 {
-                let ca = egraph::find(g, en.a) as i64;
-                if ca == cls || best_c[ca] >= inf { continue; }
-                // For `FusedMatMulBias` / `FusedMatMulBiasRelu`, child `a` is the `MatMul` whose op cost is absorbed!
-                if en.op == ML_OP_FUSED_MATMUL_BIAS || en.op == ML_OP_FUSED_MM_BIAS_RELU {
-                    let rem = best_c[ca] - 20;
-                    cost += if rem > 0 { rem } else { 0 };
-                } else {
-                    cost += best_c[ca];
+    let best_n, best_c = egraph::extract_best_custom(g, root_cls) { eg, i, bc =>
+        let en = eg.nodes[i];
+        let cls = eg.parent[eg.node_cls[i] as i64] as i64;
+        let ar = egraph::arity(en.op);
+        var cost = ml_op_cost(en);
+        var ok_n = true;
+        if ar >= 1 {
+            let ca = eg.parent[en.a as i64] as i64;
+            if ca == cls {
+                ok_n = false;
+            } else if en.op == ML_OP_FUSED_MATMUL_BIAS || en.op == ML_OP_FUSED_MM_BIAS_RELU {
+                var min_mm_ops = inf;
+                if ca >= 0 && ca < csr::slice_len(cls_csr) {
+                    for j_u in csr::slice_get(cls_csr, ca) {
+                        let mm = eg.nodes[j_u as i64];
+                        if mm.op != ML_OP_MATMUL { continue; }
+                        let ma = eg.parent[mm.a as i64] as i64;
+                        let mb = eg.parent[mm.b as i64] as i64;
+                        if ma == cls || mb == cls || bc[ma] >= inf || bc[mb] >= inf { continue; }
+                        let ops_c = bc[ma] + bc[mb];
+                        if ops_c < min_mm_ops { min_mm_ops = ops_c; }
+                    }
                 }
-            }
-            if ar >= 2 {
-                let cb = egraph::find(g, en.b) as i64;
-                if cb == cls || best_c[cb] >= inf { continue; }
-                cost += best_c[cb];
-            }
-            if cost < best_c[cls] {
-                best_c[cls] = cost;
-                best_n[cls] = en;
-                ch = true;
+                if min_mm_ops >= inf { ok_n = false; } else { cost += min_mm_ops; }
+            } else if bc[ca] >= inf {
+                ok_n = false;
+            } else {
+                cost += bc[ca];
             }
         }
-        if !ch { break; }
-    }
-    let rc = egraph::find(g, root_cls) as i64;
-    return best_n[rc], best_c[rc], fusions;
+        if ok_n && ar >= 2 {
+            let cb = eg.parent[en.b as i64] as i64;
+            if cb == cls || bc[cb] >= inf { ok_n = false; } else { cost += bc[cb]; }
+        }
+        if ok_n { cost } else { inf }
+    };
+    return best_n, best_c, fusions;
 }
 
 // Zero-proof-overhead default wrapper (`PROVE = false` compiles `ProofForest` completely away).
