@@ -19,6 +19,90 @@
 
 namespace goose {
 
+inline int TypeNameEditDist(string_view a, string_view b) {
+    if (a.size() > 64 || b.size() > 64) return 99;
+    int dp[65];
+    for (size_t j = 0; j <= b.size(); j++) dp[j] = (int)j;
+    for (size_t i = 1; i <= a.size(); i++) {
+        int prev = dp[0];
+        dp[0] = (int)i;
+        for (size_t j = 1; j <= b.size(); j++) {
+            int tmp = dp[j];
+            int cost = (tolower((unsigned char)a[i - 1]) == tolower((unsigned char)b[j - 1])) ? 0 : 1;
+            int m = std::min({ dp[j] + 1, dp[j - 1] + 1, prev + cost });
+            dp[j] = m;
+            prev = tmp;
+        }
+    }
+    return dp[b.size()];
+}
+
+GOOSE_IMPL string SuggestTypeName(const Ast &ast, const TypeName *nm,
+                                  const vector<GenericParam> *generics) {
+    if (!nm) return {};
+    auto sp = SplitName(nm->name, nm->ns);
+    if (!sp.qualified) {
+        static const pair<string_view, string_view> kAliases[] = {
+            { "string", "str" }, { "String", "str" }, { "str_view", "str" },
+            { "int", "i64" }, { "isize", "i64" }, { "int64", "i64" }, { "int64_t", "i64" },
+            { "uint", "u64" }, { "usize", "u64" }, { "uint64", "u64" }, { "uint64_t", "u64" },
+            { "int32", "i32" }, { "int32_t", "i32" }, { "uint32", "u32" }, { "uint32_t", "u32" },
+            { "int16", "i16" }, { "int16_t", "i16" }, { "uint16", "u16" }, { "uint16_t", "u16" },
+            { "int8", "i8" }, { "int8_t", "i8" }, { "uint8", "u8" }, { "uint8_t", "u8" },
+            { "byte", "u8" }, { "char", "u8" }, { "float", "f32" }, { "double", "f64" },
+            { "boolean", "bool" },
+        };
+        for (auto &[from, to] : kAliases)
+            if (nm->name == from) return string(to);
+    }
+    string_view leaf = sp.leaf;
+    int best_d = 3;
+    string best;
+    bool tie = false;
+    auto consider = [&](string_view cand_leaf, string_view full_repl) {
+        if (cand_leaf.empty() || cand_leaf == leaf) return;
+        int d = TypeNameEditDist(leaf, cand_leaf);
+        if (d > 2 || d >= (int)leaf.size()) return;
+        if (d < best_d) { best_d = d; best = string(full_repl); tie = false; }
+        else if (d == best_d && full_repl != best) tie = true;
+    };
+    if (!sp.qualified) {
+        if (generics) for (auto &g : *generics) consider(g.name, g.name);
+        static const string_view kBuiltins[] = {
+            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+            "f32", "f64", "bool", "str", "buf"
+        };
+        for (auto b : kBuiltins) consider(b, b);
+    }
+    auto match_ns = [&](string_view decl_ns) -> bool {
+        if (sp.qualified) return decl_ns == sp.ns;
+        return decl_ns == nm->ns || decl_ns.empty();
+    };
+    string_view written_prefix;
+    if (sp.qualified) {
+        string_view w = nm->written.empty() ? nm->name : nm->written;
+        auto pos = w.rfind("::");
+        if (pos != string_view::npos) written_prefix = w.substr(0, pos + 2);
+    }
+    auto fmt_repl = [&](string_view decl_ns, string_view decl_name) -> string {
+        if (sp.qualified) {
+            if (!written_prefix.empty()) return cat(written_prefix, decl_name);
+            if (!decl_ns.empty()) return cat(decl_ns, "::", decl_name);
+        }
+        return string(decl_name);
+    };
+    for (auto s : ast.structs)
+        if (!s->isanon && !s->unknown && match_ns(s->ns))
+            consider(s->name, fmt_repl(s->ns, s->name));
+    for (auto e : ast.enums)
+        if (match_ns(e->ns))
+            consider(e->name, fmt_repl(e->ns, e->name));
+    for (auto a : ast.aliases)
+        if (match_ns(a->ns))
+            consider(a->name, fmt_repl(a->ns, a->name));
+    return (!tie && !best.empty()) ? best : string();
+}
+
 GOOSE_IMPL void ResolveTypeNames(Ast &ast, size_t start_type) {
     if (start_type == 0) BindExpansionNames(ast);
     // Once per name as written, however many nodes share its detail (a
@@ -26,8 +110,11 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast, size_t start_type) {
     // the order of the source at the end, rather than of the steps below.
     set<const void *> reported;
     vector<Diagnostic> errors;
+    auto SuggestTypeFix = [&](const TypeName *nm, const vector<GenericParam> *generics) -> string {
+        return SuggestTypeName(ast, nm, generics);
+    };
     auto ErrorAt = [&](const TypeExpr *t, const void *detail, const string &msg,
-                       string_view written = {}) {
+                       string_view written = {}, const string &fix_repl = {}) {
         if (!reported.insert(detail).second) return;
         Diagnostic d;
         d.where = LocOf(t->line);
@@ -44,6 +131,10 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast, size_t start_type) {
             }
         }
         d.message = msg;
+        if (!fix_repl.empty() && d.where.fileidx >= 0 && d.where.line > 0 &&
+            d.where.col > 0 && d.where.endcol > 0) {
+            d.fixes.push_back({ "compiles", cat("replace with `", fix_repl, "`"), d.where, fix_repl });
+        }
         errors.push_back(std::move(d));
     };
     // Makes t the struct standing for a name that names nothing, one per
@@ -95,8 +186,32 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast, size_t start_type) {
             t->kind = TY_ENUM;
             t->enu = d;
         } else if (!ast.LookupAlias(nm->name, nm->ns)) {
-            if (SplitName(nm->name, nm->ns).qualified && !ast.LookupGlobal(nm->name, nm->ns)) {
-                ErrorAt(t, nm, cat("unknown type: ", nm->name), nm->written.empty() ? nm->name : nm->written);
+            auto sp = SplitName(nm->name, nm->ns);
+            if (!sp.qualified && (nm->name == "str" || nm->name == "buf")) {
+                // Gfork v2 prelude type aliases (`str` = `const u8[:]`, `buf` = `u8[>..]`),
+                // strictly resolved AFTER user/stdlib structs, enums, aliases, and generic params.
+                if (!nm->args.empty()) {
+                    ErrorAt(t, nm, cat("prelude type ", nm->name, " takes no type arguments"),
+                            nm->written.empty() ? nm->name : nm->written);
+                    MakeUnknown(t, nm, nm->name);
+                } else if (nm->varmode) {
+                    ErrorAt(t, nm, "variable mode (..) requires an ADT type",
+                            nm->written.empty() ? nm->name : nm->written);
+                    MakeUnknown(t, nm, nm->name);
+                } else if (nm->name == "str") {
+                    t->kind = TY_SLICE;
+                    t->sub = ast.inttypes[IS_U8];
+                    t->cq = true;
+                } else {
+                    auto d = ast.NewDetail<TypeArray>();
+                    d->sub = ast.inttypes[IS_U8];
+                    d->akind = A_GROW;
+                    t->kind = TY_ARRAY;
+                    t->arr = d;
+                }
+            } else if (sp.qualified && !ast.LookupGlobal(nm->name, nm->ns)) {
+                ErrorAt(t, nm, cat("unknown type: ", nm->name),
+                        nm->written.empty() ? nm->name : nm->written, SuggestTypeFix(nm, nullptr));
                 MakeUnknown(t, nm, nm->name);
             } else {
                 t->kind = TY_GENERIC;  // Keeps its TypeName detail, varmode included.
@@ -124,7 +239,8 @@ GOOSE_IMPL void ResolveTypeNames(Ast &ast, size_t start_type) {
                     if (generics)
                         for (auto &g : *generics)
                             if (g.name == nm->name) return;
-                    ErrorAt(t, nm, cat("unknown type: ", nm->name), nm->written.empty() ? nm->name : nm->written);
+                    ErrorAt(t, nm, cat("unknown type: ", nm->name),
+                            nm->written.empty() ? nm->name : nm->written, SuggestTypeFix(nm, generics));
                     MakeUnknown(t, nm, nm->name);
                     break;
                 }

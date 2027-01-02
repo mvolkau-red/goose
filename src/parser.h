@@ -22,6 +22,8 @@ enum TokenRole : uint16_t {
     R_FUNVAL = 128,       // The `{` of a trailing block, a function value.
     R_TRY_CONT = 256,     // `?` followed by a continuing form (`? 66`, `? return x`, `? { ... }`).
     R_ASI_END = 512,      // Last token of a statement ended by an implicit newline semicolon (Tier 2).
+    R_STMT_SEMI = 1024,   // Explicit `;` ending a declaration/assignment/statement (`ExpectSemi`).
+    R_EXPR_SEMI = 2048,   // Explicit `;` ending a block expression statement (cannot drop before `}`).
 };
 
 struct Parser {
@@ -71,6 +73,34 @@ struct Parser {
     // binary/postfix continuation.
     bool stmt_level = false;
     bool stmt_ended = false;
+    bool in_match_arm = false;
+    struct MatchArmScope {
+        Parser &p;
+        bool was;
+        MatchArmScope(Parser &_p, bool on) : p(_p), was(_p.in_match_arm) { p.in_match_arm = on; }
+        ~MatchArmScope() { p.in_match_arm = was; }
+    };
+    bool AtNextMatchArmLine() const {
+        if (!in_match_arm || !lex.NewlineBefore()) return false;
+        Lexer pk = lex;
+        pk.silent = true;
+        int pdepth = 0, bdepth = 0, cdepth = 0;
+        for (int guard = 0; guard < 128 && pk.tok != T_EOF; guard++) {
+            if (guard > 0 && pk.NewlineBefore()) return false;
+            if (pdepth == 0 && bdepth == 0 && cdepth == 0) {
+                if (pk.tok == T_FATARROW) return true;
+                if (pk.tok == T_RCURLY || pk.tok == T_SEMI) return false;
+            }
+            if (pk.tok == T_LPAREN) pdepth++;
+            else if (pk.tok == T_RPAREN && pdepth > 0) pdepth--;
+            else if (pk.tok == T_LBRACKET) bdepth++;
+            else if (pk.tok == T_RBRACKET && bdepth > 0) bdepth--;
+            else if (pk.tok == T_LCURLY) cdepth++;
+            else if (pk.tok == T_RCURLY && cdepth > 0) cdepth--;
+            pk.Next();
+        }
+        return false;
+    }
 
     SFunction *curfn = nullptr;      // The function whose body is being parsed.
     int pm_syn_seq = 0;              // Stage 32D: unique synthetic header param/binder counter.
@@ -329,7 +359,11 @@ struct Parser {
     // accepted; otherwise a newline, `}`, or EOF ends the statement and tags the last token with
     // R_ASI_END so `goose format` aligns the next line cleanly.
     void ExpectSemi(const char *what) {
-        if (IsNext(T_SEMI)) return;
+        if (lex.tok == T_SEMI) {
+            Role(R_STMT_SEMI);
+            lex.Next();
+            return;
+        }
         if (lex.NewlineBefore() || lex.tok == T_RCURLY || lex.tok == T_EOF) {
             if (lex.prevtokstart) RoleAt(lex.prevtokstart, R_ASI_END);
             return;
@@ -2875,19 +2909,52 @@ struct Parser {
                         // Distinguish expression-bodied functions (`requires cond = expr;`) from
                         // accidental assignment inside a clause (`requires n = 1 { ... }`).
                         auto is_expr_body = [&]() -> bool {
+                            auto is_cont = [](TType t) {
+                                return t == T_ELSE || t == T_PLUS || t == T_MINUS ||
+                                       t == T_MUL || t == T_DIV || t == T_MOD ||
+                                       t == T_ANDAND || t == T_OROR || t == T_DOT ||
+                                       t == T_EQ || t == T_NEQ || t == T_LT || t == T_LTEQ ||
+                                       t == T_GT || t == T_GTEQ || t == T_BITAND || t == T_BITOR ||
+                                       t == T_XOR || t == T_SHL || t == T_SHR ||
+                                       t == T_AS || t == T_LBRACKET || t == T_LPAREN || t == T_QQ;
+                            };
+                            auto is_clause_kw = [](const Lexer &l) {
+                                return l.tok == T_IDENT && (l.attr == "requires" || l.attr == "ensures");
+                            };
+                            auto ends_expr_body = [&](const Lexer &l) {
+                                return l.tok == T_SEMI || l.tok == T_EOF || l.tok == T_RCURLY ||
+                                       (l.NewlineBefore() && l.tok != T_LCURLY && !is_cont(l.tok) && !is_clause_kw(l));
+                            };
                             Lexer pk = lex;
                             pk.silent = true;
                             pk.Next();
                             int pdepth = 0, bdepth = 0, cdepth = 0;
+                            bool saw_tok = false;
+                            bool expr_brace_ctx = (pk.tok == T_IF || pk.tok == T_MATCH || pk.tok == T_LCURLY);
+                            TType prev_tok = T_EOF;
                             for (int guard = 0; guard < 4096 && pk.tok != T_EOF; guard++) {
-                                if (pk.tok == T_SEMI && pdepth == 0 && bdepth == 0 && cdepth == 0) return true;
+                                if (saw_tok && pdepth == 0 && bdepth == 0 && cdepth == 0 &&
+                                    pk.NewlineBefore() && pk.tok != T_LCURLY && !is_cont(pk.tok) && !is_clause_kw(pk))
+                                    return true;
+                                saw_tok = true;
+                                if ((pk.tok == T_SEMI || pk.tok == T_RCURLY) &&
+                                    pdepth == 0 && bdepth == 0 && cdepth == 0) return true;
                                 if (pk.tok == T_LPAREN) pdepth++;
                                 else if (pk.tok == T_RPAREN && pdepth > 0) pdepth--;
                                 else if (pk.tok == T_LBRACKET) bdepth++;
                                 else if (pk.tok == T_RBRACKET && bdepth > 0) bdepth--;
                                 else if (pk.tok == T_LCURLY) {
                                     if (pdepth == 0 && bdepth == 0 && cdepth == 0) {
-                                        // Skip balanced `{ ... }` and check whether expression continues (e.g. `else`, `;`, op).
+                                        bool is_expr_brace = expr_brace_ctx || prev_tok == T_ELSE;
+                                        if (!is_expr_brace) {
+                                            // Struct literal: `Type { }`, `Type { .. }`, `Type { field: ... }`.
+                                            Lexer inside = pk;
+                                            inside.Next();
+                                            if (inside.tok == T_RCURLY || inside.tok == T_DOTDOT ||
+                                                (inside.tok == T_IDENT && inside.PeekTok() == T_COLON))
+                                                is_expr_brace = true;
+                                        }
+                                        // Skip balanced `{ ... }` and check whether expression ends or continues.
                                         int inner = 1;
                                         pk.Next();
                                         while (inner > 0 && pk.tok != T_EOF && ++guard < 4096) {
@@ -2896,20 +2963,15 @@ struct Parser {
                                             pk.Next();
                                         }
                                         if (pk.tok == T_SEMI) return true;
-                                        if (pk.tok == T_ELSE || pk.tok == T_PLUS || pk.tok == T_MINUS ||
-                                            pk.tok == T_MUL || pk.tok == T_DIV || pk.tok == T_MOD ||
-                                            pk.tok == T_ANDAND || pk.tok == T_OROR || pk.tok == T_DOT ||
-                                            pk.tok == T_EQ || pk.tok == T_NEQ || pk.tok == T_LT || pk.tok == T_LTEQ ||
-                                            pk.tok == T_GT || pk.tok == T_GTEQ || pk.tok == T_BITAND || pk.tok == T_BITOR ||
-                                            pk.tok == T_XOR || pk.tok == T_SHL || pk.tok == T_SHR ||
-                                            pk.tok == T_AS || pk.tok == T_LBRACKET || pk.tok == T_QQ) continue;
-                                        return false;
+                                        if (is_cont(pk.tok)) { prev_tok = T_RCURLY; continue; }
+                                        return is_expr_brace && ends_expr_body(pk);
                                     }
                                     cdepth++;
                                 } else if (pk.tok == T_RCURLY && cdepth > 0) cdepth--;
+                                prev_tok = pk.tok;
                                 pk.Next();
                             }
-                            return false;
+                            return saw_tok && pdepth == 0 && bdepth == 0 && cdepth == 0 && pk.tok == T_EOF;
                         };
                         if (!is_expr_body()) Error(cat(a, " compares with ==, not =", section));
                     }
@@ -3019,12 +3081,25 @@ struct Parser {
                 ~FnScope() { p.curfn = saved; }
             } fs(*this, sf);
             if (IsNext(T_ASSIGN)) {
-                // Single-expression function body (`fn f(x: i64) -> i64 = x * x` or void `fn g(r) = r.ok()`).
+                // Single-expression function body (`fn f(x: i64) = x * x` or void `fn g(r) = r.ok()`):
+                // always placed in `b->tail` so inferred return types work for non-void expressions
+                // while void tails remain valid void functions (`TypeCheck::CheckBody`).
                 auto expr = ParseExpr();
                 ExpectSemi("function body");
                 auto b = New<Block>(expr->line);
-                if (!sf->rets.empty()) b->tail = expr;
-                else b->stmts.push_back(expr);
+                bool ensures_uses_result = false;
+                if (sf->rets.empty() && !sf->ensures_.empty()) {
+                    for (auto sv : sf->ensures_src) {
+                        for (size_t pos = sv.find("result"); pos != string_view::npos; pos = sv.find("result", pos + 6)) {
+                            bool lb = pos == 0 || (!isalnum((unsigned char)sv[pos - 1]) && sv[pos - 1] != '_');
+                            bool rb = pos + 6 >= sv.size() || (!isalnum((unsigned char)sv[pos + 6]) && sv[pos + 6] != '_');
+                            if (lb && rb) { ensures_uses_result = true; break; }
+                        }
+                        if (ensures_uses_result) break;
+                    }
+                }
+                if (sf->rets.empty() && !sf->ensures_.empty() && !ensures_uses_result) b->stmts.push_back(expr);
+                else b->tail = expr;
                 sf->body = Finish(b, expr->end);
             } else {
                 sf->body = ParseBlockExpr("function body");
@@ -3837,8 +3912,9 @@ struct Parser {
         m->expansion_args = std::move(exp_args);
         auto open = lex.attr.data();
         Expect(T_LCURLY, "match expression");
-        ParseArms(m->arms, 1 + m->extra_scrutinees.size());
-        if (ArmsTakeComma(m->arms)) RoleAt(open, R_LIST);
+        bool any_comma = false;
+        ParseArms(m->arms, 1 + m->extra_scrutinees.size(), &any_comma);
+        if (ArmsTakeComma(m->arms) && (any_comma || m->arms.size() <= 1)) RoleAt(open, R_LIST);
         Expect(T_RCURLY, "match expression");
         if (m->arms.empty()) Error("match must have at least one arm");
         // Stage 32D: Jai-style `#match_expansion`: run comptime expander and splice `#body(i)` inline!
@@ -3912,7 +3988,7 @@ struct Parser {
     // A match's arms up to its `}`: `pattern => expr`, or a `const for` or
     // `const if` whose fragments are arms, separated by commas, a last comma
     // optional.
-    void ParseArms(vector<MatchArm> &arms, size_t nscrut = 1) {
+    void ParseArms(vector<MatchArm> &arms, size_t nscrut = 1, bool *any_comma = nullptr) {
         auto sub = Sub();
         YieldValue yv(*this, false);
         while (lex.tok != T_RCURLY) {
@@ -3925,10 +4001,16 @@ struct Parser {
                 arm.pat = ParsePattern(nscrut);
                 if (IsNext(T_IF)) arm.guard = ParseExpr();
                 Expect(T_FATARROW, "match arm");
+                MatchArmScope ma(*this, true);
                 arm.body = ParseExpr();
             }
             arms.push_back(arm);
-            if (!IsNext(T_COMMA)) break;
+            if (IsNext(T_COMMA)) {
+                if (any_comma) *any_comma = true;
+            } else {
+                if (lex.tok == T_RCURLY || !lex.NewlineBefore()) break;
+                if (lex.prevtokstart) RoleAt(lex.prevtokstart, R_ASI_END);
+            }
         }
     }
 
@@ -4582,7 +4664,7 @@ struct Parser {
     Node *ParseBinary(int minprec) {
         auto l = ParseUnary();
         for (;;) {
-            if (stmt_ended) return l;  // A statement-ending trailing block: stop.
+            if (stmt_ended || AtNextMatchArmLine()) return l;  // Stop at trailing block or next newline match arm.
             // Contextual infix `expr is Pat` at equality precedence (4) (Phase 27C P3.3).
             if (minprec <= 4 && !lex.NewlineBefore() && lex.tok == T_IDENT && lex.attr == "is") {
                 auto line = CurLine();
@@ -4624,7 +4706,7 @@ struct Parser {
     Node *ParsePostfix() {
         auto e = ParsePrimary();
         for (;;) {
-            if (stmt_ended) return e;  // A statement-ending trailing block: stop.
+            if (stmt_ended || AtNextMatchArmLine()) return e;  // Stop at trailing block or next newline match arm.
             auto line = CurLine();
             switch (lex.tok) {
                 case T_LPAREN:
@@ -5544,6 +5626,7 @@ struct Parser {
     void ParseBlockBody(Block *b) {
         auto ctx = Sub();
         YieldValue yv(*this, false);
+        MatchArmScope ma(*this, false);
         for (;;) {
             stmt_level = false;
             stmt_ended = false;
@@ -5682,7 +5765,9 @@ struct Parser {
                 default: break;
             }
         }
-        if (IsNext(T_SEMI)) {  // A ';' is always accepted, even when optional.
+        if (lex.tok == T_SEMI) {  // A ';' is always accepted, even when optional.
+            Role(R_EXPR_SEMI);
+            lex.Next();
             b->stmts.push_back(e);
             return true;
         }
@@ -5717,7 +5802,7 @@ struct Parser {
         Block *body;
         if (lex.tok == T_LCURLY) {
             body = ParseBlockExpr("defer body");
-            IsNext(T_SEMI);  // A redundant ';' after the block.
+            if (lex.tok == T_SEMI) { Role(R_STMT_SEMI); lex.Next(); }  // A redundant ';' after the block.
         } else {
             switch (lex.tok) {
                 case T_LET: case T_VAR: case T_CONST: case T_REUSABLE: case T_GUARD: case T_DEFER:

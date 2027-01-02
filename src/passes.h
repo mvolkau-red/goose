@@ -221,9 +221,10 @@ bool InjectShadowWrapper(Ast &ast, SFunction *sf, const string &ref_name,
 bool InstrumentFnBody(Ast &ast, SFunction *sf, const string &before_code, const string &after_code,
                       int origin_fileidx = -1);
 void ResolveTypeNames(Ast &ast, size_t start_type = 0);
+string SuggestTypeName(const Ast &ast, const TypeName *nm, const vector<GenericParam> *generics);
 unique_ptr<Ast> ReparseForViews(Ast &old);
 FormatResult Format(string_view input, const string &filename, bool verify_idempotent = false,
-                    vector<pair<size_t, size_t>> *spans = nullptr);
+                    vector<pair<size_t, size_t>> *spans = nullptr, bool strip_semis = false);
 vector<TextChange> LineChanges(string_view from, string_view to, int limit = 2000);
 int RunFormat(const vector<string> &args);
 

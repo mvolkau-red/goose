@@ -931,8 +931,14 @@ GOOSE_IMPL bool TypeCheck::HoldsRelRef(TypeExpr *t) {
 // T only; DefaultValue builds it for any.
 GOOSE_IMPL bool TypeCheck::HasDefault(TypeExpr *t, string &why, const Node *at) {
     // A linear value's default is the one that holds nothing: a null, an
-    // empty slice.
-    if (t->lq && !LinearEmptyable(t)) {
+    // empty slice, or an empty resizable array. Non-emptyable linear types
+    // (including fixed-size wrappers holding non-emptyable linear fields) have none.
+    auto non_emptyable_linear = [&](TypeExpr *x) {
+        return HoldsLinear(x) && !LinearEmptyable(x) &&
+               !(x->kind == TY_ARRAY && x->arr->akind != A_FIXED) &&
+               !(x->kind == TY_STRUCT && x->struc->st->isroot);
+    };
+    if (non_emptyable_linear(t)) {
         why = cat(TypeStr(t), " is a linear value with no empty state: only what produces "
                   "one makes one");
         return false;
@@ -952,6 +958,11 @@ GOOSE_IMPL bool TypeCheck::HasDefault(TypeExpr *t, string &why, const Node *at) 
             why = cat(TypeStr(t), " is a non-optional reference");
             return false;
         case TY_STRUCT: case TY_ENUM: case TY_VARIANT: {
+            if (t->kind == TY_STRUCT && !t->struc->st->invariants.empty()) {
+                why = cat("struct ", t->struc->st->name,
+                          " has invariants and cannot be default-initialized");
+                return false;
+            }
             if (t->kind == TY_STRUCT && t->struc->st->issealed && at && !MayWriteFields(t->struc->st, at)) {
                 why = cat("struct ", t->struc->st->name, " is sealed");
                 return false;
@@ -960,8 +971,16 @@ GOOSE_IMPL bool TypeCheck::HasDefault(TypeExpr *t, string &why, const Node *at) 
             auto filled = [&](const FieldRun &run, string &reason) {
                 for (size_t i = 0; i < run.fields->size(); i++) {
                     auto &f = (*run.fields)[i];
-                    if (f.ispad || f.defaultval) continue;
-                    if (!HasDefault((*run.ftypes)[i], reason, at)) {
+                    if (f.ispad) continue;
+                    auto ft = (*run.ftypes)[i];
+                    if (f.defaultval) {
+                        if (non_emptyable_linear(ft)) {
+                            reason = cat("field ", f.name, " holds a linear value with no empty state");
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (!HasDefault(ft, reason, at)) {
                         reason = cat("field ", f.name, " has no declared default and ", reason);
                         return false;
                     }
@@ -1136,9 +1155,31 @@ GOOSE_IMPL void TypeCheck::ValidateType(TypeExpr *t, Line l, int pos) {
     switch (t->kind) {
         case TY_CONSTARG:
             Error(l, "an integer generic argument is a value, not a type");
-        case TY_GENERIC:
+        case TY_GENERIC: {
             if (t->named->opaque) return;
-            Error(l, cat("unknown type: ", t->named->name));
+            auto loc = LocOf(t->line.line ? t->line : l);
+            auto written = t->named->written.empty() ? t->named->name : t->named->written;
+            if (!written.empty() && loc.col > 0) {
+                loc.endline = loc.line;
+                loc.endcol = loc.col;
+                for (auto c : written) {
+                    if (c == '\n') { loc.endline++; loc.endcol = 1; }
+                    else loc.endcol++;
+                }
+            }
+            const vector<GenericParam> *gs = (!frames.empty() && frames.back().sf) ? &frames.back().sf->generics : nullptr;
+            auto repl = SuggestTypeName(ast, t->named, gs);
+            Diagnostic d;
+            d.where = loc;
+            d.message = cat("unknown type: ", t->named->name);
+            d.related = Chain(ActiveExpansionTrace());
+            if (!repl.empty() && loc.fileidx >= 0 && loc.line > 0 && loc.col > 0 && loc.endcol > 0) {
+                d.fixes.push_back({ "compiles", cat("replace with `", repl, "`"), loc, repl });
+            }
+            LibraryCallLocation(d);
+            d.text = ast.DiagnosticText(d);
+            throw CompileError { d.text, { d } };
+        }
         case TY_UNRESOLVED:
             assert(false);
             return;

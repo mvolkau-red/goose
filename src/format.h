@@ -151,9 +151,41 @@ inline bool Glues(string_view a, string_view b, string_view tail = {}) {
     }
 }
 
+// Tokens that could continue the preceding expression/statement across a newline if a `;`
+// were stripped (Go/Swift/Gfork v2 ASI hazard guard — fail-closed).
+inline bool IsAsiHazardNext(TType tok, string_view text) {
+    switch (tok) {
+        case T_LPAREN: case T_LBRACKET: case T_LCURLY: case T_MINUS: case T_MUL: case T_BITAND:
+        case T_PLUS: case T_DIV: case T_MOD: case T_DOT: case T_COLONCOLON: case T_ARROW:
+        case T_QUESTION: case T_QQ: case T_ANDAND: case T_OROR: case T_BITOR: case T_XOR:
+        case T_EQ: case T_NEQ: case T_LT: case T_LTEQ: case T_GT: case T_GTEQ:
+        case T_SHL: case T_SHR: case T_AS: case T_ASSIGN: case T_PLUSEQ: case T_MINUSEQ:
+        case T_MULEQ: case T_DIVEQ: case T_MODEQ: case T_ANDEQ: case T_OREQ: case T_XOREQ:
+        case T_SHLEQ: case T_SHREQ: case T_COMMA: case T_COLON: case T_ELSE:
+        case T_DOTDOT: case T_DOTDOTEQ: case T_DOTEQ: case T_DOTNEQ: case T_DOTASSIGN:
+        case T_INC: case T_DEC: case T_SEMI: case T_IN:
+            return true;
+        case T_IDENT:
+            return text == "is" || text == "from" || text == "upto";
+        default:
+            return false;
+    }
+}
+
+// Contextual identifiers that look ahead across newlines in the parser (e.g. `par for`,
+// `reduce var`, `pure fn`, `sealed struct`), so stripping a trailing `;` after them can merge
+// with the following line.
+inline bool IsContextualPrefixWord(string_view text) {
+    return text == "yield" || text == "par" || text == "reduce" || text == "inline" ||
+           text == "pure" || text == "coro" || text == "trusted" || text == "checkfree" ||
+           text == "abortfree" || text == "deprecated" || text == "sealed" ||
+           text == "root" || text == "soa" || text == "expect";
+}
+
 // The tokens and comments of `src`, with the roles the parse gave them. A
 // comment's text is its own, less trailing whitespace on a line comment.
-inline vector<Item> Collect(const string &src, const vector<pair<const char *, uint16_t>> &roles) {
+inline vector<Item> Collect(const string &src, const vector<pair<const char *, uint16_t>> &roles,
+                            bool strip_semis = false) {
     unordered_map<const char *, pair<uint16_t, int>> rolemap;
     for (auto &[at, r] : roles) {
         auto &e = rolemap[at];
@@ -241,6 +273,49 @@ inline vector<Item> Collect(const string &src, const vector<pair<const char *, u
         add(it, lex.attr.data());
         lex.Next();
     }
+    if (strip_semis) {
+        // Strip redundant statement-ending `;` before newlines when fail-closed ASI holds.
+        vector<bool> drop(items.size(), false);
+        for (size_t i = 0; i < items.size(); i++) {
+            auto &it = items[i];
+            if (it.kind != Item::TOKEN || it.tok != T_SEMI || it.nl > 0) continue;
+            bool is_stmt = (it.roles & R_STMT_SEMI) != 0;
+            bool is_expr = (it.roles & R_EXPR_SEMI) != 0;
+            if (!is_stmt && !is_expr) continue;
+            int prev_tok = -1;
+            for (int p = (int)i - 1; p >= 0; p--) {
+                if (items[p].kind == Item::TOKEN) { prev_tok = p; break; }
+                if (items[p].nl > 0) break;
+            }
+            if (prev_tok < 0) continue;
+            auto pt = items[prev_tok].tok;
+            if ((pt == T_IDENT && IsContextualPrefixWord(items[prev_tok].text)) ||
+                pt == T_SEMI || pt == T_LCURLY || pt == T_FATARROW || pt == T_SIMD) continue;
+            int next_tok = -1;
+            bool saw_nl = false;
+            for (size_t n = i + 1; n < items.size(); n++) {
+                if (items[n].nl > 0) saw_nl = true;
+                if (items[n].kind == Item::TOKEN) { next_tok = (int)n; break; }
+            }
+            if (next_tok >= 0) {
+                if (!saw_nl) continue;
+                if (is_expr && items[next_tok].tok == T_RCURLY) continue;
+                if (IsAsiHazardNext(items[next_tok].tok, items[next_tok].text)) continue;
+            }
+            drop[i] = true;
+            items[prev_tok].roles |= R_ASI_END;
+            if (i + 1 < items.size() && items[i + 1].kind == Item::LINE_COMMENT &&
+                items[i + 1].nl == 0 && items[i + 1].oldcodeend == it.oldcol + 1) {
+                if (items[i + 1].oldcol == items[i + 1].oldcodeend + 1) items[i + 1].oldcol--;
+                items[i + 1].oldcodeend--;
+            }
+        }
+        vector<Item> kept;
+        kept.reserve(items.size());
+        for (size_t i = 0; i < items.size(); i++)
+            if (!drop[i]) kept.push_back(std::move(items[i]));
+        items = std::move(kept);
+    }
     // Brackets, matched.
     vector<int> open;
     auto pairs = [](const Item &o, const Item &c) {
@@ -281,7 +356,7 @@ inline vector<Item> Collect(const string &src, const vector<pair<const char *, u
         for (auto k = t; k > o;) {
             if (items[k].kind == Item::TOKEN) {
                 if (Closes(items[k]) && items[k].match >= o) { k = items[k].match - 1; continue; }
-                if (items[k].tok == T_COMMA) break;
+                if (items[k].tok == T_COMMA || items[k].tok == T_FATARROW) break;
                 if (items[k].tok == T_RETURN) { takescomma = false; break; }
             }
             k--;
@@ -581,8 +656,8 @@ inline vector<OutLine> Lines(const vector<Item> &items, const unordered_map<int,
 // formatting, record the source lines [first, last) of each output line,
 // grouping the lines of a multi-line token into one span.
 inline string Layout(const string &src, const vector<pair<const char *, uint16_t>> &roles,
-                     vector<pair<size_t, size_t>> *spans = nullptr) {
-    auto items = Collect(src, roles);
+                     vector<pair<size_t, size_t>> *spans = nullptr, bool strip_semis = false) {
+    auto items = Collect(src, roles, strip_semis);
     auto out = Lines(items, {});
     // Tables, as gofmt lines them up: a run of consecutive lines that declare
     // names with their types, at one depth and indentation and after the same
@@ -736,9 +811,10 @@ inline void DumpForCheck(Ast &ast, string &dump, string &docs) {
 }
 
 // Why `out` is not `in` formatted, or "" where it is: the tokens differ
-// other than by a comma before a closing bracket, the comments differ
-// other than in whitespace, or the parse of `out` differs.
-inline string CheckSame(Ast &input, const string &out) {
+// other than by a comma before a closing bracket (or an ASI-safe stripped `;`
+// when `strip_semis` is set), the comments differ other than in whitespace,
+// or the parse of `out` differs.
+inline string CheckSame(Ast &input, const string &out, bool strip_semis = false) {
     auto &[filename, in] = input.sources[0];
     vector<CheckTok> a, b;
     vector<string> ca, cb;
@@ -754,6 +830,12 @@ inline string CheckSame(Ast &input, const string &out) {
         if (i < a.size() && j < b.size() && a[i].tok == b[j].tok && a[i].text == b[j].text &&
             a[i].multiline == b[j].multiline) {
             i++, j++;
+            continue;
+        }
+        if (strip_semis && i < a.size() && a[i].tok == T_SEMI &&
+            (i + 1 >= a.size() ||
+             (a[i + 1].line > a[i].line && !IsAsiHazardNext(a[i + 1].tok, a[i + 1].text)))) {
+            i++;
             continue;
         }
         if (j + 1 < b.size() && b[j].tok == T_COMMA && closer(b[j + 1].tok) && i < a.size() &&
@@ -790,7 +872,7 @@ inline string CheckSame(Ast &input, const string &out) {
 // diagnostics say why. `verify_idempotent` checks as well that formatting
 // the result again changes nothing.
 GOOSE_IMPL FormatResult Format(string_view input, const string &filename, bool verify_idempotent,
-                               vector<pair<size_t, size_t>> *spans) {
+                               vector<pair<size_t, size_t>> *spans, bool strip_semis) {
     FormatResult r;
     string src(input);
     StripBom(src);
@@ -829,15 +911,15 @@ GOOSE_IMPL FormatResult Format(string_view input, const string &filename, bool v
         return r;
     }
     try {
-        r.text = format::Layout(text, roles, spans);
+        r.text = format::Layout(text, roles, spans, strip_semis);
     } catch (CompileError &e) {
         r.internal = e.msg;
         return r;
     }
-    r.internal = format::CheckSame(ast, r.text);
+    r.internal = format::CheckSame(ast, r.text, strip_semis);
     if (!r.internal.empty()) return r;
     if (verify_idempotent) {
-        auto again = Format(r.text, filename);
+        auto again = Format(r.text, filename, false, nullptr, strip_semis);
         if (!again.ok) {
             r.internal = cat("formatting the result again fails: ",
                              again.internal.empty() ? "it does not parse" : again.internal);
@@ -1019,15 +1101,16 @@ inline bool IsStdinTty() {
 }
 
 GOOSE_IMPL int RunFormat(const vector<string> &args) {
-    auto check = false, verify = false, usestdin = false;
+    auto check = false, verify = false, usestdin = false, strip_semis = false;
     vector<string> paths;
     for (auto &a : args) {
         if (a == "--check") check = true;
         else if (a == "--verify") verify = true;
+        else if (a == "--strip-semis") strip_semis = true;
         else if (a == "-") usestdin = true;
         else if (a.size() > 1 && a[0] == '-') {
-            fprintf(stderr, "goose format takes --check, files and directories, or - for standard "
-                            "input, not %s\n", a.c_str());
+            fprintf(stderr, "goose format takes --check, --verify, --strip-semis, files and "
+                            "directories, or - for standard input, not %s\n", a.c_str());
             return 2;
         } else {
             paths.push_back(a);
@@ -1068,7 +1151,7 @@ GOOSE_IMPL int RunFormat(const vector<string> &args) {
             fprintf(stderr, "cannot read standard input\n");
             return 2;
         }
-        auto res = Format(in, "<stdin>", verify);
+        auto res = Format(in, "<stdin>", verify, nullptr, strip_semis);
         if (!res.ok) {
             report("<stdin>", res);
             return 2;
@@ -1106,7 +1189,7 @@ GOOSE_IMPL int RunFormat(const vector<string> &args) {
             code = 2;
             continue;
         }
-        auto res = Format(in, f, verify);
+        auto res = Format(in, f, verify, nullptr, strip_semis);
         if (!res.ok) {
             if (verify && res.internal.empty()) {
                 printf("skip %s: does not parse\n", f.c_str());
