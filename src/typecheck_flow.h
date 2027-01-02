@@ -571,7 +571,8 @@ GOOSE_IMPL Prov TypeCheck::RefProvOf(VarDef *vd) {
             p.SetUnknown();
             return p;
         }
-        auto optional = vd->type && vd->type->kind == TY_REF && vd->type->ref->optional;
+        auto optional = vd->type && ((vd->type->kind == TY_REF && vd->type->ref->optional) ||
+                                     (vd->type->kind == TY_SLICE && vd->ref.Unknown() && vd->assigned));
         auto seen = !vd->isglobal || !vd->isvar || vd->ownerspec == CurRealFrame().spec;
         if (optional && seen) return p;
         p.Set(temproot, false);
@@ -4106,7 +4107,7 @@ GOOSE_IMPL void TypeCheck::CheckStmtExpr(Node *n) {
         }
         if ((last && last->kind == TY_BOOL) || has_ok) {
             Warn(c, cat("failure result of `", ExprStr(c->callee),
-                        "` is discarded: propagate with `?` or discard explicitly with `let _ = ...`"));
+                        "` is discarded: propagate with `?` or discard explicitly with `_ = ...`"));
         }
     }
 }
@@ -4188,7 +4189,15 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
         if (global) CheckVarExtent(d, vd);
         if (!global && ClassOf(t) != SC_FIXED) NoteEffect(E_STACK);
         if (v && IsRefOrSlice(t)) {
-            BindRefProvenance(d, *v);
+            if (!global && vd->isvar && t->kind == TY_SLICE && init &&
+                Is<StrLit>(init) && Is<StrLit>(init)->val.empty()) {
+                // `var s: str = ""` views 0 bytes (empty bottom provenance): first non-empty
+                // assignment binds its root cleanly without a depth-0 static clash (`54A-SYNTAX-V2-CORE` p06).
+                d->ref.SetUnknown();
+                d->refrootknown = false;
+            } else {
+                BindRefProvenance(d, *v);
+            }
             if (t->cq) d->ref.writable = false;
             // An annotated one's binding FitsAt has noted.
             if (global && !ann && !v->isnull)
@@ -4224,6 +4233,32 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
     }
     if (vd->inits.empty()) {
         if (!ann) Error(vd, "a declaration without an initializer needs a type");
+        // Odin-style zero/empty default-init for local `var` of non-fixed, non-root types
+        // (e.g. `var b: buf;`, `var m: StructWithBuf;`) and defaultable fixed structs with
+        // declared field defaults (`struct Cfg { port: i64 = 8080 }; var c: Cfg;`), strictly
+        // gated by `HasDefault` (rejecting `sealed struct ... invariant`, non-emptyable `linear`,
+        // & non-optional refs). Non-defaultable `SC_FIXED` structs fall through to `UninitOK`.
+        if (!global && vd->isvar && ClassOf(ann) != SC_ROOT) {
+            if (ClassOf(ann) != SC_FIXED) {
+                string why;
+                if (!HasDefault(ann, why, vd))
+                    Error(vd, cat("a value of type ", TypeStr(ann),
+                                  " must be constructed at its declaration: ", why));
+                for (size_t i = 0; i < vd->names.size(); i++)
+                    vd->inits.push_back(DefaultValue(ann, vd->line));
+            } else if (ann->kind == TY_STRUCT) {
+                bool has_dflt = false;
+                for (auto &f : ann->struc->st->fields)
+                    if (!f.ispad && f.defaultval) { has_dflt = true; break; }
+                string why;
+                if (has_dflt && HasDefault(ann, why, vd)) {
+                    for (size_t i = 0; i < vd->names.size(); i++)
+                        vd->inits.push_back(DefaultValue(ann, vd->line));
+                }
+            }
+        }
+    }
+    if (vd->inits.empty()) {
         if (!UninitOK(ann))
             Error(vd, cat("a value of type ", TypeStr(ann),
                           " must be constructed at its declaration (§4.2)"));
@@ -4738,9 +4773,14 @@ GOOSE_IMPL void TypeCheck::CheckAssign(Assign *a) {
     if (lv.var) {
         NoLetReassign(a, lv.var, "assign to", "assigned");
         // Slice variables carry their value's provenance (refs use .=).
+        // Empty string literal `""` views 0 bytes (universal bottom provenance) and never
+        // introduces a scope-depth clash on reassignment.
         if (target->kind == TY_SLICE) {
-            if (!lv.var->refrootknown || lv.var->ref.Unknown()) BindRefProvenance(lv.var, v);
-            else CheckRefRebindRoot(a, lv.var, v);
+            bool empty_str = Is<StrLit>(a->rhs) && Is<StrLit>(a->rhs)->val.empty();
+            if (!empty_str) {
+                if (!lv.var->refrootknown || lv.var->ref.Unknown()) BindRefProvenance(lv.var, v);
+                else CheckRefRebindRoot(a, lv.var, v);
+            }
         }
         lv.var->assigned = lv.var->maybeassigned = true;
         if (!lv.var->isvar) lv.var->assigned_after = true;
@@ -4913,7 +4953,16 @@ GOOSE_IMPL bool TypeCheck::StoreIntoSlot(Node *at, VarDef *r, bool bound, TypeEx
 // to the pass or round that binds it. A body nested in sv's function names
 // sv this way as surely as by its name (NoteEnvRead).
 GOOSE_IMPL bool TypeCheck::RebindSliceVar(Node *at, VarDef *sv, const Val &v, const string &via) {
-    if (!sv->refrootknown || sv->ref.Unknown()) return false;
+    if (!sv->refrootknown || sv->ref.Unknown()) {
+        // An empty-initialized slice (`var s: str = ""`) bound indirectly through `&s`
+        // MUST record its first non-empty root here so escape/shrink checks never miss it!
+        if (sv->assigned && !UnboundIsBottom() && !v.Unknown() && !v.isnull) {
+            NoteEnvRead(sv);
+            BindRefProvenance(sv, v);
+            return true;
+        }
+        return false;
+    }
     NoteEnvRead(sv);
     return CheckRefRebindRoot(at, sv, v, via);
 }

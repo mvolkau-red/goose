@@ -80,6 +80,35 @@ GOOSE_IMPL Val StrLit::Check(TypeCheck &tc, TypeExpr *expected) {
     return v;
 }
 
+// 13 global-stdlib files without a `namespace` directive (`os::pid()`, `math::sin()`, `math::PI`, etc.).
+static inline bool NodesGlobalStdlibStem(string_view s) {
+    static const string_view kStems[] = {
+        "comptime", "deque", "dictionary", "mat", "math", "ordered_dictionary",
+        "os", "quat", "slice_pool", "slot_pool", "std", "string_dictionary", "vec"
+    };
+    for (auto k : kStems) if (s == k) return true;
+    return false;
+}
+
+static inline bool NodesSourceStemEq(const Ast &ast, int fileidx, string_view stem) {
+    if (fileidx < 0 || fileidx >= (int)ast.sources.size() || !ast.StdlibFile(fileidx)) return false;
+    string_view path = ast.sources[fileidx].first;
+    auto slash = path.find_last_of("/\\");
+    string_view base = slash == string_view::npos ? path : path.substr(slash + 1);
+    if (base.size() > 6 && base.substr(base.size() - 6) == ".goose")
+        base = base.substr(0, base.size() - 6);
+    return base == stem;
+}
+
+static inline bool NodesSplitGlobalAlias(string_view name, string_view &stem, string_view &leaf) {
+    auto sep = name.find("::");
+    if (sep == string_view::npos || sep == 0) return false;
+    if (name.find("::", sep + 2) != string_view::npos) return false;
+    stem = name.substr(0, sep);
+    leaf = name.substr(sep + 2);
+    return !leaf.empty() && NodesGlobalStdlibStem(stem);
+}
+
 GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
     if (!expansionerror.empty()) tc.Error(this, string(expansionerror));
     constresolved = nullptr;
@@ -104,7 +133,16 @@ GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
         d->exprtype = v.type;
         return v;
     }
-    if (auto vd = bound ? bound : tc.LookupVar(name, ns, this)) {
+    auto vd = bound ? bound : tc.LookupVar(name, ns, this);
+    if (!vd) {
+        string_view stem, leaf;
+        if (NodesSplitGlobalAlias(name, stem, leaf)) {
+            if (auto g = tc.ast.LookupGlobal(leaf, "");
+                g && !g->defs.empty() && NodesSourceStemEq(tc.ast, g->line.fileidx, stem))
+                vd = g->defs[0];
+        }
+    }
+    if (vd) {
         if (expvar)
             tc.Error(this, cat("'", name, "' is both a variant of ", exp->enu->en->name,
                                " and a variable in scope; write ", exp->enu->en->name, ".", name));
@@ -227,6 +265,25 @@ GOOSE_IMPL Val Ident::Check(TypeCheck &tc, TypeExpr *expected) {
         v.fnv.named = cands[0];
         if (cands.size() > 1) v.fnv.set = &cands;
         return v;
+    }
+    {
+        string_view stem, leaf;
+        if (NodesSplitGlobalAlias(name, stem, leaf)) {
+            vector<SFunction *> gcands;
+            for (auto sf : tc.ast.LookupFunctions(leaf, ""))
+                if (NodesSourceStemEq(tc.ast, sf->line.fileidx, stem)) gcands.push_back(sf);
+            if (!gcands.empty()) {
+                fnref = gcands[0];
+                WarnDeprecatedValue(tc, this, gcands);
+                for (auto sf : gcands)
+                    if (sf->brokensig) throw Abandoned {};
+                Val v;
+                v.type = tc.fntype;
+                v.fnv.named = gcands[0];
+                if (gcands.size() > 1) v.fnv.set = &*tc.fnsets.insert(gcands).first;
+                return v;
+            }
+        }
     }
     if (auto tgt = tc.LookupTargetConst(name, line)) {
         constresolved = tgt;
@@ -352,9 +409,110 @@ GOOSE_IMPL Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
         return v;
     }
     tc.CheckArrayCount(this, expected, (int64_t)elems.size());
+    // 2-pass ArrayLit join (`54A-SYNTAX-V2-CORE` p01): when unannotated and >1 elements,
+    // widen mixed `T[:]`/`const T[:]`/`T[>..]` elements to a common slice type (const if any
+    // element is const/read-only) and mixed `T&`/`const T&`/`null` refs before latching elem 0.
+    // Strictly skips linear (`lq` / `HoldsLinear`) and `cols` arrays so linear ownership is
+    // never stripped or borrowed silently.
+    bool joined_inferred_ref = false;
+    if (!elem && elems.size() > 1) {
+        auto entry = tc.MarkFlow();
+        auto saved_pw = tc.cur.pendingwarnings;
+        TypeExpr *joined = nullptr;
+        {
+            TypeCheck::Saved<bool> q(tc.quiet, true);
+            try {
+                // Skip leading `null` literals so `[null, &x]` joins identically to `[&x, null]`.
+                size_t first_i = 0;
+                bool saw_null = false;
+                while (first_i < elems.size() && Is<NullLit>(elems[first_i])) {
+                    saw_null = true;
+                    first_i++;
+                }
+                if (first_i < elems.size()) {
+                    auto p0 = tc.Probe(elems[first_i]);
+                    auto t0 = p0.type;
+                    if (t0 && !t0->lq && ((t0->kind == TY_SLICE && !saw_null) ||
+                                          (t0->kind == TY_ARRAY && !saw_null &&
+                                           !tc.IsUntypedEmptyArray(t0) && !IsColsArr(t0)) ||
+                                          (t0->kind == TY_REF))) {
+                        if (t0->kind == TY_SLICE || t0->kind == TY_ARRAY) {
+                            bool any_slice = (t0->kind == TY_SLICE);
+                            bool any_array = (t0->kind == TY_ARRAY);
+                            bool any_const = t0->cq || !p0.writable;
+                            TypeExpr *sub0 = t0->kind == TY_SLICE ? t0->sub : t0->arr->sub;
+                            bool all_match = sub0 && sub0->kind != TY_VOID && !sub0->lq && !tc.HoldsLinear(sub0);
+                            for (size_t i = first_i + 1; i < elems.size() && all_match; i++) {
+                                auto pi = tc.Probe(elems[i]);
+                                auto ti = pi.type;
+                                if (!ti || ti->lq) { all_match = false; break; }
+                                if (ti->kind == TY_SLICE) {
+                                    any_slice = true;
+                                    if (ti->cq || !pi.writable) any_const = true;
+                                    if (ti->sub->lq || tc.HoldsLinear(ti->sub) ||
+                                        !tc.TypeEq(tc.ast.PlainOf(sub0), tc.ast.PlainOf(ti->sub)))
+                                        all_match = false;
+                                } else if (ti->kind == TY_ARRAY && !tc.IsUntypedEmptyArray(ti) && !IsColsArr(ti)) {
+                                    any_array = true;
+                                    if (ti->cq || !pi.writable) any_const = true;
+                                    if (ti->arr->sub->lq || tc.HoldsLinear(ti->arr->sub) ||
+                                        !tc.TypeEq(tc.ast.PlainOf(sub0), tc.ast.PlainOf(ti->arr->sub)))
+                                        all_match = false;
+                                } else {
+                                    all_match = false;
+                                }
+                            }
+                            bool widened = any_array || (any_const != (t0->cq || !p0.writable));
+                            if (all_match && any_slice && widened) {
+                                joined = tc.ast.SliceOf(tc.ast.PlainOf(sub0), line);
+                                if (any_const) joined = tc.ast.ConstOf(joined);
+                            }
+                        } else if (t0->kind == TY_REF) {
+                            bool any_const = t0->cq || !p0.writable;
+                            bool any_opt = saw_null || t0->ref->optional;
+                            TypeExpr *sub0 = t0->ref->sub;
+                            bool all_match = sub0 && !sub0->lq && !tc.HoldsLinear(sub0);
+                            for (size_t i = first_i + 1; i < elems.size() && all_match; i++) {
+                                if (Is<NullLit>(elems[i])) { any_opt = true; continue; }
+                                auto pi = tc.Probe(elems[i]);
+                                auto ti = pi.type;
+                                if (!ti || ti->lq || ti->kind != TY_REF ||
+                                    ti->ref->sub->lq || tc.HoldsLinear(ti->ref->sub) ||
+                                    !tc.TypeEq(tc.ast.PlainOf(sub0), tc.ast.PlainOf(ti->ref->sub))) {
+                                    all_match = false;
+                                    break;
+                                }
+                                if (ti->cq || !pi.writable) any_const = true;
+                                if (ti->ref->optional) any_opt = true;
+                            }
+                            bool widened = saw_null || any_const != (t0->cq || !p0.writable) ||
+                                           any_opt != t0->ref->optional;
+                            if (all_match && widened) {
+                                auto r = tc.ast.NewType(TY_REF, line);
+                                r->ref = tc.ast.NewDetail<TypeRef>();
+                                r->ref->sub = tc.ast.PlainOf(sub0);
+                                r->ref->optional = any_opt;
+                                joined = any_const ? tc.ast.ConstOf(r) : r;
+                            }
+                        }
+                    }
+                }
+            } catch (const CompileError &) {
+                joined = nullptr;
+            } catch (const Abandoned &) {
+                joined = nullptr;
+            }
+        }
+        tc.RewindFlow(entry);
+        tc.cur.pendingwarnings = std::move(saved_pw);
+        if (joined) {
+            elem = joined;
+            joined_inferred_ref = (joined->kind == TY_REF);
+        }
+    }
     for (auto &e : elems) {
         TypeCheck::SlotScope ss(tc, true);   // An element is a slot (§9.5).
-        auto ev = tc.CheckValue(e, elem);
+        auto ev = tc.CheckValue(e, elem, joined_inferred_ref);
         if (!elem) {
             tc.NoUntypedEmptyArray(ev, e, "the array literal around it");
             elem = ev.type;
@@ -399,7 +557,9 @@ GOOSE_IMPL Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
         // Phase 27C P1: `.{ ... }` target-typed nominal OR canonical anonymous structural record.
         if (expected) {
             auto exp = tc.LoadType(expected);
-            if (exp && exp->kind == TY_STRUCT) t = exp;
+            // Strip `linear` (`lq`) so untrusted `.{ ... }` cannot forge a linear obligation
+            // past `FitsAt`'s `InTrusted()` gate (`54A-SYNTAX-V2-CORE` R2 P0-2).
+            if (exp && exp->kind == TY_STRUCT) t = tc.ast.PlainOf(exp);
         }
         if (!t) {
             if (!inits.empty() && !expandednamed)

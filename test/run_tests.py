@@ -1655,6 +1655,8 @@ def main():
     # The suite opens no windows: a gfx program asking for one draws off
     # screen instead.
     os.environ["GOOSE_GFX_HEADLESS"] = "1"
+    # Upstream Goose fixtures test §7.6 bare `return` inside closures without Gfork v2 G0028 warnings.
+    os.environ.setdefault("GOOSE_COMPAT", "upstream")
     exe = tc.find_goose(args.exe)
     # Everything that changes this process's environment (vcvars) or writes
     # a shared file (the JIT probe) happens here, before any job starts.

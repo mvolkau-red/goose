@@ -3087,7 +3087,7 @@ GOOSE_IMPL void TypeCheck::JoinOpenStores(VarDef *vd) {
     if (!sliceslot && ((IsRefOrSlice(vd->type) && !vd->componentowner) ||
                        !HoldsPlainRef(vd->type)))
         return;
-    if (sliceslot && (!vd->refrootknown || vd->ref.Unknown())) return;
+    if (sliceslot && (!vd->refrootknown || vd->ref.Unknown()) && !(vd->slotref && vd->assigned)) return;
     // The frame vd lives in, whose activation the calls above it are open in.
     auto home = -1;
     if (vd->viewof) {
@@ -3168,6 +3168,12 @@ GOOSE_IMPL void TypeCheck::JoinOpenStores(VarDef *vd) {
                        !MayHoldValueOf(LoadType(a.root->type), e.pointee);
             });
         if (sliceslot) {
+            if (!vd->refrootknown && !v.roots.None()) {
+                vd->ref.unknown = v.roots.unknown;
+                vd->refrootknown = true;
+                joingrew = true;
+                NoteFact(vd);
+            }
             joingrew = AddBinding(vd, v.roots) || joingrew;
             if ((v.byteview && !vd->ref.byteview) || (v.freshview && !vd->ref.freshview)) {
                 vd->ref.byteview = vd->ref.byteview || v.byteview;

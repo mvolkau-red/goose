@@ -90,6 +90,64 @@ GOOSE_IMPL Val TypeCheck::CheckCall(Call *c, TypeExpr *expected) {
     Error(c, "this expression cannot be called");
 }
 
+// 13 global-stdlib files without a `namespace` directive (`os::pid()`, `math::sin()`, etc.).
+static inline bool CallsGlobalStdlibStem(string_view s) {
+    static const string_view kStems[] = {
+        "comptime", "deque", "dictionary", "mat", "math", "ordered_dictionary",
+        "os", "quat", "slice_pool", "slot_pool", "std", "string_dictionary", "vec"
+    };
+    for (auto k : kStems) if (s == k) return true;
+    return false;
+}
+
+static inline vector<SFunction *> LookupGlobalStdlibFns(Ast &ast, string_view name) {
+    auto sep = name.find("::");
+    if (sep == string_view::npos || sep == 0) return {};
+    if (name.find("::", sep + 2) != string_view::npos) return {};
+    string_view stem = name.substr(0, sep);
+    string_view leaf = name.substr(sep + 2);
+    if (leaf.empty() || !CallsGlobalStdlibStem(stem)) return {};
+    vector<SFunction *> out;
+    for (auto sf : ast.LookupFunctions(leaf, "")) {
+        int fi = sf->line.fileidx;
+        if (fi < 0 || fi >= (int)ast.sources.size() || !ast.StdlibFile(fi))
+            continue;
+        string_view path = ast.sources[fi].first;
+        auto slash = path.find_last_of("/\\");
+        string_view base = slash == string_view::npos ? path : path.substr(slash + 1);
+        if (base.size() > 6 && base.substr(base.size() - 6) == ".goose")
+            base = base.substr(0, base.size() - 6);
+        if (base == stem) out.push_back(sf);
+    }
+    return out;
+}
+
+// Whether the source file (or `GOOSE_COMPAT=upstream`) opts into `#compat upstream`.
+static inline bool IsCompatUpstreamFile(const Ast &ast, int fileidx) {
+    if (auto env = getenv("GOOSE_COMPAT"); env && string_view(env) == "upstream") return true;
+    if (fileidx < 0 || fileidx >= (int)ast.sources.size() || !ast.sources[fileidx].second) return false;
+    string_view src = *ast.sources[fileidx].second;
+    if (src.size() > 512) src = src.substr(0, 512);
+    size_t pos = 0;
+    while (pos < src.size()) {
+        size_t nl = src.find('\n', pos);
+        string_view ln = nl == string_view::npos ? src.substr(pos) : src.substr(pos, nl - pos);
+        while (!ln.empty() && (ln.front() == ' ' || ln.front() == '\t' || ln.front() == '\r'))
+            ln.remove_prefix(1);
+        if (ln.size() >= 2 && ln[0] == '/' && ln[1] == '/') {
+            ln.remove_prefix(2);
+            while (!ln.empty() && (ln.front() == ' ' || ln.front() == '\t')) ln.remove_prefix(1);
+        }
+        if (ln.size() >= 16 && ln.substr(0, 16) == "#compat upstream") {
+            if (ln.size() == 16 || ln[16] == ' ' || ln[16] == '\t' || ln[16] == '\r' || ln[16] == ';')
+                return true;
+        }
+        if (nl == string_view::npos) break;
+        pos = nl + 1;
+    }
+    return false;
+}
+
 GOOSE_IMPL Val TypeCheck::CheckNamedCall(Call *c, Ident *id, TypeExpr *expected) {
     if (!id->expansionerror.empty()) Error(id, string(id->expansionerror));
     // A variable in scope hides the functions of its name (§11.1). A global
@@ -113,6 +171,7 @@ GOOSE_IMPL Val TypeCheck::CheckNamedCall(Call *c, Ident *id, TypeExpr *expected)
     if (cands.empty()) {
         DefaultScopeName(id->name, c, false);
         cands = ast.LookupFunctions(id->name, id->ns);
+        if (cands.empty()) cands = LookupGlobalStdlibFns(ast, id->name);
     }
     // The builtins are global: `::f` reaches one past a namespaced f, and
     // `ns::f` never names one.
@@ -251,7 +310,7 @@ GOOSE_IMPL Val TypeCheck::CheckUfcsCall(Call *c, Dot *d, TypeExpr *expected) {
     {
         PathScope ps(*this, d->obj);
         Discovering discovering(*this, c);
-        ov = CheckV(d->obj, nullptr, bd && (bd->flags & BF_MEMBER));
+        ov = CheckV(d->obj, nullptr, true);
     }
     d->obj->exprtype = ov.type;
     auto rt = ov.type;
@@ -301,6 +360,7 @@ GOOSE_IMPL Val TypeCheck::CheckUfcsCall(Call *c, Dot *d, TypeExpr *expected) {
     }
     if (!cands.empty())
         return ResolveCall(c, cands, env, d->name, &ov, d->obj, entry, nullptr, expected);
+    if (!bd || !(bd->flags & BF_MEMBER)) RequireComplete(ov.type, d->obj->line);
     // A member builtin taking any receiver (bytes_of) takes it as checked;
     // any other checks it as its first argument, from where the call began.
     if (bd && !(bd->flags & BF_MEMBER)) RewindFlow(entry);
@@ -415,9 +475,40 @@ GOOSE_IMPL Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpe
     ArgMarks premarks;
     argnodes.reserve(c->args.size() + 1);
     argvals.reserve(c->args.size() + 1);
+    // Complete a `PendingArray` (`var b = []`) from user function candidates when all
+    // arity-matching non-generic overloads agree on a growable array parameter element type.
+    auto complete_pending_from_cands = [&](Val &v, size_t pos, Node *at) {
+        if (!IsPendingArray(v.type)) return;
+        size_t total_args = (prenode ? 1 : 0) + c->args.size();
+        TypeExpr *agreed = nullptr;
+        bool ok = true;
+        for (auto sf : cands) {
+            if (sf->brokensig) { ok = false; break; }
+            size_t req = 0;
+            for (auto &p : sf->params) if (!p.defaultval) req++;
+            if (total_args < req || total_args > sf->params.size() || pos >= sf->params.size())
+                continue;
+            auto raw = sf->params[pos].type;
+            if (!raw || HasGenerics(raw)) { ok = false; break; }
+            auto lt = LoadType(Subst(raw));
+            if (lt->kind == TY_REF) lt = lt->ref->sub;
+            if (lt->kind != TY_ARRAY || lt->arr->akind != A_GROW || lt->arr->sub->kind == TY_VOID) {
+                ok = false;
+                break;
+            }
+            if (!agreed) agreed = lt->arr->sub;
+            else if (!TypeEq(agreed, lt->arr->sub)) { ok = false; break; }
+        }
+        if (ok && agreed) CompletePending(v.type, agreed, at->line);
+        else RequireComplete(v.type, at->line);
+    };
     if (prenode) {
         if (IsBranchConstruct(prenode)) premarks.push_back({ 0, entry });
         auto v = *preval;
+        if (IsPendingArray(v.type)) {
+            if (nomatch) { *nomatch = true; return Val {}; }
+            complete_pending_from_cands(v, 0, prenode);
+        }
         RefArg(prenode, v);
         argnodes.push_back(prenode);
         argvals.push_back(std::move(v));
@@ -426,13 +517,18 @@ GOOSE_IMPL Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpe
         Discovering discovering(*this, c);
         auto param_hint = [&](size_t pos, Node *a) -> TypeExpr * {
             bool want_str = Is<StrInterp>(a) != nullptr;
-            bool want_enum = Is<Ident>(a) != nullptr || Is<StructLit>(a) != nullptr;
+            bool want_struct = false;
+            if (auto sl = Is<StructLit>(a); sl && !sl->type) want_struct = true;
+            bool want_enum = (Is<Ident>(a) != nullptr) || (Is<StructLit>(a) != nullptr && !want_struct);
+            bool want_arr = false;
+            if (auto al = Is<ArrayLit>(a); al && ((al->elems.empty() && !al->fillval) || al->capexpr))
+                want_arr = true;
             bool want_todo = false;
             if (auto tc = Is<Call>(a); tc && tc->args.empty() && tc->tyargs.empty() && !tc->trailing) {
                 if (auto tid = Is<Ident>(tc->callee); tid && (tid->ns.empty() || tid->ns == "std") && tid->name == "todo")
                     want_todo = true;
             }
-            if (!want_str && !want_enum && !want_todo) return nullptr;
+            if (!want_str && !want_enum && !want_struct && !want_arr && !want_todo) return nullptr;
             size_t total_args = (prenode ? 1 : 0) + c->args.size();
             TypeExpr *found = nullptr;
             for (auto sf : cands) {
@@ -452,6 +548,12 @@ GOOSE_IMPL Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpe
                                  (lt->kind == TY_ARRAY && IsU8(lt->arr->sub)))) {
                     if (!found) found = pt;
                     else if (!TypeEq(LoadType(found), lt)) return nullptr;
+                } else if (want_struct && lt->kind == TY_STRUCT) {
+                    if (!found) found = lt;
+                    else if (!TypeEq(found, lt)) return nullptr;
+                } else if (want_arr && (lt->kind == TY_ARRAY || (lt->kind == TY_SLICE && lt->lq))) {
+                    if (!found) found = lt;
+                    else if (!TypeEq(found, lt)) return nullptr;
                 } else if (want_enum && lt->kind == TY_ENUM) {
                     if (!found) found = lt;
                     else if (!TypeEq(found, lt)) return nullptr;
@@ -466,14 +568,14 @@ GOOSE_IMPL Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpe
             Val v;
             {
                 PathScope ps(*this, a);
-                v = CheckV(a, param_hint(argnodes.size(), a), nomatch != nullptr);
+                v = CheckV(a, param_hint(argnodes.size(), a), true);
             }
-            // A pending array (`var out = []`) is completed by the builtin
-            // sharing this name (push, append, alloc_index, alloc_ref,
-            // format), never by user code.
-            if (nomatch && IsPendingArray(v.type)) {
-                *nomatch = true;
-                return Val {};
+            if (IsPendingArray(v.type)) {
+                if (nomatch) {
+                    *nomatch = true;
+                    return Val {};
+                }
+                complete_pending_from_cands(v, argnodes.size(), a);
             }
             RefArg(a, v);
             argnodes.push_back(a);
@@ -4314,11 +4416,38 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
                     }
                     tail = spec->body->tail;
                     if (reachable) {
-                        if (tv.type->kind == TY_VOID) {
+                        vector<Val> vals;
+                        if (auto call = Is<Call>(tail); call && call->rettypes.size() > 1) {
+                            vals = lastcallrets;  // Forward multi-value call tail (`54A-SYNTAX-V2-CORE` p05).
+                            if (spec->retsknown && vals.size() == spec->rets.size()) {
+                                for (size_t i = 0; i < vals.size(); i++) {
+                                    auto rt = spec->rets[i];
+                                    if (HoldsLinear(vals[i].type) && !HoldsLinear(rt))
+                                        Error(tail, cat("returning a linear value of type ",
+                                                        TypeStr(vals[i].type), " as non-linear ",
+                                                        TypeStr(rt), " would drop it (§5.5)"));
+                                    RequireCopyable(vals[i], tail, rt);
+                                    if (!KeepsRef(vals[i], rt)) {
+                                        vals[i] = DecayRef(vals[i]);
+                                        NoRelRefCopy(tail, rt, i);
+                                    }
+                                    MustFit(vals[i], tail, rt);
+                                }
+                            }
+                            if (!vals.empty() && HoldsLinear(vals[0].type))
+                                ConsumeLinear(tail, vals[0].pointee);
+                        } else if (tv.type->kind == TY_VOID) {
                             if (spec->retsknown && !spec->rets.empty())
                                 Error(tail, cat("function ", sf->name, " must return value(s)"));
                         } else {
-                            vector<Val> vals = { tv };
+                            vals.push_back(tv);
+                        }
+                        if (!vals.empty()) {
+                            for (size_t i = 0; i < vals.size(); i++) {
+                                auto rt = spec->retsknown && i < spec->rets.size()
+                                              ? spec->rets[i] : vals[i].type;
+                                DeferShrinksAtExit(tail, vals[i], rt, frames[fi].scopebase, "return");
+                            }
                             RecordReturn(spec, vals, tail);
                             // The tail is the body's return: its exit.
                             RequireLinearConsumed(frames[fi].varbase, tail,
@@ -4795,6 +4924,52 @@ GOOSE_IMPL void TypeCheck::CheckReturn(Return *r) {
         if (!named) Error(r, "return outside of a function");
         tf = FrameOfSpec(named);
         if (tf < 0) Error(r, "cannot resolve the enclosing function of this value");
+        // G0028: bare `return` inside a closure exits the enclosing named function (§7.6).
+        // Emit a non-blocking warning with a machine-applicable `return ... from <fn>` ActionFix
+        // (suppressed under `#compat upstream`, and skipping synthetic `?` TRY_PROP returns).
+        if (!quiet && frames[tf].sf && r->end.line > 0 &&
+            !IsCompatUpstreamFile(ast, r->line.fileidx) &&
+            !StdlibLocation(LocOf(r))) {
+            auto rloc = LocOf(r);
+            bool is_source_return = false;
+            int ins_c = rloc.endcol;
+            if (rloc.fileidx >= 0 && rloc.fileidx < (int)ast.sources.size() &&
+                ast.sources[rloc.fileidx].second &&
+                rloc.line > 0 && rloc.col > 0 && rloc.endline > 0 && rloc.endcol > 0) {
+                string_view src = *ast.sources[rloc.fileidx].second;
+                int cur_l = 1, cur_c = 1;
+                size_t start_off = src.size(), end_off = 0;
+                for (size_t off = 0; off < src.size(); off++) {
+                    if (cur_l == rloc.line && cur_c == rloc.col) start_off = off;
+                    if (cur_l == rloc.endline && cur_c == rloc.endcol) { end_off = off; break; }
+                    if (src[off] == '\n') { cur_l++; cur_c = 1; } else { cur_c++; }
+                }
+                if (end_off == 0 && cur_l == rloc.endline && cur_c == rloc.endcol) end_off = src.size();
+                if (start_off + 6 <= src.size() && src.substr(start_off, 6) == "return" &&
+                    (start_off + 6 == src.size() ||
+                     (!isalnum((unsigned char)src[start_off + 6]) && src[start_off + 6] != '_'))) {
+                    is_source_return = true;
+                    if (end_off > 0 && end_off <= src.size() && src[end_off - 1] == ';' && ins_c > 1)
+                        ins_c--;
+                }
+            }
+            if (is_source_return) {
+                Warning w;
+                w.diag.where = rloc;
+                w.diag.code = "G0028";
+                auto fn_name = frames[tf].sf->name;
+                w.diag.message = cat("G0028: bare `return` inside a closure exits enclosing function `",
+                                     fn_name, "`; write `return ... from ", fn_name,
+                                     "` to make non-local return explicit");
+                DiagLoc ins = { rloc.fileidx, rloc.endline, ins_c, rloc.endline, ins_c };
+                w.diag.fixes.push_back({ "compiles",
+                                         cat("make non-local return explicit (`from ", fn_name, "`)"),
+                                         ins, cat(" from ", fn_name) });
+                w.at = r->Origin();
+                if (WarningsHeld()) cur.pendingwarnings.push_back(std::move(w));
+                else PrintWarning(w);
+            }
+        }
     } else {
         tf = (int)frames.size() - 1;
         if (!frames[tf].sf) Error(r, "return outside of a function");
@@ -4849,6 +5024,10 @@ GOOSE_IMPL void TypeCheck::CheckReturn(Return *r) {
                 if (tspec->retsknown && vals.size() == tspec->rets.size()) {
                     for (size_t i = 0; i < vals.size(); i++) {
                         auto rt = tspec->rets[i];
+                        if (HoldsLinear(vals[i].type) && !HoldsLinear(rt))
+                            Error(r->vals[0], cat("returning a linear value of type ",
+                                                  TypeStr(vals[i].type), " as non-linear ",
+                                                  TypeStr(rt), " would drop it (§5.5)"));
                         RequireCopyable(vals[i], r->vals[0], rt);
                         // A decayed reference result is a copy of its
                         // pointee (NoRelRefCopy), as a binding's is.
