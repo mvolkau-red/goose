@@ -170,6 +170,83 @@ pure fn decode_schedule(x: const f64[:]) -> TuneSchedule {
     };
 }
 
+// Inverse of `decode_schedule` so RFF/opt_tell attribute QD/GEPA-overridden costs to the true coordinates.
+fn encode_schedule(sc: TuneSchedule, x: f64[:]) {
+    if x.len < 4 { return; }
+    x[0] = if sc.unroll <= 1 { 0.125 } else if sc.unroll <= 2 { 0.375 } else if sc.unroll <= 4 { 0.625 } else { 0.875 };
+    x[1] = if sc.tile_bytes <= 128 { 0.165 } else if sc.tile_bytes <= 256 { 0.495 } else { 0.835 };
+    x[2] = if sc.lto_thin { 0.75 } else { 0.25 };
+    x[3] = if sc.branchless { 0.75 } else { 0.25 };
+}
+
+fn format_sched_key(sc: TuneSchedule, out: u8[>..]&) {
+    out.clear();
+    format(out, sc.unroll, ":", sc.tile_bytes, ":", if sc.lto_thin { 1 } else { 0 }, ":", if sc.branchless { 1 } else { 0 });
+}
+
+pure fn sched_eq(a: TuneSchedule, b: TuneSchedule) -> bool {
+    return a.unroll == b.unroll && a.tile_bytes == b.tile_bytes &&
+           a.lto_thin == b.lto_thin && a.branchless == b.branchless;
+}
+
+// Unified QD MAP-Elites parent-sampling + GEPA proposal helper (`54A-UNCHOKE`):
+// guarantees crossover actually fires on QD parents and applies a deterministic single-knob mutation
+// if the proposal duplicates `qsc` or hits `tabu`, keeping `cand_x` synchronized with the returned schedule.
+fn propose_sched_with_qd(qd: gfork_opt::QdArchive&, qd_g: const csr::CsrBytes&,
+                         f1_scheds: const TuneSchedule[:], tabu: const gfork_opt::TabuSet&,
+                         last_blame: u32, step: i64, cand_x: f64[:],
+                         qd_sampled: i64&) -> TuneSchedule {
+    var sc = decode_schedule(cand_x);
+    var overridden = false;
+    if qd.total_adds >= 2 && (step & 3) == 3 {
+        let qgid = gfork_opt::qd_sample_parent(qd, 0);
+        if qgid >= 0 {
+            let qsc, qok = parse_sched_key(csr::csr_get(qd_g, qgid));
+            if qok {
+                let pb = if f1_scheds.len > 0 { f1_scheds[f1_scheds.len - 1] } else { qsc };
+                // Pass step=0 so GEPA's `((step >> 1) & 3) == 0` crossover actually runs on QD parents!
+                var cand = gepa_propose_from_blame(qsc, pb, last_blame, 0);
+                var ckey: u8[>..] = [];
+                format_sched_key(cand, ckey);
+                if sched_eq(cand, qsc) || gfork_opt::tabu_has(tabu, ckey[..]) {
+                    let base_c = cand;
+                    for m in 0..4 {
+                        var trial = base_c;
+                        let mode = ((step >> 2) + m) & 3;
+                        if mode == 0 {
+                            trial.branchless = !trial.branchless;
+                        } else if mode == 1 {
+                            trial.unroll = if trial.unroll == 1 { 2 } else if trial.unroll == 2 { 4 } else if trial.unroll == 4 { 8 } else { 1 };
+                        } else if mode == 2 {
+                            trial.tile_bytes = if trial.tile_bytes <= 128 { 256 } else if trial.tile_bytes <= 256 { 512 } else { 128 };
+                        } else {
+                            trial.lto_thin = !trial.lto_thin;
+                        }
+                        format_sched_key(trial, ckey);
+                        if !sched_eq(trial, qsc) && !gfork_opt::tabu_has(tabu, ckey[..]) {
+                            cand = trial;
+                            break;
+                        }
+                    }
+                }
+                format_sched_key(cand, ckey);
+                if !sched_eq(cand, qsc) && !gfork_opt::tabu_has(tabu, ckey[..]) {
+                    sc = cand;
+                    qd_sampled += 1;
+                    overridden = true;
+                }
+            }
+        }
+    } else if f1_scheds.len >= 2 && (step & 1) == 1 {
+        let pa = f1_scheds[f1_scheds.len - 1];
+        let pb = f1_scheds[f1_scheds.len - 2];
+        sc = gepa_propose_from_blame(pa, pb, last_blame, step);
+        overridden = true;
+    }
+    if overridden { encode_schedule(sc, cand_x); }
+    return sc;
+}
+
 // Reference + scheduled kernel pair for `--demo` offline autotuning & bit-exact differential proof!
 pure fn demo_ref_kernel(data: const u32[:], thresh: u32) -> u64 {
     var acc: u64 = 0;
@@ -868,6 +945,215 @@ fn bcb_demo_confirm(data: const u32[:], thresh: u32, sc: TuneSchedule, max_drift
     return false;
 }
 
+// `54A-UNCHOKE`: Decode `u:tile:lto:br` genome keys sampled from `QdArchive` (fail-closed on malformed keys).
+pure fn parse_sched_key(skey: const u8[:]) -> TuneSchedule, bool {
+    var out = TuneSchedule {};
+    if skey.len < 7 || skey.len > 48 { return out, false; }
+    var parts: i64[4] = [0; 4];
+    var pi: i64 = 0;
+    var acc: i64 = 0;
+    var has_dig = false;
+    for b in skey {
+        if b == ':' {
+            if !has_dig || pi >= 3 { return out, false; }
+            parts[pi] = acc;
+            pi += 1;
+            acc = 0;
+            has_dig = false;
+            continue;
+        }
+        if b < '0' || b > '9' || acc > 1000000 { return out, false; }
+        acc = acc * 10 + (b - '0');
+        has_dig = true;
+    }
+    if pi != 3 || !has_dig { return out, false; }
+    parts[3] = acc;
+    let u = parts[0];
+    let tb = parts[1];
+    if (u != 1 && u != 2 && u != 4 && u != 8) || tb < 32 || tb > 65536 { return out, false; }
+    if (parts[2] != 0 && parts[2] != 1) || (parts[3] != 0 && parts[3] != 1) { return out, false; }
+    out.unroll = u;
+    out.tile_bytes = tb;
+    out.lto_thin = parts[2] == 1;
+    out.branchless = parts[3] == 1;
+    return out, true;
+}
+
+const DIAG_KIND_BLINDSPOT:   u8 = 1; // `HOT_PATH_PROOF_BLINDSPOT <sym>`
+const DIAG_KIND_UNSLOP_DEEP: u8 = 2; // `U-Deep-Equiv` / `U-Deep-Witness`
+const DIAG_KIND_MUTANT_SURV: u8 = 3; // `SURVIVED` / `mutant_survived`
+const MAX_DIAG_TARGETS:      i64 = 64;
+
+// Strict `ident(::ident)*` validator (reuses `gfork_evolve::synth_is_id_*`; rejects single/trailing `:` & paths).
+pure fn diag_valid_sym(s: const u8[:]) -> bool {
+    if s.len == 0 || s.len > 128 || !gfork_evolve::synth_is_id_start(s[0]) { return false; }
+    var k: i64 = 1;
+    while k < s.len {
+        let b = s[k];
+        if b == ':' {
+            if k + 2 >= s.len || s[k + 1] != ':' || !gfork_evolve::synth_is_id_start(s[k + 2]) { return false; }
+            k += 3;
+            continue;
+        }
+        if !gfork_evolve::synth_is_id_cont(b) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+// Extracts direct (depth==1) `"key" : "sym"` from JSON object `obj`, ignoring nested sub-objects
+// (`edit_hint`, `findings`) and requiring exact closing `"` (no truncation bypass!).
+pure fn diag_extract_json_str(obj: const u8[:], key: const u8[:]) -> const u8[:] {
+    var pos: i64 = 0;
+    var depth: i64 = 0;
+    let n = obj.len;
+    while pos < n {
+        let c = obj[pos];
+        if c == '{' || c == '[' { depth += 1; pos += 1; continue; }
+        if c == '}' || c == ']' { if depth > 0 { depth -= 1; } pos += 1; continue; }
+        if c != '"' { pos += 1; continue; }
+        let ks = pos + 1;
+        var ke = ks;
+        while ke < n && obj[ke] != '"' {
+            if obj[ke] == '\\' && ke + 1 < n { ke += 2; continue; }
+            ke += 1;
+        }
+        if ke >= n { return obj[0..0]; }
+        if depth == 1 && obj[ks..ke] == key {
+            var p = ke + 1;
+            while p < n && (obj[p] == ' ' || obj[p] == '\t') { p += 1; }
+            if p < n && obj[p] == ':' {
+                p += 1;
+                while p < n && (obj[p] == ' ' || obj[p] == '\t') { p += 1; }
+                if p < n && obj[p] == '"' {
+                    let vs = p + 1;
+                    var ve = vs;
+                    while ve < n && obj[ve] != '"' {
+                        if obj[ve] == '\\' { return obj[0..0]; }
+                        ve += 1;
+                    }
+                    if ve < n { return obj[vs..ve]; }
+                }
+            }
+        }
+        pos = ke + 1;
+    }
+    return obj[0..0];
+}
+
+// Extracts a plain-text whitespace/delimiter-terminated symbol after `prefix` (handles `" on "` in FRICTION logs,
+// and rejects injected tokens like `foo;cmd` or `foo../bar` rather than truncating them!).
+pure fn diag_extract_plain_sym(line: const u8[:], prefix: const u8[:]) -> const u8[:] {
+    let idx = find_bytes(line, prefix);
+    if idx < 0 { return line[0..0]; }
+    var p = idx + prefix.len;
+    while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1; }
+    var s = p;
+    while p < line.len && line[p] != ' ' && line[p] != '\t' && line[p] != ',' && line[p] != ')' && line[p] != '"' {
+        p += 1;
+    }
+    if line[s..p] == "on" && p < line.len && (line[p] == ' ' || line[p] == '\t') {
+        while p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1; }
+        s = p;
+        while p < line.len && line[p] != ' ' && line[p] != '\t' && line[p] != ',' && line[p] != ')' && line[p] != '"' {
+            p += 1;
+        }
+    }
+    return line[s..p];
+}
+
+fn diag_push_target(sym: const u8[:], kind: u8, out_syms: csr::CsrBytes&, out_kinds: u8[>..]&) {
+    if kind != 0 && csr::csr_len(out_syms) < MAX_DIAG_TARGETS &&
+       diag_valid_sym(sym) && csr::csr_find(out_syms, sym) < 0 {
+        let _ = csr::csr_push(out_syms, sym);
+        out_kinds.push(kind);
+    }
+}
+
+fn diag_scan_obj(obj: const u8[:], out_syms: csr::CsrBytes&, out_kinds: u8[>..]&) {
+    if obj.len > 0 && obj[0] == '{' {
+        let sum_v = diag_extract_json_str(obj, "summary");
+        if find_bytes(sum_v, "HOT_PATH_PROOF_BLINDSPOT ") >= 0 {
+            diag_push_target(diag_extract_plain_sym(sum_v, "HOT_PATH_PROOF_BLINDSPOT "), DIAG_KIND_BLINDSPOT, out_syms, out_kinds);
+        }
+        let rule_v = diag_extract_json_str(obj, "rule");
+        let kind_v = diag_extract_json_str(obj, "kind");
+        let stat_v = diag_extract_json_str(obj, "status");
+        if rule_v == "U-Deep-Equiv" || rule_v == "U-Deep-Witness" ||
+           kind_v == "U-Deep-Equiv" || kind_v == "U-Deep-Witness" {
+            diag_push_target(diag_extract_json_str(obj, "fn"), DIAG_KIND_UNSLOP_DEEP, out_syms, out_kinds);
+        }
+        if stat_v == "SURVIVED" || stat_v == "mutant_survived" ||
+           kind_v == "SURVIVED" || kind_v == "mutant_survived" {
+            var sym = diag_extract_json_str(obj, "fn");
+            if sym.len == 0 { sym = diag_extract_json_str(obj, "target"); }
+            diag_push_target(sym, DIAG_KIND_MUTANT_SURV, out_syms, out_kinds);
+        }
+        return;
+    }
+    if find_bytes(obj, "HOT_PATH_PROOF_BLINDSPOT ") >= 0 {
+        diag_push_target(diag_extract_plain_sym(obj, "HOT_PATH_PROOF_BLINDSPOT "), DIAG_KIND_BLINDSPOT, out_syms, out_kinds);
+    }
+    if find_bytes(obj, "U-Deep-Equiv") >= 0 || find_bytes(obj, "U-Deep-Witness") >= 0 {
+        diag_push_target(diag_extract_plain_sym(obj, "fn="), DIAG_KIND_UNSLOP_DEEP, out_syms, out_kinds);
+    }
+    if find_bytes(obj, "SURVIVED") >= 0 || find_bytes(obj, "mutant_survived") >= 0 {
+        diag_push_target(diag_extract_plain_sym(obj, "fn="), DIAG_KIND_MUTANT_SURV, out_syms, out_kinds);
+    }
+}
+
+// Read-only diagnostic ingestion (`54A-UNCHOKE`, 0 `sdlc_verify.goose` edits): extracts deduplicated
+// target symbols from `HOT_PATH_PROOF_BLINDSPOT`, single-line or multi-line `U-Deep-Equiv`/`U-Deep-Witness`
+// JSON arrays (`src/unslop.h` incl. nested `"edit_hint":{...}`!), and `SURVIVED` mutant logs.
+fn parse_diagnostic_targets(raw: const u8[:], out_syms: csr::CsrBytes&, out_kinds: u8[>..]&) -> i64 {
+    csr::csr_clear(out_syms);
+    out_kinds.clear();
+    var pos: i64 = 0;
+    let n = raw.len;
+    while pos < n && csr::csr_len(out_syms) < MAX_DIAG_TARGETS {
+        var eol = pos;
+        while eol < n && raw[eol] != '\n' { eol += 1; }
+        var lend = eol;
+        if lend > pos && raw[lend - 1] == '\r' { lend -= 1; }
+        let line = raw[pos..lend];
+        pos = if eol < n { eol + 1 } else { n };
+        if line.len == 0 { continue; }
+        // Brace-stack scan handles nested objects (e.g. `"edit_hint":{...}` inside `"findings":[{...}]`)!
+        if find_byte(line, '{') >= 0 {
+            var starts: i64[16] = [0; 16];
+            var sp: i64 = 0;
+            var k: i64 = 0;
+            var in_str = false;
+            var scanned_any = false;
+            while k < line.len {
+                let c = line[k];
+                if in_str {
+                    if c == '\\' && k + 1 < line.len { k += 2; continue; }
+                    if c == '"' { in_str = false; }
+                    k += 1;
+                    continue;
+                }
+                if c == '"' { in_str = true; k += 1; continue; }
+                if c == '{' {
+                    if sp < 16 { starts[sp] = k; }
+                    sp += 1;
+                } else if c == '}' && sp > 0 {
+                    sp -= 1;
+                    if sp < 16 {
+                        diag_scan_obj(line[starts[sp]..k + 1], out_syms, out_kinds);
+                        scanned_any = true;
+                    }
+                }
+                k += 1;
+            }
+            if !scanned_any { diag_scan_obj(line, out_syms, out_kinds); }
+        } else {
+            diag_scan_obj(line, out_syms, out_kinds);
+        }
+    }
+    return csr::csr_len(out_syms);
+}
+
 fn run_tune_self_test() -> bool {
     // 1. Core superopt primitives (`QdArchive`, `AnnealState`, NSGA-II/3D-HV, `RffSurrogate`, Helion, TabuSet multiset, B-C-B)
     if !gfork_opt::superopt_self_test() { return false; }
@@ -946,6 +1232,42 @@ fn run_tune_self_test() -> bool {
        canary_cheat || canary_cheat2 || !canary_good1 || !canary_good2 || canary_bad_j {
         return false;
     }
+    // 10. `54A-UNCHOKE`: `parse_sched_key`, `propose_sched_with_qd` tabu/sync, & diagnostic ingestion (incl. nested depth==1 guard)
+    let psc, pok = parse_sched_key("4:256:1:1");
+    if !pok || psc.unroll != 4 || psc.tile_bytes != 256 || !psc.lto_thin || !psc.branchless { return false; }
+    let _, bad1 = parse_sched_key("3:256:0:0");
+    let _, bad2 = parse_sched_key("4:16:0:0");
+    let _, bad3 = parse_sched_key("4:256:2:0");
+    if bad1 || bad2 || bad3 { return false; }
+    var dsyms = csr::CsrBytes {}; var dkinds: u8[>..] = [];
+    let dlog = "HOT_PATH_PROOF_BLINDSPOT on hot_kernel kept_checks=2\r\n{\"schema\":\"gfork.unslop.v1\",\"findings\":[{\"rule\":\"U1\",\"fn\":\"wrong_fn\",\"edit_hint\":{\"kind\":\"U-Deep-Equiv\",\"line\":1}},{\"rule\":\"U-Deep-Equiv\",\"fn\": \"fold_u64\",\"edit_hint\":{\"kind\":\"simplify_dead_op\",\"line\":10,\"end_line\":10}}]}\n{\"status\":\"SURVIVED\",\"target\":\"mix_hash\"}\nHOT_PATH_PROOF_BLINDSPOT foo;rm -rf /\n{\"kind\":\"U-Deep-Witness\",\"fn\":\"bad/sym\"}\n";
+    let dcnt = parse_diagnostic_targets(dlog, dsyms, dkinds);
+    if dcnt != 3 || csr::csr_get(dsyms, 0) != "hot_kernel" || dkinds[0] != DIAG_KIND_BLINDSPOT ||
+       csr::csr_get(dsyms, 1) != "fold_u64" || dkinds[1] != DIAG_KIND_UNSLOP_DEEP ||
+       csr::csr_get(dsyms, 2) != "mix_hash" || dkinds[2] != DIAG_KIND_MUTANT_SURV { return false; }
+    // Verify `propose_sched_with_qd` mutates off tabu crossover & refuses to commit when all 4 neighbors are tabu!
+    var st_qd = gfork_opt::QdArchive {};
+    var st_qdg = csr::CsrBytes {};
+    gfork_opt::qd_init(st_qd, st_qdg, 1, 2, 2, 0.0, 100.0, 0.0, 100.0, 7);
+    let _ = gfork_opt::qd_insert(st_qd, st_qdg, 0, 10.0, 10.0, 10.0, "2:256:0:0");
+    let _ = gfork_opt::qd_insert(st_qd, st_qdg, 0, 90.0, 90.0, 10.0, "2:256:0:0");
+    let st_f1: TuneSchedule[1] = [TuneSchedule { unroll: 2, tile_bytes: 256, lto_thin: false, branchless: false }];
+    var st_tabu = gfork_opt::TabuSet {};
+    gfork_opt::tabu_put(st_tabu, "2:256:0:0");
+    var st_x: f64[4] = [0.1, 0.1, 0.1, 0.1];
+    var st_qs: i64 = 0;
+    let q_mut = propose_sched_with_qd(st_qd, st_qdg, st_f1[..], st_tabu, 0, 3, st_x[..], st_qs);
+    var q_mk: u8[>..] = [];
+    format_sched_key(q_mut, q_mk);
+    if st_qs != 1 || gfork_opt::tabu_has(st_tabu, q_mk[..]) || !sched_eq(decode_schedule(st_x[..]), q_mut) { return false; }
+    // Blacklist all 4 single-knob neighbors of `2:256:0:0` -> must NOT increment `qd_sampled`!
+    gfork_opt::tabu_put(st_tabu, "2:256:0:1");
+    gfork_opt::tabu_put(st_tabu, "4:256:0:0");
+    gfork_opt::tabu_put(st_tabu, "2:512:0:0");
+    gfork_opt::tabu_put(st_tabu, "2:256:1:0");
+    var st_qs2: i64 = 0;
+    let _ = propose_sched_with_qd(st_qd, st_qdg, st_f1[..], st_tabu, 0, 3, st_x[..], st_qs2);
+    if st_qs2 != 0 { return false; }
     return true;
 }
 
@@ -1034,6 +1356,7 @@ fn main() {
     var oracle_cmd: u8[>..] = [];
     var pgo_use_path: u8[>..] = [];
     var fixtures_csv: u8[>..] = [];
+    var blindspots_path: u8[>..] = [];
     var mode_rewrite = false;
     var mode_build = false;
     var mode_thresholds = false;
@@ -1057,7 +1380,7 @@ fn main() {
         let a = av[i];
         let cf = cli::parse_common_flag(a);
         if cf == cli::CommonFlag.Help {
-            print("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --mode=thresholds | --target=<file.goose> --fn=<sym> | --oracle-cmd=<cmd>) [--mode=knobs|rewrite|build|thresholds] [--pgo-use=<prof>] [--fixtures=f1,f2] [--batch-k=1..16] [--max-drift=0.25] [--oracle-timeout-ms=15000] [--lo=16] [--hi=4096] [--out=<profile.goose|.json>] [--budget=8] [--format=text|json|agent|--json]");
+            print("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --mode=thresholds | --from-blindspots=<log> | --target=<file.goose> --fn=<sym> | --oracle-cmd=<cmd>) [--mode=knobs|rewrite|build|thresholds] [--pgo-use=<prof>] [--fixtures=f1,f2] [--batch-k=1..16] [--max-drift=0.25] [--oracle-timeout-ms=15000] [--lo=16] [--hi=4096] [--out=<profile.goose|.json>] [--budget=8] [--format=text|json|agent|--json]");
             return;
         }
         if cf == cli::CommonFlag.SelfTest { self_test = true; i += 1; continue; }
@@ -1078,6 +1401,7 @@ fn main() {
         if starts_with(a, "--out=") { out_path.clear(); out_path.append(a[6..]); i += 1; continue; }
         if starts_with(a, "--oracle-cmd=") { oracle_cmd.clear(); oracle_cmd.append(a[13..]); i += 1; continue; }
         if starts_with(a, "--fixtures=") { fixtures_csv.clear(); fixtures_csv.append(a[11..]); i += 1; continue; }
+        if starts_with(a, "--from-blindspots=") { blindspots_path.clear(); blindspots_path.append(a[18..]); i += 1; continue; }
         if starts_with(a, "--budget=") {
             let v, ok = parse_int(a[9..]);
             if !ok || v < 2 || v > 64 {
@@ -1170,8 +1494,44 @@ fn main() {
         if !ok_rep { exit(1); }
         return;
     }
+    var diag_syms = csr::CsrBytes {};
+    var diag_kinds: u8[>..] = [];
+    if blindspots_path.len > 0 {
+        var diag_raw: u8[>..] = [];
+        if !read_file(blindspots_path[..], diag_raw) || diag_raw.len == 0 {
+            eprint("goose tune: failed to read non-empty --from-blindspots file");
+            exit(2);
+        }
+        let dcnt = parse_diagnostic_targets(diag_raw[..], diag_syms, diag_kinds);
+        if !batch_mode && target.len == 0 && oracle_cmd.len == 0 && !demo && !mode_thresholds {
+            if as_json {
+                var dj: u8[>..] = [];
+                format(dj, "{\"schema\":\"gfork.tune.blindspots.v1\",\"count\":", dcnt, ",\"targets\":[");
+                for di in 0..dcnt {
+                    if di > 0 { dj.push(','); }
+                    format(dj, "{\"fn\":");
+                    json::format_string(dj, csr::csr_get(diag_syms, di));
+                    format(dj, ",\"kind\":", diag_kinds[di] as i64, "}");
+                }
+                dj.append("]}\n");
+                write_stdout(dj[..]);
+            } else {
+                print("goose tune --from-blindspots: ", dcnt, " target(s)");
+                for di in 0..dcnt { print("  [", diag_kinds[di] as i64, "] ", csr::csr_get(diag_syms, di)); }
+            }
+            if dcnt == 0 { exit(1); }
+            return;
+        }
+        if dcnt == 0 {
+            eprint("goose tune: --from-blindspots found 0 valid diagnostic targets (fail-closed)");
+            exit(1);
+        }
+        if fn_sym.len == 0 {
+            fn_sym.append(csr::csr_get(diag_syms, 0));
+        }
+    }
     if !batch_mode && !demo && !mode_thresholds && target.len == 0 && oracle_cmd.len == 0 {
-        eprint("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --mode=thresholds | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite|build|thresholds] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json]");
+        eprint("usage: goose run tools/tune.goose -- (--self-test | --batch | --demo | --mode=thresholds | --from-blindspots=<log> | --target=<file.goose> --fn=<sym>) [--mode=knobs|rewrite|build|thresholds] [--oracle-cmd=<cmd>] [--out=<profile.goose>] [--budget=8] [--format=text|json]");
         exit(2);
     }
     if batch_mode {
@@ -1543,6 +1903,7 @@ fn main() {
     var rff_screened: i64 = 0;
     var cas_hits: i64 = 0;
     var batch_calls: i64 = 0;
+    var qd_sampled: i64 = 0;
     var cas_dir_eval: u8[>..] = [];
     cas::discover_base_dir(if target.len > 0 { target[..] } else { "." }, cas_dir_eval);
     var host_fp: u8[>..] = [];
@@ -1578,15 +1939,10 @@ fn main() {
             pend_sc.clear(); pend_x.clear();
             while pend_sc.len < batch_k && step < budget {
                 gfork_opt::opt_ask(opt_h, cand_x[..]);
-                var sc = decode_schedule(cand_x[..]);
-                if f1_scheds.len >= 2 && (step & 1) == 1 {
-                    let pa = f1_scheds[f1_scheds.len - 1];
-                    let pb = f1_scheds[f1_scheds.len - 2];
-                    sc = gepa_propose_from_blame(pa, pb, last_blame, step);
-                }
+                let sc = propose_sched_with_qd(qd, qd_g, f1_scheds[..], tabu, last_blame, step, cand_x[..], qd_sampled);
                 step += 1;
                 var skey: u8[>..] = [];
-                format(skey, sc.unroll, ":", sc.tile_bytes, ":", if sc.lto_thin { 1 } else { 0 }, ":", if sc.branchless { 1 } else { 0 });
+                format_sched_key(sc, skey);
                 if step > 2 && gfork_opt::tabu_has(tabu, skey[..]) {
                     pruned_f_minus_1 += 1;
                     continue;
@@ -1682,7 +2038,7 @@ fn main() {
                     if o0 < best_f1_cost { best_f1_cost = o0; }
                     f1_scheds.push(sc); f1_objs.push(o0); f1_objs.push(o1);
                     var skey: u8[>..] = [];
-                    format(skey, sc.unroll, ":", sc.tile_bytes, ":", if sc.lto_thin { 1 } else { 0 }, ":", if sc.branchless { 1 } else { 0 });
+                    format_sched_key(sc, skey);
                     let _ = gfork_opt::qd_insert(qd, qd_g, 0, if hbd { bd0 } else { o0 }, if hbd { bd1 } else { o1 }, o0, skey[..]);
                     var pay_j: u8[>..] = [];
                     pay_j.append("{\"o0\":"); json::format_number(pay_j, o0);
@@ -1702,13 +2058,7 @@ fn main() {
         var cand_x: f64[4] = [0.0; 4];
         for step in 0..budget {
             gfork_opt::opt_ask(opt_h, cand_x[..]);
-            var sc = decode_schedule(cand_x[..]);
-            // CP-199: Live GEPA-Compiler blame-guided Pareto-merge mutation once >= 2 exact parents exist!
-            if f1_scheds.len >= 2 && (step & 1) == 1 {
-                let pa = f1_scheds[f1_scheds.len - 1];
-                let pb = f1_scheds[f1_scheds.len - 2];
-                sc = gepa_propose_from_blame(pa, pb, last_blame, step);
-            }
+            let sc = propose_sched_with_qd(qd, qd_g, f1_scheds[..], tabu, last_blame, step, cand_x[..], qd_sampled);
             // F-1a: Helion analytical L1D/YMM dominance pruner (<1 us!) using probed `host_pol.l1_bytes`!
             if !gfork_opt::helion_prune_tile_ok(sc.tile_bytes, sc.unroll, sc.simd_width, 1, 16, host_pol.l1_bytes) {
                 pruned_f_minus_1 += 1;
@@ -1726,7 +2076,7 @@ fn main() {
             }
             // F-1b: Tabu duplicate suppression (skip exact duplicate schedules when budget > 4)
             var skey: u8[>..] = [];
-            format(skey, sc.unroll, ":", sc.tile_bytes, ":", if sc.lto_thin { 1 } else { 0 }, ":", if sc.branchless { 1 } else { 0 });
+            format_sched_key(sc, skey);
             if step >= 2 && gfork_opt::tabu_has(tabu, skey[..]) {
                 pruned_f_minus_1 += 1;
                 continue;
@@ -1914,6 +2264,7 @@ fn main() {
                ",\"cas_hits\":", cas_hits,
                ",\"batch_calls\":", batch_calls,
                ",\"qd_filled\":", qd.total_adds,
+               ",\"qd_sampled\":", qd_sampled,
                ",\"pareto_hv\":");
         json::format_number(out, pareto_hv);
         out.append(",\"novelty_norm\":");

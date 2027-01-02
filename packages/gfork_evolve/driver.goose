@@ -6,10 +6,12 @@ namespace gfork_evolve;
 
 import math, os, time, proc, blake3, cas, prof, gfork_opt, gfork_search, gfork_search.code_features, smoothe, pattern_rag, synth;
 
-// Stage 48C (`CP-159`): Target-aware anti-golfing policy (`StrictGoose` default vs `ExternalCompact` for JS/WASM).
+// Stage 48C (`CP-159`) + `54A-UNCHOKE`: Target-aware anti-golfing policy (`StrictGoose` default,
+// `ExternalCompact` for JS/WASM, `SteppingStone` for intermediate search candidates before final shrink).
 enum AntiGolfPolicy {
     StrictGoose,
     ExternalCompact,
+    SteppingStone,
 }
 
 // ============================================================================
@@ -123,6 +125,355 @@ pure fn detect_source_shields(code: const u8[:]) -> u32 {
     return mask;
 }
 
+// Helper: returns true if `b` is a valid operator prefix/suffix that disqualifies `=` as a `fn = expr;` body.
+pure fn is_eq_op_prev(b: u8) -> bool {
+    return b == '=' || b == '!' || b == '<' || b == '>' || b == '+' || b == '-' ||
+           b == '*' || b == '/' || b == '%' || b == '&' || b == '|' || b == '^';
+}
+
+// Helper: scans comment-stripped `code` for an expression-bodied function `= expr;` (string/nesting-aware).
+// Returns `(end_idx, ok)` — fail-closed if EOF is reached before `;` or with unbalanced delimiters.
+pure fn scan_expr_body_end(code: const u8[:], start: i64) -> i64, bool {
+    let n = code.len;
+    var ed: i64 = 0;
+    var m = start;
+    while m < n {
+        let cm = code[m];
+        if cm == '"' || cm == '\'' {
+            let end, ok_lit = synth_skip_literal(code, m);
+            if !ok_lit { return m, false; }
+            m = if end > m { end } else { m + 1 };
+            continue;
+        }
+        if cm == '(' || cm == '[' || cm == '{' { ed += 1; }
+        else if cm == ')' || cm == ']' || cm == '}' {
+            if ed == 0 { return m, false; }
+            ed -= 1;
+        } else if ed == 0 && cm == ';' {
+            return m + 1, true;
+        }
+        m += 1;
+    }
+    return m, false;
+}
+
+// Helper: scans brace-balanced `{ ... }` block starting at `bstart` (`code[bstart] == '{'`).
+pure fn scan_brace_block_end(code: const u8[:], bstart: i64) -> i64, bool {
+    let n = code.len;
+    var bd: i64 = 0;
+    var m = bstart;
+    while m < n {
+        let cm = code[m];
+        if cm == '"' || cm == '\'' {
+            let end, ok_lit = synth_skip_literal(code, m);
+            if !ok_lit { return m, false; }
+            m = if end > m { end } else { m + 1 };
+            continue;
+        }
+        if cm == '{' { bd += 1; }
+        else if cm == '}' {
+            bd -= 1;
+            if bd == 0 { return m + 1, true; }
+        }
+        m += 1;
+    }
+    return m, false;
+}
+
+// Helper: skips ASCII whitespace starting at `pos` in `code`.
+pure fn skip_ws(code: const u8[:], pos: i64) -> i64 {
+    var p = pos;
+    while p < code.len && (code[p] == ' ' || code[p] == '\t' || code[p] == '\r' || code[p] == '\n') { p += 1; }
+    return p;
+}
+
+// Helper: fail-closed check — a completed top-level `fn` body `}` can only be followed by EOF,
+// `@`, `#`, `;`, or a non-continuation identifier; operators (`<`, `&`, `=`, etc.), `{`, and
+// continuation keywords (`else`/`requires`/`ensures`/`as`/`in`/`is`) indicate a braced contract expr.
+pure fn brace_followed_by_fn_cont(code: const u8[:], pos: i64) -> bool {
+    let p = skip_ws(code, pos);
+    if p >= code.len { return false; }
+    let c = code[p];
+    if c == '@' || c == '#' || c == ';' { return false; }
+    if synth_is_id_start(c) {
+        var q = p;
+        while q < code.len && synth_is_id_cont(code[q]) { q += 1; }
+        let tok = code[p..q];
+        return synth_bytes_eq(tok, "else") || synth_bytes_eq(tok, "requires") ||
+               synth_bytes_eq(tok, "ensures") || synth_bytes_eq(tok, "as") ||
+               synth_bytes_eq(tok, "in") || synth_bytes_eq(tok, "is");
+    }
+    return true;
+}
+
+// Helper: scans a top-level `fn` signature + body starting right after the identifier name at `j`.
+// Returns `(fn_end, matched_decl, ok)`. `matched_decl=false` means `fn` was a type (not a decl).
+pure fn scan_fn_decl_tail(code: const u8[:], j: i64) -> i64, bool, bool {
+    let n = code.len;
+    var k = skip_ws(code, j);
+    if k < n && code[k] == '<' {
+        var gd: i64 = 0;
+        while k < n {
+            let cg = code[k];
+            if cg == '"' || cg == '\'' {
+                let end, ok_lit = synth_skip_literal(code, k);
+                if !ok_lit { return k, true, false; }
+                k = if end > k { end } else { k + 1 };
+                continue;
+            }
+            if cg == '<' { gd += 1; }
+            else if cg == '>' {
+                gd -= 1;
+                if gd == 0 { k += 1; break; }
+            }
+            k += 1;
+        }
+        if gd != 0 { return k, true, false; }
+        k = skip_ws(code, k);
+    }
+    if k >= n || code[k] != '(' { return j, false, true; }
+    var pdepth: i64 = 0;
+    var bstart: i64 = -1;
+    var is_expr_body = false;
+    var hit_term = false;
+    while k < n {
+        let ck = code[k];
+        if ck == '"' || ck == '\'' {
+            let end, ok_lit = synth_skip_literal(code, k);
+            if !ok_lit { return k, true, false; }
+            k = if end > k { end } else { k + 1 };
+            continue;
+        }
+        if ck == '(' || ck == '[' { pdepth += 1; }
+        else if ck == ')' || ck == ']' { if pdepth > 0 { pdepth -= 1; } }
+        else if pdepth == 0 && ck == '{' { bstart = k; hit_term = true; break; }
+        else if pdepth == 0 && ck == '=' &&
+                (k == 0 || !is_eq_op_prev(code[k - 1])) &&
+                (k + 1 >= n || (code[k + 1] != '=' && code[k + 1] != '>')) {
+            is_expr_body = true;
+            hit_term = true;
+            k += 1;
+            break;
+        } else if pdepth == 0 && ck == ';' {
+            hit_term = true;
+            k += 1;
+            break;
+        }
+        k += 1;
+    }
+    if !hit_term { return k, true, false; }
+    if bstart >= 0 {
+        var cur_b = bstart;
+        for _ in 0..16 {
+            let bend, bok = scan_brace_block_end(code, cur_b);
+            if !bok { return bend, true, false; }
+            if !brace_followed_by_fn_cont(code, bend) { return bend, true, true; }
+            // Braced expression inside `requires`/`ensures` (e.g. `if ... { ... } else { ... }`): advance to next `{`.
+            var nxt = bend;
+            var found_next = false;
+            while nxt < n {
+                let cn = code[nxt];
+                if cn == '"' || cn == '\'' {
+                    let end, ok_lit = synth_skip_literal(code, nxt);
+                    if !ok_lit { return nxt, true, false; }
+                    nxt = if end > nxt { end } else { nxt + 1 };
+                    continue;
+                }
+                if cn == '{' { cur_b = nxt; found_next = true; break; }
+                if cn == ';' { return nxt, true, false; }
+                nxt += 1;
+            }
+            if !found_next { return nxt, true, false; }
+        }
+        return cur_b, true, false;
+    }
+    if is_expr_body {
+        let eend, eok = scan_expr_body_end(code, k);
+        return eend, true, eok;
+    }
+    return k, true, true;
+}
+
+// Function-scoped §8.2 shield detector (`54A-UNCHOKE`): scans comment-stripped `code` for top-level
+// `fn <fn_name>` declarations (incl. `ns::fn`, overloads, `extern { fn ... }`, multi-line `= expr;`,
+// and transitive shields on referenced `struct`/`enum`/`type`/`const`/`var`/`let` & helper `fn` decls!).
+// Fail-closed: if `fn_name` is empty, missing, truncated, non-converged, or braces are unbalanced,
+// returns conservative file-wide `detect_source_shields(code)`.
+pure fn detect_fn_shields(code: const u8[:], fn_name: const u8[:]) -> u32 {
+    if fn_name.len == 0 || code.len == 0 { return detect_source_shields(code); }
+    let n = code.len;
+    var i: i64 = 0;
+    var depth: i64 = 0;
+    var decl_start: i64 = 0;
+    var found = false;
+    var mask: u32 = SHIELD_NONE;
+    var fn_offs: i64[>..] = [];
+    var fn_ends: i64[>..] = [];
+    var ty_name_offs: i64[>..] = [];
+    var ty_name_ends: i64[>..] = [];
+    var ty_offs: i64[>..] = [];
+    var ty_ends: i64[>..] = [];
+    var ty_masks: u32[>..] = [];
+    while i < n {
+        let ch = code[i];
+        if ch == '"' || ch == '\'' {
+            let end, ok_lit = synth_skip_literal(code, i);
+            if !ok_lit { return detect_source_shields(code); }
+            i = if end > i { end } else { i + 1 };
+            continue;
+        }
+        if ch == '{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == '}' {
+            if depth == 0 { return detect_source_shields(code); }
+            depth -= 1;
+            i += 1;
+            if depth == 0 { decl_start = i; }
+            continue;
+        }
+        if ch == ';' && depth == 0 {
+            i += 1;
+            decl_start = i;
+            continue;
+        }
+        if depth == 0 && synth_is_id_start(ch) {
+            let ts = i;
+            while i < n && synth_is_id_cont(code[i]) { i += 1; }
+            let kw = code[ts..i];
+            if synth_bytes_eq(kw, "extern") {
+                var j = skip_ws(code, i);
+                if j < n && code[j] == '"' {
+                    let end, ok_lit = synth_skip_literal(code, j);
+                    if !ok_lit { return detect_source_shields(code); }
+                    j = skip_ws(code, end);
+                }
+                if j < n && code[j] == '{' {
+                    let bend, bok = scan_brace_block_end(code, j);
+                    if !bok { return detect_source_shields(code); }
+                    let blk = code[decl_start..bend];
+                    if src_has_tok(blk, fn_name) {
+                        mask |= SHIELD_ABI | detect_source_shields(blk);
+                        fn_offs.push(decl_start);
+                        fn_ends.push(bend);
+                        found = true;
+                    }
+                    i = bend;
+                    decl_start = bend;
+                }
+                continue;
+            }
+            if synth_bytes_eq(kw, "struct") || synth_bytes_eq(kw, "enum") || synth_bytes_eq(kw, "type") ||
+               synth_bytes_eq(kw, "const") || synth_bytes_eq(kw, "var") || synth_bytes_eq(kw, "let") {
+                let is_val = synth_bytes_eq(kw, "const") || synth_bytes_eq(kw, "var") || synth_bytes_eq(kw, "let");
+                let ns = skip_ws(code, i);
+                var j = ns;
+                while j < n && synth_is_id_cont(code[j]) { j += 1; }
+                if j > ns {
+                    var k = j;
+                    var tend: i64 = -1;
+                    while k < n {
+                        let ck = code[k];
+                        if ck == '"' || ck == '\'' {
+                            let end, ok_lit = synth_skip_literal(code, k);
+                            if !ok_lit { return detect_source_shields(code); }
+                            k = if end > k { end } else { k + 1 };
+                            continue;
+                        }
+                        if ck == '{' {
+                            let bend, bok = scan_brace_block_end(code, k);
+                            if !bok { return detect_source_shields(code); }
+                            if !is_val { tend = bend; break; }
+                            k = bend;
+                            continue;
+                        }
+                        if ck == ';' { tend = k + 1; break; }
+                        k += 1;
+                    }
+                    if tend < 0 || ty_offs.len >= 256 { return detect_source_shields(code); }
+                    ty_name_offs.push(ns);
+                    ty_name_ends.push(j);
+                    ty_offs.push(decl_start);
+                    ty_ends.push(tend);
+                    ty_masks.push(detect_source_shields(code[decl_start..tend]));
+                    i = tend;
+                    decl_start = tend;
+                    continue;
+                }
+                continue;
+            }
+            if synth_bytes_eq(kw, "fn") {
+                let ns = skip_ws(code, i);
+                var j = ns;
+                while j < n && (synth_is_id_cont(code[j]) || code[j] == ':') { j += 1; }
+                if j > ns {
+                    let fn_end, is_decl, ok_fn = scan_fn_decl_tail(code, j);
+                    if !ok_fn { return detect_source_shields(code); }
+                    if is_decl {
+                        let fspan = code[decl_start..fn_end];
+                        if synth_bytes_eq(code[ns..j], fn_name) {
+                            mask |= detect_source_shields(fspan);
+                            fn_offs.push(decl_start);
+                            fn_ends.push(fn_end);
+                            found = true;
+                        } else {
+                            // Record sibling fn for transitive CT/NaN/Boundary call propagation (exclude unrelated ABI!).
+                            if ty_offs.len >= 256 { return detect_source_shields(code); }
+                            ty_name_offs.push(ns);
+                            ty_name_ends.push(j);
+                            ty_offs.push(decl_start);
+                            ty_ends.push(fn_end);
+                            ty_masks.push(detect_source_shields(fspan) & (SHIELD_CT | SHIELD_NAN | SHIELD_BOUNDARY));
+                        }
+                        i = fn_end;
+                        decl_start = fn_end;
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if !found || depth != 0 { return detect_source_shields(code); }
+    // Propagate shields from referenced top-level types/consts/helper fns (fail-closed if >8 hops!).
+    let nt = ty_offs.len;
+    if nt > 0 {
+        var used: bool[>..] = [];
+        used.resize(nt, false);
+        for fi in 0..fn_offs.len {
+            let fspan = code[fn_offs[fi]..fn_ends[fi]];
+            for ti in 0..nt {
+                if !used[ti] && src_has_tok(fspan, code[ty_name_offs[ti]..ty_name_ends[ti]]) {
+                    used[ti] = true;
+                }
+            }
+        }
+        var converged = false;
+        for _ in 0..8 {
+            var changed = false;
+            for ti in 0..nt {
+                if !used[ti] { continue; }
+                let tspan = code[ty_offs[ti]..ty_ends[ti]];
+                for tj in 0..nt {
+                    if !used[tj] && src_has_tok(tspan, code[ty_name_offs[tj]..ty_name_ends[tj]]) {
+                        used[tj] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed { converged = true; break; }
+        }
+        if !converged { return detect_source_shields(code); }
+        for ti in 0..nt {
+            if used[ti] { mask |= ty_masks[ti]; }
+        }
+    }
+    return mask;
+}
+
 fn check_anti_golfing_with(base_src: const u8[:], cand_src: const u8[:],
                            pmu_speedup: f64, policy: AntiGolfPolicy, out: AntiGolfReport&) -> bool {
     out.ok = true;
@@ -231,9 +582,24 @@ fn check_anti_golfing_with(base_src: const u8[:], cand_src: const u8[:],
                 return false;
             }
         },
+        .SteppingStone => {
+            // Intermediate search stepping stones (e.g. SIMD/LUT/unroll before final shrink):
+            // preserve line-density & all contracts/shields, allow short math idents & up to 8x expansion.
+            if max_len > 200 || max_semis >= 5 {
+                out.ok = false;
+                out.reason.append("SteppingStone anti-golfing: excessive line density");
+                return false;
+            }
+            let bloat_base = if b_lines > 4 { b_lines } else { 4 };
+            if !is_finite_f64(pmu_speedup) || pmu_speedup < 0.0 || c_lines > bloat_base * 8 {
+                out.ok = false;
+                out.reason.append("SteppingStone anti-golfing: runaway >8x bloat or invalid speedup");
+                return false;
+            }
+        },
     };
-    // NaN-safe bloat check: `!(pmu_speedup >= 1.15)` rejects NaN!
-    if b_lines >= 4 && c_lines * 10 > b_lines * 25 && !(pmu_speedup >= 1.15) {
+    // NaN-safe bloat check for final policies (`!(pmu_speedup >= 1.15)` rejects NaN!).
+    if policy != AntiGolfPolicy.SteppingStone && b_lines >= 4 && c_lines * 10 > b_lines * 25 && !(pmu_speedup >= 1.15) {
         out.ok = false;
         out.reason.append("Law-2 anti-golfing: excessive bloat without >=1.15x PMU win");
         return false;
@@ -865,10 +1231,10 @@ fn optimize(file: const u8[:], fn_name: const u8[:], cand_src: const u8[:],
     let est_gain, _ = statewalk_dp_select(seeds[..], cfg.reg_budget, chosen);
     res.seeds_selected = chosen.len;
 
-    // 3. Query Tier-B Pattern-RAG (`tenant=1`, zero-neural `<0.25 ms`) with target's §8.2 shields enforced!
+    // 3. Query Tier-B Pattern-RAG (`tenant=1`, zero-neural `<0.25 ms`) with fn-scoped §8.2 shields enforced!
     var base_code_sh: u8[>..] = [];
     strip_comments(base_src[..], base_code_sh);
-    let target_shield = detect_source_shields(base_code_sh[..]);
+    let target_shield = detect_fn_shields(base_code_sh[..], fn_name);
     var hits: gfork_search::SearchHit[>..] = [];
     if rag.initialized {
         let _ = rag_query_top3(rag, s_idx, s_lex, TENANT_CLASS_A_SLOP, target_shield, prof::BottleneckClass.Compute, false, base_src[..], hits);
