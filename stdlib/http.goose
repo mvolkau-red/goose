@@ -207,11 +207,29 @@ pure fn has_cr_or_lf(s: const u8[:]) -> bool {
     return false;
 }
 
-const MAX_CHUNK_TRAILERS: i64 = 64;
+const MAX_CHUNK_TRAILERS:     i64 = 64;
+const MAX_CHUNK_SIZE_LINE:    i64 = 128;  // 54A-LINEAR-PARSER: pre-CRLF cap kills O(N^2) no-CRLF drip DoS
+const MAX_CHUNK_TRAILER_LINE: i64 = 8192;
+
+const CHUNK_ST_SIZE:      u8 = 0;
+const CHUNK_ST_DATA:      u8 = 1;
+const CHUNK_ST_DATA_CRLF: u8 = 2;
+const CHUNK_ST_TRAILERS:  u8 = 3;
+const CHUNK_ST_DONE:      u8 = 4;
+
+// Incremental O(N) RFC 9112 §7.1 chunked transfer state (copyable POD; 0 heap allocs).
+struct ChunkedState {
+    phase:     u8   = CHUNK_ST_SIZE,
+    rem:       i64  = 0,
+    n_trail:   i64  = 0,
+    total_out: i64  = 0,
+    hdr_len:   i64  = 0,
+    active:    bool = false,
+}
 
 // RFC 9112 §7.1 chunk-size line parser. When `strict_req == true`, rejects chunk extensions (`;`) too.
 pure fn parse_chunk_size_line(line: const u8[:], strict_req: bool = false) -> i64, bool {
-    if line.len == 0 || has_cr_or_lf(line) { return 0, false; }
+    if line.len == 0 || line.len > MAX_CHUNK_SIZE_LINE || has_cr_or_lf(line) { return 0, false; }
     let semi = find_byte(line, ';');
     if semi >= 0 && strict_req { return 0, false; }
     let sz_raw = if semi >= 0 { line[..semi] } else { line };
@@ -232,61 +250,109 @@ pure fn parse_chunk_size_line(line: const u8[:], strict_req: bool = false) -> i6
 }
 
 pure fn valid_trailer_line(line: const u8[:]) -> bool {
-    if line.len == 0 || line[0] == ' ' || line[0] == '\t' || has_cr_or_lf(line) { return false; }
+    if line.len == 0 || line.len > MAX_CHUNK_TRAILER_LINE || line[0] == ' ' || line[0] == '\t' || has_cr_or_lf(line) {
+        return false;
+    }
     let col = search::scan_fast(search::LUT_HTTP_TCHAR, line);
     if col <= 0 || col >= line.len || line[col] != ':' { return false; }
     return valid_http_field_val(line[col + 1..]);
 }
 
-// Shared RFC 9112 §7.1 chunked transfer decoder (used by both `http::parse_request` cold path and `http_client`).
+// Incremental O(N) RFC 9112 §7.1 chunked decoder: appends ONLY newly decoded payload bytes to `out`
+// (never clears `out`!), caps pre-CRLF chunk-size lines at `<= 128 B` and trailers at `<= 8192 B`.
+// Returns `(consumed_bytes, complete, err_code)`.
+fn decode_chunked_advance(st: ChunkedState&, raw: const u8[:], max_bytes: i64, out: u8[>..]&,
+                          strict_req: bool = false) -> i64, bool, i64 {
+    var p: i64 = 0;
+    loop {
+        if st.phase == CHUNK_ST_DONE { return p, true, 0; }
+        if st.phase == CHUNK_ST_SIZE {
+            let rem_raw = raw.len - p;
+            let scan_lim = if rem_raw > MAX_CHUNK_SIZE_LINE + 2 { p + MAX_CHUNK_SIZE_LINE + 2 } else { raw.len };
+            let rel_crlf = find_crlf_fast(raw[p..scan_lim]);
+            if rel_crlf < 0 {
+                if rem_raw > MAX_CHUNK_SIZE_LINE + 1 ||
+                   (rem_raw == MAX_CHUNK_SIZE_LINE + 1 && raw[raw.len - 1] != '\r') {
+                    return p, false, PARSE_ERR_BAD_REQ;
+                }
+                let chk_end = if raw.len > p && scan_lim == raw.len && raw[raw.len - 1] == '\r' { scan_lim - 1 } else { scan_lim };
+                if has_cr_or_lf(raw[p..chk_end]) { return p, false, PARSE_ERR_BAD_REQ; }
+                return p, false, 0;
+            }
+            if rel_crlf > MAX_CHUNK_SIZE_LINE { return p, false, PARSE_ERR_BAD_REQ; }
+            let sz, ok_sz = parse_chunk_size_line(raw[p..p + rel_crlf], strict_req);
+            if !ok_sz { return p, false, PARSE_ERR_BAD_REQ; }
+            p += rel_crlf + 2;
+            if sz == 0 {
+                st.phase = CHUNK_ST_TRAILERS;
+                continue;
+            }
+            if sz > max_bytes || st.total_out > max_bytes - sz {
+                return p, false, PARSE_ERR_TOO_LARGE_BODY;
+            }
+            st.rem = sz;
+            st.phase = CHUNK_ST_DATA;
+        }
+        if st.phase == CHUNK_ST_DATA {
+            let avail = raw.len - p;
+            if avail <= 0 { return p, false, 0; }
+            let take = if avail < st.rem { avail } else { st.rem };
+            out.append(raw[p..p + take]);
+            p += take;
+            st.rem -= take;
+            st.total_out += take;
+            if st.rem > 0 { return p, false, 0; }
+            st.phase = CHUNK_ST_DATA_CRLF;
+        }
+        if st.phase == CHUNK_ST_DATA_CRLF {
+            if raw.len - p < 2 {
+                if raw.len - p == 1 && raw[p] != '\r' { return p, false, PARSE_ERR_BAD_REQ; }
+                return p, false, 0;
+            }
+            if raw[p] != '\r' || raw[p + 1] != '\n' { return p, false, PARSE_ERR_BAD_REQ; }
+            p += 2;
+            st.phase = CHUNK_ST_SIZE;
+            continue;
+        }
+        // `CHUNK_ST_TRAILERS`
+        if p >= raw.len { return p, false, 0; }
+        if p + 1 < raw.len && raw[p] == '\r' && raw[p + 1] == '\n' {
+            st.phase = CHUNK_ST_DONE;
+            return p + 2, true, 0;
+        }
+        if strict_req {
+            if p + 1 == raw.len && raw[p] == '\r' { return p, false, 0; }
+            return p, false, PARSE_ERR_BAD_REQ;
+        }
+        let rem_t = raw.len - p;
+        let t_lim = if rem_t > MAX_CHUNK_TRAILER_LINE + 2 { p + MAX_CHUNK_TRAILER_LINE + 2 } else { raw.len };
+        let t_rel = find_crlf_fast(raw[p..t_lim]);
+        if t_rel < 0 {
+            if rem_t > MAX_CHUNK_TRAILER_LINE + 1 ||
+               (rem_t == MAX_CHUNK_TRAILER_LINE + 1 && raw[raw.len - 1] != '\r') {
+                return p, false, PARSE_ERR_BAD_REQ;
+            }
+            let chk_t = if raw.len > p && t_lim == raw.len && raw[raw.len - 1] == '\r' { t_lim - 1 } else { t_lim };
+            if has_cr_or_lf(raw[p..chk_t]) { return p, false, PARSE_ERR_BAD_REQ; }
+            return p, false, 0;
+        }
+        if t_rel > MAX_CHUNK_TRAILER_LINE { return p, false, PARSE_ERR_BAD_REQ; }
+        st.n_trail += 1;
+        if st.n_trail > MAX_CHUNK_TRAILERS || !valid_trailer_line(raw[p..p + t_rel]) {
+            return p, false, PARSE_ERR_BAD_REQ;
+        }
+        p += t_rel + 2;
+    }
+}
+
+// Shared RFC 9112 §7.1 one-shot chunked transfer decoder (delegates to `decode_chunked_advance`).
 // Returns `(consumed_bytes, complete, err_code)`: `err_code == 0` ok (`complete == false` means need more bytes),
-// `PARSE_ERR_BAD_REQ` (-400) on malformed chunk/ext/trailer/bare-LF, `PARSE_ERR_TOO_LARGE_BODY` (-413) on > `max_bytes`.
+// `PARSE_ERR_BAD_REQ` (-400) on malformed chunk/ext/trailer/bare-LF/>128B size line, `PARSE_ERR_TOO_LARGE_BODY` (-413) on > `max_bytes`.
 fn decode_chunked_consumed(raw: const u8[:], max_bytes: i64, out: u8[>..]&,
                            strict_req: bool = false) -> i64, bool, i64 {
     out.clear();
-    var p: i64 = 0;
-    loop {
-        let rel_crlf = find_crlf_fast(raw[p..]);
-        if rel_crlf < 0 {
-            if has_cr_or_lf(raw[p..]) && (raw.len == 0 || raw[raw.len - 1] != '\r' || find_byte(raw[p..], '\n') >= 0) {
-                return p, false, PARSE_ERR_BAD_REQ;
-            }
-            return p, false, 0;
-        }
-        let e = p + rel_crlf;
-        let sz, ok_sz = parse_chunk_size_line(raw[p..e], strict_req);
-        if !ok_sz { return p, false, PARSE_ERR_BAD_REQ; }
-        p = e + 2;
-        if sz == 0 {
-            var n_trail: i64 = 0;
-            loop {
-                if p >= raw.len { return p, false, 0; }
-                if p + 1 < raw.len && raw[p] == '\r' && raw[p + 1] == '\n' { return p + 2, true, 0; }
-                if strict_req {
-                    if p + 1 == raw.len && raw[p] == '\r' { return p, false, 0; }
-                    return p, false, PARSE_ERR_BAD_REQ; // hard-reject trailers on inbound requests
-                }
-                let t_rel = find_crlf_fast(raw[p..]);
-                if t_rel < 0 {
-                    if has_cr_or_lf(raw[p..]) && (raw[raw.len - 1] != '\r' || find_byte(raw[p..], '\n') >= 0) {
-                        return p, false, PARSE_ERR_BAD_REQ;
-                    }
-                    return p, false, 0;
-                }
-                n_trail += 1;
-                if n_trail > MAX_CHUNK_TRAILERS || !valid_trailer_line(raw[p..p + t_rel]) {
-                    return p, false, PARSE_ERR_BAD_REQ;
-                }
-                p += t_rel + 2;
-            }
-        }
-        if sz > max_bytes || out.len > max_bytes - sz { return p, false, PARSE_ERR_TOO_LARGE_BODY; }
-        if p + sz + 2 > raw.len { return p, false, 0; }
-        out.append(raw[p..p + sz]);
-        p += sz;
-        if raw[p] != '\r' || raw[p + 1] != '\n' { return p, false, PARSE_ERR_BAD_REQ; }
-        p += 2;
-    }
+    var st = ChunkedState {};
+    return decode_chunked_advance(st, raw, max_bytes, out, strict_req);
 }
 
 fn req_reset(r: Req&) {
@@ -309,17 +375,17 @@ const PARSE_ERR_TOO_LARGE_HDR:  i64 = -431;
 const PARSE_ERR_NOT_IMPL:       i64 = -501;
 const PARSE_ERR_BAD_VER:        i64 = -505;
 
-// Parses one HTTP/1.1 request from `raw`.
-// Returns >0 (total bytes consumed including body), 0 if incomplete, <0 if malformed (PARSE_ERR_*).
+// Shared single-pass HTTP/1.1 request-line + header parser.
+// Returns `(body_pos, saw_te)`: `body_pos > 0` complete headers, `0` incomplete, `< 0` `PARSE_ERR_*`.
 #hot
-fn parse_request(raw: const u8[:], r: Req&) -> i64 {
+inline fn parse_request_head(raw: const u8[:], r: Req&) -> i64, bool {
     req_reset(r);
     let eol0 = find_crlf_fast(raw);
     if eol0 < 0 {
-        if find_byte(raw, '\n') >= 0 { return PARSE_ERR_BAD_REQ; }
-        return if raw.len > MAX_HEADER_BYTES { PARSE_ERR_TOO_LARGE_HDR } else { 0 };
+        if find_byte(raw, '\n') >= 0 { return PARSE_ERR_BAD_REQ, false; }
+        return (if raw.len > MAX_HEADER_BYTES { PARSE_ERR_TOO_LARGE_HDR } else { 0 }), false;
     }
-    if eol0 > MAX_HEADER_BYTES { return PARSE_ERR_TOO_LARGE_HDR; }
+    if eol0 > MAX_HEADER_BYTES { return PARSE_ERR_TOO_LARGE_HDR, false; }
     // Fast 4-byte `load_le32` HTTP method dispatch ("GET ", "POST", "PUT ").
     var sp1: i64 = -1;
     var sp2: i64 = -1;
@@ -331,11 +397,11 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     }
     if !fast_method {
         let r1 = find_byte(raw[0..eol0], ' ');
-        if r1 <= 0 { return PARSE_ERR_BAD_REQ; }
+        if r1 <= 0 { return PARSE_ERR_BAD_REQ, false; }
         sp1 = r1;
         // Validate fallback method bytes against RFC 9110 tchar LUT.
         for mi in 0..sp1 {
-            if search::lut_has(search::LUT_HTTP_TCHAR, raw[mi]) { return PARSE_ERR_BAD_REQ; }
+            if search::lut_has(search::LUT_HTTP_TCHAR, raw[mi]) { return PARSE_ERR_BAD_REQ, false; }
         }
     }
     // Single-pass inline target scan finding `' '` (end of target) & `'?'` (query start) while rejecting
@@ -346,12 +412,12 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         while ti < eol0 {
             let b = raw[ti];
             if b == ' ' { sp2 = ti; break; }
-            if b <= 0x20 || b >= 0x7F { return PARSE_ERR_BAD_REQ; }
+            if b <= 0x20 || b >= 0x7F { return PARSE_ERR_BAD_REQ, false; }
             if b == '?' && qpos < 0 { qpos = ti; }
             ti += 1;
         }
     }
-    if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 9 != eol0 { return PARSE_ERR_BAD_REQ; }
+    if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 9 != eol0 { return PARSE_ERR_BAD_REQ, false; }
     r.method_off = 0;
     r.method_len = sp1;
     r.target_off = sp1 + 1;
@@ -360,7 +426,7 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     let t0 = raw[r.target_off];
     if t0 != '/' {
         if !(t0 == '*' && r.target_len == 1 && sp1 == 7 && raw[0..7] == "OPTIONS") {
-            return PARSE_ERR_BAD_REQ;
+            return PARSE_ERR_BAD_REQ, false;
         }
     }
 
@@ -382,8 +448,8 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     var is_http11 = false;
     if v8 == 0x312e312f50545448 { r.keep_alive = true; is_http11 = true; }
     else if v8 == 0x302e312f50545448 { r.keep_alive = false; }
-    else if raw[sp2 + 1..sp2 + 6] == "HTTP/" { return PARSE_ERR_BAD_VER; }
-    else { return PARSE_ERR_BAD_REQ; }
+    else if raw[sp2 + 1..sp2 + 6] == "HTTP/" { return PARSE_ERR_BAD_VER, false; }
+    else { return PARSE_ERR_BAD_REQ, false; }
 
     var saw_cl = false;
     var saw_te = false;
@@ -391,21 +457,21 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     var hdr_count: i64 = 0;
     var pos = eol0 + 2;
     loop {
-        if pos > MAX_HEADER_BYTES { return PARSE_ERR_TOO_LARGE_HDR; }
-        if pos >= raw.len { return 0; }
+        if pos > MAX_HEADER_BYTES { return PARSE_ERR_TOO_LARGE_HDR, false; }
+        if pos >= raw.len { return 0, false; }
         let rel = find_crlf_fast(raw[pos..]);
         if rel < 0 {
-            if find_byte(raw[pos..], '\n') >= 0 { return PARSE_ERR_BAD_REQ; }
-            return if raw.len > MAX_HEADER_BYTES { PARSE_ERR_TOO_LARGE_HDR } else { 0 };
+            if find_byte(raw[pos..], '\n') >= 0 { return PARSE_ERR_BAD_REQ, false; }
+            return (if raw.len > MAX_HEADER_BYTES { PARSE_ERR_TOO_LARGE_HDR } else { 0 }), false;
         }
         if rel == 0 {
             pos += 2;
             break;
         }
         hdr_count += 1;
-        if hdr_count > MAX_HEADERS { return PARSE_ERR_TOO_LARGE_HDR; }
+        if hdr_count > MAX_HEADERS { return PARSE_ERR_TOO_LARGE_HDR, false; }
         let line_end = pos + rel;
-        if line_end > MAX_HEADER_BYTES { return PARSE_ERR_TOO_LARGE_HDR; }
+        if line_end > MAX_HEADER_BYTES { return PARSE_ERR_TOO_LARGE_HDR, false; }
         // RFC 9110 §5.6.2 tchar nibble-LUT scan: inline for `<= 24 B` (zero FFI), SIMD beyond.
         // Rejects spaces, CTLs, CR/LF, delimiters, and non-ASCII in header names of ANY length.
         var crel: i64 = -1;
@@ -421,7 +487,7 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
             let r2 = search::scan_fast(search::LUT_HTTP_TCHAR, raw[pos + scan_lim..line_end]);
             if scan_lim + r2 < rel { crel = scan_lim + r2; }
         }
-        if crel <= 0 || raw[pos + crel] != ':' { return PARSE_ERR_BAD_REQ; }
+        if crel <= 0 || raw[pos + crel] != ':' { return PARSE_ERR_BAD_REQ, false; }
         let colon = pos + crel;
         let noff = pos;
         let nlen = colon - pos;
@@ -430,10 +496,10 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         var vend = line_end;
         while vend > voff && (raw[vend - 1] == ' ' || raw[vend - 1] == '\t') { vend -= 1; }
         let vlen = vend - voff;
-        if nlen > 65535 || vlen > 65535 { return PARSE_ERR_BAD_REQ; }
+        if nlen > 65535 || vlen > 65535 { return PARSE_ERR_BAD_REQ, false; }
         let hname = raw[noff..noff + nlen];
         let hval = raw[voff..voff + vlen];
-        if !valid_http_field_val(hval) { return PARSE_ERR_BAD_REQ; }
+        if !valid_http_field_val(hval) { return PARSE_ERR_BAD_REQ, false; }
         let kh = match_known_header(hname);
         if kh >= 0 {
             let kbit = (1 as u32) << (kh as! u32);
@@ -441,18 +507,18 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
             if (r.kh_mask & kbit) != 0 &&
                (kh == KH_HOST || kh == KH_AUTHORIZATION || kh == KH_ORIGIN ||
                 kh == KH_SEC_FETCH_SITE || kh == KH_COOKIE) {
-                return PARSE_ERR_BAD_REQ;
+                return PARSE_ERR_BAD_REQ, false;
             }
-            if kh == KH_HOST && !valid_http_host(hval) { return PARSE_ERR_BAD_REQ; }
+            if kh == KH_HOST && !valid_http_host(hval) { return PARSE_ERR_BAD_REQ, false; }
             r.kh_mask |= kbit;
             r.kh_off[kh] = voff as! u32;
             r.kh_len[kh] = vlen as! u16;
             if kh == KH_CONTENT_LENGTH {
-                if saw_cl || saw_te { return PARSE_ERR_BAD_REQ; } // reject dup-CL & CL+TE smuggling (RFC 9112 §6.3)
+                if saw_cl || saw_te { return PARSE_ERR_BAD_REQ, false; } // reject dup-CL & CL+TE smuggling (RFC 9112 §6.3)
                 saw_cl = true;
                 let cl, ok = parse_cl_saturated(hval);
-                if !ok || cl < 0 { return PARSE_ERR_BAD_REQ; }
-                if cl > MAX_BODY_BYTES { return PARSE_ERR_TOO_LARGE_BODY; }
+                if !ok || cl < 0 { return PARSE_ERR_BAD_REQ, false; }
+                if cl > MAX_BODY_BYTES { return PARSE_ERR_TOO_LARGE_BODY, false; }
                 r.content_len = cl;
             } else if kh == KH_CONNECTION {
                 if conn_has_token(hval, "close") {
@@ -464,13 +530,13 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
             }
         } else {
             if nlen == 17 && eq_ignore_ascii_case(hname, "transfer-encoding") {
-                if !is_http11 || saw_te || saw_cl { return PARSE_ERR_BAD_REQ; } // reject HTTP/1.0 TE, dup-TE & CL+TE smuggling
+                if !is_http11 || saw_te || saw_cl { return PARSE_ERR_BAD_REQ, false; } // reject HTTP/1.0 TE, dup-TE & CL+TE smuggling
                 if eq_ignore_ascii_case(hval, "chunked") {
                     saw_te = true;
                 } else if find_byte(hval, ',') >= 0 {
-                    return PARSE_ERR_BAD_REQ;
+                    return PARSE_ERR_BAD_REQ, false;
                 } else {
-                    return PARSE_ERR_NOT_IMPL;
+                    return PARSE_ERR_NOT_IMPL, false;
                 }
             } else {
                 r.hdrs.push(ReqHeader {
@@ -483,7 +549,16 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
         }
         pos = line_end + 2;
     }
-    if is_http11 && !req_has_header(r, KH_HOST) { return PARSE_ERR_BAD_REQ; }
+    if is_http11 && !req_has_header(r, KH_HOST) { return PARSE_ERR_BAD_REQ, false; }
+    return pos, saw_te;
+}
+
+// Parses one HTTP/1.1 request from `raw`.
+// Returns >0 (total bytes consumed including body), 0 if incomplete, <0 if malformed (PARSE_ERR_*).
+#hot
+fn parse_request(raw: const u8[:], r: Req&) -> i64 {
+    let pos, saw_te = parse_request_head(raw, r);
+    if pos <= 0 { return pos; }
     if unlikely(saw_te) {
         let c_bytes, done, err_rc = decode_chunked_consumed(raw[pos..], MAX_BODY_BYTES, r.decoded_body, true);
         if err_rc < 0 { return err_rc; }
@@ -498,6 +573,61 @@ fn parse_request(raw: const u8[:], r: Req&) -> i64 {
     r.body_off = pos;
     r.body_len = r.content_len;
     return pos + r.content_len;
+}
+
+// Streaming O(N) HTTP/1.1 request parser for proactor servers (`web_rt`):
+// - On non-chunked requests (`!cst.active` and `!saw_te`), runs ONE single `parse_request_head` scan (0% tax!).
+// - On chunked requests, parses headers ONCE with 0 heap probe copies, advances `cst` over ONLY newly arrived
+//   bytes into `delta_out`, and returns `(consumed_total, chunk_bytes_advanced)`.
+#hot
+fn parse_request_streaming(raw: const u8[:], r: Req&, cst: ChunkedState&, delta_out: u8[>..]&,
+                           max_body: i64 = MAX_BODY_BYTES) -> i64, i64 {
+    delta_out.clear();
+    if unlikely(cst.active) {
+        if raw.len < cst.hdr_len {
+            cst = ChunkedState {};
+            return PARSE_ERR_BAD_REQ, 0;
+        }
+        let c_bytes, done, err_rc = decode_chunked_advance(cst, raw[cst.hdr_len..], max_body, delta_out, true);
+        if err_rc < 0 {
+            cst = ChunkedState {};
+            return err_rc, 0;
+        }
+        if !done { return 0, c_bytes; }
+        // Re-populate `r` metadata from retained header prefix (`raw[0..cst.hdr_len]`) with 0 heap copies.
+        let hdr_n = cst.hdr_len;
+        let tot_out = cst.total_out;
+        let hpos, _ = parse_request_head(raw[..hdr_n], r);
+        cst = ChunkedState {};
+        if hpos != hdr_n { return (if hpos < 0 { hpos } else { PARSE_ERR_BAD_REQ }), 0; }
+        r.chunked = true;
+        r.body_off = hdr_n;
+        r.body_len = tot_out;
+        r.content_len = tot_out;
+        return hdr_n + c_bytes, 0;
+    }
+    let pos, saw_te = parse_request_head(raw, r);
+    if pos <= 0 { return pos, 0; }
+    if likely(!saw_te) {
+        if pos + r.content_len > raw.len { return 0, 0; }
+        r.body_off = pos;
+        r.body_len = r.content_len;
+        return pos + r.content_len, 0;
+    }
+    cst = ChunkedState { active: true, hdr_len: pos, .. };
+    let c_bytes, done, err_rc = decode_chunked_advance(cst, raw[pos..], max_body, delta_out, true);
+    if err_rc < 0 {
+        cst = ChunkedState {};
+        return err_rc, 0;
+    }
+    if !done { return 0, c_bytes; }
+    let tot_out = cst.total_out;
+    cst = ChunkedState {};
+    r.chunked = true;
+    r.body_off = pos;
+    r.body_len = tot_out;
+    r.content_len = tot_out;
+    return pos + c_bytes, 0;
 }
 
 pure fn req_method(raw: const u8[:], r: const Req&) -> const u8[:] { raw[r.method_off..r.method_off + r.method_len] }

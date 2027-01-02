@@ -4,7 +4,7 @@
 // Zero C++, zero heap churn in hot peel loop, deterministic bit-exact mapping across OSes.
 namespace riblt;
 
-import std, math, binary;
+import std, math, binary, deque;
 
 // 24-byte XOR-linear coded symbol (`count` is signed integer; `key_sum` & `hash_sum` are XOR accumulators).
 struct CodedSymbol {
@@ -118,7 +118,11 @@ fn decode_diff(local_syms: const CodedSymbol[:], remote_syms: const CodedSymbol[
     if n <= 0 { return local_syms.len == 0 && remote_syms.len == 0; }
     var cells: CodedSymbol[>..] = [];
     cells.resize(n, CodedSymbol {});
-    var queue: i64[>..] = [];
+    // Bounded circular `deque<i64>` + `in_queue` dedup bitmap: reuses popped slots and guarantees
+    // `queue.count <= n` (`queue.slots.len <= next_pow2(n)`) even under re-enqueue oscillation!
+    var queue = deque<i64> {};
+    var in_queue: u8[>..] = [];
+    in_queue.resize(n, 0);
     for i in 0..n {
         let c = CodedSymbol {
             count:    local_syms[i].count - remote_syms[i].count,
@@ -126,12 +130,14 @@ fn decode_diff(local_syms: const CodedSymbol[:], remote_syms: const CodedSymbol[
             hash_sum: local_syms[i].hash_sum ^ remote_syms[i].hash_sum,
         };
         cells[i] = c;
-        if cell_is_pure(c) { queue.push(i); }
+        if cell_is_pure(c) {
+            in_queue[i] = 1;
+            queue.push_back(i);
+        }
     }
-    var qh: i64 = 0;
-    while qh < queue.len {
-        let ci = queue[qh];
-        qh += 1;
+    while queue.count > 0 {
+        let ci = queue.pop_front();
+        in_queue[ci] = 0;
         let c = cells[ci];
         if !cell_is_pure(c) { continue; }
         if only_local.len + only_remote.len >= n {
@@ -147,7 +153,10 @@ fn decode_diff(local_syms: const CodedSymbol[:], remote_syms: const CodedSymbol[
         var idx = mapper_next_index(m);
         while idx < n {
             sym_add(cells[idx], key, hash, -dir);
-            if cell_is_pure(cells[idx]) { queue.push(idx); }
+            if cell_is_pure(cells[idx]) && in_queue[idx] == 0 {
+                in_queue[idx] = 1;
+                queue.push_back(idx);
+            }
             idx = mapper_next_index(m);
         }
     }

@@ -109,6 +109,88 @@ pure fn crc_certified_risk_hi(cal: const CrcCalibrator&) -> f64 {
     return gfork_prism::div_up(num_up, cal.n + 1);
 }
 
+// Stage 54A (`54A-CLI-RESCUE-AND-CALIB-WARMUP`): Exact finite-sample CRC warmup math &
+// adaptive-bin ECE preventing small-`n` calibration shatter (`n=30` with 10 bins -> ~3 samples/bin).
+// Preserves the exact outward-rounded Angelopoulos inequality `(sum_L + B) / (n + 1) <= alpha`!
+
+// Minimum audit count `n` required before a zero-loss threshold can legally satisfy
+// `div_up(add_up(0.0, B), n + 1) <= alpha` (exact 1:1 match with `crc_recompute`'s outward-rounded proof!).
+// Bounded O(log N) (`<= 100` iterations even on subnormal `alpha`); returns `0` if unreachable within `1e15`.
+pure fn crc_min_warmup_n(cal: const CrcCalibrator&) -> i64 {
+    if cal.entries.len == 0 || !is_finite(cal.alpha) || cal.alpha <= 0.0 || cal.alpha >= 1.0 ||
+       !is_finite(cal.b_max) || cal.b_max <= 0.0 {
+        return 0;
+    }
+    let max_n: i64 = 1000000000000000; // < 2^53 so `n + 1` is exact in IEEE-754 f64
+    let b_up = gfork_prism::add_up(0.0, cal.b_max);
+    let ratio = b_up / cal.alpha;
+    if !is_finite(ratio) || ratio > max_n { return 0; }
+    var lo = (ceil(ratio) as! i64) - 1;
+    if lo < 1 { lo = 1; }
+    if gfork_prism::div_up(b_up, lo + 1) <= cal.alpha { return lo; }
+    if lo < max_n && gfork_prism::div_up(b_up, lo + 2) <= cal.alpha { return lo + 1; }
+    if gfork_prism::div_up(b_up, max_n + 1) > cal.alpha { return 0; }
+    var step: i64 = 2;
+    var hi = lo;
+    while hi < max_n && gfork_prism::div_up(b_up, hi + 1) > cal.alpha {
+        lo = hi;
+        hi = if step > max_n - hi { max_n } else { hi + step };
+        if step < max_n / 2 { step *= 2; }
+    }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if gfork_prism::div_up(b_up, mid + 1) <= cal.alpha { hi = mid; } else { lo = mid; }
+    }
+    return hi;
+}
+
+// True iff `cal` has observed at least the finite-sample minimum `n` where `div_up(add_up(0.0, B), n + 1) <= alpha`.
+pure fn finite_sample_warmed(cal: const CrcCalibrator&) -> bool {
+    if cal.entries.len == 0 || cal.n <= 0 || !is_finite(cal.alpha) || cal.alpha <= 0.0 || cal.alpha >= 1.0 ||
+       !is_finite(cal.b_max) || cal.b_max <= 0.0 {
+        return false;
+    }
+    let b_up = gfork_prism::add_up(0.0, cal.b_max);
+    return gfork_prism::div_up(b_up, cal.n + 1) <= cal.alpha;
+}
+
+// Adaptive bin count for finite-sample Expected Calibration Error (`clamp(n / min_per_bin, 1, max_bins)`).
+// Returns `0` for `n <= 0`; prevents 10-bin shatter on small validation sets (`n <= 64`).
+pure fn adaptive_ece_bins(n: i64, min_per_bin: i64 = 16, max_bins: i64 = 10) -> i64 {
+    if n <= 0 { return 0; }
+    let mpb = max(1, min_per_bin);
+    let cap = clamp(max_bins, 1, 32);
+    return clamp(n / mpb, 1, cap);
+}
+
+// Zero-heap `nbins`-bin Expected Calibration Error (`1 <= nbins <= 32`, NaN-safe).
+pure fn compute_ece_bins(preds: const f64[:], labels: const i32[:], nbins: i64) -> f64 {
+    let n = min(preds.len, labels.len);
+    if n <= 0 { return 0.0; }
+    let nb = clamp(nbins, 1, 32);
+    var psum: f64[32] = [0.0; 32];
+    var ysum: f64[32] = [0.0; 32];
+    for i in 0..n {
+        let p = clamp(if is_finite(preds[i]) { preds[i] } else { 0.5 }, 0.0, 1.0);
+        let b = clamp((p * nb) as! i64, 0, nb - 1);
+        psum[b] += p;
+        ysum[b] += if labels[i] != 0 { 1.0 } else { 0.0 };
+    }
+    var ece: f64 = 0.0;
+    for b in 0..nb {
+        ece += abs(psum[b] - ysum[b]);
+    }
+    return ece / n;
+}
+
+// Unified finite-sample adaptive-bin ECE (`adaptive_ece_bins(n, min_per_bin, max_bins)`).
+pure fn compute_ece_adaptive(preds: const f64[:], labels: const i32[:],
+                             min_per_bin: i64 = 16, max_bins: i64 = 10) -> f64 {
+    let n = min(preds.len, labels.len);
+    if n <= 0 { return 0.0; }
+    return compute_ece_bins(preds, labels, adaptive_ece_bins(n, min_per_bin, max_bins));
+}
+
 // ============================================================================
 // CP-190a: 5-Expert Gibbs-Candes `DtAciCalibrator` (Non-Stationary Conformal Control)
 // ============================================================================
@@ -207,6 +289,8 @@ root struct SearchCascade {
     gate:           gfork_search::ProbeGate = gfork_search::ProbeGate {},
     audit_every:    i64                    = 100, // 1% stratified BLAKE3 PRF shadow audit default
     audit_seed:     u64                    = 0x54A0CA5CADE00001,
+    dense_warmup:   bool                   = true, // Audits densely until `finite_sample_warmed(cal)` (19 queries vs 1,900!)
+    warmup_queries: i64                    = 0,
     block_idx:      i64                    = -1,
     block_pick:     i64                    = 0,
     gated_seq:      i64                    = 0,
@@ -228,8 +312,11 @@ fn cascade_block_pick(seed: u64, blk_idx: i64, audit_every: i64) -> i64 {
     return (load_le64(dig[..], 0) % (audit_every as! u64)) as! i64;
 }
 
+// Initializes `SearchCascade`. `dense_warmup`: `-1` = auto (enabled for sparse steady-state `audit_every >= 20`,
+// cutting default 1% warmup from 1,900 queries to 19 while keeping exact Angelopoulos proof!), `0` = off, `1` = force on.
 fn search_cascade_init(sc: SearchCascade&, alpha: f64 = 0.05, min_probes: i64 = 1,
-                       audit_every: i64 = 100, audit_seed: u64 = 0x54A0CA5CADE00001) -> bool {
+                       audit_every: i64 = 100, audit_seed: u64 = 0x54A0CA5CADE00001,
+                       dense_warmup: i64 = -1) -> bool {
     let grid: f64[10] = [0.05, 0.15, 0.30, 0.50, 0.80, 1.20, 2.00, 4.00, 8.00, 1e12];
     if !crc_init(sc.cal, alpha, 1.0, grid[..]) { return false; }
     sc.gate = gfork_search::ProbeGate {
@@ -237,8 +324,12 @@ fn search_cascade_init(sc: SearchCascade&, alpha: f64 = 0.05, min_probes: i64 = 
         min_probes: max(1, min_probes),
         tau: crc_threshold(sc.cal) as f32,
     };
-    sc.audit_every = max(1, audit_every);
+    let eff_every = max(1, audit_every);
+    sc.audit_every = eff_every;
     sc.audit_seed = audit_seed;
+    let want_warmup = if dense_warmup > 0 { true } else if dense_warmup == 0 { false } else { eff_every >= 20 };
+    sc.dense_warmup = want_warmup && crc_min_warmup_n(sc.cal) > 0;
+    sc.warmup_queries = 0;
     sc.block_idx = -1;
     sc.block_pick = 0;
     sc.gated_seq = 0;
@@ -284,16 +375,24 @@ fn search_cascade_query(sc: SearchCascade&, idx: const gfork_search::SearchIndex
 
     if !exact_bypass {
         sc.gated_seq += 1;
-        let eff_every = max(1, sc.audit_every);
-        let eff_u = eff_every as! u64;
-        let seq0 = (sc.gated_seq - 1) as! u64;
-        let blk = (seq0 / eff_u) as! i64;
-        let off = (seq0 % eff_u) as! i64;
-        if blk != sc.block_idx || sc.block_pick < 0 || sc.block_pick >= eff_every {
-            sc.block_idx = blk;
-            sc.block_pick = cascade_block_pick(sc.audit_seed, blk, eff_every);
+        var do_audit = false;
+        if sc.dense_warmup && sc.cal.entries.len > 0 && !finite_sample_warmed(sc.cal) {
+            sc.warmup_queries += 1;
+            do_audit = true;
+        } else {
+            let eff_every = max(1, sc.audit_every);
+            let eff_u = eff_every as! u64;
+            let steady_seq = max(1, sc.gated_seq - sc.warmup_queries);
+            let seq0 = (steady_seq - 1) as! u64;
+            let blk = (seq0 / eff_u) as! i64;
+            let off = (seq0 % eff_u) as! i64;
+            if blk != sc.block_idx || sc.block_pick < 0 || sc.block_pick >= eff_every {
+                sc.block_idx = blk;
+                sc.block_pick = cascade_block_pick(sc.audit_seed, blk, eff_every);
+            }
+            do_audit = (off == sc.block_pick);
         }
-        if off == sc.block_pick {
+        if do_audit {
             var full_hits: gfork_search::SearchHit[>..] = [];
             var full_p: i64 = 0;
             let no_gate = gfork_search::ProbeGate {};

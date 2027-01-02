@@ -1880,6 +1880,151 @@ fn format_policy_witness(out: u8[>..]&, w: PolicyWitness) {
            ",acr=", if w.acr_ok { 1 } else { 0 }, ")");
 }
 
+// ---- `54B-DECISION-META-LAWS`: Verified <=6-Var Decision Table & Branchless `u8[64]` LUT Compiler ----
+// Directly reuses 6-var `u64` ROBDD `PolicyBdd.tt`, `bdd_cofactor`, and `bdd_decode_witness`.
+const DT_MAX_VARS:  i64 = 6;
+const DT_MAX_RULES: i64 = 64;
+const DT_UNMATCHED: u8  = 255;
+
+struct DecisionRule {
+    cond_tt: u64 = 0, // 6-variable `u64` truth table (`dt_var(0..5)` / `PolicyBdd.tt`)
+    action:  u8  = 0, // user action code in `0..254` (`255` reserved for `DT_UNMATCHED`)
+}
+
+struct DecisionTableReport {
+    ok:                 bool          = false, // fail-closed (`false` if `n_vars > 6`, bad rule count, or `DT_UNMATCHED` action)
+    n_vars:             i64           = 0,
+    domain_mask:        u64           = 0,
+    gap_mask:           u64           = 0,
+    gap_count:          i64           = 0,
+    gap_witness:        PolicyWitness = PolicyWitness {},
+    overlap_mask:       u64           = 0,
+    conflict_mask:      u64           = 0,
+    conflict_count:     i64           = 0,
+    conflict_witness:   PolicyWitness = PolicyWitness {},
+    shadowed_rule_mask: u64           = 0,
+    redundant_var_mask: u8            = 0,
+    complete:           bool          = false,
+    deterministic:      bool          = false,
+    well_formed:        bool          = false,
+    lut:                u8[64]        = [255; 64],
+}
+
+// Canonical variable truth table for condition column `v` in `0..5` (fail-closed `0` for out-of-range).
+pure abortfree fn dt_var(v: i64) -> u64 {
+    return match v {
+        0 => BDD_SUPER_ADMIN,
+        1 => BDD_ORG_ADMIN,
+        2 => BDD_OWNER,
+        3 => BDD_AUTH,
+        4 => BDD_ROLE_OK,
+        5 => BDD_ACR_OK,
+        _ => 0,
+    };
+}
+
+// Exact cube domain mask for `0 <= n_vars <= 6` (strictly fail-closed for `n_vars < 0 || n_vars > 6` — zero u64 shift wrap!).
+pure abortfree fn dt_domain_mask(n_vars: i64) -> u64, bool {
+    if n_vars < 0 || n_vars > DT_MAX_VARS { return 0, false; }
+    if n_vars == 6 { return BDD_TRUE, true; }
+    let n_cells = (1 as u64) << (n_vars as! u64);
+    return ((1 as u64) << n_cells) - 1, true;
+}
+
+// Verifies completeness (gaps), pairwise conflicts/overlaps, shadowed/dead rules, and redundant condition columns,
+// and compiles a branchless L1 `u8[64]` LUT in one pass over `<=64` rules (`O(R + 2^K)`, fail-closed for `>6` vars).
+pure abortfree fn dt_verify_and_compile(n_vars: i64, rules: const DecisionRule[:],
+                                        domain_restrict: u64 = BDD_TRUE) -> DecisionTableReport {
+    let raw_dom, ok_dom = dt_domain_mask(n_vars);
+    if !ok_dom || rules.len == 0 || rules.len > DT_MAX_RULES { return DecisionTableReport {}; }
+    let dom = raw_dom & domain_restrict;
+    var rep = DecisionTableReport { ok: true, n_vars, domain_mask: dom, .. };
+    var covered: u64 = 0;
+    for ri in 0..rules.len {
+        let act = rules[ri].action;
+        if act == DT_UNMATCHED { return DecisionTableReport {}; }
+        let g = rules[ri].cond_tt & dom;
+        let fresh = g & ~covered;
+        if fresh == 0 {
+            rep.shadowed_rule_mask |= (1 as u64) << (ri as! u64);
+        }
+        var ov = g & covered;
+        rep.overlap_mask |= ov;
+        while ov != 0 {
+            let c = ctz(ov);
+            ov &= ov - 1;
+            if rep.lut[c] != act {
+                rep.conflict_mask |= (1 as u64) << (c as! u64);
+            }
+        }
+        var fm = fresh;
+        while fm != 0 {
+            let c = ctz(fm);
+            fm &= fm - 1;
+            rep.lut[c] = act;
+        }
+        covered |= g;
+    }
+    rep.gap_mask = dom & ~covered;
+    rep.gap_count = popcount(rep.gap_mask);
+    rep.gap_witness = bdd_decode_witness(rep.gap_mask);
+    rep.conflict_count = popcount(rep.conflict_mask);
+    rep.conflict_witness = bdd_decode_witness(rep.conflict_mask);
+    // Redundant condition column check: `v` is redundant iff no two reachable cells differing only in bit `v` differ in LUT action.
+    if dom != 0 && n_vars > 0 {
+        let n_cells: i64 = 1 << n_vars;
+        for v in 0..n_vars {
+            let bit: i64 = 1 << v;
+            var red = true;
+            for c in 0..n_cells {
+                if (c & bit) != 0 { continue; }
+                let hi = c | bit;
+                let has_lo = ((dom >> (c as! u64)) & 1) != 0;
+                let has_hi = ((dom >> (hi as! u64)) & 1) != 0;
+                if has_lo && has_hi && rep.lut[c] != rep.lut[hi] {
+                    red = false;
+                    break;
+                }
+            }
+            if red { rep.redundant_var_mask |= ((1 as u8) << (v as! u8)); }
+        }
+    }
+    rep.complete = rep.gap_mask == 0;
+    rep.deterministic = rep.conflict_mask == 0;
+    rep.well_formed = rep.complete && rep.deterministic && rep.shadowed_rule_mask == 0;
+    return rep;
+}
+
+// Branchless L1 `u8[64]` decision-table LUT evaluation (`DT_UNMATCHED` if invalid report or out-of-domain index).
+pure abortfree inline fn dt_eval_lut(rep: const DecisionTableReport&, cond_bits: u64) -> u8 {
+    if !rep.ok || rep.n_vars < 0 || rep.n_vars > DT_MAX_VARS { return DT_UNMATCHED; }
+    let limit = (1 as u64) << (rep.n_vars as! u64);
+    if cond_bits >= limit { return DT_UNMATCHED; }
+    return rep.lut[cond_bits as i64];
+}
+
+// 10-line `#policy` -> verified 6-var branchless `u8[64]` LUT compiler (reuses `PolicyBdd.tt` + `policy_domain_mask`).
+fn dt_policy_lut(expr: const u8[:]) -> DecisionTableReport {
+    let bdd = parse_policy_bdd(expr);
+    if !bdd.ok { return DecisionTableReport {}; }
+    let dom = policy_domain_mask(bdd.has_role, bdd.req_role, bdd.has_acr, bdd.min_acr);
+    let allow_m = bdd.tt & dom;
+    let deny_m = (~bdd.tt) & dom;
+    if allow_m == 0 {
+        let r1: DecisionRule[1] = [DecisionRule { cond_tt: dom, action: 0 }];
+        return dt_verify_and_compile(DT_MAX_VARS, r1[..], dom);
+    }
+    if deny_m == 0 {
+        let r1: DecisionRule[1] = [DecisionRule { cond_tt: dom, action: 1 }];
+        return dt_verify_and_compile(DT_MAX_VARS, r1[..], dom);
+    }
+    let rules: DecisionRule[2] = [
+        DecisionRule { cond_tt: bdd.tt, action: 1 },
+        DecisionRule { cond_tt: ~bdd.tt, action: 0 },
+    ];
+    return dt_verify_and_compile(DT_MAX_VARS, rules[..], dom);
+}
+
 // Minimal Shannon-expanded boolean AST emitter from a canonical 6-variable `u64` ROBDD
 // (automatic dead-variable elimination; 100% pure boolean `&&`/`||`/`!` for instant Z3 proof!).
 recursive fn emit_bdd_expr(out: u8[>..]&, tt: u64, depth: i64,

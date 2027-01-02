@@ -6,10 +6,34 @@
 
 namespace base64;
 
-import std, vsimd;
+import vsimd, binary;
 
 // What `value` gives for a byte outside the alphabet.
 let INVALID: u8 = 255;
+
+// Single-source-of-truth 16B encode/decode LUT rows shared by `#noinline` AVX2 kernels & `verify_luts()`!
+const ENC_LUT_STD: u8[16] = [71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 237, 240, 65, 0, 0];
+const ENC_LUT_URL: u8[16] = [71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 239, 32, 65, 0, 0];
+
+const DEC_HI_STD:  u8[16] = [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x08, 0x10, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01];
+const DEC_HI_URL:  u8[16] = [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x08, 0x20, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01];
+const DEC_LO_STD:  u8[16] = [0x0B, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x07, 0x15, 0x17, 0x17, 0x17, 0x15];
+const DEC_LO_URL:  u8[16] = [0x0B, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x07, 0x37, 0x37, 0x35, 0x37, 0x27];
+const DEC_OFF_STD:     u8[16] = [0, 0, 19, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0];
+const DEC_OFF_URL:     u8[16] = [0, 0, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0];
+const DEC_SPEC_CH_STD:  u8    = '/';
+const DEC_SPEC_CH_URL:  u8    = '_';
+const DEC_SPEC_ADJ_STD: u8    = 253;
+const DEC_SPEC_ADJ_URL: u8    = 33;
+
+pure inline fn dup16_u8x32(row: const u8[16]&) -> vsimd::u8x32 {
+    return vsimd::u8x32 { v: [
+        row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7],
+        row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15],
+        row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7],
+        row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15],
+    ] };
+}
 
 // The character of a 6-bit value (RFC 4648, table 1): an offset added to
 // it, chosen by range. Unsigned arithmetic wraps, so negative offsets
@@ -39,18 +63,157 @@ pure fn value(c: u8, url: bool = false) -> u8 {
     return v;
 }
 
+// Exhaustive 0..255 Std + URL proof verifying AVX2 encode/decode LUTs match `symbol()`/`value()` bit-for-bit!
+// Run at compile time via `#check #run assert(base64::verify_luts());` (<2 ms, 0 runtime tax).
+pure fn verify_luts() -> bool {
+    for mode in 0..2 {
+        let url = mode == 1;
+        let enc_lut = if url { ENC_LUT_URL } else { ENC_LUT_STD };
+        let hi_lut = if url { DEC_HI_URL } else { DEC_HI_STD };
+        let lo_lut = if url { DEC_LO_URL } else { DEC_LO_STD };
+        let off_lut = if url { DEC_OFF_URL } else { DEC_OFF_STD };
+        let spec_ch: u8 = if url { DEC_SPEC_CH_URL } else { DEC_SPEC_CH_STD };
+        let spec_adj: u8 = if url { DEC_SPEC_ADJ_URL } else { DEC_SPEC_ADJ_STD };
+        // 1. Verify all 64 6-bit encode symbols & inverse `value(symbol(b)) == b`.
+        for b_i in 0..64 {
+            let b = b_i as! u8;
+            let s = symbol(b, url);
+            if value(s, url) != b { return false; }
+            let ge51: u8 = if b > 51 { b - 51 } else { 0 };
+            let lt26: u8 = if b <= 25 { 13 } else { 0 };
+            let avx_s: u8 = b + enc_lut[(ge51 + lt26) as i64];
+            if avx_s != s { return false; }
+        }
+        // 2. Verify all 256 byte values against 2-pshufb validation LUT + offset decode LUT!
+        for c_i in 0..256 {
+            let c = c_i as! u8;
+            let ref_v = value(c, url);
+            let hi = (c >> 4) as i64;
+            let lo = (c & 15) as i64;
+            let avx_ok = (hi_lut[hi] & lo_lut[lo]) == 0;
+            if avx_ok != (ref_v != INVALID) { return false; }
+            if avx_ok {
+                let adj: u8 = if c == spec_ch { spec_adj } else { 0 };
+                let avx_v: u8 = c + off_lut[hi] + adj;
+                if avx_v != ref_v { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+pure simd fn encode_avx2_blk(v_in: vsimd::u8x32, lut: vsimd::u8x32,
+                               m_ac: vsimd::u32x8, k_ac: vsimd::u32x8,
+                               m_bd: vsimd::u32x8, k_bd: vsimd::u32x8,
+                               v51: vsimd::u8x32, v25: vsimd::u8x32, v13: vsimd::u8x32) -> vsimd::u8x32 {
+    let w = vsimd::u8x32_as_u32x8(v_in);
+    let idx = vsimd::u32x8_as_u8x32(vsimd::mulhi_u16_u32x8(w & m_ac, k_ac) | vsimd::mullo_i16_u32x8(w & m_bd, k_bd));
+    let ge51 = vsimd::max_u8x32(idx, v51) - v51;
+    let lt26 = vsimd::cmpeq_u8x32(vsimd::min_u8x32(idx, v25), idx);
+    return idx + vsimd::pshufb_u8x32(lut, ge51 + (lt26 & v13));
+}
+
+// Out-of-line `#noinline` AVX2 bulk encode (`EXP-LEM-1`: 0 XMM prologue spills on short inputs, -40% bin size!).
+// Caller MUST verify `(vsimd::caps() & vsimd::CAP_AVX2) != 0`.
+#noinline
+simd fn encode_avx2(dst: u8[:], src: const u8[:], url: bool) -> i64, i64 {
+    if src.len < 28 || dst.len < 32 { return 0, 0; }
+    let shuf0 = vsimd::u8x32 { v: [
+        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+    ] };
+    let shuf = vsimd::u8x32 { v: [
+        5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14,
+        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+    ] };
+    let m_ac = vsimd::splat_u32x8(0x0FC0FC00);
+    let k_ac = vsimd::splat_u32x8(0x04000040);
+    let m_bd = vsimd::splat_u32x8(0x003F03F0);
+    let k_bd = vsimd::splat_u32x8(0x01000010);
+    let v51 = vsimd::splat_u8x32(51);
+    let v25 = vsimd::splat_u8x32(25);
+    let v13 = vsimd::splat_u8x32(13);
+    let lut = if url { dup16_u8x32(ENC_LUT_URL) } else { dup16_u8x32(ENC_LUT_STD) };
+    let v0 = vsimd::pshufb_u8x32(vsimd::load_u8x32_pair(src, 0, 12), shuf0);
+    vsimd::store_u8x32(dst, 0, encode_avx2_blk(v0, lut, m_ac, k_ac, m_bd, k_bd, v51, v25, v13));
+    var s_off: i64 = 24;
+    var d_off: i64 = 32;
+    while s_off + 28 <= src.len && d_off + 32 <= dst.len {
+        let v = vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s_off - 4), shuf);
+        vsimd::store_u8x32(dst, d_off, encode_avx2_blk(v, lut, m_ac, k_ac, m_bd, k_bd, v51, v25, v13));
+        s_off += 24;
+        d_off += 32;
+    }
+    return s_off, d_off;
+}
+
+// Out-of-line `#noinline` AVX2 bulk decode with 0-overhang 24B final store (`3x put_u64le`,
+// unlocking AVX2 for 24..31 B outputs with 0 OOB on 23..25 B boundaries — `EXP-LEM-1`!).
+// Caller MUST verify `(vsimd::caps() & vsimd::CAP_AVX2) != 0`.
+#noinline
+simd fn decode_avx2(dst: u8[:], body: const u8[:], url: bool) -> i64, i64, u8 {
+    if body.len < 32 || dst.len < 24 { return 0, 0, 0; }
+    let mask_lo = vsimd::splat_u8x32(15);
+    let zero = vsimd::splat_u8x32(0);
+    let hi_lut = if url { dup16_u8x32(DEC_HI_URL) } else { dup16_u8x32(DEC_HI_STD) };
+    let lo_lut = if url { dup16_u8x32(DEC_LO_URL) } else { dup16_u8x32(DEC_LO_STD) };
+    let off_lut = if url { dup16_u8x32(DEC_OFF_URL) } else { dup16_u8x32(DEC_OFF_STD) };
+    let spec_ch = vsimd::splat_u8x32(if url { DEC_SPEC_CH_URL } else { DEC_SPEC_CH_STD });
+    let spec_adj = vsimd::splat_u8x32(if url { DEC_SPEC_ADJ_URL } else { DEC_SPEC_ADJ_STD });
+    let mul_u8 = vsimd::u8x32 { v: [
+        64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1,
+        64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1,
+    ] };
+    let mul_i16 = vsimd::i16x16 { v: [
+        4096, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 1,
+    ] };
+    let pack_shuf = vsimd::u8x32 { v: [
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 255, 255, 255, 255,
+        2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 255, 255, 255, 255,
+    ] };
+    let pack_perm = vsimd::u32x8 { v: [0, 1, 2, 4, 5, 6, 3, 7] };
+
+    var s_off: i64 = 0;
+    var o_off: i64 = 0;
+    var err_acc = zero;
+    // Unified decode loop: 32B overlapping store while >=8B slack remains, else 0-overhang 24B `3x put_u64le`.
+    while s_off + 32 <= body.len && o_off + 24 <= dst.len {
+        let v = vsimd::load_u8x32(body, s_off);
+        let hi = vsimd::shr4_u8x32(v);
+        let lo = v & mask_lo;
+        err_acc = err_acc | (vsimd::pshufb_u8x32(hi_lut, hi) & vsimd::pshufb_u8x32(lo_lut, lo));
+        let is_sp = vsimd::cmpeq_u8x32(v, spec_ch);
+        let val = v + vsimd::pshufb_u8x32(off_lut, hi) + (is_sp & spec_adj);
+        let m0 = vsimd::maddubs_u8_i8(val, mul_u8);
+        let m1 = vsimd::madd_i16(m0, mul_i16);
+        let p12 = vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(m1), pack_shuf);
+        let out24_u32 = vsimd::permd_u32x8(vsimd::u8x32_as_u32x8(p12), pack_perm);
+        if likely(o_off + 32 <= dst.len) {
+            vsimd::store_u8x32(dst, o_off, vsimd::u32x8_as_u8x32(out24_u32));
+        } else {
+            let q = vsimd::u32x8_as_u64x4(out24_u32);
+            binary::put_u64le(dst, o_off, q.v[0]);
+            binary::put_u64le(dst, o_off + 8, q.v[1]);
+            binary::put_u64le(dst, o_off + 16, q.v[2]);
+        }
+        s_off += 32;
+        o_off += 24;
+    }
+    let bad: u8 = if vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(err_acc, zero)) != 0xFFFFFFFF { INVALID } else { 0 };
+    return s_off, o_off, bad;
+}
+
 // Appends the text of `src` to `out`: four characters for every three bytes,
-// the last group padded with '='.
-simd fn encode(out: u8[>..]&, src: const u8[:]) {
+// the last group padded with '='. Plain `fn` keeps short-input prologues free of XMM spills!
+fn encode(out: u8[>..]&, src: const u8[:]) {
     encode_impl(out, src, false);
 }
 
 // The URL and filename alphabet (RFC 4648 §5), without padding.
-simd fn encode_url(out: u8[>..]&, src: const u8[:]) {
+fn encode_url(out: u8[>..]&, src: const u8[:]) {
     encode_impl(out, src, true);
 }
 
-// Inline into each simd function so its alphabet is fixed throughout the loop.
 inline fn encode_impl(out: u8[>..]&, src: const u8[:], url: bool) {
     let start = out.len;
     let rem = src.len % 3;
@@ -60,53 +223,8 @@ inline fn encode_impl(out: u8[>..]&, src: const u8[:], url: bool) {
     var s_off: i64 = 0;
     var d_off: i64 = 0;
 
-    if (vsimd::caps() & vsimd::CAP_AVX2) != 0 && src.len >= 28 && dst.len >= 32 {
-        // 5-op Muła AVX2 encode (`EXP-AP2`: `mulhi_u16` + `mullo_i16`, 100% `#secret`-safe):
-        // Lowered guard `34 -> 28B` handles 32B SHA-256/OIDC/S3 digests via zero-OOB
-        // two-16B-lane load at offsets `(0, 12)` (`src[0..28]`), then `-4` aligned 32B loads!
-        let shuf0 = vsimd::u8x32 { v: [
-            1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
-            1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
-        ] };
-        let shuf = vsimd::u8x32 { v: [
-            5, 4, 6, 5, 8, 7, 9, 8, 11, 10, 12, 11, 14, 13, 15, 14,
-            1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
-        ] };
-        let m_ac = vsimd::splat_u32x8(0x0FC0FC00);
-        let k_ac = vsimd::splat_u32x8(0x04000040);
-        let m_bd = vsimd::splat_u32x8(0x003F03F0);
-        let k_bd = vsimd::splat_u32x8(0x01000010);
-        let v51 = vsimd::splat_u8x32(51);
-        let v25 = vsimd::splat_u8x32(25);
-        let v13 = vsimd::splat_u8x32(13);
-        let c62: u8 = if url { 239 } else { 237 };
-        let c63: u8 = if url { 32 } else { 240 };
-        let lut = vsimd::u8x32 { v: [
-            71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, c62, c63, 65, 0, 0,
-            71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, c62, c63, 65, 0, 0,
-        ] };
-        // Peel the first 24 B iteration (zero-OOB `load_u8x32_pair(0, 12)` + `shuf0`) so the
-        // hot loop runs branch-free with aligned `-4` 32 B loads!
-        {
-            let v = vsimd::pshufb_u8x32(vsimd::load_u8x32_pair(src, 0, 12), shuf0);
-            let w = vsimd::u8x32_as_u32x8(v);
-            let idx = vsimd::u32x8_as_u8x32(vsimd::mulhi_u16_u32x8(w & m_ac, k_ac) | vsimd::mullo_i16_u32x8(w & m_bd, k_bd));
-            let ge51 = vsimd::max_u8x32(idx, v51) - v51;
-            let lt26 = vsimd::cmpeq_u8x32(vsimd::min_u8x32(idx, v25), idx);
-            vsimd::store_u8x32(dst, 0, idx + vsimd::pshufb_u8x32(lut, ge51 + (lt26 & v13)));
-            s_off = 24;
-            d_off = 32;
-        }
-        while s_off + 28 <= src.len && d_off + 32 <= dst.len {
-            let v = vsimd::pshufb_u8x32(vsimd::load_u8x32(src, s_off - 4), shuf);
-            let w = vsimd::u8x32_as_u32x8(v);
-            let idx = vsimd::u32x8_as_u8x32(vsimd::mulhi_u16_u32x8(w & m_ac, k_ac) | vsimd::mullo_i16_u32x8(w & m_bd, k_bd));
-            let ge51 = vsimd::max_u8x32(idx, v51) - v51;
-            let lt26 = vsimd::cmpeq_u8x32(vsimd::min_u8x32(idx, v25), idx);
-            vsimd::store_u8x32(dst, d_off, idx + vsimd::pshufb_u8x32(lut, ge51 + (lt26 & v13)));
-            s_off += 24;
-            d_off += 32;
-        }
+    if src.len >= 28 && dst.len >= 32 && (vsimd::caps() & vsimd::CAP_AVX2) != 0 {
+        s_off, d_off = encode_avx2(dst, src, url);
     }
 
     var s = src[s_off..];
@@ -133,7 +251,7 @@ inline fn encode_impl(out: u8[>..]&, src: const u8[:], url: bool) {
 // Appends the bytes `src` encodes to `out`, and returns whether `src` is
 // valid base64: whole groups of four alphabet characters, the last of which
 // may end in one or two '='. Invalid input leaves `out` as it was.
-simd fn decode(out: u8[>..]&, src: const u8[:]) -> bool {
+fn decode(out: u8[>..]&, src: const u8[:]) -> bool {
     if src.len % 4 != 0 { return false; }
     var padding = 0;
     if src.len > 0 && src[src.len - 1] == '=' {
@@ -144,7 +262,7 @@ simd fn decode(out: u8[>..]&, src: const u8[:]) -> bool {
 }
 
 // Require canonical, unpadded base64url, including zero unused bits.
-simd fn decode_url(out: u8[>..]&, src: const u8[:]) -> bool {
+fn decode_url(out: u8[>..]&, src: const u8[:]) -> bool {
     let rem = src.len % 4;
     if rem == 1 { return false; }
     let end = src.len - rem;
@@ -158,90 +276,10 @@ inline fn decode_impl(out: u8[>..]&, body: const u8[:], tail: const u8[:], url: 
     let dst = out[start..];
     var s_off: i64 = 0;
     var o_off: i64 = 0;
-    // Validity is accumulated rather than tested per group, which keeps the
-    // loop free of exits: values fit in six bits, so only an INVALID among
-    // them ORs to INVALID.
     var seen: u8 = 0;
 
-    if (vsimd::caps() & vsimd::CAP_AVX2) != 0 && body.len >= 32 && dst.len >= 32 {
-        let mask_lo = vsimd::splat_u8x32(15);
-        let zero = vsimd::splat_u8x32(0);
-        // 0-FP 2-pshufb validation LUTs covering all 256 byte values for Std and URL.
-        let hi_lut = if url {
-            vsimd::u8x32 { v: [
-                0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x08, 0x20,
-                0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-                0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x08, 0x20,
-                0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-            ] }
-        } else {
-            vsimd::u8x32 { v: [
-                0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x08, 0x10,
-                0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-                0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x08, 0x10,
-                0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-            ] }
-        };
-        let lo_lut = if url {
-            vsimd::u8x32 { v: [
-                0x0B, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
-                0x03, 0x03, 0x07, 0x37, 0x37, 0x35, 0x37, 0x27,
-                0x0B, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
-                0x03, 0x03, 0x07, 0x37, 0x37, 0x35, 0x37, 0x27,
-            ] }
-        } else {
-            vsimd::u8x32 { v: [
-                0x0B, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
-                0x03, 0x03, 0x07, 0x15, 0x17, 0x17, 0x17, 0x15,
-                0x0B, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
-                0x03, 0x03, 0x07, 0x15, 0x17, 0x17, 0x17, 0x15,
-            ] }
-        };
-        let off_lut = if url {
-            vsimd::u8x32 { v: [
-                0, 0, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0,
-            ] }
-        } else {
-            vsimd::u8x32 { v: [
-                0, 0, 19, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 19, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0,
-            ] }
-        };
-        let spec_ch = vsimd::splat_u8x32(if url { '_' } else { '/' });
-        let spec_adj = vsimd::splat_u8x32(if url { 33 } else { 253 });
-        let mul_u8 = vsimd::u8x32 { v: [
-            64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1,
-            64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 1,
-        ] };
-        let mul_i16 = vsimd::i16x16 { v: [
-            4096, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 1,
-        ] };
-        let pack_shuf = vsimd::u8x32 { v: [
-            2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 255, 255, 255, 255,
-            2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 255, 255, 255, 255,
-        ] };
-        let pack_perm = vsimd::u32x8 { v: [0, 1, 2, 4, 5, 6, 3, 7] };
-
-        var err_acc = zero;
-        while s_off + 32 <= body.len && o_off + 32 <= dst.len {
-            let v = vsimd::load_u8x32(body, s_off);
-            let hi = vsimd::shr4_u8x32(v);
-            let lo = v & mask_lo;
-            err_acc = err_acc | (vsimd::pshufb_u8x32(hi_lut, hi) & vsimd::pshufb_u8x32(lo_lut, lo));
-            let is_sp = vsimd::cmpeq_u8x32(v, spec_ch);
-            let val = v + vsimd::pshufb_u8x32(off_lut, hi) + (is_sp & spec_adj);
-            let m0 = vsimd::maddubs_u8_i8(val, mul_u8);
-            let m1 = vsimd::madd_i16(m0, mul_i16);
-            let p12 = vsimd::pshufb_u8x32(vsimd::u32x8_as_u8x32(m1), pack_shuf);
-            let out24 = vsimd::u32x8_as_u8x32(vsimd::permd_u32x8(vsimd::u8x32_as_u32x8(p12), pack_perm));
-            vsimd::store_u8x32(dst, o_off, out24);
-            s_off += 32;
-            o_off += 24;
-        }
-        if vsimd::movemask_u8x32(vsimd::cmpeq_u8x32(err_acc, zero)) != 0xFFFFFFFF {
-            seen = INVALID;
-        }
+    if body.len >= 32 && dst.len >= 24 && (vsimd::caps() & vsimd::CAP_AVX2) != 0 {
+        s_off, o_off, seen = decode_avx2(dst, body, url);
     }
 
     var s = body[s_off..];

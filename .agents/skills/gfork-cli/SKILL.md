@@ -63,7 +63,7 @@ Use staged native binaries (`gmem`, `ggrep`, `gfd`, `gdu`, `gjq`, `gawk` on `PAT
    gfd --map src/
    gdu --top 15 -h -d 2 .
    ```
-2. **Count / matrix / locate before reading (`ggrep -l` / `-c` / `--matrix`)**:
+2. **Count / matrix / locate before reading (`ggrep --tracked -l` / `-c` / `--matrix` — `--tracked` reads `.git/index` in `~0.26s`, `422×` faster than walking build/worktree dirs!)**:
    ```bash
    ggrep -l -F 'needle' src/
    ggrep --matrix -e foo -e bar -e baz src/

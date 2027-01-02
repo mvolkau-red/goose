@@ -3521,3 +3521,366 @@ fn policy_enforced_with_idx(pool: const u8[:], fns: const DeclFn[:], notes: cons
         }
     }
 }
+
+// ============================================================================
+// 54B-DECISION-META-LAWS: Hypothesis Conjecture `ChoiceTape` & Shortlex `(len, lex)` Shrinker
+// ============================================================================
+// Unified choice-sequence abstraction for PBT, stateful models, and TLA+ `engine::simulate()`.
+// Fail-closed contract:
+//   - Replay overrun (`pos + need > bytes.len`) sets `TAPE_OVERRUN` (NEVER silent `%` wrap!).
+//   - Out-of-bounds replay draw (`val > max_val`) sets `TAPE_INVALID` (never silent modulo bias!).
+//   - Every accepted shrink candidate satisfies strict shortlex descent `tape_is_strictly_smaller(cand, best)`
+//     AND `tape.status == TAPE_VALID`, bounded by `max_calls`.
+
+const TAPE_VALID:   u8 = 0;
+const TAPE_INVALID: u8 = 1;
+const TAPE_OVERRUN: u8 = 2;
+
+struct ChoiceSpan {
+    start: i32 = 0,
+    end:   i32 = 0,
+    label: u32 = 0,
+}
+
+root struct ChoiceTape {
+    bytes:     u8[>..]         = [],
+    spans:     ChoiceSpan[>..] = [],
+    pos:       i64             = 0,
+    max_bytes: i64             = 4096,
+    rng:       u64             = 0,
+    status:    u8              = TAPE_VALID,
+    recording: bool            = false,
+}
+
+pure inline fn tape_ok(t: const ChoiceTape&) -> bool { return t.status == TAPE_VALID; }
+inline fn tape_reject(t: ChoiceTape&) { if t.status == TAPE_VALID { t.status = TAPE_INVALID; } }
+
+fn tape_init_record(t: ChoiceTape&, seed: u64, max_bytes: i64 = 4096) {
+    t.bytes.clear();
+    t.spans.clear();
+    t.pos = 0;
+    t.max_bytes = if max_bytes > 0 { max_bytes } else { 0 };
+    t.rng = if seed != 0 { seed } else { 0x9E3779B97F4A7C15 };
+    t.status = TAPE_VALID;
+    t.recording = true;
+}
+
+fn tape_init_replay(t: ChoiceTape&, src: const u8[:]) {
+    t.bytes.clear();
+    t.spans.clear();
+    t.bytes.append(src);
+    t.pos = 0;
+    t.max_bytes = src.len;
+    t.rng = 0;
+    t.status = TAPE_VALID;
+    t.recording = false;
+}
+
+fn tape_next_rng(t: ChoiceTape&) -> u64 {
+    t.rng = t.rng + 0x9E3779B97F4A7C15;
+    return mix64(t.rng);
+}
+
+fn tape_begin_span(t: ChoiceTape&, label: u32 = 0) -> i64 {
+    let idx = t.spans.len;
+    t.spans.push(ChoiceSpan { start: t.pos as! i32, end: t.pos as! i32, label });
+    return idx;
+}
+
+fn tape_end_span(t: ChoiceTape&, idx: i64) {
+    if idx >= 0 && idx < t.spans.len {
+        t.spans[idx].end = t.pos as! i32;
+    }
+}
+
+// Draws `1` raw byte (fail-closed `TAPE_OVERRUN` on EOF in replay or `max_bytes` in record).
+fn tape_draw_u8(t: ChoiceTape&) -> u8 {
+    if t.status != TAPE_VALID { return 0; }
+    if t.recording {
+        if t.pos >= t.max_bytes {
+            t.status = TAPE_OVERRUN;
+            return 0;
+        }
+        let b = (tape_next_rng(t) & 0xFF) as! u8;
+        t.bytes.push(b);
+        t.pos += 1;
+        return b;
+    }
+    if t.pos >= t.bytes.len {
+        t.status = TAPE_OVERRUN;
+        return 0;
+    }
+    let b = t.bytes[t.pos];
+    t.pos += 1;
+    return b;
+}
+
+fn tape_draw_bool(t: ChoiceTape&) -> bool {
+    let b = tape_draw_u8(t);
+    if t.status != TAPE_VALID { return false; }
+    if !t.recording && b > 1 {
+        t.status = TAPE_INVALID;
+        return false;
+    }
+    if t.recording {
+        let bit: u8 = b & 1;
+        t.bytes[t.pos - 1] = bit;
+        return bit != 0;
+    }
+    return b != 0;
+}
+
+pure fn tape_u64_width(max_val: u64) -> i64 {
+    if max_val <= 0xFF { return 1; }
+    if max_val <= 0xFFFF { return 2; }
+    if max_val <= 0xFFFFFFFF { return 4; }
+    return 8;
+}
+
+// Draws an unsigned integer in `0..=max_val` using big-endian minimal width (1/2/4/8 B) so
+// shortlex byte minimization directly minimizes numeric value toward `0`!
+// Fail-closed: replay overrun -> `TAPE_OVERRUN`, replay `val > max_val` -> `TAPE_INVALID` (0 silent `%` wrap!).
+fn tape_draw_u64(t: ChoiceTape&, max_val: u64) -> u64 {
+    if t.status != TAPE_VALID { return 0; }
+    if max_val == 0 { return 0; }
+    let w = tape_u64_width(max_val);
+    if t.recording {
+        if t.pos + w > t.max_bytes {
+            t.status = TAPE_OVERRUN;
+            return 0;
+        }
+        let r = tape_next_rng(t);
+        let val = if max_val == 0xFFFFFFFFFFFFFFFF { r } else { r % (max_val + 1) };
+        var sh = (w - 1) * 8;
+        for _ in 0..w {
+            t.bytes.push(((val >> (sh as! u64)) & 0xFF) as! u8);
+            sh -= 8;
+        }
+        t.pos += w;
+        return val;
+    }
+    if t.pos + w > t.bytes.len {
+        t.status = TAPE_OVERRUN;
+        return 0;
+    }
+    var val: u64 = 0;
+    for i in 0..w {
+        val = (val << 8) | t.bytes[t.pos + i];
+    }
+    t.pos += w;
+    if val > max_val {
+        t.status = TAPE_INVALID;
+        return 0;
+    }
+    return val;
+}
+
+fn tape_draw_i64(t: ChoiceTape&, lo: i64, hi: i64) -> i64 {
+    if t.status != TAPE_VALID { return lo; }
+    if hi < lo {
+        t.status = TAPE_INVALID;
+        return 0;
+    }
+    let span_u: u64 = (hi as! u64) - (lo as! u64);
+    let off = tape_draw_u64(t, span_u);
+    if t.status != TAPE_VALID { return lo; }
+    return ((lo as! u64) + off) as! i64;
+}
+
+// Strict shortlex order `(len, lex)`: `true` iff `a` is strictly shorter, or equal length & lex-smaller.
+pure fn tape_is_strictly_smaller(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return a.len < b.len; }
+    for i in 0..a.len {
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return false;
+}
+
+struct TapeShrinkResult {
+    orig_len:          i64     = 0,
+    final_len:         i64     = 0,
+    oracle_calls:      i64     = 0,
+    steps_accepted:    i64     = 0,
+    strict_descent_ok: bool    = true,
+    shrunk:            u8[>..] = [],
+}
+
+// Single candidate-evaluation choke point: enforces `max_calls`, `TAPE_VALID`, unused-suffix trim,
+// and strict shortlex descent `tape_is_strictly_smaller(cand[..eff], best)` before mutating `best`.
+fn tape_try_cand<Oracle: fn(ChoiceTape&) -> bool>(
+    tape: ChoiceTape&, cand: const u8[:], best: u8[>..]&, best_spans: ChoiceSpan[>..]&,
+    res: TapeShrinkResult&, max_calls: i64
+) -> bool {
+    if res.oracle_calls >= max_calls || !tape_is_strictly_smaller(cand, best[..]) { return false; }
+    tape_init_replay(tape, cand);
+    res.oracle_calls += 1;
+    if !Oracle(tape) || tape.status != TAPE_VALID { return false; }
+    let eff = if tape.pos < cand.len { tape.pos } else { cand.len };
+    if !tape_is_strictly_smaller(cand[..eff], best[..]) {
+        res.strict_descent_ok = false;
+        return false;
+    }
+    best.clear();
+    best.append(cand[..eff]);
+    best_spans.clear();
+    for sp in tape.spans { best_spans.push(sp); }
+    res.steps_accepted += 1;
+    return true;
+}
+
+// Conjecture span-structured shortlex `(len, lex)` shrinker:
+//   - Enforces `tape.status == TAPE_VALID` on every replay (rejects overruns/invalid tapes even if oracle returns true).
+//   - Automatically trims unused suffix bytes (`tape.pos < cand.len`).
+//   - Runs span ddmin deletion, block/byte deletion, span zeroing, unified 2B/1B big-endian binary search toward 0,
+//     and lex-decreasing adjacent byte swap, strictly enforcing `tape_is_strictly_smaller(cand, best)` & `max_calls`.
+fn tape_shrink<Oracle: fn(ChoiceTape&) -> bool>(orig: const u8[:], max_calls: i64 = 512) -> TapeShrinkResult {
+    var res = TapeShrinkResult { orig_len: orig.len, final_len: orig.len, .. };
+    res.shrunk.append(orig);
+    if max_calls <= 0 { return res; }
+
+    var tape = ChoiceTape {};
+    var best: u8[>..] = [];
+    best.append(orig);
+    var best_spans: ChoiceSpan[>..] = [];
+
+    // Baseline check: fail closed if `orig` itself is invalid/overrun or does not satisfy `Oracle`.
+    tape_init_replay(tape, best[..]);
+    res.oracle_calls += 1;
+    if !Oracle(tape) || tape.status != TAPE_VALID {
+        res.final_len = best.len;
+        return res;
+    }
+    if tape.pos < best.len {
+        best.resize(tape.pos, 0);
+        res.steps_accepted += 1;
+    }
+    for sp in tape.spans { best_spans.push(sp); }
+
+    var cand: u8[>..] = [];
+    var try_pass = true;
+    while try_pass && res.oracle_calls < max_calls {
+        try_pass = false;
+
+        // Pass 1: Structured span ddmin deletion (removes whole op/record spans in O(log S) calls).
+        if best_spans.len > 0 && res.oracle_calls < max_calls {
+            var grp: i64 = if best_spans.len >= 4 { best_spans.len / 2 } else { 1 };
+            while grp >= 1 && res.oracle_calls < max_calls {
+                var si: i64 = 0;
+                while si < best_spans.len && res.oracle_calls < max_calls {
+                    let se = if si + grp < best_spans.len { si + grp } else { best_spans.len };
+                    let b0: i64 = best_spans[si].start;
+                    let b1: i64 = best_spans[se - 1].end;
+                    if b0 >= 0 && b1 > b0 && b1 <= best.len {
+                        cand.clear();
+                        if b0 > 0 { cand.append(best[..b0]); }
+                        if b1 < best.len { cand.append(best[b1..]); }
+                        if tape_try_cand(tape, cand[..], best, best_spans, res, max_calls, Oracle) {
+                            try_pass = true;
+                            break;
+                        }
+                    }
+                    si = se;
+                }
+                if try_pass { break; }
+                grp = if grp == 1 { 0 } else { grp / 2 };
+            }
+            if try_pass { continue; }
+        }
+
+        // Pass 2: Block byte deletion (8, 4, 2, 1 bytes) — catches unspanned tapes & trailing padding.
+        let del_sizes: i64[4] = [8, 4, 2, 1];
+        for ds in del_sizes {
+            if ds > best.len || res.oracle_calls >= max_calls { continue; }
+            var di: i64 = 0;
+            while di + ds <= best.len && res.oracle_calls < max_calls {
+                cand.clear();
+                if di > 0 { cand.append(best[..di]); }
+                if di + ds < best.len { cand.append(best[di + ds..]); }
+                if tape_try_cand(tape, cand[..], best, best_spans, res, max_calls, Oracle) {
+                    try_pass = true;
+                    break;
+                }
+                di += ds;
+            }
+            if try_pass { break; }
+        }
+        if try_pass { continue; }
+
+        // Pass 3: Zeroing non-zero spans in one call.
+        for sp in best_spans {
+            if res.oracle_calls >= max_calls { break; }
+            let s0: i64 = sp.start;
+            let s1: i64 = sp.end;
+            if s0 < 0 || s1 <= s0 || s1 > best.len { continue; }
+            var any_nz = false;
+            for k in s0..s1 { if best[k] != 0 { any_nz = true; break; } }
+            if !any_nz { continue; }
+            cand.clear();
+            cand.append(best[..]);
+            for k in s0..s1 { cand[k] = 0; }
+            if tape_try_cand(tape, cand[..], best, best_spans, res, max_calls, Oracle) {
+                try_pass = true;
+                break;
+            }
+        }
+        if try_pass { continue; }
+
+        // Pass 4: Unified 2B/1B big-endian binary search toward 0 (escapes carry plateaus like 3891 -> 1001!).
+        let widths: i64[2] = [2, 1];
+        for w in widths {
+            var pos: i64 = 0;
+            while pos + w <= best.len && res.oracle_calls < max_calls {
+                let cur_v: u64 = if w == 2 { ((best[pos] as u64) << 8) | best[pos + 1] } else { best[pos] };
+                if cur_v == 0 { pos += 1; continue; }
+                var lo: u64 = 0;
+                var hi: u64 = cur_v;
+                var shrunk_w = false;
+                while lo < hi && res.oracle_calls < max_calls {
+                    let mid = lo + (hi - lo) / 2;
+                    cand.clear();
+                    cand.append(best[..]);
+                    if w == 2 {
+                        cand[pos] = ((mid >> 8) & 0xFF) as! u8;
+                        cand[pos + 1] = (mid & 0xFF) as! u8;
+                    } else {
+                        cand[pos] = (mid & 0xFF) as! u8;
+                    }
+                    if tape_try_cand(tape, cand[..], best, best_spans, res, max_calls, Oracle) {
+                        hi = mid;
+                        shrunk_w = true;
+                        try_pass = true;
+                        if best.len < pos + w { break; }
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                if shrunk_w { break; }
+                pos += 1;
+            }
+            if try_pass { break; }
+        }
+        if try_pass { continue; }
+
+        // Pass 5: Lex-decreasing adjacent byte swap.
+        var si: i64 = 0;
+        while si + 1 < best.len && res.oracle_calls < max_calls {
+            if best[si] > best[si + 1] {
+                cand.clear();
+                cand.append(best[..]);
+                let tmp = cand[si];
+                cand[si] = cand[si + 1];
+                cand[si + 1] = tmp;
+                if tape_try_cand(tape, cand[..], best, best_spans, res, max_calls, Oracle) {
+                    try_pass = true;
+                    break;
+                }
+            }
+            si += 1;
+        }
+    }
+
+    res.shrunk.clear();
+    res.shrunk.append(best[..]);
+    res.final_len = best.len;
+    return res;
+}

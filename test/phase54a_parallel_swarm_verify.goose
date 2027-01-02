@@ -447,5 +447,16 @@ fn main() {
     assert(run_cmd([gmem_s, "sdlc", "hook"], out, err, p_pi3[..]) == 0);
     assert(trim(out[..]) == "{}");
     print("[54A-SWARM 6/6] Zero-poll 64B mmr.tip new-research delta bus in PreInvocation PASS\n"); flush_stdout();
+
+    // 7. Verify `<!-- gfork:pr-live:start/end -->` fenced PR #1 auto-refresh + validation (`<= 25 KB`, 0 mojibake).
+    let pr_sample = "# Gfork\n\n<!-- gfork:pr-live:start -->\n> OLD_STATUS\n<!-- gfork:pr-live:end -->\n\nBody text preserved.\n";
+    var pr_out: u8[>..] = [];
+    var pr_err: u8[>..] = [];
+    assert(gfork_mem::sdlc_replace_fenced_block(pr_sample, "<!-- gfork:pr-live:start -->", "<!-- gfork:pr-live:end -->",
+                                                "> **Live Status**: `142 DONE`", pr_out, pr_err));
+    assert(find_bytes(pr_out[..], "`142 DONE`") >= 0 && find_bytes(pr_out[..], "Body text preserved.") >= 0);
+    assert(find_bytes(pr_out[..], "OLD_STATUS") < 0);
+    assert(gfork_mem::sdlc_validate_pr_body(pr_out[..], pr_err));
+    print("[54A-SWARM 7/7] PR #1 fenced live-snapshot auto-refresh validation PASS\n"); flush_stdout();
     print("ALL 54A-PARALLEL-SWARM-READY VERIFICATIONS PASSED!\n");
 }

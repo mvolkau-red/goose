@@ -6,13 +6,21 @@
 //   - HTTP ETag & ACME JWS envelope builder
 import std;
 import os;
-import swar;
+import binary;
 import base64;
 
 namespace crypto;
 
 pure extern fn ct_barrier_u64(x: u64) -> u64 = "gs_ct_barrier_u64";
 extern fn secure_zero_u32_raw(p: u32&, n: i64) = "gs_secure_zero_u32";
+extern fn sha256_blocks_raw(st0: u32&, blocks: const u8[:]) -> i64 = "gs_sha256_blocks";
+pure extern fn aes_hash64(data: const u8[:], seed0: u64, seed1: u64) -> u64 = "gs_aes_hash64";
+extern fn aes128_ctr_nt_crc32c_raw(key16: const u8[:], nonce12: const u8[:], init_ctr: u32,
+                                   init_crc: u32, dst: u8[:], src: const u8[:]) -> u32 = "gs_aes128_ctr_nt_crc32c";
+extern fn aes128_gcm_seal_nt_raw(key16: const u8[:], nonce12: const u8[:], aad: const u8[:],
+                                 dst: u8[:], src: const u8[:], tag16: u8[:]) -> i64 = "gs_aes128_gcm_seal_nt";
+extern fn aes128_gcm_open_raw(key16: const u8[:], nonce12: const u8[:], aad: const u8[:],
+                              dst: u8[:], src: const u8[:], tag16: const u8[:]) -> i64 = "gs_aes128_gcm_open";
 
 @constant_time("strict")
 pure abortfree fn ct_u64_nz_mask(x: u64) -> u64 {
@@ -26,64 +34,30 @@ const SHA256_IV: u32[8] = [
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-const SHA256_K: u32[64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
 fn sha256_block(h0: u32[8], blk: const u8[:], off: i64) -> u32[8] {
     var h = h0;
-    var w: u32[64] = [0; 64];
-    for i in 0..16 {
-        w[i] = byte_swap(load_le32(blk, off + i * 4) as! u32);
+    if off >= 0 && blk.len - off >= 64 {
+        let _ = sha256_blocks_raw(h[0], blk[off..off + 64]);
     }
-    for i in 16..64 {
-        let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3];
-    var e = h[4]; var f = h[5]; var g = h[6]; var hh = h[7];
-    for i in 0..64 {
-        let S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        let ch = (e & f) ^ ((~e) & g);
-        let t1 = hh + S1 + ch + SHA256_K[i] + w[i];
-        let S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = S0 + maj;
-        hh = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
-    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-    secure_zero_u32_raw(w[0], 64);
     return h;
 }
 
 fn sha256_finish(h0: u32[8], msg: const u8[:], total_len: i64) -> u8[32] {
     var h = h0;
-    var off: i64 = 0;
-    while off + 64 <= msg.len {
-        h = sha256_block(h, msg, off);
-        off += 64;
+    let full = (msg.len / 64) * 64;
+    if full > 0 {
+        let _ = sha256_blocks_raw(h[0], msg[..full]);
     }
-    let rem = msg.len - off;
+    let rem = msg.len - full;
     var tail: u8[128] = [0; 128];
-    for i in 0..rem { tail[i] = msg[off + i]; }
+    for i in 0..rem { tail[i] = msg[full + i]; }
     tail[rem] = 0x80;
     let total_blk = if rem < 56 { 64 } else { 128 };
     let bit_len = (total_len as! u64) * 8;
     for i in 0..8 {
         tail[total_blk - 8 + i] = ((bit_len >> (((7 - i) * 8) as! u64)) & 255) as! u8;
     }
-    h = sha256_block(h, tail[..], 0);
-    if total_blk == 128 { h = sha256_block(h, tail[..], 64); }
+    let _ = sha256_blocks_raw(h[0], tail[..total_blk]);
     secure_zero(tail[..]);
 
     var out: u8[32] = [0; 32];
@@ -124,13 +98,14 @@ fn sha256_update(st: Sha256&, data: const u8[:]) {
         st.buf_len += take;
         off += take;
         if st.buf_len == 64 {
-            st.h = sha256_block(st.h, st.buf[..], 0);
+            let _ = sha256_blocks_raw(st.h[0], st.buf[..]);
             st.buf_len = 0;
         }
     }
-    while off + 64 <= n {
-        st.h = sha256_block(st.h, data, off);
-        off += 64;
+    let full = ((n - off) / 64) * 64;
+    if full > 0 {
+        let _ = sha256_blocks_raw(st.h[0], data[off..off + full]);
+        off += full;
     }
     if off < n {
         let rem = n - off;
@@ -143,24 +118,17 @@ fn sha256_final(st: const Sha256&) -> u8[32] {
     return sha256_finish(st.h, st.buf[0..st.buf_len], st.total_len);
 }
 
-// Fast hex encoder powered by `swar::lut16` (`pshufb` 16 bytes -> 32 hex chars directly into `out`).
+// Wipes streaming SHA-256 / HMAC midstate and partial block buffer.
+fn sha256_zeroize(st: Sha256&) {
+    secure_zero_u32_raw(st.h[0], 8);
+    secure_zero(st.buf[..]);
+    st.buf_len = 0;
+    st.total_len = 0;
+}
+
+// Delegates to canonical branchless Skovoroda `binary::append_hex`.
 fn to_hex(bytes: const u8[:], out: u8[>..]&) {
-    let hex_lut = "0123456789abcdef";
-    let start = out.len;
-    out.resize(start + bytes.len * 2, 0);
-    var nibs: u8[64] = [0; 64];
-    var i:    i64    = 0;
-    while i < bytes.len {
-        let chunk = min(32, bytes.len - i);
-        for k in 0..chunk {
-            let b = bytes[i + k];
-            nibs[k * 2] = b >> 4;
-            nibs[k * 2 + 1] = b & 15;
-        }
-        let dst = start + i * 2;
-        swar::lut16(hex_lut, nibs[..chunk * 2], out[dst..dst + chunk * 2]);
-        i += chunk;
-    }
+    binary::append_hex(out, bytes);
 }
 
 fn sha256_hex(msg: const u8[:], out: u8[>..]&) {
@@ -1027,4 +995,75 @@ fn chacha20_poly1305_open(key: const u8[:], nonce: const u8[:], aad: const u8[:]
     out.resize(start + ct_len, 0);
     chacha20_xor(key, 1, nonce, ct, out[start..start + ct_len]);
     return true;
+}
+
+// ============================================================================
+// Hardware-Accelerated AES-128-GCM AEAD & Triple-Fused NT+AES-CTR+CRC32C
+// (Backed by `54A-HW-CRYPTO-AEAD` 4-way Karatsuba PCLMULQDQ / AES-NI + SW parity)
+// ============================================================================
+
+const AES128_GCM_MAX_LEN: i64 = 68719476704; // NIST SP 800-38D §5.2.1.1 (2^36 - 32 bytes)
+
+// Zero-alloc 1-pass AES-128-GCM seal into caller-owned `dst` and `tag16`; zeroizes both on error.
+@constant_time
+fn aes128_gcm_seal_into(key: const u8[:], nonce: const u8[:], aad: const u8[:],
+                        dst: u8[:], plaintext: const u8[:], tag16: u8[:]) -> bool {
+    if key.len != 16 || nonce.len != 12 || dst.len != plaintext.len || tag16.len != 16 ||
+       plaintext.len > AES128_GCM_MAX_LEN {
+        return false;
+    }
+    let rc = aes128_gcm_seal_nt_raw(key, nonce, aad, dst, plaintext, tag16);
+    if rc != 1 {
+        if dst.len > 0 { secure_zero(dst); }
+        secure_zero(tag16);
+        return false;
+    }
+    return true;
+}
+
+// Seals `plaintext` + `aad` under 16-byte `key` & 12-byte `nonce`, appending `ciphertext || tag16` to `out`.
+// Uses 1-pass 4-way Karatsuba PCLMULQDQ + adaptive NT store (`>= 256 KiB`); rolls back & zeroizes on error.
+@constant_time
+fn aes128_gcm_seal(key: const u8[:], nonce: const u8[:], aad: const u8[:],
+                   plaintext: const u8[:], out: u8[>..]&) -> bool {
+    if key.len != 16 || nonce.len != 12 || plaintext.len > AES128_GCM_MAX_LEN { return false; }
+    let start = out.len;
+    out.resize(start + plaintext.len + 16, 0);
+    if !aes128_gcm_seal_into(key, nonce, aad, out[start..start + plaintext.len],
+                             plaintext, out[start + plaintext.len..start + plaintext.len + 16]) {
+        out.resize(start, 0);
+        return false;
+    }
+    return true;
+}
+
+// Authenticates `ct_and_tag` in constant time and decrypts into `out`; zeroizes & rolls back on tag failure.
+@constant_time
+fn aes128_gcm_open(key: const u8[:], nonce: const u8[:], aad: const u8[:],
+                   ct_and_tag: const u8[:], out: u8[>..]&) -> bool {
+    if key.len != 16 || nonce.len != 12 || ct_and_tag.len < 16 { return false; }
+    let ct_len = ct_and_tag.len - 16;
+    if ct_len > AES128_GCM_MAX_LEN { return false; }
+    let start = out.len;
+    out.resize(start + ct_len, 0);
+    let rc = aes128_gcm_open_raw(key, nonce, aad,
+                                 out[start..start + ct_len],
+                                 ct_and_tag[0..ct_len],
+                                 ct_and_tag[ct_len..]);
+    if rc != 1 {
+        secure_zero(out[start..]);
+        out.resize(start, 0);
+        return false;
+    }
+    return true;
+}
+
+// 1-pass triple-fused AES-128-CTR + adaptive NT store (`>= 256 KiB`) + ciphertext CRC32C.
+// Caller must pass disjoint or identical (`dst == src`) slices; rejects 32-bit counter wraparound.
+fn aes128_ctr_nt_crc32c(key: const u8[:], nonce: const u8[:], init_ctr: u32, init_crc: u32,
+                        dst: u8[:], src: const u8[:]) -> u32, bool {
+    if key.len != 16 || nonce.len != 12 || dst.len != src.len { return 0, false; }
+    let blocks = (src.len + 15) / 16;
+    if blocks > (0x100000000 - (init_ctr as i64)) { return 0, false; }
+    return aes128_ctr_nt_crc32c_raw(key, nonce, init_ctr, init_crc, dst, src), true;
 }

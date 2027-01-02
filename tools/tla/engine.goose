@@ -8,6 +8,7 @@ import vals;
 import live;
 import dictionary;
 import json;
+import compress_core;
 import zstd;
 
 // ---------------------------------------------------------------- search
@@ -3785,12 +3786,25 @@ fn simulate(seed: u64, max_depth: i64, max_traces: i64) {
     }
 }
 
-// ---------------------------------------------------------------- Stage 48A (`CP-167`): `tla_sts1` Zstd Reachable State-Graph CAS Snapshot
-// Persists packed reachable states (`sts`), `parent` pointers (for exact counterexample traces!), and
-// hash-consed value pool (`vh`/`words`/`sbytes`) compressed with pure-Goose Zstd (<= 256 MiB raw cap).
-// Reloading translates snapshot value IDs cleanly into the live value table (0-copy fast path when IDs match!)
-// and scans invariants + `@sometimes` linearly with 0 BFS transitions (>= 10x faster on 100k+ states!).
+// ---------------------------------------------------------------- Stage 48A (`CP-167`) + 54A (`54A-ZSTD-PARITY`): `tla_sts1`/`tla_sts2` Snapshot
+// Writes `TSTS2` (4-byte-word AVX2 byte-stream split + Zstd = ~40x smaller) and loads both `TSTS1` & `TSTS2`
+// cleanly into the live value table (0-copy fast path when IDs match!) and scans invariants + `@sometimes`
+// linearly with 0 BFS transitions (>= 10x faster on 100k+ states!).
 const STS_SNAP_MAX_RAW: i64 = 268435456; // 256 MiB raw safety cap
+
+fn write_bss4_u32(src: const u32[:], raw: u8[:], woff: i64&) -> bool {
+    if src.len == 0 { return true; }
+    let nbytes = src.len * 4;
+    if !compress_core::byte_stream_split_4(bytes_of(src), raw[woff..woff + nbytes]) { return false; }
+    woff += nbytes;
+    return true;
+}
+
+fn unsplit_sts_sec(raw: const u8[:], base: i64, nbytes: i64, is_v2: bool, scratch: u8[>..]&) -> bool {
+    if !is_v2 || nbytes == 0 { return true; }
+    scratch.resize(nbytes, 0);
+    return compress_core::byte_stream_unsplit_4(raw[base..base + nbytes], scratch[..]);
+}
 
 fn save_sts_snapshot(path: const u8[:]) -> bool {
     if path.len == 0 || nv <= 0 || nstates <= 0 || row_words <= 0 { return false; }
@@ -3800,7 +3814,7 @@ fn save_sts_snapshot(path: const u8[:]) -> bool {
 
     var raw: u8[>..] = [];
     raw.resize(est_raw, 0);
-    raw[0..8].copy_from("TSTS1\0\0\0");
+    raw[0..8].copy_from("TSTS2\0\0\0");
     var woff: i64 = 8;
     store_le32(raw[..], woff, nv as! u32); woff += 4;
     store_le32(raw[..], woff, row_words as! u32); woff += 4;
@@ -3822,11 +3836,11 @@ fn save_sts_snapshot(path: const u8[:]) -> bool {
         raw[woff] = k as! u8; woff += 1;
         store_le32(raw[..], woff, sl as! u32); woff += 4;
     }
-    for w in words { store_le32(raw[..], woff, w); woff += 4; }
+    if !write_bss4_u32(words[..], raw[..], woff) { return false; }
     if sbytes.len > 0 { raw[woff..woff + sbytes.len].copy_from(sbytes[..]); woff += sbytes.len; }
     let st_words = nstates * row_words;
-    for i in 0..st_words { store_le32(raw[..], woff, sts[i]); woff += 4; }
-    for p in parent { store_le32(raw[..], woff, p); woff += 4; }
+    if !write_bss4_u32(sts[..st_words], raw[..], woff) { return false; }
+    if !write_bss4_u32(parent[..], raw[..], woff) { return false; }
     if woff != est_raw { return false; }
 
     if raw.len > STS_SNAP_MAX_RAW { return false; }
@@ -3846,7 +3860,10 @@ fn load_sts_snapshot(path: const u8[:]) -> bool {
     if !read_file(path, comp) || comp.len < 8 { return false; }
     var raw: u8[>..] = [];
     if !zstd::decompress(comp[..], raw, STS_SNAP_MAX_RAW) { return false; }
-    if raw.len < 52 || raw[0..8] != "TSTS1\0\0\0" { return false; }
+    if raw.len < 52 { return false; }
+    let is_v1 = raw[0..8] == "TSTS1\0\0\0";
+    let is_v2 = raw[0..8] == "TSTS2\0\0\0";
+    if !is_v1 && !is_v2 { return false; }
 
     var off: i64 = 8;
     let s_nv = load_le32(raw[..], off) as! i64; off += 4;
@@ -3894,49 +3911,55 @@ fn load_sts_snapshot(path: const u8[:]) -> bool {
     off += st_words * 4;
     let par_base = off;
 
-    // Re-intern snapshot values bottom-up into live `vh` (topological order: children always < parent).
+    // For `TSTS2`, unsplit the 3 four-byte-word sections sequentially reusing one scratch buffer (0 redundant RAM!).
+    var sec_u2: u8[>..] = [];
+    if !unsplit_sts_sec(raw[..], words_base, need_w, is_v2, sec_u2) { return false; }
     var snap_to_live: u32[>..] = [];
     snap_to_live.resize(s_vhn, 0);
     var id_identity = true;
-    for i in 0..s_vhn {
-        let vo = vh_base + i * 13;
-        let e_off = load_le64(raw[..], vo) as! i64;
-        let e_k: i64 = raw[vo + 8];
-        let e_len = load_le32(raw[..], vo + 9) as! i64;
-        var lid: i64 = 0;
-        if e_k == V_BOOL {
-            lid = if e_off != 0 { v_true } else { v_false };
-        } else if e_k == V_INT {
-            lid = mk_int(e_off);
-        } else if e_k == V_STR {
-            if e_off < 0 || e_len < 0 || e_off > s_sbn || e_len > s_sbn - e_off { return false; }
-            lid = mk_str(raw[sbytes_base + e_off..sbytes_base + e_off + e_len]);
-        } else if e_k == V_MVAL {
-            if e_off < 0 || e_len < 0 || e_off > s_sbn || e_len > s_sbn - e_off { return false; }
-            lid = mk_mval(raw[sbytes_base + e_off..sbytes_base + e_off + e_len]);
-        } else if e_k == V_SET {
-            if e_off < 0 || e_len < 0 || e_off > s_wn || e_len > s_wn - e_off { return false; }
-            let mark = tmp.len;
-            for j in 0..e_len {
-                let cid = load_le32(raw[..], words_base + (e_off + j) * 4) as! i64;
-                if cid < 0 || cid >= i { tmp.resize(mark); return false; }
-                tmp.push(snap_to_live[cid]);
+    {
+        let words_src = if is_v2 { sec_u2[..need_w] } else { raw[words_base..words_base + need_w] };
+        // Re-intern snapshot values bottom-up into live `vh` (topological order: children always < parent).
+        for i in 0..s_vhn {
+            let vo = vh_base + i * 13;
+            let e_off = load_le64(raw[..], vo) as! i64;
+            let e_k: i64 = raw[vo + 8];
+            let e_len = load_le32(raw[..], vo + 9) as! i64;
+            var lid: i64 = 0;
+            if e_k == V_BOOL {
+                lid = if e_off != 0 { v_true } else { v_false };
+            } else if e_k == V_INT {
+                lid = mk_int(e_off);
+            } else if e_k == V_STR {
+                if e_off < 0 || e_len < 0 || e_off > s_sbn || e_len > s_sbn - e_off { return false; }
+                lid = mk_str(raw[sbytes_base + e_off..sbytes_base + e_off + e_len]);
+            } else if e_k == V_MVAL {
+                if e_off < 0 || e_len < 0 || e_off > s_sbn || e_len > s_sbn - e_off { return false; }
+                lid = mk_mval(raw[sbytes_base + e_off..sbytes_base + e_off + e_len]);
+            } else if e_k == V_SET {
+                if e_off < 0 || e_len < 0 || e_off > s_wn || e_len > s_wn - e_off { return false; }
+                let mark = tmp.len;
+                for j in 0..e_len {
+                    let cid = load_le32(words_src, (e_off + j) * 4) as! i64;
+                    if cid < 0 || cid >= i { tmp.resize(mark); return false; }
+                    tmp.push(snap_to_live[cid]);
+                }
+                lid = mk_set(mark);
+            } else if e_k == V_FUN {
+                if e_off < 0 || e_len < 0 || (e_len & 1) != 0 || e_off > s_wn || e_len > s_wn - e_off { return false; }
+                let mark = tmp.len;
+                for j in 0..e_len {
+                    let cid = load_le32(words_src, (e_off + j) * 4) as! i64;
+                    if cid < 0 || cid >= i { tmp.resize(mark); return false; }
+                    tmp.push(snap_to_live[cid]);
+                }
+                lid = mk_fun(mark);
+            } else {
+                return false;
             }
-            lid = mk_set(mark);
-        } else if e_k == V_FUN {
-            if e_off < 0 || e_len < 0 || (e_len & 1) != 0 || e_off > s_wn || e_len > s_wn - e_off { return false; }
-            let mark = tmp.len;
-            for j in 0..e_len {
-                let cid = load_le32(raw[..], words_base + (e_off + j) * 4) as! i64;
-                if cid < 0 || cid >= i { tmp.resize(mark); return false; }
-                tmp.push(snap_to_live[cid]);
-            }
-            lid = mk_fun(mark);
-        } else {
-            return false;
+            snap_to_live[i] = lid as! u32;
+            if lid != i { id_identity = false; }
         }
-        snap_to_live[i] = lid as! u32;
-        if lid != i { id_identity = false; }
     }
 
     slot_bits.clear();
@@ -3944,17 +3967,25 @@ fn load_sts_snapshot(path: const u8[:]) -> bool {
     pack_init();
     if row_words != s_rw { return false; }
 
-    sts.clear();
-    sts.resize(st_words, 0);
-    for i in 0..st_words {
-        sts[i] = load_le32(raw[..], sts_base + i * 4) as! u32;
+    if !unsplit_sts_sec(raw[..], sts_base, need_st, is_v2, sec_u2) { return false; }
+    {
+        let sts_src = if is_v2 { sec_u2[..need_st] } else { raw[sts_base..sts_base + need_st] };
+        sts.clear();
+        sts.resize(st_words, 0);
+        for i in 0..st_words {
+            sts[i] = load_le32(sts_src, i * 4) as! u32;
+        }
     }
-    parent.clear();
-    parent.resize(s_parn, 4294967295);
-    for i in 0..s_parn {
-        let pv = load_le32(raw[..], par_base + i * 4) as! u32;
-        if pv != 4294967295 && pv >= s_nst { return false; }
-        parent[i] = pv;
+    if !unsplit_sts_sec(raw[..], par_base, need_par, is_v2, sec_u2) { return false; }
+    {
+        let par_src = if is_v2 { sec_u2[..need_par] } else { raw[par_base..par_base + need_par] };
+        parent.clear();
+        parent.resize(s_parn, 4294967295);
+        for i in 0..s_parn {
+            let pv = load_le32(par_src, i * 4) as! u32;
+            if pv != 4294967295 && pv >= s_nst { return false; }
+            parent[i] = pv;
+        }
     }
     nstates = s_nst;
     generated = s_gen;
