@@ -21,6 +21,7 @@ import tls_crypto;
 import zstd;
 import gzip;
 import json;
+import http;
 import search;
 
 namespace http_client;

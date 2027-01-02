@@ -165,17 +165,18 @@ pure fn make_http_host_lut() -> NibbleLut {
     return build_nibble_lut_mask(m);
 }
 
-const LUT_HTML:          NibbleLut = search::make_html_lut();
-const LUT_CSV:           NibbleLut = search::make_csv_lut();
-const LUT_HTTP_DELIM:    NibbleLut = search::make_http_delim_lut();
-const LUT_JSON_ESC:      NibbleLut = search::make_json_escape_lut();
-const LUT_HTTP_CTL:      NibbleLut = search::make_http_ctl_delim_lut();
-const LUT_HTTP_HDR_NAME: NibbleLut = search::make_http_hdr_name_lut();
-const LUT_HTTP_TCHAR:    NibbleLut = search::make_http_tchar_lut();
-const LUT_HTTP_HOST:     NibbleLut = search::make_http_host_lut();
-const LUT_CRLF:          NibbleLut = search::build_nibble_lut("\r\n");
-const LUT_URL_DEC:       NibbleLut = search::make_url_dec_lut();
-const LUT_URL_ENC:       NibbleLut = search::make_url_enc_lut();
+// Pre-baked `.rodata` 2x16B nibble LUT literals (zero comptime/startup init; verified 0..256 by `verify_all_luts()`).
+const LUT_HTML:          NibbleLut = NibbleLut { lo: [0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 2, 0, 2, 0], hi: [0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+const LUT_CSV:           NibbleLut = NibbleLut { lo: [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 1, 0, 0], hi: [1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+const LUT_HTTP_DELIM:    NibbleLut = NibbleLut { lo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 1, 0, 0], hi: [1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+const LUT_JSON_ESC:      NibbleLut = NibbleLut { lo: [1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 5, 1, 1, 1], hi: [1, 1, 2, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+const LUT_HTTP_CTL:      NibbleLut = NibbleLut { lo: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 5], hi: [1, 1, 0, 2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0] };
+const LUT_HTTP_HDR_NAME: NibbleLut = NibbleLut { lo: [3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 5, 1, 1, 1, 1, 9], hi: [1, 1, 2, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0] };
+const LUT_HTTP_TCHAR:    NibbleLut = NibbleLut { lo: [11, 1, 3, 1, 1, 1, 1, 1, 3, 3, 5, 53, 23, 53, 5, 39], hi: [1, 1, 2, 4, 8, 16, 0, 32, 1, 1, 1, 1, 1, 1, 1, 1] };
+const LUT_HTTP_HOST:     NibbleLut = NibbleLut { lo: [11, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 39, 55, 37, 21, 39], hi: [1, 1, 2, 4, 8, 16, 8, 32, 1, 1, 1, 1, 1, 1, 1, 1] };
+const LUT_CRLF:          NibbleLut = NibbleLut { lo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0], hi: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+const LUT_URL_DEC:       NibbleLut = NibbleLut { lo: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], hi: [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+const LUT_URL_ENC:       NibbleLut = NibbleLut { lo: [11, 3, 3, 3, 3, 3, 3, 3, 3, 3, 7, 55, 55, 53, 21, 39], hi: [1, 1, 2, 4, 8, 16, 8, 32, 1, 1, 1, 1, 1, 1, 1, 1] };
 
 // Exhaustive 0..256 equivalence check for all 11 standard nibble LUTs.
 // Verified at compile time via explicit `#run` in test suites (`assert(search::verify_all_luts())`).

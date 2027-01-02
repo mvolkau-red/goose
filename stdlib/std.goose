@@ -2565,6 +2565,28 @@ fn format_replaced(out: u8[>..]&, s: u8[:], old: u8[:], with: u8[:]) {
 // or values above U+10FFFF). Backed by Keiser-Lemire 3-table SIMD `gs_valid_utf8`.
 pure extern fn valid_utf8(s: const u8[:]) -> bool = "gs_valid_utf8";
 
+// Zero-byte sealed compile-time UTF-8 proof witness (legacy compat).
+sealed struct ValidUtf8Witness {}
+
+trusted fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
+    if !valid_utf8(s) { return ValidUtf8Witness {}, false; }
+    return ValidUtf8Witness {}, true;
+}
+
+// Zero-`trusted` slice-bound UTF-8 proof witness (exact 16 B slice ABI, unforgeable outside `stdlib/std.goose`).
+sealed struct ValidUtf8Slice {
+    raw: const u8[:] = "",
+}
+
+pure fn validate_utf8_slice(s: const u8[:]) -> ValidUtf8Slice, bool {
+    if !valid_utf8(s) { return ValidUtf8Slice { raw: s[0..0] }, false; }
+    return ValidUtf8Slice { raw: s }, true;
+}
+
+pure inline fn utf8_bytes(w: ValidUtf8Slice) -> const u8[:] {
+    return w.raw;
+}
+
 // The non-ASCII part of the decoder, shared by both entry points. Work
 // at a byte offset in the original slice, so iteration needs no new
 // slice or empty-input test for every code point.

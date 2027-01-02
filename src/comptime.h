@@ -1032,6 +1032,31 @@ inline string BuildTargetSigForMask(const Tgt &tgt, uint8_t mask) {
     return out;
 }
 
+static bool IsPathUnderStdlibDirs(const string &abs_p, const vector<string> &stdlibdirs, const string &exedir) {
+    string norm = ForwardSlashes(abs_p);
+    auto has_dir_prefix = [&](const string &raw_dir) -> bool {
+        if (raw_dir.empty()) return false;
+        string sdn = ForwardSlashes(AbsolutePath(raw_dir));
+        if (sdn.empty()) return false;
+        if (sdn.back() != '/') sdn += '/';
+        if (norm.size() <= sdn.size()) return false;
+#ifdef _WIN32
+        for (size_t i = 0; i < sdn.size(); i++) {
+            if (tolower((unsigned char)norm[i]) != tolower((unsigned char)sdn[i])) return false;
+        }
+        return true;
+#else
+        return norm.compare(0, sdn.size(), sdn) == 0;
+#endif
+    };
+    for (auto &sd : stdlibdirs) if (has_dir_prefix(sd)) return true;
+    if (!exedir.empty()) {
+        string std_sub = cat(exedir, (exedir.back() == '/' || exedir.back() == '\\') ? "stdlib" : "/stdlib");
+        if (has_dir_prefix(std_sub)) return true;
+    }
+    return false;
+}
+
 // Fast lexical import-graph hasher (runs BEFORE ParseProgram so warm cache hits cost <0.2 ms).
 // Returns false if any `from <pkg>`, `#import`/`#run`/`#insert`/`#platform`/`#include`,
 // `embed_file`/`embed_shader`, raw/triple-quoted string, or `goose.toml` is encountered.
@@ -1060,7 +1085,10 @@ bool HashComptimeSourceGraphEx(const string &vtext, const string &vpath, const s
         rel += ".goose";
         if (allow_local) {
             string cand = cat(root_dir, rel);
-            if (FileExists(cand)) return { AbsolutePath(cand), false };
+            if (FileExists(cand)) {
+                string abs_c = AbsolutePath(cand);
+                return { abs_c, IsPathUnderStdlibDirs(abs_c, stdlibdirs, exedir) };
+            }
         }
         for (auto &sd : stdlibdirs) {
             string cand = cat(sd, "/", rel);
@@ -1796,9 +1824,13 @@ inline string ScopeComptimeImports(const string &all_imports, const string &call
         }
         {
             string cand = cat(dir, rel, ".goose");
-            if (FileExists(cand) &&
-                (is_rel || norm_origin.empty() || ForwardSlashes(AbsolutePath(cand)) != norm_origin))
-                return cand;
+            if (FileExists(cand)) {
+                string abs_c = AbsolutePath(cand);
+                if (is_rel || norm_origin.empty() || ForwardSlashes(abs_c) != norm_origin) {
+                    is_std = IsPathUnderStdlibDirs(abs_c, stdlibdirs, exedir);
+                    return cand;
+                }
+            }
         }
         if (!is_rel) {
             for (auto &sd : stdlibdirs) {
@@ -2066,12 +2098,80 @@ static bool MentionsIdent(string_view hay, string_view ident) {
     return false;
 }
 
+// Reads a file's authoritative `namespace <ident>;` header directive (which Goose requires
+// before all declarations) directly from `ast.sources[target_fi]`. Returns `""` if none.
+static string ExtractFileNamespace(const Ast &ast, int target_fi) {
+    if (target_fi < 0 || (size_t)target_fi >= ast.sources.size() || !ast.sources[target_fi].second) return {};
+    string_view src = *ast.sources[target_fi].second;
+    size_t i = 0, n = src.size();
+    auto read_id = [&]() -> string_view {
+        size_t s = i;
+        while (i < n && (isalnum((unsigned char)src[i]) || src[i] == '_')) i++;
+        return src.substr(s, i - s);
+    };
+    auto skip_stmt = [&]() {
+        while (i < n) {
+            CtSkipWsComment(src, i);
+            if (i >= n) return;
+            if (src[i] == '"' || src[i] == '\'') { CtSkipString(src, i); continue; }
+            if (src[i] == ';') { i++; return; }
+            i++;
+        }
+    };
+    while (i < n) {
+        CtSkipWsComment(src, i);
+        if (i >= n) break;
+        if (src[i] == '#') {
+            i++;
+            CtSkipWsComment(src, i);
+            auto kw = read_id();
+            if (kw == "import" || kw == "platform") { skip_stmt(); continue; }
+            break;
+        }
+        if (!isalpha((unsigned char)src[i]) && src[i] != '_') break;
+        auto kw = read_id();
+        if (kw == "import") { skip_stmt(); continue; }
+        if (kw == "namespace") {
+            CtSkipWsComment(src, i);
+            auto nm = read_id();
+            CtSkipWsComment(src, i);
+            if (!nm.empty() && i < n && src[i] == ';') return string(nm);
+            // `namespace alias = target;` — skip and continue scanning header.
+            skip_stmt();
+            continue;
+        }
+        break;
+    }
+    return {};
+}
+
+static inline string ComptimeEntryQName(string_view file_ns) {
+    return file_ns.empty() ? string("main") : cat(file_ns, "::__ct_run_entry");
+}
+
+static string BuildComptimeSource(string_view imports, string_view file_ns, string_view declared,
+                                  string_view local_decls, string_view body_stmts) {
+    string out;
+    Append(out, imports, "\n");
+    if (!file_ns.empty()) Append(out, "namespace ", file_ns, ";\n");
+    Append(out, declared, local_decls);
+    if (file_ns.empty()) {
+        Append(out, "fn main() {\n", body_stmts, "}\n");
+    } else {
+        Append(out, "fn __ct_run_entry() {\n", body_stmts, "}\nfn ::main() {\n    ",
+               file_ns, "::__ct_run_entry();\n}\n");
+    }
+    return out;
+}
+
 // Dumps pure fns, consts, and types from `origin_fileidx` transitively referenced by `seeds`.
 // Used by `#run`, auto-baked `const X = pure_fn(...)`, and Stage-0 typed note evaluation.
 static string DumpSameFilePureDecls(const Ast &ast, int origin_fileidx, const vector<string> &seeds,
                                     const set<pair<int, int>> &skip_vd_lines = {},
                                     vector<string> *out_chunks = nullptr,
-                                    bool strip_file_ns = true) {
+                                    bool strip_file_ns = true,
+                                    string *out_file_ns = nullptr) {
+    if (out_file_ns) out_file_ns->clear();
     if (origin_fileidx < 0 || seeds.empty()) return {};
     auto origin_of = [&](int fi) {
         int seen = 0;
@@ -2080,45 +2180,57 @@ static string DumpSameFilePureDecls(const Ast &ast, int origin_fileidx, const ve
         return fi;
     };
     int target_fi = origin_of(origin_fileidx);
+    string file_ns = (strip_file_ns || out_file_ns) ? ExtractFileNamespace(ast, target_fi) : string();
+    if (out_file_ns) *out_file_ns = file_ns;
+    auto extract_ns = [&](string_view qn, string_view nm) -> string_view {
+        if (qn.size() > nm.size() + 2 && qn.compare(qn.size() - nm.size(), nm.size(), nm) == 0 &&
+            qn[qn.size() - nm.size() - 1] == ':' && qn[qn.size() - nm.size() - 2] == ':')
+            return qn.substr(0, qn.size() - nm.size() - 2);
+        return {};
+    };
+    auto rewrite_qname = [&](string_view qn, string_view nm, string &tmp_buf) -> string_view {
+        if (!strip_file_ns) return qn;
+        auto dns = extract_ns(qn, nm);
+        if (dns == file_ns) return nm;
+        if (!file_ns.empty() && dns.empty() && qn == nm) {
+            tmp_buf = cat("::", nm);
+            return tmp_buf;
+        }
+        return qn;
+    };
     auto dump_decl = [&](Node *d) {
         string t;
-        if (auto fd = Is<FnDecl>(d)) {
-            auto saved = std::move(fd->sf->notes);
-            auto sq = fd->sf->qname;
-            if (strip_file_ns) fd->sf->qname = fd->sf->name;
+        string tmp_qn;
+        auto dump_named = [&](auto *obj) {
+            auto saved = std::move(obj->notes);
+            auto sq = obj->qname;
+            obj->qname = rewrite_qname(sq, obj->name, tmp_qn);
             d->Dump(t, 0);
-            fd->sf->qname = sq;
-            fd->sf->notes = std::move(saved);
+            obj->qname = sq;
+            obj->notes = std::move(saved);
             t += "\n";
-        } else if (auto sd = Is<StructDecl>(d)) {
-            auto saved = std::move(sd->st->notes);
-            auto sq = sd->st->qname;
-            if (strip_file_ns) sd->st->qname = sd->st->name;
-            d->Dump(t, 0);
-            sd->st->qname = sq;
-            sd->st->notes = std::move(saved);
-            t += "\n";
-        } else if (auto ed = Is<EnumDecl>(d)) {
-            auto saved = std::move(ed->en->notes);
-            auto sq = ed->en->qname;
-            if (strip_file_ns) ed->en->qname = ed->en->name;
-            d->Dump(t, 0);
-            ed->en->qname = sq;
-            ed->en->notes = std::move(saved);
-            t += "\n";
-        } else if (auto ad = Is<AliasDecl>(d)) {
-            auto saved = std::move(ad->al->notes);
-            auto sq = ad->al->qname;
-            if (strip_file_ns) ad->al->qname = ad->al->name;
-            d->Dump(t, 0);
-            ad->al->qname = sq;
-            ad->al->notes = std::move(saved);
-            t += "\n";
-        } else if (auto vd = Is<VarDecl>(d)) {
+        };
+        if (auto fd = Is<FnDecl>(d)) dump_named(fd->sf);
+        else if (auto sd = Is<StructDecl>(d)) dump_named(sd->st);
+        else if (auto ed = Is<EnumDecl>(d)) dump_named(ed->en);
+        else if (auto ad = Is<AliasDecl>(d)) dump_named(ad->al);
+        else if (auto vd = Is<VarDecl>(d)) {
             auto saved = std::move(vd->notes);
             auto sns = vd->ns;
-            if (strip_file_ns) vd->ns = {};
+            vector<string_view> orig_names;
+            vector<string> root_bufs;
+            if (strip_file_ns && sns == file_ns) {
+                vd->ns = {};
+            } else if (strip_file_ns && !file_ns.empty() && sns.empty() && !vd->names.empty()) {
+                orig_names = vd->names;
+                root_bufs.reserve(vd->names.size());
+                for (auto &nm : vd->names) {
+                    root_bufs.push_back(cat("::", nm));
+                    nm = root_bufs.back();
+                }
+            }
             d->Dump(t, 0);
+            if (!orig_names.empty()) vd->names = std::move(orig_names);
             vd->ns = sns;
             vd->notes = std::move(saved);
             t += ";\n";
@@ -2178,22 +2290,23 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
             if (p.size() >= d.size() && p.compare(0, d.size(), d) == 0) return true;
         return false;
     };
+    string file_ns;
     const string local_decls = (!rq.internal && env.outer)
         ? DumpSameFilePureDecls(*env.outer, rq.line.fileidx, { rq.call },
-                                { { rq.line.fileidx, rq.line.line } })
+                                { { rq.line.fileidx, rq.line.line } }, nullptr, true, &file_ns)
         : string {};
+    string scope_seed = local_decls.empty() ? inp.declared : cat(inp.declared, "\n", local_decls);
+    if (!file_ns.empty()) Append(scope_seed, "\n", file_ns);
     const string scoped_imports = (rq.internal || (bool)env.overlay)
         ? rq.imports
-        : ScopeComptimeImports(rq.imports, rq.call,
-                               local_decls.empty() ? inp.declared : cat(inp.declared, "\n", local_decls),
+        : ScopeComptimeImports(rq.imports, rq.call, scope_seed,
                                dir, rq.origin, env.stdlibdirs, DirOf(env.exe), env.outer);
+    const string body_stmt = cat("    ", rq.value ? "__ct_bake(" : "", rq.call, rq.value ? ")" : "", ";\n");
     // A value's program hands its bytes over (B_CT_BAKE) where the text's emits its text.
     // `vtext_fast` omits `inp.declared` (whose `#import_file` targets are already content-hashed
     // in `inp.filehashes`) so warm CAS hits stay on the fast lex-hash path instead of re-parsing!
-    auto vtext_fast = cat(scoped_imports, "\n", local_decls, "fn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
-                          rq.value ? ")" : "", ";\n}\n");
-    auto vtext = cat(scoped_imports, "\n", inp.declared, local_decls, "fn main() {\n    ", rq.value ? "__ct_bake(" : "", rq.call,
-                     rq.value ? ")" : "", ";\n}\n");
+    auto vtext_fast = BuildComptimeSource(scoped_imports, file_ns, {}, local_decls, body_stmt);
+    auto vtext = BuildComptimeSource(scoped_imports, file_ns, inp.declared, local_decls, body_stmt);
     auto &tgt = env.outer->target;
     auto fail = [&](const string &what) {
         throw CompileError { cat(what, "\n  the program for `", rq.call, "`: ", vpath) };
@@ -2340,8 +2453,9 @@ string RunComptime(Ast::ComptimeRequest &rq, string &name, const ComptimeEnv &en
         pu.Run();
         if (!sub.errors.empty()) fail("the program this #run runs has errors");
         pureprog = true;
+        const string entry_qname = ComptimeEntryQName(file_ns);
         for (auto sp : sub.fnspecs) {
-            if (!sp->body || sp->sf->qname != "main") continue;
+            if (!sp->body || sp->sf->qname != entry_qname) continue;
             function<void(Node *)> walk = [&](Node *n) {
                 if (!n) return;
                 if (auto c = Is<Call>(n); c && c->builtin < 0 && c->spec && !pu.IsPure(c->spec) && pureprog) {
@@ -2498,6 +2612,7 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
     vector<ComptimeInputs> resolved(items.size());
     vector<string> scoped_imps(items.size());
     vector<string> local_decls(items.size());
+    vector<string> item_file_ns(items.size());
     vector<string> cache_entries(items.size());
     unordered_map<string, ComptimeModHeader> hdr_cache;
     map<string, vector<size_t>> all_groups;
@@ -2508,19 +2623,22 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         resolved[i] = ResolveComptimeInputs(it.rq, vpath, !it.rq.auto_pure, &env.overlay);
         if (!it.rq.internal && env.outer) {
             local_decls[i] = DumpSameFilePureDecls(*env.outer, it.rq.line.fileidx, { it.rq.call },
-                                                   { { it.rq.line.fileidx, it.rq.line.line } });
+                                                   { { it.rq.line.fileidx, it.rq.line.line } },
+                                                   nullptr, true, &item_file_ns[i]);
         }
+        string scope_seed = local_decls[i].empty() ? resolved[i].declared
+                                                   : cat(resolved[i].declared, "\n", local_decls[i]);
+        if (!item_file_ns[i].empty()) Append(scope_seed, "\n", item_file_ns[i]);
         scoped_imps[i] = (it.rq.internal || (bool)env.overlay)
             ? it.rq.imports
-            : ScopeComptimeImports(it.rq.imports, it.rq.call,
-                                   local_decls[i].empty() ? resolved[i].declared
-                                                          : cat(resolved[i].declared, "\n", local_decls[i]),
+            : ScopeComptimeImports(it.rq.imports, it.rq.call, scope_seed,
                                    dir, it.rq.origin, env.stdlibdirs, DirOf(env.exe), env.outer, &hdr_cache);
         string dirs_key;
         for (auto &ad : resolved[i].alloweddirs) Append(dirs_key, ad, '\x1e');
         auto gkey = cat(dir, "\x1f", resolved[i].declared, "\x1f",
                         dirs_key, "\x1f", it.rq.auto_pure ? "1" : "0");
         if (!local_decls[i].empty()) Append(gkey, "\x1fL:", it.rq.line.fileidx);
+        if (!item_file_ns[i].empty()) Append(gkey, "\x1fNS:", item_file_ns[i]);
         all_groups[gkey].push_back(i);
     }
 
@@ -2556,7 +2674,8 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         for (auto idx : all_grp) {
             auto &it = items[idx];
             auto vpath_i = cat(dir, PathStem(it.rq.file), "#run", it.rq.nth, ".goose");
-            auto vtext_fast_i = cat(scoped_imps[idx], "\n", local_decls[idx], "fn main() {\n    __ct_bake(", it.rq.call, ");\n}\n");
+            const string body_i = cat("    __ct_bake(", it.rq.call, ");\n");
+            auto vtext_fast_i = BuildComptimeSource(scoped_imps[idx], item_file_ns[idx], {}, local_decls[idx], body_i);
             string src_graph_hex;
             uint8_t tm = 0;
             bool lex_ok = !env.overlay && HashComptimeSourceGraphEx(vtext_fast_i, vpath_i, dir, env.stdlibdirs, DirOf(env.exe),
@@ -2575,8 +2694,7 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
                 b3.Update(src_graph_hex);
                 key = b3.Hex();
             } else {
-                auto vtext_i = cat(scoped_imps[idx], "\n", resolved[idx].declared, local_decls[idx],
-                                   "fn main() {\n    __ct_bake(", it.rq.call, ");\n}\n");
+                auto vtext_i = BuildComptimeSource(scoped_imps[idx], item_file_ns[idx], resolved[idx].declared, local_decls[idx], body_i);
                 Ast sub_i;
                 sub_i.target = tgt;
                 sub_i.sink = [](const Diagnostic &) {};
@@ -2667,6 +2785,7 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         auto vpath = cat(dir, PathStem(g0.rq.file), "#batch", g0.rq.nth, ".goose");
         string batch_imps = UnionImportLines(scoped_imps, grp);
         string batch_local;
+        string grp_ns = item_file_ns[grp[0]];
         if (!local_decls[grp[0]].empty() && env.outer) {
             vector<string> grp_seeds;
             set<pair<int, int>> grp_skip;
@@ -2674,11 +2793,12 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
                 grp_seeds.push_back(items[idx].rq.call);
                 grp_skip.insert({ items[idx].rq.line.fileidx, items[idx].rq.line.line });
             }
-            batch_local = DumpSameFilePureDecls(*env.outer, g0.rq.line.fileidx, grp_seeds, grp_skip);
+            batch_local = DumpSameFilePureDecls(*env.outer, g0.rq.line.fileidx, grp_seeds, grp_skip,
+                                                nullptr, true, &grp_ns);
         }
-        string vtext = cat(batch_imps, "\n", resolved[grp[0]].declared, batch_local, "fn main() {\n");
-        for (auto idx : grp) Append(vtext, "    __ct_bake(", items[idx].rq.call, ");\n");
-        vtext += "}\n";
+        string batch_body;
+        for (auto idx : grp) Append(batch_body, "    __ct_bake(", items[idx].rq.call, ");\n");
+        string vtext = BuildComptimeSource(batch_imps, grp_ns, resolved[grp[0]].declared, batch_local, batch_body);
         Ast sub;
         sub.cttick = true;
         sub.ctsteps = env.steps;
@@ -2695,12 +2815,13 @@ void RunComptimeBatch(vector<Ast::BatchBakeItem> &items, const ComptimeEnv &env)
         if (sub.errors.empty()) TypeCheckProgram(sub, false, false, true);
         Purity pu(sub);
         bool pureprog = false;
+        const string entry_qname = ComptimeEntryQName(grp_ns);
         if (sub.errors.empty()) {
             pu.comptimeok = true;
             pu.Run();
             pureprog = sub.errors.empty();
             for (auto sp : sub.fnspecs) {
-                if (!sp->body || sp->sf->qname != "main") continue;
+                if (!sp->body || sp->sf->qname != entry_qname) continue;
                 function<void(Node *)> walk = [&](Node *n) {
                     if (!n) return;
                     if (auto c = Is<Call>(n); c && c->builtin < 0 && c->spec && !pu.IsPure(c->spec))

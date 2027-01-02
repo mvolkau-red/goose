@@ -1929,27 +1929,21 @@ trusted fn abort_response(port: linear ResponsePort) {
     let _ .= port;
 }
 
-// Zero-byte sealed compile-time UTF-8 proof witness (legacy compat).
-sealed struct ValidUtf8Witness {}
+// Backward-compatible re-exports of UTF-8 witnesses lifted to `stdlib/std.goose`.
+type ValidUtf8Witness = ::ValidUtf8Witness;
 
-trusted fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
-    if !valid_utf8(s) { return ValidUtf8Witness {}, false; }
-    return ValidUtf8Witness {}, true;
+fn prove_utf8(s: const u8[:]) -> ValidUtf8Witness, bool {
+    return ::prove_utf8(s);
 }
 
-// Stage 43D (Pulled `50B` Core): Zero-`trusted` slice-bound UTF-8 & ASCII witnesses!
-// Exact 16 B slice ABI, unforgeable outside `stdlib/http.goose`, `0` `trusted fn`s!
-sealed struct ValidUtf8Slice {
-    raw: const u8[:] = "",
-}
+type ValidUtf8Slice = ::ValidUtf8Slice;
 
 pure fn validate_utf8_slice(s: const u8[:]) -> ValidUtf8Slice, bool {
-    if !valid_utf8(s) { return ValidUtf8Slice { raw: s[0..0] }, false; }
-    return ValidUtf8Slice { raw: s }, true;
+    return ::validate_utf8_slice(s);
 }
 
 pure inline fn utf8_bytes(w: ValidUtf8Slice) -> const u8[:] {
-    return w.raw;
+    return ::utf8_bytes(w);
 }
 
 sealed struct AsciiSlice {

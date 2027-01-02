@@ -9,8 +9,6 @@ import binary;
 import swar;
 import search;
 import vsimd;
-import derive;
-import http;
 
 // --- writing --------------------------------------------------------------------
 
@@ -1232,6 +1230,17 @@ fn skip(r: Reader&) {
     r.pos = end + 1;
 }
 
+// Consumes one validated JSON value from `r` and returns its exact zero-copy raw JSON byte slice
+// (excluding leading/trailing whitespace; returns empty slice on error, leaving `r.error` set).
+fn raw_value(r: Reader&) -> const u8[:] {
+    if r.error.len > 0 { return r.text[0..0]; }
+    let _ = peek(r);
+    let start = r.pos;
+    skip(r);
+    if r.error.len > 0 { return r.text[0..0]; }
+    return r.text[start..r.pos];
+}
+
 // skip for any value: one loop over the values in it, with the containers
 // around the cursor on a stack.
 fn skip_value(r: Reader&) {
@@ -1808,19 +1817,19 @@ fn decode<T>(text: const u8[:], out: T&, strict: bool = true, skip_unknown: bool
 }
 
 // Zero-rescan witness-gated decoder: skips duplicate `valid_utf8` scan when caller already holds
-// a 0-byte `http::ValidUtf8Witness` from `http::prove_utf8(text)`. Marked `trusted fn` because the
-// 0-byte witness is not slice-bound (tracked explicitly by `--verdict` / `--audit`).
-trusted fn decode_utf8<T>(text: const u8[:], _w: http::ValidUtf8Witness, out: T&,
+// a 0-byte `ValidUtf8Witness` from `prove_utf8(text)` (or `http::prove_utf8`). Marked `trusted fn`
+// because the 0-byte witness is not slice-bound (tracked explicitly by `--verdict` / `--audit`).
+trusted fn decode_utf8<T>(text: const u8[:], _w: ValidUtf8Witness, out: T&,
                           strict: bool = true, skip_unknown: bool = false,
                           allow_missing: bool = false) -> bool, u8[>..] {
     return decode_inner(text, out, strict, skip_unknown, allow_missing);
 }
 
 // Stage 43D (Pulled `50B` Core): Zero-`trusted` slice-bound UTF-8 decoder (0 TCB bloat, 0 duplicate UTF-8 scan!).
-fn decode_utf8_slice<T>(w: http::ValidUtf8Slice, out: T&,
+fn decode_utf8_slice<T>(w: ValidUtf8Slice, out: T&,
                         strict: bool = true, skip_unknown: bool = false,
                         allow_missing: bool = false) -> bool, u8[>..] {
-    return decode_inner(http::utf8_bytes(w), out, strict, skip_unknown, allow_missing);
+    return decode_inner(utf8_bytes(w), out, strict, skip_unknown, allow_missing);
 }
 
 fn read_ranged(f: Json&, lo: i64, hi: i64) -> i64 {
@@ -3581,6 +3590,7 @@ struct TapeDecoder {
     toks:          const u32[:],
     ti:            i64  = 0,
     after_pos:     i64  = 0,
+    depth:         i64  = 0,
     strict:        bool = true,
     skip_unknown:  bool = false,
     allow_missing: bool = false,
@@ -3677,6 +3687,7 @@ fn td_skip_val(td: TapeDecoder&) {
             td.ti += 2;
             td.after_pos = cl + 1;
         } else if tc == '{' || tc == '[' {
+            if td.depth + open_is_obj.len >= JSON_MAX_DEPTH { td.failed = true; return; }
             let is_o = tc == '{';
             let off = (td.toks[td.ti] & TAPE_OFF_MASK) as i64;
             td.ti += 1;
@@ -3686,7 +3697,6 @@ fn td_skip_val(td: TapeDecoder&) {
                 td.ti += 1;
                 td.after_pos = co + 1;
             } else {
-                if open_is_obj.len >= TAPE_MAX_DEPTH { td.failed = true; return; }
                 open_is_obj.push(is_o);
                 member = is_o;
                 continue;
@@ -3803,7 +3813,10 @@ fn td_decode_val(td: TapeDecoder&, v: u8[>..]&) {
 
 fn td_decode_val(td: TapeDecoder&, v: u8[][>..]&) {
     v.clear();
+    if td.depth >= JSON_MAX_DEPTH { td.failed = true; return; }
     if !td_expect_tok(td, '[') { return; }
+    td.depth += 1;
+    defer { td.depth -= 1; }
     if td_peek_tok(td) == ']' { let _ = td_expect_tok(td, ']'); return; }
     var tmp: u8[>..] = [];
     loop {
@@ -3821,7 +3834,10 @@ fn td_decode_val(td: TapeDecoder&, v: u8[][>..]&) {
 
 fn td_decode_array<E>(td: TapeDecoder&, v: E[>..]&) {
     v.clear();
+    if td.depth >= JSON_MAX_DEPTH { td.failed = true; return; }
     if !td_expect_tok(td, '[') { return; }
+    td.depth += 1;
+    defer { td.depth -= 1; }
     if td_peek_tok(td) == ']' { let _ = td_expect_tok(td, ']'); return; }
     loop {
         var elem = default<E>();
@@ -3836,7 +3852,10 @@ fn td_decode_array<E>(td: TapeDecoder&, v: E[>..]&) {
 }
 
 fn td_decode_struct<T>(td: TapeDecoder&, v: T&) {
+    if td.depth >= JSON_MAX_DEPTH { td.failed = true; return; }
     if !td_expect_tok(td, '{') { return; }
+    td.depth += 1;
+    defer { td.depth -= 1; }
     var seen_mask: u64 = 0;
     var kbuf: u8[>..] = [];
     if struct_field_count<T>() <= 64 {
@@ -3932,8 +3951,11 @@ fn td_decode_val<T>(td: TapeDecoder&, v: T&) {
         let pk = td_peek_tok(td);
         let unit = pk == '"';
         if !unit {
+            if td.depth >= JSON_MAX_DEPTH { td.failed = true; return; }
             if !td_expect_tok(td, '{') { return; }
+            td.depth += 1;
         }
+        defer { if !unit { td.depth -= 1; } }
         let name = td_read_str_slice(td, scratch);
         if td.failed { return; }
         if !unit {
@@ -3992,8 +4014,8 @@ fn decode_tape<T>(text: const u8[:], out: T&,
     return decode_with(text, tape, out, strict, skip_unknown, allow_missing, true);
 }
 
-fn decode_with_utf8_slice<T>(w: http::ValidUtf8Slice, tape: JsonTape&, out: T&,
+fn decode_with_utf8_slice<T>(w: ValidUtf8Slice, tape: JsonTape&, out: T&,
                              strict: bool = true, skip_unknown: bool = false,
                              allow_missing: bool = false) -> bool, u8[>..] {
-    return decode_with(http::utf8_bytes(w), tape, out, strict, skip_unknown, allow_missing, false);
+    return decode_with(utf8_bytes(w), tape, out, strict, skip_unknown, allow_missing, false);
 }
