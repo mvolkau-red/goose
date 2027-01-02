@@ -362,6 +362,22 @@ fn test_sdlc_jtms_lite() {
     assert(st.entities[qi].verify_stale);
     assert(gfork_mem::sdlc_explain(st, "Q", exp) && find_bytes(exp[..], "STALE_VERIFY: Q (upstream P updated)") >= 0);
 
+    // Closed-milestone firewall in `sdlc_propagate_jtms_stale`: `K` (KILLED) <- `M` (MERGED) <- `D_V` (VERIFIED)
+    // MUST stay shielded, while direct `K` <- `D_DIR` (VERIFIED) MUST still flip STALE!
+    fill_ev(ev, "REQ", "D_V", "CONTRACTED", "M", 62); gfork_mem::sdlc_apply_event(st, ev);
+    fill_ev(ev, "VERIFY", "D_V", "VERIFIED", "", 72);
+    ev.actor.clear(); ev.actor.append("verifier");
+    gfork_mem::sdlc_apply_event(st, ev);
+    fill_ev(ev, "REQ", "D_DIR", "CONTRACTED", "K", 63); gfork_mem::sdlc_apply_event(st, ev);
+    fill_ev(ev, "VERIFY", "D_DIR", "VERIFIED", "", 73);
+    ev.actor.clear(); ev.actor.append("verifier");
+    gfork_mem::sdlc_apply_event(st, ev);
+    gfork_mem::sdlc_propagate_jtms_stale(st);
+    let dvi = gfork_mem::sdlc_find_entity(st, "D_V");
+    let ddi = gfork_mem::sdlc_find_entity(st, "D_DIR");
+    assert(!st.entities[dvi].verify_stale);
+    assert(st.entities[ddi].verify_stale && gfork_mem::sdlc_str(st, st.entities[ddi].stale_cause) == "K");
+
     // CHARTER bump STALE propagation + hoisted `sdlc_emit_friction_dedup`!
     fill_ev(ev, "REQ", "R", "CONTRACTED", "", 82); gfork_mem::sdlc_apply_event(st, ev);
     fill_ev(ev, "VERIFY", "R", "VERIFIED", "", 85);

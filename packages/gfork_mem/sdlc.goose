@@ -1818,6 +1818,11 @@ fn sdlc_propagate_jtms_stale(st: SdlcState&) {
     var gs = csr::GraphScratch {};
     if !sdlc_build_dep_csr(st, g, gs) { return; }
     csr::csr_transpose(g, rev, gs);
+    var stop_merged: u8[>..] = [];
+    stop_merged.resize(n, 0);
+    for i in 0..n {
+        if sdlc_str(st, st.entities[i].status) == "MERGED" { stop_merged[i] = 1; }
+    }
     let empty_stop: u8[>..] = [];
     var cone:  u32[>..] = [];
     var seeds: u32[1]   = [0];
@@ -1829,7 +1834,9 @@ fn sdlc_propagate_jtms_stale(st: SdlcState&) {
         let u_hlc = st.entities[u].hlc;
         if !u_killed && u_hlc == 0 { continue; }
         seeds[0] = u as! u32;
-        csr::csr_bfs_cone(rev, gs, seeds[..], empty_stop[..], cone);
+        // Closed-milestone firewall (matches `sdlc_entity_deps_satisfied_csr` & `sdlc_find_deadlocked_deps_ex`):
+        // already-`MERGED` stages shield downstream `VERIFIED` tickets from historical `KILLED`/`DROPPED` deps.
+        csr::csr_bfs_cone(rev, gs, seeds[..], if u_killed { stop_merged[..] } else { empty_stop[..] }, cone);
         for wi_u in cone {
             let w = wi_u as i64;
             if w == u || w < 0 || w >= n { continue; }
