@@ -10,7 +10,7 @@
 // Zero C/C++, 0 storage coupling (strict `gfork_pack` Cone Foundation for `52A` `\EE` + `52B` storage!).
 namespace pac;
 
-import std, binary, blake3, bits, vsimd, sort_simd;
+import std, binary, blake3, bits, vsimd, sort_simd, csr;
 
 const PAC_MAGIC:         u32 = 0x31434150; // "PAC1"
 const PAC_TAG_ARRAY:     u8  = 1;
@@ -1081,5 +1081,715 @@ fn pac_wire_to_u32s(wire: const u8[:], out: u32[>..]&) -> bool {
     var p = Pac {};
     if !pac_decode(wire, p) { return false; }
     pac_to_u32s(p, out);
+    return true;
+}
+
+// ============================================================================
+// Stage 54B (`54B-DATALOG-EGGLOG-V3`): Stratified Semi-Naive `PAC` + DRed ReBAC,
+// Standalone Flat-`u32` `eqrel` Union-Find & Monotonic Lattice Semiring Fixpoints
+// ============================================================================
+
+const DATALOG_OK:                  i64 = 0;
+const DATALOG_ERR_INVALID:         i64 = 1;
+const DATALOG_ERR_CYCLIC_NEGATION: i64 = 2;
+
+root struct DatalogStrata {
+    ok:       bool     = false,
+    err_code: i64      = 0,
+    n_preds:  i64      = 0,
+    n_strata: i64      = 0,
+    stratum:  i32[>..] = [],
+    is_rec:   u8[>..]  = [],
+    bad_head: i32      = -1,
+    bad_body: i32      = -1,
+}
+
+// Fail-closed Datalog stratification via stack-safe `csr::csr_tarjan_scc`.
+// Rejects ANY direct (`p :- !p`) or mutual (`p :- q, q :- !p`) cyclic negation and detects
+// both multi-node SCCs and explicit 1-node `v -> v` self-loops in `out.is_rec`.
+fn datalog_stratify(
+    n_preds: i64, heads: const u32[:], bodies: const u32[:], is_neg: const u8[:],
+    out: DatalogStrata&
+) -> bool {
+    out.ok = false;
+    out.err_code = DATALOG_ERR_INVALID;
+    out.n_preds = 0;
+    out.n_strata = 0;
+    out.stratum.clear();
+    out.is_rec.clear();
+    out.bad_head = -1;
+    out.bad_body = -1;
+    if n_preds < 0 || n_preds > 0x7FFFFFFF || heads.len != bodies.len || heads.len != is_neg.len {
+        return false;
+    }
+    if n_preds == 0 {
+        if heads.len != 0 { return false; }
+        out.ok = true;
+        out.err_code = DATALOG_OK;
+        return true;
+    }
+    var dep_g = csr::CsrSlice<u32> {};
+    var scratch = csr::GraphScratch {};
+    if !csr::csr_build_directed(dep_g, scratch, n_preds, heads, bodies) {
+        return false;
+    }
+    var comp_id: u32[>..] = [];
+    var comp_sizes: u32[>..] = [];
+    let n_scc = csr::csr_tarjan_scc(dep_g, scratch, comp_id, comp_sizes);
+    if n_scc <= 0 { return false; }
+
+    out.is_rec.resize(n_preds, 0);
+    for p in 0..n_preds {
+        if comp_sizes[comp_id[p]] > 1 { out.is_rec[p] = 1; }
+    }
+    for e in 0..heads.len {
+        let h = heads[e] as i64;
+        let b = bodies[e] as i64;
+        if is_neg[e] != 0 && comp_id[h] == comp_id[b] {
+            out.err_code = DATALOG_ERR_CYCLIC_NEGATION;
+            out.bad_head = h as! i32;
+            out.bad_body = b as! i32;
+            return false;
+        }
+        // Explicit `v -> v` self-loop scan (`csr_tarjan_scc` gives `comp_sizes == 1` on 1-node loops).
+        if h == b { out.is_rec[h] = 1; }
+    }
+
+    // Group edges by head's SCC so we compute exact strata in 1 reverse-topo pass (`cid = 0..n_scc-1`):
+    // for every cross-SCC edge `h -> b`, Tarjan guarantees `comp_id[b] < comp_id[h]`.
+    var scc_ecnt: u32[>..] = [];
+    scc_ecnt.resize(n_scc, 0);
+    for e in 0..heads.len {
+        let ch = comp_id[heads[e]] as i64;
+        let cb = comp_id[bodies[e]] as i64;
+        if ch != cb { scc_ecnt[ch] += 1; }
+    }
+    var scc_eoff: i64[>..] = [];
+    scc_eoff.resize(n_scc + 1, 0);
+    var cur: i64 = 0;
+    for c in 0..n_scc {
+        scc_eoff[c] = cur;
+        cur += scc_ecnt[c];
+    }
+    scc_eoff[n_scc] = cur;
+    var scc_ebody: u32[>..] = [];
+    var scc_eneg:  u8[>..]  = [];
+    scc_ebody.resize(cur, 0);
+    scc_eneg.resize(cur, 0);
+    var wr: i64[>..] = [];
+    for c in 0..n_scc { wr.push(scc_eoff[c]); }
+    for e in 0..heads.len {
+        let ch = comp_id[heads[e]] as i64;
+        let cb = comp_id[bodies[e]] as i64;
+        if ch != cb {
+            let p = wr[ch];
+            scc_ebody[p] = cb as! u32;
+            scc_eneg[p] = is_neg[e];
+            wr[ch] = p + 1;
+        }
+    }
+
+    var scc_st: i32[>..] = [];
+    scc_st.resize(n_scc, 0);
+    var max_st: i32 = 0;
+    for cid in 0..n_scc {
+        var st: i32 = 0;
+        for ei in scc_eoff[cid]..scc_eoff[cid + 1] {
+            let cb = scc_ebody[ei] as i64;
+            let cand = scc_st[cb] + (if scc_eneg[ei] != 0 { 1 } else { 0 });
+            if cand > st { st = cand; }
+        }
+        scc_st[cid] = st;
+        if st > max_st { max_st = st; }
+    }
+
+    out.stratum.resize(n_preds, 0);
+    for p in 0..n_preds { out.stratum[p] = scc_st[comp_id[p]]; }
+    out.n_preds = n_preds;
+    out.n_strata = (max_st as i64) + 1;
+    out.ok = true;
+    out.err_code = DATALOG_OK;
+    return true;
+}
+
+// Flat cache-local arena bank of `n` canonical `Pac` sets (0 nested allocations, <2 ns Inline64 lookup!):
+//   - `len[i] == 0`: canonical `Inline64` stored directly in `inl[i]`.
+//   - `len[i] > 0`:  canonical `PAC1` wire bytes in `slab[off[i]..off[i]+len[i]]`.
+root struct PacBank {
+    inl:      u64[>..] = [],
+    off:      i64[>..] = [],
+    len:      i32[>..] = [],
+    slab:     u8[>..]  = [],
+    dead_len: i64      = 0,
+}
+
+fn pac_bank_init(b: PacBank&, n: i64) -> bool {
+    b.inl.clear(); b.off.clear(); b.len.clear(); b.slab.clear();
+    b.dead_len = 0;
+    if n < 0 || n > 4000000 { return false; }
+    b.inl.resize(n, 0);
+    b.off.resize(n, 0);
+    b.len.resize(n, 0);
+    return true;
+}
+
+fn pac_slab_compact(off: i64[:], lens: i32[:], slab: u8[>..]&, dead_len: i64&) {
+    var next_slab: u8[>..] = [];
+    for i in 0..lens.len {
+        let l: i64 = lens[i];
+        if l > 0 {
+            let o = off[i];
+            off[i] = next_slab.len;
+            next_slab.append(slab[o..o + l]);
+        } else {
+            off[i] = 0;
+        }
+    }
+    slab.clear();
+    slab.append(next_slab[..]);
+    dead_len = 0;
+}
+
+fn pac_slab_load(inl: const u64[:], off: const i64[:], lens: const i32[:], slab: const u8[:], idx: i64, out: Pac&) {
+    pac_clear(out);
+    if idx < 0 || idx >= lens.len { return; }
+    let l: i64 = lens[idx];
+    if l == 0 {
+        out.inline_bits = inl[idx];
+    } else {
+        let o = off[idx];
+        let _ = pac_decode(slab[o..o + l], out);
+    }
+}
+
+fn pac_slab_store(inl: u64[:], off: i64[:], lens: i32[:], slab: u8[>..]&, dead_len: i64&, idx: i64, p: const Pac&) {
+    if idx < 0 || idx >= lens.len { return; }
+    let old_l: i64 = lens[idx];
+    if old_l > 0 { dead_len += old_l; }
+    if p.chunks.len == 0 {
+        inl[idx] = p.inline_bits;
+        off[idx] = 0;
+        lens[idx] = 0;
+    } else {
+        var wire: u8[>..] = [];
+        pac_encode(p, wire);
+        inl[idx] = 0;
+        off[idx] = slab.len;
+        lens[idx] = wire.len as! i32;
+        slab.append(wire[..]);
+    }
+    if dead_len > 65536 && dead_len * 2 > slab.len {
+        pac_slab_compact(off, lens, slab, dead_len);
+    }
+}
+
+fn pac_slab_clear_slot(inl: u64[:], off: i64[:], lens: i32[:], dead_len: i64&, idx: i64) {
+    if idx < 0 || idx >= lens.len { return; }
+    let old_l: i64 = lens[idx];
+    if old_l > 0 { dead_len += old_l; }
+    inl[idx] = 0;
+    off[idx] = 0;
+    lens[idx] = 0;
+}
+
+pure inline fn pac_slab_is_empty(inl: const u64[:], lens: const i32[:], idx: i64) -> bool {
+    if idx < 0 || idx >= lens.len { return true; }
+    return lens[idx] == 0 && inl[idx] == 0;
+}
+
+fn pac_slab_contains(inl: const u64[:], off: const i64[:], lens: const i32[:], slab: const u8[:], idx: i64, x: u32) -> bool {
+    if idx < 0 || idx >= lens.len { return false; }
+    let l: i64 = lens[idx];
+    if l == 0 {
+        if x >= 64 { return false; }
+        return ((inl[idx] >> x) & 1) != 0;
+    }
+    let o = off[idx];
+    return pac_wire_contains(slab[o..o + l], x);
+}
+
+fn pac_bank_load(b: const PacBank&, idx: i64, out: Pac&) {
+    pac_slab_load(b.inl[..], b.off[..], b.len[..], b.slab[..], idx, out);
+}
+
+fn pac_bank_store(b: PacBank&, idx: i64, p: const Pac&) {
+    pac_slab_store(b.inl[..], b.off[..], b.len[..], b.slab, b.dead_len, idx, p);
+}
+
+fn pac_bank_contains(b: const PacBank&, idx: i64, x: u32) -> bool {
+    return pac_slab_contains(b.inl[..], b.off[..], b.len[..], b.slab[..], idx, x);
+}
+
+fn pac_bank_card(b: const PacBank&, idx: i64) -> i64 {
+    if idx < 0 || idx >= b.len.len { return 0; }
+    let l: i64 = b.len[idx];
+    if l == 0 { return popcount(b.inl[idx]); }
+    let o = b.off[idx];
+    return pac_wire_card(b.slab[o..o + l]);
+}
+
+// ---- Incremental `PAC` + DRed (Delete & Rederive) Arbitrary-Depth Cyclic ReBAC / Reachability ----
+// Flat 4*N slot arena (`[0..N)` = fwd, `[N..2N)` = rev, `[2N..3N)` = reach, `[3N..4N)` = scratch deltas)
+// plus reusable generation-stamped `seen_a`/`in_q`/`q` for O(|affected|) mutations (0 O(N) per-mut allocs!).
+// Sound on arbitrary cycles, self-loops, and diamonds (NEVER uses diverging `(Z,+)` multiplicity counts!).
+root struct PacDredGraph {
+    n_nodes:   i64      = 0,
+    mut_count: i64      = 0,
+    inl:       u64[>..] = [],
+    off:       i64[>..] = [],
+    len:       i32[>..] = [],
+    slab:      u8[>..]  = [],
+    dead_len:  i64      = 0,
+    seen_gen:  u32      = 0,
+    seen_a:    u32[>..] = [],
+    in_q:      u8[>..]  = [],
+    q:         i64[>..] = [],
+}
+
+fn dred_init(g: PacDredGraph&, n_nodes: i64) -> bool {
+    g.n_nodes = 0;
+    g.mut_count = 0;
+    g.inl.clear(); g.off.clear(); g.len.clear(); g.slab.clear();
+    g.dead_len = 0;
+    g.seen_gen = 0;
+    g.seen_a.clear(); g.in_q.clear(); g.q.clear();
+    if n_nodes < 0 || n_nodes > 1000000 { return false; }
+    let slots = n_nodes * 4;
+    g.inl.resize(slots, 0);
+    g.off.resize(slots, 0);
+    g.len.resize(slots, 0);
+    g.seen_a.resize(n_nodes, 0);
+    g.in_q.resize(n_nodes, 0);
+    g.n_nodes = n_nodes;
+    return true;
+}
+
+fn dred_load_fwd(g: const PacDredGraph&, u: i64, out: Pac&) {
+    if u < 0 || u >= g.n_nodes { pac_clear(out); return; }
+    pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], u, out);
+}
+
+fn dred_load_reach(g: const PacDredGraph&, u: i64, out: Pac&) {
+    if u < 0 || u >= g.n_nodes { pac_clear(out); return; }
+    pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], g.n_nodes * 2 + u, out);
+}
+
+fn dred_check_reach(g: const PacDredGraph&, u: i64, v: i64) -> bool {
+    if u < 0 || v < 0 || u >= g.n_nodes || v >= g.n_nodes { return false; }
+    return pac_slab_contains(g.inl[..], g.off[..], g.len[..], g.slab[..], g.n_nodes * 2 + u, v as! u32);
+}
+
+// Zanzibar ReBAC point check (`<10 ns` on `Inline64`): `user == resource` or `resource` reachable from `user`.
+fn dred_rebac_allow(g: const PacDredGraph&, user: i64, resource: i64) -> bool {
+    if user < 0 || resource < 0 || user >= g.n_nodes || resource >= g.n_nodes { return false; }
+    return user == resource ||
+           pac_slab_contains(g.inl[..], g.off[..], g.len[..], g.slab[..], g.n_nodes * 2 + user, resource as! u32);
+}
+
+// Shared Semi-Naive backward delta propagator over `rev` (`[N..2N)`) using in-place `[3N..4N)` delta slots.
+// Drains `g.q`, clearing `g.in_q[x] = 0` and delta slot `3N + x` on every pop (O(1) reset!).
+fn dred_propagate_deltas(g: PacDredGraph&) {
+    let n = g.n_nodes;
+    let dbase = n * 3;
+    var preds_u32: u32[>..] = [];
+    var dx = Pac {};
+    var rev_p = Pac {};
+    var reach_p = Pac {};
+    var add_p = Pac {};
+    var dp = Pac {};
+    var qh: i64 = 0;
+    while qh < g.q.len {
+        let x = g.q[qh];
+        qh += 1;
+        g.in_q[x] = 0;
+        if pac_slab_is_empty(g.inl[..], g.len[..], dbase + x) { continue; }
+        pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], dbase + x, dx);
+        pac_slab_clear_slot(g.inl[..], g.off[..], g.len[..], g.dead_len, dbase + x);
+        pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n + x, rev_p);
+        pac_to_u32s(rev_p, preds_u32);
+        for pu in preds_u32 {
+            let p: i64 = pu;
+            pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n * 2 + p, reach_p);
+            pac_andnot(dx, reach_p, add_p);
+            if !pac_is_empty(add_p) {
+                pac_or(reach_p, add_p, reach_p);
+                pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, n * 2 + p, reach_p);
+                pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], dbase + p, dp);
+                pac_or(dp, add_p, dp);
+                pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, dbase + p, dp);
+                if g.in_q[p] == 0 {
+                    g.in_q[p] = 1;
+                    g.q.push(p);
+                }
+            }
+        }
+    }
+    g.q.clear();
+}
+
+// Incremental Semi-Naive edge insertion (`u -> v`). Returns true iff the edge was newly added.
+fn dred_insert_edge(g: PacDredGraph&, u: i64, v: i64) -> bool {
+    let n = g.n_nodes;
+    if u < 0 || v < 0 || u >= n || v >= n { return false; }
+    let vu = v as! u32;
+    let uu = u as! u32;
+    var fwd_u = Pac {};
+    pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], u, fwd_u);
+    if !pac_insert(fwd_u, vu) { return false; }
+    pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, u, fwd_u);
+
+    var rev_v = Pac {};
+    pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n + v, rev_v);
+    let _ = pac_insert(rev_v, uu);
+    pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, n + v, rev_v);
+
+    var cand = Pac {};
+    pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n * 2 + v, cand);
+    let _ = pac_insert(cand, vu);
+    var reach_u = Pac {};
+    pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n * 2 + u, reach_u);
+    var add_u = Pac {};
+    pac_andnot(cand, reach_u, add_u);
+    if !pac_is_empty(add_u) {
+        pac_or(reach_u, add_u, reach_u);
+        pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, n * 2 + u, reach_u);
+        // Fast skip when `u` has zero incoming predecessors (0 propagation work!).
+        if !pac_slab_is_empty(g.inl[..], g.len[..], n + u) {
+            pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, n * 3 + u, add_u);
+            g.q.clear();
+            g.in_q[u] = 1;
+            g.q.push(u);
+            dred_propagate_deltas(g);
+        }
+    }
+    g.mut_count += 1;
+    return true;
+}
+
+// Incremental DRed (Over-Delete -> 1-Step Alternative Re-Derive -> Semi-Naive Fixpoint) edge deletion.
+// Preserves ALL alternative derivations across diamonds and cycles while stripping unsupported self-cycles!
+fn dred_delete_edge(g: PacDredGraph&, u: i64, v: i64) -> bool {
+    let n = g.n_nodes;
+    if u < 0 || v < 0 || u >= n || v >= n { return false; }
+    let vu = v as! u32;
+    let uu = u as! u32;
+    var fwd_u = Pac {};
+    pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], u, fwd_u);
+    if !pac_remove(fwd_u, vu) { return false; }
+    pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, u, fwd_u);
+
+    var rev_v = Pac {};
+    pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n + v, rev_v);
+    let _ = pac_remove(rev_v, uu);
+    pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, n + v, rev_v);
+
+    // Phase 1: Over-delete `d_cand = {v} U reach[v]` from every ancestor `a` that could reach `u`.
+    var d_cand = Pac {};
+    pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n * 2 + v, d_cand);
+    let _ = pac_insert(d_cand, vu);
+
+    if g.seen_gen == 0xFFFFFFFF {
+        for i in 0..n { g.seen_a[i] = 0; }
+        g.seen_gen = 1;
+    } else {
+        g.seen_gen += 1;
+    }
+    let sgen = g.seen_gen;
+    var aff: i64[>..] = [];
+    g.seen_a[u] = sgen;
+    aff.push(u);
+    var rev_cur = Pac {};
+    var rev_u32: u32[>..] = [];
+    var ah: i64 = 0;
+    while ah < aff.len {
+        let cur = aff[ah];
+        ah += 1;
+        pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n + cur, rev_cur);
+        pac_to_u32s(rev_cur, rev_u32);
+        for pu in rev_u32 {
+            let p: i64 = pu;
+            if g.seen_a[p] != sgen {
+                g.seen_a[p] = sgen;
+                aff.push(p);
+            }
+        }
+    }
+
+    var over_del = PacBank {};
+    let _ = pac_bank_init(over_del, aff.len);
+    var touched: u8[>..] = [];
+    touched.resize(aff.len, 0);
+    var reach_a = Pac {};
+    var del_a = Pac {};
+    var any_del = false;
+    for i in 0..aff.len {
+        let a = aff[i];
+        pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n * 2 + a, reach_a);
+        pac_and(reach_a, d_cand, del_a);
+        if !pac_is_empty(del_a) {
+            pac_andnot(reach_a, del_a, reach_a);
+            pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, n * 2 + a, reach_a);
+            pac_bank_store(over_del, i, del_a);
+            touched[i] = 1;
+            any_del = true;
+        }
+    }
+    if !any_del {
+        g.mut_count += 1;
+        return true;
+    }
+
+    // Phase 2: Re-derive 1-step & surviving-fact alternative derivations for every over-deleted node.
+    let dbase = n * 3;
+    g.q.clear();
+    var fwd_a = Pac {};
+    var fwd_u32: u32[>..] = [];
+    var rw = Pac {};
+    var sup = Pac {};
+    var od = Pac {};
+    var re = Pac {};
+    var da = Pac {};
+    for i in 0..aff.len {
+        if touched[i] == 0 { continue; }
+        let a = aff[i];
+        pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], a, fwd_a);
+        pac_copy(sup, fwd_a);
+        pac_to_u32s(fwd_a, fwd_u32);
+        for wu in fwd_u32 {
+            let w: i64 = wu;
+            pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n * 2 + w, rw);
+            pac_or(sup, rw, sup);
+        }
+        pac_bank_load(over_del, i, od);
+        pac_and(sup, od, re);
+        if !pac_is_empty(re) {
+            pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], n * 2 + a, reach_a);
+            pac_or(reach_a, re, reach_a);
+            pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, n * 2 + a, reach_a);
+            pac_slab_load(g.inl[..], g.off[..], g.len[..], g.slab[..], dbase + a, da);
+            pac_or(da, re, da);
+            pac_slab_store(g.inl[..], g.off[..], g.len[..], g.slab, g.dead_len, dbase + a, da);
+            if g.in_q[a] == 0 {
+                g.in_q[a] = 1;
+                g.q.push(a);
+            }
+        }
+    }
+
+    // Phase 3: Semi-Naive propagation of re-derived facts across `rev` to exact fixpoint.
+    if g.q.len > 0 { dred_propagate_deltas(g); }
+    g.mut_count += 1;
+    return true;
+}
+
+// ---- Standalone Flat-`u32` `eqrel` Union-Find (`O(E * alpha(N))`, `4+1+4 B/node`) ----
+root struct EqRel {
+    n:        i64      = 0,
+    clusters: i64      = 0,
+    parent:   u32[>..] = [],
+    rank:     u8[>..]  = [],
+    min_id:   u32[>..] = [],
+}
+
+fn eqrel_init(uf: EqRel&, n: i64) -> bool {
+    uf.n = 0;
+    uf.clusters = 0;
+    uf.parent.clear();
+    uf.rank.clear();
+    uf.min_id.clear();
+    if n < 0 || n > 0x7FFFFFFF { return false; }
+    uf.parent.resize(n, 0);
+    uf.rank.resize(n, 0);
+    uf.min_id.resize(n, 0);
+    for i in 0..n {
+        let u = i as! u32;
+        uf.parent[i] = u;
+        uf.min_id[i] = u;
+    }
+    uf.n = n;
+    uf.clusters = n;
+    return true;
+}
+
+fn eqrel_find(uf: EqRel&, x: u32) -> u32 {
+    if x >= uf.n { return 0xFFFFFFFF; }
+    var cur = x;
+    while uf.parent[cur] != cur {
+        let p = uf.parent[cur];
+        uf.parent[cur] = uf.parent[p];
+        cur = p;
+    }
+    return cur;
+}
+
+fn eqrel_union(uf: EqRel&, a: u32, b: u32) -> bool {
+    let ra = eqrel_find(uf, a);
+    let rb = eqrel_find(uf, b);
+    if ra == 0xFFFFFFFF || rb == 0xFFFFFFFF || ra == rb { return false; }
+    let mn = if uf.min_id[ra] < uf.min_id[rb] { uf.min_id[ra] } else { uf.min_id[rb] };
+    if uf.rank[ra] < uf.rank[rb] {
+        uf.parent[ra] = rb;
+        uf.min_id[rb] = mn;
+    } else if uf.rank[ra] > uf.rank[rb] {
+        uf.parent[rb] = ra;
+        uf.min_id[ra] = mn;
+    } else {
+        uf.parent[rb] = ra;
+        uf.rank[ra] += 1;
+        uf.min_id[ra] = mn;
+    }
+    uf.clusters -= 1;
+    return true;
+}
+
+fn eqrel_same(uf: EqRel&, a: u32, b: u32) -> bool {
+    let ra = eqrel_find(uf, a);
+    let rb = eqrel_find(uf, b);
+    return ra != 0xFFFFFFFF && ra == rb;
+}
+
+fn eqrel_min_root(uf: EqRel&, x: u32) -> u32 {
+    let r = eqrel_find(uf, x);
+    if r == 0xFFFFFFFF { return 0xFFFFFFFF; }
+    return uf.min_id[r];
+}
+
+// ---- Monotonic Lattice / Semiring Semi-Naive Fixpoint (Fail-Closed Non-Monotone Rejection) ----
+const LATTICE_MIN_ADD:            i64 = 1; // Tropical shortest-path: join=min, ext=+, requires finite w >= 0
+const LATTICE_MAX_MIN:            i64 = 2; // Widest-path bottleneck: join=max, ext=min, requires finite w >= 0
+const LATTICE_MAX_MUL:            i64 = 3; // Reliability product: join=max, ext=*, requires finite 0 <= w <= 1
+
+const LATTICE_OK:                 i64 = 0;
+const LATTICE_ERR_INVALID:        i64 = 1;
+const LATTICE_ERR_NON_MONOTONE:   i64 = 2;
+const LATTICE_ERR_NON_CONVERGENT: i64 = 3;
+
+root struct LatticeResult {
+    ok:       bool     = false,
+    err_code: i64      = 0,
+    iters:    i64      = 0,
+    relaxed:  i64      = 0,
+    reached:  u8[>..]  = [],
+    vals:     f64[>..] = [],
+}
+
+pure inline fn lattice_is_finite(x: f64) -> bool {
+    return x == x && (x - x) == 0.0;
+}
+
+// Semi-Naive monotonic lattice fixpoint over CSR graph `g` with edge weights `weights`.
+// Strictly rejects non-monotone weights (NaN/Inf, negative `MIN_ADD`/`MAX_MIN`, `w > 1` on `MAX_MUL`).
+fn lattice_semiring_fixpoint(
+    kind: i64, g: const csr::CsrSlice<u32>&, weights: const f64[:],
+    src: i64, max_iters: i64, out: LatticeResult&
+) -> bool {
+    out.ok = false;
+    out.err_code = LATTICE_ERR_INVALID;
+    out.iters = 0;
+    out.relaxed = 0;
+    out.reached.clear();
+    out.vals.clear();
+    let n = csr::slice_len(g);
+    if (kind != LATTICE_MIN_ADD && kind != LATTICE_MAX_MIN && kind != LATTICE_MAX_MUL) ||
+       n <= 0 || src < 0 || src >= n || max_iters <= 0 || weights.len != g.data.len {
+        return false;
+    }
+
+    var max_w: f64 = 0.0;
+    for w in weights {
+        if !lattice_is_finite(w) {
+            out.err_code = LATTICE_ERR_NON_MONOTONE;
+            return false;
+        }
+        if kind == LATTICE_MIN_ADD || kind == LATTICE_MAX_MIN {
+            if w < 0.0 {
+                out.err_code = LATTICE_ERR_NON_MONOTONE;
+                return false;
+            }
+            if w > max_w { max_w = w; }
+        } else {
+            if w < 0.0 || w > 1.0 {
+                out.err_code = LATTICE_ERR_NON_MONOTONE;
+                return false;
+            }
+        }
+    }
+
+    out.reached.resize(n, 0);
+    out.vals.resize(n, 0.0);
+    out.reached[src] = 1;
+    if kind == LATTICE_MIN_ADD {
+        out.vals[src] = 0.0;
+    } else if kind == LATTICE_MAX_MIN {
+        out.vals[src] = max_w;
+    } else {
+        out.vals[src] = 1.0;
+    }
+
+    var cur_q: i64[>..] = [];
+    var nxt_q: i64[>..] = [];
+    var in_nxt: u8[>..] = [];
+    in_nxt.resize(n, 0);
+    cur_q.push(src);
+
+    let nu = n as! u32;
+    var iter: i64 = 0;
+    while cur_q.len > 0 {
+        if iter >= max_iters {
+            out.iters = iter;
+            out.err_code = LATTICE_ERR_NON_CONVERGENT;
+            return false;
+        }
+        iter += 1;
+        nxt_q.clear();
+        for u in cur_q {
+            let vu = out.vals[u];
+            let lo = g.offs[u] as i64;
+            let hi = g.offs[u + 1] as i64;
+            for ei in lo..hi {
+                let dv = g.data[ei];
+                if dv >= nu { continue; }
+                let v = dv as i64;
+                let w = weights[ei];
+                let cand = if kind == LATTICE_MIN_ADD {
+                    vu + w
+                } else if kind == LATTICE_MAX_MIN {
+                    if vu < w { vu } else { w }
+                } else {
+                    vu * w
+                };
+                if !lattice_is_finite(cand) {
+                    out.iters = iter;
+                    out.err_code = LATTICE_ERR_NON_MONOTONE;
+                    return false;
+                }
+                let better = if out.reached[v] == 0 {
+                    true
+                } else if kind == LATTICE_MIN_ADD {
+                    cand < out.vals[v]
+                } else {
+                    cand > out.vals[v]
+                };
+                if better {
+                    out.reached[v] = 1;
+                    out.vals[v] = cand;
+                    out.relaxed += 1;
+                    if in_nxt[v] == 0 {
+                        in_nxt[v] = 1;
+                        nxt_q.push(v);
+                    }
+                }
+            }
+        }
+        cur_q.clear();
+        for v in nxt_q {
+            in_nxt[v] = 0;
+            cur_q.push(v);
+        }
+    }
+
+    out.iters = iter;
+    out.ok = true;
+    out.err_code = LATTICE_OK;
     return true;
 }

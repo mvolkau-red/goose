@@ -5,7 +5,7 @@
 //     strictly fail-closed `reason_code = 3` when `has_liveness == true` (no unsound Büchi complementation!).
 namespace ee_pac;
 
-import binary, blake3, gfork_pack.pac;
+import binary, blake3, csr, gfork_pack.pac;
 
 struct EeRefineResult {
     refined:          bool = false,
@@ -24,6 +24,204 @@ struct PacAcSlot {
     off:         i64 = 0,
     inline_bits: u64 = 0, // non-zero iff canonical `Inline64` (0 decode overhead for `a_n <= 64`!)
     h64:         u64 = 0, // BLAKE3-256 digest low 64 bits
+}
+
+// Stage 54B (`54B-DATALOG-EGGLOG-V3`): Static silent `tau_v*` SCC condensation index via `csr::csr_tarjan_scc`.
+// Strictly gated on `!has_liveness` (NEVER used on dynamic liveness/WF/SF masking in `live.goose`!).
+root struct TauSccIndex {
+    valid:       bool     = false,
+    a_n:         i64      = 0,
+    n_scc:       i64      = 0,
+    comp_id:     u32[>..] = [],
+    scc_mem_off: i64[>..] = [],
+    scc_mem:     u32[>..] = [],
+    scc_dag_off: i64[>..] = [],
+    scc_dag_dst: u32[>..] = [],
+}
+
+fn ee_build_tau_scc(
+    a_n: i64, a_off: const i64[:], a_dst: const i64[:], a_vis: const i64[:],
+    has_liveness: bool, out: TauSccIndex&
+) -> bool {
+    out.valid = false;
+    out.a_n = 0;
+    out.n_scc = 0;
+    out.comp_id.clear();
+    out.scc_mem_off.clear();
+    out.scc_mem.clear();
+    out.scc_dag_off.clear();
+    out.scc_dag_dst.clear();
+    // Fail-closed: NEVER condense silent SCCs when liveness is present!
+    if has_liveness || a_n <= 0 || a_n > 2147483647 || a_off.len < a_n + 1 || a_vis.len < a_n {
+        return false;
+    }
+    var tau_g = csr::CsrSlice<u32> {};
+    csr::slice_clear(tau_g);
+    for u in 0..a_n {
+        let lo = a_off[u];
+        let hi = a_off[u + 1];
+        if lo < 0 || hi < lo || hi > a_dst.len { return false; }
+        let vu = a_vis[u];
+        for e in lo..hi {
+            let v = a_dst[e];
+            if v >= 0 && v < a_n && a_vis[v] == vu {
+                csr::slice_push_elem(tau_g, v as! u32);
+            }
+        }
+        let _ = csr::slice_end_row(tau_g);
+    }
+    var scratch = csr::GraphScratch {};
+    var comp_sizes: u32[>..] = [];
+    let n_scc = csr::csr_tarjan_scc(tau_g, scratch, out.comp_id, comp_sizes);
+    if n_scc <= 0 { return false; }
+
+    // Scatter abstract vertices into per-SCC member slices (`scc_mem_off`, `scc_mem`).
+    out.scc_mem_off.resize(n_scc + 1, 0);
+    var cur: i64 = 0;
+    for c in 0..n_scc {
+        out.scc_mem_off[c] = cur;
+        cur += comp_sizes[c];
+    }
+    out.scc_mem_off[n_scc] = cur;
+    out.scc_mem.resize(cur, 0);
+    var wr: i64[>..] = [];
+    for c in 0..n_scc { wr.push(out.scc_mem_off[c]); }
+    for u in 0..a_n {
+        let c = out.comp_id[u] as i64;
+        out.scc_mem[wr[c]] = u as! u32;
+        wr[c] += 1;
+    }
+
+    // Build deduplicated condensed silent DAG (`cid1 -> cid2`, strictly acyclic!).
+    var seen_c: i32[>..] = [];
+    seen_c.resize(n_scc, -1);
+    out.scc_dag_off.resize(n_scc + 1, 0);
+    for cid in 0..n_scc {
+        out.scc_dag_off[cid] = out.scc_dag_dst.len;
+        let m0 = out.scc_mem_off[cid];
+        let m1 = out.scc_mem_off[cid + 1];
+        let cid_tag = cid as! i32;
+        for mi in m0..m1 {
+            let u = out.scc_mem[mi] as i64;
+            let row = csr::slice_get(tau_g, u);
+            for v in row {
+                let c2 = out.comp_id[v] as i64;
+                if c2 != cid && seen_c[c2] != cid_tag {
+                    seen_c[c2] = cid_tag;
+                    out.scc_dag_dst.push(c2 as! u32);
+                }
+            }
+        }
+    }
+    out.scc_dag_off[n_scc] = out.scc_dag_dst.len;
+    out.valid = true;
+    out.a_n = a_n;
+    out.n_scc = n_scc;
+    return true;
+}
+
+// Shared condensed-DAG BFS & member expansion over `scc_q` (zero silent-cycle revisits!).
+fn ee_expand_scc_queue(
+    idx: const TauSccIndex&, scc_q: u32[>..]&, seen_scc: i32[:], gen: i32,
+    out_u32: u32[>..]&, out: pac::Pac&
+) {
+    out_u32.clear();
+    var qh: i64 = 0;
+    while qh < scc_q.len {
+        let cid = scc_q[qh] as i64;
+        qh += 1;
+        let m0 = idx.scc_mem_off[cid];
+        let m1 = idx.scc_mem_off[cid + 1];
+        for mi in m0..m1 { out_u32.push(idx.scc_mem[mi]); }
+        let d0 = idx.scc_dag_off[cid];
+        let d1 = idx.scc_dag_off[cid + 1];
+        for di in d0..d1 {
+            let c2 = idx.scc_dag_dst[di] as i64;
+            if seen_scc[c2] != gen {
+                seen_scc[c2] = gen;
+                scc_q.push(c2 as! u32);
+            }
+        }
+    }
+    pac::pac_from_u32s(out_u32[..], out);
+}
+
+// Condensed DAG `tau_v*` closure over SCC IDs (zero silent-cycle revisits!).
+fn ee_tau_closure_pac_scc(
+    seeds: const u32[:], idx: const TauSccIndex&,
+    seen_scc: i32[:], gen: i32&, scc_q: u32[>..]&, out_u32: u32[>..]&, out: pac::Pac&
+) {
+    pac::pac_clear(out);
+    if !idx.valid || idx.n_scc <= 0 || seen_scc.len < idx.n_scc { return; }
+    if gen >= 2147483647 || gen < 0 {
+        for i in 0..idx.n_scc { seen_scc[i] = 0; }
+        gen = 1;
+    } else {
+        gen += 1;
+    }
+    scc_q.clear();
+    for u32v in seeds {
+        let u: i64 = u32v;
+        if u >= 0 && u < idx.a_n {
+            let cid = idx.comp_id[u] as i64;
+            if seen_scc[cid] != gen {
+                seen_scc[cid] = gen;
+                scc_q.push(cid as! u32);
+            }
+        }
+    }
+    ee_expand_scc_queue(idx, scc_q, seen_scc, gen, out_u32, out);
+}
+
+// Condensed visible step + silent `tau_v*` DAG closure (bit-exact with `ee_step_image_pac`).
+fn ee_step_image_pac_scc(
+    amask: const pac::Pac&, vis_from: i64, vis_target: i64, idx: const TauSccIndex&,
+    a_off: const i64[:], a_dst: const i64[:], a_vis: const i64[:],
+    seen_scc: i32[:], gen: i32&, src_u32: u32[>..]&, scc_q: u32[>..]&, out_u32: u32[>..]&, out: pac::Pac&
+) {
+    pac::pac_clear(out);
+    if !idx.valid || idx.n_scc <= 0 || seen_scc.len < idx.n_scc { return; }
+    let a_n = idx.a_n;
+    if a_off.len < a_n + 1 || a_vis.len < a_n { return; }
+    src_u32.clear();
+    pac::pac_to_u32s(amask, src_u32);
+    if gen >= 2147483647 || gen < 0 {
+        for i in 0..idx.n_scc { seen_scc[i] = 0; }
+        gen = 1;
+    } else {
+        gen += 1;
+    }
+    scc_q.clear();
+    if vis_target == vis_from {
+        for u32v in src_u32 {
+            let u: i64 = u32v;
+            if u >= 0 && u < a_n {
+                let cid = idx.comp_id[u] as i64;
+                if seen_scc[cid] != gen {
+                    seen_scc[cid] = gen;
+                    scc_q.push(cid as! u32);
+                }
+            }
+        }
+    }
+    for u32v in src_u32 {
+        let u: i64 = u32v;
+        if u < 0 || u >= a_n { continue; }
+        let lo = a_off[u];
+        let hi = a_off[u + 1];
+        if lo < 0 || hi < lo || hi > a_dst.len { continue; }
+        for e in lo..hi {
+            let v = a_dst[e];
+            if v >= 0 && v < a_n && a_vis[v] == vis_target {
+                let cid = idx.comp_id[v] as i64;
+                if seen_scc[cid] != gen {
+                    seen_scc[cid] = gen;
+                    scc_q.push(cid as! u32);
+                }
+            }
+        }
+    }
+    ee_expand_scc_queue(idx, scc_q, seen_scc, gen, out_u32, out);
 }
 
 // Generation-stamped O(|E_touched|) silent `tau_v*` closure (`a_vis[v] == a_vis[u]`) into canonical `PAC`.
@@ -170,6 +368,12 @@ fn check_ee_safety_refinement(
         return res;
     }
 
+    var tau_idx = TauSccIndex {};
+    if !ee_build_tau_scc(a_n, a_off, a_dst, a_vis, has_liveness, tau_idx) {
+        res.reason_code = 4;
+        return res;
+    }
+
     // Per-concrete-state PAC antichain + O(1) BLAKE3 exact-match hash table (`T5a` 35x!).
     var ac_head: i32[>..] = [];
     ac_head.resize(c_n, -1);
@@ -179,10 +383,11 @@ fn check_ee_safety_refinement(
     var ht: i32[>..] = [];
     ht.resize(ht_cap, -1);
 
-    var seen: i32[>..] = [];
-    seen.resize(a_n, 0);
+    var seen_scc: i32[>..] = [];
+    seen_scc.resize(tau_idx.n_scc, 0);
     var gen: i32 = 0;
     var work_src: u32[>..] = [];
+    var work_scc_q: u32[>..] = [];
     var work_q: u32[>..] = [];
     var wire: u8[>..] = [];
     var cur_pac = pac::Pac { .. };
@@ -274,7 +479,7 @@ fn check_ee_safety_refinement(
         for ai in a_inits {
             if ai >= 0 && ai < a_n && a_vis[ai] == vis { init_seeds.push(ai as! u32); }
         }
-        ee_tau_closure_pac(init_seeds[..], a_n, a_off, a_dst, a_vis, seen[..], gen, work_q, cur_pac);
+        ee_tau_closure_pac_scc(init_seeds[..], tau_idx, seen_scc[..], gen, work_scc_q, work_q, cur_pac);
         if pac::pac_is_empty(cur_pac) {
             res.refined = false;
             res.bad_conc_state = ci;
@@ -302,7 +507,8 @@ fn check_ee_safety_refinement(
             let cv = c_dst[e];
             if cv < 0 || cv >= c_n { continue; }
             let vis_v = c_proj[cv];
-            ee_step_image_pac(cur_pac, vis_u, vis_v, a_n, a_off, a_dst, a_vis, seen[..], gen, work_src, work_q, nxt_pac);
+            ee_step_image_pac_scc(cur_pac, vis_u, vis_v, tau_idx, a_off, a_dst, a_vis,
+                                  seen_scc[..], gen, work_src, work_scc_q, work_q, nxt_pac);
             if pac::pac_is_empty(nxt_pac) {
                 res.refined = false;
                 res.bad_conc_state = cu;
