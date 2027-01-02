@@ -786,8 +786,17 @@ GOOSE_IMPL VarDef *TypeCheck::NewVar(string_view name, TypeExpr *type, Line l, b
 // finds outside its own scopes, at `use`, is part of its key (NoteEnvRead).
 GOOSE_IMPL VarDef *TypeCheck::LookupVar(string_view name, string_view ns, Node *use) {
     auto top = (int)frames.size() - 1;
-    for (auto i = (int)vars.size() - 1; i >= frames[top].varbase; i--)
-        if (vars[i]->name == name) return vars[i];
+    if (InEnsuresFrame(top)) {
+        for (auto i = (int)vars.size() - 1; i >= ensures_inner_varbase; i--)
+            if (vars[i]->name == name) return vars[i];
+        if (ensures_result_var && name == "result") return ensures_result_var;
+        auto lim = min((int)vars.size(), frames[top].ensures_varlimit);
+        for (auto i = lim - 1; i >= frames[top].varbase; i--)
+            if (vars[i]->name == name) return vars[i];
+    } else {
+        for (auto i = (int)vars.size() - 1; i >= frames[top].varbase; i--)
+            if (vars[i]->name == name) return vars[i];
+    }
     VarDef *found = nullptr;
     ForOuterVars(top, [&](VarDef *v) {
         if (v->name != name) return false;
@@ -885,13 +894,23 @@ GOOSE_IMPL void TypeCheck::DeclareLocalFn(FnDecl *fd) {
             if (g.name == v->name) return false;
         return true;
     };
-    for (auto i = (int)vars.size() - 1; i >= fr.varbase; i--)
-        if (visible(vars[i])) site.vars.push_back(vars[i]);
+    if (InEnsuresFrame(top)) {
+        for (auto i = (int)vars.size() - 1; i >= ensures_inner_varbase; i--)
+            if (visible(vars[i])) site.vars.push_back(vars[i]);
+        if (ensures_result_var && visible(ensures_result_var)) site.vars.push_back(ensures_result_var);
+        auto lim = min((int)vars.size(), fr.ensures_varlimit);
+        for (auto i = lim - 1; i >= fr.varbase; i--)
+            if (visible(vars[i])) site.vars.push_back(vars[i]);
+    } else {
+        for (auto i = (int)vars.size() - 1; i >= fr.varbase; i--)
+            if (visible(vars[i])) site.vars.push_back(vars[i]);
+    }
     ForOuterVars(top, [&](VarDef *v) {
         if (visible(v)) site.vars.push_back(v);
         return false;
     });
-    for (auto bp = blockpos.rbegin(); bp != blockpos.rend() && bp->scopeidx >= fr.scopebase; ++bp) {
+    auto scope_floor = InEnsuresFrame(top) ? ensures_scope_base : fr.scopebase;
+    for (auto bp = blockpos.rbegin(); bp != blockpos.rend() && bp->scopeidx >= scope_floor; ++bp) {
         auto &stmts = bp->block->stmts;
         auto serial = scopes[bp->scopeidx].serial;
         auto at = std::min((int)bp->idx, (int)stmts.size() - 1);
@@ -1506,6 +1525,22 @@ GOOSE_IMPL void TypeCheck::RetypeBranch(Node *&n, TypeExpr *t) {
 // CheckJoin moved to typecheck_templates.h.
 
 GOOSE_IMPL Val TypeCheck::CheckIf(IfExpr *x, TypeExpr *expected, bool wantvalue) {
+    const bool is_ensures = x->contract == 2 && !frames.empty();
+    VarDef *res_var = nullptr;
+    if (is_ensures && !blockpos.empty() && frames.back().spec &&
+        blockpos.back().block != frames.back().spec->body &&
+        !blockpos.back().block->stmts.empty()) {
+        if (auto *rd = Is<VarDecl>(blockpos.back().block->stmts[0]);
+            rd && rd->defs.size() == 1 && rd->defs[0] && rd->defs[0]->name == "result")
+            res_var = rd->defs[0];
+    }
+    FlagScope es_in(in_ensures_check, is_ensures ? true : in_ensures_check);
+    Saved<int> es_fr(ensures_frame, is_ensures ? (int)frames.size() - 1 : ensures_frame);
+    Saved<FnSpec *> es_sp(ensures_spec, is_ensures ? frames.back().spec : ensures_spec);
+    Saved<int> es_vb(ensures_inner_varbase, is_ensures ? (int)vars.size() : ensures_inner_varbase);
+    Saved<int> es_fb(ensures_fn_base, is_ensures ? (int)localfns.size() : ensures_fn_base);
+    Saved<int> es_sb(ensures_scope_base, is_ensures ? (int)scopes.size() : ensures_scope_base);
+    Saved<VarDef *> es_rv(ensures_result_var, is_ensures ? res_var : ensures_result_var);
     // Phase 27C P3.3: `if expr is Pat(v) [&& g1 && g2 ...] { then } [else { alt }]` lowers directly to MatchExpr.
     IsExpr *ise = nullptr;
     Node *is_guard = nullptr;
@@ -4119,6 +4154,7 @@ static inline void PmEmitIrrefutable(TypeCheck &tc, Node *val_expr, TypeExpr *va
 GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
     // Stage 32D: Local irrefutable destructuring (`let/var Point { x, y } = p`, `.{ a, b }`, `Kr(v)`, `[a, b]`).
     if (!global && vd->pat) {
+        FlagScope sh(in_synthetic_header, vd->synthetic_header ? true : in_synthetic_header);
         vd->lowered_stmts.clear();
         auto tmp_nm = ast.Intern(cat("__pm_d_", vd->line.line, "_", vd->line.col, "_", vars.size()));
         auto tdecl = ast.New<VarDecl>(vd->line, false);
@@ -4139,6 +4175,8 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
             if (bvd) CheckVarDecl(bvd, false);
             vd->lowered_stmts.push_back(s);
         }
+        if (vd->synthetic_header && !frames.empty() && (int)scopes.size() - 1 == frames.back().scopebase)
+            frames.back().ensures_varlimit = (int)vars.size();
         return;
     }
     TypeExpr *ann = nullptr;
@@ -4219,6 +4257,11 @@ GOOSE_IMPL void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
             CheckCycleInit(d->type, cat("local ", d->name), fi, calls, d);
             vars.push_back(d);
             for (auto c : d->components) if (c) vars.push_back(c);
+            if (!in_synthetic_header && (int)scopes.size() - 1 == frames[fi].scopebase &&
+                frames[fi].ensures_olds_left > 0 && d->name.rfind("__old", 0) == 0) {
+                frames[fi].ensures_olds_left--;
+                frames[fi].ensures_varlimit = (int)vars.size();
+            }
             GuardLinearArrays(vd, d);
         }
     };

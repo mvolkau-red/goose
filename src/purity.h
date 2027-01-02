@@ -199,39 +199,44 @@ struct Purity {
         if (!sf || !sf->isextern) return EF_NONE;
         if (ast.StdlibFile(sf->line.fileidx) && sf->dylib.empty() && IsSimSafePureIntrinsic(sf->cname))
             return EF_NONE;
-        // Compiler-owned pure runtime intrinsics in `stdlib/` (`gs_*`) carry no FFI assumption;
-        // all user/package `pure extern fn` preserve `EF_EXTERN` (`CP-024a`) while staying `IsPure == true`.
-        if (sf->ispure) {
-            if (sf->dylib.empty() &&
-                ((ast.StdlibFile(sf->line.fileidx) && sf->cname.rfind("gs_", 0) == 0) ||
-                 (sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.sources.size() &&
-                  ast.sources[sf->line.fileidx].first == "<shadow-rt>" &&
-                  (sf->cname == "gs_shadow_probe" || sf->cname == "gs_shadow_trip"))))
-                return EF_NONE;
-            return EF_EXTERN;
-        }
+        // Compiler-owned pure runtime intrinsics in `stdlib/` (`gs_*`, excluding impure OS/thread/atomic
+        // runtime symbols) carry no FFI assumption. All other `pure extern fn`s preserve `EF_EXTERN`
+        // (`CP-024a`) AND classify known impure OS/clock/FS/NET/blocking/thread C symbols so
+        // `pure extern fn` cannot silently drop `EF_OS_TIME`/`EF_FS`/`EF_NET`/`EF_THREAD` (`54A-VX-P0-SOUNDNESS-CT`).
+        const bool is_known_impure_rt = sf->cname.rfind("gs_os_", 0) == 0 ||
+                                        sf->cname == "gs_rdtscp" ||
+                                        sf->cname.rfind("gs_pmu_", 0) == 0 ||
+                                        sf->cname == "gs_worker_id" ||
+                                        sf->cname == "gs_mail_fd" ||
+                                        sf->cname.rfind("gs_atomic_", 0) == 0;
+        if (sf->ispure && !is_known_impure_rt && sf->dylib.empty() &&
+            ((ast.StdlibFile(sf->line.fileidx) && sf->cname.rfind("gs_", 0) == 0) ||
+             (sf->line.fileidx >= 0 && sf->line.fileidx < (int)ast.sources.size() &&
+              ast.sources[sf->line.fileidx].first == "<shadow-rt>" &&
+              (sf->cname == "gs_shadow_probe" || sf->cname == "gs_shadow_trip"))))
+            return EF_NONE;
         uint32_t m = EF_EXTERN;
-        string s = cat(sf->cname, " ", sf->qname);
+        string s = sf->ispure ? string(sf->cname) : cat(sf->cname, " ", sf->qname);
         for (auto &ch : s) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
         auto has = [&](const char *sub) { return s.find(sub) != string::npos; };
-        if (has("time") || has("clock") || has("random") || has("rand_") || has("getenv") ||
-            has("pid") || has("rdtscp") || has("pmu_"))
+        if (has("time") || has("clock") || has("random") || has("rand_") || s == "rand" || s == "srand" ||
+            has("getenv") || has("pid") || has("rdtscp") || has("pmu_"))
             m |= EF_OS_TIME;
         if (has("file") || has("dir") || has("stat") || has("mmap") || has("unlink") ||
             has("remove") || has("rename") || has("mkdir") || has("chdir") || has("getcwd") ||
-            has("sqlite") || has("fsync") || has("direct_io") || has("ior_read") || has("ior_write") ||
-            has("ior_open") || has("ior_fsync"))
+            has("fopen") || has("sqlite") || has("fsync") || has("direct_io") ||
+            has("ior_read") || has("ior_write") || has("ior_open") || has("ior_fsync"))
             m |= EF_FS;
         if (has("tcp") || has("udp") || has("sock") || has("http") || has("tls") || has("ssl") ||
             has("dns") || has("connect") || has("listen") || has("accept") || has("recv") ||
             has("send") || has("net_") || has("ior_accept") || has("ior_recv") || has("ior_send"))
             m |= EF_NET;
-        if (has("sleep") || has("exec") || has("spawn") || has("wait") || has("read_file") ||
-            has("write_file") || has("append_file") || has("remove_file") || has("rename_file") ||
-            has("file_exists") || has("is_dir") || has("make_dir") || has("remove_dir") ||
-            has("list_dir") || has("read_dir") || has("dir_open") || has("dir_openat") ||
-            has("stat") || has("fsync") || has("direct_io") || has("mmap_open") || has("cap_mmap") ||
-            has("read_line") || has("read_stdin") || has("file_open") ||
+        if (has("sleep") || has("exec") || has("spawn") || has("wait") || has("system") || has("popen") ||
+            has("read_file") || has("write_file") || has("append_file") || has("remove_file") ||
+            has("rename_file") || has("file_exists") || has("is_dir") || has("make_dir") ||
+            has("remove_dir") || has("list_dir") || has("read_dir") || has("dir_open") ||
+            has("dir_openat") || has("stat") || has("fsync") || has("direct_io") || has("mmap_open") ||
+            has("cap_mmap") || has("read_line") || has("read_stdin") || has("file_open") ||
             has("file_read") || has("file_write") || has("file_flush") || has("sqlite") ||
             has("tcp_accept") || has("tcp_recv") || has("tcp_connect") || has("tcp_send") ||
             has("hio_accept") || has("hio_recv") || has("hio_send_all") ||
@@ -241,8 +246,10 @@ struct Purity {
             m |= EF_THREAD | (has("atomic") ? EF_IMPURE : 0u);
         if ((has("huge") || has("alloc") || has("mmap")) && !has("alloc_prof_"))
             m |= EF_ALLOC;
-        // Fail-closed: any unclassified non-pure extern is assumed potentially blocking / OS-effectful.
-        if ((m & (EF_OS_TIME | EF_FS | EF_NET | EF_BLOCKING | EF_THREAD)) == 0) {
+        // Fail-closed: any unclassified non-pure extern (or known impure `gs_os_*` runtime symbol)
+        // is assumed potentially blocking / OS-effectful.
+        if ((!sf->ispure || is_known_impure_rt) &&
+            (m & (EF_OS_TIME | EF_FS | EF_NET | EF_BLOCKING | EF_THREAD)) == 0) {
             // Pure stdout/stderr/CLI-arg/alloc_prof & non-OS stdlib memory/SIMD intrinsics are impure, not blocking/OS I/O.
             const bool is_std_mem_intrinsic = ast.StdlibFile(sf->line.fileidx) && sf->dylib.empty() &&
                 (sf->cname.rfind("gs_store_", 0) == 0 || sf->cname.rfind("gs_avx2_", 0) == 0 ||

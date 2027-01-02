@@ -233,6 +233,8 @@ struct TypeCheck {
         DeclSite *decl = nullptr;
         int scopebase = 0;           // First scope index belonging to this frame.
         int varbase = 0;             // First var index belonging to this frame.
+        int ensures_varlimit = 0;    // End of param/prologue vars visible inside `ensures` (`54A-VX-P0-SOUNDNESS-CT`).
+        int ensures_olds_left = 0;   // Remaining `__old*` prologue snapshots for `ensures_varlimit`.
         Line callline;               // Call site, for instantiation chain diagnostics.
         string_view expansiontrace;  // Structural entry containing the call site.
         bool isfunval = false;
@@ -789,6 +791,20 @@ struct TypeCheck {
     // and loops inside it are no part of that value; a valued block or loop
     // keeps the flag for its breaks' values (Scope::inreturn).
     bool inreturn = false;
+    // Checking an `ensures` clause (`contract == 2`): hide body locals/nested fns declared after
+    // the function's parameter/prologue boundary (`54A-VX-P0-SOUNDNESS-CT`, `EXP-VX1b`).
+    bool in_ensures_check = false;
+    int ensures_frame = -1;
+    FnSpec *ensures_spec = nullptr;
+    int ensures_inner_varbase = 0;
+    int ensures_fn_base = 0;
+    int ensures_scope_base = 0;
+    VarDef *ensures_result_var = nullptr;
+    bool in_synthetic_header = false;
+    bool InEnsuresFrame(int fi) const {
+        return in_ensures_check && fi == ensures_frame && fi >= 0 && fi < (int)frames.size() &&
+               frames[fi].spec == ensures_spec;
+    }
     // Restore the enclosing value on scope exit, including error recovery.
     template<typename T> struct Saved {
         T &var;
@@ -1969,8 +1985,17 @@ struct TypeCheck {
             }
             auto p = fr.lexframe;
             if (p < 0) return false;
-            for (auto i = frames[p + 1].varbase - 1; i >= frames[p].varbase; i--)
-                if (f(vars[i])) return true;
+            if (InEnsuresFrame(p)) {
+                for (auto i = frames[p + 1].varbase - 1; i >= ensures_inner_varbase; i--)
+                    if (f(vars[i])) return true;
+                if (ensures_result_var && f(ensures_result_var)) return true;
+                auto lim = min(frames[p + 1].varbase, frames[p].ensures_varlimit);
+                for (auto i = lim - 1; i >= frames[p].varbase; i--)
+                    if (f(vars[i])) return true;
+            } else {
+                for (auto i = frames[p + 1].varbase - 1; i >= frames[p].varbase; i--)
+                    if (f(vars[i])) return true;
+            }
             fi = p;
         }
     }
@@ -1990,6 +2015,7 @@ struct TypeCheck {
             auto sb0 = frames[p].scopebase, sb1 = frames[p + 1].scopebase;
             if (sb0 < sb1) {
                 auto lo = scopes[sb0].fnbase;
+                if (InEnsuresFrame(p)) lo = max(lo, ensures_fn_base);
                 auto hi = sb1 < (int)scopes.size() ? scopes[sb1].fnbase : (int)localfns.size();
                 for (auto i = hi - 1; i >= lo; i--) {
                     auto [si, sf] = localfns[i];
@@ -3177,6 +3203,7 @@ struct TypeCheck {
     bool ExternValueOk(TypeExpr *t, string &why);
     bool ExternParamOk(TypeExpr *t, string &why);
     bool DylibValueOk(SFunction *sf, TypeExpr *t, string &why);
+    const SStruct *ForeignSealed(SFunction *sf, TypeExpr *t);
     void CheckExternSpec(FnSpec *spec);
     void CheckExport(SFunction *sf);
     int ClassDepth(VarDef *r);

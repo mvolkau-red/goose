@@ -1994,6 +1994,7 @@ R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, ftlc, cc 
                         link with the system toolchain for rapid iteration.
   --release             Build with C -O3 (MSVC /O2 /Ob3) release codegen (forbids reachable todo/dbg).
   --allow-todo          Allow reachable todo()/dbg() calls in --release builds.
+  --allow-debug-trace   Allow reachable dbg() (EF_DEBUG) calls in --release builds.
   --profile <name>      Build profile: fast, default, checked (-O3 + GS_DEBUG +
                         runtime contracts ON for chaos/VOPR), or release.
   --cpu=<arch|native>   Target microarchitecture (-march=<arch> / -mcpu=<arch>).
@@ -6120,7 +6121,7 @@ int Main(int argc, char **argv) {
     string verdict_format = "text";
     string verdict_mode;
     string spec_lock_expected;
-    bool unslop = false, unslop_fail_on_proven = false, allow_todo = false;
+    bool unslop = false, unslop_fail_on_proven = false, allow_todo = false, allow_debug_trace = false;
     string unslop_fn = "*", unslop_diff_base, unslop_level = "proven";
     int unslop_budget = -1;
     string tla_spacer_file;
@@ -6285,6 +6286,7 @@ int Main(int argc, char **argv) {
         else if (arg == "--unslop") unslop = true;
         else if (arg == "--fail-on-proven") unslop_fail_on_proven = true;
         else if (arg == "--allow-todo") allow_todo = true;
+        else if (arg == "--allow-debug-trace") allow_debug_trace = true;
         else if (arg.rfind("--level=", 0) == 0 || (arg == "--level" && i + 1 < argc)) {
             unslop_level = arg.rfind("--level=", 0) == 0 ? arg.substr(8) : string(argv[++i]);
             if (unslop_level != "proven" && unslop_level != "advisory" &&
@@ -7757,7 +7759,7 @@ int Main(int argc, char **argv) {
             tkh.Update(cat(astp->target.os, "|", astp->target.arch, "|", astp->target.ptr_bits, "|",
                            debug ? 1 : 0, "|", optlevel, "|", explicit_nobce ? 1 : 0, "|",
                            nobce ? 1 : 0, "|", noz3 ? 1 : 0, "|", contracts_off ? 1 : 0, "|",
-                           allow_todo ? 1 : 0, "|", strict_no_extern_bce ? 1 : 0, "|",
+                           allow_todo ? 1 : 0, "|", allow_debug_trace ? 1 : 0, "|", strict_no_extern_bce ? 1 : 0, "|",
                            extern_check_ensures ? 1 : 0, "\n"));
             for (auto &d : cdefines) { tkh.Update(d); tkh.UpdateByte(0); }
             tkh.UpdateByte('\n');
@@ -8748,15 +8750,82 @@ int Main(int argc, char **argv) {
         // A check of an outlined loop needs its frame analysis but no C.
         auto checkonly = nocgen && !stacks && !simdreport && !reports && !bce.claims_no_abort;
         if (checkonly && !ast.hasoutlinedloops) { print_stages(); return 0; }
-        if (releasebuild && !checkedbuild && !allow_todo) {
+        if (releasebuild && !checkedbuild && (!allow_todo || !allow_debug_trace)) {
+            bool blocked = false;
+            set<tuple<int, int, int>> reported_dbg;
             auto thits = ScanTodoAborts(ast);
-            if (!thits.empty()) {
-                for (auto &th : thits) {
+            for (auto &th : thits) {
+                if (th.kind == "todo") {
+                    if (allow_todo) continue;
                     fprintf(stderr, "%s:%d:%d: error: %s in '%s' is forbidden in --release (pass --allow-todo to override)\n",
                             th.file.c_str(), th.line, th.col, th.detail.c_str(), th.fn.c_str());
+                    blocked = true;
+                } else {
+                    if (allow_todo || allow_debug_trace) continue;
+                    reported_dbg.insert({ th.fileidx, th.line, th.col });
+                    fprintf(stderr, "%s:%d:%d: error: %s in '%s' is forbidden in --release (pass --allow-debug-trace or --allow-todo to override)\n",
+                            th.file.c_str(), th.line, th.col, th.detail.c_str(), th.fn.c_str());
+                    blocked = true;
                 }
-                return 1;
             }
+            // Also catch post-optimizer inlined `@debug_trace` (`EF_DEBUG`) calls (`54A-VX-P0-SOUNDNESS-CT`).
+            // Checks the direct `@debug_trace` note (not stale pre-opt transitive `EffectsOf`) so dead
+            // `if false { dbg(x); }` eliminated by `RunOptimizer` never false-positives, while inlined
+            // `InlineBlock` / stdlib-HOF closure `dbg()` calls are always caught.
+            if (!allow_todo && !allow_debug_trace) {
+                auto is_dbg_spec = [](const FnSpec *sp) -> bool {
+                    if (!sp || !sp->sf) return false;
+                    for (auto &nt : sp->sf->notes)
+                        if (nt.name == "debug_trace") return true;
+                    return false;
+                };
+                auto report_ef_debug = [&](Line ln, int default_fi, const string &owner) {
+                    int fi = ln.fileidx >= 0 ? ln.fileidx : default_fi;
+                    int lno = max(1, ln.line), col = max(1, ln.col);
+                    if (!reported_dbg.insert({ fi, lno, col }).second) return;
+                    const char *fnm = (fi >= 0 && fi < (int)ast.sources.size()) ? ast.sources[fi].first.c_str() : "?";
+                    fprintf(stderr, "%s:%d:%d: error: reachable EF_DEBUG debug trace in '%s' is forbidden in --release (pass --allow-debug-trace or --allow-todo to override)\n",
+                            fnm, lno, col, owner.c_str());
+                    blocked = true;
+                };
+                auto scan_ef_debug = [&](Node *root, int default_fi, const string &owner) {
+                    function<void(Node *)> walk = [&](Node *n) {
+                        if (!n) return;
+                        if (auto *ie = Is<IfExpr>(n)) {
+                            if (ie->lowered) { walk(ie->lowered); return; }
+                            if (auto *bl = Is<BoolLit>(ie->cond)) {
+                                if (bl->val) walk(ie->thenb);
+                                else if (ie->elseb) walk(ie->elseb);
+                                return;
+                            }
+                        }
+                        if (auto *ib = Is<InlineBlock>(n)) {
+                            if (is_dbg_spec(ib->spec)) {
+                                report_ef_debug(ib->line, default_fi, owner);
+                                return;
+                            }
+                        } else if (auto *c = Is<Call>(n)) {
+                            bool hit = false;
+                            if (c->builtin < 0) {
+                                if (is_dbg_spec(c->spec)) hit = true;
+                                else for (auto *d : c->dispatch) if (is_dbg_spec(d)) { hit = true; break; }
+                            }
+                            if (hit) report_ef_debug(c->line, default_fi, owner);
+                        }
+                        RunChildren(n, walk);
+                    };
+                    walk(root);
+                };
+                for (auto *sp : ast.fnspecs) {
+                    if (!sp || !sp->live || !sp->body || !sp->sf) continue;
+                    scan_ef_debug(sp->body, sp->sf->line.fileidx, string(sp->sf->qname));
+                }
+                for (auto *g : ast.globals) {
+                    if (!g) continue;
+                    for (auto *in : g->inits) scan_ef_debug(in, g->line.fileidx, "<global>");
+                }
+            }
+            if (blocked) return 1;
         }
         // `54A-ASM-CT-MEM-EXTERN`: `--extern-check-ensures` wraps every reached `extern fn`
         // that declares `ensures` clauses in a runtime postcondition check right before CodeGen

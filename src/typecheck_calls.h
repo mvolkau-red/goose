@@ -260,13 +260,14 @@ GOOSE_IMPL vector<SFunction *> TypeCheck::LookupLocalFns(string_view name, FnSpe
     };
     auto top = (int)frames.size() - 1;
     auto local = false;
-    for (auto i = (int)localfns.size() - 1; i >= 0 && localfns[i].first >= frames[top].scopebase;
+    auto fn_floor = InEnsuresFrame(top) ? ensures_fn_base : 0;
+    for (auto i = (int)localfns.size() - 1; i >= fn_floor && localfns[i].first >= frames[top].scopebase;
          i--) {
         if (localfns[i].second->name != name) continue;
         env = frames[top].lexspec;
         local = true;
         auto si = localfns[i].first;
-        for (auto j = i; j >= 0 && localfns[j].first >= si; j--)
+        for (auto j = i; j >= fn_floor && localfns[j].first >= si; j--)
             if (localfns[j].first == si && localfns[j].second->name == name)
                 add(OuterFn { localfns[j].second, env, 0, j });
         break;
@@ -3618,6 +3619,36 @@ GOOSE_IMPL bool TypeCheck::DylibValueOk(SFunction *sf, TypeExpr *t, string &why)
     return false;
 }
 
+// Returns the first foreign `sealed` struct (or struct with a `sealed` field) reachable from `t`
+// declared in a different origin file than `sf` (`54A-VX-P0-SOUNDNESS-CT`, `EXP-VX1a/c`).
+GOOSE_IMPL const SStruct *TypeCheck::ForeignSealed(SFunction *sf, TypeExpr *t) {
+    if (!sf || !t) return nullptr;
+    auto origin_of = [&](int fi) {
+        for (int hops = 0; hops < 32; hops++) {
+            int next = ast.OriginFileOf(fi);
+            if (auto it = ast.runsites.find(next); it != ast.runsites.end()) next = it->second.fileidx;
+            if (next == fi) break;
+            fi = next;
+        }
+        return fi;
+    };
+    int sf_orig = origin_of(sf->line.fileidx);
+    const SStruct *hit = nullptr;
+    Reaches(t, [&](TypeExpr *x) {
+        if (x->kind != TY_STRUCT || !x->struc || !x->struc->st) return false;
+        auto *st = x->struc->st;
+        bool has_sealed = st->issealed;
+        if (!has_sealed)
+            for (auto &f : st->fields) if (f.sealed) { has_sealed = true; break; }
+        if (has_sealed && origin_of(st->line.fileidx) != sf_orig) {
+            hit = st;
+            return true;
+        }
+        return false;
+    });
+    return hit;
+}
+
 // The C keywords, which no symbol the generated C names can be.
 GOOSE_IMPL bool IsCKeyword(string_view n) {
     static const unordered_set<string_view> ckeywords = {
@@ -3671,6 +3702,15 @@ GOOSE_IMPL void TypeCheck::CheckExternSpec(FnSpec *spec) {
         if (!ExternParamOk(shape, why) || !DylibValueOk(sf, shape, why))
             Error(sf->line, cat("extern fn ", sf->name, ": parameter ", p.name, " of type ",
                                 TypeStr(pt), " cannot cross to C: ", why));
+        bool mut_borrow = (pt->kind == TY_REF && !pt->cq && !pt->ref->sub->cq) ||
+                          (pt->kind == TY_SLICE && !pt->cq && !pt->sub->cq);
+        if (mut_borrow || HoldsLinear(pt)) {
+            if (auto *st = ForeignSealed(sf, pt))
+                Error(sf->line, cat("extern fn ", sf->name, ": parameter ", p.name, " of type ",
+                                    TypeStr(pt), " cannot pass sealed struct ", st->name,
+                                    " mutably or linearly across C boundary (sealed at ",
+                                    Where(st->line), "; use const ref/slice to read)"));
+        }
         auto vd = ast.NewVarDef();
         vd->name = p.name;
         vd->type = pt;
@@ -3690,6 +3730,10 @@ GOOSE_IMPL void TypeCheck::CheckExternSpec(FnSpec *spec) {
         if (!ExternValueOk(shape, why) || !DylibValueOk(sf, shape, why))
             Error(sf->line, cat("extern fn ", sf->name, " cannot return ", TypeStr(t), ": ",
                                 why));
+        if (auto *st = ForeignSealed(sf, t))
+            Error(sf->line, cat("extern fn ", sf->name, " cannot return ", TypeStr(t),
+                                ": contains sealed struct ", st->name,
+                                " declared in another file (sealed at ", Where(st->line), ")"));
         spec->rets.push_back(t);
     }
     spec->retsknown = true;
@@ -3804,6 +3848,10 @@ GOOSE_IMPL void TypeCheck::CheckExport(SFunction *sf) {
         if (!ExternParamOk(t, why))
             fail(cat("parameter ", sf->params[i].name, " of type ", TypeStr(t),
                      " cannot cross to C: ", why));
+        if (auto *st = ForeignSealed(sf, t))
+            fail(cat("parameter ", sf->params[i].name, " of type ", TypeStr(t),
+                     " contains sealed struct ", st->name,
+                     " declared in another file (sealed at ", Where(st->line), ")"));
         if (CarriesPool(t))
             fail(cat("parameter ", sf->params[i].name,
                      " uses a reusable pool and has no public C representation"));
@@ -3825,6 +3873,9 @@ GOOSE_IMPL void TypeCheck::CheckExport(SFunction *sf) {
         string why;
         if (!ExternValueOk(t, why))
             fail(cat("cannot return ", TypeStr(t), " to C: ", why));
+        if (auto *st = ForeignSealed(sf, t))
+            fail(cat("cannot return ", TypeStr(t), " to C: contains sealed struct ", st->name,
+                     " declared in another file (sealed at ", Where(st->line), ")"));
     }
 }
 
@@ -4212,6 +4263,8 @@ GOOSE_IMPL void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals,
         }
         spec->params.push_back(vd);
     }
+    frames[fi].ensures_varlimit = (int)vars.size();
+    frames[fi].ensures_olds_left = (int)sf->olds.size();
     for (size_t i = 0; i < spec->roots.size(); i++) {
         auto &ra = spec->roots[i];
         if (ra.ownerparam < 0) continue;

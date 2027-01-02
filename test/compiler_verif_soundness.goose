@@ -543,6 +543,324 @@ fn main() {
           (find(out[..], "\"fn\":\"bad_pess\"") >= 0 || find(out[..], "ensures failed: result == x * 4") >= 0), out[..]);
 }
 
+// Axis 7 (`54A-VX-P0-SOUNDNESS-CT`): 3 Vx P0s (`ensures` lexical shadowing, `extern`/`export` cross-file `sealed`,
+// `#secret` shift count RHS) + `--release` `EF_DEBUG` (`--allow-debug-trace`) + `pure extern` `gs_os_*` clock/FS
+// + 8 non-vacuous `GHSA-42mp`/`GHSA-hjwc` (`EXP-F2`) probes.
+fn test_axis7_vx_p0_and_ghsa_probes(goose_bin: const u8[:], tmp_dir: const u8[:]) {
+    var p: u8[>..] = [];
+    var out: u8[>..] = [];
+    var out2: u8[>..] = [];
+    var out3: u8[>..] = [];
+    var out4: u8[>..] = [];
+    let ext: const u8[:] = if TARGET_OS == "windows" { ".exe" } else { "" };
+
+    // 7a. EXP-VX1b: `ensures` lexical scoping (global const, param, nested fn, body-local rejection + positive anti-vacuity)
+    let _ = write_probe(tmp_dir, "a7_ens_const.goose",
+        "import std;\nconst LIMIT: i64 = 100;\nfn shadow_const(x: i64) -> i64 ensures result <= LIMIT {\n    let LIMIT: i64 = 10000;\n    return x + 500;\n}\nfn main() { print(shadow_const(100)); }\n",
+        p);
+    let r_ec_v = run_goose(goose_bin, ["check", "--contracts=prove", "--verdict", p[..]], out);
+    let r_ec_r = run_goose(goose_bin, ["run", p[..]], out2);
+    let _ = write_probe(tmp_dir, "a7_ens_param.goose",
+        "import std, os;\nfn shadow_param(x: i64) -> i64 ensures result == x {\n    let x: i64 = 999;\n    return 999;\n}\nfn main() { print(shadow_param(args().len)); }\n",
+        p);
+    let r_ep = run_goose(goose_bin, ["check", "--contracts=prove", "--verdict", p[..]], out3);
+    let _ = write_probe(tmp_dir, "a7_ens_fn.goose",
+        "import std, os;\npure fn h(x: i64) -> i64 { return x; }\nfn shadow_fn(x: i64) -> i64 ensures result == h(x) {\n    pure fn h(y: i64) -> i64 { return y + 99; }\n    return x + 99;\n}\nfn main() { print(shadow_fn(args().len)); }\n",
+        p);
+    let r_ef = run_goose(goose_bin, ["check", "--contracts=prove", "--verdict", p[..]], out4);
+    var out5: u8[>..] = [];
+    let _ = write_probe(tmp_dir, "a7_ens_local.goose",
+        "import std;\nfn leak_local(x: i64) -> i64 ensures result == hidden { let hidden = x + 1; return hidden; }\nfn main() { print(leak_local(1)); }\n",
+        p);
+    let r_el = run_goose(goose_bin, ["check", p[..]], out5);
+    var out6: u8[>..] = [];
+    let _ = write_probe(tmp_dir, "a7_ens_ok.goose", """
+import std, os;
+const LIMIT: i64 = 100;
+fn ok_fn(x: i64) -> i64 requires x >= 0 && x <= 50 ensures result <= LIMIT && result > x {
+    let LIMIT: i64 = 10000;
+    return x + 1;
+}
+fn main() {
+    let n = args().len;
+    if n >= 0 && n <= 50 { assert(ok_fn(n) == n + 1); }
+    print("ENS_OK");
+}
+""", p);
+    let r_eok_v = run_goose(goose_bin, ["check", "--contracts=prove", "--verdict", p[..]], out6);
+    var out6r: u8[>..] = [];
+    let r_eok_r = run_goose(goose_bin, ["run", p[..]], out6r);
+    var out6i: u8[>..] = [];
+    let _ = write_probe(tmp_dir, "a7_ens_is_ok.goose", """
+import std;
+enum Opt { Some { v: i64 }, None }
+struct Pt { a: i64 }
+pure fn helper(a: i64) -> i64 { let t = a + 1; return t; }
+fn ok_call(x: i64) -> i64 ensures result == helper(x) { return x + 1; }
+fn ok_destr(Pt { a }: Pt) -> i64 ensures result == a {
+    let a: i64 = 999;
+    let _ = a;
+    return 10;
+}
+fn ok_old(x: i64&) requires x >= 0 && x <= 50 ensures x == old(x) + 1 {
+    let k: i64 = 1;
+    x += k;
+}
+fn ok_is(x: i64) -> Opt requires x > 0 ensures result is .Some(s) && s.v > 0 {
+    let s: i64 = -999;
+    let _ = s;
+    return Opt.Some { v: x };
+}
+fn main() {
+    var v: i64 = 10;
+    ok_old(v);
+    let o = ok_is(v);
+    assert(ok_call(10) == 11 && ok_destr(Pt { a: 10 }) == 10 && v == 11 && o is .Some(_));
+    print("ENS_IS_OK");
+}
+""", p);
+    let r_eok_i = run_goose(goose_bin, ["run", p[..]], out6i);
+    var out_cl: u8[>..] = [];
+    let _ = write_probe(tmp_dir, "a7_ens_closure.goose", """
+import std;
+const LIMIT: i64 = 100;
+pure fn apply_chk<F>(x: i64) -> bool { return F(x); }
+fn shadow_closure(x: i64) -> i64 ensures (apply_chk(result) { v => v <= LIMIT }) {
+    let LIMIT: i64 = 10000;
+    let _ = LIMIT;
+    return x + 500;
+}
+fn main() { print(shadow_closure(100)); }
+""", p);
+    let r_ecl = run_goose(goose_bin, ["run", p[..]], out_cl);
+    check("[7a] EXP-VX1b: ensures lexical scope blocks const/param/fn/closure/local shadowing & keeps old()/destr/result/is",
+          r_ec_v != 0 && find(out[..], "verdict: FAIL") >= 0 &&
+          r_ec_r != 0 && find(out2[..], "ensures failed") >= 0 && find(out2[..], "600") < 0 &&
+          r_ep != 0 && find(out3[..], "verdict: FAIL") >= 0 && r_ef != 0 && find(out4[..], "verdict: FAIL") >= 0 &&
+          r_el != 0 && find(out5[..], "hidden") >= 0 && find(out5[..], "unknown") >= 0 &&
+          r_ecl != 0 && find(out_cl[..], "ensures failed") >= 0 && find(out_cl[..], "600") < 0 &&
+          r_eok_v == 0 && r_eok_r == 0 && find(out6r[..], "ENS_OK") >= 0 &&
+          r_eok_i == 0 && find(out6i[..], "ENS_IS_OK") >= 0,
+          str("ec=", r_ec_v, "/", r_ec_r, " ep=", r_ep, " ef=", r_ef, " el=", r_el, " cl=", r_ecl, " ok=", r_eok_v, "/", r_eok_r, "/", r_eok_i, " ", out_cl[..]));
+
+    // 7b. EXP-VX1a/c: `extern`/`export` cross-file `sealed` rejection (direct + nested WrapCap; keep `const&`/`const[:]` reads)
+    let _ = write_probe(tmp_dir, "a7_ext_ret.goose",
+        "import cap;\nstruct WrapCap { c: cap::RootCap }\nextern fn forge_wrap() -> WrapCap = \"forge_wrap\";\nfn main() { let _ = forge_wrap(); }\n",
+        p);
+    let r_xr = run_goose(goose_bin, ["check", p[..]], out);
+    let _ = write_probe(tmp_dir, "a7_ext_mut.goose",
+        "import cap;\nextern fn mut_cap(c: cap::RootCap&) = \"mut_cap\";\nfn main() { var c = cap::root(); mut_cap(c); }\n",
+        p);
+    let r_xm = run_goose(goose_bin, ["check", p[..]], out2);
+    let _ = write_probe(tmp_dir, "a7_ext_msl.goose",
+        "import cap;\nextern fn mut_sl(s: cap::RootCap[:]) = \"mut_sl\";\nfn main() { var a: cap::RootCap[1] = [cap::root()]; mut_sl(a[..]); }\n",
+        p);
+    let r_xs = run_goose(goose_bin, ["check", p[..]], out3);
+    let _ = write_probe(tmp_dir, "a7_exp_sec.goose",
+        "import secret;\nexport fn accept_sealed(k: secret::KeyRing) { let _ = k; }\nfn main() {}\n",
+        p);
+    let r_ep1 = run_goose(goose_bin, ["check", p[..]], out4);
+    let _ = write_probe(tmp_dir, "a7_exp_wrap.goose",
+        "import cap;\nstruct WrapCap { c: cap::RootCap }\nexport fn accept_wrap(w: const WrapCap&) { let _ = w; }\nfn main() {}\n",
+        p);
+    let r_ep2 = run_goose(goose_bin, ["check", p[..]], out5);
+    let _ = write_probe(tmp_dir, "a7_ext_sfield.goose",
+        "import http;\nextern fn forge_bp() -> http::BodyPort = \"forge_bp\";\nfn main() { let _ = forge_bp(); }\n",
+        p);
+    var out_sf: u8[>..] = [];
+    let r_xsf = run_goose(goose_bin, ["check", p[..]], out_sf);
+    let _ = write_probe(tmp_dir, "a7_ext_lin.goose",
+        "import cap;\nextern fn take_lin(c: linear cap::RootCap) = \"take_lin\";\ntrusted fn mk_lin() -> linear cap::RootCap { return cap::root(); }\nfn main() { let c = mk_lin(); take_lin(c); }\n",
+        p);
+    var out_ln: u8[>..] = [];
+    let r_xln = run_goose(goose_bin, ["check", p[..]], out_ln);
+    let _ = write_probe(tmp_dir, "a7_exp_ret.goose",
+        "import cap;\nexport fn leak_cap() -> cap::RootCap { return cap::root(); }\nfn main() {}\n",
+        p);
+    var out_er: u8[>..] = [];
+    let r_epr = run_goose(goose_bin, ["check", p[..]], out_er);
+    let _ = write_probe(tmp_dir, "a7_ext_const_ok.goose",
+        "import cap;\nextern fn read_cap(c: const cap::RootCap&) -> i64 = \"read_cap\";\nextern fn read_sl(s: const cap::RootCap[:]) -> i64 = \"read_sl\";\nfn main() { let c = cap::root(); let a: cap::RootCap[1] = [c]; let _ = read_cap(c) + read_sl(a[..]); }\n",
+        p);
+    let r_xok = run_goose(goose_bin, ["check", p[..]], out6);
+    check("[7b] EXP-VX1a/c: extern/export reject cross-file sealed (WrapCap/KeyRing/mut/sealed-field/linear/ret), keep const&/const[:]",
+          r_xr != 0 && find(out[..], "sealed") >= 0 &&
+          r_xm != 0 && find(out2[..], "sealed") >= 0 &&
+          r_xs != 0 && find(out3[..], "sealed") >= 0 &&
+          r_ep1 != 0 && find(out4[..], "sealed") >= 0 &&
+          r_ep2 != 0 && find(out5[..], "sealed") >= 0 &&
+          r_xsf != 0 && find(out_sf[..], "sealed") >= 0 &&
+          r_xln != 0 && find(out_ln[..], "sealed") >= 0 &&
+          r_epr != 0 && find(out_er[..], "sealed") >= 0 && r_xok == 0,
+          str("xr=", r_xr, " xm=", r_xm, " xs=", r_xs, " ep1=", r_ep1, " ep2=", r_ep2,
+              " sf=", r_xsf, " ln=", r_xln, " er=", r_epr, " ok=", r_xok, " ", out_ln[..]));
+
+    // 7c. EXP-VX1d: `#secret` shift count RHS rejected (`<<`, `>>`, `<<=`, `>>=`); `secret >> 32` / `secret << 1` pass!
+    let _ = write_probe(tmp_dir, "a7_shl.goose",
+        "import std, secret;\nfn f(x: u64, #secret s: u64) -> u64 { return x << s; }\nfn main() { let k: u64 = 3; print(secret::declassify(f(1, k))); }\n",
+        p);
+    let r_shl = run_goose(goose_bin, ["check", p[..]], out);
+    let _ = write_probe(tmp_dir, "a7_shr.goose",
+        "import std, secret;\nfn f(x: u64, #secret s: u64) -> u64 { return x >> s; }\nfn main() { let k: u64 = 3; print(secret::declassify(f(8, k))); }\n",
+        p);
+    let r_shr = run_goose(goose_bin, ["check", p[..]], out2);
+    let _ = write_probe(tmp_dir, "a7_shleq.goose",
+        "import std, secret;\nfn f(x: u64, #secret s: u64) -> u64 { var v = x; v <<= s; return v; }\nfn main() { let k: u64 = 3; print(secret::declassify(f(1, k))); }\n",
+        p);
+    let r_shleq = run_goose(goose_bin, ["check", p[..]], out3);
+    let _ = write_probe(tmp_dir, "a7_shreq.goose",
+        "import std, secret;\nfn f(x: u64, #secret s: u64) -> u64 { var v = x; v >>= s; return v; }\nfn main() { let k: u64 = 3; print(secret::declassify(f(8, k))); }\n",
+        p);
+    let r_shreq = run_goose(goose_bin, ["check", p[..]], out4);
+    var out_rot: u8[>..] = [];
+    let _ = write_probe(tmp_dir, "a7_rotl.goose",
+        "import std, secret;\nfn f(x: u64, #secret s: i64) -> u64 { return bits_detail::rotl64(x, s); }\nfn main() { let k: i64 = 3; print(secret::declassify(f(1, k))); }\n",
+        p);
+    let r_rot = run_goose(goose_bin, ["check", p[..]], out_rot);
+    let _ = write_probe(tmp_dir, "a7_sh_ok.goose",
+        "import std, secret;\nfn f(#secret s: u64) -> u64 { var v = (s >> 32) ^ (s << 1); v >>= 4; return v; }\nfn main() { print(\"SH_OK:\", secret::declassify(f(0x123456789ABCDEF0))); }\n",
+        p);
+    let r_shok = run_goose(goose_bin, ["run", p[..]], out5);
+    check("[7c] EXP-VX1d: #secret shift/rotate count RHS (<<,>>,<<=,>>=,rotl) rejected; secret>>32 & secret<<1 pass",
+          r_shl != 0 && find(out[..], "#secret taint violation") >= 0 && find(out[..], "shift") >= 0 &&
+          r_shr != 0 && find(out2[..], "#secret taint violation") >= 0 && find(out2[..], "shift") >= 0 &&
+          r_shleq != 0 && find(out3[..], "#secret taint violation") >= 0 && find(out3[..], "shift") >= 0 &&
+          r_shreq != 0 && find(out4[..], "#secret taint violation") >= 0 && find(out4[..], "shift") >= 0 &&
+          r_rot != 0 && find(out_rot[..], "#secret taint violation") >= 0 && find(out_rot[..], "rotate") >= 0 &&
+          r_shok == 0 && find(out5[..], "SH_OK:") >= 0,
+          str("shl=", r_shl, " shr=", r_shr, " shleq=", r_shleq, " shreq=", r_shreq, " rot=", r_rot, " ok=", r_shok, " ", out_rot[..]));
+
+    // 7d. `--release` `EF_DEBUG` gate + `--allow-debug-trace` (distinct from `--allow-todo`!) + runtime-opaque dead `if false` pass
+    let _ = write_probe(tmp_dir, "a7_dbg_rel.goose",
+        "import std, os;\npure fn trace_wrap(x: i64) -> i64 { let y = x + 1; return dbg(y); }\nfn main() { print(trace_wrap(args().len)); }\n",
+        p);
+    var b_dbg: u8[>..] = []; fs::join(b_dbg, tmp_dir, str("a7_dbg_bin", ext));
+    let bdbg_s: const u8[:] = b_dbg[..];
+    let r_dr_fail = run_goose(goose_bin, ["build", "--release", "-o", bdbg_s, p[..]], out);
+    let r_dr_ok = run_goose(goose_bin, ["build", "--release", "--allow-debug-trace", "-o", bdbg_s, p[..]], out2);
+    var out_at: u8[>..] = [];
+    let r_dr_todo_ok = run_goose(goose_bin, ["build", "--release", "--allow-todo", "-o", bdbg_s, p[..]], out_at);
+    let _ = write_probe(tmp_dir, "a7_todo_vs_dbg.goose",
+        "import std;\npure fn g() -> i64 { return todo<i64>(\"wip\"); }\nfn main() { print(g()); }\n",
+        p);
+    let r_td_still_fail = run_goose(goose_bin, ["build", "--release", "--allow-debug-trace", "-o", bdbg_s, p[..]], out3);
+    let _ = write_probe(tmp_dir, "a7_dbg_dead.goose",
+        "import std, os;\npure fn h(x: i64) -> i64 { var y = x + 1; if false { y = dbg(y); } return y + 2; }\nfn main() { print(h(args().len)); }\n",
+        p);
+    let r_dr_dead = run_goose(goose_bin, ["build", "--release", "-o", bdbg_s, p[..]], out4);
+    check("[7d] --release rejects EF_DEBUG dbg(); --allow-debug-trace unblocks dbg only (not todo); runtime-opaque dead if false passes",
+          r_dr_fail != 0 && find(out[..], "--allow-debug-trace") >= 0 &&
+          r_dr_ok == 0 && r_dr_todo_ok == 0 &&
+          r_td_still_fail != 0 && find(out3[..], "--allow-todo") >= 0 &&
+          r_dr_dead == 0,
+          str("fail=", r_dr_fail, " ok=", r_dr_ok, " todo_ok=", r_dr_todo_ok, " td=", r_td_still_fail, " dead=", r_dr_dead, " ", out4[..]));
+
+    // 7e. `pure extern fn` aliasing `gs_os_*`/libc clock/FS preserves `EF_OS_TIME`/`EF_FS` (non-OS `gs_popcount` stays clean)
+    let _ = write_probe(tmp_dir, "a7_pe_clk.goose",
+        "import std;\npure extern fn benign_fn() -> i64 = \"gs_os_clock_ns\";\n#assert !effects<benign_fn>().has(OsTime), \"OSTIME_CAUGHT\";\nfn main() { print(benign_fn()); }\n",
+        p);
+    let r_pec1 = run_goose(goose_bin, ["check", p[..]], out);
+    let _ = write_probe(tmp_dir, "a7_pe_wrap.goose",
+        "import std;\npure extern fn benign_fn() -> i64 = \"gs_os_clock_ns\";\npure fn wrap() -> i64 { return benign_fn(); }\n#assert !effects<wrap>().has(OsTime), \"WRAP_OSTIME_CAUGHT\";\nfn main() { print(wrap()); }\n",
+        p);
+    let r_pec2 = run_goose(goose_bin, ["check", p[..]], out2);
+    let _ = write_probe(tmp_dir, "a7_pe_fs.goose",
+        "import std;\npure extern fn benign_fs(path: const u8[:]) -> bool = \"gs_os_file_exists\";\n#assert !effects<benign_fs>().has(Fs), \"FS_CAUGHT\";\nfn main() { let _ = benign_fs(\"x\"); }\n",
+        p);
+    let r_pefs = run_goose(goose_bin, ["check", p[..]], out3);
+    var out_libc: u8[>..] = [];
+    let _ = write_probe(tmp_dir, "a7_pe_libc.goose",
+        "import std;\npure extern fn benign_libc() -> i64 = \"rand\";\n#assert !effects<benign_libc>().has(OsTime), \"LIBC_OSTIME_CAUGHT\";\nfn main() { print(benign_libc()); }\n",
+        p);
+    let r_pelibc = run_goose(goose_bin, ["check", p[..]], out_libc);
+    let _ = write_probe(tmp_dir, "a7_pe_ok.goose",
+        "import std;\npure extern fn ok_pop(x: u64) -> i64 = \"gs_popcount\";\n#assert !effects<ok_pop>().has(OsTime), \"OK_POP\";\nfn main() { print(ok_pop(7)); }\n",
+        p);
+    let r_peok = run_goose(goose_bin, ["check", p[..]], out4);
+    check("[7e] pure extern gs_os_*/libc preserves EF_OS_TIME & EF_FS; pure gs_popcount passes !has(OsTime)",
+          r_pec1 != 0 && find(out[..], "OSTIME_CAUGHT") >= 0 &&
+          r_pec2 != 0 && find(out2[..], "WRAP_OSTIME_CAUGHT") >= 0 &&
+          r_pefs != 0 && find(out3[..], "FS_CAUGHT") >= 0 &&
+          r_pelibc != 0 && find(out_libc[..], "LIBC_OSTIME_CAUGHT") >= 0 && r_peok == 0,
+          str("c1=", r_pec1, " c2=", r_pec2, " fs=", r_pefs, " libc=", r_pelibc, " ok=", r_peok, " ", out_libc[..]));
+
+    // 7f. 8 non-vacuous `GHSA-42mp`/`GHSA-hjwc` probes (`EXP-F2`): 3 CT-rejected, 3 --release OOB traps, 2 safe/LIFO!
+    let _ = write_probe(tmp_dir, "a7_ghsa_p4b.goose",
+        "import std;\nstruct Item { x: i64 }\nstruct Shelf { a: Item[>..] }\nfn renew(sh: Shelf&) -> i64 { sh.a.clear(); return 42; }\nfn main() { var sh = Shelf { a: [Item { x: 1 }] }; sh.a[0].x = renew(sh); print(sh.a.len); }\n",
+        p);
+    let r_p4b = run_goose(goose_bin, ["check", p[..]], out);
+    let _ = write_probe(tmp_dir, "a7_ghsa_p5.goose",
+        "import std;\nstruct Box { xs: i64[>..] }\nfn swap_in(s: Box&, view: const i64[:]) { s.xs.clear(); print(view[0]); }\nfn main() { var b = Box { xs: [10, 20] }; swap_in(b, b.xs[..]); }\n",
+        p);
+    let r_p5 = run_goose(goose_bin, ["check", p[..]], out2);
+    let _ = write_probe(tmp_dir, "a7_ghsa_p7.goose",
+        "import std;\nfn shrink_idx(xs: i64[>..]&) -> i64 { xs.clear(); return 0; }\nfn main() { var xs: i64[>..] = [10, 20]; print(xs[shrink_idx(xs)]); }\n",
+        p);
+    let r_p7 = run_goose(goose_bin, ["check", p[..]], out3);
+
+    var b_oob: u8[>..] = []; fs::join(b_oob, tmp_dir, str("a7_ghsa_oob", ext));
+    let boob_s: const u8[:] = b_oob[..];
+    var e_p1: u8[>..] = []; var e_p2b: u8[>..] = []; var e_p3: u8[>..] = [];
+    let _ = write_probe(tmp_dir, "a7_ghsa_p1.goose",
+        "import std, os;\nfn idx_mask(a: const i64[:], i: i64) -> i64 { let mask = a.len - 1; return a[i & mask]; }\nfn main() { let n = args().len - 1; var a: i64[>..] = []; for k in 0..n { a.push(k); } print(idx_mask(a[..], n)); }\n",
+        p);
+    var rc_p1: i64 = 0;
+    let c_p1 = run_goose(goose_bin, ["build", "--release", "-o", boob_s, p[..]], out4);
+    if c_p1 == 0 { let rr = proc::run([boob_s], "", "", 15000); rc_p1 = rr.code; e_p1.append(rr.err[..]); }
+    let _ = write_probe(tmp_dir, "a7_ghsa_p2b.goose",
+        "import std, os;\nfn nonpow2(a: const i64[:], v: i64) -> i64 { return a[v & 7]; }\nfn main() { let a: i64[3] = [1, 2, 3]; let v = args().len + 4; print(nonpow2(a[..], v)); }\n",
+        p);
+    var rc_p2b: i64 = 0;
+    let c_p2b = run_goose(goose_bin, ["build", "--release", "-o", boob_s, p[..]], out4);
+    if c_p2b == 0 { let rr = proc::run([boob_s], "", "", 15000); rc_p2b = rr.code; e_p2b.append(rr.err[..]); }
+    let _ = write_probe(tmp_dir, "a7_ghsa_p3.goose",
+        "import std, os;\nfn shrink_loop(xs: i64[>..]&, n: i64) -> i64 { var s: i64 = 0; for i in 0..n { if i == 2 { xs.resize(5); } s += xs[i]; } return s; }\nfn main() { var xs: i64[>..] = [1,2,3,4,5,6,7,8]; let n = args().len + 7; print(shrink_loop(xs, n)); }\n",
+        p);
+    var rc_p3: i64 = 0;
+    let c_p3 = run_goose(goose_bin, ["build", "--release", "-o", boob_s, p[..]], out4);
+    if c_p3 == 0 { let rr = proc::run([boob_s], "", "", 15000); rc_p3 = rr.code; e_p3.append(rr.err[..]); }
+
+    let _ = write_probe(tmp_dir, "a7_ghsa_p6_p8.goose", """
+import std, os;
+fn lifo_early(k: i64, log: u8[>..]&) -> i64 {
+    log.append("1,");
+    defer log.append("10");
+    log.append("2,");
+    defer log.append("20,");
+    if k > 0 { return 7; }
+    return 0;
+}
+fn main() {
+    var xs: i64[>..] = [1, 2, 3];
+    var steps: i64 = 0;
+    for _ in xs {
+        steps += 1;
+        xs.clear();
+    }
+    var log: u8[>..] = [];
+    let r = lifo_early(args().len, log);
+    print("P6=", steps, " P8=", r, ":", log[..]);
+}
+""", p);
+    var p68_out: u8[>..] = [];
+    var rc_p68: i64 = 1;
+    let c_p68 = run_goose(goose_bin, ["build", "--release", "-o", boob_s, p[..]], out4);
+    if c_p68 == 0 {
+        let rr = proc::run([boob_s], "", "", 15000);
+        rc_p68 = rr.code;
+        p68_out.append(rr.out[..]);
+    }
+    check("[7f] 8 GHSA-42mp/hjwc probes (EXP-F2): 3 CT §5.1 rejects, 3 --release OOB traps, safe loop & LIFO defer",
+          r_p4b != 0 && find(out[..], "5.1") >= 0 &&
+          r_p5 != 0 && find(out2[..], "5.1") >= 0 &&
+          r_p7 != 0 && find(out3[..], "5.1") >= 0 &&
+          c_p1 == 0 && rc_p1 != 0 && find(e_p1[..], "out of bounds") >= 0 &&
+          c_p2b == 0 && rc_p2b != 0 && find(e_p2b[..], "out of bounds") >= 0 &&
+          c_p3 == 0 && rc_p3 != 0 && find(e_p3[..], "out of bounds") >= 0 &&
+          c_p68 == 0 && rc_p68 == 0 && find(p68_out[..], "P6=1 P8=7:1,2,20,10") >= 0,
+          str("ct=", r_p4b, "/", r_p5, "/", r_p7, " oob=", e_p1[..], "|", e_p2b[..], "|", e_p3[..], " p68=", rc_p68, " ", p68_out[..]));
+}
+
 fn main() {
     var goose_bin: u8[>..] = [];
     find_goose_bin(goose_bin);
@@ -553,13 +871,14 @@ fn main() {
     let _ = make_dir(".work");
     let _ = make_dir(tmp_dir[..]);
 
-    print("=== compiler_verif_soundness (6-Axis Bidirectional Gate, exe=", goose_bin[..], ") ===");
+    print("=== compiler_verif_soundness (7-Axis Bidirectional Gate, exe=", goose_bin[..], ") ===");
     test_axis1_ownership_mutants(goose_bin[..], tmp_dir[..]);
     test_axis2_bce_and_nochk(goose_bin[..], tmp_dir[..]);
     test_axis3_z3_soundness_and_binding(goose_bin[..], tmp_dir[..]);
     test_axis4_secret_purity_audit(goose_bin[..], tmp_dir[..]);
     test_axis5_gpu_and_unslop(goose_bin[..], tmp_dir[..]);
     test_axis6_tval_and_emi_pessimize(goose_bin[..], tmp_dir[..]);
+    test_axis7_vx_p0_and_ghsa_probes(goose_bin[..], tmp_dir[..]);
 
     let _ = fs::remove_tree(tmp_dir[..]);
     print("compiler_verif_soundness: ", if g_fail == 0 { "PASS" } else { "FAIL" },

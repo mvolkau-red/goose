@@ -1303,10 +1303,14 @@ struct SecretTaintChecker {
                         err_sink(b->line, "#secret taint violation: secret-dependent short-circuit branch (`&&`/`||`)");
                     } else if ((b->op == T_DIV || b->op == T_MOD) && (is_sec(b->left) || is_sec(b->right))) {
                         err_sink(b->line, "#secret taint violation: secret-dependent division/modulo (variable-time)");
+                    } else if ((b->op == T_SHL || b->op == T_SHR) && is_sec(b->right)) {
+                        err_sink(b->right->line, "#secret taint violation: secret-dependent shift count (variable-time / UB shift amount)");
                     }
                 } else if (auto a = Is<Assign>(n)) {
                     if ((a->op == T_DIVEQ || a->op == T_MODEQ) && (is_sec(a->lval) || is_sec(a->rhs))) {
                         err_sink(a->line, "#secret taint violation: secret-dependent division/modulo assignment (variable-time)");
+                    } else if ((a->op == T_SHLEQ || a->op == T_SHREQ) && is_sec(a->rhs)) {
+                        err_sink(a->rhs->line, "#secret taint violation: secret-dependent shift assignment count (variable-time / UB shift amount)");
                     }
                 } else if (auto ix = Is<Index>(n)) {
                     if (is_sec(ix->idx))
@@ -1335,6 +1339,12 @@ struct SecretTaintChecker {
                             if (is_sec(an[i]) || TypeIsSecret(an[i]->exprtype))
                                 err_sink(an[i]->line, "#secret taint violation: cannot pass secret-tainted value to indirect thread_spawn");
                         }
+                    }
+                    if (c->spec && c->spec->sf && c->spec->sf->isextern &&
+                        (c->spec->sf->cname.rfind("gs_rotl", 0) == 0 ||
+                         c->spec->sf->cname.rfind("gs_rotr", 0) == 0) &&
+                        an.size() >= 2 && is_sec(an[1])) {
+                        err_sink(an[1]->line, "#secret taint violation: secret-dependent rotate count (variable-time / UB shift amount)");
                     }
                     if (c->spec && c->spec->sf && IsDirectIoSink(c->spec->sf)) {
                         for (size_t i = 0; i < an.size(); i++) {
