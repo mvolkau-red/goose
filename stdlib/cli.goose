@@ -41,7 +41,14 @@ fn set_field(dst: u32&, val: const u8[:]) -> bool {
 
 fn set_field(dst: f64&, val: const u8[:]) -> bool {
     let v, ok = parse_flt(val);
-    if !ok { return false; }
+    if !ok || (v - v) != 0.0 { return false; }
+    dst = v;
+    return true;
+}
+
+fn set_field(dst: f32&, val: const u8[:]) -> bool {
+    let v, ok = parse_f32(val);
+    if !ok || (v - v) != 0.0 { return false; }
     dst = v;
     return true;
 }
@@ -152,69 +159,17 @@ fn apply_flag<T>(cfg: T&, raw_key: const u8[:], val: const u8[:],
     return dispatch_norm_flag(cfg, nkey, nraw, val, has_eq, has_next, neg, err);
 }
 
-fn parse_into<T>(cfg: T&, args: (const u8[:])[:]) -> u8[>..] {
-    var err: u8[>..] = [];
-    var i:   i64     = 0;
-    while i < args.len {
-        let a = args[i];
-        if a == "--" { break; }
-        // Stage 32D zero-alloc `StrPat` flag dispatch (no scratch `u8[>..]` copies!).
-        var res = FlagRes.Miss;
-        var is_flag = false;
-        match a {
-            "--${k}=${v}" => {
-                is_flag = true;
-                if k.len > 0 {
-                    res = apply_flag(cfg, k, v, true, false, false, err);
-                }
-            },
-            "--no-${k}" => {
-                is_flag = true;
-                let has_next = i + 1 < args.len;
-                let next_v = if has_next { args[i + 1] } else { a[0..0] };
-                res = apply_flag(cfg, a[2..], next_v, false, has_next, true, err);
-            },
-            "--${k}" => {
-                if k.len > 0 {
-                    is_flag = true;
-                    let has_next = i + 1 < args.len;
-                    let next_v = if has_next { args[i + 1] } else { a[0..0] };
-                    res = apply_flag(cfg, k, next_v, false, has_next, false, err);
-                }
-            },
-            _ => {},
-        };
-        if is_flag {
-            if res == FlagRes.ConsumedNext { i += 1; }
-            if res == FlagRes.Miss {
-                format(err, "unknown flag: ", a);
-                return err;
-            }
-            if err.len > 0 { return err; }
-        }
-        i += 1;
-    }
-    return err;
-}
-
-fn parse<T>(args: (const u8[:])[:]) -> T, u8[>..] {
-    var cfg = default<T>();
-    let err = parse_into(cfg, args);
-    return cfg, err;
-}
-
-fn usage<T>(prog: const u8[:]) -> u8[>..] {
-    var out: u8[>..] = [];
-    format(out, "Usage: ", prog, " [options]\nOptions:\n");
-    const for <N, A> in fields<T> {
-        format(out, "  --", N, "\n");
-    }
-    return out;
-}
-
-// Stage 53A/53C (`CP-209` + `53C-CLI-HONEST-PERF`): Shared common CLI flag parser
-// (`-h`/`--help`, `--json`/`--format=json`, `--format=text`, `--format=agent`, `--self-test`/`--selftest`).
+// Stage 53A/53C (`CP-209` + `53C-CLI-HONEST-PERF`) + Stage 54A (`54A-CLI-RESCUE-AND-CALIB-WARMUP`):
+// Shared common CLI flag parser & `CommonOpts` auto-dispatch (`-h`/`--help`, `--json`, `--format=text|json|agent`, `--self-test`).
 enum CommonFlag { None, Help, FormatJson, FormatText, FormatAgent, SelfTest }
+
+struct CommonOpts {
+    help:      bool = false,
+    self_test: bool = false,
+    json:      bool = false,
+    agent:     bool = false,
+    text:      bool = false,
+}
 
 pure fn parse_common_flag(arg: const u8[:]) -> CommonFlag {
     if arg == "-h" || arg == "--help" { return CommonFlag.Help; }
@@ -223,6 +178,240 @@ pure fn parse_common_flag(arg: const u8[:]) -> CommonFlag {
     if arg == "--format=agent" { return CommonFlag.FormatAgent; }
     if arg == "--self-test" || arg == "--selftest" { return CommonFlag.SelfTest; }
     return CommonFlag.None;
+}
+
+pure fn common_is_json(c: const CommonOpts&) -> bool {
+    return c.json || c.agent;
+}
+
+fn apply_common_format(c: CommonOpts&, fmt: const u8[:]) -> bool {
+    if fmt == "json" { c.json = true; c.agent = false; c.text = false; return true; }
+    if fmt == "agent" { c.json = false; c.agent = true; c.text = false; return true; }
+    if fmt == "text" { c.json = false; c.agent = false; c.text = true; return true; }
+    return false;
+}
+
+fn apply_common_flag(c: CommonOpts&, arg: const u8[:]) -> bool {
+    let cf = parse_common_flag(arg);
+    if cf == CommonFlag.Help { c.help = true; return true; }
+    if cf == CommonFlag.SelfTest { c.self_test = true; return true; }
+    if cf == CommonFlag.FormatJson { return apply_common_format(c, "json"); }
+    if cf == CommonFlag.FormatAgent { return apply_common_format(c, "agent"); }
+    if cf == CommonFlag.FormatText { return apply_common_format(c, "text"); }
+    return false;
+}
+
+root struct PosArgs {
+    ends: i64[>..] = [],
+    buf:  u8[>..]  = [],
+}
+
+pure fn pos_len(p: const PosArgs&) -> i64 {
+    return p.ends.len;
+}
+
+pure fn pos_at(p: const PosArgs&, i: i64) -> const u8[:] {
+    if i < 0 || i >= p.ends.len { return p.buf[0..0]; }
+    let lo = if i == 0 { 0 } else { p.ends[i - 1] };
+    let hi = p.ends[i];
+    if lo < 0 || hi < lo || hi > p.buf.len { return p.buf[0..0]; }
+    return p.buf[lo..hi];
+}
+
+fn pos_clear(p: PosArgs&) {
+    p.ends.clear();
+    p.buf.clear();
+}
+
+fn pos_push(p: PosArgs&, s: const u8[:]) {
+    p.buf.append(s);
+    p.ends.push(p.buf.len);
+}
+
+fn apply_common_long(c: CommonOpts&, a: const u8[:], has_next: bool, next_v: const u8[:], err: u8[>..]&) -> FlagRes {
+    if apply_common_flag(c, a) { return FlagRes.Matched; }
+    if a == "--format" {
+        if !has_next { format(err, "missing value for --format"); return FlagRes.Matched; }
+        if !apply_common_format(c, next_v) { format(err, "invalid value for --format: ", next_v); }
+        return FlagRes.ConsumedNext;
+    }
+    if starts_with(a, "--format=") {
+        if !apply_common_format(c, a[9..]) { format(err, "invalid value for --format: ", a[9..]); }
+        return FlagRes.Matched;
+    }
+    if a == "--no-format" {
+        format(err, "--no-format is only valid for boolean flags");
+        return FlagRes.Matched;
+    }
+    var key: const u8[:] = a[0..0];
+    var val: const u8[:] = a[0..0];
+    var has_eq = false;
+    var neg = false;
+    match a {
+        "--${k}=${v}" => { key = k; val = v; has_eq = true; },
+        "--no-${k}" => { key = k; neg = true; },
+        "--${k}" => { key = k; },
+        _ => { return FlagRes.Miss; },
+    };
+    if key.len == 0 { return FlagRes.Miss; }
+    let is_help = key == "help";
+    let is_json = key == "json";
+    let is_self_test = key == "self-test" || key == "self_test" || key == "selftest";
+    if !is_help && !is_json && !is_self_test { return FlagRes.Miss; }
+    var bval = !neg;
+    if has_eq && !set_field(bval, val) {
+        format(err, "invalid boolean for --", key, ": ", val);
+        return FlagRes.Matched;
+    }
+    if is_help { c.help = bval; return FlagRes.Matched; }
+    if is_json {
+        if bval { let _ = apply_common_format(c, "json"); } else { c.json = false; }
+        return FlagRes.Matched;
+    }
+    c.self_test = bval;
+    return FlagRes.Matched;
+}
+
+fn parse_into_core<T>(cfg: T&, args: (const u8[:])[:], capture_pos: bool, pos_out: PosArgs&,
+                      use_common: bool, common: CommonOpts&) -> u8[>..] {
+    var err: u8[>..] = [];
+    if capture_pos { pos_clear(pos_out); }
+    var after_ddash = false;
+    var i: i64 = 0;
+    while i < args.len {
+        let a = args[i];
+        if after_ddash {
+            if capture_pos { pos_push(pos_out, a); }
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            if !capture_pos { break; }
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        // Single `-` (stdin convention) or non-dash token is a positional argument.
+        if a.len < 2 || a[0] != '-' {
+            if capture_pos { pos_push(pos_out, a); }
+            i += 1;
+            continue;
+        }
+        // Single-dash flag (e.g. `-h`): check `CommonOpts` if enabled; otherwise fail closed.
+        if a[1] != '-' {
+            if use_common && apply_common_flag(common, a) {
+                i += 1;
+                continue;
+            }
+            format(err, "unknown flag: ", a);
+            return err;
+        }
+        // Long flag (`--...`): Stage 32D zero-alloc `StrPat` dispatch against `T` fields first.
+        var res = FlagRes.Miss;
+        let has_next = i + 1 < args.len;
+        let next_v = if has_next { args[i + 1] } else { a[0..0] };
+        match a {
+            "--${k}=${v}" => {
+                if k.len > 0 {
+                    res = apply_flag(cfg, k, v, true, false, false, err);
+                }
+            },
+            "--no-${k}" => {
+                res = apply_flag(cfg, a[2..], next_v, false, has_next, true, err);
+            },
+            "--${k}" => {
+                if k.len > 0 {
+                    res = apply_flag(cfg, k, next_v, false, has_next, false, err);
+                }
+            },
+            _ => {},
+        };
+        if res == FlagRes.Miss && use_common {
+            res = apply_common_long(common, a, has_next, next_v, err);
+        }
+        if res == FlagRes.ConsumedNext {
+            i += 1;
+        } else if res == FlagRes.Miss {
+            format(err, "unknown flag: ", a);
+            return err;
+        }
+        if err.len > 0 { return err; }
+        i += 1;
+    }
+    return err;
+}
+
+fn parse_into<T>(cfg: T&, args: (const u8[:])[:]) -> u8[>..] {
+    var dummy_pos = PosArgs {};
+    var dummy_common = CommonOpts {};
+    return parse_into_core(cfg, args, false, dummy_pos, false, dummy_common);
+}
+
+fn parse_into_pos<T>(cfg: T&, args: (const u8[:])[:], pos_out: PosArgs&) -> u8[>..] {
+    var dummy_common = CommonOpts {};
+    return parse_into_core(cfg, args, true, pos_out, false, dummy_common);
+}
+
+fn parse_into_pos<T>(cfg: T&, args: (const u8[:])[:], pos_out: PosArgs&, common: CommonOpts&) -> u8[>..] {
+    return parse_into_core(cfg, args, true, pos_out, true, common);
+}
+
+fn parse<T>(args: (const u8[:])[:]) -> T, u8[>..] {
+    var cfg = T { .. };
+    let err = parse_into(cfg, args);
+    return cfg, err;
+}
+
+fn parse_pos<T>(args: (const u8[:])[:], pos_out: PosArgs&, common: CommonOpts&) -> T, u8[>..] {
+    var cfg = T { .. };
+    let err = parse_into_pos(cfg, args, pos_out, common);
+    return cfg, err;
+}
+
+fn append_kebab_name(out: u8[>..]&, name: const u8[:]) {
+    for c in name {
+        out.push(if c == '_' { '-' } else { c });
+    }
+}
+
+fn usage<T>(prog: const u8[:], pos_hint: const u8[:] = "", with_common: bool = false) -> u8[>..] {
+    var out: u8[>..] = [];
+    let def = T { .. };
+    format(out, "Usage: ", prog, " [options]");
+    if pos_hint.len > 0 { format(out, " ", pos_hint); }
+    out.append("\nOptions:\n");
+    const for <N, A, FTy> in fields<T> {
+        out.append("  --");
+        append_kebab_name(out, N);
+        const if same<FTy, bool> {
+            out.append(" / --no-");
+            append_kebab_name(out, N);
+            format(out, " (default: ", if def.A { "true" } else { "false" }, ")\n");
+        } else const if same<FTy, i64> {
+            format(out, " <i64> (default: ", def.A, ")\n");
+        } else const if same<FTy, i32> {
+            format(out, " <i32> (default: ", def.A, ")\n");
+        } else const if same<FTy, u64> {
+            format(out, " <u64> (default: ", def.A, ")\n");
+        } else const if same<FTy, u32> {
+            format(out, " <u32> (default: ", def.A, ")\n");
+        } else const if same<FTy, f64> {
+            format(out, " <f64> (default: ", def.A, ")\n");
+        } else const if same<FTy, f32> {
+            format(out, " <f32> (default: ", def.A, ")\n");
+        } else const if same<FTy, u8[>..]> {
+            format(out, " <str> (default: \"", def.A[..], "\")\n");
+        } else {
+            out.append("\n");
+        }
+    }
+    if with_common {
+        out.append("Common options:\n");
+        out.append("  -h, --help\n");
+        out.append("  --format <text|json|agent>, --json\n");
+        out.append("  --self-test\n");
+    }
+    return out;
 }
 
 // Canonical 12-codepoint UTF-8 Trojan-Source / Unicode Bidi_Control scanner
