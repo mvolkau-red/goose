@@ -384,7 +384,7 @@ struct Spmd {
     static bool PlainPath(Node *n) {
         if (auto id = Is<Ident>(n))
             return id->vdef && id->vdef->type && !IsOptional(id->vdef->type);
-        if (auto d = Is<Dot>(n)) return d->IsField() && PlainPath(d->obj);
+        if (auto d = Is<Dot>(n)) return (d->IsField() || d->colidx >= 0) && PlainPath(d->obj);
         return false;
     }
 
@@ -412,13 +412,15 @@ struct Spmd {
             if (it != vars.end() && it->second.body) return { Root::LOCAL, d, d };
             return { Root::OUTER, d, nullptr };
         }
-        if (auto d = Is<Dot>(n)) return d->IsField() ? RootOf(d->obj, depth + 1) : Root {};
+        if (auto d = Is<Dot>(n)) return (d->IsField() || d->colidx >= 0) ? RootOf(d->obj, depth + 1) : Root {};
         if (auto ix = Is<Index>(n)) {
             auto r = RootOf(ix->obj, depth + 1);
             if (r.k == Root::VALUE) return r;
             if (r.k == Root::LOCAL && ArrLocal(ix)) return r;
             auto ot = cg.OperandT(ix->obj->exprtype);
-            return { Root::MEM, r.d, ot && ot->kind == TY_ARRAY ? r.owner : nullptr };
+            auto col = Is<Dot>(ix->obj);
+            bool owned = ot && (ot->kind == TY_ARRAY || (col && col->colidx >= 0));
+            return { Root::MEM, r.d, owned ? r.owner : nullptr };
         }
         return {};
     }
@@ -700,7 +702,6 @@ struct Spmd {
                 for (auto d : { fl->vdef, fl->idxdef })
                     if (d) Declare(d);
             Node *target = nullptr;
-            auto pointer = false;
             if (auto a = Is<Assign>(m)) {
                 target = a->lval;
                 if (a->op == T_DOTASSIGN && aliasof.count(RootVar(a->lval)))
@@ -710,7 +711,6 @@ struct Spmd {
             } else if (auto u = Is<Unary>(m); u && u->op == T_BITAND && m->exprtype &&
                                               m->exprtype->kind == TY_REF && !aliasinits.count(m)) {
                 target = u->child;
-                pointer = true;
             }
             if (target) {
                 auto r = RootOf(target);
@@ -732,7 +732,8 @@ struct Spmd {
         if (!d->type || !IsPlainRef(d->type) || !init->exprtype || init->exprtype->kind != TY_REF)
             return false;
         Node *target = nullptr;
-        if (auto u = Is<Unary>(init); u && u->op == T_BITAND && PlainPath(u->child)) target = u->child;
+        if (auto u = Is<Unary>(init); u && u->op == T_BITAND && PlainPath(u->child) &&
+            !(Is<Dot>(u->child) && static_cast<Dot *>(u->child)->colidx >= 0)) target = u->child;
         else if (auto id = Is<Ident>(init); id && id->vdef &&
                                             (id->vdef == elemref || aliasof.count(id->vdef)))
             target = init;
@@ -941,14 +942,38 @@ struct Spmd {
         return nullptr;
     }
 
+    bool IsColsIndex(Index *ix) {
+        auto ot = cg.OperandT(ix->obj->exprtype);
+        return ot && IsColsArr(ot);
+    }
+    bool HasColBytes(TypeExpr *row, int f) {
+        auto &ci = cg.Cols(row);
+        return f >= 0 && f < (int)ci.idx.size() && ci.idx[f] >= 0;
+    }
+
     // Elements of an array in memory, read or written: at the loop's own
     // index, or that plus a uniform, they are GS_VW consecutive ones; at any
     // other index a gather, which only reads.
-    bool CPlace(Index *ix, bool write) {
+    bool CPlace(Index *ix, bool write, bool soa_field_ok = false) {
         auto elem = ElemOf(ix);
         if (!UniTree(ix->obj) || !elem) {
             Decline(ix, "an element of an array the body computes");
             return false;
+        }
+        if (IsColsIndex(ix) && !soa_field_ok) {
+            Decline(ix, "a whole row of an soa array");
+            return false;
+        }
+        if (auto col = Is<Dot>(ix->obj); col && col->colidx >= 0) {
+            auto rot = cg.OperandT(col->obj->exprtype);
+            if (!rot || !IsColsArr(rot)) {
+                Decline(ix, "a column slice of a non-soa array");
+                return false;
+            }
+            if (!HasColBytes(rot->arr->sub, col->colidx)) {
+                Decline(ix, "a zero-byte column of an soa array");
+                return false;
+            }
         }
         if (!cg.IsFix(elem)) {
             Decline(ix, "an array whose elements are of no fixed size, at an index that differs "
@@ -989,6 +1014,13 @@ struct Spmd {
                 Decline(d, "a field that is not stored directly in a struct");
                 return false;
             }
+            if (auto ix = Is<Index>(d->obj); ix && !ArrLocal(ix) && IsColsIndex(ix)) {
+                if (!HasColBytes(ot, d->fieldidx)) {
+                    Decline(d, "a zero-byte field of an soa array");
+                    return false;
+                }
+                return CPlace(ix, write, true);
+            }
             return CPath(d->obj, write);
         }
         auto ix = Is<Index>(n);
@@ -1002,7 +1034,7 @@ struct Spmd {
             }
             return true;
         }
-        return CPlace(ix, write);
+        return CPlace(ix, write, false);
     }
     Shape CIndex(Index *ix) {
         auto t = cg.OperandT(ix->exprtype);
@@ -1492,8 +1524,9 @@ struct Spmd {
             auto elem = st && st->kind == TY_SLICE ? st->sub
                         : st && st->kind == TY_ARRAY ? st->arr->sub : nullptr;
             auto fixed = st && st->kind == TY_ARRAY && st->arr->akind == A_FIXED;
-            auto ok = elem && UniTree(fl->iter) && !fl->byref && (fl->fixedlen || fixed) &&
-                      cg.IsFix(elem) && elem->kind != TY_REF && !cg.IsLargeFixed(elem) &&
+            auto ok = elem && !IsColsArr(st) && UniTree(fl->iter) && !fl->byref &&
+                      (fl->fixedlen || fixed) && cg.IsFix(elem) && elem->kind != TY_REF &&
+                      !cg.IsLargeFixed(elem) &&
                       !(fl->idxdef && (fl->idxdef->type->intstorage != IS_I64 || fl->idxdef->refwrite)) &&
                       (curmask == 0 || PlainPath(fl->iter));
             if (!ok) {
@@ -2626,6 +2659,9 @@ struct Spmd {
             return pl;
         }
         if (auto d = Is<Dot>(n)) {
+            if (d->colidx >= 0) cg.Fail(d->line, "internal: column slice reached Resolve");
+            if (auto ix = Is<Index>(d->obj); ix && !ArrLocal(ix) && IsColsIndex(ix))
+                return MemPlace(ix, m, d->fieldidx);
             auto pl = Resolve(d->obj, m);
             auto si = cg.SI(pl.t);
             if (pl.k == Pl::LOCAL) pl.first += FieldLeaves(pl.t, d->fieldidx).first;
@@ -2692,19 +2728,35 @@ struct Spmd {
 
     // Elements of an array in memory: a pointer to element 0 and the length,
     // then the index and the bounds check BCE kept, as the scalar code
-    // orders them.
-    Pl MemPlace(Index *ix, const string &m) {
+    // orders them. For an `soa struct` array (`soa_field >= 0`), addresses
+    // column `ci.idx[soa_field]` directly (unit-stride `ft *`, guarded on `n > 0`).
+    Pl MemPlace(Index *ix, const string &m, int soa_field = -1) {
         auto lv = cg.GenLoc(ix->obj);
         if (lv.t->kind == TY_REF) cg.DerefLoc(lv);
         auto v = cg.ArrayView(lv);
         Pl pl;
         pl.k = Pl::MEM;
-        pl.t = pl.elem = v.elem;
-        auto ect = cg.CT(v.elem);
-        pl.p = cg.T();
-        L(ect, " *", pl.p, " = ", v.typedelems ? v.elems : cat("(", ect, " *)(", v.elems, ")"), ";");
         pl.n = cg.T();
         L("int64_t ", pl.n, " = ", v.len, ";");
+        if (IsColsArr(lv.t)) {
+            if (soa_field < 0) cg.Fail(ix->line, "internal: whole-row soa array reached MemPlace");
+            auto &ci = cg.Cols(v.elem);
+            int colk = ci.idx[soa_field];
+            if (colk < 0) cg.Fail(ix->line, "internal: zero-byte soa field reached MemPlace");
+            auto ft = cg.SI(v.elem)->ftypes[(size_t)soa_field];
+            pl.t = pl.elem = ft;
+            auto ect = cg.CT(ft);
+            auto cb = cg.T();
+            L("uint8_t *", cb, " = (uint8_t *)(", v.elems, ");");
+            pl.p = cg.T();
+            if (colk == 0) L(ect, " *", pl.p, " = (", ect, " *)(", cg.ColPtr(cb, 0), ");");
+            else L(ect, " *", pl.p, " = (", pl.n, " > 0) ? (", ect, " *)(", cg.ColPtr(cb, colk), ") : (", ect, " *)0;");
+        } else {
+            pl.t = pl.elem = v.elem;
+            auto ect = cg.CT(v.elem);
+            pl.p = cg.T();
+            L(ect, " *", pl.p, " = ", v.typedelems ? v.elems : cat("(", ect, " *)(", v.elems, ")"), ";");
+        }
         if (ShapeOf(ix->idx) == SL && Stride(ix->idx) == 1) {
             auto iv = GenLin(ix->idx);
             pl.b = cg.T();
@@ -2925,7 +2977,7 @@ struct Spmd {
     // or an element whose index needs nothing run.
     bool SpecPlace(Node *l) {
         if (PlainPath(l)) return true;
-        if (auto d = Is<Dot>(l)) return d->IsField() && SpecPlace(d->obj);
+        if (auto d = Is<Dot>(l)) return (d->IsField() || d->colidx >= 0) && SpecPlace(d->obj);
         if (auto ix = Is<Index>(l)) return PlainPath(ix->obj) && Spec(ix->idx);
         return false;
     }

@@ -1,0 +1,136 @@
+{
+  "stage": "40.5B (P2 / Exp A+)",
+  "device": "cuda",
+  "sudoku_4x4": [
+    {
+      "mode": "ModeA_Banach_IBP",
+      "optimizer": "Muon",
+      "params": 234305,
+      "wall_s": 40.47,
+      "peak_vram_mb": 22.9,
+      "epoch_to_90pct": 5,
+      "global_gamma_eff": 0.8647,
+      "depth_extrap": {
+        "R=4": {
+          "cell_acc_pct": 99.12,
+          "exact_grid_pct": 92.0,
+          "valid_sudoku_pct": 93.25,
+          "mean_final_dz": 0.342364
+        },
+        "R=8": {
+          "cell_acc_pct": 99.09,
+          "exact_grid_pct": 91.75,
+          "valid_sudoku_pct": 93.0,
+          "mean_final_dz": 0.010682
+        },
+        "R=16": {
+          "cell_acc_pct": 99.09,
+          "exact_grid_pct": 91.75,
+          "valid_sudoku_pct": 93.0,
+          "mean_final_dz": 1.2e-05
+        }
+      },
+      "residual_halt_R16": {
+        "cell_acc_pct": 99.09,
+        "steps_used": 8,
+        "final_dz": 0.010682
+      }
+    },
+    {
+      "mode": "ModeB_KM_JFB",
+      "optimizer": "Muon",
+      "params": 234305,
+      "wall_s": 12.18,
+      "peak_vram_mb": 24.7,
+      "epoch_to_90pct": 5,
+      "global_gamma_eff": 25.114,
+      "depth_extrap": {
+        "R=4": {
+          "cell_acc_pct": 98.5,
+          "exact_grid_pct": 89.25,
+          "valid_sudoku_pct": 91.0,
+          "mean_final_dz": 1.586213
+        },
+        "R=8": {
+          "cell_acc_pct": 98.48,
+          "exact_grid_pct": 90.75,
+          "valid_sudoku_pct": 93.0,
+          "mean_final_dz": 0.390321
+        },
+        "R=16": {
+          "cell_acc_pct": 98.28,
+          "exact_grid_pct": 90.25,
+          "valid_sudoku_pct": 93.5,
+          "mean_final_dz": 0.055053
+        }
+      },
+      "residual_halt_R16": {
+        "cell_acc_pct": 98.28,
+        "steps_used": 16,
+        "final_dz": 0.055053
+      }
+    },
+    {
+      "mode": "ModeB_KM_JFB",
+      "optimizer": "AdamW",
+      "params": 234305,
+      "wall_s": 5.3,
+      "peak_vram_mb": 27.4,
+      "epoch_to_90pct": 5,
+      "global_gamma_eff": 12.5213,
+      "depth_extrap": {
+        "R=4": {
+          "cell_acc_pct": 99.37,
+          "exact_grid_pct": 96.5,
+          "valid_sudoku_pct": 97.75,
+          "mean_final_dz": 1.212147
+        },
+        "R=8": {
+          "cell_acc_pct": 99.44,
+          "exact_grid_pct": 97.0,
+          "valid_sudoku_pct": 98.5,
+          "mean_final_dz": 0.213637
+        },
+        "R=16": {
+          "cell_acc_pct": 99.39,
+          "exact_grid_pct": 97.25,
+          "valid_sudoku_pct": 99.25,
+          "mean_final_dz": 0.017268
+        }
+      },
+      "residual_halt_R16": {
+        "cell_acc_pct": 99.39,
+        "steps_used": 16,
+        "final_dz": 0.017268
+      }
+    }
+  ],
+  "egraph_schedule": [
+    {
+      "optimizer": "Muon",
+      "strict_contractive": true,
+      "gamma_eff": 0.8335,
+      "acc_R4_pct": 84.8,
+      "acc_R16_pct": 84.8,
+      "wall_s": 0.99
+    },
+    {
+      "optimizer": "Muon",
+      "strict_contractive": false,
+      "gamma_eff": 1.5646,
+      "acc_R4_pct": 83.6,
+      "acc_R16_pct": 83.8,
+      "wall_s": 0.45
+    }
+  ],
+  "verdict": {
+    "mode_a_gamma_eff": 0.8647,
+    "mode_a_acc_drop_vs_b_pct": -0.62,
+    "mode_a_pass": true,
+    "mode_b_r4_to_r16_delta_pct": -0.22,
+    "mode_b_pass": true,
+    "muon_vs_adamw_epoch_ratio": 1.0,
+    "goose_autograd_trainer_triggered": false,
+    "port_frozen_ibp_checker_to_goose": true
+  }
+}

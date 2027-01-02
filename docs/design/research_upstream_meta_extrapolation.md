@@ -1,0 +1,56 @@
+# Upstream Meta-Learning & Gfork Surface Extrapolation (`aardappel/goose` `a051413d..6a4acbf2`)
+
+> **Date**: 2026-12-23 · **Status**: **Folded into [`future_plan_phases46_plus.md`](future_plan_phases46_plus.md) & [`correction_plan.md`](correction_plan.md) as `CP-191` (`Step 50A-Sync`, queued / not yet started) + `CP-192` (`50A-2`/`50B`/`50C`/`51A`) + `CP-208` (`z3_par_disjoint`, `avx_vnni_dp4a`)**
+> **Source Audit**: `238` upstream commits (`a051413d..6a4acbf2` on `origin/master`), `origin/master:docs/design/llm_frontier.md` (`2,398` L, Dec 2026), `origin/master:docs/design/child_threads.md` (`2,030` L), `origin/master:docs/parallel_loops.md` (`1,380` L), `origin/master:bench/spmd/{RESULTS,BASELINE,GCC}.md`, `origin/master:src/{codegen_spmd,typecheck_flow,bce,codegen_emit}.h`, `origin/master:scripts/gen_spmd_intrin.py`, `origin/master:test/{spmd_fuzz.py,cc_bugs/README.md}`.
+
+---
+
+## 1. Meta-Learning: The Upstream Author's 5 Core Engineering Laws
+
+Upstream tied or beat Intel ISPC 1.32 on **7/10 AVX2 kernels** (`branchy` **1.88×**, `particles` **1.81×**, `rayhit` **1.50×**, `mandelbrot_i64` **1.37×**; up to **7.25×** over scalar at AVX-512) with **0 new reserved keywords** (`45` total) and caught **5 real LLVM/MSVC miscompiles** (`llvm#254564`, MSVC `11197795`/`11197796`, etc.) by enforcing five laws:
+
+1. **Unobservable Parallelism (`Scalar == simd for == par for == par simd for`)**: Parallel qualifiers are *permissions*, never semantic changes. `reduce var` (`082da557`) folds floats via a range-fixed `256×16` reduction tree so bit results match `GOOSE_THREADS=1` across every thread count, ISA width, and backend.
+2. **Adversarial Class-Closure Over Construct Patches (`f340ab2e`)**: Two independent red-team passes ("get a racy loop accepted") found `14 + 14 = 28` construct-local bypasses. Upstream collapsed all of them into 4 compositional primitives in `typecheck_flow.h`: `FnSpec::{outerloads, outerbounds, classwrites, classloadwrites}`, `MayAliasRoots`, `ParAlts`, and read-only `VarDef::parindex`.
+3. **Structural-First, Declared-at-Boundary**: `.chunk(k, n)` / `.chunk_at(bounds, k)` (hoisted once before nonempty loops in `798dd37f`) make disjointness structural; `distinct` (`1f5ba039`, `803106d6`, `c9fe9388`) fails at the bad call site rather than late inside a callee loop (upstream tried and dropped root-exactness inference, `llm_frontier.md §4.3`).
+4. **Measured Proofs That Pay Twice (`llm_frontier.md` 1,069-Program Study)**: Remaining bounds checks cost `0%` median on MSVC, while aliasing/independence buys **`1.82×–58×`**. `BCE::TableBounds` (`bf7654a0`, `const`-array hulls) + `Fits32` (`aa76129d`, `i64→i32` lane narrowing + `LANEMAX = 2^30` entry guard) cut scalar checks *and* double SIMD density on 64-bit Goose ints. Cost-modeled speculative if-conversion (`PureArms`/`Merge`, `LIGHTCOST = 24`) beats ISPC's `kortestw` mispredicts by **1.88×**; Clang gets vector extensions + `vpternlogd` bitwise select while GCC/MSVC get generated unit-sliced intrinsics (`gen_spmd_intrin.py` -> `runtime_lanes.h`).
+5. **Differential Fuzzing + Machine-Checked Bug Index (`test/spmd_fuzz.py --reduce`, `bench/bce_fuzz.py`, `test/cc_bugs/`)**: `run_tests.py` enforces a 1:1 bidirectional index between `C compiler bug workaround [id]` source comments, `test/cc_bugs/README.md`, and regression fixtures.
+
+---
+
+## 2. `Step 50A-Sync` (`CP-191`) Simplifications & Hard Gotchas (`−1,580` C/C++ LOC Deleted!)
+
+Running `Step 50A-Sync` cleanly right after `50A-1` commits and before `50A-2` **deletes Gfork's entire duplicate CPU parallel stack** instead of maintaining two systems:
+
+| Action | Exact Gfork Target | Net Delta & Critical Gotcha |
+| :--- | :--- | :--- |
+| **Delete Gfork CPU `ParCheck`** | `src/par.h:1-571` | **`−571` C++** — upstream has no `src/par.h`; keeping only `#gpu::kernel` (`:573-2067`) turns `src/par.h` into a **0-conflict Gfork-only file forever**. |
+| **Delete Gfork `gs_par` + `47A` `H4` `gs_par_stop()`** | `src/runtime/runtime_threads.h:1400-1884, 1932-1934` | **`−485` C** — upstream `371ec74f` (`gs_pool_stop()`) + `bc74a2c7` solved host-shutdown worker join & runtime restart! Keep only `CP-139` Vyukov MPSC (`:319-380, 773-1399, 1918-1929`). **Gotcha**: upstream `gs_par_chunks()` returns `1` when `gs_contain != NULL` (non-`checkfree` `47A` dylib exports degrade safely to 1 thread; `checkfree` exports get full multicore!). |
+| **Delete Gfork `ParseParFor` / `par for ... reduce(op)`** | `src/parser.h:3370-3563`, `codegen_calls.h:636-740`, `codegen_stmts.h:684-740`, `ast.h`, `typecheck_flow.h:3371`, `bce.h:825,2507` (+7 files) | **`−525` C++ across 13 hot upstream files!** Zero callers in `stdlib/`/`packages/`/`tools/`/`examples/` — migrate only 7 unit tests to upstream `reduce var`. |
+| **Reconcile `pure` & `EmitSimdVersions`** | `src/parser.h`, `src/codegen_emit.h` (+4 L), `src/tu_runtime_lanes.cpp` | Accept **both** `pure extern fn` & `extern pure fn` + keep Gfork `pure fn` (adjust `test/errors/pure_goose_fn.goose`); preserve Gfork's `GS_SIMD_{AVX2,FMA,PCLMUL,BMI2}_MODE` + `GOOSE_NO_HW=all` inside `EmitSimdVersions` (`+4` L); isolate `runtime_lanes.h` (`51,772` L / 2.5 MB) in its own TU **outside PCH** so 16-TU rebuilds stay `<2 s`. |
+| **3 Exact `gfork_prism` `par simd for` Fixes (`50A-2`)** | `packages/gfork_prism/{imdp.goose:70, solver.goose:263,324, interval.goose}` | Upstream `codegen_spmd.h` natively lowers `gs_f64_to_bits`, so `interval.goose` outward rounding vectorizes natively (**`12–35×`**!) once we: (1) stack-alloc `order[32]` for `k<=32`; (2) use ping-pong `distinct` `lo_src`/`lo_dst` (killing Gauss-Seidel in-place alias); (3) split `max_diff` reduction out of `par simd for`. |
+
+---
+
+## 3. Wave 1 Extrapolations (`CP-192`, `0` Hot-Upstream C++ — Leapfrogging Upstream `llm_frontier.md` V1–V3!)
+
+Upstream explicitly excludes SMT solvers (`llm_frontier.md §3.7`), defers GPU & Proven Disjointness to V3, warns only via a C comment on `distinct` (`9a97932e`), and leaves vectorized math open (`parallel_loops.md §9`). Every item below lives strictly in **Gfork-only files or pure Goose** (`0` edits to `codegen_spmd.h`, `runtime_lanes.h`, `typecheck_flow.h`, or `bce.h`):
+
+| ID | Extrapolation | Mechanism & Line-Verified Targets | Est. LOC | Target Stage |
+| :---: | :--- | :--- | ---: | :---: |
+| **E1** | **Pure-Scalar 1-ULP Minimax Transcendentals Auto-Vectorized by `simd for`** | `codegen_spmd.h:468` lowers `binary::bits_of_f32`/`f32_of_bits` (`LF_CAST`) + `mul_add` AND inlines pure Goose helpers. Writing `CP-190b` `fast_{exp,log,sin,cos,tanh,sigmoid,gelu}_f32` as plain scalar `pure inline fn`s closes upstream's §9 math gap across **SSE2/AVX2/AVX-512/NEON/WASM128**, deletes `~190G` hand AVX2 `vsimd`, gives **`6–16×`** speedup + `0` cross-OS `libm` drift across `gfork_ml`, `gp.goose`, & `visual_vopr`! | `0` C++ · `~60–180G` *(saves `~190G`)* | `50C` / `51A` |
+| **E2** | **Unified `SU/SL/SV` + `PureArms`/`selp` + `BCE` `Fits32` (`i64→i32`) + `distinct` in `#gpu::kernel`** | `src/gpu_emit.h:70-260` currently computes `div_vars` + `tid_stride` and *discards* them before `PtxEmitter` (`:1476-1507`), emitting diverging `@!cond bra`, paying a 23–30% emulated `i64` GPU penalty, and skipping GPU buffer-alias checks in `src/par.h:636`. Consuming upstream's `ast.lanefacts` (`Fits32`) + `FnSpec`/`distinct` inside Gfork-only `src/{par,gpu_emit,gpu_wgsl}.h` delivers **`bra.uni`**, **branchless `selp`** (`LIGHTCOST=24`), **2× GPU ALU/VGPR density**, compile-time GPU buffer-alias safety, and deletes `~40` L of ad-hoc `par.h` walks! | `~260–300` **Gfork-only** C++ | `50B` |
+| **E3** | **Feed `distinct` + `TableBounds` + `FnSpec::classwrites` into `src/z3prove.h`** | Upgrade `src/z3prove.h:122-169, 370-390, 1063-1145` (`MayAlias` / `ForgetByEffects` / `const_globals`) to trust `p.isdistinct`, typed storage disjointness, `FnSpec::classwrites`, and quantifier-free `lo <= LUT[k] <= hi` from `const` global `ArrayLit`s -> smaller `QF_AUFBV` VCs, faster rlimit, more automatic `checkfree` / CRC / `vpshufb` / ML proofs. | `~95` **Gfork-only** C++ | `50A-2` |
+| **E4** | **Enforce `distinct` Across All 12 Polyglot FFI Languages (`9a97932e` → `47C` `bindgen`)** | Pack `p.isdistinct` into bit 1 of `DT_PARAM` (`src/comptime.h:366`, `+2` C++); expose `"is_distinct"` in `gfork_abi.v1`; emit **Rust `&mut [T]`/`&[T]`** (static borrow-checker proof!), **C/Zig `restrict`/`noalias`**, **C# `~2 ns` `Span.Overlaps`**, and `O(1)` range-overlap guards in Python/Java/Go/TS + `#check #run checks::export_distinct_audit()`. | `+2` C++ · `~180G` | `50A-2` |
+| **E5** | **Reactive Merkle-Anchored Claim Ledger (`DT_CLAIM` × `query tables` × `49B` DBSP `#view` × `.note.gfork.cert`)** | Add `DT_CLAIM` (`abort_mask`, `kept_check_cnt`, `would_hold`, `distinct_mask`, `simd_lowered`) to `src/{comptime,query}.h` (`GFTBLv1` slab) + parse `--simd-report` (`59699913`) in `tools/{sympathy,tune}.goose` (`~35G`) -> feed `49B` DBSP `#view` (`<50 µs` $O(\Delta)$ Claim Ratchet anchored to `ast_hash`) + `checks::claim_ratchet()` + BLAKE3 digest in `48A` `.note.gfork.cert`. | `~65` **Gfork-only** C++ · `~190G` | `50A-2` / `50C` |
+| **E6** | **5-Way Bit-Exact Equivalence Tower (`TLA+..GPU`) + `par simd` Core Cleanups** | Lower `50B` `tla2goose --lift` 2-phase `StateNW` onto one body verified across `TLA+ == Scalar == simd for == par simd for == #gpu::kernel` in `tla_vopr_fuzz.goose`; upgrade `gfork_sm` `commit_step_batch`, `gp.goose:148`, `visual_vopr.goose:289` (`.chunk()` strip histograms), & `51A` `Endive` miner; delete trivial elementwise `vsimd` in `gfork_crdt`/`gfork_search` (`−80G`), keeping `vsimd` strictly for cross-lane/LUT ops (`pshufb`/`movemask`/`clmul64`/`maddubs`/`store_nt`). | `0` C++ · `~185G` net | `50B` / `50C` / `51A` |
+| **E7** | **Differential Fuzzer + Machine-Checked Bug Index for GPU, Z3 & `vsimd`** | Port `test/spmd_fuzz.py --reduce`, `bench/bce_fuzz.py`, & `test/cc_bugs/` discipline: `tools/gpu_fuzz.py` (CPU vs `gpu_vopr` vs PTX vs SPIR-V vs WGSL), `tools/bce_z3_fuzz.py` (BCE vs `--verify` Z3 vs JIT aborts), `f340ab2e`-style `test/errors_tc/gpu_kernel_alias_*.goose`, and `test/gfork_bugs/README.md` 1:1 index. | `0` C++ · `~435` Py + `~180G` | `50B` / `50C` |
+
+---
+
+## 4. Principle #9 Firewall: Explicitly Held / Upstream-PR & `CP-208` Queue
+
+Keep `src/codegen_spmd.h`, `src/runtime/runtime_lanes.h`, `src/typecheck_flow.h`, and `src/bce.h` **100% verbatim upstream**:
+- **Hold as Upstream PRs / Wait** *(already on upstream's `parallel_loops.md §9` / `child_threads.md §8` / `llm_frontier.md §4.1` shortlist)*: lane-lowered `reduce var` inside `codegen_spmd.h`, hoisted `T *__restrict` on slice `.data` in `codegen_frames.h`, and in-register `gs_vload_aos4` transpose in `gen_spmd_intrin.py`/`codegen_spmd.h`.
+- **Demand-Gate in `CP-208`**:
+  - **`z3_par_disjoint`**: Z3 two-iteration proven disjointness (`dst[y*W + x]` without `.chunk()`, `~180` C++ in `z3prove.h` + `5`-line hook) — unfreeze only if real Gfork kernels hit `.chunk()` ergonomics friction.
+  - **`avx_vnni_dp4a`**: Capability-gated AVX-VNNI (`vpdpbusd` = CPU `dp4a`) + AVX-512BW `vsimd` in `runtime_ext.h` — host i9-8950HK lacks AVX-512/VNNI/GFNI; unfreeze when target hardware is in the test loop.

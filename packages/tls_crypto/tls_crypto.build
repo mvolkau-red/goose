@@ -1,0 +1,4 @@
+// Zero-SDK TLS 1.3 (memory-BIO) + Asymmetric JWS Crypto (RS256/PS256/ES256/Ed25519) + AES-256-GCM AEAD.
+// Dynamically loads system OpenSSL 3 / BoringSSL / AWS-LC via LoadLibraryExA/dlopen (zero SDK headers or link libs).
+c_sources = ["src/tls_crypto.c"];
+c_libs_linux = ["dl", "pthread"];

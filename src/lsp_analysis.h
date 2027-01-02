@@ -117,11 +117,14 @@ struct Analysis {
     bool indexed = false;           // The source's indexes stand (IndexSource).
     bool built = false;             // All the indexes below stand.
     vector<Diagnostic> diags;       // Warnings as they came, then the error's.
+    vector<tuple<int, size_t, size_t, string>> unslop_edits; // Proven Tier-1 unslop edits for source.fixAll.
     map<string, int> fileof;        // PathKey -> index in ast->sources.
     vector<FileIndex> files;        // Per source.
     vector<SFunction *> sourcefunctions;  // The declarations, including nested functions.
     unordered_map<const Node *, const FunVal *> funvals;  // A block's body -> the block.
     unordered_map<const Node *, vector<Node *>> clones;   // Source node -> its clones.
+    unordered_set<const SFunction *> impure_fns;          // Functions with side effects (from Purity).
+    unordered_map<const SFunction *, uint32_t> fn_effects; // Transitive EffectBit mask per function.
     // The clones an exemplar check made (FnSpec::exemplar), which follow
     // the real ones in `clones`.
     unordered_set<const Node *> exemplarclones;
@@ -495,6 +498,13 @@ struct Analysis {
                         o.isvar = arm.pat.byref;
                         view(o, fileidx, arm.pat.binder);
                     }
+                }
+            } else if (auto ise = Is<IsExpr>(n)) {
+                if (!ise->pat.binder.empty()) {
+                    auto o = decl(Occurrence::BINDER);
+                    o.node = n;
+                    o.isvar = ise->pat.byref;
+                    view(o, fileidx, ise->pat.binder);
                 }
             } else if (auto fv = Is<FunVal>(n)) {
                 funvals[fv->body] = fv;

@@ -161,6 +161,7 @@ struct Reassociator {
         }
         // Combined last, the k carried operands are at most k calls deep.
         if (cs.empty() || ns.empty() || deepest <= (int)cs.size()) return nullptr;
+        if (!o.TakeOpt()) return nullptr;
         auto blk = ast.New<Block>(c->line);
         vector<Node *> refs;
         for (size_t i = 0; i < ops.size(); i++) {

@@ -1,0 +1,9 @@
+# Strict WASM sandbox policy (Edge Policy Isolate / Browser / Zero-Capability Worker):
+# Denies threads, networking, filesystem, host clocks, blocking I/O, and non-stdlib C FFI.
+allow-extern stdlib
+deny-extern *
+deny-effect Thread *
+deny-effect Net *
+deny-effect Fs *
+deny-effect OsTime *
+deny-effect Blocking *

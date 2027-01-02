@@ -12,12 +12,28 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # cleanly into a plain /MT program.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
-add_executable(goose
-    src/main.cpp
-    src/process.cpp
-    src/version.cpp
+option(GOOSE_UNITY_BUILD "Compile the compiler as a single translation unit" OFF)
+
+set(goose_core_tu_sources
+    src/tu_ast.cpp
+    src/tu_parser.cpp
+    src/tu_tc_types.cpp
+    src/tu_tc_exprs.cpp
+    src/tu_tc_flow.cpp
+    src/tu_tc_calls.cpp
+    src/tu_tc_builtins.cpp
+    src/tu_optimize.cpp
+    src/tu_bce.cpp
+    src/tu_z3.cpp
+    src/tu_cg_values.cpp
+    src/tu_cg_stmts.cpp
+    src/tu_cg_nodes.cpp
+    src/tu_cg_emit.cpp
+    src/tu_comptime.cpp
+)
+
+set(goose_headers
     src/process.h
-    src/progress.cpp
     src/progress.h
     src/buildfile.h
     src/toolchain.h
@@ -35,10 +51,19 @@ add_executable(goose
     src/format.h
     src/builtin.h
     src/includes.h
+    src/tu_common.h
+    src/ast_ops.h
+    src/passes.h
     src/utils.h
+    src/blake3.h
+    src/cas.h
+    src/diagnostics.h
+    src/ast_hash.h
     src/small_vector.h
     src/flat_map.h
     src/lexer.h
+    src/stdlib_cache.h
+    src/runtime_filter.h
     src/ast.h
     src/dump.h
     src/clone.h
@@ -48,12 +73,14 @@ add_executable(goose
     src/typecheck_expansion.h
     src/builtins.h
     src/typecheck.h
+    src/typecheck_templates.h
     src/type_queries.h
     src/typecheck_types.h
     src/typecheck_exprs.h
     src/typecheck_flow.h
     src/typecheck_fill.h
     src/typecheck_linear.h
+    src/typecheck_coro.h
     src/typecheck_calls.h
     src/typecheck_builtins.h
     src/typecheck_nodes.h
@@ -67,6 +94,16 @@ add_executable(goose
     src/claims.h
     src/claims_since.h
     src/codegen_deadloops.h
+    src/par.h
+    src/audit.h
+    src/comptime_iface.h
+    src/comptime.h
+    src/unslop.h
+    src/unslop_structural.h
+    src/query.h
+    src/purity.h
+    src/propgen.h
+    src/z3prove.h
     src/codegen.h
     src/codegen_types.h
     src/codegen_frames.h
@@ -75,10 +112,13 @@ add_executable(goose
     src/codegen_stmts.h
     src/codegen_calls.h
     src/codegen_builtins.h
+    src/codegen_soa.h
     src/codegen_render.h
     src/codegen_emit.h
     src/codegen_stacks.h
     src/codegen_merge.h
+    src/codegen_coro.h
+    src/codegen_spmd.h
     src/codegen_nodes.h
     src/codegen_debugmap.h
     src/runtime_inline.h
@@ -88,9 +128,30 @@ add_executable(goose
     src/runtime/runtime_threads.h
     src/runtime/runtime_ext.h
     src/runtime/runtime_os.h
+    src/runtime/runtime_lanes.h
     src/runtime/goose.h
     src/gfx.h
 )
+
+set(goose_support_sources
+    src/runtime_inline.cpp
+    src/tu_runtime_lanes.cpp
+    src/process.cpp
+    src/version.cpp
+    src/progress.cpp
+)
+
+add_executable(goose
+    src/main.cpp
+    ${goose_headers}
+)
+
+if(GOOSE_UNITY_BUILD)
+    target_sources(goose PRIVATE ${goose_support_sources} src/jit_runtime.c src/jit_runtime.h)
+    target_compile_definitions(goose PRIVATE GOOSE_UNITY=1)
+else()
+    target_sources(goose PRIVATE src/tu_lsp.cpp src/jit_runtime.h)
+endif()
 
 # Keep argv, CRT file access, filesystem paths and Win32's narrow APIs in
 # the same encoding as Goose strings. Windows 10 1903+ applies this before
@@ -107,10 +168,12 @@ endif()
 # The compiler's version (src/version.cpp): GOOSE_VERSION where given, as a
 # release gives its tag, else `git describe` of this tree at each build.
 set(GOOSE_VERSION "" CACHE STRING "The compiler's version; empty for git describe")
+option(GOOSE_VERSION_FAST "Use fast git rev-parse --short HEAD instead of git describe (avoids WSL2 9P stalls)" OFF)
 set(goose_version_h "${CMAKE_CURRENT_BINARY_DIR}/version/goose_version.h")
 add_custom_target(goose_version
     COMMAND "${CMAKE_COMMAND}" "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUT=${goose_version_h}"
-            "-DVERSION=${GOOSE_VERSION}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.cmake"
+            "-DVERSION=${GOOSE_VERSION}" "-DFAST=${GOOSE_VERSION_FAST}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.cmake"
     BYPRODUCTS "${goose_version_h}")
 add_dependencies(goose goose_version)
 target_include_directories(goose PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/version")
@@ -144,7 +207,7 @@ endif()
 # The shader compiler behind embed_shader: third-party C (third_party/
 # cute_spirv), always built, so a gfx program typechecks and emits the same C
 # with or without SDL.
-add_library(goose_shaderc STATIC src/shaderc.c src/shaderc.h src/gfx_blob.h)
+add_library(goose_shaderc STATIC src/shaderc.c src/gpu_wgsl.c src/shaderc.h src/gfx_blob.h)
 target_include_directories(goose_shaderc PRIVATE third_party/cute_spirv)
 if(MSVC)
     # ckit.h uses typeof and C11 atomics, which MSVC has only in its latest C
@@ -161,6 +224,23 @@ target_link_libraries(goose PRIVATE goose_shaderc)
 include(cmake/libtcc.cmake)
 target_link_libraries(goose PRIVATE libtcc)
 add_dependencies(goose tcc_runtime)
+
+# Z3, optional: proves requires/ensures at compile time (src/z3prove.h,
+# docs/design/contracts_smt_comptime.md). Without it every contract stays a run-time check.
+set(GOOSE_Z3_DIR "" CACHE PATH "A Z3 release (include/z3.h, bin/ or lib/ libz3); empty for none")
+if(GOOSE_Z3_DIR)
+    find_path(GOOSE_Z3_INCLUDE z3.h PATHS "${GOOSE_Z3_DIR}/include" NO_DEFAULT_PATH REQUIRED)
+    find_library(GOOSE_Z3_LIB z3 PATHS "${GOOSE_Z3_DIR}/bin" "${GOOSE_Z3_DIR}/lib"
+                 "${GOOSE_Z3_DIR}/lib/${CMAKE_LIBRARY_ARCHITECTURE}" NO_DEFAULT_PATH REQUIRED)
+    target_include_directories(goose PRIVATE "${GOOSE_Z3_INCLUDE}")
+    target_link_libraries(goose PRIVATE "${GOOSE_Z3_LIB}")
+    target_compile_definitions(goose PRIVATE GOOSE_Z3=1)
+    if(MSVC)
+        # CP-174 (GI-09): delay-load libz3.dll on MSVC/clang-cl so missing DLL prints diagnostic instead of OS loader abort.
+        target_link_libraries(goose PRIVATE delayimp)
+        target_link_options(goose PRIVATE "/DELAYLOAD:libz3.dll")
+    endif()
+endif()
 
 # `value` as a C string literal in `out`. Paths reach the compiler as such
 # literals in generated headers rather than as -D definitions, which CMake
@@ -218,13 +298,12 @@ foreach(header runtime.h runtime_ext.h)
     endforeach()
 endforeach()
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/jit_symbols.inc" CONTENT "${jit_symbols}" @ONLY)
-target_sources(goose PRIVATE src/jit_runtime.c src/jit_runtime.h)
 # goose run -g walks an abort's stack from inside this file's runtime
 # out to the program's frames by frame pointer (gs_jit_trace). MSVC's
 # frames are unwound with their unwind data instead.
 if(NOT MSVC)
     set_source_files_properties(src/jit_runtime.c PROPERTIES
-        COMPILE_OPTIONS -fno-omit-frame-pointer)
+        COMPILE_OPTIONS "-fno-omit-frame-pointer;-Wno-unused-function")
 endif()
 target_include_directories(goose PRIVATE "${CMAKE_BINARY_DIR}")
 set_property(TARGET goose PROPERTY C_STANDARD 11)
@@ -258,17 +337,107 @@ else()
     # initialised with a prefix of its fields, which is deliberate throughout:
     # the rest are value-initialised.
     target_compile_options(goose PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT CMAKE_DISABLE_PRECOMPILE_HEADERS AND NOT MINGW)
+        target_compile_options(goose PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
+    endif()
+endif()
+
+# Opt-in release PGO + LTO (OFF by default for fast local dev; inherited by goose_core/goose_support/PCH).
+set(GOOSE_PGO "OFF" CACHE STRING "Compiler PGO mode: OFF, GEN, or USE")
+set(GOOSE_PGO_DIR "${CMAKE_CURRENT_BINARY_DIR}/pgo" CACHE PATH "PGO profile directory or merged .profdata file")
+set(GOOSE_LTO "OFF" CACHE STRING "Compiler LTO mode: OFF, ON, thin, or full")
+string(TOUPPER "${GOOSE_PGO}" _goose_pgo)
+string(TOLOWER "${GOOSE_LTO}" _goose_lto)
+if(NOT _goose_pgo MATCHES "^(OFF|GEN|USE)$")
+    message(FATAL_ERROR "GOOSE_PGO must be OFF, GEN, or USE (got '${GOOSE_PGO}')")
+endif()
+if(NOT _goose_lto MATCHES "^(off|on|thin|full)$")
+    message(FATAL_ERROR "GOOSE_LTO must be OFF, ON, thin, or full (got '${GOOSE_LTO}')")
+endif()
+if(NOT _goose_pgo STREQUAL "OFF")
+    if(MINGW AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "GOOSE_PGO is unsupported on MinGW-Clang (missing libclang_rt.profile)")
+    endif()
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        if(_goose_pgo STREQUAL "GEN")
+            target_compile_options(goose PRIVATE /GL)
+            target_link_options(goose PRIVATE /LTCG "/GENPROFILE:PGD=${GOOSE_PGO_DIR}/goose.pgd")
+        else()
+            target_compile_options(goose PRIVATE /GL)
+            target_link_options(goose PRIVATE /LTCG "/USEPROFILE:PGD=${GOOSE_PGO_DIR}/goose.pgd")
+        endif()
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        if(_goose_pgo STREQUAL "GEN")
+            target_compile_options(goose PRIVATE "-fprofile-generate=${GOOSE_PGO_DIR}")
+            target_link_options(goose PRIVATE "-fprofile-generate=${GOOSE_PGO_DIR}")
+        else()
+            target_compile_options(goose PRIVATE "-fprofile-use=${GOOSE_PGO_DIR}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+            target_link_options(goose PRIVATE "-fprofile-use=${GOOSE_PGO_DIR}")
+        endif()
+    else()
+        if(_goose_pgo STREQUAL "GEN")
+            target_compile_options(goose PRIVATE "-fprofile-generate=${GOOSE_PGO_DIR}" -fprofile-update=atomic "-fprofile-prefix-path=${CMAKE_BINARY_DIR}")
+            target_link_options(goose PRIVATE "-fprofile-generate=${GOOSE_PGO_DIR}")
+        else()
+            target_compile_options(goose PRIVATE "-fprofile-use=${GOOSE_PGO_DIR}" -fprofile-correction -Wno-missing-profile "-fprofile-prefix-path=${CMAKE_BINARY_DIR}")
+            target_link_options(goose PRIVATE "-fprofile-use=${GOOSE_PGO_DIR}")
+        endif()
+    endif()
+endif()
+if(NOT _goose_lto STREQUAL "off")
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(goose PRIVATE /GL)
+        target_link_options(goose PRIVATE /LTCG)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        if(_goose_lto STREQUAL "full")
+            target_compile_options(goose PRIVATE -flto=full)
+            target_link_options(goose PRIVATE -flto=full)
+        else()
+            target_compile_options(goose PRIVATE -flto=thin)
+            target_link_options(goose PRIVATE -flto=thin)
+        endif()
+    else()
+        target_compile_options(goose PRIVATE -flto=auto)
+        target_link_options(goose PRIVATE -flto=auto)
+    endif()
+endif()
+
+if(NOT GOOSE_UNITY_BUILD)
+    # Compile the 14 shared compiler TUs, the PCH, and the 5 non-PCH support files once,
+    # reusing them across `goose` and `goose_lsp_test` instead of compiling twice.
+    add_library(goose_core OBJECT ${goose_core_tu_sources})
+    add_library(goose_support OBJECT ${goose_support_sources} src/jit_runtime.c)
+    set_property(TARGET goose_support PROPERTY C_STANDARD 11)
+    add_dependencies(goose_support goose_version tcc_runtime)
+    foreach(tgt goose_core goose_support)
+        foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS)
+            set_property(TARGET ${tgt} PROPERTY ${prop} "$<TARGET_PROPERTY:goose,${prop}>")
+        endforeach()
+    endforeach()
+    target_precompile_headers(goose_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src/includes.h>)
+    target_precompile_headers(goose REUSE_FROM goose_core)
+    target_sources(goose PRIVATE $<TARGET_OBJECTS:goose_core> $<TARGET_OBJECTS:goose_support>)
 endif()
 
 option(GOOSE_BUILD_LSP_TESTS "Build deterministic language server tests" OFF)
 if(GOOSE_BUILD_LSP_TESTS)
-    get_target_property(goose_lsp_sources goose SOURCES)
-    list(REMOVE_ITEM goose_lsp_sources src/main.cpp)
-    add_executable(goose_lsp_test test/lsp_server.cpp ${goose_lsp_sources})
+    if(GOOSE_UNITY_BUILD)
+        get_target_property(goose_lsp_sources goose SOURCES)
+        list(REMOVE_ITEM goose_lsp_sources src/main.cpp)
+        add_executable(goose_lsp_test test/lsp_server.cpp ${goose_lsp_sources})
+    else()
+        add_executable(goose_lsp_test
+            test/lsp_server.cpp
+            $<TARGET_OBJECTS:goose_support>
+            $<TARGET_OBJECTS:goose_core>
+        )
+        target_precompile_headers(goose_lsp_test REUSE_FROM goose_core)
+    endif()
     foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)
         set_property(TARGET goose_lsp_test PROPERTY ${prop} "$<TARGET_PROPERTY:goose,${prop}>")
     endforeach()
-    add_dependencies(goose_lsp_test tcc_runtime)
+    set_property(TARGET goose_lsp_test PROPERTY C_STANDARD 11)
+    add_dependencies(goose_lsp_test tcc_runtime goose_version)
     enable_testing()
     add_test(NAME lsp_call_hierarchy COMMAND goose_lsp_test
         "${CMAKE_CURRENT_SOURCE_DIR}/stdlib" "${CMAKE_CURRENT_BINARY_DIR}/lsp_calls.goose")

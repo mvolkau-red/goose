@@ -1,0 +1,2 @@
+// Quarantined mmap bridge build manifest for `bench/twelve_dollar/` ONLY (kept OUT of `stdlib/`!).
+c_sources = ["mmap_bridge.c"];

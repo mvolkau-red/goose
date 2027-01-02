@@ -1,0 +1,57 @@
+{
+  "stage": "40.5C (Path-B Neural Anti-Slop Pilots)",
+  "device": "cuda",
+  "heldout_commits_count": 12,
+  "heldout_hunks_count": 160,
+  "B1_tier0_rodata": {
+    "synthetic_train": {
+      "f1_at_fpr_lt_5pct": 1.0,
+      "fpr_at_cap": 0.0,
+      "prec_at_cap": 1.0,
+      "rec_at_cap": 1.0,
+      "threshold": 0.59,
+      "f1_at_0_5": 1.0,
+      "fpr_at_0_5": 0.0
+    },
+    "heldout_real_p37_39": {
+      "f1_at_fpr_lt_5pct": 0.25,
+      "fpr_at_cap": 0.05,
+      "prec_at_cap": 0.75,
+      "rec_at_cap": 0.15,
+      "threshold": 0.86,
+      "f1_at_0_5": 0.3443,
+      "fpr_at_0_5": 0.2625
+    },
+    "rodata_bytes": 144,
+    "emitted_goose": "/mnt/e/Dev/goose/bench/ml_pilots/unslop_neural/b1_tier0_rodata.goose"
+  },
+  "B2a_setfit_bge_small": {
+    "train_s": 45.18,
+    "peak_vram_mb": 1477.3,
+    "heldout_real_p37_39": {
+      "f1_at_fpr_lt_5pct": 0.092,
+      "fpr_at_cap": 0.0375,
+      "prec_at_cap": 0.5714,
+      "rec_at_cap": 0.05,
+      "threshold": 0.14,
+      "f1_at_0_5": 0.0,
+      "fpr_at_0_5": 0.0
+    },
+    "f1_gain_over_b1_at_fpr5": -0.158,
+    "kill_criterion_pass": false,
+    "verdict": "KILL (did not beat B1 by >= +0.15 F1 at <5% FPR on held-out real Phases 37-39 commits)"
+  },
+  "B2b_eggmind": {
+    "params": 5508,
+    "rodata_kb_fp32": 21.52,
+    "val_acc_pct": 87.33,
+    "cost_reduction_vs_rr_pct": 67.17,
+    "oracle_max_reduction_pct": 67.91,
+    "soundness_risk_pct": 0.0,
+    "train_s": 0.21,
+    "pass": true
+  },
+  "B3_gen_lora": {
+    "status": "SKIPPED/KILLED (Tier-A + Tier-B Pattern-RAG already >= 70% on S7 structural refactors; 0 weights in goose.exe)"
+  }
+}

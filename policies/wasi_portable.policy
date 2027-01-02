@@ -1,0 +1,6 @@
+# WASI-portable policy: runs cleanly on wasm32-wasi and wasm64-wasi.
+# Denies OS threads, raw TCP/UDP networking, and non-stdlib C FFI externs.
+allow-extern stdlib
+deny-extern *
+deny-effect Thread *
+deny-effect Net *

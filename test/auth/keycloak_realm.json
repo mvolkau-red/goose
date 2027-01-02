@@ -1,0 +1,102 @@
+{
+  "id": "gfork-oidc-26",
+  "realm": "gfork-oidc-26",
+  "displayName": "Gfork OIDC 26 Integration Realm",
+  "enabled": true,
+  "sslRequired": "external",
+  "organizationsEnabled": true,
+  "registrationAllowed": false,
+  "resetPasswordAllowed": false,
+  "revokeRefreshToken": true,
+  "refreshTokenMaxReuse": 0,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 36000,
+  "accessTokenLifespan": 300,
+  "roles": {
+    "realm": [
+      { "name": "viewer", "description": "Read-only tenant viewer" },
+      { "name": "bidder", "description": "Authenticated auction bidder" },
+      { "name": "auditor", "description": "Compliance evidence auditor" },
+      { "name": "admin", "description": "Tenant administrator" }
+    ],
+    "client": {
+      "gfork-bff": [
+        { "name": "lot:bid", "description": "Submit bids on auction lots" },
+        { "name": "lot:admin", "description": "Manage auction lots" }
+      ]
+    }
+  },
+  "organizations": [
+    {
+      "name": "acme-corp",
+      "alias": "acme-corp",
+      "enabled": true,
+      "domains": [{ "name": "acme.example", "verified": true }],
+      "members": ["alice"]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "gfork-bff",
+      "name": "Gfork Confidential BFF Client",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "fullScopeAllowed": false,
+      "clientAuthenticatorType": "client-jwt",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "https://app.acme.example/auth/cb/keycloak"
+      ],
+      "webOrigins": [
+        "https://app.acme.example"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "require.pushed.authorization.requests": "true",
+        "use.jwks.url": "true",
+        "jwks.url": "https://app.acme.example/.well-known/jwks.json",
+        "backchannel.logout.url": "https://app.acme.example/auth/backchannel-logout",
+        "backchannel.logout.session.required": "true",
+        "backchannel.logout.revoke.offline.tokens": "true",
+        "oauth2.device.authorization.grant.enabled": "false",
+        "id.token.signed.response.alg": "ES256",
+        "access.token.signed.response.alg": "ES256",
+        "token.endpoint.auth.signing.alg": "ES256"
+      },
+      "defaultClientScopes": [
+        "basic",
+        "acr",
+        "profile",
+        "email",
+        "roles",
+        "web-origins",
+        "organization"
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "alice",
+      "email": "alice@acme.example",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Alice",
+      "lastName": "Bidder",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "gfork-test-only-not-prod",
+          "temporary": false
+        }
+      ],
+      "realmRoles": ["viewer", "bidder"],
+      "clientRoles": {
+        "gfork-bff": ["lot:bid"]
+      }
+    }
+  ]
+}

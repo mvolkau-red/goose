@@ -1,0 +1,9 @@
+name	expect_rc	expect_distinct	notes
+arith_prec	0	3	T_MINUS vs T_PERCENT precedence (10 - 7 % 3 = 9)
+preamble_nested_comments	0	2	Prose before ---- MODULE + nested (* (* *) *) comments
+community_mods	0	2	BagsExt + FiniteSetsExt + SequencesExt + TLCExt
+cfg_nat_int_seq	0	4	.cfg CONSTANT Nat/Int/Seq finite overrides
+pcal_fair_default	0	3	PlusCal lbl+: SF + lbl-: unfair + defaultInitValue model value
+except_choose_tuple	0	9	EXCEPT @ + CHOOSE + tuple binders <<a, b>> \in (1..2) \X {10, 20}
+let_rec_mutual	0	3	LET RECURSIVE + mutual recursion + CASE OTHER
+unassigned_fail	2	0	B5 unassigned error lists ALL missing vars + UNCHANGED

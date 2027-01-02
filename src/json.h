@@ -47,6 +47,12 @@ inline void JsonQuote(string &s, string_view v) {
     s += '"';
 }
 
+inline string JsonQ(string_view v) {
+    string o;
+    JsonQuote(o, v);
+    return o;
+}
+
 struct Json {
     enum Kind { NUL, BOOL, NUMBER, STRING, ARRAY, OBJECT } kind = NUL;
     bool b = false;

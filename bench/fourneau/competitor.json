@@ -1,0 +1,12 @@
+{
+  "title": "goose-fourneau",
+  "language": "Goose",
+  "framework": "Goose #platform web: io_ring completion proactor (io_uring direct files + PBUF_RING + linked SQEs / Windows IOCP), comptime dispatch, compiled #html, vendored SQLite3 WAL",
+  "inputs": ["bench/fourneau/server.goose", "bench/fourneau/conduit.goose"],
+  "build": {
+    "argv": ["goose", "build", "--release", "--cpu=x86-64-v3", "--lto=thin", "-o", "bench/fourneau/fourneau-goose", "bench/fourneau/server.goose"],
+    "binary": "bench/fourneau/fourneau-goose"
+  },
+  "tls": true,
+  "kernel_tls": true
+}

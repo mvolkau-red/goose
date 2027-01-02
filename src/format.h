@@ -10,6 +10,11 @@
 // before a closing bracket, and a parse to the same dump and documentation.
 // Format is pure, so the language server can call it as well.
 #pragma once
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include <cerrno>
 
 namespace goose {
@@ -17,12 +22,7 @@ namespace goose {
 // In main.cpp: stdin and stdout as byte streams.
 void SetBinaryStdio();
 
-struct FormatResult {
-    bool ok = false;
-    string text;                 // The formatted file, where ok.
-    vector<Diagnostic> diags;    // Why the file does not parse.
-    string internal;             // Why the result failed its check: a formatter bug.
-};
+// FormatResult and TextChange are defined in passes.h.
 
 namespace format {
 
@@ -49,7 +49,7 @@ struct Item {
     enum Kind { TOKEN, LINE_COMMENT, BLOCK_COMMENT } kind = TOKEN;
     TType tok = T_EOF;
     string_view text;
-    uint8_t roles = 0;           // TokenRole bits.
+    uint16_t roles = 0;           // TokenRole bits.
     int closes = 0;              // The generic lists a `>` or `>>` closes.
     int nl = 0;                  // Line breaks between it and the item before.
     bool space = false;          // Whitespace before it on its line.
@@ -86,11 +86,13 @@ inline bool PrefixWord(const Item &t) { return IsTok(t, T_IDENT) && (t.roles & R
 inline bool OperandEnd(const Item &t) {
     if (PrefixWord(t)) return false;
     switch (t.tok) {
-        case T_IDENT: case T_INTLIT: case T_FLTLIT: case T_STRLIT:
+        case T_IDENT: case T_INTLIT: case T_FLTLIT: case T_STRLIT: case T_TAGSTR:
         case T_TRUE: case T_FALSE: case T_NULLLIT: case T_SELF:
         case T_RPAREN: case T_RBRACKET: case T_RCURLY:
         case T_INC: case T_DEC:
             return true;
+        case T_QUESTION:
+            return !(t.roles & R_TRY_CONT);
         default:
             return IsPrimTypeToken(t.tok) || (t.roles & (R_ANGLE_CLOSE | R_TYPE_POSTFIX));
     }
@@ -99,18 +101,20 @@ inline bool OperandEnd(const Item &t) {
 // The spaces between two tokens on one line: 0 or 1. The first rule that
 // applies decides.
 inline int Space(const Item &a, const Item &b) {
-    auto rangea = a.tok == T_DOTDOT && !(a.roles & (R_TYPE_POSTFIX | R_GLUE));
-    auto rangeb = b.tok == T_DOTDOT && !(b.roles & (R_TYPE_POSTFIX | R_GLUE));
+    auto rangea = (a.tok == T_DOTDOT || a.tok == T_DOTDOTEQ) && !(a.roles & (R_TYPE_POSTFIX | R_GLUE));
+    auto rangeb = (b.tok == T_DOTDOT || b.tok == T_DOTDOTEQ) && !(b.roles & (R_TYPE_POSTFIX | R_GLUE));
     switch (b.tok) {
         case T_COMMA: case T_SEMI: case T_RPAREN: case T_RBRACKET:
-        case T_INC: case T_DEC: case T_QUESTION:
+        case T_INC: case T_DEC:
             return 0;
+        case T_QUESTION:
+            return (b.roles & R_TRY_CONT) ? 1 : 0;
         default: break;
     }
     if (b.roles & (R_TYPE_POSTFIX | R_ANGLE_CLOSE | R_GLUE_LEFT | R_GLUE)) return 0;
     if ((a.roles & (R_GLUE | R_ANGLE_OPEN | R_UNARY)) && !PrefixWord(a)) return 0;
     switch (a.tok) {
-        case T_LPAREN: case T_LBRACKET: case T_DOT: case T_COLONCOLON: return 0;
+        case T_LPAREN: case T_LBRACKET: case T_DOT: case T_COLONCOLON: case T_HASH: case T_AT: return 0;
         default: break;
     }
     if (b.tok == T_LCURLY) return 1;
@@ -147,10 +151,42 @@ inline bool Glues(string_view a, string_view b, string_view tail = {}) {
     }
 }
 
+// Tokens that could continue the preceding expression/statement across a newline if a `;`
+// were stripped (Go/Swift/Gfork v2 ASI hazard guard — fail-closed).
+inline bool IsAsiHazardNext(TType tok, string_view text) {
+    switch (tok) {
+        case T_LPAREN: case T_LBRACKET: case T_LCURLY: case T_MINUS: case T_MUL: case T_BITAND:
+        case T_PLUS: case T_DIV: case T_MOD: case T_DOT: case T_COLONCOLON: case T_ARROW:
+        case T_QUESTION: case T_QQ: case T_ANDAND: case T_OROR: case T_BITOR: case T_XOR:
+        case T_EQ: case T_NEQ: case T_LT: case T_LTEQ: case T_GT: case T_GTEQ:
+        case T_SHL: case T_SHR: case T_AS: case T_ASSIGN: case T_PLUSEQ: case T_MINUSEQ:
+        case T_MULEQ: case T_DIVEQ: case T_MODEQ: case T_ANDEQ: case T_OREQ: case T_XOREQ:
+        case T_SHLEQ: case T_SHREQ: case T_COMMA: case T_COLON: case T_ELSE:
+        case T_DOTDOT: case T_DOTDOTEQ: case T_DOTEQ: case T_DOTNEQ: case T_DOTASSIGN:
+        case T_INC: case T_DEC: case T_SEMI: case T_IN:
+            return true;
+        case T_IDENT:
+            return text == "is" || text == "from" || text == "upto";
+        default:
+            return false;
+    }
+}
+
+// Contextual identifiers that look ahead across newlines in the parser (e.g. `par for`,
+// `reduce var`, `pure fn`, `sealed struct`), so stripping a trailing `;` after them can merge
+// with the following line.
+inline bool IsContextualPrefixWord(string_view text) {
+    return text == "yield" || text == "par" || text == "reduce" || text == "inline" ||
+           text == "pure" || text == "coro" || text == "trusted" || text == "checkfree" ||
+           text == "abortfree" || text == "deprecated" || text == "sealed" ||
+           text == "root" || text == "soa" || text == "expect";
+}
+
 // The tokens and comments of `src`, with the roles the parse gave them. A
 // comment's text is its own, less trailing whitespace on a line comment.
-inline vector<Item> Collect(const string &src, const vector<pair<const char *, uint8_t>> &roles) {
-    unordered_map<const char *, pair<uint8_t, int>> rolemap;
+inline vector<Item> Collect(const string &src, const vector<pair<const char *, uint16_t>> &roles,
+                            bool strip_semis = false) {
+    unordered_map<const char *, pair<uint16_t, int>> rolemap;
     for (auto &[at, r] : roles) {
         auto &e = rolemap[at];
         e.first |= r;
@@ -237,6 +273,49 @@ inline vector<Item> Collect(const string &src, const vector<pair<const char *, u
         add(it, lex.attr.data());
         lex.Next();
     }
+    if (strip_semis) {
+        // Strip redundant statement-ending `;` before newlines when fail-closed ASI holds.
+        vector<bool> drop(items.size(), false);
+        for (size_t i = 0; i < items.size(); i++) {
+            auto &it = items[i];
+            if (it.kind != Item::TOKEN || it.tok != T_SEMI || it.nl > 0) continue;
+            bool is_stmt = (it.roles & R_STMT_SEMI) != 0;
+            bool is_expr = (it.roles & R_EXPR_SEMI) != 0;
+            if (!is_stmt && !is_expr) continue;
+            int prev_tok = -1;
+            for (int p = (int)i - 1; p >= 0; p--) {
+                if (items[p].kind == Item::TOKEN) { prev_tok = p; break; }
+                if (items[p].nl > 0) break;
+            }
+            if (prev_tok < 0) continue;
+            auto pt = items[prev_tok].tok;
+            if ((pt == T_IDENT && IsContextualPrefixWord(items[prev_tok].text)) ||
+                pt == T_SEMI || pt == T_LCURLY || pt == T_FATARROW || pt == T_SIMD) continue;
+            int next_tok = -1;
+            bool saw_nl = false;
+            for (size_t n = i + 1; n < items.size(); n++) {
+                if (items[n].nl > 0) saw_nl = true;
+                if (items[n].kind == Item::TOKEN) { next_tok = (int)n; break; }
+            }
+            if (next_tok >= 0) {
+                if (!saw_nl) continue;
+                if (is_expr && items[next_tok].tok == T_RCURLY) continue;
+                if (IsAsiHazardNext(items[next_tok].tok, items[next_tok].text)) continue;
+            }
+            drop[i] = true;
+            items[prev_tok].roles |= R_ASI_END;
+            if (i + 1 < items.size() && items[i + 1].kind == Item::LINE_COMMENT &&
+                items[i + 1].nl == 0 && items[i + 1].oldcodeend == it.oldcol + 1) {
+                if (items[i + 1].oldcol == items[i + 1].oldcodeend + 1) items[i + 1].oldcol--;
+                items[i + 1].oldcodeend--;
+            }
+        }
+        vector<Item> kept;
+        kept.reserve(items.size());
+        for (size_t i = 0; i < items.size(); i++)
+            if (!drop[i]) kept.push_back(std::move(items[i]));
+        items = std::move(kept);
+    }
     // Brackets, matched.
     vector<int> open;
     auto pairs = [](const Item &o, const Item &c) {
@@ -277,7 +356,7 @@ inline vector<Item> Collect(const string &src, const vector<pair<const char *, u
         for (auto k = t; k > o;) {
             if (items[k].kind == Item::TOKEN) {
                 if (Closes(items[k]) && items[k].match >= o) { k = items[k].match - 1; continue; }
-                if (items[k].tok == T_COMMA) break;
+                if (items[k].tok == T_COMMA || items[k].tok == T_FATARROW) break;
                 if (items[k].tok == T_RETURN) { takescomma = false; break; }
             }
             k--;
@@ -336,8 +415,8 @@ inline string Shift(string_view text, int delta, bool comment, int &applied) {
         try {
             auto before = string(text), after = s;
             Lexer a("", before), b("", after);
-            if (a.tok != T_STRLIT || b.tok != T_STRLIT || a.sval != b.sval ||
-                a.smultiline != b.smultiline || b.attr.size() != after.size())
+            if ((a.tok != T_STRLIT && a.tok != T_TAGSTR) || a.tok != b.tok || a.sval != b.sval ||
+                a.stag != b.stag || a.smultiline != b.smultiline || b.attr.size() != after.size())
                 return verbatim;
         } catch (CompileError &) {
             return verbatim;
@@ -562,6 +641,7 @@ inline vector<OutLine> Lines(const vector<Item> &items, const unordered_map<int,
             auto comma = last.comma || IsTok(last, T_COMMA);
             havecode = true;
             ended = IsTok(last, T_SEMI) || IsTok(last, T_RCURLY) || IsOpener(last) ||
+                    (last.roles & R_ASI_END) ||
                     (comma && !inblock) || (IsTok(last, T_FATARROW) && inblock && !stack.empty());
             prevhang = IsOpener(last) && !stack.empty() && stack.back().item == (int)(k - 1) &&
                        stack.back().hanging;
@@ -575,9 +655,9 @@ inline vector<OutLine> Lines(const vector<Item> &items, const unordered_map<int,
 // The formatted text of `src`, whose tokens carry `roles`. For range
 // formatting, record the source lines [first, last) of each output line,
 // grouping the lines of a multi-line token into one span.
-inline string Layout(const string &src, const vector<pair<const char *, uint8_t>> &roles,
-                     vector<pair<size_t, size_t>> *spans) {
-    auto items = Collect(src, roles);
+inline string Layout(const string &src, const vector<pair<const char *, uint16_t>> &roles,
+                     vector<pair<size_t, size_t>> *spans = nullptr, bool strip_semis = false) {
+    auto items = Collect(src, roles, strip_semis);
     auto out = Lines(items, {});
     // Tables, as gofmt lines them up: a run of consecutive lines that declare
     // names with their types, at one depth and indentation and after the same
@@ -706,8 +786,9 @@ inline void LexForCheck(const string &src, vector<CheckTok> &toks, vector<string
     for (;;) {
         scan(lex.prevend, lex.attr.data());
         if (lex.tok == T_EOF) break;
-        CheckTok t { lex.tok, lex.tok == T_STRLIT ? lex.sval : string(lex.attr),
-                     lex.tok == T_STRLIT && lex.smultiline, lex.tokline };
+        CheckTok t { lex.tok,
+                     lex.tok == T_STRLIT ? lex.sval : lex.tok == T_TAGSTR ? cat(lex.stag, "\n", lex.sval) : string(lex.attr),
+                     (lex.tok == T_STRLIT || lex.tok == T_TAGSTR) && lex.smultiline, lex.tokline };
         toks.push_back(t);
         lex.Next();
     }
@@ -730,9 +811,10 @@ inline void DumpForCheck(Ast &ast, string &dump, string &docs) {
 }
 
 // Why `out` is not `in` formatted, or "" where it is: the tokens differ
-// other than by a comma before a closing bracket, the comments differ
-// other than in whitespace, or the parse of `out` differs.
-inline string CheckSame(Ast &input, const string &out) {
+// other than by a comma before a closing bracket (or an ASI-safe stripped `;`
+// when `strip_semis` is set), the comments differ other than in whitespace,
+// or the parse of `out` differs.
+inline string CheckSame(Ast &input, const string &out, bool strip_semis = false) {
     auto &[filename, in] = input.sources[0];
     vector<CheckTok> a, b;
     vector<string> ca, cb;
@@ -748,6 +830,12 @@ inline string CheckSame(Ast &input, const string &out) {
         if (i < a.size() && j < b.size() && a[i].tok == b[j].tok && a[i].text == b[j].text &&
             a[i].multiline == b[j].multiline) {
             i++, j++;
+            continue;
+        }
+        if (strip_semis && i < a.size() && a[i].tok == T_SEMI &&
+            (i + 1 >= a.size() ||
+             (a[i + 1].line > a[i].line && !IsAsiHazardNext(a[i + 1].tok, a[i + 1].text)))) {
+            i++;
             continue;
         }
         if (j + 1 < b.size() && b[j].tok == T_COMMA && closer(b[j + 1].tok) && i < a.size() &&
@@ -783,8 +871,8 @@ inline string CheckSame(Ast &input, const string &out) {
 // `src` formatted. A file that does not parse is not formatted: its
 // diagnostics say why. `verify_idempotent` checks as well that formatting
 // the result again changes nothing.
-inline FormatResult Format(string_view input, const string &filename, bool verify_idempotent = false,
-                           vector<pair<size_t, size_t>> *spans = nullptr) {
+GOOSE_IMPL FormatResult Format(string_view input, const string &filename, bool verify_idempotent,
+                               vector<pair<size_t, size_t>> *spans, bool strip_semis) {
     FormatResult r;
     string src(input);
     StripBom(src);
@@ -804,7 +892,7 @@ inline FormatResult Format(string_view input, const string &filename, bool verif
     ast.sink = [](const Diagnostic &) {};
     ast.sources.emplace_back(filename, make_unique<string>(src));
     auto &text = *ast.sources[0].second;
-    vector<pair<const char *, uint8_t>> roles;
+    vector<pair<const char *, uint16_t>> roles;
     try {
         Parser p(ast, ast.sources[0].first, text, 0);
         p.roles = &roles;
@@ -823,15 +911,15 @@ inline FormatResult Format(string_view input, const string &filename, bool verif
         return r;
     }
     try {
-        r.text = format::Layout(text, roles, spans);
+        r.text = format::Layout(text, roles, spans, strip_semis);
     } catch (CompileError &e) {
         r.internal = e.msg;
         return r;
     }
-    r.internal = format::CheckSame(ast, r.text);
+    r.internal = format::CheckSame(ast, r.text, strip_semis);
     if (!r.internal.empty()) return r;
     if (verify_idempotent) {
-        auto again = Format(r.text, filename);
+        auto again = Format(r.text, filename, false, nullptr, strip_semis);
         if (!again.ok) {
             r.internal = cat("formatting the result again fails: ",
                              again.internal.empty() ? "it does not parse" : again.internal);
@@ -849,12 +937,7 @@ inline FormatResult Format(string_view input, const string &filename, bool verif
     return r;
 }
 
-// A change that turns one text into another: bytes [start, end) of the old
-// text replaced by `text`.
-struct TextChange {
-    size_t start, end;
-    string text;
-};
+// TextChange is defined in passes.h.
 
 // The changes that turn `from` into `to`, line by line, as few as a diff of
 // their lines finds (Myers' algorithm), each a run of changed lines: what
@@ -862,7 +945,7 @@ struct TextChange {
 // A line ending in \r\n is the same line ending in \n. Where the texts
 // differ in more lines than `limit`, one change covers everything between
 // the lines they begin and end with in common.
-inline vector<TextChange> LineChanges(string_view from, string_view to, int limit = 2000) {
+GOOSE_IMPL vector<TextChange> LineChanges(string_view from, string_view to, int limit) {
     auto split = [](string_view t, vector<string_view> &lines, vector<size_t> &starts) {
         for (size_t pos = 0; pos < t.size();) {
             auto e = t.find('\n', pos);
@@ -978,8 +1061,9 @@ inline bool WriteFormatted(const string &path, const string &text) {
 }
 
 // The files `goose format dir` formats: the .goose files under it, sorted,
-// leaving out directories whose names start with a dot and build trees (a
-// directory holding a CMakeCache.txt), whose files are copies.
+// leaving out directories whose names start with a dot, build trees (a
+// directory holding a CMakeCache.txt), whose files are copies, and the
+// comptime-generated/ folders a `#insert #run` writes its text to.
 inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
     std::error_code ec;
     vector<string> found;
@@ -990,7 +1074,8 @@ inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
         auto name = e.path().filename().string();
         std::error_code ec2;
         if (e.is_directory(ec2)) {
-            if ((!name.empty() && name[0] == '.') ||
+            if ((!name.empty() && name[0] == '.') || name == "comptime-generated" ||
+                name == "build" || name == "third_party" ||
                 filesystem::exists(e.path() / "CMakeCache.txt", ec2))
                 it.disable_recursion_pending();
             continue;
@@ -1007,16 +1092,25 @@ inline bool FormatFilesUnder(const string &dir, vector<string> &files) {
 // `goose format [--check] [path...]`, or `goose format [-]` for standard
 // input. Exits with 0 where every file is formatted (or now is), 1 where
 // --check found one that is not, and 2 on any error, which wins.
-inline int RunFormat(const vector<string> &args) {
-    auto check = false, verify = false, usestdin = false;
+inline bool IsStdinTty() {
+#ifdef _WIN32
+    return _isatty(_fileno(stdin)) != 0;
+#else
+    return isatty(STDIN_FILENO) != 0;
+#endif
+}
+
+GOOSE_IMPL int RunFormat(const vector<string> &args) {
+    auto check = false, verify = false, usestdin = false, strip_semis = false;
     vector<string> paths;
     for (auto &a : args) {
         if (a == "--check") check = true;
         else if (a == "--verify") verify = true;
+        else if (a == "--strip-semis") strip_semis = true;
         else if (a == "-") usestdin = true;
         else if (a.size() > 1 && a[0] == '-') {
-            fprintf(stderr, "goose format takes --check, files and directories, or - for standard "
-                            "input, not %s\n", a.c_str());
+            fprintf(stderr, "goose format takes --check, --verify, --strip-semis, files and "
+                            "directories, or - for standard input, not %s\n", a.c_str());
             return 2;
         } else {
             paths.push_back(a);
@@ -1045,6 +1139,9 @@ inline int RunFormat(const vector<string> &args) {
         }
         return code;
     };
+    if (paths.empty() && !usestdin && IsStdinTty()) {
+        paths.push_back(".");
+    }
     if (paths.empty()) {
         SetBinaryStdio();
         string in;
@@ -1054,7 +1151,7 @@ inline int RunFormat(const vector<string> &args) {
             fprintf(stderr, "cannot read standard input\n");
             return 2;
         }
-        auto res = Format(in, "<stdin>", verify);
+        auto res = Format(in, "<stdin>", verify, nullptr, strip_semis);
         if (!res.ok) {
             report("<stdin>", res);
             return 2;
@@ -1092,7 +1189,7 @@ inline int RunFormat(const vector<string> &args) {
             code = 2;
             continue;
         }
-        auto res = Format(in, f, verify);
+        auto res = Format(in, f, verify, nullptr, strip_semis);
         if (!res.ok) {
             if (verify && res.internal.empty()) {
                 printf("skip %s: does not parse\n", f.c_str());

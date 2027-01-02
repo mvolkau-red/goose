@@ -1,6 +1,9 @@
 // Goose compiler — project-wide utilities.
 #pragma once
 
+#include <random>
+#include <stdexcept>
+
 namespace goose {
 
 // String building: small variadic append/cat helpers, no iostreams.
@@ -90,11 +93,15 @@ struct Diagnostic {
     bool warning = false;
     DiagLoc where;
     string message;
+    string code;                // Stage 36B: stable diagnostic code (e.g. "G0001")
     // The lines after the message, innermost first: the instantiation chain
     // and the const for expansions an error was reached through, each with
     // the place it names where it names one.
     struct Related { DiagLoc where; string message; };
     vector<Related> related;
+    // Stage 36B: machine-actionable fixes ("proven" = semantics-preserving, "compiles" = suggest-only).
+    struct ActionFix { string kind; string description; DiagLoc where; string replacement; };
+    vector<ActionFix> fixes;
     string text;                // As the terminal shows it.
     // The declaration to change for what the error refuses to be allowed,
     // which an editor offers to do: the name, a view into its source, of a
@@ -270,6 +277,201 @@ inline bool LoadSource(const string &path, string &dest) {
 // Where a file's text comes from before the disk: the text for the path, or
 // null for the disk's. The dump `--roundtrip` parses again is served this
 // way, as an editor's unsaved buffers would be.
+// Renames `from` to `to`. On Windows an antivirus or indexing pass can briefly
+// hold a file just written, so access/sharing errors are retried.
+inline std::error_code RenamePath(const string &from, const string &to) {
+    std::error_code ec;
+    #ifdef _WIN32
+        for (int wait = 1;; wait *= 2) {
+            filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
+            auto held = ec.category() == std::system_category() &&
+                        (ec.value() == 5 || ec.value() == 32);
+            if (held && wait <= 1024) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+                continue;
+            }
+            return ec;
+        }
+    #else
+        filesystem::rename(filesystem::path(from), filesystem::path(to), ec);
+        return ec;
+    #endif
+}
+
+// A buffered write may fail only when the file is closed.
+inline bool WriteFileChecked(const string &path, const string &text) {
+    auto f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+    return fclose(f) == 0 && ok;   // A full disk is a failure, not a short file.
+}
+
+// Writes `text` to `path`, creating parent directories as needed. False on failure.
+inline bool WriteFileMakingDirs(const string &path, const string &text) {
+    std::error_code ec;
+    filesystem::create_directories(filesystem::path(path).parent_path(), ec);
+    return WriteFileChecked(path, text);
+}
+
+inline string Hex64(uint64_t v) {
+    char buf[17];
+    snprintf(buf, sizeof buf, "%016llx", (unsigned long long)v);
+    return buf;
+}
+
+inline string RandomHex16() {
+    return Hex64((uint64_t)std::random_device{}() << 32 | std::random_device{}());
+}
+
+// Writes `text` to `path` whole or not at all through a random sibling temp + atomic rename.
+inline bool WriteFileAtomic(const string &path, const string &text) {
+    auto tmp = cat(path, ".", RandomHex16(), ".tmp");
+    if (WriteFileMakingDirs(tmp, text) && !RenamePath(tmp, path)) return true;
+    std::error_code ec;
+    filesystem::remove(filesystem::path(tmp), ec);
+    return false;
+}
+
+// 128-bit FNV-1a-style content hash (two independent 64-bit lanes) for cache keys.
+inline string Hex16(string_view a, string_view b = "", string_view c = "") {
+    auto mix = [](uint64_t h, string_view s) {
+        for (auto ch : s) h = (h ^ (uint8_t)ch) * 1099511628211ull;
+        return (h ^ 0xFFull) * 1099511628211ull;
+    };
+    uint64_t h1 = mix(mix(mix(14695981039346656037ull, a), b), c);
+    uint64_t h2 = mix(mix(mix(1099511628211ull ^ 0x9e3779b97f4a7c15ull, c), a), b);
+    char buf[33];
+    snprintf(buf, sizeof buf, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
+    return buf;
+}
+
+// Minimal FIPS 180-4 SHA-256 shared by package content-hash pinning (`#sha256:...`) and
+// Mach-O `LC_CODE_SIGNATURE` `CS_ADHOC` 4 KiB CodeDirectory page-hash repair.
+inline void Sha256Bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
+    static const uint32_t K[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+    };
+    uint32_t h[8] = {
+        0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+    };
+    auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); };
+    auto block = [&](const uint8_t *b) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++)
+            w[i] = ((uint32_t)b[i*4]<<24)|((uint32_t)b[i*4+1]<<16)|((uint32_t)b[i*4+2]<<8)|b[i*4+3];
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15]>>3);
+            uint32_t s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2]>>10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0],b0=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t t1 = hh + (rotr(e,6)^rotr(e,11)^rotr(e,25)) + ((e&f)^((~e)&g)) + K[i] + w[i];
+            uint32_t t2 = (rotr(a,2)^rotr(a,13)^rotr(a,22)) + ((a&b0)^(a&c)^(b0&c));
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b0; b0=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b0; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    };
+    size_t i = 0;
+    for (; i + 64 <= len; i += 64) block(data + i);
+    uint8_t pad[128] = {};
+    size_t rem = len - i;
+    if (rem) memcpy(pad, data + i, rem);
+    pad[rem] = 0x80;
+    size_t total = rem < 56 ? 64 : 128;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int j = 0; j < 8; j++) pad[total - 1 - j] = (uint8_t)(bits >> (j * 8));
+    block(pad);
+    if (total == 128) block(pad + 64);
+    for (int j = 0; j < 8; j++) {
+        out[j*4 + 0] = (uint8_t)(h[j] >> 24);
+        out[j*4 + 1] = (uint8_t)(h[j] >> 16);
+        out[j*4 + 2] = (uint8_t)(h[j] >> 8);
+        out[j*4 + 3] = (uint8_t)(h[j]);
+    }
+}
+
+inline string Sha256BytesHex(const uint8_t *data, size_t len) {
+    uint8_t dig[32];
+    Sha256Bytes(data, len, dig);
+    static const char *hex = "0123456789abcdef";
+    string out;
+    out.reserve(64);
+    for (int j = 0; j < 32; j++) {
+        out += hex[(dig[j] >> 4) & 0xf];
+        out += hex[dig[j] & 0xf];
+    }
+    return out;
+}
+
+// Sanitizes a badge label (no control bytes / tabs / newlines / DEL) and appends it deduplicated.
+inline void MergeVerdictBadge(map<int, string> &lines, int ln, string_view raw) {
+    string clean;
+    clean.reserve(raw.size());
+    for (unsigned char c : raw) clean.push_back((c < 0x20 || c == 0x7F) ? ' ' : (char)c);
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    size_t lead = 0;
+    while (lead < clean.size() && clean[lead] == ' ') lead++;
+    if (lead > 0) clean.erase(0, lead);
+    if (clean.empty()) return;
+    auto &slot = lines[ln];
+    if (slot.empty()) slot = std::move(clean);
+    else if (slot.find(clean) == string::npos) Append(slot, " · ", clean);
+}
+
 using SourceProvider = function<const string *(const string &path)>;
+
+// 8-byte lazily-allocated vector for cold AST fields (saves 16B/field vs std::vector).
+template<typename T> struct LazyVec {
+    vector<T> *p = nullptr;
+    LazyVec() = default;
+    ~LazyVec() { delete p; }
+    LazyVec(const LazyVec &o) : p(o.p && !o.p->empty() ? new vector<T>(*o.p) : nullptr) {}
+    LazyVec &operator=(const LazyVec &o) {
+        if (this == &o) return *this;
+        if (!o.p || o.p->empty()) { delete p; p = nullptr; }
+        else if (p) *p = *o.p;
+        else p = new vector<T>(*o.p);
+        return *this;
+    }
+    LazyVec(LazyVec &&o) noexcept : p(o.p) { o.p = nullptr; }
+    LazyVec &operator=(LazyVec &&o) noexcept { std::swap(p, o.p); return *this; }
+    LazyVec &operator=(vector<T> &&o) {
+        if (&o == p) return *this;
+        if (o.empty()) { delete p; p = nullptr; }
+        else if (p) *p = std::move(o);
+        else p = new vector<T>(std::move(o));
+        return *this;
+    }
+    LazyVec &operator=(const vector<T> &o) {
+        if (&o == p) return *this;
+        if (o.empty()) { delete p; p = nullptr; }
+        else if (p) *p = o;
+        else p = new vector<T>(o);
+        return *this;
+    }
+    bool empty() const { return !p || p->empty(); }
+    size_t size() const { return p ? p->size() : 0; }
+    void clear() { if (p) p->clear(); }
+    void push_back(const T &v) { if (!p) p = new vector<T>(); p->push_back(v); }
+    void push_back(T &&v) { if (!p) p = new vector<T>(); p->push_back(std::move(v)); }
+    const T *begin() const { return p ? p->data() : nullptr; }
+    const T *end() const { return p ? p->data() + p->size() : nullptr; }
+    T *begin() { return p ? p->data() : nullptr; }
+    T *end() { return p ? p->data() + p->size() : nullptr; }
+    const T &operator[](size_t i) const { return (*p)[i]; }
+    T &operator[](size_t i) { return (*p)[i]; }
+    const T &at(size_t i) const { if (!p) throw std::out_of_range("LazyVec::at"); return p->at(i); }
+    T &at(size_t i) { if (!p) throw std::out_of_range("LazyVec::at"); return p->at(i); }
+    static const vector<T> &EmptyVec() { static const vector<T> e; return e; }
+    operator const vector<T> &() const { return p ? *p : EmptyVec(); }
+};
 
 }  // namespace goose

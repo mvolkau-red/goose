@@ -1,0 +1,55 @@
+{
+  "stage": "40.5D (P4+ ESSA + Continual-Learning ES)",
+  "device": "cuda",
+  "peak_vram_mb": 3123.4,
+  "sigma_dim": 96,
+  "sigma_bytes": 384,
+  "svd_ms": 928.33,
+  "candidate_apply_ms": 1.6338,
+  "sft_warmstart": {
+    "task_a_canary_acc_pct": 100.0,
+    "task_b_acc_pct": 91.7,
+    "task_b_reward": 0.8254
+  },
+  "plain_essa": {
+    "wall_s": 34.7,
+    "task_b_acc_pct": 100.0,
+    "task_b_reward": 0.9225,
+    "task_a_canary_acc_pct": 100.0
+  },
+  "essa_awd_canary": {
+    "wall_s": 64.05,
+    "task_b_acc_pct": 100.0,
+    "task_b_reward": 0.9169,
+    "task_a_canary_acc_pct": 100.0
+  },
+  "sakana_sigma_merge_esrl": {
+    "task_a_canary_acc_pct": 100.0,
+    "task_b_acc_pct": 100.0,
+    "task_b_reward": 0.9068
+  },
+  "cvt_map_elites_archive": {
+    "niches": 2,
+    "total_rodata_bytes": 768,
+    "task_a_zero_forgetting_acc_pct": 100.0,
+    "task_b_specialist_acc_pct": 100.0
+  },
+  "sobol_baseline": {
+    "wall_s": 42.86,
+    "task_b_acc_pct": 100.0,
+    "task_b_reward": 0.9002,
+    "task_a_canary_acc_pct": 100.0
+  },
+  "lora_gspo": {
+    "steps": 20,
+    "wall_s": 22.94,
+    "task_b_acc_pct": 100.0,
+    "task_b_reward": 0.9833,
+    "task_a_canary_acc_pct": 100.0
+  },
+  "verdict": {
+    "beats_sobol": false,
+    "matches_or_beats_gspo": false,
+    "pass": false
+  }
+}

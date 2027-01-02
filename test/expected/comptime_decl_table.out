@@ -1,0 +1,14 @@
+struct Point fields 2
+enum Shape variants 2
+type Id = i64
+global 0 LIMIT: i64
+global 2 SCALE: 
+fn clamp flags 0
+  param a: i64 var 0
+  param b: i64 var 1
+  returns i64
+  requires a >= 0
+  ensures result <= b
+fn pick flags 64
+  param x: T var 0
+  returns T

@@ -43,7 +43,7 @@ inline string EmbeddedShaderPath(const string &from, string_view lit) {
 // `source`, "path: ..." for one about the shader as a whole, and the
 // included file's name for one inside an include.
 inline string CompileShader(const string &source, const string &path, int stage,
-                            set<string> *inputs) {
+                            set<string> *inputs = nullptr) {
     // A language server checks a program at every change. Only a shader
     // without includes is determined by its stage, path and source alone.
     static map<tuple<int, string, string>, string> compiled;

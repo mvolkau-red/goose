@@ -1,0 +1,65 @@
+{
+  "stage": "40.5A (P1 / Exp C+)",
+  "results": [
+    {
+      "model": "SmolLM2-135M-Q8_0",
+      "closed_system1": {
+        "noul_acc": "5/10",
+        "choice_acc": "3/10",
+        "score_acc": "5/10",
+        "total_acc_pct": 43.3,
+        "schema_fabrication_pct": 0.0,
+        "median_ms": 476.9,
+        "p95_ms": 549.4,
+        "prefix_cache_hits": 10,
+        "crc": {
+          "alpha": 0.05,
+          "chosen_tau": 1.01,
+          "val_empirical_risk": 0.3333,
+          "val_abstain_rate": 0.4,
+          "crc_safe": false
+        }
+      },
+      "open_syntax_goose": {
+        "pass_at_1": "7/20 (35.0%)",
+        "pass_at_4_with_explain": "7/20 (35.0%)",
+        "kill_open_syntax_triggered": false,
+        "median_gen_ms": 1626.9,
+        "median_verifier_ms": 15.8
+      }
+    },
+    {
+      "model": "SmolLM2-360M-Q4_K_M",
+      "closed_system1": {
+        "noul_acc": "4/10",
+        "choice_acc": "3/10",
+        "score_acc": "5/10",
+        "total_acc_pct": 40.0,
+        "schema_fabrication_pct": 0.0,
+        "median_ms": 783.4,
+        "p95_ms": 1236.6,
+        "prefix_cache_hits": 10,
+        "crc": {
+          "alpha": 0.05,
+          "chosen_tau": 1.01,
+          "val_empirical_risk": 0.0,
+          "val_abstain_rate": 0.9333,
+          "crc_safe": true
+        }
+      },
+      "open_syntax_goose": {
+        "pass_at_1": "13/20 (65.0%)",
+        "pass_at_4_with_explain": "15/20 (75.0%)",
+        "kill_open_syntax_triggered": false,
+        "median_gen_ms": 1785.3,
+        "median_verifier_ms": 18.0
+      }
+    }
+  ],
+  "verdict": {
+    "max_closed_system1_acc_pct": 43.3,
+    "max_open_syntax_pass1_pct": 65.0,
+    "open_syntax_slm_killed": false,
+    "ruling": "PASS both closed-output System 1/1+ and small open-syntax Goose repair"
+  }
+}

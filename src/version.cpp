@@ -6,5 +6,6 @@
 namespace goose {
 
 const char *CompilerVersion() { return GOOSE_VERSION; }
+const char *CompilerSemHash() { return GOOSE_COMPILER_SEM_HASH; }
 
 }  // namespace goose

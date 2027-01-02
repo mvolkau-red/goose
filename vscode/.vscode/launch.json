@@ -22,6 +22,15 @@
         "${workspaceFolder}/../build/goose-extension-fixture"
       ],
       "preLaunchTask": "bundle"
+    },
+    {
+      "name": "Goose: Debug Native (-g)",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${fileDirname}/${fileBasenameNoExtension}",
+      "windows": { "program": "${fileDirname}/${fileBasenameNoExtension}.exe" },
+      "args": [],
+      "cwd": "${workspaceFolder}"
     }
   ]
 }

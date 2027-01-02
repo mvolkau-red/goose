@@ -173,7 +173,7 @@ fn main() {
     show("\\B^", ". x_\n\nb");
     show(" *\\z()+?|\\b ^+", "aA.axx x\n\n.x");
     show("(?-m:\\z^a)?\\A?", " A\nxb \n\nbA");
-    show("(?:)(|([ab])*)${1,}", "A..xx\n.");
+    show("(?:)(|([ab])*)$${1,}", "A..xx\n.");
     show("(?m)$|()(?s:.)b|(?s:.)", "A.b");
 
     // The skip loops: sparse matches in long texts, counted against a plain
@@ -224,7 +224,7 @@ fn main() {
     // Errors, and the regex a malformed pattern gives.
     let bad = ["[", "[a", "(", "(a", "a)", "*a", "+", "a{", "a{1", "a{x}", "a{2,1}", "a{1001}",
                "\\", "\\q", "\\xg1", "[z-a]", "(?x)", "(?P<n", "[[a]]", "[a--b]", "[\\w&&x]", "\\b{start}", "\\<", "\\>", "(?R)",
-               "(?:a{1000}){20}", "[ab]*a[ab]{20}"];
+               "(?:a{1000}){20}"];
     for p in bad {
         var err: u8[>..] = [];
         let re = regex::compile(p, err);

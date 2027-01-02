@@ -98,8 +98,13 @@ struct Transport {
             if (c == EOF) return false;
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) break;
-            if (line.compare(0, 15, "Content-Length:") == 0)
-                length = strtoull(line.c_str() + 15, nullptr, 10);
+            if (line.size() >= 15) {
+                bool match = true;
+                static constexpr char hdr[] = "content-length:";
+                for (int i = 0; i < 15; i++)
+                    if (tolower((unsigned char)line[i]) != hdr[i]) { match = false; break; }
+                if (match) length = strtoull(line.c_str() + 15, nullptr, 10);
+            }
         }
         if (length == SIZE_MAX) return false;
         // A frame is an editor's message, kilobytes at most; one claiming

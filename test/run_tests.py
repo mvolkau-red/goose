@@ -170,12 +170,21 @@ def has_bce_annotations(f):
                           f.read_text(encoding="utf-8")))
 
 
-def front_args(line, bce):
+def has_contract_annotations(f):
+    """2: mutant annotations (they describe -O0), 1: contract annotations (-O1), else 0."""
+    text = f.read_text(encoding="utf-8")
+    return 2 if re.search(r"//\s*mutants:", text) else \
+        1 if re.search(r"//\s*(?:contract:(?:proved|kept|vacuous)|z3:(?:elide|keep|nochk|chk))\b", text) else 0
+
+
+def front_args(line, bce, contracts=0):
     """The flags of a positive fixture's one parse, roundtrip and typecheck
-    run, by its first line and whether it has bce annotations."""
-    # The bce annotations describe -O1.
+    run, by its first line and whether it has bce, contract or mutant annotations."""
+    # The bce and contract annotations describe -O1, the mutant ones -O0.
+    o1 = ["-O0", "--contracts-mutate"] if contracts == 2 else ["-O1"] if bce or contracts else []
     return ["--roundtrip"] + (["--parse"] if "parse-only" in line else
-                              ["--check"] + (["-O1", "--bce-test"] if bce else []))
+                              ["--check"] + o1 + (["--bce-test"] if bce else []) +
+                              (["--contracts-test"] if contracts else []))
 
 
 def runtime_defines(source):
@@ -909,7 +918,7 @@ class Runner:
         if "dump-runtime" in line:
             dumpfile = self.dumpdir / f.name
             dumpfile.unlink(missing_ok=True)
-            code, out, err = self.goose("--dump-file", dumpfile, *front_args(line, bce), f)
+            code, out, err = self.goose("--dump-file", dumpfile, *front_args(line, bce, has_contract_annotations(f)), f)
         else:
             dumpfile = None
             code, out, err = self.screened(f, self.fronts[f]())
@@ -936,6 +945,15 @@ class Runner:
                     self.fail(f"bce-test {f.name}", text)
                 else:
                     self.ok(f"bce-test {f.name}")
+        # The clause annotations hold at -O0 as well: nothing is inlined there, and the prover
+        # judges each call by the callee's clauses.
+        if has_contract_annotations(f) == 1:
+            code0, out0, err0 = self.screened(f, self.goose("--check", "-O0", "--contracts-test", f))
+            with self.into(res.bce):
+                if code0 != 0:
+                    self.fail(f"contracts-test -O0 {f.name}", out0 + err0)
+                else:
+                    self.ok(f"contracts-test -O0 {f.name}")
         return bool(dumpfile)
 
     def generate(self, f, line, res):
@@ -1637,6 +1655,8 @@ def main():
     # The suite opens no windows: a gfx program asking for one draws off
     # screen instead.
     os.environ["GOOSE_GFX_HEADLESS"] = "1"
+    # Upstream Goose fixtures test §7.6 bare `return` inside closures without Gfork v2 G0028 warnings.
+    os.environ.setdefault("GOOSE_COMPAT", "upstream")
     exe = tc.find_goose(args.exe)
     # Everything that changes this process's environment (vcvars) or writes
     # a shared file (the JIT probe) happens here, before any job starts.
@@ -1716,22 +1736,29 @@ def main():
     # loops, compiled and (through the JIT) run by their own checker, which
     # reports a FAIL line per block that does not compile or print what the
     # document shows, and a summary line last.
-    def doc_examples(doc, outname):
+    def doc_examples(relpath, outname):
         dargs = [sys.executable, str(tc.REPO_ROOT / "scripts" / "check_doc_examples.py"),
-                 str(tc.REPO_ROOT / "docs" / f"{doc}.md"), "--exe", str(exe),
+                 str(tc.REPO_ROOT / relpath), "--exe", str(exe),
                  "--jobs", str(args.jobs), "--out-dir", str(gendir / outname)]
         if jit:
             dargs.append("--run")
         result = subprocess.run(dargs, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         lines = tc.decode(result.stdout).splitlines()
         if result.returncode == 0 and lines:
-            r.ok(f"{doc} examples: " + lines[-1])
+            r.ok(f"{relpath} examples: " + lines[-1])
         else:
             r.say("\n".join(lines) if lines else "the checker printed nothing")
             r.local.out.failures += max(1, sum(line.startswith("FAIL ") for line in lines))
-    doc_examples_futures = [r.task(doc_examples, "reference", "doc_examples", alone=True),
-                            r.task(doc_examples, "parallel_loops", "doc_examples_parallel_loops",
-                                   alone=True)]
+    doc_specs = [
+        ("docs/reference.md", "doc_examples"),
+        ("docs/parallel_loops.md", "doc_examples_parallel_loops"),
+        ("README.md", "doc_examples_readme"),
+        ("docs/recipes/testing_http_auth_storage.md", "doc_examples_testing_recipe"),
+    ]
+    for gdoc in sorted((tc.REPO_ROOT / "docs").glob("gfork_*.md")):
+        doc_specs.append((f"docs/{gdoc.name}", f"doc_examples_{gdoc.stem}"))
+    doc_examples_futures = [r.task(doc_examples, rp, on, alone=True)
+                            for rp, on in doc_specs]
 
     # One level of category directories; nested syntax helpers and the modules
     # of the goose_in_goose bootstrap are exercised through their entry points.
@@ -1899,7 +1926,8 @@ def main():
     for f in tests:
         line = first_line(f)
         if "dump-runtime" not in line:
-            fronts.setdefault(tuple(front_args(line, has_bce_annotations(f))), []).append(f)
+            fronts.setdefault(tuple(front_args(line, has_bce_annotations(f),
+                                               has_contract_annotations(f))), []).append(f)
     for args_, files in fronts.items():
         r.fronts.update(r.goose_each(list(args_), files))
     # The fixtures that take longest, those building and running graphics,
@@ -2698,8 +2726,8 @@ fn main() { qput(3); qput(4); print(start, relay(), other(), safe()); }
             return
         sig = re.search(r"^static void walk_g\w*\(([^)]*)\) \{$", cfile.read_text(),
                         re.MULTILINE)
-        want = (r"void \*\w+, int64_t \w+, gs_i64 \w+, gs_rhdr \*\w+, gs_stack \*\w+, "
-                r"void \*\w+, int64_t \w+")
+        want = (r"void \*(?:__restrict )?\w+, int64_t \w+, gs_i64 \w+, gs_rhdr \*\w+, gs_stack \*\w+, "
+                r"void \*(?:__restrict )?\w+, int64_t \w+")
         if not sig or not re.fullmatch(want, sig[1]):
             r.fail(f"member parameters {f.name}",
                    f"walk's parameters: got {sig[1] if sig else None}")
@@ -3721,7 +3749,7 @@ fn main() { go(); put(b[..]); go(); print(b); }
         checks.append(("--help", code == 0 and "build" in overview and
                        "--multi-test" not in overview, overview + err))
         pages = overview
-        for cmd in ["run", "build", "check", "doc", "fetch", "format", "toolchain", "version", "lsp",
+        for cmd in ["run", "build", "check", "doc", "sim", "fix", "fetch", "format", "toolchain", "version", "lsp",
                     "completion"]:
             code, out, err = tc.run_capture([exe, cmd, "--help"])
             checks.append((f"{cmd} --help", code == 0 and
@@ -3990,6 +4018,68 @@ fn main() { go(); put(b[..]); go(); print(b); }
             r.fail("command line paths", str(e))
     r.show_task(cli_paths)
 
+    def comptime_cache():
+        from comptime_cache import check_comptime_cache
+        try:
+            check_comptime_cache(exe, gendir)
+            r.ok("#insert #run: results kept under GOOSE_HOME and used while the program and the "
+                 "files it read are the same, run again when one changes, relative paths from the "
+                 "including file, --dump-comptime, aborts and errors in the text mapped, comptime.decls")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("#insert #run", str(e))
+    r.show_task(comptime_cache)
+
+    def comptime_race():
+        from comptime_cache import check_comptime_race
+        try:
+            check_comptime_race(exe, gendir)
+            r.ok("#insert #run: an entry cut short is not a cache hit, and processes starting together "
+                 "on a cold cache all get the right program")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("#insert #run races", str(e))
+    r.show_task(comptime_race)
+
+    def comptime_value():
+        from comptime_cache import check_comptime_value
+        try:
+            check_comptime_value(exe, gendir)
+            r.ok("#run values and #insert #run in a body: bytes baked as static data and kept like text, "
+                 "run again when a file or the generator changes, what cannot be baked an error at the #run, "
+                 "errors in emitted statements mapped, the declarations as flat structs")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("#run values", str(e))
+    r.show_task(comptime_value)
+
+    def comptime_inputs():
+        from comptime_cache import check_comptime_inputs
+        try:
+            check_comptime_inputs(exe, gendir)
+            r.ok("#import_file: a #run's declared inputs are in the cache key, read as globals or by "
+                 "path, and a read of any other file warns, or is refused under --comptime-strict")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("#import_file", str(e))
+    r.show_task(comptime_inputs)
+
+    def comptime_pure():
+        from comptime_pure import check_comptime_pure
+        try:
+            check_comptime_pure(exe, gendir)
+            r.ok("--comptime-pure: a #run whose generator is a pure fn reads nothing and is counted in "
+                 "--stats, one that reads a file is refused with the flag and runs without it")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("--comptime-pure", str(e))
+    r.show_task(comptime_pure)
+
+    def contracts_prop():
+        from contracts_prop import check_contracts_prop
+        try:
+            check_contracts_prop(exe, gendir)
+            r.ok("--contracts-prop: contracts as seeded property tests (a counterexample and the seed "
+                 "that replays it, the same run for the same seed, skipped functions listed)")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("--contracts-prop", str(e))
+    r.show_task(contracts_prop)
+
     def depfile():
         from depfile import check_depfile
         try:
@@ -4115,6 +4205,16 @@ fn main() { go(); put(b[..]); go(); print(b); }
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             r.fail("documentation comments", str(e))
     r.show_task(doc_comments)
+
+    def audit():
+        from audit import check_audit
+        try:
+            check_audit(exe, gendir)
+            r.ok("--audit: the extern and trusted functions a program reaches, by file, with their "
+                 "lines and C symbols; none that is not called, and any whose call is inlined")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("--audit", str(e))
+    r.show_task(audit)
 
     def format_layout():
         from format import check_format
@@ -4300,6 +4400,19 @@ fn main() { go(); put(b[..]); go(); print(b); }
             r.fail("libm calls", str(e))
     if cc or clang:
         r.show_task(libm_calls)
+
+    def float_digits():
+        from float_digits import check_float_digits
+        try:
+            skipped = check_float_digits(cc, gendir)
+            if skipped:
+                r.say(f"skip float digits ({skipped})")
+            else:
+                r.ok("float digits: the runtime's shortest digits equal the bignum algorithm's")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("float digits", str(e))
+    if cc:
+        r.show_task(float_digits)
 
     def commit_limit():
         from commit_limit import check_commit_limit

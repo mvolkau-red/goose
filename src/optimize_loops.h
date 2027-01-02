@@ -32,6 +32,7 @@ namespace goose {
 // The pass over every live body, from the optimizer's driver once the final
 // trees are known (Optimizer::ShapeLoops).
 struct LoopShaper {
+    Optimizer &o;
     unordered_map<VarDef *, Optimizer::VarFacts> &facts;
 
     // The largest K a loop is strip-mined by, and the size of a body that
@@ -39,7 +40,7 @@ struct LoopShaper {
     static constexpr int64_t MAXSTRIP = 16;
     static constexpr int MAXBODY = 300;
 
-    explicit LoopShaper(unordered_map<VarDef *, Optimizer::VarFacts> &f) : facts(f) {}
+    LoopShaper(Optimizer &_o, unordered_map<VarDef *, Optimizer::VarFacts> &f) : o(_o), facts(f) {}
 
     void Run(Ast &ast) {
         for (auto sp : ast.fnspecs)
@@ -110,6 +111,7 @@ struct LoopShaper {
         if (Writes(w->body->tail, v)) return;
         // The restated loop counts in C locals, which a yield does not keep.
         if (HasYield(w->body)) return;
+        if (!o.TakeOpt()) return;
         w->countdown = true;
     }
 
@@ -117,6 +119,7 @@ struct LoopShaper {
         if (CountNodes(f->body) > MAXBODY) return;
         ShapeStrip(f);
         if (!f->stripk) ShapeSum(f);
+        if (!f->stripk && !f->sumred) ShapeMonoid(f);
     }
 
     // The counter the loop's `% K` reads: an array's index, or a count's or
@@ -156,6 +159,7 @@ struct LoopShaper {
         };
         find(f->body);
         if (!k) return;
+        if (!o.TakeOpt()) return;
         f->stripk = (int)k;
         f->lanemods = std::move(mods);
     }
@@ -220,10 +224,115 @@ struct LoopShaper {
         if (!s || !s->type || s->type->kind != TY_FLT || !PrivateScalar(s)) return;
         vector<SFunction *> ibs;
         if (!PureTerm(a->rhs, s, ibs)) return;
+        if (!o.TakeOpt()) return;
         f->sumred = true;
+    }
+
+    // Allowlist for total, non-trapping combiner bodies safe to reassociate.
+    // Sets `debug_trap` when signed arithmetic or shifts could trap under GS_DEBUG.
+    static bool TotalCombiner(Node *n, bool &debug_trap) {
+        if (!n) return true;
+        if (Is<IntLit>(n) || Is<BoolLit>(n) || Is<Ident>(n)) return true;
+        if (auto b = Is<Binary>(n)) {
+            if (b->op == T_DIV || b->op == T_MOD) return false;
+            if (b->op == T_SHL || b->op == T_SHR) debug_trap = true;
+            if ((b->op == T_PLUS || b->op == T_MINUS || b->op == T_MUL) &&
+                b->exprtype && b->exprtype->kind == TY_INT && !IsUnsigned(b->exprtype->intstorage))
+                debug_trap = true;
+            return TotalCombiner(b->left, debug_trap) && TotalCombiner(b->right, debug_trap);
+        }
+        if (auto u = Is<Unary>(n)) {
+            if (u->op == T_BITAND) return false;
+            if (u->op == T_MINUS && u->exprtype && u->exprtype->kind == TY_INT &&
+                !IsUnsigned(u->exprtype->intstorage))
+                debug_trap = true;
+            return TotalCombiner(u->child, debug_trap);
+        }
+        if (auto c = Is<AsCast>(n)) {
+            if (!c->unchecked) return false;
+            return TotalCombiner(c->child, debug_trap);
+        }
+        if (auto fi = Is<IfExpr>(n)) {
+            if (fi->contract != 0) return false;
+            return TotalCombiner(fi->cond, debug_trap) && TotalCombiner(fi->thenb, debug_trap) &&
+                   TotalCombiner(fi->elseb, debug_trap);
+        }
+        if (auto vd = Is<VarDecl>(n)) {
+            if (vd->defs.size() != 1 || vd->inits.size() != 1 || vd->byref) return false;
+            auto d = vd->defs[0];
+            auto t = d ? d->type : nullptr;
+            if (!t || d->captured || (t->kind != TY_INT && t->kind != TY_BOOL)) return false;
+            return TotalCombiner(vd->inits[0], debug_trap);
+        }
+        if (auto a = Is<Assign>(n)) {
+            auto id = Is<Ident>(a->lval);
+            if (!id || !id->vdef || id->vdef->isglobal || id->vdef->captured || a->pointee)
+                return false;
+            if (a->op == T_DIVEQ || a->op == T_MODEQ) return false;
+            if (a->op == T_SHLEQ || a->op == T_SHREQ) debug_trap = true;
+            if ((a->op == T_PLUSEQ || a->op == T_MINUSEQ || a->op == T_MULEQ) &&
+                id->vdef->type && id->vdef->type->kind == TY_INT &&
+                !IsUnsigned(id->vdef->type->intstorage))
+                debug_trap = true;
+            return TotalCombiner(a->rhs, debug_trap);
+        }
+        if (auto r = Is<Return>(n)) {
+            for (auto v : r->vals) if (!TotalCombiner(v, debug_trap)) return false;
+            return true;
+        }
+        if (auto bl = Is<Block>(n)) {
+            for (auto st : bl->stmts) if (!TotalCombiner(st, debug_trap)) return false;
+            return TotalCombiner(bl->tail, debug_trap);
+        }
+        return false;
+    }
+
+    // Stage 35A: recognize `acc = combine(acc, term)` (or `combine(term, acc)`)
+    // where `combine` carries `@monoid(...)` or `@associative`; CodeGen gates
+    // actual 4x ILP emission on Z3 having populated `ast.proved_monoids`/`proved_assoc`.
+    void ShapeMonoid(ForLoop *f) {
+        auto body = f->body;
+        Node *st = nullptr;
+        if (body->stmts.size() == 1 && !body->tail) st = body->stmts[0];
+        else if (body->stmts.empty()) st = body->tail;
+        auto a = Is<Assign>(st);
+        if (!a || a->op != T_ASSIGN || a->pointee) return;
+        auto id = Is<Ident>(a->lval);
+        auto acc = id ? id->vdef : nullptr;
+        if (!acc || !acc->type || !PrivateScalar(acc)) return;
+        if (acc->type->kind != TY_INT && acc->type->kind != TY_BOOL) return;
+        if (acc->type->kind == TY_INT && acc->type->intstorage == IS_VARINT) return;
+        auto c = Is<Call>(a->rhs);
+        if (!c || !c->spec || !c->spec->sf || c->spec->sf->isextern || c->builtin >= 0 ||
+            !c->dispatch.empty() || c->fvbody || c->args.size() != 2)
+            return;
+        auto sp = c->spec;
+        if (!sp->body || sp->params.size() != 2 || sp->rets.size() != 1) return;
+        if (!Optimizer::SameType(acc->type, sp->params[0]->type) ||
+            !Optimizer::SameType(acc->type, sp->params[1]->type) ||
+            !Optimizer::SameType(acc->type, sp->rets[0]))
+            return;
+        bool has_alg = false;
+        for (auto &n : sp->sf->notes)
+            if (n.name == "monoid" || n.name == "associative") { has_alg = true; break; }
+        if (!has_alg) return;
+        bool debug_trap = false;
+        if (!TotalCombiner(sp->body, debug_trap)) return;
+        auto a0 = Is<Ident>(c->args[0]), a1 = Is<Ident>(c->args[1]);
+        bool left_acc = a0 && a0->vdef == acc;
+        bool right_acc = a1 && a1->vdef == acc;
+        if (left_acc == right_acc) return;  // must appear as exactly one operand
+        auto term = left_acc ? c->args[1] : c->args[0];
+        vector<SFunction *> ibs;
+        if (!PureTerm(term, acc, ibs)) return;
+        if (!o.TakeOpt()) return;
+        f->monoid_fn = sp;
+        f->monoid_rhs_first = right_acc;
+        f->monoid_debug_trap = debug_trap;
+        if (!sp->outofline) sp->cinline = true;
     }
 };
 
-inline void Optimizer::ShapeLoops() { LoopShaper(facts).Run(ast); }
+inline void Optimizer::ShapeLoops() { LoopShaper(*this, facts).Run(ast); }
 
 }  // namespace goose

@@ -1,8 +1,17 @@
 ﻿build
 build-*
+build_*
 bench/gen
 samples/*.ppm
 samples/*.pgm
 samples/*.png
 __pycache__
+comptime-generated/
 .fetchcontent-cache
+.gfork/*
+!.gfork/.gitignore
+!.gfork/.gitattributes
+!.gfork/store.v1
+!.gfork/sdlc.jsonl
+!.gfork/tla.json
+.work/

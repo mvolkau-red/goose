@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <PackageId>Gfork.Client</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Zero-dependency .NET 8/9/10 &amp; NativeAOT async NetworkStream/ArrayPool client for GforkKV 0x474B over TCP/AF_UNIX/TLS.</Description>
+  </PropertyGroup>
+</Project>

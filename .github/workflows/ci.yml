@@ -69,16 +69,45 @@ jobs:
           libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev
           libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev libdbus-1-dev
           libibus-1.0-dev libudev-dev libthai-dev libpipewire-0.3-dev libwayland-dev
-          libdecor-0-dev liburing-dev mesa-vulkan-drivers libvulkan1
+          libdecor-0-dev mesa-vulkan-drivers libvulkan1 libz3-dev cvc5
+
+      - name: Install Z3 on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install z3
+          echo "GOOSE_Z3_DIR=$(brew --prefix z3)" >> "$GITHUB_ENV"
+
+      - name: Install Z3 on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "4.13.4"
+          $expected = "0A36DD5654FE423D23A727C4570C9DB9A315926A4301189B868B6EB9BFD5979D"
+          $zip = "$env:RUNNER_TEMP\z3-$ver-x64-win.zip"
+          $dst = "$env:RUNNER_TEMP\z3"
+          Invoke-WebRequest -Uri "https://github.com/Z3Prover/z3/releases/download/z3-$ver/z3-$ver-x64-win.zip" -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "Z3 archive SHA256 mismatch: expected $expected, got $actual" }
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $z3dir = (Get-ChildItem -Path $dst -Directory | Select-Object -First 1).FullName
+          Add-Content -Path $env:GITHUB_ENV -Value "GOOSE_Z3_DIR=$z3dir"
+          Add-Content -Path $env:GITHUB_PATH -Value "$z3dir\bin"
 
       # CMAKE_BUILD_TYPE is what the single-config generators read and --config
       # is what the Visual Studio generator reads; passing both builds Debug
-      # (asserts on) everywhere.
+      # (asserts on) everywhere. Z3 is enabled on Linux, macOS, and Windows.
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DGOOSE_BUILTIN_LIBS=all
+        shell: bash
+        run: |
+          Z3_ARGS=()
+          if [ "$RUNNER_OS" = "Linux" ]; then Z3_ARGS=(-DGOOSE_Z3_DIR=/usr); elif [ -n "${GOOSE_Z3_DIR:-}" ]; then Z3_ARGS=("-DGOOSE_Z3_DIR=$GOOSE_Z3_DIR"); fi
+          cmake -B build -DCMAKE_BUILD_TYPE=Debug -DGOOSE_BUILTIN_LIBS=all -DGOOSE_BUILD_LSP_TESTS=ON "${Z3_ARGS[@]}"
 
       - name: Build
         run: cmake --build build --config Debug
+
+      - name: Run CTest (LSP unit tests)
+        run: ctest --test-dir build --output-on-failure -C Debug
 
       # The samples and the standard library are kept as goose format
       # writes them. On Linux only: a Windows checkout may have \r\n line
@@ -96,11 +125,177 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           build/goose --gen-runtime-header
-          git diff --exit-code -- src/runtime_inline.h \
-            || (echo "::error::src/runtime_inline.h drifted from src/runtime/. Run: goose --gen-runtime-header, then commit the header." && exit 1)
+          git diff --exit-code -- src/runtime_inline.h src/runtime_inline.cpp \
+            || (echo "::error::src/runtime_inline.{h,cpp} drifted from src/runtime/. Run: goose --gen-runtime-header, then commit." && exit 1)
 
       - name: Test
         run: python test/run_tests.py --exe build/${{ runner.os == 'Windows' && 'Debug/goose.exe' || 'goose' }} --profile baseline --cc native --require-clang
+
+      - name: Lint docs/agents.md line budget (<= 110 lines)
+        shell: bash
+        run: |
+          lines=$(wc -l < docs/agents.md)
+          echo "docs/agents.md: $lines / 110 lines"
+          test "$lines" -le 110
+
+      - name: Test fork verification suites (Phases 11-52A, TLA+, Z3, DR GameDay)
+        if: runner.os == 'Linux'
+        run: |
+          for s in test/step6_features.goose test/step7_features.goose test/step8_features.goose test/step9_features.goose test/step10_features.goose test/phase29a_verify.goose test/phase29b_verify.goose; do
+            build/goose run "$s" -- --exe build/goose
+          done
+          python test/contracts_match_laws.py --exe build/goose
+          build/goose run test/compiler_verif_soundness.goose -- --exe build/goose
+          build/goose run test/cas_soundness_fuzz.goose -- --exe build/goose
+          for p in test/phase11_verify.goose test/phase12_verify.goose test/phase13_verify.goose test/phase14_verify.goose test/phase15_verify.goose test/phase16_verify.goose test/phase17_verify.goose test/phase18_verify.goose test/phase19_verify.goose test/phase26_verify.goose test/phase27_verify.goose test/phase27c_verify.goose test/phase27d_verify.goose test/compiler_laws_fuzz.goose samples/conduit/conduit.goose; do
+            build/goose build "$p" -o build/verify_bin && ./build/verify_bin build/goose
+          done
+          build/goose check test/phase28a_verify.goose
+          build/goose check test/gpu_twins_verify.goose
+          build/goose check test/phase53b_tla_gpu1_verify.goose
+          build/goose build -O2 tools/tla/tlc.goose -o build/tlc
+          build/goose build -O2 tools/tla/gfork_tla.goose -o build/gfork_tla
+          build/goose build -O2 tools/tla/tla2goose.goose -o build/tla2goose
+          build/goose build -O2 tools/tla/auto.goose -o build/tla-auto
+          for tool in ggrep gfd gdu gjq gawk gmem; do
+            build/goose build -O2 "tools/cli/$tool.goose" -o "build/$tool"
+          done
+          build/goose build test/tla_ci.goose -o build/tla_ci
+          build/goose build test/tla_examples_verify.goose -o build/tla_examples_verify
+          ./build/tlc --selftest
+          ./build/gfork_tla --self-test
+          ./build/tla_ci ./build/tlc
+          ./build/tla_examples_verify ./build/tlc
+          export GOOSE_BIN="$PWD/build/goose"
+          build/goose run tools/tla/oracle_denot.goose
+          # Phase 38-54B verification suites (batched parallel `goose test` + examples closure)
+          build/goose test \
+            test/dr_gameday_sim.goose test/phase38c_verify.goose test/track40b_structural_verify.goose \
+            test/step42_0_verify.goose test/phase42a_tla_verify.goose test/phase42b_dx_verify.goose \
+            test/phase42c_sm_verify.goose test/phase42d_dx_verify.goose test/phase43a_verify.goose \
+            test/phase43b_verify.goose test/phase43c_verify.goose test/phase43d_verify.goose \
+            test/phase43e_verify.goose test/phase44a_verify.goose test/phase44b_verify.goose \
+            test/phase44c_verify.goose test/phase44d_verify.goose test/phase45a_verify.goose \
+            test/phase45b_verify.goose test/step46_0_verify.goose test/phase46a_verify.goose \
+            test/phase46b_verify.goose test/phase47a_verify.goose test/phase47b1_verify.goose \
+            test/phase47b2_verify.goose test/phase47c_verify.goose test/phase47d_verify.goose \
+            test/phase48a_verify.goose test/phase48b_verify.goose test/phase48c0_verify.goose \
+            test/phase48c_verify.goose test/phase50a1_verify.goose test/phase50a2_verify.goose \
+            test/phase50b_verify.goose test/phase50c1_verify.goose test/phase50c2_verify.goose \
+            test/phase50c3_verify.goose test/phase50c4b_verify.goose test/phase50c4c_verify.goose \
+            test/phase50c_cp201_verify.goose test/phase51a_verify.goose test/phase51b_verify.goose \
+            test/phase51c_verify.goose test/phase51d_verify.goose test/phase52_0_verify.goose \
+            test/phase52a0_verify.goose test/phase52a1_verify.goose test/phase52a2_verify.goose \
+            test/phase52a3_verify.goose test/phase52b_verify.goose test/phase53a_verify.goose \
+            test/phase53a_wave5a_verify.goose test/phase53a_wave5b_verify.goose test/phase53a_wave5c_verify.goose \
+            test/phase53a_wave5d_verify.goose test/phase53a_wave5e_verify.goose test/phase53_infosec_verify.goose \
+            test/phase53b_cex_flywheel_verify.goose test/phase53b_comp_perf_verify.goose test/phase53b_core_verify.goose \
+            test/phase53b_fourneau_gfork_cabi_verify.goose test/phase53b_nt3_verify.goose test/phase53b_parquet_col_verify.goose \
+            test/phase53b_sec_cluster_verify.goose test/phase53b_sec_dpop_dsse_verify.goose test/phase53b_tla_cpu1_verify.goose \
+            test/phase53b_tla_prolog_verify.goose test/phase53b_tls1_verify.goose test/phase53b_verif_unify_verify.goose \
+            test/phase53c_abi_det_verify.goose test/phase53c_agent_guard_verify.goose test/phase53c_bench_reaval_verify.goose \
+            test/phase53c_causal_cex_verify.goose test/phase53c_cli_honest_perf_verify.goose test/phase53c_closure_verify.goose \
+            test/phase53c_comptime_dx_verify.goose test/phase53c_comptime_engine_verify.goose test/phase53c_day1_dx_diet_verify.goose \
+            test/phase53c_dst_law_verify.goose test/phase53c_external_tune_verify.goose test/phase53c_fast_dev_cas_verify.goose \
+            test/phase53c_git_dirc_verify.goose test/phase53c_gjq_quadratic_verify.goose test/phase53c_graph_jtms_verify.goose \
+            test/phase53c_hydro_secret_verify.goose test/phase53c_io_read_pipeline_verify.goose test/phase53c_json_tape_verify.goose \
+            test/phase53c_kv_sparse_idx_verify.goose test/phase53c_math_noerrno_verify.goose test/phase53c_p999_sounds_verify.goose \
+            test/phase53c_perf_on_floor_verify.goose test/phase53c_regimes_epoch_verify.goose test/phase53c_relational_tval_verify.goose \
+            test/phase53c_run_struct_soundness_verify.goose test/phase53c_sand_dbsp_verify.goose test/phase53c_scenario_verify.goose \
+            test/phase53c_search_shells_verify.goose test/phase53c_sec_adv_dos_verify.goose test/phase53c_shard_gray_verify.goose \
+            test/phase53c_spec_trunc_verify.goose test/phase53c_tar_seek_verify.goose test/phase53c_test_story_storage_verify.goose \
+            test/phase53c_test_story_verify.goose test/phase53c_tla_autosym_verify.goose test/phase53c_tla_turbo_verify.goose \
+            test/phase53c_trace_obs_verify.goose test/phase53c_transplants_verify.goose test/phase53c_url_regex_harden_verify.goose \
+            test/phase53c_verif_honesty_verify.goose test/phase53c_web_batteries_verify.goose test/phase53c_web_pe_hygiene_verify.goose \
+            test/phase54b_meta_tuner_verify.goose test/superopt_core_verify.goose test/tla_vopr_fuzz.goose
+          # Full examples/ closure (all 23 examples: runnable demos + recipes + check-only web/UI servers)
+          for ex in \
+            examples/verified_claim_sm.goose \
+            examples/demo1_vsr_fintech_ledger.goose \
+            examples/demo2_s3_parquet_search_scatter.goose \
+            examples/demo3_calm_3region_hybrid.goose \
+            examples/demo4_hetero_cpu_gpu_job_farm.goose \
+            examples/demo5_verifiable_immu_ledger.goose \
+            examples/demo6_doc_graph_search.goose \
+            examples/demo7_stream_ts_media.goose \
+            examples/demo8_verified_ai_control_plane.goose \
+            examples/demo9_polyglot_zero_trust_gateway.goose \
+            examples/demo10_98_2_ship_pipeline.goose \
+            examples/cluster_recipes/01_cluster_client_kv.goose \
+            examples/cluster_recipes/02_s3_lease_scatter_gather.goose \
+            examples/cluster_recipes/03_flight_connect_webhook.goose \
+            examples/cluster_recipes/04_lakehouse_delta_parquet.goose \
+            examples/cluster_recipes/05_edge_relays_nats_mqtt_yjs.goose \
+            examples/wasm_edge_policy/policy.goose; do
+            build/goose run "$ex"
+          done
+          build/goose run examples/dmax_superopt/dmax_superopt.goose -- --offline-check
+          for p49 in test/phase49a_verify.goose test/phase49b_verify.goose test/phase49c_verify.goose; do
+            build/goose build --release "$p49" -o build/p49_bin && ./build/p49_bin
+          done
+          # --static-lib + --header C-link smoke test + Bloaty-lite check-exe binary hygiene gate
+          rm -rf build/ci_static && mkdir -p build/ci_static
+          printf 'export fn gfork_add_ci(a: i64, b: i64) -> i64 { return a + b; }\n' > build/ci_static/lib.goose
+          build/goose build --static-lib --header build/ci_static/lib.h build/ci_static/lib.goose -o build/ci_static/libgfork_ci.a
+          printf '#include <assert.h>\n#include "lib.h"\nint main(void){ goose_init(); assert(gfork_add_ci(19, 23) == 42); return 0; }\n' > build/ci_static/host.c
+          cc -Ibuild/ci_static build/ci_static/host.c build/ci_static/libgfork_ci.a -lm -lpthread -o build/ci_static/host && ./build/ci_static/host
+          python scripts/package_release.py --check-exe build/goose --report
+          # 53C-VERIF-CI-DOGFOOD + 53C-ABI-REPRO-DETERMINISM: selftest, cross-ABI, & live gap-matrix ratchet!
+          build/goose sdlc verify --axis=selftest
+          build/goose sdlc verify --axis=abi
+          build/goose sdlc verify --audit-matrix
+          # Dual-solver independent SMT-LIB2 re-check (Bitwuzla + cvc5, fail-closed >=1 solver & --require-claims)
+          rm -rf build/ci_smt && mkdir -p build/ci_smt
+          build/goose check --verdict=claims --format=json --dump-smt=build/ci_smt examples/verified_claim_sm.goose > build/ci_smt/manifest.json 2>&1
+          SOLVERS_RAN=0
+          if command -v bitwuzla >/dev/null 2>&1; then
+            build/goose run --no-z3 tools/verify_claims.goose -- --recheck-smt build/ci_smt --manifest build/ci_smt/manifest.json --require-claims --solver bitwuzla
+            SOLVERS_RAN=$((SOLVERS_RAN + 1))
+          fi
+          if command -v cvc5 >/dev/null 2>&1; then
+            build/goose run --no-z3 tools/verify_claims.goose -- --recheck-smt build/ci_smt --manifest build/ci_smt/manifest.json --require-claims --solver cvc5
+            SOLVERS_RAN=$((SOLVERS_RAN + 1))
+          fi
+          test "$SOLVERS_RAN" -ge 1
+          for chk in examples/live_auction.goose examples/live_grid.goose examples/gfork_dash.goose examples/goose_wright/goose_wright.goose examples/local_first_todo_sync/todo_engine.goose bench/fourneau/conduit_dx.goose; do
+            build/goose check "$chk" --unslop --fail-on-proven
+          done
+          # 54B-PILOT-*: generic headless CI gate auto-picking all landed 3D showcase pilots (`--unslop` + `--cpu-only`)
+          for pdir in examples/ravine_97_3 examples/creamy_farm examples/forky_goose examples/games_pilot; do
+            [ -d "$pdir" ] || continue
+            for gf in "$pdir"/*.goose; do
+              if [ -f "$gf" ]; then
+                build/goose check "$gf" --unslop --fail-on-proven
+              fi
+            done
+            for vf in "$pdir"/*_verify.goose; do
+              if [ -f "$vf" ]; then
+                build/goose run "$vf" -- --cpu-only
+              fi
+            done
+          done
+
+      - name: Test cross-platform Gfork Z3, DR GameDay & Phases 42-52A smoke (macOS/Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          EXT="${{ runner.os == 'Windows' && '.exe' || '' }}"
+          GBIN="build/${{ runner.os == 'Windows' && 'Debug/goose.exe' || 'goose' }}"
+          export PATH="$PWD/build/Debug:$PWD/build:$PATH"
+          export GOOSE_BIN="${{ github.workspace }}/$GBIN"
+          "$GBIN" build -O2 tools/tla/tlc.goose -o "build/tlc$EXT"
+          "$GBIN" build -O2 tools/tla/gfork_tla.goose -o "build/gfork_tla$EXT"
+          "$GBIN" build -O2 tools/tla/tla2goose.goose -o "build/tla2goose$EXT"
+          "$GBIN" run tools/tla/oracle_denot.goose
+          "./build/gfork_tla$EXT" --self-test
+          "$GBIN" run test/compiler_verif_soundness.goose -- --exe "$GBIN"
+          "$GBIN" sdlc verify --axis=abi
+          "$GBIN" run test/phase53c_abi_det_verify.goose
+          "$GBIN" check examples/live_auction.goose --unslop --fail-on-proven
+          "$GBIN" check bench/fourneau/conduit_dx.goose --unslop --fail-on-proven
+          for v in test/dr_gameday_sim.goose test/phase42b_dx_verify.goose test/phase42c_sm_verify.goose test/phase42d_dx_verify.goose test/phase43c_verify.goose test/phase44b_verify.goose test/phase45a_verify.goose test/phase45b_verify.goose test/phase52_0_verify.goose test/phase52a0_verify.goose test/phase52a1_verify.goose test/phase52a2_verify.goose test/phase52a3_verify.goose examples/verified_claim_sm.goose examples/demo1_vsr_fintech_ledger.goose; do
+            "$GBIN" run "$v"
+          done
 
       - uses: actions/setup-node@v4
         with:
@@ -140,15 +335,31 @@ jobs:
       # run the JIT, whose program is uninstrumented and outlives its own
       # allocations.
 
+      - name: Install Z3 for sanitizer run
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libz3-dev
+
       # Instrument the C++ compiler as well as the C it emits. -O1 keeps
       # useful sanitizer stacks and compiler build time modest.
       - name: Configure instrumented compiler
         run: >-
-          cmake -S . -B build-sanitize -DCMAKE_BUILD_TYPE=Debug
+          cmake -S . -B build-sanitize -DCMAKE_BUILD_TYPE=Debug -DGOOSE_Z3_DIR=/usr -DGOOSE_BUILD_LSP_TESTS=ON
           -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
 
       - name: Build instrumented compiler
         run: cmake --build build-sanitize --parallel 2
 
+      - name: Run CTest (LSP unit tests under ASan+UBSan)
+        run: ctest --test-dir build-sanitize --output-on-failure
+
       - name: Test compiler, generated C, runtime lifecycle and samples
         run: python test/run_tests.py --exe build-sanitize/goose --profile sanitize --cc clang
+
+      - name: Test fork Z3 contracts & comptime under ASan+UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+        run: |
+          python test/contracts_match_laws.py --exe build-sanitize/goose
+          for s in test/step6_features.goose test/step8_features.goose test/step10_features.goose; do
+            build-sanitize/goose run "$s" -- --exe build-sanitize/goose
+          done
+          build-sanitize/goose run test/compiler_laws_fuzz.goose -- build-sanitize/goose 12 --sand --san-goose build-sanitize/goose

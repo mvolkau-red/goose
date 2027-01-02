@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Gfork Stage 47D — Zero-IndexedDB OPFS GforkCore + Local-First Verified Sync</title>
+</head>
+<body>
+  <h1>Gfork Browser OpfsBlockDev + Local-First Sync</h1>
+  <pre id="status">Booting...</pre>
+  <script type="module">
+    import { GforkTabClient } from "./tab_leader.mjs";
+    const status = document.getElementById("status");
+    const params = new URLSearchParams(location.search);
+    const lockName = params.get("lock") || "gfork-opfs-leader-v1";
+    const busName = params.get("bus") || "gfork-opfs-bus-v1";
+    const fileName = params.get("file") || "gfork_core.img";
+
+    let promotedAt = null;
+    const client = new GforkTabClient({
+      wasmUrl: "./todo_engine.wasm",
+      workerUrl: "./opfs_worker.mjs",
+      lockName,
+      busName,
+      fileName,
+      onPromote(ms) { promotedAt = { ts: performance.now(), ms }; },
+    });
+    window.__gfork = { client, getPromotedAt: () => promotedAt };
+    const startInfo = await client.start(params.get("fresh") === "1");
+    window.__gfork.startInfo = startInfo;
+    status.textContent = JSON.stringify({ role: startInfo.role, tabId: client.tabId, isLeader: client.isLeader }, null, 2);
+  </script>
+</body>
+</html>

@@ -23,7 +23,7 @@ namespace goose {
 inline constexpr int64_t MAXFILLINDEX = int64_t(1) << 28;
 
 // The identifier the path n starts at, if it is one.
-inline Ident *TypeCheck::PathStart(Node *n) {
+GOOSE_IMPL Ident *TypeCheck::PathStart(Node *n) {
     for (;;) {
         if (auto d = Is<Dot>(n)) n = d->obj;
         else if (auto ix = Is<Index>(n)) n = ix->obj;
@@ -32,11 +32,11 @@ inline Ident *TypeCheck::PathStart(Node *n) {
 }
 
 // Whether a local of type t may be filled in place.
-inline bool TypeCheck::FilledInPlace(TypeExpr *t) {
+GOOSE_IMPL bool TypeCheck::FilledInPlace(TypeExpr *t) {
     return t && (t->kind == TY_ARRAY || t->kind == TY_STRUCT) && SafeUninitAccess(t);
 }
 
-inline void TypeCheck::NotFilled(VarDef *vd, Node *at) {
+GOOSE_IMPL void TypeCheck::NotFilled(VarDef *vd, Node *at) {
     Error(at, cat("variable ", vd->name, " may be used before it is assigned: ",
                   vd->type->kind == TY_ARRAY
                       ? "its elements count as written where every path writes them at constant "
@@ -47,7 +47,7 @@ inline void TypeCheck::NotFilled(VarDef *vd, Node *at) {
 
 // The slot index n is at, as a sum of constants and of loop binders times
 // constant factors. False for any other index.
-inline bool TypeCheck::FillIndex(Node *n, FillSlots &s) {
+GOOSE_IMPL bool TypeCheck::FillIndex(Node *n, FillSlots &s) {
     s = {};
     auto constant = [&](int64_t v) {
         if (v <= -MAXFILLINDEX || v >= MAXFILLINDEX) return false;
@@ -120,7 +120,7 @@ inline bool TypeCheck::FillIndex(Node *n, FillSlots &s) {
 // identifier that names it, and gives the type of what n names: null where n
 // is no such path. An index the checker cannot follow may be any, which
 // clears `exact`.
-inline TypeExpr *TypeCheck::FillPath(Node *n, Fill &f, Ident *&root, bool &exact) {
+GOOSE_IMPL TypeExpr *TypeCheck::FillPath(Node *n, Fill &f, Ident *&root, bool &exact) {
     if (auto id = Is<Ident>(n)) {
         auto vd = id->bound ? id->bound : LookupVar(id->name, id->ns);
         if (!vd || vd->assigned || vd->isglobal || !vd->isvar || !FilledInPlace(vd->type))
@@ -163,14 +163,14 @@ inline TypeExpr *TypeCheck::FillPath(Node *n, Fill &f, Ident *&root, bool &exact
     return t;
 }
 
-inline bool TypeCheck::CountsBy(const FillSlots &s, const FillLoop &l) {
+GOOSE_IMPL bool TypeCheck::CountsBy(const FillSlots &s, const FillLoop &l) {
     for (auto &t : s.terms) if (t.first == l.binder) return true;
     return false;
 }
 
 // Widens s to what it is over all iterations of l, and gives how far apart
 // two iterations next to each other are: 0 where s does not count by l.
-inline int64_t TypeCheck::SpanLoop(FillSlots &s, const FillLoop &l) {
+GOOSE_IMPL int64_t TypeCheck::SpanLoop(FillSlots &s, const FillLoop &l) {
     for (size_t i = 0; i < s.terms.size(); i++) {
         auto [v, k] = s.terms[i];
         if (v != l.binder) continue;
@@ -183,7 +183,7 @@ inline int64_t TypeCheck::SpanLoop(FillSlots &s, const FillLoop &l) {
 }
 
 // Whether every slot of a that there is lies in b.
-inline bool TypeCheck::FillWithin(FillSlots a, const FillSlots &b) {
+GOOSE_IMPL bool TypeCheck::FillWithin(FillSlots a, const FillSlots &b) {
     for (auto &l : cur.fillloops) {
         if (!CountsBy(b, l)) SpanLoop(a, l);
     }
@@ -196,7 +196,7 @@ inline bool TypeCheck::FillWithin(FillSlots a, const FillSlots &b) {
     return a.lo >= b.lo && a.hi <= b.hi;
 }
 
-inline bool TypeCheck::IsFilled(const vector<Fill> &fills, const Fill &f) {
+GOOSE_IMPL bool TypeCheck::IsFilled(const vector<Fill> &fills, const Fill &f) {
     for (auto &w : fills) {
         if (w.var != f.var || w.path.size() > f.path.size()) continue;
         auto all = true;
@@ -208,7 +208,7 @@ inline bool TypeCheck::IsFilled(const vector<Fill> &fills, const Fill &f) {
 
 // Adds f to what is filled, as one with any that continues it in one step.
 // True where that makes it the whole variable.
-inline bool TypeCheck::AddFill(vector<Fill> &fills, Fill f) {
+GOOSE_IMPL bool TypeCheck::AddFill(vector<Fill> &fills, Fill f) {
     for (;;) {
         while (!f.path.empty()) {
             auto &s = f.path.back();
@@ -240,13 +240,13 @@ inline bool TypeCheck::AddFill(vector<Fill> &fills, Fill f) {
     }
 }
 
-inline void TypeCheck::NoteFill(Fill f) {
+GOOSE_IMPL void TypeCheck::NoteFill(Fill f) {
     auto vd = f.var;
     if (AddFill(cur.fills, std::move(f))) vd->assigned = vd->maybeassigned = true;
 }
 
 // The path n was assigned.
-inline void TypeCheck::NoteFillWrite(Node *n) {
+GOOSE_IMPL void TypeCheck::NoteFillWrite(Node *n) {
     Fill f;
     Ident *root = nullptr;
     auto exact = false;
@@ -256,7 +256,7 @@ inline void TypeCheck::NoteFillWrite(Node *n) {
 // The identifier of a local not assigned yet that the path n, which is read,
 // starts at, where the part n names is written: null where it is not known to
 // be. The `.len` of a fixed array reads none of it.
-inline Ident *TypeCheck::FilledRoot(Node *n) {
+GOOSE_IMPL Ident *TypeCheck::FilledRoot(Node *n) {
     if (!fillused) return nullptr;
     Fill f;
     Ident *root = nullptr;
@@ -274,7 +274,7 @@ inline Ident *TypeCheck::FilledRoot(Node *n) {
 
 // Leaves a read to the end of the innermost of the first `loops` loops that
 // it counts by. False where there is none.
-inline bool TypeCheck::AwaitFill(const FillNeed &need, size_t loops) {
+GOOSE_IMPL bool TypeCheck::AwaitFill(const FillNeed &need, size_t loops) {
     while (loops-- > 0) {
         auto &l = cur.fillloops[loops];
         for (auto &s : need.fill.path)
@@ -289,7 +289,7 @@ inline bool TypeCheck::AwaitFill(const FillNeed &need, size_t loops) {
 // Whether what an iteration of l reads was written before it: by the earlier
 // iterations, each of which leaves `each` written, and below the first slot
 // they write, before the loop (cur.fills).
-inline bool TypeCheck::FilledEarlier(const Fill &read, const FillLoop &l,
+GOOSE_IMPL bool TypeCheck::FilledEarlier(const Fill &read, const FillLoop &l,
                                      const vector<Fill> &each) {
     // Declared in the loop's body, it is another variable in each iteration.
     if (read.var->depth >= l.binder->depth) return false;
@@ -317,7 +317,7 @@ inline bool TypeCheck::FilledEarlier(const Fill &read, const FillLoop &l,
     return false;
 }
 
-inline void TypeCheck::BeginFillLoop(ForLoop *x) {
+GOOSE_IMPL void TypeCheck::BeginFillLoop(ForLoop *x) {
     FillLoop l;
     l.par = x->par != 0;
     FillSlots lo, hi;
@@ -338,7 +338,7 @@ inline void TypeCheck::BeginFillLoop(ForLoop *x) {
 // The innermost loop ran, each iteration to one of sc's back edges, and the
 // flow is as its head finds it: what every iteration left written is written
 // where it ends after the last. A break may leave it at any.
-inline void TypeCheck::EndFillLoop(Scope &sc) {
+GOOSE_IMPL void TypeCheck::EndFillLoop(Scope &sc) {
     auto l = std::move(cur.fillloops.back());
     cur.fillloops.pop_back();
     auto &each = sc.backedge.fills;
@@ -369,7 +369,7 @@ inline void TypeCheck::EndFillLoop(Scope &sc) {
 }
 
 // What is filled on both of two paths that meet.
-inline vector<TypeCheck::Fill> TypeCheck::JoinFills(const FlowState &a, const FlowState &b) {
+GOOSE_IMPL vector<TypeCheck::Fill> TypeCheck::JoinFills(const FlowState &a, const FlowState &b) {
     if (!a.reachable || a.fills == b.fills) return b.fills;
     if (!b.reachable) return a.fills;
     auto assigned = [](const FlowState &f, VarDef *v) {
