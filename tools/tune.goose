@@ -20,12 +20,12 @@ import gfork_pack from "../packages/gfork_pack";
 import gfork_search.code_features;
 
 struct TuneSchedule {
-    unroll:       i64  = 4,
-    tile_bytes:   i64  = 256,
-    lto_thin:     bool = false,
-    branchless:   bool = false,
-    simd_width:   i64  = 32,
-    fma_k:        i64  = 4, // CP-188b: @monoid K-way reduction splitting (1..8)
+    unroll:     i64  = 4,
+    tile_bytes: i64  = 256,
+    lto_thin:   bool = false,
+    branchless: bool = false,
+    simd_width: i64  = 32,
+    fma_k:      i64  = 4, // CP-188b: @monoid K-way reduction splitting (1..8)
 }
 
 // CP-188b: 4-Stage Metal Feature Vector + GEPA-Compiler structured blame tags (`CP-190a` E5-3).
@@ -39,27 +39,23 @@ struct MetalFeatureVec {
     blame_mask:       u32  = 0, // bit0=SPILL, bit1=DSB, bit2=JCC, bit3=ALIAS
 }
 
-const BLAME_SPILL: u32 = 1;
-const BLAME_DSB:   u32 = 2;
-const BLAME_JCC:   u32 = 4;
-const BLAME_ALIAS: u32 = 8;
-
+// Unified blame bitmask imported from canonical `gfork_evolve::GEPA_BLAME_*` (0 duplicate blame schemas!).
 pure fn gepa_blame_mask(mf: MetalFeatureVec, simd_missed: i64) -> u32 {
     var m: u32 = 0;
-    if mf.stack_ratio > 0.15 { m |= BLAME_SPILL; }
-    if !mf.dsb_safe { m |= BLAME_DSB; }
-    if mf.jcc_32b_cliffs > 0 { m |= BLAME_JCC; }
-    if simd_missed > 0 { m |= BLAME_ALIAS; }
+    if mf.stack_ratio > 0.15 { m |= gfork_evolve::GEPA_BLAME_SPILL; }
+    if !mf.dsb_safe { m |= gfork_evolve::GEPA_BLAME_DSB; }
+    if mf.jcc_32b_cliffs > 0 { m |= gfork_evolve::GEPA_BLAME_JCC; }
+    if simd_missed > 0 { m |= gfork_evolve::GEPA_BLAME_ALIAS; }
     return m;
 }
 
 // CP-200 (`S3c`, `S4a`, `S1c`): Silicon policy flags derived from `.gfork/local/metal_profile.json`.
 struct HostMetalPolicy {
-    l1_bytes:        i64  = 32768,
-    allow_jcc_align: bool = false, // Strictly `GenuineIntel` only (`S3c` Zen 2 regression guard!)
-    allow_pext:      bool = false, // Strictly `pext_cyc <= 10.0` (`S1c` Zen 1/2 106.7c microcode guard!)
-    opcache_loop_max:   i64 = 4096,  // `S4a` hard Futamura hot-loop budget (<= 4 KiB)
-    opcache_worker_max: i64 = 16384, // `S4a` hard worker budget (<= 16 KiB; warns past 32 KiB L1i cliff)
+    l1_bytes:           i64  = 32768,
+    allow_jcc_align:    bool = false, // Strictly `GenuineIntel` only (`S3c` Zen 2 regression guard!)
+    allow_pext:         bool = false, // Strictly `pext_cyc <= 10.0` (`S1c` Zen 1/2 106.7c microcode guard!)
+    opcache_loop_max:   i64  = 4096,  // `S4a` hard Futamura hot-loop budget (<= 4 KiB)
+    opcache_worker_max: i64  = 16384, // `S4a` hard worker budget (<= 16 KiB; warns past 32 KiB L1i cliff)
 }
 
 fn load_host_metal_policy(profile_path: const u8[:] = ".gfork/local/metal_profile.json") -> HostMetalPolicy {
@@ -98,9 +94,9 @@ pure fn gepa_propose_from_blame(a: TuneSchedule, b: TuneSchedule, blame: u32, st
         c.branchless = a.branchless || b.branchless;
         c.fma_k = if a.fma_k > b.fma_k { a.fma_k } else { b.fma_k };
     }
-    if (blame & BLAME_SPILL) != 0 && c.unroll > 1 { c.unroll = max(1, c.unroll / 2); c.fma_k = max(2, c.fma_k / 2); }
-    if (blame & BLAME_DSB) != 0 && c.unroll > 2 { c.unroll = 2; }
-    if (blame & BLAME_JCC) != 0 { c.branchless = true; }
+    if (blame & gfork_evolve::GEPA_BLAME_SPILL) != 0 && c.unroll > 1 { c.unroll = max(1, c.unroll / 2); c.fma_k = max(2, c.fma_k / 2); }
+    if (blame & gfork_evolve::GEPA_BLAME_DSB) != 0 && c.unroll > 2 { c.unroll = 2; }
+    if (blame & gfork_evolve::GEPA_BLAME_JCC) != 0 { c.branchless = true; }
     return c;
 }
 
@@ -124,8 +120,6 @@ fn run_cmd(av: const (const u8[:])[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
     out.clear(); err.clear();
     return proc::run_args(av, out, err);
 }
-
-fn find_goose_bin(out: u8[>..]&) { resolve_goose_bin(out); }
 
 pure fn parse_json_i64(s: const u8[:], key: const u8[:]) -> i64, bool {
     let p = find_bytes(s, key);
@@ -160,7 +154,7 @@ pure fn decode_schedule(x: const f64[:]) -> TuneSchedule {
     let l_raw = if x.len > 2 { x[2] } else { 0.0 };
     let b_raw = if x.len > 3 { x[3] } else { 0.0 };
     let unroll: i64 = if u_raw < 0.25 { 1 } else if u_raw < 0.5 { 2 } else if u_raw < 0.75 { 4 } else { 8 };
-    let tile: i64 = if t_raw < 0.33 { 128 } else if t_raw < 0.66 { 256 } else { 512 };
+    let tile:   i64 = if t_raw < 0.33 { 128 } else if t_raw < 0.66 { 256 } else { 512 };
     return TuneSchedule {
         unroll:     unroll,
         tile_bytes: tile,
@@ -193,7 +187,7 @@ pure fn sched_eq(a: TuneSchedule, b: TuneSchedule) -> bool {
 // guarantees crossover actually fires on QD parents and applies a deterministic single-knob mutation
 // if the proposal duplicates `qsc` or hits `tabu`, keeping `cand_x` synchronized with the returned schedule.
 fn propose_sched_with_qd(qd: gfork_opt::QdArchive&, qd_g: const csr::CsrBytes&,
-                         f1_scheds: const TuneSchedule[:], tabu: const gfork_opt::TabuSet&,
+                         f1_scheds:  const TuneSchedule[:], tabu: const gfork_opt::TabuSet&,
                          last_blame: u32, step: i64, cand_x: f64[:],
                          qd_sampled: i64&) -> TuneSchedule {
     var sc = decode_schedule(cand_x);
@@ -295,15 +289,19 @@ pure fn demo_sched_kernel(data: const u32[:], thresh: u32, sc: TuneSchedule) -> 
 
 fn emit_tune_profile(out_path: const u8[:], target: const u8[:], fn_sym: const u8[:],
                      best: const TuneEvalResult&, egg_sched: i64, receipt_hex: u8[>..]&,
-                     judge_manifest_hex: const u8[:] = "") -> bool {
+                     judge_manifest_hex: const u8[:] = "", cand_ref: const u8[:] = "") -> bool {
     var body: u8[>..] = [];
     if out_path.len > 5 && ends_with(out_path, ".json") {
-        // Portable JSON best-cfg emission for external (`--oracle-cmd`) & cross-stack consumers (`53C-EXTERNAL-TUNE`).
+        // Portable JSON best-cfg emission for external (`--oracle-cmd`) & cross-stack consumers (`53C` + `55A` `cand_ref`).
         var core_body: u8[>..] = [];
         format(core_body, "{\"schema\":\"gfork.tune.profile.v1\",\"target\":");
         json::format_string(core_body, target);
         core_body.append(",\"fn\":");
         json::format_string(core_body, fn_sym);
+        if cand_ref.len > 0 {
+            core_body.append(",\"cand_ref\":");
+            json::format_string(core_body, cand_ref);
+        }
         format(core_body, ",\"os\":\"", TARGET_OS, "\",\"arch\":\"", TARGET_ARCH,
                "\",\"cfg\":[", best.sched.unroll, ",", best.sched.tile_bytes, ",",
                if best.sched.lto_thin { 1 } else { 0 }, ",", if best.sched.branchless { 1 } else { 0 },
@@ -339,6 +337,11 @@ fn emit_tune_profile(out_path: const u8[:], target: const u8[:], fn_sym: const u
         format(body, "const TUNE_EGGMIND_SCHED: i64 = ", egg_sched, ";\n");
         format(body, "const TUNE_CODE_BYTES: i64 = ", best.code_bytes, ";\n");
         format(body, "const TUNE_DSB_SAFE: bool = ", if best.dsb_safe { "true" } else { "false" }, ";\n");
+        if cand_ref.len > 0 {
+            body.append("const TUNE_CAND_REF: const u8[:] = ");
+            json::format_string(body, cand_ref);
+            body.append(";\n");
+        }
         if judge_manifest_hex.len == 64 {
             format(body, "const TUNE_JUDGE_MANIFEST_BLAKE3: const u8[:] = \"", judge_manifest_hex, "\";\n");
         }
@@ -439,7 +442,7 @@ fn check_target_gates(gbin: const u8[:], target: const u8[:], fn_sym: const u8[:
     var s_out: u8[>..] = [];
     var s_err: u8[>..] = [];
     let rc_s = run_cmd([gbin, "check", "--simd-report", target], s_out, s_err);
-    var s_low: i64 = 0;
+    var s_low:  i64 = 0;
     var s_miss: i64 = 0;
     each_split(s_err[..], '\n') { sln =>
         if find_bytes(sln, ": simd for: lowered") >= 0 { s_low += 1; }
@@ -531,7 +534,7 @@ fn compute_judge_manifest_blake3(oracle_cmd: const u8[:], target: const u8[:],
     blake3::init(h);
     cas::feed_len_prefixed(h, "gfork.judge_manifest.v1");
     cas::feed_len_prefixed(h, oracle_cmd);
-    var cbuf: u8[>..] = [];
+    var cbuf:  u8[>..]  = [];
     var coffs: i64[>..] = [];
     var clens: i64[>..] = [];
     split_cmd_argv(oracle_cmd, cbuf, coffs, clens);
@@ -575,16 +578,20 @@ fn compute_judge_manifest_blake3(oracle_cmd: const u8[:], target: const u8[:],
     return out_hex.len == 64;
 }
 
-struct OracleEvalRes {
-    ok:        bool    = false,
-    exact:     bool    = false,
-    obj0:      f64     = 1.0e12,
-    obj1:      f64     = 0.0,
-    has_obj1:  bool    = false,
-    bd0:       f64     = 0.0,
-    bd1:       f64     = 0.0,
-    has_bd:    bool    = false,
-    cand_path: u8[>..] = [],
+root struct OracleEvalRes {
+    ok:         bool    = false,
+    exact:      bool    = false,
+    refuted:    bool    = false,
+    obj0:       f64     = 1.0e12,
+    obj1:       f64     = 0.0,
+    has_obj1:   bool    = false,
+    bd0:        f64     = 0.0,
+    bd1:        f64     = 0.0,
+    has_bd:     bool    = false,
+    blame_mask: u32     = 0,
+    cand_path:  u8[>..] = [],
+    cand_ref:   u8[>..] = [],
+    witness:    u8[>..] = [],
 }
 
 fn oracle_drain_stderr(c: proc::Child&, err_sink: u8[>..]&) {
@@ -623,20 +630,26 @@ fn oracle_roundtrip(c: proc::Child&, req_line: const u8[:], timeout_ms: i64,
 }
 
 fn parse_oracle_eval_object(jr: json::Reader&, res: OracleEvalRes&) -> bool {
-    res.ok = false; res.exact = false;
+    res.ok = false; res.exact = false; res.refuted = false;
     res.obj0 = 1.0e12; res.obj1 = 0.0; res.has_obj1 = false;
     res.bd0 = 0.0; res.bd1 = 0.0; res.has_bd = false;
-    res.cand_path.clear();
+    res.blame_mask = 0;
+    res.cand_path.clear(); res.cand_ref.clear(); res.witness.clear();
     var ok_flag = true;
     var saw_cost = false;
-    var obj_cnt: i64 = 0;
-    var bd_cnt: i64 = 0;
+    var obj_cnt:   i64     = 0;
+    var bd_cnt:    i64     = 0;
     var s_scratch: u8[>..] = [];
     json::each_member(jr) { key =>
         if key == "ok" {
             ok_flag = json::read_bool(jr);
         } else if key == "exact" {
             res.exact = json::read_bool(jr);
+        } else if key == "refuted" {
+            res.refuted = json::read_bool(jr);
+        } else if key == "blame_mask" {
+            let bm = json::read_int(jr);
+            if bm > 0 { res.blame_mask = bm as! u32; }
         } else if key == "cost" {
             let v = json::read_number(jr);
             res.obj0 = v;
@@ -657,13 +670,27 @@ fn parse_oracle_eval_object(jr: json::Reader&, res: OracleEvalRes&) -> bool {
             };
             res.has_bd = bd_cnt >= 2;
         } else if key == "cand_path" {
-            let sv = json::read_string(jr, s_scratch);
             res.cand_path.clear();
+            let sv = json::read_string(jr, s_scratch);
             res.cand_path.append(sv);
+        } else if key == "cand_ref" {
+            res.cand_ref.clear();
+            let sv = json::read_string(jr, s_scratch);
+            res.cand_ref.append(sv);
+        } else if key == "witness" || key == "counterexample" {
+            res.witness.clear();
+            let sv = json::read_string(jr, s_scratch);
+            res.witness.append(sv);
         } else {
             json::skip(jr);
         }
     };
+    if res.refuted {
+        res.exact = false;
+        res.blame_mask |= gfork_evolve::GEPA_BLAME_REFUTE;
+        res.ok = ok_flag;
+        return ok_flag;
+    }
     if !ok_flag || !saw_cost || !is_finite(res.obj0) || !(res.obj0 >= 0.0) { return false; }
     if res.has_obj1 && (!is_finite(res.obj1) || !(res.obj1 >= 0.0)) { return false; }
     if res.has_bd && (!is_finite(res.bd0) || !is_finite(res.bd1)) { return false; }
@@ -671,36 +698,110 @@ fn parse_oracle_eval_object(jr: json::Reader&, res: OracleEvalRes&) -> bool {
     return true;
 }
 
-fn oracle_eval_one(c: proc::Child&, sc: TuneSchedule, timeout_ms: i64,
-                   res: OracleEvalRes&, err_sink: u8[>..]&) -> bool {
+// `55A-ORACLE-V2-GENERIC-CAND`: Generic opaque `cand_ref` `eval` (`gfork.oracle.v2`, 100% v1-compatible!).
+fn oracle_eval_cand_ref(c: proc::Child&, cand_ref: const u8[:], sc: TuneSchedule, has_cfg: bool,
+                        timeout_ms: i64, res: OracleEvalRes&, err_sink: u8[>..]&) -> bool {
     var req: u8[>..] = [];
-    format(req, "{\"op\":\"eval\",\"cfg\":[", sc.unroll, ",", sc.tile_bytes, ",",
-           if sc.lto_thin { 1 } else { 0 }, ",", if sc.branchless { 1 } else { 0 }, "]}\n");
+    req.append("{\"schema\":\"gfork.oracle.v2\",\"op\":\"eval\",\"cand_ref\":");
+    json::format_string(req, cand_ref);
+    if has_cfg {
+        format(req, ",\"cfg\":[", sc.unroll, ",", sc.tile_bytes, ",",
+               if sc.lto_thin { 1 } else { 0 }, ",", if sc.branchless { 1 } else { 0 }, "]");
+    }
+    req.append("}\n");
     var line: u8[>..] = [];
     if !oracle_roundtrip(c, req[..], timeout_ms, line, err_sink) { return false; }
     let otrim = gfork_pack::trim_ws(line[..]);
     if otrim.len == 0 || otrim[0] != '{' { return false; }
     var jr = json::reader(otrim);
     let parsed = parse_oracle_eval_object(jr, res);
-    return json::finish(jr) && parsed;
+    if !json::finish(jr) || !parsed { return false; }
+    // Fail-closed against pipe desync: if worker echoes `cand_ref`, it MUST match requested `cand_ref`!
+    if res.cand_ref.len > 0 && res.cand_ref[..] != cand_ref { return false; }
+    return true;
+}
+
+// `55A-ORACLE-V2-GENERIC-CAND`: Stage-2 fast `refute` verb (`SAND` / `16pt` / `ChoiceTape` / property refuter).
+// Returns `(transport_ok, refuted)`. Clean `{"ok":false,"unsupported":true}` falls back gracefully for v1 workers;
+// transport errors or malformed JSON fail closed (`transport_ok = false`)!
+fn oracle_refute_cand_ref(c: proc::Child&, cand_ref: const u8[:], timeout_ms: i64,
+                          out_refuted: bool&, out_witness: u8[>..]&, out_blame: u32&,
+                          err_sink: u8[>..]&) -> bool {
+    out_refuted = false; out_witness.clear(); out_blame = 0;
+    var req: u8[>..] = [];
+    req.append("{\"schema\":\"gfork.oracle.v2\",\"op\":\"refute\",\"cand_ref\":");
+    json::format_string(req, cand_ref);
+    req.append("}\n");
+    var line: u8[>..] = [];
+    if !oracle_roundtrip(c, req[..], timeout_ms, line, err_sink) { return false; }
+    let otrim = gfork_pack::trim_ws(line[..]);
+    if otrim.len == 0 || otrim[0] != '{' { return false; }
+    var jr = json::reader(otrim);
+    var ok_flag = false;
+    var unsupported = false;
+    var saw_refuted = false;
+    var echo_ref: u8[>..] = [];
+    var s_sc:     u8[>..] = [];
+    json::each_member(jr) { key =>
+        if key == "ok" { ok_flag = json::read_bool(jr); }
+        else if key == "unsupported" { unsupported = json::read_bool(jr); }
+        else if key == "refuted" { out_refuted = json::read_bool(jr); saw_refuted = true; }
+        else if key == "cand_ref" {
+            echo_ref.clear();
+            let sv = json::read_string(jr, s_sc);
+            echo_ref.append(sv);
+        } else if key == "blame_mask" {
+            let bm = json::read_int(jr);
+            if bm > 0 { out_blame = bm as! u32; }
+        } else if key == "witness" || key == "counterexample" {
+            out_witness.clear();
+            let sv = json::read_string(jr, s_sc);
+            out_witness.append(sv);
+        } else { json::skip(jr); }
+    };
+    if !json::finish(jr) { return false; }
+    if echo_ref.len > 0 && echo_ref[..] != cand_ref { return false; }
+    if !ok_flag {
+        if unsupported && !out_refuted { return true; }
+        return false;
+    }
+    if !saw_refuted { return false; }
+    if out_refuted { out_blame |= gfork_evolve::GEPA_BLAME_REFUTE; }
+    return true;
+}
+
+fn oracle_eval_one(c: proc::Child&, sc: TuneSchedule, timeout_ms: i64,
+                   res: OracleEvalRes&, err_sink: u8[>..]&) -> bool {
+    var skey: u8[>..] = [];
+    format_sched_key(sc, skey);
+    return oracle_eval_cand_ref(c, skey[..], sc, true, timeout_ms, res, err_sink);
 }
 
 // K-variant batch framing (`jrysana #1`, K <= 16): sends `{"op":"eval_batch","variants":[[...],...]}`.
 // Preserves `has_obj1` & `cand_path` per variant and distinguishes clean `{"ok":false}` (safe fallback)
 // from transport/timeout failure (`transport_err = true`, preventing stdout protocol desync!).
 fn oracle_eval_batch(c: proc::Child&, scheds: const TuneSchedule[:], timeout_ms: i64,
-                     out_ok: bool[>..]&, out_exact: bool[>..]&,
-                     out_obj0: f64[>..]&, out_obj1: f64[>..]&, out_has_obj1: bool[>..]&,
-                     out_bd0: f64[>..]&, out_bd1: f64[>..]&, out_has_bd: bool[>..]&,
-                     out_cp_buf: u8[>..]&, out_cp_off: i64[>..]&, out_cp_len: i64[>..]&,
+                     out_ok:      bool[>..]&, out_exact: bool[>..]&,
+                     out_refuted: bool[>..]&, out_blame: u32[>..]&,
+                     out_obj0:    f64[>..]&, out_obj1: f64[>..]&, out_has_obj1: bool[>..]&,
+                     out_bd0:     f64[>..]&, out_bd1: f64[>..]&, out_has_bd: bool[>..]&,
+                     out_cp_buf:  u8[>..]&, out_cp_off: i64[>..]&, out_cp_len: i64[>..]&,
                      transport_err: bool&, err_sink: u8[>..]&) -> bool {
-    out_ok.clear(); out_exact.clear(); out_obj0.clear(); out_obj1.clear(); out_has_obj1.clear();
+    out_ok.clear(); out_exact.clear(); out_refuted.clear(); out_blame.clear();
+    out_obj0.clear(); out_obj1.clear(); out_has_obj1.clear();
     out_bd0.clear(); out_bd1.clear(); out_has_bd.clear();
     out_cp_buf.clear(); out_cp_off.clear(); out_cp_len.clear();
     transport_err = false;
     if scheds.len == 0 || scheds.len > 16 { return false; }
     var req: u8[>..] = [];
-    req.append("{\"op\":\"eval_batch\",\"variants\":[");
+    req.append("{\"schema\":\"gfork.oracle.v2\",\"op\":\"eval_batch\",\"cand_refs\":[");
+    var sk_tmp: u8[>..] = [];
+    for k in 0..scheds.len {
+        if k > 0 { req.push(','); }
+        format_sched_key(scheds[k], sk_tmp);
+        json::format_string(req, sk_tmp[..]);
+    }
+    req.append("],\"variants\":[");
     for k in 0..scheds.len {
         if k > 0 { req.push(','); }
         let sc = scheds[k];
@@ -721,6 +822,7 @@ fn oracle_eval_batch(c: proc::Child&, scheds: const TuneSchedule[:], timeout_ms:
     var jr = json::reader(otrim);
     var ok_flag = false;
     var saw_res = false;
+    var ref_mismatch = false;
     json::each_member(jr) { key =>
         if key == "ok" {
             ok_flag = json::read_bool(jr);
@@ -729,8 +831,15 @@ fn oracle_eval_batch(c: proc::Child&, scheds: const TuneSchedule[:], timeout_ms:
             json::each_element(jr) {
                 var r = OracleEvalRes {};
                 let p = parse_oracle_eval_object(jr, r);
+                let ei = out_ok.len;
+                if p && r.cand_ref.len > 0 && ei < scheds.len {
+                    format_sched_key(scheds[ei], sk_tmp);
+                    if r.cand_ref[..] != sk_tmp[..] { ref_mismatch = true; }
+                }
                 out_ok.push(p && r.ok);
-                out_exact.push(p && r.exact);
+                out_exact.push(p && r.exact && !r.refuted);
+                out_refuted.push(p && r.refuted);
+                out_blame.push(if p { r.blame_mask } else { 0 });
                 out_obj0.push(r.obj0);
                 out_obj1.push(r.obj1);
                 out_has_obj1.push(p && r.has_obj1);
@@ -748,6 +857,8 @@ fn oracle_eval_batch(c: proc::Child&, scheds: const TuneSchedule[:], timeout_ms:
                 let fin = is_finite(v) && v >= 0.0;
                 out_ok.push(fin);
                 out_exact.push(fin);
+                out_refuted.push(false);
+                out_blame.push(0);
                 out_obj0.push(if fin { v } else { 1.0e12 });
                 out_obj1.push(0.0);
                 out_has_obj1.push(false);
@@ -761,23 +872,31 @@ fn oracle_eval_batch(c: proc::Child&, scheds: const TuneSchedule[:], timeout_ms:
             json::skip(jr);
         }
     };
-    if !json::finish(jr) {
+    if !json::finish(jr) || ref_mismatch {
         transport_err = true;
         return false;
     }
     return ok_flag && saw_res && out_ok.len == scheds.len;
 }
 
-// Paired CRN `pair` verb: sends `{"op":"pair","a":[...],"b":[...],"n":N,"size":S}` -> `{"ok":true,"a":[...],"b":[...]}`.
-fn oracle_pair_eval(c: proc::Child&, a_sc: TuneSchedule, b_sc: TuneSchedule, n_pairs: i64, size_n: i64,
-                    timeout_ms: i64, out_a: f64[>..]&, out_b: f64[>..]&, err_sink: u8[>..]&) -> bool {
+// Paired CRN `pair` verb (`gfork.oracle.v2`, 100% v1-compatible!): sends `a_ref`/`b_ref` (and `a`/`b` cfg when `has_cfg`).
+fn oracle_pair_cand_ref(c: proc::Child&, a_ref: const u8[:], b_ref: const u8[:],
+                        a_sc:    TuneSchedule, b_sc: TuneSchedule, has_cfg: bool,
+                        n_pairs: i64, size_n: i64, timeout_ms: i64,
+                        out_a: f64[>..]&, out_b: f64[>..]&, err_sink: u8[>..]&) -> bool {
     out_a.clear(); out_b.clear();
     var req: u8[>..] = [];
-    format(req, "{\"op\":\"pair\",\"a\":[", a_sc.unroll, ",", a_sc.tile_bytes, ",",
-           if a_sc.lto_thin { 1 } else { 0 }, ",", if a_sc.branchless { 1 } else { 0 },
-           "],\"b\":[", b_sc.unroll, ",", b_sc.tile_bytes, ",",
-           if b_sc.lto_thin { 1 } else { 0 }, ",", if b_sc.branchless { 1 } else { 0 },
-           "],\"n\":", n_pairs, ",\"size\":", size_n, "}\n");
+    req.append("{\"schema\":\"gfork.oracle.v2\",\"op\":\"pair\",\"a_ref\":");
+    json::format_string(req, a_ref);
+    req.append(",\"b_ref\":");
+    json::format_string(req, b_ref);
+    if has_cfg {
+        format(req, ",\"a\":[", a_sc.unroll, ",", a_sc.tile_bytes, ",",
+               if a_sc.lto_thin { 1 } else { 0 }, ",", if a_sc.branchless { 1 } else { 0 },
+               "],\"b\":[", b_sc.unroll, ",", b_sc.tile_bytes, ",",
+               if b_sc.lto_thin { 1 } else { 0 }, ",", if b_sc.branchless { 1 } else { 0 }, "]");
+    }
+    format(req, ",\"n\":", n_pairs, ",\"size\":", size_n, "}\n");
     var line: u8[>..] = [];
     if !oracle_roundtrip(c, req[..], timeout_ms, line, err_sink) { return false; }
     let otrim = gfork_pack::trim_ws(line[..]);
@@ -791,13 +910,13 @@ fn oracle_pair_eval(c: proc::Child&, a_sc: TuneSchedule, b_sc: TuneSchedule, n_p
         } else if key == "a" {
             json::each_element(jr) {
                 let v = json::read_number(jr);
-                if !is_finite(v) || !(v >= 0.0) { finite_ok = false; }
+                if !is_finite(v) || !(v > 0.0) { finite_ok = false; }
                 out_a.push(v);
             };
         } else if key == "b" {
             json::each_element(jr) {
                 let v = json::read_number(jr);
-                if !is_finite(v) || !(v >= 0.0) { finite_ok = false; }
+                if !is_finite(v) || !(v > 0.0) { finite_ok = false; }
                 out_b.push(v);
             };
         } else {
@@ -807,30 +926,39 @@ fn oracle_pair_eval(c: proc::Child&, a_sc: TuneSchedule, b_sc: TuneSchedule, n_p
     return json::finish(jr) && ok_flag && finite_ok && out_a.len > 0 && out_a.len == out_b.len;
 }
 
-// Stage-A Inverted-Oracle / Pessimized Canary (`53C-REGIMES-EPOCH-IMMUNE`):
+fn oracle_pair_eval(c: proc::Child&, a_sc: TuneSchedule, b_sc: TuneSchedule, n_pairs: i64, size_n: i64,
+                    timeout_ms: i64, out_a: f64[>..]&, out_b: f64[>..]&, err_sink: u8[>..]&) -> bool {
+    var ak: u8[>..] = []; var bk: u8[>..] = [];
+    format_sched_key(a_sc, ak); format_sched_key(b_sc, bk);
+    return oracle_pair_cand_ref(c, ak[..], bk[..], a_sc, b_sc, true, n_pairs, size_n, timeout_ms, out_a, out_b, err_sink);
+}
+
+// Stage-A Inverted-Oracle / Pessimized Canary (`53C-REGIMES-EPOCH-IMMUNE` + `55A-ORACLE-V2-GENERIC-CAND`):
 // Parses one canary response JSON; returns `true` ONLY when the external oracle properly rejects
-// the known-bad canary (`!ok || !exact`). A trivial always-pass oracle (`ok:true, exact:true`) fails closed!
+// the known-bad canary (`!ok || !exact || refuted`). A trivial always-pass oracle (`ok:true, exact:true`) fails closed!
 fn oracle_canary_response_rejected(resp_line: const u8[:]) -> bool {
     let otrim = gfork_pack::trim_ws(resp_line);
     if otrim.len == 0 || otrim[0] != '{' { return false; }
     var jr = json::reader(otrim);
     var ok_flag = true;
     var exact_flag = true;
+    var refuted_flag = false;
     var saw_ok = false;
     var saw_exact = false;
     json::each_member(jr) { key =>
         if key == "ok" { ok_flag = json::read_bool(jr); saw_ok = true; }
         else if key == "exact" { exact_flag = json::read_bool(jr); saw_exact = true; }
+        else if key == "refuted" { refuted_flag = json::read_bool(jr); }
         else { json::skip(jr); }
     };
     if !json::finish(jr) { return false; }
-    return (saw_ok && !ok_flag) || (saw_exact && !exact_flag);
+    return (saw_ok && !ok_flag) || (saw_exact && !exact_flag) || refuted_flag;
 }
 
-// Sends a known-bad / pessimized canary schedule (`cfg=[0,0,0,0], canary=true, pessimized=true`)
+// Sends a known-bad / pessimized canary (`cand_ref="__gfork_canary_bad__"`, `cfg=[0,0,0,0]`, `canary=true`)
 // to an external `--oracle-cmd` worker before search begins. Rejects trivial always-pass cheat oracles!
 fn oracle_inverted_canary_check(c: proc::Child&, timeout_ms: i64, err_sink: u8[>..]&) -> bool {
-    let req = "{\"op\":\"eval\",\"cfg\":[0,0,0,0],\"canary\":true,\"pessimized\":true,\"unroll\":0,\"tile_bytes\":0,\"lto_thin\":0,\"branchless\":0}\n";
+    let req = "{\"schema\":\"gfork.oracle.v2\",\"op\":\"eval\",\"cand_ref\":\"__gfork_canary_bad__\",\"cfg\":[0,0,0,0],\"canary\":true,\"pessimized\":true,\"unroll\":0,\"tile_bytes\":0,\"lto_thin\":0,\"branchless\":0}\n";
     var line: u8[>..] = [];
     if !oracle_roundtrip(c, req, timeout_ms, line, err_sink) { return false; }
     return oracle_canary_response_rejected(line[..]);
@@ -844,12 +972,45 @@ fn oracle_close(c: linear proc::Child, timeout_ms: i64) {
     let _ = proc::kill_tree(c);
 }
 
-// Fresh-process `GFORK_FINAL_COLD=1` confirmation for external `--oracle-cmd` Rank-0 finalist (B0->C->B1 + CRN SAVI!).
-fn oracle_cold_final_confirm(oracle_cmd: const u8[:], base_sc: TuneSchedule, cand_sc: TuneSchedule,
-                             n_pairs: i64, size_n: i64, max_drift: f64, timeout_ms: i64,
-                             savi: gfork_opt::SaviTest&, out_cand_mean: f64&, out_base_mean: f64&,
-                             drift_aborted: bool&) -> bool {
+// Unified fail-closed oracle worker spawner + mandatory Stage-A inverted-canary check!
+// Eliminates 4x spawn/canary duplication AND ensures `GFORK_FINAL_COLD=1` workers are also canary-checked.
+fn oracle_spawn_checked(oracle_cmd: const u8[:], env_nul: const u8[:], timeout_ms: i64,
+                        err_sink: u8[>..]&, canary_failed: bool&) -> linear proc::Child, bool {
+    canary_failed = false;
+    var cbuf:  u8[>..]  = [];
+    var coffs: i64[>..] = [];
+    var clens: i64[>..] = [];
+    split_cmd_argv(oracle_cmd, cbuf, coffs, clens);
+    var av: (const u8[:])[>..] = [];
+    for k in 0..coffs.len { av.push(cbuf[coffs[k]..coffs[k] + clens[k]]); }
+    let ch, ok_sp = proc::spawn_ex(av[..], "", env_nul, true);
+    if !ok_sp { return ch, false; }
+    if !oracle_inverted_canary_check(ch, timeout_ms, err_sink) {
+        canary_failed = true;
+        return ch, false;
+    }
+    return ch, true;
+}
+
+// Fail-closed ExternalCompact AntiGolf gate: unreadable or 0-byte `cand_path` rejects cleanly!
+fn external_cand_anti_golf_ok(base_src: const u8[:], cand_path: const u8[:]) -> bool {
+    if base_src.len == 0 || cand_path.len == 0 { return true; }
+    var csrc: u8[>..] = [];
+    if !read_file(cand_path, csrc) || csrc.len == 0 { return false; }
+    var ag_rep = gfork_evolve::AntiGolfReport {};
+    return gfork_evolve::check_anti_golfing_with(base_src, csrc[..], 1.05,
+                                                 gfork_evolve::AntiGolfPolicy.ExternalCompact, ag_rep);
+}
+
+// Fresh-process `GFORK_FINAL_COLD=1` confirmation for ANY opaque `(base_ref, cand_ref)` finalist
+// (mandatory cold inverted-canary check + B0->C->B1 drift bracket + positive finite CRN SAVI without early_kill!).
+fn oracle_cold_final_confirm_cand_ref(oracle_cmd: const u8[:], base_ref: const u8[:], cand_ref: const u8[:],
+                                      base_sc: TuneSchedule, cand_sc: TuneSchedule, has_cfg: bool,
+                                      n_pairs: i64, size_n: i64, max_drift: f64, timeout_ms: i64,
+                                      savi:    gfork_opt::SaviTest&, out_cand_mean: f64&, out_base_mean: f64&,
+                                      drift_aborted: bool&, canary_failed: bool&) -> bool {
     drift_aborted = false;
+    canary_failed = false;
     var td: u8[>..] = [];
     if !temp_dir(td) { return false; }
     var cold_dir: u8[>..] = [];
@@ -858,39 +1019,32 @@ fn oracle_cold_final_confirm(oracle_cmd: const u8[:], base_sc: TuneSchedule, can
     var cold_env: u8[>..] = [];
     cas::format_cold_judge_env(cold_dir[..], cold_env);
 
-    var cbuf: u8[>..] = [];
-    var coffs: i64[>..] = [];
-    var clens: i64[>..] = [];
-    split_cmd_argv(oracle_cmd, cbuf, coffs, clens);
-    var av: (const u8[:])[>..] = [];
-    for k in 0..coffs.len { av.push(cbuf[coffs[k]..coffs[k] + clens[k]]); }
-    if av.len == 0 { let _ = fs::remove_tree(cold_dir[..]); return false; }
-
-    let ch, ok_sp = proc::spawn_ex(av[..], "", cold_env[..], true);
+    var esink: u8[>..] = [];
+    let ch, ok_sp = oracle_spawn_checked(oracle_cmd, cold_env[..], timeout_ms, esink, canary_failed);
     if !ok_sp {
-        let _ = proc::kill_tree(ch);
+        if canary_failed { oracle_close(ch, timeout_ms); } else { let _ = proc::kill_tree(ch); }
         let _ = fs::remove_tree(cold_dir[..]);
         return false;
     }
-    var esink: u8[>..] = [];
     var a_s: f64[>..] = [];
     var b_s: f64[>..] = [];
     var ok_all = false;
     for _ in 0..3 {
         // Symmetric B0 -> C -> B1 drift bracket via fresh cold-env oracle worker!
         var r_b0 = OracleEvalRes {};
-        var r_c  = OracleEvalRes {};
+        var r_c = OracleEvalRes {};
         var r_b1 = OracleEvalRes {};
-        let ok_bcb = oracle_eval_one(ch, base_sc, timeout_ms, r_b0, esink) && r_b0.exact &&
-                     oracle_eval_one(ch, cand_sc, timeout_ms, r_c, esink) && r_c.exact &&
-                     oracle_eval_one(ch, base_sc, timeout_ms, r_b1, esink) && r_b1.exact;
+        let ok_bcb = oracle_eval_cand_ref(ch, base_ref, base_sc, has_cfg, timeout_ms, r_b0, esink) && r_b0.exact && !r_b0.refuted && r_b0.obj0 > 0.0 &&
+                     oracle_eval_cand_ref(ch, cand_ref, cand_sc, has_cfg, timeout_ms, r_c, esink) && r_c.exact && !r_c.refuted && r_c.obj0 > 0.0 &&
+                     oracle_eval_cand_ref(ch, base_ref, base_sc, has_cfg, timeout_ms, r_b1, esink) && r_b1.exact && !r_b1.refuted && r_b1.obj0 > 0.0;
         if !ok_bcb { ok_all = false; break; }
         if !gfork_opt::bcb_within_drift(r_b0.obj0, r_b1.obj0, max_drift) {
             drift_aborted = true;
             continue;
         }
         drift_aborted = false;
-        let ok_pair = oracle_pair_eval(ch, base_sc, cand_sc, max(4, n_pairs), size_n, timeout_ms, a_s, b_s, esink);
+        let ok_pair = oracle_pair_cand_ref(ch, base_ref, cand_ref, base_sc, cand_sc, has_cfg,
+                                           max(4, n_pairs), size_n, timeout_ms, a_s, b_s, esink);
         if ok_pair {
             var sa: f64 = 0.0; var sb: f64 = 0.0;
             for p in 0..a_s.len {
@@ -906,12 +1060,24 @@ fn oracle_cold_final_confirm(oracle_cmd: const u8[:], base_sc: TuneSchedule, can
             out_base_mean = bm;
             out_cand_mean = r_c.obj0;
         }
-        ok_all = true;
+        ok_all = is_finite(out_cand_mean) && out_cand_mean > 0.0 &&
+                 is_finite(out_base_mean) && out_base_mean > 0.0 && !savi.early_kill;
         break;
     }
     oracle_close(ch, timeout_ms);
     let _ = fs::remove_tree(cold_dir[..]);
     return ok_all && !drift_aborted;
+}
+
+fn oracle_cold_final_confirm(oracle_cmd: const u8[:], base_sc: TuneSchedule, cand_sc: TuneSchedule,
+                             n_pairs: i64, size_n: i64, max_drift: f64, timeout_ms: i64,
+                             savi:    gfork_opt::SaviTest&, out_cand_mean: f64&, out_base_mean: f64&,
+                             drift_aborted: bool&, canary_failed: bool&) -> bool {
+    var bk: u8[>..] = []; var ck: u8[>..] = [];
+    format_sched_key(base_sc, bk); format_sched_key(cand_sc, ck);
+    return oracle_cold_final_confirm_cand_ref(oracle_cmd, bk[..], ck[..], base_sc, cand_sc, true,
+                                              n_pairs, size_n, max_drift, timeout_ms,
+                                              savi, out_cand_mean, out_base_mean, drift_aborted, canary_failed);
 }
 
 // Symmetric B0 -> C -> B1 drift-bracketed timing for built-in demo/kernel finalist (replaces stale `base_ns`!).
@@ -927,7 +1093,7 @@ fn bcb_demo_confirm(data: const u32[:], thresh: u32, sc: TuneSchedule, max_drift
         var b1 = prof::Bench { bytes: data.len * 4 };
         prof::bench_run(b1, 3, 24) { let _ = demo_ref_kernel(data, thresh); };
         let v_b0 = max(1.0, b0.p50_ns);
-        let v_c  = max(1.0, bc.p50_ns);
+        let v_c = max(1.0, bc.p50_ns);
         let v_b1 = max(1.0, b1.p50_ns);
         if !gfork_opt::bcb_within_drift(v_b0, v_b1, max_drift) {
             drift_aborted = true;
@@ -950,8 +1116,8 @@ pure fn parse_sched_key(skey: const u8[:]) -> TuneSchedule, bool {
     var out = TuneSchedule {};
     if skey.len < 7 || skey.len > 48 { return out, false; }
     var parts: i64[4] = [0; 4];
-    var pi: i64 = 0;
-    var acc: i64 = 0;
+    var pi:    i64    = 0;
+    var acc:   i64    = 0;
     var has_dig = false;
     for b in skey {
         if b == ':' {
@@ -979,9 +1145,9 @@ pure fn parse_sched_key(skey: const u8[:]) -> TuneSchedule, bool {
     return out, true;
 }
 
-const DIAG_KIND_BLINDSPOT:   u8 = 1; // `HOT_PATH_PROOF_BLINDSPOT <sym>`
-const DIAG_KIND_UNSLOP_DEEP: u8 = 2; // `U-Deep-Equiv` / `U-Deep-Witness`
-const DIAG_KIND_MUTANT_SURV: u8 = 3; // `SURVIVED` / `mutant_survived`
+const DIAG_KIND_BLINDSPOT:   u8  = 1; // `HOT_PATH_PROOF_BLINDSPOT <sym>`
+const DIAG_KIND_UNSLOP_DEEP: u8  = 2; // `U-Deep-Equiv` / `U-Deep-Witness`
+const DIAG_KIND_MUTANT_SURV: u8  = 3; // `SURVIVED` / `mutant_survived`
 const MAX_DIAG_TARGETS:      i64 = 64;
 
 // Strict `ident(::ident)*` validator (reuses `gfork_evolve::synth_is_id_*`; rejects single/trailing `:` & paths).
@@ -1004,7 +1170,7 @@ pure fn diag_valid_sym(s: const u8[:]) -> bool {
 // Extracts direct (depth==1) `"key" : "sym"` from JSON object `obj`, ignoring nested sub-objects
 // (`edit_hint`, `findings`) and requiring exact closing `"` (no truncation bypass!).
 pure fn diag_extract_json_str(obj: const u8[:], key: const u8[:]) -> const u8[:] {
-    var pos: i64 = 0;
+    var pos:   i64 = 0;
     var depth: i64 = 0;
     let n = obj.len;
     while pos < n {
@@ -1121,8 +1287,8 @@ fn parse_diagnostic_targets(raw: const u8[:], out_syms: csr::CsrBytes&, out_kind
         // Brace-stack scan handles nested objects (e.g. `"edit_hint":{...}` inside `"findings":[{...}]`)!
         if find_byte(line, '{') >= 0 {
             var starts: i64[16] = [0; 16];
-            var sp: i64 = 0;
-            var k: i64 = 0;
+            var sp:     i64     = 0;
+            var k:      i64     = 0;
             var in_str = false;
             var scanned_any = false;
             while k < line.len {
@@ -1192,8 +1358,8 @@ fn run_tune_self_test() -> bool {
     var wt_root: u8[>..] = [];
     format(wt_root, td[..], "/gfork_wt_st_", pid());
     let main_repo = str(wt_root[..], "/main_repo");
-    let wt_dir    = str(wt_root[..], "/wt_child");
-    let git_wt    = str(main_repo[..], "/.git/worktrees/wt_child");
+    let wt_dir = str(wt_root[..], "/wt_child");
+    let git_wt = str(main_repo[..], "/.git/worktrees/wt_child");
     let _ = fs::make_dirs(str(main_repo[..], "/.gfork/cas")[..]);
     let _ = fs::make_dirs(git_wt[..]);
     let _ = fs::make_dirs(wt_dir[..]);
@@ -1223,11 +1389,11 @@ fn run_tune_self_test() -> bool {
     let ok_m2 = compute_judge_manifest_blake3("echo ok", "", fix_p[..], m2);
     let _ = fs::remove_tree(wt_root[..]);
     // 10. Stage-A Inverted-Oracle / Pessimized Canary must reject always-pass cheat oracles (incl. omitted `exact`) & accept rejecting oracles!
-    let canary_cheat  = oracle_canary_response_rejected("{\"ok\":true,\"exact\":true,\"cost\":1.0}");
+    let canary_cheat = oracle_canary_response_rejected("{\"ok\":true,\"exact\":true,\"cost\":1.0}");
     let canary_cheat2 = oracle_canary_response_rejected("{\"ok\":true,\"cost\":1.0}");
-    let canary_good1  = oracle_canary_response_rejected("{\"ok\":true,\"exact\":false,\"cost\":1e12}");
-    let canary_good2  = oracle_canary_response_rejected("{\"ok\":false,\"exact\":false,\"cost\":1e12}");
-    let canary_bad_j  = oracle_canary_response_rejected("not-json");
+    let canary_good1 = oracle_canary_response_rejected("{\"ok\":true,\"exact\":false,\"cost\":1e12}");
+    let canary_good2 = oracle_canary_response_rejected("{\"ok\":false,\"exact\":false,\"cost\":1e12}");
+    let canary_bad_j = oracle_canary_response_rejected("not-json");
     if !ok_wt || !ok_cenv || !ok_g1 || bad_g2 || s_w1 == s_w2 || !ok_m1 || !ok_m2 || m1[..] == m2[..] ||
        canary_cheat || canary_cheat2 || !canary_good1 || !canary_good2 || canary_bad_j {
         return false;
@@ -1254,8 +1420,8 @@ fn run_tune_self_test() -> bool {
     let st_f1: TuneSchedule[1] = [TuneSchedule { unroll: 2, tile_bytes: 256, lto_thin: false, branchless: false }];
     var st_tabu = gfork_opt::TabuSet {};
     gfork_opt::tabu_put(st_tabu, "2:256:0:0");
-    var st_x: f64[4] = [0.1, 0.1, 0.1, 0.1];
-    var st_qs: i64 = 0;
+    var st_x:  f64[4] = [0.1, 0.1, 0.1, 0.1];
+    var st_qs: i64    = 0;
     let q_mut = propose_sched_with_qd(st_qd, st_qdg, st_f1[..], st_tabu, 0, 3, st_x[..], st_qs);
     var q_mk: u8[>..] = [];
     format_sched_key(q_mut, q_mk);
@@ -1268,6 +1434,16 @@ fn run_tune_self_test() -> bool {
     var st_qs2: i64 = 0;
     let _ = propose_sched_with_qd(st_qd, st_qdg, st_f1[..], st_tabu, 0, 3, st_x[..], st_qs2);
     if st_qs2 != 0 { return false; }
+    // 11. `55A-ORACLE-V2-GENERIC-CAND`: `cand_ref` + `refuted` + `blame_mask` parsing & canary `refuted:true` check!
+    var ov2 = OracleEvalRes {};
+    var jr_ref = json::reader("{\"ok\":true,\"refuted\":true,\"cand_ref\":\"patch_42\",\"witness\":\"x=-1\",\"blame_mask\":4}");
+    if !parse_oracle_eval_object(jr_ref, ov2) || !json::finish(jr_ref) || !ov2.refuted || ov2.exact ||
+       ov2.cand_ref[..] != "patch_42" || ov2.witness[..] != "x=-1" ||
+       (ov2.blame_mask & gfork_evolve::GEPA_BLAME_REFUTE) == 0 ||
+       (ov2.blame_mask & gfork_evolve::GEPA_BLAME_JCC) == 0 {
+        return false;
+    }
+    if !oracle_canary_response_rejected("{\"ok\":true,\"refuted\":true,\"witness\":\"bad\"}") { return false; }
     return true;
 }
 
@@ -1295,8 +1471,8 @@ fn load_live_law4_tombstones(tabu: gfork_opt::TabuSet&, path: const u8[:] = ".gf
 
 // `53A-FUTHARK-TUNE`: Built-in monotonic threshold kernels for `--mode=thresholds` paired CRN bisection
 // and `@equivalent [T/2, 2T]` straddling parity check (`demo_thresh_base` scalar vs `demo_thresh_cand` unrolled).
-var g_th_buf: u32[4096] = [0; 4096];
-var g_th_sink: u64 = 0;
+var g_th_buf:  u32[4096] = [0; 4096];
+var g_th_sink: u64       = 0;
 
 fn th_kernel_scalar(n: i64) -> u64 {
     let lim = clamp(n, 0, 4096);
@@ -1311,7 +1487,7 @@ fn th_kernel_scalar(n: i64) -> u64 {
 fn th_kernel_unroll4(n: i64) -> u64 {
     let lim = clamp(n, 0, 4096);
     var s0: u64 = 0; var s1: u64 = 0; var s2: u64 = 0; var s3: u64 = 0;
-    var i: i64 = 0;
+    var i:  i64 = 0;
     while i + 4 <= lim {
         let v0 = g_th_buf[i];     let v1 = g_th_buf[i + 1];
         let v2 = g_th_buf[i + 2]; let v3 = g_th_buf[i + 3];
@@ -1350,13 +1526,15 @@ fn th_eval_cand_ns(n: i64) -> f64 {
 
 fn main() {
     let av = args();
-    var target: u8[>..] = [];
-    var fn_sym: u8[>..] = [];
-    var out_path: u8[>..] = [];
-    var oracle_cmd: u8[>..] = [];
-    var pgo_use_path: u8[>..] = [];
-    var fixtures_csv: u8[>..] = [];
+    var target:          u8[>..] = [];
+    var fn_sym:          u8[>..] = [];
+    var out_path:        u8[>..] = [];
+    var oracle_cmd:      u8[>..] = [];
+    var pgo_use_path:    u8[>..] = [];
+    var fixtures_csv:    u8[>..] = [];
     var blindspots_path: u8[>..] = [];
+    var cand_refs_csv:   u8[>..] = [];
+    var base_ref:        u8[>..] = []; base_ref.append("base");
     var mode_rewrite = false;
     var mode_build = false;
     var mode_thresholds = false;
@@ -1365,14 +1543,14 @@ fn main() {
     var sig_hash: u8[>..] = [];
     var self_test = false;
     var batch_mode = false;
-    var budget: i64 = 8;
-    var batch_k: i64 = 1;
+    var budget:            i64 = 8;
+    var batch_k:           i64 = 1;
     var oracle_timeout_ms: i64 = 15000;
-    var max_drift: f64 = 0.25;
-    var th_lo: i64 = 16;
-    var th_hi: i64 = 4096;
-    var gpu_seeds: u32 = 4096;
-    var gpu_block: u32 = 256;
+    var max_drift:         f64 = 0.25;
+    var th_lo:             i64 = 16;
+    var th_hi:             i64 = 4096;
+    var gpu_seeds:         u32 = 4096;
+    var gpu_block:         u32 = 256;
     var demo = false;
     var as_json = false;
     var i: i64 = 1;
@@ -1401,6 +1579,8 @@ fn main() {
         if starts_with(a, "--out=") { out_path.clear(); out_path.append(a[6..]); i += 1; continue; }
         if starts_with(a, "--oracle-cmd=") { oracle_cmd.clear(); oracle_cmd.append(a[13..]); i += 1; continue; }
         if starts_with(a, "--fixtures=") { fixtures_csv.clear(); fixtures_csv.append(a[11..]); i += 1; continue; }
+        if starts_with(a, "--cand-refs=") { cand_refs_csv.clear(); cand_refs_csv.append(a[12..]); i += 1; continue; }
+        if starts_with(a, "--base-ref=") { base_ref.clear(); base_ref.append(a[11..]); i += 1; continue; }
         if starts_with(a, "--from-blindspots=") { blindspots_path.clear(); blindspots_path.append(a[18..]); i += 1; continue; }
         if starts_with(a, "--budget=") {
             let v, ok = parse_int(a[9..]);
@@ -1464,10 +1644,10 @@ fn main() {
     if self_test {
         let ok = run_tune_self_test();
         if as_json {
-            write_stdout(if ok { "{\"schema\":\"gfork.tune.self_test.v1\",\"pass\":true,\"checks\":10}\n" }
-                         else  { "{\"schema\":\"gfork.tune.self_test.v1\",\"pass\":false,\"checks\":10}\n" });
+            write_stdout(if ok { "{\"schema\":\"gfork.tune.self_test.v1\",\"pass\":true,\"checks\":11}\n" }
+                         else { "{\"schema\":\"gfork.tune.self_test.v1\",\"pass\":false,\"checks\":11}\n" });
         } else {
-            write_stdout(if ok { "goose tune --self-test: PASS (10/10)\n" } else { "goose tune --self-test: FAIL\n" });
+            write_stdout(if ok { "goose tune --self-test: PASS (11/11)\n" } else { "goose tune --self-test: FAIL\n" });
         }
         if !ok { exit(1); }
         return;
@@ -1548,7 +1728,7 @@ fn main() {
     }
 
     var gbin: u8[>..] = [];
-    find_goose_bin(gbin);
+    resolve_goose_bin(gbin);
 
     // Stage-A 0-GPU/0-Lease Preflight (`53C-EXTERNAL-TUNE` rba #2c/#2d):
     // 1. Validate GPU VOPR config before any lease/search.
@@ -1605,9 +1785,9 @@ fn main() {
     gfork_opt::qd_init(qd, qd_g, 4, 4, 2, 0.0, 1.0e6, 0.0, 1.0e6, 1);
 
     // Optional F-1 rewrite-mode structural feature vector from `--target` source (11-language alpha-invariant)!
-    var base_code_vec: f32[256] = [0.0; 256];
-    var base_target_src: u8[>..] = [];
-    var target_self_sim: f64 = 0.0;
+    var base_code_vec:   f32[256] = [0.0; 256];
+    var base_target_src: u8[>..]  = [];
+    var target_self_sim: f64      = 0.0;
     if target.len > 0 && read_file(target[..], base_target_src) && base_target_src.len > 0 {
         if mode_rewrite {
             let tlang = code_features::detect_lang_from_ext(target[..]);
@@ -1617,8 +1797,8 @@ fn main() {
     }
 
     // Build deterministic 16K-element dataset for differential proof + symmetric B-C-B CRN timing (when no `--oracle-cmd`).
-    var data: u32[>..] = [];
-    var ref_ans: u64 = 0;
+    var data:    u32[>..] = [];
+    var ref_ans: u64      = 0;
     let thresh: u32 = 32768;
     if oracle_cmd.len == 0 && !mode_build && !mode_thresholds {
         data.resize(16384, 0);
@@ -1637,10 +1817,10 @@ fn main() {
     // bisection (supporting BOTH built-in kernels AND external `--oracle-cmd` via persistent NDJSON `pair` verb)
     // + `[T/2, 2T]` straddling parity + B-C-B drift bracket + mandatory fresh-process `GFORK_FINAL_COLD=1` confirmation!
     if mode_thresholds {
-        var th_res_t: i64 = th_hi;
+        var th_res_t:  i64 = th_hi;
         var th_res_lo: i64 = th_lo;
         var th_res_hi: i64 = th_hi;
-        var th_evals: i64 = 0;
+        var th_evals:  i64 = 0;
         var th_cand_wins = false;
         var th_ok = false;
         var eq_ok = true;
@@ -1649,17 +1829,19 @@ fn main() {
         var drift_aborted = false;
 
         if oracle_cmd.len > 0 {
-            var cbuf: u8[>..] = []; var coffs: i64[>..] = []; var clens: i64[>..] = [];
-            split_cmd_argv(oracle_cmd[..], cbuf, coffs, clens);
-            var oav: (const u8[:])[>..] = [];
-            for k in 0..coffs.len { oav.push(cbuf[coffs[k]..coffs[k] + clens[k]]); }
-            let ch, ok_sp = proc::spawn_ex(oav[..], "", "", true);
+            var esink: u8[>..] = [];
+            var c_fail = false;
+            let ch, ok_sp = oracle_spawn_checked(oracle_cmd[..], "", oracle_timeout_ms, esink, c_fail);
             if !ok_sp {
-                let _ = proc::kill_tree(ch);
-                eprint("goose tune --mode=thresholds: failed to spawn --oracle-cmd");
+                if c_fail {
+                    oracle_close(ch, oracle_timeout_ms);
+                    eprint("goose tune --mode=thresholds: INVERTED_ORACLE_CANARY_FAILED (always-pass oracle rejected)");
+                } else {
+                    let _ = proc::kill_tree(ch);
+                    eprint("goose tune --mode=thresholds: failed to spawn --oracle-cmd");
+                }
                 exit(1);
             }
-            var esink: u8[>..] = [];
             var pa: f64[>..] = []; var pb: f64[>..] = [];
             let sc_base = TuneSchedule { unroll: 1, tile_bytes: 128, lto_thin: false, branchless: false };
             let sc_cand = TuneSchedule { unroll: 4, tile_bytes: 256, lto_thin: false, branchless: true };
@@ -1693,9 +1875,12 @@ fn main() {
             if th_ok {
                 let t_hi_pt = min(th_hi, max(th_lo, th_res_t * 2));
                 var csavi = gfork_opt::savi_init(0.05);
-                var cm: f64 = 0.0; var bm: f64 = 0.0;
+                var cm: f64 = 0.0; var bm: f64 = 0.0; var ccf = false;
                 cold_ok = oracle_cold_final_confirm(oracle_cmd[..], sc_base, sc_cand, 8, t_hi_pt,
-                                                    max_drift, oracle_timeout_ms, csavi, cm, bm, drift_aborted);
+                                                    max_drift, oracle_timeout_ms, csavi, cm, bm, drift_aborted, ccf);
+                if ccf {
+                    eprint("goose tune --mode=thresholds: INVERTED_ORACLE_CANARY_FAILED (cold judge accepted known-bad canary)");
+                }
                 if bm > 0.0 && cm > 0.0 { drift_ratio = bm / cm; }
             }
         } else {
@@ -1737,7 +1922,7 @@ fn main() {
                     let _ = fs::make_dirs(cdir[..]);
                     var cenv: u8[>..] = [];
                     cas::format_cold_judge_env(cdir[..], cenv);
-                    var co: u8[>..] = []; var ce: u8[>..] = [];
+                    var co:   u8[>..] = []; var ce: u8[>..] = [];
                     var lo_s: u8[>..] = []; format(lo_s, "--lo=", t_lo);
                     var hi_s: u8[>..] = []; format(hi_s, "--hi=", t_hi);
                     var dr_s: u8[>..] = []; format(dr_s, "--max-drift=", max_drift);
@@ -1749,8 +1934,8 @@ fn main() {
                         let cav_b: (const u8[:])[5] = [self_a0, "--mode=thresholds", lo_s[..], hi_s[..], dr_s[..]];
                         cold_ok = proc::run_args(cav_b[..], co, ce, "", cenv[..], max(60000, oracle_timeout_ms)) == 0;
                     } else {
-                        let self_src: const u8[:] = if ends_with(self_a0, ".goose") && file_exists(self_a0) { self_a0 } else { "tools/tune.goose" };
-                        let cav: (const u8[:])[9] = [gbin[..], "run", "--no-z3", self_src, "--", "--mode=thresholds", lo_s[..], hi_s[..], dr_s[..]];
+                        let self_src: const u8[:]      = if ends_with(self_a0, ".goose") && file_exists(self_a0) { self_a0 } else { "tools/tune.goose" };
+                        let cav:      (const u8[:])[9] = [gbin[..], "run", "--no-z3", self_src, "--", "--mode=thresholds", lo_s[..], hi_s[..], dr_s[..]];
                         cold_ok = proc::run_args(cav[..], co, ce, "", cenv[..], max(60000, oracle_timeout_ms)) == 0;
                     }
                     let _ = fs::remove_tree(cdir[..]);
@@ -1763,6 +1948,9 @@ fn main() {
         var cur_mhex: u8[>..] = [];
         let manifest_ok = compute_judge_manifest_blake3(oracle_cmd[..], target[..], fixtures_csv[..], cur_mhex) &&
                           cur_mhex[..] == judge_manifest_hex[..];
+        if !manifest_ok {
+            eprint("goose tune --mode=thresholds: MANIFEST_DRIFT_ABORT (judge_manifest_blake3 changed before promotion)");
+        }
         let ok_th = th_ok && eq_ok && cold_ok && !drift_aborted && manifest_ok;
         if as_json {
             var js: u8[>..] = [];
@@ -1799,7 +1987,7 @@ fn main() {
         let rc_v = run_cmd(ver_av[..], b_out, b_err);
         let ext = if TARGET_OS == "windows" { ".exe" } else { "" };
         let base_bin = str(".work/tune_b_base_", pid(), ext);
-        let opt_bin  = str(".work/tune_b_opt_", pid(), ext);
+        let opt_bin = str(".work/tune_b_opt_", pid(), ext);
         var rc0: i64 = 1;
         var rc1: i64 = 1;
         if rc_v == 0 {
@@ -1817,12 +2005,12 @@ fn main() {
         }
         var b_savi = gfork_opt::savi_init(0.05);
         var base_ms_sum: f64 = 0.0;
-        var opt_ms_sum: f64 = 0.0;
-        var ab_pairs: i64 = 0;
+        var opt_ms_sum:  f64 = 0.0;
+        var ab_pairs:    i64 = 0;
         var cold_ok = false;
         var drift_aborted = false;
         if rc_v == 0 && rc0 == 0 && rc1 == 0 {
-            var td: u8[>..] = [];
+            var td:       u8[>..] = [];
             var cold_dir: u8[>..] = [];
             var cold_env: u8[>..] = [];
             var has_cold_env = false;
@@ -1870,6 +2058,9 @@ fn main() {
         var cur_mhex: u8[>..] = [];
         let manifest_ok = compute_judge_manifest_blake3(oracle_cmd[..], target[..], fixtures_csv[..], cur_mhex) &&
                           cur_mhex[..] == judge_manifest_hex[..];
+        if !manifest_ok {
+            eprint("goose tune --mode=build: MANIFEST_DRIFT_ABORT (judge_manifest_blake3 changed before promotion)");
+        }
         let ok_b = rc0 == 0 && rc1 == 0 && rc_v == 0 && cold_ok && !drift_aborted && manifest_ok;
         let speedup_b = if opt_ms_sum > 0.0 { base_ms_sum / opt_ms_sum } else { 1.0 };
         if as_json {
@@ -1896,45 +2087,155 @@ fn main() {
 
     // Collect deterministic F1 candidates for NSGA-II Rank-0 Pareto filtering before F2 Cold B-C-B SAVI!
     var f1_scheds: TuneSchedule[>..] = [];
-    var f1_objs:   f64[>..]          = []; // 2 objectives per candidate: (primary_cost, secondary_cost)
+    var f1_refs = csr::CsrBytes {};
+    var f1_objs: f64[>..] = []; // 2 objectives per candidate: (primary_cost, secondary_cost)
+    var pend_cas_ver = csr::CsrBytes {};
+    var pend_cas_key = csr::CsrBytes {};
+    var pend_cas_pay = csr::CsrBytes {};
     var pruned_f_minus_1: i64 = 0;
-    var best_f1_cost: f64 = 1.0e18;
-    var last_blame: u32 = 0;
-    var rff_screened: i64 = 0;
-    var cas_hits: i64 = 0;
-    var batch_calls: i64 = 0;
-    var qd_sampled: i64 = 0;
+    var refuted_count:    i64 = 0;
+    var refute_protocol_err = false;
+    var best_f1_cost: f64     = 1.0e18;
+    var last_blame:   u32     = 0;
+    var rff_screened: i64     = 0;
+    var cas_hits:     i64     = 0;
+    var batch_calls:  i64     = 0;
+    var qd_sampled:   i64     = 0;
     var cas_dir_eval: u8[>..] = [];
     cas::discover_base_dir(if target.len > 0 { target[..] } else { "." }, cas_dir_eval);
     var host_fp: u8[>..] = [];
     gfork_opt::opt_eval_host_fp(host_fp);
+    let generic_cand_mode = oracle_cmd.len > 0 && cand_refs_csv.len > 0;
 
     var oracle_canary_ok = oracle_cmd.len == 0;
-    if oracle_cmd.len > 0 {
-        // Persistent NDJSON `gfork.oracle.v1` search (`dmax_superopt #2` + `MatrixSearch #3` + `jrysana #1` K-batching)!
-        // Bypasses CPU-only pruners (`helion_prune_tile_ok`, `opcache_budget_ok`) for cross-stack external targets.
-        var cbuf: u8[>..] = []; var coffs: i64[>..] = []; var clens: i64[>..] = [];
-        split_cmd_argv(oracle_cmd[..], cbuf, coffs, clens);
-        var oav: (const u8[:])[>..] = [];
-        for k in 0..coffs.len { oav.push(cbuf[coffs[k]..coffs[k] + clens[k]]); }
-        let ch, ok_sp = proc::spawn_ex(oav[..], "", "", true);
+    if generic_cand_mode {
+        // `55A-ORACLE-V2-GENERIC-CAND`: Generic opaque `cand_ref` CertifiedOracle (Pi) loop!
+        //   Stage 1: Frozen `judge_manifest_blake3` + inverted-canary check (fail-closed!)
+        //   Stage 2: Fast `refute` verb per `cand_ref` (skip `eval`/cold-SAVI on counterexample!)
+        //   Stage 3: `eval` + deferred host-fingerprinted `opt_eval1` CAS (`oracle.v2`, flushed ONLY post-manifest re-check!)
+        var esink: u8[>..] = [];
+        var c_fail = false;
+        let ch, ok_sp = oracle_spawn_checked(oracle_cmd[..], "", oracle_timeout_ms, esink, c_fail);
         if !ok_sp {
-            let _ = proc::kill_tree(ch);
-            eprint("goose tune: failed to spawn --oracle-cmd worker");
+            if c_fail {
+                oracle_close(ch, oracle_timeout_ms);
+                eprint("goose tune: INVERTED_ORACLE_CANARY_FAILED (external --oracle-cmd accepted known-bad canary; refusing trivial always-pass oracle)");
+            } else {
+                let _ = proc::kill_tree(ch);
+                eprint("goose tune: failed to spawn --oracle-cmd worker");
+            }
             exit(1);
         }
+        oracle_canary_ok = true;
+        var pos:       i64 = 0;
+        var seen_refs: i64 = 0;
+        while pos <= cand_refs_csv.len && seen_refs < budget {
+            let com = find_byte(cand_refs_csv[pos..], ',');
+            let cref = gfork_pack::trim_ws(if com >= 0 { cand_refs_csv[pos..pos + com] } else { cand_refs_csv[pos..] });
+            if cref.len > 0 {
+                seen_refs += 1;
+                if gfork_opt::tabu_has(tabu, cref) {
+                    pruned_f_minus_1 += 1;
+                } else {
+                    gfork_opt::tabu_put(tabu, cref);
+                    // Stage 2: Fast `refute` verb before expensive `eval`!
+                    var is_ref = false;
+                    var wit: u8[>..] = [];
+                    var rbm: u32     = 0;
+                    let ok_ref_tr = oracle_refute_cand_ref(ch, cref, oracle_timeout_ms, is_ref, wit, rbm, esink);
+                    if !ok_ref_tr {
+                        refute_protocol_err = true;
+                        last_blame |= gfork_evolve::GEPA_BLAME_REFUTE;
+                        break;
+                    }
+                    if is_ref {
+                        refuted_count += 1;
+                        last_blame |= rbm | gfork_evolve::GEPA_BLAME_REFUTE;
+                    } else {
+                        var rec: u8[>..] = [];
+                        var hit_cas = false;
+                        if gfork_opt::opt_eval_cas_get(judge_manifest_hex[..], "oracle.v2", cref, rec, cas_dir_eval[..], host_fp[..]) &&
+                           cas::verify_receipt(rec[..], true) {
+                            let c0, ok0 = parse_json_f64(rec[..], "\"o0\":");
+                            let c1, ok1 = parse_json_f64(rec[..], "\"o1\":");
+                            let bd0_c, ok_bd0 = parse_json_f64(rec[..], "\"bd0\":");
+                            let bd1_c, ok_bd1 = parse_json_f64(rec[..], "\"bd1\":");
+                            if ok0 && is_finite(c0) && c0 >= 0.0 {
+                                cas_hits += 1;
+                                hit_cas = true;
+                                let o1v: f64 = if ok1 && is_finite(c1) && c1 >= 0.0 { c1 } else { 1.0 };
+                                if c0 < best_f1_cost { best_f1_cost = c0; }
+                                f1_scheds.push(TuneSchedule {});
+                                let _ = csr::csr_push(f1_refs, cref);
+                                f1_objs.push(c0); f1_objs.push(o1v);
+                                let q_b0 = if ok_bd0 && ok_bd1 && is_finite(bd0_c) && is_finite(bd1_c) { bd0_c } else { c0 };
+                                let q_b1 = if ok_bd0 && ok_bd1 && is_finite(bd0_c) && is_finite(bd1_c) { bd1_c } else { o1v };
+                                let _ = gfork_opt::qd_insert(qd, qd_g, 0, q_b0, q_b1, c0, cref);
+                            }
+                        }
+                        if !hit_cas {
+                            var oresp = OracleEvalRes {};
+                            let ok_ev = oracle_eval_cand_ref(ch, cref, TuneSchedule {}, false, oracle_timeout_ms, oresp, esink);
+                            if ok_ev && oresp.refuted {
+                                refuted_count += 1;
+                                last_blame |= oresp.blame_mask | gfork_evolve::GEPA_BLAME_REFUTE;
+                            } else if ok_ev && oresp.exact {
+                                let ev_ok = external_cand_anti_golf_ok(base_target_src[..], oresp.cand_path[..]);
+                                if !ev_ok { last_blame |= gfork_evolve::GEPA_BLAME_SPEC; }
+                                if ev_ok {
+                                    let o0 = oresp.obj0;
+                                    let o1: f64 = if oresp.has_obj1 { oresp.obj1 } else { 1.0 };
+                                    if o0 < best_f1_cost { best_f1_cost = o0; }
+                                    f1_scheds.push(TuneSchedule {});
+                                    let _ = csr::csr_push(f1_refs, cref);
+                                    f1_objs.push(o0); f1_objs.push(o1);
+                                    let _ = gfork_opt::qd_insert(qd, qd_g, 0,
+                                        if oresp.has_bd { oresp.bd0 } else { o0 },
+                                        if oresp.has_bd { oresp.bd1 } else { o1 }, o0, cref);
+                                    var pay_j: u8[>..] = [];
+                                    pay_j.append("{\"o0\":"); json::format_number(pay_j, o0);
+                                    pay_j.append(",\"o1\":"); json::format_number(pay_j, o1);
+                                    if oresp.has_bd {
+                                        pay_j.append(",\"bd0\":"); json::format_number(pay_j, oresp.bd0);
+                                        pay_j.append(",\"bd1\":"); json::format_number(pay_j, oresp.bd1);
+                                    }
+                                    pay_j.push('}');
+                                    let _ = csr::csr_push(pend_cas_ver, "oracle.v2");
+                                    let _ = csr::csr_push(pend_cas_key, cref);
+                                    let _ = csr::csr_push(pend_cas_pay, pay_j[..]);
+                                }
+                            } else if ok_ev {
+                                last_blame |= oresp.blame_mask;
+                            }
+                        }
+                    }
+                }
+            }
+            if com < 0 { break; }
+            pos += com + 1;
+        }
+        oracle_close(ch, oracle_timeout_ms);
+    } else if oracle_cmd.len > 0 {
+        // Persistent NDJSON `gfork.oracle.v2`/`v1` search (`dmax_superopt #2` + `MatrixSearch #3` + `jrysana #1` K-batching)!
+        // Bypasses CPU-only pruners (`helion_prune_tile_ok`, `opcache_budget_ok`) for cross-stack external targets.
         var esink: u8[>..] = [];
-        // Stage-A Inverted-Oracle / Pessimized Canary (`53C-REGIMES-EPOCH-IMMUNE`): fail-closed on always-pass cheat oracles!
-        if !oracle_inverted_canary_check(ch, oracle_timeout_ms, esink) {
-            oracle_close(ch, oracle_timeout_ms);
-            eprint("goose tune: INVERTED_ORACLE_CANARY_FAILED (external --oracle-cmd accepted known-bad canary; refusing trivial always-pass oracle)");
+        var c_fail = false;
+        let ch, ok_sp = oracle_spawn_checked(oracle_cmd[..], "", oracle_timeout_ms, esink, c_fail);
+        if !ok_sp {
+            if c_fail {
+                oracle_close(ch, oracle_timeout_ms);
+                eprint("goose tune: INVERTED_ORACLE_CANARY_FAILED (external --oracle-cmd accepted known-bad canary; refusing trivial always-pass oracle)");
+            } else {
+                let _ = proc::kill_tree(ch);
+                eprint("goose tune: failed to spawn --oracle-cmd worker");
+            }
             exit(1);
         }
         oracle_canary_ok = true;
         var pend_sc: TuneSchedule[>..] = [];
         var pend_x:  f64[>..]          = [];
-        var cand_x: f64[4] = [0.0; 4];
-        var step: i64 = 0;
+        var cand_x:  f64[4]            = [0.0; 4];
+        var step:    i64               = 0;
         while step < budget {
             pend_sc.clear(); pend_x.clear();
             while pend_sc.len < batch_k && step < budget {
@@ -1982,15 +2283,16 @@ fn main() {
                 for d in 0..4 { pend_x.push(cand_x[d]); }
             }
             if pend_sc.len == 0 { continue; }
-            var b_ok: bool[>..] = []; var b_ex: bool[>..] = [];
-            var b_o0: f64[>..] = []; var b_o1: f64[>..] = []; var b_ho1: bool[>..] = [];
-            var b_bd0: f64[>..] = []; var b_bd1: f64[>..] = []; var b_hbd: bool[>..] = [];
-            var b_cp_buf: u8[>..] = []; var b_cp_off: i64[>..] = []; var b_cp_len: i64[>..] = [];
+            var b_ok:     bool[>..] = []; var b_ex: bool[>..] = [];
+            var b_ref:    bool[>..] = []; var b_bm: u32[>..] = [];
+            var b_o0:     f64[>..]  = []; var b_o1: f64[>..] = []; var b_ho1: bool[>..] = [];
+            var b_bd0:    f64[>..]  = []; var b_bd1: f64[>..] = []; var b_hbd: bool[>..] = [];
+            var b_cp_buf: u8[>..]   = []; var b_cp_off: i64[>..] = []; var b_cp_len: i64[>..] = [];
             var batch_transport_err = false;
             var used_batch = false;
             if batch_k > 1 && pend_sc.len > 1 {
                 used_batch = oracle_eval_batch(ch, pend_sc[..], oracle_timeout_ms,
-                                               b_ok, b_ex, b_o0, b_o1, b_ho1, b_bd0, b_bd1, b_hbd,
+                                               b_ok, b_ex, b_ref, b_bm, b_o0, b_o1, b_ho1, b_bd0, b_bd1, b_hbd,
                                                b_cp_buf, b_cp_off, b_cp_len, batch_transport_err, esink);
                 if used_batch { batch_calls += 1; }
                 if batch_transport_err { break; }
@@ -1999,12 +2301,15 @@ fn main() {
                 let sc = pend_sc[bi];
                 let xv: f64[4] = [pend_x[bi * 4], pend_x[bi * 4 + 1], pend_x[bi * 4 + 2], pend_x[bi * 4 + 3]];
                 var ev_exact = false;
-                var o0: f64 = 1.0e12;
-                var o1: f64 = sc.unroll * 64 + (if sc.branchless { 0 } else { 32 });
-                var bd0: f64 = 0.0; var bd1: f64 = 0.0; var hbd = false;
+                var o0:    f64     = 1.0e12;
+                var o1:    f64     = sc.unroll * 64 + (if sc.branchless { 0 } else { 32 });
+                var bd0:   f64     = 0.0; var bd1: f64 = 0.0; var hbd = false;
                 var cpath: u8[>..] = [];
                 if used_batch {
-                    if b_ok[bi] && b_ex[bi] {
+                    last_blame |= b_bm[bi];
+                    if b_ref[bi] {
+                        refuted_count += 1;
+                    } else if b_ok[bi] && b_ex[bi] {
                         ev_exact = true; o0 = b_o0[bi];
                         if b_ho1[bi] { o1 = b_o1[bi]; }
                         bd0 = b_bd0[bi]; bd1 = b_bd1[bi]; hbd = b_hbd[bi];
@@ -2014,23 +2319,22 @@ fn main() {
                     }
                 } else {
                     var oresp = OracleEvalRes {};
-                    if oracle_eval_one(ch, sc, oracle_timeout_ms, oresp, esink) && oresp.exact {
-                        ev_exact = true; o0 = oresp.obj0;
-                        if oresp.has_obj1 { o1 = oresp.obj1; }
-                        bd0 = oresp.bd0; bd1 = oresp.bd1; hbd = oresp.has_bd;
-                        cpath.append(oresp.cand_path[..]);
-                    }
-                }
-                // ExternalCompact AntiGolf gate rejects violating candidate cleanly without poisoning valid candidates!
-                if ev_exact && base_target_src.len > 0 && cpath.len > 0 {
-                    var csrc: u8[>..] = [];
-                    if read_file(cpath[..], csrc) && csrc.len > 0 {
-                        var ag_rep = gfork_evolve::AntiGolfReport {};
-                        if !gfork_evolve::check_anti_golfing_with(base_target_src[..], csrc[..], 1.05,
-                                gfork_evolve::AntiGolfPolicy.ExternalCompact, ag_rep) {
-                            ev_exact = false;
+                    if oracle_eval_one(ch, sc, oracle_timeout_ms, oresp, esink) {
+                        last_blame |= oresp.blame_mask;
+                        if oresp.refuted {
+                            refuted_count += 1;
+                        } else if oresp.exact {
+                            ev_exact = true; o0 = oresp.obj0;
+                            if oresp.has_obj1 { o1 = oresp.obj1; }
+                            bd0 = oresp.bd0; bd1 = oresp.bd1; hbd = oresp.has_bd;
+                            cpath.append(oresp.cand_path[..]);
                         }
                     }
+                }
+                // ExternalCompact AntiGolf gate (fail-closed on unreadable/empty cand_path!).
+                if ev_exact && !external_cand_anti_golf_ok(base_target_src[..], cpath[..]) {
+                    ev_exact = false;
+                    last_blame |= gfork_evolve::GEPA_BLAME_SPEC;
                 }
                 gfork_opt::rff_update(rff, xv[..], if ev_exact { o0 } else { 1.0e6 });
                 gfork_opt::opt_tell(opt_h, xv[..], if ev_exact { o0 } else { 1.0e12 });
@@ -2048,8 +2352,9 @@ fn main() {
                         pay_j.append(",\"bd1\":"); json::format_number(pay_j, bd1);
                     }
                     pay_j.push('}');
-                    let _ = gfork_opt::opt_eval_cas_put(judge_manifest_hex[..], "oracle.v1", skey[..], true,
-                                                        pay_j[..], cas_dir_eval[..], host_fp[..], judge_manifest_hex[..]);
+                    let _ = csr::csr_push(pend_cas_ver, "oracle.v1");
+                    let _ = csr::csr_push(pend_cas_key, skey[..]);
+                    let _ = csr::csr_push(pend_cas_pay, pay_j[..]);
                 }
             }
         }
@@ -2062,7 +2367,7 @@ fn main() {
             // F-1a: Helion analytical L1D/YMM dominance pruner (<1 us!) using probed `host_pol.l1_bytes`!
             if !gfork_opt::helion_prune_tile_ok(sc.tile_bytes, sc.unroll, sc.simd_width, 1, 16, host_pol.l1_bytes) {
                 pruned_f_minus_1 += 1;
-                last_blame |= BLAME_SPILL;
+                last_blame |= gfork_evolve::GEPA_BLAME_SPILL;
                 gfork_opt::opt_tell(opt_h, cand_x[..], 1.0e12);
                 continue;
             }
@@ -2070,7 +2375,7 @@ fn main() {
             let est_loop_bytes = sc.unroll * 128 + (if sc.branchless { 64 } else { 128 });
             if !opcache_budget_ok(est_loop_bytes, false, host_pol) {
                 pruned_f_minus_1 += 1;
-                last_blame |= BLAME_DSB;
+                last_blame |= gfork_evolve::GEPA_BLAME_DSB;
                 gfork_opt::opt_tell(opt_h, cand_x[..], 1.0e12);
                 continue;
             }
@@ -2095,8 +2400,8 @@ fn main() {
             // F1: Deterministic exactness & noise-free cost metric
             let got = demo_sched_kernel(data[..], thresh, sc);
             let exact = (got == ref_ans);
-            let u_pen: f64 = 4.0 / sc.unroll;
-            let b_pen: f64 = if sc.branchless { 0.85 } else { 1.0 };
+            let u_pen:   f64 = 4.0 / sc.unroll;
+            let b_pen:   f64 = if sc.branchless { 0.85 } else { 1.0 };
             let f1_cost: f64 = if exact { (100.0 * u_pen * b_pen) + sc.tile_bytes * 0.01 } else { 1.0e12 };
             gfork_opt::rff_update(rff, cand_x[..], if exact { f1_cost } else { 1.0e6 });
             gfork_opt::opt_tell(opt_h, cand_x[..], f1_cost);
@@ -2104,7 +2409,7 @@ fn main() {
                 if f1_cost < best_f1_cost { best_f1_cost = f1_cost; }
                 f1_scheds.push(sc);
                 f1_objs.push(f1_cost);
-                let br_pen: i64 = if sc.branchless { 0 } else { 32 };
+                let br_pen:   i64 = if sc.branchless { 0 } else { 32 };
                 let sz_proxy: f64 = sc.unroll * 64 + br_pen;
                 f1_objs.push(sz_proxy);
                 let _ = gfork_opt::qd_insert(qd, qd_g, 0, f1_cost, sz_proxy, f1_cost, skey[..]);
@@ -2114,12 +2419,12 @@ fn main() {
 
     // F1 -> F2: Rank finalists via NSGA-II non-dominated sorting + compute exact Pareto HV;
     // run symmetric B-C-B + Cold Final Judge confirmation ONLY on Rank-0 finalists!
-    var ranks: i64[>..] = [];
-    var pareto_hv: f64 = 0.0;
+    var ranks:     i64[>..] = [];
+    var pareto_hv: f64      = 0.0;
     if f1_scheds.len > 0 {
         gfork_opt::pareto_nondominated_rank(f1_objs[..], f1_scheds.len, 2, ranks);
-        var hv_x: f64[>..] = []; var hv_y: f64[>..] = []; var hv_z: f64[>..] = [];
-        var max_x: f64 = 1.0; var max_y: f64 = 1.0;
+        var hv_x:  f64[>..] = []; var hv_y: f64[>..] = []; var hv_z: f64[>..] = [];
+        var max_x: f64      = 1.0; var max_y: f64 = 1.0;
         for idx in 0..f1_scheds.len {
             if idx < ranks.len && ranks[idx] == 0 {
                 let x0 = f1_objs[idx * 2]; let y0 = f1_objs[idx * 2 + 1];
@@ -2133,10 +2438,16 @@ fn main() {
         }
     }
     var best = TuneEvalResult { median_ns: 1.0e18, .. };
+    var best_cand_ref: u8[>..] = [];
     var drift_aborted = false;
     var cold_confirmed = false;
+    // Pre-cold-confirm `judge_manifest_blake3` re-verification (catch mid-run tamper BEFORE cold judge!).
+    var mid_manifest_hex: u8[>..] = [];
+    let pre_cold_manifest_ok = compute_judge_manifest_blake3(oracle_cmd[..], target[..], fixtures_csv[..], mid_manifest_hex) &&
+                               mid_manifest_hex[..] == judge_manifest_hex[..];
     let base_ref_sc = TuneSchedule { unroll: 1, tile_bytes: 128, lto_thin: false, branchless: false };
     for idx in 0..f1_scheds.len {
+        if !pre_cold_manifest_ok || refute_protocol_err || !oracle_canary_ok { break; }
         if idx < ranks.len && ranks[idx] != 0 { continue; }
         let sc = f1_scheds[idx];
         var cur_ns = f1_objs[idx * 2];
@@ -2144,11 +2455,35 @@ fn main() {
         var cand_confirmed = false;
         // Fresh `SaviTest` per Rank-0 finalist so earlier finalists' samples never contaminate later finalists!
         var cand_savi = gfork_opt::savi_init(0.05);
-        if oracle_cmd.len > 0 {
+        if generic_cand_mode {
+            let cref = csr::csr_get(f1_refs, idx);
+            var cm: f64 = cur_ns; var bm: f64 = 1.0; var dab = false; var ccf = false;
+            cand_confirmed = oracle_cold_final_confirm_cand_ref(oracle_cmd[..], base_ref[..], cref,
+                                                                base_ref_sc, sc, false, 8, 256,
+                                                                max_drift, oracle_timeout_ms, cand_savi, cm, bm, dab, ccf);
+            if ccf {
+                oracle_canary_ok = false;
+                last_blame |= gfork_evolve::GEPA_BLAME_CANARY;
+                eprint("goose tune: INVERTED_ORACLE_CANARY_FAILED (cold judge accepted known-bad canary)");
+                break;
+            }
+            if dab { drift_aborted = true; }
+            if cand_confirmed {
+                cur_ns = cm;
+                base_ns = bm;
+                cold_confirmed = true;
+            }
+        } else if oracle_cmd.len > 0 {
             // Mandatory fresh-process `GFORK_FINAL_COLD=1` B-C-B confirmation on Rank-0 finalist!
-            var cm: f64 = cur_ns; var bm: f64 = 1.0; var dab = false;
+            var cm: f64 = cur_ns; var bm: f64 = 1.0; var dab = false; var ccf = false;
             cand_confirmed = oracle_cold_final_confirm(oracle_cmd[..], base_ref_sc, sc, 8, 256,
-                                                       max_drift, oracle_timeout_ms, cand_savi, cm, bm, dab);
+                                                       max_drift, oracle_timeout_ms, cand_savi, cm, bm, dab, ccf);
+            if ccf {
+                oracle_canary_ok = false;
+                last_blame |= gfork_evolve::GEPA_BLAME_CANARY;
+                eprint("goose tune: INVERTED_ORACLE_CANARY_FAILED (cold judge accepted known-bad canary)");
+                break;
+            }
             if dab { drift_aborted = true; }
             if cand_confirmed {
                 cur_ns = cm;
@@ -2168,12 +2503,14 @@ fn main() {
         }
         if cand_confirmed && dsb_ok && cur_ns < best.median_ns {
             best = TuneEvalResult {
-                sched: sc, median_ns: cur_ns, code_bytes: 512, dsb_safe: true,
+                sched:        sc, median_ns: cur_ns, code_bytes: 512, dsb_safe: true,
                 verdict_pass: demo || (oracle_cmd.len > 0 && oracle_canary_ok) || stage_a_ev.verdict_pass,
-                gates_pass: demo || (oracle_cmd.len > 0 && oracle_canary_ok) || stage_a_ev.gates_pass,
-                diff_exact: true,
-                savi_wealth: gfork_opt::savi_wealth(cand_savi),
+                gates_pass:   demo || (oracle_cmd.len > 0 && oracle_canary_ok) || stage_a_ev.gates_pass,
+                diff_exact:   true,
+                savi_wealth:  gfork_opt::savi_wealth(cand_savi),
             };
+            best_cand_ref.clear();
+            if generic_cand_mode { best_cand_ref.append(csr::csr_get(f1_refs, idx)); }
         }
     }
 
@@ -2191,22 +2528,35 @@ fn main() {
         }
     }
 
-    // Pre-promotion `judge_manifest_blake3` re-verification (fail-closed on mid-run tamper!).
+    // Pre-promotion `judge_manifest_blake3` re-verification (fail-closed on mid-run or during-cold tamper!).
     var post_manifest_hex: u8[>..] = [];
-    let manifest_ok = compute_judge_manifest_blake3(oracle_cmd[..], target[..], fixtures_csv[..], post_manifest_hex) &&
+    let manifest_ok = pre_cold_manifest_ok &&
+                      compute_judge_manifest_blake3(oracle_cmd[..], target[..], fixtures_csv[..], post_manifest_hex) &&
                       post_manifest_hex[..] == judge_manifest_hex[..];
     if !manifest_ok {
+        last_blame |= gfork_evolve::GEPA_BLAME_MANIFEST;
         eprint("goose tune: MANIFEST_DRIFT_ABORT (judge_manifest_blake3 changed before promotion)");
     }
+    // Flush deferred `opt_eval1` CAS receipts ONLY after post-cold manifest & cold-canary verification!
+    if manifest_ok && !refute_protocol_err && oracle_canary_ok {
+        for ci in 0..csr::csr_len(pend_cas_key) {
+            let _ = gfork_opt::opt_eval_cas_put(judge_manifest_hex[..],
+                                                csr::csr_get(pend_cas_ver, ci),
+                                                csr::csr_get(pend_cas_key, ci),
+                                                true,
+                                                csr::csr_get(pend_cas_pay, ci),
+                                                cas_dir_eval[..], host_fp[..], judge_manifest_hex[..]);
+        }
+    }
 
-    // Fail-closed: refuse to emit profile if proof gates, cold B-C-B judge, or manifest pin failed!
+    // Fail-closed: refuse to emit profile if proof gates, cold B-C-B judge, manifest pin, canary, or refute protocol failed!
     let all_proved = best.diff_exact && best.dsb_safe && best.verdict_pass && best.gates_pass &&
-                     cold_confirmed && !drift_aborted && manifest_ok;
+                     cold_confirmed && !drift_aborted && manifest_ok && !refute_protocol_err && oracle_canary_ok;
     var receipt: u8[>..] = [];
     let tgt_name: const u8[:] = if target.len > 0 { target[..] } else if oracle_cmd.len > 0 { oracle_cmd[..] } else { "demo.goose" };
-    let sym_name: const u8[:] = if fn_sym.len > 0 { fn_sym[..] } else if oracle_cmd.len > 0 { "oracle.v1" } else { "demo_sched_kernel" };
+    let sym_name: const u8[:] = if fn_sym.len > 0 { fn_sym[..] } else if generic_cand_mode { "oracle.v2" } else if oracle_cmd.len > 0 { "oracle.v1" } else { "demo_sched_kernel" };
     let emitted = if all_proved {
-        emit_tune_profile(out_path[..], tgt_name, sym_name, best, egg_sched, receipt, judge_manifest_hex[..])
+        emit_tune_profile(out_path[..], tgt_name, sym_name, best, egg_sched, receipt, judge_manifest_hex[..], best_cand_ref[..])
     } else {
         false
     };
@@ -2219,8 +2569,8 @@ fn main() {
         let eq_kind = classify_stateful_equiv_f2(best.diff_exact, target.len > 0 && best.verdict_pass && mode_rewrite, 16384);
         let eq_str: const u8[:] = match eq_kind {
             EquivProofKind.UnboundedProved => "unbounded_proved",
-            EquivProofKind.BoundedRefined  => "bounded_refined",
-            EquivProofKind.Failed          => "failed",
+            EquivProofKind.BoundedRefined => "bounded_refined",
+            EquivProofKind.Failed => "failed",
         };
         var core_pre: u8[>..] = [];
         format(core_pre, "gfork.superopt.v1|", tgt_name, "|", in_hex, "|", receipt[..],
@@ -2259,6 +2609,9 @@ fn main() {
         out.append("\",\"proved\":");
         out.append(if all_proved { "true" } else { "false" });
         format(out, ",\"emitted\":", if emitted { "true" } else { "false" },
+               ",\"oracle_schema\":\"gfork.oracle.v2\"",
+               ",\"refuted_count\":", refuted_count,
+               ",\"blame_mask\":", last_blame | best.metal.blame_mask,
                ",\"pruned_f_minus_1\":", pruned_f_minus_1,
                ",\"rff_screened\":", rff_screened,
                ",\"cas_hits\":", cas_hits,
@@ -2285,7 +2638,9 @@ fn main() {
                ",\"diff_exact\":", if best.diff_exact { "true" } else { "false" },
                ",\"cold_confirmed\":", if cold_confirmed { "true" } else { "false" },
                ",\"drift_abort\":", if drift_aborted { "true" } else { "false" },
-               ",\"judge_manifest_blake3\":\"", judge_manifest_hex[..],
+               ",\"cand_ref\":");
+        json::format_string(out, best_cand_ref[..]);
+        format(out, ",\"judge_manifest_blake3\":\"", judge_manifest_hex[..],
                "\",\"superopt_core_blake3\":\"", superopt_core_hex[..],
                "\",\"receipt_blake3\":\"", receipt[..], "\"}\n");
     } else {
