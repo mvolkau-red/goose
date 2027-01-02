@@ -1367,9 +1367,21 @@ fn read_delta_shared(page: const SharedPage<u8>&, out: u8[>..]&) -> DecodedDelta
 
 pure fn is_crdt_base_name(s: const u8[:]) -> bool {
     return s == "GCounter" || s == "PNCounter" || s == "LWWReg" || s == "MVReg" ||
-           s == "AWSet" || s == "EWFlag" || s == "DWFlag" || s == "AWMap" ||
-           s == "AWMapKV" || s == "DotKernel" || s == "DotEntry" || s == "DotContext";
+           s == "AWSet" || s == "PacAwSet" || s == "EWFlag" || s == "DWFlag" ||
+           s == "AWMap" || s == "AWMapKV" || s == "DotKernel" || s == "DotEntry" ||
+           s == "DotContext";
 }
+
+pure fn is_non_monotone_crdt_name(s: const u8[:]) -> bool {
+    return s == "PNCounter" || s == "LWWReg" || s == "MVReg" || s == "AWSet" ||
+           s == "PacAwSet" || s == "EWFlag" || s == "DWFlag" || s == "AWMap" ||
+           s == "AWMapKV" || s == "DotKernel";
+}
+
+const TY_MATCH_ALL_CRDT:        i64 = 0;
+const TY_MATCH_NON_MONO_ONLY:   i64 = 1;
+const TY_MATCH_NON_MONO_ESCROW: i64 = 2;
+const TY_MATCH_LIST_ONLY:       i64 = 3;
 
 pure fn is_strong_invariant_note(nm: const u8[:]) -> bool {
     let s = ct_short_name(nm);
@@ -1381,10 +1393,10 @@ pure fn is_ident_char(c: u8) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
-// Scans EVERY qualified identifier token inside `ty` (catching arrays `T[4]`, dynamic `T[>..]`,
-// slices `T[:]`, refs `T&`, generic args `Opt<T>`, and multi-segment namespaces `a::b::T`!)
-// and returns true if any token is a CRDT base type OR matches `tainted_names` in `owner`'s namespace.
-fn ty_contains_tainted(owner: const u8[:], ty: const u8[:], tainted_names: const (const u8[:])[:]) -> bool {
+// Unified qualified-identifier scanner over `ty` (catching arrays `T[4]`, dynamic `T[>..]`,
+// slices `T[:]`, refs `T&`, generic args `Opt<T>`, and multi-segment namespaces `a::b::T`!).
+fn ty_contains_match(owner: const u8[:], ty: const u8[:],
+                     tainted_names: const (const u8[:])[:], mode: i64) -> bool {
     var i: i64 = 0;
     while i < ty.len {
         let c = ty[i];
@@ -1401,7 +1413,12 @@ fn ty_contains_tainted(owner: const u8[:], ty: const u8[:], tainted_names: const
             }
             let tok = ty[start..i];
             let short = ct_short_name(tok);
-            if is_crdt_base_name(short) { return true; }
+            if mode == TY_MATCH_ALL_CRDT && is_crdt_base_name(short) { return true; }
+            if (mode == TY_MATCH_NON_MONO_ONLY || mode == TY_MATCH_NON_MONO_ESCROW) &&
+               is_non_monotone_crdt_name(short) {
+                return true;
+            }
+            if mode == TY_MATCH_NON_MONO_ESCROW && short == "EscrowCounter" { return true; }
             for tn in tainted_names {
                 if ct_same_ns_match(owner, tn, tok) { return true; }
             }
@@ -1410,6 +1427,10 @@ fn ty_contains_tainted(owner: const u8[:], ty: const u8[:], tainted_names: const
         }
     }
     return false;
+}
+
+fn ty_contains_tainted(owner: const u8[:], ty: const u8[:], tainted_names: const (const u8[:])[:]) -> bool {
+    return ty_contains_match(owner, ty, tainted_names, TY_MATCH_ALL_CRDT);
 }
 
 pure fn find_last_dot(s: const u8[:]) -> i64 {
@@ -1440,25 +1461,7 @@ fn forbid_crdt_on_strong_invariants() {
 
     // Fixed-point taint propagation across aliases, structs, and enum variants (`Enum.Variant` -> `Enum`).
     var tainted: (const u8[:])[>..] = [];
-    var changed = true;
-    while changed {
-        changed = false;
-        for a in aliases {
-            let anm = decl_str(pool, a.name);
-            let atgt = decl_str(pool, a.target);
-            if ty_contains_tainted(anm, atgt, tainted[..]) {
-                if push_unique_name(tainted, anm) { changed = true; }
-            }
-        }
-        for f in fields {
-            let own = decl_str(pool, f.owner);
-            let dot = find_byte(own, '.');
-            let base_own = if dot >= 0 { own[..dot] } else { own };
-            let fty = decl_str(pool, f.ty);
-            if !ty_contains_tainted(base_own, fty, tainted[..]) { continue; }
-            if push_unique_name(tainted, base_own) { changed = true; }
-        }
-    }
+    propagate_type_taint(pool, aliases, fields, TY_MATCH_ALL_CRDT, tainted);
 
     var banned: bool[>..] = [];
     banned.resize(structs.len, false);
@@ -1634,4 +1637,229 @@ pure fn escrow_invariant_ok(ec: const EscrowCounter&) -> bool {
         if escrow_local_rights(ec, r) < 0 { return false; }
     }
     return true;
+}
+
+// ============================================================================
+// 6. Stage 54B (`54B-OPT-CBF-CALM`): Static CALM Monotonicity & Escrow Auto-Classifier
+// ============================================================================
+// Fail-closed algebraic classifier separating:
+//   - `CALM_TIER_MONOTONE`   (2): purely monotone/inflationary ops -> 0 coordination RTTs (CALM Theorem!)
+//   - `CALM_TIER_ESCROW`     (1): monotone + bounded non-negative subtraction -> `EscrowCounter` rights!
+//   - `CALM_TIER_STRONG_VSR` (0): ANY non-monotone op (`Delete`/`Overwrite`/`Reset`/`NegatedRead`/
+//                                 `UniqueCheck`/`ThresholdBranch`/`ExternalEffect`), empty ops, or
+//                                 strong invariant -> REQUIRES VSR consensus (NEVER elide!)
+
+const CALM_TIER_STRONG_VSR: i64 = 0;
+const CALM_TIER_ESCROW:     i64 = 1;
+const CALM_TIER_MONOTONE:   i64 = 2;
+
+enum CalmOpKind {
+    // Strictly associative, commutative, idempotent, inflationary join-semilattice ops (CALM-safe!):
+    AddOnly,
+    JoinMerge,
+    MaxMonotone,
+    // Bounded non-negative rights (EscrowCounter-eligible, NOT coordination-free raw CALM!):
+    EscrowGrant,
+    EscrowConsume,
+    EscrowTransfer,
+    // Non-monotone / coordination-requiring (STRICTLY FORBIDS CALM and Escrow -> StrongVSR!):
+    Delete,
+    Overwrite,
+    Reset,
+    NegatedRead,
+    UniqueCheck,
+    ThresholdBranch,
+    ExternalEffect,
+}
+
+struct CalmOpReport {
+    tier:            i64        = CALM_TIER_STRONG_VSR,
+    calm_safe:       bool       = false,
+    escrow_eligible: bool       = false,
+    has_strong_inv:  bool       = false,
+    reject_idx:      i64        = -1,
+    reject_op:       CalmOpKind = CalmOpKind.ExternalEffect,
+    proof_digest:    u8[32]     = [0; 32],
+}
+
+pure fn calm_op_tag_byte(op: CalmOpKind) -> u8 {
+    return match op {
+        .AddOnly         => 1,
+        .JoinMerge       => 2,
+        .MaxMonotone     => 3,
+        .EscrowGrant     => 4,
+        .EscrowConsume   => 5,
+        .EscrowTransfer  => 6,
+        .Delete          => 7,
+        .Overwrite       => 8,
+        .Reset           => 9,
+        .NegatedRead     => 10,
+        .UniqueCheck     => 11,
+        .ThresholdBranch => 12,
+        .ExternalEffect  => 13,
+    };
+}
+
+pure fn calm_op_is_monotone(op: CalmOpKind) -> bool {
+    // Strictly associative, commutative, idempotent, inflationary join-semilattice ops!
+    // Note: `EscrowGrant` (`+= amount`) is NOT idempotent under raw retry -> classified under Escrow!
+    return op == CalmOpKind.AddOnly || op == CalmOpKind.JoinMerge || op == CalmOpKind.MaxMonotone;
+}
+
+pure fn calm_op_is_escrow(op: CalmOpKind) -> bool {
+    return op == CalmOpKind.EscrowGrant || op == CalmOpKind.EscrowConsume || op == CalmOpKind.EscrowTransfer;
+}
+
+// Fail-closed static CALM & EscrowCounter classifier over a concrete step's operation list.
+// NEVER approves CALM if `ops.len == 0`, `has_strong_inv == true`, or ANY op is non-monotone!
+fn calm_classify_ops(ops: const CalmOpKind[:], has_strong_inv: bool = false,
+                     op_tag: const u8[:] = "") -> CalmOpReport {
+    var rep = CalmOpReport { has_strong_inv: has_strong_inv, .. };
+    if ops.len == 0 || has_strong_inv {
+        return rep;
+    }
+    var uses_escrow = false;
+    for i in 0..ops.len {
+        let op = ops[i];
+        if calm_op_is_monotone(op) {
+            continue;
+        }
+        if calm_op_is_escrow(op) {
+            uses_escrow = true;
+            continue;
+        }
+        // Any non-monotone op (Delete, Overwrite, Reset, NegatedRead, UniqueCheck, ThresholdBranch, ExternalEffect):
+        // immediately fail closed to StrongVSR with exact first offending op index!
+        rep.tier = CALM_TIER_STRONG_VSR;
+        rep.calm_safe = false;
+        rep.escrow_eligible = false;
+        rep.reject_idx = i;
+        rep.reject_op = op;
+        return rep;
+    }
+    var buf: u8[>..] = [];
+    buf.append("gfork.calm.static.v1|");
+    if uses_escrow {
+        rep.tier = CALM_TIER_ESCROW;
+        rep.calm_safe = false;
+        rep.escrow_eligible = true;
+        buf.append("ESCROW|");
+    } else {
+        rep.tier = CALM_TIER_MONOTONE;
+        rep.calm_safe = true;
+        rep.escrow_eligible = false;
+        buf.append("MONOTONE|");
+    }
+    binary::write_u32le(buf, op_tag.len as! u32);
+    if op_tag.len > 0 { buf.append(op_tag); }
+    buf.push('|');
+    for op in ops { buf.push(calm_op_tag_byte(op)); }
+    rep.proof_digest = blake3::hash(buf[..]);
+    return rep;
+}
+
+fn propagate_type_taint(pool: const u8[:], aliases: const DeclAlias[:],
+                        fields: const DeclField[:], mode: i64,
+                        tainted: (const u8[:])[>..]&) {
+    var changed = true;
+    while changed {
+        changed = false;
+        for a in aliases {
+            let anm = decl_str(pool, a.name);
+            let atgt = decl_str(pool, a.target);
+            if ty_contains_match(anm, atgt, tainted[..], mode) {
+                if push_unique_name(tainted, anm) { changed = true; }
+            }
+        }
+        for f in fields {
+            let own = decl_str(pool, f.owner);
+            let dot = find_byte(own, '.');
+            let base_own = if dot >= 0 { own[..dot] } else { own };
+            let fty = decl_str(pool, f.ty);
+            if !ty_contains_match(base_own, fty, tainted[..], mode) { continue; }
+            if push_unique_name(tainted, base_own) { changed = true; }
+        }
+    }
+}
+
+// Compile-time `#check #run gfork_crdt::verify_calm_annotated_structs()` verifier:
+// Checks every struct annotated with `#calm` / `#calm_monotone` (or `#calm_escrow`) and fails compilation if:
+//   1. It is attached to a non-struct target (enum/field) — fail closed instead of silently ignoring!
+//   2. It directly OR transitively has a `sealed invariant` or strong-invariant note (struct- or field-level!).
+//   3. It transitively embeds any non-monotone CRDT (`PNCounter`, `LWWReg`, `MVReg`, `AWSet`, `PacAwSet`,
+//      `EWFlag`, `DWFlag`, `AWMap`, `DotKernel`), or `EscrowCounter` on `#calm`/`#calm_monotone`.
+fn verify_calm_annotated_structs() {
+    let pool = decl_pool();
+    let structs = decl_structs();
+    let fields = decl_fields();
+    let aliases = decl_aliases();
+    let clauses = decl_clauses();
+    let notes = decl_notes();
+
+    var nm_tainted: (const u8[:])[>..] = [];
+    propagate_type_taint(pool, aliases, fields, TY_MATCH_NON_MONO_ONLY, nm_tainted);
+
+    var mono_tainted: (const u8[:])[>..] = [];
+    propagate_type_taint(pool, aliases, fields, TY_MATCH_NON_MONO_ESCROW, mono_tainted);
+
+    // Seed strong-invariant taint from `sealed struct ... invariant` AND struct-/field-level strong notes,
+    // then propagate transitively across aliases, wrapper structs, generics, and enum variants!
+    var strong_tainted: (const u8[:])[>..] = [];
+    for c in clauses {
+        if c.ensures == CLAUSE_INVARIANT && c.fn_ < 0 {
+            let si = -c.fn_ - 1;
+            if si >= 0 && si < structs.len {
+                let _ = push_unique_name(strong_tainted, decl_str(pool, structs[si].name));
+            }
+        }
+    }
+    for n in notes {
+        if !is_strong_invariant_note(decl_str(pool, n.name)) { continue; }
+        let ow = decl_str(pool, n.owner);
+        let dot = find_byte(ow, '.');
+        let base_ow = if dot >= 0 { ow[..dot] } else { ow };
+        let _ = push_unique_name(strong_tainted, base_ow);
+    }
+    propagate_type_taint(pool, aliases, fields, TY_MATCH_LIST_ONLY, strong_tainted);
+
+    for n in notes {
+        let nm = ct_short_name(decl_str(pool, n.name));
+        let is_calm = nm == "calm" || nm == "calm_monotone";
+        let is_esc = nm == "calm_escrow";
+        if !is_calm && !is_esc { continue; }
+        let ow = decl_str(pool, n.owner);
+        var matched_si: i64 = -1;
+        for si in 0..structs.len {
+            if decl_str(pool, structs[si].name) == ow { matched_si = si; break; }
+        }
+        if matched_si < 0 {
+            check_error(decl_str(pool, n.file), n.line,
+                        str("CALM annotation `#", nm, "` on `", ow, "` must target a struct"));
+            continue;
+        }
+        var is_strong = false;
+        for st in strong_tainted {
+            if st == ow { is_strong = true; break; }
+        }
+        if is_strong {
+            check_error(decl_str(pool, structs[matched_si].file), structs[matched_si].line,
+                        str("CALM annotation `#", nm, "` is forbidden on strong-invariant struct `", ow,
+                            "` (use VSR consensus!)"));
+        }
+        let mode = if is_esc { TY_MATCH_NON_MONO_ONLY } else { TY_MATCH_NON_MONO_ESCROW };
+        for f in fields {
+            if decl_str(pool, f.owner) != ow { continue; }
+            let fty = decl_str(pool, f.ty);
+            let bad_crdt = if is_esc {
+                ty_contains_match(ow, fty, nm_tainted[..], mode)
+            } else {
+                ty_contains_match(ow, fty, mono_tainted[..], mode)
+            };
+            if bad_crdt {
+                check_error(decl_str(pool, f.file), f.line,
+                            str("non-monotone field `", decl_str(pool, f.name), ": ", fty,
+                                "` violates `#", nm, "` on struct `", ow, "`"));
+            }
+        }
+    }
 }

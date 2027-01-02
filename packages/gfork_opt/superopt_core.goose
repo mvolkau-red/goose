@@ -15,8 +15,21 @@ namespace gfork_opt;
 import std, math, csr, blake3, cas, prof, gpu_vopr;
 
 // ============================================================================
-// 1. Variable-Length ID-Indexed QD Archive (`QdArchive` + `csr::CsrBytes` + Islands)
+// 1. Shared POD `FrontierSlot` (`55A` Alignment) & Variable-Length `QdArchive`
 // ============================================================================
+
+// Canonical POD slot shared across `QdArchive`, `MapElites`, and `vopr_multiverse`
+// (`lesson_guardrail_inversion_omega_sigma_pi_lambda`: prepares 55A 4-to-1 frontier collapse!).
+struct FrontierSlot {
+    gid:      i64 = -1,
+    fitness:  f64 = 1e30,
+    visits:   i64 = 0,
+    depth:    i64 = 0,
+    seed:     u64 = 0,
+    cell_key: u64 = 0,
+    prev_pc:  u32 = 0,
+    swarm:    u64 = 0xFFFFFFFFFFFFFFFF,
+}
 
 root struct QdArchive {
     n_islands:   i64      = 4,
@@ -147,54 +160,222 @@ pure fn qd_filled_niches(q: const QdArchive&) -> i64 {
 }
 
 // ============================================================================
-// 2. NSGA-II Non-Dominated Ranking, Crowding Distance & Exact 3D Hypervolume
+// 2. O(N log N) NSGA-II Non-Dominated Ranking, Crowding Distance & Exact 3D HV
 // ============================================================================
 
+pure fn pareto_lex_lt(objs: const f64[:], m: i64, a: i64, b: i64) -> bool {
+    let ba = a * m;
+    let bb = b * m;
+    for d in 0..m {
+        let va = objs[ba + d];
+        let vb = objs[bb + d];
+        if va < vb { return true; }
+        if va > vb { return false; }
+    }
+    return a < b;
+}
+
+pure fn pareto_pts_eq(objs: const f64[:], m: i64, a: i64, b: i64) -> bool {
+    let ba = a * m;
+    let bb = b * m;
+    for d in 0..m {
+        if objs[ba + d] != objs[bb + d] { return false; }
+    }
+    return true;
+}
+
 // Computes NSGA-II Pareto front rank (`0` = non-dominated front) for `n` points with `m` minimization objectives.
-// `objs` has layout `objs[i * m + j]`.
+// `objs` has layout `objs[i * m + j]`. Fails closed (empty `ranks_out`) on invalid dimensions or NaN/Inf.
+// Stage 54B (`54B-OPT-CBF-CALM`): True O(N log N) Kung/Jensen-Fortin front assignment for `m <= 2`
+// and lexicographic binary-searched per-front dominance for `m >= 3` (100% exact parity with O(N^2)!).
 fn pareto_nondominated_rank(objs: const f64[:], n: i64, m: i64, ranks_out: i64[>..]&) {
     ranks_out.clear();
-    if n <= 0 || m <= 0 || objs.len < n * m { return; }
+    if n <= 0 || m <= 0 || n > objs.len / m { return; }
+    for idx in 0..(n * m) {
+        if !is_finite(objs[idx]) { return; }
+    }
     ranks_out.resize(n, 0);
-    var rem: bool[>..] = [];
-    rem.resize(n, true);
-    var assigned: i64 = 0;
-    var cur_rank: i64 = 0;
-    while assigned < n {
-        var front: i64[>..] = [];
-        for i in 0..n {
-            if !rem[i] { continue; }
-            var dom = false;
-            for j in 0..n {
-                if i == j || !rem[j] { continue; }
-                var all_le = true;
-                var any_lt = false;
-                for d in 0..m {
-                    let vj = objs[j * m + d];
-                    let vi = objs[i * m + d];
-                    if vj > vi { all_le = false; break; }
-                    if vj < vi { any_lt = true; }
-                }
-                if all_le && any_lt { dom = true; break; }
+    if n == 1 { return; }
+
+    var ord: i64[>..] = [];
+    ord.resize(n, 0);
+    for i in 0..n { ord[i] = i; }
+    sort(ord[..]) { a, b => pareto_lex_lt(objs, m, a, b) };
+
+    if m == 1 {
+        var cur_rank: i64 = 0;
+        ranks_out[ord[0]] = 0;
+        for t in 1..n {
+            if objs[ord[t]] > objs[ord[t - 1]] { cur_rank += 1; }
+            ranks_out[ord[t]] = cur_rank;
+        }
+        return;
+    }
+
+    if m == 2 {
+        // Monotone non-decreasing `front_tail_y1[r]` = min y1 seen in front `r`.
+        // Binary search (`upper_bound`) assigns exact front rank in O(log N) per point!
+        var front_tail_y1: f64[>..] = [];
+        let i0 = ord[0];
+        ranks_out[i0] = 0;
+        front_tail_y1.push(objs[i0 * 2 + 1]);
+        var prev_i = i0;
+        var prev_r: i64 = 0;
+        for t in 1..n {
+            let i = ord[t];
+            let x = objs[i * 2];
+            let y = objs[i * 2 + 1];
+            if x == objs[prev_i * 2] && y == objs[prev_i * 2 + 1] {
+                ranks_out[i] = prev_r;
+                continue;
             }
-            if !dom { front.push(i); }
+            var lo: i64 = 0;
+            var hi: i64 = front_tail_y1.len;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if front_tail_y1[mid] <= y {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo == front_tail_y1.len {
+                front_tail_y1.push(y);
+            } else {
+                front_tail_y1[lo] = y;
+            }
+            ranks_out[i] = lo;
+            prev_i = i;
+            prev_r = lo;
         }
-        if front.len == 0 { break; }
-        for idx in front {
-            ranks_out[idx] = cur_rank;
-            rem[idx] = false;
-            assigned += 1;
+        return;
+    }
+
+    // General `m >= 3`: lexicographic order guarantees only earlier points can dominate `i`,
+    // and front dominance is monotone in front rank `r`, so binary search over intrusive front lists is exact!
+    var front_head: i32[>..] = [];
+    var next_pt: i32[>..] = [];
+    next_pt.resize(n, -1);
+    let i0 = ord[0];
+    ranks_out[i0] = 0;
+    front_head.push(i0 as! i32);
+    var prev_i = i0;
+    var prev_r: i64 = 0;
+    for t in 1..n {
+        let i = ord[t];
+        if pareto_pts_eq(objs, m, i, prev_i) {
+            ranks_out[i] = prev_r;
+            continue;
         }
-        cur_rank += 1;
+        let bi = i * m;
+        var lo: i64 = 0;
+        var hi: i64 = front_head.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            var dom = false;
+            var cur = front_head[mid];
+            while cur >= 0 {
+                let bj = cur * m;
+                var le_all = true;
+                for d in 1..m {
+                    if objs[bj + d] > objs[bi + d] { le_all = false; break; }
+                }
+                if le_all { dom = true; break; }
+                cur = next_pt[cur as i64];
+            }
+            if dom { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo == front_head.len {
+            front_head.push(i as! i32);
+        } else {
+            next_pt[i] = front_head[lo];
+            front_head[lo] = i as! i32;
+        }
+        ranks_out[i] = lo;
+        prev_i = i;
+        prev_r = lo;
+    }
+}
+
+// Extracts exact Front-0 (non-dominated) point indices in O(N log N) for `m <= 2` (fast filter for `m >= 3`).
+fn pareto_front_0(objs: const f64[:], n: i64, m: i64, front0_out: i64[>..]&) {
+    front0_out.clear();
+    if n <= 0 || m <= 0 || n > objs.len / m { return; }
+    for idx in 0..(n * m) {
+        if !is_finite(objs[idx]) { return; }
+    }
+    var ord: i64[>..] = [];
+    ord.resize(n, 0);
+    for i in 0..n { ord[i] = i; }
+    sort(ord[..]) { a, b => pareto_lex_lt(objs, m, a, b) };
+    if m == 1 {
+        let best = objs[ord[0]];
+        for t in 0..n {
+            if objs[ord[t]] == best { front0_out.push(ord[t]); } else { break; }
+        }
+        return;
+    }
+    if m == 2 {
+        let i0 = ord[0];
+        front0_out.push(i0);
+        var min_y = objs[i0 * 2 + 1];
+        var prev_i = i0;
+        for t in 1..n {
+            let i = ord[t];
+            let x = objs[i * 2];
+            let y = objs[i * 2 + 1];
+            if x == objs[prev_i * 2] && y == objs[prev_i * 2 + 1] {
+                front0_out.push(i);
+            } else if y < min_y {
+                min_y = y;
+                front0_out.push(i);
+                prev_i = i;
+            }
+        }
+        return;
+    }
+    let i0 = ord[0];
+    front0_out.push(i0);
+    var prev_i = i0;
+    for t in 1..n {
+        let i = ord[t];
+        if pareto_pts_eq(objs, m, i, prev_i) {
+            front0_out.push(i);
+            continue;
+        }
+        let bi = i * m;
+        var dom = false;
+        for j in front0_out {
+            let bj = j * m;
+            var le_all = true;
+            for d in 1..m {
+                if objs[bj + d] > objs[bi + d] { le_all = false; break; }
+            }
+            if le_all { dom = true; break; }
+        }
+        if !dom {
+            front0_out.push(i);
+            prev_i = i;
+        }
     }
 }
 
 // NSGA-II crowding distance for the subset of points `front_idx` over `m` minimization objectives.
-// Boundary points receive `1e18` so extreme Pareto anchors are always preserved.
+// Boundary points receive `1e18` so extreme Pareto anchors are always preserved (O(M * K log K)!).
+// Fails closed (empty `crowd_out`) on invalid dimensions, out-of-bounds `front_idx`, or NaN/Inf objectives.
 fn pareto_crowding_distance(objs: const f64[:], m: i64, front_idx: const i64[:], crowd_out: f64[>..]&) {
     crowd_out.clear();
     let k = front_idx.len;
-    if k <= 0 || m <= 0 { return; }
+    if k <= 0 || m <= 0 || objs.len < m { return; }
+    let max_pts = objs.len / m;
+    for i in 0..k {
+        let fi = front_idx[i];
+        if fi < 0 || fi >= max_pts { return; }
+        let base = fi * m;
+        for d in 0..m {
+            if !is_finite(objs[base + d]) { return; }
+        }
+    }
     crowd_out.resize(k, 0.0);
     if k <= 2 {
         for i in 0..k { crowd_out[i] = 1e18; }
@@ -204,23 +385,13 @@ fn pareto_crowding_distance(objs: const f64[:], m: i64, front_idx: const i64[:],
     ord.resize(k, 0);
     for d in 0..m {
         for i in 0..k { ord[i] = i; }
-        // Insertion sort local front positions by objective `d` ascending
-        for i in 1..k {
-            let key_pos = ord[i];
-            let key_val = objs[front_idx[key_pos] * m + d];
-            var j = i - 1;
-            while j >= 0 && objs[front_idx[ord[j]] * m + d] > key_val {
-                ord[j + 1] = ord[j];
-                j -= 1;
-            }
-            ord[j + 1] = key_pos;
-        }
+        sort(ord[..]) { a, b => objs[front_idx[a] * m + d] < objs[front_idx[b] * m + d] };
         crowd_out[ord[0]] = 1e18;
         crowd_out[ord[k - 1]] = 1e18;
         let v_lo = objs[front_idx[ord[0]] * m + d];
         let v_hi = objs[front_idx[ord[k - 1]] * m + d];
         let span = v_hi - v_lo;
-        if span <= 1e-15 { continue; }
+        if !is_finite(span) || span <= 1e-15 { continue; }
         for i in 1..(k - 1) {
             let p = ord[i];
             if crowd_out[p] >= 1e17 { continue; }
@@ -231,48 +402,177 @@ fn pareto_crowding_distance(objs: const f64[:], m: i64, front_idx: const i64[:],
     }
 }
 
+// Flat zero-recursion array-backed treap maintaining an exact 2D Pareto staircase ordered by `x` ascending
+// (and strictly decreasing `y`) for O(N log N) sweep-line exact 3D Hypervolume (`pareto_hv_3d`)!
+root struct HvStairTreap {
+    left:  i32[>..] = [],
+    right: i32[>..] = [],
+    prio:  u64[>..] = [],
+    x:     f64[>..] = [],
+    y:     f64[>..] = [],
+    root:  i32      = -1,
+    rng:   u64      = 0x54B3D00123456789,
+}
+
+fn hv_treap_init(t: HvStairTreap&) {
+    t.left.clear();
+    t.right.clear();
+    t.prio.clear();
+    t.x.clear();
+    t.y.clear();
+    // Pre-allocate 2 dummy sentinel slots (`0` = L-dummy, `1` = R-dummy) for iterative split/merge.
+    for _ in 0..2 {
+        t.left.push(-1);
+        t.right.push(-1);
+        t.prio.push(0);
+        t.x.push(0.0);
+        t.y.push(0.0);
+    }
+    t.root = -1;
+}
+
+fn hv_treap_new_node(t: HvStairTreap&, px: f64, py: f64) -> i32 {
+    let idx = t.x.len as! i32;
+    t.rng = gpu_vopr::mix64(t.rng + 1);
+    t.left.push(-1);
+    t.right.push(-1);
+    t.prio.push(t.rng);
+    t.x.push(px);
+    t.y.push(py);
+    return idx;
+}
+
+// Iterative treap split into `(L: all x < key_x, R: all x >= key_x)` preserving BST + heap invariants.
+fn hv_treap_split_lt(t: HvStairTreap&, cur_root: i32, key_x: f64) -> i32, i32 {
+    t.right[0] = -1;
+    t.left[1] = -1;
+    var l_tail: i32 = 0;
+    var r_tail: i32 = 1;
+    var cur = cur_root;
+    while cur >= 0 {
+        if t.x[cur as i64] < key_x {
+            t.right[l_tail as i64] = cur;
+            l_tail = cur;
+            cur = t.right[cur as i64];
+        } else {
+            t.left[r_tail as i64] = cur;
+            r_tail = cur;
+            cur = t.left[cur as i64];
+        }
+    }
+    t.right[l_tail as i64] = -1;
+    t.left[r_tail as i64] = -1;
+    return t.right[0], t.left[1];
+}
+
+// Iterative treap merge (`all keys in a < all keys in b`) preserving BST + heap invariants.
+fn hv_treap_merge(t: HvStairTreap&, a0: i32, b0: i32) -> i32 {
+    t.right[0] = -1;
+    var tail: i32 = 0;
+    var tail_right = true;
+    var a = a0;
+    var b = b0;
+    while a >= 0 && b >= 0 {
+        if t.prio[a as i64] >= t.prio[b as i64] {
+            if tail_right { t.right[tail as i64] = a; } else { t.left[tail as i64] = a; }
+            tail = a;
+            tail_right = true;
+            a = t.right[a as i64];
+        } else {
+            if tail_right { t.right[tail as i64] = b; } else { t.left[tail as i64] = b; }
+            tail = b;
+            tail_right = false;
+            b = t.left[b as i64];
+        }
+    }
+    let rem = if a >= 0 { a } else { b };
+    if tail_right { t.right[tail as i64] = rem; } else { t.left[tail as i64] = rem; }
+    return t.right[0];
+}
+
+pure fn hv_treap_max_node(t: const HvStairTreap&, r0: i32) -> i32 {
+    var cur = r0;
+    while cur >= 0 && t.right[cur as i64] >= 0 { cur = t.right[cur as i64]; }
+    return cur;
+}
+
+pure fn hv_treap_min_node(t: const HvStairTreap&, r0: i32) -> i32 {
+    var cur = r0;
+    while cur >= 0 && t.left[cur as i64] >= 0 { cur = t.left[cur as i64]; }
+    return cur;
+}
+
+fn hv_treap_pop_min(t: HvStairTreap&, r0: i32) -> i32, i32 {
+    if r0 < 0 { return -1, -1; }
+    if t.left[r0 as i64] < 0 { return r0, t.right[r0 as i64]; }
+    var parent = r0;
+    var cur = t.left[r0 as i64];
+    while t.left[cur as i64] >= 0 {
+        parent = cur;
+        cur = t.left[cur as i64];
+    }
+    t.left[parent as i64] = t.right[cur as i64];
+    return cur, r0;
+}
+
 // Exact 3D Pareto Hypervolume for minimization over `(y0, y1, y2)` bounded by reference `(r0, r1, r2)`.
-// Uses z-slice sweeping into exact 2D `pareto_hv_2d` (0 Monte-Carlo noise, O(N^2 log N)!).
+// Stage 54B (`54B-OPT-CBF-CALM`): O(N log N) sweep-line with incremental 2D staircase treap (0 Monte-Carlo noise!).
 fn pareto_hv_3d(y0: const f64[:], y1: const f64[:], y2: const f64[:],
                 r0: f64, r1: f64, r2: f64) -> f64 {
     let n = min(y0.len, min(y1.len, y2.len));
-    if n <= 0 { return 0.0; }
-    var zs: f64[>..] = [];
+    if n <= 0 || !is_finite(r0) || !is_finite(r1) || !is_finite(r2) { return 0.0; }
+    var ord: i64[>..] = [];
     for i in 0..n {
         if is_finite(y0[i]) && is_finite(y1[i]) && is_finite(y2[i]) &&
            y0[i] < r0 && y1[i] < r1 && y2[i] < r2 {
-            zs.push(y2[i]);
+            ord.push(i);
         }
     }
-    if zs.len == 0 { return 0.0; }
-    zs.push(r2);
-    for i in 1..zs.len {
-        let key = zs[i];
-        var j = i - 1;
-        while j >= 0 && zs[j] > key {
-            zs[j + 1] = zs[j];
-            j -= 1;
-        }
-        zs[j + 1] = key;
-    }
+    let k = ord.len;
+    if k == 0 { return 0.0; }
+    sort(ord[..]) { a, b => y2[a] < y2[b] };
+
+    var tr = HvStairTreap {};
+    hv_treap_init(tr);
+    var area_2d: f64 = 0.0;
     var hv: f64 = 0.0;
-    var ax: f64[>..] = [];
-    var ay: f64[>..] = [];
-    for k in 0..(zs.len - 1) {
-        let z_lo = zs[k];
-        let z_hi = zs[k + 1];
-        let dz = z_hi - z_lo;
-        if dz <= 1e-15 { continue; }
-        ax.clear();
-        ay.clear();
-        for i in 0..n {
-            if y0[i] < r0 && y1[i] < r1 && y2[i] <= z_lo + 1e-15 {
-                ax.push(y0[i]);
-                ay.push(y1[i]);
+
+    for s in 0..k {
+        let idx = ord[s];
+        let px = y0[idx];
+        let py = y1[idx];
+
+        let lt, rt0 = hv_treap_split_lt(tr, tr.root, px);
+        let prev = hv_treap_max_node(tr, lt);
+        var rt = rt0;
+        let first_r = hv_treap_min_node(tr, rt);
+        let dom_by_prev = prev >= 0 && tr.y[prev as i64] <= py;
+        let dom_by_same = first_r >= 0 && tr.x[first_r as i64] == px && tr.y[first_r as i64] <= py;
+        if dom_by_prev || dom_by_same {
+            tr.root = hv_treap_merge(tr, lt, rt);
+        } else {
+            var cur_x = px;
+            var cur_y = if prev >= 0 { tr.y[prev as i64] } else { r1 };
+            var mn = first_r;
+            while mn >= 0 && tr.y[mn as i64] >= py {
+                let popped, next_rt = hv_treap_pop_min(tr, rt);
+                rt = next_rt;
+                area_2d += (tr.x[popped as i64] - cur_x) * (cur_y - py);
+                cur_x = tr.x[popped as i64];
+                cur_y = tr.y[popped as i64];
+                mn = hv_treap_min_node(tr, rt);
             }
+            let stop_x = if mn >= 0 { tr.x[mn as i64] } else { r0 };
+            area_2d += (stop_x - cur_x) * (cur_y - py);
+            let nd = hv_treap_new_node(tr, px, py);
+            tr.root = hv_treap_merge(tr, hv_treap_merge(tr, lt, nd), rt);
         }
-        if ax.len > 0 {
-            hv += dz * pareto_hv_2d(ax[..], ay[..], r0, r1);
+
+        let z_cur = y2[idx];
+        let z_next = if s + 1 < k { y2[ord[s + 1]] } else { r2 };
+        let dz = z_next - z_cur;
+        if dz > 0.0 {
+            hv += dz * area_2d;
         }
     }
     return hv;

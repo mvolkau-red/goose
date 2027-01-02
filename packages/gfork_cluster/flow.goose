@@ -8,7 +8,7 @@
 //   - `sse::SharedStream` + `gfork_stream::watch_from` for zero-gap `Last-Event-ID` SSE catch-up
 namespace flow;
 
-import sim, time, binary, crypto, tls_crypto, blake3, app, ilp, gfork_core, gfork_kv, gfork_stream, sse, zstd, gfork_sm.verify;
+import sim, time, binary, crypto, tls_crypto, blake3, app, ilp, gfork_core, gfork_kv, gfork_stream, sse, zstd, gfork_sm.verify, gfork_crdt;
 
 const FLOW_OUTBOX_PREFIX: const u8[:] = "_flow_outbox/";
 const FLOW_STATE_PREFIX:  const u8[:] = "_flow_state/";
@@ -1087,6 +1087,39 @@ fn seal_from_iconfluence(raw: StepMeta, ic: const sm::VerifiedStepMeta&) -> Veri
     m.has_infl_law = true;
     m.has_non_monotone_guard = false;
     return VerifiedStepMeta { meta: m, z3_proof_digest: ic.proof_digest, z3_verified: true }, true;
+}
+
+// Stage 54B (`54B-OPT-CBF-CALM`): Static CALM proof sealing over concrete `gfork_crdt::CalmOpKind` ops!
+// Rejects ANY non-monotone op (`Delete`, `Overwrite`, `Reset`, `NegatedRead`, `UniqueCheck`,
+// `ThresholdBranch`, `ExternalEffect`), empty ops, strong invariants, `raw.has_non_monotone_guard`,
+// or external effects (`raw.n_fx != 0`) fail-closed (`ok = false`, `prune_vsr_consensus = false`),
+// while preserving `rep.escrow_eligible` for bounded-rights `EscrowCounter` routing when `raw.n_fx == 0`!
+fn seal_from_calm_ops(raw: StepMeta, ops: const gfork_crdt::CalmOpKind[:],
+                      has_strong_inv: bool = false,
+                      op_tag: const u8[:] = "") -> VerifiedStepMeta, gfork_crdt::CalmOpReport, bool {
+    var rep = gfork_crdt::calm_classify_ops(ops, has_strong_inv || raw.has_non_monotone_guard, op_tag);
+    var m = raw;
+    if raw.n_fx != 0 {
+        rep.tier = gfork_crdt::CALM_TIER_STRONG_VSR;
+        rep.calm_safe = false;
+        rep.escrow_eligible = false;
+        rep.proof_digest = [0; 32];
+    }
+    let has_proof = digest_is_nonzero(rep.proof_digest);
+    if !rep.calm_safe || !has_proof {
+        m.has_idem_law = false;
+        m.has_comm_law = false;
+        m.has_assoc_law = false;
+        m.has_infl_law = false;
+        m.has_non_monotone_guard = true;
+        return VerifiedStepMeta { meta: m, z3_proof_digest: [0; 32], z3_verified: false }, rep, false;
+    }
+    m.has_idem_law = true;
+    m.has_comm_law = true;
+    m.has_assoc_law = true;
+    m.has_infl_law = true;
+    m.has_non_monotone_guard = false;
+    return VerifiedStepMeta { meta: m, z3_proof_digest: rep.proof_digest, z3_verified: true }, rep, true;
 }
 
 pure fn compute_verified_prune_plan(v: const VerifiedStepMeta&) -> StepPrunePlan {

@@ -599,3 +599,195 @@ fn falsify_campaign_seed_priors(c: FalsifyCampaign&, weights: const f64[:], stre
     for i in n..c.n_arms { c.arm_log_w[i] = unif_lw; }
     falsify_campaign_arm_refresh(c);
 }
+
+// ============================================================================
+// Stage 54B (`54B-OPT-CBF-CALM`): AI Director (`DirectorPacer`) & Stall-Triggered CLP Seeding
+// ============================================================================
+
+const DIRECTOR_BUILDUP: i64 = 0;
+const DIRECTOR_PEAK:    i64 = 1;
+const DIRECTOR_RELAX:   i64 = 2;
+
+// Dynamic sawtooth Build-Up -> Peak -> Relax EWMA fault/preemption intensity controller (Booth 2009 / EXP-VF6).
+// Holds quantitative safety margin `rho(s)` near the recovery/failure cliff instead of static under-/over-stress!
+struct DirectorPacer {
+    phase:       i64 = DIRECTOR_BUILDUP,
+    intensity:   f64 = 0.25,
+    min_int:     f64 = 0.10,
+    max_int:     f64 = 0.95,
+    stress_ewma: f64 = 0.0,
+    ewma_alpha:  f64 = 0.25,
+    phase_ticks: i64 = 0,
+    peak_ticks:  i64 = 12,
+    relax_ticks: i64 = 8,
+    stall_ticks: i64 = 0,
+    best_margin: f64 = 1e30,
+    transitions: i64 = 0,
+}
+
+pure fn director_init(min_int: f64 = 0.10, max_int: f64 = 0.95,
+                      peak_ticks: i64 = 12, relax_ticks: i64 = 8,
+                      ewma_alpha: f64 = 0.25) -> DirectorPacer {
+    let lo = clamp(if is_finite(min_int) { min_int } else { 0.10 }, 0.01, 0.95);
+    let hi_raw = clamp(if is_finite(max_int) { max_int } else { 0.95 }, 0.05, 1.0);
+    let hi = if hi_raw > lo + 0.02 { hi_raw } else { min(1.0, lo + 0.05) };
+    let al = clamp(if is_finite(ewma_alpha) { ewma_alpha } else { 0.25 }, 0.05, 0.9);
+    return DirectorPacer {
+        phase:       DIRECTOR_BUILDUP,
+        intensity:   lo,
+        min_int:     lo,
+        max_int:     hi,
+        ewma_alpha:  al,
+        peak_ticks:  clamp(peak_ticks, 2, 256),
+        relax_ticks: clamp(relax_ticks, 2, 256),
+    };
+}
+
+// Advances `DirectorPacer` by 1 observation of quantitative margin `rho(s)` and returns intensity in `[min_int, max_int]`.
+fn director_step(d: DirectorPacer&, margin: f64) -> f64 {
+    if !is_finite(margin) { return clamp(d.intensity, d.min_int, d.max_int); }
+    let stress = 1.0 / (1.0 + max(0.0, margin));
+    d.stress_ewma = (1.0 - d.ewma_alpha) * d.stress_ewma + d.ewma_alpha * stress;
+    if margin + 1e-9 < d.best_margin {
+        d.best_margin = margin;
+        d.stall_ticks = 0;
+    } else {
+        d.stall_ticks += 1;
+    }
+    d.phase_ticks += 1;
+    let span = max(0.01, d.max_int - d.min_int);
+    if d.phase == DIRECTOR_BUILDUP {
+        d.intensity = min(d.max_int, d.intensity + 0.12 * span);
+        if d.stress_ewma >= 0.65 || d.intensity >= d.max_int - 1e-6 {
+            d.phase = DIRECTOR_PEAK;
+            d.phase_ticks = 0;
+            d.transitions += 1;
+        }
+    } else if d.phase == DIRECTOR_PEAK {
+        d.intensity = d.max_int;
+        if d.phase_ticks >= d.peak_ticks {
+            d.phase = DIRECTOR_RELAX;
+            d.phase_ticks = 0;
+            d.transitions += 1;
+        }
+    } else {
+        d.intensity = max(d.min_int, d.intensity - 0.25 * span);
+        if d.phase_ticks >= d.relax_ticks {
+            d.phase = DIRECTOR_BUILDUP;
+            d.phase_ticks = 0;
+            d.transitions += 1;
+        }
+    }
+    return clamp(d.intensity, d.min_int, d.max_int);
+}
+
+// Sound outward-rounded CLP interval box contractor for linear guard inequalities `sum_j a[j] * x[j] <= rhs`
+// (and `>= rhs` via negated coefficients) over `[0, 1]^d` fault-schedule genomes!
+// Preserves full feasible enclosure (fail-closed on NaN/Inf; returns `false` ONLY when provably inconsistent).
+fn clp_contract_linear_le(lo: f64[:], hi: f64[:], coeffs: const f64[:], rhs: f64) -> bool {
+    let dim = min(lo.len, hi.len);
+    if dim <= 0 || coeffs.len < dim || !gfork_prism::is_finite_f64(rhs) { return false; }
+    var any_nz = false;
+    for j in 0..dim {
+        if !gfork_prism::is_finite_f64(lo[j]) || !gfork_prism::is_finite_f64(hi[j]) ||
+           !gfork_prism::is_finite_f64(coeffs[j]) || lo[j] > hi[j] {
+            return false;
+        }
+        if coeffs[j] != 0.0 { any_nz = true; }
+    }
+    if !any_nz { return rhs >= 0.0; }
+    // Single pass is exact for 1 linear inequality: tightening hi[k] (a_k > 0) or lo[k] (a_k < 0)
+    // never affects `other_lo` (which reads the opposite endpoint) for any j != k.
+    for k in 0..dim {
+        let ak = coeffs[k];
+        if ak == 0.0 { continue; }
+        var other_lo: f64 = 0.0;
+        for j in 0..dim {
+            if j == k { continue; }
+            let aj = coeffs[j];
+            let term_lo = if aj >= 0.0 {
+                gfork_prism::mul_dn(aj, lo[j])
+            } else {
+                gfork_prism::mul_dn(aj, hi[j])
+            };
+            other_lo = gfork_prism::add_dn(other_lo, term_lo);
+        }
+        if !gfork_prism::is_finite_f64(other_lo) { continue; }
+        let rem_hi = gfork_prism::sub_up(rhs, other_lo);
+        if !gfork_prism::is_finite_f64(rem_hi) { continue; }
+        if ak > 0.0 {
+            let b_hi = if rem_hi >= 0.0 {
+                gfork_prism::div_up(rem_hi, ak)
+            } else {
+                -gfork_prism::div_dn(-rem_hi, ak)
+            };
+            if !gfork_prism::is_finite_f64(b_hi) { continue; }
+            if b_hi < lo[k] { return false; }
+            if b_hi < hi[k] { hi[k] = b_hi; }
+        } else {
+            let pos_a = -ak;
+            let b_lo = if rem_hi >= 0.0 {
+                -gfork_prism::div_up(rem_hi, pos_a)
+            } else {
+                gfork_prism::div_dn(-rem_hi, pos_a)
+            };
+            if !gfork_prism::is_finite_f64(b_lo) { continue; }
+            if b_lo > hi[k] { return false; }
+            if b_lo > lo[k] { lo[k] = b_lo; }
+        }
+    }
+    return true;
+}
+
+// Stall-triggered CLP boundary seeding into `FalsifyCampaign`:
+// Contracts `[0, 1]^d` via `n_cons` linear guard constraints `A * g <= rhs` (`a_mat` row-major `n_cons * g_dim`),
+// then evaluates the contracted box midpoint + boundary corners directly into the archive!
+// Returns `(feasible, n_seeded)` — fails closed (`false, 0`) on inconsistent constraints without mutating archive.
+fn falsify_stall_clp_seed<Eval: fn(i64, const f64[:], u64, f64[:]) -> f64>(
+    c: FalsifyCampaign&, a_mat: const f64[:], rhs: const f64[:], n_cons: i64,
+    arm: i64 = 0, base_seed: u64 = 1,
+) -> bool, i64 {
+    let dim = c.g_dim;
+    if dim <= 0 || n_cons <= 0 || rhs.len < n_cons || a_mat.len < n_cons * dim {
+        return false, 0;
+    }
+    var lo: f64[>..] = [];
+    var hi: f64[>..] = [];
+    lo.resize(dim, 0.0);
+    hi.resize(dim, 1.0);
+    for _ in 0..3 {
+        for ci in 0..n_cons {
+            if !clp_contract_linear_le(lo[..], hi[..], a_mat[ci * dim..(ci + 1) * dim], rhs[ci]) {
+                return false, 0;
+            }
+        }
+    }
+    if c.g_scratch.len != dim { c.g_scratch.resize(dim, 0.0); }
+    if c.desc_scratch.len != c.b_dim { c.desc_scratch.resize(c.b_dim, 0.0); }
+    let a = clamp(arm, 0, c.n_arms - 1);
+    var seeded: i64 = 0;
+    // Probe 0: midpoint; Probe 1: lo corner; Probe 2: hi corner; Probes 3..2+min(dim,4): axis-flipped corners!
+    let n_probes = 3 + min(dim, 4);
+    for p in 0..n_probes {
+        for d in 0..dim {
+            if p == 0 {
+                c.g_scratch[d] = clamp(0.5 * (lo[d] + hi[d]), 0.0, 1.0);
+            } else if p == 1 {
+                c.g_scratch[d] = clamp(lo[d], 0.0, 1.0);
+            } else if p == 2 {
+                c.g_scratch[d] = clamp(hi[d], 0.0, 1.0);
+            } else {
+                let flip_d = p - 3;
+                c.g_scratch[d] = clamp(if d == flip_d { hi[d] } else { lo[d] }, 0.0, 1.0);
+            }
+        }
+        let sd = mix64(base_seed ^ ((p + 1) as! u64 * 0x9E3779B97F4A7C15));
+        let rho = Eval(a, c.g_scratch[..], sd, c.desc_scratch[..]);
+        let r01 = if is_finite(rho) && rho <= 0.0 { 1.0 } else { 0.25 };
+        if falsify_campaign_rank_arm(c, a, r01, c.desc_scratch[..], c.g_scratch[..], rho, sd) {
+            c.seeded += 1;
+            seeded += 1;
+        }
+    }
+    return true, seeded;
+}
