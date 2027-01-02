@@ -305,8 +305,8 @@ fn k_smem_dfa_filter(n: u32, accept_mask: u64,
                      str_offs: const u32[:], str_data: const u8[:],
                      hit_cnt: distinct u32[:], out_hits: distinct u32[:], warp_pop_out: distinct u32[:]) {
     if hit_cnt.len == 0 { return; }
-    var s_cls: gpu::SharedTile<u32, 256>;
-    var s_dfa: gpu::SharedTile<u32, 256>;
+    var s_cls = gpu::SharedTile<u32, 256> { data: [0; 256] };
+    var s_dfa = gpu::SharedTile<u32, 256> { data: [0; 256] };
     let tid = gpu::tid_x();
     let gid = gpu::gid_x();
     if tid < cls_tbl.len { s_cls.data[tid] = cls_tbl[tid]; } else { s_cls.data[tid] = 0; }
@@ -360,7 +360,7 @@ fn k_warp_sort32_u32(n: u32, src: const u32[:], dst: u32[:]) {
 // Workgroup-resident 256-element `SharedTile<u32, 256>` comparator-network sort: 0 branch divergence!
 #gpu::kernel(256)
 fn k_tile_sort256_u32(n: u32, src: const u32[:], dst: u32[:]) {
-    var tile: gpu::SharedTile<u32, 256>;
+    var tile = gpu::SharedTile<u32, 256> { data: [0; 256] };
     let tid = gpu::tid_x();
     let gid = gpu::gid_x();
     var init_v: u32 = 0xffffffff;

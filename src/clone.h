@@ -883,6 +883,10 @@ GOOSE_IMPL bool MayReachLocal(Node *n, const VarDef *v) {
     auto found = false;
     function<void(Node *)> walk = [&](Node *m) {
         if (!m || found) return;
+        if (v->captured && Is<Call>(m)) {
+            found = true;
+            return;
+        }
         if (auto id = Is<Ident>(m); id && id->vdef) {
             auto d = id->vdef;
             auto checkdef = [&](const VarDef *x) {

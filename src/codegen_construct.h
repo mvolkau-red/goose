@@ -55,14 +55,14 @@ GOOSE_IMPL bool CodeGen::WholeStore(TypeExpr *t) {
     return agg && (sz == 2 || sz == 4 || sz == 8);
 }
 
-GOOSE_IMPL void CodeGen::EmitLenCheck(IntStorage ls, const string &n) {
+GOOSE_IMPL void CodeGen::EmitLenCheck(IntStorage ls, const string &n, const char *what) {
     if (ls == IS_VARINT || IntSize(ls) == 8) return;
     auto max = (1ull << (IntSize(ls) * 8)) - 1;
     auto literal = !n.empty() && n.size() < 19 && n.find_first_not_of("0123456789") == string::npos;
     if (literal && std::stoull(n) <= max) return;
     MayAbort(srcline, AB_LENGTH);
     L("if ((uint64_t)(", n, ") > ", max,
-      "ull) gs_panic(\"array length exceeds storage range\");");
+      "ull) gs_panic(\"", what, " exceeds storage range\");");
 }
 
 GOOSE_IMPL void CodeGen::EmitLenStore(const string &stk, IntStorage ls, const string &n) {
@@ -75,6 +75,33 @@ GOOSE_IMPL void CodeGen::EmitLenStore(const string &stk, IntStorage ls, const st
         L("*(", IntCT(ls), " *)", Top(stk), " = (", IntCT(ls), ")(", n, ");");
         Bump(stk, cat(IntSize(ls)));
     }
+}
+
+// Stores the bytes that a variable array's elements take, or a variant's
+// payload, where the value keeps them (BytesWord, SizeWord).
+GOOSE_IMPL void CodeGen::EmitBytesStore(IntStorage bs, const string &at, const string &bytes) {
+    auto n = T();
+    L("int64_t ", n, " = ", bytes, ";");
+    EmitLenCheck(bs, n, "size in bytes of a recursive type's values");
+    L("*(", IntCT(bs), " *)(", at, ") = (", IntCT(bs), ")", n, ";");
+}
+
+// The place for that size behind the count EmitArrayCount wrote at stk's top,
+// as a pointer, and the size put there once the elements are built up to the
+// top. Empty, and nothing to do, for an array that stores none here.
+GOOSE_IMPL string CodeGen::ReserveBytesWord(const string &stk, TypeExpr *at, const string &lenlv) {
+    if (!lenlv.empty() || !BytesWord(at->arr)) return {};
+    Reserve(stk, cat(BytesWord(at->arr)));
+    auto w = T();
+    L("uint8_t *", w, " = ", Top(stk), ";");
+    Bump(stk, cat(BytesWord(at->arr)));
+    return w;
+}
+
+GOOSE_IMPL void CodeGen::PatchBytesWord(const string &word, TypeExpr *at, const string &stk) {
+    if (word.empty()) return;
+    EmitBytesStore(BytesStore(at->arr), word,
+                   cat(Top(stk), " - (", word, " + ", BytesWord(at->arr), ")"));
 }
 
 // The count of an array of type at, n elements long, built at stk's top:
@@ -399,10 +426,16 @@ GOOSE_IMPL void CodeGen::ComputeRelRootMax() {
 }
 
 // Copies `n` elements of type `elem` from `src` (typed or byte pointer)
-// to the stack top.
+// to the stack top; `bytes`, where given, is the size they take.
 GOOSE_IMPL void CodeGen::EmitCopyElems(const string &stk, TypeExpr *elem, const string &src,
-                                   const string &n) {
-    if (IsFix(elem)) {
+                                       const string &n, const string &bytes) {
+    if (!bytes.empty()) {
+        auto sz = T();
+        L("int64_t ", sz, " = ", bytes, ";");
+        Reserve(stk, sz);
+        L("GS_MEMCPY(", Top(stk), ", ", src, ", (size_t)", sz, ");");
+        Bump(stk, sz);
+    } else if (IsFix(elem)) {
         auto esz = FixedSize(elem);
         ReserveMul(stk, n, esz);
         L(CopyFn(), "(", Top(stk), ", ", src, ", (size_t)((", n, ") * ", esz, "));");
@@ -452,6 +485,7 @@ GOOSE_IMPL CodeGen::SrcElems CodeGen::GenSrcElems(Node *n) {
     L("int64_t ", nn, " = ", v.len, ";");
     r.elems = v.elems;
     r.n = nn;
+    r.bytes = v.bytes;
     return r;
 }
 
@@ -679,11 +713,11 @@ GOOSE_IMPL void CodeGen::ConstructFromLoc(Loc lv, TypeExpr *et, const string &st
 // own layout, which is the slot's where the two are one type, or as the
 // call's convention retargets it -- a resizable's or a variable array's
 // elements as a run counted into lenlv, a variable array behind the slot's
-// length prefix (EmitReprefix), a resizable function result behind a header
-// of its own for the caller to copy, a builtin's behind a variable array's
-// prefix (OpenRzDest, EmitStr). Any other array result (a runtime-capacity
-// limited one, say, or a variable one for such a slot) has a layout the
-// slot does not share.
+// length prefix (EmitReprefix), a resizable function result behind that
+// prefix too, or behind a header of its own for the caller to copy, a
+// builtin's behind a variable array's prefix (OpenRzDest, EmitStr). Any
+// other array result (a runtime-capacity limited one, say, or a variable
+// one for such a slot) has a layout the slot does not share.
 GOOSE_IMPL bool CodeGen::CallBuildsAt(Call *c, TypeExpr *rt, TypeExpr *et, const string &lenlv) {
     if (rt->kind != TY_ARRAY || et->kind != TY_ARRAY || TEq(rt, et)) return true;
     auto var = [](TypeExpr *t) { return t->arr->akind == A_VAR; };
@@ -705,6 +739,21 @@ GOOSE_IMPL void CodeGen::ConstructCall(Call *c, TypeExpr *et, const string &stk,
         EmitCall(c, Dst { DK_LVALUE, cat("(*", p, ")"), et });
         return;
     }
+    // A resizable array for a variable array's slot: its elements are a run
+    // counted into a variable here, behind the prefix the count goes into.
+    if (c->builtin < 0 && !c->fvbody && rt0 && rt0->kind == TY_ARRAY && IsResz(rt0) &&
+        lenlv.empty() && et->kind == TY_ARRAY && et->arr->akind == A_VAR &&
+        TEq(rt0->arr->sub, et->arr->sub)) {
+        Reserve(stk, cat(PrefixBytes(et->arr)));
+        auto pref = T(), elems = T(), cnt = T();
+        L("uint8_t *", pref, " = ", Top(stk), ";");
+        Bump(stk, cat(PrefixBytes(et->arr)));
+        L("uint8_t *", elems, " = ", Top(stk), ";");
+        L("int64_t ", cnt, " = 0;");
+        EmitCall(c, Dst { DK_STACK, stk, rt0, cnt });
+        EmitPrefixPatch(pref, et->arr, stk, cnt, elems);
+        return;
+    }
     // A bytes-class result feeding a fixed-class slot (an array
     // constructing a static-capacity limited one, §4.2), or a slot of an
     // array kind it cannot be built in (CallBuildsAt), is built on a
@@ -720,8 +769,8 @@ GOOSE_IMPL void CodeGen::ConstructCall(Call *c, TypeExpr *et, const string &stk,
         EmitRelStore(stk, slot, CallVal0(c, rets[0], slot), c->line);
         return;
     }
-    // A resizable result with no receiving header was built behind a
-    // temporary one: copy it into the slot as the slot's array kind.
+    // One landing in any other slot, with no receiving header, was built
+    // behind a temporary one: copy it into the slot as the slot's array kind.
     if (rt0 && IsResz(rt0) && rt0->kind == TY_ARRAY && lenlv.empty() &&
         et->kind == TY_ARRAY && !rets[0].empty()) {
         Loc lv;
@@ -777,7 +826,9 @@ GOOSE_IMPL void CodeGen::GenAdtAdapted(TypeExpr *from, TypeExpr *to, const Dst &
     if (to->enu->varmode) {
         assert(d.k == DK_STACK);
         if (from->kind == TY_VARIANT) {
-            gen(VariantBehindTag(from, to, d));
+            string word;
+            gen(VariantBehindTag(from, to, d, word));
+            CloseVariant(word, d.s);
             return;
         }
         // The fixed-mode ADT, whose variants are all fixed-size.
@@ -828,12 +879,13 @@ GOOSE_IMPL void CodeGen::GenAdtAdapted(TypeExpr *from, TypeExpr *to, const Dst &
 
 // The variant `from` building the variable-mode ADT `to` at d, a stack: the
 // ADT's tag goes in first, and the variant builds behind it where the
-// returned destination says. A resizable-class ADT's tail count is the
-// variant's own, or zero when the variant has no tail.
-GOOSE_IMPL Dst CodeGen::VariantBehindTag(TypeExpr *from, TypeExpr *to, const Dst &d) {
+// returned destination says, after which the caller closes it (CloseVariant,
+// with `word`). A resizable-class ADT's tail count is the variant's own, or
+// zero when the variant has no tail.
+GOOSE_IMPL Dst CodeGen::VariantBehindTag(TypeExpr *from, TypeExpr *to, const Dst &d, string &word) {
     assert(d.k == DK_STACK);
     auto ei = EIOf(to);
-    EmitValStoreTag(d.s, TagStore(ei->en), TagConst(ei, ei->en->VariantIndex(from->var->variant)));
+    word = OpenVariant(d.s, ei, ei->en->VariantIndex(from->var->variant));
     auto rz = IsResz(from);
     if (!d.lenlv.empty() && !rz) L(d.lenlv, " = 0;");
     return Dst { DK_STACK, d.s, from, rz ? d.lenlv : "" };
@@ -871,7 +923,9 @@ GOOSE_IMPL void CodeGen::GenArrayFromLoc(Loc lv, TypeExpr *et, const string &stk
         return;
     }
     EmitArrayCount(stk, et, lenlv, nn, true);
-    EmitCopyElems(stk, et->arr->sub, v.elems, nn);
+    auto word = ReserveBytesWord(stk, et, lenlv);
+    EmitCopyElems(stk, et->arr->sub, v.elems, nn, v.bytes);
+    PatchBytesWord(word, et, stk);
 }
 
 // Copies an existing resizable value (source location) to the stack top:
@@ -1018,7 +1072,7 @@ GOOSE_IMPL void CodeGen::GenVarEnumFromLoc(Loc lv, TypeExpr *et, const string &s
     auto ts = TagStore(ei->en);
     if (lv.t->kind == TY_VARIANT) {
         auto vi = ei->en->VariantIndex(lv.t->var->variant);
-        EmitValStoreTag(stk, ts, TagConst(ei, vi));
+        auto word = OpenVariant(stk, ei, vi);
         if (!lv.val) {
             auto sz = T();
             L("int64_t ", sz, " = ", SizeX(lv.t, lv.s), ";");
@@ -1028,6 +1082,7 @@ GOOSE_IMPL void CodeGen::GenVarEnumFromLoc(Loc lv, TypeExpr *et, const string &s
         } else {
             EmitValStore(stk, lv.t, lv.s);
         }
+        CloseVariant(word, stk);
         return;
     }
     assert(lv.t->kind == TY_ENUM && !lv.t->enu->varmode);
@@ -1332,6 +1387,25 @@ GOOSE_IMPL void CodeGen::EmitValStoreTag(const string &stk, IntStorage ts, const
     Bump(stk, cat(IntSize(ts)));
 }
 
+// What a value of a variable-mode ADT has in front of the payload of its
+// variant vi, which is built at stk's top next: the tag, and the place for
+// the payload's size where the variant stores it (SizeWord), as a pointer
+// for CloseVariant, which puts the size there. Empty for any other variant.
+GOOSE_IMPL string CodeGen::OpenVariant(const string &stk, EnumInst *ei, int vi) {
+    EmitValStoreTag(stk, TagStore(ei->en), TagConst(ei, vi));
+    auto ws = SizeWord(ei, vi);
+    if (!ws) return {};
+    Reserve(stk, cat(ws));
+    auto w = T();
+    L("uint8_t *", w, " = ", Top(stk), ";");
+    Bump(stk, cat(ws));
+    return w;
+}
+
+GOOSE_IMPL void CodeGen::CloseVariant(const string &word, const string &stk) {
+    if (!word.empty()) EmitBytesStore(IS_U32, word, cat(Top(stk), " - (", word, " + 4)"));
+}
+
 // The literal built as `as` where that is given (GenConstruct's retarget),
 // as its own type otherwise.
 GOOSE_IMPL void CodeGen::GenArrayLit(ArrayLit *al, const string &stk, const string &lenlv,
@@ -1359,6 +1433,7 @@ GOOSE_IMPL void CodeGen::GenArrayLit(ArrayLit *al, const string &stk, const stri
     }
     auto count = LitCount(al);
     EmitArrayCount(stk, et, lenlv, cat(count), false);
+    auto word = ReserveBytesWord(stk, et, lenlv);
     if (al->fillval) {
         FillScope fill(*this, al->fillval, elem);
         if (IsVarintT(elem)) {
@@ -1389,9 +1464,10 @@ GOOSE_IMPL void CodeGen::GenArrayLit(ArrayLit *al, const string &stk, const stri
             ind--;
             L("}");
         }
-        return;
+    } else {
+        for (auto e : al->elems) GenConstruct(e, stk, elem);
     }
-    for (auto e : al->elems) GenConstruct(e, stk, elem);
+    PatchBytesWord(word, et, stk);
 }
 
 // Does this literal name `self` directly? Such a literal has no static
@@ -1417,12 +1493,13 @@ GOOSE_IMPL void CodeGen::GenStructLit(StructLit *sl, const string &stk, const st
         assert(et->enu->varmode && sl->variant);
         auto ei = EIOf(et);
         auto vi = ei->en->VariantIndex(sl->variant);
-        EmitValStoreTag(stk, TagStore(ei->en), TagConst(ei, vi));
+        auto word = OpenVariant(stk, ei, vi);
         auto fixed = IsFix(VariantType(et, vi));
         if (!lenlv.empty() && fixed) L(lenlv, " = 0;");
         // A fixed payload keeps its own alignment pads behind a variable-mode tag.
         GenFieldInits(sl, ei->en->variants[vi].fields, ei->vftypes[vi], stk, lenlv, selfbase,
                       fixed ? &VariantLayout(ei, vi) : nullptr);
+        CloseVariant(word, stk);
         return;
     }
     if (et->kind == TY_VARIANT) {

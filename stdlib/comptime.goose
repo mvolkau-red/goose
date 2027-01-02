@@ -4,6 +4,7 @@
 // Run any other way, the same program prints it to standard output, so a
 // generator is an ordinary program until it is put behind a `#run`:
 // `goose gen.goose > spec.goose` and `#insert #run gen();` give the same text.
+import std;
 
 // Appends text to what the directive splices in. Call it as often as you like;
 // the pieces join in order, so a piece need not be a whole declaration.

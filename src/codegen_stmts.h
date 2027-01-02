@@ -360,12 +360,12 @@ GOOSE_IMPL string CodeGen::DivisionKey(const Division &dv, const VarDef **root, 
 // A division of l by a divisor fixed for an enclosing loop (HoistDivisors):
 // the high half of a product by its magic number, unless gs_divu_gen found
 // none to give. `plain`, the division by the divisor itself, where no loop
-// fixed it.
+// fixed it; its argument says that it is an arm of the result here (DivX).
 GOOSE_IMPL string CodeGen::FixedDivX(const Division &dv, const string &l,
-                                 const function<string()> &plain, Line line) {
+                                     const function<string(bool)> &plain, Line line) {
     auto key = LoopDivisible(dv) ? DivisionKey(dv) : string();
     auto dm = key.empty() ? divmagic.end() : divmagic.find(key);
-    if (dm == divmagic.end()) return plain();
+    if (dm == divmagic.end()) return plain(false);
     auto &mg = dm->second;
     auto ct = CT(dv.t);
     auto lc = cat("(", ct, ")(", l, ")");
@@ -385,9 +385,9 @@ GOOSE_IMPL string CodeGen::FixedDivX(const Division &dv, const string &l,
     auto loc = dv.safediv ? DebugLocArgs(line) : LocArgs(line, AB_DIVISION);
     auto fail = cat("(gs_divfail(", loc, "), 0)");
     auto slow = mg.zeronone   ? fail
-                : mg.u128none ? cat("(GS_HAVE_U128 ? ", fail, " : ", plain(), ")")
-                              : plain();
-    return cat("(", ct, ")(", mg.more, " != GS_DIVU_NONE ? ", fast, " : ", slow, ")");
+                : mg.u128none ? cat("(GS_HAVE_U128 ? ", fail, " : ", plain(true), ")")
+                              : plain(true);
+    return Checked(ct, cat("(", ct, ")(", mg.more, " != GS_DIVU_NONE ? ", fast, " : ", slow, ")"));
 }
 
 // What a divisor a loop may fix is known by, or "" where it is none: an
@@ -613,8 +613,7 @@ GOOSE_IMPL void CodeGen::GenBreakPath(Node *val, bool pm_exit) {
         if (cscopes[i].kind == SC_FN) break;
     }
     assert(si >= 0);
-    if (val) GenExitValue(val, si);
-    EmitExitRestores(si);
+    EmitExitRestores(si, val ? GenExitValue(val, si) : "");
     cscopes[si].usedbrk = true;
     L("goto ", cscopes[si].brklbl, ";");
     termjump = true;
@@ -950,16 +949,21 @@ GOOSE_IMPL void CodeGen::LandValue(const string &stk, const string &top0, const 
 }
 
 // A break's value, or a return's leaving an inlined body, for scope si.
-GOOSE_IMPL void CodeGen::GenExitValue(Node *val, int si) {
+// Returns the stack it was landed on, "" where it is on none.
+GOOSE_IMPL string CodeGen::GenExitValue(Node *val, int si) {
     auto d = cscopes[si].dst;
-    if (d.k == DK_BRANCH) return GenBranch(val, d.when, d.s, d.exitscope);
+    if (d.k == DK_BRANCH) {
+        GenBranch(val, d.when, d.s, d.exitscope);
+        return "";
+    }
     if (d.k != DK_STACK || !NrvoBoundAt(val, d.s, d.lenlv)) NoSelfRelCopy(val);
+    else AbandonElems(d.s, si);
     auto vt = d.t ? d.t : val->exprtype;
     auto start = d.k == DK_STACK ? ExitStart(val, d.s, d.lenlv, cscopes[si].open0, vt) : "";
     GenAny(val, d);
     if (!start.empty())
         LandValue(d.s, ScopeTop0(si), start, vt, d.lenlv);
-    if (d.k == DK_STACK) exitvalstk = d.s;
+    return d.k == DK_STACK ? d.s : "";
 }
 
 // ------------------------------------------------------------------
@@ -1069,10 +1073,10 @@ GOOSE_IMPL Dst CodeGen::DeclStackLocal(VarDef *d, bool forlocal) {
             // one byte here and is widened at the return only if the count
             // does not fit (EmitPrefixPatch).
             if (nd.prefix) {
-                Reserve(stk, cat(PrefixBytes(nd.ls)));
+                Reserve(stk, cat(PrefixBytes(nd.at)));
                 nd.pref = T();
                 L("uint8_t *", nd.pref, " = ", Top(stk), ";");
-                Bump(stk, cat(PrefixBytes(nd.ls)));
+                Bump(stk, cat(PrefixBytes(nd.at)));
             }
             nd.hdr = name;
         }
@@ -1214,6 +1218,7 @@ GOOSE_IMPL vector<string> CodeGen::GenForward(Call *c, const vector<TypeExpr *> 
     // A tag written ahead of the call sits in front of whatever an exit
     // taken in the call's arguments builds on its stack (ExitStart).
     deque<OpenAt> open;
+    vector<string> words(rets.size());
     for (size_t i = 0; i < rets.size(); i++) {
         auto ct = c->rettypes[i];
         if (TEq(ct, rets[i])) {
@@ -1227,7 +1232,7 @@ GOOSE_IMPL vector<string> CodeGen::GenForward(Call *c, const vector<TypeExpr *> 
         }
         if (ct->kind == TY_VARIANT && IsBytesT(ct)) {
             open.emplace_back(*this, chans[i].s);
-            dsts.push_back(VariantBehindTag(ct, rets[i], chans[i]));
+            dsts.push_back(VariantBehindTag(ct, rets[i], chans[i], words[i]));
             continue;
         }
         auto &lv = arrived[i];
@@ -1251,6 +1256,7 @@ GOOSE_IMPL vector<string> CodeGen::GenForward(Call *c, const vector<TypeExpr *> 
     }
     auto res = EmitCall(c, dsts[0], &dsts);
     open.clear();
+    for (size_t i = 0; i < rets.size(); i++) CloseVariant(words[i], chans[i].s);
     vector<string> vals(rets.size());
     for (size_t i = 0; i < rets.size(); i++) {
         auto rt = rets[i];
@@ -1321,6 +1327,7 @@ GOOSE_IMPL void CodeGen::GenNormalReturn(const vector<Node *> &vals) {
             if (direct) {
                 // Built at the destination; only the count (or the frame
                 // object) travels.
+                AbandonElems(dst, 0);
                 if (IsFrameObj(rt)) L("*gs_rl", i, " = ", HdrLv(id->vdef), ";");
                 else L("*gs_rl", i, " = ", HdrLv(id->vdef), ".len;");
                 continue;
@@ -1335,6 +1342,7 @@ GOOSE_IMPL void CodeGen::GenNormalReturn(const vector<Node *> &vals) {
                 // In place already. A resizable local's elements sit at
                 // the destination behind the length prefix reserved for
                 // them at its declaration; the count goes in there now.
+                AbandonElems(dst, 0);
                 if (IsResz(id->vdef->type)) EmitNrvoFinish(named->second);
                 continue;
             }
@@ -1362,15 +1370,23 @@ GOOSE_IMPL void CodeGen::GenNormalReturn(const vector<Node *> &vals) {
     Epilogue(retv);
 }
 
-// Writes the count into the prefix bytes reserved at `pref`, in front of
+// Writes the count, and the bytes the elements take where arrays of type `a`
+// store them, into the prefix bytes reserved at `pref`, in front of
 // the `count` elements that run from `elems` to the top of `stk`. Fixed
 // widths patch in place; a varint moves the elements up by one or two
 // bytes only when the count outgrew its reserved byte.
-GOOSE_IMPL void CodeGen::EmitPrefixPatch(const string &pref, IntStorage ls, const string &stk,
+GOOSE_IMPL void CodeGen::EmitPrefixPatch(const string &pref, TypeArray *a, const string &stk,
                                      const string &count, const string &elems) {
+    auto ls = LenStore(a);
+    string bytes;
+    if (BytesWord(a)) {
+        bytes = T();
+        L("int64_t ", bytes, " = ", Top(stk), " - (", elems, ");");
+    }
     if (ls != IS_VARINT) {
         EmitLenCheck(ls, count);
         L("*(", IntCT(ls), " *)", pref, " = (", IntCT(ls), ")(", count, ");");
+        if (!bytes.empty()) EmitBytesStore(BytesStore(a), cat(pref, " + ", IntSize(ls)), bytes);
         return;
     }
     L("if ((", count, ") < 128) {");
@@ -1389,6 +1405,8 @@ GOOSE_IMPL void CodeGen::EmitPrefixPatch(const string &pref, IntStorage ls, cons
     L(TopW(stk), " += ", ms, " - 1;");
     ind--;
     L("}");
+    if (!bytes.empty())
+        EmitBytesStore(BytesStore(a), cat(pref, " + GS_ULEB_SIZE(", pref, ")"), bytes);
 }
 
 // Completes a named result whose elements are already at the destination:
@@ -1398,7 +1416,7 @@ GOOSE_IMPL void CodeGen::EmitNrvoFinish(const NrvoDest &nd) {
     if (nd.hdr.empty()) return;   // A packed non-resizable result is complete.
     if (nd.fo) { L(nd.lenlv, " = ", nd.hdr, ";"); return; }
     if (!nd.prefix) { L(nd.lenlv, " = ", nd.hdr, ".len;"); return; }
-    EmitPrefixPatch(nd.pref, nd.ls, nd.stk, cat(nd.hdr, ".len"), cat(nd.hdr, ".base"));
+    EmitPrefixPatch(nd.pref, nd.at, nd.stk, cat(nd.hdr, ".len"), cat(nd.hdr, ".base"));
 }
 
 GOOSE_IMPL void CodeGen::Epilogue(const string &retv) {
@@ -1439,48 +1457,67 @@ GOOSE_IMPL void CodeGen::GenFromReturn(Return *r) {
     auto &rets = t->rets;
     assert(r->vals.size() == rets.size() ||
            (r->vals.size() == 1 && Is<Call>(r->vals[0])));
+    // A channel may be on the stack of any construction this leaves.
+    for (auto id : loopstack)
+        if (!loopcons[id].empty() && loopcons[id] != BLOCKREGION &&
+            loopcons[id].compare(0, 3, "GS(") != 0) uncachedcons.insert(id);
     // The values land at the channels' tops, which is not where the target's
     // caller expects them when anything was built in its destination since:
     // the catch moves them down from here (EmitRfCheck).
-    for (size_t i = 0; i < rets.size(); i++)
+    // In a cycle, a call among the values may end in a return to another
+    // activation of the target, over the same channels: they are given what
+    // this one hands back only once all of it is there.
+    vector<pair<string, string>> late;
+    auto channel = [&](const string &chan, const string &ct) {
+        if (!t->incycle) return chan;
+        auto v = T();
+        L(ct, " ", v, ";");
+        late.push_back({ chan, v });
+        return v;
+    };
+    for (size_t i = 0; i < rets.size(); i++) {
+        if (EraseZeroSpec(t) && ZeroField(rets[i])) continue;
         if (IsBytesT(rets[i])) {
             auto fstk = cat("gs_fdst_", tid, "_", i);
             if (!IsFrameObj(rets[i])) AlignStk(fstk, ReszElemAlign(rets[i]));
-            L("gs_fval_", tid, "_", i, " = ", Top(fstk), ";");
+            L(channel(cat("gs_fval_", tid, "_", i), "uint8_t *"), " = ", Top(fstk), ";");
         }
+    }
+    vector<string> lrets(rets.size());
+    for (size_t i = 0; i < rets.size(); i++) {
+        if (EraseZeroSpec(t) && ZeroField(rets[i])) continue;
+        auto lret = cat("gs_lret_", tid, "_", i);
+        if (NeedsResultLocation(rets[i])) lrets[i] = cat("(*", lret, ")");
+        else if (IsResz(rets[i]) && !IsFrameObj(rets[i])) lrets[i] = channel(lret, "int64_t");
+        else if (IsResz(rets[i]) || IsFix(rets[i])) lrets[i] = channel(lret, CT(rets[i]));
+    }
     if (r->vals.size() == rets.size()) {
         for (size_t i = 0; i < rets.size(); i++) {
             if (EraseZeroSpec(t) && ZeroField(rets[i])) {
                 GenAny(r->vals[i], Dst {});
                 continue;
             }
-            if (IsResz(rets[i]))
-                GenConstruct(r->vals[i], cat("gs_fdst_", tid, "_", i), rets[i],
-                             cat("gs_lret_", tid, "_", i));
-            else if (IsBytesT(rets[i]))
-                GenConstruct(r->vals[i], cat("gs_fdst_", tid, "_", i), rets[i]);
-            else {
-                auto dst = cat("gs_lret_", tid, "_", i);
-                if (NeedsResultLocation(rets[i])) dst = cat("(*", dst, ")");
-                GenAny(r->vals[i], Dst { DK_LVALUE, dst, rets[i] });
-            }
+            if (IsBytesT(rets[i]))
+                GenConstruct(r->vals[i], cat("gs_fdst_", tid, "_", i), rets[i], lrets[i]);
+            else
+                GenAny(r->vals[i], Dst { DK_LVALUE, lrets[i], rets[i] });
         }
     } else {
         // Forward one call's values into the channels.
         vector<Dst> chans;
         for (size_t i = 0; i < rets.size(); i++) {
             if (EraseZeroSpec(t) && ZeroField(rets[i])) { chans.push_back(Dst {}); continue; }
-            auto stk = cat("gs_fdst_", tid, "_", i), lret = cat("gs_lret_", tid, "_", i);
-            if (NeedsResultLocation(rets[i])) lret = cat("(*", lret, ")");
-            if (IsResz(rets[i])) chans.push_back(Dst { DK_STACK, stk, rets[i], lret });
+            auto stk = cat("gs_fdst_", tid, "_", i);
+            if (IsResz(rets[i])) chans.push_back(Dst { DK_STACK, stk, rets[i], lrets[i] });
             else if (IsBytesT(rets[i])) chans.push_back(Dst { DK_STACK, stk });
-            else chans.push_back(Dst { DK_LVALUE, lret, rets[i] });
+            else chans.push_back(Dst { DK_LVALUE, lrets[i], rets[i] });
         }
         auto fixed = GenForward(Is<Call>(r->vals[0]), rets, chans);
         for (size_t i = 0; i < rets.size(); i++)
             if (!fixed[i].empty() && fixed[i] != chans[i].s && !(EraseZeroSpec(t) && ZeroField(rets[i])))
                 L(chans[i].s, " = ", fixed[i], ";");
     }
+    for (auto &[chan, v] : late) L(chan, " = ", v, ";");
     assert(curinfo && curinfo->hasrf);
     PropagateReturn(cat(tid));
 }

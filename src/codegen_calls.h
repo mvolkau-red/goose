@@ -12,12 +12,13 @@ namespace goose {
 // preferred destination for the first return (in-place construction);
 // alldst supplies destinations for every return (multi-value receives).
 
-// A variable array that arrived at `base` in value form ([len][elems])
-// where the receiver wanted an element run: the count goes to lenlv and
-// the elements slide down over the prefix, whose bytes the stack top
-// gives back.
-GOOSE_IMPL void CodeGen::EmitSlidePrefix(const string &base, IntStorage ls, const string &stk,
+// A variable array of type a that arrived at `base` in value form
+// ([len][elems]) where the receiver wanted an element run: the count goes to
+// lenlv and the elements slide down over the prefix, whose bytes the stack
+// top gives back.
+GOOSE_IMPL void CodeGen::EmitSlidePrefix(const string &base, TypeArray *a, const string &stk,
                                      const string &lenlv) {
+    auto ls = LenStore(a);
     string metasz, count;
     if (ls == IS_VARINT) {
         metasz = cat("GS_ULEB_SIZE(", base, ")");
@@ -27,6 +28,7 @@ GOOSE_IMPL void CodeGen::EmitSlidePrefix(const string &base, IntStorage ls, cons
         count = cat("(int64_t)*(", IntCT(ls), " *)", base);
     }
     auto ms = T();
+    if (auto bw = BytesWord(a)) metasz += cat(" + ", bw);
     L("int64_t ", ms, " = ", metasz, ";");
     L(lenlv, " = ", count, ";");
     L("memmove(", base, ", ", base, " + ", ms, ", (size_t)(", Top(stk), " - ", base,
@@ -55,7 +57,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitCall(Call *c, Dst d0, vector<Dst> *alldst
             L("uint8_t *", base, " = ", Top(d0.s), ";");
             auto rets = c->builtin >= 0 ? EmitBuiltin(c, Dst { DK_STACK, d0.s, vt })
                                         : EmitDispatch(c, Dst { DK_STACK, d0.s, vt }, alldst);
-            EmitSlidePrefix(base, LenStore(vt->arr), d0.s, d0.lenlv);
+            EmitSlidePrefix(base, vt->arr, d0.s, d0.lenlv);
             return rets;
         }
     }
@@ -761,8 +763,8 @@ GOOSE_IMPL vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vec
                 L("int64_t ", reprefixcnt, " = 0;");
                 // The run lands behind the destination's prefix: claim
                 // those bytes now and patch the count in afterwards.
-                Reserve(dd.s, cat(PrefixBytes(LenStore(dd.t->arr))));
-                Bump(dd.s, cat(PrefixBytes(LenStore(dd.t->arr))));
+                Reserve(dd.s, cat(PrefixBytes(dd.t->arr)));
+                Bump(dd.s, cat(PrefixBytes(dd.t->arr)));
                 args.push_back(dd.s);
                 args.push_back(cat("&", reprefixcnt));
             } else {
@@ -804,7 +806,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vec
     if (!slidebase.empty()) {
         // Value form arrived as [len][elems]; slide the prefix out and
         // report the count (the one caller-side copy of this fallback).
-        EmitSlidePrefix(slidebase, LenStore(sp->rets[0]->arr), slide.s, slide.lenlv);
+        EmitSlidePrefix(slidebase, sp->rets[0]->arr, slide.s, slide.lenlv);
     }
     return retex;
 }
@@ -829,18 +831,21 @@ GOOSE_IMPL void CodeGen::EmitReprefix(FnSpec *sp, const Dst &dd, const string &b
                                   const string &cnt) {
     auto ls = LenStore(dd.t->arr);
     if (!cnt.empty()) {
-        EmitPrefixPatch(base, ls, dd.s, cnt, cat(base, " + ", PrefixBytes(ls)));
+        EmitPrefixPatch(base, dd.t->arr, dd.s, cnt, cat(base, " + ", PrefixBytes(dd.t->arr)));
         return;
     }
     auto srcls = LenStore(sp->rets[0]->arr);
+    // The sizes stored behind the two counts, which may differ in width.
+    auto bw = BytesWord(dd.t->arr), srcbw = BytesWord(sp->rets[0]->arr);
+    auto behind = [](int64_t w) { return w ? cat(" + ", w) : string(); };
     auto count = T();
     auto oms = T();
     if (srcls == IS_VARINT) {
         L("int64_t ", count, " = GS_ULEB_READ(", base, ");");
-        L("int64_t ", oms, " = GS_ULEB_SIZE(", base, ");");
+        L("int64_t ", oms, " = GS_ULEB_SIZE(", base, ")", behind(srcbw), ";");
     } else {
         L("int64_t ", count, " = (int64_t)*(", IntCT(srcls), " *)", base, ";");
-        L("int64_t ", oms, " = ", IntSize(srcls), ";");
+        L("int64_t ", oms, " = ", IntSize(srcls) + srcbw, ";");
     }
     auto ms = T();
     string writepref;
@@ -848,10 +853,10 @@ GOOSE_IMPL void CodeGen::EmitReprefix(FnSpec *sp, const Dst &dd, const string &b
     if (ls == IS_VARINT) {
         auto tmp = T();
         L("uint8_t ", tmp, "[10];");
-        L("int64_t ", ms, " = gs_uleb_write(", tmp, ", (uint64_t)", count, ");");
-        writepref = cat("GS_MEMCPY(", base, ", ", tmp, ", (size_t)", ms, ");");
+        L("int64_t ", ms, " = gs_uleb_write(", tmp, ", (uint64_t)", count, ")", behind(bw), ";");
+        writepref = cat("GS_MEMCPY(", base, ", ", tmp, ", (size_t)(", ms, " - ", bw, "));");
     } else {
-        L("int64_t ", ms, " = ", IntSize(ls), ";");
+        L("int64_t ", ms, " = ", IntSize(ls) + bw, ";");
         writepref = cat("*(", IntCT(ls), " *)", base, " = (", IntCT(ls), ")", count, ";");
     }
     L("if (", ms, " > ", oms, ") { GS_RESERVE(", dd.s, ", ", Top(dd.s), ", (", ms, " - ", oms, ")); }");
@@ -859,6 +864,9 @@ GOOSE_IMPL void CodeGen::EmitReprefix(FnSpec *sp, const Dst &dd, const string &b
       base, " - ", oms, "));");
     L(writepref);
     L(TopW(dd.s), " += ", ms, " - ", oms, ";");
+    if (bw)
+        EmitBytesStore(BytesStore(dd.t->arr), cat(base, " + ", ms, " - ", bw),
+                       cat(Top(dd.s), " - ", base, " - ", ms));
 }
 
 GOOSE_IMPL void CodeGen::EmitRfCheck(FnSpec *callee) {
@@ -1002,7 +1010,6 @@ GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *al
     vector<bool> disref(nd, false);
     vector<decltype(EIOf(dets[0]))> deis(nd);
     vector<size_t> dcnt(nd);
-    vector<int64_t> dts(nd);
     vector<string> dp(nd), dcopied(nd), dsv(nd), dtag(nd);
     vector<vector<string>> dsnap(nd);
     vector<int> pos_to_k(an.size(), -1);
@@ -1018,7 +1025,6 @@ GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *al
         }
         deis[k] = EIOf(dets[k]);
         dcnt[k] = deis[k]->en->variants.size();
-        dts[k] = TagSize(deis[k]->en);
         dsnap[k].resize(dcnt[k]);
     }
     auto decode_idxs = [&](size_t flat, vector<size_t> &idxs) {
@@ -1077,7 +1083,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *al
                     FixedLocal(vt, dsnap[k][vi], "{0}");
                     auto tagk = TagConst(ei, (int)vi), vct = CT(vt);
                     L("if (", dtag[k], " == ", tagk, ") ", dsnap[k][vi], " = *(", vct, " *)(",
-                      dp[k], " + ", dts[k], ");");
+                      dp[k], " + ", PayloadAt(ei, vi), ");");
                 }
             }
         } else {
@@ -1143,7 +1149,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitDispatch(Call *c, Dst d0, vector<Dst> *al
             auto vi = idxs[k];
             auto vt = VariantType(et, (int)vi);
             auto byref = sp->argtypes[p]->kind == TY_REF;
-            string payload = et->enu->varmode ? cat("(", byref ? dp[k] : dcopied[k], " + ", dts[k], ")") : "";
+            string payload = et->enu->varmode ? cat("(", byref ? dp[k] : dcopied[k], " + ", PayloadAt(ei, vi), ")") : "";
             if (byref) {
                 if (IsBytesT(vt)) vargs[k] = payload;
                 else {

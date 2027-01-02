@@ -844,7 +844,7 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                     }
                     int64_t total = 0;
                     auto offs = FieldByteOffsets(st->fields, inst->ftypes, total, ptr_bytes);
-                    int64_t st_sz = total;
+                    int64_t st_sz = total < 0 ? 0 : total;
                     int64_t st_align = ParseStructAlign(st->notes);
                     for (size_t i = 0; i < st->fields.size() && i < inst->ftypes.size(); i++) {
                         if (st->fields[i].ispad) continue;
@@ -855,8 +855,8 @@ inline void EnsureDeclTables(const Ast &ast, ComptimeDecl &out, const Purity *pu
                             auto fsz = TypeByteSize(inst->ftypes[i], ptr_bytes);
                             out.S(DT_FIELD_LAYOUT, qname);
                             out.S(DT_FIELD_LAYOUT, st->fields[i].name);
-                            out.I(DT_FIELD_LAYOUT, offs[i]);
-                            out.I(DT_FIELD_LAYOUT, fsz);
+                            out.I(DT_FIELD_LAYOUT, offs[i] < 0 ? 0 : offs[i]);
+                            out.I(DT_FIELD_LAYOUT, fsz < 0 ? 0 : fsz);
                             out.I(DT_FIELD_LAYOUT, fa);
                         }
                     }

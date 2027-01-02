@@ -482,7 +482,9 @@ GOOSE_IMPL Node *TypeCheck::EvalConstQueryNode(ConstQuery *q) {
     switch (q->query) {
         case Q_SIZEOF: {
             auto t = resolve_type(q->types[0], "sizeof");
-            return ast.New<IntLit>(q->line, TypeByteSize(t, ptr_bytes));
+            auto sz = TypeByteSize(t, ptr_bytes);
+            if (sz < 0) Error(q, cat("sizeof requires a fixed-size type, got ", TypeStr(t)));
+            return ast.New<IntLit>(q->line, sz);
         }
         case Q_ALIGNOF: {
             auto t = resolve_type(q->types[0], "alignof");
@@ -496,8 +498,12 @@ GOOSE_IMPL Node *TypeCheck::EvalConstQueryNode(ConstQuery *q) {
             int64_t total = 0;
             auto offs = FieldByteOffsets(inst->st->fields, inst->ftypes, total, ptr_bytes);
             for (size_t i = 0; i < inst->st->fields.size(); i++) {
-                if (!inst->st->fields[i].ispad && inst->st->fields[i].name == fname)
+                if (!inst->st->fields[i].ispad && inst->st->fields[i].name == fname) {
+                    if (offs[i] < 0)
+                        Error(q, cat("offsetof cannot compute static offset of field ", fname,
+                                     " after a variable-size field in ", TypeStr(t)));
                     return ast.New<IntLit>(q->line, offs[i]);
+                }
             }
             Error(q, cat("struct ", TypeStr(t), " has no field named ", fname));
         }

@@ -134,25 +134,31 @@ struct ContractProver {
         st.u128s.erase(v);
         EraseFieldsOf(v);
     }
-    static bool ContainsRefOrSlice(TypeExpr *t, int depth = 0) {
-        if (!t || depth > 12) return true;
+    static bool ContainsRefOrSlice(TypeExpr *t, unordered_set<const void *> &seen) {
+        if (!t) return true;
         switch (t->kind) {
             case TY_INT: case TY_FLT: case TY_BOOL: case TY_VOID: case TY_FN: return false;
             case TY_REF: case TY_SLICE: return true;
-            case TY_ARRAY: return t->arr ? ContainsRefOrSlice(t->arr->sub, depth + 1) : true;
+            case TY_ARRAY: return t->arr ? ContainsRefOrSlice(t->arr->sub, seen) : true;
             case TY_STRUCT:
                 if (!t->struc || !t->struc->inst) return true;
+                if (!seen.insert(t->struc->inst).second) return false;
                 for (auto ft : t->struc->inst->ftypes)
-                    if (ContainsRefOrSlice(ft, depth + 1)) return true;
+                    if (ContainsRefOrSlice(ft, seen)) return true;
                 return false;
             case TY_ENUM:
                 if (!t->enu || !t->enu->inst) return true;
+                if (!seen.insert(t->enu->inst).second) return false;
                 for (auto &vf : t->enu->inst->vftypes)
                     for (auto ft : vf)
-                        if (ContainsRefOrSlice(ft, depth + 1)) return true;
+                        if (ContainsRefOrSlice(ft, seen)) return true;
                 return false;
             default: return true;
         }
+    }
+    static bool ContainsRefOrSlice(TypeExpr *t) {
+        unordered_set<const void *> seen;
+        return ContainsRefOrSlice(t, seen);
     }
     bool IsOwnedLocal(VarDef *v) const {
         return v && !v->isparam && !v->isglobal && v->ownerspec == cur && !v->captured &&

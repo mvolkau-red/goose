@@ -1367,9 +1367,16 @@ static string LanesFor(const string &code) {
 // hash of the runtime's text, which names the runtime's entry point.
 string RuntimeVersion() {
     uint64_t h = 14695981039346656037ull;
-    for (auto &rf : RuntimeFiles())
-        for (auto c : string_view(rf.text)) h = (h ^ (uint8_t)c) * 1099511628211ull;
-    for (auto c : runtime_lanes_text) h = (h ^ (uint8_t)c) * 1099511628211ull;
+    auto mix = [&](string_view text) {
+        for (size_t i = 0; i < text.size(); i += 8) {
+            uint64_t word = 0;
+            memcpy(&word, text.data() + i, min(text.size() - i, (size_t)8));
+            h = (h ^ word) * 1099511628211ull;
+            h ^= h >> 32;
+        }
+    };
+    for (auto &rf : RuntimeFiles()) mix(rf.text);
+    mix(runtime_lanes_text);
     char buf[17];
     snprintf(buf, sizeof(buf), "%012llx", (unsigned long long)(h >> 16));
     return buf;
@@ -5894,6 +5901,14 @@ static void TestFn1OutBytes(const void *p, int64_t len) {
 
 static thread_local int g_main_depth = 0;
 
+#if defined(__SANITIZE_ADDRESS__)
+    #define GOOSE_ASAN 1
+#elif defined(__has_feature)
+    #if __has_feature(address_sanitizer)
+        #define GOOSE_ASAN 1
+    #endif
+#endif
+
 int Main(int argc, char **argv) {
     struct MainDepthGuard {
         MainDepthGuard() { g_main_depth++; }
@@ -9619,9 +9634,10 @@ int Main(int argc, char **argv) {
             rc = run(files[0]);
         }
         // CLI leak-on-exit: OS reclaims the arena & AST slabs instantly; skip per-node teardown.
-        (void)astp.release();
-        #if !defined(GOOSE_ASAN) && !defined(__SANITIZE_ADDRESS__)
+        // Strictly gated off ASAN, resident capture (LSP/dev), nested Main(), and multitest!
+        #if !defined(GOOSE_ASAN) && !defined(__SANITIZE_ADDRESS__) && !defined(GOOSE_NO_MAIN)
             if (g_main_depth == 1 && !g_resident_capture) {
+                (void)astp.release();
                 fflush(nullptr);
                 std::_Exit(rc);
             }
@@ -9716,13 +9732,6 @@ string ExePath(const char *argv0) {
 // A compiler built with AddressSanitizer gets half: when an exception leaves
 // frames behind, ASan's runtime clears their shadow only if they span under
 // 64 MB, and past that it reports errors in the memory later frames reuse.
-#if defined(__SANITIZE_ADDRESS__)
-    #define GOOSE_ASAN 1
-#elif defined(__has_feature)
-    #if __has_feature(address_sanitizer)
-        #define GOOSE_ASAN 1
-    #endif
-#endif
 #ifdef GOOSE_ASAN
     constexpr size_t COMPILERSTACK = (size_t)64 << 20;
 #else
@@ -9790,7 +9799,42 @@ int RunOnCompilerStack(const function<int()> &fn) {
 // limit; everywhere else it does nothing.
 extern "C" void gs_raise_main_stack(void);
 
+#if defined(__GLIBC__) && !defined(GOOSE_ASAN)
+// The compile thread makes many small allocations and frees few of them. A
+// heap of its own would ask the kernel for every few pages it grows by, so
+// it shares the main one, which grows in large steps, and in huge pages
+// where the system gives them on request. Skipped for long-lived resident
+// verbs (`lsp`, `dev`, `gpu-arena`, `--daemon`) to avoid arena contention/RSS bloat.
+static bool ShouldTuneAllocator(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        std::string_view a = argv[i];
+        if (a == "lsp" || a == "dev" || a == "gpu-arena" || a == "--daemon" || a == "--multitest")
+            return false;
+    }
+    return true;
+}
+
+static void TuneAllocator() {
+    constexpr uintptr_t STEP = (uintptr_t)64 << 20, HUGEPAGE = (uintptr_t)2 << 20;
+    mallopt(M_ARENA_MAX, 1);
+    mallopt(M_TOP_PAD, (int)STEP);
+    mallopt(M_TRIM_THRESHOLD, INT_MAX);
+    // The first block the heap has no room for makes it grow.
+    auto before = (uintptr_t)sbrk(0);
+    void *volatile block = malloc(128000);
+    free(block);
+    auto end = (uintptr_t)sbrk(0);
+    if (end <= before) return;
+    auto lo = end > STEP ? std::max(before, end - STEP) : before;
+    auto begin = (lo + HUGEPAGE - 1) & ~(HUGEPAGE - 1);
+    if (begin < end) madvise((void *)begin, end - begin, MADV_HUGEPAGE);
+}
+#endif
+
 int main(int argc, char **argv) {
+    #if defined(__GLIBC__) && !defined(GOOSE_ASAN)
+        if (ShouldTuneAllocator(argc, argv)) TuneAllocator();
+    #endif
     // Before anything that runs on this thread, including a JIT program,
     // whose runtime records the stack bounds from the limit in force then.
     gs_raise_main_stack();

@@ -333,6 +333,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             auto t = c->rettypes[0];
             auto tv = T();
             auto tn = [](TypeExpr *x) { string s; x->Dump(s); return s; };
+            unordered_set<const void *> ptr_seen;
             function<bool(TypeExpr *)> has_ptr_like = [&](TypeExpr *x) -> bool {
                 if (!x) return false;
                 if (x->kind == TY_SLICE) return true;
@@ -340,18 +341,22 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
                 if (x->kind == TY_ARRAY) return has_ptr_like(x->arr->sub);
                 if (x->kind == TY_STRUCT) {
                     auto si = SI(x);
+                    if (!si || !ptr_seen.insert(si).second) return false;
                     for (auto ft : si->ftypes) if (has_ptr_like(ft)) return true;
                     return false;
                 }
                 if (x->kind == TY_ENUM) {
                     auto ei = EIOf(x);
+                    if (!ei || !ptr_seen.insert(ei).second) return false;
                     for (auto &vf : ei->vftypes)
                         for (auto ft : vf) if (has_ptr_like(ft)) return true;
                     return false;
                 }
                 if (x->kind == TY_VARIANT) {
                     auto ei = EIVar(x);
-                    auto vi = ei->en->VariantIndex(x->var->variant);
+                    auto vi = ei ? ei->en->VariantIndex(x->var->variant) : -1;
+                    if (!ei || vi < 0 || (size_t)vi >= ei->vftypes.size() ||
+                        !ptr_seen.insert(&ei->vftypes[vi]).second) return false;
                     for (auto ft : ei->vftypes[vi]) if (has_ptr_like(ft)) return true;
                     return false;
                 }
@@ -833,11 +838,12 @@ GOOSE_IMPL vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             // (including its unsigned comparison for negative/large indices),
             // unless it is proven.
             auto x = GenPure(an[1]);
-            auto i = T();
-            if (c->nobc) L("int64_t ", i, " = ", x, ";");
-            else {
+            string i;
+            if (c->nobc) {
+                i = Checked("int64_t", x);
+            } else {
                 MayAbort(ln, AB_INDEX);
-                L("int64_t ", i, " = GS_IDX_AT(", x, ", ", lv.lenlv, ", ", CallerLoc(ln), ");");
+                i = Checked("int64_t", IndexCheck(x, lv.lenlv, CallerLoc(ln)));
             }
             Reserve(lv.flstk, "8");
             L("*(gs_i64 *)", Top(lv.flstk), " = ", i, ";");
@@ -1039,6 +1045,7 @@ GOOSE_IMPL vector<string> CodeGen::EmitPush(vector<Node *> &an, Line ln, bool no
         }
         // StoreElemAt's three cases, at the stack's top, which each moves
         // past the element.
+        Abandoning elemexit(*this, { lv.stk, cat("(uint8_t *)", e), "" });
         if (IsRelRef(elem))
             EmitRelStore(lv.stk, elem, ev, ln, RelValue(an[1]));
         else if (ev.empty()) GenConstruct(an[1], lv.stk, elem);
@@ -1080,8 +1087,10 @@ GOOSE_IMPL void CodeGen::EmitAppend(vector<Node *> &an, Line ln, bool nobc) {
     auto fresh = Is<Call>(src) || IsCtl(src);
     if (ak != A_LIMITED) NoteLen(lv.stk, v.lenlv, lv.lenroot);
     if (fresh && asrun && ak != A_LIMITED) {
-        auto nn = T();
+        auto nn = T(), base = T();
         L("int64_t ", nn, " = 0;");
+        L("uint8_t *", base, " = ", Top(lv.stk), ";");
+        Abandoning runexit(*this, { lv.stk, base, "" });
         GenAny(src, Dst { DK_STACK, lv.stk, st, nn });
         L(v.lenlv, " += ", nn, ";");
         return;
@@ -1093,6 +1102,7 @@ GOOSE_IMPL void CodeGen::EmitAppend(vector<Node *> &an, Line ln, bool nobc) {
         // elements belong to the appended run.
         auto base = T(), nn = T(), bytes = T();
         L("uint8_t *", base, " = ", Top(lv.stk), ";");
+        Abandoning runexit(*this, { lv.stk, base, "" });
         GenAny(src, Dst { DK_STACK, lv.stk, st });
         L("int64_t ", nn, " = *(gs_u32 *)(", base, " + 4);");
         L("int64_t ", bytes, " = ", nn, " * ", FixedSize(elem), ";");
@@ -1109,8 +1119,10 @@ GOOSE_IMPL void CodeGen::EmitAppend(vector<Node *> &an, Line ln, bool nobc) {
     // one is, and copied.
     if (auto al = Is<ArrayLit>(src); al && (IsBytesT(elem) || HasRelRef(elem))) {
         if (IsBytesT(elem)) {
-            auto nn = T();
+            auto nn = T(), base = T();
             L("int64_t ", nn, " = 0;");
+            L("uint8_t *", base, " = ", Top(lv.stk), ";");
+            Abandoning runexit(*this, { lv.stk, base, "" });
             GenArrayLit(al, lv.stk, nn);
             L(v.lenlv, " += ", nn, ";");
             return;
@@ -1154,7 +1166,7 @@ GOOSE_IMPL void CodeGen::EmitAppend(vector<Node *> &an, Line ln, bool nobc) {
         return;
     }
     assert(!lv.stk.empty());
-    EmitCopyElems(lv.stk, elem, se.elems, nn);
+    EmitCopyElems(lv.stk, elem, se.elems, nn, se.bytes);
     L(v.lenlv, " += ", nn, ";");
 }
 
@@ -1794,13 +1806,16 @@ GOOSE_IMPL void CodeGen::PayloadOf(Node *n, string &src, string &sz) {
         L("int64_t ", cnt, " = ", v.len, ";");
         se.elems = v.elems;
         se.n = cnt;
+        se.bytes = v.bytes;
     } else {
         se = GenSrcElems(n);
     }
     src = T();
     L("const uint8_t *", src, " = (const uint8_t *)(", se.elems, ");");
     sz = T();
-    if (IsFix(elem)) {
+    if (!se.bytes.empty()) {
+        L("int64_t ", sz, " = ", se.bytes, ";");
+    } else if (IsFix(elem)) {
         L("int64_t ", sz, " = (", se.n, ") * ", FixedSize(elem), ";");
     } else {
         auto i = T();
@@ -1854,11 +1869,11 @@ GOOSE_IMPL CodeGen::RzDest CodeGen::OpenRzDest(TypeExpr *t, Dst d0, Line ln, con
         auto at = d0.t && d0.t->kind == TY_ARRAY && d0.t->arr->akind == A_VAR ? d0.t
                   : resz ? nullptr : t;
         if (!at) Fail(ln, cat(what, "() needs a resizable or variable-array destination"));
-        rd.ls = LenStore(at->arr);
-        Reserve(rd.stk, cat(PrefixBytes(rd.ls)));
+        rd.at = at->arr;
+        Reserve(rd.stk, cat(PrefixBytes(rd.at)));
         rd.pref = T();
         L("uint8_t *", rd.pref, " = ", Top(rd.stk), ";");
-        Bump(rd.stk, cat(PrefixBytes(rd.ls)));
+        Bump(rd.stk, cat(PrefixBytes(rd.at)));
     }
     rd.elems = T();
     L("uint8_t *", rd.elems, " = ", Top(rd.stk), ";");
@@ -1866,7 +1881,7 @@ GOOSE_IMPL CodeGen::RzDest CodeGen::OpenRzDest(TypeExpr *t, Dst d0, Line ln, con
 }
 
 GOOSE_IMPL void CodeGen::CloseRzDest(RzDest &rd, const string &count) {
-    if (!rd.pref.empty()) EmitPrefixPatch(rd.pref, rd.ls, rd.stk, count, rd.elems);
+    if (!rd.pref.empty()) EmitPrefixPatch(rd.pref, rd.at, rd.stk, count, rd.elems);
     else L(rd.lenlv, " = ", count, ";");
 }
 

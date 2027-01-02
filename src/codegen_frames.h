@@ -465,22 +465,35 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         return ast.StdlibFile(sp->sf->line.fileidx) && !sp->sf->isexport &&
                !IsParBody(sp) && sp->sf != ast.MainFunction();
     };
-    auto has_rel_or_lim = [&](auto &&self, TypeExpr *t, bool want_rel, int depth) -> bool {
-        if (!t || depth > 16) return false;
-        if (t->kind == TY_REF) return want_rel ? IsRelRef(t) : self(self, t->ref->sub, false, depth + 1);
-        if (t->kind == TY_ARRAY) {
-            if (!want_rel && t->arr->akind == A_LIMITED) return true;
-            return self(self, t->arr->sub, want_rel, depth + 1);
-        }
-        if (t->kind == TY_STRUCT && t->struc && t->struc->inst) {
-            for (auto ft : t->struc->inst->ftypes)
-                if (self(self, ft, want_rel, depth + 1)) return true;
-        } else if (t->kind == TY_ENUM && t->enu && t->enu->inst) {
-            for (auto &vf : t->enu->inst->vftypes)
-                for (auto ft : vf)
-                    if (self(self, ft, want_rel, depth + 1)) return true;
-        }
-        return false;
+    auto has_rel_or_lim = [&](TypeExpr *t, bool want_rel) -> bool {
+        unordered_set<const void *> seen;
+        auto walk = [&](auto &&self, TypeExpr *cur) -> bool {
+            if (!cur) return false;
+            if (cur->kind == TY_REF) return want_rel ? IsRelRef(cur) : self(self, cur->ref->sub);
+            if (cur->kind == TY_ARRAY) {
+                if (!want_rel && cur->arr->akind == A_LIMITED) return true;
+                return self(self, cur->arr->sub);
+            }
+            if (cur->kind == TY_STRUCT && cur->struc && cur->struc->inst) {
+                if (!seen.insert(cur->struc->inst).second) return false;
+                for (auto ft : cur->struc->inst->ftypes)
+                    if (self(self, ft)) return true;
+            } else if (cur->kind == TY_ENUM && cur->enu && cur->enu->inst) {
+                if (!seen.insert(cur->enu->inst).second) return false;
+                for (auto &vf : cur->enu->inst->vftypes)
+                    for (auto ft : vf)
+                        if (self(self, ft)) return true;
+            } else if (cur->kind == TY_VARIANT && cur->var && cur->var->adt &&
+                       cur->var->adt->kind == TY_ENUM && cur->var->adt->enu->inst && cur->var->variant) {
+                auto ei = cur->var->adt->enu->inst;
+                auto vi = (size_t)ei->en->VariantIndex(cur->var->variant);
+                if (vi < ei->vftypes.size() && seen.insert(&ei->vftypes[vi]).second)
+                    for (auto ft : ei->vftypes[vi])
+                        if (self(self, ft)) return true;
+            }
+            return false;
+        };
+        return walk(walk, t);
     };
     auto is_ct_or_vol_builtin = [&](int b) -> bool {
         switch (b) {
@@ -504,16 +517,16 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                 return true;
             case B_COPY: {
                 auto rt0 = !c->rettypes.empty() ? c->rettypes[0] : nullptr;
-                return !has_rel_or_lim(has_rel_or_lim, c->exprtype, false, 0) &&
-                       !has_rel_or_lim(has_rel_or_lim, c->exprtype, true, 0) &&
-                       !has_rel_or_lim(has_rel_or_lim, rt0, false, 0) &&
-                       !has_rel_or_lim(has_rel_or_lim, rt0, true, 0);
+                return !has_rel_or_lim(c->exprtype, false) &&
+                       !has_rel_or_lim(c->exprtype, true) &&
+                       !has_rel_or_lim(rt0, false) &&
+                       !has_rel_or_lim(rt0, true);
             }
             case B_REPLACE: {
                 auto an = c->ArgNodes();
                 auto rt = !an.empty() && an[0] ? an[0]->exprtype : nullptr;
-                return !has_rel_or_lim(has_rel_or_lim, rt, true, 0) &&
-                       !has_rel_or_lim(has_rel_or_lim, rt, false, 0);
+                return !has_rel_or_lim(rt, true) &&
+                       !has_rel_or_lim(rt, false);
             }
             case B_ASSERT:
                 return c->nobc;
@@ -523,17 +536,22 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                 return false;
         }
     };
-    auto has_int_leaf = [&](auto &&self, TypeExpr *t, int depth) -> bool {
-        if (!t || depth > 16) return false;
-        if (t->kind == TY_REF) t = t->ref->sub;
-        if (!t) return false;
-        if (t->kind == TY_INT) return true;
-        if (t->kind == TY_ARRAY) return self(self, t->arr->sub, depth + 1);
-        if (t->kind == TY_STRUCT && t->struc && t->struc->inst) {
-            for (auto ft : t->struc->inst->ftypes)
-                if (self(self, ft, depth + 1)) return true;
-        }
-        return false;
+    auto has_int_leaf = [&](TypeExpr *t) -> bool {
+        unordered_set<const void *> seen;
+        auto walk = [&](auto &&self, TypeExpr *cur) -> bool {
+            if (!cur) return false;
+            if (cur->kind == TY_REF) cur = cur->ref->sub;
+            if (!cur) return false;
+            if (cur->kind == TY_INT) return true;
+            if (cur->kind == TY_ARRAY) return self(self, cur->arr->sub);
+            if (cur->kind == TY_STRUCT && cur->struc && cur->struc->inst) {
+                if (!seen.insert(cur->struc->inst).second) return false;
+                for (auto ft : cur->struc->inst->ftypes)
+                    if (self(self, ft)) return true;
+            }
+            return false;
+        };
+        return walk(walk, t);
     };
     auto div_is_safe_lit = [&](TypeExpr *t, Node *rhs) -> bool {
         if (!t) return false;
@@ -547,7 +565,7 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         if (!t) return true;
         if (t->kind == TY_REF) t = t->ref->sub;
         if (!t) return true;
-        if (t->kind != TY_INT) return has_int_leaf(has_int_leaf, t, 0);
+        if (t->kind != TY_INT) return has_int_leaf(t);
         if (nonneg || nochk) return false;
         return !div_is_safe_lit(t, rhs);
     };
@@ -555,26 +573,38 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         for (auto &nt : notes) if (nt.name == name) return true;
         return false;
     };
-    auto type_has_secret = [&](auto &&self, TypeExpr *t, int depth) -> bool {
-        if (!t || depth > 16) return false;
-        if (t->kind == TY_REF) return self(self, t->ref->sub, depth + 1);
-        if (t->kind == TY_SLICE) return self(self, t->sub, depth + 1);
-        if (t->kind == TY_ARRAY) return self(self, t->arr->sub, depth + 1);
-        if (t->kind == TY_STRUCT && t->struc && t->struc->st) {
-            if (has_note_vec(t->struc->st->notes, "secret")) return true;
-            for (auto &f : t->struc->st->fields)
-                if (has_note_vec(f.notes, "secret")) return true;
-            if (t->struc->inst)
-                for (auto ft : t->struc->inst->ftypes)
-                    if (self(self, ft, depth + 1)) return true;
-        } else if (t->kind == TY_ENUM && t->enu && t->enu->en) {
-            if (has_note_vec(t->enu->en->notes, "secret")) return true;
-            if (t->enu->inst)
-                for (auto &vf : t->enu->inst->vftypes)
-                    for (auto ft : vf)
-                        if (self(self, ft, depth + 1)) return true;
-        }
-        return false;
+    auto type_has_secret = [&](TypeExpr *t) -> bool {
+        unordered_set<const void *> seen;
+        auto walk = [&](auto &&self, TypeExpr *cur) -> bool {
+            if (!cur) return false;
+            if (cur->kind == TY_REF) return self(self, cur->ref->sub);
+            if (cur->kind == TY_SLICE) return self(self, cur->sub);
+            if (cur->kind == TY_ARRAY) return self(self, cur->arr->sub);
+            if (cur->kind == TY_STRUCT && cur->struc && cur->struc->st) {
+                if (has_note_vec(cur->struc->st->notes, "secret")) return true;
+                for (auto &f : cur->struc->st->fields)
+                    if (has_note_vec(f.notes, "secret")) return true;
+                if (cur->struc->inst && seen.insert(cur->struc->inst).second)
+                    for (auto ft : cur->struc->inst->ftypes)
+                        if (self(self, ft)) return true;
+            } else if (cur->kind == TY_ENUM && cur->enu && cur->enu->en) {
+                if (has_note_vec(cur->enu->en->notes, "secret")) return true;
+                if (cur->enu->inst && seen.insert(cur->enu->inst).second)
+                    for (auto &vf : cur->enu->inst->vftypes)
+                        for (auto ft : vf)
+                            if (self(self, ft)) return true;
+            } else if (cur->kind == TY_VARIANT && cur->var && cur->var->adt &&
+                       cur->var->adt->kind == TY_ENUM && cur->var->adt->enu->inst && cur->var->variant) {
+                auto ei = cur->var->adt->enu->inst;
+                if (has_note_vec(ei->en->notes, "secret")) return true;
+                auto vi = (size_t)ei->en->VariantIndex(cur->var->variant);
+                if (vi < ei->vftypes.size() && seen.insert(&ei->vftypes[vi]).second)
+                    for (auto ft : ei->vftypes[vi])
+                        if (self(self, ft)) return true;
+            }
+            return false;
+        };
+        return walk(walk, t);
     };
     struct SpecScan {
         vector<VarDef *> freevars;
@@ -618,10 +648,10 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
         for (auto &p : sp->sf->params)
             if (has_note_vec(p.notes, "secret")) sc.no_pure_attr = true;
         for (auto p : sp->params)
-            if (p && (has_note_vec(p->notes, "secret") || type_has_secret(type_has_secret, p->type, 0)))
+            if (p && (has_note_vec(p->notes, "secret") || type_has_secret(p->type)))
                 sc.no_pure_attr = true;
         for (auto pt : sp->argtypes)
-            if (type_has_secret(type_has_secret, pt, 0)) sc.no_pure_attr = true;
+            if (type_has_secret(pt)) sc.no_pure_attr = true;
         int last_fidx = -1;
         auto note_file = [&](Line l) {
             if (l.fileidx < 0) return;
@@ -738,7 +768,7 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
             }
             if (auto id = Is<Ident>(n)) {
                 auto v = id->vdef;
-                if (v && (has_note_vec(v->notes, "secret") || type_has_secret(type_has_secret, v->type, 0)))
+                if (v && (has_note_vec(v->notes, "secret") || type_has_secret(v->type)))
                     sc.no_pure_attr = true;
                 if (v && v->ownerspec != sp && !v->isglobal && seen.insert(v).second)
                     sc.freevars.push_back(v);
@@ -795,7 +825,7 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                         if (div_can_abort(b->exprtype, b->right, b->nonneg, b->nochk)) {
                             sc.direct_located = true;
                             sc.direct_may_abort = true;
-                        } else if (has_int_leaf(has_int_leaf, b->exprtype, 0) &&
+                        } else if (has_int_leaf(b->exprtype) &&
                                    !div_is_safe_lit(b->exprtype, b->right)) {
                             sc.has_site_dep = true;
                         }
@@ -805,37 +835,37 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                         if (div_can_abort(a->lval->exprtype, a->rhs, false, a->nochk)) {
                             sc.direct_located = true;
                             sc.direct_may_abort = true;
-                        } else if (has_int_leaf(has_int_leaf, a->lval->exprtype, 0) &&
+                        } else if (has_int_leaf(a->lval->exprtype) &&
                                    !div_is_safe_lit(a->lval->exprtype, a->rhs)) {
                             sc.has_site_dep = true;
                         }
                     }
                     if (a->lval && a->lval->exprtype &&
-                        (has_rel_or_lim(has_rel_or_lim, a->lval->exprtype, true, 0) ||
-                         has_rel_or_lim(has_rel_or_lim, a->lval->exprtype, false, 0))) {
+                        (has_rel_or_lim(a->lval->exprtype, true) ||
+                         has_rel_or_lim(a->lval->exprtype, false))) {
                         sc.direct_located = true;
                         sc.direct_may_abort = true;
                     }
                 } else if (auto vd = Is<VarDecl>(n)) {
                     for (auto d : vd->defs) {
                         if (d && d->type &&
-                            (has_rel_or_lim(has_rel_or_lim, d->type, true, 0) ||
-                             has_rel_or_lim(has_rel_or_lim, d->type, false, 0))) {
+                            (has_rel_or_lim(d->type, true) ||
+                             has_rel_or_lim(d->type, false))) {
                             sc.direct_located = true;
                             sc.direct_may_abort = true;
                         }
                     }
                 } else if (Is<ArrayLit>(n) || Is<StructLit>(n)) {
                     if (n->exprtype &&
-                        (has_rel_or_lim(has_rel_or_lim, n->exprtype, true, 0) ||
-                         has_rel_or_lim(has_rel_or_lim, n->exprtype, false, 0))) {
+                        (has_rel_or_lim(n->exprtype, true) ||
+                         has_rel_or_lim(n->exprtype, false))) {
                         sc.direct_located = true;
                         sc.direct_may_abort = true;
                     }
                 } else if (Is<Return>(n)) {
                     for (auto rt : sp->rets) {
-                        if (has_rel_or_lim(has_rel_or_lim, rt, true, 0) ||
-                            has_rel_or_lim(has_rel_or_lim, rt, false, 0)) {
+                        if (has_rel_or_lim(rt, true) ||
+                            has_rel_or_lim(rt, false)) {
                             sc.direct_located = true;
                             sc.direct_may_abort = true;
                         }
@@ -849,7 +879,7 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                 for (auto d : vd->defs) {
                     if (d) {
                         note_type(d->type);
-                        if (has_note_vec(d->notes, "secret") || type_has_secret(type_has_secret, d->type, 0))
+                        if (has_note_vec(d->notes, "secret") || type_has_secret(d->type))
                             sc.no_pure_attr = true;
                     }
                     if (d && d->type && d->type->kind != TY_VOID && d->type->kind != TY_FN &&
@@ -912,8 +942,8 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                             if (sinfo.count(c->spec)) {
                                 sc.call_locs.push_back({ c->spec, c->line });
                                 for (auto pt : c->spec->argtypes)
-                                    if (has_rel_or_lim(has_rel_or_lim, pt, true, 0) ||
-                                        has_rel_or_lim(has_rel_or_lim, pt, false, 0)) {
+                                    if (has_rel_or_lim(pt, true) ||
+                                        has_rel_or_lim(pt, false)) {
                                         sc.direct_located = true;
                                         sc.direct_may_abort = true;
                                     }
@@ -926,8 +956,8 @@ GOOSE_IMPL void CodeGen::CollectSpecs() {
                             if (d && sinfo.count(d)) {
                                 sc.call_locs.push_back({ d, c->line });
                                 for (auto pt : d->argtypes)
-                                    if (has_rel_or_lim(has_rel_or_lim, pt, true, 0) ||
-                                        has_rel_or_lim(has_rel_or_lim, pt, false, 0)) {
+                                    if (has_rel_or_lim(pt, true) ||
+                                        has_rel_or_lim(pt, false)) {
                                         sc.direct_located = true;
                                         sc.direct_may_abort = true;
                                     }
@@ -1383,6 +1413,10 @@ GOOSE_IMPL bool CodeGen::InConsOf(const string &stk) {
     return false;
 }
 
+GOOSE_IMPL void CodeGen::ShareConsTop(const string &stk) {
+    for (auto id : loopstack) if (loopcons[id] == stk) uncachedcons.insert(id);
+}
+
 // The lvalue for a stack's top, emitted as a placeholder: which form it
 // takes here depends on the regions, and those are only known once the
 // whole body is. A stack no class caches has one only inside a
@@ -1449,7 +1483,8 @@ GOOSE_IMPL void CodeGen::MarkLoopEnd(int id) {
 // grow or shrink that stack while the value is under construction (§3.10,
 // growth during construction), so no other spelling of it moves its top
 // meanwhile, and a call among the fields' initializers syncs it whatever
-// the call reaches.
+// the call reaches. Where an exit can name the same stack through a
+// reference or a `return from` channel, its top stays in memory (uncachedcons).
 GOOSE_IMPL int CodeGen::MarkConsBegin(const string &stk) {
     if (!markers || CacheableStk(stk) || InConsOf(stk)) return -1;
     return OpenRegion(stk);
@@ -1464,6 +1499,7 @@ GOOSE_IMPL CodeGen::TopCachePlan CodeGen::PlanTopCaches() {
     plan.fnlocals.resize(toporder.size());
     vector<int> fnwide(toporder.size(), 0);
     for (auto g : growth) {
+        if (uncachedcons.count(g.loop)) continue;
         if (g.loop < 0) fnwide[g.stk] = 1;
         else if (!plan.IsRegion(g.stk, g.loop)) plan.regions.push_back(g);
     }
@@ -1816,11 +1852,10 @@ GOOSE_IMPL void CodeGen::PopSc() {
     cscopes.pop_back();
 }
 
-// Restores for exiting down to (and including) scope index `to`.
-GOOSE_IMPL void CodeGen::EmitExitRestores(int to) {
+// Restores for exiting down to (and including) scope index `to`, with the
+// exit's own value, if it has one, landed on valstk (GenExitValue).
+GOOSE_IMPL void CodeGen::EmitExitRestores(int to, const string &valstk) {
     // A defer body run below may take exits of its own.
-    auto valstk = std::move(exitvalstk);
-    exitvalstk.clear();
     auto prop = propagating;
     for (auto i = (int)cscopes.size() - 1; i >= to; i--) {
         EmitAbandons(cscopes[i], to, valstk, prop);
@@ -1831,16 +1866,17 @@ GOOSE_IMPL void CodeGen::EmitExitRestores(int to) {
 }
 
 // An exit taken inside a whole assignment's right-hand side leaves the array
-// empty (§4.4): its top back at its base, its count 0. The top cannot go
-// back where the exit's own value, or a long-distance return's in flight,
-// was built after the array's partial contents on its stack: the array then
-// lies in a destination the exit hands that value, which leaves it behind
-// (§7.3), so it is left as it is. The stacks such a value may be on are the
-// one the exit's value was landed on, and where the exit leaves the
-// function, its destinations and those of the `return from` targets a
-// propagation may be headed for. A reference's stack may be any of those,
-// and is told apart at run time; two of the function's own stacks are
-// distinct, and none is a destination.
+// empty (§4.4): its top back at its base, its count 0. One taken inside an
+// element being built for an array leaves the array as it was before. The top
+// cannot go back where the exit's own value, or a long-distance return's in
+// flight, was built after the array's partial contents on its stack: the array
+// then lies in a destination the exit hands that value, which leaves it behind
+// (§7.3), so it is left as it is. The stacks such a value may be on are the one
+// the exit's value was landed on, and where the exit leaves the function, its
+// destinations and those of the `return from` targets a propagation may be
+// headed for. A reference's stack may be any of those, and is told apart at run
+// time; two of the function's own stacks are distinct, and none is a
+// destination.
 GOOSE_IMPL void CodeGen::EmitAbandons(const CScope &s, int to, const string &valstk, bool prop) {
     if (s.abandons.empty()) return;
     vector<string> held;
@@ -1866,14 +1902,32 @@ GOOSE_IMPL void CodeGen::EmitAbandons(const CScope &s, int to, const string &val
         for (auto &h : held)
             if (!own(h) || !own(a.stk)) Append(cond, cond.empty() ? "" : " && ", a.stk, " != ", h);
         if (!cond.empty()) {
+            // The exit may already have written this top through another
+            // name. Flushing a construction's local would overwrite it.
+            ShareConsTop(a.stk);
             L("if (", cond, ") {");
             ind++;
         }
         L(Top(a.stk), " = ", a.base, ";");
-        L(a.lenlv, " = 0;");
+        if (!a.lenlv.empty()) L(a.lenlv, " = 0;");
         if (!cond.empty()) {
             ind--;
             L("}");
+        }
+    }
+}
+
+// A named result handed back, by an exit through scope `to`, from inside
+// elements being built for it on its destination stk: they are no part of it.
+GOOSE_IMPL void CodeGen::AbandonElems(const string &stk, int to) {
+    // The push may be through a reference to the result. Restore the
+    // outermost matching base last, before measuring the returned bytes.
+    for (auto i = (int)cscopes.size() - 1; i >= to; i--) {
+        auto &as = cscopes[i].abandons;
+        for (auto it = as.rbegin(); it != as.rend(); ++it) {
+            if (!it->lenlv.empty()) continue;
+            if (it->stk == stk) L(TopW(stk), " = ", it->base, ";");
+            else L("if (", it->stk, " == ", stk, ") ", TopW(stk), " = ", it->base, ";");
         }
     }
 }

@@ -1862,7 +1862,7 @@ fn anti_slop_report(fail: bool, file: const u8[:], line: i64, msg: const u8[:]) 
     if fail { check_error(file, line, msg); } else { check_warn(file, line, msg); }
 }
 
-pure fn anti_slop_exempt(pool: const u8[:], notes: const NoteRow[:], owner: const u8[:]) -> bool {
+pure fn anti_slop_exempt(pool: const u8[:], notes: const DeclNote[:], owner: const u8[:]) -> bool {
     for nt in notes {
         if decl_str(pool, nt.owner) != owner { continue; }
         let nn = decl_str(pool, nt.name);
@@ -1872,7 +1872,7 @@ pure fn anti_slop_exempt(pool: const u8[:], notes: const NoteRow[:], owner: cons
     return false;
 }
 
-pure fn anti_slop_has_note(pool: const u8[:], notes: const NoteRow[:], owner: const u8[:], want: const u8[:]) -> bool {
+pure fn anti_slop_has_note(pool: const u8[:], notes: const DeclNote[:], owner: const u8[:], want: const u8[:]) -> bool {
     for nt in notes {
         if decl_str(pool, nt.owner) == owner && decl_str(pool, nt.name) == want { return true; }
     }
@@ -3045,7 +3045,7 @@ fn check_fn_waiver(pool: const u8[:], notes: const DeclNote[:], fn_name: const u
         var exp_s: const u8[:] = exp_k;
         if !has_rk {
             // Positional `"regime:rule", "reason", N` fallback
-            var p0: i64 = 0;
+            let p0: i64 = 0;
             let e0, ok0 = ct_note_scan_seg(args, p0);
             if ok0 && e0 > p0 {
                 rule_s = ct_unquote(ct_trim(args[p0..e0]));

@@ -2779,21 +2779,21 @@ recursive fn jsonb_patch_obj_path(cur_v: const u8[:], path: const u8[:], op: u8,
 
 fn jsonb_apply_patch_op(base_doc: const u8[:], op: u8, path: const u8[:], val_doc: const u8[:],
                         out: u8[>..]&) -> bool {
-    out.clear();
     let bv, bok = jsonb_root_val(base_doc);
-    if !bok { return false; }
+    if !bok { out.clear(); return false; }
     var nv: const u8[:] = val_doc[0..0];
     if op != JSONB_PATCH_REMOVE {
         let rv, rok = jsonb_root_val(val_doc);
-        if !rok { return false; }
+        if !rok { out.clear(); return false; }
         nv = rv;
     }
     var p = path;
     if p.len >= 2 && p[0] == '$' && (p[1] == '.' || p[1] == '/') { p = p[2..]; }
     else if p.len >= 1 && (p[0] == '/' || p[0] == '.') { p = p[1..]; }
-    binary::write_u32le(out, JSONB_MAGIC);
     var wk = JsonbWork {};
     if !jsonb_patch_obj_path(bv, p, op, nv, 0, wk) { out.clear(); return false; }
+    out.clear();
+    binary::write_u32le(out, JSONB_MAGIC);
     out.append(wk.v_slab[..]);
     return true;
 }

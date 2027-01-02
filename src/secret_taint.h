@@ -205,29 +205,37 @@ struct SecretTaintChecker {
         return nullptr;
     }
 
-    static bool TypeHasMutableRefOrSlice(const TypeExpr *t, int depth = 0) {
-        if (!t || depth > 12) return false;
-        if (t->kind == TY_REF) return !t->cq || (t->ref && TypeHasMutableRefOrSlice(t->ref->sub, depth + 1));
-        if (t->kind == TY_SLICE) return !t->cq || TypeHasMutableRefOrSlice(t->sub, depth + 1);
-        if (t->kind == TY_ARRAY && t->arr) return TypeHasMutableRefOrSlice(t->arr->sub, depth + 1);
+    static bool TypeHasMutableRefOrSlice(const TypeExpr *t, unordered_set<const void *> &seen) {
+        if (!t) return false;
+        if (t->kind == TY_REF) return !t->cq || (t->ref && TypeHasMutableRefOrSlice(t->ref->sub, seen));
+        if (t->kind == TY_SLICE) return !t->cq || TypeHasMutableRefOrSlice(t->sub, seen);
+        if (t->kind == TY_ARRAY && t->arr) return TypeHasMutableRefOrSlice(t->arr->sub, seen);
         if (t->kind == TY_STRUCT && t->struc && t->struc->inst) {
+            if (!seen.insert(t->struc->inst).second) return false;
             for (auto ft : t->struc->inst->ftypes)
-                if (TypeHasMutableRefOrSlice(ft, depth + 1)) return true;
+                if (TypeHasMutableRefOrSlice(ft, seen)) return true;
         }
         if (t->kind == TY_ENUM && t->enu && t->enu->inst) {
+            if (!seen.insert(t->enu->inst).second) return false;
             for (auto &vf : t->enu->inst->vftypes)
                 for (auto ft : vf)
-                    if (TypeHasMutableRefOrSlice(ft, depth + 1)) return true;
+                    if (TypeHasMutableRefOrSlice(ft, seen)) return true;
         }
         if (t->kind == TY_VARIANT && t->var && t->var->adt && t->var->adt->enu && t->var->adt->enu->en) {
             auto te = t->var->adt->enu;
             int vi = te->en->VariantIndex(t->var->variant);
             if (te->inst && vi >= 0 && (size_t)vi < te->inst->vftypes.size()) {
+                if (!seen.insert(&te->inst->vftypes[vi]).second) return false;
                 for (auto ft : te->inst->vftypes[vi])
-                    if (TypeHasMutableRefOrSlice(ft, depth + 1)) return true;
+                    if (TypeHasMutableRefOrSlice(ft, seen)) return true;
             }
         }
         return false;
+    }
+
+    static bool TypeHasMutableRefOrSlice(const TypeExpr *t) {
+        unordered_set<const void *> seen;
+        return TypeHasMutableRefOrSlice(t, seen);
     }
 
     static bool IsMutableOutParam(const VarDef *pm) {

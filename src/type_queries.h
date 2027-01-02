@@ -42,11 +42,11 @@ private:
                 return Visit(t->arr->sub, seen);
             case TY_STRUCT: {
                 auto i = t->struc->inst;
-                return i && i->validated && all(t->struc->args) && all(i->ftypes);
+                return i && i->validated && !i->pending && all(t->struc->args) && all(i->ftypes);
             }
             case TY_ENUM: {
                 auto i = t->enu->inst;
-                if (!i || !i->validated || !all(t->enu->args)) return false;
+                if (!i || !i->validated || i->pending || !all(t->enu->args)) return false;
                 for (auto &fs : i->vftypes) if (!all(fs)) return false;
                 return true;
             }
@@ -111,47 +111,87 @@ inline int64_t ParseStructAlign(const vector<Note> &notes, bool *has_align = nul
     return found;
 }
 
-inline int64_t ExplicitTypeAlign(const TypeExpr *t, int depth = 0);
+inline int64_t ExplicitTypeAlign(const TypeExpr *t, unordered_set<const void *> &seen);
 
-inline int64_t ExplicitStructAlign(const StructInst *inst, int depth = 0) {
-    if (!inst || inst->st->isroot || inst->st->issoa || depth > 64) return 1;
+inline int64_t ExplicitStructAlign(const StructInst *inst, unordered_set<const void *> &seen) {
+    if (!inst || inst->st->isroot || inst->st->issoa || !seen.insert(inst).second) return 1;
     int64_t a = ParseStructAlign(inst->st->notes);
     for (size_t i = 0; i < inst->st->fields.size() && i < inst->ftypes.size(); i++) {
         if (inst->st->fields[i].ispad) continue;
-        auto fa = ExplicitTypeAlign(inst->ftypes[i], depth + 1);
+        auto fa = ExplicitTypeAlign(inst->ftypes[i], seen);
         if (fa > a) a = fa;
     }
     return a;
 }
 
-inline int64_t ExplicitTypeAlign(const TypeExpr *t, int depth) {
-    if (!t || depth > 64) return 1;
+inline int64_t ExplicitStructAlign(const StructInst *inst) {
+    unordered_set<const void *> seen;
+    return ExplicitStructAlign(inst, seen);
+}
+
+inline int64_t ExplicitTypeAlign(const TypeExpr *t, unordered_set<const void *> &seen) {
+    if (!t) return 1;
     switch (t->kind) {
         case TY_ARRAY:
-            return t->arr->akind == A_FIXED ? ExplicitTypeAlign(t->arr->sub, depth + 1) : 1;
+            return t->arr->akind == A_FIXED ? ExplicitTypeAlign(t->arr->sub, seen) : 1;
         case TY_STRUCT:
-            return ExplicitStructAlign(t->struc->inst, depth);
+            return ExplicitStructAlign(t->struc->inst, seen);
         default: return 1;
     }
 }
 
-inline bool ContainsExplicitAlign(const TypeExpr *t, int depth = 0) {
-    if (!t || depth > 64) return false;
-    if (ExplicitTypeAlign(t, depth) > 1) return true;
+inline int64_t ExplicitTypeAlign(const TypeExpr *t) {
+    unordered_set<const void *> seen;
+    return ExplicitTypeAlign(t, seen);
+}
+
+inline bool ContainsExplicitAlign(const TypeExpr *t, unordered_set<const void *> &seen) {
+    if (!t) return false;
     switch (t->kind) {
         case TY_ARRAY:
-            return ContainsExplicitAlign(t->arr->sub, depth + 1);
+            return ContainsExplicitAlign(t->arr->sub, seen);
         case TY_STRUCT: {
             auto inst = t->struc->inst;
-            if (!inst || inst->st->isroot) return false;
+            if (!inst || inst->st->isroot || !seen.insert(inst).second) return false;
+            if (!inst->st->issoa && ParseStructAlign(inst->st->notes) > 1) return true;
             for (size_t i = 0; i < inst->st->fields.size() && i < inst->ftypes.size(); i++) {
-                if (!inst->st->fields[i].ispad && ContainsExplicitAlign(inst->ftypes[i], depth + 1))
+                if (!inst->st->fields[i].ispad && ContainsExplicitAlign(inst->ftypes[i], seen))
                     return true;
+            }
+            return false;
+        }
+        case TY_ENUM: {
+            auto inst = t->enu->inst;
+            if (!inst || !seen.insert(inst).second) return false;
+            for (size_t vi = 0; vi < inst->en->variants.size() && vi < inst->vftypes.size(); vi++) {
+                auto &fs = inst->en->variants[vi].fields;
+                auto &fts = inst->vftypes[vi];
+                for (size_t i = 0; i < fs.size() && i < fts.size(); i++) {
+                    if (!fs[i].ispad && ContainsExplicitAlign(fts[i], seen)) return true;
+                }
+            }
+            return false;
+        }
+        case TY_VARIANT: {
+            auto adt = t->var->adt;
+            auto inst = adt && adt->kind == TY_ENUM ? adt->enu->inst : nullptr;
+            if (!inst || !t->var->variant) return false;
+            auto vi = (size_t)inst->en->VariantIndex(t->var->variant);
+            if (vi >= inst->vftypes.size() || !seen.insert(&inst->vftypes[vi]).second) return false;
+            auto &fs = t->var->variant->fields;
+            auto &fts = inst->vftypes[vi];
+            for (size_t i = 0; i < fs.size() && i < fts.size(); i++) {
+                if (!fs[i].ispad && ContainsExplicitAlign(fts[i], seen)) return true;
             }
             return false;
         }
         default: return false;
     }
+}
+
+inline bool ContainsExplicitAlign(const TypeExpr *t) {
+    unordered_set<const void *> seen;
+    return ContainsExplicitAlign(t, seen);
 }
 
 inline bool TypeHoldsNote(const TypeExpr *t, string_view note, unordered_set<const void *> &seen) {
@@ -197,7 +237,7 @@ inline bool TypeHoldsNote(const TypeExpr *t, string_view note, unordered_set<con
             if (!inst || !t->var->variant) return false;
             if (HasNote(inst->en->notes, note)) return true;
             auto vi = (size_t)inst->en->VariantIndex(t->var->variant);
-            if (vi >= inst->vftypes.size()) return false;
+            if (vi >= inst->vftypes.size() || !seen.insert(&inst->vftypes[vi]).second) return false;
             auto &fs = t->var->variant->fields;
             auto &fts = inst->vftypes[vi];
             for (size_t i = 0; i < fs.size(); i++) {
@@ -211,16 +251,19 @@ inline bool TypeHoldsNote(const TypeExpr *t, string_view note, unordered_set<con
     }
 }
 
-inline int64_t TypeByteSize(const TypeExpr *t, int ptr_bytes = 8);
+inline int64_t TypeByteSize(const TypeExpr *t, unordered_set<const void *> &seen, int ptr_bytes = 8);
 
 inline vector<int64_t> FieldByteOffsets(const vector<Field> &fields, const vector<TypeExpr *> &ftypes,
-                                        int64_t &total_out, int ptr_bytes = 8) {
+                                        int64_t &total_out, unordered_set<const void *> &seen,
+                                        int ptr_bytes = 8) {
     vector<int64_t> offs;
     offs.reserve(fields.size());
     int64_t off = 0;
+    bool var_or_cyclic = false;
     for (size_t i = 0; i < fields.size(); i++) {
         auto &f = fields[i];
-        offs.push_back(off);
+        offs.push_back(var_or_cyclic ? -1 : off);
+        if (var_or_cyclic) continue;
         if (f.ispad) {
             if (f.padsize >= 0) {
                 off += f.padsize;
@@ -239,12 +282,19 @@ inline vector<int64_t> FieldByteOffsets(const vector<Field> &fields, const vecto
                 off = (off + ea - 1) / ea * ea;
                 offs.back() = off;
             }
-            int64_t sz = TypeByteSize(ftypes[i], ptr_bytes);
+            int64_t sz = TypeByteSize(ftypes[i], seen, ptr_bytes);
+            if (sz < 0) { var_or_cyclic = true; continue; }
             if (sz > 0) off += sz;
         }
     }
-    total_out = off;
+    total_out = var_or_cyclic ? -1 : off;
     return offs;
+}
+
+inline vector<int64_t> FieldByteOffsets(const vector<Field> &fields, const vector<TypeExpr *> &ftypes,
+                                        int64_t &total_out, int ptr_bytes = 8) {
+    unordered_set<const void *> seen;
+    return FieldByteOffsets(fields, ftypes, total_out, seen, ptr_bytes);
 }
 
 inline int64_t LimitedLenBytes(int64_t cap) {
@@ -254,7 +304,7 @@ inline int64_t LimitedLenBytes(int64_t cap) {
     return 8;
 }
 
-inline int64_t TypeByteSize(const TypeExpr *t, int ptr_bytes) {
+inline int64_t TypeByteSize(const TypeExpr *t, unordered_set<const void *> &seen, int ptr_bytes) {
     if (!t) return 0;
     switch (t->kind) {
         case TY_INT:   return t->intstorage == IS_VARINT ? 8 : IntBytes(t->intstorage);
@@ -271,21 +321,26 @@ inline int64_t TypeByteSize(const TypeExpr *t, int ptr_bytes) {
         case TY_ARRAY: {
             auto &a = *t->arr;
             if (a.akind == A_FIXED) {
-                if (a.size < 0) return 0;
-                return a.size * TypeByteSize(a.sub, ptr_bytes);
+                if (a.size < 0) return -1;
+                auto esz = TypeByteSize(a.sub, seen, ptr_bytes);
+                return esz < 0 ? -1 : a.size * esz;
             }
             if (a.akind == A_LIMITED) {
-                if (a.size < 0) return 0;
-                return LimitedLenBytes(a.size) + a.size * TypeByteSize(a.sub, ptr_bytes);
+                if (a.size < 0) return -1;
+                auto esz = TypeByteSize(a.sub, seen, ptr_bytes);
+                return esz < 0 ? -1 : LimitedLenBytes(a.size) + a.size * esz;
             }
+            if (a.akind == A_VAR) return -1;
             // Resizable array header (`gs_rhdr`: `{ uint8_t *base; int64_t len; }` = ptr_bytes + 8).
             return ptr_bytes + 8;
         }
         case TY_STRUCT: {
             auto inst = t->struc->inst;
-            if (!inst) return 0;
+            if (!inst || !seen.insert(inst).second) return -1;
             int64_t sz = 0;
-            FieldByteOffsets(inst->st->fields, inst->ftypes, sz, ptr_bytes);
+            FieldByteOffsets(inst->st->fields, inst->ftypes, sz, seen, ptr_bytes);
+            seen.erase(inst);
+            if (sz < 0) return -1;
             auto ea = ExplicitTypeAlign(t);
             if (ea > 1) {
                 sz = sz == 0 ? ea : ((sz + ea - 1) / ea * ea);
@@ -293,59 +348,69 @@ inline int64_t TypeByteSize(const TypeExpr *t, int ptr_bytes) {
             return sz;
         }
         case TY_ENUM: {
+            if (t->enu->varmode) return -1;
             auto inst = t->enu->inst;
-            if (!inst) return 0;
+            if (!inst || !seen.insert(inst).second) return -1;
             auto nv = inst->en->variants.size();
             int64_t tagsz = nv <= 256 ? 1 : (nv <= 65536 ? 2 : 4);
             int64_t maxp = 0;
+            bool fail = false;
             for (size_t vi = 0; vi < nv && vi < inst->vftypes.size(); vi++) {
                 int64_t psz = 0;
-                FieldByteOffsets(inst->en->variants[vi].fields, inst->vftypes[vi], psz, ptr_bytes);
+                FieldByteOffsets(inst->en->variants[vi].fields, inst->vftypes[vi], psz, seen, ptr_bytes);
+                if (psz < 0) { fail = true; break; }
                 if (psz > maxp) maxp = psz;
             }
-            return tagsz + maxp;
+            seen.erase(inst);
+            return fail ? -1 : tagsz + maxp;
         }
         case TY_VARIANT: {
             auto adt = t->var->adt;
             auto inst = adt && adt->kind == TY_ENUM ? adt->enu->inst : nullptr;
-            if (!inst || !t->var->variant) return 0;
+            if (!inst || !t->var->variant) return -1;
             auto vi = (size_t)inst->en->VariantIndex(t->var->variant);
-            if (vi >= inst->vftypes.size()) return 0;
+            if (vi >= inst->vftypes.size() || !seen.insert(&inst->vftypes[vi]).second) return -1;
             int64_t psz = 0;
-            FieldByteOffsets(t->var->variant->fields, inst->vftypes[vi], psz, ptr_bytes);
+            FieldByteOffsets(t->var->variant->fields, inst->vftypes[vi], psz, seen, ptr_bytes);
+            seen.erase(&inst->vftypes[vi]);
             return psz;
         }
         default: return 0;
     }
 }
 
-inline int64_t TypeAlignOf(const TypeExpr *t, int ptr_bytes = 8) {
+inline int64_t TypeByteSize(const TypeExpr *t, int ptr_bytes = 8) {
+    unordered_set<const void *> seen;
+    return TypeByteSize(t, seen, ptr_bytes);
+}
+
+inline int64_t TypeAlignOf(const TypeExpr *t, unordered_set<const void *> &seen, int ptr_bytes = 8) {
     if (!t) return 1;
     switch (t->kind) {
         case TY_INT: case TY_FLT: case TY_REF: case TY_SLICE:
             return PadAlignOf(t, ptr_bytes);
         case TY_ARRAY:
-            if (t->arr->akind == A_FIXED) return TypeAlignOf(t->arr->sub, ptr_bytes);
+            if (t->arr->akind == A_FIXED) return TypeAlignOf(t->arr->sub, seen, ptr_bytes);
             if (t->arr->akind == A_LIMITED) {
                 auto la = t->arr->size >= 0 ? LimitedLenBytes(t->arr->size) : 1;
-                auto ea = TypeAlignOf(t->arr->sub, ptr_bytes);
+                auto ea = TypeAlignOf(t->arr->sub, seen, ptr_bytes);
                 return la > ea ? la : ea;
             }
             return 8;
         case TY_STRUCT: {
             auto inst = t->struc->inst;
-            if (!inst) return 1;
+            if (!inst || !seen.insert(inst).second) return 1;
             int64_t a = ParseStructAlign(inst->st->notes);
             for (size_t i = 0; i < inst->st->fields.size() && i < inst->ftypes.size(); i++) {
                 if (inst->st->fields[i].ispad) continue;
-                auto fa = TypeAlignOf(inst->ftypes[i], ptr_bytes);
+                auto fa = TypeAlignOf(inst->ftypes[i], seen, ptr_bytes);
                 if (fa > a) a = fa;
             }
             return a;
         }
         case TY_ENUM: {
             auto inst = t->enu->inst;
-            if (!inst) return 1;
+            if (!inst || !seen.insert(inst).second) return 1;
             auto nv = inst->en->variants.size();
             int64_t a = nv <= 256 ? 1 : (nv <= 65536 ? 2 : 4);
             for (size_t vi = 0; vi < nv && vi < inst->vftypes.size(); vi++) {
@@ -353,14 +418,35 @@ inline int64_t TypeAlignOf(const TypeExpr *t, int ptr_bytes = 8) {
                 auto &fts = inst->vftypes[vi];
                 for (size_t i = 0; i < fs.size() && i < fts.size(); i++) {
                     if (fs[i].ispad) continue;
-                    auto fa = TypeAlignOf(fts[i], ptr_bytes);
+                    auto fa = TypeAlignOf(fts[i], seen, ptr_bytes);
                     if (fa > a) a = fa;
                 }
             }
             return a;
         }
+        case TY_VARIANT: {
+            auto adt = t->var->adt;
+            auto inst = adt && adt->kind == TY_ENUM ? adt->enu->inst : nullptr;
+            if (!inst || !t->var->variant) return 1;
+            auto vi = (size_t)inst->en->VariantIndex(t->var->variant);
+            if (vi >= inst->vftypes.size() || !seen.insert(&inst->vftypes[vi]).second) return 1;
+            int64_t a = 1;
+            auto &fs = t->var->variant->fields;
+            auto &fts = inst->vftypes[vi];
+            for (size_t i = 0; i < fs.size() && i < fts.size(); i++) {
+                if (fs[i].ispad) continue;
+                auto fa = TypeAlignOf(fts[i], seen, ptr_bytes);
+                if (fa > a) a = fa;
+            }
+            return a;
+        }
         default: return 1;
     }
+}
+
+inline int64_t TypeAlignOf(const TypeExpr *t, int ptr_bytes = 8) {
+    unordered_set<const void *> seen;
+    return TypeAlignOf(t, seen, ptr_bytes);
 }
 
 }  // namespace goose

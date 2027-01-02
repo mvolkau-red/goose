@@ -336,7 +336,8 @@ GOOSE_IMPL string Binary::CgX(CodeGen &cg) {
     } else {
         // Copyable fixed operands are read before later statements (§2).
         // A hoisted divisor can select the failure arm of FixedDivX
-        // without using the dividend. Its own checks must run first.
+        // without using the dividend. The checks of a debug build, which
+        // stay in the dividend's text (§3.15), must run first.
         auto loopdiv = (op == T_DIV || op == T_MOD) && lt->kind == TY_INT && !cg.divmagic.empty();
         l = cg.GenOperandVal(left, loopdiv || cg.HasStmts(right));
         r = cg.GenVal(right);
@@ -354,9 +355,11 @@ GOOSE_IMPL string Binary::CgX(CodeGen &cg) {
         case T_PLUS: case T_MINUS: case T_MUL: case T_DIV: case T_MOD: {
             // Elementwise math on identical struct/fixed-array types (§6.1).
             if (!isint && !isflt) return cg.GenElemwise(this, l, r);
-            auto x = [&] { return cg.ArithX(op, lt, l, r, line, nonneg, safediv, "", "", nochk); };
+            auto x = [&](bool arm) {
+                return cg.ArithX(op, lt, l, r, line, nonneg, safediv, "", "", nochk, arm);
+            };
             CodeGen::Division dv;
-            return CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, l, x, line) : x();
+            return CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, l, x, line) : x(false);
         }
         case T_LT: case T_GT: case T_LTEQ: case T_GTEQ: {
             const char *o = op == T_LT ? " < " : op == T_GT ? " > "
@@ -1052,29 +1055,31 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
             auto take = cg.T();
             cg.L("{");
             cg.ind++;
-            cg.PushSc(CodeGen::SC_PLAIN);
             cg.L("uint8_t ", take, " = 0;");
             if (arm.pat.kind != P_WILDCARD) {
                 cg.L("if (", range_cond(arm), ") {");
                 cg.ind++;
             }
+            cg.PushSc(CodeGen::SC_PLAIN);
             if (arm.guard) {
                 auto gx = cg.GenPure(arm.guard);
                 cg.L("if (", gx, ") {");
                 cg.ind++;
+                cg.PushSc(CodeGen::SC_PLAIN);
                 cg.L(take, " = 1;");
                 cg.GenAt(arm.body, d);
+                cg.PopSc();
                 cg.ind--;
                 cg.L("}");
             } else {
                 cg.L(take, " = 1;");
                 cg.GenAt(arm.body, d);
             }
+            cg.PopSc();
             if (arm.pat.kind != P_WILDCARD) {
                 cg.ind--;
                 cg.L("}");
             }
-            cg.PopSc();
             cg.L("if (", take, ") goto ", end_lbl, ";");
             cg.ind--;
             cg.L("}");
@@ -1085,7 +1090,6 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
     }
     auto varmode = enumtype->enu->varmode;
     auto ei = cg.EIOf(enumtype);
-    auto ts = cg.TagSize(ei->en);
     string p, sv, tag;
     if (varmode || isref) {
         if (cg.IsResz(enumtype)) {
@@ -1114,7 +1118,7 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
         auto vt = cg.VariantType(enumtype, vi);
         auto bn = cg.LocalName(arm.binder);
         string payload = varmode
-            ? cat("(", p, " + ", ts, ")")
+            ? cat("(", p, " + ", cg.PayloadAt(ei, vi), ")")
             : (isref ? cat("((uint8_t *)&((", cg.CT(enumtype), " *)", p, ")->u.v_",
                            cg.Sanitize(variant->name), ")")
                      : "");
@@ -1164,7 +1168,7 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
             cg.L("} break;");
         }
         if (!haswild)
-            cg.L("default: GS_UNREACHABLE(", cg.LocArgs(line), ");");
+            cg.L("default: GS_UNREACHABLE(", cg.DebugLocArgs(line), ");");
         cg.L("}");
         cg.termjump = false;
         return;
@@ -1172,7 +1176,7 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
     auto end_lbl = cg.Lbl();
     for (size_t i = 0; i < arms.size(); i++) {
         auto &arm = arms[i];
-        if (!arm.guard && i + 1 == arms.size()) {
+        if (!arm.guard && arm.pat.kind == P_WILDCARD && i + 1 == arms.size()) {
             cg.L("{");
             cg.ind++;
             cg.PushSc(CodeGen::SC_PLAIN);
@@ -1186,7 +1190,6 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
         auto take = cg.T();
         cg.L("{");
         cg.ind++;
-        cg.PushSc(CodeGen::SC_PLAIN);
         cg.L("uint8_t ", take, " = 0;");
         if (arm.pat.kind != P_WILDCARD) {
             string c;
@@ -1197,24 +1200,27 @@ GOOSE_IMPL void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
             cg.L("if (", c, ") {");
             cg.ind++;
         }
+        cg.PushSc(CodeGen::SC_PLAIN);
         bind_enum(arm);
         if (arm.guard) {
             auto gx = cg.GenPure(arm.guard);
             cg.L("if (", gx, ") {");
             cg.ind++;
+            cg.PushSc(CodeGen::SC_PLAIN);
             cg.L(take, " = 1;");
             cg.GenAt(arm.body, d);
+            cg.PopSc();
             cg.ind--;
             cg.L("}");
         } else {
             cg.L(take, " = 1;");
             cg.GenAt(arm.body, d);
         }
+        cg.PopSc();
         if (arm.pat.kind != P_WILDCARD) {
             cg.ind--;
             cg.L("}");
         }
-        cg.PopSc();
         cg.L("if (", take, ") goto ", end_lbl, ";");
         cg.ind--;
         cg.L("}");
@@ -1298,7 +1304,7 @@ GOOSE_IMPL void InlineBlock::CgAny(CodeGen &cg, const Dst &d) {
             auto base = cg.T();
             cg.L("uint8_t *", base, " = ", cg.Top(d.s), ";");
             EmitBody(cg, Dst { DK_STACK, d.s, rt });
-            cg.EmitSlidePrefix(base, cg.LenStore(rt->arr), d.s, d.lenlv);
+            cg.EmitSlidePrefix(base, rt->arr, d.s, d.lenlv);
             return;
         }
     }
@@ -1580,11 +1586,11 @@ GOOSE_IMPL void Assign::CgStmt(CodeGen &cg) {
         // widening. A `/=` or `%=` divides by the magic number of a divisor a
         // loop fixed, as `/` and `%` do.
         auto r = cg.GenX(rhs);
-        auto x = [&] {
-            return cg.ArithX(op, lv.t, old, r, line, false, safediv, old, cat("(", r, ")"), nochk);
+        auto x = [&](bool arm) {
+            return cg.ArithX(op, lv.t, old, r, line, false, safediv, old, cat("(", r, ")"), nochk, arm);
         };
         CodeGen::Division dv;
-        cg.L(lv.s, " = ", CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, old, x, line) : x(),
+        cg.L(lv.s, " = ", CodeGen::AsDivision(this, dv) ? cg.FixedDivX(dv, old, x, line) : x(false),
              ";");
         return;
     }
@@ -1863,10 +1869,14 @@ GOOSE_IMPL void ForLoop::CgStmt(CodeGen &cg) {
     // Arrays and slices. The length re-reads each iteration (growth during
     // iteration is legal, §5.2); element access goes through the view. The
     // location's text is spelled into the loop, so the references and slices
-    // on its path are loaded again each iteration and the sequence is walked
-    // where it lies: the checker keeps the arrays those lie in from shrinking
-    // in the body (HoldForSequence).
-    auto lv = cg.GenLoc(iter);
+    // on its path are loaded again each iteration, with the checks of the
+    // path's indices, and the sequence is walked where it lies: the checker
+    // keeps the arrays those lie in from shrinking in the body
+    // (HoldForSequence). What GenLoc reads into a C variable on the way is
+    // not loaded again, though it should be: the array under an index that
+    // calls something, and a slice's elements (the expected failures
+    // for_repointed_call_index and for_repointed_slice_element).
+    auto lv = cg.GenLoc(iter, true);
     if (lv.t->kind == TY_REF) cg.DerefLoc(lv);
     auto v = cg.ArrayView(lv);
     CodeGen::ChunkScope checks(cg, this, "0", v.len);
@@ -2104,8 +2114,7 @@ GOOSE_IMPL void Return::CgStmt(CodeGen &cg) {
         if (cg.cscopes[i].kind == CodeGen::SC_IB && cg.cscopes[i].ib->sf == target) {
             // A function with several results is never inlined (Optimizer::Scan).
             assert(vals.size() <= 1);
-            if (!vals.empty()) cg.GenExitValue(vals[0], i);
-            cg.EmitExitRestores(i);
+            cg.EmitExitRestores(i, vals.empty() ? "" : cg.GenExitValue(vals[0], i));
             cg.cscopes[i].usedbrk = true;
             cg.L("goto ", cg.cscopes[i].brklbl, ";");
             cg.termjump = true;
