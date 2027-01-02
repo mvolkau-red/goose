@@ -2318,6 +2318,19 @@ pure fn strip_suffix(s: const u8[:], sfx: const u8[:]) -> const u8[:], bool {
     return s, false;
 }
 pure fn contains_bytes(s: const u8[:], sub: const u8[:]) -> bool { find_bytes(s, sub) >= 0 }
+// Whether slice `xs` contains contiguous subsequence `sub` (SIMD `find_bytes` fast path for bytes).
+// Generic over `T` (matching `find<T>`) so user-defined `contains(const u8[:], const u8[:])` shadows cleanly.
+pure fn contains<T>(xs: const T[:], sub: const T[:]) -> bool { find(xs, sub) >= 0 }
+// Strips a single leading UTF-8 BOM (`0xEF 0xBB 0xBF`), returning `s` unchanged if absent or `s.len < 3`.
+pure fn strip_utf8_bom(s: const u8[:]) -> rest: const u8[:] ensures rest.len <= s.len {
+    if s.len >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF { return s[3..]; }
+    return s;
+}
+// Replaces the contents of `dst` with `src` (replaces `dst.clear(); dst.append(src)`).
+inline fn set(dst: u8[>..]&, src: const u8[:]) {
+    dst.clear();
+    dst.append(src);
+}
 pure fn rsplit_once(s: const u8[:], sep: u8) -> const u8[:], const u8[:], bool {
     var i = s.len - 1;
     while i >= 0 {
@@ -2372,17 +2385,17 @@ pure inline fn ascii::hex_value(c: u8) -> digit: i64 ensures -1 <= digit && digi
 }
 
 // ASCII whitespace trimmed: a sub-slice of s, no copy.
-fn trim_start(s: u8[:]) -> rest: u8[:] ensures rest.len <= s.len {
+pure fn trim_start(s: u8[:]) -> rest: u8[:] ensures rest.len <= s.len {
     var i = 0;
     while i < s.len && is_space(s[i]) { i += 1; }
     return s[i..];
 }
-fn trim_end(s: u8[:]) -> rest: u8[:] ensures rest.len <= s.len {
+pure fn trim_end(s: u8[:]) -> rest: u8[:] ensures rest.len <= s.len {
     var e = s.len;
     while e > 0 && is_space(s[e - 1]) { e -= 1; }
     return s[..e];
 }
-fn trim(s: u8[:]) -> rest: u8[:] ensures rest.len <= s.len { trim_end(trim_start(s)) }
+pure fn trim(s: u8[:]) -> rest: u8[:] ensures rest.len <= s.len { trim_end(trim_start(s)) }
 
 // The parts between separators, as slices into s; empty parts are kept. The
 // parts are read-only views, so the same function serves a literal and a
@@ -2479,15 +2492,57 @@ fn each_line<F>(s: const u8[:]) {
     }
 }
 
+// Zero-alloc line iterator view (`s.lines()`, `s.lines().trim()`, `it.next()`, `it.each { ln => ... }`).
+// Splits on LF or CRLF, omitting a trailing empty line after a final LF (matching `each_line`).
+struct LinesView {
+    src:     const u8[:],
+    pos:     i64  = 0,
+    trimmed: bool = false,
+}
+
+pure inline fn lines(s: const u8[:]) -> LinesView {
+    return LinesView { src: s, pos: 0, trimmed: false };
+}
+
+pure inline fn trim(v: LinesView) -> LinesView {
+    return LinesView { src: v.src, pos: v.pos, trimmed: true };
+}
+
+fn next(v: LinesView&) -> const u8[:], bool {
+    if v.pos < 0 || v.pos >= v.src.len { return v.src[v.src.len..], false; }
+    let start = v.pos;
+    let nl = find_byte(v.src[start..], '\n');
+    var end = v.src.len;
+    if nl >= 0 {
+        end = start + nl;
+        v.pos = end + 1;
+        if end > start && v.src[end - 1] == '\r' { end -= 1; }
+    } else {
+        v.pos = v.src.len;
+    }
+    var line = v.src[start..end];
+    if v.trimmed { line = trim(line); }
+    return line, true;
+}
+
+fn each<F>(v: LinesView) {
+    if v.pos < 0 || v.pos >= v.src.len { return; }
+    if v.trimmed {
+        each_line(v.src[v.pos..]) { ln => F(trim(ln)); };
+    } else {
+        each_line(v.src[v.pos..]) { ln => F(ln); };
+    }
+}
+
 // The parts before and after the first sep, as slices into s, and true; or
 // s whole, an empty slice and false when sep is not in s. An empty sep is
 // never found, as split has it: s, "", false.
-fn split_once(s: u8[:], sep: u8) -> const u8[:], const u8[:], bool {
+pure fn split_once(s: const u8[:], sep: u8) -> const u8[:], const u8[:], bool {
     let i = find_byte(s, sep);
     if i < 0 { return s, s[s.len..], false; }
     return s[..i], s[i + 1..], true;
 }
-fn split_once(s: u8[:], sep: u8[:]) -> const u8[:], const u8[:], bool {
+pure fn split_once(s: const u8[:], sep: const u8[:]) -> const u8[:], const u8[:], bool {
     let i = if sep.len == 0 { -1 } else { find_bytes(s, sep) };
     if i < 0 { return s, s[s.len..], false; }
     return s[..i], s[i + sep.len..], true;
@@ -3695,6 +3750,79 @@ pure fn todo(msg: const u8[:] = "not yet implemented") {
 pure fn dbg<T>(x: T, loc: SrcLoc = SrcLoc {}) -> T {
     eprint("[dbg ", loc.file, ":", loc.line, " ", loc.func, "] ", x);
     return x;
+}
+
+// Stage 54A (`54A-SYNTAX-V2-STDLIB-ERGO`): Rye-style inline pipeline `.probe()` & `.tap()`.
+// Both compile to zero bytes of code and zero bytes of strings in `--release` via `const if !BUILD_RELEASE`.
+// Pass a string literal for `label` to guarantee 0B DCE in `--release`; use `.tap()` for dynamic formatting.
+inline fn probe<T>(x: T, label: const u8[:] = "", loc: SrcLoc = SrcLoc {}) -> T {
+    const if !BUILD_RELEASE {
+        if label.len > 0 {
+            eprint("[probe ", label, " ", loc.file, ":", loc.line, "] ", x);
+        } else {
+            eprint("[probe ", loc.file, ":", loc.line, "] ", x);
+        }
+    }
+    return x;
+}
+
+inline fn tap<T, F>(x: T) -> T {
+    const if !BUILD_RELEASE {
+        F(x);
+    }
+    return x;
+}
+
+// Stage 54A (`54A-SYNTAX-V2-STDLIB-ERGO`): Aligned ASCII table formatter over any struct slice via `fields<T>`.
+fn format_table<T>(out: u8[>..]&, rows: const T[:]) {
+    var widths: i64[>..] = [];
+    const for <N, A> in fields<T> { widths.push(N.len); }
+    let n_cols = widths.len;
+    if n_cols == 0 { return; }
+    var ci: i64 = 0;
+    var cell: u8[>..] = [];
+    for &r in rows {
+        ci = 0;
+        const for <N, A> in fields<T> {
+            cell.clear();
+            format(cell, r.A);
+            if cell.len > widths[ci] { widths[ci] = cell.len; }
+            ci += 1;
+        }
+    }
+    ci = 0;
+    const for <N, A> in fields<T> {
+        if ci > 0 { out.append(" | "); }
+        out.append(N);
+        if ci + 1 < n_cols { push_n(out, ' ', widths[ci] - N.len); }
+        ci += 1;
+    }
+    out.push('\n');
+    ci = 0;
+    const for <N, A> in fields<T> {
+        if ci > 0 { out.append("-+-"); }
+        push_n(out, '-', widths[ci]);
+        ci += 1;
+    }
+    out.push('\n');
+    for &r in rows {
+        ci = 0;
+        const for <N, A> in fields<T> {
+            if ci > 0 { out.append(" | "); }
+            cell.clear();
+            format(cell, r.A);
+            out.append(cell[..]);
+            if ci + 1 < n_cols { push_n(out, ' ', widths[ci] - cell.len); }
+            ci += 1;
+        }
+        out.push('\n');
+    }
+}
+
+fn table<T>(rows: const T[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    format_table(out, rows);
+    return out;
 }
 
 // Stage 49C (`CP-186a`): Canonical SplitMix64 64-bit avalanche mixer (replaces duplicated `mix64` helpers).
