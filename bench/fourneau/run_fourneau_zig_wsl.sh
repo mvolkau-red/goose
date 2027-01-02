@@ -9,8 +9,11 @@
 set -euo pipefail
 ulimit -n 65536 2>/dev/null || true
 
+REPO_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+GOOSE_COMPILER="${GOOSE_COMPILER:-$REPO_DIR/build/goose}"
 ZIG_BIN="${ZIG_BIN:-$HOME/bench_ref/fourneau-dragrace/competitors/fourneau-zig/zig-out/bin/fourneau-zig}"
 GOOSE_BIN="${GOOSE_BIN:-$HOME/fourneau_goose}"
+COMPARE_BIN="${COMPARE_BIN:-/tmp/fourneau_compare}"
 WORKLOADS="${WORKLOADS:-$HOME/bench_ref/fourneau-dragrace/workloads}"
 OHA="${OHA:-$HOME/tools/oha}"
 WARMUP="${WARMUP:-2s}"
@@ -18,6 +21,16 @@ DURATION="${DURATION:-5s}"
 PORT_ZIG="${PORT_ZIG:-18080}"
 PORT_GOOSE="${PORT_GOOSE:-18081}"
 PORT_TLS="${PORT_TLS:-18443}"
+
+if [[ "${P16_BENCH:-0}" == "1" || "${CON10K_BENCH:-0}" == "1" ]]; then
+  if [[ ! -x "$COMPARE_BIN" || "$REPO_DIR/bench/fourneau/compare.goose" -nt "$COMPARE_BIN" ]]; then
+    if [[ ! -x "$GOOSE_COMPILER" ]]; then
+      echo "ERROR: missing $COMPARE_BIN and $GOOSE_COMPILER to build bench/fourneau/compare.goose" >&2
+      exit 1
+    fi
+    (cd "$REPO_DIR" && "$GOOSE_COMPILER" build --release --cpu=native -o "$COMPARE_BIN" bench/fourneau/compare.goose)
+  fi
+fi
 
 for b in "$ZIG_BIN" "$GOOSE_BIN" "$OHA"; do
   if [[ ! -x "$b" ]]; then
@@ -110,80 +123,14 @@ bench_server() {
 
   run_oha "Plaintext H1 (256c)"        -c 256 "http://127.0.0.1:$port/plaintext"
   if [[ "${P16_BENCH:-0}" == "1" ]]; then
-    # Real HTTP/1.1 depth-16 pipelining (oha --burst-delay 0s does NOT pipeline H1).
-    taskset -c 4-11 python3 - "$port" "${DURATION%s}" <<'PY'
-import socket, sys, threading, time
-port, dur = int(sys.argv[1]), float(sys.argv[2])
-req = b"GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" * 16
-counts = [0] * 32
-t0 = time.monotonic()
-stop = t0 + dur
-def worker(idx):
-    c = 0
-    try:
-        s = socket.create_connection(("127.0.0.1", port), timeout=5)
-        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        tail = b""
-        while time.monotonic() < stop:
-            s.sendall(req)
-            got = 0
-            eof = False
-            while got < 16:
-                chunk = s.recv(65536)
-                if not chunk:
-                    eof = True
-                    break
-                data = tail + chunk
-                got += data.count(b"HTTP/1.1 200")
-                tail = data[-11:]
-            c += got
-            if eof:
-                break
-        s.close()
-    except OSError:
-        pass
-    counts[idx] = c
-ts = [threading.Thread(target=worker, args=(i,)) for i in range(32)]
-for t in ts: t.start()
-for t in ts: t.join()
-elapsed = max(1e-6, time.monotonic() - t0)
-tot = sum(counts)
-print(f"Plaintext H1 P16 (32c x p16): {tot/elapsed:,.0f} req/s (total={tot})")
-PY
+    # Zero-C `io_ring` + `SharedPage` depth-16 HTTP/1.1 pipelining (supersedes inline Python).
+    taskset -c 4-11 "$COMPARE_BIN" --port "$port" --name "Plaintext H1 P16" \
+      --mode=p16 --conns 32 --workers 4 --pipeline 16 --warmup "$WARMUP" --duration "$DURATION" --path /plaintext
   fi
   if [[ "${CON10K_BENCH:-0}" == "1" ]]; then
-    local rss_pre
-    rss_pre="$(rss_mib "$PID_SERVER")"
-    taskset -c 4-11 python3 - "$port" "$PID_SERVER" "$rss_pre" <<'PY'
-import resource, socket, sys, time
-soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-want = min(32768, hard) if hard != resource.RLIM_INFINITY else 32768
-if soft < want:
-    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
-port, pid, rss_pre = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
-conns = []
-target = 10000
-for i in range(target):
-    try:
-        s = socket.create_connection(("127.0.0.1", port), timeout=2)
-        s.sendall(b"GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-        _ = s.recv(256)
-        conns.append(s)
-    except OSError:
-        break
-time.sleep(0.2)
-rss_post = rss_pre
-for line in open(f"/proc/{pid}/status"):
-    if line.startswith("VmRSS:"):
-        rss_post = int(line.split()[1]) / 1024.0
-        break
-n = len(conns)
-delta_kib = max(0.0, (rss_post - rss_pre) * 1024.0)
-per_conn = (delta_kib / n) if n else 0.0
-note = "" if n == target else f" [WARN: capped at {n}/{target}]"
-print(f"CON-10K RSS: open={n}/{target}, rss_pre={rss_pre:.2f} MiB, rss_post={rss_post:.2f} MiB, delta={delta_kib:.1f} KiB ({per_conn:.2f} KiB/conn){note}")
-for s in conns: s.close()
-PY
+    # Zero-C `io_ring` CON-10K concurrent connection + VmRSS delta probe (supersedes inline Python).
+    taskset -c 4-11 "$COMPARE_BIN" --port "$port" --mode=con10k --conns 10000 --workers 1 \
+      --hold-ms 200 --server-pid "$PID_SERVER" --path /plaintext
   fi
   if [[ -n "${OPEN_QPS:-}" ]]; then
     run_oha "Plaintext OPEN ($OPEN_QPS qps)" -c 64 -q "$OPEN_QPS" --latency-correction "http://127.0.0.1:$port/plaintext"

@@ -17,9 +17,11 @@ echo "=== Building bench/http_arena/server.goose & http_probe_harness.goose ==="
 echo "=== 1. Running RFC-9112 Smuggling & Protocol-Conformance Probe Harness ==="
 "$OUT_DIR/http_probe_harness"
 
+USE_OHA=1
 if ! command -v oha >/dev/null 2>&1; then
-    echo "oha not found in PATH; skipping live HTTP load phase (probe harness PASSED)."
-    exit 0
+    USE_OHA=0
+    echo "oha not found in PATH; falling back to zero-C io_ring bench/fourneau/compare.goose."
+    (cd "$REPO_DIR" && "$GOOSE_BIN" build --release --cpu=native -o "$OUT_DIR/fourneau_compare" bench/fourneau/compare.goose)
 fi
 
 NCPU="$(nproc 2>/dev/null || echo 4)"
@@ -36,10 +38,20 @@ sleep 0.5
 
 for ep in "/plaintext" "/json/25" "/static/app.js"; do
     echo "--- Endpoint: $ep ---"
-    if [ "$NCPU" -gt "$WORKERS" ]; then
-        taskset -c "${WORKERS}-$((NCPU-1))" oha -z "$DURATION" -c 128 --no-tui --latency-correction "http://127.0.0.1:${PORT}${ep}"
+    if [ "$USE_OHA" -eq 1 ]; then
+        if [ "$NCPU" -gt "$WORKERS" ]; then
+            taskset -c "${WORKERS}-$((NCPU-1))" oha -z "$DURATION" -c 128 --no-tui --latency-correction "http://127.0.0.1:${PORT}${ep}"
+        else
+            oha -z "$DURATION" -c 128 --no-tui --latency-correction "http://127.0.0.1:${PORT}${ep}"
+        fi
     else
-        oha -z "$DURATION" -c 128 --no-tui --latency-correction "http://127.0.0.1:${PORT}${ep}"
+        if [ "$NCPU" -gt "$WORKERS" ]; then
+            taskset -c "${WORKERS}-$((NCPU-1))" "$OUT_DIR/fourneau_compare" --port "$PORT" --name "HttpArena $ep" \
+                --mode=p1 --conns 64 --workers 4 --duration "$DURATION" --path "$ep" --bench-card
+        else
+            "$OUT_DIR/fourneau_compare" --port "$PORT" --name "HttpArena $ep" \
+                --mode=p1 --conns 64 --workers 4 --duration "$DURATION" --path "$ep" --bench-card
+        fi
     fi
 done
 echo "Peak RSS (KiB): $(awk '/VmHWM/{print $2}' /proc/$SPID/status 2>/dev/null || echo n/a)"
