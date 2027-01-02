@@ -1023,3 +1023,138 @@ fn bake_v2_auto(raw_gfm: const u8[:], name: const u8[:], raw_metal_json: const u
                    else { BAKE_V2_INT4_TMAC };
     return bake_v2(raw_gfm, name, mode, max_bytes);
 }
+
+// ---- Stage 54B (`54B-MHC-TRM-LOOP`): Dual Bake + Runtime Banach-Certified `bake_trm` ----
+struct BakedTrmCard {
+    in_d:             i64         = 0,
+    n_hid:            i64         = 0,
+    n_act:            i64         = 0,
+    max_steps:        i64         = 0,
+    norm_inf_up_bits: u64         = 0, // Outward-rounded ||W_rec||_inf < 1.0 certificate
+    gamma_eff_bits:   u64         = 0, // Outward-rounded Banach contraction rate < 1.0
+    rad_star_bits:    u64         = 0, // Outward-rounded certified basin radius
+    blake3_hex:       const u8[:] = "",
+}
+
+pure fn bake_f64_canon_bits(v: f64) -> u64 {
+    return float_text::f64_to_bits(if v == 0.0 { 0.0 } else { v });
+}
+
+pure fn bake_u64_le_bytes(v: u64) -> u8[8] {
+    var b: u8[8] = [0; 8];
+    for sh in 0..8 { b[sh] = ((v >> ((sh * 8) as! u64)) & 0xFF) as! u8; }
+    return b;
+}
+
+pure fn bake_f64_bits_const(cname: const u8[:], vals: const f64[:], n: i64) -> u8[>..] {
+    var out: u8[>..] = [];
+    out.append("const "); out.append(cname); out.append(": u64[");
+    out.append(ct_i64_dec(n)[..]); out.append("] = [");
+    for i in 0..n {
+        if i > 0 { out.append(", "); }
+        out.append(bake_u64_hex(bake_f64_canon_bits(vals[i]))[..]);
+    }
+    out.append("];\n");
+    return out;
+}
+
+// Pure-fail-closed comptime TRM baker (`--comptime-pure --comptime-strict` clean!):
+// Verifies outward-rounded `||W_rec||_inf < 1.0` & `gamma_eff < 1.0` at BAKE TIME via
+// `gfork_prism::banach_certify_mat_inf_up`, pins all weights + hyperparameters with BLAKE3-256,
+// and emits bit-exact `.rodata` weights + `pure fn <Name>_decide` which RE-VERIFIES `||W_rec||_inf < 1.0` at runtime!
+fn bake_trm(name: const u8[:], in_d: i64, n_hid: i64, n_act: i64,
+            w_in: const f64[:], w_rec: const f64[:], w_head: const f64[:],
+            km_alpha: f64 = 0.5, max_steps: i64 = 16, halt_eps: f64 = 1.0e-3,
+            elt_margin: f64 = 0.5) -> u8[>..] {
+    var out: u8[>..] = [];
+    if !bake_valid_ident(name) {
+        fail("gfork_ml::bake_trm: invalid identifier name", "gfork_ml::bake_trm", 1);
+        return out;
+    }
+    if in_d < 1 || in_d > 16 || n_hid < 2 || n_hid > 16 || n_act < 2 || n_act > 8 {
+        fail("gfork_ml::bake_trm: invalid dims (in_d 1..16, n_hid 2..16, n_act 2..8)", name, 1);
+        return out;
+    }
+    let n_in = n_hid * in_d;
+    let n_rec = n_hid * n_hid;
+    let n_hd = n_act * n_hid;
+    if w_in.len < n_in || w_rec.len < n_rec || w_head.len < n_hd {
+        fail("gfork_ml::bake_trm: weight slice too short for dims", name, 1);
+        return out;
+    }
+    if !f64_is_finite(km_alpha) || !(km_alpha > 0.0 && km_alpha <= 1.0) ||
+       !f64_is_finite(halt_eps) || !(halt_eps >= 0.0 && halt_eps <= 1.0e6) ||
+       !f64_is_finite(elt_margin) || !(elt_margin >= 0.0) ||
+       (halt_eps == 0.0 && elt_margin > 0.0) ||
+       max_steps < 1 || max_steps > 256 {
+        fail("gfork_ml::bake_trm: invalid TRM hyperparameters (km_alpha/halt_eps/elt_margin/max_steps 1..256)", name, 1);
+        return out;
+    }
+    for i in 0..n_in {
+        if !f64_is_finite(w_in[i]) { fail("gfork_ml::bake_trm: non-finite w_in", name, 1); return out; }
+    }
+    for i in 0..n_hd {
+        if !f64_is_finite(w_head[i]) { fail("gfork_ml::bake_trm: non-finite w_head", name, 1); return out; }
+    }
+    let norm_up, nok = gfork_prism::banach_mat_inf_norm_up(w_rec[..n_rec], n_hid, n_hid);
+    let gamma_up, rad_up, cok = gfork_prism::banach_certify_mat_inf_up(w_rec[..n_rec], n_hid, n_hid, km_alpha, 1.5);
+    if !nok || !(norm_up < 1.0) || !cok {
+        fail("gfork_ml::bake_trm: Banach contraction proof failed (||W_rec||_inf >= 1.0 or non-finite)", name, 1);
+        return out;
+    }
+
+    // Deterministic cross-OS BLAKE3-256 content pin over canonical IEEE-754 LE bits (dims + hyperparams + weights).
+    let km_bits = bake_f64_canon_bits(km_alpha);
+    let he_bits = bake_f64_canon_bits(halt_eps);
+    let em_bits = bake_f64_canon_bits(elt_margin);
+    var hbuf: u8[>..] = [];
+    hbuf.append("gfork.trm.v1");
+    hbuf.append(bake_u64_le_bytes(in_d as! u64)[..]);
+    hbuf.append(bake_u64_le_bytes(n_hid as! u64)[..]);
+    hbuf.append(bake_u64_le_bytes(n_act as! u64)[..]);
+    hbuf.append(bake_u64_le_bytes(max_steps as! u64)[..]);
+    hbuf.append(bake_u64_le_bytes(km_bits)[..]);
+    hbuf.append(bake_u64_le_bytes(he_bits)[..]);
+    hbuf.append(bake_u64_le_bytes(em_bits)[..]);
+    for i in 0..n_in { hbuf.append(bake_u64_le_bytes(bake_f64_canon_bits(w_in[i]))[..]); }
+    for i in 0..n_rec { hbuf.append(bake_u64_le_bytes(bake_f64_canon_bits(w_rec[i]))[..]); }
+    for i in 0..n_hd { hbuf.append(bake_u64_le_bytes(bake_f64_canon_bits(w_head[i]))[..]); }
+    let dig = blake3::hash_pure(hbuf[..]);
+    let dhex = bake_digest_hex(dig);
+
+    out.append("// Auto-emitted by gfork_ml::bake_trm (Dual Bake+Runtime Banach Proof, 0 Alloc, 0 Blocking)\n");
+    out.append("const "); out.append(name); out.append("_TRM_CARD: gfork_ml::BakedTrmCard = gfork_ml::BakedTrmCard {\n");
+    out.append("    in_d: "); out.append(ct_i64_dec(in_d)[..]); out.append(",\n");
+    out.append("    n_hid: "); out.append(ct_i64_dec(n_hid)[..]); out.append(",\n");
+    out.append("    n_act: "); out.append(ct_i64_dec(n_act)[..]); out.append(",\n");
+    out.append("    max_steps: "); out.append(ct_i64_dec(max_steps)[..]); out.append(",\n");
+    out.append("    norm_inf_up_bits: "); out.append(bake_u64_hex(bake_f64_canon_bits(norm_up))[..]); out.append(",\n");
+    out.append("    gamma_eff_bits: "); out.append(bake_u64_hex(bake_f64_canon_bits(gamma_up))[..]); out.append(",\n");
+    out.append("    rad_star_bits: "); out.append(bake_u64_hex(bake_f64_canon_bits(rad_up))[..]); out.append(",\n");
+    out.append("    blake3_hex: \""); out.append(dhex[..]); out.append("\",\n};\n");
+
+    var nm_in: u8[>..] = []; nm_in.append(name); nm_in.append("_W_IN_BITS");
+    var nm_rec: u8[>..] = []; nm_rec.append(name); nm_rec.append("_W_REC_BITS");
+    var nm_hd: u8[>..] = []; nm_hd.append(name); nm_hd.append("_W_HEAD_BITS");
+    out.append(bake_f64_bits_const(nm_in[..], w_in, n_in)[..]);
+    out.append(bake_f64_bits_const(nm_rec[..], w_rec, n_rec)[..]);
+    out.append(bake_f64_bits_const(nm_hd[..], w_head, n_hd)[..]);
+
+    out.append("pure fn "); out.append(name); out.append("_decide(x: const f64[:]) -> gfork_ml::TrmDecideOut {\n");
+    out.append("    var wi: f64["); out.append(ct_i64_dec(n_in)[..]); out.append("] = [0.0; "); out.append(ct_i64_dec(n_in)[..]); out.append("];\n");
+    out.append("    for i in 0.."); out.append(ct_i64_dec(n_in)[..]); out.append(" { wi[i] = float_text::f64_from_bits("); out.append(nm_in[..]); out.append("[i]); }\n");
+    out.append("    var wr: f64["); out.append(ct_i64_dec(n_rec)[..]); out.append("] = [0.0; "); out.append(ct_i64_dec(n_rec)[..]); out.append("];\n");
+    out.append("    for i in 0.."); out.append(ct_i64_dec(n_rec)[..]); out.append(" { wr[i] = float_text::f64_from_bits("); out.append(nm_rec[..]); out.append("[i]); }\n");
+    out.append("    var wh: f64["); out.append(ct_i64_dec(n_hd)[..]); out.append("] = [0.0; "); out.append(ct_i64_dec(n_hd)[..]); out.append("];\n");
+    out.append("    for i in 0.."); out.append(ct_i64_dec(n_hd)[..]); out.append(" { wh[i] = float_text::f64_from_bits("); out.append(nm_hd[..]); out.append("[i]); }\n");
+    out.append("    return gfork_ml::trm_mhc_decide_f64(x, wi[..], wr[..], wh[..], ");
+    out.append(ct_i64_dec(in_d)[..]); out.append(", "); out.append(ct_i64_dec(n_hid)[..]); out.append(", "); out.append(ct_i64_dec(n_act)[..]);
+    out.append(", float_text::f64_from_bits("); out.append(bake_u64_hex(km_bits)[..]);
+    out.append("), "); out.append(ct_i64_dec(max_steps)[..]);
+    out.append(", float_text::f64_from_bits("); out.append(bake_u64_hex(he_bits)[..]);
+    out.append("), float_text::f64_from_bits("); out.append(bake_u64_hex(em_bits)[..]);
+    out.append("));\n}\n");
+    out.append("#assert !effects<"); out.append(name); out.append("_decide>().has(Alloc) && !effects<");
+    out.append(name); out.append("_decide>().has(Blocking);\n");
+    return out;
+}
