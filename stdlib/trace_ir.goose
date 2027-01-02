@@ -61,11 +61,10 @@ root struct TraceLog {
     enabled:      bool            = true,
     events:       TraceEvent[>..] = [],
     pool:         u8[>..]         = [],
-    // Deduplicated span-interning table (open-addressed hash index into `pool`).
-    str_off:      i64[>..]        = [],
-    str_len:      i64[>..]        = [],
-    str_hash:     u64[>..]        = [],
-    buckets:      i64[>..]        = [],
+    // Deduplicated span-interning table (16-wide SIMD SwissTable index into `pool`).
+    str_off:      i64[>..]             = [],
+    str_len:      i64[>..]             = [],
+    span_idx:     dictionary<u64, i64> = dictionary<u64, i64> {},
     // CP-204 (`V5a`): Portable flat circular flight-recorder ring (0 allocs on record, native + wasm32!).
     ring_cap:       i64             = 0,
     ring_head:      i64             = 0,
@@ -84,11 +83,10 @@ fn clear(log: TraceLog&) {
     } else {
         log.events.clear();
     }
+    ::clear(log.span_idx);
     log.pool.clear();
     log.str_off.clear();
     log.str_len.clear();
-    log.str_hash.clear();
-    log.buckets.clear();
     log.pool_truncated = 0;
 }
 
@@ -98,17 +96,17 @@ fn init_flight_ring(log: TraceLog&, cap: i64 = 4096, pool_cap: i64 = 262144, str
     let c = if cap < 16 { 16 } else if cap > 1048576 { 1048576 } else { cap };
     log.events.clear();
     log.events.resize(c, TraceEvent {});
+    ::clear(log.span_idx);
     log.pool.clear();
     log.str_off.clear();
     log.str_len.clear();
-    log.str_hash.clear();
-    log.buckets.clear();
     log.ring_cap = c;
     log.ring_head = 0;
     log.ring_count = 0;
     log.ring_dropped = 0;
     log.ring_pool_cap = if pool_cap < 256 { 256 } else { pool_cap };
     log.ring_str_cap = if str_cap < 16 { 16 } else { str_cap };
+    ::reserve(log.span_idx, log.ring_str_cap);
     log.pool_truncated = 0;
     log.enabled = true;
 }
@@ -141,55 +139,28 @@ fn push_trace_event(log: TraceLog&, ev: TraceEvent) {
     }
 }
 
-pure fn span_hash64(s: const u8[:]) -> u64 {
-    let h = fnv1a_64(s);
-    return if h == 0 { 1 } else { h };
-}
-
 fn intern_log_span(log: TraceLog&, s: const u8[:]) -> i64, i64 {
     if s.len == 0 { return 0, 0; }
-    let h = span_hash64(s);
-    if log.buckets.len > 0 {
-        let mask0 = (log.buckets.len - 1) as! u64;
-        var slot0 = (h & mask0) as i64;
-        while log.buckets[slot0] >= 0 {
-            let si = log.buckets[slot0];
-            if log.str_hash[si] == h && log.str_len[si] == s.len {
-                let o = log.str_off[si];
-                if log.pool[o..o + s.len] == s { return o, s.len; }
-            }
-            slot0 = (slot0 + 1) & (log.buckets.len - 1);
+    let h = hash(s);
+    let hit = log.span_idx.get(h);
+    if hit {
+        let o = log.str_off[hit];
+        if log.str_len[hit] == s.len && log.pool[o..o + s.len] == s { return o, s.len; }
+        for i in 0..log.str_off.len {
+            let oi = log.str_off[i];
+            if log.str_len[i] == s.len && log.pool[oi..oi + s.len] == s { return oi, s.len; }
         }
     }
-    if log.ring_pool_cap > 0 && (log.pool.len + s.len > log.ring_pool_cap || log.str_off.len >= log.ring_str_cap) {
+    if log.ring_pool_cap > 0 && (s.len > log.ring_pool_cap - log.pool.len || log.str_off.len >= log.ring_str_cap) {
         log.pool_truncated += 1;
         return 0, 0;
     }
-    if log.buckets.len == 0 || (log.str_off.len + 1) * 2 > log.buckets.len {
-        let new_cap = if log.buckets.len == 0 { 64 } else { log.buckets.len * 2 };
-        log.buckets.clear();
-        log.buckets.resize(new_cap, -1);
-        let mask = (new_cap - 1) as! u64;
-        for si in 0..log.str_off.len {
-            var slot = (log.str_hash[si] & mask) as i64;
-            while log.buckets[slot] >= 0 {
-                slot = (slot + 1) & (new_cap - 1);
-            }
-            log.buckets[slot] = si;
-        }
-    }
-    let mask = (log.buckets.len - 1) as! u64;
-    var slot = (h & mask) as i64;
-    while log.buckets[slot] >= 0 {
-        slot = (slot + 1) & (log.buckets.len - 1);
-    }
     let off = log.pool.len;
     log.pool.append(s);
-    let idx = log.str_off.len;
+    let id = log.str_off.len;
     log.str_off.push(off);
     log.str_len.push(s.len);
-    log.str_hash.push(h);
-    log.buckets[slot] = idx;
+    if !hit { log.span_idx.insert(h, id); }
     return off, s.len;
 }
 
@@ -943,21 +914,6 @@ fn causal_slice_log(src: const TraceLog&, target_idx: i64, dst: TraceLog&) -> i6
 //   (c) Portable Offline CSR-DAG Critical-Path COZ (10%/25%/50% per-label shrink)
 // ============================================================================
 
-fn intern_key_idx(keys: csr::CsrBytes&, hmap: dictionary<u64, i64>&, k: const u8[:]) -> i64 {
-    let h = span_hash64(k);
-    let existing = hmap.get(h) ?? -1;
-    if existing >= 0 {
-        if csr::csr_get(keys, existing) == k { return existing; }
-        let n = csr::csr_len(keys);
-        for i in 0..n {
-            if csr::csr_get(keys, i) == k { return i; }
-        }
-    }
-    let id = csr::csr_push(keys, k);
-    if existing < 0 { let _ = hmap.insert(h, id); }
-    return id;
-}
-
 const U64_MAX_VAL: u64 = 0xFFFFFFFFFFFFFFFF;
 
 pure fn sat_add_u64(a: u64, b: u64) -> u64 {
@@ -978,8 +934,8 @@ fn format_signed_dur_compact(out: u8[>..]&, is_neg: bool, abs_d: u64) {
     }
 }
 
-fn agg_folded_weights(log: const TraceLog&, min_dur_ns: u64, keys: csr::CsrBytes&,
-                      hmap: dictionary<u64, i64>&, weights: u64[>..]&) -> u64 {
+fn agg_folded_weights(log: const TraceLog&, min_dur_ns: u64, keys: string_interner&,
+                      weights: u64[>..]&) -> u64 {
     var total: u64 = 0;
     var kbuf: u8[>..] = [];
     let n = event_count(log);
@@ -988,7 +944,7 @@ fn agg_folded_weights(log: const TraceLog&, min_dur_ns: u64, keys: csr::CsrBytes
         if min_dur_ns > 0 && ev.dur_ns < min_dur_ns { continue; }
         kbuf.clear();
         format_folded_stack(log, ev, kbuf);
-        let id = intern_key_idx(keys, hmap, kbuf[..]);
+        let id = keys.intern(kbuf[..]);
         while weights.len <= id { weights.push(0); }
         let w: u64 = if ev.dur_ns > 0 { ev.dur_ns } else { 1 };
         weights[id] = sat_add_u64(weights[id], w);
@@ -1004,13 +960,12 @@ fn diff_flamegraph(base_log: const TraceLog&, curr_log: const TraceLog&,
                    top_n: i64 = 3, min_dur_ns: u64 = 0) -> i64 {
     diff_out.clear();
     digest_out.clear();
-    var keys = csr::CsrBytes {};
-    var hmap = dictionary<u64, i64> {};
+    var keys = string_interner {};
     var base_w: u64[>..] = [];
     var curr_w: u64[>..] = [];
-    let base_tot = agg_folded_weights(base_log, min_dur_ns, keys, hmap, base_w);
-    let curr_tot = agg_folded_weights(curr_log, min_dur_ns, keys, hmap, curr_w);
-    let nk = csr::csr_len(keys);
+    let base_tot = agg_folded_weights(base_log, min_dur_ns, keys, base_w);
+    let curr_tot = agg_folded_weights(curr_log, min_dur_ns, keys, curr_w);
+    let nk = keys.count();
     while base_w.len < nk { base_w.push(0); }
     while curr_w.len < nk { curr_w.push(0); }
 
@@ -1024,13 +979,13 @@ fn diff_flamegraph(base_log: const TraceLog&, curr_log: const TraceLog&,
             let nb, ab = u64_delta(base_w[b], curr_w[b]);
             if aa != ab { aa > ab }
             else if na != nb { !na }
-            else { compare(csr::csr_get(keys, a), csr::csr_get(keys, b)) < 0 }
+            else { compare(keys.resolve(a), keys.resolve(b)) < 0 }
         };
     }
 
     for id in changed {
         let neg, abs_d = u64_delta(base_w[id], curr_w[id]);
-        diff_out.append(csr::csr_get(keys, id));
+        diff_out.append(keys.resolve(id));
         format(diff_out, " ", base_w[id], " ", curr_w[id], " ", if neg { "-" } else { "+" }, abs_d, "\n");
     }
 
@@ -1042,7 +997,7 @@ fn diff_flamegraph(base_log: const TraceLog&, curr_log: const TraceLog&,
     for ti in 0..show_n {
         let id = changed[ti];
         let neg, abs_d = u64_delta(base_w[id], curr_w[id]);
-        let k = csr::csr_get(keys, id);
+        let k = keys.resolve(id);
         let semi = rfind_byte(k, ';');
         let leaf = if semi >= 0 && semi + 1 < k.len { k[semi + 1..] } else { k };
         let leaf_tr = if leaf.len > 24 { leaf[..24] } else { leaf };
@@ -1226,7 +1181,7 @@ fn causal_coz_sensitivity(log: const TraceLog&, target_idx: i64,
     in_deg.resize(m, 0);
     var durs: u64[>..] = [];
     var node_lbl: i64[>..] = [];
-    var lbl_map = dictionary<u64, i64> {};
+    var lbl_intern = string_interner {};
     var lbl_base: u64[>..] = [];
     for ci in 0..m {
         let oi = cone[ci];
@@ -1236,7 +1191,8 @@ fn causal_coz_sensitivity(log: const TraceLog&, target_idx: i64,
         let lbl = span_str(log.pool, ev.label_off, ev.label_len);
         let act = span_str(log.pool, ev.actor_off, ev.actor_len);
         let tag = if lbl.len > 0 { lbl } else if act.len > 0 { act } else { "unknown" };
-        let lid = intern_key_idx(labels, lbl_map, tag);
+        let lid = lbl_intern.intern(tag);
+        if lid == csr::csr_len(labels) { let _ = csr::csr_push(labels, tag); }
         while lbl_base.len <= lid { lbl_base.push(0); }
         lbl_base[lid] = sat_add_u64(lbl_base[lid], d);
         node_lbl.push(lid);

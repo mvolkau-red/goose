@@ -3,6 +3,7 @@
 
 import std;
 import os;
+import string_dictionary;
 import vals;
 import interp;
 import pcal;
@@ -207,12 +208,6 @@ fn has_ann_tag(p: i64, ce: i64, tag: const u8[:]) -> bool {
     if !starts_with(src[p..ce], tag) { return false; }
     let e = p + tag.len;
     return e == ce || src[e] == ' ' || src[e] == '\t' || src[e] == ':' || src[e] == '\r';
-}
-
-fn name_id_str(s: const u8[:]) -> i64 {
-    let a = src.len;
-    src.append(s);
-    return name_id(a, src.len);
 }
 
 var pending_sometimes_tok: i64[>..] = [];
@@ -572,70 +567,38 @@ fn lex(from: i64, is_tla: bool = false) {
 }
 
 // ---------------------------------------------------------------- names
-// Identifier text is interned to a small integer, the name id.
-struct Name { a: i64, b: i64 }
-var names: Name[>..] = [];
-// Stage 47B (`CP-165`): O(1) open-addressed name interning table (`0` = empty, `idx + 1` = occupied).
-var names_ht_slots: i64[>..] = [];
-var names_ht_hash:  u64[>..] = [];
+// Identifier text is interned to a dense 0..N-1 ID via 16-wide SIMD SwissTable (`string_dictionary`).
+// Spellings live in non-root `name_bytes`/`name_ends` so `thread_fn` workers read `name_text` cleanly.
+var name_bytes: u8[>..]  = [];
+var name_ends:  i64[>..] = [];
+var name_idx             = string_dictionary<i64> {};
 
-pure fn name_fnv1a(s: const u8[:]) -> u64 {
-    return fnv1a_64(s);
-}
-
-fn names_ht_rehash(new_cap: i64) {
-    names_ht_slots.clear();
-    names_ht_hash.clear();
-    names_ht_slots.resize(new_cap, 0);
-    names_ht_hash.resize(new_cap, 0);
-    let mask = (new_cap - 1) as! u64;
-    for i in 0..names.len {
-        let h = name_fnv1a(src[names[i].a..names[i].b]);
-        var pos = (h & mask) as! i64;
-        while names_ht_slots[pos] != 0 { pos = (((pos + 1) as! u64) & mask) as! i64; }
-        names_ht_slots[pos] = i + 1;
-        names_ht_hash[pos] = h;
-    }
+fn names_reset() {
+    name_bytes.clear();
+    name_ends.clear();
+    name_idx.clear();
 }
 
 fn name_of(s: const u8[:]) -> i64 {
-    if names_ht_slots.len == 0 {
-        for nm, i in names { if src[nm.a..nm.b] == s { return i; } }
-        return -1;
-    }
-    let h = name_fnv1a(s);
-    let mask = (names_ht_slots.len - 1) as! u64;
-    var pos = (h & mask) as! i64;
-    while names_ht_slots[pos] != 0 {
-        let idx = names_ht_slots[pos] - 1;
-        if names_ht_hash[pos] == h && src[names[idx].a..names[idx].b] == s { return idx; }
-        pos = (((pos + 1) as! u64) & mask) as! i64;
-    }
-    return -1;
+    return get(name_idx, s) ?? -1;
 }
-fn name_id(a: i64, b: i64) -> i64 {
-    let s = src[a..b];
-    let need = (names.len + 1) * 2;
-    if names_ht_slots.len < need {
-        var cap: i64 = if names_ht_slots.len > 0 { names_ht_slots.len } else { 128 };
-        while cap < need { cap *= 2; }
-        names_ht_rehash(cap);
-    }
-    let h = name_fnv1a(s);
-    let mask = (names_ht_slots.len - 1) as! u64;
-    var pos = (h & mask) as! i64;
-    while names_ht_slots[pos] != 0 {
-        let idx = names_ht_slots[pos] - 1;
-        if names_ht_hash[pos] == h && src[names[idx].a..names[idx].b] == s { return idx; }
-        pos = (((pos + 1) as! u64) & mask) as! i64;
-    }
-    names.push(Name { a: a, b: b });
-    let idx = names.len - 1;
-    names_ht_slots[pos] = idx + 1;
-    names_ht_hash[pos] = h;
-    return idx;
+fn name_id_str(s: const u8[:]) -> i64 {
+    var id: i64 = 0;
+    with_entry(name_idx, s, name_ends.len) { val, inserted =>
+        if inserted {
+            name_bytes.append(s);
+            name_ends.push(name_bytes.len);
+        }
+        id = val;
+    };
+    return id;
 }
-fn name_text(id: i64) -> const u8[:] { src[names[id].a..names[id].b] }
+fn name_id(a: i64, b: i64) -> i64 { return name_id_str(src[a..b]); }
+fn name_text(id: i64) -> const u8[:] {
+    if id < 0 || id >= name_ends.len { abort("front.name_text: invalid name ID"); }
+    let start = if id == 0 { 0 } else { name_ends[id - 1] };
+    return name_bytes[start..name_ends[id]];
+}
 
 // ---------------------------------------------------------------- AST
 let N_NUM = 1;        // a = value id (interned at parse time)
@@ -3322,7 +3285,7 @@ recursive fn has_temporal_top(n: i64, depth: i64 = 0) -> bool {
     return false;
 }
 
-// A name that is not in the source: the text is appended to it and interned.
+// A synthetic name not in the source: interned directly into `name_bytes`/`name_idx` without mutating `src`.
 fn synth_name(text: const u8[:]) -> i64 { return name_id_str(text); }
 
 // The module a node of the source belongs to (the file stem), for TLC's wording of a refinement failure.
@@ -3339,6 +3302,7 @@ fn module_of_line(line: i64) -> const u8[:] {
 }
 
 fn load_model(spec_path: const u8[:], cfg_path: const u8[:]) {
+    names_reset();
 
     // Modules: the spec, then what it EXTENDS (looked up beside it and in the
     // library directories), parsed dependencies first.
