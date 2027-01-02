@@ -8,7 +8,7 @@
 //   5. Greedy Unsat-Core Minimization + `tla_ind1` CAS (`<150 ms` incremental re-proof!)
 namespace gfork_tla;
 
-import std, os, fs, proc, blake3, cas, json, core;
+import std, os, fs, proc, blake3, cas, json, core, audit, trace_ir;
 
 const PROTO_LOCK_SERVER:      i64 = 0;
 const PROTO_TWO_PHASE:        i64 = 1;
@@ -804,4 +804,193 @@ fn prove_param_spec(spec: const u8[:], cfg: const u8[:], rlimit: i64 = 2000000,
            " (mask=", mask, " unsafe=", uns, " unknown=", unk_cnt,
            " mined_cands=", mined_cands, " injected=", injected_cands, " proved_lemmas=", proved_lemmas, ")");
     return if all_proved { 0 } else { 1 }, out2[..];
+}
+
+// ============================================================================
+// 54A-SIMPLEX-RV-DRIFT: Bidirectional Endive/Daikon Production Drift Detector
+// ============================================================================
+// 1. Mines 100%-staging-stable unary invariants (`baseline_mask`) & non-vacuous pairwise
+//    implications (`impl_mask[i]`) over staging/VOPR traces or `ParamProtocol` state tables.
+// 2. Exports surviving candidates for Z3/Houdini promotion (`endive_drift_export_proposals`).
+// 3. Checks live production bitmasks in O(1) (`0` allocs on clean path!) and emits structured
+//    `trace_ir::EventKind.Fault` `"endive_drift"` alerts into `flight` on any violation.
+
+const ENDIVE_DRIFT_MAX_PREDS: i64 = 64;
+
+root struct EndiveDriftDetector {
+    pred_names:      u8[>..]  = [],
+    pred_offs:       i64[>..] = [],
+    n_preds:         i64      = 0,
+    active_mask:     u64      = 0,
+    baseline_mask:   u64      = 0,        // bit i == 1 iff pred i held on 100% of staging samples
+    seen_true_mask:  u64      = 0,        // bit i == 1 iff pred i was true on >=1 staging sample (non-vacuous LHS!)
+    impl_lhs_mask:   u64      = 0,        // bit i == 1 iff `impl_mask[i] != 0` after seal (0-iter fast path when unary-only!)
+    impl_mask:       u64[64]  = [0; 64],  // bit j of impl_mask[i] == 1 iff (pred_i => pred_j) held on 100% of staging
+    staging_samples: i64      = 0,
+    prod_samples:    i64      = 0,
+    drift_alerts:    i64      = 0,
+    drifted_mask:    u64      = 0,
+    sealed:          bool     = false,
+}
+
+fn endive_drift_init(d: EndiveDriftDetector&) {
+    d.pred_names.clear();
+    d.pred_offs.clear();
+    d.n_preds = 0;
+    d.active_mask = 0;
+    d.baseline_mask = 0;
+    d.seen_true_mask = 0;
+    d.impl_lhs_mask = 0;
+    for i in 0..ENDIVE_DRIFT_MAX_PREDS { d.impl_mask[i] = 0; }
+    d.staging_samples = 0;
+    d.prod_samples = 0;
+    d.drift_alerts = 0;
+    d.drifted_mask = 0;
+    d.sealed = false;
+}
+
+fn endive_drift_add_pred(d: EndiveDriftDetector&, name: const u8[:]) -> i64 {
+    if d.sealed || d.staging_samples > 0 || name.len == 0 || d.n_preds >= ENDIVE_DRIFT_MAX_PREDS { return -1; }
+    for i in 0..d.n_preds {
+        if endive_drift_pred_name(d, i) == name { return -1; }
+    }
+    let idx = d.n_preds;
+    flat_push(d.pred_names, d.pred_offs, name);
+    d.n_preds += 1;
+    d.active_mask |= (1 as u64) << (idx as! u64);
+    return idx;
+}
+
+pure fn endive_drift_pred_name(d: const EndiveDriftDetector&, idx: i64) -> const u8[:] {
+    return flat_get(d.pred_names[..], d.pred_offs[..], idx);
+}
+
+fn endive_drift_observe_staging(d: EndiveDriftDetector&, obs_mask: u64) -> bool {
+    if d.sealed || d.n_preds <= 0 { return false; }
+    let m = obs_mask & d.active_mask;
+    if d.staging_samples == 0 {
+        d.baseline_mask = m;
+        d.seen_true_mask = m;
+        for i in 0..d.n_preds {
+            let bit: u64 = (1 as u64) << (i as! u64);
+            d.impl_mask[i] = if (m & bit) != 0 { m } else { d.active_mask };
+        }
+    } else {
+        d.baseline_mask &= m;
+        d.seen_true_mask |= m;
+        for i in 0..d.n_preds {
+            let bit: u64 = (1 as u64) << (i as! u64);
+            if (m & bit) != 0 {
+                d.impl_mask[i] &= m;
+            }
+        }
+    }
+    d.staging_samples += 1;
+    return true;
+}
+
+// Seals staging training: prunes vacuous LHS implications (`seen_true_mask == 0`), self-implications,
+// and redundant implications whose RHS is already an unconditional unary invariant (`baseline_mask`).
+fn endive_drift_finalize_staging(d: EndiveDriftDetector&) -> bool {
+    if d.sealed || d.n_preds <= 0 || d.staging_samples <= 0 { return false; }
+    d.impl_lhs_mask = 0;
+    for i in 0..d.n_preds {
+        let bit: u64 = (1 as u64) << (i as! u64);
+        if (d.seen_true_mask & bit) == 0 {
+            d.impl_mask[i] = 0;
+        } else {
+            d.impl_mask[i] &= d.active_mask & (~bit) & (~d.baseline_mask);
+            if d.impl_mask[i] != 0 { d.impl_lhs_mask |= bit; }
+        }
+    }
+    d.sealed = true;
+    return true;
+}
+
+// Bidirectional bridge: trains an `EndiveDriftDetector` directly from a `ParamProtocol`'s
+// finite-state reachable truth table `cand_bits` (reusing `ParamProtocol` candidates up to 64!).
+fn endive_drift_from_protocol(p: const ParamProtocol&, d: EndiveDriftDetector&) -> bool {
+    endive_drift_init(d);
+    let nc = min(p.cand_is_prov.len, ENDIVE_DRIFT_MAX_PREDS);
+    if nc <= 0 || p.n_reach_states <= 0 || p.n_words <= 0 { return false; }
+    let need_words = (p.n_reach_states - 1) / 64 + 1;
+    if p.n_words < need_words || p.n_words > p.cand_bits.len / nc { return false; }
+    for ci in 0..nc {
+        let nm = flat_get(p.cn_data[..], p.cn_offs[..], ci);
+        let idx = if nm.len > 0 { endive_drift_add_pred(d, nm) }
+                  else { endive_drift_add_pred(d, str("pred_", ci)[..]) };
+        if idx < 0 { endive_drift_init(d); return false; }
+    }
+    for st in 0..p.n_reach_states {
+        let w = st >> 6;
+        let b = (st & 63) as! u64;
+        var obs: u64 = 0;
+        for ci in 0..nc {
+            if ((p.cand_bits[ci * p.n_words + w] >> b) & 1) != 0 {
+                obs |= (1 as u64) << (ci as! u64);
+            }
+        }
+        let _ = endive_drift_observe_staging(d, obs);
+    }
+    return endive_drift_finalize_staging(d);
+}
+
+// Exports mined 100%-staging-stable unary invariants & non-vacuous implications for Z3/Houdini promotion.
+fn endive_drift_export_proposals(d: const EndiveDriftDetector&, out: u8[>..]&) -> i64 {
+    out.clear();
+    if !d.sealed { return 0; }
+    var cnt: i64 = 0;
+    for i in 0..d.n_preds {
+        let bit: u64 = (1 as u64) << (i as! u64);
+        if (d.baseline_mask & bit) != 0 {
+            if cnt > 0 { out.push('\n'); }
+            format(out, "INV ", endive_drift_pred_name(d, i));
+            cnt += 1;
+        }
+    }
+    for i in 0..d.n_preds {
+        var im = d.impl_mask[i];
+        while im != 0 {
+            let j = ctz(im);
+            im &= im - 1;
+            if cnt > 0 { out.push('\n'); }
+            format(out, "IMP ", endive_drift_pred_name(d, i), " => ", endive_drift_pred_name(d, j));
+            cnt += 1;
+        }
+    }
+    return cnt;
+}
+
+// Online production drift check (`0` allocs on clean path!):
+// Returns bitmask of violated staging-stable predicates (0 = clean). On drift, increments
+// `d.drift_alerts`, updates `d.drifted_mask`, and logs a structured `Fault` into `flight`.
+fn endive_drift_check(d: EndiveDriftDetector&, prod_obs_mask: u64,
+                      flight: trace_ir::TraceLog&, actor: const u8[:]) -> u64 {
+    if !d.sealed || d.staging_samples <= 0 { return 0; }
+    d.prod_samples += 1;
+    let m = prod_obs_mask & d.active_mask;
+    var viol: u64 = d.baseline_mask & (~m);
+    var lhs = m & d.impl_lhs_mask;
+    while lhs != 0 {
+        let i = ctz(lhs);
+        lhs &= lhs - 1;
+        viol |= d.impl_mask[i] & (~m);
+    }
+    if viol == 0 { return 0; }
+    d.drift_alerts += 1;
+    d.drifted_mask |= viol;
+    if flight.enabled {
+        let first_idx = ctz(viol);
+        let pnm = endive_drift_pred_name(d, first_idx);
+        let n_bits = popcount(viol);
+        var lbl: u8[>..] = [];
+        if n_bits == 1 {
+            format(lbl, "drift:", pnm);
+        } else {
+            format(lbl, "drift:", pnm, "(+", n_bits - 1, ")");
+        }
+        trace_ir::record(flight, 0, d.drift_alerts as! u64, 0, 0,
+                         trace_ir::EventKind.Fault, actor, "endive_drift", lbl[..]);
+    }
+    return viol;
 }

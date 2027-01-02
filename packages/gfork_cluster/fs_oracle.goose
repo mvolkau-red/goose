@@ -37,12 +37,18 @@ root struct SimPosixFs {
     dir_dirty:   bool          = false,
     next_id:     i64           = 1,
     // Stage 53B: Direct `GforkCore<SimPosixFs>` `BlockIo` fields (0 wrapper struct!).
-    bio_ino:     i64           = -1,
-    bio_cap:     i64           = 524288,
-    bio_writes:  i64           = 0,
-    bio_reads:   i64           = 0,
-    bio_fsyncs:  i64           = 0,
-    bio_dfsyncs: i64           = 0,
+    bio_ino:            i64                 = -1,
+    bio_cap:            i64                 = 524288,
+    bio_writes:         i64                 = 0,
+    bio_reads:          i64                 = 0,
+    bio_fsyncs:         i64                 = 0,
+    bio_dfsyncs:        i64                 = 0,
+    // 54A-SIMPLEX-RV-DRIFT: Opt-in `sim::HostileProfile` fault wiring (default OFF = 0% hot tax!).
+    hostile:            sim::HostileProfile = sim::hostile_profile_off(),
+    hostile_crashes:    i64                 = 0,
+    hostile_eio_writes: i64                 = 0,
+    hostile_eio_fsyncs: i64                 = 0,
+    hostile_clock_jumps: i64                = 0,
 }
 
 fn fs_init(fs: SimPosixFs&) {
@@ -53,6 +59,12 @@ fn fs_init(fs: SimPosixFs&) {
     fs.data_pool.clear();
     fs.dir_dirty = false;
     fs.next_id = 1;
+    fs.bio_ino = -1;
+    fs.hostile = sim::hostile_profile_off();
+    fs.hostile_crashes = 0;
+    fs.hostile_eio_writes = 0;
+    fs.hostile_eio_fsyncs = 0;
+    fs.hostile_clock_jumps = 0;
 }
 
 fn dir_find(pool: const u8[:], entries: const DirEntry[:], name: const u8[:]) -> i64 {
@@ -320,7 +332,10 @@ fn sim_posix_dev_crash_recover(src: const SimPosixFs&, dst: SimPosixFs&, drop_un
 }
 
 fn ::bio_write(dev: fs_oracle::SimPosixFs&, s: sim::Sim&, off: i64, data: const u8[:]) -> storage_sim::IoResult {
-    let _ = s;
+    if dev.hostile.enabled && sim::hostile_fault(s, dev.hostile, "hostile:eio_write", dev.hostile.eio_write_ppm) {
+        dev.hostile_eio_writes += 1;
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: 0 };
+    }
     if dev.bio_ino < 0 || off < 0 || off > dev.bio_cap || data.len > dev.bio_cap - off {
         return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: 0 };
     }
@@ -347,7 +362,10 @@ fn ::bio_read(dev: fs_oracle::SimPosixFs&, s: sim::Sim&, off: i64, len: i64, out
 }
 
 fn ::bio_fsync(dev: fs_oracle::SimPosixFs&, s: sim::Sim&) -> storage_sim::IoResult {
-    let _ = s;
+    if dev.hostile.enabled && sim::hostile_fault(s, dev.hostile, "hostile:eio_fsync", dev.hostile.eio_fsync_ppm) {
+        dev.hostile_eio_fsyncs += 1;
+        return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: 0 };
+    }
     if dev.bio_ino < 0 || !fs_oracle::fs_fsync(dev, dev.bio_ino) {
         return storage_sim::IoResult { status: storage_sim::IoStatus.Eio, bytes: 0 };
     }
@@ -370,4 +388,61 @@ fn ::bio_dir_fsync(dev: fs_oracle::SimPosixFs&, s: sim::Sim&, dir_path: const u8
 
 fn ::bio_clear_lse(dev: fs_oracle::SimPosixFs&, sector: i64) {
     let _ = dev.bio_ino; let _ = sector;
+}
+
+// ---- 54A-SIMPLEX-RV-DRIFT: `sim::HostileProfile` Wiring Over `SimPosixFs` ----
+// Enables deterministic SIGKILL/fdatasync-drop/EIO/clock-jump fault injection and reuses
+// `sim::hostile_verify` (`sim::verify_faults`) so 0 unfired fault classes slip through!
+fn fs_enable_hostile(fs: SimPosixFs&, s: sim::Sim&, prof: sim::HostileProfile = sim::hostile_profile_default()) {
+    fs.hostile = prof;
+    fs.hostile_crashes = 0;
+    fs.hostile_eio_writes = 0;
+    fs.hostile_eio_fsyncs = 0;
+    fs.hostile_clock_jumps = 0;
+    sim::hostile_register_sites(s, prof);
+}
+
+// Evaluates one hostile crash/SIGKILL + fdatasync size-drop + clock-jump step on `SimPosixFs`.
+// Preserves `hostile` profile, cumulative counters, and `bio_cap`/`bio_ino` across recovery.
+fn fs_hostile_crash_step(src: SimPosixFs&, s: sim::Sim&, dst: SimPosixFs&, force: bool = false) -> bool {
+    let rolled = sim::hostile_fault(s, src.hostile, "hostile:crash", src.hostile.crash_ppm);
+    if !rolled && !force { return false; }
+    let drop_size = sim::hostile_fault(s, src.hostile, "hostile:drop_size", src.hostile.drop_size_ppm);
+    let jmp = sim::hostile_maybe_clock_jump(s, src.hostile);
+    let _ = sim_posix_dev_crash_recover(src, dst, drop_size);
+    dst.hostile = src.hostile;
+    dst.hostile_crashes = src.hostile_crashes + 1;
+    dst.hostile_eio_writes = src.hostile_eio_writes;
+    dst.hostile_eio_fsyncs = src.hostile_eio_fsyncs;
+    dst.hostile_clock_jumps = src.hostile_clock_jumps + (if jmp > 0 { 1 } else { 0 });
+    return true;
+}
+
+// In-place hostile crash+recover step on `fs` (avoids root-struct whole-assignment in caller loops!).
+fn fs_hostile_crash_in_place(fs: SimPosixFs&, s: sim::Sim&, force: bool = false) -> bool {
+    var rec = SimPosixFs {};
+    if !fs_hostile_crash_step(fs, s, rec, force) { return false; }
+    fs.inodes.clear();
+    for ino in rec.inodes { fs.inodes.push(ino); }
+    fs.dur_dir.clear();
+    for de in rec.dur_dir { fs.dur_dir.push(de); }
+    fs.vol_dir.clear();
+    for de in rec.vol_dir { fs.vol_dir.push(de); }
+    fs.name_pool.clear(); fs.name_pool.append(rec.name_pool[..]);
+    fs.data_pool.clear(); fs.data_pool.append(rec.data_pool[..]);
+    fs.dir_dirty = rec.dir_dirty;
+    fs.next_id = rec.next_id;
+    fs.bio_ino = rec.bio_ino;
+    fs.bio_cap = rec.bio_cap;
+    fs.bio_writes = 0; fs.bio_reads = 0; fs.bio_fsyncs = 0; fs.bio_dfsyncs = 0;
+    fs.hostile = rec.hostile;
+    fs.hostile_crashes = rec.hostile_crashes;
+    fs.hostile_eio_writes = rec.hostile_eio_writes;
+    fs.hostile_eio_fsyncs = rec.hostile_eio_fsyncs;
+    fs.hostile_clock_jumps = rec.hostile_clock_jumps;
+    return true;
+}
+
+fn fs_verify_hostile(fs: const SimPosixFs&, s: const sim::Sim&) -> bool {
+    return sim::hostile_verify(s, fs.hostile, fs.hostile_crashes);
 }
