@@ -412,6 +412,52 @@ pure fn ct_is_valid_qident(s: const u8[:]) -> bool {
     return !seg_start;
 }
 
+fn ct_append_escaped_str(out: u8[>..]&, s: const u8[:]) {
+    for ch in s {
+        if ch == '\\' || ch == '"' { out.push('\\'); out.push(ch); }
+        else if ch == '\n' { out.append("\\n"); }
+        else if ch == '\r' { out.append("\\r"); }
+        else if ch == '\t' { out.append("\\t"); }
+        else { out.push(ch); }
+    }
+}
+
+// Shared legality & overload pre-pass for Stage-3 AST instrumentation (`instrument_{metrics,flight,prof}`).
+// Populates `name_cnt` (overloaded `qname` detection) and transitively marks `no_inst[fi] = 1` for any fn
+// declared or transitively reachable from `thread_fn`, `pure`, `checkfree`, `#gpu::kernel`/`#gpu_kernel`, or `@constant_time`.
+fn ct_collect_fn_guards(pool: const u8[:], fns: const DeclFn[:], notes: const DeclNote[:],
+                        edges: const CallEdgeRow[:], di: const DeclIndex&,
+                        name_cnt: i32[>..]&, no_inst: u8[>..]&) {
+    let nf = fns.len;
+    name_cnt.clear(); name_cnt.resize(nf, 0);
+    no_inst.clear();  no_inst.resize(nf, 0);
+    for fi in 0..nf {
+        let first = di_find_fn_exact(di, pool, fns, decl_str(pool, fns[fi].name));
+        if first >= 0 && first < nf { name_cnt[first] += 1; }
+        if (fns[fi].flags & (DECL_THREAD | DECL_PURE | DECL_CHECKFREE)) != 0 {
+            no_inst[fi] = 1;
+        }
+    }
+    for n in notes {
+        let nn = decl_str(pool, n.name);
+        if nn == "gpu::kernel" || nn == "gpu_kernel" || nn == "kernel" || nn == "constant_time" {
+            let fi = di_find_fn_exact(di, pool, fns, decl_str(pool, n.owner));
+            if fi >= 0 && fi < nf { no_inst[fi] = 1; }
+        }
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for e in edges {
+            if e.caller >= 0 && e.caller < nf && e.callee >= 0 && e.callee < nf &&
+               no_inst[e.caller] != 0 && no_inst[e.callee] == 0 {
+                no_inst[e.callee] = 1;
+                changed = true;
+            }
+        }
+    }
+}
+
 // 7b. `53C-REGIMES-EPOCH-IMMUNE`: Zero-alloc Stage-3 counter instrumentation for `@<note_name>` functions.
 fn instrument_metrics(note_name: const u8[:], counter_var: const u8[:]) {
     if note_name.len == 0 { return; }
@@ -423,20 +469,28 @@ fn instrument_metrics(note_name: const u8[:], counter_var: const u8[:]) {
     let pool = decl_pool();
     let fns = decl_fns();
     let locs = decl_fn_locs();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
     var di = DeclIndex {};
     decl_index_build(di, pool, [], [], fns, [], [], []);
-    for n in decl_notes() {
+    var name_cnt: i32[>..] = [];
+    var no_inst: u8[>..] = [];
+    ct_collect_fn_guards(pool, fns, notes, edges, di, name_cnt, no_inst);
+    var seen: u8[>..] = []; seen.resize(fns.len, 0);
+    for n in notes {
         if decl_str(pool, n.name) != note_name { continue; }
         let owner = decl_str(pool, n.owner);
         let fi = di_find_fn_exact(di, pool, fns, owner);
-        if fi < 0 { continue; }
-        if fi < locs.len && (locs[fi].flags & (FN_LOC_STDLIB | FN_LOC_EXTERN)) != 0 { continue; }
-        if (fns[fi].flags & (DECL_EXTERN | DECL_PURE | DECL_GENERIC | DECL_THREAD)) != 0 { continue; }
+        if fi < 0 || seen[fi] != 0 || name_cnt[fi] > 1 || no_inst[fi] != 0 { continue; }
+        if fi < locs.len && (locs[fi].flags & (FN_LOC_STDLIB | FN_LOC_EXTERN | FN_LOC_TRUSTED)) != 0 { continue; }
+        if (fns[fi].flags & (DECL_EXTERN | DECL_GENERIC)) != 0 { continue; }
+        seen[fi] = 1;
         ct_insert_before(owner, str(counter_var, " += 1;"));
     }
 }
 
-// 7c. `53C-REGIMES-EPOCH-IMMUNE`: Zero-alloc Stage-3 flight-recorder instrumentation via `trace_ir::record_loc`.
+// 7c. `53C-REGIMES-EPOCH-IMMUNE` + `54B-PROF-DEFER-ALLOC`: Zero-alloc Stage-3 flight-recorder
+// instrumentation via `ct_insert_before` + native `defer` (handles multi-return & stamps paired `dur_ns`!).
 fn instrument_flight(note_name: const u8[:], ring_var: const u8[:]) {
     if note_name.len == 0 { return; }
     if !ct_is_valid_qident(ring_var) {
@@ -447,27 +501,152 @@ fn instrument_flight(note_name: const u8[:], ring_var: const u8[:]) {
     let pool = decl_pool();
     let fns = decl_fns();
     let locs = decl_fn_locs();
+    let efs = decl_effects();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
     var di = DeclIndex {};
     decl_index_build(di, pool, [], [], fns, [], [], []);
-    for n in decl_notes() {
+    var name_cnt: i32[>..] = [];
+    var no_inst: u8[>..] = [];
+    ct_collect_fn_guards(pool, fns, notes, edges, di, name_cnt, no_inst);
+    var seen: u8[>..] = []; seen.resize(fns.len, 0);
+    for n in notes {
         if decl_str(pool, n.name) != note_name { continue; }
         let owner = decl_str(pool, n.owner);
         let fi = di_find_fn_exact(di, pool, fns, owner);
-        if fi < 0 { continue; }
-        if fi < locs.len && (locs[fi].flags & (FN_LOC_STDLIB | FN_LOC_EXTERN)) != 0 { continue; }
-        if (fns[fi].flags & (DECL_EXTERN | DECL_PURE | DECL_GENERIC | DECL_THREAD)) != 0 { continue; }
-        var oesc: u8[>..] = [];
-        for ch in owner {
-            if ch == '\\' || ch == '"' { oesc.push('\\'); }
-            oesc.push(ch);
+        if fi < 0 || seen[fi] != 0 || name_cnt[fi] > 1 || no_inst[fi] != 0 { continue; }
+        if fi < locs.len && (locs[fi].flags & (FN_LOC_STDLIB | FN_LOC_EXTERN | FN_LOC_TRUSTED)) != 0 { continue; }
+        if (fns[fi].flags & (DECL_EXTERN | DECL_GENERIC)) != 0 { continue; }
+        var is_coro = false;
+        for ef in efs {
+            if ef.fn_ == fi && ef.kind == EFFECT_MASK && (ef.line & EF_SUSPEND) != 0 { is_coro = true; break; }
         }
-        var pre: u8[>..] = [];
-        var post: u8[>..] = [];
-        format(pre,  "trace_ir::record_loc(", ring_var, ", clock_ns() as! u64, 0, 0, 0, trace_ir::EventKind.Call, \"",
-               oesc[..], "\", \"", oesc[..], "\", \"enter\");");
-        format(post, "trace_ir::record_loc(", ring_var, ", clock_ns() as! u64, 0, 0, 0, trace_ir::EventKind.Return, \"",
-               oesc[..], "\", \"", oesc[..], "\", \"exit\");");
-        ct_wrap_fn(owner, pre[..], post[..]);
+        if is_coro { continue; }
+        seen[fi] = 1;
+        var oesc: u8[>..] = [];
+        ct_append_escaped_str(oesc, owner);
+        let tv = gensym("flt_t0");
+        var code: u8[>..] = [];
+        format(code, "let ", tv[..], " = clock_ns() as! u64; ",
+               "trace_ir::record_loc(", ring_var, ", ", tv[..], ", 0, 0, 0, trace_ir::EventKind.Call, \"",
+               oesc[..], "\", \"", oesc[..], "\", \"enter\"); ",
+               "defer { let ", tv[..], "_e = clock_ns() as! u64; ",
+               "let ", tv[..], "_d = if ", tv[..], "_e >= ", tv[..], " { ", tv[..], "_e - ", tv[..], " } else { 0 }; ",
+               "trace_ir::record_loc(", ring_var, ", ", tv[..], "_e, 0, 0, 0, trace_ir::EventKind.Return, \"",
+               oesc[..], "\", \"", oesc[..], "\", \"exit\", !BUILD_RELEASE, 0, 0, 0, ", tv[..], "_d); };");
+        ct_insert_before(owner, code[..]);
+    }
+}
+
+// 7d. `54B-PROF-DEFER-ALLOC`: Zero-tax metaprogramming profiler (`ct_insert_before` + native `defer` + `prof::ProfTable`).
+// Emits 0 directives in `--release` (`if BUILD_RELEASE { return; }`), bypasses `WrapFnExits` multi-return gaps,
+// skips overloaded/pure/checkfree/extern/trusted/generic/thread/coro/#gpu::kernel fns & 2ns tiny leaves!
+fn instrument_prof(table_var: const u8[:], note_name: const u8[:] = "",
+                   skip_tiny_leaves: bool = true, skip_main: bool = true) {
+    if BUILD_RELEASE { return; }
+    if !ct_is_valid_qident(table_var) {
+        check_error("<checks::instrument_prof>", 1,
+                    str("checks::instrument_prof: invalid table_var identifier `", table_var, "`"));
+        return;
+    }
+    let pool = decl_pool();
+    let fns = decl_fns();
+    let locs = decl_fn_locs();
+    let efs = decl_effects();
+    let notes = decl_notes();
+    let edges = decl_call_edges();
+    let bnodes = decl_body_nodes();
+    let nf = fns.len;
+    if nf == 0 { return; }
+
+    var di = DeclIndex {};
+    decl_index_build(di, pool, [], [], fns, [], [], []);
+
+    // Per-function legality & structural metadata arrays (O(F + E + B + N), zero quadratic scans).
+    var name_cnt:  i32[>..] = [];
+    var no_inst:   u8[>..]  = [];
+    ct_collect_fn_guards(pool, fns, notes, edges, di, name_cnt, no_inst);
+    var is_coro:   u8[>..]  = []; is_coro.resize(nf, 0);
+    var has_note:  u8[>..]  = []; has_note.resize(nf, 0);
+    var is_hot:    u8[>..]  = []; is_hot.resize(nf, 0);
+    var skip_note: u8[>..]  = []; skip_note.resize(nf, 0);
+    var out_deg:   i32[>..] = []; out_deg.resize(nf, 0);
+    var has_loop:  u8[>..]  = []; has_loop.resize(nf, 0);
+    var body_mass: i32[>..] = []; body_mass.resize(nf, 0);
+
+    var main_fi: i64 = -1;
+    for fi in 0..nf {
+        if decl_str(pool, fns[fi].name) == "main" { main_fi = fi; }
+    }
+    for ef in efs {
+        if ef.fn_ >= 0 && ef.fn_ < nf && ef.kind == EFFECT_MASK && (ef.line & EF_SUSPEND) != 0 {
+            is_coro[ef.fn_] = 1;
+        }
+    }
+    for n in notes {
+        let owner = decl_str(pool, n.owner);
+        let nname = decl_str(pool, n.name);
+        let fi = di_find_fn_exact(di, pool, fns, owner);
+        if fi < 0 || fi >= nf { continue; }
+        if note_name.len > 0 && nname == note_name { has_note[fi] = 1; }
+        if nname == "hot" { is_hot[fi] = 1; }
+        if nname == "no_prof" { skip_note[fi] = 1; }
+    }
+    for e in edges {
+        if e.caller >= 0 && e.caller < nf { out_deg[e.caller] += 1; }
+    }
+    for b in bnodes {
+        if b.fn_ >= 0 && b.fn_ < nf {
+            body_mass[b.fn_] += 1;
+            if b.kind == BODY_LOOP { has_loop[b.fn_] = 1; }
+        }
+    }
+
+    var reg_code: u8[>..] = [];
+    var main_prof_code: u8[>..] = [];
+    var slot_id: i64 = 0;
+    for fi in 0..nf {
+        if slot_id >= 512 { break; }
+        let nm = decl_str(pool, fns[fi].name);
+        if skip_main && nm == "main" { continue; }
+        if note_name.len > 0 && has_note[fi] == 0 { continue; }
+        if skip_note[fi] != 0 || is_coro[fi] != 0 || no_inst[fi] != 0 { continue; }
+        // Skip overloaded duplicate `qname`s (`find_target_fn` hits overload #0).
+        let first = di_find_fn_exact(di, pool, fns, nm);
+        if first != fi || name_cnt[fi] > 1 { continue; }
+        // Skip stdlib, package, extern, trusted, and generic functions.
+        if fi < locs.len && (locs[fi].flags & (FN_LOC_STDLIB | FN_LOC_EXTERN | FN_LOC_PKG | FN_LOC_TRUSTED)) != 0 {
+            continue;
+        }
+        if (fns[fi].flags & (DECL_EXTERN | DECL_GENERIC)) != 0 { continue; }
+        // Auto-skip 2ns trivial leaves (`out_deg == 0 && !has_loop && body_mass <= 1 && !#hot`) unless explicitly noted.
+        if skip_tiny_leaves && note_name.len == 0 && is_hot[fi] == 0 &&
+           out_deg[fi] == 0 && has_loop[fi] == 0 && body_mass[fi] <= 1 {
+            continue;
+        }
+        var nesc: u8[>..] = [];
+        ct_append_escaped_str(nesc, nm);
+        format(reg_code, "prof::prof_register_slot(", table_var, ", ", slot_id, ", \"", nesc[..], "\"); ");
+        let pv = gensym("prof");
+        var code: u8[>..] = [];
+        format(code, "let ", pv[..], " = prof::prof_enter(", table_var, ", ", slot_id, "); ",
+               "defer { prof::prof_exit(", table_var, ", ", pv[..], "); };");
+        if nm == "main" {
+            main_prof_code.append(code[..]);
+        } else {
+            ct_insert_before(nm, code[..]);
+        }
+        slot_id += 1;
+    }
+    if main_fi >= 0 && no_inst[main_fi] == 0 &&
+       (main_fi >= locs.len || (locs[main_fi].flags & FN_LOC_TRUSTED) == 0) &&
+       (fns[main_fi].flags & (DECL_EXTERN | DECL_GENERIC)) == 0 {
+        if reg_code.len > 0 || main_prof_code.len > 0 {
+            var main_all: u8[>..] = [];
+            main_all.append(reg_code[..]);
+            main_all.append(main_prof_code[..]);
+            ct_insert_before("main", main_all[..]);
+        }
     }
 }
 

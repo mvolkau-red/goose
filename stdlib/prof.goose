@@ -374,6 +374,160 @@ extern fn alloc_prof_reset() = "gs_alloc_prof_reset";
 extern fn alloc_prof_bytes() -> i64 = "gs_alloc_prof_bytes_get";
 extern fn alloc_prof_ops() -> i64 = "gs_alloc_prof_ops_get";
 
+// ---- Stage 54B (`54B-PROF-DEFER-ALLOC`): Zero-Alloc Metaprogramming Profiler (`ProfSlot` + `defer`) ----
+// Uses per-frame `(prev_slot, depth)` stack + saturating subtraction so `0 <= self_cyc <= incl_cyc` holds
+// even under recursion, mutual recursion, or TSC migration/skew, with 0 hot-path heap allocs or string hashes.
+const PROF_MAX_SLOTS: i64 = 512;
+const PROF_MAX_DEPTH: i64 = 128;
+
+struct ProfSlot {
+    calls:       u64 = 0,
+    incl_cyc:    u64 = 0,
+    self_cyc:    u64 = 0,
+    max_cyc:     u64 = 0,
+    alloc_bytes: u64 = 0,
+    alloc_ops:   u64 = 0,
+}
+
+struct ProfFrame {
+    slot_id:   i32 = -1,
+    depth:     i32 = -1,
+    prev_slot: i32 = -1,
+    t0_cyc:    u64 = 0,
+    a0_bytes:  i64 = 0,
+    a0_ops:    i64 = 0,
+}
+
+root struct ProfTable {
+    slots:     ProfSlot[PROF_MAX_SLOTS] = [ProfSlot {}; PROF_MAX_SLOTS],
+    child_cyc: u64[PROF_MAX_DEPTH]      = [0; PROF_MAX_DEPTH],
+    in_flight: u32[PROF_MAX_SLOTS]      = [0; PROF_MAX_SLOTS],
+    cur_slot:  i32                      = -1,
+    cur_depth: i32                      = 0,
+    num_slots: i32                      = 0,
+    overflows: u64                      = 0,
+    name_pool: u8[>..]                  = [],
+    name_offs: i32[PROF_MAX_SLOTS]      = [0; PROF_MAX_SLOTS],
+    name_lens: i32[PROF_MAX_SLOTS]      = [0; PROF_MAX_SLOTS],
+}
+
+fn prof_reset(tbl: ProfTable&) {
+    for i in 0..PROF_MAX_SLOTS {
+        tbl.slots[i] = ProfSlot {};
+        tbl.in_flight[i] = 0;
+    }
+    for d in 0..PROF_MAX_DEPTH { tbl.child_cyc[d] = 0; }
+    tbl.cur_slot = -1;
+    tbl.cur_depth = 0;
+    tbl.overflows = 0;
+}
+
+fn prof_register_slot(tbl: ProfTable&, slot_id: i32, name: const u8[:]) {
+    if slot_id < 0 || slot_id >= PROF_MAX_SLOTS || name.len == 0 { return; }
+    if prof_slot_name(tbl, slot_id) == name {
+        if slot_id + 1 > tbl.num_slots { tbl.num_slots = slot_id + 1; }
+        return;
+    }
+    let sid = slot_id as i64;
+    let off = tbl.name_pool.len as! i32;
+    tbl.name_pool.append(name);
+    tbl.name_offs[sid] = off;
+    tbl.name_lens[sid] = name.len as! i32;
+    if slot_id + 1 > tbl.num_slots { tbl.num_slots = slot_id + 1; }
+}
+
+pure fn prof_slot_name(tbl: const ProfTable&, slot_id: i32) -> const u8[:] {
+    if slot_id < 0 || slot_id >= PROF_MAX_SLOTS { return ""; }
+    let sid = slot_id as i64;
+    let off = tbl.name_offs[sid] as i64;
+    let len = tbl.name_lens[sid] as i64;
+    if off < 0 || len <= 0 || off > tbl.name_pool.len || len > tbl.name_pool.len - off { return ""; }
+    return tbl.name_pool[off..off + len];
+}
+
+pure fn prof_find_slot(tbl: const ProfTable&, name: const u8[:]) -> i32 {
+    if name.len == 0 || tbl.num_slots <= 0 { return -1; }
+    let lim = if tbl.num_slots > PROF_MAX_SLOTS { PROF_MAX_SLOTS } else { tbl.num_slots as i64 };
+    for i in 0..lim {
+        let off = tbl.name_offs[i] as i64;
+        let len = tbl.name_lens[i] as i64;
+        if len == name.len && off >= 0 && off <= tbl.name_pool.len - len &&
+           tbl.name_pool[off..off + len] == name {
+            return i as! i32;
+        }
+    }
+    return -1;
+}
+
+inline fn prof_enter(tbl: ProfTable&, slot_id: i32) -> ProfFrame {
+    if slot_id < 0 || slot_id >= PROF_MAX_SLOTS { return ProfFrame {}; }
+    let sid = slot_id as i64;
+    let d = tbl.cur_depth;
+    if d >= 0 && d < PROF_MAX_DEPTH {
+        tbl.child_cyc[d] = 0;
+    } else {
+        tbl.overflows += 1;
+    }
+    if tbl.cur_depth < 2147483647 { tbl.cur_depth = d + 1; }
+    let prev = tbl.cur_slot;
+    tbl.cur_slot = slot_id;
+    if tbl.in_flight[sid] < 0xFFFFFFFF { tbl.in_flight[sid] += 1; }
+    if slot_id + 1 > tbl.num_slots { tbl.num_slots = slot_id + 1; }
+    let a0_b = alloc_prof_bytes();
+    let a0_o = alloc_prof_ops();
+    let t0 = rdtscp();
+    return ProfFrame {
+        slot_id: slot_id, depth: d, prev_slot: prev,
+        t0_cyc: t0, a0_bytes: a0_b, a0_ops: a0_o,
+    };
+}
+
+inline fn prof_exit(tbl: ProfTable&, f: ProfFrame) {
+    let t1 = rdtscp();
+    let a1_b = alloc_prof_bytes();
+    let a1_o = alloc_prof_ops();
+    if f.slot_id < 0 || f.slot_id >= PROF_MAX_SLOTS { return; }
+    let sid = f.slot_id as i64;
+    let dt: u64 = if t1 >= f.t0_cyc { t1 - f.t0_cyc } else { 0 };
+    let db: u64 = if a1_b >= f.a0_bytes { (a1_b - f.a0_bytes) as! u64 } else { 0 };
+    let do_: u64 = if a1_o >= f.a0_ops { (a1_o - f.a0_ops) as! u64 } else { 0 };
+    let d = f.depth as i64;
+    let ch: u64 = if d >= 0 && d < PROF_MAX_DEPTH { tbl.child_cyc[d] } else { 0 };
+    if d > 0 && d - 1 < PROF_MAX_DEPTH {
+        let prev_ch = tbl.child_cyc[d - 1];
+        tbl.child_cyc[d - 1] = if prev_ch <= 0xFFFFFFFFFFFFFFFF - dt { prev_ch + dt } else { 0xFFFFFFFFFFFFFFFF };
+    }
+    if tbl.cur_depth > 0 { tbl.cur_depth -= 1; }
+    tbl.cur_slot = f.prev_slot;
+    // Overflow frames (`d >= PROF_MAX_DEPTH`) have untracked children; clamp self_dt=0 to prevent O(K^2) inflation.
+    let self_dt: u64 = if d >= 0 && d < PROF_MAX_DEPTH && dt > ch { dt - ch } else { 0 };
+    if tbl.in_flight[sid] > 0 { tbl.in_flight[sid] -= 1; }
+    tbl.slots[sid].calls += 1;
+    tbl.slots[sid].self_cyc += self_dt;
+    if dt > tbl.slots[sid].max_cyc { tbl.slots[sid].max_cyc = dt; }
+    if tbl.in_flight[sid] == 0 {
+        tbl.slots[sid].incl_cyc += dt;
+        tbl.slots[sid].alloc_bytes += db;
+        tbl.slots[sid].alloc_ops += do_;
+        if tbl.slots[sid].self_cyc > tbl.slots[sid].incl_cyc {
+            tbl.slots[sid].incl_cyc = tbl.slots[sid].self_cyc;
+        }
+    }
+}
+
+fn prof_dump_folded(tbl: const ProfTable&, out: u8[>..]&) {
+    if tbl.num_slots <= 0 { return; }
+    let lim = if tbl.num_slots > PROF_MAX_SLOTS { PROF_MAX_SLOTS } else { tbl.num_slots as i64 };
+    for i in 0..lim {
+        let s = tbl.slots[i];
+        if s.calls == 0 { continue; }
+        let nm = prof_slot_name(tbl, i as! i32);
+        format(out, i, "\t", if nm.len > 0 { nm } else { "<anon>" },
+               "\t", s.calls, "\t", s.incl_cyc, "\t", s.self_cyc, "\t", s.max_cyc,
+               "\t", s.alloc_bytes, "\t", s.alloc_ops, "\n");
+    }
+}
+
 // Generic optimization barrier (`prof::black_box<T>`): prevents LLVM/GCC from constant-folding
 // or dead-code-eliminating benchmark inputs/outputs without manual `sink ^= ...` boilerplate!
 fn black_box<T>(x: T) -> T {

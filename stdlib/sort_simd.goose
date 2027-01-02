@@ -4,6 +4,23 @@
 namespace sort_simd;
 import std, vsimd, comptime;
 
+extern fn sort_simd_raw::copy32_i32_in(src: const i32&, dst: vsimd::u32x8&) = "gs_v32_copy";
+extern fn sort_simd_raw::copy32_i32_out(src: const vsimd::u32x8&, dst: i32&) = "gs_v32_copy";
+
+pure inline fn load_i32_as_u32x8(s: const i32[:], off: i64) -> vsimd::u32x8
+requires off >= 0 && off <= s.len - 8 {
+    assert(off >= 0 && off <= s.len - 8);
+    var o = vsimd::u32x8 { v: [0; 8] };
+    sort_simd_raw::copy32_i32_in(s[off], o);
+    return o;
+}
+
+inline fn store_u32x8_as_i32(dst: i32[:], off: i64, v: vsimd::u32x8)
+requires off >= 0 && off <= dst.len - 8 {
+    assert(off >= 0 && off <= dst.len - 8);
+    sort_simd_raw::copy32_i32_out(v, dst[off]);
+}
+
 // ---- 1. Zero-`pext` AVX2 Stream Compaction (2 KiB L1D LUT + vpmovzxbd + vpermd) ----
 // Avoids the 18-cycle Zen 1/2 `pext` microcode cliff; ~0.25 cyc/elem at 50% selectivity.
 // `mask` packs 64 element predicate bits per u64 (LSB = lowest index).
@@ -96,16 +113,14 @@ simd fn compact_i32(src: const i32[:], mask: const u64[:], dst: i32[:]) -> i64 {
             continue;
         }
         if b == 255 {
-            for k in 0..8 { dst[out_n + k] = src[i + k]; }
+            store_u32x8_as_i32(dst, out_n, load_i32_as_u32x8(src, i));
             out_n += 8;
             i += 8;
             continue;
         }
-        var lane = vsimd::u32x8 { v: [0; 8] };
-        for k in 0..8 { lane.v[k] = src[i + k] as! u32; }
         let perm = vsimd::compact_lut_u32x8(b);
-        let v = vsimd::permd_u32x8(lane, perm);
-        for k in 0..8 { dst[out_n + k] = v.v[k] as! i32; }
+        let v = vsimd::permd_u32x8(load_i32_as_u32x8(src, i), perm);
+        store_u32x8_as_i32(dst, out_n, v);
         out_n += popcount(b as! u64);
         i += 8;
     }

@@ -116,6 +116,299 @@ pure fn trm_contractive_step4_f64(x: const f64[4]&, w_rec: const f64[16]&, w_hea
     return best_act, conf, steps_used;
 }
 
+// ============================================================================
+// `54B-MHC-TRM-LOOP`: Sinkhorn-Knopp `mHC` Doubly-Stochastic Projection +
+// Generalized Contractive `TRM` (N=2..16) w/ ELT Early-Exit & `Muon` NS3 (`0` Alloc, `0` Blocking)
+// ============================================================================
+// Projects any finite non-degenerate `n x n` (`2 <= n <= 16`) recurrent matrix `w` onto the signed
+// scaled Birkhoff polytope via `iters` (default 3) Sinkhorn-Knopp normalizations scaled by `banach_cap < 1.0`.
+// Atomic & fail-closed: aborts without mutating `w` on NaN/Inf, `<1e-12` zero row/col, or norm >= 1.0!
+fn sinkhorn_mhc_project_f64(w: f64[:], n: i64, iters: i64 = 3, banach_cap: f64 = 0.88) -> bool {
+    if n < 2 || n > 16 || w.len < n * n || iters < 1 || !f64_is_finite(banach_cap) || !(banach_cap > 0.0 && banach_cap < 0.999) {
+        return false;
+    }
+    var mag: f64[256] = [0.0; 256];
+    var sgn: f64[256] = [1.0; 256];
+    var col_abs: f64[16] = [0.0; 16];
+    for r in 0..n {
+        let row = r * n;
+        var row_abs: f64 = 0.0;
+        var mx: f64 = 0.0;
+        for c in 0..n {
+            let v = w[row + c];
+            if !f64_is_finite(v) { return false; }
+            let av = abs(v);
+            sgn[row + c] = if v < 0.0 { -1.0 } else { 1.0 };
+            row_abs += av;
+            col_abs[c] += av;
+            if av > mx { mx = av; }
+        }
+        // Fail-closed: degenerate zero / near-zero rows cannot be projected onto Birkhoff polytope.
+        if !f64_is_finite(row_abs) || row_abs < 1.0e-12 { return false; }
+        for c in 0..n {
+            mag[row + c] = exp(clamp(abs(w[row + c]) - mx, -20.0, 0.0));
+        }
+    }
+    for c in 0..n {
+        if !f64_is_finite(col_abs[c]) || col_abs[c] < 1.0e-12 { return false; }
+    }
+    let nit = clamp(iters, 1, 16);
+    for _ in 0..nit {
+        // Row normalization (fail-closed on <1e-12 or non-finite row sum)
+        for r in 0..n {
+            let row = r * n;
+            var rs: f64 = 0.0;
+            for c in 0..n { rs += mag[row + c]; }
+            if !f64_is_finite(rs) || rs < 1.0e-12 { return false; }
+            let inv = 1.0 / rs;
+            for c in 0..n { mag[row + c] *= inv; }
+        }
+        // Column normalization (fail-closed on <1e-12 or non-finite col sum)
+        for c in 0..n {
+            var cs: f64 = 0.0;
+            for r in 0..n { cs += mag[r * n + c]; }
+            if !f64_is_finite(cs) || cs < 1.0e-12 { return false; }
+            let inv = 1.0 / cs;
+            for r in 0..n { mag[r * n + c] *= inv; }
+        }
+    }
+    // Atomic final row-sum cap into scratch buffer; certify outward-rounded `||W||_inf < 1.0` before writing `w`.
+    var out_w: f64[256] = [0.0; 256];
+    for r in 0..n {
+        let row = r * n;
+        var rs: f64 = 0.0;
+        for c in 0..n { rs += mag[row + c]; }
+        if !f64_is_finite(rs) || rs < 1.0e-12 { return false; }
+        let sc = banach_cap / rs;
+        for c in 0..n { out_w[row + c] = sgn[row + c] * mag[row + c] * sc; }
+    }
+    let norm_up, nok = gfork_prism::banach_mat_inf_norm_up(out_w[..(n * n)], n, n);
+    if !nok || !(norm_up < 1.0) { return false; }
+    for i in 0..(n * n) { w[i] = out_w[i]; }
+    return true;
+}
+
+struct TrmDecideOut {
+    act:    i64    = 0,
+    conf:   f64    = 0.0,
+    steps:  i64    = 0,
+    ok:     bool   = false,
+    logits: f64[8] = [0.0; 8],
+}
+
+pure inline fn trm_eval_head_f64(w_head: const f64[:], z: const f64[:], n_hid: i64, n_act: i64) -> f64[8], i64, f64, f64, bool {
+    var logits: f64[8] = [0.0; 8];
+    if n_hid < 1 || n_act < 2 || n_act > 8 || w_head.len < n_act * n_hid || z.len < n_hid {
+        return logits, 0, 0.0, 0.0, false;
+    }
+    var best_act: i64 = 0;
+    var best_v: f64 = 0.0;
+    var second_v: f64 = 0.0;
+    var has_s = false;
+    for a in 0..n_act {
+        let row = a * n_hid;
+        var lg: f64 = 0.0;
+        for c in 0..n_hid {
+            let wh = w_head[row + c];
+            if !f64_is_finite(wh) { return logits, 0, 0.0, 0.0, false; }
+            lg += wh * z[c];
+        }
+        if !f64_is_finite(lg) { return logits, 0, 0.0, 0.0, false; }
+        logits[a] = lg;
+        if a == 0 {
+            best_v = lg;
+            best_act = 0;
+        } else if lg > best_v {
+            second_v = best_v;
+            has_s = true;
+            best_v = lg;
+            best_act = a;
+        } else if !has_s || lg > second_v {
+            second_v = lg;
+            has_s = true;
+        }
+    }
+    return logits, best_act, best_v, second_v, has_s;
+}
+
+// Pure Zero-Alloc Generalized Sinkhorn-`mHC` Contractive `TRM` (`n_hid = 2..16`) w/ ELT Early-Exit!
+// `x[0..in_d]`, `w_in[n_hid * in_d]`, `w_rec[n_hid * n_hid]` (`||W_rec||_inf < 1.0`), `w_head[n_act * n_hid]`.
+// Returns `TrmDecideOut` by value (`pure`, `0` Alloc, `0` Blocking — safe inside `#sm::machine` & 120 Hz loops!).
+pure fn trm_mhc_decide_f64(x: const f64[:], w_in: const f64[:], w_rec: const f64[:], w_head: const f64[:],
+                           in_d: i64, n_hid: i64, n_act: i64,
+                           km_alpha: f64, max_steps: i64, halt_eps: f64,
+                           elt_margin: f64) -> TrmDecideOut {
+    var out = TrmDecideOut {};
+    if in_d < 1 || in_d > 16 || n_hid < 2 || n_hid > 16 || n_act < 2 || n_act > 8 { return out; }
+    if x.len < in_d || w_in.len < n_hid * in_d || w_rec.len < n_hid * n_hid || w_head.len < n_act * n_hid {
+        return out;
+    }
+    if !f64_is_finite(km_alpha) || !(km_alpha > 0.0 && km_alpha <= 1.0) { return out; }
+    if !f64_is_finite(halt_eps) || !(halt_eps >= 0.0 && halt_eps <= 1.0e6) { return out; }
+    if !f64_is_finite(elt_margin) || !(elt_margin >= 0.0) { return out; }
+    if halt_eps == 0.0 && elt_margin > 0.0 { return out; }
+    let lim = clamp(max_steps, 1, 256);
+
+    // Fail-closed outward-rounded Banach contraction certificate (`||W_rec||_inf < 1.0` & `gamma_eff < 1.0`).
+    let _, _, cok = gfork_prism::banach_certify_mat_inf_up(w_rec[..(n_hid * n_hid)], n_hid, n_hid, km_alpha, 1.5);
+    if !cok { return out; }
+
+    // Pre-project & soft-bound input `u = 1.5 * tanh(0.5 * W_in * x)` so 4x OOD spikes stay in the contraction basin!
+    var u: f64[16] = [0.0; 16];
+    for r in 0..n_hid {
+        let row = r * in_d;
+        var acc: f64 = 0.0;
+        for d in 0..in_d {
+            let xd = x[d];
+            let wi = w_in[row + d];
+            if !f64_is_finite(xd) || !f64_is_finite(wi) { return out; }
+            acc += wi * xd;
+        }
+        if !f64_is_finite(acc) { return out; }
+        u[r] = tanh(acc * 0.5) * 1.5;
+    }
+
+    var z: f64[16] = [0.0; 16];
+    var zn: f64[16] = [0.0; 16];
+    var steps_used: i64 = 0;
+    var converged = (halt_eps == 0.0);
+    var have_logits = false;
+    var best_act: i64 = 0;
+    var best_v: f64 = 0.0;
+    var second_v: f64 = 0.0;
+    let eps2 = halt_eps * halt_eps;
+
+    for s in 0..lim {
+        var diff2: f64 = 0.0;
+        for r in 0..n_hid {
+            let row = r * n_hid;
+            var acc = u[r];
+            for c in 0..n_hid { acc += w_rec[row + c] * z[c]; }
+            let nxt = (1.0 - km_alpha) * z[r] + km_alpha * tanh(acc);
+            let d = nxt - z[r];
+            diff2 += d * d;
+            zn[r] = nxt;
+        }
+        for r in 0..n_hid { z[r] = zn[r]; }
+        steps_used = s + 1;
+        if diff2 <= eps2 { converged = true; break; }
+        // ELT Anytime Early-Exit: after >= 2 steps, exit if state contraction is small AND top-2 logit margin >= elt_margin!
+        if elt_margin > 0.0 && steps_used >= 2 && diff2 <= eps2 * 25.0 {
+            let lgs, ba, b0, b1, hok = trm_eval_head_f64(w_head, z[..], n_hid, n_act);
+            if !hok { out.steps = steps_used; return out; }
+            if (b0 - b1) >= elt_margin {
+                out.logits = lgs;
+                converged = true;
+                have_logits = true;
+                best_act = ba;
+                best_v = b0;
+                second_v = b1;
+                break;
+            }
+        }
+    }
+    out.steps = steps_used;
+    if !converged { return out; }
+
+    if !have_logits {
+        let lgs, ba, b0, b1, hok = trm_eval_head_f64(w_head, z[..], n_hid, n_act);
+        if !hok { return out; }
+        out.logits = lgs;
+        best_act = ba;
+        best_v = b0;
+        second_v = b1;
+    }
+    let margin = best_v - second_v;
+    out.act = best_act;
+    out.conf = 1.0 / (1.0 + exp(-clamp(margin, -40.0, 40.0)));
+    out.ok = true;
+    return out;
+}
+
+// ============================================================================
+// `54B-MHC-TRM-LOOP` (PR#2 Harvest): 3-Step Newton-Schulz `Muon` Matrix Orthogonalizer
+// Exact Keller-Jordan quintic polar factor (`a=3.4445, b=-4.7750, c=2.0315`, `0` Alloc, `0` Blocking!).
+// Works on any 2D gradient matrix `rows x cols` with `1 <= rows, cols <= 32` (atomic in-place orthogonalization).
+// ============================================================================
+fn muon_ns3_orth_f64(g: f64[:], rows: i64, cols: i64, iters: i64 = 3) -> bool {
+    if rows < 1 || rows > 32 || cols < 1 || cols > 32 || g.len < rows * cols || iters < 1 { return false; }
+    let n = rows * cols;
+    var f2: f64 = 0.0;
+    for i in 0..n {
+        if !f64_is_finite(g[i]) { return false; }
+        f2 += g[i] * g[i];
+    }
+    if !f64_is_finite(f2) { return false; }
+    if f2 <= 1.0e-18 { return true; }
+    let inv_f = 1.0 / (sqrt(f2) + 1.0e-7);
+
+    // Transpose mentally if tall (`rows > cols`) so Gram matrix `A = X * X^T` is always `m x m` (`m = min(rows, cols) <= 32`).
+    let tall = rows > cols;
+    let m = if tall { cols } else { rows };
+    let k = if tall { rows } else { cols };
+    var x: f64[1024] = [0.0; 1024];
+    for r in 0..m {
+        for c in 0..k {
+            let src = if tall { c * cols + r } else { r * cols + c };
+            x[r * k + c] = g[src] * inv_f;
+        }
+    }
+
+    var a_mat: f64[1024] = [0.0; 1024];
+    var b_mat: f64[1024] = [0.0; 1024];
+    var x_nxt: f64[1024] = [0.0; 1024];
+    let c_a: f64 =  3.4445;
+    let c_b: f64 = -4.7750;
+    let c_c: f64 =  2.0315;
+    let nit = clamp(iters, 1, 6);
+
+    for _ in 0..nit {
+        // A = X * X^T (`m x m` symmetric)
+        for i in 0..m {
+            let ri = i * k;
+            for j in i..m {
+                let rj = j * k;
+                var s: f64 = 0.0;
+                for t in 0..k { s += x[ri + t] * x[rj + t]; }
+                a_mat[i * m + j] = s;
+                a_mat[j * m + i] = s;
+            }
+        }
+        // B = b*A + c*(A*A) (`m x m`)
+        for i in 0..m {
+            let ai = i * m;
+            for j in 0..m {
+                var a2: f64 = 0.0;
+                for t in 0..m { a2 += a_mat[ai + t] * a_mat[t * m + j]; }
+                b_mat[ai + j] = c_b * a_mat[ai + j] + c_c * a2;
+            }
+        }
+        // X_nxt = a*X + B*X (`m x k`)
+        for i in 0..m {
+            let bi = i * m;
+            let xi = i * k;
+            for c in 0..k {
+                var bx: f64 = 0.0;
+                for t in 0..m { bx += b_mat[bi + t] * x[t * k + c]; }
+                let nv = c_a * x[xi + c] + bx;
+                if !f64_is_finite(nv) { return false; }
+                x_nxt[xi + c] = nv;
+            }
+        }
+        for i in 0..(m * k) { x[i] = x_nxt[i]; }
+    }
+
+    // Scale output by `sqrt(max(1, rows/cols))` per Muon aspect-ratio rule and write back atomically!
+    let aspect = sqrt(max(1.0, (rows as f64) / cols));
+    for r in 0..m {
+        for c in 0..k {
+            let dst = if tall { c * cols + r } else { r * cols + c };
+            g[dst] = x[r * k + c] * aspect;
+        }
+    }
+    return true;
+}
+
 // Hardware AVX2/FMA `f32` dot product over `vsimd`.
 simd fn dot_f32_avx2(a: const f32[:], b: const f32[:]) -> f32 {
     return vsimd::dot_f32_in(a, b);
@@ -837,6 +1130,9 @@ fn certify_gfm_ibp(m: const GfmMlp&, in_lo: const f64[:], in_hi: const f64[:],
 #assert !effects<linear_score_f64>().has(Alloc) && !effects<linear_score_f64>().has(Blocking);
 #assert !effects<mlp2_infer_f64>().has(Alloc) && !effects<mlp2_infer_f64>().has(Blocking);
 #assert !effects<trm_contractive_step4_f64>().has(Alloc) && !effects<trm_contractive_step4_f64>().has(Blocking);
+#assert !effects<trm_mhc_decide_f64>().has(Alloc) && !effects<trm_mhc_decide_f64>().has(Blocking);
+#assert !effects<sinkhorn_mhc_project_f64>().has(Alloc) && !effects<sinkhorn_mhc_project_f64>().has(Blocking);
+#assert !effects<muon_ns3_orth_f64>().has(Alloc) && !effects<muon_ns3_orth_f64>().has(Blocking);
 #assert !effects<q8_0_dot_avx2>().has(Alloc) && !effects<q8_0_dot_avx2>().has(Blocking);
 #assert !effects<q8_0_gemv_avx2>().has(Alloc) && !effects<q8_0_gemv_avx2>().has(Blocking);
 #assert !effects<int4_tmac_gemv_lut>().has(Alloc) && !effects<int4_tmac_gemv_lut>().has(Blocking);
