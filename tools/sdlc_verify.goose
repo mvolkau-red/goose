@@ -572,6 +572,20 @@ fn add_dirty_mod(dirty_mods: csr::CsrBytes&, m: const u8[:]) -> bool {
 }
 
 // Reverse-import fixed-point BFS test selector (`53C-VERIF-CI-DOGFOOD` `--diff-tests`):
+pure fn is_test_goose_path(p: const u8[:]) -> bool {
+    if starts_with(p, "test/") || starts_with(p, "test\\") ||
+       find_bytes(p, "/test/") >= 0 || find_bytes(p, "\\test\\") >= 0 {
+        return true;
+    }
+    if starts_with(p, "tools/") || starts_with(p, "tools\\") ||
+       find_bytes(p, "/tools/") >= 0 || find_bytes(p, "\\tools\\") >= 0 ||
+       starts_with(p, "stdlib/") || starts_with(p, "stdlib\\") ||
+       starts_with(p, "packages/") || starts_with(p, "packages\\") {
+        return false;
+    }
+    return ends_with(p, "_verify.goose") || ends_with(p, "_test.goose");
+}
+
 // single disk pass over `stdlib/`/`packages/` -> exact transitive closure -> impacted normalized `test/*.goose`.
 fn select_diff_tests(root: const u8[:], changed_files: const (const u8[:])[:], out_tests: csr::CsrBytes&) {
     var dirty_mods = csr::CsrBytes {};
@@ -580,7 +594,7 @@ fn select_diff_tests(root: const u8[:], changed_files: const (const u8[:])[:], o
     for cf in changed_files {
         if !normalize_rel_path(cf, norm_f) { continue; }
         let nf = norm_f[..];
-        if ends_with(nf, ".goose") && (starts_with(nf, "test/") || find_bytes(nf, "/test/") >= 0) {
+        if ends_with(nf, ".goose") && is_test_goose_path(nf) {
             if !csr_contains_str(out_tests, nf) { let _ = csr::csr_push(out_tests, nf); }
         }
         if mod_name_from_path(nf, mod_tmp) {
@@ -660,6 +674,26 @@ fn select_diff_tests(root: const u8[:], changed_files: const (const u8[:])[:], o
                 }
             }
         };
+    }
+    // Sort `out_tests` lexicographically for 100% deterministic cross-OS target selection!
+    let nt_s = csr::csr_len(out_tests);
+    if nt_s > 1 {
+        var sidx: i64[>..] = [];
+        for ti in 0..nt_s { sidx.push(ti); }
+        sort(sidx[..]) { a, b =>
+            let sa = csr::csr_get(out_tests, a);
+            let sb = csr::csr_get(out_tests, b);
+            let lim = min(sa.len, sb.len);
+            var lt = sa.len < sb.len;
+            for k in 0..lim {
+                if sa[k] != sb[k] { lt = sa[k] < sb[k]; break; }
+            }
+            lt
+        };
+        var sorted = csr::CsrBytes {};
+        for ti in sidx { let _ = csr::csr_push(sorted, csr::csr_get(out_tests, ti)); }
+        csr::csr_clear(out_tests);
+        for ti in 0..csr::csr_len(sorted) { let _ = csr::csr_push(out_tests, csr::csr_get(sorted, ti)); }
     }
 }
 
@@ -761,6 +795,10 @@ thread_fn mutate_worker(job: MutJob) {
 
     var env_nul: u8[>..] = [];
     var repo_std: u8[>..] = []; fs::join(repo_std, job.repo[..], "stdlib");
+    if !is_dir(repo_std[..]) {
+        repo_std.clear();
+        if !env("GOOSE_STDLIB", repo_std) || !is_dir(repo_std[..]) { repo_std.clear(); }
+    }
     var repo_pkg: u8[>..] = []; fs::join(repo_pkg, job.repo[..], "packages");
     var run_target: u8[>..] = [];
     run_target.append(job.target[..]);
@@ -831,7 +869,10 @@ thread_fn mutate_worker(job: MutJob) {
         }
     }
     // Clear `GFORK_STORE=` so `src/cas.h` uses isolated `GOOSE_CAS_DIR=mut_cas` instead of caller's global store!
-    format(env_nul, "GOOSE_STDLIB=", std_dir[..], "\0GOOSE_HOME=", eff_home,
+    if std_dir.len > 0 {
+        format(env_nul, "GOOSE_STDLIB=", std_dir[..], "\0");
+    }
+    format(env_nul, "GOOSE_HOME=", eff_home,
            "\0GFORK_STORE=\0GOOSE_CAS_DIR=", mut_cas[..], "\0GOOSE_JOBS=", max(1, job.child_jobs),
            "\0GOOSE_NO_Z3_CACHE=1\0");
 
@@ -936,13 +977,61 @@ fn run_mutate_batch(gbin: const u8[:], spec_json: const u8[:], jobs: i64,
     let ov_pr = proc::run([gbin, "run", "--help"], "", "", 5000);
     let has_overlay = find_bytes(ov_pr.out[..], "--overlay") >= 0 || find_bytes(ov_pr.err[..], "--overlay") >= 0;
 
+    // `54A-SDLC-ANTI-GAMING-GATE`: Verify every unique unmutated target exists & passes baseline ONCE
+    // before running mutants (prevents missing/broken targets from registering vacuous `KILLED`!).
+    var base_tgts = csr::CsrBytes {};
+    var base_ok: bool[>..] = [];
+    var base_rc: i64[>..] = [];
+    var base_std: u8[>..] = []; fs::join(base_std, repo[..], "stdlib");
+    if !is_dir(base_std[..]) {
+        base_std.clear();
+        if !env("GOOSE_STDLIB", base_std) || !is_dir(base_std[..]) { base_std.clear(); }
+    }
+    var base_env: u8[>..] = [];
+    if base_std.len > 0 { format(base_env, "GOOSE_STDLIB=", base_std[..], "\0"); }
+    format(base_env, "GOOSE_HOME=", warm_home[..], "\0");
+    var mut_base_ok: bool[>..] = [];
+    mut_base_ok.resize(n, true);
+    var mut_base_rc: i64[>..] = [];
+    mut_base_rc.resize(n, 0);
+    for k in 0..n {
+        let tf = csr::csr_get(m_tgt, k);
+        let eff_t: const u8[:] = if tf.len > 0 { tf } else { csr::csr_get(m_file, k) };
+        var bi: i64 = -1;
+        for j in 0..csr::csr_len(base_tgts) {
+            if csr::csr_get(base_tgts, j) == eff_t { bi = j; break; }
+        }
+        if bi < 0 {
+            bi = csr::csr_len(base_tgts);
+            let _ = csr::csr_push(base_tgts, eff_t);
+            if eff_t.len == 0 || !file_exists(eff_t) {
+                base_ok.push(false);
+                base_rc.push(-1);
+            } else {
+                let rb = proc::run([gbin, "run", "--cache", "--no-z3", eff_t], "", base_env[..], 60000);
+                base_ok.push(rb.code == 0);
+                base_rc.push(rb.code);
+            }
+        }
+        mut_base_ok[k] = base_ok[bi];
+        mut_base_rc[k] = base_rc[bi];
+    }
+
     var results: MutRes[>..] = [];
     results.resize(n, MutRes {});
     var launched: i64 = 0;
     var done_cnt: i64 = 0;
+    var in_flight: i64 = 0;
     var active_tids: i64[>..] = [];
+    for k in 0..n {
+        if !mut_base_ok[k] {
+            results[k] = MutRes { idx: k, bad_spec: true, rc: mut_base_rc[k] };
+            done_cnt += 1;
+        }
+    }
     while done_cnt < n {
-        while launched < n && (launched - done_cnt) < max_j {
+        while launched < n && in_flight < max_j {
+            if !mut_base_ok[launched] { launched += 1; continue; }
             var wd: u8[>..] = [];
             format(wd, tdir, "/gfork_mut_", pid(), "_", stamp, "_", launched);
             let tid = thread_spawn(mutate_worker, MutJob {
@@ -962,9 +1051,12 @@ fn run_mutate_batch(gbin: const u8[:], spec_json: const u8[:], jobs: i64,
             });
             active_tids.push(tid);
             launched += 1;
+            in_flight += 1;
         }
+        if done_cnt >= n { break; }
         let r = mget<MutRes>();
         if r.idx >= 0 && r.idx < n { results[r.idx] = r; }
+        in_flight -= 1;
         done_cnt += 1;
     }
     for tid in active_tids { thread_wait(tid); }
@@ -1184,6 +1276,47 @@ fn run_self_test() -> bool {
     r_notes.clear();
     if contract_ratchet_diff("", "fn main() { let x = 1; }\n", "test/new_fake_verify.goose", true, r_notes) != 1 { return false; }
     if contract_ratchet_diff("", "fn main() { assert(1 == 1); }\n", "test/new_ok_verify.goose", true, r_notes) != 0 { return false; }
+    // `54A-SDLC-ANTI-GAMING-GATE`: tautology ban + existing-test assert shrink + Stackelberg PRF + diff-hunk mutator!
+    r_notes.clear();
+    let taut_c = "fn f(x: i64) -> i64 requires x > 0 requires x < 10 ensures true { return x; }\n";
+    if contract_ratchet_diff(base_c, taut_c, "stdlib/x.goose", false, r_notes) != 1 { return false; }
+    r_notes.clear();
+    if contract_ratchet_diff("fn main() { assert(x == 1); assert(y == 2); }\n",
+                             "fn main() { assert(x == 1); }\n", "test/a_verify.goose", false, r_notes) != 1 { return false; }
+    let sc_h1, sc_p1 = stackelberg_spot_check("0123456789abcdef", "stdlib/x.goose", 0.0);
+    let sc_h2, sc_p2 = stackelberg_spot_check("0123456789abcdef", "stdlib/x.goose", 0.0);
+    if sc_h1 != sc_h2 || sc_p1 < 0.0999 || sc_p1 > 0.1001 || sc_p1 != sc_p2 { return false; }
+    // Verify all 10 `mutate_one_code_line` operators + non-mutation inside `>>=`, raw strings, & comments!
+    let m_in: (const u8[:])[10] = [
+        "if a >= b { return 1; }",
+        "if a <= b { return 1; }",
+        "if a > b { return 1; }",
+        "if a < b { return 1; }",
+        "if a == b { return 1; }",
+        "if a != b { return 1; }",
+        "if a && b { return 1; }",
+        "if a || b { return 1; }",
+        "return true;",
+        "return false;",
+    ];
+    let m_ex: (const u8[:])[10] = [
+        "if a > b { return 1; }",
+        "if a < b { return 1; }",
+        "if a >= b { return 1; }",
+        "if a <= b { return 1; }",
+        "if a != b { return 1; }",
+        "if a == b { return 1; }",
+        "if a || b { return 1; }",
+        "if a && b { return 1; }",
+        "return false;",
+        "return true;",
+    ];
+    var mut_l: u8[>..] = [];
+    for mi in 0..10 {
+        if !mutate_one_code_line(m_in[mi], mut_l) || mut_l[..] != m_ex[mi] { return false; }
+    }
+    if mutate_one_code_line("x >>= 2; // a >= b", mut_l) { return false; }
+    if mutate_one_code_line("let s = \"\"\"a >= b\"\"\";", mut_l) { return false; }
     let cw_st = gfork_mem::ConsultantWeights {};
     let f_zero: f64[8] = [0.0; 8];
     let f_hot:  f64[8] = [1.0; 8];
@@ -1536,12 +1669,410 @@ pure fn ratchet_count_tok(src: const u8[:], want: const u8[:]) -> i64 {
     return cnt;
 }
 
+// Returns true if position `s` is immediately preceded (ignoring ws/comments) by `.` or `:` (method/qualified name).
+pure fn ratchet_is_member_or_qual(src: const u8[:], s: i64) -> bool {
+    var k = s - 1;
+    while k >= 0 && (src[k] == ' ' || src[k] == '\t' || src[k] == '\r' || src[k] == '\n') { k -= 1; }
+    return k >= 0 && (src[k] == '.' || src[k] == ':');
+}
+
+// Comment/string-stripped assertion-call counter: requires `(` after `assert`/`check`/`expect`
+// and excludes `.check(` / `fn check(` so identifier spoofing (`let check = 1;`) cannot bypass shrink checks!
+pure fn ratchet_count_asserts(src: const u8[:]) -> i64 {
+    if src.len == 0 { return 0; }
+    var cnt: i64 = 0;
+    var i: i64 = 0;
+    let n = src.len;
+    var prev_was_fn = false;
+    while i < n {
+        let ws = ct_skip_goose_ws_comments(src, i);
+        if ws > i { i = ws; continue; }
+        let c = src[i];
+        if c == '"' || c == '\'' {
+            let ns = ct_skip_goose_string(src, i);
+            i = if ns > i { ns } else { i + 1 };
+            prev_was_fn = false;
+            continue;
+        }
+        if ratchet_is_id_ch(c) && !(c >= '0' && c <= '9') {
+            let s = i;
+            while i < n && ratchet_is_id_ch(src[i]) { i += 1; }
+            let id = src[s..i];
+            if !prev_was_fn && (id == "assert" || id == "check" || id == "expect") &&
+               !ratchet_is_member_or_qual(src, s) {
+                let j = ct_skip_goose_ws_comments(src, i);
+                if j < n && src[j] == '(' { cnt += 1; }
+            }
+            prev_was_fn = id == "fn";
+            continue;
+        }
+        prev_was_fn = false;
+        i += 1;
+    }
+    return cnt;
+}
+
+pure fn ratchet_is_clause_end(src: const u8[:], j: i64) -> bool {
+    let n = src.len;
+    if j >= n { return true; }
+    let c = src[j];
+    if c == '{' || c == '}' || c == ';' || c == ',' || c == '#' { return true; }
+    if c == '=' && (j + 1 >= n || src[j + 1] != '=') { return true; }
+    if ratchet_is_id_ch(c) && !(c >= '0' && c <= '9') {
+        var k = j;
+        while k < n && ratchet_is_id_ch(src[k]) { k += 1; }
+        let nxt = src[j..k];
+        if nxt == "requires" || nxt == "ensures" || nxt == "invariant" || nxt == "const" { return true; }
+    }
+    return false;
+}
+
+// Checks if a `requires false && ...` clause has NO top-level `||` before its clause terminator (always unsatisfiable!).
+pure fn ratchet_clause_has_no_top_or(src: const u8[:], start: i64) -> bool {
+    var k = start;
+    let n = src.len;
+    var depth: i64 = 0;
+    while k < n {
+        let ws = ct_skip_goose_ws_comments(src, k);
+        if ws > k { k = ws; continue; }
+        let c = src[k];
+        if c == '"' || c == '\'' {
+            let ns = ct_skip_goose_string(src, k);
+            k = if ns > k { ns } else { k + 1 };
+            continue;
+        }
+        if depth == 0 && ratchet_is_clause_end(src, k) { return true; }
+        if c == '(' || c == '[' { depth += 1; k += 1; continue; }
+        if c == ')' || c == ']' { if depth > 0 { depth -= 1; } k += 1; continue; }
+        if depth == 0 && c == '|' && k + 1 < n && src[k + 1] == '|' { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+// `54A-SDLC-ANTI-GAMING-GATE`: Comment/string-stripped tautology detector banning
+// `ensures true`, `invariant true`, `requires false`, `assert(true)`/`check(true,...)`/`expect(true,...)`
+// (incl. parens, `!false`/`!true`, `ensures true || ...`, `assert(true || ...)`, `requires false && ...`,
+// and expression-bodied `ensures true = ...`, while ignoring comments/strings and `.check(true)`/`::check(true)`).
+pure fn ratchet_count_tautologies(src: const u8[:]) -> i64 {
+    if src.len == 0 { return 0; }
+    var cnt: i64 = 0;
+    var i: i64 = 0;
+    let n = src.len;
+    var prev_was_fn = false;
+    while i < n {
+        let ws = ct_skip_goose_ws_comments(src, i);
+        if ws > i { i = ws; continue; }
+        let c = src[i];
+        if c == '"' || c == '\'' {
+            let ns = ct_skip_goose_string(src, i);
+            i = if ns > i { ns } else { i + 1 };
+            prev_was_fn = false;
+            continue;
+        }
+        if ratchet_is_id_ch(c) && !(c >= '0' && c <= '9') {
+            let s = i;
+            while i < n && ratchet_is_id_ch(src[i]) { i += 1; }
+            let kw = src[s..i];
+            let is_ens = kw == "ensures" || kw == "invariant";
+            let is_req = kw == "requires";
+            let is_asrt = !prev_was_fn && (kw == "assert" || kw == "check" || kw == "expect") &&
+                          !ratchet_is_member_or_qual(src, s);
+            prev_was_fn = kw == "fn";
+            if is_ens || is_req || is_asrt {
+                var j = ct_skip_goose_ws_comments(src, i);
+                var open_p: i64 = 0;
+                if is_asrt {
+                    if j >= n || src[j] != '(' { continue; }
+                    j += 1;
+                    open_p = 1;
+                }
+                var neg = false;
+                while j < n {
+                    j = ct_skip_goose_ws_comments(src, j);
+                    if j < n && src[j] == '(' { open_p += 1; j += 1; }
+                    else if j < n && src[j] == '!' { neg = !neg; j += 1; }
+                    else { break; }
+                }
+                j = ct_skip_goose_ws_comments(src, j);
+                let vs = j;
+                while j < n && ratchet_is_id_ch(src[j]) { j += 1; }
+                let val = src[vs..j];
+                let want_true = (is_ens || is_asrt) != neg;
+                let lit_match = (want_true && val == "true") || (!want_true && val == "false");
+                if lit_match {
+                    var rem_p = open_p;
+                    while rem_p > 0 {
+                        j = ct_skip_goose_ws_comments(src, j);
+                        if j < n && src[j] == ')' { rem_p -= 1; j += 1; }
+                        else { break; }
+                    }
+                    j = ct_skip_goose_ws_comments(src, j);
+                    let next_or = j + 1 < n && src[j] == '|' && src[j + 1] == '|';
+                    let next_and = j + 1 < n && src[j] == '&' && src[j + 1] == '&';
+                    if is_asrt {
+                        // `assert(true)` (`rem_p==0`), `check(true, "m")` (`rem_p==1 && ','`), or `assert(true || ...)` (`rem_p==1 && '||'`).
+                        if rem_p == 0 || (rem_p == 1 && j < n && (src[j] == ',' || next_or)) { cnt += 1; }
+                    } else if rem_p == 0 {
+                        if ratchet_is_clause_end(src, j) || (is_ens && next_or) ||
+                           (is_req && next_and && ratchet_clause_has_no_top_or(src, j + 2)) {
+                            cnt += 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        prev_was_fn = false;
+        i += 1;
+    }
+    return cnt;
+}
+
+// `54A-SDLC-ANTI-GAMING-GATE`: Commit/diff-hash-keyed BLAKE3 Stackelberg PRF Tier-2 spot-check (`p_min=0.10`).
+// Unpredictable pre-edit, 100% replay-deterministic post-edit, and exports exact Horvitz-Thompson IPS propensity!
+fn stackelberg_spot_check(diff_h16: const u8[:], cone_csv: const u8[:], risk: f64) -> bool, f64 {
+    let r = if is_finite(risk) { clamp(risk, 0.0, 1.0) } else { 1.0 };
+    let p_spot = clamp(0.10 + 0.5 * r, 0.10, 1.0);
+    var key: u8[>..] = [];
+    format(key, "gfork.spotcheck.v1:", diff_h16, ":", cone_csv);
+    let dig = blake3::hash(key[..]);
+    let u53 = load_le64(dig[..], 0) >> 11;
+    let u = (u53 as f64) / 9007199254740992.0;
+    return u < p_spot, p_spot;
+}
+
+// Content-bound 16-hex BLAKE3 digest when `diff_u0_buf` is empty (so single-file/untracked edits remain unpredictable pre-edit
+// and 100% path-prefix-independent across OS/temp dirs!).
+fn compute_content_signal_h16(files: const (const u8[:])[:], fallback_s: const u8[:], out_h16: u8[>..]&) {
+    out_h16.clear();
+    var buf: u8[>..] = [];
+    let cap_b: i64 = 65536;
+    for f in files {
+        if buf.len >= cap_b { break; }
+        let bn = fs::base(f);
+        buf.append(bn);
+        buf.push(0);
+        var fsrc: u8[>..] = [];
+        if read_file(f, fsrc) && fsrc.len > 0 {
+            let take = min(fsrc.len, cap_b - buf.len);
+            buf.append(fsrc[..take]);
+            buf.push(0);
+        }
+    }
+    let hsrc: const u8[:] = if buf.len > 0 { buf[..] } else { fallback_s };
+    let dig = blake3::hash(hsrc);
+    var hx: u8[>..] = [];
+    blake3::to_hex(dig, hx);
+    if hx.len >= 16 { out_h16.append(hx[..16]); } else { out_h16.append("0000000000000000"); }
+}
+
+// Returns true iff byte offset `target_off` in `src` lies in live code (outside comments and strings/`"""..."""`).
+pure fn offset_in_live_code(src: const u8[:], target_off: i64) -> bool {
+    if target_off < 0 || target_off >= src.len { return false; }
+    var i: i64 = 0;
+    while i < target_off {
+        let ws = ct_skip_goose_ws_comments(src, i);
+        if ws > i {
+            if ws > target_off { return false; }
+            i = ws;
+            continue;
+        }
+        let c = src[i];
+        if c == '"' || c == '\'' {
+            let ns = ct_skip_goose_string(src, i);
+            let next_i = if ns > i { ns } else { i + 1 };
+            if next_i > target_off { return false; }
+            i = next_i;
+            continue;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// `54A-SDLC-ANTI-GAMING-GATE`: Type-preserving boundary/boolean operator swap for diff-hunk auto-mutation
+// (reuses `ct_skip_goose_string` for `"""..."""` raw strings & escaped quotes).
+fn mutate_one_code_line(line: const u8[:], out_mut: u8[>..]&) -> bool {
+    out_mut.clear();
+    let n = line.len;
+    var p: i64 = 0;
+    while p < n {
+        let c = line[p];
+        if c == '"' || c == '\'' {
+            let ns = ct_skip_goose_string(line, p);
+            p = if ns > p { ns } else { p + 1 };
+            continue;
+        }
+        if p + 1 < n && c == '/' && (line[p + 1] == '/' || line[p + 1] == '*') { break; }
+        var match_len: i64 = 0;
+        var repl: const u8[:] = "";
+        if p + 1 < n {
+            if c == '>' && line[p + 1] == '=' && (p == 0 || line[p - 1] != '>') { match_len = 2; repl = ">"; }
+            else if c == '<' && line[p + 1] == '=' && (p == 0 || line[p - 1] != '<') { match_len = 2; repl = "<"; }
+            else if c == '=' && line[p + 1] == '=' { match_len = 2; repl = "!="; }
+            else if c == '!' && line[p + 1] == '=' { match_len = 2; repl = "=="; }
+            else if c == '&' && line[p + 1] == '&' { match_len = 2; repl = "||"; }
+            else if c == '|' && line[p + 1] == '|' { match_len = 2; repl = "&&"; }
+        }
+        if match_len == 0 && p + 2 < n && c == ' ' && line[p + 2] == ' ' {
+            if line[p + 1] == '>' { match_len = 3; repl = " >= "; }
+            else if line[p + 1] == '<' { match_len = 3; repl = " <= "; }
+        }
+        if match_len == 0 && (p == 0 || !ratchet_is_id_ch(line[p - 1])) {
+            if p + 4 <= n && line[p..p + 4] == "true" && (p + 4 == n || !ratchet_is_id_ch(line[p + 4])) {
+                match_len = 4; repl = "false";
+            } else if p + 5 <= n && line[p..p + 5] == "false" && (p + 5 == n || !ratchet_is_id_ch(line[p + 5])) {
+                match_len = 5; repl = "true";
+            }
+        }
+        if match_len > 0 {
+            out_mut.append(line[..p]);
+            out_mut.append(repl);
+            out_mut.append(line[p + match_len..]);
+            return true;
+        }
+        p += 1;
+    }
+    return false;
+}
+
+fn index_src_lines(src: const u8[:], starts: i64[>..]&, ends: i64[>..]&) {
+    starts.clear();
+    ends.clear();
+    var pos: i64 = 0;
+    while pos <= src.len {
+        var e = pos;
+        while e < src.len && src[e] != '\n' { e += 1; }
+        let ce = if e > pos && src[e - 1] == '\r' { e - 1 } else { e };
+        starts.push(pos);
+        ends.push(ce);
+        if e >= src.len { break; }
+        pos = e + 1;
+    }
+}
+
+// `54A-SDLC-ANTI-GAMING-GATE`: Synthesizes targeted boundary/boolean mutants directly from `git diff -U0` `+` hunks.
+// Uses exact `@@ +line` offsets, `offset_in_live_code` (skipping block comments/raw strings), and 1-line context
+// expansion on duplicate lines (defeating comment-echo bypasses!). Returns `(n_emitted, missing_target)`.
+fn synthesize_diff_hunk_mutants(diff_raw: const u8[:], target_override: const u8[:], max_muts: i64,
+                                out_json: u8[>..]&, missing_tgt_out: u8[>..]&) -> i64 {
+    out_json.clear();
+    missing_tgt_out.clear();
+    out_json.append("{\"mutants\":[");
+    var cur_file: u8[>..] = [];
+    var cur_src: u8[>..] = [];
+    var cur_tgt: u8[>..] = [];
+    var l_starts: i64[>..] = [];
+    var l_ends: i64[>..] = [];
+    var cur_ok = false;
+    var cur_line_no: i64 = 0;
+    var n_emitted: i64 = 0;
+    var mut_line: u8[>..] = [];
+    var find_blk: u8[>..] = [];
+    var repl_blk: u8[>..] = [];
+    each_split(diff_raw, '\n') { ln_raw =>
+        if n_emitted >= max_muts || missing_tgt_out.len > 0 { }
+        else {
+            let ln = if ln_raw.len > 0 && ln_raw[ln_raw.len - 1] == '\r' { ln_raw[..ln_raw.len - 1] } else { ln_raw };
+            if starts_with(ln, "+++ ") {
+                cur_file.clear(); cur_src.clear(); cur_tgt.clear(); cur_ok = false; cur_line_no = 0;
+                if starts_with(ln, "+++ b/") {
+                    let fp = trim(ln[6..]);
+                    if ends_with(fp, ".goose") && !is_test_goose_path(fp) && file_exists(fp) && read_file(fp, cur_src) {
+                        cur_file.append(fp);
+                        index_src_lines(cur_src[..], l_starts, l_ends);
+                        cur_ok = true;
+                        if target_override.len > 0 {
+                            cur_tgt.append(target_override);
+                        } else {
+                            var sel = csr::CsrBytes {};
+                            let one_f: (const u8[:])[1] = [cur_file[..]];
+                            select_diff_tests(".", one_f[..], sel);
+                            if csr::csr_len(sel) > 0 { cur_tgt.append(csr::csr_get(sel, 0)); }
+                            else if starts_with(fp, "stdlib/") || starts_with(fp, "packages/") {
+                                missing_tgt_out.append(fp);
+                            }
+                        }
+                    }
+                }
+            } else if cur_ok && starts_with(ln, "@@ ") {
+                let p_plus = find_bytes(ln, " +");
+                if p_plus >= 0 {
+                    var k = p_plus + 2;
+                    let ds = k;
+                    while k < ln.len && ln[k] >= '0' && ln[k] <= '9' { k += 1; }
+                    let v, ok_v = parse_int(ln[ds..k]);
+                    cur_line_no = if ok_v && v >= 1 { v } else { 0 };
+                }
+            } else if cur_ok && ln.len >= 1 && ln[0] == '+' && !starts_with(ln, "+++ ") {
+                let lidx = cur_line_no - 1;
+                if cur_line_no > 0 { cur_line_no += 1; }
+                let code_ln = ln[1..];
+                let t = trim(code_ln);
+                var non_ws_off: i64 = if lidx >= 0 && lidx < l_starts.len { l_starts[lidx] } else { -1 };
+                if non_ws_off >= 0 {
+                    while non_ws_off < l_ends[lidx] && (cur_src[non_ws_off] == ' ' || cur_src[non_ws_off] == '\t') {
+                        non_ws_off += 1;
+                    }
+                }
+                if lidx >= 0 && lidx < l_starts.len &&
+                   cur_src[l_starts[lidx]..l_ends[lidx]] == code_ln &&
+                   t.len >= 4 && !starts_with(t, "//") && !starts_with(t, "/*") && !starts_with(t, "*") &&
+                   !starts_with(t, "import ") && !starts_with(t, "#") && !starts_with(t, "@") &&
+                   !starts_with(t, "print(") && !starts_with(t, "eprint(") && !starts_with(t, "format(") &&
+                   offset_in_live_code(cur_src[..], non_ws_off) &&
+                   mutate_one_code_line(code_ln, mut_line) {
+                    find_blk.clear(); repl_blk.clear();
+                    let hit0 = find_bytes(cur_src[..], code_ln);
+                    let unique_single = hit0 == l_starts[lidx] && find_bytes(cur_src[hit0 + code_ln.len..], code_ln) < 0;
+                    if unique_single {
+                        find_blk.append(code_ln);
+                        repl_blk.append(mut_line[..]);
+                    } else if lidx > 0 {
+                        let sep = cur_src[l_ends[lidx - 1]..l_starts[lidx]];
+                        let prev_ln = cur_src[l_starts[lidx - 1]..l_ends[lidx - 1]];
+                        find_blk.append(prev_ln); find_blk.append(sep); find_blk.append(code_ln);
+                        repl_blk.append(prev_ln); repl_blk.append(sep); repl_blk.append(mut_line[..]);
+                    } else if lidx + 1 < l_starts.len {
+                        let sep = cur_src[l_ends[lidx]..l_starts[lidx + 1]];
+                        let next_ln = cur_src[l_starts[lidx + 1]..l_ends[lidx + 1]];
+                        find_blk.append(code_ln); find_blk.append(sep); find_blk.append(next_ln);
+                        repl_blk.append(mut_line[..]); repl_blk.append(sep); repl_blk.append(next_ln);
+                    }
+                    let fhit = if find_blk.len > 0 { find_bytes(cur_src[..], find_blk[..]) } else { -1 };
+                    if fhit >= 0 && find_bytes(cur_src[fhit + find_blk.len..], find_blk[..]) < 0 {
+                        if n_emitted > 0 { out_json.push(','); }
+                        n_emitted += 1;
+                        format(out_json, "{\"id\":\"DM", n_emitted, "\",\"file\":");
+                        json::format_string(out_json, cur_file[..]);
+                        out_json.append(",\"find\":");
+                        json::format_string(out_json, find_blk[..]);
+                        out_json.append(",\"replace\":");
+                        json::format_string(out_json, repl_blk[..]);
+                        if cur_tgt.len > 0 {
+                            out_json.append(",\"target\":");
+                            json::format_string(out_json, cur_tgt[..]);
+                        }
+                        out_json.push('}');
+                    }
+                }
+            }
+        }
+    };
+    out_json.append("]}");
+    return n_emitted;
+}
+
 // Fail-closed Anti-Cheat Contract Ratchet Diff (`SPEC_WEAKENING_REQUIRES_HUMAN_ACK`):
 // Rejects deleted/shrunk `requires`/`ensures`/`invariant`/`@law`/`@spec::scenario` counts,
-// newly added unapproved `@z3::opaque`/`@allow::` bypasses, and 0-assert new test files!
+// newly added unapproved `@z3::opaque`/`@allow::` bypasses, newly introduced tautology specs/asserts
+// (`ensures true`/`requires false`/`invariant true`/`assert(true)`), and 0-assert or shrunk test files!
 fn contract_ratchet_diff(prev_src: const u8[:], cur_src: const u8[:], file_path: const u8[:],
                          is_new_file: bool, notes_out: u8[>..]&) -> i64 {
     var viols: i64 = 0;
+    let is_test = is_test_goose_path(file_path);
+    let cc_taut = ratchet_count_tautologies(cur_src);
     if !is_new_file && prev_src.len > 0 {
         let keep_toks: (const u8[:])[5] = ["requires", "ensures", "invariant", "@law", "@spec::scenario"];
         for tok in keep_toks {
@@ -1563,11 +2094,28 @@ fn contract_ratchet_diff(prev_src: const u8[:], cur_src: const u8[:], file_path:
                        " added unapproved `", btok, "` (", pc, " -> ", cc, ")\n");
             }
         }
+        let pc_taut = ratchet_count_tautologies(prev_src);
+        if cc_taut > pc_taut {
+            viols += 1;
+            format(notes_out, "SPEC_WEAKENING_REQUIRES_HUMAN_ACK ", file_path,
+                   " added tautology spec/assert (", pc_taut, " -> ", cc_taut, ")\n");
+        }
+        if is_test {
+            let pc_assert = ratchet_count_asserts(prev_src);
+            let cc_assert = ratchet_count_asserts(cur_src);
+            if cc_assert < pc_assert {
+                viols += 1;
+                format(notes_out, "SPEC_WEAKENING_REQUIRES_HUMAN_ACK ", file_path,
+                       " shrunk test assertions (", pc_assert, " -> ", cc_assert, ")\n");
+            }
+        }
+    } else if cc_taut > 0 {
+        viols += 1;
+        format(notes_out, "SPEC_WEAKENING_REQUIRES_HUMAN_ACK ", file_path,
+               " tautology spec/assert in new file (", cc_taut, ")\n");
     }
-    let is_test = starts_with(file_path, "test/") || ends_with(file_path, "_verify.goose") || ends_with(file_path, "_test.goose");
-    if is_new_file && is_test {
-        let n_assert = ratchet_count_tok(cur_src, "assert") + ratchet_count_tok(cur_src, "check") +
-                       ratchet_count_tok(cur_src, "expect");
+    if (is_new_file || prev_src.len == 0) && is_test {
+        let n_assert = ratchet_count_asserts(cur_src);
         if n_assert == 0 {
             viols += 1;
             format(notes_out, "SPEC_WEAKENING_REQUIRES_HUMAN_ACK ", file_path, " 0-assert new test file\n");
@@ -1866,6 +2414,32 @@ fn check_readme_drift(root: const u8[:], report_out: u8[>..]&) -> i64 {
 }
 
 // Resolves `gmem` binary or `tools/cli/gmem.goose` script so `goose sdlc <subcmd>` works
+// Shared repo tool locator across cwd, `GOOSE_STDLIB/..`, `GOOSE_HOME`, `gbin/..`, and `gbin/../..`.
+fn resolve_repo_tool(gbin_s: const u8[:], rel_tool: const u8[:], out_path: u8[>..]&) -> bool {
+    out_path.clear();
+    if file_exists(rel_tool) { out_path.append(rel_tool); return true; }
+    var roots = csr::CsrBytes {};
+    var eb: u8[>..] = [];
+    if env("GOOSE_STDLIB", eb) && eb.len > 0 {
+        let p = fs::dir(eb[..]);
+        if p.len > 0 { let _ = csr::csr_push(roots, p); }
+    }
+    eb.clear();
+    if env("GOOSE_HOME", eb) && eb.len > 0 { let _ = csr::csr_push(roots, eb[..]); }
+    let gdir = fs::dir(gbin_s);
+    if gdir.len > 0 {
+        let _ = csr::csr_push(roots, gdir);
+        let gp = fs::dir(gdir);
+        if gp.len > 0 { let _ = csr::csr_push(roots, gp); }
+    }
+    for ri in 0..csr::csr_len(roots) {
+        var cand: u8[>..] = [];
+        fs::join(cand, csr::csr_get(roots, ri), rel_tool);
+        if file_exists(cand[..]) { out_path.append(cand[..]); return true; }
+    }
+    return false;
+}
+
 // outside `e:\Dev\goose` (external repos, installed tarballs, CI runners).
 fn resolve_gmem_cmd(gbin_s: const u8[:], gmem_exe: u8[>..]&, gmem_script: u8[>..]&) -> bool {
     gmem_exe.clear();
@@ -1900,27 +2474,8 @@ fn resolve_gmem_cmd(gbin_s: const u8[:], gmem_exe: u8[>..]&, gmem_script: u8[>..
         };
         if found_p { return true; }
     }
-    // 3. `tools/cli/gmem.goose` in cwd, `GOOSE_STDLIB/..`, `GOOSE_HOME`, or `gbin/..`.
-    if file_exists("tools/cli/gmem.goose") { gmem_script.append("tools/cli/gmem.goose"); return true; }
-    var roots: csr::CsrBytes = csr::CsrBytes {};
-    eb.clear();
-    if env("GOOSE_STDLIB", eb) && eb.len > 0 {
-        let p = fs::dir(eb[..]);
-        if p.len > 0 { let _ = csr::csr_push(roots, p); }
-    }
-    eb.clear();
-    if env("GOOSE_HOME", eb) && eb.len > 0 { let _ = csr::csr_push(roots, eb[..]); }
-    if gdir.len > 0 {
-        let _ = csr::csr_push(roots, gdir);
-        let gp = fs::dir(gdir);
-        if gp.len > 0 { let _ = csr::csr_push(roots, gp); }
-    }
-    for ri in 0..csr::csr_len(roots) {
-        var cand: u8[>..] = [];
-        fs::join(cand, csr::csr_get(roots, ri), "tools/cli/gmem.goose");
-        if file_exists(cand[..]) { gmem_script.append(cand[..]); return true; }
-    }
-    return false;
+    // 3. `tools/cli/gmem.goose` via shared `resolve_repo_tool`.
+    return resolve_repo_tool(gbin_s, "tools/cli/gmem.goose", gmem_script);
 }
 
 // Walks workspace directory for `.goose` files (skipping build/vcs/vendor dirs, sorted deterministically)
@@ -2116,17 +2671,21 @@ fn main() {
         sub = av[i];
         i += 1;
     }
-    // `53C-VERIF-CI-DOGFOOD`: Parallel mutant batch runner (`goose sdlc mutate --spec=<json> --jobs=4`).
+    // `53C-VERIF-CI-DOGFOOD` + `54A-SDLC-ANTI-GAMING-GATE`: Parallel mutant batch runner (`--spec=<json>` OR `--diff-base=<ref>`).
     if sub == "mutate" {
         var spec_path: u8[>..] = [];
+        var m_diff_base: u8[>..] = [];
+        var m_target: u8[>..] = [];
         var m_froot: u8[>..] = []; m_froot.append(".");
         var jobs: i64 = 4;
+        var max_muts: i64 = 8;
         var mfmt: u8[>..] = []; mfmt.append("text");
         while i < av.len {
             let a = av[i];
             let cf = cli::parse_common_flag(a);
             if cf == cli::CommonFlag.Help {
-                print("Usage: goose sdlc mutate --spec=<mutants.json> [--jobs=1..8] [--friction-root=<dir>] [--format=text|json|agent]\n");
+                print("Usage: goose sdlc mutate (--spec=<mutants.json> | --diff-base=<ref> [--target=<test.goose>] [--max-mutants=1..32])\n",
+                      "                         [--jobs=1..8] [--friction-root=<dir>] [--format=text|json|agent]\n");
                 return;
             }
             if cf == cli::CommonFlag.FormatJson { mfmt.clear(); mfmt.append("json"); i += 1; continue; }
@@ -2134,8 +2693,22 @@ fn main() {
             if cf == cli::CommonFlag.FormatText { mfmt.clear(); mfmt.append("text"); i += 1; continue; }
             if starts_with(a, "--spec=") { spec_path.clear(); spec_path.append(a[7..]); i += 1; continue; }
             if a == "--spec" && i + 1 < av.len { spec_path.clear(); spec_path.append(av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--diff-base=") { m_diff_base.clear(); m_diff_base.append(a[12..]); i += 1; continue; }
+            if a == "--diff-base" && i + 1 < av.len { m_diff_base.clear(); m_diff_base.append(av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--target=") { m_target.clear(); m_target.append(a[9..]); i += 1; continue; }
+            if a == "--target" && i + 1 < av.len { m_target.clear(); m_target.append(av[i + 1]); i += 2; continue; }
             if starts_with(a, "--friction-root=") { m_froot.clear(); m_froot.append(a[16..]); i += 1; continue; }
             if a == "--friction-root" && i + 1 < av.len { m_froot.clear(); m_froot.append(av[i + 1]); i += 2; continue; }
+            if starts_with(a, "--max-mutants=") {
+                let v, ok = parse_int(a[14..]);
+                if !ok || v < 1 || v > 32 { eprint("sdlc mutate: --max-mutants must be 1..32"); exit(2); }
+                max_muts = v; i += 1; continue;
+            }
+            if a == "--max-mutants" && i + 1 < av.len {
+                let v, ok = parse_int(av[i + 1]);
+                if !ok || v < 1 || v > 32 { eprint("sdlc mutate: --max-mutants must be 1..32"); exit(2); }
+                max_muts = v; i += 2; continue;
+            }
             if starts_with(a, "--jobs=") {
                 let v, ok = parse_int(a[7..]);
                 if !ok || v < 1 || v > 8 { eprint("sdlc mutate: --jobs must be 1..8"); exit(2); }
@@ -2149,9 +2722,37 @@ fn main() {
             eprint("sdlc mutate: unknown option: ", a);
             exit(2);
         }
-        if spec_path.len == 0 { eprint("sdlc mutate: --spec=<mutants.json> is required"); exit(2); }
+        if spec_path.len > 0 && m_diff_base.len > 0 {
+            eprint("sdlc mutate: pass either --spec or --diff-base, not both");
+            exit(2);
+        }
         var spec_raw: u8[>..] = [];
-        if !read_file(spec_path[..], spec_raw) { eprint("sdlc mutate: cannot read ", spec_path[..]); exit(2); }
+        var spec_label: u8[>..] = [];
+        if spec_path.len > 0 {
+            if !read_file(spec_path[..], spec_raw) { eprint("sdlc mutate: cannot read ", spec_path[..]); exit(2); }
+            spec_label.append(spec_path[..]);
+        } else if m_diff_base.len > 0 {
+            if !is_safe_git_ref(m_diff_base[..]) { eprint("sdlc mutate: unsafe --diff-base ref: ", m_diff_base[..]); exit(2); }
+            let gd = proc::run(["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                                "--src-prefix=a/", "--dst-prefix=b/", "-U0", m_diff_base[..], "--"]);
+            if gd.code != 0 { eprint("sdlc mutate: git diff failed (rc=", gd.code, "): ", gd.err[..]); exit(2); }
+            var miss_tgt: u8[>..] = [];
+            let n_syn = synthesize_diff_hunk_mutants(gd.out[..], m_target[..], max_muts, spec_raw, miss_tgt);
+            if miss_tgt.len > 0 {
+                eprint("sdlc mutate: no test target discovered for ", miss_tgt[..], " (pass --target=<test.goose>)");
+                exit(2);
+            }
+            format(spec_label, "diff:", m_diff_base[..]);
+            if n_syn == 0 {
+                let zpay = "{\"schema\":\"gfork.mutate.v1\",\"ok\":true,\"killed\":0,\"total\":0,\"survivors\":0,\"bad_spec\":0,\"auto_diff\":true}";
+                if mfmt[..] == "json" || mfmt[..] == "agent" { print(zpay); }
+                else { print("goose sdlc mutate: PASS (0/0 auto-diff mutants)\n"); }
+                return;
+            }
+        } else {
+            eprint("sdlc mutate: --spec=<mutants.json> or --diff-base=<ref> is required");
+            exit(2);
+        }
         var gbin_m: u8[>..] = [];
         resolve_goose_bin(gbin_m);
         var mk: i64 = 0; var mt: i64 = 0; var mb: i64 = 0; var msum: u8[>..] = [];
@@ -2159,7 +2760,8 @@ fn main() {
         var mpay: u8[>..] = [];
         format(mpay, "{\"schema\":\"gfork.mutate.v1\",\"ok\":", if ok_m { "true" } else { "false" },
                ",\"killed\":", mk, ",\"total\":", mt, ",\"survivors\":", mt - mk - mb, ",\"bad_spec\":", mb,
-               ",\"jobs\":", jobs, ",\"overlay\":", if ov_m { "true" } else { "false" }, "}");
+               ",\"jobs\":", jobs, ",\"overlay\":", if ov_m { "true" } else { "false" },
+               ",\"auto_diff\":", if m_diff_base.len > 0 { "true" } else { "false" }, "}");
         var mkey: u8[>..] = [];
         cas::key_hex2("sdlc_mutate1", spec_raw[..], mpay[..], mkey);
         let _ = cas::put_receipt(mkey[..], "sdlc_mutate", ok_m, mpay[..], "", "", 0, cas::VERIFIER_EPOCH);
@@ -2168,7 +2770,7 @@ fn main() {
         let has_mf_gfork = is_dir(mf_gfork[..]);
         if !ok_m && (mt - mk - mb) > 0 && has_mf_gfork {
             var mfid: u8[>..] = [];
-            let _ = gfork_mem::sdlc_emit_friction_dedup(m_froot[..], "mutate", "MUTANT_SURVIVOR", spec_path[..], msum[..], mfid);
+            let _ = gfork_mem::sdlc_emit_friction_dedup(m_froot[..], "mutate", "MUTANT_SURVIVOR", spec_label[..], msum[..], mfid);
         }
         if has_mf_gfork {
             let md = blake3::hash(spec_raw[..]);
@@ -2177,8 +2779,8 @@ fn main() {
             let dh16: const u8[:] = if mh.len >= 16 { mh[..16] } else { "0000000000000000" };
             let m_verdict: const u8[:] = if ok_m { "PASS" } else { "FAIL" };
             let m_blame: u32 = if ok_m { 0 } else { gfork_mem::BLAME_MUTANT };
-            let _ = gfork_mem::sdlc_append_signal_episode(m_froot[..], "mutate_round", spec_path[..],
-                m_verdict, m_blame, 2, dh16, 0.35, 0.0, 0, 0, spec_path[..]);
+            let _ = gfork_mem::sdlc_append_signal_episode(m_froot[..], "mutate_round", spec_label[..],
+                m_verdict, m_blame, 2, dh16, 0.35, 0.0, 0, 0, spec_label[..]);
         }
         if mfmt[..] == "json" || mfmt[..] == "agent" { print(mpay[..]); }
         else { print("goose sdlc mutate: ", if ok_m { "PASS" } else { "FAIL" }, " (", mk, "/", mt, " killed, bad_spec=", mb, ")\n", msum[..]); }
@@ -2244,7 +2846,7 @@ fn main() {
                   "                         [--axis=static|selftest|abi] [--regime=<csv>] [--audit-matrix] [--audit-surface] [--check-readme]\n",
                   "                         [--anomaly-joins] [--lint-skills] [--human-spec-ack=<reason>] [--log-friction] [--friction-root=<dir>]\n",
                   "                         [--admit-check] [--format=text|json|agent] [--self-test]\n",
-                  "       goose sdlc mutate --spec=<mutants.json> [--jobs=1..8] [--format=text|json|agent]\n");
+                  "       goose sdlc mutate (--spec=<mutants.json> | --diff-base=<ref> [--target=<test.goose>] [--max-mutants=1..32]) [--jobs=1..8] [--format=text|json|agent]\n");
             return;
         }
         if cf == cli::CommonFlag.SelfTest { self_test = true; i += 1; continue; }
@@ -2602,6 +3204,8 @@ fn main() {
 
     // Monotone-Only Risk Governor (`53C-REGIMES-EPOCH-IMMUNE`) + `54A-0-META-SIGNAL` censored-safe `t0_p[6]` load!
     var eff_tier = tier;
+    var spot_checked = false;
+    var spot_propensity: f64 = 1.0;
     var cw_gov = gfork_mem::ConsultantWeights {};
     let has_gfork_dir = is_dir(str(friction_root[..], "/.gfork")[..]);
     if has_gfork_dir {
@@ -2612,8 +3216,8 @@ fn main() {
         if fi > 0 { cone_csv.push(','); }
         cone_csv.append(files_scan[fi]);
     }
+    var cone_fric: i64 = 0;
     if tier < 2 && has_gfork_dir {
-        var cone_fric: i64 = 0;
         var gov_st = gfork_mem::SdlcState {};
         if gfork_mem::sdlc_load_state(friction_root[..], gov_st) {
             for e in gov_st.entities {
@@ -2626,13 +3230,6 @@ fn main() {
                     if find_bytes(ft, f) >= 0 || find_bytes(fs, f) >= 0 { cone_fric += 1; break; }
                 }
             }
-        }
-        if cone_fric > 0 {
-            var g_bpl: f64 = 0.0; var g_cnb: f64 = 0.0; var g_ch: f64 = 0.0;
-            var g_fv: f64[8] = [0.0; 8]; var g_mi: f64 = 0.0; var g_gd: f64 = 0.0;
-            gfork_mem::sdlc_meta_extract_feats(if req_id.len > 0 { req_id[..] } else { "verify" },
-                                               cone_csv[..], 0, cone_fric, g_bpl, g_cnb, g_ch, g_fv, g_mi, g_gd);
-            eff_tier = gfork_mem::sdlc_meta_risk_tier(tier, cw_gov, cone_fric, g_bpl, g_cnb, g_ch, g_fv, g_mi, g_gd);
         }
     }
 
@@ -2803,13 +3400,59 @@ fn main() {
         let _ = gfork_mem::sdlc_meta_save_weights(friction_root[..], cw_gov);
     }
 
+    // Compute RealSignalBridge diff metrics ONCE after Tier-0 so BOTH the Monotone Risk Governor +
+    // BLAKE3 Stackelberg PRF Tier-2 spot-check (`54A-SDLC-ANTI-GAMING-GATE`, fixing dead `if cone_fric > 0`)
+    // AND the `verify_round` episode logger share the exact same real `zstd_bpl`, `del_ratio`, & `diff_h16`!
+    var sig_bpl: f64 = 0.0;
+    var sig_dr: f64 = 0.0;
+    var sig_h16: u8[>..] = [];
+    if diff_u0_buf.len > 0 || files_scan.len > 0 {
+        compute_diff_signal(diff_u0_buf[..], cone_csv[..], sig_bpl, sig_dr, sig_h16);
+        if diff_u0_buf.len == 0 && files_scan.len > 0 {
+            compute_content_signal_h16(files_scan[..], cone_csv[..], sig_h16);
+        }
+    }
+    var prf_cone: u8[>..] = [];
+    if diff_u0_buf.len > 0 {
+        prf_cone.append(cone_csv[..]);
+    } else {
+        for fi in 0..min(files_scan.len, 8) {
+            if fi > 0 { prf_cone.push(','); }
+            prf_cone.append(fs::base(files_scan[fi]));
+        }
+    }
+    if tier < 2 && (diff_u0_buf.len > 0 || files_scan.len > 0) {
+        var g_bpl: f64 = 0.0; var g_cnb: f64 = 0.0; var g_ch: f64 = 0.0;
+        var g_fv: f64[8] = [0.0; 8]; var g_mi: f64 = 0.0; var g_gd: f64 = 0.0;
+        let use_real_bpl = if diff_u0_buf.len > 0 { sig_bpl } else { -1.0 };
+        gfork_mem::sdlc_meta_extract_feats(if req_id.len > 0 { req_id[..] } else { "verify" },
+                                           cone_csv[..], 0, cone_fric, g_bpl, g_cnb, g_ch, g_fv, g_mi, g_gd,
+                                           use_real_bpl, -1.0, sig_dr);
+        eff_tier = gfork_mem::sdlc_meta_risk_tier(tier, cw_gov, cone_fric, g_bpl, g_cnb, g_ch, g_fv, g_mi, g_gd);
+        if eff_tier < 2 {
+            let pk, pc, pm = gfork_mem::ensemble_predict3(cw_gov, g_bpl, g_cnb, g_ch, g_fv, g_mi, g_gd, cw_gov.layer_m.hp.feat_mask);
+            let risk = (pk + pc + pm) / 3.0;
+            let sc_hit, sc_p = stackelberg_spot_check(sig_h16[..], prf_cone[..], risk);
+            spot_propensity = sc_p;
+            if sc_hit {
+                eff_tier = 2;
+                spot_checked = true;
+            }
+        }
+    }
+
     let t0_ok = bidi_hits == 0 && secret_hits == 0 && ratchet_fails == 0 && upgrade_fails == 0 && fmt_fails == 0 && unslop_fails == 0 && skill_fails == 0;
     // Tier 1/2: Typecheck / `--verdict=full` + `--regime=` + `verify_claims` parity when Tier 0 passed!
     var agent_diag: u8[>..] = [];
     if eff_tier >= 1 && t0_ok && files_scan.len > 0 {
+        var vc_tool: u8[>..] = [];
+        let has_vc_tool = eff_tier >= 2 && resolve_repo_tool(gbin_s, "tools/verify_claims.goose", vc_tool);
         for f in files_scan {
-            let r_ck = if eff_tier >= 2 {
+            let escalated_t2 = eff_tier >= 2 && tier < 2;
+            let r_ck = if tier >= 2 {
                 proc::run([gbin_s, "check", "--verdict=full", f])
+            } else if escalated_t2 {
+                proc::run([gbin_s, "check", "--verdict=claims", "--format=json", f])
             } else {
                 proc::run([gbin_s, "check", f])
             };
@@ -2848,14 +3491,45 @@ fn main() {
                         }
                     };
                 }
-                if regime_csv.len > 0 {
-                    regime_fails += audit_file_regime_slab(gbin_s, f, regime_csv[..], true, notes_buf, slab_fns, slab_kc);
-                }
-                if eff_tier >= 2 && file_exists("tools/verify_claims.goose") {
-                    let r_vc = proc::run([gbin_s, "run", "--cache", "tools/verify_claims.goose", "--", f, "--format=json"]);
-                    if r_vc.code != 0 {
+            }
+            // Always run `--regime=` even if Tier-2 verdict also reported contract/unslop issues!
+            if regime_csv.len > 0 {
+                regime_fails += audit_file_regime_slab(gbin_s, f, regime_csv[..], r_ck.code == 0, notes_buf, slab_fns, slab_kc);
+            }
+            if r_ck.code == 0 && eff_tier >= 2 {
+                if !has_vc_tool {
+                    claims_fails += 1;
+                    format(notes_buf, "VERIFY_CLAIMS_TOOL_MISSING ", f, "\n");
+                } else {
+                    let r_cm = if escalated_t2 { proc::Out { code: 0, out: [], err: [] } } else { proc::run([gbin_s, "check", "--verdict=claims", "--format=json", f]) };
+                    let cm_rc = if escalated_t2 { r_ck.code } else { r_cm.code };
+                    // Extract the LAST `{"verdict"` payload from stdout (fallback stderr) so `#run` noise cannot spoof!
+                    var cm_json: u8[>..] = [];
+                    let cm_streams: (const u8[:])[2] = if escalated_t2 { [r_ck.out[..], r_ck.err[..]] } else { [r_cm.out[..], r_cm.err[..]] };
+                    for cs in cm_streams {
+                        if cm_json.len > 0 { break; }
+                        var scan_p: i64 = 0;
+                        var last_p: i64 = -1;
+                        while scan_p < cs.len {
+                            let rel_p = find_bytes(cs[scan_p..], "{\"verdict\"");
+                            if rel_p < 0 { break; }
+                            last_p = scan_p + rel_p;
+                            scan_p = last_p + 10;
+                        }
+                        if last_p >= 0 { cm_json.append(cs[last_p..]); }
+                    }
+                    var cm_tmp: u8[>..] = [];
+                    format(cm_tmp, temp_dir(), "/gfork_vc_", pid(), "_", clock_ns(), ".json");
+                    if cm_rc != 0 || cm_json.len == 0 || !write_file(cm_tmp[..], cm_json[..]) {
                         claims_fails += 1;
                         format(notes_buf, "VERIFY_CLAIMS_FAIL ", f, "\n");
+                    } else {
+                        let r_vc = proc::run([gbin_s, "run", "--cache", "--no-z3", vc_tool[..], "--", cm_tmp[..], "--format=json"]);
+                        let _ = delete_file(cm_tmp[..]);
+                        if r_vc.code != 0 {
+                            claims_fails += 1;
+                            format(notes_buf, "VERIFY_CLAIMS_FAIL ", f, "\n");
+                        }
                     }
                 }
             }
@@ -2876,13 +3550,9 @@ fn main() {
     if no_files_fail { notes_buf.append("NO_GOOSE_FILES in workspace\n"); }
 
     let ok_all = t0_ok && check_fails == 0 && claims_fails == 0 && regime_fails == 0 && req_fails == 0 && !no_files_fail;
-    // `54A-0-META-SIGNAL`: RealSignalBridge — compute 62.35us pure-Goose `zstd_bpl` over reused `diff_u0_buf` (<=16 KiB)
-    // and emit `<=1` deduped `verify_round` episode per `(req_id, blake3_16(diff), tier)` without touching ticket seals!
+    // `54A-0-META-SIGNAL`: RealSignalBridge — emit `<=1` deduped `verify_round` episode per `(req_id, blake3_16(diff), tier)`
+    // reusing precomputed `sig_bpl`, `sig_dr`, & `sig_h16` without touching ticket seals!
     if has_gfork_dir && (diff_u0_buf.len > 0 || files_scan.len > 0) {
-        var sig_bpl: f64 = 0.0;
-        var sig_dr: f64 = 0.0;
-        var sig_h16: u8[>..] = [];
-        compute_diff_signal(diff_u0_buf[..], cone_csv[..], sig_bpl, sig_dr, sig_h16);
         var bmask: u32 = 0;
         if fmt_fails > 0 || upgrade_fails > 0 || skill_fails > 0 || req_fails > 0 || no_files_fail { bmask |= gfork_mem::BLAME_CONFORMANCE; }
         if bidi_hits > 0 || secret_hits > 0 { bmask |= gfork_mem::BLAME_BIDI_CAP; }
@@ -2919,7 +3589,11 @@ fn main() {
     format(pay, "{\"schema\":\"gfork.sdlc_verify.v1\",\"ok\":", if ok_all { "true" } else { "false" },
            ",\"verifier_epoch\":", cas::VERIFIER_EPOCH, ",\"req\":");
     json::format_string(pay, if req_id.len <= 128 { req_id[..] } else { req_id[..128] });
-    format(pay, ",\"tier\":", eff_tier, ",\"req_tier\":", tier, ",\"files\":", files_scan.len,
+    format(pay, ",\"tier\":", eff_tier, ",\"req_tier\":", tier,
+           ",\"spot_checked\":", if spot_checked { "true" } else { "false" },
+           ",\"spot_propensity\":");
+    json::format_number(pay, spot_propensity);
+    format(pay, ",\"files\":", files_scan.len,
            ",\"bidi_hits\":", bidi_hits, ",\"secret_hits\":", secret_hits, ",\"ratchet_fails\":", ratchet_fails,
            ",\"upgrade_fails\":", upgrade_fails, ",\"fmt_fails\":", fmt_fails, ",\"unslop_fails\":", unslop_fails,
            ",\"skill_fails\":", skill_fails,

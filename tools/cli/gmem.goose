@@ -1505,6 +1505,16 @@ fn cmd_find_with_idx(idx: const gfork_mem::WorkspaceIndex&, root_dir: const u8[:
     return 0;
 }
 
+fn sdlc_next_hlc(st: const gfork_mem::SdlcState&) -> u64 {
+    var max_hlc: u64 = st.active_charter.hlc;
+    for oe in st.entities {
+        if oe.hlc > max_hlc { max_hlc = oe.hlc; }
+        if oe.verify_hlc > max_hlc { max_hlc = oe.verify_hlc; }
+    }
+    let now_ms = gfork_mem::sdlc_now_ms();
+    return if now_ms > max_hlc { now_ms } else { max_hlc + 1 };
+}
+
 fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bool, out_s: u8[>..]&) -> i64 {
     out_s.clear();
     var root_buf: u8[>..] = [];
@@ -1792,7 +1802,10 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
             eprint("gmem sdlc ", sub, ": unresolved MVReg conflict on ", s_id[..], " (run `gmem sdlc resolve` first)");
             return 1;
         }
-        var ev = gfork_mem::SdlcEvent { rev: if idx >= 0 { st.entities[idx].rev + 1 } else { 1 } };
+        var ev = gfork_mem::SdlcEvent {
+            rev: if idx >= 0 { st.entities[idx].rev + 1 } else { 1 },
+            hlc: sdlc_next_hlc(st),
+        };
         let act_s: const u8[:] = if s_actor.len > 0 { s_actor[..] } else if s_by.len > 0 { s_by[..] } else { "agent" };
         ev.actor.append(act_s);
         ev.tier.append(if s_by[..] == "human" { "user" } else { "draft" });
@@ -1837,15 +1850,37 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
             ev.spec_hash.append(gfork_mem::sdlc_str(st, e.spec_hash));
         } else if sub == "verify" {
             let e = st.entities[idx];
-            if gfork_mem::sdlc_str(st, e.status) != "IMPL_SUBMITTED" { eprint("gmem sdlc verify: ticket must be IMPL_SUBMITTED"); return 1; }
+            let vst = gfork_mem::sdlc_str(st, e.status);
+            let is_stale_reverify = vst == "VERIFIED" && e.verify_stale;
+            if vst != "IMPL_SUBMITTED" && !is_stale_reverify {
+                eprint("gmem sdlc verify: ticket must be IMPL_SUBMITTED (or stale VERIFIED)");
+                return 1;
+            }
             if (s_pass && s_reject) || (!s_pass && !s_reject) {
                 eprint("gmem sdlc verify: pass exactly one of --pass or --reject");
                 return 2;
             }
             let ia = gfork_mem::sdlc_str(st, e.impl_actor);
-            if s_pass && (ia.len == 0 || act_s == ia || s_mutants > 0) {
+            if s_pass && (ia.len == 0 || act_s == ia || s_mutants != 0) {
                 eprint("gmem sdlc verify: fail-closed (verifier!=impl, impl_actor non-empty, mutants==0 required)");
                 return 1;
+            }
+            if is_stale_reverify && s_pass {
+                let sh_v = gfork_mem::sdlc_str(st, e.spec_hash);
+                let vh_v = gfork_mem::sdlc_str(st, e.verify_hash);
+                if sh_v.len > 0 && vh_v != sh_v {
+                    eprint("gmem sdlc verify: fail-closed (spec_hash drifted; --reject and re-implement required)");
+                    return 1;
+                }
+                let sc_v = gfork_mem::sdlc_str(st, e.stale_cause);
+                let sc_idx = if sc_v.len > 0 { gfork_mem::sdlc_find_entity(st, sc_v) } else { -1 };
+                if sc_idx >= 0 {
+                    let sc_st = gfork_mem::sdlc_str(st, st.entities[sc_idx].status);
+                    if sc_st == "KILLED" || sc_st == "DROPPED" {
+                        eprint("gmem sdlc verify: fail-closed (STALE_VERIFY: upstream ", sc_v, " is ", sc_st, "; --reject, revive, or update deps)");
+                        return 1;
+                    }
+                }
             }
             ev.kind.append("VERIFY");
             ev.status.append(if s_pass { "VERIFIED" } else { "REJECTED" });
@@ -1862,8 +1897,21 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
             let sh = gfork_mem::sdlc_str(st, e.spec_hash);
             let vh = gfork_mem::sdlc_str(st, e.verify_hash);
             if gfork_mem::sdlc_str(st, e.status) != "VERIFIED" || !e.verify_ok || e.mutants != 0 ||
-               va.len == 0 || va == ia || (sh.len > 0 && vh != sh) {
-                eprint("gmem sdlc merge: fail-closed (requires fresh independent VERIFIED pass with 0 mutants)");
+               e.verify_stale || va.len == 0 || va == ia || (sh.len > 0 && vh != sh) {
+                if e.verify_stale {
+                    let sc = gfork_mem::sdlc_str(st, e.stale_cause);
+                    let sc_idx = if sc.len > 0 { gfork_mem::sdlc_find_entity(st, sc) } else { -1 };
+                    let sc_st: const u8[:] = if sc_idx >= 0 { gfork_mem::sdlc_str(st, st.entities[sc_idx].status) } else { "" };
+                    if sc_st == "KILLED" || sc_st == "DROPPED" {
+                        eprint("gmem sdlc merge: fail-closed (STALE_VERIFY: upstream ", sc, " is ", sc_st, "; update deps or revive)");
+                    } else if sc.len > 0 {
+                        eprint("gmem sdlc merge: fail-closed (STALE_VERIFY: upstream ", sc, " updated; re-verify required)");
+                    } else {
+                        eprint("gmem sdlc merge: fail-closed (STALE_VERIFY: receipt invalidated; re-verify required)");
+                    }
+                } else {
+                    eprint("gmem sdlc merge: fail-closed (requires fresh independent VERIFIED pass with 0 mutants)");
+                }
                 return 1;
             }
             ev.kind.append("REQ");
@@ -2032,6 +2080,7 @@ fn cmd_sdlc(root_dir_in: const u8[:], av: const (const u8[:])[:], as_json_in: bo
             }
             var ev = gfork_mem::SdlcEvent {
                 rev:         st.active_charter.rev + 1,
+                hlc:         sdlc_next_hlc(st),
                 weights:     st.active_charter.weights,
                 has_weights: true,
                 max_wip:     if s_max_wip > 0 { s_max_wip } else { st.active_charter.max_wip },

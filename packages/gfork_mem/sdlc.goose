@@ -1311,37 +1311,65 @@ fn sdlc_priority_score(st: const SdlcState&, e: const SdlcEntity&, w: CharterWei
     let estg = sdlc_str(st, e.stage);
     let etit = sdlc_str(st, e.title);
     let esum = sdlc_str(st, e.summary);
+    // `54A-SDLC-ANTI-GAMING-GATE`: Lexicographic stage bands (`>=100.0` separation across every stage/sub-wave)
+    // guarantee intra-stage bonuses (`<=49.0`) can NEVER prose-stuff a ticket across a stage boundary!
     var sc: f64 = 10.0;
-    if starts_with(eid, "52-0") || starts_with(estg, "52-0") { sc += 90.0; }
-    else if starts_with(eid, "52A-0") { sc += 85.0; }
-    else if starts_with(eid, "52A-1") { sc += 82.0; }
-    else if starts_with(eid, "52A-2") { sc += 80.0; }
-    else if starts_with(eid, "52A-3") { sc += 78.0; }
-    else if starts_with(estg, "52A") { sc += 75.0; }
-    else if starts_with(estg, "52B") { sc += 65.0; }
-    else if starts_with(estg, "53A") { sc += 55.0; }
-    else if starts_with(estg, "53B") { sc += 45.0; }
-    else if starts_with(estg, "53C") { sc += 35.0; }
+    if starts_with(eid, "52-0") || starts_with(estg, "52-0") { sc += 1900.0; }
+    else if starts_with(eid, "52A-0") { sc += 1800.0; }
+    else if starts_with(eid, "52A-1") { sc += 1700.0; }
+    else if starts_with(eid, "52A-2") { sc += 1600.0; }
+    else if starts_with(eid, "52A-3") { sc += 1500.0; }
+    else if starts_with(estg, "52A") { sc += 1400.0; }
+    else if starts_with(estg, "52B") { sc += 1300.0; }
+    else if starts_with(estg, "53A") { sc += 1200.0; }
+    else if starts_with(estg, "53B") { sc += 1100.0; }
+    else if starts_with(estg, "53C") { sc += 1000.0; }
     else {
         let s54 = if estg.len == 0 || estg == "54" { eid } else { estg };
-        if starts_with(s54, "54A") { sc += 25.0; }
-        else if starts_with(s54, "54B") { sc += 15.0; }
-        else if starts_with(s54, "54C") { sc += 8.0; }
-        else if starts_with(s54, "54D") { sc += 3.0; }
-        else if starts_with(estg, "54") { sc += 2.0; }
+        if starts_with(s54, "54A") { sc += 600.0; }
+        else if starts_with(s54, "54B") { sc += 500.0; }
+        else if starts_with(s54, "54C") { sc += 400.0; }
+        else if starts_with(s54, "54D") { sc += 300.0; }
+        else if starts_with(estg, "54") { sc += 200.0; }
     }
 
+    var intra: f64 = 0.0;
     if find(etit, "Soundness") >= 0 || find(etit, "Fortress") >= 0 || find(esum, "C0") >= 0 {
-        sc += (w.w_safety as f64) * 20.0;
+        intra += (w.w_safety as f64) * 20.0;
     }
     if find(etit, "PAC") >= 0 || find(etit, "Perf") >= 0 || find(esum, "enabler") >= 0 {
-        sc += (w.w_perf_enabler as f64) * 18.0;
+        intra += (w.w_perf_enabler as f64) * 18.0;
     }
     if find(etit, "Diet") >= 0 || find(esum, "dedup") >= 0 {
-        sc += (w.w_simplicity as f64) * 15.0;
+        intra += (w.w_simplicity as f64) * 15.0;
     }
     if find(etit, "DX") >= 0 || find(esum, "DX") >= 0 {
-        sc += (w.w_dx as f64) * 12.0;
+        intra += (w.w_dx as f64) * 12.0;
+    }
+    // Structural `w_gen_reuse`: unforgeable human-accepted active-REQ fan-out in the DAG
+    // (excludes PROPOSED Sybil spam, FRICTION, MERGED, KILLED, DROPPED).
+    if eid.len > 0 && is_finite(w.w_gen_reuse) && w.w_gen_reuse > 0.0 {
+        var dep_fanout: i64 = 0;
+        for oe in st.entities {
+            if dep_fanout >= 5 { break; }
+            if sdlc_str(st, oe.kind) != "REQ" { continue; }
+            let oest = sdlc_str(st, oe.status);
+            let is_active = oest == "CONTRACTED" || oest == "CLAIMED" || oest == "IMPL_SUBMITTED" ||
+                            oest == "VERIFIED" || oest == "REJECTED";
+            if !is_active { continue; }
+            if sdlc_str(st, oe.id) == eid { continue; }
+            let odeps = sdlc_str(st, oe.deps);
+            if odeps.len == 0 { continue; }
+            var hit_dep = false;
+            each_split(odeps, ',') { d_raw =>
+                if !hit_dep && trim(d_raw) == eid { hit_dep = true; }
+            };
+            if hit_dep { dep_fanout += 1; }
+        }
+        intra += (dep_fanout as f64) * 4.0 * w.w_gen_reuse;
+    }
+    if is_finite(intra) {
+        sc += clamp(intra, 0.0, 49.0);
     }
     return sc;
 }
@@ -1390,6 +1418,8 @@ fn sdlc_propagate_jtms_stale(st: SdlcState&) {
     let empty_stop: u8[>..] = [];
     var cone:  u32[>..] = [];
     var seeds: u32[1]   = [0];
+    var stale_is_kill: bool[>..] = [];
+    stale_is_kill.resize(n, false);
     for u in 0..n {
         let ust = sdlc_str(st, st.entities[u].status);
         let u_killed = ust == "KILLED" || ust == "DROPPED";
@@ -1404,9 +1434,10 @@ fn sdlc_propagate_jtms_stale(st: SdlcState&) {
             if wst != "VERIFIED" || !st.entities[w].verify_ok { continue; }
             let stale_by_hlc = st.entities[w].verify_hlc > 0 && u_hlc > st.entities[w].verify_hlc;
             if u_killed || stale_by_hlc {
-                if !st.entities[w].verify_stale {
+                if !st.entities[w].verify_stale || (u_killed && !stale_is_kill[w]) {
                     st.entities[w].verify_stale = true;
                     st.entities[w].stale_cause = st.entities[u].id;
+                    if u_killed { stale_is_kill[w] = true; }
                 }
             }
         }
@@ -1776,12 +1807,17 @@ fn sdlc_plan_render_str(st: const SdlcState&, out: u8[>..]&) {
     out.append("| :--- | :---: | :---: | :--- | :--- | :--- |\n");
 
     var req_idx: i64[>..] = [];
+    var ent_sc: f64[>..] = [];
+    ent_sc.resize(st.entities.len, 0.0);
     for i in 0..st.entities.len {
-        if sdlc_str(st, st.entities[i].kind) == "REQ" { req_idx.push(i); }
+        if sdlc_str(st, st.entities[i].kind) == "REQ" {
+            req_idx.push(i);
+            ent_sc[i] = sdlc_priority_score(st, st.entities[i], st.active_charter.weights);
+        }
     }
     sort(req_idx[..]) { a, b =>
-        let sa = sdlc_priority_score(st, st.entities[a], st.active_charter.weights);
-        let sb = sdlc_priority_score(st, st.entities[b], st.active_charter.weights);
+        let sa = ent_sc[a];
+        let sb = ent_sc[b];
         if sa != sb { sa > sb } else { bytes_lt(sdlc_str(st, st.entities[a].id), sdlc_str(st, st.entities[b].id)) }
     };
     for ri in req_idx {
